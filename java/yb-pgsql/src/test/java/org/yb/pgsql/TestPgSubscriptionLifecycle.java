@@ -99,7 +99,7 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
       try (Statement stmt = pubConn.createStatement()) {
         stmt.execute(
             "SELECT pg_drop_replication_slot(slot_name) "
-            + "FROM pg_replication_slots WHERE plugin = 'pgoutput'");
+            + "FROM pg_replication_slots WHERE plugin IN ('pgoutput', 'yboutput')");
       } catch (Exception e) {
         LOG.warn("Failed to drop replication slots during cleanup", e);
       }
@@ -151,9 +151,9 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
   }
 
   /**
-   * Creates identical tables on publisher and subscriber, sets REPLICA IDENTITY
-   * FULL, and creates a publication.  Does NOT create the subscription tests
-   * do that explicitly so they can control lifecycle timing.
+   * Creates identical tables on publisher and subscriber under YB's default
+   * replica identity, CHANGE.  Does NOT create the publication or the
+   * subscription: tests do that so they can control lifecycle timing.
    */
   private void createPublishedTable(String tableName,
                                     TableCreator creator) throws Exception {
@@ -161,8 +161,6 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
          Statement sub = subConn.createStatement()) {
       creator.create(pub);
       creator.create(sub);
-      pub.execute("ALTER TABLE " + tableName + " REPLICA IDENTITY FULL");
-      sub.execute("ALTER TABLE " + tableName + " REPLICA IDENTITY FULL");
     }
   }
 
@@ -196,7 +194,7 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
       try (Statement pub = pubConn.createStatement()) {
         pub.execute(
             "SELECT pg_drop_replication_slot(slot_name) "
-            + "FROM pg_replication_slots WHERE plugin = 'pgoutput'");
+            + "FROM pg_replication_slots WHERE plugin IN ('pgoutput', 'yboutput')");
       } catch (Exception e) {
         LOG.warn("Failed to drop replication slots", e);
       }
@@ -288,7 +286,7 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
     try (Statement stmt = pubConn.createStatement();
          ResultSet rs = stmt.executeQuery(
              "SELECT count(*) FROM pg_replication_slots "
-             + "WHERE plugin = 'pgoutput'")) {
+             + "WHERE plugin IN ('pgoutput', 'yboutput')")) {
       assertTrue(rs.next());
       return rs.getInt(1);
     }
@@ -601,7 +599,7 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
     try (Statement stmt = pubConn.createStatement();
          ResultSet rs = stmt.executeQuery(
              "SELECT slot_name FROM pg_replication_slots "
-             + "WHERE plugin = 'pgoutput'")) {
+             + "WHERE plugin IN ('pgoutput', 'yboutput')")) {
       assertTrue(rs.next());
       String slotName = rs.getString(1);
       LOG.info("Replication slot name: {}", slotName);

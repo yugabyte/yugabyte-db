@@ -29,9 +29,8 @@ import org.yb.client.TestUtils;
  * marked unchanged ('u') from a YB publisher.  CHANGE sends just the columns an
  * UPDATE touched; the decoder records the rest in yb_is_omitted, and
  * logicalrep_write_tuple forwards those as 'u' - but only in yboutput mode
- * (pgoutput rejects CHANGE outright).  The subscriber always creates pgoutput
- * slots, so the slot is created here by hand and attached with
- * create_slot = false.
+ * (pgoutput rejects CHANGE outright), which is why the subscriber creates
+ * yboutput slots on a YugabyteDB publisher.
  *
  * An omitted column must keep its stored value.  The apply worker excludes it
  * from updatedCols, so YBCExecuteUpdate should leave it out of the DocDB write.
@@ -45,8 +44,6 @@ public class TestPgSubscriptionYbOutputChange
     extends BasePgSubscriptionApplyTest {
   private static final Logger LOG =
       LoggerFactory.getLogger(TestPgSubscriptionYbOutputChange.class);
-
-  private static final String SLOT = "yb_change_slot";
 
   /** No secondary index, so the apply takes the write-only fast path. */
   private static final String FAST = "t_fast";
@@ -105,20 +102,10 @@ public class TestPgSubscriptionYbOutputChange
     exec(pubConn, "CREATE PUBLICATION " + PUB_NAME + " FOR TABLE " + FAST
                   + ", " + SLOW);
 
-    // The subscriber hardcodes "LOGICAL pgoutput" when it creates a slot
-    // (libpqwalreceiver.c), and pgoutput refuses to decode CHANGE, so make the
-    // slot here and attach to it.
-    LOG.info("created slot: {}",
-             scalar(pubConn, "SELECT slot_name FROM "
-                             + "pg_create_logical_replication_slot('" + SLOT
-                             + "', 'yboutput')"));
-    assertEquals("the slot must be using the yboutput plugin", "yboutput",
+    exec(subConn, createSubscriptionSql(SUB_NAME, PUB_NAME, false /* copyData */));
+    assertEquals("the subscriber must create a yboutput slot", "yboutput",
                  scalar(pubConn, "SELECT plugin FROM pg_replication_slots "
-                                 + "WHERE slot_name = '" + SLOT + "'"));
-
-    exec(subConn, createSubscriptionSql(
-        SUB_NAME, PUB_NAME,
-        "copy_data = false, create_slot = false, slot_name = '" + SLOT + "'"));
+                                 + "WHERE slot_name = '" + SUB_NAME + "'"));
     try {
       waitForTablesReady(2);
     } catch (Exception e) {
@@ -150,19 +137,12 @@ public class TestPgSubscriptionYbOutputChange
     }
   }
 
-  /**
-   * Publishes table under REPLICA IDENTITY CHANGE and subscribes to it through
-   * a yboutput slot made by hand, as testOmittedColumnKeepsStoredValue does.
-   */
+  /** Publishes table under REPLICA IDENTITY CHANGE and subscribes to it. */
   private void subscribeUnderChange(String table, String options) throws Exception {
     exec(pubConn, "ALTER TABLE " + table + " REPLICA IDENTITY CHANGE");
     exec(pubConn, "CREATE PUBLICATION " + PUB_NAME + " FOR TABLE " + table);
-    scalar(pubConn, "SELECT slot_name FROM pg_create_logical_replication_slot('"
-                    + SLOT + "', 'yboutput')");
-    exec(subConn, createSubscriptionSql(
-        SUB_NAME, PUB_NAME,
-        "copy_data = false, create_slot = false, slot_name = '" + SLOT + "'"
-        + options));
+    exec(subConn, createSubscriptionSql(SUB_NAME, PUB_NAME,
+                                        "copy_data = false" + options));
     waitForTablesReady(1);
   }
 
