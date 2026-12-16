@@ -341,6 +341,9 @@ class VectorIndexesUpdater {
   // table creation, so it does not depend on the schema version the row is packed with.
   Result<bool> TableWritesVectorReverseMapping(Slice table_key_prefix);
 
+  // Returns the batch of the index with the specified position, creating it on first use.
+  DocVectorIndexInsertBatch& Batch(size_t index);
+
   DocVectorIndexesPtr indexes_;
   SchemaPackingProvider& schema_packing_provider_;
   ConsensusFrontiers& frontiers_;
@@ -351,11 +354,9 @@ class VectorIndexesUpdater {
   DocHybridTime write_time_;
 
   struct IndexBatch {
-    // TODO(#30819 vector_index) Optimize memory management
-    DocVectorIndexInsertEntries entries;
+    // Created when the index gets a row, possibly with a NULL vector, or a deletion, see Complete.
+    DocVectorIndexInsertBatchPtr insert_batch;
     vector_index::VectorLSMDeletionList deletions;
-    // Got a row to apply to the index, possibly with a NULL vector, see Complete.
-    bool should_apply = false;
   };
 
   std::vector<IndexBatch> batches_;
