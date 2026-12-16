@@ -584,6 +584,7 @@ Status XClusterDDLQueueHandler::ExecuteCommittedDDLs() {
   auto ddl_in_flight_clearer =
       ScopeExit([this] { ddl_in_flight_.store(false, std::memory_order_release); });
 
+  TEST_SYNC_POINT("XClusterDDLQueueHandler::ExecuteCommittedDDLs");
   SCHECK(
       !FLAGS_TEST_xcluster_ddl_queue_handler_fail_at_start, InternalError,
       "Failing due to xcluster_ddl_queue_handler_fail_at_start");
