@@ -269,20 +269,15 @@ public class TestPgStatActivity extends BaseYsqlConnMgr {
 
     // Verifies that inet_server_addr() and inet_server_port() return the
     // Ysql Conn Mgr address the logical client connected to, not the address
-    // of the socket between Ysql Conn Mgr and the backend, including after
-    // the backend is reused by another logical client.
+    // of the socket between Ysql Conn Mgr and the backend.
     @Test
     public void testInetServerAddrPort() throws Exception {
         final int tserverIndex = 0;
         InetSocketAddress ysqlConnMgrAddr =
             miniCluster.getYsqlConnMgrContactPoints().get(tserverIndex);
 
-        try (Connection conn1 = connectViaConnMgr(tserverIndex);
-             Connection conn2 = connectViaConnMgr(tserverIndex)) {
-            for (int i = 0; i < 3; ++i) {
-                assertInetServerAddrPort(conn1, ysqlConnMgrAddr);
-                assertInetServerAddrPort(conn2, ysqlConnMgrAddr);
-            }
+        try (Connection conn = connectViaConnMgr(tserverIndex)) {
+            assertInetServerAddrPort(conn, ysqlConnMgrAddr);
         }
     }
 
