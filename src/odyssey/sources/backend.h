@@ -31,4 +31,21 @@ od_retcode_t od_backend_query(od_server_t *, char *, char *, char *, int,
 
 char *yb_encode_server_cert_hash(od_client_t *, int *encoded_cert_len);
 
+/*
+ * YB: Values of the YB_YCM_CLIENT_SSL_VERSION, _CIPHER and _BITS startup
+ * parameters. Postgres keeps at most NAMEDATALEN (64) bytes of the version
+ * and of the cipher name.
+ */
+typedef struct {
+	char version[64];
+	char cipher[64];
+	char bits[12];
+} yb_client_tls_info_t;
+
+/* Number of startup arguments yb_set_client_tls_info_args() writes. */
+#define YB_CLIENT_TLS_INFO_ARGS 6
+
+int yb_set_client_tls_info_args(od_client_t *, yb_client_tls_info_t *,
+				kiwi_fe_arg_t *argv);
+
 #endif /* ODYSSEY_BACKEND_H */

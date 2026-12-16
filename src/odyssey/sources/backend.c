@@ -510,7 +510,10 @@ char *yb_encode_client_cert(od_client_t *client, int *arg_len)
 	if (client->yb_client_cert_der_len > YB_CLIENT_CERT_DER_MAX) {
 		od_error(logger, "client cert", client, NULL,
 			 "client certificate is %d bytes, above the %d byte limit "
-			 "that fits in a startup packet, not forwarding it",
+			 "that fits in a startup packet, not forwarding it. The "
+			 "client is still accepted, but its certificate will not "
+			 "appear in pg_stat_ssl or sslinfo, and a pg_hba.conf entry "
+			 "that requires a client certificate rejects it",
 			 client->yb_client_cert_der_len,
 			 YB_CLIENT_CERT_DER_MAX);
 		return NULL;
@@ -587,6 +590,64 @@ char *yb_encode_server_cert_hash(od_client_t *client, int *encoded_cert_len)
 
 	*encoded_cert_len = encoded_len + 1;
 	return encoded;
+}
+
+/*
+ * YB: Write the TLS protocol version, cipher name and cipher strength of
+ * client's connection as the YB_YCM_CLIENT_SSL_VERSION, _CIPHER and _BITS
+ * startup parameters, from which Postgres fills pg_stat_ssl and answers the
+ * sslinfo functions. info holds the values and must outlive argv.
+ *
+ * All three are written for every client, as empty strings and 0 bits when the
+ * connection is not TLS. A client that left them out would keep, on each
+ * backend it attaches to, the values of the client served before it.
+ *
+ * Returns the number of arguments written, YB_CLIENT_TLS_INFO_ARGS, or -1
+ * when the client's connection is TLS but its session details cannot be read.
+ * Reporting such a client as unencrypted would contradict the certificate that
+ * is forwarded for it, so the caller must fail the connection instead.
+ */
+int yb_set_client_tls_info_args(od_client_t *client, yb_client_tls_info_t *info,
+				kiwi_fe_arg_t *argv)
+{
+	const char *version = NULL;
+	const char *cipher = NULL;
+	int bits = 0;
+	int argc = 0;
+
+	info->version[0] = '\0';
+	info->cipher[0] = '\0';
+
+	if (client != NULL && client->startup.yb_ssl_established) {
+		if (yb_machine_io_get_tls_session_info(client->io.io, &version,
+						       &cipher, &bits) == -1 ||
+		    version == NULL || cipher == NULL) {
+			od_instance_t *instance = client->global->instance;
+
+			od_error(&instance->logger, "tls info", client, NULL,
+				 "could not read the TLS version and cipher of "
+				 "the client connection");
+			return -1;
+		}
+		od_snprintf(info->version, sizeof(info->version), "%s", version);
+		od_snprintf(info->cipher, sizeof(info->cipher), "%s", cipher);
+	}
+	od_snprintf(info->bits, sizeof(info->bits), "%d", bits);
+
+	yb_kiwi_set_fe_arg(&argv[argc++],
+			   YB_NAME_AND_SIZEOF(YB_YCM_CLIENT_SSL_VERSION));
+	yb_kiwi_set_fe_arg(&argv[argc++], info->version,
+			   strlen(info->version) + 1);
+	yb_kiwi_set_fe_arg(&argv[argc++],
+			   YB_NAME_AND_SIZEOF(YB_YCM_CLIENT_SSL_CIPHER));
+	yb_kiwi_set_fe_arg(&argv[argc++], info->cipher,
+			   strlen(info->cipher) + 1);
+	yb_kiwi_set_fe_arg(&argv[argc++],
+			   YB_NAME_AND_SIZEOF(YB_YCM_CLIENT_SSL_BITS));
+	yb_kiwi_set_fe_arg(&argv[argc++], info->bits, strlen(info->bits) + 1);
+
+	assert(argc == YB_CLIENT_TLS_INFO_ARGS);
+	return argc;
 }
 
 void od_backend_error(od_server_t *server, char *context, char *data,
@@ -818,13 +879,14 @@ static inline int od_backend_startup(od_server_t *server,
 
 	od_client_t *external_client = client->yb_external_client;
 	int argc = 0;
-	const int max_default_args = 28;
+	const int max_default_args = 28 + YB_CLIENT_TLS_INFO_ARGS;
 	int num_startup_args =
 		external_client ? external_client->yb_startup_settings.size : 0;
 	char *yb_client_cert = NULL;
 	int yb_client_cert_len = 0;
 	char *yb_server_cert_hash = NULL;
 	int yb_server_cert_hash_len = 0;
+	yb_client_tls_info_t yb_client_tls_info;
 
 	kiwi_fe_arg_t *argv = malloc(sizeof(kiwi_fe_arg_t) *
 				     (max_default_args + 2 * num_startup_args));
@@ -911,6 +973,17 @@ static inline int od_backend_startup(od_server_t *server,
 				&argv[argc++], external_client->yb_ycm_client_port,
 				strlen(external_client->yb_ycm_client_port) + 1);
 		}
+
+		/* send the TLS details of the logical client's connection. */
+		int tls_argc = yb_set_client_tls_info_args(
+			external_client, &yb_client_tls_info, &argv[argc]);
+		if (tls_argc < 0) {
+			free(argv);
+			free(yb_client_cert);
+			free(yb_server_cert_hash);
+			return -1;
+		}
+		argc += tls_argc;
 	}
 
 	/*

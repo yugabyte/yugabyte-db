@@ -19,6 +19,10 @@
 #include "miscadmin.h"
 #include "utils/builtins.h"
 
+/* YB includes */
+#include "pg_yb_utils.h"
+#include "utils/backend_status.h"
+
 PG_MODULE_MAGIC_EXT(
 					.name = "sslinfo",
 					.version = PG_VERSION
@@ -26,6 +30,11 @@ PG_MODULE_MAGIC_EXT(
 
 static Datum X509_NAME_field_to_text(const X509_NAME *name, text *fieldName);
 static Datum ASN1_STRING_to_text(const ASN1_STRING *str);
+
+/* YB declarations */
+static Datum yb_conn_mgr_client_ssl_text(FunctionCallInfo fcinfo,
+										 bool available, const char *value);
+static bool yb_conn_mgr_client_cert_present(void);
 
 /*
  * Function context for data persisting over repeated calls.
@@ -45,6 +54,10 @@ PG_FUNCTION_INFO_V1(ssl_is_used);
 Datum
 ssl_is_used(PG_FUNCTION_ARGS)
 {
+	/* YB: See yb_conn_mgr_client_ssl_text(). */
+	if (YbIsClientYsqlConnMgr())
+		PG_RETURN_BOOL(YbConnMgrClientSslInUse());
+
 	PG_RETURN_BOOL(MyProcPort->ssl_in_use);
 }
 
@@ -57,6 +70,11 @@ Datum
 ssl_version(PG_FUNCTION_ARGS)
 {
 	const char *version;
+
+	/* YB: See yb_conn_mgr_client_ssl_text(). */
+	if (YbIsClientYsqlConnMgr())
+		return yb_conn_mgr_client_ssl_text(fcinfo, YbConnMgrClientSslInUse(),
+										   YbGetConnMgrClientSslStatus()->ssl_version);
 
 	if (!MyProcPort->ssl_in_use)
 		PG_RETURN_NULL();
@@ -77,6 +95,11 @@ Datum
 ssl_cipher(PG_FUNCTION_ARGS)
 {
 	const char *cipher;
+
+	/* YB: See yb_conn_mgr_client_ssl_text(). */
+	if (YbIsClientYsqlConnMgr())
+		return yb_conn_mgr_client_ssl_text(fcinfo, YbConnMgrClientSslInUse(),
+										   YbGetConnMgrClientSslStatus()->ssl_cipher);
 
 	if (!MyProcPort->ssl_in_use)
 		PG_RETURN_NULL();
@@ -99,6 +122,10 @@ PG_FUNCTION_INFO_V1(ssl_client_cert_present);
 Datum
 ssl_client_cert_present(PG_FUNCTION_ARGS)
 {
+	/* YB: See yb_conn_mgr_client_ssl_text(). */
+	if (YbIsClientYsqlConnMgr())
+		PG_RETURN_BOOL(yb_conn_mgr_client_cert_present());
+
 	PG_RETURN_BOOL(MyProcPort->peer_cert_valid);
 }
 
@@ -117,6 +144,18 @@ ssl_client_serial(PG_FUNCTION_ARGS)
 {
 	char decimal[NAMEDATALEN];
 	Datum		result;
+
+	/* YB: See yb_conn_mgr_client_ssl_text(). */
+	if (YbIsClientYsqlConnMgr())
+	{
+		if (!yb_conn_mgr_client_cert_present())
+			PG_RETURN_NULL();
+
+		return DirectFunctionCall3(numeric_in,
+								   CStringGetDatum(YbGetConnMgrClientSslStatus()->ssl_client_serial),
+								   ObjectIdGetDatum(0),
+								   Int32GetDatum(-1));
+	}
 
 	if (!MyProcPort->ssl_in_use || !MyProcPort->peer_cert_valid)
 		PG_RETURN_NULL();
@@ -302,6 +341,11 @@ ssl_client_dn(PG_FUNCTION_ARGS)
 {
 	char		subject[NAMEDATALEN];
 
+	/* YB: See yb_conn_mgr_client_ssl_text(). */
+	if (YbIsClientYsqlConnMgr())
+		return yb_conn_mgr_client_ssl_text(fcinfo, yb_conn_mgr_client_cert_present(),
+										   YbGetConnMgrClientSslStatus()->ssl_client_dn);
+
 	if (!MyProcPort->ssl_in_use || !MyProcPort->peer_cert_valid)
 		PG_RETURN_NULL();
 
@@ -328,6 +372,11 @@ Datum
 ssl_issuer_dn(PG_FUNCTION_ARGS)
 {
 	char		issuer[NAMEDATALEN];
+
+	/* YB: See yb_conn_mgr_client_ssl_text(). */
+	if (YbIsClientYsqlConnMgr())
+		return yb_conn_mgr_client_ssl_text(fcinfo, yb_conn_mgr_client_cert_present(),
+										   YbGetConnMgrClientSslStatus()->ssl_issuer_dn);
 
 	if (!MyProcPort->ssl_in_use || !MyProcPort->peer_cert_valid)
 		PG_RETURN_NULL();
@@ -473,4 +522,41 @@ ssl_extension_info(PG_FUNCTION_ARGS)
 
 	/* All done */
 	SRF_RETURN_DONE(funcctx);
+}
+
+/*
+ * YB: With Ysql Connection Manager, MyProcPort is this backend's connection
+ * to the connection manager: a Unix socket that never uses SSL.  The session
+ * belongs to the logical client, so the functions above answer from the TLS
+ * details of its connection to the connection manager instead, which the
+ * connection manager forwards on every attach.  Those are the values that
+ * pg_stat_ssl shows, which is all ssl_is_used(), ssl_version(), ssl_cipher(),
+ * ssl_client_cert_present(), ssl_client_serial(), ssl_client_dn() and
+ * ssl_issuer_dn() need.  The certificate itself is not forwarded, so
+ * ssl_client_dn_field(), ssl_issuer_field() and ssl_extension_info() still
+ * find none.
+ *
+ * Returns value as text, or NULL if it is empty or not available.
+ */
+static Datum
+yb_conn_mgr_client_ssl_text(FunctionCallInfo fcinfo, bool available,
+							const char *value)
+{
+	if (!available || value[0] == '\0')
+		PG_RETURN_NULL();
+
+	PG_RETURN_TEXT_P(cstring_to_text(value));
+}
+
+
+/*
+ * YB: Whether the logical client presented a certificate.  Only a TLS
+ * connection has one, so a certificate without TLS is a bug in the connection
+ * manager's hand-off of the TLS details, not something to report.
+ */
+static bool
+yb_conn_mgr_client_cert_present(void)
+{
+	Assert(!YbConnMgrClientCertPresent() || YbConnMgrClientSslInUse());
+	return YbConnMgrClientCertPresent();
 }

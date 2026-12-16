@@ -150,6 +150,41 @@ extern bool YbIsClientYsqlConnMgr();
 extern bool YbHasConnMgrLogicalClientAddr(void);
 
 /*
+ * TLS details of the connection that the logical client currently attached to
+ * this backend has with Ysql Connection Manager, forwarded by the connection
+ * manager. "" and 0 when not set. The distinguished names are base64 encoded;
+ * read the decoded values with YbGetConnMgrClientSslStatus().
+ */
+extern int	yb_ycm_internal_client_ssl_bits;
+extern char *yb_ycm_internal_client_ssl_cipher;
+extern char *yb_ycm_internal_client_ssl_client_dn;
+extern char *yb_ycm_internal_client_ssl_client_serial;
+extern char *yb_ycm_internal_client_ssl_issuer_dn;
+extern char *yb_ycm_internal_client_ssl_version;
+
+/*
+ * The same details, as pg_stat_ssl reports them. Meant to be used in place of
+ * MyProcPort when YbIsClientYsqlConnMgr(): this backend's own connection is
+ * the connection manager's Unix socket, which never uses SSL.
+ */
+struct PgBackendSSLStatus;
+extern const struct PgBackendSSLStatus *YbGetConnMgrClientSslStatus(void);
+
+/*
+ * Whether the logical client's connection uses SSL, and whether the logical
+ * client presented a certificate on it.
+ */
+extern bool YbConnMgrClientSslInUse(void);
+extern bool YbConnMgrClientCertPresent(void);
+
+/*
+ * Set the GUCs with the logical client's certificate details from the
+ * certificate in port, in the backend that authenticates the client on the
+ * connection manager's behalf.
+ */
+extern void YbSetConnMgrClientCertGucs(struct Port *port);
+
+/*
  * Add/update the changed session parameters in the shared memory.
  */
 extern void YbUpdateSharedMemory();

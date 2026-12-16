@@ -75,6 +75,29 @@ typedef enum YbParseType
 #define YB_YCM_CLIENT_PORT \
 	YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX "client_port"
 
+/*
+ * YB: TLS details of the logical client's connection, for pg_stat_ssl and the
+ * sslinfo functions. Like the address and port, they are GUCs that are
+ * replayed on every logical client attach. The connection manager sends the
+ * protocol version, cipher name and cipher strength of its TLS session with
+ * the client when the client authenticates: empty, empty and 0 when that
+ * connection is not encrypted. The backend that authenticates the client sets
+ * the other three from the client certificate, base64 encoded for the
+ * distinguished names; they are empty when the client presented none.
+ */
+#define YB_YCM_CLIENT_SSL_VERSION \
+	YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX "client_ssl_version"
+#define YB_YCM_CLIENT_SSL_CIPHER \
+	YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX "client_ssl_cipher"
+#define YB_YCM_CLIENT_SSL_BITS \
+	YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX "client_ssl_bits"
+#define YB_YCM_CLIENT_SSL_CLIENT_DN \
+	YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX "client_ssl_client_dn"
+#define YB_YCM_CLIENT_SSL_CLIENT_SERIAL \
+	YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX "client_ssl_client_serial"
+#define YB_YCM_CLIENT_SSL_ISSUER_DN \
+	YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX "client_ssl_issuer_dn"
+
 /* YB: Startup parameter carrying the base64 encoded client certificate */
 #define YB_YCM_CLIENT_CERT \
 	YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX "client_cert"

@@ -26,6 +26,8 @@ int mm_tls_read(mm_io_t *, char *, int);
 int mm_tls_verify_common_name(mm_io_t *, char *);
 int yb_mm_tls_get_peer_cert_der(mm_io_t *, unsigned char **buf, int *len);
 int yb_mm_tls_get_server_cert_hash(mm_io_t *, unsigned char *buf, int *len);
+void yb_mm_tls_get_session_info(mm_io_t *, const char **version,
+				const char **cipher, int *bits);
 SSL_CTX *mm_tls_get_context(mm_io_t *io, int is_client);
 
 #endif /* MM_TLS_H */

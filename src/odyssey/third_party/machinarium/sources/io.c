@@ -487,6 +487,26 @@ MACHINE_API int yb_machine_io_get_server_cert_hash(machine_io_t *obj,
 	return yb_mm_tls_get_server_cert_hash(io, buf, len);
 }
 
+/*
+ * YB: Protocol version, cipher name and cipher strength in bits of the TLS
+ * session on this io. Returns -1 when the io is not using TLS. The strings
+ * belong to the TLS session and must not be freed.
+ */
+MACHINE_API int yb_machine_io_get_tls_session_info(machine_io_t *obj,
+						   const char **version,
+						   const char **cipher,
+						   int *bits)
+{
+	mm_io_t *io = mm_cast(mm_io_t *, obj);
+	mm_errno_set(0);
+	if (io->tls == NULL || io->tls_ssl == NULL) {
+		mm_errno_set(EINVAL);
+		return -1;
+	}
+	yb_mm_tls_get_session_info(io, version, cipher, bits);
+	return 0;
+}
+
 int mm_io_socket_set(mm_io_t *io, int fd)
 {
 	io->fd = fd;

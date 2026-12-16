@@ -421,6 +421,8 @@ extern char *pgstat_clip_activity(const char *raw_activity);
  */
 extern void yb_pgstat_add_session_info(uint64_t session_id);
 
+extern void yb_pgstat_set_ycm_client_sslstatus(const PgBackendSSLStatus *sslstatus);
+
 extern bool yb_pgstat_log_read_activity(volatile PgBackendStatus *beentry, int attempt);
 
 extern PgBackendStatus *getBackendStatusArray(void);

@@ -201,6 +201,23 @@ extern void assign_yb_conn_mgr_client_hostname(const char *newval, void *extra);
 extern bool check_yb_conn_mgr_client_port(int *newval, void **extra,
 										  GucSource source);
 extern void assign_yb_conn_mgr_client_port(int newval, void *extra);
+extern bool check_yb_conn_mgr_client_ssl_bits(int *newval, void **extra,
+											  GucSource source);
+extern void assign_yb_conn_mgr_client_ssl_bits(int newval, void *extra);
+extern bool check_yb_conn_mgr_client_ssl_string(char **newval, void **extra,
+												GucSource source);
+extern void assign_yb_conn_mgr_client_ssl_version(const char *newval,
+												  void *extra);
+extern void assign_yb_conn_mgr_client_ssl_cipher(const char *newval,
+												 void *extra);
+extern void assign_yb_conn_mgr_client_ssl_client_serial(const char *newval,
+														void *extra);
+extern bool check_yb_conn_mgr_client_ssl_dn(char **newval, void **extra,
+											GucSource source);
+extern void assign_yb_conn_mgr_client_ssl_client_dn(const char *newval,
+													void *extra);
+extern void assign_yb_conn_mgr_client_ssl_issuer_dn(const char *newval,
+													void *extra);
 
 extern void assign_yb_enable_pg_stat_statements_rpc_stats(bool newval,
 														  void *extra);
