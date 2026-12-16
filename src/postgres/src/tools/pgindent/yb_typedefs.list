@@ -143,6 +143,7 @@ YbLogicalClientVersionType
 YbLsmBuildState
 YbMergeScanInfo
 YbMergeScanStreamColInfo
+YbMissedLookup
 YbNLBatchStatus
 YbNLBucketInfo
 YbNameToOidMapEntry
@@ -184,6 +185,12 @@ YbPgssFillInConstantLengths
 YbPgssQueryNeedingNormalization
 YbPlanInfo
 YbPlanStatePtr
+YbPrefetchEntry
+YbPrefetchKey
+YbPrefetchRelInfo
+YbPrefetchResult
+YbPrefetchRunTable
+YbPrefetchTable
 YbPrefetcherStarterFunctor
 YbPrefetcherStarterNoCache
 YbPrefetcherStarterWithCache
@@ -208,6 +215,7 @@ YbQueryDiagnosticsParams
 YbQueryDiagnosticsPgss
 YbQueryDiagnosticsStatusType
 YbQueryState
+YbQueuedMessage
 YbRange
 YbRegisterOuterMatchFn_t
 YbRelationAttrsProcessingState
