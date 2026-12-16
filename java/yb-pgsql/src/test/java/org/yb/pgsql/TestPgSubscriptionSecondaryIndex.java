@@ -21,7 +21,7 @@ import java.util.Map;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
-import org.yb.YBTestRunner;
+import org.yb.YBParameterizedTestRunner;
 import org.yb.client.TestUtils;
 
 /**
@@ -36,10 +36,14 @@ import org.yb.client.TestUtils;
  * recreates the mini-cluster, so a single class holding all of them runs up
  * against the per-class fork timeout.
  */
-@RunWith(value = YBTestRunner.class)
+@RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionSecondaryIndex extends BasePgSubscriptionApplyTest {
   /** Per-tablet count of IntentsDB writes; one or more for each index touched. */
   private static final String INDEX_WRITES_METRIC = "intentsdb_rocksdb_write_self";
+
+  public TestPgSubscriptionSecondaryIndex(String replicaIdentity) {
+    super(replicaIdentity);
+  }
 
   @Override
   protected Map<String, String> getTServerFlags() {

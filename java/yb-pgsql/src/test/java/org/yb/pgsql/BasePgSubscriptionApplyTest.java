@@ -25,6 +25,7 @@ import java.util.Objects;
 
 import org.junit.After;
 import org.junit.Before;
+import org.junit.runners.Parameterized;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.yb.client.TestUtils;
@@ -41,6 +42,10 @@ import org.yb.util.BuildTypeUtil;
  * The cluster is recreated for every test method, which caps how many tests one
  * class can hold inside the per-class fork timeout; hence several small classes
  * over this base.
+ *
+ * A subclass run with YBParameterizedTestRunner runs each test under every
+ * publisher replica identity in replicaIdentities(), applied to the tables a
+ * test does not pin to one.
  */
 public abstract class BasePgSubscriptionApplyTest extends BasePgSubscriptionLifecycleTest {
   private static final Logger LOG = LoggerFactory.getLogger(BasePgSubscriptionApplyTest.class);
@@ -49,6 +54,23 @@ public abstract class BasePgSubscriptionApplyTest extends BasePgSubscriptionLife
 
   protected Connection pubConn;
   protected Connection subConn;
+
+  /** The replica identity of the tables a test does not pin to one. */
+  protected final String replicaIdentity;
+
+  protected BasePgSubscriptionApplyTest() {
+    this("FULL");
+  }
+
+  protected BasePgSubscriptionApplyTest(String replicaIdentity) {
+    this.replicaIdentity = replicaIdentity;
+  }
+
+  @Parameterized.Parameters(name = "{0}")
+  public static List<String> replicaIdentities() {
+    // Not CHANGE, YB's default: pgoutput refuses to stream it.
+    return Arrays.asList("DEFAULT", "FULL");
+  }
 
   @Override
   protected int getInitialNumTServers() {
@@ -119,10 +141,7 @@ public abstract class BasePgSubscriptionApplyTest extends BasePgSubscriptionLife
    *                   INDEX) on the given Statement
    */
   protected void createReplicatedTable(String tableName, TableCreator creator) throws Exception {
-    // YB defaults to REPLICA IDENTITY CHANGE which pgoutput doesn't support.
-    // Use FULL so the publisher sends all columns in old tuples for
-    // UPDATEs/DELETEs, avoiding replica identity column mismatch issues.
-    createReplicatedTable(tableName, "FULL", creator);
+    createReplicatedTable(tableName, replicaIdentity, creator);
   }
 
   /**

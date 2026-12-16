@@ -20,7 +20,7 @@ import java.util.List;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
-import org.yb.YBTestRunner;
+import org.yb.YBParameterizedTestRunner;
 
 /**
  * End-to-end tests for YugabyteDB logical replication (pg_subscription).
@@ -36,8 +36,12 @@ import org.yb.YBTestRunner;
  * mini-cluster, so one class holding all of them would exceed the per-class
  * fork timeout.
  */
-@RunWith(value = YBTestRunner.class)
+@RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscription extends BasePgSubscriptionApplyTest {
+  public TestPgSubscription(String replicaIdentity) {
+    super(replicaIdentity);
+  }
+
   // ===================================================================
   //  Tests
   // ===================================================================
@@ -197,7 +201,9 @@ public class TestPgSubscription extends BasePgSubscriptionApplyTest {
   /**
    * Tables without a primary key cannot be addressed by a ybctid derived from
    * the replicated tuple; the apply worker locates the row with a plan-based
-   * scan and uses the storage ybctid it returns.
+   * scan and uses the storage ybctid it returns.  Under DEFAULT such a table
+   * has no replica identity, so the publisher refuses UPDATE and DELETE, as on
+   * PG.
    */
   @Test
   public void testTableWithoutPrimaryKey() throws Exception {
@@ -208,6 +214,16 @@ public class TestPgSubscription extends BasePgSubscriptionApplyTest {
     execOnPublisher(
         "INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, 'y'), (4, 'w'), (5, 'v')");
     waitForRowCount("t", 5);
+
+    if (replicaIdentity.equals("DEFAULT")) {
+      try (Statement stmt = pubConn.createStatement()) {
+        runInvalidQuery(stmt, "UPDATE t SET b = 'z' WHERE a = 2",
+                        "does not have a replica identity and publishes updates");
+        runInvalidQuery(stmt, "DELETE FROM t WHERE a = 1",
+                        "does not have a replica identity and publishes deletes");
+      }
+      return;
+    }
 
     // Several changes in a row, each needing its own lookup: every one restarts
     // the underlying DocDB scan, and a scan that instead resumed where the
@@ -236,7 +252,7 @@ public class TestPgSubscription extends BasePgSubscriptionApplyTest {
    */
   @Test
   public void testFullIdentityLookupBySecondaryIndexWithNull() throws Exception {
-    createReplicatedTable("t", stmt -> {
+    createReplicatedTable("t", "FULL", stmt -> {
       stmt.execute("CREATE TABLE t (a INT, b TEXT)");
       stmt.execute("CREATE INDEX t_a ON t (a)");
     });
