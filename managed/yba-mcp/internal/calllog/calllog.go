@@ -33,13 +33,16 @@ type Entry struct {
 
 // Status of the last CLI run of a tool call.
 const (
-	StatusRan    = "ran"     // the CLI exited with ExitCode
-	StatusKilled = "killed"  // the CLI started and was killed (timeout, cancel)
-	StatusNotRun = "not_run" // no CLI started: a check refused the call, or no slot was free
+	StatusRan    = "ran"    // the CLI exited with ExitCode
+	StatusKilled = "killed" // the CLI started and was killed (timeout, cancel)
+	// No CLI started: a check refused the call, no slot was free, the output came from the
+	// cache, or the tool runs no CLI (yba_list_targets, yba_search_commands).
+	StatusNotRun = "not_run"
 )
 
 // Logger writes entries to Path. A file over MaxSize is renamed to Path.1, and older files
-// move up to Path.<Keep-1>, so Keep files are kept in all.
+// move up to Path.<Keep-1>, so Keep files are kept in all. The lock is per process: two
+// servers that rotate the same file at once can lose one rotated file.
 type Logger struct {
 	Path    string
 	MaxSize int64

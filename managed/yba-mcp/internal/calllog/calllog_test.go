@@ -44,7 +44,9 @@ func TestRotationKeepsFiveFiles(t *testing.T) {
 			t.Errorf("%s has mode %v", n, fi.Mode().Perm())
 		}
 	}
-	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o700 {
-		t.Errorf("log dir: %v %v", fi.Mode().Perm(), err)
+	if fi, err := os.Stat(dir); err != nil {
+		t.Errorf("log dir: %v", err)
+	} else if fi.Mode().Perm() != 0o700 {
+		t.Errorf("log dir has mode %v", fi.Mode().Perm())
 	}
 }

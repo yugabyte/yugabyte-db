@@ -78,8 +78,9 @@ func clientName(ss *mcp.ServerSession) string {
 }
 
 // modelArgs reads the target, command, and flag names that the model passed. A refused call
-// can hold a secret under any name or in a command word, so values come only from a built
-// argv (noteArgs), and a command word that is not a plain name is not logged.
+// can hold a secret under any name, in a flag name or in a command word, so values come only
+// from a built argv (noteArgs), and a flag name or command word that is not a plain name is not
+// logged.
 func modelArgs(raw json.RawMessage) calllog.Entry {
 	var a struct {
 		Target  string         `json:"target"`
@@ -90,7 +91,13 @@ func modelArgs(raw json.RawMessage) calllog.Entry {
 	var flags map[string]any
 	if len(a.Flags) > 0 {
 		flags = make(map[string]any, len(a.Flags))
+		odd := 0
 		for n := range a.Flags {
+			if !flagWordRE.MatchString(n) {
+				// Keys must stay apart, so each odd name gets its own number.
+				odd++
+				n = fmt.Sprintf("<name not logged %d>", odd)
+			}
 			flags[n] = notLogged
 		}
 	}
@@ -104,6 +111,9 @@ func modelArgs(raw json.RawMessage) calllog.Entry {
 
 // commandWordRE matches a CLI command name, such as storage-config.
 var commandWordRE = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
+
+// flagWordRE matches a flag name as the model may write it, such as --backup-location.
+var flagWordRE = regexp.MustCompile(`^-{0,2}[A-Za-z][A-Za-z0-9_-]*$`)
 
 // secretNameRE catches secret-like flag names that SecretFlags does not list.
 var secretNameRE = regexp.MustCompile(`(?i)password|secret|token|api-?key`)

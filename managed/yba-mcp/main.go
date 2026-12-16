@@ -85,7 +85,8 @@ func serveCmd(args []string) {
 		"at least 8000; keep it under the AI client's limit")
 	callLog := fs.String("call-log", calllog.DefaultPath, "local log of every tool call; "+
 		"empty turns it off")
-	rate := fs.Int("rate-limit", 60, "max CLI calls per target per minute; 0 turns it off")
+	rate := fs.Int("rate-limit", 60, "max CLI calls per target per minute in this process; "+
+		"0 turns it off")
 	_ = fs.Parse(args)
 	if *maxResult < server.MinResult {
 		log.Fatalf("--max-result must be at least %d", server.MinResult)
