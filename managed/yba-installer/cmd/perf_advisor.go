@@ -31,6 +31,9 @@ type perfAdvisorDirectories struct {
 	// path is not optional - without it the binary is present but will not start.
 	YsqlDumpPath    string
 	YsqlDumpLibPath string
+	// EntropySecurityLocation is the java.security override the JVM loads outside FIPS mode; see
+	// common.NonBlockingEntropySecurity.
+	EntropySecurityLocation string
 }
 
 type PerfAdvisor struct {
@@ -45,6 +48,7 @@ func newPerfAdvisorDirectories(version string) perfAdvisorDirectories {
 		SystemdFileLocation:      common.SystemdDir + "/yb-perf-advisor.service",
 		ConfFileLocation:         common.GetSoftwareRoot() + "/perf-advisor/conf/overrides.properties",
 		MetricExportConfLocation: common.GetSoftwareRoot() + "/perf-advisor/conf/metrics-export.yml",
+		EntropySecurityLocation:  common.GetSoftwareRoot() + "/perf-advisor/conf/entropy.security",
 		templateFileName:         "yb-installer-perf-advisor.yml",
 		// GetSoftwareRoot returns /opt/yugabyte/software/
 		PABin:           common.GetSoftwareRoot() + "/perf-advisor/backend/bin",

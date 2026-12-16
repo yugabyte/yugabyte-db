@@ -97,6 +97,12 @@ services:
                 type: none
                 {{ end }}
 
+  # Seeds SecureRandom from /dev/urandom outside FIPS mode; see common.NonBlockingEntropySecurity.
+  - name: perfAdvisorEntropySecurity
+    fileName: "{{ .EntropySecurityLocation }}"
+    contents: |
+      securerandom.strongAlgorithms=NativePRNGNonBlocking:SUN
+
   - name: perfAdvisorService
     fileName: "{{ .SystemdFileLocation }}"
     contents: |
@@ -115,8 +121,10 @@ services:
       Environment="JAVA_HOME={{ installVersionDir }}/jdk-17.0.21.1+2-jre/"
       # ysql_dump links against YugabyteDB's own C++ runtime, shipped in the same bundle.
       Environment="LD_LIBRARY_PATH={{ .YsqlDumpLibPath }}"
-      # BouncyCastle dlopen()s the native libraries it unpacks, so they cannot go to a noexec /tmp.
-      Environment="JAVA_OPTS=-Dorg.bouncycastle.native.loader.install_dir={{ .DataDir }}/bcnative"
+      # install_dir: BouncyCastle dlopen()s the native libraries it unpacks, so they cannot go to
+      # a noexec /tmp. cpu_variant=java keeps BouncyCastle off RDSEED; see
+      # common.BCNativeJavaOnlyFlag.
+      Environment="JAVA_OPTS=-Dorg.bouncycastle.native.cpu_variant=java -Djava.security.properties={{ .EntropySecurityLocation }} -Dorg.bouncycastle.native.loader.install_dir={{ .DataDir }}/bcnative"
 
       ExecStart=/bin/sh -c "{{ .PABin }}/perf-advisor \
         --spring.config.additional-location=file:{{ .ConfFileLocation }}"
