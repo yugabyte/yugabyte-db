@@ -1849,6 +1849,10 @@ OpId Log::GetLatestEntryOpId() const {
   return last_synced_entry_op_id_.load(boost::memory_order_acquire);
 }
 
+OpId Log::GetLatestDurableOpId() const {
+  return last_durable_entry_op_id_.load(std::memory_order_acquire);
+}
+
 WalEntryState Log::WalState(const OpId& op_id) {
   if (op_id > GetLatestEntryOpId()) {
     // Still queued, a fsync now would not cover it.
@@ -2421,6 +2425,7 @@ Status Log::LoadQuiescentMarker(const std::vector<std::string>& wal_dir_files) {
   quiescent_marker_op_id_.store(op_id, boost::memory_order_release);
   last_appended_entry_op_id_ = op_id;
   last_synced_entry_op_id_.store(op_id, boost::memory_order_release);
+  last_durable_entry_op_id_.store(op_id, std::memory_order_release);
   last_appended_entry_hybrid_time_ = HybridTime(marker.hybrid_time());
   last_appended_entry_time_ = marker.entry_time();
   // Segments are numbered after the ones that the marker replaced.
