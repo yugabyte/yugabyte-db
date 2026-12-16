@@ -59,6 +59,8 @@ class PgSessionGuard;
     (AlterPublicationAddTables) \
     (AlterTable) \
     (StartTableBackfill) \
+    (AbortTableBackfill) \
+    (GetTableBackfillStatus) \
     (CreateDatabase) \
     (CreateReplicationSlot) \
     (CreateTable) \

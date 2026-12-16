@@ -84,6 +84,7 @@ CATALOG_HEADERS := \
 	pg_subscription_rel.h \
 	pg_yb_catalog_version.h \
 	pg_yb_migration.h \
+	pg_yb_online_schema_change.h \
 	pg_yb_profile.h \
 	pg_yb_role_profile.h \
 	pg_yb_tablegroup.h \

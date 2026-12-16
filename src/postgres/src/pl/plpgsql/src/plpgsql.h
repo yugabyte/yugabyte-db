@@ -1338,5 +1338,10 @@ extern int	plpgsql_yyparse(PLpgSQL_stmt_block **plpgsql_parse_result_p, yyscan_t
 
 /* YB declarations */
 extern void yb_plpgsql_txn_restart_cb(void *arg);
+extern void yb_plpgsql_estate_setup_for_analysis(PLpgSQL_execstate *estate,
+												 PLpgSQL_function *func);
+/* Exported: the backend finds it with load_external_function. */
+extern PGDLLEXPORT Node *yb_plpgsql_single_return_expr(Oid fnOid,
+													   const char **why);
 
 #endif							/* PLPGSQL_H */

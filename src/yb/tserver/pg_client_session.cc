@@ -2385,11 +2385,45 @@ class PgClientSession::Impl {
       const PgStartTableBackfillRequestPB& req,
       PgStartTableBackfillResponsePB* resp,
       rpc::RpcContext* context) {
+    std::optional<TransactionMetadata> txn;
+    std::optional<SubTransactionId> sub_txn;
+    if (req.has_options()) {
+      RETURN_NOT_OK(SetupSessionForDdl(
+          /* use_regular_transaction_block= */ true, req.options(), context->GetClientDeadline()));
+      const auto* metadata = VERIFY_RESULT(GetDdlTransactionMetadata(
+          /* use_transaction= */ true, /* use_regular_transaction_block= */ true,
+          context->GetClientDeadline(),
+          IsTxnUsingTableLocks(req.options().using_table_locks_globally()), GetDeferReadPoint(req),
+          req.options().origination_ht()));
+      if (metadata) {
+        txn = *metadata;
+        sub_txn = req.options().active_sub_transaction_id();
+      }
+    }
     return client_.StartTableBackfill(
         PgObjectId::GetYbTableIdFromPB(req.source_table_id()),
-        req.target_table_oid(), req.transform_fn_oid(),
-        req.backfill_timestamp(), req.pg_job_id(),
+        PgObjectId::GetYbTableIdFromPB(req.target_table_id()), req.transform_fn_oid(),
+        req.backfill_timestamp(), req.pg_job_id(), txn, sub_txn, context->GetClientDeadline());
+  }
+
+  Status AbortTableBackfill(
+      const PgAbortTableBackfillRequestPB& req,
+      PgAbortTableBackfillResponsePB* resp,
+      rpc::RpcContext* context) {
+    return client_.AbortTableBackfill(
+        PgObjectId::GetYbTableIdFromPB(req.source_table_id()), req.pg_job_id(),
         context->GetClientDeadline());
+  }
+
+  Status GetTableBackfillStatus(
+      const PgGetTableBackfillStatusRequestPB& req,
+      PgGetTableBackfillStatusResponsePB* resp,
+      rpc::RpcContext* context) {
+    *resp->mutable_job_status() = VERIFY_RESULT(client_.GetTableBackfillStatus(
+        PgObjectId::GetYbTableIdFromPB(req.source_table_id()),
+        req.pg_job_id(),
+        context->GetClientDeadline()));
+    return Status::OK();
   }
 
   Status CreateTablegroup(
