@@ -37,6 +37,9 @@ import org.apache.commons.io.FileUtils;
 import org.junit.AfterClass;
 import org.junit.Assume;
 import org.junit.Before;
+import org.junit.BeforeClass;
+import org.junit.Test;
+import org.junit.runners.Parameterized;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.yb.client.IsInitDbDoneResponse;
@@ -79,30 +82,23 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSubscriptionLifecy
   // (or timed out) test and recreate both clusters.
   private static boolean lastTestSucceeded = true;
 
-  // Tests that run but are known to fail with a YugabyteDB publisher and subscriber, for reasons
-  // already understood and tracked outside this suite.  Reported as skipped so the suite stays
-  // green; set YB_TAP_RUN_KNOWN_FAILURES=1 to run them.
+  // Files skipped whole, because they fail with a YugabyteDB publisher and subscriber.  Set
+  // YB_TAP_RUN_KNOWN_FAILURES=1 to run them.  030 and 100 die before they can report the rest of
+  // their results; the others are to become TODO blocks in ports, once a run shows which of
+  // their assertions fail.
   private static final Map<String, String> KNOWN_FAILURES = new TreeMap<>();
   static {
-    KNOWN_FAILURES.put("003_constraints", "column trigger (#6)");
-    KNOWN_FAILURES.put("013_partition",
-        "replica trigger records INSERT for UPDATE (#11, #14)");
-    KNOWN_FAILURES.put("020_messages",
-        "expects 'logical decoding messages are not supported', which no build emits");
-    KNOWN_FAILURES.put("027_nosuperuser", "hash partitioning (#7)");
+    KNOWN_FAILURES.put("003_constraints", "a column trigger on the subscriber");
+    KNOWN_FAILURES.put("013_partition", "a replica trigger records INSERT for an UPDATE");
+    KNOWN_FAILURES.put("027_nosuperuser", "hash partitioning");
     KNOWN_FAILURES.put("030_origin",
         "a YugabyteDB publisher ignores origin = none (yb_decode.c never calls FilterByOrigin), "
-        + "so A <-> B sends each row back to where it came from; then no conflict reports "
-        + "(#34102)");
-    KNOWN_FAILURES.put("031_column_list", "#9, #25");
-    KNOWN_FAILURES.put("037_except",
-        "#1, then 'getting logical slot changes is unavailable' (slot query API is off)");
+        + "so A <-> B sends each row back to where it came from");
+    KNOWN_FAILURES.put("031_column_list", "column lists on partitions");
+    KNOWN_FAILURES.put("037_except", "the slot query API is off");
     KNOWN_FAILURES.put("100_bugs",
-        "UNLOGGED tables are logged, so FOR ALL TABLES checks their replica identity (#3), "
-        + "then REPLICA IDENTITY USING INDEX, which YugabyteDB does not support");
-    KNOWN_FAILURES.put("207_yb_tablesync_resume_snapshot",
-        "on a MiniCluster the apply worker is held again before it answers the resumed "
-        + "tablesync worker on all 10 restarts (#2); passes on yugabyted clusters");
+        "UNLOGGED tables are logged, so FOR ALL TABLES checks their replica identity, then "
+        + "REPLICA IDENTITY USING INDEX, which YugabyteDB does not support");
   }
 
   private static final Pattern PLAN_RE =
@@ -129,15 +125,48 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSubscriptionLifecy
   }
 
   // One tserver: 206 builds connection strings for other nodes by swapping only the host, which
-  // reaches nothing in a MiniCluster where every tserver has its own port too.
+  // reaches nothing in a MiniCluster where every tserver has its own port too.  206 then skips.
   @Override
   protected int getInitialNumTServers() {
     return 1;
   }
 
-  // The replica identity a cluster's new tables get.  The publisher's is the variable under test.
-  protected String publisherReplicaIdentity() {
-    return "DEFAULT";
+  private final String tapTest;
+
+  protected BasePgSubscriptionTapTest(String tapTest) {
+    this.tapTest = tapTest;
+  }
+
+  @Parameterized.Parameters(name = "{0}")
+  public static List<Object[]> parameters() {
+    return discoverTapTests();
+  }
+
+  @Test
+  public void testTap() throws Exception {
+    runTapTest(tapTest);
+  }
+
+  /**
+   * The replica identity the publisher's new tables get, which is the variable under test: each
+   * subclass runs every file under one of them.  The subscriber's tables stay DEFAULT; their
+   * replica identity does not affect apply.
+   */
+  protected abstract String publisherReplicaIdentity();
+
+  // Without IPC::Run every file fails with "no TAP plan"; say what is missing once instead.
+  @BeforeClass
+  public static void checkPerl() throws Exception {
+    Process p = new ProcessBuilder(perl(), "-MIPC::Run", "-e1").redirectErrorStream(true).start();
+    if (!p.waitFor(60, TimeUnit.SECONDS) || p.exitValue() != 0) {
+      fail("The subscriber TAP tests need perl's IPC::Run: install it (dnf install perl-IPC-Run) "
+           + "or point YB_TAP_PERL at a perl that has it");
+    }
+  }
+
+  private static String perl() {
+    String perl = System.getenv("YB_TAP_PERL");
+    return perl == null || perl.isEmpty() ? "perl" : perl;
   }
 
   /** Extra ysql_pg_conf_csv settings for the subscriber only. */
@@ -345,12 +374,8 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSubscriptionLifecy
     new File(testDir, "tmp_check").mkdirs();
     new File(testDir, "log").mkdirs();
 
-    String perl = System.getenv("YB_TAP_PERL");
-    if (perl == null || perl.isEmpty()) {
-      perl = "perl";
-    }
     List<String> cmd = new ArrayList<>();
-    cmd.add(perl);
+    cmd.add(perl());
     cmd.add("-I" + new File(PG_TAP_DIR.getParentFile(), "perl"));
     cmd.add("-I" + YB_TAP_DIR);
     // -M runs before the script body, so Cluster->new() is patched before the test calls it.
