@@ -494,7 +494,11 @@ RelationFindReplTupleSeq(Relation rel, LockTupleMode lockmode,
 retry:
 	found = false;
 
-	/* YB: the scan was just begun and is never retried (see below). */
+	/*
+	 * YB: no rescan of a YB scan.  table_rescan reaches heap_rescan, which
+	 * resets a heap read stream a YB scan doesn't have, and crashes.  The scan
+	 * was just begun and is never retried (see below).
+	 */
 	if (!IsYBRelation(rel))
 		table_rescan(scan, NULL);
 
@@ -1438,7 +1442,7 @@ CheckSubscriptionTargetRel(Oid relid, char remoterelkind,
 }
 
 /*
- * YB: materialize a slot into a HeapTuple for the trigger functions.  They
+ * Materialize a slot into a HeapTuple for the trigger functions.  They
  * assert exactly one of (tupleid, fdw_trigtuple) is valid and a YB slot has no
  * ctid, so t_self is left invalid and carries the ybctid, as in the normal YB
  * executor path.  *tid points at that t_self; free the tuple if *shouldFree.
@@ -1460,7 +1464,7 @@ YbBuildTriggerTupleFromSlot(TupleTableSlot *searchslot,
 }
 
 /*
- * YB: return true if any primary key column differs between the old and new
+ * Return true if any primary key column differs between the old and new
  * tuples of a replicated UPDATE.  updatedCols cannot answer it: on this path it
  * holds every column the publisher sent, which always includes the key.
  * Compared by image, as the stored and the replicated value of a varlena differ
@@ -1496,7 +1500,7 @@ YbReplPrimaryKeyChanged(Relation rel,
 }
 
 /*
- * YB: remove the row's secondary index entries - a DocDB row write does not.
+ * Remove the row's secondary index entries - a DocDB row write does not.
  * oldYbctid must be the storage ybctid: it is a key column of every non-unique
  * index, so a zero would write tombstones keyed on 0 and leave the real entries
  * behind.  The delete leaf gets it as a side effect of YBCExecuteDelete, hence
@@ -1519,7 +1523,7 @@ YbReplDeleteIndexTuples(ResultRelInfo *resultRelInfo, Datum oldYbctid,
 }
 
 /*
- * YB: apply a replicated INSERT, returning the indexes needing recheck.
+ * Apply a replicated INSERT, returning the indexes needing recheck.
  * Separate from ExecSimpleRelationInsert so that body stays a one-line branch
  * and merges textually.  All three leaves rely on worker.c building a fresh
  * EState per change (create_edata_for_relation / finish_edata), which makes the
@@ -1537,7 +1541,7 @@ YbExecSimpleRelationInsert(ResultRelInfo *resultRelInfo, EState *estate,
 	slot->tts_tableOid = RelationGetRelid(rel);
 
 	/*
-	 * YB: a conflicting row raises DocDB's duplicate-key error, so the apply
+	 * A conflicting row raises DocDB's duplicate-key error, so the apply
 	 * fails and retries as on PG, but without upstream's insert_exists report
 	 * and conflict counter (#34102).  That includes a transaction resent after
 	 * a worker restart: no durable apply progress is recorded yet, so a
@@ -1556,7 +1560,7 @@ YbExecSimpleRelationInsert(ResultRelInfo *resultRelInfo, EState *estate,
 }
 
 /*
- * YB: apply has no ModifyTable plan; an empty one makes every plan-derived
+ * Apply has no ModifyTable plan; an empty one makes every plan-derived
  * step in YBCExecuteUpdate a no-op.  Read-only - unconstify at the call site
  * rather than handing out a mutable process-wide plan.
  */
@@ -1566,7 +1570,7 @@ static const ModifyTable yb_repl_mt_plan = {
 };
 
 /*
- * YB: the columns YBCExecuteUpdate may write for a replicated UPDATE.  Key
+ * The columns YBCExecuteUpdate may write for a replicated UPDATE.  Key
  * columns are excluded - bound via ybctid, and YBCExecuteUpdate asserts
  * updatedCols names none.  whole_row is the trigger / stored-generated case;
  * spelling the set out beats the InvalidAttrNumber sentinel, which would bind
@@ -1595,7 +1599,7 @@ YbReplUpdatedCols(Relation rel, Bitmapset *updatedCols, bool whole_row)
 }
 
 /*
- * YB: update the secondary indexes for a replicated UPDATE of a row that was
+ * Update the secondary indexes for a replicated UPDATE of a row that was
  * read, as an SQL UPDATE does: the planner's affected-entity map, built here
  * per row since apply has no plan, and the old and new values decide which
  * indexes it touches, so one none of whose columns changed is skipped.  The
@@ -1650,7 +1654,7 @@ YbReplUpdateIndexTuples(ResultRelInfo *resultRelInfo, EState *estate,
 }
 
 /*
- * YB: apply a replicated UPDATE to a DocDB-backed relation, returning the
+ * Apply a replicated UPDATE to a DocDB-backed relation, returning the
  * indexes needing recheck.  See YbExecSimpleRelationInsert on why this is a
  * separate function.
  */
@@ -1674,7 +1678,7 @@ YbExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo, EState *estate,
 	searchslot->tts_tableOid = RelationGetRelid(rel);
 	slot->tts_tableOid = RelationGetRelid(rel);
 	/*
-	 * YB: for a routed partition this maps the root's columns to the leaf's
+	 * For a routed partition this maps the root's columns to the leaf's
 	 * attribute numbers (PG16+), which matters for a leaf that had a column
 	 * dropped.
 	 */
@@ -1723,7 +1727,7 @@ YbExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo, EState *estate,
 	else
 	{
 		/*
-		 * YB: an unread row may be missing, which only the write's
+		 * An unread row may be missing, which only the write's
 		 * rows-affected count reveals; canSetTag requests that count, at the
 		 * cost of a synchronous write instead of a batched one.
 		 */
@@ -1764,7 +1768,7 @@ YbExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo, EState *estate,
 }
 
 /*
- * YB: apply a replicated DELETE to a DocDB-backed relation.  See
+ * Apply a replicated DELETE to a DocDB-backed relation.  See
  * YbExecSimpleRelationInsert on why this is a separate function.
  */
 static bool
@@ -1779,7 +1783,7 @@ YbExecSimpleRelationDelete(ResultRelInfo *resultRelInfo, EState *estate,
 	searchslot->tts_tableOid = RelationGetRelid(rel);
 
 	/*
-	 * YB: for an unread row (zero ybctid) YBCExecuteDelete derives the ybctid
+	 * For an unread row (zero ybctid) YBCExecuteDelete derives the ybctid
 	 * and requests the rows-affected count, which tells a missing row apart.
 	 */
 	row_deleted = YBCExecuteDelete(rel, searchslot, NIL,
@@ -1789,8 +1793,8 @@ YbExecSimpleRelationDelete(ResultRelInfo *resultRelInfo, EState *estate,
 								   false,	/* persist_missing_row */
 								   estate);
 
-	if (YBCRelInfoHasSecondaryIndices(resultRelInfo))
-		/* YB: YBCExecuteDelete stored the row's ybctid on searchslot. */
+	if (row_deleted && YBCRelInfoHasSecondaryIndices(resultRelInfo))
+		/* YBCExecuteDelete stored the row's ybctid on searchslot. */
 		YbReplDeleteIndexTuples(resultRelInfo, TABLETUPLE_YBCTID(searchslot),
 								searchslot, estate);
 
