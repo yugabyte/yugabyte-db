@@ -1037,6 +1037,8 @@ Status AsyncAddServerTask::PrepareRequest(int attempt) {
 //  Class AsyncRemoveServerTask.
 // ============================================================================
 Status AsyncRemoveServerTask::PickReplica() {
+  // Until a tablet report names the new leader, the master still has the stepped-down peer as
+  // leader: send to its nominated successor instead.
   if (!expected_leader_uuid_.empty()) {
     auto leader = tablet_->GetLeader();
     if (!leader.ok() || (*leader)->permanent_uuid() == change_config_ts_uuid_) {
