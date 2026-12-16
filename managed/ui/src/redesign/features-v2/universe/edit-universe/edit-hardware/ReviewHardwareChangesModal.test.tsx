@@ -148,13 +148,15 @@ function renderReview(
 }
 
 describe('ReviewHardwareChangesModal', () => {
-  it('enables both radios and defaults to rolling when both options are available', () => {
+  it('hides full move behind "Show other option" and defaults to rolling', () => {
     const { onConfirm } = renderReview();
 
-    expect(screen.getByTestId('hardware-rolling-restart')).not.toBeDisabled();
-    expect(screen.getByTestId('hardware-migrate-nodes')).not.toBeDisabled();
     expect(screen.getByTestId('hardware-rolling-restart')).toBeChecked();
     expect(screen.getByTestId('hardware-delay-seconds-input')).toBeInTheDocument();
+    expect(screen.queryByTestId('hardware-migrate-nodes')).not.toBeInTheDocument();
+    expect(screen.getByTestId('edit-hardware-confirm-and-apply')).toHaveTextContent(
+      'rollingRestartCta'
+    );
 
     fireEvent.click(screen.getByTestId('edit-hardware-confirm-and-apply'));
     expect(onConfirm).toHaveBeenCalledWith(
@@ -162,42 +164,86 @@ describe('ReviewHardwareChangesModal', () => {
     );
   });
 
-  it('shows full-move info and hides options when only FULL_MOVE is available', () => {
+  it('reveals full move with a warning tag, and hiding it falls back to rolling', () => {
+    renderReview();
+
+    fireEvent.click(screen.getByTestId('hardware-toggle-other-option'));
+    expect(screen.getByText('hideOtherOption')).toBeInTheDocument();
+    expect(screen.getByTestId('hardware-migrate-nodes')).not.toBeDisabled();
+    expect(screen.getByText('takesSeveralHours')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('hardware-migrate-nodes'));
+    expect(screen.getByTestId('edit-hardware-confirm-and-apply')).toHaveTextContent(
+      'migrateNodesCta'
+    );
+
+    fireEvent.click(screen.getByTestId('hardware-toggle-other-option'));
+    expect(screen.queryByTestId('hardware-migrate-nodes')).not.toBeInTheDocument();
+    expect(screen.getByTestId('hardware-rolling-restart')).toBeChecked();
+  });
+
+  it('preselects full move and shows a disabled resize row when only FULL_MOVE is available', () => {
     const { onConfirm } = renderReview({
       resizeOptions: [ResizeUpdateOption.FULL_MOVE]
     });
 
-    expect(screen.getByTestId('hardware-alert')).toHaveAttribute('data-variant', 'info');
-    expect(screen.getByText('fullMoveInfo')).toBeInTheDocument();
+    expect(screen.getByTestId('hardware-migrate-nodes')).toBeChecked();
+    expect(screen.getByTestId('hardware-resize-nodes-disabled')).toBeDisabled();
     expect(screen.queryByTestId('hardware-rolling-restart')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('hardware-migrate-nodes')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('hardware-toggle-other-option')).not.toBeInTheDocument();
+    expect(screen.queryByText('availableAt')).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId('edit-hardware-confirm-and-apply'));
     expect(onConfirm).toHaveBeenCalledWith(expect.objectContaining({ strategy: 'migrate' }));
   });
 
-  it('keeps options when only SMART_RESIZE is available and shows delay', () => {
+  it('shows when the resize cool-down ends', () => {
+    renderReview({
+      resizeOptions: [ResizeUpdateOption.FULL_MOVE],
+      resizeRestrictions: [
+        'Resize cooldown in AWS (5 hours) is still active, retry in 10 minute(s)'
+      ]
+    });
+
+    expect(screen.getByText('availableAt')).toBeInTheDocument();
+  });
+
+  it('shows only rolling, without the toggle, when only SMART_RESIZE is available', () => {
     renderReview({
       resizeOptions: [ResizeUpdateOption.SMART_RESIZE]
     });
 
-    expect(screen.getByTestId('hardware-migrate-nodes')).toBeDisabled();
+    expect(screen.queryByTestId('hardware-migrate-nodes')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('hardware-toggle-other-option')).not.toBeInTheDocument();
     expect(screen.getByTestId('hardware-rolling-restart')).not.toBeDisabled();
     expect(screen.getByTestId('hardware-delay-seconds-input')).toBeInTheDocument();
   });
 
-  it('shows non-restart info and hides options for SMART_RESIZE_NON_RESTART only', () => {
+  it('shows a static resize card for SMART_RESIZE_NON_RESTART only', () => {
     const { onConfirm } = renderReview({
       resizeOptions: [ResizeUpdateOption.SMART_RESIZE_NON_RESTART]
     });
 
-    expect(screen.getByTestId('hardware-alert')).toHaveAttribute('data-variant', 'info');
-    expect(screen.getByText('nonRestartInfo')).toBeInTheDocument();
+    expect(screen.getByTestId('hardware-non-restart-resize')).toBeInTheDocument();
     expect(screen.queryByTestId('hardware-rolling-restart')).not.toBeInTheDocument();
     expect(screen.queryByTestId('hardware-delay-seconds-input')).not.toBeInTheDocument();
+    expect(screen.getByTestId('edit-hardware-confirm-and-apply')).toHaveTextContent('resizeNodes');
 
     fireEvent.click(screen.getByTestId('edit-hardware-confirm-and-apply'));
     expect(onConfirm).toHaveBeenCalledWith(expect.objectContaining({ strategy: 'rolling' }));
+  });
+
+  it('shows the resize card and keeps the toggle when FULL_MOVE and NON_RESTART are both available', () => {
+    renderReview({
+      resizeOptions: [ResizeUpdateOption.FULL_MOVE, ResizeUpdateOption.SMART_RESIZE_NON_RESTART]
+    });
+
+    expect(screen.getByTestId('hardware-non-restart-resize')).toBeInTheDocument();
+    expect(screen.queryByTestId('hardware-rolling-restart')).not.toBeInTheDocument();
+    expect(screen.getByTestId('edit-hardware-confirm-and-apply')).toHaveTextContent('resizeNodes');
+
+    fireEvent.click(screen.getByTestId('hardware-toggle-other-option'));
+    expect(screen.getByTestId('hardware-migrate-nodes')).toBeInTheDocument();
   });
 
   it('shows RF1 warning instead of online description when RF is 1', () => {
@@ -206,6 +252,9 @@ describe('ReviewHardwareChangesModal', () => {
     expect(screen.getByTestId('hardware-alert')).toHaveAttribute('data-variant', 'error');
     expect(screen.getByText('rollingRestartRf1Warning')).toBeInTheDocument();
     expect(screen.getByText('restartNodes')).toBeInTheDocument();
+    expect(screen.getByTestId('edit-hardware-confirm-and-apply')).toHaveTextContent(
+      'restartNodesCta'
+    );
     expect(screen.queryByText('rollingRestartDescription')).not.toBeInTheDocument();
     expect(screen.getByTestId('hardware-delay-seconds-input')).toBeInTheDocument();
   });
@@ -227,7 +276,7 @@ describe('ReviewHardwareChangesModal', () => {
     expect(screen.getByTestId('hardware-resize-options-loading')).toBeInTheDocument();
     expect(screen.queryByTestId('hardware-rolling-restart')).not.toBeInTheDocument();
     expect(screen.queryByTestId('hardware-migrate-nodes')).not.toBeInTheDocument();
-    expect(screen.queryByText('universeUpdateOptions')).not.toBeInTheDocument();
+    expect(screen.queryByText('updateMethod')).not.toBeInTheDocument();
   });
 
   it('disables confirm when no options are available', () => {
@@ -242,6 +291,7 @@ describe('ReviewHardwareChangesModal', () => {
   it('passes migrate strategy when user selects migrate', () => {
     const { onConfirm } = renderReview();
 
+    fireEvent.click(screen.getByTestId('hardware-toggle-other-option'));
     fireEvent.click(screen.getByTestId('hardware-migrate-nodes'));
     fireEvent.click(screen.getByTestId('edit-hardware-confirm-and-apply'));
 
