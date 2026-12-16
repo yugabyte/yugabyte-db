@@ -128,7 +128,7 @@ static void CopyFromBinaryStart(CopyFromState cstate, TupleDesc tupDesc);
 static void CopyFromBinaryEnd(CopyFromState cstate);
 
 /* YB declarations */
-static void YbCommitCopyBatch(void);
+static void YbCommitCopyBatch(bool has_more_tuples);
 
 
 /*
@@ -1743,10 +1743,7 @@ yb_process_more_batches:
 		 * When CopyFrom method is called, we are already inside a transaction block
 		 * and relevant transaction state properties have been previously set.
 		 */
-		if (has_more_tuples)
-			YbCommitCopyBatch();
-		else
-			YBCommitTransactionIntermediate();
+		YbCommitCopyBatch(has_more_tuples);
 
 		/*
 		 * Update progress of the COPY command as well.
@@ -2335,18 +2332,20 @@ ClosePipeFromProgram(CopyFromState cstate)
 }
 
 /*
- * YB: Commit the YB transaction of a batch of a batched COPY, keeping the
- * locks it holds.
+ * YB: Commit the YB transaction of a batch of a batched COPY.  If more batches
+ * follow, keep the locks it holds.
  *
  * DocDB releases a transaction's object locks when it commits, but the local
- * lock table still shows them as held, so taking them again would not reach
- * the tserver.  Carry them across the commit with session locks, so that a
- * DDL that conflicts with them waits for the whole COPY.
+ * lock table still shows them as held: a LockAcquire would stop at the local
+ * entry and never reach the tserver.  So carry them across the commit with
+ * session locks, then send them to the tserver directly for the new
+ * transaction, so that a DDL that conflicts with them waits for the whole
+ * COPY.
  */
 static void
-YbCommitCopyBatch(void)
+YbCommitCopyBatch(bool has_more_tuples)
 {
-	if (YBGetObjectLockMode() != YB_OBJECT_LOCK_ENABLED)
+	if (!has_more_tuples || YBGetObjectLockMode() != YB_OBJECT_LOCK_ENABLED)
 	{
 		YBCommitTransactionIntermediate();
 		return;
