@@ -274,6 +274,16 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
   }
 
   /** Returns the count of pgoutput replication slots on the publisher. */
+  /** Failed tablesync attempts reported for the subscription. */
+  private long syncErrorCount(String subName) throws Exception {
+    try (Statement stmt = subConn.createStatement();
+         ResultSet rs = stmt.executeQuery(
+             "SELECT sync_error_count FROM pg_stat_subscription_stats "
+             + "WHERE subname = '" + subName + "'")) {
+      return rs.next() ? rs.getLong(1) : 0;
+    }
+  }
+
   private int getReplicationSlotCount() throws Exception {
     try (Statement stmt = pubConn.createStatement();
          ResultSet rs = stmt.executeQuery(
@@ -431,8 +441,8 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
      * The initial copy and the tablesync worker's state machine up to
      * SYNCDONE are covered here.  The final SYNCDONE -> READY transition is
      * performed by the apply worker based on the publisher's safe_time and
-     * is only reachable with the HT-based state machine (later in this
-     * stack), which extends this check to state 'r'.
+     * is only reachable with the HT-based state machine (#41064), which
+     * extends this check to state 'r'.
      */
     waitForTableState(SUB_NAME, "t", 's');
 
@@ -467,7 +477,8 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
     waitForWorkerPid(SUB_NAME);
 
     // The copy fails and rolls back, so only the pre-existing row is present.
-    Thread.sleep(15000);
+    TestUtils.waitFor(() -> syncErrorCount(SUB_NAME) >= 1,
+                      LIFECYCLE_TIMEOUT_MS, POLL_INTERVAL_MS);
     try (Statement stmt = subConn.createStatement();
          ResultSet rs = stmt.executeQuery("SELECT count(*) FROM t")) {
       assertTrue(rs.next());

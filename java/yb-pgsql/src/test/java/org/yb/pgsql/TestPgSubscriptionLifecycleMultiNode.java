@@ -715,6 +715,50 @@ public class TestPgSubscriptionLifecycleMultiNode
     assertTrue(subscriptionEnabledOnNode(0));
   }
 
+  /**
+   * REFRESH removing a table whose tablesync origin does not exist must not
+   * lock pg_replication_origin.  A YB object lock carries no lock tag type,
+   * so locking origin 0 would be an AccessExclusiveLock on the catalog
+   * itself, which waits for every RowExclusiveLock on it: a tablesync worker
+   * creating or advancing its origin holds one until commit.
+   */
+  @Test
+  public void testRefreshDropsMissingOriginWithoutLock() throws Exception {
+    // No tablesync worker starts, so the tables stay in INIT with no origin.
+    restartWithPgConf("max_sync_workers_per_subscription=0");
+    createPublishedTable("t1");
+    createPublishedTable("t2");
+    try (Statement pub = pubConn.createStatement();
+         Statement sub = subConn.createStatement()) {
+      pub.execute("CREATE PUBLICATION " + PUB_NAME + " FOR TABLE t1, t2");
+      sub.execute(createSubscriptionSql(SUB_NAME, PUB_NAME, true /* copyData */));
+    }
+    TestUtils.waitFor(() -> nodesStreamingForSubscription() == 1,
+                      CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+    assertEquals("i", relState("t1"));
+
+    // The REFRESH runs on the owner: elsewhere it refuses to remove a table
+    // that is not yet synchronized.
+    int owner = findApplyWorkerNode();
+    try (Statement pub = pubConn.createStatement();
+         Connection holder = nodeConn(owner, SUB_DB);
+         Statement holderStmt = holder.createStatement();
+         Connection ownerConn = nodeConn(owner, SUB_DB);
+         Statement ownerStmt = ownerConn.createStatement()) {
+      pub.execute("ALTER PUBLICATION " + PUB_NAME + " DROP TABLE t1");
+
+      holder.setAutoCommit(false);
+      holderStmt.execute(
+          "LOCK TABLE pg_replication_origin IN ROW EXCLUSIVE MODE");
+
+      ownerStmt.execute("SET statement_timeout = '10s'");
+      ownerStmt.execute("ALTER SUBSCRIPTION " + SUB_NAME
+                        + " REFRESH PUBLICATION");
+      holder.rollback();
+    }
+    assertEquals("t1 must be removed", null, relState("t1"));
+  }
+
   /** Whether the worker with this pid on node waits for a lock. */
   private boolean waitingForLock(int tserverIdx, int pid) throws Exception {
     try (Connection conn = nodeConn(tserverIdx, SUB_DB);
