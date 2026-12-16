@@ -364,13 +364,13 @@ is_index_only_attribute_nums(List *colrefs, IndexOptInfo *indexinfo,
  * Where a scan clause is evaluated. Index filters run before table filters,
  * which run before local filters.
  */
-typedef enum YbPushdownGroup
+typedef enum YbFilterStage
 {
-	YB_PUSHDOWN_IDX,
-	YB_PUSHDOWN_REL,
-	YB_PUSHDOWN_LOCAL,
-	YB_PUSHDOWN_NUM_GROUPS
-} YbPushdownGroup;
+	YB_FILTER_STAGE_INDEX,
+	YB_FILTER_STAGE_TABLE,
+	YB_FILTER_STAGE_LOCAL,
+	YB_NUM_FILTER_STAGES
+} YbFilterStage;
 
 /*
  * yb_extract_pushdown_quals
@@ -394,8 +394,8 @@ typedef enum YbPushdownGroup
  *	  idx_colrefs may be NULL if the indexinfo is NULL.
  *    - relid is the OID of the relation being scanned.
  *
- * A clause goes to the earliest group that can evaluate it, except that a
- * non-leakproof clause moves to the last later group holding a clause of lower
+ * A clause goes to the earliest stage that can evaluate it, except that a
+ * non-leakproof clause moves to the last later stage holding a clause of lower
  * security_level, such as a row-level security policy qual that cannot be
  * pushed down. So a pushable clause can land in local_quals, and a clause the
  * index covers can land in rel_remote_quals.
@@ -413,33 +413,33 @@ yb_extract_pushdown_quals(List *restrictinfo_list,
 						  Bitmapset *non_pushable_attnums)
 {
 	int			nclauses = list_length(restrictinfo_list);
-	YbPushdownGroup *groups;
+	YbFilterStage *stages;
 	List	  **clause_colrefs;
-	Index		min_security[YB_PUSHDOWN_NUM_GROUPS];
+	Index		min_security[YB_NUM_FILTER_STAGES];
 	ListCell   *lc;
 	int			i;
 
 	if (nclauses == 0)
 		return;
 
-	groups = palloc(nclauses * sizeof(YbPushdownGroup));
+	stages = palloc(nclauses * sizeof(YbFilterStage));
 	clause_colrefs = palloc0(nclauses * sizeof(List *));
-	for (int g = 0; g < YB_PUSHDOWN_NUM_GROUPS; g++)
+	for (int g = 0; g < YB_NUM_FILTER_STAGES; g++)
 		min_security[g] = UINT_MAX;
 
-	/* Pass 1: group by pushability. */
+	/* Pass 1: assign each clause a stage by pushability. */
 	i = 0;
 	foreach(lc, restrictinfo_list)
 	{
 		RestrictInfo *ri = lfirst_node(RestrictInfo, lc);
 		List	   *colrefs = NIL;
 		bool		pushable;
-		YbPushdownGroup group;
+		YbFilterStage stage;
 
 		/* ignore pseudoconstants */
 		if (ri->pseudoconstant)
 		{
-			groups[i++] = YB_PUSHDOWN_NUM_GROUPS;
+			stages[i++] = YB_NUM_FILTER_STAGES;
 			continue;
 		}
 
@@ -474,7 +474,7 @@ yb_extract_pushdown_quals(List *restrictinfo_list,
 		}
 
 		if (!pushable)
-			group = YB_PUSHDOWN_LOCAL;
+			stage = YB_FILTER_STAGE_LOCAL;
 		/*
 		 * If there are both main and secondary (index) relations,
 		 * determine one to pushdown the condition. It is more efficient
@@ -483,30 +483,30 @@ yb_extract_pushdown_quals(List *restrictinfo_list,
 		 */
 		else if (indexinfo == NULL ||
 				 !is_index_only_attribute_nums(colrefs, indexinfo, bitmapindex))
-			group = YB_PUSHDOWN_REL;
+			stage = YB_FILTER_STAGE_TABLE;
 		else
-			group = YB_PUSHDOWN_IDX;
+			stage = YB_FILTER_STAGE_INDEX;
 
-		groups[i] = group;
+		stages[i] = stage;
 		clause_colrefs[i] = colrefs;
-		min_security[group] = Min(min_security[group], ri->security_level);
+		min_security[stage] = Min(min_security[stage], ri->security_level);
 		i++;
 	}
 
 	/*
 	 * Pass 2: a non-leakproof clause must not run before a clause of lower
 	 * security_level, such as a row-level security policy qual (see
-	 * order_qual_clauses). The groups run in order, so move such a clause to
-	 * the last later group that holds a lower-level clause.
+	 * order_qual_clauses). The stages run in order, so move such a clause to
+	 * the last later stage that holds a lower-level clause.
 	 */
 	i = 0;
 	foreach(lc, restrictinfo_list)
 	{
 		RestrictInfo *ri = lfirst_node(RestrictInfo, lc);
 		Node	   *qual = actual_clauses ? (Node *) ri->clause : (Node *) ri;
-		YbPushdownGroup group = groups[i];
+		YbFilterStage stage = stages[i];
 
-		if (group == YB_PUSHDOWN_NUM_GROUPS)
+		if (stage == YB_NUM_FILTER_STAGES)
 		{
 			i++;
 			continue;
@@ -514,24 +514,24 @@ yb_extract_pushdown_quals(List *restrictinfo_list,
 
 		if (!ri->leakproof)
 		{
-			for (int g = group + 1; g < YB_PUSHDOWN_NUM_GROUPS; g++)
+			for (int g = stage + 1; g < YB_NUM_FILTER_STAGES; g++)
 			{
 				if (min_security[g] < ri->security_level)
-					group = g;
+					stage = g;
 			}
 		}
 
-		switch (group)
+		switch (stage)
 		{
-			case YB_PUSHDOWN_IDX:
+			case YB_FILTER_STAGE_INDEX:
 				*idx_colrefs = list_concat(*idx_colrefs, clause_colrefs[i]);
 				*idx_remote_quals = lappend(*idx_remote_quals, qual);
 				break;
-			case YB_PUSHDOWN_REL:
+			case YB_FILTER_STAGE_TABLE:
 				*rel_colrefs = list_concat(*rel_colrefs, clause_colrefs[i]);
 				*rel_remote_quals = lappend(*rel_remote_quals, qual);
 				break;
-			case YB_PUSHDOWN_LOCAL:
+			case YB_FILTER_STAGE_LOCAL:
 				*local_quals = lappend(*local_quals, qual);
 				break;
 			default:
@@ -540,7 +540,7 @@ yb_extract_pushdown_quals(List *restrictinfo_list,
 		i++;
 	}
 
-	pfree(groups);
+	pfree(stages);
 	pfree(clause_colrefs);
 }
 
