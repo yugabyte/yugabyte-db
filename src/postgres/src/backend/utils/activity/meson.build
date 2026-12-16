@@ -35,3 +35,8 @@ wait_event = static_library('wait_event_names',
 )
 
 backend_link_with += wait_event
+
+# YB
+backend_sources += files(
+  'yb_terminated_queries.c',
+)

@@ -71,6 +71,20 @@ catalog_headers = [
   'pg_subscription_rel.h',
 ]
 
+# YB catalogs.  They are kept in the same order as CATALOG_HEADERS in the
+# Makefile: genbki.pl checks @yb_ordered_syscaches against the syscache IDs,
+# which follow this order.
+catalog_headers += [
+  'pg_yb_catalog_version.h',
+  'pg_yb_migration.h',
+  'pg_yb_profile.h',
+  'pg_yb_role_profile.h',
+  'pg_yb_tablegroup.h',
+  'pg_yb_logical_client_version.h',
+  'pg_yb_invalidation_messages.h',
+  'pg_yb_password_history.h',
+]
+
 # The .dat files we need can just be listed alphabetically.
 bki_data = [
   'pg_aggregate.dat',
@@ -98,6 +112,14 @@ bki_data = [
   'pg_ts_parser.dat',
   'pg_ts_template.dat',
   'pg_type.dat',
+]
+
+# YB catalog data
+bki_data += [
+  'pg_yb_catalog_version.dat',
+  'pg_yb_logical_client_version.dat',
+  'pg_yb_migration.dat',
+  'pg_yb_tablegroup.dat',
 ]
 bki_data_f = files(bki_data)
 
@@ -144,6 +166,23 @@ generated_catalog_headers = custom_target('generated_catalog_headers',
 )
 
 generated_headers += generated_catalog_headers.to_list()
+
+# YB: yb_postgres.bki, used by initdb in YB mode.
+yb_bki = custom_target('yb_postgres.bki',
+  output: 'yb_postgres.bki',
+  input: input,
+  depend_files: bki_data_f + catalog_pm,
+  build_by_default: true,
+  install: true,
+  install_dir: dir_data,
+  command: [
+    perl,
+    files('../../backend/catalog/yb_genbki.pl'),
+    '--include-path=@SOURCE_ROOT@/src/include',
+    '--set-version=' + pg_version_major.to_string(),
+    '--output=@OUTDIR@', '--bki-only', '@INPUT@'
+  ],
+)
 
 # autoconf generates the file there, ensure we get a conflict
 generated_sources_ac += {'src/include/catalog': output_files + ['bki-stamp']}

@@ -41,6 +41,11 @@ common_sources = files(
   'wchar.c',
 )
 
+# YB
+common_sources += files(
+  'pg_yb_common.c',
+)
+
 if ssl.found()
   common_sources += files(
     'cryptohash_openssl.c',
@@ -74,11 +79,26 @@ ryu_cflags = []
 
 ryu_cflags += cflags_no_decl_after_statement
 
+# YB: strip build-machine-private switches from the CC/CPPFLAGS/CFLAGS values
+# pg_config reports, like YB_PG_COMPILER_CONFIG_SANITIZER in Makefile.
+yb_val_cc = var_cc
+yb_val_cppflags = var_cppflags
+yb_val_cflags = var_cflags
+yb_sanitizer = get_option('yb_pg_compiler_config_sanitizer')
+if yb_sanitizer.length() > 0
+  yb_val_cc = run_command(yb_sanitizer + ['--cc'] + cc.cmd_array(),
+    check: true).stdout()
+  yb_val_cppflags = run_command(yb_sanitizer + var_cppflags.split(),
+    check: true).stdout()
+  yb_val_cflags = run_command(yb_sanitizer + var_cflags.split(),
+    check: true).stdout()
+endif
+
 config_info_sources = files('config_info.c',)
 config_info_cflags = [
-  '-DVAL_CC="@0@"'.format(var_cc),
-  '-DVAL_CPPFLAGS="@0@"'.format(var_cppflags),
-  '-DVAL_CFLAGS="@0@"'.format(var_cflags),
+  '-DVAL_CC="@0@"'.format(yb_val_cc),
+  '-DVAL_CPPFLAGS="@0@"'.format(yb_val_cppflags),
+  '-DVAL_CFLAGS="@0@"'.format(yb_val_cflags),
   '-DVAL_CFLAGS_SL="@0@"'.format(var_cflags_sl),
   '-DVAL_LDFLAGS="@0@"'.format(var_ldflags),
   '-DVAL_LDFLAGS_EX="@0@"'.format(var_ldflags_ex),

@@ -53,6 +53,7 @@ plpgsql = shared_module('plpgsql',
   plpgsql_sources,
   c_pch: pch_postgres_h,
   include_directories: include_directories('.'),
+  link_args: ['-L' + yb_lib_dir, '-lyb_pggate'],  # YB
   kwargs: pg_mod_args,
 )
 pl_targets += plpgsql

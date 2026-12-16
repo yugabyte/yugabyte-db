@@ -67,3 +67,15 @@ backend_sources += files(
   'tqueue.c',
   'tstoreReceiver.c',
 )
+
+# YB
+backend_sources += files(
+  'nodeYbBatchedNestloop.c',
+  'nodeYbBitmapIndexscan.c',
+  'nodeYbBitmapTablescan.c',
+  'nodeYbSeqscan.c',
+  'ybExpr.c',
+  'ybFunction.c',
+  'ybModifyTable.c',
+  'ybOptimizeModifyTable.c',
+)

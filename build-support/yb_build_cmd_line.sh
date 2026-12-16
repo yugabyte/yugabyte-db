@@ -97,6 +97,9 @@ Build options:
 
   --skip-pg-parquet
     Skip pg_parquet extension build.
+  --pg-meson
+    Build PostgreSQL with Meson instead of configure and make (same as YB_PG_USE_MESON=1).
+    Needs meson on PATH or in YB_MESON.  Run with --clean-postgres when switching either way.
   --skip-extra-pg-extensions
     Skip building the extra (non-essential) PG extensions documentdb, pg_parquet,
     and postgresql_anonymizer.  This also skips the shared pgrx (Rust) build,
@@ -678,6 +681,9 @@ parse_yb_build_cmd_line() {
       ;;
       --skip-pg-parquet)
         export YB_SKIP_PG_PARQUET_BUILD=1
+      ;;
+      --pg-meson)
+        export YB_PG_USE_MESON=1
       ;;
       --skip-extra-pg-extensions)
         export YB_SKIP_EXTRA_PG_EXTENSIONS=1

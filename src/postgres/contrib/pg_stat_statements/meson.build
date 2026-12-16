@@ -12,6 +12,9 @@ endif
 
 pg_stat_statements = shared_module('pg_stat_statements',
   pg_stat_statements_sources,
+  # YB
+  link_args: ['-L' + yb_lib_dir, '-lserver_process', '-lyb_pggate_webserver',
+    '-lhdr_histogram'],
   kwargs: contrib_mod_args + {
     'dependencies': contrib_mod_args['dependencies'],
   },
@@ -20,20 +23,18 @@ contrib_targets += pg_stat_statements
 
 install_data(
   'pg_stat_statements.control',
-  'pg_stat_statements--1.4.sql',
-  'pg_stat_statements--1.12--1.13.sql',
-  'pg_stat_statements--1.11--1.12.sql',
-  'pg_stat_statements--1.10--1.11.sql',
-  'pg_stat_statements--1.9--1.10.sql',
-  'pg_stat_statements--1.8--1.9.sql',
-  'pg_stat_statements--1.7--1.8.sql',
-  'pg_stat_statements--1.6--1.7.sql',
-  'pg_stat_statements--1.5--1.6.sql',
-  'pg_stat_statements--1.4--1.5.sql',
-  'pg_stat_statements--1.3--1.4.sql',
-  'pg_stat_statements--1.2--1.3.sql',
-  'pg_stat_statements--1.1--1.2.sql',
-  'pg_stat_statements--1.0--1.1.sql',
+  # YB: Makefile installs YB upgrade scripts in place of some upstream ones.
+  'pg_stat_statements--1.13-yb-1.0.sql',
+  'pg_stat_statements--1.10-yb-2.2--1.13-yb-1.0.sql',
+  'pg_stat_statements--1.10-yb-2.1--1.13-yb-1.0.sql',
+  'pg_stat_statements--1.10-yb-2.2.sql',
+  'pg_stat_statements--1.10-yb-2.1--1.10-yb-2.2.sql',
+  'pg_stat_statements--1.10-yb-2.1.sql',
+  'pg_stat_statements--1.10-yb-1.0.sql',
+  'pg_stat_statements--1.10-yb-2.0--1.10-yb-2.1.sql',
+  'pg_stat_statements--1.10-yb-1.0--1.10-yb-2.0.sql',
+  'pg_stat_statements--1.6-yb-1.0--1.10-yb-1.0.sql',
+  'pg_stat_statements--1.6--1.6-yb-1.0.sql',
   kwargs: contrib_data_args,
 )
 

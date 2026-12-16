@@ -852,6 +852,12 @@ else
   ldap = dependency('ldap', method: 'pkg-config', required: false)
   ldap_r = ldap
 
+  # YB: thirdparty's OpenLDAP 2.4 has no ldap.pc, so pkg-config finds the
+  # system libldap, which crashes yb-tserver at exit.  Search the library
+  # directories instead, as configure does.
+  ldap = not_found_dep
+  ldap_r = ldap
+
   # Before 2.5 openldap didn't have a pkg-config file, and it might not be
   # installed
   if not ldap.found()
@@ -3351,6 +3357,49 @@ if not nlsopt.disabled()
     cdata.set('ENABLE_NLS', 1)
   endif
 endif
+
+
+
+###############################################################
+# YB: YugabyteDB build integration
+###############################################################
+
+# The server and several frontend programs include YB headers from the
+# YugabyteDB source tree (src/yb) and its build tree (generated headers), and
+# link YB C++ libraries from the build tree.
+yb_build_root = get_option('yb_build_root')
+if yb_build_root == ''
+  error('yb_build_root must be set to the YugabyteDB build root')
+endif
+if not have_cxx
+  error('a C++ compiler is required to link against the YB C++ libraries')
+endif
+yb_src_root = fs.parent(fs.parent(meson.project_source_root()))
+yb_lib_dir = yb_build_root / 'lib'
+
+# CPPFLAGS rather than CFLAGS: PGXS puts its -I$(includedir_server) ahead of
+# CPPFLAGS but after CFLAGS, so this keeps extensions built against an
+# installed tree on the installed copies of the yb headers.
+cppflags += ['-I' + yb_build_root / 'src', '-I' + yb_src_root / 'src']
+
+ldflags += '-Wl,-rpath,' + yb_lib_dir
+
+# YB compiles with -Wall -Werror plus the flags build_postgres.py passes in
+# c_args, not with PG's warning set: YB code is not clean against
+# -Wstrict-prototypes, -Wdeclaration-after-statement, -Wmissing-prototypes,
+# -Wmissing-variable-declarations or -Werror=vla.  The configure path drops
+# PG's set the same way, when build_postgres.py rewrites CFLAGS in
+# Makefile.global.
+cflags_warn = []
+cxxflags_warn = []
+
+# Executables that link YB C++ libraries take yb_exe_link_args (e.g. static
+# tcmalloc) after them, like YB_PG_EXE_LD_FLAGS_AFTER_YB_LIBS in the makefiles.
+yb_exe_link_args = get_option('yb_exe_link_args')
+
+# For frontend programs that link libyb_util, as the makefiles do.
+yb_util_exe_dep = declare_dependency(
+  link_args: ['-L' + yb_lib_dir, '-lyb_util'] + yb_exe_link_args)
 
 
 

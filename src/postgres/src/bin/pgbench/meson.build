@@ -25,9 +25,14 @@ if host_system == 'windows'
     '--FILEDESC', 'pgbench - a simple program for running benchmark tests'])
 endif
 
-pgbench = executable('pgbench',
+# YB: installed as ysql_bench, with YB metrics export
+yb_ysql_bench_dep = declare_dependency(
+  link_args: ['-L' + yb_lib_dir, '-lserver_process', '-lyb_pggate_util',
+    '-lysql_bench_metrics_handler', '-lyb_util'] + yb_exe_link_args)
+
+pgbench = executable('ysql_bench',
   pgbench_sources,
-  dependencies: [frontend_code, libpq, thread_dep],
+  dependencies: [frontend_code, libpq, thread_dep, yb_ysql_bench_dep],
   include_directories: include_directories('.'),
   c_pch: pch_postgres_fe_h,
   c_args: host_system == 'windows' ? ['-DFD_SETSIZE=1024'] : [],

@@ -16,6 +16,8 @@ endif
 
 postgres_fdw = shared_module('postgres_fdw',
   postgres_fdw_sources,
+  # YB
+  link_args: ['-L' + yb_lib_dir, '-lyb_pggate', '-lyb_pggate_util'],
   kwargs: contrib_mod_args + {
     'dependencies': contrib_mod_args['dependencies'] + [libpq],
   },

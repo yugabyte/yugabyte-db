@@ -12,6 +12,7 @@ endif
 
 file_fdw = shared_module('file_fdw',
   file_fdw_sources,
+  link_args: ['-L' + yb_lib_dir, '-lyb_pggate'],  # YB
   kwargs: contrib_mod_args,
 )
 contrib_targets += file_fdw

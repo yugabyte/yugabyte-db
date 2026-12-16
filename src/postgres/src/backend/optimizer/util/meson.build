@@ -17,3 +17,9 @@ backend_sources += files(
   'tlist.c',
   'var.c',
 )
+
+# YB
+backend_sources += files(
+  'yb_merge_scan.c',
+  'ybplan.c',
+)
