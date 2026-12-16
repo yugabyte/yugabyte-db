@@ -70,28 +70,22 @@ GetTupleTransactionInfo(TupleTableSlot *localslot, TransactionId *xmin,
 	Datum		xminDatum;
 	bool		isnull;
 
-	xminDatum = slot_getsysattr(localslot, MinTransactionIdAttributeNumber,
-								&isnull);
-	*xmin = DatumGetTransactionId(xminDatum);
-	Assert(!isnull);
-
 	/*
-	 * YB: a DocDB row has no xmin.  Its slot holds a tuple formed by
-	 * heap_form_tuple, whose datum length header shares storage with t_xmin,
-	 * so the value read above is the tuple's length header, not a
-	 * transaction: looking it up would return the commit time and origin of
-	 * an unrelated local transaction.  Report none, as when
-	 * track_commit_timestamp is off; *_origin_differs is then never reported
-	 * for a YB relation.  Every apply target is one, as temporary relations
-	 * are refused.  TODO: read the origin and commit time from the row's
-	 * DocDB write instead.
+	 * YB: a DocDB row has no xmin, so there's no commit timestamp to report.
+	 * TODO: read the origin and commit time from the row's DocDB write.
 	 */
 	if (IsYugaByteEnabled())
 	{
+		*xmin = InvalidTransactionId;
 		*localorigin = InvalidReplOriginId;
 		*localts = 0;
 		return false;
 	}
+
+	xminDatum = slot_getsysattr(localslot, MinTransactionIdAttributeNumber,
+								&isnull);
+	*xmin = DatumGetTransactionId(xminDatum);
+	Assert(!isnull);
 
 	/*
 	 * The commit timestamp data is not available if track_commit_timestamp is
