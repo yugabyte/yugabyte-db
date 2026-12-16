@@ -136,7 +136,6 @@
 #include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
-#include "utils/catcache.h"
 #include "utils/datum.h"
 #include "utils/fmgroids.h"
 #include "utils/guc_hooks.h"
@@ -2467,7 +2466,6 @@ bool		yb_disable_parallel_query_in_ddl = true;
 bool		yb_enable_advanced_index_cond_fold = true;
 bool		yb_enable_pg_subscription = false;
 int			yb_insert_on_conflict_read_batch_size = 1024;
-int			yb_subscription_reread_interval_ms = 10000; /* 10 s */
 int			yb_subscription_takeover_probe_interval_ms = 60000; /* 60 s */
 bool		yb_enable_fkey_catcache = true;
 bool		yb_enable_fkey_batched_docdb_lookup_when_types_mismatch = true;
@@ -11713,26 +11711,6 @@ YbSubscriptionAdvisoryLockId(Oid subid)
 						 subid,
 						 /* objsubid= */ 2);
 	return GetYBAdvisoryLockId(tag);
-}
-
-/*
- * Catch a background worker's catalog state up between transactions, as
- * PostgresMain does before each statement and a background worker never
- * does: reset the catalog read time in legacy catalog mode, and refresh the
- * caches to the shared catalog version where AcceptInvalidationMessages will
- * not (without object locking or invalidation messages).  Call it outside a
- * transaction.
- */
-void
-YbEnsureFreshCatalog(void)
-{
-	if (!IsYugaByteEnabled())
-		return;
-
-	if (YBCIsLegacyModeForCatalogOps())
-		YbInvalidateCatalogSnapshot();
-	if (!YbUsingObjectLocksLocally() || !YbIsInvalidationMessageEnabled())
-		YbMaybeRefreshCache();
 }
 
 /*

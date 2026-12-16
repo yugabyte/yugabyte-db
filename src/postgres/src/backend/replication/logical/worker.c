@@ -304,7 +304,6 @@
 
 /* YB includes */
 #include "pg_yb_utils.h"
-#include "utils/catcache.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 
 #define NAPTIME_PER_CYCLE 1000	/* max sleep time between cycles (1s) */
@@ -650,15 +649,8 @@ static void on_exit_clear_xact_state(int code, Datum arg);
  */
 #define YB_SUBSCRIPTION_LOCK_ATTEMPTS 3
 
-static void yb_force_subscription_reread(void);
 static void yb_apply_worker_onexit(int code, Datum arg);
 static void yb_acquire_subscription_lock(void);
-
-/*
- * YB: the shared catalog version read just before this worker last read its
- * subscription.  The apply loop re-reads once the shared version differs.
- */
-static uint64_t yb_subscription_read_catalog_version = 0;
 
 /*
  * Form the origin name for the subscription.
@@ -760,12 +752,6 @@ begin_replication_step(void)
 
 	if (!IsTransactionState())
 	{
-		/*
-		 * YB: else the worker keeps acting on relations as they were before
-		 * another session's DDL.
-		 */
-		YbEnsureFreshCatalog();
-
 		StartTransactionCommand();
 		maybe_reread_subscription();
 	}
@@ -4091,9 +4077,6 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 	ErrorContextCallback errcallback;
 	RetainDeadTuplesData rdt_data = {0};
 
-	/* YB declarations */
-	TimestampTz yb_last_sub_reread = GetCurrentTimestamp();
-
 	/*
 	 * Init the ApplyMessageContext which we clean up after each replication
 	 * protocol message.
@@ -4266,25 +4249,6 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 			 * now.
 			 */
 			AcceptInvalidationMessages();
-
-			/* YB: cross-node DDL sends no sinval; re-read on version change. */
-			if (IsYugaByteEnabled())
-			{
-				TimestampTz now = GetCurrentTimestamp();
-
-				if (TimestampDifferenceExceeds(yb_last_sub_reread, now,
-											   yb_subscription_reread_interval_ms))
-				{
-					uint64_t	yb_catalog_version = YbGetSharedCatalogVersion();
-
-					if (yb_catalog_version != yb_subscription_read_catalog_version)
-					{
-						yb_force_subscription_reread();
-						yb_subscription_read_catalog_version = yb_catalog_version;
-					}
-					yb_last_sub_reread = now;
-				}
-			}
 
 			maybe_reread_subscription();
 
@@ -5182,10 +5146,6 @@ maybe_reread_subscription(void)
 		started_tx = true;
 	}
 
-	/* YB: else the pinned read time would re-cache the pre-change tuple. */
-	if (IsYugaByteEnabled())
-		YbInvalidateCatalogSnapshot();
-
 	newsub = GetSubscription(MyLogicalRepWorker->subid, true);
 
 	if (newsub)
@@ -5965,10 +5925,6 @@ InitializeLogRepWorker(void)
 	LockSharedObject(SubscriptionRelationId, MyLogicalRepWorker->subid, 0,
 					 AccessShareLock);
 
-	/* YB: read before the subscription, so a DDL in between still differs. */
-	if (IsYugaByteEnabled())
-		yb_subscription_read_catalog_version = YbGetSharedCatalogVersion();
-
 	MySubscription = GetSubscription(MyLogicalRepWorker->subid, true);
 
 	if (MySubscription)
@@ -6669,16 +6625,6 @@ yb_apply_worker_onexit(int code, Datum arg)
 	}
 }
 
-/* YB: drop this worker's subscription caches; the next lookup goes to storage. */
-static void
-yb_force_subscription_reread(void)
-{
-	YbInvalidateCatalogSnapshot();
-	CatalogCacheFlushCatalog(SubscriptionRelRelationId);
-	CatalogCacheFlushCatalog(SubscriptionRelationId);
-	MySubscriptionValid = false;
-}
-
 /*
  * YB: only the holder of the subscription's advisory lock streams.  Retry
  * briefly, then stand down.
@@ -6689,6 +6635,21 @@ yb_acquire_subscription_lock(void)
 	YbcAdvisoryLockId lock_id =
 		YbSubscriptionAdvisoryLockId(MySubscription->oid);
 	int			attempts = 0;
+
+	/*
+	 * Subscription DDL run on another node reaches this worker only as
+	 * invalidation messages applied by AcceptInvalidationMessages, which
+	 * needs object locking and invalidation messages.  Without them a
+	 * cross-node DISABLE or DROP would go unnoticed.
+	 */
+	if (!YbUsingObjectLocksLocally() || !YbIsInvalidationMessageEnabled())
+	{
+		ereport(WARNING,
+				(errmsg("logical replication apply worker for subscription \"%s\" is not started",
+						MySubscription->name),
+				 errdetail("Subscriptions require object locking and invalidation messages (ysql_yb_enable_invalidation_messages, in per-database catalog version mode).")));
+		proc_exit(0);
+	}
 
 	for (;;)
 	{

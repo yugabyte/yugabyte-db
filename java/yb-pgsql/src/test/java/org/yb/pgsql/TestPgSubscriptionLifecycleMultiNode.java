@@ -45,9 +45,8 @@ import org.yb.util.BuildTypeUtil;
  * launcher.c) and re-probes it on yb_subscription_takeover_probe_interval_ms
  * while another node owns it (10s here, see the base class); the worker's own
  * acquire (ApplyWorkerMain) stays the authoritative exclusion.  Subscription
- * DDL issued on another node also produces no sinval on the worker's node, so
- * the worker learns about it by re-reading pg_subscription on
- * yb_subscription_reread_interval_ms.  These tests cover all three.
+ * DDL issued on another node reaches the worker as invalidation messages,
+ * which it applies in its idle loop.  These tests cover all three.
  */
 @RunWith(value = YBTestRunner.class)
 public class TestPgSubscriptionLifecycleMultiNode
@@ -56,10 +55,14 @@ public class TestPgSubscriptionLifecycleMultiNode
       LoggerFactory.getLogger(TestPgSubscriptionLifecycleMultiNode.class);
 
   private static final int NUM_NODES = 3;
-  // Must comfortably exceed yb_subscription_reread_interval_ms and the
-  // test's yb_subscription_takeover_probe_interval_ms (both 10s).
+  // Must comfortably exceed the test's
+  // yb_subscription_takeover_probe_interval_ms (10s).
   private static final long CROSS_NODE_TIMEOUT_MS =
       BuildTypeUtil.adjustTimeout(60000);
+  // Time for another node's subscription DDL to reach the worker as
+  // invalidation messages: well under the takeover probe interval.
+  private static final long INVAL_TIMEOUT_MS =
+      BuildTypeUtil.adjustTimeout(5000);
   // Time allowed for a woken launcher to finish its scan, probe the
   // subscription's advisory lock, and decide not to start a worker.
   private static final long LOCK_LOSER_SETTLE_MS = 10000;
@@ -517,8 +520,7 @@ public class TestPgSubscriptionLifecycleMultiNode
 
   /**
    * DISABLE issued on a different node than the apply worker's must still stop
-   * the worker: no sinval reaches the worker's node, so this relies on the idle
-   * loop's periodic subscription re-read.
+   * the worker: the idle loop applies the DDL's invalidation messages.
    */
   @Test
   public void testCrossNodeDisableStopsWorker() throws Exception {
@@ -528,8 +530,7 @@ public class TestPgSubscriptionLifecycleMultiNode
     TestUtils.waitFor(() -> workerAliveOnNode(0),
                       CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
 
-    // Let the worker settle into its idle loop so the sinval-driven path
-    // (which only fires while transactions are running) is out of play.
+    // Let the worker settle into its idle loop.
     Thread.sleep(3000);
 
     LOG.info("Issuing DISABLE from node 1");
@@ -538,14 +539,14 @@ public class TestPgSubscriptionLifecycleMultiNode
       stmt.execute("ALTER SUBSCRIPTION " + SUB_NAME + " DISABLE");
     }
 
-    LOG.info("Waiting for the worker to exit via periodic re-read");
+    LOG.info("Waiting for the worker to exit");
     TestUtils.waitFor(() -> nodesRunningApplyWorker() == 0,
-                      CROSS_NODE_TIMEOUT_MS, POLL_INTERVAL_MS);
+                      INVAL_TIMEOUT_MS, POLL_INTERVAL_MS);
   }
 
   /**
    * DISABLE then DROP (with slot_name = NONE) issued on a different node: the
-   * worker exits on the DISABLE re-read, and DROP leaves no worker behind.
+   * worker exits on the DISABLE, and DROP leaves no worker behind.
    */
   @Test
   public void testCrossNodeDropStopsWorker() throws Exception {
@@ -656,8 +657,8 @@ public class TestPgSubscriptionLifecycleMultiNode
       sub.execute("DROP TABLE t");
     }
 
-    // Cache the enabled row in a session on a node other than the worker's,
-    // where the worker's sinval does not reach.  Wait out the DROP TABLE
+    // Cache the enabled row in a session on a node other than the worker's.
+    // Wait out the DROP TABLE
     // version bump first, so that its refresh comes before the row is cached.
     int cacheNode = (findApplyWorkerNode() + 1) % NUM_NODES;
     Thread.sleep(3000);
@@ -693,6 +694,25 @@ public class TestPgSubscriptionLifecycleMultiNode
       // Fails "while it is enabled" if the cached row was never refreshed.
       cachedStmt.execute("DROP SUBSCRIPTION " + SUB_NAME);
     }
+  }
+
+  /**
+   * Without invalidation messages, subscription DDL run on another node would
+   * never reach the worker, so no apply worker may start.
+   */
+  @Test
+  public void testNoWorkerWithoutInvalidationMessages() throws Exception {
+    // The tserver gflag must stay on with object locking; turn the GUC off
+    // in postgres only.
+    restartWithPgConf("yb_enable_invalidation_messages=false");
+    createSingleTableSubscription(false /* copyData */);
+
+    // Long enough for the launchers to start workers more than once
+    // (wal_retrieve_retry_interval is 5s).
+    Thread.sleep(2 * LOCK_LOSER_SETTLE_MS);
+    assertEquals("no worker may stream without invalidation messages",
+                 0, nodesStreamingForSubscription());
+    assertTrue(subscriptionEnabledOnNode(0));
   }
 
   /** Whether the worker with this pid on node waits for a lock. */

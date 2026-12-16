@@ -1316,10 +1316,7 @@ ApplyLauncherMain(Datum main_arg)
 		oldctx = MemoryContextSwitchTo(subctx);
 
 		/*
-		 * YB: Reset the catalog read time so the scan of pg_subscription
-		 * reads fresh data from DocDB.
-		 *
-		 * A committed subscription DDL asks the launcher to forget its probe
+		 * YB: A committed subscription DDL asks the launcher to forget its probe
 		 * times (AtEOXact_ApplyLauncher), so this cycle probes every
 		 * subscription owned elsewhere again instead of waiting out its
 		 * probe interval: after DISABLE and ENABLE, for example, the old
@@ -1336,7 +1333,6 @@ ApplyLauncherMain(Datum main_arg)
 				hash_destroy(yb_probe_times);
 				yb_probe_times = NULL;
 			}
-			YbInvalidateCatalogSnapshot();
 		}
 
 		/*

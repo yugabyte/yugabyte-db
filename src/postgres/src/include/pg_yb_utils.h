@@ -725,24 +725,12 @@ extern bool yb_disable_parallel_query_in_ddl;
 extern int	yb_insert_on_conflict_read_batch_size;
 
 /*
- * How often a logical replication apply worker re-reads its own subscription.
- * Cross-node subscription DDL raises no local sinval, so this bounds how long
- * a DISABLE or DROP goes unnoticed.  The worker checks the shared catalog
- * version on this cadence and skips the re-read while it is unchanged, which
- * is sound because every cross-node write to pg_subscription bumps the
- * version.
- */
-extern int	yb_subscription_reread_interval_ms;
-
-/*
  * How often a launcher re-probes the advisory lock of a subscription that
  * another node's apply worker owns, so it can take over if that owner dies.
  * Each probe is a no-wait lock acquire, a transactional write to the advisory
- * lock table, and every non-owning node pays it for every subscription, so
- * this is deliberately much longer than the worker's reread interval.  It
+ * lock table, and every non-owning node pays it for every subscription.  It
  * adds to the time the owner's lock takes to be freed: at once when the apply
- * worker exits, but only when its session expires when the whole node dies,
- * which took minutes in tests.
+ * worker exits, but only when its session expires when the whole node dies.
  */
 extern int	yb_subscription_takeover_probe_interval_ms;
 
@@ -2016,7 +2004,6 @@ extern void HandleExplicitRowLockStatus(YbcPgExplicitRowLockStatus status);
 
 extern YbcAdvisoryLockId GetYBAdvisoryLockId(LOCKTAG tag);
 extern YbcAdvisoryLockId YbSubscriptionAdvisoryLockId(Oid subid);
-extern void YbEnsureFreshCatalog(void);
 extern void YbResetCatalogReadState(void);
 extern void YbLockSubscriptionForUpdate(Oid subid);
 extern bool HandleStatusIgnoreSkipLocking(YbcStatus status);

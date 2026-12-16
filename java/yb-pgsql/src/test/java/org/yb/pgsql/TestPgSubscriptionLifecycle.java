@@ -37,7 +37,7 @@ import org.yb.util.BuildTypeUtil;
  * Tests for the logical replication apply-worker / launcher lifecycle.
  *
  * Validates:
- *  - Launcher detects new/dropped subscriptions (catalog read-time reset)
+ *  - Launcher detects new/dropped subscriptions
  *  - Tablesync with copy_data up to SYNCDONE, and its retry after a failed
  *    initial copy (stale origin cleanup)
  *  - Tables added with copy_data = false start READY
@@ -302,8 +302,7 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
 
   /**
    * Verifies that the launcher detects a newly created subscription and
-   * starts an apply worker.  Tests the catalog read-time reset in
-   * launcher.c:ApplyLauncherMain.
+   * starts an apply worker.
    */
   @Test
   public void testApplyWorkerLaunched() throws Exception {
