@@ -2366,6 +2366,7 @@ YbCommitCopyBatch(bool has_more_tuples)
 		YbHoldTxnObjectLocksForSession();
 		YBCommitTransactionIntermediate();
 		YbReacquireTxnObjectLocks();
+		YbReleaseAllSessionObjectLocks(ERROR);
 	}
 	PG_CATCH();
 	{

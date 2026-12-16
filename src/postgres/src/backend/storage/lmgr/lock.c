@@ -5475,8 +5475,9 @@ YbLockHeldOnObjectBySession(const LOCKTAG *locktag)
  * the transaction holds across such a commit.  They do it the way upstream
  * keeps a lock across CommitTransactionCommand (see DefineIndex): a session
  * lock, taken while the transaction still holds the same lock, covers the
- * commit.  After the commit, the new YB transaction takes the locks again and
- * the session locks are released, so the local lock table matches DocDB.
+ * commit.  After the commit, the new YB transaction takes the locks again, and
+ * the caller then releases the session locks with
+ * YbReleaseAllSessionObjectLocks, so the local lock table matches DocDB.
  *
  * One release-all request releases the session locks.  The tserver applies a
  * release after it returns, and only a release-all request is limited to the
@@ -5598,8 +5599,6 @@ YbReacquireTxnObjectLocks(void)
 											false /* is_session_lock */ ));
 	}
 	list_free_deep(tags);
-
-	YbReleaseAllSessionObjectLocks(ERROR);
 }
 
 #ifdef USE_ASSERT_CHECKING
