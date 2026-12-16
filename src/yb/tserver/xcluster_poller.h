@@ -167,11 +167,9 @@ class XClusterPoller : public XClusterAsyncExecutor {
       EXCLUDES(data_mutex_);
   void VerifyApplyChangesResponse(XClusterOutputClientResponse response);
   void HandleApplyChangesResponse(XClusterOutputClientResponse response) EXCLUDES(data_mutex_);
-  void UpdateSafeTime(HybridTime new_time);
   void InvalidateSafeTime();
   void UpdateSchemaVersionsForApply() EXCLUDES(schema_version_lock_);
   bool IsLeaderTermValid() REQUIRES(data_mutex_);
-  Status ProcessGetChangesResponseError(const cdc::GetChangesResponsePB& resp);
 
   void MarkReplicationPaused();
 
@@ -179,6 +177,48 @@ class XClusterPoller : public XClusterAsyncExecutor {
 
   void IncrementPollFailures();
 
+ protected:
+  // The hooks below let a subclass poll a stream that is not an xCluster stream and apply its
+  // changes differently. The implementations in this class are the xCluster ones. The hooks that
+  // require data_mutex_ must not block, because CompleteShutdown waits for data_mutex_, and must
+  // not call anything that takes it.
+
+  // The client to send GetChanges with. Null only for an xCluster poller created for a paused
+  // stream, which has no source client; DoPoll fails it once the stream is resumed.
+  virtual client::YBClient* GetChangesClient();
+
+  virtual Status PrepareGetChangesRequest(cdc::GetChangesRequestPB* req) REQUIRES(data_mutex_);
+
+  virtual Status ProcessGetChangesResponseError(const cdc::GetChangesResponsePB& resp)
+      REQUIRES(data_mutex_);
+
+  // Called once the changes of a GetChanges response have been applied, to record where the next
+  // GetChanges request continues from.
+  virtual void ChangesApplied(const XClusterOutputClientResponse& response) REQUIRES(data_mutex_);
+
+  // Never lowers the safe time.
+  void UpdateSafeTime(HybridTime new_time);
+
+  // Reports a replication error to the consumer, which sends it to the master. Called by
+  // StoreReplicationError only when the error or its detail has changed.
+  virtual void ReportReplicationError(ReplicationErrorPb error, const std::string& error_detail)
+      REQUIRES(replication_error_mutex_);
+
+  // Count a failed apply and a failed poll in the consumer's xCluster metrics.
+  virtual void CountApplyFailure();
+  virtual void CountPollFailure();
+
+  // The consumer is unsafe to use after shutdown.
+  XClusterConsumer* xcluster_consumer() const { return xcluster_consumer_; }
+  client::YBClient& local_client() const { return local_client_; }
+  const std::shared_ptr<XClusterOutputClientIf>& output_client() const { return output_client_; }
+  // For a subclass that does not call Init.
+  void SetOutputClient(std::shared_ptr<XClusterOutputClientIf> output_client)
+      REQUIRES(data_mutex_) {
+    output_client_ = std::move(output_client);
+  }
+
+ private:
   const xcluster::ProducerTabletInfo producer_tablet_info_;
   const xcluster::ConsumerTabletInfo consumer_tablet_info_;
   const NamespaceId consumer_namespace_id_;
@@ -190,8 +230,11 @@ class XClusterPoller : public XClusterAsyncExecutor {
   cdc::XClusterSchemaVersionMap schema_version_map_ GUARDED_BY(schema_version_lock_);
   cdc::ColocatedSchemaVersionMap colocated_schema_version_map_ GUARDED_BY(schema_version_lock_);
 
+ protected:
+  // Protected for the REQUIRES annotations of the hooks above.
   mutable std::mutex data_mutex_;
 
+ private:
   std::atomic<bool> shutdown_ = false;
   std::atomic<bool> shutdown_completed_ = false;
 
@@ -214,7 +257,7 @@ class XClusterPoller : public XClusterAsyncExecutor {
   std::function<int64_t(const TabletId&)> get_leader_term_;
 
   client::YBClient& local_client_;
-  std::shared_ptr<XClusterOutputClient> output_client_;
+  std::shared_ptr<XClusterOutputClientIf> output_client_;
   std::shared_ptr<client::XClusterRemoteClientHolder> source_client_;
   std::shared_ptr<XClusterDDLQueueHandler> ddl_queue_handler_;
 
