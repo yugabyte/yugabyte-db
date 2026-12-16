@@ -28,6 +28,7 @@ import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -676,6 +677,20 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
     return createConfig(ConfigType.STORAGE, NAME_GCS, data);
   }
 
+  /** YBA off GCP has no identity for USE_GCP_IAM: refuse at save instead of failing deletes. */
+  @Test
+  public void testValidateDataContent_Storage_GCS_IamWithoutHostCredentialsIsRejected() {
+    when(mockGCPUtil.hostHasGcpCredentials()).thenReturn(false);
+    assertThat(
+        () -> customerConfigValidator.validateConfig(createGcsIamConfig(false)),
+        thrown(
+            PlatformServiceException.class,
+            containsString("USE_GCP_IAM gives YBA no credentials for this bucket")));
+    // Nothing reached the bucket.
+    verify(((StubbedCustomerConfigValidator) customerConfigValidator).gcpStorage, never())
+        .create(any(), any(byte[].class));
+  }
+
   @Test
   public void testValidateDataContent_Storage_GCS_CrossCloudFederationSkipsProbe() {
     ((StubbedCustomerConfigValidator) customerConfigValidator).setRefuseKeys(true);
@@ -685,6 +700,7 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
 
   @Test
   public void testValidateDataContent_Storage_GCS_IamProbesBucket() throws IOException {
+    when(mockGCPUtil.hostHasGcpCredentials()).thenReturn(true);
     UUID myUUID = UUID.randomUUID();
     when(mockGCPUtil.getRandomUUID()).thenReturn(myUUID);
     String fileName = myUUID + ".txt";
@@ -699,6 +715,7 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
 
   @Test
   public void testValidateDataContent_Storage_GCS_IamMissingGrantFails() {
+    when(mockGCPUtil.hostHasGcpCredentials()).thenReturn(true);
     when(mockGCPUtil.getRandomUUID()).thenReturn(UUID.randomUUID());
     doCallRealMethod().when(mockGCPUtil).validateOnBucket(any(), any(), any(), any(), anyBoolean());
     String message =

@@ -90,6 +90,21 @@ public class CustomerConfigStorageGCSValidator extends CustomerConfigStorageVali
               + " USE_GCP_IAM.");
     }
 
+    // USE_GCP_IAM means YBA's own Google identity, which a YBA off GCP lacks: the DB nodes would
+    // still back up, but YBA could not delete the backups later. A federated config has its
+    // credential method in the federation, and one with a key does not use the host's identity.
+    if (gcsData.useGcpIam
+        && StringUtils.isBlank(gcsData.gcsCredentialsJson)
+        && !GCPUtil.isCrossCloudFederationConfig(gcsData)
+        && !gcpUtil.hostHasGcpCredentials()) {
+      throwBeanConfigDataValidatorError(
+          CustomerConfigConsts.USE_GCP_IAM_FIELDNAME,
+          "USE_GCP_IAM gives YBA no credentials for this bucket because YBA has no Google"
+              + " application default credentials on this host, as when YBA does not run on GCP."
+              + " Add GCS_CREDENTIALS_JSON, or enable cross-cloud federated IAM"
+              + " (USE_CROSS_CLOUD_FEDERATION).");
+    }
+
     // Null storage means: check the location format only, don't probe the bucket.
     Storage storage = null;
     if (!GCPUtil.isUnresolvedFederationConfig(gcsData)) {
