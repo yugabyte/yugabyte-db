@@ -17,16 +17,33 @@
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_bootstrap_if.h"
 #include "yb/tablet/tablet_peer.h"
+
+#include "yb/util/backoff_waiter.h"
+#include "yb/util/size_literals.h"
 #include "yb/util/test_macros.h"
 
 DECLARE_bool(advance_intents_flushed_op_id_to_match_regular);
+DECLARE_int32(num_raft_ops_to_force_idle_intents_db_to_flush);
+DECLARE_uint64(initial_log_segment_size_bytes);
+DECLARE_uint64(intents_db_wal_size_mb_to_force_flush);
+DECLARE_uint64(log_segment_size_bytes);
 
 namespace yb::pgwrapper {
 
 class PgMiniTestIntentsFlushOpId : public PgMiniTestBase {
+ protected:
   void SetUp() override {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_advance_intents_flushed_op_id_to_match_regular) = true;
     PgMiniTestBase::SetUp();
+  }
+
+  Result<tablet::TabletPtr> CreateTableAndGetTablet(PGConn& conn) {
+    RETURN_NOT_OK(conn.Execute(
+        "CREATE TABLE test_table (id INT PRIMARY KEY, value TEXT) SPLIT INTO 1 TABLETS"));
+    auto table_id = VERIFY_RESULT(GetTableIDFromTableName("test_table"));
+    auto peers = ListTableActiveTabletLeadersPeers(cluster_.get(), table_id);
+    SCHECK_EQ(peers.size(), 1U, IllegalState, "Wrong number of tablet leaders");
+    return peers[0]->shared_tablet();
   }
 };
 
@@ -71,6 +88,35 @@ TEST_F(PgMiniTestIntentsFlushOpId, TestIntentsFlushOpIdAfterIndexCreation) {
         << ". Regular OpId: " << persistent_state.regular
         << ", Intents OpId: " << persistent_state.intents;
   }
+}
+
+// Steady non-transactional writes with a transaction every 100 operations keep the newest intents
+// op recent, so the idle intents flush never runs and the intents DB holds the WAL.
+TEST_F(PgMiniTestIntentsFlushOpId, IntentsFlushByWalSize) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_initial_log_segment_size_bytes) = 256_KB;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_segment_size_bytes) = 256_KB;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_intents_db_wal_size_mb_to_force_flush) = 1;
+  constexpr int kNumWrites = 1000;
+  constexpr int kWritesPerTransaction = 100;
+  ASSERT_LT(kWritesPerTransaction, FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush);
+
+  auto conn = ASSERT_RESULT(Connect());
+  auto tablet = ASSERT_RESULT(CreateTableAndGetTablet(conn));
+  auto initial_intents_op_id = ASSERT_RESULT(tablet->GetPersistentState(false)).intents;
+  for (int i = 0; i != kNumWrites; ++i) {
+    if (i % kWritesPerTransaction == 0) {
+      ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+      ASSERT_OK(conn.ExecuteFormat("INSERT INTO test_table VALUES ($0, 'a')", -1 - i));
+      ASSERT_OK(conn.CommitTransaction());
+    }
+    ASSERT_OK(conn.ExecuteFormat("INSERT INTO test_table VALUES ($0, repeat('x', 10000))", i));
+  }
+
+  ASSERT_OK(WaitFor([&tablet, &initial_intents_op_id]() -> Result<bool> {
+    auto intents_op_id = VERIFY_RESULT(tablet->GetPersistentState(false)).intents;
+    LOG(INFO) << "Intents flushed op id: " << intents_op_id;
+    return intents_op_id.index > initial_intents_op_id.index;
+  }, 30s, "Intents flush"));
 }
 
 } // namespace yb::pgwrapper

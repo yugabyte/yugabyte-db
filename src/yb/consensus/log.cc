@@ -98,7 +98,9 @@ using namespace std::placeholders;
 
 METRIC_DECLARE_gauge_int64(log_wal_sync_overdue_ms);
 
-DEFINE_RUNTIME_AUTO_bool(enable_quiescent_tablets, kLocalPersisted, false, true,
+// Not an AutoFlag: promoted in 2026.2, it would let the release that turns the feature on write
+// markers before upgrade finalization, while rollback to 2026.2 is still allowed.
+DEFINE_RUNTIME_PREVIEW_bool(enable_quiescent_tablets, false,
     "Replace WAL segments of an idle tablet with a quiescent marker, so its bootstrap reads no "
     "WAL. Binaries without this feature cannot bootstrap such a tablet.");
 
@@ -2061,6 +2063,27 @@ uint64_t Log::OnDiskSize() {
 
   on_disk_size_.store(ret, std::memory_order_release);
   return ret;
+}
+
+uint64_t Log::OnDiskSizeRetainedFor(int64_t earliest_needed_index) const {
+  SegmentSequence segments;
+  {
+    PerCpuRwSharedLock l(state_lock_);
+    if (log_state_ == kLogClosed || !reader_->GetSegmentsSnapshot(&segments).ok()) {
+      return 0;
+    }
+  }
+  // GC removes only a prefix, see LogReader::GetSegmentPrefixNotIncluding.
+  uint64_t result = 0;
+  bool retained = false;
+  for (const auto& segment : segments) {
+    retained = retained || LogReader::SegmentMayHoldIndex(*segment, earliest_needed_index);
+    if (retained) {
+      // The active segment is preallocated, so its file is larger than what was written.
+      result += segment->readable_to_offset();
+    }
+  }
+  return result;
 }
 
 void Log::SetSchemaForNextLogSegment(const Schema& schema,

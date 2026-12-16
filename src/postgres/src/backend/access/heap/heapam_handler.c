@@ -1746,11 +1746,15 @@ heapam_index_build_range_scan(Relation heapRelation,
 		{
 			if (!ExecQual(predicate, econtext))
 			{
-				if (IsYBRelation(indexRelation) && !indexInfo->ii_Concurrent)
-					pgstat_progress_update_param(PROGRESS_CREATEIDX_TUPLES_DONE,
-												 ybIndexBuildRowsDone(yb_pushdown,
-																	  yb_rows_scanned_before,
-																	  reltuples));
+				if (IsYBRelation(indexRelation))
+				{
+					MemoryContextReset(econtext->ecxt_per_tuple_memory);
+					if (!indexInfo->ii_Concurrent)
+						pgstat_progress_update_param(PROGRESS_CREATEIDX_TUPLES_DONE,
+													 ybIndexBuildRowsDone(yb_pushdown,
+																		  yb_rows_scanned_before,
+																		  reltuples));
+				}
 				continue;
 			}
 		}
