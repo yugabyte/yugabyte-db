@@ -1045,11 +1045,23 @@ YbShouldPushdownScanKey(YbScanPlan scan_plan, AttrNumber attnum,
 	if (YbIsSearchArray(key))
 	{
 		/*
-		 * Only allow equal strategy here (i.e. IN .. or = ANY(..) conditions,
-		 * NOT IN will generate <> which is not a supported LSM/BTREE
-		 * operator, so it should not get to this point.
+		 * An array condition that YbCanBindSearchArray() refuses is an error
+		 * rather than a condition left to the recheck.  Once another
+		 * condition qualifies the column, the array condition can go without
+		 * a recheck: the bind code chooses how to bind each key of the column
+		 * from the key's strategy and can read the array as a single value.
+		 * The error does not wait for that case, so that it does not depend
+		 * on the query's other conditions.  It is unreachable as long as the
+		 * planner asks YbCanBindSearchArray() before it makes an array
+		 * condition an index condition.
 		 */
-		return YbCanBindSearchArray(key->sk_strategy);
+		if (!YbCanBindSearchArray(key->sk_strategy))
+			ereport(ERROR,
+					(errcode(ERRCODE_INTERNAL_ERROR),
+					 errmsg("index scan cannot apply a non-equality array condition"),
+					 errdetail("The chosen query plan is not executable as declared. This is a bug."),
+					 errhint("As a workaround, disable index scans with \"SET enable_indexscan = off\", \"SET enable_indexonlyscan = off\" and \"SET enable_bitmapscan = off\".")));
+		return true;
 	}
 
 	if (key->sk_flags & SK_ROW_MEMBER)
