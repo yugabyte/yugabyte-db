@@ -63,20 +63,39 @@ public class MasterLeaderStepdown extends UniverseTaskBase {
     String nodeName = taskParams().nodeName;
 
     try (YBClientApi client = ybService.getUniverseClient(universe)) {
-      if (nodeName != null && !isMasterLeader(universe, client, nodeName)) {
-        log.info("Master on {} is not the leader, no stepdown needed", nodeName);
-        return;
+      String nodeIp = null;
+      if (nodeName != null) {
+        NodeDetails node = universe.getNode(nodeName);
+        if (node == null) {
+          // A master pod added by the same edit has no node yet, so it is not the leader.
+          log.info("Node {} is not in the universe, no stepdown needed", nodeName);
+          return;
+        }
+        nodeIp = node.cloudInfo == null ? null : node.cloudInfo.private_ip;
+        if (nodeIp == null) {
+          throw new IllegalStateException("Node " + nodeName + " has no private IP");
+        }
       }
-      String masterLeaderUUID = client.getLeaderMasterUUID();
+      final String targetIp = nodeIp;
+      String masterLeaderUUID = targetIp == null ? client.getLeaderMasterUUID() : null;
       boolean result =
           doWithConstTimeout(
               DELAY_BETWEEN_RETRIES,
               WAIT_FOR_LEADER_STEPDOWN_TIMEOUT_MS,
               () -> {
                 try {
-                  // A retry may find that leadership has already moved off the node.
-                  if (nodeName != null && !isMasterLeader(universe, client, nodeName)) {
-                    return true;
+                  if (targetIp != null) {
+                    // An unknown leader may still be the node's master, so wait for one.
+                    HostAndPort leader = client.getLeaderMasterHostAndPort();
+                    if (leader == null) {
+                      log.warn("No master leader found, retrying");
+                      return false;
+                    }
+                    // A retry may find that leadership has already moved off the node.
+                    if (!leader.getHost().equals(targetIp)) {
+                      log.info("Master on {} is not the leader, no stepdown needed", nodeName);
+                      return true;
+                    }
                   }
                   LeaderStepDownResponse leaderStepDown = client.masterLeaderStepDown();
                   if (leaderStepDown.hasError()) {
@@ -85,8 +104,9 @@ public class MasterLeaderStepdown extends UniverseTaskBase {
                     return false;
                   }
                   client.waitForMasterLeader(WAIT_FOR_MASTER_LEADER_TIMEOUT_MS);
-                  if (nodeName != null) {
-                    return !isMasterLeader(universe, client, nodeName);
+                  if (targetIp != null) {
+                    HostAndPort leader = client.getLeaderMasterHostAndPort();
+                    return leader != null && !leader.getHost().equals(targetIp);
                   }
                   String newLeaderUUID = client.getLeaderMasterUUID();
                   return !Objects.equals(newLeaderUUID, masterLeaderUUID);
@@ -101,14 +121,5 @@ public class MasterLeaderStepdown extends UniverseTaskBase {
     } catch (Exception e) {
       Throwables.propagate(e);
     }
-  }
-
-  private static boolean isMasterLeader(Universe universe, YBClientApi client, String nodeName) {
-    NodeDetails node = universe.getNode(nodeName);
-    if (node == null || node.cloudInfo == null) {
-      return false;
-    }
-    HostAndPort leader = client.getLeaderMasterHostAndPort();
-    return leader != null && leader.getHost().equals(node.cloudInfo.private_ip);
   }
 }

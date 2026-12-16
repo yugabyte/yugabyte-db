@@ -101,23 +101,40 @@ public class MasterLeaderStepdownTest extends FakeDBApplication {
   @Test
   public void testStepsDownWhenNodeIsLeader() throws Exception {
     stepDownSucceeds();
-    when(mockYbClient.getLeaderMasterHostAndPort()).thenReturn(MASTER_0, MASTER_0, MASTER_1);
+    when(mockYbClient.getLeaderMasterHostAndPort()).thenReturn(MASTER_0, MASTER_1);
     task("yb-master-0").run();
     verify(mockYbClient, times(1)).masterLeaderStepDown();
     verify(mockYbClient, times(1)).waitForMasterLeader(anyLong());
   }
 
+  private RunnableTask mockRetryWait() {
+    TaskExecutor mockTaskExecutor = mock(TaskExecutor.class);
+    RunnableTask runnableTask = mock(RunnableTask.class);
+    when(mockBaseTaskDependencies.getTaskExecutor()).thenReturn(mockTaskExecutor);
+    when(mockTaskExecutor.getRunnableTask(any())).thenReturn(runnableTask);
+    return runnableTask;
+  }
+
   @Test
   public void testStepsDownAgainWhenLeadershipReturns() throws Exception {
-    TaskExecutor mockTaskExecutor = mock(TaskExecutor.class);
-    when(mockBaseTaskDependencies.getTaskExecutor()).thenReturn(mockTaskExecutor);
-    when(mockTaskExecutor.getRunnableTask(any())).thenReturn(mock(RunnableTask.class));
+    mockRetryWait();
     stepDownSucceeds();
-    // Leader before, at the first try, after the first stepdown, at the retry; then it moves.
+    // Leader at the first try and after the first stepdown, at the retry; then it moves.
     when(mockYbClient.getLeaderMasterHostAndPort())
-        .thenReturn(MASTER_0, MASTER_0, MASTER_0, MASTER_0, MASTER_1);
+        .thenReturn(MASTER_0, MASTER_0, MASTER_0, MASTER_1);
     task("yb-master-0").run();
     verify(mockYbClient, times(2)).masterLeaderStepDown();
+  }
+
+  @Test
+  public void testRetriesWhileLeaderIsUnknown() throws Exception {
+    RunnableTask runnableTask = mockRetryWait();
+    stepDownSucceeds();
+    // No leader at the first try: it waits rather than treating the node as a follower.
+    when(mockYbClient.getLeaderMasterHostAndPort()).thenReturn(null, MASTER_0, MASTER_1);
+    task("yb-master-0").run();
+    verify(runnableTask, times(1)).waitFor(any());
+    verify(mockYbClient, times(1)).masterLeaderStepDown();
   }
 
   @Test
