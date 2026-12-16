@@ -683,6 +683,11 @@ func (s *Server) execWarn(ctx context.Context, tg targets.Target, args []string,
 		return "", "", errResult("yba exited with code %d on target %s (%s):\n%s%s",
 			res.ExitCode, tg.Name, tg.Host, strings.TrimSpace(res.Stderr), hint)
 	}
+	if res.Over && write {
+		return "", "", errResult("the write ran, but its output is over the %d-byte limit, "+
+			"so it is not shown. Check the result with a list or describe; do not run the "+
+			"write again.", s.run.OutputCap)
+	}
 	if res.Over {
 		return "", "", errResult("the output is over the %d-byte read limit. Narrow it with "+
 			"filter flags (see yba_get_command_help).", s.run.OutputCap)

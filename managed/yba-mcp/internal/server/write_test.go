@@ -498,6 +498,59 @@ func TestRunWriteBindsConfirmation(t *testing.T) {
 	}
 }
 
+// A template that names more local files is refused before the user is asked.
+func TestRunWriteTemplateFiles(t *testing.T) {
+	dir := t.TempDir()
+	ran := filepath.Join(dir, "ran")
+	a := &answers{action: "accept"}
+	cs := sessionWith(t, writeCLI(ran), sessOpts{writes: true, client: a.opts()})
+	write := func(name, body string) map[string]any {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return map[string]any{"target": "local", "command": []any{"universe", "create"},
+			"flags": map[string]any{"name": "u1", "config-template": p}}
+	}
+	for _, c := range []struct{ name, body string }{
+		{"k8s.yaml", "Kubernetes-Universe-Overrides-File-Path: /etc/passwd\n"},
+		{"az.json", `{"kubernetes-az-overrides-file-path": ["az1=/etc/hosts"]}`},
+		{"t.toml", "name = 'u1'\n"},
+	} {
+		out, isErr := call(t, cs, "yba_run_write", write(c.name, c.body))
+		if !isErr || !strings.Contains(out, "Nothing ran") || ranCLI(t, ran) ||
+			a.count() != 0 {
+			t.Errorf("%s: %t %s", c.name, isErr, out)
+		}
+	}
+	if out, isErr := call(t, cs, "yba_run_write",
+		write("ok.yaml", "ysql-password: pw\n")); isErr || !ranCLI(t, ran) {
+		t.Errorf("plain template: %s", out)
+	}
+}
+
+// A write passes on a CLI warning, cuts a big output as text with no "call again" note, and
+// over the output cap says that the write ran.
+func TestRunWriteOutput(t *testing.T) {
+	a := &answers{action: "accept"}
+	big := `echo 'warning: tag not applied' >&2; printf '['; ` +
+		`for i in $(seq 1 3000); do printf '{"n":%d},' $i; done; echo '{"n":0}]'`
+	cs := sessionWith(t, big, sessOpts{writes: true, client: a.opts()})
+	out, isErr := call(t, cs, "yba_run_write", awsCreate)
+	if isErr || !strings.Contains(out, "the CLI warned: warning: tag not applied") ||
+		!strings.Contains(out, "do not run the write again") ||
+		strings.Contains(out, "offset") || strings.Contains(out, "output_id") {
+		t.Errorf("big write output: %t\n%s", isErr, out[:min(len(out), 600)])
+	}
+	cs = sessionWith(t, big, sessOpts{writes: true, client: a.opts(),
+		setup: func(s *Server, _ *mcp.Server) { s.run.OutputCap = 1000 }})
+	out, isErr = call(t, cs, "yba_run_write", awsCreate)
+	if !isErr || !strings.Contains(out, "the write ran") ||
+		strings.Contains(out, "filter flags") {
+		t.Errorf("write over the cap: %t %s", isErr, out)
+	}
+}
+
 func TestQuoteArgKeepsOneLine(t *testing.T) {
 	if got := quoteArg("u1\nyba universe list"); strings.Contains(got, "\n") {
 		t.Errorf("quoted: %q", got)
