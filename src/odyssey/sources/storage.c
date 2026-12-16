@@ -128,36 +128,9 @@ od_rule_storage_t *od_rules_storage_copy(od_rule_storage_t *storage)
 			goto error;
 	}
 	copy->port = storage->port;
-	copy->tls_opts->tls_mode = storage->tls_opts->tls_mode;
-	if (storage->tls_opts->tls) {
-		copy->tls_opts->tls = strdup(storage->tls_opts->tls);
-		if (copy->tls_opts->tls == NULL)
-			goto error;
-	}
-	if (storage->tls_opts->tls_ca_file) {
-		copy->tls_opts->tls_ca_file =
-			strdup(storage->tls_opts->tls_ca_file);
-		if (copy->tls_opts->tls_ca_file == NULL)
-			goto error;
-	}
-	if (storage->tls_opts->tls_key_file) {
-		copy->tls_opts->tls_key_file =
-			strdup(storage->tls_opts->tls_key_file);
-		if (copy->tls_opts->tls_key_file == NULL)
-			goto error;
-	}
-	if (storage->tls_opts->tls_cert_file) {
-		copy->tls_opts->tls_cert_file =
-			strdup(storage->tls_opts->tls_cert_file);
-		if (copy->tls_opts->tls_cert_file == NULL)
-			goto error;
-	}
-	if (storage->tls_opts->tls_protocols) {
-		copy->tls_opts->tls_protocols =
-			strdup(storage->tls_opts->tls_protocols);
-		if (copy->tls_opts->tls_protocols == NULL)
-			goto error;
-	}
+	/* YB: shared with the listener reload path, so the yb_tls_* fields are carried too. */
+	if (od_tls_opts_copy(copy->tls_opts, storage->tls_opts) != OK_RESPONSE)
+		goto error;
 
 	if (storage->endpoints_count) {
 		copy->endpoints_count = storage->endpoints_count;
