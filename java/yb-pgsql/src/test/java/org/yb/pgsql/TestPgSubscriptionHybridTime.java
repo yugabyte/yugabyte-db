@@ -355,7 +355,6 @@ public class TestPgSubscriptionHybridTime extends BasePgSubscriptionApplyTest {
     exec(pubConn, "INSERT INTO t VALUES (1, 'copied')");
     // Keyless, with a unique val: the blocker fails the catch-up after the copy.
     exec(subConn, "CREATE TABLE t (id INT, val TEXT UNIQUE)");
-    exec(subConn, "INSERT INTO t VALUES (0, 'blocker')");
     // Holds the copy so a commit can land after its snapshot.  ENABLE ALWAYS because the workers
     // run with session_replication_role = replica.
     exec(subConn, "CREATE FUNCTION hold() RETURNS trigger LANGUAGE plpgsql AS $$ "
@@ -373,6 +372,8 @@ public class TestPgSubscriptionHybridTime extends BasePgSubscriptionApplyTest {
                                                        + "replication tablesync worker' "
                                                        + "AND wait_event = 'PgSleep'")),
                       TIMEOUT_MS, POLL_INTERVAL_MS);
+    // Only now: a copy must start from an empty table.
+    exec(subConn, "INSERT INTO t VALUES (0, 'blocker')");
     execOnPublisher("INSERT INTO t VALUES (2, 'blocker')");
 
     // The copy commits, then the catch-up fails on the blocker, again on every retry.
