@@ -1289,6 +1289,13 @@ public class AlertController extends AuthenticatedController {
     if (alertTemplateDescription.getLabels().containsKey(AFFECTED_BACKUP_LOCATIONS)) {
       alert.setLabel(AFFECTED_BACKUP_LOCATIONS, "s3://bucket/backup_dir");
     }
+    if (alertTemplateDescription.getLabels().containsKey(AFFECTED_NODES)) {
+      alert.setLabel(
+          AFFECTED_NODES,
+          AlertTemplate.NODE_DISK_IOPS_BASELINE.equals(configuration.getTemplate())
+              ? "node1 (c5.xlarge, baseline 6k IOPS), node2 (c5.xlarge, baseline 6k IOPS)"
+              : "node1 (c5.xlarge, baseline 143.8MB/s), node2 (c5.xlarge, baseline 143.8MB/s)");
+    }
     if (AlertTemplate.ENCRYPTION_AT_REST_CONFIG_EXPIRY.equals(configuration.getTemplate())) {
       alert.setLabel(KnownAlertLabels.KMS_CONFIG_NAME, "test_kms_config");
     }

@@ -40,6 +40,7 @@ public class AlertRuleTemplateSubstitutor implements PlaceholderSubstitutorIF {
   public static final String AFFECTED_VOLUMES = "affected_volumes";
   public static final String AFFECTED_INSTANCE_ADDRS = "affected_instance_addrs";
   public static final String AFFECTED_BACKUP_LOCATIONS = "affected_backup_locations";
+  public static final String AFFECTED_NODES = "affected_nodes";
 
   private final Map<String, String> labels;
 
