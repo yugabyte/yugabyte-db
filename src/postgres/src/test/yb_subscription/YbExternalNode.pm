@@ -1,11 +1,11 @@
 # Copyright (c) 2021-2022, PostgreSQL Global Development Group
 # Copyright (c) 2025, Yugabyte, Inc.
 #
-# ExternalNode - node interface for an existing DB (e.g. YugabyteDB subscriber)
+# YbExternalNode - node interface for an existing DB (e.g. YugabyteDB subscriber)
 # Used when subscription TAP tests run with YB_SUBSCRIBER_CONNSTR instead of
 # starting a second Postgres cluster with initdb/pg_ctl.
 
-package PostgreSQL::Test::ExternalNode;
+package YbExternalNode;
 
 use strict;
 use warnings;
@@ -19,15 +19,15 @@ use PostgreSQL::Test::Utils;
 
 =head1 NAME
 
-PostgreSQL::Test::ExternalNode - connection handle for an existing database node
+YbExternalNode - connection handle for an existing database node
 
 =head1 SYNOPSIS
 
-  use PostgreSQL::Test::ExternalNode;
+  use YbExternalNode;
 
   # When YB_SUBSCRIBER_CONNSTR is set, subscription tests use this instead
   # of starting a subscriber with initdb/pg_ctl:
-  my $node = PostgreSQL::Test::ExternalNode->new(
+  my $node = YbExternalNode->new(
     $ENV{YB_SUBSCRIBER_CONNSTR}, 'subscriber');
 
   $node->init();   # no-op
@@ -41,7 +41,7 @@ Implements the subset of PostgreSQL::Test::Cluster interface needed for
 a logical replication subscriber when the subscriber is an existing
 database (e.g. YugabyteDB) rather than a cluster started by the test.
 Callers can use init(), start(), append_conf() as no-ops so the same
-test code works with either Cluster or ExternalNode.
+test code works with either Cluster or YbExternalNode.
 
 =cut
 
@@ -558,7 +558,7 @@ sub background_psql
 	push @psql_params, @{ $params{extra_params} }
 	  if defined $params{extra_params};
 
-	return PostgreSQL::Test::ExternalNode::PsqlFactory->make(\@psql_params,
+	return YbExternalNode::PsqlFactory->make(\@psql_params,
 		$timeout);
 }
 
@@ -762,7 +762,7 @@ sub wait_for_subscription_sync
 	return;
 }
 
-package PostgreSQL::Test::ExternalNode::PsqlFactory;
+package YbExternalNode::PsqlFactory;
 
 # BackgroundPsql->new() refuses any caller that is not a Cluster subclass.  This
 # shim exists only to satisfy that check - it holds no state and adds no
