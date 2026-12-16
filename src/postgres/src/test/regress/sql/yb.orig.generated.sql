@@ -213,3 +213,26 @@ UPDATE t_virt SET c = 1 WHERE k = 3;
 SELECT * FROM t_virt ORDER BY k;
 /*+ IndexOnlyScan(t_virt t_virt_a_stored_idx) */ SELECT a_stored FROM t_virt WHERE a_stored > 0 ORDER BY a_stored;
 DROP TABLE t_virt;
+
+-- Virtual generated columns on a relation built by the catalog preload path
+-- (YbApplyAttr) rather than by RelationBuildTupleDesc.  The preload copy must
+-- set has_generated_virtual like the ordinary path does, or the column is
+-- never expanded: it reads NULL, filters on it match the wrong rows, and a
+-- CHECK over it fails with an internal error (#40803).  With the GUC on, each
+-- statement refreshes the catalog caches first, so it sees the relation as
+-- built by the preload path.
+CREATE TABLE t_virt_preload (a INT PRIMARY KEY,
+                             b INT GENERATED ALWAYS AS (a * 2),
+                             c INT GENERATED ALWAYS AS (a * 10) VIRTUAL CHECK (c < 300));
+INSERT INTO t_virt_preload (a) VALUES (1), (2), (3), (4), (5);
+SET yb_test_preload_catalog_tables = true;
+SELECT * FROM t_virt_preload ORDER BY a;
+SELECT a FROM t_virt_preload WHERE b = 4;
+-- The CHECK over the virtual column is enforced like any other CHECK.
+INSERT INTO t_virt_preload (a) VALUES (10);
+INSERT INTO t_virt_preload (a) VALUES (31); -- fails the CHECK
+-- No row has a NULL b, so this deletes nothing.
+DELETE FROM t_virt_preload WHERE b IS NULL;
+SELECT count(*) FROM t_virt_preload;
+RESET yb_test_preload_catalog_tables;
+DROP TABLE t_virt_preload;
