@@ -30,9 +30,11 @@ public class TestPgRegressContribCitext extends BasePgRegressTest {
   @Override
   protected void customizeMiniClusterBuilder(MiniYBClusterBuilder builder) {
     super.customizeMiniClusterBuilder(builder);
-    // yb.port.create_index_acl creates objects inside a transaction block and expects ROLLBACK to
-    // remove them, so it needs the new DDL mode in every build type.
-    toggleDDLMode(builder, /* useLegacy */ false);
+    // create_index_acl creates citext inside a transaction block that it rolls back.
+    // TODO(28543): Remove once transactional ddl is enabled by default.
+    builder.addCommonTServerFlag("ysql_yb_ddl_transaction_block_enabled", "true");
+    builder.addCommonTServerFlag(
+        "allowed_preview_flags_csv", "ysql_yb_ddl_transaction_block_enabled");
   }
 
   @Test

@@ -1939,17 +1939,7 @@ yb_check_installed_extensions()
 								"'anon',"
 								"'cube',"
 								"'earthdistance',"
-								"'citext',"
-								"'yb_ycql_utils') "
-								"AND extname != 'pg_stat_monitor' "
-								/*
-								 * anon 1.x is a C extension; 2.0 rewrote it on
-								 * pgrx with different C symbol names, so its
-								 * catalog objects cannot be restored against
-								 * the new anon.so.
-								 */
-								"OR (extname = 'anon' AND "
-								"split_part(extversion, '.', 1) IN ('0', '1'))");
+								"'yb_ycql_utils')");
 		ntups = PQntuples(res);
 		i_name = PQfnumber(res, "extname");
 
