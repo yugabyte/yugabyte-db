@@ -1474,8 +1474,7 @@ RecordTransactionCommit(void)
 		 * position.
 		 */
 		if (replorigin_xact_state.origin != InvalidReplOriginId &&
-			replorigin_xact_state.origin != DoNotReplicateId &&
-			XLogRecPtrIsValid(replorigin_xact_state.origin_lsn))
+			replorigin_xact_state.origin != DoNotReplicateId)
 			replorigin_session_advance(replorigin_xact_state.origin_lsn,
 									   InvalidXLogRecPtr);
 		return InvalidTransactionId;
