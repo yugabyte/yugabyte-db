@@ -71,6 +71,9 @@ DEFINE_test_flag(bool, local_catalog_inject_apply_error, false,
 DEFINE_test_flag(bool, local_catalog_pause_apply, false,
     "Pause at the start of ApplyBatch until the flag is cleared, for testing concurrent pushes.");
 
+DEFINE_test_flag(bool, local_catalog_pause_read, false,
+    "Pause a read on the tserver's local catalog copy after it has taken the copy's tablet.");
+
 DEFINE_test_flag(bool, local_catalog_skip_copy, false,
     "Do not create the tserver's copy of the system catalog even when enable_local_tserver_catalog "
     "is set.");
@@ -371,9 +374,14 @@ Result<bool> LocalCatalogCopy::TryRead(
     if (!op.has_read() || !tablet->metadata()->HasTable(op.read().table_id().ToBuffer())) {
       return false;
     }
+    if (op.read().has_index_request() &&
+        !tablet->metadata()->HasTable(op.read().index_request().table_id().ToBuffer())) {
+      return false;
+    }
   }
-  // The copy is a one-voter group, so no other peer can hold a leader lease against it.
-  if (!tablet->SafeTime(tablet::RequireLease::kFalse, read_time, deadline).ok()) {
+  // read_time comes from the master's clock and can be ahead of this tserver's clock. The lease
+  // path waits for the clock to reach it; the path without a lease does not.
+  if (!tablet->SafeTime(tablet::RequireLease::kTrue, read_time, deadline).ok()) {
     return false;
   }
   // Fails for a read time below the copy's history cutoff.
@@ -382,6 +390,7 @@ Result<bool> LocalCatalogCopy::TryRead(
   if (!read_op.ok()) {
     return false;
   }
+  PauseWhile(FLAGS_TEST_local_catalog_pause_read, "in read");
 
   auto& arena = resp->arena();
   // A catalog snapshot read is not part of a distributed transaction.
@@ -394,9 +403,17 @@ Result<bool> LocalCatalogCopy::TryRead(
   for (const auto& op : req.ops()) {
     const auto table_info = VERIFY_RESULT(tablet->metadata()->GetTableInfo(op.read().table_id()));
     tablet::PgsqlReadRequestResult result(arena, &sidecars.Start());
-    RETURN_NOT_OK(tablet->HandlePgsqlReadRequest(
+    const auto status = tablet->HandlePgsqlReadRequest(
         read_operation_data, /* is_explicit_request_read_time= */ true, table_info, op.read(),
-        no_txn, no_subtxn, &result));
+        no_txn, no_subtxn, &result);
+    // A read that fails on the copy, for example because the copy is being rebuilt, is left to the
+    // master. So is a failed read or a schema version mismatch that the tablet reports in the
+    // response with an OK status: the master path turns these into the error that PG expects.
+    if (!status.ok() || result.response->status() != PgsqlResponsePB::PGSQL_STATUS_OK) {
+      resp->mutable_responses()->clear();
+      sidecars.Reset();
+      return false;
+    }
     SCHECK(
         !result.read_restart_data.is_valid(), IllegalState,
         "Read restart requested by a local catalog read at a single read time");
@@ -406,6 +423,16 @@ Result<bool> LocalCatalogCopy::TryRead(
       result.response->mutable_paging_state()->clear_read_time();
     }
     resp->mutable_responses()->push_back_ref(result.response);
+  }
+  {
+    // Checked after the reads, so that no rows are returned if the tserver's YSQL lease ended, or
+    // the copy stopped serving, while they ran.
+    std::lock_guard lock(mutex_);
+    if (!CanServeReadsUnlocked()) {
+      resp->mutable_responses()->clear();
+      sidecars.Reset();
+      return false;
+    }
   }
   metrics_->reads_served->Increment();
   return true;

@@ -830,6 +830,15 @@ struct QueryDataBase {
     response_sender_();
   }
 
+  Status ValidateSidecars() const {
+    const size_t max_size = FLAGS_rpc_max_message_size;
+    return sidecars.size() > max_size
+        ? STATUS_FORMAT(InvalidArgument,
+                        "Sending too long RPC message ($0 bytes of data), limit: $1 bytes",
+                        sidecars.size(), max_size)
+        : Status::OK();
+  }
+
  protected:
   const uint64_t session_id_;
 
@@ -842,15 +851,6 @@ struct QueryDataBase {
         session_id_(session_id), response_sender_(std::move(response_sender)) {}
 
   PrefixLogger LogPrefix() const { return PrefixLogger{session_id_}; }
-
-  Status ValidateSidecars() const {
-    const size_t max_size = FLAGS_rpc_max_message_size;
-    return sidecars.size() > max_size
-        ? STATUS_FORMAT(InvalidArgument,
-                        "Sending too long RPC message ($0 bytes of data), limit: $1 bytes",
-                        sidecars.size(), max_size)
-        : Status::OK();
-  }
 
  private:
   void MaybeRunAfterMock() {
@@ -3947,7 +3947,8 @@ class PgClientSession::Impl {
       return false;
     }
     // A SERIALIZABLE transaction's catalog reads have no single read time.
-    if ((txn && txn->isolation() == SERIALIZABLE_ISOLATION) || options.ddl_mode() ||
+    if ((txn && txn->isolation() == SERIALIZABLE_ISOLATION) ||
+        options.isolation() == IsolationLevel::SERIALIZABLE_ISOLATION || options.ddl_mode() ||
         options.ddl_use_regular_transaction_block() ||
         options.yb_non_ddl_txn_for_sys_tables_allowed()) {
       return false;
@@ -3971,6 +3972,12 @@ class PgClientSession::Impl {
   bool CopyServesCatalogReads(const OptionsPB& options) {
     auto* copy = context_.tablet_server.local_catalog_copy();
     if (!copy || catalog_read_from_master_ || !IsCatalogReadForCopy(options)) {
+      return false;
+    }
+    // These go to the master whatever the state of the copy, so they do not make the session stay
+    // on the master.
+    if (options.isolation() == IsolationLevel::SERIALIZABLE_ISOLATION ||
+        (!options.use_legacy_catalog_session() && options.read_time_options().has_read_time())) {
       return false;
     }
     if (!copy->ReadableSafeTime().is_valid()) {
@@ -4004,7 +4011,16 @@ class PgClientSession::Impl {
     if (!copy || !IsCatalogReadForCopy(options)) {
       return false;
     }
-    const auto to_master = [this, copy, &data](const char* reason) {
+    const auto to_master = [this, copy, &data, &session_data](const char* reason) {
+      if (read_time_from_copy_) {
+        // No read of this snapshot was answered at the copy's safe time yet, so the master is read
+        // at the current time.
+        auto& read_point = *session_data.session->read_point();
+        read_point.SetCurrentReadTime(ClampUncertaintyWindow::kTrue);
+        if (data->resp.has_catalog_read_time()) {
+          read_point.GetReadTime().ToPB(data->resp.mutable_catalog_read_time());
+        }
+      }
       copy->NoteReadSentToMaster();
       LogCatalogReadRouting(data->req, Format("to master: $0", reason));
       return false;
@@ -4014,6 +4030,12 @@ class PgClientSession::Impl {
     }
     if (!MayReadCatalogFromCopy(options, kind, session_data.transaction)) {
       return to_master("SERIALIZABLE transaction");
+    }
+    // The copy cannot take row locks.
+    for (const auto& op : data->req.ops()) {
+      if (op.has_read() && IsValidRowMarkType(GetRowMarkTypeFromPB(op.read()))) {
+        return to_master("row lock");
+      }
     }
     // A request that took the response cache path has to fill its cache entry.
     if (data->cache_setter) {
@@ -4028,14 +4050,23 @@ class PgClientSession::Impl {
     if (!read_time) {
       return to_master("no read time");
     }
+    // The request brought its own read time, for example yb_read_time, and the copy is not
+    // complete up to it. The copy did not fail, so the session does not stay on the master.
+    if (options.read_time_options().has_read_time() &&
+        read_time.read > copy->ReadableSafeTime()) {
+      return to_master("read time after the copy's safe time");
+    }
     const auto served = copy->TryRead(
         read_time.read, deadline, data->req, data->sidecars, &data->resp);
     if (served.ok() && !*served) {
       catalog_read_from_master_ = true;
       return to_master("the copy cannot serve the request");
     }
-    if (!served.ok()) {
-      StatusToPB(served.status(), data->resp.mutable_status());
+    // As on the master path: an answer over the RPC size limit is an error.
+    const auto status = served.ok() ? data->ValidateSidecars() : served.status();
+    if (!status.ok()) {
+      StatusToPB(status, data->resp.mutable_status());
+      data->resp.mutable_responses()->clear();
       data->sidecars.Reset();
     }
     if (data->resp.has_catalog_read_time()) {
@@ -4047,8 +4078,7 @@ class PgClientSession::Impl {
       }
     }
     LogCatalogReadRouting(data->req, Format(
-        "served by the copy at $0, status: $1", read_time.read,
-        served.ok() ? Status::OK() : served.status()));
+        "served by the copy at $0, status: $1", read_time.read, status));
     PgResponseCache::EndConnectionPrefetchClaim(data->resp, data->completes_prefetch_token);
     data->SendResponse();
     RefreshHistoryRetentionPinFromSharedMemory();
@@ -4227,6 +4257,12 @@ class PgClientSession::Impl {
     ADOPT_TRACE(trace.get());
 
     if (VERIFY_RESULT(TryServeCatalogReadsLocally(data, setup_session_result, deadline))) {
+      if (trace_created_locally) {
+        // As at the end of the FlushAsync callback below.
+        const bool must_log_trace =
+            ToSteady(CoarseMonoClock::now()) - start_time >= FLAGS_txn_slow_op_threshold_ms * 1ms;
+        Trace::DumpTraceIfNecessary(trace.get(), FLAGS_txn_print_trace_every_n, must_log_trace);
+      }
       return Status::OK();
     }
 
@@ -4540,6 +4576,7 @@ class PgClientSession::Impl {
     auto& session_data = GetSessionData(kind);
     auto& session = *session_data.session;
     auto& txn = session_data.transaction;
+    read_time_from_copy_ = false;
 
     const auto& read_time_options = options.read_time_options();
     const auto txn_serial_no = options.txn_serial_no();
@@ -4652,6 +4689,7 @@ class PgClientSession::Impl {
         if (copy_safe_time.is_valid()) {
           // The copy holds every catalog change up to its safe time.
           session.SetReadPoint(ReadHybridTime::SingleTime(copy_safe_time));
+          read_time_from_copy_ = true;
           VLOG_WITH_PREFIX(2) << "Read time from the local catalog copy: " << copy_safe_time
                               << ", read_time_serial_no: " << read_time_serial_no
                               << ", session kind: " << kind;
@@ -5536,7 +5574,9 @@ class PgClientSession::Impl {
   uint64_t read_time_serial_no_ = 0;
   // Set when a catalog read that the copy may answer went to the master because the copy could
   // not serve. The session then stays on the master: the copy can come back with an older state.
-  std::atomic<bool> catalog_read_from_master_{false};
+  bool catalog_read_from_master_ = false;
+  // Whether the request being handled started a catalog snapshot at the copy's safe time.
+  bool read_time_from_copy_ = false;
   ReadPointHistory read_point_history_;
   std::optional<uint64_t> saved_priority_;
   TransactionMetadata ddl_txn_metadata_;

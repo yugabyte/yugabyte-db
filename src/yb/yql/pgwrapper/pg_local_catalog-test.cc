@@ -44,6 +44,7 @@
 #include "yb/rocksdb/db.h"
 
 #include "yb/rpc/rpc_controller.h"
+#include "yb/rpc/sidecars.h"
 
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_metadata.h"
@@ -54,6 +55,7 @@
 #include "yb/tserver/local_catalog_copy.h"
 #include "yb/tserver/local_catalog_service.h"
 #include "yb/tserver/mini_tablet_server.h"
+#include "yb/tserver/pg_client.messages.h"
 #include "yb/tserver/tablet_server.h"
 #include "yb/tserver/ts_tablet_manager.h"
 #include "yb/tserver/tserver_service.proxy.h"
@@ -79,6 +81,10 @@ DECLARE_bool(TEST_local_catalog_answer_gap_behind);
 DECLARE_bool(TEST_local_catalog_fail_pushes);
 DECLARE_bool(TEST_local_catalog_inject_apply_error);
 DECLARE_bool(TEST_local_catalog_pause_apply);
+DECLARE_bool(TEST_enable_ysql_operation_lease_expiry_check);
+DECLARE_bool(TEST_local_catalog_pause_read);
+DECLARE_bool(TEST_tserver_enable_ysql_lease_refresh);
+DECLARE_uint64(master_ysql_operation_lease_ttl_ms);
 DECLARE_bool(TEST_local_catalog_pause_before_download);
 DECLARE_bool(TEST_local_catalog_pause_before_leader);
 DECLARE_bool(TEST_local_catalog_push_fail_batch_build);
@@ -88,6 +94,8 @@ DECLARE_bool(TEST_pause_update_majority_replicated);
 DECLARE_bool(rocksdb_disable_compactions);
 DECLARE_bool(enable_local_tserver_catalog);
 DECLARE_bool(enable_ysql_operation_lease);
+DECLARE_bool(pg_client_use_shared_memory);
+DECLARE_uint64(rpc_max_message_size);
 DECLARE_bool(ysql_enable_auto_analyze);
 DECLARE_bool(ysql_yb_enable_invalidation_messages);
 DECLARE_double(TEST_transaction_ignore_applying_probability);
@@ -110,6 +118,8 @@ DECLARE_uint64(rpc_max_message_size);
 DECLARE_uint64(transaction_resend_applying_interval_usec);
 
 METRIC_DECLARE_histogram(handler_latency_yb_tserver_TabletServerService_Read);
+METRIC_DECLARE_counter(local_catalog_reads_served);
+METRIC_DECLARE_counter(local_catalog_reads_to_master);
 METRIC_DECLARE_counter(local_catalog_apply_batches);
 METRIC_DECLARE_counter(local_catalog_apply_errors);
 METRIC_DECLARE_gauge_uint64(local_catalog_apply_safe_time_lag_ms);
@@ -2037,11 +2047,15 @@ class PgLocalCatalogApplyTest : public PgLocalCatalogCopyTest {
   // Sends a push directly to the copy tserver.
   Result<PushResponsePB> PushToCopy(
       const OpId& from_op_id, const OpId& to_op_id, bool reseed_required = false,
-      int64_t leader_term = -1, size_t ts_idx = kCopyTsIndex) {
+      int64_t leader_term = -1, size_t ts_idx = kCopyTsIndex,
+      HybridTime safe_time = HybridTime::kInvalid) {
     auto proxy = cluster_->GetTServerProxy<tserver::LocalCatalogServiceProxy>(ts_idx);
     tserver::PushCatalogChangesRequestPB req;
     from_op_id.ToPB(req.mutable_from_op_id());
     to_op_id.ToPB(req.mutable_to_op_id());
+    if (safe_time.is_valid()) {
+      req.set_safe_time(safe_time.ToUint64());
+    }
     if (reseed_required) {
       req.set_reseed_required(true);
     }
@@ -2453,10 +2467,12 @@ TEST_F(PgLocalCatalogReadTest, CacheMissIsNotSentToMaster) {
   ASSERT_OK(CatchUp());
 
   const auto reads_before = MasterReadRpcs();
+  const auto served_before = CopyCounter(METRIC_local_catalog_reads_served, kPgTsIndex);
   // conn has never seen the table, so this statement has to read its catalog rows.
   ASSERT_EQ(
       ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT v FROM local_catalog_read_t WHERE k = 1")), 10);
   ASSERT_EQ(MasterReadRpcs(), reads_before);
+  ASSERT_GT(CopyCounter(METRIC_local_catalog_reads_served, kPgTsIndex), served_before);
 
   auto new_conn = ASSERT_RESULT(Connect());
   ASSERT_EQ(
@@ -2509,10 +2525,25 @@ TEST_F(PgLocalCatalogReadTest, CacheMissIsNotSentToMaster) {
         "SELECT a, b FROM (SELECT $0 AS a, pg_sleep($1) AS w, $0 AS b OFFSET 0) q",
         count, 2 * kTimeMultiplier));
   });
-  // The first count is read at once. The push lands during the sleep: the copy has the table.
-  SleepFor(500ms * kTimeMultiplier);
+  // The statement sleeps: it has read the first count.
+  ASSERT_OK(WaitFor(
+      [&ddl_conn]() -> Result<bool> {
+        return VERIFY_RESULT(ddl_conn.FetchRow<int64_t>(
+            "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'")) == 1;
+      },
+      30s * kTimeMultiplier, "First count of the statement is read"));
+  // The push lands now: the copy has the table. The next read of the statement is held until then.
+  MatchingLogSink read_after_push("Pausing at in read");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_read) = true;
+  auto resume_read = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_read) = false;
+  });
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_apply) = false;
   ASSERT_OK(push.get());
+  ASSERT_OK(WaitFor(
+      [&read_after_push] { return read_after_push.size() >= 1; },
+      30s * kTimeMultiplier, "Catalog read of the statement after the push"));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_read) = false;
   const auto [before_push, after_push] = ASSERT_RESULT(counts.get());
   ASSERT_EQ(before_push, 0);
   ASSERT_EQ(after_push, 0);
@@ -2529,15 +2560,21 @@ TEST_F(PgLocalCatalogReadTest, CacheMissIsNotSentToMaster) {
   ASSERT_OK(WaitForCopyState(CopyState::kOpen, kPgTsIndex));
   ASSERT_FALSE(Copy(kPgTsIndex).safe_time().is_valid());
   const auto reads_before_miss = MasterReadRpcs();
+  const auto to_master_before = CopyCounter(METRIC_local_catalog_reads_to_master, kPgTsIndex);
   // new_conn has never seen this table.
   ASSERT_OK(new_conn.Fetch("SELECT * FROM local_catalog_push_t"));
   ASSERT_GT(MasterReadRpcs(), reads_before_miss);
+  ASSERT_GT(CopyCounter(METRIC_local_catalog_reads_to_master, kPgTsIndex), to_master_before);
   ASSERT_OK(CatchUp());
 
   // A REPEATABLE READ transaction keeps its data snapshot across a catalog read from the copy.
   ASSERT_OK(ddl_conn.Execute("CREATE TABLE local_catalog_rr_t (k INT PRIMARY KEY)"));
   ASSERT_OK(ddl_conn.Execute("CREATE TABLE local_catalog_rr_w (k INT PRIMARY KEY)"));
   ASSERT_OK(ddl_conn.Execute("CREATE TABLE local_catalog_rr_cold (k INT PRIMARY KEY)"));
+  ASSERT_OK(ddl_conn.Execute("CREATE TABLE local_catalog_ahead_t (k INT PRIMARY KEY)"));
+  ASSERT_OK(ddl_conn.Execute("CREATE TABLE local_catalog_serializable_t (k INT PRIMARY KEY)"));
+  ASSERT_OK(ddl_conn.Execute("CREATE TABLE local_catalog_read_time_t (k INT PRIMARY KEY)"));
+  ASSERT_OK(ddl_conn.Execute("CREATE TABLE local_catalog_no_read_time_t (k INT PRIMARY KEY)"));
   // A session sees its own new table only after the push.
   ASSERT_OK(CatchUp());
   ASSERT_OK(ddl_conn.Execute("INSERT INTO local_catalog_rr_t SELECT generate_series(1, 10)"));
@@ -2556,6 +2593,41 @@ TEST_F(PgLocalCatalogReadTest, CacheMissIsNotSentToMaster) {
   ASSERT_OK(conn.Execute("COMMIT"));
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(rr_count)), 11);
 
+  // A catalog scan in several pages is served by the copy and returns what the master returns.
+  // The tablet keeps each answer under the RPC size limit, so a small limit gives several pages.
+  const auto size_limit_before_paging = FLAGS_rpc_max_message_size;
+  const auto reads_before_paging = MasterReadRpcs();
+  const auto served_before_paging = CopyCounter(METRIC_local_catalog_reads_served, kPgTsIndex);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_rpc_max_message_size) = 16384;
+  const auto paged_rows = conn.Fetch(
+      "SELECT relname::text, reltype::text, relnamespace::text, relowner::text FROM pg_class");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_rpc_max_message_size) = size_limit_before_paging;
+  ASSERT_OK(paged_rows);
+  ASSERT_EQ(MasterReadRpcs(), reads_before_paging);
+  ASSERT_GT(
+      CopyCounter(METRIC_local_catalog_reads_served, kPgTsIndex) - served_before_paging, 1);
+  ASSERT_EQ(
+      PQntuples(paged_rows->get()),
+      ASSERT_RESULT(master_conn.FetchRow<int64_t>("SELECT count(*) FROM pg_class")));
+
+  // A catalog read of a SERIALIZABLE transaction goes to the master.
+  ASSERT_OK(conn.Execute("BEGIN ISOLATION LEVEL SERIALIZABLE"));
+  const auto reads_before_serializable = MasterReadRpcs();
+  ASSERT_OK(conn.Fetch("SELECT * FROM local_catalog_serializable_t"));
+  ASSERT_GT(MasterReadRpcs(), reads_before_serializable);
+  ASSERT_OK(conn.Execute("COMMIT"));
+
+  // A catalog read at an explicit read time goes to the master. It does not make the session stay
+  // on the master.
+  ASSERT_OK(conn.ExecuteFormat("SET yb_read_time TO $0", GetCurrentTimeMicros()));
+  const auto reads_before_read_time = MasterReadRpcs();
+  ASSERT_OK(conn.Fetch("SELECT * FROM local_catalog_read_time_t"));
+  ASSERT_GT(MasterReadRpcs(), reads_before_read_time);
+  ASSERT_OK(conn.Execute("SET yb_read_time TO 0"));
+  const auto reads_after_read_time = MasterReadRpcs();
+  ASSERT_OK(conn.Fetch("SELECT * FROM local_catalog_no_read_time_t"));
+  ASSERT_EQ(MasterReadRpcs(), reads_after_read_time);
+
   // A parallel query: its workers are new backends, and their catalog reads come from the copy.
   ASSERT_OK(ddl_conn.Execute("CREATE DATABASE local_catalog_cdb COLOCATED = TRUE"));
   ASSERT_OK(CatchUp());
@@ -2573,6 +2645,73 @@ TEST_F(PgLocalCatalogReadTest, CacheMissIsNotSentToMaster) {
   ASSERT_STR_CONTAINS(plan, "Workers Launched");
   ASSERT_STR_NOT_CONTAINS(plan, "Workers Launched: 0");
   ASSERT_EQ(MasterReadRpcs(), reads_before_parallel);
+
+  // The two checks below run on a connection that talks to the tserver through shared memory and
+  // on one that uses RPC.
+  // One catalog row that is larger than the RPC size limit used below. The tablet keeps an answer
+  // of several rows under the limit by itself.
+  ASSERT_OK(ddl_conn.ExecuteFormat(
+      "COMMENT ON TABLE local_catalog_read_t IS '$0'", std::string(10000, 'c')));
+  ASSERT_OK(CatchUp());
+  const auto use_shared_memory = FLAGS_pg_client_use_shared_memory;
+  for (const auto shared_memory : {true, false}) {
+    SCOPED_TRACE(Format("Shared memory: $0", shared_memory));
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_client_use_shared_memory) = shared_memory;
+    auto path_conn = ASSERT_RESULT(Connect());
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_client_use_shared_memory) = use_shared_memory;
+
+    // A trace that the session asks for is printed when the copy answers. With shared memory the
+    // session prints it; with RPC the RPC layer does.
+    ASSERT_OK(path_conn.Execute("SET yb_enable_docdb_tracing = true"));
+    const auto reads_before_trace = MasterReadRpcs();
+    {
+      MatchingLogSink trace_printed(
+          shared_memory ? "DoPerform performing operation with no context or transaction"
+                        : "Handling call Perform");
+      // The cast keeps the planner off the name index, so the statement is one catalog read.
+      ASSERT_EQ(
+          ASSERT_RESULT(path_conn.FetchRow<int64_t>(
+              "SELECT count(*) FROM pg_class WHERE relname::text = 'local_catalog_read_t'")),
+          1);
+      ASSERT_EQ(MasterReadRpcs(), reads_before_trace);
+      ASSERT_GE(trace_printed.size(), 1);
+    }
+    ASSERT_OK(path_conn.Execute("SET yb_enable_docdb_tracing = false"));
+
+    // An answer of the copy over the RPC size limit is an error, as on the master path.
+    const auto max_message_size = FLAGS_rpc_max_message_size;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_rpc_max_message_size) = 4096;
+    const auto too_long = path_conn.Fetch(
+        "SELECT description FROM pg_description WHERE objoid = 'local_catalog_read_t'::regclass");
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_rpc_max_message_size) = max_message_size;
+    ASSERT_NOK(too_long);
+    ASSERT_STR_CONTAINS(too_long.status().ToString(), "Sending too long RPC message");
+  }
+
+  // A catalog read that asks for a row lock goes to the master: the copy cannot take the lock.
+  // TODO(#36224): a row lock on a catalog table crashes the backend before the request reaches
+  // the tserver. Enable this check when that issue is fixed.
+  // ASSERT_OK(conn.Execute("BEGIN"));
+  // const auto reads_before_lock = MasterReadRpcs();
+  // ASSERT_OK(conn.Fetch(
+  //     "SELECT relname FROM pg_class WHERE oid = 'local_catalog_read_t'::regclass FOR UPDATE"));
+  // ASSERT_GT(MasterReadRpcs(), reads_before_lock);
+  // ASSERT_OK(conn.Execute("ROLLBACK"));
+
+  // A push with a safe time ahead of this tserver's clock, as from a master whose clock is ahead.
+  // A read at that time must not be held until its time limit.
+  const auto position = Copy(kPgTsIndex).applied_op_id();
+  const auto ahead =
+      CopyTs(kPgTsIndex).server()->clock()->Now().AddSeconds(2 * kTimeMultiplier);
+  const auto resp = ASSERT_RESULT(PushToCopy(
+      position, position, /* reseed_required= */ false, /* leader_term= */ -1, kPgTsIndex, ahead));
+  ASSERT_EQ(resp.code(), PushResponsePB::OK);
+  ASSERT_EQ(Copy(kPgTsIndex).safe_time(), ahead);
+  ASSERT_OK(conn.ExecuteFormat("SET statement_timeout = '$0s'", 20 * kTimeMultiplier));
+  const auto reads_before_ahead = MasterReadRpcs();
+  // conn has never seen this table.
+  ASSERT_OK(conn.Fetch("SELECT * FROM local_catalog_ahead_t"));
+  ASSERT_EQ(MasterReadRpcs(), reads_before_ahead);
 }
 
 // A session that read the master because the copy could not serve stays on the master until its
@@ -2582,9 +2721,12 @@ TEST_F(PgLocalCatalogReadTest, SessionStaysOnMasterAfterCopyCouldNotServe) {
   auto ddl_conn = ASSERT_RESULT(Connect());
   ASSERT_OK(ddl_conn.Execute("CREATE TABLE local_catalog_stay_a (k INT PRIMARY KEY)"));
   ASSERT_OK(ddl_conn.Execute("CREATE TABLE local_catalog_stay_b (k INT PRIMARY KEY)"));
+  ASSERT_OK(ddl_conn.Execute("CREATE TABLE local_catalog_stay_s1 (k INT PRIMARY KEY)"));
+  ASSERT_OK(ddl_conn.Execute("CREATE TABLE local_catalog_stay_s2 (k INT PRIMARY KEY)"));
   ASSERT_OK(CatchUp());
   // The copy serves, so conn starts without a read on the master.
   auto conn = ASSERT_RESULT(Connect());
+  auto serializable_conn = ASSERT_RESULT(Connect());
 
   // The copy is rebuilt and has no safe time yet: it cannot serve.
   const auto bootstraps_before = CopyCounter(METRIC_local_catalog_bootstraps, kPgTsIndex);
@@ -2600,6 +2742,11 @@ TEST_F(PgLocalCatalogReadTest, SessionStaysOnMasterAfterCopyCouldNotServe) {
   auto reads_before = MasterReadRpcs();
   ASSERT_OK(conn.Fetch("SELECT * FROM local_catalog_stay_a"));
   ASSERT_GT(MasterReadRpcs(), reads_before);
+  // A catalog read of a SERIALIZABLE transaction goes to the master whatever the state of the
+  // copy, so it does not make its session stay on the master.
+  ASSERT_OK(serializable_conn.Execute("BEGIN ISOLATION LEVEL SERIALIZABLE"));
+  ASSERT_OK(serializable_conn.Fetch("SELECT * FROM local_catalog_stay_s1"));
+  ASSERT_OK(serializable_conn.Execute("COMMIT"));
 
   // The copy serves again. conn stays on the master.
   ASSERT_OK(CatchUp());
@@ -2607,11 +2754,140 @@ TEST_F(PgLocalCatalogReadTest, SessionStaysOnMasterAfterCopyCouldNotServe) {
   ASSERT_OK(conn.Fetch("SELECT * FROM local_catalog_stay_b"));
   ASSERT_GT(MasterReadRpcs(), reads_before);
 
+  // serializable_conn reads the copy.
+  reads_before = MasterReadRpcs();
+  ASSERT_OK(serializable_conn.Fetch("SELECT * FROM local_catalog_stay_s2"));
+  ASSERT_EQ(MasterReadRpcs(), reads_before);
+
   // A new connection reads the copy.
   reads_before = MasterReadRpcs();
   auto new_conn = ASSERT_RESULT(Connect());
   ASSERT_OK(new_conn.Fetch("SELECT * FROM local_catalog_stay_b"));
   ASSERT_EQ(MasterReadRpcs(), reads_before);
+
+  // The copy does not serve a request when its tablet answers one of the reads with an error
+  // status, here a schema version mismatch, and it leaves no response of an earlier read behind.
+  // It also does not serve a read through an index that it does not have.
+  auto& copy = Copy(kPgTsIndex);
+  const auto table_id = GetPgsqlTableId(kTemplate1Oid, kPgClassTableOid);
+  const auto copy_tablet = ASSERT_RESULT(copy.TEST_tablet_peer()->shared_tablet());
+  const auto version =
+      ASSERT_RESULT(copy_tablet->metadata()->GetTableInfo(table_id))->schema_version;
+  // Reads pg_class once per given schema version, through the index if one is given. Returns the
+  // number of responses, if served.
+  const auto try_read = [&copy, &table_id](
+      std::initializer_list<SchemaVersion> versions, const TableId& index_id = {})
+      -> Result<size_t> {
+    auto req = rpc::MakeSharedMessage<tserver::PgPerformRequestMsg>();
+    for (const auto read_version : versions) {
+      auto& read = *req->add_ops()->mutable_read();
+      read.dup_table_id(table_id);
+      read.set_schema_version(read_version);
+      read.set_limit(1);
+      if (!index_id.empty()) {
+        read.mutable_index_request()->dup_table_id(index_id);
+      }
+    }
+    auto resp = rpc::MakeSharedMessage<tserver::PgPerformResponseMsg>();
+    rpc::Sidecars sidecars;
+    const auto served = VERIFY_RESULT(copy.TryRead(
+        copy.ReadableSafeTime(), CoarseMonoClock::now() + 30s * kTimeMultiplier, *req, sidecars,
+        resp.get()));
+    SCHECK_EQ(served, !resp->responses().empty(), IllegalState, "Responses left behind");
+    return resp->responses().size();
+  };
+  ASSERT_EQ(ASSERT_RESULT(try_read({version})), 1);
+  ASSERT_EQ(ASSERT_RESULT(try_read({version + 1})), 0);
+  ASSERT_EQ(ASSERT_RESULT(try_read({version, version + 1})), 0);
+  // No table has this oid.
+  ASSERT_EQ(ASSERT_RESULT(try_read({version}, GetPgsqlTableId(kTemplate1Oid, 999999))), 0);
+
+  // A read that is running when the copy is rebuilt is not served: the rebuild shuts down the
+  // tablet that the read uses.
+  MatchingLogSink paused("Pausing at in read");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_read) = true;
+  auto unpause = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_read) = false;
+  });
+  auto read = std::async(std::launch::async, [&try_read, version] { return try_read({version}); });
+  ASSERT_OK(WaitFor(
+      [&paused] { return paused.size() >= 1; }, 30s * kTimeMultiplier, "Read paused"));
+  ASSERT_OK(PushToCopy(
+      OpId::Min(), OpId::Min(), /* reseed_required= */ true, /* leader_term= */ 2, kPgTsIndex));
+  ASSERT_OK(WaitFor(
+      [&copy_tablet] { return copy_tablet->IsShutdownRequested(); },
+      30s * kTimeMultiplier, "Shutdown of the read's tablet started"));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_read) = false;
+  ASSERT_EQ(ASSERT_RESULT(read.get()), 0);
+
+  // A read that took the copy's safe time and then goes to the master reads the master at the
+  // current time: it sees a table that was created after the copy's safe time.
+  ASSERT_OK(WaitFor(
+      [&copy, &copy_tablet] {
+        const auto peer = copy.TEST_tablet_peer();
+        const auto tablet = peer ? peer->shared_tablet_maybe_null() : nullptr;
+        return tablet && tablet != copy_tablet && copy.state() == CopyState::kOpen;
+      },
+      30s * kTimeMultiplier, "Copy on the Postgres tserver is rebuilt again"));
+  ASSERT_OK(CatchUp());
+  auto fresh_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(ddl_conn.Execute("CREATE TABLE local_catalog_stay_new (k INT PRIMARY KEY)"));
+  // fresh_conn takes the DDL's invalidation messages now, not in the statement below.
+  ASSERT_OK(fresh_conn.Fetch("SELECT 1"));
+  const auto tablet_in_use = ASSERT_RESULT(copy.TEST_tablet_peer()->shared_tablet());
+  MatchingLogSink paused_again("Pausing at in read");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_read) = true;
+  auto fetch = std::async(std::launch::async, [&fresh_conn] {
+    return fresh_conn.Fetch("SELECT * FROM local_catalog_stay_new");
+  });
+  ASSERT_OK(WaitFor(
+      [&paused_again] { return paused_again.size() >= 1; },
+      30s * kTimeMultiplier, "Read of the new table paused"));
+  ASSERT_OK(PushToCopy(
+      OpId::Min(), OpId::Min(), /* reseed_required= */ true, /* leader_term= */ 3, kPgTsIndex));
+  ASSERT_OK(WaitFor(
+      [&tablet_in_use] { return tablet_in_use->IsShutdownRequested(); },
+      30s * kTimeMultiplier, "Shutdown of the tablet of the paused read started"));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_read) = false;
+  ASSERT_OK(fetch.get());
+
+  // A read that is running when the tserver's YSQL lease ends is not served.
+  ASSERT_OK(WaitFor(
+      [&copy, &tablet_in_use] {
+        const auto peer = copy.TEST_tablet_peer();
+        const auto tablet = peer ? peer->shared_tablet_maybe_null() : nullptr;
+        return tablet && tablet != tablet_in_use && copy.state() == CopyState::kOpen;
+      },
+      30s * kTimeMultiplier, "Copy on the Postgres tserver is rebuilt a third time"));
+  ASSERT_OK(CatchUp());
+  // A mini cluster does not let leases end. Let them, and use a short lease, so that it ends soon
+  // after its refresh stops.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_ysql_operation_lease_expiry_check) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_master_ysql_operation_lease_ttl_ms) = 6000;
+  auto restore_lease = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_ysql_operation_lease_expiry_check) = false;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_tserver_enable_ysql_lease_refresh) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_master_ysql_operation_lease_ttl_ms) = 30000;
+  });
+  auto* pg_ts = CopyTs(kPgTsIndex).server();
+  ASSERT_OK(WaitFor(
+      [pg_ts]() -> Result<bool> {
+        return VERIFY_RESULT(pg_ts->GetYSQLLeaseInfo()).expiry_time < CoarseMonoClock::now() + 6s;
+      },
+      30s * kTimeMultiplier, "Short lease in use"));
+  MatchingLogSink paused_for_lease("Pausing at in read");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_read) = true;
+  auto lease_read =
+      std::async(std::launch::async, [&try_read, version] { return try_read({version}); });
+  ASSERT_OK(WaitFor(
+      [&paused_for_lease] { return paused_for_lease.size() >= 1; },
+      30s * kTimeMultiplier, "Read paused before the lease ends"));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_tserver_enable_ysql_lease_refresh) = false;
+  ASSERT_OK(WaitFor(
+      [pg_ts]() -> Result<bool> { return !VERIFY_RESULT(pg_ts->GetYSQLLeaseInfo()).IsLiveNow(); },
+      30s * kTimeMultiplier, "Lease of the Postgres tserver ended"));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_read) = false;
+  ASSERT_EQ(ASSERT_RESULT(lease_read.get()), 0);
 }
 
 }  // namespace yb::pgwrapper
