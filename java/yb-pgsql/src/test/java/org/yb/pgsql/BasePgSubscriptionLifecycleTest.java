@@ -148,4 +148,58 @@ public abstract class BasePgSubscriptionLifecycleTest extends BasePgSQLTest {
       return rs.next() ? rs.getInt(1) : 0;
     }
   }
+
+  /**
+   * Prefix of the name of the tablesync slot for table in subName, before its
+   * cluster suffix: pg_{subscription oid}_sync_{table oid}_.
+   */
+  protected static String tablesyncSlotPrefix(Connection subConn,
+                                              String subName, String table)
+      throws Exception {
+    try (Statement stmt = subConn.createStatement();
+         ResultSet rs = stmt.executeQuery(
+             "SELECT 'pg_' || s.oid || '_sync_' || '" + table
+             + "'::regclass::oid || '_' FROM pg_subscription s "
+             + "WHERE s.subname = '" + subName + "'")) {
+      if (!rs.next()) {
+        throw new IllegalStateException("no subscription " + subName);
+      }
+      return rs.getString(1);
+    }
+  }
+
+  /**
+   * The tablesync slot name every node of the subscriber computes: the prefix
+   * followed by the universe UUID without its dashes.
+   */
+  protected static String expectedTablesyncSlotName(Connection subConn,
+                                                    String subName,
+                                                    String table)
+      throws Exception {
+    try (Statement stmt = subConn.createStatement();
+         ResultSet rs = stmt.executeQuery(
+             "SELECT replace(universe_uuid, '-', '') FROM yb_servers() "
+             + "LIMIT 1")) {
+      if (!rs.next()) {
+        throw new IllegalStateException("yb_servers() returned no row");
+      }
+      return tablesyncSlotPrefix(subConn, subName, table) + rs.getString(1);
+    }
+  }
+
+  /** Names of the publisher's slots that start with prefix. */
+  protected static java.util.List<String> slotsWithPrefix(Connection pubConn,
+                                                          String prefix)
+      throws Exception {
+    java.util.List<String> slots = new java.util.ArrayList<>();
+    try (Statement stmt = pubConn.createStatement();
+         ResultSet rs = stmt.executeQuery(
+             "SELECT slot_name FROM pg_replication_slots "
+             + "WHERE starts_with(slot_name, '" + prefix + "')")) {
+      while (rs.next()) {
+        slots.add(rs.getString(1));
+      }
+    }
+    return slots;
+  }
 }
