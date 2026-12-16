@@ -55,6 +55,12 @@ static XLogRecPtr last_txn_begin_lsn = InvalidXLogRecPtr;
 /* Commit LSN of the latest transaction filtered by the decoder. */
 static XLogRecPtr last_filtered_commit_lsn = InvalidXLogRecPtr;
 
+/* Latest keepalive position reported from the restart time. */
+static uint64 last_keepalive_position_sent = 0;
+
+/* Latest slot restart time from the VWAL; see YBCGetVirtualWalRestartTime(). */
+static uint64 yb_vwal_restart_time = 0;
+
 /*
  * Aborted subtransaction sets (YbcPgAbortedSubtxnSet) of the DocDB
  * transactions being streamed, from the aborted_subtxns map of the
@@ -274,6 +280,8 @@ YBCInitVirtualWal(List *yb_publication_names)
 	last_getconsistentchanges_response_receipt_time = 0;
 	last_txn_begin_lsn = InvalidXLogRecPtr;
 	last_filtered_commit_lsn = InvalidXLogRecPtr;
+	last_keepalive_position_sent = 0;
+	yb_vwal_restart_time = 0;
 
 	needs_publication_table_list_refresh = false;
 	explicit_alter_publication_detected = false;
@@ -756,6 +764,10 @@ YBCReadRecord(List *publication_names)
 								   &cached_records);
 		AddAbortedSubtxnSets(cached_records);
 
+		if (cached_records &&
+			cached_records->restart_time > yb_vwal_restart_time)
+			yb_vwal_restart_time = cached_records->restart_time;
+
 		cached_records_last_sent_row_idx = 0;
 		YbWalSndTotalTimeInYBDecodeMicros = 0;
 		YbWalSndTotalTimeInReorderBufferMicros = 0;
@@ -804,6 +816,25 @@ YBCReadRecord(List *publication_names)
 	publication_refresh_record.xid = record->xid;
 
 	MemoryContextSwitchTo(caller_context);
+
+	/*
+	 * A keepalive position from the restart time told the client that every
+	 * transaction committing at or before it had been sent.
+	 */
+	if (last_keepalive_position_sent > 0 &&
+		record &&
+		record->commit_time_ht <= last_keepalive_position_sent)
+		ereport(ERROR,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("record commit time is not greater than last keepalive position"),
+				 errdetail("Record commit_time_ht=%" PRIu64
+						   ", last_keepalive_position_sent=%" PRIu64
+						   ", action=%d, xid=%u, lsn=%" PRIu64,
+						   record->commit_time_ht,
+						   last_keepalive_position_sent,
+						   record->action,
+						   record->xid,
+						   record->lsn)));
 
 	/* record should be non-null, but be conservative and check. */
 	if (record)
@@ -1409,4 +1440,24 @@ ValidateReplicaIdentities(Oid *table_oids, int num_tables)
 							"plugin pgoutput", table_oids[i]),
 					 errhint("Consider using output plugin yboutput instead. ")));
 	}
+}
+
+/*
+ * The slot's restart time, as the VWAL last reported it.  No record sent from
+ * now on commits before it: the VWAL moves it to the commit time of an
+ * acknowledged transaction, or, with nothing left to stream and everything it
+ * sent acknowledged, to its safe time, below which it drops every record.  A
+ * record may still commit exactly at it.
+ */
+uint64
+YBCGetVirtualWalRestartTime(void)
+{
+	return yb_vwal_restart_time;
+}
+
+void
+YBCSetLastKeepalivePosition(uint64 position)
+{
+	if (position > last_keepalive_position_sent)
+		last_keepalive_position_sent = position;
 }

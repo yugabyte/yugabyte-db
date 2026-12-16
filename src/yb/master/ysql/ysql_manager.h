@@ -197,6 +197,9 @@ class YsqlManager : public YsqlManagerIf {
   Status CreateYbSystemDBIfNeeded();
   Status CreateListenNotifyObjects();
 
+  // Background task creating the table replication origin progress is persisted in.
+  Status ReplicationOriginProgressBgTask();
+
   Master& master_;
   CatalogManager& catalog_manager_;
   SysCatalogTable& sys_catalog_;
@@ -229,6 +232,8 @@ class YsqlManager : public YsqlManagerIf {
   std::atomic<bool> yb_system_db_created_ = {false};
   std::atomic<bool> creating_listen_notify_objects_ = {false};
   std::atomic<bool> created_listen_notify_objects_ = {false};
+  std::atomic<bool> creating_origin_progress_table_ = {false};
+  std::atomic<bool> created_origin_progress_table_ = {false};
 
   DISALLOW_COPY_AND_ASSIGN(YsqlManager);
 };

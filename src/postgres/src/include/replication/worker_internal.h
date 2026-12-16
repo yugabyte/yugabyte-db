@@ -405,6 +405,8 @@ get_logical_worker_type(void)
 
 /* YB declarations */
 extern bool yb_logicalrep_owns_subscription(Oid subid);
-extern void yb_reset_origin_progress(ReplOriginId originid);
+extern PGDLLIMPORT bool yb_publisher_is_yb;
+extern bool YbQueryPublisher(WalReceiverConn *conn);
+extern void yb_detect_publisher_type(void);
 
 #endif							/* WORKER_INTERNAL_H */

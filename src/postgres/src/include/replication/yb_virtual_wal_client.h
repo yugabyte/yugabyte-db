@@ -48,6 +48,8 @@ extern XLogRecPtr YBCCalculatePersistAndGetRestartLSN(XLogRecPtr confirmed_flush
 
 extern void YBCTrackFilteredTransaction(XLogRecPtr commit_lsn);
 extern void YBCTrackSkippedTransaction(TransactionId xid);
+extern uint64 YBCGetVirtualWalRestartTime(void);
+extern void YBCSetLastKeepalivePosition(uint64 position);
 
 extern const uint32_t *YBCGetAbortedSubtxnSet(const char *docdb_txn_id,
 											  int *size);
