@@ -34,6 +34,7 @@ static Datum ASN1_STRING_to_text(const ASN1_STRING *str);
 /* YB declarations */
 static Datum yb_conn_mgr_client_ssl_text(FunctionCallInfo fcinfo,
 										 bool available, const char *value);
+static bool yb_conn_mgr_client_cert_present(void);
 
 /*
  * Function context for data persisting over repeated calls.
@@ -110,18 +111,6 @@ ssl_cipher(PG_FUNCTION_ARGS)
 	PG_RETURN_TEXT_P(cstring_to_text(cipher));
 }
 
-
-/*
- * YB: Whether the logical client presented a certificate.  Only a TLS
- * connection has one, so a certificate without TLS is a bug in the connection
- * manager's hand-off of the TLS details, not something to report.
- */
-static bool
-yb_conn_mgr_client_cert_present(void)
-{
-	Assert(!YbConnMgrClientCertPresent() || YbConnMgrClientSslInUse());
-	return YbConnMgrClientCertPresent();
-}
 
 /*
  * Indicates whether current client provided a certificate
@@ -557,4 +546,17 @@ yb_conn_mgr_client_ssl_text(FunctionCallInfo fcinfo, bool available,
 		PG_RETURN_NULL();
 
 	PG_RETURN_TEXT_P(cstring_to_text(value));
+}
+
+
+/*
+ * YB: Whether the logical client presented a certificate.  Only a TLS
+ * connection has one, so a certificate without TLS is a bug in the connection
+ * manager's hand-off of the TLS details, not something to report.
+ */
+static bool
+yb_conn_mgr_client_cert_present(void)
+{
+	Assert(!YbConnMgrClientCertPresent() || YbConnMgrClientSslInUse());
+	return YbConnMgrClientCertPresent();
 }
