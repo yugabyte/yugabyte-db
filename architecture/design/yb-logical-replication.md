@@ -864,6 +864,13 @@ Known failing tests:
     so the launcher must also refuse to start workers until then.
 13. **No `update_origin_differs` or `delete_origin_differs` reports for YB tables**, until DocDB
     can give the commit time and origin of a stored row's write.
+14. **No CI run uses a PostgreSQL publisher.** The JUnit wrapper starts two YB clusters, so the
+    PostgreSQL-publisher path is checked only by running the TAP suite by hand against a community
+    PostgreSQL. That path includes `yb_publisher_is_yb = false` in apply and table sync, TRUNCATE,
+    a key-changing UPDATE (TAP 200) and an unsupplied column in a partition (201). TODO: a wrapper
+    class whose publisher is a `PostgreSQL::Test::Cluster` that the test starts with
+    `install_path` set to a community PostgreSQL install. The CI image needs that install,
+    preferably PG19, because 036–038 use PG19 publisher features.
 
 ## Miscellaneous
 
