@@ -134,6 +134,67 @@ int			log_statement = LOGSTMT_NONE;
 /* wait N seconds to allow attach from a debugger */
 int			PostAuthDelay = 0;
 
+#ifdef YB_COVERAGE
+/*
+ * YB: cov builds write the backend's coverage counters every
+ * YB_COVERAGE_DUMP_INTERVAL_MS, so a backend that crashes or is killed loses
+ * at most that much coverage.  Libraries are dumped through the hooks of
+ * src/yb/common/llvm_profile_hook.cc, the postgres executable directly.
+ */
+#define YB_COVERAGE_DUMP_INTERVAL_MS 60000
+
+extern int	__llvm_profile_write_file(void);
+extern void __llvm_profile_reset_counters(void);
+extern void __llvm_profile_set_filename(const char *);
+extern void yb_llvm_profile_write_and_reset_libraries(void);
+extern void yb_llvm_profile_set_filename_libraries(const char *);
+
+static TimeoutId yb_coverage_timeout = MAX_TIMEOUTS;
+static volatile sig_atomic_t YbCoverageDumpPending = false;
+
+static void
+YbCoverageTimeoutHandler(void)
+{
+	YbCoverageDumpPending = true;
+	InterruptPending = true;
+	SetLatch(MyLatch);
+}
+
+static void
+YbArmCoverageTimeout(void)
+{
+	if (yb_coverage_timeout == MAX_TIMEOUTS)
+	{
+		/*
+		 * %p was expanded in the postmaster.  Setting an unchanged pattern is a
+		 * no-op, so switch to the default name first to expand it again.
+		 */
+		const char *pattern = getenv("LLVM_PROFILE_FILE");
+
+		if (pattern)
+		{
+			__llvm_profile_set_filename(NULL);
+			yb_llvm_profile_set_filename_libraries(NULL);
+			__llvm_profile_set_filename(pattern);
+			yb_llvm_profile_set_filename_libraries(pattern);
+		}
+		yb_coverage_timeout = RegisterTimeout(USER_TIMEOUT,
+											  YbCoverageTimeoutHandler);
+	}
+	if (!get_timeout_active(yb_coverage_timeout))
+		enable_timeout_after(yb_coverage_timeout,
+							 YB_COVERAGE_DUMP_INTERVAL_MS);
+}
+
+static void
+YbDumpCoverage(void)
+{
+	__llvm_profile_write_file();
+	__llvm_profile_reset_counters();
+	yb_llvm_profile_write_and_reset_libraries();
+}
+#endif
+
 /* Time between checks that the client is still connected. */
 int			client_connection_check_interval = 0;
 
@@ -4015,6 +4076,15 @@ ProcessInterrupts(void)
 		return;
 	InterruptPending = false;
 
+#ifdef YB_COVERAGE
+	if (YbCoverageDumpPending)
+	{
+		YbCoverageDumpPending = false;
+		YbDumpCoverage();
+		enable_timeout_after(yb_coverage_timeout, YB_COVERAGE_DUMP_INTERVAL_MS);
+	}
+#endif
+
 	if (ProcDiePending)
 	{
 		int			sender_pid = ProcDieSenderPid;
@@ -7435,6 +7505,11 @@ PostgresMain(const char *dbname, const char *username)
 		 * STDIN doing the same thing.)
 		 */
 		DoingCommandRead = true;
+
+#ifdef YB_COVERAGE
+		/* YB: error recovery disables all timeouts, so re-arm here. */
+		YbArmCoverageTimeout();
+#endif
 
 		/*
 		 * (3) read a command (loop blocks here)

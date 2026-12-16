@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <mutex>
 #include <condition_variable>
 #include "yb/gutil/ref_counted.h"
@@ -28,6 +29,13 @@ class LlvmProfileDumper {
   LlvmProfileDumper() = default;
   ~LlvmProfileDumper();
   Status Start() EXCLUDES(mutex_);
+
+  // Cov builds only: act on every shared library registered by llvm_profile_hook.cc. Return the
+  // number of libraries, 0 in other builds.
+  static size_t SetFilenameForAllModules(const char* filename_pattern);
+  static size_t DumpAllModules();
+
+  static constexpr const char* kDefaultCoverageFilePattern = "%h-%4m.profraw";
 
  private:
   void ProfileDumpLoop() EXCLUDES(mutex_);

@@ -34,6 +34,7 @@
 
 #include <boost/algorithm/string/predicate.hpp>
 
+#include "yb/common/llvm_profile_dumper.h"
 #include "yb/common/wire_protocol.h"
 
 #include "yb/consensus/log_util.h"
@@ -164,6 +165,12 @@ static int MasterMain(int argc, char** argv) {
             [&termination_monitor]() { termination_monitor->Terminate(); });
       },
       &total_mem_watcher_thread));
+
+  // Not in prof_gen builds: master counters in shared libraries would merge into tserver profiles.
+#if defined(YB_COVERAGE)
+  LlvmProfileDumper llvm_profile_dumper;
+  LOG_AND_RETURN_FROM_MAIN_NOT_OK(llvm_profile_dumper.Start());
+#endif
 
   termination_monitor->WaitForTermination();
 

@@ -86,6 +86,11 @@ foreach(include_dir ${yb_cmake_include_dirs})
   add_pg_include_directory("${include_dir}")
 endforeach(include_dir)
 
+if("${YB_BUILD_TYPE}" STREQUAL "cov")
+  add_pg_c_cxx_flags(
+      "-fprofile-list=${CMAKE_SOURCE_DIR}/build-support/coverage/postgres.profile-list")
+endif()
+
 if(IS_GCC)
   add_pg_c_cxx_flags(
     -Wno-format-truncation
