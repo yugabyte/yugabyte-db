@@ -147,6 +147,7 @@ static const char *yb_universe_uuid_hex(void);
 static void YbRemovePartialCopy(void);
 static Oid	yb_logicalrep_other_subscription(Oid relid, Oid subid,
 											 bool copying_only);
+static void yb_advance_sync_origin(ReplOriginId originid, XLogRecPtr startpos);
 
 /*
  * Wait until the relation sync state is set in the catalog to the expected
@@ -1526,10 +1527,29 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 	 * The purpose of doing these before the copy is to avoid doing the copy
 	 * again due to any error in advancing or setting up origin tracking.
 	 */
-	LockRelationOid(ReplicationOriginRelationId, RowExclusiveLock);
-	replorigin_advance(originid, *origin_startpos, InvalidXLogRecPtr,
-					   true /* go backward */ , true /* WAL log */ );
-	UnlockRelationOid(ReplicationOriginRelationId, RowExclusiveLock);
+	if (!IsYugaByteEnabled())
+	{
+		LockRelationOid(ReplicationOriginRelationId, RowExclusiveLock);
+		replorigin_advance(originid, *origin_startpos, InvalidXLogRecPtr,
+						   true /* go backward */ , true /* WAL log */ );
+		UnlockRelationOid(ReplicationOriginRelationId, RowExclusiveLock);
+	}
+	else
+	{
+		/*
+		 * With object locking, the tserver keeps a lock until commit even
+		 * after it is released, so advancing here would hold
+		 * pg_replication_origin for the whole copy, and no other table's sync
+		 * and no CREATE SUBSCRIPTION anywhere could create an origin until it
+		 * ended.  Commit the advance first.  A copy that then fails leaves the
+		 * table in DATASYNC, and its retry advances from its own new slot.
+		 */
+		table_close(rel, NoLock);
+		CommitTransactionCommand();
+		yb_advance_sync_origin(originid, *origin_startpos);
+		StartTransactionCommand();
+		rel = table_open(MyLogicalRepWorker->relid, RowExclusiveLock);
+	}
 
 	replorigin_session_setup(originid, 0);
 	replorigin_xact_state.origin = originid;
@@ -2107,4 +2127,19 @@ yb_logicalrep_other_subscription(Oid relid, Oid subid, bool copying_only)
 	table_close(subrel, AccessShareLock);
 
 	return other;
+}
+
+/*
+ * YB: Advance the tablesync origin to the copy's start position, in a
+ * transaction of its own.
+ */
+static void
+yb_advance_sync_origin(ReplOriginId originid, XLogRecPtr startpos)
+{
+	StartTransactionCommand();
+	LockRelationOid(ReplicationOriginRelationId, RowExclusiveLock);
+	replorigin_advance(originid, startpos, InvalidXLogRecPtr,
+					   true /* go backward */ , true /* WAL log */ );
+	UnlockRelationOid(ReplicationOriginRelationId, RowExclusiveLock);
+	CommitTransactionCommand();
 }
