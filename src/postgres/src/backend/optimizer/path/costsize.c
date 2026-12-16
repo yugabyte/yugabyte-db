@@ -10295,6 +10295,34 @@ yb_estimate_distinct_index_scan(PlannerInfo *root,
 }
 
 /*
+ * yb_relation_parallel_ranges
+ *		Estimates the number of parallel ranges of a table or an index that
+ *		holds 'tuples' tuples of 'width' bytes on disk.  The result is not
+ *		rounded.
+ *
+ * A parallel scan divides each tablet into ranges of yb_parallel_range_size,
+ * so each tablet forms at least one range.  A colocated relation is in one
+ * tablet.
+ */
+static double
+yb_relation_parallel_ranges(Oid relid, double tuples, int32 width)
+{
+	double		num_tablets = 1.0;
+
+	if (!IsCatalogRelationOid(relid))
+	{
+		YbcTableProperties properties = YbGetTablePropertiesById(relid);
+
+		if (!properties->is_colocated)
+			num_tablets = Max((double) properties->num_tablets, 1.0);
+	}
+
+	return num_tablets * Max(tuples * width / num_tablets /
+							 yb_parallel_range_size,
+							 1.0);
+}
+
+/*
  * yb_seqscan_parallel_ranges
  *		Estimates the number of parallel ranges of a table, which a sequential
  *		scan reads in full.
@@ -10303,11 +10331,10 @@ double
 yb_seqscan_parallel_ranges(PlannerInfo *root, RelOptInfo *baserel)
 {
 	Oid			reloid = planner_rt_fetch(baserel->relid, root)->relid;
-	int32		tuple_width = yb_get_relation_data_width(baserel, reloid);
 
-	return Max(ceil(baserel->tuples * tuple_width /
-					(double) yb_parallel_range_size),
-			   1.0);
+	return ceil(yb_relation_parallel_ranges(reloid, baserel->tuples,
+											yb_get_relation_data_width(baserel,
+																	   reloid)));
 }
 
 /*
@@ -10336,13 +10363,14 @@ yb_seqscan_parallel_ranges(PlannerInfo *root, RelOptInfo *baserel)
  * in N * (1 - (1 - 1/N)^n) of them, and the estimate is that number or the
  * ranges that the matching tuples fill, whichever is higher.
  *
- * 'row_width' is the on-disk width of an index tuple.
+ * 'index_ranges' is the number of ranges of the whole index, and 'row_width'
+ * the on-disk width of an index tuple.
  */
 static double
 yb_index_scan_parallel_ranges(PlannerInfo *root, RelOptInfo *baserel,
 							  IndexOptInfo *index,
 							  List **index_conditions_on_each_column,
-							  int32 row_width)
+							  double index_ranges, int32 row_width)
 {
 	Selectivity span_selectivity = 1.0;
 	Selectivity match_selectivity = 1.0;
@@ -10430,8 +10458,7 @@ yb_index_scan_parallel_ranges(PlannerInfo *root, RelOptInfo *baserel,
 			break;
 	}
 
-	span_ranges = Max(ceil(span_selectivity * index->tuples / range_tuples),
-					  1.0);
+	span_ranges = Max(ceil(span_selectivity * index_ranges), 1.0);
 	if (num_points <= 1.0)
 		return span_ranges;
 
@@ -10943,11 +10970,19 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	if (partial_path && baserel->is_yb_relation &&
 		yb_exist_conditions_on_all_hash_keys_)
 	{
+		Oid			index_storage_oid =
+			((is_primary_index || index->hypothetical) ?
+			 baserel_oid : index->indexoid);
+		double		index_ranges =
+			yb_relation_parallel_ranges(index_storage_oid, index->tuples,
+										disk_index_tuple_width);
+
 		path->path.parallel_workers =
 			yb_compute_parallel_worker(baserel, rel_dist,
 									   max_parallel_workers_per_gather,
 									   yb_index_scan_parallel_ranges(root, baserel, index,
 																	 index_conditions_on_each_column,
+																	 index_ranges,
 																	 disk_index_tuple_width));
 
 		/* As above, the path will be rejected. */

@@ -726,8 +726,10 @@ TEST_F_EX(PgWaitEventAuxTest, ParallelRPCs, PgParallelWaitEventAux) {
   ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (generate_series(1, 100))",
       kTableName));
 
-  // Enable parallel queries
+  // Enable parallel queries. The table is one parallel range, so only yb_test_force_parallel
+  // gets it workers.
   ASSERT_OK(conn.Execute("SET yb_parallel_range_rows to 1"));
+  ASSERT_OK(conn.Execute("SET yb_test_force_parallel to force"));
   ASSERT_OK(conn.Execute("SET yb_enable_base_scans_cost_model to true"));
 
   // Encourage use of parallel plans
@@ -944,8 +946,10 @@ TEST_F(PgBgWorkersTest, ValidateBgWorkers) {
     auto conn = ASSERT_RESULT(ConnectToDB(kColocatedDB));
     ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0 (k INT)", kTableName));
     ASSERT_OK(conn.Execute(kInsertQuery));
-    // Encourage use of parallel plans
+    // Encourage use of parallel plans. The table is one parallel range, so only
+    // yb_test_force_parallel gets it workers.
     ASSERT_OK(conn.Execute("SET yb_parallel_range_rows to 1"));
+    ASSERT_OK(conn.Execute("SET yb_test_force_parallel to force"));
     ASSERT_OK(conn.Execute("SET yb_enable_base_scans_cost_model to true"));
     ASSERT_OK(conn.Execute("SET parallel_setup_cost = 0"));
     ASSERT_OK(conn.Execute("SET parallel_tuple_cost = 0"));
