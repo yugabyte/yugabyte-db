@@ -18,6 +18,7 @@ import static com.yugabyte.yw.models.helpers.NodeDetails.NodeState.Stopped;
 import static com.yugabyte.yw.models.helpers.NodeDetails.NodeState.ToBeAdded;
 import static com.yugabyte.yw.models.helpers.NodeDetails.NodeState.ToBeRemoved;
 import static org.hamcrest.CoreMatchers.allOf;
+import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.CoreMatchers.notNullValue;
 import static org.junit.Assert.assertEquals;
@@ -3121,6 +3122,46 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
   }
 
   @Test
+  public void testFinalSanityCheckRejectsDedicatedNodeWithoutDedicatedTo() {
+    UserIntent userIntent = new UserIntent();
+    userIntent.replicationFactor = 3;
+    userIntent.dedicatedNodes = true;
+    Cluster cluster = new Cluster(ClusterType.PRIMARY, userIntent);
+    List<NodeDetails> nodes =
+        configureNodesByDescriptor(aws, "r1-az1-1-1-0;r1-az2-1-1-0;r1-az3-1-1-0", null);
+    makeDedicated(nodes, cluster);
+    NodeDetails node = nodes.get(0);
+    node.dedicatedTo = null;
+
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class,
+            () -> PlacementInfoUtil.finalSanityCheckConfigure(cluster, nodes));
+    assertEquals(BAD_REQUEST, e.getHttpStatus());
+    assertThat(e.getMessage(), containsString("[" + node.nodeName + "]"));
+  }
+
+  @Test
+  @Parameters({"true, None", "false, ToStart", "false, Configured"})
+  public void testFinalSanityCheckRejectsMasterInReadReplica(
+      boolean isMaster, NodeDetails.MasterState masterState) {
+    UserIntent userIntent = new UserIntent();
+    userIntent.replicationFactor = 1;
+    Cluster cluster = new Cluster(ClusterType.ASYNC, userIntent);
+    List<NodeDetails> nodes = configureNodesByDescriptor(aws, "r1-az1-2-0-0", null);
+    NodeDetails node = nodes.get(0);
+    node.isMaster = isMaster;
+    node.masterState = masterState;
+
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class,
+            () -> PlacementInfoUtil.finalSanityCheckConfigure(cluster, nodes));
+    assertEquals(BAD_REQUEST, e.getHttpStatus());
+    assertThat(e.getMessage(), containsString("[" + node.nodeName + "]"));
+  }
+
+  @Test
   public void testValidateNoZoneDuplicatesNullPlacement() {
     PlacementInfoUtil.validateNoZoneDuplicates(null);
   }
@@ -3497,6 +3538,64 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
         node -> {
           assertNotNull(node.dedicatedTo);
         });
+  }
+
+  @Test
+  public void testConfigureNodesDedicatedWithoutDedicatedToIsRepaired() {
+    Customer customer = ModelFactory.testCustomer("Test Customer");
+    Provider provider = ModelFactory.newProvider(customer, CloudType.aws);
+    Universe existing = createFromConfig(provider, "Existing", "r1-az1-2-1;r1-az2-1-1;r1-az3-1-1");
+
+    // Switch to dedicated and store the result as the finished edit would.
+    UniverseDefinitionTaskParams switchParams = new UniverseDefinitionTaskParams();
+    switchParams.setUniverseUUID(existing.getUniverseUUID());
+    switchParams.currentClusterType = ClusterType.PRIMARY;
+    switchParams.clusters = existing.getUniverseDetails().clusters;
+    switchParams.getPrimaryCluster().userIntent.dedicatedNodes = true;
+    switchParams.nodeDetailsSet = new HashSet<>(existing.getUniverseDetails().nodeDetailsSet);
+    PlacementInfoUtil.updateUniverseDefinition(
+        switchParams, customer.getId(), switchParams.getPrimaryCluster().uuid, EDIT);
+    AtomicInteger idx = new AtomicInteger(100);
+    Universe.saveDetails(
+        existing.getUniverseUUID(),
+        u -> {
+          UniverseDefinitionTaskParams details = u.getUniverseDetails();
+          details.clusters = switchParams.clusters;
+          details.nodeDetailsSet = switchParams.nodeDetailsSet;
+          for (NodeDetails node : details.nodeDetailsSet) {
+            if (node.state == ToBeAdded) {
+              node.nodeName = "host-n" + idx.incrementAndGet();
+            }
+            node.state = Live;
+            if (node.masterState == NodeDetails.MasterState.ToStop) {
+              node.isMaster = false;
+            }
+            node.masterState = null;
+            // Bad data: a dedicated universe whose nodes lost dedicatedTo.
+            node.dedicatedTo = null;
+          }
+        });
+    Universe stored = Universe.getOrBadRequest(existing.getUniverseUUID());
+
+    UniverseDefinitionTaskParams params = new UniverseDefinitionTaskParams();
+    params.setUniverseUUID(stored.getUniverseUUID());
+    params.currentClusterType = ClusterType.PRIMARY;
+    params.clusters = stored.getUniverseDetails().clusters;
+    params.nodeDetailsSet = new HashSet<>(stored.getUniverseDetails().nodeDetailsSet);
+    int nodeCount = params.nodeDetailsSet.size();
+    PlacementInfoUtil.updateUniverseDefinition(
+        params, customer.getId(), params.getPrimaryCluster().uuid, EDIT);
+
+    // Not treated as a switch to dedicated: no master is stopped and none is added.
+    assertEquals(nodeCount, params.nodeDetailsSet.size());
+    for (NodeDetails node : params.nodeDetailsSet) {
+      assertEquals(node.nodeName, Live, node.state);
+      assertNull(node.nodeName, node.masterState);
+      assertEquals(
+          node.nodeName,
+          node.isTserver ? UniverseTaskBase.ServerType.TSERVER : UniverseTaskBase.ServerType.MASTER,
+          node.dedicatedTo);
+    }
   }
 
   @Test

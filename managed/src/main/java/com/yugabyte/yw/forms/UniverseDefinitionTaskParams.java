@@ -637,6 +637,25 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
       return AvailabilityZone.maybeGet(nodeDetails.azUuid).map(AvailabilityZone::getProvider);
     }
 
+    /**
+     * Whether masters and tservers run on separate nodes. Only the primary cluster runs masters, so
+     * a read replica's {@code userIntent.dedicatedNodes} is ignored: it is cloned from a dedicated
+     * primary and forced true on Kubernetes.
+     */
+    public boolean hasDedicatedNodes() {
+      return clusterType == ClusterType.PRIMARY && userIntent.dedicatedNodes;
+    }
+
+    /**
+     * The server type {@code node} is dedicated to, or null when this cluster is not in dedicated
+     * mode. Read the field through this: dedicateNodes() marks every node of the universe, read
+     * replicas included, and leaving dedicated mode clears only the primary's nodes.
+     */
+    @Nullable
+    public ServerType getDedicatedTo(NodeDetails node) {
+      return hasDedicatedNodes() ? node.dedicatedTo : null;
+    }
+
     public CloudType getProviderCloudType(NodeDetails nodeDetails) {
       if (!userIntent.isMulticloudSupport()) {
         return getProviderOfNodeOutsidePlacement(nodeDetails)
@@ -707,7 +726,7 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
         DeviceInfo masterDeviceInfo,
         Collection<NodeDetails> nodes) {
       checkDeviceInfo(deviceInfo, cloudType);
-      if (masterDeviceInfo != null && userIntent.dedicatedNodes) {
+      if (masterDeviceInfo != null && hasDedicatedNodes()) {
         checkDeviceInfo(masterDeviceInfo, cloudType);
         checkStorageType(
             deviceInfo,
@@ -2684,6 +2703,13 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
    * @return The Cluster corresponding to the provided UUID or null if none exists.
    */
   @JsonIgnore
+  /** See {@link Cluster#getDedicatedTo}; null when the node's cluster is not found. */
+  @Nullable
+  public ServerType getDedicatedTo(NodeDetails node) {
+    Cluster cluster = getClusterByUuid(node.placementUuid);
+    return cluster == null ? null : cluster.getDedicatedTo(node);
+  }
+
   public Cluster getClusterByUuid(UUID uuid) {
     if (uuid == null) {
       return getPrimaryCluster();

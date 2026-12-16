@@ -691,14 +691,18 @@ public class OtelCollectorConfigGeneratorTest extends FakeDBApplication {
     // A master and tserver with both APIs keeps every target.
     NodeDetails tserver = new NodeDetails();
     tserver.isMaster = true;
-    assertEquals(all, OtelCollectorConfigGenerator.getYugabyteScrapeTargetsForNode(tserver, all));
+    assertEquals(
+        all,
+        OtelCollectorConfigGenerator.getYugabyteScrapeTargetsForNode(
+            tserver, tserver.dedicatedTo, all));
 
     // YCQL-only tserver drops YSQL.
     NodeDetails ycqlOnly = new NodeDetails();
     ycqlOnly.isMaster = true;
     ycqlOnly.isYsqlServer = false;
     Set<ScrapeConfigTargetType> ycqlTargets =
-        OtelCollectorConfigGenerator.getYugabyteScrapeTargetsForNode(ycqlOnly, all);
+        OtelCollectorConfigGenerator.getYugabyteScrapeTargetsForNode(
+            ycqlOnly, ycqlOnly.dedicatedTo, all);
     assertFalse(ycqlTargets.contains(ScrapeConfigTargetType.YSQL_EXPORT));
     assertTrue(ycqlTargets.contains(ScrapeConfigTargetType.CQL_EXPORT));
 
@@ -714,7 +718,8 @@ public class OtelCollectorConfigGeneratorTest extends FakeDBApplication {
                 ScrapeConfigTargetType.TSERVER_EXPORT,
                 ScrapeConfigTargetType.YSQL_EXPORT,
                 ScrapeConfigTargetType.CQL_EXPORT)),
-        OtelCollectorConfigGenerator.getYugabyteScrapeTargetsForNode(dedicatedMaster, all));
+        OtelCollectorConfigGenerator.getYugabyteScrapeTargetsForNode(
+            dedicatedMaster, dedicatedMaster.dedicatedTo, all));
 
     // A removed or stopped node has isTserver=false stored while add/start node writes its
     // collector config. It must keep the tserver targets, because the tserver starts after.
@@ -722,14 +727,17 @@ public class OtelCollectorConfigGeneratorTest extends FakeDBApplication {
     beingReAdded.isMaster = true;
     beingReAdded.isTserver = false;
     assertEquals(
-        all, OtelCollectorConfigGenerator.getYugabyteScrapeTargetsForNode(beingReAdded, all));
+        all,
+        OtelCollectorConfigGenerator.getYugabyteScrapeTargetsForNode(
+            beingReAdded, beingReAdded.dedicatedTo, all));
 
     // A tserver-only node drops MASTER_EXPORT.
     NodeDetails tserverOnly = new NodeDetails();
     tserverOnly.dedicatedTo = ServerType.TSERVER;
     assertEquals(
         EnumSet.complementOf(EnumSet.of(ScrapeConfigTargetType.MASTER_EXPORT)),
-        OtelCollectorConfigGenerator.getYugabyteScrapeTargetsForNode(tserverOnly, all));
+        OtelCollectorConfigGenerator.getYugabyteScrapeTargetsForNode(
+            tserverOnly, tserverOnly.dedicatedTo, all));
   }
 
   // PLAT-23125: a tserver-only node must not get a master_export scrape target.

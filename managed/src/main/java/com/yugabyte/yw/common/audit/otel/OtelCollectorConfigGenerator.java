@@ -2086,7 +2086,10 @@ public class OtelCollectorConfigGenerator {
     // Add yugabyte scrape config. Includes master, tserver, ysql, cql exports.
     Set<ScrapeConfigTargetType> requestedTargets = metricsExportConfig.getScrapeConfigTargets();
     Set<ScrapeConfigTargetType> yugabyteTargets =
-        getYugabyteScrapeTargetsForNode(nodeDetails, requestedTargets);
+        getYugabyteScrapeTargetsForNode(
+            nodeDetails,
+            universe.getUniverseDetails().getDedicatedTo(nodeDetails),
+            requestedTargets);
     // A receiver needs at least one job, so fall back to the unfiltered targets.
     if (!OtelCollectorUtil.yugabyteJobScrapeConfigEnabled(yugabyteTargets)
         && Collections.disjoint(requestedTargets, NON_YUGABYTE_SCRAPE_TARGETS)) {
@@ -2311,15 +2314,19 @@ public class OtelCollectorConfigGenerator {
   /**
    * Drops requested targets with no server on this node. Tserver targets use dedicatedTo, since
    * isTserver is not set yet at configure.
+   *
+   * @param dedicatedTo the node's dedicatedTo as its cluster resolves it, null when not dedicated
    */
   static Set<ScrapeConfigTargetType> getYugabyteScrapeTargetsForNode(
-      NodeDetails nodeDetails, Set<ScrapeConfigTargetType> requestedTargets) {
+      NodeDetails nodeDetails,
+      UniverseTaskBase.ServerType dedicatedTo,
+      Set<ScrapeConfigTargetType> requestedTargets) {
     Set<ScrapeConfigTargetType> targets = EnumSet.noneOf(ScrapeConfigTargetType.class);
     targets.addAll(requestedTargets);
     if (!nodeDetails.isMaster) {
       targets.remove(ScrapeConfigTargetType.MASTER_EXPORT);
     }
-    boolean dedicatedMaster = nodeDetails.dedicatedTo == UniverseTaskBase.ServerType.MASTER;
+    boolean dedicatedMaster = dedicatedTo == UniverseTaskBase.ServerType.MASTER;
     if (dedicatedMaster) {
       targets.remove(ScrapeConfigTargetType.TSERVER_EXPORT);
     }

@@ -13,6 +13,7 @@ package com.yugabyte.yw.models.helpers;
 import static com.yugabyte.yw.common.NodeActionType.START_MASTER;
 import static com.yugabyte.yw.models.helpers.NodeDetails.NodeState.Live;
 
+import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.common.NodeActionType;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.Util;
@@ -118,17 +119,18 @@ public class AllowedActionsHelper {
 
   // This finds the nodes in the cluster that are of the same kind as this node.
   private long getSimilarNodeCount(Cluster cluster, Predicate<NodeDetails> additionalFilter) {
+    ServerType dedicatedTo = cluster.getDedicatedTo(node);
     long numNodesToCheck =
         universe.getNodes().stream()
             .filter(n -> cluster.uuid.equals(n.placementUuid))
-            .filter(n -> node.dedicatedTo == null || n.dedicatedTo == node.dedicatedTo)
+            .filter(n -> dedicatedTo == null || cluster.getDedicatedTo(n) == dedicatedTo)
             .filter(additionalFilter)
             .count();
     LOG.trace(
         "Found {} nodes equivalent to current node {} (dedicatedTo={}, isMaster={}, isTserver={})",
         numNodesToCheck,
         node.nodeName,
-        node.dedicatedTo,
+        dedicatedTo,
         node.isMaster,
         node.isTserver);
     return numNodesToCheck;
@@ -187,12 +189,13 @@ public class AllowedActionsHelper {
     if (node.state == NodeState.Decommissioned || action == NodeActionType.DECOMMISSION) {
       // Field dedicatedTo is still set even for Decommissioned node state.
       long numNodesToCheck = getSimilarNodeCount(cluster, n -> true);
+      ServerType dedicatedTo = cluster.getDedicatedTo(node);
       if (numNodesToCheck <= cluster.userIntent.replicationFactor) {
         return errorMsg(
             action,
             String.format(
                 "Unable to have less nodes%s than RF (count = %d, replicationFactor = %d)",
-                node.dedicatedTo == null ? "" : " (dedicated to " + node.dedicatedTo + ")",
+                dedicatedTo == null ? "" : " (dedicated to " + dedicatedTo + ")",
                 numNodesToCheck,
                 cluster.userIntent.replicationFactor));
       }
@@ -213,7 +216,7 @@ public class AllowedActionsHelper {
     if (!Util.areMastersUnderReplicated(node, universe)) {
       return errorMsg(START_MASTER, "There are already enough masters");
     }
-    if (node.dedicatedTo != null) {
+    if (universe.getUniverseDetails().getDedicatedTo(node) != null) {
       return errorMsg(START_MASTER, "Node is dedicated, use START instead");
     }
     return null;

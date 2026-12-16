@@ -379,7 +379,10 @@ public class StartNodeInUniverseTest extends CommissionerBaseTest {
     if (dedicatedTserver) {
       Universe.saveDetails(
           current.getUniverseUUID(),
-          u -> u.getNode("host-n1").dedicatedTo = UniverseTaskBase.ServerType.TSERVER);
+          u -> {
+            u.getUniverseDetails().getPrimaryCluster().userIntent.dedicatedNodes = true;
+            u.getNode("host-n1").dedicatedTo = UniverseTaskBase.ServerType.TSERVER;
+          });
     }
     Universe universe = enableMetricsExport(defaultUniverse.getUniverseUUID());
     NodeTaskParams taskParams = new NodeTaskParams();
@@ -473,6 +476,22 @@ public class StartNodeInUniverseTest extends CommissionerBaseTest {
   }
 
   @Test
+  public void testStartDedicatedNodeWithoutDedicatedToFails() {
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        u -> {
+          u.getUniverseDetails().getPrimaryCluster().userIntent.dedicatedNodes = true;
+          u.getUniverseDetails().nodeDetailsSet.forEach(n -> n.dedicatedTo = null);
+        });
+    NodeTaskParams taskParams = new NodeTaskParams();
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    PlatformServiceException e =
+        assertThrows(PlatformServiceException.class, () -> submitTask(taskParams, "host-n1"));
+    assertTrue(e.getMessage(), e.getMessage().contains("[host-n1]"));
+    verify(mockNodeManager, never()).nodeCommand(any(), any());
+  }
+
+  @Test
   public void testStartNodeWithUnderReplicatedMaster_WithReadOnlyCluster_NodeFromPrimary() {
     Universe universe = defaultUniverse;
     universe =
@@ -519,6 +538,29 @@ public class StartNodeInUniverseTest extends CommissionerBaseTest {
     List<TaskInfo> subTasks = taskInfo.getSubTasks();
     Map<Integer, List<TaskInfo>> subTasksByPosition =
         subTasks.stream().collect(Collectors.groupingBy(TaskInfo::getPosition));
+    assertEquals(START_NODE_TASK_SEQUENCE.size(), subTasksByPosition.size());
+    assertStartNodeSequence(subTasksByPosition, false /* Master start is unexpected */);
+  }
+
+  @Test
+  public void testStartNodeFromReadReplica_IgnoresReadReplicaDedicatedNodes() {
+    Universe universe =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            ApiUtils.mockUniverseUpdaterWithInactiveAndReadReplicaNodes(false, 3));
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u ->
+                u.getUniverseDetails().getReadOnlyClusters().get(0).userIntent.dedicatedNodes =
+                    true);
+    setMasters(universe, "host-n2");
+    NodeTaskParams taskParams = new NodeTaskParams();
+    taskParams.setUniverseUUID(universe.getUniverseUUID());
+    TaskInfo taskInfo = submitTask(taskParams, "yb-tserver-0");
+    assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
+    Map<Integer, List<TaskInfo>> subTasksByPosition =
+        taskInfo.getSubTasks().stream().collect(Collectors.groupingBy(TaskInfo::getPosition));
     assertEquals(START_NODE_TASK_SEQUENCE.size(), subTasksByPosition.size());
     assertStartNodeSequence(subTasksByPosition, false /* Master start is unexpected */);
   }
