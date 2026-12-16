@@ -261,9 +261,9 @@ public class TestYbRoleProfile extends BasePgSQLTest {
   @Test
   public void testProfilesOnOldDbVersion() throws Exception {
     /*
-    * Test that profiles work on the oldest available pg15 snapshot.
+    * Test that profiles work on the earliest catalog snapshot.
     */
-    recreateWithYsqlVersion(YsqlSnapshotVersion.PG15_12);
+    recreateWithYsqlVersion(YsqlSnapshotVersion.EARLIEST);
 
     try (Connection conn = getConnectionBuilder().withDatabase("template1")
                                                  .withTServer(0)

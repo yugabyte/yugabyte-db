@@ -14,8 +14,11 @@
 package org.yb.minicluster;
 
 public enum YsqlSnapshotVersion {
-  /** Snapshot captured during PG15.12 merge. */
-  PG15_12,
+  /**
+   * Catalog of the first build on the current PostgreSQL major version: master build
+   * 2.33.0.0-b129, the first build on PG19.
+   */
+  EARLIEST,
 
   /** Latest (current) snapshot. */
   LATEST

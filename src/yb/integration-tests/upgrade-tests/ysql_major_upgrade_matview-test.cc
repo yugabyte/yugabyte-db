@@ -102,8 +102,8 @@ TEST_F(YsqlMajorUpgradeMatviewTest, TestMatView) {
   ASSERT_OK(UpgradeClusterToMixedMode());
 
   ASSERT_OK(CheckUpgradeCompatibilityGuc(MajorUpgradeCompatibilityType::kBackwardsCompatible));
-  ASSERT_OK(InsertDataRefreshAndValidate(kMixedModeTserverPg11));
-  ASSERT_OK(InsertDataRefreshAndValidate(kMixedModeTserverPg15));
+  ASSERT_OK(InsertDataRefreshAndValidate(kMixedModeTserverOld));
+  ASSERT_OK(InsertDataRefreshAndValidate(kMixedModeTserverNew));
 
   ASSERT_OK(UpgradeAllTserversFromMixedMode());
 
@@ -122,8 +122,8 @@ TEST_F(YsqlMajorUpgradeMatviewTest, RollbackWithMatView) {
   ASSERT_OK(UpgradeClusterToMixedMode());
 
   ASSERT_OK(CheckUpgradeCompatibilityGuc(MajorUpgradeCompatibilityType::kBackwardsCompatible));
-  ASSERT_OK(InsertDataRefreshAndValidate(kMixedModeTserverPg11));
-  ASSERT_OK(InsertDataRefreshAndValidate(kMixedModeTserverPg15));
+  ASSERT_OK(InsertDataRefreshAndValidate(kMixedModeTserverOld));
+  ASSERT_OK(InsertDataRefreshAndValidate(kMixedModeTserverNew));
 
   ASSERT_OK(RollbackUpgradeFromMixedMode());
 
