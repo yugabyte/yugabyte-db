@@ -22,6 +22,9 @@ PUB_DIR="${PUB_BASE_DIR:-$TAP_DIR/ybpub}"
 SUB_DIR="${SUB_BASE_DIR:-$TAP_DIR/ybsub}"
 PUB_ADDR=127.0.0.1
 SUB_ADDR=127.0.0.2
+# More subscriber nodes, space separated, each joined to SUB_ADDR.  Tests that
+# move the apply worker to another node (206) need at least one.
+SUB_JOIN_ADDRS="${SUB_JOIN_ADDRS:-}"
 
 # Subscriptions need transactional DDL, which comes with object locking and
 # concurrent DDL (the flag validators tie them together on masters and tservers
@@ -57,10 +60,11 @@ max_logical_replication_workers=6,wal_sender_timeout=6s,yb_enable_cbo=on"
 
 start_one()
 {
-	local base_dir=$1 addr=$2 ri=$3
+	local base_dir=$1 addr=$2 ri=$3 join=$4
 	"$YUGABYTED" start \
 		--base_dir="$base_dir" \
 		--advertise_address="$addr" \
+		${join:+--join="$join"} \
 		--master_flags "$master_flags" \
 		--tserver_flags "$tserver_flags,ysql_yb_default_replica_identity=$ri,\
 ysql_pg_conf_csv={$pg_conf,yb_default_replica_identity=$ri}"
@@ -98,6 +102,9 @@ stop_one()
 echo "Stopping any running clusters..."
 stop_one "$PUB_DIR" "$PUB_ADDR"
 stop_one "$SUB_DIR" "$SUB_ADDR"
+for addr in $SUB_JOIN_ADDRS; do
+	stop_one "$SUB_DIR-$addr" "$addr"
+done
 
 echo "Starting publisher ($PUB_ADDR), replica identity $PUB_RI..."
 start_one "$PUB_DIR" "$PUB_ADDR" "$PUB_RI"
@@ -106,6 +113,10 @@ start_one "$PUB_DIR" "$PUB_ADDR" "$PUB_RI"
 # held at DEFAULT to keep the publisher the only variable.
 echo "Starting subscriber ($SUB_ADDR)..."
 start_one "$SUB_DIR" "$SUB_ADDR" DEFAULT
+for addr in $SUB_JOIN_ADDRS; do
+	echo "Starting subscriber node $addr, joined to $SUB_ADDR..."
+	start_one "$SUB_DIR-$addr" "$addr" DEFAULT "$SUB_ADDR"
+done
 
 echo
 YSQLSH="$YB_SRC/build/latest/postgres/bin/ysqlsh"
@@ -128,7 +139,9 @@ wait_ready()
 
 echo "Waiting for YSQL on both clusters..."
 wait_ready "$PUB_ADDR"
-wait_ready "$SUB_ADDR"
+for addr in $SUB_ADDR $SUB_JOIN_ADDRS; do
+	wait_ready "$addr"
+done
 
 echo "Verifying the settings actually took effect:"
 "$YSQLSH" "host=$PUB_ADDR port=5433 user=yugabyte dbname=postgres" -t -A \
