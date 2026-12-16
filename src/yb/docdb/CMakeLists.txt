@@ -52,6 +52,7 @@ ADD_YB_LIBRARY(yb_docdb_shared
         DEPS ${DOCDB_SHARED_DEPS})
 
 set(DOCDB_SRCS
+        apply_transaction_state.cc
         bounded_rocksdb_iterator.cc
         compaction_file_filter.cc
         conflict_data.cc
