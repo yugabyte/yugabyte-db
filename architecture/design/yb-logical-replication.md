@@ -887,11 +887,13 @@ Known failing tests:
 
 ### The TAP suite
 
-**What it is.** `src/postgres/src/test/yb_subscription` runs upstream PostgreSQL's subscription
-TAP suite, plus YugabyteDB tests numbered 200 and up, against an external YB subscriber and an
-external PG or YB publisher. `SubscriptionCommon.pm` maps each node name a test creates to a
-database on one of the two clusters, so tests that create several nodes run without a local
-initdb.
+**What it is.** Upstream PostgreSQL's subscription TAP tests, ported as
+`src/test/subscription/t/yb.port.*`, plus YugabyteDB tests numbered 200 and up (`yb.orig.*`), run
+against an external YB subscriber and an external PG or YB publisher. `src/lint/yb_ported_tap_test.pl`
+requires every hunk that differs from upstream to carry a "yb" line. The harness in
+`src/postgres/src/test/yb_subscription` maps each node name a test creates to a database on one of
+the two clusters (`YbSubscriptionCommon.pm`), so tests that create several nodes run without a
+local initdb. On a YB publisher, `wait_for_catchup` polls the slot's `yb_restart_commit_ht`.
 
 **Why it exists.** Upstream's own suite is the most direct evidence that the subscriber keeps
 upstream's user-visible behavior, and it was the fastest way to drive end-to-end scenarios during
@@ -916,12 +918,15 @@ done:
 | A restarted worker resumes from its durable progress (206) | `testRestartResumesFromProgressRow` |
 | Feedback never confirms past a local commit or a transaction being received (257) | `testConfirmedFlushNeverPassesProgress`, `testFeedbackNotPastTransactionBeingReceived` |
 | No row lost or duplicated when the worker moves to another node (206 with extra nodes) | `TestPgSubscriptionFailoverExactlyOnce` |
-| Transactions resent after a restart are applied once (204, 232, 235) | `TestPgSubscriptionApplyProgress` |
+| Transactions resent after a restart are applied once (232, 235) | `TestPgSubscriptionApplyProgress` |
 
 Batching (231–239), pull mode (240, 259) and DDL replication (250–256) still rely on TAP and need
-Java tests. The TAP suite itself goes in as a separate change, with a JUnit wrapper
-(`TestPgSubscriptionTap`) that runs each `.pl` file as one test case, so its results reach CI as
-compatibility evidence rather than as any layer's regress tests.
+Java tests. The TAP suite itself goes in as layer 5, with JUnit wrappers that run each `.pl`
+file as one test case against two MiniClusters, once per publisher replica identity
+(`TestPgSubscriptionTapChange`, `…Default`, `…Full`), so its results reach CI as compatibility
+evidence rather than as any layer's regress tests. Files whose YB failures are known
+(`KNOWN_FAILURES`: 003, 013, 027, 030, 031, 037, 100) are skipped whole; assertions that fail for a
+known cause inside a running file are TODO blocks that name it.
 
 **Future work on the harness.**
 - `ExternalNode` hand-copies `psql`, `safe_psql`, `background_psql`, `poll_query_until` and the
@@ -950,10 +955,10 @@ flowchart LR
 |---|---|---|---|
 | 1 | Apply worker lifecycle | [Ownership and lifecycle](#ownership-and-lifecycle) | PR #40415, in review |
 | 2 | Apply path into YB relations | [Applying a change](#applying-a-change-to-docdb) | PR #40416, in review |
-| 3 | `HYBRID_TIME` positions, durable origin progress | [Positions](#positions), [Durable progress](#durable-progress-and-restart), [Feedback](#feedback-and-an-idle-publisher) | Rebuilt locally, on PR2 |
-| 4 | Tablesync: slot names, failed copy | [Table synchronization](#table-synchronization) | Code ready, to rebase |
-| 5 | TAP suite and JUnit wrapper | [The TAP suite](#the-tap-suite) | Separate change |
-| 6 | Apply batching | [Apply batching](#apply-batching) | Code ready, to rebase |
+| 3 | `HYBRID_TIME` positions, durable origin progress | [Positions](#positions), [Durable progress](#durable-progress-and-restart), [Feedback](#feedback-and-an-idle-publisher) | PR #41064, on PR2 |
+| 4 | Tablesync: slot names, failed copy, origin advance before the copy | [Table synchronization](#table-synchronization) | Tested locally, on layer 3 |
+| 5 | TAP suite and JUnit wrappers | [The TAP suite](#the-tap-suite) | Tested locally, on layer 4 |
+| 6 | Apply batching | [Apply batching](#apply-batching) | Rebased on layer 5, testing |
 | 7 | Pull mode | [Pull mode](#pull-mode) | Code ready, to rebase |
 | 8 | DDL replication | [DDL replication](#ddl-replication) | Code ready, to rebase |
 | P1 | Slot restart time as the keepalive position | [Feedback](#feedback-and-an-idle-publisher) | PR #41020 against master, draft |
