@@ -602,7 +602,7 @@ message GetUniverseKeyUsageResponsePB {
   // heartbeat, and may have no files yet.
   repeated bytes universe_key_ids_for_new_files = 5;
   // Identifies this run of the tserver process. Relocation counts start over at restart.
-  optional fixed64 instance_seqno = 6;
+  optional int64 instance_seqno = 6;
 }
 
 message FileRelocationCountsPB {
@@ -618,7 +618,7 @@ message FileRelocationCountsPB {
 message GetFileRelocationsSinceRequestPB {
   optional FileRelocationCountsPB since = 1;
   // From the GetUniverseKeyUsage response. The request fails if the tserver restarted since.
-  optional fixed64 instance_seqno = 2;
+  optional int64 instance_seqno = 2;
 }
 
 message GetFileRelocationsSinceResponsePB {
