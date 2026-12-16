@@ -112,6 +112,18 @@ ssl_cipher(PG_FUNCTION_ARGS)
 
 
 /*
+ * YB: Whether the logical client presented a certificate.  Only a TLS
+ * connection has one, so a certificate without TLS is a bug in the connection
+ * manager's hand-off of the TLS details, not something to report.
+ */
+static bool
+yb_conn_mgr_client_cert_present(void)
+{
+	Assert(!YbConnMgrClientCertPresent() || YbConnMgrClientSslInUse());
+	return YbConnMgrClientCertPresent();
+}
+
+/*
  * Indicates whether current client provided a certificate
  *
  * Function has no arguments.  Returns bool.  True if current session
@@ -123,7 +135,7 @@ ssl_client_cert_present(PG_FUNCTION_ARGS)
 {
 	/* YB: See yb_conn_mgr_client_ssl_text(). */
 	if (YbIsClientYsqlConnMgr())
-		PG_RETURN_BOOL(YbConnMgrClientCertPresent());
+		PG_RETURN_BOOL(yb_conn_mgr_client_cert_present());
 
 	PG_RETURN_BOOL(MyProcPort->peer_cert_valid);
 }
@@ -147,7 +159,7 @@ ssl_client_serial(PG_FUNCTION_ARGS)
 	/* YB: See yb_conn_mgr_client_ssl_text(). */
 	if (YbIsClientYsqlConnMgr())
 	{
-		if (!YbConnMgrClientCertPresent())
+		if (!yb_conn_mgr_client_cert_present())
 			PG_RETURN_NULL();
 
 		return DirectFunctionCall3(numeric_in,
@@ -342,7 +354,7 @@ ssl_client_dn(PG_FUNCTION_ARGS)
 
 	/* YB: See yb_conn_mgr_client_ssl_text(). */
 	if (YbIsClientYsqlConnMgr())
-		return yb_conn_mgr_client_ssl_text(fcinfo, YbConnMgrClientCertPresent(),
+		return yb_conn_mgr_client_ssl_text(fcinfo, yb_conn_mgr_client_cert_present(),
 										   YbGetConnMgrClientSslStatus()->ssl_client_dn);
 
 	if (!MyProcPort->ssl_in_use || !MyProcPort->peer_cert_valid)
@@ -374,7 +386,7 @@ ssl_issuer_dn(PG_FUNCTION_ARGS)
 
 	/* YB: See yb_conn_mgr_client_ssl_text(). */
 	if (YbIsClientYsqlConnMgr())
-		return yb_conn_mgr_client_ssl_text(fcinfo, YbConnMgrClientCertPresent(),
+		return yb_conn_mgr_client_ssl_text(fcinfo, yb_conn_mgr_client_cert_present(),
 										   YbGetConnMgrClientSslStatus()->ssl_issuer_dn);
 
 	if (!MyProcPort->ssl_in_use || !MyProcPort->peer_cert_valid)

@@ -510,7 +510,10 @@ char *yb_encode_client_cert(od_client_t *client, int *arg_len)
 	if (client->yb_client_cert_der_len > YB_CLIENT_CERT_DER_MAX) {
 		od_error(logger, "client cert", client, NULL,
 			 "client certificate is %d bytes, above the %d byte limit "
-			 "that fits in a startup packet, not forwarding it",
+			 "that fits in a startup packet, not forwarding it. The "
+			 "client is still accepted, but its certificate will not "
+			 "appear in pg_stat_ssl or sslinfo, and a pg_hba.conf entry "
+			 "that requires a client certificate rejects it",
 			 client->yb_client_cert_der_len,
 			 YB_CLIENT_CERT_DER_MAX);
 		return NULL;
@@ -599,7 +602,10 @@ char *yb_encode_server_cert_hash(od_client_t *client, int *encoded_cert_len)
  * connection is not TLS. A client that left them out would keep, on each
  * backend it attaches to, the values of the client served before it.
  *
- * Returns the number of arguments written, YB_CLIENT_TLS_INFO_ARGS.
+ * Returns the number of arguments written, YB_CLIENT_TLS_INFO_ARGS, or -1
+ * when the client's connection is TLS but its session details cannot be read.
+ * Reporting such a client as unencrypted would contradict the certificate that
+ * is forwarded for it, so the caller must fail the connection instead.
  */
 int yb_set_client_tls_info_args(od_client_t *client, yb_client_tls_info_t *info,
 				kiwi_fe_arg_t *argv)
@@ -620,15 +626,11 @@ int yb_set_client_tls_info_args(od_client_t *client, yb_client_tls_info_t *info,
 
 			od_error(&instance->logger, "tls info", client, NULL,
 				 "could not read the TLS version and cipher of "
-				 "the client connection, reporting it as not "
-				 "encrypted in pg_stat_ssl");
-			bits = 0;
-		} else {
-			od_snprintf(info->version, sizeof(info->version), "%s",
-				    version);
-			od_snprintf(info->cipher, sizeof(info->cipher), "%s",
-				    cipher);
+				 "the client connection");
+			return -1;
 		}
+		od_snprintf(info->version, sizeof(info->version), "%s", version);
+		od_snprintf(info->cipher, sizeof(info->cipher), "%s", cipher);
 	}
 	od_snprintf(info->bits, sizeof(info->bits), "%d", bits);
 
@@ -973,9 +975,15 @@ static inline int od_backend_startup(od_server_t *server,
 		}
 
 		/* send the TLS details of the logical client's connection. */
-		argc += yb_set_client_tls_info_args(external_client,
-						    &yb_client_tls_info,
-						    &argv[argc]);
+		int tls_argc = yb_set_client_tls_info_args(
+			external_client, &yb_client_tls_info, &argv[argc]);
+		if (tls_argc < 0) {
+			free(argv);
+			free(yb_client_cert);
+			free(yb_server_cert_hash);
+			return -1;
+		}
+		argc += tls_argc;
 	}
 
 	/*

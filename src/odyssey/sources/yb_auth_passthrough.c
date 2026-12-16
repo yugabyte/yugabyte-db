@@ -179,8 +179,18 @@ static int yb_server_write_auth_passthrough_request_pkt(od_client_t *client,
 
 	/* send the TLS details of the logical client's connection. */
 	yb_client_tls_info_t yb_client_tls_info;
-	argc += yb_set_client_tls_info_args(client, &yb_client_tls_info,
-					    &argv[argc]);
+	int tls_argc = yb_set_client_tls_info_args(client, &yb_client_tls_info,
+						   &argv[argc]);
+	if (tls_argc < 0) {
+		free(argv);
+		free(yb_client_cert);
+		free(yb_server_cert_hash);
+		od_frontend_fatal(
+			client, KIWI_SYSTEM_ERROR,
+			"could not read the TLS details of the connection");
+		return -1;
+	}
+	argc += tls_argc;
 
 	if (route->id.physical_rep) {
 		yb_kiwi_set_fe_arg(&argv[argc++],
