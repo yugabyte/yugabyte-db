@@ -516,12 +516,16 @@ YbcStatus YBCPgStartTableBackfill(
     const YbcPgOid target_relfilenode_oid,
     const YbcPgOid transform_fn_oid,
     uint64_t backfill_timestamp,
-    int64_t pg_job_id);
+    int64_t pg_job_id,
+    const YbcPgOnlineSchemaChangeTableLists *lists);
 
+// With cutover (a finish), leaves the copy as it is. Either way, the job's fence is released when
+// the calling DDL transaction commits.
 YbcStatus YBCPgAbortTableBackfill(
     const YbcPgOid database_oid,
     const YbcPgOid source_relfilenode_oid,
-    int64_t pg_job_id);
+    int64_t pg_job_id,
+    bool cutover);
 
 YbcStatus YBCPgGetTableBackfillStatus(
     const YbcPgOid database_oid,
@@ -1194,6 +1198,9 @@ void YBCPgClearExportedTxnSnapshots();
 
 YbcStatus YBCAcquireObjectLock(
     YbcObjectLockId lock_id, YbcObjectLockMode mode, bool is_session_lock);
+// The object lock requests that follow may pass the fence of online schema change job
+// fence_co_owner_job_id (0 for none), or any fence. Stays in effect until set again.
+void YBCSetObjectLockFenceOptions(int64_t fence_co_owner_job_id, bool pass_any_fence);
 YbcStatus YBCReleaseSessionObjectLock(YbcObjectLockId lock_id, bool release_all);
 
 YbcStatus YBCWaitForLockersMultiple(

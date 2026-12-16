@@ -1461,15 +1461,27 @@ Status PgApiImpl::BackfillIndex(const PgObjectId& table_id, bool use_regular_tra
       &req, CoarseMonoClock::Now() + FLAGS_backfill_index_client_rpc_timeout_ms * 1ms);
 }
 
+namespace {
+
+template <class Repeated>
+void AssignOids(const YbcPgOid* oids, size_t count, Repeated* dest) {
+  dest->Assign(oids, oids + count);
+}
+
+} // namespace
+
 Status PgApiImpl::StartTableBackfill(
     const PgObjectId& source_table_id, const PgObjectId& target_table_id,
-    uint32_t transform_fn_oid, uint64_t backfill_timestamp, int64_t pg_job_id) {
+    uint32_t transform_fn_oid, uint64_t backfill_timestamp, int64_t pg_job_id,
+    const YbcPgOnlineSchemaChangeTableLists& lists) {
   tserver::PgStartTableBackfillRequestPB req;
   source_table_id.ToPB(req.mutable_source_table_id());
   target_table_id.ToPB(req.mutable_target_table_id());
   req.set_transform_fn_oid(transform_fn_oid);
   req.set_backfill_timestamp(backfill_timestamp);
   req.set_pg_job_id(pg_job_id);
+  AssignOids(lists.source_node_oids, lists.num_source_node_oids, req.mutable_source_node_oids());
+  AssignOids(lists.target_node_oids, lists.num_target_node_oids, req.mutable_target_node_oids());
   // Online schema change requires transactional DDL, so begin is the DDL of the user's
   // transaction. The master ties the job to it through DDL verification, so the commit must report
   // to the master and wait for that verification, as for a DDL that changes a DocDB schema.
@@ -1480,10 +1492,15 @@ Status PgApiImpl::StartTableBackfill(
   return pg_client_.StartTableBackfill(&req, DdlDeadline());
 }
 
-Status PgApiImpl::AbortTableBackfill(const PgObjectId& source_table_id, int64_t pg_job_id) {
+Status PgApiImpl::AbortTableBackfill(
+    const PgObjectId& source_table_id, int64_t pg_job_id, bool cutover) {
   tserver::PgAbortTableBackfillRequestPB req;
   source_table_id.ToPB(req.mutable_source_table_id());
   req.set_pg_job_id(pg_job_id);
+  req.set_cutover(cutover);
+  // As for StartTableBackfill: the master ties the fence's release to this DDL transaction.
+  RETURN_NOT_OK(pg_session_->SetupPerformOptionsForDdl(req.mutable_options()));
+  pg_session_->SetDdlHasSyscatalogChanges();
   return pg_client_.AbortTableBackfill(&req, DdlDeadline());
 }
 
@@ -2902,6 +2919,10 @@ Status PgApiImpl::ReleaseAllAdvisoryLocks(uint32_t db_oid) {
 //------------------------------------------------------------------------------------------------
 // Table Locks.
 //------------------------------------------------------------------------------------------------
+
+void PgApiImpl::SetObjectLockFenceOptions(int64_t fence_co_owner_job_id, bool pass_any_fence) {
+  pg_client_.SetObjectLockFenceOptions(fence_co_owner_job_id, pass_any_fence);
+}
 
 Status PgApiImpl::AcquireObjectLock(
     const YbcObjectLockId& lock_id, YbcObjectLockMode mode, bool is_session_lock) {

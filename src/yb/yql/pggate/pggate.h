@@ -450,8 +450,9 @@ class PgApiImpl {
   Status BackfillIndex(const PgObjectId& table_id, bool use_regular_transaction_block);
   Status StartTableBackfill(
       const PgObjectId& source_table_id, const PgObjectId& target_table_id,
-      uint32_t transform_fn_oid, uint64_t backfill_timestamp, int64_t pg_job_id);
-  Status AbortTableBackfill(const PgObjectId& source_table_id, int64_t pg_job_id);
+      uint32_t transform_fn_oid, uint64_t backfill_timestamp, int64_t pg_job_id,
+      const YbcPgOnlineSchemaChangeTableLists& lists);
+  Status AbortTableBackfill(const PgObjectId& source_table_id, int64_t pg_job_id, bool cutover);
   Result<master::TableBackfillStatusPB> GetTableBackfillStatus(
       const PgObjectId& source_table_id, int64_t pg_job_id);
   Status WaitVectorIndexReady(const PgObjectId& table_id);
@@ -972,6 +973,7 @@ class PgApiImpl {
   //----------------------------------------------------------------------------------------------
   Status AcquireObjectLock(
       const YbcObjectLockId& lock_id, YbcObjectLockMode mode, bool is_session_lock);
+  void SetObjectLockFenceOptions(int64_t fence_co_owner_job_id, bool pass_any_fence);
   Status ReleaseSessionObjectLock(const YbcObjectLockId& lock_id, bool release_all);
   Status WaitForLockersMultiple(
       const YbcObjectLockId* lock_ids, YbcObjectLockMode lock_mode, int num_locks);

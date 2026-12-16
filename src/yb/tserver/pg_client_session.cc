@@ -1778,6 +1778,17 @@ Request AcquireRequestFor(
 }
 
 template <typename Request>
+void SetFenceOptions(const PgAcquireObjectLockRequestMsg& pg_req, Request& req) {
+  if (pg_req.fence_co_owner_job_id()) {
+    const auto fence_id = docdb::OnlineSchemaChangeFenceId(pg_req.fence_co_owner_job_id());
+    req.set_fence_co_owner_txn_id(fence_id.data(), fence_id.size());
+  }
+  if (pg_req.pass_any_fence()) {
+    req.set_pass_any_fence(true);
+  }
+}
+
+template <typename Request>
 Request ReleaseRequestFor(
     const std::string& session_host_uuid, const TransactionId& txn_id,
     std::optional<SubTransactionId> subtxn_id, uint64_t lease_epoch = 0,
@@ -2385,6 +2396,7 @@ class PgClientSession::Impl {
       const PgStartTableBackfillRequestPB& req,
       PgStartTableBackfillResponsePB* resp,
       rpc::RpcContext* context) {
+    const auto database_oid = req.source_table_id().database_oid();
     std::optional<TransactionMetadata> txn;
     std::optional<SubTransactionId> sub_txn;
     if (req.has_options()) {
@@ -2403,15 +2415,37 @@ class PgClientSession::Impl {
     return client_.StartTableBackfill(
         PgObjectId::GetYbTableIdFromPB(req.source_table_id()),
         PgObjectId::GetYbTableIdFromPB(req.target_table_id()), req.transform_fn_oid(),
-        req.backfill_timestamp(), req.pg_job_id(), txn, sub_txn, context->GetClientDeadline());
+        req.backfill_timestamp(), req.pg_job_id(),
+        client::OnlineSchemaChangeTableIdLists{
+            .database_oid = database_oid,
+            .source_fence_oids = {req.source_node_oids().begin(), req.source_node_oids().end()},
+            .target_fence_oids = {req.target_node_oids().begin(), req.target_node_oids().end()},
+        },
+        txn, sub_txn, context->GetClientDeadline());
   }
 
   Status AbortTableBackfill(
       const PgAbortTableBackfillRequestPB& req,
       PgAbortTableBackfillResponsePB* resp,
       rpc::RpcContext* context) {
+    std::optional<TransactionMetadata> txn;
+    std::optional<SubTransactionId> sub_txn;
+    if (req.has_options()) {
+      RETURN_NOT_OK(SetupSessionForDdl(
+          /* use_regular_transaction_block= */ true, req.options(), context->GetClientDeadline()));
+      const auto* metadata = VERIFY_RESULT(GetDdlTransactionMetadata(
+          /* use_transaction= */ true, /* use_regular_transaction_block= */ true,
+          context->GetClientDeadline(),
+          IsTxnUsingTableLocks(req.options().using_table_locks_globally()), GetDeferReadPoint(req),
+          req.options().origination_ht()));
+      if (metadata) {
+        txn = *metadata;
+        sub_txn = req.options().active_sub_transaction_id();
+      }
+    }
     return client_.AbortTableBackfill(
-        PgObjectId::GetYbTableIdFromPB(req.source_table_id()), req.pg_job_id(),
+        PgObjectId::GetYbTableIdFromPB(req.source_table_id()),
+        req.pg_job_id(), txn, sub_txn, req.cutover(),
         context->GetClientDeadline());
   }
 
@@ -3492,6 +3526,7 @@ class PgClientSession::Impl {
           instance_uuid(), txn_meta_res->transaction_id, active_subtxn_id,
           data->req.lock_oid().ToGoogleProtobuf(), lock_type, lease_epoch_, context_.clock.get(),
           deadline, txn_meta_res->status_tablet, opt_bg_txn_meta);
+      SetFenceOptions(data->req, lock_req);
       client_.AcquireObjectLocksGlobalAsync(
           lock_req, std::move(callback), deadline,
           [txn = primary_session_data->transaction]() -> Status {
@@ -3504,6 +3539,7 @@ class PgClientSession::Impl {
         instance_uuid(), txn_meta_res->transaction_id, active_subtxn_id,
         data->req.lock_oid().ToGoogleProtobuf(), lock_type, lease_epoch_, context_.clock.get(),
         deadline, txn_meta_res->status_tablet, opt_bg_txn_meta);
+    SetFenceOptions(data->req, lock_req);
     AcquireObjectLockLocallyWithRetries(
         ts_lock_manager(), std::move(lock_req), deadline, std::move(callback),
         [session_impl = this, txn = primary_session_data->transaction, locality]
