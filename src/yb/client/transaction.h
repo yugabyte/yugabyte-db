@@ -258,6 +258,13 @@ class YBTransaction : public std::enable_shared_from_this<YBTransaction> {
   // a method call on this YBTransaction).
   void RemoteAbortCallback(std::function<void(void)> callback);
 
+  // Send time of the latest heartbeat that succeeded, or CoarseTimePoint::max() before the first
+  // one, while the status tablet doesn't know about the transaction yet. The status tablet receives
+  // a heartbeat after it is sent, so the transaction can't expire before this plus the transaction
+  // timeout. Fails once the transaction got aborted, locally or as learned by its heartbeats.
+  // Doesn't take the transaction's lock.
+  Result<CoarseTimePoint> LastSuccessfulHeartbeatSendTime() const;
+
   // Set callback for when the transaction is promoted.
   void PromotionCallback(std::function<void(TabletId)> callback);
 

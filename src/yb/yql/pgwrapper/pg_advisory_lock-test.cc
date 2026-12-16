@@ -15,6 +15,7 @@
 
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_peer.h"
+#include "yb/tablet/transaction_coordinator.h"
 #include "yb/tserver/ysql_advisory_lock_table.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/countdown_latch.h"
@@ -32,6 +33,7 @@ DECLARE_uint64(pg_client_heartbeat_interval_ms);
 DECLARE_string(ysql_pg_conf_csv);
 DECLARE_uint64(refresh_waiter_timeout_ms);
 DECLARE_int32(pg_client_extra_timeout_ms);
+DECLARE_bool(TEST_simulate_failing_pg_session_txn_heartbeats);
 
 namespace yb::pgwrapper {
 
@@ -233,6 +235,36 @@ TEST_F(PgAdvisoryLockTest, SessionTerminatedOnSessionTxnAbort) {
   ASSERT_NOK(conn1.Execute("SELECT 1"));
 
   ASSERT_TRUE(ASSERT_RESULT(conn2.FetchRow<bool>("select pg_try_advisory_lock(10)")));
+}
+
+// Heartbeat errors other than the txn being expired are retried, e.g. while the status tablet is
+// unreachable, during which the coordinator expires the txn and releases its advisory locks. The
+// session must be terminated before that.
+TEST_F(PgAdvisoryLockTest, SessionTerminatedOnSessionTxnHeartbeatFailures) {
+  auto conn1 = ASSERT_RESULT(Connect());
+  auto conn2 = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn1.Execute("CREATE TABLE foo (k INT PRIMARY KEY)"));
+  ASSERT_OK(conn1.Fetch("select pg_advisory_lock(10)"));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_simulate_failing_pg_session_txn_heartbeats) = true;
+  // The last successful heartbeat was sent before this.
+  const auto start = CoarseMonoClock::now();
+  const auto txn_timeout = tablet::GetTransactionTimeout();
+  Status status;
+  int k = 0;
+  ASSERT_OK(WaitFor([&] {
+    status = conn1.ExecuteFormat("INSERT INTO foo VALUES ($0)", ++k);
+    return !status.ok();
+  }, 2 * txn_timeout, "Wait for the session to be terminated", 50ms /* initial_delay */,
+  1 /* delay_multiplier */));
+  ASSERT_LT(CoarseMonoClock::now() - start, txn_timeout);
+  ASSERT_TRUE(IsSessionTerminatedError(status)) << status;
+
+  // Let conn2's session level txn heartbeat. conn1's locks are released by its session cleanup.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_simulate_failing_pg_session_txn_heartbeats) = false;
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    return conn2.FetchRow<bool>("select pg_try_advisory_lock(10)");
+  }, 10s * kTimeMultiplier, "Wait for conn1's advisory lock to be released"));
 }
 
 TEST_F(PgAdvisoryLockTest, CleanupSessionAdvisoryLock) {

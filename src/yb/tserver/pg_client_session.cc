@@ -73,6 +73,8 @@
 #include "yb/rpc/sidecars.h"
 #include "yb/rpc/scheduler.h"
 
+#include "yb/tablet/transaction_coordinator.h"
+
 #include "yb/tserver/pg_client.messages.h"
 #include "yb/tserver/pg_create_table.h"
 #include "yb/tserver/pg_mutation_counter.h"
@@ -214,6 +216,7 @@ DECLARE_bool(ysql_yb_enable_ddl_savepoint_support);
 DECLARE_string(ysql_sequence_cache_method);
 
 DECLARE_uint64(rpc_max_message_size);
+DECLARE_uint64(transaction_heartbeat_usec);
 
 DECLARE_int32(tserver_yb_client_default_timeout_ms);
 DECLARE_int32(txn_print_trace_every_n);
@@ -3596,9 +3599,41 @@ class PgClientSession::Impl {
     big_shared_mem_expiration_task_.StartShutdown();
   }
 
+  // The session level txn holds the session's advisory locks and session object locks. Once it got
+  // aborted in the background (e.g. yb_cancel_transaction, or expired for missed heartbeats), the
+  // advisory locks are released and deadlock detection no longer accounts for the session object
+  // locks, so it isn't safe for the session to continue. Fail the session's requests, which
+  // terminates the pg backend. The session is then cleaned up as usual once the backend is gone.
+  //
+  // Heartbeat errors other than the txn being expired/aborted are retried without bound, so while
+  // the status tablet is unreachable the txn doesn't learn that it expired. Fail the requests once
+  // the txn could have expired instead.
   Status CheckSessionTxnNotAborted() const {
-    if (!session_txn_aborted_->load(std::memory_order_acquire)) {
+    const auto* txn = session_txn_.load(std::memory_order_acquire);
+    if (!txn) {
       return Status::OK();
+    }
+    const auto last_heartbeat_send_time = txn->LastSuccessfulHeartbeatSendTime();
+    if (!last_heartbeat_send_time.ok()) {
+      if (!session_txn_termination_logged_.test_and_set(std::memory_order_relaxed)) {
+        LOG(WARNING) << "Session level transaction " << txn->id() << " of session " << id_
+                     << " was aborted, terminating the session";
+      }
+    } else {
+      // The txn can't expire before its first heartbeat creates it at the status tablet, and no
+      // lock is granted to it before that either.
+      if (*last_heartbeat_send_time == CoarseTimePoint::max()) {
+        return Status::OK();
+      }
+      const auto since_heartbeat = CoarseMonoClock::now() - *last_heartbeat_send_time;
+      if (since_heartbeat < SessionTxnHeartbeatTimeout()) {
+        return Status::OK();
+      }
+      if (!session_txn_termination_logged_.test_and_set(std::memory_order_relaxed)) {
+        LOG(WARNING) << "Session level transaction " << txn->id() << " of session " << id_
+                     << " had no successful heartbeat for " << MonoDelta(since_heartbeat)
+                     << ", terminating the session";
+      }
     }
     // Same error as for an unknown session, so that the pg backend terminates.
     return STATUS(
@@ -3606,6 +3641,23 @@ class PgClientSession::Impl {
         Format("Connection terminated as the session level transaction of session $0 was aborted",
                id_),
         Slice(), PgsqlError(YBPgErrorCode::YB_PG_CONNECTION_DOES_NOT_EXIST));
+  }
+
+  // The coordinator expires a txn that it has not heard from for the transaction timeout. A
+  // heartbeat reaches the coordinator after it is sent, so the session level txn can't expire
+  // before the send time of its latest successful heartbeat plus the timeout. Stop up to a
+  // heartbeat period short of that, for clock drift and for flag values differing between nodes,
+  // while staying above the heartbeat period so that healthy heartbeats keep the session alive.
+  static CoarseDuration SessionTxnHeartbeatTimeout() {
+    using std::chrono::microseconds;
+    const auto timeout = tablet::GetTransactionTimeout();
+    if (timeout >= std::chrono::duration_cast<microseconds>(CoarseDuration::max())) {
+      return CoarseDuration::max();
+    }
+    const microseconds heartbeat_period(FLAGS_transaction_heartbeat_usec);
+    const auto margin =
+        std::clamp((timeout - heartbeat_period) / 2, microseconds::zero(), heartbeat_period);
+    return std::chrono::duration_cast<CoarseDuration>(timeout - margin);
   }
 
   bool ReadyToShutdown() {
@@ -4248,6 +4300,9 @@ class PgClientSession::Impl {
     auto& txn = session_data.transaction;
     if (!txn) {
       txn = transaction_provider_.Take<kSessionKind>(deadline);
+      DCHECK(!session_txn_holder_) << "Session level transaction is created once per session";
+      session_txn_holder_ = txn;
+      session_txn_.store(txn.get(), std::memory_order_release);
       txn->SetLogPrefixTag(kTxnLogPrefixTag, id_);
       txn->InitPgSessionRequestVersion();
       // Set the start time (epoch microseconds, like pg_txn_start_us) before initializing the
@@ -4259,23 +4314,6 @@ class PgClientSession::Impl {
       // Isolation level doesn't matter but we need to set it for conflict resolution to not treat
       // it as a single shard/fast-path transaction.
       RETURN_NOT_OK(txn->Init(IsolationLevel::READ_COMMITTED));
-      // The session level txn holds the session's advisory locks and session object locks. If it
-      // gets aborted in the background (missed heartbeats etc), the advisory locks are
-      // released and deadlock detection no longer accounts for the session object locks, so it
-      // isn't safe for the session to continue. Fail the session's subsequent requests, which
-      // terminates the pg backend, instead of checking the txn's status on every request. The
-      // session is then cleaned up as usual once the backend is gone.
-      txn->RemoteAbortCallback(
-          [session_txn_aborted = session_txn_aborted_, session_id = id_,
-           weak_txn = std::weak_ptr{txn}] {
-            // The txn id is assigned after the callback is registered, so look it up here. The
-            // heartbeat invoking this callback holds a reference to the txn.
-            const auto locked_txn = weak_txn.lock();
-            LOG(WARNING) << "Session level transaction "
-                         << (locked_txn ? locked_txn->id() : TransactionId::Nil())
-                         << " of session " << session_id << " was aborted, terminating the session";
-            session_txn_aborted->store(true, std::memory_order_release);
-          });
       session_data.session->SetTransaction(txn);
     }
     return session_data;
@@ -5306,9 +5344,12 @@ class PgClientSession::Impl {
   client::YBClient& client_;
   const PgClientSessionContext& context_;
   const std::weak_ptr<PgClientSession> shared_this_;
-  // Set by the session level txn's remote abort callback, which co-owns it.
-  const std::shared_ptr<std::atomic<bool>> session_txn_aborted_ =
-      std::make_shared<std::atomic<bool>>(false);
+  // The session level txn, for CheckSessionTxnNotAborted(), which runs without the session lock
+  // and so can't read session_data.transaction. Published once the txn is created, and kept alive
+  // by session_txn_holder_ until the session is destroyed.
+  std::atomic<const client::YBTransaction*> session_txn_{nullptr};
+  client::YBTransactionPtr session_txn_holder_;
+  mutable std::atomic_flag session_txn_termination_logged_;
   const uint64_t id_;
   const pid_t pid_;
   const uint64_t lease_epoch_;
