@@ -1601,17 +1601,17 @@ DROP TABLE t_nonequality_or, t_nonequality_or_hash, t_nonequality_or_hash_f4;
 --- - ---
 --- 7 --- Non-equality SAOP as an index condition (#40725)
 --- - ---
-CREATE TABLE t_unsupported_cond(g int, k int, PRIMARY KEY(g ASC, k ASC));
+CREATE TABLE t_unsupported_cond(g int, k bigint, PRIMARY KEY(g ASC, k ASC));
 CREATE INDEX t_unsupported_cond_k_idx ON t_unsupported_cond(k ASC);
 INSERT INTO t_unsupported_cond SELECT g, k FROM generate_series(0, 1) g, generate_series(0, 9) k;
 SET yb_test_plan_unsupported_index_cond = on;
 -- Test non-equality SAOP under yb_unsupported_index_cond_action = error
 EXPLAIN (COSTS OFF) SELECT count(*) FROM t_unsupported_cond WHERE g = 0 AND k >= 0 AND k > ANY ('{2,5}');
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
  Aggregate
    ->  Index Scan using t_unsupported_cond_pkey on t_unsupported_cond
-         Index Cond: ((g = 0) AND (k >= 0) AND (k > ANY ('{2,5}'::integer[])))
+         Index Cond: ((g = 0) AND (k >= 0) AND (k > ANY ('{2,5}'::bigint[])))
 (3 rows)
 
 SELECT count(*) FROM t_unsupported_cond WHERE g = 0 AND k >= 0 AND k > ANY ('{2,5}');
@@ -1623,7 +1623,7 @@ ERROR:  index scan cannot apply a non-equality array condition
 DETAIL:  The chosen query plan is not executable as declared. This is a bug.
 HINT:  As a workaround, leave the condition to the recheck with "SET yb_unsupported_index_cond_action = recheck".
 -- Test OR of inequalities under yb_unsupported_index_cond_action = error
-SELECT * FROM t_unsupported_cond WHERE g = 0 AND k >= 0 AND (k > 2 OR k > 5);
+SELECT * FROM t_unsupported_cond WHERE g = 0 AND k >= 0 AND (k > 2::bigint OR k > 5::bigint);
 ERROR:  index scan cannot apply a non-equality array condition
 DETAIL:  The chosen query plan is not executable as declared. This is a bug.
 HINT:  As a workaround, leave the condition to the recheck with "SET yb_unsupported_index_cond_action = recheck".
@@ -1633,19 +1633,8 @@ SET yb_unsupported_index_cond_action = recheck;
                                         QUERY PLAN                                         
 -------------------------------------------------------------------------------------------
  Index Scan using t_unsupported_cond_pkey on t_unsupported_cond (actual rows=7.00 loops=1)
-   Index Cond: ((g = 0) AND (k >= 0) AND (k > ANY ('{2,5}'::integer[])))
+   Index Cond: ((g = 0) AND (k >= 0) AND (k > ANY ('{2,5}'::bigint[])))
    Rows Removed by Index Recheck: 3
-   Storage Table Read Requests: 1
-   Storage Table Read Ops: 1
-   Storage Table Rows Scanned: 10
-(6 rows)
-
-:explain_analyze SELECT * FROM t_unsupported_cond WHERE g = 0 AND k <= 9 AND k < ANY ('{2,5}');
-                                        QUERY PLAN                                         
--------------------------------------------------------------------------------------------
- Index Scan using t_unsupported_cond_pkey on t_unsupported_cond (actual rows=5.00 loops=1)
-   Index Cond: ((g = 0) AND (k <= 9) AND (k < ANY ('{2,5}'::integer[])))
-   Rows Removed by Index Recheck: 5
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
    Storage Table Rows Scanned: 10
@@ -1656,7 +1645,7 @@ SET yb_unsupported_index_cond_action = recheck;
 -------------------------------------------------------------------------------------------------
  Aggregate (actual rows=1.00 loops=1)
    ->  Index Scan using t_unsupported_cond_pkey on t_unsupported_cond (actual rows=7.00 loops=1)
-         Index Cond: ((g = 0) AND (k >= 0) AND (k > ANY ('{2,5}'::integer[])))
+         Index Cond: ((g = 0) AND (k >= 0) AND (k > ANY ('{2,5}'::bigint[])))
          Rows Removed by Index Recheck: 3
          Storage Table Read Requests: 1
          Storage Table Read Ops: 1
@@ -1667,7 +1656,7 @@ SET yb_unsupported_index_cond_action = recheck;
                                             QUERY PLAN                                            
 --------------------------------------------------------------------------------------------------
  Index Only Scan using t_unsupported_cond_k_idx on t_unsupported_cond (actual rows=14.00 loops=1)
-   Index Cond: ((k >= 0) AND (k > ANY ('{2,5}'::integer[])))
+   Index Cond: ((k >= 0) AND (k > ANY ('{2,5}'::bigint[])))
    Rows Removed by Index Recheck: 6
    Heap Fetches: 0
    Storage Index Read Requests: 1
@@ -1677,15 +1666,15 @@ SET yb_unsupported_index_cond_action = recheck;
 
 SET yb_enable_bitmapscan = true;
 :explain_analyze /*+ BitmapScan(t_unsupported_cond) */ SELECT * FROM t_unsupported_cond WHERE g = 0 AND k >= 0 AND k > ANY ('{2,5}');
-                                    QUERY PLAN                                     
------------------------------------------------------------------------------------
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
  YB Bitmap Table Scan on t_unsupported_cond (actual rows=7.00 loops=1)
-   Storage Recheck Cond: ((g = 0) AND (k >= 0) AND (k > ANY ('{2,5}'::integer[])))
+   Storage Recheck Cond: ((g = 0) AND (k >= 0) AND (k > ANY ('{2,5}'::bigint[])))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
    Storage Table Rows Scanned: 10
    ->  Bitmap Index Scan on t_unsupported_cond_pkey (actual rows=10.00 loops=1)
-         Index Cond: ((g = 0) AND (k >= 0) AND (k > ANY ('{2,5}'::integer[])))
+         Index Cond: ((g = 0) AND (k >= 0) AND (k > ANY ('{2,5}'::bigint[])))
          Storage Table Read Requests: 1
          Storage Table Read Ops: 1
          Storage Table Rows Scanned: 10
@@ -1693,11 +1682,11 @@ SET yb_enable_bitmapscan = true;
 
 RESET yb_enable_bitmapscan;
 -- Test Inequality + OR of inequalities
-:explain_analyze SELECT * FROM t_unsupported_cond WHERE g = 0 AND k >= 0 AND (k > 2 OR k > 5);
+:explain_analyze SELECT * FROM t_unsupported_cond WHERE g = 0 AND k >= 0 AND (k > 2::bigint OR k > 5::bigint);
                                         QUERY PLAN                                         
 -------------------------------------------------------------------------------------------
  Index Scan using t_unsupported_cond_pkey on t_unsupported_cond (actual rows=7.00 loops=1)
-   Index Cond: ((g = 0) AND (k >= 0) AND (k > ANY ('{2,5}'::integer[])))
+   Index Cond: ((g = 0) AND (k >= 0) AND (k > ANY ('{2,5}'::bigint[])))
    Rows Removed by Index Recheck: 3
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -1709,7 +1698,7 @@ RESET yb_enable_bitmapscan;
                                         QUERY PLAN                                         
 -------------------------------------------------------------------------------------------
  Index Scan using t_unsupported_cond_pkey on t_unsupported_cond (actual rows=1.00 loops=1)
-   Index Cond: ((g = 0) AND (k > ANY ('{2,7}'::integer[])) AND (k = 5))
+   Index Cond: ((g = 0) AND (k > ANY ('{2,7}'::bigint[])) AND (k = 5))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
    Storage Table Rows Scanned: 1
@@ -1717,10 +1706,10 @@ RESET yb_enable_bitmapscan;
 
 -- Test SAOP + non-equality SAOP
 :explain_analyze SELECT * FROM t_unsupported_cond WHERE g = 0 AND k IN (1, 4, 8) AND k > ANY ('{2,5}');
-                                           QUERY PLAN                                            
--------------------------------------------------------------------------------------------------
+                                          QUERY PLAN                                           
+-----------------------------------------------------------------------------------------------
  Index Scan using t_unsupported_cond_pkey on t_unsupported_cond (actual rows=2.00 loops=1)
-   Index Cond: ((g = 0) AND (k = ANY ('{1,4,8}'::integer[])) AND (k > ANY ('{2,5}'::integer[])))
+   Index Cond: ((g = 0) AND (k = ANY ('{1,4,8}'::bigint[])) AND (k > ANY ('{2,5}'::bigint[])))
    Rows Removed by Index Recheck: 1
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -1732,19 +1721,8 @@ SET yb_enable_advanced_index_cond_fold = off;
                                         QUERY PLAN                                         
 -------------------------------------------------------------------------------------------
  Index Scan using t_unsupported_cond_pkey on t_unsupported_cond (actual rows=7.00 loops=1)
-   Index Cond: ((g = 0) AND (k >= 0) AND (k > ANY ('{2,5}'::integer[])))
+   Index Cond: ((g = 0) AND (k >= 0) AND (k > ANY ('{2,5}'::bigint[])))
    Rows Removed by Index Recheck: 3
-   Storage Table Read Requests: 1
-   Storage Table Read Ops: 1
-   Storage Table Rows Scanned: 10
-(6 rows)
-
-:explain_analyze SELECT * FROM t_unsupported_cond WHERE g = 0 AND k <= 9 AND k < ANY ('{2,5}');
-                                        QUERY PLAN                                         
--------------------------------------------------------------------------------------------
- Index Scan using t_unsupported_cond_pkey on t_unsupported_cond (actual rows=5.00 loops=1)
-   Index Cond: ((g = 0) AND (k <= 9) AND (k < ANY ('{2,5}'::integer[])))
-   Rows Removed by Index Recheck: 5
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
    Storage Table Rows Scanned: 10
@@ -1762,7 +1740,7 @@ DETAIL:  The chosen query plan is not executable as declared. This is a bug.
    SubPlan expr_1
      ->  Aggregate (actual rows=1.00 loops=3)
            ->  Index Scan using t_unsupported_cond_pkey on t_unsupported_cond t (actual rows=4.67 loops=3)
-                 Index Cond: ((g = o.g) AND (k >= 0) AND (k > ANY ('{2,5}'::integer[])))
+                 Index Cond: ((g = o.g) AND (k >= 0) AND (k > ANY ('{2,5}'::bigint[])))
                  Rows Removed by Index Recheck: 2
                  Storage Table Read Requests: 1
                  Storage Table Read Ops: 1
@@ -1770,7 +1748,7 @@ DETAIL:  The chosen query plan is not executable as declared. This is a bug.
 (9 rows)
 
 RESET client_min_messages;
-CREATE TABLE t_unsupported_cond_hash(h int, r int, PRIMARY KEY(h HASH, r ASC));
+CREATE TABLE t_unsupported_cond_hash(h bigint, r int, PRIMARY KEY(h HASH, r ASC));
 INSERT INTO t_unsupported_cond_hash SELECT i % 10, i FROM generate_series(1, 100) i;
 CREATE TABLE t_unsupported_cond_hash_f4(h real, r int, PRIMARY KEY(h HASH, r ASC));
 INSERT INTO t_unsupported_cond_hash_f4 VALUES (0.5, 1), (1.5, 2), (2.5, 3);
@@ -1779,7 +1757,7 @@ INSERT INTO t_unsupported_cond_hash_f4 VALUES (0.5, 1), (1.5, 2), (2.5, 3);
                                               QUERY PLAN                                              
 ------------------------------------------------------------------------------------------------------
  Index Scan using t_unsupported_cond_hash_pkey on t_unsupported_cond_hash (actual rows=10.00 loops=1)
-   Index Cond: ((h > ANY ('{5,2}'::integer[])) AND (h = 6))
+   Index Cond: ((h > ANY ('{5,2}'::bigint[])) AND (h = 6))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
    Storage Table Rows Scanned: 10

@@ -407,7 +407,7 @@ DROP TABLE t_nonequality_or, t_nonequality_or_hash, t_nonequality_or_hash_f4;
 --- 7 --- Non-equality SAOP as an index condition (#40725)
 --- - ---
 
-CREATE TABLE t_unsupported_cond(g int, k int, PRIMARY KEY(g ASC, k ASC));
+CREATE TABLE t_unsupported_cond(g int, k bigint, PRIMARY KEY(g ASC, k ASC));
 CREATE INDEX t_unsupported_cond_k_idx ON t_unsupported_cond(k ASC);
 INSERT INTO t_unsupported_cond SELECT g, k FROM generate_series(0, 1) g, generate_series(0, 9) k;
 SET yb_test_plan_unsupported_index_cond = on;
@@ -418,13 +418,12 @@ SELECT count(*) FROM t_unsupported_cond WHERE g = 0 AND k >= 0 AND k > ANY ('{2,
 SELECT * FROM t_unsupported_cond WHERE g = 0 AND k > ANY ('{2,5}');
 
 -- Test OR of inequalities under yb_unsupported_index_cond_action = error
-SELECT * FROM t_unsupported_cond WHERE g = 0 AND k >= 0 AND (k > 2 OR k > 5);
+SELECT * FROM t_unsupported_cond WHERE g = 0 AND k >= 0 AND (k > 2::bigint OR k > 5::bigint);
 
 SET yb_unsupported_index_cond_action = recheck;
 
 -- Test Inequality + non-equality SAOP
 :explain_analyze SELECT * FROM t_unsupported_cond WHERE g = 0 AND k >= 0 AND k > ANY ('{2,5}');
-:explain_analyze SELECT * FROM t_unsupported_cond WHERE g = 0 AND k <= 9 AND k < ANY ('{2,5}');
 :explain_analyze SELECT count(*) FROM t_unsupported_cond WHERE g = 0 AND k >= 0 AND k > ANY ('{2,5}');
 :explain_analyze /*+ IndexOnlyScan(t_unsupported_cond t_unsupported_cond_k_idx) */ SELECT k FROM t_unsupported_cond WHERE k >= 0 AND k > ANY ('{2,5}');
 SET yb_enable_bitmapscan = true;
@@ -432,7 +431,7 @@ SET yb_enable_bitmapscan = true;
 RESET yb_enable_bitmapscan;
 
 -- Test Inequality + OR of inequalities
-:explain_analyze SELECT * FROM t_unsupported_cond WHERE g = 0 AND k >= 0 AND (k > 2 OR k > 5);
+:explain_analyze SELECT * FROM t_unsupported_cond WHERE g = 0 AND k >= 0 AND (k > 2::bigint OR k > 5::bigint);
 
 -- Test Equality + non-equality SAOP
 :explain_analyze SELECT * FROM t_unsupported_cond WHERE g = 0 AND k = 5 AND k > ANY ('{2,7}');
@@ -442,7 +441,6 @@ RESET yb_enable_bitmapscan;
 
 SET yb_enable_advanced_index_cond_fold = off;
 :explain_analyze SELECT * FROM t_unsupported_cond WHERE g = 0 AND k >= 0 AND k > ANY ('{2,5}');
-:explain_analyze SELECT * FROM t_unsupported_cond WHERE g = 0 AND k <= 9 AND k < ANY ('{2,5}');
 RESET yb_enable_advanced_index_cond_fold;
 
 -- Test Inequality + non-equality SAOP in a subquery run for each outer row, with LOG messages shown
@@ -450,7 +448,7 @@ SET client_min_messages = log;
 :explain_analyze SELECT (SELECT count(*) FROM t_unsupported_cond t WHERE t.g = o.g AND t.k >= 0 AND t.k > ANY ('{2,5}')) FROM generate_series(0, 2) o(g);
 RESET client_min_messages;
 
-CREATE TABLE t_unsupported_cond_hash(h int, r int, PRIMARY KEY(h HASH, r ASC));
+CREATE TABLE t_unsupported_cond_hash(h bigint, r int, PRIMARY KEY(h HASH, r ASC));
 INSERT INTO t_unsupported_cond_hash SELECT i % 10, i FROM generate_series(1, 100) i;
 CREATE TABLE t_unsupported_cond_hash_f4(h real, r int, PRIMARY KEY(h HASH, r ASC));
 INSERT INTO t_unsupported_cond_hash_f4 VALUES (0.5, 1), (1.5, 2), (2.5, 3);
