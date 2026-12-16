@@ -7352,6 +7352,68 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     }
   }
 
+  private void setTxnHeartbeatsDisabled(boolean disabled) throws Exception {
+    for (HostAndPort tServer : miniCluster.getTabletServers().keySet()) {
+      assertTrue(miniCluster.getClient().setFlag(
+          tServer, "transaction_disable_heartbeat_in_tests", Boolean.toString(disabled), true));
+    }
+  }
+
+  @Test
+  public void testWalsenderStopsAfterSlotLockLost() throws Exception {
+    Map<String, String> tserverFlags = getTServerFlagsWithExclusiveLock();
+    tserverFlags.put("transaction_heartbeat_usec", Integer.toString(500000 * kMultiplier));
+    tserverFlags.put("transaction_max_missed_heartbeat_periods", "2");
+    tserverFlags.put("transaction_check_interval_usec", Integer.toString(200000 * kMultiplier));
+    restartClusterWithFlags(getMasterFlags(), tserverFlags);
+
+    String slotName = "lock_lost_slot";
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("DROP TABLE IF EXISTS t_lock_lost");
+      stmt.execute("CREATE TABLE t_lock_lost(k int primary key, v text)");
+    }
+
+    try (Connection replConn0 = getConnectionBuilder().withTServer(0).replicationConnect()) {
+      PGReplicationConnection replApi0 =
+          replConn0.unwrap(PGConnection.class).getReplicationAPI();
+      createSlot(replApi0, slotName, "test_decoding");
+
+      PGReplicationStream stream0 = replApi0.replicationStream()
+          .logical()
+          .withSlotName(slotName)
+          .withStartPosition(LogSequenceNumber.valueOf(0L))
+          .start();
+
+      // The coordinator expires the transaction that holds the slot lock after 2 missed
+      // heartbeats (1s). The walsender's tserver only learns of it from a real heartbeat, as it
+      // would once a partition heals.
+      setTxnHeartbeatsDisabled(true);
+      Thread.sleep(5000 * kMultiplier);
+      setTxnHeartbeatsDisabled(false);
+
+      TestUtils.waitFor(() -> {
+        try {
+          stream0.readPending();
+          return false;
+        } catch (PSQLException e) {
+          LOG.info("First consumer's stream failed: {}", e.getMessage());
+          return e.getMessage().contains("Replication slot lock lost");
+        }
+      }, 60000 * kMultiplier);
+    }
+
+    try (Connection replConn1 = getConnectionBuilder().withTServer(1).replicationConnect()) {
+      PGReplicationStream stream1 = replConn1.unwrap(PGConnection.class).getReplicationAPI()
+          .replicationStream()
+          .logical()
+          .withSlotName(slotName)
+          .withStartPosition(LogSequenceNumber.valueOf(0L))
+          .start();
+      stream1.close();
+    }
+  }
+
   private void waitForAllTabletReplicasToBeVoters() throws Exception {
     YBClient client = miniCluster.getClient();
     Set<HostAndPort> masterAddresses = miniCluster.getMasters().keySet();
