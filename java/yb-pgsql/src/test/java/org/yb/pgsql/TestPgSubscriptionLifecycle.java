@@ -18,6 +18,10 @@ import static org.yb.AssertionWrappers.assertTrue;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -40,7 +44,11 @@ import org.yb.util.BuildTypeUtil;
  * Validates:
  *  - Launcher detects new/dropped subscriptions
  *  - Tablesync with copy_data up to SYNCDONE, and its retry after a failed
- *    initial copy (reusing the origin the failed attempt committed)
+ *    initial copy (reusing the origin the failed attempt committed, and
+ *    removing the partial copy)
+ *  - Tablesync slots named after the universe
+ *  - A copy into a table that holds rows, or that another subscription
+ *    replicates into, is refused
  *  - Tables added with copy_data = false start READY
  *
  * These tests observe worker PIDs, table sync states, and replication slot
@@ -316,16 +324,6 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
     LOG.info("All tables are ready in subscription '{}'", subName);
   }
 
-  /** Failed tablesync attempts reported for the subscription. */
-  private long syncErrorCount(String subName) throws Exception {
-    try (Statement stmt = subConn.createStatement();
-         ResultSet rs = stmt.executeQuery(
-             "SELECT sync_table_error_count FROM pg_stat_subscription_stats "
-             + "WHERE subname = '" + subName + "'")) {
-      return rs.next() ? rs.getLong(1) : 0;
-    }
-  }
-
   /** Returns the count of pgoutput replication slots on the publisher. */
   private int getReplicationSlotCount() throws Exception {
     try (Statement stmt = pubConn.createStatement();
@@ -347,6 +345,127 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
       assertTrue(rs.next());
       return rs.getInt(1);
     }
+  }
+
+  private int rowCount(String table) throws Exception {
+    try (Statement stmt = subConn.createStatement();
+         ResultSet rs = stmt.executeQuery("SELECT count(*) FROM " + table)) {
+      assertTrue(rs.next());
+      return rs.getInt(1);
+    }
+  }
+
+  /** srsubstate of table in SUB_NAME, or null if it is not in it. */
+  private String tableState(String table) throws Exception {
+    try (Statement stmt = subConn.createStatement();
+         ResultSet rs = stmt.executeQuery(
+             "SELECT sr.srsubstate FROM pg_subscription_rel sr "
+             + "JOIN pg_subscription s ON sr.srsubid = s.oid "
+             + "WHERE s.subname = '" + SUB_NAME + "' "
+             + "AND sr.srrelid = '" + table + "'::regclass")) {
+      return rs.next() ? rs.getString(1) : null;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  //  Helpers: a copy that fails on its last batch
+  // ---------------------------------------------------------------------------
+
+  private static final int COPY_ROWS = 100;
+  private static final int COPY_BATCH_ROWS = 10;
+
+  /**
+   * Creates each table on the publisher with COPY_ROWS rows, the last with val
+   * 'bad', and makes copies into subDb commit every COPY_BATCH_ROWS rows.  A
+   * subscriber table that rejects 'bad' then fails its copy on the last batch,
+   * after the others committed.  Range-sharded, so the copy reads the rows in
+   * id order.
+   */
+  private void createFailingCopySource(String subDb, String... tables)
+      throws Exception {
+    try (Statement pub = pubConn.createStatement();
+         Statement sub = subConn.createStatement()) {
+      sub.execute("ALTER DATABASE " + subDb
+                  + " SET yb_default_copy_from_rows_per_transaction = "
+                  + COPY_BATCH_ROWS);
+      for (String t : tables) {
+        pub.execute("CREATE TABLE " + t
+                    + " (id INT, val TEXT, PRIMARY KEY (id ASC))");
+        pub.execute("ALTER TABLE " + t + " REPLICA IDENTITY FULL");
+        pub.execute("INSERT INTO " + t + " SELECT g, 'v' || g "
+                    + "FROM generate_series(1, " + (COPY_ROWS - 1) + ") g");
+        pub.execute("INSERT INTO " + t + " VALUES (" + COPY_ROWS + ", 'bad')");
+      }
+    }
+  }
+
+  /** Waits until each table holds every batch of the copy but the last. */
+  private void waitForPartialCopy(Connection conn, String... tables)
+      throws Exception {
+    for (String t : tables) {
+      TestUtils.waitFor(
+          () -> rowCount(conn, t) == COPY_ROWS - COPY_BATCH_ROWS,
+          LIFECYCLE_TIMEOUT_MS, POLL_INTERVAL_MS);
+    }
+  }
+
+  private void fixBadRows(String... tables) throws Exception {
+    try (Statement pub = pubConn.createStatement()) {
+      for (String t : tables) {
+        pub.execute("UPDATE " + t + " SET val = 'v' || id WHERE val = 'bad'");
+      }
+    }
+  }
+
+  private void assertCopiedOnce(Connection conn, String table)
+      throws Exception {
+    try (Statement stmt = conn.createStatement();
+         ResultSet rs = stmt.executeQuery(
+             "SELECT count(*), count(DISTINCT id), "
+             + "count(*) FILTER (WHERE val = 'v' || id) FROM " + table)) {
+      assertTrue(rs.next());
+      assertEquals(table + ": each row must be copied once", COPY_ROWS,
+                   rs.getInt(1));
+      assertEquals(table + ": every row must be copied", COPY_ROWS,
+                   rs.getInt(2));
+      assertEquals(table + ": every row must have its fixed value", COPY_ROWS,
+                   rs.getInt(3));
+    }
+  }
+
+  private static int rowCount(Connection conn, String table) throws Exception {
+    try (Statement stmt = conn.createStatement();
+         ResultSet rs = stmt.executeQuery("SELECT count(*) FROM " + table)) {
+      assertTrue(rs.next());
+      return rs.getInt(1);
+    }
+  }
+
+  /** The text of every warning the statement's last execution raised. */
+  private static String warnings(Statement stmt) throws Exception {
+    StringBuilder sb = new StringBuilder();
+    for (java.sql.SQLWarning w = stmt.getWarnings(); w != null;
+         w = w.getNextWarning()) {
+      sb.append(w.getMessage()).append('\n');
+    }
+    return sb.toString();
+  }
+
+  /**
+   * Restarts the cluster with extra ysql_pg_conf_csv settings and recreates
+   * the databases.  The next test gets a new cluster with the class defaults.
+   */
+  private void restartWithPgConf(String... settings) throws Exception {
+    pubConn.close();
+    subConn.close();
+    Map<String, String> tserverFlags = getTServerFlags();
+    for (String setting : settings) {
+      appendToYsqlPgConf(tserverFlags, setting);
+    }
+    markClusterNeedsRecreation();
+    restartClusterWithFlags(Collections.<String, String>emptyMap(),
+                            tserverFlags);
+    initPubSubDatabases();
   }
 
   // ===================================================================
@@ -530,45 +649,279 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
    * its replication origin before copying, so the retry must find and reuse
    * that origin, or every attempt fails with "replication origin already
    * exists" and the table never syncs.
+   *
+   * The copy also commits every yb_default_copy_from_rows_per_transaction
+   * rows, so a failed attempt leaves its committed batches behind.  The retry
+   * must remove them first: otherwise it hits the primary key of t on every
+   * attempt, and copies every row again on top of t_nopk's.  The removal
+   * rebuilds the indexes, or the unique one on t keeps the first attempt's
+   * entries, and works on a table the subscriber itself publishes (t_nopk).
+   *
+   * While the sync retries, its slot is on the publisher, named after the
+   * universe rather than the node.
    */
   @Test
   public void testTableSyncRetriesAfterCopyFailure() throws Exception {
-    createPublishedTable("t", stmt ->
-        stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT)"));
-    try (Statement pub = pubConn.createStatement()) {
-      pub.execute("INSERT INTO t VALUES (1, 'x'), (2, 'y')");
-    }
-    // Make the initial COPY hit a duplicate key, so the tablesync worker errors
-    // out after having created its origin.
+    createFailingCopySource(SUB_DB, "t", "t_nopk");
     try (Statement sub = subConn.createStatement()) {
-      sub.execute("INSERT INTO t VALUES (1, 'conflict')");
+      sub.execute("CREATE TABLE t (id INT PRIMARY KEY, "
+                  + "val TEXT CHECK (val <> 'bad'))");
+      sub.execute("CREATE TABLE t_nopk (id INT, val TEXT CHECK (val <> 'bad'))");
+      sub.execute("ALTER TABLE t REPLICA IDENTITY FULL");
+      sub.execute("ALTER TABLE t_nopk REPLICA IDENTITY FULL");
+      sub.execute("CREATE UNIQUE INDEX t_val ON t (val)");
+      sub.execute("CREATE INDEX t_nopk_val ON t_nopk (val)");
+      sub.execute("CREATE PUBLICATION local_pub FOR TABLE t_nopk");
     }
-    createPublication("t");
+    createPublication("t", "t_nopk");
     createSubscription(true /* copyData */);
 
     waitForWorkerPid(SUB_NAME);
+    waitForPartialCopy(subConn, "t", "t_nopk");
+    assertEquals("t must still be in DATASYNC", "d", tableState("t"));
 
-    // The copy fails and rolls back, so only the pre-existing row is present.
-    TestUtils.waitFor(() -> syncErrorCount(SUB_NAME) >= 1,
-                      LIFECYCLE_TIMEOUT_MS, POLL_INTERVAL_MS);
-    try (Statement stmt = subConn.createStatement();
-         ResultSet rs = stmt.executeQuery("SELECT count(*) FROM t")) {
-      assertTrue(rs.next());
-      assertEquals("copy must not have succeeded while the conflict exists",
-                   1, rs.getInt(1));
-    }
+    String expectedSlot = expectedTablesyncSlotName(subConn, SUB_NAME, "t_nopk");
+    String prefix = tablesyncSlotPrefix(subConn, SUB_NAME, "t_nopk");
+    // Each attempt drops the slot of the one before and creates its own.
+    final List<List<String>> slots = new ArrayList<>();
+    TestUtils.waitFor(() -> {
+      slots.clear();
+      slots.add(slotsWithPrefix(pubConn, prefix));
+      return !slots.get(0).isEmpty();
+    }, LIFECYCLE_TIMEOUT_MS, POLL_INTERVAL_MS);
+    assertEquals("the tablesync slot must be named after the universe",
+                 Collections.singletonList(expectedSlot), slots.get(0));
 
-    // Remove the conflict; a retry must now get all the way through.
+    // Fix the row at the source; a retry must now get all the way through.
+    fixBadRows("t", "t_nopk");
+
+    waitForAllTablesReady(SUB_NAME);
+    assertCopiedOnce(subConn, "t");
+    assertCopiedOnce(subConn, "t_nopk");
     try (Statement sub = subConn.createStatement()) {
-      sub.execute("DELETE FROM t WHERE id = 1");
+      sub.execute("SELECT yb_index_check('t_val'::regclass::oid)");
+      sub.execute("SELECT yb_index_check('t_nopk_val'::regclass::oid)");
+      sub.execute("DROP PUBLICATION local_pub");
+    }
+    assertEquals("the tablesync slots must be dropped", 0,
+                 slotsWithPrefix(pubConn, prefix).size());
+  }
+
+  /**
+   * A retry empties a table that a foreign key references.  The referencing
+   * rows came from their own table's sync and stay, so the removal must not
+   * be a TRUNCATE, which refuses such a table.
+   */
+  @Test
+  public void testTableSyncRetriesIntoReferencedTable() throws Exception {
+    createFailingCopySource(SUB_DB, "p");
+    try (Statement pub = pubConn.createStatement();
+         Statement sub = subConn.createStatement()) {
+      pub.execute("CREATE TABLE c (id INT PRIMARY KEY, pid INT)");
+      pub.execute("ALTER TABLE c REPLICA IDENTITY FULL");
+      pub.execute("INSERT INTO c SELECT g, g FROM generate_series(1, "
+                  + (COPY_ROWS - 1) + ") g");
+      sub.execute("CREATE TABLE p (id INT PRIMARY KEY, "
+                  + "val TEXT CHECK (val <> 'bad'))");
+      sub.execute("CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p)");
+    }
+    createPublication("p", "c");
+    createSubscription(true /* copyData */);
+
+    waitForPartialCopy(subConn, "p");
+    waitForTableState(SUB_NAME, "c", 'r');
+    fixBadRows("p");
+
+    waitForAllTablesReady(SUB_NAME);
+    assertCopiedOnce(subConn, "p");
+    assertEquals("the referencing rows must stay", COPY_ROWS - 1,
+                 rowCount("c"));
+  }
+
+  /** A retry into a partitioned table empties every partition. */
+  @Test
+  public void testTableSyncRetriesIntoPartitionedTable() throws Exception {
+    createFailingCopySource(SUB_DB, "tp");
+    try (Statement sub = subConn.createStatement()) {
+      sub.execute("CREATE TABLE tp (id INT, val TEXT CHECK (val <> 'bad'), "
+                  + "PRIMARY KEY (id)) PARTITION BY RANGE (id)");
+      sub.execute("CREATE TABLE tp1 PARTITION OF tp "
+                  + "FOR VALUES FROM (1) TO (51)");
+      sub.execute("CREATE TABLE tp2 PARTITION OF tp "
+                  + "FOR VALUES FROM (51) TO (" + (COPY_ROWS + 1) + ")");
+    }
+    createPublication("tp");
+    createSubscription(true /* copyData */);
+
+    waitForPartialCopy(subConn, "tp");
+    fixBadRows("tp");
+
+    waitForAllTablesReady(SUB_NAME);
+    assertCopiedOnce(subConn, "tp");
+  }
+
+  /**
+   * A retry into a colocated table.  Colocated tables share one DocDB table,
+   * so the removal cannot replace the table's storage as it does otherwise.
+   */
+  @Test
+  public void testTableSyncRetriesIntoColocatedTable() throws Exception {
+    final String colocatedDb = "sub_colocated";
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE DATABASE " + colocatedDb + " WITH COLOCATION = true");
+    }
+    createFailingCopySource(colocatedDb, "t");
+    try (Connection conn = getConnectionBuilder().withDatabase(colocatedDb)
+                               .connect();
+         Statement sub = conn.createStatement()) {
+      sub.execute("CREATE TABLE t (id INT PRIMARY KEY, "
+                  + "val TEXT CHECK (val <> 'bad'))");
+      createPublication("t");
+      sub.execute(createSubscriptionSql(SUB_NAME, PUB_NAME, true));
+      try {
+        waitForPartialCopy(conn, "t");
+        fixBadRows("t");
+        TestUtils.waitFor(() -> {
+          try (Statement stmt = conn.createStatement();
+               ResultSet rs = stmt.executeQuery(
+                   "SELECT count(*) FROM pg_subscription_rel "
+                   + "WHERE srsubstate <> 'r'")) {
+            return rs.next() && rs.getInt(1) == 0;
+          }
+        }, LIFECYCLE_TIMEOUT_MS, POLL_INTERVAL_MS);
+        assertCopiedOnce(conn, "t");
+      } finally {
+        sub.execute("ALTER SUBSCRIPTION " + SUB_NAME + " DISABLE");
+        sub.execute("DROP SUBSCRIPTION " + SUB_NAME);
+      }
+    }
+  }
+
+  /**
+   * DROP SUBSCRIPTION and REFRESH PUBLICATION warn when a table leaves with
+   * the rows of an unfinished copy.  A long wal_retrieve_retry_interval keeps
+   * the failed copy from being retried, so its rows stay.
+   */
+  @Test
+  public void testPartialCopyWarnings() throws Exception {
+    restartWithPgConf("wal_retrieve_retry_interval=600s");
+    createFailingCopySource(SUB_DB, "t", "t_nopk");
+    try (Statement sub = subConn.createStatement()) {
+      sub.execute("CREATE TABLE t (id INT PRIMARY KEY, "
+                  + "val TEXT CHECK (val <> 'bad'))");
+      sub.execute("CREATE TABLE t_nopk (id INT, val TEXT CHECK (val <> 'bad'))");
+    }
+    createPublication("t", "t_nopk");
+    createSubscription(true /* copyData */);
+    waitForPartialCopy(subConn, "t", "t_nopk");
+
+    try (Statement pub = pubConn.createStatement();
+         Statement sub = subConn.createStatement()) {
+      pub.execute("ALTER PUBLICATION " + PUB_NAME + " DROP TABLE t");
+      sub.execute("ALTER SUBSCRIPTION " + SUB_NAME + " REFRESH PUBLICATION");
+      assertTrue("REFRESH must warn about t",
+                 warnings(sub).contains("table \"public.t\" keeps the rows "
+                                        + "of an unfinished initial copy"));
+      sub.execute("ALTER SUBSCRIPTION " + SUB_NAME + " DISABLE");
+      sub.execute("DROP SUBSCRIPTION " + SUB_NAME);
+      assertTrue("DROP must warn about t_nopk",
+                 warnings(sub).contains("table \"public.t_nopk\" keeps the "
+                                        + "rows of an unfinished initial copy"));
+    }
+    assertEquals("the rows of the unfinished copy must stay",
+                 COPY_ROWS - COPY_BATCH_ROWS, rowCount("t"));
+  }
+
+  /**
+   * A retried copy removes every row of the table, so the initial copy must
+   * start from an empty table.  CREATE SUBSCRIPTION and REFRESH PUBLICATION
+   * refuse a table that holds rows with copy_data, and accept it without.
+   */
+  @Test
+  public void testTableSyncRefusesNonEmptyTable() throws Exception {
+    createPublishedTable("t1", stmt ->
+        stmt.execute("CREATE TABLE t1 (id INT PRIMARY KEY, val TEXT)"));
+    createPublishedTable("t2", stmt ->
+        stmt.execute("CREATE TABLE t2 (id INT PRIMARY KEY, val TEXT)"));
+    try (Statement sub = subConn.createStatement()) {
+      sub.execute("INSERT INTO t1 VALUES (1, 'local')");
+      sub.execute("INSERT INTO t2 VALUES (1, 'local')");
+    }
+    createPublication("t1");
+
+    try (Statement sub = subConn.createStatement()) {
+      runInvalidQuery(sub, createSubscriptionSql(SUB_NAME, PUB_NAME, true),
+                      "cannot copy initial data into table \"public.t1\" "
+                      + "because it is not empty");
+    }
+    createSubscription(false);
+    waitForWorkerPid(SUB_NAME);
+    waitForTableState(SUB_NAME, "t1", 'r');
+
+    try (Statement pub = pubConn.createStatement();
+         Statement sub = subConn.createStatement()) {
+      pub.execute("ALTER PUBLICATION " + PUB_NAME + " ADD TABLE t2");
+      runInvalidQuery(sub, "ALTER SUBSCRIPTION " + SUB_NAME
+                      + " REFRESH PUBLICATION WITH (copy_data = true)",
+                      "cannot copy initial data into table \"public.t2\" "
+                      + "because it is not empty");
+      assertEquals("the failed REFRESH must not add t2", 1,
+                   getSubscriptionRelCount(SUB_NAME));
+      sub.execute("ALTER SUBSCRIPTION " + SUB_NAME
+                  + " REFRESH PUBLICATION WITH (copy_data = false)");
+    }
+    waitForTableState(SUB_NAME, "t2", 'r');
+    assertEquals("the local rows must stay", 1, rowCount("t1"));
+    assertEquals("the local rows must stay", 1, rowCount("t2"));
+  }
+
+  /**
+   * A retried copy removes every row of the table, so no other subscription
+   * may replicate into a table that is copied.  With copy_data a table that
+   * another subscription replicates into is refused; without, only while the
+   * other subscription is still copying it.
+   */
+  @Test
+  public void testTableSyncRefusesSharedTable() throws Exception {
+    final String sub2 = "test_sub2";
+    final String pub2 = "test_pub2";
+    createFailingCopySource(SUB_DB, "t");
+    try (Statement pub = pubConn.createStatement();
+         Statement sub = subConn.createStatement()) {
+      sub.execute("CREATE TABLE t (id INT PRIMARY KEY, "
+                  + "val TEXT CHECK (val <> 'bad'))");
+      sub.execute("ALTER TABLE t REPLICA IDENTITY FULL");
+      pub.execute("CREATE PUBLICATION " + pub2 + " FOR TABLE t");
+    }
+    createPublication("t");
+    createSubscription(true /* copyData */);
+    waitForPartialCopy(subConn, "t");
+
+    try (Statement sub = subConn.createStatement()) {
+      runInvalidQuery(sub, createSubscriptionSql(sub2, pub2, true),
+                      "cannot copy initial data into table \"public.t\" "
+                      + "because subscription \"" + SUB_NAME
+                      + "\" also replicates into it");
+      runInvalidQuery(sub, createSubscriptionSql(sub2, pub2, false),
+                      "cannot replicate into table \"public.t\" while "
+                      + "subscription \"" + SUB_NAME
+                      + "\" is copying its initial data");
     }
 
-    waitForTableState(SUB_NAME, "t", 's');
-    try (Statement stmt = subConn.createStatement();
-         ResultSet rs = stmt.executeQuery("SELECT count(*) FROM t")) {
-      assertTrue(rs.next());
-      assertEquals("initial copy should complete on retry", 2, rs.getInt(1));
+    fixBadRows("t");
+    waitForAllTablesReady(SUB_NAME);
+    try (Statement pub = pubConn.createStatement();
+         Statement sub = subConn.createStatement()) {
+      sub.execute(createSubscriptionSql(sub2, pub2, false));
+      try {
+        waitForTableState(sub2, "t", 'r');
+      } finally {
+        sub.execute("ALTER SUBSCRIPTION " + sub2 + " DISABLE");
+        sub.execute("DROP SUBSCRIPTION " + sub2);
+        pub.execute("DROP PUBLICATION " + pub2);
+      }
     }
+    assertCopiedOnce(subConn, "t");
   }
 
   /**
