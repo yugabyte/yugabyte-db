@@ -187,7 +187,7 @@ TZ=UTC bash "$YBA_UTILS" create_application_logs_bundle \
   --end_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   --local_tar_path "$prefix_out" \
   --live_log_name yb-platform-application.log \
-  --application_logs_regex 'yb\-platform\-application\-log\-\d{4}\-\d{2}\-\d{2}(\.\d+)?(\.gz)?' \
+  --application_logs_regex 'yb\-platform\-application\-log\-\d{4}-\d{2}-\d{2}(\.\d+)?(\.gz)?' \
   --application_logs_sdf "'yb-platform-application-log-'yyyy-MM-dd" > /dev/null 2>&1
 prefix_want="yb-platform-application-log-2026-01-13.0.gz"
 prefix_want+=" yb-platform-application-log-2026-01-14.0.gz yb-platform-application.log "

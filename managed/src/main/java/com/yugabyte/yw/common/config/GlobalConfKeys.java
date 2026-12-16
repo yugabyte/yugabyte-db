@@ -366,12 +366,9 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           ScopeType.GLOBAL,
           "Application Logs Regex Pattern",
           "Regex pattern used to filter application log files when creating support bundles."
-              + " Overriding this key or the other application logs pattern key, in a config file"
-              + " or through the runtime config API, makes both apply. Otherwise it is built from"
-              + " the application log file name prefix and rollover pattern, and this value is used"
-              + " only when the rollover pattern isn't yyyy, MM and dd with optional HH, mm and ss,"
-              + " each once, and separators other than ' and %, or when the prefix contains ' or"
-              + " %.",
+              + " When an application log file name prefix is set, the prefixed default is used"
+              + " instead, unless this key or the other application logs pattern key is overridden"
+              + " or the prefix contains ', % or /.",
           ConfDataType.RawStringType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<String> supportBundleApplicationLogsSdfPattern =
@@ -381,12 +378,9 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           "Application Logs SDF Pattern",
           "SimpleDateFormat pattern used to parse dates from application log file names when"
               + " creating support bundles."
-              + " Overriding this key or the other application logs pattern key, in a config file"
-              + " or through the runtime config API, makes both apply. Otherwise it is built from"
-              + " the application log file name prefix and rollover pattern, and this value is used"
-              + " only when the rollover pattern isn't yyyy, MM and dd with optional HH, mm and ss,"
-              + " each once, and separators other than ' and %, or when the prefix contains ' or"
-              + " %.",
+              + " When an application log file name prefix is set, the prefixed default is used"
+              + " instead, unless this key or the other application logs pattern key is overridden"
+              + " or the prefix contains ', % or /.",
           ConfDataType.StringType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Integer> snapshotCreationMaxAttempts =

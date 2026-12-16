@@ -82,6 +82,8 @@ public class YBAComponentTest extends FakeDBApplication {
   private final String fakeBundleBasePath = "/tmp/yugaware_tests/support_bundle-yba_component/";
   private final String fakeBundlePath = fakeBundleBasePath + "bundle";
   private final String fakeTarPath = fakeBundleBasePath + "application-logs.tar.gz";
+  private final String testRegexPattern = "application-log-\\d{4}-\\d{2}-\\d{2}(\\.gz)?";
+  private final String testSdfPattern = "'application-log-'yyyy-MM-dd";
   private final Date testStartDate = new Date(1646438400000L); // 2022-03-05
   private final Date testEndDate = new Date(1646697600000L); // 2022-03-08
   private final List<UUID> bundleUuids = new ArrayList<>();
@@ -97,18 +99,16 @@ public class YBAComponentTest extends FakeDBApplication {
     Files.writeString(scriptPath, "#!/bin/bash\necho stub\n");
     when(mockConfig.getString("yb.devops.home")).thenReturn(devopsHome.toString());
     when(mockConfig.getString("log.override.path")).thenReturn(fakeBundleBasePath + "logs");
-    setLoggingConfig("");
-  }
-
-  private void setLoggingConfig(String fileNamePrefix) {
     when(mockConfGetter.getGlobalConf())
         .thenReturn(
             ConfigFactory.parseMap(
                 Map.of(
                     "yb.logging.fileNamePrefix",
-                    fileNamePrefix,
-                    "yb.logging.rollover_pattern",
-                    "yyyy-MM-dd")));
+                    "",
+                    "yb.support_bundle.application_logs_regex_pattern",
+                    testRegexPattern,
+                    "yb.support_bundle.application_logs_sdf_pattern",
+                    testSdfPattern)));
   }
 
   @After
@@ -250,7 +250,8 @@ public class YBAComponentTest extends FakeDBApplication {
 
   @Test
   public void testApplicationLogsFlagsFollowTheFileNamePrefix() throws Exception {
-    setLoggingConfig("yb-platform-");
+    when(mockConfGetter.getGlobalConf())
+        .thenReturn(ConfigFactory.parseMap(Map.of("yb.logging.fileNamePrefix", "yb-platform-")));
 
     List<String> argv =
         argvPassedToScript(
