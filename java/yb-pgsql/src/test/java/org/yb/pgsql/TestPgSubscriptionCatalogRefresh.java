@@ -17,7 +17,7 @@ import static org.yb.AssertionWrappers.assertEquals;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
-import org.yb.YBTestRunner;
+import org.yb.YBParameterizedTestRunner;
 
 /**
  * An apply worker must see DDL that another session ran on the subscriber: a
@@ -25,8 +25,12 @@ import org.yb.YBTestRunner;
  * new DocDB id) or ALTER TABLE must apply to the table as it is now, not to
  * the relation entry the worker cached before the DDL.
  */
-@RunWith(value = YBTestRunner.class)
+@RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionCatalogRefresh extends BasePgSubscriptionApplyTest {
+  public TestPgSubscriptionCatalogRefresh(String replicaIdentity) {
+    super(replicaIdentity);
+  }
+
   /** A subscriber-local TRUNCATE rewrites the table under a new DocDB id. */
   @Test
   public void testApplyAfterLocalTableRewrite() throws Exception {
@@ -40,8 +44,7 @@ public class TestPgSubscriptionCatalogRefresh extends BasePgSubscriptionApplyTes
   }
 
   private void checkApplyAfterLocalDdl(String localDdl) throws Exception {
-    // YB tables default to CHANGE, which pgoutput refuses to stream.
-    createReplicatedTable("t", "DEFAULT", stmt -> {
+    createReplicatedTable("t", stmt -> {
       stmt.execute("CREATE TABLE t (k int PRIMARY KEY, v text)");
     });
 

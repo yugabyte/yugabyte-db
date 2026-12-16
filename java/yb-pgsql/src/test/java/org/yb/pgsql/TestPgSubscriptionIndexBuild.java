@@ -27,7 +27,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.yb.YBTestRunner;
+import org.yb.YBParameterizedTestRunner;
 import org.yb.client.TestUtils;
 
 /**
@@ -36,7 +36,7 @@ import org.yb.client.TestUtils;
  * worker writes gets index entries, whether it commits before or after the
  * index build.
  */
-@RunWith(value = YBTestRunner.class)
+@RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionIndexBuild extends BasePgSubscriptionApplyTest {
   private static final Logger LOG = LoggerFactory.getLogger(TestPgSubscriptionIndexBuild.class);
   private static final int NUM_ROWS = 100;
@@ -44,6 +44,10 @@ public class TestPgSubscriptionIndexBuild extends BasePgSubscriptionApplyTest {
 
   private interface Action {
     void run() throws Exception;
+  }
+
+  public TestPgSubscriptionIndexBuild(String replicaIdentity) {
+    super(replicaIdentity);
   }
 
   /**

@@ -21,7 +21,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.yb.YBTestRunner;
+import org.yb.YBParameterizedTestRunner;
 
 /**
  * Applying an UPDATE to a partitioned subscriber table whose partition does not
@@ -36,7 +36,7 @@ import org.yb.YBTestRunner;
  * and they silently keep their old values - no error, just stale data on the
  * subscriber.
  */
-@RunWith(value = YBTestRunner.class)
+@RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionPartitionUpdate
     extends BasePgSubscriptionApplyTest {
   private static final Logger LOG =
@@ -44,6 +44,10 @@ public class TestPgSubscriptionPartitionUpdate
 
   private static final String TABLE = "parttest";
   private static final String LEAF = TABLE + "_1";
+
+  public TestPgSubscriptionPartitionUpdate(String replicaIdentity) {
+    super(replicaIdentity);
+  }
 
   /** Live columns of relation, as "name=attnum" ordered by attnum. */
   private String attnums(String relation) throws Exception {
@@ -57,9 +61,7 @@ public class TestPgSubscriptionPartitionUpdate
   @Test
   public void testUpdateIntoPartitionWithDroppedColumn() throws Exception {
     exec(pubConn, "CREATE TABLE " + TABLE + " (a int PRIMARY KEY, b int, c int)");
-    // A YB table's replica identity defaults to CHANGE, which pgoutput refuses
-    // to decode, so the subscription would never apply anything.
-    exec(pubConn, "ALTER TABLE " + TABLE + " REPLICA IDENTITY DEFAULT");
+    exec(pubConn, "ALTER TABLE " + TABLE + " REPLICA IDENTITY " + replicaIdentity);
     exec(pubConn, "INSERT INTO " + TABLE + " VALUES (1, 1, 1)");
 
     exec(subConn, "CREATE TABLE " + TABLE
@@ -125,7 +127,7 @@ public class TestPgSubscriptionPartitionUpdate
   @Test
   public void testUpdateOfMissingRowInPartitionIsReported() throws Exception {
     exec(pubConn, "CREATE TABLE " + TABLE + " (a int PRIMARY KEY, b int)");
-    exec(pubConn, "ALTER TABLE " + TABLE + " REPLICA IDENTITY DEFAULT");
+    exec(pubConn, "ALTER TABLE " + TABLE + " REPLICA IDENTITY " + replicaIdentity);
     exec(subConn, "CREATE TABLE " + TABLE
                   + " (a int NOT NULL, b int, PRIMARY KEY (a)) PARTITION BY LIST (a)");
     exec(subConn, "CREATE TABLE " + LEAF + " PARTITION OF " + TABLE + " DEFAULT");
