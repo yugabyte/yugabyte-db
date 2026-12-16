@@ -3,6 +3,8 @@ title: pg_duckdb extension
 headerTitle: pg_duckdb extension
 linkTitle: pg_duckdb
 description: Using the pg_duckdb extension in YugabyteDB
+tags:
+  feature: tech-preview
 menu:
   stable:
     identifier: extension-pgduckdb
@@ -10,6 +12,10 @@ menu:
     weight: 20
 type: docs
 ---
+
+{{< warning title="Extension support" >}}
+Support for the pg_duckdb extension is in {{<tags/feature/tp>}}. It is not recommended for production use.
+{{< /warning >}}
 
 The [pg_duckdb](https://github.com/duckdb/pg_duckdb) extension embeds the [DuckDB](https://duckdb.org/) analytics engine in PostgreSQL. In YugabyteDB, pg_duckdb runs in a fixed [`lake_io`](#limitations) mode that supports only data-lake I/O: reading and writing *lake files* (Parquet, CSV, and JSON files on object stores or the local file system). You use it to:
 
@@ -50,6 +56,10 @@ You can use pg_duckdb to do the following:
 ### Import lake files
 
 Use `read_parquet()`, `read_csv()`, or `read_json()` inside a `CREATE TABLE AS` to load a lake file into a YugabyteDB table. To reference columns from the lake file, use the `r['column']` syntax, where `r` is the alias for the function call.
+
+{{< note title="xCluster automatic mode" >}}
+If the database is replicated using xCluster in automatic mode, cast every column explicitly and don't use `SELECT *`. Otherwise, the table on the target gets columns of type `duckdb.row` or `duckdb.unresolved_type`. See [Limitations](#limitations).
+{{< /note >}}
 
 Import a Parquet file:
 
@@ -113,6 +123,10 @@ SELECT duckdb.create_simple_secret(
 );
 ```
 
+{{< warning title="Credentials are visible in pg_stat_statements" >}}
+`duckdb.create_simple_secret()` statements, including their arguments, are recorded in [pg_stat_statements](../../../launch-and-manage/monitor-and-alert/query-tuning/pg-stat-statements/). Restrict access to `pg_stat_statements`, or use short-lived keys.
+{{< /warning >}}
+
 After you configure credentials, use the object store path anywhere a file path is accepted:
 
 ```sql
@@ -136,5 +150,14 @@ pg_duckdb is limited to `lake_io` mode, which supports only the data-lake I/O de
 - Data-lake table formats other than Parquet, CSV, and JSON reads (for example, `delta_scan()` and `iceberg_scan()`).
 - [MotherDuck](https://motherduck.com/).
 - Azure Blob Storage (`az://`). The DuckDB `azure` extension is not part of the bundled set (only `httpfs`, `json`, and `icu` are bundled), and `lake_io` mode does not allow loading additional extensions. Azure paths and `duckdb.create_azure_secret()` therefore do not work; use Amazon S3 (`s3://`) or Google Cloud Storage (`gs://`) instead.
+
+The following are also not supported:
+
+- Views that reference a lake-read function (`read_parquet()`, `read_csv()`, or `read_json()`). Query the lake file directly, or import it into a table using `CREATE TABLE AS` and create the view on that table.
+- Materialized views that reference a lake-read function. Use `CREATE TABLE AS` instead, and drop and re-create the table to refresh the data.
+
+In addition, note the following:
+
 - With xCluster replication in automatic mode, the target replays `CREATE TABLE AS` without reading the lake file. If the query uses `SELECT *` or reads a column without a cast (for example, `r['variety']`), the table on the target gets columns of type `duckdb.row` or `duckdb.unresolved_type` instead of the types on the source. In a database replicated with xCluster automatic mode, cast every column explicitly (for example, `r['variety']::text AS variety`) and don't use `SELECT *`.
 - DuckDB writes its spill files under `<data directory>/pg_duckdb/temp`. `duckdb.temporary_directory` can't be changed.
+- The `duckdb.max_temp_directory_size` setting is not enforced, so spill files can grow beyond the configured limit.
