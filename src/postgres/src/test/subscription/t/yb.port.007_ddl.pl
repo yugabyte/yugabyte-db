@@ -3,7 +3,7 @@
 
 # Test some logical replication DDL behavior
 #
-# YugabyteDB copy.  PostgreSQL resolves a subscription's publications lazily, in
+# YB: PostgreSQL resolves a subscription's publications lazily, in
 # get_rel_sync_entry, so a missing one is only noticed when a change for some
 # relation is actually about to be sent.  YugabyteDB resolves them eagerly when
 # the virtual WAL is initialised, so START_REPLICATION fails outright and the
@@ -176,10 +176,9 @@ $node_subscriber->wait_for_subscription_sync($node_publisher, 'tap_sub');
 test_swap('test2', 'pub_for_all_tables', 'tap_sub');
 
 # Cleanup
-#
-# YB: DROP PUBLICATION takes one name at a time (#880).
 $node_publisher->safe_psql(
 	'postgres', qq[
+	-- YB: DROP PUBLICATION takes one name at a time (#880).
 	DROP PUBLICATION pub_empty;
 	DROP PUBLICATION pub_for_tab;
 	DROP PUBLICATION pub_for_all_tables;

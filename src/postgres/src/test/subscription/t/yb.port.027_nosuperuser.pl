@@ -1,6 +1,5 @@
 
 # Copyright (c) 2021-2026, PostgreSQL Global Development Group
-# Copyright (c) YugabyteDB, Inc.
 
 # Test that logical replication respects permissions
 use strict;
@@ -316,6 +315,7 @@ grant_superuser("regress_alice");
 $node_subscriber->safe_psql(
 	'postgres', qq(
 SET SESSION AUTHORIZATION regress_alice;
+-- YB: copy_data = false, see above.
 CREATE SUBSCRIPTION regression_sub CONNECTION '$publisher_connstr' PUBLICATION alice WITH (copy_data = false);
 ));
 

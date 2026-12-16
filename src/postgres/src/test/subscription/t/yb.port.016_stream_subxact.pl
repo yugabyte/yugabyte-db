@@ -1,6 +1,5 @@
 
 # Copyright (c) 2021-2026, PostgreSQL Global Development Group
-# Copyright (c) YugabyteDB, Inc.
 
 # Test streaming of transaction containing subtransactions
 use strict;

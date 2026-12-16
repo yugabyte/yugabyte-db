@@ -28,14 +28,12 @@ sub test_skip_lsn
 
 	# Get the finish LSN of the error transaction, mapping the expected
 	# ERROR with its CONTEXT when retrieving this information.
-	#
-	# YB: the DETAIL line is optional.  PostgreSQL builds it in nbtree from the
-	# index tuple ("Key (i)=(1) already exists."); YB detects the conflict in
-	# DocDB, which reports a bare duplicate-key status carrying only the
-	# relation OID, so there are no key values to format.  Make this
-	# unconditional again if YSQL learns to report them.
 	my $contents = slurp_file($node_subscriber->logfile, $offset);
 	$contents =~
+	  # YB: the subscriber reports a plain unique violation, not upstream's
+	  # conflict message, and its DETAIL is optional: DocDB detects the
+	  # duplicate and reports only the relation OID, so there are no key
+	  # values to format.
 	  qr/duplicate key value violates unique constraint "tbl_pkey".*\n(?:.*DETAIL:.*\n)?.*CONTEXT:.* for replication target relation "public.tbl" in transaction \d+, finished at ([[:xdigit:]]+\/[[:xdigit:]]+)/m
 	  or die "could not get error-LSN";
 	my $lsn = $1;
@@ -107,6 +105,7 @@ $node_subscriber->safe_psql(
 	'postgres',
 	qq[
 CREATE TABLE tbl (i INT PRIMARY KEY, t BYTEA);
+-- YB: the row goes in after CREATE SUBSCRIPTION, see below.
 ]);
 
 # Create a pub/sub to set up logical replication. This tests that the
@@ -115,14 +114,14 @@ CREATE TABLE tbl (i INT PRIMARY KEY, t BYTEA);
 my $publisher_connstr = $node_publisher->connstr . ' dbname=postgres';
 $node_publisher->safe_psql('postgres',
 	"CREATE PUBLICATION pub FOR TABLE tbl");
-#
-# YB: CREATE SUBSCRIPTION refuses a table that holds rows, so the row is
-# inserted after it and before the workers start.  The tablesync worker then
-# fails on the same rule instead of on the unique constraint.  The subscriber
-# refuses two_phase, so it is left out.
 $node_subscriber->safe_psql('postgres',
+	# YB: CREATE SUBSCRIPTION refuses a table that holds rows, so the row is
+	# inserted after it and before the workers start.  The tablesync worker
+	# then fails on the same rule instead of on the unique constraint.  The
+	# subscriber refuses two_phase, so it is left out.
 	"CREATE SUBSCRIPTION sub CONNECTION '$publisher_connstr' PUBLICATION pub WITH (disable_on_error = true, streaming = on, enabled = false)"
 );
+# YB: the row that makes the copy fail; see above.
 $node_subscriber->safe_psql('postgres', "INSERT INTO tbl VALUES (1, NULL)");
 $node_subscriber->safe_psql('postgres', "ALTER SUBSCRIPTION sub ENABLE");
 
@@ -158,8 +157,9 @@ COMMIT;
 test_skip_lsn($node_publisher, $node_subscriber,
 	"(2, NULL)", "2", "test skipping transaction");
 
-# Test for PREPARE and COMMIT PREPARED. Insert the same data to tbl and
-# PREPARE the transaction, raising an error. Then skip the transaction.
+# Test for PREPARE and COMMIT PREPARED. Update the data and PREPARE the
+# transaction, raising an error on the subscriber due to violation of the
+# unique constraint on tbl. Then skip the transaction.
 #
 # YB: skipped, since the subscriber refuses two_phase.  The next block expects
 # 4 rows, so replicate this block's row as a plain insert instead.
@@ -169,16 +169,16 @@ SKIP:
 	$node_publisher->wait_for_catchup('sub');
 	skip 'the YugabyteDB subscriber refuses two_phase', 1;
 
-	$node_publisher->safe_psql(
-		'postgres',
-		qq[
+$node_publisher->safe_psql(
+	'postgres',
+	qq[
 BEGIN;
 UPDATE tbl SET i = 2;
 PREPARE TRANSACTION 'gtx';
 COMMIT PREPARED 'gtx';
 ]);
-	test_skip_lsn($node_publisher, $node_subscriber,
-		"(3, NULL)", "3", "test skipping prepare and commit prepared ");
+test_skip_lsn($node_publisher, $node_subscriber,
+	"(3, NULL)", "3", "test skipping prepare and commit prepared ");
 }
 
 # Test for STREAM COMMIT. Insert enough rows to tbl to exceed the 64kB
