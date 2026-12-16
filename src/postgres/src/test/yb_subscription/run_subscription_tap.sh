@@ -2,16 +2,13 @@
 # Run the PostgreSQL subscription TAP tests against an external subscriber
 # (yugabyted) and an external publisher (Postgres, or another yugabyted).
 #
-# Tests come from two places.  Most run unmodified out of the upstream
-# src/test/subscription/t; only the ones that needed real adaptation have a
-# copy in this directory's t/, and that copy wins.  Diffing the two directories
-# therefore shows exactly what YugabyteDB required:
+# The tests are in src/test/subscription/t.  Most run unmodified; a test that
+# needed adaptation has a port, yb.port.NAME.pl, which runs in place of NAME.pl,
+# so diffing the two shows what YugabyteDB required.  yb.orig.*.pl are
+# YugabyteDB's own.
 #
-#   diff -u ../subscription/t/001_rep_changes.pl t/001_rep_changes.pl
-#
-# Nothing upstream is edited, not even a use line: SubscriptionCommon is loaded
-# through PERL5OPT instead, and it patches Cluster->new() before the test body
-# runs.
+# Nothing upstream is edited, not even a use line: YbSubscriptionCommon is
+# loaded with -M, and it patches Cluster->new() before the test body runs.
 
 set -e
 YB_SRC="${YB_SRC_ROOT:-$(cd "$(dirname "$0")/../../../../.." && pwd)}"
@@ -57,7 +54,7 @@ export enable_injection_points="${enable_injection_points:-no}"
 # This goes through prove --exec rather than PERL5OPT: PERL5OPT would also apply
 # to prove itself, which then runs the harness's load-time database reset in the
 # runner process and dies before any test starts.
-PERL_EXEC="perl -I$PERL_LIB -I$YB_TEST_DIR -MSubscriptionCommon"
+PERL_EXEC="perl -I$PERL_LIB -I$YB_TEST_DIR -MYbSubscriptionCommon"
 
 # Say which two servers this is about to use, and refuse the one combination that
 # is always a mistake.  Both connection strings have defaults, so forgetting to
@@ -106,7 +103,7 @@ if [ "${WORKERS:-0}" -lt 6 ]; then
   echo "    --tserver_flags 'ysql_pg_conf_csv={yb_enable_pg_subscription=on,max_logical_replication_workers=6}'"
 fi
 
-# ExternalNode finds a server's log through pg_current_logfile(), which is empty
+# YbExternalNode finds a server's log through pg_current_logfile(), which is empty
 # unless logging_collector is on.  Tests that wait for a publisher log line
 # (001_rep_changes, 031_column_list) then time out instead of failing.
 PUB_LOG=$("$PG_PSQL" "$PG_CONN" -t -A -c \
@@ -120,14 +117,14 @@ if [ -z "$PUB_LOG" ] || [ ! -r "$PUB_LOG" ]; then
   echo "  Run the publisher on this host with logging_collector = on (a restart)."
 fi
 
-# Resolve each requested test to its YugabyteDB copy when there is one, and to
-# the untouched upstream file otherwise.  With no arguments, run everything.
+# Resolve each requested test to its port when there is one, and to the
+# untouched upstream file otherwise.  With no arguments, run everything.
 resolve()
 {
 	local name
 	name=$(basename "$1")
-	if [ -f "$YB_TEST_DIR/t/$name" ]; then
-		echo "$YB_TEST_DIR/t/$name"
+	if [ -f "$PG_TEST_DIR/t/yb.port.$name" ]; then
+		echo "$PG_TEST_DIR/t/yb.port.$name"
 	else
 		echo "$PG_TEST_DIR/t/$name"
 	fi
@@ -135,12 +132,13 @@ resolve()
 
 tests=()
 if [ $# -eq 0 ]; then
-	for f in "$PG_TEST_DIR"/t/*.pl "$YB_TEST_DIR"/t/*.pl; do
-		tests+=("$(basename "$f")")
+	for f in "$PG_TEST_DIR"/t/*.pl; do
+		case "$(basename "$f")" in
+			yb.port.*) ;;
+			yb.orig.*) tests+=("$f") ;;
+			*) tests+=("$(resolve "$f")") ;;
+		esac
 	done
-	# YB-only tests have no upstream file, so the two globs overlap; dedupe.
-	mapfile -t tests < <(printf '%s\n' "${tests[@]}" | sort -u)
-	for i in "${!tests[@]}"; do tests[$i]=$(resolve "${tests[$i]}"); done
 else
 	for t in "$@"; do tests+=("$(resolve "$t")"); done
 fi
