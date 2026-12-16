@@ -14,6 +14,7 @@ import static org.junit.Assert.assertThat;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doReturn;
@@ -718,7 +719,16 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
         .run();
     ArgumentCaptor<String> overrideFile = ArgumentCaptor.forClass(String.class);
     verify(kubernetesManager, times(1))
-        .helmInstall(any(), any(), any(), any(), any(), any(), overrideFile.capture());
+        .helmInstall(
+            any(),
+            any(),
+            any(),
+            any(),
+            any(),
+            any(),
+            overrideFile.capture(),
+            isNull(),
+            anyBoolean());
     // The secret env entries carry Java type tags that a plain Yaml can't construct.
     return new Yaml()
         .loadAs(
