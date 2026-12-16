@@ -181,6 +181,29 @@ class IndexContext : public docdb::DocVectorIndexContext {
     tablet_.WaitWalDurable(op_id);
   }
 
+  // A deletion at or below the safe time is applied already. A transaction that is not applied yet
+  // started above the min running hybrid time, so it commits, and so inserts and deletes vectors,
+  // above it too. Below the history cutoff no read can see a deleted vector.
+  // TODO(vector_index): on an xCluster target the cutoff and the deletions are at local hybrid
+  // times, while the rows keep the hybrid times of the source, which reads compare against.
+  Result<HybridTime> DeletionsCutoff() const override {
+    auto result =
+        tablet_.RetentionPolicy()->GetRetentionDirective().history_cutoff.primary_cutoff_ht;
+    if (!result) {
+      return HybridTime::kMin;
+    }
+    auto safe_time = tablet_.SafeTimeBelowRunningTransactions();
+    if (!safe_time.ok()) {
+      // Until the transactions are loaded.
+      if (safe_time.status().IsTryAgain()) {
+        return HybridTime::kMin;
+      }
+      return safe_time.status();
+    }
+    result.MakeAtMost(*safe_time);
+    return result;
+  }
+
   Result<RequestScope> CreateRequestScope() const {
     return tablet_.CreateRequestScope();
   }

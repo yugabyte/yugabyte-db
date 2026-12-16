@@ -11,6 +11,7 @@ import com.yugabyte.yw.commissioner.ITask.CanRollback;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.rollback.ResizeNodeRollbackComputer;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
@@ -27,6 +28,7 @@ import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
+import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 
 /**
@@ -56,6 +58,7 @@ import org.apache.commons.lang3.StringUtils;
  * com.yugabyte.yw.commissioner.tasks.UniverseTaskBase#unlockUniverseForUpdate(java.util.UUID,
  * String)}.
  */
+@Slf4j
 @Abortable
 @Retryable
 @CanRollback(enabled = false)
@@ -107,9 +110,16 @@ public class RollbackResizeNode extends ResizeNode {
   /**
    * Re-runs eligibility and the shared disk-modify cooldown gate after lock/freeze. A retry can
    * still land inside the cloud window, and this is the last chance to fail before the rolling
-   * instance-change subtasks fire. Skips {@code super.createPrecheckTasks} because that calls
-   * {@code addBasicPrecheckTasks()} which assumes a healthy universe and would block rollback
-   * exactly when it is needed (leaderless tablets after a partial resize, etc.).
+   * instance-change subtasks fire. Skips {@code super.createPrecheckTasks}: the forward resize's
+   * node safety and comprehensive prechecks expect a healthy universe, and its OCI volume check is
+   * for the forward type change.
+   *
+   * <p>Runs the cluster consistency check on every attempt, like the edit and add node rollbacks,
+   * so an unknown master or tserver refuses the rollback. It is skipped where the forward resize
+   * skips it ({@link #isSkipPrechecks}): with {@code skipNodeChecks}, or when only disk IOPS or
+   * throughput change, which restarts nothing. The check is not strict, so a server the failed
+   * resize left stopped doesn't fail it, but it does fail with no master leader, and that refuses
+   * the rollback too.
    */
   @Override
   protected void createPrecheckTasks(Universe universe) {
@@ -117,6 +127,11 @@ public class RollbackResizeNode extends ResizeNode {
     cloudByNode = rollbackComputer.describeCloudNodes(universe, taskParams().clusters);
     rollbackComputer.checkCooldownGate(
         taskParams(), universe, taskParams().getFailedTaskCreateTime(), cloudByNode);
+    if (isSkipPrechecks()
+        || !confGetter.getConfForScope(universe, UniverseConfKeys.verifyClusterStateBeforeTask)) {
+      return;
+    }
+    verifyClustersConsistency();
   }
 
   @Override

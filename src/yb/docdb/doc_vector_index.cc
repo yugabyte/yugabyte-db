@@ -573,6 +573,17 @@ class DocVectorIndexImpl : public DocVectorIndex {
         context_->WaitWalDurable(down_cast<const ConsensusFrontier&>(frontier).op_id());
       },
       .vector_merge_filter_factory = std::move(merge_filter_factory),
+      // Only indexes without the reverse mapping get deletions, see
+      // VectorIndexesUpdater::DeleteVectors. A backfill inserts the vectors of the rows it read
+      // later than their deletions, so they stay until it is done.
+      .deletions_cutoff = HasReverseMapping()
+          ? typename LSM::Options::DeletionsCutoffProvider()
+          : [this]() -> Result<HybridTime> {
+              if (!VERIFY_RESULT(BackfillDone())) {
+                return HybridTime::kMin;
+              }
+              return context_->DeletionsCutoff();
+            },
       .compaction_frontier = [](HybridTime history_cutoff) -> storage::UserFrontierPtr {
         return std::make_unique<ConsensusFrontier>(
             OpId(), HybridTime::kInvalid,
@@ -618,13 +629,17 @@ class DocVectorIndexImpl : public DocVectorIndex {
       .chunk_size = insert_options.chunk_size,
       .reservation_mode = insert_options.reservation_mode,
       .chunk_holds = insert_options.chunk_holds,
-      .min_vector_hybrid_time = batch_impl.min_write_time(),
+      .deletions = insert_options.deletions,
+      .min_vector_hybrid_time = insert_options.source_write_times
+          ? HybridTime::kInvalid : batch_impl.min_write_time(),
     };
     auto num_inserted = entries.size();
     if (FLAGS_TEST_vector_index_duplicate_inserted_vectors && !entries.empty()) {
       RETURN_NOT_OK(lsm_.Insert(entries, context));
       // The mutable chunk could keep only one copy.
       RETURN_NOT_OK(lsm_.Flush(/* wait= */ false));
+      // A vector is deleted once.
+      context.deletions = {};
     }
     RETURN_NOT_OK(lsm_.Insert(std::move(entries), context));
     return num_inserted;

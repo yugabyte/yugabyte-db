@@ -33,6 +33,7 @@
 #include "yb/rocksdb/write_batch.h"
 
 #include "yb/vector_index/vector_index_fwd.h"
+#include "yb/vector_index/vector_lsm_deletions.h"
 
 namespace yb {
 namespace docdb {
@@ -299,6 +300,14 @@ class VectorIndexesUpdater {
   // at the same time, and the vector index feed is gated by it.
   Status Feed(
       rocksdb::DirectWriteHandler& handler, Slice key, Slice value, DocHybridTime write_time);
+
+  // Adds the deletions of ids, vector ids one after another, to the indexes without the reverse
+  // mapping: compaction has nothing else to drop their deleted vectors by. write_ht is the time of
+  // the reverse mapping tombstones, and gates the indexes as it does the rows, see
+  // IntentApplyShouldUpdateVectorIndex. On an xCluster target it is a source time. deletion_ht is
+  // the local time of the deletions, see VectorLSMOptions::deletions_cutoff.
+  Status DeleteVectors(Slice ids, HybridTime write_ht, HybridTime deletion_ht);
+
   Status Complete();
 
   // Whether an index this update applies to takes the row with the specified key, written at
@@ -344,8 +353,13 @@ class VectorIndexesUpdater {
   // Write time of the record being fed, see Feed.
   DocHybridTime write_time_;
 
-  // A batch is created when the index gets a row, possibly with a NULL vector, see Complete.
-  std::vector<DocVectorIndexInsertBatchPtr> batches_;
+  struct IndexBatch {
+    // Created when the index gets a row, possibly with a NULL vector, or a deletion, see Complete.
+    DocVectorIndexInsertBatchPtr insert_batch;
+    vector_index::VectorLSMDeletionList deletions;
+  };
+
+  std::vector<IndexBatch> batches_;
   // The table the cached values below belong to, they are all replaced when it changes.
   KeyBuffer table_key_prefix_;
   std::optional<bool> table_writes_vector_reverse_mapping_;
