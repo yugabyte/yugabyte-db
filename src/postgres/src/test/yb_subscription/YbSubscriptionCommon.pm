@@ -1,12 +1,10 @@
-# Copyright (c) 2021-2022, PostgreSQL Global Development Group
-# Copyright (c) 2025, Yugabyte, Inc.
+# Copyright (c) YugabyteDB, Inc.
 #
 # When YB_SUBSCRIBER_CONNSTR is set, subscription TAP tests use an existing
-# YugabyteDB (or other Postgres-compatible) cluster as the subscriber
-# instead of starting one with initdb/pg_ctl.
-# When PG_PUBLISHER_CONNSTR is set, the publisher is an existing Postgres
-# (e.g. started by setup_pg_publisher.sh or a C++ test) instead of initdb/pg_ctl.
-# This module patches Cluster->new() to return YbExternalNode for those names.
+# YugabyteDB cluster as the subscriber instead of starting one with
+# initdb/pg_ctl.  When PG_PUBLISHER_CONNSTR is set, the publisher is an existing
+# cluster too: YugabyteDB, or PostgreSQL started by hand.  This module patches
+# Cluster->new() to return YbExternalNode for those names.
 
 package YbSubscriptionCommon;
 
@@ -239,12 +237,16 @@ sub _drop_slots
 		sleep 1;
 	}
 
-	# Say so rather than leaving the next test to fail on it mysteriously.
+	# Stop here rather than leave this test, and every later one that wants the
+	# same slot name, to fail for no visible reason.
 	my $left = _run_sql($role, $admin,
 		"SELECT string_agg(slot_name, ', ') FROM pg_replication_slots WHERE database = '$db'");
 	$left =~ s/\s+$//;
-	print STDERR "warning: slots still on $role/$db after reset: $left\n"
-	  if $left ne '';
+	if ($left ne '')
+	{
+		require Test::More;
+		Test::More->builder->BAIL_OUT("slots still on $role/$db after reset: $left");
+	}
 	return;
 }
 

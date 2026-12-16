@@ -1,5 +1,4 @@
-# Copyright (c) 2021-2022, PostgreSQL Global Development Group
-# Copyright (c) 2025, Yugabyte, Inc.
+# Copyright (c) YugabyteDB, Inc.
 #
 # YbExternalNode - node interface for an existing DB (e.g. YugabyteDB subscriber)
 # Used when subscription TAP tests run with YB_SUBSCRIBER_CONNSTR instead of
@@ -301,9 +300,6 @@ sub reload
 	return;
 }
 
-# Resolved once and cached: wait_for_log tracks byte offsets, which only hold
-# if every call reads the same file.  A server that rotates its log mid-test
-# will therefore go unnoticed.
 # Where the server says it logs, or '' if it will not say.  Quiet, so arming the
 # mirror at construction does not warn about nodes whose log the test never reads.
 sub _resolve_server_logfile
