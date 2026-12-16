@@ -52,6 +52,16 @@ class TestAwsCreateMasterVolume(TestCase):
 
         self.cloud.delete_instance.assert_called_once_with("us-east-1", "i-123", False)
 
+    def test_boot_wait_failure_is_not_replaced_by_cleanup_error(self):
+        self.cloud.get_host_info.return_value = dict(self.HOST_INFO)
+        self.method.wait_for_master_instance_boot.side_effect = YBOpsRecoverableError("no key")
+        self.cloud.delete_instance.side_effect = RuntimeError("throttled")
+
+        with self.assertRaisesRegex(YBOpsRecoverableError, "no key"):
+            self.method.create_master_volume(self.args)
+
+        self.cloud.delete_instance.assert_called_once_with("us-east-1", "i-123", False)
+
     def test_missing_instance_raises_a_clear_error(self):
         self.cloud.get_host_info.return_value = None
 

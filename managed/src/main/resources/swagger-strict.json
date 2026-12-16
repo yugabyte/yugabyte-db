@@ -22866,7 +22866,7 @@
               "WaitForDuration",
               "RunExternalScript",
               "RemoveAuthorizedKey",
-            "UpdateMetadataSshKeys",
+              "UpdateMetadataSshKeys",
               "UpdateUniverseAccessKey",
               "ManageLoadBalancerGroup",
               "BootstrapProducer",

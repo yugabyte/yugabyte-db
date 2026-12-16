@@ -165,10 +165,16 @@ class AwsCreateRootVolumesMethod(CreateRootVolumesMethod):
                     args.search_pattern))
         try:
             self.wait_for_master_instance_boot(args, host_info)
-        finally:
-            # On failure the volume is left detached and tagged; the next successful
-            # DeleteRootVolumes removes it.
-            self.delete_instance(args, host_info["id"])
+        except Exception:
+            # The volume is left detached and tagged; the next successful DeleteRootVolumes
+            # removes it. A cleanup error must not hide why the boot check failed.
+            try:
+                self.delete_instance(args, host_info["id"])
+            except Exception as cleanup_error:
+                logging.warning("Could not clean up AWS instance {}. Failed with error {}."
+                                .format(host_info["id"], cleanup_error))
+            raise
+        self.delete_instance(args, host_info["id"])
         return host_info["root_volume"]
 
     def delete_instance(self, args, instance_id):
