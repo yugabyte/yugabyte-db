@@ -275,7 +275,8 @@ class DocVectorIndex {
   storage::UserFrontierRange GetInMemoryFrontiers();
   storage::UserFrontierPtr GetInMemoryFrontier(storage::UpdateUserValueType type);
 
-  virtual storage::FlushAbility GetFlushAbility() = 0;
+  virtual storage::FlushAbility GetFlushAbility(
+      storage::IncludeMemTableWithoutEntries include_without_entries) = 0;
 
   // Returns terminal failure without waiting for in-flight saves.
   virtual Status GetFlushStatus() const = 0;

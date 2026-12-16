@@ -59,6 +59,8 @@ class TransactionRpcBase : public rpc::Rpc, public internal::TabletRpc {
   virtual ~TransactionRpcBase() {}
 
   void SendRpc() override {
+    // Retries run on threads without a wait state, so re-adopt the issuer's, as AsyncRpc does.
+    ADOPT_WAIT_STATE(wait_state_);
     invoker_.Execute(tablet_id());
   }
 
@@ -95,6 +97,7 @@ class TransactionRpcBase : public rpc::Rpc, public internal::TabletRpc {
                            rpc::ResponseCallback callback) = 0;
 
   internal::TabletInvoker invoker_;
+  const ash::WaitStateInfoPtr wait_state_ = ash::WaitStateInfo::CurrentWaitState();
 };
 
 // UpdateTransactionRpc is used to call UpdateTransaction remote method of appropriate tablet.

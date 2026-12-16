@@ -6987,9 +6987,12 @@ components:
       properties:
         label:
           description: Name of the certificate, unique within the customer. A generated
-            CA also uses it as its subject CN.
+            CA also uses it as its subject CN. Letters, digits, '.', '_' and '-',
+            starting with a letter or digit.
           type: string
+          maxLength: 200
           minLength: 1
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]*$
         cert_type:
           $ref: '#/components/schemas/CertificateType'
         cert_content:
@@ -15426,6 +15429,21 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ResizeUpdateOption'
+        has_resize_changes:
+          description: Whether the requested payload has resize changes. Kubernetes
+            resource spec updates are not counted here.
+          type: boolean
+          default: false
+        resize_restrictions:
+          description: 'Reasons why an in-place resize (SMART_RESIZE or SMART_RESIZE_NON_RESTART)
+            is not available for the proposed node settings.
+
+            Empty if no restriction was found.
+
+            '
+          type: array
+          items:
+            type: string
     VMImageClusterSpec:
       title: VMImageClusterSpec
       description: Information about the VM image for particular provider in particular

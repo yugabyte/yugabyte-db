@@ -24,7 +24,7 @@ Remote queries run as a dedicated non-superuser role (`yb_global_views_user`) th
 
 ## Enable cluster-wide database views
 
-Cluster-wide database views are behind the [`yb_enable_global_views`](../../../reference/configuration/yb-tserver/#yb-enable-global-views) configuration parameter, which defaults to `false`. The `gv$` views always exist in `pg_catalog`; querying one while the parameter is off fails:
+Cluster-wide database views are behind the [yb_enable_global_views](../../../reference/configuration/yb-tserver/#yb-enable-global-views) configuration parameter, which defaults to `false`. The `gv$` views always exist in `pg_catalog`; querying one while the parameter is off fails:
 
 ```output
 ERROR:  federatedYB queries are not supported

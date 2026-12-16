@@ -216,6 +216,9 @@ DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_pushdown_is_not_null, kLocalVolatile, false
 DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_enable_hash_batch_in, kLocalVolatile, false, true,
     "Enable batching of hash in queries.");
 
+DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_push_hash_column_lists_to_docdb, kLocalVolatile, false, true,
+    "Push hash column lists to DocDB.");
+
 DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_bypass_cond_recheck, kLocalVolatile, false, true,
     "DEPRECATED: no-op.");
 
@@ -901,9 +904,13 @@ Result<string> WritePostgresConfig(const PgProcessConf& conf, const string& ysql
     metricsLibs.push_back("pg_documentdb_gw_host");
   }
 
-  if (FLAGS_ysql_yb_enable_mage) {
-    metricsLibs.push_back("mage");
-  }
+  // TODO(#35023): mage is not currently built in the YB PG19 tree
+  // (not in build_postgres.py external_extension_subdirs). Preloading it
+  // makes every backend fail to start when ysql_yb_enable_mage is set,
+  // which TestYbBackup does clusterwide. Re-add with the mage port.
+  // if (FLAGS_ysql_yb_enable_mage) {
+  //   metricsLibs.push_back("mage");
+  // }
 
   if (FLAGS_ysql_yb_enable_pg_duckdb) {
     metricsLibs.push_back("pg_duckdb");
@@ -1234,6 +1241,9 @@ Status PgWrapper::Start() {
   proc_->SetEnv("FLAGS_tmp_dir", FLAGS_tmp_dir);
 
   // See YBSetParentDeathSignal in pg_yb_common.c for how this is used.
+  // macOS has no PR_SET_PDEATHSIG: the postmaster manually detects tserver exit
+  // and sends itself a hard-coded SIGINT. Update that path (postmaster.c) too
+  // if changing this signal.
   proc_->SetEnv("YB_PG_PDEATHSIG", Format("$0", SIGINT));
   proc_->InheritNonstandardFd(address_negotiator_fd_);
   SetCommonEnv(&*proc_, /* yb_enabled */ true);

@@ -760,17 +760,14 @@ void NamespaceVerificationTask::CreateAndStartTask(
 }
 
 Status NamespaceVerificationTask::FirstStep() {
-  // Schedule verify transaction with some delay.
-  this->ScheduleNextStepWithDelay([this] {
-    return VerifyTransaction();
-  }, "VerifyTransaction", MonoDelta::FromMilliseconds(FLAGS_ysql_transaction_bg_task_wait_ms));
+  TransactionPending();
   return Status::OK();
 }
 
 void NamespaceVerificationTask::TransactionPending() {
-  this->ScheduleNextStep([this] {
+  this->ScheduleNextStepWithDelay([this] {
     return VerifyTransaction();
-  }, "VerifyTransaction");
+  }, "VerifyTransaction", MonoDelta::FromMilliseconds(FLAGS_ysql_transaction_bg_task_wait_ms));
 }
 
 void NamespaceVerificationTask::FinishPollTransaction(bool /*aborted*/) {
@@ -855,17 +852,14 @@ void TableSchemaVerificationTask::CreateAndStartTask(
 }
 
 Status TableSchemaVerificationTask::FirstStep() {
-  // Schedule verify transaction with some delay.
-  this->ScheduleNextStepWithDelay([this] {
-    return VerifyTransaction();
-  }, "VerifyTransaction", MonoDelta::FromMilliseconds(FLAGS_ysql_transaction_bg_task_wait_ms));
+  TransactionPending();
   return Status::OK();
 }
 
 void TableSchemaVerificationTask::TransactionPending() {
-  this->ScheduleNextStep([this] {
+  this->ScheduleNextStepWithDelay([this] {
     return VerifyTransaction();
-  }, "VerifyTransaction");
+  }, "VerifyTransaction", MonoDelta::FromMilliseconds(FLAGS_ysql_transaction_bg_task_wait_ms));
 }
 
 Status TableSchemaVerificationTask::ValidateRunnable() {

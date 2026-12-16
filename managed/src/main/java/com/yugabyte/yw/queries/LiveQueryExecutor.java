@@ -4,11 +4,11 @@ package com.yugabyte.yw.queries;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.annotations.VisibleForTesting;
 import com.yugabyte.yw.common.ApiHelper;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.forms.LiveQueriesParams;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -25,21 +25,30 @@ public class LiveQueryExecutor implements Callable<JsonNode> {
   private final String nodeName;
   private final int port;
   private final QueryHelper.QueryApi apiType;
+  // The response holds the text of the running queries.
+  private final boolean logResponse;
 
   LiveQueryExecutor(
-      String nodeName, String hostName, int port, QueryHelper.QueryApi api, ApiHelper apiHelper) {
+      String nodeName,
+      String hostName,
+      int port,
+      QueryHelper.QueryApi api,
+      ApiHelper apiHelper,
+      boolean logResponse) {
     this.nodeName = nodeName;
     this.hostName = hostName;
     this.port = port;
     this.apiType = api;
     this.apiHelper = apiHelper;
+    this.logResponse = logResponse;
   }
 
   @Override
   public JsonNode call() throws Exception {
     String url = String.format("http://%s:%d/rpcz", hostName, port);
     try {
-      JsonNode response = apiHelper.getRequest(url);
+      JsonNode response =
+          logResponse ? apiHelper.getRequest(url) : apiHelper.getRequestWithoutLoggingBody(url);
       if (apiType == QueryHelper.QueryApi.YSQL) {
         return processYSQLRowData(response);
       } else {
@@ -57,7 +66,6 @@ public class LiveQueryExecutor implements Callable<JsonNode> {
   // Processes YSQL connection data from /rpcz endpoint and transforms to row data
   private JsonNode processYSQLRowData(JsonNode response) {
     ObjectNode responseJson = Json.newObject();
-    ObjectMapper mapper = new ObjectMapper();
     if (response.has("connections")) {
       for (JsonNode objNode : response.get("connections")) {
         if (objNode.has("backend_type")
@@ -68,7 +76,7 @@ public class LiveQueryExecutor implements Callable<JsonNode> {
           try {
             // Rather than access the JSON through .get()'s we convert to POJO
             LiveQueriesParams.YSQLQueryParams params =
-                mapper.treeToValue(objNode, LiveQueriesParams.YSQLQueryParams.class);
+                Util.OBJECT_MAPPER.treeToValue(objNode, LiveQueriesParams.YSQLQueryParams.class);
             ObjectNode rowData = Json.newObject();
             // Random UUID intended for table row key
             rowData.put("id", UUID.randomUUID().toString());
@@ -113,12 +121,11 @@ public class LiveQueryExecutor implements Callable<JsonNode> {
   @VisibleForTesting
   JsonNode processYCQLRowData(JsonNode response) {
     ObjectNode responseJson = Json.newObject();
-    ObjectMapper mapper = new ObjectMapper();
     if (response.has("inbound_connections")) {
       for (JsonNode objNode : response.get("inbound_connections")) {
         try {
           LiveQueriesParams.YCQLQueryParams params =
-              mapper.treeToValue(objNode, LiveQueriesParams.YCQLQueryParams.class);
+              Util.OBJECT_MAPPER.treeToValue(objNode, LiveQueriesParams.YCQLQueryParams.class);
           if (params.calls_in_flight != null) {
             for (LiveQueriesParams.QueryCallsInFlight query : params.calls_in_flight) {
               if (query.cql_details == null) {
