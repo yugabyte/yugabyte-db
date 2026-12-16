@@ -278,7 +278,7 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
   private long syncErrorCount(String subName) throws Exception {
     try (Statement stmt = subConn.createStatement();
          ResultSet rs = stmt.executeQuery(
-             "SELECT sync_error_count FROM pg_stat_subscription_stats "
+             "SELECT sync_table_error_count FROM pg_stat_subscription_stats "
              + "WHERE subname = '" + subName + "'")) {
       return rs.next() ? rs.getLong(1) : 0;
     }
