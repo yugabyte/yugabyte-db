@@ -15,6 +15,8 @@ package org.yb.pgsql;
 import static org.yb.AssertionWrappers.assertEquals;
 import static org.yb.AssertionWrappers.assertTrue;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
@@ -872,6 +874,80 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
     createSubscription(false);
     waitForWorkerPid(SUB_NAME);
     waitForTableState(SUB_NAME, "t", 'r');
+  }
+
+  /**
+   * A copy in progress must not hold pg_replication_origin: with object
+   * locking, a lock taken in the copy transaction lasts until it commits, and
+   * every origin creation conflicts with it.  tab_free's sync starts only once
+   * tab_held's copy is held in a trigger, so it must create its origin while
+   * that copy runs; so must CREATE SUBSCRIPTION in another database.
+   */
+  @Test
+  public void testCopyDoesNotHoldOriginCatalog() throws Exception {
+    for (String t : new String[] {"tab_held", "tab_free"}) {
+      createPublishedTable(t, stmt ->
+          stmt.execute("CREATE TABLE " + t + " (a INT PRIMARY KEY)"));
+      try (Statement pub = pubConn.createStatement()) {
+        pub.execute("INSERT INTO " + t + " SELECT generate_series(1, 3)");
+      }
+    }
+    // The tserver runs on this host, so the trigger sees the gate file.
+    Path gate = Files.createTempDirectory("origin_lock").resolve("release");
+    try (Statement sub = subConn.createStatement()) {
+      sub.execute("CREATE FUNCTION hold() RETURNS trigger LANGUAGE plpgsql AS $$ "
+                  + "BEGIN FOR i IN 1..240 LOOP "
+                  + "EXIT WHEN (pg_stat_file('" + gate + "', true)).size IS NOT NULL; "
+                  + "PERFORM pg_sleep(0.5); END LOOP; RETURN NEW; END $$");
+      sub.execute("CREATE TRIGGER t_hold BEFORE INSERT ON tab_held "
+                  + "FOR EACH ROW EXECUTE FUNCTION hold()");
+      sub.execute("ALTER TABLE tab_held ENABLE ALWAYS TRIGGER t_hold");
+    }
+    createPublication("tab_held");
+    createSubscription(true /* copyData */);
+
+    try {
+      TestUtils.waitFor(() -> {
+        try (Statement stmt = subConn.createStatement();
+             ResultSet rs = stmt.executeQuery(
+                 "SELECT count(*) FROM pg_stat_activity WHERE backend_type = "
+                 + "'logical replication tablesync worker' "
+                 + "AND wait_event = 'PgSleep'")) {
+          return rs.next() && rs.getInt(1) == 1;
+        }
+      }, LIFECYCLE_TIMEOUT_MS, POLL_INTERVAL_MS);
+
+      try (Statement pub = pubConn.createStatement();
+           Statement sub = subConn.createStatement()) {
+        pub.execute("ALTER PUBLICATION " + PUB_NAME + " ADD TABLE tab_free");
+        sub.execute("ALTER SUBSCRIPTION " + SUB_NAME + " REFRESH PUBLICATION");
+      }
+      // Well inside the 120s the held copy waits for its gate.
+      TestUtils.waitFor(() -> "r".equals(tableState("tab_free")),
+                        BuildTypeUtil.adjustTimeout(60000), POLL_INTERVAL_MS);
+      assertEquals("tab_held's copy must still be held", "d",
+                   tableState("tab_held"));
+
+      try (Statement stmt = connection.createStatement()) {
+        stmt.execute("CREATE DATABASE other_db");
+      }
+      try (Connection other =
+               getConnectionBuilder().withDatabase("other_db").connect();
+           Statement stmt = other.createStatement()) {
+        stmt.execute("SET statement_timeout = '30s'");
+        stmt.execute("CREATE SUBSCRIPTION other_sub CONNECTION 'host="
+                     + getPgHost(0) + " port=" + getPgPort(0) + " dbname="
+                     + PUB_DB + "' PUBLICATION " + PUB_NAME
+                     + " WITH (connect = false, slot_name = NONE)");
+        stmt.execute("DROP SUBSCRIPTION other_sub");
+      }
+    } finally {
+      Files.write(gate, new byte[] {1});
+    }
+
+    waitForAllTablesReady(SUB_NAME);
+    assertEquals(3, rowCount("tab_held"));
+    assertEquals(3, rowCount("tab_free"));
   }
 
   /**
