@@ -16,7 +16,7 @@ import org.junit.runner.RunWith;
 import org.yb.YBParameterizedTestRunner;
 
 /**
- * Every subscriber TAP test (see BasePgSubscriptionTapTest), with the publisher's tables under
+ * Every subscriber TAP test but the apply batching ones (see BasePgSubscriptionTapTest), with the publisher's tables under
  * REPLICA IDENTITY FULL.  Every column is sent as the old row of an UPDATE or DELETE.
  */
 @RunWith(value = YBParameterizedTestRunner.class)

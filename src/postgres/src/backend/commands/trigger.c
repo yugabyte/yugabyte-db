@@ -7021,3 +7021,13 @@ YbGetTriggerDepth()
 {
 	return MyTriggerDepth;
 }
+
+/*
+ * YB: whether trigger events are queued for the transaction's commit, outside
+ * any query: after AfterTriggerEndQuery, those are the deferred ones.
+ */
+bool
+YbAfterTriggerHasDeferredEvents(void)
+{
+	return afterTriggers.query_depth < 0 && afterTriggers.events.head != NULL;
+}

@@ -30,6 +30,7 @@ import java.util.Map;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -139,7 +140,16 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSubscriptionLifecy
 
   @Parameterized.Parameters(name = "{0}")
   public static List<Object[]> parameters() {
-    return discoverTapTests();
+    return discoverTapTests(name -> !isApplyBatchTest(name));
+  }
+
+  /**
+   * The apply batching files: every yb.orig file with "apply" in its name.  They run in the
+   * TestPgSubscriptionTapBatch classes, since with them one class runs past surefire's per-class
+   * fork timeout.
+   */
+  protected static boolean isApplyBatchTest(String name) {
+    return name.startsWith("yb.orig.") && name.contains("apply");
   }
 
   @Test
@@ -284,8 +294,11 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSubscriptionLifecy
     }
   }
 
-  /** Every TAP test the shell runner would run: upstream files, a port in place of its file. */
-  protected static List<Object[]> discoverTapTests() {
+  /**
+   * The TAP tests the shell runner would run that include accepts: upstream files, a port in
+   * place of its file.
+   */
+  protected static List<Object[]> discoverTapTests(Predicate<String> include) {
     TreeSet<String> names = new TreeSet<>();
     File dir = new File(PG_TAP_DIR, "t");
     File[] files = dir.listFiles((d, n) -> n.endsWith(".pl") && !n.startsWith("yb.port."));
@@ -293,7 +306,10 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSubscriptionLifecy
       throw new IllegalStateException("No TAP tests found in " + dir);
     }
     for (File f : files) {
-      names.add(f.getName().replaceFirst("\\.pl$", ""));
+      String name = f.getName().replaceFirst("\\.pl$", "");
+      if (include.test(name)) {
+        names.add(name);
+      }
     }
     List<Object[]> params = new ArrayList<>();
     for (String name : names) {
