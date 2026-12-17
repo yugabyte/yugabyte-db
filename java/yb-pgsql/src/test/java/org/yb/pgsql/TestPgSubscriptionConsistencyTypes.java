@@ -37,7 +37,7 @@ public class TestPgSubscriptionConsistencyTypes extends BasePgSubscriptionConsis
 
   /** The tables, which also run in a colocated database (TestPgSubscriptionConsistencyColocated). */
   static List<Table> tables() {
-    return Arrays.asList(wideTypes(), typeKeys(), numericKeys(), largeValues());
+    return Arrays.asList(wideTypes(), typeKeys(), numericKeys(), numericScale(), largeValues());
   }
 
   /** Rows from to to of ty, every column set. */
@@ -64,7 +64,7 @@ public class TestPgSubscriptionConsistencyTypes extends BasePgSubscriptionConsis
         + "tstzrange('2020-01-01 00:00:00+00'::timestamptz + i * interval '1 hour', NULL), "
         + "(CASE i % 5 WHEN 0 THEN '1e+120' WHEN 1 THEN '1e-30' "
         + "  WHEN 2 THEN '-123456789012345678901234567890.123456789' "
-        + "  ELSE (i / 7.0)::text END)::numeric, "
+        + "  ELSE ((i::float8 / 7)::numeric)::text END)::numeric, "
         + "(CASE i % 5 WHEN 0 THEN 'Infinity' WHEN 1 THEN '-0' WHEN 2 THEN 'NaN' "
         + "  ELSE (i / 3.0)::text END)::float8, "
         + "decode(md5(i::text), 'hex'), "
@@ -81,6 +81,7 @@ public class TestPgSubscriptionConsistencyTypes extends BasePgSubscriptionConsis
    */
   static Table wideTypes() {
     return new Table("ty")
+        .needs("citext", "hstore")
         .ddl("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
              "CREATE DOMAIN posint AS int CHECK (VALUE > 0)",
              "CREATE TYPE pair AS (a int, b text)",
@@ -164,6 +165,24 @@ public class TestPgSubscriptionConsistencyTypes extends BasePgSubscriptionConsis
                 "INSERT INTO numk VALUES (2.5, '-0', 'negative zero'), "
                 + "(0.000000000000000000000000000000000000001, 'NaN', 'tiny')")
         .probe("numk_pkey", "SELECT n, f FROM numk WHERE n BETWEEN -1 AND 1 AND f > 0");
+  }
+
+  /**
+   * Numerics with trailing zeros, which YugabyteDB does not store: '2.000' reads back as 2.  The
+   * same on both sides of a YugabyteDB publisher; a PostgreSQL one keeps them.  ty avoids them.
+   */
+  static Table numericScale() {
+    return new Table("nscale")
+        .ddl("CREATE TABLE nscale (k int PRIMARY KEY, n numeric, n4 numeric(10, 4))")
+        .preload("INSERT INTO nscale VALUES (1, '2.000', '1.1'), (2, '0.50', '2'), "
+                 + "(3, '100.0', '0'), (4, '1e+3', NULL)")
+        .stream("INSERT INTO nscale VALUES (5, '7.70', '3.3')",
+                "UPDATE nscale SET n = n * 1.0 WHERE k = 2",
+                "DELETE FROM nscale WHERE k = 3")
+        .knownFailure((identity, buffer, postgres) -> postgres
+            ? "YugabyteDB drops a numeric's trailing zeros on storage, so the publisher's 2.000 "
+              + "reads back as 2 on the subscriber; not the subscriber's code"
+            : null);
   }
 
   /**
