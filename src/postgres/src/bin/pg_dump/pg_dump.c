@@ -17275,6 +17275,43 @@ dumpDefaultACL(Archive *fout, const DefaultACLInfo *daclinfo)
 	destroyPQExpBuffer(q);
 }
 
+/*
+ * YB: Members of the built-in extensions whose PG15 identity is gone in
+ * PG19, each with the PG19 member that does its job.  See dumpACL().  The
+ * names are as dumpACL() gets them in a binary-upgrade dump, which quotes
+ * every identifier and lists a function's OUT parameters too.  subname is
+ * the column, or NULL for a function.
+ */
+typedef struct YbRenamedExtMember
+{
+	const char *name;
+	const char *subname;
+	const char *new_name;
+	const char *new_subname;
+} YbRenamedExtMember;
+
+static const YbRenamedExtMember yb_pg15_renamed_ext_members[] = {
+	/* pg_stat_statements 1.11 (PG17) added a fourth parameter. */
+	{"\"pg_stat_statements_reset\"(\"userid\" \"oid\", \"dbid\" \"oid\", "
+	 "\"queryid\" bigint)", NULL,
+	"\"pg_stat_statements_reset\"(oid, oid, bigint, boolean)", NULL},
+
+	/*
+	 * postgres_fdw 1.2 (PG18) replaced it with
+	 * postgres_fdw_get_connections(check_conn boolean DEFAULT false), which a
+	 * call without arguments runs.
+	 */
+	{"\"postgres_fdw_get_connections\"(OUT \"server_name\" \"text\", "
+	 "OUT \"valid\" boolean)", NULL,
+	"\"postgres_fdw_get_connections\"(boolean)", NULL},
+
+	/* pg_stat_statements 1.11 (PG17) renamed these columns. */
+	{"\"pg_stat_statements\"", "\"blk_read_time\"",
+	"\"pg_stat_statements\"", "\"shared_blk_read_time\""},
+	{"\"pg_stat_statements\"", "\"blk_write_time\"",
+	"\"pg_stat_statements\"", "\"shared_blk_write_time\""},
+};
+
 /*----------
  * Write out grant/revoke information
  *
@@ -17319,37 +17356,48 @@ dumpACL(Archive *fout, DumpId objDumpId, DumpId altDumpId,
 
 	/*
 	 * YB: PG dumps no object definition for a built-in extension, only the
-	 * permissions on its members.  So the dump never creates
-	 * pg_stat_statements_reset, yet D40407 made it carry that function's ACL,
-	 * by enabling ACL dumping during binary upgrade for tablegroups.  The ACL
-	 * names the source's signature, which the new release may not have, so the
-	 * restore fails:
-	 * ERROR:  function pg_catalog.pg_stat_statements_reset(...) does not exist
-	 * D42796 avoided that by dropping the ACL, losing the operator's
-	 * privileges.  pg_stat_statements 1.11 (PG17) added a fourth parameter, so
-	 * rewrite a PG15 source's signature to the PG19 one instead.  Match the
-	 * PG15 signature exactly, so that the ACL of any other pg_catalog function
-	 * named pg_stat_statements_reset keeps its own signature.
+	 * permissions on its members.  So the dump never creates those members,
+	 * yet D40407 made it carry their ACLs, by enabling ACL dumping during
+	 * binary upgrade for tablegroups.  An ACL names the member as the source
+	 * has it.  If the new release replaced or renamed that member, the restore
+	 * fails:
+	 * ERROR:  function pg_catalog.postgres_fdw_get_connections() does not exist
+	 * D42796 avoided that for pg_stat_statements_reset by dropping the ACL,
+	 * losing the operator's privileges.  Instead, rewrite each PG15 member
+	 * that PG19 no longer has to the PG19 member that does its job, as listed
+	 * in yb_pg15_renamed_ext_members.  Match the PG15 identity exactly, so
+	 * that the ACL of any other pg_catalog object keeps its own name.
 	 *
-	 * Other built-in extension members whose identity changes from PG15 to
-	 * PG19 are tracked in GH #40356.  A pg_catalog function outside an
-	 * extension hits the same restore error, but
-	 * yb_check_removed_renamed_catalog_acls() stops the upgrade and prints fix
-	 * commands for it, and that check skips extension members.
+	 * A pg_catalog object outside an extension hits the same restore error,
+	 * but yb_check_removed_renamed_catalog_acls() stops the upgrade and prints
+	 * fix commands for it, and that check skips extension members.
 	 *
 	 * This matches what the dump already does for every other ACL.  It does not
 	 * carry what the dump omits, such as an extension member's owner.
 	 *
 	 * GH #26566 would give built-in extensions the normal binary upgrade path,
 	 * creating an empty extension and then its objects.  The dump would then
-	 * create pg_stat_statements_reset itself, so the ACL would name a function
-	 * the dump had just written, and this rewrite could go.
+	 * create these members itself, so the ACLs would name objects the dump had
+	 * just written, and this rewrite could go.
 	 */
 	if (IsYugabyteEnabled && dopt->binary_upgrade &&
-		nspname != NULL && strcmp(nspname, "pg_catalog") == 0 &&
-		strcmp(name, "\"pg_stat_statements_reset\"(\"userid\" \"oid\", "
-			   "\"dbid\" \"oid\", \"queryid\" bigint)") == 0)
-		name = "\"pg_stat_statements_reset\"(oid, oid, bigint, boolean)";
+		nspname != NULL && strcmp(nspname, "pg_catalog") == 0)
+	{
+		for (int i = 0; i < lengthof(yb_pg15_renamed_ext_members); i++)
+		{
+			const YbRenamedExtMember *member = &yb_pg15_renamed_ext_members[i];
+
+			if (strcmp(name, member->name) == 0 &&
+				(subname == NULL ? member->subname == NULL :
+				 member->subname != NULL &&
+				 strcmp(subname, member->subname) == 0))
+			{
+				name = member->new_name;
+				subname = member->new_subname;
+				break;
+			}
+		}
+	}
 
 	/* --data-only skips ACLs *except* large object ACLs */
 	if (!dopt->dumpSchema && strcmp(type, "LARGE OBJECT") != 0)
