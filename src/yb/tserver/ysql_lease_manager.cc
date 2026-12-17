@@ -91,7 +91,8 @@ class YSQLLeaseManager::Impl {
   rpc::ScheduledTaskTracker check_lease_;
   // Held while toggling the lease from expired to live and from live to expired.
   mutable Mutex lease_toggle_lock_;
-  CoarseTimePoint lease_expiry_time_ GUARDED_BY(lease_toggle_lock_);
+  // Written only while holding both lease_toggle_lock_ and lock_.
+  CoarseTimePoint lease_expiry_time_ GUARDED_BY(lock_);
   bool lease_is_live_ GUARDED_BY(lock_){false};
   uint64_t lease_epoch_ GUARDED_BY(lock_){0};
 };
@@ -194,10 +195,16 @@ std::future<Status> YSQLLeaseManager::Impl::RelinquishLease(MonoDelta timeout) c
 }
 
 YSQLLeaseInfo YSQLLeaseManager::Impl::GetYSQLLeaseInfo() {
+  // Takes only a shared lock_, never lease_toggle_lock_, which is held across PG restarts and lock
+  // manager bootstrap.
   SharedLock lock(lock_);
   YSQLLeaseInfo lease_info;
   lease_info.is_live = lease_is_live_;
   lease_info.lease_epoch = lease_is_live_ ? lease_epoch_ : 0;
+  // Tests that disable the local expiry check never treat the lease as expired.
+  if (PREDICT_TRUE(FLAGS_TEST_enable_ysql_operation_lease_expiry_check)) {
+    lease_info.expiry_time = lease_expiry_time_;
+  }
   return lease_info;
 }
 
