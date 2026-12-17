@@ -11,6 +11,8 @@
 // under the License.
 //
 
+#include <array>
+
 #include "yb/client/table.h"
 #include "yb/client/yb_table_name.h"
 
@@ -46,12 +48,17 @@
 
 DECLARE_bool(enable_automatic_tablet_splitting);
 DECLARE_bool(rocksdb_disable_compactions);
+DECLARE_bool(rocksdb_write_cumulative_index_entry_counts);
+DECLARE_bool(ysql_docdb_blocks_sampling_use_position);
 DECLARE_bool(TEST_refresh_partitions_after_fetched_sample_blocks);
 
 DECLARE_int32(cleanup_split_tablets_interval_sec);
 DECLARE_int32(ysql_docdb_blocks_sampling_method);
+DECLARE_uint32(ysql_docdb_blocks_sampling_min_sst_index_entries_per_pick);
 
 DECLARE_int64(db_block_size_bytes);
+DECLARE_int64(db_index_block_size_bytes);
+DECLARE_int64(db_min_keys_per_index_block);
 DECLARE_int64(db_write_buffer_size);
 
 DECLARE_string(vmodule);
@@ -985,6 +992,78 @@ TEST_F(PgAnalyzeTest, AnalyzeSamplingSkipsDeletedRowsOutsideSampleBlocks) {
   LOG(INFO) << "reltuples: " << reltuples << " live rows: " << kNumLiveRows;
   ASSERT_GT(reltuples, 0.5 * kNumLiveRows);
   ASSERT_LT(reltuples, 2.0 * kNumLiveRows);
+}
+
+// Each ANALYZE counts each tablet once under the path that found its sample blocks, and once as
+// a position attempt if picking by position was on.
+TEST_F(PgAnalyzeTest, CountsSampleBlocksByPositionAndWalk) {
+  constexpr auto kNumRows = 20000;
+  constexpr auto kNumTablets = 3;
+  constexpr auto kTableName = "t";
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_automatic_tablet_splitting) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_disable_compactions) = true;
+  SetupSstParams();
+  // Small index blocks, so every SST file has a multi-level index, which carries the counts.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_index_block_size_bytes) = 1024;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_min_keys_per_index_block) = 4;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_write_cumulative_index_entry_counts) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_use_position) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_min_sst_index_entries_per_pick) = 0;
+  ASSERT_OK(cluster_->RestartSync());
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.ExecuteFormat(
+      "CREATE TABLE $0 (k INT, v TEXT, PRIMARY KEY (k HASH)) SPLIT INTO $1 TABLETS",
+      kTableName, kNumTablets));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO $0 SELECT i, repeat('x', 32) FROM generate_series(1, $1) i",
+      kTableName, kNumRows));
+  ASSERT_OK(cluster_->FlushTablets());
+  ASSERT_OK(conn.ExecuteFormat(
+      "SET yb_sampling_algorithm = $0",
+      GetYbSamplingAlgorithm(YsqlSamplingAlgorithm::BLOCK_BASED_SAMPLING)));
+
+  const auto table_id = ASSERT_RESULT(GetTableIDFromTableName(kTableName));
+  auto get_counter = [this, &table_id](tablet::TabletCounters counter) {
+    uint64_t result = 0;
+    for (const auto& peer : ListTableActiveTabletPeers(cluster_.get(), table_id)) {
+      auto tablet = peer->shared_tablet_maybe_null();
+      if (tablet) {
+        result += tablet->metrics()->Get(counter);
+      }
+    }
+    return result;
+  };
+  constexpr tablet::TabletCounters kCounters[] = {
+      tablet::TabletCounters::kAnalyzeSampleBlocksByPositionAttempts,
+      tablet::TabletCounters::kAnalyzeSampleBlocksByPosition,
+      tablet::TabletCounters::kAnalyzeSampleBlocksByWalk,
+  };
+  using Counts = std::array<uint64_t, std::size(kCounters)>;
+  // Returns how many tablets this ANALYZE added to each of kCounters.
+  auto analyze_and_count = [&]() -> Result<Counts> {
+    Counts before;
+    for (size_t i = 0; i != std::size(kCounters); ++i) {
+      before[i] = get_counter(kCounters[i]);
+    }
+    RETURN_NOT_OK(conn.ExecuteFormat("ANALYZE $0", kTableName));
+    Counts added;
+    for (size_t i = 0; i != std::size(kCounters); ++i) {
+      added[i] = get_counter(kCounters[i]) - before[i];
+    }
+    return added;
+  };
+
+  ASSERT_EQ(ASSERT_RESULT(analyze_and_count()), (Counts{kNumTablets, kNumTablets, 0}));
+
+  // Every tablet has too few SST index entries per pick, so each attempt falls back to a walk.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_min_sst_index_entries_per_pick) =
+      1000000;
+  ASSERT_EQ(ASSERT_RESULT(analyze_and_count()), (Counts{kNumTablets, 0, kNumTablets}));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_use_position) = false;
+  ASSERT_EQ(ASSERT_RESULT(analyze_and_count()), (Counts{0, 0, kNumTablets}));
 }
 
 } // namespace yb::pgwrapper

@@ -36,6 +36,8 @@
 
 #include "yb/qlexpr/ql_expr_util.h"
 
+#include "yb/tablet/tablet_metrics.h"
+
 #include "yb/util/flag_validators.h"
 #include "yb/util/flags.h"
 #include "yb/util/math_util.h"
@@ -774,6 +776,9 @@ Result<YQLStorageIf::SampleBlocksReservoir> QLRocksDBStorage::GetSampleBlocksByP
       std::llround(1.0 * num_sst_index_entries * num_owning / num_resolved));
   auto reservoir = PlaceInReservoir(std::move(blocks), num_blocks_for_sample, state);
   state->num_blocks_processed += num_blocks;
+  if (doc_db_.metrics) {
+    doc_db_.metrics->Increment(tablet::TabletCounters::kAnalyzeSampleBlocksByPosition);
+  }
   LOG_WITH_PREFIX_AND_FUNC(INFO) << "Finished ANALYZE block sampling by position, state: "
                                  << state->ToString();
   return reservoir;
@@ -846,6 +851,9 @@ Result<YQLStorageIf::SampleBlocksReservoir> QLRocksDBStorage::GetSampleBlocks(
 
   if (FLAGS_ysql_docdb_blocks_sampling_use_position &&
       blocks_sampling_method == DocDbBlocksSamplingMethod::SPLIT_INTERSECTING_BLOCKS_V3) {
+    if (doc_db_.metrics) {
+      doc_db_.metrics->Increment(tablet::TabletCounters::kAnalyzeSampleBlocksByPositionAttempts);
+    }
     auto blocks = GetSampleBlocksByPosition(
         read_options, KeyBounds(partition_lower_bound_key, partition_upper_bound_key),
         num_blocks_for_sample, state);
@@ -925,6 +933,9 @@ Result<YQLStorageIf::SampleBlocksReservoir> QLRocksDBStorage::GetSampleBlocksByW
     ++state->num_blocks_processed;
   }
 
+  if (doc_db_.metrics) {
+    doc_db_.metrics->Increment(tablet::TabletCounters::kAnalyzeSampleBlocksByWalk);
+  }
   LOG_WITH_PREFIX_AND_FUNC(INFO) << "Finished ANALYZE block sampling by walk, state: "
                                  << state->ToString();
 
