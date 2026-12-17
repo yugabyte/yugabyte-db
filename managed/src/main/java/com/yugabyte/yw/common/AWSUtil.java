@@ -1996,21 +1996,21 @@ public class AWSUtil implements CloudUtil {
       String region,
       CustomerConfigData configData,
       List<ExtraPermissionToValidate> permissions,
-      boolean skipDelete) {
+      boolean immutableStorage) {
     CloudLocationInfo cLInfo = getCloudLocationInfo(region, configData, null);
-    validateOnBucket(client, cLInfo.bucket, cLInfo.cloudPath, permissions, skipDelete);
+    validateOnBucket(client, cLInfo.bucket, cLInfo.cloudPath, permissions, immutableStorage);
   }
 
   /**
-   * Validates create permission on a bucket, apart from read, list or delete permissions if
-   * specified.
+   * Validates create and delete permissions on a bucket, apart from read or list permissions if
+   * specified. For immutable storage, only checks that the prefix can be listed.
    */
   public void validateOnBucket(
       S3Client client,
       String bucketName,
       String prefix,
       List<ExtraPermissionToValidate> permissions,
-      boolean skipDelete) {
+      boolean immutableStorage) {
     Optional<ExtraPermissionToValidate> unsupportedPermission =
         permissions.stream()
             .filter(
@@ -2025,6 +2025,16 @@ public class AWSUtil implements CloudUtil {
           "Unsupported permission "
               + unsupportedPermission.get().toString()
               + " validation is not supported!");
+    }
+
+    // An immutable bucket may be read-only to YBA (one shared only for restores), so don't write
+    // a test object to it. Listing is what YBC checks before a restore, and YBC still runs its
+    // write test on the DB nodes before each backup to an immutable config.
+    if (immutableStorage) {
+      client.listObjectsV2(
+          ListObjectsV2Request.builder().bucket(bucketName).prefix(prefix).maxKeys(1).build());
+      log.debug("S3: Prefix listed for immutable storage");
+      return;
     }
 
     String objectName = getRandomUUID().toString() + ".txt";
@@ -2043,10 +2053,8 @@ public class AWSUtil implements CloudUtil {
       log.debug("S3: Test object listed");
     }
 
-    if (!skipDelete) {
-      validateDeleteObject(client, bucketName, completeObjectPath);
-      log.debug("S3: Test object deleted");
-    }
+    validateDeleteObject(client, bucketName, completeObjectPath);
+    log.debug("S3: Test object deleted");
   }
 
   private void createObject(S3Client client, String bucketName, String content, String fileName) {

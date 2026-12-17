@@ -803,13 +803,16 @@ public class GCPUtil implements CloudUtil {
     }
   }
 
-  /** Validates create permission on a Bucket, apart from read or list permissions if specified. */
+  /**
+   * Validates create and delete permissions on a bucket, apart from read or list permissions if
+   * specified. For immutable storage, only checks that the prefix can be listed.
+   */
   public void validateOnBucket(
       Storage storage,
       String bucketName,
       String prefix,
       List<ExtraPermissionToValidate> permissions,
-      boolean skipDelete) {
+      boolean immutableStorage) {
     Optional<ExtraPermissionToValidate> unsupportedPermission =
         permissions.stream()
             .filter(
@@ -826,6 +829,14 @@ public class GCPUtil implements CloudUtil {
               + " validation is not supported!");
     }
 
+    // An immutable bucket may be read-only to YBA (one shared only for restores), so don't write
+    // a test object to it. Listing is what YBC checks before a restore, and YBC still runs its
+    // write test on the DB nodes before each backup to an immutable config.
+    if (immutableStorage) {
+      storage.list(bucketName, BlobListOption.prefix(prefix), BlobListOption.pageSize(1));
+      return;
+    }
+
     String fileName = getRandomUUID().toString() + ".txt";
     String completeFileName = BackupUtil.getPathWithPrefixSuffixJoin(prefix, fileName);
 
@@ -839,9 +850,7 @@ public class GCPUtil implements CloudUtil {
       validateListBlobs(storage, bucketName, completeFileName);
     }
 
-    if (!skipDelete) {
-      validateDelete(storage, bucketName, completeFileName);
-    }
+    validateDelete(storage, bucketName, completeFileName);
   }
 
   /**
@@ -853,9 +862,9 @@ public class GCPUtil implements CloudUtil {
       String region,
       CustomerConfigData configData,
       List<ExtraPermissionToValidate> permissions,
-      boolean skipDelete) {
+      boolean immutableStorage) {
     CloudLocationInfo cLInfo = getCloudLocationInfo(region, configData, null);
-    validateOnBucket(storage, cLInfo.bucket, cLInfo.cloudPath, permissions, skipDelete);
+    validateOnBucket(storage, cLInfo.bucket, cLInfo.cloudPath, permissions, immutableStorage);
   }
 
   /**

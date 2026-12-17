@@ -608,14 +608,14 @@ public class AZUtil implements CloudUtil {
   }
 
   /**
-   * Validates create permission on a BlobContainerClient, apart from read, list or delete
-   * permissions if specified.
+   * Validates create and delete permissions on a BlobContainerClient, apart from read or list
+   * permissions if specified. For immutable storage, only checks that the path can be listed.
    */
   public void validateOnBlobContainerClient(
       BlobContainerClient blobContainerClient,
       String cloudPath,
       List<ExtraPermissionToValidate> permissions,
-      boolean skipDelete) {
+      boolean immutableStorage) {
     Optional<ExtraPermissionToValidate> unsupportedPermission =
         permissions.stream()
             .filter(
@@ -632,6 +632,18 @@ public class AZUtil implements CloudUtil {
               + " validation is not supported!");
     }
 
+    // An immutable container may be read-only to YBA (one shared only for restores), so don't
+    // write a test blob to it. Listing is what YBC checks before a restore, and YBC still runs its
+    // write test on the DB nodes before each backup to an immutable config.
+    if (immutableStorage) {
+      // The listing is lazy: hasNext() fetches the first page.
+      blobContainerClient
+          .listBlobs(new ListBlobsOptions().setPrefix(cloudPath).setMaxResultsPerPage(1), null)
+          .iterator()
+          .hasNext();
+      return;
+    }
+
     String objectName = getRandomUUID().toString() + ".txt";
     String completeObjectPath = BackupUtil.getPathWithPrefixSuffixJoin(cloudPath, objectName);
 
@@ -645,9 +657,7 @@ public class AZUtil implements CloudUtil {
       validateListBlobs(blobContainerClient, completeObjectPath);
     }
 
-    if (!skipDelete) {
-      validateDelete(blobContainerClient, completeObjectPath);
-    }
+    validateDelete(blobContainerClient, completeObjectPath);
   }
 
   /**
