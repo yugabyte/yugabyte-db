@@ -91,6 +91,7 @@ public class TestPgSubscriptionConsistencyIndexes extends BasePgSubscriptionCons
         + "to_tsvector('english', 'row ' || i || ' jumps over the lazy dog'), "
         + "'body text ' || md5(i::text), 'f' FROM generate_series(%d, %d) i";
     return new Table("gin")
+        .needs("pg_trgm")
         .ddl("CREATE TABLE gin (k int PRIMARY KEY, j jsonb, arr int[], tags text[], "
              + "doc tsvector, body text, f text)",
              "CREATE INDEX gin_j ON gin USING ybgin (j)",
@@ -131,6 +132,7 @@ public class TestPgSubscriptionConsistencyIndexes extends BasePgSubscriptionCons
         + "FROM generate_series(%d, %d) i";
     String query = "'[0.1, 0.2, 0.3, 0.4]'";
     return new Table("vec")
+        .needs("vector")
         .ddl("CREATE TABLE vec (k int PRIMARY KEY, v vector(4), tag text)"
              + (colocated ? "" : " SPLIT INTO 1 TABLETS"),
              "CREATE INDEX vec_l2 ON vec USING ybhnsw (v vector_l2_ops)",
