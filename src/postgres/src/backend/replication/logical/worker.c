@@ -670,6 +670,8 @@ static bool YbApplyCanSkipLocalFetch(Relation localrel, bool needs_local_row,
 static void yb_report_update_missing(EState *estate, ResultRelInfo *relinfo,
 									 TupleTableSlot *searchslot,
 									 TupleTableSlot *newslot);
+static void yb_send_drain_feedback(XLogRecPtr last_received,
+								   TimestampTz last_recv_timestamp);
 
 /*
  * Form the origin name for the subscription.
@@ -4309,6 +4311,10 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 						apply_dispatch(&s);
 
 						maybe_advance_nonremovable_xid(&rdt_data, false);
+
+						if (IsYugaByteEnabled())
+							yb_send_drain_feedback(last_received,
+												   last_recv_timestamp);
 					}
 					else if (c == PqReplMsg_Keepalive)
 					{
@@ -6967,4 +6973,26 @@ yb_report_update_missing(EState *estate, ResultRelInfo *relinfo,
 
 	ReportApplyConflict(estate, relinfo, LOG, CT_UPDATE_MISSING, searchslot,
 						newslot, list_make1(&conflicttuple));
+}
+
+/*
+ * YB: the confirmation at the end of LogicalRepApplyLoop's inner loop is not
+ * reached while data keeps arriving, and a keepalive is only answered once the
+ * worker gets to it in the stream.  Apply is much slower than decoding here,
+ * so a backlog longer than the publisher's wal_sender_timeout would lose its
+ * connection.  Confirm between transactions as well.
+ */
+static void
+yb_send_drain_feedback(XLogRecPtr last_received,
+					   TimestampTz last_recv_timestamp)
+{
+	static TimestampTz last_feedback = 0;
+
+	if (in_remote_transaction || in_streamed_transaction ||
+		!TimestampDifferenceExceeds(last_feedback, last_recv_timestamp,
+									wal_receiver_status_interval * 1000))
+		return;
+
+	send_feedback(last_received, false, false);
+	last_feedback = last_recv_timestamp;
 }
