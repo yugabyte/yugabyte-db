@@ -581,10 +581,13 @@ public class EditXClusterConfig extends CreateXClusterConfig {
   protected void addSubtasksToRemoveDatabasesFromXClusterConfig(
       XClusterConfig xClusterConfig, Set<String> databases, boolean keepEntry) {
     Universe sourceUniverse = Universe.getOrBadRequest(xClusterConfig.getSourceUniverseUUID());
-    Set<String> dbNames =
+    Map<String, String> dbIdToNameMap =
         getNamespaces(ybService, sourceUniverse, databases).stream()
-            .map(namespaceDetails -> namespaceDetails.getName())
-            .collect(Collectors.toSet());
+            .collect(
+                Collectors.toMap(
+                    namespaceDetails -> namespaceDetails.getId().toStringUtf8(),
+                    namespaceDetails -> namespaceDetails.getName()));
+    Set<String> dbNames = new HashSet<>(dbIdToNameMap.values());
     Set<PitrConfig> pitrConfigsToBeDropped =
         xClusterConfig.getPitrConfigs().stream()
             .filter(pitr -> dbNames.contains(pitr.getDbName()) && pitr.isCreatedForDr())
@@ -599,7 +602,7 @@ public class EditXClusterConfig extends CreateXClusterConfig {
     for (String dbId : databases) {
       createXClusterRemoveNamespaceFromTargetUniverseTask(xClusterConfig, dbId);
       createXClusterRemoveNamespaceFromOutboundReplicationGroupTask(
-          xClusterConfig, dbId, keepEntry);
+          xClusterConfig, dbId, dbIdToNameMap.get(dbId), keepEntry);
       if (keepEntry) {
         // Reset the backup/restore objects for the config to ensure bootstrapping happens
         // properly. These fields are set in the parent task and thus cannot be reset in the
