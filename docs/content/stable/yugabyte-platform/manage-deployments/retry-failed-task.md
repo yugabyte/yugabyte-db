@@ -96,7 +96,7 @@ Rollback is offered for a task when all of the following are true:
 - It is still the most recent task to change the universe. If another task, such as a retry or a rollback, starts on the universe, the earlier task can no longer be rolled back.
 - It hasn't reached its rollback point. After that point, you can only retry the task.
 - For an edit universe task, the edit didn't change whether the universe uses [dedicated master nodes](../../create-deployments/dedicated-master/).
-- For an edit universe, create read replica, or software upgrade task, the universe isn't managed by the [YugabyteDB Kubernetes Operator](../../anywhere-automation/yb-kubernetes-operator/). To change an operator-managed universe, update its custom resource instead.
+- For an edit universe, create read replica, or software upgrade task, the universe isn't managed by the [YugabyteDB Kubernetes Operator](../../anywhere-automation/yb-kubernetes-operator/). To change an operator-managed universe, update its custom resource instead. (Note that in v2026.2.0, **Roll Back Upgrade** is still shown for an operator-managed universe, but the rollback fails with a 403 error.)
 
 Rollback of edit universe, add node, and resize node tasks is controlled by the global runtime configuration flags `yb.task.allow_edit_universe_rollback`, `yb.task.allow_add_node_rollback`, and `yb.task.allow_resize_node_rollback`. Each defaults to true. Only a Super Admin can change a global runtime configuration option. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/).
 
