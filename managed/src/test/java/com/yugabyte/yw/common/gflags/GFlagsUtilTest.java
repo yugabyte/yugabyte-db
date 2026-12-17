@@ -695,9 +695,20 @@ public class GFlagsUtilTest extends FakeDBApplication {
         .append("--key=true\n")
         .append("--key2\n")
         .append("some=rrr\n") // will be ignored
-        .append("--key3 = val3 #TODO");
+        .append("--key3 = val3 #TODO\n")
+        .append("--ysql_pg_conf_csv=yb_enable_cbo=on,timezone=UTC");
     Map<String, String> gflags = GFlagsUtil.parseConfigContents(sb.toString());
-    assertEquals(Map.of("key", "true", "key2", "", "key3", "val3"), gflags);
+    assertEquals(
+        Map.of(
+            "key",
+            "true",
+            "key2",
+            "",
+            "key3",
+            "val3",
+            "ysql_pg_conf_csv",
+            "yb_enable_cbo=on,timezone=UTC"),
+        gflags);
   }
 
   @Test

@@ -2872,7 +2872,8 @@ public class GFlagsUtil {
         .forEach(
             line -> {
               String[] split = line.split("#"); // to ignore comments.
-              String[] split2 = split[0].split("=");
+              // A value can hold "=", as in ysql_pg_conf_csv=yb_enable_cbo=on.
+              String[] split2 = split[0].split("=", 2);
               if (!split2[0].trim().startsWith("--")) {
                 return;
               }
