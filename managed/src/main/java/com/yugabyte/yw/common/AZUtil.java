@@ -212,14 +212,14 @@ public class AZUtil implements CloudUtil {
     return containerTokenMap;
   }
 
-  private void tryListObjects(BlobContainerClient client, String prefix) throws Exception {
+  private void tryListObjects(BlobContainerClient client, String prefix) {
     ListBlobsOptions blobsOptions = new ListBlobsOptions().setMaxResultsPerPage(1);
     if (StringUtils.isNotBlank(prefix)) {
       blobsOptions.setPrefix(prefix);
     }
     PagedIterable<BlobItem> blobItems = client.listBlobs(blobsOptions, Duration.ofMinutes(5));
     if (blobItems == null) {
-      throw new Exception("Fetched blobs iterable cannot be null");
+      throw new IllegalStateException("Fetched blobs iterable cannot be null");
     }
     blobItems.iterator().hasNext();
   }
@@ -636,11 +636,7 @@ public class AZUtil implements CloudUtil {
     // write a test blob to it. Listing is what YBC checks before a restore, and YBC still runs its
     // write test on the DB nodes before each backup to an immutable config.
     if (immutableStorage) {
-      // The listing is lazy: hasNext() fetches the first page.
-      blobContainerClient
-          .listBlobs(new ListBlobsOptions().setPrefix(cloudPath).setMaxResultsPerPage(1), null)
-          .iterator()
-          .hasNext();
+      tryListObjects(blobContainerClient, cloudPath);
       return;
     }
 

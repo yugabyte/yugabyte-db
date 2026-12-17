@@ -289,7 +289,7 @@ public class GCPUtil implements CloudUtil {
     return true;
   }
 
-  private void tryListObjects(Storage storage, String bucket, String prefix) throws Exception {
+  private void tryListObjects(Storage storage, String bucket, String prefix) {
     List<Storage.BlobListOption> options =
         new ArrayList<>(
             Arrays.asList(
@@ -833,7 +833,7 @@ public class GCPUtil implements CloudUtil {
     // a test object to it. Listing is what YBC checks before a restore, and YBC still runs its
     // write test on the DB nodes before each backup to an immutable config.
     if (immutableStorage) {
-      storage.list(bucketName, BlobListOption.prefix(prefix), BlobListOption.pageSize(1));
+      tryListObjects(storage, bucketName, prefix);
       return;
     }
 

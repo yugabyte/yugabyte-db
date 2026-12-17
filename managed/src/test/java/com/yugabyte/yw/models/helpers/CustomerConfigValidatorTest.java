@@ -1511,6 +1511,12 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
             "",
             ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST),
             true);
+    // A read-only container.
+    BlobClient blobClient = mock(BlobClient.class);
+    doThrow(new BlobStorageException("This request is not authorized", null, null))
+        .when(blobClient)
+        .upload(any(BinaryData.class));
+    when(blobContainerClient.getBlobClient(any())).thenReturn(blobClient);
     PagedIterable<BlobItem> mockIterable = mock(PagedIterable.class);
     when(mockIterable.iterator()).thenReturn(new ArrayList<BlobItem>().iterator());
     when(blobContainerClient.listBlobs(any(ListBlobsOptions.class), any()))

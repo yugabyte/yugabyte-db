@@ -2031,6 +2031,8 @@ public class AWSUtil implements CloudUtil {
     // a test object to it. Listing is what YBC checks before a restore, and YBC still runs its
     // write test on the DB nodes before each backup to an immutable config.
     if (immutableStorage) {
+      // Not tryListObjects: its HeadBucket turns a missing bucket into a 412, where the storage
+      // validators report the S3Exception as a field error.
       client.listObjectsV2(
           ListObjectsV2Request.builder().bucket(bucketName).prefix(prefix).maxKeys(1).build());
       log.debug("S3: Prefix listed for immutable storage");
