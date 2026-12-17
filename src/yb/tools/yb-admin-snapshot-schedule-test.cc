@@ -96,7 +96,7 @@ constexpr auto kRetention = RegularBuildVsDebugVsSanitizers(12min, 20min, 12min)
 constexpr auto kHistoryRetentionIntervalSec = 5;
 constexpr auto kCleanupSplitTabletsInterval = 1s;
 const std::string sys_catalog_snapshot_path = "/opt/yb-build/ysql-sys-catalog-snapshots/";
-constexpr char earliest_sys_catalog_snapshot_name[] =
+constexpr char oldest_sys_catalog_snapshot_name[] =
     "initial_sys_catalog_snapshot_2.33.0.0-b129";
 constexpr char pg11_old_sys_catalog_snapshot_name[] =
     "initial_sys_catalog_snapshot_2.0.9.0";
@@ -3818,7 +3818,7 @@ class YbAdminSnapshotScheduleUpgradeTestWithYsqlBase : public YbAdminSnapshotSch
 };
 
 using YbAdminSnapshotScheduleUpgradeTestWithYsql =
-    YbAdminSnapshotScheduleUpgradeTestWithYsqlBase<earliest_sys_catalog_snapshot_name>;
+    YbAdminSnapshotScheduleUpgradeTestWithYsqlBase<oldest_sys_catalog_snapshot_name>;
 
 using YbAdminSnapshotScheduleUpgradeTestWithYsqlPg11 =
     YbAdminSnapshotScheduleUpgradeTestWithYsqlBase<pg11_old_sys_catalog_snapshot_name>;

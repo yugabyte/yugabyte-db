@@ -595,7 +595,7 @@ public class MiniYBCluster implements AutoCloseable {
     String filenamePrefix = "initial_sys_catalog_snapshot_";
     String filename;
     switch (ver) {
-      case EARLIEST:
+      case OLDEST:
         filename = filenamePrefix + "2.33.0.0-b129";
         break;
       case LATEST:

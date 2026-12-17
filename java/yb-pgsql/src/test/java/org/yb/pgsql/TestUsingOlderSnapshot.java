@@ -36,7 +36,7 @@ public class TestUsingOlderSnapshot extends BasePgSQLTest {
       assertQuery(stmt, catalogVerClassEntrySql, catalogVerClassEntryRow);
     }
 
-    recreateWithYsqlVersion(YsqlSnapshotVersion.EARLIEST);
+    recreateWithYsqlVersion(YsqlSnapshotVersion.OLDEST);
 
     try (Statement stmt = connection.createStatement()) {
       assertQuery(stmt, catalogVerClassEntrySql, catalogVerClassEntryRow);
