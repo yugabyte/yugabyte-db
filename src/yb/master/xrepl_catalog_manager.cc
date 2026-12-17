@@ -6801,18 +6801,31 @@ Status CatalogManager::CreateCdcStateTableIfNotFound(const LeaderEpoch& epoch) {
   return Status::OK();
 }
 
-Result<scoped_refptr<CDCStreamInfo>> CatalogManager::InitNewXReplStream() {
-  auto stream_id = GenerateNewXreplStreamId();
-  auto stream = make_scoped_refptr<CDCStreamInfo>(stream_id);
-  stream->mutable_metadata()->StartMutation();
+std::vector<scoped_refptr<CDCStreamInfo>> CatalogManager::InitNewXReplStreams(size_t count) {
+  std::vector<xrepl::StreamId> stream_ids;
+  stream_ids.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    stream_ids.push_back(GenerateNewXreplStreamId());
+  }
+  // Order streams by id to guarantee same lock order in all scenarios.
+  std::ranges::sort(stream_ids);
+
+  std::vector<scoped_refptr<CDCStreamInfo>> streams;
+  streams.reserve(count);
+  for (const auto& stream_id : stream_ids) {
+    streams.push_back(make_scoped_refptr<CDCStreamInfo>(stream_id));
+    streams.back()->mutable_metadata()->StartMutation();
+  }
 
   {
     LockGuard lock(mutex_);
     TRACE("Acquired catalog manager lock");
-    cdc_stream_map_[stream_id] = stream;
+    for (const auto& stream : streams) {
+      cdc_stream_map_[stream->StreamId()] = stream;
+    }
   }
 
-  return stream;
+  return streams;
 }
 
 void CatalogManager::ReleaseAbandonedXReplStream(const xrepl::StreamId& stream_id) {

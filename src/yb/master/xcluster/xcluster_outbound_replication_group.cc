@@ -178,7 +178,7 @@ Status XClusterOutboundReplicationGroup::CreateStreamsForInitialBootstrap(
 
   auto create_context = VERIFY_RESULT(helper_functions_.create_xcluster_streams_func(
       table_ids, epoch, AutomaticDDLMode(), /*allow_hidden_table=*/false,
-      /*is_wal_anchor=*/false));
+      /*create_wal_anchors=*/false));
 
   SCHECK_EQ(
       create_context->streams_.size(), table_ids.size(), IllegalState,
@@ -1082,11 +1082,16 @@ Status XClusterOutboundReplicationGroup::CreateStreamForNewTable(
     ns_info->mutable_table_infos()->insert({table_id, std::move(ns_table_info)});
   }
 
+  // In automatic DDL mode also create the WAL anchor stream, which pins the source WAL at the
+  // table's creation point until the target commit the DDL/transaction.
+  const bool create_wal_anchor =
+      needs_wal_anchor && automatic_ddl_mode_ && IsXClusterWalAnchorStreamEnabled();
   auto create_context = VERIFY_RESULT(helper_functions_.create_xcluster_streams_func(
-      {table_id}, epoch, AutomaticDDLMode(), /*allow_hidden_table=*/false,
-      /*is_wal_anchor=*/false));
+      {table_id}, epoch, AutomaticDDLMode(), /*allow_hidden_table=*/false, create_wal_anchor));
 
-  SCHECK_EQ(create_context->streams_.size(), 1, IllegalState, "Unexpected number of streams");
+  SCHECK_EQ(
+      create_context->streams_.size(), create_wal_anchor ? 2 : 1, IllegalState,
+      "Unexpected number of streams");
 
   auto* table_info = VERIFY_RESULT(GetTableInfo(*ns_info, table_id));
   RSTATUS_DCHECK(
@@ -1094,31 +1099,19 @@ Status XClusterOutboundReplicationGroup::CreateStreamForNewTable(
       LogPrefix(), table_id, table_info->stream_id());
   table_info->set_stream_id(create_context->streams_.front()->id());
 
-  // In automatic DDL mode also create the WAL anchor stream, which pins the source WAL at the
-  // table's creation point until the target commit the DDL/transaction.
-  std::vector<scoped_refptr<CDCStreamInfo>> streams_to_upsert = create_context->streams_;
-  std::unique_ptr<XClusterCreateStreamsContext> wal_anchor_context;
-  if (needs_wal_anchor && automatic_ddl_mode_ && IsXClusterWalAnchorStreamEnabled()) {
+  if (create_wal_anchor) {
     RSTATUS_DCHECK(
         !table_info->has_wal_anchor_stream_id(), IllegalState,
         "$0 New table $1 unexpectedly already has WAL anchor stream $2", LogPrefix(), table_id,
         table_info->wal_anchor_stream_id());
-    wal_anchor_context = VERIFY_RESULT(helper_functions_.create_xcluster_streams_func(
-        {table_id}, epoch, AutomaticDDLMode(), /*allow_hidden_table=*/false,
-        /*is_wal_anchor=*/true));
-    SCHECK_EQ(wal_anchor_context->streams_.size(), 1, IllegalState, "Unexpected number of streams");
-    table_info->set_wal_anchor_stream_id(wal_anchor_context->streams_.front()->id());
-    streams_to_upsert.push_back(wal_anchor_context->streams_.front());
-    LOG_WITH_PREFIX(INFO) << "Created xCluster WAL anchor stream "
-                          << wal_anchor_context->streams_.front()->id() << " for new table "
-                          << table_id;
+    const auto& wal_anchor_stream = create_context->streams_.back();
+    table_info->set_wal_anchor_stream_id(wal_anchor_stream->id());
+    LOG_WITH_PREFIX(INFO) << "Created xCluster WAL anchor stream " << wal_anchor_stream->id()
+                          << " for new table " << table_id;
   }
 
-  RETURN_NOT_OK(Upsert(*lock_result, epoch, streams_to_upsert));
+  RETURN_NOT_OK(Upsert(*lock_result, epoch, create_context->streams_));
   create_context->Commit();
-  if (wal_anchor_context) {
-    wal_anchor_context->Commit();
-  }
 
   return Status::OK();
 }
@@ -1162,11 +1155,12 @@ Status XClusterOutboundReplicationGroup::CheckpointNewTable(
     }
   }
 
-  // A table stream recorded by an earlier attempt is not checkpointed again. Its anchor needs no
-  // checkpoint either: WriteXClusterStreamBootstrapInfo records an INITIATED anchor first.
-  const auto table_stream_id = table_streams.front().second;
-  if (!VERIFY_RESULT(helper_functions_.get_stream_bootstrap_tablets_func(table_stream_id))
-           .empty()) {
+  // A table stream recorded by an earlier attempt is not checkpointed again. Looked up outside
+  // mutex_, which is not held while taking stream locks.
+  const auto& table_stream_id = table_streams.front().second;
+  const auto table_stream_tablets =
+      VERIFY_RESULT(helper_functions_.get_stream_bootstrap_tablets_func(table_stream_id));
+  if (!table_stream_tablets.empty()) {
     LOG_WITH_PREFIX(INFO) << "Not checkpointing xCluster stream " << table_stream_id
                           << " of table " << table_id
                           << " again, since an earlier attempt recorded its checkpoint";
@@ -1184,12 +1178,12 @@ Status XClusterOutboundReplicationGroup::CheckpointNewTable(
       // still the current ones.
       table_streams.emplace_back(table_id, *anchor_stream_id);
     } else {
-      // Either the table stream replaces one whose DDL the target rolled back, or an earlier
-      // attempt recorded only the anchor. Start the table stream from the anchor's tablets, which
-      // may have split since, and leave the anchor's checkpoint as it is.
-      LOG_WITH_PREFIX(INFO) << "Checkpointing xCluster stream " << table_stream_id << " of table "
-                            << table_id << " from the tablets of WAL_ANCHOR stream "
-                            << *anchor_stream_id << ": " << AsString(anchor_tablet_ids);
+      // The table stream replaces one whose DDL the target rolled back. Start it from the anchor's
+      // tablets, which may have split since, and leave the anchor's checkpoint as it is.
+      LOG_WITH_PREFIX(INFO) << "Checkpointing xCluster stream " << table_streams.front().second
+                            << " of table " << table_id << " from the tablets of WAL_ANCHOR "
+                            << "stream " << *anchor_stream_id << ": "
+                            << AsString(anchor_tablet_ids);
     }
   }
 
@@ -1241,9 +1235,7 @@ Status XClusterOutboundReplicationGroup::CreateAndCheckpointStreamsForAnchoredTa
       return Status::OK();
     }
 
-    std::vector<scoped_refptr<CDCStreamInfo>> streams_to_upsert;
-    std::vector<std::unique_ptr<XClusterCreateStreamsContext>> create_contexts;
-
+    std::vector<TableId> tables_to_create;
     for (const auto& table_id : source_table_ids) {
       auto* table_info = FindOrNull(*ns_info->mutable_table_infos(), table_id);
       // Only tables that still hold a WAL anchor can get a stream here. Everything else is owned
@@ -1266,28 +1258,30 @@ Status XClusterOutboundReplicationGroup::CreateAndCheckpointStreamsForAnchoredTa
                               << table_id << " as it is being deleted";
       }
 
-      auto create_context = VERIFY_RESULT(helper_functions_.create_xcluster_streams_func(
-          {table_id}, epoch, AutomaticDDLMode(), /*allow_hidden_table=*/true,
-          /*is_wal_anchor=*/false));
-      SCHECK_EQ(create_context->streams_.size(), 1, IllegalState, "Unexpected number of streams");
-      const auto& new_stream = create_context->streams_.front();
-
-      LOG_WITH_PREFIX(INFO) << "Creating xCluster stream " << new_stream->id() << " for table "
-                            << table_id << " from WAL_ANCHOR stream "
-                            << table_info->wal_anchor_stream_id();
-
-      table_info->set_stream_id(new_stream->id());
-      table_info->set_is_checkpointing(true);
-      streams_to_upsert.push_back(new_stream);
-      create_contexts.push_back(std::move(create_context));
+      tables_to_create.push_back(table_id);
       tables_to_checkpoint.push_back(table_id);
     }
 
-    if (!streams_to_upsert.empty()) {
-      RETURN_NOT_OK(Upsert(*lock_result, epoch, streams_to_upsert));
-      for (auto& create_context : create_contexts) {
-        create_context->Commit();
+    if (!tables_to_create.empty()) {
+      // Create all the streams in one call, so that they are locked in StreamId order.
+      auto create_context = VERIFY_RESULT(helper_functions_.create_xcluster_streams_func(
+          tables_to_create, epoch, AutomaticDDLMode(), /*allow_hidden_table=*/true,
+          /*create_wal_anchors=*/false));
+      SCHECK_EQ(
+          create_context->streams_.size(), tables_to_create.size(), IllegalState,
+          "Unexpected number of streams");
+      for (size_t i = 0; i < tables_to_create.size(); ++i) {
+        const auto& table_id = tables_to_create[i];
+        const auto& new_stream = create_context->streams_[i];
+        auto* table_info = VERIFY_RESULT(GetTableInfo(*ns_info, table_id));
+        LOG_WITH_PREFIX(INFO) << "Creating xCluster stream " << new_stream->id() << " for table "
+                              << table_id << " from WAL_ANCHOR stream "
+                              << table_info->wal_anchor_stream_id();
+        table_info->set_stream_id(new_stream->id());
+        table_info->set_is_checkpointing(true);
       }
+      RETURN_NOT_OK(Upsert(*lock_result, epoch, create_context->streams_));
+      create_context->Commit();
     }
   }
 
