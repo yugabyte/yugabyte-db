@@ -19,6 +19,7 @@
 #include <random>
 #include <span>
 
+#include "yb/gutil/casts.h"
 #include "yb/gutil/port.h"
 
 #include "yb/util/logging.h"
@@ -49,10 +50,6 @@ enum class Factor : size_t {
   // <o - c, c>.
   kDotCentroid,
 };
-
-size_t LargestPowerOf2NotGreater(size_t value) {
-  return std::bit_floor(value);
-}
 
 size_t FactorOffset(size_t padded_dimensions, Factor factor) {
   return padded_dimensions / 8 + std::to_underlying(factor) * sizeof(float);
@@ -99,7 +96,7 @@ RaBitQ::RaBitQ(
     vector_index::DistanceKind kind, size_t dimensions, uint64_t seed,
     std::vector<float> centroid)
     : kind_(kind), dimensions_(dimensions), padded_dimensions_(PaddedDimensions(dimensions)),
-      transform_size_(LargestPowerOf2NotGreater(padded_dimensions_)),
+      transform_size_(std::bit_floor(padded_dimensions_)),
       centroid_(std::move(centroid)) {
   CHECK_EQ(centroid_.size(), dimensions_);
   std::mt19937_64 rng(seed);
@@ -211,7 +208,7 @@ const RaBitQQuery& RaBitQ::PrepareQuery(const float* query, RaBitQQuery& out) co
     uint32_t value = 0;
     if (out.delta > 0) {
       value = std::min<uint32_t>(
-          static_cast<uint32_t>(std::lround((rotated[i] - low) / out.delta)), kMaxQueryValue);
+          trim_cast<uint32_t>(std::lround((rotated[i] - low) / out.delta)), kMaxQueryValue);
     }
     for (size_t bit = 0; bit != kQueryBits; ++bit) {
       out.planes[bit * num_words + i / kBitsPerWord] |=

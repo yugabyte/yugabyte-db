@@ -53,7 +53,8 @@ DEFINE_RUNTIME_bool(yb_hnsw_reorder_vectors, true,
 DEFINE_RUNTIME_PREVIEW_bool(yb_hnsw_rabitq, false,
     "Whether to quantize the vectors of new YbHnsw vector index chunks with 1-bit RaBitQ codes. "
     "A search of such a chunk walks the graph by estimated distances and computes exact distances "
-    "only for candidates that could be among the results. Chunks keep the full vectors.");
+    "only for candidates that could be among the results. Chunks keep the full vectors. Older "
+    "releases cannot read such chunks, so do not enable it before an upgrade is finalized.");
 
 DEFINE_RUNTIME_double(yb_hnsw_rabitq_rerank_epsilon, 1.9,
     "Confidence factor of the RaBitQ distance error bound. A search of quantized YbHnsw vectors "
@@ -61,7 +62,7 @@ DEFINE_RUNTIME_double(yb_hnsw_rabitq_rerank_epsilon, 1.9,
     "error units, is less than the distance of its current last result. Higher values trade "
     "speed for recall.");
 
-DEFINE_RUNTIME_AUTO_bool(yb_hnsw_separate_coordinates, kLocalPersisted, false, true,
+DEFINE_RUNTIME_AUTO_bool(yb_hnsw_separate_coordinates, kExternal, false, true,
     "Keep the coordinates of new YbHnsw vector index chunks in their own blocks instead of the "
     "vector data, footer flag 0x20. Quantized chunks always do. Older releases cannot read such "
     "chunks.");

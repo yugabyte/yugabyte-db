@@ -47,7 +47,7 @@ class RaBitQ {
  public:
   static constexpr size_t kQueryBits = 4;
 
-  // The code is the bits of padded_dimensions() coordinates followed by kNumFactors floats.
+  // The code is the bits of PaddedDimensions() coordinates followed by kNumFactors floats.
   static constexpr size_t kNumFactors = 4;
 
   // centroid holds dimensions coordinates, see RaBitQCentroid.

@@ -667,6 +667,13 @@ TEST_F(YbHnswTest, RaBitQPersistence) {
   TestRaBitQ(vector_index::DistanceKind::kL2Squared, /* load= */ true);
 }
 
+// yb_hnsw_separate_coordinates chooses the layout of unquantized chunks only.
+TEST_F(YbHnswTest, RaBitQWithInlineCoordinates) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_hnsw_separate_coordinates) = false;
+  TestRaBitQ(vector_index::DistanceKind::kL2Squared, /* load= */ true);
+  ASSERT_GT(yb_hnsw_->header().coordinates_amount_per_block, 0U);
+}
+
 TEST_F(YbHnswTest, RaBitQWrongMetric) {
   constexpr size_t kNumVectors = 100;
 
