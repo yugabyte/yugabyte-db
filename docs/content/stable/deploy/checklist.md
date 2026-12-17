@@ -194,9 +194,9 @@ It is recommended to plan for about 20% headroom on each node to allow space for
 
 ### Ephemeral disks
 
-{{<tags/feature/ea idea="2298">}} Ephemeral or local disks are physically attached storage that exists only for the life of the virtual machine (VM). They deliver extremely fast I/O but data is not persistent. If a VM stops, hard reboots, or terminates, its local disk data is lost. Only the boot disk (with the OS) is persistent, but the database data directory on the ephemeral disk will be wiped.  On the major public clouds, such disks are variously called "Instance Stores" (on AWS), "Local SSDs" (on GCP), "Temporary Disks" (on Azure), and local NVMe on OCI Dense I/O and HPC instance types.
+Ephemeral or local disks are physically attached storage that exists only for the life of the virtual machine (VM). They deliver extremely fast I/O but data is not persistent. If a VM stops, hard reboots, or terminates, its local disk data is lost. Only the boot disk (with the OS) is persistent, but the database data directory on the ephemeral disk will be wiped.  On the major public clouds, such disks are variously called "Instance Stores" (on AWS), "Local SSDs" (on GCP), "Temporary Disks" (on Azure), and local NVMe on OCI Dense I/O and HPC instance types.
 
-Ephemeral disk support in YugabyteDB Anywhere is available for an [on-premises provider](../../yugabyte-platform/configure-yugabyte-platform/on-premises/) and, starting in v2026.2.0.0, for OCI Dense I/O and HPC instance types. It is not supported for AWS, GCP, or Azure providers. [Manual deployments](../manual-deployment/) can use ephemeral disks on any cloud. Refer to [Additional tips](#additional-tips).
+Ephemeral disk support in YugabyteDB Anywhere is available for an [on-premises provider](../../yugabyte-platform/configure-yugabyte-platform/on-premises/) {{<tags/feature/ea idea="2298">}} and, starting in v2026.2.0.0, for OCI Dense I/O and HPC instance types. It is not supported for AWS, GCP, or Azure providers. [Manual deployments](../manual-deployment/) can use ephemeral disks on any cloud. Refer to [Additional tips](#additional-tips).
 
 Ephemeral storage is an excellent choice for YugabyteDB if your primary goal is to optimize for low-latency read-heavy workloads. Our internal benchmarks show that using local SSDs instead of remote, network-attached cloud disks can reduce latency for read-heavy operations by up to 30%. This performance gain can be significant for applications where every millisecond of latency is critical.
 
@@ -218,8 +218,6 @@ On these universes, YugabyteDB Anywhere doesn't support the following:
 To change the instance type, edit the universe and select the new instance type. YugabyteDB Anywhere adds new nodes and removes the old ones.
 
 To change the Linux version, use **Upgrade Linux Version**. When the current or target image is a Marketplace image, including the AlmaLinux images YugabyteDB Anywhere manages, that dialog replaces the nodes. When both images are Oracle platform images, the dialog tries an in-place upgrade, which these instance types don't support, and the task fails. To replace the nodes instead, edit the universe through the API and set `image_bundle_uuid` in each cluster's `provider_spec` to the target Linux version.
-
-<!-- QUESTION: This section opens with an Early Access tag (IDEA-2298). OCI Dense I/O in v2026.2 is GA. Should the OCI subsection sit outside that tag? -->
 
 #### Key considerations and risks
 
