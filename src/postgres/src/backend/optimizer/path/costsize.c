@@ -12797,15 +12797,16 @@ yb_cost_append_for_exec_pruning(PlannerInfo *root, AppendPath *apath)
 	/*
 	 * The clauses that create_append_plan() passes for run-time pruning.  A
 	 * rescan of an unbatched path brings one value, so pruning has to look up
-	 * one.  For a batched path, pruning looks up each value of the batch
-	 * when a batched clause takes part in it.
+	 * one.  For a batched path, only the lookups of the batch's values count:
+	 * the other lookups leave the same partitions for every batch.
 	 */
 	prmquals = yb_get_append_prmquals(root, &apath->path, batchedrelids);
 	prunequal = list_concat(extract_actual_clauses(rel->baserestrictinfo,
 												   false),
 							prmquals);
 	nvalues = yb_exec_pruning_num_key_values(root, rel, apath->subpaths,
-											 prunequal);
+											 prunequal,
+											 !bms_is_empty(batchedrelids));
 	if (nvalues == 0 || (bms_is_empty(batchedrelids) && nvalues != 1))
 		return;
 

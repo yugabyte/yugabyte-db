@@ -228,7 +228,8 @@ static bool canUseFunctionForPartitionPruning(Oid funcoid);
 static bool yb_supports_run_time_pruning(PlannerInfo *root,
 										 RelOptInfo *parentrel);
 static int	yb_step_num_key_values(GeneratePruningStepsContext *context,
-								   int step_id);
+								   int step_id, int batch_paramid);
+static bool yb_contains_param_walker(Node *node, int *paramid);
 
 /*
  * make_partition_pruneinfo
@@ -4089,6 +4090,8 @@ typedef struct YbOtherRelVarsContext
 {
 	PlannerInfo *root;
 	Relids		relids;			/* the rels whose Vars stay */
+	int			paramid;		/* the id of the Params made */
+	int			batch_paramid;	/* the id of the Params of a batched clause */
 } YbOtherRelVarsContext;
 
 /*
@@ -4100,7 +4103,9 @@ typedef struct YbOtherRelVarsContext
  *
  * As there, a batched clause becomes an equality with any element of an
  * array.  The array gets two elements here: pruning steps each element of an
- * array on its own, whatever their number.
+ * array on its own, whatever their number.  The Params in the elements get
+ * context->batch_paramid in place of context->paramid, so that the steps
+ * that look up the values of the batch can be told apart.
  */
 static Node *
 yb_other_rel_vars_to_params_mutator(Node *node, YbOtherRelVarsContext *context)
@@ -4129,8 +4134,11 @@ yb_other_rel_vars_to_params_mutator(Node *node, YbOtherRelVarsContext *context)
 		{
 			YbBatchedExpr *bexpr = (YbBatchedExpr *) lsecond(opexpr->args);
 			Node	   *value = (Node *) bexpr->orig_expr;
+			int			paramid = context->paramid;
 
+			context->paramid = context->batch_paramid;
 			value = yb_other_rel_vars_to_params_mutator(value, context);
+			context->paramid = paramid;
 			return (Node *) yb_make_batched_saop(opexpr,
 												 list_make2(value,
 															copyObject(value)));
@@ -4142,7 +4150,7 @@ yb_other_rel_vars_to_params_mutator(Node *node, YbOtherRelVarsContext *context)
 		Param	   *param = makeNode(Param);
 
 		param->paramkind = PARAM_EXEC;
-		param->paramid = 0;
+		param->paramid = context->paramid;
 		param->paramtype = exprType(node);
 		param->paramtypmod = exprTypmod(node);
 		param->paramcollid = exprCollation(node);
@@ -4159,6 +4167,8 @@ yb_other_rel_vars_to_params_mutator(Node *node, YbOtherRelVarsContext *context)
  *	  The number of partition key values that pruning step 'step_id' of
  *	  'context' looks up, each of which leaves at most one partition of
  *	  context->rel.  0 when the step may leave any number of partitions.
+ *	  With a 'batch_paramid' of 0 or more, only the values that contain a
+ *	  Param of that id count.
  *
  * A base step looks up one value when it has an equality for the whole
  * partition key: the bound search then finds the one partition that accepts
@@ -4168,7 +4178,8 @@ yb_other_rel_vars_to_params_mutator(Node *node, YbOtherRelVarsContext *context)
  * partitions of them all.
  */
 static int
-yb_step_num_key_values(GeneratePruningStepsContext *context, int step_id)
+yb_step_num_key_values(GeneratePruningStepsContext *context, int step_id,
+					   int batch_paramid)
 {
 	PartitionPruneStep *step = list_nth(context->steps, step_id);
 	int			result = 0;
@@ -4177,6 +4188,10 @@ yb_step_num_key_values(GeneratePruningStepsContext *context, int step_id)
 	{
 		PartitionPruneStepOp *opstep = (PartitionPruneStepOp *) step;
 		PartitionScheme part_scheme = context->rel->part_scheme;
+
+		if (batch_paramid >= 0 &&
+			!yb_contains_param_walker((Node *) opstep->exprs, &batch_paramid))
+			return 0;
 
 		/*
 		 * gen_prune_steps_from_opexps() makes a hash step only with a value
@@ -4197,7 +4212,8 @@ yb_step_num_key_values(GeneratePruningStepsContext *context, int step_id)
 		foreach(lc, cstep->source_stepids)
 		{
 			int			nvalues = yb_step_num_key_values(context,
-														 lfirst_int(lc));
+														 lfirst_int(lc),
+														 batch_paramid);
 
 			if (cstep->combineOp == PARTPRUNE_COMBINE_UNION)
 			{
@@ -4226,6 +4242,11 @@ yb_step_num_key_values(GeneratePruningStepsContext *context, int step_id)
  * by Params that stand for them, and a batched clause counts as two values
  * (yb_other_rel_vars_to_params_mutator).
  *
+ * With 'batched', only the values of the batch count.  A step that looks up
+ * a constant, or a value of an outer row that is not batched, leaves the
+ * same partitions for every batch, so those partitions run for each batch
+ * whatever its values.
+ *
  * As in make_partition_pruneinfo(), the partitioned tables between a subpath
  * and 'parentrel' each prune their own partitions, by the steps that
  * make_partitionedrel_pruneinfo() generates for per-scan pruning.  The result
@@ -4234,7 +4255,7 @@ yb_step_num_key_values(GeneratePruningStepsContext *context, int step_id)
  */
 int
 yb_exec_pruning_num_key_values(PlannerInfo *root, RelOptInfo *parentrel,
-							   List *subpaths, List *prunequal)
+							   List *subpaths, List *prunequal, bool batched)
 {
 	YbOtherRelVarsContext mcontext;
 	Bitmapset  *checked_relids = NULL;
@@ -4244,8 +4265,14 @@ yb_exec_pruning_num_key_values(PlannerInfo *root, RelOptInfo *parentrel,
 	if (!yb_supports_run_time_pruning(root, parentrel))
 		return 0;
 
+	/*
+	 * Ids that no Param of the query has: one for the Params of the batch and
+	 * another for the other Params that stand for values.
+	 */
 	mcontext.root = root;
 	mcontext.relids = parentrel->relids;
+	mcontext.paramid = list_length(root->glob->paramExecTypes);
+	mcontext.batch_paramid = mcontext.paramid + 1;
 	prunequal = (List *)
 		yb_other_rel_vars_to_params_mutator((Node *) prunequal, &mcontext);
 
@@ -4281,7 +4308,9 @@ yb_exec_pruning_num_key_values(PlannerInfo *root, RelOptInfo *parentrel,
 			if (context.contradictory || context.steps == NIL)
 				return 0;
 			nvalues = yb_step_num_key_values(&context,
-											 list_length(context.steps) - 1);
+											 list_length(context.steps) - 1,
+											 batched ?
+											 mcontext.batch_paramid : -1);
 			if (nvalues == 0)
 				return 0;
 
@@ -4291,4 +4320,20 @@ yb_exec_pruning_num_key_values(PlannerInfo *root, RelOptInfo *parentrel,
 	}
 
 	return result;
+}
+
+/*
+ * yb_contains_param_walker
+ *	  Whether 'node' contains a PARAM_EXEC Param of id *paramid.
+ */
+static bool
+yb_contains_param_walker(Node *node, int *paramid)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Param))
+		return ((Param *) node)->paramkind == PARAM_EXEC &&
+			((Param *) node)->paramid == *paramid;
+	return expression_tree_walker(node, yb_contains_param_walker,
+								  (void *) paramid);
 }

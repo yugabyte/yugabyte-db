@@ -86,6 +86,7 @@ extern Bitmapset *get_matching_partitions(PartitionPruneContext *context,
 extern int	yb_exec_pruning_num_key_values(struct PlannerInfo *root,
 										   struct RelOptInfo *parentrel,
 										   List *subpaths,
-										   List *prunequal);
+										   List *prunequal,
+										   bool batched);
 
 #endif							/* PARTPRUNE_H */
