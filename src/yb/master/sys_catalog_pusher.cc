@@ -553,7 +553,6 @@ void SysCatalogPusher::Run() {
     std::lock_guard lock(cycle_mutex_);
     // The cycle certifies a safe time at or above the pending floor only if the clock is close to
     // it; see Certify.
-    const auto cycle_start = SteadyClock::now();
     auto result = DoRunCycle(/* skip_if_wal_unchanged = */ !wanted, pending_floor);
     const auto cycle_end = SteadyClock::now();
     if (wanted) {
@@ -589,12 +588,14 @@ void SysCatalogPusher::Run() {
         pending_floor = HybridTime::kInvalid;
         pending_floor_time = SteadyClock::time_point::max();
       } else {
-        // The safe time of a cycle is close to this master's clock at the start of the cycle, so
-        // the clock reaches the floor this long after the start, which can be before the end.
-        const auto behind_micros = pending_floor.GetPhysicalValueMicros() -
-                                   (*result)->safe_time.GetPhysicalValueMicros();
+        // How long until this master's clock reaches the floor. Taken from the clock: a catalog
+        // write in progress holds the safe time of a cycle back from it.
+        const auto tablet_peer = catalog_manager_.tablet_peer();
+        const auto now = tablet_peer ? tablet_peer->clock_ptr()->Now() : pending_floor;
+        const auto behind_micros = now < pending_floor
+            ? pending_floor.GetPhysicalValueMicros() - now.GetPhysicalValueMicros() : 0;
         pending_floor_time = std::max(
-            cycle_start + std::chrono::microseconds(behind_micros + 1),
+            SteadyClock::now() + std::chrono::microseconds(behind_micros + 1),
             cycle_end + FLAGS_local_catalog_push_min_cycle_interval_ms * 1ms);
       }
     }
