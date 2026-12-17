@@ -1382,11 +1382,9 @@ Status CdcsdkManager::ProcessSysCatalogChanges(
   // Which tables are in a scope follows from these catalog tables. Any change to one of them is
   // taken as a possible change to that, and the tables in scope are read again as of its commit
   // time. A change is not interpreted: that would need the publications each table is in.
-  // pg_inherits is not among them: a partition that is created, attached or detached has its row
-  // in pg_class changed by the same transaction.
   const auto database_oid = VERIFY_RESULT(GetPgsqlDatabaseOid(stream->namespace_id()));
   // Built for the first change only: most responses have none.
-  std::optional<std::array<TableId, 3>> catalog_table_ids;
+  std::optional<std::array<TableId, kPublicationCatalogTableOids.size()>> catalog_table_ids;
   std::set<uint64_t> commit_times;
   for (const auto& record : resp.cdc_sdk_proto_records()) {
     const auto& row = record.row_message();
@@ -1397,10 +1395,10 @@ Status CdcsdkManager::ProcessSysCatalogChanges(
       continue;
     }
     if (!catalog_table_ids) {
-      catalog_table_ids = {
-          GetPgsqlTableId(database_oid, kPgPublicationOid),
-          GetPgsqlTableId(database_oid, kPgPublicationRelOid),
-          GetPgsqlTableId(database_oid, kPgClassTableOid)};
+      catalog_table_ids.emplace();
+      std::ranges::transform(
+          kPublicationCatalogTableOids, catalog_table_ids->begin(),
+          [database_oid](uint32_t table_oid) { return GetPgsqlTableId(database_oid, table_oid); });
     }
     if (std::ranges::find(*catalog_table_ids, row.table_id()) != catalog_table_ids->end()) {
       commit_times.insert(row.commit_time());

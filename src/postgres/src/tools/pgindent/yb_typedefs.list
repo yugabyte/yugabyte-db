@@ -209,6 +209,7 @@ YbQueryDiagnosticsPgss
 YbQueryDiagnosticsStatusType
 YbQueryState
 YbRange
+YbReaderReplicaIdentity
 YbRegisterOuterMatchFn_t
 YbRelationAttrsProcessingState
 YbRemovedAclKind

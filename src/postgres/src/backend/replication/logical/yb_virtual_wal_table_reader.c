@@ -25,13 +25,16 @@
  *   commit_time         bigint   commit hybrid time of the transaction
  *   record_time         bigint   hybrid time of the record's write
  *   write_id            bigint   position of the write within its transaction
- *   transaction_id      uuid     only to order rows, nil for a single shard transaction
+ *   transaction_id      uuid     nil for a single shard transaction
  *   relfilenode         oid      only to order rows, which tells apart the old and
  *                                new DocDB tables of a rewrite
  *   table_oid           oid      the OID of the changed table, which a rewrite keeps
  *   row_ybctid          bytea    only to order rows
  *   op                  char(1)  'I', 'U' or 'D'
  *   before, after       bytea    a serialized CdcTableImagePB, or NULL
+ *   aborted_subtxns     bytea    the subtransactions of the transaction rolled
+ *                                back to a savepoint, as little endian uint32s
+ *                                of a SubtxnSetPB, or NULL
  *
  * An image has an entry per column, by attribute number, with the type OID of the column (0 for a
  * type that has none, which is looked up in the relation) and the column's QLValuePB, absent for a
@@ -51,9 +54,12 @@
  * its CDC safe time (YBCPgGetCdcSafeTime). The safe time is fetched before the snapshot of a query
  * is taken, so that the query sees the rows that the safe time covers.
  *
- * TODO: The table has no schema changes in it, so records are decoded against the current catalog
- * rather than the one at their commit time. A row written before an ALTER TABLE and streamed after
- * it is decoded with the new schema. See the TODO in InitVirtualWal.
+ * A transaction that mixes DDL and DML is decoded as the virtual WAL decodes it with
+ * yb_enable_replication_slot_transactional_ddl, which the walsender requires: each DML record
+ * carries its record time and DocDB transaction id, so the decoder reads the catalog as of the
+ * record, through the transaction's intents on the sys catalog tablet, which its poller retains
+ * until the slot confirms the transaction. The catalog rows of a commit group become DDL and
+ * publication refresh records at their position in the group.
  *
  * The table is hash partitioned on bucket_id, and the pollers write it with raw DocDB operations
  * that do not maintain a secondary index, so the primary key is the only fast access path. A query
@@ -66,17 +72,29 @@
 
 #include "postgres.h"
 
+#include "access/genam.h"
 #include "access/htup_details.h"
+#include "access/stratnum.h"
+#include "access/table.h"
+#include "access/transam.h"
 #include "access/xact.h"
+#include "catalog/pg_attribute.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_publication.h"
+#include "catalog/pg_publication_rel.h"
 #include "catalog/yb_type.h"
 #include "executor/spi.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "pg_yb_utils.h"
+#include "replication/slot.h"
 #include "replication/yb_virtual_wal_table_reader.h"
 #include "utils/builtins.h"
+#include "utils/fmgroids.h"
+#include "utils/hsearch.h"
 #include "utils/memutils.h"
+#include "utils/rel.h"
+#include "utils/relcache.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
@@ -109,9 +127,15 @@
 
 #define YB_HYBRID_TIME_LOGICAL_BITS 12
 
+/*
+ * The transaction id is read as the text form of DocDB's TransactionId, NULL
+ * for a single shard write. It has no alias, so the ORDER BY still sorts by
+ * the uuid column.
+ */
 #define YB_TABLE_READER_SELECT \
-	"SELECT commit_time, record_time, table_oid, op::\"char\", before, after " \
-	"FROM public.pg_yb_cdc_changes "
+	"SELECT commit_time, record_time, table_oid, op::\"char\", before, after, " \
+	"NULLIF(transaction_id, '00000000-0000-0000-0000-000000000000')::text, " \
+	"aborted_subtxns FROM public.pg_yb_cdc_changes "
 
 #define YB_TABLE_READER_ORDER_BY \
 	"ORDER BY commit_time, record_time, write_id, transaction_id, relfilenode, " \
@@ -127,11 +151,44 @@
 #define YB_COL_OP 4
 #define YB_COL_BEFORE 5
 #define YB_COL_AFTER 6
+#define YB_COL_TRANSACTION_ID 7
+#define YB_COL_ABORTED_SUBTXNS 8
 
 static bool yb_reader_active = false;
 
 static Oid *yb_reader_table_oids = NULL;
 static int	yb_reader_num_tables = 0;
+/*
+ * table OID -> replica identity as of the pinned catalog, which a catalog
+ * refresh empties. See YbTableReaderReplicaIdentity.
+ */
+typedef struct YbReaderReplicaIdentity
+{
+	Oid			table_oid;
+	char		identity;
+} YbReaderReplicaIdentity;
+static HTAB *yb_reader_replica_identities = NULL;
+/* Where the table list lives, which a catalog refresh replaces. */
+static MemoryContext yb_reader_context = NULL;
+
+/*
+ * The table list from before the last catalog refresh is kept, since the
+ * commit group at the refresh can have changes of tables that are in only one
+ * of the two lists. The decoder decides on each of them with the catalog as of
+ * the change.
+ */
+static Oid *yb_reader_prev_table_oids = NULL;
+static int	yb_reader_prev_num_tables = 0;
+
+/*
+ * As the CDC service does for the virtual WAL, a batch stops before a commit
+ * group with a change to the catalog tables that a publication depends on, and
+ * the caller refreshes the catalog and the table list before the next batch.
+ * The catalog is refreshed for the changes up to yb_reader_catalog_refreshed_to.
+ */
+static bool yb_reader_needs_catalog_refresh = false;
+static uint64 yb_reader_catalog_change_time = 0;
+static uint64 yb_reader_catalog_refreshed_to = 0;
 
 /* The next query starts at the first commit group with at least this commit_time. */
 static uint64 yb_reader_next_commit_time = 0;
@@ -153,10 +210,19 @@ YbTableReaderInit(const Oid *table_oids, int num_tables,
 {
 	StringInfoData buckets;
 
-	yb_reader_num_tables = num_tables;
-	yb_reader_table_oids = palloc(sizeof(Oid) * Max(num_tables, 1));
-	memcpy(yb_reader_table_oids, table_oids, sizeof(Oid) * num_tables);
-	qsort(yb_reader_table_oids, num_tables, sizeof(Oid), oid_cmp);
+	yb_reader_context = CurrentMemoryContext;
+	yb_reader_prev_table_oids = NULL;
+	yb_reader_prev_num_tables = 0;
+
+	/*
+	 * The caller pins the catalog just before the resume point, so that a
+	 * commit group at the resume point with a change to the catalog makes the
+	 * reader refresh at it, with the table list from before it kept for the
+	 * group (YbIsGroupTable).
+	 */
+	Assert(resume_commit_time > 0);
+	yb_reader_catalog_change_time = resume_commit_time - 1;
+	YbTableReaderSetTables(table_oids, num_tables);
 
 	yb_reader_next_commit_time = resume_commit_time;
 	yb_reader_next_xid = FirstNormalTransactionId;
@@ -178,11 +244,64 @@ YbTableReaderInit(const Oid *table_oids, int num_tables,
 }
 
 void
+YbTableReaderSetTables(const Oid *table_oids, int num_tables)
+{
+	MemoryContext old_context = MemoryContextSwitchTo(yb_reader_context);
+
+	if (yb_reader_prev_table_oids)
+		pfree(yb_reader_prev_table_oids);
+	yb_reader_prev_table_oids = yb_reader_table_oids;
+	yb_reader_prev_num_tables = yb_reader_num_tables;
+	yb_reader_num_tables = num_tables;
+	yb_reader_table_oids = palloc(sizeof(Oid) * Max(num_tables, 1));
+	memcpy(yb_reader_table_oids, table_oids, sizeof(Oid) * num_tables);
+	qsort(yb_reader_table_oids, num_tables, sizeof(Oid), oid_cmp);
+	MemoryContextSwitchTo(old_context);
+
+	/* The catalog moves with the table list. */
+	if (yb_reader_replica_identities)
+		hash_destroy(yb_reader_replica_identities);
+	{
+		HASHCTL		ctl;
+
+		memset(&ctl, 0, sizeof(ctl));
+		ctl.keysize = sizeof(Oid);
+		ctl.entrysize = sizeof(YbReaderReplicaIdentity);
+		ctl.hcxt = yb_reader_context;
+		yb_reader_replica_identities =
+			hash_create("yb table reader replica identities", 64, &ctl,
+						HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+
+	yb_reader_needs_catalog_refresh = false;
+	yb_reader_catalog_refreshed_to = yb_reader_catalog_change_time;
+}
+
+/*
+ * The catalog tables whose changes the CDC service refreshes the publication
+ * of a virtual WAL on, with transactional DDL: those that can change the
+ * tables of a publication (YBCIsPublicationCatalogTable), pg_attribute and the
+ * prpubid index of pg_publication_rel.
+ */
+static bool
+YbIsPublicationCatalogTable(Oid table_oid)
+{
+	return YBCIsPublicationCatalogTable(table_oid) ||
+		table_oid == AttributeRelationId ||
+		table_oid == PublicationRelPrpubidIndexId;
+}
+
+void
 YbTableReaderDestroy(void)
 {
 	/* Allocated in the virtual WAL context, which the caller deletes. */
 	yb_reader_table_oids = NULL;
 	yb_reader_num_tables = 0;
+	yb_reader_prev_table_oids = NULL;
+	yb_reader_prev_num_tables = 0;
+	yb_reader_replica_identities = NULL;
+	yb_reader_context = NULL;
+	yb_reader_needs_catalog_refresh = false;
 	yb_reader_window_query = yb_reader_group_query = NULL;
 	yb_reader_active = false;
 }
@@ -193,33 +312,163 @@ YbTableReaderIsActive(void)
 	return yb_reader_active;
 }
 
+/* Whether the pinned catalog has the table. */
+static bool
+YbTableInCatalog(Oid table_oid)
+{
+	return SearchSysCacheExists1(RELOID, ObjectIdGetDatum(table_oid));
+}
+
 /*
- * From pg_class rather than the slot, which has the replica identities of the
- * tables as of the slot's creation and none of a table created since, and
- * rather than the relcache, whose relreplident
- * YbGetRelationWithOverwrittenReplicaIdentity overwrites. The catalog is not
- * pinned, so this is the table's current replica identity, the one the pollers
- * wrote its images with while the schema does not change.
+ * Caches the replica identity of a table of a change. pgoutput cannot decode a
+ * change written with replica identity CHANGE. The table's identity is checked
+ * here, for a change, rather than for each table of the publication at a
+ * catalog refresh: a table created with CHANGE and altered right after would
+ * otherwise fail the stream at the refresh of its creation, with no change of
+ * it written with CHANGE.
+ */
+static void
+YbCacheReplicaIdentity(Oid table_oid, char identity)
+{
+	YbReaderReplicaIdentity *entry;
+
+	if (identity == YB_REPLICA_IDENTITY_CHANGE &&
+		strcmp(MyReplicationSlot->data.plugin.data, PG_OUTPUT_PLUGIN) == 0)
+		ereport(ERROR,
+				(errmsg("replica identity CHANGE (for table: %u) is not supported for output "
+						"plugin pgoutput", table_oid),
+				 errhint("Consider using output plugin yboutput instead. ")));
+
+	entry = hash_search(yb_reader_replica_identities, &table_oid, HASH_ENTER,
+						NULL);
+	entry->identity = identity;
+}
+
+/*
+ * The producer writes a change's images with the replica identity in force at
+ * the change's commit time. That is the one in the pinned catalog: an ALTER of
+ * the replica identity changes pg_class, at which the reader stops and moves
+ * the pin. The decoder reads the catalog as of each record instead, which
+ * inside a transaction that alters the replica identity is not the one the
+ * images were written with. So the identity is looked up
+ * once per pin, by YbReadBatch for the tables of its changes, and the decoder's
+ * lookups are served from that.
  */
 char
 YbTableReaderReplicaIdentity(Oid table_oid)
 {
+	YbReaderReplicaIdentity *entry;
 	HeapTuple	tuple;
 	char		replident;
 
+	entry = hash_search(yb_reader_replica_identities, &table_oid, HASH_FIND,
+						NULL);
+	if (entry)
+		return entry->identity;
+
+	/*
+	 * From pg_class rather than the relcache, whose relreplident
+	 * YbGetRelationWithOverwrittenReplicaIdentity overwrites.
+	 */
 	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(table_oid));
 	if (!HeapTupleIsValid(tuple))
 		elog(ERROR, "cache lookup failed for relation %u", table_oid);
 	replident = ((Form_pg_class) GETSTRUCT(tuple))->relreplident;
 	ReleaseSysCache(tuple);
+
+	YbCacheReplicaIdentity(table_oid, replident);
 	return replident;
+}
+
+/*
+ * The replica identity of the table in the catalog that the historical read
+ * context is set to. False if that catalog does not have the table. pg_class is
+ * scanned rather than looked up in the syscache, which would keep a negative
+ * entry that the decoder's lookups of the table would then hit.
+ */
+static bool
+YbScanReplicaIdentity(Oid table_oid, char *identity)
+{
+	Relation	pg_class;
+	ScanKeyData key;
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	bool		found;
+
+	pg_class = table_open(RelationRelationId, AccessShareLock);
+	ScanKeyInit(&key, Anum_pg_class_oid, BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(table_oid));
+	scan = systable_beginscan(pg_class, ClassOidIndexId, true /* indexOK */ ,
+							  NULL, 1, &key);
+	tuple = systable_getnext(scan);
+	found = HeapTupleIsValid(tuple);
+	if (found)
+		*identity = ((Form_pg_class) GETSTRUCT(tuple))->relreplident;
+	systable_endscan(scan);
+	table_close(pg_class, AccessShareLock);
+	return found;
+}
+
+/*
+ * Caches the replica identity of a table of the commit group at the catalog
+ * refresh that the reader read before the refresh. The group's transaction can
+ * have dropped it, so that the pinned catalog does not have it. Its changes
+ * were written with the identity from before the transaction, which is read as
+ * of just before the commit. The decoder still finds the table: it reads the
+ * catalog of each change through the transaction's intents.
+ */
+static void
+YbCacheReplicaIdentityOfGroupTable(Oid table_oid, uint64 commit_time)
+{
+	char		identity;
+	bool		found;
+
+	if (hash_search(yb_reader_replica_identities, &table_oid, HASH_FIND, NULL))
+		return;
+	found = YbScanReplicaIdentity(table_oid, &identity);
+	if (!found)
+	{
+		YBCSetHistoricalReadContext(commit_time - 1, PG_UINT64_MAX, "", NULL,
+									0);
+		found = YbScanReplicaIdentity(table_oid, &identity);
+		YBCSetHistoricalReadContext(yb_reader_catalog_refreshed_to,
+									PG_UINT64_MAX, "", NULL, 0);
+	}
+	if (!found)
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_TABLE),
+				 errmsg("table %u of a change in pg_yb_cdc_changes is not in the catalog as of " UINT64_FORMAT,
+						table_oid, commit_time - 1)));
+	YbCacheReplicaIdentity(table_oid, identity);
+}
+
+static bool
+YbTableListContains(const Oid *table_oids, int num_tables, Oid table_oid)
+{
+	return num_tables > 0 &&
+		bsearch(&table_oid, table_oids, num_tables, sizeof(Oid),
+				oid_cmp) != NULL;
 }
 
 static bool
 YbIsReaderTable(Oid table_oid)
 {
-	return bsearch(&table_oid, yb_reader_table_oids, yb_reader_num_tables,
-				   sizeof(Oid), oid_cmp) != NULL;
+	return YbTableListContains(yb_reader_table_oids, yb_reader_num_tables,
+							   table_oid);
+}
+
+/*
+ * Whether the changes of the table in the commit group are read: the group at
+ * the last catalog refresh also reads those of the tables from before it.
+ */
+static bool
+YbIsGroupTable(Oid table_oid, uint64 commit_time)
+{
+	if (YbIsReaderTable(table_oid))
+		return true;
+	return commit_time == yb_reader_catalog_refreshed_to &&
+		YbTableListContains(yb_reader_prev_table_oids,
+							yb_reader_prev_num_tables, table_oid);
 }
 
 static void
@@ -289,6 +538,170 @@ YbFillDmlRow(YbcPgRowMessage *row, HeapTuple tuple, TupleDesc tupdesc,
 }
 
 /*
+ * Adds the aborted subtransactions of the row's transaction to the batch, once
+ * per transaction. A commit group can have several transactions with the same
+ * commit time. sets has room for an entry per row of the batch.
+ */
+static void
+YbAddAbortedSubtxnSet(YbcPgChangeRecordBatch *batch, const YbcPgRowMessage *row,
+					  HeapTuple tuple, TupleDesc tupdesc)
+{
+	bool		isnull;
+	Datum		val;
+	bytea	   *bytes;
+	const unsigned char *data;
+	YbcPgAbortedSubtxnSet *entry;
+
+	if (!row->has_docdb_txn_id)
+		return;
+	val = SPI_getbinval(tuple, tupdesc, YB_COL_ABORTED_SUBTXNS, &isnull);
+	if (isnull)
+		return;
+	for (int i = 0; i < batch->aborted_subtxn_sets_count; i++)
+		if (strcmp(batch->aborted_subtxn_sets[i].docdb_txn_id,
+				   row->docdb_txn_id) == 0)
+			return;
+
+	bytes = DatumGetByteaPP(val);
+	if (VARSIZE_ANY_EXHDR(bytes) % sizeof(uint32_t) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("invalid aborted_subtxns in pg_yb_cdc_changes"),
+				 errdetail("transaction_id: %s", row->docdb_txn_id)));
+	entry = &batch->aborted_subtxn_sets[batch->aborted_subtxn_sets_count++];
+	strlcpy(entry->docdb_txn_id, row->docdb_txn_id,
+			sizeof(entry->docdb_txn_id));
+	entry->commit_time_ht = row->commit_time_ht;
+	data = (const unsigned char *) VARDATA_ANY(bytes);
+	entry->set_size = VARSIZE_ANY_EXHDR(bytes) / sizeof(uint32_t);
+	entry->set = palloc(sizeof(uint32_t) * Max(entry->set_size, 1));
+	for (int i = 0; i < entry->set_size; i++)
+		entry->set[i] = (uint32_t) data[4 * i] |
+			((uint32_t) data[4 * i + 1] << 8) |
+			((uint32_t) data[4 * i + 2] << 16) |
+			((uint32_t) data[4 * i + 3] << 24);
+}
+
+/*
+ * Reads an OID column of the image in the given column of the current SPI
+ * tuple. False if the image or the column is not there.
+ */
+static bool
+YbImageOid(HeapTuple tuple, TupleDesc tupdesc, int image_col, int attnum,
+		   void *values, Oid *oid)
+{
+	bool		isnull;
+	Datum		val = SPI_getbinval(tuple, tupdesc, image_col, &isnull);
+	bytea	   *image;
+	YbcPgDatumMessage *cols = NULL;
+	int			count = 0;
+
+	if (isnull)
+		return false;
+	image = DatumGetByteaPP(val);
+	HandleYBStatus(YBCPgCdcTableImagesToColumns(values, NULL, 0,
+												VARDATA_ANY(image),
+												VARSIZE_ANY_EXHDR(image),
+												&cols, &count));
+	for (int i = 0; i < count; i++)
+	{
+		uint64_t	datum = 0;
+		bool		datum_is_null = false;
+
+		if (cols[i].column_attr_num != attnum)
+			continue;
+		if (cols[i].after_op_is_null || cols[i].type_entity == NULL)
+			return false;
+		HandleYBStatus(YBCQLValueToDatum(cols[i].type_entity,
+										 cols[i].after_op_ql_value,
+										 &datum, &datum_is_null));
+		if (datum_is_null)
+			return false;
+		*oid = DatumGetObjectId((Datum) datum);
+		return true;
+	}
+	return false;
+}
+
+/*
+ * What a catalog row of a commit group stands for in the change stream, by the
+ * rules the virtual WAL follows with transactional DDL: a change to pg_class or
+ * pg_attribute of a table of the group is a DDL record for that table, and a
+ * change to the membership of a publication or to a publication is a
+ * publication refresh. UNKNOWN for a row that is neither. A DDL record whose
+ * table cannot be told is for InvalidOid, which makes the output plugin forget
+ * all its relations: more than needed, but correct.
+ */
+static YbcPgRowMessageAction
+YbCatalogRowAction(Oid catalog_oid, HeapTuple tuple, TupleDesc tupdesc,
+				   uint64 commit_time, void *values, Oid *table_oid)
+{
+	bool		isnull;
+	Datum		val = SPI_getbinval(tuple, tupdesc, YB_COL_OP, &isnull);
+	char		op = isnull ? '\0' : DatumGetChar(val);
+
+	*table_oid = InvalidOid;
+	switch (catalog_oid)
+	{
+		case RelationRelationId:
+		case AttributeRelationId:
+			if (op != 'I' && op != 'U' &&
+				(op != 'D' || catalog_oid != AttributeRelationId))
+				return YB_PG_ROW_MESSAGE_ACTION_UNKNOWN;
+			if (YbImageOid(tuple, tupdesc,
+						   op == 'D' ? YB_COL_BEFORE : YB_COL_AFTER,
+						   catalog_oid == RelationRelationId ?
+						   Anum_pg_class_oid : Anum_pg_attribute_attrelid,
+						   values, table_oid) &&
+				!YbIsGroupTable(*table_oid, commit_time))
+				return YB_PG_ROW_MESSAGE_ACTION_UNKNOWN;
+			return YB_PG_ROW_MESSAGE_ACTION_DDL;
+
+		case PublicationRelPrpubidIndexId:
+			/*
+			 * Written after its pg_publication_rel row, so a read at its
+			 * record time sees both. Any publication's, which only costs a
+			 * rebuild of the output plugin's publication info.
+			 */
+			if (op == 'I' || op == 'D')
+				return YB_PG_ROW_MESSAGE_ACTION_PUBLICATION_REFRESH;
+			return YB_PG_ROW_MESSAGE_ACTION_UNKNOWN;
+
+		case PublicationRelationId:
+			if (op == 'U')
+				return YB_PG_ROW_MESSAGE_ACTION_PUBLICATION_REFRESH;
+			return YB_PG_ROW_MESSAGE_ACTION_UNKNOWN;
+
+		default:
+			return YB_PG_ROW_MESSAGE_ACTION_UNKNOWN;
+	}
+}
+
+/*
+ * The historical read context pins the catalog that the decoder reads, at the
+ * last change to the catalog of the publication. pg_yb_cdc_changes is read as
+ * of now.
+ */
+static int
+YbQueryAsOfNow(const char *query, Datum *args, Oid *arg_types)
+{
+	volatile int ret = 0;
+
+	YBCPgSuspendHistoricalReadContext();
+	PG_TRY();
+	{
+		ret = SPI_execute_with_args(query, 2, arg_types, args, NULL,
+									true /* read_only */ , 0);
+	}
+	PG_FINALLY();
+	{
+		YBCPgResumeHistoricalReadContext();
+	}
+	PG_END_TRY();
+	return ret;
+}
+
+/*
  * Reads one query's worth of commit groups into batch. Returns false if the
  * table has nothing complete at or after the next commit_time.
  *
@@ -311,6 +724,8 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 	uint64		group_commit_time = 0;
 	uint64		last_commit_time = 0;
 	bool		group_open = false;
+	int			group_start_row = 0;
+	int			group_start_sets = 0;
 	int			nrows = 0;
 	TransactionId xid = InvalidTransactionId;
 	uint64_t	safe_time = 0;
@@ -349,8 +764,7 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 
 		args[0] = Int64GetDatum((int64) yb_reader_next_commit_time);
 		args[1] = Int64GetDatum((int64) window_end);
-		ret = SPI_execute_with_args(yb_reader_window_query, 2, arg_types, args,
-									NULL, true /* read_only */ , 0);
+		ret = YbQueryAsOfNow(yb_reader_window_query, args, arg_types);
 		if (ret != SPI_OK_SELECT)
 			elog(ERROR, "querying pg_yb_cdc_changes failed: %d", ret);
 
@@ -426,8 +840,7 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 			SPI_freetuptable(SPI_tuptable);
 			args[0] = Int64GetDatum((int64) first_ct);
 			args[1] = Int64GetDatum((int64) first_ct + 1);
-			ret = SPI_execute_with_args(yb_reader_group_query, 2, arg_types,
-										args, NULL, true /* read_only */ , 0);
+			ret = YbQueryAsOfNow(yb_reader_group_query, args, arg_types);
 			if (ret != SPI_OK_SELECT)
 				elog(ERROR, "querying pg_yb_cdc_changes failed: %d", ret);
 			MemoryContextSwitchTo(caller_context);
@@ -446,8 +859,22 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 		Assert(nusable > 0);
 	}
 
+	/*
+	 * The lookups below are of the pinned catalog. The decoder leaves the
+	 * historical read context of the last record that it decoded, which can be
+	 * part way into the transaction at the pin. pg_class does not change
+	 * between the pin and the next change to it, at which the reader stops,
+	 * and the decoder resets the caches after a transaction with DDL, so the
+	 * caches filled since the pin hold the pinned catalog.
+	 */
+	YBCSetHistoricalReadContext(yb_reader_catalog_refreshed_to,
+								PG_UINT64_MAX, "", NULL, 0);
+
 	/* Worst case, every row is its own commit group: BEGIN, change, COMMIT. */
 	batch->rows = palloc0(sizeof(YbcPgRowMessage) * nusable * 3);
+	batch->aborted_subtxn_sets =
+		palloc(sizeof(YbcPgAbortedSubtxnSet) * Max(nusable, 1));
+	batch->aborted_subtxn_sets_count = 0;
 
 	for (uint64 i = 0; i < nusable; i++)
 	{
@@ -457,6 +884,11 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 		Datum		val;
 		uint64		commit_time;
 		Oid			table_oid;
+		YbcPgRowMessageAction catalog_action = YB_PG_ROW_MESSAGE_ACTION_UNKNOWN;
+		Oid			ddl_table_oid = InvalidOid;
+		YbcPgRowMessage *row;
+		Datum		txn_id;
+		bool		txn_id_isnull;
 
 		val = SPI_getbinval(tuple, tupdesc, YB_COL_COMMIT_TIME, &isnull);
 		Assert(!isnull);
@@ -473,13 +905,63 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 		val = SPI_getbinval(tuple, tupdesc, YB_COL_TABLE_OID, &isnull);
 		Assert(!isnull);
 		table_oid = DatumGetObjectId(val);
-		if (!YbIsReaderTable(table_oid))
-			continue;
-		if (!SearchSysCacheExists1(RELOID, ObjectIdGetDatum(table_oid)))
-			ereport(ERROR,
-					(errcode(ERRCODE_UNDEFINED_TABLE),
-					 errmsg("table %u of a change in pg_yb_cdc_changes is not in the catalog",
-							table_oid)));
+
+		/*
+		 * A change to the catalog of the publication, or of a table that the
+		 * pinned catalog does not have yet: one created in this group, whose
+		 * first change can sort before the group's pg_class row. The group is
+		 * decoded only after the catalog is moved to its commit time. Drop what
+		 * this batch has of it.
+		 */
+		if (commit_time > yb_reader_catalog_refreshed_to &&
+			(YbIsPublicationCatalogTable(table_oid) ||
+			 !YbTableInCatalog(table_oid)))
+		{
+			if (group_open)
+			{
+				nrows = group_start_row;
+				batch->aborted_subtxn_sets_count = group_start_sets;
+				group_open = false;
+			}
+			yb_reader_next_commit_time = commit_time;
+			yb_reader_catalog_change_time = commit_time;
+			yb_reader_needs_catalog_refresh = true;
+			break;
+		}
+		txn_id = SPI_getbinval(tuple, tupdesc, YB_COL_TRANSACTION_ID,
+							   &txn_id_isnull);
+		if (YbIsPublicationCatalogTable(table_oid))
+		{
+			catalog_action = YbCatalogRowAction(table_oid, tuple, tupdesc,
+												commit_time, batch->response,
+												&ddl_table_oid);
+			if (catalog_action == YB_PG_ROW_MESSAGE_ACTION_UNKNOWN)
+				continue;
+
+			/*
+			 * The decoder reads the catalog of a DDL record through the
+			 * intents of its transaction. A catalog change without one is a
+			 * single shard write, which the catalog refresh before the group
+			 * has read.
+			 */
+			if (catalog_action == YB_PG_ROW_MESSAGE_ACTION_DDL && txn_id_isnull)
+				continue;
+		}
+		else
+		{
+			if (!YbIsGroupTable(table_oid, commit_time))
+				continue;
+			if (!YbIsReaderTable(table_oid))
+				YbCacheReplicaIdentityOfGroupTable(table_oid, commit_time);
+			else if (!YbTableInCatalog(table_oid))
+				ereport(ERROR,
+						(errcode(ERRCODE_UNDEFINED_TABLE),
+						 errmsg("table %u of a change in pg_yb_cdc_changes is not in the catalog as of " UINT64_FORMAT,
+								table_oid, yb_reader_catalog_refreshed_to)));
+			else
+				/* For the decoder, as of the pin. */
+				(void) YbTableReaderReplicaIdentity(table_oid);
+		}
 
 		if (!group_open)
 		{
@@ -488,12 +970,36 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 			xid = yb_reader_next_xid++;
 			if (yb_reader_next_xid < FirstNormalTransactionId)
 				yb_reader_next_xid = FirstNormalTransactionId;
+			group_start_row = nrows;
+			group_start_sets = batch->aborted_subtxn_sets_count;
 			YbInitRow(&batch->rows[nrows++], YB_PG_ROW_MESSAGE_ACTION_BEGIN,
 					  commit_time, 0, xid);
 		}
 
-		YbFillDmlRow(&batch->rows[nrows++], tuple, tupdesc, commit_time,
-					 table_oid, xid, batch->response);
+		row = &batch->rows[nrows];
+		if (catalog_action != YB_PG_ROW_MESSAGE_ACTION_UNKNOWN)
+		{
+			val = SPI_getbinval(tuple, tupdesc, YB_COL_RECORD_TIME, &isnull);
+			YbInitRow(row, catalog_action, commit_time,
+					  isnull ? 0 : DatumGetInt64(val), xid);
+			row->table_oid = ddl_table_oid;
+		}
+		else
+			YbFillDmlRow(row, tuple, tupdesc, commit_time, table_oid, xid,
+						 batch->response);
+		/*
+		 * For the decoder's catalog reads through the transaction's intents. A
+		 * single shard write has none: its catalog is the one at its commit
+		 * time.
+		 */
+		if (!txn_id_isnull)
+		{
+			text_to_cstring_buffer(DatumGetTextPP(txn_id), row->docdb_txn_id,
+								   sizeof(row->docdb_txn_id));
+			row->has_docdb_txn_id = true;
+		}
+		YbAddAbortedSubtxnSet(batch, row, tuple, tupdesc);
+		nrows++;
 	}
 
 	if (group_open)
@@ -503,9 +1009,11 @@ YbReadBatch(YbcPgChangeRecordBatch *batch)
 
 	/*
 	 * A batch that is not full has every row of the window, so the next query
-	 * starts after it. A full one stops after its last whole group.
+	 * starts after it. A full one stops after its last whole group. A batch
+	 * that stopped at a change to the catalog starts again at that change.
 	 */
-	yb_reader_next_commit_time = full ? last_commit_time + 1 : window_end;
+	if (!yb_reader_needs_catalog_refresh)
+		yb_reader_next_commit_time = full ? last_commit_time + 1 : window_end;
 
 	SPI_finish();
 	PopActiveSnapshot();
@@ -538,6 +1046,8 @@ YbReadBatchWithRestarts(YbcPgChangeRecordBatch *batch)
 		/* A failed read may have moved these past rows it never returned. */
 		const uint64 next_commit_time = yb_reader_next_commit_time;
 		const TransactionId next_xid = yb_reader_next_xid;
+		const bool	needs_catalog_refresh = yb_reader_needs_catalog_refresh;
+		const uint64 catalog_change_time = yb_reader_catalog_change_time;
 
 		PG_TRY();
 		{
@@ -563,8 +1073,14 @@ YbReadBatchWithRestarts(YbcPgChangeRecordBatch *batch)
 				pfree(batch->rows);
 			batch->rows = NULL;
 			batch->row_count = 0;
+			if (batch->aborted_subtxn_sets)
+				pfree(batch->aborted_subtxn_sets);
+			batch->aborted_subtxn_sets = NULL;
+			batch->aborted_subtxn_sets_count = 0;
 			yb_reader_next_commit_time = next_commit_time;
 			yb_reader_next_xid = next_xid;
+			yb_reader_needs_catalog_refresh = needs_catalog_refresh;
+			yb_reader_catalog_change_time = catalog_change_time;
 			restart = true;
 		}
 		PG_END_TRY();
@@ -600,13 +1116,26 @@ YbTableReaderGetChanges(void)
 	 * Each read allocates its rows in this context, which is reset only once
 	 * a batch is consumed, so free those of an empty read.
 	 */
-	while (YbReadBatchWithRestarts(batch) && batch->row_count == 0)
+	while (YbReadBatchWithRestarts(batch) && batch->row_count == 0 &&
+		   !yb_reader_needs_catalog_refresh)
 	{
 		if (batch->rows)
 		{
 			pfree(batch->rows);
 			batch->rows = NULL;
 		}
+	}
+
+	/*
+	 * A stop before a change to the catalog of the publication is reported as
+	 * a CDC service response reports a publication refresh, with no record
+	 * time: the caller moves the catalog to the change and passes the
+	 * publication's tables as of then to YbTableReaderSetTables.
+	 */
+	if (yb_reader_needs_catalog_refresh)
+	{
+		batch->needs_publication_table_list_refresh = true;
+		batch->publication_refresh_time = yb_reader_catalog_change_time;
 	}
 
 	return batch;

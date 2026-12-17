@@ -25,7 +25,10 @@
 
 #include <inttypes.h>
 
+#include "access/genam.h"
+#include "access/table.h"
 #include "access/xact.h"
+#include "catalog/pg_index.h"
 #include "catalog/pg_publication.h"
 #include "commands/yb_cmds.h"
 #include "miscadmin.h"
@@ -34,7 +37,9 @@
 #include "replication/walsender_private.h"
 #include "replication/yb_virtual_wal_client.h"
 #include "replication/yb_virtual_wal_table_reader.h"
+#include "utils/builtins.h"
 #include "utils/catcache.h"
+#include "utils/fmgroids.h"
 #include "utils/inval.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
@@ -147,9 +152,11 @@ static List *unacked_transactions = NIL;
  */
 static YbcReplicationSlotHashRange *slot_hash_range = NULL;
 
-static List *YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables);
+static List *YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables,
+						  bool missing_ok);
 static List *YBCGetTablesWithRetryIfNeeded(List *publication_names,
 										   bool *yb_is_pub_all_tables,
+										   bool missing_ok,
 										   bool *skip_setting_yb_read_time);
 static void YBCRemoveTablesWithoutPrimaryKeyIfNotAllowedBySlot(List **tables);
 
@@ -416,7 +423,8 @@ YBCDestroyVirtualWal()
 }
 
 static List *
-YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables)
+YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables,
+			 bool missing_ok)
 {
 	List	   *yb_publications;
 	List	   *tables;
@@ -426,7 +434,7 @@ YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables)
 	if (publication_names != NIL)
 	{
 		yb_publications =
-			YBGetPublicationsByNames(publication_names, false /* missing_ok */ );
+			YBGetPublicationsByNames(publication_names, missing_ok);
 
 		tables = yb_pg_get_publications_tables(yb_publications, yb_is_pub_all_tables,
 											   true /* yb_expand_all_tables_pub */ );
@@ -450,14 +458,14 @@ YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables)
 
 static List *
 YBCGetTablesWithRetryIfNeeded(List *publication_names, bool *yb_is_pub_all_tables,
-							  bool *skip_setting_yb_read_time)
+							  bool missing_ok, bool *skip_setting_yb_read_time)
 {
 	List	   *tables;
 	MemoryContext caller_context = CurrentMemoryContext;
 
 	PG_TRY();
 	{
-		tables = YBCGetTables(publication_names, yb_is_pub_all_tables);
+		tables = YBCGetTables(publication_names, yb_is_pub_all_tables, missing_ok);
 	}
 	PG_CATCH();
 	{
@@ -488,7 +496,7 @@ YBCGetTablesWithRetryIfNeeded(List *publication_names, bool *yb_is_pub_all_table
 		if (skip_setting_yb_read_time)
 			*skip_setting_yb_read_time = true;
 
-		tables = YBCGetTables(publication_names, yb_is_pub_all_tables);
+		tables = YBCGetTables(publication_names, yb_is_pub_all_tables, missing_ok);
 	}
 	PG_END_TRY();
 
@@ -500,26 +508,57 @@ YBCGetTablesWithRetryIfNeeded(List *publication_names, bool *yb_is_pub_all_table
 	return tables;
 }
 
+/*
+ * A YB table has a primary key exactly when pg_index has a primary key index
+ * for it: the primary key is the table's DocDB key, and a table without one is
+ * keyed on ybrowid. One scan of pg_index, as of the catalog snapshot that the
+ * caller has set, answers for every table. Opening each table instead would
+ * rebuild its relcache entry, which the table reader's refresh at each change
+ * to the catalog of the publication has just invalidated.
+ */
 static void
 YBCRemoveTablesWithoutPrimaryKeyIfNotAllowedBySlot(List **tables)
 {
-	if (MyReplicationSlot->data.yb_allow_tables_without_primary_key)
-		return;
-
+	Relation	index_rel;
+	ScanKeyData key;
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	Oid		   *pk_tables;
+	int			num_pk_tables = 0;
+	int			max_pk_tables = 64;
 	ListCell   *lc;
 
-	foreach (lc, *tables)
-	{
-		Oid table_oid = lfirst_oid(lc);
-		Relation rel = RelationIdGetRelation(table_oid);
-		bool has_pk = false;
+	if (MyReplicationSlot->data.yb_allow_tables_without_primary_key ||
+		*tables == NIL)
+		return;
 
-		Assert(RelationIsValid(rel));
-		has_pk = YBGetTablePrimaryKeyBms(rel) != NULL;
-		RelationClose(rel);
-		if (!has_pk)
+	pk_tables = palloc(sizeof(Oid) * max_pk_tables);
+	index_rel = table_open(IndexRelationId, AccessShareLock);
+	ScanKeyInit(&key, Anum_pg_index_indisprimary, BTEqualStrategyNumber,
+				F_BOOLEQ, BoolGetDatum(true));
+	scan = systable_beginscan(index_rel, InvalidOid, false, NULL, 1, &key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		if (num_pk_tables == max_pk_tables)
+		{
+			max_pk_tables *= 2;
+			pk_tables = repalloc(pk_tables, sizeof(Oid) * max_pk_tables);
+		}
+		pk_tables[num_pk_tables++] = ((Form_pg_index) GETSTRUCT(tuple))->indrelid;
+	}
+	systable_endscan(scan);
+	table_close(index_rel, AccessShareLock);
+
+	qsort(pk_tables, num_pk_tables, sizeof(Oid), oid_cmp);
+	foreach(lc, *tables)
+	{
+		Oid			table_oid = lfirst_oid(lc);
+
+		if (bsearch(&table_oid, pk_tables, num_pk_tables, sizeof(Oid),
+					oid_cmp) == NULL)
 			*tables = foreach_delete_current(*tables, lc);
 	}
+	pfree(pk_tables);
 }
 
 static void
@@ -589,21 +628,38 @@ InitVirtualWal(List *publication_names,
 	Oid		   *yb_publication_oids;
 	bool		yb_is_pub_all_tables = false;
 	bool		skip_setting_yb_read_time = false;
+	XLogRecPtr	resume_commit_time;
 
 	/*
-	 * The table reader reads current rows of pg_yb_cdc_changes, which a pinned
-	 * yb_read_time would hide, so it does not pin one. The decoder then uses
-	 * the current catalog instead of the one at each record's commit time.
-	 *
-	 * TODO: Pin the catalog as the CDC service path does, at the slot's initial
-	 * record, and let YBHandleRelcacheRefresh move it forward on a DDL record.
-	 * That needs two things first: reads of pg_yb_cdc_changes as of now while
-	 * yb_read_time is pinned (a data counterpart of yb_read_time_skip_catalog
-	 * in pggate), and a DDL record in the table that the reader turns into
-	 * YB_PG_ROW_MESSAGE_ACTION_DDL with the table_oid and commit time.
+	 * A HYBRID_TIME LSN is a commit time. An ack persists as restart_lsn the
+	 * commit time of the last transaction the client flushed plus 1, and as
+	 * record_id_commit_time that transaction's commit time. A slot that was
+	 * never acked has its consistent snapshot time there, and its snapshot has
+	 * the changes that commit at that time. So the table reader starts after
+	 * record_id_commit_time, and at the confirmed flush if that is later: the
+	 * decoder skips only what commits below it.
+	 */
+	resume_commit_time =
+		Max(Max(MyReplicationSlot->data.restart_lsn,
+				MyReplicationSlot->data.confirmed_flush),
+			MyReplicationSlot->data.yb_initial_record_commit_time_ht + 1);
+
+	/*
+	 * The table reader pins the catalog just before where it resumes, and
+	 * moves it to the commit time of each change to the catalog of the
+	 * publication that it reads, through the publication refresh in
+	 * YBCReadRecord. Just before, so that a commit group at
+	 * the resume point with a change to the catalog is refreshed at, as it
+	 * would have been had the walsender not restarted. It reads
+	 * pg_yb_cdc_changes itself as of now.
 	 */
 	if (use_table_reader)
-		elog(DEBUG2, "Not pinning the catalog snapshot for the table reader");
+	{
+		elog(DEBUG2,
+			 "Setting catalog snapshot to just before the table reader's resume point " UINT64_FORMAT,
+			 resume_commit_time);
+		YbSetVirtualWalCatalogSnapshot(resume_commit_time - 1, PG_UINT64_MAX, "");
+	}
 	else if (MyReplicationSlot->data.yb_detect_publication_changes_implicitly)
 	{
 		elog(DEBUG2,
@@ -643,6 +699,7 @@ InitVirtualWal(List *publication_names,
 	 * should be set and we will fetch the tables in publication as of now.
 	 */
 	tables = YBCGetTablesWithRetryIfNeeded(publication_names, &yb_is_pub_all_tables,
+										   false /* missing_ok */ ,
 										   &skip_setting_yb_read_time);
 
 	yb_publication_oids = YBGetPublicationOidsByNames(publication_names);
@@ -663,33 +720,13 @@ InitVirtualWal(List *publication_names,
 	if (use_table_reader)
 	{
 		/*
-		 * A HYBRID_TIME LSN is a commit time. An ack persists as restart_lsn
-		 * the commit time of the last transaction the client flushed plus 1,
-		 * and as record_id_commit_time that transaction's commit time. A slot
-		 * that was never acked has its consistent snapshot time there, and its
-		 * snapshot has the changes that commit at that time. So the reader
-		 * starts after record_id_commit_time, and at the confirmed flush if
-		 * that is later: the decoder skips only what commits below it.
+		 * The reader checks the replica identities for pgoutput as it reads
+		 * changes (YbCacheReplicaIdentity).
 		 */
-		YbTableReaderInit(table_oids, list_length(tables),
-						  Max(Max(MyReplicationSlot->data.restart_lsn,
-								  MyReplicationSlot->data.confirmed_flush),
-							  MyReplicationSlot->data.yb_initial_record_commit_time_ht + 1));
-
-		/*
-		 * Throw an error if the plugin being used is pgoutput and there exist
-		 * a table in publication with YB specific replica identity (CHANGE).
-		 * After the reader is initialized, which answers for the replica
-		 * identities of the tables it streams.
-		 */
-		ValidateReplicaIdentities(table_oids, list_length(tables));
+		YbTableReaderInit(table_oids, list_length(tables), resume_commit_time);
 	}
 	else
 	{
-		/*
-		 * Throw an error if the plugin being used is pgoutput and there exist
-		 * a table in publication with YB specific replica identity (CHANGE).
-		 */
 		ValidateReplicaIdentities(table_oids, list_length(tables));
 		YBCInitVirtualWalForCDC(MyReplicationSlot->data.yb_stream_id, table_oids,
 								list_length(tables), slot_hash_range, MyProcPid,
@@ -812,7 +849,12 @@ YBCReadRecord(List *publication_names)
 			YbSetVirtualWalCatalogSnapshot(publication_refresh_time, in_txn_limit,
 										   docdb_txn_id);
 
-			if (explicit_alter_publication_detected)
+			/*
+			 * The table reader stops at every change to the catalog of the
+			 * publication, explicit or not, and the publication's tables are
+			 * otherwise read from catalog caches filled before the change.
+			 */
+			if (explicit_alter_publication_detected || use_table_reader)
 			{
 				ResetCatalogCaches();
 				CallSystemCacheCallbacks();
@@ -824,18 +866,42 @@ YBCReadRecord(List *publication_names)
 			 * If yb_ignore_read_time_in_walsender is set then try to fetch the tables
 			 * in publication as of now upon retry.
 			 */
+			/*
+			 * For the table reader, a publication dropped at the refresh has
+			 * no tables, as upstream's pgoutput loads publications lazily:
+			 * pgoutput fails only on a change decoded while it is missing,
+			 * and a publication created again before any change streams on.
+			 */
 			tables = YBCGetTablesWithRetryIfNeeded(publication_names,
-												   &yb_is_pub_all_tables, NULL);
+												   &yb_is_pub_all_tables,
+												   use_table_reader /* missing_ok */ ,
+												   NULL);
 
 			table_oids = YBCGetTableOids(tables);
-			YBCUpdatePublicationTableList(MyReplicationSlot->data.yb_stream_id,
-										  table_oids, list_length(tables));
+			if (use_table_reader)
+				YbTableReaderSetTables(table_oids, list_length(tables));
+			else
+			{
+				YBCUpdatePublicationTableList(MyReplicationSlot->data.yb_stream_id,
+											  table_oids, list_length(tables));
 
-			/* Refresh the replica identities. */
-			YBCRefreshReplicaIdentities(table_oids, list_length(tables));
+				/* Refresh the replica identities. */
+				YBCRefreshReplicaIdentities(table_oids, list_length(tables));
+			}
 
 			pfree(table_oids);
 			list_free(tables);
+
+			/*
+			 * The relations opened above are as of the end of the transaction
+			 * of the catalog change. With transactional DDL, a change of that
+			 * transaction from before its DDL is decoded through its intents
+			 * up to its own write (YBHandleRelcacheRefresh), which does not
+			 * invalidate the relcache: a column that the transaction drops
+			 * would be taken for dropped, and its value for null.
+			 */
+			if (use_table_reader)
+				YBCInvalidateCachesForHistoricalReadContext();
 
 			if (!is_in_txn)
 				AbortCurrentTransaction();
@@ -883,6 +949,18 @@ YBCReadRecord(List *publication_names)
 				sizeof(publication_refresh_txn_id));
 		explicit_alter_publication_detected =
 			cached_records->explicit_alter_publication_detected;
+	}
+
+	/*
+	 * The table reader stopped before a change to the catalog with nothing
+	 * read: refresh and read on now rather than after an empty response's
+	 * sleep.
+	 */
+	if (use_table_reader && cached_records->row_count == 0 &&
+		needs_publication_table_list_refresh)
+	{
+		MemoryContextSwitchTo(caller_context);
+		return YBCReadRecord(publication_names);
 	}
 
 	/*

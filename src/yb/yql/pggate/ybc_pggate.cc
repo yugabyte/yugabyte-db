@@ -36,6 +36,7 @@
 #include "yb/client/tablet_server.h"
 
 #include "yb/common/common_flags.h"
+#include "yb/common/entity_ids.h"
 #include "yb/common/hybrid_time.h"
 #include "yb/common/jsonb.h"
 #include "yb/common/pg_system_attr.h"
@@ -758,6 +759,14 @@ void YBCPgSetHistoricalReadContext(
 
 void YBCPgResetHistoricalReadContext() {
   pgapi->ResetHistoricalReadContext();
+}
+
+void YBCPgSuspendHistoricalReadContext() {
+  pgapi->SuspendHistoricalReadContext();
+}
+
+void YBCPgResumeHistoricalReadContext() {
+  pgapi->ResumeHistoricalReadContext();
 }
 
 YbcReadHybridTime YBCGetPgCatalogReadTime() {
@@ -3447,6 +3456,11 @@ YbcStatus YBCPgUpdateAndPersistLSN(
 
 YbcStatus YBCPgGetCdcSafeTime(YbcPgOid db_oid, uint64_t* safe_time) {
   return ExtractValueFromResult(pgapi->GetCdcSafeTime(db_oid), safe_time);
+}
+
+bool YBCIsPublicationCatalogTable(YbcPgOid table_oid) {
+  return std::ranges::find(kPublicationCatalogTableOids, table_oid) !=
+         kPublicationCatalogTableOids.end();
 }
 
 YbcStatus YBCLocalTablets(YbcPgLocalTabletsDescriptor** tablets, size_t* count) {

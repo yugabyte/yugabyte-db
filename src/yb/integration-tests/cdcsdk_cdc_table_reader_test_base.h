@@ -106,7 +106,9 @@ class CDCSDKCdcTableReaderTest : public CDCSDKCdcTableSlotTest {
   }
 
   // Waits until the output file has at least as much as expected, then returns what it has.
-  Result<std::string> WaitForOutput(const std::string& out_file, const std::string& expected) {
+  Result<std::string> WaitForOutput(
+      const std::string& out_file, const std::string& expected,
+      Result<std::string> (*decode)(const std::string&) = nullptr) {
     std::string content;
     auto status = LoggedWaitFor(
         [&]() -> Result<bool> {
@@ -117,6 +119,9 @@ class CDCSDKCdcTableReaderTest : public CDCSDKCdcTableSlotTest {
           faststring data;
           RETURN_NOT_OK(ReadFileToString(Env::Default(), out_file, &data));
           content = data.ToString();
+          if (decode) {
+            content = VERIFY_RESULT(decode(content));
+          }
           return content.size() >= expected.size();
         },
         kTimeout, "Wait for the walsender output");

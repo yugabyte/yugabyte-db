@@ -31,24 +31,38 @@
 
 /*
  * Start reading at the first commit group whose commit hybrid time is at least
- * resume_commit_time. Only rows of the tables in table_oids are returned.
+ * resume_commit_time. Only rows of the tables in table_oids are returned. The
+ * caller has pinned the catalog at resume_commit_time - 1.
  */
 extern void YbTableReaderInit(const Oid *table_oids, int num_tables,
 							  XLogRecPtr resume_commit_time);
 
-extern void YbTableReaderDestroy(void);
-
 /* Whether the walsender reads the CDC table. */
 extern bool YbTableReaderIsActive(void);
 
-/* The replica identity that a change of the table is decoded with. */
+/*
+ * The replica identity that a change of the table is decoded with: the one
+ * that its images were written with, which is the table's at the change's
+ * commit time, in the pinned catalog. Not the slot's, which the images do not
+ * follow.
+ */
 extern char YbTableReaderReplicaIdentity(Oid table_oid);
+
+/*
+ * Replaces the tables whose rows are returned, as YbTableReaderInit sets them,
+ * and records that the catalog is refreshed to the change.
+ */
+extern void YbTableReaderSetTables(const Oid *table_oids, int num_tables);
+
+extern void YbTableReaderDestroy(void);
 
 /*
  * Returns the next batch of whole commit groups, each wrapped in BEGIN and
  * COMMIT records, allocated in the current memory context. The batch is empty
  * when nothing new is in the table. The batch holds the values of its records,
- * which are freed when the memory context it is allocated in is reset.
+ * which are freed when the memory context it is allocated in is reset. A batch
+ * that stops before a change to the catalog of the publication says so as a
+ * CDC service response does (needs_publication_table_list_refresh).
  */
 extern YbcPgChangeRecordBatch *YbTableReaderGetChanges(void);
 

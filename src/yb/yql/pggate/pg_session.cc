@@ -1183,6 +1183,19 @@ void PgSession::ResetHistoricalReadContext() {
   historical_read_context_.reset();
 }
 
+void PgSession::SuspendHistoricalReadContext() {
+  // A nested suspend would overwrite the saved context.
+  DCHECK(!suspended_historical_read_context_);
+  suspended_historical_read_context_ = std::move(historical_read_context_);
+  // A moved-from optional is still engaged.
+  historical_read_context_.reset();
+}
+
+void PgSession::ResumeHistoricalReadContext() {
+  historical_read_context_ = std::move(suspended_historical_read_context_);
+  suspended_historical_read_context_.reset();
+}
+
 Status PgSession::SetupPerformOptionsForDdl(tserver::PgPerformOptionsPB* options) {
   RSTATUS_DCHECK(
       pg_txn_manager_->IsDdlModeWithRegularTransactionBlock(), IllegalState,

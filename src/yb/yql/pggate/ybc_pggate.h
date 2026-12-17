@@ -1000,6 +1000,11 @@ void YBCPgSetHistoricalReadContext(
 
 void YBCPgResetHistoricalReadContext();
 
+// For reads that must not use the historical read context, such as the table reader's reads of
+// the CDC table, between decoding records that use it.
+void YBCPgSuspendHistoricalReadContext();
+void YBCPgResumeHistoricalReadContext();
+
 YbcReadHybridTime YBCGetPgCatalogReadTime();
 
 YbcStatus YBCNewGetLockStatusDataSRF(YbcPgFunction *handle);
@@ -1149,6 +1154,10 @@ YbcStatus YBCPgUpdateAndPersistLSN(
 // keeps a slot it only moves forward. It is the value this node last got from the master, so it
 // lags by a few seconds and can be behind the value on another node.
 YbcStatus YBCPgGetCdcSafeTime(YbcPgOid db_oid, uint64_t *safe_time);
+
+// Whether a change to the catalog table can change the tables of a publication
+// (kPublicationCatalogTableOids).
+bool YBCIsPublicationCatalogTable(YbcPgOid table_oid);
 
 // Get a new OID from the OID allocator of database db_oid.
 YbcStatus YBCGetNewObjectId(YbcPgOid db_oid, YbcPgOid* new_oid);
