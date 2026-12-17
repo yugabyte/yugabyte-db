@@ -1,13 +1,11 @@
 // Copyright (c) YugabyteDB, Inc.
 
-// Package binlayout manages the versioned on-node layout of a managed binary:
+// Package binlayout keeps versions of a managed binary so that an upgrade or a rollback is one
+// atomic symlink swap. The systemd unit is expected to run the binary through pkg:
 //
-//	<root>/releases/<version>/   one dir per staged version
-//	<root>/pkg -> releases/<version>    the active version
-//	<root>/prev -> releases/<version>   the version before it, the rollback target
-//
-// After the flat-to-versioned migration (PLAT-23541), the systemd unit is expected to run the
-// binary through pkg, so an upgrade or a rollback is one atomic symlink swap.
+//	<root>/releases/<version>/          staged versions
+//	<root>/pkg -> releases/<version>    active version
+//	<root>/prev -> releases/<version>   rollback target
 package binlayout
 
 import (
@@ -51,9 +49,8 @@ var ErrPkgNotSymlink = errors.New("pkg is not a symlink")
 // whole upgrade (stage, Activate, restart, Prune); PLAT-23543 adds that lock.
 var rootLocks sync.Map
 
-// Layout is the versioned layout under one root dir, such as <yb_home>/otel-collector.
-// Activate and Prune are safe to call from several goroutines. Callers in other processes
-// must not run them at the same time on the same root.
+// Layout is the versioned layout under one root, such as <yb_home>/otel-collector. Activate and
+// Prune are safe across goroutines, not across processes on the same root.
 type Layout struct {
 	root     string
 	username string
@@ -151,9 +148,8 @@ func (l *Layout) linkVersion(name string) (string, error) {
 	return version, nil
 }
 
-// Activate points pkg at the staged version with one rename, so a reader of pkg sees either
-// the old or the new version. It first points prev at the old version, and puts prev back if
-// a later step fails. It does not restart the service.
+// Activate points prev at the old version, then pkg at version with one atomic rename. It puts
+// prev back on failure and does not restart the service.
 func (l *Layout) Activate(ctx context.Context, version string) (err error) {
 	defer l.lock()()
 	dir, err := l.ReleaseDir(version)
@@ -228,11 +224,8 @@ func (l *Layout) swapLink(ctx context.Context, name, version string) error {
 	return l.run(ctx, desc, cmd, env)
 }
 
-// Prune removes release dirs so that at most maxRetained remain, and returns the versions it
-// removed. It never removes the active version, the previous version or a version in keep,
-// even if they alone exceed maxRetained. A version in keep takes a slot even before it is
-// renamed in from its staging dir. Other versions are kept most recently activated first. Run
-// it after the restart on a new version succeeds.
+// Prune removes the least recently activated releases down to maxRetained. Active, prev and keep
+// always stay and use slots, even if not staged yet. Call it after the new version restarts.
 func (l *Layout) Prune(ctx context.Context, maxRetained int, keep ...string) ([]string, error) {
 	if maxRetained < MinRetainedVersions {
 		return nil, fmt.Errorf(
@@ -316,10 +309,8 @@ func (l *Layout) removeLeftovers(ctx context.Context) error {
 	return nil
 }
 
-// protectedVersions returns the active version, the previous version and keep. A prev that is
-// not a symlink or points outside the releases dir protects nothing, so it does not block
-// pruning. Any other error on prev fails, so Prune never deletes a rollback target it could
-// not read.
+// protectedVersions returns active, prev and keep. A bad prev link protects nothing; any other
+// prev error fails, so Prune never deletes a rollback target it could not read.
 func (l *Layout) protectedVersions(
 	ctx context.Context,
 	keep []string,
