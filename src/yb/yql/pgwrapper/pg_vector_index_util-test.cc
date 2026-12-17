@@ -1457,6 +1457,53 @@ TEST_F(PgVectorIndexUtilTest, StoredPayloadTracksVectorDeletions) {
   }
 }
 
+// The children of a split inherit the vector deletions of their parent, also those not flushed
+// yet, so they still decide the vectors left behind without reading rows.
+TEST_F(PgVectorIndexUtilTest, StoredPayloadDeletionsSurviveSplit) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_automatic_tablet_splitting) = false;
+  // Keep the chunks inherited from the parent, so the children hold the deleted vectors.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_include_into_post_split_compaction) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+
+  constexpr size_t kNumRows = 10;
+  auto conn = ASSERT_RESULT(MakeIndex());
+  ASSERT_OK(InsertRows(conn, 1, kNumRows));
+  ASSERT_OK(WaitNoBackgroundInserts(WaitForIntents::kTrue, 30s * kTimeMultiplier));
+  // The split key comes from the flushed rows.
+  ASSERT_OK(cluster_->FlushTablets());
+
+  for (auto id : {size_t{1}, kNumRows}) {
+    ASSERT_OK(conn.ExecuteFormat("DELETE FROM test WHERE id = $0", id));
+  }
+  ASSERT_OK(conn.Execute("UPDATE test SET embedding = '[100, 200, 300]' WHERE id = 2"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "UPDATE test SET embedding = '[200, 300, 400]' WHERE id = $0", kNumRows - 1));
+  ASSERT_OK(WaitNoBackgroundInserts(WaitForIntents::kTrue, 30s * kTimeMultiplier));
+  ASSERT_TRUE(ASSERT_RESULT(HasVectorDeletion()));
+
+  auto peers = ASSERT_RESULT(
+      ListTabletPeersForTableName(cluster_.get(), "test", ListPeersFilter::kLeaders));
+  ASSERT_EQ(peers.size(), 1);
+  const auto parent_tablet_id = peers.front()->tablet_id();
+  peers.clear();
+  ASSERT_OK(InvokeSplitTabletRpcAndWaitForDataCompacted(cluster_.get(), parent_tablet_id));
+  peers = ASSERT_RESULT(
+      ListTabletPeersForTableName(cluster_.get(), "test", ListPeersFilter::kLeaders));
+  std::erase_if(peers, [&parent_tablet_id](const auto& peer) {
+    return peer->tablet_id() == parent_tablet_id;
+  });
+  ASSERT_EQ(peers.size(), 2);
+  for (const auto& peer : peers) {
+    ASSERT_TRUE(ASSERT_RESULT(peer->shared_tablet())->vector_indexes().has_vector_deletion())
+        << peer->tablet_id();
+  }
+  peers.clear();
+
+  docdb::TEST_vector_index_filter_allowed = false;
+  auto allow_filter = ScopeExit([] { docdb::TEST_vector_index_filter_allowed = true; });
+  ASSERT_EQ(ASSERT_RESULT(NearestIds(conn, kNumRows)), "[3, 4, 5, 6, 7, 8, 2, 9]");
+}
+
 // The payload of a vector stores the hybrid time and write id its row became visible at: the
 // backfill time for a row written before the index, the time of the row in the regular DB
 // otherwise, also after the writes are replayed from the log.

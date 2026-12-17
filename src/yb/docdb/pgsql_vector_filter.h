@@ -30,20 +30,16 @@
 
 #include "yb/util/slice.h"
 #include "yb/util/status.h"
+#include "yb/util/strongly_typed_bool.h"
 
 namespace yb::docdb {
-
-class VectorDeletionChecker;
-
-// Whether key is among intent_keys, see ReadIntentRowKeys.
-bool IsIntentRow(const std::vector<std::string>& intent_keys, Slice key);
 
 // Decides which candidates of a vector index search are visible at the read time of the request.
 class PgsqlVectorFilter {
  public:
   PgsqlVectorFilter(
       std::reference_wrapper<const docdb::DocVectorIndexMetrics> metrics,
-      const std::vector<std::string>& intent_keys);
+      const dockv::IntentRowKeys& intent_keys);
 
   ~PgsqlVectorFilter();
 
@@ -55,21 +51,32 @@ class PgsqlVectorFilter {
     return status_;
   }
 
-  // The reader DocVectorIndex::Search resolves the ybctids of the found vectors with, null when the
-  // index stores payloads. The filter resolves its candidates with the same reader.
-  Result<DocVectorIndexReverseMappingReader*> SearchReverseMappingReader();
+  // Returns the reader that DocVectorIndex::Search uses to resolve the ybctids of the found
+  // vectors, or null when the index stores payloads. The filter resolves its candidates with the
+  // same reader, so both see the same snapshot.
+  Result<DocVectorIndexReverseMappingReader*> GetReverseMappingReader();
 
-  // The rows and reverse mapping entries the filter and the search read decide which vectors are
-  // search results, so the read has to be restarted when they are in the uncertainty window, even
-  // though ExecuteBatchKeys does not fetch the rows of the vectors left out.
+  // The read restart data of everything the filter read to decide the candidates.
   Result<ReadRestartData> GetReadRestartData() const;
 
  private:
-  Status InitRowRead();
+  // The request has a filter of its own, e.g. a WHERE clause pushed down to DocDB, so only the row
+  // of a candidate can tell whether it is a search result.
+  YB_STRONGLY_TYPED_BOOL(RequestFilter);
+  // vector_index_no_deletions_skip_filter_check is off.
+  YB_STRONGLY_TYPED_BOOL(CheckEveryRow);
 
-  // Decides the candidate, whose row has no intents, without reading its row. Returns nullopt
-  // when the row has to be read.
-  std::optional<bool> Decide(const vector_index::VectorId& vector_id, Slice ybctid);
+  class CandidateChecker;
+  class NoReverseMappingChecker;
+  class PayloadChecker;
+  class ReverseMappingChecker;
+  struct ResolvedCandidate;
+
+  static std::unique_ptr<CandidateChecker> CreateCandidateChecker(
+      const PgsqlReadOperationData& data, RequestFilter request_filter,
+      CheckEveryRow check_every_row);
+
+  Status InitRowRead();
 
   const docdb::DocVectorIndexMetrics& metrics_;
   // Set by Init, outlives the search.
@@ -78,11 +85,10 @@ class PgsqlVectorFilter {
   // restart data.
   YQLRowwiseIteratorIf::UniPtr iter_holder_;
   FilteringIterator iter_;
-  // Keys of the rows with intents, in key order.
-  const std::vector<std::string>& intent_keys_;
+  const dockv::IntentRowKeys& intent_keys_;
   dockv::ReaderProjection projection_;
   // Set by Init.
-  std::unique_ptr<VectorDeletionChecker> checker_;
+  std::unique_ptr<CandidateChecker> checker_;
   // Init decided that the search needs the filter.
   bool active_ = false;
   Status status_;

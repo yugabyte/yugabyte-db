@@ -30,7 +30,6 @@
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
 #include "yb/util/status_format.h"
-#include "yb/util/strongly_typed_bool.h"
 
 #include "yb/vector_index/vector_lsm_deletions.h"
 
@@ -50,87 +49,92 @@ namespace yb::docdb {
 bool TEST_vector_index_filter_allowed = true;
 size_t TEST_vector_index_max_checked_entries = std::numeric_limits<size_t>::max();
 
-YB_STRONGLY_TYPED_BOOL(RequestFilter);
-YB_STRONGLY_TYPED_BOOL(CheckEveryRow);
+namespace {
 
-bool IsIntentRow(const std::vector<std::string>& intent_keys, Slice key) {
-  return std::binary_search(
-      intent_keys.begin(), intent_keys.end(), key, [](Slice lhs, Slice rhs) { return lhs < rhs; });
-}
-
-// What a VectorDeletionChecker decided about a candidate without reading its row.
+// What a CandidateChecker decided about a candidate without reading its row.
 YB_DEFINE_ENUM(VectorCandidateDecision,
-    // Visible at the read time.
-    (kAccepted)
-    // Deleted or replaced.
-    (kRemoved)
-    // Written after the read time.
-    (kInvisible)
-    // The row of the candidate decides.
-    (kReadRow));
+    (kAccepted)   // Visible at the read time.
+    (kRemoved)    // Deleted or replaced.
+    (kInvisible)  // Written after the read time.
+    (kReadRow));  // The row of the candidate decides.
 
-// Tells the deleted and replaced vectors among the candidates of a vector index search. How it does
-// depends on the index, see CreateVectorDeletionChecker.
-class VectorDeletionChecker {
+} // namespace
+
+struct PgsqlVectorFilter::ResolvedCandidate {
+  // Empty when the vector is removed.
+  Slice ybctid;
+  // Invalid when the index does not keep it.
+  DocHybridTime write_time;
+};
+
+// Decides which candidates of a vector index search are results: finds the row of a candidate and
+// rejects the deleted, replaced and not yet visible vectors. How depends on the index, see
+// CreateCandidateChecker.
+class PgsqlVectorFilter::CandidateChecker {
  public:
-  virtual ~VectorDeletionChecker() = default;
+  virtual ~CandidateChecker() = default;
 
-  // Whether the search has vectors to reject even without a filter of its own or intent rows.
-  virtual bool HasDeletions() const = 0;
+  // Whether the candidates have to be checked even when the request has no WHERE clause and no rows
+  // have intents, e.g. because the tablet has vector deletions.
+  virtual bool NeedsCheck() const = 0;
 
-  // Prepares the checks of the candidates, once the search is known to need them.
-  virtual Status Start() {
+  // Called once the search is known to check its candidates.
+  virtual Status Init() {
     return Status::OK();
   }
 
-  // Returns the ybctid of the row of the candidate, empty when the vector is removed.
-  virtual Result<Slice> Resolve(const vector_index::VectorId& vector_id, Slice payload) = 0;
+  virtual Result<ResolvedCandidate> Resolve(
+      const vector_index::VectorId& vector_id, Slice payload) = 0;
 
-  // Decides the candidate last resolved, whose row has no intents.
+  // Whether the resolved candidate is a search result, see VectorCandidateDecision. Called only for
+  // the rows without intents.
   virtual Result<VectorCandidateDecision> Decide(
-      const vector_index::VectorId& vector_id, Slice ybctid) = 0;
+      const vector_index::VectorId& vector_id, const ResolvedCandidate& candidate) = 0;
 
   virtual bool UsesReverseMapping() const {
     return false;
   }
 
-  // The reader DocVectorIndex::Search resolves the ybctids of the found vectors with, null when the
-  // index stores payloads. Created also when the search does not filter its candidates.
-  virtual Result<DocVectorIndexReverseMappingReader*> SearchReverseMappingReader() {
+  // See PgsqlVectorFilter::GetReverseMappingReader. Also used when the filter is inactive.
+  virtual Result<DocVectorIndexReverseMappingReader*> GetReverseMappingReader() {
     return nullptr;
   }
 
   virtual Result<ReadRestartData> GetReadRestartData() const {
-    return ReadRestartData();
+    return ReadRestartData{};
   }
 };
-
-namespace {
 
 // An index without payloads resolves its candidates through the reverse mapping. That also proves
 // the row exists and still references the vector, since the entry is tombstoned when the row is
 // deleted or its vector is replaced.
-class ReverseMappingChecker : public VectorDeletionChecker {
+class PgsqlVectorFilter::ReverseMappingChecker : public CandidateChecker {
  public:
   ReverseMappingChecker(const PgsqlReadOperationData& data, RequestFilter request_filter)
       : data_(data), request_filter_(request_filter) {
   }
 
-  bool HasDeletions() const override {
+  bool NeedsCheck() const override {
     return data_.table_has_vector_deletion;
   }
 
-  Status Start() override {
-    return ResultToStatus(SearchReverseMappingReader());
+  Status Init() override {
+    // So Resolve can use it unchecked. DocVectorIndex::Search gets the same reader, so a DELETE
+    // applied between the two reads cannot fail the search with "Vector not found".
+    return ResultToStatus(GetReverseMappingReader());
   }
 
-  Result<Slice> Resolve(const vector_index::VectorId& vector_id, Slice payload) override {
+  Result<ResolvedCandidate> Resolve(
+      const vector_index::VectorId& vector_id, Slice payload) override {
     // Missing entry or tombstone means the vector was removed.
-    return reader_->FetchYbctid(vector_id);
+    return ResolvedCandidate {
+      .ybctid = VERIFY_RESULT(reader_->FetchYbctid(vector_id)),
+      .write_time = DocHybridTime::kInvalid,
+    };
   }
 
   Result<VectorCandidateDecision> Decide(
-      const vector_index::VectorId& vector_id, Slice ybctid) override {
+      const vector_index::VectorId& vector_id, const ResolvedCandidate& candidate) override {
     return request_filter_ ? VectorCandidateDecision::kReadRow : VectorCandidateDecision::kAccepted;
   }
 
@@ -138,9 +142,7 @@ class ReverseMappingChecker : public VectorDeletionChecker {
     return true;
   }
 
-  // The reader the candidates are resolved with, so the search sees the same snapshot (avoids a
-  // spurious "Vector not found" when a DELETE applies between the two reads).
-  Result<DocVectorIndexReverseMappingReader*> SearchReverseMappingReader() override {
+  Result<DocVectorIndexReverseMappingReader*> GetReverseMappingReader() override {
     if (!reader_) {
       reader_ = VERIFY_RESULT(data_.vector_index->context().CreateReverseMappingReader(
           data_.read_operation_data.read_time, data_.read_operation_data.statistics));
@@ -149,7 +151,7 @@ class ReverseMappingChecker : public VectorDeletionChecker {
   }
 
   Result<ReadRestartData> GetReadRestartData() const override {
-    return reader_ ? reader_->GetReadRestartData() : ReadRestartData();
+    return reader_ ? reader_->GetReadRestartData() : ReadRestartData{};
   }
 
  private:
@@ -164,7 +166,7 @@ class ReverseMappingChecker : public VectorDeletionChecker {
 // VectorIndexesUpdater::DeleteVectors. The ybctid in the payload proves neither that the row exists
 // nor that it still references the vector, so the rows are read once the tablet has vector
 // deletions.
-class PayloadChecker : public VectorDeletionChecker {
+class PgsqlVectorFilter::PayloadChecker : public CandidateChecker {
  public:
   PayloadChecker(
       const PgsqlReadOperationData& data, RequestFilter request_filter,
@@ -173,16 +175,20 @@ class PayloadChecker : public VectorDeletionChecker {
         read_rows_(data.table_has_vector_deletion || request_filter || check_every_row) {
   }
 
-  bool HasDeletions() const override {
+  bool NeedsCheck() const override {
     return data_.table_has_vector_deletion;
   }
 
-  Result<Slice> Resolve(const vector_index::VectorId& vector_id, Slice payload) override {
-    return dockv::DocVectorIndexPayloadYbctid(payload);
+  Result<ResolvedCandidate> Resolve(
+      const vector_index::VectorId& vector_id, Slice payload) override {
+    return ResolvedCandidate {
+      .ybctid = VERIFY_RESULT(dockv::DocVectorIndexPayloadYbctid(payload)),
+      .write_time = DocHybridTime::kInvalid,
+    };
   }
 
   Result<VectorCandidateDecision> Decide(
-      const vector_index::VectorId& vector_id, Slice ybctid) override {
+      const vector_index::VectorId& vector_id, const ResolvedCandidate& candidate) override {
     return read_rows_ ? VectorCandidateDecision::kReadRow : VectorCandidateDecision::kAccepted;
   }
 
@@ -193,9 +199,9 @@ class PayloadChecker : public VectorDeletionChecker {
 
 // An index of a table which writes no reverse mapping decides its candidates by the write times in
 // their payloads and by its deletions, and reads a row only when they cannot decide.
-class DeletionsChecker : public VectorDeletionChecker {
+class PgsqlVectorFilter::NoReverseMappingChecker : public CandidateChecker {
  public:
-  DeletionsChecker(
+  NoReverseMappingChecker(
       const PgsqlReadOperationData& data, RequestFilter request_filter,
       CheckEveryRow check_every_row)
       : data_(data),
@@ -209,11 +215,13 @@ class DeletionsChecker : public VectorDeletionChecker {
     }
   }
 
-  bool HasDeletions() const override {
-    return data_.table_has_vector_deletion || colocated_;
+  bool NeedsCheck() const override {
+    // A colocated table cached as having no tombstone is as cheap as a non-colocated one.
+    return data_.table_has_vector_deletion ||
+           (colocated_ && (!table_tombstone_time_ || table_tombstone_time_->is_valid()));
   }
 
-  Status Start() override {
+  Status Init() override {
     // After the intents are read: an applied deletion is in the index before its intents are
     // removed. Before the search: a compaction drops a deletion only together with its vector.
     deletions_ = data_.vector_index->DeletionsLookup();
@@ -222,27 +230,31 @@ class DeletionsChecker : public VectorDeletionChecker {
     return Status::OK();
   }
 
-  Result<Slice> Resolve(const vector_index::VectorId& vector_id, Slice payload) override {
+  Result<ResolvedCandidate> Resolve(
+      const vector_index::VectorId& vector_id, Slice payload) override {
     auto content = VERIFY_RESULT(dockv::DecodeDocVectorIndexPayload(payload));
-    write_time_ = content.write_time;
-    return content.ybctid;
+    return ResolvedCandidate {
+      .ybctid = content.ybctid,
+      .write_time = content.write_time,
+    };
   }
 
   Result<VectorCandidateDecision> Decide(
-      const vector_index::VectorId& vector_id, Slice ybctid) override {
+      const vector_index::VectorId& vector_id, const ResolvedCandidate& candidate) override {
+    const auto& write_time = candidate.write_time;
     // A vector written before the write time was added to the payload has none. With the flag off
     // the row decides, which also covers the gaps listed below.
-    if (!write_time_.is_valid() || check_every_row_) {
+    if (!write_time.is_valid() || check_every_row_) {
       return VectorCandidateDecision::kReadRow;
     }
-    auto visible = Visible(write_time_.hybrid_time(), ybctid);
+    auto visible = Visible(write_time.hybrid_time(), candidate.ybctid);
     if (visible != VectorCandidateDecision::kAccepted) {
       return visible;
     }
     // An in-place truncate of a colocated table (yb_enable_alter_table_rewrite off) writes a table
     // tombstone and no vector deletions, so the vectors written at or below its time are dead.
-    // TODO(vector_index): a compaction drops the table tombstone of an in-place truncate, after
-    // which the vectors of the truncated rows are accepted.
+    // TODO(#41222): a compaction drops the table tombstone of an in-place truncate, after which the
+    // vectors of the truncated rows are accepted.
     if (colocated_) {
       if (!table_tombstone_time_) {
         // Not cached yet: the row read applies the tombstone, and fills the cache for later
@@ -250,17 +262,18 @@ class DeletionsChecker : public VectorDeletionChecker {
         return VectorCandidateDecision::kReadRow;
       }
       // With write ids, as a row read compares them.
-      if (table_tombstone_time_->is_valid() && write_time_ <= *table_tombstone_time_) {
+      if (table_tombstone_time_->is_valid() && write_time <= *table_tombstone_time_) {
         return VectorCandidateDecision::kRemoved;
       }
     }
     // TODO(#40776): on an xCluster target the deletions are at local hybrid times, while the rows
     // keep the hybrid times of the source.
-    // TODO(vector_index): an upsert, or the backfill insert of an online schema change, overwrites
-    // a row without reading it, so it deletes no vector.
+    // TODO(vector_index): the backfill insert of an online schema change overwrites a row without
+    // reading it, so it deletes no vector. An upsert does too, but is refused on a table with an
+    // index, except for #37994.
     auto deletion_time = VERIFY_RESULT(deletions_->Find(vector_id));
     if (deletion_time) {
-      switch (Visible(deletion_time, ybctid)) {
+      switch (Visible(deletion_time, candidate.ybctid)) {
         case VectorCandidateDecision::kAccepted:
           return VectorCandidateDecision::kRemoved;
         case VectorCandidateDecision::kReadRow:
@@ -302,21 +315,18 @@ class DeletionsChecker : public VectorDeletionChecker {
 
   const PgsqlReadOperationData& data_;
   const RequestFilter request_filter_;
-  // vector_index_no_deletions_skip_filter_check is off.
   const CheckEveryRow check_every_row_;
   const ReadHybridTime read_time_;
   const bool colocated_;
   // The table tombstone time at the read time of a colocated table, when it is cached.
   std::optional<DocHybridTime> table_tombstone_time_;
   std::optional<vector_index::VectorLSMDeletionsLookup> deletions_;
-  // The write time of the candidate last resolved.
-  DocHybridTime write_time_;
   ReadRestartData read_restart_data_;
 };
 
 // An index either stores a payload for all its vectors or for none of them, and every index of a
 // table which writes no reverse mapping stores payloads, see DocVectorIndex::StoresPayload.
-std::unique_ptr<VectorDeletionChecker> CreateVectorDeletionChecker(
+std::unique_ptr<PgsqlVectorFilter::CandidateChecker> PgsqlVectorFilter::CreateCandidateChecker(
     const PgsqlReadOperationData& data, RequestFilter request_filter,
     CheckEveryRow check_every_row) {
   const auto& index = *data.vector_index;
@@ -326,14 +336,12 @@ std::unique_ptr<VectorDeletionChecker> CreateVectorDeletionChecker(
   if (index.HasReverseMapping()) {
     return std::make_unique<PayloadChecker>(data, request_filter, check_every_row);
   }
-  return std::make_unique<DeletionsChecker>(data, request_filter, check_every_row);
+  return std::make_unique<NoReverseMappingChecker>(data, request_filter, check_every_row);
 }
-
-} // namespace
 
 PgsqlVectorFilter::PgsqlVectorFilter(
     std::reference_wrapper<const docdb::DocVectorIndexMetrics> metrics,
-    const std::vector<std::string>& intent_keys)
+    const dockv::IntentRowKeys& intent_keys)
     : metrics_(metrics), iter_(&iter_holder_), intent_keys_(intent_keys) {
 }
 
@@ -355,21 +363,21 @@ PgsqlVectorFilter::~PgsqlVectorFilter() {
 Result<bool> PgsqlVectorFilter::Init(const PgsqlReadOperationData& data) {
   data_ = &data;
   const RequestFilter request_filter(FilteringIterator::NeedFilter(data.request));
-  // Read once: a search that skipped InitRowRead must not stop deciding by times.
+  // Read once, so this and the checker agree on it for the whole search.
   const CheckEveryRow check_every_row(!FLAGS_vector_index_no_deletions_skip_filter_check);
-  // Also for an inactive filter, see SearchReverseMappingReader.
-  checker_ = CreateVectorDeletionChecker(data, request_filter, check_every_row);
+  // Also for an inactive filter, see GetReverseMappingReader.
+  checker_ = CreateCandidateChecker(data, request_filter, check_every_row);
   if (FLAGS_vector_index_skip_filter_check) {
     return false;
   }
   auto check_rows = request_filter || check_every_row;
-  if (!check_rows && intent_keys_.empty() && !checker_->HasDeletions()) {
+  if (!check_rows && intent_keys_.empty() && !checker_->NeedsCheck()) {
     LOG_IF(INFO, FLAGS_vector_index_dump_stats)
         << "VI_STATS: PgsqlVectorFilter, "
            "skip because filter not specified and table does not have deletions";
     return false;
   }
-  RETURN_NOT_OK(checker_->Start());
+  RETURN_NOT_OK(checker_->Init());
   active_ = true;
   if (check_rows) {
     RETURN_NOT_OK(InitRowRead());
@@ -386,23 +394,36 @@ bool PgsqlVectorFilter::operator()(const vector_index::VectorId& vector_id, Slic
   }
   ++num_checked_entries_;
 
-  auto ybctid_result = checker_->Resolve(vector_id, payload);
-  if (!ybctid_result.ok()) {
-    status_ = std::move(ybctid_result.status());
+  auto candidate = checker_->Resolve(vector_id, payload);
+  if (!candidate.ok()) {
+    status_ = std::move(candidate.status());
     return false;
   }
-  auto ybctid = *ybctid_result;
+  auto ybctid = candidate->ybctid;
   if (ybctid.empty()) {
     ++num_removed_;
     return false;
   }
   // Such a row is added at its current version, see VectorIndexKeyProvider::Prefetch.
-  if (IsIntentRow(intent_keys_, ybctid)) {
+  if (std::ranges::binary_search(intent_keys_, ybctid.AsStringView())) {
     return false;
   }
-  auto decision = Decide(vector_id, ybctid);
-  if (decision) {
-    return *decision;
+  auto decision = checker_->Decide(vector_id, *candidate);
+  if (!decision.ok()) {
+    status_ = std::move(decision.status());
+    return false;
+  }
+  switch (*decision) {
+    case VectorCandidateDecision::kAccepted:
+      ++num_accepted_entries_;
+      return true;
+    case VectorCandidateDecision::kRemoved:
+      ++num_removed_;
+      return false;
+    case VectorCandidateDecision::kInvisible:
+      return false;
+    case VectorCandidateDecision::kReadRow:
+      break;
   }
   if (!row_) {
     status_ = InitRowRead();
@@ -460,30 +481,8 @@ bool PgsqlVectorFilter::operator()(const vector_index::VectorId& vector_id, Slic
   return true;
 }
 
-std::optional<bool> PgsqlVectorFilter::Decide(
-    const vector_index::VectorId& vector_id, Slice ybctid) {
-  auto decision = checker_->Decide(vector_id, ybctid);
-  if (!decision.ok()) {
-    status_ = std::move(decision.status());
-    return false;
-  }
-  switch (*decision) {
-    case VectorCandidateDecision::kAccepted:
-      ++num_accepted_entries_;
-      return true;
-    case VectorCandidateDecision::kRemoved:
-      ++num_removed_;
-      return false;
-    case VectorCandidateDecision::kInvisible:
-      return false;
-    case VectorCandidateDecision::kReadRow:
-      return std::nullopt;
-  }
-  FATAL_INVALID_ENUM_VALUE(VectorCandidateDecision, *decision);
-}
-
-Result<DocVectorIndexReverseMappingReader*> PgsqlVectorFilter::SearchReverseMappingReader() {
-  return checker_->SearchReverseMappingReader();
+Result<DocVectorIndexReverseMappingReader*> PgsqlVectorFilter::GetReverseMappingReader() {
+  return checker_->GetReverseMappingReader();
 }
 
 Result<ReadRestartData> PgsqlVectorFilter::GetReadRestartData() const {

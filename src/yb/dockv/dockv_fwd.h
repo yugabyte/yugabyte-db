@@ -54,6 +54,8 @@ struct ValueControlFields;
 using DocKeyHash = uint16_t;
 using KeyEntryValues = std::vector<KeyEntryValue>;
 using FrozenContainer = KeyEntryValues;
+// Keys of the rows with intents visible at a read time, in key order.
+using IntentRowKeys = std::vector<std::string>;
 
 enum class KeyEntryType;
 enum class ValueEntryType;

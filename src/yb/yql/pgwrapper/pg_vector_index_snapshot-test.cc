@@ -357,10 +357,28 @@ TEST_P(PgVectorIndexColocationOnlyTest, StoredPayloadInPlaceTruncate) {
   const auto query = Format(
       "SELECT id FROM test ORDER BY embedding $0 '[0, 0, 0]' LIMIT $1",
       pgwrapper::DistanceOpName(distance_kind_), kNumRows);
-  for (int i = 0; i != 2; ++i) {
-    ASSERT_EQ(AsString(ASSERT_RESULT(conn.FetchRows<int64_t>(query))), "[1, 2, 3]")
-        << "Search " << i;
-  }
+  auto read_rows = [this] {
+    int64_t result = 0;
+    for (const auto& index : ListVectorIndexes(cluster_.get())) {
+      result += index->metrics().filter_read_rows->TotalSum();
+    }
+    return result;
+  };
+  auto check = [&conn, &query, &read_rows](bool reads_rows) -> Status {
+    auto read_rows_before = read_rows();
+    SCHECK_EQ(AsString(VERIFY_RESULT(conn.FetchRows<int64_t>(query))), "[1, 2, 3]", IllegalState,
+              "Wrong search results");
+    SCHECK_EQ(read_rows() > read_rows_before, reads_rows, IllegalState, "Rows read by the search");
+    return Status::OK();
+  };
+  // The inserts above filled the table tombstone cache.
+  ASSERT_OK(check(false));
+  ASSERT_OK(check(false));
+  // A restart clears it: the first search reads rows, which fills it again.
+  ASSERT_OK(RestartCluster());
+  conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(check(true));
+  ASSERT_OK(check(false));
 }
 
 // Rows a vector index holds only in memory when a snapshot is taken must survive a restore served

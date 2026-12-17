@@ -16,6 +16,7 @@
 #include <bit>
 #include <cstddef>
 #include <string>
+#include <string_view>
 
 #include "yb/util/slice.h"
 
@@ -223,6 +224,10 @@ class ByteBufferBase {
 
   Slice AsSlice() const {
     return Slice(ptr(), size_);
+  }
+
+  std::string_view AsStringView() const {
+    return AsSlice().AsStringView();
   }
 
   uint8_t* SuffixStart(size_t len) {

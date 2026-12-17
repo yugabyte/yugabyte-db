@@ -711,7 +711,7 @@ std::string DocDbStatsToString(const DocDBStatistics* doc_db_stats) {
 }
 
 // Returns the keys of the rows with intents visible at the read time, in key order.
-Result<std::vector<std::string>> ReadIntentRowKeys(
+Result<dockv::IntentRowKeys> ReadIntentRowKeys(
     const PgsqlReadOperationData& data, ReadRestartData& read_restart_data) {
   std::unique_ptr<YQLRowwiseIteratorIf> iterator_holder;
   FilteringIterator iterator(&iterator_holder);
@@ -720,7 +720,7 @@ Result<std::vector<std::string>> ReadIntentRowKeys(
   auto& iterator_impl = down_cast<DocRowwiseIterator&>(iterator.impl());
   iterator_impl.Refresh(SeekFilter::kIntentsOnly);
   iterator_impl.Seek(Slice());
-  std::vector<std::string> result;
+  dockv::IntentRowKeys result;
   dockv::PgTableRow row(projection);
   // TODO(vector_index) Use limit during prefetch.
   while (VERIFY_RESULT(iterator_impl.PgFetchNext(&row))) {
@@ -734,7 +734,7 @@ class VectorIndexKeyProvider {
  public:
   VectorIndexKeyProvider(
       DocVectorIndexSearchResult& search_result, PgsqlResponseMsg& response,
-      DocVectorIndex& vector_index, Slice vector_slice, const std::vector<std::string>& intent_keys,
+      DocVectorIndex& vector_index, Slice vector_slice, const dockv::IntentRowKeys& intent_keys,
       size_t num_top_vectors_to_remove, size_t max_results, WriteBuffer& result_buffer)
       : could_have_more_data_(search_result.could_have_more_data),
         result_entries_(search_result.entries), response_(response), vector_index_(vector_index),
@@ -826,7 +826,7 @@ class VectorIndexKeyProvider {
                    vector_index_.column_id(), projection);
     // Unless vector_index_skip_filter_check is set, the filter already left them out.
     std::erase_if(result_entries_, [this](const auto& entry) {
-      return IsIntentRow(intent_keys_, entry.key.AsSlice());
+      return std::ranges::binary_search(intent_keys_, entry.key.AsStringView());
     });
     dockv::PgTableRow table_row(projection);
     size_t old_size = result_entries_.size();
@@ -861,7 +861,7 @@ class VectorIndexKeyProvider {
   PgsqlResponseMsg& response_;
   DocVectorIndex& vector_index_;
   Slice vector_slice_;
-  const std::vector<std::string>& intent_keys_;
+  const dockv::IntentRowKeys& intent_keys_;
   const size_t num_top_vectors_to_remove_;
   // Please note that max_results_ includes vectors that should be removed.
   const size_t max_results_;
@@ -2640,10 +2640,13 @@ Result<size_t> PgsqlReadOperation::ExecuteVectorLSMSearch(const PgVectorReadOpti
         .tenant = options.tenant(),
       },
       could_have_missing_entries,
-      VERIFY_RESULT(filter.SearchReverseMappingReader())
+      VERIFY_RESULT(filter.GetReverseMappingReader())
   ));
   RETURN_NOT_OK(filter.status());
   VLOG_WITH_FUNC(2) << "Search results: " << result.ToString();
+  // What the filter read decides which vectors are results, so a read restart is due when it is in
+  // the uncertainty window: the rows and reverse mapping entries it read, and the write and
+  // deletion times it compared. ExecuteBatchKeys does not fetch the rows of the vectors left out.
   vector_search_read_restart_data_.MakeAtLeast(VERIFY_RESULT(filter.GetReadRestartData()));
 
   // TODO(vector_index) Order keys by ybctid for fetching.

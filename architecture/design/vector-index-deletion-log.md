@@ -109,7 +109,7 @@ Part D for the write time and F for the search, done.
 
 The payload of every vector of such an index stores, next to the ybctid, its write time W: the hybrid time at or after which its row is visible. It is the commit time or the batch hybrid time of the write, and the backfill time for a backfilled vector.
 
-`PgsqlVectorFilter` takes the deletions of the index (`DocVectorIndex::DeletionsLookup`) after reading the intents and before the search: an applied deletion is in the index before its intents are removed, and a compaction drops a deletion only together with its vector. Rows with intents are still decided by the intent row path. Any other candidate is visible at the read time R when W <= R and it has no deletion at or below R (`DeletionsChecker` in `pgsql_vector_filter.cc`). A time is compared with the read limits as a row read would:
+`PgsqlVectorFilter` takes the deletions of the index (`DocVectorIndex::DeletionsLookup`) after reading the intents and before the search: an applied deletion is in the index before its intents are removed, and a compaction drops a deletion only together with its vector. Rows with intents are still decided by the intent row path. Any other candidate is visible at the read time R when W <= R and it has no deletion at or below R (`PgsqlVectorFilter::NoReverseMappingChecker`). A time is compared with the read limits as a row read would:
 
 - in (R, local limit]: the read restarts;
 - in (local limit, global limit]: the row is read. A row read restarts there for a transaction which wrote its intents at or below the local limit, and the payload has only the commit time;
@@ -145,9 +145,9 @@ Of the design as a whole, once all parts land. Setting `vector_index_no_deletion
 
 - The delete list does not tell tables or columns apart, so an index without the reverse mapping also gets the deletions of the other vector columns of its table and, on a colocated tablet, of the other tables. They match none of its vectors, but take capacity of its mutable chunk, memory and space in its chunk files. The list needs scoping by table and column, through the intents and xCluster, before `vector_index_store_payload` is enabled by default.
 - Vector indexes with xCluster are not supported yet. On a target the deletions are at local hybrid times, while the rows and the write times keep the source hybrid times, so a search, and a restore to a time, compare times of different clocks.
-- An upsert, or the backfill insert of an online schema change, overwrites a row without reading it, so it deletes no vector.
+- The backfill insert of an online schema change overwrites a row without reading it, so it deletes no vector. An upsert does too, but upsert mode is refused on a table with an index, except for #37994.
 - `yb-data-patcher` does not shift the write times and the deletion times.
-- A compaction drops the table tombstone of an in-place truncate of a colocated table, after which a search accepts the vectors of the truncated rows.
+- A compaction drops the table tombstone of an in-place truncate of a colocated table, after which a search accepts the vectors of the truncated rows (#41222).
 - Backfilled vectors carry the hybrid time of the index, which is above their rows, so a snapshot below it, of a tablet that added the index before the snapshot, filters them out. They are lost after a restore from it, and the index has to be rebuilt.
 - The vector index check does not apply the visibility rules of the search.
 - Vectors written before the write time was added have none, so a search reads their rows once the tablet has vector deletions, or always on a colocated table. During a rolling upgrade a replica on an older release records no deletions. Such indexes have to be recreated.
