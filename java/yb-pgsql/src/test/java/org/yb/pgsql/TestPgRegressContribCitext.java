@@ -15,6 +15,7 @@ package org.yb.pgsql;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.client.TestUtils;
+import org.yb.minicluster.MiniYBClusterBuilder;
 import org.yb.YBTestRunner;
 
 import java.io.File;
@@ -24,6 +25,14 @@ public class TestPgRegressContribCitext extends BasePgRegressTest {
   @Override
   public int getTestMethodTimeoutSec() {
     return 1800;
+  }
+
+  @Override
+  protected void customizeMiniClusterBuilder(MiniYBClusterBuilder builder) {
+    super.customizeMiniClusterBuilder(builder);
+    // create_index_acl creates citext inside a transaction block that it rolls back, which
+    // needs transactional DDL. It is off by default in debug builds.
+    toggleDDLMode(builder, /* useLegacy */ false);
   }
 
   @Test
