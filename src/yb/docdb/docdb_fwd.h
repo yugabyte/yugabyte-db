@@ -48,6 +48,7 @@ class DocPgsqlScanSpec;
 class DocQLScanSpec;
 class DocRowwiseIterator;
 class DocVectorIndex;
+class DocVectorIndexInsertBatch;
 class DocWriteBatch;
 class HistoryRetentionPolicy;
 class IntentAwareIterator;
@@ -74,7 +75,6 @@ class YQLStorageIf;
 struct ApplyTransactionState;
 struct DocDB;
 struct DocReadContext;
-struct DocVectorIndexInsertEntry;
 struct DocVectorIndexSearchResult;
 struct DocVectorIndexSearchResultEntry;
 struct FetchedEntry;
@@ -120,7 +120,7 @@ using IndexRequests = std::vector<std::pair<const qlexpr::IndexInfo*, QLWriteReq
 using DocVectorIndexPtr = std::shared_ptr<DocVectorIndex>;
 using DocVectorIndexes = std::vector<DocVectorIndexPtr>;
 using DocVectorIndexesPtr = std::shared_ptr<DocVectorIndexes>;
-using DocVectorIndexInsertEntries = std::vector<DocVectorIndexInsertEntry>;
+using DocVectorIndexInsertBatchPtr = std::unique_ptr<DocVectorIndexInsertBatch>;
 
 YB_STRONGLY_TYPED_BOOL(AvoidUselessNextInsteadOfSeek);
 YB_STRONGLY_TYPED_BOOL(AllowVariableBloomFilter);
