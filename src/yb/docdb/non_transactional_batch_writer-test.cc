@@ -160,7 +160,8 @@ class NonTransactionalBatchWriterTest : public DocDBTestBase {
     ConsensusFrontiers frontiers;
     rocksdb::WriteBatch intents_write_batch;
     NonTransactionalBatchWriter batcher(
-        put_batch, write_ht, batch_ht, intents_db(), &intents_write_batch, *this, frontiers,
+        put_batch, write_ht, batch_ht, intents_db(), &intents_write_batch, KeyBounds::kNoBounds,
+        *this, frontiers,
         vector_indexes, apply_to_storages, table_type, can_advance_intents_flush_op_id,
         xcluster_target_applied);
 
