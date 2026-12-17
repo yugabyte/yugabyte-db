@@ -2540,6 +2540,10 @@ YbcStatus YBCPgNewCreateReplicationSlot(const char *slot_name,
                                         YbcPgReplicationSlotSnapshotAction snapshot_action,
                                         YbcLsnType lsn_type,
                                         YbcOrderingMode ordering_mode,
+                                        const char *yb_publication_name,
+                                        const YbcPgOid *yb_publication_relfilenodes,
+                                        size_t yb_num_publication_tables,
+                                        bool yb_publication_all_tables,
                                         YbcPgStatement *handle) {
   return ToYBCStatus(pgapi->NewCreateReplicationSlot(slot_name,
                                                      plugin_name,
@@ -2547,6 +2551,10 @@ YbcStatus YBCPgNewCreateReplicationSlot(const char *slot_name,
                                                      snapshot_action,
                                                      lsn_type,
                                                      ordering_mode,
+                                                     yb_publication_name,
+                                                     yb_publication_relfilenodes,
+                                                     yb_num_publication_tables,
+                                                     yb_publication_all_tables,
                                                      handle));
 }
 
@@ -2666,6 +2674,7 @@ YbcStatus YBCPgListReplicationSlots(
           .active_pid = info.active_pid(),
           .expired = info.expired(),
           .allow_tables_without_primary_key = info.allow_tables_without_primary_key(),
+          .bound_publication_name = YBCPAllocStdString(info.bound_publication_name()),
       };
       ++dest;
     }
@@ -2723,6 +2732,7 @@ YbcStatus YBCPgGetReplicationSlot(
       .active_pid = slot_info.active_pid(),
       .expired = slot_info.expired(),
       .allow_tables_without_primary_key = slot_info.allow_tables_without_primary_key(),
+      .bound_publication_name = YBCPAllocStdString(slot_info.bound_publication_name()),
   };
 
   return YBCStatusOK();
@@ -2838,6 +2848,19 @@ YbcStatus YBCPgUpdatePublicationTableList(
   }
 
   return YBCStatusOK();
+}
+
+YbcStatus YBCPgAlterPublicationAddTables(
+    const YbcPgOid database_oid, const char* publication_name, YbcPgOid* relfilenodes,
+    size_t num_relations) {
+  std::vector<PgObjectId> tables;
+  tables.reserve(num_relations);
+  for (size_t i = 0; i < num_relations; i++) {
+    tables.emplace_back(database_oid, relfilenodes[i]);
+  }
+
+  return ToYBCStatus(pgapi->AlterPublicationAddTables(
+      database_oid, std::string(publication_name), tables));
 }
 
 YbcStatus YBCPgDestroyVirtualWalForCDC() {

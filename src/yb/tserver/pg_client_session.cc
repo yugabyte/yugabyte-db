@@ -872,7 +872,9 @@ class VectorIndexQuery {
       // may find rows the earlier one missed, so a skipped row may be returned again. Keep only
       // the rows farther than all fetched before. Rows the re-run newly finds within that distance
       // are lost, as approximate search allows, and so are ties past
-      // vector_index_max_extra_tied_results.
+      // vector_index_max_extra_tied_results. A compaction that moves a cosine vector between
+      // chunks with and without VectorLSMChunkPB::vectors_normalized can change its distance in
+      // the last bits, so a row at the page boundary may be returned twice.
       const auto skip_distances_up_to = partition_state.max_fetched_distance;
       const auto dropped_before = partition_state.number_of_vectors_dropped;
       size_t sidecar_offset = 8;
@@ -1858,6 +1860,26 @@ YsqlAdvisoryLocksTableLockId MakeAdvisoryLockId(uint32_t db_oid, const AdvisoryL
           .objsubid = lock_pb.objsubid()};
 }
 
+// With yb_silence_advisory_locks_not_supported_error set, YSQL turns this error into a successful
+// no-op, as releases without DocDB advisory locks did. So return it only before a YSQL major
+// upgrade from such a release is finalized: while ysql_yb_enable_advisory_locks is off and the
+// advisory locks table doesn't exist. The master creates the table, and the AutoFlag is promoted,
+// only at finalize. Advisory locks aren't available until then, so the no-op takes nothing from
+// anyone. A lock silenced this way gives no protection after finalize either: it doesn't conflict
+// with locks taken once the table exists. Returning this error in any other case would turn a real
+// lock or unlock failure into a silent success: with the flag on, a missing table means the master
+// hasn't created it yet (e.g. a new cluster), and with the table present, the flag was turned off.
+Status AdvisoryLocksUnavailableStatus() {
+  return STATUS(
+      NotSupported, "advisory locks table doesn't exist", Slice(),
+      PgsqlError(YBPgErrorCode::YB_PG_YB_ADVISORY_LOCKS_UNAVAILABLE));
+}
+
+// Whether to return AdvisoryLocksUnavailableStatus.
+Result<bool> AdvisoryLocksUnavailable(YsqlAdvisoryLocksTable& table) {
+  return !FLAGS_ysql_yb_enable_advisory_locks && !VERIFY_RESULT(table.TableExists());
+}
+
 size_t RenewSignature(UsedReadTime& used_read_time) {
   std::lock_guard guard(used_read_time.lock);
   used_read_time.data.reset();
@@ -2189,6 +2211,26 @@ class PgClientSession::Impl {
     return client_.TruncateTable(PgObjectId::GetYbTableIdFromPB(req.table_id()));
   }
 
+  Status AlterPublicationAddTables(
+      const PgAlterPublicationAddTablesRequestPB& req,
+      PgAlterPublicationAddTablesResponsePB* resp, rpc::RpcContext* context) {
+    RETURN_NOT_OK(SetupSessionForDdl(
+        req.use_regular_transaction_block(), req.options(), context->GetClientDeadline()));
+    const auto* metadata = VERIFY_RESULT(GetDdlTransactionMetadata(
+        true /* use_transaction */, req.use_regular_transaction_block(),
+        context->GetClientDeadline(),
+        IsTxnUsingTableLocks(req.options().is_using_table_locks()),
+        GetDeferReadPoint(req)));
+    TableIds table_ids(req.added_table_ids().begin(), req.added_table_ids().end());
+    const auto master_time = VERIFY_RESULT(client_.AlterPublicationAddTables(
+        GetPgsqlNamespaceId(req.database_oid()), req.publication_name(), table_ids, *metadata,
+        context->GetClientDeadline()));
+    if (master_time.is_valid()) {
+      clock()->Update(master_time);
+    }
+    return Status::OK();
+  }
+
   Status CreateReplicationSlot(
       const PgCreateReplicationSlotRequestPB& req, PgCreateReplicationSlotResponsePB* resp,
       rpc::RpcContext* context) {
@@ -2248,6 +2290,16 @@ class PgClientSession::Impl {
       }
     }
 
+    std::optional<std::string> bound_publication_name;
+    std::vector<TableId> bound_publication_table_ids;
+    bool bound_publication_all_tables = false;
+    if (!req.bound_publication_name().empty()) {
+      bound_publication_name = req.bound_publication_name();
+      bound_publication_table_ids.assign(
+          req.bound_publication_table_ids().begin(), req.bound_publication_table_ids().end());
+      bound_publication_all_tables = req.bound_publication_all_tables();
+    }
+
     uint64_t consistent_snapshot_time;
     auto stream_result = VERIFY_RESULT(client_.CreateCDCSDKStreamForNamespace(
         GetPgsqlNamespaceId(req.database_oid()), options,
@@ -2258,7 +2310,11 @@ class PgClientSession::Impl {
         CDCSDKDynamicTablesOption::DYNAMIC_TABLES_ENABLED,
         &consistent_snapshot_time,
         lsn_type,
-        ordering_mode));
+        ordering_mode,
+        /* bound_table_ids */ {},
+        bound_publication_name,
+        bound_publication_table_ids,
+        bound_publication_all_tables));
     *resp->mutable_stream_id() = stream_result.ToString();
     resp->set_cdcsdk_consistent_snapshot_time(consistent_snapshot_time);
     return Status::OK();
@@ -3049,6 +3105,9 @@ class PgClientSession::Impl {
       const PgAcquireAdvisoryLockRequestPB& req, PgAcquireAdvisoryLockResponsePB* resp,
       rpc::RpcContext* context) {
     VLOG(2) << "Servicing AcquireAdvisoryLock: " << req.ShortDebugString();
+    if (VERIFY_RESULT(AdvisoryLocksUnavailable(advisory_locks_table()))) {
+      return AdvisoryLocksUnavailableStatus();
+    }
     SCHECK(FLAGS_ysql_yb_enable_advisory_locks, NotSupported, "advisory locks are disabled");
     const auto deadline = context->GetClientDeadline();
     auto* primary_session_data = &GetSessionData(GetSessionKindBasedOnDDLOptions(
@@ -3104,6 +3163,11 @@ class PgClientSession::Impl {
       const PgReleaseAdvisoryLockRequestPB& req, PgReleaseAdvisoryLockResponsePB* resp,
       rpc::RpcContext* context) {
     VLOG(2) << "Servicing ReleaseAdvisoryLock: " << req.ShortDebugString();
+    // Release doesn't require ysql_yb_enable_advisory_locks, so that locks taken before the flag
+    // was turned off can still be released.
+    if (VERIFY_RESULT(AdvisoryLocksUnavailable(advisory_locks_table()))) {
+      return AdvisoryLocksUnavailableStatus();
+    }
     // Release Advisory lock api is only invoked for session advisory locks.
     const auto& session_data =
         VERIFY_RESULT_REF(BeginPgSessionLevelTxnIfNecessary(context->GetClientDeadline()));

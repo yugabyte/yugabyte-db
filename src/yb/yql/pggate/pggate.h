@@ -864,6 +864,10 @@ class PgApiImpl {
                                   YbcPgReplicationSlotSnapshotAction snapshot_action,
                                   YbcLsnType lsn_type,
                                   YbcOrderingMode ordering_mode,
+                                  const char *yb_publication_name,
+                                  const PgOid *yb_publication_relfilenodes,
+                                  size_t yb_num_publication_tables,
+                                  bool yb_publication_all_tables,
                                   PgStatement **handle);
   Result<tserver::PgCreateReplicationSlotResponsePB> ExecCreateReplicationSlot(
       PgStatement *handle);
@@ -879,6 +883,13 @@ class PgApiImpl {
       const std::string& stream_id, const std::vector<PgObjectId>& table_ids,
       const YbcReplicationSlotHashRange* slot_hash_range, uint64_t active_pid,
       const std::vector<PgOid>& publication_oids, bool pub_all_tables);
+
+  // Called from ALTER PUBLICATION ... ADD TABLE / SET TABLE before the DDL commits, so that CDC
+  // retention barriers are in place on the newly covered tables before the membership change
+  // becomes visible.
+  Status AlterPublicationAddTables(
+      PgOid database_oid, const std::string& publication_name,
+      const std::vector<PgObjectId>& tables_to_add);
 
   Result<cdc::UpdatePublicationTableListResponsePB> UpdatePublicationTableList(
       const std::string& stream_id, const std::vector<PgObjectId>& table_ids);

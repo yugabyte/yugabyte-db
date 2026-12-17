@@ -30,6 +30,7 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -74,6 +75,11 @@ public class ShellProcessHandler {
   static final String NODE_AGENT_DESCRIBE_POLL_DEADLINE_MS_ENV =
       "node_agent_describe_poll_deadline";
   static final String NODE_AGENT_REQUEST_LOG_LEVEL = "node_agent_request_log_level";
+  // Env vars whose values are redacted when yb.log.logEnvVars is on, e.g. the node agent JWT and
+  // cloud provider credentials such as AWS_SECRET_ACCESS_KEY or AZURE_CLIENT_SECRET.
+  private static final Pattern SENSITIVE_ENV_VAR_PAT =
+      Pattern.compile(
+          ".*(TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE|_KEY).*", Pattern.CASE_INSENSITIVE);
 
   @Inject
   public ShellProcessHandler(
@@ -116,6 +122,15 @@ public class ShellProcessHandler {
             .description(description)
             .shellOutputRedactionTarget(shellOutputRedactionTarget)
             .build());
+  }
+
+  @VisibleForTesting
+  static Map<String, String> redactEnvVars(Map<String, String> envVars) {
+    Map<String, String> redacted = new HashMap<>(envVars);
+    redacted.replaceAll(
+        (k, v) ->
+            SENSITIVE_ENV_VAR_PAT.matcher(k).matches() ? RedactingService.SECRET_REPLACEMENT : v);
+    return redacted;
   }
 
   /**
@@ -185,7 +200,9 @@ public class ShellProcessHandler {
       }
       String fullCommand = "'" + String.join("' '", redactedCommand) + "'";
       if (appConfig.getBoolean("yb.log.logEnvVars") && extraEnvVars != null) {
-        fullCommand = Joiner.on(" ").withKeyValueSeparator("=").join(extraEnvVars) + fullCommand;
+        fullCommand =
+            Joiner.on(" ").withKeyValueSeparator("=").join(redactEnvVars(extraEnvVars))
+                + fullCommand;
       }
       logMsg =
           String.format(

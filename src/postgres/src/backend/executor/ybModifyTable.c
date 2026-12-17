@@ -112,10 +112,29 @@ YbIsSingleRowModifyTxnPlanned(PlannedStmt *pstmt, EState *estate)
 
 	Assert(ActivePortal);
 
-	return ActivePortal->stmts->length == 1 &&
-		YBCIsSingleRowModify(pstmt) &&
-		(pstmt->commandType == CMD_UPDATE ||
-		 YBCIsSingleRowTxnCapableRel((ResultRelInfo *) linitial(estate->es_opened_result_relations)));
+	if (ActivePortal->stmts->length != 1 || !YBCIsSingleRowModify(pstmt))
+		return false;
+
+	ResultRelInfo *resultRelInfo =
+		(ResultRelInfo *) linitial(estate->es_opened_result_relations);
+
+	/*
+	 * For a single-row UPDATE, the planner skips scanning the row in a few
+	 * cases, including statement-level UPDATE triggers without transition
+	 * tables.  With such triggers, the UPDATE must not use the single-shard
+	 * path, which commits the write on its own: the write has to commit or
+	 * roll back with the triggers.  A partitioned table's statement triggers
+	 * are on the root, the first opened result relation.
+	 */
+	if (pstmt->commandType == CMD_UPDATE)
+	{
+		TriggerDesc *trigdesc = resultRelInfo->ri_TrigDesc;
+
+		return !(trigdesc && (trigdesc->trig_update_before_statement ||
+							  trigdesc->trig_update_after_statement));
+	}
+
+	return YBCIsSingleRowTxnCapableRel(resultRelInfo);
 }
 
 /*

@@ -51,11 +51,16 @@ class SysRowEntry;
   ((XCLUSTER_OUTBOUND_REPLICATION_GROUP, SysXClusterOutboundReplicationGroupEntryPB)) \
   ((CLONE_STATE, SysCloneStatePB)) \
   ((TSERVER_REGISTRATION, SysTabletServerEntryPB)) \
-  ((OBJECT_LOCK_ENTRY, SysObjectLockEntryPB))
+  ((OBJECT_LOCK_ENTRY, SysObjectLockEntryPB)) \
+  ((CDCSDK_PUBLICATION_DDL_STATE, SysCdcsdkPublicationDdlStateEntryPB))
 
 // We should have an entry for each SysRowEntryType in the map except for UNKNOWN.
+// SysRowEntryType skips 22 and 23 on this branch. Master uses them for HISTORY_RETENTION_PIN
+// (#33156) and PERSISTENCE_BLOCK_MAP (#34768), which this branch doesn't have, and
+// CDCSDK_PUBLICATION_DDL_STATE keeps its master number, 24. So the map has 2 fewer entries than
+// ARRAYSIZE - 1.
 static_assert(
-    BOOST_PP_SEQ_SIZE(CATALOG_ENTITY_TYPE_MAP) == (yb::master::SysRowEntryType_ARRAYSIZE - 1),
+    BOOST_PP_SEQ_SIZE(CATALOG_ENTITY_TYPE_MAP) == (yb::master::SysRowEntryType_ARRAYSIZE - 1 - 2),
     "CATALOG_ENTITY_TYPE_MAP must contain all SysRowEntryType entries");
 
 // -----------------------------------------------------------------------------

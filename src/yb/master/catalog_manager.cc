@@ -1605,6 +1605,7 @@ Status CatalogManager::RunLoaders(SysCatalogLoadingState* state) {
     LockGuard l(ddl_txn_verifier_mutex_);
     ysql_ddl_txn_verfication_state_map_.clear();
     ysql_ddl_txn_undergoing_subtransaction_rollback_map_.clear();
+    cdcsdk_publication_ddl_state_map_.clear();
   }
 
   ysql_manager_->Clear();
@@ -1634,6 +1635,8 @@ Status CatalogManager::RunLoaders(SysCatalogLoadingState* state) {
   RETURN_NOT_OK(Load<NamespaceLoader>("namespaces", state));
   RETURN_NOT_OK(Load<TableLoader>("tables", state));
   RETURN_NOT_OK(Load<TabletLoader>("tablets", state));
+  // Must follow the tablet loader, which collects the PREPARING tables.
+  AddPostLoadTaskToSendAddTableToTablet(state);
   RETURN_NOT_OK(Load<UDTypeLoader>("user-defined types", state));
   RETURN_NOT_OK(Load<ClusterConfigLoader>("cluster configuration", state));
   RETURN_NOT_OK(Load<RedisConfigLoader>("Redis config", state));
@@ -1645,6 +1648,8 @@ Status CatalogManager::RunLoaders(SysCatalogLoadingState* state) {
     RETURN_NOT_OK(InitializeTransactionTablesConfig(state->epoch.leader_term));
   }
 
+  RETURN_NOT_OK(Load<CdcsdkPublicationDdlStateLoader>("CDCSDK publication DDL state", state));
+
   RETURN_NOT_OK(LoadXReplStream());
   RETURN_NOT_OK(LoadUniverseReplication());
   RETURN_NOT_OK(LoadUniverseReplicationBootstrap());
@@ -1653,6 +1658,61 @@ Status CatalogManager::RunLoaders(SysCatalogLoadingState* state) {
   RETURN_NOT_OK(master_->clone_state_manager().ClearAndRunLoaders(state->epoch));
 
   return Status::OK();
+}
+
+void CatalogManager::AddPostLoadTaskToSendAddTableToTablet(SysCatalogLoadingState* state) {
+  if (state->preparing_colocated_tables.empty()) {
+    return;
+  }
+  state->AddPostLoadTask(
+      [this, preparing_tables = std::move(state->preparing_colocated_tables),
+       epoch = state->epoch] {
+        for (const auto& [table_id, table] : preparing_tables) {
+          // Only the active tablets, as at creation: inactive ones, e.g. hidden or deleted split
+          // parents, also list a vector index, but never add it.
+          auto tablets = table->GetTablets();
+          if (!tablets.ok()) {
+            LOG(WARNING) << "Failed to get tablets of " << table->ToString() << ": "
+                         << tablets.status();
+            continue;
+          }
+          ScheduleAddTableToTablet(table, *tablets, epoch);
+        }
+      },
+      "Send AddTableToTablet for PREPARING tables");
+}
+
+void CatalogManager::ScheduleAddTableToTablet(
+    const TableInfoPtr& table, const TabletInfos& tablets, const LeaderEpoch& epoch) {
+  // The last task to finish promotes the table to RUNNING, so the counter must cover all of the
+  // table's tablets.
+  auto counter = std::make_shared<std::atomic<size_t>>(tablets.size());
+  std::vector<std::shared_ptr<AsyncAddTableToTablet>> calls;
+  calls.reserve(tablets.size());
+  for (const auto& tablet : tablets) {
+    calls.push_back(std::make_shared<AsyncAddTableToTablet>(
+        master_, AsyncTaskPool(), tablet, table, epoch, counter));
+  }
+  {
+    // DeleteTable aborts the tasks of the table after it commits DELETING, which waits for this
+    // lock. So the table is either deleting here, or the tasks are added in time to be aborted.
+    auto l = table->LockForRead();
+    if (l->started_hiding_or_deleting()) {
+      LOG(INFO) << "Not sending AddTableToTablet for " << table->ToString()
+                << ", which is being deleted";
+      for (const auto& call : calls) {
+        call->AbortAndReturnPrevState(STATUS(Aborted, "Table is being deleted"));
+      }
+      return;
+    }
+    DCHECK(!table->HasTasks(server::MonitoredTaskType::kAddTableToTablet));
+    for (const auto& call : calls) {
+      table->AddTask(call);
+    }
+  }
+  for (const auto& call : calls) {
+    WARN_NOT_OK(ScheduleTask(call), "Failed to send AddTableToTablet request");
+  }
 }
 
 bool CatalogManager::IsDeletedTabletLoadedFromSysCatalog(const TabletId& tablet_id) const {
@@ -3098,7 +3158,7 @@ PitrCount CatalogManager::pitr_count() const {
   return sys_catalog_->pitr_count();
 }
 
-Status CatalogManager::ShouldSplitValidCandidate(
+Result<SplitPhase> CatalogManager::ShouldSplitValidCandidate(
     const TabletInfo& tablet_info, const TabletReplicaDriveInfo& drive_info) const {
   if (drive_info.may_have_orphaned_post_split_data) {
     return STATUS_FORMAT(IllegalState, "Tablet $0 may have uncompacted post-split data.",
@@ -3111,7 +3171,7 @@ Status CatalogManager::ShouldSplitValidCandidate(
   ssize_t size = drive_info.sst_files_size;
   DCHECK(size >= 0) << "Detected overflow in casting sst_files_size to signed int.";
   if (size < FLAGS_tablet_split_low_phase_size_threshold_bytes) {
-    return STATUS_FORMAT(IllegalState, "Tablet $0 SST size ($0) < low phase size threshold ($1).",
+    return STATUS_FORMAT(IllegalState, "Tablet $0 SST size ($1) < low phase size threshold ($2).",
         tablet_info.id(), size, FLAGS_tablet_split_low_phase_size_threshold_bytes);
   }
   TSDescriptorVector ts_descs = GetAllLiveNotBlacklistedTServers();
@@ -3120,6 +3180,14 @@ Status CatalogManager::ShouldSplitValidCandidate(
   auto table_replication_info = VERIFY_RESULT(CatalogManagerUtil::GetTableReplicationInfo(
       tablet_info.table(), GetTablespaceManager(),
       ClusterConfig()->LockForRead()->pb.replication_info()));
+
+  // The tablet must have exactly rf running voters and no replica being remote bootstrapped, so
+  // that the split does not copy a bootstrapping peer into the children's Raft configs. Since this
+  // function runs both when a candidate is picked and again in DoSplitTablet right before the
+  // children are registered, a replica add that starts in between is caught as well.
+  RETURN_NOT_OK(CheckLiveReplicasForSplit(
+      tablet_info.id(), *tablet_info.GetReplicaLocations(),
+      CatalogManagerUtil::GetReplicationFactor(table_replication_info)));
 
   // If there is custom placement information present then
   // only count the tservers which the table has access to
@@ -3155,7 +3223,7 @@ Status CatalogManager::ShouldSplitValidCandidate(
           FLAGS_tablet_split_low_phase_shard_count_per_node, tablet_info.tablet_id(), size,
           FLAGS_tablet_split_low_phase_size_threshold_bytes);
     }
-    return Status::OK();
+    return SplitPhase::kLow;
   }
   if (num_tablets_per_server < FLAGS_tablet_split_high_phase_shard_count_per_node) {
     if (size <= FLAGS_tablet_split_high_phase_size_threshold_bytes) {
@@ -3167,14 +3235,14 @@ Status CatalogManager::ShouldSplitValidCandidate(
           FLAGS_tablet_split_high_phase_shard_count_per_node, tablet_info.tablet_id(), size,
           FLAGS_tablet_split_high_phase_size_threshold_bytes);
     }
-    return Status::OK();
+    return SplitPhase::kHigh;
   }
   if (size <= FLAGS_tablet_force_split_threshold_bytes) {
     return STATUS_FORMAT(IllegalState,
         "Tablet $0 size ($1) <= tablet_force_split_threshold_bytes ($2)",
         tablet_info.tablet_id(), size, FLAGS_tablet_force_split_threshold_bytes);
   }
-  return Status::OK();
+  return SplitPhase::kFinal;
 }
 
 namespace {
@@ -3449,13 +3517,13 @@ Status CatalogManager::DoSplitTablet(
       // the cluster may have changed, putting us in a new split threshold phase, and it may no
       // longer be a valid candidate. This is not an unexpected error, but we should bail out of
       // splitting this tablet regardless.
-      Status status = ShouldSplitValidCandidate(*source_tablet_info, drive_info);
-      if (!status.ok()) {
+      auto status_and_phase = ShouldSplitValidCandidate(*source_tablet_info, drive_info);
+      if (!status_and_phase.ok()) {
         return STATUS_FORMAT(
             InvalidArgument,
             "Tablet split candidate $0 is no longer a valid split candidate: $1",
             source_tablet_info->tablet_id(),
-            status);
+            status_and_phase.status());
       }
     }
     // After this point, we expect to split the tablet.
@@ -5006,15 +5074,10 @@ Status CatalogManager::CreateTable(const CreateTableRequestPB* orig_req,
   }
 
   if (joining_colocation_group) {
-    auto counter = std::make_shared<std::atomic<size_t>>(tablets.size());
-    auto duplicate_counter = FLAGS_TEST_duplicate_addtabletotablet_request
-        ? std::make_shared<std::atomic<size_t>>(tablets.size()) : nullptr;
-    for (auto& tablet : tablets) {
-      auto call = std::make_shared<AsyncAddTableToTablet>(
-          master_, AsyncTaskPool(), tablet, table, epoch, counter);
-      table->AddTask(call);
-      WARN_NOT_OK(ScheduleTask(call), "Failed to send AddTableToTablet request");
-      if (FLAGS_TEST_duplicate_addtabletotablet_request) {
+    ScheduleAddTableToTablet(table, tablets, epoch);
+    if (FLAGS_TEST_duplicate_addtabletotablet_request) {
+      auto duplicate_counter = std::make_shared<std::atomic<size_t>>(tablets.size());
+      for (auto& tablet : tablets) {
         auto duplicate_call = std::make_shared<AsyncAddTableToTablet>(
             master_, AsyncTaskPool(), tablet, table, epoch, duplicate_counter);
         table->AddTask(duplicate_call);
@@ -6176,6 +6239,7 @@ std::string CatalogManager::GenerateIdUnlocked(std::optional<const SysRowEntryTy
       case SysRowEntryType::XCLUSTER_OUTBOUND_REPLICATION_GROUP: FALLTHROUGH_INTENDED;
       case SysRowEntryType::TSERVER_REGISTRATION: FALLTHROUGH_INTENDED;
       case SysRowEntryType::OBJECT_LOCK_ENTRY: FALLTHROUGH_INTENDED;
+      case SysRowEntryType::CDCSDK_PUBLICATION_DDL_STATE: FALLTHROUGH_INTENDED;
       case SysRowEntryType::UNKNOWN:
         LOG(DFATAL) << "Invalid id type: " << *entity_type;
         return id;
@@ -11499,10 +11563,13 @@ Status CatalogManager::SendAlterTableRequestInternal(
         RETURN_NOT_OK(SetAllInitialCDCSDKRetentionBarriersOnCatalogTable(table, stream_id));
         return Status::OK();
       }
+      AsyncTaskThrottlerBase* throttler = nullptr;
+      if (!cdc_alter_batch_tracker || cdc_alter_batch_tracker->use_throttler()) {
+        throttler = GetCDCStreamAlterTableThrottler();
+      }
       call = std::make_shared<AsyncAlterTable>(
           master_, AsyncTaskPool(), tablet, table, txn_id, epoch, stream_id,
-          req->cdc_sdk_require_history_cutoff(), GetCDCStreamAlterTableThrottler(),
-          cdc_alter_batch_tracker);
+          req->cdc_sdk_require_history_cutoff(), throttler, cdc_alter_batch_tracker);
     } else {
       call = std::make_shared<AsyncAlterTable>(
           master_, AsyncTaskPool(), tablet, table, txn_id, epoch, cdc_alter_batch_tracker);
@@ -12446,13 +12513,14 @@ Status CatalogManager::SendCreateTabletRequests(
       for (const auto& entry : cdc_stream_map_) {
         const auto stream = entry.second;
         // Set the CDCSDK retention barriers on the tablets at the time of creation only if atleast
-        // one stream with replication slot consumption exists on the namespace.
+        // one stream with replication slot consumption on the namespace takes the table.
         if (PREDICT_FALSE(FLAGS_TEST_cdc_add_dynamic_index_to_state_table) ||
             (stream->IsCDCSDKStream() && stream->namespace_id() == namespace_id &&
              !stream->GetCdcsdkYsqlReplicationSlotName().empty() &&
              IsTableEligibleForCDCSDKStream(
                  tablet->table(), tablet->table()->LockForRead(), /*check_schema=*/true,
-                 stream->IsTablesWithoutPrimaryKeyAllowed()))) {
+                 stream->IsTablesWithoutPrimaryKeyAllowed()) &&
+             CDCSDKStreamTakesNewTable(*stream, *tablet->table()))) {
           can_set_cdc_sdk_retention_barriers = true;
           break;
         }
@@ -13440,20 +13508,37 @@ void CatalogManager::ResetTasksTrackers() {
 void CatalogManager::AbortAndWaitForAllTasks() {
   std::vector<scoped_refptr<TableInfo>> tables;
   std::vector<scoped_refptr<NamespaceInfo>> namespaces;
+  std::vector<std::shared_ptr<CdcsdkPublicationDdlStateInfo>> publication_ddl_states;
   {
     SharedLock lock(mutex_);
     auto tables_it = tables_->GetAllTables();
     tables = std::vector(std::begin(tables_it), std::end(tables_it));
     namespaces = namespace_names_mapper_.GetAll();
+    publication_ddl_states = GetAllPublicationDdlStates();
   }
   CatalogEntityWithTasks::CloseAbortAndWaitForAllTasks(tables, /* call_task_finisher */ true);
   CatalogEntityWithTasks::CloseAbortAndWaitForAllTasks(namespaces, /* call_task_finisher*/ true);
+  CatalogEntityWithTasks::CloseAbortAndWaitForAllTasks(
+      publication_ddl_states, /* call_task_finisher */ true);
 }
 
 void CatalogManager::AbortAndWaitForAllTasksUnlocked(bool call_task_finisher) {
   CatalogEntityWithTasks::CloseAbortAndWaitForAllTasks(tables_->GetAllTables(), call_task_finisher);
   CatalogEntityWithTasks::CloseAbortAndWaitForAllTasks(
       namespace_names_mapper_.GetAll(), call_task_finisher);
+  CatalogEntityWithTasks::CloseAbortAndWaitForAllTasks(
+      GetAllPublicationDdlStates(), call_task_finisher);
+}
+
+std::vector<std::shared_ptr<CdcsdkPublicationDdlStateInfo>>
+CatalogManager::GetAllPublicationDdlStates() const {
+  std::vector<std::shared_ptr<CdcsdkPublicationDdlStateInfo>> states;
+  LockGuard lock(ddl_txn_verifier_mutex_);
+  states.reserve(cdcsdk_publication_ddl_state_map_.size());
+  for (const auto& [_, state] : cdcsdk_publication_ddl_state_map_) {
+    states.push_back(state);
+  }
+  return states;
 }
 
 void CatalogManager::HandleNewTableId(const TableId& table_id) {
@@ -14214,6 +14299,12 @@ void CatalogManager::SchedulePostTabletCreationTasks(
   }
 
   if (!table_info->LockForRead()->IsPreparing()) {
+    return;
+  }
+  // A secondary table, e.g. a colocated table or a vector index, joins tablets which are usually
+  // RUNNING before it is added to them. AsyncAddTableToTablet promotes it once all of its tablets
+  // have added it.
+  if (table_info->IsSecondaryTable()) {
     return;
   }
   auto tablets_running_result = table_info->AreAllTabletsRunning(new_running_tablets);

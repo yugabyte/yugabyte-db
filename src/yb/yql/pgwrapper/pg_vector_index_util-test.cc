@@ -11,6 +11,7 @@
 // under the License.
 //
 
+#include "yb/client/snapshot_test_util.h"
 #include "yb/client/table.h"
 
 #include "yb/docdb/doc_vector_index.h"
@@ -43,11 +44,13 @@
 #include "yb/util/metrics.h"
 #include "yb/util/path_util.h"
 #include "yb/util/string_util.h"
+#include "yb/util/strongly_typed_bool.h"
 #include "yb/util/subprocess.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/test_thread_holder.h"
 
 #include "yb/vector_index/vector_lsm.h"
+#include "yb/vector_index/vector_lsm_metadata.h"
 
 #include "yb/yql/pgwrapper/pg_test_utils.h"
 #include "yb/yql/pgwrapper/pg_vector_index_test_base.h"
@@ -59,6 +62,7 @@ DECLARE_int32(tasks_tracker_num_tasks);
 DECLARE_bool(enable_table_owned_vector_reverse_mapping);
 DECLARE_bool(enable_tablet_split_of_tables_with_vector_index);
 DECLARE_bool(vector_index_enable_compactions);
+DECLARE_bool(vector_index_normalize_cosine_vectors);
 DECLARE_bool(vector_index_delete_list_with_subtransaction);
 DECLARE_bool(vector_index_skip_filter_check);
 DECLARE_bool(TEST_skip_deleting_split_tablets);
@@ -94,6 +98,8 @@ extern std::optional<bool> TEST_vector_index_skip_reverse_mapping_backfill;
 
 namespace yb::pgwrapper {
 
+YB_STRONGLY_TYPED_BOOL(Compact);
+
 class PgVectorIndexUtilTest : public PgVectorIndexSingleServerDumpTestBase {
  protected:
   bool IsColocated() const override {
@@ -114,6 +120,7 @@ class PgVectorIndexUtilTest : public PgVectorIndexSingleServerDumpTestBase {
 
   static constexpr int64_t kUnappliedInsertRowId = 100;
 
+  void TestIndexCheck();
   void TestUnappliedVectorUpdates();
   void TestReverseMappingPostSplitCompactionUnappliedInsert(
       const std::string& statement, int num_row_entries);
@@ -825,7 +832,7 @@ TEST_F(PgVectorIndexUtilTest, SstDump) {
 
 // Every kind of inconsistency the check reports, injected through the test flags which skip or
 // corrupt the vector index and reverse mapping writes.
-TEST_F(PgVectorIndexUtilTest, IndexCheck) {
+void PgVectorIndexUtilTest::TestIndexCheck() {
   constexpr size_t kNumRows = 5;
   auto conn = ASSERT_RESULT(MakeIndex());
   ASSERT_OK(InsertRows(conn, 1, kNumRows));
@@ -887,6 +894,61 @@ TEST_F(PgVectorIndexUtilTest, IndexCheck) {
   ASSERT_FALSE(peers.empty());
   output = ASSERT_RESULT(run_tool({peers.front()->tablet_id(), "unknown_index"}));
   ASSERT_STR_CONTAINS(output, "not checked: Not found");
+}
+
+TEST_F(PgVectorIndexUtilTest, IndexCheck) {
+  TestIndexCheck();
+}
+
+// A cosine index stores the vectors normalized, which still match the row vectors.
+TEST_F(PgVectorIndexUtilTest, IndexCheckCosine) {
+  distance_kind_ = vector_index::DistanceKind::kCosine;
+  TestIndexCheck();
+}
+
+// With vector_index_normalize_cosine_vectors turned off, compaction writes normalized vectors into
+// a chunk without vectors_normalized, as an older binary does after a rollback.
+TEST_F(PgVectorIndexUtilTest, IndexCheckCosineNormalizationOff) {
+  constexpr size_t kNumRows = 10;
+  distance_kind_ = vector_index::DistanceKind::kCosine;
+  auto conn = ASSERT_RESULT(MakeIndex());
+
+  // Flushes the vector indexes, compacts them when asked, and returns the number of their chunks
+  // with VectorLSMChunkPB::vectors_normalized.
+  auto flush_indexes = [this](Compact compact) -> Result<size_t> {
+    RETURN_NOT_OK(WaitForAllIntentsApplied(cluster_.get()));
+    size_t result = 0;
+    for (const auto& peer : ListTabletPeersWithVectorIndexes(
+             cluster_.get(), ListPeersFilter::kLeaders)) {
+      auto tablet = VERIFY_RESULT(peer->shared_tablet());
+      for (const auto& index : *tablet->vector_indexes().List()) {
+        RETURN_NOT_OK(index->Flush());
+        RETURN_NOT_OK(index->WaitForFlush());
+        if (compact) {
+          RETURN_NOT_OK(index->Compact());
+          RETURN_NOT_OK(index->WaitForCompaction());
+        }
+        auto load_result = VERIFY_RESULT(
+            vector_index::VectorLSMMetadataLoad(Env::Default(), index->path()));
+        for (const auto& chunk : load_result.chunks) {
+          result += chunk.vectors_normalized();
+        }
+      }
+    }
+    return result;
+  };
+
+  ASSERT_OK(InsertRows(conn, 1, kNumRows / 2));
+  ASSERT_GT(ASSERT_RESULT(flush_indexes(Compact::kFalse)), 0);
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_normalize_cosine_vectors) = false;
+  // The flag is read when the index is opened.
+  ASSERT_OK(RestartCluster());
+  conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(InsertRows(conn, kNumRows / 2 + 1, kNumRows));
+  ASSERT_EQ(ASSERT_RESULT(flush_indexes(Compact::kTrue)), 0);
+
+  ASSERT_EQ(ASSERT_RESULT(VectorIndexInconsistencies()), "");
 }
 
 void PgVectorIndexUtilTest::TestUnappliedVectorUpdates() {
@@ -1392,6 +1454,39 @@ TEST_F(PgVectorIndexSplitTest, SplitBackfilledTabletDuringCreateIndex) {
   auto query_vector = Vector(RandomUniformInt<size_t>(0, kNumRows - 1));
   auto num_found = ASSERT_RESULT(FetchAndVerifyOrder(conn, query_vector, kNumRows));
   ASSERT_EQ(num_found, kNumRows);
+}
+
+// A restore to a time uses a later snapshot, whose vector index keeps the vectors of rows the
+// restore removes. The restore records a vector deletion, so that a search checks the rows of its
+// candidates and skips those vectors, see #34971.
+TEST_F(PgVectorIndexUtilTest, RestoreToTimeSkipsRemovedVectors) {
+  client::SnapshotTestUtil snapshot_util;
+  snapshot_util.SetProxy(&client_->proxy_cache());
+  snapshot_util.SetCluster(cluster_.get());
+
+  constexpr size_t kNumRows = 10;
+  constexpr size_t kNumRemovedRows = 300;
+  auto conn = ASSERT_RESULT(MakeIndex());
+  ASSERT_OK(InsertRows(conn, 1, kNumRows));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  auto schedule_id = ASSERT_RESULT(snapshot_util.CreateSchedule(
+      nullptr, YQL_DATABASE_PGSQL, DbName(),
+      client::WaitSnapshot::kTrue, 1s * kTimeMultiplier, 60s * kTimeMultiplier));
+  auto restore_at = cluster_->mini_master(0)->Now();
+  // Closer to the query vector than any of the restored rows.
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO test SELECT i, ('[' || v || ', ' || v || ', ' || v || ']')::vector "
+      "FROM generate_series($0, $1) i, LATERAL (SELECT i * 0.0001 AS v) t",
+      kNumRows + 1, kNumRows + kNumRemovedRows));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_OK(cluster_->FlushTablets());
+  ASSERT_OK(snapshot_util.WaitScheduleSnapshot(schedule_id, cluster_->mini_master(0)->Now()));
+  ASSERT_OK(snapshot_util.RestoreSnapshotSchedule(schedule_id, restore_at));
+
+  conn = ASSERT_RESULT(Connect());
+  // Without the vector deletion, the search does not check the rows of its candidates.
+  ASSERT_OK(conn.Execute("SET statement_timeout = '60s'"));
+  ASSERT_EQ(ASSERT_RESULT(NearestIds(conn, 3)), "[1, 2, 3]");
 }
 
 }  // namespace yb::pgwrapper

@@ -660,6 +660,16 @@ Status RaftConsensus::DoStartElection(const LeaderElectionData& data, PreElected
           "Not starting $0: Node is currently a non-participant in the raft config: $1",
           election_name, state_->GetActiveConfigUnlocked());
     }
+    // Checked for the real election after a won pre-election too: the vote may have been granted
+    // while the pre-election ran.
+    if (data.failure_detected && MonoTime::Now() < withhold_election_after_vote_until_ &&
+        state_->HasVotedCurrentTermUnlocked() &&
+        state_->GetVotedForCurrentTermUnlocked() != state_->GetPeerUuid()) {
+      LOG_WITH_PREFIX(INFO) << "Not starting " << election_name << " -- voted for "
+                            << state_->GetVotedForCurrentTermUnlocked() << " in term "
+                            << state_->GetCurrentTermUnlocked();
+      return Status::OK();
+    }
 
     // Default is to start the election now. But if we are starting a pending election, see if
     // there is an op id pending upon indeed and if it has been committed to the log. The op id
@@ -1107,7 +1117,8 @@ void RaftConsensus::ReportFailureDetectedTask() {
   // Start an election.
   LOG_WITH_PREFIX(INFO) << "ReportFailDetected: Starting NORMAL_ELECTION...";
   Status s = StartElection(LeaderElectionData{
-      .mode = ElectionMode::NORMAL_ELECTION, .must_be_committed_opid = OpId()});
+      .mode = ElectionMode::NORMAL_ELECTION, .must_be_committed_opid = OpId(),
+      .failure_detected = true});
   if (PREDICT_FALSE(!s.ok())) {
     LOG_WITH_PREFIX(WARNING) << "Failed to trigger leader election: " << s.ToString();
   }
@@ -1396,6 +1407,8 @@ Status RaftConsensus::DoAppendNewRoundsToQueueUnlocked(
     //
     // TODO: we could allocate multiple HybridTimes in batch, only reading system clock once.
     RETURN_NOT_OK(round->NotifyAddedToLeader(op_id, committed_op_id));
+    DEBUG_ONLY_TEST_SYNC_POINT_CALLBACK(
+        "RaftConsensus::DoAppendNewRoundsToQueueUnlocked:AddedToLeader", round.get());
 
     auto s = state_->AddPendingOperation(round, OperationMode::kLeader);
     if (!s.ok()) {
@@ -3302,6 +3315,7 @@ Status RaftConsensus::RequestVoteRespondVoteGranted(const VoteRequestPB* request
   // Give peer time to become leader. Snooze one more time after persisting our
   // vote. When disk latency is high, this should help reduce churn.
   SnoozeFailureDetector(DO_NOT_LOG, additional_backoff);
+  withhold_election_after_vote_until_ = MonoTime::Now() + additional_backoff;
 
   LOG(INFO) << Substitute("$0: Granting yes vote for candidate $1 in term $2.",
                           GetRequestVoteLogPrefix(*request),
@@ -3705,6 +3719,10 @@ OpId RaftConsensus::GetLastReceivedOpId() {
 OpId RaftConsensus::GetLastCommittedOpId() {
   auto lock = state_->LockForRead();
   return state_->GetCommittedOpIdUnlocked();
+}
+
+OpId RaftConsensus::GetLastCommittedOpIdLockFree() const {
+  return state_->GetCommittedOpIdLockFree();
 }
 
 RaftConsensus::WalGcRetentionOpIdInfo RaftConsensus::GetWalGcRetentionOpIdInfo() {

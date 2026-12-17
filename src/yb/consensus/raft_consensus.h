@@ -243,6 +243,9 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
 
   OpId GetLastCommittedOpId() override;
 
+  // Same as GetLastCommittedOpId, but does not wait for the operations being applied.
+  OpId GetLastCommittedOpIdLockFree() const;
+
   OpId GetLastAppliedOpId() override;
 
   OpId GetAllAppliedOpId();
@@ -758,6 +761,11 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   // This is the time (in the MonoTime's uint64 representation) for which election should not start
   // on this peer.
   std::atomic<MonoTime> withhold_election_start_until_{MonoTime::Min()};
+
+  // Until this time, a failure detector election doesn't start: this replica has just voted for
+  // another candidate. Covers an election task the failure detector queued before the vote, which
+  // the vote's snooze can't recall. Protected by the ReplicaState lock.
+  MonoTime withhold_election_after_vote_until_ = MonoTime::Min();
 
   // We record the moment at which we discover that an election has been lost by our "protege"
   // during leader stepdown. Then, when the master asks us to step down again in favor of the same

@@ -312,6 +312,9 @@ extern PGDLLIMPORT bool yb_bnl_enable_hashing;
 extern PGDLLIMPORT int yb_explicit_row_locking_batch_size;
 extern PGDLLIMPORT bool yb_lock_pk_single_rpc;
 extern PGDLLIMPORT int yb_toast_catcache_threshold;
+extern PGDLLIMPORT bool yb_allow_prehashed_passwords;
+extern PGDLLIMPORT int yb_password_reuse_history;
+extern PGDLLIMPORT int yb_password_reuse_interval;
 extern PGDLLIMPORT bool yb_enable_fkey_catcache;
 extern PGDLLIMPORT bool yb_enable_fkey_batched_docdb_lookup_when_types_mismatch;
 extern PGDLLIMPORT bool yb_index_checker;
@@ -473,6 +476,7 @@ extern void read_nondefault_variables(void);
 #endif
 
 extern void YbSetParallelWorker();
+extern bool YbDbAdminCanSetRoleSetting(const char *name);
 
 /* GUC serialization */
 extern Size EstimateGUCStateSpace(void);
@@ -522,5 +526,9 @@ extern void assign_xlog_sync_method(int new_sync_method, void *extra);
 /* in access/transam/xlogprefetcher.c */
 extern bool check_recovery_prefetch(int *new_value, void **extra, GucSource source);
 extern void assign_recovery_prefetch(int new_value, void *extra);
+
+/* YB declarations */
+extern int	YbGetConfigFileIntValue(const char *name);
+extern GucSource YbGetConfigOptionSource(const char *name);
 
 #endif							/* GUC_H */

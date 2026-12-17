@@ -75,6 +75,12 @@ message CDCStreamInfoPB {
   // See SysCDCStreamEntryPB.xcluster_is_wal_anchor.
   optional bool xcluster_is_wal_anchor = 19 [default = false];
 
+  // See SysCDCStreamEntryPB.cdcsdk_ysql_publications_bound_stream.
+  optional bool cdcsdk_ysql_publications_bound_stream = 20 [default = false];
+
+  // See SysCDCStreamEntryPB.cdcsdk_ysql_bound_publication_name.
+  optional string cdcsdk_ysql_bound_publication_name = 21;
+
   // See SysCDCStreamEntryPB.xcluster_bootstrap_info.
   optional XClusterStreamBootstrapInfoPB xcluster_bootstrap_info = 22;
 }
@@ -907,6 +913,18 @@ message RemoveTablesFromCDCSDKStreamResponsePB {
   optional MasterErrorPB error = 1;
 }
 
+message AlterPublicationAddTablesRequestPB {
+  optional string namespace_id = 1;
+  optional string publication_name = 2;
+  repeated string added_table_ids = 3;
+  optional TransactionMetadataPB transaction = 4;
+}
+
+message AlterPublicationAddTablesResponsePB {
+  optional MasterErrorPB error = 1;
+  optional fixed64 propagated_hybrid_time = 2;
+}
+
 service MasterReplication {
   option (yb.rpc.custom_service_name) = "yb.master.MasterService";
 
@@ -1048,4 +1066,7 @@ service MasterReplication {
   // Introduced for bug (#22876, #22773)
   rpc RemoveTablesFromCDCSDKStream (RemoveTablesFromCDCSDKStreamRequestPB)
       returns (RemoveTablesFromCDCSDKStreamResponsePB);
+
+  rpc AlterPublicationAddTables(AlterPublicationAddTablesRequestPB)
+      returns (AlterPublicationAddTablesResponsePB);
 }

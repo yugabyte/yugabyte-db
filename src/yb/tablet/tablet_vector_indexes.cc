@@ -448,6 +448,16 @@ Status TabletVectorIndexes::CreateIndex(
   return DoCreateIndex(index_table, indexed_table, bootstrap);
 }
 
+Status TabletVectorIndexes::CreateIndexIfMissing(
+    const TableInfo& index_table, const TableInfoPtr& indexed_table, bool bootstrap) {
+  std::lock_guard lock(vector_indexes_mutex_);
+  if (vector_indexes_map_.contains(index_table.table_id)) {
+    LOG_WITH_PREFIX(INFO) << "Vector index " << index_table.table_id << " already exists";
+    return Status::OK();
+  }
+  return DoCreateIndex(index_table, indexed_table, bootstrap);
+}
+
 Status TabletVectorIndexes::CreateSkippedIndexes(
     const TableInfoPtr& indexed_table, bool bootstrap) {
   std::lock_guard lock(vector_indexes_mutex_);
@@ -506,7 +516,9 @@ Status TabletVectorIndexes::DoCreateIndex(
 
   has_vector_indexes_ = true;
   if (vector_indexes_map_.count(index_table.table_id)) {
-    LOG(DFATAL) << "Vector index for " << index_table.table_id << " already exists";
+    // The master re-sends AddTableToTablet for a PREPARING table on every sys catalog reload
+    // (master failover, PITR restore), so the index can already be here.
+    VLOG_WITH_PREFIX(1) << "Vector index for " << index_table.table_id << " already exists";
     return Status::OK();
   }
   RSTATUS_DCHECK_EQ(index_table.table_id, index_table.index_info->table_id(), InvalidArgument,
@@ -703,8 +715,8 @@ class VectorIndexBackfillHelper : public VectorIndexBackfillContext {
     };
     auto num_entries = entries().size();
     TEST_SYNC_POINT_CALLBACK("VectorIndexBackfillHelper::Flush:NumEntries", &num_entries);
-    RETURN_NOT_OK_PREPEND(index.Insert(entries(), options), "Insert entries");
-    index.metrics().backfill_inserted_entries->IncrementBy(num_entries);
+    auto num_inserted = VERIFY_RESULT_PREPEND(index.Insert(entries(), options), "Insert entries");
+    index.metrics().backfill_inserted_entries->IncrementBy(num_inserted);
 
     if (!next_ybctid.empty()) {
       Reset();
@@ -1265,6 +1277,7 @@ docdb::DocVectorIndexPtr TabletVectorIndexes::IndexForTable(const TableId& table
   SharedLock lock(vector_indexes_mutex_);
   return IndexForTableUnlocked(table_id);
 }
+
 
 VectorIndexList TabletVectorIndexes::Collect(const std::vector<TableId>& table_ids) {
   if (!has_vector_indexes_.load(std::memory_order_acquire)) {

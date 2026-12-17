@@ -13,7 +13,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <type_traits>
 
 #include "yb/common/vector_types.h"
@@ -84,6 +86,16 @@ YB_OVERRIDE_DISTANCE_RESULT_TYPE(int8_t, DistanceKind::kInnerProduct, int32_t);
 
 namespace distance {
 
+// 1 - cosine similarity from the sums of a*b, a*a and b*b: 0 for two zero vectors, 1 for one. The
+// norms are taken separately, since a2 * b2 overflows or underflows for huge or tiny vectors.
+template <class T>
+inline T CosineFromSums(T ab, T a2, T b2) {
+  if (a2 == 0 || b2 == 0) {
+    return a2 == b2 ? 0 : 1;
+  }
+  return 1 - ab / (std::sqrt(a2) * std::sqrt(b2));
+}
+
 // Reference implementations of distance functions. These are NOT optimized for performance.
 
 template<IndexableVectorType Vector>
@@ -129,16 +141,44 @@ inline auto DistanceCosine(
     a2 += ai * ai;
     b2 += bi * bi;
   }
-
-  DistanceResult result_if_zero[2][2];
-  result_if_zero[0][0] = 1 - ab / (std::sqrt(a2) * std::sqrt(b2));
-  result_if_zero[0][1] = result_if_zero[1][0] = 1;
-  result_if_zero[1][1] = 0;
-
-  return result_if_zero[a2 == 0][b2 == 0];
+  return CosineFromSums(ab, a2, b2);
 }
 
 }  // namespace distance
+
+template<IndexableVectorType Vector>
+bool IsZeroVector(const Vector& vector) {
+  return std::ranges::all_of(vector, [](auto coordinate) { return coordinate == 0; });
+}
+
+// Sums the squares in double, which holds the square of any float.
+template<IndexableVectorType Vector>
+requires std::is_floating_point_v<typename Vector::value_type>
+double SquaredLength(const Vector& vector) {
+  double result = 0;
+  for (auto x : vector) {
+    result += static_cast<double>(x) * x;
+  }
+  return result;
+}
+
+// Scales the vector to unit length, leaving a zero vector as is.
+template<IndexableVectorType Vector>
+requires std::is_same_v<typename Vector::value_type, float>
+void NormalizeVector(Vector& vector) {
+  const auto squared_length = SquaredLength(vector);
+  // Rounding to float moves each coordinate by up to half an ulp, so the squared length of a
+  // normalized vector differs from 1 by up to an ulp of 1. Leaving such vectors as they are makes
+  // normalizing twice give the same bits.
+  if (squared_length == 0 ||
+      std::abs(squared_length - 1) <= 2 * std::numeric_limits<float>::epsilon()) {
+    return;
+  }
+  const auto inverse_length = 1 / std::sqrt(squared_length);
+  for (auto& x : vector) {
+    x = static_cast<float>(x * inverse_length);
+  }
+}
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 using DistanceFunction = std::function<DistanceResult(const Vector&, const Vector&)>;

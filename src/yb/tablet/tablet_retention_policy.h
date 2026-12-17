@@ -90,6 +90,7 @@ class TabletRetentionPolicy : public docdb::HistoryRetentionPolicy {
   const AllowedHistoryCutoffProvider allowed_history_cutoff_provider_;
   const IsTransactionalXClusterTargetProvider is_transactional_xcluster_target_provider_;
   RaftGroupMetadata& metadata_;
+  const bool is_sys_catalog_;
   const std::string log_prefix_;
   const bool apply_history_cutoff_floor_;
 

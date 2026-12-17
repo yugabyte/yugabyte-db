@@ -470,6 +470,10 @@ class AsyncChangeConfigTask : public CommonInfoForRaftTask {
   consensus::ChangeConfigRequestPB req_;
   consensus::ChangeConfigResponsePB resp_;
 
+  // If set, NOT_THE_LEADER and LEADER_NEEDS_STEP_DOWN are retried until this time, with the leader
+  // picked again, rather than ending the task. Other errors keep the usual retry limits.
+  MonoTime leader_change_retry_deadline_;
+
  private:
   std::string reason_;
 };
@@ -503,13 +507,26 @@ class AsyncAddServerTask : public AsyncChangeConfigTask {
 // Task to remove a tablet server peer from an overly-replicated tablet config.
 class AsyncRemoveServerTask : public AsyncChangeConfigTask {
  public:
+  // An initialized leader_change_retry_window is for a remove sent right after the leader stepped
+  // down: the master learns the new leader only from the next tablet reports, so until then the
+  // request reaches a peer that is no longer leader, or one still waiting to step down. Those
+  // errors are retried within the window; after it, they end the task as for any other remove.
+  // A non-empty expected_leader_uuid is the peer the leader stepped down in favor of: the request
+  // goes there while the master still has the stepped-down peer as leader.
   AsyncRemoveServerTask(
       Master* master, ThreadPool* callback_pool, const TabletInfoPtr& tablet,
       const consensus::ConsensusStatePB& cstate, const std::string& change_config_ts_uuid,
-      LeaderEpoch epoch, const std::string& reason)
+      LeaderEpoch epoch, const std::string& reason,
+      MonoDelta leader_change_retry_window = MonoDelta(),
+      const std::string& expected_leader_uuid = "")
       : AsyncChangeConfigTask(
-            master, callback_pool, tablet, cstate, change_config_ts_uuid, std::move(epoch), reason)
-        {}
+            master, callback_pool, tablet, cstate, change_config_ts_uuid, std::move(epoch),
+            reason),
+        expected_leader_uuid_(expected_leader_uuid) {
+    if (leader_change_retry_window.Initialized()) {
+      leader_change_retry_deadline_ = MonoTime::Now() + leader_change_retry_window;
+    }
+  }
 
   server::MonitoredTaskType type() const override {
     return server::MonitoredTaskType::kRemoveServer;
@@ -520,7 +537,11 @@ class AsyncRemoveServerTask : public AsyncChangeConfigTask {
   bool started_by_lb() const override { return true; }
 
  protected:
+  Status PickReplica() override;
   Status PrepareRequest(int attempt) override;
+
+ private:
+  const std::string expected_leader_uuid_;
 };
 
 // Task to step down tablet server leader and optionally to remove it from an overly-replicated
@@ -592,6 +613,7 @@ class AsyncAddTableToTablet : public RetryingTSRpcTaskWithTable {
  private:
   TabletId tablet_id() const override { return tablet_id_; }
 
+  Status PickReplica() override;
   void HandleResponse(int attempt) override;
   bool SendRequest(int attempt) override;
   void UnregisterAsyncTaskCallback() override;
@@ -602,6 +624,8 @@ class AsyncAddTableToTablet : public RetryingTSRpcTaskWithTable {
   tserver::AddTableToTabletResponsePB resp_;
   std::shared_ptr<std::atomic<size_t>> task_counter_;
   std::function<void(const Status&)> callback_;
+  // Set once the tserver accepted the table, so retries only re-check tablet states.
+  bool table_added_ = false;
 };
 
 // Task to remove a table from a tablet. Catalog Manager uses this task to send the request to the

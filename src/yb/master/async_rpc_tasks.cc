@@ -34,11 +34,20 @@ using namespace std::literals;
 
 DEFINE_test_flag(bool, stuck_add_tablet_to_table_task_enabled, false, "description");
 
+DEFINE_test_flag(string, stuck_add_table_to_tablet_id, "",
+    "Tablet ID for which AddTableToTablet tasks get stuck, as with "
+    "TEST_stuck_add_tablet_to_table_task_enabled.");
+
 DEFINE_test_flag(bool, fail_async_delete_replica_task, false,
                  "When set, transition all delete replica tasks to a failed state.");
 
 DEFINE_test_flag(string, skip_async_insert_packed_schema_for_tablet_id, "",
     "Tablet ID to skip AsyncInsertPackedSchemaForXClusterTarget requests for.");
+
+DEFINE_RUNTIME_int32(remove_server_after_stepdown_retry_window_ms, 10000,
+    "How long the master retries removing a replica right after stepping it down as leader, "
+    "while the request reaches a peer that is not the leader yet. 0 disables the retry, and the "
+    "cluster balancer decides the removal again in a later run.");
 
 DECLARE_int32(tablet_creation_timeout_ms);
 DECLARE_int32(TEST_slowdown_alter_table_rpcs_ms);
@@ -510,6 +519,9 @@ bool AsyncDeleteReplica::RetryTaskAfterRPCFailure(const Status& status) {
 // ============================================================================
 void AsyncAlterTable::HandleResponse(int attempt) {
   ADOPT_WAIT_STATE(wait_state_);
+  // Before the task can complete: a dispatcher waiting on the batch tracker may read the master's
+  // clock as soon as it does, and that clock must include this tablet's time.
+  server::UpdateClock(resp_, master_->clock());
   if (PREDICT_FALSE(FLAGS_TEST_slowdown_alter_table_rpcs_ms > 0)) {
     VLOG_WITH_PREFIX(1) << "Sleeping for " << tablet_->tablet_id()
                         << FLAGS_TEST_slowdown_alter_table_rpcs_ms
@@ -539,7 +551,8 @@ void AsyncAlterTable::HandleResponse(int attempt) {
     // done before transitioning to complete state.
     // If there is an error while populating the cdc_state table, it can be ignored here
     // as it will be handled in CatalogManager::CreateNewXReplStream
-    if (cdc_sdk_stream_id_) {
+    if (cdc_sdk_stream_id_ &&
+        (!cdc_alter_batch_tracker_ || cdc_alter_batch_tracker_->UpdatesCdcState(table()->id()))) {
       auto sync_point_tablet = tablet_id();
       TEST_SYNC_POINT_CALLBACK("AsyncAlterTable::CDCSDKCreateStream", &sync_point_tablet);
 
@@ -564,8 +577,6 @@ void AsyncAlterTable::HandleResponse(int attempt) {
     VLOG_WITH_PREFIX(1)
         << "TS " << permanent_uuid() << " completed: for version " << schema_version_;
   }
-
-  server::UpdateClock(resp_, master_->clock());
 
   if (state() == MonitoredTaskState::kComplete) {
     // TODO: proper error handling here. Not critical, since TSHeartbeat will retry on failure.
@@ -858,17 +869,27 @@ void AsyncChangeConfigTask::HandleResponse(int attempt) {
 
   Status status = StatusFromPB(resp_.error().status());
 
+  auto stop_retrying = [&] {
+    LOG_WITH_PREFIX(WARNING) << "ChangeConfig() failed on leader " << permanent_uuid()
+                             << ". No further retry: " << status.ToString();
+    TransitionToCompleteState();
+  };
+
   // Do not retry on some known errors, otherwise retry forever or until cancelled.
   switch (resp_.error().code()) {
     case TabletServerErrorPB::CAS_FAILED:
     case TabletServerErrorPB::ADD_CHANGE_CONFIG_ALREADY_PRESENT:
     case TabletServerErrorPB::REMOVE_CHANGE_CONFIG_NOT_PRESENT:
+      stop_retrying();
+      break;
     case TabletServerErrorPB::LEADER_NEEDS_STEP_DOWN:
     case TabletServerErrorPB::NOT_THE_LEADER:
-      LOG_WITH_PREFIX(WARNING) << "ChangeConfig() failed on leader " << permanent_uuid()
-                               << ". No further retry: " << status.ToString();
-      TransitionToCompleteState();
-      break;
+      if (!leader_change_retry_deadline_.Initialized() ||
+          MonoTime::Now() >= leader_change_retry_deadline_) {
+        stop_retrying();
+        break;
+      }
+      [[fallthrough]];
     default:
       LOG_WITH_PREFIX(INFO) << "ChangeConfig() failed on leader " << permanent_uuid()
                             << " due to error "
@@ -931,6 +952,23 @@ Status AsyncAddServerTask::PrepareRequest(int attempt) {
 // ============================================================================
 //  Class AsyncRemoveServerTask.
 // ============================================================================
+Status AsyncRemoveServerTask::PickReplica() {
+  // Until a tablet report names the new leader, the master still has the stepped-down peer as
+  // leader: send to its nominated successor instead.
+  if (!expected_leader_uuid_.empty()) {
+    auto leader = tablet_->GetLeader();
+    if (!leader.ok() || (*leader)->permanent_uuid() == change_config_ts_uuid_) {
+      auto expected_leader = master_->ts_manager()->LookupTSByUUID(expected_leader_uuid_);
+      if (expected_leader.ok()) {
+        std::lock_guard l(target_ts_mutex_);
+        target_ts_desc_ = *expected_leader;
+        return Status::OK();
+      }
+    }
+  }
+  return AsyncChangeConfigTask::PickReplica();
+}
+
 Status AsyncRemoveServerTask::PrepareRequest(int attempt) {
   bool found = false;
   for (const RaftPeerPB& peer : cstate_.config().peers()) {
@@ -1034,14 +1072,27 @@ void AsyncTryStepDown::HandleResponse(int attempt) {
                                     stepdown_resp_.time_since_election_failure_ms() : 0));
   }
 
-  if (also_remove_replica_) {
-    auto task = std::make_shared<AsyncRemoveServerTask>(
-        master_, callback_pool_, tablet_, cstate_, change_config_ts_uuid_, epoch(),
-        Format("Done stepping down leader. Now removing replica as requested: $0", reason_));
-    tablet_->table()->AddTask(task);
-    Status status = task->Run();
-    WARN_NOT_OK(status, "Failed to send new RemoveServer request");
+  if (!also_remove_replica_) {
+    return;
   }
+  // Any other stepdown error means the peer is still leader, and it refuses to remove itself. A
+  // peer that was not the leader is removed like any follower, once the leader is found.
+  if (stepdown_failed &&
+      stepdown_resp_.error().code() != TabletServerErrorPB::NOT_THE_LEADER) {
+    LOG_WITH_PREFIX(INFO) << Format(
+        "Not removing replica $0 of tablet $1: the leader did not step down",
+        change_config_ts_uuid_, tablet_->tablet_id());
+    return;
+  }
+  const auto retry_window_ms = FLAGS_remove_server_after_stepdown_retry_window_ms;
+  auto task = std::make_shared<AsyncRemoveServerTask>(
+      master_, callback_pool_, tablet_, cstate_, change_config_ts_uuid_, epoch(),
+      Format("Done stepping down leader. Now removing replica as requested: $0", reason_),
+      retry_window_ms > 0 ? MonoDelta::FromMilliseconds(retry_window_ms) : MonoDelta(),
+      stepdown_failed ? "" : new_leader_uuid_);
+  tablet_->table()->AddTask(task);
+  Status status = task->Run();
+  WARN_NOT_OK(status, "Failed to send new RemoveServer request");
 }
 
 // ============================================================================
@@ -1116,8 +1167,15 @@ void AsyncAddTableToTablet::HandleResponse(int attempt) {
     TransitionToFailedState(MonitoredTaskState::kRunning, tablets_running_result.status());
     return;
   }
-  LOG_IF(DFATAL, !*tablets_running_result)
-      << "Not all tablets are running while processing AddTableToTablet response";
+  if (!*tablets_running_result) {
+    // A vector index shares the indexed table's tablets, which may include split children the
+    // master has not yet seen RUNNING. Wait for them without resending the RPC: the tablet has
+    // added the table already and could be gone by now (a split parent).
+    LOG_WITH_PREFIX(INFO) << "Not all tablets are running yet, waiting before promoting table";
+    table_added_ = true;
+    TransitionToWaitingState(MonitoredTaskState::kRunning);
+    return;
+  }
   if (--*task_counter_ == 0) {
     VLOG_WITH_FUNC(1) << "Marking table " << table_->ToString() << " as RUNNING";
     Status s = master_->catalog_manager()->PromoteTableToRunningState(table_, epoch());
@@ -1133,9 +1191,20 @@ void AsyncAddTableToTablet::HandleResponse(int attempt) {
   TransitionToCompleteState();
 }
 
+Status AsyncAddTableToTablet::PickReplica() {
+  // No RPC is sent once the table is added, so the tablet may already be gone (split parent).
+  return table_added_ ? Status::OK() : RetryingTSRpcTaskWithTable::PickReplica();
+}
+
 bool AsyncAddTableToTablet::SendRequest(int attempt) {
-  if (PREDICT_FALSE(FLAGS_TEST_stuck_add_tablet_to_table_task_enabled)) {
+  if (PREDICT_FALSE(FLAGS_TEST_stuck_add_tablet_to_table_task_enabled) ||
+      PREDICT_FALSE(tablet_id_ == FLAGS_TEST_stuck_add_table_to_tablet_id)) {
     LOG_WITH_FUNC(WARNING) << "Causing the task to get stuck";
+    return true;
+  }
+  if (table_added_) {
+    // resp_ still holds the successful response, so HandleResponse only re-checks tablet states.
+    RpcCallback();
     return true;
   }
 

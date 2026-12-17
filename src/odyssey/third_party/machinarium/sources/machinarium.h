@@ -104,6 +104,9 @@ MACHINE_API int machine_timedout(void);
 
 MACHINE_API int machine_errno(void);
 
+/* YB */
+MACHINE_API void yb_machine_errno_set(int);
+
 /* condition */
 
 MACHINE_API machine_cond_t *machine_cond_create(void);

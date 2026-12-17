@@ -691,6 +691,10 @@ SELECT * FROM single_row_index ORDER BY k;
 EXPLAIN (COSTS FALSE) UPDATE single_row_index SET v2 = v2 + 1000 WHERE k = 2;
 UPDATE single_row_index SET v2 = v2 + 1000 WHERE k = 2;
 
+-- Test error reporting (too long error message).
+EXPLAIN (COSTS FALSE) SELECT * FROM single_row_index WHERE decode('00', repeat('x', 1000000 + k)) IS NULL;
+SELECT * FROM single_row_index WHERE decode('00', repeat('x', 1000000 + k)) IS NULL;
+
 -- Test column ordering.
 CREATE TABLE single_row_col_order(a int, b int, c int, d int, e int, primary key(d, b));
 

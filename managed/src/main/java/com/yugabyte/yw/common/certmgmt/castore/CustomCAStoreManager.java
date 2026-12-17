@@ -349,22 +349,29 @@ public class CustomCAStoreManager {
     String trustStoreHome = getTruststoreHome(storagePath);
     List ybaJavaKeyStoreConfig = new ArrayList<>();
 
-    if (Files.exists(Paths.get(trustStoreHome))) {
+    // A store without certificates fails the whole SSL context ("the trustAnchors parameter must
+    // be non-empty"), and deleting the last CA leaves one behind.
+    if (Files.exists(Paths.get(trustStoreHome)) && hasCertificates(getYbaKeyStore())) {
       TrustStoreManager.TrustStoreInfo trustStoreInfo =
           ybaTrustStoreManager.getYbaTrustStoreInfo(trustStoreHome);
-      String javaTrustStorePathStr = trustStoreInfo.getPath();
-      Path javaTrustStorePath = Paths.get(javaTrustStorePathStr);
-      if (Files.exists(javaTrustStorePath)) {
-        Map<String, String> trustStoreMap = new HashMap<>();
-        trustStoreMap.put("path", javaTrustStorePathStr);
-        trustStoreMap.put("type", trustStoreInfo.getType());
-        trustStoreMap.put("password", trustStoreInfo.getPassword());
-        ybaJavaKeyStoreConfig.add(trustStoreMap);
-      }
+      Map<String, String> trustStoreMap = new HashMap<>();
+      trustStoreMap.put("path", trustStoreInfo.getPath());
+      trustStoreMap.put("type", trustStoreInfo.getType());
+      trustStoreMap.put("password", trustStoreInfo.getPassword());
+      ybaJavaKeyStoreConfig.add(trustStoreMap);
     }
 
     log.debug("YBA custom java trust store config is {}", ybaJavaKeyStoreConfig);
     return ybaJavaKeyStoreConfig;
+  }
+
+  private static boolean hasCertificates(KeyStore keyStore) {
+    try {
+      return keyStore != null && keyStore.size() > 0;
+    } catch (KeyStoreException e) {
+      log.error("Failed to get the size of YBA custom keystore", e);
+      throw new PlatformServiceException(INTERNAL_SERVER_ERROR, e.getLocalizedMessage());
+    }
   }
 
   private KeyStore getYbaKeyStore() {

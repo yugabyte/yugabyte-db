@@ -205,6 +205,8 @@ extern bool IsYBRelation(Relation relation);
  */
 extern bool IsYBBackedRelation(Relation relation);
 
+extern void YbRejectPageAccess(Relation relation);
+
 /*
  * Returns whether a relation is TEMP table
  */
@@ -988,8 +990,9 @@ extern bool yb_whitelist_extra_stmts_for_pl_speculative_execution;
 extern bool yb_enable_docdb_vector_type;
 
 /*
- * Deprecated no-op; kept so existing postgresql.conf / init scripts that set this
- * parameter still load. Advisory locking ignores this variable (see lockfuncs.c).
+ * Makes advisory lock functions succeed without locking while advisory locks
+ * are unavailable, i.e. until a YSQL major upgrade from a release without them
+ * is finalized.  See YbHandleAdvisoryLocksUnavailable in lockfuncs.c.
  */
 extern bool yb_silence_advisory_locks_not_supported_error;
 
@@ -1376,6 +1379,9 @@ void		YbUpdateSessionStats(YbInstrumentation *yb_instr);
 
 extern bool check_yb_read_time(char **newval, void **extra, GucSource source);
 extern void assign_yb_read_time(const char *newval, void *extra);
+extern bool check_yb_read_time_skip_catalog(bool *newval, void **extra,
+											GucSource source);
+extern void assign_yb_read_time_skip_catalog(bool newval, void *extra);
 
 /* GUC assign hook for max_replication_slots */
 extern void yb_assign_max_replication_slots(int newval, void *extra);
@@ -1730,6 +1736,7 @@ extern void YbInvalidatePlannerRelcache(struct PlannerInfo *root);
 
 extern YbcAdvisoryLockId GetYBAdvisoryLockId(LOCKTAG tag);
 extern bool HandleStatusIgnoreSkipLocking(YbcStatus status);
+extern void YbRaiseIfAdvisoryLocksUnavailable(YbcStatus status);
 
 /*
  * The yb_xcluster_ddl_replication extension and its tables. The extension
