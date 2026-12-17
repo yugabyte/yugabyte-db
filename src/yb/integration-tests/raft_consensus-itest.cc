@@ -1787,7 +1787,7 @@ void RaftConsensusITest::CountSlowFailovers(
     ASSERT_OK(table.Open(kTableName, client_.get()));
     auto session = client_->NewSession(5s);
     for (int32_t key = 0; !stop.load(std::memory_order_acquire); ++key) {
-      auto op = table.NewWriteOp(session->arena(), QLWriteRequestPB::QL_STMT_INSERT);
+      auto op = table.NewWriteOp(QLWriteRequestPB::QL_STMT_INSERT);
       auto* const req = op->mutable_request();
       QLAddInt32HashValue(req, key);
       table.AddInt32ColumnValue(req, "int_val", key);
