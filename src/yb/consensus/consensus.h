@@ -133,6 +133,9 @@ struct LeaderElectionData {
 
   bool initial_election = false;
 
+  // The election was started because the leader failure detector fired.
+  bool failure_detected = false;
+
   std::string ToString() const;
 };
 

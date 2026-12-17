@@ -75,6 +75,7 @@ DECLARE_bool(enable_wal_sync_on_consensus_update);
 DECLARE_int32(interval_durable_wal_write_ms);
 DECLARE_int32(bytes_durable_wal_write_mb);
 DECLARE_bool(never_fsync);
+DECLARE_bool(use_preelection);
 
 METRIC_DECLARE_entity(table);
 METRIC_DECLARE_entity(tablet);
@@ -1205,6 +1206,48 @@ struct CatchupProbeObservation {
   // The leader's own log end; the follower's conflicting op lies beyond it.
   OpId leader_last_received;
 };
+
+// A failure detector election queued before this replica voted for another candidate must not
+// start: with pre-elections off it would raise the term and depose the candidate it voted for.
+TEST_F(RaftConsensusQuorumTest, NoFailureDetectorElectionRightAfterVote) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_use_preelection) = false;
+  ASSERT_OK(BuildAndStartConfig(3));
+  OpIdPB last_op_id;
+  vector<scoped_refptr<ConsensusRound>> rounds;
+  REPLICATE_SEQUENCE_OF_MESSAGES(1, 2, WAIT_FOR_ALL_REPLICAS, COMMIT_ONE_BY_ONE, &last_op_id,
+                                 &rounds);
+  WaitForCommitIfNotAlreadyPresent(last_op_id, 1, 2);
+
+  constexpr int kVoterIdx = 1;
+  shared_ptr<RaftConsensus> voter;
+  ASSERT_OK(peers_->GetPeerByIdx(kVoterIdx, &voter));
+  const auto vote_term = last_op_id.term() + 1;
+
+  VoteRequestPB request;
+  request.set_tablet_id(kTestTablet);
+  request.set_candidate_uuid("peer-0");
+  request.set_candidate_term(vote_term);
+  request.set_ignore_live_leader(true);
+  *request.mutable_candidate_status()->mutable_last_received() = last_op_id;
+  VoteResponsePB response;
+  ASSERT_OK(voter->RequestVote(&request, &response));
+  ASSERT_TRUE(response.vote_granted()) << response.ShortDebugString();
+
+  ASSERT_OK(voter->StartElection(LeaderElectionData{
+      .mode = ElectionMode::NORMAL_ELECTION,
+      .must_be_committed_opid = OpId(),
+      .failure_detected = true}));
+  ASSERT_NO_FATALS(AssertDurableTermAndVote(kVoterIdx, vote_term, "peer-0"));
+
+  // Other elections, such as one requested by a stepping-down leader, aren't withheld.
+  ASSERT_OK(voter->StartElection(LeaderElectionData{
+      .mode = ElectionMode::NORMAL_ELECTION, .must_be_committed_opid = OpId()}));
+  ASSERT_OK(WaitFor(
+      [this, vote_term] {
+        return ReadConsensusMetadataFromDisk(kVoterIdx)->current_term() > vote_term;
+      },
+      MonoDelta::FromSeconds(10), "Voter starts the election"));
+}
 
 class RaftConsensusCatchupProbeTest : public RaftConsensusQuorumTest {
  public:
