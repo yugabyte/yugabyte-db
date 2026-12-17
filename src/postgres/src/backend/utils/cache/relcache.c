@@ -4189,6 +4189,9 @@ YbPreloadRelCacheImpl(YbRunWithPrefetcherContext *ctx)
 	elog(log_level, "Preloading relcache for database %u, session user id: %u, yb_read_time: %" PRIu64,
 		 MyDatabaseId, GetSessionUserId(), yb_read_time);
 
+	/* A cache that this preload leaves out must not keep an earlier count. */
+	YbResetCatalogCachePreloadedCounts();
+
 	/*
 	 * During relcache loading postgres reads the data from multiple sys tables.
 	 * It is reasonable to prefetch all these tables in one shot.

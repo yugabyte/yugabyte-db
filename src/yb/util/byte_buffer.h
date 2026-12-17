@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 #include "yb/util/slice.h"
 
@@ -60,7 +61,9 @@ class ByteBufferBase {
     Assign(rhs.ptr(), rhs.size_);
   }
 
-  ByteBufferBase(ByteBufferBase&& rhs) : consumer_(std::move(rhs.consumer_)) {
+  // noexcept lets std::vector move, not copy, its elements when it grows.
+  ByteBufferBase(ByteBufferBase&& rhs) noexcept(std::is_nothrow_move_constructible_v<Consumer>)
+      : consumer_(std::move(rhs.consumer_)) {
     if (!rhs.big()) {
       memcpy(small_buffer_, rhs.small_buffer_, rhs.size_);
     } else {
@@ -85,7 +88,7 @@ class ByteBufferBase {
     Assign(rhs.ptr(), rhs.size_);
   }
 
-  void operator=(ByteBufferBase&& rhs) {
+  void operator=(ByteBufferBase&& rhs) noexcept(std::is_nothrow_move_assignable_v<Consumer>) {
     if (!rhs.big()) {
       memcpy(ptr(), rhs.small_buffer_, rhs.size_);
     } else {
