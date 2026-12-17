@@ -193,8 +193,8 @@ TEST_F(YsqlRoleProfileDuringMajorUpgradeTest, RoleProfileWritesDisabled) {
   ASSERT_EQ(failed_attempts_map["non_reset_user"], 2);
   ASSERT_EQ(failed_attempts_map["non_increment_user"], 1);
 
-  // Simulate major version upgrade by setting ysql_yb_major_version_upgrade_compatibility to 11.
-  ASSERT_OK(SetMajorUpgradeCompatibility(11));
+  // Simulate major version upgrade by setting ysql_yb_major_version_upgrade_compatibility to 15.
+  ASSERT_OK(SetMajorUpgradeCompatibility(15));
   // Use a long timeout to ensure the tserver running pg has time to acquire a ysql lease.
   ASSERT_OK(ConnectToPGWithTimeout(kConnectionAfterRestartTimeout * kTimeMultiplier));
 

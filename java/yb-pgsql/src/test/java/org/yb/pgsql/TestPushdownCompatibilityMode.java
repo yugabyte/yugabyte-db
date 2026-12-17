@@ -81,7 +81,6 @@ public class TestPushdownCompatibilityMode extends BasePgSQLTest {
     kNotPushable, // The expression is not pushable
     kPushable, // The expression is pushable but not in compatibility mode
     kMMPushable, // The expression is pushable in compatibility mode
-    kMM15Pushable, // The expression is pushable in compatibility mode 15, but not 11
     kOperatorError, // The expression is a operator error.
     kFunctionError, // The expression is a function error.
     kOutofRangeError, // The expression fails because of a bad cast, e.g. smallint out of range
@@ -170,10 +169,6 @@ public class TestPushdownCompatibilityMode extends BasePgSQLTest {
       this(expr, behaviour, null);
     }
 
-    boolean isSaopExpression() {
-      return expr.contains("ANY") || expr.contains("ALL");
-    }
-
     String getExpectedError() {
       if (behaviour == Behaviour.kOperatorError) {
         return "No operator matches the given name and argument types";
@@ -197,18 +192,8 @@ public class TestPushdownCompatibilityMode extends BasePgSQLTest {
     }
   }
 
-  private void SetMixedModeSaopPushdown(String value) throws Exception {
-    Set<HostAndPort> tServers = miniCluster.getTabletServers().keySet();
-    for (HostAndPort tServer : tServers) {
-      LOG.info(String.format("Setting saop pushdown to %s for %s", value, tServer));
-      setServerFlag(tServer, "ysql_yb_mixed_mode_saop_pushdown", value);
-    }
-  }
-
   private void TestPushdowns(String prefix, List<Expression> expressions) throws Exception {
-    SetMixedModeSaopPushdown("true");
     CheckExprs(prefix, expressions, "0");
-    CheckExprs(prefix, expressions, "11");
     CheckExprs(prefix, expressions, "15");
     // PG19 as the source of the next major upgrade.
     CheckExprs(prefix, expressions, "19");
@@ -261,31 +246,14 @@ public class TestPushdownCompatibilityMode extends BasePgSQLTest {
         else
           CheckFilters(prefix, kStorageFilter, expr);
       } else if (expr.behaviour == Behaviour.kMMPushable) {
-        // 11 and 15 have a mixed mode safe list; any later major upgrade pushes nothing down.
-        if (!compatibility.equals("0") && !compatibility.equals("11") &&
-            !compatibility.equals("15"))
+        // Only 15 has a mixed mode safe list; any later major upgrade pushes nothing down.
+        if (!compatibility.equals("0") && !compatibility.equals("15"))
           CheckFilters(prefix, kLocalFilter, expr);
         else
           CheckFilters(prefix, kStorageFilter, expr);
-      } else if (expr.behaviour == Behaviour.kMM15Pushable) {
-        if (compatibility.equals("0") || compatibility.equals("15"))
-          CheckFilters(prefix, kStorageFilter, expr);
-        else
-          CheckFilters(prefix, kLocalFilter, expr);
       } else {
         CheckFailure(prefix, expr);
       }
-    }
-
-    if (compatibility.equals("11")) {
-      /* Retry any SAOP expressions with SAOP pushdown disabled */
-      SetMixedModeSaopPushdown("false");
-      for (Expression expr : exprs) {
-        if (expr.isSaopExpression()) {
-          CheckFilters(prefix, kLocalFilter, expr);
-        }
-      }
-      SetMixedModeSaopPushdown("true");
     }
   }
 
@@ -570,10 +538,10 @@ public class TestPushdownCompatibilityMode extends BasePgSQLTest {
     )) {
       exprs.add(new Expression(expr, Behaviour.kPushable));
     }
-    // CaseExpr changed serialization in PG15, and not again by PG19.
+    // CaseExpr is the same in PG15 and PG19.
     exprs.add(new Expression(
       String.format("CASE WHEN (%s = 1) THEN true ELSE false END", kInt4Column),
-      Behaviour.kMM15Pushable));
+      Behaviour.kMMPushable));
 
     TestPushdowns(
       String.format("EXPLAIN %s SELECT * FROM %s WHERE", kExplainArgs, kTableName),
@@ -656,10 +624,10 @@ public class TestPushdownCompatibilityMode extends BasePgSQLTest {
     exprs.add(new Expression(
       String.format("((%s <-> '(1,1)'::point) < '1'::double precision)", kPointColumn),
       Behaviour.kPushable));
-    // CaseExpr changed serialization in PG15, and not again by PG19.
+    // CaseExpr is the same in PG15 and PG19.
     exprs.add(new Expression(
       String.format("CASE WHEN (%s = 1) THEN true ELSE false END", kInt4Column),
-      Behaviour.kMM15Pushable));
+      Behaviour.kMMPushable));
 
     TestPushdowns(prefix, exprs);
   }

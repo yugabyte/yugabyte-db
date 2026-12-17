@@ -357,8 +357,6 @@ extern bool yb_extension_upgrade;
 
 extern bool yb_mixed_mode_expression_pushdown;
 
-extern bool yb_mixed_mode_saop_pushdown;
-
 extern bool yb_use_internal_auto_analyze_service_conn;
 
 // Keep in sync with the same definition in common_flags.cc

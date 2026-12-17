@@ -728,25 +728,6 @@ _outA_Const(StringInfo str, const A_Const *node)
 }
 
 
-/* YB: custom write for ScalarArrayOpExpr to conditionally skip hashfuncid/negfuncid */
-static void
-_outScalarArrayOpExpr(StringInfo str, const ScalarArrayOpExpr *node)
-{
-	WRITE_NODE_TYPE("SCALARARRAYOPEXPR");
-
-	WRITE_OID_FIELD(opno);
-	WRITE_OID_FIELD(opfuncid);
-	if (yb_serialize_expression_version != 11)
-	{
-		WRITE_OID_FIELD(hashfuncid);
-		WRITE_OID_FIELD(negfuncid);
-	}
-	WRITE_BOOL_FIELD(useOr);
-	WRITE_OID_FIELD(inputcollid);
-	WRITE_NODE_FIELD(args);
-	WRITE_LOCATION_FIELD(location);
-}
-
 /*
  * YB: custom write for Var to skip varnullingrels (PG16) and varreturningtype
  * (PG18) at expression version 15, which a PG15 yb-tserver can read.  The
