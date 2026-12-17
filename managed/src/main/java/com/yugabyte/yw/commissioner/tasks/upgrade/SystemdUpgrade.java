@@ -84,6 +84,10 @@ public class SystemdUpgrade extends UpgradeTaskBase {
                   .build(),
               false);
 
+          // Persist useSystemd changes. Every node runs under systemd by now; the YBC steps below
+          // check for stray YBCs, and their failure must not leave the universe marked cron-based.
+          createPersistSystemdUpgradeTask(true).setSubTaskGroupType(getTaskSubGroupType());
+
           if (taskParams().isYbcInstalled()) {
             // The stop above reaches only the unit's cgroup (node agent) or the PID-file process
             // (yb-server-ctl.sh), so a cron-started YBC survives it, and until configure re-renders
@@ -120,9 +124,6 @@ public class SystemdUpgrade extends UpgradeTaskBase {
                     YbcProcessHelper.checkSingle(node, response, true /* exactlyOne */),
                 YbcProcessHelper.shellContext());
           }
-
-          // Persist useSystemd changes
-          createPersistSystemdUpgradeTask(true).setSubTaskGroupType(getTaskSubGroupType());
         });
   }
 

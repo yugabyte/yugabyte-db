@@ -17,7 +17,7 @@ To do this, the administrator needs to find all the faulty tablets, look for the
 
 The following are the steps to address this scenario:
 
-1. Stop the YB-TServer process to prevent new restarts during operations. For YugabyteDB Anywhere, run `systemctl --user stop yb-tserver` for universes that use user-level systemd services, or `sudo systemctl stop yb-tserver` for system-level services.
+1. Stop the YB-TServer process to prevent new restarts during operations. For YugabyteDB Anywhere, execute the `yb-server-ctl tserver stop` command.
 2. Find the tablets that are encountering these problems. You may [consult logs](../../../explore/observability/logging/) to get the UUID of tablets. In the described scenario, the UUID of the tablet is `FOO` and the `--fs_data_dirs` flag is `/mnt/disk1`.
 3. Find and remove all the tablet files, as follows:
 
@@ -26,6 +26,6 @@ The following are the steps to address this scenario:
    ```
 
 4. Repeat the preceding command for each disk in `--fs_data_dirs`.
-5. Restart the YB-TServer process. In YugabyteDB Anywhere, run `systemctl --user start yb-tserver` for user-level systemd services, or `sudo systemctl start yb-tserver` for system-level services.
+5. Restart the YB-TServer process. In YugabyteDB Anywhere, execute the `yb-server-ctl tserver start` command.
 
 When completed, the YB-TServer should be able to start, stay alive, and rejoin the cluster, while the centralized load balancer re-replicates or redistributes copies of any affected tablets.

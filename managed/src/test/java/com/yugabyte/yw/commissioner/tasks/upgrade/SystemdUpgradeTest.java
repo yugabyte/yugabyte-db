@@ -7,6 +7,7 @@ import static com.yugabyte.yw.models.TaskInfo.State.Success;
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -20,6 +21,7 @@ import com.yugabyte.yw.forms.SystemdUpgradeParams;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeOption;
 import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.TaskInfo;
+import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.util.Collections;
 import java.util.List;
@@ -48,6 +50,11 @@ public class SystemdUpgradeTest extends UpgradeTaskTest {
     setUnderReplicatedTabletsMock();
     setFollowerLagMock();
     lenient().when(mockNodeUniverseManager.getYbHomeDir(any(), any())).thenReturn(YB_HOME);
+    // A cron-based universe, the one this task migrates.
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> u.getUniverseDetails().getPrimaryCluster().userIntent.useSystemd = false);
   }
 
   private static List<String> killAll() {
@@ -65,7 +72,8 @@ public class SystemdUpgradeTest extends UpgradeTaskTest {
     SystemdUpgradeParams taskParams = new SystemdUpgradeParams();
     taskParams.upgradeOption = UpgradeOption.ROLLING_UPGRADE;
     taskParams.setYbcInstalled(ybcInstalled);
-    return submitTask(taskParams, TaskType.SystemdUpgrade, commissioner);
+    return submitTask(
+        taskParams, TaskType.SystemdUpgrade, commissioner, defaultUniverse.getVersion());
   }
 
   private static List<Integer> positions(TaskInfo taskInfo, Predicate<TaskInfo> filter) {
@@ -88,6 +96,14 @@ public class SystemdUpgradeTest extends UpgradeTaskTest {
         .filter(t -> t.getTaskState() == Failure)
         .map(TaskInfo::getErrorMessage)
         .collect(Collectors.joining("\n"));
+  }
+
+  private boolean useSystemd() {
+    return Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+        .getUniverseDetails()
+        .getPrimaryCluster()
+        .userIntent
+        .useSystemd;
   }
 
   private static boolean isSystemdYbcStart(TaskInfo t) {
@@ -117,6 +133,10 @@ public class SystemdUpgradeTest extends UpgradeTaskTest {
     List<Integer> configures =
         positions(taskInfo, t -> t.getTaskType() == TaskType.AnsibleConfigureServers);
     assertTrue(Collections.max(configures) < Collections.min(killAll));
+    List<Integer> persist =
+        positions(taskInfo, t -> t.getTaskType() == TaskType.PersistSystemdUpgrade);
+    assertEquals(1, persist.size());
+    assertTrue(persist.get(0) < Collections.min(killAll));
     assertTrue(Collections.max(killAll) < Collections.min(starts));
     assertTrue(Collections.max(starts) < Collections.min(checks));
   }
@@ -124,10 +144,13 @@ public class SystemdUpgradeTest extends UpgradeTaskTest {
   @Test
   public void testFailsWhenYbcSurvivesKillAll() {
     mockYbcCommand(killAll(), "YBC_STOPPED:12\nYBC_LEFT:12");
+    assertFalse(useSystemd());
     TaskInfo taskInfo = submitTask(true);
     assertEquals(Failure, taskInfo.getTaskState());
     assertThat(taskInfo.getErrorMessage(), containsString("StopLeftoverYbcProcesses"));
     assertThat(failedSubTaskErrors(taskInfo), containsString("still running"));
+    // The migration itself finished, so it is persisted before the YBC steps.
+    assertTrue(useSystemd());
   }
 
   @Test
