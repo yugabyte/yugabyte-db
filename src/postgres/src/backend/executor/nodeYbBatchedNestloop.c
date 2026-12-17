@@ -67,7 +67,7 @@ static void ResetBatchSortedArray(YbBatchedNestLoopState *bnlstate,
 								  ExprContext *econtext);
 static void RegisterOuterMatchSortedArray(YbBatchedNestLoopState *bnlstate,
 										  ExprContext *econtext);
-static void AddTupleToOuterBatchSortedArray(YbBatchedNestLoopState *bnlstate,
+static bool AddTupleToOuterBatchSortedArray(YbBatchedNestLoopState *bnlstate,
 											TupleTableSlot *slot);
 static void FreeBatchSortedArray(YbBatchedNestLoopState *bnlstate);
 static void EndSortedArray(YbBatchedNestLoopState *bnlstate);
@@ -78,7 +78,7 @@ static bool GetNewOuterTupleHash(YbBatchedNestLoopState *bnlstate, ExprContext *
 static void ResetBatchHash(YbBatchedNestLoopState *bnlstate, ExprContext *econtext);
 static void RegisterOuterMatchHash(YbBatchedNestLoopState *bnlstate,
 								   ExprContext *econtext);
-static void AddTupleToOuterBatchHash(YbBatchedNestLoopState *bnlstate,
+static bool AddTupleToOuterBatchHash(YbBatchedNestLoopState *bnlstate,
 									 TupleTableSlot *slot);
 static void FreeBatchHash(YbBatchedNestLoopState *bnlstate);
 static void EndHash(YbBatchedNestLoopState *bnlstate);
@@ -638,6 +638,7 @@ InitHash(YbBatchedNestLoopState *bnlstate)
 							false);
 	bnlstate->hashiterinit = false;
 	bnlstate->current_hash_entry = NULL;
+	bnlstate->bnl_batchcxt = tablecxt;
 }
 
 bool
@@ -774,7 +775,7 @@ RegisterOuterMatchHash(YbBatchedNestLoopState *bnlstate, ExprContext *econtext)
 /*
  * Add the tuple in slot to the batch hash table in the appropriate bucket.
  */
-void
+bool
 AddTupleToOuterBatchHash(YbBatchedNestLoopState *bnlstate,
 						 TupleTableSlot *slot)
 {
@@ -801,6 +802,7 @@ AddTupleToOuterBatchHash(YbBatchedNestLoopState *bnlstate,
 	binfo->current = list_head(binfo->tuples);
 	ExecStoreMinimalTuple(tuple, slot, false);
 	MemoryContextSwitchTo(cxt);
+	return true;
 }
 
 /*
@@ -873,6 +875,7 @@ typedef struct YbBnlSortedArrayState
 	bool		sorted;			/* entries sorted since the last insert */
 
 	bool		haskey;			/* found a clause to order the batch by */
+	bool		skipNullKeys;	/* leave NULL-key outer tuples out of the batch */
 	bool		outerIsLeft;
 	ExprState  *outerKey;
 	ExprState  *innerKey;
@@ -1024,9 +1027,19 @@ InitSortedArray(YbBatchedNestLoopState *bnlstate)
 														   sc.righttype,
 														   BTORDER_PROC),
 										 &sa->crossSsup);
+
+		/*
+		 * The clause is strict and ANDed into the join qual, so an outer
+		 * tuple with a NULL key joins no inner tuple.  Inner and semi joins
+		 * never return such a tuple; outer and anti joins return it in the
+		 * flush.
+		 */
+		sa->skipNullKeys = (bnlstate->js.jointype == JOIN_INNER ||
+							bnlstate->js.jointype == JOIN_SEMI);
 	}
 
 	bnlstate->bnl_sarray = sa;
+	bnlstate->bnl_batchcxt = sa->batchcxt;
 }
 
 static int
@@ -1075,38 +1088,42 @@ yb_bnl_bound(YbBnlSortedArrayState *sa, Datum inner, int lo, bool past_equal)
 	return lo;
 }
 
-static void
+/*
+ * Returns false, leaving the tuple out of the batch, when its key is NULL and
+ * the join cannot return it (see skipNullKeys).
+ */
+static bool
 AddTupleToOuterBatchSortedArray(YbBatchedNestLoopState *bnlstate,
 								TupleTableSlot *slot)
 {
 	YbBnlSortedArrayState *sa = bnlstate->bnl_sarray;
 	ExprContext *econtext = bnlstate->js.ps.ps_ExprContext;
-	YbBnlBatchEntry *entry = &sa->entries[sa->nentries++];
-	MemoryContext oldcxt = MemoryContextSwitchTo(sa->batchcxt);
-
-	entry->tuple = ExecCopySlotMinimalTuple(slot);
-	MemoryContextSwitchTo(oldcxt);
-	ExecStoreMinimalTuple(entry->tuple, slot, false);
-	entry->matched = false;
-	entry->key = (Datum) 0;
-	entry->isnull = true;
-	sa->sorted = false;
+	YbBnlBatchEntry *entry;
+	MemoryContext oldcxt;
+	Datum		key = (Datum) 0;
+	bool		isnull = true;
 
 	if (sa->haskey)
 	{
-		Datum		key;
-
 		Assert(econtext->ecxt_outertuple == slot);
-		key = ExecEvalExprSwitchContext(sa->outerKey, econtext,
-										&entry->isnull);
-		if (!entry->isnull)
-		{
-			oldcxt = MemoryContextSwitchTo(sa->batchcxt);
-			entry->key = datumCopy(key, sa->outerKeyByVal, sa->outerKeyLen);
-			MemoryContextSwitchTo(oldcxt);
-			sa->nnonnull++;
-		}
+		key = ExecEvalExprSwitchContext(sa->outerKey, econtext, &isnull);
+		if (isnull && sa->skipNullKeys)
+			return false;
 	}
+
+	entry = &sa->entries[sa->nentries++];
+	oldcxt = MemoryContextSwitchTo(sa->batchcxt);
+	entry->tuple = ExecCopySlotMinimalTuple(slot);
+	entry->key = isnull ? (Datum) 0 :
+		datumCopy(key, sa->outerKeyByVal, sa->outerKeyLen);
+	MemoryContextSwitchTo(oldcxt);
+	ExecStoreMinimalTuple(entry->tuple, slot, false);
+	entry->isnull = isnull;
+	entry->matched = false;
+	sa->sorted = false;
+	if (!isnull)
+		sa->nnonnull++;
+	return true;
 }
 
 /*
@@ -1247,6 +1264,7 @@ CreateBatch(YbBatchedNestLoopState *bnlstate, ExprContext *econtext)
 	TupleTableSlot *outerTupleSlot = NULL;
 	PlanState  *outerPlan = outerPlanState(bnlstate);
 	PlanState  *innerPlan = innerPlanState(bnlstate);
+	bool		batch_full = false;
 
 	LOCAL_JOIN_FN(FreeBatch, bnlstate);
 
@@ -1255,8 +1273,8 @@ CreateBatch(YbBatchedNestLoopState *bnlstate, ExprContext *econtext)
 		bool		have_outer_tuple = false;
 
 		elog(DEBUG2, "getting new outer tuple");
-		if (batchno < GetCurrentBatchSize(bnlstate) &&
-			!bnlstate->bnl_outerdone)
+		while (batchno < GetCurrentBatchSize(bnlstate) &&
+			   !bnlstate->bnl_outerdone && !batch_full)
 		{
 			outerTupleSlot = ExecProcNode(outerPlan);
 			/*
@@ -1266,7 +1284,32 @@ CreateBatch(YbBatchedNestLoopState *bnlstate, ExprContext *econtext)
 			 */
 			have_outer_tuple = !TupIsNull(outerTupleSlot);
 			bnlstate->bnl_outerdone = !have_outer_tuple;
+			if (!have_outer_tuple)
+				break;
+
+			elog(DEBUG2, "saving new outer tuple information");
+			ExecCopySlot(econtext->ecxt_outertuple, outerTupleSlot);
+
+			/*
+			 * A tuple the strategy leaves out of the batch can match no inner
+			 * tuple, so it does not take an IN list position: fetch the next.
+			 */
+			if (LOCAL_JOIN_FN(AddTupleToOuterBatch, bnlstate,
+							  econtext->ecxt_outertuple))
+				break;
+			have_outer_tuple = false;
 		}
+
+		/*
+		 * The batch's tuples stay in memory rather than spill: the inner scan
+		 * needs all of their keys at once.  Once they reach work_mem, end the
+		 * batch, keeping at least one tuple; the remaining IN list positions
+		 * get NULLs, as for a LIMIT-trimmed first batch.
+		 */
+		if (have_outer_tuple &&
+			MemoryContextMemAllocated(bnlstate->bnl_batchcxt, true) >=
+			(Size) work_mem * 1024)
+			batch_full = true;
 
 		/*
 		 * if there are no more outer tuples, then the join is complete..
@@ -1279,23 +1322,15 @@ CreateBatch(YbBatchedNestLoopState *bnlstate, ExprContext *econtext)
 				return false;
 			}
 		}
-		else
-		{
-			/*
-			 * have_outer_tuple can be false even if bnlstate->bnl_outerdone
-			 * is false if the pushed down LIMIT leads our first batch to be
-			 * smaller than the outer table size. While we decrease the size
-			 * of our first batch, we can't decrease the size of the inner
-			 * index scan's corresponding IN list and must fill in the remaining
-			 * values with NULLs.
-			 */
-			if (have_outer_tuple)
-			{
-				elog(DEBUG2, "saving new outer tuple information");
-				ExecCopySlot(econtext->ecxt_outertuple, outerTupleSlot);
-				LOCAL_JOIN_FN(AddTupleToOuterBatch, bnlstate, econtext->ecxt_outertuple);
-			}
-		}
+
+		/*
+		 * have_outer_tuple can be false even if bnlstate->bnl_outerdone is
+		 * false if the pushed down LIMIT leads our first batch to be smaller
+		 * than the outer table size, or if the batch reached work_mem. While
+		 * we decrease the size of our batch, we can't decrease the size of
+		 * the inner index scan's corresponding IN list and must fill in the
+		 * remaining values with NULLs.
+		 */
 
 		/*
 		 * fetch the values of any outer Vars that must be passed to the

@@ -4737,3 +4737,107 @@ SELECT count(*) FROM bnl_bo JOIN bnl_bi ON bnl_bi.v = bnl_bo.gv;
 RESET yb_bnl_enable_hashing;
 RESET work_mem;
 DROP TABLE bnl_bo, bnl_bi;
+-- Batches with NULL join keys or wide outer rows.  bnl_batches() returns how
+-- many batches (inner scans) a query ran.  bnl_wo has 4000 rows; every fourth
+-- has a NULL join key.
+CREATE FUNCTION bnl_batches(q text) RETURNS int LANGUAGE plpgsql AS $$
+DECLARE
+  plan json;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) '
+          || q INTO plan;
+  RETURN (plan->0->'Plan'->'Plans'->0->'Plans'->1->>'Actual Loops')::int;
+END $$;
+CREATE TABLE bnl_wo (k int PRIMARY KEY, a int, pad text);
+CREATE TABLE bnl_wi (k int PRIMARY KEY, b int);
+CREATE INDEX bnl_wi_b ON bnl_wi (b HASH);
+INSERT INTO bnl_wo SELECT g, CASE WHEN g % 4 = 0 THEN NULL ELSE g END,
+                          repeat('x', 500) FROM generate_series(1, 4000) g;
+INSERT INTO bnl_wi SELECT g, g FROM generate_series(1, 4000) g;
+ANALYZE bnl_wo, bnl_wi;
+SET max_parallel_workers_per_gather = 0;
+SET yb_bnl_enable_hashing = off;
+SET work_mem = '4MB';
+-- Inner and semi joins leave the 1000 NULL-key rows out of the sorted array's
+-- batches: 3000 rows take 3 batches of 1024.  Outer and anti joins keep them
+-- to return in the flush: 4000 rows take 4.
+SELECT bnl_batches($q$/*+ Leading((o i)) YbBatchedNL(o i) Set(yb_bnl_batch_size 1024) */
+  SELECT count(*) FROM bnl_wo o JOIN bnl_wi i ON o.a = i.b$q$) AS inner_join,
+  bnl_batches($q$/*+ Leading((o i)) YbBatchedNL(o i) Set(yb_bnl_batch_size 1024) */
+  SELECT count(*) FROM bnl_wo o
+    WHERE EXISTS (SELECT 1 FROM bnl_wi i WHERE i.b = o.a)$q$) AS semi_join,
+  bnl_batches($q$/*+ Leading((o i)) YbBatchedNL(o i) Set(yb_bnl_batch_size 1024) */
+  SELECT count(*) FROM bnl_wo o LEFT JOIN bnl_wi i ON o.a = i.b$q$) AS left_join,
+  bnl_batches($q$/*+ Leading((o i)) YbBatchedNL(o i) Set(yb_bnl_batch_size 1024) */
+  SELECT count(*) FROM bnl_wo o
+    WHERE NOT EXISTS (SELECT 1 FROM bnl_wi i WHERE i.b = o.a)$q$) AS anti_join;
+ inner_join | semi_join | left_join | anti_join 
+------------+-----------+-----------+-----------
+          3 |         3 |         4 |         4
+(1 row)
+
+/*+ Leading((o i)) YbBatchedNL(o i) Set(yb_bnl_batch_size 1024) */
+SELECT count(*) FROM bnl_wo o JOIN bnl_wi i ON o.a = i.b;
+ count 
+-------
+  3000
+(1 row)
+
+/*+ Leading((o i)) YbBatchedNL(o i) Set(yb_bnl_batch_size 1024) */
+SELECT count(*) FROM bnl_wo o WHERE EXISTS (SELECT 1 FROM bnl_wi i WHERE i.b = o.a);
+ count 
+-------
+  3000
+(1 row)
+
+/*+ Leading((o i)) YbBatchedNL(o i) Set(yb_bnl_batch_size 1024) */
+SELECT count(*), count(i.k) FROM bnl_wo o LEFT JOIN bnl_wi i ON o.a = i.b;
+ count | count 
+-------+-------
+  4000 |  3000
+(1 row)
+
+/*+ Leading((o i)) YbBatchedNL(o i) Set(yb_bnl_batch_size 1024) */
+SELECT count(*) FROM bnl_wo o WHERE NOT EXISTS (SELECT 1 FROM bnl_wi i WHERE i.b = o.a);
+ count 
+-------
+  1000
+(1 row)
+
+-- A batch ends early once its rows reach work_mem, with either strategy.  The
+-- 3000 keyed rows of about 500 bytes need far more than 3 batches.
+SET work_mem = 64;
+SELECT bnl_batches($q$/*+ Leading((o i)) YbBatchedNL(o i) Set(yb_bnl_batch_size 1024) */
+  SELECT count(o.pad) FROM bnl_wo o JOIN bnl_wi i ON o.a = i.b$q$) > 4 AS sorted_array_ends_early;
+ sorted_array_ends_early 
+-------------------------
+ t
+(1 row)
+
+/*+ Leading((o i)) YbBatchedNL(o i) Set(yb_bnl_batch_size 1024) */
+SELECT count(o.pad) FROM bnl_wo o JOIN bnl_wi i ON o.a = i.b;
+ count 
+-------
+  3000
+(1 row)
+
+SET yb_bnl_enable_hashing = on;
+SELECT bnl_batches($q$/*+ Leading((o i)) YbBatchedNL(o i) Set(yb_bnl_batch_size 1024) */
+  SELECT count(o.pad) FROM bnl_wo o JOIN bnl_wi i ON o.a = i.b$q$) > 4 AS hash_ends_early;
+ hash_ends_early 
+-----------------
+ t
+(1 row)
+
+/*+ Leading((o i)) YbBatchedNL(o i) Set(yb_bnl_batch_size 1024) */
+SELECT count(o.pad) FROM bnl_wo o JOIN bnl_wi i ON o.a = i.b;
+ count 
+-------
+  3000
+(1 row)
+
+RESET work_mem;
+RESET yb_bnl_enable_hashing;
+RESET max_parallel_workers_per_gather;
+DROP TABLE bnl_wo, bnl_wi;
+DROP FUNCTION bnl_batches;
