@@ -138,6 +138,8 @@ class PgApiImpl {
       const ReadHybridTime& read_time, const char* transaction_id,
       std::span<const uint32_t> aborted_subtxn_set);
   void ResetHistoricalReadContext();
+  void SuspendHistoricalReadContext();
+  void ResumeHistoricalReadContext();
   [[nodiscard]] ReadHybridTime GetCatalogReadTime() const;
 
   uint64_t GetSessionID() const { return pg_client_.SessionID(); }
