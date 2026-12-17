@@ -15,6 +15,7 @@ import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.UpdateOOMServiceState;
 import com.yugabyte.yw.commissioner.tasks.subtasks.CreateRootVolumes;
+import com.yugabyte.yw.commissioner.tasks.subtasks.RemoveLaunchSshKey;
 import com.yugabyte.yw.commissioner.tasks.subtasks.ReplaceRootVolume;
 import com.yugabyte.yw.commissioner.tasks.subtasks.RunNodeCommand;
 import com.yugabyte.yw.commissioner.tasks.subtasks.check.CheckOCIImageEligibility;
@@ -22,6 +23,7 @@ import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ShellProcessContext;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.XClusterUniverseService;
+import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.utils.CapacityReservationUtil;
 import com.yugabyte.yw.common.utils.Pair;
@@ -623,6 +625,7 @@ public class VMImageUpgrade extends UpgradeTaskBase {
     }
     createInstallNodeAgentTasks(universe, nodes).setSubTaskGroupType(SubTaskGroupType.Provisioning);
     createWaitForNodeAgentTasks(nodes).setSubTaskGroupType(SubTaskGroupType.Provisioning);
+    createRemoveLaunchSshKeyTasks(universe, nodes, providerGetter);
     if (isLocal) {
       createSetupServerTasks(
               nodes,
@@ -726,6 +729,40 @@ public class VMImageUpgrade extends UpgradeTaskBase {
         });
 
     getRunnableTask().addSubTaskGroup(subTaskGroup);
+    return subTaskGroup;
+  }
+
+  private SubTaskGroup createRemoveLaunchSshKeyTasks(
+      Universe universe,
+      Collection<NodeDetails> nodes,
+      Function<NodeDetails, Provider> providerGetter) {
+    SubTaskGroup subTaskGroup =
+        createSubTaskGroup(RemoveLaunchSshKey.class.getSimpleName(), SubTaskGroupType.Provisioning);
+    for (NodeDetails node : nodes) {
+      Provider provider = providerGetter.apply(node);
+      CloudType cloudType = provider.getCloudCode();
+      // GCP keys come from ssh-keys metadata, which rotation keeps current.
+      if ((cloudType != CloudType.aws && cloudType != CloudType.azu)
+          || !confGetter.getConfForScope(
+              provider, ProviderConfKeys.removeStaleLaunchKeyOnVmImageUpgrade)
+          || !nodeAgentClient.isClientEnabled(provider, universe)) {
+        continue;
+      }
+      RemoveLaunchSshKey.Params params = new RemoveLaunchSshKey.Params();
+      params.setUniverseUUID(universe.getUniverseUUID());
+      params.nodeName = node.nodeName;
+      params.azUuid = node.azUuid;
+      params.sshUser =
+          StringUtils.isNotBlank(node.sshUserOverride)
+              ? node.sshUserOverride
+              : provider.getDetails().sshUser;
+      RemoveLaunchSshKey task = createTask(RemoveLaunchSshKey.class);
+      task.initialize(params);
+      subTaskGroup.addSubTask(task);
+    }
+    if (subTaskGroup.getSubTaskCount() > 0) {
+      getRunnableTask().addSubTaskGroup(subTaskGroup);
+    }
     return subTaskGroup;
   }
 

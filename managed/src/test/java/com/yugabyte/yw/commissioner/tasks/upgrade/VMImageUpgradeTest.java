@@ -1573,6 +1573,55 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
   }
 
   @Test
+  public void testVMImageUpgradeRemovesStaleLaunchKeyByDefault() {
+    assertEquals(defaultUniverse.getNodes().size(), countRemoveLaunchSshKeyTasks(null));
+  }
+
+  @Test
+  public void testVMImageUpgradeSkipsLaunchKeyRemovalWhenTurnedOff() {
+    assertEquals(0, countRemoveLaunchSshKeyTasks("false"));
+  }
+
+  // removeLaunchKey sets the runtime config key on the provider; null keeps the default.
+  private long countRemoveLaunchSshKeyTasks(String removeLaunchKey) {
+    if (removeLaunchKey != null) {
+      RuntimeConfigEntry.upsert(
+          defaultProvider,
+          ProviderConfKeys.removeStaleLaunchKeyOnVmImageUpgrade.getKey(),
+          removeLaunchKey);
+    }
+    when(mockNodeAgentClient.isClientEnabled(any(), any())).thenReturn(true);
+    ImageBundleDetails ibDetails = new ImageBundleDetails();
+    ibDetails.setArch(Architecture.x86_64);
+    ImageBundleDetails.BundleInfo bundleInfo = new ImageBundleDetails.BundleInfo();
+    bundleInfo.setYbImage("region-1-yb-image");
+    ibDetails.setRegions(ImmutableMap.of("region-1", bundleInfo));
+    ImageBundle bundle = ImageBundle.create(defaultProvider, "ib-1", ibDetails, true);
+
+    VMImageUpgradeParams taskParams = new VMImageUpgradeParams();
+    taskParams.clusters = defaultUniverse.getUniverseDetails().clusters;
+    taskParams.imageBundleUUID = bundle.getUuid();
+    for (AvailabilityZone az : List.of(az1, az2, az3)) {
+      when(mockNodeManager.nodeCommand(
+              eq(NodeCommandType.Create_Root_Volumes),
+              argThat(new CreateRootVolumesMatcher(az.getUuid()))))
+          .thenReturn(
+              ShellResponse.create(
+                  0,
+                  String.format(
+                      "{\"boot_disks_per_zone\":[\"root-volume-%s\"], "
+                          + "\"root_device_name\":\"/dev/sda1\"}",
+                      az.getCode())));
+    }
+
+    TaskInfo taskInfo = submitTask(taskParams, defaultUniverse.getVersion());
+    assertEquals(Success, taskInfo.getTaskState());
+    return taskInfo.getSubTasks().stream()
+        .filter(t -> t.getTaskType() == TaskType.RemoveLaunchSshKey)
+        .count();
+  }
+
+  @Test
   public void testVMImageUpgradeReappliesFederatedIam() {
     // One node is already on the target image, as after an earlier attempt re-imaged it.
     String reimaged = defaultUniverse.getNodes().iterator().next().nodeName;

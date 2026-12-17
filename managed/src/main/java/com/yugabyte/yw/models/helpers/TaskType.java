@@ -971,6 +971,8 @@ public enum TaskType {
 
   UpdateMetadataSshKeys(com.yugabyte.yw.commissioner.tasks.subtasks.UpdateMetadataSshKeys.class),
 
+  RemoveLaunchSshKey(com.yugabyte.yw.commissioner.tasks.subtasks.RemoveLaunchSshKey.class),
+
   UpdateUniverseAccessKey(
       com.yugabyte.yw.commissioner.tasks.subtasks.UpdateUniverseAccessKey.class),
 
