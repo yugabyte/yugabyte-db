@@ -105,9 +105,10 @@ METRIC_DEFINE_gauge_uint64(server, local_catalog_apply_safe_time_lag_ms,
     "Local catalog apply safe time lag", yb::MetricUnit::kMilliseconds,
     "Milliseconds between the wall clock and the safe time the tserver's local catalog copy "
     "has certified, as of its last push.");
-METRIC_DEFINE_counter(server, local_catalog_reads_served,
-    "Local catalog reads served", yb::MetricUnit::kOperations,
-    "Number of catalog read requests that the tserver's local catalog copy answered.");
+METRIC_DEFINE_event_stats(server, local_catalog_read_latency,
+    "Local catalog read latency", yb::MetricUnit::kMicroseconds,
+    "Microseconds that the tserver's local catalog copy took to answer a catalog read request. "
+    "Its count is the number of requests that the copy answered.");
 METRIC_DEFINE_counter(server, local_catalog_reads_to_master,
     "Local catalog reads to master", yb::MetricUnit::kOperations,
     "Number of catalog read requests outside a DDL that went to the master and not to the "
@@ -137,7 +138,7 @@ struct LocalCatalogCopy::Metrics {
         apply_errors(METRIC_local_catalog_apply_errors.Instantiate(entity)),
         apply_safe_time_lag_ms(
             METRIC_local_catalog_apply_safe_time_lag_ms.Instantiate(entity, 0)),
-        reads_served(METRIC_local_catalog_reads_served.Instantiate(entity)),
+        read_latency(METRIC_local_catalog_read_latency.Instantiate(entity)),
         reads_to_master(METRIC_local_catalog_reads_to_master.Instantiate(entity)) {}
 
   scoped_refptr<AtomicGauge<int64_t>> state;
@@ -146,7 +147,7 @@ struct LocalCatalogCopy::Metrics {
   scoped_refptr<Counter> apply_batches;
   scoped_refptr<Counter> apply_errors;
   scoped_refptr<AtomicGauge<uint64_t>> apply_safe_time_lag_ms;
-  scoped_refptr<Counter> reads_served;
+  EventStatsPtr read_latency;
   scoped_refptr<Counter> reads_to_master;
 };
 
@@ -357,6 +358,7 @@ HybridTime LocalCatalogCopy::ReadableSafeTime() const {
 Result<bool> LocalCatalogCopy::TryRead(
     HybridTime read_time, CoarseTimePoint deadline, const PgPerformRequestMsg& req,
     rpc::Sidecars& sidecars, PgPerformResponseMsg* resp) {
+  const auto start = MonoTime::Now();
   tablet::TabletPeerPtr peer;
   {
     std::lock_guard lock(mutex_);
@@ -434,7 +436,7 @@ Result<bool> LocalCatalogCopy::TryRead(
       return false;
     }
   }
-  metrics_->reads_served->Increment();
+  metrics_->read_latency->Increment((MonoTime::Now() - start).ToMicroseconds());
   return true;
 }
 
