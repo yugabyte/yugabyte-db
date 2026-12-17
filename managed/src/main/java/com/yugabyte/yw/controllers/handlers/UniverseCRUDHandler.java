@@ -114,6 +114,7 @@ import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.TaskType;
+import com.yugabyte.yw.models.helpers.exporters.audit.AuditLogConfig;
 import io.ebean.DB;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -1180,6 +1181,7 @@ public class UniverseCRUDHandler {
 
       isK8s = c.userIntent.getAllCloudTypes().contains(Common.CloudType.kubernetes);
       checkYbdbInbuiltYbcIsK8sOnly(c, c.userIntent);
+      AuditLogConfig.checkLogRetentionSupported(c.userIntent.auditLogConfig, null, isK8s);
       c.validate(
           !cloudEnabled,
           isAuthEnforced,

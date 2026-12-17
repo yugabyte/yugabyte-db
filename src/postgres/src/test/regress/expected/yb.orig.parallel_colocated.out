@@ -870,13 +870,15 @@ SELECT * FROM pctest1 WHERE k < 10;
 /*+ Parallel(pctest1 2 hard) */
 EXPLAIN (costs off)
 SELECT * FROM pctest1 WHERE d LIKE 'Value_9' ORDER BY k;
-                       QUERY PLAN                        
----------------------------------------------------------
- Gather Merge
-   Workers Planned: 2
-   ->  Parallel Index Scan using pctest1_pkey on pctest1
-         Storage Filter: (d ~~ 'Value_9'::text)
-(4 rows)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Sort
+   Sort Key: k
+   ->  Gather
+         Workers Planned: 2
+         ->  Parallel Index Scan using pctest1_pkey on pctest1
+               Storage Filter: (d ~~ 'Value_9'::text)
+(6 rows)
 
 /*+ Parallel(pctest1 2 hard) */
 SELECT * FROM pctest1 WHERE d LIKE 'Value_9' ORDER BY k;
@@ -1054,10 +1056,10 @@ SELECT pctest1.* FROM pctest1, pctest2
 ---------------------------------------------------------------------
  Nested Loop
    Join Filter: (pctest2.b = pctest1.a)
-   ->  Gather Merge
+   ->  Gather
          Workers Planned: 2
-         ->  Parallel Index Scan using pctest1_a_idx on pctest1
-               Storage Index Filter: ((a % 10) = 0)
+         ->  Parallel Seq Scan on pctest1
+               Storage Filter: ((a % 10) = 0)
    ->  Gather Merge
          Workers Planned: 2
          ->  Parallel Index Only Scan using pctest2_b_idx on pctest2
@@ -1072,26 +1074,26 @@ SELECT pctest1.* FROM pctest1, pctest2
   WHERE pctest1.a = pctest2.b and pctest1.a % 10 = 0;
   k   | a  |  b  | c  |     d     
 ------+----+-----+----+-----------
- 1000 |  0 | 333 |  0 | Value1000
- 1000 |  0 | 333 |  0 | Value1000
- 1000 |  0 | 333 |  0 | Value1000
- 1000 |  0 | 333 |  0 | Value1000
-  990 | 10 | 330 | 40 | Value990
-  990 | 10 | 330 | 40 | Value990
-  990 | 10 | 330 | 40 | Value990
-  990 | 10 | 330 | 40 | Value990
-  990 | 10 | 330 | 40 | Value990
-  980 | 20 | 326 | 30 | Value980
-  980 | 20 | 326 | 30 | Value980
-  980 | 20 | 326 | 30 | Value980
-  980 | 20 | 326 | 30 | Value980
-  980 | 20 | 326 | 30 | Value980
-  970 | 30 | 323 | 20 | Value970
-  970 | 30 | 323 | 20 | Value970
-  970 | 30 | 323 | 20 | Value970
-  970 | 30 | 323 | 20 | Value970
-  970 | 30 | 323 | 20 | Value970
   960 | 40 | 320 | 10 | Value960
+  970 | 30 | 323 | 20 | Value970
+  970 | 30 | 323 | 20 | Value970
+  970 | 30 | 323 | 20 | Value970
+  970 | 30 | 323 | 20 | Value970
+  970 | 30 | 323 | 20 | Value970
+  980 | 20 | 326 | 30 | Value980
+  980 | 20 | 326 | 30 | Value980
+  980 | 20 | 326 | 30 | Value980
+  980 | 20 | 326 | 30 | Value980
+  980 | 20 | 326 | 30 | Value980
+  990 | 10 | 330 | 40 | Value990
+  990 | 10 | 330 | 40 | Value990
+  990 | 10 | 330 | 40 | Value990
+  990 | 10 | 330 | 40 | Value990
+  990 | 10 | 330 | 40 | Value990
+ 1000 |  0 | 333 |  0 | Value1000
+ 1000 |  0 | 333 |  0 | Value1000
+ 1000 |  0 | 333 |  0 | Value1000
+ 1000 |  0 | 333 |  0 | Value1000
 (20 rows)
 
 EXPLAIN (costs off)

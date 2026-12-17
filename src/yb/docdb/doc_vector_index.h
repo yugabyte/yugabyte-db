@@ -63,20 +63,6 @@ using EncodedDistance = uint64_t;
 // TablePropertiesPB::skip_vector_reverse_mapping.
 YB_STRONGLY_TYPED_BOOL(TableWritesReverseMapping);
 
-struct DocVectorIndexInsertEntry {
-  ValueBuffer value;
-
-  // ybctid of the row that contains the vector. Goes into the payload attached to the vector in
-  // the chunk when the index stores payloads, so search can resolve rows without reading the
-  // reverse mapping, see DocVectorIndex::StoresPayload.
-  KeyBuffer ybctid;
-
-  // Hybrid time at or after which the row is visible, and the write id that orders the writes of a
-  // batch at it. Goes into the payload with the ybctid, so a search can tell whether the vector is
-  // visible at its read time.
-  DocHybridTime write_time;
-};
-
 struct DocVectorIndexSearchResultEntry {
   EncodedDistance encoded_distance;
   KeyBuffer key;
@@ -193,6 +179,23 @@ struct InsertOptions {
   bool source_write_times = false;
 };
 
+// Vectors collected for one DocVectorIndex::Insert, created by DocVectorIndex::CreateInsertBatch.
+// Decodes each vector as it is added, so the encoded value is not kept.
+class DocVectorIndexInsertBatch {
+ public:
+  virtual ~DocVectorIndexInsertBatch() = default;
+
+  // value is the encoded vector, see dockv::EncodedDocVectorValue.
+  // ybctid of the row that contains the vector goes into the payload attached to the vector in the
+  // chunk when the index stores payloads, so search can resolve rows without reading the reverse
+  // mapping, see DocVectorIndex::StoresPayload.
+  // write_time is the hybrid time at or after which the row is visible, and the write id that
+  // orders the writes of a batch at it. Goes into the payload with the ybctid, so a search can tell
+  // whether the vector is visible at its read time.
+  // Ineligible vectors are skipped, see DocVectorIndex::IsEligibleVector.
+  virtual Status Add(Slice value, Slice ybctid, DocHybridTime write_time) = 0;
+};
+
 class DocVectorIndex {
  public:
   virtual ~DocVectorIndex() = default;
@@ -217,15 +220,18 @@ class DocVectorIndex {
   virtual bool HasReverseMapping() const = 0;
 
   // Whether the vector with the specified value is eligible for the index, see
-  // DocVectorIndexInsertEntry::value. Ineligible vectors are not added to the index. E.g. a zero
+  // DocVectorIndexInsertBatch::Add. Ineligible vectors are not added to the index. E.g. a zero
   // vector is not eligible for a cosine index, as the cosine distance to it is not defined.
   virtual Result<bool> IsEligibleVector(Slice value) const = 0;
 
   virtual Result<DocVectorIndexViewPtr> CreateImmutableView() = 0;
 
+  virtual DocVectorIndexInsertBatchPtr CreateInsertBatch() const = 0;
+
+  // Inserts the vectors of a batch created by CreateInsertBatch of this index, consuming them.
   // Returns the number of inserted entries, ineligible vectors are skipped.
   virtual Result<size_t> Insert(
-      const DocVectorIndexInsertEntries& entries, const InsertOptions& options) = 0;
+      DocVectorIndexInsertBatch&& batch, const InsertOptions& options) = 0;
 
   // Returns an estimate, derived from the underlying vector index implementation, of the number
   // of vectors that fit into the specified byte budget. Used to size new chunks based on memory
@@ -332,10 +338,10 @@ class DocVectorIndex {
   // Whether the row with the specified key belongs to the indexed table.
   bool IsIndexedTableKey(Slice key) const;
 
-  // Writes reverse mapping for the vector id in `value`.
+  // Writes reverse mapping for vector_id, see dockv::EncodedDocVectorValue::id.
   // kInvalidColumnId means legacy raw-ybctid format; otherwise V1 value format.
   static void ApplyReverseEntry(
-      rocksdb::DirectWriteHandler& handler, Slice ybctid, Slice value, DocHybridTime write_ht,
+      rocksdb::DirectWriteHandler& handler, Slice ybctid, Slice vector_id, DocHybridTime write_ht,
       ColumnId column_id = kInvalidColumnId, Slice table_key_prefix = {});
 
  private:

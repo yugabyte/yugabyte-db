@@ -264,9 +264,9 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
 
   OpId GetAllAppliedOpId();
 
-  // Index of the last op replicated to all peers, as known by the leader. On a follower it is the
-  // value most recently sent by a leader.
-  int64_t GetAllReplicatedIndex() const;
+  // The last op that all peers, the leader included, fsynced, as known by the leader. On a
+  // follower it is the value most recently sent by a leader.
+  OpId GetAllDurableOpId() const;
 
   struct WalGcRetentionOpIdInfo {
     OpId committed_op_id = OpId::Max();
@@ -793,8 +793,6 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   // the request will be ignored. This prevents abandoned or partitioned
   // nodes from disturbing the healthy leader.
   std::atomic<MonoTime> withhold_votes_until_;
-
-  std::atomic<int64_t> all_replicated_index_from_leader_{0};
 
   // UUID of new desired leader during stepdown.
   TabletServerId protege_leader_uuid_;
