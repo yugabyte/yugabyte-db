@@ -30,7 +30,9 @@ import java.sql.Statement;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -170,11 +172,23 @@ public class TestMessageSizeLimits extends BaseYsqlConnMgr {
       LOG.info("Running with ysql_conn_mgr_use_auth_backend={}", useAuthBackend);
       Map<String, String> flags = new HashMap<>();
       flags.put("ysql_conn_mgr_use_auth_backend", Boolean.toString(useAuthBackend));
+      if (!useAuthBackend) {
+        // A single control backend makes the check on it below exact.
+        flags.put("ysql_conn_mgr_control_connection_pool_size", "1");
+      }
       restartClusterWithAdditionalFlags(Collections.emptyMap(), flags);
 
       try (Connection bystander = connectBystander()) {
-        // The client packet is 9956 bytes, the connection manager adds at least its reserved
-        // parameters to that.
+        // Auth passthrough keeps its control backend between logins. The rejected login must
+        // leave it alone, so it stays in the pool and in sync.
+        Set<Integer> controlPidsBefore = null;
+        if (!useAuthBackend) {
+          controlPidsBefore = controlBackendPids(bystander);
+          assertEquals("Expected one control backend", 1, controlPidsBefore.size());
+        }
+
+        // The client packet is 9955 bytes without the length field (9959 with it), the
+        // connection manager adds at least its reserved parameters to that.
         Map<String, String> params = new HashMap<>();
         params.put("application_name", repeat('x', 9900));
         try (Socket socket = openSocket()) {
@@ -197,6 +211,10 @@ public class TestMessageSizeLimits extends BaseYsqlConnMgr {
           }
         }
         assertAlive(bystander);
+        if (!useAuthBackend) {
+          assertEquals("The rejected login replaced or dropped the control backend",
+              controlPidsBefore, controlBackendPids(bystander));
+        }
 
         // A packet that still fits after the connection manager adds its parameters is fine.
         try (Connection conn = getConnectionBuilder()
@@ -285,6 +303,20 @@ public class TestMessageSizeLimits extends BaseYsqlConnMgr {
     } catch (SocketTimeoutException e) {
       fail("The connection manager kept the connection open instead of rejecting the header");
     }
+  }
+
+  // The pids of the control backends, as Postgres sees them. The connection manager's own pool
+  // stats would still count a control backend that Postgres has already dropped.
+  private static Set<Integer> controlBackendPids(Connection conn) throws Exception {
+    Set<Integer> pids = new HashSet<>();
+    try (Statement stmt = conn.createStatement();
+         ResultSet rs = stmt.executeQuery("SELECT pid FROM pg_stat_activity "
+             + "WHERE backend_type = 'yb-conn-mgr control connection'")) {
+      while (rs.next()) {
+        pids.add(rs.getInt(1));
+      }
+    }
+    return pids;
   }
 
   // A crash of the connection manager drops every client connection on the node.
