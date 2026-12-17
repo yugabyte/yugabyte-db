@@ -582,7 +582,7 @@ class VectorLSMInsertTask :
           VERIFY_RESULT(tenant_extractor(entry.payload.AsSlice())) != options.tenant) {
         continue;
       }
-      if (!options.filter(entry.vector_id, entry.payload.AsSlice())) {
+      if (options.filter && !options.filter(entry.vector_id, entry.payload.AsSlice())) {
         continue;
       }
       auto distance = index_->Distance(query_vector, entry.vector);
