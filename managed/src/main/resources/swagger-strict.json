@@ -14939,6 +14939,17 @@
     },
     "OCICloudInfo" : {
       "properties" : {
+        "crossCloudFederationTargets" : {
+          "description" : "WARNING: This is a preview API that could change. Storage clouds this provider's DB nodes can reach with federated IAM, at most one entry per cloud. Only gcp is supported for nodes running on OCI.",
+          "items" : {
+            "$ref" : "#/definitions/CrossCloudFederationTarget"
+          },
+          "type" : "array"
+        },
+        "enableFederatedIam" : {
+          "description" : "WARNING: This is a preview API that could change. Enable cross-cloud federated IAM on this provider's DB nodes. Each node is given access to the storage clouds in crossCloudFederationTargets, using its own OCI identity instead of stored keys. Limit the GCP workload identity provider to these DB nodes with an attribute condition. YBA cannot use the nodes' identity, so it reaches the bucket with GCP credentials of its own, for example to delete backups.",
+          "type" : "boolean"
+        },
         "ociAuthType" : {
           "description" : "OCI authentication type (API_KEY or INSTANCE_PRINCIPAL)",
           "type" : "string"
@@ -14953,6 +14964,10 @@
         },
         "ociHostedZoneId" : {
           "description" : "OCI DNS Zone OCID for hosted zone",
+          "type" : "string"
+        },
+        "ociIdentityDomainUrl" : {
+          "description" : "WARNING: This is a preview API that could change. Base URL of the OCI identity domain the DB nodes exchange their instance principal at, for example https://idcs-<id>.identity.oraclecloud.com. Required when federated IAM is enabled.",
           "type" : "string"
         },
         "ociPrivateKeyContent" : {
@@ -33439,7 +33454,7 @@
           "type" : "string"
         },
         "logRetentionDays" : {
-          "description" : "Number of days to keep gzipped YCQL audit log archives on the node. 0 or unset disables the dedicated audit-log retention pipeline and keeps the default size-based tserver log purge behavior.",
+          "description" : "Number of days to keep gzipped YCQL audit log archives on the node. 0 or unset disables the dedicated audit-log retention pipeline and keeps the default size-based tserver log purge behavior. VM universes only: a new or changed value above 0 is rejected on a Kubernetes universe.",
           "format" : "int32",
           "type" : "integer"
         }
@@ -33540,7 +33555,7 @@
           "type" : "boolean"
         },
         "logRetentionDays" : {
-          "description" : "Number of days to keep extracted YSQL audit log archives on the node. 0 or unset disables the dedicated audit-log retention pipeline and keeps the default size-based postgres log purge behavior.",
+          "description" : "Number of days to keep extracted YSQL audit log archives on the node. 0 or unset disables the dedicated audit-log retention pipeline and keeps the default size-based postgres log purge behavior. VM universes only: a new or changed value above 0 is rejected on a Kubernetes universe.",
           "format" : "int32",
           "type" : "integer"
         },

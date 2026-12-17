@@ -972,7 +972,7 @@ public class BackupHelper {
     try {
       targets =
           Provider.getAll(customerUUID).stream()
-              .map(p -> CloudInfoInterface.getCrossCloudFederationTarget(p, targetCloud))
+              .map(p -> ybaUsableTarget(p, targetCloud))
               .filter(Objects::nonNull)
               // Compare only what is stamped: a gcp entry's role ARN is unused and may differ.
               .map(
@@ -1190,11 +1190,24 @@ public class BackupHelper {
       // userIntent.provider is the cluster's only provider, not an arbitrary one.
       Provider provider =
           Provider.getOrBadRequest(UUID.fromString(primaryCluster.userIntent.provider));
-      return CloudInfoInterface.getCrossCloudFederationTarget(provider, targetCloud);
+      return ybaUsableTarget(provider, targetCloud);
     } catch (Exception e) {
       log.warn("Could not resolve cross-cloud federation settings: {}", e.getMessage());
       return null;
     }
+  }
+
+  /**
+   * The provider's entry YBA itself can use for {@code targetCloud}, or null. Never an OCI
+   * provider's gcp entry: its OIDC audience does not fit the AWS-based credential YBA builds.
+   */
+  @Nullable
+  private static CrossCloudFederationTarget ybaUsableTarget(
+      Provider provider, CloudType targetCloud) {
+    if (targetCloud == CloudType.gcp && provider.getCloudCode() == CloudType.oci) {
+      return null;
+    }
+    return CloudInfoInterface.getCrossCloudFederationTarget(provider, targetCloud);
   }
 
   public void validateRestoreOverwrites(

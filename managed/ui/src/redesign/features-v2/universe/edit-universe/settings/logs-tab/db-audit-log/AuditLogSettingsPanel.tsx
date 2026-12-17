@@ -56,6 +56,7 @@ interface AuditLogSettingsPanelProps {
   universeUuid: string;
   universeName: string;
   replicationFactor: number;
+  isKubernetes: boolean;
   onClose: () => void;
 }
 
@@ -252,6 +253,7 @@ interface AuditLogSettingsFormProps {
   universeUuid: string;
   universeName: string;
   replicationFactor: number;
+  isKubernetes: boolean;
   currentTelemetryConfig?: TelemetryConfig;
   onClose: () => void;
 }
@@ -261,6 +263,7 @@ const AuditLogSettingsForm: FC<AuditLogSettingsFormProps> = ({
   universeUuid,
   universeName,
   replicationFactor,
+  isKubernetes,
   currentTelemetryConfig,
   onClose
 }) => {
@@ -302,7 +305,11 @@ const AuditLogSettingsForm: FC<AuditLogSettingsFormProps> = ({
       {
         uniUUID: universeUuid,
         data: {
-          telemetry_config: buildTelemetryConfig(values, currentTelemetryConfig)
+          // Retention is applied by the node agent, which Kubernetes universes don't run.
+          telemetry_config: buildTelemetryConfig(
+            isKubernetes ? { ...values, retainAuditLogArchive: false } : values,
+            currentTelemetryConfig
+          )
         }
       },
       {
@@ -513,55 +520,60 @@ const AuditLogSettingsForm: FC<AuditLogSettingsFormProps> = ({
                 tooltip={t('tooltips.logStatementOnce')}
                 control={control}
               />
-              <div className={classes.expandableRowGroup}>
-                <div
-                  className={clsx(classes.row, retainAuditLogArchive && classes.expandedParentRow)}
-                >
-                  <div className={classes.rowLabelGroup}>
-                    <Typography className={classes.rowLabel}>
-                      {t('fields.retainAuditLogArchive')}
-                    </Typography>
-                    <InfoTooltip
-                      title={t('tooltips.retainAuditLogArchive')}
-                      testId={`${MODAL_NAME}-retainAuditLogArchiveInfo`}
-                    />
-                  </div>
-                  <YBToggleField
-                    control={control}
-                    name="retainAuditLogArchive"
-                    label=""
-                    onChange={onRetainAuditLogArchiveChange}
-                    dataTestId={`${MODAL_NAME}-retainAuditLogArchive`}
-                  />
-                </div>
-                {retainAuditLogArchive && (
-                  <div className={classes.nestedRow}>
-                    <span className={classes.treeIcon}>
-                      <TreeStructureIcon width={16} height={16} />
-                    </span>
+              {!isKubernetes && (
+                <div className={classes.expandableRowGroup}>
+                  <div
+                    className={clsx(
+                      classes.row,
+                      retainAuditLogArchive && classes.expandedParentRow
+                    )}
+                  >
                     <div className={classes.rowLabelGroup}>
                       <Typography className={classes.rowLabel}>
-                        {t('fields.logRetentionDays')}
+                        {t('fields.retainAuditLogArchive')}
                       </Typography>
                       <InfoTooltip
-                        title={t('tooltips.logRetentionDays')}
-                        testId={`${MODAL_NAME}-logRetentionDaysInfo`}
+                        title={t('tooltips.retainAuditLogArchive')}
+                        testId={`${MODAL_NAME}-retainAuditLogArchiveInfo`}
                       />
                     </div>
-                    <YBInputField
+                    <YBToggleField
                       control={control}
-                      name="logRetentionDays"
-                      type="number"
-                      className={classes.nestedField}
-                      dataTestId={`${MODAL_NAME}-logRetentionDays`}
-                      slotProps={{ htmlInput: { min: DEFAULT_LOG_RETENTION_DAYS } }}
-                      rules={{
-                        validate: validateLogRetentionDays
-                      }}
+                      name="retainAuditLogArchive"
+                      label=""
+                      onChange={onRetainAuditLogArchiveChange}
+                      dataTestId={`${MODAL_NAME}-retainAuditLogArchive`}
                     />
                   </div>
-                )}
-              </div>
+                  {retainAuditLogArchive && (
+                    <div className={classes.nestedRow}>
+                      <span className={classes.treeIcon}>
+                        <TreeStructureIcon width={16} height={16} />
+                      </span>
+                      <div className={classes.rowLabelGroup}>
+                        <Typography className={classes.rowLabel}>
+                          {t('fields.logRetentionDays')}
+                        </Typography>
+                        <InfoTooltip
+                          title={t('tooltips.logRetentionDays')}
+                          testId={`${MODAL_NAME}-logRetentionDaysInfo`}
+                        />
+                      </div>
+                      <YBInputField
+                        control={control}
+                        name="logRetentionDays"
+                        type="number"
+                        className={classes.nestedField}
+                        dataTestId={`${MODAL_NAME}-logRetentionDays`}
+                        slotProps={{ htmlInput: { min: DEFAULT_LOG_RETENTION_DAYS } }}
+                        rules={{
+                          validate: validateLogRetentionDays
+                        }}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -589,6 +601,7 @@ export const AuditLogSettingsPanel: FC<AuditLogSettingsPanelProps> = ({
   universeUuid,
   universeName,
   replicationFactor,
+  isKubernetes,
   onClose
 }) => {
   const classes = useStyles();
@@ -633,6 +646,7 @@ export const AuditLogSettingsPanel: FC<AuditLogSettingsPanelProps> = ({
       universeUuid={universeUuid}
       universeName={universeName}
       replicationFactor={replicationFactor}
+      isKubernetes={isKubernetes}
       currentTelemetryConfig={telemetryConfigQuery.data}
       onClose={onClose}
     />
