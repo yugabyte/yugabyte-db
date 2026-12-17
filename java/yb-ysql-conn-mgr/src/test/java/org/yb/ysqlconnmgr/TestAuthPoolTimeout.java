@@ -60,6 +60,8 @@ public class TestAuthPoolTimeout extends BaseYsqlConnMgr {
      */
     @Test
     public void testAuthPoolTimeout() throws Exception {
+        // The bootstrap's backend would take one of the NUM_CONNECTIONS postgres slots.
+        waitForListenNotifyBootstrap();
         Connection[] connections = new Connection[NUM_CONNECTIONS];
         // Just create logical connections.
         for (int i = 0; i < NUM_CONNECTIONS; i++) {
