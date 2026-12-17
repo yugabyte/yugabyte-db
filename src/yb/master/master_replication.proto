@@ -1050,6 +1050,16 @@ message AlterPublicationModifyTablesResponsePB {
   optional fixed64 propagated_hybrid_time = 2;
 }
 
+message DropPublicationRequestPB {
+  optional string namespace_id = 1;
+  optional string publication_name = 2;
+  optional TransactionMetadataPB transaction = 3;
+}
+
+message DropPublicationResponsePB {
+  optional MasterErrorPB error = 1;
+}
+
 message XClusterFailoverRequestPB {
   optional string replication_group_id = 1;
 }
@@ -1226,6 +1236,8 @@ service MasterReplication {
 
   rpc AlterPublicationModifyTables(AlterPublicationModifyTablesRequestPB)
       returns (AlterPublicationModifyTablesResponsePB);
+
+  rpc DropPublication(DropPublicationRequestPB) returns (DropPublicationResponsePB);
 
   rpc XClusterFailover(XClusterFailoverRequestPB)
       returns (XClusterFailoverResponsePB);

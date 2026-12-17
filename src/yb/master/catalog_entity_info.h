@@ -1244,10 +1244,16 @@ class CdcsdkPublicationDdlStateInfo
  public:
   CdcsdkPublicationDdlStateInfo(
       CdcsdkPublicationId publication_id, const TransactionId& transaction_id,
+      SysCdcsdkPublicationDdlStateEntryPB::RecordType record_type,
       scoped_refptr<TasksTracker> tasks_tracker)
       : CatalogEntityWithTasks(std::move(tasks_tracker)),
         publication_id_(std::move(publication_id)),
-        transaction_id_(transaction_id) {}
+        transaction_id_(transaction_id),
+        record_type_(record_type) {
+    DCHECK_EQ(
+        record_type_ == SysCdcsdkPublicationDdlStateEntryPB::PUBLICATION_TABLE_CLEANUP,
+        transaction_id_.IsNil());
+  }
   ~CdcsdkPublicationDdlStateInfo() = default;
 
   const std::string& id() const override { return publication_id_.ToString(); }
@@ -1259,6 +1265,11 @@ class CdcsdkPublicationDdlStateInfo
   }
 
   const TransactionId& transaction_id() const { return transaction_id_; }
+
+  // record_type_ has the right type from the moment the record is built in mem. The saved proto
+  // gets the type only later, when the RPC persist the record. So read the type from in-mem
+  // record_type_ (not from the proto).
+  SysCdcsdkPublicationDdlStateEntryPB::RecordType record_type() const { return record_type_; }
 
   // Whether the record is for a publication of 'namespace_id'. Read from the id, since the
   // metadata of a record that its RPC hasn't saved yet is empty. The prefix is exact: YSQL
@@ -1274,7 +1285,9 @@ class CdcsdkPublicationDdlStateInfo
   // - a request to remove a table from one of its slots, sent for an expired table or by the
   // yb-admin command remove_user_table_from_change_data_stream (see
   // CatalogManager::AddTableForRemovalFromCDCSDKStream).
-  bool is_publication_table_cleanup_record() const { return transaction_id_.IsNil(); }
+  bool is_publication_table_cleanup_record() const {
+    return record_type_ == SysCdcsdkPublicationDdlStateEntryPB::PUBLICATION_TABLE_CLEANUP;
+  }
 
   // Set when PG aborts the DDL while its AlterPublicationModifyTables RPC is still running, e.g.
   // after PG timed out waiting for the RPC. Before writing AWAITING_COMMIT, the RPC checks this
@@ -1306,6 +1319,7 @@ class CdcsdkPublicationDdlStateInfo
   // namespace_id + publication name, built by MakeId.
   const CdcsdkPublicationId publication_id_;
   const TransactionId transaction_id_;
+  const SysCdcsdkPublicationDdlStateEntryPB::RecordType record_type_;
   std::atomic<bool> txn_aborted_while_in_progress_{false};
   std::atomic<bool> rpc_lost_{false};
   std::atomic<bool> deleted_{false};

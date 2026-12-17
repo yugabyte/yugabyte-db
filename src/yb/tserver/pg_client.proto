@@ -52,6 +52,7 @@ service PgClientService {
   rpc CreateTable(PgCreateTableRequestPB) returns (PgCreateTableResponsePB);
   rpc CreateTablegroup(PgCreateTablegroupRequestPB) returns (PgCreateTablegroupResponsePB);
   rpc DropDatabase(PgDropDatabaseRequestPB) returns (PgDropDatabaseResponsePB);
+  rpc DropPublication(PgDropPublicationRequestPB) returns (PgDropPublicationResponsePB);
   rpc DropReplicationSlot(PgDropReplicationSlotRequestPB) returns (PgDropReplicationSlotResponsePB);
   rpc DropTable(PgDropTableRequestPB) returns (PgDropTableResponsePB);
   rpc DropTablegroup(PgDropTablegroupRequestPB) returns (PgDropTablegroupResponsePB);
@@ -434,6 +435,18 @@ message PgAlterPublicationModifyTablesRequestPB {
 }
 
 message PgAlterPublicationModifyTablesResponsePB {
+  AppStatusPB status = 1;
+}
+
+message PgDropPublicationRequestPB {
+  uint64 session_id = 1;
+  uint32 database_oid = 2;
+  string publication_name = 3;
+  bool use_regular_transaction_block = 4;
+  PgPerformOptionsPB options = 5;
+}
+
+message PgDropPublicationResponsePB {
   AppStatusPB status = 1;
 }
 

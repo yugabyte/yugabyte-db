@@ -2236,6 +2236,21 @@ class PgClientSession::Impl {
     return Status::OK();
   }
 
+  Status DropPublication(
+      const PgDropPublicationRequestPB& req, PgDropPublicationResponsePB* resp,
+      rpc::RpcContext* context) {
+    RETURN_NOT_OK(SetupSessionForDdl(
+        req.use_regular_transaction_block(), req.options(), context->GetClientDeadline()));
+    const auto* metadata = VERIFY_RESULT(GetDdlTransactionMetadata(
+        true /* use_transaction */, req.use_regular_transaction_block(),
+        context->GetClientDeadline(),
+        IsTxnUsingTableLocks(req.options().using_table_locks_globally()),
+        GetDeferReadPoint(req)));
+    return client_.DropPublication(
+        GetPgsqlNamespaceId(req.database_oid()), req.publication_name(), *metadata,
+        context->GetClientDeadline());
+  }
+
   Status CreateReplicationSlot(
       const PgCreateReplicationSlotRequestPB& req, PgCreateReplicationSlotResponsePB* resp,
       rpc::RpcContext* context) {

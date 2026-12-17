@@ -3066,6 +3066,10 @@ YbcStatus YBCPgAlterPublicationModifyTables(
       to_tables(dropped_relfilenodes, num_dropped)));
 }
 
+YbcStatus YBCPgDropPublication(const YbcPgOid database_oid, const char* publication_name) {
+  return ToYBCStatus(pgapi->DropPublication(database_oid, std::string(publication_name)));
+}
+
 YbcStatus YBCPgDestroyVirtualWalForCDC() {
   const auto result = pgapi->DestroyVirtualWALForCDC();
   if (!result.ok()) {

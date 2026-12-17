@@ -2726,6 +2726,20 @@ Status PgApiImpl::AlterPublicationModifyTables(
       &req, CoarseMonoClock::now() + (FLAGS_ysql_ddl_rpc_timeout_sec * 1s));
 }
 
+Status PgApiImpl::DropPublication(PgOid database_oid, const std::string& publication_name) {
+  SCHECK(pg_txn_manager_->IsDdlMode(), IllegalState,
+         "DROP PUBLICATION is sent to the master outside of DDL mode");
+  tserver::PgDropPublicationRequestPB req;
+  req.set_database_oid(database_oid);
+  req.set_publication_name(publication_name);
+  req.set_use_regular_transaction_block(pg_txn_manager_->IsDdlModeWithRegularTransactionBlock());
+  RETURN_NOT_OK(SetupPerformOptionsForDdlIfNeeded(*pg_session_, req));
+  // Before sending: if this call times out, the abort still has to reach the master.
+  pg_txn_manager_->SetDdlHasSyscatalogChanges();
+  return pg_client_.DropPublication(
+      &req, CoarseMonoClock::now() + (FLAGS_ysql_ddl_rpc_timeout_sec * 1s));
+}
+
 Result<cdc::UpdatePublicationTableListResponsePB> PgApiImpl::UpdatePublicationTableList(
     const std::string& stream_id, const std::vector<PgObjectId>& table_ids,
     const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode) {

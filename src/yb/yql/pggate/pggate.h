@@ -897,6 +897,10 @@ class PgApiImpl {
       PgOid database_oid, const std::string& publication_name,
       const std::vector<PgObjectId>& tables_to_add, const std::vector<PgObjectId>& tables_to_drop);
 
+  // Sent by DROP PUBLICATION. The master refuses it while a replication slot is bound to the
+  // publication.
+  Status DropPublication(PgOid database_oid, const std::string& publication_name);
+
   Result<cdc::UpdatePublicationTableListResponsePB> UpdatePublicationTableList(
       const std::string& stream_id, const std::vector<PgObjectId>& table_ids,
       const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode);

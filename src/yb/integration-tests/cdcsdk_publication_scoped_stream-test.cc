@@ -18,6 +18,7 @@
 #include "yb/cdc/cdc_state_table.h"
 
 #include "yb/common/ddl_mode-test-util.h"
+#include "yb/common/pgsql_error.h"
 
 #include "yb/gutil/dynamic_annotations.h"
 #include "yb/integration-tests/cdcsdk_ysql_test_base.h"
@@ -1654,6 +1655,88 @@ TEST_F(CDCSDKYsqlTest, TestPublicationDdlDuringDropDatabase) {
   ASSERT_OK(
       test_cluster()->mini_master()->master()->WaitUntilCatalogManagerIsLeaderAndReadyForTests());
   ASSERT_FALSE(record_loaded.IsEventOccurred());
+}
+
+// DROP PUBLICATION is refused while a replication slot is bound to the publication. Otherwise the
+// slot would be bound to a publication that no longer exists.
+TEST_F(CDCSDKYsqlTest, TestDropPublicationRefusedWhileSlotBound) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_cdc_active_replication_slot_window_ms) = 0;
+  ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */, false));
+
+  ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub1 FOR TABLE test1"));
+  ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(
+      "rs1", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */,
+      test_namespace_name, "pgoutput", "pub1"));
+
+  const auto drop_status = conn.Execute("DROP PUBLICATION pub1");
+  ASSERT_NOK(drop_status);
+  ASSERT_STR_CONTAINS(drop_status.ToString(), "Publication pub1 is used by replication slot rs1");
+  ASSERT_EQ(PgsqlError::ValueFromStatus(drop_status), YBPgErrorCode::YB_PG_OBJECT_IN_USE)
+      << drop_status;
+
+  ASSERT_RESULT(conn.Fetch("SELECT pg_drop_replication_slot('rs1')"));
+  ASSERT_OK(conn.Execute("DROP PUBLICATION pub1"));
+}
+
+// While the transaction of a DROP PUBLICATION is open, creating a slot bound to the publication
+// gets TryAgain. Otherwise the slot could be bound to a publication that the DROP then deletes.
+// When the transaction ends, the DROP's record is deleted.
+TEST_F(CDCSDKYsqlTest, TestSlotCreationWaitsForDropPublication) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_cdc_active_replication_slot_window_ms) = 0;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_bg_task_wait_ms) = 100;
+  // Run DDLs in the transaction block, so that the DROP's transaction stays open until COMMIT or
+  // ROLLBACK. In the legacy mode, a DDL commits on its own right away.
+  ToggleDDLMode(/* use_legacy = */ false);
+  ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */, false));
+
+  ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub1 FOR TABLE test1"));
+  const auto create_slot = [this](const std::string& slot_name) {
+    return CreateConsistentSnapshotStreamWithReplicationSlot(
+        slot_name, CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */,
+        test_namespace_name, "pgoutput", "pub1");
+  };
+  const auto assert_slot_creation_waits = [&create_slot](const std::string& slot_name) {
+    const auto slot_creation_result = create_slot(slot_name);
+    ASSERT_NOK(slot_creation_result);
+    ASSERT_STR_CONTAINS(
+        slot_creation_result.status().ToString(),
+        "A DDL on publication pub1 is still being applied");
+  };
+
+  // Aborted DROP: once ROLLBACK returns, the slot can be created.
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("DROP PUBLICATION pub1"));
+  ASSERT_NO_FATALS(assert_slot_creation_waits("rs1"));
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+  ASSERT_RESULT(create_slot("rs1"));
+  ASSERT_RESULT(conn.Fetch("SELECT pg_drop_replication_slot('rs1')"));
+
+  // Committed DROP, with the commit report lost and the master restarted while the transaction is
+  // open. The new leader loads the record, and its poller deletes it once the transaction ends.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_report_ysql_ddl_txn_status_to_master) = false;
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("DROP PUBLICATION pub1"));
+  StringWaiterLogSink record_loaded("Loaded publication DDL record");
+  ASSERT_OK(test_cluster()->mini_master()->Restart());
+  ASSERT_OK(
+      test_cluster()->mini_master()->master()->WaitUntilCatalogManagerIsLeaderAndReadyForTests());
+  ASSERT_TRUE(record_loaded.IsEventOccurred());
+  ASSERT_NO_FATALS(assert_slot_creation_waits("rs2"));
+
+  StringWaiterLogSink poller_saw_transaction_end("(DROP PUBLICATION) has finished");
+  // COMMIT returns once the master has deleted the record.
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_TRUE(poller_saw_transaction_end.IsEventOccurred());
+  const auto slot_creation_result = create_slot("rs2");
+  ASSERT_NOK(slot_creation_result);
+  ASSERT_STR_CONTAINS(
+      slot_creation_result.status().ToString(), "publication \"pub1\" does not exist");
 }
 
 }  // namespace cdc

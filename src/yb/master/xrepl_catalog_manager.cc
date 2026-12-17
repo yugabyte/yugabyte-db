@@ -26,6 +26,7 @@
 #include "yb/common/common_flags.h"
 #include "yb/common/constants.h"
 #include "yb/common/pg_system_attr.h"
+#include "yb/common/pgsql_error.h"
 #include "yb/common/xcluster_util.h"
 
 #include "yb/docdb/docdb_pgapi.h"
@@ -2339,7 +2340,8 @@ Status CatalogManager::AlterPublicationModifyTables(
           "A DDL on publication $0 from another transaction is still being applied",
           publication_name);
       return CheckIfPublicationDdlRequestIsResendOfCompletedDdl(
-          *existing, tables_to_add, tables_to_drop, publication_name);
+          *existing, SysCdcsdkPublicationDdlStateEntryPB::ALTER_PUBLICATION_MODIFY_TABLES,
+          tables_to_add, tables_to_drop, publication_name);
     }
 
     for (const auto& [stream_id, stream_info] : cdc_stream_map_) {
@@ -2414,7 +2416,8 @@ Status CatalogManager::AlterPublicationModifyTables(
       }
     }
     ddl_state = std::make_shared<CdcsdkPublicationDdlStateInfo>(
-        publication_id, transaction.transaction_id, tasks_tracker_);
+        publication_id, transaction.transaction_id,
+        SysCdcsdkPublicationDdlStateEntryPB::ALTER_PUBLICATION_MODIFY_TABLES, tasks_tracker_);
     // Still no record for this publication: only this RPC, the loader and the publication table
     // cleanups (see CdcsdkPublicationDdlStateInfo::is_publication_table_cleanup_record) add
     // records, all while holding mutex_.
@@ -2432,6 +2435,7 @@ Status CatalogManager::AlterPublicationModifyTables(
         "dropped",
         publication_name);
     l.mutable_data()->pb = std::move(ddl_state_pb);
+    l.mutable_data()->pb.set_record_type(ddl_state->record_type());
     RETURN_NOT_OK(sys_catalog_->Upsert(epoch, ddl_state));
     l.Commit();
   }
@@ -2452,6 +2456,115 @@ Status CatalogManager::AlterPublicationModifyTables(
     AtomicFlagSleepMs(&FLAGS_TEST_cdcsdk_publication_ddl_delay_before_awaiting_commit_ms);
     RETURN_NOT_OK(MarkPublicationDdlStateAwaitingCommit(ddl_state, epoch));
     TEST_SYNC_POINT("AlterPublicationModifyTables::AfterAwaitingCommit");
+  }
+  se_abort.Cancel();
+  ScheduleVerifyPublicationDdl(ddl_state, epoch);
+
+  return Status::OK();
+}
+
+Status CatalogManager::DropPublication(
+    const DropPublicationRequestPB* req, DropPublicationResponsePB* resp, rpc::RpcContext* rpc,
+    const LeaderEpoch& epoch) {
+  if (!FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) {
+    return Status::OK();
+  }
+
+  SCHECK(req->has_namespace_id(), InvalidArgument, "Namespace id is required");
+  SCHECK(req->has_publication_name(), InvalidArgument, "Publication name is required");
+  SCHECK(req->has_transaction(), InvalidArgument, "The DDL's transaction is required");
+
+  const auto& namespace_id = req->namespace_id();
+  const auto& publication_name = req->publication_name();
+  const auto transaction = VERIFY_RESULT(TransactionMetadata::FromPB(req->transaction()));
+  const auto publication_id = CdcsdkPublicationDdlStateInfo::MakeId(namespace_id, publication_name);
+
+  std::shared_ptr<CdcsdkPublicationDdlStateInfo> ddl_state;
+  // Drops the record from the map if it was not saved.
+  auto se_abort = CancelableScopeExit([this, &ddl_state] {
+    if (!ddl_state) {
+      return;
+    }
+    LockGuard lock(ddl_txn_verifier_mutex_);
+    if (const auto it = cdcsdk_publication_ddl_state_map_.find(ddl_state->publication_id());
+        it != cdcsdk_publication_ddl_state_map_.end() && it->second == ddl_state) {
+      cdcsdk_publication_ddl_state_map_.erase(it);
+    }
+  });
+
+  {
+    LockGuard lock(mutex_);
+
+    const auto ns = VERIFY_RESULT(FindNamespaceByIdUnlocked(namespace_id));
+    const auto ns_state = ns->state();
+    SCHECK_FORMAT(
+        ns_state == SysNamespaceEntryPB::RUNNING, IllegalState,
+        "Database $0 of publication $1 is not running (state: $2)", ns->name(), publication_name,
+        SysNamespaceEntryPB::State_Name(ns_state));
+
+    SCHECK_FORMAT(
+        !cdcsdk_publications_with_slot_creation_.contains(publication_id), TryAgain,
+        "A replication slot bound to publication $0 is being created", publication_name);
+
+    // A slot being dropped is no longer ACTIVE, so it does not block the DROP.
+    for (const auto& [_, stream_info] : cdc_stream_map_) {
+      auto l = stream_info->LockForRead();
+      if (l->namespace_id() == namespace_id && l->pb.state() == SysCDCStreamEntryPB::ACTIVE &&
+          l->pb.cdcsdk_ysql_publications_bound_stream() &&
+          l->pb.cdcsdk_ysql_bound_publication_name() == publication_name) {
+        return STATUS(
+            IllegalState,
+            Format(
+                "Publication $0 is used by replication slot $1; drop the slot first",
+                publication_name, l->pb.cdcsdk_ysql_replication_slot_name()),
+            Slice(), PgsqlError(YBPgErrorCode::YB_PG_OBJECT_IN_USE));
+      }
+    }
+
+    std::shared_ptr<CdcsdkPublicationDdlStateInfo> existing;
+    {
+      SharedLock ddl_lock(ddl_txn_verifier_mutex_);
+      existing = FindPtrOrNull(cdcsdk_publication_ddl_state_map_, publication_id);
+    }
+    if (existing) {
+      SCHECK_FORMAT(
+          !existing->is_publication_table_cleanup_record(), TryAgain,
+          "Tables are being removed from the replication slots of publication $0",
+          publication_name);
+      SCHECK_FORMAT(
+          existing->transaction_id() == transaction.transaction_id, TryAgain,
+          "A DDL on publication $0 from another transaction is still being applied",
+          publication_name);
+      return CheckIfPublicationDdlRequestIsResendOfCompletedDdl(
+          *existing, SysCdcsdkPublicationDdlStateEntryPB::DROP_PUBLICATION,
+          /* tables_to_add= */ {}, /* tables_to_drop= */ {}, publication_name);
+    }
+
+    ddl_state = std::make_shared<CdcsdkPublicationDdlStateInfo>(
+        publication_id, transaction.transaction_id,
+        SysCdcsdkPublicationDdlStateEntryPB::DROP_PUBLICATION, tasks_tracker_);
+    LockGuard ddl_lock(ddl_txn_verifier_mutex_);
+    cdcsdk_publication_ddl_state_map_[publication_id] = ddl_state;
+  }
+
+  {
+    auto l = ddl_state->LockForWrite();
+    // If the record was deleted since it was put in the map, most likely by DROP DATABASE, then
+    // don't write it back.
+    SCHECK_FORMAT(
+        !ddl_state->deleted(), IllegalState,
+        "The DDL record of publication $0 was deleted, probably because its database is being "
+        "dropped",
+        publication_name);
+    auto& pb = l.mutable_data()->pb;
+    pb.set_namespace_id(namespace_id);
+    pb.set_publication_name(publication_name);
+    pb.set_record_type(ddl_state->record_type());
+    // The DROP changes no stream, so the record only waits for the DROP's transaction to end.
+    pb.set_state(SysCdcsdkPublicationDdlStateEntryPB::AWAITING_COMMIT);
+    *pb.mutable_transaction() = req->transaction();
+    RETURN_NOT_OK(sys_catalog_->Upsert(epoch, ddl_state));
+    l.Commit();
   }
   se_abort.Cancel();
   ScheduleVerifyPublicationDdl(ddl_state, epoch);
@@ -4314,7 +4427,8 @@ Status CatalogManager::CleanUpPublicationDroppedTables(const LeaderEpoch& epoch)
     // a table still in a slot skips its setup, and the cleanup then takes the table out of the
     // slot.
     auto cleanup_record = std::make_shared<CdcsdkPublicationDdlStateInfo>(
-        publication_id, TransactionId::Nil(), tasks_tracker_);
+        publication_id, TransactionId::Nil(),
+        SysCdcsdkPublicationDdlStateEntryPB::PUBLICATION_TABLE_CLEANUP, tasks_tracker_);
     {
       SharedLock lock(mutex_);
       LockGuard ddl_lock(ddl_txn_verifier_mutex_);
@@ -4566,13 +4680,15 @@ Status CatalogManager::MarkPublicationDdlStateAwaitingCommit(
 
 Status CatalogManager::CheckIfPublicationDdlRequestIsResendOfCompletedDdl(
     const CdcsdkPublicationDdlStateInfo& existing_ddl_record,
+    SysCdcsdkPublicationDdlStateEntryPB::RecordType record_type,
     const std::vector<TableId>& tables_to_add, const std::vector<TableId>& tables_to_drop,
     const std::string& publication_name) {
   // The same request reaches the master again in two cases:
   // 1. The client re-sent this request after losing the answer to an earlier call.
   // 2. In a transaction block a later statement changes this publication again.
   // Only the first case returns OK iff the earlier call had finished its work (i.e the existing
-  // record is AWAITING_COMMIT state) and every table of the request is already in the record.
+  // record is AWAITING_COMMIT state), was the same DDL, and every table of the request is already
+  // in the record.
   const auto l = existing_ddl_record.LockForRead();
   SCHECK_FORMAT(
       l->pb.state() == SysCdcsdkPublicationDdlStateEntryPB::AWAITING_COMMIT, TryAgain,
@@ -4586,7 +4702,8 @@ Status CatalogManager::CheckIfPublicationDdlRequestIsResendOfCompletedDdl(
         });
   };
   SCHECK_FORMAT(
-      all_req_tables_in_existing_record(tables_to_add, l->pb.table_id_to_add()) &&
+      existing_ddl_record.record_type() == record_type &&
+          all_req_tables_in_existing_record(tables_to_add, l->pb.table_id_to_add()) &&
           all_req_tables_in_existing_record(tables_to_drop, l->pb.table_id_to_drop()),
       NotSupported, "Publication $0 can be changed only once per transaction", publication_name);
   return Status::OK();
@@ -4613,7 +4730,8 @@ Status CatalogManager::AddTableForRemovalFromCDCSDKStream(
   std::shared_ptr<CdcsdkPublicationDdlStateInfo> cleanup_record;
   if (publication_id) {
     cleanup_record = std::make_shared<CdcsdkPublicationDdlStateInfo>(
-        *publication_id, TransactionId::Nil(), tasks_tracker_);
+        *publication_id, TransactionId::Nil(),
+        SysCdcsdkPublicationDdlStateEntryPB::PUBLICATION_TABLE_CLEANUP, tasks_tracker_);
     SharedLock lock(mutex_);
     LockGuard ddl_lock(ddl_txn_verifier_mutex_);
     const auto [it, inserted] =

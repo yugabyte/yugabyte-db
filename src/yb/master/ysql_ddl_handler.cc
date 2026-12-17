@@ -1642,6 +1642,14 @@ Status CatalogManager::HandlePublicationDdlTxnCompletion(
 Status CatalogManager::ResolvePublicationDdlState(
     const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, bool committed,
     const LeaderEpoch& epoch) {
+  // DROP PUBLICATION is refused while a slot is bound to the publication, so it changes no stream.
+  // Whether it committed or aborted, only its record is deleted.
+  if (state->record_type() == SysCdcsdkPublicationDdlStateEntryPB::DROP_PUBLICATION) {
+    LOG_WITH_FUNC(INFO) << "DROP PUBLICATION " << state->id() << " "
+                        << (committed ? "committed" : "aborted");
+    return DeletePublicationDdlState(state, epoch);
+  }
+
   HybridTime drop_time;
   {
     auto l = state->LockForWrite();
@@ -1714,6 +1722,8 @@ void CatalogManager::ScheduleVerifyPublicationDdl(
           return ResolvePublicationDdlState(state, /* committed= */ false, epoch);
         case PublicationDdlOutcome::kDatabaseDropped:
           // The database's streams are dropped too, so there is nothing to apply or undo.
+          return DeletePublicationDdlState(state, epoch);
+        case PublicationDdlOutcome::kTransactionFinished:
           return DeletePublicationDdlState(state, epoch);
       }
       FATAL_INVALID_ENUM_VALUE(PublicationDdlOutcome, *outcome);

@@ -1745,6 +1745,15 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       AlterPublicationModifyTablesResponsePB* resp, rpc::RpcContext* rpc,
       const LeaderEpoch& epoch);
 
+  // Issued by a PG backend running DROP PUBLICATION, before it deletes the publication. Refuses
+  // while a replication slot is bound to the publication. Otherwise adds a publication DDL record
+  // (SysCdcsdkPublicationDdlStateEntryPB) of type DROP_PUBLICATION, which makes slot creation on
+  // the publication wait until the publication drop's transaction ends. A non-OK return aborts the
+  // DROP PUBLICATION.
+  Status DropPublication(
+      const DropPublicationRequestPB* req, DropPublicationResponsePB* resp, rpc::RpcContext* rpc,
+      const LeaderEpoch& epoch);
+
   // Query if Bootstrapping is required for a CDC stream (e.g. Are we missing logs).
   Status IsBootstrapRequired(
       const IsBootstrapRequiredRequestPB* req,
@@ -3479,11 +3488,11 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   Status MarkPublicationDdlStateAwaitingCommit(
       const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, const LeaderEpoch& epoch);
 
-  // Checks whether an AlterPublicationModifyTables request from the transaction that owns
-  // 'existing_ddl_record' is a resend of a call that already finished its work. Returns OK if so,
-  // and an error otherwise.
+  // Checks whether a publication DDL request from the transaction that owns 'existing_ddl_record'
+  // is a resend of a call that already finished its work. Returns OK if so, and an error otherwise.
   static Status CheckIfPublicationDdlRequestIsResendOfCompletedDdl(
       const CdcsdkPublicationDdlStateInfo& existing_ddl_record,
+      SysCdcsdkPublicationDdlStateEntryPB::RecordType record_type,
       const std::vector<TableId>& tables_to_add, const std::vector<TableId>& tables_to_drop,
       const std::string& publication_name);
 

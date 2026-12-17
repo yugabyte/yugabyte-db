@@ -795,6 +795,10 @@ class YBClient {
       const TableIds& tables_to_add, const TableIds& tables_to_drop, const TransactionMetadata& txn,
       HybridTime propagated_hybrid_time, CoarseTimePoint deadline);
 
+  Status DropPublication(
+      const NamespaceId& namespace_id, const std::string& publication_name,
+      const TransactionMetadata& txn, CoarseTimePoint deadline);
+
   Result<bool> IsObjectPartOfXRepl(const TableId& table_id);
 
   Result<bool> IsNamespacePartOfCDCSDK(const NamespaceId& namespace_id);

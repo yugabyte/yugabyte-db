@@ -165,6 +165,8 @@ extern void YBCAlterPublicationModifyTables(const char *publication_name,
 											List *added_relids,
 											List *dropped_relids);
 
+extern void YBCDropPublication(const char *publication_name);
+
 extern void YBCDestroyVirtualWalForCDC();
 
 extern void YBCGetCDCConsistentChanges(const char *stream_id,

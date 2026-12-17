@@ -574,12 +574,20 @@ message SysHistoryRetentionPinEntryPB {
   optional fixed64 ysql_oldest_pinned_read_time = 1;
 }
 
-// Records an ALTER PUBLICATION ... ADD / DROP / SET TABLE, from the moment its master RPC starts
-// until the master knows whether the DDL's transaction committed. For the added tables the master
-// acts before the commit (such as setting barriers on relevant tables, adding them in relevant
-// streams and creating cdc_state table entries for them), so it is this record, not the DDL, that
-// says what to take back if the transaction aborts. For the dropped tables it acts only once the
-// DDL commits.
+// Records a publication DDL, from the moment its master RPC starts until the master knows whether
+// the DDL's transaction committed. While the record exists, slot creation on this publication and
+// DDLs on this publication from other transactions get TryAgain. A later DDL on this publication in
+// the same transaction gets NotSupported: a publication can be changed only once per transaction.
+// These actions add a record, one for each RecordType:
+// - ALTER PUBLICATION ... ADD / DROP / SET TABLE: for the added tables the master acts before the
+//   commit (such as setting barriers on relevant tables, adding them in relevant streams and
+//   creating cdc_state table entries for them), so it is this record, not the DDL, that says what
+//   to take back if the transaction aborts. For the dropped tables it acts only once the DDL
+//   commits.
+// - DROP PUBLICATION: the master changes nothing, and the record only makes slot creation on the
+//   publication wait until the DROP's transaction ends.
+// - Cleanup of tables from the publication's slots: The record is kept only in memory and never
+//   saved. It has no transaction.
 // It is to be noted that with current implementation it is enforced that there is one record per
 // publication.
 message SysCdcsdkPublicationDdlStateEntryPB {
@@ -599,6 +607,14 @@ message SysCdcsdkPublicationDdlStateEntryPB {
     AWAITING_COMMIT = 3;
   }
 
+  // The source of record.
+  enum RecordType {
+    UNKNOWN_RECORD_TYPE = 0;
+    ALTER_PUBLICATION_MODIFY_TABLES = 1;
+    DROP_PUBLICATION = 2;
+    PUBLICATION_TABLE_CLEANUP = 3;
+  }
+
   optional string namespace_id = 1;
   optional string publication_name = 2;
   repeated StreamTablesToAddPB stream_tables_to_add = 3;
@@ -610,6 +626,7 @@ message SysCdcsdkPublicationDdlStateEntryPB {
   optional fixed64 ddl_hybrid_time = 7;
   // Tables this DDL dropped from the publication.
   repeated string table_id_to_drop = 8;
+  optional RecordType record_type = 9;
 }
 
 // The data part of a SysRowEntry in the sys.catalog table for Redis Config.

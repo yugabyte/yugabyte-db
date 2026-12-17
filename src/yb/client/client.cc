@@ -2122,6 +2122,19 @@ Result<HybridTime> YBClient::AlterPublicationModifyTables(
   return HybridTime::FromPB(resp.propagated_hybrid_time());
 }
 
+Status YBClient::DropPublication(
+    const NamespaceId& namespace_id, const std::string& publication_name,
+    const TransactionMetadata& txn, CoarseTimePoint deadline) {
+  master::DropPublicationRequestPB req;
+  master::DropPublicationResponsePB resp;
+  req.set_namespace_id(namespace_id);
+  req.set_publication_name(publication_name);
+  txn.ToPB(req.mutable_transaction());
+
+  CALL_SYNC_LEADER_MASTER_RPC_WITH_DEADLINE(Replication, req, resp, deadline, DropPublication);
+  return Status::OK();
+}
+
 Result<bool> YBClient::IsObjectPartOfXRepl(const TableId& table_id) {
   IsObjectPartOfXReplRequestPB req;
   IsObjectPartOfXReplResponsePB resp;

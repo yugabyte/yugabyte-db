@@ -2567,6 +2567,14 @@ YBCAlterPublicationModifyTables(const char *publication_name,
 }
 
 void
+YBCDropPublication(const char *publication_name)
+{
+	Assert(MyDatabaseId);
+
+	HandleYBStatus(YBCPgDropPublication(MyDatabaseId, publication_name));
+}
+
+void
 YBCDestroyVirtualWalForCDC()
 {
 	/*

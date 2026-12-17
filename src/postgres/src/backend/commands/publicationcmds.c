@@ -1859,6 +1859,13 @@ RemovePublicationById(Oid pubid)
 
 	pubform = (Form_pg_publication) GETSTRUCT(tup);
 
+	/*
+	 * YB: The master refuses the drop while a replication slot is bound to
+	 * the publication.
+	 */
+	if (YbPublicationDDLSendsMasterRPC())
+		YBCDropPublication(NameStr(pubform->pubname));
+
 	/* Invalidate relcache so that publication info is rebuilt. */
 	if (pubform->puballtables)
 		CacheInvalidateRelcacheAll();
@@ -2461,8 +2468,8 @@ YbAlterPublicationModifyTables(const char *pubname, Oid pubid,
 
 /*
  * YbPublicationDDLSendsMasterRPC
- *		Whether a publication DDL that adds or drops tables sends them to the
- *		master.
+ *		Whether a publication DDL is sent to the master: ALTER PUBLICATION
+ *		that adds or drops tables, and DROP PUBLICATION.
  *
  * Not during a major upgrade's catalog restore: it re-adds every table of
  * every publication, and the streams of the slots bound to them already

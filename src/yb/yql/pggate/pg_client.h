@@ -71,7 +71,7 @@ struct DdlMode {
 #define YB_PG_CLIENT_SIMPLE_METHODS \
     (AlterDatabase)(AlterPublicationModifyTables)(AlterTable) \
     (CreateDatabase)(CreateTable)(CreateTablegroup) \
-    (DropDatabase)(DropReplicationSlot)(DropTablegroup)(TruncateTable) \
+    (DropDatabase)(DropPublication)(DropReplicationSlot)(DropTablegroup)(TruncateTable) \
     (AcquireAdvisoryLock)(ReleaseAdvisoryLock) \
     (ReleaseSessionObjectLock) \
     (WaitForLockersMultiple)
