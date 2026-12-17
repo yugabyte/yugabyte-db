@@ -102,6 +102,22 @@ Result<std::string> UuidBytesFromHex(const std::string& hex) {
   return bytes;
 }
 
+// The op column of the CDC table for a row change, or null for a record that is not one.
+const char* RowChangeOp(cdc::RowMessage::Op op) {
+  switch (op) {
+    case cdc::RowMessage::INSERT: return "I";
+    case cdc::RowMessage::UPDATE: return "U";
+    case cdc::RowMessage::DELETE: return "D";
+    default: return nullptr;
+  }
+}
+
+bool IsPublished(
+    const cdc::RowMessage& row,
+    const std::optional<std::unordered_set<TableId>>& published_table_ids) {
+  return !published_table_ids || published_table_ids->contains(row.table_id());
+}
+
 // Same value as yb_hash_code(row_ybctid) % kNumBuckets in YSQL.
 int32_t BucketId(const std::string& ybctid) {
   QLValuePB value;
@@ -200,11 +216,8 @@ Status CdcTableOutputClient::AddWrites(Batch& batch) {
   bool began_transaction = false;
   for (const auto& record : batch.get_changes_response->cdc_sdk_proto_records()) {
     const auto& row = record.row_message();
-    const char* op;
+    const char* op = RowChangeOp(row.op());
     switch (row.op()) {
-      case cdc::RowMessage::INSERT: op = "I"; break;
-      case cdc::RowMessage::UPDATE: op = "U"; break;
-      case cdc::RowMessage::DELETE: op = "D"; break;
       case cdc::RowMessage::BEGIN:
         began_transaction = true;
         // The CDC service sets the aborted subtransactions only on the BEGIN of a transaction, and
@@ -226,7 +239,7 @@ Status CdcTableOutputClient::AddWrites(Batch& batch) {
         continue;
       // TODO: DDL records. BEGIN and COMMIT are otherwise implied by the commit time and
       // transaction id of the rows, and SAFEPOINT only carries the safe time.
-      default: continue;
+      default: break;
     }
     // A colocated tablet also returns the changes of the unpublished tables of the stream.
     // TODO(#38838): published_table_ids_ is the list from when the poller started, so the rows of
@@ -235,7 +248,7 @@ Status CdcTableOutputClient::AddWrites(Batch& batch) {
     // still leaves a race: the master publishes the new table list about 0.5 s before the tservers
     // have it, polls of the tablet in that window use the old list, and the new table's rows are
     // dropped.
-    if (published_table_ids_ && !published_table_ids_->contains(row.table_id())) {
+    if (!op || !IsPublished(row, published_table_ids_)) {
       continue;
     }
     SCHECK(
@@ -294,6 +307,19 @@ Status CdcTableOutputClient::AddWrites(Batch& batch) {
     batch.ops.push_back(std::move(write));
   }
   return Status::OK();
+}
+
+bool CdcTableOutputClient::NeedsApply(
+    const cdc::GetChangesResponsePB& resp,
+    const std::optional<std::unordered_set<TableId>>& published_table_ids) {
+  for (const auto& record : resp.cdc_sdk_proto_records()) {
+    const auto& row = record.row_message();
+    if (RowChangeOp(row.op()) ? IsPublished(row, published_table_ids)
+                              : (row.op() == cdc::RowMessage::BEGIN && row.has_aborted_subtxns())) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void CdcTableOutputClient::ApplyChanges(std::shared_ptr<cdc::GetChangesResponsePB> resp) {

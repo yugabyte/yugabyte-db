@@ -167,10 +167,12 @@ class XClusterConsumer : public XClusterConsumerIf {
     return metric_poll_failure_count_;
   }
 
-  // The CDC table pollers count here, not in the xCluster counters above.
+  // The CDC table pollers count their failures here, not in the xCluster counters above.
   struct CdcTablePollerMetrics {
     scoped_refptr<Counter> apply_failures;
     scoped_refptr<Counter> poll_failures;
+    scoped_refptr<Counter> local_get_changes;
+    scoped_refptr<Counter> skipped_applies;
   };
 
   const CdcTablePollerMetrics& cdc_table_poller_metrics() const {

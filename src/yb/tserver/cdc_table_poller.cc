@@ -13,21 +13,37 @@
 
 #include "yb/tserver/cdc_table_poller.h"
 
+#include "yb/ash/wait_state.h"
+
+#include "yb/cdc/cdc_service.proxy.h"
 #include "yb/cdc/cdc_state_table.h"
+
+#include "yb/client/client.h"
 
 #include "yb/common/constants.h"
 #include "yb/common/wire_protocol.h"
 
 #include "yb/master/sys_catalog_constants.h"
+#include "yb/rpc/rpc_controller.h"
 
 #include "yb/tserver/cdc_table_output_client.h"
 #include "yb/tserver/xcluster_consumer.h"
 
 #include "yb/util/flags.h"
 #include "yb/util/logging.h"
+#include "yb/util/net/net_util.h"
 #include "yb/util/result.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/status_format.h"
+
+DEFINE_RUNTIME_bool(cdc_table_poller_local_get_changes, true,
+    "Whether a CDC table poller calls GetChanges on the CDC service of its own tserver in process, "
+    "running the call and the handling of its response in the poller's own thread. When false, it "
+    "sends a GetChangesRpc, which looks the tablet up in the meta cache.");
+
+DEFINE_RUNTIME_bool(cdc_table_poller_skip_empty_apply, true,
+    "Whether a CDC table poller polls again right away after a GetChanges response with no row "
+    "change, instead of passing the response through the output client.");
 
 // Off, a walsender that reconnects can no longer decode a transaction that mixes DDL and DML.
 DEFINE_test_flag(bool, cdc_table_poller_retain_sys_catalog_at_slot_restart, true,
@@ -40,9 +56,19 @@ DEFINE_RUNTIME_int32(cdc_table_poller_slot_restart_time_read_interval_ms, 1000,
     "stream's replication slot from cdc_state.");
 
 DECLARE_bool(cdc_enable_consistent_records);
+DECLARE_int32(cdc_read_rpc_timeout_ms);
 DECLARE_uint32(replication_failure_delay_exponent);
 
 namespace yb::tserver {
+
+namespace {
+
+// The waits between the tries of a local GetChanges that the CDC service answers with
+// LEADER_NOT_READY.
+constexpr int64_t kLeaderNotReadyMinRetryDelayMs = 2;
+constexpr int64_t kLeaderNotReadyMaxRetryDelayMs = 1000;
+
+}  // namespace
 
 void SysCatalogRetainedCheckpoint::Start(const OpId& op_id, int64_t safe_hybrid_time) {
   polled_checkpoints_.clear();
@@ -85,6 +111,11 @@ CdcTablePoller::CdcTablePoller(
           /* source_client= */ nullptr, xcluster_consumer, leader_term, std::move(get_leader_term),
           /* is_automatic_mode= */ false, /* is_stream_paused= */ false, ts_uuid),
       cdc_state_table_(cdc_state_table),
+      stream_id_str_(producer_tablet_info.stream_id.ToString()),
+      // The empty HostPort makes the proxy call the service of this tserver in process. If the
+      // leader has moved, the CDC service forwards the call to it (serve_as_proxy).
+      local_cdc_proxy_(
+          std::make_shared<cdc::CDCServiceProxy>(&local_client.proxy_cache(), HostPort())),
       is_sys_catalog_(producer_tablet_info.tablet_id == master::kSysCatalogTabletId) {}
 
 void CdcTablePoller::InitCdcTablePoller(
@@ -221,7 +252,7 @@ Status CdcTablePoller::PrepareGetChangesRequest(cdc::GetChangesRequestPB* req) {
       "The CDC table needs cdc_enable_consistent_records");
   SCHECK(next_request_, IllegalState, "Polling before the checkpoint has been read");
 
-  req->set_stream_id(GetProducerTabletInfo().stream_id.ToString());
+  req->set_stream_id(stream_id_str_);
   req->set_tablet_id(GetProducerTabletInfo().tablet_id);
   // Until the consumer moves this poller after a leader change, the old leader's CDC service
   // forwards the call to the new leader.
@@ -298,6 +329,59 @@ void CdcTablePoller::ReadSlotRestartTime() {
       *(*entry)->record_id_commit_time > slot_restart_time_.load(std::memory_order_relaxed)) {
     slot_restart_time_.store(*(*entry)->record_id_commit_time, std::memory_order_release);
   }
+}
+
+std::function<void()> CdcTablePoller::SendGetChangesRequest(
+    client::YBClient* client, cdc::GetChangesRequestPB* req) {
+  // No tserver hosts the sys catalog tablet: a local call would only be forwarded to the master.
+  if (!FLAGS_cdc_table_poller_local_get_changes || is_sys_catalog_) {
+    return XClusterPoller::SendGetChangesRequest(client, req);
+  }
+  // DoPoll calls this before req goes out of scope.
+  return [this, req] {
+    SendLocalGetChanges(
+        *req, CoarseMonoClock::now() + FLAGS_cdc_read_rpc_timeout_ms * 1ms,
+        kLeaderNotReadyMinRetryDelayMs);
+  };
+}
+
+void CdcTablePoller::SendLocalGetChanges(
+    const cdc::GetChangesRequestPB& req, CoarseTimePoint deadline, int64_t retry_delay_ms) {
+  auto resp = std::make_shared<cdc::GetChangesResponsePB>();
+  rpc::RpcController controller;
+  controller.set_deadline(deadline);
+  // The handler runs in this thread and responds before the call returns, unless it forwards the
+  // call to a new leader, which this thread then waits for.
+  controller.set_force_local_calls_in_curr_thread(true);
+  xcluster_consumer()->cdc_table_poller_metrics().local_get_changes->Increment();
+  SET_WAIT_STATUS(XCluster_WaitingForGetChanges);
+  auto status = local_cdc_proxy_->GetChanges(req, resp.get(), &controller);
+  // The CDC service answers LEADER_NOT_READY when its GetChanges semaphore is full or the leader
+  // of the tablet is not ready yet. A GetChangesRpc retries it until its deadline, without a poll
+  // failure, and so does this. The retry runs on the reactor, not in this thread.
+  if (status.ok() && resp->has_error() &&
+      resp->error().code() == cdc::CDCErrorPB::LEADER_NOT_READY &&
+      CoarseMonoClock::now() + retry_delay_ms * 1ms < deadline) {
+    VLOG_WITH_PREFIX(2) << "Retrying GetChanges in " << retry_delay_ms
+                        << " ms: " << resp->error().ShortDebugString();
+    ScheduleFuncWithDelay(
+        retry_delay_ms,
+        BIND_FUNCTION_AND_ARGS(
+            CdcTablePoller::SendLocalGetChanges, req, deadline,
+            std::min(retry_delay_ms * 2, kLeaderNotReadyMaxRetryDelayMs)));
+    return;
+  }
+  HandleGetChangesResponse(std::move(status), std::move(resp));
+}
+
+bool CdcTablePoller::CanSkipApply(const cdc::GetChangesResponsePB& resp) const {
+  if (!FLAGS_cdc_table_poller_skip_empty_apply ||
+      // InitCdcTablePoller sets it.
+      static_cast<const CdcTableOutputClient&>(*output_client()).NeedsApply(resp)) {
+    return false;
+  }
+  xcluster_consumer()->cdc_table_poller_metrics().skipped_applies->Increment();
+  return true;
 }
 
 Status CdcTablePoller::ProcessGetChangesResponseError(const cdc::GetChangesResponsePB& resp) {

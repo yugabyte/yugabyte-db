@@ -169,9 +169,11 @@ class CDCStateTable {
   Status InsertEntries(const std::vector<CDCStateTableEntry>& entries) EXCLUDES(mutex_);
   Status InsertEntriesAsync(
       const std::vector<CDCStateTableEntry>& entries, StdStatusCallback callback) EXCLUDES(mutex_);
+  // Waits for the write until the deadline, after which the write may still apply.
   Status UpdateEntries(
       const std::vector<CDCStateTableEntry>& entries, const bool replace_full_map = false,
-      const std::vector<std::string>& keys_to_delete = {}) EXCLUDES(mutex_);
+      const std::vector<std::string>& keys_to_delete = {},
+      CoarseTimePoint deadline = CoarseTimePoint::max()) EXCLUDES(mutex_);
   // Moves the position of the entry of a replication slot that a walsender streams from the CDC
   // table forward to an ack of it, field by field: restart_lsn is one past the commit time that
   // becomes record_id_commit_time, and confirmed_flush_lsn is kept as given. Returns the
@@ -237,8 +239,8 @@ class CDCStateTable {
       const std::vector<CDCEntry>& entries, QLWriteRequestPB::QLStmtType statement_type,
       QLOperator condition_op = QL_OP_NOOP, const bool replace_full_map = false,
       const std::vector<std::string>& keys_to_delete = {},
-      const std::vector<DataEntryCondition>& data_entry_conditions = {})
-      EXCLUDES(mutex_);
+      const std::vector<DataEntryCondition>& data_entry_conditions = {},
+      CoarseTimePoint deadline = CoarseTimePoint::max()) EXCLUDES(mutex_);
 
   std::shared_mutex mutex_;
   std::shared_future<client::YBClient*> client_future_;
