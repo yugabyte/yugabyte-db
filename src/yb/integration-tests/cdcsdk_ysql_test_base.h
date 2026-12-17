@@ -583,9 +583,14 @@ class CDCSDKYsqlTest : public CDCSDKTestBase {
 
   Status DestroyVirtualWAL(const uint64_t session_id = kVWALSessionId1);
 
+  // With table_based, acks a slot that a walsender streams from the CDC table, which has no virtual
+  // WAL session. Goes to proxy if given, else to cdc_proxy_. Sets *persisted_restart_lsn, if given,
+  // to the restart_lsn of the response.
   Status UpdateAndPersistLSN(
       const xrepl::StreamId& stream_id, const uint64_t confirmed_flush_lsn,
-      const uint64_t restart_lsn, const uint64_t session_id = kVWALSessionId1);
+      const uint64_t restart_lsn, const uint64_t session_id = kVWALSessionId1,
+      bool table_based = false, CDCServiceProxy* proxy = nullptr,
+      uint64_t* persisted_restart_lsn = nullptr);
 
   Status PopulateOidToRelfileNode(
       const std::vector<TableId>& table_ids,

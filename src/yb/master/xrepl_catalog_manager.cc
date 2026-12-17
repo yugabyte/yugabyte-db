@@ -4292,8 +4292,10 @@ Status CatalogManager::UpdateCdcTableInternalSlotEntry(
   if (restart_time == HybridTime::kMax) {
     return existing ? cdc_state_table_->DeleteEntries({key}) : Status::OK();
   }
+  // It never goes back: the history of the sys catalog tablet from before it can be gone. A slot
+  // that is created starts after the restart time of every slot that has one.
   if (existing && existing->record_id_commit_time &&
-      *existing->record_id_commit_time == restart_time.ToUint64()) {
+      *existing->record_id_commit_time >= restart_time.ToUint64()) {
     return Status::OK();
   }
   VLOG_WITH_FUNC(1) << "Restart time of internal stream " << stream_id << ": " << restart_time;

@@ -3675,6 +3675,7 @@ void CDCServiceImpl::CDCMasterBgTask() {
     }
 
     time_since_last_run = MonoTime::Now();
+    TEST_SYNC_POINT_CALLBACK("CDCMasterBgTask::Start", this);
     VLOG(2) << "Running CDCMasterBgTask";
 
     TableIdToStreamIdMap expired_tables_map;
@@ -3927,8 +3928,8 @@ CDCServiceImpl::PopulateSysCatalogTabletCheckPointInfo(TableIdToStreamIdMap* exp
     ++it;
   }
 
-  // Also when the changes are written to a CDC table, although nothing moves the restart time then
-  // (see ProcessEntryForCdcsdk for the user tablets).
+  // Also for the internal stream of a CDC table, whose slot entry the master moves forward as the
+  // slots of its database ack (see ProcessEntryForCdcsdk for the user tablets).
   for (const auto& [stream_id, restart_time] : logical_replication_stream_to_restart_time) {
     if (streams_expired.contains(stream_id) || !streams_not_expired.contains(stream_id)) {
       continue;
@@ -5983,11 +5984,6 @@ void CDCServiceImpl::UpdateAndPersistLSN(
       << "Received UpdateAndPersistLSN request: " << req->ShortDebugString();
 
   RPC_CHECK_AND_RETURN_ERROR(
-      req->has_session_id(),
-      STATUS(InvalidArgument, "Session ID is required for UpdateAndPersistLSN RPC"),
-      resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
-
-  RPC_CHECK_AND_RETURN_ERROR(
       req->has_stream_id(),
       STATUS(InvalidArgument, "Stream ID is required for UpdateAndPersistLSN RPC"),
       resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
@@ -6000,6 +5996,53 @@ void CDCServiceImpl::UpdateAndPersistLSN(
   RPC_CHECK_AND_RETURN_ERROR(
       req->has_confirmed_flush_lsn(),
       STATUS(InvalidArgument, "Confirmed Flush LSN is required for UpdateAndPersistLSN RPC"),
+      resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
+
+  if (req->table_based()) {
+    // A walsender that streams the slot from the CDC table has no virtual WAL. Its LSNs are commit
+    // times, and restart_lsn is one past the commit time of the last transaction that the client
+    // flushed, so the slot restarts there and its history is retained from that commit time.
+    RPC_CHECK_AND_RETURN_ERROR(
+        FLAGS_TEST_cdcsdk_enable_cdc_table,
+        STATUS(InvalidArgument, "A table based ack needs TEST_cdcsdk_enable_cdc_table"),
+        resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
+    RPC_CHECK_AND_RETURN_ERROR(
+        req->restart_lsn() > 0,
+        STATUS(InvalidArgument, "A table based slot needs a restart LSN"),
+        resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
+    auto stream_id = RPC_VERIFY_STRING_TO_STREAM_ID(req->stream_id());
+    // The ack writes commit times as the slot's LSNs. In a slot with another LSN type that would
+    // corrupt the slot, and in the internal stream it would move the restart time of the CDC table
+    // past slots that have not confirmed up to it.
+    auto stream_result = GetStream(stream_id);
+    RPC_CHECK_AND_RETURN_ERROR(
+        stream_result.ok(),
+        STATUS_FORMAT(NotFound, "Stream metadata not found for stream id $0", stream_id),
+        resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
+    const auto& stream = **stream_result;
+    RPC_CHECK_AND_RETURN_ERROR(
+        !stream.IsCdcTableInternalStream() &&
+            stream.GetReplicationSlotLsnType() == ReplicationSlotLsnType_HYBRID_TIME,
+        STATUS_FORMAT(
+            InvalidArgument, "Stream $0 is not a replication slot with HYBRID_TIME LSNs",
+            stream_id),
+        resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
+    auto restart_lsn = cdc_state_table_->AdvanceSlotPosition(
+        stream_id, req->restart_lsn(), req->confirmed_flush_lsn());
+    if (!restart_lsn.ok()) {
+      RPC_STATUS_RETURN_ERROR(
+          restart_lsn.status().CloneAndPrepend(
+              Format("UpdateAndPersistLSN failed for stream_id: $0", stream_id)),
+          resp->mutable_error(), CDCErrorPB::INTERNAL_ERROR, context);
+    }
+    resp->set_restart_lsn(*restart_lsn);
+    context.RespondSuccess();
+    return;
+  }
+
+  RPC_CHECK_AND_RETURN_ERROR(
+      req->has_session_id(),
+      STATUS(InvalidArgument, "Session ID is required for UpdateAndPersistLSN RPC"),
       resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
 
   auto session_id = req->session_id();

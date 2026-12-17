@@ -20,6 +20,7 @@
 #include "yb/client/yb_op.h"
 #include "yb/client/yb_table_name.h"
 
+#include "yb/common/constants.h"
 #include "yb/common/ql_protocol.messages.h"
 #include "yb/common/ql_type.h"
 #include "yb/common/ql_value.h"
@@ -33,6 +34,7 @@
 #include "yb/util/shared_lock.h"
 #include "yb/util/stol_utils.h"
 #include "yb/util/string_util.h"
+#include "yb/util/sync_point.h"
 
 #include "yb/yql/cql/ql/util/statement_result.h"
 
@@ -716,6 +718,108 @@ Status CDCStateTable::UpdateEntries(
       entries, QLWriteRequestPB::QL_STMT_UPDATE, QL_OP_EXISTS, replace_full_map, keys_to_delete);
 }
 
+Status CDCStateTable::FlushAndWait(client::YBSession& session) {
+  auto callback_state = FlushCallbackState::Create();
+  session.FlushAsync(
+      [callback_state, local_shutdown = shutdown_](client::FlushStatus* flush_status) {
+        callback_state->CallbackDone(std::move(*flush_status), *local_shutdown);
+      });
+  RETURN_NOT_OK(callback_state->WaitForCallbackOrShutdown(*shutdown_));
+  return callback_state->GetStatus();
+}
+
+Result<uint64_t> CDCStateTable::AdvanceSlotPosition(
+    const xrepl::StreamId& stream_id, uint64_t restart_lsn, uint64_t confirmed_flush_lsn) {
+  // A walsender acks one call at a time, but the slot can have had another walsender, possibly on
+  // another tserver, whose call lands later. The slot's entry must not go back to it: the master
+  // never moves the restart time of the internal stream of the CDC table back, so the history of
+  // the sys catalog tablet from before that time can be gone, and the slot would resume there and
+  // send the client changes it confirmed already. Hence a read, then a write conditional on what
+  // was read, again if another write came in between.
+  //
+  // Each field moves forward on its own. A walsender that resumed from an older position can ack
+  // a later restart time with a lower confirmed flush than the stored one, which the client of the
+  // walsender before it confirmed. Taking that confirmed flush would have the next walsender send
+  // those changes again.
+  constexpr int kMaxAttempts = 10;
+  const uint64_t acked_commit_time = restart_lsn - 1;
+  const CDCStateTableKey key(kCDCSDKSlotEntryTabletId, stream_id);
+  for (int attempt = 1;; ++attempt) {
+    const auto stored = VERIFY_RESULT(TryFetchEntry(
+        key, CDCStateTableEntrySelector().IncludeRecordIdCommitTime().IncludeConfirmedFlushLSN()));
+    if (!stored) {
+      // As an unconditional update does, which writes nothing either: the slot was dropped.
+      VLOG(1) << "No entry for slot " << stream_id << " to ack restart_lsn " << restart_lsn
+              << ", confirmed_flush_lsn " << confirmed_flush_lsn;
+      return restart_lsn;
+    }
+    SCHECK_FORMAT(
+        stored->record_id_commit_time && stored->confirmed_flush_lsn, IllegalState,
+        "The entry of slot $0 has no position: $1", stream_id, stored->ToString());
+    const auto stored_commit_time = *stored->record_id_commit_time;
+    const auto stored_confirmed_flush_lsn = *stored->confirmed_flush_lsn;
+    const auto commit_time = std::max(stored_commit_time, acked_commit_time);
+    const auto flush_lsn = std::max(stored_confirmed_flush_lsn, confirmed_flush_lsn);
+    if (commit_time == stored_commit_time && flush_lsn == stored_confirmed_flush_lsn) {
+      VLOG(1) << "Keeping the position of slot " << stream_id << ", " << stored->ToString()
+              << ", rather than restart_lsn " << restart_lsn << ", confirmed_flush_lsn "
+              << confirmed_flush_lsn;
+      // What an acked entry has as its restart_lsn. An entry never acked has 1 there, and its slot
+      // also resumes after record_id_commit_time, which is the time of its consistent snapshot.
+      return stored_commit_time + 1;
+    }
+    // Lets a test have another ack land between the read and the write.
+    TEST_SYNC_POINT("CDCStateTable::AdvanceSlotPosition::BeforeWrite");
+    CDCStateTableEntry entry(key);
+    entry.record_id_commit_time = commit_time;
+    entry.restart_lsn = commit_time + 1;
+    entry.confirmed_flush_lsn = flush_lsn;
+    if (VERIFY_RESULT(
+            UpdateSlotEntryIfPositionIs(entry, stored_commit_time, stored_confirmed_flush_lsn))) {
+      return *entry.restart_lsn;
+    }
+    SCHECK_LT(
+        attempt, kMaxAttempts, TryAgain,
+        Format("The entry of slot $0 kept changing while it was acked", stream_id));
+  }
+}
+
+Result<bool> CDCStateTable::UpdateSlotEntryIfPositionIs(
+    const CDCStateTableEntry& entry, uint64_t record_id_commit_time,
+    uint64_t confirmed_flush_lsn) {
+  VLOG_WITH_FUNC(1) << entry.ToString() << ", if its record_id_commit_time is "
+                    << record_id_commit_time << " and its confirmed_flush_lsn is "
+                    << confirmed_flush_lsn;
+  auto cdc_table = VERIFY_RESULT(GetTable());
+  auto session = VERIFY_RESULT(MakeSession());
+  const auto op = cdc_table->NewWriteOp(session->arena(), QLWriteRequestPB::QL_STMT_UPDATE);
+  auto* const req = op->mutable_request();
+  SerializeEntry(entry, cdc_table.get(), req);
+
+  // The map holds the numbers as decimal strings, so the condition compares the strings for
+  // equality, which every writer formats the same way. An order comparison of strings would not be
+  // an order of the numbers.
+  const auto data_column_id = cdc_table->ColumnId(kCdcData);
+  auto* const condition = req->mutable_if_expr()->mutable_condition();
+  condition->set_op(QL_OP_AND);
+  for (const auto& [key, value] :
+       {std::pair{kCDCSDKRecordIdCommitTime, record_id_commit_time},
+        std::pair{kCDCSDKConfirmedFlushLSN, confirmed_flush_lsn}}) {
+    auto* const equal = condition->add_operands()->mutable_condition();
+    equal->set_op(QL_OP_EQUAL);
+    auto* const element = equal->add_operands()->mutable_subscripted_col();
+    element->set_column_id(data_column_id);
+    SetStringValue(*element->add_subscript_args()->mutable_value(), key);
+    SetStringValue(*equal->add_operands()->mutable_value(), AsString(value));
+  }
+  // The condition reads the map of the stored row.
+  req->mutable_column_refs()->add_ids(data_column_id);
+
+  session->Apply(op);
+  RETURN_NOT_OK(FlushAndWait(*session));
+  return op->response().applied();
+}
+
 Status CDCStateTable::UpsertEntries(
     const std::vector<CDCStateTableEntry>& entries, const bool replace_full_map,
     const std::vector<std::string>& keys_to_delete) {
@@ -791,13 +895,7 @@ Result<std::optional<CDCStateTableEntry>> CDCStateTable::TryFetchEntry(
 
   cdc_table->AddColumns(columns, req_read);
   session->Apply(read_op);
-  auto callback_state = FlushCallbackState::Create();
-  session->FlushAsync(
-      [callback_state, local_shutdown = shutdown_](client::FlushStatus* flush_status) {
-        callback_state->CallbackDone(std::move(*flush_status), *local_shutdown);
-      });
-  RETURN_NOT_OK(callback_state->WaitForCallbackOrShutdown(*shutdown_));
-  RETURN_NOT_OK(callback_state->GetStatus());
+  RETURN_NOT_OK(FlushAndWait(*session));
   auto row_block = ql::RowsResult(read_op.get()).GetRowBlock();
   if (row_block->row_count() == 0) {
     return std::nullopt;

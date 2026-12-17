@@ -54,6 +54,7 @@
 
 DECLARE_int32(catalog_manager_cdc_bg_task_wait_ms);
 DECLARE_string(instance_uuid_override);
+DECLARE_bool(TEST_cdc_table_poller_retain_sys_catalog_at_slot_restart);
 DECLARE_bool(TEST_enable_sync_points);
 DECLARE_bool(TEST_xcluster_block_first_poll);
 DECLARE_int32(tserver_unresponsive_timeout_ms);
@@ -1725,8 +1726,8 @@ TEST_P(CDCSDKCdcTableDdlModeTest, TableRewrittenAgainAtOnce) {
 }
 
 // The tablets of a dropped table are kept, hidden, until the CDC table has the changes of the
-// table, and are deleted then. Nothing moves the restart time of the slot, which is what hidden
-// tablets otherwise wait for: see CdcsdkManager::GetTimeDoneWithHiddenTable.
+// table, and are deleted then. They don't wait for the slot, which nothing acks in this test, to
+// confirm the drop: see CdcsdkManager::GetTimeDoneWithHiddenTable.
 TEST_P(CDCSDKCdcTableDdlModeTest, DroppedTableIsDeletedOnceRead) {
   SetHiddenTabletDeletionTestFlags();
   ASSERT_OK(SetUpCluster());
@@ -2174,9 +2175,9 @@ TEST_F(CDCSDKCdcTableScopeTest, DroppedColocatedTableIsDeletedOnceRead) {
 }
 
 // The history that the tablets of a polled table keep for before images follows the positions of
-// their pollers in cdc_state, although nothing moves the restart time of the slot. A table that
-// is in the scope of no slot has no row in cdc_state and keeps no history, and the sys catalog
-// keeps it from the restart time.
+// their pollers in cdc_state, not the restart time of the slot, which nothing acks in this test.
+// A table that is in the scope of no slot has no row in cdc_state and keeps no history, and the
+// sys catalog keeps it from the restart time.
 TEST_F(CDCSDKCdcTableScopeTest, HistoryRetentionFollowsPollers) {
   SetHistoryRetentionTestFlags();
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
@@ -2693,7 +2694,10 @@ TEST_F(CDCSDKCdcTableScopeTest, OverlappingSysCatalogPollers) {
 // its active time moves. OverlappingSysCatalogPollers runs two real pollers, but which of them
 // writes last is up to timing; this sends the stale write itself.
 TEST_F(CDCSDKCdcTableScopeTest, SysCatalogCheckpointDoesNotGoBack) {
-  // The poller then writes its checkpoint on each poll, not only on its first.
+  // The checkpoint follows the poller rather than the restart time of the slot, which nothing acks
+  // here, and is written on each poll, not only on the first.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdc_table_poller_retain_sys_catalog_at_slot_restart) =
+      false;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
   ASSERT_OK(SetUpCluster());
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));

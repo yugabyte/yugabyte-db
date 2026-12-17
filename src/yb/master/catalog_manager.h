@@ -3499,7 +3499,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // The stream has a slot entry in cdc_state while its database has replication slots, with the
   // lowest restart time among theirs. That is what the history of the sys catalog tablet is kept
   // from: a reader of the CDC table reads the catalog as of the changes from its restart time on.
-  // initial_restart_time is for before the first slot has its entry.
+  // The restart time only moves forward. initial_restart_time is for before the first slot has its
+  // entry.
   Status UpdateCdcTableInternalSlotEntry(
       const xrepl::StreamId& stream_id, const std::vector<xrepl::StreamId>& slot_ids,
       std::optional<HybridTime> initial_restart_time = std::nullopt);

@@ -484,6 +484,7 @@ ADD_YB_TEST(remote_bootstrap_rocksdb_client-test_ent)
 ADD_YB_TEST(xcluster_consumer_replication_error-test)
 ADD_YB_TEST(xcluster_consumer_auto_flags_info-test)
 ADD_YB_TEST(xcluster_ddl_queue_handler-test)
+ADD_YB_TEST(cdc_table_poller-test)
 
 ADD_YB_TEST(pg_request_sequencer-test)
 ADD_YB_TEST(pg_sequence_cache-test)

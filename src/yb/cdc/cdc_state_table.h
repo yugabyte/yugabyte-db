@@ -172,6 +172,13 @@ class CDCStateTable {
   Status UpdateEntries(
       const std::vector<CDCStateTableEntry>& entries, const bool replace_full_map = false,
       const std::vector<std::string>& keys_to_delete = {}) EXCLUDES(mutex_);
+  // Moves the position of the entry of a replication slot that a walsender streams from the CDC
+  // table forward to an ack of it, field by field: restart_lsn is one past the commit time that
+  // becomes record_id_commit_time, and confirmed_flush_lsn is kept as given. Returns the
+  // restart_lsn of the entry after the ack, or the given one if the slot has no entry.
+  Result<uint64_t> AdvanceSlotPosition(
+      const xrepl::StreamId& stream_id, uint64_t restart_lsn, uint64_t confirmed_flush_lsn)
+      EXCLUDES(mutex_);
   Status UpsertEntries(
       const std::vector<CDCStateTableEntry>& entries, const bool replace_full_map = false,
       const std::vector<std::string>& keys_to_delete = {}) EXCLUDES(mutex_);
@@ -207,6 +214,14 @@ class CDCStateTable {
   Status WaitForCreateTableToFinishWithoutCache();
   Result<std::shared_ptr<client::TableHandle>> GetTable() EXCLUDES(mutex_);
   Result<std::shared_ptr<client::TableHandle>> OpenTable();
+  // Flushes the session and waits for it, or for the shutdown of this object.
+  Status FlushAndWait(client::YBSession& session);
+  // Writes the fields of a replication slot's entry only while the stored record_id_commit_time and
+  // confirmed_flush_lsn are still the given ones, as one conditional write. Returns whether it was
+  // written: false also when the entry does not exist.
+  Result<bool> UpdateSlotEntryIfPositionIs(
+      const CDCStateTableEntry& entry, uint64_t record_id_commit_time,
+      uint64_t confirmed_flush_lsn) EXCLUDES(mutex_);
 
   // The write is applied only if condition_op and all data_entry_conditions hold.
   template <class CDCEntry>
