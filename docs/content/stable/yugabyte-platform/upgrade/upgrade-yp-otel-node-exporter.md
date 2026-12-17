@@ -118,6 +118,10 @@ To update the OTel Collector using the classic UI, do the following:
 
   {{% tab header="API" %}}
 
+{{< warning title="Do not set rolling_upgrade" >}}
+Don't add `rolling_upgrade` to `upgrade_options` in the request. With `"rolling_upgrade": true`, YugabyteDB Anywhere restarts the database even for a metrics change. With `"rolling_upgrade": false`, YugabyteDB Anywhere restarts all nodes at the same time.
+{{< /warning >}}
+
 To update the OTel Collector using the API, do the following:
 
 1. Save the current configuration, and keep a backup:
@@ -159,10 +163,6 @@ To update the OTel Collector using the API, do the following:
     ```
 
     The wait is an additional buffer after each node is ready; before moving to the next node, YugabyteDB Anywhere also checks that the node is safe to take down and that followers have caught up. Shorten the wait only if the universe runtime configuration options `yb.checks.nodes_safe_to_take_down.enabled` and `yb.checks.follower_lag.enabled` are true (the default).
-
-    {{< warning title="Do not set rolling_upgrade" >}}
-Don't add `rolling_upgrade` to `upgrade_options`. With `"rolling_upgrade": true`, YugabyteDB Anywhere restarts the database even for a metrics change. With `"rolling_upgrade": false`, YugabyteDB Anywhere restarts all nodes at the same time.
-    {{< /warning >}}
 
 1. Send the request. The response includes a `task_uuid`.
 
