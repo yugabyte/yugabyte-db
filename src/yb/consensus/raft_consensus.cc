@@ -3730,6 +3730,10 @@ int64_t RaftConsensus::GetCachedCommittedConfigOpIndex() const {
   return state_->GetCachedCommittedConfigOpIndex();
 }
 
+std::pair<PeerRole, int64_t> RaftConsensus::GetRoleAndTerm() const {
+  return state_->GetRoleAndTerm();
+}
+
 RaftConfigPB RaftConsensus::CommittedConfig() const {
   auto lock = state_->LockForRead();
   return state_->GetCommittedConfigUnlocked();
