@@ -853,10 +853,7 @@ public class GCPUtil implements CloudUtil {
     validateDelete(storage, bucketName, completeFileName);
   }
 
-  /**
-   * Validates create permission on a GCP backup location, apart from read or list permissions if
-   * specified.
-   */
+  /** Validates a GCP backup location, as {@link #validateOnBucket} does. */
   private void validateOnLocation(
       Storage storage,
       String region,
