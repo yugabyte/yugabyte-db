@@ -97,7 +97,9 @@ using namespace std::placeholders;
 
 METRIC_DECLARE_gauge_int64(log_wal_sync_overdue_ms);
 
-DEFINE_RUNTIME_AUTO_bool(enable_quiescent_tablets, kLocalPersisted, false, true,
+// Not an AutoFlag: promoted in 2026.2, it would let the release that turns the feature on write
+// markers before upgrade finalization, while rollback to 2026.2 is still allowed.
+DEFINE_RUNTIME_PREVIEW_bool(enable_quiescent_tablets, false,
     "Replace WAL segments of an idle tablet with a quiescent marker, so its bootstrap reads no "
     "WAL. Binaries without this feature cannot bootstrap such a tablet.");
 
