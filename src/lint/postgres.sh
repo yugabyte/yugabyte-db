@@ -331,6 +331,18 @@ else
         block_lineno = run_has_yb_blank = 0
       }' - "$1" <<<"$diff_result"
 
+    # The YB-added blank line goes after the block, not before it, so a block
+    # never has two blank lines right above it.  This needs no diff, so it
+    # gives the same result with every diff implementation.
+    awk '
+      FNR >= 3 && $0 == "/* YB includes */" && prev1 == "" && prev2 == "" {
+        print "error:blank_lines_before_yb_includes_block:" \
+              "YB includes block should have at most one blank line right" \
+              " before it; put the YB-added blank line after the block:" \
+              FNR ":" $0
+      }
+      { prev2 = prev1; prev1 = $0 }' "$1"
+
     # For kwlist.h, new keywords by YB should have "_YB_" prefix.
     #
     # TODO(jason): this does not belong in the "includes" section.  Should
