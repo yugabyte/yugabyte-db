@@ -2875,10 +2875,13 @@ TEST_F(PgLocalCatalogReadTest, SessionStaysOnMasterAfterCopyCouldNotServe) {
   // tablet that the read uses.
   MatchingLogSink paused("Pausing at in read");
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_read) = true;
-  auto unpause = ScopeExit([] {
+  // Each guard is created after its paused read, so that a failed assertion unpauses the read
+  // before the test waits for its thread.
+  const auto unpause = [] {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_read) = false;
-  });
+  };
   auto read = std::async(std::launch::async, [&try_read, version] { return try_read({version}); });
+  auto unpause_read = ScopeExit(unpause);
   ASSERT_OK(WaitFor(
       [&paused] { return paused.size() >= 1; }, 30s * kTimeMultiplier, "Read paused"));
   ASSERT_OK(PushToCopy(
@@ -2909,6 +2912,7 @@ TEST_F(PgLocalCatalogReadTest, SessionStaysOnMasterAfterCopyCouldNotServe) {
   auto fetch = std::async(std::launch::async, [&fresh_conn] {
     return fresh_conn.Fetch("SELECT * FROM local_catalog_stay_new");
   });
+  auto unpause_fetch = ScopeExit(unpause);
   ASSERT_OK(WaitFor(
       [&paused_again] { return paused_again.size() >= 1; },
       30s * kTimeMultiplier, "Read of the new table paused"));
@@ -2952,6 +2956,7 @@ TEST_F(PgLocalCatalogReadTest, SessionStaysOnMasterAfterCopyCouldNotServe) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_read) = true;
   auto lease_read =
       std::async(std::launch::async, [&try_read, version] { return try_read({version}); });
+  auto unpause_lease_read = ScopeExit(unpause);
   ASSERT_OK(WaitFor(
       [&paused_for_lease] { return paused_for_lease.size() >= 1; },
       30s * kTimeMultiplier, "Read paused before the lease ends"));
