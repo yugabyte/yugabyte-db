@@ -736,8 +736,13 @@ public class VMImageUpgrade extends UpgradeTaskBase {
       Universe universe,
       Collection<NodeDetails> nodes,
       Function<NodeDetails, Provider> providerGetter) {
+    // A failure leaves the node as cloud-init set it up; it should not fail an upgrade that has
+    // already succeeded on the node, but should show in the task details.
     SubTaskGroup subTaskGroup =
-        createSubTaskGroup(RemoveLaunchSshKey.class.getSimpleName(), SubTaskGroupType.Provisioning);
+        createSubTaskGroup(
+            RemoveLaunchSshKey.class.getSimpleName(),
+            SubTaskGroupType.Provisioning,
+            true /* ignoreErrors */);
     for (NodeDetails node : nodes) {
       Provider provider = providerGetter.apply(node);
       CloudType cloudType = provider.getCloudCode();
@@ -752,10 +757,6 @@ public class VMImageUpgrade extends UpgradeTaskBase {
       params.setUniverseUUID(universe.getUniverseUUID());
       params.nodeName = node.nodeName;
       params.azUuid = node.azUuid;
-      params.sshUser =
-          StringUtils.isNotBlank(node.sshUserOverride)
-              ? node.sshUserOverride
-              : provider.getDetails().sshUser;
       RemoveLaunchSshKey task = createTask(RemoveLaunchSshKey.class);
       task.initialize(params);
       subTaskGroup.addSubTask(task);

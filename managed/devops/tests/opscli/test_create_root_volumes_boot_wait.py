@@ -88,7 +88,6 @@ class TestWaitForMasterInstanceBoot(TestCase):
 
     def test_connects_over_ssh_with_the_access_key(self, wait_for_server, remote_exec, _):
         wait_for_server.return_value = True
-        self.cloud.wait_for_startup_script.return_value = True
         remote_exec.return_value = (0, "", "")
 
         self.method.wait_for_master_instance_boot(self.args, self.host_info)
@@ -100,7 +99,22 @@ class TestWaitForMasterInstanceBoot(TestCase):
         self.assertEqual("ec2-user", connect_options["ssh_user"])
         self.assertEqual("/keys/k2.pem", connect_options["private_key_file"])
         self.assertEqual(54422, connect_options["ssh_port"])
-        remote_exec.assert_called_once_with(connect_options, "sync")
+        commands = [c[0][1] for c in remote_exec.call_args_list]
+        self.assertEqual(2, len(commands))
+        self.assertIn("boot-finished", commands[0])
+        self.assertEqual("sync", commands[1])
+        for c in remote_exec.call_args_list:
+            self.assertIs(connect_options, c[0][0])
+
+    def test_boot_wait_is_bounded(self, wait_for_server, remote_exec, _):
+        wait_for_server.return_value = True
+        remote_exec.return_value = (0, "", "")
+
+        self.method.wait_for_master_instance_boot(self.args, self.host_info)
+
+        boot_wait = remote_exec.call_args_list[0][0][1]
+        self.assertTrue(boot_wait.startswith(
+            "timeout {} ".format(AwsCreateRootVolumesMethod.FIRST_BOOT_TIMEOUT_SECS)))
 
     def test_key_rejected_fails_before_waiting_for_boot(self, wait_for_server, remote_exec, _):
         wait_for_server.return_value = False
@@ -108,32 +122,22 @@ class TestWaitForMasterInstanceBoot(TestCase):
         with self.assertRaisesRegex(YBOpsRecoverableError, "access key"):
             self.method.wait_for_master_instance_boot(self.args, self.host_info)
 
-        self.cloud.wait_for_startup_script.assert_not_called()
         remote_exec.assert_not_called()
 
     def test_boot_never_finishing_fails(self, wait_for_server, remote_exec, _):
         wait_for_server.return_value = True
-        self.cloud.wait_for_startup_script.return_value = False
+        # timeout exits with 124 when the boot does not finish in time.
+        remote_exec.return_value = (124, "", "")
 
         with self.assertRaisesRegex(YBOpsRecoverableError, "First boot did not finish"):
             self.method.wait_for_master_instance_boot(self.args, self.host_info)
 
-        self.assertEqual(6, self.cloud.wait_for_startup_script.call_count)
-        remote_exec.assert_not_called()
-
-    def test_boot_wait_is_retried(self, wait_for_server, remote_exec, _):
-        wait_for_server.return_value = True
-        self.cloud.wait_for_startup_script.side_effect = [False, True]
-        remote_exec.return_value = (0, "", "")
-
-        self.method.wait_for_master_instance_boot(self.args, self.host_info)
-
-        self.assertEqual(2, self.cloud.wait_for_startup_script.call_count)
+        # No sync on a boot that did not finish.
+        self.assertEqual(1, remote_exec.call_count)
 
     def test_sync_failure_fails(self, wait_for_server, remote_exec, _):
         wait_for_server.return_value = True
-        self.cloud.wait_for_startup_script.return_value = True
-        remote_exec.return_value = (1, "", "error")
+        remote_exec.side_effect = [(0, "", ""), (1, "", "error")]
 
         with self.assertRaisesRegex(YBOpsRecoverableError, "sync"):
             self.method.wait_for_master_instance_boot(self.args, self.host_info)

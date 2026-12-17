@@ -4,6 +4,7 @@ package com.yugabyte.yw.commissioner.tasks.subtasks;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -16,14 +17,18 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.yugabyte.yw.cloud.aws.AWSCloudImpl;
+import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.CommissionerBaseTest;
 import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.ShellResponse;
+import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.AccessKey;
+import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.NodeAgent;
 import com.yugabyte.yw.models.Provider;
+import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.nodeagent.RotateSshKeyInput;
@@ -57,7 +62,13 @@ public class RemoveLaunchSshKeyTest extends CommissionerBaseTest {
   }
 
   private NodeDetails createUniverse(Provider provider) throws IOException {
+    return createUniverse(provider, "ec2-user");
+  }
+
+  // Every node is put in an AZ of provider, which the task reads the node's provider from.
+  private NodeDetails createUniverse(Provider provider, String sshUserOverride) throws IOException {
     createKey(provider, "current-key", CURRENT_KEY);
+    AvailabilityZone az = createAz(provider);
     Universe universe = ModelFactory.createUniverse(defaultCustomer.getId());
     universe = Universe.saveDetails(universe.getUniverseUUID(), ApiUtils.mockUniverseUpdater());
     universe =
@@ -67,16 +78,26 @@ public class RemoveLaunchSshKeyTest extends CommissionerBaseTest {
               UserIntent intent = u.getUniverseDetails().getPrimaryCluster().userIntent;
               intent.provider = provider.getUuid().toString();
               intent.accessKeyCode = "current-key";
+              for (NodeDetails n : u.getUniverseDetails().nodeDetailsSet) {
+                n.azUuid = az.getUuid();
+                n.cloudInfo.region = az.getRegion().getCode();
+                n.sshUserOverride = sshUserOverride;
+              }
             });
     universeUUID = universe.getUniverseUUID();
     return universe.getNodes().iterator().next();
+  }
+
+  private AvailabilityZone createAz(Provider provider) {
+    Region region = Region.create(provider, provider.getCode() + "-region", "Region", "image");
+    return AvailabilityZone.createOrThrow(
+        region, provider.getCode() + "-az", "AZ", provider.getCode() + "-subnet");
   }
 
   private void run(NodeDetails node) {
     RemoveLaunchSshKey.Params params = new RemoveLaunchSshKey.Params();
     params.setUniverseUUID(universeUUID);
     params.nodeName = node.nodeName;
-    params.sshUser = "ec2-user";
     RemoveLaunchSshKey task = new RemoveLaunchSshKey(mockBaseTaskDependencies, mockAwsCloudImpl);
     task.initialize(params);
     task.run();
@@ -143,13 +164,56 @@ public class RemoveLaunchSshKeyTest extends CommissionerBaseTest {
   }
 
   @Test
-  public void testLookupFailureDoesNotFailTheTask() throws IOException {
+  public void testLookupFailureFailsTheTask() throws IOException {
     NodeDetails node = createUniverse(defaultProvider);
     mockImds(22, "");
     when(mockAwsCloudImpl.getLaunchKeyPairName(any(), any()))
         .thenThrow(new RuntimeException("UnauthorizedOperation"));
+    // VMImageUpgrade runs this in an ignore-errors group, so the failure shows without failing
+    // the upgrade.
+    assertThrows(RuntimeException.class, () -> run(node));
+    verifyNothingRemoved();
+  }
+
+  @Test
+  public void testAzureImdsFailureFailsTheTask() throws IOException {
+    NodeDetails node = createUniverse(azuProvider);
+    mockImds(7, "connection refused");
+    assertThrows(RuntimeException.class, () -> run(node));
+    verifyNothingRemoved();
+  }
+
+  @Test
+  public void testKeyOfTheNodesOwnProviderIsKept() throws IOException {
+    // The node is in the cluster's second provider, which has its own access key.
+    NodeDetails node = createUniverse(azuProvider);
+    createKey(defaultProvider, "primary-key", "ssh-rsa PRIMARY primary\n");
+    Universe.saveDetails(
+        universeUUID,
+        u -> {
+          UserIntent intent = u.getUniverseDetails().getPrimaryCluster().userIntent;
+          intent.provider = defaultProvider.getUuid().toString();
+          intent.accessKeyCode = "primary-key";
+          TestUtils.specificationProviderInitializer(intent, defaultProvider.getUuid())
+              .setProviderType(CloudType.aws)
+              .setAccessCode("primary-key");
+          TestUtils.specificationProviderInitializer(intent, azuProvider.getUuid())
+              .setProviderType(CloudType.azu)
+              .setAccessCode("current-key");
+        });
+    mockImds(0, "[{\"keyData\":\"ssh-rsa CURRENT launch\"}]");
     run(node);
     verifyNothingRemoved();
+  }
+
+  @Test
+  public void testImageDefaultUserWithoutOverride() throws IOException {
+    NodeDetails node = createUniverse(defaultProvider, null);
+    mockImds(0, OLD_KEY);
+    run(node);
+    ArgumentCaptor<RotateSshKeyInput> input = ArgumentCaptor.forClass(RotateSshKeyInput.class);
+    verify(mockNodeAgentClient, times(2)).runRotateSshKey(any(), input.capture(), anyString());
+    assertEquals("ec2-user", input.getAllValues().get(0).getSshUser());
   }
 
   @Test

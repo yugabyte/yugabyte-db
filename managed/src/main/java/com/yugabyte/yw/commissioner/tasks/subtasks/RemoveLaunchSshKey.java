@@ -25,7 +25,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
-import java.util.UUID;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -65,10 +64,7 @@ public class RemoveLaunchSshKey extends NodeTaskBase {
     this.awsCloudImpl = awsCloudImpl;
   }
 
-  public static class Params extends NodeTaskParams {
-    // The sudo user of the node's image.
-    public String sshUser;
-  }
+  public static class Params extends NodeTaskParams {}
 
   @Override
   protected Params taskParams() {
@@ -80,27 +76,23 @@ public class RemoveLaunchSshKey extends NodeTaskBase {
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
     NodeDetails node = universe.getNodeOrBadRequest(taskParams().nodeName);
     Cluster cluster = universe.getCluster(node.placementUuid);
-    Provider provider = Provider.getOrBadRequest(UUID.fromString(cluster.userIntent.provider));
+    // A cluster can span providers, each with its own access key.
+    Provider provider = Provider.getOrBadRequest(cluster.getProviderUUIDForNode(node));
     Optional<NodeAgent> nodeAgent = nodeAgentClient.maybeGetAndUpgrade(node.cloudInfo.private_ip);
     if (nodeAgent.isEmpty()) {
       log.warn("No node agent on {}; not checking for a stale launch key", node.nodeName);
       return;
     }
+    String currentKey =
+        AccessKey.getOrBadRequest(
+                provider.getUuid(),
+                cluster.userIntent.getAccessKeyCodeForProvider(provider.getUuid()))
+            .getPublicKeyContent();
     List<String> staleKeys = new ArrayList<>();
-    try {
-      String currentKey =
-          AccessKey.getOrBadRequest(provider.getUuid(), cluster.userIntent.accessKeyCode)
-              .getPublicKeyContent();
-      for (String launchKey : getLaunchKeys(provider, node, nodeAgent.get())) {
-        if (!isSameKey(launchKey, currentKey)) {
-          staleKeys.add(launchKey);
-        }
+    for (String launchKey : getLaunchKeys(provider, node, nodeAgent.get())) {
+      if (!isSameKey(launchKey, currentKey)) {
+        staleKeys.add(launchKey);
       }
-    } catch (RuntimeException e) {
-      // Not knowing the launch key leaves the node as it was before this task; the upgrade
-      // itself has already succeeded on the node.
-      log.warn("Could not find the launch key of {}: {}", node.nodeName, e.getMessage());
-      return;
     }
     if (staleKeys.isEmpty()) {
       log.info("Launch key of {} is the current access key", node.nodeName);
@@ -108,7 +100,11 @@ public class RemoveLaunchSshKey extends NodeTaskBase {
     }
     String remoteTmp = confGetter.getConfForScope(provider, ProviderConfKeys.remoteTmpDirectory);
     Set<String> users = new LinkedHashSet<>();
-    users.add(StringUtils.defaultIfBlank(taskParams().sshUser, Util.DEFAULT_SUDO_SSH_USER));
+    // The target image's user, persisted on the node before provisioning, else the image default.
+    users.add(
+        StringUtils.isNotBlank(node.sshUserOverride)
+            ? node.sshUserOverride
+            : imageBundleUtil.findEffectiveSshUser(provider, universe, cluster.userIntent, node));
     // YNP copies the sudo user's authorized_keys to the yugabyte user.
     users.add(Util.DEFAULT_YB_SSH_USER);
     for (String staleKey : staleKeys) {
@@ -156,8 +152,11 @@ public class RemoveLaunchSshKey extends NodeTaskBase {
     if (cloudType == CloudType.azu) {
       ShellResponse response = runImdsScript(nodeAgent, AZURE_IMDS_SCRIPT);
       if (response.code != 0) {
-        log.warn("Could not read the launch key of {} from IMDS", node.nodeName);
-        return List.of();
+        throw new RuntimeException(
+            "Could not read the launch key of "
+                + node.nodeName
+                + " from IMDS: "
+                + response.message);
       }
       return parseAzurePublicKeys(response.message);
     }

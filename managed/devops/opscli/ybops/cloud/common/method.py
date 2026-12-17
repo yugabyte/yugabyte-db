@@ -742,6 +742,8 @@ class CreateRootVolumesMethod(AbstractInstancesMethod):
     """Superclass for create root volumes.
     """
 
+    FIRST_BOOT_TIMEOUT_SECS = 600
+
     def __init__(self, base_command):
         super(CreateRootVolumesMethod, self).__init__(base_command, "create_root_volumes")
         self.create_method = CreateInstancesMethod(self.base_command)
@@ -834,13 +836,15 @@ class CreateRootVolumesMethod(AbstractInstancesMethod):
                     connect_options["ssh_port"]))
 
         logging.info("Waiting for the first boot to finish on {}".format(args.search_pattern))
-        retries = 0
-        while not self.cloud.wait_for_startup_script(args, connect_options):
-            retries += 1
-            if retries > 5:
-                raise YBOpsRecoverableError(
-                    "First boot did not finish on {}".format(args.search_pattern))
-            time.sleep(2 ** retries)
+        # The clouds' own startup-script wait loops with no timeout, so a boot that never
+        # finishes would hold the task and the universe lock forever.
+        rc, stdout, stderr = remote_exec_command(
+            connect_options,
+            "timeout {} sh -c 'until test -e /var/lib/cloud/instance/boot-finished ; "
+            "do sleep 1 ; done'".format(self.FIRST_BOOT_TIMEOUT_SECS))
+        if rc != 0:
+            raise YBOpsRecoverableError("First boot did not finish on {} within {}s: {} {}".format(
+                args.search_pattern, self.FIRST_BOOT_TIMEOUT_SECS, stdout, stderr))
 
         # Deleting the instance can be a hard power off, which loses unflushed writes.
         rc, stdout, stderr = remote_exec_command(connect_options, "sync")
