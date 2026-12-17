@@ -348,9 +348,9 @@ Result<TableInfoPtr> TableInfo::LoadFromPB(
     const std::string& tablet_log_prefix, const TableId& primary_table_id, const TableInfoPB& pb) {
   Primary primary(primary_table_id == pb.table_id());
   auto log_prefix = MakeTableInfoLogPrefix(tablet_log_prefix, primary, pb.table_id());
-  // is_index is not persisted. Derive it as the creating constructor does, or a tablet loaded from
-  // disk (restart, split child, remote bootstrap) would skip the unique check on backfill inserts
-  // and use a key prefix that hides NULL index keys.
+  // is_index is not persisted. Derive it as the creating constructor does. Otherwise a tablet
+  // loaded from disk (restart, split child, remote bootstrap) would skip the unique check on
+  // backfill inserts and use a key prefix that hides NULL index keys.
   auto result = std::make_shared<TableInfo>(log_prefix, pb.table_type(),
       docdb::Index(pb.has_index_info()), SkipTableTombstoneCheck::kFalse, PrivateTag());
   RETURN_NOT_OK(result->DoLoadFromPB(primary, pb));
