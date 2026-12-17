@@ -456,3 +456,21 @@ func TestTranscriptWriteFails(t *testing.T) {
 		t.Error("a lost transcript record must fail the step")
 	}
 }
+
+func TestCallLogPath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if p, err := callLogPath("~/x/calls.log", "/out"); err != nil ||
+		p != filepath.Join(home, "x/calls.log") {
+		t.Errorf("user path: %q %v", p, err)
+	}
+	out := t.TempDir()
+	old := filepath.Join(out, "calls.log.2")
+	_ = os.WriteFile(old, []byte("old"), 0o600)
+	if p, err := callLogPath("", out); err != nil || p != filepath.Join(out, "calls.log") {
+		t.Errorf("default path: %q %v", p, err)
+	}
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Errorf("old log kept: %v", err)
+	}
+}

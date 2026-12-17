@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/yugabyte/yugabyte-db/managed/yba-mcp/internal/targets"
 )
 
 func main() {
@@ -79,12 +81,8 @@ func run(argv []string) int {
 	} else if err := os.MkdirAll(*outDir, 0o700); err != nil {
 		return fail("%v", err)
 	}
-	if *callLog == "" {
-		*callLog = filepath.Join(*outDir, "calls.log")
-		// The server appends; a log from an earlier run in this folder would fail this scan.
-		for _, f := range rotated(*callLog) {
-			_ = os.Remove(f)
-		}
+	if *callLog, err = callLogPath(*callLog, *outDir); err != nil {
+		return fail("%v", err)
 	}
 	transcript := filepath.Join(*outDir, "transcript.jsonl")
 	stderrPath := filepath.Join(*outDir, "server.stderr")
@@ -108,6 +106,10 @@ func run(argv []string) int {
 	}
 	files := []string{transcript, stderrPath}
 	files = append(files, rotated(*callLog)...)
+	// A missing log is skipped by the scan, so a run that wrote none must not pass.
+	if _, err := os.Stat(*callLog); err != nil && runErr == nil {
+		return fail("the server wrote no call log at %s: %v", *callLog, err)
+	}
 	leaks, err := ScanFiles(files, secrets)
 	if err != nil {
 		return fail("secret scan: %v", err)
@@ -171,6 +173,20 @@ func runFlow(steps []Step, vals map[string]string, args []string, bin,
 	r := &Runner{Session: cs, Confirm: conf, Values: vals, Log: os.Stdout, Transcript: tf,
 		CallTimeout: callTimeout}
 	return r.Run(ctx, steps)
+}
+
+// callLogPath returns the call log path, with "~/" expanded as the server does. The default,
+// <out>/calls.log, is cleared first: the server appends, and an earlier run's log in this
+// folder would fail the scan.
+func callLogPath(p, outDir string) (string, error) {
+	if p != "" {
+		return targets.ExpandHome(p)
+	}
+	p = filepath.Join(outDir, "calls.log")
+	for _, f := range rotated(p) {
+		_ = os.Remove(f)
+	}
+	return p, nil
 }
 
 // rotated returns the call log and its rotated files.
