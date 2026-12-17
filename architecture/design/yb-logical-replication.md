@@ -462,9 +462,15 @@ Without batching, apply makes one waited RPC per row write, index entry, lookup 
 and commits once per remote transaction. With it, a transaction's writes are buffered in pggate;
 consecutive received transactions are grouped into one local REPEATABLE READ transaction, whose
 commit writes the origin's progress once, at the batch's last `end_lsn`; and the rows that queued UPDATEs and DELETEs
-need are read in one round trip per run. Tablesync workers buffer but never group. After a
-failure, the first transaction runs unbuffered so a real conflict reports from its change, and
-batches then grow 1, 2, 4, … up to the limit.
+need are read in one round trip per run, bounded in rows and bytes. A row a lookup missed is
+locked before commit, so a row a local session committed after the batch's read point fails the
+batch instead of being skipped.
+
+A buffered failure is logged and the worker exits. Every worker applies its first transaction
+unbuffered, so a real conflict reports from its change, and its batches then grow 1, 2, 4, … up to
+the limit; a failing transaction is reached unbuffered after about log2(position) + 2 restarts.
+Nothing is buffered while a table of the subscription isn't READY, because a worker exit stops the
+tablesync workers and restarts their copies, nor while a skip LSN is set.
 Detail: [apply-batching](yb-logical-replication-apply-batching.md); what grouping changes versus
 upstream: [apply-batching-semantics](yb-logical-replication-apply-batching-semantics.md).
 
@@ -804,9 +810,8 @@ Subscriber GUCs, all `PGC_SIGHUP` unless noted:
 | `yb_subscription_apply_batch_max_bytes` | 4MB | Batch limit |
 | `yb_subscription_apply_batch_max_delay_ms` | 100 | Batch limit |
 | `yb_subscription_apply_batch_max_commit_spread_ms` | 120000 | Bounds how far a row's commit time may skew from its own transaction's |
-| `yb_subscription_apply_batch_recheck_missing` | on | Recheck rows a batched lookup didn't find |
-| `yb_subscription_apply_batch_deferred_checks` | batch | `transaction` runs deferred checks at each remote commit |
-| `yb_subscription_apply_prefetch_max_rows` | 65536 | Batched lookups; 0 turns them off |
+| `yb_subscription_apply_batch_defer_checks` | off | On: deferred trigger checks run once, at the batch's commit. Off: a transaction that leaves deferred checks ends its batch |
+| `yb_subscription_apply_prefetch_max_rows` | 8192 (also the maximum) | Batched lookups; 0 turns them off |
 | `yb_subscription_pull_mode` | off | Read at worker start |
 | `yb_subscription_pull_interval_ms` | 1000 | Idle poll interval |
 | `yb_subscription_pull_max_changes` | 10000 | Changes per poll; 0 = no limit |
@@ -839,7 +844,7 @@ asynchronous apply.
 | G4 table sync | `TestPgSubscriptionLifecycle.testTableSyncWithCopyData`, `testTableSyncRetriesAfterCopyFailure` and the retries into referenced, partitioned and colocated tables, `testTableSyncRefusesNonEmptyTable`, `testTableSyncRefusesSharedTable`, `testCopyDoesNotHoldOriginCatalog` (another table reaches READY, and a CREATE SUBSCRIPTION returns, during a copy), `…HybridTime` (READY on an idle publisher; a sync that fails after its copy resumes from S + 1 and applies every row once), `…LifecycleMultiNode.testCrossNodeDropDropsTablesyncSlot`, `…NoUniverseUuid` | A restart in SYNCWAIT or CATCHUP; a commit at exactly S, which a test can't arrange (argued in 4.1) |
 | G5 batching, pull mode, DDL | `TestPgSubscriptionApplyBatching`, `…ApplyBatchLookups`, `…ApplyBatchDeferChecks`, `…ApplyBatchTablesync`, `…ApplyBatchStress`, `…ApplyBatchStressNoPipelining`, `…FailoverExactlyOnceBatched` | Pull mode and DDL replication need Java tests |
 
-The drain benchmark behind the batching numbers is in `src/postgres/src/test/yb_subscription/bench`.
+The drain benchmark behind the batching numbers goes up as its own change after layer 5.
 
 Known failing tests:
 - `testCrossNodeRefreshRemovingTables` trips a relcache in-progress assertion in assert builds
@@ -927,13 +932,13 @@ done:
 | No row lost or duplicated when the worker moves to another node (206 with extra nodes) | `TestPgSubscriptionFailoverExactlyOnce` |
 | Transactions resent after a restart are applied once (232, 235) | `TestPgSubscriptionApplyProgress` |
 
-Batching (231–239), pull mode (240, 259) and DDL replication (250–256) still rely on TAP and need
-Java tests. The TAP suite itself goes in as layer 5, with JUnit wrappers that run each `.pl`
-file as one test case against two MiniClusters, once per publisher replica identity
-(`TestPgSubscriptionTapChange`, `…Default`, `…Full`), so its results reach CI as compatibility
-evidence rather than as any layer's regress tests. Files whose YB failures are known
-(`KNOWN_FAILURES`: 003, 013, 027, 030, 031, 037, 100) are skipped whole; assertions that fail for a
-known cause inside a running file are TODO blocks that name it.
+Batching has Java tests (G5), and its TAP files (`yb.orig.231`–`240`) go in with layer 6. Pull mode
+and DDL replication still rely on TAP and need Java tests. The TAP suite itself goes in as layer 5,
+with JUnit wrappers that run each `.pl` file as one test case against two MiniClusters, once per
+publisher replica identity (`TestPgSubscriptionTapChange`, `…Default`, `…Full`), so its results
+reach CI as compatibility evidence rather than as any layer's regress tests. Files whose YB failures
+are known (`KNOWN_FAILURES`: 003, 013, 027, 030, 031, 037, 100) are skipped whole; assertions that
+fail for a known cause inside a running file are TODO blocks that name it.
 
 **Future work on the harness.**
 - `ExternalNode` hand-copies `psql`, `safe_psql`, `background_psql`, `poll_query_until` and the
@@ -949,28 +954,31 @@ known cause inside a running file are TODO blocks that name it.
 flowchart LR
   L1[1 lifecycle] --> L2[2 apply path]
   L2 --> L3[3 HYBRID_TIME positions,<br/>exactly-once]
-  L2 --> L4[4 tablesync]
-  L3 <-. may depend .-> L4
   P1[P1 publisher:<br/>restart time in keepalives] --> L3
-  L3 --> L6[6 batching]
-  L4 --> L6
+  L3 --> L4[4 tablesync] --> L5[5 TAP suite] --> L6[6 batching]
+  L5 -.-> B[drain benchmark]
   L6 --> L7[7 pull mode] --> L8[8 DDL replication]
   P2[P2 publisher:<br/>skip rewrite rows] -.-> L8
 ```
 
-| # | Change | Design sections | Status |
-|---|---|---|---|
-| 1 | Apply worker lifecycle | [Ownership and lifecycle](#ownership-and-lifecycle) | PR #40415, in review |
-| 2 | Apply path into YB relations | [Applying a change](#applying-a-change-to-docdb) | PR #40416, in review |
-| 3 | `HYBRID_TIME` positions, durable origin progress | [Positions](#positions), [Durable progress](#durable-progress-and-restart), [Feedback](#feedback-and-an-idle-publisher) | PR #41064, on PR2 |
-| 4 | Tablesync: slot names, failed copy, origin advance before the copy | [Table synchronization](#table-synchronization) | Tested locally, on layer 3 |
-| 5 | TAP suite and JUnit wrappers | [The TAP suite](#the-tap-suite) | Tested locally, on layer 4 |
-| 6 | Apply batching | [Apply batching](#apply-batching) | Rebased on layer 5, testing |
-| 7 | Pull mode | [Pull mode](#pull-mode) | Code ready, to rebase |
-| 8 | DDL replication | [DDL replication](#ddl-replication) | Code ready, to rebase |
-| P1 | Slot restart time as the keepalive position | [Feedback](#feedback-and-an-idle-publisher) | PR #41020 against master, draft |
-| P2 | Skip the rows a table rewrite copies (#31636) | limitation 6 | Publisher, later |
-| P3 | Filter by origin | limitation 7 | Publisher, TODO |
+Each layer is stacked on the one before it and brings its own Java tests; layer 5's TAP suite also
+runs on every layer above it.
+
+| # | Change | Design sections | PR | Status |
+|---|---|---|---|---|
+| 1 | Apply worker lifecycle; CREATE SUBSCRIPTION refuses without transactional DDL, object locking and invalidation messages | [Ownership and lifecycle](#ownership-and-lifecycle) | #40415 | In review; review fixes done locally |
+| 2 | Apply path into YB relations; apply tests under DEFAULT, FULL and CHANGE | [Applying a change](#applying-a-change-to-docdb) | #40416, on #40415 | In review; review fixes done locally |
+| 3 | `HYBRID_TIME` positions, durable origin progress, `yboutput` slots, drain feedback | [Positions](#positions), [Durable progress](#durable-progress-and-restart), [Feedback](#feedback-and-an-idle-publisher) | #41064, on #40416; carries P1 | In review; `yboutput` slots and drain feedback added locally |
+| 4 | Tablesync: slot names, failed copy, origin advance before the copy | [Table synchronization](#table-synchronization) | Not raised (old draft #40899) | Ready locally |
+| 5 | TAP suite and JUnit wrappers | [The TAP suite](#the-tap-suite) | Not raised (old draft #40898) | Ready locally |
+| 6 | Apply batching | [Apply batching](#apply-batching) | Not raised (old draft #40901) | Java and TAP pass locally; review fixes 8 and 17 in progress |
+| 7 | Pull mode | [Pull mode](#pull-mode) | Draft #40902 | Code ready, to rebase |
+| 8 | DDL replication | [DDL replication](#ddl-replication) | Draft #40903 | Code ready, to rebase |
+| — | Drain benchmark | — | — | After layer 5 |
+| — | Fast tablesync copy (design only) | [fast-tablesync-copy](yb-logical-replication-fast-tablesync-copy.md) | Draft #40900 | Design |
+| P1 | Slot restart time as the keepalive position | [Feedback](#feedback-and-an-idle-publisher) | #41020 against master, draft | Also the first commit of #41064 |
+| P2 | Skip the rows a table rewrite copies (#31636) | limitation 6 | — | Publisher, later |
+| P3 | Filter by origin | limitation 7 | — | Publisher, TODO |
 
 Each layer will get its own explanation doc, describing its code and how it reaches the design
 above.
