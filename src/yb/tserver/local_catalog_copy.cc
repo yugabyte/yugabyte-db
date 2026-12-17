@@ -23,9 +23,11 @@
 
 #include "yb/master/master_admin.pb.h"
 #include "yb/master/master_admin.proxy.h"
+#include "yb/master/master_ysql_lease.proxy.h"
 #include "yb/master/sys_catalog_constants.h"
 
 #include "yb/rpc/lightweight_message.h"
+#include "yb/rpc/messenger.h"
 #include "yb/rpc/rpc_controller.h"
 #include "yb/rpc/sidecars.h"
 
@@ -73,6 +75,15 @@ DEFINE_test_flag(bool, local_catalog_pause_apply, false,
 
 DEFINE_test_flag(bool, local_catalog_pause_read, false,
     "Pause a read on the tserver's local catalog copy after it has taken the copy's tablet.");
+
+DEFINE_test_flag(int32, local_catalog_waiters_timer_early_ms, 0,
+    "Have the timer of the waiters for the local catalog copy's safe time run this many "
+    "milliseconds before the time it is set for, as when the coarse clock is behind the "
+    "scheduler's clock.");
+
+DEFINE_test_flag(int32, local_catalog_push_request_interval_ms, 0,
+    "If positive, how often the local catalog copy repeats its push request to the master while "
+    "a caller waits, in place of the default.");
 
 DEFINE_test_flag(bool, local_catalog_skip_copy, false,
     "Do not create the tserver's copy of the system catalog even when enable_local_tserver_catalog "
@@ -122,6 +133,18 @@ namespace {
 
 constexpr auto kInitialBackoff = 500ms;
 constexpr auto kInitDbPollInterval = 1s;
+// A push request is sent again this often while a wait is open, so that it reaches a new master
+// leader.
+constexpr auto kDefaultPushRequestInterval = 1s;
+// The answer to a push request carries nothing; a request without an answer for this long is
+// given up, so that the next one can go to a new master leader.
+constexpr auto kPushRequestTimeout = 5s;
+
+CoarseDuration PushRequestInterval() {
+  const auto test_interval_ms = FLAGS_TEST_local_catalog_push_request_interval_ms;
+  return test_interval_ms > 0 ? CoarseDuration(test_interval_ms * 1ms)
+                              : CoarseDuration(kDefaultPushRequestInterval);
+}
 
 MonoDelta MasterRpcTimeout() {
   return MonoDelta::FromMilliseconds(FLAGS_local_catalog_master_rpc_timeout_ms);
@@ -168,6 +191,7 @@ Status LocalCatalogCopy::Start() {
 
 void LocalCatalogCopy::StartShutdown() {
   tablet::TabletPeerPtr peer;
+  SafeTimeWaiters waiters;
   {
     std::lock_guard lock(mutex_);
     if (state_ != LocalCatalogCopyState::kStopped) {
@@ -177,8 +201,12 @@ void LocalCatalogCopy::StartShutdown() {
     stop_.store(true, std::memory_order_release);
     peer = std::move(peer_);
     peer_ = nullptr;
+    waiters.swap(safe_time_waiters_);
   }
   stop_cv_.notify_all();
+  for (const auto& [_, waiter] : waiters) {
+    waiter.callback(STATUS(ShutdownInProgress, "The local catalog copy is shutting down"));
+  }
   if (finder_) {
     finder_->Shutdown();
   }
@@ -307,6 +335,7 @@ Status LocalCatalogCopy::HandlePush(
     metrics_->apply_batches->Increment();
   }
   applied_op_id_ = to_op_id;
+  std::vector<StdStatusCallback> satisfied_waiters;
   if (req.has_safe_time()) {
     const auto batch_safe_time = HybridTime(req.safe_time());
     if (!safe_time_.is_valid() || batch_safe_time > safe_time_) {
@@ -316,6 +345,7 @@ Status LocalCatalogCopy::HandlePush(
     const auto safe_time_us = safe_time_.GetPhysicalValueMicros();
     const uint64_t lag_ms = now_us > safe_time_us ? (now_us - safe_time_us) / 1000 : 0;
     metrics_->apply_safe_time_lag_ms->set_value(lag_ms);
+    satisfied_waiters = TakeSatisfiedWaitersUnlocked();
   }
 
   applied_op_id_.ToPB(resp->mutable_applied_op_id());
@@ -323,6 +353,10 @@ Status LocalCatalogCopy::HandlePush(
     resp->set_safe_time(safe_time_.ToUint64());
   }
   resp->set_code(PushCatalogChangesResponsePB::OK);
+  lock.unlock();
+  for (const auto& callback : satisfied_waiters) {
+    callback(Status::OK());
+  }
   return Status::OK();
 }
 
@@ -440,6 +474,206 @@ Result<bool> LocalCatalogCopy::TryRead(
   return true;
 }
 
+void LocalCatalogCopy::WaitForSafeTime(
+    HybridTime time, CoarseTimePoint deadline, StdStatusCallback callback) {
+  // No catalog change can have committed after this time. The master refuses such a floor, which
+  // would hold back the requests of the other waiters.
+  if (time > server_->Clock()->MaxGlobalNow()) {
+    callback(STATUS_FORMAT(InvalidArgument, "Time to wait for is ahead of the clock: $0", time));
+    return;
+  }
+  Status status;
+  bool registered = false;
+  std::optional<PushRequest> request;
+  {
+    std::lock_guard lock(mutex_);
+    if (Stopping()) {
+      status = STATUS(ShutdownInProgress, "The local catalog copy is shutting down");
+    } else if (state_ == LocalCatalogCopyState::kOpen && safe_time_.is_valid() &&
+               safe_time_ >= time) {
+      // The copy already holds every change up to `time`.
+      status = Status::OK();
+    } else {
+      safe_time_waiters_.emplace(time, SafeTimeWaiter {
+        .deadline = deadline,
+        .callback = std::move(callback),
+      });
+      registered = true;
+      waiter_added_since_push_request_ = true;
+      const auto now = CoarseMonoClock::Now();
+      // Set unless a request is in flight; the waiter then only registers.
+      request = StartPushRequestUnlocked(now);
+      // The timer ends the waiter at its deadline and repeats the request.
+      ScheduleWaitersTimerUnlocked(NextWaitersTimerTimeUnlocked(deadline));
+    }
+  }
+  if (!registered) {
+    callback(status);
+  } else if (request) {
+    SendPushRequest(*request);
+  }
+}
+
+std::vector<StdStatusCallback> LocalCatalogCopy::TakeSatisfiedWaitersUnlocked() {
+  std::vector<StdStatusCallback> callbacks;
+  if (state_ != LocalCatalogCopyState::kOpen || !safe_time_.is_valid()) {
+    return callbacks;
+  }
+  const auto end = safe_time_waiters_.upper_bound(safe_time_);
+  for (auto it = safe_time_waiters_.begin(); it != end; ++it) {
+    callbacks.push_back(std::move(it->second.callback));
+  }
+  safe_time_waiters_.erase(safe_time_waiters_.begin(), end);
+  return callbacks;
+}
+
+std::optional<LocalCatalogCopy::PushRequest> LocalCatalogCopy::StartPushRequestUnlocked(
+    CoarseTimePoint now) {
+  if (safe_time_waiters_.empty() || push_request_in_flight_ || Stopping()) {
+    return std::nullopt;
+  }
+  if (!waiter_added_since_push_request_ && now < next_push_request_time_) {
+    return std::nullopt;
+  }
+  push_request_in_flight_ = true;
+  waiter_added_since_push_request_ = false;
+  return PushRequest {
+    .floor = safe_time_waiters_.rbegin()->first,
+    .master_leader = master_leader_,
+  };
+}
+
+void LocalCatalogCopy::SendPushRequest(const PushRequest& request) {
+  struct Call {
+    master::RequestCatalogPushRequestPB req;
+    master::RequestCatalogPushResponsePB resp;
+    rpc::RpcController controller;
+  };
+  // Not read from the finder: it holds its mutex for the whole of a search for the leader.
+  const auto& leader = request.master_leader;
+  if (leader.host().empty()) {
+    PushRequestDone(leader, /* reached_leader= */ false);
+    return;
+  }
+  auto call = std::make_shared<Call>();
+  call->req.set_floor(request.floor.ToUint64());
+  call->controller.set_timeout(kPushRequestTimeout);
+  master::MasterYsqlLeaseProxy proxy(&server_->proxy_cache(), leader);
+  proxy.RequestCatalogPushAsync(
+      call->req, &call->resp, &call->controller, [this, call, leader] {
+        auto status = call->controller.status();
+        bool reached_leader = status.ok();
+        if (status.ok() && call->resp.has_error()) {
+          status = StatusFromPB(call->resp.error().status());
+          reached_leader = call->resp.error().code() != master::MasterErrorPB::NOT_THE_LEADER;
+        }
+        if (!status.ok()) {
+          YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 10)
+              << "Catalog push request to " << leader << " failed: " << status;
+        }
+        PushRequestDone(leader, reached_leader);
+      });
+}
+
+void LocalCatalogCopy::PushRequestDone(const HostPort& leader, bool reached_leader) {
+  std::optional<PushRequest> next_request;
+  {
+    std::lock_guard lock(mutex_);
+    const auto now = CoarseMonoClock::Now();
+    push_request_in_flight_ = false;
+    next_push_request_time_ = now + PushRequestInterval();
+    if (!reached_leader) {
+      // The copy's thread looks for the master leader again.
+      unreachable_master_leader_ = leader;
+    }
+    // A waiter may have been added meanwhile.
+    next_request = StartPushRequestUnlocked(now);
+    if (!next_request && !safe_time_waiters_.empty() && !Stopping()) {
+      // The repeat of this request.
+      ScheduleWaitersTimerUnlocked(next_push_request_time_);
+    }
+  }
+  if (!reached_leader) {
+    stop_cv_.notify_all();
+  }
+  if (next_request) {
+    SendPushRequest(*next_request);
+  }
+}
+
+CoarseTimePoint LocalCatalogCopy::NextWaitersTimerTimeUnlocked(CoarseTimePoint next_deadline) {
+  // While a request is in flight, PushRequestDone sets the timer for its repeat.
+  return push_request_in_flight_ ? next_deadline
+                                 : std::min(next_deadline, next_push_request_time_);
+}
+
+void LocalCatalogCopy::ScheduleWaitersTimerUnlocked(CoarseTimePoint when) {
+  if (when >= waiters_timer_time_) {
+    return;
+  }
+  auto& scheduler = server_->messenger()->scheduler();
+  // One timer is pending at a time.
+  if (waiters_timer_task_ != rpc::kInvalidTaskId) {
+    scheduler.Abort(waiters_timer_task_);
+  }
+  waiters_timer_time_ = when;
+  waiters_timer_task_ = scheduler.Schedule(
+      [this](rpc::ScheduledTaskId task, const Status& status) { WaitersTimer(task, status); },
+      std::chrono::steady_clock::now() +
+          std::max(
+              when - CoarseMonoClock::Now() -
+                  FLAGS_TEST_local_catalog_waiters_timer_early_ms * 1ms,
+              CoarseDuration::zero()));
+}
+
+void LocalCatalogCopy::WaitersTimer(rpc::ScheduledTaskId task, const Status& status) {
+  // Not OK when the timer was replaced by an earlier one, or the messenger is shutting down;
+  // StartShutdown ends the waiters.
+  if (!status.ok()) {
+    return;
+  }
+  std::vector<StdStatusCallback> timed_out;
+  Status timed_out_status;
+  std::optional<PushRequest> request;
+  {
+    std::lock_guard lock(mutex_);
+    // A timer that was replaced while it was about to run.
+    if (Stopping() || task != waiters_timer_task_) {
+      return;
+    }
+    // No timer is pending from here on. Not conditional on the time: CoarseMonoClock can be behind
+    // the scheduler's clock, so this timer can run before `now` reaches the time it was set for.
+    waiters_timer_time_ = CoarseTimePoint::max();
+    waiters_timer_task_ = rpc::kInvalidTaskId;
+    const auto now = CoarseMonoClock::Now();
+    auto next = CoarseTimePoint::max();
+    for (auto it = safe_time_waiters_.begin(); it != safe_time_waiters_.end();) {
+      if (it->second.deadline <= now) {
+        timed_out.push_back(std::move(it->second.callback));
+        it = safe_time_waiters_.erase(it);
+      } else {
+        next = std::min(next, it->second.deadline);
+        ++it;
+      }
+    }
+    if (!timed_out.empty()) {
+      timed_out_status = STATUS_FORMAT(
+          TimedOut, "The local catalog copy did not reach the time waited for, its safe time is $0",
+          safe_time_);
+    }
+    request = StartPushRequestUnlocked(now);
+    if (!safe_time_waiters_.empty()) {
+      ScheduleWaitersTimerUnlocked(NextWaitersTimerTimeUnlocked(next));
+    }
+  }
+  for (const auto& callback : timed_out) {
+    callback(timed_out_status);
+  }
+  if (request) {
+    SendPushRequest(*request);
+  }
+}
+
 void LocalCatalogCopy::NoteReadSentToMaster() {
   metrics_->reads_to_master->Increment();
 }
@@ -505,9 +739,37 @@ void LocalCatalogCopy::ThreadMain() {
     backoff = kInitialBackoff;
 
     // Wait in kOpen until stopped or reseeded.
-    {
-      std::unique_lock lock(mutex_);
-      stop_cv_.wait(lock, [this]() NO_THREAD_SAFETY_ANALYSIS { return Stopping() || reseed_; });
+    for (;;) {
+      std::optional<HostPort> unreachable_leader;
+      // NO_THREAD_SAFETY_ANALYSIS: the analysis does not track unique_lock.
+      [this, &unreachable_leader]() NO_THREAD_SAFETY_ANALYSIS {
+        std::unique_lock lock(mutex_);
+        stop_cv_.wait(lock, [this]() NO_THREAD_SAFETY_ANALYSIS {
+          return Stopping() || reseed_ || unreachable_master_leader_;
+        });
+        if (!Stopping() && !reseed_) {
+          unreachable_leader.swap(unreachable_master_leader_);
+        }
+      }();
+      if (!unreachable_leader) {
+        break;
+      }
+      LOG_WITH_PREFIX(INFO) << "Looking for the master leader: a catalog push request did not "
+                            << "reach it at " << *unreachable_leader;
+      const auto leader = FindMasterLeader(MasterRpcTimeout());
+      if (!leader.ok() || *leader == *unreachable_leader) {
+        continue;
+      }
+      // The waiters do not wait for the next timed request to reach the new leader.
+      std::optional<PushRequest> request;
+      {
+        std::lock_guard lock(mutex_);
+        next_push_request_time_ = CoarseTimePoint();
+        request = StartPushRequestUnlocked(CoarseMonoClock::Now());
+      }
+      if (request) {
+        SendPushRequest(*request);
+      }
     }
     if (Stopping()) {
       break;
@@ -632,7 +894,12 @@ Status LocalCatalogCopy::WaitForInitDbDone() {
 Result<HostPort> LocalCatalogCopy::FindMasterLeader(MonoDelta timeout) {
   // The tserver's master addresses change when masters are added or replaced.
   finder_->set_master_addresses(server_->options().GetMasterAddresses());
-  return finder_->UpdateMasterLeaderHostPort(timeout);
+  const auto leader = VERIFY_RESULT(finder_->UpdateMasterLeaderHostPort(timeout));
+  {
+    std::lock_guard lock(mutex_);
+    master_leader_ = leader;
+  }
+  return leader;
 }
 
 Result<std::string> LocalCatalogCopy::GetPeerUuid(const HostPort& host_port) {

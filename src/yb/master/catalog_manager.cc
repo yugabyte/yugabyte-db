@@ -145,6 +145,7 @@
 #include "yb/master/master_replication.pb.h"
 #include "yb/master/master_snapshot_coordinator.h"
 #include "yb/master/master_util.h"
+#include "yb/master/master_ysql_lease.pb.h"
 #include "yb/master/master.h"
 #include "yb/master/object_lock_info_manager.h"
 #include "yb/master/permissions_manager.h"
@@ -727,6 +728,9 @@ DEFINE_test_flag(bool, cdcsdk_disable_stream_drop_during_db_drop, false,
 
 DEFINE_test_flag(int32, delay_at_start_of_schedule_post_tablet_create_tasks_ms, 0,
     "Sleep at the start of SchedulePostTabletCreationTasks.");
+
+DEFINE_test_flag(bool, local_catalog_refuse_push_requests, false,
+    "Have the master leader answer RequestCatalogPush with an error.");
 
 DECLARE_bool(create_initial_sys_catalog_snapshot);
 DECLARE_bool(enable_pg_cron);
@@ -7051,6 +7055,26 @@ Status CatalogManager::RefreshYsqlLease(const RefreshYsqlLeaseRequestPB* req,
                                         rpc::RpcContext* rpc,
                                         const LeaderEpoch& epoch) {
   return object_lock_info_manager_->RefreshYsqlLease(*req, *resp, *rpc, epoch);
+}
+
+Status CatalogManager::RequestCatalogPush(const RequestCatalogPushRequestPB* req,
+                                          RequestCatalogPushResponsePB* resp,
+                                          rpc::RpcContext* rpc,
+                                          const LeaderEpoch& epoch) {
+  auto pusher = sys_catalog_pusher();
+  SCHECK(pusher, NotSupported, "This master does not push the system catalog");
+  SCHECK(
+      !FLAGS_TEST_local_catalog_refuse_push_requests, IllegalState,
+      "Refusing catalog push requests for a test");
+  const HybridTime floor(req->floor());
+  // The pusher keeps a floor until this master's clock has reached it. The tserver's clock is at
+  // most the skew bound ahead of this one, and its floor at most the bound ahead of its clock.
+  const auto [now, max_global_now] = master_->clock()->NowRange();
+  const auto limit = max_global_now.AddMicroseconds(
+      max_global_now.GetPhysicalValueMicros() - now.GetPhysicalValueMicros());
+  SCHECK_LE(floor, limit, InvalidArgument, "Catalog push floor is too far ahead of the clock");
+  pusher->RequestCycle(floor);
+  return Status::OK();
 }
 
 Status CatalogManager::RelinquishYsqlLease(const RelinquishYsqlLeaseRequestPB* req,

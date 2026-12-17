@@ -53,6 +53,18 @@ message RelinquishYsqlLeaseResponsePB {
   optional MasterErrorPB error = 1;
 }
 
+// A tserver whose copy of the system catalog must reach a time asks the master leader to push the
+// catalog changes now, not at the next timed push. The changes arrive in the push, not in the
+// response.
+message RequestCatalogPushRequestPB {
+  // The push must carry a safe time at or above this hybrid time.
+  optional fixed64 floor = 1;
+}
+
+message RequestCatalogPushResponsePB {
+  optional MasterErrorPB error = 1;
+}
+
 service MasterYsqlLease {
   option (yb.rpc.custom_service_name) = "yb.master.MasterService";
 
@@ -60,4 +72,6 @@ service MasterYsqlLease {
       returns (RefreshYsqlLeaseResponsePB);
   rpc RelinquishYsqlLease(RelinquishYsqlLeaseRequestPB)
       returns (RelinquishYsqlLeaseResponsePB);
+  rpc RequestCatalogPush(RequestCatalogPushRequestPB)
+      returns (RequestCatalogPushResponsePB);
 }
