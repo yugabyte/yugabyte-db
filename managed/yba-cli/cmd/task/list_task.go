@@ -392,7 +392,8 @@ func newPagedTaskFlags() *pflag.FlagSet {
 		"[Optional] List tasks completed at or before this time. "+
 			"Excludes tasks that are not complete. "+
 			"Format: RFC3339 or YYYY-MM-DD (UTC, includes that day)."+paged)
-	flags.AddFlagSet(util.NewPagingFlags("tasks", util.DefaultListLimit, paged, true))
+	flags.AddFlagSet(util.NewPagingFlags("tasks", util.DefaultListLimit,
+		"The default is the default cap of the older list API. ", paged, true))
 	flags.String("direction", "desc",
 		"[Optional] Sort direction by creation time. Allowed values: asc, desc."+paged)
 	return flags

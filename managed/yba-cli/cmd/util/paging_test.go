@@ -7,6 +7,7 @@ package util
 import (
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -143,7 +144,7 @@ func TestGetPageOptionsRanges(t *testing.T) {
 		{"page-size", "501", false}, {"offset", "-1", false}, {"limit", "-1", false},
 	} {
 		cmd := &cobra.Command{}
-		cmd.Flags().AddFlagSet(NewPagingFlags("items", DefaultListLimit, "", true))
+		cmd.Flags().AddFlagSet(NewPagingFlags("items", DefaultListLimit, "", "", true))
 		if err := cmd.Flags().Set(c.flag, c.value); err != nil {
 			t.Fatal(err)
 		}
@@ -154,5 +155,16 @@ func TestGetPageOptionsRanges(t *testing.T) {
 		if c.ok && o.Limit != DefaultListLimit {
 			t.Errorf("--%s %s: limit %d, want %d", c.flag, c.value, o.Limit, DefaultListLimit)
 		}
+	}
+}
+
+func TestLimitNoteOnlyWhenGiven(t *testing.T) {
+	u := NewPagingFlags("items", DefaultListLimit, "", "", false).Lookup("limit").Usage
+	if strings.Contains(u, "older list API") {
+		t.Errorf("--limit help without a limit note: %q", u)
+	}
+	u = NewPagingFlags("items", DefaultListLimit, "Why. ", "", false).Lookup("limit").Usage
+	if !strings.Contains(u, "list. Why. 0 lists") {
+		t.Errorf("--limit help with a limit note: %q", u)
 	}
 }

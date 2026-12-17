@@ -41,18 +41,22 @@ func HelpVersion(version string) string {
 
 // NewPagingFlags returns --offset, --limit and, with pageSize, --page-size. noun is the
 // plural name of the items. defaultLimit is the default of --limit; 0 lists all items.
-// note is added to each description.
-func NewPagingFlags(noun string, defaultLimit int, note string, pageSize bool) *pflag.FlagSet {
+// limitNote says why --limit has that default. note is added to each description.
+func NewPagingFlags(
+	noun string,
+	defaultLimit int,
+	limitNote string,
+	note string,
+	pageSize bool,
+) *pflag.FlagSet {
 	flags := pflag.NewFlagSet("paging", pflag.ContinueOnError)
 	flags.SortFlags = false
 	flags.Int32("offset", 0,
 		fmt.Sprintf("[Optional] Number of %s to skip from the start of the list. "+
 			"For example, --offset 200 --limit 100 lists %s 201 to 300.", noun, noun)+note)
-	limitHelp := fmt.Sprintf("[Optional] Maximum number of %s to list. ", noun)
-	if defaultLimit == DefaultListLimit {
-		limitHelp += "The default is the default cap of the older list API. "
-	}
-	flags.Int("limit", defaultLimit, limitHelp+fmt.Sprintf("0 lists all %s.", noun)+note)
+	flags.Int("limit", defaultLimit,
+		fmt.Sprintf("[Optional] Maximum number of %s to list. ", noun)+limitNote+
+			fmt.Sprintf("0 lists all %s.", noun)+note)
 	if pageSize {
 		flags.Int32("page-size", DefaultPageSize,
 			fmt.Sprintf("[Optional] Number of %s in one request to YugabyteDB Anywhere, "+
