@@ -32,8 +32,9 @@ steps:
       flags: {name: "ft-${RUN_ID}-aws", region: "${AWS_KMS_REGION}", cmk-id: "${AWS_CMK_ID}"}
     confirm: accept
     expect:
-      confirm_contains: ["yba ear aws create",
-        "YBA_MCP_AWS_ACCESS_KEY_ID, YBA_MCP_AWS_SECRET_ACCESS_KEY"]
+      # Separate names: a set YBA_MCP_AWS_REGION is listed between them.
+      confirm_contains: ["yba ear aws create", "YBA_MCP_AWS_ACCESS_KEY_ID",
+        "YBA_MCP_AWS_SECRET_ACCESS_KEY"]
     task: {timeout: 10m}
   - name: describe the AWS KMS config
     tags: [aws]
