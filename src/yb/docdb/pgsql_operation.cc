@@ -1629,9 +1629,9 @@ Status PgsqlWriteOperation::Apply(const DocOperationApplyData& data) {
   return Status::OK();
 }
 
-bool PgsqlWriteOperation::CanSkipOnConflictWithoutLocks() const {
-  return request_.stmt_type() == PgsqlWriteRequestPB::PGSQL_INSERT &&
-         request_.on_conflict_action() == PgsqlWriteRequestPB::PGSQL_ON_CONFLICT_NOTHING;
+bool PgsqlWriteOperation::CanSkipOnConflictWithoutLocks(const PgsqlWriteRequestMsg& request) {
+  return request.stmt_type() == PgsqlWriteRequestPB::PGSQL_INSERT &&
+         request.on_conflict_action() == PgsqlWriteRequestPB::PGSQL_ON_CONFLICT_NOTHING;
 }
 
 Result<bool> PgsqlWriteOperation::TrySkipOnConflictWithoutLocks(

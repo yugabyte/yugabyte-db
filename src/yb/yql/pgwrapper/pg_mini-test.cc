@@ -63,6 +63,7 @@
 #include "yb/tserver/pg_client.proxy.h"
 #include "yb/tserver/pg_client_service.h"
 #include "yb/tserver/tablet_server.h"
+#include "yb/tserver/tserver.messages.h"
 
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_metadata.h"
@@ -111,6 +112,7 @@ DECLARE_bool(TEST_force_master_leader_resolution);
 DECLARE_bool(TEST_no_schedule_remove_intents);
 DECLARE_bool(TEST_pause_catalog_manager_bg_loop_end);
 DECLARE_bool(TEST_request_unknown_tables_during_perform);
+DECLARE_bool(TEST_skip_deleting_split_tablets);
 DECLARE_bool(TEST_skip_process_apply);
 DECLARE_bool(TEST_tablet_pause_apply_write_ops);
 DECLARE_bool(delete_intents_sst_files);
@@ -123,6 +125,8 @@ DECLARE_bool(enable_wait_queues);
 DECLARE_bool(flush_rocksdb_on_shutdown);
 DECLARE_bool(pg_client_use_shared_memory);
 DECLARE_bool(rocksdb_disable_compactions);
+DECLARE_bool(skip_prefix_locks);
+DECLARE_bool(skip_prefix_locks_for_upgrade);
 DECLARE_bool(use_bootstrap_intent_ht_filter);
 DECLARE_bool(yb_enable_read_committed_isolation);
 DECLARE_bool(ysql_allow_duplicating_repeatable_read_queries);
@@ -6370,6 +6374,7 @@ class PgMiniIocPushdownTest : public PgMiniTestSingleNode {
   }
 
   void TestRowInsertedAfterLockFreeCheck(IsolationLevel ioc_isolation);
+  void TestTransactionalSkipKeepsFastMode(IsolationLevel isolation);
 };
 
 TEST_F(PgMiniIocPushdownTest, SkipDoesNotWaitForRowLocks) {
@@ -6429,7 +6434,7 @@ TEST_F(PgMiniIocPushdownTest, WriteRetry) {
 }
 
 // An autocommit IOC that finds the row responds without replicating. A transactional one still
-// replicates, because the tablet has to record the transaction metadata.
+// replicates, so Raft can reject a retry whose first attempt inserted the row.
 TEST_F(PgMiniIocPushdownTest, AutocommitSkipIsNotReplicated) {
   auto conn = ASSERT_RESULT(ConnectWithPushdown());
   ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS"));
@@ -6450,6 +6455,66 @@ TEST_F(PgMiniIocPushdownTest, AutocommitSkipIsNotReplicated) {
 
   ASSERT_OK(ExecuteIoc(conn, IsolationLevel::READ_COMMITTED));
   ASSERT_GT(consensus->GetLastReceivedOpId().index, op_id.index);
+}
+
+// The IOC reaches the parent before the split, and the row is deleted on a child after it. A split
+// parent keeps a leader until it is deleted, and only Raft append rejects writes to it, with
+// TABLET_SPLIT, so the client resends them to a child. The autocommit skip responds without Raft,
+// so it must reject the IOC too, instead of answering from the parent's stale data.
+TEST_F(PgMiniIocPushdownTest, AutocommitSkipOnSplitParent) {
+  // Otherwise the parent can be deleted before the IOC resumes, and the IOC goes to a child.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_skip_deleting_split_tablets) = true;
+  auto conn = ASSERT_RESULT(ConnectWithPushdown());
+  auto writer = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS"));
+  // Enough flushed data for the tserver to pick a split key.
+  ASSERT_OK(conn.Execute("INSERT INTO t SELECT k, 1 FROM generate_series(1, 10000) AS k"));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_OK(cluster_->FlushTablets());
+  ASSERT_NO_FATALS(AssertPushedDown(conn));
+
+  auto table_id = ASSERT_RESULT(GetTableIDFromTableName("t"));
+  auto peers = ListTableActiveTabletLeadersPeers(cluster_.get(), table_id);
+  ASSERT_EQ(peers.size(), 1);
+  const auto parent_id = peers[0]->tablet_id();
+
+  // Pause the IOC after the client has sent it to the parent.
+  std::atomic<bool> paused{false};
+  CountDownLatch reached(1);
+  CountDownLatch resume(1);
+  auto* sync_point = SyncPoint::GetInstance();
+  sync_point->SetCallBack(
+      "TabletServiceImpl::PerformWrite", [&parent_id, &paused, &reached, &resume](void* arg) {
+        const auto& req = *static_cast<tserver::WriteRequestMsg*>(arg);
+        if (req.tablet_id().ToBuffer() != parent_id || req.pgsql_write_batch().empty() ||
+            req.pgsql_write_batch().front().on_conflict_action() !=
+                PgsqlWriteRequestPB::PGSQL_ON_CONFLICT_NOTHING ||
+            paused.exchange(true)) {
+          return;
+        }
+        reached.CountDown();
+        ASSERT_TRUE(resume.WaitFor(60s * kTimeMultiplier));
+      });
+  sync_point->EnableProcessing();
+
+  TestThreadHolder thread_holder;
+  // Declared after thread_holder, so a failed assertion resumes the IOC before the join.
+  auto se = ScopeExit([sync_point, &resume] {
+    resume.CountDown();
+    sync_point->DisableProcessing();
+    sync_point->ClearAllCallBacks();
+  });
+
+  thread_holder.AddThreadFunctor([&conn] { ASSERT_OK(conn.Execute(kIoc)); });
+  ASSERT_TRUE(reached.WaitFor(60s * kTimeMultiplier));
+  ASSERT_OK(InvokeSplitTabletRpcAndWaitForDataCompacted(cluster_.get(), parent_id));
+  // Raft rejects the delete on the parent, so the client applies it on the child.
+  ASSERT_OK(writer.Execute("DELETE FROM t WHERE k = 1"));
+  ASSERT_EQ(ASSERT_RESULT(writer.FetchRow<int64_t>("SELECT COUNT(*) FROM t WHERE k = 1")), 0);
+  resume.CountDown();
+  thread_holder.JoinAll();
+
+  ASSERT_EQ(ASSERT_RESULT(writer.FetchAllAsString("SELECT v FROM t WHERE k = 1")), "2");
 }
 
 // The lock-free check finds no row, then another writer inserts it before the IOC takes locks.
@@ -6658,6 +6723,59 @@ TEST_F(PgMiniIocPushdownTest, LockFreeCheckWaitsForSafeTime) {
   thread_holder.JoinAll();
 
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT v FROM t WHERE k = 1")), 2);
+}
+
+// The tablet keeps the lock mode of the first batch that registers a transaction there. An RC or
+// RR skip writes no intents, so it registers nothing, and the client keeps sending the
+// transaction metadata to the tablet. The transaction's next write registers it there, and picks
+// fast mode as usual.
+void PgMiniIocPushdownTest::TestTransactionalSkipKeepsFastMode(IsolationLevel isolation) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_skip_prefix_locks) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_skip_prefix_locks_for_upgrade) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_packed_row) = true;
+  auto conn = ASSERT_RESULT(ConnectWithPushdown());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS"));
+  ASSERT_OK(conn.Execute("INSERT INTO t VALUES (1, 1)"));
+  ASSERT_NO_FATALS(AssertPushedDown(conn));
+
+  auto table_id = ASSERT_RESULT(GetTableIDFromTableName("t"));
+  auto peers = ListTableActiveTabletLeadersPeers(cluster_.get(), table_id);
+  ASSERT_EQ(peers.size(), 1);
+  auto tablet = ASSERT_RESULT(peers[0]->shared_tablet());
+  auto* participant = tablet->transaction_participant();
+  ASSERT_EQ(participant->GetNumFastModeTransactions().second, 0);
+
+  std::atomic<int> lock_free_skips{0};
+  auto* sync_point = SyncPoint::GetInstance();
+  sync_point->SetCallBack(
+      "WriteQuery::TrySkipOnConflictWithoutLocks::Skipped",
+      [&lock_free_skips](void*) { ++lock_free_skips; });
+  sync_point->EnableProcessing();
+  auto se = ScopeExit([sync_point] {
+    sync_point->DisableProcessing();
+    sync_point->ClearAllCallBacks();
+  });
+
+  ASSERT_OK(conn.StartTransaction(isolation));
+  ASSERT_OK(conn.Execute(kIoc));
+  // Without the lock-free skip, the locked path decides the skip and the test proves nothing.
+  ASSERT_EQ(lock_free_skips.load(), 1);
+  // The skip writes no intents, so it doesn't register the transaction on the tablet.
+  ASSERT_EQ(participant->GetNumRunningTransactions(), 0);
+  // The client still sends the transaction metadata with the next write, which registers the
+  // transaction in fast mode.
+  ASSERT_OK(conn.Execute("INSERT INTO t VALUES (2, 2)"));
+  ASSERT_EQ(participant->GetNumRunningTransactions(), 1);
+  ASSERT_GE(participant->GetNumFastModeTransactions().second, 1);
+  ASSERT_OK(conn.CommitTransaction());
+}
+
+TEST_F(PgMiniIocPushdownTest, RepeatableReadSkipKeepsFastMode) {
+  ASSERT_NO_FATALS(TestTransactionalSkipKeepsFastMode(IsolationLevel::SNAPSHOT_ISOLATION));
+}
+
+TEST_F(PgMiniIocPushdownTest, ReadCommittedSkipKeepsFastMode) {
+  ASSERT_NO_FATALS(TestTransactionalSkipKeepsFastMode(IsolationLevel::READ_COMMITTED));
 }
 
 }  // namespace yb::pgwrapper

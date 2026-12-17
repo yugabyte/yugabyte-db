@@ -72,7 +72,13 @@ class PgsqlWriteOperation :
 
   // Only simple IOC inserts can use the lock-free row check.
   // For all other cases, we must apply the row.
-  bool CanSkipOnConflictWithoutLocks() const;
+  // YSQL pushes down ON CONFLICT DO NOTHING only for single-row inserts, never for packed or
+  // backfill inserts, so checking the statement type and the action is enough.
+  bool CanSkipOnConflictWithoutLocks() const {
+    return CanSkipOnConflictWithoutLocks(request_);
+  }
+
+  static bool CanSkipOnConflictWithoutLocks(const PgsqlWriteRequestMsg& request);
 
   Result<bool> TrySkipOnConflictWithoutLocks(const DocOperationApplyData& data);
 

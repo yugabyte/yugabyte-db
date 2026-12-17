@@ -335,6 +335,9 @@ Result<std::shared_ptr<tablet::AbstractTablet>> GetTablet(
     tablet::TabletPeerPtr tablet_peer, YBConsistencyLevel consistency_level,
     AllowSplitTablet allow_split_tablet, ReadResponseMsg* resp = nullptr);
 
+Status CheckPeerIsReady(
+    const tablet::TabletPeer& tablet_peer, AllowSplitTablet allow_split_tablet);
+
 Status CheckWriteThrottling(double score, tablet::TabletPeer* tablet_peer);
 
 // Returns an INVALID_YSQL_LEASE error if server must not serve a YSQL op with stamp: either this

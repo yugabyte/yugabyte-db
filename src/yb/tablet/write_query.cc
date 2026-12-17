@@ -342,11 +342,14 @@ void WriteQuery::DoStartSynchronization(const Status& status) {
     return;
   }
 
-  // Transactional skips need Raft replication to register the transaction metadata. A
-  // NON_TRANSACTIONAL skip has no transaction metadata or data to write, so there is no need to
+  // A NON_TRANSACTIONAL skip has no transaction metadata or data to write, so there is no need to
   // replicate it. Since this request is not tracked by Raft, a retry whose first attempt inserted
   // the row can report INSERT 0 0 instead of "Duplicate request".
-  if (skipped_without_locks_ && isolation_level_ == IsolationLevel::NON_TRANSACTIONAL) {
+  if (skipped_without_locks_ && CanSkipRaftOnConflict(*client_request_)) {
+    // TODO: Check the YSQL lease here. This reply does not go through Raft, so it misses the
+    // lease check in TabletPeer::CheckReplicateAllowed(). Nothing is written, but a session
+    // whose YSQL lease was revoked can still get INSERT 0 0. Reads check the lease after the
+    // read, so we should do the same here.
     Cancel(Status::OK());
     return;
   }
@@ -1069,6 +1072,23 @@ Status WriteQuery::DoExecute() {
         TRACE("TransactionalConflictsResolved");
       },
       skip_prefix_locks);
+}
+
+bool WriteQuery::CanSkipRaftOnConflict(const tserver::WriteRequestMsg& req) {
+  // A transactional skip still goes through Raft, so that Raft can reject a retry as a duplicate.
+  // Say the first attempt inserted the row and its response was lost. The retry can then see the
+  // row in the transaction's own intents and skip it. Raft rejects the retry, so the transaction
+  // aborts. Without Raft, the retry would report a skip, the client would leave this tablet out of
+  // the commit, and the commit would not apply the row.
+  if (req.write_batch().has_transaction() || req.pgsql_write_batch().empty()) {
+    return false;
+  }
+  for (const auto& op : req.pgsql_write_batch()) {
+    if (!docdb::PgsqlWriteOperation::CanSkipOnConflictWithoutLocks(op)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 Result<bool> WriteQuery::TrySkipOnConflictWithoutLocks(Tablet& tablet) {

@@ -116,6 +116,10 @@ class WriteQuery {
     return client_request_;
   }
 
+  // Returns true if req is an INSERT ... ON CONFLICT DO NOTHING that skips Raft when the
+  // lock-free check finds all its rows.
+  static bool CanSkipRaftOnConflict(const tserver::WriteRequestMsg& req);
+
   std::unique_ptr<WriteOperation> PrepareSubmit();
 
   void SetRequestStartUs(uint64_t request_start_us) { request_start_us_ = request_start_us; }
