@@ -38,7 +38,7 @@ The Kubernetes cluster must be able to provide the following resources to the YB
 
 - 5 cores (minimum) or 8 cores (recommended)
 - 15 GB RAM (minimum)
-- 200 GB disk space (minimum), mostly for Prometheus metrics data
+- 200 GB disk space (minimum)
 - x86 (Intel, AMD) architecture. YBA can't run on ARM nodes.
 
 The disk doesn't need to be a node-local SSD. A network-attached volume provisioned through a storage class works better. To set the storage class and volume size, see [Specify custom storage class](../../install-yugabyte-platform/install-software/kubernetes/#specify-custom-storage-class).
