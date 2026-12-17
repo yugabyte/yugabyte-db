@@ -44,18 +44,8 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 /**
- * Runs the bundled collector binary against the golden configs, which
- * OtelCollectorConfigGeneratorTest pins to the generator output. Collector upgrades have broken YBA
- * configs before (loki exporter, service::telemetry::metrics::address), and the golden tests alone
- * cannot see that.
- *
- * <p>The binary comes from YB_OTELCOL_BINARY, or else from the Linux archive for
- * ManageOtelCollector.OtelCollectorVersion that sbt downloadThirdPartyDeps puts in
- * yb.thirdparty.packagePath, and its --version must report that version (--version does not show
- * -fips). Without a binary, the tests fail on Linux CI and skip elsewhere.
- *
- * <p>The K8s sidecar config is checked against this VM collector version only. The sidecar image
- * comes from the DB Helm chart, so a pass says nothing about the collector in that image.
+ * Validates the golden configs with the bundled collector, because collector upgrades have broken
+ * YBA configs that golden tests cannot see. It checks the VM collector, not the K8s sidecar image.
  */
 public class OtelCollectorBinaryValidationTest {
 
@@ -119,10 +109,7 @@ public class OtelCollectorBinaryValidationTest {
         reportsVersion(version.output(), expected));
   }
 
-  /**
-   * --version does not show the -fips suffix, so this check cannot tell a FIPS build from a
-   * non-FIPS build of the same version.
-   */
+  /** --version omits -fips, so this check cannot tell a FIPS build from a non-FIPS one. */
   static String expectedReportedVersion() {
     return ManageOtelCollector.OtelCollectorVersion.replaceFirst("-fips$", "");
   }
@@ -156,10 +143,7 @@ public class OtelCollectorBinaryValidationTest {
         failures.isEmpty());
   }
 
-  /**
-   * A config can pass validate and still break YBA's alerts and metrics pages, which match exact
-   * otelcol_* names on the self-telemetry endpoint (port 8889 on a node).
-   */
+  /** YBA alerts and metrics pages match exact otelcol_* names, which validate does not check. */
   @Test
   public void selfTelemetryServesTheMetricNamesYbaQueries() throws Exception {
     assumeBinary();
@@ -296,10 +280,7 @@ public class OtelCollectorBinaryValidationTest {
     Assume.assumeTrue(fix, false);
   }
 
-  /**
-   * is_jenkins in build-support/common-build-env.sh, plus JENKINS_URL and BUILD_ID, which a Jenkins
-   * agent in Docker sets even when it does not set USER.
-   */
+  /** is_jenkins in common-build-env.sh, or JENKINS_URL/BUILD_ID for Docker agents with no USER. */
   static boolean mustFailWithoutBinary(Map<String, String> env, String osName) {
     boolean isJenkins = isSet(env, "JOB_NAME") && "jenkins".equals(env.get("USER"));
     return osName.startsWith("Linux")
