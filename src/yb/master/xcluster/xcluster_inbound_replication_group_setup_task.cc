@@ -13,6 +13,8 @@
 
 #include "yb/master/xcluster/xcluster_inbound_replication_group_setup_task.h"
 
+#include "yb/cdc/xcluster_types.h"
+
 #include "yb/client/client.h"
 #include "yb/client/table_info.h"
 #include "yb/client/table.h"
@@ -189,6 +191,11 @@ bool XClusterInboundReplicationGroupSetupTask::TryCancel() {
 
 Status XClusterInboundReplicationGroupSetupTask::ValidateInputArguments() {
   SCHECK(!data_.replication_group_id.empty(), InvalidArgument, "Invalid Replication Group Id");
+  // The tservers' xCluster consumer runs the CDC table pollers under this id.
+  SCHECK_NE(
+      xcluster::GetOriginalReplicationGroupId(data_.replication_group_id),
+      xcluster::kCdcTableReplicationGroupId, InvalidArgument,
+      "Replication Group Id is reserved for the CDC table");
   auto universe_replication = catalog_manager_.GetUniverseReplication(
       xcluster::GetOriginalReplicationGroupId(data_.replication_group_id));
   if (is_alter_replication_) {

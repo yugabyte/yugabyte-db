@@ -12,6 +12,7 @@
 
 #include "yb/cdc/cdc_service.h"
 #include "yb/cdc/cdc_state_table.h"
+#include "yb/cdc/cdc_table_columns.h"
 
 #include "yb/client/client.h"
 #include "yb/client/meta_cache.h"
@@ -26,6 +27,7 @@
 #include "yb/common/common_flags.h"
 #include "yb/common/constants.h"
 #include "yb/common/pg_system_attr.h"
+#include "yb/common/ql_type.h"
 #include "yb/common/xcluster_util.h"
 
 #include "yb/docdb/docdb_pgapi.h"
@@ -35,6 +37,8 @@
 #include "yb/master/catalog_manager_cdc_bg_tasks.h"
 #include "yb/master/catalog_manager-internal.h"
 #include "yb/master/catalog_manager.h"
+#include "yb/master/catalog_manager_util.h"
+#include "yb/master/cdcsdk_manager.h"
 #include "yb/master/master_ddl.pb.h"
 #include "yb/master/master_heartbeat.pb.h"
 #include "yb/master/master_replication.pb.h"
@@ -810,6 +814,79 @@ bool DetectsPublicationChangesImplicitly(
          !IsNotificationSlotCreationRequest(req, namespace_name);
 }
 
+// A table of that name that the user created would otherwise only fail the pollers, in the logs
+// of the tservers.
+Status CheckCdcChangesTable(CatalogManagerIf& catalog_manager, const std::string& namespace_name) {
+  auto table = catalog_manager.GetTableInfoFromNamespaceNameAndTableName(
+      YQL_DATABASE_PGSQL, namespace_name, kPgYbCdcChangesTableName, "public");
+  SCHECK(
+      table, NotFound, "Table public.$0 not found in database $1", kPgYbCdcChangesTableName,
+      namespace_name);
+  const auto schema = VERIFY_RESULT(table->GetSchema());
+
+  auto mismatch = [&namespace_name](const std::string& detail) {
+    return STATUS_FORMAT(
+        IllegalState,
+        "Table public.$0 in database $1 is not the table that replication slots write their "
+        "changes to ($2). Rename or drop it to create a replication slot.",
+        kPgYbCdcChangesTableName, namespace_name, detail);
+  };
+  if (schema.num_columns() != cdc::kCdcTableColumns.size() ||
+      schema.num_key_columns() != cdc::kCdcTableNumKeyColumns ||
+      schema.num_hash_key_columns() != 1) {
+    return mismatch(Format(
+        "$0 columns, $1 in the primary key, $2 hashed", schema.num_columns(),
+        schema.num_key_columns(), schema.num_hash_key_columns()));
+  }
+  for (size_t i = 0; i < cdc::kCdcTableColumns.size(); ++i) {
+    const auto& column = schema.column(i);
+    const auto& expected = cdc::kCdcTableColumns[i];
+    if (column.name() != expected.name || column.type()->main() != expected.type) {
+      return mismatch(Format(
+          "column $0 is $1 $2, expected $3 $4", i, column.name(), column.type()->main(),
+          expected.name, expected.type));
+    }
+    if (i > 0 && i < cdc::kCdcTableNumKeyColumns &&
+        column.sorting_type() != SortingType::kAscending &&
+        column.sorting_type() != SortingType::kAscendingNullsLast) {
+      return mismatch(Format("key column $0 is not ascending", column.name()));
+    }
+  }
+  return Status::OK();
+}
+
+// Creates the table that the CDC table pollers populate, in the database the slot is created in,
+// or checks the one that is there. Blocks on a DDL run by a tserver's postgres, which calls back
+// into this master, so the caller must not hold any catalog lock.
+Status CreateCdcChangesTableIfNotExists(
+    CatalogManagerIf& catalog_manager, const std::string& namespace_name,
+    CoarseTimePoint deadline) {
+  std::string columns;
+  std::string key;
+  for (size_t i = 0; i < cdc::kCdcTableColumns.size(); ++i) {
+    const auto& column = cdc::kCdcTableColumns[i];
+    columns += Format("$0 $1, ", column.name, column.sql_type);
+    if (i < cdc::kCdcTableNumKeyColumns) {
+      key += Format("$0$1 $2", i == 0 ? "" : ", ", column.name, i == 0 ? "HASH" : "ASC");
+    }
+  }
+  // In a colocated database a table is colocated by default, and a colocated table cannot be hash
+  // partitioned.
+  const auto statement = Format(
+      "CREATE TABLE IF NOT EXISTS public.$0 ($1PRIMARY KEY ($2)) WITH (colocation = false)",
+      kPgYbCdcChangesTableName, columns, key);
+
+  // The callback can run after we give up waiting, so it must not reference the stack.
+  auto sync = std::make_shared<Synchronizer>();
+  RETURN_NOT_OK(ExecutePgsqlStatements(
+      namespace_name, {statement}, catalog_manager, deadline,
+      Synchronizer::AsStdStatusCallback(sync)));
+  RETURN_NOT_OK_PREPEND(
+      sync->WaitUntil(ToSteady(deadline)),
+      Format("Failed to create table $0 in database $1", kPgYbCdcChangesTableName, namespace_name));
+  return CheckCdcChangesTable(catalog_manager, namespace_name);
+}
+
 }  // namespace
 
 Status CatalogManager::DropXClusterStreamsOfTables(const std::unordered_set<TableId>& table_ids) {
@@ -1263,6 +1340,19 @@ Status CatalogManager::CreateNewCDCStreamForNamespace(
   // A slot created without a publication is a regular stream.
   bool is_publications_bound_stream_req;
   bool has_bound_publication;
+
+  if (FLAGS_TEST_cdcsdk_enable_cdc_table) {
+    auto namespace_name = VERIFY_RESULT(FindNamespaceById(namespace_id))->name();
+    if (namespace_name != kYbSystemDbName &&
+        IsLogicalReplicationStreamCreationRequest(req, namespace_name)) {
+      // Created before the tables of the stream are collected, so that the exclusion in
+      // IsInternalTableToBeExcludedFromCDCSDKStream applies to it.
+      RETURN_NOT_OK(CreateCdcChangesTableIfNotExists(
+          *this, namespace_name,
+          rpc ? rpc->GetClientDeadline()
+              : CoarseMonoClock::now() + FLAGS_master_rpc_timeout_ms * 1ms));
+    }
+  }
 
   // TODO(#19211): Validate that if the ns type is PGSQL, it must have the replication slot name in
   // the request. This can only be done after we have ensured that YSQL is the only client
@@ -3364,6 +3454,14 @@ bool CatalogManager::IsTableEligibleForCDCSDKStream(
 
 bool CatalogManager::IsInternalTableToBeExcludedFromCDCSDKStream(
     const TableInfo::ReadLock& lock) const {
+  // The CDC table holds the changes that the CDC table pollers read from the streams. Streaming
+  // it would make the pollers capture their own writes.
+  if (FLAGS_TEST_cdcsdk_enable_cdc_table && lock->table_type() == PGSQL_TABLE_TYPE &&
+      lock->name() == kPgYbCdcChangesTableName &&
+      lock->schema().deprecated_pgschema_name() == "public") {
+    return true;
+  }
+
   // xCluster DDL replication tables (yb_xcluster_ddl_replication.ddl_queue and .replicated_ddls)
   // drive xCluster DDL replication.
   return lock->IsXClusterDDLReplicationTable();
@@ -7806,6 +7904,8 @@ Status CatalogManager::FillHeartbeatResponseCDC(
   }
 
   RETURN_NOT_OK(xcluster_manager_->FillHeartbeatResponse(req, resp));
+
+  cdcsdk_manager_->FillHeartbeatResponse(req, resp);
 
   return Status::OK();
 }

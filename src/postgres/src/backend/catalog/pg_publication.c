@@ -45,6 +45,7 @@
 #include "catalog/index.h"
 #include "pg_yb_utils.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
+#include "yb/yql/pggate/ybc_gflags.h"
 
 /* Records association between publication and published table */
 typedef struct
@@ -1996,6 +1997,16 @@ yb_pg_relation_is_publishable(PG_FUNCTION_ARGS, Oid relid)
 bool
 yb_is_publishable_relation(Relation rel)
 {
+	/*
+	 * The CDC table holds the changes of the published tables. Publishing it
+	 * would make its own writes show up as changes. Without the CDC table,
+	 * a user table of that name is publishable like any other.
+	 */
+	if (*YBCGetGFlags()->TEST_cdcsdk_enable_cdc_table &&
+		RelationGetNamespace(rel) == PG_PUBLIC_NAMESPACE &&
+		strcmp(RelationGetRelationName(rel), YB_CDC_CHANGES_TABLE_NAME) == 0)
+		return false;
+
 	return (is_publishable_class(RelationGetRelid(rel), rel->rd_rel) &&
 			(yb_cdcsdk_stream_tables_without_primary_key ||
 			 YBRelationHasPrimaryKey(rel)) &&
