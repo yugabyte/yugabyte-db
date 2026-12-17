@@ -24,15 +24,18 @@
 #include "yb/client/yb_op.h"
 #include "yb/client/yb_table_name.h"
 
+#include "yb/common/common_flags.h"
 #include "yb/common/ql_protocol.messages.h"
 #include "yb/common/schema_pbutil.h"
 #include "yb/common/xcluster_util.h"
 
 #include "yb/master/catalog_manager.h"
+#include "yb/master/cdcsdk_manager.h"
 #include "yb/master/master_ddl.pb.h"
 #include "yb/master/master_replication.pb.h"
 #include "yb/master/master.h"
 #include "yb/master/scoped_leader_shared_lock.h"
+#include "yb/master/sys_catalog_constants.h"
 #include "yb/master/xcluster/xcluster_manager_if.h"
 
 #include "yb/rpc/messenger.h"
@@ -124,6 +127,9 @@ void XClusterSafeTimeService::ProcessTaskPeriodically() {
   auto result = ComputeSafeTime(leader_term, /* update_metrics */ true);
   if (result.ok()) {
     further_computation_needed = result.get();
+  } else if (result.status().IsTryAgain()) {
+    // For one, a new master leader that has not listed the tablets of the CDC table pollers yet.
+    YB_LOG_EVERY_N_SECS(INFO, 30) << "XClusterSafeTime task is not ready: " << result.status();
   } else {
     LOG(WARNING) << "Failure in XClusterSafeTime task: " << result;
   }
@@ -473,7 +479,10 @@ Result<bool> XClusterSafeTimeService::ComputeSafeTime(
     }
   }
 
-  const auto previous_safe_time_map = GetXClusterNamespaceToSafeTimeMap();
+  auto previous_safe_time_map = GetXClusterNamespaceToSafeTimeMap();
+  if (cdc_table_registry_version_) {
+    previous_safe_time_map.merge(master_->xcluster_manager()->GetCdcNamespaceToSafeTimeMap());
+  }
   MakeAtLeastPrevious(previous_safe_time_map, namespace_safe_time_map);
 
   // Update any namespace safe times where the filter removed all tables.
@@ -591,18 +600,49 @@ XClusterNamespaceToSafeTimeMap XClusterSafeTimeService::GetMaxNamespaceSafeTimeF
   return max_safe_time_map;
 }
 
+Status XClusterSafeTimeService::AddCdcTableTabletsToNamespaceMap(
+    const cdc::CdcTablePollerRegistryPB& registry) {
+  for (const auto& stream : registry.streams()) {
+    const auto stream_id = VERIFY_RESULT(xrepl::StreamId::FromString(stream.stream_id()));
+    auto tablet_ids = stream.tablet_ids();
+    // Catalog changes are written to the CDC table as well, by the one tserver that polls the
+    // sys catalog tablet for them.
+    if (stream.poll_sys_catalog()) {
+      *tablet_ids.Add() = kSysCatalogTabletId;
+    }
+    for (const auto& tablet_id : tablet_ids) {
+      const auto key = VERIFY_RESULT(xcluster::SafeTimeTablePK::FromProducerTabletInfo(
+          xcluster::kCdcTableReplicationGroupId, tablet_id, /* producer_table_id= */ "",
+          stream_id));
+      producer_tablet_namespace_map_[key] = stream.namespace_id();
+    }
+  }
+  return Status::OK();
+}
+
 Status XClusterSafeTimeService::RefreshProducerTabletToNamespaceMap() {
+  // With the CDC table, the map also has the tablets that the CDC table pollers poll, and the
+  // service computes the CDC safe time of their databases alongside the xCluster safe times.
+  // Everything downstream of this map is shared.
+  std::optional<cdc::CdcTablePollerRegistryPB> cdc_table_registry;
+  if (FLAGS_TEST_cdcsdk_enable_cdc_table) {
+    cdc_table_registry =
+        VERIFY_RESULT(catalog_manager_->GetCdcsdkManagerImpl().GetCdcTableRegistry());
+  }
+  const auto cdc_table_registry_version =
+      cdc_table_registry ? std::optional(cdc_table_registry->version()) : std::nullopt;
   auto latest_config_version = VERIFY_RESULT(catalog_manager_->GetClusterConfigVersion());
   const bool include_stream_id = FLAGS_xcluster_safe_time_table_include_stream_id;
 
   if (latest_config_version == cluster_config_version_ &&
-      include_stream_id == producer_tablet_keys_have_stream_id_) {
+      include_stream_id == producer_tablet_keys_have_stream_id_ &&
+      cdc_table_registry_version == cdc_table_registry_version_) {
     return Status::OK();
   }
 
   producer_tablet_namespace_map_.clear();
   ddl_queue_tablet_ids_.clear();
-
+  std::set<NamespaceId> xcluster_namespace_ids;
   const auto transactional_replication_groups =
       master_->xcluster_manager()->GetInboundTransactionalReplicationGroups();
   if (!transactional_replication_groups.empty()) {
@@ -632,6 +672,7 @@ Status XClusterSafeTimeService::RefreshProducerTabletToNamespaceMap() {
               const auto key = VERIFY_RESULT(xcluster::SafeTimeTablePK::FromProducerTabletInfo(
                   replication_group_id, tablet_id, producer_table_id, stream_id));
               producer_tablet_namespace_map_[key] = consumer_namespace_id;
+              xcluster_namespace_ids.insert(consumer_namespace_id);
               if (stream_entry.is_ddl_queue_table()) {
                 ddl_queue_tablet_ids_.insert(tablet_id);
               }
@@ -642,10 +683,16 @@ Status XClusterSafeTimeService::RefreshProducerTabletToNamespaceMap() {
     }
   }
 
+  if (cdc_table_registry) {
+    RETURN_NOT_OK(AddCdcTableTabletsToNamespaceMap(*cdc_table_registry));
+  }
+  xcluster_namespace_ids_ = std::move(xcluster_namespace_ids);
+
   // It's important to use the version and flag value we got before getting the registry, as they
   // could have changed again.
   cluster_config_version_ = latest_config_version;
   producer_tablet_keys_have_stream_id_ = include_stream_id;
+  cdc_table_registry_version_ = cdc_table_registry_version;
 
   return Status::OK();
 }
@@ -670,8 +717,17 @@ Status XClusterSafeTimeService::SetXClusterSafeTime(
     }
   }
 
-  return master_->xcluster_manager()->SetXClusterNamespaceToSafeTimeMap(
-      leader_term, new_safe_time_map);
+  // A CDC safe time is persisted apart from the xCluster safe times, so that it never reaches a
+  // tserver as one: the tserver would make the database read only.
+  XClusterNamespaceToSafeTimeMap xcluster_safe_time_map;
+  XClusterNamespaceToSafeTimeMap cdc_safe_time_map;
+  for (const auto& [namespace_id, safe_time] : new_safe_time_map) {
+    auto& map =
+        xcluster_namespace_ids_.contains(namespace_id) ? xcluster_safe_time_map : cdc_safe_time_map;
+    map[namespace_id] = safe_time;
+  }
+  return master_->xcluster_manager()->SetNamespaceToSafeTimeMaps(
+      leader_term, xcluster_safe_time_map, cdc_safe_time_map);
 }
 
 Status XClusterSafeTimeService::CleanupEntriesFromTable(

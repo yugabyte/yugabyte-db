@@ -126,7 +126,11 @@ Result<SafeTimeTablePK> SafeTimeTablePK::FromProducerTabletInfo(
   SafeTimeTablePK result;
   result.replication_group_id_ = replication_group_id;
   result.tablet_id_ = producer_tablet_id;
-  if (FLAGS_xcluster_safe_time_table_include_stream_id) {
+  // Every database polled into its CDC table has a stream of its own that polls the sys catalog
+  // tablet, so without the stream the databases would share its row. No older release writes or
+  // reads the rows of the CDC table, so they need not wait for the flag.
+  if (FLAGS_xcluster_safe_time_table_include_stream_id ||
+      replication_group_id == kCdcTableReplicationGroupId) {
     RSTATUS_DCHECK(
         !stream_id.IsNil(), IllegalState, "Nil stream ID for producer tablet $0",
         producer_tablet_id);

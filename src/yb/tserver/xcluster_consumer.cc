@@ -1012,7 +1012,11 @@ void XClusterConsumer::PublishXClusterSafeTime() {
 }
 
 Status XClusterConsumer::PublishXClusterSafeTimeInternal() {
-  if (is_shutdown_ || !xcluster_context_.SafeTimeComputationRequired()) {
+  // The safe times of the CDC table pollers go to the same table, from which the master computes
+  // the CDC safe time of their database. A non-empty registry has a non-zero version.
+  const bool has_cdc_table_pollers = cdc_table_registry_version() != 0;
+  if (is_shutdown_ ||
+      (!has_cdc_table_pollers && !xcluster_context_.SafeTimeComputationRequired())) {
     return Status::OK();
   }
 
@@ -1027,7 +1031,8 @@ Status XClusterConsumer::PublishXClusterSafeTimeInternal() {
   {
     SharedLock read_lock(pollers_map_mutex_);
     for (auto& [producer_info, poller] : pollers_map_) {
-      if (xcluster_context_.SafeTimeComputationRequired(poller->GetConsumerNamespaceId())) {
+      if (IsCdcTablePoller(*poller) ||
+          xcluster_context_.SafeTimeComputationRequired(poller->GetConsumerNamespaceId())) {
         auto safe_time = poller->GetSafeTime();
         VLOG_IF_WITH_FUNC(2, safe_time.is_special()) << Format(
             "Found special safe time for producer tablet $0: $1", producer_info, safe_time);

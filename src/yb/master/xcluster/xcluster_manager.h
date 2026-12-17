@@ -155,8 +155,10 @@ class XClusterManager : public XClusterManagerIf,
 
   // XCluster Safe Time.
   XClusterNamespaceToSafeTimeMap GetXClusterNamespaceToSafeTimeMap() const override;
-  Status SetXClusterNamespaceToSafeTimeMap(
-      const int64_t leader_term, const XClusterNamespaceToSafeTimeMap& safe_time_map) override;
+  XClusterNamespaceToSafeTimeMap GetCdcNamespaceToSafeTimeMap() const override;
+  Status SetNamespaceToSafeTimeMaps(
+      const int64_t leader_term, const XClusterNamespaceToSafeTimeMap& xcluster_safe_time_map,
+      const XClusterNamespaceToSafeTimeMap& cdc_safe_time_map) override;
   Status GetXClusterSafeTime(
       const GetXClusterSafeTimeRequestPB* req, GetXClusterSafeTimeResponsePB* resp,
       rpc::RpcContext* rpc, const LeaderEpoch& epoch);

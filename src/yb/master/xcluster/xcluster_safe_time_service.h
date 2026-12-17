@@ -32,6 +32,8 @@
 
 #pragma once
 
+#include <set>
+
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/strand.hpp>
 
@@ -51,6 +53,10 @@
 namespace yb {
 
 class MetricRegistry;
+
+namespace cdc {
+class CdcTablePollerRegistryPB;
+}  // namespace cdc
 
 namespace master {
 
@@ -104,12 +110,17 @@ class XClusterSafeTimeService {
   // Returns true if an update was made, else false.
   virtual Status RefreshProducerTabletToNamespaceMap() REQUIRES(mutex_);
 
+  // Adds the tablets that the CDC table pollers poll to producer_tablet_namespace_map_.
+  Status AddCdcTableTabletsToNamespaceMap(const cdc::CdcTablePollerRegistryPB& registry)
+      REQUIRES(mutex_);
+
   virtual Result<bool> CreateTableRequired() REQUIRES(mutex_);
 
   virtual XClusterNamespaceToSafeTimeMap GetXClusterNamespaceToSafeTimeMap() const;
 
   virtual Status SetXClusterSafeTime(
-      const int64_t leader_term, const XClusterNamespaceToSafeTimeMap& new_safe_time_map);
+      const int64_t leader_term, const XClusterNamespaceToSafeTimeMap& new_safe_time_map)
+      REQUIRES(mutex_);
 
   virtual Status CleanupEntriesFromTable(
       const std::vector<xcluster::SafeTimeTablePK>& entries_to_delete) REQUIRES(mutex_);
@@ -142,6 +153,12 @@ class XClusterSafeTimeService {
   std::unique_ptr<client::TableHandle> safe_time_table_;
 
   int32_t cluster_config_version_ GUARDED_BY(mutex_) = kInvalidClusterConfigVersion;
+  // Version of the CDC table poller registry that producer_tablet_namespace_map_ was built from,
+  // if it was built from one.
+  std::optional<uint64_t> cdc_table_registry_version_ GUARDED_BY(mutex_);
+  // The namespaces of producer_tablet_namespace_map_ that are xCluster targets. The safe times of
+  // the others are CDC safe times, and are persisted apart from the xCluster ones.
+  std::set<NamespaceId> xcluster_namespace_ids_ GUARDED_BY(mutex_);
   bool producer_tablet_keys_have_stream_id_ GUARDED_BY(mutex_) = false;
   std::map<xcluster::SafeTimeTablePK, NamespaceId> producer_tablet_namespace_map_
       GUARDED_BY(mutex_);

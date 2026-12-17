@@ -48,6 +48,12 @@ class CdcsdkManager : public CdcsdkManagerIf {
   void FillHeartbeatResponse(const TSHeartbeatRequestPB& req, TSHeartbeatResponsePB* resp)
       EXCLUDES(cdc_table_registry_mutex_);
 
+  // The registry, for the xCluster safe time service, which computes the CDC safe time of a
+  // database over the tablets in it. Fails until the registry has been computed in the current
+  // leader term: an older one, or none, must not pass for the tablets that are polled now.
+  Result<cdc::CdcTablePollerRegistryPB> GetCdcTableRegistry() const
+      EXCLUDES(cdc_table_registry_mutex_);
+
  private:
   // The position that the poller of a split tablet reported, by stream and tablet.
   using CdcTableSplitReports =

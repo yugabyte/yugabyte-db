@@ -48,8 +48,13 @@ class XClusterTargetManager {
 
   XClusterNamespaceToSafeTimeMap GetXClusterNamespaceToSafeTimeMap() const;
 
-  Status SetXClusterNamespaceToSafeTimeMap(
-      const int64_t leader_term, const XClusterNamespaceToSafeTimeMap& safe_time_map);
+  // The CDC safe times of the databases that are polled into their CDC table.
+  XClusterNamespaceToSafeTimeMap GetCdcNamespaceToSafeTimeMap() const;
+
+  // Persists both sets of safe times, each replacing what was there.
+  Status SetNamespaceToSafeTimeMaps(
+      const int64_t leader_term, const XClusterNamespaceToSafeTimeMap& xcluster_safe_time_map,
+      const XClusterNamespaceToSafeTimeMap& cdc_safe_time_map);
 
   Status GetXClusterSafeTime(GetXClusterSafeTimeResponsePB* resp, const LeaderEpoch& epoch);
 
