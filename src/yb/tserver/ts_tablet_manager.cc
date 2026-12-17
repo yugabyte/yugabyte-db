@@ -107,6 +107,7 @@
 
 #include "yb/tserver/full_compaction_manager.h"
 #include "yb/tserver/heartbeater.h"
+#include "yb/tserver/local_catalog_copy.h"
 #include "yb/tserver/remote_bootstrap_client.h"
 #include "yb/tserver/remote_bootstrap_session.h"
 #include "yb/tserver/remote_snapshot_transfer_client.h"
@@ -4730,10 +4731,14 @@ HybridTime TSTabletManager::ComputeDbHistoryRetentionPinCutoff(
 docdb::HistoryCutoff TSTabletManager::LocalCatalogAllowedHistoryCutoff() {
   const auto retention_sec =
       ANNOTATE_UNPROTECTED_READ(FLAGS_timestamp_syscatalog_history_retention_interval_sec);
-  if (retention_sec <= 0) {
-    return {.cotables_cutoff_ht = HybridTime::kMax, .primary_cutoff_ht = HybridTime::kMax};
+  auto allowed = retention_sec <= 0
+      ? HybridTime::kMax : server_->Clock()->Now().AddSeconds(-retention_sec);
+  // New sessions read the copy at its safe time, which stays while the catalog is not written.
+  auto* copy = server_->local_catalog_copy();
+  if (const auto safe_time = copy ? copy->safe_time() : HybridTime::kInvalid;
+      safe_time.is_valid()) {
+    allowed.MakeAtMost(safe_time);
   }
-  const auto allowed = server_->Clock()->Now().AddSeconds(-retention_sec);
   return {.cotables_cutoff_ht = allowed, .primary_cutoff_ht = allowed};
 }
 

@@ -110,6 +110,8 @@ DECLARE_int32(log_min_seconds_to_retain);
 DECLARE_int32(log_min_segments_to_retain);
 DECLARE_int32(master_ts_rpc_timeout_ms);
 DECLARE_int32(retryable_request_timeout_secs);
+DECLARE_int32(timestamp_history_retention_interval_sec);
+DECLARE_int32(timestamp_syscatalog_history_retention_interval_sec);
 DECLARE_uint32(local_catalog_apply_write_timeout_ms);
 DECLARE_uint32(local_catalog_bootstrap_retry_max_backoff_ms);
 DECLARE_uint64(consensus_max_batch_size_bytes);
@@ -2030,13 +2032,15 @@ class PgLocalCatalogApplyTest : public PgLocalCatalogCopyTest {
   void SetUp() override {
     // Disable compactions so RegularDbKvs comparisons are deterministic: a compaction on the master
     // removes old versions while the copy retains them from bootstrap, causing a spurious mismatch.
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_disable_compactions) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_disable_compactions) = DisableCompactions();
     PgLocalCatalogCopyTest::SetUp();
     // kCopyTsIndex runs no postgres and therefore has no automatic YSQL lease.
     // RunCycleUntilCaughtUp requires every tserver to be a push target, which
     // requires a live YSQL lease, so start one here.
     ASSERT_OK(CopyTs().server()->StartYSQLLeaseRefresher());
   }
+
+  virtual bool DisableCompactions() const { return true; }
 
   // Runs one push cycle until all copies are caught up and returns the copy's applied_op_id.
   Result<OpId> CatchUp() {
@@ -2433,6 +2437,9 @@ TEST_F(PgLocalCatalogApplyTest, OverlappingPushesAreIdempotent) {
 
 class PgLocalCatalogReadTest : public PgLocalCatalogApplyTest {
  protected:
+  // The read tests compare no raw key-value pairs, and one of them compacts the copy.
+  bool DisableCompactions() const override { return false; }
+
   // Read RPCs served by the master leader. A catalog read that a tserver forwards is one of them.
   uint64_t MasterReadRpcs() {
     return LeaderMaster().master()->metric_entity()->FindOrCreateMetric<Histogram>(
@@ -2892,6 +2899,52 @@ TEST_F(PgLocalCatalogReadTest, SessionStaysOnMasterAfterCopyCouldNotServe) {
       30s * kTimeMultiplier, "Lease of the Postgres tserver ended"));
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_read) = false;
   ASSERT_EQ(ASSERT_RESULT(lease_read.get()), 0);
+}
+
+// With no catalog writes the pusher skips its cycles, so the copy's safe time stays where the last
+// push left it. A compaction of the copy after its history retention has passed must not stop
+// reads at that safe time.
+TEST_F(PgLocalCatalogReadTest, QuietCatalogOutlivesCopyHistoryRetention) {
+  constexpr int kRetentionSec = 3;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_syscatalog_history_retention_interval_sec) =
+      kRetentionSec;
+  ASSERT_OK(WaitForNotificationsTable());
+  auto ddl_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(ddl_conn.Execute("CREATE TABLE local_catalog_quiet_t (k INT PRIMARY KEY)"));
+  ASSERT_OK(CatchUp());
+  const auto safe_time = Copy(kPgTsIndex).safe_time();
+  ASSERT_TRUE(safe_time.is_valid());
+
+  // The catalog stays quiet for longer than the copy's history retention.
+  SleepFor(MonoDelta::FromSeconds(3 * kRetentionSec));
+  ASSERT_EQ(Copy(kPgTsIndex).safe_time(), safe_time);
+
+  // Without a compaction of the copy, a new session still reads the copy.
+  auto served_before = CopyCounter(METRIC_local_catalog_reads_served, kPgTsIndex);
+  auto reads_before = MasterReadRpcs();
+  {
+    auto conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(conn.Fetch("SELECT * FROM local_catalog_quiet_t"));
+  }
+  ASSERT_EQ(MasterReadRpcs(), reads_before);
+  ASSERT_GT(CopyCounter(METRIC_local_catalog_reads_served, kPgTsIndex), served_before);
+
+  auto peer = Copy(kPgTsIndex).TEST_tablet_peer();
+  ASSERT_TRUE(peer);
+  auto tablet = ASSERT_RESULT(peer->shared_tablet());
+  ASSERT_OK(tablet->ForceManualRocksDBCompact());
+  ASSERT_EQ(Copy(kPgTsIndex).safe_time(), safe_time);
+
+  // After the compaction a new session still reads the copy.
+  served_before = CopyCounter(METRIC_local_catalog_reads_served, kPgTsIndex);
+  const auto to_master_before = CopyCounter(METRIC_local_catalog_reads_to_master, kPgTsIndex);
+  reads_before = MasterReadRpcs();
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Fetch("SELECT * FROM local_catalog_quiet_t"));
+  ASSERT_EQ(MasterReadRpcs(), reads_before);
+  ASSERT_GT(CopyCounter(METRIC_local_catalog_reads_served, kPgTsIndex), served_before);
+  ASSERT_EQ(CopyCounter(METRIC_local_catalog_reads_to_master, kPgTsIndex), to_master_before);
 }
 
 }  // namespace yb::pgwrapper
