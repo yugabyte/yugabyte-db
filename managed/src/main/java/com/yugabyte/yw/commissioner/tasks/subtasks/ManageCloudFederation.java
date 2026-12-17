@@ -8,6 +8,7 @@ import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.commissioner.tasks.payload.NodeAgentRpcPayload;
 import com.yugabyte.yw.common.NodeAgentClient;
 import com.yugabyte.yw.common.NodeCloudDetector;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.models.NodeAgent;
@@ -113,6 +114,13 @@ public class ManageCloudFederation extends NodeTaskBase {
           sourceCloud,
           configuredTargetClouds(taskParams().targets));
       return;
+    }
+    if (sourceCloud == CloudType.oci && !nodeAgent.isOnYbaVersion()) {
+      // An older node-agent ignores the OCI source and reports success on credentials that fail.
+      throw new IllegalStateException(
+          String.format(
+              "Node agent %s is at version %s, not %s. Upgrade it before federating a node on OCI.",
+              nodeAgent.getIp(), nodeAgent.getVersion(), Util.getYbaVersion()));
     }
 
     log.info(
