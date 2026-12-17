@@ -102,6 +102,19 @@ public class ProviderValidationErrorsTest {
   }
 
   @Test
+  public void fieldOfTheV1ProviderOnlyIsForTheWholeProvider() {
+    // The spec has no client secret: YBA uses the host's identity.
+    String key = "$.details.cloudInfo.azu.azuClientSecret";
+    assertNull(ProviderValidationErrors.toV2Field(key, AZU));
+    PlatformServiceException e =
+        new PlatformServiceException(
+            400, Json.toJson(ImmutableMap.of(key, List.of("Invalid client secret"))));
+    assertEquals(
+        List.of(new ProviderNetworkFinding("", Check.PROVIDER, key + ": Invalid client secret")),
+        ProviderValidationErrors.fromV1(e, AZU));
+  }
+
+  @Test
   public void plainMessage() {
     PlatformServiceException e =
         new PlatformServiceException(400, "Invalid GCP-SA Credentials [check logs for more info]");

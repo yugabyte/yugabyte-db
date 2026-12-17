@@ -143,12 +143,13 @@ public class GcpNetworkFactsCollector implements NetworkFactsCollector {
    * network has one route table for all regions, so the result is the same for each subnet.
    */
   HostRoute hostRoute(GCPProjectApiClient client, String project, String network, Ipv4Cidr hostIp) {
+    String hostNetwork = null;
     try {
       JsonNode hostInfo = cloudQueryHelper.getCurrentHostInfo(CloudType.gcp);
       // The metadata gives the host network's name, and the host's project; a shared VPC host
       // network's project is known only by number. A name alone can match a network of another
       // project (every project's auto network is "default"): such a match is unknown, not routed.
-      String hostNetwork = hostInfo.path("network").asText(null);
+      hostNetwork = hostInfo.path("network").asText(null);
       String hostProject = hostInfo.path("project").asText(null);
       boolean nameOnlyMatch = false;
       if (network.equals(hostNetwork)) {
@@ -226,7 +227,8 @@ public class GcpNetworkFactsCollector implements NetworkFactsCollector {
       return new HostRoute(Reach.NOT_ROUTED, false, detail);
     } catch (Exception e) {
       log.warn("Failed to read the routes of GCP network {}", network, e);
-      return new HostRoute(Reach.UNKNOWN, false, e.getMessage());
+      // A host network of the same name may be the provider's network.
+      return new HostRoute(Reach.UNKNOWN, false, e.getMessage(), network.equals(hostNetwork));
     }
   }
 

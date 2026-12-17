@@ -38,6 +38,11 @@ public final class ProviderNetworkChecker {
   // Most pairs of subnets listed in one message.
   private static final int MAX_PAIRS_IN_MESSAGE = 5;
 
+  // Why a rule may or may not apply, for warnings: the sources and targets YBA can't resolve.
+  private static final String UNRESOLVED_REASON =
+      "a rule's source or target is one YBA can't resolve (another security group, a prefix"
+          + " list, a service tag, a service account or an application security group)";
+
   private ProviderNetworkChecker() {}
 
   /** The result of the rules for a traffic source. */
@@ -146,9 +151,13 @@ public final class ProviderNetworkChecker {
             } else if (verdict == Verdict.UNKNOWN) {
               warnings.add(
                   String.format(
-                      "%s: could not tell whether %s lets TCP port %d (%s) in %s, as a rule's"
-                          + " source is another security group or a service account",
-                      rules.field(), rules.name(), port.getValue(), port.getKey(), pair));
+                      "%s: could not tell whether %s lets TCP port %d (%s) in %s, as %s",
+                      rules.field(),
+                      rules.name(),
+                      port.getValue(),
+                      port.getKey(),
+                      pair,
+                      UNRESOLVED_REASON));
             }
           }
         }
@@ -221,10 +230,14 @@ public final class ProviderNetworkChecker {
             warnings.add(
                 String.format(
                     "%s: could not tell whether %s lets the YBA host %s in on TCP port %d (%s),"
-                        + " as YBA can't tell whether a rule's source (another security group, a"
-                        + " service account, the nodes' own group or tag, or the VirtualNetwork"
-                        + " tag) includes the host",
-                    rules.field(), rules.name(), hostIp, port.getValue(), port.getKey()));
+                        + " as %s, or a rule for the nodes' own security group or tag, or for the"
+                        + " VirtualNetwork tag, may include the host",
+                    rules.field(),
+                    rules.name(),
+                    hostIp,
+                    port.getValue(),
+                    port.getKey(),
+                    UNRESOLVED_REASON));
           }
         }
       }

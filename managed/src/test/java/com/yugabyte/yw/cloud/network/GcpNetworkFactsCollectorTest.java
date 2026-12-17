@@ -3,6 +3,7 @@
 package com.yugabyte.yw.cloud.network;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -197,5 +198,9 @@ public class GcpNetworkFactsCollectorTest {
     hostIn("yba-proj", "yba-net");
     when(client.getNetwork(anyString(), anyString())).thenThrow(new java.io.IOException("403"));
     assertEquals(Reach.UNKNOWN, reach("proj", "db"));
+    assertFalse(collector.hostRoute(client, "proj", "db", HOST).sameNetwork());
+    // A host network of the same name, in another project or not, may be the provider's.
+    hostIn("yba-proj", "db");
+    assertTrue(collector.hostRoute(client, "proj", "db", HOST).sameNetwork());
   }
 }

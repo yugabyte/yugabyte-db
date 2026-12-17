@@ -9,6 +9,7 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import api.v2.mappers.ProviderValidationMapper;
@@ -174,6 +175,7 @@ public class AwsNetworkFactsCollectorTest extends FakeDBApplication {
     assertEquals("vpc-1", a.network());
     // The YBA host is in another VPC.
     assertFalse(a.hostRoute().sameNetwork());
+    verify(ec2).close();
     assertEquals(Reach.ROUTED, a.hostRoute().reach());
     assertEquals(Reach.NOT_ROUTED, facts.subnets().get(1).hostRoute().reach());
 

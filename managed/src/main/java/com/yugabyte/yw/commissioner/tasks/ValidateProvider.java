@@ -8,6 +8,7 @@ import api.v2.models.ProviderValidationSpec;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.inject.Inject;
 import com.yugabyte.yw.cloud.CloudAPI;
+import com.yugabyte.yw.cloud.network.NetworkPorts;
 import com.yugabyte.yw.cloud.network.ProviderNetworkFinding;
 import com.yugabyte.yw.cloud.network.ProviderNetworkFinding.Check;
 import com.yugabyte.yw.cloud.network.ProviderNetworkValidator;
@@ -110,8 +111,10 @@ public class ValidateProvider extends AbstractTaskBase {
   }
 
   private void check(ProviderValidationSpec spec, Result result) {
+    NetworkPorts ports = ProviderValidationMapper.toNetworkPorts(spec.getPorts());
     Provider provider =
-        ProviderValidationMapper.toV1Provider(params().customerUUID, spec.getNetwork());
+        ProviderValidationMapper.toV1Provider(
+            params().customerUUID, spec.getNetwork(), ports.ssh());
     // As the v1 create does before it validates.
     CloudAPI cloudAPI = cloudAPIFactory.get(provider.getCode());
     if (cloudAPI != null) {
@@ -143,8 +146,6 @@ public class ValidateProvider extends AbstractTaskBase {
                 : finding);
       }
     }
-    result.errors.addAll(
-        networkValidator.validate(
-            provider, ProviderValidationMapper.toNetworkPorts(spec.getPorts()), result.warnings));
+    result.errors.addAll(networkValidator.validate(provider, ports, result.warnings));
   }
 }

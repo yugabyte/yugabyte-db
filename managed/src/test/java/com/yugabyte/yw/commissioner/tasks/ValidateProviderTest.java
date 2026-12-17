@@ -134,6 +134,15 @@ public class ValidateProviderTest extends FakeDBApplication {
     verify(networkValidator).validate(any(), ports.capture(), anyList());
     assertEquals(5434, ports.getValue().ysql());
     assertEquals(NetworkPorts.DEFAULTS.ssh(), ports.getValue().ssh());
+    assertEquals(Integer.valueOf(22), provider.getDetails().getSshPort());
+  }
+
+  @Test
+  public void sshPortOfTheSpecIsTheV1ProvidersSshPort() {
+    ValidateProvider task = task(spec(aws()).ports(new ProviderValidationPorts().ssh(2222)));
+    task.run();
+    // The v1 validators check the SSH port of the provider's details.
+    assertEquals(Integer.valueOf(2222), validatedProvider().getDetails().getSshPort());
   }
 
   @Test

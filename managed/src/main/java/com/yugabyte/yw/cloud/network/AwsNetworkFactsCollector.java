@@ -89,7 +89,13 @@ public class AwsNetworkFactsCollector implements NetworkFactsCollector {
       @Nullable Ipv4Cidr hostIp,
       @Nullable String hostVpc) {
     boolean hostInVpc = hostVpc != null && hostVpc.equals(region.getVnetName());
-    Ec2Client ec2 = awsCloudImpl.getEC2Client(provider, region.getCode());
+    try (Ec2Client ec2 = awsCloudImpl.getEC2Client(provider, region.getCode())) {
+      return collectRegion(ec2, region, regionIndex, hostIp, hostInVpc);
+    }
+  }
+
+  private List<SubnetFact> collectRegion(
+      Ec2Client ec2, Region region, int regionIndex, @Nullable Ipv4Cidr hostIp, boolean hostInVpc) {
     List<AvailabilityZone> zones = region.getZones();
     List<String> subnetIds = new ArrayList<>();
     for (AvailabilityZone zone : zones) {

@@ -46,9 +46,15 @@ public final class ProviderValidationMapper {
    * of a region.
    */
   public static Provider toV1Provider(UUID customerUUID, ProviderNetworkSpec network) {
+    return toV1Provider(customerUUID, network, NetworkPorts.DEFAULTS.ssh());
+  }
+
+  /** The v1 provider, with the SSH port that the v1 validators check. */
+  public static Provider toV1Provider(UUID customerUUID, ProviderNetworkSpec network, int sshPort) {
     ObjectNode json = Json.newObject();
     json.put("name", PROVIDER_NAME);
     ObjectNode details = json.putObject("details");
+    details.put("sshPort", sshPort);
     ObjectNode cloudInfo = details.putObject("cloudInfo");
     ArrayNode regions = json.putArray("regions");
     json.putArray("imageBundles");

@@ -540,5 +540,8 @@ public class ProviderNetworkCheckerTest {
             warnings);
     assertEquals(List.of(), findings);
     assertFalse(warnings.isEmpty());
+    assertTrue(
+        warnings.get(0),
+        warnings.get(0).contains("a service account or an application security group"));
   }
 }
