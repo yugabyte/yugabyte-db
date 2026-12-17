@@ -44,6 +44,8 @@ extern YbVirtualWalRecord *YBCReadRecord(List *publication_names);
 
 extern XLogRecPtr YBCGetFlushRecPtr(void);
 
+extern bool YBCHasCachedRecord(void);
+
 extern void YbCheckReplicaIdentityForPlugin(Oid table_oid, char identity);
 
 extern XLogRecPtr YBCCalculatePersistAndGetRestartLSN(XLogRecPtr confirmed_flush);
