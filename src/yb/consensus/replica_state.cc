@@ -140,7 +140,7 @@ Status ReplicaState::LockForStart(UniqueLock* lock) const {
 }
 
 bool ReplicaState::IsLocked() const {
-  std::unique_lock<std::mutex> lock(update_lock_, std::try_to_lock);
+  UniqueLock lock(update_lock_, std::try_to_lock);
   return !lock.owns_lock();
 }
 
@@ -1574,7 +1574,14 @@ OpId ReplicaState::MinRetryableRequestOpId() {
 void ReplicaState::NotifyReplicationFinishedUnlocked(
     const ConsensusRoundPtr& round, const Status& status, int64_t leader_term,
     OpIds* applied_op_ids) {
+  // See UpdateLock. The callbacks of consensus-only operations can change the state.
+  const auto op_type = round->replicate_msg()->op_type();
+  std::optional<ReverseLock<std::unique_lock<std::mutex>>> state_unlock;
+  if (status.ok() && op_type != NO_OP && op_type != CHANGE_CONFIG_OP) {
+    state_unlock.emplace(update_lock_.state_lock);
+  }
   round->NotifyReplicationFinished(status, leader_term, applied_op_ids);
+  state_unlock.reset();
   retryable_requests_.ReplicationFinished(*round->replicate_msg(), status, leader_term);
   if (OpId::FromPB(round->replicate_msg()->id()) == GetPendingSplitOpIdUnlocked()) {
     // There are two cases this can happen:

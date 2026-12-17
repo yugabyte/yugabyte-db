@@ -112,7 +112,21 @@ class ReplicaState {
     kShutDown
   };
 
-  typedef std::unique_lock<std::mutex> UniqueLock;
+  /// The Raft state lock: writer_mutex admits one writer at a time, state_mutex guards the state.
+  /// Applying an operation can take minutes, e.g. when it flushes (#33506), but does not change
+  /// the state, so it holds only writer_mutex. See LockForReadDuringApply.
+  struct UpdateLock {
+    void lock() NO_THREAD_SAFETY_ANALYSIS { writer_mutex.lock(); state_lock.lock(); }
+    void unlock() NO_THREAD_SAFETY_ANALYSIS { state_lock.unlock(); writer_mutex.unlock(); }
+    bool try_lock() { return std::try_lock(writer_mutex, state_lock) == -1; }
+
+    std::mutex writer_mutex;
+    std::mutex state_mutex;
+    // The writer's hold on state_mutex. Guarded by writer_mutex.
+    std::unique_lock<std::mutex> state_lock{state_mutex, std::defer_lock};
+  };
+
+  typedef std::unique_lock<UpdateLock> UniqueLock;
 
   ReplicaState(
       ConsensusOptions options, std::string peer_uuid, std::unique_ptr<ConsensusMetadata> cmeta,
@@ -159,6 +173,10 @@ class ReplicaState {
 
   // Obtains the lock for a state read, does not check state.
   UniqueLock LockForRead() const;
+
+  /// Same, but does not wait for an operation being applied, so that heartbeats do not stall.
+  /// Only for reading the consensus metadata and the leader lease.
+  auto LockForReadDuringApply() const { return std::unique_lock(update_lock_.state_mutex); }
 
   // Obtains the lock so that we can advance the majority replicated
   // index and possibly the committed index.
@@ -513,8 +531,8 @@ class ReplicaState {
   // The UUID of the local peer.
   const std::string peer_uuid_;
 
-  mutable std::mutex update_lock_;
-  mutable std::condition_variable cond_;
+  mutable UpdateLock update_lock_;
+  mutable std::condition_variable_any cond_;
 
   // Consensus metadata persistence object.
   std::unique_ptr<ConsensusMetadata> cmeta_;

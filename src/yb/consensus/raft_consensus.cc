@@ -3666,7 +3666,7 @@ const std::optional<CloneSourceInfo>& RaftConsensus::clone_source_info() const {
 }
 
 OpId RaftConsensus::GetPendingConfigOpId() const {
-  auto lock = state_->LockForRead();
+  auto lock = state_->LockForReadDuringApply();
   // The log's pending config op can be older than the RBS one, when the RBS source is a follower
   // that doesn't know its op is committed. A leader doesn't append a config op while another config
   // op is pending, so the larger op is pending if either is.
@@ -3675,7 +3675,7 @@ OpId RaftConsensus::GetPendingConfigOpId() const {
 }
 
 LeaderLeaseStatus RaftConsensus::GetLeaderLeaseStatusIfLeader(MicrosTime* ht_lease_exp) const {
-  auto lock = state_->LockForRead();
+  auto lock = state_->LockForReadDuringApply();
   LeaderLeaseStatus leader_lease_status = LeaderLeaseStatus::NO_MAJORITY_REPLICATED_LEASE;
   if (GetRoleUnlocked() == PeerRole::LEADER) {
     leader_lease_status = GetLeaderLeaseStatusUnlocked(ht_lease_exp);
@@ -3702,7 +3702,7 @@ LeaderLeaseStatus RaftConsensus::GetLeaderLeaseStatusUnlocked(MicrosTime* ht_lea
 ConsensusStatePB RaftConsensus::ConsensusState(
     ConsensusConfigType type,
     LeaderLeaseStatus* leader_lease_status) const {
-  auto lock = state_->LockForRead();
+  auto lock = state_->LockForReadDuringApply();
   return ConsensusStateUnlocked(type, leader_lease_status);
 }
 
