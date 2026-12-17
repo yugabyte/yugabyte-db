@@ -558,27 +558,6 @@ _readExtensibleNode(void)
 	READ_DONE();
 }
 
-/* YB: custom read for ScalarArrayOpExpr to conditionally skip hashfuncid/negfuncid */
-static ScalarArrayOpExpr *
-_readScalarArrayOpExpr(void)
-{
-	READ_LOCALS(ScalarArrayOpExpr);
-
-	READ_OID_FIELD(opno);
-	READ_OID_FIELD(opfuncid);
-	if (GetYbExpressionVersion() != 11)
-	{
-		READ_OID_FIELD(hashfuncid);
-		READ_OID_FIELD(negfuncid);
-	}
-	READ_BOOL_FIELD(useOr);
-	READ_OID_FIELD(inputcollid);
-	READ_NODE_FIELD(args);
-	READ_LOCATION_FIELD(location);
-
-	READ_DONE();
-}
-
 /*
  * YB: custom read for Var.  At expression version 15 a PG15 yb-tserver wrote
  * it, without varnullingrels (PG16) and varreturningtype (PG18); they keep
