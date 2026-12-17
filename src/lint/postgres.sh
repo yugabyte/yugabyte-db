@@ -247,9 +247,10 @@ else
                 continue
               elif [ -z "$line" ] && ! "$skipped_leading_blank"; then
                 # When the YB includes block is surrounded by blank lines,
-                # diff may attribute the blank line before the block, rather
-                # than the one after, to the YB side.  Skip only that one: more
-                # YB-added blank lines before the block are still an error.
+                # diff may report the blank line before the block as YB-added,
+                # rather than the one after it. Ignore one blank line before
+                # the block for that reason. A second one falls through to the
+                # error below.
                 skipped_leading_blank=true
                 continue
               elif [[ "$line" != '/* YB includes */' ]]; then
@@ -285,8 +286,9 @@ else
           done < <(grep -n '' "$1" | sed -n "$line_ranges"p)
         done
 
-    # A YB includes block should come with a YB-added blank line so that YB
-    # files lay out the block consistently.
+    # A YB includes block should come with a blank line that YB adds, on top of
+    # the blank lines upstream already has around it, as other YB includes
+    # blocks do. Without one, the block sits directly between upstream lines.
     # diff may put that blank line in a different hunk from the block:
     #
     #   diff output                  YB file
@@ -332,8 +334,7 @@ else
       }' - "$1" <<<"$diff_result"
 
     # The YB-added blank line goes after the block, not before it, so a block
-    # never has two blank lines right above it.  This needs no diff, so it
-    # gives the same result with every diff implementation.
+    # never has two blank lines right above it.
     awk '
       FNR >= 3 && $0 == "/* YB includes */" && prev1 == "" && prev2 == "" {
         print "error:blank_lines_before_yb_includes_block:" \
