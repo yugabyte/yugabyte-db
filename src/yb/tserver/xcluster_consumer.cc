@@ -76,6 +76,16 @@ METRIC_DEFINE_counter(server, xcluster_consumer_poll_failure_count,
     "Number of poll failures encountered by XClusterConsumer. Poll failures are "
     "errors applying changes to the target cluster.");
 
+METRIC_DEFINE_counter(server, cdc_table_poller_local_get_changes,
+    "CDC table poller local GetChanges", yb::MetricUnit::kRequests,
+    "Number of GetChanges calls that the CDC table pollers made on the CDC service of their own "
+    "tserver in process, in the poller's own thread, instead of as a GetChangesRpc.");
+
+METRIC_DEFINE_counter(server, cdc_table_poller_skipped_applies,
+    "CDC table poller skipped applies", yb::MetricUnit::kUnits,
+    "Number of GetChanges responses with nothing for the CDC table that a CDC table poller did "
+    "not pass through the output client.");
+
 DEPRECATE_FLAG(int32, cdc_consumer_handler_thread_pool_size, "05_2024");
 
 DEFINE_NON_RUNTIME_int32(xcluster_consumer_thread_pool_size, 0,
@@ -96,8 +106,9 @@ DEFINE_RUNTIME_int32(apply_changes_max_send_rate_mbps, 100,
 
 DEFINE_NON_RUNTIME_int32(cdc_table_poller_thread_pool_size, 0,
     "Max size of the thread pool of the CDC table pollers, which is separate from the one of the "
-    "xCluster pollers. If set to 0, then the thread pool will use the default size (number of cpus "
-    "on the system).");
+    "xCluster pollers. With cdc_table_poller_local_get_changes, a poller holds a thread for the "
+    "whole of each GetChanges. If set to 0, then the thread pool will use the default size (number "
+    "of cpus on the system).");
 TAG_FLAG(cdc_table_poller_thread_pool_size, advanced);
 
 DEFINE_RUNTIME_int32(cdc_table_poller_max_write_rate_mbps, 100,
@@ -225,6 +236,9 @@ XClusterConsumer::XClusterConsumer(
       .apply_failures =
           METRIC_cdc_table_poller_apply_failure_count.Instantiate(server_metric_entity),
       .poll_failures = METRIC_cdc_table_poller_poll_failure_count.Instantiate(server_metric_entity),
+      .local_get_changes =
+          METRIC_cdc_table_poller_local_get_changes.Instantiate(server_metric_entity),
+      .skipped_applies = METRIC_cdc_table_poller_skipped_applies.Instantiate(server_metric_entity),
   };
 }
 

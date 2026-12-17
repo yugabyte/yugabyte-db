@@ -2132,11 +2132,18 @@ void CDCServiceImpl::GetChanges(
       }
 
       bool force_update = req->force_update_cdc_state_checkpoint() || snapshot_bootstrap;
+      // A CDC table poller runs this handler in its own thread. A write to a cdc_state tablet that
+      // has lost its majority, as at tserver shutdown, would hold that thread, and the shutdown
+      // that joins it, for the session's timeout, 60 s by default, so the call's deadline bounds
+      // it. Other callers don't wait for the handler past their timeout.
+      const auto checkpoint_write_deadline =
+          req->has_cdc_table_options() ? deadline : CoarseTimePoint::max();
       RPC_STATUS_RETURN_ERROR(
           UpdateCheckpointAndActiveTime(
               producer_tablet, OpId::FromPB(resp->checkpoint().op_id()), commit_op_id,
               last_record_hybrid_time, cdc_sdk_safe_time, record.GetSourceType(), force_update,
-              is_snapshot, snapshot_key, (is_snapshot && is_colocated) ? req->table_id() : ""),
+              is_snapshot, snapshot_key, (is_snapshot && is_colocated) ? req->table_id() : "",
+              checkpoint_write_deadline),
           resp->mutable_error(), CDCErrorPB::INTERNAL_ERROR, context);
     }
 
@@ -4298,7 +4305,8 @@ void CDCServiceImpl::TabletLeaderGetChanges(
           Format(
               "Could not create valid handle for GetChangesRpc: tablet=$0, peer=$1",
               req->tablet_id(),
-              peer->permanent_uuid())),
+              // Null when this tserver has no replica of the tablet.
+              peer ? peer->permanent_uuid() : std::string("none"))),
       resp->mutable_error(), CDCErrorPB::INTERNAL_ERROR, *context.get());
 
   // Increment Proxy Metric.
@@ -5189,7 +5197,7 @@ Status CDCServiceImpl::UpdateCheckpointAndActiveTime(
     const TabletStreamInfo& producer_tablet, const OpId& sent_op_id, const OpId& commit_op_id,
     uint64_t last_record_hybrid_time, const std::optional<HybridTime>& cdc_sdk_safe_time,
     const CDCRequestSource& request_source, bool force_update, bool is_snapshot,
-    const std::string& snapshot_key, const TableId& colocated_table_id) {
+    const std::string& snapshot_key, const TableId& colocated_table_id, CoarseTimePoint deadline) {
   bool update_cdc_state = impl_->UpdateCheckpoint(producer_tablet, sent_op_id, commit_op_id);
   if (!update_cdc_state && !force_update) {
     return Status::OK();
@@ -5212,6 +5220,9 @@ Status CDCServiceImpl::UpdateCheckpointAndActiveTime(
       producer_tablet.tablet_id == master::kSysCatalogTabletId && request_source == CDCSDK &&
       is_cdc_table_internal_stream()) {
     sys_catalog_checkpoint_lock = std::unique_lock(cdc_table_sys_catalog_checkpoint_mutex_);
+    // The write has to be over before the lock is released: one that is still in flight could
+    // apply after that of a later checkpoint.
+    deadline = CoarseTimePoint::max();
     const auto stored = VERIFY_RESULT(cdc_state_table_->TryFetchEntry(
         {producer_tablet.tablet_id, producer_tablet.stream_id},
         CDCStateTableEntrySelector().IncludeCheckpoint()));
@@ -5273,9 +5284,10 @@ Status CDCServiceImpl::UpdateCheckpointAndActiveTime(
 
     if (producer_tablet.tablet_id != FLAGS_TEST_cdc_tablet_id_to_stall_state_table_updates) {
       if (!is_snapshot) {
-        RETURN_NOT_OK(cdc_state_table_->UpdateEntries({entry}, false, {"snapshot_key"}));
+        RETURN_NOT_OK(
+            cdc_state_table_->UpdateEntries({entry}, false, {"snapshot_key"}, deadline));
       } else {
-        RETURN_NOT_OK(cdc_state_table_->UpdateEntries({entry}));
+        RETURN_NOT_OK(cdc_state_table_->UpdateEntries({entry}, false, {}, deadline));
       }
     }
   }
@@ -5290,12 +5302,13 @@ Status CDCServiceImpl::UpdateCheckpointAndActiveTime(
     if (force_update && checkpoint.term() == 0 && checkpoint.index() == 0) {
       RETURN_NOT_OK(UpdateCheckpointAndActiveTime(
           producer_tablet, sent_op_id, commit_op_id, last_record_hybrid_time, cdc_sdk_safe_time,
-          request_source, force_update, is_snapshot, "", ""));
+          request_source, force_update, is_snapshot, "", "", deadline));
     } else {
       CDCStateTableEntry entry(producer_tablet.tablet_id, producer_tablet.stream_id);
       entry.active_time = last_active_time;
       entry.cdc_sdk_safe_time = checkpoint.has_snapshot_time() ? checkpoint.snapshot_time() : 0;
-      RETURN_NOT_OK(cdc_state_table_->UpdateEntries({entry}, false, {"snapshot_key"}));
+      RETURN_NOT_OK(
+          cdc_state_table_->UpdateEntries({entry}, false, {"snapshot_key"}, deadline));
     }
   }
 

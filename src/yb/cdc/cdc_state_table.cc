@@ -682,15 +682,16 @@ Status CDCStateTable::WriteEntries(
     const std::vector<CDCEntry>& entries, QLWriteRequestPB::QLStmtType statement_type,
     QLOperator condition_op, const bool replace_full_map,
     const std::vector<std::string>& keys_to_delete,
-    const std::vector<DataEntryCondition>& data_entry_conditions) {
+    const std::vector<DataEntryCondition>& data_entry_conditions, CoarseTimePoint deadline) {
   // TODO(async_flush): https://github.com/yugabyte/yugabyte-db/issues/12173
-  // The callback holds a weak reference, so returning on an error without waiting is safe even if
-  // the callback runs later.
+  // The callback holds a weak reference, so returning on an error or at the deadline without
+  // waiting is safe even if the callback runs later.
   auto sync = std::make_shared<Synchronizer>();
   RETURN_NOT_OK(WriteEntriesAsync<CDCEntry>(
       entries, statement_type, Synchronizer::AsStdStatusCallback(sync), condition_op,
       replace_full_map, keys_to_delete, data_entry_conditions));
-  return sync->Wait();
+  // CoarseTimePoint::max() maps to the steady time point max(), which waits without a limit.
+  return sync->WaitUntil(ToSteady(deadline));
 }
 
 Status CDCStateTable::InsertEntriesAsync(
@@ -712,10 +713,11 @@ Status CDCStateTable::InsertEntries(
 
 Status CDCStateTable::UpdateEntries(
     const std::vector<CDCStateTableEntry>& entries, const bool replace_full_map,
-    const std::vector<std::string>& keys_to_delete) {
+    const std::vector<std::string>& keys_to_delete, CoarseTimePoint deadline) {
   VLOG_WITH_FUNC(1) << yb::ToString(entries);
   return WriteEntries(
-      entries, QLWriteRequestPB::QL_STMT_UPDATE, QL_OP_EXISTS, replace_full_map, keys_to_delete);
+      entries, QLWriteRequestPB::QL_STMT_UPDATE, QL_OP_EXISTS, replace_full_map, keys_to_delete,
+      /*data_entry_conditions=*/{}, deadline);
 }
 
 Status CDCStateTable::FlushAndWait(client::YBSession& session) {
