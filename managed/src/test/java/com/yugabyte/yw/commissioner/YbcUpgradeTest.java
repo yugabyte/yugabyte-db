@@ -9,6 +9,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anySet;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doNothing;
@@ -22,6 +23,7 @@ import static org.mockito.Mockito.when;
 import com.typesafe.config.Config;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.payload.NodeAgentRpcPayload;
+import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleClusterServerCtl;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.KubernetesManagerFactory;
 import com.yugabyte.yw.common.ModelFactory;
@@ -186,6 +188,29 @@ public class YbcUpgradeTest extends FakeDBApplication {
   @Test
   public void testUpgradeFailsWhenTwoYbcRunAfterStart() {
     assertUpgradeFailsWithYbcProcesses("" /* leftAfterStop */, "1234 5678" /* pidsAfterStart */);
+  }
+
+  @Test
+  public void testStartFollowsStopWhenKillAllFails() {
+    lenient()
+        .when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList()))
+        .thenReturn(ShellResponse.create(1, "connection reset"));
+    String oldYbcVersion = defaultUniverse.getUniverseDetails().getYbcSoftwareVersion();
+    ybcUpgrade.scheduleRunner();
+    assertEquals(
+        oldYbcVersion,
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+            .getUniverseDetails()
+            .getYbcSoftwareVersion());
+    // The failed kill-all fails the node, but YBC is still started again.
+    verify(mockNodeAgentRpcPayload, atLeastOnce())
+        .setupServerControlBits(
+            any(),
+            any(),
+            argThat(
+                p ->
+                    p instanceof AnsibleClusterServerCtl.Params
+                        && "start".equals(((AnsibleClusterServerCtl.Params) p).command)));
   }
 
   @Test

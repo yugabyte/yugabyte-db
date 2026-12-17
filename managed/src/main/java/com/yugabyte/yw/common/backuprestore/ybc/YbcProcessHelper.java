@@ -7,6 +7,7 @@ import com.google.common.collect.ImmutableList;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.ShellProcessContext;
 import com.yugabyte.yw.common.ShellResponse;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.util.Arrays;
@@ -39,10 +40,19 @@ public final class YbcProcessHelper {
   @VisibleForTesting static final String LEFT_MARKER = "YBC_LEFT:";
   @VisibleForTesting static final String PIDS_MARKER = "YBC_PIDS:";
 
-  // Prints this user's yb-controller-server PIDs, one per line. Matches on argv[0] so it finds a
-  // controller wherever it was started from, and skips the --only_bind run of yb-bind_check.
+  private static final String PGREP_YBC =
+      "pgrep -u \"$(id -u)\" -f \"^([^ ]*/)?yb-controller-server( |$)\"";
+
+  // Fails the command on a pgrep error, then defines ybc_pids, which prints this user's
+  // yb-controller-server PIDs. pgrep exits 1 when nothing matches; a higher exit (no pgrep, bad
+  // usage) must not read as "no YBC running". Matches on argv[0] so it finds a controller wherever
+  // it was started from, and skips the --only_bind run of yb-bind_check.
   private static final String LIST_PIDS_FUNCTION =
-      "ybc_pids() { for p in $(pgrep -u \"$(id -u)\" -f \"^([^ ]*/)?yb-controller-server( |$)\""
+      PGREP_YBC
+          + " >/dev/null 2>&1; rc=$?; if [ $rc -gt 1 ]; then echo \"pgrep failed with exit $rc\";"
+          + " exit $rc; fi; "
+          + "ybc_pids() { for p in $("
+          + PGREP_YBC
           + " 2>/dev/null); do if [ -r /proc/$p/cmdline ] && ! tr \"\\000\" \" \""
           + " < /proc/$p/cmdline | grep -q -- --only_bind; then echo $p; fi; done; }; ";
 
@@ -57,7 +67,8 @@ public final class YbcProcessHelper {
    * node's yb-controller-server, and returns no command output.
    */
   public static boolean canRunOnNode(Universe universe, NodeDetails node) {
-    return universe.getCluster(node.placementUuid).userIntent.providerType != CloudType.local;
+    Cluster cluster = universe.getCluster(node.placementUuid);
+    return cluster == null || cluster.getProviderCloudType(node) != CloudType.local;
   }
 
   public static ShellProcessContext shellContext() {

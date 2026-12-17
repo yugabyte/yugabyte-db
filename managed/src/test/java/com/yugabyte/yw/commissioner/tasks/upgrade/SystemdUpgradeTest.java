@@ -104,6 +104,11 @@ public class SystemdUpgradeTest extends UpgradeTaskTest {
     assertEquals(tservers, killAll.size());
     assertEquals(tservers, starts.size());
     assertEquals(tservers, checks.size());
+    // After the rolling flow's configures, which re-render yb-server-ctl.sh, so that the old
+    // script's cron entry can't start a YBC again after the kill-all.
+    List<Integer> configures =
+        positions(taskInfo, t -> t.getTaskType() == TaskType.AnsibleConfigureServers);
+    assertTrue(Collections.max(configures) < Collections.min(killAll));
     assertTrue(Collections.max(killAll) < Collections.min(starts));
     assertTrue(Collections.max(starts) < Collections.min(checks));
   }

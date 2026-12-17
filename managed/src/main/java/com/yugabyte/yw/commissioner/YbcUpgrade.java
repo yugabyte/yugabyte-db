@@ -507,14 +507,19 @@ public class YbcUpgrade {
               node,
               ybcServerControlParams("stop" /* command */, universe, node, ybcVersion)),
           NodeAgentRpcPayload.DEFAULT_CONFIGURE_USER);
-      stopLeftoverYbcProcesses(universe, node);
-      nodeAgentClient.runServerControl(
-          nodeAgent,
-          nodeAgentRpcPayload.setupServerControlBits(
-              universe,
-              node,
-              ybcServerControlParams("start" /* command */, universe, node, ybcVersion)),
-          NodeAgentRpcPayload.DEFAULT_CONFIGURE_USER);
+      // The start runs even if the kill-all fails, so a failed command can't leave the node
+      // without YBC; the kill-all's error still fails the node.
+      try {
+        stopLeftoverYbcProcesses(universe, node);
+      } finally {
+        nodeAgentClient.runServerControl(
+            nodeAgent,
+            nodeAgentRpcPayload.setupServerControlBits(
+                universe,
+                node,
+                ybcServerControlParams("start" /* command */, universe, node, ybcVersion)),
+            NodeAgentRpcPayload.DEFAULT_CONFIGURE_USER);
+      }
       waitForSingleYbcProcess(universe, node);
     } else {
       nodeManager.nodeCommand(NodeManager.NodeCommandType.Configure, params).processErrors();
@@ -523,12 +528,15 @@ public class YbcUpgrade {
               NodeManager.NodeCommandType.Control,
               ybcServerControlParams("stop" /* command */, universe, node, ybcVersion))
           .processErrors();
-      stopLeftoverYbcProcesses(universe, node);
-      nodeManager
-          .nodeCommand(
-              NodeManager.NodeCommandType.Control,
-              ybcServerControlParams("start" /* command */, universe, node, ybcVersion))
-          .processErrors();
+      try {
+        stopLeftoverYbcProcesses(universe, node);
+      } finally {
+        nodeManager
+            .nodeCommand(
+                NodeManager.NodeCommandType.Control,
+                ybcServerControlParams("start" /* command */, universe, node, ybcVersion))
+            .processErrors();
+      }
       waitForSingleYbcProcess(universe, node);
     }
   }

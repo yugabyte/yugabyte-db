@@ -74,14 +74,6 @@ public class SystemdUpgrade extends UpgradeTaskBase {
           if (taskParams().isYbcInstalled()) {
             createStopServerTasks(nodes.tserversList, ServerType.CONTROLLER, false)
                 .setSubTaskGroupType(getTaskSubGroupType());
-            // The stop reaches only the unit's cgroup (node agent) or the PID-file process
-            // (yb-server-ctl.sh), so a cron-started YBC or a copy from the cron start race survives
-            // it. Stop every yb-controller-server, so none is left to run next to the systemd one.
-            createYbcProcessCommandTasks(
-                "StopLeftoverYbcProcesses",
-                nodes.tserversList,
-                YbcProcessHelper.killAllCommand(),
-                YbcProcessHelper::checkKillAll);
           }
           // Rolling Upgrade Systemd
           createRollingUpgradeTaskFlow(
@@ -96,9 +88,17 @@ public class SystemdUpgrade extends UpgradeTaskBase {
               false);
 
           if (taskParams().isYbcInstalled()) {
-            // Nothing above starts YBC: configure only rewrites its unit, and the rolling flow
-            // skips
-            // starting processes. Start it under systemd, then require exactly one.
+            // The stop above reaches only the unit's cgroup (node agent) or the PID-file process
+            // (yb-server-ctl.sh), so a cron-started YBC survives it, and until configure re-renders
+            // yb-server-ctl.sh the cron entry can start one again. Stop every yb-controller-server
+            // only now.
+            createYbcProcessCommandTasks(
+                "StopLeftoverYbcProcesses",
+                nodes.tserversList,
+                YbcProcessHelper.killAllCommand(),
+                YbcProcessHelper::checkKillAll);
+            // Configure only rewrites the YBC unit, and the rolling flow skips starting processes.
+            // Start YBC under systemd, then require exactly one.
             createServerControlTasks(
                     nodes.tserversList,
                     ServerType.CONTROLLER,
