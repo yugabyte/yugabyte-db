@@ -553,7 +553,7 @@ public class YbcUpgrade {
     ShellResponse response =
         nodeUniverseManager.runCommand(
             NodeUniverseContext.of(universe, node, YbcProcessHelper.shellContext()),
-            YbcProcessHelper.killAllCommand());
+            YbcProcessHelper.killAllCommand(nodeUniverseManager.getYbHomeDir(node, universe)));
     YbcProcessHelper.checkKillAll(node, response);
   }
 

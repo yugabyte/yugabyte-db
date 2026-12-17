@@ -82,10 +82,21 @@ public final class YbcProcessHelper {
   /**
    * Command that stops every yb-controller-server of the user: SIGTERM, up to 10 s, then SIGKILL
    * and up to 5 s. Run it only after the supervisor's own stop, when no YBC should be running.
+   *
+   * <p>It first deletes yb-server-ctl.sh's controller PID file, as that script's own stop does. A
+   * node with a yb-server-ctl.sh older than its systemd guard may have the {@code cron-check ||
+   * start} crontab entry; once the PID file names a dead process, cron-check fails and the entry
+   * starts a YBC next to systemd's. With no PID file, cron-check passes.
    */
-  public static List<String> killAllCommand() {
+  public static List<String> killAllCommand(String ybHomeDir) {
+    if (ybHomeDir == null || StringUtils.containsAny(ybHomeDir, "'\"$`\\")) {
+      throw new IllegalArgumentException("Unsupported yb home directory: " + ybHomeDir);
+    }
     return bashCommand(
         LIST_PIDS_FUNCTION
+            + "rm -f \""
+            + ybHomeDir
+            + "/controller/logs/yb-controller.pid\"; "
             + "P=$(ybc_pids | xargs); "
             + "if [ -n \"$P\" ]; then "
             + "kill -TERM $P 2>/dev/null; "
@@ -124,7 +135,7 @@ public final class YbcProcessHelper {
             + "true");
   }
 
-  /** Throws if any yb-controller-server is still running after {@link #killAllCommand()}. */
+  /** Throws if any yb-controller-server is still running after {@link #killAllCommand}. */
   public static void checkKillAll(NodeDetails node, ShellResponse response) {
     String output =
         response

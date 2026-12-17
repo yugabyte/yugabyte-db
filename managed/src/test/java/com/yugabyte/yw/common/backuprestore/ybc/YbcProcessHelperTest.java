@@ -5,9 +5,11 @@ package com.yugabyte.yw.common.backuprestore.ybc;
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
+import com.yugabyte.yw.common.RemoteTransportSimulator;
+import com.yugabyte.yw.common.RemoteTransportSimulator.Transport;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.util.Arrays;
@@ -30,19 +32,33 @@ public class YbcProcessHelperTest {
     return ShellResponse.create(0, ShellResponse.RUN_COMMAND_OUTPUT_PREFIX + "\n" + lines);
   }
 
-  // node agent and ssh.py join argv with spaces and wrap an element that contains a space in single
-  // quotes, without escaping the ones inside. Only the script after bash -c may contain spaces.
-  private static void assertTransportSafe(List<String> command) {
-    assertEquals(3, command.size());
-    assertEquals(Arrays.asList("bash", "-c"), command.subList(0, 2));
-    assertFalse(command.get(2).contains("'"));
+  // runCommand(context, List) and RunNodeCommand send these with useBash=true.
+  private static void assertSurvivesAllTransports(List<String> command) {
+    for (Transport transport : Transport.values()) {
+      assertEquals(
+          transport + " corrupted the command",
+          command,
+          RemoteTransportSimulator.deliverViaRunCommand(transport, command, true /* useBash */));
+    }
   }
 
   @Test
-  public void testCommandsSurviveTransportQuoting() {
-    assertTransportSafe(YbcProcessHelper.killAllCommand());
-    assertTransportSafe(YbcProcessHelper.waitForSingleCommand(true));
-    assertTransportSafe(YbcProcessHelper.waitForSingleCommand(false));
+  public void testCommandsSurviveAllTransports() {
+    assertSurvivesAllTransports(YbcProcessHelper.killAllCommand("/home/yugabyte"));
+    assertSurvivesAllTransports(YbcProcessHelper.killAllCommand("/mnt/yb home"));
+    assertSurvivesAllTransports(YbcProcessHelper.waitForSingleCommand(true));
+    assertSurvivesAllTransports(YbcProcessHelper.waitForSingleCommand(false));
+  }
+
+  @Test
+  public void testKillAllDeletesPidFileFirst() {
+    String script = YbcProcessHelper.killAllCommand("/home/yugabyte").get(2);
+    int rm = script.indexOf("rm -f \"/home/yugabyte/controller/logs/yb-controller.pid\"");
+    assertTrue(rm >= 0);
+    assertTrue(rm < script.indexOf("kill -TERM"));
+    for (String home : Arrays.asList(null, "/home/it's", "/home/$USER", "/a\"b", "/a`b`")) {
+      assertThrows(IllegalArgumentException.class, () -> YbcProcessHelper.killAllCommand(home));
+    }
   }
 
   @Test

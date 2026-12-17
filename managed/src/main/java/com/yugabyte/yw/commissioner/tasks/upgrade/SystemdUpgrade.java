@@ -5,11 +5,8 @@ package com.yugabyte.yw.commissioner.tasks.upgrade;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
-import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
-import com.yugabyte.yw.commissioner.tasks.subtasks.RunNodeCommand;
-import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcProcessHelper;
 import com.yugabyte.yw.forms.SystemdUpgradeParams;
@@ -17,7 +14,7 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import java.util.List;
-import java.util.function.BiConsumer;
+import java.util.stream.Collectors;
 import javax.inject.Inject;
 
 @Abortable
@@ -92,11 +89,18 @@ public class SystemdUpgrade extends UpgradeTaskBase {
             // (yb-server-ctl.sh), so a cron-started YBC survives it, and until configure re-renders
             // yb-server-ctl.sh the cron entry can start one again. Stop every yb-controller-server
             // only now.
-            createYbcProcessCommandTasks(
+            Universe universe = getUniverse();
+            List<NodeDetails> ybcNodes =
+                nodes.tserversList.stream()
+                    .filter(n -> YbcProcessHelper.canRunOnNode(universe, n))
+                    .collect(Collectors.toList());
+            createRunNodeCommandTask(
                 "StopLeftoverYbcProcesses",
-                nodes.tserversList,
-                YbcProcessHelper.killAllCommand(),
-                YbcProcessHelper::checkKillAll);
+                getTaskSubGroupType(),
+                ybcNodes,
+                n -> YbcProcessHelper.killAllCommand(nodeUniverseManager.getYbHomeDir(n, universe)),
+                YbcProcessHelper::checkKillAll,
+                YbcProcessHelper.shellContext());
             // Configure only rewrites the YBC unit, and the rolling flow skips starting processes.
             // Start YBC under systemd, then require exactly one.
             createServerControlTasks(
@@ -107,43 +111,19 @@ public class SystemdUpgrade extends UpgradeTaskBase {
                 .setSubTaskGroupType(getTaskSubGroupType());
             createWaitForYbcServerTask(nodes.tserversList)
                 .setSubTaskGroupType(getTaskSubGroupType());
-            createYbcProcessCommandTasks(
+            createRunNodeCommandTask(
                 "CheckSingleYbcProcess",
-                nodes.tserversList,
-                YbcProcessHelper.waitForSingleCommand(true /* exactlyOne */),
+                getTaskSubGroupType(),
+                ybcNodes,
+                n -> YbcProcessHelper.waitForSingleCommand(true /* exactlyOne */),
                 (node, response) ->
-                    YbcProcessHelper.checkSingle(node, response, true /* exactlyOne */));
+                    YbcProcessHelper.checkSingle(node, response, true /* exactlyOne */),
+                YbcProcessHelper.shellContext());
           }
 
           // Persist useSystemd changes
           createPersistSystemdUpgradeTask(true).setSubTaskGroupType(getTaskSubGroupType());
         });
-  }
-
-  // Not createRunNodeCommandTask, which labels its group as preflight checks: these commands stop
-  // processes and check the result of the upgrade.
-  private void createYbcProcessCommandTasks(
-      String name,
-      List<NodeDetails> nodes,
-      List<String> command,
-      BiConsumer<NodeDetails, ShellResponse> check) {
-    Universe universe = getUniverse();
-    SubTaskGroup subTaskGroup = createSubTaskGroup(name, getTaskSubGroupType());
-    for (NodeDetails node : nodes) {
-      if (!YbcProcessHelper.canRunOnNode(universe, node)) {
-        continue;
-      }
-      RunNodeCommand.Params params = new RunNodeCommand.Params();
-      params.setUniverseUUID(taskParams().getUniverseUUID());
-      params.nodeName = node.getNodeName();
-      params.command = command;
-      params.responseConsumer = response -> check.accept(node, response);
-      params.shellContext = YbcProcessHelper.shellContext();
-      RunNodeCommand task = createTask(RunNodeCommand.class);
-      task.initialize(params);
-      subTaskGroup.addSubTask(task);
-    }
-    getRunnableTask().addSubTaskGroup(subTaskGroup);
   }
 
   private void createSystemdUpgradeTasks(List<NodeDetails> nodes, ServerType processType) {

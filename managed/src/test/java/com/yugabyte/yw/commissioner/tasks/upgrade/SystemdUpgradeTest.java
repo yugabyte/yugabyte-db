@@ -18,6 +18,7 @@ import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcProcessHelper;
 import com.yugabyte.yw.forms.SystemdUpgradeParams;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeOption;
+import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.util.Collections;
@@ -34,6 +35,8 @@ import org.mockito.junit.MockitoJUnitRunner;
 @RunWith(MockitoJUnitRunner.class)
 public class SystemdUpgradeTest extends UpgradeTaskTest {
 
+  private static final String YB_HOME = "/home/yugabyte";
+
   @InjectMocks private SystemdUpgrade systemdUpgrade;
 
   @Override
@@ -44,6 +47,11 @@ public class SystemdUpgradeTest extends UpgradeTaskTest {
     systemdUpgrade.setUserTaskUUID(UUID.randomUUID());
     setUnderReplicatedTabletsMock();
     setFollowerLagMock();
+    lenient().when(mockNodeUniverseManager.getYbHomeDir(any(), any())).thenReturn(YB_HOME);
+  }
+
+  private static List<String> killAll() {
+    return YbcProcessHelper.killAllCommand(YB_HOME);
   }
 
   private void mockYbcCommand(List<String> command, String output) {
@@ -92,13 +100,13 @@ public class SystemdUpgradeTest extends UpgradeTaskTest {
 
   @Test
   public void testStopsLeftoverYbcThenStartsOneUnderSystemd() {
-    mockYbcCommand(YbcProcessHelper.killAllCommand(), "YBC_STOPPED:12\nYBC_LEFT:");
+    mockYbcCommand(killAll(), "YBC_STOPPED:12\nYBC_LEFT:");
     mockYbcCommand(YbcProcessHelper.waitForSingleCommand(true), "YBC_PIDS:13");
     TaskInfo taskInfo = submitTask(true);
     assertEquals(Success, taskInfo.getTaskState());
 
     int tservers = defaultUniverse.getTServers().size();
-    List<Integer> killAll = positions(taskInfo, runs(YbcProcessHelper.killAllCommand()));
+    List<Integer> killAll = positions(taskInfo, runs(killAll()));
     List<Integer> starts = positions(taskInfo, SystemdUpgradeTest::isSystemdYbcStart);
     List<Integer> checks = positions(taskInfo, runs(YbcProcessHelper.waitForSingleCommand(true)));
     assertEquals(tservers, killAll.size());
@@ -115,7 +123,7 @@ public class SystemdUpgradeTest extends UpgradeTaskTest {
 
   @Test
   public void testFailsWhenYbcSurvivesKillAll() {
-    mockYbcCommand(YbcProcessHelper.killAllCommand(), "YBC_STOPPED:12\nYBC_LEFT:12");
+    mockYbcCommand(killAll(), "YBC_STOPPED:12\nYBC_LEFT:12");
     TaskInfo taskInfo = submitTask(true);
     assertEquals(Failure, taskInfo.getTaskState());
     assertThat(taskInfo.getErrorMessage(), containsString("StopLeftoverYbcProcesses"));
@@ -124,7 +132,7 @@ public class SystemdUpgradeTest extends UpgradeTaskTest {
 
   @Test
   public void testFailsWhenTwoYbcRunAfterStart() {
-    mockYbcCommand(YbcProcessHelper.killAllCommand(), "YBC_STOPPED:\nYBC_LEFT:");
+    mockYbcCommand(killAll(), "YBC_STOPPED:\nYBC_LEFT:");
     mockYbcCommand(YbcProcessHelper.waitForSingleCommand(true), "YBC_PIDS:13 14");
     TaskInfo taskInfo = submitTask(true);
     assertEquals(Failure, taskInfo.getTaskState());
@@ -134,10 +142,32 @@ public class SystemdUpgradeTest extends UpgradeTaskTest {
   }
 
   @Test
+  public void testRetries() {
+    mockYbcCommand(killAll(), "YBC_STOPPED:\nYBC_LEFT:");
+    mockYbcCommand(YbcProcessHelper.waitForSingleCommand(true), "YBC_PIDS:13");
+    SystemdUpgradeParams taskParams = new SystemdUpgradeParams();
+    taskParams.upgradeOption = UpgradeOption.ROLLING_UPGRADE;
+    taskParams.setYbcInstalled(true);
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    taskParams.expectedUniverseVersion = -1;
+    taskParams.sleepAfterMasterRestartMillis = 0;
+    taskParams.sleepAfterTServerRestartMillis = 0;
+    taskParams.creatingUser = defaultUser;
+    super.verifyTaskRetries(
+        defaultCustomer,
+        CustomerTask.TaskType.SystemdUpgrade,
+        CustomerTask.TargetType.Universe,
+        defaultUniverse.getUniverseUUID(),
+        TaskType.SystemdUpgrade,
+        taskParams,
+        false);
+  }
+
+  @Test
   public void testNoYbcStepsWithoutYbc() {
     TaskInfo taskInfo = submitTask(false);
     assertEquals(Success, taskInfo.getTaskState());
-    assertTrue(positions(taskInfo, runs(YbcProcessHelper.killAllCommand())).isEmpty());
+    assertTrue(positions(taskInfo, runs(killAll())).isEmpty());
     assertTrue(positions(taskInfo, SystemdUpgradeTest::isSystemdYbcStart).isEmpty());
   }
 }

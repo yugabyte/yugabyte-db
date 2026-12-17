@@ -289,7 +289,8 @@ esac
 case "$command" in
   create|start|stop)
     # On a systemd node a start here runs a second copy next to the systemd one (for
-    # yb-controller, both used to share its port), and a stop kills a process systemd restarts.
+    # yb-controller, both used to share its port). A stop can't reach systemd's copy: the units
+    # write no PID file, so it would exit 0 with the service still up, or signal a stale PID.
     if is_systemd_install; then
       echo "Systemd installation detected."
       echo "This node uses systemd to manage the yugabyte services."
