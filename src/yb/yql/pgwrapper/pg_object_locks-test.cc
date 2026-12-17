@@ -1423,9 +1423,12 @@ class PgObjectLocksTestMixModeDuringPromotion : public PgObjectLocksTest {
     // Used to observe that the promotion has reached ts1's backends.
     auto observer = VERIFY_RESULT(LibPqTestBase::ConnectToTsForDB(*ts1, db));
 
+    // With the probe, statement_timeout ends its lock wait. Without it, it only guards against a
+    // hang: CREATE INDEX makes each tserver build relcaches from scratch in several phases.
+    const auto statement_timeout_ms = (holder ? 5000 : 60000) * kTimeMultiplier;
     const auto conn_str = Format(
         "host=$0 port=$1 dbname=$2 user=$3 options='-c statement_timeout=$4'", ts1->bind_host(),
-        ts1->ysql_port(), db, PGConnSettings::kDefaultUser, 5000 * kTimeMultiplier);
+        ts1->ysql_port(), db, PGConnSettings::kDefaultUser, statement_timeout_ms);
     PGConnPtr conn(PQconnectdb(conn_str.c_str()));
     SCHECK_EQ(PQstatus(conn.get()), CONNECTION_OK, IllegalState, PQerrorMessage(conn.get()));
     SCHECK_EQ(PQenterPipelineMode(conn.get()), 1, IllegalState, PQerrorMessage(conn.get()));
