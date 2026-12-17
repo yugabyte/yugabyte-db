@@ -178,6 +178,7 @@ else
       | grep -Eo '^[0-9]+(,[0-9]+)?' \
       | while read -r line_ranges; do
           hit_yb_includes_block=false
+          skipped_leading_blank=false
           expect_newline=false
           hit_last_line=false
           prev_line=
@@ -244,10 +245,12 @@ else
                 fi
                 expect_newline=false
                 continue
-              elif [ -z "$line" ]; then
+              elif [ -z "$line" ] && ! "$skipped_leading_blank"; then
                 # When the YB includes block is surrounded by blank lines,
                 # diff may attribute the blank line before the block, rather
-                # than the one after, to the YB side.
+                # than the one after, to the YB side.  Skip only that one: more
+                # YB-added blank lines before the block are still an error.
+                skipped_leading_blank=true
                 continue
               elif [[ "$line" != '/* YB includes */' ]]; then
                 echo 'error:include_not_in_yb_includes_block:'\
