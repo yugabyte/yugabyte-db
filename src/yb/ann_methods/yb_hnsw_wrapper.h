@@ -15,14 +15,21 @@
 
 #include "yb/hnsw/types.h"
 
+#include "yb/vector_index/float_distance.h"
 #include "yb/vector_index/hnsw_options.h"
 #include "yb/vector_index/vector_index_if.h"
 
 namespace yb::ann_methods {
 
+// For the usearch backend: distances are computed by usearch's metric.
 template <class Vector, class DistanceResult>
 vector_index::VectorIndexIfPtr<Vector, DistanceResult> CreateYbHnsw(
       const hnsw::BlockCachePtr& block_cache, const vector_index::HNSWOptions& options);
+
+// For the hnswlib backend: distances are computed by distance, as in the hnswlib index.
+template <class Vector, class DistanceResult>
+vector_index::VectorIndexIfPtr<Vector, DistanceResult> CreateYbHnsw(
+      const hnsw::BlockCachePtr& block_cache, const vector_index::FloatDistance& distance);
 
 template <class Vector, class DistanceResult>
 Result<vector_index::VectorIndexIfPtr<Vector, DistanceResult>> ImportYbHnsw(
@@ -32,7 +39,7 @@ Result<vector_index::VectorIndexIfPtr<Vector, DistanceResult>> ImportYbHnsw(
 template <class Vector, class DistanceResult>
 Result<vector_index::VectorIndexIfPtr<Vector, DistanceResult>> ImportYbHnsw(
     const hnsw::HnswlibIndex<DistanceResult>& index, const std::string& path,
-    const hnsw::BlockCachePtr& block_cache, const vector_index::HNSWOptions& options,
+    const hnsw::BlockCachePtr& block_cache, const vector_index::FloatDistance& distance,
     const vector_index::VectorPayloadMap* payloads);
 
 } // namespace yb::ann_methods
