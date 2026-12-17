@@ -413,7 +413,12 @@ void XClusterPoller::DoPoll() {
     poll_stats_history_.RecordBeginPoll();
   }
 
-  ACQUIRE_MUTEX_IF_ONLINE_ELSE_RETURN;
+  // ACQUIRE_MUTEX_IF_ONLINE_ELSE_RETURN, with a lock that a subclass's send can release.
+  UniqueLock data_mutex_lock(data_mutex_);
+  RETURN_WHEN_OFFLINE;
+  if (!IsLeaderTermValid()) {
+    return;
+  }
 
   if (PREDICT_FALSE(FLAGS_TEST_cdc_skip_replication_poll)) {
     idle_polls_ = FLAGS_async_replication_max_idle_wait;
@@ -468,21 +473,30 @@ void XClusterPoller::DoPoll() {
     return SchedulePoll();
   }
 
+  VLOG_WITH_PREFIX(5) << "Sending GetChangesRequest: " << req.ShortDebugString();
+  auto send_unlocked = SendGetChangesRequest(get_changes_client, &req);
+  if (!send_unlocked) {
+    return;
+  }
+  data_mutex_lock.unlock();
+  send_unlocked();
+}
+
+std::function<void()> XClusterPoller::SendGetChangesRequest(
+    client::YBClient* client, cdc::GetChangesRequestPB* req) {
   auto handle = rpcs_->Prepare();
   if (handle == rpcs_->InvalidHandle()) {
     DCHECK(IsOffline());
     MarkFailed("we could not prepare rpc as it is shutting down");
-    return;
+    return nullptr;
   }
-
-  VLOG_WITH_PREFIX(5) << "Sending GetChangesRequest: " << req.ShortDebugString();
 
   // It is safe to pass rpcs_ raw pointer as the call is guaranteed to complete before Rpcs
   // shutdown.
   *handle = rpc::xcluster::CreateGetChangesRpc(
       CoarseMonoClock::now() + MonoDelta::FromMilliseconds(FLAGS_cdc_read_rpc_timeout_ms),
       nullptr, /* RemoteTablet: will get this from 'req' */
-      get_changes_client, &req,
+      client, req,
       [weak_ptr = weak_from_this(), this, handle, rpcs = rpcs_](
           const Status& status, cdc::GetChangesResponsePB&& resp) {
         RpcCallback(
@@ -494,6 +508,7 @@ void XClusterPoller::DoPoll() {
 
   SET_WAIT_STATUS(XCluster_WaitingForGetChanges);
   SetHandleAndSendRpc(handle);
+  return nullptr;
 }
 
 client::YBClient* XClusterPoller::GetChangesClient() {
@@ -580,6 +595,7 @@ void XClusterPoller::HandleGetChangesResponse(
     poll_stats_history_.RecordEndGetChanges();
   }
 
+  bool skip_apply = false;
   {
     ACQUIRE_MUTEX_IF_ONLINE_ELSE_RETURN;
 
@@ -607,10 +623,19 @@ void XClusterPoller::HandleGetChangesResponse(
     // Recover slowly if we're congested.
     poll_failures_ = static_cast<uint32>(
         std::max(static_cast<int64>(poll_failures_) - 2, static_cast<int64>(0)));
+
+    skip_apply = CanSkipApply(*resp);
   }
 
-  // Success Case.
-  ScheduleApplyChanges(std::move(resp));
+  if (!skip_apply) {
+    ScheduleApplyChanges(std::move(resp));
+    return;
+  }
+
+  XClusterOutputClientResponse response;
+  response.processed_record_count = 0;
+  response.get_changes_response = std::move(resp);
+  HandleApplyChangesResponse(std::move(response));
 }
 
 Status XClusterPoller::ProcessGetChangesResponseError(const cdc::GetChangesResponsePB& resp) {

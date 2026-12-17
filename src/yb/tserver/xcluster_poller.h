@@ -11,6 +11,7 @@
 // under the License.
 //
 
+#include <functional>
 #include <string>
 
 #include "yb/ash/ash_fwd.h"
@@ -106,6 +107,8 @@ class XClusterPoller : public XClusterAsyncExecutor {
 
   XClusterPollerStats GetStats() const;
 
+  uint32 TEST_apply_failures() const { return apply_failures_.load(std::memory_order_acquire); }
+
   int64_t GetLeaderTerm() const { return poller_id_.leader_term; }
 
   void MarkFailed(const std::string& reason, const Status& status = Status::OK()) override;
@@ -160,8 +163,6 @@ class XClusterPoller : public XClusterAsyncExecutor {
   void DoPoll() EXCLUDES(data_mutex_);
 
   Status DoPausePoller();
-  void HandleGetChangesResponse(Status status, std::shared_ptr<cdc::GetChangesResponsePB> resp)
-      EXCLUDES(data_mutex_);
   void ScheduleApplyChanges(std::shared_ptr<cdc::GetChangesResponsePB> get_changes_response);
   void ApplyChanges(std::shared_ptr<cdc::GetChangesResponsePB> get_changes_response)
       EXCLUDES(data_mutex_);
@@ -189,8 +190,23 @@ class XClusterPoller : public XClusterAsyncExecutor {
 
   virtual Status PrepareGetChangesRequest(cdc::GetChangesRequestPB* req) REQUIRES(data_mutex_);
 
+  // Sends the GetChanges request, or returns a function that sends it, which DoPoll then calls
+  // with data_mutex_ released and req still in scope. Either way the response must reach
+  // HandleGetChangesResponse on a thread that does not hold data_mutex_.
+  virtual std::function<void()> SendGetChangesRequest(
+      client::YBClient* client, cdc::GetChangesRequestPB* req) REQUIRES(data_mutex_);
+
+  void HandleGetChangesResponse(Status status, std::shared_ptr<cdc::GetChangesResponsePB> resp)
+      EXCLUDES(data_mutex_);
+
   virtual Status ProcessGetChangesResponseError(const cdc::GetChangesResponsePB& resp)
       REQUIRES(data_mutex_);
+
+  // Whether the response has nothing to apply, so that the poll ends as an apply of no records
+  // would, without going through the output client.
+  virtual bool CanSkipApply(const cdc::GetChangesResponsePB& resp) const REQUIRES(data_mutex_) {
+    return false;
+  }
 
   // Called once the changes of a GetChanges response have been applied, to record where the next
   // GetChanges request continues from.
