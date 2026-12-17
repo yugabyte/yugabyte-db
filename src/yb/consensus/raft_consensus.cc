@@ -110,7 +110,9 @@ DEFINE_RUNTIME_double(leader_failure_detection_max_jitter_fraction, 0.25,
     "raft_heartbeat_interval_ms. Spreads out the followers' elections after the leader fails, so "
     "that their votes don't split. 0 disables the jitter.");
 TAG_FLAG(leader_failure_detection_max_jitter_fraction, advanced);
-DEFINE_validator(leader_failure_detection_max_jitter_fraction, FLAG_GE_VALUE_VALIDATOR(0.0));
+// FLAG_GE_VALUE_VALIDATOR only takes integer flags on this branch.
+DEFINE_validator(leader_failure_detection_max_jitter_fraction,
+    FLAG_COND_VALIDATOR(_value >= 0.0, "Must be greater than or equal to 0.0"));
 
 DEFINE_UNKNOWN_int32(leader_failure_exp_backoff_max_delta_ms, 20 * 1000,
              "Maximum time to sleep in between leader election retries, in addition to the "
