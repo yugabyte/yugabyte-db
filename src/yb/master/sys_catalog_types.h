@@ -49,6 +49,21 @@ using PgPublicationInfoMap = std::unordered_map<PgOid, PgPublicationInfo>;
 // [publication oid -> relation oids (prrelid)].
 using PgPublicationToRelationOidsMap = std::unordered_map<PgOid, std::vector<PgOid>>;
 
+// Used internally to store the inheritance children of the relations of one database, which
+// includes the partitions of a partitioned table: [relation oid (inhparent) -> relation oids
+// (inhrelid)].
+using PgParentToChildRelationOidsMap = std::unordered_map<PgOid, std::vector<PgOid>>;
+
+// What pg_class has for a relation, of the columns that say where it is stored and how its
+// changes are replicated.
+struct PgRelfilenodeAndReplident {
+  PgOid relfilenode;
+  char relreplident;
+};
+
+// [relation oid -> relfilenode and relreplident].
+using PgOidToRelfilenodeAndReplidentMap = std::unordered_map<PgOid, PgRelfilenodeAndReplident>;
+
 // Generic PG OID -> PG OID map.
 // Used internally to store collections like: [table oid -> relnamespace oid].
 using PgOidToOidMap = std::unordered_map<PgOid, PgOid>;

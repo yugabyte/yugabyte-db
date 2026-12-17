@@ -17,6 +17,8 @@
 
 #include "yb/common/wire_protocol.h"
 
+#include "yb/master/sys_catalog_constants.h"
+
 #include "yb/tserver/cdc_table_output_client.h"
 #include "yb/tserver/xcluster_consumer.h"
 
@@ -47,15 +49,18 @@ CdcTablePoller::CdcTablePoller(
 void CdcTablePoller::InitCdcTablePoller(
     rocksdb::RateLimiter* rate_limiter,
     std::optional<std::unordered_set<TableId>> published_table_ids,
-    std::optional<cdc::CdcTablePollerPositionPB> start_position) {
+    std::optional<cdc::CdcTablePollerPositionPB> start_position,
+    std::vector<TabletId> split_ancestor_tablet_ids) {
   std::lock_guard l(data_mutex_);
   start_position_ = std::move(start_position);
+  split_ancestor_tablet_ids_ = std::move(split_ancestor_tablet_ids);
   SetOutputClient(std::make_shared<CdcTableOutputClient>(
       this, GetConsumerTabletInfo().table_id, local_client(), rate_limiter,
       std::move(published_table_ids)));
 }
 
-Result<CdcTablePoller::NextRequest> CdcTablePoller::ReadCheckpointFromCdcState() {
+Result<CdcTablePoller::NextRequest> CdcTablePoller::ReadCheckpointFromCdcState(
+    const std::vector<TabletId>& split_ancestor_tablet_ids) {
   auto entry = VERIFY_RESULT(cdc_state_table_.TryFetchEntry(
       {GetProducerTabletInfo().tablet_id, GetProducerTabletInfo().stream_id},
       cdc::CDCStateTableEntrySelector().IncludeCheckpoint().IncludeCDCSDKSafeTime()));
@@ -73,6 +78,32 @@ Result<CdcTablePoller::NextRequest> CdcTablePoller::ReadCheckpointFromCdcState()
   if (entry->cdc_sdk_safe_time) {
     next.safe_hybrid_time = *entry->cdc_sdk_safe_time;
   }
+
+  for (const auto& ancestor_tablet_id : split_ancestor_tablet_ids) {
+    auto ancestor_entry = VERIFY_RESULT(cdc_state_table_.TryFetchEntry(
+        {ancestor_tablet_id, GetProducerTabletInfo().stream_id},
+        cdc::CDCStateTableEntrySelector().IncludeCheckpoint().IncludeCDCSDKSafeTime()));
+    // The master deletes the row of a split tablet once both its children have been polled, and
+    // the checkpoint is OpId::Max in a row that is being removed from the stream.
+    if (!ancestor_entry || !ancestor_entry->checkpoint || !ancestor_entry->checkpoint->valid() ||
+        *ancestor_entry->checkpoint == OpId::Max()) {
+      continue;
+    }
+    // The tablet has a copy of the WAL of each of them, so their checkpoints are positions in its
+    // own WAL. Everything up to them is in the CDC table: a row holds what a poller has applied.
+    if (*ancestor_entry->checkpoint > OpId(next.checkpoint.term(), next.checkpoint.index())) {
+      LOG_WITH_PREFIX(INFO) << "Polling from the checkpoint " << *ancestor_entry->checkpoint
+                            << " of split tablet " << ancestor_tablet_id
+                            << ", which is ahead of the tablet's own, "
+                            << next.checkpoint.ShortDebugString();
+      next.checkpoint.set_term(ancestor_entry->checkpoint->term);
+      next.checkpoint.set_index(ancestor_entry->checkpoint->index);
+    }
+    if (ancestor_entry->cdc_sdk_safe_time) {
+      next.safe_hybrid_time = std::max(
+          next.safe_hybrid_time, static_cast<int64_t>(*ancestor_entry->cdc_sdk_safe_time));
+    }
+  }
   return next;
 }
 
@@ -86,7 +117,12 @@ void CdcTablePoller::StartPolling() {
 }
 
 void CdcTablePoller::ReadStartingPoint() {
-  auto next = ReadCheckpointFromCdcState();
+  std::vector<TabletId> split_ancestor_tablet_ids;
+  {
+    std::lock_guard l(data_mutex_);
+    split_ancestor_tablet_ids = split_ancestor_tablet_ids_;
+  }
+  auto next = ReadCheckpointFromCdcState(split_ancestor_tablet_ids);
   if (!next.ok()) {
     LOG_WITH_PREFIX(WARNING) << "Failed to read the checkpoint from cdc_state: " << next.status();
     CountPollFailure();
@@ -101,11 +137,15 @@ void CdcTablePoller::ReadStartingPoint() {
   {
     std::lock_guard l(data_mutex_);
     if (start_position_) {
-      // The tablet came out of a split. Its row in cdc_state is a copy of the parent's row from
-      // when the split was registered, and the parent's poller has got further since. The tablet
-      // has a copy of the parent's WAL, so this poller continues from where that one stopped, or
-      // from its own row once that is ahead. Starting any later would skip the changes that the
-      // parent's poller had not read yet when it was told about the split.
+      // Either the tablet came out of a split. Its row in cdc_state is a copy of the parent's row
+      // from when the split was registered, and the parent's poller has got further since. The
+      // tablet has a copy of the parent's WAL, so this poller continues from where that one
+      // stopped, or from its own row once that is ahead. Starting any later would skip the changes
+      // that the parent's poller had not read yet when it was told about the split.
+      //
+      // Or its table was added to a publication, and the position is only a safe time, just below
+      // the commit time of that change. The row in cdc_state is from before it, and the CDC service
+      // leaves out the changes that commit up to the safe time of the request.
       const OpId start_op_id(start_position_->term(), start_position_->index());
       if (start_op_id > OpId(next->checkpoint.term(), next->checkpoint.index())) {
         next->checkpoint.set_term(start_op_id.term);
@@ -118,7 +158,10 @@ void CdcTablePoller::ReadStartingPoint() {
     LOG_WITH_PREFIX(INFO) << "Polling from checkpoint "
                           << next_request_->checkpoint.ShortDebugString() << ", safe time "
                           << next_request_->safe_hybrid_time
-                          << (start_position_ ? ", after the split of its parent" : "");
+                          << (start_position_
+                                  ? Format(", given the start position $0",
+                                           start_position_->ShortDebugString())
+                                  : "");
   }
   SchedulePoll();
 }
@@ -160,6 +203,15 @@ Status CdcTablePoller::PrepareGetChangesRequest(cdc::GetChangesRequestPB* req) {
   // which a later poller of the tablet must not fall behind, and the write is also what tells the
   // master that the child has been polled, so that it can delete the parent.
   req->set_force_update_cdc_state_checkpoint(!applied_a_response_);
+
+  // Set for every tablet: it is what tells the CDC service that the replica identities come with
+  // the request. The catalog tables have none to send, and nothing bounds their poller: it is the
+  // one whose progress the bound of the others follows.
+  auto* options = req->mutable_cdc_table_options();
+  if (GetProducerTabletInfo().tablet_id != master::kSysCatalogTabletId) {
+    xcluster_consumer()->FillCdcTableGetChangesOptions(
+        GetProducerTabletInfo().stream_id, GetProducerTabletInfo().tablet_id, options);
+  }
   return Status::OK();
 }
 
