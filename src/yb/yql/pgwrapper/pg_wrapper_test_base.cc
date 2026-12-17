@@ -1,4 +1,4 @@
-// Copyright (c) YugaByte, Inc.
+// Copyright (c) YugabyteDB, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
 // in compliance with the License.  You may obtain a copy of the License at
@@ -95,11 +95,7 @@ Result<string> PgWrapperTestBase::RunYbAdminCommand(const string& cmd) {
     " --master_addresses " + cluster_->GetMasterAddresses() +
     " " + cmd;
   LOG(INFO) << "Running " << command;
-  string output;
-  if (RunShellProcess(command, &output)) {
-    return output;
-  }
-  return STATUS_FORMAT(RuntimeError, "Failed to execute $0 command", yb_admin);
+  return RunShellProcess(command);
 }
 
 namespace {
