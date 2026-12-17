@@ -422,6 +422,9 @@ set yb_test_force_parallel = force;
 set max_parallel_workers_per_gather = 2;
 set parallel_leader_participation = off;
 set yb_parallel_range_size = 524288;
+-- The check takes parallel_setup_cost out of the startup cost of a Gather or
+-- Gather Merge, and no other setup cost.
+set yb_parallel_setup_cost_per_relation = 0;
 
 update explain_query_options set with_analyze = true;
 
@@ -507,5 +510,6 @@ reset yb_test_force_parallel;
 reset max_parallel_workers_per_gather;
 reset parallel_leader_participation;
 reset yb_parallel_range_size;
+reset yb_parallel_setup_cost_per_relation;
 drop view check_gather_limit_estimates;
 drop function one_row_parallel_restricted;
