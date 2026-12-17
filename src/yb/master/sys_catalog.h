@@ -31,6 +31,7 @@
 //
 #pragma once
 
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -294,8 +295,13 @@ class SysCatalogTable {
 
   // Read read all 'column_name' (e.g. relnamespace) OIDs from the pg_class catalog table.
   // Return map: oid -> 'column_name' oid.
-  Result<PgOidToOidMap> ReadPgClassColumnWithOidValueMap(const PgOid database_oid,
-                                                         const std::string& column_name);
+  Result<PgOidToOidMap> ReadPgClassColumnWithOidValueMap(
+      const PgOid database_oid, const std::string& column_name,
+      const ReadHybridTime& read_time = ReadHybridTime());
+
+  // relfilenode and relreplident of every relation in pg_class, by the oid of the relation.
+  Result<PgOidToRelfilenodeAndReplidentMap> ReadPgClassRelfilenodesAndReplidents(
+      const PgOid database_oid, const ReadHybridTime& read_time = ReadHybridTime());
 
   // Read 'column_name' (e.g. relnamespace) OID from the pg_class catalog table.
   Result<PgOid> ReadPgClassColumnWithOidValue(const PgOid database_oid,
@@ -336,11 +342,19 @@ class SysCatalogTable {
 
   // Read oid, pubname and puballtables from pg_publication catalog table of the given database.
   // Returns map: publication oid -> {pub_name, all_tables_pub}.
-  Result<PgPublicationInfoMap> ReadPgPublicationInfo(uint32_t database_oid);
+  Result<PgPublicationInfoMap> ReadPgPublicationInfo(
+      uint32_t database_oid, const ReadHybridTime& read_time = ReadHybridTime());
 
   // Read prpubid and prrelid from pg_publication_rel catalog table of the given database.
   // Returns map: publication oid -> relation oids of its member tables.
-  Result<PgPublicationToRelationOidsMap> ReadPgPublicationRelInfo(uint32_t database_oid);
+  Result<PgPublicationToRelationOidsMap> ReadPgPublicationRelInfo(
+      uint32_t database_oid, const ReadHybridTime& read_time = ReadHybridTime());
+
+  // Read inhrelid and inhparent from pg_inherits catalog table of the given database.
+  // Returns map: relation oid -> relation oids of its direct children. A partition whose detach is
+  // pending is still a child.
+  Result<PgParentToChildRelationOidsMap> ReadPgInheritsInfo(
+      uint32_t database_oid, const ReadHybridTime& read_time = ReadHybridTime());
 
   Result<RelIdToAttributesMap> ReadPgAttributeInfo(
       uint32_t database_oid, std::vector<uint32_t> table_oids);
@@ -403,6 +417,12 @@ class SysCatalogTable {
  private:
   friend class CatalogManager;
   friend class ScopedLeaderSharedLock;
+
+  // Scans pg_class through read_data. Calls 'callback' for every relation with its oid and its
+  // values of 'column_names', in their order.
+  Status ScanPgClass(
+      const PgTableReadData& read_data, const std::vector<std::string>& column_names,
+      const std::function<void(PgOid oid, const std::vector<const QLValuePB*>& values)>& callback);
 
   inline std::unique_ptr<SysCatalogWriter> NewWriter(int64_t leader_term);
 
