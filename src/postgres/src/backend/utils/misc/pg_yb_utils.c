@@ -10169,7 +10169,7 @@ YbMessageListHasLockedDdlMarker(const YbcCatalogMessageList *msglist)
  * without global object locks does, because a CatalogSnapshot moves on its
  * own, so it fails.
  *
- * TODO(#36687): fail only if such a DDL invalidates a relation that the
+ * TODO(#41243): fail only if such a DDL invalidates a relation that the
  * transaction had already locked.
  */
 void

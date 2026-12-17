@@ -2008,7 +2008,7 @@ class PgObjectLocksTestLegacyTxnVsNewDdl : public PgObjectLocksTestMixModeDuring
 
 // The transactions without global object locks only read the table before the CREATE INDEX, so the
 // CREATE INDEX does not wait for them. Their INSERTs after the build must not skip the index
-// entries. For now the tablet rejects them. TODO(#36687): they must succeed and add the index
+// entries. For now the tablet rejects them. TODO(#41243): they must succeed and add the index
 // entries, as the test's name says. One transaction per
 // isolation level: in READ COMMITTED each statement takes a new snapshot, but the catalog cache
 // still lives for the whole transaction.
@@ -2119,7 +2119,7 @@ TEST_P(PgObjectLocksTestLegacyTxnVsNewDdl, AddForeignKeyWaitsForLegacyDelete) {
 // The legacy transaction only reads the parent table before the ADD FOREIGN KEY, so the ADD
 // FOREIGN KEY does not wait for it. Its DELETE of a referenced parent row after that must fail.
 // Before the fix, its catalog cache had no foreign key trigger, so the DELETE left an orphan.
-// For now the tablet rejects it. TODO(#36687): it must fail on the foreign key check, with the
+// For now the tablet rejects it. TODO(#41243): it must fail on the foreign key check, with the
 // constraint in its catalog cache.
 TEST_P(PgObjectLocksTestLegacyTxnVsNewDdl, LegacyDeleteChecksNewForeignKey) {
   auto* ts1 = cluster_->tablet_server(0);
@@ -2267,7 +2267,7 @@ TEST_P(PgObjectLocksTestLegacyTxnVsNewDdl, LegacyFastPathWriteDeadlockIsDetected
 // mode DDL does not wait for the DML. This gap is accepted. It can hit a lock weaker than a
 // writer's RowExclusive that a DDL of the transaction took first: AccessShare (CREATE VIEW, as
 // here), or RowShare on the referenced table (the row checks of ADD FOREIGN KEY). The reader
-// keeps its catalog cache, so the tablet rejects its next read. TODO(#36687): the reader must
+// keeps its catalog cache, so the tablet rejects its next read. TODO(#41243): the reader must
 // keep reading its snapshot and commit.
 TEST_P(PgObjectLocksTestLegacyTxnVsNewDdl, NewDdlDoesNotWaitForLockFirstTakenInDdlMode) {
   auto* ts1 = cluster_->tablet_server(0);
@@ -2418,7 +2418,7 @@ TEST_P(PgObjectLocksTestLegacyTxnVsNewDdl, AutonomousDdlKeepsLegacyTxnLocks) {
 //   transaction with   | applies nothing until it ends, as before object locking; the
 //   local locks only   | tablets' schema version and catalog version checks still guard it
 //
-// TODO(#36687): a transaction with global locks need not fail unless an unmarked DDL invalidated
+// TODO(#41243): a transaction with global locks need not fail unless an unmarked DDL invalidated
 // a relation it had locked, and one with local locks only can apply a marked DDL.
 //
 // Tests by cell. Parameterized tests are listed with the parameter values that reach the cell.
@@ -2472,7 +2472,7 @@ TEST_F(PgObjectLocksTestMixModeDuringPromotion, LegacyRewriteNeverEmptiesLegacyR
 
 // The same rewrite, by a transaction that started before the promotion, under a reader with global
 // object locks. That reader cannot keep its old catalog, so it fails at its next new lock.
-// TODO(#36687): an autonomous DDL on a table the reader has not locked is no reason to fail. The
+// TODO(#41243): an autonomous DDL on a table the reader has not locked is no reason to fail. The
 // reader must pick it up.
 TEST_F(PgObjectLocksTestMixModeDuringPromotion, ReaderWithGlobalLocksVsAutonomousDdl) {
   auto* ts1 = cluster_->tablet_server(0);
@@ -2536,7 +2536,7 @@ class PgObjectLocksTestMixModeSmallInvalMessageQueue
 // see which DDLs it missed. The tserver remembers whether all of them held global object locks.
 // If so, a transaction with global object locks refreshes and must not fail. With one autonomous
 // DDL among them, it fails. A transaction without global object locks does not refresh either
-// way, and the tablet rejects its write (TODO(#36687): it must maintain a new index).
+// way, and the tablet rejects its write (TODO(#41243): it must maintain a new index).
 TEST_F_EX(PgObjectLocksTestMixModeDuringPromotion, TxnBehindTheInvalMessageQueue,
           PgObjectLocksTestMixModeSmallInvalMessageQueue) {
   constexpr auto kNumDdls = 12;
