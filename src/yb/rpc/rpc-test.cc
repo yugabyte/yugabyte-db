@@ -1058,6 +1058,139 @@ TEST_F(TestRpc, LocalCallReleasesBuffersHolderBeforeResponse) {
   ASSERT_TRUE(released_before_response);
 }
 
+// A local call forced in the current thread runs its handler there, though that thread is not one
+// of the service's, up to the point where the handler defers. Without the option, the call is
+// queued to the service's threads.
+TEST_F(TestRpc, LocalCallForcedInCurrThread) {
+  constexpr auto kSleep = 1000ms;
+  HostPort server_addr;
+  // The generated service, since the generic one can't take a local Add call.
+  StartTestServerWithGeneratedCode(&server_addr);
+  HostPort empty_addr;
+  Proxy proxy(server_messenger(), empty_addr);
+
+  // How long AsyncRequest takes to return for a call whose handler sleeps, in its own thread if
+  // deferred.
+  auto time_to_return = [&](bool force, bool deferred) -> Result<CoarseDuration> {
+    rpc_test::SleepRequestPB req;
+    req.set_sleep_micros(narrow_cast<uint32_t>(ToMicroseconds(kSleep)));
+    req.set_deferred(deferred);
+    rpc_test::SleepResponsePB resp;
+    RpcController controller;
+    controller.set_timeout(30s);
+    controller.set_force_local_calls_in_curr_thread(force);
+    CountDownLatch latch(1);
+    const auto start = CoarseMonoClock::now();
+    proxy.AsyncRequest(
+        CalculatorServiceMethods::SleepMethod(), nullptr, req, &resp, &controller,
+        latch.CountDownCallback());
+    const auto elapsed = CoarseMonoClock::now() - start;
+    latch.Wait();
+    RETURN_NOT_OK(controller.status());
+    return elapsed;
+  };
+
+  // The test's thread is in no thread pool, like that of a caller with a pool of its own. The
+  // bounds are half the sleep, since the coarse clock can read up to one tick short of the sleep.
+  ASSERT_GE(ASSERT_RESULT(time_to_return(/* force= */ true, /* deferred= */ false)), kSleep / 2);
+  ASSERT_LT(ASSERT_RESULT(time_to_return(/* force= */ false, /* deferred= */ false)), kSleep / 2);
+  ASSERT_LT(ASSERT_RESULT(time_to_return(/* force= */ true, /* deferred= */ true)), kSleep / 2);
+
+  rpc_test::AddRequestPB req;
+  req.set_x(RandomUniformInt<uint32_t>(0, 1000000));
+  req.set_y(RandomUniformInt<uint32_t>(0, 1000000));
+  rpc_test::AddResponsePB resp;
+  RpcController controller;
+  controller.set_timeout(30s);
+  controller.set_force_local_calls_in_curr_thread(true);
+  ASSERT_OK(proxy.SyncRequest(
+      CalculatorServiceMethods::AddMethod(), nullptr, req, &resp, &controller));
+  ASSERT_EQ(resp.result(), req.x() + req.y());
+}
+
+// What the call's timeout does to a local call forced in the current thread. The timeout never
+// cuts the handler's synchronous part: AsyncRequest returns only when the handler returns or
+// defers. As for any local call, the caller gets TimedOut at the timeout only if the call has a
+// buffers holder; without one it waits for the response, however late.
+TEST_F(TestRpc, LocalCallForcedInCurrThreadTimeout) {
+  constexpr auto kSleep = 1000ms;
+  constexpr auto kTimeout = 100ms;
+  HostPort server_addr;
+  // The generated service, since the generic one's Sleep ignores deferred.
+  StartTestServerWithGeneratedCode(&server_addr);
+  HostPort empty_addr;
+  Proxy proxy(server_messenger(), empty_addr);
+
+  struct Buffers {
+    rpc_test::SleepRequestPB req;
+    rpc_test::SleepResponsePB resp;
+  };
+  struct Outcome {
+    CoarseDuration to_return;
+    CoarseDuration to_callback;
+    Status status;
+  };
+  auto call = [&](bool deferred, bool with_buffers_holder) -> Result<Outcome> {
+    auto buffers = std::make_shared<Buffers>();
+    buffers->req.set_sleep_micros(narrow_cast<uint32_t>(ToMicroseconds(kSleep)));
+    buffers->req.set_deferred(deferred);
+    std::weak_ptr<Buffers> weak_buffers = buffers;
+    RpcController controller;
+    controller.set_timeout(kTimeout);
+    controller.set_force_local_calls_in_curr_thread(true);
+    if (with_buffers_holder) {
+      controller.set_local_call_buffers_holder(buffers);
+    }
+    CountDownLatch latch(1);
+    CoarseTimePoint callback_time;
+    const auto start = CoarseMonoClock::now();
+    proxy.AsyncRequest(
+        CalculatorServiceMethods::SleepMethod(), nullptr, buffers->req, &buffers->resp,
+        &controller, [&callback_time, &latch] {
+          callback_time = CoarseMonoClock::now();
+          latch.CountDown();
+        });
+    Outcome outcome;
+    outcome.to_return = CoarseMonoClock::now() - start;
+    latch.Wait();
+    outcome.to_callback = callback_time - start;
+    outcome.status = controller.status();
+    // A handler that outlived the timeout still holds the buffers until it responds.
+    buffers.reset();
+    RETURN_NOT_OK(WaitFor(
+        [&weak_buffers] { return weak_buffers.expired(); }, kSleep * 2, "Handler responded"));
+    return outcome;
+  };
+
+  // The bounds are half the sleep, since the coarse clock can read up to one tick short of it.
+
+  // A synchronous handler: the caller's thread runs it past the timeout. With a buffers holder,
+  // the callback gets TimedOut at the timeout, from another thread, before AsyncRequest returns.
+  auto outcome = ASSERT_RESULT(call(/* deferred= */ false, /* with_buffers_holder= */ true));
+  ASSERT_GE(outcome.to_return, kSleep / 2);
+  ASSERT_LT(outcome.to_callback, kSleep / 2);
+  ASSERT_TRUE(outcome.status.IsTimedOut()) << outcome.status;
+
+  // Without a buffers holder, the timeout is ignored and the call succeeds.
+  outcome = ASSERT_RESULT(call(/* deferred= */ false, /* with_buffers_holder= */ false));
+  ASSERT_GE(outcome.to_return, kSleep / 2);
+  ASSERT_GE(outcome.to_callback, kSleep / 2);
+  ASSERT_OK(outcome.status);
+
+  // A deferred handler returns the caller's thread at once. Without a buffers holder, the call is
+  // not cut at the timeout: it succeeds when the handler responds.
+  outcome = ASSERT_RESULT(call(/* deferred= */ true, /* with_buffers_holder= */ false));
+  ASSERT_LT(outcome.to_return, kSleep / 2);
+  ASSERT_GE(outcome.to_callback, kSleep / 2);
+  ASSERT_OK(outcome.status);
+
+  // With a buffers holder, it times out at the timeout, as a local call that isn't forced does.
+  outcome = ASSERT_RESULT(call(/* deferred= */ true, /* with_buffers_holder= */ true));
+  ASSERT_LT(outcome.to_return, kSleep / 2);
+  ASSERT_LT(outcome.to_callback, kSleep / 2);
+  ASSERT_TRUE(outcome.status.IsTimedOut()) << outcome.status;
+}
+
 #if YB_GPERFTOOLS_TCMALLOC
 
 namespace {

@@ -131,6 +131,20 @@ class RpcController {
   void set_allow_local_calls_in_curr_thread(bool al) { allow_local_calls_in_curr_thread_ = al; }
   bool allow_local_calls_in_curr_thread() const { return allow_local_calls_in_curr_thread_; }
 
+  // Runs a local call's handler in the current thread even when that thread is not in the
+  // service's thread pool. Ignored for remote calls. The caller's pool then runs the handler, so it
+  // takes over the isolation that the service pool gives: only for callers whose threads may block
+  // in the handler.
+  //
+  // The call returns only when the handler returns or defers: its timeout doesn't interrupt the
+  // handler. With a local call buffers holder, the callback can get TimedOut at the deadline while
+  // this thread is still in the handler. A callback that runs on the reactor (kReactorThread, or a
+  // sync call) can run in this thread before the call returns. So the caller must hold no lock that
+  // the handler or the callback takes. While the handler runs, this thread's ASH wait state is the
+  // call's, which is null unless the method sends metadata, and the caller's is restored after.
+  void set_force_local_calls_in_curr_thread(bool al) { force_local_calls_in_curr_thread_ = al; }
+  bool force_local_calls_in_curr_thread() const { return force_local_calls_in_curr_thread_; }
+
   // Sets where to invoke callback on receiving response to the async call.
   // For sync calls callback is always executed on reactor thread.
   void set_invoke_callback_mode(InvokeCallbackMode invoke_callback_mode) {
@@ -198,6 +212,7 @@ class RpcController {
   // Once the call is sent, it is tracked here.
   OutboundCallPtr call_;
   bool allow_local_calls_in_curr_thread_ = false;
+  bool force_local_calls_in_curr_thread_ = false;
   InvokeCallbackMode invoke_callback_mode_ = InvokeCallbackMode::kThreadPoolNormal;
 
   std::unique_ptr<Sidecars> outbound_sidecars_;

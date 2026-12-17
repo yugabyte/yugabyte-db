@@ -181,7 +181,10 @@ class ServicePoolImpl final : public InboundCallHandler {
     LOG_IF(DFATAL, closing_.load(std::memory_order_relaxed))
         << "Calling Process on closed service pool";
     auto thread_pool = thread_pool_provider_(call->pool_tag());
-    if (!queue && thread_pool->OwnsThisThread()) {
+    // A handler forced into a thread outside the pool is not tracked by this pool's shutdown. It is
+    // safe because it runs inside Messenger::Handle's rpc_services_counter_ operation, which
+    // Messenger::UnregisterAllServices waits for before it shuts the services down.
+    if (!queue && (call->MustHandleInCurrThread() || thread_pool->OwnsThisThread())) {
       Handle(std::move(call));
       return;
     }

@@ -57,6 +57,7 @@
 #include "yb/util/result.h"
 #include "yb/util/status.h"
 #include "yb/util/flags.h"
+#include "yb/util/thread_restrictions.h"
 
 DEFINE_UNKNOWN_int32(num_connections_to_server, 8,
              "Number of underlying connections to each server");
@@ -192,13 +193,19 @@ void Proxy::AsyncLocalCall(
   auto call = controller->call_.get();
   call->SetQueued();
   auto ignored [[maybe_unused]] = call->SetSent();  // NOLINT
-  // If current thread is RPC worker thread, it is ok to call the handler in the current thread.
-  // Otherwise, enqueue the call to be handled by the service's handler thread.
+  // The handler runs in this thread when the controller forces it, or allows it and this is one of
+  // the service's threads. Otherwise the call is queued to the service's threads.
   const shared_ptr<LocalYBInboundCall>& local_call =
       static_cast<LocalOutboundCall*>(call)->CreateLocalInboundCall(
           send_metadata ? context_->call_state_listener_factory() : nullptr,
           std::move(buffers_holder));
-  Queue queue(!controller->allow_local_calls_in_curr_thread());
+  const bool force_in_curr_thread = controller->force_local_calls_in_curr_thread();
+  if (force_in_curr_thread) {
+    // The handler may block, so this thread must be allowed to wait: not a reactor thread.
+    ThreadRestrictions::AssertWaitAllowed();
+  }
+  local_call->set_must_handle_in_curr_thread(force_in_curr_thread);
+  Queue queue(!controller->allow_local_calls_in_curr_thread() && !force_in_curr_thread);
   context_->HandleLocal(local_call, queue);
 }
 

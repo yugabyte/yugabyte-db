@@ -94,6 +94,9 @@ class LocalYBInboundCall : public YBInboundCall, public RpcCallParams {
 
   bool IsLocalCall() const override { return true; }
 
+  bool MustHandleInCurrThread() const override { return must_handle_in_curr_thread_; }
+  void set_must_handle_in_curr_thread(bool value) { must_handle_in_curr_thread_ = value; }
+
   // Request and response are owned by the caller, and stay valid until this call responds.
   const AnyMessageConstPtr& request() const { return request_; }
   const AnyMessagePtr& response() const { return response_; }
@@ -144,6 +147,7 @@ class LocalYBInboundCall : public YBInboundCall, public RpcCallParams {
   // Keeps request_ and response_ alive after the outbound call has timed out.
   std::shared_ptr<void> buffers_holder_;
   const bool can_time_out_;
+  bool must_handle_in_curr_thread_ = false;
 
   // Set by whichever comes first: the response or the timeout.
   std::atomic<bool> completed_{false};
