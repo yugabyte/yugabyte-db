@@ -823,6 +823,9 @@ InitTS(YbBatchedNestLoopState *bnlstate)
 {
 	bnlstate->bnl_tupleStoreState =
 		tuplestore_begin_heap(true, false, work_mem);
+	bnlstate->bnl_batchcxt = AllocSetContextCreate(CurrentMemoryContext,
+												   "BNL_TUPLESTORE_BATCH",
+												   ALLOCSET_DEFAULT_SIZES);
 }
 
 
@@ -830,11 +833,25 @@ void
 AddTupleToOuterBatchTS(YbBatchedNestLoopState *bnlstate,
 					   TupleTableSlot *slot)
 {
+	MemoryContext oldcxt;
+	MinimalTuple tuple;
+
 	tuplestore_puttupleslot(bnlstate->bnl_tupleStoreState,
 							slot);
 	bnlstate->bnl_batchMatchedInfo =
 		lappend_int(bnlstate->bnl_batchMatchedInfo, 0);
-	tuplestore_gettupleslot(bnlstate->bnl_tupleStoreState, true, false, slot);
+
+	/*
+	 * CreateBatch takes this row's inner scan params from slot, and they must
+	 * stay valid until the inner scan has run for the whole batch.  A row
+	 * read back from the tuplestore lives only until the next read once the
+	 * store spills to disk, so keep a copy for the batch, as the hash strategy
+	 * does.
+	 */
+	oldcxt = MemoryContextSwitchTo(bnlstate->bnl_batchcxt);
+	tuple = ExecCopySlotMinimalTuple(slot);
+	MemoryContextSwitchTo(oldcxt);
+	ExecStoreMinimalTuple(tuple, slot, false);
 }
 
 bool
@@ -927,6 +944,9 @@ FreeBatchTS(YbBatchedNestLoopState *bnlstate)
 	tuplestore_clear(bnlstate->bnl_tupleStoreState);
 	list_free(bnlstate->bnl_batchMatchedInfo);
 	bnlstate->bnl_batchMatchedInfo = NIL;
+	/* The outer slot may still point at a row in bnl_batchcxt. */
+	ExecClearTuple(bnlstate->js.ps.ps_ExprContext->ecxt_outertuple);
+	MemoryContextReset(bnlstate->bnl_batchcxt);
 }
 
 /*
@@ -938,6 +958,7 @@ EndTS(YbBatchedNestLoopState *bnlstate)
 	tuplestore_end(bnlstate->bnl_tupleStoreState);
 	list_free(bnlstate->bnl_batchMatchedInfo);
 	bnlstate->bnl_batchMatchedInfo = NIL;
+	MemoryContextDelete(bnlstate->bnl_batchcxt);
 }
 
 bool
