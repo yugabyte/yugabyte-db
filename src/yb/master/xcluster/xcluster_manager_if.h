@@ -49,8 +49,10 @@ class XClusterManagerIf {
       const LeaderEpoch& epoch) const = 0;
   virtual Status RefreshXClusterSafeTimeMap(const LeaderEpoch& epoch) = 0;
   virtual XClusterNamespaceToSafeTimeMap GetXClusterNamespaceToSafeTimeMap() const = 0;
-  virtual Status SetXClusterNamespaceToSafeTimeMap(
-      const int64_t leader_term, const XClusterNamespaceToSafeTimeMap& safe_time_map) = 0;
+  virtual XClusterNamespaceToSafeTimeMap GetCdcNamespaceToSafeTimeMap() const = 0;
+  virtual Status SetNamespaceToSafeTimeMaps(
+      const int64_t leader_term, const XClusterNamespaceToSafeTimeMap& xcluster_safe_time_map,
+      const XClusterNamespaceToSafeTimeMap& cdc_safe_time_map) = 0;
   virtual Result<HybridTime> GetXClusterSafeTimeForNamespace(
       const NamespaceId& namespace_id, const XClusterSafeTimeFilter& filter) const = 0;
   virtual Status MarkIndexBackfillCompleted(
