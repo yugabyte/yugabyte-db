@@ -1983,18 +1983,32 @@ class PgClient::Impl : public BigDataFetcher {
   }
 
   Result<cdc::UpdateAndPersistLSNResponsePB> UpdateAndPersistLSN(
-    const std::string& stream_id, YbcPgXLogRecPtr restart_lsn, YbcPgXLogRecPtr confirmed_flush) {
+    const std::string& stream_id, YbcPgXLogRecPtr restart_lsn, YbcPgXLogRecPtr confirmed_flush,
+    bool table_based) {
     cdc::UpdateAndPersistLSNRequestPB req;
     req.set_session_id(session_id_);
     req.set_stream_id(stream_id);
     req.set_restart_lsn(restart_lsn);
     req.set_confirmed_flush_lsn(confirmed_flush);
+    if (table_based) {
+      req.set_table_based(true);
+    }
 
     cdc::UpdateAndPersistLSNResponsePB resp;
     RETURN_NOT_OK(DoSyncRPC(&CDCServiceProxy::UpdateAndPersistLSN,
         req, resp, PggateRPC::kUpdateAndPersistLSN));
     RETURN_NOT_OK(ResponseStatus(resp));
     return resp;
+  }
+
+  Result<uint64_t> GetCdcSafeTime(PgOid db_oid) {
+    tserver::PgGetCdcSafeTimeRequestPB req;
+    tserver::PgGetCdcSafeTimeResponsePB resp;
+
+    req.set_db_oid(db_oid);
+    RETURN_NOT_OK(proxy_.GetCdcSafeTime(req, &resp, PrepareController()));
+    RETURN_NOT_OK(ResponseStatus(resp));
+    return resp.safe_time();
   }
 
   Result<tserver::PgTabletsMetadataResponsePB> TabletsMetadata(bool local_only) {
@@ -2634,8 +2648,13 @@ Result<cdc::GetConsistentChangesResponsePB> PgClient::GetConsistentChangesForCDC
 }
 
 Result<cdc::UpdateAndPersistLSNResponsePB> PgClient::UpdateAndPersistLSN(
-    const std::string& stream_id, YbcPgXLogRecPtr restart_lsn, YbcPgXLogRecPtr confirmed_flush) {
-  return impl_->UpdateAndPersistLSN(stream_id, restart_lsn, confirmed_flush);
+    const std::string& stream_id, YbcPgXLogRecPtr restart_lsn, YbcPgXLogRecPtr confirmed_flush,
+    bool table_based) {
+  return impl_->UpdateAndPersistLSN(stream_id, restart_lsn, confirmed_flush, table_based);
+}
+
+Result<uint64_t> PgClient::GetCdcSafeTime(PgOid db_oid) {
+  return impl_->GetCdcSafeTime(db_oid);
 }
 
 Result<tserver::PgTabletsMetadataResponsePB> PgClient::TabletsMetadata(bool local_only) {
