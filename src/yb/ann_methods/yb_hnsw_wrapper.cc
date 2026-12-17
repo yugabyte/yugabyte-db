@@ -235,11 +235,11 @@ Result<vector_index::VectorIndexIfPtr<Vector, DistanceResult>> ImportYbHnsw(
 template <class Vector, class DistanceResult>
 Result<vector_index::VectorIndexIfPtr<Vector, DistanceResult>> ImportYbHnsw(
     const hnsw::HnswlibIndex<DistanceResult>& index, const std::string& path,
-    const hnsw::BlockCachePtr& block_cache, const vector_index::HNSWOptions& options,
+    const hnsw::BlockCachePtr& block_cache, const vector_index::FloatDistance& distance,
     const vector_index::VectorPayloadMap* payloads,
     std::span<const vector_index::VectorLSMDeletion> deletions) {
   auto result = std::make_shared<YbHnswIndex<Vector, DistanceResult>>(
-      std::make_unique<hnsw::UsearchMetric>(options.CreateMetric<Vector>()), block_cache);
+      std::make_unique<hnsw::FloatDistanceMetric>(distance), block_cache);
   RETURN_NOT_OK(result->Import(index, path, payloads, deletions));
   return result;
 }
@@ -253,7 +253,7 @@ Result<vector_index::VectorIndexIfPtr<FloatVector, float>> ImportYbHnsw<FloatVec
 template
 Result<vector_index::VectorIndexIfPtr<FloatVector, float>> ImportYbHnsw<FloatVector, float>(
     const hnsw::HnswlibIndex<float>& index, const std::string& path,
-    const hnsw::BlockCachePtr& block_cache, const vector_index::HNSWOptions& options,
+    const hnsw::BlockCachePtr& block_cache, const vector_index::FloatDistance& distance,
     const vector_index::VectorPayloadMap* payloads,
     std::span<const vector_index::VectorLSMDeletion> deletions);
 
@@ -267,5 +267,16 @@ vector_index::VectorIndexIfPtr<Vector, DistanceResult> CreateYbHnsw(
 template
 vector_index::VectorIndexIfPtr<FloatVector, float> CreateYbHnsw<FloatVector, float>(
     const hnsw::BlockCachePtr& block_cache, const vector_index::HNSWOptions& options);
+
+template <class Vector, class DistanceResult>
+vector_index::VectorIndexIfPtr<Vector, DistanceResult> CreateYbHnsw(
+    const hnsw::BlockCachePtr& block_cache, const vector_index::FloatDistance& distance) {
+  return std::make_shared<YbHnswIndex<Vector, DistanceResult>>(
+      std::make_unique<hnsw::FloatDistanceMetric>(distance), block_cache);
+}
+
+template
+vector_index::VectorIndexIfPtr<FloatVector, float> CreateYbHnsw<FloatVector, float>(
+    const hnsw::BlockCachePtr& block_cache, const vector_index::FloatDistance& distance);
 
 } // namespace yb::ann_methods

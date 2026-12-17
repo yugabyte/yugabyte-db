@@ -123,6 +123,7 @@
 #include "optimizer/planner.h"
 #include "optimizer/yb_merge_scan.h"
 #include "optimizer/ybplan.h"
+#include "partitioning/partprune.h"
 #include "pg_yb_utils.h"
 #include "utils/syscache.h"
 
@@ -195,6 +196,7 @@ double		yb_local_roundtrip_cost = YB_DEFAULT_LOCAL_ROUNDTRIP_COST;
 double		yb_local_transfer_cost = YB_DEFAULT_LOCAL_TRANSFER_COST;
 double		yb_merge_scan_row_cost_factor = YB_DEFAULT_MERGE_SCAN_ROW_COST_FACTOR;
 double		yb_merge_scan_stream_cost_factor = YB_DEFAULT_MERGE_SCAN_STREAM_COST_FACTOR;
+double		yb_parallel_setup_cost_per_relation = YB_DEFAULT_PARALLEL_SETUP_COST_PER_RELATION;
 
 
 double		recursive_worktable_factor = DEFAULT_RECURSIVE_WORKTABLE_FACTOR;
@@ -296,6 +298,9 @@ static void yb_get_roundtrip_transfer_costs(Oid tablespace_id,
 											Cost *transfer_cost);
 static Cardinality yb_first_fetch_limit(PlannerInfo *root, Path *path,
 										bool has_local_quals);
+static int	yb_count_scan_relations(Path *path);
+static Cost yb_parallel_catalog_setup_cost(Path *subpath);
+static int	yb_count_bitmap_indexes(Path *bitmapqual);
 static Cardinality yb_plan_limit_bound(PlannerInfo *root, Path *path);
 static double yb_worker_rows_before_leader_reads(PlannerInfo *root,
 												 Path *gather_path,
@@ -544,6 +549,10 @@ cost_gather(GatherPath *path, PlannerInfo *root,
 
 	/* Parallel setup and communication cost. */
 	startup_cost += parallel_setup_cost;
+
+	/* YB: the workers load catalog data before their first fetch. */
+	startup_cost += yb_parallel_catalog_setup_cost(path->subpath);
+
 	run_cost += parallel_tuple_cost * path->path.rows;
 
 	/*
@@ -657,6 +666,10 @@ cost_gather_merge(GatherMergePath *path, PlannerInfo *root,
 	 * For lack of a better idea, charge an extra 5%.
 	 */
 	startup_cost += parallel_setup_cost;
+
+	/* YB: the workers load catalog data before their first fetch. */
+	startup_cost += yb_parallel_catalog_setup_cost(path->subpath);
+
 	run_cost += parallel_tuple_cost * path->path.rows * 1.05;
 
 	/*
@@ -12069,24 +12082,20 @@ yb_init_bnl_workspace(JoinCostWorkspace *workspace, PlannerInfo *root,
  * non-constant LIMIT or OFFSET leaves root->yb_limit_tuples at -1, and no
  * bound is modeled at all.
  *
- * A scan running under a Limit node has its first read request trimmed to
- * LIMIT count + OFFSET (nodeLimit.c stores the sum in
- * yb_exec_params.plan_limit and pg_doc_op.cc SetRequestPrefetchLimit sizes
- * the first request from it; any later page reverts to the default fetch
- * size, see PgsqlReadOp::PrepareNextRequest), unless one of the executor's
- * cancellation rules applies.  Each rule clears plan_limit, and each check
- * below mirrors one:
+ * A scan running under a Limit node has its first fetch trimmed to
+ * LIMIT count + OFFSET, unless one of the executor's cancellation rules
+ * applies.  Each rule clears plan_limit, and each check below mirrors one:
  *
  * - a Limit with a known bound (root->yb_limit_tuples).
  * - no grouping, aggregation, window function or set-returning function
  *   above the scan: nodeAgg.c clears the bound, and the others consume the
  *   whole input before producing.
  * - DISTINCT: a Unique over the path's own ordering keeps the bound, but
- *   only the first request is trimmed.  The trim is modeled when that
- *   request is expected to give the Unique all the rows it needs, that
+ *   only the first fetch is trimmed.  The trim is modeled when that
+ *   fetch is expected to give the Unique all the rows it needs, that
  *   is, when the rows up to the bound are all distinct at the path's rows
  *   per group (duplicates are adjacent in sorted input).  Otherwise the
- *   Unique pulls a default-sized second page and the untrimmed costing is
+ *   Unique pulls a default-sized second fetch and the untrimmed costing is
  *   the closer estimate.  A group estimate within 1% of the path's rows
  *   is taken as one row per group: for several DISTINCT columns the
  *   estimate falls a little short of the rows even where every row is
@@ -12100,19 +12109,19 @@ yb_init_bnl_workspace(JoinCostWorkspace *workspace, PlannerInfo *root,
  *   before pulling its input (nodeSort.c), so the bound reaches the scan
  *   only when this path needs no sort.  An Incremental Sort on a presorted
  *   prefix keeps the bound but must read past it to close its last group,
- *   again pulling a default-sized second page, so it is treated the same
+ *   again pulling a default-sized second fetch, so it is treated the same
  *   way.  A path whose uniqkeys already satisfy the DISTINCT (a distinct
  *   index scan) gets no Sort for the DISTINCT in either scan direction, so
  *   only the ORDER BY's sort_pathkeys have to be satisfied.
  * - not parameterized: the inner side of a (batched) nested loop sizes its
  *   own requests; its LIMIT interaction is the join's to model.
  *
- * The bound only sizes the first response's share of the row-proportional
+ * The bound only sizes the first batch's share of the row-proportional
  * costs (yb_charge_startup_cost_by_first_batch); the scan is still
  * costed as a full pull, matching PostgreSQL's convention that the consumer
  * (cost_limit) prices an early stop.  Pricing the trim into total_cost here
  * too would double-count the savings.  Leaving the later, default-sized
- * pages in run_cost also matches the executor: only the first request
+ * fetches in run_cost also matches the executor: only the first fetch
  * carries the bound.
  */
 static Cardinality
@@ -12372,6 +12381,205 @@ yb_batched_clauses(PlannerInfo *root, RelOptInfo *rel, List *clauses,
 }
 
 /*
+ * yb_count_scan_relations
+ *	  Count the relations the given path tree scans: each table, and each
+ *	  index that a scan of the table uses.
+ *
+ * A parallel worker starts with empty catalog caches, so each of these costs
+ * it a relcache build against the master before its first fetch.  An index
+ * is a relation of its own: a worker reads about as much of the catalog for
+ * the index as for the table.  Only the partitions left after plan-time pruning
+ * are in the tree; run-time pruning is not modeled.
+ *
+ * A path that has inputs counts what its inputs count.  The switch has the
+ * path types that can be below a Gather and scan a relation or have an input.
+ * Any other type counts nothing.
+ */
+static int
+yb_count_scan_relations(Path *path)
+{
+	int			count = 0;
+	ListCell   *lc;
+
+	if (path == NULL)
+		return 0;
+
+	switch (nodeTag(path))
+	{
+		case T_Path:
+		case T_ForeignPath:
+			if (path->parent->rtekind == RTE_RELATION)
+				count = 1;
+			break;
+		case T_IndexPath:
+			/* the table and the index */
+			count = 2;
+			break;
+		case T_BitmapHeapPath:
+			count = 1 +
+				yb_count_bitmap_indexes(((BitmapHeapPath *) path)->bitmapqual);
+			break;
+		case T_YbBitmapTablePath:
+			count = 1 +
+				yb_count_bitmap_indexes(((YbBitmapTablePath *) path)->bitmapqual);
+			break;
+		case T_TidPath:
+		case T_TidRangePath:
+			count = 1;
+			break;
+		case T_AppendPath:
+			foreach(lc, ((AppendPath *) path)->subpaths)
+				count += yb_count_scan_relations((Path *) lfirst(lc));
+			break;
+		case T_MergeAppendPath:
+			foreach(lc, ((MergeAppendPath *) path)->subpaths)
+				count += yb_count_scan_relations((Path *) lfirst(lc));
+			break;
+		case T_HashPath:
+		case T_MergePath:
+		case T_NestPath:
+			count = yb_count_scan_relations(((JoinPath *) path)->outerjoinpath) +
+				yb_count_scan_relations(((JoinPath *) path)->innerjoinpath);
+			break;
+		case T_AggPath:
+			count = yb_count_scan_relations(((AggPath *) path)->subpath);
+			break;
+		case T_GroupPath:
+			count = yb_count_scan_relations(((GroupPath *) path)->subpath);
+			break;
+		case T_GroupingSetsPath:
+			count = yb_count_scan_relations(((GroupingSetsPath *) path)->subpath);
+			break;
+		case T_IncrementalSortPath:
+			count = yb_count_scan_relations(((IncrementalSortPath *) path)->spath.subpath);
+			break;
+		case T_LimitPath:
+			count = yb_count_scan_relations(((LimitPath *) path)->subpath);
+			break;
+		case T_MaterialPath:
+			count = yb_count_scan_relations(((MaterialPath *) path)->subpath);
+			break;
+		case T_MemoizePath:
+			count = yb_count_scan_relations(((MemoizePath *) path)->subpath);
+			break;
+		case T_MinMaxAggPath:
+			/* one scan for each aggregate, run as an initplan */
+			foreach(lc, ((MinMaxAggPath *) path)->mmaggregates)
+				count += yb_count_scan_relations(lfirst_node(MinMaxAggInfo, lc)->path);
+			break;
+		case T_ProjectSetPath:
+			count = yb_count_scan_relations(((ProjectSetPath *) path)->subpath);
+			break;
+		case T_ProjectionPath:
+			count = yb_count_scan_relations(((ProjectionPath *) path)->subpath);
+			break;
+		case T_SortPath:
+			count = yb_count_scan_relations(((SortPath *) path)->subpath);
+			break;
+		case T_SubqueryScanPath:
+			count = yb_count_scan_relations(((SubqueryScanPath *) path)->subpath);
+			break;
+		case T_UniquePath:
+			count = yb_count_scan_relations(((UniquePath *) path)->subpath);
+			break;
+		default:
+			break;
+	}
+
+	return count;
+}
+
+/*
+ * yb_count_bitmap_indexes
+ *	  Count the index scans under the bitmapqual of a bitmap scan.
+ */
+static int
+yb_count_bitmap_indexes(Path *bitmapqual)
+{
+	int			count = 0;
+	ListCell   *lc;
+
+	if (IsA(bitmapqual, BitmapAndPath))
+	{
+		foreach(lc, ((BitmapAndPath *) bitmapqual)->bitmapquals)
+			count += yb_count_bitmap_indexes((Path *) lfirst(lc));
+	}
+	else if (IsA(bitmapqual, BitmapOrPath))
+	{
+		foreach(lc, ((BitmapOrPath *) bitmapqual)->bitmapquals)
+			count += yb_count_bitmap_indexes((Path *) lfirst(lc));
+	}
+	else
+		count = 1;
+
+	return count;
+}
+
+/*
+ * yb_parallel_catalog_setup_cost
+ *	  Startup cost of the catalog data the workers of a Gather or Gather
+ *	  Merge load before their first fetch.
+ *
+ * A worker is a new backend, so its catalog caches start empty.  Without
+ * catalog preloading, a worker builds a relcache entry for every table and
+ * index its plan opens, each a few round trips to the master, and the charge
+ * is per relation of the plan.
+ *
+ * Where a new backend preloads its caches (YbCatalogPreloadRequired), a
+ * worker repeats the preload this backend did, and its plan's relations are
+ * in the caches by then.  The delay follows what is preloaded: the relations,
+ * attributes and statistics rows of the database, and the function names
+ * when pg_proc is preloaded.  This backend's own preload counted them, and a
+ * count, unlike the time the preload took, depends only on what the catalog
+ * held then.  A cache that was not preloaded counts nothing.  A minimal
+ * preload leaves user relations out, so both charges apply.
+ *
+ * The preload terms are scaled with yb_parallel_setup_cost_per_relation, so
+ * that setting it to 0 removes the whole charge.  The workers load
+ * concurrently, so the delay before the first tuple grows less than in
+ * proportion to the number of workers.  The part of the delay that grows
+ * with the number of workers is not charged.
+ *
+ * Without YB a worker reads the catalog from shared buffers, and there is no
+ * charge.
+ */
+static Cost
+yb_parallel_catalog_setup_cost(Path *subpath)
+{
+	Cost		cost = 0;
+	bool		preload;
+
+	if (!IsYugaByteEnabled())
+		return 0;
+
+	preload = YbCatalogPreloadRequired();
+	if (preload)
+	{
+		double		relations = YbGetCatalogCachePreloadedRows(RELOID);
+		double		attributes = YbGetCatalogCachePreloadedRows(ATTNUM);
+		double		statistics = YbGetCatalogCachePreloadedRows(STATRELATTINH);
+		double		proc_names = YbGetCatalogCachePreloadedLists(PROCOID);
+		Cost		preload_cost;
+
+		preload_cost = YB_PARALLEL_PRELOAD_COST_BASE +
+			YB_PARALLEL_PRELOAD_COST_PER_RELATION * relations +
+			YB_PARALLEL_PRELOAD_COST_PER_ATTRIBUTE * attributes +
+			YB_PARALLEL_PRELOAD_COST_PER_STATISTIC * statistics +
+			YB_PARALLEL_PRELOAD_COST_PER_PROC_NAME_PAIR *
+			proc_names * proc_names / 2;
+
+		cost += preload_cost * yb_parallel_setup_cost_per_relation /
+			YB_DEFAULT_PARALLEL_SETUP_COST_PER_RELATION;
+	}
+
+	if (!preload || YbUseMinimalCatalogCachesPreload())
+		cost += yb_parallel_setup_cost_per_relation *
+			yb_count_scan_relations(subpath);
+
+	return cost;
+}
+
+/*
  * yb_worker_rows_before_leader_reads
  *	  The number of rows a worker under the given Gather or Gather Merge
  *	  produces before the leader can read any of them.
@@ -12527,4 +12735,85 @@ yb_run_cost_for_rows(Cost run_cost, Cost even_run_cost, double path_rows,
 			fmin(rows - startup_rows, later_rows) / later_rows;
 
 	return cost;
+}
+
+/*
+ * yb_cost_append_for_one_partition
+ *	  Redo the costs of cost_append() for an Append whose rescans each run at
+ *	  most one subpath.
+ *
+ * Unlike cost_append(), which sums the subpaths, this charges the Append one
+ * subpath when the executor's partition pruning leaves at most one of them to
+ * each rescan (yb_exec_pruning_leaves_one_subpath).  Pruning does so when the
+ * join clauses of the path's parameterization equate the whole partition key
+ * with values of the outer row, so summing the subpaths charges a nested loop
+ * every partition of its inner table for each outer row.
+ *
+ * Which subpath a rescan runs depends on the values of the parameters, so
+ * the subpaths are averaged, each weighted by the tuples of its partition:
+ * the rescans are assumed to reach the partitions in proportion to their
+ * sizes.  A partition that no rescan reaches is therefore still charged its
+ * share.
+ *
+ * A batched Append is left as cost_append() costs it, because the keys of one
+ * batch can be in several partitions.
+ */
+void
+yb_cost_append_for_one_partition(PlannerInfo *root, AppendPath *apath)
+{
+	RelOptInfo *rel = apath->path.parent;
+	ParamPathInfo *param_info = apath->path.param_info;
+	List	   *prunequal;
+	double		total_tuples = 0;
+	double		rows = 0;
+	Cost		startup_cost = 0;
+	Cost		total_cost = 0;
+	ListCell   *lc;
+
+	if (!enable_partition_pruning ||
+		param_info == NULL || param_info->ppi_clauses == NIL ||
+		YB_PATH_NEEDS_BATCHED_RELS(&apath->path))
+		return;
+
+	/* cost_append() costs an ordered or parallel-aware Append its own way. */
+	if (apath->path.pathkeys != NIL || apath->path.parallel_aware)
+		return;
+
+	foreach(lc, apath->subpaths)
+	{
+		Path	   *subpath = (Path *) lfirst(lc);
+
+		/* The weights need the tuples of one partition for each subpath. */
+		if (subpath->parent->part_scheme != NULL)
+			return;
+
+		total_tuples += subpath->parent->tuples;
+	}
+
+	/* The clauses that create_append_plan() passes for run-time pruning. */
+	prunequal = list_concat(extract_actual_clauses(rel->baserestrictinfo,
+												   false),
+							get_actual_clauses(param_info->ppi_clauses));
+	if (!yb_exec_pruning_leaves_one_subpath(root, rel, apath->subpaths,
+											prunequal))
+		return;
+
+	foreach(lc, apath->subpaths)
+	{
+		Path	   *subpath = (Path *) lfirst(lc);
+		double		weight;
+
+		weight = (total_tuples > 0)
+			? subpath->parent->tuples / total_tuples
+			: 1.0 / list_length(apath->subpaths);
+
+		rows += weight * subpath->rows;
+		startup_cost += weight * subpath->startup_cost;
+		total_cost += weight * subpath->total_cost;
+	}
+
+	apath->path.rows = clamp_row_est(rows);
+	apath->path.startup_cost = startup_cost;
+	apath->path.total_cost = total_cost +
+		cpu_tuple_cost * APPEND_CPU_COST_MULTIPLIER * apath->path.rows;
 }
