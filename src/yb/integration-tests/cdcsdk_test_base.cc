@@ -59,6 +59,7 @@ using std::string;
 DECLARE_bool(ysql_enable_pack_full_row_update);
 DECLARE_string(pgsql_proxy_bind_address);
 DECLARE_bool(cdc_enable_implicit_checkpointing);
+DECLARE_bool(cdcsdk_poll_pg_enum_for_logical_replication);
 
 namespace yb {
 using client::YBClient;
@@ -74,19 +75,19 @@ std::string GenerateRandomReplicationSlotName() {
 }
 
 int NumberOfCatalogTablesBeingPolledByCDC() {
-  return 4 + (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl
-                  ? static_cast<int>(kTxnDdlCatalogTableOids.size())
-                  : 0);
+  return static_cast<int>(
+      kLogicalReplicationCatalogTableOids.size() +
+      (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl ? kTxnDdlCatalogTableOids.size()
+                                                               : 0) -
+      (FLAGS_cdcsdk_poll_pg_enum_for_logical_replication ? 0 : 1));
 }
 
 void AddCatalogTableIdsPolledByCDC(PgOid database_oid, std::unordered_set<TableId>* table_ids) {
-  table_ids->insert(GetPgsqlTableId(database_oid, kPgClassTableOid));
-  table_ids->insert(GetPgsqlTableId(database_oid, kPgPublicationRelOid));
-  table_ids->insert(GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid));
-  table_ids->insert(GetPgsqlTableId(database_oid, kPgPublicationOid));
-  if (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) {
-    for (const auto table_oid : kTxnDdlCatalogTableOids) {
-      table_ids->insert(GetPgsqlTableId(database_oid, table_oid));
+  for (auto& table_id : GetLogicalReplicationCatalogTableIds(
+           database_oid, FLAGS_ysql_yb_enable_replication_slot_transactional_ddl)) {
+    if (FLAGS_cdcsdk_poll_pg_enum_for_logical_replication ||
+        table_id != GetPgsqlTableId(database_oid, kPgEnumTableOid)) {
+      table_ids->insert(std::move(table_id));
     }
   }
 }

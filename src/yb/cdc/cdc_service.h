@@ -309,7 +309,7 @@ class CDCServiceImpl : public CDCServiceIf {
 
   static bool IsCDCSDKSnapshotBootstrapRequest(const CDCSDKCheckpointPB& req_checkpoint);
 
-  // Returns a list of catalog tables which gets streamed. (Currently 'pg_class',
+  // Returns a list of catalog tables which gets streamed. (Currently 'pg_class', 'pg_enum',
   // 'pg_publication_rel', 'pg_replication_origin' and 'pg_publication' are streamed. When
   // ysql_yb_enable_replication_slot_transactional_ddl is enabled, 'pg_attribute', 'pg_namespace'
   // and 'pg_publication_rel_prpubid_index' are also streamed).
