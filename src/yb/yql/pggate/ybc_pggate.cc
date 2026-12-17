@@ -14,8 +14,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <deque>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -26,6 +29,8 @@
 
 #include <boost/functional/hash.hpp>
 
+#include "yb/cdc/cdc_consumer.pb.h"
+
 #include "yb/client/session.h"
 #include "yb/client/table_info.h"
 #include "yb/client/tablet_server.h"
@@ -33,6 +38,7 @@
 #include "yb/common/common_flags.h"
 #include "yb/common/hybrid_time.h"
 #include "yb/common/jsonb.h"
+#include "yb/common/pg_system_attr.h"
 #include "yb/common/pg_types.h"
 #include "yb/common/ql_value.h"
 #include "yb/common/schema.h"
@@ -519,6 +525,105 @@ std::pair<int32_t, std::string> GetCDCColumnKey(const DatumMessagePB& datum, boo
 //--------------------------------------------------------------------------------------------------
 // C API.
 //--------------------------------------------------------------------------------------------------
+
+namespace {
+
+// Owns the images that a table reader hands to the decoder, whose columns point into them as
+// opaque QLValuePB pointers. A deque keeps the pointers valid as images are added.
+struct CdcTableValues {
+  std::deque<cdc::CdcTableImagePB> images;
+};
+
+// Fills a column of a change for the decoder from its value before and after the change, nullptr
+// for a side that the change omits. An omitted side is also null: the decoder copies the datum of
+// an omitted column unless the replica identity is CHANGE.
+void FillDatumMessage(
+    YbcPgDatumMessage* col, int32_t attr_num, const char* column_name, YbcPgOid type_oid,
+    const QLValuePB* before, const QLValuePB* after) {
+  col->column_name = column_name;
+  col->column_attr_num = attr_num;
+  col->type_entity = type_oid == kPgInvalidOid ? nullptr : pgapi->pg_types().Find(type_oid);
+  col->after_op_ql_value = after;
+  col->after_op_is_null = !after || IsNull(*after);
+  col->after_op_is_omitted = !after;
+  col->before_op_ql_value = before;
+  col->before_op_is_null = !before || IsNull(*before);
+  col->before_op_is_omitted = !before;
+}
+
+Result<const cdc::CdcTableImagePB*> ParseCdcTableImage(
+    CdcTableValues& holder, const char* bytes, size_t length) {
+  if (!bytes) {
+    return nullptr;
+  }
+  auto& image = holder.images.emplace_back();
+  if (!image.ParseFromArray(bytes, narrow_cast<int>(length))) {
+    holder.images.pop_back();
+    return STATUS(Corruption, "Cannot parse an image of the CDC table");
+  }
+  return &image;
+}
+
+Status CdcTableImagesToColumns(
+    CdcTableValues& holder, const char* before_bytes, size_t before_length,
+    const char* after_bytes, size_t after_length, YbcPgDatumMessage** columns,
+    int* column_count) {
+  const auto* before = VERIFY_RESULT(ParseCdcTableImage(holder, before_bytes, before_length));
+  const auto* after = VERIFY_RESULT(ParseCdcTableImage(holder, after_bytes, after_length));
+
+  struct Column {
+    int32_t attnum;
+    YbcPgOid type_oid;
+    const QLValuePB* before = nullptr;
+    const QLValuePB* after = nullptr;
+  };
+  // In the order of the after image, then the columns that only the before image has.
+  std::vector<Column> merged;
+  std::unordered_map<int32_t, size_t> index_of_attnum;
+  auto add = [&merged, &index_of_attnum](
+                 const cdc::CdcTableImagePB* image, bool is_after) -> Status {
+    if (!image) {
+      return Status::OK();
+    }
+    for (const auto& column : image->columns()) {
+      const auto attnum = column.attnum();
+      // The ybrowid of a table without a primary key, which is no column of the relation. The
+      // decoder skips it too (YBFindAttributeIndexInDescriptor).
+      if (attnum == std::to_underlying(PgSystemAttrNum::kYBRowId)) {
+        continue;
+      }
+      SCHECK_GT(
+          attnum, 0, Corruption,
+          Format("Invalid attribute number $0 in an image of the CDC table", attnum));
+      const auto [it, inserted] = index_of_attnum.emplace(attnum, merged.size());
+      if (inserted) {
+        merged.push_back(Column{.attnum = attnum, .type_oid = column.type_oid()});
+      }
+      // A column without a value is NULL, which IsNull says of the default value.
+      (is_after ? merged[it->second].after : merged[it->second].before) = &column.value();
+    }
+    return Status::OK();
+  };
+  RETURN_NOT_OK(add(after, true /* is_after */));
+  RETURN_NOT_OK(add(before, false /* is_after */));
+
+  *column_count = narrow_cast<int>(merged.size());
+  *columns = nullptr;
+  if (merged.empty()) {
+    return Status::OK();
+  }
+  *columns = static_cast<YbcPgDatumMessage*>(
+      YBCPAlloc(sizeof(YbcPgDatumMessage) * merged.size()));
+  for (size_t i = 0; i < merged.size(); ++i) {
+    const auto& column = merged[i];
+    FillDatumMessage(
+        &(*columns)[i], column.attnum, nullptr /* column_name */, column.type_oid,
+        column.before, column.after);
+  }
+  return Status::OK();
+}
+
+}  // namespace
 
 extern "C" {
 
@@ -3200,17 +3305,11 @@ YbcStatus YBCPgGetCDCConsistentChanges(
                old_datum_pb->column_type() == new_datum_pb->column_type());
         const auto column_type = narrow_cast<YbcPgOid>(datum_pb->column_type());
 
-        auto col = &cols[tuple_idx++];
-        col->column_name = use_attr_num ? nullptr : YBCPAllocStdString(column_name);
-        col->column_attr_num = column_attr_num;
-        col->type_entity =
-            column_type == kPgInvalidOid ? nullptr : pgapi->pg_types().Find(column_type);
-        col->after_op_ql_value = new_datum_pb ? &new_datum_pb->pg_ql_value() : nullptr;
-        col->after_op_is_null = !new_datum_pb || IsNull(new_datum_pb->pg_ql_value());
-        col->after_op_is_omitted = after_op_is_omitted;
-        col->before_op_ql_value = old_datum_pb ? &old_datum_pb->pg_ql_value() : nullptr;
-        col->before_op_is_null = !old_datum_pb || IsNull(old_datum_pb->pg_ql_value());
-        col->before_op_is_omitted = before_op_is_omitted;
+        FillDatumMessage(
+            &cols[tuple_idx++], column_attr_num,
+            use_attr_num ? nullptr : YBCPAllocStdString(column_name), column_type,
+            old_datum_pb ? &old_datum_pb->pg_ql_value() : nullptr,
+            new_datum_pb ? &new_datum_pb->pg_ql_value() : nullptr);
       }
     }
 
@@ -3317,17 +3416,37 @@ YbcStatus YBCQLValueToDatum(
       datum, is_null));
 }
 
+void* YBCPgNewCdcTableValues() {
+  return new CdcTableValues;
+}
+
+void YBCPgFreeCdcTableValues(void* values) {
+  delete static_cast<CdcTableValues*>(values);
+}
+
+YbcStatus YBCPgCdcTableImagesToColumns(
+    void* values, const char* before, size_t before_length, const char* after,
+    size_t after_length, YbcPgDatumMessage** columns, int* column_count) {
+  return ToYBCStatus(CdcTableImagesToColumns(
+      *static_cast<CdcTableValues*>(values), before, before_length, after, after_length, columns,
+      column_count));
+}
+
 YbcStatus YBCPgUpdateAndPersistLSN(
     const char* stream_id, YbcPgXLogRecPtr restart_lsn_hint, YbcPgXLogRecPtr confirmed_flush,
-    YbcPgXLogRecPtr* restart_lsn) {
-  const auto result =
-      pgapi->UpdateAndPersistLSN(std::string(stream_id), restart_lsn_hint, confirmed_flush);
+    bool table_based, YbcPgXLogRecPtr* restart_lsn) {
+  const auto result = pgapi->UpdateAndPersistLSN(
+      std::string(stream_id), restart_lsn_hint, confirmed_flush, table_based);
   if (!result.ok()) {
     return ToYBCStatus(result.status());
   }
 
   *DCHECK_NOTNULL(restart_lsn) = result->restart_lsn();
   return YBCStatusOK();
+}
+
+YbcStatus YBCPgGetCdcSafeTime(YbcPgOid db_oid, uint64_t* safe_time) {
+  return ExtractValueFromResult(pgapi->GetCdcSafeTime(db_oid), safe_time);
 }
 
 YbcStatus YBCLocalTablets(YbcPgLocalTabletsDescriptor** tablets, size_t* count) {

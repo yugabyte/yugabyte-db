@@ -1122,9 +1122,33 @@ void YBCPgFreeCDCConsistentChangesResponse(void *response);
 YbcStatus YBCQLValueToDatum(const YbcPgTypeEntity *type_entity, const void *ql_value,
                             uint64_t *datum, bool *is_null);
 
+// A table reader of the CDC table gets the values it hands to the decoder from the images of the
+// table, as opaque pointers like those of YBCPgGetCDCConsistentChanges. The images and the values
+// in them are held by an object that the caller frees once the batch is consumed.
+void* YBCPgNewCdcTableValues();
+
+void YBCPgFreeCdcTableValues(void* values);
+
+// Parses the before and after images of a change, serialized CdcTableImagePBs, into one column
+// per attribute with its value before and after the change, as YBCPgGetCDCConsistentChanges does
+// for a change from the CDC service. A NULL image has none of the columns. The images are held by
+// `values`; the columns are allocated with YBCPAlloc, NULL when there are none.
+YbcStatus YBCPgCdcTableImagesToColumns(
+    void* values, const char* before, size_t before_length, const char* after,
+    size_t after_length, YbcPgDatumMessage** columns, int* column_count);
+
+// With table_based, the slot is streamed from the CDC table and restart_lsn_hint is persisted as
+// given.
 YbcStatus YBCPgUpdateAndPersistLSN(
     const char* stream_id, YbcPgXLogRecPtr restart_lsn_hint, YbcPgXLogRecPtr confirmed_flush,
-    YbcPgXLogRecPtr* restart_lsn);
+    bool table_based, YbcPgXLogRecPtr* restart_lsn);
+
+// The CDC safe time of a database, as a hybrid time comparable to pg_yb_cdc_changes.commit_time.
+// Every change that commits at or before it is in pg_yb_cdc_changes. 0 while the database has
+// none: no replication slot, or the tablets have not all been polled yet. While the database
+// keeps a slot it only moves forward. It is the value this node last got from the master, so it
+// lags by a few seconds and can be behind the value on another node.
+YbcStatus YBCPgGetCdcSafeTime(YbcPgOid db_oid, uint64_t *safe_time);
 
 // Get a new OID from the OID allocator of database db_oid.
 YbcStatus YBCGetNewObjectId(YbcPgOid db_oid, YbcPgOid* new_oid);

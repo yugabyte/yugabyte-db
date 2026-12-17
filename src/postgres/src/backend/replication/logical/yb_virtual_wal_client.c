@@ -28,10 +28,12 @@
 #include "access/xact.h"
 #include "catalog/pg_publication.h"
 #include "commands/yb_cmds.h"
+#include "miscadmin.h"
 #include "pg_yb_utils.h"
 #include "replication/slot.h"
 #include "replication/walsender_private.h"
 #include "replication/yb_virtual_wal_client.h"
+#include "replication/yb_virtual_wal_table_reader.h"
 #include "utils/catcache.h"
 #include "utils/inval.h"
 #include "utils/memutils.h"
@@ -39,6 +41,14 @@
 #include "utils/varlena.h"
 #include "utils/wait_event.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
+#include "yb/yql/pggate/ybc_gflags.h"
+
+/*
+ * Whether this session reads the changes from public.pg_yb_cdc_changes instead of
+ * the CDC service. Fixed by YBCInitVirtualWal from yb_use_table_based_cdc, so
+ * that changing the GUC afterwards cannot mix the two sources.
+ */
+static bool use_table_reader = false;
 
 static MemoryContext virtual_wal_context = NULL;
 static MemoryContext cached_records_context = NULL;
@@ -197,6 +207,48 @@ YBCInitVirtualWal(List *yb_publication_names)
 
 	elog(DEBUG1, "YBCInitVirtualWal");
 
+	/*
+	 * The CDC service refuses a virtual WAL while the CDC table is on, so a
+	 * slot is streamed from the table then, whatever yb_use_table_based_cdc
+	 * says. The exception is the notifications poller of LISTEN/NOTIFY, the
+	 * only background worker that reads a slot: the CDC service keeps serving
+	 * its slot from the virtual WAL.
+	 */
+	use_table_reader = !AmBackgroundWorkerProcess() &&
+		(yb_use_table_based_cdc || *YBCGetGFlags()->TEST_cdcsdk_enable_cdc_table);
+	if (use_table_reader)
+	{
+		if (!*YBCGetGFlags()->TEST_cdcsdk_enable_cdc_table)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("yb_use_table_based_cdc requires the CDC table (TEST_cdcsdk_enable_cdc_table)")));
+		if (!am_walsender)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("streaming from the CDC table is only supported on a walsender connection")));
+		if (MyReplicationSlot->yb_lsn_type != CRS_HYBRID_TIME)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("streaming from the CDC table requires a replication slot with LSN type HYBRID_TIME")));
+
+		/*
+		 * The CDC table is only supported in this mode, where the DDL of a
+		 * transaction is part of it and the decoder reads the catalog through
+		 * the historical read context.
+		 */
+		if (!yb_ddl_transaction_block_enabled ||
+			YBGetObjectLockMode() != YB_OBJECT_LOCK_ENABLED ||
+			!yb_enable_replication_slot_transactional_ddl)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("streaming from the CDC table requires transactional DDL, table-level locks and transactional DDL replication"),
+					 errdetail("ysql_yb_ddl_transaction_block_enabled is %s, enable_object_locking_for_table_locks is %s, ysql_yb_enable_replication_slot_transactional_ddl is %s.",
+							   yb_ddl_transaction_block_enabled ? "true" : "false",
+							   YBGetObjectLockMode() == YB_OBJECT_LOCK_ENABLED ? "true" : "false",
+							   yb_enable_replication_slot_transactional_ddl ? "true" : "false"),
+					 errhint("Set all three flags to true.")));
+	}
+
 	virtual_wal_context = AllocSetContextCreate(CurrentMemoryContext,
 												"YB virtual WAL context",
 												ALLOCSET_DEFAULT_SIZES);
@@ -305,7 +357,10 @@ YBCDestroyVirtualWal()
 {
 	MemoryContext caller_context = CurrentMemoryContext;
 
-	YBCDestroyVirtualWalForCDC();
+	if (use_table_reader)
+		YbTableReaderDestroy();
+	else
+		YBCDestroyVirtualWalForCDC();
 
 	/*
 	 * On the error path CurrentMemoryContext can be inside the subtree being
@@ -535,7 +590,21 @@ InitVirtualWal(List *publication_names,
 	bool		yb_is_pub_all_tables = false;
 	bool		skip_setting_yb_read_time = false;
 
-	if (MyReplicationSlot->data.yb_detect_publication_changes_implicitly)
+	/*
+	 * The table reader reads current rows of pg_yb_cdc_changes, which a pinned
+	 * yb_read_time would hide, so it does not pin one. The decoder then uses
+	 * the current catalog instead of the one at each record's commit time.
+	 *
+	 * TODO: Pin the catalog as the CDC service path does, at the slot's initial
+	 * record, and let YBHandleRelcacheRefresh move it forward on a DDL record.
+	 * That needs two things first: reads of pg_yb_cdc_changes as of now while
+	 * yb_read_time is pinned (a data counterpart of yb_read_time_skip_catalog
+	 * in pggate), and a DDL record in the table that the reader turns into
+	 * YB_PG_ROW_MESSAGE_ACTION_DDL with the table_oid and commit time.
+	 */
+	if (use_table_reader)
+		elog(DEBUG2, "Not pinning the catalog snapshot for the table reader");
+	else if (MyReplicationSlot->data.yb_detect_publication_changes_implicitly)
 	{
 		elog(DEBUG2,
 			 "Setting catalog snapshot to initial_record_commit_time for %" PRIu64,
@@ -591,18 +660,45 @@ InitVirtualWal(List *publication_names,
 	}
 	table_oids = YBCGetTableOids(tables);
 
-	/*
-	 * Throw an error if the plugin being used is pgoutput and there exist a
-	 * table in publication with YB specific replica identity (CHANGE).
-	 */
-	ValidateReplicaIdentities(table_oids, list_length(tables));
+	if (use_table_reader)
+	{
+		/*
+		 * A HYBRID_TIME LSN is a commit time. An ack persists as restart_lsn
+		 * the commit time of the last transaction the client flushed plus 1,
+		 * and as record_id_commit_time that transaction's commit time. A slot
+		 * that was never acked has its consistent snapshot time there, and its
+		 * snapshot has the changes that commit at that time. So the reader
+		 * starts after record_id_commit_time, and at the confirmed flush if
+		 * that is later: the decoder skips only what commits below it.
+		 */
+		YbTableReaderInit(table_oids, list_length(tables),
+						  Max(Max(MyReplicationSlot->data.restart_lsn,
+								  MyReplicationSlot->data.confirmed_flush),
+							  MyReplicationSlot->data.yb_initial_record_commit_time_ht + 1));
 
-	YBCInitVirtualWalForCDC(MyReplicationSlot->data.yb_stream_id, table_oids,
-							list_length(tables), slot_hash_range, MyProcPid,
-							yb_publication_oids, list_length(publication_names),
-							yb_is_pub_all_tables);
+		/*
+		 * Throw an error if the plugin being used is pgoutput and there exist
+		 * a table in publication with YB specific replica identity (CHANGE).
+		 * After the reader is initialized, which answers for the replica
+		 * identities of the tables it streams.
+		 */
+		ValidateReplicaIdentities(table_oids, list_length(tables));
+	}
+	else
+	{
+		/*
+		 * Throw an error if the plugin being used is pgoutput and there exist
+		 * a table in publication with YB specific replica identity (CHANGE).
+		 */
+		ValidateReplicaIdentities(table_oids, list_length(tables));
+		YBCInitVirtualWalForCDC(MyReplicationSlot->data.yb_stream_id, table_oids,
+								list_length(tables), slot_hash_range, MyProcPid,
+								yb_publication_oids, list_length(publication_names),
+								yb_is_pub_all_tables);
+	}
 
-	if (!MyReplicationSlot->data.yb_detect_publication_changes_implicitly &&
+	if (!use_table_reader &&
+		!MyReplicationSlot->data.yb_detect_publication_changes_implicitly &&
 		!skip_setting_yb_read_time)
 	{
 		elog(DEBUG2,
@@ -752,8 +848,11 @@ YBCReadRecord(List *publication_names)
 		AckFilteredOrSkippedTransactions();
 
 		Assert(CurrentMemoryContext == cached_records_context);
-		YBCGetCDCConsistentChanges(MyReplicationSlot->data.yb_stream_id,
-								   &cached_records);
+		if (use_table_reader)
+			cached_records = YbTableReaderGetChanges();
+		else
+			YBCGetCDCConsistentChanges(MyReplicationSlot->data.yb_stream_id,
+									   &cached_records);
 		AddAbortedSubtxnSets(cached_records);
 
 		cached_records_last_sent_row_idx = 0;
@@ -1133,8 +1232,14 @@ YBCCalculatePersistAndGetRestartLSN(XLogRecPtr confirmed_flush)
 	elog(DEBUG1, "Updating confirmed_flush to " UINT64_FORMAT " and restart_lsn_hint to " UINT64_FORMAT,
 		 confirmed_flush, restart_lsn_hint);
 
+	/*
+	 * Without a virtual WAL, the CDC service persists the hint as given: a
+	 * HYBRID_TIME LSN is a commit time, so a restarted walsender reads the
+	 * table from it.
+	 */
 	YBCUpdateAndPersistLSN(MyReplicationSlot->data.yb_stream_id,
-						   restart_lsn_hint, confirmed_flush, &restart_lsn);
+						   restart_lsn_hint, confirmed_flush, use_table_reader,
+						   &restart_lsn);
 
 	elog(DEBUG1, "The restart_lsn calculated by the virtual wal is %" PRIu64,
 		 restart_lsn);
@@ -1397,13 +1502,8 @@ ValidateReplicaIdentities(Oid *table_oids, int num_tables)
 
 	for (int i = 0; i < num_tables; i++)
 	{
-		YbcPgReplicaIdentityDescriptor *value = hash_search(MyReplicationSlot->data.yb_replica_identities,
-															&table_oids[i],
-															HASH_FIND,
-															NULL);
-
-		Assert(value);
-		if (value->identity_type == YBC_YB_REPLICA_IDENTITY_CHANGE)
+		if (YBCGetReplicaIdentityForRelation(table_oids[i]) ==
+			YBC_YB_REPLICA_IDENTITY_CHANGE)
 			ereport(ERROR,
 					(errmsg("replica identity CHANGE (for table: %u) is not supported for output "
 							"plugin pgoutput", table_oids[i]),

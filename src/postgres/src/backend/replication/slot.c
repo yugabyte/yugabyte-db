@@ -67,6 +67,7 @@
 #include "common/hashfn.h"
 #include "pg_yb_utils.h"
 #include "replication/walsender.h"
+#include "replication/yb_virtual_wal_table_reader.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
 #include "yb/yql/pggate/ybc_gflags.h"
 #include "yb/yql/pggate/ybc_pggate.h"
@@ -4052,11 +4053,14 @@ char
 YBCGetReplicaIdentityForRelation(Oid relid)
 {
 	Assert(MyReplicationSlot);
-	Assert(MyReplicationSlot->data.yb_replica_identities);
 
 	bool		found;
 	YbcPgReplicaIdentityDescriptor *value;
 
+	if (YbTableReaderIsActive())
+		return YbTableReaderReplicaIdentity(relid);
+
+	Assert(MyReplicationSlot->data.yb_replica_identities);
 	value = hash_search(MyReplicationSlot->data.yb_replica_identities, &relid,
 						HASH_FIND, &found);
 

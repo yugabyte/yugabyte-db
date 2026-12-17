@@ -5418,6 +5418,15 @@
   assign_hook => 'yb_assign_test_catalog_preload_cache_list',
 },
 
+{ name => 'yb_test_cdc_table_reader_batch_rows', type => 'int', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Rows a walsender reads from pg_yb_cdc_changes in one query. 0 uses the default. Only for tests.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_test_cdc_table_reader_batch_rows',
+  boot_val => '0',
+  min => '0',
+  max => 'INT_MAX',
+},
+
 { name => 'yb_test_collation', type => 'bool', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
   short_desc => 'When set, inject code to make psql output stable across linux and mac.',
   flags => 'GUC_NOT_IN_SAMPLE',
@@ -5768,6 +5777,13 @@
   short_desc => '[Internal Only GUC] - Help a backend identify that this is a connection from the internal Auto-Analyze service',
   flags => 'GUC_NOT_IN_SAMPLE',
   variable => 'yb_use_internal_auto_analyze_service_conn',
+  boot_val => 'false',
+},
+
+{ name => 'yb_use_table_based_cdc', type => 'bool', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Read the changes of a HYBRID_TIME replication slot from the table public.pg_yb_cdc_changes instead of the CDC service.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_use_table_based_cdc',
   boot_val => 'false',
 },
 
