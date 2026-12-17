@@ -15,6 +15,7 @@
 
 #include "yb/cdc/cdc_state_table.h"
 
+#include "yb/common/constants.h"
 #include "yb/common/wire_protocol.h"
 
 #include "yb/master/sys_catalog_constants.h"
@@ -25,12 +26,51 @@
 #include "yb/util/flags.h"
 #include "yb/util/logging.h"
 #include "yb/util/result.h"
+#include "yb/util/scope_exit.h"
 #include "yb/util/status_format.h"
+
+// Off, a walsender that reconnects can no longer decode a transaction that mixes DDL and DML.
+DEFINE_test_flag(bool, cdc_table_poller_retain_sys_catalog_at_slot_restart, true,
+    "Whether the CDC table poller of the sys catalog tablet holds its checkpoint, and so the sys "
+    "catalog's intents and WAL, at the restart time of the stream's replication slot, instead of "
+    "at what it has written to the CDC table.");
+
+DEFINE_RUNTIME_int32(cdc_table_poller_slot_restart_time_read_interval_ms, 1000,
+    "How often the CDC table poller of the sys catalog tablet reads the restart time of the "
+    "stream's replication slot from cdc_state.");
 
 DECLARE_bool(cdc_enable_consistent_records);
 DECLARE_uint32(replication_failure_delay_exponent);
 
 namespace yb::tserver {
+
+void SysCatalogRetainedCheckpoint::Start(const OpId& op_id, int64_t safe_hybrid_time) {
+  polled_checkpoints_.clear();
+  retained_op_id_ = op_id;
+  max_polled_commit_time_ = std::max<int64_t>(safe_hybrid_time, 0);
+}
+
+void SysCatalogRetainedCheckpoint::Polled(const OpId& op_id, uint64_t max_commit_time) {
+  max_polled_commit_time_ = std::max(max_polled_commit_time_, max_commit_time);
+  // Polls that bring no newer commit move the last entry instead of adding one, so an idle sys
+  // catalog does not grow the queue.
+  if (!polled_checkpoints_.empty() &&
+      polled_checkpoints_.back().max_commit_time == max_polled_commit_time_) {
+    polled_checkpoints_.back().op_id = op_id;
+  } else {
+    polled_checkpoints_.push_back({op_id, max_polled_commit_time_});
+  }
+}
+
+OpId SysCatalogRetainedCheckpoint::Retain(uint64_t slot_restart_time) {
+  // <=, see the class comment.
+  while (!polled_checkpoints_.empty() &&
+         polled_checkpoints_.front().max_commit_time <= slot_restart_time) {
+    retained_op_id_ = polled_checkpoints_.front().op_id;
+    polled_checkpoints_.pop_front();
+  }
+  return retained_op_id_;
+}
 
 CdcTablePoller::CdcTablePoller(
     const xcluster::ProducerTabletInfo& producer_tablet_info,
@@ -44,7 +84,8 @@ CdcTablePoller::CdcTablePoller(
           /* auto_flags_version= */ nullptr, thread_pool, rpcs, local_client,
           /* source_client= */ nullptr, xcluster_consumer, leader_term, std::move(get_leader_term),
           /* is_automatic_mode= */ false, /* is_stream_paused= */ false, ts_uuid),
-      cdc_state_table_(cdc_state_table) {}
+      cdc_state_table_(cdc_state_table),
+      is_sys_catalog_(producer_tablet_info.tablet_id == master::kSysCatalogTabletId) {}
 
 void CdcTablePoller::InitCdcTablePoller(
     rocksdb::RateLimiter* rate_limiter,
@@ -162,6 +203,11 @@ void CdcTablePoller::ReadStartingPoint() {
                                   ? Format(", given the start position $0",
                                            start_position_->ShortDebugString())
                                   : "");
+    if (is_sys_catalog_) {
+      // From the checkpoint that the start position and the split ancestors give.
+      retained_checkpoint_.Start(
+          OpId::FromPB(next_request_->checkpoint), next_request_->safe_hybrid_time);
+    }
   }
   SchedulePoll();
 }
@@ -192,8 +238,17 @@ Status CdcTablePoller::PrepareGetChangesRequest(cdc::GetChangesRequestPB* req) {
   // Everything before the checkpoint has been written to the CDC table, so the stream no longer
   // needs it. The CDC service ignores the key and write id of an explicit checkpoint.
   auto* explicit_checkpoint = req->mutable_explicit_cdc_sdk_checkpoint();
-  explicit_checkpoint->set_term(next_request_->checkpoint.term());
-  explicit_checkpoint->set_index(next_request_->checkpoint.index());
+  if (is_sys_catalog_ && FLAGS_TEST_cdc_table_poller_retain_sys_catalog_at_slot_restart) {
+    SysCatalogCheckpointToRetain().ToPB(explicit_checkpoint);
+  } else {
+    explicit_checkpoint->set_term(next_request_->checkpoint.term());
+    explicit_checkpoint->set_index(next_request_->checkpoint.index());
+    if (is_sys_catalog_) {
+      // Retains nothing, and starts from here if the flag is turned on again.
+      retained_checkpoint_.Start(
+          OpId::FromPB(next_request_->checkpoint), next_request_->safe_hybrid_time);
+    }
+  }
   if (next_request_->safe_hybrid_time >= 0) {
     explicit_checkpoint->set_snapshot_time(next_request_->safe_hybrid_time);
   }
@@ -213,6 +268,36 @@ Status CdcTablePoller::PrepareGetChangesRequest(cdc::GetChangesRequestPB* req) {
         GetProducerTabletInfo().stream_id, GetProducerTabletInfo().tablet_id, options);
   }
   return Status::OK();
+}
+
+OpId CdcTablePoller::SysCatalogCheckpointToRetain() {
+  const auto now = CoarseMonoClock::now();
+  if (now >= next_slot_restart_time_read_ && !slot_restart_time_read_in_flight_.exchange(true)) {
+    next_slot_restart_time_read_ =
+        now + FLAGS_cdc_table_poller_slot_restart_time_read_interval_ms * 1ms;
+    // Until the read is done, the poller retains as of the restart time it read before, which
+    // retains more.
+    ScheduleFunc(BIND_FUNCTION_AND_ARGS(CdcTablePoller::ReadSlotRestartTime));
+  }
+  return retained_checkpoint_.Retain(slot_restart_time_.load(std::memory_order_acquire));
+}
+
+void CdcTablePoller::ReadSlotRestartTime() {
+  // Only one read is in flight, so nothing else writes slot_restart_time_ meanwhile.
+  auto se = ScopeExit([this] { slot_restart_time_read_in_flight_.store(false); });
+  auto entry = cdc_state_table_.TryFetchEntry(
+      {kCDCSDKSlotEntryTabletId, GetProducerTabletInfo().stream_id},
+      cdc::CDCStateTableEntrySelector().IncludeRecordIdCommitTime());
+  if (!entry.ok()) {
+    // Keeps the previous restart time, which retains more.
+    YB_LOG_EVERY_N_SECS(WARNING, 60) << LogPrefix() << "Failed to read the slot restart time: "
+                                     << entry.status();
+    return;
+  }
+  if (*entry && (*entry)->record_id_commit_time &&
+      *(*entry)->record_id_commit_time > slot_restart_time_.load(std::memory_order_relaxed)) {
+    slot_restart_time_.store(*(*entry)->record_id_commit_time, std::memory_order_release);
+  }
 }
 
 Status CdcTablePoller::ProcessGetChangesResponseError(const cdc::GetChangesResponsePB& resp) {
@@ -262,6 +347,17 @@ void CdcTablePoller::ChangesApplied(const XClusterOutputClientResponse& response
   next.max_index_in_sort_window = resp.max_index_in_sort_window();
   next_request_ = std::move(next);
   applied_a_response_ = true;
+
+  if (is_sys_catalog_) {
+    uint64_t max_commit_time = 0;
+    for (const auto& record : resp.cdc_sdk_proto_records()) {
+      const auto& row_message = record.row_message();
+      if (row_message.op() != cdc::RowMessage::SAFEPOINT && row_message.has_commit_time()) {
+        max_commit_time = std::max(max_commit_time, row_message.commit_time());
+      }
+    }
+    retained_checkpoint_.Polled(OpId::FromPB(next_request_->checkpoint), max_commit_time);
+  }
 
   // The CDC service has returned every change of this tablet that commits up to this time, since
   // it skips the changes that commit up to the safe time of the next request. All of them are in

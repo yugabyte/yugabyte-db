@@ -13,6 +13,8 @@
 
 #pragma once
 
+#include <atomic>
+#include <deque>
 #include <optional>
 #include <unordered_set>
 #include <vector>
@@ -20,9 +22,12 @@
 #include "yb/cdc/cdc_consumer.pb.h"
 #include "yb/cdc/cdc_service.pb.h"
 
+#include "yb/common/opid.h"
+
 #include "yb/tserver/xcluster_poller.h"
 
 #include "yb/util/locks.h"
+#include "yb/util/monotime.h"
 
 namespace yb {
 
@@ -31,6 +36,43 @@ class CDCStateTable;
 }  // namespace cdc
 
 namespace tserver {
+
+// The explicit checkpoint that the poller of the sys catalog tablet sends. A walsender that
+// streams the slot with transactional DDL reads the catalog as of a transaction's own intents,
+// after the transaction has applied, and does so again from the slot's restart after a reconnect.
+// So the checkpoint, which releases the intents and WAL of every transaction applied before it,
+// stays at the newest op id whose polled changes all committed at or before the slot's restart
+// time. The master holds the sys catalog's history at that time.
+//
+// At, and not only before: the restart time is the lowest record_id_commit_time of the slots, and
+// a walsender resumes a slot after its record_id_commit_time. An acked slot has there the commit
+// time of the last transaction its client flushed, and a slot never acked the time of its
+// consistent snapshot, which has the changes that commit at that time.
+class SysCatalogRetainedCheckpoint {
+ public:
+  // The poller starts at op_id with the given safe time. The CDC service skips the changes that
+  // commit up to the safe time, which were polled before, so what is polled before the safe time
+  // is reached counts as committed at it.
+  void Start(const OpId& op_id, int64_t safe_hybrid_time);
+
+  // The changes polled up to op_id. max_commit_time is the newest commit time of the changes that
+  // the last poll returned, 0 if it returned none.
+  void Polled(const OpId& op_id, uint64_t max_commit_time);
+
+  // The checkpoint to send, given the slot's restart time.
+  OpId Retain(uint64_t slot_restart_time);
+
+ private:
+  struct PolledCheckpoint {
+    OpId op_id;
+    // The newest commit time of the changes polled up to op_id.
+    uint64_t max_commit_time;
+  };
+  // Oldest first, one per new max_commit_time.
+  std::deque<PolledCheckpoint> polled_checkpoints_;
+  uint64_t max_polled_commit_time_ = 0;
+  OpId retained_op_id_;
+};
 
 // Polls the CDCSDK changes of one tablet of this universe and writes them to the CDC table of
 // the tablet's database (see CdcTableOutputClient).
@@ -100,6 +142,13 @@ class CdcTablePoller : public XClusterPoller {
   Result<NextRequest> ReadCheckpointFromCdcState(
       const std::vector<TabletId>& split_ancestor_tablet_ids);
 
+  // The explicit checkpoint to send for the sys catalog tablet, see SysCatalogRetainedCheckpoint.
+  OpId SysCatalogCheckpointToRetain() REQUIRES(data_mutex_);
+
+  // Reads the restart time of the stream's slot from cdc_state, on a thread of the consumer's pool
+  // and without data_mutex_, which a slow cdc_state would otherwise hold for each poll.
+  void ReadSlotRestartTime() EXCLUDES(data_mutex_);
+
   // Sets next_request_ from cdc_state and start_position_, and schedules the first poll. Retries
   // with backoff until the read succeeds.
   void ReadStartingPoint() EXCLUDES(data_mutex_);
@@ -119,6 +168,14 @@ class CdcTablePoller : public XClusterPoller {
 
   mutable simple_spinlock split_position_lock_;
   std::optional<cdc::CdcTablePollerPositionPB> split_position_ GUARDED_BY(split_position_lock_);
+  const bool is_sys_catalog_;
+
+  // The rest is only used for the sys catalog tablet.
+  SysCatalogRetainedCheckpoint retained_checkpoint_ GUARDED_BY(data_mutex_);
+  // record_id_commit_time of the stream's slot entry in cdc_state. Only goes up.
+  std::atomic<uint64_t> slot_restart_time_{0};
+  std::atomic<bool> slot_restart_time_read_in_flight_{false};
+  CoarseTimePoint next_slot_restart_time_read_ GUARDED_BY(data_mutex_);
 };
 
 }  // namespace tserver
