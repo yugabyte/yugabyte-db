@@ -97,6 +97,15 @@ func serveCmd(args []string) {
 	if *cli == "" {
 		*cli = bundledCLI()
 	}
+	logPath := ""
+	if *callLog != "" {
+		// Before NewHelpHome: log.Fatal skips the deferred removal of the help HOME.
+		p, err := targets.ExpandHome(*callLog)
+		if err != nil {
+			log.Fatal(err)
+		}
+		logPath = p
+	}
 	man, err := manifest.Embedded(*preview)
 	if err != nil {
 		log.Fatal(err)
@@ -118,11 +127,7 @@ func serveCmd(args []string) {
 	s := server.New(Version, man, cf, targets.Registry{Path: *reg}, r, home, *maxResult)
 	s.RateLimit = *rate
 	if *callLog != "" {
-		p, err := targets.ExpandHome(*callLog)
-		if err != nil {
-			log.Fatal(err)
-		}
-		s.CallLog = calllog.New(p)
+		s.CallLog = calllog.New(logPath)
 	}
 	// On SIGINT or SIGTERM, Run returns, so the deferred cleanup of the help HOME runs.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
