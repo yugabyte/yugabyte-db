@@ -67,6 +67,12 @@ DEFINE_RUNTIME_int32(local_catalog_push_interval_ms, 60000,
     "caught up by the last push.");
 DEFINE_validator(local_catalog_push_interval_ms, FLAG_GT_VALUE_VALIDATOR(0));
 
+DEFINE_RUNTIME_int32(local_catalog_push_min_cycle_interval_ms, 50,
+    "Minimum time between the end of a requested push of the system catalog changes and the start "
+    "of the next one. The requests that arrive meanwhile share one push.");
+// A requested push that fails is tried again after this interval, so it is not allowed to be 0.
+DEFINE_validator(local_catalog_push_min_cycle_interval_ms, FLAG_GE_VALUE_VALIDATOR(50));
+
 DEFINE_RUNTIME_int32(local_catalog_push_max_inflight_rpcs, 64,
     "Maximum number of push RPCs to the tserver copies of the catalog in flight at once. Further "
     "tservers wait for a free slot in arrival order.");
@@ -489,33 +495,109 @@ bool SysCatalogPusher::WaitUnlessClosing(std::chrono::milliseconds timeout) {
   return !closing_;
 }
 
-void SysCatalogPusher::RequestCycle() {
+void SysCatalogPusher::RequestCycle(HybridTime floor) {
   {
     std::lock_guard lock(wake_mutex_);
     cycle_requested_ = true;
+    cycle_request_time_ = std::chrono::steady_clock::now();
+    requested_floor_.MakeAtLeast(floor);
   }
   wake_cv_.notify_all();
 }
 
 void SysCatalogPusher::Run() {
+  using SteadyClock = std::chrono::steady_clock;
   bool last_cycle_failed = false;
+  auto last_requested_cycle_end = SteadyClock::time_point::min();
+  // A requested floor that no cycle has reached yet, because it is ahead of this master's clock,
+  // and when the clock reaches it. A cycle does not wait for that: it would hold back the requests
+  // with a lower floor that share the cycle. A further cycle runs at that time.
+  HybridTime pending_floor = HybridTime::kInvalid;
+  auto pending_floor_time = SteadyClock::time_point::max();
   for (;;) {
     bool requested;
+    HybridTime floor;
+    SteadyClock::time_point request_time;
     {
       UniqueLock lock(wake_mutex_);
       const std::chrono::milliseconds interval = FLAGS_local_catalog_push_interval_ms * 1ms;
-      wake_cv_.wait_for(
+      wake_cv_.wait_until(
           GetLockForCondition(lock),
-          last_cycle_failed ? std::min(interval, kFailedCycleRetryInterval) : interval,
+          std::min(
+              SteadyClock::now() +
+                  (last_cycle_failed ? std::min(interval, kFailedCycleRetryInterval) : interval),
+              pending_floor_time),
           [this]() REQUIRES(wake_mutex_) { return closing_ || cycle_requested_; });
       if (closing_) {
         return;
       }
+      if (cycle_requested_ && last_requested_cycle_end != SteadyClock::time_point::min()) {
+        wake_cv_.wait_until(
+            GetLockForCondition(lock),
+            last_requested_cycle_end + FLAGS_local_catalog_push_min_cycle_interval_ms * 1ms,
+            [this]() REQUIRES(wake_mutex_) { return closing_; });
+        if (closing_) {
+          return;
+        }
+      }
       // A request made from here on starts another cycle after this one.
       requested = std::exchange(cycle_requested_, false);
+      floor = std::exchange(requested_floor_, HybridTime::kInvalid);
+      request_time = cycle_request_time_;
     }
+    // The clock has reached the pending floor.
+    const bool floor_due = pending_floor.is_valid() && SteadyClock::now() >= pending_floor_time;
+    pending_floor.MakeAtLeast(floor);
+    const bool wanted = requested || floor_due;
+
     std::lock_guard lock(cycle_mutex_);
-    auto result = DoRunCycle(/* skip_if_wal_unchanged = */ !requested);
+    // The cycle certifies a safe time at or above the pending floor only if the clock is close to
+    // it; see Certify.
+    const auto cycle_start = SteadyClock::now();
+    auto result = DoRunCycle(/* skip_if_wal_unchanged = */ !wanted, pending_floor);
+    const auto cycle_end = SteadyClock::now();
+    if (wanted) {
+      last_requested_cycle_end = cycle_end;
+    }
+    if (requested) {
+      // The requester still waits for a cycle that failed, so the request is put back and tried
+      // again after the minimum interval. A requester that still waits after
+      // kFailedCycleRetryInterval asks again; without that limit the retries would go on for a
+      // requester that has given up.
+      if (!result.ok() && !result.status().IsShutdownInProgress() &&
+          cycle_end - request_time < kFailedCycleRetryInterval) {
+        std::lock_guard wake_lock(wake_mutex_);
+        if (!cycle_requested_) {
+          cycle_requested_ = true;
+          cycle_request_time_ = request_time;
+        }
+        requested_floor_.MakeAtLeast(floor);
+      }
+    }
+    if (pending_floor.is_valid()) {
+      if (!result.ok()) {
+        if (floor_due) {
+          pending_floor_time = cycle_end + kFailedCycleRetryInterval;
+        }
+      } else if (!*result) {
+        // Not the leader: the requester asks the new leader. A skipped cycle changes nothing.
+        if (wanted) {
+          pending_floor = HybridTime::kInvalid;
+          pending_floor_time = SteadyClock::time_point::max();
+        }
+      } else if ((*result)->safe_time >= pending_floor) {
+        pending_floor = HybridTime::kInvalid;
+        pending_floor_time = SteadyClock::time_point::max();
+      } else {
+        // The safe time of a cycle is close to this master's clock at the start of the cycle, so
+        // the clock reaches the floor this long after the start, which can be before the end.
+        const auto behind_micros = pending_floor.GetPhysicalValueMicros() -
+                                   (*result)->safe_time.GetPhysicalValueMicros();
+        pending_floor_time = std::max(
+            cycle_start + std::chrono::microseconds(behind_micros + 1),
+            cycle_end + FLAGS_local_catalog_push_min_cycle_interval_ms * 1ms);
+      }
+    }
     last_cycle_failed = !result.ok();
     if (!result.ok() && !result.status().IsShutdownInProgress() && !result.status().IsTryAgain()) {
       YB_LOG_EVERY_N_SECS(WARNING, 60) << "System catalog push cycle failed: " << result.status();
@@ -546,7 +628,7 @@ struct SysCatalogPusher::Certificate {
 };
 
 Result<std::optional<SysCatalogPusher::PushCycleResult>> SysCatalogPusher::DoRunCycle(
-    bool skip_if_wal_unchanged) {
+    bool skip_if_wal_unchanged, HybridTime floor) {
   const auto cycle_start = MonoTime::Now();
   auto leader = VERIFY_RESULT(PrepareCycle());
   if (!leader) {
@@ -557,7 +639,7 @@ Result<std::optional<SysCatalogPusher::PushCycleResult>> SysCatalogPusher::DoRun
     return std::nullopt;
   }
   metrics_->NotSkipped();
-  auto result = CertifyAndPush(std::move(*leader), cycle_start);
+  auto result = CertifyAndPush(std::move(*leader), cycle_start, floor);
   if (result.ok() || result.status().IsShutdownInProgress() || result.status().IsTryAgain()) {
     return result;
   }
@@ -690,14 +772,23 @@ Status SysCatalogPusher::RetryInSlices(
 }
 
 Result<std::optional<SysCatalogPusher::Certificate>> SysCatalogPusher::Certify(
-    const CycleLeader& leader) {
+    const CycleLeader& leader, HybridTime floor) {
   const auto deadline = leader.deadline;
+  // The cycle waits for the clock to reach a floor that is close: less than the minimum interval
+  // between requested cycles ahead. For a floor further ahead that would hold back the requests
+  // with a lower floor; Run() runs another cycle when the clock is close to it.
+  auto min_safe_time = HybridTime::kMin;
+  if (floor.is_valid() &&
+      floor <= leader.tablet->clock()->Now().AddMilliseconds(
+                   FLAGS_local_catalog_push_min_cycle_interval_ms)) {
+    min_safe_time = floor;
+  }
   HybridTime safe_time;
   RETURN_NOT_OK(RetryInSlices(
       deadline, "No leader safe time for the system catalog",
-      [&leader, &safe_time](CoarseTimePoint slice_deadline) -> Result<bool> {
+      [&leader, &safe_time, min_safe_time](CoarseTimePoint slice_deadline) -> Result<bool> {
         auto result =
-            leader.tablet->SafeTime(tablet::RequireLease::kTrue, HybridTime::kMin, slice_deadline);
+            leader.tablet->SafeTime(tablet::RequireLease::kTrue, min_safe_time, slice_deadline);
         if (!result.ok()) {
           if (result.status().IsTimedOut()) {
             return false;
@@ -748,8 +839,8 @@ Result<std::optional<SysCatalogPusher::Certificate>> SysCatalogPusher::Certify(
 }
 
 Result<std::optional<SysCatalogPusher::PushCycleResult>> SysCatalogPusher::CertifyAndPush(
-    CycleLeader leader, MonoTime cycle_start) {
-  const auto certificate = VERIFY_RESULT(Certify(leader));
+    CycleLeader leader, MonoTime cycle_start, HybridTime floor) {
+  const auto certificate = VERIFY_RESULT(Certify(leader, floor));
   if (!certificate) {
     return std::nullopt;
   }

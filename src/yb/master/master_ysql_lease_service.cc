@@ -30,6 +30,7 @@ class MasterYsqlLeaseServiceImpl : public MasterServiceBase, public MasterYsqlLe
     CatalogManager,
     (RefreshYsqlLease)
     (RelinquishYsqlLease)
+    (RequestCatalogPush)
   )
 };
 

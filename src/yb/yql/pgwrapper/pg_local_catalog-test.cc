@@ -25,6 +25,7 @@
 #include "yb/common/doc_hybrid_time.h"
 #include "yb/common/hybrid_time.h"
 #include "yb/common/opid.h"
+#include "yb/common/wire_protocol.h"
 
 #include "yb/consensus/consensus.messages.h"
 #include "yb/consensus/raft_consensus.h"
@@ -35,6 +36,7 @@
 
 #include "yb/master/catalog_manager.h"
 #include "yb/master/master.h"
+#include "yb/master/master_ysql_lease.proxy.h"
 #include "yb/master/mini_master.h"
 #include "yb/master/sys_catalog.h"
 #include "yb/master/sys_catalog_pusher.h"
@@ -85,10 +87,12 @@ DECLARE_bool(TEST_enable_ysql_operation_lease_expiry_check);
 DECLARE_bool(TEST_local_catalog_pause_read);
 DECLARE_bool(TEST_tserver_enable_ysql_lease_refresh);
 DECLARE_uint64(master_ysql_operation_lease_ttl_ms);
+DECLARE_uint64(max_clock_skew_usec);
 DECLARE_bool(TEST_local_catalog_pause_before_download);
 DECLARE_bool(TEST_local_catalog_pause_before_leader);
 DECLARE_bool(TEST_local_catalog_push_fail_batch_build);
 DECLARE_bool(TEST_local_catalog_record_pushes);
+DECLARE_bool(TEST_local_catalog_refuse_push_requests);
 DECLARE_bool(TEST_local_catalog_skip_copy);
 DECLARE_bool(TEST_pause_update_majority_replicated);
 DECLARE_bool(rocksdb_disable_compactions);
@@ -103,9 +107,12 @@ DECLARE_int32(TEST_local_catalog_push_answer_delay_ms);
 DECLARE_int32(TEST_local_catalog_push_delay_before_send_ms);
 DECLARE_int32(TEST_local_catalog_push_delay_before_term_check_ms);
 
+DECLARE_int32(TEST_local_catalog_push_request_interval_ms);
 DECLARE_int32(TEST_local_catalog_push_reseed_answer_delay_ms);
+DECLARE_int32(TEST_local_catalog_waiters_timer_early_ms);
 DECLARE_int32(local_catalog_push_interval_ms);
 DECLARE_int32(local_catalog_push_max_inflight_rpcs);
+DECLARE_int32(local_catalog_push_min_cycle_interval_ms);
 DECLARE_int32(log_min_seconds_to_retain);
 DECLARE_int32(log_min_segments_to_retain);
 DECLARE_int32(master_ts_rpc_timeout_ms);
@@ -1738,6 +1745,37 @@ class PgLocalCatalogCopyTest : public PgLocalCatalogPushTest {
     return CopyTs().WaitStarted();
   }
 
+  // A wait for the copy's safe time that has been started.
+  struct CopySafeTimeWait {
+    std::future<Status> future;
+    MonoDelta timeout;
+
+    // Returns the status the callback was called with.
+    Status Get() {
+      if (future.wait_for((timeout + 10s * kTimeMultiplier).ToSteadyDuration()) !=
+          std::future_status::ready) {
+        return STATUS(IllegalState, "The callback was not called by its deadline");
+      }
+      return future.get();
+    }
+  };
+
+  // Starts a wait until the copy holds every catalog change committed at or before `time`.
+  CopySafeTimeWait StartCopySafeTimeWait(
+      HybridTime time, MonoDelta timeout = 30s * kTimeMultiplier, size_t ts_idx = kCopyTsIndex) {
+    auto promise = std::make_shared<std::promise<Status>>();
+    auto future = promise->get_future();
+    Copy(ts_idx).WaitForSafeTime(
+        time, CoarseMonoClock::Now() + timeout,
+        [promise](const Status& status) { promise->set_value(status); });
+    return {.future = std::move(future), .timeout = timeout};
+  }
+
+  Status WaitForCopySafeTime(
+      HybridTime time, MonoDelta timeout = 30s * kTimeMultiplier, size_t ts_idx = kCopyTsIndex) {
+    return StartCopySafeTimeWait(time, timeout, ts_idx).Get();
+  }
+
   // Sets the pause flag and waits until the copy pauses at it.
   Status WaitForPause(bool* flag, const std::string& name, const std::function<Status()>& action) {
     MatchingLogSink sink("Pausing at " + name);
@@ -2429,6 +2467,243 @@ TEST_F(PgLocalCatalogApplyTest, OverlappingPushesAreIdempotent) {
   const Status& bad = result1.ok() ? result2 : result1;
   ASSERT_TRUE(bad.IsServiceUnavailable()) << bad;
   ASSERT_EQ(Copy().applied_op_id(), next);
+}
+
+// A tserver may wait for a time up to the clock skew bound ahead of its clock. The bound is longer
+// in slow builds, so that the test can act while such a time is still ahead of the master's clock.
+class PgLocalCatalogWaitTest : public PgLocalCatalogApplyTest {
+ protected:
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_max_clock_skew_usec) = 500000 * kTimeMultiplier;
+    PgLocalCatalogApplyTest::SetUp();
+  }
+};
+
+// A tserver that waits for its copy to reach a time asks the master leader for a push. The push
+// timer is one hour here, so only the request can end the wait.
+TEST_F(PgLocalCatalogWaitTest, WaitForSafeTimeRequestsPush) {
+  ASSERT_OK(CatchUp());
+  auto& copy = Copy();
+  auto* clock = CopyTs().server()->Clock();
+  const auto wait = [this](HybridTime time, MonoDelta timeout = 30s * kTimeMultiplier) {
+    return WaitForCopySafeTime(time, timeout);
+  };
+
+  // No catalog change since the last push.
+  auto time = clock->Now();
+  ASSERT_LT(copy.safe_time(), time);
+  ASSERT_OK(wait(time));
+  ASSERT_GE(copy.safe_time(), time);
+
+  // A time ahead of the master's clock, as from a tserver whose clock is ahead.
+  time = clock->MaxGlobalNow();
+  ASSERT_OK(wait(time));
+  ASSERT_GE(copy.safe_time(), time);
+
+  // A wait for a time ahead of the master's clock does not hold back a wait for an earlier time:
+  // the earlier one ends with a push whose safe time is less than the time ahead.
+  {
+    const auto ahead = clock->MaxGlobalNow();
+    auto ahead_wait = StartCopySafeTimeWait(ahead);
+    auto promise = std::make_shared<std::promise<std::pair<Status, HybridTime>>>();
+    auto future = promise->get_future();
+    copy.WaitForSafeTime(
+        clock->Now(), CoarseMonoClock::Now() + 30s * kTimeMultiplier,
+        [promise, &copy](const Status& status) {
+          promise->set_value({status, copy.safe_time()});
+        });
+    ASSERT_EQ(future.wait_for(40s * kTimeMultiplier), std::future_status::ready);
+    const auto [status, safe_time_at_callback] = future.get();
+    ASSERT_OK(status);
+    ASSERT_LT(safe_time_at_callback, ahead);
+    ASSERT_OK(ahead_wait.Get());
+    ASSERT_GE(copy.safe_time(), ahead);
+  }
+
+  // A time less than the minimum interval between requested cycles ahead of the master's clock
+  // costs one cycle: that cycle waits for the clock.
+  {
+    // The pause after the last requested cycle is over, so that the cycle for this request starts
+    // at once, while the time is still ahead. The request is not repeated, so that a slow build
+    // does not add a cycle.
+    SleepFor(FLAGS_local_catalog_push_min_cycle_interval_ms * 3ms);
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_push_request_interval_ms) = 600 * 1000;
+    const auto cycles_before = PushCounter(METRIC_local_catalog_push_cycles);
+    time = clock->Now().AddMilliseconds(30);
+    ASSERT_OK(wait(time));
+    ASSERT_GE(copy.safe_time(), time);
+    ASSERT_EQ(PushCounter(METRIC_local_catalog_push_cycles), cycles_before + 1);
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_push_request_interval_ms) = 0;
+  }
+
+  // A time further ahead than clock skew allows is refused by the tserver, and by the master, so
+  // that no cycle waits for it.
+  const auto too_far = clock->Now().AddSeconds(3600);
+  ASSERT_TRUE(wait(too_far).IsInvalidArgument());
+  {
+    auto proxy = ASSERT_RESULT(cluster_->GetLeaderMasterProxy<master::MasterYsqlLeaseProxy>());
+    master::RequestCatalogPushRequestPB req;
+    req.set_floor(too_far.ToUint64());
+    master::RequestCatalogPushResponsePB resp;
+    rpc::RpcController controller;
+    controller.set_timeout(10s * kTimeMultiplier);
+    ASSERT_OK(proxy.RequestCatalogPush(req, &resp, &controller));
+    ASSERT_TRUE(resp.has_error());
+    ASSERT_TRUE(StatusFromPB(resp.error().status()).IsInvalidArgument());
+  }
+  time = clock->Now();
+  ASSERT_OK(wait(time));
+  ASSERT_GE(copy.safe_time(), time);
+
+  // An error from the master leader does not start a search for another leader.
+  {
+    MatchingLogSink sink("Looking for the master leader");
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_refuse_push_requests) = true;
+    ASSERT_TRUE(wait(clock->Now(), 3s).IsTimedOut());
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_refuse_push_requests) = false;
+    ASSERT_EQ(sink.size(), 0);
+  }
+  time = clock->Now();
+  ASSERT_OK(wait(time));
+  ASSERT_GE(copy.safe_time(), time);
+
+  // Without a push the request is repeated at its interval, which is 1 s outside slow builds:
+  // at 0, 1, 2 and 3 intervals. Each request starts a cycle.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_fail_pushes) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_push_request_interval_ms) =
+      1000 * kTimeMultiplier;
+  auto cycles = PushCounter(METRIC_local_catalog_push_cycles);
+  ASSERT_TRUE(wait(clock->Now(), 3500ms * kTimeMultiplier).IsTimedOut());
+  ASSERT_GE(PushCounter(METRIC_local_catalog_push_cycles), cycles + 4);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_push_request_interval_ms) = 0;
+
+  // The wait ends at its deadline also when its timer runs before the coarse clock has reached
+  // the deadline.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_waiters_timer_early_ms) = 50;
+  ASSERT_TRUE(wait(clock->Now(), 2s).IsTimedOut());
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_waiters_timer_early_ms) = 0;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_fail_pushes) = false;
+  time = clock->Now();
+  ASSERT_OK(wait(time));
+  ASSERT_GE(copy.safe_time(), time);
+
+  // A requested cycle that fails is tried again after the minimum interval, while a tserver
+  // waits for it; not only after the 1 s that the master waits after any failed cycle.
+  {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_push_fail_batch_build) = true;
+    const auto failed_builds = Pusher().TEST_NumFailedBatchBuilds();
+    auto wait_during_failures = StartCopySafeTimeWait(clock->Now(), 60s * kTimeMultiplier);
+    SleepFor(500ms * kTimeMultiplier);
+    ASSERT_GE(Pusher().TEST_NumFailedBatchBuilds(), failed_builds + 3);
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_push_fail_batch_build) = false;
+    ASSERT_OK(wait_during_failures.Get());
+  }
+
+  // Requests that arrive within the minimum interval after a requested cycle share one cycle.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_local_catalog_push_min_cycle_interval_ms) =
+      3000 * kTimeMultiplier;
+  cycles = PushCounter(METRIC_local_catalog_push_cycles);
+  Pusher().RequestCycle();
+  ASSERT_OK(WaitFor(
+      [this, cycles] { return PushCounter(METRIC_local_catalog_push_cycles) > cycles; },
+      30s * kTimeMultiplier, "Requested cycle"));
+  cycles = PushCounter(METRIC_local_catalog_push_cycles);
+  time = clock->Now();
+  TestThreadHolder thread_holder;
+  for (int i = 0; i != 100; ++i) {
+    thread_holder.AddThreadFunctor([&wait, time, i] {
+      ASSERT_OK(wait(time.AddMicroseconds(i)));
+    });
+  }
+  thread_holder.JoinAll();
+  ASSERT_EQ(PushCounter(METRIC_local_catalog_push_cycles), cycles + 1);
+
+  // The minimum interval is counted from the end of a requested cycle, so that the master has a
+  // pause between two cycles also when a cycle takes longer than the interval.
+  const auto cycle_time = 1000ms * kTimeMultiplier;
+  const auto interval = 2000ms * kTimeMultiplier;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_local_catalog_push_min_cycle_interval_ms) =
+      narrow_cast<int32_t>(ToMilliseconds(interval));
+  SleepFor(interval + 200ms);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_push_delay_before_send_ms) =
+      narrow_cast<int32_t>(ToMilliseconds(cycle_time));
+  const auto start = CoarseMonoClock::Now();
+  auto first_wait = StartCopySafeTimeWait(clock->Now(), 60s * kTimeMultiplier);
+  // The first cycle is running. This wait has a later time, so it needs a second cycle, which
+  // starts `interval` after the first one ended.
+  SleepFor(cycle_time / 3);
+  ASSERT_OK(wait(clock->Now()));
+  ASSERT_GE(CoarseMonoClock::Now() - start, 2 * cycle_time + interval - cycle_time / 4);
+  ASSERT_OK(first_wait.Get());
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_push_delay_before_send_ms) = 0;
+
+  // The second cycle for a time far ahead of the master's clock starts when the clock has reached
+  // that time, also when the first cycle is still running then. Its start is the minimum interval
+  // after the end of the first cycle, not a further `ahead_by` after it. The request is not
+  // repeated here, so that only the master decides when the second cycle starts.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_local_catalog_push_min_cycle_interval_ms) = 50;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_push_request_interval_ms) = 600 * 1000;
+  SleepFor(150ms);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_push_delay_before_send_ms) =
+      narrow_cast<int32_t>(ToMilliseconds(cycle_time));
+  const auto ahead_by = 400ms * kTimeMultiplier;
+  const auto begin = CoarseMonoClock::Now();
+  ASSERT_OK(wait(clock->Now().AddDelta(ahead_by)));
+  ASSERT_LT(CoarseMonoClock::Now() - begin, 2 * cycle_time + ahead_by - 50ms * kTimeMultiplier);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_push_delay_before_send_ms) = 0;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_push_request_interval_ms) = 0;
+}
+
+// After a master leader change, the request of a waiter goes to the new leader as soon as the
+// copy has found it, not at the next repeat of the request.
+TEST_F(PgLocalCatalogCopyFailoverTest, WaitForSafeTimeFindsNewMasterLeader) {
+  // This tserver runs postgres, so it holds a YSQL lease and the master pushes to it.
+  auto* clock = CopyTs(kPgTsIndex).server()->Clock();
+  auto time = clock->Now();
+  ASSERT_OK(WaitForCopySafeTime(time, 30s * kTimeMultiplier, kPgTsIndex));
+
+  // No repeat of the request within this test.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_push_request_interval_ms) = 600 * 1000;
+  auto* old_leader = &LeaderMaster();
+  ASSERT_OK(cluster_->StepDownMasterLeaderAndWaitForNewLeader());
+  auto* new_leader = &LeaderMaster();
+  ASSERT_NE(new_leader, old_leader);
+  // The new leader pushes once on its own when it becomes the leader. After that, only a request
+  // makes it push.
+  ASSERT_OK(WaitFor(
+      [this, new_leader] {
+        return PushCounter(METRIC_local_catalog_push_cycles, new_leader) > 0;
+      },
+      30s * kTimeMultiplier, "First cycle of the new master leader"));
+
+  MatchingLogSink sink("Looking for the master leader");
+  time = clock->Now();
+  ASSERT_OK(WaitForCopySafeTime(time, 30s * kTimeMultiplier, kPgTsIndex));
+  ASSERT_GE(Copy(kPgTsIndex).safe_time(), time);
+  ASSERT_GE(sink.size(), 1);
+
+  // The other tserver runs no postgres and holds no YSQL lease, so the master does not push to it
+  // and a wait on its copy stays open.
+  auto open_wait = StartCopySafeTimeWait(CopyTs().server()->Clock()->Now(), 600s);
+  // WaitForSafeTime has returned and the callback has not been called: the caller is not held.
+  ASSERT_EQ(open_wait.future.wait_for(0s), std::future_status::timeout);
+  // Shutdown ends the open wait.
+  CopyTs().Shutdown();
+  ASSERT_EQ(open_wait.future.wait_for(30s * kTimeMultiplier), std::future_status::ready);
+  ASSERT_TRUE(open_wait.future.get().IsShutdownInProgress());
+
+  // WaitForSafeTime returns at once also while the copy's thread searches for the master leader.
+  // With every master down, the request of the first wait fails, and the search that follows
+  // lasts until its timeout.
+  for (size_t i = 0; i != cluster_->num_masters(); ++i) {
+    cluster_->mini_master(i)->Shutdown();
+  }
+  auto& pg_ts_copy = Copy(kPgTsIndex);
+  pg_ts_copy.WaitForSafeTime(clock->Now(), CoarseMonoClock::Now() + 600s, [](const Status&) {});
+  SleepFor(1s * kTimeMultiplier);
+  const auto start = CoarseMonoClock::Now();
+  pg_ts_copy.WaitForSafeTime(clock->Now(), CoarseMonoClock::Now() + 600s, [](const Status&) {});
+  ASSERT_LT(CoarseMonoClock::Now() - start, 5s * kTimeMultiplier);
 }
 
 class PgLocalCatalogReadTest : public PgLocalCatalogApplyTest {
