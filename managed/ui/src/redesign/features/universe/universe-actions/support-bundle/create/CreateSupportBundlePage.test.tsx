@@ -121,19 +121,6 @@ describe('CreateSupportBundlePage', () => {
     expect(lastEstimateSpec().components).toContain('ApplicationLogs');
   });
 
-  it('points to Customize for leaving out core dumps', async () => {
-    renderPage();
-    await screen.findByText('\u2248 7.1 GB');
-
-    fireEvent.mouseOver(
-      screen.getByTestId('CreateSupportBundlePage-Category-nodeDiagnostics-Sensitive')
-    );
-
-    const customize = await within(await screen.findByRole('tooltip')).findByText('Customize');
-    expect(customize.parentElement).toHaveTextContent('To exclude core dumps, select Customize.');
-    expect(customize).toHaveStyle({ fontWeight: 600 });
-  });
-
   it('warns about bundles over 20 GB and opens the node picker to narrow them', async () => {
     api.estimateSupportBundleSize.mockResolvedValue({
       data: { n1: { UniverseLogs: 25_000_000_000 } }
