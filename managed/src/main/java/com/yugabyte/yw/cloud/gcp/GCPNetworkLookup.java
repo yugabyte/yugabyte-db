@@ -9,6 +9,7 @@ import static play.mvc.Http.Status.BAD_REQUEST;
 import static play.mvc.Http.Status.FORBIDDEN;
 import static play.mvc.Http.Status.NOT_FOUND;
 
+import com.google.api.client.googleapis.json.GoogleJsonError;
 import com.google.api.client.googleapis.json.GoogleJsonResponseException;
 import com.google.api.services.compute.Compute;
 import com.google.api.services.compute.model.Firewall;
@@ -30,6 +31,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
@@ -43,6 +45,8 @@ import lombok.extern.slf4j.Slf4j;
 @Singleton
 public class GCPNetworkLookup implements CloudNetworkLookup {
   private static final long PAGE_SIZE = 500;
+  private static final Set<String> PERMISSION_REASONS =
+      Set.of("forbidden", "insufficientPermissions");
 
   private final Executor executor;
 
@@ -194,7 +198,7 @@ public class GCPNetworkLookup implements CloudNetworkLookup {
           ge.getDetails() != null && ge.getDetails().getMessage() != null
               ? ge.getDetails().getMessage()
               : ge.getMessage();
-      if (ge.getStatusCode() == FORBIDDEN) {
+      if (ge.getStatusCode() == FORBIDDEN && isPermissionError(ge)) {
         return new ListError(ListError.PERMISSION_DENIED, message);
       }
       if (ge.getStatusCode() == NOT_FOUND) {
@@ -204,10 +208,24 @@ public class GCPNetworkLookup implements CloudNetworkLookup {
     return null;
   }
 
+  /**
+   * Compute also answers 403 to a rate limit or quota error; only the permission reasons, or a 403
+   * without reasons, mean that the identity may not read the list.
+   */
+  private static boolean isPermissionError(GoogleJsonResponseException e) {
+    GoogleJsonError details = e.getDetails();
+    if (details == null || details.getErrors() == null || details.getErrors().isEmpty()) {
+      return true;
+    }
+    return details.getErrors().stream()
+        .map(GoogleJsonError.ErrorInfo::getReason)
+        .anyMatch(PERMISSION_REASONS::contains);
+  }
+
   private static String requireProject(Scope scope) {
     if (scope.getProject() == null || scope.getProject().isBlank()) {
       throw new PlatformServiceException(
-          BAD_REQUEST, "project is required for GCP when YBA does not run on GCP");
+          BAD_REQUEST, "The GCP project of the YBA host could not be found: set project");
     }
     return scope.getProject();
   }

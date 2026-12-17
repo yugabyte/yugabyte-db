@@ -5,6 +5,7 @@ package com.yugabyte.yw.cloud;
 import static play.mvc.Http.Status.BAD_GATEWAY;
 
 import com.yugabyte.yw.common.PlatformServiceException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -12,8 +13,11 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import lombok.Builder;
@@ -28,6 +32,9 @@ public interface CloudNetworkLookup {
 
   /** Most items returned by one lookup. The result is marked truncated when the cloud has more. */
   int MAX_RESULTS = 1000;
+
+  /** How long a network details lookup waits for its lists. */
+  Duration LIST_TIMEOUT = Duration.ofMinutes(1);
 
   /** Where to look. Each cloud uses only the fields that apply to it. */
   @Value
@@ -90,10 +97,17 @@ public interface CloudNetworkLookup {
      * they hold more than {@link #MAX_RESULTS} items, so a larger input means truncated.
      */
     public static <T> Page<T> of(Collection<T> items, Function<T, String> sortKey) {
+      return of(items, sortKey, false);
+    }
+
+    /** Like {@link #of(Collection, Function)}, and truncated when the caller stopped reading. */
+    public static <T> Page<T> of(
+        Collection<T> items, Function<T, String> sortKey, boolean stoppedReading) {
       List<T> sorted = new ArrayList<>(items);
       sorted.sort(Comparator.comparing(sortKey, Comparator.nullsLast(Comparator.naturalOrder())));
-      boolean truncated = sorted.size() > MAX_RESULTS;
-      return new Page<>(truncated ? sorted.subList(0, MAX_RESULTS) : sorted, truncated, null);
+      boolean full = sorted.size() > MAX_RESULTS;
+      return new Page<>(
+          full ? sorted.subList(0, MAX_RESULTS) : sorted, full || stoppedReading, null);
     }
 
     /** The list of a resource type that the cloud doesn't have. */
@@ -163,12 +177,30 @@ public interface CloudNetworkLookup {
     }
   }
 
-  /** Waits for every read, so that none outlives the client that the caller closes next. */
+  /**
+   * Waits for every read, so that none outlives the client that the caller closes next, for up to
+   * {@link #LIST_TIMEOUT}. A read that is still running then fails with a TimeoutException, which
+   * await reports like any other failure of a cloud call (502).
+   */
   static void awaitAll(CompletableFuture<?>... reads) {
+    awaitAll(LIST_TIMEOUT, reads);
+  }
+
+  static void awaitAll(Duration timeout, CompletableFuture<?>... reads) {
     try {
-      CompletableFuture.allOf(reads).join();
-    } catch (CompletionException e) {
+      CompletableFuture.allOf(reads).get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+    } catch (ExecutionException e) {
       // Each read's own failure is reported by await.
+    } catch (TimeoutException e) {
+      for (CompletableFuture<?> read : reads) {
+        read.completeExceptionally(
+            new TimeoutException("the read did not finish in " + timeout.toSeconds() + " seconds"));
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      for (CompletableFuture<?> read : reads) {
+        read.completeExceptionally(e);
+      }
     }
   }
 

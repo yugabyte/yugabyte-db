@@ -5,6 +5,7 @@ package com.yugabyte.yw.cloud.gcp;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -13,6 +14,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.google.api.client.googleapis.json.GoogleJsonError;
 import com.google.api.client.googleapis.json.GoogleJsonResponseException;
 import com.google.api.client.http.HttpHeaders;
 import com.google.api.client.http.HttpResponseException;
@@ -158,6 +160,7 @@ public class GCPNetworkLookupTest {
         assertThrows(
             PlatformServiceException.class, () -> lookup.listNetworks(Scope.builder().build()));
     assertEquals(400, e.getHttpStatus());
+    assertEquals("The GCP project of the YBA host could not be found: set project", e.getMessage());
   }
 
   @Test
@@ -295,6 +298,50 @@ public class GCPNetworkLookupTest {
     assertEquals(1, details.getSubnets().getItems().size());
     assertEquals(0, details.getFirewallTags().getItems().size());
     assertEquals(ListError.PERMISSION_DENIED, details.getFirewallTags().getError().getCode());
+  }
+
+  private static GoogleJsonResponseException forbidden(String reason) {
+    GoogleJsonError.ErrorInfo info = new GoogleJsonError.ErrorInfo();
+    info.setReason(reason);
+    GoogleJsonError details = new GoogleJsonError();
+    details.setCode(403);
+    details.setMessage(reason);
+    details.setErrors(List.of(info));
+    return new GoogleJsonResponseException(
+        new HttpResponseException.Builder(403, "Forbidden", new HttpHeaders()), details);
+  }
+
+  private void stubNoSubnets() throws IOException {
+    Compute.Subnetworks.List subnetList = mock(Compute.Subnetworks.List.class);
+    when(subnetworks.list(PROJECT, "us-west1")).thenReturn(subnetList);
+    when(subnetList.setFilter(anyString())).thenReturn(subnetList);
+    when(subnetList.setMaxResults(anyLong())).thenReturn(subnetList);
+    when(subnetList.setPageToken(any())).thenReturn(subnetList);
+    when(subnetList.execute()).thenReturn(new SubnetworkList());
+  }
+
+  @Test
+  public void insufficientPermissionsIsListError() throws IOException {
+    stubNoSubnets();
+    when(firewallsList.execute()).thenThrow(forbidden("insufficientPermissions"));
+
+    NetworkDetails details = lookup.getNetworkDetails(scope("us-west1"), "yb-net");
+
+    assertEquals(ListError.PERMISSION_DENIED, details.getFirewallTags().getError().getCode());
+    assertEquals("insufficientPermissions", details.getFirewallTags().getError().getMessage());
+  }
+
+  @Test
+  public void rateLimitIsBadGateway() throws IOException {
+    stubNoSubnets();
+    when(firewallsList.execute()).thenThrow(forbidden("rateLimitExceeded"));
+
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class,
+            () -> lookup.getNetworkDetails(scope("us-west1"), "yb-net"));
+    assertEquals(502, e.getHttpStatus());
+    assertTrue(e.getMessage(), e.getMessage().startsWith("GCP lookup of firewall rules failed"));
   }
 
   @Test

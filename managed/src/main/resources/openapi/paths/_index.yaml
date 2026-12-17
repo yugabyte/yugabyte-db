@@ -736,7 +736,7 @@
         required: false
       - name: resource_group
         in: query
-        description: 'Azure only: resource group of the VNet and the NSGs. Without it, the whole subscription is searched.'
+        description: 'Azure only: resource group of the VNet and the NSGs. Without it, the whole subscription is searched, up to 5000 VNets or NSGs.'
         schema:
           type: string
         required: false
@@ -823,7 +823,7 @@
         required: false
       - name: resource_group
         in: query
-        description: 'Azure only: resource group of the VNet and the NSGs. Without it, the whole subscription is searched.'
+        description: 'Azure only: resource group of the VNet and the NSGs. Without it, the whole subscription is searched, up to 5000 VNets or NSGs.'
         schema:
           type: string
         required: false

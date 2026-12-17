@@ -3,7 +3,9 @@
 package com.yugabyte.yw.cloud.azu;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -129,6 +131,75 @@ public class AZUNetworkLookupTest {
         assertThrows(
             PlatformServiceException.class, () -> lookup.listNetworks(Scope.builder().build()));
     assertEquals(400, e.getHttpStatus());
+    assertEquals(
+        "The Azure subscription of the YBA host could not be found: set subscription_id",
+        e.getMessage());
+  }
+
+  @Test
+  public void regionScanStopsAtBoundAndIsTruncated() {
+    AZUNetworkLookup bounded = new AZUNetworkLookup(factory, 2);
+    PagedIterable<Network> all =
+        paged(
+            List.of(
+                vnet("w1", "westus2", "rg", Map.of()),
+                vnet("w2", "westus2", "rg", Map.of()),
+                vnet("yb-vnet", "eastus", "rg", Map.of())));
+    when(networks.list()).thenReturn(all);
+
+    Page<CloudNetworkLookup.Network> page = bounded.listNetworks(scope("eastus", null));
+
+    assertEquals(0, page.getItems().size());
+    assertTrue(page.isTruncated());
+  }
+
+  @Test
+  public void scanWithinBoundIsNotTruncated() {
+    AZUNetworkLookup bounded = new AZUNetworkLookup(factory, 2);
+    PagedIterable<Network> all =
+        paged(List.of(vnet("w1", "westus2", "rg", Map.of()), vnet("e1", "eastus", "rg", Map.of())));
+    when(networks.list()).thenReturn(all);
+
+    Page<CloudNetworkLookup.Network> page = bounded.listNetworks(scope("eastus", null));
+
+    assertEquals(1, page.getItems().size());
+    assertFalse(page.isTruncated());
+  }
+
+  @Test
+  public void nsgScanStopsAtBoundAndIsTruncated() {
+    AZUNetworkLookup bounded = new AZUNetworkLookup(factory, 1);
+    Network vnet = vnet("yb-vnet", "eastus", "net-rg", Map.of());
+    when(networks.getByResourceGroup("net-rg", "yb-vnet")).thenReturn(vnet);
+    PagedIterable<NetworkSecurityGroup> inRg =
+        paged(List.of(nsg("west-nsg", "westus2", "net-rg"), nsg("yb-nsg", "eastus", "net-rg")));
+    when(nsgs.listByResourceGroup("net-rg")).thenReturn(inRg);
+
+    NetworkDetails details = bounded.getNetworkDetails(scope(null, "net-rg"), "yb-vnet");
+
+    assertEquals(0, details.getSecurityGroups().getItems().size());
+    assertTrue(details.getSecurityGroups().isTruncated());
+  }
+
+  @Test
+  public void vnetSearchPastBoundNeedsResourceGroup() {
+    AZUNetworkLookup bounded = new AZUNetworkLookup(factory, 2);
+    PagedIterable<Network> all =
+        paged(
+            List.of(
+                vnet("a", "eastus", "rg", Map.of()),
+                vnet("b", "eastus", "rg", Map.of()),
+                vnet("yb-vnet", "eastus", "rg", Map.of())));
+    when(networks.list()).thenReturn(all);
+
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class,
+            () -> bounded.getNetworkDetails(scope(null, null), "yb-vnet"));
+    assertEquals(400, e.getHttpStatus());
+    assertEquals(
+        "The subscription has more than 2 VNets: set resource_group to look up VNet yb-vnet",
+        e.getMessage());
   }
 
   @Test

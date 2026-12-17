@@ -6,7 +6,7 @@ description: |
 type: object
 properties:
   items:
-    description: 'The security groups found, sorted by ID'
+    description: 'The security groups found, sorted by ID; Azure NSGs by resource group, then ID'
     type: array
     items:
       $ref: "./CloudSecurityGroup.yaml"

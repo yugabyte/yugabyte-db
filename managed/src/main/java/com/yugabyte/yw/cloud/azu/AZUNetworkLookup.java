@@ -9,6 +9,7 @@ import static play.mvc.Http.Status.NOT_FOUND;
 import com.azure.core.exception.HttpResponseException;
 import com.azure.resourcemanager.AzureResourceManager;
 import com.azure.resourcemanager.network.models.NetworkSecurityGroup;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.yugabyte.yw.cloud.CloudNetworkLookup;
@@ -21,11 +22,24 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 @Singleton
 public class AZUNetworkLookup implements CloudNetworkLookup {
+  /**
+   * Most VNets or NSGs read in one lookup. Azure can't filter a list by region, so a lookup in a
+   * region stops here and is marked truncated.
+   */
+  static final int MAX_SCANNED = 5 * MAX_RESULTS;
+
   private final AZUClientFactory clientFactory;
+  private final int maxScanned;
 
   @Inject
   public AZUNetworkLookup(AZUClientFactory clientFactory) {
+    this(clientFactory, MAX_SCANNED);
+  }
+
+  @VisibleForTesting
+  AZUNetworkLookup(AZUClientFactory clientFactory, int maxScanned) {
     this.clientFactory = clientFactory;
+    this.maxScanned = maxScanned;
   }
 
   @Override
@@ -33,7 +47,13 @@ public class AZUNetworkLookup implements CloudNetworkLookup {
     AzureResourceManager azure = resourceManager(scope);
     try {
       List<Network> networks = new ArrayList<>();
+      int scanned = 0;
+      boolean stopped = false;
       for (com.azure.resourcemanager.network.models.Network vnet : vnets(azure, scope)) {
+        if (++scanned > maxScanned) {
+          stopped = true;
+          break;
+        }
         if (inRegion(vnet.regionName(), scope.getRegion())) {
           networks.add(toNetwork(vnet));
           if (CloudNetworkLookup.isFull(networks)) {
@@ -41,7 +61,7 @@ public class AZUNetworkLookup implements CloudNetworkLookup {
           }
         }
       }
-      return Page.of(networks, n -> n.getResourceGroup() + "/" + n.getId());
+      return Page.of(networks, n -> n.getResourceGroup() + "/" + n.getId(), stopped);
     } catch (PlatformServiceException e) {
       throw e;
     } catch (RuntimeException e) {
@@ -77,7 +97,7 @@ public class AZUNetworkLookup implements CloudNetworkLookup {
     String region = scope.getRegion() != null ? scope.getRegion() : vnet.regionName();
     Page<SecurityGroup> groups;
     try {
-      groups = listSecurityGroups(azure, scope.getResourceGroup(), region);
+      groups = listSecurityGroups(azure, scope.getResourceGroup(), region, maxScanned);
     } catch (RuntimeException e) {
       ListError error = listError(e);
       if (error == null) {
@@ -90,13 +110,19 @@ public class AZUNetworkLookup implements CloudNetworkLookup {
   }
 
   private static Page<SecurityGroup> listSecurityGroups(
-      AzureResourceManager azure, String resourceGroup, String region) {
+      AzureResourceManager azure, String resourceGroup, String region, int maxScanned) {
     Iterable<NetworkSecurityGroup> all =
         resourceGroup != null
             ? azure.networkSecurityGroups().listByResourceGroup(resourceGroup)
             : azure.networkSecurityGroups().list();
     List<SecurityGroup> groups = new ArrayList<>();
+    int scanned = 0;
+    boolean stopped = false;
     for (NetworkSecurityGroup nsg : all) {
+      if (++scanned > maxScanned) {
+        stopped = true;
+        break;
+      }
       if (inRegion(nsg.regionName(), region)) {
         groups.add(
             new SecurityGroup(
@@ -106,7 +132,7 @@ public class AZUNetworkLookup implements CloudNetworkLookup {
         }
       }
     }
-    return Page.of(groups, g -> g.getResourceGroup() + "/" + g.getId());
+    return Page.of(groups, g -> g.getResourceGroup() + "/" + g.getId(), stopped);
   }
 
   /** A permission or not-found error of one list; null for the other failures. */
@@ -127,7 +153,8 @@ public class AZUNetworkLookup implements CloudNetworkLookup {
   private AzureResourceManager resourceManager(Scope scope) {
     if (scope.getSubscriptionId() == null || scope.getSubscriptionId().isBlank()) {
       throw new PlatformServiceException(
-          BAD_REQUEST, "subscription_id is required for Azure when YBA does not run on Azure");
+          BAD_REQUEST,
+          "The Azure subscription of the YBA host could not be found: set subscription_id");
     }
     try {
       return clientFactory.getHostResourceManager(scope.getSubscriptionId());
@@ -149,9 +176,10 @@ public class AZUNetworkLookup implements CloudNetworkLookup {
 
   /**
    * Finds the VNet by name: in the resource group when given, otherwise in the subscription, where
-   * the name must be unique (in the region, when given).
+   * the name must be unique (in the region, when given). A subscription with more than maxScanned
+   * VNets needs the resource group.
    */
-  private static com.azure.resourcemanager.network.models.Network requireVnet(
+  private com.azure.resourcemanager.network.models.Network requireVnet(
       AzureResourceManager azure, Scope scope, String name) {
     if (scope.getResourceGroup() != null) {
       try {
@@ -164,7 +192,16 @@ public class AZUNetworkLookup implements CloudNetworkLookup {
       }
     }
     List<com.azure.resourcemanager.network.models.Network> matches = new ArrayList<>();
+    int scanned = 0;
     for (com.azure.resourcemanager.network.models.Network vnet : azure.networks().list()) {
+      if (++scanned > maxScanned) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            "The subscription has more than "
+                + maxScanned
+                + " VNets: set resource_group to look up VNet "
+                + name);
+      }
       if (vnet.name().equalsIgnoreCase(name) && inRegion(vnet.regionName(), scope.getRegion())) {
         matches.add(vnet);
       }

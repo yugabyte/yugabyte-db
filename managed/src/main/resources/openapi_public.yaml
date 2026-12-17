@@ -1039,7 +1039,7 @@ paths:
       - name: resource_group
         in: query
         description: 'Azure only: resource group of the VNet and the NSGs. Without
-          it, the whole subscription is searched.'
+          it, the whole subscription is searched, up to 5000 VNets or NSGs.'
         schema:
           type: string
         required: false
@@ -1146,7 +1146,7 @@ paths:
       - name: resource_group
         in: query
         description: 'Azure only: resource group of the VNet and the NSGs. Without
-          it, the whole subscription is searched.'
+          it, the whole subscription is searched, up to 5000 VNets or NSGs.'
         schema:
           type: string
         required: false
@@ -7270,8 +7270,8 @@ components:
       type: object
       properties:
         id:
-          description: 'The ID to use in the subnet and security group lookups and
-            in a provider: AWS VPC ID, GCP network name, Azure VNet name'
+          description: 'The {networkId} of the network details call, and the ID to
+            use in a provider: AWS VPC ID, GCP network name, Azure VNet name'
           type: string
           readOnly: true
         name:
@@ -7281,7 +7281,8 @@ components:
           readOnly: true
         cidrs:
           description: 'IPv4 CIDR blocks: the VPC CIDRs on AWS, the address spaces
-            on Azure. Empty for a GCP network, whose ranges are on its subnets.'
+            on Azure. GCP: the IPv4 range of a legacy network; empty for any other
+            GCP network, whose ranges are on its subnets.'
           type: array
           items:
             type: string
@@ -7308,7 +7309,8 @@ components:
       type: object
       properties:
         items:
-          description: The networks found, sorted by ID
+          description: The networks found, sorted by ID; Azure VNets by resource group,
+            then ID
           type: array
           items:
             $ref: '#/components/schemas/CloudNetwork'
@@ -7404,7 +7406,8 @@ components:
       type: object
       properties:
         items:
-          description: The subnets found, sorted by ID
+          description: The subnets found, sorted by ID; GCP subnets by region, then
+            ID
           type: array
           items:
             $ref: '#/components/schemas/CloudSubnet'
@@ -7466,7 +7469,8 @@ components:
       type: object
       properties:
         items:
-          description: The security groups found, sorted by ID
+          description: The security groups found, sorted by ID; Azure NSGs by resource
+            group, then ID
           type: array
           items:
             $ref: '#/components/schemas/CloudSecurityGroup'

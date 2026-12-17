@@ -6,7 +6,7 @@ description: |
 type: object
 properties:
   items:
-    description: 'The subnets found, sorted by ID'
+    description: 'The subnets found, sorted by ID; GCP subnets by region, then ID'
     type: array
     items:
       $ref: "./CloudSubnet.yaml"

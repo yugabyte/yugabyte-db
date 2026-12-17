@@ -6,33 +6,40 @@ import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.yugabyte.yw.common.PlatformExecutorFactory;
-import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.ThreadPoolExecutor;
+import org.apache.pekko.Done;
+import org.apache.pekko.actor.CoordinatedShutdown;
 
-/** Shared bounded pool on which a network details lookup reads its lists in parallel. */
+/**
+ * Shared bounded pool (yb.cloud_network_lookup) on which a network details lookup reads its lists
+ * in parallel. When the pool and its queue are full, a read is rejected right away, and the caller
+ * reads on its own thread.
+ */
 @Singleton
 public class CloudLookupExecutor implements Executor {
-  private static final int THREADS = 8;
-  private static final int QUEUE_CAPACITY = 64;
+  public static final String POOL_NAME = "cloud_network_lookup";
 
   private final ExecutorService executor;
 
   @Inject
-  public CloudLookupExecutor(PlatformExecutorFactory executorFactory) {
-    // A pool grows past its core size only when its queue is full, so core and max are the same,
-    // and idle threads end after the keep-alive time.
-    ThreadPoolExecutor pool =
-        executorFactory.createExecutor(
-            "cloud_network_lookup",
-            THREADS,
-            THREADS,
-            Duration.ofMinutes(1) /* keepAliveTime */,
-            QUEUE_CAPACITY,
-            new ThreadFactoryBuilder().setNameFormat("cloud-network-lookup-%d").build());
-    pool.allowCoreThreadTimeOut(true);
-    this.executor = pool;
+  public CloudLookupExecutor(
+      PlatformExecutorFactory executorFactory, CoordinatedShutdown coordinatedShutdown) {
+    this.executor =
+        executorFactory.createNonBlockingExecutor(
+            POOL_NAME,
+            new ThreadFactoryBuilder()
+                .setNameFormat("cloud-network-lookup-%d")
+                .setDaemon(true)
+                .build());
+    coordinatedShutdown.addTask(
+        CoordinatedShutdown.PhaseServiceStop(),
+        "cloud-network-lookup-shutdown",
+        () -> {
+          executor.shutdown();
+          return CompletableFuture.completedFuture(Done.done());
+        });
   }
 
   @Override

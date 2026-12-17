@@ -6,7 +6,7 @@ description: |
 type: object
 properties:
   id:
-    description: 'The ID to use in the subnet and security group lookups and in a provider: AWS VPC ID, GCP network name, Azure VNet name'
+    description: 'The {networkId} of the network details call, and the ID to use in a provider: AWS VPC ID, GCP network name, Azure VNet name'
     type: string
     readOnly: true
   name:
@@ -14,7 +14,7 @@ properties:
     type: string
     readOnly: true
   cidrs:
-    description: 'IPv4 CIDR blocks: the VPC CIDRs on AWS, the address spaces on Azure. Empty for a GCP network, whose ranges are on its subnets.'
+    description: 'IPv4 CIDR blocks: the VPC CIDRs on AWS, the address spaces on Azure. GCP: the IPv4 range of a legacy network; empty for any other GCP network, whose ranges are on its subnets.'
     type: array
     items:
       type: string

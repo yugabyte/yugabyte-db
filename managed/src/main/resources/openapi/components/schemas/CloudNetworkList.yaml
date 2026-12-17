@@ -6,7 +6,7 @@ description: |
 type: object
 properties:
   items:
-    description: 'The networks found, sorted by ID'
+    description: 'The networks found, sorted by ID; Azure VNets by resource group, then ID'
     type: array
     items:
       $ref: "./CloudNetwork.yaml"
