@@ -924,7 +924,11 @@ against an external YB subscriber and an external PG or YB publisher. `src/lint/
 requires every hunk that differs from upstream to carry a "yb" line. The harness in
 `src/postgres/src/test/yb_subscription` maps each node name a test creates to a database on one of
 the two clusters (`YbSubscriptionCommon.pm`), so tests that create several nodes run without a
-local initdb. On a YB publisher, `wait_for_catchup` polls the slot's `yb_restart_commit_ht`.
+local initdb. On a YB publisher, `wait_for_catchup` polls the slot's `yb_restart_commit_ht` until
+it passes the publisher's hybrid time at the call. The restart time is the only position the
+publisher persists, and while idle it moves at most once per
+`cdcsdk_update_restart_time_interval_secs`, so the TAP wrappers set that to 1 s; without it every
+catch-up waits up to a minute. Workers don't need it: they follow the keepalive's safe time.
 
 **Why it exists.** Upstream's own suite is the most direct evidence that the subscriber keeps
 upstream's user-visible behavior, and it was the fastest way to drive end-to-end scenarios during
