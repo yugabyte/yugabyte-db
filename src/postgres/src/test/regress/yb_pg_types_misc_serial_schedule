@@ -7,6 +7,8 @@
 test: yb.port.boolean
 # LOG sequence number
 test: yb.port.pg_lsn
+test: regproc
 test: yb.port.inet
 test: yb.port.macaddr
 test: yb.port.macaddr8
+test: hash_func

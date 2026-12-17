@@ -21,6 +21,8 @@ test: yb.port.errors
 test: random
 test: yb.port.misc
 test: yb.port.misc_functions
+test: maintain_every
+test: portals_inflight
 test: yb.port.prepare
 # with depends on create_misc
 test: yb.port.with

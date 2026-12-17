@@ -24,3 +24,4 @@ test: yb.port.tsdicts
 
 test: yb.port.compression
 test: yb.port.compression_lz4
+test: compression_pglz

@@ -2,8 +2,11 @@
 #
 #####################################################################
 # This testsuite contains testcases ported from postgres partitioning
-# regression tests, namely update and partition_aggregate.
+# regression tests.
 #####################################################################
+# Dependency for hash_part.
+test: yb.port.test_setup
 test: yb.port.update
+test: hash_part
 test: yb.port.partition_aggregate
 test: partition_info

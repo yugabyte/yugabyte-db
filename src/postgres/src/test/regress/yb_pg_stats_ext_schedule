@@ -3,4 +3,6 @@
 ####################################################################################################
 # This testsuite contains testcases pertinent to YB ANALYZE command.
 ####################################################################################################
+test: pg_ndistinct
+test: pg_dependencies
 test: yb.port.stats_ext
