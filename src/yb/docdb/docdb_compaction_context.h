@@ -111,6 +111,10 @@ struct HistoryRetentionDirective {
   ShouldRetainDeleteMarkersInMajorCompaction retain_delete_markers_in_major_compaction{false};
 
   bool is_transactional_xcluster_target = false;
+
+  // Of a tablet of a CDC table (pg_yb_cdc_changes): rows whose commit_time is below it are read by
+  // no replication slot, and compactions drop them. Invalid for any other tablet.
+  HybridTime cdc_table_gc_bound;
 };
 
 struct CompactionSchemaInfo {
@@ -256,10 +260,13 @@ class ManualHistoryRetentionPolicy : public HistoryRetentionPolicy {
 
   void SetIsTransactionalXClusterTargetForTests(bool value);
 
+  void SetCdcTableGcBoundForTests(HybridTime bound) EXCLUDES(history_cutoff_mutex_);
+
  private:
   std::mutex history_cutoff_mutex_;
   HistoryCutoff history_cutoff_ GUARDED_BY(history_cutoff_mutex_)
       = { HybridTime::kInvalid, HybridTime::kMin };
+  HybridTime cdc_table_gc_bound_ GUARDED_BY(history_cutoff_mutex_);
   std::atomic<MonoDelta> table_ttl_{MonoDelta::kMax};
   std::atomic<bool> is_transactional_xcluster_target_{false};
 };

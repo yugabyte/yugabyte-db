@@ -122,6 +122,9 @@ message TableInfoPB {
   // earlier time is ignored, so that decisions that reach the tablet out of order, or are applied
   // again, leave what the latest one asked for.
   optional fixed64 cdc_history_retention_decision_time = 22;
+  // For a tablet of a CDC table (pg_yb_cdc_changes): no replication slot reads a change of the
+  // table that committed before this hybrid time, so compactions drop such changes. Only goes up.
+  optional fixed64 cdc_table_gc_bound = 23;
 }
 
 // KV-store meta data. Single KV-store is backed by one or two RocksDB instances, depending on

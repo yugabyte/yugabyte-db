@@ -784,6 +784,22 @@ void TabletServiceAdminImpl::MarkNonConcurrentIndexDone(
   SubmitChangeMetadataOnLeader("MarkNonConcurrentIndexDone", req, resp, &context);
 }
 
+void TabletServiceAdminImpl::SetCdcTableGcBound(
+    const tablet::ChangeMetadataRequestPB* req, ChangeMetadataResponsePB* resp,
+    rpc::RpcContext context) {
+  // Reject anything else here, where failing is safe: once replicated, a change metadata operation
+  // that fails to apply is fatal. With nothing else set, the operation changes no schema, so it
+  // need not pause writes the way AlterSchema does.
+  if (!req->has_cdc_table_gc_bound() || req->has_schema() || req->has_schema_version() ||
+      req->has_alter_table_id() || req->indexes_size() > 0) {
+    SetupErrorAndRespond(
+        resp->mutable_error(),
+        STATUS(InvalidArgument, "Only cdc_table_gc_bound may be set"), &context);
+    return;
+  }
+  SubmitChangeMetadataOnLeader("SetCdcTableGcBound", req, resp, &context);
+}
+
 void TabletServiceAdminImpl::SubmitChangeMetadataOnLeader(
     const char* method_name, const tablet::ChangeMetadataRequestPB* req,
     ChangeMetadataResponsePB* resp, rpc::RpcContext* context) {

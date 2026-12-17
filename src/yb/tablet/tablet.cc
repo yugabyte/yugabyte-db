@@ -507,6 +507,31 @@ class ActiveCompactionToken {
 
 namespace {
 
+// The file filter of a tablet whose metadata holds a CDC table garbage collection bound, none on
+// any other. Checks the bound first, since the DocDB factory gets the retention directive of the
+// tablet on each compaction pick.
+class CdcTableGcFileFilterFactory : public rocksdb::CompactionFileFilterFactory {
+ public:
+  CdcTableGcFileFilterFactory(
+      RaftGroupMetadataPtr metadata,
+      std::shared_ptr<rocksdb::CompactionFileFilterFactory> docdb_factory)
+      : metadata_(std::move(metadata)), docdb_factory_(std::move(docdb_factory)) {}
+
+  std::unique_ptr<rocksdb::CompactionFileFilter> CreateCompactionFileFilter(
+      const std::vector<rocksdb::FileMetaData*>& inputs) override {
+    if (!metadata_->cdc_table_gc_bound().is_valid()) {
+      return nullptr;
+    }
+    return docdb_factory_->CreateCompactionFileFilter(inputs);
+  }
+
+  const char* Name() const override { return "CdcTableGcFileFilterFactory"; }
+
+ private:
+  const RaftGroupMetadataPtr metadata_;
+  const std::shared_ptr<rocksdb::CompactionFileFilterFactory> docdb_factory_;
+};
+
 class MetricsScope {
  public:
   MetricsScope(TabletMetrics& global_metrics, rocksdb::Statistics& regulardb_statistics,
@@ -1445,6 +1470,18 @@ Status Tablet::OpenRegularDB(const rocksdb::Options& common_options) {
   rocksdb::Options regular_rocksdb_options(common_options);
   docdb::SetLogPrefix(&regular_rocksdb_options, LogPrefix(docdb::StorageDbType::kRegular));
   regular_rocksdb_options.statistics = regulardb_statistics_;
+
+  // CDC table garbage collection drops whole files below its bound through the file filter. The
+  // bound comes by Raft after the tablet opens, and only to tablets of a CDC table, so the factory
+  // goes on every tablet that could get one and acts only once its metadata holds a bound. Not by
+  // the table name, which a user table can have too.
+  if (!regular_rocksdb_options.compaction_file_filter_factory &&
+      table_type_ == TableType::PGSQL_TABLE_TYPE && !metadata()->colocated()) {
+    regular_rocksdb_options.compaction_file_filter_factory =
+        std::make_shared<CdcTableGcFileFilterFactory>(
+            metadata_, std::make_shared<docdb::DocDBCompactionFileFilterFactory>(
+                           retention_policy_, clock()));
+  }
 
   {
     rocksdb::BlockBasedTableOptions table_options;

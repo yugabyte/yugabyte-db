@@ -4272,7 +4272,7 @@ Status CatalogManager::AddCatalogTablesToCdcTableInternalStream(
   return Status::OK();
 }
 
-Status CatalogManager::UpdateCdcTableInternalSlotEntry(
+Result<HybridTime> CatalogManager::UpdateCdcTableInternalSlotEntry(
     const xrepl::StreamId& stream_id, const std::vector<xrepl::StreamId>& slot_ids,
     std::optional<HybridTime> initial_restart_time) {
   const cdc::CDCStateTableKey key{kCDCSDKSlotEntryTabletId, stream_id};
@@ -4290,16 +4290,21 @@ Status CatalogManager::UpdateCdcTableInternalSlotEntry(
     }
   }
   if (restart_time == HybridTime::kMax) {
-    return existing ? cdc_state_table_->DeleteEntries({key}) : Status::OK();
+    if (existing) {
+      RETURN_NOT_OK(cdc_state_table_->DeleteEntries({key}));
+    }
+    return HybridTime::kInvalid;
   }
   // It never goes back: the history of the sys catalog tablet from before it can be gone. A slot
   // that is created starts after the restart time of every slot that has one.
   if (existing && existing->record_id_commit_time &&
       *existing->record_id_commit_time >= restart_time.ToUint64()) {
-    return Status::OK();
+    return HybridTime(*existing->record_id_commit_time);
   }
   VLOG_WITH_FUNC(1) << "Restart time of internal stream " << stream_id << ": " << restart_time;
-  return cdc_state_table_->UpsertEntries({MakeSlotEntry(stream_id, restart_time.ToUint64())});
+  RETURN_NOT_OK(
+      cdc_state_table_->UpsertEntries({MakeSlotEntry(stream_id, restart_time.ToUint64())}));
+  return restart_time;
 }
 
 Status CatalogManager::RemoveCatalogTablesFromCdcTableInternalStream(

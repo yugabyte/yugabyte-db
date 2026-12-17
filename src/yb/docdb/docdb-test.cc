@@ -1395,4 +1395,70 @@ TEST_F(DocDBVectorMetadataCompactionTest, PostSplitCompactionTransactionsNotLoad
   ASSERT_EQ(ASSERT_RESULT(NumReverseMappingRecords(vector_id)), 1);
 }
 
+// Keys shaped like those of the CDC table, pg_yb_cdc_changes: a hashed bucket_id, then commit_time
+// as the first range column. The CDC table writes each row once, as a packed row.
+class DocDBCdcTableGcTest : public DocDBTestQl {
+ protected:
+  static KeyBytes RowKey(int32_t bucket_id, int64_t commit_time) {
+    return DocKey(
+        0x1234, {KeyEntryValue::Int32(bucket_id)},
+        {KeyEntryValue::Int64(commit_time), KeyEntryValue("txn"s)}).Encode();
+  }
+
+  void WritePackedRow(const KeyBytes& key, HybridTime write_ht) {
+    ValueBuffer packed;
+    packed.PushBack(dockv::ValueEntryTypeAsChar::kPackedRowV1);
+    FastAppendUnsignedVarInt(0 /* schema_version */, &packed);
+    const auto packed_slice = packed.AsSlice();
+    auto dwb = MakeDocWriteBatch();
+    ASSERT_OK(dwb.SetPrimitive(
+        DocPath(key), ValueControlFields(), ValueRef(std::cref(packed_slice))));
+    ASSERT_OK(WriteToRocksDB(dwb, write_ht));
+  }
+
+  void WriteRows() {
+    WritePackedRow(RowKey(1, 100), 1000_usec_ht);
+    WritePackedRow(RowKey(1, 200), 1000_usec_ht);
+    WritePackedRow(RowKey(2, 150), 1100_usec_ht);
+    WritePackedRow(RowKey(2, 300), 1100_usec_ht);
+    // No hash code, so not a key of the CDC table, though its first range component is below the
+    // bound.
+    WritePackedRow(DocKey(KeyEntryValues{KeyEntryValue::Int64(1)}).Encode(), 1200_usec_ht);
+  }
+};
+
+TEST_F(DocDBCdcTableGcTest, RowsBelowBoundDropped) {
+  WriteRows();
+  // Entries besides the packed row, which go with it.
+  ASSERT_OK(SetPrimitive(
+      DocPath(RowKey(1, 100), KeyEntryValue::kLivenessColumn),
+      ValueRef(ValueEntryType::kNullLow), 2000_usec_ht));
+  ASSERT_OK(SetPrimitive(
+      DocPath(RowKey(1, 100), KeyEntryValue::MakeColumnId(ColumnId(1))),
+      ValueRef(ValueEntryType::kNullLow), 2100_usec_ht));
+  retention_policy_->SetCdcTableGcBoundForTests(HybridTime(200));
+
+  FullyCompactHistoryBefore(10000_usec_ht);
+
+  ASSERT_DOC_DB_DEBUG_DUMP_STR_EQ(R"#(
+SubDocKey(DocKey(0x1234, [1], [200, "txn"]), [HT{ physical: 1000 }]) -> { }
+SubDocKey(DocKey(0x1234, [2], [300, "txn"]), [HT{ physical: 1100 }]) -> { }
+SubDocKey(DocKey([], [1]), [HT{ physical: 1200 }]) -> { }
+      )#");
+}
+
+TEST_F(DocDBCdcTableGcTest, RowsKeptWithoutBound) {
+  WriteRows();
+
+  FullyCompactHistoryBefore(10000_usec_ht);
+
+  ASSERT_DOC_DB_DEBUG_DUMP_STR_EQ(R"#(
+SubDocKey(DocKey(0x1234, [1], [100, "txn"]), [HT{ physical: 1000 }]) -> { }
+SubDocKey(DocKey(0x1234, [1], [200, "txn"]), [HT{ physical: 1000 }]) -> { }
+SubDocKey(DocKey(0x1234, [2], [150, "txn"]), [HT{ physical: 1100 }]) -> { }
+SubDocKey(DocKey(0x1234, [2], [300, "txn"]), [HT{ physical: 1100 }]) -> { }
+SubDocKey(DocKey([], [1]), [HT{ physical: 1200 }]) -> { }
+      )#");
+}
+
 }  // namespace yb::docdb

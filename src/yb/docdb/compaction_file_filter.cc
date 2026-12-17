@@ -45,6 +45,8 @@ DEFINE_RUNTIME_bool(file_expiration_value_ttl_overrides_table_ttl, false,
     "written with a value-level TTL. Misuse can result in the deletion of live data!");
 TAG_FLAG(file_expiration_value_ttl_overrides_table_ttl, unsafe);
 
+DECLARE_uint64(max_clock_skew_usec);
+
 namespace yb {
 namespace docdb {
 
@@ -161,6 +163,12 @@ FilterDecision DocDBCompactionFileFilter::Filter(const FileMetaData* file) {
   // filter_ht_ indicates the timestamp at which the filter was created.
 
   auto expiry = ExtractExpirationTime(file);
+  if (cdc_table_gc_cutoff_.is_valid() && expiry.created_ht < cdc_table_gc_cutoff_) {
+    VLOG(2) << "Filtering file, below CDC table garbage collection cutoff: "
+        << " filter: " << ToString()
+        << " file: " << file->ToString();
+    return FilterDecision::kDiscard;
+  }
   // If the created HT is less than the max to expire, then we're clear to expire the file.
   if (expiry.created_ht < max_ht_to_expire_) {
     // Sanity checks to ensure that we don't accidentally expire a file that should be kept.
@@ -191,7 +199,8 @@ FilterDecision DocDBCompactionFileFilter::Filter(const FileMetaData* file) {
 }
 
 std::string DocDBCompactionFileFilter::ToString() const {
-  return YB_CLASS_TO_STRING(table_ttl, history_cutoff, max_ht_to_expire, filter_ht);
+  return YB_CLASS_TO_STRING(
+      table_ttl, history_cutoff, max_ht_to_expire, filter_ht, cdc_table_gc_cutoff);
 }
 
 const char* DocDBCompactionFileFilter::Name() const {
@@ -244,8 +253,23 @@ unique_ptr<CompactionFileFilter> DocDBCompactionFileFilterFactory::CreateCompact
           << format_expiration_details();
     }
   }
+
+  // A file of a CDC table tablet whose entries were all written below bound - max clock skew holds
+  // only rows with commit_time below the bound: a change is written to the CDC table after it
+  // commits, and hybrid time propagation puts that write above commit_time - max clock skew. No
+  // replication slot reads those rows. Dropping such a file can expose an older version of one of
+  // its keys only from an older write, which is below the cutoff too, so unlike TTL expiration this
+  // needs no oldest-first order.
+  HybridTime cdc_table_gc_cutoff;
+  const auto cdc_table_gc_bound = history_retention.cdc_table_gc_bound;
+  if (cdc_table_gc_bound.is_valid() &&
+      cdc_table_gc_bound.GetPhysicalValueMicros() > FLAGS_max_clock_skew_usec) {
+    cdc_table_gc_cutoff = std::min(
+        cdc_table_gc_bound.AddMicroseconds(-static_cast<int64_t>(FLAGS_max_clock_skew_usec)),
+        history_cutoff);
+  }
   return std::make_unique<DocDBCompactionFileFilter>(
-      table_ttl, history_cutoff, min_kept_ht, filter_ht, mode);
+      table_ttl, history_cutoff, min_kept_ht, filter_ht, mode, cdc_table_gc_cutoff);
 }
 
 const char* DocDBCompactionFileFilterFactory::Name() const {

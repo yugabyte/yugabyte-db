@@ -268,7 +268,8 @@ TableInfo::TableInfo(const TableInfo& other,
       vector_index_deactivated_ht(other.vector_index_deactivated_ht),
       vector_reverse_mapping_repair_pending(other.vector_reverse_mapping_repair_pending),
       cdc_history_retention_required(other.cdc_history_retention_required),
-      cdc_history_retention_decision_time(other.cdc_history_retention_decision_time) {
+      cdc_history_retention_decision_time(other.cdc_history_retention_decision_time),
+      cdc_table_gc_bound(other.cdc_table_gc_bound) {
   this->deleted_cols.insert(this->deleted_cols.end(), deleted_cols.begin(), deleted_cols.end());
   CompleteInit();
 }
@@ -298,7 +299,8 @@ TableInfo::TableInfo(const TableInfo& other,
       vector_index_deactivated_ht(other.vector_index_deactivated_ht),
       vector_reverse_mapping_repair_pending(other.vector_reverse_mapping_repair_pending),
       cdc_history_retention_required(other.cdc_history_retention_required),
-      cdc_history_retention_decision_time(other.cdc_history_retention_decision_time) {
+      cdc_history_retention_decision_time(other.cdc_history_retention_decision_time),
+      cdc_table_gc_bound(other.cdc_table_gc_bound) {
   CompleteInit();
 }
 
@@ -325,7 +327,8 @@ TableInfo::TableInfo(const TableInfo& other, SchemaVersion min_schema_version)
       vector_index_deactivated_ht(other.vector_index_deactivated_ht),
       vector_reverse_mapping_repair_pending(other.vector_reverse_mapping_repair_pending),
       cdc_history_retention_required(other.cdc_history_retention_required),
-      cdc_history_retention_decision_time(other.cdc_history_retention_decision_time) {
+      cdc_history_retention_decision_time(other.cdc_history_retention_decision_time),
+      cdc_table_gc_bound(other.cdc_table_gc_bound) {
   // Prune boundaries together with the packings dropped by this copy.
   const auto min_version = std::min(min_schema_version, other.schema_version);
   cdcsdk_schema_version_boundaries.erase(
@@ -403,6 +406,9 @@ Status TableInfo::DoLoadFromPB(Primary primary, const TableInfoPB& pb) {
   if (pb.has_cdc_history_retention_decision_time()) {
     cdc_history_retention_decision_time =
         HybridTime::FromPB(pb.cdc_history_retention_decision_time());
+  }
+  if (pb.has_cdc_table_gc_bound()) {
+    cdc_table_gc_bound = HybridTime::FromPB(pb.cdc_table_gc_bound());
   }
 
   RETURN_NOT_OK(dockv::PartitionSchema::FromPB(pb.partition_schema(), schema(), &partition_schema));
@@ -499,6 +505,9 @@ void TableInfo::ToPB(TableInfoPB* pb) const {
   if (cdc_history_retention_decision_time.is_valid()) {
     pb->set_cdc_history_retention_decision_time(cdc_history_retention_decision_time.ToPB());
   }
+  if (cdc_table_gc_bound.is_valid()) {
+    pb->set_cdc_table_gc_bound(cdc_table_gc_bound.ToPB());
+  }
 }
 
 const Schema& TableInfo::schema() const {
@@ -574,7 +583,8 @@ bool TableInfo::TEST_Equals(const TableInfo& lhs, const TableInfo& rhs) {
                           vector_index_deactivated_ht,
                           vector_reverse_mapping_repair_pending,
                           cdc_history_retention_required,
-                          cdc_history_retention_decision_time) &&
+                          cdc_history_retention_decision_time,
+                          cdc_table_gc_bound) &&
          DereferencedEqual(lhs.doc_read_context,
                            rhs.doc_read_context,
                            &docdb::DocReadContext::TEST_Equals) &&
@@ -3001,6 +3011,31 @@ Status RaftGroupMetadata::SetCdcHistoryRetention(
     RETURN_NOT_OK(SetTableInfoUnlocked(it, new_info));
   }
   return Flush();
+}
+
+Status RaftGroupMetadata::RaiseCdcTableGcBound(HybridTime bound) {
+  {
+    std::lock_guard lock(data_mutex_);
+    auto it = kv_store_.tables.find(primary_table_id_);
+    if (it == kv_store_.tables.end()) {
+      RETURN_TABLE_NOT_FOUND(primary_table_id_, kv_store_.tables);
+    }
+    const auto& old_info = *it->second;
+    if (old_info.cdc_table_gc_bound.is_valid() && bound <= old_info.cdc_table_gc_bound) {
+      return Status::OK();
+    }
+    VLOG_WITH_PREFIX(1) << "CDC table garbage collection bound: " << bound;
+    auto new_info = std::make_shared<TableInfo>(old_info, old_info.schema());
+    new_info->cdc_table_gc_bound = bound;
+    RETURN_NOT_OK(SetTableInfoUnlocked(it, new_info));
+  }
+  return Flush();
+}
+
+HybridTime RaftGroupMetadata::cdc_table_gc_bound() const {
+  std::lock_guard lock(data_mutex_);
+  auto it = kv_store_.tables.find(primary_table_id_);
+  return it == kv_store_.tables.end() ? HybridTime::kInvalid : it->second->cdc_table_gc_bound;
 }
 
 bool RaftGroupMetadata::IsCdcHistoryRetentionRequired() const {

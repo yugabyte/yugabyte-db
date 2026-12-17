@@ -87,6 +87,7 @@ YB_DEFINE_ENUM(MonitoredTaskType,
   (kRemoveTableFromTablet)
   (kSnapshotOp)
   (kFollowerLag)
+  (kSetCdcTableGcBound)
   (kSplitTablet)
   (kStartElection)
   (kTestRetryTs)

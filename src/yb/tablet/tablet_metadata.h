@@ -141,6 +141,9 @@ struct TableInfo {
   bool cdc_history_retention_required = false;
   HybridTime cdc_history_retention_decision_time;
 
+  // See TableInfoPB::cdc_table_gc_bound. Invalid while there is none.
+  HybridTime cdc_table_gc_bound;
+
   // Public ctor with private argument to allow std::make_shared, but prevent public usage.
   TableInfo(const std::string& log_prefix,
             TableType table_type,
@@ -896,6 +899,14 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
 
   // Whether SetCdcHistoryRetention asked for the history of any table of the tablet.
   bool IsCdcHistoryRetentionRequired() const EXCLUDES(data_mutex_);
+
+  // Raises the CDC table garbage collection bound of the primary table to bound, see
+  // TableInfoPB::cdc_table_gc_bound. A lower bound is ignored: operations can be applied again.
+  // Flushes when the bound changes.
+  Status RaiseCdcTableGcBound(HybridTime bound) EXCLUDES(data_mutex_);
+
+  // Invalid unless this is a tablet of a CDC table that has been given a bound.
+  HybridTime cdc_table_gc_bound() const EXCLUDES(data_mutex_);
 
   // Called to update related metadata when index table backfilling is complete.
   // Returns kStatusNotFound if table is not found in kv_store, in other case returns kStatusOk.

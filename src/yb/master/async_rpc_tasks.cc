@@ -869,6 +869,36 @@ bool AsyncTruncate::SendRequest(int attempt) {
   return true;
 }
 
+void AsyncSetCdcTableGcBound::HandleResponse(int attempt) {
+  server::UpdateClock(resp_, master_->clock());
+  if (resp_.has_error()) {
+    const auto status = StatusFromPB(resp_.error().status());
+    LOG_WITH_PREFIX(WARNING) << "TS " << permanent_uuid()
+                             << ": setting the CDC table garbage collection bound failed: "
+                             << status;
+    // Retried otherwise, as a tablet leader changes. Whatever is not raised now, the next bound
+    // the master sends raises.
+    if (resp_.error().code() == TabletServerErrorPB::TABLET_NOT_FOUND ||
+        status.IsInvalidArgument()) {
+      TransitionToFailedState(server::MonitoredTaskState::kRunning, status);
+    }
+    return;
+  }
+  TransitionToCompleteState();
+}
+
+bool AsyncSetCdcTableGcBound::SendRequest(int attempt) {
+  tablet::ChangeMetadataRequestPB req;
+  req.set_dest_uuid(permanent_uuid());
+  req.set_tablet_id(tablet_id());
+  req.set_propagated_hybrid_time(master_->clock()->Now().ToUint64());
+  req.set_cdc_table_gc_bound(bound_.ToUint64());
+  ts_admin_proxy_->SetCdcTableGcBoundAsync(req, &resp_, &rpc_, BindRpcCallback());
+  VLOG_WITH_PREFIX(1) << "Send CDC table garbage collection bound " << bound_ << " to "
+                      << permanent_uuid() << " (attempt " << attempt << ")";
+  return true;
+}
+
 // ============================================================================
 //  Class CommonInfoForRaftTask.
 // ============================================================================

@@ -218,6 +218,10 @@ message ChangeMetadataRequestPB {
   // Set by the tablet leader that creates the operation when MVCC tracks it.
   // Followers then track it there too, unless they get it through an older replica, which drops it.
   optional bool use_mvcc = 25;
+
+  // Raises TableInfoPB::cdc_table_gc_bound of the primary table. Sent alone, by the
+  // SetCdcTableGcBound RPC.
+  optional fixed64 cdc_table_gc_bound = 27;
 }
 
 message SplitTabletRequestPB {

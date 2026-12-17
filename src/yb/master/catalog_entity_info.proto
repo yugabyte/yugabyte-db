@@ -868,6 +868,10 @@ message SysCDCStreamEntryPB {
   // The time of the last decision that was sent to tablets, see CdcTableHistoryRetentionPB.
   // Persisted before a decision is sent, so that the times never go back across master leaders.
   optional fixed64 cdc_table_last_history_decision_time = 31;
+  // Of an internal stream: when its last replication slot was dropped. Persisted before the
+  // internal slot entry is deleted. No slot created later reads a change that committed before it,
+  // so it is the stream's CDC table garbage collection bound while the stream has no slots.
+  optional fixed64 cdc_table_gc_time = 32;
 }
 
 // A table of an internal stream whose tablets keep their history for before images.

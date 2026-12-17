@@ -1097,6 +1097,9 @@ class DocDBCompactionFeed : public rocksdb::CompactionFeed, public PackedRowFeed
   size_t last_passed_doc_key_serial_ = 0;
   // Serial number of doc key in processed key stream.
   size_t doc_key_serial_ = 0;
+  // Whether the doc key of prev_key_ is a row of the CDC table below its garbage collection bound,
+  // so that every entry of it is dropped.
+  bool drop_doc_key_below_cdc_table_gc_bound_ = false;
   boost::container::small_vector<rocksdb::UserBoundaryValueRef, 0x10> user_values_;
   boost::container::small_vector<rocksdb::UserBoundaryValue, 0x10> smallest_;
   boost::container::small_vector<rocksdb::UserBoundaryValue, 0x10> largest_;
@@ -1208,6 +1211,31 @@ Status DecodeMetaSubKeyEnds(Slice key, boost::container::small_vector_base<size_
   return Status::OK();
 }
 
+// Whether doc_key has the shape of a key of the CDC table, a hash code and the hashed components
+// followed by commit_time as an int64 range component, with commit_time below bound. The CDC table
+// is not colocated, so a key with a cotable or colocation id does not have that shape.
+Result<bool> IsCdcTableKeyBelowGcBound(Slice doc_key, uint64_t bound) {
+  dockv::DocKeyDecoder decoder(doc_key);
+  if (VERIFY_RESULT(decoder.DecodeCotableId()) || VERIFY_RESULT(decoder.DecodeColocationId()) ||
+      !VERIFY_RESULT(decoder.DecodeHashCode())) {
+    return false;
+  }
+  while (!decoder.GroupEnded()) {
+    RETURN_NOT_OK(decoder.DecodeKeyEntryValue());
+  }
+  RETURN_NOT_OK(decoder.ConsumeGroupEnd());
+  if (decoder.GroupEnded()) {
+    return false;
+  }
+  dockv::KeyEntryValue commit_time;
+  RETURN_NOT_OK(decoder.DecodeKeyEntryValue(&commit_time));
+  if (commit_time.type() != dockv::KeyEntryType::kInt64) {
+    return false;
+  }
+  const auto value = commit_time.GetInt64();
+  return value >= 0 && static_cast<uint64_t>(value) < bound;
+}
+
 } // namespace
 
 Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) {
@@ -1268,7 +1296,8 @@ Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) 
   //   so num_shared_components < 2 means a new row (same cotable does not mean the same row).
   // - for MetaKey, only two types are supported: kVectorReverseMapping and kTransactionApplyState,
   //   both consist of a single component (Id), so num_shared_components < 1 means a new row.
-  if (num_shared_components < (is_sub_doc_key ? 2 : 1)) {
+  const bool new_doc_key = num_shared_components < (is_sub_doc_key ? 2 : 1);
+  if (new_doc_key) {
     VLOG_WITH_FUNC(4) << "Flush on new key, num_shared_components: " << num_shared_components;
     RETURN_NOT_OK(packed_row_.Flush());
     ++doc_key_serial_;
@@ -1293,6 +1322,26 @@ Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) 
   if (num_shared_components < overwrite_.size()) {
     overwrite_.erase(overwrite_.begin() + num_shared_components, overwrite_.end());
     DVLOG_WITH_FUNC(4) << "Adjusted overwrite: " << AsString(overwrite_);
+  }
+
+  if (new_doc_key && retention_directive_.cdc_table_gc_bound.is_valid()) {
+    drop_doc_key_below_cdc_table_gc_bound_ = false;
+    // sub_key_ends_ has no doc key end for the empty DocKey of a table tombstone.
+    if (is_sub_doc_key && sub_key_ends_.size() > 1) {
+      auto below = IsCdcTableKeyBelowGcBound(
+          key.Prefix(sub_key_ends_[1]), retention_directive_.cdc_table_gc_bound.ToUint64());
+      if (below.ok()) {
+        drop_doc_key_below_cdc_table_gc_bound_ = *below;
+      } else {
+        LOG(DFATAL) << "Failed to decode " << key.ToDebugHexString()
+                    << " as a key of the CDC table: " << below.status();
+      }
+    }
+  }
+  if (drop_doc_key_below_cdc_table_gc_bound_) {
+    // Keeps prev_key_ in step with sub_key_ends_, which the next key's shared prefix is taken from.
+    AssignPrevKey(key.cdata(), same_bytes);
+    return Status::OK();
   }
   EncodedDocHybridTime encoded_doc_ht;
   RETURN_NOT_OK(DocHybridTime::EncodedFromEnd(key, &encoded_doc_ht));
@@ -1870,7 +1919,8 @@ HistoryRetentionDirective ManualHistoryRetentionPolicy::GetRetentionDirective() 
   return { history_cutoff_,
           table_ttl_.load(std::memory_order_acquire),
           ShouldRetainDeleteMarkersInMajorCompaction::kFalse,
-          is_transactional_xcluster_target_.load(std::memory_order_acquire) };
+          is_transactional_xcluster_target_.load(std::memory_order_acquire),
+          cdc_table_gc_bound_ };
 }
 
 // TODO(Sanket): Is this even used anywhere?
@@ -1896,6 +1946,11 @@ void ManualHistoryRetentionPolicy::SetTableTTLForTests(MonoDelta ttl) {
 
 void ManualHistoryRetentionPolicy::SetIsTransactionalXClusterTargetForTests(bool value) {
   is_transactional_xcluster_target_.store(value, std::memory_order_release);
+}
+
+void ManualHistoryRetentionPolicy::SetCdcTableGcBoundForTests(HybridTime bound) {
+  std::lock_guard<std::mutex> l(history_cutoff_mutex_);
+  cdc_table_gc_bound_ = bound;
 }
 
 HistoryCutoff ConstructMinCutoff(HistoryCutoff a, HistoryCutoff b) {

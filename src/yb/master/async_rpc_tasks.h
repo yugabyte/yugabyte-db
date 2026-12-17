@@ -461,6 +461,29 @@ class AsyncTruncate : public AsyncTabletLeaderTask {
   tserver::TruncateResponsePB resp_;
 };
 
+// Raises the CDC table garbage collection bound of a tablet of a CDC table. Not an alter: the
+// table's schema and schema version stay as they are, and the tablet does not pause its writes.
+class AsyncSetCdcTableGcBound : public AsyncTabletLeaderTask {
+ public:
+  AsyncSetCdcTableGcBound(
+      Master* master, ThreadPool* callback_pool, const TabletInfoPtr& tablet, LeaderEpoch epoch,
+      HybridTime bound)
+      : AsyncTabletLeaderTask(master, callback_pool, tablet, std::move(epoch)), bound_(bound) {}
+
+  server::MonitoredTaskType type() const override {
+    return server::MonitoredTaskType::kSetCdcTableGcBound;
+  }
+
+  std::string type_name() const override { return "Set CDC table garbage collection bound"; }
+
+ protected:
+  void HandleResponse(int attempt) override;
+  bool SendRequest(int attempt) override;
+
+  const HybridTime bound_;
+  tserver::ChangeMetadataResponsePB resp_;
+};
+
 class CommonInfoForRaftTask : public RetryingTSRpcTaskWithTable {
  public:
   CommonInfoForRaftTask(

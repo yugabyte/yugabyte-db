@@ -78,6 +78,8 @@ using CDCStreamInfoPtr = scoped_refptr<CDCStreamInfo>;
 class CdcsdkManager : public CdcsdkManagerIf {
  public:
   using CdcTableLock = std::unique_lock<std::mutex>;
+  // By CDC table, the time that no replication slot of its database reads a change from before.
+  using CdcTableGcBounds = std::unordered_map<TableId, HybridTime>;
 
   explicit CdcsdkManager(
       Master& master, CatalogManager& catalog_manager, SysCatalogTable& sys_catalog);
@@ -86,8 +88,8 @@ class CdcsdkManager : public CdcsdkManagerIf {
 
   void RunBgTasks(const LeaderEpoch& epoch) override;
 
-  // Adds the CDC table poller registry if the tserver has not applied the current version, and
-  // takes the tserver's reports of split tablets.
+  // Adds the CDC table poller registry if the tserver has not applied the current version, and the
+  // CDC table garbage collection bounds, and takes the tserver's reports of split tablets.
   void FillHeartbeatResponse(const TSHeartbeatRequestPB& req, TSHeartbeatResponsePB* resp)
       EXCLUDES(cdc_table_registry_mutex_);
 
@@ -227,6 +229,14 @@ class CdcsdkManager : public CdcsdkManagerIf {
     std::map<TableId, HistoryReleaseCandidate> history_release_candidates;
   };
 
+  // What this class keeps for an internal stream without slots in the current leader term.
+  struct InactiveStreamState {
+    // Of the CDC table of the database, once the stream has a CDC table garbage collection bound.
+    TableId cdc_table_id;
+    // Whether the stream has had no slot entry in cdc_state since it was last deactivated.
+    bool slot_entry_deleted = false;
+  };
+
   // Recomputes the registry of tablets that the CDC table pollers on the tservers poll. A
   // database whose id is slot_creation_namespace_id has a slot that is being created, which is
   // not among its slots yet.
@@ -237,11 +247,25 @@ class CdcsdkManager : public CdcsdkManagerIf {
       REQUIRES(cdc_table_mutex_) EXCLUDES(cdc_table_registry_mutex_);
 
   // Brings one internal stream up to date with the slots of its database, and adds its entry to
-  // the registry if it has one.
+  // the registry and its CDC table garbage collection bound to gc_bounds if it has them. No bound
+  // is computed while a slot of the database is being created.
+  //
+  // The bound is a time that no slot of the database reads a change from before, now or later:
+  // - With slots, the restart time of the stream's slot entry. A slot's restart time never moves
+  //   back, and that of the stream never does either: the stream holds the lowest of its slots',
+  //   and a slot that is created starts after it.
+  // - Without slots, cdc_table_gc_time of the stream, see DeactivateInternalStream. The first slot
+  //   that is created later starts after it, see ActivateInternalStream.
   Status RefreshInternalStream(
       const CDCStreamInfoPtr& stream, bool slot_is_being_created,
       const CdcTableSplitReports& split_reports, const LeaderEpoch& epoch,
-      cdc::CdcTablePollerRegistryPB* registry) REQUIRES(cdc_table_mutex_);
+      cdc::CdcTablePollerRegistryPB* registry, CdcTableGcBounds* gc_bounds)
+      REQUIRES(cdc_table_mutex_);
+
+  // Sends each CDC table's tablets its bound when it has risen by cdc_table_gc_interval_ms since
+  // it was last sent in this leader term.
+  void SendCdcTableGcBounds(const CdcTableGcBounds& gc_bounds, const LeaderEpoch& epoch)
+      REQUIRES(cdc_table_mutex_);
 
   // The version of a new non-empty registry, see cdc_table_registry_last_version_.
   uint64_t NextCdcTableRegistryVersion(int64_t leader_term)
@@ -278,7 +302,9 @@ class CdcsdkManager : public CdcsdkManagerIf {
   Status ActivateInternalStream(const CDCStreamInfoPtr& stream, const LeaderEpoch& epoch)
       REQUIRES(cdc_table_mutex_);
 
-  // No slot is left: nothing of the stream is polled, and it gives up its tables.
+  // No slot is left: nothing of the stream is polled, and it gives up its tables and its slot
+  // entry. Before the slot entry goes, cdc_table_gc_time of the stream is raised to now: from then
+  // on, no slot of the database reads a change that committed before it.
   Status DeactivateInternalStream(const CDCStreamInfoPtr& stream, const LeaderEpoch& epoch)
       REQUIRES(cdc_table_mutex_);
 
@@ -448,7 +474,11 @@ class CdcsdkManager : public CdcsdkManagerIf {
       GUARDED_BY(cdc_table_mutex_);
   std::unordered_map<xrepl::StreamId, InternalStreamState> internal_stream_states_
       GUARDED_BY(cdc_table_mutex_);
-  // The leader term that the two maps above are from.
+  std::unordered_map<xrepl::StreamId, InactiveStreamState> inactive_stream_states_
+      GUARDED_BY(cdc_table_mutex_);
+  // The bound last sent to the tablets of each CDC table, see SendCdcTableGcBounds.
+  CdcTableGcBounds cdc_table_gc_bounds_sent_ GUARDED_BY(cdc_table_mutex_);
+  // The leader term that the maps above are from.
   int64_t cdc_table_polled_tablets_leader_term_ GUARDED_BY(cdc_table_mutex_) = -1;
 
   // By database, a time that the changes to the catalog of every DDL that added tables to a
