@@ -3855,15 +3855,6 @@ YbNeedsPgRecheck(YbOpaque yb_scan)
  */
 #define YB_RECHECK_CXT_SWITCH_ROWS 16
 
-/*
- * When DocDB could not apply some of the scan's conditions (needs_recheck),
- * it returns rows that may not match.  ybRecheck evaluates those conditions
- * on each fetched row and drops the rows that definitely fail; they are
- * counted in "Rows Removed by Index Recheck".  For example, when an index's
- * hash columns are unconstrained, DocDB applies none of the key conditions
- * and returns every row of the index, so a range condition on its other
- * columns can reject most of it here.
- */
 HeapTuple
 ybc_getnext_heaptuple(YbOpaque ybScan, ScanDirection dir)
 {
