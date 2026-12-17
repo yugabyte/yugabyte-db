@@ -186,10 +186,8 @@ message InstallOtelCollectorInput {
     uint32 ysqlAuditLogRetentionDays = 11;
     // Days to keep gzipped YCQL audit log archives on the node. 0 = disabled.
     uint32 ycqlAuditLogRetentionDays = 12;
-    // Deprecated: YBA sends it only to a node agent not on the YBA version, when no install
-    // follows. Fields 4, 11, 12 and 14 carry the purge settings. When they are set, the install
-    // and the disable also refresh the purge script; a current YBA sets them only for an agent
-    // not on its version, and sends RefreshLogPurgeInput otherwise.
+    // Deprecated: for a node agent not on the YBA version only, which also refreshes the purge
+    // script in an install or disable from fields 4, 11, 12 and 14. Others get RefreshLogPurge.
     bool refreshScriptOnly = 13;
     // POSIX-ERE record-start pattern for YSQL logs, derived from the universe's
     // log_line_prefix (the same source the collector's multiline config uses).
@@ -198,9 +196,8 @@ message InstallOtelCollectorInput {
     string ysqlAuditLineStartRegex = 14;
     // Exporter credentials the collector config references as ${env:NAME}, keyed by NAME.
     map<string, string> otelColSecretEnv = 15;
-    // When true, no export is enabled: stop and disable the collector if it is installed,
-    // and remove its config and credentials. The package is not installed, so a broken package
-    // cannot block turning export off.
+    // True when no export is enabled: stop and disable the collector and remove its config and
+    // credentials. It skips the package, so a broken package cannot block turning export off.
     bool disableCollector = 16;
     // When true, node agent stops and disables a root-level otel-collector unit that runs the
     // YBA collector. YBA sets it from a runtime flag, so false is the kill switch for that stop.
@@ -211,9 +208,8 @@ message InstallOtelCollectorOutput {
     int32 pid = 1;
 }
 
-// Input to rewrite <yb_home>/bin/zip_purge_yb_logs.sh from the node-agent template and its
-// <yb_home>/otel-collector/log_cleanup_env. Not tied to the collector: YBA sends it also to nodes
-// that have no collector.
+// Input to rewrite <yb_home>/bin/zip_purge_yb_logs.sh and its log_cleanup_env. YBA also sends it
+// to nodes that have no collector.
 message RefreshLogPurgeInput {
     string ybHomeDir = 1;
     string ycqlAuditLogLevel = 2;

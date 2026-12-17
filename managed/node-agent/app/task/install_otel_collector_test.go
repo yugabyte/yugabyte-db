@@ -165,8 +165,7 @@ func TestHasLogPurgeFields(t *testing.T) {
 }
 
 // A root stop failure never fails the disable, as gflags upgrades and node operations run it
-// too. The disable still removes the config, and a root collector that may still run gets one
-// warning in the task output.
+// too. The disable still removes the config and warns once that a root collector may still run.
 func TestHandleDisableWithRootStopFailure(t *testing.T) {
 	for _, rootStop := range []rootOtelCollectorStop{
 		rootOtelCollectorStopFailed,

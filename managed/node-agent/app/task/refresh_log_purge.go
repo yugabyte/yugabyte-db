@@ -13,9 +13,8 @@ import (
 	"strings"
 )
 
-// RefreshLogPurge rewrites zip_purge_yb_logs.sh from the template of this node-agent build and
-// the log_cleanup_env that the script sources. It is separate from the collector install because
-// the script runs on every node, with or without a collector.
+// RefreshLogPurge rewrites zip_purge_yb_logs.sh and its log_cleanup_env. It is not part of the
+// collector install because the script runs on every node, with or without a collector.
 type RefreshLogPurge struct {
 	param    *pb.RefreshLogPurgeInput
 	username string
@@ -93,9 +92,8 @@ func (h *RefreshLogPurge) writeLogCleanupEnv(ctx context.Context, ybHome string)
 	return module.RunShellSteps(ctx, h.username, steps, h.logOut)
 }
 
-// refreshLogPurgeScript renders zip_purge_yb_logs.sh.j2 into <yb_home>/bin, so script fixes in a
-// newer node-agent build reach the node. A planted symlink is removed, not followed, as mv moves
-// into a linked directory. A directory at the script path fails the task.
+// refreshLogPurgeScript renders the script into <yb_home>/bin, so fixes in a newer node-agent
+// reach the node. It replaces a planted symlink, not its target; a directory there fails the task.
 func (h *RefreshLogPurge) refreshLogPurgeScript(ctx context.Context, ybHome string) error {
 	templatePath := logPurgeScriptTemplate
 	if !filepath.IsAbs(templatePath) {
@@ -156,9 +154,8 @@ func logCleanupEnvSteps(
 		},
 		{
 			"write-otel-log-cleanup-line-start-regex",
-			// Single-quoted in the file so the sourcing shell treats the regex
-			// literally; the whole line is shell-quoted again so the writer shell
-			// emits it verbatim.
+			// Quoted in the file so the sourcing shell reads the regex literally, and quoted
+			// again so the writer shell emits the line verbatim.
 			fmt.Sprintf(
 				"printf '%%s\\n' %s >> %s",
 				shellSingleQuote("ysql_audit_line_start_regex="+

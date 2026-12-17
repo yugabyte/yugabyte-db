@@ -565,9 +565,8 @@ public class NodeAgentRpcPayload {
         telemetryConfig != null ? telemetryConfig.getQueryLogConfig() : null;
     RefreshLogPurgeInput.Builder builder = RefreshLogPurgeInput.newBuilder();
     builder.setYbHomeDir(provider.getYbHome());
-    // The purge script groups multi-line YSQL audit records using this pattern, derived from the
-    // same log_line_prefix the collector uses. Recomputed from current gflags on every run, so a
-    // log_line_prefix change reaches the node.
+    // The purge script groups multi-line YSQL audit records with this pattern. Recompute it from
+    // current gflags on every run, so a log_line_prefix change reaches the node.
     builder.setYsqlAuditLineStartRegex(
         otelCollectorConfigGenerator.generateAuditLineStartEre(
             GFlagsUtil.getLogLinePrefix(
@@ -596,10 +595,7 @@ public class NodeAgentRpcPayload {
     return builder.build();
   }
 
-  /**
-   * Installs or disables the collector if the universe has one, then rewrites zip_purge_yb_logs.sh
-   * and its log_cleanup_env. The refresh goes last, so its failure cannot block the disable.
-   */
+  /** Runs the collector task, if any, then the purge refresh last, so it cannot block a disable. */
   public void runOtelCollectorAndLogPurge(
       NodeAgent nodeAgent, Universe universe, NodeDetails nodeDetails, NodeTaskParams taskParams) {
     Cluster cluster = universe.getCluster(nodeDetails.placementUuid);
@@ -613,11 +609,7 @@ public class NodeAgentRpcPayload {
     runRefreshLogPurge(nodeAgent, nodeDetails, cluster, inputs);
   }
 
-  /**
-   * A node agent not on the YBA version may lack the RefreshLogPurge task. After an install, that
-   * agent already refreshed from the purge fields of the install input. Otherwise it gets the
-   * refresh-only install, as before this task existed.
-   */
+  /** An agent not on the YBA version may lack RefreshLogPurge, so it refreshes in the install. */
   @VisibleForTesting
   void runRefreshLogPurge(
       NodeAgent nodeAgent, Universe universe, NodeDetails nodeDetails, NodeTaskParams taskParams) {
@@ -685,10 +677,8 @@ public class NodeAgentRpcPayload {
     Map<String, String> gflags = inputs.gflags();
     QueryLogConfig queryLogConfig =
         telemetryConfig != null ? telemetryConfig.getQueryLogConfig() : null;
-    // Telemetry config is universe-wide, so with no enabled export, every collector this task
-    // reaches stops. Skipping the package keeps a broken package from blocking the disable. An
-    // older node agent ignores disableCollector and fails the full install for lack of the
-    // package, without changing the collector; the retry upgrades it first.
+    // With no export enabled universe-wide, skip the package so a broken one cannot block the
+    // disable. An older agent fails the install before any change; the retry upgrades it first.
     boolean disableCollector =
         taskParams instanceof ManageOtelCollector.Params
             && !OtelCollectorUtil.isAnyExportEnabledInUniverse(telemetryConfig)
