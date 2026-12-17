@@ -559,3 +559,26 @@ func TestQuoteArgKeepsOneLine(t *testing.T) {
 		t.Errorf("plain arg quoted: %q", got)
 	}
 }
+
+// Compact JSON under the budget can be over it once indented. Then the write output is cut as
+// text too, never paged or outlined with a call-again note.
+func TestFitWriteIndentedOverBudget(t *testing.T) {
+	budget := 4000
+	for _, out := range []string{
+		`[` + strings.Repeat(`{"n":1,"m":[2,3]},`, 150) + `{"n":0}]`,
+		`{"a":[` + strings.Repeat(`{"n":1,"m":[2,3]},`, 150) + `{"n":0}]}`,
+	} {
+		if len(out) >= budget-400 {
+			t.Fatalf("test output is %d bytes; it must be under the budget", len(out))
+		}
+		got := fitWrite(out, "the write ran. ", budget)
+		if !strings.Contains(got, "do not run the write again") ||
+			strings.Contains(got, "offset") || strings.Contains(got, "fields") ||
+			len(got) > budget {
+			t.Errorf("%.20s...: %d bytes\n%.300s", out, len(got), got)
+		}
+	}
+	if got := fitWrite(`{"n":1}`, "the write ran. ", budget); strings.Contains(got, "cut") {
+		t.Errorf("small output cut: %s", got)
+	}
+}
