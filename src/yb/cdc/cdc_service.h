@@ -237,6 +237,9 @@ class CDCServiceImpl : public CDCServiceIf {
 
   Result<TabletCheckpoint> TEST_GetTabletInfoFromCache(const TabletStreamInfo& producer_tablet);
 
+  // Bounds the GetChanges calls in progress; a call that finds it full gets LEADER_NOT_READY.
+  Semaphore& TEST_get_changes_rpc_sem() { return get_changes_rpc_sem_; }
+
   void ProcessEntryForCdcsdk(
       const CDCStateTableEntry& entry, const StreamMetadata& stream_metadata,
       const std::shared_ptr<tablet::TabletPeer>& tablet_peer,
@@ -449,7 +452,7 @@ class CDCServiceImpl : public CDCServiceIf {
       uint64_t last_record_hybrid_time, const std::optional<HybridTime>& cdc_sdk_safe_time,
       const CDCRequestSource& request_source = CDCRequestSource::CDCSDK, bool force_update = false,
       bool is_snapshot = false, const std::string& snapshot_key = "",
-      const TableId& colocated_table_id = "");
+      const TableId& colocated_table_id = "", CoarseTimePoint deadline = CoarseTimePoint::max());
 
   Status UpdateSnapshotDone(
       const xrepl::StreamId& stream_id, const TabletId& tablet_id,

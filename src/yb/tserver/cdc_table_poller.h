@@ -15,6 +15,7 @@
 
 #include <atomic>
 #include <deque>
+#include <functional>
 #include <optional>
 #include <unordered_set>
 #include <vector>
@@ -32,6 +33,7 @@
 namespace yb {
 
 namespace cdc {
+class CDCServiceProxy;
 class CDCStateTable;
 }  // namespace cdc
 
@@ -117,8 +119,17 @@ class CdcTablePoller : public XClusterPoller {
 
   Status PrepareGetChangesRequest(cdc::GetChangesRequestPB* req) override REQUIRES(data_mutex_);
 
+  // With cdc_table_poller_local_get_changes, and for any tablet but the sys catalog, returns a
+  // function that calls the CDC service of this tserver in process, without the tablet lookup of a
+  // GetChangesRpc.
+  std::function<void()> SendGetChangesRequest(
+      client::YBClient* client, cdc::GetChangesRequestPB* req) override REQUIRES(data_mutex_);
+
   Status ProcessGetChangesResponseError(const cdc::GetChangesResponsePB& resp) override
       REQUIRES(data_mutex_);
+
+  // True when the output client would write nothing for the response.
+  bool CanSkipApply(const cdc::GetChangesResponsePB& resp) const override REQUIRES(data_mutex_);
 
   void ChangesApplied(const XClusterOutputClientResponse& response) override
       REQUIRES(data_mutex_);
@@ -142,6 +153,13 @@ class CdcTablePoller : public XClusterPoller {
   Result<NextRequest> ReadCheckpointFromCdcState(
       const std::vector<TabletId>& split_ancestor_tablet_ids);
 
+  // GetChanges and the handling of its response run in this thread, a thread of the consumer's
+  // pool, instead of on the CDC service's pool and the RPC callback pool. A LEADER_NOT_READY
+  // response is retried after retry_delay_ms, doubling, until the deadline.
+  void SendLocalGetChanges(
+      const cdc::GetChangesRequestPB& req, CoarseTimePoint deadline, int64_t retry_delay_ms)
+      EXCLUDES(data_mutex_);
+
   // The explicit checkpoint to send for the sys catalog tablet, see SysCatalogRetainedCheckpoint.
   OpId SysCatalogCheckpointToRetain() REQUIRES(data_mutex_);
 
@@ -154,6 +172,11 @@ class CdcTablePoller : public XClusterPoller {
   void ReadStartingPoint() EXCLUDES(data_mutex_);
 
   cdc::CDCStateTable& cdc_state_table_;
+
+  const std::string stream_id_str_;
+
+  // Calls the CDC service of this tserver in process.
+  const std::shared_ptr<cdc::CDCServiceProxy> local_cdc_proxy_;
 
   // Set before the first poll.
   std::optional<NextRequest> next_request_ GUARDED_BY(data_mutex_);
