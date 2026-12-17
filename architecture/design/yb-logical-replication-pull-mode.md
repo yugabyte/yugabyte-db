@@ -116,24 +116,15 @@ return nothing past the restart point, every call, while the slot has changes.
 And an idle slot's restart time doesn't move, so the catch-up grows and the
 slot holds retention.
 
-**P4a. Stop when complete.** `GetConsistentChangesResponsePB` gains
-`safe_time`, the virtual WAL's safe time after the response
-(`virtual_wal_safe_time_`), and pggate exposes it with the batch, as it does
-P1's `restart_time`. The get/peek loop reads the hybrid time when the call
-starts and stops at an empty response only once `safe_time` has reached it;
-`statement_timeout` bounds the wait. That is what PostgreSQL's functions give:
+**P4a. Stop when complete.** The get/peek loop reads the hybrid time when the
+call starts and stops at an empty response only once P1's `safe_time` has
+passed it; `statement_timeout` bounds the wait. Every transaction committed
+before the call commits below that safe time, so it has been read (main
+design, [Feedback](yb-logical-replication.md#feedback-and-an-idle-publisher)).
+An empty response's safe time needs no wait for pggate's batch, and before the
+first poll round the safe time is still the restart time, at or below which
+everything is already confirmed. That is what PostgreSQL's functions give:
 everything up to the end of WAL at the call.
-
-The safe time is a correct bound here though P1 rejected it for keepalives:
-- A walsender would report it while the rows it covers are still in pggate's
-  batch. The loop checks it only at an empty response, when the batch has been
-  read.
-- Before the first poll round completes, no record is shipped and the safe time
-  stays at the restart time. If that is already past the call's start, every
-  transaction before the call is at or below the restart time, so stopping is
-  correct; no separate poll-round signal is needed.
-- Transactions with the same commit time ship as one (`GetRecordLSN`), so a
-  safe time equal to a commit time leaves none of that time behind.
 
 A slot with a catalog barrier (`implicit_conversion_stop_time_`, an upgrade
 state) holds back everything after the barrier, so a call that starts after it
@@ -163,12 +154,12 @@ connect, and refuses pull mode without it.
 
 ### Alternatives considered
 
-- **P1's restart time as the bound.** It moves at most once per
-  `cdcsdk_update_restart_time_interval_secs` and only after everything sent is
-  acknowledged, which a peek never does.
+- **The slot's restart time as the bound**, as P1 first did. It moves at most
+  once per `cdcsdk_update_restart_time_interval_secs` and only after everything
+  sent is acknowledged, which a peek never does.
 - **A stop time in the request**, with a "reached" flag in the response. Exact,
-  but a second protocol path through pggate for what P4a gets from a field the
-  virtual WAL already keeps.
+  but a second protocol path through pggate for what P1's safe time already
+  gives.
 - **A YugabyteDB SQL function returning the bound** with the changes. It drops
   P4c, but the subscriber stops using only the standard API, and the bound
   still needs P4a.

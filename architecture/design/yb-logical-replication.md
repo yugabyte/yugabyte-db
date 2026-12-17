@@ -72,7 +72,7 @@ flowchart LR
   subgraph PUB[Publisher]
     direction TB
     PGW[PG walsender]
-    YBW[YB walsender] --> VWAL[virtual WAL<br/>restart time] --> CDC[CDC service]
+    YBW[YB walsender] --> VWAL[virtual WAL<br/>safe time] --> CDC[CDC service]
     SQLB[YB backend<br/>pull: peek / get]
   end
   subgraph SUB[YugabyteDB subscriber]
@@ -93,7 +93,7 @@ flowchart LR
     M[master] -. creates .-> PR
   end
   PGW -- stream --> AW
-  YBW -- "stream; keepalive position = restart time" --> AW
+  YBW -- "stream; keepalive position = safe time" --> AW
   SQLB -- poll --> AW
   AW -- "rows + origin progress, one transaction" --> UT
   AW -- same transaction --> PR
@@ -111,7 +111,8 @@ flowchart LR
 | Apply worker | One per subscription across the cluster. Streams or polls from the publisher, applies changes to DocDB, records progress, and drives table sync. |
 | Tablesync workers | One per table being synced, only on the apply worker's node. |
 | `yb_system.pg_yb_replication_origin_progress` | The durable copy of each replication origin's progress: `roident → remote_lsn`. Every apply and tablesync worker has its own origin. Created by the master. |
-| Slot restart time | A hybrid time below which a YB publisher's slot will send no more commits. It keeps moving while the publisher is idle, and is sent as the keepalive position. |
+| VWAL safe time | A hybrid time below which a YB slot's decoding session has sent every commit. It moves with every poll of the tablets, writes or not, and is sent as the keepalive position. |
+| Slot restart time | The hybrid time, persisted in `cdc_state`, that a new decoding session of the slot starts from. |
 
 A change's path, end to end:
 
@@ -145,7 +146,7 @@ upstream's LSN logic unchanged against both publisher types: `last_received`, or
 |---|---|---|---|
 | `final_lsn` (BEGIN) | Where the transaction's commit record starts | WAL byte position | `commit_ht` |
 | `end_lsn` (COMMIT) | Where the commit record ends | WAL byte position | `commit_ht + 1` |
-| keepalive position | Nothing that ends at or before it is still to come on the slot | WAL send position | the later of the send position and the slot's restart time, less 1 |
+| keepalive position | Nothing that ends at or before it is still to come on the slot | WAL send position | the later of the send position and the VWAL safe time, less 1 |
 | `last_received` | Highest position received, from data or a keepalive | as upstream | as upstream |
 | origin progress | `end_lsn` of the last transaction committed locally | durable through the commit record | durable through `pg_yb_replication_origin_progress` |
 | `srsublsn` / `relstate_lsn` | A table's sync position | LSN | hybrid time, in LSN form |
@@ -367,35 +368,42 @@ also confirms between transactions, at most once per `wal_receiver_status_interv
 
 Upstream's walsender reports its send position in keepalives, which stays put while the
 publisher is idle. A table waiting to pass a position, such as one in SYNCDONE, would then wait
-for the next write. On a `HYBRID_TIME` slot the walsender reports the slot's restart time instead
+for the next write. On a `HYBRID_TIME` slot the walsender reports the VWAL's safe time instead
 when it is later (P1), so upstream's `last_received` advances while the publisher is idle.
 
-The VWAL moves a slot's restart time to the commit time of a transaction the client acknowledged
-or, with nothing left to stream and everything it sent acknowledged, to its safe time, and it
-drops every later record that commits below it. While idle it moves at most once per
-`cdcsdk_update_restart_time_interval_secs` (60 s), and only after the worker's feedback has
-confirmed everything sent.
+The VWAL's safe time is the commit time of the last record it took from its merge queue, a commit
+or a tablet's safepoint. It takes a record only once every tablet's next record is in the queue,
+ships in commit order, and drops any record that arrives later committing below the safe time, so
+every transaction committing below it has been sent. It starts at the slot's restart time and
+moves with every poll of the tablets, whether or not anything was written.
 
 ```mermaid
 sequenceDiagram
   participant V as VWAL
   participant S as walsender
   participant W as apply worker
-  W->>S: feedback: flush = end_lsn of the last commit
-  Note over V: nothing to stream, all sent confirmed:<br/>restart time := safe time T
-  V->>S: response with restart_time T
+  Note over V: no writes: a poll of the tablets<br/>moves the safe time to T
+  V->>S: empty response, safe_time T
   S->>W: keepalive, position max(sentPtr, T) − 1
   W->>W: last_received := max(last_received, T − 1)
   W->>W: process_syncing_tables(last_received)
   W->>S: feedback: nothing pending, flush = T − 1
 ```
 
-- `GetConsistentChangesResponsePB` carries `restart_time`, the value last saved in `cdc_state`.
-  An older tserver sends none, and the walsender then reports `sentPtr − 1`, as upstream.
-- The position is the restart time less 1, because a record may still commit exactly at it.
-- The live VWAL safe time was rejected: it runs ahead of rows not yet sent, since a batch raises
-  it before its rows go out, so it needed a drained-batch check and a "first poll round complete"
-  signal. The restart time needs neither.
+- `GetConsistentChangesResponsePB` carries `safe_time`, the VWAL's safe time after the response.
+  An older tserver, or one with `cdcsdk_update_restart_time_when_nothing_to_stream` off, sends
+  none, and the walsender then reports `sentPtr − 1`, as upstream.
+- A response's safe time covers rows still in pggate's batch, so the walsender adopts it only once
+  that batch has been read: when the next response is fetched, or at once for an empty response.
+  No signal for the first poll round is needed: until every tablet has been polled the VWAL takes
+  nothing from its queue, so the safe time is still the restart time.
+- The position is the safe time less 1, because a record may still commit exactly at it.
+- Confirming such a position when nothing was sent since the last confirmation writes nothing on
+  the publisher: `CalculateRestartLSN` finds no unacknowledged transaction.
+- The slot's restart time was used first. It is also a correct bound, but the VWAL moves it at most
+  once per `cdcsdk_update_restart_time_interval_secs` (60 s) and only after the client confirmed
+  everything sent, so an idle table waited up to a minute for READY, and pull mode, whose peeks
+  confirm nothing, couldn't use it at all.
 
 ### Table synchronization
 
@@ -510,8 +518,8 @@ sequenceDiagram
 ```
 
 H is a keepalive position only because of P4: the get/peek loop stops at an empty response once
-the VWAL's safe time, a new response field, has reached the call's start, instead of after three
-empty responses, which could return nothing while the slot has changes. P4 also lets an idle `get`
+P1's safe time has reached the call's start, instead of after three empty responses, which could
+return nothing while the slot has changes. P4 also lets an idle `get`
 move the slot's restart time to that safe time, so an idle pull-mode slot releases retention. The
 worker refuses pull mode against a publisher that doesn't advertise P4.
 
@@ -640,11 +648,11 @@ transactions, silently.
   is no commit between them.
 
 **Invariant 3.5: a keepalive never runs ahead of a later commit.** The position is the later of
-`sentPtr − 1`, which is at or above every commit already sent, and the restart time less 1. The
-VWAL drops every record committing below the restart time, and the restart time only moves past
-a transaction once the client confirmed it, or once nothing is left to stream and everything sent
-is confirmed. The decoder raises an ERROR if a record ever arrives at or below a position a
-keepalive reported.
+`sentPtr − 1`, which is at or above every commit already sent, and the safe time less 1 of a
+response whose rows have all been read. Every transaction committing below that safe time was in
+that response or an earlier one, and the VWAL drops any record arriving later that commits below
+it. The decoder raises an ERROR if a record ever arrives at or below a position a keepalive
+reported.
 
 **Argument.** Take any remote transaction T with `end_lsn` E.
 - If the worker stops before T commits locally, T's rows and the origin's advance to E abort
@@ -793,13 +801,13 @@ The batching, DDL and fast-copy docs each list their own rejected alternatives.
   object locking (`enable_object_locking_for_table_locks`) and invalidation messages
   (`ysql_yb_enable_invalidation_messages`), the release defaults. Debug builds default the first
   two to off, so the tests turn them on. CREATE SUBSCRIPTION refuses without all three, and an
-  apply worker won't start without the last two ([limitation 12](#limitations-and-future-work)).
+  apply worker won't start without the last two ([limitation 11](#limitations-and-future-work)).
 - **Output plugin.** New subscriptions on a YB publisher create `yboutput` slots; a PG publisher
   keeps `pgoutput`. Existing subscriptions keep their slots.
 - **Publisher requirements.**
   - A YB publisher must allow LSN types (`ysql_yb_allow_replication_slot_lsn_types`, an AutoFlag
     that is on in new clusters).
-  - It must send the slot's restart time as the keepalive position (P1). An older publisher
+  - It must send the VWAL safe time as the keepalive position (P1). An older publisher
     sends its send position, as upstream does, and a table then reaches READY only after the
     next write.
   - Pull mode needs P4, which the publisher advertises as a GUC; without it the worker refuses
@@ -856,7 +864,7 @@ asynchronous apply.
 | G1 ownership, catalog freshness | `TestPgSubscriptionLifecycleMultiNode` (one worker across nodes, tablesync stopped on apply exit, failover, cross-node ALTER, DISABLE and REFRESH, `disable_on_error` keeping another node's ALTER, no worker without invalidation messages), `TestPgSubscriptionLifecycle`, `…CatalogRefresh`, `…LegacyDdlMode` (CREATE SUBSCRIPTION refused) | A partition; a lost lock; a slow-exiting owner |
 | G2 apply path | `TestPgSubscription` (a REPLICA IDENTITY FULL lookup uses the secondary index), `…ApplyChecks`, `…IndexBuild`, `…PartitionUpdate`, `…SecondaryIndex` (an UPDATE writes only the indexes whose columns changed), `…SkipTransaction`, `…SubscriberOnlyColumn`, `…YbOutputChange` (the subscriber's own slot is `yboutput`), `…CommitTimestamp` (no origin reports for YB rows) | A key-changing UPDATE; TRUNCATE, which needs a PG publisher |
 | G3 exactly-once, feedback | `TestPgSubscriptionApplyProgress` (resent transactions applied once, repeated restarts, DROP removes the origin's row), `…HybridTime` (slots are `HYBRID_TIME`, restart resumes from the origin's progress, feedback never passes a transaction being received or the local commit), `…FailoverExactlyOnce` (about 15,000 rows across a node kill, with and without feedback), `…DrainFeedback` (a drain longer than `wal_sender_timeout` keeps its walsender and logs no error) | Two owners at once (3.6); a `SEQUENCE` slot attached by hand (unsupported) |
-| P1 keepalive contract | `TestPgReplicationSlot.testHybridTimeKeepaliveCarriesRestartTime` (positions pass the publisher's hybrid time while idle and never go back); C++ `cdcsdk_consumption_consistent_changes-test` (`TestGetConsistentChangesIncludesRestartTime`, `TestMovingRestartTimeForwardWhenNothingToStream`) | — |
+| P1 keepalive contract | `TestPgReplicationSlot.testHybridTimeKeepaliveCarriesRestartTime` (positions pass the publisher's hybrid time while idle and never go back); C++ `cdcsdk_consumption_consistent_changes-test` (`TestGetConsistentChangesIncludesRestartTime`, `TestMovingRestartTimeForwardWhenNothingToStream`). To revise for the safe time: the position passes an idle publisher's hybrid time within seconds, not a restart-time interval | A response's safe time reported before its rows are read |
 | G4 table sync | `TestPgSubscriptionLifecycle.testTableSyncWithCopyData`, `testTableSyncRetriesAfterCopyFailure` and the retries into referenced, partitioned and colocated tables, `testTableSyncRefusesNonEmptyTable`, `testTableSyncRefusesSharedTable`, `testCopyDoesNotHoldOriginCatalog` (another table reaches READY, and a CREATE SUBSCRIPTION returns, during a copy), `…HybridTime` (READY on an idle publisher; a sync that fails after its copy resumes from S + 1 and applies every row once), `…LifecycleMultiNode.testCrossNodeDropDropsTablesyncSlot`, `…NoUniverseUuid` | A restart in SYNCWAIT or CATCHUP; a commit at exactly S, which a test can't arrange (argued in 4.1) |
 | G5 batching, pull mode, DDL | `TestPgSubscriptionApplyBatching`, `…ApplyBatchLookups`, `…ApplyBatchDeferChecks`, `…ApplyBatchTablesync`, `…ApplyBatchStress`, `…ApplyBatchStressNoPipelining`, `…FailoverExactlyOnceBatched` | Pull mode and DDL replication need Java tests |
 
@@ -874,34 +882,31 @@ Known failing tests:
    restarts every 5 s without the table reaching READY. The apply worker also sends no feedback
    while it waits for SYNCDONE, so a catch-up longer than `wal_sender_timeout` makes the publisher
    drop it once.
-2. **On an idle publisher a table reaches READY within a restart-time interval.** The keepalive
-   position moves at most once per `cdcsdk_update_restart_time_interval_secs` (60 s by default),
-   and only after the worker confirmed everything sent. The subscription tests set it to 1 s.
-3. **A COPY restarts from scratch** whenever its apply worker exits. Fast copy phases 1b (a
+2. **A COPY restarts from scratch** whenever its apply worker exits. Fast copy phases 1b (a
    parallel copy by key range) and 2 (a table that already has rows) are design only.
-4. **A REFRESH that removes a syncing table** fails on every node while no apply worker runs.
-5. **Origin progress assumes one publisher.** It survives `ALTER SUBSCRIPTION ... CONNECTION` to
+3. **A REFRESH that removes a syncing table** fails on every node while no apply worker runs.
+4. **Origin progress assumes one publisher.** It survives `ALTER SUBSCRIPTION ... CONNECTION` to
    another cluster, whose positions it is then compared with, as on PG **[inferred]**.
-6. **A replayed table rewrite applies the table's rows twice.** A YB publisher streams the rows its
+5. **A replayed table rewrite applies the table's rows twice.** A YB publisher streams the rows its
    rewrite (`ALTER COLUMN TYPE`) copied as INSERTs in the DDL's transaction, ahead of the queue
    row, and the subscriber's replay of the rewrite copies them again. Needs P2.
-7. **`origin = none` doesn't filter on a YB publisher.** `yb_decode.c` sets each change's
+6. **`origin = none` doesn't filter on a YB publisher.** `yb_decode.c` sets each change's
    `origin_id` from the record but never calls `FilterByOrigin`, the only way into pgoutput's
    origin filter, so two-way replication loops. Needs P3.
-8. **Pull mode needs P4**, which is design only. Until then the subscriber refuses pull mode.
-9. **No conflict reports** for `insert_exists` or `update_exists` (#34102).
-10. **Takeover after a node dies waits for DocDB** to release the dead session's lock, then for
+7. **Pull mode needs P4**, which is design only. Until then the subscriber refuses pull mode.
+8. **No conflict reports** for `insert_exists` or `update_exists` (#34102).
+9. **Takeover after a node dies waits for DocDB** to release the dead session's lock, then for
    the survivor's next probe, at most `yb_subscription_takeover_probe_interval_ms` (60 s) later.
    A three-node MiniCluster took over within 20 s of a node kill.
-11. **A concurrent probe reads as owned elsewhere.** If another node's launcher found the lock free
+10. **A concurrent probe reads as owned elsewhere.** If another node's launcher found the lock free
     at the same moment and keeps failing to start a worker, for example with its worker slots
     full, this node waits a probe interval before taking over.
-12. **The requirement checks read this node's settings.** During an upgrade, transactions run
+11. **The requirement checks read this node's settings.** During an upgrade, transactions run
     without global object locking until finalize, which the check may not see **[inferred]**, so
     the launcher should also refuse to start workers until then.
-13. **No `update_origin_differs` or `delete_origin_differs` reports for YB tables**, until DocDB
+12. **No `update_origin_differs` or `delete_origin_differs` reports for YB tables**, until DocDB
     can give the commit time and origin of a stored row's write.
-14. **No CI run uses a PostgreSQL publisher.** The JUnit wrapper starts two YB clusters, so the
+13. **No CI run uses a PostgreSQL publisher.** The JUnit wrapper starts two YB clusters, so the
     PostgreSQL-publisher path is checked only by running the TAP suite by hand against a community
     PostgreSQL. That path includes `yb_publisher_is_yb = false` in apply and table sync, TRUNCATE,
     a key-changing UPDATE (TAP 200) and an unsupplied column in a partition (201). TODO: a wrapper
@@ -968,7 +973,7 @@ fail for a known cause inside a running file are TODO blocks that name it.
 flowchart LR
   L1[1 lifecycle] --> L2[2 apply path]
   L2 --> L3[3 HYBRID_TIME positions,<br/>exactly-once]
-  P1[P1 publisher:<br/>restart time in keepalives] --> L3
+  P1[P1 publisher:<br/>safe time in keepalives] --> L3
   L3 --> L4[4 tablesync] --> L5[5 TAP suite] --> L6[6 batching]
   L5 -.-> B[drain benchmark]
   L6 --> L7[7 DDL replication]
@@ -992,10 +997,10 @@ runs on every layer above it.
 | 8 | Pull mode | [Pull mode](#pull-mode) | Draft #40902 | Blocked on P4; resent-transaction filter and H keepalive to rework onto `HYBRID_TIME` positions |
 | — | Drain benchmark | — | — | After layer 5 |
 | — | Fast tablesync copy (design only) | [fast-tablesync-copy](yb-logical-replication-fast-tablesync-copy.md) | Draft #40900 | Design |
-| P1 | Slot restart time as the keepalive position | [Feedback](#feedback-and-an-idle-publisher) | #41020 against master, draft | Also the first commit of #41064 |
-| P2 | Skip the rows a table rewrite copies (#31636) | limitation 6 | — | Publisher, later |
-| P3 | Filter by origin | limitation 7 | — | Publisher, TODO |
-| P4 | A get/peek call returns everything committed before it; an idle `get` moves the restart time | [pull-mode](yb-logical-replication-pull-mode.md#publisher-change-p4-a-call-returns-what-was-committed-before-it) | — | Design |
+| P1 | VWAL safe time as the keepalive position | [Feedback](#feedback-and-an-idle-publisher) | #41020 against master, draft | Also the first commit of #41064; to revise from the restart time to the safe time |
+| P2 | Skip the rows a table rewrite copies (#31636) | limitation 5 | — | Publisher, later |
+| P3 | Filter by origin | limitation 6 | — | Publisher, TODO |
+| P4 | A get/peek call returns everything committed before it, by P1's safe time; an idle `get` moves the restart time | [pull-mode](yb-logical-replication-pull-mode.md#publisher-change-p4-a-call-returns-what-was-committed-before-it) | — | Design |
 
 Each layer will get its own explanation doc, describing its code and how it reaches the design
 above.
