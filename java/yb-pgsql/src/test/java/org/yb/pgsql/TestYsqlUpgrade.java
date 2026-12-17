@@ -961,7 +961,7 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
    */
   @Test
   public void citextMigrationAddsLsmOpclass() throws Exception {
-    recreateWithYsqlVersion(YsqlSnapshotVersion.PG15_12);
+    recreateWithYsqlVersion(YsqlSnapshotVersion.OLDEST);
     createDbConnections();
     waitForListenNotifyBootstrap();
     String dbName = SHARED_ENTITY_PREFIX + "citext_db";

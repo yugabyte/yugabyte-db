@@ -188,11 +188,11 @@ class YsqlMajorExtensionUpgradeTest : public YsqlMajorUpgradeTestBase {
       },
       .check_before_upgrade = [check] { ASSERT_NO_FATALS(check(kAnyTserver, "1.6", 4)); },
       .check_in_mixed_mode = [check] {
-        ASSERT_NO_FATALS(check(kMixedModeTserverPg15, "1.8-yb-1.0", 2));
-        ASSERT_NO_FATALS(check(kMixedModeTserverPg11, "1.6", 4));
+        ASSERT_NO_FATALS(check(kMixedModeTserverNew, "1.8-yb-1.0", 2));
+        ASSERT_NO_FATALS(check(kMixedModeTserverOld, "1.6", 4));
       },
       .check_after_upgrade = [check] {
-        ASSERT_NO_FATALS(check(kMixedModeTserverPg11, "1.8-yb-1.0", 2));
+        ASSERT_NO_FATALS(check(kMixedModeTserverOld, "1.8-yb-1.0", 2));
       },
     };
   }
