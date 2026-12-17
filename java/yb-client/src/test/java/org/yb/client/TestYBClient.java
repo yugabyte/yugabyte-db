@@ -39,6 +39,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.UUID;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -48,8 +49,10 @@ import org.slf4j.LoggerFactory;
 import org.yb.ColumnSchema;
 import org.yb.CommonNet.HostPortPB;
 import org.yb.CommonTypes.TableType;
+import org.yb.CommonTypes.YQLDatabase;
 import org.yb.Schema;
 import org.yb.Type;
+import org.yb.WireProtocol.AppStatusPB;
 import org.yb.YBTestRunner;
 import org.yb.tserver.TserverTypes.TabletServerErrorPB;
 import org.yb.util.Pair;
@@ -60,6 +63,7 @@ import static org.yb.AssertionWrappers.assertFalse;
 import static org.yb.AssertionWrappers.assertNotEquals;
 import static org.yb.AssertionWrappers.assertNotNull;
 import static org.yb.AssertionWrappers.assertTrue;
+import static org.yb.AssertionWrappers.fail;
 
 @RunWith(value=YBTestRunner.class)
 public class TestYBClient extends BaseYBClientTest {
@@ -326,6 +330,63 @@ public class TestYBClient extends BaseYBClientTest {
     // reproducible test case for JIRA ENG-49.
     LOG.info("New leader uuid " + newLeaderUuid + ", old leader uuid " + leaderUuid);
     assertNotEquals(newLeaderUuid, leaderUuid);
+  }
+
+  /**
+   * After a master leader stepdown, listSnapshotRestorations on the same client must still find
+   * the restoration on the new leader.
+   */
+  @Test(timeout = 200000)
+  public void testListSnapshotRestorationsAfterLeaderStepDown() throws Exception {
+    UUID scheduleUuid = syncClient.createSnapshotSchedule(
+        YQLDatabase.YQL_DATABASE_CQL, DEFAULT_KEYSPACE_NAME,
+        600 /* retentionInSecs */, 1 /* timeIntervalInSecs */).getSnapshotScheduleUUID();
+    TestUtils.waitFor(() -> {
+      List<SnapshotScheduleInfo> schedules =
+          syncClient.listSnapshotSchedules(scheduleUuid).getSnapshotScheduleInfoList();
+      return !schedules.isEmpty() && !schedules.get(0).getSnapshotInfoList().isEmpty();
+    }, 30000);
+    // The restore time must be later than the minimum allowed restore time.
+    Thread.sleep(2000);
+    UUID restorationUuid = syncClient.restoreSnapshotSchedule(
+        scheduleUuid, System.currentTimeMillis()).getRestorationUUID();
+    assertNotNull(restorationUuid);
+    TestUtils.waitFor(() -> {
+      return !syncClient.listSnapshotRestorations(restorationUuid)
+          .getSnapshotRestorationInfoList().isEmpty();
+    }, 30000);
+
+    String oldLeaderUuid = syncClient.getLeaderMasterUUID();
+    assertFalse(syncClient.masterLeaderStepDown().hasError());
+    TestUtils.waitFor(() -> {
+      String uuid = syncClient.getLeaderMasterUUID();
+      return uuid != null && !uuid.equals(oldLeaderUuid);
+    }, 30000);
+
+    // Restorations first: a schedules call would refresh the client's cached leader.
+    List<SnapshotRestorationInfo> restorations =
+        syncClient.listSnapshotRestorations(restorationUuid).getSnapshotRestorationInfoList();
+    assertFalse("listSnapshotRestorations returned an empty list after leader stepdown",
+        restorations.isEmpty());
+    assertEquals(restorationUuid, restorations.get(0).getRestorationUUID());
+
+    ListSnapshotSchedulesResponse schedulesResp = syncClient.listSnapshotSchedules(null);
+    assertFalse(schedulesResp.hasError());
+    assertEquals(1, schedulesResp.getSnapshotScheduleInfoList().size());
+  }
+
+  /**
+   * Asking the leader for a restoration id it does not know is an error, not an empty list.
+   */
+  @Test(timeout = 100000)
+  public void testListSnapshotRestorationsUnknownIdIsNotFound() throws Exception {
+    UUID unknownUuid = UUID.randomUUID();
+    try {
+      syncClient.listSnapshotRestorations(unknownUuid);
+      fail("listSnapshotRestorations(" + unknownUuid + ") did not throw");
+    } catch (MasterErrorException e) {
+      assertEquals(AppStatusPB.ErrorCode.NOT_FOUND, e.error.getStatus().getCode());
+    }
   }
 
   /**

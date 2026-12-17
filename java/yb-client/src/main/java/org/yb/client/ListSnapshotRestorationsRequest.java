@@ -10,6 +10,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.yb.WireProtocol.AppStatusPB;
 import org.yb.annotations.InterfaceAudience;
 import org.yb.master.MasterBackupOuterClass;
 import org.yb.master.MasterBackupOuterClass.ListSnapshotRestorationsRequestPB;
@@ -56,6 +57,13 @@ public class ListSnapshotRestorationsRequest extends YRpc<ListSnapshotRestoratio
         final ListSnapshotRestorationsResponsePB.Builder respBuilder =
                 ListSnapshotRestorationsResponsePB.newBuilder();
         readProtobuf(callResponse.getPBMessage(), respBuilder);
+        MasterTypes.MasterErrorPB serverError = masterErrorOrNull(respBuilder);
+        if (serverError != null) {
+            ListSnapshotRestorationsResponse response =
+                    new ListSnapshotRestorationsResponse(deadlineTracker.getElapsedMillis(),
+                            masterUUID, new ArrayList<>());
+            return new Pair<ListSnapshotRestorationsResponse, Object>(response, serverError);
+        }
 
         List<SnapshotRestorationInfo> snapshotRestorationInfoList = new ArrayList<>();
         for (RestorationInfoPB restorationInfo: respBuilder.getRestorationsList()) {
@@ -68,6 +76,35 @@ public class ListSnapshotRestorationsRequest extends YRpc<ListSnapshotRestoratio
                 new ListSnapshotRestorationsResponse(deadlineTracker.getElapsedMillis(),
                         masterUUID, snapshotRestorationInfoList);
         return new Pair<ListSnapshotRestorationsResponse, Object>(response, null);
+    }
+
+    /**
+     * ListSnapshotRestorationsResponsePB reports failures in {@code status}, not in a
+     * MasterErrorPB, so TabletClient cannot see them unless they are converted here. The
+     * leader-check codes are the ones TabletClient already treats as "not the leader" for tablet
+     * servers, plus LEADER_NOT_READY_TO_SERVE, which the master's other RPCs also report as
+     * NOT_THE_LEADER. TabletClient still retries SERVICE_UNAVAILABLE, e.g. while the catalog is
+     * being restored.
+     */
+    private static MasterTypes.MasterErrorPB masterErrorOrNull(
+            ListSnapshotRestorationsResponsePB.Builder respBuilder) {
+        if (!respBuilder.hasStatus()
+                || respBuilder.getStatus().getCode() == AppStatusPB.ErrorCode.OK) {
+            return null;
+        }
+        AppStatusPB status = respBuilder.getStatus();
+        MasterTypes.MasterErrorPB.Code code;
+        switch (status.getCode()) {
+            case ILLEGAL_STATE:
+            case LEADER_NOT_READY_TO_SERVE:
+            case LEADER_HAS_NO_LEASE:
+            case ABORTED:
+                code = MasterTypes.MasterErrorPB.Code.NOT_THE_LEADER;
+                break;
+            default:
+                code = MasterTypes.MasterErrorPB.Code.UNKNOWN_ERROR;
+        }
+        return MasterTypes.MasterErrorPB.newBuilder().setCode(code).setStatus(status).build();
     }
 
 
