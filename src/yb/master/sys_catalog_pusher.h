@@ -62,13 +62,14 @@ class SysCatalogPusher {
   void CompleteShutdown();
 
   // Wakes the pusher thread for a cycle that is not skipped, even when the WAL has not moved.
-  // Requests made before that cycle starts share it. A request is not kept past that cycle, even
-  // when it fails or this master is not the leader.
-  // TODO: Take a time the cycle must certify a safe time at or above, and complete each request
-  // once its tserver's copy has reached that time. The callers to come: a push after the release of
-  // a version-incrementing DDL, which without object locking is the only repair for a lost release,
-  // and tservers that wait for their copy to reach a time.
-  void RequestCycle();
+  // With a floor, a cycle certifies a safe time at or above it. For a floor ahead of this
+  // master's clock by local_catalog_push_min_cycle_interval_ms or more, that is a second cycle,
+  // run once the clock has reached the floor, so that the first one does not wait. Requests
+  // made before a cycle starts share it: those made while the last requested cycle ran, and
+  // within local_catalog_push_min_cycle_interval_ms of its end. A request whose cycle fails is
+  // tried again for up to 1 s after it was made. It is not kept longer, or when this master is
+  // not the leader; a tserver that still waits asks again.
+  void RequestCycle(HybridTime floor = HybridTime::kInvalid);
 
   struct PushCycleResult {
     // The certified safe time and position of the cycle.
@@ -138,20 +139,21 @@ class SysCatalogPusher {
   // With skip_if_wal_unchanged, returns nullopt without a cycle when the WAL has not moved since
   // the last successful cycle and that cycle caught up every current lease holder that keeps a
   // copy.
-  Result<std::optional<PushCycleResult>> DoRunCycle(bool skip_if_wal_unchanged)
-      REQUIRES(cycle_mutex_);
+  Result<std::optional<PushCycleResult>> DoRunCycle(
+      bool skip_if_wal_unchanged, HybridTime floor = HybridTime::kInvalid) REQUIRES(cycle_mutex_);
   // Runs a cycle that has not been skipped, timed from cycle_start.
   Result<std::optional<PushCycleResult>> CertifyAndPush(
-      CycleLeader leader, MonoTime cycle_start) REQUIRES(cycle_mutex_);
+      CycleLeader leader, MonoTime cycle_start, HybridTime floor) REQUIRES(cycle_mutex_);
   // Returns what a cycle runs on, or nullopt when this master is not the leader, or when the YSQL
   // lease or invalidation messages are off.
   Result<std::optional<CycleLeader>> PrepareCycle() REQUIRES(cycle_mutex_);
   // Whether the last cycle caught up every target that keeps a copy, the lease holders are still
   // those targets, and the WAL has not moved since.
   Result<bool> WalUnchangedSinceCaughtUp(const CycleLeader& leader) REQUIRES(cycle_mutex_);
-  // Certifies the safe time S and end index E of a cycle. Returns nullopt when the leader term
-  // changed meanwhile.
-  Result<std::optional<Certificate>> Certify(const CycleLeader& leader) REQUIRES(cycle_mutex_);
+  // Certifies the safe time S and end index E of a cycle, with S at or above a floor that is
+  // close to this master's clock. Returns nullopt when the leader term changed meanwhile.
+  Result<std::optional<Certificate>> Certify(const CycleLeader& leader, HybridTime floor)
+      REQUIRES(cycle_mutex_);
   // Calls attempt with deadlines of at most kShutdownCheckInterval until it returns true, fails,
   // the deadline passes, or the pusher shuts down. attempt returns false when its deadline passed
   // first.
@@ -196,6 +198,10 @@ class SysCatalogPusher {
   bool closing_ GUARDED_BY(wake_mutex_) = false;
   std::condition_variable wake_cv_;
   bool cycle_requested_ GUARDED_BY(wake_mutex_) = false;
+  // The highest floor of the requests that wait for a cycle.
+  HybridTime requested_floor_ GUARDED_BY(wake_mutex_) = HybridTime::kInvalid;
+  // When the newest of those requests was made.
+  std::chrono::steady_clock::time_point cycle_request_time_ GUARDED_BY(wake_mutex_);
 
   // Serializes cycles and their state. In production only the pusher thread runs cycles; tests also
   // run and inspect them from their own threads.

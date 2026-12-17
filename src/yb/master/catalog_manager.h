@@ -421,6 +421,11 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   Status IsTruncateTableDone(const IsTruncateTableDoneRequestPB* req,
                              IsTruncateTableDoneResponsePB* resp);
 
+  Status RequestCatalogPush(const RequestCatalogPushRequestPB* req,
+                            RequestCatalogPushResponsePB* resp,
+                            rpc::RpcContext* rpc,
+                            const LeaderEpoch& epoch);
+
   Status RefreshYsqlLease(const RefreshYsqlLeaseRequestPB* req,
                           RefreshYsqlLeaseResponsePB* resp,
                           rpc::RpcContext* rpc,
