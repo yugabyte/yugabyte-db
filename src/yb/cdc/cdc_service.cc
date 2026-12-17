@@ -1939,7 +1939,8 @@ void CDCServiceImpl::GetChanges(
         req->safe_hybrid_time(), consistent_snapshot_time, req->wal_segment_index(),
         req->max_index_in_sort_window(), &last_readable_index,
         tablet_peer->tablet_metadata()->colocated() ? req->table_id() : "",
-        get_changes_deadline, getchanges_resp_max_size_bytes, &throughput_metrics);
+        get_changes_deadline, getchanges_resp_max_size_bytes, &throughput_metrics,
+        req->has_cdc_table_options() ? &req->cdc_table_options() : nullptr);
     // This specific error from the docdb_pgapi layer is used to identify enum cache entry is
     // out of date, hence we need to repopulate.
     if (status.IsCacheMissError()) {
@@ -1976,7 +1977,8 @@ void CDCServiceImpl::GetChanges(
           req->safe_hybrid_time(), consistent_snapshot_time, req->wal_segment_index(),
           req->max_index_in_sort_window(), &last_readable_index,
           tablet_peer->tablet_metadata()->colocated() ? req->table_id() : "",
-          get_changes_deadline, getchanges_resp_max_size_bytes, &throughput_metrics);
+          get_changes_deadline, getchanges_resp_max_size_bytes, &throughput_metrics,
+          req->has_cdc_table_options() ? &req->cdc_table_options() : nullptr);
     }
     // This specific error indicates that a tablet split occured on the tablet.
     if (status.IsTabletSplit()) {
@@ -2031,6 +2033,15 @@ void CDCServiceImpl::GetChanges(
           tablet_peer->LeaderTerm() == original_leader_term,
       STATUS_FORMAT(NotFound, "Not leader for $0", req->tablet_id()), resp->mutable_error(),
       CDCErrorPB::TABLET_NOT_FOUND, context);
+
+  if (FLAGS_TEST_cdcsdk_enable_cdc_table && record.GetSourceType() == CDCSDK &&
+      req->tablet_id() == master::kSysCatalogTabletId) {
+    // Before the caller gets the response: see CdcsdkManager::ProcessSysCatalogChanges for why
+    // the order matters. If this fails, the caller asks for the same changes again.
+    RPC_STATUS_RETURN_ERROR(
+        context_->ProcessCdcTableSysCatalogChanges(stream_id, *resp), resp->mutable_error(),
+        CDCErrorPB::INTERNAL_ERROR, context);
+  }
 
   // Store information about the last server read & remote client ACK.
   uint64_t last_record_hybrid_time =
@@ -2729,8 +2740,14 @@ void CDCServiceImpl::ProcessEntryForCdcsdk(
        tablet_peer->tablet_metadata()->IsSysCatalog())) {
     // For replication slot consumption we can set the cdc_sdk_safe_time to the minimum
     // acknowledged commit time among all the slots on the namespace.
+    //
+    // Not for the internal stream of a CDC table: no slot is consumed through it, and that time
+    // never moves. The tablet's own row is used, as for a gRPC stream: a CDC table poller that
+    // starts on the tablet reads from it. A slot that a walsender still reads from the WAL, such
+    // as the one of LISTEN/NOTIFY in yb_system, goes by the slots as before.
     if (stream_metadata.IsLogicalReplicationStream() &&
-        FLAGS_ysql_yb_enable_replication_slot_consumption) {
+        FLAGS_ysql_yb_enable_replication_slot_consumption &&
+        !stream_metadata.IsCdcTableInternalStream()) {
       if (slot_entries_to_be_deleted && !slot_entries_to_be_deleted->contains(stream_id)) {
         // This is possible when Update Peers and Metrics thread comes into action before the slot
         // entry is added to the cdc_state table.
@@ -2881,6 +2898,15 @@ void CDCServiceImpl::RemoveTabletEntriesToBeDeletedByAllStreams(
 Result<bool> CDCServiceImpl::CheckBeforeImageActive(
     const TabletId& tablet_id, const StreamMetadata& stream_metadata,
     const tablet::TabletPeerPtr& tablet_peer) {
+  // No replica identity map. The master tells the tablet when the history of one of its tables
+  // has to be kept, and when it no longer has to be: before a replica identity that takes before
+  // images can commit, and after the changes from before one that takes none have been read. A
+  // map that this tserver has cached would be neither.
+  if (stream_metadata.IsCdcTableInternalStream()) {
+    return !tablet_peer->tablet_metadata()->IsSysCatalog() &&
+           tablet_peer->tablet_metadata()->IsCdcHistoryRetentionRequired();
+  }
+
   bool is_before_image_active = false;
   // record_type is set only for gRPC streams without a replica_identity_map (legacy/backfilled/
   // yb-admin). Logical and PG-syntax gRPC streams use replica_identity_map instead.
@@ -3901,6 +3927,8 @@ CDCServiceImpl::PopulateSysCatalogTabletCheckPointInfo(TableIdToStreamIdMap* exp
     ++it;
   }
 
+  // Also when the changes are written to a CDC table, although nothing moves the restart time then
+  // (see ProcessEntryForCdcsdk for the user tablets).
   for (const auto& [stream_id, restart_time] : logical_replication_stream_to_restart_time) {
     if (streams_expired.contains(stream_id) || !streams_not_expired.contains(stream_id)) {
       continue;
@@ -4988,6 +5016,10 @@ Result<std::vector<TableId>> CDCServiceImpl::GetStreamableCatalogTables(
   table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgPublicationRelOid));
   table_ids.push_back(GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid));
   table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgPublicationOid));
+  // As the master's GetCatalogTableIdsPolledByLogicalReplication.
+  if (FLAGS_TEST_cdcsdk_enable_cdc_table) {
+    AppendCdcTableCatalogTableIds(pg_database_oid, &table_ids);
+  }
   return table_ids;
 }
 
@@ -5029,6 +5061,34 @@ Status CDCServiceImpl::UpdateCheckpointAndActiveTime(
     return Status::OK();
   }
 
+  // Two tservers can poll the sys catalog tablet for the same internal stream of the CDC table for
+  // a while: the one the master has named, and the one it replaced, until a heartbeat tells that
+  // one. The checkpoint of the one that is behind must not take the row back. The retention
+  // barriers of the tablet only move forward, so the row would then name WAL that can be gone,
+  // which a poller that starts from it could not read. The row then also keeps its safe time and
+  // last replication time, which go with its checkpoint.
+  std::unique_lock<std::mutex> sys_catalog_checkpoint_lock;
+  OpId checkpoint = commit_op_id;
+  bool keep_stored_checkpoint = false;
+  const auto is_cdc_table_internal_stream = [this, &producer_tablet] {
+    auto stream = GetStream(producer_tablet.stream_id);
+    return stream.ok() && (*stream)->IsCdcTableInternalStream();
+  };
+  if (FLAGS_TEST_cdcsdk_enable_cdc_table &&
+      producer_tablet.tablet_id == master::kSysCatalogTabletId && request_source == CDCSDK &&
+      is_cdc_table_internal_stream()) {
+    sys_catalog_checkpoint_lock = std::unique_lock(cdc_table_sys_catalog_checkpoint_mutex_);
+    const auto stored = VERIFY_RESULT(cdc_state_table_->TryFetchEntry(
+        {producer_tablet.tablet_id, producer_tablet.stream_id},
+        CDCStateTableEntrySelector().IncludeCheckpoint()));
+    if (stored && stored->checkpoint && *stored->checkpoint > checkpoint) {
+      VLOG(1) << "Keeping checkpoint " << *stored->checkpoint << " of the sys catalog tablet for "
+              << "stream " << producer_tablet.stream_id << " rather than " << checkpoint;
+      checkpoint = *stored->checkpoint;
+      keep_stored_checkpoint = true;
+    }
+  }
+
   bool update_colocated_snapshot_row =
       is_snapshot && !colocated_table_id.empty() && request_source == CDCSDK;
   // In case of updating the checkpoint during snapshot process of a colocated table, we will first
@@ -5045,16 +5105,19 @@ Status CDCServiceImpl::UpdateCheckpointAndActiveTime(
           producer_tablet.tablet_id, producer_tablet.stream_id, colocated_table_id);
     }
     CDCStateTableEntry entry(std::move(key));
-    entry.checkpoint = commit_op_id;
+    entry.checkpoint = checkpoint;
     // If we have a last record hybrid time, use that for physical time. If not, it means we're
-    // caught up, so the current time.
-    entry.last_replication_time = last_record_hybrid_time != 0
-                                      ? HybridTime(last_record_hybrid_time).GetPhysicalValueMicros()
-                                      : GetCurrentTimeMicros();
+    // caught up, so the current time. A field left unset keeps its stored value.
+    if (!keep_stored_checkpoint) {
+      entry.last_replication_time =
+          last_record_hybrid_time != 0
+              ? HybridTime(last_record_hybrid_time).GetPhysicalValueMicros()
+              : GetCurrentTimeMicros();
+    }
 
     if (request_source == CDCSDK) {
       entry.active_time = last_active_time;
-      if (cdc_sdk_safe_time.has_value()) {
+      if (cdc_sdk_safe_time.has_value() && !keep_stored_checkpoint) {
         entry.cdc_sdk_safe_time = cdc_sdk_safe_time->ToUint64();
       }
 
@@ -5067,7 +5130,7 @@ Status CDCServiceImpl::UpdateCheckpointAndActiveTime(
 
       std::string safe_time =
           cdc_sdk_safe_time.has_value() ? Format(", safe time: $0", *cdc_sdk_safe_time) : "";
-      VLOG(2) << "Updating cdc state table with: checkpoint: " << commit_op_id.ToString()
+      VLOG(2) << "Updating cdc state table with: checkpoint: " << checkpoint.ToString()
               << ", last active time: " << last_active_time << safe_time
               << ", for tablet: " << producer_tablet.tablet_id
               << ", and stream: " << producer_tablet.stream_id

@@ -350,6 +350,24 @@ class CDCStreamLoader : public Visitor<PersistentCDCStreamInfo> {
           catalog_manager_->cdcsdk_tables_to_stream_map_[table_id].insert(stream->StreamId());
         }
       }
+      // A table that enters the scope of a CDC table internal stream is in this map before the
+      // CDC bg task adds it to table_id: the leader at its creation puts it here in memory only
+      // (PopulateCDCStateTableOnNewTableCreation). A leader that takes over in between gets it
+      // from the polled tables, or a DROP TABLE would delete its tablets before they are polled.
+      // Also a table with a stop_time: it can be one that was dropped before this leader took
+      // over, whose hidden tablets are still to be polled up to that time.
+      if (metadata.cdc_table_internal_stream()) {
+        google::protobuf::RepeatedPtrField<std::string> polled_table_ids;
+        for (const auto& polled_table : metadata.cdc_table_polled_tables().tables()) {
+          *polled_table_ids.Add() = polled_table.table_id();
+        }
+        const auto dropped_polled_table_ids = FindDroppedTables(polled_table_ids);
+        for (const auto& table_id : polled_table_ids) {
+          if (!dropped_polled_table_ids.contains(table_id)) {
+            catalog_manager_->cdcsdk_tables_to_stream_map_[table_id].insert(stream->StreamId());
+          }
+        }
+      }
       if (metadata.has_cdcsdk_ysql_replication_slot_name()) {
         catalog_manager_->cdcsdk_replication_slots_to_stream_map_.insert_or_assign(
             ReplicationSlotName(metadata.cdcsdk_ysql_replication_slot_name()),
@@ -361,9 +379,11 @@ class CDCStreamLoader : public Visitor<PersistentCDCStreamInfo> {
 
     // For CDCSDK Streams, we scan all the tables in the namespace, and compare it with all the
     // tables associated with the stream.
+    // Not for a replication slot of a database with a CDC table: it has no tables. The internal
+    // stream of the database has them, and is a publications bound stream.
     if ((metadata.state() == SysCDCStreamEntryPB::ACTIVE ||
          metadata.state() == SysCDCStreamEntryPB::DELETING_METADATA) &&
-        ns && ns->state() == SysNamespaceEntryPB::RUNNING) {
+        ns && ns->state() == SysNamespaceEntryPB::RUNNING && !metadata.cdc_table_user_slot()) {
       // The unprocessed map is in-memory only, so a table dropped before the CDC bg thread
       // registered it has to be found again here, among the hidden tables. Streams without a
       // creation time can't tell whether the table was dropped before they were created, so such
@@ -686,7 +706,10 @@ bool IsCatalogTableEligibleForCDC(uint32_t table_oid) {
   return table_oid == kPgClassTableOid || table_oid == kPgPublicationRelOid ||
          table_oid == kPgReplicationOriginOid || table_oid == kPgPublicationOid ||
          (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl &&
-          std::ranges::find(kTxnDdlCatalogTableOids, table_oid) != kTxnDdlCatalogTableOids.end());
+          std::ranges::find(kTxnDdlCatalogTableOids, table_oid) != kTxnDdlCatalogTableOids.end()) ||
+         (FLAGS_TEST_cdcsdk_enable_cdc_table &&
+          std::ranges::find(kCdcTableCatalogTableOids, table_oid) !=
+              kCdcTableCatalogTableOids.end());
 }
 
 // Whether 'table' is a colocated table on the same tablet as any of 'table_ids'.
@@ -738,6 +761,10 @@ Result<std::vector<TableId>> GetCatalogTableIdsPolledByLogicalReplication(
   table_ids.push_back(GetPgsqlTableId(database_oid, kPgPublicationRelOid));
   table_ids.push_back(GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid));
   table_ids.push_back(GetPgsqlTableId(database_oid, kPgPublicationOid));
+  // As CDCServiceImpl::GetStreamableCatalogTables.
+  if (FLAGS_TEST_cdcsdk_enable_cdc_table) {
+    AppendCdcTableCatalogTableIds(database_oid, &table_ids);
+  }
   return table_ids;
 }
 
@@ -812,6 +839,15 @@ bool DetectsPublicationChangesImplicitly(
          FLAGS_cdc_enable_dynamic_schema_changes &&
          IsLogicalReplicationStreamCreationRequest(req, namespace_name) &&
          !IsNotificationSlotCreationRequest(req, namespace_name);
+}
+
+// Whether the request creates a replication slot in a database whose changes are written to a
+// CDC table. Such a slot has no tables of its own, see SysCDCStreamEntryPB.
+bool IsCdcTableUserSlotCreationRequest(
+    const CreateCDCStreamRequestPB& req, const std::string& namespace_name) {
+  return FLAGS_TEST_cdcsdk_enable_cdc_table && namespace_name != kYbSystemDbName &&
+         req.has_cdcsdk_ysql_replication_slot_name() &&
+         IsLogicalReplicationStreamCreationRequest(req, namespace_name);
 }
 
 // A table of that name that the user created would otherwise only fail the pollers, in the logs
@@ -1341,12 +1377,13 @@ Status CatalogManager::CreateNewCDCStreamForNamespace(
   bool is_publications_bound_stream_req;
   bool has_bound_publication;
 
+  bool is_cdc_table_user_slot = false;
   if (FLAGS_TEST_cdcsdk_enable_cdc_table) {
     auto namespace_name = VERIFY_RESULT(FindNamespaceById(namespace_id))->name();
-    if (namespace_name != kYbSystemDbName &&
-        IsLogicalReplicationStreamCreationRequest(req, namespace_name)) {
-      // Created before the tables of the stream are collected, so that the exclusion in
-      // IsInternalTableToBeExcludedFromCDCSDKStream applies to it.
+    if (IsCdcTableUserSlotCreationRequest(req, namespace_name)) {
+      is_cdc_table_user_slot = true;
+      // Created before the tables in the scope of the slot are collected, so that the exclusion
+      // in IsInternalTableToBeExcludedFromCDCSDKStream applies to it.
       RETURN_NOT_OK(CreateCdcChangesTableIfNotExists(
           *this, namespace_name,
           rpc ? rpc->GetClientDeadline()
@@ -1463,7 +1500,21 @@ Status CatalogManager::CreateNewCDCStreamForNamespace(
     table_ids.push_back(table->id());
   }
 
-  if (detect_publication_changes_implicitly) {
+  // Held until the record of the slot exists, or its creation has failed.
+  CdcsdkManager::CdcTableLock cdc_table_lock;
+  if (is_cdc_table_user_slot) {
+    // The tables collected above are the scope of the slot, and not its tables: it has none. The
+    // internal stream of the database gets the ones it does not have yet, with their retention
+    // barriers, and they are polled from here on. All of that is in place before the slot gets
+    // the time it starts from, in CreateNewCdcsdkStream.
+    const bool scope_is_all_tables =
+        !(has_bound_publication &&
+          !req.cdcsdk_stream_create_options().bound_publication_all_tables());
+    cdc_table_lock = VERIFY_RESULT(cdcsdk_manager_->PrepareReplicationSlot(
+        namespace_id, scope_is_all_tables ? std::nullopt : std::make_optional(table_ids), rpc,
+        epoch));
+    table_ids.clear();
+  } else if (detect_publication_changes_implicitly) {
     auto catalog_table_ids =
         VERIFY_RESULT(GetCatalogTableIdsPolledByLogicalReplication(namespace_id));
     table_ids.insert(table_ids.end(), catalog_table_ids.begin(), catalog_table_ids.end());
@@ -1477,8 +1528,16 @@ Status CatalogManager::CreateNewCDCStreamForNamespace(
 
   VLOG_WITH_FUNC(1) << Format("Creating CDCSDK stream for $0 tables", table_ids.size());
 
-  return CreateNewCdcsdkStream(
-      req, table_ids, namespace_id, detect_publication_changes_implicitly, resp, epoch, rpc);
+  RETURN_NOT_OK(CreateNewCdcsdkStream(
+      req, table_ids, namespace_id, detect_publication_changes_implicitly, is_cdc_table_user_slot,
+      resp, epoch, rpc));
+  if (is_cdc_table_user_slot) {
+    // The slot exists either way. The CDC bg task does this if it fails here.
+    WARN_NOT_OK(
+        cdcsdk_manager_->ReplicationSlotCreated(cdc_table_lock, epoch),
+        "Failed to refresh the CDC table poller registry for a new replication slot");
+  }
+  return Status::OK();
 }
 
 xrepl::StreamId CatalogManager::GenerateNewXreplStreamId() {
@@ -1500,8 +1559,8 @@ void CatalogManager::RecoverXreplStreamId(const xrepl::StreamId& stream_id) {
 Status CatalogManager::CreateNewCdcsdkStream(
     const CreateCDCStreamRequestPB& req, const std::vector<TableId>& table_ids,
     const std::optional<const NamespaceId>& namespace_id,
-    bool detect_publication_changes_implicitly, CreateCDCStreamResponsePB* resp,
-    const LeaderEpoch& epoch, rpc::RpcContext* rpc) {
+    bool detect_publication_changes_implicitly, bool is_cdc_table_user_slot,
+    CreateCDCStreamResponsePB* resp, const LeaderEpoch& epoch, rpc::RpcContext* rpc) {
   VLOG_WITH_FUNC(1) << "table_ids: " << AsString(table_ids)
                     << ", namespace_id: " << AsString(namespace_id);
 
@@ -1722,6 +1781,11 @@ Status CatalogManager::CreateNewCdcsdkStream(
     metadata->set_cdcsdk_ysql_include_new_tables(create_options.bound_publication_all_tables());
   }
   metadata->set_cdcsdk_disable_dynamic_table_addition(disable_dynamic_tables);
+
+  if (is_cdc_table_user_slot) {
+    DCHECK(table_ids.empty());
+    metadata->set_cdc_table_user_slot(true);
+  }
 
   if (FLAGS_ysql_yb_allow_replication_slot_lsn_types &&
       req.has_cdcsdk_ysql_replication_slot_name() && req.has_cdcsdk_stream_create_options()) {
@@ -2010,7 +2074,8 @@ Status CatalogManager::FlushCDCSDKRetentionBarrierBatch(
     std::vector<scoped_refptr<TableInfo>>* current_batch, rpc::RpcContext* rpc,
     const LeaderEpoch& epoch, const xrepl::StreamId& stream_id, bool has_consistent_snapshot_option,
     bool require_history_cutoff, CoarseTimePoint deadline, UseAlterTableThrottler use_throttler,
-    const std::unordered_set<TableId>& tables_to_skip_cdc_state_update) {
+    const std::unordered_set<TableId>& tables_to_skip_cdc_state_update,
+    const CdcTableHistoryDecision* history_decision) {
   if (current_batch->empty()) {
     return Status::OK();
   }
@@ -2043,7 +2108,15 @@ Status CatalogManager::FlushCDCSDKRetentionBarrierBatch(
     alter_table_req.set_wal_retention_secs(FLAGS_cdc_wal_retention_time_secs);
     if (has_consistent_snapshot_option) {
       alter_table_req.set_cdc_sdk_stream_id(stream_id.ToString());
-      alter_table_req.set_cdc_sdk_require_history_cutoff(require_history_cutoff);
+      if (history_decision) {
+        // Per table: the tablet remembers what is asked for here, and goes by it from then on.
+        alter_table_req.set_cdc_sdk_require_history_cutoff(
+            history_decision->tables_requiring_history.contains(table->id()));
+        alter_table_req.set_cdc_sdk_history_retention_decision_time(
+            history_decision->time.ToUint64());
+      } else {
+        alter_table_req.set_cdc_sdk_require_history_cutoff(require_history_cutoff);
+      }
     }
     AlterTableResponsePB alter_table_resp;
     Status s = this->AlterTableWithBatchTracker(
@@ -2079,7 +2152,8 @@ Status CatalogManager::SetAllCDCSDKRetentionBarriers(
     rpc::RpcContext* rpc, const LeaderEpoch& epoch, const std::vector<TableId>& table_ids,
     const xrepl::StreamId& stream_id, const bool has_consistent_snapshot_option,
     const bool require_history_cutoff, UseAlterTableThrottler use_throttler,
-    const std::unordered_set<TableId>& tables_to_skip_cdc_state_update) {
+    const std::unordered_set<TableId>& tables_to_skip_cdc_state_update,
+    const CdcTableHistoryDecision* history_decision) {
   VLOG_WITH_FUNC(4) << "Setting All retention barriers for stream: " << stream_id;
 
   // Dispatch the per-table AlterTable() calls in batches. After each batch we wait for all of
@@ -2092,7 +2166,9 @@ Status CatalogManager::SetAllCDCSDKRetentionBarriers(
   const bool single_batch_mode = (raw_batch_size <= 0);
   const int32_t batch_size =
       single_batch_mode ? std::numeric_limits<int32_t>::max() : raw_batch_size;
-  const auto deadline = rpc->GetClientDeadline();
+  // No RPC when the CDC bg task adds a table to the internal stream of a database with a CDC table.
+  const auto deadline =
+      rpc ? rpc->GetClientDeadline() : CoarseMonoClock::now() + FLAGS_master_rpc_timeout_ms * 1ms;
 
   // Tables accumulated for the current batch. Cleared after each flush.
   std::vector<scoped_refptr<TableInfo>> current_batch;
@@ -2114,7 +2190,8 @@ Status CatalogManager::SetAllCDCSDKRetentionBarriers(
     if (static_cast<int32_t>(current_batch.size()) >= batch_size) {
       RETURN_NOT_OK(FlushCDCSDKRetentionBarrierBatch(
           &current_batch, rpc, epoch, stream_id, has_consistent_snapshot_option,
-          require_history_cutoff, deadline, use_throttler, tables_to_skip_cdc_state_update));
+          require_history_cutoff, deadline, use_throttler, tables_to_skip_cdc_state_update,
+          history_decision));
     }
   }
   RETURN_NOT_OK(TEST_CDCSDKFailCreateStreamRequestIfNeeded(
@@ -2122,7 +2199,7 @@ Status CatalogManager::SetAllCDCSDKRetentionBarriers(
   // Final partial batch (also handles the single_batch_mode case where nothing flushed yet).
   RETURN_NOT_OK(FlushCDCSDKRetentionBarrierBatch(
       &current_batch, rpc, epoch, stream_id, has_consistent_snapshot_option, require_history_cutoff,
-      deadline, use_throttler, tables_to_skip_cdc_state_update));
+      deadline, use_throttler, tables_to_skip_cdc_state_update, history_decision));
 
   return Status::OK();
 }
@@ -2311,6 +2388,20 @@ Status CatalogManager::PopulateCDCStateTableOnNewTableCreation(
     return status;
   }
 
+  if (FLAGS_TEST_cdcsdk_enable_cdc_table) {
+    // The table counts as a table of these streams from now on, and not only once the CDC bg task
+    // has added it to them. Otherwise a table that is dropped before that is deleted at once
+    // rather than hidden, along with the changes that the CDC table pollers have not read. That
+    // is what happens to the table that a rewrite makes when the next statement rewrites it
+    // again.
+    LockGuard lock(mutex_);
+    for (const auto& stream : streams) {
+      if (IsCdcLogicalReplicationStream(*stream)) {
+        cdcsdk_tables_to_stream_map_[table->id()].insert(stream->StreamId());
+      }
+    }
+  }
+
   TEST_SYNC_POINT("PopulateCDCStateTableOnNewTableCreation::End");
   return Status::OK();
 }
@@ -2340,6 +2431,11 @@ Status CatalogManager::AlterPublicationAddTables(
   std::vector<std::pair<CDCStreamInfoPtr, std::vector<TableId>>> streams_to_update;
   std::shared_ptr<CdcsdkPublicationDdlStateInfo> ddl_state;
   SysCdcsdkPublicationDdlStateEntryPB ddl_state_pb;
+
+  // With a CDC table, the tables go to the internal stream of the database, which CdcsdkManager
+  // also takes tables out of. From the record of this DDL being registered until its tables are
+  // in the stream, it must not find a table of this DDL in the stream and take it out.
+  const auto cdc_table_lock = cdcsdk_manager_->LockInternalStreams();
 
   bool ddl_state_persisted = false;
   auto se_abort = CancelableScopeExit([this, &ddl_state, &ddl_state_persisted, &epoch] {
@@ -2378,6 +2474,7 @@ Status CatalogManager::AlterPublicationAddTables(
           *existing, tables_to_add, publication_name);
     }
 
+    bool has_cdc_table_user_slot = false;
     for (const auto& [stream_id, stream_info] : cdc_stream_map_) {
       auto l = stream_info->LockForRead();
       if (l->namespace_id() != namespace_id || l->pb.state() != SysCDCStreamEntryPB::ACTIVE) {
@@ -2386,6 +2483,13 @@ Status CatalogManager::AlterPublicationAddTables(
       // Only the streams bound to this publication are concerned.
       if (!l->pb.cdcsdk_ysql_publications_bound_stream() ||
           l->pb.cdcsdk_ysql_bound_publication_name() != publication_name) {
+        continue;
+      }
+
+      // A replication slot of a database with a CDC table has no tables. The tables that enter its
+      // scope go to the internal stream of the database, below.
+      if (l->pb.cdc_table_user_slot()) {
+        has_cdc_table_user_slot = true;
         continue;
       }
 
@@ -2416,6 +2520,33 @@ Status CatalogManager::AlterPublicationAddTables(
 
       if (!tables_not_in_stream.empty()) {
         streams_to_update.emplace_back(stream_info, std::move(tables_not_in_stream));
+      }
+    }
+
+    if (has_cdc_table_user_slot) {
+      const auto internal_stream = FindCdcTableInternalStreamUnlocked(namespace_id);
+      SCHECK_FORMAT(
+          internal_stream, IllegalState, "No internal stream for the CDC table of namespace $0",
+          namespace_id);
+      auto l = internal_stream->LockForRead();
+      std::vector<TableId> tables_not_in_stream;
+      for (const auto& table_id : tables_to_add) {
+        if (std::ranges::find(l->table_id(), table_id) != l->table_id().end()) {
+          continue;
+        }
+        auto table_info = GetTableInfoUnlocked(table_id);
+        SCHECK_FORMAT(
+            table_info != nullptr, NotFound, "Table $0 of publication $1 not found", table_id,
+            publication_name);
+        if (IsTableEligibleForCDCSDKStream(
+                table_info, table_info->LockForRead(), /*check_schema=*/true,
+                l->pb.allow_tables_without_primary_key(),
+                /*allow_cdc_used_syscatalog_tables=*/false)) {
+          tables_not_in_stream.push_back(table_id);
+        }
+      }
+      if (!tables_not_in_stream.empty()) {
+        streams_to_update.emplace_back(internal_stream, std::move(tables_not_in_stream));
       }
     }
 
@@ -2457,8 +2588,13 @@ Status CatalogManager::AlterPublicationAddTables(
                       << publication_name << " to stream " << stream->StreamId();
     VLOG_WITH_FUNC(2) << "Tables being added: " << AsString(table_ids);
     // Not throttled: this runs inside the DDL and has to finish within its deadline.
-    RETURN_NOT_OK(SetupTablesAdditionInPublication(
-        stream, table_ids, rpc, epoch, UseAlterTableThrottler::kFalse));
+    if (stream->LockForRead()->pb.cdc_table_internal_stream()) {
+      RETURN_NOT_OK(cdcsdk_manager_->AddTablesToInternalStream(
+          cdc_table_lock, stream, table_ids, rpc, epoch, UseAlterTableThrottler::kFalse));
+    } else {
+      RETURN_NOT_OK(SetupTablesAdditionInPublication(
+          stream, table_ids, rpc, epoch, UseAlterTableThrottler::kFalse));
+    }
   }
 
   TEST_SYNC_POINT("AlterPublicationAddTables::BeforeAwaitingCommit");
@@ -2473,8 +2609,12 @@ Status CatalogManager::AlterPublicationAddTables(
 
 Status CatalogManager::SetupTablesAdditionInPublication(
     const CDCStreamInfoPtr& stream, const std::vector<TableId>& table_ids, rpc::RpcContext* rpc,
-    const LeaderEpoch& epoch, UseAlterTableThrottler use_throttler) {
+    const LeaderEpoch& epoch, UseAlterTableThrottler use_throttler,
+    const CdcTableHistoryDecision* history_decision) {
   const auto& stream_id = stream->StreamId();
+  SCHECK_EQ(
+      stream->LockForRead()->pb.cdc_table_internal_stream(), history_decision != nullptr,
+      IllegalState, Format("History decision for stream $0", stream_id));
 
   bool require_replica_identity_map;
   {
@@ -2519,7 +2659,9 @@ Status CatalogManager::SetupTablesAdditionInPublication(
     SCHECK_FORMAT(
         !table->is_system(), NotSupported, "Sys catalog table $0 is not supported", table_id);
     bool table_require_history_cutoff = false;
-    if (require_replica_identity_map) {
+    if (history_decision) {
+      table_require_history_cutoff = history_decision->tables_requiring_history.contains(table_id);
+    } else if (require_replica_identity_map) {
       auto schema = VERIFY_RESULT(table->GetSchema());
       auto replica_identity = schema.table_properties().replica_identity();
       table_require_history_cutoff = replica_identity != PgReplicaIdentity::CHANGE &&
@@ -2529,7 +2671,9 @@ Status CatalogManager::SetupTablesAdditionInPublication(
     require_history_cutoff |= table_require_history_cutoff;
     if (!VERIFY_RESULT(SharesColocatedTabletWithAnyOf(*table, stream_table_ids))) {
       tables_skipping_none.push_back(table_id);
-    } else if (table_require_history_cutoff) {
+    } else if (table_require_history_cutoff || history_decision) {
+      // With a decision, also a table that does not need its history: its tablet may remember
+      // an earlier decision that it did.
       tables_skipping_cdc_state.insert(table_id);
     }
   }
@@ -2544,7 +2688,7 @@ Status CatalogManager::SetupTablesAdditionInPublication(
       barrier_table_ids.end(), tables_skipping_cdc_state.begin(), tables_skipping_cdc_state.end());
   RETURN_NOT_OK(SetAllCDCSDKRetentionBarriers(
       rpc, epoch, barrier_table_ids, stream_id, /*has_consistent_snapshot_option=*/true,
-      require_history_cutoff, use_throttler, tables_skipping_cdc_state));
+      require_history_cutoff, use_throttler, tables_skipping_cdc_state, history_decision));
 
   // Every tablet must now have a cdc_state row with a valid checkpoint: the AlterTable callback
   // wrote it, or the stream already had it. Fetch only those rows rather than scanning cdc_state.
@@ -2915,6 +3059,10 @@ Status CatalogManager::FindCDCSDKStreamsForAddedTables(
   }
 
   for (const auto& [stream_id, stream_info] : cdc_stream_map_) {
+    if (stream_info->LockForRead()->pb.cdc_table_user_slot()) {
+      continue;
+    }
+
     auto const unprocessed_tables =
         FindOrNull(namespace_to_unprocessed_table_map, stream_info->namespace_id());
     if (!unprocessed_tables) {
@@ -3011,6 +3159,11 @@ bool CatalogManager::CDCSDKStreamTakesNewTable(
     const CDCStreamInfo& stream, const TableInfo& table,
     const std::unordered_set<uint32_t>* stream_pg_table_oids) const {
   auto ltm = stream.LockForRead();
+  // The internal stream of its database takes the table in its place, as the publications bound
+  // stream that it is.
+  if (ltm->pb.cdc_table_user_slot()) {
+    return false;
+  }
   if (!ltm->pb.cdcsdk_ysql_publications_bound_stream() ||
       ltm->pb.cdcsdk_ysql_include_new_tables()) {
     return true;
@@ -3491,6 +3644,11 @@ bool CatalogManager::IsCdcLogicalReplicationStream(const CDCStreamInfo& stream) 
 }
 
 bool CatalogManager::StreamRequiresReplicaIdentityMap(const CDCStreamInfo& stream) const {
+  // Its pollers are told the replica identity of a table as of the commit time of each change,
+  // see CdcTablePolledTablePB::replica_identities.
+  if (stream.LockForRead()->pb.cdc_table_internal_stream()) {
+    return false;
+  }
   if (IsCdcLogicalReplicationStream(stream)) {
     return true;
   }
@@ -3934,6 +4092,13 @@ Status CatalogManager::CleanUpAbortedPublicationDdlStates(const LeaderEpoch& epo
         continue;
       }
 
+      // A table that this DDL added to the internal stream of a database with a CDC table can be
+      // in the scope of a slot that was created since, for another reason. CdcsdkManager takes
+      // it out once it is in no scope.
+      if (stream->LockForRead()->pb.cdc_table_internal_stream()) {
+        continue;
+      }
+
       std::vector<TableId> table_ids(
           stream_tables.table_id().begin(), stream_tables.table_id().end());
       RETURN_NOT_OK_PREPEND(
@@ -3996,10 +4161,179 @@ Status CatalogManager::RollbackTablesAdditionInPublication(
   return Status::OK();
 }
 
+CDCStreamInfoPtr CatalogManager::FindCdcTableInternalStreamUnlocked(
+    const NamespaceId& namespace_id) const {
+  for (const auto& [_, stream] : cdc_stream_map_) {
+    auto l = stream->LockForRead();
+    if (l->pb.cdc_table_internal_stream() && l->namespace_id() == namespace_id &&
+        !l->started_deleting()) {
+      return stream;
+    }
+  }
+  return nullptr;
+}
+
+Result<CDCStreamInfoPtr> CatalogManager::CreateCdcTableInternalStream(
+    const NamespaceId& namespace_id, const LeaderEpoch& epoch) {
+  RETURN_NOT_OK(CreateCdcStateTableIfNotFound(epoch));
+
+  const auto stream_id = GenerateNewXreplStreamId();
+  auto se_recover_stream_id =
+      CancelableScopeExit([this, &stream_id] { RecoverXreplStreamId(stream_id); });
+
+  auto stream = make_scoped_refptr<CDCStreamInfo>(stream_id);
+  {
+    auto l = stream->LockForWrite();
+    auto& pb = l.mutable_data()->pb;
+    pb.set_namespace_id(namespace_id);
+    // The options of a stream that is created for a replication slot.
+    const std::array<std::pair<const char*, std::string>, 4> options = {{
+        {cdc::kIdType, cdc::kNamespaceId},
+        {cdc::kRecordFormat, CDCRecordFormat_Name(cdc::CDCRecordFormat::PROTO)},
+        {cdc::kSourceType, CDCRequestSource_Name(cdc::CDCRequestSource::CDCSDK)},
+        {cdc::kCheckpointType, CDCCheckpointType_Name(cdc::CDCCheckpointType::EXPLICIT)},
+    }};
+    for (const auto& [key, value] : options) {
+      auto* option = pb.add_options();
+      option->set_key(key);
+      option->set_value(value);
+    }
+    pb.set_state(SysCDCStreamEntryPB::ACTIVE);
+    // An output plugin is what makes a stream a logical replication stream, which this one has
+    // to be for its tables to be treated like those of a replication slot. It has no slot name:
+    // it is not a replication slot, and is not listed as one.
+    pb.set_cdcsdk_ysql_replication_slot_plugin_name(kCdcTableInternalStreamPluginName);
+    pb.set_allow_tables_without_primary_key(FLAGS_ysql_yb_cdcsdk_stream_tables_without_primary_key);
+    pb.set_detect_publication_changes_implicitly(true);
+    pb.set_cdcsdk_ysql_publications_bound_stream(true);
+    pb.set_cdcsdk_ysql_include_new_tables(false);
+    pb.set_cdc_table_internal_stream(true);
+    // What makes it a consistent snapshot stream. The row in cdc_state of a tablet that is created
+    // for a table of the stream starts from this time, see PopulateCDCStateTableOnNewTableCreation.
+    pb.mutable_cdcsdk_stream_metadata()->set_snapshot_time(Clock()->Now().ToUint64());
+    pb.mutable_cdcsdk_stream_metadata()->set_consistent_snapshot_option(
+        CDCSDKSnapshotOption::NOEXPORT_SNAPSHOT);
+    pb.set_stream_creation_time(GetCurrentTimeMicros());
+    RETURN_NOT_OK_PREPEND(
+        sys_catalog_->Upsert(epoch, stream),
+        Format("Failed to persist the internal stream of namespace $0", namespace_id));
+    l.Commit();
+  }
+  {
+    LockGuard lock(mutex_);
+    cdc_stream_map_[stream_id] = stream;
+  }
+  se_recover_stream_id.Cancel();
+  LOG(INFO) << "Created the internal stream for the CDC table of namespace " << namespace_id
+            << ": " << stream->ToString();
+  return stream;
+}
+
+Status CatalogManager::AddCatalogTablesToCdcTableInternalStream(
+    const CDCStreamInfoPtr& stream, const LeaderEpoch& epoch) {
+  const auto& stream_id = stream->StreamId();
+  const auto catalog_table_ids =
+      VERIFY_RESULT(GetCatalogTableIdsPolledByLogicalReplication(stream->namespace_id()));
+  // Any of them does: the barrier is set on the sys catalog tablet.
+  auto catalog_table = GetTableInfo(catalog_table_ids.front());
+  SCHECK_FORMAT(catalog_table, NotFound, "Table $0 not found", catalog_table_ids.front());
+
+  const auto start_ht = master_->clock()->Now();
+  RETURN_NOT_OK(SetAllInitialCDCSDKRetentionBarriersOnCatalogTable(catalog_table, stream_id));
+  // Not older than start_ht: a row from an earlier use of the stream is not the one that was
+  // asked for.
+  RETURN_NOT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        auto entry = VERIFY_RESULT(cdc_state_table_->TryFetchEntry(
+            {kSysCatalogTabletId, stream_id},
+            cdc::CDCStateTableEntrySelector().IncludeCheckpoint().IncludeCDCSDKSafeTime()));
+        return entry && entry->checkpoint && *entry->checkpoint != OpId::Invalid() &&
+               entry->cdc_sdk_safe_time && HybridTime(*entry->cdc_sdk_safe_time) >= start_ht;
+      },
+      60s, "Waiting for the sys catalog retention barrier", 100ms /* initial_delay */,
+      1 /* delay_multiplier */));
+
+  {
+    auto l = stream->LockForWrite();
+    SCHECK_FORMAT(!l->started_deleting(), IllegalState, "Stream $0 is being deleted", stream_id);
+    auto& pb = l.mutable_data()->pb;
+    for (const auto& table_id : catalog_table_ids) {
+      if (std::ranges::find(pb.table_id(), table_id) == pb.table_id().end()) {
+        pb.add_table_id(table_id);
+      }
+    }
+    RETURN_NOT_OK(sys_catalog_->Upsert(epoch, stream));
+    l.Commit();
+  }
+  LockGuard lock(mutex_);
+  for (const auto& table_id : catalog_table_ids) {
+    cdcsdk_tables_to_stream_map_[table_id].insert(stream_id);
+  }
+  return Status::OK();
+}
+
+Status CatalogManager::UpdateCdcTableInternalSlotEntry(
+    const xrepl::StreamId& stream_id, const std::vector<xrepl::StreamId>& slot_ids,
+    std::optional<HybridTime> initial_restart_time) {
+  const cdc::CDCStateTableKey key{kCDCSDKSlotEntryTabletId, stream_id};
+  const auto existing = VERIFY_RESULT(cdc_state_table_->TryFetchEntry(
+      key, cdc::CDCStateTableEntrySelector().IncludeRecordIdCommitTime()));
+
+  auto restart_time = initial_restart_time.value_or(HybridTime::kMax);
+  for (const auto& slot_id : slot_ids) {
+    const auto entry = VERIFY_RESULT(cdc_state_table_->TryFetchEntry(
+        {kCDCSDKSlotEntryTabletId, slot_id},
+        cdc::CDCStateTableEntrySelector().IncludeRecordIdCommitTime()));
+    // A slot that is being created has no entry yet. It starts after every slot that has one.
+    if (entry && entry->record_id_commit_time) {
+      restart_time = std::min(restart_time, HybridTime(*entry->record_id_commit_time));
+    }
+  }
+  if (restart_time == HybridTime::kMax) {
+    return existing ? cdc_state_table_->DeleteEntries({key}) : Status::OK();
+  }
+  if (existing && existing->record_id_commit_time &&
+      *existing->record_id_commit_time == restart_time.ToUint64()) {
+    return Status::OK();
+  }
+  VLOG_WITH_FUNC(1) << "Restart time of internal stream " << stream_id << ": " << restart_time;
+  return cdc_state_table_->UpsertEntries({MakeSlotEntry(stream_id, restart_time.ToUint64())});
+}
+
+Status CatalogManager::RemoveCatalogTablesFromCdcTableInternalStream(
+    const CDCStreamInfoPtr& stream, const LeaderEpoch& epoch) {
+  const auto& stream_id = stream->StreamId();
+  const auto catalog_table_ids =
+      VERIFY_RESULT(GetCatalogTableIdsPolledByLogicalReplication(stream->namespace_id()));
+  {
+    auto l = stream->LockForWrite();
+    auto& pb = l.mutable_data()->pb;
+    for (const auto& table_id : catalog_table_ids) {
+      auto it = std::ranges::find(*pb.mutable_table_id(), table_id);
+      if (it != pb.mutable_table_id()->end()) {
+        pb.mutable_table_id()->erase(it);
+      }
+    }
+    RETURN_NOT_OK(sys_catalog_->Upsert(epoch, stream));
+    l.Commit();
+  }
+  {
+    LockGuard lock(mutex_);
+    for (const auto& table_id : catalog_table_ids) {
+      cdcsdk_tables_to_stream_map_[table_id].erase(stream_id);
+    }
+  }
+  // Without the row, nothing holds the barrier of the stream on the sys catalog tablet.
+  return cdc_state_table_->DeleteEntries({{kSysCatalogTabletId, stream_id}});
+}
+
 Status CatalogManager::DeletePublicationDdlState(
     const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, const LeaderEpoch& epoch) {
   {
     auto l = state->LockForWrite();
+    // Before the record goes: once it is gone, this time is what tells CdcsdkManager that the
+    // changes of the DDL to the catalog may not have been applied to the polled tables yet.
+    cdcsdk_manager_->PublicationDdlFinished(l->pb.namespace_id());
     RETURN_NOT_OK(sys_catalog_->Delete(epoch, state));
     l.Commit();
   }
@@ -4823,6 +5157,17 @@ Status CatalogManager::GetCDCStream(
 
   for (auto& table_id : stream_lock->table_id()) {
     stream_info->add_table_id(table_id);
+  }
+  // An internal stream of a CDC table polls a table from when it enters a scope, which can be
+  // before the CDC bg task adds it to table_id, and after a master failover in between. The CDC
+  // service takes the tablets it serves to the stream from these tables.
+  if (stream_lock->pb.cdc_table_internal_stream()) {
+    for (const auto& polled_table : stream_lock->pb.cdc_table_polled_tables().tables()) {
+      if (std::ranges::find(stream_lock->table_id(), polled_table.table_id()) ==
+          stream_lock->table_id().end()) {
+        stream_info->add_table_id(polled_table.table_id());
+      }
+    }
   }
 
   if (stream_lock->pb.unqualified_table_id_size() > 0) {
@@ -7047,7 +7392,7 @@ bool CatalogManager::IsTablePartOfCDCStreamUsingPubRefresh(const TableId& table_
         auto s = stream_info->LockForRead();
 
         // This function should only be called for tables with logical replication streams.
-        DCHECK(s->pb.has_cdcsdk_ysql_replication_slot_name());
+        DCHECK(s->pb.has_cdcsdk_ysql_replication_slot_name() || s->pb.cdc_table_internal_stream());
 
         if (!s->is_deleting() && (!s->pb.has_detect_publication_changes_implicitly() ||
                                   !s->pb.detect_publication_changes_implicitly())) {
@@ -7102,10 +7447,22 @@ Result<bool> CatalogManager::AreCdcLogicalReplicationStreams(
 }
 
 Result<HybridTime> CatalogManager::GetMinRestartTimeAcrossSlots(
-    const std::unordered_set<xrepl::StreamId>& stream_ids) {
+    const std::unordered_set<xrepl::StreamId>& stream_ids, const TableId& hidden_table_id) {
   TEST_SYNC_POINT("GetMinRestartTimeAcrossSlots::BeforeSlotEntryRead");
   HybridTime min_restart_time_across_all_slots;
   for (const auto& stream_id : stream_ids) {
+    CDCStreamInfoPtr stream;
+    {
+      SharedLock lock(mutex_);
+      stream = FindPtrOrNull(cdc_stream_map_, stream_id);
+    }
+    if (stream) {
+      const auto time = cdcsdk_manager_->GetTimeDoneWithHiddenTable(*stream, hidden_table_id);
+      if (time) {
+        min_restart_time_across_all_slots = std::min(min_restart_time_across_all_slots, *time);
+        continue;
+      }
+    }
     auto entry_opt = VERIFY_RESULT(cdc_state_table_->TryFetchEntry(
         {kCDCSDKSlotEntryTabletId, stream_id},
         cdc::CDCStateTableEntrySelector().IncludeRecordIdCommitTime()));
@@ -7661,7 +8018,8 @@ Status CatalogManager::DoProcessCDCSDKTabletDeletion(
     // Read cdc_state outside mutex_: a stalled read must not block catalog operations.
     HybridTime min_restart_time_across_slots = HybridTime::kInvalid;
     if (are_cdc_logical_replication_streams) {
-      min_restart_time_across_slots = VERIFY_RESULT(GetMinRestartTimeAcrossSlots(stream_ids));
+      min_restart_time_across_slots =
+          VERIFY_RESULT(GetMinRestartTimeAcrossSlots(stream_ids, hidden_tablet.table_id_));
     }
 
     size_t count_tablet_streams_to_delete = 0;
@@ -7812,7 +8170,8 @@ Status CatalogManager::DoProcessCDCSDKColocatedTableDeletion(
     // Read cdc_state outside mutex_: a stalled read must not block catalog operations.
     HybridTime min_restart_time_across_slots = HybridTime::kInvalid;
     if (are_cdc_logical_replication_streams) {
-      min_restart_time_across_slots = VERIFY_RESULT(GetMinRestartTimeAcrossSlots(stream_ids));
+      min_restart_time_across_slots =
+          VERIFY_RESULT(GetMinRestartTimeAcrossSlots(stream_ids, table_id));
     }
 
     if (has_unprocessed_streams) {

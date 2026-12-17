@@ -36,6 +36,7 @@ package yb.cdc;
 option java_package = "org.yb.cdc";
 
 import "yb/common/common_net.proto";
+import "yb/common/common_types.proto";
 import "yb/common/value.proto";
 import "yb/rpc/lightweight_message.proto";
 
@@ -102,12 +103,20 @@ message CdcTablePollerPositionPB {
   int64 safe_hybrid_time = 3;
 }
 
-// A tablet that came out of a split, and the position its poller starts from: the one that the
-// poller of its parent reported. The parent's poller is told about the split wherever it is in the
-// parent's WAL, and the rest of that WAL is only read through the children, which have a copy.
+// A tablet whose poller does not start from the tablet's own row in cdc_state alone.
+// - A tablet that came out of a split starts from the position that the poller of its parent
+//   reported, which the master knows until its leader changes.
+// - A tablet of a table that was added to a publication has a safe time only: the changes that
+//   committed before the table was published are not wanted.
+// - A tablet that came out of a split starts no earlier than the rows in cdc_state of the tablets
+//   it descends from, while they exist. Its own row is a copy of its parent's from when the split
+//   was registered, and the parent's row, with the history kept from it, can have moved on before
+//   the split was applied.
 message CdcTableTabletStartPB {
   string tablet_id = 1;
+  // Not set if the tablet only has ancestors.
   CdcTablePollerPositionPB position = 2;
+  repeated string split_ancestor_tablet_ids = 3;
 }
 
 // Sent by a tserver to the master while one of its pollers is being told by the CDC service that
@@ -117,6 +126,32 @@ message CdcTableSplitReportPB {
   string tablet_id = 2;
   // What the poller has applied.
   CdcTablePollerPositionPB position = 3;
+}
+
+// A polled table, for what its pollers put in their GetChanges requests.
+message CdcTablePolledTableInfoPB {
+  string table_id = 1;
+  // In the order of from_time. Covers every commit time that a poller of the table can ask for.
+  repeated PgReplicaIdentityFromTimePB replica_identities = 2;
+  // Those of CdcTableStreamEntryPB::tablet_ids that hold the table.
+  repeated string tablet_ids = 3;
+}
+
+// How far the catalog changes of a database have been applied to the registry. Sent with every
+// heartbeat response to a tserver that has, or is being sent, the registry they were applied to.
+message CdcTableCatalogSafeTimePB {
+  string stream_id = 1;
+  // Hybrid time. Every change to the catalog that committed at or before it is in the registry:
+  // the tables that are polled, and their replica identities. A poller of a table does not ask
+  // for the changes that commit after it, since the replica identity that they have to be read
+  // with may not be known yet.
+  fixed64 safe_time = 2;
+}
+
+message CdcTableCatalogSafeTimesPB {
+  // The version of the registry that the times hold for.
+  uint64 registry_version = 1;
+  repeated CdcTableCatalogSafeTimePB safe_times = 2;
 }
 
 // A column of a before or after image of the CDC table, with its value as the CDC service sends it
@@ -141,17 +176,22 @@ message CdcTableStreamEntryPB {
   string namespace_id = 2;
   // DocDB table id of pg_yb_cdc_changes in this database.
   string cdc_table_id = 3;
-  // Tables of the stream that belong to a publication. Changes of other tables are not written.
+  // The tables that are polled: those of the stream that belong to a publication, and those that
+  // left their last publication and still have changes to be read from before they did. Changes
+  // of other tables are not written.
   repeated string published_table_ids = 4;
-  // Tablets of the published tables. Each is polled by the tserver hosting its leader. A split
+  // Tablets of the polled tables. Each is polled by the tserver hosting its leader. A split
   // tablet stays here until its poller has reported the split, and both its children replace it in
   // the same registry version: the CDC safe time is the minimum over these tablets, and must not
   // be computed without the key range of either child.
   repeated string tablet_ids = 5;
   // Whether the sys catalog tablet is polled for this stream.
   bool poll_sys_catalog = 6;
-  // For those of tablet_ids that replaced a split tablet.
+  // For those of tablet_ids that replaced a split tablet, or whose table was added to a
+  // publication after the stream was created.
   repeated CdcTableTabletStartPB tablet_starts = 7;
+  // One for each of published_table_ids.
+  repeated CdcTablePolledTableInfoPB polled_tables = 8;
 }
 
 // Sent by the master to the tservers in the heartbeat response.

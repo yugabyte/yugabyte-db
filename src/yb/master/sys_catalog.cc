@@ -1265,10 +1265,11 @@ Result<shared_ptr<TablespaceIdToReplicationInfoMap>> SysCatalogTable::ReadPgTabl
   return tablespace_map;
 }
 
-Result<PgPublicationInfoMap> SysCatalogTable::ReadPgPublicationInfo(const uint32_t database_oid) {
+Result<PgPublicationInfoMap> SysCatalogTable::ReadPgPublicationInfo(
+    const uint32_t database_oid, const ReadHybridTime& read_time) {
   TRACE_EVENT0("master", "ReadPgPublicationInfo");
 
-  auto read_data = VERIFY_RESULT(TableReadData(database_oid, kPgPublicationOid, ReadHybridTime()));
+  auto read_data = VERIFY_RESULT(TableReadData(database_oid, kPgPublicationOid, read_time));
   const auto& schema = read_data.schema();
 
   const auto oid_col_id = VERIFY_RESULT(schema.ColumnIdByName(kOidColumnName)).rep();
@@ -1303,11 +1304,10 @@ Result<PgPublicationInfoMap> SysCatalogTable::ReadPgPublicationInfo(const uint32
 }
 
 Result<PgPublicationToRelationOidsMap> SysCatalogTable::ReadPgPublicationRelInfo(
-    const uint32_t database_oid) {
+    const uint32_t database_oid, const ReadHybridTime& read_time) {
   TRACE_EVENT0("master", "ReadPgPublicationRelInfo");
 
-  auto read_data =
-      VERIFY_RESULT(TableReadData(database_oid, kPgPublicationRelOid, ReadHybridTime()));
+  auto read_data = VERIFY_RESULT(TableReadData(database_oid, kPgPublicationRelOid, read_time));
   const auto& schema = read_data.schema();
 
   const auto prpubid_col_id = VERIFY_RESULT(schema.ColumnIdByName("prpubid")).rep();
@@ -1333,6 +1333,38 @@ Result<PgPublicationToRelationOidsMap> SysCatalogTable::ReadPgPublicationRelInfo
   }
 
   return publication_relations_map;
+}
+
+Result<PgParentToChildRelationOidsMap> SysCatalogTable::ReadPgInheritsInfo(
+    const uint32_t database_oid, const ReadHybridTime& read_time) {
+  TRACE_EVENT0("master", "ReadPgInheritsInfo");
+
+  auto read_data = VERIFY_RESULT(TableReadData(database_oid, kPgInheritsTableOid, read_time));
+  const auto& schema = read_data.schema();
+
+  const auto inhrelid_col_id = VERIFY_RESULT(schema.ColumnIdByName("inhrelid")).rep();
+  const auto inhparent_col_id = VERIFY_RESULT(schema.ColumnIdByName("inhparent")).rep();
+
+  dockv::ReaderProjection projection(schema, {inhrelid_col_id, inhparent_col_id});
+  auto request_scope = VERIFY_RESULT(VERIFY_RESULT(Tablet())->CreateRequestScope());
+  auto iter = VERIFY_RESULT(read_data.NewIterator(projection));
+
+  PgParentToChildRelationOidsMap children_map;
+  qlexpr::QLTableRow row;
+  while (VERIFY_RESULT(iter->FetchNext(&row))) {
+    const auto& inhrelid_col = row.GetValue(inhrelid_col_id);
+    SCHECK(inhrelid_col, Corruption, "Could not read inhrelid column from pg_inherits");
+    const PgOid child_oid = inhrelid_col->get().uint32_value();
+
+    const auto& inhparent_col = row.GetValue(inhparent_col_id);
+    SCHECK(inhparent_col, Corruption, "Could not read inhparent column from pg_inherits");
+    const PgOid parent_oid = inhparent_col->get().uint32_value();
+
+    VLOG(2) << "Relation oid: " << parent_oid << " child relation oid: " << child_oid;
+    children_map[parent_oid].push_back(child_oid);
+  }
+
+  return children_map;
 }
 
 Status SysCatalogTable::ReadTablespaceInfoFromPgYbTablegroup(
@@ -1531,21 +1563,17 @@ Status SysCatalogTable::ReadPgClassInfo(
   return Status::OK();
 }
 
-Result<PgOidToOidMap> SysCatalogTable::ReadPgClassColumnWithOidValueMap(
-    const PgOid database_oid, const string& column_name) {
-  TRACE_EVENT0("master", "ReadPgClassColumnWithOidValueMap");
-
-  auto read_data = VERIFY_RESULT(TableReadData(database_oid, kPgClassTableOid, ReadHybridTime()));
+Status SysCatalogTable::ScanPgClass(
+    const PgTableReadData& read_data, const std::vector<std::string>& column_names,
+    const std::function<void(PgOid oid, const std::vector<const QLValuePB*>& values)>& callback) {
   const auto& schema = read_data.schema();
-
   const auto oid_col_id = VERIFY_RESULT(schema.ColumnIdByName(kOidColumnName)).rep();
-  const auto result_col_idx = VERIFY_RESULT(schema.ColumnIndexByName(column_name));
-  const auto result_col_id = schema.column_id(result_col_idx).rep();
-  const auto result_col_type = schema.column(result_col_idx).type()->main();
-  SCHECK_FORMAT(result_col_type == DataType::UINT32, Corruption,
-                "Invalid $0 column type: $1", column_name, result_col_type);
+  std::vector<ColumnIdRep> col_ids{oid_col_id};
+  for (const auto& column_name : column_names) {
+    col_ids.push_back(VERIFY_RESULT(schema.ColumnIdByName(column_name)).rep());
+  }
 
-  dockv::ReaderProjection projection(schema, {oid_col_id, result_col_id});
+  dockv::ReaderProjection projection(schema, col_ids);
   auto iter = VERIFY_RESULT(read_data.NewUninitializedIterator(projection));
   auto request_scope = VERIFY_RESULT(VERIFY_RESULT(Tablet())->CreateRequestScope());
   {
@@ -1554,26 +1582,63 @@ Result<PgOidToOidMap> SysCatalogTable::ReadPgClassColumnWithOidValueMap(
     RETURN_NOT_OK(iter->Init(spec));
   }
 
+  qlexpr::QLTableRow row;
+  std::vector<const QLValuePB*> values(column_names.size());
+  while (VERIFY_RESULT(iter->FetchNext(&row))) {
+    const auto& oid_col = row.GetValue(oid_col_id);
+    SCHECK(oid_col, Corruption, "Could not read oid column from pg_class");
+    for (size_t i = 0; i != column_names.size(); ++i) {
+      const auto& value = row.GetValue(col_ids[i + 1]);
+      SCHECK(value, Corruption, "Could not read " + column_names[i] + " column from pg_class");
+      values[i] = &value->get();
+    }
+    callback(oid_col->get().uint32_value(), values);
+  }
+  return Status::OK();
+}
+
+Result<PgOidToOidMap> SysCatalogTable::ReadPgClassColumnWithOidValueMap(
+    const PgOid database_oid, const string& column_name, const ReadHybridTime& read_time) {
+  TRACE_EVENT0("master", "ReadPgClassColumnWithOidValueMap");
+
+  auto read_data = VERIFY_RESULT(TableReadData(database_oid, kPgClassTableOid, read_time));
+  const auto& schema = read_data.schema();
+
+  const auto result_col_idx = VERIFY_RESULT(schema.ColumnIndexByName(column_name));
+  const auto result_col_type = schema.column(result_col_idx).type()->main();
+  SCHECK_FORMAT(result_col_type == DataType::UINT32, Corruption,
+                "Invalid $0 column type: $1", column_name, result_col_type);
+
   // pg_class table contains a row for every database object (tables/indexes/
   // composite types etc). Each such row contains a lot of information about the
   // database object itself. But here, we are trying to fetch table->'column_name'
   // (e.g. table->relnamespace) information only.
   PgOidToOidMap result_oid_map;
-  qlexpr::QLTableRow row;
-  while (VERIFY_RESULT(iter->FetchNext(&row))) {
-    const auto& oid_col = row.GetValue(oid_col_id);
-    SCHECK(oid_col, Corruption, "Could not read oid column from pg_class");
-    const PgOid oid = oid_col->get().uint32_value();
-
-    // Process the 'column_name' (e.g. relnamespace) oid for this table/index.
-    const auto& result_oid_col = row.GetValue(result_col_id);
-    SCHECK(result_oid_col, Corruption, "Could not read " + column_name + " column from pg_class");
-    const PgOid result_oid = result_oid_col->get().uint32_value();
-    VLOG(1) << "oid: " << oid << " Column: " << column_name << " Result oid: " << result_oid;
-    result_oid_map.insert({oid, result_oid});
-  }
+  RETURN_NOT_OK(ScanPgClass(
+      read_data, {column_name}, [&](PgOid oid, const std::vector<const QLValuePB*>& values) {
+        const PgOid result_oid = values[0]->uint32_value();
+        VLOG(1) << "oid: " << oid << " Column: " << column_name << " Result oid: " << result_oid;
+        result_oid_map.insert({oid, result_oid});
+      }));
 
   return result_oid_map;
+}
+
+Result<PgOidToRelfilenodeAndReplidentMap> SysCatalogTable::ReadPgClassRelfilenodesAndReplidents(
+    const PgOid database_oid, const ReadHybridTime& read_time) {
+  TRACE_EVENT0("master", "ReadPgClassRelfilenodesAndReplidents");
+
+  auto read_data = VERIFY_RESULT(TableReadData(database_oid, kPgClassTableOid, read_time));
+  PgOidToRelfilenodeAndReplidentMap result;
+  RETURN_NOT_OK(ScanPgClass(
+      read_data, {"relfilenode", "relreplident"},
+      [&result](PgOid oid, const std::vector<const QLValuePB*>& values) {
+        result.emplace(
+            oid, PgRelfilenodeAndReplident{
+                     .relfilenode = values[0]->uint32_value(),
+                     .relreplident = static_cast<char>(values[1]->int8_value())});
+      }));
+  return result;
 }
 
 Result<PgOid> SysCatalogTable::ReadPgClassColumnWithOidValue(

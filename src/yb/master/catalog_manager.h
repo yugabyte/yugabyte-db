@@ -2235,6 +2235,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   friend class VerifyDdlTransactionTask;
   friend class ObjectLockLoader;
   friend class CdcsdkPublicationDdlStateLoader;
+  friend class CdcsdkManager;
 
   FRIEND_TEST(yb::MasterPartitionedTest, VerifyOldLeaderStepsDown);
   FRIEND_TEST(TestCatalogManager, PlaceReplicasWithoutPlacementBlocks);
@@ -3440,8 +3441,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   Status CreateNewCdcsdkStream(
       const CreateCDCStreamRequestPB& req, const std::vector<TableId>& table_ids,
       const std::optional<const NamespaceId>& namespace_id,
-      bool detect_publication_changes_implicitly, CreateCDCStreamResponsePB* resp,
-      const LeaderEpoch& epoch, rpc::RpcContext* rpc);
+      bool detect_publication_changes_implicitly, bool is_cdc_table_user_slot,
+      CreateCDCStreamResponsePB* resp, const LeaderEpoch& epoch, rpc::RpcContext* rpc);
 
   Status PopulateCDCStateTable(
       const xrepl::StreamId& stream_id, const std::vector<TableId>& table_ids,
@@ -3454,7 +3455,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       rpc::RpcContext* rpc, const LeaderEpoch& epoch, const std::vector<TableId>& table_ids,
       const xrepl::StreamId& stream_id, const bool has_consistent_snapshot_option,
       bool require_history_cutoff, UseAlterTableThrottler use_throttler,
-      const std::unordered_set<TableId>& tables_to_skip_cdc_state_update = {});
+      const std::unordered_set<TableId>& tables_to_skip_cdc_state_update = {},
+      const CdcTableHistoryDecision* history_decision = nullptr);
 
   // Sets up 'table_ids' for a publication bound stream: writes their placeholder cdc_state rows,
   // sets their retention barriers, checks that the barriers were applied, and adds the tables to
@@ -3462,14 +3464,45 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // across a master failover until the DDL's outcome is known. A colocated table on a tablet the
   // stream already reads keeps that tablet's cdc_state row, and gets only the barriers it may lack.
   // Sys catalog tables are not supported.
+  //
+  // history_decision is for a stream without a replica identity map, which is what the internal
+  // stream of a database with a CDC table is: it says which of the tables have their history
+  // kept. CdcsdkManager::AddTablesToInternalStream is what calls this for such a stream.
   Status SetupTablesAdditionInPublication(
       const CDCStreamInfoPtr& stream, const std::vector<TableId>& table_ids, rpc::RpcContext* rpc,
-      const LeaderEpoch& epoch, UseAlterTableThrottler use_throttler);
+      const LeaderEpoch& epoch, UseAlterTableThrottler use_throttler,
+      const CdcTableHistoryDecision* history_decision = nullptr);
 
   // Undoes the work done by SetupTablesAdditionInPublication.
   Status RollbackTablesAdditionInPublication(
       const CDCStreamInfoPtr& stream, const std::vector<TableId>& table_ids,
       const LeaderEpoch& epoch);
+
+  // The internal stream of a database whose changes are written to a CDC table, see
+  // SysCDCStreamEntryPB. CdcsdkManager decides which tables it has, and serializes these calls.
+  CDCStreamInfoPtr FindCdcTableInternalStreamUnlocked(const NamespaceId& namespace_id) const
+      REQUIRES_SHARED(mutex_);
+
+  // The stream starts without tables.
+  Result<CDCStreamInfoPtr> CreateCdcTableInternalStream(
+      const NamespaceId& namespace_id, const LeaderEpoch& epoch) EXCLUDES(mutex_);
+
+  // Sets the retention barrier of the stream on the sys catalog tablet, and adds the catalog
+  // tables that logical replication polls to the stream. User tables are added to it with
+  // SetupTablesAdditionInPublication, and removed with RollbackTablesAdditionInPublication.
+  Status AddCatalogTablesToCdcTableInternalStream(
+      const CDCStreamInfoPtr& stream, const LeaderEpoch& epoch) EXCLUDES(mutex_);
+
+  Status RemoveCatalogTablesFromCdcTableInternalStream(
+      const CDCStreamInfoPtr& stream, const LeaderEpoch& epoch) EXCLUDES(mutex_);
+
+  // The stream has a slot entry in cdc_state while its database has replication slots, with the
+  // lowest restart time among theirs. That is what the history of the sys catalog tablet is kept
+  // from: a reader of the CDC table reads the catalog as of the changes from its restart time on.
+  // initial_restart_time is for before the first slot has its entry.
+  Status UpdateCdcTableInternalSlotEntry(
+      const xrepl::StreamId& stream_id, const std::vector<xrepl::StreamId>& slot_ids,
+      std::optional<HybridTime> initial_restart_time = std::nullopt);
 
   // Marks the record (SysCdcsdkPublicationDdlStateEntryPB) ABORTED, which is all a failing
   // publication DDL has to do. The undo itself is left to CleanUpAbortedPublicationDdlStates. If
@@ -3533,7 +3566,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const xrepl::StreamId& stream_id,
       bool has_consistent_snapshot_option, bool require_history_cutoff,
       CoarseTimePoint deadline, UseAlterTableThrottler use_throttler,
-      const std::unordered_set<TableId>& tables_to_skip_cdc_state_update);
+      const std::unordered_set<TableId>& tables_to_skip_cdc_state_update,
+      const CdcTableHistoryDecision* history_decision);
 
   Status SetAllInitialCDCSDKRetentionBarriersOnCatalogTable(
       const TableInfoPtr& table, const xrepl::StreamId& stream_id);
@@ -3620,9 +3654,12 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const std::unordered_set<xrepl::StreamId>& stream_ids) REQUIRES_SHARED(mutex_);
 
   // Reads the slot entries for all the stream_ids provided and returns the minimum restart time
-  // across them.
+  // across them. For a stream whose changes are written to a CDC table, the time that
+  // CdcsdkManager::GetTimeDoneWithHiddenTable has for hidden_table_id takes the place of the
+  // restart time, and no slot entry is read.
   Result<HybridTime> GetMinRestartTimeAcrossSlots(
-      const std::unordered_set<xrepl::StreamId>& stream_ids) EXCLUDES(mutex_);
+      const std::unordered_set<xrepl::StreamId>& stream_ids, const TableId& hidden_table_id)
+      EXCLUDES(mutex_);
 
   Result<std::unordered_map<xrepl::StreamId, std::optional<HybridTime>>>
   GetCDCSDKStreamCreationTimeMap(const std::unordered_set<xrepl::StreamId>& stream_ids)

@@ -65,6 +65,9 @@ class XClusterConsumerIf {
   virtual void HandleCdcTableRegistry(const cdc::CdcTablePollerRegistryPB& registry) = 0;
   // Version of the last registry applied by HandleCdcTableRegistry. 0 if none.
   virtual uint64_t cdc_table_registry_version() const = 0;
+  // To be called after HandleCdcTableRegistry for the same heartbeat response.
+  virtual void HandleCdcTableCatalogSafeTimes(
+      const cdc::CdcTableCatalogSafeTimesPB& safe_times) = 0;
   // Adds a report for each CDC table poller whose tablet has been split.
   virtual void FillCdcTableSplitReports(
       google::protobuf::RepeatedPtrField<cdc::CdcTableSplitReportPB>* reports) = 0;

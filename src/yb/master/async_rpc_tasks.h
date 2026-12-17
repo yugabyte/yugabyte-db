@@ -301,6 +301,12 @@ class AsyncAlterTable : public AsyncTabletLeaderTask {
 
   TableType table_type() const;
 
+  // See ChangeMetadataRequestPB::cdc_sdk_history_retention_decision_time. To be called before
+  // the task is scheduled.
+  void set_cdc_sdk_history_retention_decision_time(uint64_t decision_time) {
+    cdc_sdk_history_retention_decision_time_ = decision_time;
+  }
+
  protected:
   uint32_t schema_version_;
   tserver::ChangeMetadataResponsePB resp_;
@@ -318,6 +324,7 @@ class AsyncAlterTable : public AsyncTabletLeaderTask {
   TransactionId transaction_id_ = TransactionId::Nil();
   const xrepl::StreamId cdc_sdk_stream_id_ = xrepl::StreamId::Nil();
   const bool cdc_sdk_require_history_cutoff_ = false;
+  std::optional<uint64_t> cdc_sdk_history_retention_decision_time_;
   const ash::WaitStateInfoPtr wait_state_;
   // Tracks completion for a batch of CDC-SDK retention-barrier AlterTable fan-outs. May be
   // null for non-CDC alters (the regular SQL ALTER TABLE path, etc.).

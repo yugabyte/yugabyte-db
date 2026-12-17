@@ -13,6 +13,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 
 #include "yb/cdc/cdc_producer.h"
 #include "yb/cdc/cdc_service.proxy.h"
@@ -666,6 +667,11 @@ class CDCServiceImpl : public CDCServiceIf {
 
   // Used to protect tablet_checkpoints_ and stream_metadata_ maps.
   mutable rw_spinlock mutex_;
+
+  // Held across the read and the write of the checkpoint of the sys catalog tablet in cdc_state
+  // for an internal stream of the CDC table, which must not go back. See
+  // UpdateCheckpointAndActiveTime.
+  std::mutex cdc_table_sys_catalog_checkpoint_mutex_;
 
   std::unique_ptr<rocksdb::RateLimiter> rate_limiter_;
 

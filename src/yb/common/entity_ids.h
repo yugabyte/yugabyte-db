@@ -15,6 +15,7 @@
 
 #include <array>
 #include <string>
+#include <vector>
 
 #include "yb/common/entity_ids_types.h"
 
@@ -71,6 +72,9 @@ static const uint32_t kPgPublicationRelOid = 6106;
 // Hardcoded for pg_publication_rel_prpubid_index (in pg_publication_rel.h).
 static const uint32_t kPgPublicationRelPrpubidIndexOid = 6116;
 
+// Hardcoded for pg_inherits (in pg_inherits.h).
+static const uint32_t kPgInheritsTableOid = 2611;
+
 // Hardcoded for pg_replication_origin (in pg_replication_origin.h).
 static const uint32_t kPgReplicationOriginOid = 6000;
 
@@ -78,6 +82,13 @@ static const uint32_t kPgReplicationOriginOid = 6000;
 // ysql_yb_enable_replication_slot_transactional_ddl is on.
 inline constexpr std::array<uint32_t, 3> kTxnDdlCatalogTableOids = {
     kPgAttributeTableOid, kPgNamespaceTableOid, kPgPublicationRelPrpubidIndexOid};
+
+// Catalog tables that logical replication also polls for the CDC table
+// (TEST_cdcsdk_enable_cdc_table). Without transactional DDL, the reader of the CDC table moves its
+// catalog at their changes, for the column names, types and enum labels that it decodes with.
+// pg_attribute is also in kTxnDdlCatalogTableOids.
+inline constexpr std::array<uint32_t, 3> kCdcTableCatalogTableOids = {
+    kPgAttributeTableOid, kPgTypeTableOid, kPgEnumTableOid};
 
 extern const TableId kPgProcTableId;
 extern const TableId kPgYbCatalogVersionTableId;
@@ -91,6 +102,9 @@ NamespaceId GetPgsqlNamespaceId(uint32_t database_oid);
 
 // Get YB table id for a Postgres table.
 TableId GetPgsqlTableId(uint32_t database_oid, uint32_t table_oid);
+
+// Appends the kCdcTableCatalogTableOids tables of the database that table_ids does not have yet.
+void AppendCdcTableCatalogTableIds(uint32_t database_oid, std::vector<TableId>* table_ids);
 
 // Get YB tablegroup id for a Postgres tablegroup.
 TablegroupId GetPgsqlTablegroupId(uint32_t database_oid, uint32_t tablegroup_oid);
