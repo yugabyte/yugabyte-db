@@ -133,12 +133,24 @@ func (s *Server) runWrite(ctx context.Context, req *mcp.CallToolRequest,
 // fitWrite fits the output of a write. A write takes no offset, output_id or fields, so an
 // output over the budget is cut as text, never paged or outlined with a "call again" note.
 func fitWrite(out, note string, budget int) string {
+	// Fit re-indents JSON, so compact output under the budget can still be paged or outlined.
 	if len(out)+len(note) < budget-200 {
-		return shape.Fit(out, shape.Request{Note: note, Budget: budget})
+		if s, again := shape.FitPage(out, shape.Request{Note: note, Budget: budget}); !again &&
+			!truncated(s) {
+			return s
+		}
 	}
 	return shape.Fit(out, shape.Request{Note: note + "the output is cut; check the result " +
 		"with a list or describe, and do not run the write again. ", Budget: budget,
 		Text: true})
+}
+
+// truncated reports a fitted JSON result that leaves part of the output out.
+func truncated(s string) bool {
+	var r struct {
+		Truncated bool `json:"truncated"`
+	}
+	return json.Unmarshal([]byte(s), &r) == nil && r.Truncated
 }
 
 // templateFileKeys are the keys of a universe create template that make the CLI read a local
