@@ -43,7 +43,8 @@ using OrderVector = boost::container::small_vector<size_t, 10>;
 class PgRequestSequencerTest : public YBTest {
  public:
   PgRequestSequencerTest() :
-      guard_state_(std::make_shared<PgSessionGuardState>(mutex_, [](auto) {})),
+      guard_state_(std::make_shared<PgSessionGuardState>(
+          mutex_, [](auto) { return PgSessionGuardState::AfterReleaseLockFunctor{}; })),
       sequencer_(kWaitTimeout, PgRequestSequencer::LogPrefix{0}) {}
 
   void TearDown() override {

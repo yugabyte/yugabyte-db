@@ -30,13 +30,17 @@ PgSessionCrossThreadGuard::~PgSessionCrossThreadGuard() {
   if (!OwnsLock()) {
     return;
   }
+  PgSessionGuardState::AfterReleaseLockFunctor after_release;
   {
     std::lock_guard lock(state_->mutex_);
     DCHECK(state_->is_cross_thread_locked_);
-    state_->before_release_(PgSessionGuardState::IsCrossThreadLock::kTrue);
+    after_release = state_->before_release_(PgSessionGuardState::IsCrossThreadLock::kTrue);
     state_->is_cross_thread_locked_ = false;
   }
-  state_->cond_.notify_one();
+  state_->cond_.notify_all();
+  if (after_release) {
+    after_release();
+  }
 }
 
 PgSessionCrossThreadGuard::PgSessionCrossThreadGuard(
@@ -79,7 +83,12 @@ PgSessionGuard::PgSessionGuard(Tag, PgSessionGuardStatePtr& state, Args&&...args
 
 PgSessionGuard::~PgSessionGuard() {
   if (OwnsLock()) {
-    state_->before_release_(PgSessionGuardState::IsCrossThreadLock::kFalse);
+    const auto after_release =
+        state_->before_release_(PgSessionGuardState::IsCrossThreadLock::kFalse);
+    lock_.unlock();
+    if (after_release) {
+      after_release();
+    }
   }
 }
 

@@ -701,7 +701,9 @@ class RequestSequenceNum {
   explicit RequestSequenceNum(std::atomic<uint64_t>& next_op_serial_no)
       : next_serial_no_(next_op_serial_no) {}
 
-  void Register(tserver::LWPgPerformRequestPB& req) {
+  template <class Req>
+  requires(requires(Req& req) { req.mutable_sequence_num(); })
+  void Register(Req& req) {
     auto& sn = *req.mutable_sequence_num();
     if (last_serial_no_) {
       sn.mutable_predecessor_serial_no()->set_value(*last_serial_no_);
@@ -913,6 +915,7 @@ class PgClient::Impl : public BigDataFetcher {
 
   Status FinishTransaction(Commit commit, const std::optional<DdlMode>& ddl_mode) {
     tserver::PgFinishTransactionRequestPB req;
+    request_sequence_num_.Register(req);
     req.set_session_id(session_id_);
     req.set_commit(commit);
     bool has_docdb_schema_changes = false;
