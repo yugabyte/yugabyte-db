@@ -1038,8 +1038,8 @@ paths:
         required: false
       - name: resource_group
         in: query
-        description: 'Azure only: resource group of the VNet and the NSGs. Without
-          it, the whole subscription is searched, up to 5000 VNets or NSGs.'
+        description: 'Azure only: resource group of the VNets. Without it, the whole
+          subscription is searched, up to 5000 VNets.'
         schema:
           type: string
         required: false
@@ -1112,12 +1112,12 @@ paths:
       description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
         version 2026.2.0.0 that could change.</b></p>Reads an AWS VPC, GCP network
         or Azure VNet with the identity of the YBA host, with its subnets, its security
-        groups (AWS security groups of the VPC, Azure NSGs in the region of the VNet)
-        and its firewall tags (GCP: the target tags of the network''s firewall rules).
-        The lists are read in parallel. Each list holds at most 1000 items, with truncated
-        set when there are more. When the host identity may not read one list, or
-        the cloud reports it missing, that list is empty with an error, and the other
-        lists are returned. Read-only.'
+        groups (AWS security groups of the VPC, Azure NSGs of the VNet''s resource
+        group in the region of the VNet) and its firewall tags (GCP: the target tags
+        of the network''s firewall rules). The lists are read in parallel. Each list
+        holds at most 1000 items, with truncated set when there are more. When the
+        host identity may not read one list, or the cloud reports it missing, that
+        list is empty with an error, and the other lists are returned. Read-only.'
       tags:
       - Cloud Resources
       parameters:
@@ -1145,8 +1145,9 @@ paths:
         required: false
       - name: resource_group
         in: query
-        description: 'Azure only: resource group of the VNet and the NSGs. Without
-          it, the whole subscription is searched, up to 5000 VNets or NSGs.'
+        description: 'Azure only: resource group of the VNet. Without it, the whole
+          subscription is searched for the VNet, up to 5000 VNets. The NSGs are always
+          those of the VNet''s resource group.'
         schema:
           type: string
         required: false
@@ -7435,7 +7436,7 @@ components:
       properties:
         id:
           description: 'The ID to use in a provider: AWS security group ID, Azure
-            NSG name'
+            NSG name (an NSG of the VNet''s resource group)'
           type: string
           readOnly: true
         name:
@@ -7462,15 +7463,14 @@ components:
         version 2026.2.0.0 that could change.</b></p>CloudSecurityGroupList
 
 
-        A bounded list of AWS security groups or Azure NSGs. Empty for GCP. Part of
-        CloudNetworkDetails.
+        A bounded list of the AWS security groups of the VPC or the Azure NSGs in
+        the VNet''s resource group. Empty for GCP. Part of CloudNetworkDetails.
 
         '
       type: object
       properties:
         items:
-          description: The security groups found, sorted by ID; Azure NSGs by resource
-            group, then ID
+          description: The security groups found, sorted by ID
           type: array
           items:
             $ref: '#/components/schemas/CloudSecurityGroup'

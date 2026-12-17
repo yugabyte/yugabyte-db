@@ -23,8 +23,8 @@ import lombok.extern.slf4j.Slf4j;
 @Singleton
 public class AZUNetworkLookup implements CloudNetworkLookup {
   /**
-   * Most VNets or NSGs read in one lookup. Azure can't filter a list by region, so a lookup in a
-   * region stops here and is marked truncated.
+   * Most VNets read in one lookup. Azure can't filter a list by region, so a lookup in a region
+   * stops here and is marked truncated.
    */
   static final int MAX_SCANNED = 5 * MAX_RESULTS;
 
@@ -72,8 +72,9 @@ public class AZUNetworkLookup implements CloudNetworkLookup {
   }
 
   /**
-   * The subnets come with the VNet. NSGs aren't part of a VNet: this lists the NSGs in the region
-   * of the VNet, or in the region asked for.
+   * The subnets come with the VNet. NSGs aren't part of a VNet: this lists the NSGs of the VNet's
+   * resource group, where a provider looks up an NSG name, in the region of the VNet or in the
+   * region asked for.
    */
   @Override
   public NetworkDetails getNetworkDetails(Scope scope, String networkId) {
@@ -97,7 +98,7 @@ public class AZUNetworkLookup implements CloudNetworkLookup {
     String region = scope.getRegion() != null ? scope.getRegion() : vnet.regionName();
     Page<SecurityGroup> groups;
     try {
-      groups = listSecurityGroups(azure, scope.getResourceGroup(), region, maxScanned);
+      groups = listSecurityGroups(azure, vnet.resourceGroupName(), region);
     } catch (RuntimeException e) {
       ListError error = listError(e);
       if (error == null) {
@@ -110,19 +111,10 @@ public class AZUNetworkLookup implements CloudNetworkLookup {
   }
 
   private static Page<SecurityGroup> listSecurityGroups(
-      AzureResourceManager azure, String resourceGroup, String region, int maxScanned) {
-    Iterable<NetworkSecurityGroup> all =
-        resourceGroup != null
-            ? azure.networkSecurityGroups().listByResourceGroup(resourceGroup)
-            : azure.networkSecurityGroups().list();
+      AzureResourceManager azure, String resourceGroup, String region) {
     List<SecurityGroup> groups = new ArrayList<>();
-    int scanned = 0;
-    boolean stopped = false;
-    for (NetworkSecurityGroup nsg : all) {
-      if (++scanned > maxScanned) {
-        stopped = true;
-        break;
-      }
+    for (NetworkSecurityGroup nsg :
+        azure.networkSecurityGroups().listByResourceGroup(resourceGroup)) {
       if (inRegion(nsg.regionName(), region)) {
         groups.add(
             new SecurityGroup(
@@ -132,7 +124,7 @@ public class AZUNetworkLookup implements CloudNetworkLookup {
         }
       }
     }
-    return Page.of(groups, g -> g.getResourceGroup() + "/" + g.getId(), stopped);
+    return Page.of(groups, SecurityGroup::getId);
   }
 
   /** A permission or not-found error of one list; null for the other failures. */

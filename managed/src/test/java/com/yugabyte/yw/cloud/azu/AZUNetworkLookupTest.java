@@ -167,18 +167,20 @@ public class AZUNetworkLookupTest {
   }
 
   @Test
-  public void nsgScanStopsAtBoundAndIsTruncated() {
-    AZUNetworkLookup bounded = new AZUNetworkLookup(factory, 1);
+  public void nsgsComeFromTheVnetResourceGroup() {
     Network vnet = vnet("yb-vnet", "eastus", "net-rg", Map.of());
-    when(networks.getByResourceGroup("net-rg", "yb-vnet")).thenReturn(vnet);
-    PagedIterable<NetworkSecurityGroup> inRg =
-        paged(List.of(nsg("west-nsg", "westus2", "net-rg"), nsg("yb-nsg", "eastus", "net-rg")));
+    PagedIterable<Network> all = paged(List.of(vnet));
+    when(networks.list()).thenReturn(all);
+    PagedIterable<NetworkSecurityGroup> inRg = paged(List.of(nsg("yb-nsg", "eastus", "net-rg")));
     when(nsgs.listByResourceGroup("net-rg")).thenReturn(inRg);
 
-    NetworkDetails details = bounded.getNetworkDetails(scope(null, "net-rg"), "yb-vnet");
+    // No resource_group: the VNet is found in the subscription, its NSGs in its group.
+    NetworkDetails details = lookup.getNetworkDetails(scope(null, null), "yb-vnet");
 
-    assertEquals(0, details.getSecurityGroups().getItems().size());
-    assertTrue(details.getSecurityGroups().isTruncated());
+    assertEquals(
+        List.of(new SecurityGroup("yb-nsg", "yb-nsg", null, "eastus", "net-rg")),
+        details.getSecurityGroups().getItems());
+    verify(nsgs, never()).list();
   }
 
   @Test

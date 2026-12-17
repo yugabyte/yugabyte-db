@@ -2,11 +2,11 @@ title: CloudSecurityGroupList
 description: |
   CloudSecurityGroupList
 
-  A bounded list of AWS security groups or Azure NSGs. Empty for GCP. Part of CloudNetworkDetails.
+  A bounded list of the AWS security groups of the VPC or the Azure NSGs in the VNet's resource group. Empty for GCP. Part of CloudNetworkDetails.
 type: object
 properties:
   items:
-    description: 'The security groups found, sorted by ID; Azure NSGs by resource group, then ID'
+    description: 'The security groups found, sorted by ID'
     type: array
     items:
       $ref: "./CloudSecurityGroup.yaml"

@@ -6,7 +6,7 @@ description: |
 type: object
 properties:
   id:
-    description: 'The ID to use in a provider: AWS security group ID, Azure NSG name'
+    description: 'The ID to use in a provider: AWS security group ID, Azure NSG name (an NSG of the VNet''s resource group)'
     type: string
     readOnly: true
   name:

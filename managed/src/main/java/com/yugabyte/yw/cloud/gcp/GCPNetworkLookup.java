@@ -181,7 +181,8 @@ public class GCPNetworkLookup implements CloudNetworkLookup {
               .setPageToken(token)
               .execute();
       for (Firewall f : orEmpty(resp.getItems())) {
-        if (networkUrl.equals(f.getNetwork())) {
+        // A disabled rule opens no traffic, and the provider validation ignores it.
+        if (networkUrl.equals(f.getNetwork()) && !Boolean.TRUE.equals(f.getDisabled())) {
           orEmpty(f.getTargetTags()).stream().filter(Objects::nonNull).forEach(tags::add);
         }
       }

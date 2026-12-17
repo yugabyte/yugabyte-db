@@ -265,6 +265,10 @@ public class GCPNetworkLookupTest {
                         new Firewall().setNetwork(NET_URL).setTargetTags(List.of("yb-db", "ssh")),
                         new Firewall().setNetwork(NET_URL).setTargetTags(List.of("yb-db")),
                         new Firewall().setNetwork(NET_URL),
+                        new Firewall()
+                            .setNetwork(NET_URL)
+                            .setDisabled(true)
+                            .setTargetTags(List.of("disabled-only")),
                         new Firewall().setNetwork(OTHER_URL).setTargetTags(List.of("web")))));
 
     NetworkDetails details = lookup.getNetworkDetails(scope(null), "yb-net");
