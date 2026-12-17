@@ -132,10 +132,11 @@ fi
 # gzipping when audit archiving failed - guaranteeing that we never delete
 # audit content that has not been safely captured.
 #
-# Extracts every line of $src_file matching $audit_pattern (fixed string) into
-# $audit_dir/<basename>.audit.log.gz. Idempotent: a completed .gz
-# short-circuits the call. A leftover plain .audit.log is treated as a
-# previous failed attempt, discarded, and the extraction is retried.
+# Extracts every record of $src_file matching $audit_pattern (POSIX ERE) into
+# $audit_dir/<archive name>.gz, where the archive name is $6 or, by default,
+# <basename>.audit.log. Idempotent: a completed .gz short-circuits the call. A
+# leftover plain archive is treated as a previous failed attempt, discarded,
+# and the extraction is retried.
 #
 # Returns 0 iff the archive is safely on disk (either as a .gz with matches, or
 # because the source had no audit lines to extract). Returns non-zero on any
@@ -144,7 +145,8 @@ fi
 # gzip/delete $src_file, so audit content is never lost.
 #
 # Currently used with two audit flavors:
-#   YSQL (pgaudit):  "LOG:  AUDIT:"
+#   YSQL (pgaudit):  "<severity>:  AUDIT:", or ',"message":"AUDIT: ' in jsonlog
+#                    files
 #   YCQL:            "] AUDIT: user:"  (glog prefix's "]" plus the AUDIT
 #                                       prefix emitted in audit_logger.cc)
 archive_audit_lines() {
@@ -154,9 +156,8 @@ archive_audit_lines() {
   local flavor_label=$4
   # POSIX-ERE marking a new log record; a record runs from one match to the next.
   local start_re=$5
-  local dst_base
-  dst_base=$(basename "$src_file")
-  local dst_plain="$audit_dir/${dst_base}.audit.log"
+  local dst_name=${6:-$(basename "$src_file").audit.log}
+  local dst_plain="$audit_dir/$dst_name"
   local dst_gz="${dst_plain}.gz"
   if [ -e "$dst_gz" ]; then
     return 0
@@ -187,9 +188,8 @@ archive_audit_lines() {
   # oriented "grep -F marker" dropped every continuation line (PLAT-22410).
   # awk tracks record boundaries via $start_re (the log_line_prefix / glog
   # header) and, whenever a record STARTS with the marker, emits that line and
-  # all continuation lines up to the next record start. $audit_pattern is matched
-  # as a fixed string via index(), preserving grep -F semantics (no regex in the
-  # marker). LC_ALL=C keeps byte-wise matching regardless of locale.
+  # all continuation lines up to the next record start. LC_ALL=C keeps byte-wise
+  # matching regardless of locale.
   #   awk rc 0 + non-empty $dst_plain -> records extracted
   #   awk rc 0 + empty $dst_plain     -> no audit records (benign)
   #   awk rc != 0                     -> awk/write error (e.g. disk full)
@@ -197,7 +197,7 @@ archive_audit_lines() {
   # can surface it in the WARN rather than onto the timer unit's stderr.
   local awk_err awk_rc
   awk_err=$(LC_ALL=C awk -v marker="$audit_pattern" -v start_re="$start_re" '
-    $0 ~ start_re { emit = (index($0, marker) > 0) }
+    $0 ~ start_re { emit = ($0 ~ marker) }
     emit
   ' "$src_file" 2>&1 > "$dst_plain")
   awk_rc=$?
@@ -223,16 +223,35 @@ archive_audit_lines() {
   return 0
 }
 
-# Audit-pattern constants. Sourced once at the top of the per-flavor archive
-# wrappers so call sites stay short.
-readonly YSQL_AUDIT_PATTERN='LOG:  AUDIT:'
-readonly YCQL_AUDIT_PATTERN='] AUDIT: user:'
+# Audit-pattern constants (POSIX ERE). Sourced once at the top of the
+# per-flavor archive wrappers so call sites stay short.
+# pgaudit logs at LOG unless pgaudit.log_client is on, when it uses
+# pgaudit.log_level; DEBUG1-5 all print as DEBUG. log_error_verbosity=verbose
+# adds the SQLSTATE after the severity. Matches AUDIT_MARKER_REGEX in
+# AuditLogRegexGenerator.java, which the otel collector filters with.
+readonly YSQL_AUDIT_PATTERN='(DEBUG|INFO|NOTICE|WARNING|LOG):  ([0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z]: )?AUDIT:'
+readonly YCQL_AUDIT_PATTERN='[]] AUDIT: user:'
 # YCQL audit goes through glog, whose header is fixed and independent of the
 # YSQL log_line_prefix, so its record-start pattern is a constant here.
 readonly YCQL_AUDIT_START_RE='^[IWEF][0-9]+ [0-9]+:[0-9]+:[0-9]+'
+# jsonlog writes one record per line and escapes quotes inside values, so query
+# text can't fake this key.
+readonly YSQL_JSON_AUDIT_PATTERN=',"message":"AUDIT: '
+readonly YSQL_JSON_START_RE='^[{]'
 
+# Both formats are always archived, so with log_destination='stderr,jsonlog'
+# each record is stored twice. Skipping files another one covers would depend
+# on rotation and on a log_destination that changes over time.
 archive_postgres_audit_lines() {
-  archive_audit_lines "$1" "$2" "$YSQL_AUDIT_PATTERN" "YSQL" "$ysql_audit_line_start_regex"
+  case "$1" in
+    *.json)
+      archive_audit_lines "$1" "$2" "$YSQL_JSON_AUDIT_PATTERN" "YSQL" "$YSQL_JSON_START_RE" \
+        "$(basename "$1" .json).audit.json"
+      ;;
+    *)
+      archive_audit_lines "$1" "$2" "$YSQL_AUDIT_PATTERN" "YSQL" "$ysql_audit_line_start_regex"
+      ;;
+  esac
 }
 
 archive_ycql_audit_log() {
@@ -368,8 +387,9 @@ process_plain_files()
 }
 
 # Delete audit-log archives older than the configured retention window. Also
-# cleans up any abandoned plain .audit.log scratch files left behind by a
-# previously-interrupted archive_*() invocation so they do not accumulate.
+# cleans up any abandoned plain .audit.log / .audit.json scratch files left
+# behind by a previously-interrupted archive_*() invocation so they do not
+# accumulate.
 purge_audit_dir() {
   set -f
   local audit_dir=$1
@@ -395,9 +415,9 @@ purge_audit_dir() {
     echo "WARN: failed to purge some expired audit archives under $audit_dir:" \
       "$find_output" >&2
   fi
-  # Any *.audit.log plain file present for more than a day must be from a
-  # failed run that the live retry path never had a chance to retry; reap it.
-  if find_output=$(find "$audit_dir" -type f -name '*.audit.log' \
+  # Any plain archive present for more than a day must be from a failed run
+  # that the live retry path never had a chance to retry; reap it.
+  if find_output=$(find "$audit_dir" -type f \( -name '*.audit.log' -o -name '*.audit.json' \) \
       -mtime +0 -print -delete 2>&1); then
     [ -n "$find_output" ] && echo "$find_output"
   else
@@ -460,7 +480,13 @@ for daemon_type in $daemon_types; do
     pg_archive_audit_dir="$ysql_audit_dir"
   fi
 
+  # log_destination=jsonlog writes postgresql-*.json. Plain .log and .json files
+  # are gzipped by separate calls, so the newest file of each, which postgres
+  # may still be writing, stays plain. The .json call gets no plain budget: the
+  # otel collector tails only .log files, and the plain half of the postgres
+  # budget is meant for them.
   plain_postgres_log="postgres*log ! -name *.gz"
+  plain_postgres_json_log="postgres*json"
   plain_pg_logs_disk_usage_kb=0
   if [ $preserve_audit_logs == true ]; then
     plain_pg_logs_disk_usage_kb=$postgres_max_plain_log_size_kb
@@ -472,10 +498,13 @@ for daemon_type in $daemon_types; do
     while IFS= read -r -d '' old_pg_log; do
       echo "Compressing postgres log not modified in the last day: $old_pg_log"
       gzip_log_file "$old_pg_log" "$pg_archive_fn" "$pg_archive_audit_dir" || true
-    done < <(find "$YB_LOG_DIR" -maxdepth 1 -type f -name 'postgresql-*.log' \
+    done < <(find "$YB_LOG_DIR" -maxdepth 1 -type f \
+                  \( -name 'postgresql-*.log' -o -name 'postgresql-*.json' \) \
                   ! -name '*.gz' -mmin +1440 -print0 2>/dev/null)
   fi
   process_plain_files "$YB_LOG_DIR" "$plain_postgres_log" $plain_pg_logs_disk_usage_kb \
+    "$pg_archive_fn" "$pg_archive_audit_dir"
+  process_plain_files "$YB_LOG_DIR" "$plain_postgres_json_log" 0 \
     "$pg_archive_fn" "$pg_archive_audit_dir"
 
   plain_ysql_conn_mgr_log="ysql-conn-mgr*log* ! -name *.gz"
@@ -484,11 +513,13 @@ for daemon_type in $daemon_types; do
 
   if [ "$gzip_only" == false ]; then
     server_log="yb-$daemon_type*log.*"
-    postgres_log="postgres*log*"
+    # Word-split into find arguments, so .log and .json files share one budget.
+    postgres_log="postgres* ( -name *log* -o -name *json* )"
+    postgres_gz_log="postgres* ( -name *log*.gz -o -name *json*.gz )"
     ysql_conn_mgr_log="ysql-conn-mgr*log*"
     delete_or_gzip_files "$YB_LOG_DIR" "$server_log" "$server_log.gz" \
       "$permitted_disk_usage_kb" "delete"
-    delete_or_gzip_files "$YB_LOG_DIR" "$postgres_log" "$postgres_log.gz" \
+    delete_or_gzip_files "$YB_LOG_DIR" "$postgres_log" "$postgres_gz_log" \
       "$postgres_max_log_size_kb" "delete"
     delete_or_gzip_files "$YB_LOG_DIR" "$ysql_conn_mgr_log" "$ysql_conn_mgr_log.gz" \
       "$ysql_conn_mgr_max_log_size_kb" "delete"

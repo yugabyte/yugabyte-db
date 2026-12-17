@@ -41,7 +41,8 @@ public class YCQLAuditConfig {
       value =
           "Number of days to keep gzipped YCQL audit log archives on the node."
               + " 0 or unset disables the dedicated audit-log retention pipeline and keeps the"
-              + " default size-based tserver log purge behavior.",
+              + " default size-based tserver log purge behavior. VM universes only: a new or"
+              + " changed value above 0 is rejected on a Kubernetes universe.",
       accessMode = READ_WRITE)
   private Integer logRetentionDays;
 
