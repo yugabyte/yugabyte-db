@@ -84,6 +84,8 @@ ryu_cflags += cflags_no_decl_after_statement
 yb_val_cc = var_cc
 yb_val_cppflags = var_cppflags
 yb_val_cflags = var_cflags
+# Makefile.global prepends these to LIBS, so make's pg_config --libs has them.
+yb_val_libs = ' '.join(['-lpgcommon', '-lpgport', var_libs])
 yb_sanitizer = get_option('yb_pg_compiler_config_sanitizer')
 if yb_sanitizer.length() > 0
   yb_val_cc = run_command(yb_sanitizer + ['--cc'] + cc.cmd_array(),
@@ -103,7 +105,7 @@ config_info_cflags = [
   '-DVAL_LDFLAGS="@0@"'.format(var_ldflags),
   '-DVAL_LDFLAGS_EX="@0@"'.format(var_ldflags_ex),
   '-DVAL_LDFLAGS_SL="@0@"'.format(var_ldflags_sl),
-  '-DVAL_LIBS="@0@"'.format(var_libs),
+  '-DVAL_LIBS="@0@"'.format(yb_val_libs),
 ]
 
 # Some files need to be built with different cflags. The different sets are
