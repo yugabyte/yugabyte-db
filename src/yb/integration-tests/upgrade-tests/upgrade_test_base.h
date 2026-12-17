@@ -29,6 +29,19 @@ struct BuildInfo {
   std::string darwin_release_arm64_url;
 };
 
+struct ReleaseBuild {
+  std::string version;       // 2025.2.9.1
+  std::string build_number;  // b3
+};
+
+// The published releases of `series` (for example 2025.2) in `git ls-remote --tags` output, newest
+// first. Release engineering tags a published release vYYYY.N.M.P on the same commit as the
+// YYYY.N.M.P-b<N> tag of the build that shipped. A build that never shipped has only its build tag.
+// Fails if the output has no build tag of `series`: a series has build tags long before its first
+// release, so the output is not a usable tag list.
+Result<std::vector<ReleaseBuild>> ParseReleases(
+    const std::string& series, const std::string& ls_remote);
+
 YB_DEFINE_ENUM(MajorUpgradeCompatibilityType, (kNone)(kBackwardsCompatible));
 
 // Helper class to perform upgrades and rollback of Yugabyte DB.
@@ -116,7 +129,9 @@ class UpgradeTestBase : public ExternalMiniClusterITestBase {
   bool wait_for_listen_notify_bootstrap_ = true;
 
  private:
-  const BuildInfo old_version_info_;
+  const std::string from_version_;
+  // Set by SetUp.
+  BuildInfo old_version_info_;
   VersionInfoPB current_version_info_;
 
   std::string old_version_bin_path_, current_version_bin_path_;
@@ -133,8 +148,17 @@ class UpgradeTestBase : public ExternalMiniClusterITestBase {
 static constexpr auto kBuild_2024_2_4_0 = "2024.2.4.0";
 static constexpr auto kBuild_2_25_0_0 = "2.25.0.0";
 static constexpr auto kBuild_2025_1_1_0 = "2025.1.1.0";
+static constexpr auto kBuild_2025_2_9_0 = "2025.2.9.0";
 static constexpr auto kBuild_2026_1_2_0 = "2026.1.2.0";
 static constexpr auto kBuild_2026_1_4_0 = "2026.1.4.0";
 static constexpr auto kBuild_2_31_0_1900 = "2.31.0.1900";
+
+// The newest published release of a series that this build can upgrade from, looked up from the
+// GitHub release tags (cached per machine for 4 hours) and downloaded from downloads.yugabyte.com.
+// While the series has no such release, tests from it are skipped. A test that needs its source to
+// lack a feature must use a fixed kBuild_* version instead: a later release can add it.
+static constexpr auto kBuild_Latest_2025_2 = "latest:2025.2";
+static constexpr auto kBuild_Latest_2026_1 = "latest:2026.1";
+static constexpr auto kBuild_Latest_2026_2 = "latest:2026.2";
 
 }  // namespace yb

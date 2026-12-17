@@ -17,9 +17,11 @@
 
 namespace yb {
 
-class YsqlMajorUpgradeTestBase : public UpgradeTestBase {
+// The parameter is the source version. Instantiate with INSTANTIATE_YSQL_MAJOR_UPGRADE_TEST_SUITE.
+class YsqlMajorUpgradeTestBase : public UpgradeTestBase,
+                                 public ::testing::WithParamInterface<std::string> {
  public:
-  YsqlMajorUpgradeTestBase() : UpgradeTestBase(kBuild_2026_1_4_0) {}
+  YsqlMajorUpgradeTestBase() : UpgradeTestBase(GetParam()) {}
   virtual ~YsqlMajorUpgradeTestBase() override = default;
 
   void SetUp() override;
@@ -100,5 +102,14 @@ class YsqlMajorUpgradeTestBase : public UpgradeTestBase {
   uint32 simple_tbl_row_count_ = 0;
 
 };
+
+// Runs every test of the fixture once from the newest release of each PG15 series.
+#define INSTANTIATE_YSQL_MAJOR_UPGRADE_TEST_SUITE(fixture) \
+  INSTANTIATE_TEST_SUITE_P( \
+      UpgradeFrom_Latest_2025_2, fixture, ::testing::Values(kBuild_Latest_2025_2)); \
+  INSTANTIATE_TEST_SUITE_P( \
+      UpgradeFrom_Latest_2026_1, fixture, ::testing::Values(kBuild_Latest_2026_1)); \
+  INSTANTIATE_TEST_SUITE_P( \
+      UpgradeFrom_Latest_2026_2, fixture, ::testing::Values(kBuild_Latest_2026_2))
 
 }  // namespace yb

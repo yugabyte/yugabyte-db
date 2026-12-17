@@ -270,7 +270,11 @@ TEST_P(BasicUpgradeTest, TestUpgrade) { ASSERT_OK(TestUpgrade()); }
 TEST_P(BasicUpgradeTest, TestRollback) { ASSERT_OK(TestRollback()); }
 
 INSTANTIATE_TEST_SUITE_P(
-    UpgradeFrom_2026_1_4_0, BasicUpgradeTest, ::testing::Values(kBuild_2026_1_4_0));
+    UpgradeFrom_Latest_2025_2, BasicUpgradeTest, ::testing::Values(kBuild_Latest_2025_2));
+INSTANTIATE_TEST_SUITE_P(
+    UpgradeFrom_Latest_2026_1, BasicUpgradeTest, ::testing::Values(kBuild_Latest_2026_1));
+INSTANTIATE_TEST_SUITE_P(
+    UpgradeFrom_Latest_2026_2, BasicUpgradeTest, ::testing::Values(kBuild_Latest_2026_2));
 INSTANTIATE_TEST_SUITE_P(
     UpgradeFrom_2_31_0_1900, BasicUpgradeTest, ::testing::Values(kBuild_2_31_0_1900));
 

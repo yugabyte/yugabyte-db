@@ -444,7 +444,11 @@ class XClusterUpgradeTest : public XClusterUpgradeTestBase,
 };
 
 INSTANTIATE_TEST_SUITE_P(
-    UpgradeFrom_2026_1_4_0, XClusterUpgradeTest, ::testing::Values(kBuild_2026_1_4_0));
+    UpgradeFrom_Latest_2025_2, XClusterUpgradeTest, ::testing::Values(kBuild_Latest_2025_2));
+INSTANTIATE_TEST_SUITE_P(
+    UpgradeFrom_Latest_2026_1, XClusterUpgradeTest, ::testing::Values(kBuild_Latest_2026_1));
+INSTANTIATE_TEST_SUITE_P(
+    UpgradeFrom_Latest_2026_2, XClusterUpgradeTest, ::testing::Values(kBuild_Latest_2026_2));
 INSTANTIATE_TEST_SUITE_P(
     UpgradeFrom_2_31_0_1900, XClusterUpgradeTest, ::testing::Values(kBuild_2_31_0_1900));
 
