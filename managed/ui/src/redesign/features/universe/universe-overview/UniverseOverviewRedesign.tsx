@@ -34,7 +34,7 @@ export const UniverseOverviewRedesign: FC<Props> = ({ universeUUID, universeLbSt
         <HealthCheckCard universeUUID={universeUUID} healthCheck={healthCheck} lbState={universeLbState?.data} />
         <InstanceConfigCard universe={universe} />
       </div>
-      <KeyMetricsCard universeUUID={universeUUID} />
+      <KeyMetricsCard universeUUID={universeUUID} nodePrefix={universe.info?.node_prefix} />
       <div className={classes.row}>
         <TopSqlCard universeUUID={universeUUID} />
         <PlacementMapCard universe={universe} />
