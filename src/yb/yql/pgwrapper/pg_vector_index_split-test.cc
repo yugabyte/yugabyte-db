@@ -820,14 +820,11 @@ TEST_P(PgDistributedVectorIndexTest, KeyBoundsFilterDroppedAfterPostSplitCompact
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_require_parent_data_compacted_before_split) = false;
 
   std::atomic<size_t> num_filtered_searches{0};
-  SyncPoint::GetInstance()->SetCallBack(
+  SyncPointScope sync_point;
+  sync_point->SetCallBack(
       "DocVectorIndexImpl::SearchWithinKeyBounds:KeyBoundsFilter",
       [&num_filtered_searches](void*) { ++num_filtered_searches; });
-  SyncPoint::GetInstance()->EnableProcessing();
-  auto sync_point_restorer = ScopeExit([] {
-    SyncPoint::GetInstance()->DisableProcessing();
-    SyncPoint::GetInstance()->ClearAllCallBacks();
-  });
+  sync_point->EnableProcessing();
 
   num_pre_split_tablets_ = 1;
   auto conn = ASSERT_RESULT(MakeIndex());
