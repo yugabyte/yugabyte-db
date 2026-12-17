@@ -217,9 +217,12 @@ sequenceDiagram
 When the owner's node dies, the lock is freed when DocDB expires the dead session **[inferred:
 the expiry path is outside the subscriber code]**.
 
-**Catalog freshness.** Subscriptions require object locking and invalidation messages: CREATE
-SUBSCRIPTION refuses without them (together with transactional DDL), and an apply worker logs a
-WARNING and exits. With them, every backend applies other nodes' DDL invalidations in
+**Catalog freshness.** Subscriptions require cluster-wide object locking and invalidation
+messages: CREATE SUBSCRIPTION refuses without them (together with transactional DDL), and an apply
+worker logs a WARNING and exits, to be retried by the launcher. Object locking counts only when it
+is global for the transaction (`YBCUsingObjectLocksGloballyForCurrentTxn`), not just on for this
+node: before upgrade finalize, or with `disable_global_object_locks`, another node's DDL would not
+wait for this worker's locks. With them, every backend applies other nodes' DDL invalidations in
 `AcceptInvalidationMessages`, so upstream's own paths see a cross-node ALTER, DISABLE or DROP;
 there is no poll.
 - **Sinval.** Subscription catcache messages, and a whole-catalog flush of `pg_subscription` or
@@ -800,8 +803,10 @@ The batching, DDL and fast-copy docs each list their own rejected alternatives.
 - **Subscriber requirements.** Transactional DDL (`ysql_yb_ddl_transaction_block_enabled`),
   object locking (`enable_object_locking_for_table_locks`) and invalidation messages
   (`ysql_yb_enable_invalidation_messages`), the release defaults. Debug builds default the first
-  two to off, so the tests turn them on. CREATE SUBSCRIPTION refuses without all three, and an
-  apply worker won't start without the last two ([limitation 11](#limitations-and-future-work)).
+  two to off, so the tests turn them on. Object locking must also be global: not before the
+  `yb_enable_global_object_locking_infra` AutoFlag is promoted at upgrade finalize, and not with
+  `disable_global_object_locks`. CREATE SUBSCRIPTION refuses without all of them, and apply
+  workers start only once the last two hold (`TestPgSubscriptionGlobalObjectLocks`).
 - **Output plugin.** New subscriptions on a YB publisher create `yboutput` slots; a PG publisher
   keeps `pgoutput`. Existing subscriptions keep their slots.
 - **Publisher requirements.**
@@ -861,7 +866,7 @@ asynchronous apply.
 
 | Guarantee | Java tests | Gaps |
 |---|---|---|
-| G1 ownership, catalog freshness | `TestPgSubscriptionLifecycleMultiNode` (one worker across nodes, tablesync stopped on apply exit, failover, cross-node ALTER, DISABLE and REFRESH, `disable_on_error` keeping another node's ALTER, no worker without invalidation messages), `TestPgSubscriptionLifecycle`, `…CatalogRefresh`, `…LegacyDdlMode` (CREATE SUBSCRIPTION refused) | A partition; a lost lock; a slow-exiting owner |
+| G1 ownership, catalog freshness | `TestPgSubscriptionLifecycleMultiNode` (one worker across nodes, tablesync stopped on apply exit, failover, cross-node ALTER, DISABLE and REFRESH, `disable_on_error` keeping another node's ALTER, no worker without invalidation messages), `TestPgSubscriptionLifecycle`, `…CatalogRefresh`, `…LegacyDdlMode` (CREATE SUBSCRIPTION refused), `…GlobalObjectLocks` (refused, and no worker, while object locking is only local) | A partition; a lost lock; a slow-exiting owner |
 | G2 apply path | `TestPgSubscription` (a REPLICA IDENTITY FULL lookup uses the secondary index), `…ApplyChecks`, `…IndexBuild`, `…PartitionUpdate`, `…SecondaryIndex` (an UPDATE writes only the indexes whose columns changed), `…SkipTransaction`, `…SubscriberOnlyColumn`, `…YbOutputChange` (the subscriber's own slot is `yboutput`), `…CommitTimestamp` (no origin reports for YB rows) | A key-changing UPDATE; TRUNCATE, which needs a PG publisher |
 | G3 exactly-once, feedback | `TestPgSubscriptionApplyProgress` (resent transactions applied once, repeated restarts, DROP removes the origin's row), `…HybridTime` (slots are `HYBRID_TIME`, restart resumes from the origin's progress, feedback never passes a transaction being received or the local commit), `…FailoverExactlyOnce` (about 15,000 rows across a node kill, with and without feedback), `…DrainFeedback` (a drain longer than `wal_sender_timeout` keeps its walsender and logs no error) | Two owners at once (3.6); a `SEQUENCE` slot attached by hand (unsupported) |
 | P1 keepalive contract | `TestPgReplicationSlot.testHybridTimeKeepaliveCarriesRestartTime` (positions pass the publisher's hybrid time while idle and never go back); C++ `cdcsdk_consumption_consistent_changes-test` (`TestGetConsistentChangesIncludesRestartTime`, `TestMovingRestartTimeForwardWhenNothingToStream`). To revise for the safe time: the position passes an idle publisher's hybrid time within seconds, not a restart-time interval | A response's safe time reported before its rows are read |
@@ -901,12 +906,9 @@ Known failing tests:
 10. **A concurrent probe reads as owned elsewhere.** If another node's launcher found the lock free
     at the same moment and keeps failing to start a worker, for example with its worker slots
     full, this node waits a probe interval before taking over.
-11. **The requirement checks read this node's settings.** During an upgrade, transactions run
-    without global object locking until finalize, which the check may not see **[inferred]**, so
-    the launcher should also refuse to start workers until then.
-12. **No `update_origin_differs` or `delete_origin_differs` reports for YB tables**, until DocDB
+11. **No `update_origin_differs` or `delete_origin_differs` reports for YB tables**, until DocDB
     can give the commit time and origin of a stored row's write.
-13. **No CI run uses a PostgreSQL publisher.** The JUnit wrapper starts two YB clusters, so the
+12. **No CI run uses a PostgreSQL publisher.** The JUnit wrapper starts two YB clusters, so the
     PostgreSQL-publisher path is checked only by running the TAP suite by hand against a community
     PostgreSQL. That path includes `yb_publisher_is_yb = false` in apply and table sync, TRUNCATE,
     a key-changing UPDATE (TAP 200) and an unsupplied column in a partition (201). TODO: a wrapper
