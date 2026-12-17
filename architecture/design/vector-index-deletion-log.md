@@ -115,7 +115,7 @@ The payload of every vector of such an index stores, next to the ybctid, its wri
 - in (local limit, global limit]: the row is read. A row read restarts there for a transaction which wrote its intents at or below the local limit, and the payload has only the commit time;
 - above the global limit: the write or deletion is not visible.
 
-The row is also read when the request has a filter of its own, and for every candidate while `vector_index_no_deletions_skip_filter_check` is false. The vector deletion mark of the tablet does not make such a search set up row reads, but a tablet without the mark still searches with no filter at all, unless the table is colocated. `vector_index_filter_read_rows` counts the rows the filter reads.
+The row is also read when the request has a filter of its own, and for every candidate while `vector_index_no_deletions_skip_filter_check` is false. The vector deletion mark of the tablet does not make such a search set up row reads, but a tablet without the mark still searches with no filter at all, unless the table is colocated and not cached as having no table tombstone. `vector_index_filter_read_rows` counts the rows the filter reads.
 
 An in-place truncate of a colocated table, with `yb_enable_alter_table_rewrite` off, tombstones the table without vector deletions. So the search also rejects the vectors written at or below the table tombstone time, taken from the tombstone cache of the table, and reads the rows until that time is cached or while `enable_colocated_table_tombstone_cache` is off.
 
@@ -150,5 +150,5 @@ Of the design as a whole, once all parts land. Setting `vector_index_no_deletion
 - A compaction drops the table tombstone of an in-place truncate of a colocated table, after which a search accepts the vectors of the truncated rows (#41222).
 - Backfilled vectors carry the hybrid time of the index, which is above their rows, so a snapshot below it, of a tablet that added the index before the snapshot, filters them out. They are lost after a restore from it, and the index has to be rebuilt.
 - The vector index check does not apply the visibility rules of the search.
-- Vectors written before the write time was added have none, so a search reads their rows once the tablet has vector deletions, or always on a colocated table. During a rolling upgrade a replica on an older release records no deletions. Such indexes have to be recreated.
+- Vectors written before the write time was added have none, so a search reads their rows once the tablet has vector deletions, or on a colocated table not cached as having no table tombstone. During a rolling upgrade a replica on an older release records no deletions. Such indexes have to be recreated.
 - Older releases fail to open a YbHnsw file with deletions, footer flag `0x08`, ignore `hybrid_time_filter`, and fail to decode a payload with a write time beyond its ybctid. `vector_index_store_payload` is experimental and off by default, so no AutoFlag gates the formats; one is needed before the flag is enabled by default.
