@@ -661,7 +661,12 @@ CheckSourceCreateTableAs(EventTriggerData *trig_data)
 				 errhint("Put the values in the statement text as literals, or "
 						 "use EXECUTE format().")));
 
-	if ((CreateTableAsExecutesPrepared(ctas) || CapturedStatementIsPrepare()) &&
+	/*
+	 * PREPARE accepts SELECT INTO but not CREATE TABLE AS, so only check the
+	 * captured text of a SELECT INTO.
+	 */
+	if ((CreateTableAsExecutesPrepared(ctas) ||
+		 (ctas->is_select_into && CapturedStatementIsPrepare())) &&
 		!CreateTableAsIntoTemp(ctas))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
