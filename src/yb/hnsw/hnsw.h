@@ -27,6 +27,7 @@
 
 #include "yb/vector_index/vector_index_fwd.h"
 #include "yb/vector_index/distance.h"
+#include "yb/vector_index/float_distance.h"
 #include "yb/vector_index/hnsw_util.h"
 #include "yb/vector_index/hnswlib_include.h"
 #include "yb/vector_index/usearch_include_wrapper_internal.h"
@@ -137,6 +138,19 @@ class UsearchMetric : public YbHnswMetric {
   unum::usearch::metric_punned_t impl_;
 };
 
+// Distance computed by the shared float distance functions, see vector_index::FloatDistance.
+class FloatDistanceMetric : public YbHnswMetric {
+ public:
+  explicit FloatDistanceMetric(const vector_index::FloatDistance& distance) : distance_(distance) {}
+
+  HnswDistanceType Distance(const std::byte* lhs, const std::byte* rhs) override {
+    return distance_(lhs, rhs);
+  }
+
+ private:
+  const vector_index::FloatDistance distance_;
+};
+
 class YbHnsw {
  public:
   using CoordinateType = float;
@@ -144,10 +158,6 @@ class YbHnsw {
   using Metric = YbHnswMetric;
   using MetricPtr = std::unique_ptr<Metric>;
   using SearchResult = std::vector<vector_index::VectorWithDistance<DistanceType>>;
-
-  YbHnsw(const UsearchMetric::Impl& metric, BlockCachePtr block_cache)
-      : YbHnsw(std::make_unique<UsearchMetric>(metric), block_cache) {
-  }
 
   YbHnsw(MetricPtr&& metric, BlockCachePtr block_cache);
   ~YbHnsw();

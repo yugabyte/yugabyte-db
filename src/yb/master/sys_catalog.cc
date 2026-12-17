@@ -762,6 +762,10 @@ Status SysCatalogTable::OpenTablet(const scoped_refptr<tablet::RaftGroupMetadata
 
   tablet_peer()->RegisterMaintenanceOps(master_->maintenance_manager());
 
+  // A YSQL PITR leaves catalog files behind a hybrid time filter, and a restart before their
+  // compaction ran would keep them.
+  tablet->TriggerHybridTimeFilterCompactionIfNeeded();
+
   if (!tablet->schema()->Equals(doc_read_context_->schema())) {
     return STATUS(Corruption, "Unexpected schema", tablet->schema()->ToString());
   }
