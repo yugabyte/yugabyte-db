@@ -1622,6 +1622,7 @@ YbEnsureFreshCatalog(void)
 
 	if (YBCIsLegacyModeForCatalogOps())
 		YbInvalidateCatalogSnapshot();
-	if (!YbUsingObjectLocksLocally() || !YbIsInvalidationMessageEnabled())
+	if (!YBCUsingObjectLocksGloballyForCurrentTxn() ||
+		!YbIsInvalidationMessageEnabled())
 		YbMaybeRefreshCache();
 }

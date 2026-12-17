@@ -1200,18 +1200,8 @@ AcceptInvalidationMessages(void)
 		AssertCouldGetRelation();
 #endif
 
-	/*
-	 * YB: In the middle of its life only a transaction with global object
-	 * locks picks up new catalog versions. Any other transaction does so only
-	 * as it starts, and then keeps its catalog cache until it ends, as before
-	 * object locking: the tablets' schema version and catalog version checks
-	 * guard it.
-	 * TODO(#36687): let it apply the DDLs that held global object locks. Such a
-	 * DDL waited for its locks and expects a later lock to see its changes.
-	 */
 	if (OidIsValid(MyDatabaseId) &&
-		YbUsingObjectLocksLocally() &&
-		(YBCUsingObjectLocksGloballyForCurrentTxn() || !IsTransactionState()) &&
+		YBCUsingObjectLocksGloballyForCurrentTxn() &&
 		YbIsInvalidationMessageEnabled())
 	{
 		YbMaybeRefreshCache();
