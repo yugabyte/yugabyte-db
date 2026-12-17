@@ -95,6 +95,9 @@ class PgSession final : public std::enable_shared_from_this<PgSession> {
       const ReadHybridTime& read_time, std::string transaction_id,
       std::vector<uint32_t> aborted_subtxn_set);
   void ResetHistoricalReadContext();
+  // Lets reads run without the historical read context until it is resumed.
+  void SuspendHistoricalReadContext();
+  void ResumeHistoricalReadContext();
 
   //------------------------------------------------------------------------------------------------
   // Operations on Session.
@@ -317,6 +320,7 @@ class PgSession final : public std::enable_shared_from_this<PgSession> {
     std::vector<uint32_t> aborted_subtxn_set;
   };
   std::optional<HistoricalReadContext> historical_read_context_;
+  std::optional<HistoricalReadContext> suspended_historical_read_context_;
 
   // Execution status.
   Status status_;

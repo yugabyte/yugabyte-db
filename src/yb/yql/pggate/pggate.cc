@@ -2445,6 +2445,14 @@ void PgApiImpl::ResetHistoricalReadContext() {
   pg_session_->ResetHistoricalReadContext();
 }
 
+void PgApiImpl::SuspendHistoricalReadContext() {
+  pg_session_->SuspendHistoricalReadContext();
+}
+
+void PgApiImpl::ResumeHistoricalReadContext() {
+  pg_session_->ResumeHistoricalReadContext();
+}
+
 ReadHybridTime PgApiImpl::GetCatalogReadTime() const {
   return pg_session_->catalog_read_time();
 }
