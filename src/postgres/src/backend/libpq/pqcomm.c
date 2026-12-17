@@ -440,6 +440,23 @@ YBRestoreOutputBufferPosition(void)
 	PqSendPointer = PqSendYbSavedBufPos;
 }
 
+/*
+ * The output buffer position, and a rollback to one taken since the last
+ * flush, for a caller that needs a position of its own.
+ */
+size_t
+YBGetOutputBufferPosition(void)
+{
+	return PqSendPointer;
+}
+
+void
+YBRestoreOutputBufferPositionTo(size_t pos)
+{
+	Assert(pos <= PqSendPointer);
+	PqSendPointer = pos;
+}
+
 
 
 /* --------------------------------
@@ -1426,11 +1443,6 @@ internal_flush(void)
 static pg_noinline int
 internal_flush_buffer(const char *buf, size_t *start, size_t *end)
 {
-	if (PqSendYbNonRestartableData)
-	{
-		YBMarkDataSent();
-	}
-
 	static int	last_reported_send_errno = 0;
 
 	const char *bufptr = buf + *start;
@@ -1492,6 +1504,8 @@ internal_flush_buffer(const char *buf, size_t *start, size_t *end)
 		}
 
 		last_reported_send_errno = 0;	/* reset after any successful send */
+		if (PqSendYbNonRestartableData)
+			YBMarkDataSent();
 		bufptr += r;
 		*start += r;
 	}

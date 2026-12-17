@@ -371,7 +371,9 @@ Status PgTxnManager::BeginTransaction(int64_t start_time, uint64_t origination_t
   }
 
   pg_txn_start_us_ = start_time;
-  origination_time_ = origination_time;
+  if (!preserve_state_for_replay_) {
+    origination_time_ = origination_time;
+  }
   client_->SetOriginationHt(GetOriginationHt());
   // NOTE: Do not reset in_txn_blk_ when restarting txns internally
   // (i.e., via PgTxnManager::RecreateTransaction).
@@ -663,7 +665,9 @@ Status PgTxnManager::FinishPlainTransaction(
     Commit commit, const std::optional<PgDdlCommitInfo>& ddl_commit_info) {
   // A query can end the transaction its retried statement ran in (a procedure's COMMIT) and start
   // another, whose reads must get full uncertainty windows.
-  ResetRetryReadLimitCaps();
+  if (!preserve_state_for_replay_) {
+    ResetRetryReadLimitCaps();
+  }
   if (PREDICT_FALSE(IsDdlMode() && IsDdlModeWithSeparateTransaction())) {
     // GH #22353 - A DML txn must be aborted or committed only when there is no active DDL txn
     // (ie. after any active DDL txn has itself committed or aborted). Silently ignoring this
@@ -716,7 +720,9 @@ void PgTxnManager::ResetTxnAndSession() {
   ClearHeldObjectLocks();
   txn_in_progress_ = false;
   isolation_level_ = IsolationLevel::NON_TRANSACTIONAL;
-  priority_ = std::nullopt;
+  if (!preserve_state_for_replay_) {
+    priority_ = std::nullopt;
+  }
   IncTxnSerialNo();
 
   follower_read_staleness_ms_.reset();
