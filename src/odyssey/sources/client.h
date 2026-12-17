@@ -132,6 +132,13 @@ struct od_client {
 	 */
 	unsigned char *yb_client_cert_der;
 	int yb_client_cert_der_len;
+
+	/*
+	 * YB: Set once yb_check_startup_packet_size() has sent the client a FATAL
+	 * for a startup packet over Postgres' limit, so that no further error is
+	 * sent for the same login.
+	 */
+	bool yb_startup_rejected;
 };
 
 static const size_t OD_CLIENT_DEFAULT_HASHMAP_SZ = 420;
@@ -199,6 +206,7 @@ static inline void od_client_init(od_client_t *client)
 	yb_prepared_statement_init(&client->yb_unnamed_prep_stmt);
 	client->yb_client_cert_der = NULL;
 	client->yb_client_cert_der_len = 0;
+	client->yb_startup_rejected = false;
 	client->yb_ycm_client_addr[0] = '\0';
 	client->yb_ycm_client_port[0] = '\0';
 }

@@ -568,6 +568,7 @@ int yb_check_startup_packet_size(od_client_t *client, int argc,
 		"adds, above the limit of %d bytes. Send fewer or shorter startup "
 		"parameters, or a smaller client certificate",
 		size, PQ_SMALL_MESSAGE_LIMIT);
+	client->yb_startup_rejected = true;
 	return -1;
 }
 

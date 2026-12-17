@@ -190,6 +190,11 @@ public class TestMessageSizeLimits extends BaseYsqlConnMgr {
           assertEquals("54000", error.sqlstate());
           assertTrue("Unexpected error: " + error,
               error.message().contains("startup packet too large"));
+          // That is the only error the client gets.
+          try {
+            fail("Unexpected message after the FATAL: " + PgWireProtocol.readMessage(in));
+          } catch (EOFException | SocketException expected) {
+          }
         }
         assertAlive(bystander);
 
