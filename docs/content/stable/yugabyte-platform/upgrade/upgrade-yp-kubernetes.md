@@ -37,6 +37,8 @@ To install the [YugabyteDB Kubernetes Operator](../../anywhere-automation/yb-kub
 
 Starting in YugabyteDB Anywhere v2026.1.2, Docker images are STIG-compliant and hardened, and run as a non-root user by default. If you haven't pinned a user in `securityContext` on a non-OpenShift installation, upgrading to v2026.1.2 or later migrates the pods to a non-root user. To keep running as root on a non-OpenShift installation, see [Run containers as non-root](../../install-yugabyte-platform/install-software/kubernetes/#run-containers-as-non-root). This does not apply to OpenShift, which always runs containers as non-root.
 
+On x86_64 hosts, review [TA-PLAT-24496](/stable/releases/techadvisories/ta-plat-24496/) and, if necessary, apply the workaround to your values file before you upgrade. Without it, YugabyteDB Anywhere operations can fail with `RDSEED persistently failed to produce entropy` errors.
+
 Before running an upgrade, execute the following command to obtain the latest versions of YugabyteDB Anywhere from Helm charts:
 
 ```sh
@@ -73,3 +75,9 @@ Use `--timeout` to give the upgrade enough time; if the upgrade exceeds this tim
 When `--wait` is used, Helm waits for workloads to become Ready.
 
 If you have upgraded YugabyteDB Anywhere to version 2.12 or later and [xCluster replication](../../../explore/going-beyond-sql/asynchronous-replication-ysql/) for your universe was set up via yb-admin instead of the UI, follow the instructions provided in [Synchronize replication after upgrade](../upgrade-yp-xcluster-ybadmin/).
+
+## Post-upgrade steps
+
+If you applied the RDSEED workaround and upgraded to a release with the fix for PLAT-24496, remove the workaround. See [TA-PLAT-24496](/stable/releases/techadvisories/ta-plat-24496/#remove-the-workaround-kubernetes).
+
+If YugabyteDB Anywhere on Kubernetes also manages VM universes and you upgraded to v2026.1.3.3 or later, update the OTel Collector and node_exporter on the nodes of those universes. See [Update OTel Collector and node_exporter after upgrade](../upgrade-yp-otel-node-exporter/). Kubernetes universes don't need this step.
