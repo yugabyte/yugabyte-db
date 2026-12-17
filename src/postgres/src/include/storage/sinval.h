@@ -189,8 +189,7 @@ typedef struct
  * puts one first in the message list of its catalog version. Such a DDL waited
  * for every conflicting lock, so a transaction may apply the list in the
  * middle of its life. A list without one comes from a DDL that took no object
- * locks (an autonomous DDL): see YbWithholdCatalogInvalidation and
- * YbCheckUnlockedDdlsAgainstHeldLocks.
+ * locks (an autonomous DDL): see YbFailOnUnlockedDdls.
  *
  * The id is far from upstream's so that a new upstream message type does not
  * collide with it. The tserver tells a marked list by this first byte

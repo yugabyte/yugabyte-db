@@ -10160,88 +10160,44 @@ YbMessageListHasLockedDdlMarker(const YbcCatalogMessageList *msglist)
 }
 
 /*
- * For a transaction with global object locks that is about to apply
- * message_lists (NULL if they are not available), some of them from DDLs that
- * took no object locks and so did not wait for this transaction. Applying such
- * a DDL to a relation the transaction had already locked could, for one, switch
- * a reader to a rewritten table that is empty at its snapshot. The transaction
- * cannot keep its old catalog instead, as one with local locks only does,
- * because a CatalogSnapshot moves on its own, so it fails.
+ * For a transaction with global object locks in the middle of its life, when
+ * its new catalog versions (message_lists, NULL if they are not available) are
+ * not all known to come from DDLs that held global object locks. A DDL that
+ * took no object locks did not wait for this transaction, so applying it
+ * could, for one, switch a reader to a rewritten table that is empty at its
+ * snapshot. The transaction cannot keep its old catalog instead, as one
+ * without global object locks does, because a CatalogSnapshot moves on its
+ * own, so it fails.
  *
- * A lock that is not yet clear is being acquired now, after the DDL committed,
- * and needs no check.
+ * TODO(#36687): fail only if such a DDL invalidates a relation that the
+ * transaction had already locked.
  */
 void
-YbCheckUnlockedDdlsAgainstHeldLocks(YbcCatalogMessageLists *message_lists)
+YbFailOnUnlockedDdls(YbcCatalogMessageLists *message_lists)
 {
-	Oid			relid = InvalidOid;
-	bool		conflict = message_lists == NULL;
+	bool		unlocked = false;
 
-	for (int i = 0; !conflict && i < message_lists->num_lists; ++i)
+	for (int i = 0; message_lists && !unlocked && i < message_lists->num_lists; ++i)
 	{
 		const YbcCatalogMessageList *msglist = &message_lists->message_lists[i];
-		const SharedInvalidationMessage *msgs =
-			(const SharedInvalidationMessage *) msglist->message_list;
-		size_t		nmsgs = msglist->num_bytes / sizeof(SharedInvalidationMessage);
 
-		if (!msgs || msglist->num_bytes % sizeof(SharedInvalidationMessage) != 0)
-		{
-			conflict = true;
-			break;
-		}
-		if (YbMessageListHasLockedDdlMarker(msglist))
+		/* An empty list is a version that changed nothing in the catalog. */
+		if (msglist->message_list && msglist->num_bytes == 0)
 			continue;
-		for (size_t j = 0; !conflict && j < nmsgs; ++j)
-		{
-			LOCKTAG		tag;
-
-			if (msgs[j].id != SHAREDINVALRELCACHE_ID)
-				continue;
-			relid = msgs[j].rc.relId;
-			SET_LOCKTAG_RELATION(tag, msgs[j].rc.dbId, relid);
-			conflict = !OidIsValid(relid) || YbLockClearedByMe(&tag);
-		}
+		unlocked = msglist->num_bytes % sizeof(SharedInvalidationMessage) != 0 ||
+			!YbMessageListHasLockedDdlMarker(msglist);
 	}
 
-	if (conflict)
+	if (unlocked)
 		ereport(ERROR,
 				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
-				 OidIsValid(relid) ?
-				 errmsg("could not serialize access due to a concurrent DDL on relation %u "
-						"that did not wait for this transaction", relid) :
+				 errmsg("could not serialize access due to a concurrent DDL "
+						"that did not wait for this transaction")));
+	if (!message_lists)
+		ereport(ERROR,
+				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
 				 errmsg("could not serialize access due to a concurrent DDL "
 						"that may not have waited for this transaction")));
-}
-
-/*
- * A transaction without global object locks found a catalog version from a DDL
- * that took no object locks, and so did not wait for this transaction. It
- * applies no invalidation messages until it ends, so the catalog cache entries
- * it has relied on stay as they are. An entry it loads later may have that
- * DDL's changes, as before object locking: the catalog read time moves with
- * each statement.
- *
- * Later catalog versions are withheld too, whatever their DDL: versions are
- * applied in order, and an entry that one of them invalidates would be
- * reloaded with the withheld DDL's changes.
- */
-static LocalTransactionId yb_catalog_invalidation_withheld_lxid = InvalidLocalTransactionId;
-
-void
-YbWithholdCatalogInvalidation(void)
-{
-	elog(yb_debug_log_catcache_events ? LOG : DEBUG1,
-		 "withholding catalog invalidation for the rest of the transaction, "
-		 "local catalog version %" PRIu64, YbGetCatalogCacheVersion());
-	yb_catalog_invalidation_withheld_lxid = MyProc->vxid.lxid;
-}
-
-bool
-YbIsCatalogInvalidationWithheld(void)
-{
-	return MyProc &&
-		yb_catalog_invalidation_withheld_lxid != InvalidLocalTransactionId &&
-		yb_catalog_invalidation_withheld_lxid == MyProc->vxid.lxid;
 }
 
 bool

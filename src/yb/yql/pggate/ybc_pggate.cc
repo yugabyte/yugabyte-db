@@ -2200,9 +2200,8 @@ bool YBCIsLegacyModeForCatalogOps() {
   // A transaction without global object locks uses the legacy mode of catalog operations, with or
   // without local DML locks. Its DDLs take no object locks, and neither do the DDLs of the other
   // transactions like it, so its catalog read time must not move under it the way a CatalogSnapshot
-  // does. It moves only at the start of a statement, and when the transaction applies invalidation
-  // messages, which it does only for DDLs that held global object locks
-  // (YbWithholdCatalogInvalidation).
+  // does. It moves only at the start of a statement: such a transaction applies no invalidation
+  // messages in the middle of its life (AcceptInvalidationMessages).
   return !pgapi || !pgapi->UsingObjectLocksGloballyForCurrentTxn() ||
          YBCIsSysTablePrefetchingStarted();
 }

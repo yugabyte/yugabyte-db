@@ -1825,9 +1825,7 @@ extern bool yb_default_collation_resolved;
  */
 extern bool YbCanApplyInvalidationMessages(YbcCatalogMessageLists *message_lists);
 extern bool YbApplyInvalidationMessages(YbcCatalogMessageLists *message_lists);
-extern void YbCheckUnlockedDdlsAgainstHeldLocks(YbcCatalogMessageLists *message_lists);
-extern void YbWithholdCatalogInvalidation(void);
-extern bool YbIsCatalogInvalidationWithheld(void);
+extern void YbFailOnUnlockedDdls(YbcCatalogMessageLists *message_lists);
 extern void YbUpdatePggateTableCacheAfterApply(void);
 
 extern bool YbInvalidationMessagesTableExists();

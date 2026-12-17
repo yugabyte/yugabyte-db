@@ -1108,14 +1108,12 @@ YbMaybeRefreshCache(void)
 	 */
 	if (YBCIsSysTablePrefetchingStarted() || yb_refresh_cache_in_progress ||
 		local_catalog_version >= shared_catalog_version ||
-		YbIsCatalogPinnedToReadTime() || YbIsCatalogInvalidationWithheld())
+		YbIsCatalogPinnedToReadTime())
 	{
 		elog(DEBUG2,
-			 "YbMaybeRefreshCache: prefetch_started=%d, shared = %" PRIu64 " local=%" PRIu64 " in_progress=%d "
-			 "pinned_to_read_time=%d, invalidation_withheld=%d",
+			 "YbMaybeRefreshCache: prefetch_started=%d, shared = %" PRIu64 " local=%" PRIu64 " in_progress=%d pinned_to_read_time=%d",
 			 YBCIsSysTablePrefetchingStarted(), shared_catalog_version, local_catalog_version,
-			 yb_refresh_cache_in_progress, YbIsCatalogPinnedToReadTime(),
-			 YbIsCatalogInvalidationWithheld());
+			 yb_refresh_cache_in_progress, YbIsCatalogPinnedToReadTime());
 		return;
 	}
 
@@ -1131,13 +1129,16 @@ YbMaybeRefreshCache(void)
 	yb_refresh_cache_in_progress = true;
 	PG_TRY();
 	{
+		if (YBCIsLegacyModeForCatalogOps())
+			YBCPgResetCatalogReadTime();
+
 		if (YBRefreshCacheUsingInvalMsgs())
 		{
 			elog(DEBUG1,
 				 "AcceptInvalidationMessages: updated via inval msgs to %" PRIu64,
 				 YbGetCatalogCacheVersion());
 		}
-		else if (!am_walsender && !YbIsCatalogInvalidationWithheld())
+		else if (!am_walsender)
 		{
 			/*
 			 * YB: We could not update to this version via inval msgs.
@@ -1199,8 +1200,18 @@ AcceptInvalidationMessages(void)
 		AssertCouldGetRelation();
 #endif
 
+	/*
+	 * YB: In the middle of its life only a transaction with global object
+	 * locks picks up new catalog versions. Any other transaction does so only
+	 * as it starts, and then keeps its catalog cache until it ends, as before
+	 * object locking: the tablets' schema version and catalog version checks
+	 * guard it.
+	 * TODO(#36687): let it apply the DDLs that held global object locks. Such a
+	 * DDL waited for its locks and expects a later lock to see its changes.
+	 */
 	if (OidIsValid(MyDatabaseId) &&
 		YbUsingObjectLocksLocally() &&
+		(YBCUsingObjectLocksGloballyForCurrentTxn() || !IsTransactionState()) &&
 		YbIsInvalidationMessageEnabled())
 	{
 		YbMaybeRefreshCache();
