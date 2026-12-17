@@ -36,9 +36,12 @@ namespace util {
 // -------
 // Both serialization formats are unique from a given decimal.
 // 1) Comparable Serialization:
-//  This is used by our storage layer. The lexicographical byte comparison of this encoding is the
-//  same as numerical comparison of numbers. Also it is possible to find the end of the encoding
-//  by looking at it. So Decode(slice) gives back the length of the encoding.
+//  This is used by our storage layer. For finite values, the lexicographical byte comparison of
+//  this encoding is the same as numerical comparison of numbers. NaN and +/-Infinity encode as
+//  the single sentinel bytes 'P', 'N' and 'A', which are not byte-ordered relative to finite
+//  encodings, so compare decoded values (Decimal::CompareTo) when either side may be special.
+//  Also it is possible to find the end of the encoding by looking at it. So Decode(slice) gives
+//  back the length of the encoding.
 //
 // 2) BigDecimal Serialization:
 //  This gives a serialization to Cassandra's way to serializing Java BigDecimal. The scale
