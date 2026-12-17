@@ -1017,15 +1017,15 @@ runs on every layer above it.
 | 1 | Apply worker lifecycle; CREATE SUBSCRIPTION refuses without transactional DDL, cluster-wide object locking and invalidation messages | [Ownership and lifecycle](#ownership-and-lifecycle) | #40415 | In review; review fixes and the cluster-wide object locking check done locally |
 | 2 | Apply path into YB relations; apply tests under DEFAULT, FULL and CHANGE | [Applying a change](#applying-a-change-to-docdb) | #40416, on #40415 | In review; review fixes done locally |
 | 3 | `HYBRID_TIME` positions, durable origin progress, `yboutput` slots, drain feedback | [Positions](#positions), [Durable progress](#durable-progress-and-restart), [Feedback](#feedback-and-an-idle-publisher) | #41064, on #40416; carries P1 | In review; `yboutput` slots, drain feedback and P1's safe time done locally |
-| 4 | Tablesync: slot names, failed copy, origin advance before the copy | [Table synchronization](#table-synchronization) | To raise for #40893 and #40894, replacing draft #40899 | Ready locally |
-| 5 | TAP suite and JUnit wrappers | [The TAP suite](#the-tap-suite) | To raise for #40892, replacing draft #40898 | Ready locally |
-| 6 | Apply batching | [Apply batching](#apply-batching) | To raise for #40895, replacing draft #40901 | Ready locally; last TAP runs in progress |
+| 4 | Tablesync: slot names, failed copy, origin advance before the copy | [Table synchronization](#table-synchronization) | #41216, for #40893 and #40894 | In review |
+| 5 | TAP suite and JUnit wrappers | [The TAP suite](#the-tap-suite) | #40898, for #40892 | In review |
+| 6 | Apply batching | [Apply batching](#apply-batching) | #40901, for #40895 | In review |
 | 7 | DDL replication | [DDL replication](#ddl-replication) | Draft #40903 | To rebase onto layer 6: no missing publisher dependency, about a dozen small fixes; DDL inside a batch to settle first |
 | 8 | Pull mode | [Pull mode](#pull-mode) | Draft #40902 | Blocked on P4; resent-transaction filter and H keepalive to rework onto `HYBRID_TIME` positions |
 | 9 | Transactional copy mode | [Table synchronization](#table-synchronization) | — | Design |
 | — | Drain benchmark | — | — | After layer 5 |
 | — | Fast tablesync copy (design only) | [fast-tablesync-copy](yb-logical-replication-fast-tablesync-copy.md) | Draft #40900 | Design |
-| P1 | VWAL safe time as the keepalive position | [Feedback](#feedback-and-an-idle-publisher) | #41020 against master, draft | Also the first commit of #41064; revised locally from the restart time to the safe time |
+| P1 | VWAL safe time as the keepalive position | [Feedback](#feedback-and-an-idle-publisher) | #41020 against master, draft | Also the first commit of #41064; revised from the restart time to the safe time |
 | P2 | Skip the rows a table rewrite copies (#31636) | limitation 5 | — | Publisher, later |
 | P3 | Filter by origin | limitation 6 | — | Publisher, TODO |
 | P4 | A get/peek call returns everything committed before it, by P1's safe time; an idle `get` moves the restart time | [pull-mode](yb-logical-replication-pull-mode.md#publisher-change-p4-a-call-returns-what-was-committed-before-it) | — | Design |
