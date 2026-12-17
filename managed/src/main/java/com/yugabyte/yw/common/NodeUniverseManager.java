@@ -589,9 +589,7 @@ public class NodeUniverseManager extends DevopsBase {
     }
     for (var ysqlCommand : ysqlCommands) {
       bashCommand.add("-c");
-      // Escaping double quotes and $ at first.
-      String escapedYsqlCommand = ysqlCommand.replace("\"", "\\\"");
-      escapedYsqlCommand = escapedYsqlCommand.replace("$", "\\$");
+      String escapedYsqlCommand = escapeYsqlQueryForShell(ysqlCommand);
       // Escaping single quotes after for non k8s deployments.
       if (!universe.getNodeDeploymentMode(node).equals(Common.CloudType.kubernetes)) {
         escapedYsqlCommand = escapedYsqlCommand.replace("'", "'\"'\"'");
@@ -614,6 +612,16 @@ public class NodeUniverseManager extends DevopsBase {
             .redactedVals(valsToRedact)
             .build();
     return runCommand(node, universe, command, context);
+  }
+
+  // Escapes a query for the -c "..." wrapper that bash on the node parses, so ysqlsh receives it
+  // unchanged. Backslash is escaped first so the backslashes added below are not escaped again.
+  static String escapeYsqlQueryForShell(String ysqlCommand) {
+    return ysqlCommand
+        .replace("\\", "\\\\")
+        .replace("`", "\\`")
+        .replace("\"", "\\\"")
+        .replace("$", "\\$");
   }
 
   // ysqlsh opens <dir>/.s.PGSQL.<port>, so ignore sockets a SIGKILLed postmaster left on another
