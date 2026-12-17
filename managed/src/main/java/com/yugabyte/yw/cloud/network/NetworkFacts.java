@@ -34,6 +34,9 @@ public record NetworkFacts(
    *     source is the nodes' security group or tag covers only nodes in the same network.
    * @param peerNetworks the other networks whose addresses the Azure VirtualNetwork service tag
    *     covers for this subnet: the VNets connected to its VNet by peering
+   * @param vnetBeyondPeerings whether the VirtualNetwork tag may cover more for this subnet: the
+   *     address spaces reached through a VPN or ExpressRoute gateway, or the prefixes of the
+   *     subnet's user-defined routes, which YBA doesn't read
    */
   public record SubnetFact(
       String field,
@@ -43,7 +46,8 @@ public record NetworkFacts(
       @Nullable HostRoute hostRoute,
       boolean overlapOnly,
       String network,
-      Set<String> peerNetworks) {
+      Set<String> peerNetworks,
+      boolean vnetBeyondPeerings) {
 
     /** A subnet whose network has no name and no peerings: all such subnets share one network. */
     public SubnetFact(
@@ -53,7 +57,7 @@ public record NetworkFacts(
         List<RuleSet> ruleSets,
         @Nullable HostRoute hostRoute,
         boolean overlapOnly) {
-      this(field, id, cidr, ruleSets, hostRoute, overlapOnly, "", Set.of());
+      this(field, id, cidr, ruleSets, hostRoute, overlapOnly, "", Set.of(), false);
     }
   }
 

@@ -162,22 +162,19 @@ public class AzuNetworkFactsCollector implements NetworkFactsCollector {
                 "Network security group " + subnetNsg.name() + " of subnet " + zone.getSubnet(),
                 toRules(subnetNsg, cidr)));
       }
+      String gatewayPath =
+          gatewayPath(gatewaySubnet, subnet == null ? null : subnet.routeTableId(), peerings);
       facts.add(
           new SubnetFact(
               field,
               network.name() + "/" + zone.getSubnet(),
               cidr,
               ruleSets,
-              hostRoute == null
-                  ? null
-                  : withGatewayPaths(
-                      hostRoute,
-                      gatewaySubnet,
-                      subnet == null ? null : subnet.routeTableId(),
-                      peerings),
+              hostRoute == null ? null : withGatewayPath(hostRoute, gatewayPath),
               false,
               network.id().toLowerCase(Locale.ROOT),
-              peerNetworks));
+              peerNetworks,
+              gatewayPath != null));
     }
     return facts;
   }
@@ -256,33 +253,34 @@ public class AzuNetworkFactsCollector implements NetworkFactsCollector {
    * route table of the subnet (user-defined routes, as to a hub's network virtual appliance), or a
    * peering that uses the remote VNet's gateway.
    */
-  static HostRoute withGatewayPaths(
-      HostRoute route,
-      boolean gatewaySubnet,
-      @Nullable String routeTableId,
-      Iterable<NetworkPeering> peerings) {
-    if (route.reach() != Reach.NOT_ROUTED) {
-      return route;
-    }
-    String path = null;
-    if (gatewaySubnet) {
-      path = "the VNet has a gateway subnet for a VPN or ExpressRoute gateway";
-    } else if (StringUtils.isNotEmpty(routeTableId)) {
-      path = "the subnet has route table " + StringUtils.substringAfterLast(routeTableId, "/");
-    } else {
-      for (NetworkPeering peering : peerings) {
-        if (peering.state() == VirtualNetworkPeeringState.CONNECTED
-            && peering.gatewayUse() == NetworkPeeringGatewayUse.BY_REMOTE_NETWORK) {
-          path = "VNet peering " + peering.name() + " uses the remote VNet's gateway";
-          break;
-        }
-      }
-    }
-    if (path == null) {
+  static HostRoute withGatewayPath(HostRoute route, @Nullable String path) {
+    if (route.reach() != Reach.NOT_ROUTED || path == null) {
       return route;
     }
     return new HostRoute(
         Reach.UNKNOWN, false, route.detail() + ", but " + path + ", whose routes YBA doesn't read");
+  }
+
+  /**
+   * A path by which the subnet may reach, and the VirtualNetwork tag cover, addresses beyond the
+   * VNet and its peers, which YBA doesn't read; null when there is none.
+   */
+  @Nullable
+  static String gatewayPath(
+      boolean gatewaySubnet, @Nullable String routeTableId, Iterable<NetworkPeering> peerings) {
+    if (gatewaySubnet) {
+      return "the VNet has a gateway subnet for a VPN or ExpressRoute gateway";
+    }
+    if (StringUtils.isNotEmpty(routeTableId)) {
+      return "the subnet has route table " + StringUtils.substringAfterLast(routeTableId, "/");
+    }
+    for (NetworkPeering peering : peerings) {
+      if (peering.state() == VirtualNetworkPeeringState.CONNECTED
+          && peering.gatewayUse() == NetworkPeeringGatewayUse.BY_REMOTE_NETWORK) {
+        return "VNet peering " + peering.name() + " uses the remote VNet's gateway";
+      }
+    }
+    return null;
   }
 
   /** The inbound rules of the NSG, its default rules included, that apply to the subnet. */

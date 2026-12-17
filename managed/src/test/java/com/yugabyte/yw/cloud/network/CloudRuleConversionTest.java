@@ -283,36 +283,34 @@ public class CloudRuleConversionTest {
     assertFalse(unknown.inVnet());
   }
 
+  private static HostRoute withGatewayPaths(
+      HostRoute route, boolean gatewaySubnet, String routeTableId, List<NetworkPeering> peerings) {
+    return AzuNetworkFactsCollector.withGatewayPath(
+        route, AzuNetworkFactsCollector.gatewayPath(gatewaySubnet, routeTableId, peerings));
+  }
+
   @Test
   public void azureGatewayPathsMakeAMissingRouteUnknown() {
     HostRoute notRouted = new HostRoute(Reach.NOT_ROUTED, false, "not in VNet db");
-    assertEquals(
-        Reach.NOT_ROUTED,
-        AzuNetworkFactsCollector.withGatewayPaths(notRouted, false, null, List.of()).reach());
+    assertEquals(Reach.NOT_ROUTED, withGatewayPaths(notRouted, false, null, List.of()).reach());
     // A VPN or ExpressRoute gateway.
-    assertEquals(
-        Reach.UNKNOWN,
-        AzuNetworkFactsCollector.withGatewayPaths(notRouted, true, null, List.of()).reach());
+    assertEquals(Reach.UNKNOWN, withGatewayPaths(notRouted, true, null, List.of()).reach());
     // User-defined routes.
     assertEquals(
         Reach.UNKNOWN,
-        AzuNetworkFactsCollector.withGatewayPaths(
-                notRouted, false, "/subscriptions/s/routeTables/to-hub", List.of())
+        withGatewayPaths(notRouted, false, "/subscriptions/s/routeTables/to-hub", List.of())
             .reach());
     // A spoke that uses the hub's gateway.
     NetworkPeering toHub = peering("/hub", VirtualNetworkPeeringState.CONNECTED);
     when(toHub.gatewayUse()).thenReturn(NetworkPeeringGatewayUse.BY_REMOTE_NETWORK);
-    assertEquals(
-        Reach.UNKNOWN,
-        AzuNetworkFactsCollector.withGatewayPaths(notRouted, false, null, List.of(toHub)).reach());
+    assertEquals(Reach.UNKNOWN, withGatewayPaths(notRouted, false, null, List.of(toHub)).reach());
     NetworkPeering plain = peering("/other", VirtualNetworkPeeringState.CONNECTED);
     when(plain.gatewayUse()).thenReturn(NetworkPeeringGatewayUse.NONE);
     assertEquals(
-        Reach.NOT_ROUTED,
-        AzuNetworkFactsCollector.withGatewayPaths(notRouted, false, null, List.of(plain)).reach());
+        Reach.NOT_ROUTED, withGatewayPaths(notRouted, false, null, List.of(plain)).reach());
     // A route found stays.
     HostRoute routed = new HostRoute(Reach.ROUTED, true, "in VNet db");
-    assertEquals(routed, AzuNetworkFactsCollector.withGatewayPaths(routed, true, null, List.of()));
+    assertEquals(routed, withGatewayPaths(routed, true, null, List.of()));
   }
 
   @Test

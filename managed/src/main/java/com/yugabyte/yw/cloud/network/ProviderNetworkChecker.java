@@ -133,13 +133,17 @@ public final class ProviderNetworkChecker {
       for (Map.Entry<String, Integer> port : ports.betweenNodes().entrySet()) {
         for (SubnetFact source : distinctById(sources)) {
           // A security group or network tag of the nodes covers only the nodes of its own
-          // network, and the VirtualNetwork tag only the VNet and the VNets peered with it.
+          // network, and the VirtualNetwork tag the VNet and the VNets peered with it, and
+          // maybe networks reached through a gateway or user-defined routes.
           boolean sameNetwork = source.network().equals(target.network());
+          boolean inVnet = sameNetwork || target.peerNetworks().contains(source.network());
           TrafficSource traffic =
               new TrafficSource(
                   source.cidr(),
                   sameNetwork,
-                  sameNetwork || target.peerNetworks().contains(source.network()));
+                  inVnet,
+                  false,
+                  !inVnet && target.vnetBeyondPeerings());
           for (RuleSet rules : target.ruleSets()) {
             Verdict verdict = evaluate(rules.rules(), port.getValue(), traffic);
             String key = rules.field() + "\n" + rules.name() + "\n" + port.getKey();

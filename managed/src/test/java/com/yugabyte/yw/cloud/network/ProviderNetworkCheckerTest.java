@@ -215,7 +215,12 @@ public class ProviderNetworkCheckerTest {
   private static SubnetFact inNetwork(
       String field, String id, String cidr, RuleSet rules, String network, String... peers) {
     return new SubnetFact(
-        field, id, cidr(cidr), List.of(rules), ROUTED, false, network, Set.of(peers));
+        field, id, cidr(cidr), List.of(rules), ROUTED, false, network, Set.of(peers), false);
+  }
+
+  /** An Azure subnet whose VNet may reach other VNets through a gateway or user-defined routes. */
+  private static SubnetFact behindGateway(String field, String id, String cidr, RuleSet rules) {
+    return new SubnetFact(field, id, cidr(cidr), List.of(rules), ROUTED, false, id, Set.of(), true);
   }
 
   @Test
@@ -310,6 +315,50 @@ public class ProviderNetworkCheckerTest {
             null,
             new ArrayList<>());
     assertEquals(List.of(), findings);
+  }
+
+  @Test
+  public void vnetRuleIsUnknownForVnetsJoinedByAGateway() {
+    // The default rules of an NSG, in two VNets that aren't peered.
+    RuleSet defaults =
+        rules(
+            rule(65000, true, List.of(), Set.of(Source.VNET)),
+            rule(65500, false, List.of(), Set.of(Source.ANY)));
+    // Spokes of a hub: the VirtualNetwork tag may cover the other VNet.
+    List<String> warnings = new ArrayList<>();
+    List<ProviderNetworkFinding> findings =
+        check(
+            List.of(
+                behindGateway(
+                    "network.regions[0].zones[0].subnet", "east", "10.0.1.0/24", defaults),
+                behindGateway(
+                    "network.regions[1].zones[0].subnet", "west", "10.1.1.0/24", defaults)),
+            null,
+            warnings);
+    assertEquals(List.of(), findings);
+    assertTrue(
+        warnings.toString(), warnings.stream().anyMatch(w -> w.contains("from subnet west")));
+
+    // Without a gateway or user-defined routes, the default rules deny the other VNet.
+    findings =
+        check(
+            List.of(
+                inNetwork(
+                    "network.regions[0].zones[0].subnet",
+                    "east/default",
+                    "10.0.1.0/24",
+                    defaults,
+                    "east"),
+                inNetwork(
+                    "network.regions[1].zones[0].subnet",
+                    "west/default",
+                    "10.1.1.0/24",
+                    defaults,
+                    "west")),
+            null,
+            new ArrayList<>());
+    assertFalse(findings.isEmpty());
+    assertTrue(findings.stream().allMatch(f -> f.check() == Check.PORT));
   }
 
   @Test

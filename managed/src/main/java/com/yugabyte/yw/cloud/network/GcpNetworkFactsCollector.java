@@ -133,7 +133,8 @@ public class GcpNetworkFactsCollector implements NetworkFactsCollector {
               hostRoute,
               false,
               project + "/" + network,
-              Set.of()));
+              Set.of(),
+              false));
     }
     return new NetworkFacts(subnets, warnings, firewallIncomplete);
   }

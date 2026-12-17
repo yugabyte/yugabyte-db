@@ -3,6 +3,7 @@
 package com.yugabyte.yw.cloud.network;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
@@ -120,6 +121,8 @@ public class AzuNetworkFactsCollectorTest {
     assertEquals((VNET_ID + "west").toLowerCase(), westSubnet.network());
     assertEquals(Set.of((VNET_ID + "east").toLowerCase()), westSubnet.peerNetworks());
     assertTrue(facts.subnets().get(0).peerNetworks().isEmpty());
+    // No gateway subnet, route table or peering that uses the remote gateway.
+    assertFalse(westSubnet.vnetBeyondPeerings());
     // The zones of a region share one subnet; the two VNets' subnets are both checked.
     assertEquals(1, ProviderNetworkChecker.checkOverlaps(facts.subnets()).size());
   }

@@ -147,7 +147,8 @@ public class AwsNetworkFactsCollector implements NetworkFactsCollector {
                       hostRoute(routeTables.get(zone.getSubnet()), hostIp, hostInVpc), hostInVpc),
               false,
               region.getVnetName(),
-              Set.of()));
+              Set.of(),
+              false));
       if (StringUtils.isNotEmpty(zone.getSecondarySubnet())) {
         facts.add(
             new SubnetFact(
@@ -158,7 +159,8 @@ public class AwsNetworkFactsCollector implements NetworkFactsCollector {
                 null,
                 true,
                 region.getVnetName(),
-                Set.of()));
+                Set.of(),
+                false));
       }
     }
     return facts;
