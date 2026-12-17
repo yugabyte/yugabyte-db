@@ -7486,7 +7486,7 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
 
     createSlot(replApi0, slotName, "test_decoding");
 
-    
+
 
     PGReplicationStream stream0 = replApi0.replicationStream()
         .logical()
@@ -8659,9 +8659,9 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
   }
 
   /*
-   * Checks that the walsender recovers when the publication does not exist at the read time
-   * InitVirtualWal uses: the failed lookup must be retried at the latest read time and streaming
-   * must proceed. Both the failed lookup and the retry happen inside one START_REPLICATION command.
+   * Checks that the walsender streams when the publication does not exist at the read time
+   * InitVirtualWal uses: with yb_ignore_read_time_in_walsender set, it reads the publication as of
+   * now.
    *
    * This mimics the state the walsender is left in after a YSQL major version upgrade, but reaches
    * it through a different condition: creating the publication after the slot, rather than

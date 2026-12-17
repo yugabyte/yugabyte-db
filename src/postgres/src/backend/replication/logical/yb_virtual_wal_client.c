@@ -137,10 +137,8 @@ static List *unacked_transactions = NIL;
  */
 static YbcReplicationSlotHashRange *slot_hash_range = NULL;
 
-static List *YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables);
-static List *YBCGetTablesWithRetryIfNeeded(List *publication_names,
-										   bool *yb_is_pub_all_tables,
-										   bool *skip_setting_yb_read_time);
+static List *YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables,
+						  bool *skip_setting_yb_read_time);
 static void YBCRemoveTablesWithoutPrimaryKeyIfNotAllowedBySlot(List **tables);
 
 static void InitVirtualWal(List *publication_names,
@@ -360,13 +358,38 @@ YBCDestroyVirtualWal()
 	MemoryContextSwitchTo(caller_context);
 }
 
+/*
+ * Reads the tables the slot streams as of the catalog snapshot the caller set,
+ * or as of now if yb_ignore_read_time_in_walsender is set, in which case it
+ * sets *skip_setting_yb_read_time.
+ */
 static List *
-YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables)
+YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables,
+			 bool *skip_setting_yb_read_time)
 {
 	List	   *yb_publications;
 	List	   *tables;
 
 	Assert(IsTransactionState());
+
+	if (yb_ignore_read_time_in_walsender)
+	{
+		/*
+		 * After a YSQL major version upgrade, the catalog as of a time before
+		 * the catalog upgrade finished is missing or partly restored, and a
+		 * partly restored one reads without error but lacks tables. The
+		 * setting is used only while no DDL runs, so the tables as of now are
+		 * the tables as of the snapshot.
+		 */
+		elog(DEBUG1, "Reading the slot's tables as of now");
+		YbResetVirtualWalCatalogSnapshot();
+
+		/* Drop pg_publication entries cached as of the snapshot. */
+		CatalogCacheFlushCatalog(PublicationRelationId);
+
+		if (skip_setting_yb_read_time)
+			*skip_setting_yb_read_time = true;
+	}
 
 	if (publication_names != NIL)
 	{
@@ -388,54 +411,6 @@ YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables)
 											false /* pubviaroot */ );
 		*yb_is_pub_all_tables = true;
 	}
-
-
-	return tables;
-}
-
-static List *
-YBCGetTablesWithRetryIfNeeded(List *publication_names, bool *yb_is_pub_all_tables,
-							  bool *skip_setting_yb_read_time)
-{
-	List	   *tables;
-	MemoryContext caller_context = CurrentMemoryContext;
-
-	PG_TRY();
-	{
-		tables = YBCGetTables(publication_names, yb_is_pub_all_tables);
-	}
-	PG_CATCH();
-	{
-		MemoryContext error_context = MemoryContextSwitchTo(caller_context);
-		ErrorData  *edata = CopyErrorData();
-
-		if (!yb_ignore_read_time_in_walsender || edata->sqlerrcode != ERRCODE_UNDEFINED_OBJECT)
-		{
-			MemoryContextSwitchTo(error_context);
-			PG_RE_THROW();
-		}
-
-		/* Clean up the error state before retrying. */
-		FlushErrorState();
-		FreeErrorData(edata);
-
-		elog(DEBUG1, "Encountered an error while trying to fetch tables by "
-			 "setting yb_read_time. Will retry by resetting it.");
-		YbResetVirtualWalCatalogSnapshot();
-
-		/*
-		 * The failed lookup above may have cached a negative pg_publication
-		 * entry at the old yb_read_time. Drop it so that the retry below reads
-		 * from storage instead of being answered from that entry.
-		 */
-		CatalogCacheFlushCatalog(PublicationRelationId);
-
-		if (skip_setting_yb_read_time)
-			*skip_setting_yb_read_time = true;
-
-		tables = YBCGetTables(publication_names, yb_is_pub_all_tables);
-	}
-	PG_END_TRY();
 
 	/*
 	 * Remove tables without primary key if replication slot does not allow them.
@@ -555,7 +530,7 @@ InitVirtualWal(List *publication_names,
 
 	/*
 	 * Flush the pg_publication syscaches (PUBLICATIONNAME / PUBLICATIONOID) so
-	 * that the by-name publication lookup in YBCGetTablesWithRetryIfNeeded
+	 * that the by-name publication lookup in YBCGetTables
 	 * below is served from storage at the catalog snapshot just set above,
 	 * rather than from a catcache entry that may have been warmed earlier at a
 	 * different (latest) read time.
@@ -563,18 +538,18 @@ InitVirtualWal(List *publication_names,
 	YbCatalogCacheFlushCatalogWithoutCallbacks(PublicationRelationId);
 
 	/*
-	 * We may encounter a failure prompting a retry in 2 cases:
+	 * We may encounter a failure in 2 cases:
 	 *   1. When publication was created after the slot creation.
 	 *   2. After PG 15 upgrade if last_pub_refresh_time lies in the period
 	 * 		where YB was running PG 11.
 	 * In the first case we do not expect yb_ignore_read_time_in_walsender
-	 * to be true and we should error out without retrying.
+	 * to be true and we should throw an error.
 	 * In the second case, the only way to proceed is to query
 	 * the tables in the publication as of now. So, yb_ignore_read_time_in_walsender
 	 * should be set and we will fetch the tables in publication as of now.
 	 */
-	tables = YBCGetTablesWithRetryIfNeeded(publication_names, &yb_is_pub_all_tables,
-										   &skip_setting_yb_read_time);
+	tables = YBCGetTables(publication_names, &yb_is_pub_all_tables,
+						  &skip_setting_yb_read_time);
 
 	yb_publication_oids = YBGetPublicationOidsByNames(publication_names);
 	if (yb_enable_consistent_replication_from_hash_range &&
@@ -722,14 +697,8 @@ YBCReadRecord(List *publication_names)
 				CallSystemCacheCallbacks();
 			}
 
-			/*
-			 * We will need a retry post PG 15 upgrade, when the publication_refresh_time
-			 * lies in the period where YB was running PG 11.
-			 * If yb_ignore_read_time_in_walsender is set then try to fetch the tables
-			 * in publication as of now upon retry.
-			 */
-			tables = YBCGetTablesWithRetryIfNeeded(publication_names,
-												   &yb_is_pub_all_tables, NULL);
+			tables = YBCGetTables(publication_names, &yb_is_pub_all_tables,
+								  NULL);
 
 			table_oids = YBCGetTableOids(tables);
 			YBCUpdatePublicationTableList(MyReplicationSlot->data.yb_stream_id,
