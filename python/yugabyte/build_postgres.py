@@ -398,6 +398,42 @@ class PostgresBuilder(YbBuildToolBase):
     def is_gcc(self) -> bool:
         return self.compiler_family == 'gcc'
 
+    def get_additional_c_cxx_flags(self, step: str) -> List[str]:
+        additional_c_cxx_flags = [
+            '-Wimplicit-function-declaration',
+            '-DHAVE__BUILTIN_CONSTANT_P=1',
+            '-Werror=implicit-function-declaration',
+            '-Werror=int-conversion',
+        ]
+
+        if self.is_clang():
+            additional_c_cxx_flags += [
+                '-Wno-shorten-64-to-32',
+                '-Wno-gnu-folding-constant',
+            ]
+
+        if step == 'make':
+            additional_c_cxx_flags += [
+                '-Wall',
+                '-Werror',
+            ]
+
+            if self.build_type in ['asan', 'asan_release']:
+                additional_c_cxx_flags += [
+                    '-fsanitize-recover=signed-integer-overflow',
+                    '-fsanitize-recover=shift-base',
+                    '-fsanitize-recover=shift-exponent'
+                ]
+
+        # Tell gdb to pretend that we're compiling the code in the $YB_SRC_ROOT/src/postgres
+        # directory.
+        additional_c_cxx_flags += [
+            '-fdebug-prefix-map=%s=%s' % (build_path, source_path)
+            for build_path in get_absolute_path_aliases(self.pg_build_root)
+            for source_path in get_absolute_path_aliases(self.postgres_src_dir)
+        ]
+        return additional_c_cxx_flags
+
     def set_env_vars(self, step: str) -> None:
         if step not in BUILD_STEPS:
             raise RuntimeError(
@@ -460,39 +496,7 @@ class PostgresBuilder(YbBuildToolBase):
                 self.cmake_cache.get_or_raise('POSTGRES_FINAL_EXE_LD_FLAGS'),
                 self.cmake_cache.get_or_raise('POSTGRES_FINAL_LD_FLAGS')))
 
-        additional_c_cxx_flags = [
-            '-Wimplicit-function-declaration',
-            '-DHAVE__BUILTIN_CONSTANT_P=1',
-            '-Werror=implicit-function-declaration',
-            '-Werror=int-conversion',
-        ]
-
-        if self.is_clang():
-            additional_c_cxx_flags += [
-                '-Wno-shorten-64-to-32',
-                '-Wno-gnu-folding-constant',
-            ]
-
-        if is_make_step:
-            additional_c_cxx_flags += [
-                '-Wall',
-                '-Werror',
-            ]
-
-            if self.build_type in ['asan', 'asan_release']:
-                additional_c_cxx_flags += [
-                    '-fsanitize-recover=signed-integer-overflow',
-                    '-fsanitize-recover=shift-base',
-                    '-fsanitize-recover=shift-exponent'
-                ]
-
-        # Tell gdb to pretend that we're compiling the code in the $YB_SRC_ROOT/src/postgres
-        # directory.
-        additional_c_cxx_flags += [
-            '-fdebug-prefix-map=%s=%s' % (build_path, source_path)
-            for build_path in get_absolute_path_aliases(self.pg_build_root)
-            for source_path in get_absolute_path_aliases(self.postgres_src_dir)
-        ]
+        additional_c_cxx_flags = self.get_additional_c_cxx_flags(step)
 
         for var_name in COMPILER_AND_LINKER_FLAG_ENV_VAR_NAMES:
             os.environ[var_name] = adjust_compiler_or_linker_flags(
@@ -1092,16 +1096,33 @@ class PostgresBuilder(YbBuildToolBase):
 
     def get_meson_compiler_env(self) -> Dict[str, str]:
         """
-        Meson calls the compilers directly rather than through YB's compiler wrappers, which need
-        the build_postgres.py environment and so would break a plain "ninja" in the build
-        directory.  ccache is used the same way the wrappers use it.
+        The compilers are YB's compiler wrappers, as for configure: they add ccache, remote
+        compilation (YB_REMOTE_COMPILATION=1 in the environment ninja runs with) and YB's checks.
+        They find the build root, compiler and thirdparty directory from their working directory,
+        which ninja keeps inside the build root, so a plain "ninja" in the build directory works.
+        Expects set_env_vars() to have run.
         """
-        cc = self.cmake_cache.get_or_raise('YB_RESOLVED_C_COMPILER')
-        cxx = self.cmake_cache.get_or_raise('YB_RESOLVED_CXX_COMPILER')
-        if not os.environ.get('YB_NO_CCACHE') and shutil.which('ccache'):
-            cc = 'ccache ' + cc
-            cxx = 'ccache ' + cxx
-        return {'CC': cc, 'CXX': cxx}
+        return {'CC': os.environ['CC'], 'CXX': os.environ['CXX']}
+
+    def get_meson_build_only_c_args(self) -> List[str]:
+        """
+        C flags the make step adds on top of the configure step's (-Wall, the -Werror=... flags
+        that configure turns into warnings, the ASAN -fsanitize-recover flags).  Meson must not
+        use them in its compiler checks, so meson.build adds them to the build targets only.
+        -Werror itself comes from -Dwerror=true.
+        """
+        cmake_cflags = self.cmake_cache.get_or_raise('POSTGRES_FINAL_C_FLAGS')
+
+        def cflags_for_step(step: str) -> List[str]:
+            return adjust_compiler_or_linker_flags(
+                cmake_cflags + ' ' + ' '.join(self.get_additional_c_cxx_flags(step)),
+                step,
+                flag_var_name='CFLAGS').split()
+
+        configure_cflags = set(cflags_for_step('configure'))
+        return [f for f in cflags_for_step('make')
+                if f not in configure_cflags and f != '-Werror' and
+                not f.startswith('-fdebug-prefix-map=')]
 
     def get_meson_setup_args(self) -> List[str]:
         """
@@ -1135,6 +1156,9 @@ class PostgresBuilder(YbBuildToolBase):
             'buildtype': 'plain',
             'debug': True,
             'werror': True,
+            # Like make, link shared libraries without -Wl,--no-undefined: sanitizer builds leave
+            # the runtime's symbols undefined in them.  Executables get it from yb_exe_ldflags_ex.
+            'b_lundef': False,
             'extra_version': '-YB-' + self.get_yb_version(),
             'cassert': cassert,
             'auto_features': 'disabled',
@@ -1157,6 +1181,11 @@ class PostgresBuilder(YbBuildToolBase):
             'cpp_link_args': split_flags('LDFLAGS'),
             'yb_build_root': self.build_root,
             'yb_exe_link_args': split_flags('YB_PG_EXE_LD_FLAGS_AFTER_YB_LIBS'),
+            # The linker flags from LDFLAGS_EX, e.g. -Wl,--no-undefined, which make applies to
+            # executables only.
+            'yb_exe_ldflags_ex': [f for f in split_flags('LDFLAGS_EX')
+                                  if f.startswith(('-Wl,', '-l', '-L'))],
+            'yb_build_c_args': self.get_meson_build_only_c_args(),
             'yb_build_tests': os.environ.get('YB_DO_NOT_BUILD_TESTS') != '1',
             'yb_pg_compiler_config_sanitizer': split_flags('YB_PG_COMPILER_CONFIG_SANITIZER'),
         }
@@ -1184,7 +1213,7 @@ class PostgresBuilder(YbBuildToolBase):
         if configured:
             cmd.append('--reconfigure')
         cmd += [self.meson_build_dir, self.postgres_src_dir] + setup_args
-        with EnvVarContext(**compiler_env):
+        with EnvVarContext(**compiler_env), WorkDirContext(self.build_root):
             run_program(cmd, capture_output=False)
         with open(self.meson_setup_stamp_path, 'w') as stamp_file:
             stamp_file.write(stamp)
@@ -1206,7 +1235,8 @@ class PostgresBuilder(YbBuildToolBase):
     def link_meson_outputs_into_pg_build_root(self) -> None:
         """
         Tests run pg_regress and pg_isolation_regress from postgres_build (see
-        PgRegressBuilder.java), and Odyssey links libpgcommon.a and libpgport.a from there.
+        PgRegressBuilder.java), Odyssey links libpgcommon.a and libpgport.a from there, and the LTO
+        link (lto.py) reads the server libraries and libyb_pgbackend's link command there.
         """
         for rel_path in [
                 'src/test/regress/pg_regress',
@@ -1214,7 +1244,9 @@ class PostgresBuilder(YbBuildToolBase):
                 'src/test/isolation/pg_isolation_regress',
                 'src/test/isolation/isolationtester',
                 'src/common/libpgcommon.a',
-                'src/port/libpgport.a']:
+                'src/common/libpgcommon_srv.a',
+                'src/port/libpgport.a',
+                'src/port/libpgport_srv.a']:
             target = os.path.join(self.meson_build_dir, rel_path)
             link_path = os.path.join(self.pg_build_root, rel_path)
             if not os.path.exists(target):
@@ -1223,6 +1255,32 @@ class PostgresBuilder(YbBuildToolBase):
             if os.path.lexists(link_path):
                 os.remove(link_path)
             os.symlink(target, link_path)
+
+        self.write_meson_yb_pgbackend_link_cmd()
+
+    def write_meson_yb_pgbackend_link_cmd(self) -> None:
+        """
+        The compiler wrapper records the libyb_pgbackend link command next to the library, with
+        paths relative to the Meson build directory.  lto.py looks for it in
+        postgres_build/src/backend and resolves relative object paths there, so write a copy with
+        absolute object paths.
+        """
+        backend_dir = os.path.join(self.pg_build_root, 'src', 'backend')
+        mkdir_p(backend_dir)
+        prefix = 'link_cmd_libyb_pgbackend' + self.shared_library_suffix
+        for file_name in os.listdir(backend_dir):
+            if file_name.startswith(prefix):
+                os.remove(os.path.join(backend_dir, file_name))
+        meson_backend_dir = os.path.join(self.meson_build_dir, 'src', 'backend')
+        for file_name in os.listdir(meson_backend_dir):
+            if not file_name.startswith(prefix):
+                continue
+            with open(os.path.join(meson_backend_dir, file_name)) as link_cmd_file:
+                args = link_cmd_file.read().split()
+            args = [os.path.join(self.meson_build_dir, arg) if arg.endswith('.o') else arg
+                    for arg in args]
+            with open(os.path.join(backend_dir, file_name), 'w') as link_cmd_file:
+                link_cmd_file.write(' '.join(args) + '\n')
 
     def build_postgres_meson(self) -> None:
         if self.should_configure:

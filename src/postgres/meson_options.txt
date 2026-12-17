@@ -234,3 +234,9 @@ option('yb_build_tests', type: 'boolean', value: true,
 
 option('yb_pg_compiler_config_sanitizer', type: 'array', value: [],
   description: 'Command that strips build-machine-private flags from the values pg_config reports; empty reports them verbatim')
+
+option('yb_exe_ldflags_ex', type: 'array', value: [],
+  description: 'Linker arguments for executables only, like LDFLAGS_EX in the makefiles (e.g. -Wl,--no-undefined)')
+
+option('yb_build_c_args', type: 'array', value: [],
+  description: 'C compiler arguments for the build targets but not the compiler checks, like the make-step CFLAGS build_postgres.py writes into Makefile.global')

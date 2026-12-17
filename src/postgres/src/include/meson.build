@@ -65,6 +65,10 @@ var_ldflags = ' '.join(
 )
 var_ldflags_sl = ''.join(ldflags_sl)
 var_ldflags_ex = '' # FIXME
+
+# YB: as configure sets it.
+var_ldflags_ex = ' '.join(yb_exe_ldflags_ex)
+
 # FIXME - some extensions might directly use symbols from one of libs. If
 # that symbol isn't used by postgres, and statically linked, it'll cause an
 # undefined symbol at runtime. And obviously it'll cause problems for

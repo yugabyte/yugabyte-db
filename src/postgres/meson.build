@@ -813,7 +813,7 @@ if not gssapiopt.disabled()
       args: test_c_args, include_directories: postgres_inc)
     cdata.set('ENABLE_GSS', 1)
 
-    krb_srvtab = 'FILE:/@0@/krb5.keytab)'.format(get_option('sysconfdir'))
+    krb_srvtab = 'FILE:@0@/krb5.keytab'.format(get_option('prefix') / get_option('sysconfdir')) # YB: as configure sets it
     cdata.set_quoted('PG_KRB_SRVTAB', krb_srvtab)
   elif gssapiopt.enabled()
     error('''could not find function 'gss_store_cred_into' required for GSSAPI''')
@@ -3389,9 +3389,14 @@ ldflags += '-Wl,-rpath,' + yb_lib_dir
 # -Wstrict-prototypes, -Wdeclaration-after-statement, -Wmissing-prototypes,
 # -Wmissing-variable-declarations or -Werror=vla.  The configure path drops
 # PG's set the same way, when build_postgres.py rewrites CFLAGS in
-# Makefile.global.
-cflags_warn = []
+# Makefile.global.  yb_build_c_args holds the flags that CFLAGS rewrite adds,
+# which must stay out of the compiler checks.
+cflags_warn = get_option('yb_build_c_args')
 cxxflags_warn = []
+
+# Linker flags for executables only (e.g. -Wl,--no-undefined), like LDFLAGS_EX
+# in the makefiles.  Shared libraries and modules must not get them.
+yb_exe_ldflags_ex = get_option('yb_exe_ldflags_ex')
 
 # Executables that link YB C++ libraries take yb_exe_link_args (e.g. static
 # tcmalloc) after them, like YB_PG_EXE_LD_FLAGS_AFTER_YB_LIBS in the makefiles.
@@ -3706,6 +3711,12 @@ frontend_code = declare_dependency(
   link_with: [fe_utils, common_static, pgport_static],
   sources: generated_headers_stamp,
   dependencies: [os_deps, libintl],
+)
+
+# YB: only executables use frontend_code, so it carries LDFLAGS_EX.
+frontend_code = declare_dependency(
+  link_args: yb_exe_ldflags_ex,
+  dependencies: frontend_code,
 )
 
 backend_both_deps += [

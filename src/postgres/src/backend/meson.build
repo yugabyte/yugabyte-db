@@ -164,7 +164,7 @@ if host_system == 'windows'
 endif
 
 # YB
-backend_link_args += yb_backend_link_args + yb_exe_link_args
+backend_link_args += yb_backend_link_args + yb_exe_link_args + yb_exe_ldflags_ex
 
 postgres = executable('postgres',
   backend_input,
@@ -207,10 +207,28 @@ yb_pgbackend = shared_library('yb_pgbackend',
   link_depends: yb_pgbackend_exports,
   version: '1.' + pg_version_major.to_string(),
   soversion: '1',
+  darwin_versions: ['1', '1.' + pg_version_major.to_string()],
   dependencies: backend_build_deps + [shlib_code],
   kwargs: default_lib_args + {'name_prefix': 'lib'},
 )
 backend_targets += yb_pgbackend
+
+# The make build also installs a static library and a .pc file.  Nothing in
+# the repo uses either.
+yb_pgbackend_st = static_library('yb_pgbackend',
+  objects: backend_objs,
+  link_whole: backend_link_with,
+  kwargs: default_lib_args + {'name_prefix': 'lib'},
+)
+backend_targets += yb_pgbackend_st
+
+pkgconfig.generate(
+  name: 'libyb_pgbackend',
+  description: 'PostgreSQL libyb_pgbackend library',
+  url: pg_url,
+  libraries: yb_pgbackend,
+  libraries_private: backend_both_deps + yb_backend_link_args,
+)
 
 pg_mod_c_args = cflags_mod
 pg_mod_cxx_args = cxxflags_mod
