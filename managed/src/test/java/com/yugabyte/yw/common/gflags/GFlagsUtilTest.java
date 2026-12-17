@@ -692,11 +692,13 @@ public class GFlagsUtilTest extends FakeDBApplication {
   public void testConfigParsing() {
     StringBuilder sb = new StringBuilder();
     sb.append("#some comment\n")
+        .append("  # --commented=out\n")
         .append("--key=true\n")
         .append("--key2\n")
         .append("some=rrr\n") // will be ignored
-        .append("--key3 = val3 #TODO\n")
-        .append("--ysql_pg_conf_csv=yb_enable_cbo=on,timezone=UTC");
+        .append("--key3 = val3\n")
+        .append("--ysql_pg_conf_csv=yb_enable_cbo=on,timezone=UTC\n")
+        .append("--ysql_hba_conf_csv=host all all 192.0.2.0/24 ldap ldapbindpasswd=pa#ss");
     Map<String, String> gflags = GFlagsUtil.parseConfigContents(sb.toString());
     assertEquals(
         Map.of(
@@ -707,7 +709,9 @@ public class GFlagsUtilTest extends FakeDBApplication {
             "key3",
             "val3",
             "ysql_pg_conf_csv",
-            "yb_enable_cbo=on,timezone=UTC"),
+            "yb_enable_cbo=on,timezone=UTC",
+            "ysql_hba_conf_csv",
+            "host all all 192.0.2.0/24 ldap ldapbindpasswd=pa#ss"),
         gflags);
   }
 

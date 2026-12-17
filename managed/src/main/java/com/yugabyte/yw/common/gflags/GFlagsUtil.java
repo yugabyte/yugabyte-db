@@ -2871,14 +2871,14 @@ public class GFlagsUtil {
         .lines()
         .forEach(
             line -> {
-              String[] split = line.split("#"); // to ignore comments.
-              // A value can hold "=", as in ysql_pg_conf_csv=yb_enable_cbo=on.
-              String[] split2 = split[0].split("=", 2);
-              if (!split2[0].trim().startsWith("--")) {
+              // Only a line starting with "--" holds a flag, so comment lines are skipped. The DB
+              // reads the value whole, "=" and "#" included, as in ysql_pg_conf_csv=a=b.
+              String[] split = line.split("=", 2);
+              if (!split[0].trim().startsWith("--")) {
                 return;
               }
-              String key = split2[0].trim().substring(2);
-              String val = split2.length == 1 ? "" : split2[1].trim();
+              String key = split[0].trim().substring(2);
+              String val = split.length == 1 ? "" : split[1].trim();
               result.put(key, val);
             });
     return result;
