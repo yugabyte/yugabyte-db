@@ -358,6 +358,13 @@ the VWAL takes a flush of C as confirming every transaction that commits at or b
 (`CalculateRestartLSN`). So a YB publisher is told only the end positions of local commits, and,
 with nothing pending, the keepalive position.
 
+Upstream confirms only at the end of the receive loop, which it doesn't reach while data keeps
+arriving, and answers a keepalive's reply request only when it gets to that message in the stream.
+Apply on YB is much slower than decoding, so a backlog that takes longer than the publisher's
+`wal_sender_timeout` to apply would lose its connection and resume after an error. The worker
+also confirms between transactions, at most once per `wal_receiver_status_interval`
+(`yb_send_drain_feedback`).
+
 Upstream's walsender reports its send position in keepalives, which stays put while the
 publisher is idle. A table waiting to pass a position, such as one in SYNCDONE, would then wait
 for the next write. On a `HYBRID_TIME` slot the walsender reports the slot's restart time instead
@@ -827,10 +834,10 @@ asynchronous apply.
 |---|---|---|
 | G1 ownership, catalog freshness | `TestPgSubscriptionLifecycleMultiNode` (one worker across nodes, tablesync stopped on apply exit, failover, cross-node ALTER, DISABLE and REFRESH, `disable_on_error` keeping another node's ALTER, no worker without invalidation messages), `TestPgSubscriptionLifecycle`, `…CatalogRefresh`, `…LegacyDdlMode` (CREATE SUBSCRIPTION refused) | A partition; a lost lock; a slow-exiting owner |
 | G2 apply path | `TestPgSubscription` (a REPLICA IDENTITY FULL lookup uses the secondary index), `…ApplyChecks`, `…IndexBuild`, `…PartitionUpdate`, `…SecondaryIndex` (an UPDATE writes only the indexes whose columns changed), `…SkipTransaction`, `…SubscriberOnlyColumn`, `…YbOutputChange` (the subscriber's own slot is `yboutput`), `…CommitTimestamp` (no origin reports for YB rows) | A key-changing UPDATE; TRUNCATE, which needs a PG publisher |
-| G3 exactly-once, feedback | `TestPgSubscriptionApplyProgress` (resent transactions applied once, repeated restarts, DROP removes the origin's row), `…HybridTime` (slots are `HYBRID_TIME`, restart resumes from the origin's progress, feedback never passes a transaction being received or the local commit), `…FailoverExactlyOnce` (about 15,000 rows across a node kill, with and without feedback) | Two owners at once (3.6); a `SEQUENCE` slot attached by hand (unsupported) |
+| G3 exactly-once, feedback | `TestPgSubscriptionApplyProgress` (resent transactions applied once, repeated restarts, DROP removes the origin's row), `…HybridTime` (slots are `HYBRID_TIME`, restart resumes from the origin's progress, feedback never passes a transaction being received or the local commit), `…FailoverExactlyOnce` (about 15,000 rows across a node kill, with and without feedback), `…DrainFeedback` (a drain longer than `wal_sender_timeout` keeps its walsender and logs no error) | Two owners at once (3.6); a `SEQUENCE` slot attached by hand (unsupported) |
 | P1 keepalive contract | `TestPgReplicationSlot.testHybridTimeKeepaliveCarriesRestartTime` (positions pass the publisher's hybrid time while idle and never go back); C++ `cdcsdk_consumption_consistent_changes-test` (`TestGetConsistentChangesIncludesRestartTime`, `TestMovingRestartTimeForwardWhenNothingToStream`) | — |
 | G4 table sync | `TestPgSubscriptionLifecycle.testTableSyncWithCopyData`, `testTableSyncRetriesAfterCopyFailure` and the retries into referenced, partitioned and colocated tables, `testTableSyncRefusesNonEmptyTable`, `testTableSyncRefusesSharedTable`, `testCopyDoesNotHoldOriginCatalog` (another table reaches READY, and a CREATE SUBSCRIPTION returns, during a copy), `…HybridTime` (READY on an idle publisher; a sync that fails after its copy resumes from S + 1 and applies every row once), `…LifecycleMultiNode.testCrossNodeDropDropsTablesyncSlot`, `…NoUniverseUuid` | A restart in SYNCWAIT or CATCHUP; a commit at exactly S, which a test can't arrange (argued in 4.1) |
-| G5 batching, pull mode, DDL | none yet | All three need Java tests |
+| G5 batching, pull mode, DDL | `TestPgSubscriptionApplyBatching`, `…ApplyBatchLookups`, `…ApplyBatchDeferChecks`, `…ApplyBatchTablesync`, `…ApplyBatchStress`, `…ApplyBatchStressNoPipelining`, `…FailoverExactlyOnceBatched` | Pull mode and DDL replication need Java tests |
 
 The drain benchmark behind the batching numbers is in `src/postgres/src/test/yb_subscription/bench`.
 
