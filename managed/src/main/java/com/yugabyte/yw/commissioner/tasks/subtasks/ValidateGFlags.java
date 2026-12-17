@@ -66,10 +66,9 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
   private static final Pattern SSH2_STDERR_PREFIX =
       Pattern.compile("^(?:Custom exit code exception: )?Runtime error: ");
 
-  // On Kubernetes, run_node_action.py runs the binary through kubectl exec
-  // (node_client_utils.py), whose stderr (the binary's included) comes first, followed by a
-  // CalledProcessError traceback ending in "Command '[<command>]' returned non-zero exit status
-  // <N>."
+  // On Kubernetes, run_node_action.py runs the binary through kubectl exec (node_client_utils.py),
+  // whose stderr (the binary's included) comes first, followed by a CalledProcessError traceback
+  // ending in "Command '[<command>]' returned non-zero exit status <N>."
   private static final Pattern KUBECTL_EXEC_FAILURE =
       Pattern.compile(
           "Traceback \\(most recent call last\\):.*returned non-zero exit status (-?\\d{1,9})\\.",
@@ -652,9 +651,9 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
       String fullOutput =
           RedactingService.redactSensitiveInfoInString(
               message, taskParams().ybSoftwareVersion, gFlagsValidation);
-      // Over SSH or kubectl, classify and report only the binary's stderr: the command around it
-      // can run past the summary's length cap, and response.code is run_node_action.py's exit
-      // code.
+      // Over SSH or kubectl, classify and report only the binary's stderr: the command around
+      // it can run past the summary's length cap, and response.code is run_node_action.py's
+      // exit code.
       String binaryOutput = null;
       int exitCode = response.code;
       Matcher remoteFailure = REMOTE_COMMAND_FAILURE.matcher(message);
@@ -696,9 +695,8 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
   }
 
   // gflags prints its errors at the start of a line ("ERROR: failed validation ..."). Anywhere
-  // else,
-  // "ERROR" is a Python log level ("... ERROR: Failed to establish SSH connection") or part of a
-  // flag value in a command line, not a rejection.
+  // else, "ERROR" is a Python log level ("... ERROR: Failed to establish SSH connection") or part
+  // of a flag value in a command line, not a rejection.
   private static boolean isDiagnosticLine(String line) {
     String trimmed = line.trim();
     return trimmed.startsWith("ERROR") || GLOG_ERROR_OR_FATAL_LINE.matcher(trimmed).find();
