@@ -2027,9 +2027,9 @@ public class AWSUtil implements CloudUtil {
               + " validation is not supported!");
     }
 
-    // An immutable bucket may be read-only to YBA (one shared only for restores), so don't write
-    // a test object to it. Listing is what YBC checks before a restore, and YBC still runs its
-    // write test on the DB nodes before each backup to an immutable config.
+    // An immutable bucket may be read-only to YBA, such as one shared only for restores, so only
+    // list it, as YBC does before a restore. Writes are left to the backups' own prechecks,
+    // such as YBC's write test on the DB nodes before a YBC backup.
     if (immutableStorage) {
       // Not tryListObjects: its HeadBucket turns a missing bucket into a 412, where the storage
       // validators report the S3Exception as a field error.

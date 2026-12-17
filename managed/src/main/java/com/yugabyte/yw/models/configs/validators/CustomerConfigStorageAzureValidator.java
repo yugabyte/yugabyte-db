@@ -77,6 +77,7 @@ public class CustomerConfigStorageAzureValidator extends CustomerConfigStorageVa
         regionConfig.azureSasToken = location.azureSasToken;
         regionConfig.useAzureIam = azureData.useAzureIam;
         regionConfig.azureClientId = azureData.azureClientId;
+        regionConfig.immutableStorage = azureData.immutableStorage;
         validateAzureUrl(
             regionConfig, CustomerConfigConsts.REGION_LOCATION_FIELDNAME, location.location);
       }

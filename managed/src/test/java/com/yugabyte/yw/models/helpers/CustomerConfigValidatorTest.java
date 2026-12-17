@@ -1500,18 +1500,19 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
     data.put(BACKUP_LOCATION_FIELDNAME, containerUrl);
     data.put(AZUtil.AZURE_STORAGE_SAS_TOKEN_FIELDNAME, "fakeToken");
     data.put("IMMUTABLE_STORAGE", true);
+    ObjectNode regionData = Json.newObject();
+    regionData.put(REGION_FIELDNAME, "eastus");
+    regionData.put(REGION_LOCATION_FIELDNAME, "https://storagetestazure.windows.net/regional");
+    regionData.put(AZUtil.AZURE_STORAGE_SAS_TOKEN_FIELDNAME, "fakeRegionToken");
+    data.set(REGION_LOCATIONS_FIELDNAME, Json.newArray().add(regionData));
     CustomerConfig config = createConfig(ConfigType.STORAGE, NAME_AZURE, data);
 
     BlobContainerClient blobContainerClient =
         ((StubbedCustomerConfigValidator) customerConfigValidator).blobContainerClient;
     doCallRealMethod()
         .when(mockAZUtil)
-        .validateOnBlobContainerClient(
-            blobContainerClient,
-            "",
-            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST),
-            true);
-    // A read-only container.
+        .validateOnBlobContainerClient(any(), any(), any(), anyBoolean());
+    // Read-only containers.
     BlobClient blobClient = mock(BlobClient.class);
     doThrow(new BlobStorageException("This request is not authorized", null, null))
         .when(blobClient)
@@ -1524,7 +1525,8 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
 
     customerConfigValidator.validateConfig(config);
 
-    verify(mockIterable).iterator();
+    // The backup location and the region location.
+    verify(mockIterable, times(2)).iterator();
     verify(blobContainerClient, times(0)).getBlobClient(any());
   }
 
