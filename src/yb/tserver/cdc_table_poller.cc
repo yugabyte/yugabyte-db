@@ -25,6 +25,7 @@
 #include "yb/util/result.h"
 #include "yb/util/status_format.h"
 
+DECLARE_bool(cdc_enable_consistent_records);
 DECLARE_uint32(replication_failure_delay_exponent);
 
 namespace yb::tserver {
@@ -123,6 +124,12 @@ void CdcTablePoller::ReadStartingPoint() {
 }
 
 Status CdcTablePoller::PrepareGetChangesRequest(cdc::GetChangesRequestPB* req) {
+  // Without consistent records the CDC service returns a tablet's changes in WAL order, and the
+  // safe time of a response can be past a change that a later response returns. This poller
+  // publishes that safe time, see ChangesApplied.
+  SCHECK(
+      FLAGS_cdc_enable_consistent_records, IllegalState,
+      "The CDC table needs cdc_enable_consistent_records");
   SCHECK(next_request_, IllegalState, "Polling before the checkpoint has been read");
 
   req->set_stream_id(GetProducerTabletInfo().stream_id.ToString());
@@ -204,9 +211,14 @@ void CdcTablePoller::ChangesApplied(const XClusterOutputClientResponse& response
   next_request_ = std::move(next);
   applied_a_response_ = true;
 
-  // TODO: safe time. Every change of this tablet that commits up to the safe hybrid time of the
-  // response is in the CDC table now. Publishing that time, and the minimum across the tablets of
-  // a database, is what will let the walsender read the table in commit order.
+  // The CDC service has returned every change of this tablet that commits up to this time, since
+  // it skips the changes that commit up to the safe time of the next request. All of them are in
+  // the CDC table now. A transaction that is returned in parts does not move the time past its
+  // commit time before its last part. The consumer publishes the time, see
+  // XClusterConsumer::PublishXClusterSafeTime.
+  if (next_request_->safe_hybrid_time > 0) {
+    UpdateSafeTime(HybridTime(static_cast<uint64_t>(next_request_->safe_hybrid_time)));
+  }
 }
 
 void CdcTablePoller::CountApplyFailure() {
