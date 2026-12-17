@@ -859,6 +859,10 @@
             "description": "Choose categories, add extra collections, set advanced overrides."
           },
           "maySensitive": "May contain sensitive data",
+          "alwaysIncluded": "Always included",
+          "requiredComponent": "{{component}} (Required)",
+          "requiredTooltip_one": "{{lastComponent}} is required in every support bundle and cannot be excluded.",
+          "requiredTooltip_other": "{{components}} and {{lastComponent}} are required in every support bundle and cannot be excluded.",
           "coreFiles": {
             "maxCount": "Max recent core dumps",
             "maxSizeGb": "Max core dump size (GB)"

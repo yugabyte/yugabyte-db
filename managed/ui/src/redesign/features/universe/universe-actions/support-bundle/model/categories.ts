@@ -56,6 +56,8 @@ export interface SupportBundleComponentDef {
   /** Translation key under `supportBundleV2.component`. */
   i18nKey: string;
   sensitive?: boolean;
+  /** Collected in every bundle: support needs it for any diagnosis, so it can't be unchecked. */
+  alwaysIncluded?: boolean;
   k8sOnly?: boolean;
   /** Needs the host's /var/log or a node agent; the server drops it on Kubernetes universes. */
   vmOnly?: boolean;
@@ -80,7 +82,11 @@ export const SUPPORT_BUNDLE_CATEGORIES: SupportBundleCategoryDef[] = [
     recommended: true,
     components: [
       { component: SupportBundleComponentType.ApplicationLogs, i18nKey: 'applicationLogs' },
-      { component: SupportBundleComponentType.YbaMetadata, i18nKey: 'ybaMetadata' }
+      {
+        component: SupportBundleComponentType.YbaMetadata,
+        i18nKey: 'ybaMetadata',
+        alwaysIncluded: true
+      }
     ]
   },
   {
@@ -89,7 +95,7 @@ export const SUPPORT_BUNDLE_CATEGORIES: SupportBundleCategoryDef[] = [
     components: [
       { component: SupportBundleComponentType.UniverseLogs, i18nKey: 'universeLogs' },
       { component: SupportBundleComponentType.TabletReport, i18nKey: 'tabletReport' },
-      { component: SupportBundleComponentType.GFlags, i18nKey: 'gFlags' },
+      { component: SupportBundleComponentType.GFlags, i18nKey: 'gFlags', alwaysIncluded: true },
       { component: SupportBundleComponentType.Instance, i18nKey: 'instance' },
       { component: SupportBundleComponentType.YbcLogs, i18nKey: 'ybcLogs' },
       { component: SupportBundleComponentType.ClusterConfig, i18nKey: 'clusterConfig' },
@@ -205,6 +211,13 @@ export const getRecommendedComponents = (
   getAvailableCategories(context)
     .filter((category) => category.recommended)
     .flatMap((category) => category.components.map((def) => def.component));
+
+export const getAlwaysIncludedComponents = (
+  context: SupportBundleUniverseContext
+): SupportBundleSelectableComponent[] =>
+  getAvailableCategories(context).flatMap((category) =>
+    category.components.filter((def) => def.alwaysIncluded).map((def) => def.component)
+  );
 
 /** Takes a plain string because estimate responses key sizes by component name. */
 export const getCategoryForComponent = (component: string): SupportBundleCategoryId | undefined =>

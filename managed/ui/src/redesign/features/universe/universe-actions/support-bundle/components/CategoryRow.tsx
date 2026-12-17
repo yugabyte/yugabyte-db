@@ -1,11 +1,11 @@
-import { Fragment, ReactNode } from 'react';
+import { Fragment, ReactNode, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { mui, YBCheckbox, YBTag, YBTooltip } from '@yugabyte-ui-library/core';
 
 import { formatBytes } from '@app/utils/Formatters';
 import InfoSmallIcon from '@app/redesign/assets/approved/info-small.svg';
 
-import { SupportBundleCategoryDef } from '../model/categories';
+import { SupportBundleCategoryDef, SupportBundleComponentDef } from '../model/categories';
 
 const { styled, Box, Typography, useTheme } = mui;
 
@@ -23,6 +23,14 @@ const Row = styled(Box)(({ theme }) => ({
 const SensitiveText = styled('span')(({ theme }) => ({
   fontWeight: 600,
   color: theme.palette.warning[700]
+}));
+
+const RequiredText = styled('span')({
+  fontWeight: 600
+});
+
+const ExcludedText = styled('span')(({ theme }) => ({
+  color: theme.palette.grey[500]
 }));
 
 const SensitiveTag = styled('span')({
@@ -66,8 +74,33 @@ export const CategoryRow = ({
 }: CategoryRowProps) => {
   const { t } = useTranslation('translation', { keyPrefix: 'universeActions.supportBundleV2' });
   const theme = useTheme();
-  const hasSize = checked && sizeBytes !== undefined;
+  const [isRequiredTooltipOpen, setIsRequiredTooltipOpen] = useState(false);
+  const requiredNames = category.components
+    .filter((def) => def.alwaysIncluded)
+    .map((def) => t(`component.${def.i18nKey}`));
+  const hasRequired = requiredNames.length > 0;
+  // Required components are collected even when the category is unchecked, so unchecking only
+  // goes as far as partly checked.
+  const isPartial = hasRequired && !checked;
+  const hasSize = (checked || isPartial) && sizeBytes !== undefined;
   const sensitiveComponent = category.components.find((def) => def.sensitive);
+  const requiredTooltipHandlers = hasRequired
+    ? {
+        onMouseEnter: () => setIsRequiredTooltipOpen(true),
+        onMouseLeave: () => setIsRequiredTooltipOpen(false)
+      }
+    : {};
+
+  const renderComponentName = (def: SupportBundleComponentDef) => {
+    const name = t(`component.${def.i18nKey}`);
+    if (def.alwaysIncluded) {
+      return <RequiredText>{t('create.requiredComponent', { component: name })}</RequiredText>;
+    }
+    if (def.sensitive && !isPartial) {
+      return <SensitiveText>{name}</SensitiveText>;
+    }
+    return isPartial ? <ExcludedText>{name}</ExcludedText> : name;
+  };
 
   // The tag sits inline after the last component, as in the design, so it wraps with the text.
   const description = (
@@ -75,11 +108,7 @@ export const CategoryRow = ({
       {category.components.map((def, index) => (
         <Fragment key={def.component}>
           {index > 0 && ' \u00b7 '}
-          {def.sensitive ? (
-            <SensitiveText>{t(`component.${def.i18nKey}`)}</SensitiveText>
-          ) : (
-            t(`component.${def.i18nKey}`)
-          )}
+          {renderComponentName(def)}
         </Fragment>
       ))}
       {sensitiveComponent && ' '}
@@ -115,14 +144,35 @@ export const CategoryRow = ({
         <CheckboxLabel flex={1} minWidth={0}>
           <YBCheckbox
             checked={checked}
+            indeterminate={isPartial}
             disabled={disabled}
+            {...requiredTooltipHandlers}
             onChange={(event) => onToggle?.(event.target.checked)}
             dataTestId={`${dataTestId}-Checkbox`}
             label={
               <Box display="flex" flexDirection="column" gap={0.5}>
-                <Typography variant="body1" lineHeight="20px" color="text.primary">
-                  {t(`category.${category.id}`)}
-                </Typography>
+                <YBTooltip
+                  open={isRequiredTooltipOpen}
+                  title={
+                    hasRequired
+                      ? t('create.requiredTooltip', {
+                          count: requiredNames.length,
+                          components: requiredNames.slice(0, -1).join(', '),
+                          lastComponent: requiredNames[requiredNames.length - 1]
+                        })
+                      : ''
+                  }
+                >
+                  <Typography
+                    variant="body1"
+                    lineHeight="20px"
+                    color="text.primary"
+                    alignSelf="flex-start"
+                    {...requiredTooltipHandlers}
+                  >
+                    {t(`category.${category.id}`)}
+                  </Typography>
+                </YBTooltip>
                 {description}
               </Box>
             }
