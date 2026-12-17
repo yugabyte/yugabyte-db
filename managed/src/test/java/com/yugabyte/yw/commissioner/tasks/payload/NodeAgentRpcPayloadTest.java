@@ -46,12 +46,14 @@ import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.RuntimeConfigEntry;
 import com.yugabyte.yw.models.TelemetryProvider;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.TelemetryProviderService;
 import com.yugabyte.yw.models.helpers.exporters.audit.AuditLogConfig;
 import com.yugabyte.yw.models.helpers.exporters.audit.UniverseLogsExporterConfig;
 import com.yugabyte.yw.models.helpers.exporters.metrics.MetricsExportConfig;
 import com.yugabyte.yw.models.helpers.exporters.metrics.UniverseMetricsExporterConfig;
+import com.yugabyte.yw.models.helpers.provider.OCICloudInfo;
 import com.yugabyte.yw.models.helpers.telemetry.DataDogConfig;
 import com.yugabyte.yw.models.helpers.telemetry.ProviderType;
 import com.yugabyte.yw.nodeagent.InstallOtelCollectorInput;
@@ -287,6 +289,18 @@ public class NodeAgentRpcPayloadTest extends FakeDBApplication {
   @Test
   public void upgradedNodeAgentWithSecretEnvPasses() {
     NodeAgentRpcPayload.checkNodeAgentReadsSecretEnv(nodeAgent("2026.2.0.0-b10"), SECRET_ENV);
+  }
+
+  @Test
+  public void ociSourceCarriesTheProviderIdentityDomain() {
+    String url = "https://idcs-abc123.identity.oraclecloud.com";
+    Provider provider = ModelFactory.ociProvider(ModelFactory.testCustomer());
+    OCICloudInfo info = CloudInfoInterface.get(provider);
+    info.ociIdentityDomainUrl = url;
+    assertEquals(url, NodeAgentRpcPayload.ociSource(provider).getIdentityDomainUrl());
+    // Without the domain a node on OCI cannot get an identity.
+    info.ociIdentityDomainUrl = " ";
+    assertThrows(RuntimeException.class, () -> NodeAgentRpcPayload.ociSource(provider));
   }
 
   @Test

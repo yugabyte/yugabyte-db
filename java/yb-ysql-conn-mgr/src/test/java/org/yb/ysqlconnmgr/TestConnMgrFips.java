@@ -40,7 +40,6 @@ import org.yb.YBTestRunner;
 import org.yb.minicluster.MiniYBClusterBuilder;
 import org.yb.pgsql.ConnectionEndpoint;
 import org.yb.util.RequiresLinux;
-import org.yb.ysqlconnmgr.TestConnMgrSslSettings.TlsProbeFactory;
 
 /**
  * Tests that the client to YSQL Connection Manager TLS hop runs on the OpenSSL FIPS provider when
@@ -94,9 +93,6 @@ public class TestConnMgrFips extends BaseYsqlConnMgr {
 
   /**
    * Connects to conn mgr over TLS, offering only the given protocols and cipher suites.
-   *
-   * TODO: TlsProbeFactory is shared with TestConnMgrSslSettings; move it to BaseYsqlConnMgr or its
-   * own file if more tests start using it.
    */
   private Connection connectOffering(String[] protocols, String[] cipherSuites) throws Exception {
     TlsProbeFactory.offer(protocols, cipherSuites);

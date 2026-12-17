@@ -29,6 +29,8 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static play.mvc.Http.Status.BAD_REQUEST;
+import static play.mvc.Http.Status.CONFLICT;
+import static play.mvc.Http.Status.FORBIDDEN;
 import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 import static play.test.Helpers.contentAsString;
 
@@ -37,20 +39,28 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableList;
 import com.yugabyte.yw.commissioner.Common;
+import com.yugabyte.yw.commissioner.tasks.params.RotateAccessKeyParams;
 import com.yugabyte.yw.common.AccessManager;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.rbac.Permission;
 import com.yugabyte.yw.common.rbac.PermissionInfo.Action;
 import com.yugabyte.yw.common.rbac.PermissionInfo.ResourceType;
 import com.yugabyte.yw.controllers.handlers.AccessKeyHandler;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.AccessKey;
 import com.yugabyte.yw.models.AccessKey.KeyInfo;
 import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.FileData;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
+import com.yugabyte.yw.models.TaskInfo;
+import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
+import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.rbac.ResourceGroup;
 import com.yugabyte.yw.models.rbac.ResourceGroup.ResourceDefinition;
 import com.yugabyte.yw.models.rbac.Role;
@@ -62,6 +72,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -72,6 +83,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.pekko.stream.javadsl.FileIO;
 import org.apache.pekko.stream.javadsl.Source;
 import org.apache.pekko.util.ByteString;
+import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Ignore;
 import org.junit.Test;
@@ -953,5 +965,136 @@ public class AccessKeyControllerTest extends FakeDBApplication {
         assertPlatformException(
             () -> AccessKey.getOrBadRequest(defaultProvider.getUuid(), "key-code-1"));
     assertBadRequest(result, "KeyCode not found: key-code-1");
+  }
+
+  private AccessKey createAccessKey(String keyCode) {
+    KeyInfo keyInfo = new KeyInfo();
+    keyInfo.publicKey = createTempFile("PUBLIC-KEY");
+    keyInfo.privateKey = createTempFile("PRIVATE-KEY");
+    return AccessKey.create(defaultProvider.getUuid(), keyCode, keyInfo);
+  }
+
+  // The universe's primary cluster is on defaultProvider and uses the key "demo-access".
+  private Universe createUniverse() {
+    return ModelFactory.createUniverse(
+        "universe-1", defaultCustomer.getId(), Common.CloudType.onprem);
+  }
+
+  @Test
+  public void testDeleteAccessKeyNotUsedByAnyUniverse() {
+    createAccessKey("demo-access");
+    AccessKey oldKey = createAccessKey("old-key");
+    createUniverse();
+
+    Result result = deleteAccessKey(defaultProvider.getUuid(), "old-key");
+    assertOk(result);
+    assertNull(AccessKey.get(defaultProvider.getUuid(), "old-key"));
+    assertTrue(Files.notExists(Paths.get(oldKey.getKeyInfo().privateKey)));
+    assertNotNull(AccessKey.get(defaultProvider.getUuid(), "demo-access"));
+    assertAuditEntry(1, defaultCustomer.getUuid());
+  }
+
+  @Test
+  public void testDeleteAccessKeyUsedByPrimaryCluster() {
+    AccessKey key = createAccessKey("demo-access");
+    createUniverse();
+
+    Result result =
+        assertPlatformException(() -> deleteAccessKey(defaultProvider.getUuid(), "demo-access"));
+    assertEquals(FORBIDDEN, result.status());
+    assertErrorResponse(result, "Cannot delete access key demo-access: 1 universe(s) use it");
+    assertNotNull(AccessKey.get(defaultProvider.getUuid(), "demo-access"));
+    assertTrue(Files.exists(Paths.get(key.getKeyInfo().privateKey)));
+    assertAuditEntry(0, defaultCustomer.getUuid());
+  }
+
+  @Test
+  public void testDeleteAccessKeyUsedByReadReplica() {
+    createAccessKey("demo-access");
+    createAccessKey("read-replica-key");
+    Universe universe = createUniverse();
+    Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> {
+          UniverseDefinitionTaskParams details = u.getUniverseDetails();
+          UserIntent readReplicaIntent = details.getPrimaryCluster().userIntent.clone();
+          TestUtils.existingProviderInitializer(readReplicaIntent)
+              .setAccessCode("read-replica-key");
+          details.upsertCluster(readReplicaIntent, null, null, UUID.randomUUID());
+          u.setUniverseDetails(details);
+        });
+
+    Result result =
+        assertPlatformException(
+            () -> deleteAccessKey(defaultProvider.getUuid(), "read-replica-key"));
+    assertEquals(FORBIDDEN, result.status());
+    assertNotNull(AccessKey.get(defaultProvider.getUuid(), "read-replica-key"));
+    assertAuditEntry(0, defaultCustomer.getUuid());
+  }
+
+  @Test
+  public void testDeleteAccessKeyDuringRotation() {
+    createAccessKey("demo-access");
+    AccessKey newKey = createAccessKey("new-key");
+    Universe universe = createUniverse();
+    // No universe names the new key until the rotation's last subtask runs.
+    TaskInfo rotation = new TaskInfo(TaskType.RotateAccessKey, null);
+    rotation.setOwner("test");
+    rotation.setTaskState(TaskInfo.State.Running);
+    rotation.setTaskParams(
+        Json.toJson(
+            new RotateAccessKeyParams(
+                defaultCustomer.getUuid(),
+                defaultProvider.getUuid(),
+                universe.getUniverseUUID(),
+                newKey)));
+    rotation.save();
+
+    Result result =
+        assertPlatformException(() -> deleteAccessKey(defaultProvider.getUuid(), "new-key"));
+    assertEquals(CONFLICT, result.status());
+    assertNotNull(AccessKey.get(defaultProvider.getUuid(), "new-key"));
+    assertAuditEntry(0, defaultCustomer.getUuid());
+
+    rotation.setTaskState(TaskInfo.State.Success);
+    rotation.save();
+    assertOk(deleteAccessKey(defaultProvider.getUuid(), "new-key"));
+    assertNull(AccessKey.get(defaultProvider.getUuid(), "new-key"));
+  }
+
+  @Test
+  public void testDeleteAccessKeyWithUnsearchableKeyDirectory() throws IOException {
+    // Root ignores directory permissions.
+    Assume.assumeFalse("root".equals(System.getProperty("user.name")));
+    Path keyDir = Files.createTempDirectory("access-key");
+    KeyInfo keyInfo = new KeyInfo();
+    keyInfo.privateKey = createTempFile(keyDir.toString(), "private.pem", "PRIVATE-KEY");
+    AccessKey.create(defaultProvider.getUuid(), "key-code-1", keyInfo);
+    // Without search permission on its directory, the key file can be neither stat'd nor deleted.
+    Files.setPosixFilePermissions(keyDir, PosixFilePermissions.fromString("rw-------"));
+    try {
+      Result result =
+          assertPlatformException(() -> deleteAccessKey(defaultProvider.getUuid(), "key-code-1"));
+      assertBadRequest(result, "Failed to delete");
+      assertNotNull(AccessKey.get(defaultProvider.getUuid(), "key-code-1"));
+    } finally {
+      Files.setPosixFilePermissions(keyDir, PosixFilePermissions.fromString("rwx------"));
+    }
+    assertTrue(Files.exists(Paths.get(keyInfo.privateKey)));
+  }
+
+  @Test
+  public void testDeleteAccessKeyWithMissingFile() throws IOException {
+    AccessKey key = createAccessKey("key-code-1");
+    String privateKey = key.getKeyInfo().privateKey;
+    String privateKeyRelativePath = FileData.getRelativePath(privateKey);
+    FileData.create(UUID.randomUUID(), privateKeyRelativePath, "pem", "PRIVATE-KEY");
+    Files.delete(Paths.get(privateKey));
+
+    Result result = deleteAccessKey(defaultProvider.getUuid(), "key-code-1");
+    assertOk(result);
+    assertNull(AccessKey.get(defaultProvider.getUuid(), "key-code-1"));
+    assertTrue(Files.notExists(Paths.get(key.getKeyInfo().publicKey)));
+    assertNull(FileData.getFromFile(privateKeyRelativePath));
   }
 }
