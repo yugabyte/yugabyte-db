@@ -493,7 +493,7 @@ available" first, which closes the batch.
 
 With `yb_subscription_pull_mode`, the apply worker polls its slot over an ordinary connection
 instead of holding a walsender for its whole life. It's a second transport behind the walreceiver
-interface; the apply loop, batching and error handling are unchanged. YB publisher only;
+interface; the apply loop, batching and error handling are unchanged. YB publisher with P4 only;
 tablesync workers still stream. Detail: [pull-mode](yb-logical-replication-pull-mode.md).
 
 ```mermaid
@@ -503,13 +503,17 @@ sequenceDiagram
   loop every poll
     W->>P: read current hybrid time H, then pg_logical_slot_peek_binary_changes
     P->>W: rows from the slot's confirmed position, then H as a last row
-    W->>W: apply, skipping on BEGIN what the origin's progress covers
+    W->>W: drop rows below the last end taken (starts at R), apply
+    W->>W: H as a keepalive position
     W->>P: pg_logical_slot_get_binary_changes up to flush
   end
 ```
 
-H plays the keepalive's role. It needs a publisher fix: a peek returns everything committed before
-it started, rather than stopping at its first empty responses.
+H is a keepalive position only because of P4: the get/peek loop stops at an empty response once
+the VWAL's safe time, a new response field, has reached the call's start, instead of after three
+empty responses, which could return nothing while the slot has changes. P4 also lets an idle `get`
+move the slot's restart time to that safe time, so an idle pull-mode slot releases retention. The
+worker refuses pull mode against a publisher that doesn't advertise P4.
 
 ### DDL replication
 
@@ -536,7 +540,15 @@ sequenceDiagram
 
 A YB walsender reads its publication's tables only when it starts, so a replayed `ALTER
 PUBLICATION` that adds tables makes the apply worker exit after the commit, committing any open
-batch first.
+batch first. Open: the walsender may already refresh its table list on an explicit `ALTER
+PUBLICATION` (`yb_virtual_wal_client.c`) **[inferred]**, which would leave the restart only a
+safety net.
+
+Inside a batch, a replayed DDL is handled as a TRUNCATE (proposed; the old layer ran it in the
+middle of a batch). Before running it the worker locks or rechecks the rows its lookups missed and
+sends what is buffered, the rest of its transaction is applied unbuffered, and the batch closes at
+its commit. A `ddl_queue` INSERT also ends a batched-lookup run, so rows read before the DDL
+never serve a change after it, which a rewrite, TRUNCATE or dropped column would make stale.
 
 ## Correctness
 
@@ -697,10 +709,11 @@ the missing-row recheck turns into a batch failure. The full list is in
 [apply-batching-semantics](yb-logical-replication-apply-batching-semantics.md).
 
 **Pull mode.** A peek always starts at the slot's confirmed position, so START_REPLICATION's
-filtering isn't available; pull mode skips on BEGIN everything that ends at or below R, and G3
-holds with that check alone. This is the one place the subscriber checks R itself. `get` consumes only up to `flush`. H is read before the peek, and a
-peek returns every commit made before it started, so every commit at or before H is in the
-result; a poll cut short by its row limit reports no H.
+filtering isn't available; the transport drops every row below the end of the last transaction it
+handed to apply, starting at R, and G3 holds with that check alone. This is the one place the
+subscriber checks R itself. `get` consumes only up to `flush`. H is read before the peek, and with
+P4 a peek returns every commit made before it started, so every transaction ending at or before H
+is in the result or already confirmed; a poll cut short by its row limit reports no H.
 
 **DDL replication.** The DDL runs in the apply transaction, so it, the rows around it and the
 origin's progress commit or roll back together, and a committed DDL is filtered like any
@@ -789,6 +802,8 @@ The batching, DDL and fast-copy docs each list their own rejected alternatives.
   - It must send the slot's restart time as the keepalive position (P1). An older publisher
     sends its send position, as upstream does, and a table then reaches READY only after the
     next write.
+  - Pull mode needs P4, which the publisher advertises as a GUC; without it the worker refuses
+    pull mode.
   - The LSN-type GUC and gflag can disagree **[inferred]**: with the gflag off,
     `CREATE_REPLICATION_SLOT` was seen to fail ("invalid lsn_type 0") rather than fall back.
 - **Rollback.** Origin progress is never checkpointed, and `StartupReplicationOrigin` removes a
@@ -826,6 +841,7 @@ Publisher settings:
 | `ysql_yb_publish_ddl_queue` | Lets `ddl_queue` into the stream; must match on masters and tservers |
 | `yb_xcluster_ddl_replication.capture_for_logical_replication` (per database) | Capture DDL for a subscriber rather than an xCluster target |
 | `yb_enable_replication_slot_query_api` | Required by pull mode |
+| P4's flag (AutoFlag, visible as a GUC; name to be chosen) | Required by pull mode |
 
 ## Testing strategy
 
@@ -872,9 +888,7 @@ Known failing tests:
 7. **`origin = none` doesn't filter on a YB publisher.** `yb_decode.c` sets each change's
    `origin_id` from the record but never calls `FilterByOrigin`, the only way into pgoutput's
    origin filter, so two-way replication loops. Needs P3.
-8. **A pull-mode slot can hold its checkpoint.** A transaction with no output, such as a DDL, is
-   confirmed only by the next confirmation of a later row, and on an idle publisher the slot holds
-   retention until then.
+8. **Pull mode needs P4**, which is design only. Until then the subscriber refuses pull mode.
 9. **No conflict reports** for `insert_exists` or `update_exists` (#34102).
 10. **Takeover after a node dies waits for DocDB** to release the dead session's lock, then for
    the survivor's next probe, at most `yb_subscription_takeover_probe_interval_ms` (60 s) later.
@@ -957,11 +971,13 @@ flowchart LR
   P1[P1 publisher:<br/>restart time in keepalives] --> L3
   L3 --> L4[4 tablesync] --> L5[5 TAP suite] --> L6[6 batching]
   L5 -.-> B[drain benchmark]
-  L6 --> L7[7 pull mode] --> L8[8 DDL replication]
-  P2[P2 publisher:<br/>skip rewrite rows] -.-> L8
+  L6 --> L7[7 DDL replication]
+  L6 --> L8[8 pull mode]
+  P2[P2 publisher:<br/>skip rewrite rows] -.-> L7
+  P4[P4 publisher:<br/>complete peek] --> L8
 ```
 
-Each layer is stacked on the one before it and brings its own Java tests; layer 5's TAP suite also
+Each layer is stacked on the one before it (7 and 8 each on 6) and brings its own Java tests; layer 5's TAP suite also
 runs on every layer above it.
 
 | # | Change | Design sections | PR | Status |
@@ -972,13 +988,14 @@ runs on every layer above it.
 | 4 | Tablesync: slot names, failed copy, origin advance before the copy | [Table synchronization](#table-synchronization) | Not raised (old draft #40899) | Ready locally |
 | 5 | TAP suite and JUnit wrappers | [The TAP suite](#the-tap-suite) | Not raised (old draft #40898) | Ready locally |
 | 6 | Apply batching | [Apply batching](#apply-batching) | Not raised (old draft #40901) | Java and TAP pass locally; review fixes 8 and 17 in progress |
-| 7 | Pull mode | [Pull mode](#pull-mode) | Draft #40902 | Code ready, to rebase |
-| 8 | DDL replication | [DDL replication](#ddl-replication) | Draft #40903 | Code ready, to rebase |
+| 7 | DDL replication | [DDL replication](#ddl-replication) | Draft #40903 | To rebase onto layer 6: no missing publisher dependency, about a dozen small fixes; DDL inside a batch to settle first |
+| 8 | Pull mode | [Pull mode](#pull-mode) | Draft #40902 | Blocked on P4; resent-transaction filter and H keepalive to rework onto `HYBRID_TIME` positions |
 | — | Drain benchmark | — | — | After layer 5 |
 | — | Fast tablesync copy (design only) | [fast-tablesync-copy](yb-logical-replication-fast-tablesync-copy.md) | Draft #40900 | Design |
 | P1 | Slot restart time as the keepalive position | [Feedback](#feedback-and-an-idle-publisher) | #41020 against master, draft | Also the first commit of #41064 |
 | P2 | Skip the rows a table rewrite copies (#31636) | limitation 6 | — | Publisher, later |
 | P3 | Filter by origin | limitation 7 | — | Publisher, TODO |
+| P4 | A get/peek call returns everything committed before it; an idle `get` moves the restart time | [pull-mode](yb-logical-replication-pull-mode.md#publisher-change-p4-a-call-returns-what-was-committed-before-it) | — | Design |
 
 Each layer will get its own explanation doc, describing its code and how it reaches the design
 above.
