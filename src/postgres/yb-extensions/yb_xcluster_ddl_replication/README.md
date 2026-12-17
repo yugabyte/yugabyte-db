@@ -255,7 +255,8 @@ XClusterProcessUtility
   standard_ProcessUtility
     ddl_command_start   -> HandleSourceDDLStart
                             reset yb_should_replicate_ddl, clear rewrite list;
-                            reject CREATE TABLE AS with bound parameters
+                            reject CREATE TABLE AS with bound parameters or
+                            a prepared statement
     (the DDL executes)  -> DocDB schema changes happen here
       table_rewrite     -> HandleSourceTableRewrite fires during execution,
                             before a table is rewritten

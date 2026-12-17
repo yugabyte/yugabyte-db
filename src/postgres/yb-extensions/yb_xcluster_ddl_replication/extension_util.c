@@ -318,22 +318,30 @@ CreateTableAsUsesTempRelation(CollectedCommand *cmd)
 }
 
 bool
-CreateTableAsUsesParams(Node *parsetree)
+CreateTableAsIntoTemp(CreateTableAsStmt *ctas)
 {
-	if (parsetree == NULL || !IsA(parsetree, CreateTableAsStmt))
-		return false;
+	if (ctas->into->rel->relpersistence == RELPERSISTENCE_TEMP)
+		return true;
+	return isTempNamespace(RangeVarGetCreationNamespace(ctas->into->rel));
+}
 
-	CreateTableAsStmt *ctas = castNode(CreateTableAsStmt, parsetree);
+bool
+CreateTableAsUsesParams(CreateTableAsStmt *ctas)
+{
 	Node	   *query = ctas->query;
 
-	if (query == NULL || !IsA(query, Query) ||
-		!query_contains_extern_params((Query *) query))
-		return false;
+	return query != NULL && IsA(query, Query) &&
+		query_contains_extern_params((Query *) query);
+}
 
-	/* Temporary tables are not replicated (TEMP, pg_temp, or search_path). */
-	if (ctas->into->rel->relpersistence == RELPERSISTENCE_TEMP)
-		return false;
-	return !isTempNamespace(RangeVarGetCreationNamespace(ctas->into->rel));
+bool
+CreateTableAsExecutesPrepared(CreateTableAsStmt *ctas)
+{
+	Node	   *query = ctas->query;
+
+	return query != NULL && IsA(query, Query) &&
+		((Query *) query)->commandType == CMD_UTILITY &&
+		IsA(((Query *) query)->utilityStmt, ExecuteStmt);
 }
 
 Oid
