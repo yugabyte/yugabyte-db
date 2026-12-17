@@ -1237,24 +1237,37 @@ class PostgresBuilder(YbBuildToolBase):
         Tests run pg_regress and pg_isolation_regress from postgres_build (see
         PgRegressBuilder.java), Odyssey links libpgcommon.a and libpgport.a from there, and the LTO
         link (lto.py) reads the server libraries and libyb_pgbackend's link command there.
+
+        The test programs are copied, not symlinked: yb_dist_tests.py archives
+        postgres_build/src/test/{regress,isolation} for Spark workers without dereferencing links,
+        and does not archive postgres_meson_build.  The executables come from their installed
+        copies under lib/pgxs, which have the same rpath (the install libdir first) as the make
+        build's.  The build-tree copies find libpq through $ORIGIN in postgres_meson_build.
+        regress.so is not installed and its rpath does not depend on its location.
         """
-        for rel_path in [
-                'src/test/regress/pg_regress',
-                'src/test/regress/regress' + self.shared_library_suffix,
-                'src/test/isolation/pg_isolation_regress',
-                'src/test/isolation/isolationtester',
+        pgxs_dir = os.path.join(self.pg_prefix, 'lib', 'pgxs')
+        copied_paths = {
+            'src/test/regress/pg_regress': pgxs_dir,
+            'src/test/regress/regress' + self.shared_library_suffix: self.meson_build_dir,
+            'src/test/isolation/pg_isolation_regress': pgxs_dir,
+            'src/test/isolation/isolationtester': pgxs_dir,
+        }
+        for rel_path in list(copied_paths) + [
                 'src/common/libpgcommon.a',
                 'src/common/libpgcommon_srv.a',
                 'src/port/libpgport.a',
                 'src/port/libpgport_srv.a']:
-            target = os.path.join(self.meson_build_dir, rel_path)
+            target = os.path.join(copied_paths.get(rel_path, self.meson_build_dir), rel_path)
             link_path = os.path.join(self.pg_build_root, rel_path)
             if not os.path.exists(target):
                 raise IOError(f"Expected Meson build output not found: {target}")
             mkdir_p(os.path.dirname(link_path))
             if os.path.lexists(link_path):
                 os.remove(link_path)
-            os.symlink(target, link_path)
+            if rel_path in copied_paths:
+                shutil.copy2(target, link_path)
+            else:
+                os.symlink(target, link_path)
 
         self.write_meson_yb_pgbackend_link_cmd()
 
