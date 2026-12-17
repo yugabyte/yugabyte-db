@@ -1133,8 +1133,20 @@ YbReleaseProcToFreeList(PGPROC *proc, PGPROC *leader, bool push_leader,
 		/* Since lockGroupLeader is NULL, lockGroupMembers should be empty. */
 		Assert(dlist_is_empty(&proc->lockGroupMembers));
 
-		/* Return PGPROC structure (and semaphore) to appropriate freelist */
-		dlist_push_tail(procgloballist, &proc->freeProcsLink);
+		/*
+		 * Return PGPROC structure (and semaphore) to appropriate freelist.
+		 *
+		 * YB: Push to the head so that the freelist is LIFO, as it was before
+		 * PG 16 (upstream commit 5764f611e10 switched this to push_tail). A
+		 * temp namespace is named after MyProcNumber and is never dropped, so
+		 * with a FIFO freelist backends cycle through every slot and each one
+		 * creates a new pg_temp_<tserver_uuid>_<N> schema. The growing row
+		 * count of pg_namespace then makes ANALYZE invalidate the relcache
+		 * init file for new backends. With LIFO, the slots in use, and so the
+		 * temp namespaces created, stay bounded by the peak number of
+		 * concurrent backends.
+		 */
+		dlist_push_head(procgloballist, &proc->freeProcsLink);
 	}
 
 	/* Update shared estimate of spins_per_delay */

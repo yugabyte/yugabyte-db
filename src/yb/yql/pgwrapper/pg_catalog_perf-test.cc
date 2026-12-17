@@ -1259,9 +1259,10 @@ TEST_F_EX(PgCatalogPerfTest,
   }
   ASSERT_OK(WaitForAllClientConnectionsClosure(pg_host_port()));
 
-  // Freed PGPROC slots are appended to the tail of the free list, so a new connection does not
-  // necessarily get the slot (and the temp namespace) of the closed one. Open connections until
-  // one gets that slot, keeping the others open so that they don't return their slots to the list.
+  // Freed PGPROC slots go back to the head of the free list, so the next connection normally gets
+  // the slot (and the temp namespace) of the closed one. Another backend, such as a background
+  // connection, may still take the slot first, so open connections until one gets that slot,
+  // keeping the others open so that they don't return their slots to the list.
   std::vector<PGConn> other_conns;
   std::optional<PGConn> reusing_conn;
   while (!reusing_conn) {
