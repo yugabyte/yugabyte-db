@@ -45,7 +45,10 @@ Review the requirements for your upgrade:
 
 - cron-based universes are no longer supported in YugabyteDB Anywhere v2025.2 and later.
 
-- On x86_64 hosts, review [TA-PLAT-24496](/stable/releases/techadvisories/ta-plat-24496/) and, if necessary, apply the workaround before you upgrade. Without it, YugabyteDB Anywhere operations can fail with `RDSEED persistently failed to produce entropy` errors.
+- On x86_64 hosts, review [TA-PLAT-24496](/stable/releases/techadvisories/ta-plat-24496/) before you upgrade:
+
+  - If you are upgrading to an affected release, apply the workaround first. Without it, YugabyteDB Anywhere operations can fail with `RDSEED persistently failed to produce entropy` errors.
+  - If you previously applied the workaround and are upgrading to a release with the fix for PLAT-24496, [remove the workaround](/stable/releases/techadvisories/ta-plat-24496/#remove-the-workaround-yba-installer) before you run `yba-ctl upgrade`.
 
 - If you are upgrading to v2026.1.3.3 or later, plan to update the OTel Collector and node_exporter on your universe nodes after the upgrade. See [Post-upgrade steps](#post-upgrade-steps).
 
@@ -85,9 +88,4 @@ For more information about using YBA Installer, refer to [Install YugabyteDB Any
 
 ## Post-upgrade steps
 
-After the upgrade completes, perform any of the following steps that apply to the version you upgraded to.
-
-| Upgraded to | Step |
-| :---------- | :--- |
-| v2026.1.3.3 or later | Update the OTel Collector and node_exporter on the nodes of your VM universes. Upgrading YugabyteDB Anywhere doesn't replace these binaries on existing nodes. See [Update OTel Collector and node_exporter after upgrade](../upgrade-yp-otel-node-exporter/). |
-| A release with the fix for PLAT-24496 | If you applied the RDSEED workaround, remove it. See [TA-PLAT-24496](/stable/releases/techadvisories/ta-plat-24496/#remove-the-workaround-yba-installer). |
+If you upgraded to v2026.1.3.3 or later, update the OTel Collector and node_exporter on the nodes of your VM universes. Upgrading YugabyteDB Anywhere doesn't replace these binaries on existing nodes. See [Update OTel Collector and node_exporter after upgrade](../upgrade-yp-otel-node-exporter/).
