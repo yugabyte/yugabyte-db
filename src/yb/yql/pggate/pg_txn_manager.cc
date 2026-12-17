@@ -345,9 +345,12 @@ bool PgTxnManager::UsingObjectLocksGloballyForCurrentTxn() const {
 // reads the catalog at its own DDL transaction's read time, so a refresh would record the new
 // catalog version with entries from before it.
 bool PgTxnManager::UsingObjectLocksLocally() const {
-  // A transaction that reads the catalog as of yb_read_time takes none either (#34349, #29466).
+  // A transaction that reads the catalog as of yb_read_time takes none either (#34349, #29466),
+  // nor does one of a walsender that reads the CDC table: it only reads, and has no DDL to hold
+  // back.
   return backend_should_take_object_locks_ && FLAGS_enable_object_locking_for_table_locks &&
-         !IsDdlModeWithSeparateTransaction() && !YBCIsHistoricalCatalogReadForCurrTxn();
+         !IsDdlModeWithSeparateTransaction() && !YBCIsHistoricalCatalogReadForCurrTxn() &&
+         !YBCIsCdcTableReaderForCurrTxn();
 }
 
 PgTxnManager::~PgTxnManager() = default;

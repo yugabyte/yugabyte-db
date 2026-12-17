@@ -278,6 +278,13 @@ extern int yb_locks_txn_locks_per_tablet;
 extern int yb_walsender_poll_sleep_duration_nonempty_ms;
 
 /*
+ * How many virtual WAL records a walsender sends to the client between one
+ * flush of its output and reply check and the next. 1 flushes after every
+ * record.
+ */
+extern int yb_walsender_records_per_flush;
+
+/*
  * The rows a walsender reads from public.pg_yb_cdc_changes in one query, 0 for the default. Only
  * for tests, which make a batch full with a few rows.
  */

@@ -963,6 +963,7 @@ char* YBCDecodeRangePartitionKey(const char* partition_key, size_t key_len) {
 // no global object locks.
 static bool object_locking_for_curr_txn = false;
 static bool historical_catalog_read_for_curr_txn = false;
+static bool cdc_table_reader_for_curr_txn = false;
 
 void YBCSetGlobalObjectLockingForCurrTxn(bool enabled) {
   object_locking_for_curr_txn = enabled;
@@ -972,12 +973,20 @@ void YBCSetHistoricalCatalogReadForCurrTxn(bool historical_catalog_read) {
   historical_catalog_read_for_curr_txn = historical_catalog_read;
 }
 
+void YBCSetCdcTableReaderForCurrTxn(bool cdc_table_reader) {
+  cdc_table_reader_for_curr_txn = cdc_table_reader;
+}
+
 bool YBCIsObjectLockingLatchedForCurrTxn() {
   return object_locking_for_curr_txn;
 }
 
 bool YBCIsHistoricalCatalogReadForCurrTxn() {
   return historical_catalog_read_for_curr_txn;
+}
+
+bool YBCIsCdcTableReaderForCurrTxn() {
+  return cdc_table_reader_for_curr_txn;
 }
 
 bool YBCIsAutoAnalyzeEnabled() {

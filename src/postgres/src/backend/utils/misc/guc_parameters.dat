@@ -5822,6 +5822,15 @@
   max => 'INT_MAX',
 },
 
+{ name => 'yb_walsender_records_per_flush', type => 'int', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Number of records a walsender sends between flushes of its output and checks for replies from the client.',
+  long_desc => '1 flushes after every record. A larger value sends the records of a batch in fewer, larger writes.',
+  variable => 'yb_walsender_records_per_flush',
+  boot_val => '1',
+  min => '1',
+  max => '100000',
+},
+
 { name => 'yb_whitelist_extra_statements_for_pl_speculative_execution', type => 'bool', context => 'PGC_SUSET', group => 'CUSTOM_OPTIONS',
   short_desc => 'If enabled, additional procedural language constructs are whitelisted for use in speculative execution.',
   flags => 'GUC_NOT_IN_SAMPLE',

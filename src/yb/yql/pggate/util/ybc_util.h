@@ -195,10 +195,16 @@ void YBCSetGlobalObjectLockingForCurrTxn(bool enabled);
  * Called next to YBCSetGlobalObjectLockingForCurrTxn(), under the same rules.
  */
 void YBCSetHistoricalCatalogReadForCurrTxn(bool historical_catalog_read);
+/*
+ * Latch whether the transaction that is about to start is one of a walsender that reads the CDC
+ * table. Called next to YBCSetGlobalObjectLockingForCurrTxn(), under the same rules.
+ */
+void YBCSetCdcTableReaderForCurrTxn(bool cdc_table_reader);
 
-/* The values latched by the two calls above. */
+/* The values latched by the three calls above. */
 bool YBCIsObjectLockingLatchedForCurrTxn();
 bool YBCIsHistoricalCatalogReadForCurrTxn();
+bool YBCIsCdcTableReaderForCurrTxn();
 
 void YBCPgSetClampUncertaintyWindow(bool clamp);
 
