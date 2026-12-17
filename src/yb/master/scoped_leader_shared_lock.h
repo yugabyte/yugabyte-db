@@ -44,15 +44,47 @@
 #include "yb/rpc/service_if.h"
 
 #include "yb/util/logging.h"
-#include "yb/util/status_fwd.h"
 #include "yb/util/rw_mutex.h"
+#include "yb/util/status.h"
 
 namespace yb {
 namespace master {
 
-// This is how we should instantiate ScopedLeaderSharedLock. Captures context information so we can
-// use it in logging and debugging.
+// Takes the leader shared lock and returns the failure Status from the enclosing function if the
+// catalog manager is not initialized or this master is not the ready leader. Past this statement
+// the lock is held and epoch() is valid. Usable only in functions returning Status or Result.
+// The returned Status carries MasterErrorPB::NOT_THE_LEADER, so an RPC handler that returns it
+// makes the client retry on the new leader.
+//
+// Status CatalogManager::DoSomethingAsLeader() {
+//   SCOPED_LEADER_SHARED_LOCK(l, this);
+//   return DoSomething(l.epoch());
+// }
 #define SCOPED_LEADER_SHARED_LOCK(lock_name, ...) \
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(lock_name, __VA_ARGS__); \
+    RETURN_NOT_OK(lock_name.CheckIsInitializedAndIsLeader())
+
+// Constructs the lock object without checking it: the lock may not be held and this master may not
+// be the leader. Only for callers that cannot return a Status (RPC entry points, which respond
+// through the Check...OrRespond methods), that must tell an uninitialized catalog manager from a
+// non-leader one, that must return or report their own failure status (e.g. the object lock
+// manager's IllegalState(kNotTheMasterLeader), which FillErrorIfRequired matches), or that must
+// keep the lock held while reacting to the loss of leadership. The caller must check
+// catalog_status() / leader_status() before relying on either.
+//
+// void MasterServiceImpl::CreateTable(const CreateTableRequestPB* req,
+//                                     CreateTableResponsePB* resp,
+//                                     rpc::RpcContext* rpc) {
+//   SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, server_->catalog_manager_impl());
+//   if (!l.CheckIsInitializedAndIsLeaderOrRespond(resp, rpc)) {
+//     return;
+//   }
+//
+//   Status s = server_->catalog_manager()->CreateTable(req, resp, rpc);
+//   CheckRespErrorOrSetUnknown(s, resp);
+//   rpc.RespondSuccess();
+// }
+#define SCOPED_LEADER_SHARED_LOCK_UNCHECKED(lock_name, ...) \
     ::yb::master::ScopedLeaderSharedLock lock_name( \
         __VA_ARGS__, __FILE__, __LINE__, __func__)
 
@@ -62,21 +94,8 @@ namespace master {
 // the leader of its Raft configuration and needs to reload its persistent
 // metadata. Once destroyed, the catalog manager is unblocked.
 //
-// Usage:
-//
-// void MasterServiceImpl::CreateTable(const CreateTableRequestPB* req,
-//                                     CreateTableResponsePB* resp,
-//                                     rpc::RpcContext* rpc) {
-//   ScopedLeaderSharedLock l(server_->catalog_manager());
-//   if (!l.CheckIsInitializedAndIsLeaderOrRespond(resp, rpc)) {
-//     return;
-//   }
-//
-//   Status s = server_->catalog_manager()->CreateTable(req, resp, rpc);
-//   CheckRespErrorOrSetUnknown(s, resp);
-//   rpc.RespondSuccess();
-// }
-//
+// Instantiate it through the macros above, which capture context information for logging and
+// debugging.
 class ScopedLeaderSharedLock {
  public:
   // Creates a new shared lock, acquiring the catalog manager's leader_mutex_
@@ -125,6 +144,10 @@ class ScopedLeaderSharedLock {
 
   // Is the catalog manager initialized and is it the leader of its Raft configuration.
   bool IsInitializedAndIsLeader() const { return first_failed_status().ok(); }
+
+  // OK if IsInitializedAndIsLeader(), else first_failed_status() with
+  // MasterErrorPB::NOT_THE_LEADER attached.
+  Status CheckIsInitializedAndIsLeader() const;
 
   // String representation of first non-OK status. Should only be called when first_failed_status()
   // is not ok.

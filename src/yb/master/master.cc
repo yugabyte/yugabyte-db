@@ -61,7 +61,6 @@
 #include "yb/master/master_tablet_service.h"
 #include "yb/master/master_util.h"
 #include "yb/master/master-path-handlers.h"
-#include "yb/master/scoped_leader_shared_lock.h"
 #include "yb/master/sys_catalog_constants.h"
 #include "yb/master/tablet_split_manager.h"
 #include "yb/master/test_async_rpc_manager.h"
@@ -431,11 +430,9 @@ Status Master::WaitUntilCatalogManagerIsLeaderAndReadyForTests(const MonoDelta& 
   int backoff_ms = 1;
   const int kMaxBackoffMs = 256;
   do {
-    SCOPED_LEADER_SHARED_LOCK(l, catalog_manager_.get());
-    if (l.IsInitializedAndIsLeader()) {
+    if (catalog_manager_->CheckIsLeaderAndGetEpoch().ok()) {
       return Status::OK();
     }
-    l.Unlock();
 
     SleepFor(MonoDelta::FromMilliseconds(backoff_ms));
     backoff_ms = min(backoff_ms << 1, kMaxBackoffMs);

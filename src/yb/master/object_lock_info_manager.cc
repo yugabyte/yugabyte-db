@@ -1246,7 +1246,7 @@ void ObjectLockInfoManager::Impl::LockObject(
   LeaderEpoch epoch;
   std::shared_ptr<tserver::TSLocalLockManager> local_lock_manager;
   {
-    SCOPED_LEADER_SHARED_LOCK(l, &catalog_manager_);
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, &catalog_manager_);
     auto leader_status = CheckLeaderLockStatus(l, std::nullopt);
     if (!leader_status.ok()) {
       callback(leader_status);
@@ -1443,7 +1443,7 @@ Status ObjectLockInfoManager::Impl::UnlockObject(
   if (leader_epoch.has_value()) {
     epoch = *leader_epoch;
   } else {
-    SCOPED_LEADER_SHARED_LOCK(l, &catalog_manager_);
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, &catalog_manager_);
     auto leader_status = CheckLeaderLockStatus(l, std::nullopt);
     if (!leader_status.ok()) {
       return callback_and_return(leader_status);
@@ -1536,7 +1536,7 @@ void ObjectLockInfoManager::Impl::WaitForLockersMultipleGlobal(
 
   LeaderEpoch epoch;
   {
-    SCOPED_LEADER_SHARED_LOCK(l, &catalog_manager_);
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, &catalog_manager_);
     auto leader_status = CheckLeaderLockStatus(l, std::nullopt);
     if (!leader_status.ok()) {
       callback(leader_status);
@@ -2000,17 +2000,13 @@ void ObjectLockInfoManager::Impl::SchedulePoll() {
 }
 
 void ObjectLockInfoManager::Impl::Poll() {
-  LeaderEpoch leader_epoch;
-  {
-    SCOPED_LEADER_SHARED_LOCK(l, &catalog_manager_);
-    if (!l.IsInitializedAndIsLeader()) {
-      return;
-    }
-    leader_epoch = l.epoch();
+  auto leader_epoch = catalog_manager_.CheckIsLeaderAndGetEpoch();
+  if (!leader_epoch.ok()) {
+    return;
   }
-  CleanupExpiredLeaseEpochs(leader_epoch);
+  CleanupExpiredLeaseEpochs(*leader_epoch);
   StartLeaseHoldOffs();
-  RetryFailedReleases(leader_epoch);
+  RetryFailedReleases(*leader_epoch);
 }
 
 void ObjectLockInfoManager::Impl::CleanupExpiredLeaseEpochs(const LeaderEpoch& leader_epoch) {
@@ -2333,7 +2329,7 @@ void UpdateAllTServers<Req>::CheckForDone() {
       // leader.
       Status leader_status;
       {
-        SCOPED_LEADER_SHARED_LOCK(l, &catalog_manager_);
+        SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, &catalog_manager_);
         leader_status = CheckLeaderLockStatus(l, epoch_);
       }
       DoCallbackAndRespond(
@@ -2369,7 +2365,7 @@ Result<bool> UpdateAllTServers<AcquireObjectLockRequestPB>::RelaunchIfNecessary(
   {
     // A master that lost leadership no longer gets lease updates, so it could miss a lease change
     // and grant the lock without propagating the new floor.
-    SCOPED_LEADER_SHARED_LOCK(leader_lock, &catalog_manager_);
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(leader_lock, &catalog_manager_);
     RETURN_NOT_OK(CheckLeaderLockStatus(leader_lock, epoch_));
     std::erase_if(live_leases_, [&changed_uuids](const LiveLeaseSnapshotEntry& entry) {
       auto l = entry.object_lock_info->LockForRead();
@@ -2406,7 +2402,7 @@ Status UpdateAllTServers<Req>::DoPersistRequestUnlocked(const ScopedLeaderShared
 
 template <class Req>
 Status UpdateAllTServers<Req>::DoPersistRequest() {
-  SCOPED_LEADER_SHARED_LOCK(l, &catalog_manager_);
+  SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, &catalog_manager_);
   return DoPersistRequestUnlocked(l);
 }
 
@@ -2435,7 +2431,7 @@ Status UpdateAllTServers<ReleaseObjectLockRequestPB>::AfterRpcs() {
   TRACE_FUNC();
   VLOG_WITH_FUNC(2);
   TEST_PAUSE_IF_FLAG(TEST_pause_obj_lock_release_before_persist);
-  SCOPED_LEADER_SHARED_LOCK(l, &catalog_manager_);
+  SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, &catalog_manager_);
   // Persist before releasing locally: otherwise a conflicting acquire could be persisted while this
   // lock still is, and a new leader's lock manager bootstrap fails on the conflict.
   RETURN_NOT_OK(DoPersistRequestUnlocked(l));
@@ -2480,7 +2476,7 @@ template <>
 Status UpdateAllTServers<WaitForLockersMultipleRequestPB>::AfterRpcs() {
   TRACE_FUNC();
   VLOG_WITH_FUNC(2);
-  SCOPED_LEADER_SHARED_LOCK(l, &catalog_manager_);
+  SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, &catalog_manager_);
   RETURN_NOT_OK(CheckLeaderLockStatus(l, epoch_));
   return Status::OK();
 }

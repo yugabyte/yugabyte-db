@@ -22,9 +22,11 @@
 #include "yb/master/catalog_entity_info.h"
 #include "yb/master/catalog_manager.h"
 #include "yb/master/cluster_balance.h"
+#include "yb/master/master.h"
 #include "yb/master/master_cluster_client.h"
 #include "yb/master/master_error.h"
 #include "yb/master/mini_master.h"
+#include "yb/master/scoped_leader_shared_lock.h"
 #include "yb/master/ts_descriptor.h"
 #include "yb/master/ts_manager.h"
 
@@ -149,6 +151,41 @@ TEST_F(ListMasterRaftPeersTest, FollowerRejectsRequestWhenCheckEnabled) {
   ASSERT_TRUE(resp.has_error())
       << "Expected NOT_THE_LEADER from follower; got success: " << resp.DebugString();
   EXPECT_EQ(resp.error().code(), MasterErrorPB::NOT_THE_LEADER);
+}
+
+namespace {
+
+Status RunUnderLeaderLock(CatalogManager* catalog_manager, bool* body_ran) {
+  SCOPED_LEADER_SHARED_LOCK(l, catalog_manager);
+  *body_ran = true;
+  catalog_manager->AssertLeaderLockAcquiredForReading();
+  SCHECK_EQ(l.epoch(), catalog_manager->GetLeaderEpochInternal(), IllegalState, "Wrong epoch");
+  return Status::OK();
+}
+
+}  // namespace
+
+class ScopedLeaderSharedLockTest : public ListMasterRaftPeersTest {};
+
+TEST_F(ScopedLeaderSharedLockTest, ReturnsStatusUnlessLeader) {
+  auto* leader = ASSERT_RESULT(cluster_->GetLeaderMiniMaster());
+  for (size_t i = 0; i < cluster_->num_masters(); ++i) {
+    auto* mini_master = cluster_->mini_master(i);
+    auto* catalog_manager = mini_master->master()->catalog_manager_impl();
+    bool body_ran = false;
+    auto status = RunUnderLeaderLock(catalog_manager, &body_ran);
+    auto epoch = catalog_manager->CheckIsLeaderAndGetEpoch();
+    if (mini_master == leader) {
+      ASSERT_OK(status);
+      ASSERT_TRUE(body_ran);
+      ASSERT_EQ(ASSERT_RESULT(std::move(epoch)), catalog_manager->GetLeaderEpochInternal());
+    } else {
+      ASSERT_NOK(status);
+      ASSERT_EQ(MasterError(status), MasterErrorPB::NOT_THE_LEADER) << status;
+      ASSERT_FALSE(body_ran);
+      ASSERT_NOK(epoch);
+    }
+  }
 }
 
 TEST_F(RemoveTabletServerTest, HappyPath) {

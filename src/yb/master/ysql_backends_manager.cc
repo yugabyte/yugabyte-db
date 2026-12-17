@@ -168,7 +168,7 @@ Status YsqlBackendsManager::WaitForYsqlBackendsCatalogVersion(
 
   Version master_version;
   {
-    SCOPED_LEADER_SHARED_LOCK(l, master_->catalog_manager_impl());
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, master_->catalog_manager_impl());
     if (PREDICT_FALSE(!FLAGS_TEST_wait_for_ysql_backends_catalog_version_take_leader_lock)) {
       l.Unlock();
     } else {
@@ -288,7 +288,7 @@ Result<int> YsqlBackendsManager::HandleJobRequest(
 Status YsqlBackendsManager::HandleSwapToRunning(
     std::shared_ptr<BackendsCatalogVersionJob> job,
     WaitForYsqlBackendsCatalogVersionResponsePB* resp) {
-  SCOPED_LEADER_SHARED_LOCK(l, master_->catalog_manager_impl());
+  SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, master_->catalog_manager_impl());
 
   if (job->state() != MonitoredTaskState::kRunning) {
     // The only reason for this to happen is if catalog manager bg thread does AbortAllJobs or

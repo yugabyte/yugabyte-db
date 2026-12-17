@@ -52,7 +52,7 @@ class MasterAdminServiceImpl : public MasterServiceBase, public MasterAdminIf {
       rpc::RpcContext rpc) override {
     // We cannot use HANDLE_ON_LEADER since leader_status may be bad.
 
-    SCOPED_LEADER_SHARED_LOCK(l, server_->catalog_manager_impl());
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, server_->catalog_manager_impl());
     if (!l.CheckIsInitializedOrRespond(resp, &rpc)) {
       return;
     }
@@ -66,7 +66,7 @@ class MasterAdminServiceImpl : public MasterServiceBase, public MasterAdminIf {
       rpc::RpcContext rpc) override {
     // We cannot use HANDLE_ON_LEADER since leader_status may be bad.
 
-    SCOPED_LEADER_SHARED_LOCK(l, server_->catalog_manager_impl());
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, server_->catalog_manager_impl());
     if (!l.CheckIsInitializedOrRespond(resp, &rpc)) {
       return;
     }
@@ -80,7 +80,7 @@ class MasterAdminServiceImpl : public MasterServiceBase, public MasterAdminIf {
       FlushSysCatalogResponsePB* resp,
       rpc::RpcContext rpc) override {
     // Run on any master (leader or follower). Only require catalog to be initialized.
-    SCOPED_LEADER_SHARED_LOCK(l, server_->catalog_manager_impl());
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, server_->catalog_manager_impl());
     if (!l.CheckIsInitializedOrRespond(resp, &rpc)) {
       return;
     }
@@ -94,7 +94,7 @@ class MasterAdminServiceImpl : public MasterServiceBase, public MasterAdminIf {
       CompactSysCatalogResponsePB* resp,
       rpc::RpcContext rpc) override {
     // Run on any master (leader or follower). Only require catalog to be initialized.
-    SCOPED_LEADER_SHARED_LOCK(l, server_->catalog_manager_impl());
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, server_->catalog_manager_impl());
     if (!l.CheckIsInitializedOrRespond(resp, &rpc)) {
       return;
     }
@@ -107,7 +107,7 @@ class MasterAdminServiceImpl : public MasterServiceBase, public MasterAdminIf {
       const ClientUpgradeYsqlRequestPB* req,
       ClientUpgradeYsqlResponsePB* resp,
       rpc::RpcContext rpc) override {
-    SCOPED_LEADER_SHARED_LOCK(l, server_->catalog_manager_impl());
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, server_->catalog_manager_impl());
     if (!l.CheckIsInitializedAndIsLeaderOrRespond(resp, &rpc)) {
       return;
     }

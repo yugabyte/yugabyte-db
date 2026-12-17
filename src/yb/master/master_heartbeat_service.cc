@@ -475,7 +475,7 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
   {
     // If CatalogManager is not initialized don't even know whether or not we will
     // be a leader (so we can't tell whether or not we can accept tablet reports).
-    SCOPED_LEADER_SHARED_LOCK(l, catalog_manager_);
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, catalog_manager_);
 
     if (req->common().ts_instance().permanent_uuid().empty()) {
       // In FSManager, we have already added empty UUID protection so that TServer will
@@ -632,7 +632,7 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
   PopulatePgCatalogVersionInfo(*req, *resp);
 
   {
-    SCOPED_LEADER_SHARED_LOCK(lock, catalog_manager_, leader_term);
+    SCOPED_LEADER_SHARED_LOCK_UNCHECKED(lock, catalog_manager_, leader_term);
 
     resp->set_leader_master(false);
     if (!lock.CheckIsInitializedAndIsLeaderOrRespond(resp, &rpc)) {

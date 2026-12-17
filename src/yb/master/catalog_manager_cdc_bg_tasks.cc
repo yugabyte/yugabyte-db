@@ -114,7 +114,7 @@ void CatalogManagerCdcBgTasks::RunOnceAsLeader(const LeaderEpoch& epoch) {
 void CatalogManagerCdcBgTasks::Run() {
   task_->SetInterval(std::chrono::milliseconds(FLAGS_catalog_manager_cdc_bg_task_wait_ms));
 
-  SCOPED_LEADER_SHARED_LOCK(l, catalog_manager_);
+  SCOPED_LEADER_SHARED_LOCK_UNCHECKED(l, catalog_manager_);
   if (!l.catalog_status().ok()) {
     LOG(WARNING) << "CDC cleanup background task thread going to sleep: "
                  << l.catalog_status().ToString();
