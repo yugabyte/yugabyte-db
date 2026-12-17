@@ -25,6 +25,8 @@ These procedures apply to VM universes (public cloud and on-premises) whose node
 
 You need `curl` and `jq` on the machine where you run the API commands.
 
+To prepare to run the API commands, do the following once:
+
 1. Get an API token. In YugabyteDB Anywhere, navigate to **User Profile** and click **Generate Key**. Generating a key replaces your current token, so scripts that use the old token stop working. For more information, see [YugabyteDB Anywhere API](../../anywhere-automation/anywhere-api/).
 
 1. Set the following variables. The customer UUID is the **Customer ID** shown on **User Profile**.
@@ -88,6 +90,8 @@ If the universe exports metrics, change the metrics exporter. In this case, only
 
 Use this method only if the universe exports metrics to a single destination. The new universe UI keeps only the first metrics destination. If the universe exports metrics to more than one destination, or has no metrics export, use the API.
 
+To update the OTel Collector using the new universe UI, do the following:
+
 1. In the universe, navigate to **Settings > Telemetry Export**.
 1. On the **Export Metrics** card, click **Metrics Export Configuration > Edit Metrics Export Configuration**.
 1. Lower **Collection Timeout (s)** by 1 (for example, from 20 to 19), and click **Apply Changes**.
@@ -103,6 +107,8 @@ The classic UI **Export Metrics** dialog has no setting you can change, so you t
 
 The dialog sends only the destination, so it drops exporter settings that were set using the API (such as tags, batch size, and metrics prefix). If the exporter has such settings, use the API instead.
 
+To update the OTel Collector using the classic UI, do the following:
+
 1. In the universe, navigate to the **Metrics** tab, click the gear icon, and choose **Export Metrics**.
 1. Turn off **Export Metrics from this Universe** and click **Apply Changes**. Wait until the task on the **Tasks** tab shows Success.
 1. Open **Export Metrics** again, turn on **Export Metrics from this Universe**, select the same export configuration, and click **Apply Changes**. Wait for Success.
@@ -111,6 +117,8 @@ The dialog sends only the destination, so it drops exporter settings that were s
   {{% /tab %}}
 
   {{% tab header="API" %}}
+
+To update the OTel Collector using the API, do the following:
 
 1. Save the current configuration, and keep a backup:
 
@@ -182,6 +190,8 @@ The tag remains on the exported data. Let the team that consumes the metrics or 
 
 Sign in to each database node using SSH. These commands assume `/home/yugabyte` is the yugabyte user's home directory; change the path if your nodes use a different one.
 
+To verify the OTel Collector, do the following on each node:
+
 1. Check that the OTel Collector includes the fixed brotli library:
 
     ```sh
@@ -217,7 +227,9 @@ Reprovision one node first. If it succeeds, reprovision the rest.
 
 In v2026.1.3.3, reprovisioning writes new yb-master and yb-tserver systemd units that start the servers using `/home/yugabyte/bin/yb-server-exec.sh`, but does not install that file. On a node without it, yb-master doesn't start, and the task fails on the first node.
 
-Before you reprovision, do the following on each database node. These steps only add one file; the database processes keep running. The commands use the default paths (node agent in `/opt/yugabyte` and `/home/yugabyte` as the yugabyte user's home directory); change them if your nodes use other paths.
+These steps only add one file; the database processes keep running. The commands use the default paths (node agent in `/opt/yugabyte` and `/home/yugabyte` as the yugabyte user's home directory); change them if your nodes use other paths.
+
+Before you reprovision, do the following on each database node:
 
 1. Check that node agent on the node has the launcher template. The template is present after YugabyteDB Anywhere upgrades node agent to v2026.1.3.3.
 
@@ -249,6 +261,8 @@ Before you reprovision, do the following on each database node. These steps only
 
   {{% tab header="UI" %}}
 
+To reprovision the nodes using the UI, do the following:
+
 1. In the universe, click **Actions > More > Reprovision Universe Nodes**.
 1. Read the note in the dialog. If it says the universe won't be available, plan a maintenance window first.
 1. Choose **Selected node**, select one node, and click **Reprovision Universe Nodes**. Wait for the task to show Success.
@@ -260,6 +274,8 @@ Don't choose **All nodes in this Universe** after reprovisioning a single node. 
   {{% /tab %}}
 
   {{% tab header="API" %}}
+
+To reprovision the nodes using the API, do the following:
 
 1. Reprovision one node. Use the node name shown on the universe **Nodes** tab (for example, `yb-prod-n1`):
 
@@ -345,7 +361,7 @@ Do the following on one node first, as a user with sudo access, and then repeat 
 
 ### Verify node_exporter {#verify-node-exporter}
 
-Sign in to each database node using SSH.
+To verify node_exporter, sign in to each database node using SSH, and do the following:
 
 1. Check which binary is running:
 
@@ -375,6 +391,8 @@ Sign in to each database node using SSH.
 ### Remove old node_exporter files {#remove-old-node-exporter-files}
 
 Installing the new version adds it next to the old one, but doesn't delete the old files. Security scanners read files on disk, and continue to report the vulnerabilities until you remove the old files.
+
+To remove the old files, do the following on each node:
 
 1. List the installed versions:
 

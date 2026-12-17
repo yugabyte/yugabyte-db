@@ -41,9 +41,11 @@ Applying the workaround restarts YBA and the PA Collector. The YBA UI and API ar
 
 ### YBA Installer
 
-If YBA has [high availability](../../../yugabyte-platform/administer-yugabyte-platform/high-availability/) enabled, do the following on each YBA instance.
-
 #### Apply the workaround
+
+If YBA has [high availability](../../../yugabyte-platform/administer-yugabyte-platform/high-availability/) enabled, apply the workaround on each YBA instance.
+
+To apply the workaround, do the following:
 
 1. Create the security properties file and the systemd drop-ins for YBA and the PA Collector:
 
@@ -93,6 +95,8 @@ sudo rm -f /etc/systemd/system/yb-platform.service.d/entropy.conf \
 ### Kubernetes
 
 #### Apply the workaround
+
+To apply the workaround, do the following:
 
 1. Create a ConfigMap in the YBA namespace:
 
@@ -147,6 +151,8 @@ sudo rm -f /etc/systemd/system/yb-platform.service.d/entropy.conf \
     The first command should print `-Dorg.bouncycastle.native.cpu_variant=java`. If it prints nothing, the workaround is not applied. The second command shows the PA Collector image tag.
 
 #### Remove the workaround (Kubernetes)
+
+To remove the workaround, do the following:
 
 1. Delete the `JAVA_OPTS`, `yba-entropy`, and `perf-advisor-chart` entries from the values file.
 1. Run `helm upgrade` to the release with the fix, using that values file.
