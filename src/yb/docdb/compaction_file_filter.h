@@ -68,6 +68,9 @@ bool IsLastKeyCreatedBeforeHistoryCutoff(ExpirationTime expiry, HybridTime histo
 // table_ttl_, history_cutoff_, and filter_ht_ are all recorded at the time of filter
 // creation, and are used to sanity check the filter and ensure that we don't accidentally
 // discard a file that hasn't expired.
+//
+// On a tablet of a CDC table, it also discards any file with a maximum HybridTime below
+// cdc_table_gc_cutoff_, see DocDBCompactionFileFilterFactory.
 class DocDBCompactionFileFilter : public rocksdb::CompactionFileFilter {
  public:
   DocDBCompactionFileFilter(
@@ -75,12 +78,14 @@ class DocDBCompactionFileFilter : public rocksdb::CompactionFileFilter {
       const HybridTime history_cutoff,
       const HybridTime max_ht_to_expire,
       const HybridTime filter_ht,
-      const ExpiryMode mode)
+      const ExpiryMode mode,
+      const HybridTime cdc_table_gc_cutoff = HybridTime::kInvalid)
       : table_ttl_(table_ttl),
         history_cutoff_(history_cutoff),
         max_ht_to_expire_(max_ht_to_expire),
         filter_ht_(filter_ht),
-        mode_(mode) {}
+        mode_(mode),
+        cdc_table_gc_cutoff_(cdc_table_gc_cutoff) {}
 
   rocksdb::FilterDecision Filter(const rocksdb::FileMetaData* file) override;
 
@@ -94,6 +99,8 @@ class DocDBCompactionFileFilter : public rocksdb::CompactionFileFilter {
   const HybridTime max_ht_to_expire_;
   const HybridTime filter_ht_;
   const ExpiryMode mode_;
+  // Invalid unless this is a tablet of a CDC table with a garbage collection bound.
+  const HybridTime cdc_table_gc_cutoff_;
 };
 
 // DocDBCompactionFileFilterFactory will create new DocDBCompactionFileFilters, using its

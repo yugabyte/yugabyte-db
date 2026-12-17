@@ -38,6 +38,7 @@
 
 DECLARE_bool(file_expiration_ignore_value_ttl);
 DECLARE_bool(file_expiration_value_ttl_overrides_table_ttl);
+DECLARE_uint64(max_clock_skew_usec);
 
 namespace yb {
 namespace docdb {
@@ -478,6 +479,80 @@ TEST_F(ExpirationFilterTest, TestFilterMixTableAndValueTTLWithTrustValueTTLFlag)
     FilterDecision::kDiscard, FilterDecision::kKeep
   };
   TestFilterFilesAgainstResults(&factory, frontiers, expected_results);
+}
+
+// The CDC table garbage collection cutoff is the bound minus the max clock skew. Files below it are
+// discarded whatever their order.
+TEST_F(ExpirationFilterTest, CdcTableGcBound) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_max_clock_skew_usec) = 1000000;
+  const auto bound = clock_->Now();
+  const auto cutoff = bound.AddSeconds(-1);
+  retention_policy_->SetCdcTableGcBoundForTests(bound);
+  DocDBCompactionFileFilterFactory factory(retention_policy_, clock_);
+  std::vector<ConsensusFrontier> frontiers = {
+    CreateConsensusFrontier(cutoff.AddSeconds(10)), // keep
+    CreateConsensusFrontier(cutoff.Decremented()), // discard
+    CreateConsensusFrontier(cutoff), // keep
+    CreateConsensusFrontier(cutoff.AddSeconds(-100)), // discard
+    CreateConsensusFrontier(cutoff.AddMilliseconds(500)), // keep, below the bound
+  };
+  std::vector<FilterDecision> expected_results {
+    FilterDecision::kKeep, FilterDecision::kDiscard, FilterDecision::kKeep,
+    FilterDecision::kDiscard, FilterDecision::kKeep
+  };
+  TestFilterFilesAgainstResults(&factory, frontiers, expected_results);
+}
+
+// A history cutoff below the bound minus the max clock skew is the cutoff.
+TEST_F(ExpirationFilterTest, CdcTableGcBoundAboveHistoryCutoff) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_max_clock_skew_usec) = 1000000;
+  const auto bound = clock_->Now();
+  const auto history_cutoff = bound.AddSeconds(-100);
+  retention_policy_->SetHistoryCutoff(history_cutoff);
+  retention_policy_->SetCdcTableGcBoundForTests(bound);
+  DocDBCompactionFileFilterFactory factory(retention_policy_, clock_);
+  std::vector<ConsensusFrontier> frontiers = {
+    CreateConsensusFrontier(history_cutoff.Decremented()), // discard
+    CreateConsensusFrontier(history_cutoff), // keep
+    CreateConsensusFrontier(bound.AddSeconds(-10)), // keep, below the bound minus the skew
+  };
+  std::vector<FilterDecision> expected_results {
+    FilterDecision::kDiscard, FilterDecision::kKeep, FilterDecision::kKeep
+  };
+  TestFilterFilesAgainstResults(&factory, frontiers, expected_results);
+}
+
+// Without a bound, or with one no higher than the max clock skew, files are filtered by TTL alone.
+TEST_F(ExpirationFilterTest, CdcTableGcBoundInvalidOrTooLow) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_max_clock_skew_usec) = 1000000;
+  auto now = clock_->Now();
+  std::vector<ConsensusFrontier> frontiers = {
+    CreateConsensusFrontier(now.AddSeconds(-100)),
+    CreateConsensusFrontier(1000_usec_ht),
+    CreateConsensusFrontier(now.AddSeconds(100)),
+  };
+  std::vector<FilterDecision> expected_results {
+    FilterDecision::kKeep, FilterDecision::kKeep, FilterDecision::kKeep
+  };
+  for (auto bound : {HybridTime::kInvalid, HybridTime::FromMicros(1000000)}) {
+    retention_policy_->SetCdcTableGcBoundForTests(bound);
+    DocDBCompactionFileFilterFactory factory(retention_policy_, clock_);
+    TestFilterFilesAgainstResults(&factory, frontiers, expected_results);
+  }
+
+  // Table TTL expiration is unchanged without a bound.
+  retention_policy_->SetCdcTableGcBoundForTests(HybridTime::kInvalid);
+  SetRetentionPolicy(retention_policy_, MonoDelta::FromSeconds(1)); // set TTL to 1 second
+  DocDBCompactionFileFilterFactory factory(retention_policy_, clock_);
+  std::vector<ConsensusFrontier> ttl_frontiers = {
+    CreateConsensusFrontier(now.AddSeconds(-100), kUseDefaultTTL), // discard
+    CreateConsensusFrontier(now.AddSeconds(-50), kNoExpiration), // keep
+    CreateConsensusFrontier(now.AddSeconds(-20), kUseDefaultTTL), // keep (HT after kept file)
+  };
+  std::vector<FilterDecision> ttl_expected_results {
+    FilterDecision::kDiscard, FilterDecision::kKeep, FilterDecision::kKeep
+  };
+  TestFilterFilesAgainstResults(&factory, ttl_frontiers, ttl_expected_results);
 }
 
 }  // namespace docdb
