@@ -551,7 +551,7 @@ char *yb_encode_client_cert(od_client_t *client, int *arg_len)
  * its reserved parameters and the base64 client certificate to it.
  */
 int yb_check_startup_packet_size(od_client_t *client, int argc,
-				 kiwi_fe_arg_t *argv)
+				 kiwi_fe_arg_t *argv, int cert_len)
 {
 	size_t size = yb_kiwi_fe_startup_message_body_size(argc, argv);
 	if (size <= PQ_SMALL_MESSAGE_LIMIT)
@@ -560,14 +560,16 @@ int yb_check_startup_packet_size(od_client_t *client, int argc,
 	od_instance_t *instance = client->global->instance;
 	od_error(&instance->logger, "startup", client, NULL,
 		 "startup packet for postgres is %zu bytes, above its limit of %d "
-		 "bytes (client certificate: %d bytes), rejecting the client",
-		 size, PQ_SMALL_MESSAGE_LIMIT, client->yb_client_cert_der_len);
+		 "bytes (client certificate in the packet, base64 encoded: %d "
+		 "bytes), rejecting the client",
+		 size, PQ_SMALL_MESSAGE_LIMIT, cert_len);
 	od_frontend_fatal(
 		client, KIWI_PROGRAM_LIMIT_EXCEEDED,
 		"startup packet too large: %zu bytes with the parameters Connection Manager "
 		"adds, above the limit of %d bytes. Send fewer or shorter startup "
-		"parameters, or a smaller client certificate",
-		size, PQ_SMALL_MESSAGE_LIMIT);
+		"parameters%s",
+		size, PQ_SMALL_MESSAGE_LIMIT,
+		cert_len > 0 ? ", or a smaller client certificate" : "");
 	client->yb_startup_rejected = true;
 	return -1;
 }
@@ -977,7 +979,8 @@ static inline int od_backend_startup(od_server_t *server,
 	 */
 	machine_msg_t *msg = NULL;
 	if (!is_authenticating ||
-	    yb_check_startup_packet_size(external_client, argc, argv) == 0)
+	    yb_check_startup_packet_size(external_client, argc, argv,
+					 yb_client_cert_len) == 0)
 		msg = kiwi_fe_write_startup_message(NULL, argc, argv);
 	free(argv);
 	if (yb_client_cert != NULL)

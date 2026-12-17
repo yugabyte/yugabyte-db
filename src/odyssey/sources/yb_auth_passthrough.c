@@ -206,7 +206,8 @@ static int yb_server_write_auth_passthrough_request_pkt(od_client_t *client,
 	 * Check before the request packet goes out: once the control backend is
 	 * waiting for a startup packet it can only be unblocked by sending one.
 	 */
-	if (yb_check_startup_packet_size(client, argc, argv) != 0) {
+	if (yb_check_startup_packet_size(client, argc, argv,
+					 yb_client_cert_len) != 0) {
 		rc = YB_AUTH_PASSTHROUGH_NOT_SENT;
 		goto free_args;
 	}
