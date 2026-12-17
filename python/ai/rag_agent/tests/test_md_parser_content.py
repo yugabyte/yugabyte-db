@@ -120,7 +120,7 @@ class TestBothFineTuningPaths:
 
 
 class TestSplittingALargeChunk:
-    # Big enough that split_embed_text cuts it at MAX_EMBED_CHARS (24,000).
+    # Big enough that split_embed_text cuts it into several parts.
     FILLER = "\n\n".join(f"Clause {i}: the parties agree to term {i}." for i in range(1500))
 
     def test_a_headingless_paragraph_starting_with_section_is_not_taken_as_a_header(self, tmp_path):

@@ -2272,6 +2272,623 @@ SELECT * FROM pk_comp WHERE (a, b, c) >= ('p', 4294967297, c) ORDER BY a, b, c;
 (2 rows)
 
 DROP TABLE pk_comp;
+-- Row comparison on a range primary key whose columns are not at the same
+-- positions in the table as in the index (#39289).  The leading column's
+-- IS NOT NULL must be bound to that column, not to table column 1.  One
+-- table goes through column drops/adds and primary key changes, and the row
+-- comparisons are rerun after each step.
+CREATE TABLE pk_alter (c1 INT, k1 INT, c2 INT, k2 INT, v INT, PRIMARY KEY (k1 ASC, k2 DESC));
+INSERT INTO pk_alter SELECT NULL, i % 3, i % 6, i % 7, i FROM generate_series(0, 11) i;
+-- Column 1 is a live, all-NULL non-key column: rows must not be filtered on it.
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Sort (actual rows=6.00 loops=1)
+   Sort Key: v
+   Sort Method: quicksort
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=6.00 loops=1)
+         Index Cond: (ROW(k1, k2) < ROW(1, 2))
+         Rows Removed by Index Recheck: 2
+(6 rows)
+
+SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;
+ c1 | k1 | c2 | k2 | v 
+----+----+----+----+---
+    |  0 |  0 |  0 | 0
+    |  1 |  1 |  1 | 1
+    |  0 |  3 |  3 | 3
+    |  0 |  0 |  6 | 6
+    |  1 |  1 |  0 | 7
+    |  0 |  3 |  2 | 9
+(6 rows)
+
+-- Drop the column before the key.
+ALTER TABLE pk_alter DROP COLUMN c1;
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Sort (actual rows=6.00 loops=1)
+   Sort Key: v
+   Sort Method: quicksort
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=6.00 loops=1)
+         Index Cond: (ROW(k1, k2) < ROW(1, 2))
+         Rows Removed by Index Recheck: 2
+(6 rows)
+
+SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;
+ k1 | c2 | k2 | v 
+----+----+----+---
+  0 |  0 |  0 | 0
+  1 |  1 |  1 | 1
+  0 |  3 |  3 | 3
+  0 |  0 |  6 | 6
+  1 |  1 |  0 | 7
+  0 |  3 |  2 | 9
+(6 rows)
+
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2) >= (2, 1) ORDER BY v;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k2) >= (2, 1) ORDER BY v;
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Sort (actual rows=4.00 loops=1)
+   Sort Key: v
+   Sort Method: quicksort
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=4.00 loops=1)
+         Index Cond: (ROW(k1, k2) >= ROW(2, 1))
+(5 rows)
+
+SELECT * FROM pk_alter WHERE (k1, k2) >= (2, 1) ORDER BY v;
+ k1 | c2 | k2 | v  
+----+----+----+----
+  2 |  2 |  2 |  2
+  2 |  5 |  5 |  5
+  2 |  2 |  1 |  8
+  2 |  5 |  4 | 11
+(4 rows)
+
+-- Drop the column between the key columns.
+ALTER TABLE pk_alter DROP COLUMN c2;
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Sort (actual rows=6.00 loops=1)
+   Sort Key: v
+   Sort Method: quicksort
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=6.00 loops=1)
+         Index Cond: (ROW(k1, k2) < ROW(1, 2))
+         Rows Removed by Index Recheck: 2
+(6 rows)
+
+SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;
+ k1 | k2 | v 
+----+----+---
+  0 |  0 | 0
+  1 |  1 | 1
+  0 |  3 | 3
+  0 |  6 | 6
+  1 |  0 | 7
+  0 |  2 | 9
+(6 rows)
+
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2) >= (2, 1) ORDER BY v;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k2) >= (2, 1) ORDER BY v;
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Sort (actual rows=4.00 loops=1)
+   Sort Key: v
+   Sort Method: quicksort
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=4.00 loops=1)
+         Index Cond: (ROW(k1, k2) >= ROW(2, 1))
+(5 rows)
+
+SELECT * FROM pk_alter WHERE (k1, k2) >= (2, 1) ORDER BY v;
+ k1 | k2 | v  
+----+----+----
+  2 |  2 |  2
+  2 |  5 |  5
+  2 |  1 |  8
+  2 |  4 | 11
+(4 rows)
+
+-- Add a column and put it in the middle of a new all-DESC key; its index
+-- column order (k1, k3, k2) no longer follows table order.
+ALTER TABLE pk_alter ADD COLUMN k3 INT;
+UPDATE pk_alter SET k3 = v % 2;
+ALTER TABLE pk_alter DROP CONSTRAINT pk_alter_pkey;
+NOTICE:  table rewrite may lead to inconsistencies
+DETAIL:  Concurrent DMLs may not be reflected in the new table.
+HINT:  See https://github.com/yugabyte/yugabyte-db/issues/19860. Set 'ysql_suppress_unsafe_alter_notice' yb-tserver gflag to true to suppress this notice.
+ALTER TABLE pk_alter ADD PRIMARY KEY (k1 DESC, k3 DESC, k2 DESC);
+NOTICE:  table rewrite may lead to inconsistencies
+DETAIL:  Concurrent DMLs may not be reflected in the new table.
+HINT:  See https://github.com/yugabyte/yugabyte-db/issues/19860. Set 'ysql_suppress_unsafe_alter_notice' yb-tserver gflag to true to suppress this notice.
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k3, k2) < (1, 1, 2) ORDER BY v;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k3, k2) < (1, 1, 2) ORDER BY v;
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Sort (actual rows=8.00 loops=1)
+   Sort Key: v
+   Sort Method: quicksort
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=8.00 loops=1)
+         Index Cond: (ROW(k1, k3, k2) < ROW(1, 1, 2))
+(5 rows)
+
+SELECT * FROM pk_alter WHERE (k1, k3, k2) < (1, 1, 2) ORDER BY v;
+ k1 | k2 | v  | k3 
+----+----+----+----
+  0 |  0 |  0 |  0
+  1 |  1 |  1 |  1
+  0 |  3 |  3 |  1
+  1 |  4 |  4 |  0
+  0 |  6 |  6 |  0
+  1 |  0 |  7 |  1
+  0 |  2 |  9 |  1
+  1 |  3 | 10 |  0
+(8 rows)
+
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k3) >= (2, 1) ORDER BY v;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k3) >= (2, 1) ORDER BY v;
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Sort (actual rows=2.00 loops=1)
+   Sort Key: v
+   Sort Method: quicksort
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=2.00 loops=1)
+         Index Cond: (ROW(k1, k3) >= ROW(2, 1))
+(5 rows)
+
+SELECT * FROM pk_alter WHERE (k1, k3) >= (2, 1) ORDER BY v;
+ k1 | k2 | v  | k3 
+----+----+----+----
+  2 |  5 |  5 |  1
+  2 |  4 | 11 |  1
+(2 rows)
+
+-- Dropping a key column drops the primary key.
+ALTER TABLE pk_alter ADD COLUMN c3 INT;
+ALTER TABLE pk_alter DROP COLUMN k3;
+NOTICE:  table rewrite may lead to inconsistencies
+DETAIL:  Concurrent DMLs may not be reflected in the new table.
+HINT:  See https://github.com/yugabyte/yugabyte-db/issues/19860. Set 'ysql_suppress_unsafe_alter_notice' yb-tserver gflag to true to suppress this notice.
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Sort (actual rows=6.00 loops=1)
+   Sort Key: v
+   Sort Method: quicksort
+   ->  Seq Scan on pk_alter (actual rows=6.00 loops=1)
+         Filter: (ROW(k1, k2) < ROW(1, 2))
+         Rows Removed by Filter: 6
+(6 rows)
+
+SELECT * FROM pk_alter WHERE (k1, k2) < (1, 2) ORDER BY v;
+ k1 | k2 | v | c3 
+----+----+---+----
+  0 |  0 | 0 |   
+  1 |  1 | 1 |   
+  0 |  3 | 3 |   
+  0 |  6 | 6 |   
+  1 |  0 | 7 |   
+  0 |  2 | 9 |   
+(6 rows)
+
+-- New key led by the last table column.
+UPDATE pk_alter SET c3 = 90 + (v * 5) % 12;
+ALTER TABLE pk_alter ADD PRIMARY KEY (c3 ASC, k1 ASC);
+NOTICE:  table rewrite may lead to inconsistencies
+DETAIL:  Concurrent DMLs may not be reflected in the new table.
+HINT:  See https://github.com/yugabyte/yugabyte-db/issues/19860. Set 'ysql_suppress_unsafe_alter_notice' yb-tserver gflag to true to suppress this notice.
+\set query ':P SELECT * FROM pk_alter WHERE (c3, k1) < (93, 0) ORDER BY v;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (c3, k1) < (93, 0) ORDER BY v;
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Sort (actual rows=3.00 loops=1)
+   Sort Key: v
+   Sort Method: quicksort
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=3.00 loops=1)
+         Index Cond: (ROW(c3, k1) < ROW(93, 0))
+(5 rows)
+
+SELECT * FROM pk_alter WHERE (c3, k1) < (93, 0) ORDER BY v;
+ k1 | k2 | v  | c3 
+----+----+----+----
+  0 |  0 |  0 | 90
+  2 |  5 |  5 | 91
+  1 |  3 | 10 | 92
+(3 rows)
+
+\set query ':P SELECT * FROM pk_alter WHERE (c3, k1) >= (99, 2) ORDER BY v;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (c3, k1) >= (99, 2) ORDER BY v;
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Sort (actual rows=2.00 loops=1)
+   Sort Key: v
+   Sort Method: quicksort
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=2.00 loops=1)
+         Index Cond: (ROW(c3, k1) >= ROW(99, 2))
+(5 rows)
+
+SELECT * FROM pk_alter WHERE (c3, k1) >= (99, 2) ORDER BY v;
+ k1 | k2 | v | c3  
+----+----+---+-----
+  2 |  2 | 2 | 100
+  1 |  0 | 7 | 101
+(2 rows)
+
+-- Mixed-direction key (ASC, DESC, ASC).
+ALTER TABLE pk_alter DROP CONSTRAINT pk_alter_pkey;
+NOTICE:  table rewrite may lead to inconsistencies
+DETAIL:  Concurrent DMLs may not be reflected in the new table.
+HINT:  See https://github.com/yugabyte/yugabyte-db/issues/19860. Set 'ysql_suppress_unsafe_alter_notice' yb-tserver gflag to true to suppress this notice.
+ALTER TABLE pk_alter ADD PRIMARY KEY (k1 ASC, k2 DESC, v ASC);
+NOTICE:  table rewrite may lead to inconsistencies
+DETAIL:  Concurrent DMLs may not be reflected in the new table.
+HINT:  See https://github.com/yugabyte/yugabyte-db/issues/19860. Set 'ysql_suppress_unsafe_alter_notice' yb-tserver gflag to true to suppress this notice.
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2, v) <= (1, 3, 10) ORDER BY v;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k2, v) <= (1, 3, 10) ORDER BY v;
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Sort (actual rows=7.00 loops=1)
+   Sort Key: v
+   Sort Method: quicksort
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=7.00 loops=1)
+         Index Cond: (ROW(k1, k2, v) <= ROW(1, 3, 10))
+         Rows Removed by Index Recheck: 1
+(6 rows)
+
+SELECT * FROM pk_alter WHERE (k1, k2, v) <= (1, 3, 10) ORDER BY v;
+ k1 | k2 | v  | c3  
+----+----+----+-----
+  0 |  0 |  0 |  90
+  1 |  1 |  1 |  95
+  0 |  3 |  3 |  93
+  0 |  6 |  6 |  96
+  1 |  0 |  7 | 101
+  0 |  2 |  9 |  99
+  1 |  3 | 10 |  92
+(7 rows)
+
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2, v) > (1, 3, 10) ORDER BY v;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k2, v) > (1, 3, 10) ORDER BY v;
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Sort (actual rows=5.00 loops=1)
+   Sort Key: v
+   Sort Method: quicksort
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=5.00 loops=1)
+         Index Cond: (ROW(k1, k2, v) > ROW(1, 3, 10))
+         Rows Removed by Index Recheck: 3
+(6 rows)
+
+SELECT * FROM pk_alter WHERE (k1, k2, v) > (1, 3, 10) ORDER BY v;
+ k1 | k2 | v  | c3  
+----+----+----+-----
+  2 |  2 |  2 | 100
+  1 |  4 |  4 |  98
+  2 |  5 |  5 |  91
+  2 |  1 |  8 |  94
+  2 |  4 | 11 |  97
+(5 rows)
+
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2) < (2, 0) AND (k1, k2) >= (1, 1) ORDER BY v;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k2) < (2, 0) AND (k1, k2) >= (1, 1) ORDER BY v;
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Sort (actual rows=3.00 loops=1)
+   Sort Key: v
+   Sort Method: quicksort
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=3.00 loops=1)
+         Index Cond: ((ROW(k1, k2) < ROW(2, 0)) AND (ROW(k1, k2) >= ROW(1, 1)))
+         Rows Removed by Index Recheck: 5
+(6 rows)
+
+SELECT * FROM pk_alter WHERE (k1, k2) < (2, 0) AND (k1, k2) >= (1, 1) ORDER BY v;
+ k1 | k2 | v  | c3 
+----+----+----+----
+  1 |  1 |  1 | 95
+  1 |  4 |  4 | 98
+  1 |  3 | 10 | 92
+(3 rows)
+
+\set query ':P SELECT * FROM pk_alter WHERE k2 > 1 AND (k1, k2, v) <= (1, 3, 10) ORDER BY v;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE k2 > 1 AND (k1, k2, v) <= (1, 3, 10) ORDER BY v;
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Sort (actual rows=4.00 loops=1)
+   Sort Key: v
+   Sort Method: quicksort
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=4.00 loops=1)
+         Index Cond: ((ROW(k1, k2, v) <= ROW(1, 3, 10)) AND (k2 > 1))
+         Rows Removed by Index Recheck: 1
+(6 rows)
+
+SELECT * FROM pk_alter WHERE k2 > 1 AND (k1, k2, v) <= (1, 3, 10) ORDER BY v;
+ k1 | k2 | v  | c3 
+----+----+----+----
+  0 |  3 |  3 | 93
+  0 |  6 |  6 | 96
+  0 |  2 |  9 | 99
+  1 |  3 | 10 | 92
+(4 rows)
+
+-- A row comparison that does not start at the first key column is not
+-- pushed down; the condition on the first key column is.
+\set query ':P SELECT * FROM pk_alter WHERE k1 = 1 AND (k2, v) < (3, 10) ORDER BY v;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE k1 = 1 AND (k2, v) < (3, 10) ORDER BY v;
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Sort (actual rows=2.00 loops=1)
+   Sort Key: v
+   Sort Method: quicksort
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=2.00 loops=1)
+         Index Cond: ((k1 = 1) AND (ROW(k2, v) < ROW(3, 10)))
+         Rows Removed by Index Recheck: 2
+(6 rows)
+
+SELECT * FROM pk_alter WHERE k1 = 1 AND (k2, v) < (3, 10) ORDER BY v;
+ k1 | k2 | v | c3  
+----+----+---+-----
+  1 |  1 | 1 |  95
+  1 |  0 | 7 | 101
+(2 rows)
+
+ALTER TABLE pk_alter DROP CONSTRAINT pk_alter_pkey;
+NOTICE:  table rewrite may lead to inconsistencies
+DETAIL:  Concurrent DMLs may not be reflected in the new table.
+HINT:  See https://github.com/yugabyte/yugabyte-db/issues/19860. Set 'ysql_suppress_unsafe_alter_notice' yb-tserver gflag to true to suppress this notice.
+ALTER TABLE pk_alter ADD PRIMARY KEY (k1 DESC, k2 ASC, v DESC);
+NOTICE:  table rewrite may lead to inconsistencies
+DETAIL:  Concurrent DMLs may not be reflected in the new table.
+HINT:  See https://github.com/yugabyte/yugabyte-db/issues/19860. Set 'ysql_suppress_unsafe_alter_notice' yb-tserver gflag to true to suppress this notice.
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2, v) <= (1, 3, 10) ORDER BY v;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k2, v) <= (1, 3, 10) ORDER BY v;
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Sort (actual rows=7.00 loops=1)
+   Sort Key: v
+   Sort Method: quicksort
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=7.00 loops=1)
+         Index Cond: (ROW(k1, k2, v) <= ROW(1, 3, 10))
+         Rows Removed by Index Recheck: 1
+(6 rows)
+
+SELECT * FROM pk_alter WHERE (k1, k2, v) <= (1, 3, 10) ORDER BY v;
+ k1 | k2 | v  | c3  
+----+----+----+-----
+  0 |  0 |  0 |  90
+  1 |  1 |  1 |  95
+  0 |  3 |  3 |  93
+  0 |  6 |  6 |  96
+  1 |  0 |  7 | 101
+  0 |  2 |  9 |  99
+  1 |  3 | 10 |  92
+(7 rows)
+
+\set query ':P SELECT * FROM pk_alter WHERE (k1, k2, v) > (1, 3, 10) ORDER BY v;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (k1, k2, v) > (1, 3, 10) ORDER BY v;
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Sort (actual rows=5.00 loops=1)
+   Sort Key: v
+   Sort Method: quicksort
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=5.00 loops=1)
+         Index Cond: (ROW(k1, k2, v) > ROW(1, 3, 10))
+         Rows Removed by Index Recheck: 3
+(6 rows)
+
+SELECT * FROM pk_alter WHERE (k1, k2, v) > (1, 3, 10) ORDER BY v;
+ k1 | k2 | v  | c3  
+----+----+----+-----
+  2 |  2 |  2 | 100
+  1 |  4 |  4 |  98
+  2 |  5 |  5 |  91
+  2 |  1 |  8 |  94
+  2 |  4 | 11 |  97
+(5 rows)
+
+\set query ':P SELECT * FROM pk_alter WHERE k1 = 1 AND (k2, v) < (3, 10) ORDER BY v;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE k1 = 1 AND (k2, v) < (3, 10) ORDER BY v;
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Sort (actual rows=2.00 loops=1)
+   Sort Key: v
+   Sort Method: quicksort
+   ->  Index Scan using pk_alter_pkey on pk_alter (actual rows=2.00 loops=1)
+         Index Cond: ((k1 = 1) AND (ROW(k2, v) < ROW(3, 10)))
+         Rows Removed by Index Recheck: 2
+(6 rows)
+
+SELECT * FROM pk_alter WHERE k1 = 1 AND (k2, v) < (3, 10) ORDER BY v;
+ k1 | k2 | v | c3  
+----+----+---+-----
+  1 |  1 | 1 |  95
+  1 |  0 | 7 | 101
+(2 rows)
+
+-- Single-column key.
+ALTER TABLE pk_alter DROP CONSTRAINT pk_alter_pkey;
+NOTICE:  table rewrite may lead to inconsistencies
+DETAIL:  Concurrent DMLs may not be reflected in the new table.
+HINT:  See https://github.com/yugabyte/yugabyte-db/issues/19860. Set 'ysql_suppress_unsafe_alter_notice' yb-tserver gflag to true to suppress this notice.
+ALTER TABLE pk_alter ADD PRIMARY KEY (v ASC);
+NOTICE:  table rewrite may lead to inconsistencies
+DETAIL:  Concurrent DMLs may not be reflected in the new table.
+HINT:  See https://github.com/yugabyte/yugabyte-db/issues/19860. Set 'ysql_suppress_unsafe_alter_notice' yb-tserver gflag to true to suppress this notice.
+\set query ':P SELECT * FROM pk_alter WHERE (v, v) < (3, 3) ORDER BY v;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (v, v) < (3, 3) ORDER BY v;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Index Scan using pk_alter_pkey on pk_alter (actual rows=3.00 loops=1)
+   Index Cond: (ROW(v, v) < ROW(3, 3))
+(2 rows)
+
+SELECT * FROM pk_alter WHERE (v, v) < (3, 3) ORDER BY v;
+ k1 | k2 | v | c3  
+----+----+---+-----
+  0 |  0 | 0 |  90
+  1 |  1 | 1 |  95
+  2 |  2 | 2 | 100
+(3 rows)
+
+DROP TABLE pk_alter;
+-- Partition with a dropped column, attached to a parent.
+CREATE TABLE pk_alter (x INT, y INT, z INT, PRIMARY KEY (x ASC, y ASC)) PARTITION BY RANGE (x);
+CREATE TABLE pk_alter_1 (junk INT, x INT, y INT, z INT, PRIMARY KEY (x ASC, y ASC));
+ALTER TABLE pk_alter_1 DROP COLUMN junk;
+ALTER TABLE pk_alter ATTACH PARTITION pk_alter_1 FOR VALUES FROM (0) TO (100);
+INSERT INTO pk_alter SELECT i % 10, i, i FROM generate_series(1, 50) i;
+\set query ':P SELECT * FROM pk_alter WHERE (x, y) < (3, 3) ORDER BY x, y;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_alter WHERE (x, y) < (3, 3) ORDER BY x, y;
+                                 QUERY PLAN                                 
+----------------------------------------------------------------------------
+ Index Scan using pk_alter_1_pkey on pk_alter_1 (actual rows=15.00 loops=1)
+   Index Cond: (ROW(x, y) < ROW(3, 3))
+(2 rows)
+
+SELECT * FROM pk_alter WHERE (x, y) < (3, 3) ORDER BY x, y;
+ x | y  | z  
+---+----+----
+ 0 | 10 | 10
+ 0 | 20 | 20
+ 0 | 30 | 30
+ 0 | 40 | 40
+ 0 | 50 | 50
+ 1 |  1 |  1
+ 1 | 11 | 11
+ 1 | 21 | 21
+ 1 | 31 | 31
+ 1 | 41 | 41
+ 2 |  2 |  2
+ 2 | 12 | 12
+ 2 | 22 | 22
+ 2 | 32 | 32
+ 2 | 42 | 42
+(15 rows)
+
+DROP TABLE pk_alter;
+-- Secondary index on a table with a dropped column, in a different column
+-- order than the table.  Binds use index attnums, so the leading column's
+-- IS NOT NULL is on c and must filter the rows where c is NULL.
+CREATE TABLE sec_alter (junk INT, a INT, b INT, c INT, v INT PRIMARY KEY);
+ALTER TABLE sec_alter DROP COLUMN junk;
+CREATE INDEX sec_alter_cb ON sec_alter (c ASC, b DESC);
+INSERT INTO sec_alter SELECT i % 5, i % 3, NULLIF(i % 4, 0), i FROM generate_series(0, 11) i;
+\set query ':P /*+ IndexScan(sec_alter sec_alter_cb) */ SELECT * FROM sec_alter WHERE (c, b) < (2, 1) ORDER BY v;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) /*+ IndexScan(sec_alter sec_alter_cb) */ SELECT * FROM sec_alter WHERE (c, b) < (2, 1) ORDER BY v;
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Sort (actual rows=4.00 loops=1)
+   Sort Key: v
+   Sort Method: quicksort
+   ->  Index Scan using sec_alter_cb on sec_alter (actual rows=4.00 loops=1)
+         Index Cond: (ROW(c, b) < ROW(2, 1))
+         Rows Removed by Index Recheck: 2
+(6 rows)
+
+/*+ IndexScan(sec_alter sec_alter_cb) */ SELECT * FROM sec_alter WHERE (c, b) < (2, 1) ORDER BY v;
+ a | b | c | v 
+---+---+---+---
+ 1 | 1 | 1 | 1
+ 0 | 2 | 1 | 5
+ 1 | 0 | 2 | 6
+ 4 | 0 | 1 | 9
+(4 rows)
+
+\set query ':P /*+ IndexOnlyScan(sec_alter sec_alter_cb) */ SELECT c, b FROM sec_alter WHERE (c, b) >= (2, 1) ORDER BY c, b;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) /*+ IndexOnlyScan(sec_alter sec_alter_cb) */ SELECT c, b FROM sec_alter WHERE (c, b) >= (2, 1) ORDER BY c, b;
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Incremental Sort (actual rows=5.00 loops=1)
+   Sort Key: c, b
+   Presorted Key: c
+   Full-sort Groups: 1  Sort Method: quicksort
+   ->  Index Only Scan using sec_alter_cb on sec_alter (actual rows=5.00 loops=1)
+         Index Cond: (ROW(c, b) >= ROW(2, 1))
+         Rows Removed by Index Recheck: 1
+         Heap Fetches: 0
+(8 rows)
+
+/*+ IndexOnlyScan(sec_alter sec_alter_cb) */ SELECT c, b FROM sec_alter WHERE (c, b) >= (2, 1) ORDER BY c, b;
+ c | b 
+---+---
+ 2 | 1
+ 2 | 2
+ 3 | 0
+ 3 | 1
+ 3 | 2
+(5 rows)
+
+DROP TABLE sec_alter;
 -- test row comparison expressions where we have differing column orderings
 CREATE TABLE pk_range_asc_desc_asc (r1 BIGINT, r2 INT, r3 INT, v INT, PRIMARY KEY(r1 asc, r2 desc, r3 asc));
 INSERT INTO pk_range_asc_desc_asc SELECT i/25, (i/5) % 5, i % 5, i FROM generate_series(1, 125) AS i;

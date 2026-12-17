@@ -61,10 +61,10 @@
 #include "yb/vector_index/ann_validation.h"
 #include "yb/vector_index/benchmark_data.h"
 #include "yb/vector_index/distance.h"
+#include "yb/vector_index/float_distance.h"
 #include "yb/vector_index/hnsw_options.h"
 #include "yb/vector_index/hnsw_util.h"
 #include "yb/vector_index/sharded_index.h"
-#include "yb/vector_index/usearch_include_wrapper_internal.h"
 #include "yb/vector_index/vector_index_fwd.h"
 #include "yb/vector_index/vector_index_wrapper_util.h"
 
@@ -846,12 +846,12 @@ class BenchmarkTool {
     VertexIdToVectorDistanceFunction<InputVector, InputDistanceResult>
         vertex_id_to_query_distance_fn;
     if constexpr (std::is_same_v<InputVector, FloatVector>) {
-      // Unlike the reference functions, usearch's metrics use SIMD; metric_punned_t has no u8_k.
+      // Unlike the reference functions, the float distance functions use SIMD.
       vertex_id_to_query_distance_fn =
-          [this, metric = hnsw_options().template CreateMetric<FloatVector>()](
+          [this, distance = FloatDistance(
+              hnsw_options().distance_kind, hnsw_options().dimensions)](
               VectorId vertex_id, const InputVector& v) -> InputDistanceResult {
-            return MetricDistance(
-                metric, input_vectors_[VertexIdToInputVectorIndex(vertex_id)].data(), v.data());
+            return distance(input_vectors_[VertexIdToInputVectorIndex(vertex_id)].data(), v.data());
           };
     } else {
       vertex_id_to_query_distance_fn =
@@ -943,9 +943,9 @@ class BenchmarkTool {
     }
   }
 
-  static SearchOptions MakeSearchOptions(size_t k, size_t ef, bool accept_all_filter) {
+  static SearchOptions MakeSearchOptions(size_t k, size_t ef, const BenchmarkIndex& index) {
     SearchOptions result { .max_num_results = k, .ef = ef };
-    if (accept_all_filter) {
+    if (index.accept_all_filter) {
       result.filter = [](const VectorId&, Slice) { return true; };
     }
     return result;
@@ -1083,7 +1083,7 @@ class BenchmarkTool {
   Result<std::string> Recall(const BenchmarkIndex& benchmark_index, size_t ef) {
     const auto& index = *benchmark_index.index;
     const auto k = args_.max_k;
-    const auto options = MakeSearchOptions(k, ef, benchmark_index.accept_all_filter);
+    const auto options = MakeSearchOptions(k, ef, benchmark_index);
     size_t overlap = 0;
     // A computed record has fewer than k results when there are fewer base vectors.
     size_t num_expected = 0;
@@ -1108,7 +1108,7 @@ class BenchmarkTool {
   Result<SearchSample> MeasureSearch(
       const BenchmarkIndex& benchmark_index, size_t ef, size_t num_threads) {
     const auto& index = *benchmark_index.index;
-    const auto options = MakeSearchOptions(args_.max_k, ef, benchmark_index.accept_all_filter);
+    const auto options = MakeSearchOptions(args_.max_k, ef, benchmark_index);
     std::vector<std::vector<int64_t>> thread_search_ns(num_threads);
     std::atomic<size_t> next_query{0};
     auto blocks_before = block_cache_ ? block_cache_->metrics().query->value() : 0;

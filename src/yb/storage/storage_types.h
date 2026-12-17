@@ -18,11 +18,14 @@
 #include "yb/storage/storage_fwd.h"
 
 #include "yb/util/enums.h"
+#include "yb/util/strongly_typed_bool.h"
 
 namespace yb::storage {
 
 YB_DEFINE_ENUM(FilterDecision, (kKeep)(kDiscard));
 YB_DEFINE_ENUM(FlushAbility, (kNoNewData)(kHasNewData)(kAlreadyFlushing));
+
+YB_STRONGLY_TYPED_BOOL(IncludeMemTableWithoutEntries);
 
 // A {smallest, largest} pair of frontiers.
 struct UserFrontierRange {

@@ -75,6 +75,7 @@ import threading
 import time
 import traceback
 
+from dataclasses import asdict as dataclasses_asdict
 from datetime import datetime
 
 from collections import defaultdict
@@ -132,6 +133,7 @@ from yugabyte.common_util import (  # noqa
     is_macos,
 )
 from yugabyte import artifact_upload  # noqa
+from yugabyte import worker_shape  # noqa
 
 REPEAT_FAILURE_LIMIT = 50
 
@@ -258,12 +260,18 @@ UNTAR_SCRIPT_LOCK_HELD_CMD = ': # the caller holds the lock'
 # untar script's own wait only has an extraction to sit out.
 ARCHIVE_LOCK_WAIT_SEC = 20 * 60
 ARCHIVE_LOCK_POLL_SEC = 0.2
+# Files the untar script leaves next to itself for its caller (initialize_remote_task), named by
+# these suffixes on the script's path: the first one's modification time is when the script held
+# the lock, and the second exists if the script extracted the archive.
+UNTAR_SCRIPT_LOCK_HELD_SUFFIX = '.lock_held'
+UNTAR_SCRIPT_EXTRACTED_SUFFIX = '.extracted'
 
 UNTAR_SCRIPT_TEMPLATE = """#!{bash_shebang}
 set -euo pipefail
 (
     PATH=/usr/local/bin:$PATH
     {take_lock}
+    : >'{untar_script_path}{lock_held_suffix}'
     # Check existing workspace.
     if [[ -d '{remote_yb_src_root}' ]]; then
         previous_sha256_file_path='{remote_yb_src_root}/{archive_sha_file_name}'
@@ -284,6 +292,7 @@ set -euo pipefail
         fi
     fi
     if [[ ! -d '{remote_yb_src_root}' ]]; then
+        : >'{untar_script_path}{extracted_suffix}'
         if [[ ! -f '{untar_script_path_for_reference}' ]]; then
             cp '{untar_script_path}' '{untar_script_path_for_reference}'
         fi
@@ -653,18 +662,19 @@ def hold_archive_lock(lock_path: str) -> Iterator[int]:
 # hold_archive_lock), so no other task can change the tree or download in between. Downloads conf's
 # archive from object storage to archive_path, unless the tree extracted from it is already in
 # place (the untar script then skips extraction and never reads the archive) or the archive is
-# already there.
+# already there. Returns whether it downloaded.
 def fetch_archive_from_storage_if_needed(
-        conf: yb_dist_tests.TestConfig, archive_path: str) -> None:
+        conf: yb_dist_tests.TestConfig, archive_path: str) -> bool:
     assert conf.archive_storage_url is not None and conf.archive_sha256sum is not None
     sha_file_path = os.path.join(conf.yb_src_root, ARCHIVE_SHA_FILE_NAME)
     if os.path.isfile(sha_file_path):
         with open(sha_file_path) as sha_file:
             if sha_file.read().strip() == conf.archive_sha256sum:
-                return
+                return False
     if os.path.exists(archive_path):
-        return
+        return False
     download_archive_from_storage(conf.archive_storage_url, archive_path, conf.archive_sha256sum)
+    return True
 
 
 # Distributes every remembered archive to the current context. Called on each context creation, so a
@@ -825,8 +835,9 @@ def parallel_run_test(test_descriptor_str: str, fail_count: Any, test_results: A
     task's own copy rather than module state a previous task on this worker happened to leave
     behind. env_vars carries the same job's CSI launch (see run_tests_job).
     """
+    worker_uptime_sec = read_uptime_sec()
     try:
-        initialize_remote_task(conf, env_vars)
+        setup_times = initialize_remote_task(conf, env_vars)
     except Exception as e:
         build_host = os.environ.get('YB_BUILD_HOST', None)
         if build_host:
@@ -851,6 +862,8 @@ def parallel_run_test(test_descriptor_str: str, fail_count: Any, test_results: A
     os.environ['build_type'] = conf.build_type
     os.environ['YB_RUNNING_TEST_ON_SPARK'] = '1'
     os.environ['BUILD_ROOT'] = conf.build_root
+    # run-test.sh prints it in the test's log, under the line that names this host.
+    os.environ['YB_TEST_WORKER_SHAPE'] = worker_shape.get_worker_shape()
 
     test_started_running_flag_file = yb_dist_tests.get_tmp_filename(
             prefix='yb_test_started_running_flag_file')
@@ -1017,7 +1030,11 @@ def parallel_run_test(test_descriptor_str: str, fail_count: Any, test_results: A
             artifact_copy_result=artifact_copy_result,
             spark_error_copy_result=spark_error_copy_result,
             skipped=csi_result == 'skipped',
-            failed_in_earlier_task_attempt=failed_in_earlier_task_attempt))
+            failed_in_earlier_task_attempt=failed_in_earlier_task_attempt,
+            worker_host=socket.gethostname(),
+            start_time_sec=start_time_sec,
+            worker_uptime_sec=worker_uptime_sec,
+            setup_times=setup_times))
         return None
     finally:
         delete_if_exists_log_errors(test_tmp_dir)
@@ -1056,17 +1073,35 @@ def get_bash_shebang() -> str:
     return '/usr/bin/env bash'
 
 
-# This is executed on a Spark executor as part of running a task.
+# How long this host has been up, or None if that cannot be read.
+def read_uptime_sec() -> Optional[float]:
+    try:
+        if is_macos():
+            # "{ sec = 1796160000, usec = 123456 } Tue Dec  1 12:00:00 2026"
+            boot_time = subprocess.check_output(
+                ['sysctl', '-n', 'kern.boottime'], text=True, timeout=10)
+            boot_time_sec = re.search(r'\bsec = (\d+)', boot_time)
+            if boot_time_sec is None:
+                return None
+            return time.time() - int(boot_time_sec.group(1))
+        with open('/proc/uptime') as uptime_file:
+            return float(uptime_file.read().split()[0])
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+
+
+# This is executed on a Spark executor as part of running a task. Returns what it spent time on.
 def initialize_remote_task(conf: yb_dist_tests.TestConfig,
-                           env_vars: Dict[str, str]) -> None:
+                           env_vars: Dict[str, str]) -> yb_dist_tests.WorkerSetupTimes:
     configure_logging()
+    setup_times = yb_dist_tests.WorkerSetupTimes()
 
     # Re-applied on every task, not once per process: Spark reuses python workers
     # (spark.python.worker.reuse), so this process may have just run a task of the other job and
     # still carry its conf and env. Setting both here is what makes that reuse safe.
     conf.set_env_on_spark_worker(env_vars)
     if not conf.archive_for_workers:
-        return
+        return setup_times
 
     from pyspark import SparkFiles  # type: ignore
     archive_name = os.path.basename(SparkFiles.get(conf.archive_for_workers))
@@ -1085,14 +1120,14 @@ def initialize_remote_task(conf: yb_dist_tests.TestConfig,
     remote_yb_src_root = conf.yb_src_root
     remote_yb_src_job_dir = os.path.dirname(remote_yb_src_root)
 
+    untar_script_path = os.path.join(
+            worker_tmp_dir, 'untar_archive_once_%d.sh' % random.randint(0, 2**64))
     try:
         subprocess.check_call([
             'mkdir',
             '-p',
             remote_yb_src_job_dir])
 
-        untar_script_path = os.path.join(
-                worker_tmp_dir, 'untar_archive_once_%d.sh' % random.randint(0, 2**64))
         # We also copy the temporary script here for later reference.
         untar_script_path_for_reference = os.path.join(
                 worker_tmp_dir, 'untar_archive_once.sh')
@@ -1106,6 +1141,8 @@ def initialize_remote_task(conf: yb_dist_tests.TestConfig,
                 archive_sha_file_name=ARCHIVE_SHA_FILE_NAME,
                 bash_shebang=bash_shebang,
                 expected_archive_sha256sum=expected_archive_sha256sum,
+                extracted_suffix=UNTAR_SCRIPT_EXTRACTED_SUFFIX,
+                lock_held_suffix=UNTAR_SCRIPT_LOCK_HELD_SUFFIX,
                 lock_path=lock_path,
                 remote_yb_src_job_dir=remote_yb_src_job_dir,
                 remote_yb_src_root=remote_yb_src_root,
@@ -1119,11 +1156,26 @@ def initialize_remote_task(conf: yb_dist_tests.TestConfig,
             # script: released in between, another task could replace the tree after it was found
             # in place (the script would then look for an archive that was never downloaded), or
             # start a second download of an archive that is about to be extracted.
+            lock_wait_start_sec = time.time()
             with hold_archive_lock(lock_path) as lock_fd:
-                fetch_archive_from_storage_if_needed(conf, archive_path)
+                download_start_sec = time.time()
+                setup_times.lock_wait_sec = download_start_sec - lock_wait_start_sec
+                setup_times.downloaded = fetch_archive_from_storage_if_needed(conf, archive_path)
+                extract_start_sec = time.time()
+                setup_times.download_sec = extract_start_sec - download_start_sec
                 subprocess.check_call(untar_script_path, pass_fds=(lock_fd,))
+                setup_times.extract_sec = time.time() - extract_start_sec
         else:
+            # The script waits for the lock itself, behind another task's extraction if one is
+            # running, and says when it got it.
+            script_start_sec = time.time()
             subprocess.check_call(untar_script_path)
+            script_end_sec = time.time()
+            lock_held_sec = min(script_end_sec, max(script_start_sec, os.path.getmtime(
+                untar_script_path + UNTAR_SCRIPT_LOCK_HELD_SUFFIX)))
+            setup_times.lock_wait_sec = lock_held_sec - script_start_sec
+            setup_times.extract_sec = script_end_sec - lock_held_sec
+        setup_times.extracted = os.path.exists(untar_script_path + UNTAR_SCRIPT_EXTRACTED_SUFFIX)
 
     except subprocess.CalledProcessError as e:
         logging.exception(f"Error initializing the remote task:\n"
@@ -1132,8 +1184,12 @@ def initialize_remote_task(conf: yb_dist_tests.TestConfig,
         raise e
 
     finally:
-        if os.path.exists(untar_script_path):
-            os.remove(untar_script_path)
+        for left_over_path in (untar_script_path,
+                               untar_script_path + UNTAR_SCRIPT_LOCK_HELD_SUFFIX,
+                               untar_script_path + UNTAR_SCRIPT_EXTRACTED_SUFFIX):
+            if os.path.exists(left_over_path):
+                os.remove(left_over_path)
+    return setup_times
 
 
 def list_test_descriptors(conf: yb_dist_tests.TestConfig,
@@ -1284,6 +1340,78 @@ def save_json_to_paths(
                 output_file_gzip.write(json_data_str)
 
 
+def covered_sec(intervals: List[Tuple[float, float]]) -> float:
+    """The length of time the (start, end) intervals cover, an overlap counted once."""
+    total_sec = 0.0
+    covered_until_sec = float('-inf')
+    for start_sec, end_sec in sorted(intervals):
+        if end_sec > covered_until_sec:
+            total_sec += end_sec - max(start_sec, covered_until_sec)
+            covered_until_sec = end_sec
+    return total_sec
+
+
+def summarize_worker_time(results: List[yb_dist_tests.TestResult]) -> Dict[str, Any]:
+    """
+    What a job's workers spent their time on, from the results of its tests. Leaves out results
+    that carry no worker (a result not built by a task).
+
+    - workers, tests: how many workers ran the tests, and how many tests.
+    - setups: how many times a task downloaded or extracted the archive.
+    - lock_wait_sec, download_sec, extract_sec, test_sec: each phase summed over the tests. Tasks
+      that run at the same time on one worker each add their own, so a sum can exceed the span.
+    - worker_span_sec: each worker's time from the start of its first setup to the end of its last
+      test, summed.
+    - worker_busy_sec: the part of that in which a setup or a test of the job was running on the
+      worker, counted once where several ran at the same time. The rest of the span is what the
+      tasks did after their tests (copying logs and artifacts, closing the test in CSI), the
+      worker's waits for its next task, and other jobs' tasks.
+    - median_worker_uptime_at_first_task_sec: how long the workers had been up when the job's
+      first task reached them.
+    """
+    by_host: Dict[str, List[yb_dist_tests.TestResult]] = defaultdict(list)
+    for result in results:
+        if result.worker_host is not None and result.start_time_sec is not None:
+            by_host[result.worker_host].append(result)
+    timed = [result for host_results in by_host.values() for result in host_results]
+
+    def setup_of(result: yb_dist_tests.TestResult) -> yb_dist_tests.WorkerSetupTimes:
+        return result.setup_times or yb_dist_tests.WorkerSetupTimes()
+
+    def setup_and_test(result: yb_dist_tests.TestResult) -> Tuple[float, float]:
+        times = setup_of(result)
+        start_sec = cast(float, result.start_time_sec)
+        return (start_sec - times.lock_wait_sec - times.download_sec - times.extract_sec,
+                start_sec + result.elapsed_time_sec)
+
+    span_sec = 0.0
+    busy_sec = 0.0
+    first_task_uptimes_sec = []
+    for host_results in by_host.values():
+        intervals = [setup_and_test(result) for result in host_results]
+        span_sec += max(end_sec for _, end_sec in intervals) - min(
+            start_sec for start_sec, _ in intervals)
+        busy_sec += covered_sec(intervals)
+        first = min(host_results, key=lambda result: cast(float, result.start_time_sec))
+        if first.worker_uptime_sec is not None:
+            first_task_uptimes_sec.append(first.worker_uptime_sec)
+    first_task_uptimes_sec.sort()
+    return dict(
+        workers=len(by_host),
+        tests=len(timed),
+        setups=sum(1 for result in timed
+                   if setup_of(result).downloaded or setup_of(result).extracted),
+        lock_wait_sec=round(sum(setup_of(result).lock_wait_sec for result in timed), 1),
+        download_sec=round(sum(setup_of(result).download_sec for result in timed), 1),
+        extract_sec=round(sum(setup_of(result).extract_sec for result in timed), 1),
+        test_sec=round(sum(result.elapsed_time_sec for result in timed), 1),
+        worker_span_sec=round(span_sec, 1),
+        worker_busy_sec=round(busy_sec, 1),
+        median_worker_uptime_at_first_task_sec=(
+            round(first_task_uptimes_sec[len(first_task_uptimes_sec) // 2], 1)
+            if first_task_uptimes_sec else None))
+
+
 def save_report(
         conf: yb_dist_tests.TestConfig,
         report_base_dir: str,
@@ -1327,7 +1455,12 @@ def save_report(
             elapsed_time_sec=result.elapsed_time_sec,
             exit_code=result.exit_code,
             language=test_descriptor.language,
-            artifact_paths=result.artifact_paths
+            artifact_paths=result.artifact_paths,
+            worker_host=result.worker_host,
+            start_time_sec=result.start_time_sec,
+            worker_uptime_sec=result.worker_uptime_sec,
+            setup_times=(dataclasses_asdict(result.setup_times)
+                         if result.setup_times is not None else None)
         )
         test_reports_by_descriptor[test_descriptor.descriptor_str] = test_report_dict
         error_output_path = test_descriptor.rel_error_output_path
@@ -1347,6 +1480,7 @@ def save_report(
         conf=vars(conf),
         total_elapsed_time_sec=total_elapsed_time_sec,
         jenkins_env_vars=jenkins_env_var_values,
+        worker_time=summarize_worker_time(results),
         tests=test_reports_by_descriptor)
 
     full_report_paths = []
@@ -1979,6 +2113,8 @@ def run_tests_job(test_descriptors: List[yb_dist_tests.TestDescriptor], rerun: b
     results = []
     for rlist in test_results.value:
         results.extend(rlist)
+    logging.info("Job %s: worker time %s", job_group,
+                 json.dumps(summarize_worker_time(results), sort_keys=True))
     return results
 
 

@@ -281,6 +281,7 @@ evalExpr(YbgExprContext ctx, Expr *expr, bool *is_null)
 								  &elems, &nulls, &array_len);
 				if (array_len == 0)
 				{
+					*is_null = false;
 					return (Datum) !saop_expr->useOr;
 				}
 				/* Now get the operation function */

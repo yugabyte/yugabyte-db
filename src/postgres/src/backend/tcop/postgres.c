@@ -4797,6 +4797,16 @@ process_postgres_switches(int argc, char *argv[], GucContext ctx,
 		if (errs)
 			optctx.optind--;	/* complain about the previous argument */
 
+		/*
+		 * YB: In auth passthrough, raise an ERROR so that only the logical
+		 * connection fails, see YbAuthPassthroughSetupLogicalClient().
+		 */
+		if (YbIsAuthPassthroughInProgress(MyProcPort))
+			ereport(ERROR,
+					errcode(ERRCODE_SYNTAX_ERROR),
+					errmsg("invalid command-line argument for server process: %s", argv[optctx.optind]),
+					errhint("Try \"%s --help\" for more information.", progname));
+
 		/* spell the error message a bit differently depending on context */
 		if (IsUnderPostmaster)
 			ereport(FATAL,
@@ -8485,12 +8495,8 @@ PostgresMain(const char *dbname, const char *username)
 						 */
 						if (!MyProcPort->yb_has_auth_passthrough_finished)
 						{
-							Oid			database_oid;
-
 							YbLogAuthPassthroughConnAuthenticated(MyProcPort);
-
-							if (YbCreateClientId(&database_oid) == 0)
-								YbAuthPassthroughSetupGUCAndReport(database_oid);
+							YbAuthPassthroughSetupLogicalClient();
 						}
 
 						MyProcPort->yb_has_auth_passthrough_finished = true;

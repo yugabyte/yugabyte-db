@@ -62,18 +62,52 @@ Provides a list of all replication slots that currently exist on the database cl
 | datoid | oid | The OID of the database this slot is associated with. |
 | database | text | The name of the database this slot is associated with. |
 | temporary | boolean | True if this is a temporary replication slot. Temporary slots are automatically dropped on error or when the session has finished. |
-| active | boolean | True if this slot is currently actively being used. In YSQL, an "active" replication slot means a slot which has been consumed at least once in a certain time frame. The time is defined using the `ysql_cdc_active_replication_slot_window_ms` flag, which has a default of 5 minutes. |
-| active_pid | integer | The process ID of the session using this slot if the slot is currently actively being used. `NULL` if no replication process is ongoing. |
+| active | boolean | True if this slot is currently actively being used. In YSQL, an "active" replication slot means a slot which has been consumed at least once in a certain time frame. The time is defined using the [ysql_cdc_active_replication_slot_window_ms](../../../../reference/configuration/yb-tserver/#ysql-cdc-active-replication-slot-window-ms) flag, which has a default of 60000 ms (1 minute). |
+| active_pid | integer | The process ID of the session using this slot if the slot is currently actively being used. `NULL` if no replication process is ongoing. The PID doesn't identify the node; match it to `pid` in [pg_stat_replication](#pg-stat-replication). |
 | xmin | xid | The oldest transaction that this slot needs the database to retain. |
 | catalog_xmin | xid | Not applicable for YSQL. Always set to xmin. |
 | restart_lsn | pg_lsn | The Log Sequence Number ([LSN](../key-concepts/#lsn-type)) of the oldest change record which still might be required by the consumer of this slot and thus won't be automatically removed during checkpoints. |
 | confirmed_flush_lsn | pg_lsn | The LSN up to which the logical slot's consumer has confirmed receiving data. Data older than this is not available anymore. Transactions with commit LSN lower than the `confirmed_flush_lsn` are not available anymore. |
 | yb_stream_id | text | UUID of the CDC stream |
 | yb_restart_commit_ht | int8 | A uint64 representation of the commit Hybrid Time corresponding to the `restart_lsn`. This can be used by the client (like YugabyteDB connector) to perform a consistent snapshot (as of the `consistent_point`) in the case when a replication slot already exists. |
+| yb_lsn_type | text | The [LSN type](../key-concepts/#lsn-type) the slot was created with, `SEQUENCE` or `HYBRID_TIME`. |
+| yb_restart_time | timestamp with time zone | The commit time corresponding to `restart_lsn`: the physical time component of `yb_restart_commit_ht`, as a timestamp. See [Restart time](../key-concepts/#restart-time). Available in v2025.1.1.1 and later. |
+
+#### Slot lag
+
+To measure how far behind a slot is, query `yb_restart_time` (v2025.1.1.1 and later):
+
+```plpgsql
+SELECT slot_name, now() - yb_restart_time AS restart_lag
+FROM pg_replication_slots;
+```
+
+`restart_lag` is the age of the oldest change the slot may still need. YugabyteDB LSNs are not byte offsets, so `pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)` does not measure lag. [`pg_current_wal_lsn`](../#limitations) and [`pg_wal_lsn_diff`](../#limitations) are unsupported.
+
+While a caught-up client stays connected, the [restart time](../key-concepts/#restart-time) of an idle slot advances about every 60 seconds (`cdcsdk_update_restart_time_interval_secs`), so `restart_lag` stays near that interval. `restart_lag` grows steadily while the client is disconnected or is not acknowledging. [`cdcsdk_flush_lag`](#cdc-service-metrics) is the gap between the newest committed WAL record on a tablet and the restart time. While the client keeps up, it stays small, and it drops to zero on an idle tablet. While the client is disconnected or is not acknowledging, the restart time stops advancing, so `cdcsdk_flush_lag` grows with each new write and stays flat only if no new writes arrive.
 
 ### pg_stat_replication
 
-Displays information about active WAL senders, providing insights into the state of replication for each connected standby or logical replication client.
+Lists WAL senders on the node you are connected to: their state, acknowledged LSN, and lag. On a multi-node universe, an empty result means no consumer is attached to that node. Connect to every node before you conclude that nothing is consuming.
+
+[pg_replication_slots](#pg-replication-slots) lists every slot in the cluster, but `active_pid` doesn't say which node the process is on. Match it to `pid` in this view on the node where the sender is running. Nothing locks a slot to a single consumer (issue {{<issue 20755>}}), so this per-node check is how you see what is attached.
+
+To check every node at once (v2026.1.2 and later), query [gv$pg_stat_replication](../../../../launch-and-manage/monitor-and-alert/cluster-wide-db-views/) {{<tags/feature/tp idea="2134">}}. Each row includes a `server_uuid` column that identifies the node. To use it:
+
+- Set [yb_enable_global_views](../../../../launch-and-manage/monitor-and-alert/cluster-wide-db-views/#enable-cluster-wide-database-views) to `true` (the default is `false`).
+- Make sure your role is a member of [pg_read_all_stats](../../../../launch-and-manage/monitor-and-alert/cluster-wide-db-views/#required-privileges).
+
+Check the query's warnings. A node that doesn't respond is skipped with a WARNING and returns no rows, which looks the same as a node with no WAL sender. See [Limitations](../../../../launch-and-manage/monitor-and-alert/cluster-wide-db-views/#limitations).
+
+If you're on an earlier version, or cluster-wide views aren't enabled, list the nodes using [yb_servers()](../../../../api/ysql/exprs/func_yb_servers/), connect to each `host` and `port`, and run:
+
+```plpgsql
+SELECT pid, application_name, client_addr
+FROM pg_stat_activity
+WHERE backend_type = 'walsender';
+```
+
+Query `pg_stat_replication` on that same connection for lag.
 
 | Column name | Data type | Description |
 | :----- | :----- | :----- |
