@@ -17,6 +17,7 @@
 
 #include <gmock/gmock.h>
 
+#include "yb/cdc/cdc_service_context.h"
 #include "yb/cdc/cdc_state_table.h"
 #include "yb/client/table.h"
 #include "yb/client/xcluster_client.h"
@@ -58,6 +59,7 @@ DECLARE_string(certs_dir);
 DECLARE_string(certs_for_cdc_dir);
 DECLARE_bool(use_client_to_server_encryption);
 DECLARE_bool(use_node_to_node_encryption);
+DECLARE_bool(TEST_cdc_inject_replication_index_update_failure);
 DECLARE_bool(TEST_force_automatic_ddl_replication_mode);
 DECLARE_bool(TEST_return_legacy_universe_replication_info);
 DECLARE_bool(TEST_vector_index_exact);
@@ -65,6 +67,7 @@ DECLARE_bool(vector_index_store_payload);
 DECLARE_bool(TEST_xcluster_ddl_queue_handler_fail_at_start);
 DECLARE_bool(TEST_xcluster_drop_bootstrap_producer_response);
 DECLARE_bool(TEST_xcluster_fail_record_stream_bootstrap_info);
+DECLARE_bool(TEST_enable_remote_bootstrap);
 DECLARE_bool(TEST_enable_sync_points);
 DECLARE_int32(TEST_xcluster_simulated_lag_ms);
 DECLARE_bool(disable_xcluster_db_scoped_new_table_processing);
@@ -628,6 +631,33 @@ TEST_F(XClusterDBScopedAutomaticModeTest, OldLeaderCheckpointReadsOpIdsAfterSpli
 TEST_F(XClusterDBScopedAutomaticModeTest, OldLeaderCheckpointResolvesTabletsAfterSplit) {
   TestOldLeaderCheckpointFinishesAfterSplit(
       "XClusterProducerBootstrap::RunBootstrapProducer::BeforeResolvingTablets");
+}
+
+// Tests that a checkpoint succeeds when a local peer is tombstoned during BootstrapProducer.
+TEST_F(XClusterDBScopedAutomaticModeTest, CheckpointWithTombstonedLocalPeer) {
+  ASSERT_OK(SetUpClusters());
+  // Stop the leader from remote bootstrapping the tombstoned peer back before the run reads it.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_remote_bootstrap) = false;
+
+  // After the run reads the tablet locations, tombstone a follower peer on its tserver, as the
+  // load balancer would.
+  SyncPointScope sync_point;
+  sync_point->SetCallBack(
+      "XClusterProducerBootstrap::RunBootstrapProducer::BeforeReadingOpIds", [this](void* arg) {
+        const auto ts_uuid = static_cast<cdc::CDCServiceContext*>(arg)->permanent_uuid();
+        const auto followers = ListTableTabletPeers(
+            producer_cluster(), producer_table_->id(), ListPeersFilter::kNonLeaders);
+        const auto follower = std::ranges::find_if(
+            followers, [&](const auto& peer) { return peer->permanent_uuid() == ts_uuid; });
+        ASSERT_NE(follower, followers.end());
+        auto* ts = ASSERT_NOTNULL(producer_cluster()->find_tablet_server(ts_uuid));
+        ASSERT_OK(ts->DeleteTablet((*follower)->tablet_id(), tablet::TABLET_DATA_TOMBSTONED));
+      });
+  sync_point->EnableProcessing();
+
+  StringWaiterLogSink fallback_sink("from its leader, since the local peer cannot serve");
+  ASSERT_OK(CheckpointReplicationGroup(kReplicationGroupId, /*require_no_bootstrap_needed=*/false));
+  ASSERT_TRUE(fallback_sink.IsEventOccurred());
 }
 
 // The only place kDiverged is reached against two real universes; every other verify test runs on
@@ -1256,9 +1286,9 @@ TEST_F_EX(XClusterDBScopedTest, VectorIndexUpdatesWithDifferentTabletLayouts,
   TestVectorIndexUpdatesWithDifferentTabletLayouts();
 }
 
-// A table which writes no reverse mapping sends empty delete_vector_ids, which only mark the
-// vector deletion. Every target tablet holding rows of the batch has to mark it too, or its
-// searches skip the row check and return rows at the vectors left in the index.
+// A table which writes no reverse mapping sends the replaced vector ids in delete_vector_ids too.
+// Every target tablet holding rows of the batch has to mark the vector deletion, or its searches
+// skip the row check and return rows at the vectors left in the index.
 TEST_F_EX(XClusterDBScopedTest, VectorIndexStoredPayloadUpdatesWithDifferentTabletLayouts,
           XClusterDBScopedAutomaticModeTest) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
@@ -1697,6 +1727,19 @@ TEST_F(XClusterDBScopedTest, CreateTable) {
 
   // Make sure the other table remains unchanged.
   ASSERT_OK(VerifyWrittenRecords(new_producer_table, new_consumer_table));
+}
+
+// Tests that a table can still be created in a database whose checkpoint failed.
+TEST_F(XClusterDBScopedTest, CreateTableAfterFailedCheckpoint) {
+  MiniClusterOptions opts;
+  opts.num_tablet_servers = 1;
+  ASSERT_OK(InitProducerClusterOnly(opts));
+  ASSERT_OK(CreateYsqlTable(/*idx=*/0, /*num_tablets=*/3, &producer_cluster_));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdc_inject_replication_index_update_failure) = true;
+  ASSERT_NOK_STR_CONTAINS(
+      CheckpointReplicationGroup(), "Simulated error when setting the replication index");
+
+  ASSERT_OK(CreateYsqlTable(/*idx=*/1, /*num_tablets=*/3, &producer_cluster_));
 }
 
 TEST_F(XClusterDBScopedTest, DropTableOnProducerThenConsumer) {

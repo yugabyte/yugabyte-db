@@ -44,6 +44,8 @@
 #include "yb/master/xcluster/xcluster_source_manager.h"
 #include "yb/master/xcluster/xcluster_status.h"
 
+#include "yb/rocksdb/db.h"
+
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_bootstrap_if.h"
 #include "yb/tablet/tablet_metadata.h"
@@ -114,6 +116,7 @@ DECLARE_uint32(ysql_oid_cache_prefetch_size);
 DECLARE_string(ysql_pg_conf_csv);
 DECLARE_string(ysql_sequence_cache_method);
 DECLARE_int32(ysql_sequence_cache_minval);
+DECLARE_bool(ysql_yb_enable_pg_duckdb);
 DECLARE_bool(ysql_yb_enable_update_reltuples_after_create_index);
 DECLARE_int32(ysql_yb_major_version_upgrade_compatibility);
 DECLARE_string(ysql_yb_test_block_index_phase);
@@ -148,6 +151,7 @@ DECLARE_int32(TEST_xcluster_producer_modify_sent_apply_safe_time_ms);
 DECLARE_int32(TEST_xcluster_simulated_lag_ms);
 DECLARE_string(TEST_xcluster_simulated_lag_tablet_filter);
 DECLARE_bool(TEST_xcluster_wal_anchor_deletion_skip_marker_clear);
+DECLARE_uint64(initial_seqno);
 
 using namespace std::chrono_literals;
 
@@ -306,8 +310,8 @@ TEST_F(XClusterDDLReplicationTest, CheckSequenceDataTable) {
   }));
 }
 
-// Object locking, concurrent DDL and transactional DDL are enabled/ disabled together, per the
-// cross-flag validators in common_flags.cc, so a single parameter drives all three.
+// Object locking and transactional DDL are validated against each other in common_flags.cc,
+// so a single parameter drives both. Concurrent DDL moves with them.
 class XClusterDDLReplicationConcurrentDDLTest : public XClusterDDLReplicationTest,
                                                 public ::testing::WithParamInterface<bool> {
  public:
@@ -2914,8 +2918,9 @@ TEST_F(XClusterDDLReplicationSwitchoverTest, SwitchoverWithWorkload) {
 
   LOG(INFO) << "===== Finishing switchover: wait for B to no longer be in readonly mode";
   SetReplicationDirection(ReplicationDirection::BToA);
-  ASSERT_OK(WaitForReadOnlyModeOnAllTServers(
-      ASSERT_RESULT(GetNamespaceId(producer_client())), /*is_read_only=*/false, cluster_B_));
+  const auto namespace_id = ASSERT_RESULT(GetNamespaceId(producer_client()));
+  ASSERT_OK(WaitForReadOnlyModeOnAllTServers(namespace_id, /*is_read_only=*/false, cluster_B_));
+  ASSERT_OK(WaitForNotAutomaticTargetOnAllTServers(namespace_id, cluster_B_));
 
   LOG(INFO) << "===== Switchover done";
   // Roles should match the new switchover state.
@@ -2996,8 +3001,9 @@ TEST_F(XClusterDDLReplicationSwitchoverTest, SwitchoverWithPendingDDL) {
 
     LOG(INFO) << "===== Finishing switchover: wait for B to no longer be in readonly mode";
     SetReplicationDirection(ReplicationDirection::BToA);
-    ASSERT_OK(WaitForReadOnlyModeOnAllTServers(
-        ASSERT_RESULT(GetNamespaceId(producer_client())), /*is_read_only=*/false, cluster_B_));
+    const auto namespace_id = ASSERT_RESULT(GetNamespaceId(producer_client()));
+    ASSERT_OK(WaitForReadOnlyModeOnAllTServers(namespace_id, /*is_read_only=*/false, cluster_B_));
+    ASSERT_OK(WaitForNotAutomaticTargetOnAllTServers(namespace_id, cluster_B_));
 
     LOG(INFO) << "===== Switchover done";
     // Roles should match the new switchover state.
@@ -3081,8 +3087,9 @@ TEST_F(XClusterDDLReplicationSwitchoverTest, SwitchoverWithPendingSequenceBump) 
 
     LOG(INFO) << "===== Finishing switchover: wait for B to no longer be in readonly mode";
     SetReplicationDirection(ReplicationDirection::BToA);
-    ASSERT_OK(WaitForReadOnlyModeOnAllTServers(
-        ASSERT_RESULT(GetNamespaceId(producer_client())), /*is_read_only=*/false, cluster_B_));
+    const auto namespace_id = ASSERT_RESULT(GetNamespaceId(producer_client()));
+    ASSERT_OK(WaitForReadOnlyModeOnAllTServers(namespace_id, /*is_read_only=*/false, cluster_B_));
+    ASSERT_OK(WaitForNotAutomaticTargetOnAllTServers(namespace_id, cluster_B_));
 
     LOG(INFO) << "===== Switchover done";
   }
@@ -5816,6 +5823,52 @@ TEST_F(XClusterDDLReplicationTest, CreateTableAs) {
   InsertAndVerify(kIntoTableCase3, /*initial_row_count=*/10);
 }
 
+// pg_duckdb gets the columns of CREATE TABLE AS ... read_parquet() by planning the query through
+// DuckDB. The target replays the DDL without running the query, so pg_duckdb must still plan it
+// there; otherwise the target table gets placeholder columns such as duckdb.row.
+TEST_F(XClusterDDLReplicationTest, YB_DISABLE_TEST_IN_SANITIZERS(PgDuckdbCreateTableAs)) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_pg_duckdb) = true;
+  ASSERT_OK(SetUpClusters());
+  ASSERT_OK(RunOnBothClusters([this](Cluster* cluster) -> Status {
+    auto conn = VERIFY_RESULT(cluster->ConnectToDB(namespace_name));
+    return conn.Execute("CREATE EXTENSION pg_duckdb");
+  }));
+  ASSERT_OK(
+      CheckpointReplicationGroup(kReplicationGroupId, /*require_no_bootstrap_needed=*/false));
+  ASSERT_OK(CreateReplicationFromCheckpoint());
+
+  // Both universes run on this host, so the target can read the file the source wrote.
+  const auto parquet_path = JoinPathSegments(GetTestDataDirectory(), "ctas.parquet");
+  ASSERT_OK(producer_conn_->ExecuteFormat(
+      "COPY (SELECT i AS id, 'name_' || i AS name FROM generate_series(1, 10) i) TO '$0'",
+      parquet_path));
+
+  const std::vector<std::pair<std::string, std::string>> kCases = {
+      {"ctas_star", "SELECT * FROM read_parquet('$0')"},
+      {"ctas_uncast", "SELECT r['name'] AS name FROM read_parquet('$0') r"},
+  };
+  for (const auto& [table, query] : kCases) {
+    ASSERT_OK(producer_conn_->ExecuteFormat(
+        "CREATE TABLE $0 AS $1", table, Format(query, parquet_path)));
+  }
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+
+  for (const auto& [table, _] : kCases) {
+    const auto columns_query = Format(
+        "SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute "
+        "WHERE attrelid = '$0'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum",
+        table);
+    auto producer_columns = ASSERT_RESULT(producer_conn_->FetchAllAsString(columns_query));
+    auto consumer_columns = ASSERT_RESULT(consumer_conn_->FetchAllAsString(columns_query));
+    ASSERT_STR_NOT_CONTAINS(producer_columns, "duckdb.");
+    ASSERT_EQ(producer_columns, consumer_columns) << table;
+
+    const auto rows_query = Format("SELECT * FROM $0 ORDER BY 1", table);
+    auto producer_rows = ASSERT_RESULT(producer_conn_->FetchAllAsString(rows_query));
+    ASSERT_EQ(producer_rows, ASSERT_RESULT(consumer_conn_->FetchAllAsString(rows_query))) << table;
+  }
+}
+
 // Verify pg_partman + pg_cron + Switchover works.
 TEST_F(XClusterDDLReplicationSwitchoverTest, PartmanExtension) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_pg_cron) = true;
@@ -6926,7 +6979,10 @@ TEST_F(XClusterDDLReplicationTest, VectorIndexFlushDuringUnpublishedApply) {
       [&index] { return !index->TEST_HasBackgroundInserts(); }, kTimeout,
       "Wait for vector inserts"));
   ASSERT_NOK(WaitFor(
-      [&index] { return index->GetFlushAbility() == storage::FlushAbility::kNoNewData; },
+      [&index] {
+        return index->GetFlushAbility(storage::IncludeMemTableWithoutEntries::kTrue) ==
+               storage::FlushAbility::kNoNewData;
+      },
       3s * kTimeMultiplier, "Wait for the chunk of the parked apply to be saved"))
       << "The chunk of an unpublished apply was saved";
 
@@ -7100,9 +7156,10 @@ TEST_F(XClusterDDLReplicationTest, VectorIndexFlushBeforeIntentsWrite) {
 TEST_F(XClusterDDLReplicationTest, VectorIndexBootstrapAfterRegularFlush) {
   const auto producer_tablet_id = ASSERT_RESULT(SetUpSingleTabletVectorIndexTable());
 
-  // Commit while replication is paused, so the consumer gets the intents of the transaction
-  // together with its apply and never writes them to the intents DB. An intents DB write would
-  // disable advancing the intents DB flushed OpId for the tablet.
+  // Commit and wait for the producer to apply the transaction while replication is paused, so the
+  // consumer gets the intents of the transaction together with its apply and never writes them to
+  // the intents DB. CommitTransaction returns before the producer writes the APPLY op. An intents
+  // DB write would disable advancing the intents DB flushed OpId for the tablet.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_simulated_lag_tablet_filter) = producer_tablet_id;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_simulated_lag_ms) = -1;
   ASSERT_OK(WaitForConsumerPollersToSleep({producer_tablet_id}));
@@ -7116,6 +7173,9 @@ TEST_F(XClusterDDLReplicationTest, VectorIndexBootstrapAfterRegularFlush) {
         "INSERT INTO vec_test VALUES ($0, '[$0, $0, $0]')", id));
   }
   ASSERT_OK(producer_conn_->CommitTransaction());
+  const auto producer_table = ASSERT_RESULT(
+      GetYsqlTable(&producer_cluster_, namespace_name, /*schema_name=*/"", "vec_test"));
+  ASSERT_OK(WaitForTableIntentsApplied(producer_cluster(), producer_table.table_id(), kTimeout));
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_simulated_lag_ms) = 0;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_simulated_lag_tablet_filter) = "";
@@ -7124,17 +7184,21 @@ TEST_F(XClusterDDLReplicationTest, VectorIndexBootstrapAfterRegularFlush) {
       ASSERT_RESULT(consumer_conn_->FetchRow<int64_t>("SELECT count(*) FROM vec_test")), kNumRows);
 
   {
-    // TotalEntries waits for the running vector inserts, and the count is the baseline for the
-    // check after the restart.
-    auto indexes = ListVectorIndexes(consumer_cluster());
-    ASSERT_EQ(indexes.size(), 1);
-    ASSERT_EQ(ASSERT_RESULT(indexes.front()->TotalEntries()), static_cast<size_t>(kNumRows));
-
     const auto consumer_table = ASSERT_RESULT(
         GetYsqlTable(&consumer_cluster_, namespace_name, /*schema_name=*/"", "vec_test"));
     auto peers = ListTableActiveTabletPeers(consumer_cluster(), consumer_table.table_id());
     ASSERT_EQ(peers.size(), 1);
     auto consumer_tablet = ASSERT_RESULT(peers.front()->shared_tablet());
+    // Fails if the consumer polled the intents without their apply, e.g. split across batches.
+    // An intents DB that was never written stays at the initial sequence number.
+    ASSERT_EQ(consumer_tablet->intents_db()->GetLatestSequenceNumber(), FLAGS_initial_seqno)
+        << "Consumer wrote external intents to its intents DB";
+
+    // TotalEntries waits for the running vector inserts, and the count is the baseline for the
+    // check after the restart.
+    auto indexes = ListVectorIndexes(consumer_cluster());
+    ASSERT_EQ(indexes.size(), 1);
+    ASSERT_EQ(ASSERT_RESULT(indexes.front()->TotalEntries()), static_cast<size_t>(kNumRows));
 
     // The intents DB flushed OpId starts below the vector index one, so the wait below only
     // succeeds if the flush advances it.

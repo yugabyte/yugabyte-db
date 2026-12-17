@@ -14,14 +14,18 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <utility>
 
 #include "yb/rocksdb/util/heap.h"
 
+#include "yb/util/atomic.h"
 #include "yb/util/env.h"
 #include "yb/util/flags.h"
+#include "yb/util/mem_tracker.h"
 #include "yb/util/status_format.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/two_group_mutex.h"
@@ -78,6 +82,10 @@ class BlockCacheReservation {
 template<class Impl, IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 class IndexWrapperBase : public VectorIndexIf<Vector, DistanceResult> {
  public:
+  // mem_tracker, when set, tracks the deletions under its "deletions" child.
+  explicit IndexWrapperBase(MemTrackerPtr mem_tracker)
+      : mem_tracker_(std::move(mem_tracker)) {}
+
   Status Insert(VectorId vector_id, const Vector& v, Slice payload) override {
     if (immutable_) {
       return STATUS_FORMAT(IllegalState, "Attempt to insert value to immutable vector");
@@ -95,11 +103,67 @@ class IndexWrapperBase : public VectorIndexIf<Vector, DistanceResult> {
 
   Result<VectorIndexIfPtr<Vector, DistanceResult>> SaveToFile(const std::string& path) override {
     immutable_ = true;
-    if (impl().Size() == 0) {
+    std::span<const VectorLSMDeletion> deletions = sorted_deletions_;
+    VectorLSMDeletionList inserted_deletions;
+    ScopedTrackedConsumption inserted_deletions_consumption;
+    if (auto* map = deletions_.get()) {
+      inserted_deletions = map->SortedList();
+      inserted_deletions_consumption = TrackDeletions(inserted_deletions);
+      deletions = inserted_deletions;
+    }
+    if (impl().Size() == 0 && deletions.empty()) {
       return STATUS_FORMAT(IllegalState, "Attempt to save empty index: $0", path);
     }
     // TODO(vector_index) Reload via memory mapped file
-    return impl().DoSaveToFile(path);
+    return impl().DoSaveToFile(path, deletions);
+  }
+
+  void InsertDeletions(std::span<const VectorLSMDeletion> deletions) override {
+    DCHECK(!immutable());
+    DCHECK(sorted_deletions_.empty());
+    auto* map = deletions_.get();
+    if (!map) {
+      // Created with the first deletion, since most indexes get none.
+      std::lock_guard lock(deletions_mutex_);
+      map = deletions_.get(std::memory_order_relaxed);
+      if (!map) {
+        map = new VectorLSMDeletionMap(DeletionsMemTracker());
+        deletions_.reset(map);
+      }
+    }
+    map->Insert(deletions);
+  }
+
+  Status SetSortedDeletions(VectorLSMDeletionList deletions) override {
+    SCHECK(!immutable(), IllegalState, "Attempt to set deletions of immutable index");
+    SCHECK(!deletions_.get() && sorted_deletions_.empty(), IllegalState,
+           "The index already has deletions");
+    sorted_deletions_ = std::move(deletions);
+    sorted_deletions_consumption_ = TrackDeletions(sorted_deletions_);
+    return Status::OK();
+  }
+
+  size_t NumDeletions() const override {
+    auto* map = deletions_.get();
+    return map ? map->size() : sorted_deletions_.size();
+  }
+
+  VectorDeletionsLookupPtr CreateDeletionsLookup() const override {
+    if (auto* map = deletions_.get()) {
+      return map->CreateLookup();
+    }
+    if (sorted_deletions_.empty()) {
+      return nullptr;
+    }
+    return std::make_unique<VectorLSMSortedDeletionsLookup>(sorted_deletions_);
+  }
+
+  Status ForEachDeletion(const VectorLSMDeletionCallback& f) const override {
+    SCHECK(!deletions_.get(), NotSupported, "Listing of the inserted deletions");
+    for (const auto& deletion : sorted_deletions_) {
+      RETURN_NOT_OK(f(deletion));
+    }
+    return Status::OK();
   }
 
   Status LoadFromFile(const std::string& path, size_t max_concurrent_reads) override {
@@ -182,8 +246,30 @@ class IndexWrapperBase : public VectorIndexIf<Vector, DistanceResult> {
   }
 
  private:
+  MemTrackerPtr DeletionsMemTracker() const {
+    return mem_tracker_ ? MemTracker::FindOrCreateTracker("deletions", mem_tracker_)
+                        : MemTrackerPtr();
+  }
+
+  ScopedTrackedConsumption TrackDeletions(const VectorLSMDeletionList& deletions) const {
+    auto mem_tracker = DeletionsMemTracker();
+    if (!mem_tracker || deletions.empty()) {
+      return {};
+    }
+    return ScopedTrackedConsumption(
+        std::move(mem_tracker), deletions.capacity() * sizeof(VectorLSMDeletion));
+  }
+
   std::atomic<bool> immutable_{false};
   std::shared_ptr<void> attached_;
+  const MemTrackerPtr mem_tracker_;
+
+  // Serializes the creation of deletions_.
+  std::mutex deletions_mutex_;
+  AtomicUniquePtr<VectorLSMDeletionMap> deletions_;
+  // See SetSortedDeletions. An index has either these or deletions_.
+  VectorLSMDeletionList sorted_deletions_;
+  ScopedTrackedConsumption sorted_deletions_consumption_;
   mutable std::shared_mutex TEST_search_exact_mutex_;
 
   // Block cache space reserved for this index's footprint (#32357). Held for the index's lifetime
@@ -215,7 +301,9 @@ class IndexWrapperBase : public VectorIndexIf<Vector, DistanceResult> {
 template<class Impl, IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 class IndexWrapperWithExternalPayload : public IndexWrapperBase<Impl, Vector, DistanceResult> {
  public:
-  explicit IndexWrapperWithExternalPayload(StoreVectorPayload store_vector_payload) {
+  IndexWrapperWithExternalPayload(
+      StoreVectorPayload store_vector_payload, MemTrackerPtr mem_tracker)
+      : IndexWrapperBase<Impl, Vector, DistanceResult>(std::move(mem_tracker)) {
     if (store_vector_payload) {
       payloads_.emplace();
     }
@@ -255,11 +343,16 @@ class IndexWrapperWithExternalPayload : public IndexWrapperBase<Impl, Vector, Di
     return Status::OK();
   }
 
-  Result<VectorIndexIfPtr<Vector, DistanceResult>> DoSaveToFile(const std::string& path) {
-    auto new_index = VERIFY_RESULT(this->impl().DoSaveIndex(path));
-    // When the index was converted to a different implementation, it also stores the payloads.
-    if (!new_index && payloads_) {
-      RETURN_NOT_OK(payloads_->SaveToFile(path, this->impl().Size()));
+  Result<VectorIndexIfPtr<Vector, DistanceResult>> DoSaveToFile(
+      const std::string& path, std::span<const VectorLSMDeletion> deletions) {
+    auto new_index = VERIFY_RESULT(this->impl().DoSaveIndex(path, deletions));
+    // When the index was converted to a different implementation, it also stores the payloads and
+    // the deletions.
+    if (!new_index) {
+      SCHECK(deletions.empty(), NotSupported, "The index format does not store deletions");
+      if (payloads_) {
+        RETURN_NOT_OK(payloads_->SaveToFile(path, this->impl().Size()));
+      }
     }
     return new_index;
   }

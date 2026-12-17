@@ -106,12 +106,14 @@ DECLARE_bool(TEST_enable_pg_client_mock);
 DECLARE_bool(TEST_fail_batcher_rpc);
 DECLARE_bool(TEST_force_master_leader_resolution);
 DECLARE_bool(TEST_no_schedule_remove_intents);
+DECLARE_bool(TEST_pause_catalog_manager_bg_loop_end);
 DECLARE_bool(TEST_request_unknown_tables_during_perform);
 DECLARE_bool(TEST_skip_process_apply);
 DECLARE_bool(TEST_tablet_pause_apply_write_ops);
 DECLARE_bool(delete_intents_sst_files);
 DECLARE_bool(enable_automatic_tablet_splitting);
 DECLARE_bool(enable_colocated_table_tombstone_cache);
+DECLARE_bool(enable_object_lock_fastpath);
 DECLARE_bool(enable_schema_packing_gc);
 DECLARE_bool(enable_tracing);
 DECLARE_bool(enable_wait_queues);
@@ -123,6 +125,7 @@ DECLARE_bool(ysql_allow_duplicating_repeatable_read_queries);
 DECLARE_bool(ysql_disable_index_backfill);
 DECLARE_bool(ysql_enable_packed_row);
 DECLARE_bool(ysql_yb_enable_ash);
+DECLARE_bool(ysql_yb_enable_listen_notify);
 DECLARE_bool(ysql_yb_enable_replica_identity);
 DECLARE_bool(ysql_enable_auto_analyze);
 DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
@@ -134,12 +137,12 @@ DECLARE_double(auto_compact_percent_obsolete);
 DECLARE_int32(TEST_inject_mvcc_delay_add_leader_pending_ms);
 DECLARE_int32(TEST_txn_participant_inject_latency_on_apply_update_txn_ms);
 DECLARE_int32(auto_compact_check_interval_sec);
-DECLARE_int32(catalog_manager_bg_task_wait_ms);
 DECLARE_int32(gzip_stream_compression_level);
 DECLARE_int32(heartbeat_interval_ms);
 DECLARE_int32(history_cutoff_propagation_interval_ms);
 DECLARE_int32(sampled_trace_1_in_n);
 DECLARE_int32(pg_client_extra_timeout_ms);
+DECLARE_int32(rocksdb_level0_file_num_compaction_trigger);
 DECLARE_int32(stream_compression_algo);
 DECLARE_int32(timestamp_history_retention_interval_sec);
 DECLARE_int32(timestamp_syscatalog_history_retention_interval_sec);
@@ -268,6 +271,8 @@ class PgMiniPgClientServiceCleanupTest : public PgMiniTestSingleNode {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_client_session_expiration_ms) = 5000;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_client_heartbeat_interval_ms) = 2000;
     PgMiniTestBase::SetUp();
+    // VerifyPgClientServiceCleanupQueue asserts absolute session counts.
+    ASSERT_OK(WaitForListenNotifyBootstrap());
   }
 };
 
@@ -777,6 +782,11 @@ TEST_F(PgMiniTest, WriteRetry) {
 
   ASSERT_OK(conn.Execute("CREATE TABLE t (key INT PRIMARY KEY)"));
 
+  // TEST_respond_write_failed_probability is process-wide, so it also fails the master's
+  // sys-catalog writes from the bootstrap DDL. That failure path skips
+  // AdjustYsqlQueryTransactionality and trips the !transactional_table DFATAL.
+  ASSERT_OK(WaitForListenNotifyBootstrap());
+
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_respond_write_failed_probability) = 0.25;
 
   LOG(INFO) << "Insert " << kKeys << " keys";
@@ -1198,7 +1208,7 @@ TEST_F_EX(PgMiniTest, SmallParallelScan, PgMiniTestSingleNode) {
 
   ASSERT_OK(conn.Execute("SET yb_parallel_range_rows to 10"));
   ASSERT_OK(conn.Execute("SET yb_enable_base_scans_cost_model to true"));
-  ASSERT_OK(conn.Execute("SET force_parallel_mode = TRUE"));
+  ASSERT_OK(conn.Execute("SET debug_parallel_query = TRUE"));
 
   LOG(INFO) << "Starting scan";
   auto res = ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT COUNT(*) FROM t"));
@@ -3291,6 +3301,37 @@ void PgMiniTest::VerifyFileSizeAfterCompaction(PGConn* conn, size_t num_tables) 
   ASSERT_OK(conn->ExecuteFormat("ALTER TABLE test$0 DROP COLUMN string;", num_tables - 1));
   ASSERT_OK(conn->ExecuteFormat("ALTER TABLE test$0 DROP COLUMN string;", 0));
 
+  // A replica stamps a dropped column with its clock when it applies the ALTER, and its history
+  // cutoff stays at or below its safe time, so wait until each replica's safe time passes both
+  // stamps.
+  ASSERT_OK(WaitFor([this]() -> Result<bool> {
+    for (const auto& peer : ListTabletPeers(cluster_.get(), ListPeersFilter::kAll)) {
+      auto tablet = peer->shared_tablet_maybe_null();
+      if (!tablet) {
+        continue;
+      }
+      auto tables = tablet->metadata()->GetAllColocatedTableInfos();
+      if (tables.size() <= 1) {
+        continue;
+      }
+      auto safe_time = VERIFY_RESULT(tablet->mvcc_manager()->SafeTimeForFollower(
+          HybridTime::kMin, CoarseTimePoint::max()));
+      size_t num_deleted_cols = 0;
+      for (const auto& table : tables) {
+        for (const auto& deleted_col : table->deleted_cols) {
+          if (deleted_col.ht >= safe_time) {
+            return false;
+          }
+          ++num_deleted_cols;
+        }
+      }
+      if (num_deleted_cols != 2) {
+        return false;
+      }
+    }
+    return true;
+  }, 10s * kTimeMultiplier, "Safe time past dropped columns"));
+
   ASSERT_OK(cluster_->CompactTablets());
 
   uint64_t new_files_size = 0;
@@ -3432,6 +3473,8 @@ class PgSysCatalogFullCompactionTest : public PgMiniTestBase {
     // Disable the background task of the full compaction manager. The test collects the
     // statistics and schedules the compactions itself.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_auto_compact_check_interval_sec) = 0;
+    // A background full compaction triggered by the L0 file count would reset the stats window.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_level0_file_num_compaction_trigger) = -1;
     PgMiniTestBase::SetUp();
   }
 };
@@ -4235,6 +4278,8 @@ class PgRecursiveAbortTest : public PgMiniTestSingleNode,
   void SetUp() override {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_pg_client_mock) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_relcache_init_optimization) = GetParam();
+    // MockAbortFailure hard-codes PG session ids, and the bootstrap's backend takes one.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_listen_notify) = false;
     PgMiniTest::SetUp();
   }
 
@@ -5121,11 +5166,17 @@ TEST_F(PgMiniTest, TabletMetadataStateColumn) {
   ASSERT_EQ(peers.size(), 1);
   auto deleted_tablet_id = peers[0]->tablet_id();
 
-  // CleanUpDeletedTables marks the table DELETED on one cycle and erases it from tablet_map_ on
-  // the next, so DELETED is observable for a single cycle only. Stretch the cycle so that window
-  // outlives DROP, whose PG-side commit work is slow under sanitizers.
-  const auto bg_task_wait_ms = FLAGS_catalog_manager_bg_task_wait_ms;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_bg_task_wait_ms) = 5000 * kTimeMultiplier;
+  // The DeleteTablet callback marks the table DELETED and the next bg task cycle, which DROP
+  // wakes right away, erases it from tablet_map_. Park the bg loop so DELETED stays observable.
+  // TEST_PAUSE_IF_FLAG logs this only once the loop has parked.
+  StringWaiterLogSink bg_loop_parked(
+      "Pausing due to flag TEST_pause_catalog_manager_bg_loop_end");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_catalog_manager_bg_loop_end) = true;
+  // Unpause on any exit, as a paused bg loop would hang master shutdown.
+  auto unpause_bg_loop = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_catalog_manager_bg_loop_end) = false;
+  });
+  ASSERT_OK(bg_loop_parked.WaitFor(10s * kTimeMultiplier));
 
   ASSERT_OK(pg_conn.Execute("DROP TABLE delete_test"));
 
@@ -5138,8 +5189,8 @@ TEST_F(PgMiniTest, TabletMetadataStateColumn) {
       },
       30s * kTimeMultiplier, "Wait for DELETED tablet state after DROP TABLE"));
   LOG(INFO) << "DELETED state verified for tablet " << deleted_tablet_id;
-  // The REPLACED phase below needs the background task back at its normal cadence.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_bg_task_wait_ms) = bg_task_wait_ms;
+  // The REPLACED phase below needs the background task running.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_catalog_manager_bg_loop_end) = false;
 
   // ======== REPLACED via creation timeout ========
   // Set a very low creation timeout, shut down 2 of 3 tservers so new tablets can't
@@ -6223,9 +6274,20 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerFlushSecondaryIndexes) {
   ASSERT_LE(three_idx, 30) << "secondary indexes add writes, not O(rows) flushes";
 }
 
+// Without the lock fast path (off by default on macOS) each trigger firing takes the target's
+// object lock by RPC, which flushes the write buffer.
+class PgMiniTestSingleNodeObjectLockFastpath : public PgMiniTestSingleNode {
+ protected:
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_client_use_shared_memory) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_object_lock_fastpath) = true;
+    PgMiniTestSingleNode::SetUp();
+  }
+};
+
 // With yb_speculatively_execute_pl_statements on, a PL/pgSQL loop of INSERTs batches into one
 // flush, and the trigger must not turn that back into a flush per iteration.
-TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerFlushPlpgsqlLoop) {
+TEST_F(PgMiniTestSingleNodeObjectLockFastpath, OnlineSchemaChangeTriggerFlushPlpgsqlLoop) {
   constexpr int kIters = 50;
   auto conn = ASSERT_RESULT(Connect());
 

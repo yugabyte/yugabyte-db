@@ -25,6 +25,8 @@
 #include <boost/multi_index/ordered_index.hpp>
 #include <boost/multi_index_container.hpp>
 
+#include "yb/ash/wait_state.h"
+
 #include "yb/client/client.h"
 #include "yb/client/transaction_rpc.h"
 
@@ -166,6 +168,7 @@ struct NotifyApplyingData {
   SubtxnSetPB aborted;
   HybridTime commit_time;
   bool sealed;
+  ash::WaitStateInfoPtr wait_state;
   uint32_t xrepl_origin_id = 0;
   // Only for external/xcluster transactions. How long to wait before retrying a failed apply
   // transaction.
@@ -484,6 +487,10 @@ class TransactionState {
     return aborted_subtxn_info_;
   }
 
+  void SetCommitWaitState(ash::WaitStateInfoPtr wait_state) {
+    commit_wait_state_ = std::move(wait_state);
+  }
+
   Result<TransactionStatusResult> GetStatus(
       std::vector<ExpectedTabletBatches>* expected_tablet_batches) const {
     switch (status_) {
@@ -620,6 +627,7 @@ class TransactionState {
                  .aborted = GetAbortedSubtxnInfo()->pb(),
                  .commit_time = commit_time_,
                  .sealed = status_ == TransactionStatus::SEALED,
+                 .wait_state = commit_wait_state_,
                  .xrepl_origin_id = xrepl_origin_id_});
           }
         }
@@ -1075,6 +1083,7 @@ class TransactionState {
             .aborted = GetAbortedSubtxnInfo()->pb(),
             .commit_time = commit_time_,
             .sealed = status_ == TransactionStatus::SEALED,
+            .wait_state = commit_wait_state_,
             .xrepl_origin_id = xrepl_origin_id_,
         });
       }
@@ -1142,6 +1151,8 @@ class TransactionState {
   size_t tablets_with_not_applied_intents_ = 0;
   // Don't resend applying until this time.
   MonoTime resend_applying_time_;
+  // Carries the replicated ASH metadata of the commit, for APPLYING sends.
+  ash::WaitStateInfoPtr commit_wait_state_;
   int64_t first_entry_raft_index_ = std::numeric_limits<int64_t>::max();
 
   // Metadata tracking aborted subtransaction IDs in this transaction.
@@ -1503,6 +1514,14 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
       return std::move(id.status());
     }
 
+    ash::WaitStateInfoPtr commit_wait_state;
+    if (data.state.has_ash_metadata()) {
+      commit_wait_state = ash::WaitStateInfo::CreateIfAshIsEnabled<ash::WaitStateInfo>();
+      if (commit_wait_state) {
+        commit_wait_state->UpdateMetadataFromPB(data.state.ash_metadata().ToGoogleProtobuf());
+      }
+    }
+
     bool last_transaction = false;
     Status result;
     {
@@ -1511,9 +1530,13 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
       if (it == managed_transactions_.end()) {
         return Status::OK();
       }
-      managed_transactions_.modify(it, [&result, &data](TransactionState& state) {
-        result = state.ProcessReplicated(data);
-      });
+      managed_transactions_.modify(
+          it, [&result, &data, &commit_wait_state](TransactionState& state) {
+            if (commit_wait_state) {
+              state.SetCommitWaitState(std::move(commit_wait_state));
+            }
+            result = state.ProcessReplicated(data);
+          });
       CheckCompleted(it);
       last_transaction = managed_transactions_.empty();
     }
@@ -1573,6 +1596,17 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
       LOG(WARNING) << "Failed to decode id from " << state.ShortDebugString() << ": " << id;
       request->CompleteWithStatus(id.status());
       return;
+    }
+
+    // Taken on the committing RPC's thread: a queued commit is submitted under another request's
+    // wait state.
+    if (state.status() == TransactionStatus::COMMITTED ||
+        state.status() == TransactionStatus::SEALED) {
+      if (const auto& wait_state = ash::WaitStateInfo::CurrentWaitState()) {
+        auto& metadata = *request->mutable_request()->mutable_ash_metadata();
+        wait_state->MetadataToPB(&metadata);
+        metadata.clear_rpc_request_id();
+      }
     }
 
     std::optional<tserver::UpdateTransactionWaitingForStatusRequestPB> opt_probe = std::nullopt;
@@ -1730,6 +1764,9 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
     }
     *state.mutable_aborted() = action.aborted;
 
+    // Without replicated metadata, keep the caller's, e.g. the applying operation's.
+    ADOPT_WAIT_STATE(
+        action.wait_state ? action.wait_state : ash::WaitStateInfo::CurrentWaitState());
     auto handle = rpcs_.Prepare();
     if (handle != rpcs_.InvalidHandle()) {
       *handle = UpdateTransaction(

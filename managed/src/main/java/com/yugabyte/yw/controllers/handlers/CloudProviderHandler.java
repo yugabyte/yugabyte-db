@@ -313,21 +313,19 @@ public class CloudProviderHandler {
       String cloudProviderCode = cloudProviderHelper.getCloudProvider();
       String yugawareImageRepository = config.getString("yb.kubernetes.yugawareImageRepository");
 
+      ImmutableMap.Builder<String, String> suggestedConfig =
+          ImmutableMap.<String, String>builder()
+              .put("KUBECONFIG_PROVIDER", cloudProviderCode)
+              .put(
+                  "KUBECONFIG_IMAGE_REGISTRY",
+                  cloudProviderHelper.getKubernetesImageRepository(yugawareImageRepository));
       if (pullSecret != null) {
-        formData.config =
-            ImmutableMap.of(
-                "KUBECONFIG_IMAGE_PULL_SECRET_NAME",
-                pullSecretName,
-                "KUBECONFIG_PROVIDER",
-                cloudProviderCode,
-                "KUBECONFIG_PULL_SECRET_NAME",
-                pullSecretName, // filename
-                "KUBECONFIG_PULL_SECRET_CONTENT",
-                Serialization.asYaml(pullSecret), // Yaml formatted
-                "KUBECONFIG_IMAGE_REGISTRY",
-                cloudProviderHelper.getKubernetesImageRepository(
-                    yugawareImageRepository)); // Location of the registry
+        suggestedConfig
+            .put("KUBECONFIG_IMAGE_PULL_SECRET_NAME", pullSecretName)
+            .put("KUBECONFIG_PULL_SECRET_NAME", pullSecretName) // filename
+            .put("KUBECONFIG_PULL_SECRET_CONTENT", Serialization.asYaml(pullSecret));
       }
+      formData.config = suggestedConfig.build();
 
       for (String region : regionToAZ.keySet()) {
         KubernetesProviderFormData.RegionData regionData =
@@ -535,8 +533,11 @@ public class CloudProviderHandler {
     return schedule;
   }
 
+  /** Returns the secret as YAML, or null if it is not present. */
   public String getKubernetesPullSecretYaml(String secretName, String namespace) {
-    return Serialization.asYaml(cloudProviderHelper.getKubernetesPullSecret(secretName, namespace));
+    Secret pullSecret = cloudProviderHelper.getKubernetesPullSecret(secretName, namespace);
+    // Serializing a null secret yields the YAML document "--- null", not null.
+    return pullSecret == null ? null : Serialization.asYaml(pullSecret);
   }
 
   public String getDefaultKubernetesPullSecretYaml() {

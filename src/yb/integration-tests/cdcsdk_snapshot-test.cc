@@ -89,9 +89,17 @@ TEST_F(CDCSDKYsqlTest, InsertSingleRowSnapshot) {
 
   ExpectedRecord expected_records[] = {{0, 0}, {1, 2}};
 
-  GetChangesResponsePB change_resp = ASSERT_RESULT(GetChangesFromCDCSnapshot(stream_id, tablets));
-  GetChangesResponsePB change_resp_updated =
-      ASSERT_RESULT(UpdateCheckpoint(stream_id, tablets, &change_resp));
+  // The load balancer may move the tablet leader during the snapshot. GetChangesFromCDC retries
+  // the resulting "Not leader", and cdc_proxy_'s tserver forwards it to the new leader.
+  GetChangesRequestPB change_req;
+  PrepareChangeRequest(&change_req, stream_id, tablets, 0, 0, 0, "", -1);
+  GetChangesResponsePB change_resp = ASSERT_RESULT(GetChangesFromCDC(change_req));
+  const auto& cp = change_resp.cdc_sdk_checkpoint();
+  change_req.Clear();
+  PrepareChangeRequest(
+      &change_req, stream_id, tablets, 0, cp.index(), cp.term(), cp.key(), cp.write_id(),
+      cp.snapshot_time());
+  GetChangesResponsePB change_resp_updated = ASSERT_RESULT(GetChangesFromCDC(change_req));
 
   uint32_t record_size = change_resp_updated.cdc_sdk_proto_records_size();
   for (uint32_t i = 0; i < record_size; ++i) {
@@ -888,9 +896,17 @@ TEST_F(CDCSDKYsqlTest, TestSnapshotNoData) {
   auto set_resp = ASSERT_RESULT(SetCDCCheckpoint(stream_id, tablets, OpId::Min()));
   ASSERT_FALSE(set_resp.has_error());
 
-  // We are calling 'GetChanges' in snapshot mode, but sine there is no data in the tablet, the
-  // first response itself should indicate the end of snapshot.
+  // There is no data in the tablet, so the snapshot ends without records. It ends in the first
+  // response, unless the stream's retention barrier op, which is MVCC-tracked, makes the tablet
+  // look non-empty: then the first response starts the snapshot and the next one ends it.
   GetChangesResponsePB change_resp = ASSERT_RESULT(GetChangesFromCDCSnapshot(stream_id, tablets));
+  if (change_resp.cdc_sdk_checkpoint().write_id() == -1) {
+    ASSERT_EQ(change_resp.cdc_sdk_checkpoint().key(), "");
+    change_resp = ASSERT_RESULT(UpdateCheckpoint(stream_id, tablets, &change_resp));
+  }
+  for (const auto& record : change_resp.cdc_sdk_proto_records()) {
+    ASSERT_NE(record.row_message().op(), RowMessage::READ);
+  }
   // 'write_id' must be set to 0, 'key' must to empty, to indicate that the snapshot is done.
   ASSERT_EQ(change_resp.cdc_sdk_checkpoint().write_id(), 0);
   ASSERT_EQ(change_resp.cdc_sdk_checkpoint().key(), "");

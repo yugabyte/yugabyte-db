@@ -3,10 +3,7 @@ import { find } from 'lodash';
 import { YBPanelItem } from '../../../panels';
 import { Row, Col, DropdownButton, MenuItem } from 'react-bootstrap';
 import { BootstrapTable, TableHeaderColumn } from 'react-bootstrap-table';
-import { Field } from 'formik';
-import * as Yup from 'yup';
-import { YBButton, YBFormInput } from '../../../common/forms/fields';
-import { YBModalForm } from '../../../common/forms';
+import { YBButton } from '../../../common/forms/fields';
 import { getPromiseState } from '../../../../utils/PromiseUtils';
 import { isNotHidden, isDisabled } from '../../../../utils/LayoutUtils';
 
@@ -25,14 +22,6 @@ import { ApiPermissionMap } from '../../../../redesign/features/rbac/ApiAndUserP
 import { Action, Resource } from '../../../../redesign/features/rbac';
 import { userhavePermInRoleBindings } from '../../../../redesign/features/rbac/common/RbacUtils';
 import './certificates.scss';
-
-const validationSchema = Yup.object().shape({
-  username: Yup.string().required('Enter username for certificate')
-});
-
-const initialValues = {
-  username: 'postgres'
-};
 
 export const MODES = {
   CREATE: 'CREATE',
@@ -55,50 +44,6 @@ const downloadAllFilesInObject = (data) => {
   });
 };
 
-class DownloadCertificateForm extends Component {
-  handleDownload = (values) => {
-    const { certificate, handleSubmit, onHide } = this.props;
-    const data = {
-      ...certificate,
-      username: values.username
-    };
-    handleSubmit(data);
-    onHide();
-  };
-
-  render() {
-    const { visible, onHide, certificate } = this.props;
-    return (
-      <YBModalForm
-        validationSchema={validationSchema}
-        initialValues={initialValues}
-        onFormSubmit={this.handleDownload}
-        formName={'downloadCertificate'}
-        title={`Download YSQL Certificate ${certificate.name}`}
-        id="download-cert-modal"
-        visible={visible}
-        onHide={onHide}
-        submitLabel={'Download'}
-      >
-        <div className="info-text">
-          Clicking download will generate <code>.crt</code> & <code>.key</code> files
-        </div>
-        <Row>
-          <Col lg={5}>
-            <Field
-              name="username"
-              type="text"
-              label="Username"
-              component={YBFormInput}
-              infoContent="Connect to the database using this username for certificate-based authentication"
-            />
-          </Col>
-        </Row>
-      </YBModalForm>
-    );
-  }
-}
-
 class Certificates extends Component {
   state = {
     showSubmitting: false,
@@ -113,16 +58,6 @@ class Certificates extends Component {
     } else {
       return null;
     }
-  };
-
-  downloadYCQLCertificates = (values) => {
-    const { fetchClientCert } = this.props;
-    this.setState({ showSubmitting: true });
-    fetchClientCert(values.uuid, values)
-      .then((data) => {
-        downloadAllFilesInObject(data);
-      })
-      .finally(() => this.setState({ showSubmitting: false }));
   };
 
   downloadRootCertificate = (values) => {
@@ -221,24 +156,6 @@ class Certificates extends Component {
             data-testid="Certificates-EditCertificate"
           >
             <i className="fa fa-edit"></i> Edit Certificate
-          </MenuItem>
-        </RbacValidator>
-        <RbacValidator
-          accessRequiredOn={ApiPermissionMap.DOWNLOAD_CERTIFICATE}
-          isControl
-          overrideStyle={{ display: 'block' }}
-        >
-          <MenuItem
-            onClick={() => {
-              if (downloadEnabled) {
-                this.setState({ selectedCert: payload });
-                this.props.showDownloadCertificateModal();
-              }
-            }}
-            disabled={!downloadEnabled}
-            data-testid="Certificates-DownloadYSQLCert"
-          >
-            <i className="fa fa-download"></i> Download YSQL Cert
           </MenuItem>
         </RbacValidator>
         <RbacValidator
@@ -430,12 +347,6 @@ class Certificates extends Component {
                 />
                 <CertificateDetails
                   visible={showModal && visibleModal === 'certificateDetailsModal'}
-                  onHide={this.props.closeModal}
-                  certificate={this.state.selectedCert}
-                />
-                <DownloadCertificateForm
-                  handleSubmit={this.downloadYCQLCertificates}
-                  visible={showModal && visibleModal === 'downloadCertificateModal'}
                   onHide={this.props.closeModal}
                   certificate={this.state.selectedCert}
                 />

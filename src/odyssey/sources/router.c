@@ -645,19 +645,10 @@ od_router_status_t od_router_route(od_router_t *router, od_client_t *client)
 	/* force settings required by route */
 	od_route_id_t id = { .yb_db_oid = client->yb_db_oid,
 			     .yb_user_oid = client->yb_user_oid,
-			     .physical_rep = false,
-			     .logical_rep = false,
+			     .physical_rep = client->physical_rep,
+			     .logical_rep = client->logical_rep,
 			     .yb_stats_index = -1 };
 
-	if (startup->replication.value_len != 0) {
-		if (strcmp(startup->replication.value, "database") == 0)
-			id.logical_rep = true;
-		else if (!parse_bool(startup->replication.value,
-				     &id.physical_rep)) {
-			od_router_unlock(router);
-			return OD_ROUTER_ERROR_REPLICATION;
-		}
-	}
 #ifdef LDAP_FOUND
 	if (rule->ldap_storage_credentials_attr) {
 		od_ldap_server_t *ldap_server = NULL;

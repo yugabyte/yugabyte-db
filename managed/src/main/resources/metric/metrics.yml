@@ -1306,6 +1306,7 @@ tserver_ops_latency_p99:
     server_type: "yb_tserver"
     service_type: "TabletServerService"
     service_method: "Read|Write|Scan"
+    quantile: "p99"
   group_by: "service_method"
   panel_group: "Tablet Server"
   layout:
@@ -4193,25 +4194,18 @@ process_proportional_memory:
   range: true
   operator: "/ 1024"
   filters:
-    process: "yb-master|yb-tserver|yb-postmaster|otelcol-contrib|\
-      yb-controller-server|node_exporter|odyssey|total_count"
-    type: "proportional"
-  group_by: "process"
+    process: "yb-postmaster"
+    type: "proportional|proportional_approximation"
+  group_by: "type"
   panel_group: "Per-process Metrics"
   layout:
-    title: "PSS Memory"
+    title: "Postgres PSS Memory"
     xaxis:
       type: "date"
     yaxis:
       alias:
-        "yb-master": "Master"
-        "yb-tserver": "Tserver"
-        "yb-postmaster": "Postgres"
-        "otelcol-contrib": "Otel Collector"
-        "yb-controller-server": "YB-Controller"
-        "node_exporter": "Node Exporter"
-        "odyssey": "Connection Pooling Manager"
-        "total_count": "Total"
+        "proportional": "Postgres"
+        "proportional_approximation": "Postgres (approximation)"
       ticksuffix: "&nbsp;MB"
 
 postgres_worker_pss_max:

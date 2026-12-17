@@ -217,6 +217,7 @@
 #include "yb/util/random_util.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/size_literals.h"
+#include "yb/util/source_location.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 #include "yb/util/status.h"
@@ -246,6 +247,9 @@ TAG_FLAG(tablet_creation_timeout_ms, advanced);
 
 DEFINE_test_flag(bool, disable_tablet_deletion, false,
     "Whether catalog manager should disable tablet deletion.");
+
+DEFINE_test_flag(int32, delay_delete_txn_table_with_missing_tablespace_ms, 0,
+    "Delay deleting a transaction status table whose tablespace was dropped.");
 
 DEFINE_test_flag(bool, get_ysql_catalog_version_from_sys_catalog, false,
     "Whether catalog manager should get the ysql catalog version "
@@ -666,12 +670,12 @@ DEFINE_RUNTIME_bool(vector_index_store_payload, false,
     "Whether newly created tables and vector indexes replace the vector reverse mapping "
     "with a payload attached to every vector in the index chunks. The payload carries the ybctid, "
     "so search resolves rows without the reverse mapping, and such a table writes no reverse "
-    "mapping entries at all, neither on insert nor on delete. The value is fixed for a table and "
+    "mapping entries, only the tombstones of deleted vectors. The value is fixed for a table and "
     "for an index when it is created, and indexes of a table that writes no reverse mapping always "
     "store the payload. Creating an index that stores the payload fails on a table that writes the "
-    "reverse mapping without owning it, see enable_table_owned_vector_reverse_mapping. Disabled by "
-    "default, because deleted vectors are not removed yet from the indexes of a table that writes "
-    "no reverse mapping.");
+    "reverse mapping without owning it, see enable_table_owned_vector_reverse_mapping. "
+    "Experimental and disabled by default: searches still read the rows of deleted vectors, and an "
+    "older release fails to open the vector indexes of such a table.");
 
 DEFINE_RUNTIME_uint32(vector_index_tenant_hash_group_and_range_components, 0,
     "Temporary, until the tenant of a vector index can be specified when the index is created, "
@@ -1539,6 +1543,7 @@ Status CatalogManager::VisitSysCatalog(SysCatalogLoadingState* state) {
   }
 
   // Before anything below clears in-memory state.
+  state->reload_in_loaded_term = catalog_loaded_term() == term;
   catalog_loaded_term_.store(OpId::kUnknownTerm, std::memory_order_release);
   TEST_SYNC_POINT("CatalogManager::VisitSysCatalog::CatalogLoadedTermReset");
 
@@ -1693,8 +1698,23 @@ Status CatalogManager::RunLoaders(SysCatalogLoadingState* state) {
   // Clear Ddl transaction state.
   {
     LockGuard l(ddl_txn_verifier_mutex_);
+    ysql_ddl_txns_release_all_deferred_.clear();
+    // A map loaded in an earlier term may hold stale entries. Collect under the same lock hold as
+    // the clear, so that no release-all can be deferred into the map after it was read.
+    if (state->reload_in_loaded_term) {
+      for (const auto& [txn_id, verifier_state] : ysql_ddl_txn_verfication_state_map_) {
+        // The flag means the txn has finished: only a release with no subtxn id and no locks
+        // sets it, and tservers send that only at txn end. Mid-txn releases, including the
+        // phased-DDL session lock release_all, carry a subtxn id. A still running DDL txn keeps
+        // its locks and releases them itself when it finishes.
+        if (verifier_state.release_all_deferred) {
+          ysql_ddl_txns_release_all_deferred_.insert(txn_id);
+        }
+      }
+    }
     ysql_ddl_txn_verfication_state_map_.clear();
     ysql_ddl_txn_undergoing_subtransaction_rollback_map_.clear();
+    cdcsdk_publication_ddl_state_map_.clear();
   }
 
   ysql_manager_->Clear();
@@ -1726,17 +1746,24 @@ Status CatalogManager::RunLoaders(SysCatalogLoadingState* state) {
   RETURN_NOT_OK(Load<NamespaceLoader>("namespaces", state));
   RETURN_NOT_OK(Load<TableLoader>("tables", state));
   RETURN_NOT_OK(Load<TabletLoader>("tablets", state));
+  // Must follow the tablet loader, which collects the PREPARING tables.
+  AddPostLoadTaskToSendAddTableToTablet(state);
   RETURN_NOT_OK(Load<UDTypeLoader>("user-defined types", state));
   RETURN_NOT_OK(Load<ClusterConfigLoader>("cluster configuration", state));
   RETURN_NOT_OK(Load<RedisConfigLoader>("Redis config", state));
   RETURN_NOT_OK(master_->ts_manager()->RunLoader(
       master_->MakeCloudInfoPB(), &master_->proxy_cache(), *state));
   RETURN_NOT_OK(Load<ObjectLockLoader>("Object locks", state));
+  state->AddPostLoadTask(
+      std::bind(&CatalogManager::ReleaseObjectLocksOfDeferredTxnsPostLoad, this),
+      "Release object locks of DDL txns with deferred release and no verification state");
   RETURN_NOT_OK(RefreshYsqlHistoryRetentionPin());
 
   if (!transaction_tables_config_) {
     RETURN_NOT_OK(InitializeTransactionTablesConfig(state->epoch.leader_term));
   }
+
+  RETURN_NOT_OK(Load<CdcsdkPublicationDdlStateLoader>("CDCSDK publication DDL state", state));
 
   RETURN_NOT_OK(LoadXReplStream());
 
@@ -1747,6 +1774,61 @@ Status CatalogManager::RunLoaders(SysCatalogLoadingState* state) {
   RETURN_NOT_OK(master_->clone_state_manager().ClearAndRunLoaders(state->epoch));
 
   return Status::OK();
+}
+
+void CatalogManager::AddPostLoadTaskToSendAddTableToTablet(SysCatalogLoadingState* state) {
+  if (state->preparing_colocated_tables.empty()) {
+    return;
+  }
+  state->AddPostLoadTask(
+      [this, preparing_tables = std::move(state->preparing_colocated_tables),
+       epoch = state->epoch] {
+        for (const auto& [table_id, table] : preparing_tables) {
+          // Only the active tablets, as at creation: inactive ones, e.g. hidden or deleted split
+          // parents, also list a vector index, but never add it.
+          auto tablets = table->GetTablets();
+          if (!tablets.ok()) {
+            LOG(WARNING) << "Failed to get tablets of " << table->ToString() << ": "
+                         << tablets.status();
+            continue;
+          }
+          ScheduleAddTableToTablet(table, *tablets, epoch);
+        }
+      },
+      "Send AddTableToTablet for PREPARING tables");
+}
+
+void CatalogManager::ScheduleAddTableToTablet(
+    const TableInfoPtr& table, const TabletInfos& tablets, const LeaderEpoch& epoch) {
+  // The last task to finish promotes the table to RUNNING, so the counter must cover all of the
+  // table's tablets.
+  auto counter = std::make_shared<std::atomic<size_t>>(tablets.size());
+  std::vector<std::shared_ptr<AsyncAddTableToTablet>> calls;
+  calls.reserve(tablets.size());
+  for (const auto& tablet : tablets) {
+    calls.push_back(std::make_shared<AsyncAddTableToTablet>(
+        master_, AsyncTaskPool(), tablet, table, epoch, counter));
+  }
+  {
+    // DeleteTable aborts the tasks of the table after it commits DELETING, which waits for this
+    // lock. So the table is either deleting here, or the tasks are added in time to be aborted.
+    auto l = table->LockForRead();
+    if (l->started_hiding_or_deleting()) {
+      LOG(INFO) << "Not sending AddTableToTablet for " << table->ToString()
+                << ", which is being deleted";
+      for (const auto& call : calls) {
+        call->AbortAndReturnPrevState(STATUS(Aborted, "Table is being deleted"));
+      }
+      return;
+    }
+    DCHECK(!table->HasTasks(server::MonitoredTaskType::kAddTableToTablet));
+    for (const auto& call : calls) {
+      table->AddTask(call);
+    }
+  }
+  for (const auto& call : calls) {
+    WARN_NOT_OK(ScheduleTask(call), "Failed to send AddTableToTablet request");
+  }
 }
 
 bool CatalogManager::IsDeletedTabletLoadedFromSysCatalog(const TabletId& tablet_id) const {
@@ -5416,15 +5498,10 @@ Status CatalogManager::CreateTable(const CreateTableRequestPB* orig_req,
   }
 
   if (joining_colocation_group) {
-    auto counter = std::make_shared<std::atomic<size_t>>(tablets.size());
-    auto duplicate_counter = FLAGS_TEST_duplicate_addtabletotablet_request
-        ? std::make_shared<std::atomic<size_t>>(tablets.size()) : nullptr;
-    for (auto& tablet : tablets) {
-      auto call = std::make_shared<AsyncAddTableToTablet>(
-          master_, AsyncTaskPool(), tablet, table, epoch, counter);
-      table->AddTask(call);
-      WARN_NOT_OK(ScheduleTask(call), "Failed to send AddTableToTablet request");
-      if (FLAGS_TEST_duplicate_addtabletotablet_request) {
+    ScheduleAddTableToTablet(table, tablets, epoch);
+    if (FLAGS_TEST_duplicate_addtabletotablet_request) {
+      auto duplicate_counter = std::make_shared<std::atomic<size_t>>(tablets.size());
+      for (auto& tablet : tablets) {
         auto duplicate_call = std::make_shared<AsyncAddTableToTablet>(
             master_, AsyncTaskPool(), tablet, table, epoch, duplicate_counter);
         table->AddTask(duplicate_call);
@@ -6596,6 +6673,7 @@ std::string CatalogManager::GenerateIdUnlocked(std::optional<const SysRowEntryTy
       case SysRowEntryType::OBJECT_LOCK_ENTRY: FALLTHROUGH_INTENDED;
       case SysRowEntryType::HISTORY_RETENTION_PIN: FALLTHROUGH_INTENDED;
       case SysRowEntryType::PERSISTENCE_BLOCK_MAP: FALLTHROUGH_INTENDED;
+      case SysRowEntryType::CDCSDK_PUBLICATION_DDL_STATE: FALLTHROUGH_INTENDED;
       case SysRowEntryType::UNKNOWN:
         LOG(DFATAL) << "Invalid id type: " << *entity_type;
         return id;
@@ -7790,14 +7868,27 @@ Status CatalogManager::GetIndexBackfillProgress(const GetIndexBackfillProgressRe
 
 Status CatalogManager::ScheduleDeleteTable(
     const scoped_refptr<TableInfo>& table, const LeaderEpoch& epoch) {
-  return background_tasks_thread_pool_->SubmitFunc([this, table, epoch]() {
+  auto delete_table = [this, table, epoch]() {
     DeleteTableRequestPB del_tbl_req;
     DeleteTableResponsePB del_tbl_resp;
     del_tbl_req.mutable_table()->set_table_name(table->name());
     del_tbl_req.mutable_table()->set_table_id(table->id());
 
     WARN_NOT_OK(DeleteTable(&del_tbl_req, &del_tbl_resp, nullptr, epoch), "Failed to delete table");
-  });
+  };
+  const auto delay_ms = FLAGS_TEST_delay_delete_txn_table_with_missing_tablespace_ms;
+  if (delay_ms <= 0) {
+    return background_tasks_thread_pool_->SubmitFunc(std::move(delete_table));
+  }
+  // Wait on a reactor timer, not on a pool worker: the pool also runs YSQL DDL verification.
+  return ResultToStatus(master_->messenger()->ScheduleOnReactor(
+      [this, delete_table](const Status& status) {
+        if (status.ok()) {
+          WARN_NOT_OK(background_tasks_thread_pool_->SubmitFunc(delete_table),
+                      "Failed to schedule delete table");
+        }
+      },
+      MonoDelta::FromMilliseconds(delay_ms), SOURCE_LOCATION()));
 }
 
 Status CatalogManager::DeleteTable(
@@ -8672,27 +8763,43 @@ Status CatalogManager::IsDeleteTableDone(const IsDeleteTableDoneRequestPB* req,
 }
 
 namespace {
-// Given the SysTablesEntryPB for a table and 'col_name', return whether the column can be directly
-// dropped or if it should be marked for deletion first and dropped later.
-Result<bool> NeedTwoPhaseDeleteForColumn(const SysTablesEntryPB& pb, const string& col_name) {
+// Given the SysTablesEntryPB for a table, the AlterTableRequestPB dropping 'col_name' and the
+// column's name, return whether the column can be directly dropped or if it should be marked for
+// deletion first and dropped later.
+Result<bool> NeedTwoPhaseDeleteForColumn(
+    const SysTablesEntryPB& pb, const AlterTableRequestPB& req, const string& col_name) {
   // Applicable only for YSQL tables.
   if (pb.table_type() != PGSQL_TABLE_TYPE) {
     return false;
   }
 
-  // In general, mark the column for deletion first and drop it only after the transaction commits
-  // to prevent data loss. However, if the table was created in the same transaction or if the
-  // column was added in this transaction, then we can safely skip 2-phase deletion because the
-  // column being dropped will not exist whether the transaction is a success or not, and no other
-  // clients can see this column.
-  if (pb.ysql_ddl_txn_verifier_state_size() == 0) {
+  // Mark the column for deletion and drop it only after the transaction commits, unless no
+  // rollback, of the transaction or to a savepoint, can bring the column back.
+  // ROLLBACK TO a sub-transaction undoes the DDL states at or after it, so the column comes back
+  // only if it, or its table, was created before a savepoint that is still live. The innermost
+  // live savepoint is the latest such target, so the column can be dropped at once only if the
+  // table was created, or the column added, in a state at or after that savepoint. Without
+  // savepoints, that is the first state.
+  // PG does not count the DROP statement's own READ COMMITTED sub-transaction. Rolling it back
+  // cannot leave the column restored without its values; see
+  // YbGetInnermostSavepointSubTransactionId.
+  const auto& states = pb.ysql_ddl_txn_verifier_state();
+  if (states.empty()) {
     return true;
   }
 
-  // ysql_ddl_txn_verifier_state is a repeated field with as many entries as number of savepoints
-  // in the transaction so far. Since we don't support savepoints for DDL transactions today,
-  // default to picking the first entry.
-  const auto& state = pb.ysql_ddl_txn_verifier_state(0);
+  int index = 0;
+  if (req.has_sub_transaction_id()) {
+    const SubTransactionId savepoint_sub_txn = req.has_innermost_savepoint_sub_transaction_id()
+        ? req.innermost_savepoint_sub_transaction_id()
+        : req.sub_transaction_id();
+    // The same lookup as ROLLBACK TO's, which undoes the states from this index on.
+    index = YsqlFirstDdlStateAtOrAfterSubTxn(pb, savepoint_sub_txn);
+    if (index == states.size()) {
+      return true;
+    }
+  }
+  const auto& state = states[index];
   if (state.contains_create_table_op()) {
     return false;
   }
@@ -8700,7 +8807,7 @@ Result<bool> NeedTwoPhaseDeleteForColumn(const SysTablesEntryPB& pb, const strin
     return true;
   }
 
-  // Find whether this column was added in this transaction. This should be done by comparing the
+  // Find whether this column was added in 'state' or later. This should be done by comparing the
   // 'order' field which corresponds to postgres' attnum field. Comparing the name can result in
   // erroneous conditions if the column was renamed in this transaction.
   int order = -1;
@@ -8718,13 +8825,14 @@ Result<bool> NeedTwoPhaseDeleteForColumn(const SysTablesEntryPB& pb, const strin
   // Find column with same order in previous schema.
   for (const auto& col : state.previous_schema().columns()) {
     if (col.order() == order) {
-      // This column already existed before the current transaction. Therefore it is not being
-      // added as part of this transaction and needs to be deleted using 2 phase deletion.
+      // This column existed before 'state': before the transaction, or before a savepoint that a
+      // rollback can still target. Either can bring it back, so it needs 2 phase deletion.
       return true;
     }
   }
-  // This column was added as part of this transaction and need not be visible to any other
-  // transactions. It is safe to drop right away.
+  // This column was added in 'state' or later, so no rollback to a savepoint or of the transaction
+  // can bring it back (for the DROP statement's own sub-transaction, see above), and no other
+  // transaction can see it. Drop it right away.
   return false;
 }
 
@@ -8782,7 +8890,7 @@ Status ApplyAlterSteps(server::Clock* clock,
         }
 
         if (req->ysql_yb_ddl_rollback_enabled() &&
-            VERIFY_RESULT(NeedTwoPhaseDeleteForColumn(current_pb, col_name))) {
+            VERIFY_RESULT(NeedTwoPhaseDeleteForColumn(current_pb, *req, col_name))) {
           RETURN_NOT_OK(builder.MarkColumnForDeletion(col_name));
           ddl_log_entries->emplace_back(
               time, table_id, current_pb,
@@ -12324,10 +12432,13 @@ Status CatalogManager::SendAlterTableRequestInternal(
         RETURN_NOT_OK(SetAllInitialCDCSDKRetentionBarriersOnCatalogTable(table, stream_id));
         return Status::OK();
       }
+      AsyncTaskThrottlerBase* throttler = nullptr;
+      if (!cdc_alter_batch_tracker || cdc_alter_batch_tracker->use_throttler()) {
+        throttler = GetCDCStreamAlterTableThrottler();
+      }
       call = std::make_shared<AsyncAlterTable>(
           master_, AsyncTaskPool(), tablet, table, txn_id, epoch, stream_id,
-          req->cdc_sdk_require_history_cutoff(), GetCDCStreamAlterTableThrottler(),
-          cdc_alter_batch_tracker);
+          req->cdc_sdk_require_history_cutoff(), throttler, cdc_alter_batch_tracker);
     } else {
       call = std::make_shared<AsyncAlterTable>(
           master_, AsyncTaskPool(), tablet, table, txn_id, epoch, cdc_alter_batch_tracker);
@@ -12707,6 +12818,16 @@ Result<std::shared_ptr<AsyncAddServerTask>> CatalogManager::ScheduleAddServerTas
     const std::string& reason) {
   auto task = std::make_shared<AsyncAddServerTask>(
       master_, AsyncTaskPool(), tablet, member_type, cstate, change_config_ts_uuid, epoch, reason);
+  tablet->table()->AddTask(task);
+  RETURN_NOT_OK(ScheduleTask(task));
+  return task;
+}
+
+Result<std::shared_ptr<RetryingRpcTask>> CatalogManager::ScheduleAlterTabletTierTask(
+    const TabletInfoPtr& tablet, const TabletServerId& ts_uuid, const std::string& target_tier,
+    const LeaderEpoch& epoch, const std::string& reason) {
+  auto task = std::make_shared<AsyncAlterTabletTier>(
+      master_, AsyncTaskPool(), tablet, ts_uuid, target_tier, epoch, reason);
   tablet->table()->AddTask(task);
   RETURN_NOT_OK(ScheduleTask(task));
   return task;
@@ -13406,8 +13527,8 @@ Status CatalogManager::SendCreateTabletRequests(
   return Status::OK();
 }
 
-// If responses have been received from sufficient replicas (including hinted leader),
-// pick proposed leader and start election.
+// If a majority of the voters have reported a running replica, pick proposed leader and start
+// election. For an initial election the proposed leader need not have reported yet.
 void CatalogManager::StartElectionIfReady(
     const consensus::ConsensusStatePB& cstate, const LeaderEpoch& epoch,
     const TabletInfoPtr& tablet) {
@@ -13437,32 +13558,65 @@ void CatalogManager::StartElectionIfReady(
     return;
   }
 
-  ReplicationInfoPB replication_info;
   BlacklistSet leader_blacklist;
   {
     auto l = ClusterConfig()->LockForRead();
-    replication_info = l->pb.replication_info();
     leader_blacklist = ToBlacklistSet(GetBlacklist(l->pb, /* blacklist_leader */ true));
   }
 
-  // Find tservers that can be leaders for a tablet.
-  TSDescriptorVector ts_descs = GetAllLiveNotBlacklistedTServers();
+  // The preferred zones are the table's own, as for the load balancer: a tablespace's
+  // leader_preference replaces the cluster's preferred zones, and a transaction status table has
+  // no preferred zones unless transaction_tables_use_preferred_zones is set.
+  const auto& table = tablet->table();
+  std::vector<AffinitizedZonesSet> affinitized_zones;
+  if (table->GetTableType() != TRANSACTION_STATUS_TABLE_TYPE ||
+      FLAGS_transaction_tables_use_preferred_zones) {
+    CatalogManagerUtil::GetAllAffinitizedZones(
+        GetTableReplicationInfoWithDefault(table), &affinitized_zones);
+  }
 
-  std::vector<std::string> possible_leaders;
-  for (const auto& replica : *replicas) {
-    // Start hinted election only on running replicas if it's not initial election (create table).
-    if (!initial_election && (replica.second.member_type != PeerMemberType::VOTER ||
-        replica.second.state != RaftGroupStatePB::RUNNING)) {
+  // Get the leader priority of every voter of the Raft config that can get the hint. A lower value
+  // is a higher priority.
+  // - Initial election (a tablet of a new table): every voter that can be a leader, whether or not
+  //   its replica has reported yet.
+  // - Non-initial election (mostly a split child tablet): only the voters whose replica is RUNNING.
+  //   The tablet has no leader yet, so a running voter of a lower priority gets the hint now
+  //   instead of waiting for a higher priority one. The load balancer can move the leader
+  //   afterwards.
+  TSDescriptorVector ts_descs = GetAllLiveNotBlacklistedTServers();
+  std::unordered_map<TabletServerId, size_t> voter_priorities;
+  size_t best_priority = std::numeric_limits<size_t>::max();
+  for (const auto& peer : cstate.config().peers()) {
+    if (peer.member_type() != PeerMemberType::VOTER) {
       continue;
     }
+    if (!initial_election) {
+      // Start hinted election only on running replicas if it's not initial election (create table).
+      auto it = replicas->find(peer.permanent_uuid());
+      if (it == replicas->end() || it->second.member_type != PeerMemberType::VOTER ||
+          it->second.state != RaftGroupStatePB::RUNNING) {
+        continue;
+      }
+    }
     for (const auto& ts_desc : ts_descs) {
-      if (ts_desc->permanent_uuid() == replica.first) {
-        if (ts_desc->IsAcceptingLeaderLoad(replication_info) &&
-            !ts_desc->IsBlacklisted(leader_blacklist)) {
-          possible_leaders.push_back(replica.first);
+      if (ts_desc->permanent_uuid() == peer.permanent_uuid()) {
+        if (!ts_desc->IsBlacklisted(leader_blacklist)) {
+          const size_t priority =
+              CatalogManagerUtil::GetLeaderAffinityPriority(*ts_desc, affinitized_zones);
+          voter_priorities.emplace(peer.permanent_uuid(), priority);
+          best_priority = std::min(best_priority, priority);
         }
         break;
       }
+    }
+  }
+
+  // Candidates are the voters of the best priority. When no voter is in a preferred zone, all
+  // voters tie and any of them is a candidate.
+  std::vector<std::string> possible_leaders;
+  for (const auto& [ts_uuid, priority] : voter_priorities) {
+    if (priority == best_priority) {
+      possible_leaders.push_back(ts_uuid);
     }
   }
 
@@ -13502,7 +13656,8 @@ void CatalogManager::StartElectionIfReady(
   // from the list of possible leaders. This can happen when:
   //   1) The 'protege' is unconfigured (e.g. unset/empty).
   //   2) The 'protege' corresponds to a tserver that is no longer serving a replica.
-  //   3) The 'protege' corresponds to a tserver that is not accepting leader load.
+  //   3) The 'protege' corresponds to a tserver that is leader blacklisted, or that is in a less
+  //      preferred zone than another voter of the tablet.
   if (std::count(possible_leaders.begin(), possible_leaders.end(), protege) == 0) {
     protege = RandomElement(possible_leaders);
   }
@@ -13796,6 +13951,13 @@ Status CatalogManager::BuildLocationsForTablet(
       replica_pb->set_role(tablet_replica.role);
       replica_pb->set_member_type(tablet_replica.member_type);
       replica_pb->set_state(tablet_replica.state);
+      if (!tablet_replica.current_storage_tier.empty()) {
+        replica_pb->set_current_storage_tier(tablet_replica.current_storage_tier);
+      }
+      if (!tablet_replica.target_storage_tier.empty()) {
+        replica_pb->set_target_storage_tier(tablet_replica.target_storage_tier);
+        replica_pb->set_tier_migration_state(tablet_replica.tier_migration_state);
+      }
       TSInfoPB* out_ts_info = replica_pb->mutable_ts_info();
       out_ts_info->set_permanent_uuid(ts_uuid);
       auto strong_ts_desc_ptr = tablet_replica.ts_desc.lock();
@@ -14193,6 +14355,14 @@ Result<SysClusterConfigEntryPB> CatalogManager::GetClusterConfig() {
   return cluster_config->LockForRead()->pb;
 }
 
+Result<CatalogManager::ClusterConfigUuids> CatalogManager::GetClusterConfigUuids() {
+  auto cluster_config = ClusterConfig();
+  SCHECK_NOTNULL(cluster_config);
+  auto l = cluster_config->LockForRead();
+  return ClusterConfigUuids{
+      .cluster_uuid = l->pb.cluster_uuid(), .universe_uuid = l->pb.universe_uuid()};
+}
+
 Result<int32_t> CatalogManager::GetClusterConfigVersion() {
   auto cluster_config = ClusterConfig();
   SCHECK_NOTNULL(cluster_config);
@@ -14248,8 +14418,9 @@ Status CatalogManager::ValidateReplicationInfo(
 
   // A tier is a hard constraint at creation. CheckValidPlacementInfo accepts a quorum of tservers,
   // but a tablet created on fewer tservers than its replication factor starts under-replicated,
-  // and the load balancer, which does not consider tiers, would add the missing replicas on
-  // tservers without the tier. So every replica needs a live tserver that registered a data
+  // and the load balancer may complete it on a tserver without the tier: CanAddTabletToTabletServer
+  // accepts one whose tiers are unknown, and any one while no eligible tserver in its placement
+  // block has the tier. So every replica needs a live tserver that registered a data
   // directory on the tier, within the placement blocks and under their maximums as
   // CountPlaceableReplicas bounds it, exactly unless the blocks overlap. Gated on
   // catalog_manager_check_ts_count_for_create_table like the live tablet server count.
@@ -14415,20 +14586,37 @@ void CatalogManager::ResetTasksTrackers() {
 void CatalogManager::AbortAndWaitForAllTasks() {
   std::vector<scoped_refptr<TableInfo>> tables;
   std::vector<scoped_refptr<NamespaceInfo>> namespaces;
+  std::vector<std::shared_ptr<CdcsdkPublicationDdlStateInfo>> publication_ddl_states;
   {
     SharedLock lock(mutex_);
     auto tables_it = tables_->GetAllTables();
     tables = std::vector(std::begin(tables_it), std::end(tables_it));
     namespaces = namespace_names_mapper_.GetAll();
+    publication_ddl_states = GetAllPublicationDdlStates();
   }
   CatalogEntityWithTasks::CloseAbortAndWaitForAllTasks(tables, /* call_task_finisher */ true);
   CatalogEntityWithTasks::CloseAbortAndWaitForAllTasks(namespaces, /* call_task_finisher*/ true);
+  CatalogEntityWithTasks::CloseAbortAndWaitForAllTasks(
+      publication_ddl_states, /* call_task_finisher */ true);
 }
 
 void CatalogManager::AbortAndWaitForAllTasksUnlocked(bool call_task_finisher) {
   CatalogEntityWithTasks::CloseAbortAndWaitForAllTasks(tables_->GetAllTables(), call_task_finisher);
   CatalogEntityWithTasks::CloseAbortAndWaitForAllTasks(
       namespace_names_mapper_.GetAll(), call_task_finisher);
+  CatalogEntityWithTasks::CloseAbortAndWaitForAllTasks(
+      GetAllPublicationDdlStates(), call_task_finisher);
+}
+
+std::vector<std::shared_ptr<CdcsdkPublicationDdlStateInfo>>
+CatalogManager::GetAllPublicationDdlStates() const {
+  std::vector<std::shared_ptr<CdcsdkPublicationDdlStateInfo>> states;
+  LockGuard lock(ddl_txn_verifier_mutex_);
+  states.reserve(cdcsdk_publication_ddl_state_map_.size());
+  for (const auto& [_, state] : cdcsdk_publication_ddl_state_map_) {
+    states.push_back(state);
+  }
+  return states;
 }
 
 void CatalogManager::HandleNewTableId(const TableId& table_id) {
@@ -15032,8 +15220,6 @@ void CatalogManager::SysCatalogLoaded(SysCatalogLoadingState&& state) {
 
   xcluster_manager_->SysCatalogLoaded(state.epoch);
 
-  WARN_NOT_OK(BackfillLegacyGrpcStreams(state.epoch), "Failed to backfill legacy gRPC CDC streams");
-
   WARN_NOT_OK(
       BackfillNotificationsStreamsPluginName(state.epoch),
       "Failed to backfill plugin name for notifications CDC streams");
@@ -15041,6 +15227,18 @@ void CatalogManager::SysCatalogLoaded(SysCatalogLoadingState&& state) {
   SchedulePostTabletCreationTasksForPendingTables(state.epoch);
   EnqueuePendingBackfillsAfterLoad();
   ClearRestoringSysCatalogIfNotFenced();
+
+  // Skip BackfillLegacyGrpcStreams while restoring_sys_catalog_ is set. It writes to cdc_state,
+  // which sends an RPC to this master, and the master rejects RPCs while that flag is set. If it
+  // is skipped, or fails because the flag is set while it runs, the next sys catalog load runs it
+  // again.
+  if (!restoring_sys_catalog_) {
+    WARN_NOT_OK(
+        BackfillLegacyGrpcStreams(state.epoch), "Failed to backfill legacy gRPC CDC streams");
+  } else {
+    LOG_WITH_PREFIX(INFO) << "Deferring BackfillLegacyGrpcStreams to a later sys catalog load: "
+                          << "a restore is in progress";
+  }
 
   if (FLAGS_enable_ysql) {
     // Initialize the catalog version cache.
@@ -15196,6 +15394,12 @@ void CatalogManager::SchedulePostTabletCreationTasks(
   }
 
   if (!table_info->LockForRead()->IsPreparing()) {
+    return;
+  }
+  // A secondary table, e.g. a colocated table or a vector index, joins tablets which are usually
+  // RUNNING before it is added to them. AsyncAddTableToTablet promotes it once all of its tablets
+  // have added it.
+  if (table_info->IsSecondaryTable()) {
     return;
   }
   auto tablets_running_result = table_info->AreAllTabletsRunning(new_running_tablets);
