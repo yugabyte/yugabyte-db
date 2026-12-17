@@ -10160,9 +10160,9 @@ YbMessageListHasLockedDdlMarker(const YbcCatalogMessageList *msglist)
 }
 
 /*
- * For a transaction with global object locks in the middle of its life, when
- * its new catalog versions (message_lists, NULL if they are not available) are
- * not all known to come from DDLs that held global object locks. A DDL that
+ * For a transaction with global object locks in the middle of its life: fail
+ * if one of its new catalog versions (message_lists) comes from a DDL that
+ * did not hold global object locks. A DDL that
  * took no object locks did not wait for this transaction, so applying it
  * could, for one, switch a reader to a rewritten table that is empty at its
  * snapshot. The transaction cannot keep its old catalog instead, as one
@@ -10177,7 +10177,7 @@ YbFailOnUnlockedDdls(YbcCatalogMessageLists *message_lists)
 {
 	bool		unlocked = false;
 
-	for (int i = 0; message_lists && !unlocked && i < message_lists->num_lists; ++i)
+	for (int i = 0; !unlocked && i < message_lists->num_lists; ++i)
 	{
 		const YbcCatalogMessageList *msglist = &message_lists->message_lists[i];
 
@@ -10193,11 +10193,6 @@ YbFailOnUnlockedDdls(YbcCatalogMessageLists *message_lists)
 				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
 				 errmsg("could not serialize access due to a concurrent DDL "
 						"that did not wait for this transaction")));
-	if (!message_lists)
-		ereport(ERROR,
-				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
-				 errmsg("could not serialize access due to a concurrent DDL "
-						"that may not have waited for this transaction")));
 }
 
 bool
