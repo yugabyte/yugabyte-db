@@ -318,12 +318,16 @@ reset yb_enable_bitmapscan;
 -- The second group is checked from two partitions up: the plan over one
 -- partition has no Merge Append, and the second partition adds eight reads
 -- where each further one adds seven.
+-- pl.t is one parallel range, so it gets workers only from its
+-- parallel_workers setting.
 set yb_parallel_range_rows = 1000;
+alter table pl.t set (parallel_workers = 2);
 set yb_enable_parallel_append = off;
 set parallel_tuple_cost = 100;
 select * from check_launch_estimates(700, 799);
 select * from check_launch_estimates(802, 899);
 reset yb_parallel_range_rows;
+alter table pl.t reset (parallel_workers);
 reset parallel_tuple_cost;
 
 reset yb_test_force_parallel;

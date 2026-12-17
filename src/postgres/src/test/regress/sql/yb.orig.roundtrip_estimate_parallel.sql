@@ -20,7 +20,7 @@ delete from queries;
 --   4xxxx: clustered IN-list key probes
 --   5xxxx: seeknext-style contiguous index ranges
 --   6xxxx: narrow ybctid-projecting Parallel Index Scan width probes
---   7xxxx: Seq Scan of a table in one parallel range at the default range size
+--   8xxxx: Seq Scan of a table in one parallel range at the default range size
 
 -- range queries.
 insert into queries (qid, query)
@@ -149,8 +149,8 @@ insert into queries values
 
 -- Parallel Seq Scan of a table smaller than the default parallel range size.
 insert into queries values
-    (70001, $$select * from sn.r$$),
-    (71001, $$select * from sn.rC$$);
+    (80001, $$select * from sn.r$$),
+    (81001, $$select * from sn.rC$$);
 
 -- Block 1 (baseline): force parallel paths to surface estimation errors.
 -- Range-size-vs-loops policy: if a block's range count creates per-executor
@@ -340,7 +340,7 @@ reset yb_test_force_parallel;
 
 drop table baseline_scan_nodes;
 
--- Block 4: LIMIT over a Gather Merge or a Gather.  A worker's rows reach the
+-- Block 5: LIMIT over a Gather Merge or a Gather.  A worker's rows reach the
 -- leader only when the worker has filled a quarter of its tuple queue or
 -- finishes.  The queries below keep one row in a hundred, so a worker's narrow
 -- rows fill far less than a quarter of the queue and take several parallel
