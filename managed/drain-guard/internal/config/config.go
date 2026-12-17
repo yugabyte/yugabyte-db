@@ -92,6 +92,10 @@ type Config struct {
 	MasterHTTPAddresses []string
 
 	DB DBConfig
+
+	// TestPodsFile, when set, reads pods from this JSON file instead of the Kubernetes API.
+	// Only a binary built with -tags testpods (make test-build) has the flag that sets it.
+	TestPodsFile string
 }
 
 // DBConfig holds the YSQL connection settings for the lock table.
@@ -180,6 +184,7 @@ func (f *Flags) bindServerFlags(fs *pflag.FlagSet, getenv func(string) string) {
 		env(getenv, "TLS_KEY", "/opt/certs/tls.key"),
 		"Webhook server TLS key",
 	)
+	f.bindTestFlags(fs, getenv)
 }
 
 func (f *Flags) bindDBLockFlags(fs *pflag.FlagSet, getenv func(string) string) {
