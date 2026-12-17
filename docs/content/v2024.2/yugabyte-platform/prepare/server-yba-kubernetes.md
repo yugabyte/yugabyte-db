@@ -1,9 +1,9 @@
 ---
 title: YugabyteDB Anywhere software requirements for Kubernetes
-headerTitle: Prerequisites to deploy YBA on a VM
+headerTitle: Prerequisites to deploy YBA on Kubernetes
 linkTitle: Server for YBA
 description: Prerequisites for installing YugabyteDB Anywhere.
-headContent: Prepare a VM for YugabyteDB Anywhere
+headContent: Prepare a Kubernetes cluster for YugabyteDB Anywhere
 menu:
   v2024.2_yugabyte-platform:
     identifier: server-yba-kubernetes
@@ -34,12 +34,16 @@ In addition to the Kubernetes [admin account](../cloud-permissions/cloud-permiss
 
 ## Hardware requirements
 
-Each Kubernetes node in the Kubernetes cluster must meet the following requirements:
+The Kubernetes cluster must be able to provide the following resources to the YBA pod:
 
 - 5 cores (minimum) or 8 cores (recommended)
 - 15 GB RAM (minimum)
-- 100 GB SSD disk (minimum)
-- 64-bit CPU architecture
+- 200 GB disk space (minimum), mostly for Prometheus metrics data
+- x86 (Intel, AMD) architecture. YBA can't run on ARM nodes.
+
+The disk doesn't need to be a node-local SSD. A network-attached volume provisioned through a storage class works better. To set the storage class and volume size, see [Specify custom storage class](../../install-yugabyte-platform/install-software/kubernetes/#specify-custom-storage-class).
+
+Size your Kubernetes nodes to fit these resources in addition to the Kubernetes system services and any other workloads running on the nodes.
 
 ## Software requirements
 
