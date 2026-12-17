@@ -479,6 +479,137 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF
 
 /*+Set(yb_max_merge_scan_streams 64)*/ SELECT DISTINCT r2, r3, r1 + 0 FROM r5n WHERE r1 IN (0, 1, 2, 3) ORDER BY r2, r3, r1 + 0 LIMIT 5;
 (output identical to previous)
+-- r3 has an IN list after the last merge sort column r2, so it is not a stream
+-- key.  The planner picks merge scan for the r1 IN (1, 2) query but not for
+-- the r1 = 1 query, so the third hint forces it there.
+\set query ':P :Q SELECT DISTINCT r2, r3 + 0 FROM r5n WHERE r1 = 1 AND r3 IN (1, 2) ORDER BY r2, r3 + 0 LIMIT 5;'
+\set Q3 '/*+IndexScan(r5n r5n_pkey(merge=on)) Set(yb_max_merge_scan_streams 64)*/'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT DISTINCT r2, r3 + 0 FROM r5n WHERE r1 = 1 AND r3 IN (1, 2) ORDER BY r2, r3 + 0 LIMIT 5;
+                                           QUERY PLAN                                           
+------------------------------------------------------------------------------------------------
+ Limit (actual rows=5.00 loops=1)
+   Output: r2, ((r3 + 0))
+   ->  Unique (actual rows=5.00 loops=1)
+         Output: r2, ((r3 + 0))
+         ->  Incremental Sort (actual rows=5.00 loops=1)
+               Output: r2, ((r3 + 0))
+               Sort Key: r5n.r2, ((r5n.r3 + 0))
+               Presorted Key: r5n.r2
+               Full-sort Groups: 1  Sort Method: quicksort
+               ->  Distinct Index Scan using r5n_pkey on public.r5n (actual rows=20.00 loops=1)
+                     Output: r2, (r3 + 0)
+                     Index Cond: ((r5n.r1 = 1) AND (r5n.r3 = ANY ('{1,2}'::integer[])))
+                     Distinct Keys: r5n.r1, r5n.r2, r5n.r3
+                     Storage Table Read Requests: 2
+                     Storage Table Read Ops: 2
+                     Storage Table Rows Scanned: 20
+(16 rows)
+
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT DISTINCT r2, r3 + 0 FROM r5n WHERE r1 = 1 AND r3 IN (1, 2) ORDER BY r2, r3 + 0 LIMIT 5;
+(output identical to previous)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+IndexScan(r5n r5n_pkey(merge=on)) Set(yb_max_merge_scan_streams 64)*/ SELECT DISTINCT r2, r3 + 0 FROM r5n WHERE r1 = 1 AND r3 IN (1, 2) ORDER BY r2, r3 + 0 LIMIT 5;
+                                               QUERY PLAN                                                
+---------------------------------------------------------------------------------------------------------
+ Limit (actual rows=5.00 loops=1)
+   Output: r2, ((r3 + 0))
+   ->  Unique (actual rows=5.00 loops=1)
+         Output: r2, ((r3 + 0))
+         ->  Sort (actual rows=5.00 loops=1)
+               Output: r2, ((r3 + 0))
+               Sort Key: r5n.r2, ((r5n.r3 + 0))
+               Sort Method: quicksort
+               ->  Distinct Index Scan Backward using r5n_pkey on public.r5n (actual rows=20.00 loops=1)
+                     Output: r2, (r3 + 0)
+                     Index Cond: ((r5n.r1 = 1) AND (r5n.r3 = ANY ('{1,2}'::integer[])))
+                     Merge Sort Key: r5n.r2 DESC
+                     Merge Stream Key: r5n.r1
+                     Merge Streams: 1
+                     Merge Cond: (r5n.r1 = 1)
+                     Distinct Keys: r5n.r1, r5n.r2, r5n.r3
+                     Storage Table Read Requests: 2
+                     Storage Table Read Ops: 2
+                     Storage Table Rows Scanned: 20
+(19 rows)
+
+/*+Set(yb_max_merge_scan_streams 0)*/ SELECT DISTINCT r2, r3 + 0 FROM r5n WHERE r1 = 1 AND r3 IN (1, 2) ORDER BY r2, r3 + 0 LIMIT 5;
+ r2 | ?column? 
+----+----------
+  0 |        1
+  0 |        2
+  1 |        1
+  1 |        2
+  2 |        1
+(5 rows)
+
+/*+Set(yb_max_merge_scan_streams 64)*/ SELECT DISTINCT r2, r3 + 0 FROM r5n WHERE r1 = 1 AND r3 IN (1, 2) ORDER BY r2, r3 + 0 LIMIT 5;
+(output identical to previous)
+/*+IndexScan(r5n r5n_pkey(merge=on)) Set(yb_max_merge_scan_streams 64)*/ SELECT DISTINCT r2, r3 + 0 FROM r5n WHERE r1 = 1 AND r3 IN (1, 2) ORDER BY r2, r3 + 0 LIMIT 5;
+(output identical to previous)
+\unset Q3
+\set query ':P :Q SELECT DISTINCT r2, r3 + 0 FROM r5n WHERE r1 IN (1, 2) AND r3 IN (1, 2) ORDER BY r2, r3 + 0 LIMIT 5;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0)*/ SELECT DISTINCT r2, r3 + 0 FROM r5n WHERE r1 IN (1, 2) AND r3 IN (1, 2) ORDER BY r2, r3 + 0 LIMIT 5;
+                                                  QUERY PLAN                                                   
+---------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=5.00 loops=1)
+   Output: r2, ((r3 + 0))
+   ->  Unique (actual rows=5.00 loops=1)
+         Output: r2, ((r3 + 0))
+         ->  Sort (actual rows=9.00 loops=1)
+               Output: r2, ((r3 + 0))
+               Sort Key: r5n.r2, ((r5n.r3 + 0))
+               Sort Method: quicksort
+               ->  Distinct Index Scan using r5n_pkey on public.r5n (actual rows=41.00 loops=1)
+                     Output: r2, (r3 + 0)
+                     Index Cond: ((r5n.r1 = ANY ('{1,2}'::integer[])) AND (r5n.r3 = ANY ('{1,2}'::integer[])))
+                     Distinct Keys: r5n.r1, r5n.r2, r5n.r3
+                     Storage Table Read Requests: 2
+                     Storage Table Read Ops: 7
+                     Storage Table Rows Scanned: 41
+(15 rows)
+
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT DISTINCT r2, r3 + 0 FROM r5n WHERE r1 IN (1, 2) AND r3 IN (1, 2) ORDER BY r2, r3 + 0 LIMIT 5;
+                                                  QUERY PLAN                                                   
+---------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=5.00 loops=1)
+   Output: r2, ((r3 + 0))
+   ->  Unique (actual rows=5.00 loops=1)
+         Output: r2, ((r3 + 0))
+         ->  Incremental Sort (actual rows=9.00 loops=1)
+               Output: r2, ((r3 + 0))
+               Sort Key: r5n.r2, ((r5n.r3 + 0))
+               Presorted Key: r5n.r2
+               Full-sort Groups: 1  Sort Method: quicksort
+               ->  Distinct Index Scan using r5n_pkey on public.r5n (actual rows=34.00 loops=1)
+                     Output: r2, (r3 + 0)
+                     Index Cond: ((r5n.r1 = ANY ('{1,2}'::integer[])) AND (r5n.r3 = ANY ('{1,2}'::integer[])))
+                     Merge Sort Key: r5n.r2
+                     Merge Stream Key: r5n.r1
+                     Merge Streams: 2
+                     Merge Cond: (r5n.r1 = ANY ('{1,2}'::integer[]))
+                     Distinct Keys: r5n.r1, r5n.r2, r5n.r3
+                     Storage Table Read Requests: 5
+                     Storage Table Read Ops: 7
+                     Storage Table Rows Scanned: 41
+(20 rows)
+
+/*+Set(yb_max_merge_scan_streams 0)*/ SELECT DISTINCT r2, r3 + 0 FROM r5n WHERE r1 IN (1, 2) AND r3 IN (1, 2) ORDER BY r2, r3 + 0 LIMIT 5;
+ r2 | ?column? 
+----+----------
+  0 |        1
+  0 |        2
+  1 |        1
+  1 |        2
+  2 |        1
+(5 rows)
+
+/*+Set(yb_max_merge_scan_streams 64)*/ SELECT DISTINCT r2, r3 + 0 FROM r5n WHERE r1 IN (1, 2) AND r3 IN (1, 2) ORDER BY r2, r3 + 0 LIMIT 5;
+(output identical to previous)
 -- GROUP BY
 \set query ':P :Q SELECT COUNT(*), r2, r3 FROM r5n WHERE r1 IN (0, 1, 2, 3) GROUP BY r2, r3 ORDER BY r2, r3 LIMIT 5;'
 \i :run_query
