@@ -418,10 +418,15 @@ grep -nvE '^('$'\t''* {0,3}\S|$)' "$1" \
 # second grep removes lines that have continuous ---, *** characters.
 # third grep removes /*#define or /*- lines because PG uses those sometimes.
 # third grep also removes /*+ lines because pg_hint_plan hints are like that.
+#
+# The perl step matches like grep -n, but first blanks out string and character
+# literals, so that text such as " /*, ... */" inside a string literal is not
+# taken for a comment.
 if ! [[ "$1" == src/postgres/src/backend/utils/activity/pgstat.c ||
         "$1" == src/postgres/contrib/pgcrypto/px-crypt.h ||
         "$1" == src/postgres/src/include/tsearch/dicts/regis.h ]]; then
-  grep -nE '/\*(\S+(.*\S+)?|\s\S+(.*\S+)?|\S+(.*\S+)?\s)\*/' "$1" \
+  perl -ne '(my $s = $_) =~ s/\x27(?:\\.|[^\x27\\])\x27|"(?:\\.|[^"\\])*"/""/g;'\
+' print "$.:$_" if $s =~ m{/\*(\S+(.*\S+)?|\s\S+(.*\S+)?|\S+(.*\S+)?\s)\*/}' "$1" \
     | grep -vE '[\*\-]{3}' \
     | grep -vE '/\*(#define|[+-])' \
     | sed 's,^,error:bad_comment_spacing:'\
