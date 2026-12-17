@@ -285,8 +285,8 @@ else
           done < <(grep -n '' "$1" | sed -n "$line_ranges"p)
         done
 
-    # A YB includes block should come with a YB-added blank line; otherwise, it
-    # sits between adjacent upstream lines and can conflict on upstream merges.
+    # A YB includes block should come with a YB-added blank line so that YB
+    # files lay out the block consistently.
     # diff may put that blank line in a different hunk from the block:
     #
     #   diff output                  YB file
