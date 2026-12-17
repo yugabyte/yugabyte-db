@@ -67,7 +67,6 @@ func TestOutputCapAndTimeout(t *testing.T) {
 	}
 }
 
-// The timeout counts the wait for a free slot, so a queued call cannot outlast it.
 func TestChildHoldsOutput(t *testing.T) {
 	// The CLI exits 0 at once, but its child keeps stdout open past WaitDelay.
 	r := New(fakeCLI(t, `echo ok; sleep 5 &`), false, 10*time.Second, 100, 1)
@@ -77,6 +76,7 @@ func TestChildHoldsOutput(t *testing.T) {
 	}
 }
 
+// The timeout counts the wait for a free slot, so a queued call cannot outlast it.
 func TestTimeoutCoversSlotWait(t *testing.T) {
 	r := New(fakeCLI(t, `sleep 2`), false, 300*time.Millisecond, 100, 1)
 	r.sem <- struct{}{} // another call holds the only slot

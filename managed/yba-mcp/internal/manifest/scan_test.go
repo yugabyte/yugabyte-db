@@ -112,9 +112,7 @@ func TestInheritedFlags(t *testing.T) {
 
 // fakeCLI writes a shell script that answers the scanner like a CLI with one leaf,
 // "describe", that has a required --version flag. The call that matches the shell pattern
-// fail exits 1.
-// fakeCLI emulates cobra. The call that matches fail exits 1. With ownHost, describe declares
-// its own --host, which shadows the root --host.
+// fail exits 1. With ownHost, describe declares its own --host, which shadows the root --host.
 func fakeCLI(t *testing.T, fail string, ownHost bool) string {
 	t.Helper()
 	own := ""
