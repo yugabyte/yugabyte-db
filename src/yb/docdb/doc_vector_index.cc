@@ -763,6 +763,10 @@ class DocVectorIndexImpl : public DocVectorIndex {
   Status ModifyFlushedFrontier(
       const ConsensusFrontier& frontier, rocksdb::FrontierModificationMode mode) override {
     if (mode == rocksdb::FrontierModificationMode::kForce) {
+      // Flushed first, as Tablet::ModifyFlushedFrontier does: unflushed data, frontiers of empty
+      // inserts included, would raise the flushed OpId above the forced one once flushed.
+      RETURN_NOT_OK(Flush());
+      RETURN_NOT_OK(WaitForFlush());
       RETURN_NOT_OK(lsm_.ModifyChunkFrontiers([&frontier](storage::UserFrontiers& frontiers) {
         SetChunkOpId(frontiers, frontier.op_id());
       }));

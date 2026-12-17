@@ -389,14 +389,14 @@ VectorFilter ApplyHybridTimeFilter(
   };
 }
 
-// Collapses neighbouring chunks without a file, as VectorLSM::FoldFilelessChunk does, applying the
-// older frontiers first. Chunks are ordered by order_no.
+// Collapses neighbouring frontiers only chunks, as VectorLSM::MergeFrontiersOnlyChunks does,
+// applying the older frontiers first. Chunks are ordered by order_no.
 template <class Chunks>
-Chunks CollapseFilelessChunks(Chunks&& chunks) {
+Chunks CollapseFrontiersOnlyChunks(Chunks&& chunks) {
   Chunks result;
   result.reserve(chunks.size());
   for (auto& chunk : chunks) {
-    if (!chunk->file && !result.empty() && !result.back()->file) {
+    if (chunk->IsFrontiersOnly() && !result.empty() && result.back()->IsFrontiersOnly()) {
       auto& previous = result.back();
       storage::UpdateFrontiers(previous->applied_frontiers, *chunk->applied_frontiers);
       chunk->applied_frontiers = std::move(previous->applied_frontiers);
@@ -406,6 +406,18 @@ Chunks CollapseFilelessChunks(Chunks&& chunks) {
     }
   }
   return result;
+}
+
+// Makes update a reset of the chunks in the manifest, except the excluded ones. Calls exclude on
+// every chunk, in order.
+template <class Chunks, class Exclude>
+void AddManifestChunksToReset(const Chunks& chunks, Exclude&& exclude, VectorLSMUpdatePB& update) {
+  update.set_reset(true);
+  for (const auto& chunk : chunks) {
+    if (!exclude(chunk) && chunk->IsInManifest()) {
+      chunk->AddToUpdate(update);
+    }
+  }
 }
 
 } // namespace
@@ -965,7 +977,7 @@ struct VectorLSM<Vector, DistanceResult>::MutableChunk {
   std::deque<PendingFrontiersPtr> pending_frontiers;
 
   // Frontiers of every registered insert, including the ones with running or failed tasks.
-  // Reported as in-memory frontiers only, the saved chunk gets applied_frontiers.
+  // Reported as in-memory frontiers only, the immutable chunk gets applied_frontiers.
   storage::UserFrontiersPtr registered_frontiers;
 
   // Deletions take the capacity of the chunk, counted in vectors, by their memory: each
@@ -1162,6 +1174,11 @@ struct VectorLSM<Vector, DistanceResult>::ImmutableChunk {
   // Must be triggered under LSM::mutex_ lock to guarantee thread-safety.
   bool IsInManifest() const {
     return state == ImmutableChunkState::kInManifest;
+  }
+
+  // A chunk that only carries frontiers, e.g. one AdvanceFlushedFrontier adds.
+  bool IsFrontiersOnly() const {
+    return !file && !index;
   }
 
   // Must be triggered under LSM::mutex_ lock to guarantee thread-safety.
@@ -1728,7 +1745,7 @@ Status VectorLSM<Vector, DistanceResult>::Open(Options options) {
   }
   auto load_result = VERIFY_RESULT(VectorLSMMetadataLoad(env_, options_.storage_dir));
   next_manifest_file_no_ = load_result.next_free_file_no;
-  manifest_updates_ = load_result.num_updates;
+  num_manifest_updates_ = load_result.num_updates;
   for (const auto& chunk_pb : load_result.chunks) {
     VectorLSMFileMetaDataPtr file;
     VectorIndexPtr index;
@@ -1792,7 +1809,7 @@ Status VectorLSM<Vector, DistanceResult>::Open(Options options) {
       immutable_chunks_.begin(), immutable_chunks_.end(), [](const auto& lhs, const auto& rhs) {
     return lhs->order_no < rhs->order_no;
   });
-  immutable_chunks_ = CollapseFilelessChunks(std::move(immutable_chunks_));
+  immutable_chunks_ = CollapseFrontiersOnlyChunks(std::move(immutable_chunks_));
   LOG_WITH_PREFIX(INFO) << "Loaded " << immutable_chunks_.size() << " chunks, "
                         << "last serial no: " << last_serial_no_ << ", "
                         << "next manifest no: " << next_manifest_file_no_;
@@ -2453,7 +2470,7 @@ Status VectorLSM<Vector, DistanceResult>::AddChunkToManifest(
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 Status VectorLSM<Vector, DistanceResult>::UpdateManifest(
     WritableFile& manifest_file, ImmutableChunkPtr chunk, bool schedule_compaction) {
-  auto status = AddSavedChunksToManifest(manifest_file, std::move(chunk));
+  auto status = AddOnDiskChunksToManifest(manifest_file, std::move(chunk));
   if (!status.ok()) {
     // Manifest stays acquired on failure, so queued chunks would never flush.
     std::lock_guard lock(mutex_);
@@ -2471,12 +2488,12 @@ Status VectorLSM<Vector, DistanceResult>::UpdateManifest(
 }
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
-Status VectorLSM<Vector, DistanceResult>::AddSavedChunksToManifest(
+Status VectorLSM<Vector, DistanceResult>::AddOnDiskChunksToManifest(
     WritableFile& manifest_file, ImmutableChunkPtr chunk) {
   auto* file = &manifest_file;
   for (; chunk; chunk = NextChunkToManifest()) {
     RETURN_NOT_OK(AddChunkToManifest(*file, *chunk));
-    if (ChunkAddedToManifest(chunk)) {
+    if (MarkChunkInManifest(chunk)) {
       // A rewrite replaces the manifest file.
       file = VERIFY_RESULT(RewriteManifest());
     }
@@ -2485,9 +2502,9 @@ Status VectorLSM<Vector, DistanceResult>::AddSavedChunksToManifest(
 }
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
-bool VectorLSM<Vector, DistanceResult>::ChunkAddedToManifest(const ImmutableChunkPtr& chunk) {
+bool VectorLSM<Vector, DistanceResult>::MarkChunkInManifest(const ImmutableChunkPtr& chunk) {
   std::lock_guard lock(mutex_);
-  ++manifest_updates_;
+  ++num_manifest_updates_;
   chunk->state = ImmutableChunkState::kInManifest;
   chunk->Flushed(); // TODO(vector_index): maybe trigger outside the lock.
 
@@ -2496,16 +2513,16 @@ bool VectorLSM<Vector, DistanceResult>::ChunkAddedToManifest(const ImmutableChun
   if (updates_queue_.empty()) {
     updates_queue_empty_cv_.notify_all();
   }
-  FoldFilelessChunk(chunk);
+  MergeFrontiersOnlyChunks(chunk);
 
   const auto max_updates = FLAGS_vector_index_max_manifest_updates;
-  return max_updates && manifest_updates_ >= max_updates;
+  return max_updates && num_manifest_updates_ >= max_updates;
 }
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 auto VectorLSM<Vector, DistanceResult>::NextChunkToManifest() -> ImmutableChunkPtr {
   std::lock_guard lock(mutex_);
-  auto chunk = SavedChunkToManifest();
+  auto chunk = OnDiskChunkToManifest();
   if (!chunk) {
     ReleaseManifestUnlocked();
   }
@@ -2513,7 +2530,7 @@ auto VectorLSM<Vector, DistanceResult>::NextChunkToManifest() -> ImmutableChunkP
 }
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
-auto VectorLSM<Vector, DistanceResult>::SavedChunkToManifest() const -> ImmutableChunkPtr {
+auto VectorLSM<Vector, DistanceResult>::OnDiskChunkToManifest() const -> ImmutableChunkPtr {
   if (updates_queue_.empty() || !updates_queue_.begin()->second->IsOnDisk()) {
     return nullptr;
   }
@@ -2521,20 +2538,23 @@ auto VectorLSM<Vector, DistanceResult>::SavedChunkToManifest() const -> Immutabl
 }
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
-void VectorLSM<Vector, DistanceResult>::FoldFilelessChunk(const ImmutableChunkPtr& chunk) {
+void VectorLSM<Vector, DistanceResult>::MergeFrontiersOnlyChunks(const ImmutableChunkPtr& chunk) {
+  auto mergeable = [](const ImmutableChunk& c) {
+    return c.IsFrontiersOnly() && c.ReadyForCompaction();
+  };
+  if (!mergeable(*chunk)) {
+    return;
+  }
   auto it = std::ranges::find(immutable_chunks_, chunk);
   if (it == immutable_chunks_.begin() || it == immutable_chunks_.end()) {
     return;
   }
-  auto foldable = [](const ImmutableChunk& c) {
-    return !c.file && !c.index && c.ReadyForCompaction();
-  };
   auto& previous = *std::prev(it);
-  if (!foldable(*chunk) || !foldable(*previous)) {
+  if (!mergeable(*previous)) {
     return;
   }
-  // Only a compaction removes a chunk without a file, and an index without vectors does not
-  // compact, so fold them into one. A new chunk, so a checkpoint that took the two still writes
+  // Only a compaction removes a frontiers only chunk, and an index without vectors does not
+  // compact, so merge them into one. A new chunk, so a checkpoint that took the two still writes
   // their own frontiers. The older frontiers are applied first.
   auto frontiers = previous->applied_frontiers ? previous->applied_frontiers->Clone()
                                                : storage::UserFrontiersPtr{};
@@ -2556,17 +2576,12 @@ Result<WritableFile*> VectorLSM<Vector, DistanceResult>::RewriteManifest() {
   auto file = VERIFY_RESULT(VectorLSMMetadataOpenFile(env_, options_.storage_dir, file_no));
   auto* manifest_file = file.get();
   VectorLSMUpdatePB update;
-  update.set_reset(true);
-  size_t manifest_updates;
+  size_t num_updates;
   {
     std::lock_guard lock(mutex_);
-    for (const auto& chunk : immutable_chunks_) {
-      if (chunk->IsInManifest()) {
-        chunk->AddToUpdate(update);
-      }
-    }
+    AddManifestChunksToReset(immutable_chunks_, [](const auto&) { return false; }, update);
     manifest_file_.swap(file);
-    manifest_updates = std::exchange(manifest_updates_, 1);
+    num_updates = std::exchange(num_manifest_updates_, 1);
   }
   file.reset();
   RETURN_NOT_OK(VectorLSMMetadataAppendUpdate(*env_, *manifest_file, update));
@@ -2574,7 +2589,7 @@ Result<WritableFile*> VectorLSM<Vector, DistanceResult>::RewriteManifest() {
       VectorLSMMetadataDeleteFilesBefore(env_, options_.storage_dir, file_no),
       LogPrefix() + "Delete outdated manifest files");
   LOG_WITH_PREFIX(INFO)
-      << "Rewrote manifest of " << manifest_updates << " updates with "
+      << "Rewrote manifest of " << num_updates << " updates with "
       << update.add_chunks_size() << " chunks";
   return manifest_file;
 }
@@ -2810,8 +2825,9 @@ Status VectorLSM<Vector, DistanceResult>::ModifyChunkFrontiers(
     if (!failed_status_.ok()) {
       return failed_status_;
     }
-    SCHECK(!mutable_chunk_ || !mutable_chunk_->HasNewData(), IllegalState,
-           "Cannot modify chunk frontiers of a vector index with unflushed entries");
+    // A frontiers only mutable chunk counts too: modify would not reach it.
+    SCHECK(!MutableChunkHasNewData(storage::IncludeMemTableWithoutEntries::kTrue), IllegalState,
+           "Cannot modify chunk frontiers of a vector index with unflushed entries or frontiers");
     for (const auto& chunk : immutable_chunks_) {
       SCHECK(chunk->IsInManifest(), IllegalState,
              "Cannot modify chunk frontiers of a vector index with unflushed chunks");
@@ -2844,7 +2860,7 @@ Status VectorLSM<Vector, DistanceResult>::ModifyChunkFrontiers(
 
   {
     std::lock_guard lock(mutex_);
-    manifest_updates_ = 1;
+    num_manifest_updates_ = 1;
     for (auto& [chunk, frontiers] : modified) {
       chunk->applied_frontiers = std::move(frontiers);
     }
@@ -2866,7 +2882,7 @@ Result<bool> VectorLSM<Vector, DistanceResult>::AdvanceFlushedFrontier(
     if (!failed_status_.ok()) {
       return failed_status_;
     }
-    // Frontiers alone count too: the flushed frontier must not pass frontiers not saved yet.
+    // A frontiers only mutable chunk counts too: the flushed frontier must not pass it.
     if (MutableChunkHasNewData(storage::IncludeMemTableWithoutEntries::kTrue)) {
       return false;
     }
@@ -2879,8 +2895,8 @@ Result<bool> VectorLSM<Vector, DistanceResult>::AdvanceFlushedFrontier(
     auto user_frontiers = frontiers.Clone();
     const size_t order_no =
         immutable_chunks_.empty() ? 0 : immutable_chunks_.back()->order_no + 1;
-    // Once in the manifest, the chunk is folded with a previous chunk without a file, see
-    // FoldFilelessChunk.
+    // Once in the manifest, the chunk is merged with a previous frontiers only chunk, see
+    // MergeFrontiersOnlyChunks.
     chunk = std::make_shared<ImmutableChunk>(
         order_no, NormalizesVectors(), VectorIndexPtr{}, std::move(user_frontiers),
         /* registered_frontiers= */ storage::UserFrontiersPtr{}, /* flush_promise= */ nullptr,
@@ -4100,9 +4116,7 @@ Status VectorLSM<Vector, DistanceResult>::DoCompact(
   // its frontiers again.
   const bool full_update =
       context.GetManifestUpdateType() == ManifestUpdateType::kFull || scope.HasChunkWithoutFile();
-  if (full_update) {
-    update.set_reset(true);
-  } else {
+  if (!full_update) {
     scope.AddToUpdate(update);
   }
 
@@ -4110,12 +4124,7 @@ Status VectorLSM<Vector, DistanceResult>::DoCompact(
   {
     std::lock_guard lock(mutex_);
     if (full_update) {
-      auto is_compacted = scope.MakeChunkMatcher();
-      for (const auto& chunk : immutable_chunks_) {
-        if (!is_compacted(chunk) && chunk->IsInManifest()) {
-          chunk->AddToUpdate(update);
-        }
-      }
+      AddManifestChunksToReset(immutable_chunks_, scope.MakeChunkMatcher(), update);
     }
 
     // Update manifest file in accordance with the policy.
@@ -4137,7 +4146,7 @@ Status VectorLSM<Vector, DistanceResult>::DoCompact(
   ImmutableChunkPtr writing_chunk;
   {
     std::lock_guard lock(mutex_);
-    manifest_updates_ = full_update ? 1 : manifest_updates_ + 1;
+    num_manifest_updates_ = full_update ? 1 : num_manifest_updates_ + 1;
     for (auto& chunk : merged_chunks) {
       chunk->state = ImmutableChunkState::kInManifest;
     }
@@ -4153,7 +4162,7 @@ Status VectorLSM<Vector, DistanceResult>::DoCompact(
     auto insert_pos = std::ranges::lower_bound(
         immutable_chunks_, merged_chunks.front()->order_no, {}, &ImmutableChunk::order_no);
     immutable_chunks_.insert(insert_pos, merged_chunks.begin(), merged_chunks.end());
-    writing_chunk = SavedChunkToManifest();
+    writing_chunk = OnDiskChunkToManifest();
     // Otherwise the manifest is released by UpdateManifest.
     if (!writing_chunk) {
       ReleaseManifestUnlocked();

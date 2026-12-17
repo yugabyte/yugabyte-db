@@ -1689,7 +1689,7 @@ TEST_F(VectorLSMHnswlibTest, FrontiersOnlyChunk) {
       down_cast<const TestFrontier&>(*flushed).vertex_id(), std::max(vertex_id, next_vertex_id));
 }
 
-// Flushes of chunks with only frontiers keep one chunk, the manifest is rewritten once it holds
+// Flushes of frontiers only chunks keep one chunk, the manifest is rewritten once it holds
 // vector_index_max_manifest_updates updates, and a reopen restores the same frontiers.
 TEST_F(VectorLSMHnswlibTest, FrontiersOnlyChunkManifest) {
   constexpr size_t kDimensions = 4;
@@ -1796,7 +1796,7 @@ Status InsertFrontiersAndFlush(FloatVectorLSM& lsm) {
   return lsm.Flush(/* wait = */ true);
 }
 
-// A reopen keeps chunks with only frontiers apart when a chunk with a file is between them.
+// A reopen keeps frontiers only chunks apart when a chunk with a file is between them.
 TEST_F(VectorLSMHnswlibTest, FrontiersOnlyChunksAroundChunkWithFile) {
   constexpr size_t kDimensions = 4;
   constexpr size_t kNumVectors = 10;
@@ -1827,7 +1827,7 @@ TEST_F(VectorLSMHnswlibTest, FrontiersOnlyChunksAroundChunkWithFile) {
   ASSERT_EQ(lsm.NumImmutableChunks(), 3);
 }
 
-// A background compaction of a chunk with only frontiers drops its manifest record, so a reopen
+// A background compaction of a frontiers only chunk drops its manifest record, so a reopen
 // does not bring the chunk back and apply its frontiers again.
 TEST_F(VectorLSMHnswlibTest, CompactedFrontiersOnlyChunk) {
   constexpr size_t kDimensions = 4;
@@ -1851,7 +1851,7 @@ TEST_F(VectorLSMHnswlibTest, CompactedFrontiersOnlyChunk) {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_files_number_compaction_trigger) = 2;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = true;
     ASSERT_OK(InsertRandomAndFlush(lsm, kDimensions, kNumVectors));
-    // Any compaction takes the chunk with only frontiers, it is between the other two.
+    // Any compaction takes the frontiers only chunk, it is between the other two.
     ASSERT_OK(LoggedWaitFor(
         [&lsm] { return lsm.NumImmutableChunks() < 3; }, 30s * kTimeMultiplier,
         "Background compaction"));
@@ -1985,7 +1985,7 @@ TEST_F(VectorLSMHnswlibTest, SaveFailureSurvivesFrontierUpdates) {
 }
 
 // Unlike adding a chunk, ModifyChunkFrontiers can move the flushed frontier backwards, and the
-// change survives reopening the index. It refuses while entries are unflushed.
+// change survives reopening the index. It refuses while entries or frontiers are unflushed.
 TEST_F(VectorLSMHnswlibTest, ModifyChunkFrontiers) {
   constexpr size_t kDimensions = 4;
 
@@ -2021,8 +2021,14 @@ TEST_F(VectorLSMHnswlibTest, ModifyChunkFrontiers) {
     ASSERT_OK(InsertCube(lsm, kDimensions, kDefaultChunkSize));
     ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
     ASSERT_NOK(lsm.ModifyChunkFrontiers(set_target));
-
     ASSERT_OK(lsm.Flush(/* wait = */ true));
+
+    TestFrontiers empty_insert_frontiers;
+    empty_insert_frontiers.Largest().SetVertexId(VectorId::GenerateRandom());
+    ASSERT_OK(lsm.Insert({}, { .frontiers = &empty_insert_frontiers }));
+    ASSERT_NOK(lsm.ModifyChunkFrontiers(set_target));
+    ASSERT_OK(lsm.Flush(/* wait = */ true));
+
     // Next to the chunk with the vectors, a chunk without a file, which only carries a frontier.
     TestFrontiers frontiers;
     frontiers.Largest().SetVertexId(VectorId::GenerateRandom());

@@ -381,23 +381,25 @@ class VectorLSM {
       EXCLUDES(mutex_);
   Status AddChunkToManifest(WritableFile& manifest_file, ImmutableChunk& chunk);
 
-  // Adds chunk, then every chunk saved after it, to the manifest, and releases the manifest.
-  Status AddSavedChunksToManifest(WritableFile& manifest_file, ImmutableChunkPtr chunk)
+  // Adds chunk, then every chunk on disk after it, to the manifest, and releases the manifest once
+  // no chunk is left. Keeps the manifest acquired on failure.
+  Status AddOnDiskChunksToManifest(WritableFile& manifest_file, ImmutableChunkPtr chunk)
       EXCLUDES(mutex_);
 
-  // Marks chunk, whose manifest update was just written, as in the manifest. Returns true when the
-  // manifest holds vector_index_max_manifest_updates updates since its last reset.
-  bool ChunkAddedToManifest(const ImmutableChunkPtr& chunk) EXCLUDES(mutex_);
+  // Marks chunk, whose manifest update was just written, as in the manifest, and merges it into
+  // the chunk before it when both are frontiers only, see MergeFrontiersOnlyChunks. Returns true
+  // when the manifest holds vector_index_max_manifest_updates updates since its last reset.
+  [[nodiscard]] bool MarkChunkInManifest(const ImmutableChunkPtr& chunk) EXCLUDES(mutex_);
 
-  // The next saved chunk to add to the manifest. Releases the manifest when there is none.
+  // The next chunk on disk to add to the manifest. Releases the manifest when there is none.
   ImmutableChunkPtr NextChunkToManifest() EXCLUDES(mutex_);
 
-  // The first chunk of updates_queue_, when it is saved and waits for its manifest update.
-  ImmutableChunkPtr SavedChunkToManifest() const REQUIRES(mutex_);
+  // The first chunk of updates_queue_, when it is on disk and waits for its manifest update.
+  ImmutableChunkPtr OnDiskChunkToManifest() const REQUIRES(mutex_);
 
-  // Replaces chunk, just added to the manifest, and the chunk before it with one chunk, when
-  // neither has a file. Their manifest records stay, and Open collapses them the same way.
-  void FoldFilelessChunk(const ImmutableChunkPtr& chunk) REQUIRES(mutex_);
+  // Replaces chunk, just added to the manifest, and the chunk before it with one chunk, when both
+  // are frontiers only. Their manifest records stay, and Open collapses them the same way.
+  void MergeFrontiersOnlyChunks(const ImmutableChunkPtr& chunk) REQUIRES(mutex_);
 
   // Rewrites the manifest as a single reset update of the chunks in it, in a new file, and returns
   // that file. Requires the manifest to be acquired.
@@ -535,7 +537,7 @@ class VectorLSM {
   size_t next_manifest_file_no_ = 0;
   std::unique_ptr<WritableFile> manifest_file_ GUARDED_BY(mutex_);
   // The updates in the manifest since its last reset.
-  size_t manifest_updates_ GUARDED_BY(mutex_) = 0;
+  size_t num_manifest_updates_ GUARDED_BY(mutex_) = 0;
   // TODO(vector_index): maybe replace writing_manifest_ with a mutex-like object.
   bool writing_manifest_ GUARDED_BY(mutex_) = false;
   std::condition_variable_any writing_manifest_done_cv_;
