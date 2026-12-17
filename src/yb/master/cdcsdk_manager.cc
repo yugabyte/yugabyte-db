@@ -1686,13 +1686,16 @@ Status CdcsdkManager::RefreshInternalStream(
       state.slot_ids = std::move(slot_ids);
     }
     RETURN_NOT_OK(SetIncludeNewTables(stream, take_new_tables, epoch));
-    if (slots_changed) {
-      // TODO: also as the slots move. Nothing moves the restart time of a slot yet: no walsender
-      // reads the CDC table.
-      RETURN_NOT_OK(catalog_manager_.UpdateCdcTableInternalSlotEntry(
-          stream_id,
-          std::vector<xrepl::StreamId>(state.slot_ids->begin(), state.slot_ids->end())));
-    }
+    // On every pass, since a walsender moves the restart time of its slot as its client confirms
+    // changes. Under cdc_table_mutex_, which the creation of a slot also takes, so the restart time
+    // of the stream cannot pass a slot that is being created.
+    // Not failing the pass, which the other databases share: until a later one does it, the stream
+    // retains more than it has to.
+    WARN_NOT_OK(
+        catalog_manager_.UpdateCdcTableInternalSlotEntry(
+            stream_id,
+            std::vector<xrepl::StreamId>(state.slot_ids->begin(), state.slot_ids->end())),
+        Format("Failed to update the slot entry of internal stream $0", stream_id));
   }
   changed |= RemoveStoppedTables(*stream, &polled_tables);
   // None is without one unless it was persisted before the tables had them.

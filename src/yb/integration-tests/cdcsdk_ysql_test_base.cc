@@ -1709,20 +1709,28 @@ Status CDCSDKYsqlTest::PopulateOidToRelfileNode(
 
 Status CDCSDKYsqlTest::UpdateAndPersistLSN(
     const xrepl::StreamId& stream_id, const uint64_t confirmed_flush_lsn,
-    const uint64_t restart_lsn, const uint64_t session_id) {
+    const uint64_t restart_lsn, const uint64_t session_id, bool table_based,
+    CDCServiceProxy* proxy, uint64_t* persisted_restart_lsn) {
   UpdateAndPersistLSNRequestPB update_req;
   update_req.set_session_id(session_id);
   update_req.set_stream_id(stream_id.ToString());
   update_req.set_restart_lsn(restart_lsn);
   update_req.set_confirmed_flush_lsn(confirmed_flush_lsn);
+  if (table_based) {
+    update_req.set_table_based(true);
+  }
 
   RETURN_NOT_OK(WaitFor(
       [&]() -> Result<bool> {
         UpdateAndPersistLSNResponsePB update_resp;
         RpcController rpc;
-        auto status = cdc_proxy_->UpdateAndPersistLSN(update_req, &update_resp, &rpc);
+        auto status =
+            (proxy ? proxy : cdc_proxy_.get())->UpdateAndPersistLSN(update_req, &update_resp, &rpc);
 
         if (status.ok() && !update_resp.has_error()) {
+          if (persisted_restart_lsn) {
+            *persisted_restart_lsn = update_resp.restart_lsn();
+          }
           return true;
         }
 
