@@ -26,7 +26,7 @@ const useStyles = makeStyles({
   charts: { display: 'flex', gap: 8 },
   chart: { flex: 1, minWidth: 1 },
   disk: {
-    flex: 1, minWidth: 1, height: 200, boxSizing: 'border-box', padding: '8px 16px 48px 8px', display: 'flex',
+    flex: 1, minWidth: 1, boxSizing: 'border-box', padding: '8px 16px 48px 8px', display: 'flex',
     flexDirection: 'column', gap: 8, border: '1px solid #DFE5ED', borderRadius: 8
   },
   diskTitle: { fontSize: 13, fontWeight: 600, lineHeight: '16px', color: '#0B1117' },
@@ -71,7 +71,7 @@ export const KeyMetricsCard: FC<{ universeUUID: string; nodePrefix?: string }> =
         metrics: METRICS
       });
     },
-    { enabled: !!nodePrefix, refetchInterval: 60_000 }
+    { enabled: !!nodePrefix, refetchInterval: 10_000 }
   );
 
   const traces = (m: string): Trace[] => (Array.isArray(data?.[m]?.data) ? data[m].data : []);
