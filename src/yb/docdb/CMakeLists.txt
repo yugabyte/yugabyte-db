@@ -52,6 +52,7 @@ ADD_YB_LIBRARY(yb_docdb_shared
         DEPS ${DOCDB_SHARED_DEPS})
 
 set(DOCDB_SRCS
+        apply_transaction_state.cc
         bounded_rocksdb_iterator.cc
         compaction_file_filter.cc
         conflict_data.cc
@@ -101,6 +102,7 @@ set(DOCDB_SRCS
         ql_rowwise_iterator_interface.cc
         redis_operation.cc
         rocksdb_writer.cc
+        sample_block_resolver.cc
         scan_choices.cc
         shared_lock_manager.cc
         transaction_dump.cc
@@ -179,6 +181,7 @@ ADD_YB_TEST(pgsql_operation_grouped_aggregate-test)
 ADD_YB_TEST(pgsql_read_request_ybctid_provider-test)
 ADD_YB_TEST(pgsql_read_result-test)
 ADD_YB_TEST(randomized_docdb-test)
+ADD_YB_TEST(sample_block_resolver-test)
 ADD_YB_TEST(scan_choices-test)
 ADD_YB_TEST(shared_lock_manager-test)
 ADD_YB_TEST(consensus_frontier-test)

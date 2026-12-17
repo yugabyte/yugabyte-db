@@ -134,6 +134,7 @@ TEST_F_EX(
             "SET yb_enable_base_scans_cost_model TO true;" \
             "SET yb_parallel_range_rows TO 1;" \
             "SET parallel_setup_cost TO 0;" \
+            "SET yb_parallel_setup_cost_per_relation TO 0;" \
             "SET parallel_tuple_cost TO 0;"));
         // Make sure query will use parallel workers
         const std::string query("SELECT * FROM t");
