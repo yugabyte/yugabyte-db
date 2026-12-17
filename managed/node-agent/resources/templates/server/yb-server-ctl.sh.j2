@@ -298,15 +298,10 @@ hard_kill_postgres() {
   done
 }
 
-# Returns 0 if systemd manages yb-$daemon on this node: its unit, user or root level, is enabled.
-# SYSTEMD_OPTION alone can't tell: node agent renders it true and writes the unit files on cron
-# nodes too, but enables a unit only when it starts it through systemd. Under cron or sudo the user
-# manager's bus has to be found through XDG_RUNTIME_DIR.
+# Returns 0 if systemd manages this node's YB processes. Node agent renders SYSTEMD_OPTION true: it
+# starts and stops every server through systemd, whatever the universe's useSystemd says.
 is_systemd_install() {
-  [[ "$(echo "$SYSTEMD_OPTION" | tr '[:upper:]' '[:lower:]')" == "true" ]] || return 1
-  XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" \
-    systemctl --user is-enabled --quiet "yb-$daemon.service" 2>/dev/null \
-    || systemctl is-enabled --quiet "yb-$daemon.service" 2>/dev/null
+  [[ "$(echo "$SYSTEMD_OPTION" | tr '[:upper:]' '[:lower:]')" == "true" ]]
 }
 
 
@@ -372,15 +367,21 @@ case "$daemon" in
     exit 1
 esac
 case "$command" in
-  create|start)
-    # Starting a daemon with this script on a systemd node runs a second copy next to the
-    # systemd one (for yb-controller, both used to share its port). Only create and start are
-    # refused, so stop, status and cron-check behave as before for any caller still using them.
+  create|start|stop)
+    # On a systemd node a start here runs a second copy next to the systemd one (for
+    # yb-controller, both used to share its port), and a stop kills a process systemd restarts.
     if is_systemd_install; then
       echo "Systemd installation detected."
       echo "This node uses systemd to manage the yugabyte services."
       echo "Please use systemctl commands instead."
       exit 1
+    fi
+  ;;
+  cron-check)
+    # A crontab left from before systemd runs "cron-check || start" every minute. systemd restarts
+    # the daemon itself, so report it healthy rather than fail a refused start each minute.
+    if is_systemd_install; then
+      exit 0
     fi
   ;;
 esac

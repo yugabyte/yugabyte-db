@@ -1,0 +1,138 @@
+// Copyright (c) YugabyteDB, Inc.
+
+package com.yugabyte.yw.commissioner.tasks.upgrade;
+
+import static com.yugabyte.yw.models.TaskInfo.State.Failure;
+import static com.yugabyte.yw.models.TaskInfo.State.Success;
+import static org.hamcrest.CoreMatchers.containsString;
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.lenient;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.yugabyte.yw.common.NodeUniverseContext;
+import com.yugabyte.yw.common.ShellResponse;
+import com.yugabyte.yw.common.backuprestore.ybc.YbcProcessHelper;
+import com.yugabyte.yw.forms.SystemdUpgradeParams;
+import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeOption;
+import com.yugabyte.yw.models.TaskInfo;
+import com.yugabyte.yw.models.helpers.TaskType;
+import java.util.Collections;
+import java.util.List;
+import java.util.UUID;
+import java.util.function.Predicate;
+import java.util.stream.Collectors;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.mockito.InjectMocks;
+import org.mockito.junit.MockitoJUnitRunner;
+
+@RunWith(MockitoJUnitRunner.class)
+public class SystemdUpgradeTest extends UpgradeTaskTest {
+
+  @InjectMocks private SystemdUpgrade systemdUpgrade;
+
+  @Override
+  @Before
+  public void setUp() {
+    super.setUp();
+    setCheckNodesAreSafeToTakeDown(mockClient);
+    systemdUpgrade.setUserTaskUUID(UUID.randomUUID());
+    setUnderReplicatedTabletsMock();
+    setFollowerLagMock();
+  }
+
+  private void mockYbcCommand(List<String> command, String output) {
+    lenient()
+        .when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), eq(command)))
+        .thenReturn(
+            ShellResponse.create(0, ShellResponse.RUN_COMMAND_OUTPUT_PREFIX + "\n" + output));
+  }
+
+  private TaskInfo submitTask(boolean ybcInstalled) {
+    SystemdUpgradeParams taskParams = new SystemdUpgradeParams();
+    taskParams.upgradeOption = UpgradeOption.ROLLING_UPGRADE;
+    taskParams.setYbcInstalled(ybcInstalled);
+    return submitTask(taskParams, TaskType.SystemdUpgrade, commissioner);
+  }
+
+  private static List<Integer> positions(TaskInfo taskInfo, Predicate<TaskInfo> filter) {
+    return taskInfo.getSubTasks().stream()
+        .filter(filter)
+        .map(TaskInfo::getPosition)
+        .sorted()
+        .collect(Collectors.toList());
+  }
+
+  private static Predicate<TaskInfo> runs(List<String> command) {
+    return t ->
+        t.getTaskType() == TaskType.RunNodeCommand
+            && command.get(2).equals(t.getTaskParams().path("command").path(2).asText());
+  }
+
+  // The task's own message names only the failed group; the check's message is on the subtasks.
+  private static String failedSubTaskErrors(TaskInfo taskInfo) {
+    return taskInfo.getSubTasks().stream()
+        .filter(t -> t.getTaskState() == Failure)
+        .map(TaskInfo::getErrorMessage)
+        .collect(Collectors.joining("\n"));
+  }
+
+  private static boolean isSystemdYbcStart(TaskInfo t) {
+    JsonNode params = t.getTaskParams();
+    return t.getTaskType() == TaskType.AnsibleClusterServerCtl
+        && "controller".equals(params.path("process").asText())
+        && "start".equals(params.path("command").asText())
+        && params.path("useSystemd").asBoolean();
+  }
+
+  @Test
+  public void testStopsLeftoverYbcThenStartsOneUnderSystemd() {
+    mockYbcCommand(YbcProcessHelper.killAllCommand(), "YBC_STOPPED:12\nYBC_LEFT:");
+    mockYbcCommand(YbcProcessHelper.waitForSingleCommand(true), "YBC_PIDS:13");
+    TaskInfo taskInfo = submitTask(true);
+    assertEquals(Success, taskInfo.getTaskState());
+
+    int tservers = defaultUniverse.getTServers().size();
+    List<Integer> killAll = positions(taskInfo, runs(YbcProcessHelper.killAllCommand()));
+    List<Integer> starts = positions(taskInfo, SystemdUpgradeTest::isSystemdYbcStart);
+    List<Integer> checks = positions(taskInfo, runs(YbcProcessHelper.waitForSingleCommand(true)));
+    assertEquals(tservers, killAll.size());
+    assertEquals(tservers, starts.size());
+    assertEquals(tservers, checks.size());
+    assertTrue(Collections.max(killAll) < Collections.min(starts));
+    assertTrue(Collections.max(starts) < Collections.min(checks));
+  }
+
+  @Test
+  public void testFailsWhenYbcSurvivesKillAll() {
+    mockYbcCommand(YbcProcessHelper.killAllCommand(), "YBC_STOPPED:12\nYBC_LEFT:12");
+    TaskInfo taskInfo = submitTask(true);
+    assertEquals(Failure, taskInfo.getTaskState());
+    assertThat(taskInfo.getErrorMessage(), containsString("StopLeftoverYbcProcesses"));
+    assertThat(failedSubTaskErrors(taskInfo), containsString("still running"));
+  }
+
+  @Test
+  public void testFailsWhenTwoYbcRunAfterStart() {
+    mockYbcCommand(YbcProcessHelper.killAllCommand(), "YBC_STOPPED:\nYBC_LEFT:");
+    mockYbcCommand(YbcProcessHelper.waitForSingleCommand(true), "YBC_PIDS:13 14");
+    TaskInfo taskInfo = submitTask(true);
+    assertEquals(Failure, taskInfo.getTaskState());
+    assertThat(taskInfo.getErrorMessage(), containsString("CheckSingleYbcProcess"));
+    assertThat(
+        failedSubTaskErrors(taskInfo), containsString("Expected exactly one yb-controller-server"));
+  }
+
+  @Test
+  public void testNoYbcStepsWithoutYbc() {
+    TaskInfo taskInfo = submitTask(false);
+    assertEquals(Success, taskInfo.getTaskState());
+    assertTrue(positions(taskInfo, runs(YbcProcessHelper.killAllCommand())).isEmpty());
+    assertTrue(positions(taskInfo, SystemdUpgradeTest::isSystemdYbcStart).isEmpty());
+  }
+}

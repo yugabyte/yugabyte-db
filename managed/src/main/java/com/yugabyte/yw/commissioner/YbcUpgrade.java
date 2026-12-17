@@ -534,12 +534,14 @@ public class YbcUpgrade {
   }
 
   /**
-   * Stops any yb-controller-server still running after the supervisor's stop: for cron the stop
-   * covers only the PID-file process, for systemd only the unit's cgroup. A leftover old YBC would
-   * otherwise keep running next to the new one, and the version poll and backups would reach
-   * either.
+   * Stops any yb-controller-server still running after the supervisor's stop, which reaches only
+   * the unit's cgroup or the PID-file process. A leftover old YBC would otherwise keep running next
+   * to the new one, and the version poll and backups would reach either.
    */
   private void stopLeftoverYbcProcesses(Universe universe, NodeDetails node) {
+    if (!YbcProcessHelper.canRunOnNode(universe, node)) {
+      return;
+    }
     ShellResponse response =
         nodeUniverseManager.runCommand(
             NodeUniverseContext.of(universe, node, YbcProcessHelper.shellContext()),
@@ -549,6 +551,9 @@ public class YbcUpgrade {
 
   /** Fails unless exactly one yb-controller-server, the new one, runs after the start. */
   private void waitForSingleYbcProcess(Universe universe, NodeDetails node) {
+    if (!YbcProcessHelper.canRunOnNode(universe, node)) {
+      return;
+    }
     ShellResponse response =
         nodeUniverseManager.runCommand(
             NodeUniverseContext.of(universe, node, YbcProcessHelper.shellContext()),

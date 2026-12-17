@@ -4,8 +4,10 @@ package com.yugabyte.yw.common.backuprestore.ybc;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
+import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.ShellProcessContext;
 import com.yugabyte.yw.common.ShellResponse;
+import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.util.Arrays;
 import java.util.Collections;
@@ -17,11 +19,12 @@ import org.apache.commons.lang3.StringUtils;
  * Shell commands that find and stop yb-controller-server processes on a DB node, and checks of
  * their output.
  *
- * <p>Stopping YBC through its supervisor stops only the process that supervisor knows: the PID file
- * for cron, the unit's cgroup for systemd. A second copy, from the cron start race, a manual start
- * or a stop that did not finish, keeps running and shares the YBC port with the next start, so
- * backup polls reach a process that does not have the task. These commands look for every
- * yb-controller-server of the node's YB user instead.
+ * <p>A supervisor's stop reaches only the processes it owns: systemctl stop the unit's cgroup (node
+ * agent stops every server that way, cron universes included), yb-server-ctl.sh stop the PID-file
+ * process. A second copy, from the cron start race, a manual start or a stop that did not finish,
+ * keeps running and shares the YBC port with the next start, so backup polls reach a process that
+ * does not have the task. These commands look for every yb-controller-server of the node's YB user
+ * instead.
  *
  * <p>Each command is {@code bash -c <script>}: node agent and ssh.py join argv with spaces and wrap
  * an element that contains a space in single quotes, so only the script may contain spaces, and it
@@ -47,6 +50,14 @@ public final class YbcProcessHelper {
 
   private static List<String> bashCommand(String script) {
     return ImmutableList.of("bash", "-c", script);
+  }
+
+  /**
+   * False for a local-provider node: its runCommand runs on the YBA host, where one user runs every
+   * node's yb-controller-server, and returns no command output.
+   */
+  public static boolean canRunOnNode(Universe universe, NodeDetails node) {
+    return universe.getCluster(node.placementUuid).userIntent.providerType != CloudType.local;
   }
 
   public static ShellProcessContext shellContext() {

@@ -74,9 +74,9 @@ public class SystemdUpgrade extends UpgradeTaskBase {
           if (taskParams().isYbcInstalled()) {
             createStopServerTasks(nodes.tserversList, ServerType.CONTROLLER, false)
                 .setSubTaskGroupType(getTaskSubGroupType());
-            // The cron stop only stops the PID-file process. Stop every other yb-controller-server
-            // too (a copy from the cron start race, or one that ignored the stop), so none is left
-            // to run next to the systemd one.
+            // The stop reaches only the unit's cgroup (node agent) or the PID-file process
+            // (yb-server-ctl.sh), so a cron-started YBC or a copy from the cron start race survives
+            // it. Stop every yb-controller-server, so none is left to run next to the systemd one.
             createYbcProcessCommandTasks(
                 "StopLeftoverYbcProcesses",
                 nodes.tserversList,
@@ -96,13 +96,23 @@ public class SystemdUpgrade extends UpgradeTaskBase {
               false);
 
           if (taskParams().isYbcInstalled()) {
-            // Configure starts YBC under systemd. Fail the upgrade if more than one is running.
+            // Nothing above starts YBC: configure only rewrites its unit, and the rolling flow
+            // skips
+            // starting processes. Start it under systemd, then require exactly one.
+            createServerControlTasks(
+                    nodes.tserversList,
+                    ServerType.CONTROLLER,
+                    "start",
+                    params -> params.useSystemd = true)
+                .setSubTaskGroupType(getTaskSubGroupType());
+            createWaitForYbcServerTask(nodes.tserversList)
+                .setSubTaskGroupType(getTaskSubGroupType());
             createYbcProcessCommandTasks(
                 "CheckSingleYbcProcess",
                 nodes.tserversList,
-                YbcProcessHelper.waitForSingleCommand(false /* exactlyOne */),
+                YbcProcessHelper.waitForSingleCommand(true /* exactlyOne */),
                 (node, response) ->
-                    YbcProcessHelper.checkSingle(node, response, false /* exactlyOne */));
+                    YbcProcessHelper.checkSingle(node, response, true /* exactlyOne */));
           }
 
           // Persist useSystemd changes
@@ -110,16 +120,19 @@ public class SystemdUpgrade extends UpgradeTaskBase {
         });
   }
 
-  // Runs a YbcProcessHelper command on each node in its own subtask group. Not
-  // createRunNodeCommandTask: that one puts the group with the prechecks in a prechecks-only run,
-  // and these commands stop processes.
+  // Not createRunNodeCommandTask, which labels its group as preflight checks: these commands stop
+  // processes and check the result of the upgrade.
   private void createYbcProcessCommandTasks(
       String name,
       List<NodeDetails> nodes,
       List<String> command,
       BiConsumer<NodeDetails, ShellResponse> check) {
+    Universe universe = getUniverse();
     SubTaskGroup subTaskGroup = createSubTaskGroup(name, getTaskSubGroupType());
     for (NodeDetails node : nodes) {
+      if (!YbcProcessHelper.canRunOnNode(universe, node)) {
+        continue;
+      }
       RunNodeCommand.Params params = new RunNodeCommand.Params();
       params.setUniverseUUID(taskParams().getUniverseUUID());
       params.nodeName = node.getNodeName();
