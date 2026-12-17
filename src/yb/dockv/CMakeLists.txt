@@ -69,6 +69,7 @@ ADD_YB_LIBRARY(
 
 set(YB_TEST_LINK_LIBS yb_common yb_dockv_test_util ${YB_MIN_TEST_LIBS})
 
+ADD_YB_TEST(decimal_special-test)
 ADD_YB_TEST(doc_key-test)
 ADD_YB_TEST(doc_kv_util-test)
 ADD_YB_TEST(doc_vector_id-test)

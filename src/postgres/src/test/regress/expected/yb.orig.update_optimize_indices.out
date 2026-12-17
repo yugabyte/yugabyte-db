@@ -1260,9 +1260,8 @@ SELECT * FROM numeric_table;
 
 -- Casting from NaN to NaN should not cause a change in representation.
 INSERT INTO numeric_table VALUES (3, 'nan', 'NaN', 'naN', 'NaN');
--- Duplicate primary key (row 3 already inserted above).
-INSERT INTO numeric_table VALUES (3, 'nan', 0, 0, 'NaN');
-ERROR:  duplicate key value violates unique constraint "numeric_table_pkey"
+-- Before NUMERIC accepted NaN, row 3 had zero NUMERIC columns; keep that shape as row 4.
+INSERT INTO numeric_table VALUES (4, 'nan', 0, 0, 'NaN');
 -- ('inf'::real - 'inf'::real) produces a different representation of NaN than 'NaN'::real in some
 -- compilers/optimization levels. So the query below updates the index in some cases, but not in others.
 -- Commenting it out to avoid test failures.
@@ -1288,9 +1287,10 @@ SELECT * FROM numeric_table;
  h |   v1    |  v2   |   v3   |   v4    
 ---+---------+-------+--------+---------
  1 | 1.23457 | 12.34 | 1.2347 | 1.23457
+ 4 |     NaN |  0.00 | 0.0000 |     NaN
  2 |     NaN |  0.00 | 0.0000 |     NaN
  3 |     NaN |   NaN |    NaN |     NaN
-(3 rows)
+(4 rows)
 
 -- Test for casting between data types
 CREATE TABLE number_table (h INT PRIMARY KEY, v1 INT, v2 INT4, v3 INT8, v4 FLOAT4, v5 FLOAT8);

@@ -196,8 +196,8 @@ EXPLAIN (ANALYZE, DIST, COSTS OFF) UPDATE numeric_table SET v1 = v1 - 'inf'::rea
 SELECT * FROM numeric_table;
 -- Casting from NaN to NaN should not cause a change in representation.
 INSERT INTO numeric_table VALUES (3, 'nan', 'NaN', 'naN', 'NaN');
--- Duplicate primary key (row 3 already inserted above).
-INSERT INTO numeric_table VALUES (3, 'nan', 0, 0, 'NaN');
+-- Before NUMERIC accepted NaN, row 3 had zero NUMERIC columns; keep that shape as row 4.
+INSERT INTO numeric_table VALUES (4, 'nan', 0, 0, 'NaN');
 -- ('inf'::real - 'inf'::real) produces a different representation of NaN than 'NaN'::real in some
 -- compilers/optimization levels. So the query below updates the index in some cases, but not in others.
 -- Commenting it out to avoid test failures.

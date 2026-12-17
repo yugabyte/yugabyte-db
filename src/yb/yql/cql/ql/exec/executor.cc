@@ -1163,7 +1163,7 @@ Status Executor::GenerateEmptyResult(const PTSelectStmt* tnode) {
   YBqlReadOpPtr select_op(tnode->table()->NewQLSelect(arena()));
   qlexpr::QLRowBlock empty_row_block(tnode->table()->InternalSchema(), {});
   WriteBuffer buffer(1024);
-  empty_row_block.Serialize(select_op->request().client(), &buffer);
+  RETURN_NOT_OK(empty_row_block.Serialize(select_op->request().client(), &buffer));
   select_op->set_rows_data(buffer.ToContinuousBlock());
   result_ = std::make_shared<RowsResult>(select_op.get());
 
@@ -1468,7 +1468,7 @@ Status Executor::ExecPTNode(const PTUpdateStmt *tnode, TnodeContext* tnode_conte
       // Leave the rest of the columns null in this case.
 
       result_ = std::make_shared<RowsResult>(
-          table->name(), columns, result_row_block.SerializeToRefCntSlice());
+          table->name(), columns, VERIFY_RESULT(result_row_block.SerializeToRefCntSlice()));
     } else if (tnode->if_clause() != nullptr) {
       // Return row with [applied] = false.
       std::shared_ptr<std::vector<ColumnSchema>> columns =
@@ -1480,7 +1480,7 @@ Status Executor::ExecPTNode(const PTUpdateStmt *tnode, TnodeContext* tnode_conte
       row.mutable_column(0)->set_bool_value(false);
 
       result_ = std::make_shared<RowsResult>(
-          table->name(), columns, result_row_block.SerializeToRefCntSlice());
+          table->name(), columns, VERIFY_RESULT(result_row_block.SerializeToRefCntSlice()));
     }
 
     return Status::OK();
@@ -1670,7 +1670,7 @@ Status Executor::ExecPTNode(const PTExplainStmt *tnode) {
     }
   }
   result_ = std::make_shared<RowsResult>(
-      explainTable, explainColumns, row_block.SerializeToRefCntSlice());
+      explainTable, explainColumns, VERIFY_RESULT(row_block.SerializeToRefCntSlice()));
   return Status::OK();
 }
 
@@ -2609,7 +2609,7 @@ Status Executor::ProcessOpStatus(const PTDmlStmt* stmt,
         resp.error_message().cdata(), resp.error_message().size());
     // Leave the rest of the columns null in this case.
 
-    op->set_rows_data(result_row_block.SerializeToRefCntSlice());
+    op->set_rows_data(VERIFY_RESULT(result_row_block.SerializeToRefCntSlice()));
     return Status::OK();
   }
 

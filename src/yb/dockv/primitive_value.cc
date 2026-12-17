@@ -105,6 +105,17 @@ namespace {
 
 using VectorEndian = LittleEndian;
 
+// The encoders below have no Status to return, and only call this after
+// IsComparableSpecialEncoding, so a non-sentinel here is a bug rather than bad data.
+KeyEntryType DCheckedDecimalSpecialKeyEntryType(char sentinel, SortOrder sort_order) {
+  auto type = CheckedDecimalSpecialKeyEntryType(sentinel, sort_order);
+  if (PREDICT_FALSE(!type.ok())) {
+    LOG(DFATAL) << type.status();
+    return KeyEntryType::kInvalid;
+  }
+  return *type;
+}
+
 bool IsTrue(ValueEntryType type) {
   return type == ValueEntryType::kTrue;
 }
@@ -494,7 +505,7 @@ Slice EncodedKeyEntryValueImpl(Arena& arena, const PB& value, SortingType sortin
     case QLValuePB::kDecimalValue: {
       const auto& dec = value.decimal_value();
       if (IsComparableSpecialEncoding(dec)) {
-        appender.TypeOnly(DecimalSpecialKeyEntryType(dec[0], sort_order));
+        appender.TypeOnly(DCheckedDecimalSpecialKeyEntryType(dec[0], sort_order));
       } else {
         appender.AppendBigNumber(
             dec, sort_order, KeyEntryType::kDecimal, KeyEntryType::kDecimalDescending);
@@ -2187,7 +2198,7 @@ PrimitiveValue PrimitiveValue::Decimal(const Slice& decimal_str) {
 
 KeyEntryValue KeyEntryValue::Decimal(const Slice& decimal_str, SortOrder sort_order) {
   if (IsComparableSpecialEncoding(decimal_str)) {
-    return KeyEntryValue(DecimalSpecialKeyEntryType(decimal_str[0], sort_order));
+    return KeyEntryValue(DCheckedDecimalSpecialKeyEntryType(decimal_str[0], sort_order));
   }
   KeyEntryValue primitive_value;
   primitive_value.type_ = SELECT_VALUE_TYPE(Decimal, sort_order);

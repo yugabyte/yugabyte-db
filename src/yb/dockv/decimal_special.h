@@ -19,6 +19,8 @@
 
 #include "yb/util/algorithm_util.h"
 #include "yb/util/decimal.h"
+#include "yb/util/result.h"
+#include "yb/util/status_format.h"
 
 namespace yb::dockv {
 
@@ -41,6 +43,17 @@ constexpr KeyEntryType DecimalSpecialKeyEntryType(char sentinel, SortOrder sort_
     default:
       return KeyEntryType::kInvalid;
   }
+}
+
+// As DecimalSpecialKeyEntryType, but a sentinel that is not a decimal special is Corruption, so a
+// caller that has not checked the sentinel cannot encode kInvalid into a key.
+inline Result<KeyEntryType> CheckedDecimalSpecialKeyEntryType(char sentinel, SortOrder sort_order) {
+  const auto type = DecimalSpecialKeyEntryType(sentinel, sort_order);
+  if (type == KeyEntryType::kInvalid) {
+    return STATUS_FORMAT(
+        Corruption, "Not a decimal special sentinel: $0", static_cast<int>(sentinel));
+  }
+  return type;
 }
 
 // The sentinel of a decimal special key entry type, of either sort order. 0 for any other type.

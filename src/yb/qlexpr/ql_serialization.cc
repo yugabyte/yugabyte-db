@@ -30,45 +30,42 @@ namespace yb::qlexpr {
 namespace {
 
 template <class Value>
-void DoSerializeValue(
+Status DoSerializeValue(
     const std::shared_ptr<QLType>& ql_type, QLClient client, const Value& pb,
     WriteBuffer* buffer) {
   CHECK_EQ(client, YQL_CLIENT_CQL);
   if (IsNull(pb)) {
     CQLEncodeLength(-1, buffer);
-    return;
+    return Status::OK();
   }
 
   switch (ql_type->main()) {
     case DataType::INT8:
       CQLEncodeNum(Store8, static_cast<int8_t>(pb.int8_value()), buffer);
-      return;
+      return Status::OK();
     case DataType::INT16:
       CQLEncodeNum(NetworkByteOrder::Store16, static_cast<int16_t>(pb.int16_value()), buffer);
-      return;
+      return Status::OK();
     case DataType::INT32:
       CQLEncodeNum(NetworkByteOrder::Store32, pb.int32_value(), buffer);
-      return;
+      return Status::OK();
     case DataType::INT64:
       CQLEncodeNum(NetworkByteOrder::Store64, pb.int64_value(), buffer);
-      return;
+      return Status::OK();
     case DataType::FLOAT:
       CQLEncodeFloat(NetworkByteOrder::Store32, pb.float_value(), buffer);
-      return;
+      return Status::OK();
     case DataType::DOUBLE:
       CQLEncodeFloat(NetworkByteOrder::Store64, pb.double_value(), buffer);
-      return;
+      return Status::OK();
     case DataType::DECIMAL: {
       auto decimal = util::DecimalFromComparable(pb.decimal_value());
       if (decimal.IsSpecial()) {
-        // Cassandra BigDecimal has no NaN/Infinity encoding, so a special written through YSQL
-        // goes out as an empty value, which drivers read as NULL. Clients that need it should
-        // CAST AS text or double. This is valid data, so warn at a limited rate.
-        YB_LOG_EVERY_N_SECS(WARNING, 60)
-            << "Sending special decimal " << decimal.ToString()
-            << " as an empty value: BigDecimal cannot represent it";
-        CQLEncodeBytes(std::string(), buffer);
-        return;
+        // Cassandra BigDecimal cannot represent NaN or Infinity, which YSQL can write. Fail the
+        // read rather than send a value the driver would misread; CAST AS text or double works.
+        return STATUS_FORMAT(
+            NotSupported, "Unsupported decimal value $0: YCQL DECIMAL cannot represent it; "
+            "CAST it AS text or double", decimal.ToString());
       }
       bool is_out_of_range = false;
       CQLEncodeBytes(decimal.EncodeToSerializedBigDecimal(&is_out_of_range), buffer);
@@ -76,52 +73,52 @@ void DoSerializeValue(
         LOG(DFATAL) << "Out of range: Unable to encode decimal " << decimal.ToString()
                     << " into a BigDecimal serialized representation";
       }
-      return;
+      return Status::OK();
     }
     case DataType::VARINT: {
       CQLEncodeBytes(QLValue::varint_value(pb).EncodeToTwosComplement(), buffer);
-      return;
+      return Status::OK();
     }
     case DataType::STRING:
       CQLEncodeBytes(pb.string_value(), buffer);
-      return;
+      return Status::OK();
     case DataType::BOOL:
       CQLEncodeNum(Store8, static_cast<uint8>(pb.bool_value() ? 1 : 0), buffer);
-      return;
+      return Status::OK();
     case DataType::BINARY:
       CQLEncodeBytes(pb.binary_value(), buffer);
-      return;
+      return Status::OK();
     case DataType::TIMESTAMP: {
       int64_t val = DateTime::AdjustPrecision(QLValue::timestamp_value_pb(pb),
                                               DateTime::kInternalPrecision,
                                               DateTime::CqlInputFormat.input_precision);
       CQLEncodeNum(NetworkByteOrder::Store64, val, buffer);
-      return;
+      return Status::OK();
     }
     case DataType::DATE: {
       CQLEncodeNum(NetworkByteOrder::Store32, pb.date_value(), buffer);
-      return;
+      return Status::OK();
     }
     case DataType::TIME: {
       CQLEncodeNum(NetworkByteOrder::Store64, pb.time_value(), buffer);
-      return;
+      return Status::OK();
     }
     case DataType::INET: {
       CQLEncodeBytes(QLValue::inetaddress_value(pb).ToBytes(), buffer);
-      return;
+      return Status::OK();
     }
     case DataType::JSONB: {
       std::string json;
       common::Jsonb jsonb(AsString(pb.jsonb_value()));
       CHECK_OK(jsonb.ToJsonString(&json));
       CQLEncodeBytes(json, buffer);
-      return;
+      return Status::OK();
     }
     case DataType::UUID: {
       std::string bytes;
       QLValue::uuid_value(pb).ToBytes(&bytes);
       CQLEncodeBytes(bytes, buffer);
-      return;
+      return Status::OK();
     }
     case DataType::TIMEUUID: {
       std::string bytes;
@@ -129,7 +126,7 @@ void DoSerializeValue(
       CHECK_OK(uuid.IsTimeUuid());
       uuid.ToBytes(&bytes);
       CQLEncodeBytes(bytes, buffer);
-      return;
+      return Status::OK();
     }
     case DataType::MAP: {
       const auto& map = pb.map_value();
@@ -142,11 +139,11 @@ void DoSerializeValue(
       auto key_it = map.keys().begin();
       auto value_it = map.values().begin();
       for (int i = 0; i < length; ++i, ++key_it, ++value_it) {
-        SerializeValue(keys_type, client, *key_it, buffer);
-        SerializeValue(values_type, client, *value_it, buffer);
+        RETURN_NOT_OK(SerializeValue(keys_type, client, *key_it, buffer));
+        RETURN_NOT_OK(SerializeValue(values_type, client, *value_it, buffer));
       }
       CQLFinishCollection(start_pos, buffer);
-      return;
+      return Status::OK();
     }
     case DataType::SET: {
       const auto& set = pb.set_value();
@@ -155,10 +152,10 @@ void DoSerializeValue(
       CQLEncodeLength(length, buffer); // number of elements in collection
       const auto& elems_type = ql_type->param_type(0);
       for (auto& elem : set.elems()) {
-        SerializeValue(elems_type, client, elem, buffer);
+        RETURN_NOT_OK(SerializeValue(elems_type, client, elem, buffer));
       }
       CQLFinishCollection(start_pos, buffer);
-      return;
+      return Status::OK();
     }
     case DataType::LIST: {
       const auto& list = pb.list_value();
@@ -167,10 +164,10 @@ void DoSerializeValue(
       CQLEncodeLength(length, buffer);
       const auto& elems_type = ql_type->param_type(0);
       for (auto& elem : list.elems()) {
-        SerializeValue(elems_type, client, elem, buffer);
+        RETURN_NOT_OK(SerializeValue(elems_type, client, elem, buffer));
       }
       CQLFinishCollection(start_pos, buffer);
-      return;
+      return Status::OK();
     }
 
     case DataType::USER_DEFINED_TYPE: {
@@ -185,7 +182,7 @@ void DoSerializeValue(
       for (size_t i = 0; i < ql_type->udtype_field_names().size(); i++) {
         if (key_it != map.keys().end() &&
             implicit_cast<size_t>(key_it->int16_value()) == i) {
-          SerializeValue(ql_type->param_type(i), client, *value_it, buffer);
+          RETURN_NOT_OK(SerializeValue(ql_type->param_type(i), client, *value_it, buffer));
           ++key_it;
           ++value_it;
         } else { // entry not found -> writing null
@@ -194,7 +191,7 @@ void DoSerializeValue(
       }
 
       CQLFinishCollection(start_pos, buffer);
-      return;
+      return Status::OK();
     }
     case DataType::FROZEN: {
       const auto& frozen = pb.frozen_value();
@@ -209,11 +206,11 @@ void DoSerializeValue(
           const auto& values_type = type->params()[1];
           auto elem_it = frozen.elems().begin();
           for (int i = 0; i < length; i++) {
-            SerializeValue(keys_type, client, *elem_it++, buffer);
-            SerializeValue(values_type, client, *elem_it++, buffer);
+            RETURN_NOT_OK(SerializeValue(keys_type, client, *elem_it++, buffer));
+            RETURN_NOT_OK(SerializeValue(values_type, client, *elem_it++, buffer));
           }
           CQLFinishCollection(start_pos, buffer);
-          return;
+          return Status::OK();
         }
         case DataType::SET: FALLTHROUGH_INTENDED;
         case DataType::LIST: {
@@ -222,20 +219,20 @@ void DoSerializeValue(
           CQLEncodeLength(length, buffer); // number of elements in collection
           const auto& elems_type = type->param_type(0);
           for (auto &elem : frozen.elems()) {
-            SerializeValue(elems_type, client, elem, buffer);
+            RETURN_NOT_OK(SerializeValue(elems_type, client, elem, buffer));
           }
           CQLFinishCollection(start_pos, buffer);
-          return;
+          return Status::OK();
         }
         case DataType::USER_DEFINED_TYPE: {
           auto start_pos = CQLStartCollection(buffer);
           int i = 0;
           for (const auto& elem : frozen.elems()) {
-            SerializeValue(type->param_type(i), client, elem, buffer);
+            RETURN_NOT_OK(SerializeValue(type->param_type(i), client, elem, buffer));
             ++i;
           }
           CQLFinishCollection(start_pos, buffer);
-          return;
+          return Status::OK();
         }
 
         default:
@@ -250,10 +247,10 @@ void DoSerializeValue(
       auto start_pos = CQLStartCollection(buffer);
       auto elem_it = tuple.elems().begin();
       for (size_t i = 0; i < num_elems; ++i, ++elem_it) {
-        SerializeValue(ql_type->param_type(i), client, *elem_it, buffer);
+        RETURN_NOT_OK(SerializeValue(ql_type->param_type(i), client, *elem_it, buffer));
       }
       CQLFinishCollection(start_pos, buffer);
-      return;
+      return Status::OK();
     }
 
     QL_UNSUPPORTED_TYPES_IN_SWITCH:
@@ -265,20 +262,21 @@ void DoSerializeValue(
   }
 
   LOG(FATAL) << "Internal error: unsupported type " << ql_type->ToString();
+  return STATUS_FORMAT(InternalError, "Unsupported type $0", ql_type->ToString());
 }
 
 } // namespace
 
-void SerializeValue(
+Status SerializeValue(
     const std::shared_ptr<QLType>& ql_type, QLClient client, const QLValuePB& pb,
     WriteBuffer* buffer) {
-  DoSerializeValue(ql_type, client, pb, buffer);
+  return DoSerializeValue(ql_type, client, pb, buffer);
 }
 
-void SerializeValue(
+Status SerializeValue(
     const std::shared_ptr<QLType>& ql_type, QLClient client, const LWQLValuePB& pb,
     WriteBuffer* buffer) {
-  DoSerializeValue(ql_type, client, pb, buffer);
+  return DoSerializeValue(ql_type, client, pb, buffer);
 }
 
 }  // namespace yb::qlexpr

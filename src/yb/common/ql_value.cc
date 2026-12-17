@@ -54,24 +54,18 @@ using common::Jsonb;
 namespace {
 
 int CompareDecimalEncoding(const Slice& lhs, const Slice& rhs) {
-  // Specials use reserved sentinels that are not byte-ordered relative to finite encodings.
-  // Compare sentinels directly so we never decode a finite decimal on this hot path.
-  // Sentinel order ('A' < 'N' < 'P') matches PostgreSQL: -Infinity < Infinity < NaN.
-  const bool lhs_special = Decimal::IsComparableSpecialEncoding(lhs);
-  const bool rhs_special = Decimal::IsComparableSpecialEncoding(rhs);
-
-  if (lhs_special && rhs_special) {
-    return OrderingToInt(static_cast<uint8_t>(lhs[0]) <=> static_cast<uint8_t>(rhs[0]));
+  // Decode rather than compare bytes: the NaN / Infinity sentinels are not byte-ordered relative to
+  // finite encodings, and Decimal::CompareTo is the one definition of PostgreSQL's order.
+  Decimal lhs_decimal, rhs_decimal;
+  auto lhs_status = lhs_decimal.DecodeFromComparable(lhs);
+  auto rhs_status = rhs_decimal.DecodeFromComparable(rhs);
+  if (PREDICT_FALSE(!lhs_status.ok() || !rhs_status.ok())) {
+    // The byte compare used before specials existed; it never failed on malformed bytes.
+    LOG(DFATAL) << "Cannot decode decimal for comparison: "
+                << (lhs_status.ok() ? rhs_status : lhs_status);
+    return lhs.compare(rhs);
   }
-  if (lhs_special) {
-    // -Infinity is less than any finite; Infinity and NaN are greater.
-    return lhs[0] == util::kDecimalNegInfinitySentinel ? -1 : 1;
-  }
-  if (rhs_special) {
-    return rhs[0] == util::kDecimalNegInfinitySentinel ? 1 : -1;
-  }
-  // Finite comparable encodings are byte-ordered.
-  return lhs.compare(rhs);
+  return lhs_decimal.CompareTo(rhs_decimal);
 }
 
 }  // namespace
