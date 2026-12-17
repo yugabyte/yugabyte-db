@@ -497,6 +497,26 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
     }
   }
 
+  /**
+   * Java twin of WaitForListenNotifyBootstrap (libpq_utils.h): waits until the master's
+   * LISTEN/NOTIFY bootstrap has created pg_yb_notifications and its publication in yb_system.
+   * NOTE: this covers only the first run. A restarted master re-runs the bootstrap as a no-op, and
+   * this returns at once because the publication exists. A recreated cluster starts a first run.
+   */
+  protected void waitForListenNotifyBootstrap() throws Exception {
+    TestUtils.waitFor(() -> {
+      // A failed connect or query means yb_system is not up yet.
+      try (Connection c = getConnectionBuilder().withDatabase("yb_system").connect();
+          Statement s = c.createStatement()) {
+        return s.executeQuery(
+            "SELECT 1 FROM pg_publication"
+            + " WHERE pubname = 'pg_yb_notifications_publication'").next();
+      } catch (Exception e) {
+        return false;
+      }
+    }, 60000);
+  }
+
   public void verifyClusterAcceptsPGConnections(long timeoutMs) throws Exception {
     if (!pg_connection_check_after_startup) {
       return;
@@ -2329,13 +2349,28 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
   }
 
   static final Pattern roundtrips_pattern = Pattern.compile("Storage Read Requests: (\\d+)\\s*$");
+  static final Pattern storage_read_ops_pattern = Pattern.compile("Storage Read Ops: (\\d+)\\s*$");
+  static final Pattern storage_rows_scanned_pattern =
+      Pattern.compile("Storage Rows Scanned: (\\d+)\\s*$");
 
   protected Long getNumStorageRoundtrips(Statement stmt, String query) throws Exception {
+    return getExplainDistMetric(stmt, query, roundtrips_pattern);
+  }
+
+  protected Long getNumStorageReadOps(Statement stmt, String query) throws Exception {
+    return getExplainDistMetric(stmt, query, storage_read_ops_pattern);
+  }
+
+  protected Long getNumStorageRowsScanned(Statement stmt, String query) throws Exception {
+    return getExplainDistMetric(stmt, query, storage_rows_scanned_pattern);
+  }
+
+  private Long getExplainDistMetric(Statement stmt, String query, Pattern pattern)
+      throws Exception {
     try (ResultSet rs = stmt.executeQuery(
         "EXPLAIN (ANALYZE, DIST, COSTS OFF, TIMING OFF) " + query)) {
       while (rs.next()) {
-        String line = rs.getString(1);
-        Matcher m = roundtrips_pattern.matcher(line);
+        Matcher m = pattern.matcher(rs.getString(1));
         if (m.find()) {
           return Long.parseLong(m.group(1));
         }

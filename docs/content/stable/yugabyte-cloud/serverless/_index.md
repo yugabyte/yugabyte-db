@@ -25,9 +25,8 @@ A Serverless Postgres cluster includes the following features:
 
 - An isolated PostgreSQL database for each application or tenant.
 - Zero-copy branching.
-- Resource isolation between tenants.
 
-Your organization has a single account for serverless clusters, created when you create your first Serverless Postgres cluster. YugabyteDB Aeon prepares the environment and the shared pool for you.
+Your organization has a single account for serverless clusters, created when you create your first Serverless Postgres cluster.
 
 Serverless Postgres is free to start, and includes 2 vCPU, 16 GiB RAM, and 100 GiB storage.
 
@@ -46,6 +45,12 @@ This allowance is shared by every cluster in the account. To use larger sizes, c
     body="Add branches, add compute endpoints, and resize compute."
     href="manage/"
     icon="fa-thin fa-sliders">}}
+
+  {{<index/item
+    title="AMP MCP Server"
+    body="Manage clusters from an AI client such as Claude Code."
+    href="mcp-server-amp/"
+    icon="fa-thin fa-robot">}}
 
 {{</index/block>}}
 

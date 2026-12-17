@@ -27,7 +27,7 @@ DEFINE_RUNTIME_bool(ysql_clone_disable_connections, true,
 
 DEFINE_RUNTIME_bool(ysql_clone_copy_pg_statistics, true,
                     "When true, clone operations include pg_statistic data by passing "
-                    "--with-statistics to ysql_dump.");
+                    "--statistics to ysql_dump.");
 
 namespace yb {
 
@@ -64,6 +64,12 @@ namespace {
 // correct identifier escaping.
 constexpr const char* kConnectLinePrefix = "\\connect ";
 
+// Passes the database name as a quoted conninfo value so that ysql_dump/ysqlsh and libpq read it
+// literally whatever characters it contains.
+std::string DbNameArg(const std::string& db_name) {
+  return "--dbname=" + pgwrapper::PqDbNameConnStr(db_name);
+}
+
 std::string MakeAllowConnectionsString(const std::string& new_db, bool allow_connections) {
   return Format(
       "SET yb_non_ddl_txn_for_sys_tables_allowed = true;\n"
@@ -79,13 +85,18 @@ Result<std::string> YsqlDumpRunner::DumpSchemaAsOfTime(
     const std::string& target_owner,
     const std::optional<HybridTime>& read_time) {
   std::vector<std::string> args = {
-      "--schema-only", "--serializable-deferrable", "--create", "--include-yb-metadata",
-      "--dump-role-checks", db_name};
+      "--serializable-deferrable", "--create", "--include-yb-metadata",
+      "--dump-role-checks", DbNameArg(db_name)};
   if (read_time.has_value()) {
     args.push_back("--read-time=" + std::to_string(read_time->GetPhysicalValueMicros()));
   }
   if (FLAGS_ysql_clone_copy_pg_statistics) {
-    args.push_back("--with-statistics");
+    // --no-data (not --schema-only): ysql_dump rejects --statistics combined with --schema-only;
+    // --no-data dumps schema + statistics while still excluding table data.
+    args.push_back("--no-data");
+    args.push_back("--statistics");
+  } else {
+    args.push_back("--schema-only");
   }
   // Identifier rewriting is performed by ysql_dump itself (via fmtId for OWNER TO clauses and
   // appendPsqlMetaConnect for \connect lines), so the values passed here are raw names. No
@@ -158,7 +169,7 @@ Result<std::string> YsqlshRunner::ExecuteSqlScript(
     args.push_back("--username=" + connect_as_user);
   }
   if (!connect_to_database.empty()) {
-    args.push_back("--dbname=" + connect_to_database);
+    args.push_back(DbNameArg(connect_to_database));
   }
   return this->Run(args);
 }

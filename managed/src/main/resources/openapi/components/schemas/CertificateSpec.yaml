@@ -6,9 +6,11 @@ required:
   - cert_type
 properties:
   label:
-    description: 'Name of the certificate, unique within the customer. A generated CA also uses it as its subject CN.'
+    description: 'Name of the certificate, unique within the customer. A generated CA also uses it as its subject CN. Letters, digits, ''.'', ''_'' and ''-'', starting with a letter or digit.'
     type: string
+    maxLength: 200
     minLength: 1
+    pattern: '^[A-Za-z0-9][A-Za-z0-9._-]*$'
   cert_type:
     $ref: "./CertificateType.yaml"
   cert_content:

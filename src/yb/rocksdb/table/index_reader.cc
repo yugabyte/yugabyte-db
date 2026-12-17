@@ -13,6 +13,10 @@
 
 #include "yb/rocksdb/table/index_reader.h"
 
+#include <optional>
+
+#include "yb/gutil/casts.h"
+
 #include "yb/rocksdb/table/block_based_table_factory.h"
 #include "yb/rocksdb/table/block_based_table_internal.h"
 #include "yb/rocksdb/table/iterator_wrapper.h"
@@ -20,6 +24,7 @@
 #include "yb/util/flags.h"
 #include "yb/util/slice.h"
 #include "yb/util/status_format.h"
+#include "yb/util/strongly_typed_bool.h"
 
 DEFINE_RUNTIME_bool(rocksdb_multi_level_index_range_cache_enabled, true,
     "Enable per-iterator caching of the bottom-level (leaf) index block's internal key range. "
@@ -229,14 +234,12 @@ namespace {
 
 using BlockIteratorWrapper = IteratorWrapperBase<BlockIter, /* kSkipLastEntry = */ false>;
 using BlockBoundaryRestarts = std::pair<uint32_t, uint32_t>;
+YB_STRONGLY_TYPED_BOOL(IsIndexBlock);
 
-// Get the bounding restarts of an index or data block, restricted to the inclusive bounds
-// [lower_bound_key, upper_bound_key]. Bounds are resolved at restart granularity: the
-// returned restarts are the ones holding the boundary entries, so with a restart interval greater
-// than 1 the first restart can start below lower_bound_key. Empty range (no key >= lower_bound_key,
-// or no key <= upper_bound_key) is signaled by second < first.
+// Get the bounding restarts of an index or data block.
 Result<BlockBoundaryRestarts> GetBlockBoundaryRestarts(
-    BlockIter* block_iter, Slice lower_bound_key, Slice upper_bound_key = Slice{}) {
+    BlockIter* block_iter, IsIndexBlock is_index_block, Slice lower_bound_key,
+    Slice upper_bound_key = Slice{}) {
   if (DCHECK_NOTNULL(block_iter)->GetNumRestarts() == 0) {
     // Not possible to have less than 1 restart at all, refer to the BlockBuilder's constructor.
     return STATUS(Corruption, "Restarts number cannot be zero, this might be a data corruption!");
@@ -274,13 +277,14 @@ Result<BlockBoundaryRestarts> GetBlockBoundaryRestarts(
     return restarts;
   }
 
-  // Seek lands on the first entry >= upper_bound_key under the block's comparator, so the only
-  // question left is whether it *is* the bound -- and comparator-equality is byte-equality for
-  // internal keys, hence compare() != 0 rather than an icmp call. Past the end of the block, the
-  // whole block qualifies.
+  // Seek lands on the first entry >= upper_bound_key under the block's comparator. In an index
+  // block that entry qualifies (see above). In a data block the only question left is whether it
+  // *is* the bound -- and comparator-equality is byte-equality for internal keys, hence compare()
+  // != 0 rather than an icmp call. Past the end of the block, the whole block qualifies.
   block_iter->Seek(upper_bound_key);
   RETURN_NOT_OK_PREPEND(block_iter->status(), "Failed to seek to upper bound entry");
-  if (block_iter->Valid() && block_iter->key().compare(upper_bound_key) != 0) {
+  if (!is_index_block && block_iter->Valid() &&
+      block_iter->key().compare(upper_bound_key) != 0) {
     block_iter->Prev();
     RETURN_NOT_OK_PREPEND(block_iter->status(), "Failed to step back from upper bound entry");
     if (!block_iter->Valid()) {
@@ -304,6 +308,66 @@ Result<Slice> GetValueAtRestartIndex(BlockIter* block_iter, uint32_t restart_idx
     return STATUS(InternalError, "Failed to seek");
   }
   return block_iter->value();
+}
+
+// Returns the IndexValue::cumulative_entry_count stored in the upper-level SST index entry `iter`
+// is positioned on.
+Result<uint64_t> GetCumulativeEntryCount(const BlockIterWrapper& iter) {
+  RETURN_NOT_OK(iter.status());
+  if (!iter.Valid()) {
+    // An empty upper-level index block, which only a corrupt file has.
+    return STATUS(Corruption, "Expected a valid SST index entry");
+  }
+  IndexValue index_value;
+  Slice value = iter.value();
+  RETURN_NOT_OK(index_value.DecodeFrom(&value));
+  if (!index_value.cumulative_entry_count.has_value()) {
+    return STATUS(NotSupported, "SST index entry has no cumulative entry count");
+  }
+  return *index_value.cumulative_entry_count;
+}
+
+// The cumulative entry counts of an upper-level index entry.
+struct CumulativeEntryCounts {
+  // The count of the entry before it in its index block, or nullopt if it is the block's first.
+  std::optional<uint64_t> before;
+  uint64_t through;
+};
+
+// Positions `iter`, which is over an upper-level index block, on the first entry whose cumulative
+// entry count is greater than `position`, and returns its counts. Returns nullopt and leaves `iter`
+// invalid if no entry qualifies.
+Result<std::optional<CumulativeEntryCounts>> SeekToCumulativeEntryCount(
+    BlockIterWrapper* iter, uint64_t position) {
+  // Binary search over restart points, which hold full entries, then scan within the interval.
+  uint32_t lo = 0;
+  uint32_t hi = iter->iter()->GetNumRestarts();
+  while (lo < hi) {
+    const auto mid = lo + (hi - lo) / 2;
+    iter->SeekToRestart(mid);
+    if (VERIFY_RESULT(GetCumulativeEntryCount(*iter)) > position) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  std::optional<uint64_t> before;
+  if (lo == 0) {
+    iter->SeekToFirst();
+  } else {
+    iter->SeekToRestart(lo - 1);
+    before = VERIFY_RESULT(GetCumulativeEntryCount(*iter));
+    iter->Next();
+  }
+  for (; iter->Valid(); iter->Next()) {
+    const auto count = VERIFY_RESULT(GetCumulativeEntryCount(*iter));
+    if (count > position) {
+      return std::make_optional(CumulativeEntryCounts{.before = before, .through = count});
+    }
+    before = count;
+  }
+  RETURN_NOT_OK(iter->status());
+  return std::optional<CumulativeEntryCounts>();
 }
 
 }  // namespace
@@ -400,6 +464,138 @@ class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase 
     );
   }
 
+  // Descends to the bottom-level entry at `position` using the counts in upper-level entries,
+  // reading one index block per level. Each upper level is left on the entry whose child index
+  // block is loaded below it, so Next/Prev and the Seek fast path work afterwards. A single-level
+  // index needs no counts: `position` is a restart index of its only index block. Returns
+  // NotSupported for an upper-level entry without IndexValue::cumulative_entry_count, or a
+  // single-level index whose entries share restart points (index_block_restart_interval > 1), and
+  // Corruption when an index block doesn't match its parent's count.
+  Result<const KeyValueEntry&> SeekToPosition(uint64_t position) override {
+    if (num_levels_ == 1) {
+      const auto num_entries = VERIFY_RESULT(SingleLevelNumEntries());
+      auto* iter = bottom_level_iter_;
+      bottommost_positioned_iter_ = iter;
+      if (position < num_entries) {
+        iter->SeekToRestart(narrow_cast<uint32_t>(position));
+      } else {
+        // Past the end: step off the last entry, if there is one, so the iterator is invalid.
+        iter->SeekToLast();
+        if (iter->Valid()) {
+          iter->Next();
+        }
+      }
+      RETURN_NOT_OK(iter->status());
+      return Entry();
+    }
+    // Past the end is only expected at the top level; below it, an index block that doesn't match
+    // its parent's count is corrupt.
+    const auto fail_count_mismatch = [this, position]() -> Result<const KeyValueEntry&> {
+      const auto status = STATUS_FORMAT(
+          Corruption, "Index block doesn't match its parent's entry count, position: $0", position);
+      SaveError(status);
+      return status;
+    };
+    uint64_t entries_before = 0;
+    uint64_t num_entries = 0;
+    auto* iter = iter_.data();
+    bottommost_positioned_iter_ = iter;
+    while (iter < bottom_level_iter_) {
+      const auto counts_result = SeekToCumulativeEntryCount(iter, position);
+      if (!counts_result.ok()) {
+        // NotSupported (a file without counts) doesn't break the iterator, so it isn't saved and
+        // Seek still works.
+        if (!counts_result.status().IsNotSupported()) {
+          SaveError(counts_result.status());
+        }
+        return counts_result.status();
+      }
+      const auto& counts = *counts_result;
+      if (!counts) {
+        return iter == iter_.data() ? Entry() : fail_count_mismatch();
+      }
+      // The first entry of an index block starts where the block does.
+      if (counts->before) {
+        entries_before = *counts->before;
+      }
+      // Holds by construction, even for corrupt counts: SeekToCumulativeEntryCount only returns a
+      // count above `position`, and only counts at or below it before that.
+      RSTATUS_DCHECK_GT(
+          counts->through, entries_before, Corruption,
+          "Cumulative entry count isn't above the count before the block");
+      num_entries = counts->through - entries_before;
+      InitSubIterator(iter);
+      ++iter;
+      bottommost_positioned_iter_ = iter;
+    }
+    RETURN_NOT_OK(iter->status());
+    const auto leaf_status = CheckLeafEntryCount(iter, num_entries);
+    if (!leaf_status.ok()) {
+      // The bottom-level index block is loaded but not positioned, so leave the iterator invalid.
+      // It can still be repositioned with Seek.
+      bottommost_positioned_iter_ = iter - 1;
+      return leaf_status;
+    }
+    iter->SeekToRestart(narrow_cast<uint32_t>(position - entries_before));
+    RETURN_NOT_OK(iter->status());
+    return iter->Valid() ? Entry() : fail_count_mismatch();
+  }
+
+  // Returns the position of the entry Seek(target) lands on, counting all bottom-level entries in
+  // the file, or the number of entries if Seek goes past the last one. Leaves the iterator where
+  // Seek put it. Each upper-level entry stores the count through the end of its child block, so
+  // the entries before a bottom-level block are counted on the closest earlier entry at any upper
+  // level, or 0 if there is none.
+  Result<uint64_t> PositionOf(Slice target) override {
+    Seek(target);
+    // On a prefix miss Seek skips the search, so the position would be wrong.
+    if (index_iterator_state_->check_prefix_may_match) {
+      return STATUS(NotSupported, "PositionOf() requires an index without prefix checks");
+    }
+    RETURN_NOT_OK(status());
+    // As in SeekToPosition, status() keeps reporting errors other than NotSupported.
+    const auto save_error = [this](Result<uint64_t> result) {
+      if (!result.ok() && !result.status().IsNotSupported()) {
+        SaveError(result.status());
+      }
+      return result;
+    };
+    if (num_levels_ == 1) {
+      const auto num_entries = VERIFY_RESULT(SingleLevelNumEntries());
+      return Valid() ? bottom_level_iter_->iter()->GetCurrentRestart() : num_entries;
+    }
+    if (!Valid()) {
+      // Every entry is below `target`, so the position is the file's entry count, stored on the
+      // last top-level entry. Moving only the top level leaves the iterator invalid, as Seek did.
+      iter_[0].SeekToLast();
+      return save_error(GetCumulativeEntryCount(iter_[0]));
+    }
+
+    uint64_t entries_before = 0;
+    for (auto level = num_levels_ - 1; level > 0; --level) {
+      auto& iter = iter_[level - 1];
+      iter.Prev();
+      if (iter.Valid()) {
+        auto count = save_error(GetCumulativeEntryCount(iter));
+        iter.Next();
+        entries_before = VERIFY_RESULT(std::move(count));
+        break;
+      }
+      iter.SeekToFirst();
+    }
+    const auto entries_through =
+        VERIFY_RESULT(save_error(GetCumulativeEntryCount(*(bottom_level_iter_ - 1))));
+    if (entries_through < entries_before) {
+      const auto status = STATUS_FORMAT(
+          Corruption, "Cumulative entry counts decrease, entries before: $0, entries through: $1",
+          entries_before, entries_through);
+      SaveError(status);
+      return status;
+    }
+    RETURN_NOT_OK(CheckLeafEntryCount(bottom_level_iter_, entries_through - entries_before));
+    return entries_before + bottom_level_iter_->iter()->GetCurrentRestart();
+  }
+
   const KeyValueEntry& Entry() const override {
     if (bottommost_positioned_iter_ == bottom_level_iter_) {
       return bottom_level_iter_->Entry();
@@ -466,11 +662,14 @@ class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase 
       //   2. The middle key is obtained from a data block, where the default interval is 16
       // We should add checks for the index block restart interval and handle data blocks better.
 
+      // Levels 0 to num_levels_ - 1 hold index blocks; level num_levels_ holds the data block.
+      const auto is_index_block = IsIndexBlock(cur_level < num_levels_);
+
       // Find the bounding restarts for the main block. The main block should contain the lower
       // bound (the index routed us here); if it does not qualify under the upper bound either
       // (second < first), there is no midpoint in this range.
-      const auto main_bounds = VERIFY_RESULT(
-          GetBlockBoundaryRestarts(main_block_iter, lower_bound_key, upper_bound_key));
+      const auto main_bounds = VERIFY_RESULT(GetBlockBoundaryRestarts(
+          main_block_iter, is_index_block, lower_bound_key, upper_bound_key));
       if (main_bounds.second < main_bounds.first) {
         return STATUS(Incomplete, "No qualifying entries in range for middle key");
       }
@@ -483,9 +682,12 @@ class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase 
       if (aux_block_iter) {
         // The aux block sits entirely above the main block, so the lower bound is satisfied by
         // construction but the upper bound is not -- counting the whole block would inflate
-        // num_total_entries and let the midpoint land above upper_bound_key.
+        // num_total_entries and let the midpoint land above upper_bound_key. The descent below
+        // takes the aux block from the last qualifying entry of the level above, so it never lies
+        // wholly above upper_bound_key; only a data block can come up empty.
         aux_bounds =
-            VERIFY_RESULT(GetBlockBoundaryRestarts(aux_block_iter, Slice{}, upper_bound_key));
+            VERIFY_RESULT(GetBlockBoundaryRestarts(
+                aux_block_iter, is_index_block, Slice{}, upper_bound_key));
         if (aux_bounds.second < aux_bounds.first) {
           // Nothing in the aux block qualifies. Drop it so the midpoint selection and the descent
           // below behave as if there were no aux block at all.
@@ -572,6 +774,52 @@ class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase 
  private:
   void SaveError(const Status& s) {
     if (status_.ok() && !s.ok()) status_ = s;
+  }
+
+  // Checks that the index block in `leaf` has one restart point for each of the `num_entries` its
+  // parent's counts give it, which holds since counts are only written with
+  // index_block_restart_interval = 1. Corruption (saved) if not.
+  Status CheckLeafEntryCount(BlockIterWrapper* leaf, uint64_t num_entries) {
+    const uint64_t num_restarts = leaf->iter()->GetNumRestarts();
+    if (num_restarts == num_entries) {
+      return Status::OK();
+    }
+    const auto status = STATUS_FORMAT(
+        Corruption,
+        "Index block doesn't match its parent's entry count, entries: $0, restart points: $1",
+        num_entries, num_restarts);
+    SaveError(status);
+    return status;
+  }
+
+  // For a single-level index: the number of entries. NotSupported if entries share restart points
+  // (index_block_restart_interval > 1), so that a restart index isn't an entry's position. A
+  // single-level index has no counts to signal that, so its index block is checked here. Uses its
+  // own iterator over the index block, so the shared one stays where it is.
+  Result<uint64_t> SingleLevelNumEntries() {
+    DCHECK_EQ(num_levels_, 1);
+    BlockIter iter;
+    top_level_index_block_->NewIndexBlockIterator(comparator_, &iter);
+    iter.SeekToFirst();
+    if (!iter.Valid()) {
+      if (!iter.status().ok()) {
+        SaveError(iter.status());
+        return iter.status();
+      }
+      // An empty block still has one restart point.
+      return 0;
+    }
+    // The block builder uses one interval for the whole index block, so the second entry decides.
+    iter.Next();
+    if (!iter.status().ok()) {
+      SaveError(iter.status());
+      return iter.status();
+    }
+    // TODO(#40378): support index_block_restart_interval > 1.
+    if (iter.Valid() && iter.GetCurrentRestart() != 1) {
+      return STATUS(NotSupported, "Positions require index_block_restart_interval = 1");
+    }
+    return iter.GetNumRestarts();
   }
 
   void SetSubIterator(BlockIterWrapper* iter_wrapper, BlockIter* iter) {

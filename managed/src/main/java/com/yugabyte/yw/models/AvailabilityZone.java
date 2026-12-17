@@ -315,6 +315,16 @@ public class AvailabilityZone extends Model {
                     BAD_REQUEST, "Invalid AvailabilityZone UUID: " + zoneUuid));
   }
 
+  /** Returns the zone if it belongs to a provider of the given customer, else BAD_REQUEST. */
+  public static AvailabilityZone getOrBadRequest(UUID customerUuid, UUID zoneUuid) {
+    return maybeGet(zoneUuid)
+        .filter(az -> customerUuid.equals(az.getProvider().getCustomerUUID()))
+        .orElseThrow(
+            () ->
+                new PlatformServiceException(
+                    BAD_REQUEST, "Invalid AvailabilityZone UUID: " + zoneUuid));
+  }
+
   // TODO getOrNull should be replaced by maybeGet or getOrBadRequest
   @Deprecated
   public static AvailabilityZone get(UUID zoneUuid) {

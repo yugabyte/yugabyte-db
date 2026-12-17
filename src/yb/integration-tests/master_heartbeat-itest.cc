@@ -27,6 +27,8 @@
 #include "yb/common/common_net.h"
 #include "yb/common/common_types.pb.h"
 
+#include "yb/consensus/raft_consensus.h"
+
 #include "yb/gutil/casts.h"
 
 #include "yb/integration-tests/cluster_itest_util.h"
@@ -35,6 +37,7 @@
 #include "yb/integration-tests/yb_table_test_base.h"
 
 #include "yb/master/catalog_entity_info.h"
+#include "yb/master/catalog_manager.h"
 #include "yb/master/catalog_manager_if.h"
 #include "yb/master/master-test-util.h"
 #include "yb/master/master.h"
@@ -43,15 +46,20 @@
 #include "yb/master/master_cluster_client.h"
 #include "yb/master/master_heartbeat.proxy.h"
 #include "yb/master/master_types.pb.h"
+#include "yb/master/scoped_leader_shared_lock.h"
 #include "yb/master/ts_descriptor.h"
 #include "yb/master/ts_manager.h"
 
 #include "yb/rpc/messenger.h"
 #include "yb/rpc/proxy.h"
 #include "yb/rpc/rpc_controller.h"
+#include "yb/tablet/tablet.h"
+#include "yb/tablet/tablet_peer.h"
 
 #include "yb/tserver/mini_tablet_server.h"
 #include "yb/tserver/tablet_server.h"
+#include "yb/tserver/ts_tablet_manager.h"
+#include "yb/tserver/tserver_types.pb.h"
 #include "yb/tserver/tserver_service.proxy.h"
 
 #include "yb/util/backoff_waiter.h"
@@ -68,6 +76,7 @@ DECLARE_bool(enable_load_balancing);
 DECLARE_int32(heartbeat_interval_ms);
 DECLARE_int32(raft_heartbeat_interval_ms);
 DECLARE_bool(TEST_pause_before_remote_bootstrap);
+DECLARE_bool(TEST_skip_election_when_fail_detected);
 DECLARE_bool(TEST_tserver_disable_heartbeat);
 DECLARE_int32(committed_config_change_role_timeout_sec);
 DECLARE_string(TEST_master_universe_uuid);
@@ -85,6 +94,8 @@ DECLARE_int32(tserver_heartbeat_metrics_interval_ms);
 DECLARE_int32(tablet_report_limit);
 DECLARE_int32(replication_factor);
 DECLARE_uint64(TEST_inject_latency_during_tablet_report_ms);
+DECLARE_bool(enable_tiered_storage);
+DECLARE_int32(tier_migration_reconcile_interval_sec);
 DECLARE_bool(master_enable_deleted_tablet_cleanup);
 DECLARE_int32(tablet_creation_timeout_ms);
 DECLARE_bool(TEST_do_not_start_election_test_only);
@@ -576,8 +587,14 @@ TEST_F(MasterHeartbeatITest, PopulateHeartbeatResponseWhenRegistrationRequired) 
   ASSERT_OK(heartbeat_proxy.TSHeartbeat(hb_req, &hb_resp, &rpc));
   ASSERT_FALSE(hb_resp.has_error()) << StatusFromPB(hb_resp.error().status());
   ASSERT_TRUE(hb_resp.needs_reregister());
+  ASSERT_TRUE(hb_resp.needs_full_tablet_report());
   ASSERT_GT(hb_resp.snapshots_info().schedules_size(), 0);
   ASSERT_EQ(hb_resp.snapshots_info().schedules(0).id(), resp.snapshot_schedule_id());
+  ASSERT_FALSE(hb_resp.has_xcluster_guarded_info());
+  ASSERT_FALSE(hb_resp.has_xcluster_guarded_lease_duration_ms());
+  ASSERT_FALSE(hb_resp.has_tablet_report_limit());
+  ASSERT_FALSE(hb_resp.has_deprecated_oid_cache_invalidations_count());
+  ASSERT_EQ(hb_resp.tservers_size(), 0);
 }
 
 class MasterHeartbeatITestOneTServer : public YBMiniClusterTestBase<MiniCluster> {
@@ -681,6 +698,83 @@ TEST_F(MasterHeartbeatITestOneTServer, FullReportContinutation) {
     // The continuation should succeed and the full report should be complete.
     ASSERT_FALSE(resp.needs_full_tablet_report());
   }
+}
+
+class MasterHeartbeatITestThreeMasters : public YBMiniClusterTestBase<MiniCluster> {
+  void SetUp() override {
+    YBMiniClusterTestBase<MiniCluster>::SetUp();
+    MiniClusterOptions opts;
+    opts.num_tablet_servers = 1;
+    opts.num_masters = 3;
+    cluster_ = std::make_unique<MiniCluster>(opts);
+    ASSERT_OK(cluster_->Start());
+  }
+};
+
+// CheckLeaderRoleAndReadyTerm passes on the leader, and fails on a master that loses leadership
+// while it holds the leader lock.
+TEST_F(MasterHeartbeatITestThreeMasters, LeaderRoleAndReadyTermFollowsLeadership) {
+  // The test's leader is master 0: the mini cluster's simulated network does not let the TServer
+  // reach the third master, and the cluster check at teardown hangs if that one is the leader.
+  ASSERT_OK(cluster_->StepDownMasterLeaderAndWaitForNewLeader(
+      cluster_->mini_master(0)->permanent_uuid()));
+
+  // No master starts an election on its own, so the leader changes only when the test does it.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_skip_election_when_fail_detected) = true;
+
+  auto check_all_masters = [this](master::MiniMaster* leader) {
+    ASSERT_OK(leader->master()->WaitUntilCatalogManagerIsLeaderAndReadyForTests());
+    for (size_t i = 0; i < cluster_->num_masters(); ++i) {
+      auto* mini_master = cluster_->mini_master(i);
+      SCOPED_LEADER_SHARED_LOCK(l, &mini_master->catalog_manager_impl());
+      if (mini_master != leader) {
+        // A follower's lock is not held, so the check must not be called.
+        ASSERT_FALSE(l.IsInitializedAndIsLeader());
+        continue;
+      }
+      ASSERT_TRUE(l.IsInitializedAndIsLeader());
+      ASSERT_OK(mini_master->catalog_manager_impl().CheckLeaderRoleAndReadyTerm());
+      ASSERT_OK(mini_master->catalog_manager().CheckIsLeaderAndReady());
+    }
+  };
+
+  auto* leader = ASSERT_RESULT(cluster_->GetLeaderMiniMaster());
+  ASSERT_NO_FATALS(check_all_masters(leader));
+
+  {
+    // Held across the step-down, like a heartbeat that started while this master was the leader.
+    SCOPED_LEADER_SHARED_LOCK(l, &leader->catalog_manager_impl());
+    ASSERT_TRUE(l.IsInitializedAndIsLeader());
+    // No successor: the cluster has no leader until the test starts an election below.
+    consensus::LeaderStepDownRequestPB req;
+    req.set_tablet_id(leader->tablet_peer()->tablet_id());
+    req.set_force_step_down(true);
+    req.set_disable_graceful_transition(true);
+    consensus::LeaderStepDownResponsePB resp;
+    ASSERT_OK(ASSERT_RESULT(leader->tablet_peer()->GetConsensus())->StepDown(&req, &resp));
+    ASSERT_FALSE(resp.has_error()) << resp.ShortDebugString();
+    ASSERT_OK(WaitFor([leader]() -> Result<bool> {
+      return !leader->catalog_manager().CheckIsLeaderAndReady().ok();
+    }, 10s, "old leader fails CheckIsLeaderAndReady"));
+    auto s = leader->catalog_manager_impl().CheckLeaderRoleAndReadyTerm();
+    ASSERT_TRUE(s.IsIllegalState()) << s;
+    ASSERT_STR_CONTAINS(s.message().ToBuffer(), "Not the leader");
+    ASSERT_STR_CONTAINS(s.message().ToBuffer(), "Role: FOLLOWER");
+  }
+
+  // The same master becomes the leader again, in a new term: it has the full log, so it can win,
+  // and it can reach the TServer. An election can still lose a vote, so repeat it.
+  ASSERT_OK(WaitFor([leader]() -> Result<bool> {
+    if (leader->catalog_manager().CheckIsLeaderAndReady().ok()) {
+      return true;
+    }
+    RETURN_NOT_OK(VERIFY_RESULT(leader->tablet_peer()->GetRaftConsensus())->StartElection(
+        consensus::LeaderElectionData{
+            .mode = consensus::ElectionMode::ELECT_EVEN_IF_LEADER_IS_ALIVE,
+            .must_be_committed_opid = {}}));
+    return false;
+  }, 30s, "old leader becomes the leader again"));
+  ASSERT_NO_FATALS(check_all_masters(leader));
 }
 
 class MasterHeartbeatITestSixTablets : public MasterHeartbeatITest {
@@ -871,6 +965,113 @@ TEST_F(MasterHeartbeatITestTieredStorage, RegistrationCarriesStorageTiers) {
   ASSERT_OK(waited);
 
   ASSERT_OK(StartAllTServers(mini_cluster_.get()));
+}
+
+class TierStateHeartbeatTest : public MasterHeartbeatITest {
+ public:
+  void SetUp() override {
+    // Both are read when the tservers start: the tier fields are reported only with the preview
+    // flag on, and the reconciler's verdict is what moves a replica to DONE.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tiered_storage) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_tier_migration_reconcile_interval_sec) = 1;
+    MasterHeartbeatITest::SetUp();
+  }
+};
+
+// A replica's tier, target and migration state reach the master through the tablet report: at
+// creation, when AlterTabletTier records a target, and when the reconciler's verdict follows.
+TEST_F(TierStateHeartbeatTest, TierStateReachesMaster) {
+  CreateTable();
+  auto& catalog_mgr = ASSERT_RESULT(mini_cluster_->GetLeaderMiniMaster())->catalog_manager();
+  auto table_info = catalog_mgr.GetTableInfoFromNamespaceNameAndTableName(
+      table_name().namespace_type(), table_name().namespace_name(), table_name().table_name());
+  auto tablets = ASSERT_RESULT(table_info->GetTablets());
+  ASSERT_FALSE(tablets.empty());
+
+  // A default cluster has unlabeled data dirs, so every replica is born on kDefaultStorageTier
+  // with no target, and nothing has looked at it.
+  const auto num_replicas = mini_cluster_->num_tablet_servers();
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    for (const auto& tablet : tablets) {
+      auto replicas = tablet->GetReplicaLocations();
+      if (replicas->size() != num_replicas) {
+        return false;
+      }
+      for (const auto& [ts_uuid, replica] : *replicas) {
+        if (replica.current_storage_tier != kDefaultStorageTier ||
+            !replica.target_storage_tier.empty() ||
+            replica.tier_migration_state != tserver::TierMigrationStatusPB::NONE) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }, 30s, "every replica to report its tier"));
+
+  // Record a target on one replica. The only tier here is the home one, so the replica is on its
+  // target already and the reconciler declares it DONE on its next pass.
+  const auto& tablet = tablets.front();
+  auto* mini_ts = mini_cluster_->mini_tablet_server(0);
+  auto peer = ASSERT_RESULT(mini_ts->server()->tablet_manager()->GetTablet(tablet->tablet_id()));
+  auto ts_tablet = ASSERT_RESULT(peer->shared_tablet());
+  ASSERT_RESULT(ts_tablet->AlterTabletTier(kDefaultStorageTier, /* target_path_id= */ 0));
+  const auto ts_uuid = mini_ts->server()->permanent_uuid();
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    auto replicas = tablet->GetReplicaLocations();
+    auto it = replicas->find(ts_uuid);
+    if (it == replicas->end()) {
+      return false;
+    }
+    const auto& replica = it->second;
+    return replica.target_storage_tier == kDefaultStorageTier &&
+           replica.current_storage_tier == kDefaultStorageTier &&
+           replica.tier_migration_state == tserver::TierMigrationStatusPB::DONE;
+  }, 30s, "the master to see the target and the reconciler's verdict"));
+  for (const auto& [uuid, replica] : *tablet->GetReplicaLocations()) {
+    if (uuid != ts_uuid) {
+      ASSERT_TRUE(replica.target_storage_tier.empty()) << replica.ToString();
+    }
+  }
+
+  // A report with a new term, as a leader election produces, makes the master rebuild every
+  // replica's entry from that one report. Send one from the migrated replica: its tier fields
+  // describe that replica only, so the others must keep what they last reported.
+  auto* mini_master = ASSERT_RESULT(mini_cluster_->GetLeaderMiniMaster());
+  auto ts_desc = ASSERT_RESULT(mini_master->ts_manager().LookupTSByUUID(ts_uuid));
+  master::MasterHeartbeatProxy master_proxy(proxy_cache_.get(), mini_master->bound_rpc_addr());
+  master::TSHeartbeatRequestPB req;
+  req.set_universe_uuid(ASSERT_RESULT(catalog_mgr.GetClusterConfig()).universe_uuid());
+  *req.mutable_common() = MakeTSToMasterCommonPB(*ts_desc, ts_desc->latest_seqno());
+  auto* report = req.mutable_tablet_report();
+  report->set_is_incremental(true);
+  report->set_sequence_number(ts_desc->latest_report_seqno() + 1);
+  auto* reported = report->add_updated_tablets();
+  reported->set_tablet_id(tablet->tablet_id());
+  reported->set_state(tablet::RaftGroupStatePB::RUNNING);
+  reported->set_tablet_data_state(tablet::TabletDataState::TABLET_DATA_READY);
+  auto* cstate = reported->mutable_committed_consensus_state();
+  *cstate = tablet->LockForRead()->pb.committed_consensus_state();
+  cstate->set_leader_uuid(ts_uuid);
+  cstate->set_current_term(cstate->current_term() + 1);
+  reported->set_current_storage_tier(kDefaultStorageTier);
+  reported->set_target_storage_tier(kDefaultStorageTier);
+  reported->set_tier_migration_state(tserver::TierMigrationStatusPB::DONE);
+  master::TSHeartbeatResponsePB resp;
+  rpc::RpcController rpc;
+  ASSERT_OK(master_proxy.TSHeartbeat(req, &resp, &rpc));
+  ASSERT_FALSE(resp.has_error()) << resp.ShortDebugString();
+  for (const auto& [uuid, replica] : *tablet->GetReplicaLocations()) {
+    if (uuid == ts_uuid) {
+      ASSERT_EQ(replica.target_storage_tier, kDefaultStorageTier) << replica.ToString();
+      ASSERT_EQ(replica.tier_migration_state, tserver::TierMigrationStatusPB::DONE)
+          << replica.ToString();
+      continue;
+    }
+    ASSERT_EQ(replica.current_storage_tier, kDefaultStorageTier) << replica.ToString();
+    ASSERT_TRUE(replica.target_storage_tier.empty()) << replica.ToString();
+    ASSERT_EQ(replica.tier_migration_state, tserver::TierMigrationStatusPB::NONE)
+        << replica.ToString();
+  }
 }
 
 class DriveInfoTest : public MasterHeartbeatITest {

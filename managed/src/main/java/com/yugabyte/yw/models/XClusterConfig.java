@@ -17,9 +17,12 @@ import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.forms.XClusterConfigCreateFormData;
 import com.yugabyte.yw.models.common.YbaApi;
 import com.yugabyte.yw.models.common.YbaApi.YbaApiVisibility;
+import io.ebean.DB;
 import io.ebean.Finder;
 import io.ebean.Model;
+import io.ebean.SqlRow;
 import io.ebean.annotation.DbEnumValue;
+import io.ebean.annotation.DbJson;
 import io.ebean.annotation.Transactional;
 import io.swagger.annotations.ApiModel;
 import io.swagger.annotations.ApiModelProperty;
@@ -46,6 +49,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import javax.annotation.Nullable;
@@ -53,6 +57,7 @@ import lombok.Getter;
 import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.yb.CommonTypes;
 import org.yb.master.MasterDdlOuterClass;
 
@@ -229,6 +234,34 @@ public class XClusterConfig extends Model {
     return automaticDdlMode;
   }
 
+  /**
+   * Whether this config was created without PITR snapshot schedules, in which case no PITR config
+   * must be created for it and DR failover uses on-demand snapshots instead of PITR. It is decided
+   * once when the config is created, from {@code yb.xcluster.db_scoped.skip_snapshot_schedules},
+   * and never inferred from the PITR configs that the config currently has.
+   */
+  @JsonIgnore private boolean skipSnapshotSchedules;
+
+  /**
+   * What must be kept of the PITR configs that were not created for DR and that this config has
+   * deleted in order to recreate them, e.g., to drop the database before bootstrapping. The PITR
+   * config row, which is where this is normally recorded, does not exist between the deletion and
+   * the recreation, so it is kept here for a later attempt to recreate the PITR config as the same
+   * one: not owned by DR, and with the same name, by which its owner refers to it.
+   *
+   * <p>It maps the universe UUID to the names of the databases that had such a PITR config, and
+   * each of those to the name of that PITR config, which is empty if it had none.
+   *
+   * <p>An entry only lives for that gap: it is added when the PITR config is deleted, and removed
+   * when a PITR config for the database is attached to this config again or the database stops
+   * being part of this config. Otherwise it would make a PITR config that DR creates later for that
+   * database look like it is not owned by DR, and it would not be deleted with the DR config.
+   */
+  @Column(columnDefinition = "TEXT")
+  @DbJson
+  @JsonIgnore
+  private Map<UUID, Map<String, String>> externallyOwnedPitrDbs;
+
   @ApiModelProperty(value = "Whether the config is basic, txn, or db scoped xCluster")
   private ConfigType type;
 
@@ -273,9 +306,99 @@ public class XClusterConfig extends Model {
     return maybeGetDrConfig().isPresent();
   }
 
+  /**
+   * Records that the PITR config of the database on the universe, which this config is about to
+   * delete in order to recreate it, is not owned by DR, so that the PITR config that replaces it
+   * will not be deleted with this config and will have the same name.
+   *
+   * @param pitrConfigName The name of the PITR config that is about to be deleted, if it has one
+   */
+  public void markPitrConfigExternallyOwned(
+      UUID universeUuid, String dbName, @Nullable String pitrConfigName) {
+    if (updateExternallyOwnedPitrDbs(
+        dbs ->
+            dbs.computeIfAbsent(universeUuid, uuid -> new HashMap<>())
+                .put(dbName, StringUtils.defaultString(pitrConfigName)))) {
+      this.update();
+    }
+  }
+
+  /**
+   * Whether the database on the universe has no PITR config because this config has deleted one
+   * that was not created for DR, in which case the PITR config that this config creates for the
+   * database replaces that one and must not be owned by DR either.
+   */
+  @JsonIgnore
+  public boolean isPitrConfigExternallyOwned(UUID universeUuid, String dbName) {
+    return this.externallyOwnedPitrDbs != null
+        && this.externallyOwnedPitrDbs
+            .getOrDefault(universeUuid, Collections.emptyMap())
+            .containsKey(dbName);
+  }
+
+  /**
+   * The name of the PITR config that was not created for DR and that this config has deleted from
+   * the database on the universe, which the PITR config that replaces it must have. It is null if
+   * there is no such PITR config or it had no name.
+   */
+  @JsonIgnore
+  @Nullable
+  public String getExternallyOwnedPitrConfigName(UUID universeUuid, String dbName) {
+    if (this.externallyOwnedPitrDbs == null) {
+      return null;
+    }
+    return StringUtils.trimToNull(
+        this.externallyOwnedPitrDbs.getOrDefault(universeUuid, Collections.emptyMap()).get(dbName));
+  }
+
+  /**
+   * Forgets what is recorded of the deleted PITR configs of the databases on both universes. It
+   * must be called when the databases stop being part of this config, because a PITR config that
+   * this config deleted for them will not be recreated; if they are added to this config again
+   * later, their PITR configs are created for DR.
+   */
+  public void clearExternallyOwnedPitrConfigs(Collection<String> dbNames) {
+    if (updateExternallyOwnedPitrDbs(
+        dbs -> dbs.values().forEach(recorded -> recorded.keySet().removeAll(dbNames)))) {
+      this.update();
+    }
+  }
+
+  /**
+   * Applies the change to a copy of {@link #externallyOwnedPitrDbs} and, if that changes its
+   * content, sets it without saving.
+   *
+   * @return Whether the content has changed and this config needs to be saved
+   */
+  private boolean updateExternallyOwnedPitrDbs(Consumer<Map<UUID, Map<String, String>>> change) {
+    Map<UUID, Map<String, String>> current =
+        this.externallyOwnedPitrDbs == null ? Collections.emptyMap() : this.externallyOwnedPitrDbs;
+    // Always assign a new map so that the change to the json column is detected.
+    Map<UUID, Map<String, String>> updated = new HashMap<>();
+    current.forEach((uuid, recorded) -> updated.put(uuid, new HashMap<>(recorded)));
+    change.accept(updated);
+    updated.values().removeIf(Map::isEmpty);
+    if (updated.equals(current)) {
+      return false;
+    }
+    this.externallyOwnedPitrDbs = updated.isEmpty() ? null : updated;
+    return true;
+  }
+
   public void addPitrConfig(PitrConfig pitrConfig) {
+    boolean changed = false;
     if (this.pitrConfigs.stream().noneMatch(p -> p.getUuid().equals(pitrConfig.getUuid()))) {
       this.pitrConfigs.add(pitrConfig);
+      changed = true;
+    }
+    // From now on the ownership and the name of the PITR config of this database are recorded on
+    // the PITR config itself.
+    changed |=
+        updateExternallyOwnedPitrDbs(
+            dbs ->
+                dbs.getOrDefault(pitrConfig.getUniverse().getUniverseUUID(), new HashMap<>())
+                    .remove(pitrConfig.getDbName()));
+    if (changed) {
       this.update();
     }
   }
@@ -1144,6 +1267,61 @@ public class XClusterConfig extends Model {
       return Optional.empty();
     }
     return Optional.of(xClusterConfig);
+  }
+
+  /**
+   * Config UUIDs for the given universes, keyed by the universe that is the source or the target.
+   * One query of the uuid columns, with no association fetches.
+   */
+  public static ConfigUuidsByUniverse findConfigUuidsByUniverseUuids(
+      Collection<UUID> universeUuids) {
+    if (CollectionUtils.isEmpty(universeUuids)) {
+      return ConfigUuidsByUniverse.EMPTY;
+    }
+    List<SqlRow> rows =
+        DB.sqlQuery(
+                "select uuid, source_universe_uuid, target_universe_uuid from xcluster_config"
+                    + " where source_universe_uuid in (:sourceUniverseUuids)"
+                    + " or target_universe_uuid in (:targetUniverseUuids)")
+            .setParameter("sourceUniverseUuids", universeUuids)
+            .setParameter("targetUniverseUuids", universeUuids)
+            .findList();
+    Set<UUID> requested = new HashSet<>(universeUuids);
+    Map<UUID, List<UUID>> asSource = new HashMap<>();
+    Map<UUID, List<UUID>> asTarget = new HashMap<>();
+    for (SqlRow row : rows) {
+      UUID configUuid = (UUID) row.get("uuid");
+      UUID sourceUniverseUuid = (UUID) row.get("source_universe_uuid");
+      UUID targetUniverseUuid = (UUID) row.get("target_universe_uuid");
+      if (sourceUniverseUuid != null && requested.contains(sourceUniverseUuid)) {
+        asSource.computeIfAbsent(sourceUniverseUuid, ignored -> new ArrayList<>()).add(configUuid);
+      }
+      if (targetUniverseUuid != null && requested.contains(targetUniverseUuid)) {
+        asTarget.computeIfAbsent(targetUniverseUuid, ignored -> new ArrayList<>()).add(configUuid);
+      }
+    }
+    return new ConfigUuidsByUniverse(asSource, asTarget);
+  }
+
+  public static final class ConfigUuidsByUniverse {
+    private static final ConfigUuidsByUniverse EMPTY =
+        new ConfigUuidsByUniverse(Map.of(), Map.of());
+
+    private final Map<UUID, List<UUID>> asSource;
+    private final Map<UUID, List<UUID>> asTarget;
+
+    private ConfigUuidsByUniverse(Map<UUID, List<UUID>> asSource, Map<UUID, List<UUID>> asTarget) {
+      this.asSource = asSource;
+      this.asTarget = asTarget;
+    }
+
+    public List<UUID> sourceConfigUuids(UUID universeUuid) {
+      return asSource.getOrDefault(universeUuid, List.of());
+    }
+
+    public List<UUID> targetConfigUuids(UUID universeUuid) {
+      return asTarget.getOrDefault(universeUuid, List.of());
+    }
   }
 
   public static List<XClusterConfig> getByTargetUniverseUUID(UUID targetUniverseUUID) {
