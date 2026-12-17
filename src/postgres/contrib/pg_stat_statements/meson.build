@@ -12,11 +12,12 @@ endif
 
 pg_stat_statements = shared_module('pg_stat_statements',
   pg_stat_statements_sources,
-  # YB
-  link_args: ['-L' + yb_lib_dir, '-lserver_process', '-lyb_pggate_webserver',
-    '-lhdr_histogram'],
   kwargs: contrib_mod_args + {
-    'dependencies': contrib_mod_args['dependencies'],
+    'dependencies': contrib_mod_args['dependencies'] + [
+      # YB
+      yb_lib_deps['server_process'], yb_lib_deps['yb_pggate_webserver'],
+      yb_lib_deps['hdr_histogram'],
+    ],
   },
 )
 contrib_targets += pg_stat_statements

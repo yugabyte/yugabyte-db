@@ -49,8 +49,8 @@ backend_build_deps += declare_dependency(
   compile_args: cc.get_supported_arguments('-Wno-tautological-type-limit-compare'))
 
 # YB: the backend calls into the YB C++ libraries.
-yb_backend_link_args = [
-  '-L' + yb_lib_dir, '-lyb_util', '-lyb_pggate', '-lyb_pggate_util',
+yb_backend_deps = [
+  yb_lib_deps['yb_util'], yb_lib_deps['yb_pggate'], yb_lib_deps['yb_pggate_util'],
 ]
 
 
@@ -164,7 +164,7 @@ if host_system == 'windows'
 endif
 
 # YB
-backend_link_args += yb_backend_link_args + yb_exe_link_args + yb_exe_ldflags_ex
+backend_link_args += yb_exe_link_args + yb_exe_ldflags_ex
 
 postgres = executable('postgres',
   backend_input,
@@ -175,7 +175,7 @@ postgres = executable('postgres',
   link_depends: backend_link_depends,
   export_dynamic: true,
   implib: 'postgres',
-  dependencies: backend_build_deps,
+  dependencies: backend_build_deps + yb_backend_deps,  # YB
   kwargs: default_bin_args,
 )
 
@@ -202,13 +202,12 @@ yb_pgbackend_exports = custom_target('yb_pgbackend.exports',
 yb_pgbackend = shared_library('yb_pgbackend',
   objects: backend_objs,
   link_with: backend_link_with,
-  link_args: [export_fmt.format(yb_pgbackend_exports.full_path())]
-    + yb_backend_link_args,
+  link_args: export_fmt.format(yb_pgbackend_exports.full_path()),
   link_depends: yb_pgbackend_exports,
   version: '1.' + pg_version_major.to_string(),
   soversion: '1',
   darwin_versions: ['1', '1.' + pg_version_major.to_string()],
-  dependencies: backend_build_deps + [shlib_code],
+  dependencies: backend_build_deps + [shlib_code] + yb_backend_deps,
   kwargs: default_lib_args + {'name_prefix': 'lib'},
 )
 backend_targets += yb_pgbackend
@@ -227,7 +226,7 @@ pkgconfig.generate(
   description: 'PostgreSQL libyb_pgbackend library',
   url: pg_url,
   libraries: yb_pgbackend,
-  libraries_private: backend_both_deps + yb_backend_link_args,
+  libraries_private: backend_both_deps + yb_backend_deps,
 )
 
 pg_mod_c_args = cflags_mod

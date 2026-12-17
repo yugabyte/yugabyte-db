@@ -27,8 +27,9 @@ endif
 
 # YB: installed as ysql_bench, with YB metrics export
 yb_ysql_bench_dep = declare_dependency(
-  link_args: ['-L' + yb_lib_dir, '-lserver_process', '-lyb_pggate_util',
-    '-lysql_bench_metrics_handler', '-lyb_util'] + yb_exe_link_args)
+  dependencies: [yb_lib_deps['server_process'], yb_lib_deps['yb_pggate_util'],
+    yb_lib_deps['ysql_bench_metrics_handler'], yb_lib_deps['yb_util'],
+    yb_exe_link_dep])
 
 pgbench = executable('ysql_bench',
   pgbench_sources,

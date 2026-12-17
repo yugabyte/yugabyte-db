@@ -3382,8 +3382,6 @@ yb_lib_dir = yb_build_root / 'lib'
 # installed tree on the installed copies of the yb headers.
 cppflags += ['-I' + yb_build_root / 'src', '-I' + yb_src_root / 'src']
 
-ldflags += '-Wl,-rpath,' + yb_lib_dir
-
 # YB compiles with -Wall -Werror plus the flags build_postgres.py passes in
 # c_args, not with PG's warning set: YB code is not clean against
 # -Wstrict-prototypes, -Wdeclaration-after-statement, -Wmissing-prototypes,
@@ -3402,9 +3400,22 @@ yb_exe_ldflags_ex = get_option('yb_exe_ldflags_ex')
 # tcmalloc) after them, like YB_PG_EXE_LD_FLAGS_AFTER_YB_LIBS in the makefiles.
 yb_exe_link_args = get_option('yb_exe_link_args')
 
+yb_exe_link_dep = declare_dependency(link_args: yb_exe_link_args)
+
+# The YB C++ libraries in the YB build tree, one dependency each.  They share
+# yb_lib_dir_dep so that a target gets a single -L.  The rpath to yb_lib_dir
+# comes from c_link_args (LDFLAGS from build_postgres.py).
+yb_lib_dir_dep = declare_dependency(link_args: '-L' + yb_lib_dir)
+yb_lib_deps = {}
+foreach yb_lib : ['yb_util', 'yb_pggate', 'yb_pggate_util', 'yb_pggate_webserver',
+                  'server_process', 'hdr_histogram', 'ysql_bench_metrics_handler']
+  yb_lib_deps += {yb_lib: declare_dependency(
+    dependencies: yb_lib_dir_dep, link_args: '-l' + yb_lib)}
+endforeach
+
 # For frontend programs that link libyb_util, as the makefiles do.
 yb_util_exe_dep = declare_dependency(
-  link_args: ['-L' + yb_lib_dir, '-lyb_util'] + yb_exe_link_args)
+  dependencies: [yb_lib_deps['yb_util'], yb_exe_link_dep])
 
 
 
