@@ -76,6 +76,7 @@
 #include "yb/util/flags.h"
 #include "yb/util/format.h"
 #include "yb/util/math_util.h"
+#include "yb/util/result.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
@@ -838,6 +839,19 @@ void SetupIteratorFilter(MergeIteratorBuilder* builder, Args&&... args) {
   builder->SetupIteratorFilter(std::forward<Args>(args)...);
 }
 
+namespace {
+
+// Gets the table reader of a level-0 SST file the way the level-0 iterators open it.
+Status GetLevel0TableReader(
+    ColumnFamilyData* cfd, const ReadOptions& read_options, const EnvOptions& soptions,
+    const FdWithBoundaries& file, TableCache::TableReaderWithHandle* trwh) {
+  return cfd->table_cache()->GetTableReaderForIterator(
+      read_options, soptions, cfd->internal_comparator(), file.fd, trwh,
+      cfd->internal_stats()->GetFileReadHist(0), /* for_compaction = */ false);
+}
+
+} // namespace
+
 template <typename MergeIteratorBuilderType, typename CreateIteratorFunc>
 void Version::AddLevel0Iterators(
     const ReadOptions& read_options,
@@ -853,9 +867,7 @@ void Version::AddLevel0Iterators(
     if (!read_options.file_filter || read_options.file_filter->Filter(file)) {
       typename MergeIteratorBuilderType::IteratorType* file_iter;
       TableCache::TableReaderWithHandle trwh;
-      Status s = cfd_->table_cache()->GetTableReaderForIterator(read_options, soptions,
-          cfd_->internal_comparator(), file.fd, &trwh, cfd_->internal_stats()->GetFileReadHist(0),
-          false);
+      Status s = GetLevel0TableReader(cfd_, read_options, soptions, file, &trwh);
       if (s.ok()) {
         if (!read_options.iterator_filter || read_options.defer_iterator_filter ||
             read_options.iterator_filter->Filter(
@@ -964,6 +976,43 @@ void Version::AddIndexIterators(
         return NewIndexIterator<typename MergeIteratorBuilderType::IteratorType>(
             read_options, cfd_->table_cache(), trwh);
       });
+}
+
+yb::Result<std::vector<SstFileIndexIterators::File>> Version::NewSstFileIndexIterators(
+    const ReadOptions& read_options, const EnvOptions& soptions) {
+  DCHECK(storage_info_.finalized_);
+
+  std::vector<SstFileIndexIterators::File> files;
+  if (storage_info_.num_non_empty_levels() == 0) {
+    return files;
+  }
+  if (storage_info_.num_non_empty_levels() != 1) {
+    return STATUS_FORMAT(
+        NotSupported, "Only a single level is supported, levels: $0",
+        storage_info_.num_non_empty_levels());
+  }
+
+  const auto& level_files = storage_info_.LevelFilesBrief(0);
+  for (size_t i = 0; i < level_files.num_files; ++i) {
+    const auto& level_file = level_files.files[i];
+    if (read_options.file_filter && !read_options.file_filter->Filter(level_file)) {
+      continue;
+    }
+    TableCache::TableReaderWithHandle trwh;
+    RETURN_NOT_OK(GetLevel0TableReader(cfd_, read_options, soptions, level_file, &trwh));
+    const auto properties = trwh.table_reader->GetTableProperties();
+    if (!properties) {
+      return STATUS_FORMAT(
+          NotSupported, "No table properties for file $0", level_file.fd.GetNumber());
+    }
+    SstFileIndexIterators::File file;
+    file.num_data_blocks = properties->num_data_blocks;
+    // The iterator takes over the table cache handle.
+    file.index_iter.reset(cfd_->table_cache()->NewDataBlockAwareIndexIterator(read_options, &trwh));
+    RETURN_NOT_OK(file.index_iter->status());
+    files.push_back(std::move(file));
+  }
+  return files;
 }
 
 template void Version::AddIndexIterators(
