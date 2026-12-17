@@ -1026,7 +1026,8 @@ public class UniverseCRUDHandler {
         taskUuid,
         CustomerTask.TargetType.Universe,
         CustomerTask.TaskType.Update,
-        universe.getName());
+        universe.getName(),
+        CustomerTaskManager.getCustomTaskName(CustomerTask.TaskType.Update, taskParams, null));
     return UniverseResp.create(universe, taskUuid, confGetter);
   }
 
@@ -2441,7 +2442,8 @@ public class UniverseCRUDHandler {
         taskUUID,
         CustomerTask.TargetType.Cluster,
         CustomerTask.TaskType.Create,
-        universe.getName());
+        universe.getName(),
+        CustomerTaskManager.getCustomTaskName(CustomerTask.TaskType.Create, taskParams, null));
     LOG.info(
         "Saved task uuid {} in customer tasks table for universe {}:{}",
         taskUUID,
@@ -2837,7 +2839,8 @@ public class UniverseCRUDHandler {
         taskUUID,
         CustomerTask.TargetType.Universe,
         customerTaskType,
-        universe.getName());
+        universe.getName(),
+        CustomerTaskManager.getCustomTaskName(customerTaskType, taskParams, null));
     LOG.info(
         "Saved task uuid {} in customer tasks table for universe {} : {}.",
         taskUUID,
@@ -3017,7 +3020,13 @@ public class UniverseCRUDHandler {
             userIntent.enableClientToNodeEncrypt,
             taskParams.rootAndClientRootCASame);
 
-    if (isRootCA && taskParams.createNewRootCA) {
+    // A prechecks-only run must not leave new CAs behind; see UpgradeUniverseHandler.rotateCerts.
+    boolean createCerts = !taskParams.isRunOnlyPrechecks();
+    boolean newSelfSignedRootCA = isRootCA && taskParams.createNewRootCA && !createCerts;
+    boolean newSelfSignedClientRootCA =
+        isClientRootCA && taskParams.createNewClientRootCA && !createCerts;
+
+    if (isRootCA && taskParams.createNewRootCA && createCerts) {
       taskParams.rootCA =
           certificateHelper.createRootCA(
               runtimeConfigFactory.staticApplicationConf(),
@@ -3025,7 +3034,7 @@ public class UniverseCRUDHandler {
               customer.getUuid());
     }
 
-    if (isClientRootCA && taskParams.createNewClientRootCA) {
+    if (isClientRootCA && taskParams.createNewClientRootCA && createCerts) {
       taskParams.setClientRootCA(
           certificateHelper.createClientRootCA(
               runtimeConfigFactory.staticApplicationConf(),
@@ -3045,7 +3054,8 @@ public class UniverseCRUDHandler {
         "CertsRotateParams : {}",
         RedactingService.filterSecretFields(
             Json.toJson(CommonUtils.maskObject(certsRotateParams)), RedactionTarget.LOGS));
-    return upgradeUniverseHandler.rotateCerts(certsRotateParams, customer, universe);
+    return upgradeUniverseHandler.rotateCerts(
+        certsRotateParams, customer, universe, newSelfSignedRootCA, newSelfSignedClientRootCA);
   }
 
   public void checkHelmChartExists(String ybSoftwareVersion) {

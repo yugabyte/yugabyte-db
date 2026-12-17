@@ -15,6 +15,7 @@ import static com.yugabyte.yw.common.Util.areMastersUnderReplicated;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
+import com.yugabyte.yw.commissioner.ITask.PrechecksOnly;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
@@ -40,6 +41,7 @@ import org.apache.commons.lang3.StringUtils;
  */
 @Slf4j
 @Retryable
+@PrechecksOnly
 public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
 
   @Inject
@@ -92,9 +94,6 @@ public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
   }
 
   public void run() {
-    if (maybeRunOnlyPrechecks()) {
-      return;
-    }
     log.info(
         "Start Node with name {} from universe uuid={}",
         taskParams().nodeName,

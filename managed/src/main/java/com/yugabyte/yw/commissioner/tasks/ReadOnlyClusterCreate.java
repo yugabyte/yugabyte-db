@@ -15,6 +15,7 @@ import com.google.common.collect.ImmutableMap;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.CanRollback;
+import com.yugabyte.yw.commissioner.ITask.PrechecksOnly;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.common.DnsManager;
@@ -34,6 +35,7 @@ import lombok.extern.slf4j.Slf4j;
 @Abortable
 @Retryable
 @CanRollback
+@PrechecksOnly
 public class ReadOnlyClusterCreate extends UniverseDefinitionTaskBase {
 
   @Inject
@@ -81,9 +83,6 @@ public class ReadOnlyClusterCreate extends UniverseDefinitionTaskBase {
 
   @Override
   public void run() {
-    if (maybeRunOnlyPrechecks()) {
-      return;
-    }
     log.info("Started {} task for uuid={}", getName(), taskParams().getUniverseUUID());
     Universe universe = null;
     try {

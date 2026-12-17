@@ -208,7 +208,8 @@ public class UniverseUpgradesManagementHandlerTest extends FakeDBApplication {
                     .clusterUuid(clusterUuid)
                     .providerUuid(providerUuid)
                     .imageBundleUuid(imageBundleUuid));
-    handler.vmImageUpgrade(createRequest(), customer.getUuid(), universe.getUniverseUUID(), spec);
+    handler.vmImageUpgrade(
+        createRequest(), customer.getUuid(), universe.getUniverseUUID(), spec, null);
 
     VMImageUpgradeParams submitted = captor.getValue();
     assertEquals(universe.getUniverseUUID(), submitted.getUniverseUUID());

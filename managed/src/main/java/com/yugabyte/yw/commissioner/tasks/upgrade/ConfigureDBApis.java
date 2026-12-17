@@ -7,6 +7,7 @@ import com.yugabyte.yw.cloud.CloudAPI;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
+import com.yugabyte.yw.commissioner.ITask.PrechecksOnly;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleConfigureServers;
@@ -37,6 +38,7 @@ import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
 @Abortable
+@PrechecksOnly
 public class ConfigureDBApis extends UpgradeTaskBase {
 
   private final CloudAPI.Factory cloudAPIFactory;

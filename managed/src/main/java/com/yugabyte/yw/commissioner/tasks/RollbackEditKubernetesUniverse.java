@@ -7,6 +7,7 @@ import static play.mvc.Http.Status.BAD_REQUEST;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.CanRollback;
+import com.yugabyte.yw.commissioner.ITask.PrechecksOnly;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.KubernetesCommandExecutor.CommandType;
@@ -61,6 +62,7 @@ import org.apache.commons.collections4.CollectionUtils;
 @Abortable
 @Retryable
 @CanRollback(enabled = false)
+@PrechecksOnly
 public class RollbackEditKubernetesUniverse extends KubernetesTaskBase {
 
   @Inject
@@ -99,9 +101,6 @@ public class RollbackEditKubernetesUniverse extends KubernetesTaskBase {
   @Override
   public void run() {
     log.info("Running {}", getName());
-    if (maybeRunOnlyPrechecks()) {
-      return;
-    }
     Universe universe = null;
     try {
       // Universe is already in a failed-edit state; skip the optimistic version check.

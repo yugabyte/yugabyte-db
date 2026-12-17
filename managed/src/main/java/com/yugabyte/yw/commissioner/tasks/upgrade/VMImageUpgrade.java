@@ -9,6 +9,7 @@ import com.google.common.collect.ImmutableMap;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
+import com.yugabyte.yw.commissioner.ITask.PrechecksOnly;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase;
@@ -64,6 +65,7 @@ import org.apache.commons.lang3.StringUtils;
 @Slf4j
 @Retryable
 @Abortable
+@PrechecksOnly
 public class VMImageUpgrade extends UpgradeTaskBase {
 
   // AZ to node name to volume ID. The name to volume ID assignment makes sure that it is
