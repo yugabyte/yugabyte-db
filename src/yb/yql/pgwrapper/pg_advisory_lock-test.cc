@@ -97,6 +97,9 @@ class PgAdvisoryLockTest : public PgAdvisoryLockTestBase {
         GetExpiredSessionCleanupMs();
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_pg_conf_csv) = MaxQueryLayerRetriesConf(5);
     PgAdvisoryLockTestBase::SetUp();
+    // pg_locks also lists object locks, and can report a DDL's global locks as not granted until
+    // the DDL transaction ends. Keep the bootstrap DDL out of these tests' exact pg_locks counts.
+    ASSERT_OK(WaitForListenNotifyBootstrap());
   }
 
   virtual uint32_t GetNumAdvisoryLockTablets() {
