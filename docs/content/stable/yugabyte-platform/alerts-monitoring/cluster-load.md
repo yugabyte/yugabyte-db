@@ -3,7 +3,7 @@ title: Cluster Load in YugabyteDB Anywhere
 headerTitle: Cluster Load
 linkTitle: Cluster Load
 description: See whether a universe was overloaded, and why.
-headcontent: See whether a universe was overloaded, and why
+headcontent: See which statements cause load and how plans change over time
 tags:
   feature: early-access
 menu:
@@ -14,7 +14,7 @@ menu:
 type: docs
 ---
 
-Use **Cluster Load** to see when a universe was idle, busy, or waiting, and which queries contributed.
+Use **Cluster Load** to see whether a universe was overloaded and why, which SQL statements caused the load, and how each statement's plans and metrics changed over time.
 
 The chart is built from [Active Session History](../../../launch-and-manage/monitor-and-alert/active-session-history-monitor/) (ASH). The same samples are what {{% support-platform %}} uses for cluster load analysis in a [support bundle](../../troubleshoot/universe-issues/#perf-advisor-metrics).
 
