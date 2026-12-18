@@ -995,7 +995,7 @@ TEST_F(PgAnalyzeTest, AnalyzeSamplingSkipsDeletedRowsOutsideSampleBlocks) {
 }
 
 // Each ANALYZE counts each tablet once under the path that found its sample blocks, and once as
-// a position attempt if picking by position was on.
+// a position attempt if it started picking by position.
 TEST_F(PgAnalyzeTest, CountsSampleBlocksByPositionAndWalk) {
   constexpr auto kNumRows = 20000;
   constexpr auto kNumTablets = 3;
@@ -1057,10 +1057,10 @@ TEST_F(PgAnalyzeTest, CountsSampleBlocksByPositionAndWalk) {
 
   ASSERT_EQ(ASSERT_RESULT(analyze_and_count()), (Counts{kNumTablets, kNumTablets, 0}));
 
-  // Every tablet has too few SST index entries per pick, so each attempt falls back to a walk.
+  // Every tablet has too few SST index entries per pick, so it walks by design without an attempt.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_min_sst_index_entries_per_pick) =
       1000000;
-  ASSERT_EQ(ASSERT_RESULT(analyze_and_count()), (Counts{kNumTablets, 0, kNumTablets}));
+  ASSERT_EQ(ASSERT_RESULT(analyze_and_count()), (Counts{0, 0, kNumTablets}));
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_docdb_blocks_sampling_use_position) = false;
   ASSERT_EQ(ASSERT_RESULT(analyze_and_count()), (Counts{0, 0, kNumTablets}));

@@ -723,6 +723,9 @@ Result<YQLStorageIf::SampleBlocksReservoir> QLRocksDBStorage::GetSampleBlocksByP
         "Cheaper to walk the merged SST index than to pick $0 of $1 SST index entries by position",
         num_pool_in_tablet, num_sst_index_entries);
   }
+  if (doc_db_.metrics) {
+    doc_db_.metrics->Increment(tablet::TabletCounters::kAnalyzeSampleBlocksByPositionAttempts);
+  }
   // Taking the pool in random order until the sample is full keeps the sample uniform.
   std::shuffle(pool.begin(), pool.end(), ThreadLocalRandom());
 
@@ -851,9 +854,6 @@ Result<YQLStorageIf::SampleBlocksReservoir> QLRocksDBStorage::GetSampleBlocks(
 
   if (FLAGS_ysql_docdb_blocks_sampling_use_position &&
       blocks_sampling_method == DocDbBlocksSamplingMethod::SPLIT_INTERSECTING_BLOCKS_V3) {
-    if (doc_db_.metrics) {
-      doc_db_.metrics->Increment(tablet::TabletCounters::kAnalyzeSampleBlocksByPositionAttempts);
-    }
     auto blocks = GetSampleBlocksByPosition(
         read_options, KeyBounds(partition_lower_bound_key, partition_upper_bound_key),
         num_blocks_for_sample, state);

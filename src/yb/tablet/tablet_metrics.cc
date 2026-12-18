@@ -182,8 +182,7 @@ METRIC_DEFINE_counter(tablet, backfill_reads_rejected_below_history_cutoff,
 METRIC_DEFINE_counter(tablet, analyze_sample_blocks_by_position_attempts,
     "ANALYZE Sample Blocks Position Attempts",
     yb::MetricUnit::kOperations,
-    "Number of times ANALYZE tried to pick this tablet's sample blocks by position. Minus "
-    "analyze_sample_blocks_by_position, this is the number of fallbacks to walking");
+    "Number of times ANALYZE started picking this tablet's sample blocks by position");
 
 METRIC_DEFINE_counter(tablet, analyze_sample_blocks_by_position,
     "ANALYZE Sample Blocks Picked By Position",
