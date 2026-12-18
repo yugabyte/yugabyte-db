@@ -167,7 +167,11 @@ public class AzuNetworkFactsCollector implements NetworkFactsCollector {
       facts.add(
           new SubnetFact(
               field,
-              network.name() + "/" + zone.getSubnet(),
+              // VNet names are unique only within a resource group, and each region can have its
+              // own; Azure names ignore case.
+              (resourceGroup + "/" + network.name()).toLowerCase(Locale.ROOT)
+                  + "/"
+                  + zone.getSubnet(),
               cidr,
               ruleSets,
               hostRoute == null ? null : withGatewayPath(hostRoute, gatewayPath),
