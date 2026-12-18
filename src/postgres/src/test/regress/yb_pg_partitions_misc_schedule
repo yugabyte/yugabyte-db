@@ -4,8 +4,10 @@
 # This testsuite contains testcases ported from postgres partitioning
 # regression tests.
 #####################################################################
-# Dependency for hash_part.
-test: yb.port.test_setup
+# Dependencies for hash_part.
+test: yb.depd.part_test_int4_ops
+test: yb.depd.part_test_text_ops
+test: yb.depd.tenk1
 
 test: yb.port.update
 test: hash_part
