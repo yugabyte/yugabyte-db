@@ -1473,8 +1473,8 @@ YbBuildTriggerTupleFromSlot(TupleTableSlot *searchslot,
  * Return true if any primary key column differs between the old and new
  * tuples of a replicated UPDATE.  updatedCols cannot answer it: on this path it
  * holds every column the publisher sent, which always includes the key.
- * Compared by image, as the stored and the replicated value of a varlena differ
- * in header size.
+ * datum_image_eq sizes a varlena by toast_raw_datum_size, which ignores whether
+ * the header is the stored value's 1 byte or the replicated value's 4.
  */
 static bool
 YbReplPrimaryKeyChanged(Relation rel,
