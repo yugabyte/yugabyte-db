@@ -935,6 +935,13 @@ Known failing tests:
 13. **Every copy is batched.** The transactional copy mode is design only, so CREATE SUBSCRIPTION
     and REFRESH PUBLICATION refuse a non-empty target or one another subscription replicates into,
     and readers see a copy's rows before it finishes.
+14. **A worker killed during an unbuffered COMMIT counts as an apply error.** The commit can raise
+    `ERROR: Shutdown connection` instead of the FATAL that a SIGTERM usually raises, and
+    `start_apply`'s handler treats any ERROR outside the buffered path as an apply failure: it
+    increments `apply_error_count`, or with `disable_on_error` disables the subscription. So a node
+    restart or `pg_terminate_backend` can disable a subscription. The consistency tests' restart
+    workload hits it about once in 120 kills, with batching off only. TODO: when a shutdown is
+    pending, have the handler exit as for a FATAL instead.
 
 ## Miscellaneous
 
