@@ -245,7 +245,9 @@ AggregationLevels MetricEntity::ReconstructPrometheusAttributesUnlocked() {
     for (const auto& key : {"database_name", "database_oid"}) {
       auto it = attributes_.find(key);
       if (it != attributes_.end() && !it->second.empty()) {
-        prometheus_attributes_[key] = it->second;
+        // database_name is a user-chosen YSQL database name.
+        prometheus_attributes_[key] = std::string_view(key) == "database_name"
+            ? EscapePrometheusLabelValue(it->second) : it->second;
       }
     }
     default_aggregation_level = kServerLevel;
