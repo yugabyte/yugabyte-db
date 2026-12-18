@@ -26,13 +26,14 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
 import org.yb.minicluster.MiniYBClusterBuilder;
+import org.yb.pgsql.ConnectionBuilder;
 import org.yb.pgsql.ConnectionEndpoint;
 import org.yb.util.RequiresLinux;
 
 /**
  * idle_session_timeout is a client setting: Connection Manager must close the idle logical client
  * and must not let the setting reach the pooled backend, which would then exit while unused in the
- * pool and take the next client down with it.
+ * pool.
  */
 @RequiresLinux
 @RunWith(value = YBTestRunner.class)
@@ -49,16 +50,31 @@ public class TestIdleSessionTimeout extends BaseYsqlConnMgr {
     builder.replicationFactor(1);
   }
 
-  private Connection connectAsRole() throws Exception {
-    return getConnectionBuilder()
+  private Connection connectAsRole(String options) throws Exception {
+    ConnectionBuilder builder = getConnectionBuilder()
         .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
-        .withUser(ROLE)
-        .connect();
+        .withUser(ROLE);
+    if (options != null) {
+      builder = builder.withOptions(options);
+    }
+    return builder.connect();
+  }
+
+  private Connection connectAsRole() throws Exception {
+    return connectAsRole(null);
   }
 
   private static int selectOne(Connection conn) throws SQLException {
     try (Statement stmt = conn.createStatement();
          ResultSet rs = stmt.executeQuery("SELECT 1")) {
+      assertTrue(rs.next());
+      return rs.getInt(1);
+    }
+  }
+
+  private static int backendPid(Connection conn) throws SQLException {
+    try (Statement stmt = conn.createStatement();
+         ResultSet rs = stmt.executeQuery("SELECT pg_backend_pid()")) {
       assertTrue(rs.next());
       return rs.getInt(1);
     }
@@ -73,35 +89,62 @@ public class TestIdleSessionTimeout extends BaseYsqlConnMgr {
     }
   }
 
-  // With a single backend, the second client gets the backend the first client set the timeout on.
-  // The backend must survive the timeout, and only the client that set it must be closed.
+  private static void assertClosedByIdleSessionTimeout(Connection conn) {
+    try {
+      selectOne(conn);
+    } catch (SQLException e) {
+      LOG.info("The idle client got the expected error", e);
+      assertTrue("Expected the idle-session timeout error, got: " + e.getMessage(),
+          "57P05".equals(e.getSQLState()) || e.getMessage().contains("idle-session timeout"));
+      return;
+    }
+    fail("The idle client was not closed after its idle_session_timeout");
+  }
+
+  // The pooled backend must not exit because of a client's idle_session_timeout. With a single
+  // backend, a backend that exited is replaced by a new process, which shows as a new PID. The
+  // second client's attach replaces a dead backend, so checking that client's query alone would
+  // not notice the exit.
   @Test
-  public void testIdleClientClosedAndBackendSurvives() throws Exception {
+  public void testBackendDoesNotExitOnClientTimeout() throws Exception {
     restartWithSingleBackend();
 
-    try (Connection idleClient = connectAsRole(); Connection otherClient = connectAsRole()) {
-      try (Statement stmt = idleClient.createStatement()) {
+    try (Connection timeoutClient = connectAsRole(); Connection otherClient = connectAsRole()) {
+      int pid = backendPid(timeoutClient);
+      try (Statement stmt = timeoutClient.createStatement()) {
         stmt.execute("SET idle_session_timeout = '1s'");
       }
 
       // Longer than the timeout, so that a backend carrying the setting would have exited.
       Thread.sleep(3000);
-      assertEquals(1, selectOne(otherClient));
-
-      Thread.sleep(CHECK_INTERVAL_MS + 10_000L);
-
-      try {
-        selectOne(idleClient);
-        fail("The idle client was not closed after its idle_session_timeout");
-      } catch (SQLException e) {
-        LOG.info("The idle client got the expected error", e);
-      }
-
-      assertEquals(1, selectOne(otherClient));
+      assertEquals("The pooled backend was replaced", pid, backendPid(otherClient));
     }
   }
 
-  // A client with a timeout that is never idle must not be closed.
+  // The client that set a timeout, by SET or in its startup packet, is closed once idle for
+  // longer than that, while a client without a timeout is not.
+  @Test
+  public void testIdleClientIsClosed() throws Exception {
+    restartWithSingleBackend();
+
+    try (Connection setClient = connectAsRole();
+         Connection startupClient = connectAsRole("-c idle_session_timeout=1s");
+         Connection plainClient = connectAsRole()) {
+      try (Statement stmt = setClient.createStatement()) {
+        stmt.execute("SET idle_session_timeout = '1s'");
+      }
+      assertEquals(1, selectOne(startupClient));
+      assertEquals(1, selectOne(plainClient));
+
+      Thread.sleep(CHECK_INTERVAL_MS + 10_000L);
+
+      assertClosedByIdleSessionTimeout(setClient);
+      assertClosedByIdleSessionTimeout(startupClient);
+      assertEquals(1, selectOne(plainClient));
+    }
+  }
+
+  // A client with a timeout that is never idle for that long must not be closed.
   @Test
   public void testActiveClientIsNotClosed() throws Exception {
     restartWithSingleBackend();
