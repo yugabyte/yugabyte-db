@@ -3,7 +3,11 @@
 package com.yugabyte.yw.common;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -269,6 +273,119 @@ public class ProviderSpecificationTest extends FakeDBApplication {
     assertEquals(BAD_REQUEST, e.getHttpStatus());
     assertTrue(
         e.getMessage(), e.getMessage().contains("yb.universe.allow_cloud_volume_encryption"));
+  }
+
+  @Test
+  public void testMulticloudAzOverrideWithOnlyCloudVolumeEncryption() {
+    Provider awsProvider = ModelFactory.awsProvider(customer);
+    Region region = Region.create(awsProvider, "us-west-2", "US West 2", "yb-image");
+    AvailabilityZone az1 = AvailabilityZone.createOrThrow(region, "az1", "AZ 1", "subnet-1");
+    AvailabilityZone az2 = AvailabilityZone.createOrThrow(region, "az2", "AZ 2", "subnet-2");
+
+    UUID kmsConfigUUID = UUID.randomUUID();
+    UniverseDefinitionTaskParams.UserIntent userIntent =
+        multicloudIntentWithVolumeEncryption(awsProvider, kmsConfigUUID);
+    HierarchicalNodesSpec.RootNodesSpec rootSpec =
+        userIntent.providerSpecifications.get(0).getNodesSpecs();
+    rootSpec.getTserverSpecification().getDeviceInfo().cloudVolumeEncryption = null;
+    DeviceInfo azOverride = new DeviceInfo();
+    azOverride.cloudVolumeEncryption = volumeEncryption(true, kmsConfigUUID);
+    rootSpec.addRegion(
+        RegionNodesSpec.builder()
+            .regionCode("us-west-2")
+            .build()
+            .addZone(
+                AzNodesSpec.builder()
+                    .azCode("az2")
+                    .tserverSpecification(
+                        HierarchicalNodesSpec.NodeSpec.builder().deviceInfo(azOverride).build())
+                    .build()));
+
+    NodeDetails node1 = new NodeDetails();
+    node1.azUuid = az1.getUuid();
+    assertNull(userIntent.evaluateDeviceInfoForNode(node1).cloudVolumeEncryption);
+
+    NodeDetails node2 = new NodeDetails();
+    node2.azUuid = az2.getUuid();
+    DeviceInfo az2DeviceInfo = userIntent.evaluateDeviceInfoForNode(node2);
+    assertEquals(volumeEncryption(true, kmsConfigUUID), az2DeviceInfo.cloudVolumeEncryption);
+    assertEquals(Integer.valueOf(100), az2DeviceInfo.volumeSize);
+  }
+
+  @Test
+  public void testDeviceInfoAllNullConsidersCloudVolumeEncryption() {
+    DeviceInfo info = new DeviceInfo();
+    assertTrue(info.allNull());
+    info.cloudVolumeEncryption = volumeEncryption(true, UUID.randomUUID());
+    assertFalse(info.allNull());
+  }
+
+  @Test
+  public void testDeviceInfoMergeCopiesCloudVolumeEncryption() {
+    UUID kmsConfigUUID = UUID.randomUUID();
+    DeviceInfo target = new DeviceInfo();
+    target.cloudVolumeEncryption = volumeEncryption(true, kmsConfigUUID);
+
+    // An override without encryption settings keeps the target's.
+    target.mergeDeviceInfo(new DeviceInfo());
+    assertEquals(volumeEncryption(true, kmsConfigUUID), target.cloudVolumeEncryption);
+
+    UUID otherKmsConfigUUID = UUID.randomUUID();
+    DeviceInfo other = new DeviceInfo();
+    other.cloudVolumeEncryption = volumeEncryption(true, otherKmsConfigUUID);
+    target.mergeDeviceInfo(other);
+    assertEquals(volumeEncryption(true, otherKmsConfigUUID), target.cloudVolumeEncryption);
+    assertNotSame(other.cloudVolumeEncryption, target.cloudVolumeEncryption);
+  }
+
+  @Test
+  public void testDeviceInfoUnsetFieldsClearsCloudVolumeEncryption() {
+    DeviceInfo info = new DeviceInfo();
+    info.cloudVolumeEncryption = volumeEncryption(true, UUID.randomUUID());
+
+    info.unsetFields(new DeviceInfo());
+    assertNotNull(info.cloudVolumeEncryption);
+
+    DeviceInfo base = new DeviceInfo();
+    base.cloudVolumeEncryption = volumeEncryption(true, UUID.randomUUID());
+    info.unsetFields(base);
+    assertNull(info.cloudVolumeEncryption);
+  }
+
+  @Test
+  public void testDeviceInfoEqualsComparesCloudVolumeEncryption() {
+    UUID kmsConfigUUID = UUID.randomUUID();
+    DeviceInfo enabled = deviceInfo.clone();
+    enabled.cloudVolumeEncryption = volumeEncryption(true, kmsConfigUUID);
+    DeviceInfo sameEnabled = deviceInfo.clone();
+    sameEnabled.cloudVolumeEncryption = volumeEncryption(true, kmsConfigUUID);
+    assertEquals(enabled, sameEnabled);
+    assertEquals(enabled.hashCode(), sameEnabled.hashCode());
+
+    DeviceInfo otherKms = deviceInfo.clone();
+    otherKms.cloudVolumeEncryption = volumeEncryption(true, UUID.randomUUID());
+    assertNotEquals(enabled, otherKms);
+
+    DeviceInfo none = deviceInfo.clone();
+    assertNotEquals(enabled, none);
+    assertNotEquals(none, enabled);
+
+    // Disabled encryption is the same as no encryption settings, whatever the KMS config.
+    for (UUID kms : Arrays.asList(null, kmsConfigUUID)) {
+      DeviceInfo disabled = deviceInfo.clone();
+      disabled.cloudVolumeEncryption = volumeEncryption(false, kms);
+      assertEquals(none, disabled);
+      assertEquals(disabled, none);
+      assertEquals(none.hashCode(), disabled.hashCode());
+      assertNotEquals(enabled, disabled);
+    }
+  }
+
+  private static CloudVolumeEncryption volumeEncryption(boolean enabled, UUID kmsConfigUUID) {
+    CloudVolumeEncryption encryption = new CloudVolumeEncryption();
+    encryption.enableVolumeEncryption = enabled;
+    encryption.kmsConfigUUID = kmsConfigUUID;
+    return encryption;
   }
 
   private UniverseDefinitionTaskParams.UserIntent multicloudIntentWithVolumeEncryption(
