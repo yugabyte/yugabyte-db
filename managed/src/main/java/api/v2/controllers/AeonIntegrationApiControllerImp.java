@@ -53,9 +53,9 @@ public class AeonIntegrationApiControllerImp extends AeonIntegrationApiControlle
   }
 
   @Override
-  public void deleteAeonIntegration(Http.Request request, UUID cUUID, UUID aiUUID)
+  public void deleteAeonIntegration(Http.Request request, UUID cUUID, UUID aiUUID, Boolean force)
       throws Exception {
-    handler.delete(cUUID, aiUUID);
+    handler.delete(cUUID, aiUUID, force);
   }
 
   @Override

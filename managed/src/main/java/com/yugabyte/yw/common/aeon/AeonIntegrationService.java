@@ -5,6 +5,7 @@ package com.yugabyte.yw.common.aeon;
 import static play.mvc.Http.Status.BAD_REQUEST;
 import static play.mvc.Http.Status.CONFLICT;
 import static play.mvc.Http.Status.NOT_FOUND;
+import static play.mvc.Http.Status.SERVICE_UNAVAILABLE;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.inject.Inject;
@@ -36,6 +37,7 @@ import java.net.URI;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
@@ -58,12 +60,13 @@ import play.libs.Json;
  * to hold the integration as an export config keyed by the integration's uuid. This is separate
  * from Perf Advisor Endpoints, which serve BYOC until it moves to integrations too.
  *
- * <p>The API methods only record what the user wants. Everything that calls YBM or a collector is
- * done by {@code PACollectorSync} on its tick, through the methods below it: mint a key when the
- * current one is half way to expiry or a rotation was asked for, give the integration to every
- * collector using it, revoke the older keys once they all have the new one, and finish a delete.
- * YBM allows an integration two active keys, so the old key must be gone before the next rotation.
- * A step that fails is retried on the next tick; {@code last_error} and the {@code
+ * <p>The API methods call YBM directly - it is expected to be available, and its answer is what
+ * tells the user whether the service key works - but never a collector. What involves collectors is
+ * done by {@code PACollectorSync} on its tick, through the methods below the API ones: give the
+ * integration to every collector using it, revoke the older keys once they all have the current
+ * one, mint a replacement once a key is half way to expiry, and remove a deleted integration from
+ * the collectors. YBM allows an integration two active keys, so the old key must be gone before the
+ * next rotation. A step that fails is retried on the next tick; {@code last_error} and the {@code
  * AEON_INTEGRATION_ERROR} alert say what is stuck.
  */
 @Singleton
@@ -79,8 +82,9 @@ public class AeonIntegrationService {
   private final Clock clock;
 
   /**
-   * Serializes the writes to one integration: the API's and the sync loop's. Held only around
-   * reading and storing the row, never across a call to YBM or a collector.
+   * Serializes the changes to one integration: the API's and the sync loop's. Held across a mint or
+   * a revoke, so two never race over YBM's two-active-keys limit, but never across a call to a
+   * collector.
    */
   private final KeyLock<UUID> keyLock = new KeyLock<>();
 
@@ -133,10 +137,7 @@ public class AeonIntegrationService {
                 new PlatformServiceException(NOT_FOUND, "Aeon integration " + uuid + " not found"));
   }
 
-  /**
-   * An integration a universe can be registered against now: one that is not being deleted and
-   * already has an integration key to give the collector. A bad request otherwise.
-   */
+  /** An integration a universe can be registered against: one not being deleted. */
   public AeonIntegration getForRegistration(UUID customerUuid, UUID uuid) {
     AeonIntegration integration =
         AeonIntegration.get(customerUuid, uuid)
@@ -148,22 +149,12 @@ public class AeonIntegrationService {
       throw new PlatformServiceException(
           BAD_REQUEST, "Aeon integration '" + integration.getName() + "' is being deleted");
     }
-    if (integration.currentKey().isEmpty()) {
-      throw new PlatformServiceException(
-          BAD_REQUEST,
-          "Aeon integration '"
-              + integration.getName()
-              + "' has no integration key yet: "
-              + (integration.getLastError() != null
-                  ? integration.getLastError()
-                  : "one is minted within a minute of creating the integration"));
-    }
     return integration;
   }
 
   /**
-   * Connects an integration. Only the service key's claims and the settings are checked here; the
-   * first integration key is minted by the sync loop, and a failure shows up in last_error.
+   * Connects an integration: reads the service key and mints the first integration key with it, so
+   * a service key YBM does not take is an error here.
    */
   public AeonIntegration create(UUID customerUuid, Spec spec) {
     if (StringUtils.isBlank(spec.serviceKey())) {
@@ -175,12 +166,19 @@ public class AeonIntegrationService {
     integration.setCustomerUUID(customerUuid);
     apply(integration, spec, claims);
     validate(integration);
+    AeonIngestKey first;
+    try {
+      first = mint(integration);
+    } catch (RuntimeException e) {
+      throw toPlatformException(e, integration);
+    }
+    integration.setIngestKeys(new ArrayList<>(List.of(first)));
     Date now = Date.from(clock.instant());
     integration.setCreateTime(now);
     integration.setUpdateTime(now);
     integration.save();
     log.info(
-        "Added Aeon integration {} ({}) for YBM integration {}",
+        "Connected Aeon integration {} ({}) to YBM integration {}",
         integration.getUuid(),
         integration.getName(),
         integration.getYbmIntegrationId());
@@ -189,8 +187,9 @@ public class AeonIntegrationService {
 
   /**
    * Edits an integration. A new service key must belong to the same YBM integration: the stored
-   * ingest keys are that integration's, and moving to another is a new connection. The collectors
-   * get the change from the sync loop, which sees the new update time.
+   * ingest keys are that integration's, and moving to another is a new connection. A new URL or key
+   * is checked with YBM first. The collectors get the change from the sync loop, which sees the new
+   * update time.
    */
   public AeonIntegration update(UUID customerUuid, UUID uuid, Spec spec) {
     return locked(
@@ -211,8 +210,18 @@ public class AeonIntegrationService {
                     + integration.getYbmIntegrationId()
                     + ". Add a new Aeon integration to connect to another one");
           }
+          String ybmUrl = integration.getYbmUrl();
+          String serviceKey = integration.getServiceKey();
           apply(integration, spec, claims);
           validate(integration);
+          if (!integration.getYbmUrl().equals(ybmUrl)
+              || !integration.getServiceKey().equals(serviceKey)) {
+            try {
+              ybm.list(integration.getYbmUrl(), integration.getServiceKey(), claims);
+            } catch (RuntimeException e) {
+              throw toPlatformException(e, integration);
+            }
+          }
           integration.setUpdateTime(Date.from(clock.instant()));
           integration.update();
           return integration;
@@ -220,10 +229,14 @@ public class AeonIntegrationService {
   }
 
   /**
-   * Asks for an integration to be deleted, refused while a universe still sends through it. The
-   * sync loop removes it from the collectors, revokes its keys and deletes it.
+   * Deletes an integration, refused while a universe still sends through it. Its keys are revoked
+   * in YBM here; then it is marked DELETING, and the sync loop removes it from the collectors and
+   * deletes it.
+   *
+   * <p>A service key YBM no longer takes cannot revoke anything. {@code force} deletes the
+   * integration anyway, and the keys it held expire on their own.
    */
-  public void delete(UUID customerUuid, UUID uuid) {
+  public void delete(UUID customerUuid, UUID uuid, boolean force) {
     locked(
         uuid,
         () -> {
@@ -240,6 +253,33 @@ public class AeonIntegrationService {
                     + "' is still used by universes "
                     + inUse.stream().map(Universe::getName).collect(Collectors.joining(", ")));
           }
+          for (AeonIngestKey key : List.copyOf(integration.getIngestKeys())) {
+            try {
+              ybm.revoke(
+                  integration.getYbmUrl(),
+                  integration.getServiceKey(),
+                  claims(integration),
+                  key.getId());
+            } catch (RuntimeException e) {
+              if (!force) {
+                PlatformServiceException refused = toPlatformException(e, integration);
+                throw new PlatformServiceException(
+                    refused.getHttpStatus(),
+                    "Could not revoke the integration keys: "
+                        + describe(e, integration)
+                        + ". Delete with force to remove the integration anyway; its keys expire"
+                        + " on their own");
+              }
+              log.warn(
+                  "Could not revoke ingest key {} of Aeon integration {}; deleting anyway, it"
+                      + " expires on {}",
+                  key.getId(),
+                  uuid,
+                  key.getExpiryTime(),
+                  e);
+            }
+            integration.getIngestKeys().remove(key);
+          }
           integration.setState(AeonIntegration.State.DELETING);
           integration.setUpdateTime(Date.from(clock.instant()));
           integration.update();
@@ -248,41 +288,54 @@ public class AeonIntegrationService {
         });
   }
 
-  /** Asks for the integration key to be replaced on the sync loop's next tick. */
+  /**
+   * Replaces the integration key now. The sync loop gives the new key to the collectors and revokes
+   * the old one once they all have it.
+   */
   public AeonIntegration rotateNow(UUID customerUuid, UUID uuid) {
     return locked(
         uuid,
         () -> {
           AeonIntegration integration = getOrNotFound(customerUuid, uuid);
           refuseIfDeleting(integration);
-          integration.setRotationRequested(true);
+          AeonIngestKey minted;
+          try {
+            minted = mint(integration);
+          } catch (RuntimeException e) {
+            throw toPlatformException(e, integration);
+          }
+          integration.getIngestKeys().add(minted);
+          integration.setUpdateTime(Date.from(clock.instant()));
           integration.update();
+          log.info("Minted ingest key {} for Aeon integration {}", minted.getId(), uuid);
           return integration;
         });
   }
 
   // The sync loop's side. PACollectorSync runs these on the HA leader, one tick at a time.
 
-  /**
-   * Mints a key when the integration has none, its current key is half way to expiry, or a rotation
-   * was asked for. Returns the integration as stored afterwards.
-   */
+  /** Mints a replacement once the current key is half way to expiry. Returns it as stored. */
   public AeonIntegration rotateIfDue(AeonIntegration integration) {
-    if (integration.isDeleting()) {
-      return integration;
-    }
-    AeonIngestKey current = integration.currentKey().orElse(null);
-    if (!integration.isRotationRequested() && current != null && !isDue(current)) {
-      return integration;
-    }
-    AeonIngestKey minted = mint(integration);
-    log.info("Minted ingest key {} for Aeon integration {}", minted.getId(), integration.getUuid());
-    return change(
-        integration,
-        stored -> {
+    return locked(
+        integration.getUuid(),
+        () -> {
+          AeonIntegration stored =
+              AeonIntegration.get(integration.getCustomerUUID(), integration.getUuid())
+                  .orElse(null);
+          if (stored == null || stored.isDeleting()) {
+            return integration;
+          }
+          AeonIngestKey current = stored.currentKey().orElse(null);
+          if (current != null && !isDue(current)) {
+            return stored;
+          }
+          AeonIngestKey minted = mint(stored);
           stored.getIngestKeys().add(minted);
-          stored.setRotationRequested(false);
           stored.setUpdateTime(Date.from(clock.instant()));
+          stored.update();
+          log.info(
+              "Minted ingest key {} for Aeon integration {}", minted.getId(), stored.getUuid());
+          return stored;
         });
   }
 
@@ -292,18 +345,27 @@ public class AeonIntegrationService {
    */
   public void revokeRetiredKeys(AeonIntegration integration) {
     for (AeonIngestKey old : integration.retiringKeys()) {
-      ybm.revoke(
-          integration.getYbmUrl(), integration.getServiceKey(), claims(integration), old.getId());
-      change(
-          integration,
-          stored -> stored.getIngestKeys().removeIf(k -> k.getId().equals(old.getId())));
+      // Under the lock, so it never races a mint over YBM's two-active-keys limit.
+      locked(
+          integration.getUuid(),
+          () -> {
+            ybm.revoke(
+                integration.getYbmUrl(),
+                integration.getServiceKey(),
+                claims(integration),
+                old.getId());
+            return change(
+                integration,
+                stored -> stored.getIngestKeys().removeIf(k -> k.getId().equals(old.getId())));
+          });
       log.info("Revoked ingest key {} of Aeon integration {}", old.getId(), integration.getUuid());
     }
   }
 
   /**
-   * Finishes deleting an integration: removes it from every collector of the customer, revokes its
-   * keys and deletes the row. Throws, leaving the integration in place, if any step fails.
+   * Finishes deleting an integration, whose keys {@link #delete} already revoked: removes it from
+   * every collector of the customer, then deletes the row. Throws, leaving the integration in
+   * place, if a collector could not be reached.
    */
   public void finishDelete(AeonIntegration integration, List<PACollector> collectors) {
     List<Universe> inUse = universesUsing(integration);
@@ -322,23 +384,6 @@ public class AeonIntegrationService {
         if (e.getHttpStatus() != NOT_FOUND) {
           throw e;
         }
-      }
-    }
-    for (AeonIngestKey key : integration.getIngestKeys()) {
-      try {
-        ybm.revoke(
-            integration.getYbmUrl(), integration.getServiceKey(), claims(integration), key.getId());
-      } catch (YbmException e) {
-        if (e.getStatus() != 401 && e.getStatus() != 403) {
-          throw e;
-        }
-        // The service key itself is no longer accepted, so no key of it can be revoked. They
-        // expire, and nothing holds them any more.
-        log.warn(
-            "YBM refused the service key of Aeon integration {}; its keys expire on their own: {}",
-            integration.getUuid(),
-            e.getMessage());
-        break;
       }
     }
     locked(
@@ -510,6 +555,26 @@ public class AeonIntegrationService {
         .setYbmAccountId(integration.getYbmAccountId().toString())
         .setYbmProjectId(integration.getYbmProjectId().toString())
         .setIncludeGlobalPaMetrics(false);
+  }
+
+  /** What a failed call to YBM means for the user who made the request. */
+  private PlatformServiceException toPlatformException(RuntimeException e, AeonIntegration ai) {
+    // ApiHelper reports a connection failure as a 500; anything else YBA raised is the answer.
+    if (e instanceof PlatformServiceException pse && pse.getHttpStatus() != 500) {
+      return pse;
+    }
+    if (e instanceof YbmException ybmError) {
+      int status = ybmError.getStatus();
+      if (status == 401 || status == 403 || status == 404) {
+        return fieldError("serviceKey", describe(e, ai));
+      }
+      if (status == CONFLICT) {
+        return new PlatformServiceException(CONFLICT, ybmError.getMessage());
+      }
+    }
+    return new PlatformServiceException(
+        SERVICE_UNAVAILABLE,
+        "Could not reach YugabyteDB Aeon at " + ai.getYbmUrl() + ": " + e.getMessage());
   }
 
   private void refuseIfDeleting(AeonIntegration integration) {

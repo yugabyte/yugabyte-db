@@ -30,8 +30,9 @@ import lombok.ToString;
  * uses the service key to mint the integration keys its collectors push data to YBM with, and
  * rotates them. A universe registered in online mode names the integration as its destination.
  *
- * <p>The API only records what is wanted. Everything that calls YBM or a collector - minting,
- * pushing, revoking, cleaning up after a delete - is done by {@code PACollectorSync}.
+ * <p>The API calls YBM directly; what involves collectors - pushing the integration, revoking a key
+ * once every collector has its replacement, removing a deleted integration - is done by {@code
+ * PACollectorSync}.
  */
 @Data
 @EqualsAndHashCode(callSuper = false)
@@ -41,7 +42,7 @@ public class AeonIntegration extends Model {
 
   public enum State {
     ACTIVE,
-    /** Deletion was asked for; the row goes once collectors and YBM are cleaned up. */
+    /** Its keys are revoked; the row goes once it is off every collector. */
     DELETING
   }
 
@@ -72,9 +73,6 @@ public class AeonIntegration extends Model {
 
   @Enumerated(EnumType.STRING)
   private State state = State.ACTIVE;
-
-  /** Set by "rotate now"; cleared once the replacement key is minted. */
-  private boolean rotationRequested;
 
   /** Why the last attempt to bring the integration up to date failed; cleared when one succeeds. */
   private String lastError;

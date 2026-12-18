@@ -137,11 +137,10 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
         AeonTestTokens.serviceKey(account, project, ybmIntegration));
   }
 
-  /** An integration as the sync loop leaves it after its first tick: holding {@code first}. */
+  /** A new integration whose first key YBM mints as {@code first}. */
   private AeonIntegration create(AeonIngestKey first) {
-    AeonIntegration integration = service.create(customer.getUuid(), spec("aeon-prod"));
     when(ybm.create(any(), any(), any(), any())).thenReturn(first);
-    service.rotateIfDue(integration);
+    AeonIntegration integration = service.create(customer.getUuid(), spec("aeon-prod"));
     reset(ybm);
     return reload(integration);
   }
@@ -150,9 +149,12 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
     return AeonIntegration.get(customer.getUuid(), integration.getUuid()).orElse(null);
   }
 
-  /** Creating an integration only stores it: the first key is the sync loop's job. */
+  /** Create mints the first key, so a service key YBM does not take fails here. */
   @Test
-  public void testCreateStoresTheIntegrationWithoutCallingOut() {
+  public void testCreateMintsTheFirstKey() {
+    AeonIngestKey first = key("key-1");
+    when(ybm.create(any(), any(), any(), any())).thenReturn(first);
+
     AeonIntegration integration = service.create(customer.getUuid(), spec("aeon-prod"));
 
     AeonIntegration stored = reload(integration);
@@ -162,14 +164,35 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
     assertThat(stored.getYbmUrl(), equalTo("https://cloud.example.com"));
     // Left out, so YBM's own ingest endpoint.
     assertThat(stored.getIngestUrl(), equalTo("https://ingest.cloud.example.com"));
-    assertThat(stored.getIngestKeys(), hasSize(0));
+    assertThat(stored.currentKey().get().getId(), equalTo(first.getId()));
     assertThat(stored.getState(), equalTo(AeonIntegration.State.ACTIVE));
-    verifyNoInteractions(ybm, paClient);
+    verify(ybm)
+        .create(
+            eq("https://cloud.example.com"),
+            any(),
+            eq(new AeonServiceKey(account, project, ybmIntegration)),
+            eq(LIFETIME));
+    // Collectors only hear about it from the sync loop.
+    verifyNoInteractions(paClient);
+  }
+
+  @Test
+  public void testAServiceKeyYbmRefusesStoresNothing() {
+    when(ybm.create(any(), any(), any(), any())).thenThrow(new YbmException(401, "unauthorized"));
+
+    Result result =
+        assertPlatformException(() -> service.create(customer.getUuid(), spec("aeon-prod")));
+
+    assertThat(result.status(), equalTo(BAD_REQUEST));
+    assertThat(play.test.Helpers.contentAsString(result), containsString("serviceKey"));
+    assertThat(AeonIntegration.list(customer.getUuid()), hasSize(0));
   }
 
   /** BYOC reaches YBM through its own ingest endpoint, set through the API. */
   @Test
   public void testAnIngestUrlSetIsKept() {
+    when(ybm.create(any(), any(), any(), any())).thenReturn(key("key-1"));
+
     AeonIntegration integration =
         service.create(
             customer.getUuid(),
@@ -184,7 +207,7 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
 
   @Test
   public void testCreateRefusesATakenName() {
-    service.create(customer.getUuid(), spec("aeon-prod"));
+    create(key("key-1"));
 
     Result result =
         assertPlatformException(() -> service.create(customer.getUuid(), spec("aeon-prod")));
@@ -216,24 +239,7 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
 
     assertThat(result.status(), equalTo(BAD_REQUEST));
     assertThat(play.test.Helpers.contentAsString(result), containsString("Perf Advisor Endpoint"));
-  }
-
-  @Test
-  public void testTheFirstKeyIsMintedOnTheFirstTick() {
-    AeonIntegration integration = service.create(customer.getUuid(), spec("aeon-prod"));
-    AeonIngestKey first = key("key-1");
-    when(ybm.create(any(), any(), any(), any())).thenReturn(first);
-
-    AeonIntegration minted = service.rotateIfDue(integration);
-
-    assertThat(minted.currentKey().get().getId(), equalTo(first.getId()));
-    assertThat(reload(integration).getIngestKeys(), hasSize(1));
-    verify(ybm)
-        .create(
-            eq("https://cloud.example.com"),
-            any(),
-            eq(new AeonServiceKey(account, project, ybmIntegration)),
-            eq(LIFETIME));
+    verifyNoInteractions(ybm);
   }
 
   @Test
@@ -270,22 +276,19 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
     verify(ybm).revoke(any(), any(), any(), eq(first.getId()));
   }
 
-  /** "Rotate now" only asks; the next tick mints, and clears the request. */
+  /** "Rotate now" mints the replacement; the sync loop gives it out and revokes the old key. */
   @Test
-  public void testARotationAskedForIsDoneOnTheNextTick() {
+  public void testRotateNowMintsAReplacement() {
     AeonIntegration integration = create(key("key-1"));
-
-    AeonIntegration requested = service.rotateNow(customer.getUuid(), integration.getUuid());
-
-    assertThat(requested.isRotationRequested(), equalTo(true));
-    verifyNoInteractions(ybm, paClient);
-
     AeonIngestKey second = key("key-2");
     when(ybm.create(any(), any(), any(), any())).thenReturn(second);
-    AeonIntegration rotated = service.rotateIfDue(reload(integration));
 
-    assertThat(rotated.isRotationRequested(), equalTo(false));
+    AeonIntegration rotated = service.rotateNow(customer.getUuid(), integration.getUuid());
+
+    assertThat(rotated.getIngestKeys(), hasSize(2));
     assertThat(rotated.currentKey().get().getId(), equalTo(second.getId()));
+    verify(ybm, never()).revoke(any(), any(), any(), any());
+    verifyNoInteractions(paClient);
   }
 
   /**
@@ -308,9 +311,8 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
                 new ListedKey(first.getId(), "ybm-ingest", "ACTIVE"),
                 new ListedKey(orphan, "ybm-ingest", "ACTIVE"),
                 new ListedKey(revoked, "ybm-ingest", "REVOKED")));
-    service.rotateNow(customer.getUuid(), integration.getUuid());
 
-    AeonIntegration rotated = service.rotateIfDue(reload(integration));
+    AeonIntegration rotated = service.rotateNow(customer.getUuid(), integration.getUuid());
 
     verify(ybm).revoke(any(), any(), any(), eq(orphan));
     verify(ybm, never()).revoke(any(), any(), any(), eq(revoked));
@@ -348,16 +350,6 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
   }
 
   @Test
-  public void testARefusedServiceKeyIsDescribedForTheUser() {
-    AeonIntegration integration = create(key("key-1"));
-
-    String described =
-        AeonIntegrationService.describe(new YbmException(401, "unauthorized"), integration);
-
-    assertThat(described, containsString("refused the service key"));
-  }
-
-  @Test
   public void testAServiceKeyOfAnotherIntegrationIsRefused() {
     AeonIntegration integration = create(key("key-1"));
     AeonIntegrationService.Spec other =
@@ -373,6 +365,19 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
 
     assertThat(result.status(), equalTo(BAD_REQUEST));
     assertThat(play.test.Helpers.contentAsString(result), containsString("serviceKey"));
+  }
+
+  @Test
+  public void testANewYbmUrlIsCheckedWithYbm() {
+    AeonIntegration integration = create(key("key-1"));
+    when(ybm.list(any(), any(), any())).thenThrow(new YbmException(404, "not found"));
+    AeonIntegrationService.Spec moved =
+        new AeonIntegrationService.Spec("aeon-prod", "https://cloud.other.example.com", null, null);
+
+    assertThrowsStatus(
+        BAD_REQUEST, () -> service.update(customer.getUuid(), integration.getUuid(), moved));
+
+    assertThat(reload(integration).getYbmUrl(), equalTo("https://cloud.example.com"));
   }
 
   /** An edit is stored with a new update time, which is what makes the sync loop push it. */
@@ -397,42 +402,59 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
     AeonIntegration integration = create(key("key-1"));
     sendingThrough(integration);
 
-    assertThrowsStatus(CONFLICT, () -> service.delete(customer.getUuid(), integration.getUuid()));
+    assertThrowsStatus(
+        CONFLICT, () -> service.delete(customer.getUuid(), integration.getUuid(), false));
 
     assertThat(reload(integration).getState(), equalTo(AeonIntegration.State.ACTIVE));
+    verifyNoInteractions(ybm);
   }
 
   /**
-   * Delete only marks the integration; edits, rotations and registrations are refused from then.
+   * Delete revokes the keys and marks the integration; the sync loop takes it off the collectors.
+   * Rotations and registrations are refused from then.
    */
   @Test
-  public void testDeleteMarksTheIntegrationForTheSyncLoop() {
-    AeonIntegration integration = create(key("key-1"));
+  public void testDeleteRevokesTheKeysAndMarksTheIntegration() {
+    AeonIngestKey first = key("key-1");
+    AeonIntegration integration = create(first);
 
-    service.delete(customer.getUuid(), integration.getUuid());
+    service.delete(customer.getUuid(), integration.getUuid(), false);
 
-    assertThat(reload(integration).getState(), equalTo(AeonIntegration.State.DELETING));
-    verifyNoInteractions(ybm, paClient);
+    AeonIntegration stored = reload(integration);
+    assertThat(stored.getState(), equalTo(AeonIntegration.State.DELETING));
+    assertThat(stored.getIngestKeys(), hasSize(0));
+    verify(ybm).revoke(any(), any(), any(), eq(first.getId()));
+    verifyNoInteractions(paClient);
     assertThrowsStatus(
         CONFLICT, () -> service.rotateNow(customer.getUuid(), integration.getUuid()));
     assertThrowsStatus(
         BAD_REQUEST, () -> service.getForRegistration(customer.getUuid(), integration.getUuid()));
   }
 
-  /** Until its first key is minted, there is nothing to give a collector. */
+  /** A service key YBM no longer takes cannot revoke anything: only a forced delete goes ahead. */
   @Test
-  public void testAnIntegrationWithoutAKeyCannotBeRegisteredAgainst() {
-    AeonIntegration integration = service.create(customer.getUuid(), spec("aeon-prod"));
+  public void testADeleteYbmRefusesNeedsForce() {
+    AeonIntegration integration = create(key("key-1"));
+    doThrow(new YbmException(401, "unauthorized")).when(ybm).revoke(any(), any(), any(), any());
 
-    assertThrowsStatus(
-        BAD_REQUEST, () -> service.getForRegistration(customer.getUuid(), integration.getUuid()));
+    Result result =
+        assertPlatformException(
+            () -> service.delete(customer.getUuid(), integration.getUuid(), false));
+
+    assertThat(result.status(), equalTo(BAD_REQUEST));
+    assertThat(play.test.Helpers.contentAsString(result), containsString("force"));
+    assertThat(reload(integration).getState(), equalTo(AeonIntegration.State.ACTIVE));
+
+    service.delete(customer.getUuid(), integration.getUuid(), true);
+
+    assertThat(reload(integration).getState(), equalTo(AeonIntegration.State.DELETING));
   }
 
   @Test
-  public void testFinishingADeleteRemovesTheExportConfigAndRevokesTheKeys() {
-    AeonIngestKey first = key("key-1");
-    AeonIntegration integration = create(first);
-    service.delete(customer.getUuid(), integration.getUuid());
+  public void testFinishingADeleteRemovesTheExportConfigAndTheIntegration() {
+    AeonIntegration integration = create(key("key-1"));
+    service.delete(customer.getUuid(), integration.getUuid(), false);
+    reset(ybm);
     // A collector that never had it.
     doThrow(new PlatformServiceException(NOT_FOUND, "not found"))
         .when(paClient)
@@ -442,13 +464,13 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
 
     assertThat(reload(integration), nullValue());
     verify(paClient).deleteExportConfig(collector, integration.getUuid());
-    verify(ybm).revoke(any(), any(), any(), eq(first.getId()));
+    verifyNoInteractions(ybm);
   }
 
   @Test
   public void testADeleteWaitsForEveryCollector() {
     AeonIntegration integration = create(key("key-1"));
-    service.delete(customer.getUuid(), integration.getUuid());
+    service.delete(customer.getUuid(), integration.getUuid(), false);
     doThrow(new PlatformServiceException(502, "collector down"))
         .when(paClient)
         .deleteExportConfig(any(), any());
@@ -456,19 +478,6 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
     assertThrowsStatus(502, () -> service.finishDelete(reload(integration), List.of(collector)));
 
     assertThat(reload(integration), notNullValue());
-    verify(ybm, never()).revoke(any(), any(), any(), any());
-  }
-
-  /** A service key YBM no longer accepts cannot revoke anything; the keys expire on their own. */
-  @Test
-  public void testADeleteFinishesWhenYbmNoLongerTakesTheServiceKey() {
-    AeonIntegration integration = create(key("key-1"));
-    service.delete(customer.getUuid(), integration.getUuid());
-    doThrow(new YbmException(401, "unauthorized")).when(ybm).revoke(any(), any(), any(), any());
-
-    service.finishDelete(reload(integration), List.of(collector));
-
-    assertThat(reload(integration), nullValue());
   }
 
   @Test
