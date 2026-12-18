@@ -466,6 +466,11 @@ DEFINE_NON_RUNTIME_bool(ysql_tcmalloc_per_cpu_caches, false,
     "thread, so per-CPU caches leave it a separate cache on every CPU it has run on; per-thread "
     "caches keep one.");
 
+DEFINE_NON_RUNTIME_int64(ysql_tcmalloc_max_total_thread_cache_bytes, 8 * 1024 * 1024,
+    "Total bytes that TCMalloc may keep in the per-thread caches of each YSQL process, when "
+    "ysql_tcmalloc_per_cpu_caches is false. A backend's allocating thread can otherwise claim "
+    "nearly all of TCMalloc's 32 MiB default. Zero or less keeps TCMalloc's default.");
+
 DEFINE_RUNTIME_PG_FLAG(bool, yb_enable_nop_alter_role_optimization, true,
     "Enable nop alter role statement optimization.");
 
@@ -1263,6 +1268,8 @@ Status PgWrapper::Start() {
   // Read by a constructor in the postgres executable (yb_tcmalloc_utils.c), before main().
   proc_->SetEnv("YB_PG_TCMALLOC_DISABLE_PER_CPU_CACHES",
                 FLAGS_ysql_tcmalloc_per_cpu_caches ? "0" : "1");
+  proc_->SetEnv("YB_PG_TCMALLOC_MAX_TOTAL_THREAD_CACHE_BYTES",
+                std::to_string(FLAGS_ysql_tcmalloc_max_total_thread_cache_bytes));
 
 #ifdef __linux__
   if (!FLAGS_postmaster_cgroup.empty()) {

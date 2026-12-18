@@ -388,9 +388,9 @@ assign_tcmalloc_sample_period(int newval, void *extra)
  * release to return.  It visits every size class on every CPU that the
  * backend ran on, which costs tens of microseconds per statement.
  *
- * With per-thread caches, the backend's thread cache can grow to most of
- * TCMalloc's 32 MiB process budget, and TCMalloc shrinks it only on later
- * frees, so an idle backend keeps it.  Above TCMalloc's nominal per-thread
+ * With per-thread caches, the backend's thread cache can grow to most of the
+ * process's thread cache budget (ysql_tcmalloc_max_total_thread_cache_bytes),
+ * and TCMalloc shrinks it only on later frees, so an idle backend keeps it.  Above TCMalloc's nominal per-thread
  * cap, return the whole cache, like the drain, before the release.  Below it,
  * keep the cache warm: emptying it after every statement would restart
  * TCMalloc's slow-start growth on the next one.
@@ -422,6 +422,10 @@ YbReleaseTCMallocMemoryAfterStatement(void)
 extern void TCMalloc_Internal_SetPerCpuCachesEnabledNoBuildRequirement(bool v);
 #pragma weak TCMalloc_Internal_SetPerCpuCachesEnabledNoBuildRequirement
 
+/* Behind MallocExtension::SetMaxTotalThreadCacheBytes; weak for the same reason. */
+extern void TCMalloc_Internal_SetMaxTotalThreadCacheBytes(int64_t v);
+#pragma weak TCMalloc_Internal_SetMaxTotalThreadCacheBytes
+
 static void YbSetTCMallocCacheMode(void) __attribute__((constructor(101)));
 
 /*
@@ -441,12 +445,33 @@ static void YbSetTCMallocCacheMode(void) __attribute__((constructor(101)));
  * constructor runs.  TCMalloc is linked statically into the postgres
  * executable and registers no prioritized constructors, so this one, with a
  * priority, runs first.
+ *
+ * It also sets the total thread cache budget from
+ * YB_PG_TCMALLOC_MAX_TOTAL_THREAD_CACHE_BYTES (gflag
+ * ysql_tcmalloc_max_total_thread_cache_bytes).  A thread raises its own cache
+ * limit until that process-wide budget is used up, and a backend has one
+ * allocating thread, so the budget is in effect the backend's cache size.
+ * Forked backends inherit it.
  */
 static void
 YbSetTCMallocCacheMode(void)
 {
-	if (YBCIsEnvVarTrue("YB_PG_TCMALLOC_DISABLE_PER_CPU_CACHES") &&
-		TCMalloc_Internal_SetPerCpuCachesEnabledNoBuildRequirement != NULL)
+	const char *max_thread_cache_bytes;
+
+	if (!YBCIsEnvVarTrue("YB_PG_TCMALLOC_DISABLE_PER_CPU_CACHES"))
+		return;
+
+	if (TCMalloc_Internal_SetPerCpuCachesEnabledNoBuildRequirement != NULL)
 		TCMalloc_Internal_SetPerCpuCachesEnabledNoBuildRequirement(false);
+
+	max_thread_cache_bytes = getenv("YB_PG_TCMALLOC_MAX_TOTAL_THREAD_CACHE_BYTES");
+	if (max_thread_cache_bytes != NULL &&
+		TCMalloc_Internal_SetMaxTotalThreadCacheBytes != NULL)
+	{
+		int64_t		bytes = strtoll(max_thread_cache_bytes, NULL, 10);
+
+		if (bytes > 0)
+			TCMalloc_Internal_SetMaxTotalThreadCacheBytes(bytes);
+	}
 }
 #endif
