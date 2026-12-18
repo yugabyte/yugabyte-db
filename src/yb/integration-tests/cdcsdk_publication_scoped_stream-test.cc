@@ -1291,14 +1291,16 @@ TEST_F(CDCSDKYsqlTest, TestPublicationDdlWaitsForCleanupOfPublicationDroppedTabl
     const auto status = conn.Execute(ddl);
     ASSERT_NOK(status);
     ASSERT_STR_CONTAINS(
-        status.ToString(), "Tables dropped from publication pub1 are being cleaned up");
+        status.ToString(),
+        "Tables are being removed from the replication slots of publication pub1");
   }
   auto refused = CreateConsistentSnapshotStreamWithReplicationSlot(
       "rs2", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */,
       test_namespace_name, "pgoutput", "pub1");
   ASSERT_NOK(refused);
   ASSERT_STR_CONTAINS(
-      refused.status().ToString(), "Tables dropped from publication pub1 are being cleaned up");
+      refused.status().ToString(),
+      "Tables are being removed from the replication slots of publication pub1");
 
   resume_cleanup = true;
   ASSERT_OK(WaitFor(
