@@ -1258,9 +1258,10 @@ class PgCatalogVersionConnMgrAuthPassthroughTest
         "--ysql_enable_read_request_cache_for_connection_auth=false");
     // See PgCatalogVersionConnManagerTest.
     options->extra_tserver_flags.push_back("--ysql_conn_mgr_reserve_internal_conns=5");
-    // ALTER ROLE ... PASSWORD then increments the catalog version only for connection manager, as
-    // with the 2025.2 defaults. Negative catcache entries stay off as in 2025.2: they are only
-    // supported when every DDL increments the catalog version.
+    // ALTER ROLE ... PASSWORD then increments the catalog version only because connection manager
+    // is on, whether or not the DDL runs through it, as with the 2025.2 defaults. Negative
+    // catcache entries stay off as in 2025.2: they are only supported when every DDL increments
+    // the catalog version.
     options->extra_tserver_flags.push_back(
         "--ysql_yb_test_make_all_ddl_statements_incrementing=false");
     options->extra_tserver_flags.push_back(
