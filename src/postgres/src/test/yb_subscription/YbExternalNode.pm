@@ -432,7 +432,9 @@ sub _mirror_log_from
 		my $buf;
 		while (read($in, $buf, 1 << 16)) { print $out $buf; }
 		close $out;
-		$self->{_logtaken} = $size;
+		# Where the read stopped, not $size: the server keeps writing during
+		# the copy, and what it wrote is already in the mirror.
+		$self->{_logtaken} = tell($in);
 	}
 	close $in;
 	return;
