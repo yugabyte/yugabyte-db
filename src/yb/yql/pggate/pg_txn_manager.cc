@@ -1312,8 +1312,8 @@ Result<bool> PgTxnManager::TransactionHasNonTransactionalWrites() const {
 }
 
 YbcTxnPriorityRequirement PgTxnManager::GetTxnPriorityRequirement() const {
-  // Priorities only matter under Fail-on-Conflict, where the incoming transaction fails on a
-  // priority tie. Two things rely on that:
+  // Priorities only matter under Fail-on-Conflict, where the incoming transaction fails unless its
+  // priority is higher than the holder's, so it also fails on a tie. Two things rely on that:
   //
   // 1. NOWAIT, which always uses Fail-on-Conflict: since all transactions share the highest
   //    priority, a NOWAIT statement fails instead of aborting the transactions holding the lock.
