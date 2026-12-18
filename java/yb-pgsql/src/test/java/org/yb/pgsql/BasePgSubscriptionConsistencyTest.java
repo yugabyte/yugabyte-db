@@ -74,6 +74,11 @@ public abstract class BasePgSubscriptionConsistencyTest extends BasePgSubscripti
   /** Expected failures that were hit, reported at the end of the test. */
   private final List<String> expectedFailuresHit = new ArrayList<>();
 
+  /** The tolerated apply errors logged so far. */
+  private long applyErrorsLogged = 0;
+
+  private static final long TOLERATED_LOG_WAIT_MS = 10000;
+
   protected BasePgSubscriptionConsistencyTest(String replicaIdentity, String applyMode) {
     this(false, replicaIdentity, applyMode);
   }
@@ -372,12 +377,39 @@ public abstract class BasePgSubscriptionConsistencyTest extends BasePgSubscripti
     }
   }
 
-  /** Fails if the subscription has recorded an apply error. */
+  /**
+   * Fails if the subscription has recorded an apply error that toleratedApplyErrors() does not
+   * account for.  A tolerated one is logged and recorded as an expected failure.
+   */
   protected void checkNoApplyErrors(String what) throws Exception {
     long errors = applyErrorCount();
-    if (errors != 0) {
-      fail(what + ": the apply worker hit " + errors + " apply error(s)");
+    if (errors > toleratedApplyErrors() && toleratedApplyErrorReason() != null) {
+      // The count can move before the log line that accounts for it reaches the test.
+      long deadline = System.currentTimeMillis() + TOLERATED_LOG_WAIT_MS;
+      while (errors > toleratedApplyErrors() && System.currentTimeMillis() < deadline) {
+        Thread.sleep(POLL_INTERVAL_MS);
+        errors = applyErrorCount();
+      }
     }
+    long tolerated = toleratedApplyErrors();
+    if (errors > tolerated) {
+      fail(what + ": the apply worker hit " + errors + " apply error(s)"
+           + (tolerated > 0 ? ", " + tolerated + " of them tolerated" : ""));
+    }
+    for (; applyErrorsLogged < errors; applyErrorsLogged++) {
+      LOG.info("Expected failure ({}): {}: an apply error", toleratedApplyErrorReason(), what);
+      expectedFailuresHit.add(toleratedApplyErrorReason());
+    }
+  }
+
+  /** How many apply errors the test accepts so far; see toleratedApplyErrorReason(). */
+  protected long toleratedApplyErrors() {
+    return 0;
+  }
+
+  /** Why toleratedApplyErrors() accepts some, or null when it accepts none. */
+  protected String toleratedApplyErrorReason() {
+    return null;
   }
 
   /**
