@@ -26,10 +26,16 @@ import org.yb.YBParameterizedTestRunner;
  * side only.
  */
 @RunWith(value = YBParameterizedTestRunner.class)
-public class TestPgSubscriptionConsistencyShapes extends BasePgSubscriptionConsistencyTest {
+public class TestPgSubscriptionConsistencyShapes
+    extends BasePgSubscriptionSchemaConsistencyTest {
 
-  public TestPgSubscriptionConsistencyShapes(String replicaIdentity, boolean bufferWrites) {
-    super(replicaIdentity, bufferWrites);
+  public TestPgSubscriptionConsistencyShapes(String replicaIdentity, String applyMode) {
+    super(replicaIdentity, applyMode);
+  }
+
+  protected TestPgSubscriptionConsistencyShapes(boolean pgPublisher, String replicaIdentity,
+                                                String applyMode) {
+    super(pgPublisher, replicaIdentity, applyMode);
   }
 
   @Test
@@ -71,7 +77,6 @@ public class TestPgSubscriptionConsistencyShapes extends BasePgSubscriptionConsi
     return new Table("mk")
         .ddl("CREATE TABLE mk (a int, b int, c text, v text, "
              + "PRIMARY KEY ((a) HASH, b ASC, c DESC)) SPLIT INTO 3 TABLETS")
-        .orderBy("a, b, c")
         .preload(series(rows, 1, 150))
         .stream(series(rows, 151, 200),
                 "UPDATE mk SET v = v || 'u' WHERE b % 3 = 0",
@@ -115,12 +120,13 @@ public class TestPgSubscriptionConsistencyShapes extends BasePgSubscriptionConsi
         + "FROM generate_series(%d, %d) i";
     return new Table("pr")
         .ddl("CREATE TABLE pr (k int, d date, v text, PRIMARY KEY (k, d)) PARTITION BY RANGE (d)",
-             "CREATE TABLE pr_2020 PARTITION OF pr FOR VALUES FROM ('2020-01-01') TO ('2021-01-01')",
-             "CREATE TABLE pr_2021 PARTITION OF pr FOR VALUES FROM ('2021-01-01') TO ('2022-01-01')",
+             "CREATE TABLE pr_2020 PARTITION OF pr "
+             + "FOR VALUES FROM ('2020-01-01') TO ('2021-01-01')",
+             "CREATE TABLE pr_2021 PARTITION OF pr "
+             + "FOR VALUES FROM ('2021-01-01') TO ('2022-01-01')",
              "CREATE TABLE pr_def PARTITION OF pr DEFAULT",
              "CREATE INDEX pr_v ON pr (v)")
         .alsoIdentity("pr_2020", "pr_2021", "pr_def")
-        .orderBy("k, d")
         .preload(series(rows, 1, 120))
         .stream(series(rows, 121, 140),
                 "UPDATE pr SET d = d + 365 WHERE k % 5 = 1",
@@ -141,7 +147,6 @@ public class TestPgSubscriptionConsistencyShapes extends BasePgSubscriptionConsi
              "CREATE TABLE pl_def PARTITION OF pl DEFAULT",
              "CREATE INDEX pl_v ON pl (v)")
         .alsoIdentity("pl_us", "pl_eu", "pl_def")
-        .orderBy("k, region")
         .preload(series(rows, 1, 120))
         .stream(series(rows, 121, 140),
                 "UPDATE pl SET region = 'us' WHERE k % 6 = 1 AND region <> 'us'",
@@ -183,7 +188,6 @@ public class TestPgSubscriptionConsistencyShapes extends BasePgSubscriptionConsi
         .ddl("CREATE TABLE np (a int, b text, c numeric)",
              "CREATE INDEX np_a ON np (a)")
         .identity("FULL")
-        .orderBy("t::text")
         .preload("INSERT INTO np SELECT i % 20, 'b' || (i % 20), i % 3 "
                  + "FROM generate_series(1, 60) i",
                  "INSERT INTO np SELECT 1, 'dup', 1 FROM generate_series(1, 3)",
