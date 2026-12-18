@@ -756,7 +756,8 @@ TEST_F(BackupTxnTest, RestartFollowerPostponingSnapshotFlush) {
   }
   ASSERT_NE(follower, nullptr);
   auto* ts = cluster_->find_tablet_server(follower->permanent_uuid());
-  SnapshotFlushInterceptor interceptor(ASSERT_RESULT(follower->shared_tablet()).get());
+  auto follower_tablet = ASSERT_RESULT(follower->shared_tablet());
+  SnapshotFlushInterceptor interceptor(follower_tablet.get());
   auto snapshot_id = ASSERT_RESULT(snapshot_util_->StartSnapshot(table_));
   ASSERT_OK(interceptor.WaitIntercepted(kWaitTimeout * kTimeMultiplier));
   // The majority applies the operation without the follower.
@@ -769,10 +770,13 @@ TEST_F(BackupTxnTest, RestartFollowerPostponingSnapshotFlush) {
     ts->Shutdown();
     shut_down = true;
   });
-  SleepFor(1s * kTimeMultiplier);
+  ASSERT_OK(WaitFor([&] {
+    return follower_tablet->IsShutdownRequested();
+  }, kWaitTimeout * kTimeMultiplier, "Follower tablet shutdown requested"));
   ASSERT_FALSE(shut_down.load()) << "Shutdown did not wait for the flush";
   interceptor.Release();
   threads.JoinAll();
+  follower_tablet.reset();
 
   ASSERT_NO_FATALS(WriteData(WriteOpType::UPDATE));
   ASSERT_OK(ts->Start());

@@ -103,8 +103,9 @@ transactions into the postponed state, is replaced by the blocking wait in the t
 - The leader rarely has pending applies to wait for: `TabletSnapshotOp` calls
   `ResolveIntents(..., WaitForApply::kTrue)` before it submits the operation. They remain after a
   leader change or for operations that skip that call, such as clone.
-- To check: `TabletPeer::EnterQuiescentMode` checks that followers have the ops durably, not that
-  they applied them.
+- Quiescent mode needs no change. `TabletPeer::EnterQuiescentMode` checks that followers have the
+  ops durably, not that they applied them, and a follower needs no heartbeat to resume: its own
+  pool task resumes the apply.
 
 ### Leader
 
