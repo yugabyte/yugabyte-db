@@ -2243,6 +2243,31 @@ templates:
         nodes(s) for universe '{{ $labels.source_name }}'.
         Affected nodes: {{ $labels.affected_node_names }}
 
+  UNIVERSE_EXTRA_YB_CONTROLLERS_RUNNING:
+    name: Extra YB-Controller processes are running in the universe
+    description: Found more than one yb-controller-server process running on a node
+    queryTemplate: count by (universe_uuid) (last_over_time(yb_node_controller_process_count{universe_uuid="__universeUuid__"}[1m]) > 1)
+      {{ query_condition }} {{ query_threshold }}
+    defaultDurationSec: 600
+    createForNewCustomer: true
+    defaultThresholdMap:
+      SEVERE:
+        threshold: 0.0
+    targetType: UNIVERSE
+    defaultThresholdCondition: GREATER_THAN
+    defaultThresholdUnit: COUNT
+    thresholdUnitName: node(s)
+    labels:
+      affected_node_names: >-
+        {{ range $index, $element := query "last_over_time(yb_node_controller_process_count{universe_uuid='{{
+        $labels.universe_uuid }}'}[1m]) > 1" }}{{if $index}},{{end}}{{ $element.Labels.node_name }}{{ end }}
+    annotations:
+      summary: >-
+        More than one yb-controller-server process is running on {{ $value | printf "%.0f" }}
+        node(s) of universe '{{ $labels.source_name }}'. Backups can fail on a YBC without
+        exclusive port binding; stop the extra processes listed in the health check.
+        Affected nodes: {{ $labels.affected_node_names }}
+
   CONTINUOUS_BACKUPS_STATUS:
     name: Continuous Backups Status
     description: The most recent backup uploaded to remote storage was successful
