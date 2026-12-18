@@ -829,6 +829,133 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
         intent.getImageBundleUUIDForProvider(ociBundle.getProvider().getUuid()));
   }
 
+  @Test
+  public void testVMImageUpgradeLeavesBundleOfClusterNotInParams() {
+    ImageBundle oldBundle =
+        ImageBundle.create(defaultProvider, "ib-old", getImageBundleDetails(1), true);
+    ImageBundle newBundle =
+        ImageBundle.create(defaultProvider, "ib-new", getImageBundleDetails(1), false);
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              UserIntent primaryIntent = details.getPrimaryCluster().userIntent;
+              DeviceInfo deviceInfo = new DeviceInfo();
+              deviceInfo.storageType = StorageType.Persistent;
+              deviceInfo.numVolumes = 1;
+              TestUtils.existingProviderInitializer(primaryIntent)
+                  .setProviderType(CloudType.aws)
+                  .setDeviceInfo(deviceInfo);
+              for (NodeDetails node : details.nodeDetailsSet) {
+                node.cloudInfo.region = "region-1";
+                node.cloudInfo.cloud = CloudType.aws.toString();
+              }
+              UserIntent rrIntent = primaryIntent.clone();
+              rrIntent.numNodes = 1;
+              rrIntent.replicationFactor = 1;
+              rrIntent.setProviderImageBundleUUID(defaultProvider.getUuid(), oldBundle.getUuid());
+              Cluster rr = new Cluster(UniverseDefinitionTaskParams.ClusterType.ASYNC, rrIntent);
+              rr.placementInfo = new PlacementInfo();
+              PlacementInfoUtil.addPlacementZone(az1.getUuid(), rr.placementInfo, 1, 1, false);
+              details.clusters.add(rr);
+              NodeDetails node = new NodeDetails();
+              node.nodeIdx = 4;
+              node.placementUuid = rr.uuid;
+              node.nodeName = "host-n4";
+              node.nodeUuid = UUID.randomUUID();
+              node.isTserver = true;
+              node.cloudInfo = new CloudSpecificInfo();
+              node.cloudInfo.private_ip = "10.0.0.4";
+              node.cloudInfo.az = az1.getCode();
+              node.cloudInfo.region = "region-1";
+              node.cloudInfo.cloud = CloudType.aws.toString();
+              node.azUuid = az1.getUuid();
+              node.state = NodeDetails.NodeState.Live;
+              details.nodeDetailsSet.add(node);
+            });
+    UniverseDefinitionTaskParams details = defaultUniverse.getUniverseDetails();
+    Cluster primary = details.getPrimaryCluster();
+    Cluster rr = details.getReadOnlyClusters().get(0);
+
+    VMImageUpgradeParams taskParams = new VMImageUpgradeParams();
+    taskParams.clusters = Collections.singletonList(primary);
+    taskParams.machineImages = null;
+    taskParams.imageBundles =
+        Arrays.asList(
+            new VMImageUpgradeParams.ImageBundleUpgradeInfo(
+                primary.uuid, newBundle.getUuid(), defaultProvider.getUuid()),
+            new VMImageUpgradeParams.ImageBundleUpgradeInfo(
+                rr.uuid, newBundle.getUuid(), defaultProvider.getUuid()));
+    stubAwsRootVolumeCreation();
+
+    assertSucceeded(submitTask(taskParams, defaultUniverse.getVersion()));
+
+    assertEquals(
+        ImmutableSet.of("host-n1", "host-n2", "host-n3"), getReplaceRootVolumeParams().keySet());
+    details = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getUniverseDetails();
+    assertEquals(
+        newBundle.getUuid(),
+        details
+            .getPrimaryCluster()
+            .userIntent
+            .getImageBundleUUIDForProvider(defaultProvider.getUuid()));
+    assertEquals(
+        oldBundle.getUuid(),
+        details
+            .getClusterByUuid(rr.uuid)
+            .userIntent
+            .getImageBundleUUIDForProvider(defaultProvider.getUuid()));
+  }
+
+  @Test
+  public void testVMImageUpgradeRecordsOnlyBundleNodesUsedForSingleProviderCluster() {
+    ImageBundle bundle =
+        ImageBundle.create(defaultProvider, "ib-1", getImageBundleDetails(1), true);
+    // Nodes of a single-provider cluster take the first entry for it, so the second is never
+    // used or validated, even with a bundle of a provider outside the cluster.
+    ImageBundle otherProviderBundle =
+        ImageBundle.create(
+            ModelFactory.ociProvider(defaultCustomer), "ib-oci", getImageBundleDetails(1), true);
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              DeviceInfo deviceInfo = new DeviceInfo();
+              deviceInfo.storageType = StorageType.Persistent;
+              deviceInfo.numVolumes = 1;
+              TestUtils.existingProviderInitializer(details.getPrimaryCluster().userIntent)
+                  .setProviderType(CloudType.aws)
+                  .setDeviceInfo(deviceInfo);
+              for (NodeDetails node : details.nodeDetailsSet) {
+                node.cloudInfo.region = "region-1";
+                node.cloudInfo.cloud = CloudType.aws.toString();
+              }
+            });
+    UUID clusterUuid = defaultUniverse.getUniverseDetails().getPrimaryCluster().uuid;
+
+    VMImageUpgradeParams taskParams = new VMImageUpgradeParams();
+    taskParams.clusters = defaultUniverse.getUniverseDetails().clusters;
+    taskParams.machineImages = null;
+    taskParams.imageBundles =
+        Arrays.asList(
+            new VMImageUpgradeParams.ImageBundleUpgradeInfo(
+                clusterUuid, bundle.getUuid(), defaultProvider.getUuid()),
+            new VMImageUpgradeParams.ImageBundleUpgradeInfo(
+                clusterUuid, otherProviderBundle.getUuid(), null));
+    stubAwsRootVolumeCreation();
+
+    assertSucceeded(submitTask(taskParams, defaultUniverse.getVersion()));
+
+    UserIntent intent =
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+            .getUniverseDetails()
+            .getPrimaryCluster()
+            .userIntent;
+    assertEquals(bundle.getUuid(), intent.getImageBundleUUIDForProvider(defaultProvider.getUuid()));
+  }
+
   private void stubAwsRootVolumeCreation() {
     for (AvailabilityZone az : Arrays.asList(az1, az2, az3)) {
       when(mockNodeManager.nodeCommand(
