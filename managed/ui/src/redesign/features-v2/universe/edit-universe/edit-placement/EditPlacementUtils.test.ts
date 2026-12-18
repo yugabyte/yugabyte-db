@@ -244,12 +244,101 @@ describe('leader affinity and default region on edit', () => {
       }
     } as unknown as Universe);
 
-  it('keeps excluded AZs non-affinitized and affinitizes newly added AZs', () => {
+  it('keeps excluded AZs non-affinitized and does not affinitize newly added AZs', () => {
     const payload = buildPrimaryPlacementEditPayload(universe(), twoAzResilience, zones(1, 0) as any);
     const azs = payload.placementSpec.cloud_list[0].region_list?.[0].az_list ?? [];
-    expect(azs.map((a) => a.leader_affinity)).toEqual([true, false, true]);
+    expect(azs.map((a) => a.leader_affinity)).toEqual([true, false, false]);
     // Nothing was changed, so stored leader_preference (none) is not rewritten.
     expect(azs.some((az) => 'leader_preference' in az)).toBe(false);
+  });
+
+  it('does not prefer a new AZ on a universe with no preferred zones', () => {
+    const none = universe();
+    const list = none.spec!.clusters![0].placement_spec!.cloud_list[0].region_list![0].az_list!;
+    list[0].leader_affinity = false;
+    const payload = buildPrimaryPlacementEditPayload(none, twoAzResilience, zones(0, 0) as any);
+    const azs = payload.placementSpec.cloud_list[0].region_list?.[0].az_list ?? [];
+    expect(azs.map((a) => a.leader_affinity)).toEqual([false, false, false]);
+  });
+
+  it('affinitizes a new AZ when every stored AZ is affinitized', () => {
+    const all = universe();
+    all.spec!.clusters![0].placement_spec!.cloud_list[0].region_list![0].az_list![1].leader_affinity = true;
+    const payload = buildPrimaryPlacementEditPayload(all, twoAzResilience, zones(0, 0) as any);
+    const azs = payload.placementSpec.cloud_list[0].region_list?.[0].az_list ?? [];
+    expect(azs.map((a) => a.leader_affinity)).toEqual([true, true, true]);
+  });
+
+  it('keeps the remaining AZ preferred when the excluded AZ is removed and an AZ is added', () => {
+    // az-1 is preferred (rank 1) because az-2 is excluded; removing az-2 must not make az-1 lose that.
+    const payload = buildPrimaryPlacementEditPayload(universe(), twoAzResilience, {
+      ...zones(1, 0),
+      replicationFactor: 2,
+      availabilityZones: {
+        [region.code]: [
+          { uuid: 'az-1', name: 'us-west-2a', nodeCount: 1, preffered: 1 },
+          { uuid: 'az-3', name: 'us-west-2c', nodeCount: 1, preffered: 0 }
+        ]
+      }
+    } as any);
+    const azs = payload.placementSpec.cloud_list[0].region_list?.[0].az_list ?? [];
+    expect(azs.map((a) => a.leader_affinity)).toEqual([true, false]);
+  });
+
+  describe('new AZ in a geo partition', () => {
+    const partitionPlacement = (affinity: boolean, azUuid: string) => ({
+      cloud_list: [
+        {
+          uuid: 'cloud-1',
+          code: 'aws',
+          region_list: [
+            {
+              uuid: 'region-1',
+              code: 'us-west-2',
+              name: 'US West',
+              az_list: [
+                { uuid: azUuid, name: azUuid, num_nodes_in_az: 1, leader_affinity: affinity }
+              ]
+            }
+          ]
+        }
+      ]
+    });
+    // Only partition A's AZ can be excluded: the cluster placement_spec is all affinitized.
+    const geoUniverse = (partitionAExcluded: boolean) => {
+      const geo = universe();
+      const cluster = geo.spec!.clusters![0];
+      cluster.placement_spec!.cloud_list[0].region_list![0].az_list!.forEach((az) => {
+        az.leader_affinity = true;
+      });
+      cluster.partitions_spec = [
+        { uuid: 'part-a', placement: partitionPlacement(!partitionAExcluded, 'az-x') },
+        { uuid: 'part-b', placement: partitionPlacement(true, 'az-1') }
+      ] as any;
+      return geo;
+    };
+    const addAzToPartitionB = (geo: Universe, azOnePreferred: number) =>
+      buildGeoPartitionPlacementEditPayload(geo, 'part-b', twoAzResilience, {
+        ...zones(0, 0),
+        replicationFactor: 2,
+        availabilityZones: {
+          [region.code]: [
+            { uuid: 'az-1', name: 'us-west-2a', nodeCount: 1, preffered: azOnePreferred },
+            { uuid: 'az-3', name: 'us-west-2c', nodeCount: 1, preffered: 0 }
+          ]
+        }
+      } as any)
+        .partitionsSpec.find((p) => p.uuid === 'part-b')!
+        .placement!.cloud_list[0].region_list?.[0].az_list?.map((a) => a.leader_affinity);
+
+    it('is excluded when another partition has an excluded AZ', () => {
+      // az-1 is seeded as preferred (rank 1) because az-x in partition A is excluded.
+      expect(addAzToPartitionB(geoUniverse(true), 1)).toEqual([true, false]);
+    });
+
+    it('is affinitized when no partition has an excluded AZ', () => {
+      expect(addAzToPartitionB(geoUniverse(false), 0)).toEqual([true, true]);
+    });
   });
 
   it('keeps the ranks of a ranked universe and does not promote the rank-0 AZ', () => {

@@ -24,6 +24,7 @@
 #include "yb/util/operation_counter.h"
 #include "yb/util/result.h"
 #include "yb/util/status_log.h"
+#include "yb/util/sync_point.h"
 
 using namespace std::literals;
 
@@ -89,17 +90,7 @@ void CleanupAbortsTask::Run() {
   VLOG_WITH_PREFIX(1) << "CleanupAbortsTask: applier safe time reached " << safetime
                       << " (was waiting for " << wait_safe_time_ << ")";
 
-  for (auto it = transactions_to_cleanup_.begin(); it != transactions_to_cleanup_.end();) {
-    // If transaction is committed, no action required
-    // TODO(dtxn) : Do batch processing of transactions,
-    // because LocalCommitData will acquire lock per each call.
-    auto commit_time = status_manager_.LocalCommitTime(*it);
-    if (commit_time.is_valid()) {
-      it = transactions_to_cleanup_.erase(it);
-    } else {
-      ++it;
-    }
-  }
+  status_manager_.FilterUncleanableTxns(transactions_to_cleanup_);
 
   RemoveIntentsData data;
   auto status = participant_context_.GetLastReplicatedDataLockFree(&data);
@@ -140,6 +131,7 @@ void CleanupAbortsTask::Done(const Status& status) {
   }
   transactions_to_cleanup_.clear();
   retain_self_ = nullptr;
+  TEST_SYNC_POINT("CleanupAbortsTask::Done");
 }
 
 CleanupAbortsTask::~CleanupAbortsTask() {

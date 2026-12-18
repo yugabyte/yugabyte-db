@@ -251,7 +251,7 @@ class PackedRowData {
 
   Status ProcessPackedRow(
       Slice internal_key, size_t doc_key_size, Slice full_value, size_t control_fields_size,
-      const ValueControlFields& control_fields, Slice intent_doc_ht,
+      const ValueControlFields& control_fields,
       const EncodedDocHybridTime& encoded_row_doc_ht, size_t new_doc_key_serial,
       RepackAllowed repack_allowed) {
     VLOG_WITH_FUNC(4)
@@ -271,7 +271,6 @@ class PackedRowData {
     // replaces the CDR stamp among them (ProcessLivenessColumn). They are kept decoded and encoded
     // only when the packer is created, so replacing a field does not depend on the encoding.
     row_control_fields_ = control_fields;
-    row_intent_doc_ht_.Assign(intent_doc_ht);
     row_cdr_doc_ht_ = encoded_row_doc_ht;
     encoded_doc_ht_ = encoded_row_doc_ht;
     repack_allowed_ = repack_allowed;
@@ -304,7 +303,6 @@ class PackedRowData {
     // to move onto the packed row or it will be lost at the first compaction.
     row_control_fields_ = {};
     row_control_fields_.cdr_metadata = liveness_control_fields.cdr_metadata;
-    row_intent_doc_ht_.Reset();
     row_cdr_doc_ht_ = encoded_doc_ht;
     encoded_doc_ht_ = encoded_doc_ht;
     old_value_slice_ = Slice();
@@ -416,20 +414,9 @@ class PackedRowData {
       new_packing_.packed_row_version = old_packing_.packed_row_version;
     }
     RETURN_NOT_OK(InitPacker());
-    switch (*old_packing_.packed_row_version) {
-      case dockv::PackedRowVersion::kV1:
-        CreateOldRowDecoderHelper<dockv::PackedRowDecoderV1>();
-        return Status::OK();
-      case dockv::PackedRowVersion::kV2:
-        CreateOldRowDecoderHelper<dockv::PackedRowDecoderV2>();
-        return Status::OK();
-    }
-    return dockv::UnexpectedPackedRowVersionStatus(*old_packing_.packed_row_version);
-  }
-
-  template <class Decoder>
-  void CreateOldRowDecoderHelper() {
-    old_row_decoder_.emplace<Decoder>(*old_packing_.schema_packing, old_value_slice_.data());
+    old_row_decoder_ = dockv::MakePackedRowDecoder(
+        *old_packing_.packed_row_version, *old_packing_.schema_packing, old_value_slice_.data());
+    return Status::OK();
   }
 
   Status InitPacker() {
@@ -445,8 +432,7 @@ class PackedRowData {
         packed_row_version = dockv::PackedRowVersion::kV1;
       }
       control_fields_buffer_.clear();
-      row_control_fields_.AppendEncodedWithIntentDocHt(
-          row_intent_doc_ht_.AsSlice(), &control_fields_buffer_);
+      row_control_fields_.AppendEncoded(&control_fields_buffer_);
       switch (packed_row_version) {
         case dockv::PackedRowVersion::kV1:
           InitPackerHelper<dockv::RowPackerV1>();
@@ -610,7 +596,6 @@ class PackedRowData {
   SchemaPackingProvider* schema_packing_provider_; // Owned externally.
 
   ValueControlFields row_control_fields_;
-  EncodedDocHybridTime row_intent_doc_ht_;
   EncodedDocHybridTime row_cdr_doc_ht_;
   size_t doc_key_serial_ = std::numeric_limits<size_t>::max();
   KeyBuffer key_;
@@ -1659,20 +1644,19 @@ Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) 
     new_value_buffer_.Append(value_slice);
     new_value = new_value_buffer_.AsSlice();
     within_merge_block_ = false;
-  } else if (IsPackedRow(value_type)) {
-    return packed_row_.ProcessPackedRow(
-        internal_key, sub_key_ends_.back(), value, value_slice.data() - value.data(),
-        control_fields, intent_doc_ht, encoded_doc_ht, doc_key_serial_,
-        RepackAllowed(encoded_doc_ht > encoded_repack_min_ht_));
-  } else if (!intent_doc_ht.empty()) {
-    // Cleanup intent doc hybrid time when we don't need it anymore.
-    // See https://github.com/yugabyte/yugabyte-db/issues/4535 for details.
-    new_value_buffer_.Clear();
-
-    // We are reusing the existing encoded value without decoding/encoding it.
-    control_fields.AppendEncoded(&new_value_buffer_);
-    new_value_buffer_.Append(value_slice);
-    new_value = new_value_buffer_.AsSlice();
+  } else {
+    if (!intent_doc_ht.empty()) {
+      // Cleanup intent doc hybrid time when we don't need it anymore, packed rows included.
+      // See https://github.com/yugabyte/yugabyte-db/issues/4535 for details.
+      // Applying a transaction puts the intent doc hybrid time at the start of the value.
+      new_value = Slice(intent_doc_ht.end(), value.end());
+    }
+    if (IsPackedRow(value_type)) {
+      return packed_row_.ProcessPackedRow(
+          internal_key, sub_key_ends_.back(), new_value, new_value.size() - value_slice.size(),
+          control_fields, encoded_doc_ht, doc_key_serial_,
+          RepackAllowed(encoded_doc_ht > encoded_repack_min_ht_));
+    }
   }
 
   // Counted here rather than at the decision above because the TTL-expiry branch drops the entry

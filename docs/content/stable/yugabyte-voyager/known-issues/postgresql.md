@@ -1402,18 +1402,25 @@ Suggested change is to manually create the SERVER and USER MAPPING on the target
 
 **GitHub**: [Issue 1731](https://github.com/yugabyte/yb-voyager/issues/1731)
 
-**Description**: For live migration, the migration skips columns that have the following data types: `POINT`, `LINE`, `LSEG`, `BOX`, `PATH`, `POLYGON`, `CIRCLE`, `VECTOR`, `XML`, `TIMETZ`, `CID`, or `REFCURSOR`.
+**Description**: For live migration, changes can't be streamed for columns that have the following data types: `POINT`, `LINE`, `LSEG`, `BOX`, `PATH`, `POLYGON`, `CIRCLE`, `VECTOR`, `XML`, `TIMETZ`, `CID`, or `REFCURSOR`.
 
-Columns whose type is built on an unsupported data type are also skipped, and are listed in the unsupported-columns output of [export data](../../reference/data-migration/export-data/). This covers domains, arrays, composites, and user-defined multiranges built on an unsupported type. Arrays of geometric types, `pg_lsn[]`, `txid_snapshot[]`, `timetz[]`, and arrays of range types are also skipped in live migration.
+The same applies to columns whose type is a domain, array, composite, or user-defined multirange built on an unsupported data type, and to arrays of geometric types, `pg_lsn[]`, `txid_snapshot[]`, `timetz[]`, and arrays of range types.
 
-For live migration with fall-forward/fall-back, the migration skips data from source databases that have the following data types on any column:
+For live migration with fall-forward/fall-back, changes can't be streamed from YugabyteDB (`export data from target`) for columns that have the following data types:
 
-- Always skipped (both connectors): `POINT`, `LINE`, `LSEG`, `BOX`, `PATH`, `POLYGON`, `TSQUERY`, `CIRCLE`, `VECTOR`, `XML`, `TIMETZ`, `CID`, or `REFCURSOR`.
-- Skipped by [YugabyteDB gRPC Connector](../../../additional-features/change-data-capture/using-yugabytedb-grpc-replication/debezium-connector-yugabytedb/): `HSTORE`, `TSVECTOR`, `CITEXT`, `LTREE`, or `ARRAY OF ENUMS`. (These are supported by the [YugabyteDB Connector](../../../additional-features/change-data-capture/using-logical-replication/yugabytedb-connector/) (default).)
+- Both connectors: `POINT`, `LINE`, `LSEG`, `BOX`, `PATH`, `POLYGON`, `TSQUERY`, `CIRCLE`, `VECTOR`, `XML`, `TIMETZ`, `CID`, or `REFCURSOR`.
+- [YugabyteDB gRPC Connector](../../../additional-features/change-data-capture/using-yugabytedb-grpc-replication/debezium-connector-yugabytedb/) only: `HSTORE`, `TSVECTOR`, `CITEXT`, `LTREE`, or `ARRAY OF ENUMS`. (These are supported by the [YugabyteDB Connector](../../../additional-features/change-data-capture/using-logical-replication/yugabytedb-connector/) (default).)
 
 Refer to [cutover to target](../../reference/cutover-archive/cutover/#yugabytedb-grpc-vs-yugabytedb-connector) for how or when to configure these connectors.
 
-**Workaround**: None.
+Starting with v2026.12.1, [export data](../../reference/data-migration/export-data/#export-data) and [export data from target](../../reference/data-migration/export-data/#export-data-from-target) fail if any exported table has columns with these data types. In earlier versions, they ask for confirmation and skip the columns.
+
+**Workaround**: Exclude the columns from the streamed changes using the `--exclude-column-list` flag of export data or export data from target. The error message gives the value to use. Excluded columns behave as follows:
+
+- The snapshot still copies these columns.
+- Updates to excluded columns aren't streamed, so the receiving database keeps the value it already has.
+- Rows inserted during streaming have NULL (or the column default) in excluded columns. If an excluded column is `NOT NULL` on the receiving database, drop the constraint, or those inserts fail.
+- Primary key columns can't be excluded. To skip a table whose primary key uses an unsupported data type, exclude the whole table using `--exclude-table-list`.
 
 **Example**
 

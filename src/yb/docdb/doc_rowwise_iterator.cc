@@ -317,7 +317,7 @@ Slice DocRowwiseIterator::GetRowKey() const {
   return row_key_;
 }
 
-void DocRowwiseIterator::SeekTuple(Slice tuple_id, docdb::UpdateFilterKey update_filter_key) {
+Slice DocRowwiseIterator::TupleKey(Slice tuple_id) {
   // If cotable id / colocation id is present in the table schema, then
   // we need to prepend it in the tuple key to seek.
   if (schema_->has_cotable_id() || schema_->has_colocation_id()) {
@@ -341,12 +341,39 @@ void DocRowwiseIterator::SeekTuple(Slice tuple_id, docdb::UpdateFilterKey update
     tuple_key_->AppendRawBytes(tuple_id);
     tuple_id = *tuple_key_;
   }
+  return tuple_id;
+}
+
+void DocRowwiseIterator::SeekTuple(Slice tuple_id, docdb::UpdateFilterKey update_filter_key) {
+  tuple_id = TupleKey(tuple_id);
   if (update_filter_key) {
     UpdateFilterKey(tuple_id);
   }
   Seek(tuple_id);
 
   row_key_.Clear();
+}
+
+void DocRowwiseIterator::SeekSingleTuple(Slice tuple_id) {
+  const auto key = TupleKey(tuple_id);
+  if (upperbound_scope_) {
+    tuple_upper_bound_.Clear();
+    tuple_upper_bound_.AppendRawBytes(key);
+    tuple_upper_bound_.AppendKeyEntryType(dockv::KeyEntryType::kMaxByte);
+    SetUpperBound(tuple_upper_bound_.AsSlice());
+    tuple_bound_set_ = true;
+  }
+  UpdateFilterKey(key);
+  Seek(key);
+
+  row_key_.Clear();
+}
+
+void DocRowwiseIterator::ClearTupleBound() {
+  if (tuple_bound_set_) {
+    SetUpperBound(Slice());
+    tuple_bound_set_ = false;
+  }
 }
 
 Result<bool> DocRowwiseIterator::FetchTuple(Slice tuple_id, qlexpr::QLTableRow* row) {
@@ -836,6 +863,7 @@ Result<bool> DocRowwiseIterator::FetchNextImpl(TableRow table_row) {
       doc_reader_ = std::make_unique<DocDBTableReader>(
           db_iter_.get(), deadline_info_, &projection_, table_type_,
           schema_packing_storage(), schema(), use_fast_backward_scan_);
+      doc_reader_->SetCollectRowControlFields(collect_row_control_fields_);
       RETURN_NOT_OK(doc_reader_->UpdateTableTombstoneTime(
           VERIFY_RESULT(GetTableTombstoneTime(row_key))));
       if (!ignore_ttl_) {
@@ -927,6 +955,18 @@ std::string DocRowwiseIterator::ToString() const {
 
 Result<ReadRestartData> DocRowwiseIterator::GetReadRestartData() {
   return db_iter_->GetReadRestartData();
+}
+
+const dockv::ValueControlFields& DocRowwiseIterator::row_control_fields() const {
+  static const dockv::ValueControlFields kEmpty;
+  return doc_reader_ ? doc_reader_->row_control_fields() : kEmpty;
+}
+
+Result<HybridTime> DocRowwiseIterator::row_control_fields_write_ht() const {
+  if (!doc_reader_) {
+    return HybridTime::kMin;
+  }
+  return VERIFY_RESULT(doc_reader_->row_control_fields_write_time().Decode()).hybrid_time();
 }
 
 HybridTime DocRowwiseIterator::TEST_MaxSeenHt() {

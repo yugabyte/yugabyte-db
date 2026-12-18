@@ -203,9 +203,9 @@ public class PlatformScheduler {
         return;
       }
       metricService.setMetric(
-          schedulerMetric(PlatformMetrics.SCHEDULER_LAST_OK_TIME, name), time.getEpochSecond());
+          schedulerMetric(PlatformMetrics.SCHEDULER_LAST_OK_TIME_SEC, name), time.getEpochSecond());
       metricService.setMetric(
-          schedulerMetric(PlatformMetrics.SCHEDULER_INTERVAL, name), intervalSec);
+          schedulerMetric(PlatformMetrics.SCHEDULER_INTERVAL_SEC, name), intervalSec);
     }
 
     // Once only: after that, the name may belong to another schedule.
@@ -218,8 +218,10 @@ public class PlatformScheduler {
           MetricFilter.builder()
               .keys(
                   Arrays.asList(
-                      MetricKey.from(schedulerMetric(PlatformMetrics.SCHEDULER_LAST_OK_TIME, name)),
-                      MetricKey.from(schedulerMetric(PlatformMetrics.SCHEDULER_INTERVAL, name))))
+                      MetricKey.from(
+                          schedulerMetric(PlatformMetrics.SCHEDULER_LAST_OK_TIME_SEC, name)),
+                      MetricKey.from(
+                          schedulerMetric(PlatformMetrics.SCHEDULER_INTERVAL_SEC, name))))
               .build());
       metricNames.remove(name);
     }

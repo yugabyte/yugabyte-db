@@ -457,8 +457,12 @@ export const AddReleaseModal = ({
       addRelease.mutate(newReleasePayload, { onSettled: () => resetModal() });
     } else {
       // Create a new architecture for existing release
-      const newArchitecturePayload: any = {};
-      Object.assign(newArchitecturePayload, data);
+      // `data` is the list row from page load and the update applies every field it gets, so send
+      // only what this dialog edits. Artifacts are required: any left out are deleted.
+      const newArchitecturePayload: any = {
+        release_uuid: data?.release_uuid,
+        artifacts: data?.artifacts
+      };
       newArchitecturePayload.artifacts.push({
         sha256: formValues.sha256,
         platform: formValues.platform,
@@ -466,7 +470,6 @@ export const AddReleaseModal = ({
           formValues.platform === ReleasePlatform.KUBERNETES ? null : formValues.architecture
       });
       newArchitecturePayload.release_type = formValues.releaseType ?? ReleaseType.PREVIEW;
-      newArchitecturePayload.release_tag = formValues.releaseTag;
       setIsSubmitting(true);
       const artifactsLength = newArchitecturePayload.artifacts.length;
       if (importMethodValue === AddReleaseImportMethod.URL) {
