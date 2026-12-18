@@ -41,6 +41,9 @@ public class TestIdleSessionTimeout extends BaseYsqlConnMgr {
 
   private static final String ROLE = "idle_timeout_user";
 
+  // A role with idle_session_timeout set by ALTER ROLE, which Connection Manager does not see.
+  private static final String ROLE_WITH_DEFAULT = "idle_timeout_default_user";
+
   // Conn mgr checks a client's idle time when its loop wakes, at least once a minute.
   private static final long CHECK_INTERVAL_MS = 60_000L;
 
@@ -50,14 +53,18 @@ public class TestIdleSessionTimeout extends BaseYsqlConnMgr {
     builder.replicationFactor(1);
   }
 
-  private Connection connectAsRole(String options) throws Exception {
+  private Connection connectAs(String user, String options) throws Exception {
     ConnectionBuilder builder = getConnectionBuilder()
         .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
-        .withUser(ROLE);
+        .withUser(user);
     if (options != null) {
       builder = builder.withOptions(options);
     }
     return builder.connect();
+  }
+
+  private Connection connectAsRole(String options) throws Exception {
+    return connectAs(ROLE, options);
   }
 
   private Connection connectAsRole() throws Exception {
@@ -141,6 +148,37 @@ public class TestIdleSessionTimeout extends BaseYsqlConnMgr {
       assertClosedByIdleSessionTimeout(setClient);
       assertClosedByIdleSessionTimeout(startupClient);
       assertEquals(1, selectOne(plainClient));
+    }
+  }
+
+  // After a RESET, the value Postgres restores is the client's only if its startup packet set it.
+  // One restored from the role's default is not enforced on the client, and must not expire the
+  // backend either.
+  @Test
+  public void testResetRestoresOnlyStartupValue() throws Exception {
+    restartWithSingleBackend();
+    try (Connection conn = getConnectionBuilder()
+             .withConnectionEndpoint(ConnectionEndpoint.POSTGRES).connect();
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE ROLE " + ROLE_WITH_DEFAULT + " LOGIN");
+      stmt.execute("ALTER ROLE " + ROLE_WITH_DEFAULT + " SET idle_session_timeout = '1s'");
+    }
+
+    try (Connection startupClient = connectAsRole("-c idle_session_timeout=1s");
+         Connection defaultClient = connectAs(ROLE_WITH_DEFAULT, null)) {
+      int defaultClientPid = backendPid(defaultClient);
+      for (Connection client : new Connection[] {startupClient, defaultClient}) {
+        try (Statement stmt = client.createStatement()) {
+          stmt.execute("SET idle_session_timeout = '30min'");
+          stmt.execute("RESET idle_session_timeout");
+        }
+      }
+
+      Thread.sleep(CHECK_INTERVAL_MS + 10_000L);
+
+      assertClosedByIdleSessionTimeout(startupClient);
+      assertEquals(1, selectOne(defaultClient));
+      assertEquals("The pooled backend was replaced", defaultClientPid, backendPid(defaultClient));
     }
   }
 
