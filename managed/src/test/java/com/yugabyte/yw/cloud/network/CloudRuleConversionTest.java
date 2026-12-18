@@ -244,10 +244,16 @@ public class CloudRuleConversionTest {
   }
 
   private static NetworkPeering peering(String remote, VirtualNetworkPeeringState state) {
+    return peering(remote, state, true);
+  }
+
+  private static NetworkPeering peering(
+      String remote, VirtualNetworkPeeringState state, boolean vnetAccess) {
     NetworkPeering peering = mock(NetworkPeering.class);
     when(peering.name()).thenReturn("to-yba");
     when(peering.remoteNetworkId()).thenReturn(remote);
     when(peering.state()).thenReturn(state);
+    when(peering.checkAccessBetweenNetworks()).thenReturn(vnetAccess);
     return peering;
   }
 
@@ -278,6 +284,16 @@ public class CloudRuleConversionTest {
                 List.of(peering(ybaVnet, VirtualNetworkPeeringState.DISCONNECTED)),
                 ybaVnet)
             .reach());
+    // A connected peering with remote VNet access blocked: routed, but the VirtualNetwork tag
+    // leaves the host's VNet out.
+    HostRoute blocked =
+        AzuNetworkFactsCollector.hostRoute(
+            vnet,
+            "db",
+            List.of(peering(ybaVnet, VirtualNetworkPeeringState.CONNECTED, false)),
+            ybaVnet);
+    assertEquals(Reach.ROUTED, blocked.reach());
+    assertFalse(blocked.inVnet());
     HostRoute unknown = AzuNetworkFactsCollector.hostRoute(vnet, "db", List.of(), null);
     assertEquals(Reach.UNKNOWN, unknown.reach());
     assertFalse(unknown.inVnet());

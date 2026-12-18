@@ -75,8 +75,14 @@ public class AzuNetworkFactsCollectorTest {
     NetworkPeering toEast = mock(NetworkPeering.class);
     when(toEast.state()).thenReturn(VirtualNetworkPeeringState.CONNECTED);
     when(toEast.remoteNetworkId()).thenReturn((VNET_ID + "east").toUpperCase());
+    when(toEast.checkAccessBetweenNetworks()).thenReturn(true);
+    // A connected peering with remote VNet access blocked is not in the VirtualNetwork tag.
+    NetworkPeering toBlocked = mock(NetworkPeering.class);
+    when(toBlocked.state()).thenReturn(VirtualNetworkPeeringState.CONNECTED);
+    when(toBlocked.remoteNetworkId()).thenReturn(VNET_ID + "blocked");
+    when(toBlocked.checkAccessBetweenNetworks()).thenReturn(false);
     Network east = network("east", "10.0.1.0/24");
-    Network west = network("west", "10.0.1.0/24", toEast);
+    Network west = network("west", "10.0.1.0/24", toEast, toBlocked);
     NetworkSecurityGroup nsg = mock(NetworkSecurityGroup.class);
     when(nsg.name()).thenReturn("nsg");
     when(nsg.id()).thenReturn("nsg-id");

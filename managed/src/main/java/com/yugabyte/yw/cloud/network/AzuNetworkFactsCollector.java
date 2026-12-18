@@ -127,10 +127,12 @@ public class AzuNetworkFactsCollector implements NetworkFactsCollector {
             : azure.networkSecurityGroups().getByResourceGroup(resourceGroup, nsgName);
     List<NetworkPeering> peerings = new ArrayList<>();
     network.peerings().list().forEach(peerings::add);
-    // The VNets that the VirtualNetwork service tag covers besides this one.
+    // The VNets that the VirtualNetwork service tag covers besides this one. A peering whose
+    // access to the remote VNet is blocked leaves that VNet out of the tag.
     Set<String> peerNetworks = new HashSet<>();
     for (NetworkPeering peering : peerings) {
       if (peering.state() == VirtualNetworkPeeringState.CONNECTED
+          && peering.checkAccessBetweenNetworks()
           && peering.remoteNetworkId() != null) {
         peerNetworks.add(peering.remoteNetworkId().toLowerCase(Locale.ROOT));
       }
@@ -239,6 +241,14 @@ public class AzuNetworkFactsCollector implements NetworkFactsCollector {
     for (NetworkPeering peering : peerings) {
       if (peering.state() == VirtualNetworkPeeringState.CONNECTED
           && hostNetworkId.equalsIgnoreCase(peering.remoteNetworkId())) {
+        if (!peering.checkAccessBetweenNetworks()) {
+          // The route exists, but the VirtualNetwork tag leaves the host's VNet out: only rules for
+          // the host's address can let it in.
+          return new HostRoute(
+              Reach.ROUTED,
+              false,
+              "VNet peering " + peering.name() + " is connected with remote VNet access blocked");
+        }
         return new HostRoute(
             Reach.ROUTED, true, "VNet peering " + peering.name() + " is connected");
       }
