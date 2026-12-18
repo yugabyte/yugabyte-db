@@ -906,7 +906,8 @@ Result<bool> PerTableLoadState::CanSelectWrongPlacementReplicaToMove(
   DrainLoadBound bound(*this);
   const auto offer = [&](DrainDestination& destination, const TabletServerId& to_uuid) {
     destination.Offer(
-        to_uuid, bound.IsWithinBound(to_uuid), HasInboundRemoteBootstrapCapacity(tablet_id, to_uuid));
+        to_uuid, bound.IsWithinBound(to_uuid),
+        HasInboundRemoteBootstrapCapacity(tablet_id, to_uuid));
   };
   // Prioritize taking away load from blacklisted servers, then from wrong placements.
   // Use these to do a fallback move, if placement id is the only thing that does not match.
