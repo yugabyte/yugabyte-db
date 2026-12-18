@@ -176,7 +176,7 @@ def oci_instance_action_conflict_retry(fn):
     return request_retry_decorator(fn, oci_instance_action_conflict_handler)
 
 
-def sanitize_dns_label(name, max_length=MAX_DNS_LABEL_LENGTH):
+def sanitize_dns_label(name):
     """Convert an arbitrary instance name into a valid OCI VNIC hostname label.
 
     OCI hostname labels back the VCN-internal DNS records and must comply with
@@ -198,10 +198,10 @@ def sanitize_dns_label(name, max_length=MAX_DNS_LABEL_LENGTH):
     # Labels must begin with a letter.
     if not label[0].isalpha():
         label = "h" + label
-    if len(label) <= max_length:
+    if len(label) <= MAX_DNS_LABEL_LENGTH:
         return label
     digest = hashlib.sha256(label.encode("utf-8")).hexdigest()[:DNS_LABEL_HASH_LENGTH]
-    head = label[:max_length - DNS_LABEL_HASH_LENGTH - 1].rstrip("-")
+    head = label[:MAX_DNS_LABEL_LENGTH - DNS_LABEL_HASH_LENGTH - 1].rstrip("-")
     return "{}-{}".format(head, digest)
 
 

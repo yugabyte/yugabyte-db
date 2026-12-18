@@ -33,9 +33,10 @@ class TestSanitizeDnsLabel(TestCase):
             self.assertRegex(label, VALID_LABEL)
             self.assertTrue(label.startswith("yb-abcd-uuuu"))
 
-    def test_long_name_label_is_stable(self):
+    def test_long_name_label_format(self):
+        # Pinned so a relaunch of the same node always gets the same hostname.
         name = "yb-abcd-" + "u" * 60 + "-n1"
-        self.assertEqual(sanitize_dns_label(name), sanitize_dns_label(name))
+        self.assertEqual(sanitize_dns_label(name), "yb-abcd-" + "u" * 46 + "-6b5f8785")
 
     def test_cut_before_hyphen_has_no_double_hyphen(self):
         name = "yb-" + "a" * 50 + "-" + "b" * 20
