@@ -342,6 +342,11 @@ void WriteRegistryAsJson(JsonWriter* writer);
 
 void ConvertToServerLevelAttributes(MetricEntity::AttributeMap* non_server_level_attributes);
 
+// Escapes a label value for the Prometheus text exposition format: backslash, double quote and
+// line feed are written as \\, \" and \n. Every label value that can hold a user-chosen name must
+// go through this, since PrometheusWriter writes label values as they are.
+std::string EscapePrometheusLabelValue(const std::string& s);
+
 // Asserts that the actual attributes match the expected attributes.
 // Note that if aggregation_id is at the server level then ignores expected attributes that
 // are not at the server level attributes by calling ConvertToServerLevelAttributes.

@@ -1,0 +1,29 @@
+title: CloudSubnet
+description: |
+  CloudSubnet
+
+  A subnet of a cloud network. Part of CloudSubnetList.
+type: object
+properties:
+  id:
+    description: 'The ID to use in a provider: AWS subnet ID, GCP and Azure subnet name'
+    type: string
+    readOnly: true
+  name:
+    description: 'Display name: the Name tag on AWS, the subnet name on GCP and Azure'
+    type: string
+    readOnly: true
+  region:
+    description: Region of the subnet
+    type: string
+    readOnly: true
+  zone:
+    description: AWS only. Availability zone of the subnet.
+    type: string
+    readOnly: true
+  cidr:
+    description: Primary IPv4 CIDR of the subnet
+    type: string
+    readOnly: true
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview
