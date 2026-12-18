@@ -25,9 +25,9 @@ func UpdateReleaseFieldsRequest(
 ) util.UpdateReleaseRequest {
 	req := util.UpdateReleaseRequest{
 		Artifacts:    util.KeepReleaseArtifacts(release.GetArtifacts()),
-		State:        flagValue(state),
-		ReleaseTag:   flagValue(tag),
-		ReleaseNotes: flagValue(notes),
+		State:        util.BlankToEmpty(state),
+		ReleaseTag:   util.BlankToEmpty(tag),
+		ReleaseNotes: util.BlankToEmpty(notes),
 	}
 	if dateMsecs != nil {
 		secs := *dateMsecs / 1000
@@ -68,7 +68,7 @@ func EditArchitectureRequest(
 			architecture, platform, release.GetVersion())
 	}
 	artifacts := util.KeepReleaseArtifacts(release.GetArtifacts())
-	artifacts[i].Sha256 = flagValue(sha256)
+	artifacts[i].Sha256 = util.BlankToEmpty(sha256)
 	return util.UpdateReleaseRequest{Artifacts: artifacts}, nil
 }
 
@@ -92,12 +92,4 @@ func describeArchitecture(artifact util.UpdateReleaseArtifact) string {
 		return ""
 	}
 	return " and architecture " + artifact.Architecture
-}
-
-// flagValue returns "" for a blank flag, which the request then leaves out.
-func flagValue(s string) string {
-	if util.IsEmptyString(s) {
-		return ""
-	}
-	return s
 }

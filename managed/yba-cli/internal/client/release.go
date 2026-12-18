@@ -62,15 +62,8 @@ func (a *AuthAPIClient) DeleteNewRelease(
 	return a.APIClient.NewReleaseManagementAPI.DeleteNewRelease(a.ctx, a.CustomerUUID, rUUID)
 }
 
-// UpdateNewRelease API to update new release
-func (a *AuthAPIClient) UpdateNewRelease(
-	rUUID string,
-) ybaclient.NewReleaseManagementAPIUpdateNewReleaseRequest {
-	return a.APIClient.NewReleaseManagementAPI.UpdateNewRelease(a.ctx, a.CustomerUUID, rUUID)
-}
-
 // UpdateNewReleaseRest updates a release with a body that leaves out empty artifact fields; see
-// util.UpdateReleaseRequest for why UpdateNewRelease can't be used to keep artifacts.
+// util.UpdateReleaseRequest for why ybaclient.UpdateRelease can't be used to keep artifacts.
 func (a *AuthAPIClient) UpdateNewReleaseRest(
 	rUUID string,
 	reqBody util.UpdateReleaseRequest,

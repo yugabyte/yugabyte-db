@@ -90,9 +90,6 @@ var updateReleaseCmd = &cobra.Command{
 		if err != nil {
 			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
-		if !util.IsEmptyString(tag) {
-			logrus.Debug("Updating tag")
-		}
 
 		var dateMsecs *int64
 		if cmd.Flags().Changed("date-msecs") {
@@ -117,9 +114,6 @@ var updateReleaseCmd = &cobra.Command{
 		notes, err := cmd.Flags().GetString("notes")
 		if err != nil {
 			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
-		}
-		if !util.IsEmptyString(notes) {
-			logrus.Debug("Updating notes")
 		}
 
 		req := releaseutil.UpdateReleaseFieldsRequest(requestedRelease, state, tag, notes, dateMsecs)
