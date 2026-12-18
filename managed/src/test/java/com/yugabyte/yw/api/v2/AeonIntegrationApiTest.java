@@ -28,8 +28,9 @@ import com.yugabyte.yw.common.aeon.AeonTestTokens;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
 import com.yugabyte.yw.models.Customer;
-import com.yugabyte.yw.models.PerfAdvisorEndpoint;
+import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
+import java.util.List;
 import java.util.UUID;
 import org.junit.Before;
 import org.junit.Test;
@@ -108,18 +109,12 @@ public class AeonIntegrationApiTest extends FakeDBApplication {
     assertThat(created.getSpec().getServiceKey(), nullValue());
     assertThat(created.getInfo().getYbmProjectId(), equalTo(project));
     assertThat(created.getInfo().getYbmIntegrationId(), equalTo(ybmIntegration));
-    assertThat(
-        created.getInfo().getEffectiveIngestUrl(), equalTo("https://ingest.cloud.example.com"));
+    // Left out of the request, so YBM's own ingest endpoint, which is also what reads back.
+    assertThat(created.getSpec().getIngestUrl(), equalTo("https://ingest.cloud.example.com"));
+    assertThat(created.getInfo().getUniverseUuids(), hasSize(0));
     assertThat(created.getInfo().getIngestKeys(), hasSize(1));
     assertThat(created.getInfo().getIngestKeys().get(0).getId(), equalTo(keyId));
     assertThat(created.getInfo().getIngestKeys().get(0).getCurrent(), equalTo(true));
-
-    PerfAdvisorEndpoint endpoint =
-        PerfAdvisorEndpoint.createQuery()
-            .idEq(created.getInfo().getPerfAdvisorEndpointUuid())
-            .findOne();
-    assertThat(endpoint.getAeonIntegrationUuid(), equalTo(created.getInfo().getUuid()));
-    assertThat(endpoint.getCollectionAuth().getPassword(), equalTo("ingest-token"));
 
     assertThat(api.listAeonIntegrations(customer.getUuid()), hasSize(1));
   }
@@ -166,7 +161,27 @@ public class AeonIntegrationApiTest extends FakeDBApplication {
   }
 
   @Test
-  public void testDeleteRemovesTheIntegrationAndItsEndpoint() throws ApiException {
+  public void testTheUniversesSendingThroughItAreListed() throws ApiException {
+    ybmMints(UUID.randomUUID(), "token-1");
+    AeonIntegration created =
+        api.createAeonIntegration(customer.getUuid(), spec("aeon-prod"), null);
+    Universe universe = ModelFactory.createUniverse(customer.getId());
+    Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> u.getUniverseDetails().setAeonIntegrationUuid(created.getInfo().getUuid()));
+
+    AeonIntegration read = api.getAeonIntegration(customer.getUuid(), created.getInfo().getUuid());
+
+    assertThat(read.getInfo().getUniverseUuids(), equalTo(List.of(universe.getUniverseUUID())));
+    ApiException e =
+        assertThrows(
+            ApiException.class,
+            () -> api.deleteAeonIntegration(customer.getUuid(), created.getInfo().getUuid()));
+    assertThat(e.getCode(), equalTo(409));
+  }
+
+  @Test
+  public void testDeleteRemovesTheIntegration() throws ApiException {
     ybmMints(UUID.randomUUID(), "token-1");
     ybmRevokes();
     AeonIntegration created =
@@ -175,11 +190,6 @@ public class AeonIntegrationApiTest extends FakeDBApplication {
     api.deleteAeonIntegration(customer.getUuid(), created.getInfo().getUuid());
 
     assertThat(api.listAeonIntegrations(customer.getUuid()), hasSize(0));
-    assertThat(
-        PerfAdvisorEndpoint.createQuery()
-            .idEq(created.getInfo().getPerfAdvisorEndpointUuid())
-            .findOne(),
-        nullValue());
   }
 
   @Test

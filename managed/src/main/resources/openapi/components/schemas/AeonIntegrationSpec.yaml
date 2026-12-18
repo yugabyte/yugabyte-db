@@ -12,9 +12,7 @@ required:
   - ybm_url
 properties:
   name:
-    description: |
-      Name of the integration, unique per customer. Also the name of the Perf Advisor Endpoint the
-      integration maintains, so it must not be taken by another endpoint.
+    description: 'Name of the integration, unique per customer.'
     type: string
     example: aeon-prod
     maxLength: 255
@@ -24,9 +22,9 @@ properties:
     example: 'https://cloud.yugabyte.com'
   ingest_url:
     description: |
-      URL collectors push data to. Unset to use YugabyteDB Aeon's ingest endpoint, the host of
-      ybm_url with "ingest." in front. Set it to reach YugabyteDB Aeon some other way, such as
-      through a private endpoint.
+      URL collectors push data to. Defaults to YugabyteDB Aeon's ingest endpoint, the host of
+      ybm_url with "ingest." in front, which is also what it reads back as. Set it to reach
+      YugabyteDB Aeon some other way, such as through a private endpoint.
     type: string
     example: 'https://ingest.cloud.yugabyte.com'
   service_key:

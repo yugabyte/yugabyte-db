@@ -11,11 +11,10 @@ import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -28,14 +27,17 @@ import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.aeon.YbmIntegrationKeyClient.ListedKey;
 import com.yugabyte.yw.common.aeon.YbmIntegrationKeyClient.YbmException;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
-import com.yugabyte.yw.common.pa.PerfAdvisorEndpointService;
+import com.yugabyte.yw.common.pa.PerfAdvisorClient;
+import com.yugabyte.yw.common.pa.PerfAdvisorClient.ExportAuthType;
+import com.yugabyte.yw.common.pa.PerfAdvisorClient.ExportConfig;
+import com.yugabyte.yw.common.pa.PerfAdvisorClient.ExportConfigValidationCheck;
+import com.yugabyte.yw.common.pa.PerfAdvisorClient.ExportConfigValidationReport;
+import com.yugabyte.yw.common.pa.PerfAdvisorService;
 import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Customer;
-import com.yugabyte.yw.models.PerfAdvisorEndpoint;
+import com.yugabyte.yw.models.PACollector;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
-import com.yugabyte.yw.models.helpers.paendpoint.PaEndpointAuthType;
-import com.yugabyte.yw.models.helpers.paendpoint.PerfAdvisorEndpointType;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -46,6 +48,7 @@ import java.util.List;
 import java.util.UUID;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 import play.mvc.Result;
 
 public class AeonIntegrationServiceTest extends FakeDBApplication {
@@ -58,7 +61,8 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
 
   private Customer customer;
   private YbmIntegrationKeyClient ybm;
-  private PerfAdvisorEndpointService endpoints;
+  private PerfAdvisorClient paClient;
+  private PACollector collector;
   private MutableClock clock;
   private AeonIntegrationService service;
 
@@ -90,11 +94,48 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
   public void setUp() {
     customer = ModelFactory.testCustomer();
     ybm = mock(YbmIntegrationKeyClient.class);
-    endpoints = spy(app.injector().instanceOf(PerfAdvisorEndpointService.class));
+    paClient = mock(PerfAdvisorClient.class);
+    collector = new PACollector();
+    collector.setUuid(UUID.randomUUID());
+    collector.setCustomerUUID(customer.getUuid());
+    PerfAdvisorService perfAdvisorService = mock(PerfAdvisorService.class);
+    when(perfAdvisorService.list(any())).thenReturn(List.of(collector));
     clock = new MutableClock();
     service =
         new AeonIntegrationService(
-            ybm, endpoints, app.injector().instanceOf(RuntimeConfGetter.class), clock);
+            ybm,
+            paClient,
+            perfAdvisorService,
+            app.injector().instanceOf(RuntimeConfGetter.class),
+            clock);
+  }
+
+  /** A universe registered in online mode against the integration, on the collector. */
+  private Universe sendingThrough(AeonIntegration integration) {
+    Universe universe = ModelFactory.createUniverse(customer.getId());
+    return Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> {
+          u.getUniverseDetails().setPaCollectorUuid(collector.getUuid());
+          u.getUniverseDetails().setAeonIntegrationUuid(integration.getUuid());
+        });
+  }
+
+  private static ExportConfigValidationReport refused(String field, String message) {
+    return new ExportConfigValidationReport()
+        .setChecks(
+            List.of(
+                new ExportConfigValidationCheck()
+                    .setField(field)
+                    .setOk(false)
+                    .setMessage(message)));
+  }
+
+  /** The export configs pushed to the collector, in order. */
+  private List<ExportConfig> pushed() {
+    ArgumentCaptor<ExportConfig> captor = ArgumentCaptor.forClass(ExportConfig.class);
+    verify(paClient, atLeast(0)).updateExportConfig(eq(collector), captor.capture());
+    return captor.getAllValues();
   }
 
   private AeonIngestKey key(String token) {
@@ -124,7 +165,7 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
   }
 
   @Test
-  public void testCreateMintsAKeyAndMaintainsAnEndpointCarryingIt() {
+  public void testCreateMintsAKeyAndProbesTheIngestEndpointWithIt() {
     AeonIngestKey first = key("key-1");
 
     AeonIntegration integration = create(first);
@@ -134,6 +175,8 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
     assertThat(stored.getYbmProjectId(), equalTo(project));
     assertThat(stored.getYbmIntegrationId(), equalTo(ybmIntegration));
     assertThat(stored.getYbmUrl(), equalTo("https://cloud.example.com"));
+    // Left out, so YBM's own ingest endpoint.
+    assertThat(stored.getIngestUrl(), equalTo("https://ingest.cloud.example.com"));
     assertThat(stored.getIngestKeys(), hasSize(1));
     verify(ybm)
         .create(
@@ -142,35 +185,56 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
             eq(new AeonServiceKey(account, project, ybmIntegration)),
             eq(LIFETIME));
 
-    PerfAdvisorEndpoint endpoint = service.endpointOf(stored);
-    assertThat(endpoint.getType(), equalTo(PerfAdvisorEndpointType.PA_ONLINE));
-    assertThat(endpoint.getName(), equalTo("aeon-prod"));
-    assertThat(endpoint.getCollectionEndpoint(), equalTo("https://ingest.cloud.example.com"));
+    ArgumentCaptor<ExportConfig> probed = ArgumentCaptor.forClass(ExportConfig.class);
+    verify(paClient).validateExportConfig(eq(collector), probed.capture());
+    ExportConfig config = probed.getValue();
+    assertThat(config.getId(), equalTo(stored.getUuid()));
+    assertThat(config.getName(), equalTo("aeon:aeon-prod"));
+    assertThat(config.getCollectionEndpoint(), equalTo("https://ingest.cloud.example.com"));
     assertThat(
-        endpoint.getMetricsEndpoint(),
+        config.getMetricsEndpoint(),
         equalTo("https://ingest.cloud.example.com/api/v1/otlp/metrics"));
-    assertThat(endpoint.getCollectionAuth().getType(), equalTo(PaEndpointAuthType.TOKEN));
-    assertThat(endpoint.getCollectionAuth().getPassword(), equalTo("key-1"));
-    assertThat(endpoint.getMetricsAuth().getPassword(), equalTo("key-1"));
-    assertThat(endpoint.getYbmAccountId(), equalTo(account.toString()));
+    assertThat(config.getCollectionAuth().getType(), equalTo(ExportAuthType.token));
+    assertThat(config.getCollectionAuth().getPassword(), equalTo("key-1"));
+    assertThat(config.getMetricsAuth().getPassword(), equalTo("key-1"));
+    assertThat(config.getYbmAccountId(), equalTo(account.toString()));
+    assertThat(config.getYbmProjectId(), equalTo(project.toString()));
   }
 
-  /** The key was minted before the endpoint failed, and nothing will ever use it. */
+  /** BYOC reaches YBM through its own ingest endpoint, set through the API. */
   @Test
-  public void testAFailedCreateLeavesNothingBehind() {
+  public void testAnIngestUrlSetIsKept() {
+    when(ybm.create(any(), any(), any(), any())).thenReturn(key("key-1"));
+
+    AeonIntegration integration =
+        service.create(
+            customer.getUuid(),
+            new AeonIntegrationService.Spec(
+                "aeon-byoc",
+                "https://cloud.example.com",
+                "https://ingest.byoc.example.com/",
+                AeonTestTokens.serviceKey(account, project, ybmIntegration)));
+
+    assertThat(reload(integration).getIngestUrl(), equalTo("https://ingest.byoc.example.com"));
+  }
+
+  /** The key was minted before the probe failed, and nothing will ever use it. */
+  @Test
+  public void testAFailedProbeLeavesNothingBehind() {
     AeonIngestKey first = key("key-1");
-    doThrow(new PlatformServiceException(BAD_REQUEST, "probe failed"))
-        .when(endpoints)
-        .createManaged(any());
+    when(paClient.validateExportConfig(any(), any()))
+        .thenReturn(refused("collectionEndpoint", "cannot reach the Collection API"));
 
-    assertThrowsStatus(BAD_REQUEST, () -> create(first));
+    Result result = assertPlatformException(() -> create(first));
 
+    assertThat(result.status(), equalTo(BAD_REQUEST));
+    assertThat(play.test.Helpers.contentAsString(result), containsString("ingestUrl"));
     assertThat(AeonIntegration.list(customer.getUuid()), hasSize(0));
     verify(ybm).revoke(any(), any(), any(), eq(first.getId()));
   }
 
   @Test
-  public void testCreateRefusesANameAnEndpointHas() {
+  public void testCreateRefusesATakenName() {
     create(key("key-1"));
 
     Result result =
@@ -204,7 +268,23 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
     assertThat(stored.getIngestKeys(), hasSize(1));
     assertThat(stored.getIngestKeys().get(0).getId(), equalTo(second.getId()));
     assertThat(stored.getLastError(), nullValue());
-    assertThat(service.endpointOf(stored).getCollectionAuth().getPassword(), equalTo("key-2"));
+    verify(ybm).revoke(any(), any(), any(), eq(first.getId()));
+  }
+
+  @Test
+  public void testANewKeyIsPushedToTheCollectorsUsingTheIntegration() {
+    AeonIngestKey first = key("key-1");
+    AeonIntegration integration = create(first);
+    sendingThrough(integration);
+    AeonIngestKey second = key("key-2");
+    when(ybm.create(any(), any(), any(), any())).thenReturn(second);
+
+    service.maintain(integration, true);
+
+    List<ExportConfig> pushed = pushed();
+    assertThat(pushed, hasSize(1));
+    assertThat(pushed.get(0).getId(), equalTo(integration.getUuid()));
+    assertThat(pushed.get(0).getCollectionAuth().getPassword(), equalTo("key-2"));
     verify(ybm).revoke(any(), any(), any(), eq(first.getId()));
   }
 
@@ -212,9 +292,12 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
   public void testTheOldKeyIsKeptUntilEveryCollectorHasTheNewOne() {
     AeonIngestKey first = key("key-1");
     AeonIntegration integration = create(first);
+    sendingThrough(integration);
     AeonIngestKey second = key("key-2");
     when(ybm.create(any(), any(), any(), any())).thenReturn(second);
-    doReturn(false).when(endpoints).pushToAllCollectorsUsing(any());
+    when(paClient.updateExportConfig(any(), any()))
+        .thenThrow(new RuntimeException("collector down"))
+        .thenReturn(new ExportConfig());
 
     service.maintain(integration, true);
 
@@ -225,7 +308,6 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
 
     // The collector is back: the next tick pushes again and finishes the rotation, without
     // minting another key.
-    doReturn(true).when(endpoints).pushToAllCollectorsUsing(any());
     service.maintain(stored, false);
 
     stored = reload(integration);
@@ -307,11 +389,10 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
   }
 
   @Test
-  public void testAnEditTheEndpointRefusesChangesNothing() {
+  public void testAnEditTheCollectorCannotSendWithChangesNothing() {
     AeonIntegration integration = create(key("key-1"));
-    doThrow(new PlatformServiceException(BAD_REQUEST, "cannot reach the Collection API"))
-        .when(endpoints)
-        .updateManaged(any());
+    when(paClient.validateExportConfig(any(), any()))
+        .thenReturn(refused("collectionEndpoint", "cannot reach the Collection API"));
     AeonIntegrationService.Spec moved =
         new AeonIntegrationService.Spec(
             "aeon-prod", "https://cloud.example.com", "https://ingest.private.example.com", null);
@@ -319,20 +400,30 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
     assertThrowsStatus(
         BAD_REQUEST, () -> service.update(customer.getUuid(), integration.getUuid(), moved));
 
-    assertThat(reload(integration).getIngestUrl(), nullValue());
+    assertThat(reload(integration).getIngestUrl(), equalTo("https://ingest.cloud.example.com"));
+  }
+
+  @Test
+  public void testAnEditIsPushedToTheCollectorsUsingTheIntegration() {
+    AeonIntegration integration = create(key("key-1"));
+    sendingThrough(integration);
+    AeonIntegrationService.Spec moved =
+        new AeonIntegrationService.Spec(
+            "aeon-prod", "https://cloud.example.com", "https://ingest.private.example.com", null);
+
+    service.update(customer.getUuid(), integration.getUuid(), moved);
+
+    assertThat(reload(integration).getIngestUrl(), equalTo("https://ingest.private.example.com"));
+    List<ExportConfig> pushed = pushed();
+    assertThat(pushed, hasSize(1));
     assertThat(
-        service.endpointOf(integration).getCollectionEndpoint(),
-        equalTo("https://ingest.cloud.example.com"));
+        pushed.get(0).getCollectionEndpoint(), equalTo("https://ingest.private.example.com"));
   }
 
   @Test
   public void testDeleteIsRefusedWhileAUniverseSendsThroughIt() {
     AeonIntegration integration = create(key("key-1"));
-    PerfAdvisorEndpoint endpoint = service.endpointOf(integration);
-    Universe universe = ModelFactory.createUniverse(customer.getId());
-    Universe.saveDetails(
-        universe.getUniverseUUID(),
-        u -> u.getUniverseDetails().setPaEndpointUuid(endpoint.getUuid()));
+    sendingThrough(integration);
 
     assertThrowsStatus(CONFLICT, () -> service.delete(customer.getUuid(), integration.getUuid()));
 
@@ -341,16 +432,30 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
   }
 
   @Test
-  public void testDeleteRemovesTheEndpointAndRevokesTheKeys() {
+  public void testDeleteRemovesTheExportConfigAndRevokesTheKeys() {
     AeonIngestKey first = key("key-1");
     AeonIntegration integration = create(first);
-    UUID endpointUuid = service.endpointOf(integration).getUuid();
+    doThrow(new RuntimeException("collector down")).when(paClient).deleteExportConfig(any(), any());
 
     service.delete(customer.getUuid(), integration.getUuid());
 
     assertThat(reload(integration), nullValue());
-    assertThat(PerfAdvisorEndpoint.createQuery().idEq(endpointUuid).findOne(), nullValue());
+    verify(paClient).deleteExportConfig(collector, integration.getUuid());
     verify(ybm).revoke(any(), any(), any(), eq(first.getId()));
+  }
+
+  @Test
+  public void testRemoveIfUnusedKeepsWhatAUniverseOnTheCollectorUses() {
+    AeonIntegration integration = create(key("key-1"));
+    Universe universe = sendingThrough(integration);
+
+    service.removeIfUnused(collector, integration.getUuid());
+    verify(paClient, never()).deleteExportConfig(any(), any());
+
+    Universe.saveDetails(
+        universe.getUniverseUUID(), u -> u.getUniverseDetails().setAeonIntegrationUuid(null));
+    service.removeIfUnused(collector, integration.getUuid());
+    verify(paClient).deleteExportConfig(collector, integration.getUuid());
   }
 
   private static void assertThrowsStatus(int status, Runnable runnable) {

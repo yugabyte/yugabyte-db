@@ -45,7 +45,7 @@ public class AeonIntegration extends Model {
   /** YBM's base URL, such as https://cloud.yugabyte.com. */
   private String ybmUrl;
 
-  /** Where collectors push to, when not derived from {@link #ybmUrl}. */
+  /** Where collectors push to: YBM's ingest endpoint unless set otherwise, as BYOC does. */
   private String ingestUrl;
 
   @Encrypted @ToString.Exclude @JsonIgnore private String serviceKey;

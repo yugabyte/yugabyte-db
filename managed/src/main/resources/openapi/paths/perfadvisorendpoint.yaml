@@ -176,8 +176,6 @@
         description: Invalid input
       '404':
         description: Not found
-      '409':
-        description: The endpoint is maintained by an Aeon integration
       '500':
         description: Server error
     security:
@@ -210,8 +208,6 @@
         description: Invalid input
       '404':
         description: Not found
-      '409':
-        description: The endpoint is maintained by an Aeon integration
       '500':
         description: Server error
     security:

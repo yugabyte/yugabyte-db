@@ -40,9 +40,10 @@
     summary: Create an Aeon integration
     description: |
       Connect to a YugabyteDB Anywhere integration in YugabyteDB Aeon with its service key. Mints
-      the first integration key, and creates the PA_ONLINE Perf Advisor Endpoint the integration
-      maintains, probing it from a collector, so a connection that cannot carry data is an error
-      here. Answers 503 when YugabyteDB Aeon cannot be reached.
+      the first integration key and probes the ingest endpoint with it from a collector, so a
+      connection that cannot carry data is an error here. Register a universe in online mode
+      against the integration to send its Perf Advisor data there. Answers 503 when YugabyteDB
+      Aeon cannot be reached.
     tags:
       - Aeon Integration
     requestBody:
@@ -125,8 +126,9 @@
     summary: Edit an Aeon integration
     description: |
       Edit an Aeon integration. A new service key must belong to the same YugabyteDB Aeon
-      integration. The new settings are checked against YugabyteDB Aeon and the endpoint probed
-      before they are stored, then pushed to every collector already using the endpoint.
+      integration. The new settings are checked against YugabyteDB Aeon and the ingest endpoint
+      probed before they are stored, then pushed to every collector already using the
+      integration.
     tags:
       - Aeon Integration
     requestBody:
@@ -161,9 +163,9 @@
     operationId: deleteAeonIntegration
     summary: Delete an Aeon integration
     description: |
-      Disconnect an Aeon integration: delete its Perf Advisor Endpoint and revoke its integration
-      keys. Refused with 409 while any universe is registered in online mode against its endpoint,
-      and the universes are named in the error.
+      Disconnect an Aeon integration: remove it from the collectors and revoke its integration
+      keys. Refused with 409 while any universe is registered in online mode against it, and the
+      universes are named in the error.
     tags:
       - Aeon Integration
     responses:
@@ -172,7 +174,7 @@
       '404':
         description: Not found
       '409':
-        description: Universes still use the integration's endpoint
+        description: Universes still use the integration
       '500':
         description: Server error
     security:
@@ -214,10 +216,10 @@
     operationId: rotateAeonIntegrationKey
     summary: Replace an Aeon integration's integration key
     description: |
-      Mint a new integration key now, push it to every collector using the integration's endpoint,
-      and revoke the old key once they all have it. YugabyteDB Anywhere also does this by itself
-      once half of a key's lifetime has passed. When a collector could not be given the new key,
-      the old key is kept and last_error says so.
+      Mint a new integration key now, push it to every collector using the integration, and
+      revoke the old key once they all have it. YugabyteDB Anywhere also does this by itself once
+      half of a key's lifetime has passed. When a collector could not be given the new key, the old
+      key is kept and last_error says so.
     tags:
       - Aeon Integration
     responses:
@@ -2309,8 +2311,6 @@
         description: Invalid input
       '404':
         description: Not found
-      '409':
-        description: The endpoint is maintained by an Aeon integration
       '500':
         description: Server error
     security:
@@ -2343,8 +2343,6 @@
         description: Invalid input
       '404':
         description: Not found
-      '409':
-        description: The endpoint is maintained by an Aeon integration
       '500':
         description: Server error
     security:
