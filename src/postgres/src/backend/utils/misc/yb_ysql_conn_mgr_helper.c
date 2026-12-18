@@ -45,6 +45,7 @@
 #include "storage/procarray.h"
 #include "tcop/tcopprot.h"
 #include "utils/acl.h"
+#include "utils/backend_status.h"
 #include "utils/guc.h"
 #include "utils/syscache.h"
 #include "yb/yql/ysql_conn_mgr_wrapper/ysql_conn_mgr_stats.h"
@@ -1173,4 +1174,51 @@ YbIsConnMgrReservedStartupParameter(const char *name)
 		pg_strcasecmp(name, "yb_conn_mgr_client_hostname") == 0 ||
 		pg_strcasecmp(name, "yb_is_client_ysqlconnmgr") == 0 ||
 		pg_strcasecmp(name, "yb_use_tserver_key_auth") == 0;
+}
+
+YbConnMgrClientContext yb_conn_mgr_client_context = {
+	.client_port = -1,
+};
+
+StaticAssertDecl(sizeof(YbConnMgrClientContext) <= YB_CONN_MGR_CLIENT_CONTEXT_MAX_SIZE,
+				 "client context does not fit in the connection manager's buffer");
+
+/*
+ * Apply the client context that Ysql Connection Manager replays when it
+ * attaches a logical client to this backend.
+ *
+ * Nothing here touches the catalogs or can fail part-way, so the caller needs
+ * no transaction, and the connection manager expects no reply. A context of
+ * the wrong length means the two sides disagree on the layout, which no retry
+ * fixes, hence FATAL.
+ */
+void
+YbApplyConnMgrClientContext(const char *data, int len)
+{
+	YbConnMgrClientContext ctx;
+
+	Assert(YbIsClientYsqlConnMgr());
+
+	if (len != sizeof(ctx))
+		ereport(FATAL,
+				(errcode(ERRCODE_PROTOCOL_VIOLATION),
+				 errmsg("invalid ConnMgr client context length %d, expected %zu",
+						len, sizeof(ctx))));
+
+	/* The message buffer gives no alignment guarantee. */
+	memcpy(&ctx, data, sizeof(ctx));
+
+	if (memchr(ctx.client_addr, '\0', sizeof(ctx.client_addr)) == NULL ||
+		memchr(ctx.client_hostname, '\0', sizeof(ctx.client_hostname)) == NULL)
+		ereport(FATAL,
+				(errcode(ERRCODE_PROTOCOL_VIOLATION),
+				 errmsg("unterminated string in ConnMgr client context")));
+
+	/* The same client as last time: its details cannot have changed. */
+	if (memcmp(&ctx, &yb_conn_mgr_client_context, sizeof(ctx)) == 0)
+		return;
+
+	yb_conn_mgr_client_context = ctx;
+	yb_pgstat_set_ycm_client_info(ctx.client_addr, &ctx.client_port,
+								  ctx.client_hostname);
 }

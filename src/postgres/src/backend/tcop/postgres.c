@@ -8387,6 +8387,16 @@ PostgresMain(const char *dbname, const char *username)
 					const char *data = input_message.data + input_message.cursor;
 					int			len = input_message.len - input_message.cursor;
 
+					/*
+					 * The client context needs no transaction, and ConnMgr
+					 * waits for no reply to it.
+					 */
+					if (subtype == 'C')
+					{
+						YbApplyConnMgrClientContext(data, len);
+						break;
+					}
+
 					start_xact_command();
 					if (subtype == 'D')
 						YbSetYsqlConnMgrGucDefaults(data, len);

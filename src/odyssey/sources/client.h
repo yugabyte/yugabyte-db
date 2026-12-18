@@ -135,6 +135,16 @@ struct od_client {
 	 */
 	unsigned char *yb_client_cert_der;
 	int yb_client_cert_der_len;
+
+	/*
+	 * YB: The client context that Postgres built for this client at
+	 * authentication, kept as opaque bytes to replay on a backend at
+	 * attach. The length is 0 until a context is stored. A context never
+	 * changes once stored, so the client's id also identifies its context:
+	 * a backend that last applied this id already holds these bytes.
+	 */
+	uint16_t yb_client_context_len;
+	char yb_client_context[YB_CONN_MGR_CLIENT_CONTEXT_MAX_SIZE];
 };
 
 static const size_t OD_CLIENT_DEFAULT_HASHMAP_SZ = 420;
@@ -201,6 +211,7 @@ static inline void od_client_init(od_client_t *client)
 	client->yb_client_cert_der_len = 0;
 	client->yb_ycm_client_addr[0] = '\0';
 	client->yb_ycm_client_port[0] = '\0';
+	client->yb_client_context_len = 0;
 }
 
 static inline od_client_t *od_client_allocate(void)
