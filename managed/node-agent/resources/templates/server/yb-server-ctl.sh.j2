@@ -291,10 +291,10 @@ esac
 # with only their cron entries to restart them.
 if [[ "$daemon" == "controller" ]] && is_systemd_install; then
   case "$command" in
-    create|start|stop)
+    create|start|stop|status)
       # A start runs a second copy next to the systemd one (both used to share its port). A stop
-      # can't reach systemd's copy: the unit writes no PID file, so it would exit 0 with the
-      # service still up, or signal a stale PID.
+      # or status can't see systemd's copy: the unit writes no PID file, so a stop would exit 0
+      # with the service still up, or signal a stale PID, and a status would report it down.
       echo "Systemd installation detected."
       echo "This node uses systemd to manage the yugabyte services."
       echo "Please use systemctl commands instead."

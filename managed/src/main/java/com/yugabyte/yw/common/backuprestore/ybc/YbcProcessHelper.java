@@ -81,7 +81,8 @@ public final class YbcProcessHelper {
 
   /**
    * Command that stops every yb-controller-server of the user: SIGTERM, up to 10 s, then SIGKILL
-   * and up to 5 s. Run it only after the supervisor's own stop, when no YBC should be running.
+   * and up to 5 s. Run it only after the supervisor's own stop, when no YBC should be running. Like
+   * that stop, it ends any backup task a YBC on the node was serving.
    *
    * <p>It first deletes yb-server-ctl.sh's controller PID file, as that script's own stop does. A
    * node with a yb-server-ctl.sh older than its systemd guard may have the {@code cron-check ||

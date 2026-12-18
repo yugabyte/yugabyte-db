@@ -526,15 +526,13 @@ public class YbcUpgrade {
               NodeManager.NodeCommandType.Control,
               ybcServerControlParams("stop" /* command */, universe, node, ybcVersion))
           .processErrors();
-      killAllThenStart(
-          () -> stopLeftoverYbcProcesses(universe, node),
-          () ->
-              nodeManager
-                  .nodeCommand(
-                      NodeManager.NodeCommandType.Control,
-                      ybcServerControlParams("start" /* command */, universe, node, ybcVersion))
-                  .processErrors());
-      waitForSingleYbcProcess(universe, node);
+      // No stray-YBC cleanup here: this path runs for local-provider nodes, which share one host
+      // (YbcProcessHelper.canRunOnNode).
+      nodeManager
+          .nodeCommand(
+              NodeManager.NodeCommandType.Control,
+              ybcServerControlParams("start" /* command */, universe, node, ybcVersion))
+          .processErrors();
     }
   }
 
