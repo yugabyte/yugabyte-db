@@ -135,6 +135,7 @@ public class Util {
 
   public static final UUID NULL_UUID = UUID.fromString("00000000-0000-0000-0000-000000000000");
   public static final String YSQL_PASSWORD_KEYWORD = "PASSWORD";
+  public static final String REDACTED_YSQL_QUERY = "<YSQL query>";
   public static final String DEFAULT_YSQL_USERNAME = "yugabyte";
   public static final String DEFAULT_YSQL_PASSWORD = "yugabyte";
   public static final String DEFAULT_YSQL_ADMIN_ROLE_NAME = "yb_superuser";
@@ -285,9 +286,18 @@ public class Util {
     return inetAddrs;
   }
 
+  // A '"'"'-escaped, doubled (inside format('...')) or plain password literal, ';' optional. The
+  // lookaheads keep a quote in the password from ending the match or making a plain one doubled.
+  private static final Pattern YSQL_PASSWORD_LITERAL =
+      Pattern.compile(
+          "(?i)"
+              + YSQL_PASSWORD_KEYWORD
+              + "\\s+(?:'\"'\"'.*?'\"'\"'(?=[;\\s\"]|$)"
+              + "|''(?=[^'])(?:[^']|'''')*''"
+              + "|'(?:[^']|'')*')");
+
   public static String redactYsqlQuery(String input) {
-    return input.replaceAll(
-        YSQL_PASSWORD_KEYWORD + " (.+?)';", String.format("%s %s;", YSQL_PASSWORD_KEYWORD, REDACT));
+    return YSQL_PASSWORD_LITERAL.matcher(input).replaceAll(YSQL_PASSWORD_KEYWORD + " " + REDACT);
   }
 
   /**

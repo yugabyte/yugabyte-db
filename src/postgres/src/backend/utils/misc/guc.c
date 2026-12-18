@@ -177,6 +177,7 @@ static double yb_transaction_priority_lower_bound = 0.0;
 static double yb_transaction_priority_upper_bound = 1.0;
 static double yb_transaction_priority = 0.0;
 static int	yb_tcmalloc_sample_period = 1024 * 1024;	/* 1MB */
+static int	yb_otel_log_throttle_interval_secs = 10;
 
 /* YB: ConnMgr variables used to track SIGHUP */
 uint64_t	yb_conn_mgr_sighup_logical_client_version = 0;
@@ -333,14 +334,13 @@ static void check_reserved_prefixes(const char *varName);
 static void assign_yb_enable_cbo(int new_value, void *extra);
 static void assign_yb_enable_optimizer_statistics(bool new_value, void *extra);
 static void assign_yb_enable_base_scans_cost_model(bool new_value, void *extra);
+static void assign_yb_otel_log_throttle_interval_secs(int newval, void *extra);
 
 static bool check_yb_disable_pg_snapshot_mgmt_in_repeatable_read(bool *newval, void **extra, GucSource source);
 static bool check_yb_enable_advisory_locks(bool *newval, void **extra, GucSource source);
 static bool check_yb_dist_tracecontext(char **newval, void **extra, GucSource source);
 static void assign_yb_dist_tracecontext(const char *newval, void *extra);
 
-static bool check_yb_silence_advisory_locks_not_supported_error(bool *newval, void **extra,
-																GucSource source);
 static void assign_yb_enable_pg_stat_statements_rpc_stats(bool newval, void *extra);
 static bool check_yb_enable_new_relation_fastpath_write(bool *newval, void **extra, GucSource source);
 static bool check_yb_enable_new_relation_fastpath_write_in_txn_blocks(bool *newval, void **extra,
@@ -2555,13 +2555,17 @@ static struct config_bool ConfigureNamesBool[] =
 
 	{
 		{"yb_silence_advisory_locks_not_supported_error", PGC_USERSET, LOCK_MANAGEMENT,
-			gettext_noop("Deprecated. This is no-op."),
-			NULL,
+			gettext_noop("Make advisory lock functions succeed without locking while "
+						 "advisory locks are unavailable."),
+			gettext_noop("Advisory locks are unavailable on a cluster upgraded from a "
+						 "release without them until the upgrade is finalized. A lock "
+						 "taken this way gives no protection after finalize. Once they "
+						 "are available, this parameter has no effect."),
 			GUC_NOT_IN_SAMPLE
 		},
 		&yb_silence_advisory_locks_not_supported_error,
 		false,
-		check_yb_silence_advisory_locks_not_supported_error, NULL, NULL
+		NULL, NULL, NULL
 	},
 
 	{
@@ -6526,6 +6530,19 @@ static struct config_int ConfigureNamesInt[] =
 		&yb_ycm_internal_client_port,
 		-1, -1, 65535,
 		check_yb_conn_mgr_client_port, assign_yb_conn_mgr_client_port, NULL
+	},
+
+	{
+		{"yb_otel_log_throttle_interval_secs", PGC_SIGHUP, LOGGING_WHAT,
+			gettext_noop("Minimum interval in seconds between two logs of the same "
+						 "OpenTelemetry dropped-span or export-failure message from one backend."),
+			gettext_noop("Set through the ysql_yb_otel_log_throttle_interval_secs "
+						 "yb-tserver flag. 0 disables throttling."),
+			GUC_NOT_IN_SAMPLE
+		},
+		&yb_otel_log_throttle_interval_secs,
+		10, 0, INT_MAX,
+		NULL, assign_yb_otel_log_throttle_interval_secs, NULL
 	},
 
 	/* End-of-list marker */
@@ -18348,16 +18365,6 @@ check_yb_enable_advisory_locks(bool *newval, void **extra, GucSource source)
 	return true;				/* still allow usage, but warn */
 }
 
-static bool
-check_yb_silence_advisory_locks_not_supported_error(bool *newval, void **extra,
-													GucSource source)
-{
-	ereport(WARNING,
-			(errmsg("the parameter \"yb_silence_advisory_locks_not_supported_error\" is "
-					"deprecated and has no effect. ")));
-	return true;
-}
-
 static void
 assign_yb_enable_pg_stat_statements_rpc_stats(bool newval, void *extra)
 {
@@ -18428,6 +18435,13 @@ assign_yb_dist_tracecontext(const char *newval, void *extra)
 	MemoryContext oldcontext = MemoryContextSwitchTo(TopMemoryContext);
 	yb_guc_remote_span_ctx = YBCGetValidSpanContext((const char *) extra);
 	MemoryContextSwitchTo(oldcontext);
+}
+
+/* See SetOtelLogThrottleIntervalSecsFromGuc. */
+static void
+assign_yb_otel_log_throttle_interval_secs(int newval, void *extra)
+{
+	YBCSetOtelLogThrottleIntervalSecs(newval);
 }
 
 /*

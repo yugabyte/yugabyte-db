@@ -252,6 +252,30 @@ public class YsqlQueryExecutor {
       long timeoutSec,
       boolean authEnabled,
       boolean cpEnabled) {
+    return executeQueryInNodeShell(
+        universe, queryParams, node, timeoutSec, authEnabled, cpEnabled, true);
+  }
+
+  public JsonNode executeQueryInNodeShell(
+      Universe universe, RunQueryFormData queryParams, NodeDetails node, boolean logCmdOutput) {
+    return executeQueryInNodeShell(
+        universe,
+        queryParams,
+        node,
+        runtimeConfigFactory.forUniverse(universe).getLong("yb.ysql_timeout_secs"),
+        universe.getUniverseDetails().getPrimaryCluster().userIntent.isYSQLAuthEnabled(),
+        universe.getUniverseDetails().getPrimaryCluster().userIntent.enableConnectionPooling,
+        logCmdOutput);
+  }
+
+  public JsonNode executeQueryInNodeShell(
+      Universe universe,
+      RunQueryFormData queryParams,
+      NodeDetails node,
+      long timeoutSec,
+      boolean authEnabled,
+      boolean cpEnabled,
+      boolean logCmdOutput) {
     ObjectNode response = newObject();
     response.put("type", "ysql");
     String queryType = getQueryType(queryParams.getQuery());
@@ -268,8 +292,9 @@ public class YsqlQueryExecutor {
                   queryString,
                   timeoutSec,
                   authEnabled,
-                  cpEnabled)
-              .processErrors("Ysql Query Execution Error");
+                  cpEnabled,
+                  logCmdOutput)
+              .processErrors("Ysql Query Execution Error", logCmdOutput);
     } catch (RuntimeException e) {
       response.put("error", ShellResponse.cleanedUpErrorMessage(e.getMessage()));
       return response;
@@ -286,7 +311,15 @@ public class YsqlQueryExecutor {
       }
 
     } catch (Exception e) {
-      LOG.error(e.getMessage(), e);
+      if (logCmdOutput) {
+        LOG.error(e.getMessage(), e);
+      } else {
+        // The parser's message can quote the response.
+        LOG.error(
+            "Failed to parse the response of a query on node {}: {}",
+            node.getNodeName(),
+            e.getClass().getSimpleName());
+      }
       response.put("error", "Failed to parse response: " + e.getMessage());
     }
     return response;
@@ -310,9 +343,40 @@ public class YsqlQueryExecutor {
       String dbName,
       List<String> queries,
       NodeDetails node,
+      boolean logCmdOutput) {
+    var intent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
+    return executeQueryBatchInNodeShell(
+        universe,
+        dbName,
+        queries,
+        node,
+        confGetter.getConfForScope(universe, UniverseConfKeys.ysqlTimeoutSecs),
+        intent.isYSQLAuthEnabled(),
+        intent.enableConnectionPooling,
+        logCmdOutput);
+  }
+
+  public JsonNode executeQueryBatchInNodeShell(
+      Universe universe,
+      String dbName,
+      List<String> queries,
+      NodeDetails node,
       long timeoutSec,
       boolean authEnabled,
       boolean cpEnabled) {
+    return executeQueryBatchInNodeShell(
+        universe, dbName, queries, node, timeoutSec, authEnabled, cpEnabled, true);
+  }
+
+  public JsonNode executeQueryBatchInNodeShell(
+      Universe universe,
+      String dbName,
+      List<String> queries,
+      NodeDetails node,
+      long timeoutSec,
+      boolean authEnabled,
+      boolean cpEnabled,
+      boolean logCmdOutput) {
 
     ObjectNode response = newObject();
     response.put("type", "ysql");
@@ -325,8 +389,8 @@ public class YsqlQueryExecutor {
       shellResponse =
           nodeUniverseManager
               .runYsqlBatchCommands(
-                  node, universe, dbName, queries, timeoutSec, authEnabled, cpEnabled)
-              .processErrors("YSQL query batch execution error");
+                  node, universe, dbName, queries, timeoutSec, authEnabled, cpEnabled, logCmdOutput)
+              .processErrors("YSQL query batch execution error", logCmdOutput);
       response.put("result", shellResponse.message);
     } catch (RuntimeException e) {
       response.put("error", ShellResponse.cleanedUpErrorMessage(e.getMessage()));

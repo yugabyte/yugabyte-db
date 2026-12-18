@@ -613,8 +613,9 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   // Start tracking the leader for failures. This typically occurs at startup
   // and when the local peer steps down as leader.
   //
-  // If 'delta' is set, it is used as the initial failure period. Otherwise,
-  // the minimum election timeout is used.
+  // If 'delta' is set, it is used as the initial failure period. Otherwise, the period is
+  // MinimumElectionTimeout() with the timer's own +/-25% jitter, which spreads out replicas whose
+  // detectors start together, for example when a cluster restarts.
   //
   // If the failure detector is already registered, has no effect.
   void EnableFailureDetector(MonoDelta delta = MonoDelta());
@@ -626,8 +627,7 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
 
   // "Reset" the failure detector to indicate leader activity.
   // When this is called a failure is guaranteed not to be detected
-  // before 'FLAGS_leader_failure_max_missed_heartbeat_periods' *
-  // 'FLAGS_raft_heartbeat_interval_ms' has elapsed, unless 'delta' is set, in
+  // before RandomizedElectionTimeout() has elapsed, unless 'delta' is set, in
   // which case its value is used as the next failure period.
   // If 'allow_logging' is set to ALLOW_LOGGING, then this method
   // will print a log message when called.
@@ -638,6 +638,11 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   // Return the minimum election timeout. Due to backoff and random
   // jitter, election timeouts may be longer than this.
   MonoDelta MinimumElectionTimeout() const;
+
+  // Returns MinimumElectionTimeout() plus a random delay of up to
+  // leader_failure_detection_max_jitter_fraction heartbeat intervals, so that followers that last
+  // heard from the leader at the same moment don't time out together.
+  MonoDelta RandomizedElectionTimeout() const;
 
   // Calculates a snooze delta for leader election.
   // The delta increases exponentially with the difference
@@ -772,6 +777,11 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   // This is the time (in the MonoTime's uint64 representation) for which election should not start
   // on this peer.
   std::atomic<MonoTime> withhold_election_start_until_{MonoTime::Min()};
+
+  // Until this time, a failure detector election doesn't start: this replica has just voted for
+  // another candidate. Covers an election task the failure detector queued before the vote, which
+  // the vote's snooze can't recall. Protected by the ReplicaState lock.
+  MonoTime withhold_election_after_vote_until_ = MonoTime::Min();
 
   // We record the moment at which we discover that an election has been lost by our "protege"
   // during leader stepdown. Then, when the master asks us to step down again in favor of the same
