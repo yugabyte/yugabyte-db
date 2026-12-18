@@ -826,7 +826,11 @@ YBCReadRecord(List *publication_names)
 
 	/*
 	 * A keepalive position from the safe time told the client that every
-	 * transaction committing at or before it had been sent.
+	 * transaction committing at or before it had been sent.  That holds only
+	 * while the VWAL drops late records below its safe time, which stops if
+	 * cdcsdk_update_restart_time_when_nothing_to_stream is turned off on a
+	 * live stream: a late record then raises this error, and the walsender
+	 * recovers on reconnect, where the flag being off yields no safe time.
 	 */
 	if (last_keepalive_position_sent > 0 &&
 		record &&
@@ -1456,6 +1460,13 @@ ValidateReplicaIdentities(Oid *table_oids, int num_tables)
  * record may still commit exactly at it.  A response's safe time also covers
  * the rows it carries, so it is adopted only once they have been read: when
  * the next response is fetched, or at once for a response with no rows.
+ *
+ * The VWAL sends a safe time only with
+ * cdcsdk_update_restart_time_when_nothing_to_stream on, so this stays 0, and
+ * keepalives report sentPtr - 1, only if the flag is off when the walsender
+ * starts (or the tserver predates it).  Turning the flag off on a live stream
+ * leaves the last safe time adopted here: keepalives keep reporting it, though
+ * the VWAL no longer drops records below it.
  */
 uint64
 YBCGetVirtualWalSafeTime(void)
