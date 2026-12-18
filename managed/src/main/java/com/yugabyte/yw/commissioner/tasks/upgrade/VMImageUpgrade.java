@@ -269,7 +269,6 @@ public class VMImageUpgrade extends UpgradeTaskBase {
           String newVersion = taskParams().ybSoftwareVersion;
           restoreRuntimeInfoAndPrepareVolumes(nodeSet, imageSettingsMap);
 
-          Map<String, UUID> nodeToImageBundleMap = new HashMap<>();
           boolean reconfigureMaster =
               universe.getUniverseDetails().getPrimaryCluster().userIntent.replicationFactor > 1;
 
@@ -334,8 +333,7 @@ public class VMImageUpgrade extends UpgradeTaskBase {
 
           createRollingNodesUpgradeTaskFlow(
               (nodes, processTypes) ->
-                  createVMImageUpgradeTasks(
-                      imageSettingsMap, nodes, processTypes, nodeToImageBundleMap),
+                  createVMImageUpgradeTasks(imageSettingsMap, nodes, processTypes),
               nodeSet,
               context,
               taskParams().isYbcInstalled());
@@ -362,10 +360,17 @@ public class VMImageUpgrade extends UpgradeTaskBase {
 
           createPersistCpuCgroupConfiguredTask(universe);
 
-          addBundlesOfNodesOnTargetImage(universe, allNodesSet, nodeToImageBundleMap);
-          // Update the imageBundleUUID in the cluster -> userIntent
-          if (!nodeToImageBundleMap.isEmpty()) {
-            createClusterUserIntentUpdateTask(nodeToImageBundleMap)
+          // Every node of the clusters in params is on its target image by now, including those
+          // an earlier attempt or a skip left alone, so their user intent takes the requested
+          // bundles as they are.
+          Set<UUID> clusterUuids =
+              taskParams().clusters.stream().map(c -> c.uuid).collect(Collectors.toSet());
+          List<VMImageUpgradeParams.ImageBundleUpgradeInfo> upgradedBundles =
+              taskParams().imageBundles.stream()
+                  .filter(ib -> clusterUuids.contains(ib.getClusterUuid()))
+                  .collect(Collectors.toList());
+          if (!upgradedBundles.isEmpty()) {
+            createClusterUserIntentUpdateTask(upgradedBundles)
                 .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
           }
           // Delete after all the disks are replaced.
@@ -513,8 +518,7 @@ public class VMImageUpgrade extends UpgradeTaskBase {
   private void createVMImageUpgradeTasks(
       Map<String, ImageSettings> imageSettingsMap,
       Collection<NodeDetails> nodes,
-      Set<ServerType> processTypes,
-      Map<String, UUID> nodeToImageBundleMap) {
+      Set<ServerType> processTypes) {
     if (nodes.isEmpty()) {
       return;
     }
@@ -555,7 +559,6 @@ public class VMImageUpgrade extends UpgradeTaskBase {
     // Updating image settings on nodes.
     for (NodeDetails node : nodes) {
       ImageSettings imageSettings = imageSettingsMap.get(node.nodeName);
-      final UUID imageBundleUUID = imageSettings.imageBundleUUID;
       final String sshUserOverride = imageSettings.sshUserOverride;
       final Integer sshPortOverride = imageSettings.sshPortOverride;
       final String machineImage = imageSettings.machineImage;
@@ -570,10 +573,6 @@ public class VMImageUpgrade extends UpgradeTaskBase {
 
       node.ybPrebuiltAmi =
           taskParams().vmUpgradeTaskType == VmUpgradeTaskType.VmUpgradeWithCustomImages;
-
-      if (imageBundleUUID != null) {
-        nodeToImageBundleMap.put(node.nodeName, imageBundleUUID);
-      }
 
       // Persist updated node SSH fields to DB before provisioning subtasks, as subtasks
       // like SetupYNP and YNPProvisioning reload the node from DB and need the target
@@ -847,34 +846,6 @@ public class VMImageUpgrade extends UpgradeTaskBase {
 
     getRunnableTask().addSubTaskGroup(subTaskGroup);
     return subTaskGroup;
-  }
-
-  /**
-   * Adds the target bundle of each node the upgrade leaves alone because it already runs the
-   * bundle's image. An earlier attempt that a retry or a rerun picks up from has saved the target
-   * image on the nodes it finished, so without this a provider all of whose nodes finished before
-   * the failure would keep its old bundle in the user intent.
-   */
-  private void addBundlesOfNodesOnTargetImage(
-      Universe universe, Collection<NodeDetails> nodes, Map<String, UUID> nodeToImageBundleMap) {
-    for (NodeDetails node : nodes) {
-      if (nodeToImageBundleMap.containsKey(node.nodeName)) {
-        continue;
-      }
-      Optional<VMImageUpgradeParams.ImageBundleUpgradeInfo> upgradeInfo =
-          VMImageUpgradeParams.findForNode(taskParams().imageBundles, universe, node);
-      if (upgradeInfo.isEmpty()) {
-        continue;
-      }
-      UUID imageBundleUUID = upgradeInfo.get().getImageBundleUuid();
-      String targetImage =
-          imageBundleUtil
-              .getNodePropertiesOrFail(imageBundleUUID, node.cloudInfo.region, node.cloudInfo.cloud)
-              .getMachineImage();
-      if (StringUtils.equals(targetImage, getCurrentMachineImage(node))) {
-        nodeToImageBundleMap.put(node.nodeName, imageBundleUUID);
-      }
-    }
   }
 
   private String getCurrentMachineImage(NodeDetails node) {

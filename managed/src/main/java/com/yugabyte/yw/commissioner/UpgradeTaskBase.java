@@ -29,6 +29,7 @@ import com.yugabyte.yw.forms.UpgradeTaskParams;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeOption;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeTaskSubType;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeTaskType;
+import com.yugabyte.yw.forms.VMImageUpgradeParams;
 import com.yugabyte.yw.models.HookScope.TriggerType;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
@@ -1041,12 +1042,13 @@ public abstract class UpgradeTaskBase extends UniverseDefinitionTaskBase {
     }
   }
 
-  protected SubTaskGroup createClusterUserIntentUpdateTask(Map<String, UUID> nodeToImageBundleMap) {
+  protected SubTaskGroup createClusterUserIntentUpdateTask(
+      List<VMImageUpgradeParams.ImageBundleUpgradeInfo> imageBundles) {
     SubTaskGroup subTaskGroup = createSubTaskGroup("UpdateClusterUserIntent");
     UpdateClusterUserIntent.Params updateClusterUserIntentParams =
         new UpdateClusterUserIntent.Params();
     updateClusterUserIntentParams.setUniverseUUID(taskParams().getUniverseUUID());
-    updateClusterUserIntentParams.nodeToImageBundleMap = nodeToImageBundleMap;
+    updateClusterUserIntentParams.imageBundles = imageBundles;
 
     UpdateClusterUserIntent updateClusterUserIntentTask = createTask(UpdateClusterUserIntent.class);
     updateClusterUserIntentTask.initialize(updateClusterUserIntentParams);
