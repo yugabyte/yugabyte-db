@@ -1292,8 +1292,11 @@ ReplicationSlotNameForTablesync(Oid suboid, Oid relid,
 						 errhint("The universe UUID is assigned once the AutoFlag master_enable_universe_uuid_heartbeat_check is promoted.")));
 
 			/*
-			 * No tablesync worker could have created a slot, so a name that
-			 * no worker uses makes the caller's drop (missing_ok) a no-op.
+			 * A worker without the UUID errors above, so a name that no
+			 * worker uses makes the caller's drop (missing_ok) a no-op.  That
+			 * holds only once the nodes agree on the UUID: each node learns
+			 * it from its own heartbeat, so while it spreads, a worker on a
+			 * node that has it may have created a slot this name misses.
 			 */
 			ereport(WARNING,
 					(errmsg("could not determine the name of the tablesync slot of table %u",
@@ -1539,10 +1542,11 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 		/*
 		 * With object locking, the tserver keeps a lock until commit even
 		 * after it is released, so advancing here would hold
-		 * pg_replication_origin for the whole copy, and no other table's sync
-		 * and no CREATE SUBSCRIPTION anywhere could create an origin until it
-		 * ended.  Commit the advance first.  A copy that then fails leaves the
-		 * table in DATASYNC, and its retry advances from its own new slot.
+		 * pg_replication_origin until the copy's first batch commit (to its
+		 * end if it fits in one batch), and until then no other table's sync
+		 * and no CREATE SUBSCRIPTION anywhere could create an origin.  Commit
+		 * the advance first.  A copy that then fails leaves the table in
+		 * DATASYNC, and its retry advances from its own new slot.
 		 */
 		table_close(rel, NoLock);
 		CommitTransactionCommand();
@@ -1855,9 +1859,11 @@ YbExitNoApplyWorker(void)
 
 /*
  * YB: The universe UUID without its dashes, so that it can be part of a
- * replication slot name, or NULL if the cluster has none yet: the master
+ * replication slot name, or NULL if this node has none yet.  The master
  * assigns it once the AutoFlag master_enable_universe_uuid_heartbeat_check is
- * promoted.  It never changes once set, so it is fetched once per process.
+ * promoted, and each node's tserver stores it when its heartbeat delivers it,
+ * so for a while some nodes can have it and others not.  It never changes
+ * once set, so it is fetched once per process.
  */
 static const char *
 yb_universe_uuid_hex(void)

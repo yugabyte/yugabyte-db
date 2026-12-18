@@ -763,8 +763,8 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
   }
 
   /**
-   * A retry into a colocated table.  Colocated tables share one DocDB table,
-   * so the removal cannot replace the table's storage as it does otherwise.
+   * A retry into a colocated table: the removal rewrites the table into new
+   * storage inside the database's shared colocation tablet.
    */
   @Test
   public void testTableSyncRetriesIntoColocatedTable() throws Exception {
