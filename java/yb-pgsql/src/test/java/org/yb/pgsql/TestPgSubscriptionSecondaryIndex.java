@@ -307,6 +307,34 @@ public class TestPgSubscriptionSecondaryIndex extends BasePgSubscriptionApplyTes
   }
 
   /**
+   * An UPDATE that keeps a text key is applied in place.  The stored key has a
+   * 1-byte varlena header where the replicated one has 4; taken for a key
+   * change, the UPDATE would delete and re-insert the row and every index
+   * entry, writing the index on n.
+   */
+  @Test
+  public void testUnchangedTextKeyUpdatesInPlace() throws Exception {
+    exec(pubConn, "CREATE TABLE t (k TEXT PRIMARY KEY, n INT, other INT)");
+    exec(pubConn, "ALTER TABLE t REPLICA IDENTITY " + replicaIdentity);
+    exec(subConn, "CREATE TABLE t (k TEXT PRIMARY KEY, n INT, other INT)");
+    exec(subConn, "CREATE INDEX sub_idx_kn ON t (n)");
+    createPubSub("t");
+
+    execOnPublisher("INSERT INTO t VALUES ('k1', 10, 0)");
+    waitForRows("SELECT k, n, other FROM t", Arrays.asList(row("k1", "10", "0")));
+    Map<String, Long> before = settledIndexWrites("sub_idx_kn");
+
+    execOnPublisher("UPDATE t SET other = 1 WHERE k = 'k1'");
+    waitForRows("SELECT k, n, other FROM t", Arrays.asList(row("k1", "10", "1")));
+    Map<String, Long> after = settledIndexWrites("sub_idx_kn");
+    assertEquals("an UPDATE that keeps the text key must not write the index on n",
+                 before.get("sub_idx_kn"), after.get("sub_idx_kn"));
+    exec(subConn, "SET enable_seqscan = off");
+    assertEquals(Arrays.asList(row("k1")),
+                 fetchRows(subConn, "SELECT k FROM t WHERE n = 10"));
+  }
+
+  /**
    * The counterpart of the cases above: with no secondary index there is no
    * index maintenance to do, and the whole INSERT/UPDATE/DELETE sequence goes
    * through the write-only path.
