@@ -287,7 +287,8 @@ YbOscReplayBegin(YbOscReplayState *replay, Relation srcRel,
 		addRangeTableEntryForRelation(pstate, targetRel, RowExclusiveLock,
 									  NULL, false, false);
 
-	ExecInitRangeTable(replay->estate, list_make1(nsitem->p_rte));
+	ExecInitRangeTable(replay->estate, list_make1(nsitem->p_rte),
+					   pstate->p_rteperminfos, bms_make_singleton(1));
 	free_parsestate(pstate);
 
 	replay->rri = makeNode(ResultRelInfo);

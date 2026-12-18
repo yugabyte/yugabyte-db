@@ -797,12 +797,36 @@ class PostgresBuilder(YbBuildToolBase):
 
         pg_compile_commands_paths = []
 
-        external_extension_dirs = [os.path.join(self.pg_build_root, d) for d
-                                   in ('third-party-extensions', 'yb-extensions')]
+        # Third-party extensions commented out below are not built on PG19 yet. Each has a GitHub
+        # issue that tracks re-enabling or removing it:
+        # - pgrx and the extensions built on it (documentdb, pg_parquet, postgresql_anonymizer) need
+        #   pgrx 0.19.3 and pg_anon 3.3.2 (#37181).
+        # - mage needs an upgrade to Apache AGE release/PG19/1.8.0 (#35023).
+        external_extension_subdirs = [
+            'yb-extensions',
+            # 'third-party-extensions/documentdb',  # #37181
+            'third-party-extensions/hypopg',
+            # 'third-party-extensions/mage',  # #35023
+            'third-party-extensions/orafce',
+            'third-party-extensions/pg_cron',
+            'third-party-extensions/pg_hint_plan',
+            # 'third-party-extensions/pg_parquet',  # #37181
+            'third-party-extensions/pg_partman',
+            'third-party-extensions/pgaudit',
+            # 'third-party-extensions/pgrx',  # #37181
+            'third-party-extensions/pgtap',
+            'third-party-extensions/pgvector',
+            'third-party-extensions/postgresql-hll',
+            # 'third-party-extensions/postgresql_anonymizer',  # #37181
+            'third-party-extensions/wal2json',
+        ]
+        external_extension_dirs = [os.path.join(self.pg_build_root, d)
+                                   for d in external_extension_subdirs]
         work_dirs = [
             self.pg_build_root,
             os.path.join(self.pg_build_root, 'contrib'),
             os.path.join(self.pg_build_root, 'src/test/modules/dummy_seclabel'),
+            os.path.join(self.pg_build_root, 'src/test/modules/test_aio'),
             os.path.join(self.pg_build_root, 'src/test/modules/test_rls_hooks'),
             os.path.join(self.pg_build_root, 'src/tools/pg_bsd_indent'),
         ] + external_extension_dirs
@@ -1098,7 +1122,7 @@ class PostgresBuilder(YbBuildToolBase):
                 make_start_time_sec = time.time()
                 self.run_make_with_retries(
                     self.pg_build_root,
-                    shlex_join(['make', '-C', 'src/backend/catalog', 'bki-stamp']))
+                    shlex_join(['make', '-C', 'src/include/catalog', 'generated-headers']))
                 logging.info("The genbki step of building PostgreSQL took %.1f sec",
                              time.time() - make_start_time_sec)
             if self.should_make:

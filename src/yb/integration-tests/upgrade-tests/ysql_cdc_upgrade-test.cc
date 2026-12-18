@@ -324,6 +324,10 @@ class CdcUpgradeTest : public UpgradeTestBase {
   }
 };
 
+// TODO(#37894): after pg19 becomes master, remove DefaultBehaviorAfterUpgrade,
+// FlagEnabledInOldVersion and RollbackBeforeFinalize. They are meaningful only with a
+// 2024.2 (PG11) source.
+
 // In 2024.x without the flag, USE_SNAPSHOT returns hybrid time format.
 // After upgrade and finalization, EXPORT_SNAPSHOT returns snapshot ID format.
 TEST_F(CdcUpgradeTest, DefaultBehaviorAfterUpgrade) {
@@ -519,7 +523,7 @@ void CdcUpgradeTest::TestPausedPubRefreshSlotConvertedToImplicit() {
 
 class CdcUpgradeFrom2026_1Test : public CdcUpgradeTest {
  public:
-  CdcUpgradeFrom2026_1Test() : CdcUpgradeTest(kBuild_2026_1_2_0) {}
+  CdcUpgradeFrom2026_1Test() : CdcUpgradeTest(kBuild_2_31_0_1900) {}
 };
 
 TEST_F(CdcUpgradeFrom2026_1Test, ImplicitSlotDecodesTxnDdlAfterUpgrade) {

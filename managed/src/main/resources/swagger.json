@@ -4747,6 +4747,44 @@
       ],
       "type" : "object"
     },
+    "BaselineDiskLimit" : {
+      "description" : "Baseline disk limits of an instance across all attached disks",
+      "properties" : {
+        "iops" : {
+          "description" : "Baseline disk IOPS.",
+          "format" : "int32",
+          "type" : "integer"
+        },
+        "storageType" : {
+          "description" : "Storage type for this entry. Null when the limits apply to every storage type of the instance.",
+          "enum" : [
+            "IO1",
+            "IO2",
+            "GP2",
+            "GP3",
+            "Scratch",
+            "Persistent",
+            "Hyperdisk_Balanced",
+            "Hyperdisk_Extreme",
+            "StandardSSD_LRS",
+            "Premium_LRS",
+            "PremiumV2_LRS",
+            "UltraSSD_LRS",
+            "OCI_Balanced",
+            "OCI_HigherPerformance",
+            "OCI_LowerCost",
+            "Local"
+          ],
+          "type" : "string"
+        },
+        "throughputMBps" : {
+          "description" : "Baseline disk throughput, in MB/s.",
+          "format" : "double",
+          "type" : "number"
+        }
+      },
+      "type" : "object"
+    },
     "BashComponentSpec" : {
       "properties" : {
         "componentName" : {
@@ -10890,6 +10928,13 @@
           ],
           "type" : "string"
         },
+        "baselineDiskLimits" : {
+          "description" : "Baseline disk limits of the instance. An entry with no storage type applies to every storage type. Empty when the cloud publishes no limits for the instance type.",
+          "items" : {
+            "$ref" : "#/definitions/BaselineDiskLimit"
+          },
+          "type" : "array"
+        },
         "tenancy" : {
           "description" : "Tenancy for the instance.",
           "enum" : [
@@ -14980,6 +15025,17 @@
     },
     "OCICloudInfo" : {
       "properties" : {
+        "crossCloudFederationTargets" : {
+          "description" : "WARNING: This is a preview API that could change. Storage clouds this provider's DB nodes can reach with federated IAM, at most one entry per cloud. Only gcp is supported for nodes running on OCI.",
+          "items" : {
+            "$ref" : "#/definitions/CrossCloudFederationTarget"
+          },
+          "type" : "array"
+        },
+        "enableFederatedIam" : {
+          "description" : "WARNING: This is a preview API that could change. Enable cross-cloud federated IAM on this provider's DB nodes. Each node is given access to the storage clouds in crossCloudFederationTargets, using its own OCI identity instead of stored keys. Limit the GCP workload identity provider to these DB nodes with an attribute condition. YBA cannot use the nodes' identity, so it reaches the bucket with GCP credentials of its own, for example to delete backups.",
+          "type" : "boolean"
+        },
         "ociAuthType" : {
           "description" : "OCI authentication type (API_KEY or INSTANCE_PRINCIPAL)",
           "type" : "string"
@@ -14994,6 +15050,10 @@
         },
         "ociHostedZoneId" : {
           "description" : "OCI DNS Zone OCID for hosted zone",
+          "type" : "string"
+        },
+        "ociIdentityDomainUrl" : {
+          "description" : "WARNING: This is a preview API that could change. Base URL of the OCI identity domain the DB nodes exchange their instance principal at, for example https://idcs-<id>.identity.oraclecloud.com. Required when federated IAM is enabled.",
           "type" : "string"
         },
         "ociPrivateKeyContent" : {
@@ -28840,7 +28900,6 @@
       "required" : [
         "clusters",
         "creatingUser",
-        "newUI",
         "platformUrl"
       ],
       "type" : "object"
@@ -33682,7 +33741,7 @@
           "type" : "string"
         },
         "logRetentionDays" : {
-          "description" : "Number of days to keep gzipped YCQL audit log archives on the node. 0 or unset disables the dedicated audit-log retention pipeline and keeps the default size-based tserver log purge behavior.",
+          "description" : "Number of days to keep gzipped YCQL audit log archives on the node. 0 or unset disables the dedicated audit-log retention pipeline and keeps the default size-based tserver log purge behavior. VM universes only: a new or changed value above 0 is rejected on a Kubernetes universe.",
           "format" : "int32",
           "type" : "integer"
         }
@@ -33783,7 +33842,7 @@
           "type" : "boolean"
         },
         "logRetentionDays" : {
-          "description" : "Number of days to keep extracted YSQL audit log archives on the node. 0 or unset disables the dedicated audit-log retention pipeline and keeps the default size-based postgres log purge behavior.",
+          "description" : "Number of days to keep extracted YSQL audit log archives on the node. 0 or unset disables the dedicated audit-log retention pipeline and keeps the default size-based postgres log purge behavior. VM universes only: a new or changed value above 0 is rejected on a Kubernetes universe.",
           "format" : "int32",
           "type" : "integer"
         },

@@ -50,6 +50,17 @@
  * so beware of division-by-zero.)	The LIMIT is applied as a top-level
  * plan node.
  *
+ * Each path stores the total number of disabled nodes that exist at or
+ * below that point in the plan tree. This is regarded as a component of
+ * the cost, and paths with fewer disabled nodes should be regarded as
+ * cheaper than those with more. Disabled nodes occur when the user sets
+ * a GUC like enable_seqscan=false. We can't necessarily respect such a
+ * setting in every part of the plan tree, but we want to respect in as many
+ * parts of the plan tree as possible. Simpler schemes like storing a Boolean
+ * here rather than a count fail to do that. We used to disable nodes by
+ * adding a large constant to the startup cost, but that distorted planning
+ * in other ways.
+ *
  * For largely historical reasons, most of the routines in this module use
  * the passed result Path only to store their results (rows, startup_cost and
  * total_cost) into.  All the input data they need is passed as separate
@@ -60,7 +71,7 @@
  * values.
  *
  *
- * Portions Copyright (c) 1996-2022, PostgreSQL Global Development Group
+ * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
  *
  * IDENTIFICATION
@@ -84,6 +95,7 @@
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "nodes/tidbitmap.h"
 #include "optimizer/clauses.h"
 #include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
@@ -91,7 +103,6 @@
 #include "optimizer/paths.h"
 #include "optimizer/placeholder.h"
 #include "optimizer/plancat.h"
-#include "optimizer/planmain.h"
 #include "optimizer/restrictinfo.h"
 #include "parser/parsetree.h"
 #include "utils/lsyscache.h"
@@ -108,9 +119,11 @@
 #include "catalog/pg_type_d.h"
 #include "commands/defrem.h"
 #include "executor/ybExpr.h"
+#include "optimizer/planmain.h"
 #include "optimizer/planner.h"
 #include "optimizer/yb_merge_scan.h"
 #include "optimizer/ybplan.h"
+#include "partitioning/partprune.h"
 #include "pg_yb_utils.h"
 #include "utils/syscache.h"
 
@@ -153,8 +166,8 @@ double		random_page_cost = DEFAULT_RANDOM_PAGE_COST;
 double		cpu_tuple_cost = DEFAULT_CPU_TUPLE_COST;
 double		cpu_index_tuple_cost = DEFAULT_CPU_INDEX_TUPLE_COST;
 double		cpu_operator_cost = DEFAULT_CPU_OPERATOR_COST;
-double		parallel_tuple_cost = DEFAULT_PARALLEL_TUPLE_COST;
-double		parallel_setup_cost = DEFAULT_PARALLEL_SETUP_COST;
+double		parallel_tuple_cost = YB_DEFAULT_PARALLEL_TUPLE_COST; /* YB: changed PG default */
+double		parallel_setup_cost = YB_DEFAULT_PARALLEL_SETUP_COST; /* YB: changed PG default */
 
 /* Following parameters are used by the older heuristics-based cost model */
 double		yb_network_fetch_cost = YB_DEFAULT_FETCH_COST;
@@ -183,6 +196,7 @@ double		yb_local_roundtrip_cost = YB_DEFAULT_LOCAL_ROUNDTRIP_COST;
 double		yb_local_transfer_cost = YB_DEFAULT_LOCAL_TRANSFER_COST;
 double		yb_merge_scan_row_cost_factor = YB_DEFAULT_MERGE_SCAN_ROW_COST_FACTOR;
 double		yb_merge_scan_stream_cost_factor = YB_DEFAULT_MERGE_SCAN_STREAM_COST_FACTOR;
+double		yb_parallel_setup_cost_per_relation = YB_DEFAULT_PARALLEL_SETUP_COST_PER_RELATION;
 
 
 double		recursive_worktable_factor = DEFAULT_RECURSIVE_WORKTABLE_FACTOR;
@@ -210,10 +224,11 @@ bool		enable_mergejoin = true;
 bool		enable_hashjoin = true;
 bool		enable_gathermerge = true;
 bool		enable_partitionwise_join = false;
-bool		enable_partitionwise_aggregate = false;
+bool		enable_partitionwise_aggregate = true; /* YB: changed to true */
 bool		enable_parallel_append = true;
 bool		enable_parallel_hash = true;
 bool		enable_partition_pruning = true;
+bool		enable_presorted_aggregate = true;
 bool		enable_async_append = true;
 bool		yb_enable_geolocation_costing = true;
 bool		yb_enable_batchednl = false;
@@ -268,6 +283,7 @@ static Selectivity get_foreign_key_join_selectivity(PlannerInfo *root,
 static Cost append_nonpartial_cost(List *subpaths, int numpaths,
 								   int parallel_workers);
 static void set_rel_width(PlannerInfo *root, RelOptInfo *rel);
+static int32 get_expr_width(PlannerInfo *root, const Node *expr);
 static double relation_byte_size(double tuples, int width);
 static double page_size(double tuples, int width);
 static double get_parallel_divisor(Path *path);
@@ -282,6 +298,13 @@ static void yb_get_roundtrip_transfer_costs(Oid tablespace_id,
 											Cost *transfer_cost);
 static Cardinality yb_first_fetch_limit(PlannerInfo *root, Path *path,
 										bool has_local_quals);
+static int	yb_count_scan_relations(Path *path);
+static Cost yb_parallel_catalog_setup_cost(Path *subpath);
+static int	yb_count_bitmap_indexes(Path *bitmapqual);
+static Cardinality yb_plan_limit_bound(PlannerInfo *root, Path *path);
+static double yb_worker_rows_before_leader_reads(PlannerInfo *root,
+												 Path *gather_path,
+												 Path *subpath);
 
 
 /*
@@ -308,29 +331,32 @@ clamp_row_est(double nrows)
 }
 
 /*
- * clamp_cardinality_to_long
- *		Cast a Cardinality value to a sane long value.
+ * clamp_width_est
+ *		Force a tuple-width estimate to a sane value.
+ *
+ * The planner represents datatype width and tuple width estimates as int32.
+ * When summing column width estimates to create a tuple width estimate,
+ * it's possible to reach integer overflow in edge cases.  To ensure sane
+ * behavior, we form such sums in int64 arithmetic and then apply this routine
+ * to clamp to int32 range.
  */
-long
-clamp_cardinality_to_long(Cardinality x)
+int32
+clamp_width_est(int64 tuple_width)
 {
 	/*
-	 * Just for paranoia's sake, ensure we do something sane with negative or
-	 * NaN values.
+	 * Anything more than MaxAllocSize is clearly bogus, since we could not
+	 * create a tuple that large.
 	 */
-	if (isnan(x))
-		return LONG_MAX;
-	if (x <= 0)
-		return 0;
+	if (tuple_width > MaxAllocSize)
+		return (int32) MaxAllocSize;
 
 	/*
-	 * If "long" is 64 bits, then LONG_MAX cannot be represented exactly as a
-	 * double.  Casting it to double and back may well result in overflow due
-	 * to rounding, so avoid doing that.  We trust that any double value that
-	 * compares strictly less than "(double) LONG_MAX" will cast to a
-	 * representable "long" value.
+	 * Unlike clamp_row_est, we just Assert that the value isn't negative,
+	 * rather than masking such errors.
 	 */
-	return (x < (double) LONG_MAX) ? (long) x : LONG_MAX;
+	Assert(tuple_width >= 0);
+
+	return (int32) tuple_width;
 }
 
 
@@ -351,6 +377,7 @@ cost_seqscan(Path *path, PlannerInfo *root,
 	double		spc_seq_page_cost;
 	QualCost	qpqual_cost;
 	Cost		cpu_per_tuple;
+	uint64		enable_mask = PGS_SEQSCAN;
 
 	/* Should only be applied to base relations */
 	Assert(baserel->relid > 0);
@@ -361,9 +388,6 @@ cost_seqscan(Path *path, PlannerInfo *root,
 		path->rows = param_info->ppi_rows;
 	else
 		path->rows = baserel->rows;
-
-	if (!enable_seqscan)
-		startup_cost += disable_cost;
 
 	/* fetch estimated page cost for tablespace containing table */
 	get_tablespace_page_costs(baserel->reltablespace,
@@ -406,7 +430,11 @@ cost_seqscan(Path *path, PlannerInfo *root,
 		 */
 		path->rows = clamp_row_est(path->rows / parallel_divisor);
 	}
+	else
+		enable_mask |= PGS_CONSIDER_NONPARTIAL;
 
+	path->disabled_nodes =
+		(baserel->pgs_mask & enable_mask) == enable_mask ? 0 : 1;
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + cpu_run_cost + disk_run_cost;
 }
@@ -432,6 +460,7 @@ cost_samplescan(Path *path, PlannerInfo *root,
 				spc_page_cost;
 	QualCost	qpqual_cost;
 	Cost		cpu_per_tuple;
+	uint64		enable_mask = 0;
 
 	/* Should only be applied to base relations with tablesample clauses */
 	Assert(baserel->relid > 0);
@@ -479,6 +508,11 @@ cost_samplescan(Path *path, PlannerInfo *root,
 	startup_cost += path->pathtarget->cost.startup;
 	run_cost += path->pathtarget->cost.per_tuple * path->rows;
 
+	if (path->parallel_workers == 0)
+		enable_mask |= PGS_CONSIDER_NONPARTIAL;
+
+	path->disabled_nodes =
+		(baserel->pgs_mask & enable_mask) == enable_mask ? 0 : 1;
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + run_cost;
 }
@@ -515,8 +549,60 @@ cost_gather(GatherPath *path, PlannerInfo *root,
 
 	/* Parallel setup and communication cost. */
 	startup_cost += parallel_setup_cost;
+
+	/* YB: the workers load catalog data before their first fetch. */
+	startup_cost += yb_parallel_catalog_setup_cost(path->subpath);
+
 	run_cost += parallel_tuple_cost * path->path.rows;
 
+	/*
+	 * YB: as in cost_gather_merge, what a worker does before the leader can
+	 * read any of the worker's rows is charged as startup cost, but only with
+	 * parallel_leader_participation off.  A Gather returns the first row that
+	 * any process has, and a leader that scans has rows of its own after its
+	 * first response, so the Gather's first row then costs what upstream
+	 * charges for it.  Unlike in cost_gather_merge, the rows that the startup
+	 * cost pays for are those of one process, because the Gather does not
+	 * wait for the other processes.
+	 *
+	 * Passing a row to the leader costs the same for every row, so that cost
+	 * is spread over all rows.  What is left of the workers' cost after the
+	 * move is for their later rows.
+	 */
+	if (IsYugaByteEnabled() && yb_enable_base_scans_cost_model)
+	{
+		Path	   *subpath = path->subpath;
+		Cardinality startup_rows = yb_path_startup_rows(subpath);
+		Cost		subpath_even_run_cost = yb_path_even_run_cost(subpath);
+		Cost		tuple_queue_cost = parallel_tuple_cost * path->path.rows;
+
+		if (!parallel_leader_participation)
+		{
+			double		unread_rows;
+			Cost		unread_cost;
+
+			unread_rows = yb_worker_rows_before_leader_reads(root, &path->path,
+															 subpath);
+			unread_cost = yb_run_cost_for_rows(subpath->total_cost -
+											   subpath->startup_cost,
+											   subpath_even_run_cost,
+											   subpath->rows, startup_rows,
+											   unread_rows);
+			startup_cost += unread_cost;
+			run_cost -= unread_cost;
+			path->path.yb_startup_rows = fmax(startup_rows, unread_rows);
+			path->path.yb_even_run_cost = tuple_queue_cost;
+		}
+		else
+		{
+			path->path.yb_startup_rows = startup_rows;
+			path->path.yb_even_run_cost = subpath_even_run_cost +
+				tuple_queue_cost;
+		}
+	}
+
+	path->path.disabled_nodes = path->subpath->disabled_nodes
+		+ ((rel->pgs_mask & PGS_GATHER) != 0 ? 0 : 1);
 	path->path.startup_cost = startup_cost;
 	path->path.total_cost = (startup_cost + run_cost);
 }
@@ -534,6 +620,7 @@ cost_gather(GatherPath *path, PlannerInfo *root,
 void
 cost_gather_merge(GatherMergePath *path, PlannerInfo *root,
 				  RelOptInfo *rel, ParamPathInfo *param_info,
+				  int input_disabled_nodes,
 				  Cost input_startup_cost, Cost input_total_cost,
 				  double *rows)
 {
@@ -550,9 +637,6 @@ cost_gather_merge(GatherMergePath *path, PlannerInfo *root,
 		path->path.rows = param_info->ppi_rows;
 	else
 		path->path.rows = rel->rows;
-
-	if (!enable_gathermerge)
-		startup_cost += disable_cost;
 
 	/*
 	 * Add one to the number of workers to account for the leader.  This might
@@ -582,8 +666,55 @@ cost_gather_merge(GatherMergePath *path, PlannerInfo *root,
 	 * For lack of a better idea, charge an extra 5%.
 	 */
 	startup_cost += parallel_setup_cost;
+
+	/* YB: the workers load catalog data before their first fetch. */
+	startup_cost += yb_parallel_catalog_setup_cost(path->subpath);
+
 	run_cost += parallel_tuple_cost * path->path.rows * 1.05;
 
+	/*
+	 * YB: upstream leaves in run cost everything a worker does after its
+	 * first row, and a Limit above pays a share of the run cost.  But a
+	 * Gather Merge returns its first row only once it has a row from every
+	 * worker, and the leader can read none of a worker's rows until the
+	 * worker has produced yb_worker_rows_before_leader_reads() of them.  A
+	 * worker scanning a YB relation gets its rows one storage request at a
+	 * time, each for a whole parallel range whatever the LIMIT
+	 * (yb_scan_apply_next_parallel_range), so with a selective filter the
+	 * worker makes several requests to produce that many rows.  The Gather
+	 * Merge has no row to return until that work is done, so that work is
+	 * startup cost, which a Limit pays in full.
+	 *
+	 * What upstream has put in run_cost up to here is the leader's work for
+	 * each row, which is spread over all rows.  What is left of the workers'
+	 * cost after the move is for their later rows.
+	 */
+	if (IsYugaByteEnabled() && yb_enable_base_scans_cost_model)
+	{
+		Path	   *subpath = path->subpath;
+		double		unread_rows;
+		Cardinality startup_rows = yb_path_startup_rows(subpath);
+		Cost		subpath_even_run_cost = yb_path_even_run_cost(subpath);
+		Cost		unread_cost;
+
+		unread_rows = yb_worker_rows_before_leader_reads(root, &path->path,
+														 subpath);
+		unread_cost = yb_run_cost_for_rows(input_total_cost -
+										   input_startup_cost,
+										   subpath_even_run_cost,
+										   subpath->rows, startup_rows,
+										   unread_rows);
+		path->path.yb_even_run_cost = run_cost;
+		startup_cost += unread_cost;
+		run_cost -= unread_cost;
+		if (subpath->rows > 0)
+			path->path.yb_startup_rows =
+				fmax(startup_rows, unread_rows) * path->path.rows /
+				subpath->rows;
+	}
+
+	path->path.disabled_nodes = path->subpath->disabled_nodes
+		+ ((rel->pgs_mask & PGS_GATHER_MERGE) != 0 ? 0 : 1);
 	path->path.startup_cost = startup_cost + input_startup_cost;
 	path->path.total_cost = (startup_cost + run_cost + input_total_cost);
 }
@@ -655,6 +786,7 @@ cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	double		pages_fetched;
 	double		rand_heap_pages;
 	double		index_pages;
+	uint64		enable_mask;
 
 	/* Should only be applied to base relations */
 	Assert(IsA(baserel, RelOptInfo) &&
@@ -686,10 +818,15 @@ cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 											  path->indexclauses);
 	}
 
-	if (!enable_indexscan ||
-		ybShouldPenalizeMergeOption(path) /* YB */ )
-		startup_cost += disable_cost;
-	/* we don't need to check enable_indexonlyscan; indxpath.c does that */
+	/*
+	 * is this scan type disabled?  YB: so is a path that does not follow
+	 * a hint's merge= option.
+	 */
+	enable_mask = (indexonly ? PGS_INDEXONLYSCAN : PGS_INDEXSCAN)
+		| (partial_path ? 0 : PGS_CONSIDER_NONPARTIAL);
+	path->path.disabled_nodes =
+		((baserel->pgs_mask & enable_mask) == enable_mask &&
+		 !ybShouldPenalizeMergeOption(path)) ? 0 : 1;
 
 	/*
 	 * Call index-access-method-specific code to estimate the processing cost
@@ -1117,6 +1254,7 @@ cost_bitmap_heap_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	double		spc_seq_page_cost,
 				spc_random_page_cost;
 	double		T;
+	uint64		enable_mask = PGS_BITMAPSCAN;
 
 	/* Should only be applied to base relations */
 	Assert(IsA(baserel, RelOptInfo));
@@ -1128,9 +1266,6 @@ cost_bitmap_heap_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 		path->rows = param_info->ppi_rows;
 	else
 		path->rows = baserel->rows;
-
-	if (!enable_bitmapscan)
-		startup_cost += disable_cost;
 
 	pages_fetched = compute_bitmap_pages(root, baserel, bitmapqual,
 										 loop_count, &indexTotalCost,
@@ -1185,6 +1320,8 @@ cost_bitmap_heap_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 
 		path->rows = clamp_row_est(path->rows / parallel_divisor);
 	}
+	else
+		enable_mask |= PGS_CONSIDER_NONPARTIAL;
 
 
 	run_cost += cpu_run_cost;
@@ -1193,6 +1330,8 @@ cost_bitmap_heap_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	startup_cost += path->pathtarget->cost.startup;
 	run_cost += path->pathtarget->cost.per_tuple * path->rows;
 
+	path->disabled_nodes =
+		(baserel->pgs_mask & enable_mask) == enable_mask ? 0 : 1;
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + run_cost;
 }
@@ -1278,6 +1417,7 @@ cost_bitmap_and_node(BitmapAndPath *path, PlannerInfo *root)
 	}
 	path->bitmapselectivity = selec;
 	path->path.rows = 0;		/* per above, not used */
+	path->path.disabled_nodes = 0;
 	path->path.startup_cost = totalCost;
 	path->path.total_cost = totalCost;
 }
@@ -1578,17 +1718,18 @@ cost_tidscan(Path *path, PlannerInfo *root,
 {
 	Cost		startup_cost = 0;
 	Cost		run_cost = 0;
-	bool		isCurrentOf = false;
 	QualCost	qpqual_cost;
 	Cost		cpu_per_tuple;
 	QualCost	tid_qual_cost;
-	int			ntuples;
+	double		ntuples;
 	ListCell   *l;
 	double		spc_random_page_cost;
+	uint64		enable_mask = 0;
 
 	/* Should only be applied to base relations */
 	Assert(baserel->relid > 0);
 	Assert(baserel->rtekind == RTE_RELATION);
+	Assert(tidquals != NIL);
 
 	/* Mark the path with the correct row estimate */
 	if (param_info)
@@ -1603,18 +1744,25 @@ cost_tidscan(Path *path, PlannerInfo *root,
 		RestrictInfo *rinfo = lfirst_node(RestrictInfo, l);
 		Expr	   *qual = rinfo->clause;
 
+		/*
+		 * We must use a TID scan for CurrentOfExpr; in any other case, we
+		 * should be generating a TID scan only if TID scans are allowed.
+		 * Also, if CurrentOfExpr is the qual, there should be only one.
+		 */
+		Assert((baserel->pgs_mask & PGS_TIDSCAN) != 0 || IsA(qual, CurrentOfExpr));
+		Assert(list_length(tidquals) == 1 || !IsA(qual, CurrentOfExpr));
+
 		if (IsA(qual, ScalarArrayOpExpr))
 		{
 			/* Each element of the array yields 1 tuple */
 			ScalarArrayOpExpr *saop = (ScalarArrayOpExpr *) qual;
 			Node	   *arraynode = (Node *) lsecond(saop->args);
 
-			ntuples += estimate_array_length(arraynode);
+			ntuples += estimate_array_length(root, arraynode);
 		}
 		else if (IsA(qual, CurrentOfExpr))
 		{
 			/* CURRENT OF yields 1 tuple */
-			isCurrentOf = true;
 			ntuples++;
 		}
 		else
@@ -1623,22 +1771,6 @@ cost_tidscan(Path *path, PlannerInfo *root,
 			ntuples++;
 		}
 	}
-
-	/*
-	 * We must force TID scan for WHERE CURRENT OF, because only nodeTidscan.c
-	 * understands how to do it correctly.  Therefore, honor enable_tidscan
-	 * only when CURRENT OF isn't present.  Also note that cost_qual_eval
-	 * counts a CurrentOfExpr as having startup cost disable_cost, which we
-	 * subtract off here; that's to prevent other plan types such as seqscan
-	 * from winning.
-	 */
-	if (isCurrentOf)
-	{
-		Assert(baserel->baserestrictcost.startup >= disable_cost);
-		startup_cost -= disable_cost;
-	}
-	else if (!enable_tidscan)
-		startup_cost += disable_cost;
 
 	/*
 	 * The TID qual expressions will be computed once, any other baserestrict
@@ -1667,6 +1799,16 @@ cost_tidscan(Path *path, PlannerInfo *root,
 	startup_cost += path->pathtarget->cost.startup;
 	run_cost += path->pathtarget->cost.per_tuple * path->rows;
 
+	/*
+	 * There are assertions above verifying that we only reach this function
+	 * either when baserel->pgs_mask includes PGS_TIDSCAN or when the TID scan
+	 * is the only legal path, so we only need to consider the effects of
+	 * PGS_CONSIDER_NONPARTIAL here.
+	 */
+	if (path->parallel_workers == 0)
+		enable_mask |= PGS_CONSIDER_NONPARTIAL;
+	path->disabled_nodes =
+		(baserel->pgs_mask & enable_mask) != enable_mask ? 1 : 0;
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + run_cost;
 }
@@ -1687,8 +1829,9 @@ cost_tidrangescan(Path *path, PlannerInfo *root,
 {
 	Selectivity selectivity;
 	double		pages;
-	Cost		startup_cost = 0;
-	Cost		run_cost = 0;
+	Cost		startup_cost;
+	Cost		cpu_run_cost;
+	Cost		disk_run_cost;
 	QualCost	qpqual_cost;
 	Cost		cpu_per_tuple;
 	QualCost	tid_qual_cost;
@@ -1696,6 +1839,7 @@ cost_tidrangescan(Path *path, PlannerInfo *root,
 	double		nseqpages;
 	double		spc_random_page_cost;
 	double		spc_seq_page_cost;
+	uint64		enable_mask = PGS_TIDSCAN;
 
 	/* Should only be applied to base relations */
 	Assert(baserel->relid > 0);
@@ -1720,14 +1864,11 @@ cost_tidrangescan(Path *path, PlannerInfo *root,
 	 * page is just a normal sequential page read. NOTE: it's desirable for
 	 * TID Range Scans to cost more than the equivalent Sequential Scans,
 	 * because Seq Scans have some performance advantages such as scan
-	 * synchronization and parallelizability, and we'd prefer one of them to
-	 * be picked unless a TID Range Scan really is better.
+	 * synchronization, and we'd prefer one of them to be picked unless a TID
+	 * Range Scan really is better.
 	 */
 	ntuples = selectivity * baserel->tuples;
 	nseqpages = pages - 1.0;
-
-	if (!enable_tidscan)
-		startup_cost += disable_cost;
 
 	/*
 	 * The TID qual expressions will be computed once, any other baserestrict
@@ -1741,7 +1882,7 @@ cost_tidrangescan(Path *path, PlannerInfo *root,
 							  &spc_seq_page_cost);
 
 	/* disk costs; 1 random page and the remainder as seq pages */
-	run_cost += spc_random_page_cost + spc_seq_page_cost * nseqpages;
+	disk_run_cost = spc_random_page_cost + spc_seq_page_cost * nseqpages;
 
 	/* Add scanning CPU costs */
 	get_restriction_qual_cost(root, baserel, param_info, &qpqual_cost);
@@ -1753,17 +1894,41 @@ cost_tidrangescan(Path *path, PlannerInfo *root,
 	 * can't be removed, this is a mistake and we're going to underestimate
 	 * the CPU cost a bit.)
 	 */
-	startup_cost += qpqual_cost.startup + tid_qual_cost.per_tuple;
+	startup_cost = qpqual_cost.startup + tid_qual_cost.per_tuple;
 	cpu_per_tuple = cpu_tuple_cost + qpqual_cost.per_tuple -
 		tid_qual_cost.per_tuple;
-	run_cost += cpu_per_tuple * ntuples;
+	cpu_run_cost = cpu_per_tuple * ntuples;
 
 	/* tlist eval costs are paid per output row, not per tuple scanned */
 	startup_cost += path->pathtarget->cost.startup;
-	run_cost += path->pathtarget->cost.per_tuple * path->rows;
+	cpu_run_cost += path->pathtarget->cost.per_tuple * path->rows;
 
+	/* Adjust costing for parallelism, if used. */
+	if (path->parallel_workers > 0)
+	{
+		double		parallel_divisor = get_parallel_divisor(path);
+
+		/* The CPU cost is divided among all the workers. */
+		cpu_run_cost /= parallel_divisor;
+
+		/*
+		 * In the case of a parallel plan, the row count needs to represent
+		 * the number of tuples processed per worker.
+		 */
+		path->rows = clamp_row_est(path->rows / parallel_divisor);
+	}
+
+	/*
+	 * We should not generate this path type when PGS_TIDSCAN is unset, but we
+	 * might need to disable this path due to PGS_CONSIDER_NONPARTIAL.
+	 */
+	Assert((baserel->pgs_mask & PGS_TIDSCAN) != 0);
+	if (path->parallel_workers == 0)
+		enable_mask |= PGS_CONSIDER_NONPARTIAL;
+	path->disabled_nodes =
+		(baserel->pgs_mask & enable_mask) != enable_mask ? 1 : 0;
 	path->startup_cost = startup_cost;
-	path->total_cost = startup_cost + run_cost;
+	path->total_cost = startup_cost + cpu_run_cost + disk_run_cost;
 }
 
 /*
@@ -1772,16 +1937,19 @@ cost_tidrangescan(Path *path, PlannerInfo *root,
  *
  * 'baserel' is the relation to be scanned
  * 'param_info' is the ParamPathInfo if this is a parameterized path, else NULL
+ * 'trivial_pathtarget' is true if the pathtarget is believed to be trivial.
  */
 void
 cost_subqueryscan(SubqueryScanPath *path, PlannerInfo *root,
-				  RelOptInfo *baserel, ParamPathInfo *param_info)
+				  RelOptInfo *baserel, ParamPathInfo *param_info,
+				  bool trivial_pathtarget)
 {
 	Cost		startup_cost;
 	Cost		run_cost;
 	List	   *qpquals;
 	QualCost	qpqual_cost;
 	Cost		cpu_per_tuple;
+	uint64		enable_mask = 0;
 
 	/* Should only be applied to base relations that are subqueries */
 	Assert(baserel->relid > 0);
@@ -1812,8 +1980,28 @@ cost_subqueryscan(SubqueryScanPath *path, PlannerInfo *root,
 	 * SubqueryScan node, plus cpu_tuple_cost to account for selection and
 	 * projection overhead.
 	 */
+	if (path->path.parallel_workers == 0)
+		enable_mask |= PGS_CONSIDER_NONPARTIAL;
+	path->path.disabled_nodes = path->subpath->disabled_nodes
+		+ (((baserel->pgs_mask & enable_mask) != enable_mask) ? 1 : 0);
 	path->path.startup_cost = path->subpath->startup_cost;
 	path->path.total_cost = path->subpath->total_cost;
+
+	/*
+	 * However, if there are no relevant restriction clauses and the
+	 * pathtarget is trivial, then we expect that setrefs.c will optimize away
+	 * the SubqueryScan plan node altogether, so we should just make its cost
+	 * and rowcount equal to the input path's.
+	 *
+	 * Note: there are some edge cases where createplan.c will apply a
+	 * different targetlist to the SubqueryScan node, thus falsifying our
+	 * current estimate of whether the target is trivial, and making the cost
+	 * estimate (though not the rowcount) wrong.  It does not seem worth the
+	 * extra complication to try to account for that exactly, especially since
+	 * that behavior falsifies other cost estimates as well.
+	 */
+	if (qpquals == NIL && trivial_pathtarget)
+		return;
 
 	get_restriction_qual_cost(root, baserel, param_info, &qpqual_cost);
 
@@ -1846,6 +2034,7 @@ cost_functionscan(Path *path, PlannerInfo *root,
 	Cost		cpu_per_tuple;
 	RangeTblEntry *rte;
 	QualCost	exprcost;
+	uint64		enable_mask = 0;
 
 	/* Should only be applied to base relations that are functions */
 	Assert(baserel->relid > 0);
@@ -1886,6 +2075,10 @@ cost_functionscan(Path *path, PlannerInfo *root,
 	startup_cost += path->pathtarget->cost.startup;
 	run_cost += path->pathtarget->cost.per_tuple * path->rows;
 
+	if (path->parallel_workers == 0)
+		enable_mask |= PGS_CONSIDER_NONPARTIAL;
+	path->disabled_nodes =
+		(baserel->pgs_mask & enable_mask) != enable_mask ? 1 : 0;
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + run_cost;
 }
@@ -1907,6 +2100,7 @@ cost_tablefuncscan(Path *path, PlannerInfo *root,
 	Cost		cpu_per_tuple;
 	RangeTblEntry *rte;
 	QualCost	exprcost;
+	uint64		enable_mask = 0;
 
 	/* Should only be applied to base relations that are functions */
 	Assert(baserel->relid > 0);
@@ -1942,6 +2136,10 @@ cost_tablefuncscan(Path *path, PlannerInfo *root,
 	startup_cost += path->pathtarget->cost.startup;
 	run_cost += path->pathtarget->cost.per_tuple * path->rows;
 
+	if (path->parallel_workers == 0)
+		enable_mask |= PGS_CONSIDER_NONPARTIAL;
+	path->disabled_nodes =
+		(baserel->pgs_mask & enable_mask) != enable_mask ? 1 : 0;
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + run_cost;
 }
@@ -1961,6 +2159,7 @@ cost_valuesscan(Path *path, PlannerInfo *root,
 	Cost		run_cost = 0;
 	QualCost	qpqual_cost;
 	Cost		cpu_per_tuple;
+	uint64		enable_mask = 0;
 
 	/* Should only be applied to base relations that are values lists */
 	Assert(baserel->relid > 0);
@@ -1989,6 +2188,10 @@ cost_valuesscan(Path *path, PlannerInfo *root,
 	startup_cost += path->pathtarget->cost.startup;
 	run_cost += path->pathtarget->cost.per_tuple * path->rows;
 
+	if (path->parallel_workers == 0)
+		enable_mask |= PGS_CONSIDER_NONPARTIAL;
+	path->disabled_nodes =
+		(baserel->pgs_mask & enable_mask) != enable_mask ? 1 : 0;
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + run_cost;
 }
@@ -2011,6 +2214,7 @@ cost_ctescan(Path *path, PlannerInfo *root,
 	Cost		run_cost = 0;
 	QualCost	qpqual_cost;
 	Cost		cpu_per_tuple;
+	uint64		enable_mask = 0;
 
 	/* Should only be applied to base relations that are CTEs */
 	Assert(baserel->relid > 0);
@@ -2036,6 +2240,10 @@ cost_ctescan(Path *path, PlannerInfo *root,
 	startup_cost += path->pathtarget->cost.startup;
 	run_cost += path->pathtarget->cost.per_tuple * path->rows;
 
+	if (path->parallel_workers == 0)
+		enable_mask |= PGS_CONSIDER_NONPARTIAL;
+	path->disabled_nodes =
+		(baserel->pgs_mask & enable_mask) != enable_mask ? 1 : 0;
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + run_cost;
 }
@@ -2052,6 +2260,7 @@ cost_namedtuplestorescan(Path *path, PlannerInfo *root,
 	Cost		run_cost = 0;
 	QualCost	qpqual_cost;
 	Cost		cpu_per_tuple;
+	uint64		enable_mask = 0;
 
 	/* Should only be applied to base relations that are Tuplestores */
 	Assert(baserel->relid > 0);
@@ -2073,6 +2282,10 @@ cost_namedtuplestorescan(Path *path, PlannerInfo *root,
 	cpu_per_tuple += cpu_tuple_cost + qpqual_cost.per_tuple;
 	run_cost += cpu_per_tuple * baserel->tuples;
 
+	if (path->parallel_workers == 0)
+		enable_mask |= PGS_CONSIDER_NONPARTIAL;
+	path->disabled_nodes =
+		(baserel->pgs_mask & enable_mask) != enable_mask ? 1 : 0;
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + run_cost;
 }
@@ -2089,6 +2302,7 @@ cost_resultscan(Path *path, PlannerInfo *root,
 	Cost		run_cost = 0;
 	QualCost	qpqual_cost;
 	Cost		cpu_per_tuple;
+	uint64		enable_mask = 0;
 
 	/* Should only be applied to RTE_RESULT base relations */
 	Assert(baserel->relid > 0);
@@ -2107,6 +2321,10 @@ cost_resultscan(Path *path, PlannerInfo *root,
 	cpu_per_tuple = cpu_tuple_cost + qpqual_cost.per_tuple;
 	run_cost += cpu_per_tuple * baserel->tuples;
 
+	if (path->parallel_workers == 0)
+		enable_mask |= PGS_CONSIDER_NONPARTIAL;
+	path->disabled_nodes =
+		(baserel->pgs_mask & enable_mask) != enable_mask ? 1 : 0;
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + run_cost;
 }
@@ -2124,6 +2342,7 @@ cost_recursive_union(Path *runion, Path *nrterm, Path *rterm)
 	Cost		startup_cost;
 	Cost		total_cost;
 	double		total_rows;
+	uint64		enable_mask = 0;
 
 	/* We probably have decent estimates for the non-recursive term */
 	startup_cost = nrterm->startup_cost;
@@ -2146,6 +2365,10 @@ cost_recursive_union(Path *runion, Path *nrterm, Path *rterm)
 	 */
 	total_cost += cpu_tuple_cost * total_rows;
 
+	if (runion->parallel_workers == 0)
+		enable_mask |= PGS_CONSIDER_NONPARTIAL;
+	runion->disabled_nodes =
+		(runion->parent->pgs_mask & enable_mask) != enable_mask ? 1 : 0;
 	runion->startup_cost = startup_cost;
 	runion->total_cost = total_cost;
 	runion->rows = total_rows;
@@ -2198,7 +2421,7 @@ cost_tuplesort(Cost *startup_cost, Cost *run_cost,
 	double		input_bytes = relation_byte_size(tuples, width);
 	double		output_bytes;
 	double		output_tuples;
-	long		sort_mem_bytes = sort_mem * 1024L;
+	int64		sort_mem_bytes = sort_mem * (int64) 1024;
 
 	/*
 	 * We want to be sure the cost of a sort is never estimated as zero, even
@@ -2294,12 +2517,13 @@ cost_tuplesort(Cost *startup_cost, Cost *run_cost,
 void
 cost_incremental_sort(Path *path,
 					  PlannerInfo *root, List *pathkeys, int presorted_keys,
+					  int input_disabled_nodes,
 					  Cost input_startup_cost, Cost input_total_cost,
 					  double input_tuples, int width, Cost comparison_cost, int sort_mem,
 					  double limit_tuples)
 {
-	Cost		startup_cost = 0,
-				run_cost = 0,
+	Cost		startup_cost,
+				run_cost,
 				input_run_cost = input_total_cost - input_startup_cost;
 	double		group_tuples,
 				input_groups;
@@ -2308,10 +2532,9 @@ cost_incremental_sort(Path *path,
 				group_input_run_cost;
 	List	   *presortedExprs = NIL;
 	ListCell   *l;
-	int			i = 0;
 	bool		unknown_varno = false;
 
-	Assert(presorted_keys != 0);
+	Assert(presorted_keys > 0 && presorted_keys < list_length(pathkeys));
 
 	/*
 	 * We want to be sure the cost of a sort is never estimated as zero, even
@@ -2364,12 +2587,11 @@ cost_incremental_sort(Path *path,
 		/* expression not containing any Vars with "varno 0" */
 		presortedExprs = lappend(presortedExprs, member->em_expr);
 
-		i++;
-		if (i >= presorted_keys)
+		if (foreach_current_index(l) + 1 >= presorted_keys)
 			break;
 	}
 
-	/* Estimate number of groups with equal presorted keys. */
+	/* Estimate the number of groups with equal presorted keys. */
 	if (!unknown_varno)
 		input_groups = estimate_num_groups(root, presortedExprs, input_tuples,
 										   NULL, NULL);
@@ -2378,22 +2600,19 @@ cost_incremental_sort(Path *path,
 	group_input_run_cost = input_run_cost / input_groups;
 
 	/*
-	 * Estimate average cost of sorting of one group where presorted keys are
-	 * equal.  Incremental sort is sensitive to distribution of tuples to the
-	 * groups, where we're relying on quite rough assumptions.  Thus, we're
-	 * pessimistic about incremental sort performance and increase its average
-	 * group size by half.
+	 * Estimate the average cost of sorting of one group where presorted keys
+	 * are equal.
 	 */
 	cost_tuplesort(&group_startup_cost, &group_run_cost,
-				   1.5 * group_tuples, width, comparison_cost, sort_mem,
+				   group_tuples, width, comparison_cost, sort_mem,
 				   limit_tuples);
 
 	/*
 	 * Startup cost of incremental sort is the startup cost of its first group
 	 * plus the cost of its input.
 	 */
-	startup_cost += group_startup_cost
-		+ input_startup_cost + group_input_run_cost;
+	startup_cost = group_startup_cost + input_startup_cost +
+		group_input_run_cost;
 
 	/*
 	 * After we started producing tuples from the first group, the cost of
@@ -2401,20 +2620,32 @@ cost_incremental_sort(Path *path,
 	 * group, plus the total cost to process the remaining groups, plus the
 	 * remaining cost of input.
 	 */
-	run_cost += group_run_cost
-		+ (group_run_cost + group_startup_cost) * (input_groups - 1)
-		+ group_input_run_cost * (input_groups - 1);
+	run_cost = group_run_cost + (group_run_cost + group_startup_cost) *
+		(input_groups - 1) + group_input_run_cost * (input_groups - 1);
 
 	/*
 	 * Incremental sort adds some overhead by itself. Firstly, it has to
 	 * detect the sort groups. This is roughly equal to one extra copy and
-	 * comparison per tuple. Secondly, it has to reset the tuplesort context
-	 * for every group.
+	 * comparison per tuple.
 	 */
 	run_cost += (cpu_tuple_cost + comparison_cost) * input_tuples;
+
+	/*
+	 * Additionally, we charge double cpu_tuple_cost for each input group to
+	 * account for the tuplesort_reset that's performed after each group.
+	 */
 	run_cost += 2.0 * cpu_tuple_cost * input_groups;
 
 	path->rows = input_tuples;
+
+	/*
+	 * We should not generate these paths when enable_incremental_sort=false.
+	 * We can ignore PGS_CONSIDER_NONPARTIAL here, because if it's relevant,
+	 * it will have already affected the input path.
+	 */
+	Assert(enable_incremental_sort);
+	path->disabled_nodes = input_disabled_nodes;
+
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + run_cost;
 }
@@ -2433,7 +2664,8 @@ cost_incremental_sort(Path *path,
  */
 void
 cost_sort(Path *path, PlannerInfo *root,
-		  List *pathkeys, Cost input_cost, double tuples, int width,
+		  List *pathkeys, int input_disabled_nodes,
+		  Cost input_cost, double tuples, int width,
 		  Cost comparison_cost, int sort_mem,
 		  double limit_tuples)
 
@@ -2446,12 +2678,14 @@ cost_sort(Path *path, PlannerInfo *root,
 				   comparison_cost, sort_mem,
 				   limit_tuples);
 
-	if (!enable_sort)
-		startup_cost += disable_cost;
-
 	startup_cost += input_cost;
 
+	/*
+	 * We can ignore PGS_CONSIDER_NONPARTIAL here, because if it's relevant,
+	 * it will have already affected the input path.
+	 */
 	path->rows = tuples;
+	path->disabled_nodes = input_disabled_nodes + (enable_sort ? 0 : 1);
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + run_cost;
 }
@@ -2469,7 +2703,6 @@ append_nonpartial_cost(List *subpaths, int numpaths, int parallel_workers)
 	int			arrlen;
 	ListCell   *l;
 	ListCell   *cell;
-	int			i;
 	int			path_index;
 	int			min_index;
 	int			max_index;
@@ -2482,7 +2715,7 @@ append_nonpartial_cost(List *subpaths, int numpaths, int parallel_workers)
 	 * whichever is less.
 	 */
 	arrlen = Min(parallel_workers, numpaths);
-	costarr = (Cost *) palloc(sizeof(Cost) * arrlen);
+	costarr = palloc_array(Cost, arrlen);
 
 	/* The first few paths will each be claimed by a different worker. */
 	path_index = 0;
@@ -2508,7 +2741,6 @@ append_nonpartial_cost(List *subpaths, int numpaths, int parallel_workers)
 	for_each_cell(l, subpaths, cell)
 	{
 		Path	   *subpath = (Path *) lfirst(l);
-		int			i;
 
 		/* Consider only the non-partial paths */
 		if (path_index++ == numpaths)
@@ -2517,7 +2749,8 @@ append_nonpartial_cost(List *subpaths, int numpaths, int parallel_workers)
 		costarr[min_index] += subpath->total_cost;
 
 		/* Update the new min cost array index */
-		for (min_index = i = 0; i < arrlen; i++)
+		min_index = 0;
+		for (int i = 0; i < arrlen; i++)
 		{
 			if (costarr[i] < costarr[min_index])
 				min_index = i;
@@ -2525,7 +2758,8 @@ append_nonpartial_cost(List *subpaths, int numpaths, int parallel_workers)
 	}
 
 	/* Return the highest cost from the array */
-	for (max_index = i = 0; i < arrlen; i++)
+	max_index = 0;
+	for (int i = 0; i < arrlen; i++)
 	{
 		if (costarr[i] > costarr[max_index])
 			max_index = i;
@@ -2539,10 +2773,17 @@ append_nonpartial_cost(List *subpaths, int numpaths, int parallel_workers)
  *	  Determines and returns the cost of an Append node.
  */
 void
-cost_append(AppendPath *apath)
+cost_append(AppendPath *apath, PlannerInfo *root)
 {
+	RelOptInfo *rel = apath->path.parent;
 	ListCell   *l;
+	uint64		enable_mask = PGS_APPEND;
 
+	if (apath->path.parallel_workers == 0)
+		enable_mask |= PGS_CONSIDER_NONPARTIAL;
+
+	apath->path.disabled_nodes =
+		(rel->pgs_mask & enable_mask) == enable_mask ? 0 : 1;
 	apath->path.startup_cost = 0;
 	apath->path.total_cost = 0;
 	apath->path.rows = 0;
@@ -2556,20 +2797,24 @@ cost_append(AppendPath *apath)
 
 		if (pathkeys == NIL)
 		{
-			Path	   *subpath = (Path *) linitial(apath->subpaths);
+			Path	   *firstsubpath = (Path *) linitial(apath->subpaths);
 
 			/*
 			 * For an unordered, non-parallel-aware Append we take the startup
 			 * cost as the startup cost of the first subpath.
 			 */
-			apath->path.startup_cost = subpath->startup_cost;
+			apath->path.startup_cost = firstsubpath->startup_cost;
 
-			/* Compute rows and costs as sums of subplan rows and costs. */
+			/*
+			 * Compute rows, number of disabled nodes, and total cost as sums
+			 * of underlying subplan values.
+			 */
 			foreach(l, apath->subpaths)
 			{
 				Path	   *subpath = (Path *) lfirst(l);
 
 				apath->path.rows += subpath->rows;
+				apath->path.disabled_nodes += subpath->disabled_nodes;
 				apath->path.total_cost += subpath->total_cost;
 			}
 		}
@@ -2596,29 +2841,57 @@ cost_append(AppendPath *apath)
 			foreach(l, apath->subpaths)
 			{
 				Path	   *subpath = (Path *) lfirst(l);
-				Path		sort_path;	/* dummy for result of cost_sort */
+				int			presorted_keys;
+				Path		sort_path;	/* dummy for result of
+										 * cost_sort/cost_incremental_sort */
 
-				if (!pathkeys_contained_in(pathkeys, subpath->pathkeys))
+				if (!pathkeys_count_contained_in(pathkeys, subpath->pathkeys,
+												 &presorted_keys))
 				{
 					/*
 					 * We'll need to insert a Sort node, so include costs for
-					 * that.  We can use the parent's LIMIT if any, since we
+					 * that.  We choose to use incremental sort if it is
+					 * enabled and there are presorted keys; otherwise we use
+					 * full sort.
+					 *
+					 * We can use the parent's LIMIT if any, since we
 					 * certainly won't pull more than that many tuples from
 					 * any child.
 					 */
-					cost_sort(&sort_path,
-							  NULL, /* doesn't currently need root */
-							  pathkeys,
-							  subpath->total_cost,
-							  subpath->rows,
-							  subpath->pathtarget->width,
-							  0.0,
-							  work_mem,
-							  apath->limit_tuples);
+					if (enable_incremental_sort && presorted_keys > 0)
+					{
+						cost_incremental_sort(&sort_path,
+											  root,
+											  pathkeys,
+											  presorted_keys,
+											  subpath->disabled_nodes,
+											  subpath->startup_cost,
+											  subpath->total_cost,
+											  subpath->rows,
+											  subpath->pathtarget->width,
+											  0.0,
+											  work_mem,
+											  apath->limit_tuples);
+					}
+					else
+					{
+						cost_sort(&sort_path,
+								  root,
+								  pathkeys,
+								  subpath->disabled_nodes,
+								  subpath->total_cost,
+								  subpath->rows,
+								  subpath->pathtarget->width,
+								  0.0,
+								  work_mem,
+								  apath->limit_tuples);
+					}
+
 					subpath = &sort_path;
 				}
 
 				apath->path.rows += subpath->rows;
+				apath->path.disabled_nodes += subpath->disabled_nodes;
 				apath->path.startup_cost += subpath->startup_cost;
 				apath->path.total_cost += subpath->total_cost;
 			}
@@ -2667,6 +2940,7 @@ cost_append(AppendPath *apath)
 				apath->path.total_cost += subpath->total_cost;
 			}
 
+			apath->path.disabled_nodes += subpath->disabled_nodes;
 			apath->path.rows = clamp_row_est(apath->path.rows);
 
 			i++;
@@ -2707,6 +2981,7 @@ cost_append(AppendPath *apath)
  *
  * 'pathkeys' is a list of sort keys
  * 'n_streams' is the number of input streams
+ * 'input_disabled_nodes' is the sum of the input streams' disabled node counts
  * 'input_startup_cost' is the sum of the input streams' startup costs
  * 'input_total_cost' is the sum of the input streams' total costs
  * 'tuples' is the number of tuples in all the streams
@@ -2714,14 +2989,20 @@ cost_append(AppendPath *apath)
 void
 cost_merge_append(Path *path, PlannerInfo *root,
 				  List *pathkeys, int n_streams,
+				  int input_disabled_nodes,
 				  Cost input_startup_cost, Cost input_total_cost,
 				  double tuples)
 {
+	RelOptInfo *rel = path->parent;
 	Cost		startup_cost = 0;
 	Cost		run_cost = 0;
 	Cost		comparison_cost;
 	double		N;
 	double		logN;
+	uint64		enable_mask = PGS_MERGE_APPEND;
+
+	if (path->parallel_workers == 0)
+		enable_mask |= PGS_CONSIDER_NONPARTIAL;
 
 	/*
 	 * Avoid log(0)...
@@ -2744,6 +3025,9 @@ cost_merge_append(Path *path, PlannerInfo *root,
 	 */
 	run_cost += cpu_tuple_cost * APPEND_CPU_COST_MULTIPLIER * tuples;
 
+	path->disabled_nodes =
+		(rel->pgs_mask & enable_mask) == enable_mask ? 0 : 1;
+	path->disabled_nodes += input_disabled_nodes;
 	path->startup_cost = startup_cost + input_startup_cost;
 	path->total_cost = startup_cost + run_cost + input_total_cost;
 }
@@ -2762,13 +3046,14 @@ cost_merge_append(Path *path, PlannerInfo *root,
  */
 void
 cost_material(Path *path,
+			  bool enabled, int input_disabled_nodes,
 			  Cost input_startup_cost, Cost input_total_cost,
 			  double tuples, int width)
 {
 	Cost		startup_cost = input_startup_cost;
 	Cost		run_cost = input_total_cost - input_startup_cost;
 	double		nbytes = relation_byte_size(tuples, width);
-	long		work_mem_bytes = work_mem * 1024L;
+	double		work_mem_bytes = work_mem * (Size) 1024;
 
 	path->rows = tuples;
 
@@ -2799,6 +3084,7 @@ cost_material(Path *path,
 		run_cost += seq_page_cost * npages;
 	}
 
+	path->disabled_nodes = input_disabled_nodes + (enabled ? 0 : 1);
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + run_cost;
 }
@@ -2821,16 +3107,17 @@ cost_memoize_rescan(PlannerInfo *root, MemoizePath *mpath,
 					Cost *rescan_startup_cost, Cost *rescan_total_cost)
 {
 	EstimationInfo estinfo;
+	ListCell   *lc;
 	Cost		input_startup_cost = mpath->subpath->startup_cost;
 	Cost		input_total_cost = mpath->subpath->total_cost;
 	double		tuples = mpath->subpath->rows;
-	double		calls = mpath->calls;
+	Cardinality est_calls = mpath->est_calls;
 	int			width = mpath->subpath->pathtarget->width;
 
 	double		hash_mem_bytes;
 	double		est_entry_bytes;
-	double		est_cache_entries;
-	double		ndistinct;
+	Cardinality est_cache_entries;
+	Cardinality ndistinct;
 	double		evict_ratio;
 	double		hit_ratio;
 	Cost		startup_cost;
@@ -2844,17 +3131,19 @@ cost_memoize_rescan(PlannerInfo *root, MemoizePath *mpath,
 	 * To provide us with better estimations on how many cache entries we can
 	 * store at once, we make a call to the executor here to ask it what
 	 * memory overheads there are for a single cache entry.
-	 *
-	 * XXX we also store the cache key, but that's not accounted for here.
 	 */
 	est_entry_bytes = relation_byte_size(tuples, width) +
 		ExecEstimateCacheEntryOverheadBytes(tuples);
+
+	/* include the estimated width for the cache keys */
+	foreach(lc, mpath->param_exprs)
+		est_entry_bytes += get_expr_width(root, (Node *) lfirst(lc));
 
 	/* estimate on the upper limit of cache entries we can hold at once */
 	est_cache_entries = floor(hash_mem_bytes / est_entry_bytes);
 
 	/* estimate on the distinct number of parameter values */
-	ndistinct = estimate_num_groups(root, mpath->param_exprs, calls, NULL,
+	ndistinct = estimate_num_groups(root, mpath->param_exprs, est_calls, NULL,
 									&estinfo);
 
 	/*
@@ -2866,7 +3155,10 @@ cost_memoize_rescan(PlannerInfo *root, MemoizePath *mpath,
 	 * certainly mean a MemoizePath will never survive add_path().
 	 */
 	if ((estinfo.flags & SELFLAG_USED_DEFAULT) != 0)
-		ndistinct = calls;
+		ndistinct = est_calls;
+
+	/* Remember the ndistinct estimate for EXPLAIN */
+	mpath->est_unique_keys = ndistinct;
 
 	/*
 	 * Since we've already estimated the maximum number of entries we can
@@ -2894,11 +3186,13 @@ cost_memoize_rescan(PlannerInfo *root, MemoizePath *mpath,
 	 * must look at how many scans are estimated in total for this node and
 	 * how many of those scans we expect to get a cache hit.
 	 */
-	hit_ratio = 1.0 / ndistinct * Min(est_cache_entries, ndistinct) -
-		(ndistinct / calls);
+	hit_ratio = ((est_calls - ndistinct) / est_calls) *
+		(est_cache_entries / Max(ndistinct, est_cache_entries));
 
-	/* Ensure we don't go negative */
-	hit_ratio = Max(hit_ratio, 0.0);
+	/* Remember the hit ratio estimate for EXPLAIN */
+	mpath->est_hit_ratio = hit_ratio;
+
+	Assert(hit_ratio >= 0 && hit_ratio <= 1.0);
 
 	/*
 	 * Set the total_cost accounting for the expected cache hit ratio.  We
@@ -2960,19 +3254,19 @@ cost_agg(Path *path, PlannerInfo *root,
 		 AggStrategy aggstrategy, const AggClauseCosts *aggcosts,
 		 int numGroupCols, double numGroups,
 		 List *quals,
+		 int disabled_nodes,
 		 Cost input_startup_cost, Cost input_total_cost,
 		 double input_tuples, double input_width)
 {
 	double		output_tuples;
 	Cost		startup_cost;
 	Cost		total_cost;
-	AggClauseCosts dummy_aggcosts;
+	const AggClauseCosts dummy_aggcosts = {0};
 
 	/* Use all-zero per-aggregate costs if NULL is passed */
 	if (aggcosts == NULL)
 	{
 		Assert(aggstrategy == AGG_HASHED);
-		MemSet(&dummy_aggcosts, 0, sizeof(AggClauseCosts));
 		aggcosts = &dummy_aggcosts;
 	}
 
@@ -3015,10 +3309,7 @@ cost_agg(Path *path, PlannerInfo *root,
 		startup_cost = input_startup_cost;
 		total_cost = input_total_cost;
 		if (aggstrategy == AGG_MIXED && !enable_hashagg)
-		{
-			startup_cost += disable_cost;
-			total_cost += disable_cost;
-		}
+			++disabled_nodes;
 		/* calcs phrased this way to match HASHED case, see note above */
 		total_cost += aggcosts->transCost.startup;
 		total_cost += aggcosts->transCost.per_tuple * input_tuples;
@@ -3033,7 +3324,7 @@ cost_agg(Path *path, PlannerInfo *root,
 		/* must be AGG_HASHED */
 		startup_cost = input_total_cost;
 		if (!enable_hashagg)
-			startup_cost += disable_cost;
+			++disabled_nodes;
 		startup_cost += aggcosts->transCost.startup;
 		startup_cost += aggcosts->transCost.per_tuple * input_tuples;
 		/* cost of computing hash value */
@@ -3142,8 +3433,229 @@ cost_agg(Path *path, PlannerInfo *root,
 	}
 
 	path->rows = output_tuples;
+	path->disabled_nodes = disabled_nodes;
 	path->startup_cost = startup_cost;
 	path->total_cost = total_cost;
+}
+
+/*
+ * get_windowclause_startup_tuples
+ *		Estimate how many tuples we'll need to fetch from a WindowAgg's
+ *		subnode before we can output the first WindowAgg tuple.
+ *
+ * How many tuples need to be read depends on the WindowClause.  For example,
+ * a WindowClause with no PARTITION BY and no ORDER BY requires that all
+ * subnode tuples are read and aggregated before the WindowAgg can output
+ * anything.  If there's a PARTITION BY, then we only need to look at tuples
+ * in the first partition.  Here we attempt to estimate just how many
+ * 'input_tuples' the WindowAgg will need to read for the given WindowClause
+ * before the first tuple can be output.
+ */
+static double
+get_windowclause_startup_tuples(PlannerInfo *root, WindowClause *wc,
+								double input_tuples)
+{
+	int			frameOptions = wc->frameOptions;
+	double		partition_tuples;
+	double		return_tuples;
+	double		peer_tuples;
+
+	/*
+	 * First, figure out how many partitions there are likely to be and set
+	 * partition_tuples according to that estimate.
+	 */
+	if (wc->partitionClause != NIL)
+	{
+		double		num_partitions;
+		List	   *partexprs = get_sortgrouplist_exprs(wc->partitionClause,
+														root->parse->targetList);
+
+		num_partitions = estimate_num_groups(root, partexprs, input_tuples,
+											 NULL, NULL);
+		list_free(partexprs);
+
+		partition_tuples = input_tuples / num_partitions;
+	}
+	else
+	{
+		/* all tuples belong to the same partition */
+		partition_tuples = input_tuples;
+	}
+
+	/* estimate the number of tuples in each peer group */
+	if (wc->orderClause != NIL)
+	{
+		double		num_groups;
+		List	   *orderexprs;
+
+		orderexprs = get_sortgrouplist_exprs(wc->orderClause,
+											 root->parse->targetList);
+
+		/* estimate out how many peer groups there are in the partition */
+		num_groups = estimate_num_groups(root, orderexprs,
+										 partition_tuples, NULL,
+										 NULL);
+		list_free(orderexprs);
+		peer_tuples = partition_tuples / num_groups;
+	}
+	else
+	{
+		/* no ORDER BY so only 1 tuple belongs in each peer group */
+		peer_tuples = 1.0;
+	}
+
+	if (frameOptions & FRAMEOPTION_END_UNBOUNDED_FOLLOWING)
+	{
+		/* include all partition rows */
+		return_tuples = partition_tuples;
+	}
+	else if (frameOptions & FRAMEOPTION_END_CURRENT_ROW)
+	{
+		if (frameOptions & FRAMEOPTION_ROWS)
+		{
+			/* just count the current row */
+			return_tuples = 1.0;
+		}
+		else if (frameOptions & (FRAMEOPTION_RANGE | FRAMEOPTION_GROUPS))
+		{
+			/*
+			 * When in RANGE/GROUPS mode, it's more complex.  If there's no
+			 * ORDER BY, then all rows in the partition are peers, otherwise
+			 * we'll need to read the first group of peers.
+			 */
+			if (wc->orderClause == NIL)
+				return_tuples = partition_tuples;
+			else
+				return_tuples = peer_tuples;
+		}
+		else
+		{
+			/*
+			 * Something new we don't support yet?  This needs attention.
+			 * We'll just return 1.0 in the meantime.
+			 */
+			Assert(false);
+			return_tuples = 1.0;
+		}
+	}
+	else if (frameOptions & FRAMEOPTION_END_OFFSET_PRECEDING)
+	{
+		/*
+		 * BETWEEN ... AND N PRECEDING will only need to read the WindowAgg's
+		 * subnode after N ROWS/RANGES/GROUPS.  N can be 0, but not negative,
+		 * so we'll just assume only the current row needs to be read to fetch
+		 * the first WindowAgg row.
+		 */
+		return_tuples = 1.0;
+	}
+	else if (frameOptions & FRAMEOPTION_END_OFFSET_FOLLOWING)
+	{
+		Const	   *endOffset = (Const *) wc->endOffset;
+		double		end_offset_value;
+
+		/* try and figure out the value specified in the endOffset. */
+		if (IsA(endOffset, Const))
+		{
+			if (endOffset->constisnull)
+			{
+				/*
+				 * NULLs are not allowed, but currently, there's no code to
+				 * error out if there's a NULL Const.  We'll only discover
+				 * this during execution.  For now, just pretend everything is
+				 * fine and assume that just the first row/range/group will be
+				 * needed.
+				 */
+				end_offset_value = 1.0;
+			}
+			else
+			{
+				switch (endOffset->consttype)
+				{
+					case INT2OID:
+						end_offset_value =
+							(double) DatumGetInt16(endOffset->constvalue);
+						break;
+					case INT4OID:
+						end_offset_value =
+							(double) DatumGetInt32(endOffset->constvalue);
+						break;
+					case INT8OID:
+						end_offset_value =
+							(double) DatumGetInt64(endOffset->constvalue);
+						break;
+					default:
+						end_offset_value =
+							partition_tuples / peer_tuples *
+							DEFAULT_INEQ_SEL;
+						break;
+				}
+			}
+		}
+		else
+		{
+			/*
+			 * When the end bound is not a Const, we'll just need to guess. We
+			 * just make use of DEFAULT_INEQ_SEL.
+			 */
+			end_offset_value =
+				partition_tuples / peer_tuples * DEFAULT_INEQ_SEL;
+		}
+
+		if (frameOptions & FRAMEOPTION_ROWS)
+		{
+			/* include the N FOLLOWING and the current row */
+			return_tuples = end_offset_value + 1.0;
+		}
+		else if (frameOptions & (FRAMEOPTION_RANGE | FRAMEOPTION_GROUPS))
+		{
+			/* include N FOLLOWING ranges/group and the initial range/group */
+			return_tuples = peer_tuples * (end_offset_value + 1.0);
+		}
+		else
+		{
+			/*
+			 * Something new we don't support yet?  This needs attention.
+			 * We'll just return 1.0 in the meantime.
+			 */
+			Assert(false);
+			return_tuples = 1.0;
+		}
+	}
+	else
+	{
+		/*
+		 * Something new we don't support yet?  This needs attention.  We'll
+		 * just return 1.0 in the meantime.
+		 */
+		Assert(false);
+		return_tuples = 1.0;
+	}
+
+	if (wc->partitionClause != NIL || wc->orderClause != NIL)
+	{
+		/*
+		 * Cap the return value to the estimated partition tuples and account
+		 * for the extra tuple WindowAgg will need to read to confirm the next
+		 * tuple does not belong to the same partition or peer group.
+		 */
+		return_tuples = Min(return_tuples + 1.0, partition_tuples);
+	}
+	else
+	{
+		/*
+		 * Cap the return value so it's never higher than the expected tuples
+		 * in the partition.
+		 */
+		return_tuples = Min(return_tuples, partition_tuples);
+	}
+
+	/*
+	 * We needn't worry about any EXCLUDE options as those only exclude rows
+	 * from being aggregated, not from being read from the WindowAgg's
+	 * subnode.
+	 */
+
+	return clamp_row_est(return_tuples);
 }
 
 /*
@@ -3155,13 +3667,20 @@ cost_agg(Path *path, PlannerInfo *root,
  */
 void
 cost_windowagg(Path *path, PlannerInfo *root,
-			   List *windowFuncs, int numPartCols, int numOrderCols,
+			   List *windowFuncs, WindowClause *winclause,
+			   int input_disabled_nodes,
 			   Cost input_startup_cost, Cost input_total_cost,
 			   double input_tuples)
 {
 	Cost		startup_cost;
 	Cost		total_cost;
+	double		startup_tuples;
+	int			numPartCols;
+	int			numOrderCols;
 	ListCell   *lc;
+
+	numPartCols = list_length(winclause->partitionClause);
+	numOrderCols = list_length(winclause->orderClause);
 
 	startup_cost = input_startup_cost;
 	total_cost = input_total_cost;
@@ -3215,8 +3734,24 @@ cost_windowagg(Path *path, PlannerInfo *root,
 	total_cost += cpu_tuple_cost * input_tuples;
 
 	path->rows = input_tuples;
+	path->disabled_nodes = input_disabled_nodes;
 	path->startup_cost = startup_cost;
 	path->total_cost = total_cost;
+
+	/*
+	 * Also, take into account how many tuples we need to read from the
+	 * subnode in order to produce the first tuple from the WindowAgg.  To do
+	 * this we proportion the run cost (total cost not including startup cost)
+	 * over the estimated startup tuples.  We already included the startup
+	 * cost of the subnode, so we only need to do this when the estimated
+	 * startup tuples is above 1.0.
+	 */
+	startup_tuples = get_windowclause_startup_tuples(root, winclause,
+													 input_tuples);
+
+	if (startup_tuples > 1.0)
+		path->startup_cost += (total_cost - startup_cost) / input_tuples *
+			(startup_tuples - 1.0);
 }
 
 /*
@@ -3231,6 +3766,7 @@ void
 cost_group(Path *path, PlannerInfo *root,
 		   int numGroupCols, double numGroups,
 		   List *quals,
+		   int input_disabled_nodes,
 		   Cost input_startup_cost, Cost input_total_cost,
 		   double input_tuples)
 {
@@ -3269,6 +3805,7 @@ cost_group(Path *path, PlannerInfo *root,
 	}
 
 	path->rows = output_tuples;
+	path->disabled_nodes = input_disabled_nodes;
 	path->startup_cost = startup_cost;
 	path->total_cost = total_cost;
 }
@@ -3299,10 +3836,11 @@ cost_group(Path *path, PlannerInfo *root,
  */
 void
 initial_cost_nestloop(PlannerInfo *root, JoinCostWorkspace *workspace,
-					  JoinType jointype,
+					  JoinType jointype, uint64 enable_mask,
 					  Path *outer_path, Path *inner_path,
 					  JoinPathExtraData *extra)
 {
+	int			disabled_nodes;
 	Cost		startup_cost = 0;
 	Cost		run_cost = 0;
 	double		outer_path_rows = outer_path->rows;
@@ -3311,24 +3849,34 @@ initial_cost_nestloop(PlannerInfo *root, JoinCostWorkspace *workspace,
 	Cost		inner_run_cost;
 	Cost		inner_rescan_run_cost;
 
+	int			yb_batch_size = 1;
+	bool		yb_is_batched = (IsYugaByteEnabled() &&
+								 yb_bnl_batch_size > 1 &&
+								 yb_is_outer_inner_batched(outer_path, inner_path));
+
+	if (!yb_is_batched)
+		enable_mask &= ~((uint64) YB_PGS_BATCHEDNL);
+	else
+	{
+		enable_mask &= ~((uint64) PGS_NESTLOOP_PLAIN);
+
+		if (yb_enable_base_scans_cost_model || yb_legacy_bnl_cost)
+			yb_batch_size = yb_bnl_batch_size;
+	}
+
+	bool		yb_costing_bnl = yb_batch_size > 1 && !yb_legacy_bnl_cost;
+
+	/* Count up disabled nodes. */
+	disabled_nodes = (extra->pgs_mask & enable_mask) == enable_mask ? 0 : 1;
+	disabled_nodes += inner_path->disabled_nodes;
+	disabled_nodes += outer_path->disabled_nodes;
+
 	/* estimate costs to rescan the inner relation */
 	cost_rescan(root, inner_path,
 				&inner_rescan_start_cost,
 				&inner_rescan_total_cost);
 
 	/* cost of source data */
-	int			yb_batch_size = 1;
-	bool		yb_is_batched = false;
-
-	if (IsYugaByteEnabled() &&
-		(yb_enable_base_scans_cost_model || yb_legacy_bnl_cost))
-	{
-		yb_is_batched = yb_is_outer_inner_batched(outer_path, inner_path);
-		if (yb_is_batched)
-			yb_batch_size = yb_bnl_batch_size;
-	}
-
-	bool		yb_costing_bnl = yb_batch_size > 1 && !yb_legacy_bnl_cost;
 
 	/*
 	 * YB: the source data costs a modern BNL pays before its first output
@@ -3497,7 +4045,7 @@ initial_cost_nestloop(PlannerInfo *root, JoinCostWorkspace *workspace,
 	inner_rescan_run_cost = inner_rescan_total_cost - inner_rescan_start_cost;
 
 	if ((jointype == JOIN_SEMI || jointype == JOIN_ANTI ||
-		 extra->inner_unique) && !yb_costing_bnl)
+		 extra->inner_unique) && (yb_batch_size == 1 || yb_legacy_bnl_cost))
 	{
 		/*
 		 * With a SEMI or ANTI join, or if the innerrel is known unique, the
@@ -3536,6 +4084,7 @@ initial_cost_nestloop(PlannerInfo *root, JoinCostWorkspace *workspace,
 	/* CPU costs left for later */
 
 	/* Public result fields */
+	workspace->disabled_nodes = disabled_nodes;
 	workspace->startup_cost = startup_cost;
 	workspace->total_cost = startup_cost + run_cost;
 	/* Save private data for final_cost_nestloop */
@@ -3565,6 +4114,9 @@ final_cost_nestloop(PlannerInfo *root, NestPath *path,
 	QualCost	restrict_qual_cost;
 	double		ntuples;
 
+	/* Set the number of disabled nodes. */
+	path->jpath.path.disabled_nodes = workspace->disabled_nodes;
+
 	/* Protect some assumptions below that rowcounts aren't zero */
 	if (outer_path_rows <= 0)
 		outer_path_rows = 1;
@@ -3577,14 +4129,13 @@ final_cost_nestloop(PlannerInfo *root, NestPath *path,
 		path->jpath.path.rows = path->jpath.path.parent->rows;
 
 	int			yb_batch_size = 1;
-	bool		yb_is_batched = IsYugaByteEnabled() && yb_is_nestloop_batched(path);
+	bool		yb_is_batched = (IsYugaByteEnabled() &&
+								 yb_bnl_batch_size > 1 &&
+								 yb_is_nestloop_batched(path));
 
-	if (IsYugaByteEnabled() && yb_is_batched &&
+	if (yb_is_batched &&
 		(yb_enable_base_scans_cost_model || yb_legacy_bnl_cost))
 		yb_batch_size = yb_bnl_batch_size;
-
-	bool		yb_costing_bnl = yb_batch_size > 1 && !yb_legacy_bnl_cost;
-	int			yb_legacy_bnl_bs = (yb_legacy_bnl_cost? yb_batch_size : 1);
 
 	/* For partial paths, scale row estimate. */
 	if (path->jpath.path.parallel_workers > 0)
@@ -3595,20 +4146,6 @@ final_cost_nestloop(PlannerInfo *root, NestPath *path,
 			clamp_row_est(path->jpath.path.rows / parallel_divisor);
 	}
 
-	/*
-	 * We could include disable_cost in the preliminary estimate, but that
-	 * would amount to optimizing for the case where the join method is
-	 * disabled, which doesn't seem like the way to bet.
-	 */
-	/*
-	 * YB: If yb_prefer_bnl is on and normal nestloops are allowed for this join
-	 * we do not add the disable cost penalty. See #21129 for more information.
-	 */
-	if ((!yb_is_batched && !enable_nestloop) ||
-		(yb_is_batched && !yb_enable_batchednl &&
-		 !(yb_prefer_bnl && enable_nestloop)))
-		startup_cost += disable_cost;
-
 	/* cost of inner-relation source data (we already dealt with outer rel) */
 
 	/*
@@ -3618,7 +4155,7 @@ final_cost_nestloop(PlannerInfo *root, NestPath *path,
 	 * row estimate already reflects the per-key match rate.
 	 */
 	if ((path->jpath.jointype == JOIN_SEMI || path->jpath.jointype == JOIN_ANTI ||
-		 extra->inner_unique) && !yb_costing_bnl)
+		 extra->inner_unique) && (yb_batch_size == 1 || yb_legacy_bnl_cost))
 	{
 		/*
 		 * With a SEMI or ANTI join, or if the innerrel is known unique, the
@@ -3648,7 +4185,7 @@ final_cost_nestloop(PlannerInfo *root, NestPath *path,
 		 * account for successfully-matched outer rows.
 		 */
 
-		ntuples = ((outer_matched_rows / yb_legacy_bnl_bs) *
+		ntuples = ((outer_matched_rows / yb_batch_size) *
 				   inner_path_rows * inner_scan_frac);
 
 		/*
@@ -3679,9 +4216,9 @@ final_cost_nestloop(PlannerInfo *root, NestPath *path,
 			if (outer_matched_rows > 0)
 				run_cost += inner_run_cost * inner_scan_frac;
 
-			if (outer_matched_rows > yb_legacy_bnl_bs)
-				run_cost += (((outer_matched_rows - yb_legacy_bnl_bs) /
-							  yb_legacy_bnl_bs) *
+			if (outer_matched_rows > yb_batch_size)
+				run_cost += (((outer_matched_rows - yb_batch_size) /
+							  yb_batch_size) *
 							 inner_rescan_run_cost * inner_scan_frac);
 
 			/*
@@ -3691,7 +4228,7 @@ final_cost_nestloop(PlannerInfo *root, NestPath *path,
 			 * since we used inner_run_cost once already.
 			 */
 
-			if (yb_legacy_bnl_bs == 1)
+			if (yb_batch_size == 1)
 				run_cost += (outer_unmatched_rows *
 							 inner_rescan_run_cost / inner_path_rows);
 
@@ -3716,26 +4253,26 @@ final_cost_nestloop(PlannerInfo *root, NestPath *path,
 			 */
 
 			/* First, count all unmatched join tuples as being processed */
-			ntuples += ((outer_unmatched_rows / yb_legacy_bnl_bs) *
+			ntuples += ((outer_unmatched_rows / yb_batch_size) *
 						inner_path_rows);
 
 			/* Now add the forced full scan, and decrement appropriate count */
 			run_cost += inner_run_cost;
-			if (outer_unmatched_rows >= yb_legacy_bnl_bs)
-				outer_unmatched_rows -= yb_legacy_bnl_bs;
-			else if (outer_matched_rows < yb_legacy_bnl_bs)
+			if (outer_unmatched_rows >= yb_batch_size)
+				outer_unmatched_rows -= yb_batch_size;
+			else if (outer_matched_rows < yb_batch_size)
 				outer_matched_rows -= outer_matched_rows;
 			else
-				outer_matched_rows -= yb_legacy_bnl_bs;
+				outer_matched_rows -= yb_batch_size;
 
 			/* Add inner run cost for additional outer tuples having matches */
 			if (outer_matched_rows > 0)
-				run_cost += ((outer_matched_rows / yb_legacy_bnl_bs) *
+				run_cost += ((outer_matched_rows / yb_batch_size) *
 							 inner_rescan_run_cost * inner_scan_frac);
 
 			/* Add inner run cost for additional unmatched outer tuples */
 			if (outer_unmatched_rows > 0)
-				run_cost += ((outer_unmatched_rows / yb_legacy_bnl_bs) *
+				run_cost += ((outer_unmatched_rows / yb_batch_size) *
 							 inner_rescan_run_cost);
 		}
 	}
@@ -3795,7 +4332,8 @@ final_cost_nestloop(PlannerInfo *root, NestPath *path,
  * join quals here, except for obtaining the scan selectivity estimate which
  * is really essential (but fortunately, use of caching keeps the cost of
  * getting that down to something reasonable).
- * We also assume that cost_sort is cheap enough to use here.
+ * We also assume that cost_sort/cost_incremental_sort is cheap enough to use
+ * here.
  *
  * 'workspace' is to be filled with startup_cost, total_cost, and perhaps
  *		other data to be used by final_cost_mergejoin
@@ -3805,6 +4343,7 @@ final_cost_nestloop(PlannerInfo *root, NestPath *path,
  * 'inner_path' is the inner input to the join
  * 'outersortkeys' is the list of sort keys for the outer path
  * 'innersortkeys' is the list of sort keys for the inner path
+ * 'outer_presorted_keys' is the number of presorted keys of the outer path
  * 'extra' contains miscellaneous information about the join
  *
  * Note: outersortkeys and innersortkeys should be NIL if no explicit
@@ -3816,8 +4355,10 @@ initial_cost_mergejoin(PlannerInfo *root, JoinCostWorkspace *workspace,
 					   List *mergeclauses,
 					   Path *outer_path, Path *inner_path,
 					   List *outersortkeys, List *innersortkeys,
+					   int outer_presorted_keys,
 					   JoinPathExtraData *extra)
 {
+	int			disabled_nodes;
 	Cost		startup_cost = 0;
 	Cost		run_cost = 0;
 	double		outer_path_rows = outer_path->rows;
@@ -3831,7 +4372,8 @@ initial_cost_mergejoin(PlannerInfo *root, JoinCostWorkspace *workspace,
 				outerendsel,
 				innerstartsel,
 				innerendsel;
-	Path		sort_path;		/* dummy for result of cost_sort */
+	Path		sort_path;		/* dummy for result of
+								 * cost_sort/cost_incremental_sort */
 
 	/* Protect some assumptions below that rowcounts aren't zero */
 	if (outer_path_rows <= 0)
@@ -3869,7 +4411,7 @@ initial_cost_mergejoin(PlannerInfo *root, JoinCostWorkspace *workspace,
 		/* debugging check */
 		if (opathkey->pk_opfamily != ipathkey->pk_opfamily ||
 			opathkey->pk_eclass->ec_collation != ipathkey->pk_eclass->ec_collation ||
-			opathkey->pk_strategy != ipathkey->pk_strategy ||
+			opathkey->pk_cmptype != ipathkey->pk_cmptype ||
 			opathkey->pk_nulls_first != ipathkey->pk_nulls_first)
 			elog(ERROR, "left and right pathkeys do not match in mergejoin");
 
@@ -3899,7 +4441,8 @@ initial_cost_mergejoin(PlannerInfo *root, JoinCostWorkspace *workspace,
 			outerstartsel = 0.0;
 			outerendsel = 1.0;
 		}
-		else if (jointype == JOIN_RIGHT)
+		else if (jointype == JOIN_RIGHT ||
+				 jointype == JOIN_RIGHT_ANTI)
 		{
 			innerstartsel = 0.0;
 			innerendsel = 1.0;
@@ -3937,19 +4480,65 @@ initial_cost_mergejoin(PlannerInfo *root, JoinCostWorkspace *workspace,
 	Assert(outerstartsel <= outerendsel);
 	Assert(innerstartsel <= innerendsel);
 
+	/*
+	 * We don't decide whether to materialize the inner path until we get to
+	 * final_cost_mergejoin(), so we don't know whether to check the pgs_mask
+	 * against PGS_MERGEJOIN_PLAIN or PGS_MERGEJOIN_MATERIALIZE. Instead, we
+	 * just account for any child nodes here and assume that this node is not
+	 * itself disabled; we can sort out the details in final_cost_mergejoin().
+	 *
+	 * (We could be more precise here by setting disabled_nodes to 1 at this
+	 * stage if both PGS_MERGEJOIN_PLAIN and PGS_MERGEJOIN_MATERIALIZE are
+	 * disabled, but that seems to against the idea of making this function
+	 * produce a quick, optimistic approximation of the final cost.)
+	 */
+	disabled_nodes = 0;
+
 	/* cost of source data */
 
 	if (outersortkeys)			/* do we need to sort outer? */
 	{
-		cost_sort(&sort_path,
-				  root,
-				  outersortkeys,
-				  outer_path->total_cost,
-				  outer_path_rows,
-				  outer_path->pathtarget->width,
-				  0.0,
-				  work_mem,
-				  -1.0);
+		/*
+		 * We can assert that the outer path is not already ordered
+		 * appropriately for the mergejoin; otherwise, outersortkeys would
+		 * have been set to NIL.
+		 */
+		Assert(!pathkeys_contained_in(outersortkeys, outer_path->pathkeys));
+
+		/*
+		 * We choose to use incremental sort if it is enabled and there are
+		 * presorted keys; otherwise we use full sort.
+		 */
+		if (enable_incremental_sort && outer_presorted_keys > 0)
+		{
+			cost_incremental_sort(&sort_path,
+								  root,
+								  outersortkeys,
+								  outer_presorted_keys,
+								  outer_path->disabled_nodes,
+								  outer_path->startup_cost,
+								  outer_path->total_cost,
+								  outer_path_rows,
+								  outer_path->pathtarget->width,
+								  0.0,
+								  work_mem,
+								  -1.0);
+		}
+		else
+		{
+			cost_sort(&sort_path,
+					  root,
+					  outersortkeys,
+					  outer_path->disabled_nodes,
+					  outer_path->total_cost,
+					  outer_path_rows,
+					  outer_path->pathtarget->width,
+					  0.0,
+					  work_mem,
+					  -1.0);
+		}
+
+		disabled_nodes += sort_path.disabled_nodes;
 		startup_cost += sort_path.startup_cost;
 		startup_cost += (sort_path.total_cost - sort_path.startup_cost)
 			* outerstartsel;
@@ -3958,6 +4547,7 @@ initial_cost_mergejoin(PlannerInfo *root, JoinCostWorkspace *workspace,
 	}
 	else
 	{
+		disabled_nodes += outer_path->disabled_nodes;
 		startup_cost += outer_path->startup_cost;
 		startup_cost += (outer_path->total_cost - outer_path->startup_cost)
 			* outerstartsel;
@@ -3967,15 +4557,29 @@ initial_cost_mergejoin(PlannerInfo *root, JoinCostWorkspace *workspace,
 
 	if (innersortkeys)			/* do we need to sort inner? */
 	{
+		/*
+		 * We can assert that the inner path is not already ordered
+		 * appropriately for the mergejoin; otherwise, innersortkeys would
+		 * have been set to NIL.
+		 */
+		Assert(!pathkeys_contained_in(innersortkeys, inner_path->pathkeys));
+
+		/*
+		 * We do not consider incremental sort for inner path, because
+		 * incremental sort does not support mark/restore.
+		 */
+
 		cost_sort(&sort_path,
 				  root,
 				  innersortkeys,
+				  inner_path->disabled_nodes,
 				  inner_path->total_cost,
 				  inner_path_rows,
 				  inner_path->pathtarget->width,
 				  0.0,
 				  work_mem,
 				  -1.0);
+		disabled_nodes += sort_path.disabled_nodes;
 		startup_cost += sort_path.startup_cost;
 		startup_cost += (sort_path.total_cost - sort_path.startup_cost)
 			* innerstartsel;
@@ -3984,6 +4588,7 @@ initial_cost_mergejoin(PlannerInfo *root, JoinCostWorkspace *workspace,
 	}
 	else
 	{
+		disabled_nodes += inner_path->disabled_nodes;
 		startup_cost += inner_path->startup_cost;
 		startup_cost += (inner_path->total_cost - inner_path->startup_cost)
 			* innerstartsel;
@@ -4002,6 +4607,7 @@ initial_cost_mergejoin(PlannerInfo *root, JoinCostWorkspace *workspace,
 	/* CPU costs left for later */
 
 	/* Public result fields */
+	workspace->disabled_nodes = disabled_nodes;
 	workspace->startup_cost = startup_cost;
 	workspace->total_cost = startup_cost + run_cost + inner_run_cost;
 	/* Save private data for final_cost_mergejoin */
@@ -4065,6 +4671,7 @@ final_cost_mergejoin(PlannerInfo *root, MergePath *path,
 	double		mergejointuples,
 				rescannedtuples;
 	double		rescanratio;
+	uint64		enable_mask = 0;
 
 	/* Protect some assumptions below that rowcounts aren't zero */
 	if (inner_path_rows <= 0)
@@ -4084,14 +4691,6 @@ final_cost_mergejoin(PlannerInfo *root, MergePath *path,
 		path->jpath.path.rows =
 			clamp_row_est(path->jpath.path.rows / parallel_divisor);
 	}
-
-	/*
-	 * We could include disable_cost in the preliminary estimate, but that
-	 * would amount to optimizing for the case where the join method is
-	 * disabled, which doesn't seem like the way to bet.
-	 */
-	if (!enable_mergejoin)
-		startup_cost += disable_cost;
 
 	/*
 	 * Compute cost of the mergequals and qpquals (other restriction clauses)
@@ -4146,10 +4745,12 @@ final_cost_mergejoin(PlannerInfo *root, MergePath *path,
 	 * when we should not.  Can we do better without expensive selectivity
 	 * computations?
 	 *
-	 * The whole issue is moot if we are working from a unique-ified outer
-	 * input, or if we know we don't need to mark/restore at all.
+	 * The whole issue is moot if we know we don't need to mark/restore at
+	 * all, or if we are working from a unique-ified outer input.
 	 */
-	if (IsA(outer_path, UniquePath) || path->skip_mark_restore)
+	if (path->skip_mark_restore ||
+		RELATION_WAS_MADE_UNIQUE(outer_path->parent, extra->sjinfo,
+								 path->jpath.jointype))
 		rescannedtuples = 0;
 	else
 	{
@@ -4200,16 +4801,20 @@ final_cost_mergejoin(PlannerInfo *root, MergePath *path,
 		path->materialize_inner = false;
 
 	/*
-	 * Prefer materializing if it looks cheaper, unless the user has asked to
-	 * suppress materialization.
+	 * If merge joins with materialization are enabled, then choose
+	 * materialization if either (a) it looks cheaper or (b) merge joins
+	 * without materialization are disabled.
 	 */
-	else if (enable_material && mat_inner_cost < bare_inner_cost)
+	else if ((extra->pgs_mask & PGS_MERGEJOIN_MATERIALIZE) != 0 &&
+			 (mat_inner_cost < bare_inner_cost ||
+			  (extra->pgs_mask & PGS_MERGEJOIN_PLAIN) == 0))
 		path->materialize_inner = true;
 
 	/*
-	 * Even if materializing doesn't look cheaper, we *must* do it if the
-	 * inner path is to be used directly (without sorting) and it doesn't
-	 * support mark/restore.
+	 * Regardless of what plan shapes are enabled and what the costs seem to
+	 * be, we *must* materialize it if the inner path is to be used directly
+	 * (without sorting) and it doesn't support mark/restore. Planner failure
+	 * is not an option!
 	 *
 	 * Since the inner side must be ordered, and only Sorts and IndexScans can
 	 * create order to begin with, and they both support mark/restore, you
@@ -4217,10 +4822,6 @@ final_cost_mergejoin(PlannerInfo *root, MergePath *path,
 	 * merge joins can *preserve* the order of their inputs, so they can be
 	 * selected as the input of a mergejoin, and they don't support
 	 * mark/restore at present.
-	 *
-	 * We don't test the value of enable_material here, because
-	 * materialization is required for correctness in this case, and turning
-	 * it off does not entitle us to deliver an invalid plan.
 	 */
 	else if (innersortkeys == NIL &&
 			 !ExecSupportsMarkRestore(inner_path))
@@ -4234,22 +4835,41 @@ final_cost_mergejoin(PlannerInfo *root, MergePath *path,
 	 * though.
 	 *
 	 * Since materialization is a performance optimization in this case,
-	 * rather than necessary for correctness, we skip it if enable_material is
-	 * off.
+	 * rather than necessary for correctness, we skip it if materialization is
+	 * switched off.
 	 */
-	else if (enable_material && innersortkeys != NIL &&
+	else if ((extra->pgs_mask & PGS_MERGEJOIN_MATERIALIZE) != 0 &&
+			 innersortkeys != NIL &&
 			 relation_byte_size(inner_path_rows,
 								inner_path->pathtarget->width) >
-			 (work_mem * 1024L))
+			 work_mem * (Size) 1024)
 		path->materialize_inner = true;
 	else
 		path->materialize_inner = false;
 
-	/* Charge the right incremental cost for the chosen case */
+	/* Get the number of disabled nodes, not yet including this one. */
+	path->jpath.path.disabled_nodes = workspace->disabled_nodes;
+
+	/*
+	 * Charge the right incremental cost for the chosen case, and update
+	 * enable_mask as appropriate.
+	 */
 	if (path->materialize_inner)
+	{
 		run_cost += mat_inner_cost;
+		enable_mask |= PGS_MERGEJOIN_MATERIALIZE;
+	}
 	else
+	{
 		run_cost += bare_inner_cost;
+		enable_mask |= PGS_MERGEJOIN_PLAIN;
+	}
+
+	/* Incremental count of disabled nodes if this node is disabled. */
+	if (path->jpath.path.parallel_workers == 0)
+		enable_mask |= PGS_CONSIDER_NONPARTIAL;
+	if ((extra->pgs_mask & enable_mask) != enable_mask)
+		++path->jpath.path.disabled_nodes;
 
 	/* CPU costs */
 
@@ -4306,7 +4926,7 @@ cached_scansel(PlannerInfo *root, RestrictInfo *rinfo, PathKey *pathkey)
 		cache = (MergeScanSelCache *) lfirst(lc);
 		if (cache->opfamily == pathkey->pk_opfamily &&
 			cache->collation == pathkey->pk_eclass->ec_collation &&
-			cache->strategy == pathkey->pk_strategy &&
+			cache->cmptype == pathkey->pk_cmptype &&
 			cache->nulls_first == pathkey->pk_nulls_first)
 			return cache;
 	}
@@ -4315,7 +4935,7 @@ cached_scansel(PlannerInfo *root, RestrictInfo *rinfo, PathKey *pathkey)
 	mergejoinscansel(root,
 					 (Node *) rinfo->clause,
 					 pathkey->pk_opfamily,
-					 pathkey->pk_strategy,
+					 pathkey->pk_cmptype,
 					 pathkey->pk_nulls_first,
 					 &leftstartsel,
 					 &leftendsel,
@@ -4325,10 +4945,10 @@ cached_scansel(PlannerInfo *root, RestrictInfo *rinfo, PathKey *pathkey)
 	/* Cache the result in suitably long-lived workspace */
 	oldcontext = MemoryContextSwitchTo(root->planner_cxt);
 
-	cache = (MergeScanSelCache *) palloc(sizeof(MergeScanSelCache));
+	cache = palloc_object(MergeScanSelCache);
 	cache->opfamily = pathkey->pk_opfamily;
 	cache->collation = pathkey->pk_eclass->ec_collation;
-	cache->strategy = pathkey->pk_strategy;
+	cache->cmptype = pathkey->pk_cmptype;
 	cache->nulls_first = pathkey->pk_nulls_first;
 	cache->leftstartsel = leftstartsel;
 	cache->leftendsel = leftendsel;
@@ -4376,6 +4996,7 @@ initial_cost_hashjoin(PlannerInfo *root, JoinCostWorkspace *workspace,
 					  JoinPathExtraData *extra,
 					  bool parallel_hash)
 {
+	int			disabled_nodes;
 	Cost		startup_cost = 0;
 	Cost		run_cost = 0;
 	double		outer_path_rows = outer_path->rows;
@@ -4386,6 +5007,15 @@ initial_cost_hashjoin(PlannerInfo *root, JoinCostWorkspace *workspace,
 	int			numbatches;
 	int			num_skew_mcvs;
 	size_t		space_allowed;	/* unused */
+	uint64		enable_mask = PGS_HASHJOIN;
+
+	if (outer_path->parallel_workers == 0)
+		enable_mask |= PGS_CONSIDER_NONPARTIAL;
+
+	/* Count up disabled nodes. */
+	disabled_nodes = (extra->pgs_mask & enable_mask) == enable_mask ? 0 : 1;
+	disabled_nodes += inner_path->disabled_nodes;
+	disabled_nodes += outer_path->disabled_nodes;
 
 	/* cost of source data */
 	startup_cost += outer_path->startup_cost;
@@ -4456,6 +5086,7 @@ initial_cost_hashjoin(PlannerInfo *root, JoinCostWorkspace *workspace,
 	/* CPU costs left for later */
 
 	/* Public result fields */
+	workspace->disabled_nodes = disabled_nodes;
 	workspace->startup_cost = startup_cost;
 	workspace->total_cost = startup_cost + run_cost;
 	/* Save private data for final_cost_hashjoin */
@@ -4500,6 +5131,9 @@ final_cost_hashjoin(PlannerInfo *root, HashPath *path,
 	Selectivity innermcvfreq;
 	ListCell   *hcl;
 
+	/* Set the number of disabled nodes. */
+	path->jpath.path.disabled_nodes = workspace->disabled_nodes;
+
 	/* Mark the path with the correct row estimate */
 	if (path->jpath.path.param_info)
 		path->jpath.path.rows = path->jpath.path.param_info->ppi_rows;
@@ -4514,14 +5148,6 @@ final_cost_hashjoin(PlannerInfo *root, HashPath *path,
 		path->jpath.path.rows =
 			clamp_row_est(path->jpath.path.rows / parallel_divisor);
 	}
-
-	/*
-	 * We could include disable_cost in the preliminary estimate, but that
-	 * would amount to optimizing for the case where the join method is
-	 * disabled, which doesn't seem like the way to bet.
-	 */
-	if (!enable_hashjoin)
-		startup_cost += disable_cost;
 
 	/* mark the path with estimated # of batches */
 	path->num_batches = numbatches;
@@ -4542,16 +5168,27 @@ final_cost_hashjoin(PlannerInfo *root, HashPath *path,
 	 * because we avoid contaminating the cache with a value that's wrong for
 	 * non-unique-ified paths.
 	 */
-	if (IsA(inner_path, UniquePath))
+	if (RELATION_WAS_MADE_UNIQUE(inner_path->parent, extra->sjinfo,
+								 path->jpath.jointype))
 	{
 		innerbucketsize = 1.0 / virtualbuckets;
-		innermcvfreq = 0.0;
+		innermcvfreq = 1.0 / inner_path_rows_total;
 	}
 	else
 	{
+		List	   *otherclauses;
+
 		innerbucketsize = 1.0;
 		innermcvfreq = 1.0;
-		foreach(hcl, hashclauses)
+
+		/* At first, try to estimate bucket size using extended statistics. */
+		otherclauses = estimate_multivariate_bucketsize(root,
+														inner_path->parent,
+														hashclauses,
+														&innerbucketsize);
+
+		/* Pass through the remaining clauses */
+		foreach(hcl, otherclauses)
 		{
 			RestrictInfo *restrictinfo = lfirst_node(RestrictInfo, hcl);
 			Selectivity thisbucketsize;
@@ -4603,7 +5240,8 @@ final_cost_hashjoin(PlannerInfo *root, HashPath *path,
 
 			if (innerbucketsize > thisbucketsize)
 				innerbucketsize = thisbucketsize;
-			if (innermcvfreq > thismcvfreq)
+			/* Disregard zero for MCV freq, it means we have no data */
+			if (thismcvfreq > 0.0 && innermcvfreq > thismcvfreq)
 				innermcvfreq = thismcvfreq;
 		}
 	}
@@ -4735,10 +5373,24 @@ cost_subplan(PlannerInfo *root, SubPlan *subplan, Plan *plan)
 {
 	QualCost	sp_cost;
 
-	/* Figure any cost for evaluating the testexpr */
+	/*
+	 * Figure any cost for evaluating the testexpr.
+	 *
+	 * Usually, SubPlan nodes are built very early, before we have constructed
+	 * any RelOptInfos for the parent query level, which means the parent root
+	 * does not yet contain enough information to safely consult statistics.
+	 * Therefore, we pass root as NULL here.  cost_qual_eval() is already
+	 * well-equipped to handle a NULL root.
+	 *
+	 * One exception is SubPlan nodes built for the initplans of MIN/MAX
+	 * aggregates from indexes (cf. SS_make_initplan_from_plan).  In this
+	 * case, having a NULL root is safe because testexpr will be NULL.
+	 * Besides, an initplan will by definition not consult anything from the
+	 * parent plan.
+	 */
 	cost_qual_eval(&sp_cost,
 				   make_ands_implicit((Expr *) subplan->testexpr),
-				   root);
+				   NULL);
 
 	if (subplan->useHashTable)
 	{
@@ -4804,6 +5456,7 @@ cost_subplan(PlannerInfo *root, SubPlan *subplan, Plan *plan)
 			sp_cost.per_tuple += plan->startup_cost;
 	}
 
+	subplan->disabled_nodes = plan->disabled_nodes;
 	subplan->startup_cost = sp_cost.startup;
 	subplan->per_call_cost = sp_cost.per_tuple;
 }
@@ -4873,7 +5526,7 @@ cost_rescan(PlannerInfo *root, Path *path,
 				Cost		run_cost = cpu_tuple_cost * path->rows;
 				double		nbytes = relation_byte_size(path->rows,
 														path->pathtarget->width);
-				long		work_mem_bytes = work_mem * 1024L;
+				double		work_mem_bytes = work_mem * (Size) 1024;
 
 				if (nbytes > work_mem_bytes)
 				{
@@ -4900,7 +5553,7 @@ cost_rescan(PlannerInfo *root, Path *path,
 				Cost		run_cost = cpu_operator_cost * path->rows;
 				double		nbytes = relation_byte_size(path->rows,
 														path->pathtarget->width);
-				long		work_mem_bytes = work_mem * 1024L;
+				double		work_mem_bytes = work_mem * (Size) 1024;
 
 				if (nbytes > work_mem_bytes)
 				{
@@ -4934,6 +5587,9 @@ cost_rescan(PlannerInfo *root, Path *path,
  *		preferred since it allows caching of the results.)
  *		The result includes both a one-time (startup) component,
  *		and a per-evaluation component.
+ *
+ * Note: in some code paths root can be passed as NULL, resulting in
+ * slightly worse estimates.
  */
 void
 cost_qual_eval(QualCost *cost, List *quals, PlannerInfo *root)
@@ -5068,7 +5724,7 @@ cost_qual_eval_walker(Node *node, cost_qual_eval_context *context)
 		Node	   *arraynode = (Node *) lsecond(saop->args);
 		QualCost	sacosts;
 		QualCost	hcosts;
-		int			estarraylen = estimate_array_length(arraynode);
+		double		estarraylen = estimate_array_length(context->root, arraynode);
 
 		set_sa_opfuncid(saop);
 		sacosts.startup = sacosts.per_tuple = 0;
@@ -5106,7 +5762,7 @@ cost_qual_eval_walker(Node *node, cost_qual_eval_context *context)
 			 */
 			context->total.startup += sacosts.startup;
 			context->total.per_tuple += sacosts.per_tuple *
-				estimate_array_length(arraynode) * 0.5;
+				estimate_array_length(context->root, arraynode) * 0.5;
 		}
 	}
 	else if (IsA(node, Aggref) ||
@@ -5157,7 +5813,7 @@ cost_qual_eval_walker(Node *node, cost_qual_eval_context *context)
 		context->total.startup += perelemcost.startup;
 		if (perelemcost.per_tuple > 0)
 			context->total.per_tuple += perelemcost.per_tuple *
-				estimate_array_length((Node *) acoerce->arg);
+				estimate_array_length(context->root, (Node *) acoerce->arg);
 	}
 	else if (IsA(node, RowCompareExpr))
 	{
@@ -5177,15 +5833,11 @@ cost_qual_eval_walker(Node *node, cost_qual_eval_context *context)
 			 IsA(node, SQLValueFunction) ||
 			 IsA(node, XmlExpr) ||
 			 IsA(node, CoerceToDomain) ||
-			 IsA(node, NextValueExpr))
+			 IsA(node, NextValueExpr) ||
+			 IsA(node, JsonExpr))
 	{
 		/* Treat all these as having cost 1 */
 		context->total.per_tuple += cpu_operator_cost;
-	}
-	else if (IsA(node, CurrentOfExpr))
-	{
-		/* Report high cost to prevent selection of anything but TID scan */
-		context->total.startup += disable_cost;
 	}
 	else if (IsA(node, SubLink))
 	{
@@ -5240,8 +5892,7 @@ cost_qual_eval_walker(Node *node, cost_qual_eval_context *context)
 	}
 
 	/* recurse into children */
-	return expression_tree_walker(node, cost_qual_eval_walker,
-								  (void *) context);
+	return expression_tree_walker(node, cost_qual_eval_walker, context);
 }
 
 /*
@@ -5311,9 +5962,12 @@ compute_semi_anti_join_factors(PlannerInfo *root,
 	Selectivity jselec;
 	Selectivity nselec;
 	Selectivity avgmatch;
-	SpecialJoinInfo temp_sjinfo;
+	SpecialJoinInfo norm_sjinfo;
 	List	   *joinquals;
 	ListCell   *l;
+
+	SpecialJoinInfo yb_dummy_sjinfo;
+	SpecialJoinInfo *yb_jselec_sjinfo = sjinfo;
 
 	/*
 	 * In an ANTI join, we must ignore clauses that are "pushed down", since
@@ -5337,22 +5991,24 @@ compute_semi_anti_join_factors(PlannerInfo *root,
 		joinquals = restrictlist;
 
 	/*
-	 * YB: The following code was modified to fix a PG bug detailed in #19021.
-	 * Note to PG15 mergers: temp_sjinfo was previously known as "norm_sjinfo".
+	 * YB: eqjoinsel() takes the join type from sjinfo; its jointype argument
+	 * is unused.  So unless sjinfo is a SEMI or ANTI join's, jselec is
+	 * estimated with a dummy semijoin of outerrel to innerrel: the sjinfo of
+	 * an inner_unique join describes an inner or outer join and would give
+	 * that join's own selectivity, not the fraction of outer rows that have
+	 * a match.  A SEMI or ANTI sjinfo is passed as is, because it already
+	 * gives the semijoin selectivity, measured on the semijoin's LHS
+	 * whichever side the path puts outer.
 	 */
-	temp_sjinfo.type = T_SpecialJoinInfo;
-	temp_sjinfo.min_lefthand = outerrel->relids;
-	temp_sjinfo.min_righthand = innerrel->relids;
-	temp_sjinfo.syn_lefthand = outerrel->relids;
-	temp_sjinfo.syn_righthand = innerrel->relids;
-	temp_sjinfo.jointype = (jointype == JOIN_ANTI) ? JOIN_ANTI : JOIN_SEMI;
-	/* we don't bother trying to make the remaining fields valid */
-	temp_sjinfo.lhs_strict = false;
-	temp_sjinfo.delay_upper_joins = false;
-	temp_sjinfo.semi_can_btree = false;
-	temp_sjinfo.semi_can_hash = false;
-	temp_sjinfo.semi_operators = NIL;
-	temp_sjinfo.semi_rhs_exprs = NIL;
+	if (sjinfo == NULL ||
+		(sjinfo->jointype != JOIN_SEMI && sjinfo->jointype != JOIN_ANTI))
+	{
+		init_dummy_sjinfo(&yb_dummy_sjinfo, outerrel->relids,
+						  innerrel->relids);
+		yb_dummy_sjinfo.jointype =
+			(jointype == JOIN_ANTI) ? JOIN_ANTI : JOIN_SEMI;
+		yb_jselec_sjinfo = &yb_dummy_sjinfo;
+	}
 
 	/*
 	 * Get the JOIN_SEMI or JOIN_ANTI selectivity of the join clauses.
@@ -5361,30 +6017,18 @@ compute_semi_anti_join_factors(PlannerInfo *root,
 									joinquals,
 									0,
 									(jointype == JOIN_ANTI) ? JOIN_ANTI : JOIN_SEMI,
-									&temp_sjinfo);
+									yb_jselec_sjinfo);
 
 	/*
 	 * Also get the normal inner-join selectivity of the join clauses.
 	 */
-	temp_sjinfo.type = T_SpecialJoinInfo;
-	temp_sjinfo.min_lefthand = outerrel->relids;
-	temp_sjinfo.min_righthand = innerrel->relids;
-	temp_sjinfo.syn_lefthand = outerrel->relids;
-	temp_sjinfo.syn_righthand = innerrel->relids;
-	temp_sjinfo.jointype = JOIN_INNER;
-	/* we don't bother trying to make the remaining fields valid */
-	temp_sjinfo.lhs_strict = false;
-	temp_sjinfo.delay_upper_joins = false;
-	temp_sjinfo.semi_can_btree = false;
-	temp_sjinfo.semi_can_hash = false;
-	temp_sjinfo.semi_operators = NIL;
-	temp_sjinfo.semi_rhs_exprs = NIL;
+	init_dummy_sjinfo(&norm_sjinfo, outerrel->relids, innerrel->relids);
 
 	nselec = clauselist_selectivity(root,
 									joinquals,
 									0,
 									JOIN_INNER,
-									&temp_sjinfo);
+									&norm_sjinfo);
 
 	/* Avoid leaking a lot of ListCells */
 	if (IS_OUTER_JOIN(jointype))
@@ -5571,19 +6215,8 @@ approx_tuple_count(PlannerInfo *root, JoinPath *path, List *quals)
 	/*
 	 * Make up a SpecialJoinInfo for JOIN_INNER semantics.
 	 */
-	sjinfo.type = T_SpecialJoinInfo;
-	sjinfo.min_lefthand = path->outerjoinpath->parent->relids;
-	sjinfo.min_righthand = path->innerjoinpath->parent->relids;
-	sjinfo.syn_lefthand = path->outerjoinpath->parent->relids;
-	sjinfo.syn_righthand = path->innerjoinpath->parent->relids;
-	sjinfo.jointype = JOIN_INNER;
-	/* we don't bother trying to make the remaining fields valid */
-	sjinfo.lhs_strict = false;
-	sjinfo.delay_upper_joins = false;
-	sjinfo.semi_can_btree = false;
-	sjinfo.semi_can_hash = false;
-	sjinfo.semi_operators = NIL;
-	sjinfo.semi_rhs_exprs = NIL;
+	init_dummy_sjinfo(&sjinfo, path->outerjoinpath->parent->relids,
+					  path->innerjoinpath->parent->relids);
 
 	/* Get the approximate selectivity */
 	foreach(l, quals)
@@ -5774,10 +6407,8 @@ calc_joinrel_size_estimate(PlannerInfo *root,
 						   double outer_rows,
 						   double inner_rows,
 						   SpecialJoinInfo *sjinfo,
-						   List *restrictlist_in)
+						   List *restrictlist)
 {
-	/* This apparently-useless variable dodges a compiler bug in VS2013: */
-	List	   *restrictlist = restrictlist_in;
 	JoinType	jointype = sjinfo->jointype;
 	Selectivity fkselec;
 	Selectivity jselec;
@@ -6134,7 +6765,8 @@ get_foreign_key_join_selectivity(PlannerInfo *root,
 				if (ec && ec->ec_has_const)
 				{
 					EquivalenceMember *em = fkinfo->fk_eclass_member[i];
-					RestrictInfo *rinfo = find_derived_clause_for_ec_member(ec,
+					RestrictInfo *rinfo = find_derived_clause_for_ec_member(root,
+																			ec,
 																			em);
 
 					if (rinfo)
@@ -6480,7 +7112,7 @@ static void
 set_rel_width(PlannerInfo *root, RelOptInfo *rel)
 {
 	Oid			reloid = planner_rt_fetch(rel->relid, root)->relid;
-	int32		tuple_width = 0;
+	int64		tuple_width = 0;
 	bool		have_wholerow_var = false;
 	ListCell   *lc;
 
@@ -6558,7 +7190,7 @@ set_rel_width(PlannerInfo *root, RelOptInfo *rel)
 			 * scanning this rel, so be sure to include it in reltarget->cost.
 			 */
 			PlaceHolderVar *phv = (PlaceHolderVar *) node;
-			PlaceHolderInfo *phinfo = find_placeholder_info(root, phv, false);
+			PlaceHolderInfo *phinfo = find_placeholder_info(root, phv);
 			QualCost	cost;
 
 			tuple_width += phinfo->ph_width;
@@ -6592,7 +7224,7 @@ set_rel_width(PlannerInfo *root, RelOptInfo *rel)
 	 */
 	if (have_wholerow_var)
 	{
-		int32		wholerow_width = MAXALIGN(SizeofHeapTupleHeader);
+		int64		wholerow_width = MAXALIGN(SizeofHeapTupleHeader);
 
 		if (reloid != InvalidOid)
 		{
@@ -6609,7 +7241,7 @@ set_rel_width(PlannerInfo *root, RelOptInfo *rel)
 				wholerow_width += rel->attr_widths[i - rel->min_attr];
 		}
 
-		rel->attr_widths[0 - rel->min_attr] = wholerow_width;
+		rel->attr_widths[0 - rel->min_attr] = clamp_width_est(wholerow_width);
 
 		/*
 		 * Include the whole-row Var as part of the output tuple.  Yes, that
@@ -6618,8 +7250,7 @@ set_rel_width(PlannerInfo *root, RelOptInfo *rel)
 		tuple_width += wholerow_width;
 	}
 
-	Assert(tuple_width >= 0);
-	rel->reltarget->width = tuple_width;
+	rel->reltarget->width = clamp_width_est(tuple_width);
 }
 
 /*
@@ -6637,7 +7268,7 @@ set_rel_width(PlannerInfo *root, RelOptInfo *rel)
 PathTarget *
 set_pathtarget_cost_width(PlannerInfo *root, PathTarget *target)
 {
-	int32		tuple_width = 0;
+	int64		tuple_width = 0;
 	ListCell   *lc;
 
 	/* Vars are assumed to have cost zero, but other exprs do not */
@@ -6648,64 +7279,71 @@ set_pathtarget_cost_width(PlannerInfo *root, PathTarget *target)
 	{
 		Node	   *node = (Node *) lfirst(lc);
 
-		if (IsA(node, Var))
+		tuple_width += get_expr_width(root, node);
+
+		/* For non-Vars, account for evaluation cost */
+		if (!IsA(node, Var))
 		{
-			Var		   *var = (Var *) node;
-			int32		item_width;
-
-			/* We should not see any upper-level Vars here */
-			Assert(var->varlevelsup == 0);
-
-			/* Try to get data from RelOptInfo cache */
-			if (!IS_SPECIAL_VARNO(var->varno) &&
-				var->varno < root->simple_rel_array_size)
-			{
-				RelOptInfo *rel = root->simple_rel_array[var->varno];
-
-				if (rel != NULL &&
-					var->varattno >= rel->min_attr &&
-					var->varattno <= rel->max_attr)
-				{
-					int			ndx = var->varattno - rel->min_attr;
-
-					if (rel->attr_widths[ndx] > 0)
-					{
-						tuple_width += rel->attr_widths[ndx];
-						continue;
-					}
-				}
-			}
-
-			/*
-			 * No cached data available, so estimate using just the type info.
-			 */
-			item_width = get_typavgwidth(var->vartype, var->vartypmod);
-			Assert(item_width > 0);
-			tuple_width += item_width;
-		}
-		else
-		{
-			/*
-			 * Handle general expressions using type info.
-			 */
-			int32		item_width;
 			QualCost	cost;
 
-			item_width = get_typavgwidth(exprType(node), exprTypmod(node));
-			Assert(item_width > 0);
-			tuple_width += item_width;
-
-			/* Account for cost, too */
 			cost_qual_eval_node(&cost, node, root);
 			target->cost.startup += cost.startup;
 			target->cost.per_tuple += cost.per_tuple;
 		}
 	}
 
-	Assert(tuple_width >= 0);
-	target->width = tuple_width;
+	target->width = clamp_width_est(tuple_width);
 
 	return target;
+}
+
+/*
+ * get_expr_width
+ *		Estimate the width of the given expr attempting to use the width
+ *		cached in a Var's owning RelOptInfo, else fallback on the type's
+ *		average width when unable to or when the given Node is not a Var.
+ */
+static int32
+get_expr_width(PlannerInfo *root, const Node *expr)
+{
+	int32		width;
+
+	if (IsA(expr, Var))
+	{
+		const Var  *var = (const Var *) expr;
+
+		/* We should not see any upper-level Vars here */
+		Assert(var->varlevelsup == 0);
+
+		/* Try to get data from RelOptInfo cache */
+		if (!IS_SPECIAL_VARNO(var->varno) &&
+			var->varno < root->simple_rel_array_size)
+		{
+			RelOptInfo *rel = root->simple_rel_array[var->varno];
+
+			if (rel != NULL &&
+				var->varattno >= rel->min_attr &&
+				var->varattno <= rel->max_attr)
+			{
+				int			ndx = var->varattno - rel->min_attr;
+
+				if (rel->attr_widths[ndx] > 0)
+					return rel->attr_widths[ndx];
+			}
+		}
+
+		/*
+		 * No cached data available, so estimate using just the type info.
+		 */
+		width = get_typavgwidth(var->vartype, var->vartypmod);
+		Assert(width > 0);
+
+		return width;
+	}
+
+	width = get_typavgwidth(exprType(expr), exprTypmod(expr));
+	Assert(width > 0);
+	return width;
 }
 
 /*
@@ -6764,12 +7402,20 @@ get_parallel_divisor(Path *path)
 
 /*
  * compute_bitmap_pages
+ *	  Estimate number of pages fetched from heap in a bitmap heap scan.
  *
- * compute number of pages fetched from heap in bitmap heap scan.
+ * 'baserel' is the relation to be scanned
+ * 'bitmapqual' is a tree of IndexPaths, BitmapAndPaths, and BitmapOrPaths
+ * 'loop_count' is the number of repetitions of the indexscan to factor into
+ *		estimates of caching behavior
+ *
+ * If cost_p isn't NULL, the indexTotalCost estimate is returned in *cost_p.
+ * If tuples_p isn't NULL, the tuples_fetched estimate is returned in *tuples_p.
  */
 double
-compute_bitmap_pages(PlannerInfo *root, RelOptInfo *baserel, Path *bitmapqual,
-					 int loop_count, Cost *cost, double *tuple)
+compute_bitmap_pages(PlannerInfo *root, RelOptInfo *baserel,
+					 Path *bitmapqual, double loop_count,
+					 Cost *cost_p, double *tuples_p)
 {
 	Cost		indexTotalCost;
 	Selectivity indexSelectivity;
@@ -6777,7 +7423,7 @@ compute_bitmap_pages(PlannerInfo *root, RelOptInfo *baserel, Path *bitmapqual,
 	double		pages_fetched;
 	double		tuples_fetched;
 	double		heap_pages;
-	long		maxentries;
+	double		maxentries;
 
 	/*
 	 * Fetch total cost of obtaining the bitmap, as well as its total
@@ -6808,7 +7454,7 @@ compute_bitmap_pages(PlannerInfo *root, RelOptInfo *baserel, Path *bitmapqual,
 	 * the bitmap at one time.)
 	 */
 	heap_pages = Min(pages_fetched, baserel->pages);
-	maxentries = tbm_calculate_entries(work_mem * 1024L);
+	maxentries = tbm_calculate_entries(work_mem * (Size) 1024);
 
 	if (loop_count > 1)
 	{
@@ -6859,12 +7505,30 @@ compute_bitmap_pages(PlannerInfo *root, RelOptInfo *baserel, Path *bitmapqual,
 							  (lossy_pages / heap_pages) * baserel->tuples);
 	}
 
-	if (cost)
-		*cost = indexTotalCost;
-	if (tuple)
-		*tuple = tuples_fetched;
+	if (cost_p)
+		*cost_p = indexTotalCost;
+	if (tuples_p)
+		*tuples_p = tuples_fetched;
 
 	return pages_fetched;
+}
+
+/*
+ * compute_gather_rows
+ *	  Estimate number of rows for gather (merge) nodes.
+ *
+ * In a parallel plan, each worker's row estimate is determined by dividing the
+ * total number of rows by parallel_divisor, which accounts for the leader's
+ * contribution in addition to the number of workers.  Accordingly, when
+ * estimating the number of rows for gather (merge) nodes, we multiply the rows
+ * per worker by the same parallel_divisor to undo the division.
+ */
+double
+compute_gather_rows(Path *path)
+{
+	Assert(path->parallel_workers > 0);
+
+	return clamp_row_est(path->rows * get_parallel_divisor(path));
 }
 
 static Cost
@@ -7321,7 +7985,7 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 										  YBFirstLowInvalidAttributeNumber + 1,
 										  baserel_oid);
 
-		while ((bms_index = bms_first_member(attrs)) >= 0)
+		while ((bms_index = bms_next_member(attrs, bms_index)) >= 0)
 		{
 			/* Add 1 byte for null indicator */
 			result_width += 1;
@@ -7357,6 +8021,8 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 
 			result_width += get_attavgwidth(baserel_oid, attnum);
 		}
+
+		bms_free(attrs);
 	}
 
 	/*
@@ -7596,8 +8262,10 @@ void
 yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 				ParamPathInfo *param_info)
 {
+	uint64		enable_mask = PGS_SEQSCAN;
 	Cost		startup_cost = 0;
 	Cost		run_cost = 0;
+	Cost		even_run_cost = 0;
 	int32		tuple_width = 0;
 	Oid			reloid = planner_rt_fetch(baserel->relid, root)->relid;
 	Cardinality	num_blocks;
@@ -7637,11 +8305,6 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 		path->rows = param_info->ppi_rows;
 	else
 		path->rows = baserel->rows;
-
-	if (!enable_seqscan)
-	{
-		startup_cost += disable_cost;
-	}
 
 	/* DocDB costs */
 	/* Compute tuple width */
@@ -7714,8 +8377,12 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 		path->rows = clamp_row_est(path->rows / parallel_divisor);
 	}
 	else
+	{
+		enable_mask |= PGS_CONSIDER_NONPARTIAL;
+
 		yb_get_pagination_metrics(remote_filtered_rows, docdb_result_width,
 								  &num_result_pages, NULL);
+	}
 
 	num_seeks = num_result_pages;
 	num_nexts = (num_result_pages - 1) + (adjusted_baserel_tuples - 1);
@@ -7764,6 +8431,7 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	/* tlist eval costs are paid per output row, not per tuple scanned */
 	startup_cost += path->pathtarget->cost.startup;
 	run_cost += path->pathtarget->cost.per_tuple * path->rows;
+	even_run_cost += path->pathtarget->cost.per_tuple * path->rows;
 
 	path->yb_plan_info.estimated_docdb_result_width = docdb_result_width;
 	path->yb_plan_info.estimated_num_seeks = num_seeks;
@@ -7776,11 +8444,16 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	path->yb_plan_info.estimated_num_bmscan_seeks = 0;
 	path->yb_plan_info.estimated_num_bmscan_result_pages = 0;
 	path->yb_plan_info.first_fetch_limit = first_fetch_limit;
+	path->yb_startup_rows = first_batch_frac * path->rows;
 
 	/* Local filter costs */
 	cost_qual_eval(&qual_cost, local_clauses, root);
 	startup_cost += qual_cost.startup;
 	run_cost += qual_cost.per_tuple * remote_filtered_rows;
+	even_run_cost += qual_cost.per_tuple * remote_filtered_rows;
+
+	path->disabled_nodes =
+		(baserel->pgs_mask & enable_mask) == enable_mask ? 0 : 1;
 
 	/*
 	 * A fractional parallel per-executor page count (< 1) credits negative
@@ -7794,6 +8467,7 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 		run_cost = 0.0;
 	}
 
+	path->yb_even_run_cost = fmin(even_run_cost, run_cost);
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + run_cost;
 }
@@ -7966,7 +8640,7 @@ yb_analyze_conditions_on_current_column(PlannerInfo *root,
 
 			int			in_expr_array_length;
 
-			in_expr_array_length = estimate_array_length(other_operand);
+			in_expr_array_length = estimate_array_length(root, other_operand);
 			if (*strictest_in_expr_array_length > in_expr_array_length)
 			{
 				*strictest_in_expr_array_length = in_expr_array_length;
@@ -9684,6 +10358,7 @@ void
 yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 			  bool partial_path)
 {
+	uint64		enable_mask;
 	IndexOptInfo *index = path->indexinfo;
 	bool		is_primary_index;
 	Oid			index_tablespace_id = index->reltablespace;
@@ -9704,6 +10379,7 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	List	   *qpquals;
 	Cost		startup_cost = 0;
 	Cost		run_cost = 0;
+	Cost		even_run_cost = 0;
 	Selectivity index_conditions_selectivity;
 	Selectivity index_selectivity;
 	Selectivity all_conditions_and_remote_filters_selectivity;
@@ -9764,6 +10440,16 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	Assert(IsA(baserel, RelOptInfo) && IsA(index, IndexOptInfo));
 	Assert(baserel->relid > 0);
 	Assert(baserel->rtekind == RTE_RELATION);
+
+	/*
+	 * is this scan type disabled?  So is a path that does not follow a
+	 * hint's merge= option.
+	 */
+	enable_mask = (index_only ? PGS_INDEXONLYSCAN : PGS_INDEXSCAN)
+		| (partial_path ? 0 : PGS_CONSIDER_NONPARTIAL);
+	path->path.disabled_nodes =
+		((baserel->pgs_mask & enable_mask) == enable_mask &&
+		 !ybShouldPenalizeMergeOption(path)) ? 0 : 1;
 
 	/*
 	 * Distinct index scans are serial: indxpath.c builds no partial variant
@@ -10195,7 +10881,7 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 			 * at 1.0 (most conservative).
 			 */
 			ScalarArrayOpExpr *saop = (ScalarArrayOpExpr *) rinfo->clause;
-			int			alength = estimate_array_length(lsecond(saop->args));
+			double		alength = estimate_array_length(root, lsecond(saop->args));
 
 			if (alength > 1)
 			{
@@ -10734,19 +11420,18 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	path->yb_plan_info.estimated_num_bmscan_prevs = bmscan_num_prevs;
 	path->yb_plan_info.estimated_num_bmscan_result_pages = ybctid_num_pages;
 	path->yb_plan_info.first_fetch_limit = first_fetch_limit;
+	path->path.yb_startup_rows = table_first_batch_frac * path->path.rows;
 
 	/* Local filter costs */
 	cost_qual_eval(&qual_cost, local_clauses, root);
 	startup_cost += qual_cost.startup;
 	run_cost += qual_cost.per_tuple * num_baserel_result_rows;
+	even_run_cost += qual_cost.per_tuple * num_baserel_result_rows;
 
 	/* tlist eval costs are paid per output row, not per tuple scanned */
 	startup_cost += path->path.pathtarget->cost.startup;
 	run_cost += path->path.pathtarget->cost.per_tuple * path->path.rows;
-
-	/* we don't need to check enable_index_onlyscan; indxpath.c does that */
-	if (!enable_indexscan || ybShouldPenalizeMergeOption(path))
-		startup_cost += disable_cost;
+	even_run_cost += path->path.pathtarget->cost.per_tuple * path->path.rows;
 
 	if (path->yb_index_path_info.merge_scan_info)
 	{
@@ -10790,6 +11475,8 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		startup_cost = plain_startup_cost * 1.02;
 		run_cost += Max(merge_cost, 0.02 * plain_total_cost) -
 			0.02 * plain_startup_cost;
+		even_run_cost += Max(merge_cost, 0.02 * plain_total_cost) -
+			0.02 * plain_startup_cost;
 	}
 
 	/*
@@ -10804,6 +11491,7 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		run_cost = 0.0;
 	}
 
+	path->path.yb_even_run_cost = fmin(even_run_cost, run_cost);
 	path->path.startup_cost = startup_cost;
 	path->path.total_cost = startup_cost + run_cost;
 }
@@ -10934,8 +11622,10 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 						  ParamPathInfo *param_info,
 						  Path *bitmapqual, double loop_count)
 {
+	uint64		enable_mask = PGS_BITMAPSCAN;
 	Cost		startup_cost = 0;
 	Cost		run_cost = 0;
+	Cost		even_run_cost = 0;
 	Selectivity indexSelectivity;
 	Cost		indexTotalCost;
 	int32		tuple_width = 0;
@@ -10978,9 +11668,6 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	else
 		path->rows = baserel->rows;
 
-	if (!enable_bitmapscan)
-		startup_cost += disable_cost;
-
 	/* Adjust costing for parallelism, if used. */
 	if (path->parallel_workers > 0)
 	{
@@ -10990,6 +11677,8 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 												parallel_divisor);
 		path->rows = clamp_row_est(path->rows / parallel_divisor);
 	}
+	else
+		enable_mask |= PGS_CONSIDER_NONPARTIAL;
 
 	/* DocDB costs */
 	/* Compute tuple width */
@@ -11006,11 +11695,14 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	if (indexTotalCost > bitmap_exceeded_work_mem_disable_cost)
 	{
 		yb_cost_seqscan(path, root, baserel, param_info);
-		if (path->startup_cost > disable_cost)
-		{
-			path->startup_cost -= disable_cost;
-			path->total_cost -= disable_cost;
-		}
+
+		/*
+		 * yb_cost_seqscan sets disabled_nodes from the sequential scan's
+		 * mask, but the plan node is still a bitmap table scan, so the
+		 * bitmap scan's mask decides.
+		 */
+		path->disabled_nodes =
+			(baserel->pgs_mask & enable_mask) == enable_mask ? 0 : 1;
 		path->startup_cost += startup_cost;
 		path->total_cost += startup_cost;
 		return;
@@ -11172,6 +11864,7 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	path->yb_plan_info.estimated_num_bmscan_nexts = 0;
 	path->yb_plan_info.estimated_num_bmscan_prevs = 0;
 	path->yb_plan_info.first_fetch_limit = 0;
+	path->yb_startup_rows = first_batch_frac * path->rows;
 	/*
 	 * Initialize to -1 to indicate the values are not set.
 	 *
@@ -11186,10 +11879,15 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	cost_qual_eval(&qual_cost, local_clauses, root);
 	startup_cost += qual_cost.startup;
 	run_cost += qual_cost.per_tuple * result_tuples;
+	even_run_cost += qual_cost.per_tuple * result_tuples;
 
 	/* tlist eval costs are paid per output row, not per tuple scanned */
 	startup_cost += path->pathtarget->cost.startup;
 	run_cost += path->pathtarget->cost.per_tuple * path->rows;
+	even_run_cost += path->pathtarget->cost.per_tuple * path->rows;
+
+	path->disabled_nodes =
+		(baserel->pgs_mask & enable_mask) == enable_mask ? 0 : 1;
 
 	/*
 	 * A fractional parallel per-executor page count (< 1) credits negative
@@ -11203,6 +11901,7 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 		run_cost = 0.0;
 	}
 
+	path->yb_even_run_cost = fmin(even_run_cost, run_cost);
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + run_cost;
 }
@@ -11283,7 +11982,7 @@ yb_bnl_outer_skip_rows(PlannerInfo *root, Path *outer_path,
 		outerstartsel =
 			yb_bnl_outer_skip_selectivity(root, (Node *) rinfo->clause,
 										  opathkey->pk_opfamily,
-										  opathkey->pk_strategy,
+										  opathkey->pk_cmptype,
 										  outer_path->parent->relids);
 		if (outerstartsel < 0.0)
 			return 0.0;
@@ -11383,23 +12082,24 @@ yb_init_bnl_workspace(JoinCostWorkspace *workspace, PlannerInfo *root,
  * non-constant LIMIT or OFFSET leaves root->yb_limit_tuples at -1, and no
  * bound is modeled at all.
  *
- * A scan running under a Limit node has its first read request trimmed to
- * LIMIT count + OFFSET (nodeLimit.c stores the sum in
- * yb_exec_params.plan_limit and pg_doc_op.cc SetRequestPrefetchLimit sizes
- * the first request from it; any later page reverts to the default fetch
- * size, see PgsqlReadOp::PrepareNextRequest), unless one of the executor's
- * cancellation rules applies.  Each rule clears plan_limit, and each check
- * below mirrors one:
+ * A scan running under a Limit node has its first fetch trimmed to
+ * LIMIT count + OFFSET, unless one of the executor's cancellation rules
+ * applies.  Each rule clears plan_limit, and each check below mirrors one:
  *
- * - a Limit with a known bound (root->yb_limit_tuples) and no grouping,
- *   aggregation, window function or set-returning function above the scan
- *   (nodeAgg.c clears the bound; the others consume the whole input before
- *   producing).  DISTINCT passes: a Unique over the path's own ordering
- *   keeps the bound, but only the first request is trimmed, so the trim
- *   counts only when the input's duplication (rows per distinct group over
- *   the path's rows; duplicates are adjacent in sorted input) leaves the
- *   bound's rows all distinct.  Otherwise the Unique pulls a default-sized
- *   second page and the untrimmed costing is the closer estimate.
+ * - a Limit with a known bound (root->yb_limit_tuples).
+ * - no grouping, aggregation, window function or set-returning function
+ *   above the scan: nodeAgg.c clears the bound, and the others consume the
+ *   whole input before producing.
+ * - DISTINCT: a Unique over the path's own ordering keeps the bound, but
+ *   only the first fetch is trimmed.  The trim is modeled when that
+ *   fetch is expected to give the Unique all the rows it needs, that
+ *   is, when the rows up to the bound are all distinct at the path's rows
+ *   per group (duplicates are adjacent in sorted input).  Otherwise the
+ *   Unique pulls a default-sized second fetch and the untrimmed costing is
+ *   the closer estimate.  A group estimate within 1% of the path's rows
+ *   is taken as one row per group: for several DISTINCT columns the
+ *   estimate falls a little short of the rows even where every row is
+ *   distinct.
  * - serial only: a parallel range is fetched whole, with the row and size
  *   limits lifted, regardless of any LIMIT
  *   (yb_scan_apply_next_parallel_range).
@@ -11409,30 +12109,45 @@ yb_init_bnl_workspace(JoinCostWorkspace *workspace, PlannerInfo *root,
  *   before pulling its input (nodeSort.c), so the bound reaches the scan
  *   only when this path needs no sort.  An Incremental Sort on a presorted
  *   prefix keeps the bound but must read past it to close its last group,
- *   again pulling a default-sized second page, so it is treated the same
+ *   again pulling a default-sized second fetch, so it is treated the same
  *   way.  A path whose uniqkeys already satisfy the DISTINCT (a distinct
  *   index scan) gets no Sort for the DISTINCT in either scan direction, so
  *   only the ORDER BY's sort_pathkeys have to be satisfied.
  * - not parameterized: the inner side of a (batched) nested loop sizes its
  *   own requests; its LIMIT interaction is the join's to model.
  *
- * The bound only sizes the first response's share of the row-proportional
+ * The bound only sizes the first batch's share of the row-proportional
  * costs (yb_charge_startup_cost_by_first_batch); the scan is still
  * costed as a full pull, matching PostgreSQL's convention that the consumer
  * (cost_limit) prices an early stop.  Pricing the trim into total_cost here
  * too would double-count the savings.  Leaving the later, default-sized
- * pages in run_cost also matches the executor: only the first request
+ * fetches in run_cost also matches the executor: only the first fetch
  * carries the bound.
  */
 static Cardinality
 yb_first_fetch_limit(PlannerInfo *root, Path *path, bool has_local_quals)
 {
-	Query	   *parse = root->parse;
-
-	if (root->yb_limit_tuples <= 0 ||
-		path->parallel_workers > 0 ||
+	if (path->parallel_workers > 0 ||
 		has_local_quals ||
 		path->param_info != NULL)
+		return 0.0;
+
+	return yb_plan_limit_bound(root, path);
+}
+
+/*
+ * yb_plan_limit_bound
+ *	  The row bound the LIMIT clause puts on a path with the given path's
+ *	  ordering (LIMIT count + OFFSET), or 0 when the plan above the path
+ *	  clears the bound.  These are the rules of yb_first_fetch_limit that do
+ *	  not depend on the scan itself.
+ */
+static Cardinality
+yb_plan_limit_bound(PlannerInfo *root, Path *path)
+{
+	Query	   *parse = root->parse;
+
+	if (root->yb_limit_tuples <= 0)
 		return 0.0;
 
 	if (!pathkeys_contained_in(root->query_pathkeys, path->pathkeys) &&
@@ -11458,7 +12173,8 @@ yb_first_fetch_limit(PlannerInfo *root, Path *path, bool has_local_quals)
 		Cardinality	needed_rows = root->yb_limit_tuples * path->rows /
 			fmax(ngroups, 1.0);
 
-		if (clamp_row_est(needed_rows) > root->yb_limit_tuples)
+		if (clamp_row_est(needed_rows) > root->yb_limit_tuples &&
+			ngroups < 0.99 * path->rows)
 			return 0.0;
 	}
 
@@ -11662,4 +12378,442 @@ yb_batched_clauses(PlannerInfo *root, RelOptInfo *rel, List *clauses,
 	pfree(rows_scale);
 
 	return result;
+}
+
+/*
+ * yb_count_scan_relations
+ *	  Count the relations the given path tree scans: each table, and each
+ *	  index that a scan of the table uses.
+ *
+ * A parallel worker starts with empty catalog caches, so each of these costs
+ * it a relcache build against the master before its first fetch.  An index
+ * is a relation of its own: a worker reads about as much of the catalog for
+ * the index as for the table.  Only the partitions left after plan-time pruning
+ * are in the tree; run-time pruning is not modeled.
+ *
+ * A path that has inputs counts what its inputs count.  The switch has the
+ * path types that can be below a Gather and scan a relation or have an input.
+ * Any other type counts nothing.
+ */
+static int
+yb_count_scan_relations(Path *path)
+{
+	int			count = 0;
+	ListCell   *lc;
+
+	if (path == NULL)
+		return 0;
+
+	switch (nodeTag(path))
+	{
+		case T_Path:
+		case T_ForeignPath:
+			if (path->parent->rtekind == RTE_RELATION)
+				count = 1;
+			break;
+		case T_IndexPath:
+			/* the table and the index */
+			count = 2;
+			break;
+		case T_BitmapHeapPath:
+			count = 1 +
+				yb_count_bitmap_indexes(((BitmapHeapPath *) path)->bitmapqual);
+			break;
+		case T_YbBitmapTablePath:
+			count = 1 +
+				yb_count_bitmap_indexes(((YbBitmapTablePath *) path)->bitmapqual);
+			break;
+		case T_TidPath:
+		case T_TidRangePath:
+			count = 1;
+			break;
+		case T_AppendPath:
+			foreach(lc, ((AppendPath *) path)->subpaths)
+				count += yb_count_scan_relations((Path *) lfirst(lc));
+			break;
+		case T_MergeAppendPath:
+			foreach(lc, ((MergeAppendPath *) path)->subpaths)
+				count += yb_count_scan_relations((Path *) lfirst(lc));
+			break;
+		case T_HashPath:
+		case T_MergePath:
+		case T_NestPath:
+			count = yb_count_scan_relations(((JoinPath *) path)->outerjoinpath) +
+				yb_count_scan_relations(((JoinPath *) path)->innerjoinpath);
+			break;
+		case T_AggPath:
+			count = yb_count_scan_relations(((AggPath *) path)->subpath);
+			break;
+		case T_GroupPath:
+			count = yb_count_scan_relations(((GroupPath *) path)->subpath);
+			break;
+		case T_GroupingSetsPath:
+			count = yb_count_scan_relations(((GroupingSetsPath *) path)->subpath);
+			break;
+		case T_IncrementalSortPath:
+			count = yb_count_scan_relations(((IncrementalSortPath *) path)->spath.subpath);
+			break;
+		case T_LimitPath:
+			count = yb_count_scan_relations(((LimitPath *) path)->subpath);
+			break;
+		case T_MaterialPath:
+			count = yb_count_scan_relations(((MaterialPath *) path)->subpath);
+			break;
+		case T_MemoizePath:
+			count = yb_count_scan_relations(((MemoizePath *) path)->subpath);
+			break;
+		case T_MinMaxAggPath:
+			/* one scan for each aggregate, run as an initplan */
+			foreach(lc, ((MinMaxAggPath *) path)->mmaggregates)
+				count += yb_count_scan_relations(lfirst_node(MinMaxAggInfo, lc)->path);
+			break;
+		case T_ProjectSetPath:
+			count = yb_count_scan_relations(((ProjectSetPath *) path)->subpath);
+			break;
+		case T_ProjectionPath:
+			count = yb_count_scan_relations(((ProjectionPath *) path)->subpath);
+			break;
+		case T_SortPath:
+			count = yb_count_scan_relations(((SortPath *) path)->subpath);
+			break;
+		case T_SubqueryScanPath:
+			count = yb_count_scan_relations(((SubqueryScanPath *) path)->subpath);
+			break;
+		case T_UniquePath:
+			count = yb_count_scan_relations(((UniquePath *) path)->subpath);
+			break;
+		default:
+			break;
+	}
+
+	return count;
+}
+
+/*
+ * yb_count_bitmap_indexes
+ *	  Count the index scans under the bitmapqual of a bitmap scan.
+ */
+static int
+yb_count_bitmap_indexes(Path *bitmapqual)
+{
+	int			count = 0;
+	ListCell   *lc;
+
+	if (IsA(bitmapqual, BitmapAndPath))
+	{
+		foreach(lc, ((BitmapAndPath *) bitmapqual)->bitmapquals)
+			count += yb_count_bitmap_indexes((Path *) lfirst(lc));
+	}
+	else if (IsA(bitmapqual, BitmapOrPath))
+	{
+		foreach(lc, ((BitmapOrPath *) bitmapqual)->bitmapquals)
+			count += yb_count_bitmap_indexes((Path *) lfirst(lc));
+	}
+	else
+		count = 1;
+
+	return count;
+}
+
+/*
+ * yb_parallel_catalog_setup_cost
+ *	  Startup cost of the catalog data the workers of a Gather or Gather
+ *	  Merge load before their first fetch.
+ *
+ * A worker is a new backend, so its catalog caches start empty.  Without
+ * catalog preloading, a worker builds a relcache entry for every table and
+ * index its plan opens, each a few round trips to the master, and the charge
+ * is per relation of the plan.
+ *
+ * Where a new backend preloads its caches (YbCatalogPreloadRequired), a
+ * worker repeats the preload this backend did, and its plan's relations are
+ * in the caches by then.  The delay follows what is preloaded: the relations,
+ * attributes and statistics rows of the database, and the function names
+ * when pg_proc is preloaded.  This backend's own preload counted them, and a
+ * count, unlike the time the preload took, depends only on what the catalog
+ * held then.  A cache that was not preloaded counts nothing.  A minimal
+ * preload leaves user relations out, so both charges apply.
+ *
+ * The preload terms are scaled with yb_parallel_setup_cost_per_relation, so
+ * that setting it to 0 removes the whole charge.  The workers load
+ * concurrently, so the delay before the first tuple grows less than in
+ * proportion to the number of workers.  The part of the delay that grows
+ * with the number of workers is not charged.
+ *
+ * Without YB a worker reads the catalog from shared buffers, and there is no
+ * charge.
+ */
+static Cost
+yb_parallel_catalog_setup_cost(Path *subpath)
+{
+	Cost		cost = 0;
+	bool		preload;
+
+	if (!IsYugaByteEnabled())
+		return 0;
+
+	preload = YbCatalogPreloadRequired();
+	if (preload)
+	{
+		double		relations = YbGetCatalogCachePreloadedRows(RELOID);
+		double		attributes = YbGetCatalogCachePreloadedRows(ATTNUM);
+		double		statistics = YbGetCatalogCachePreloadedRows(STATRELATTINH);
+		double		proc_names = YbGetCatalogCachePreloadedLists(PROCOID);
+		Cost		preload_cost;
+
+		preload_cost = YB_PARALLEL_PRELOAD_COST_BASE +
+			YB_PARALLEL_PRELOAD_COST_PER_RELATION * relations +
+			YB_PARALLEL_PRELOAD_COST_PER_ATTRIBUTE * attributes +
+			YB_PARALLEL_PRELOAD_COST_PER_STATISTIC * statistics +
+			YB_PARALLEL_PRELOAD_COST_PER_PROC_NAME_PAIR *
+			proc_names * proc_names / 2;
+
+		cost += preload_cost * yb_parallel_setup_cost_per_relation /
+			YB_DEFAULT_PARALLEL_SETUP_COST_PER_RELATION;
+	}
+
+	if (!preload || YbUseMinimalCatalogCachesPreload())
+		cost += yb_parallel_setup_cost_per_relation *
+			yb_count_scan_relations(subpath);
+
+	return cost;
+}
+
+/*
+ * yb_worker_rows_before_leader_reads
+ *	  The number of rows a worker under the given Gather or Gather Merge
+ *	  produces before the leader can read any of them.
+ *
+ * A worker puts its rows in a tuple queue, and the leader sees the rows in
+ * the queue only once they fill a quarter of it or the worker finishes
+ * (tqueue.c sends without force_flush, see shm_mq_sendv).  A worker therefore
+ * produces enough rows to fill a quarter of the queue, or all of its rows,
+ * before the leader can read the first of them.
+ *
+ * A worker finishes before filling a quarter of the queue, after LIMIT count
+ * + OFFSET rows, only when the executor gives the Gather or Gather Merge the
+ * LIMIT's bound (ExecSetTupleBound).  The bound passes through no node that
+ * can discard or combine rows, and a LIMIT WITH TIES sets none.  The Gather
+ * or Gather Merge must therefore be above the whole scan/join tree, either at
+ * the topmost scan/join rel or at an upper rel, with no DISTINCT above it.
+ * The Gather of a set operation does not count: the node that removes the
+ * duplicates or the Sort of the query's ORDER BY can be above it.  A Sort,
+ * grouping, aggregates, window functions or set-returning functions above the
+ * path stop the bound as well, and yb_plan_limit_bound returns 0 for those.
+ */
+static double
+yb_worker_rows_before_leader_reads(PlannerInfo *root, Path *gather_path,
+								   Path *subpath)
+{
+	/* a quarter of PARALLEL_TUPLE_QUEUE_SIZE (execParallel.c) */
+	const double queue_bytes = 65536 / 4;
+
+	/* a minimal tuple's header and the queue's length word */
+	double		tuple_bytes = subpath->pathtarget->width + 24;
+	double		rows = ceil(queue_bytes / tuple_bytes);
+	RelOptInfo *rel = gather_path->parent;
+
+	if (root->parse->distinctClause == NIL &&
+		root->parse->setOperations == NULL &&
+		root->parse->limitOption != LIMIT_OPTION_WITH_TIES &&
+		(IS_UPPER_REL(rel) || bms_equal(rel->relids, root->all_query_rels)))
+	{
+		Cardinality limit_bound = yb_plan_limit_bound(root, gather_path);
+
+		if (limit_bound > 0 && limit_bound < rows)
+			rows = limit_bound;
+	}
+
+	return fmin(rows, subpath->rows);
+}
+
+/*
+ * yb_path_startup_rows
+ *	  The number of the path's rows that the path's startup_cost pays for
+ *	  (yb_startup_rows), looking through the path types that pass the number
+ *	  of their subpath on without storing it.
+ *
+ * A nested loop returns the join rows of an outer row before it reads the
+ * next outer row, so it passes on the number of its outer side.  A batched
+ * nested loop does not: it reads a batch of outer rows before it returns a
+ * row.
+ */
+Cardinality
+yb_path_startup_rows(Path *path)
+{
+	switch (nodeTag(path))
+	{
+		case T_ProjectionPath:
+			return yb_path_startup_rows(((ProjectionPath *) path)->subpath);
+		case T_NestPath:
+			{
+				/* The join rows of the outer side's rows. */
+				Path	   *outer_path = ((NestPath *) path)->jpath.outerjoinpath;
+
+				if (yb_is_nestloop_batched((NestPath *) path) ||
+					outer_path->rows <= 0)
+					return 0.0;
+				return yb_path_startup_rows(outer_path) *
+					path->rows / outer_path->rows;
+			}
+		case T_UniquePath:
+			{
+				/* The subpath's rows less their share of the duplicates. */
+				Path	   *subpath = ((UniquePath *) path)->subpath;
+
+				if (subpath->rows <= 0)
+					return 0.0;
+				return yb_path_startup_rows(subpath) *
+					path->rows / subpath->rows;
+			}
+		default:
+			return path->yb_startup_rows;
+	}
+}
+
+/*
+ * yb_path_even_run_cost
+ *	  The part of the path's run cost that is spread evenly over all of the
+ *	  path's rows (yb_even_run_cost), looking through the same path types as
+ *	  yb_path_startup_rows.  Those add their own work for each row to the
+ *	  run cost of their subpath.  For a nested loop, that work includes the
+ *	  scans of the inner side, and the subpath is the outer side.
+ */
+Cost
+yb_path_even_run_cost(Path *path)
+{
+	Path	   *subpath;
+
+	switch (nodeTag(path))
+	{
+		case T_ProjectionPath:
+			subpath = ((ProjectionPath *) path)->subpath;
+			break;
+		case T_NestPath:
+			if (yb_is_nestloop_batched((NestPath *) path))
+				return 0.0;
+			subpath = ((NestPath *) path)->jpath.outerjoinpath;
+			break;
+		case T_UniquePath:
+			subpath = ((UniquePath *) path)->subpath;
+			break;
+		default:
+			return path->yb_even_run_cost;
+	}
+
+	return yb_path_even_run_cost(subpath) +
+		(path->total_cost - path->startup_cost) -
+		(subpath->total_cost - subpath->startup_cost);
+}
+
+/*
+ * yb_run_cost_for_rows
+ *	  The part of a path's run cost that producing its first 'rows' rows
+ *	  takes, for a path of path_rows rows whose startup cost pays for
+ *	  startup_rows of them.
+ *
+ * even_run_cost is the part of the run cost that is spread evenly over all
+ * of the path's rows: what PostgreSQL does for each row, such as local
+ * filters and the target list.  The rest of the run cost is the storage work
+ * for the rows after the first startup_rows, so it is spread over those later
+ * rows only.
+ */
+Cost
+yb_run_cost_for_rows(Cost run_cost, Cost even_run_cost, double path_rows,
+					 double startup_rows, double rows)
+{
+	double		later_rows = path_rows - startup_rows;
+	Cost		cost;
+
+	if (path_rows <= 0)
+		return 0.0;
+
+	even_run_cost = fmax(fmin(even_run_cost, run_cost), 0.0);
+	cost = even_run_cost * fmin(rows, path_rows) / path_rows;
+	if (rows > startup_rows && later_rows > 0)
+		cost += (run_cost - even_run_cost) *
+			fmin(rows - startup_rows, later_rows) / later_rows;
+
+	return cost;
+}
+
+/*
+ * yb_cost_append_for_one_partition
+ *	  Redo the costs of cost_append() for an Append whose rescans each run at
+ *	  most one subpath.
+ *
+ * Unlike cost_append(), which sums the subpaths, this charges the Append one
+ * subpath when the executor's partition pruning leaves at most one of them to
+ * each rescan (yb_exec_pruning_leaves_one_subpath).  Pruning does so when the
+ * join clauses of the path's parameterization equate the whole partition key
+ * with values of the outer row, so summing the subpaths charges a nested loop
+ * every partition of its inner table for each outer row.
+ *
+ * Which subpath a rescan runs depends on the values of the parameters, so
+ * the subpaths are averaged, each weighted by the tuples of its partition:
+ * the rescans are assumed to reach the partitions in proportion to their
+ * sizes.  A partition that no rescan reaches is therefore still charged its
+ * share.
+ *
+ * A batched Append is left as cost_append() costs it, because the keys of one
+ * batch can be in several partitions.
+ */
+void
+yb_cost_append_for_one_partition(PlannerInfo *root, AppendPath *apath)
+{
+	RelOptInfo *rel = apath->path.parent;
+	ParamPathInfo *param_info = apath->path.param_info;
+	List	   *prunequal;
+	double		total_tuples = 0;
+	double		rows = 0;
+	Cost		startup_cost = 0;
+	Cost		total_cost = 0;
+	ListCell   *lc;
+
+	if (!enable_partition_pruning ||
+		param_info == NULL || param_info->ppi_clauses == NIL ||
+		YB_PATH_NEEDS_BATCHED_RELS(&apath->path))
+		return;
+
+	/* cost_append() costs an ordered or parallel-aware Append its own way. */
+	if (apath->path.pathkeys != NIL || apath->path.parallel_aware)
+		return;
+
+	foreach(lc, apath->subpaths)
+	{
+		Path	   *subpath = (Path *) lfirst(lc);
+
+		/* The weights need the tuples of one partition for each subpath. */
+		if (subpath->parent->part_scheme != NULL)
+			return;
+
+		total_tuples += subpath->parent->tuples;
+	}
+
+	/* The clauses that create_append_plan() passes for run-time pruning. */
+	prunequal = list_concat(extract_actual_clauses(rel->baserestrictinfo,
+												   false),
+							get_actual_clauses(param_info->ppi_clauses));
+	if (!yb_exec_pruning_leaves_one_subpath(root, rel, apath->subpaths,
+											prunequal))
+		return;
+
+	foreach(lc, apath->subpaths)
+	{
+		Path	   *subpath = (Path *) lfirst(lc);
+		double		weight;
+
+		weight = (total_tuples > 0)
+			? subpath->parent->tuples / total_tuples
+			: 1.0 / list_length(apath->subpaths);
+
+		rows += weight * subpath->rows;
+		startup_cost += weight * subpath->startup_cost;
+		total_cost += weight * subpath->total_cost;
+	}
+
+	apath->path.rows = clamp_row_est(rows);
+	apath->path.startup_cost = startup_cost;
+	apath->path.total_cost = total_cost +
+		cpu_tuple_cost * APPEND_CPU_COST_MULTIPLIER * apath->path.rows;
 }

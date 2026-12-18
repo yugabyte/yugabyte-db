@@ -8,9 +8,9 @@ SELECT * FROM yb_cacheinfo();
         4 | AMOPSTRATEGY               |   2602 |   2653 |     4 |    2 |    3 |    4 |    5 |       64
         5 | AMPROCNUM                  |   2603 |   2655 |     4 |    2 |    3 |    4 |    5 |       16
         6 | ATTNAME                    |   1249 |   2658 |     2 |    1 |    2 |    0 |    0 |       32
-        7 | ATTNUM                     |   1249 |   2659 |     2 |    1 |    6 |    0 |    0 |      128
-        8 | AUTHMEMMEMROLE             |   1261 |   2695 |     2 |    2 |    1 |    0 |    0 |        8
-        9 | AUTHMEMROLEMEM             |   1261 |   2694 |     2 |    1 |    2 |    0 |    0 |        8
+        7 | ATTNUM                     |   1249 |   2659 |     2 |    1 |    5 |    0 |    0 |      128
+        8 | AUTHMEMMEMROLE             |   1261 |   2695 |     3 |    3 |    2 |    4 |    0 |        8
+        9 | AUTHMEMROLEMEM             |   1261 |   2694 |     3 |    2 |    3 |    4 |    0 |        8
        10 | AUTHNAME                   |   1260 |   2676 |     1 |    2 |    0 |    0 |    0 |        8
        11 | AUTHOID                    |   1260 |   2677 |     1 |    1 |    0 |    0 |    0 |        8
        12 | CASTSOURCETARGET           |   2605 |   2661 |     2 |    2 |    3 |    0 |    0 |      256
@@ -85,7 +85,8 @@ SELECT * FROM yb_cacheinfo();
        81 | USERMAPPINGOID             |   1418 |    174 |     1 |    1 |    0 |    0 |    0 |        2
        82 | USERMAPPINGUSERSERVER      |   1418 |    175 |     2 |    2 |    3 |    0 |    0 |        2
        83 | YBTABLEGROUPOID            |   8036 |   8037 |     1 |    1 |    0 |    0 |    0 |        4
-       84 | YBCONSTRAINTRELIDTYPIDNAME |   2606 |   2665 |     3 |    8 |    9 |    2 |    0 |       16
+       84 | YBCONSTRAINTRELIDTYPIDNAME |   2606 |   2665 |     3 |    9 |   10 |    2 |    0 |       16
        85 | EXTENSIONOID               |   3079 |   3080 |     1 |    1 |    0 |    0 |    0 |        2
-(86 rows)
+       86 | EXTENSIONNAME              |   3079 |   3081 |     1 |    2 |    0 |    0 |    0 |        2
+(87 rows)
 

@@ -26,7 +26,7 @@ yba provider k8s create -n <provider-name> --type gke \
 ```
       --type string               [Required] Kubernetes cloud type. Allowed values: aks, eks, gke, custom.
       --image-registry string     [Optional] Kubernetes Image Registry. (default "quay.io/yugabyte/yugabyte")
-      --pull-secret-file string   [Required] Kuberenetes Pull Secret File Path.
+      --pull-secret-file string   [Optional] Kuberenetes Pull Secret File Path. Required when the image registry is private, such as the default quay.io/yugabyte/yugabyte.
       --kubeconfig-file string    [Optional] Kuberenetes Config File Path.
       --storage-class string      [Optional] Kubernetes Storage Class.
       --region stringArray        [Required] Region associated with the Kubernetes provider. Minimum number of required regions = 1. Provide the following double colon (::) separated fields as key-value pairs: "region-name=<region-name>::config-file-path=<path-for-the-kubernetes-region-config-file>::storage-class=<storage-class>::cert-manager-cluster-issuer=<cert-manager-cluster-issuer>::cert-manager-issuer=<cert-manager-issuer>::domain=<domain>::namespace=<namespace>::pod-address-template=<pod-address-template>::overrides-file-path=<path-for-file-contanining-overrides>". Region name is a required key-value. Config File Path, Storage Class, Cert Manager Cluster Issuer, Cert Manager Issuer, Domain, Namespace, Pod Address Template and Overrides File Path are optional. Each region needs to be added using a separate --region flag.

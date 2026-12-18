@@ -3,6 +3,8 @@
 package com.yugabyte.yw.api.v2;
 
 import static com.yugabyte.yw.commissioner.tasks.NodeExporterSidecarTestUtil.SUPPORTED_VERSION;
+import static com.yugabyte.yw.common.AssertHelper.assertBadRequest;
+import static com.yugabyte.yw.common.AssertHelper.assertErrorResponse;
 import static com.yugabyte.yw.common.AssertHelper.assertPlatformException;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -696,6 +698,10 @@ public class SupportBundleApiControllerTest extends FakeDBApplication {
   public void testCreateSupportBundleWithoutSpecsPassesValidation() {
     ObjectNode body = Json.newObject();
     body.set("components", Json.newArray().add("UniverseLogs"));
+    body.put("custom_bash_scripts_enabled", true);
+    body.put("custom_ysql_queries_enabled", true);
+    body.put("custom_ycql_queries_enabled", true);
+    body.put("ybadmin_commands_enabled", true);
 
     Result result = createSupportBundle(customer.getUuid(), universe.getUniverseUUID(), body);
     assertEquals(OK, result.status());
@@ -707,6 +713,109 @@ public class SupportBundleApiControllerTest extends FakeDBApplication {
             .map(spec -> spec.getParams().get(0))
             .collect(Collectors.toList()));
     assertFalse(bundleData.bashComponentSpecs.isEmpty());
+    assertFalse(bundleData.ysqlComponentSpecs.isEmpty());
+    assertFalse(bundleData.ycqlComponentSpecs.isEmpty());
+    assertFalse(bundleData.ybAdminComponentSpecs.isEmpty());
+  }
+
+  /** The script groups are off unless flagged, even when components names their types. */
+  @Test
+  public void testCreateSupportBundleWithoutSpecsOrFlagsLeavesOutTheScriptGroups() {
+    ObjectNode body = Json.newObject();
+    body.set(
+        "components",
+        Json.newArray()
+            .add("UniverseLogs")
+            .add("BashComponent")
+            .add("YSQLComponent")
+            .add("YCQLComponent")
+            .add("YbAdminComponent"));
+
+    Result result = createSupportBundle(customer.getUuid(), universe.getUniverseUUID(), body);
+    assertEquals(OK, result.status());
+
+    SupportBundleFormDataV2 bundleData = submittedBundleData();
+    assertEquals(EnumSet.of(ComponentType.FilesComponent), bundleData.components);
+    assertTrue(isEmpty(bundleData.bashComponentSpecs));
+    assertTrue(isEmpty(bundleData.ysqlComponentSpecs));
+    assertTrue(isEmpty(bundleData.ycqlComponentSpecs));
+    assertTrue(isEmpty(bundleData.ybAdminComponentSpecs));
+  }
+
+  @Test
+  public void testCreateSupportBundleWithoutSpecsTakesOnlyTheFlaggedGroups() {
+    ObjectNode body = Json.newObject();
+    body.set("components", Json.newArray().add("UniverseLogs"));
+    body.put("custom_bash_scripts_enabled", true);
+    body.put("custom_ysql_queries_enabled", false);
+    body.put("ybadmin_commands_enabled", true);
+
+    Result result = createSupportBundle(customer.getUuid(), universe.getUniverseUUID(), body);
+    assertEquals(OK, result.status());
+
+    SupportBundleFormDataV2 bundleData = submittedBundleData();
+    assertEquals(
+        EnumSet.of(
+            ComponentType.FilesComponent,
+            ComponentType.BashComponent,
+            ComponentType.YbAdminComponent),
+        bundleData.components);
+    assertFalse(bundleData.bashComponentSpecs.isEmpty());
+    assertFalse(bundleData.ybAdminComponentSpecs.isEmpty());
+    assertTrue(isEmpty(bundleData.ysqlComponentSpecs));
+    assertTrue(isEmpty(bundleData.ycqlComponentSpecs));
+  }
+
+  /** A request with specs, as the CLI sends, keeps them whatever the flags say. */
+  @Test
+  public void testCreateSupportBundleWithSpecsIgnoresTheGroupFlags() {
+    ObjectNode body = Json.newObject();
+    body.set("components", Json.newArray().add("BashComponent"));
+    body.set(
+        "bash_component_specs",
+        Json.newArray()
+            .add(filesSpecJson("collect_top_ps_pmap_stats", "collect_top_ps_pmap_stats")));
+    body.put("custom_bash_scripts_enabled", false);
+    body.put("custom_ysql_queries_enabled", true);
+
+    Result result = createSupportBundle(customer.getUuid(), universe.getUniverseUUID(), body);
+    assertEquals(OK, result.status());
+
+    SupportBundleFormDataV2 bundleData = submittedBundleData();
+    assertEquals(EnumSet.of(ComponentType.BashComponent), bundleData.components);
+    assertEquals(
+        List.of("collect_top_ps_pmap_stats"),
+        bundleData.bashComponentSpecs.stream()
+            .map(spec -> spec.getComponentName())
+            .collect(Collectors.toList()));
+    assertTrue(isEmpty(bundleData.ysqlComponentSpecs));
+  }
+
+  /** Group types without their flags leave nothing to collect: a 400, not an empty bundle. */
+  @Test
+  public void testCreateSupportBundleWithOnlyUnflaggedGroupsIsRejected() {
+    ObjectNode body = Json.newObject();
+    body.set("components", Json.newArray().add("BashComponent").add("YSQLComponent"));
+
+    Result result =
+        assertPlatformException(
+            () -> createSupportBundle(customer.getUuid(), universe.getUniverseUUID(), body));
+    assertBadRequest(result, "custom_bash_scripts_enabled");
+  }
+
+  @Test
+  public void testEstimateSupportBundleSizeWithNothingToCollectIsRejected() {
+    ObjectNode body = Json.newObject();
+    body.set("components", Json.newArray());
+
+    Result result =
+        assertPlatformException(
+            () -> estimateSupportBundleSize(customer.getUuid(), universe.getUniverseUUID(), body));
+    assertBadRequest(result, "Nothing to collect");
+  }
+
+  private static boolean isEmpty(List<?> specs) {
+    return specs == null || specs.isEmpty();
   }
 
   @Test
@@ -1024,6 +1133,37 @@ public class SupportBundleApiControllerTest extends FakeDBApplication {
     assertEquals(
         YBA_ESTIMATE_SCRIPT_SIZE,
         data.get(SupportBundleV2EstimateRegistry.YBA_NODE_KEY).get("ApplicationLogs").asLong());
+  }
+
+  /**
+   * The estimate fills the specs as create does. No node is reachable here, so each flag shows in
+   * the status: a group type alone has nothing to collect without its flag, and its group with it.
+   */
+  @Test
+  public void testEstimateSupportBundleSizeAppliesEachGroupFlag() {
+    Map.of(
+            "BashComponent", "custom_bash_scripts_enabled",
+            "YSQLComponent", "custom_ysql_queries_enabled",
+            "YCQLComponent", "custom_ycql_queries_enabled",
+            "YbAdminComponent", "ybadmin_commands_enabled")
+        .forEach(
+            (type, flag) -> {
+              ObjectNode body = Json.newObject();
+              body.set("components", Json.newArray().add(type));
+
+              Result without =
+                  assertPlatformException(
+                      () ->
+                          estimateSupportBundleSize(
+                              customer.getUuid(), universe.getUniverseUUID(), body));
+              assertEquals(type, BAD_REQUEST, without.status());
+              assertErrorResponse(without, "Nothing to collect");
+
+              body.put(flag, true);
+              Result with =
+                  estimateSupportBundleSize(customer.getUuid(), universe.getUniverseUUID(), body);
+              assertEquals(type, OK, with.status());
+            });
   }
 
   @Test
