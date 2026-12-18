@@ -918,5 +918,123 @@ void TableSchemaVerificationTask::PerformAbort() {
   Shutdown();
 }
 
+// --- PublicationVerificationTask ---
+
+PublicationVerificationTask::PublicationVerificationTask(
+    CatalogManager& catalog_manager, std::shared_ptr<CdcsdkPublicationDdlStateInfo> ddl_state,
+    const TransactionMetadata& transaction, std::function<void(Result<bool>)> complete_callback,
+    SysCatalogTable* sys_catalog, std::shared_future<client::YBClient*> client_future,
+    rpc::Messenger& messenger, const LeaderEpoch& epoch)
+    : MultiStepCatalogEntityTask(
+          catalog_manager.GetValidateEpochFunc(), *catalog_manager.AsyncTaskPool(), messenger,
+          *ddl_state, epoch),
+      PollTransactionStatusBase(transaction, std::move(client_future), ddl_state->id()),
+      catalog_manager_(catalog_manager),
+      ddl_state_(std::move(ddl_state)),
+      sys_catalog_(*sys_catalog) {
+  completion_callback_ = [this,
+                          complete_callback = std::move(complete_callback)](const Status& status) {
+    if (!status.ok()) {
+      complete_callback(status);
+    } else {
+      complete_callback(committed_);
+    }
+  };
+}
+
+void PublicationVerificationTask::CreateAndStartTask(
+    CatalogManager& catalog_manager, std::shared_ptr<CdcsdkPublicationDdlStateInfo> ddl_state,
+    const TransactionMetadata& transaction, std::function<void(Result<bool>)> complete_callback,
+    SysCatalogTable* sys_catalog, std::shared_future<client::YBClient*> client_future,
+    rpc::Messenger& messenger, const LeaderEpoch& epoch) {
+  auto task = std::make_shared<PublicationVerificationTask>(
+      catalog_manager, std::move(ddl_state), transaction, std::move(complete_callback), sys_catalog,
+      std::move(client_future), messenger, epoch);
+  task->Start();
+}
+
+Status PublicationVerificationTask::FirstStep() {
+  // Schedule verify transaction with some delay.
+  this->ScheduleNextStepWithDelay(
+      [this] { return VerifyTransaction(); }, "VerifyTransaction",
+      MonoDelta::FromMilliseconds(FLAGS_ysql_transaction_bg_task_wait_ms));
+  return Status::OK();
+}
+
+void PublicationVerificationTask::TransactionPending() {
+  this->ScheduleNextStep([this] { return VerifyTransaction(); }, "VerifyTransaction");
+}
+
+Status PublicationVerificationTask::ValidateRunnable() {
+  RETURN_NOT_OK(MultiStepCatalogEntityTask::ValidateRunnable());
+  // The tserver's commit/abort report may have resolved the record already.
+  const auto state = ddl_state_->LockForRead()->pb.state();
+  SCHECK(
+      !ddl_state_->deleted() && (state == SysCdcsdkPublicationDdlStateEntryPB::IN_PROGRESS ||
+                                 state == SysCdcsdkPublicationDdlStateEntryPB::AWAITING_COMMIT),
+      IllegalState, Format("Publication DDL $0 is already resolved", ddl_state_->id()));
+  return Status::OK();
+}
+
+void PublicationVerificationTask::FinishPollTransaction() {
+  ScheduleNextStep(
+      std::bind(&PublicationVerificationTask::CheckPublication, this), "CheckPublication");
+}
+
+Status PublicationVerificationTask::CheckPublication() {
+  SysCdcsdkPublicationDdlStateEntryPB pb;
+  {
+    auto l = ddl_state_->LockForRead();
+    pb = l->pb;
+  }
+
+  // A finished transaction's status cannot tell an applied commit from an abort, so look for the
+  // DDL's effect in the catalog instead. The DDL is atomic: finding any one of its changes means
+  // all of them committed.
+  const auto database_oid = VERIFY_RESULT(GetPgsqlDatabaseOid(pb.namespace_id()));
+  const auto publications = VERIFY_RESULT(sys_catalog_.ReadPgPublicationInfo(database_oid));
+  const auto publication =
+      std::find_if(publications.begin(), publications.end(), [&pb](const auto& oid_and_info) {
+        return oid_and_info.second.pub_name == pb.publication_name();
+      });
+  committed_ = false;
+  if (publication != publications.end()) {
+    // The RPC refuses a DDL with no tables to add.
+    DCHECK(!pb.table_id_to_add().empty());
+    // Compare relation oids, which a table rewrite keeps, not DocDB ids, which it changes. #15576
+    // is not on this branch, so a TRUNCATE (allowed with enable_truncate_cdcsdk_table) deletes the
+    // old DocDB table at once, even while a slot has it, and its id is not found here. If that
+    // holds for every table the DDL added, the DDL is taken as aborted even if it committed. The
+    // undo then only touches those deleted tables, which the drop removes from the streams anyway.
+    std::vector<PgOid> relation_oids_to_add;
+    for (const auto& table_id : pb.table_id_to_add()) {
+      if (const auto table = catalog_manager_.GetTableInfo(table_id)) {
+        relation_oids_to_add.push_back(VERIFY_RESULT(table->GetPgTableOid()));
+      }
+    }
+    const auto members = VERIFY_RESULT(sys_catalog_.ReadPgPublicationRelInfo(database_oid));
+    if (const auto it = members.find(publication->first); it != members.end()) {
+      committed_ = std::ranges::any_of(relation_oids_to_add, [&it](PgOid relation_oid) {
+        return std::ranges::find(it->second, relation_oid) != it->second.end();
+      });
+    }
+  }
+
+  LOG(INFO) << "The transaction of publication DDL " << ddl_state_->id() << " has finished, "
+            << (committed_ ? "committed" : "aborted") << " according to the catalog";
+  Complete();
+  return Status::OK();
+}
+
+void PublicationVerificationTask::TaskCompleted(const Status& status) {
+  MultiStepCatalogEntityTask::TaskCompleted(status);
+  Shutdown();
+}
+
+void PublicationVerificationTask::PerformAbort() {
+  MultiStepCatalogEntityTask::PerformAbort();
+  Shutdown();
+}
+
 }  // namespace master
 }  // namespace yb

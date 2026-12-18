@@ -821,7 +821,8 @@ Result<string> SysCatalogTool::ReadIntoString(const ReadFilters& filters) {
       RETURN_NOT_OK(WritePBDescriptor(*master::SysRowEntry::descriptor()));
 
       for (int type = master::SysRowEntryType_MIN; type <= master::SysRowEntryType_MAX; ++type) {
-        if (type != SysRowEntryType::UNKNOWN) {
+        // IsValid skips the numbers SysRowEntryType reserves.
+        if (type != SysRowEntryType::UNKNOWN && master::SysRowEntryType_IsValid(type)) {
           RETURN_NOT_OK(WriteEntryDescriptor(static_cast<SysRowEntryType>(type)));
         }
       }
@@ -1185,7 +1186,8 @@ struct DumpArguments {
 unique_ptr<OptionsDescription> DumpOptions() {
   string types;
   for (int type = master::SysRowEntryType_MIN; type <= master::SysRowEntryType_MAX; ++type) {
-    if (type != SysRowEntryType::UNKNOWN) {
+    // IsValid skips the numbers SysRowEntryType reserves.
+    if (type != SysRowEntryType::UNKNOWN && master::SysRowEntryType_IsValid(type)) {
       types += (types.empty() ? " " : ", ");
       types += master::SysRowEntryType_Name(static_cast<SysRowEntryType>(type));
     }

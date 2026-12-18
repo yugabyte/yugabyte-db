@@ -1,0 +1,132 @@
+// Copyright (c) YugabyteDB, Inc.
+
+package com.yugabyte.yw.commissioner;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.yugabyte.yw.common.FakeDBApplication;
+import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.PlatformScheduler;
+import com.yugabyte.yw.common.YsqlQueryExecutor;
+import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
+import com.yugabyte.yw.forms.RunQueryFormData;
+import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.Provider;
+import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.queries.QueryHelper;
+import io.ebean.DB;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Captor;
+import org.mockito.Mock;
+import org.mockito.junit.MockitoJUnitRunner;
+import play.libs.Json;
+
+@RunWith(MockitoJUnitRunner.class)
+public class SlowQueriesAggregatorTest extends FakeDBApplication {
+
+  @Mock QueryHelper mockQueryHelper;
+  @Mock YsqlQueryExecutor mockYsqlQueryExecutor;
+  @Mock RuntimeConfGetter mockConfGetter;
+  @Mock PlatformScheduler mockPlatformScheduler;
+  @Captor ArgumentCaptor<List<String>> insertsCaptor;
+
+  private SlowQueriesAggregator slowQueriesAggregator;
+  private Universe universe;
+
+  @Before
+  public void setUp() {
+    slowQueriesAggregator =
+        new SlowQueriesAggregator(
+            mockQueryHelper, mockYsqlQueryExecutor, mockConfGetter, mockPlatformScheduler);
+    Customer customer = ModelFactory.testCustomer();
+    Provider provider = ModelFactory.awsProvider(customer);
+    universe = ModelFactory.createFromConfig(provider, "slow-queries-universe", "r1-az1-1-1");
+    when(mockConfGetter.getConfForScope(
+            any(Universe.class), eq(UniverseConfKeys.slowQueryDisableAggregation)))
+        .thenReturn(true);
+  }
+
+  private void enableAggregationForTestUniverse() {
+    when(mockConfGetter.getConfForScope(universe, UniverseConfKeys.slowQueryDisableAggregation))
+        .thenReturn(false);
+  }
+
+  @Test
+  public void testStoredQueryTextCannotEndItsLiteral() throws SQLException {
+    enableAggregationForTestUniverse();
+    when(mockConfGetter.getConfForScope(universe, UniverseConfKeys.slowQueryRetentionDays))
+        .thenReturn(7);
+    // The same RunQueryFormData is reused for each query, so record the query at each call.
+    List<String> setupQueries = new ArrayList<>();
+    when(mockYsqlQueryExecutor.executeQueryInNodeShell(any(), any(), any()))
+        .thenAnswer(
+            invocation -> {
+              setupQueries.add(invocation.<RunQueryFormData>getArgument(1).getQuery());
+              return Json.newObject();
+            });
+    // pg_stat_statements replaces constants with $n, but keeps utility statements such as DO
+    // and comments as written, so stored query text can contain $$, ' and \.
+    String queryText = "DO $$ BEGIN PERFORM pg_sleep(1); END $$ /* it's a \\ */";
+    String databaseName = "db's $$ \\";
+    when(mockQueryHelper.slowQueries(universe))
+        .thenReturn(slowQueriesResponse(queryText, databaseName));
+
+    slowQueriesAggregator.scheduleRunner();
+
+    verify(mockYsqlQueryExecutor)
+        .executeQueryBatchInNodeShell(any(), any(), insertsCaptor.capture(), any());
+    try (Connection connection = DB.getDefault().dataSource().getConnection()) {
+      connection.setAutoCommit(false);
+      try (Statement statement = connection.createStatement()) {
+        statement.execute(setupQueries.get(0));
+        for (String insert : insertsCaptor.getValue()) {
+          statement.execute(insert);
+        }
+        try (ResultSet rows =
+            statement.executeQuery("SELECT query, database FROM slow_queries_data")) {
+          assertTrue(rows.next());
+          assertEquals(queryText, rows.getString("query"));
+          assertEquals(databaseName, rows.getString("database"));
+          assertFalse(rows.next());
+        }
+      } finally {
+        connection.rollback();
+      }
+    }
+  }
+
+  private static ObjectNode slowQueriesResponse(String queryText, String databaseName) {
+    ObjectNode query = Json.newObject();
+    query.put("dbid", "1");
+    query.put("userid", "2");
+    query.put("queryid", "3");
+    query.put("query", queryText);
+    query.put("datname", databaseName);
+    query.put("P99", "1.0");
+    query.put("rows", "1");
+    query.put("calls", "1");
+    query.put("mean_time", "1.0");
+    ObjectNode ysql = Json.newObject();
+    ysql.set("queries", Json.newArray().add(query));
+    ObjectNode response = Json.newObject();
+    response.set("ysql", ysql);
+    return response;
+  }
+}
