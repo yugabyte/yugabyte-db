@@ -89,4 +89,10 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
+
+  // Wrap instead of truncating: this string is longer than the cell, and it is meant to be copied.
+  td.smart-driver-connection {
+    white-space: normal;
+    word-break: break-all;
+  }
 }
