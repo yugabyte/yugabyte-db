@@ -1213,6 +1213,8 @@ static od_frontend_status_t od_frontend_remote_server(od_relay_t *relay,
 	case KIWI_BE_READY_FOR_QUERY: {
 		is_ready_for_query = 1;
 		od_backend_ready(server, data, size);
+		/* YB: The client is idle from the end of its command. */
+		client->time_last_active = machine_time_us();
 
 		if (is_deploy)
 			server->deploy_sync--;
@@ -2550,9 +2552,15 @@ static bool yb_paused_client_disconnected(od_client_t *client,
  * covers clients without a server attached, which is the usual idle state with
  * transaction pooling.
  */
-static bool yb_client_idle_session_timed_out(od_client_t *client,
-					     od_server_t *server)
+static bool yb_client_idle_session_timed_out(od_client_t *client)
 {
+	/*
+	 * Not the loop's local server: it is only refreshed after the next client
+	 * event, so after a detach it points at a server the pool may have given
+	 * to another client.
+	 */
+	od_server_t *server = client->server;
+
 	if (client->yb_idle_session_timeout_us == 0)
 		return false;
 
@@ -2608,7 +2616,7 @@ static od_frontend_status_t od_frontend_remote(od_client_t *client)
 	for (;;) {
 		for (;;) {
 			/* YB */
-			if (yb_client_idle_session_timed_out(client, server)) {
+			if (yb_client_idle_session_timed_out(client)) {
 				od_log(&instance->logger, "shutdown", client,
 				       server,
 				       "drop client connection on idle_session_timeout %" PRIu64
