@@ -225,7 +225,7 @@ node_exporter is installed when a node is provisioned. To install the new versio
 
 ### YugabyteDB Anywhere provisions the nodes
 
-Use [Reprovision universe nodes](../../manage-deployments/reprovision-nodes/). YugabyteDB Anywhere stops the database processes on one node, provisions the node again, starts the processes, and then moves to the next node. Provisioning re-applies all host setup (OS settings, packages, and node agent), not only node_exporter.
+Use [Reprovision universe nodes](../../manage-deployments/reprovision-nodes/). For each node, YugabyteDB Anywhere checks that the node is safe to take down, stops the database processes, provisions the node again, starts the processes, and waits for the servers to be ready before it moves to the next node. Provisioning re-applies all host setup (OS settings, packages, and node agent), not only node_exporter.
 
 Reprovision one node first. If it succeeds, reprovision the rest.
 
@@ -317,7 +317,7 @@ curl -sk -H "X-AUTH-YW-API-TOKEN: $TOKEN" "$YBA/api/v1/customers/$CUUID/universe
   | jq -r '.universeDetails.nodeDetailsSet[] | "\(.cloudInfo.region)\t\(.cloudInfo.az)\t\(.nodeName)"' | sort
 ```
 
-The reprovision API doesn't support canary upgrade options; it ignores fields it doesn't recognize and reprovisions every node in `nodeNames`.
+The reprovision API doesn't support canary upgrades. Don't add `canaryUpgradeConfig` (used for software upgrades) to the request: the API ignores fields it doesn't recognize, and reprovisions every node in `nodeNames` without pausing.
 
   {{% /tab %}}
 
