@@ -686,9 +686,16 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
         thrown(
             PlatformServiceException.class,
             containsString("USE_GCP_IAM gives YBA no credentials for this bucket")));
-    // Nothing reached the bucket.
-    verify(((StubbedCustomerConfigValidator) customerConfigValidator).gcpStorage, never())
-        .create(any(), any(byte[].class));
+    // The check ran before any bucket probe.
+    verify(mockGCPUtil, never()).validateOnBucket(any(), any(), any(), any(), anyBoolean());
+  }
+
+  /** The credentials check does not refuse the edit of a saved config. */
+  @Test
+  public void testValidateDataContent_Storage_GCS_IamWithoutHostCredentialsSavedConfigSkipsCheck() {
+    when(mockGCPUtil.hostHasGcpCredentials()).thenReturn(false);
+    // Returning normally proves the credentials check did not stop the edit.
+    customerConfigValidator.validateConfig(createGcsIamConfig(false), createGcsIamConfig(false));
   }
 
   @Test

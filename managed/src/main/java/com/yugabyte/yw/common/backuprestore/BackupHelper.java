@@ -883,18 +883,18 @@ public class BackupHelper {
    * there. Without this, its HA standby on AWS, once promoted, calls GCS with no identity
    * ("Anonymous caller"). The backup, restore and deletion paths pass every copy they read the
    * bucket with through here. An edit of the config does not: CustomerConfigStorageGCSValidator
-   * checks the bucket with YBA's own identity, so on such a YBA the edit is refused until Federated
-   * IAM is turned on for the config. The storage checks before a backup, a restore or a deletion
-   * (applyCrossCloudFederationAudience, validateStorageConfigOnBackup, and the restore's success
-   * marker and file checks) leave the audience blank, so GCPUtil makes no call to GCS for them, as
-   * for any unresolved federation config. The YBC success marker then counts as present, so a
-   * restore takes the YBC path. That is the only path such a config has: yb_backup.py reads GCS
-   * only with a service account key (GCS_CREDENTIALS_JSON), which the config does not have, so it
-   * can neither make nor restore a yb_backup.py backup. The deletion itself
-   * (applyCrossCloudFederationFromBackup) and YBA's own backups (applyYbaFederatedIdentity)
-   * federate with an entry. Only YBA reads the flag, never the DB nodes. A config that also has a
-   * service account key is left as it is, as the flag cannot be turned on for it either (see
-   * CustomerConfigStorageGCSValidator).
+   * refuses it, with its credentials check for a new config and its bucket check, made with YBA's
+   * own identity, for a saved one, until Federated IAM is turned on for the config. The storage
+   * checks before a backup, a restore or a deletion (applyCrossCloudFederationAudience,
+   * validateStorageConfigOnBackup, and the restore's success marker and file checks) leave the
+   * audience blank, so GCPUtil makes no call to GCS for them, as for any unresolved federation
+   * config. The YBC success marker then counts as present, so a restore takes the YBC path. That is
+   * the only path such a config has: yb_backup.py reads GCS only with a service account key
+   * (GCS_CREDENTIALS_JSON), which the config does not have, so it can neither make nor restore a
+   * yb_backup.py backup. The deletion itself (applyCrossCloudFederationFromBackup) and YBA's own
+   * backups (applyYbaFederatedIdentity) federate with an entry. Only YBA reads the flag, never the
+   * DB nodes. A config that also has a service account key is left as it is, as the flag cannot be
+   * turned on for it either (see CustomerConfigStorageGCSValidator).
    */
   private void federateGcpIamOnAws(CustomerConfigData configData, ConfigIdentity configIdentity) {
     if (!(configData instanceof CustomerConfigStorageGCSData)) {
