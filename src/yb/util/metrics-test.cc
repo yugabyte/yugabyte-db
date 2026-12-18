@@ -65,6 +65,7 @@ using namespace std::literals;
 DECLARE_int32(metrics_retirement_age_ms);
 DECLARE_bool(TEST_pause_flush_aggregated_metrics);
 DECLARE_bool(TEST_enable_sync_points);
+DECLARE_string(metric_node_name);
 
 namespace yb {
 
@@ -255,6 +256,8 @@ TEST_F(MetricsTest, AggregationTest) {
     entity_attr["table_name"] = table_id;
     entity_attr["table_id"] = table_id + "_id";
     entity_attr["table_type"] = "PGSQL_TABLE_TYPE";
+    // Each table is in its own database, so no two tables share a database_oid.
+    entity_attr["database_oid"] = table_id + "_db_oid";
     auto entity = METRIC_ENTITY_tablet.Instantiate(&registry_, tablet_id, entity_attr);
 
     // Test SUM aggregation
@@ -328,6 +331,7 @@ TEST_F(MetricsTest, AggregationTest) {
     attributes["metric_type"] = "tablet";
     attributes["table_id"] = "table_1_id";
     attributes["table_name"] = "table_1";
+    attributes["database_oid"] = "table_1_db_oid";
     CheckPreStoredAndScrapeTimeAttributes(writer, "table_1_id", attributes, attributes);
 
     CheckPreAggreatedAndScrapeTimeValues(writer, kSumGaugeName, "table_2_id", 15, std::nullopt);
@@ -335,6 +339,7 @@ TEST_F(MetricsTest, AggregationTest) {
     CheckPreAggreatedAndScrapeTimeValues(writer, kSumCounterName, "table_2_id", 15, std::nullopt);
     attributes["table_id"] = "table_2_id";
     attributes["table_name"] = "table_2";
+    attributes["database_oid"] = "table_2_db_oid";
     CheckPreStoredAndScrapeTimeAttributes(writer, "table_2_id", attributes, attributes);
   }
   {
@@ -386,10 +391,17 @@ TEST_F(MetricsTest, AggregationTest) {
         writer, kMaxGaugeName, kServerLevelAggregationId, std::nullopt, 10);
     CheckPreAggreatedAndScrapeTimeValues(
         writer, kSumCounterName, kServerLevelAggregationId, 34, std::nullopt);
-    MetricEntity::AttributeMap attributes;
-    attributes["metric_type"] = "tablet";
-    CheckPreStoredAndScrapeTimeAttributes(
-        writer, kServerLevelAggregationId, attributes, attributes);
+    // A server level aggregate spans tables and databases, so it keeps none of their labels. The
+    // match is exact so that a label added to table and tablet entities cannot leak into it.
+    const MetricEntity::AttributeMap server_level_attributes{
+        {"exported_instance", FLAGS_metric_node_name}, {"metric_type", "tablet"}};
+    ASSERT_EQ(
+        registry_.TEST_metrics_aggregator()->TEST_GetAttributesForAggregationId(
+            "tablet", kServerLevelAggregationId),
+        server_level_attributes);
+    ASSERT_EQ(
+        writer.TEST_GetAttributesForAggregationId("tablet", kServerLevelAggregationId),
+        server_level_attributes);
   }
   {
     // Check pre-aggregated values of metrics are maintain correctly after

@@ -501,6 +501,7 @@ void ConvertToServerLevelAttributes(MetricEntity::AttributeMap* non_server_level
   non_server_level_attributes->erase("table_name");
   non_server_level_attributes->erase("table_type");
   non_server_level_attributes->erase("namespace_name");
+  non_server_level_attributes->erase("database_oid");
 }
 
 void AssertAttributesMatchExpectation(
