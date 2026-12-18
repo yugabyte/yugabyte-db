@@ -21,7 +21,12 @@ YB_TEST_DIR="$YB_SRC/src/postgres/src/test/yb_subscription"
 PG_TEST_DIR="$YB_SRC/src/postgres/src/test/subscription"
 PERL_LIB="$YB_SRC/src/postgres/src/test/perl"
 
-export PATH="${PG_PUBLISHER_PSQL_PATH%/*}:${YB_YSQLSH_PATH%/*}:$PATH"
+# Put the directories of the clients the caller named first on PATH.  Only a
+# value with a directory in it: an empty PATH entry means the current directory.
+for client in "${YB_YSQLSH_PATH:-}" "${PG_PUBLISHER_PSQL_PATH:-}"; do
+	case "$client" in */*) PATH="${client%/*}:$PATH" ;; esac
+done
+export PATH
 export PG_PUBLISHER_CONNSTR="$PG_CONN"
 export PG_PUBLISHER_PSQL_PATH="$PG_PSQL"
 export YB_SUBSCRIBER_CONNSTR="$YB_CONN"
@@ -133,8 +138,10 @@ resolve()
 tests=()
 if [ $# -eq 0 ]; then
 	for f in "$PG_TEST_DIR"/t/*.pl; do
-		case "$(basename "$f")" in
-			yb.port.*) ;;
+		b=$(basename "$f")
+		case "$b" in
+			# Run in its upstream file's place, by resolve, unless that is gone.
+			yb.port.*) [ -f "$PG_TEST_DIR/t/${b#yb.port.}" ] || tests+=("$f") ;;
 			yb.orig.*) tests+=("$f") ;;
 			*) tests+=("$(resolve "$f")") ;;
 		esac

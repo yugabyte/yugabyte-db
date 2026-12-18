@@ -160,6 +160,9 @@ sub _rollback_prepared
 # failure that is invisible, because errors are ignored here by design.  The
 # recreated public schema is given PostgreSQL's default owner and ACL so that
 # permission tests (027_nosuperuser) see what a fresh database would give them.
+# Database-level settings go too, since they outlive the schemas: 230 sets
+# wal_sender_timeout with ALTER DATABASE, and a run that died before resetting
+# it would leave every later test with a 3s timeout.
 sub _clean_db_contents
 {
 	my ($role, $db) = @_;
@@ -181,6 +184,10 @@ END \$\$;
 CREATE SCHEMA public;
 ALTER SCHEMA public OWNER TO pg_database_owner;
 GRANT USAGE ON SCHEMA public TO PUBLIC;
+DO \$\$
+BEGIN
+	EXECUTE format('ALTER DATABASE %I RESET ALL', current_database());
+END \$\$;
 SQL
 	return;
 }
@@ -195,10 +202,13 @@ sub _drop_orphaned_origins
 {
 	my ($role, $db) = @_;
 	_run_sql($role, $db,
+		# CASE, not AND: AND does not keep the cast from running on a name the
+		# pattern rejects, and one bad cast fails the whole statement.
 		"SELECT pg_replication_origin_drop(roname) FROM pg_replication_origin
-		  WHERE roname ~ '^pg_[0-9]+'
-		    AND split_part(roname, '_', 2)::oid
-		        NOT IN (SELECT oid FROM pg_subscription)");
+		  WHERE CASE WHEN roname ~ '^pg_[0-9]+(_|\$)'
+		             THEN split_part(roname, '_', 2)::oid
+		                  NOT IN (SELECT oid FROM pg_subscription)
+		        END");
 	return;
 }
 
@@ -373,6 +383,14 @@ for my $role ('pub', 'sub')
 	next unless _base_connstr($role);
 	_drop_subscriptions($role, $_)
 	  for _existing_test_dbs($role), @{ $own_dbs{$role} // [] };
+}
+# Otherwise a suffixed database's slots wait for a test that asks for its node
+# (030, 100), and hold back the publisher's retention until then.  $TEST_DB's go
+# in _reset_db below.
+for my $role ('pub', 'sub')
+{
+	next unless _base_connstr($role);
+	_drop_slots($role, $_) for grep { $_ ne $TEST_DB } _existing_test_dbs($role);
 }
 for my $role ('pub', 'sub')
 {
