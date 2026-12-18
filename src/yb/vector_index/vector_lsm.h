@@ -387,8 +387,8 @@ class VectorLSM {
       EXCLUDES(mutex_);
 
   // Marks chunk, whose manifest update was just written, as in the manifest, and merges it into
-  // the chunk before it when both are frontiers only, see MergeFrontiersOnlyChunks. Returns true
-  // when the manifest holds vector_index_max_manifest_updates updates since its last reset.
+  // the chunk before it as MergeFrontiersOnlyChunks does. Returns true when the manifest holds
+  // vector_index_max_manifest_updates updates since its last reset.
   [[nodiscard]] bool MarkChunkInManifest(const ImmutableChunkPtr& chunk) EXCLUDES(mutex_);
 
   // The next chunk on disk to add to the manifest. Releases the manifest when there is none.
@@ -398,7 +398,8 @@ class VectorLSM {
   ImmutableChunkPtr OnDiskChunkToManifest() const REQUIRES(mutex_);
 
   // Replaces chunk, just added to the manifest, and the chunk before it with one chunk, when both
-  // are frontiers only. Their manifest records stay, and Open collapses them the same way.
+  // are frontiers only and ready for compaction. Their manifest records stay, and Open collapses
+  // them the same way.
   void MergeFrontiersOnlyChunks(const ImmutableChunkPtr& chunk) REQUIRES(mutex_);
 
   // Rewrites the manifest as a single reset update of the chunks in it, in a new file, and returns
