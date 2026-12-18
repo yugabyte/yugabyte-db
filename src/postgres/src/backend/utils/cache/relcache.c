@@ -9382,6 +9382,22 @@ YbComputeIndexExprOrPredicateAttrs(Bitmapset **indexattrs,
 
 	pull_varattnos_min_attr(indexNode, 1, indexattrs, attr_offset + 1);
 
+	/*
+	 * A whole-row reference reads every column, so an update of any column can
+	 * change the index entry (cf. HeapDetermineColumnsInfo).
+	 */
+	if (bms_is_member(InvalidAttrNumber - attr_offset, *indexattrs))
+	{
+		Relation	rel = RelationIdGetRelation(indexDesc->rd_index->indrelid);
+		int			natts = RelationGetNumberOfAttributes(rel);
+
+		RelationClose(rel);
+		*indexattrs = bms_del_member(*indexattrs,
+									 InvalidAttrNumber - attr_offset);
+		for (AttrNumber attno = 1; attno <= natts; attno++)
+			*indexattrs = bms_add_member(*indexattrs, attno - attr_offset);
+	}
+
 	pfree((void *) datum_str);
 }
 
