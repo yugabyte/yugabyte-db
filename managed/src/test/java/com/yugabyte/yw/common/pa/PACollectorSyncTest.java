@@ -174,7 +174,12 @@ public class PACollectorSyncTest extends FakeDBApplication {
       PACollector collector = registerCollector(server);
       AeonIntegration integration = createIntegration("aeon-prod");
       UUID oldKey = integration.currentKey().get().getId();
-      integration.setRotationRequested(true);
+      // Created 20 days ago with a 30-day lifetime: past half, so the tick replaces it.
+      integration
+          .getIngestKeys()
+          .get(0)
+          .setCreateTime(Date.from(Instant.now().minus(Duration.ofDays(20))))
+          .setExpiryTime(Date.from(Instant.now().plus(Duration.ofDays(10))));
       integration.update();
       registerUniverse(collector, integration);
       UUID newKey = UUID.randomUUID();
@@ -194,7 +199,6 @@ public class PACollectorSyncTest extends FakeDBApplication {
       AeonIntegration stored = AeonIntegration.get(customer.getUuid(), integration.getUuid()).get();
       assertThat(stored.getIngestKeys().size(), equalTo(1));
       assertThat(stored.currentKey().get().getId(), equalTo(newKey));
-      assertFalse(stored.isRotationRequested());
       assertThat(stored.getLastError(), nullValue());
     }
   }
@@ -207,7 +211,12 @@ public class PACollectorSyncTest extends FakeDBApplication {
       PACollector collector = registerCollector(server);
       AeonIntegration integration = createIntegration("aeon-prod");
       UUID oldKey = integration.currentKey().get().getId();
-      integration.setRotationRequested(true);
+      // Created 20 days ago with a 30-day lifetime: past half, so the tick replaces it.
+      integration
+          .getIngestKeys()
+          .get(0)
+          .setCreateTime(Date.from(Instant.now().minus(Duration.ofDays(20))))
+          .setExpiryTime(Date.from(Instant.now().plus(Duration.ofDays(10))));
       integration.update();
       registerUniverse(collector, integration);
       ybmMints(UUID.randomUUID(), "integration-key-2");
@@ -236,17 +245,17 @@ public class PACollectorSyncTest extends FakeDBApplication {
     }
   }
 
-  /** A delete is finished by the tick: off the collectors, keys revoked, then gone. */
+  /** A delete is finished by the tick: off the collectors, then gone. */
   @Test
   public void testADeletedIntegrationIsCleanedUpAndRemoved() throws Exception {
     try (MockWebServer server = new MockWebServer()) {
       server.start();
       registerCollector(server);
       AeonIntegration integration = createIntegration("aeon-prod");
-      UUID key = integration.currentKey().get().getId();
+      // As the API leaves it: keys revoked, marked DELETING.
+      integration.getIngestKeys().clear();
       integration.setState(AeonIntegration.State.DELETING);
       integration.update();
-      ybmRevokes();
 
       server.enqueue(new MockResponse().setBody(EMPTY_LIST));
       server.enqueue(new MockResponse().setResponseCode(204));
@@ -257,7 +266,7 @@ public class PACollectorSyncTest extends FakeDBApplication {
       assertThat(delete.getMethod(), equalTo("DELETE"));
       assertThat(
           delete.getPath(), containsString("/api/v2/export-configs/" + integration.getUuid()));
-      verify(mockApiHelper).postHttpRequest(contains(key + "/revoke"), any(), anyMap(), any());
+      verify(mockApiHelper, never()).postHttpRequest(any(), any(), anyMap(), any());
       assertTrue(AeonIntegration.get(customer.getUuid(), integration.getUuid()).isEmpty());
     }
   }

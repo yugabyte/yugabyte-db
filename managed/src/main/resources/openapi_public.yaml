@@ -119,18 +119,12 @@ paths:
       summary: Create an Aeon integration
       description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
         version 2026.2.0.0 that could change.</b></p>Connect to a YugabyteDB Anywhere
-        integration in YugabyteDB Aeon with its service key.
+        integration in YugabyteDB Aeon with its service key, and
 
-        YugabyteDB Anywhere mints the first integration key in the background, within
-        a minute; until
+        mint the first integration key with it. Register a universe in online mode
+        against the
 
-        then no universe can be registered against the integration, and last_error
-        says why minting
-
-        failed. Register a universe in online mode against the integration to send
-        its Perf Advisor
-
-        data there.
+        integration to send its Perf Advisor data there.
 
         '
       tags:
@@ -141,12 +135,14 @@ paths:
         '200':
           $ref: '#/components/responses/AeonIntegrationResp'
         '400':
-          description: Invalid input
+          description: Invalid input, or YugabyteDB Aeon refused the service key
+        '409':
+          description: YugabyteDB Aeon refused another integration key. Also returned
+            while a request with the same Idempotency-Key is still in progress.
         '500':
           description: Server error
-        '409':
-          description: Conflict. Also returned while a request with the same Idempotency-Key
-            is still in progress.
+        '503':
+          description: YugabyteDB Aeon cannot be reached
         '422':
           description: The Idempotency-Key was already used for a different request
       security:
@@ -223,10 +219,13 @@ paths:
         version 2026.2.0.0 that could change.</b></p>Edit an Aeon integration. A new
         service key must belong to the same YugabyteDB Aeon
 
-        integration. The collectors using the integration get the change in the background,
-        within a
+        integration, and a new URL or service key is checked with YugabyteDB Aeon.
+        The collectors
 
-        minute; last_error says when one could not.
+        using the integration get the change in the background, within a minute; last_error
+        says
+
+        when one could not.
 
         '
       tags:
@@ -237,13 +236,15 @@ paths:
         '200':
           $ref: '#/components/responses/AeonIntegrationResp'
         '400':
-          description: Invalid input
+          description: Invalid input, or YugabyteDB Aeon refused the service key
         '404':
           description: Not found
         '409':
           description: The integration is being deleted
         '500':
           description: Server error
+        '503':
+          description: YugabyteDB Aeon cannot be reached
       security:
       - apiKeyAuth: []
       x-yba-api-audit:
@@ -266,20 +267,37 @@ paths:
         version 2026.2.0.0 that could change.</b></p>Disconnect an Aeon integration.
         Refused with 409 while any universe is registered in online
 
-        mode against it, and the universes are named in the error. Otherwise the integration
-        is
+        mode against it, and the universes are named in the error. Otherwise its integration
+        keys
 
-        marked DELETING, and YugabyteDB Anywhere removes it from the collectors, revokes
-        its
+        are revoked in YugabyteDB Aeon and it is marked DELETING; YugabyteDB Anywhere
+        removes it from
 
-        integration keys and deletes it in the background.
+        the collectors and deletes it in the background. When YugabyteDB Aeon refuses
+        to revoke the
+
+        keys, for instance because the service key was revoked, set force to delete
+        it anyway; the
+
+        keys expire on their own.
 
         '
       tags:
       - Aeon Integration
+      parameters:
+      - name: force
+        in: query
+        description: Delete even if YugabyteDB Aeon refuses to revoke the integration
+          keys.
+        schema:
+          type: boolean
+          default: false
+        required: false
       responses:
         '200':
           description: successful operation
+        '400':
+          description: YugabyteDB Aeon refused to revoke the keys; retry with force
         '404':
           description: Not found
         '409':
@@ -325,17 +343,16 @@ paths:
       operationId: rotateAeonIntegrationKey
       summary: Replace an Aeon integration's integration key
       description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
-        version 2026.2.0.0 that could change.</b></p>Ask for the integration key to
-        be replaced. Within a minute YugabyteDB Anywhere mints a new
+        version 2026.2.0.0 that could change.</b></p>Mint a new integration key now.
+        Within a minute YugabyteDB Anywhere gives it to every
 
-        key, gives it to every collector using the integration, and revokes the old
-        key once they all
+        collector using the integration, and revokes the old key once they all have
+        it. It also
 
-        have it. It also does this by itself once half of a key''s lifetime has passed.
-        While a
+        replaces a key by itself once half of its lifetime has passed. While a collector
+        cannot be
 
-        collector cannot be given the new key, the old key is kept and last_error
-        says so.
+        given the new key, the old key is kept and last_error says so.
 
         '
       tags:
@@ -343,12 +360,17 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/AeonIntegrationResp'
+        '400':
+          description: YugabyteDB Aeon refused the service key
         '404':
           description: Not found
         '409':
-          description: The integration is being deleted
+          description: The integration is being deleted, or YugabyteDB Aeon refused
+            another key
         '500':
           description: Server error
+        '503':
+          description: YugabyteDB Aeon cannot be reached
       security:
       - apiKeyAuth: []
       x-yba-api-audit:
@@ -6558,11 +6580,11 @@ components:
             $ref: '#/components/schemas/AeonIngestKeyInfo'
           readOnly: true
         state:
-          description: 'DELETING once deletion was asked for. YugabyteDB Anywhere
-            then removes the integration from
+          description: 'DELETING once it was deleted: its integration keys are revoked,
+            and YugabyteDB Anywhere
 
-            the Perf Advisor Collectors and revokes its integration keys, and the
-            integration is gone.
+            removes it from the Perf Advisor Collectors in the background, after which
+            it is gone.
 
             '
           type: string
@@ -6570,18 +6592,15 @@ components:
           - ACTIVE
           - DELETING
           readOnly: true
-        rotation_requested:
-          description: A key rotation was asked for and has not happened yet.
-          type: boolean
-          readOnly: true
         last_error:
-          description: 'Why the last attempt to bring the integration up to date failed:
-            minting or revoking an
+          description: 'Why the last background attempt to bring the integration up
+            to date failed: giving it to a
 
-            integration key, giving it to a Perf Advisor Collector, or cleaning up
-            after a delete. Unset
+            Perf Advisor Collector, revoking a replaced integration key, replacing
+            a key half way to
 
-            once one succeeds.
+            expiry, or removing a deleted integration from the collectors. Unset once
+            one succeeds.
 
             '
           type: string

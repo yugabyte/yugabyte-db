@@ -36,9 +36,9 @@ public class AeonIntegrationHandler {
     return toV2(service.update(cUUID, aiUUID, AeonIntegrationMapper.INSTANCE.toSpec(spec)));
   }
 
-  public void delete(UUID cUUID, UUID aiUUID) {
+  public void delete(UUID cUUID, UUID aiUUID, Boolean force) {
     prepare(cUUID);
-    service.delete(cUUID, aiUUID);
+    service.delete(cUUID, aiUUID, Boolean.TRUE.equals(force));
   }
 
   public api.v2.models.AeonIntegration rotateKey(UUID cUUID, UUID aiUUID) {

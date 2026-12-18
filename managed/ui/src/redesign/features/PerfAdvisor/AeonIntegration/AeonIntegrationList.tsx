@@ -7,7 +7,7 @@ import { useQueryClient } from 'react-query';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'react-toastify';
 
-import { YBButton, YBModal, YBTooltip } from '../../../components';
+import { YBButton, YBCheckbox, YBModal, YBTooltip } from '../../../components';
 import { YBTable } from '../../../../components/common/YBTable';
 import { YBErrorIndicator, YBLoading } from '../../../../components/common/indicators';
 import { YBLabelWithIcon } from '../../../../components/common/descriptors';
@@ -38,8 +38,7 @@ interface IntegrationRow {
   keyExpires: string;
   lastError: string;
   deleting: boolean;
-  rotationRequested: boolean;
-  hasKey: boolean;
+  rotating: boolean;
   universeCount: number;
   integration: AeonIntegration;
 }
@@ -57,9 +56,11 @@ export const AeonIntegrationList = () => {
   const [editedIntegration, setEditedIntegration] = useState<AeonIntegration | null>(null);
   const [showEditDialog, setShowEditDialog] = useState(false);
   const [deletedIntegration, setDeletedIntegration] = useState<AeonIntegration | null>(null);
+  // For a service key YugabyteDB Aeon no longer takes, which cannot revoke the keys.
+  const [forceDelete, setForceDelete] = useState(false);
 
-  // YBA mints keys, replaces them and finishes deletes in the background, within a minute: poll
-  // while any of that is pending so the list catches up on its own.
+  // YBA gives a new key to the collectors and finishes deletes in the background, within a
+  // minute: poll while either is pending so the list catches up on its own.
   const {
     data: integrations = [],
     isLoading,
@@ -70,8 +71,7 @@ export const AeonIntegrationList = () => {
         data?.some(
           (integration) =>
             integration.info?.state === 'DELETING' ||
-            integration.info?.rotation_requested ||
-            !integration.info?.ingest_keys?.some((key) => key.current)
+            (integration.info?.ingest_keys?.length ?? 0) > 1
         )
           ? PENDING_REFETCH_MS
           : false
@@ -88,6 +88,7 @@ export const AeonIntegrationList = () => {
         invalidate();
         toast.success(t('deleteRequested'));
         setDeletedIntegration(null);
+        setForceDelete(false);
       },
       onError: (e: any) => {
         toast.error(createErrorMessage(e) ?? t('deleteFailed'));
@@ -99,7 +100,7 @@ export const AeonIntegrationList = () => {
     mutation: {
       onSuccess: () => {
         invalidate();
-        toast.success(t('rotateRequested'));
+        toast.success(t('rotated'));
       },
       onError: (e: any) => {
         toast.error(createErrorMessage(e) ?? t('rotateFailed'));
@@ -124,8 +125,8 @@ export const AeonIntegrationList = () => {
       keyExpires: currentKey?.expiry_time ? new Date(currentKey.expiry_time).toLocaleString() : '',
       lastError: integration.info?.last_error ?? '',
       deleting: integration.info?.state === 'DELETING',
-      rotationRequested: integration.info?.rotation_requested ?? false,
-      hasKey: !!currentKey,
+      // The old key stays until every collector has the new one.
+      rotating: (integration.info?.ingest_keys?.length ?? 0) > 1,
       universeCount: integration.info?.universe_uuids?.length ?? 0,
       integration
     };
@@ -146,13 +147,7 @@ export const AeonIntegrationList = () => {
         </YBTooltip>
       );
     }
-    const status = row.deleting
-      ? 'statusDeleting'
-      : !row.hasKey
-        ? 'statusConnecting'
-        : row.rotationRequested
-          ? 'statusRotating'
-          : 'statusOk';
+    const status = row.deleting ? 'statusDeleting' : row.rotating ? 'statusRotating' : 'statusOk';
     return <Typography variant="body2">{t(status)}</Typography>;
   };
 
@@ -281,8 +276,16 @@ export const AeonIntegrationList = () => {
         <YBModal
           open={true}
           title={t('deleteTitle')}
-          onClose={() => setDeletedIntegration(null)}
-          onSubmit={() => deleteIntegration.mutate({ aiUUID: deletedIntegration.info!.uuid! })}
+          onClose={() => {
+            setDeletedIntegration(null);
+            setForceDelete(false);
+          }}
+          onSubmit={() =>
+            deleteIntegration.mutate({
+              aiUUID: deletedIntegration.info!.uuid!,
+              params: { force: forceDelete }
+            })
+          }
           cancelLabel={tCommon('common.cancel')}
           submitLabel={tCommon('common.delete')}
           isSubmitting={deleteIntegration.isLoading}
@@ -301,6 +304,16 @@ export const AeonIntegrationList = () => {
                   })
                 : t('deleteConfirm', { name: deletedIntegration.spec?.name })}
             </Typography>
+            {!(deletedRow && deletedRow.universeCount > 0) && (
+              <Box mt={2}>
+                <YBCheckbox
+                  label={t('forceDelete')}
+                  checked={forceDelete}
+                  onChange={(e) => setForceDelete(e.target.checked)}
+                  inputProps={{ 'data-testid': 'AeonIntegrationList-ForceDelete' }}
+                />
+              </Box>
+            )}
           </Box>
         </YBModal>
       )}

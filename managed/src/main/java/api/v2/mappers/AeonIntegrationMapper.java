@@ -56,7 +56,6 @@ public interface AeonIntegrationMapper {
                         .current(key == current))
             .toList());
     info.setState(AeonIntegrationInfo.StateEnum.fromValue(integration.getState().name()));
-    info.setRotationRequested(integration.isRotationRequested());
     info.setLastError(integration.getLastError());
     info.setLastErrorTime(toOffsetDateTime(integration.getLastErrorTime()));
     info.setCreateTime(toOffsetDateTime(integration.getCreateTime()));

@@ -2459,7 +2459,6 @@
         "status": "Status",
         "statusOk": "OK",
         "statusError": "Error",
-        "statusConnecting": "Connecting",
         "statusRotating": "Replacing key",
         "statusDeleting": "Deleting",
         "statusDeleteFailed": "Delete stuck",
@@ -2468,7 +2467,8 @@
         "created": "YugabyteDB Aeon integration added",
         "updated": "YugabyteDB Aeon integration updated",
         "deleteRequested": "Deleting the YugabyteDB Aeon integration",
-        "rotateRequested": "The integration key will be replaced within a minute",
+        "rotated": "New integration key created. The collectors get it within a minute, and the old key is revoked once they all have it",
+        "forceDelete": "Delete even if YugabyteDB Aeon refuses to revoke the integration keys, for instance because the service key was revoked. The keys expire on their own",
         "saveFailed": "Failed to save the YugabyteDB Aeon integration",
         "fetchFailed": "Failed to fetch YugabyteDB Aeon integrations",
         "deleteFailed": "Failed to delete the YugabyteDB Aeon integration",
@@ -2477,7 +2477,7 @@
         "rotateKey": "Replace Integration Key",
         "deleteIntegration": "Delete Integration",
         "deleteTitle": "Delete YugabyteDB Aeon Integration",
-        "deleteConfirm": "Delete integration \"{{name}}\"? It is removed from the Perf Advisor collectors and its integration keys are revoked.",
+        "deleteConfirm": "Delete integration \"{{name}}\"? Its integration keys are revoked, and it is removed from the Perf Advisor collectors.",
         "deleteBlocked": "Integration \"{{name}}\" is used by {{count}} universe(s). Disable Perf Advisor online mode on those universes first."
       }
     },
