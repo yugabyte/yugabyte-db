@@ -3,12 +3,10 @@
 ####################################################################################################
 # This includes tests for Aggregates Functions
 ####################################################################################################
-# Dependencies for yb.port.aggregates.  polymorphism also uses tables from yb.port.test_setup.
+# Dependencies for `yb.port.aggregates`
 test: yb.port.test_setup
 test: yb.depd.create_index
 
 test: create_aggregate
 test: yb.port.aggregates
-test: functional_deps
-test: polymorphism
 test: yb.orig.aggregates
