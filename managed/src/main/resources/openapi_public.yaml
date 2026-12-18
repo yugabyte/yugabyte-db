@@ -6473,6 +6473,19 @@ components:
             '
           type: string
           example: https://ingest.cloud.yugabyte.com
+        metrics_scrape_interval_sec:
+          description: 'How often the DB nodes of the universes sending through this
+            integration are scraped for it,
+
+            in seconds. Defaults to 30 on create; omit it on an edit to keep the stored
+            value.
+
+            '
+          type: integer
+          format: int32
+          example: 30
+          maximum: 300
+          minimum: 10
         service_key:
           description: 'The integration''s service key. Required on create. Omit it
             on an edit to keep the stored key;

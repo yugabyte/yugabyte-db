@@ -405,6 +405,20 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
   @DeltaRetainLatest
   private UUID aeonIntegrationUuid = null;
 
+  /**
+   * How often the universe's nodes are scraped for its Aeon integration, as last written to their
+   * collectors; null while no Aeon pipeline is on them. The integration's interval is what the
+   * nodes should get. This is what they have, so it is what Perf Advisor's rate windows must use.
+   */
+  @Getter
+  @Setter
+  @ApiModelProperty(
+      value = "YbaApi Internal. Perf Advisor metrics scrape interval, in seconds",
+      required = false)
+  @YbaApi(visibility = YbaApiVisibility.INTERNAL, sinceYBAVersion = "2.33.0.0")
+  @DeltaRetainLatest
+  private Integer paMetricsScrapeIntervalSec = null;
+
   @Data
   public static class UniverseSettings {
     @ApiModelProperty public boolean expertMode = false;
