@@ -20,7 +20,6 @@ delete from queries;
 --   4xxxx: clustered IN-list key probes
 --   5xxxx: seeknext-style contiguous index ranges
 --   6xxxx: narrow ybctid-projecting Parallel Index Scan width probes
---   8xxxx: Seq Scan of a table in one parallel range at the default range size
 
 -- range queries.
 insert into queries (qid, query)
@@ -147,11 +146,6 @@ insert into queries values
     (60001, $$select ybctid, a from ce.r where pk <= 1000$$),
     (61001, $$select ybctid, a from ce.rC where pk <= 1000$$);
 
--- Parallel Seq Scan of a table smaller than the default parallel range size.
-insert into queries values
-    (80001, $$select * from sn.r$$),
-    (81001, $$select * from sn.rC$$);
-
 -- Block 1 (baseline): force parallel paths to surface estimation errors.
 -- Range-size-vs-loops policy: if a block's range count creates per-executor
 -- unevenness (e.g. only 2 ranges across 4+1 loops) so the integer-rounded
@@ -161,6 +155,15 @@ insert into queries values
 -- error if model and reality both scale linearly with range count.
 set yb_test_force_parallel = force;
 set max_parallel_workers_per_gather = 4;
+-- The queries of every category but the Seq Scans (2x00x) are meant to be
+-- scans by index, and those with an ORDER BY to read the index in that
+-- order.  At the default yb_parallel_range_size the planner estimates one
+-- parallel range for the rows that their index conditions select, and does
+-- not divide the cost of scanning one range among the workers.  Without the
+-- two settings below, the planner takes a Parallel Seq Scan, or a forward
+-- scan and a Sort, for them.
+set enable_seqscan = off;
+set enable_sort = off;
 
 select * from queries order by qid;
 
@@ -296,51 +299,12 @@ where "Total Estimates" <> 'passed' or "Field Layout" <> 'passed'
 order by qid, nid;
 
 reset parallel_leader_participation;
-
--- Block 4: the planner's own number of workers.  Unlike force,
--- yb_test_force_parallel = prefer keeps the computed number of workers,
--- which is limited to the executors that the parallel ranges of the scan can
--- keep busy: the ranges of the table for a sequential scan, and the ranges
--- that the index conditions cover for an index scan (#37392).  The IN-list
--- categories (3xxxx, 4xxxx) are left out: the number of ranges that their
--- elements fall in is an estimate that takes the elements as spread evenly.
-set yb_test_force_parallel = prefer;
-
--- should not return any row: no parallel scan has fewer requests than
--- executors.  At the default range size the index conditions of these
--- queries cover one range, and so do the tables of the sn schema.
-select qid, nid, "Node Type", "Index Name",
-       "Planned Loops" plan_loops, "Actual Total Roundtrips" act_total
-from check_roundtrip_estimates
-where "Node Type" like 'Parallel%'
-  and "Actual Total Roundtrips" < "Planned Loops"
-  and qid / 10000 not in (3, 4)
-order by qid, nid;
-
--- With smaller ranges the same queries get parallel scans.
-set yb_parallel_range_size = 1048576;
-
--- should not return any row
-select qid, nid, "Node Type", "Index Name",
-       "Planned Loops" plan_loops, "Actual Total Roundtrips" act_total
-from check_roundtrip_estimates
-where "Node Type" like 'Parallel%'
-  and "Actual Total Roundtrips" < "Planned Loops"
-  and qid / 10000 not in (3, 4)
-order by qid, nid;
-
-select "Node Type" like '%Seq Scan' is_seq_scan, count(*) > 0 has_parallel_scans
-from check_roundtrip_estimates
-where "Node Type" like 'Parallel%'
-  and qid / 10000 not in (3, 4)
-group by 1 order by 1;
-
-reset yb_parallel_range_size;
-reset yb_test_force_parallel;
+reset enable_seqscan;
+reset enable_sort;
 
 drop table baseline_scan_nodes;
 
--- Block 5: LIMIT over a Gather Merge or a Gather.  A worker's rows reach the
+-- Block 4: LIMIT over a Gather Merge or a Gather.  A worker's rows reach the
 -- leader only when the worker has filled a quarter of its tuple queue or
 -- finishes.  The queries below keep one row in a hundred, so a worker's narrow
 -- rows fill far less than a quarter of the queue and take several parallel

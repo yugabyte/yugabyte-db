@@ -8,7 +8,13 @@ create function sp_parallel_restricted(int) returns int as
   $$begin return $1; end$$ language plpgsql parallel restricted;
 -- enable parallel query for YB tables
 set yb_parallel_range_rows  to 1;
--- split the small test tables into multiple parallel ranges
+/*
+ * YB: The tests below need parallel scans of small tables.  Upstream gets
+ * them from min_parallel_table_scan_size = 0, which has no effect on YB
+ * tables.  At the default yb_parallel_range_size each test table is one
+ * parallel range, and the planner does not divide the cost of scanning one
+ * range among the workers.
+ */
 set yb_parallel_range_size to '32kB';
 set yb_enable_base_scans_cost_model to true;
 -- encourage use of parallel plans
@@ -24,19 +30,17 @@ set max_parallel_workers_per_gather=4;
 create table part_pa_test(a int, b int) partition by range(a);
 create table part_pa_test_p1 partition of part_pa_test for values from (minvalue) to (0);
 create table part_pa_test_p2 partition of part_pa_test for values from (0) to (maxvalue);
--- the empty partitions are one parallel range each
-/*+ Set(yb_test_force_parallel force) */
 explain (costs off)
 	select (select max((select pa1.b from part_pa_test pa1 where pa1.a = pa2.a)))
 	from part_pa_test pa2;
-                          QUERY PLAN                          
---------------------------------------------------------------
+                     QUERY PLAN                      
+-----------------------------------------------------
  Aggregate
    ->  Gather
-         Workers Planned: 4
+         Workers Planned: 2
          ->  Parallel Append
-               ->  Parallel Seq Scan on part_pa_test_p1 pa2_1
-               ->  Parallel Seq Scan on part_pa_test_p2 pa2_2
+               ->  Seq Scan on part_pa_test_p1 pa2_1
+               ->  Seq Scan on part_pa_test_p2 pa2_2
    SubPlan expr_1
      ->  Result *RESULT*
    SubPlan expr_2
@@ -866,8 +870,6 @@ $$declare x int[];
   end$$ language plpgsql parallel safe;
 CREATE TABLE fooarr(f1 text, f2 int[], f3 text);
 INSERT INTO fooarr VALUES('1', ARRAY[1,2], 'one');
--- the one-row table is one parallel range
-SET LOCAL yb_test_force_parallel = force;
 PREPARE pstmt(text, int[]) AS SELECT * FROM fooarr WHERE f1 = $1 AND f2 = $2;
 EXPLAIN (COSTS OFF) EXECUTE pstmt('1', make_some_array(1,2));
                 QUERY PLAN                 
@@ -961,7 +963,7 @@ COPY c (pk, col_varchar_key, col_varchar_nokey) FROM stdin;
 COPY d (pk, col_varchar_key, col_varchar_nokey) FROM stdin;
 COPY dummy (i) FROM stdin;
 select explain_filter($$
-/*+ Set(enable_hashjoin off) Set(enable_mergejoin off) Set(enable_material off) Set(yb_test_force_parallel force) */
+/*+ Set(enable_hashjoin off) Set(enable_mergejoin off) Set(enable_material off) */
 EXPLAIN (analyze, timing off, summary off, costs off) SELECT
 FROM
     D AS table2
@@ -982,29 +984,23 @@ WHERE
             DUMMY
     )
 $$);
-                                    explain_filter                                    
---------------------------------------------------------------------------------------
+                                   explain_filter                                   
+------------------------------------------------------------------------------------
  Nested Loop (actual rows=N.N loops=N)
    Join Filter: ((table3.col_varchar_nokey)::text = (table2.col_varchar_key)::text)
    Rows Removed by Join Filter: N
    ->  Nested Loop Semi Join (actual rows=N.N loops=N)
          Join Filter: ((table2.col_varchar_nokey)::text <> ('j'::text))
          Rows Removed by Join Filter: N
-         ->  Gather (actual rows=N.N loops=N)
-               Workers Planned: N
-               Workers Launched: N
-               ->  Parallel Seq Scan on d table2 (actual rows=N.N loops=N)
+         ->  Seq Scan on d table2 (actual rows=N.N loops=N)
          ->  Gather (actual rows=N.N loops=N)
                Workers Planned: N
                Workers Launched: N
                ->  Parallel Append (actual rows=N.N loops=N)
-                     ->  Parallel Seq Scan on dummy (actual rows=N.N loops=N)
-                     ->  Parallel Seq Scan on dummy dummy_1 (actual rows=N.N loops=N)
-   ->  Gather (actual rows=N.N loops=N)
-         Workers Planned: N
-         Workers Launched: N
-         ->  Parallel Seq Scan on c table3 (actual rows=N.N loops=N)
-(20 rows)
+                     ->  Seq Scan on dummy (actual rows=N.N loops=N)
+                     ->  Seq Scan on dummy dummy_1 (actual rows=N.N loops=N)
+   ->  Seq Scan on c table3 (actual rows=N.N loops=N)
+(14 rows)
 
 drop table c;
 drop table d;

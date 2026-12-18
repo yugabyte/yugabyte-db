@@ -232,7 +232,11 @@ ANALYZE pagg_tab_ml;
 -- For Parallel Append
 SET max_parallel_workers_per_gather TO 2;
 SET parallel_setup_cost = 0;
--- YB: split the partitions into multiple parallel ranges
+/*
+ * YB: The plans below are parallel upstream.  At the default
+ * yb_parallel_range_size each partition is one parallel range, and the
+ * planner does not divide the cost of scanning one range among the workers.
+ */
 SET yb_parallel_range_size TO '32kB';
 
 -- Full aggregation at level 1 as GROUP BY clause matches with PARTITION KEY

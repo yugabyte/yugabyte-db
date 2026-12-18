@@ -17,7 +17,6 @@ delete from queries;
 --   4xxxx: clustered IN-list key probes
 --   5xxxx: seeknext-style contiguous index ranges
 --   6xxxx: narrow ybctid-projecting Parallel Index Scan width probes
---   8xxxx: Seq Scan of a table in one parallel range at the default range size
 -- range queries.
 insert into queries (qid, query)
 with relations(rel, qidrel) as (
@@ -137,10 +136,6 @@ from colocations c_colo,
 insert into queries values
     (60001, $$select ybctid, a from ce.r where pk <= 1000$$),
     (61001, $$select ybctid, a from ce.rC where pk <= 1000$$);
--- Parallel Seq Scan of a table smaller than the default parallel range size.
-insert into queries values
-    (80001, $$select * from sn.r$$),
-    (81001, $$select * from sn.rC$$);
 -- Block 1 (baseline): force parallel paths to surface estimation errors.
 -- Range-size-vs-loops policy: if a block's range count creates per-executor
 -- unevenness (e.g. only 2 ranges across 4+1 loops) so the integer-rounded
@@ -150,6 +145,15 @@ insert into queries values
 -- error if model and reality both scale linearly with range count.
 set yb_test_force_parallel = force;
 set max_parallel_workers_per_gather = 4;
+-- The queries of every category but the Seq Scans (2x00x) are meant to be
+-- scans by index, and those with an ORDER BY to read the index in that
+-- order.  At the default yb_parallel_range_size the planner estimates one
+-- parallel range for the rows that their index conditions select, and does
+-- not divide the cost of scanning one range among the workers.  Without the
+-- two settings below, the planner takes a Parallel Seq Scan, or a forward
+-- scan and a Sort, for them.
+set enable_seqscan = off;
+set enable_sort = off;
 select * from queries order by qid;
   qid  |                                                             query                                                             
 -------+-------------------------------------------------------------------------------------------------------------------------------
@@ -229,9 +233,7 @@ select * from queries order by qid;
  59003 | select f100, vv from sn.rC where f100 <= 100 order by f100 desc
  60001 | select ybctid, a from ce.r where pk <= 1000
  61001 | select ybctid, a from ce.rC where pk <= 1000
- 80001 | select * from sn.r
- 81001 | select * from sn.rC
-(78 rows)
+(76 rows)
 
 update explain_query_options set with_analyze = false;
 -- verify scan node types: first variant saves baseline; later variants assert symmetric diff is empty.
@@ -241,87 +243,85 @@ select coalesce(q.qid, x.qid) qid, x.nid, "Node Type",
        "Storage Filter", "Filter"
 from queries q full join check_roundtrip_estimates x on x.qid = q.qid;
 select * from baseline_scan_nodes order by qid, nid;
-  qid  | nid |             Node Type             |  Index Name  |                                               Index Cond                                               | Storage Index Filter |       Storage Filter        |                Filter                 
--------+-----+-----------------------------------+--------------+--------------------------------------------------------------------------------------------------------+----------------------+-----------------------------+---------------------------------------
- 10101 |   1 | Parallel Index Scan               | r_pkey       | ((pk >= 1) AND (pk <= 10000))                                                                          |                      |                             | 
- 10102 |   1 | Parallel Index Only Scan          | r_b_idx      | ((b >= 1) AND (b <= 10000))                                                                            |                      |                             | 
- 10103 |   1 | Parallel Index Only Scan          | r_b_idx      | ((b >= 1) AND (b <= 10000))                                                                            |                      |                             | 
- 10104 |   1 | Parallel Index Scan               | r_pkey       | ((pk >= 1) AND (pk <= 10000))                                                                          |                      |                             | 
- 10105 |   1 | Parallel Seq Scan                 |              |                                                                                                        |                      | ((b >= 1) AND (b <= 10000)) | 
- 10201 |   1 | Parallel Index Scan               | r_pkey       | ((pk >= 1) AND (pk <= 11000))                                                                          |                      |                             | 
- 10202 |   1 | Parallel Index Only Scan          | r_b_idx      | ((b >= 1) AND (b <= 11000))                                                                            |                      |                             | 
- 10203 |   1 | Parallel Index Only Scan          | r_b_idx      | ((b >= 1) AND (b <= 11000))                                                                            |                      |                             | 
- 10204 |   1 | Parallel Index Scan               | r_pkey       | ((pk >= 1) AND (pk <= 11000))                                                                          |                      |                             | 
- 10205 |   1 | Parallel Seq Scan                 |              |                                                                                                        |                      | ((b >= 1) AND (b <= 11000)) | 
- 11101 |   1 | Parallel Index Scan               | rc_pkey      | ((pk >= 1) AND (pk <= 10000))                                                                          |                      |                             | 
- 11102 |   1 | Parallel Index Only Scan          | rc_b_idx     | ((b >= 1) AND (b <= 10000))                                                                            |                      |                             | 
- 11103 |   1 | Parallel Index Only Scan          | rc_b_idx     | ((b >= 1) AND (b <= 10000))                                                                            |                      |                             | 
- 11104 |   1 | Parallel Index Scan               | rc_pkey      | ((pk >= 1) AND (pk <= 10000))                                                                          |                      |                             | 
- 11105 |   1 | Parallel Seq Scan                 |              |                                                                                                        |                      | ((b >= 1) AND (b <= 10000)) | 
- 11201 |   1 | Parallel Index Scan               | rc_pkey      | ((pk >= 1) AND (pk <= 11000))                                                                          |                      |                             | 
- 11202 |   1 | Parallel Index Only Scan          | rc_b_idx     | ((b >= 1) AND (b <= 11000))                                                                            |                      |                             | 
- 11203 |   1 | Parallel Index Only Scan          | rc_b_idx     | ((b >= 1) AND (b <= 11000))                                                                            |                      |                             | 
- 11204 |   1 | Parallel Index Scan               | rc_pkey      | ((pk >= 1) AND (pk <= 11000))                                                                          |                      |                             | 
- 11205 |   1 | Parallel Seq Scan                 |              |                                                                                                        |                      | ((b >= 1) AND (b <= 11000)) | 
- 20001 |   1 | Parallel Seq Scan                 |              |                                                                                                        |                      |                             | 
- 20002 |   1 | Parallel Seq Scan                 |              |                                                                                                        |                      |                             | 
- 20101 |   1 | Parallel Index Scan               | r_pkey       | ((pk >= 1) AND (pk <= 10000))                                                                          |                      | ((pk % 100) <= 33)          | 
- 20102 |   1 | Parallel Index Scan               | r_pkey       | ((pk >= 1) AND (pk <= 10000))                                                                          |                      | ((pk % 100) <= 33)          | (non_pushable((pk)::bigint) <= 12345)
- 20201 |   1 | Parallel Index Only Scan          | r_b_idx      | ((b >= 1) AND (b <= 10000))                                                                            |                      | ((b % 100) <= 33)           | 
- 20202 |   1 | Parallel Index Scan               | r_b_idx      | ((b >= 1) AND (b <= 10000))                                                                            | ((b % 100) <= 33)    | ((e % 100) <= 33)           | 
- 20203 |   1 | Parallel Index Scan               | r_b_idx      | ((b >= 1) AND (b <= 10000))                                                                            | ((b % 100) <= 33)    | ((e % 100) <= 33)           | (non_pushable((e)::bigint) <= 12345)
- 20301 |   1 | Parallel Index Only Scan          | r_b_idx      | ((b >= 1) AND (b <= 10000))                                                                            |                      | ((b % 100) <= 33)           | 
- 20302 |   1 | Parallel Index Only Scan          | r_b_idx      | ((b >= 1) AND (b <= 10000))                                                                            |                      | ((b % 100) <= 33)           | (non_pushable((b)::bigint) <= 12345)
- 21001 |   1 | Parallel Seq Scan                 |              |                                                                                                        |                      |                             | 
- 21002 |   1 | Parallel Seq Scan                 |              |                                                                                                        |                      |                             | 
- 21101 |   1 | Parallel Index Scan               | rc_pkey      | ((pk >= 1) AND (pk <= 10000))                                                                          |                      | ((pk % 100) <= 33)          | 
- 21102 |   1 | Parallel Index Scan               | rc_pkey      | ((pk >= 1) AND (pk <= 10000))                                                                          |                      | ((pk % 100) <= 33)          | (non_pushable((pk)::bigint) <= 12345)
- 21201 |   1 | Parallel Index Only Scan          | rc_b_idx     | ((b >= 1) AND (b <= 10000))                                                                            |                      | ((b % 100) <= 33)           | 
- 21202 |   1 | Parallel Index Scan               | rc_b_idx     | ((b >= 1) AND (b <= 10000))                                                                            | ((b % 100) <= 33)    | ((e % 100) <= 33)           | 
- 21203 |   1 | Parallel Index Scan               | rc_b_idx     | ((b >= 1) AND (b <= 10000))                                                                            | ((b % 100) <= 33)    | ((e % 100) <= 33)           | (non_pushable((e)::bigint) <= 12345)
- 21301 |   1 | Parallel Index Only Scan          | rc_b_idx     | ((b >= 1) AND (b <= 10000))                                                                            |                      | ((b % 100) <= 33)           | 
- 21302 |   1 | Parallel Index Only Scan          | rc_b_idx     | ((b >= 1) AND (b <= 10000))                                                                            |                      | ((b % 100) <= 33)           | (non_pushable((b)::bigint) <= 12345)
- 30001 |   1 | Parallel Index Scan               | r_pkey       | (pk = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[])) |                      |                             | 
- 30002 |   1 | Parallel Index Only Scan          | r_b_idx      | (b = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[]))  |                      |                             | 
- 30003 |   1 | Parallel Index Only Scan          | r_b_idx      | (b = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[]))  |                      |                             | 
- 31001 |   1 | Parallel Index Scan               | rc_pkey      | (pk = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[])) |                      |                             | 
- 31002 |   1 | Parallel Index Only Scan          | rc_b_idx     | (b = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[]))  |                      |                             | 
- 31003 |   1 | Parallel Index Only Scan          | rc_b_idx     | (b = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[]))  |                      |                             | 
- 40001 |   1 | Parallel Index Scan               | r_pkey       | (pk = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                            |                      |                             | 
- 40002 |   1 | Parallel Index Only Scan          | r_b_idx      | (b = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                             |                      |                             | 
- 40003 |   1 | Parallel Index Only Scan          | r_b_idx      | (b = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                             |                      |                             | 
- 41001 |   1 | Parallel Index Scan               | rc_pkey      | (pk = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                            |                      |                             | 
- 41002 |   1 | Parallel Index Only Scan          | rc_b_idx     | (b = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                             |                      |                             | 
- 41003 |   1 | Parallel Index Only Scan          | rc_b_idx     | (b = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                             |                      |                             | 
- 51001 |   1 | Parallel Index Only Scan          | r_dv1_idx    | (dv1 <= 1)                                                                                             |                      |                             | 
- 51002 |   1 | Parallel Index Only Scan          | r_f1000_idx  | (f1000 <= 10)                                                                                          |                      |                             | 
- 51003 |   1 | Parallel Index Only Scan          | r_f100_idx   | (f100 <= 100)                                                                                          |                      |                             | 
- 52001 |   1 | Parallel Index Only Scan          | r_dv1_idx    | (dv1 <= 1)                                                                                             |                      |                             | 
- 52002 |   1 | Parallel Index Only Scan          | r_f1000_idx  | (f1000 <= 10)                                                                                          |                      |                             | 
- 52003 |   1 | Parallel Index Only Scan          | r_f100_idx   | (f100 <= 100)                                                                                          |                      |                             | 
- 53001 |   1 | Parallel Index Only Scan Backward | r_dv1_idx    | (dv1 <= 1)                                                                                             |                      |                             | 
- 53002 |   1 | Parallel Index Only Scan Backward | r_f1000_idx  | (f1000 <= 10)                                                                                          |                      |                             | 
- 53003 |   1 | Parallel Index Only Scan Backward | r_f100_idx   | (f100 <= 100)                                                                                          |                      |                             | 
- 54001 |   1 | Parallel Index Only Scan Backward | r_dv1_idx    | (dv1 <= 1)                                                                                             |                      |                             | 
- 54002 |   1 | Parallel Index Only Scan Backward | r_f1000_idx  | (f1000 <= 10)                                                                                          |                      |                             | 
- 54003 |   1 | Parallel Index Only Scan Backward | r_f100_idx   | (f100 <= 100)                                                                                          |                      |                             | 
- 56001 |   1 | Parallel Index Only Scan          | rc_dv1_idx   | (dv1 <= 1)                                                                                             |                      |                             | 
- 56002 |   1 | Parallel Index Only Scan          | rc_f1000_idx | (f1000 <= 10)                                                                                          |                      |                             | 
- 56003 |   1 | Parallel Index Only Scan          | rc_f100_idx  | (f100 <= 100)                                                                                          |                      |                             | 
- 57001 |   1 | Parallel Index Only Scan          | rc_dv1_idx   | (dv1 <= 1)                                                                                             |                      |                             | 
- 57002 |   1 | Parallel Index Only Scan          | rc_f1000_idx | (f1000 <= 10)                                                                                          |                      |                             | 
- 57003 |   1 | Parallel Index Only Scan          | rc_f100_idx  | (f100 <= 100)                                                                                          |                      |                             | 
- 58001 |   1 | Parallel Index Only Scan Backward | rc_dv1_idx   | (dv1 <= 1)                                                                                             |                      |                             | 
- 58002 |   1 | Parallel Index Only Scan Backward | rc_f1000_idx | (f1000 <= 10)                                                                                          |                      |                             | 
- 58003 |   1 | Parallel Index Only Scan Backward | rc_f100_idx  | (f100 <= 100)                                                                                          |                      |                             | 
- 59001 |   1 | Parallel Index Only Scan Backward | rc_dv1_idx   | (dv1 <= 1)                                                                                             |                      |                             | 
- 59002 |   1 | Parallel Index Only Scan Backward | rc_f1000_idx | (f1000 <= 10)                                                                                          |                      |                             | 
- 59003 |   1 | Parallel Index Only Scan Backward | rc_f100_idx  | (f100 <= 100)                                                                                          |                      |                             | 
- 60001 |   1 | Parallel Index Scan               | r_pkey       | (pk <= 1000)                                                                                           |                      |                             | 
- 61001 |   1 | Parallel Index Scan               | rc_pkey      | (pk <= 1000)                                                                                           |                      |                             | 
- 80001 |   1 | Parallel Seq Scan                 |              |                                                                                                        |                      |                             | 
- 81001 |   1 | Parallel Seq Scan                 |              |                                                                                                        |                      |                             | 
-(78 rows)
+  qid  | nid |             Node Type             |  Index Name  |                                               Index Cond                                               | Storage Index Filter |   Storage Filter   |                Filter                 
+-------+-----+-----------------------------------+--------------+--------------------------------------------------------------------------------------------------------+----------------------+--------------------+---------------------------------------
+ 10101 |   1 | Parallel Index Scan               | r_pkey       | ((pk >= 1) AND (pk <= 10000))                                                                          |                      |                    | 
+ 10102 |   1 | Parallel Index Only Scan          | r_b_idx      | ((b >= 1) AND (b <= 10000))                                                                            |                      |                    | 
+ 10103 |   1 | Parallel Index Only Scan          | r_b_idx      | ((b >= 1) AND (b <= 10000))                                                                            |                      |                    | 
+ 10104 |   1 | Parallel Index Scan               | r_pkey       | ((pk >= 1) AND (pk <= 10000))                                                                          |                      |                    | 
+ 10105 |   1 | Parallel Index Scan               | r_b_idx      | ((b >= 1) AND (b <= 10000))                                                                            |                      |                    | 
+ 10201 |   1 | Parallel Index Scan               | r_pkey       | ((pk >= 1) AND (pk <= 11000))                                                                          |                      |                    | 
+ 10202 |   1 | Parallel Index Only Scan          | r_b_idx      | ((b >= 1) AND (b <= 11000))                                                                            |                      |                    | 
+ 10203 |   1 | Parallel Index Only Scan          | r_b_idx      | ((b >= 1) AND (b <= 11000))                                                                            |                      |                    | 
+ 10204 |   1 | Parallel Index Scan               | r_pkey       | ((pk >= 1) AND (pk <= 11000))                                                                          |                      |                    | 
+ 10205 |   1 | Parallel Index Scan               | r_b_idx      | ((b >= 1) AND (b <= 11000))                                                                            |                      |                    | 
+ 11101 |   1 | Parallel Index Scan               | rc_pkey      | ((pk >= 1) AND (pk <= 10000))                                                                          |                      |                    | 
+ 11102 |   1 | Parallel Index Only Scan          | rc_b_idx     | ((b >= 1) AND (b <= 10000))                                                                            |                      |                    | 
+ 11103 |   1 | Parallel Index Only Scan          | rc_b_idx     | ((b >= 1) AND (b <= 10000))                                                                            |                      |                    | 
+ 11104 |   1 | Parallel Index Scan               | rc_pkey      | ((pk >= 1) AND (pk <= 10000))                                                                          |                      |                    | 
+ 11105 |   1 | Parallel Index Scan               | rc_b_idx     | ((b >= 1) AND (b <= 10000))                                                                            |                      |                    | 
+ 11201 |   1 | Parallel Index Scan               | rc_pkey      | ((pk >= 1) AND (pk <= 11000))                                                                          |                      |                    | 
+ 11202 |   1 | Parallel Index Only Scan          | rc_b_idx     | ((b >= 1) AND (b <= 11000))                                                                            |                      |                    | 
+ 11203 |   1 | Parallel Index Only Scan          | rc_b_idx     | ((b >= 1) AND (b <= 11000))                                                                            |                      |                    | 
+ 11204 |   1 | Parallel Index Scan               | rc_pkey      | ((pk >= 1) AND (pk <= 11000))                                                                          |                      |                    | 
+ 11205 |   1 | Parallel Index Scan               | rc_b_idx     | ((b >= 1) AND (b <= 11000))                                                                            |                      |                    | 
+ 20001 |   1 | Parallel Seq Scan                 |              |                                                                                                        |                      |                    | 
+ 20002 |   1 | Parallel Seq Scan                 |              |                                                                                                        |                      |                    | 
+ 20101 |   1 | Parallel Index Scan               | r_pkey       | ((pk >= 1) AND (pk <= 10000))                                                                          |                      | ((pk % 100) <= 33) | 
+ 20102 |   1 | Parallel Index Scan               | r_pkey       | ((pk >= 1) AND (pk <= 10000))                                                                          |                      | ((pk % 100) <= 33) | (non_pushable((pk)::bigint) <= 12345)
+ 20201 |   1 | Parallel Index Only Scan          | r_b_idx      | ((b >= 1) AND (b <= 10000))                                                                            |                      | ((b % 100) <= 33)  | 
+ 20202 |   1 | Parallel Index Scan               | r_b_idx      | ((b >= 1) AND (b <= 10000))                                                                            | ((b % 100) <= 33)    | ((e % 100) <= 33)  | 
+ 20203 |   1 | Parallel Index Scan               | r_b_idx      | ((b >= 1) AND (b <= 10000))                                                                            | ((b % 100) <= 33)    | ((e % 100) <= 33)  | (non_pushable((e)::bigint) <= 12345)
+ 20301 |   1 | Parallel Index Only Scan          | r_b_idx      | ((b >= 1) AND (b <= 10000))                                                                            |                      | ((b % 100) <= 33)  | 
+ 20302 |   1 | Parallel Index Only Scan          | r_b_idx      | ((b >= 1) AND (b <= 10000))                                                                            |                      | ((b % 100) <= 33)  | (non_pushable((b)::bigint) <= 12345)
+ 21001 |   1 | Parallel Seq Scan                 |              |                                                                                                        |                      |                    | 
+ 21002 |   1 | Parallel Seq Scan                 |              |                                                                                                        |                      |                    | 
+ 21101 |   1 | Parallel Index Scan               | rc_pkey      | ((pk >= 1) AND (pk <= 10000))                                                                          |                      | ((pk % 100) <= 33) | 
+ 21102 |   1 | Parallel Index Scan               | rc_pkey      | ((pk >= 1) AND (pk <= 10000))                                                                          |                      | ((pk % 100) <= 33) | (non_pushable((pk)::bigint) <= 12345)
+ 21201 |   1 | Parallel Index Only Scan          | rc_b_idx     | ((b >= 1) AND (b <= 10000))                                                                            |                      | ((b % 100) <= 33)  | 
+ 21202 |   1 | Parallel Index Scan               | rc_b_idx     | ((b >= 1) AND (b <= 10000))                                                                            | ((b % 100) <= 33)    | ((e % 100) <= 33)  | 
+ 21203 |   1 | Parallel Index Scan               | rc_b_idx     | ((b >= 1) AND (b <= 10000))                                                                            | ((b % 100) <= 33)    | ((e % 100) <= 33)  | (non_pushable((e)::bigint) <= 12345)
+ 21301 |   1 | Parallel Index Only Scan          | rc_b_idx     | ((b >= 1) AND (b <= 10000))                                                                            |                      | ((b % 100) <= 33)  | 
+ 21302 |   1 | Parallel Index Only Scan          | rc_b_idx     | ((b >= 1) AND (b <= 10000))                                                                            |                      | ((b % 100) <= 33)  | (non_pushable((b)::bigint) <= 12345)
+ 30001 |   1 | Parallel Index Scan               | r_pkey       | (pk = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[])) |                      |                    | 
+ 30002 |   1 | Parallel Index Only Scan          | r_b_idx      | (b = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[]))  |                      |                    | 
+ 30003 |   1 | Parallel Index Only Scan          | r_b_idx      | (b = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[]))  |                      |                    | 
+ 31001 |   1 | Parallel Index Scan               | rc_pkey      | (pk = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[])) |                      |                    | 
+ 31002 |   1 | Parallel Index Only Scan          | rc_b_idx     | (b = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[]))  |                      |                    | 
+ 31003 |   1 | Parallel Index Only Scan          | rc_b_idx     | (b = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[]))  |                      |                    | 
+ 40001 |   1 | Parallel Index Scan               | r_pkey       | (pk = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                            |                      |                    | 
+ 40002 |   1 | Parallel Index Only Scan          | r_b_idx      | (b = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                             |                      |                    | 
+ 40003 |   1 | Parallel Index Only Scan          | r_b_idx      | (b = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                             |                      |                    | 
+ 41001 |   1 | Parallel Index Scan               | rc_pkey      | (pk = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                            |                      |                    | 
+ 41002 |   1 | Parallel Index Only Scan          | rc_b_idx     | (b = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                             |                      |                    | 
+ 41003 |   1 | Parallel Index Only Scan          | rc_b_idx     | (b = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                             |                      |                    | 
+ 51001 |   1 | Parallel Index Only Scan          | r_dv1_idx    | (dv1 <= 1)                                                                                             |                      |                    | 
+ 51002 |   1 | Parallel Index Only Scan          | r_f1000_idx  | (f1000 <= 10)                                                                                          |                      |                    | 
+ 51003 |   1 | Parallel Index Only Scan          | r_f100_idx   | (f100 <= 100)                                                                                          |                      |                    | 
+ 52001 |   1 | Parallel Index Only Scan          | r_dv1_idx    | (dv1 <= 1)                                                                                             |                      |                    | 
+ 52002 |   1 | Parallel Index Only Scan          | r_f1000_idx  | (f1000 <= 10)                                                                                          |                      |                    | 
+ 52003 |   1 | Parallel Index Only Scan          | r_f100_idx   | (f100 <= 100)                                                                                          |                      |                    | 
+ 53001 |   1 | Parallel Index Only Scan Backward | r_dv1_idx    | (dv1 <= 1)                                                                                             |                      |                    | 
+ 53002 |   1 | Parallel Index Only Scan Backward | r_f1000_idx  | (f1000 <= 10)                                                                                          |                      |                    | 
+ 53003 |   1 | Parallel Index Only Scan Backward | r_f100_idx   | (f100 <= 100)                                                                                          |                      |                    | 
+ 54001 |   1 | Parallel Index Only Scan Backward | r_dv1_idx    | (dv1 <= 1)                                                                                             |                      |                    | 
+ 54002 |   1 | Parallel Index Only Scan Backward | r_f1000_idx  | (f1000 <= 10)                                                                                          |                      |                    | 
+ 54003 |   1 | Parallel Index Only Scan Backward | r_f100_idx   | (f100 <= 100)                                                                                          |                      |                    | 
+ 56001 |   1 | Parallel Index Only Scan          | rc_dv1_idx   | (dv1 <= 1)                                                                                             |                      |                    | 
+ 56002 |   1 | Parallel Index Only Scan          | rc_f1000_idx | (f1000 <= 10)                                                                                          |                      |                    | 
+ 56003 |   1 | Parallel Index Only Scan          | rc_f100_idx  | (f100 <= 100)                                                                                          |                      |                    | 
+ 57001 |   1 | Parallel Index Only Scan          | rc_dv1_idx   | (dv1 <= 1)                                                                                             |                      |                    | 
+ 57002 |   1 | Parallel Index Only Scan          | rc_f1000_idx | (f1000 <= 10)                                                                                          |                      |                    | 
+ 57003 |   1 | Parallel Index Only Scan          | rc_f100_idx  | (f100 <= 100)                                                                                          |                      |                    | 
+ 58001 |   1 | Parallel Index Only Scan Backward | rc_dv1_idx   | (dv1 <= 1)                                                                                             |                      |                    | 
+ 58002 |   1 | Parallel Index Only Scan Backward | rc_f1000_idx | (f1000 <= 10)                                                                                          |                      |                    | 
+ 58003 |   1 | Parallel Index Only Scan Backward | rc_f100_idx  | (f100 <= 100)                                                                                          |                      |                    | 
+ 59001 |   1 | Parallel Index Only Scan Backward | rc_dv1_idx   | (dv1 <= 1)                                                                                             |                      |                    | 
+ 59002 |   1 | Parallel Index Only Scan Backward | rc_f1000_idx | (f1000 <= 10)                                                                                          |                      |                    | 
+ 59003 |   1 | Parallel Index Only Scan Backward | rc_f100_idx  | (f100 <= 100)                                                                                          |                      |                    | 
+ 60001 |   1 | Parallel Index Scan               | r_pkey       | (pk <= 1000)                                                                                           |                      |                    | 
+ 61001 |   1 | Parallel Index Scan               | rc_pkey      | (pk <= 1000)                                                                                           |                      |                    | 
+(76 rows)
 
 update explain_query_options set with_analyze = true;
 -- should not return any row; columns surface per-field counts on failure.
@@ -457,57 +457,10 @@ order by qid, nid;
 (0 rows)
 
 reset parallel_leader_participation;
--- Block 4: the planner's own number of workers.  Unlike force,
--- yb_test_force_parallel = prefer keeps the computed number of workers,
--- which is limited to the executors that the parallel ranges of the scan can
--- keep busy: the ranges of the table for a sequential scan, and the ranges
--- that the index conditions cover for an index scan (#37392).  The IN-list
--- categories (3xxxx, 4xxxx) are left out: the number of ranges that their
--- elements fall in is an estimate that takes the elements as spread evenly.
-set yb_test_force_parallel = prefer;
--- should not return any row: no parallel scan has fewer requests than
--- executors.  At the default range size the index conditions of these
--- queries cover one range, and so do the tables of the sn schema.
-select qid, nid, "Node Type", "Index Name",
-       "Planned Loops" plan_loops, "Actual Total Roundtrips" act_total
-from check_roundtrip_estimates
-where "Node Type" like 'Parallel%'
-  and "Actual Total Roundtrips" < "Planned Loops"
-  and qid / 10000 not in (3, 4)
-order by qid, nid;
- qid | nid | Node Type | Index Name | plan_loops | act_total 
------+-----+-----------+------------+------------+-----------
-(0 rows)
-
--- With smaller ranges the same queries get parallel scans.
-set yb_parallel_range_size = 1048576;
--- should not return any row
-select qid, nid, "Node Type", "Index Name",
-       "Planned Loops" plan_loops, "Actual Total Roundtrips" act_total
-from check_roundtrip_estimates
-where "Node Type" like 'Parallel%'
-  and "Actual Total Roundtrips" < "Planned Loops"
-  and qid / 10000 not in (3, 4)
-order by qid, nid;
- qid | nid | Node Type | Index Name | plan_loops | act_total 
------+-----+-----------+------------+------------+-----------
-(0 rows)
-
-select "Node Type" like '%Seq Scan' is_seq_scan, count(*) > 0 has_parallel_scans
-from check_roundtrip_estimates
-where "Node Type" like 'Parallel%'
-  and qid / 10000 not in (3, 4)
-group by 1 order by 1;
- is_seq_scan | has_parallel_scans 
--------------+--------------------
- f           | t
- t           | t
-(2 rows)
-
-reset yb_parallel_range_size;
-reset yb_test_force_parallel;
+reset enable_seqscan;
+reset enable_sort;
 drop table baseline_scan_nodes;
--- Block 5: LIMIT over a Gather Merge or a Gather.  A worker's rows reach the
+-- Block 4: LIMIT over a Gather Merge or a Gather.  A worker's rows reach the
 -- leader only when the worker has filled a quarter of its tuple queue or
 -- finishes.  The queries below keep one row in a hundred, so a worker's narrow
 -- rows fill far less than a quarter of the queue and take several parallel

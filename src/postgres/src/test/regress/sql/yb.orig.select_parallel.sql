@@ -11,7 +11,13 @@ create function sp_parallel_restricted(int) returns int as
 
 -- enable parallel query for YB tables
 set yb_parallel_range_rows  to 1;
--- split the small test tables into multiple parallel ranges
+/*
+ * YB: The tests below need parallel scans of small tables.  Upstream gets
+ * them from min_parallel_table_scan_size = 0, which has no effect on YB
+ * tables.  At the default yb_parallel_range_size each test table is one
+ * parallel range, and the planner does not divide the cost of scanning one
+ * range among the workers.
+ */
 set yb_parallel_range_size to '32kB';
 set yb_enable_base_scans_cost_model to true;
 
@@ -30,8 +36,6 @@ set max_parallel_workers_per_gather=4;
 create table part_pa_test(a int, b int) partition by range(a);
 create table part_pa_test_p1 partition of part_pa_test for values from (minvalue) to (0);
 create table part_pa_test_p2 partition of part_pa_test for values from (0) to (maxvalue);
--- the empty partitions are one parallel range each
-/*+ Set(yb_test_force_parallel force) */
 explain (costs off)
 	select (select max((select pa1.b from part_pa_test pa1 where pa1.a = pa2.a)))
 	from part_pa_test pa2;
@@ -329,8 +333,6 @@ $$declare x int[];
 CREATE TABLE fooarr(f1 text, f2 int[], f3 text);
 INSERT INTO fooarr VALUES('1', ARRAY[1,2], 'one');
 
--- the one-row table is one parallel range
-SET LOCAL yb_test_force_parallel = force;
 PREPARE pstmt(text, int[]) AS SELECT * FROM fooarr WHERE f1 = $1 AND f2 = $2;
 EXPLAIN (COSTS OFF) EXECUTE pstmt('1', make_some_array(1,2));
 EXECUTE pstmt('1', make_some_array(1,2));
@@ -483,7 +485,7 @@ COPY dummy (i) FROM stdin;
 \.
 
 select explain_filter($$
-/*+ Set(enable_hashjoin off) Set(enable_mergejoin off) Set(enable_material off) Set(yb_test_force_parallel force) */
+/*+ Set(enable_hashjoin off) Set(enable_mergejoin off) Set(enable_material off) */
 EXPLAIN (analyze, timing off, summary off, costs off) SELECT
 FROM
     D AS table2

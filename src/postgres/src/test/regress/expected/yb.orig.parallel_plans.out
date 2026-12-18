@@ -233,6 +233,16 @@ SELECT k1, k2, k3, length(v) FROM t1m t WHERE k1 >= 1000 ORDER BY k3;
 -- Should choose PARALLEL index scan
 --
 EXPLAIN (COSTS off, SUMMARY off)
+SELECT id, k1, k2, k3, length(v) FROM t1m t WHERE k1 BETWEEN 5000-(700/2 - 1) AND 5000+(700/2);
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Gather
+   Workers Planned: 2
+   ->  Parallel Index Scan using t1m_k1k2k3 on t1m t
+         Index Cond: ((k1 >= 4651) AND (k1 <= 5350))
+(4 rows)
+
+EXPLAIN (COSTS off, SUMMARY off)
 SELECT id, k1, k2, k3, length(v) FROM t1m t WHERE k2 BETWEEN 5000-(500/2 - 1) AND 5000+(500/2);
                      QUERY PLAN                      
 -----------------------------------------------------
@@ -287,11 +297,12 @@ SELECT k1, k2, k3 FROM t1m t WHERE k3 BETWEEN 5000-(400/2 - 1) AND 5000+(400/2);
 (4 rows)
 
 --
--- Should not choose a PARALLEL scan of one parallel range, because one
--- executor then reads all the rows (#37392).
+-- Should not choose a PARALLEL index scan when the rows it reads are in
+-- fewer parallel ranges than it has executors, because an executor left
+-- without a range reads nothing (#37392).
 --
--- The condition on the first index column bounds the scan to less than one
--- range.
+-- 200 values of the first index column are in one or two ranges: SERIAL
+-- index scan.
 EXPLAIN (COSTS off, SUMMARY off)
 SELECT id, k1, k2, k3, length(v) FROM t1m t WHERE k1 BETWEEN 5000-(200/2 - 1) AND 5000+(200/2);
                   QUERY PLAN                   
@@ -300,9 +311,9 @@ SELECT id, k1, k2, k3, length(v) FROM t1m t WHERE k1 BETWEEN 5000-(200/2 - 1) AN
    Index Cond: ((k1 >= 4901) AND (k1 <= 5100))
 (2 rows)
 
--- With yb_parallel_range_size set to 16MB the index has three ranges, and
--- the condition on the first index column bounds the scan to a tenth of the
--- index.
+-- With yb_parallel_range_size set to 16MB, 1000 values of the first index
+-- column are in one range of the index, and the table has many ranges:
+-- PARALLEL seq scan.
 /*+ Set(yb_parallel_range_size 16MB) */
 EXPLAIN (COSTS off, SUMMARY off)
 SELECT id, k1, k2, k3, length(v) FROM t1m t WHERE k1 BETWEEN 5000-(1000/2 - 1) AND 5000+(1000/2);
@@ -314,8 +325,8 @@ SELECT id, k1, k2, k3, length(v) FROM t1m t WHERE k1 BETWEEN 5000-(1000/2 - 1) A
          Storage Filter: ((k1 >= 4501) AND (k1 <= 5500))
 (4 rows)
 
--- The rows that match a condition on the second index column are in all the
--- ranges, so this one stays a PARALLEL index scan.
+-- The rows that match a condition on the second index column are in every
+-- range of the index, so this one stays a PARALLEL index scan.
 /*+ Set(yb_parallel_range_size 16MB) */
 EXPLAIN (COSTS off, SUMMARY off)
 SELECT id, k1, k2, k3, length(v) FROM t1m t WHERE k2 BETWEEN 5000-(1000/2 - 1) AND 5000+(1000/2);
@@ -346,24 +357,24 @@ ORDER BY k1, k2, k3;
                                          QUERY PLAN                                          
 ---------------------------------------------------------------------------------------------
  GroupAggregate
-   Group Key: unnamed_subquery_3.k1, unnamed_subquery_3.k2, unnamed_subquery_3.k3
+   Group Key: unnamed_subquery_1.k1, unnamed_subquery_1.k2, unnamed_subquery_1.k3
    ->  Gather Merge
          Workers Planned: 2
          ->  Sort
-               Sort Key: unnamed_subquery_3.k1, unnamed_subquery_3.k2, unnamed_subquery_3.k3
+               Sort Key: unnamed_subquery_1.k1, unnamed_subquery_1.k2, unnamed_subquery_1.k3
                ->  Parallel Append
-                     ->  Subquery Scan on unnamed_subquery_3
-                           ->  Index Only Scan using t1m_k1k2k3 on t1m t4
-                                 Index Cond: (k1 = 3000)
-                     ->  Subquery Scan on unnamed_subquery
-                           ->  Index Scan using t1m_pkey on t1m t1
-                                 Index Cond: ((id >= 499996) AND (id <= 500005))
                      ->  Subquery Scan on unnamed_subquery_1
                            ->  Parallel Index Only Scan using t1m_k1k2k3 on t1m t2
                                  Index Cond: (k3 = 5000)
                      ->  Subquery Scan on unnamed_subquery_2
                            ->  Parallel Index Only Scan using t1m_k1k2k3 on t1m t3
                                  Index Cond: (k2 = 2000)
+                     ->  Subquery Scan on unnamed_subquery_3
+                           ->  Parallel Index Only Scan using t1m_k1k2k3 on t1m t4
+                                 Index Cond: (k1 = 3000)
+                     ->  Subquery Scan on unnamed_subquery
+                           ->  Parallel Index Scan using t1m_pkey on t1m t1
+                                 Index Cond: ((id >= 499996) AND (id <= 500005))
 (19 rows)
 
 --
@@ -385,20 +396,20 @@ ORDER BY k3, id;
                                       QUERY PLAN                                       
 ---------------------------------------------------------------------------------------
  Finalize GroupAggregate
-   Group Key: unnamed_subquery_3.k3, unnamed_subquery_3.id
+   Group Key: unnamed_subquery_1.k3, unnamed_subquery_1.id
    ->  Gather Merge
          Workers Planned: 2
          ->  Sort
-               Sort Key: unnamed_subquery_3.k3, unnamed_subquery_3.id
+               Sort Key: unnamed_subquery_1.k3, unnamed_subquery_1.id
                ->  Partial HashAggregate
-                     Group Key: unnamed_subquery_3.k3, unnamed_subquery_3.id
+                     Group Key: unnamed_subquery_1.k3, unnamed_subquery_1.id
                      ->  Parallel Append
-                           ->  Subquery Scan on unnamed_subquery_3
-                                 ->  Index Scan using t1m_k1k2k3 on t1m t4
-                                       Index Cond: (k1 <= 100)
                            ->  Subquery Scan on unnamed_subquery_1
                                  ->  Parallel Index Scan using t1m_k1k2k3 on t1m t2
                                        Index Cond: (k3 <= 100)
+                           ->  Subquery Scan on unnamed_subquery_3
+                                 ->  Parallel Index Scan using t1m_k1k2k3 on t1m t4
+                                       Index Cond: (k1 <= 100)
                            ->  Subquery Scan on unnamed_subquery_2
                                  ->  Parallel Index Scan using t1m_k1k2k3 on t1m t3
                                        Index Cond: (k2 <= 100)
@@ -453,8 +464,9 @@ SELECT 0 FROM t1m t;
 -- row estimate, and with it the inner batch count, by the parallel divisor
 -- (#32653); at this size that win does not pay for the default
 -- parallel_setup_cost, which #33413 calibrated against the division, but it
--- pays for the old one.  With yb_parallel_range_size set to 256kB the outer
--- index scan covers enough parallel ranges for two workers.
+-- pays for the old one.  With yb_parallel_range_size set to 256kB the rows
+-- of the outer index scan are in three parallel ranges, one for each of the
+-- two workers and the leader.
 --
 -- Keep the self-join on the primary key from being eliminated.
 SET enable_self_join_elimination = off;
@@ -552,7 +564,6 @@ ORDER BY k1 LIMIT 10;
 -- divided batch work exceeds the setup cost.  Flips serial if the outer
 -- row estimate loses its parallel-divisor division.
 --
-/*+ Set(yb_parallel_range_size 256kB) */
 EXPLAIN (COSTS off, SUMMARY off)
 SELECT a.id, b.k2 FROM t1m a JOIN t1m b ON b.id = a.id
 WHERE a.k1 BETWEEN 5000-(330/2-1) AND 5000+(330/2);

@@ -170,6 +170,9 @@ SELECT k1, k2, k3, length(v) FROM t1m t WHERE k1 >= 1000 ORDER BY k3;
 --
 
 EXPLAIN (COSTS off, SUMMARY off)
+SELECT id, k1, k2, k3, length(v) FROM t1m t WHERE k1 BETWEEN 5000-(700/2 - 1) AND 5000+(700/2);
+
+EXPLAIN (COSTS off, SUMMARY off)
 SELECT id, k1, k2, k3, length(v) FROM t1m t WHERE k2 BETWEEN 5000-(500/2 - 1) AND 5000+(500/2);
 
 EXPLAIN (COSTS off, SUMMARY off)
@@ -193,24 +196,25 @@ SELECT k1, k2, k3 FROM t1m t WHERE k3 BETWEEN 5000-(400/2 - 1) AND 5000+(400/2);
 
 
 --
--- Should not choose a PARALLEL scan of one parallel range, because one
--- executor then reads all the rows (#37392).
+-- Should not choose a PARALLEL index scan when the rows it reads are in
+-- fewer parallel ranges than it has executors, because an executor left
+-- without a range reads nothing (#37392).
 --
 
--- The condition on the first index column bounds the scan to less than one
--- range.
+-- 200 values of the first index column are in one or two ranges: SERIAL
+-- index scan.
 EXPLAIN (COSTS off, SUMMARY off)
 SELECT id, k1, k2, k3, length(v) FROM t1m t WHERE k1 BETWEEN 5000-(200/2 - 1) AND 5000+(200/2);
 
--- With yb_parallel_range_size set to 16MB the index has three ranges, and
--- the condition on the first index column bounds the scan to a tenth of the
--- index.
+-- With yb_parallel_range_size set to 16MB, 1000 values of the first index
+-- column are in one range of the index, and the table has many ranges:
+-- PARALLEL seq scan.
 /*+ Set(yb_parallel_range_size 16MB) */
 EXPLAIN (COSTS off, SUMMARY off)
 SELECT id, k1, k2, k3, length(v) FROM t1m t WHERE k1 BETWEEN 5000-(1000/2 - 1) AND 5000+(1000/2);
 
--- The rows that match a condition on the second index column are in all the
--- ranges, so this one stays a PARALLEL index scan.
+-- The rows that match a condition on the second index column are in every
+-- range of the index, so this one stays a PARALLEL index scan.
 /*+ Set(yb_parallel_range_size 16MB) */
 EXPLAIN (COSTS off, SUMMARY off)
 SELECT id, k1, k2, k3, length(v) FROM t1m t WHERE k2 BETWEEN 5000-(1000/2 - 1) AND 5000+(1000/2);
@@ -280,8 +284,9 @@ SELECT 0 FROM t1m t;
 -- row estimate, and with it the inner batch count, by the parallel divisor
 -- (#32653); at this size that win does not pay for the default
 -- parallel_setup_cost, which #33413 calibrated against the division, but it
--- pays for the old one.  With yb_parallel_range_size set to 256kB the outer
--- index scan covers enough parallel ranges for two workers.
+-- pays for the old one.  With yb_parallel_range_size set to 256kB the rows
+-- of the outer index scan are in three parallel ranges, one for each of the
+-- two workers and the leader.
 --
 
 -- Keep the self-join on the primary key from being eliminated.
@@ -342,7 +347,6 @@ ORDER BY k1 LIMIT 10;
 -- row estimate loses its parallel-divisor division.
 --
 
-/*+ Set(yb_parallel_range_size 256kB) */
 EXPLAIN (COSTS off, SUMMARY off)
 SELECT a.id, b.k2 FROM t1m a JOIN t1m b ON b.id = a.id
 WHERE a.k1 BETWEEN 5000-(330/2-1) AND 5000+(330/2);

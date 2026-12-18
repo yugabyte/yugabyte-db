@@ -40,7 +40,7 @@ public class TestPgParallelReadIsolation extends BasePgSQLTest {
   // tablet's memtable and intents.  Several copies of the test running in parallel then exhaust
   // the host, starving reactor threads past the consensus stuck-RPC threshold, which FATALs the
   // daemons.  Row count does not affect what any of the tests here assert: parallelism is forced
-  // via yb_test_force_parallel, which yields the same two workers for either size.
+  // via yb_parallel_range_rows, which yields the same two workers for either size.
   private static final int NUM_ROWS = BuildTypeUtil.nonSanitizerVsSanitizer(100000, 10000);
 
   @Override
@@ -97,8 +97,6 @@ public class TestPgParallelReadIsolation extends BasePgSQLTest {
   private void forceParallel(Statement stmt) throws SQLException {
     stmt.executeUpdate("SET yb_enable_base_scans_cost_model TO true");
     stmt.executeUpdate("SET yb_parallel_range_rows TO 1");
-    // The tables are one parallel range each, so only yb_test_force_parallel gets them workers.
-    stmt.executeUpdate("SET yb_test_force_parallel TO force");
     stmt.executeUpdate("SET parallel_setup_cost TO 0");
     stmt.executeUpdate("SET parallel_tuple_cost TO 0");
   }

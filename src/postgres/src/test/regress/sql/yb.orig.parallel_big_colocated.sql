@@ -45,9 +45,6 @@ COMMIT;
 
 -- backward scan
 set enable_sort to false;
--- At the default range size the index is close to two parallel ranges, and
--- the row count that ANALYZE sampled decides between one worker and two.
-/*+ Set(yb_parallel_range_size 8MB) */
 EXPLAIN (costs off)
 SELECT pc_id, pc_address, pc_phone, pc_email FROM pcustomer WHERE pc_name like 'Customer #4_' ORDER BY pc_phone DESC;
 SELECT pc_id, pc_address, pc_phone, pc_email FROM pcustomer WHERE pc_name like 'Customer #4_' ORDER BY pc_phone DESC;

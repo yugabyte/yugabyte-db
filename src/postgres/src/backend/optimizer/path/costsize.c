@@ -8168,6 +8168,17 @@ yb_num_executors(Path *path)
 }
 
 /*
+ * Number of parallel ranges an on-disk volume is split into.  The count is
+ * floored at one, because a volume below yb_parallel_range_size, even an
+ * empty one, is still scanned as one range.
+ */
+static Cardinality
+yb_parallel_ranges(Cardinality range_tuples, int32 row_width)
+{
+	return Max(ceil(range_tuples * row_width / yb_parallel_range_size), 1.0);
+}
+
+/*
  * Per-executor (= per-loop) page count for a parallel-range index walk.  The
  * swept on-disk volume is split into ceil(volume / yb_parallel_range_size)
  * parallel ranges (at least one range exists overall), which the executors
@@ -8187,14 +8198,8 @@ yb_parallel_partition_pages(Cardinality range_tuples, int32 row_width,
 							double num_executors,
 							Cardinality saop_floor)
 {
-	Cardinality	total_pages = ceil(range_tuples * row_width /
-									   yb_parallel_range_size);
-
-	/* At least one parallel range exists overall. */
-	if (total_pages < 1.0)
-		total_pages = 1.0;
-
-	Cardinality	pages = total_pages / num_executors;
+	Cardinality	pages = yb_parallel_ranges(range_tuples, row_width) /
+		num_executors;
 
 	if (saop_floor > pages)
 		pages = saop_floor;
@@ -8368,13 +8373,25 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 								(double) yb_parallel_range_size /
 								yb_num_executors(path));
 
+		path->rows = clamp_row_est(path->rows / parallel_divisor);
+
+		/*
+		 * Divide the work of the scan by no more than its number of
+		 * parallel ranges.  An executor reads whole ranges, so with fewer
+		 * ranges than executors the full divisor would cost the scan at
+		 * less than the work of an executor that reads one range.  The row
+		 * estimate above keeps the full divisor, which Gather multiplies
+		 * back.
+		 */
+		parallel_divisor = Min(parallel_divisor,
+							   yb_parallel_ranges(baserel->tuples,
+												  tuple_width));
+
 		remote_filtered_rows = clamp_row_est(remote_filtered_rows /
 											 parallel_divisor);
 
 		adjusted_baserel_tuples = clamp_row_est(baserel->tuples /
 												parallel_divisor);
-
-		path->rows = clamp_row_est(path->rows / parallel_divisor);
 	}
 	else
 	{
@@ -10295,182 +10312,6 @@ yb_estimate_distinct_index_scan(PlannerInfo *root,
 }
 
 /*
- * yb_relation_parallel_ranges
- *		Estimates the number of parallel ranges of a table or an index that
- *		holds 'tuples' tuples of 'width' bytes on disk.  The result is not
- *		rounded.
- *
- * A parallel scan divides each tablet into ranges of yb_parallel_range_size,
- * so each tablet forms at least one range.  A colocated relation is in one
- * tablet.
- */
-static double
-yb_relation_parallel_ranges(Oid relid, double tuples, int32 width)
-{
-	double		num_tablets = 1.0;
-
-	if (!IsCatalogRelationOid(relid))
-	{
-		YbcTableProperties properties = YbGetTablePropertiesById(relid);
-
-		if (!properties->is_colocated)
-			num_tablets = Max((double) properties->num_tablets, 1.0);
-	}
-
-	return num_tablets * Max(tuples * width / num_tablets /
-							 yb_parallel_range_size,
-							 1.0);
-}
-
-/*
- * yb_seqscan_parallel_ranges
- *		Estimates the number of parallel ranges of a table, which a sequential
- *		scan reads in full.
- */
-double
-yb_seqscan_parallel_ranges(PlannerInfo *root, RelOptInfo *baserel)
-{
-	Oid			reloid = planner_rt_fetch(baserel->relid, root)->relid;
-
-	return ceil(yb_relation_parallel_ranges(reloid, baserel->tuples,
-											yb_get_relation_data_width(baserel,
-																	   reloid)));
-}
-
-/*
- * yb_index_scan_parallel_ranges
- *		Estimates the number of parallel ranges that hold the index tuples
- *		that an index scan reads.
- *
- * A parallel scan divides the index into ranges of yb_parallel_range_size,
- * and each executor takes whole ranges.  The index conditions do not limit
- * the ranges that the executors take, so an executor that takes a range
- * outside the conditions finds no tuples in it.
- *
- * The tuples that the scan reads are in the span of the index that the
- * conditions on the leading columns bound: the conditions on the first
- * column, and those on each next column while every column before it is
- * fixed to one value.  Tuples that match the conditions on the later columns
- * are spread over that span.  The estimate is the number of ranges that the
- * span fills, which is the least it can overlap: a range boundary inside the
- * span can add one, but a span that starts or ends where the index does, as
- * with a condition bounded on one side, adds none, and an executor planned for
- * a range that is not there does no work.
- *
- * An IN list bounds the span by its lowest and highest elements, but the
- * scan reads only the tuples of each element.  Its elements are taken as
- * spread evenly over the ranges of the span, so n elements in N ranges fall
- * in N * (1 - (1 - 1/N)^n) of them, and the estimate is that number or the
- * ranges that the matching tuples fill, whichever is higher.
- *
- * 'index_ranges' is the number of ranges of the whole index, and 'row_width'
- * the on-disk width of an index tuple.
- */
-static double
-yb_index_scan_parallel_ranges(PlannerInfo *root, RelOptInfo *baserel,
-							  IndexOptInfo *index,
-							  List **index_conditions_on_each_column,
-							  double index_ranges, int32 row_width)
-{
-	Selectivity span_selectivity = 1.0;
-	Selectivity match_selectivity = 1.0;
-	double		num_points = 1.0;
-	double		range_tuples = (double) yb_parallel_range_size / row_width;
-	double		span_ranges;
-	double		match_ranges;
-
-	for (int index_col = 0; index_col < index->nkeycolumns; ++index_col)
-	{
-		List	   *conditions = index_conditions_on_each_column[index_col];
-		List	   *range_conditions = NIL;
-		Selectivity in_span_selectivity = 1.0;
-		bool		fixed_value = false;
-		bool		in_list = false;
-		ListCell   *lc;
-
-		if (conditions == NIL)
-			break;
-
-		foreach(lc, conditions)
-		{
-			RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);
-			Expr	   *clause = rinfo->clause;
-
-			if (IsA(clause, ScalarArrayOpExpr))
-			{
-				Selectivity bounding_selectivity;
-				int			num_elems;
-
-				in_list = true;
-				if (yb_estimate_saop_bounding_range_selectivity(root, rinfo,
-																baserel->relid,
-																&bounding_selectivity,
-																&num_elems))
-				{
-					/* The hash codes of the elements are not in their order. */
-					if (index_col >= index->nhashcolumns)
-						in_span_selectivity *= bounding_selectivity;
-					num_points *= Max(num_elems, 1);
-				}
-				else
-				{
-					ScalarArrayOpExpr *saop = (ScalarArrayOpExpr *) clause;
-
-					num_points *=
-						Max(estimate_array_length(root, lsecond(saop->args)),
-							1.0);
-				}
-				continue;
-			}
-
-			range_conditions = lappend(range_conditions, rinfo);
-
-			if (IsA(clause, OpExpr))
-				fixed_value |=
-					(get_op_opfamily_strategy(((OpExpr *) clause)->opno,
-											  index->opfamily[index_col]) ==
-					 BTEqualStrategyNumber);
-			else if (IsA(clause, NullTest))
-				fixed_value |=
-					(((NullTest *) clause)->nulltesttype == IS_NULL);
-		}
-
-		/*
-		 * The tuples are in the order of the hash code of the hash columns,
-		 * so only a condition that fixes the values of a hash column bounds
-		 * the span.
-		 */
-		if (index_col < index->nhashcolumns && !fixed_value && !in_list)
-		{
-			list_free(range_conditions);
-			break;
-		}
-
-		span_selectivity *= in_span_selectivity *
-			clauselist_selectivity(root, range_conditions, baserel->relid,
-								   JOIN_INNER, NULL);
-		match_selectivity *=
-			clauselist_selectivity(root, conditions, baserel->relid,
-								   JOIN_INNER, NULL);
-		list_free(range_conditions);
-
-		if (!fixed_value)
-			break;
-	}
-
-	span_ranges = Max(ceil(span_selectivity * index_ranges), 1.0);
-	if (num_points <= 1.0)
-		return span_ranges;
-
-	match_ranges = Max(ceil(match_selectivity * index->tuples / range_tuples),
-					   1.0);
-	return Min(span_ranges,
-			   Max(match_ranges,
-				   span_ranges * (1.0 - pow(1.0 - 1.0 / span_ranges,
-											num_points))));
-}
-
-/*
  * yb_cost_index
  *		Determines and returns the cost of scanning a relation using an index.
  *		This is simlar to cost_index function but tailored for YB.
@@ -10597,7 +10438,6 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	int32		baserel_tuple_width = 0;
 	int32		docdb_result_width;
 	int32		ybctid_width;
-	YbTableDistribution rel_dist = YB_SYSTEM;
 	bool		baserel_is_colocated;
 	bool		need_remote_index_filters;
 	double		parallel_divisor = 1.0;
@@ -10652,11 +10492,10 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 								   baserel_oid :
 								   path->indexinfo->indexoid);
 
-			rel_dist = YbGetTableDistributionById(rel_oid);
 			path->path.parallel_workers =
-				yb_compute_parallel_worker(baserel, rel_dist,
-										   max_parallel_workers_per_gather,
-										   -1 /* num_ranges */ );
+				yb_compute_parallel_worker(baserel,
+										   YbGetTableDistributionById(rel_oid),
+										   max_parallel_workers_per_gather);
 		}
 		else
 			path->path.parallel_workers =
@@ -10937,62 +10776,6 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		num_nexts += num_dir_steps;
 
 	/*
-	 * Compute the index tuple and ybctid widths.
-	 */
-	index_tuple_width = yb_get_index_tuple_width(index, baserel_oid,
-												 is_primary_index);
-
-	ybctid_width = yb_get_ybctid_width(baserel_oid, index, is_primary_index);
-	path->ybctid_width = ybctid_width;
-
-	/*
-	 * Effective per-row width of an on-disk secondary index entry: the
-	 * indexed columns plus the encoded base-table ybctid that DocDB
-	 * stores with each row.  index_tuple_width's HIDDEN_COLUMNS_SIZE
-	 * filler under-approximates the ybctid encoding, so swap it for
-	 * the real encoded width when sizing parallel-range partitions.
-	 *
-	 * For a PK the entry is the whole base row, so the encoded-key
-	 * overhead (which would also be data-type/composite dependent) is a
-	 * small share of the row width; the HIDDEN_COLUMNS_SIZE filler is
-	 * close enough for partition sizing, so leave index_tuple_width as is.
-	 */
-	int32		disk_index_tuple_width =
-		(is_primary_index ?
-		 index_tuple_width :
-		 (index_tuple_width - HIDDEN_COLUMNS_SIZE + ybctid_width));
-
-	/*
-	 * Executors beyond the parallel ranges that hold the tuples of this scan
-	 * find no tuples, so do not plan workers for them.  Without conditions
-	 * on all the hash columns the scan reads the whole index.
-	 */
-	if (partial_path && baserel->is_yb_relation &&
-		yb_exist_conditions_on_all_hash_keys_)
-	{
-		Oid			index_storage_oid =
-			((is_primary_index || index->hypothetical) ?
-			 baserel_oid : index->indexoid);
-		double		index_ranges =
-			yb_relation_parallel_ranges(index_storage_oid, index->tuples,
-										disk_index_tuple_width);
-
-		path->path.parallel_workers =
-			yb_compute_parallel_worker(baserel, rel_dist,
-									   max_parallel_workers_per_gather,
-									   yb_index_scan_parallel_ranges(root, baserel, index,
-																	 index_conditions_on_each_column,
-																	 index_ranges,
-																	 disk_index_tuple_width));
-
-		/* As above, the path will be rejected. */
-		if (path->path.parallel_workers <= 0)
-			return;
-	}
-
-	pfree(index_conditions_on_each_column);
-
-	/*
 	 * per_merge_cost is the cost of merging DocDB key-value pairs to form a
 	 * PG tuple.
 	 */
@@ -11036,34 +10819,6 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	/* Adjust costing for parallelism, if used. */
 	Cardinality	adjusted_index_tuples = index->tuples;
 	double		num_executors = yb_num_executors(&path->path);
-
-	if (path->path.parallel_workers > 0)
-	{
-		parallel_divisor = get_parallel_divisor(&path->path);
-		adjusted_index_tuples = index->tuples / parallel_divisor;
-		num_seeks = ceil(num_seeks / parallel_divisor);
-		num_nexts = ceil(num_nexts / parallel_divisor);
-		num_prevs = ceil(num_prevs / parallel_divisor);
-		path->path.rows = clamp_row_est(path->path.rows / parallel_divisor);
-	}
-
-	/*
-	 * Index tuples that match the index conditions and remote index filters,
-	 * i.e. the rows the index side hands on, and the rows in range the remote
-	 * index filters are evaluated on.  A distinct index scan hands on one row
-	 * per result group, and its filters see the rows the skip loop examines.
-	 */
-	num_index_tuples_matched =
-		clamp_row_est(index_selectivity * adjusted_index_tuples);
-
-	Cardinality	num_index_tuples_examined =
-		clamp_row_est(index_conditions_selectivity * adjusted_index_tuples);
-
-	if (is_distinct_scan)
-	{
-		num_index_tuples_matched = distinct_result_groups;
-		num_index_tuples_examined = distinct_rows_examined;
-	}
 
 	/*
 	 * Index tuples covered by the index conditions alone (the swept
@@ -11123,8 +10878,117 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		}
 	}
 
-	/* Finalised below once index_tuple_width is known. */
 	Cardinality	saop_pages_per_worker = 0;
+
+	index_tuple_width = yb_get_index_tuple_width(index, baserel_oid,
+												 is_primary_index);
+
+	/*
+	 * Per-worker SAOP page floor.  A colocated PK SAOP is dispatched by pggate
+	 * as one ybctid batch to the single colocated tablet
+	 * (SubstituteKeyBindsWithYbctids), so its RPCs do not scale with parallel
+	 * ranges.  Every other path (non-colocated PK, IOS, non-PK, serial)
+	 * sweeps one RPC per parallel-range partition (per executor when parallel).
+	 */
+	if (any_saop_bounded && num_sa_scans > 1.0)
+	{
+		if (is_primary_index && path->path.parallel_workers > 0 &&
+			baserel_is_colocated)
+		{
+			saop_pages_per_worker = 1.0;
+		}
+		else
+		{
+			Cardinality	saop_bounding_range_tuples =
+				clamp_row_est(saop_bounding_range_selectivity * index->tuples);
+			Cardinality	page_cap = (path->path.parallel_workers > 0)
+				? (Cardinality) yb_parallel_range_size
+				: (Cardinality) (yb_fetch_size_limit > 0 ? yb_fetch_size_limit
+														 : yb_parallel_range_size);
+			double		executors = (path->path.parallel_workers > 0
+									 ? num_executors : 1.0);
+
+			saop_pages_per_worker =
+				ceil(ceil(saop_bounding_range_tuples * index_tuple_width /
+						  page_cap) / executors);
+		}
+		saop_pages_per_worker =
+			fmin((double) num_sa_scans, fmax(saop_pages_per_worker, 1.0));
+	}
+
+	ybctid_width = yb_get_ybctid_width(baserel_oid, index, is_primary_index);
+	path->ybctid_width = ybctid_width;
+
+	/*
+	 * Effective per-row width of an on-disk secondary index entry: the
+	 * indexed columns plus the encoded base-table ybctid that DocDB
+	 * stores with each row.  index_tuple_width's HIDDEN_COLUMNS_SIZE
+	 * filler under-approximates the ybctid encoding, so swap it for
+	 * the real encoded width when sizing parallel-range partitions.
+	 *
+	 * For a PK the entry is the whole base row, so the encoded-key
+	 * overhead (which would also be data-type/composite dependent) is a
+	 * small share of the row width; the HIDDEN_COLUMNS_SIZE filler is
+	 * close enough for partition sizing, so leave index_tuple_width as is.
+	 */
+	int32		disk_index_tuple_width =
+		(is_primary_index ?
+		 index_tuple_width :
+		 (index_tuple_width - HIDDEN_COLUMNS_SIZE + ybctid_width));
+
+	if (path->path.parallel_workers > 0)
+	{
+		parallel_divisor = get_parallel_divisor(&path->path);
+		path->path.rows = clamp_row_est(path->path.rows / parallel_divisor);
+
+		/*
+		 * Divide the work of the scan by no more than the number of
+		 * parallel ranges it reads.  An executor reads whole ranges, so
+		 * with fewer ranges than executors the full divisor would cost the
+		 * scan at less than the work of an executor that reads one range.
+		 * The scan reads the ranges that hold the tuples its index
+		 * conditions select; without a condition on the first index column
+		 * those tuples are spread over every range of the index.  The row
+		 * estimate above keeps the full divisor, which Gather multiplies
+		 * back.
+		 */
+		Cardinality	range_tuples =
+			(index_conditions_on_each_column[0] != NIL) ?
+			num_index_tuples_in_range_total : index->tuples;
+
+		parallel_divisor =
+			Min(parallel_divisor,
+				num_executors *
+				yb_parallel_partition_pages(range_tuples,
+											disk_index_tuple_width,
+											num_executors,
+											saop_pages_per_worker));
+
+		adjusted_index_tuples = index->tuples / parallel_divisor;
+		num_seeks = ceil(num_seeks / parallel_divisor);
+		num_nexts = ceil(num_nexts / parallel_divisor);
+		num_prevs = ceil(num_prevs / parallel_divisor);
+	}
+
+	pfree(index_conditions_on_each_column);
+
+	/*
+	 * Index tuples that match the index conditions and remote index filters,
+	 * i.e. the rows the index side hands on, and the rows in range the remote
+	 * index filters are evaluated on.  A distinct index scan hands on one row
+	 * per result group, and its filters see the rows the skip loop examines.
+	 */
+	num_index_tuples_matched =
+		clamp_row_est(index_selectivity * adjusted_index_tuples);
+
+	Cardinality	num_index_tuples_examined =
+		clamp_row_est(index_conditions_selectivity * adjusted_index_tuples);
+
+	if (is_distinct_scan)
+	{
+		num_index_tuples_matched = distinct_result_groups;
+		num_index_tuples_examined = distinct_rows_examined;
+	}
 
 	/*
 	 * Estimate the selectivity of the final result. We already computed
@@ -11197,41 +11061,9 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 											 local_clauses != NIL);
 
 	/*
-	 * Per-worker SAOP page floor.  A colocated PK SAOP is dispatched by pggate
-	 * as one ybctid batch to the single colocated tablet
-	 * (SubstituteKeyBindsWithYbctids), so its RPCs do not scale with parallel
-	 * ranges.  Every other path (non-colocated PK, IOS, non-PK, serial)
-	 * sweeps one RPC per parallel-range partition (per executor when parallel).
-	 */
-	if (any_saop_bounded && num_sa_scans > 1.0)
-	{
-		if (is_primary_index && path->path.parallel_workers > 0 &&
-			baserel_is_colocated)
-		{
-			saop_pages_per_worker = 1.0;
-		}
-		else
-		{
-			Cardinality	saop_bounding_range_tuples =
-				clamp_row_est(saop_bounding_range_selectivity * index->tuples);
-			Cardinality	page_cap = (path->path.parallel_workers > 0)
-				? (Cardinality) yb_parallel_range_size
-				: (Cardinality) (yb_fetch_size_limit > 0 ? yb_fetch_size_limit
-														 : yb_parallel_range_size);
-			double		executors = (path->path.parallel_workers > 0
-									 ? num_executors : 1.0);
-
-			saop_pages_per_worker =
-				ceil(ceil(saop_bounding_range_tuples * index_tuple_width /
-						  page_cap) / executors);
-		}
-		saop_pages_per_worker =
-			fmin((double) num_sa_scans, fmax(saop_pages_per_worker, 1.0));
-	}
-
-	/*
 	 * Compute the final result width.
 	 */
+
 	docdb_result_width = yb_get_docdb_result_width(&path->path, root,
 												   true,	/* is_index_path */
 												   is_primary_index,

@@ -1880,8 +1880,6 @@ public class TestPgTransparentRestarts extends BasePgSQLTest {
     protected void forceParallel(Statement stmt) throws Exception {
       stmt.execute("SET yb_enable_base_scans_cost_model TO true");
       stmt.execute("SET yb_parallel_range_rows TO 1");
-      // The table is one parallel range, so only yb_test_force_parallel gets it workers.
-      stmt.execute("SET yb_test_force_parallel TO force");
       stmt.execute("SET parallel_setup_cost TO 0");
       stmt.execute("SET parallel_tuple_cost TO 0");
     }

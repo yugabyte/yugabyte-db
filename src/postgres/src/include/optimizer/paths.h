@@ -300,8 +300,7 @@ extern void add_paths_to_append_rel(PlannerInfo *root, RelOptInfo *rel,
 
 /* YB */
 extern int	yb_compute_parallel_worker(RelOptInfo *rel,
-									   YbTableDistribution yb_dist, int max_workers,
-									   double num_ranges);
+									   YbTableDistribution yb_dist, int max_workers);
 extern void ybTraceRelOptInfo(PlannerInfo *root, RelOptInfo *relOptInfo, char *msg);
 extern void ybTraceRelOptInfoList(PlannerInfo *root, List *relOptInfoList, char *msg);
 extern void ybTraceRelds(PlannerInfo *root, Relids relids, char *msg);
