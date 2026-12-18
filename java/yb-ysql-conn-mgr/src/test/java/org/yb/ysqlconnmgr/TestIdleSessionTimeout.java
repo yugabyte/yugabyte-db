@@ -47,6 +47,15 @@ public class TestIdleSessionTimeout extends BaseYsqlConnMgr {
   // Conn mgr checks a client's idle time when its loop wakes, at least once a minute.
   private static final long CHECK_INTERVAL_MS = 60_000L;
 
+  // Margin on top of the check interval, for a loaded machine.
+  private static final long CHECK_MARGIN_MS = 10_000L;
+
+  // Wait out the longest delay before conn mgr acts on a timeout. An assertion that a client was
+  // not closed means nothing before this has passed.
+  private static void waitForIdleSessionCheck() throws InterruptedException {
+    Thread.sleep(CHECK_INTERVAL_MS + CHECK_MARGIN_MS);
+  }
+
   @Override
   protected void customizeMiniClusterBuilder(MiniYBClusterBuilder builder) {
     super.customizeMiniClusterBuilder(builder);
@@ -143,7 +152,7 @@ public class TestIdleSessionTimeout extends BaseYsqlConnMgr {
       assertEquals(1, selectOne(startupClient));
       assertEquals(1, selectOne(plainClient));
 
-      Thread.sleep(CHECK_INTERVAL_MS + 10_000L);
+      waitForIdleSessionCheck();
 
       assertClosedByIdleSessionTimeout(setClient);
       assertClosedByIdleSessionTimeout(startupClient);
@@ -174,11 +183,36 @@ public class TestIdleSessionTimeout extends BaseYsqlConnMgr {
         }
       }
 
-      Thread.sleep(CHECK_INTERVAL_MS + 10_000L);
+      waitForIdleSessionCheck();
 
       assertClosedByIdleSessionTimeout(startupClient);
       assertEquals(1, selectOne(defaultClient));
       assertEquals("The pooled backend was replaced", defaultClientPid, backendPid(defaultClient));
+    }
+  }
+
+  // A rolled back SET restores the startup value, and a RESET with no startup value restores the
+  // default, which is no timeout.
+  @Test
+  public void testRollbackAndResetWithoutStartupValue() throws Exception {
+    restartWithSingleBackend();
+
+    try (Connection rollbackClient = connectAsRole("-c idle_session_timeout=1s");
+         Connection resetClient = connectAsRole()) {
+      try (Statement stmt = rollbackClient.createStatement()) {
+        stmt.execute("BEGIN");
+        stmt.execute("SET idle_session_timeout = '30min'");
+        stmt.execute("ROLLBACK");
+      }
+      try (Statement stmt = resetClient.createStatement()) {
+        stmt.execute("SET idle_session_timeout = '1s'");
+        stmt.execute("RESET idle_session_timeout");
+      }
+
+      waitForIdleSessionCheck();
+
+      assertClosedByIdleSessionTimeout(rollbackClient);
+      assertEquals(1, selectOne(resetClient));
     }
   }
 
