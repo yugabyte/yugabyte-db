@@ -27,6 +27,8 @@
 #include "yb/common/common_net.h"
 #include "yb/common/common_types.pb.h"
 
+#include "yb/consensus/raft_consensus.h"
+
 #include "yb/gutil/casts.h"
 
 #include "yb/integration-tests/cluster_itest_util.h"
@@ -35,6 +37,7 @@
 #include "yb/integration-tests/yb_table_test_base.h"
 
 #include "yb/master/catalog_entity_info.h"
+#include "yb/master/catalog_manager.h"
 #include "yb/master/catalog_manager_if.h"
 #include "yb/master/master-test-util.h"
 #include "yb/master/master.h"
@@ -43,6 +46,7 @@
 #include "yb/master/master_cluster_client.h"
 #include "yb/master/master_heartbeat.proxy.h"
 #include "yb/master/master_types.pb.h"
+#include "yb/master/scoped_leader_shared_lock.h"
 #include "yb/master/ts_descriptor.h"
 #include "yb/master/ts_manager.h"
 
@@ -72,6 +76,7 @@ DECLARE_bool(enable_load_balancing);
 DECLARE_int32(heartbeat_interval_ms);
 DECLARE_int32(raft_heartbeat_interval_ms);
 DECLARE_bool(TEST_pause_before_remote_bootstrap);
+DECLARE_bool(TEST_skip_election_when_fail_detected);
 DECLARE_bool(TEST_tserver_disable_heartbeat);
 DECLARE_int32(committed_config_change_role_timeout_sec);
 DECLARE_string(TEST_master_universe_uuid);
@@ -693,6 +698,83 @@ TEST_F(MasterHeartbeatITestOneTServer, FullReportContinutation) {
     // The continuation should succeed and the full report should be complete.
     ASSERT_FALSE(resp.needs_full_tablet_report());
   }
+}
+
+class MasterHeartbeatITestThreeMasters : public YBMiniClusterTestBase<MiniCluster> {
+  void SetUp() override {
+    YBMiniClusterTestBase<MiniCluster>::SetUp();
+    MiniClusterOptions opts;
+    opts.num_tablet_servers = 1;
+    opts.num_masters = 3;
+    cluster_ = std::make_unique<MiniCluster>(opts);
+    ASSERT_OK(cluster_->Start());
+  }
+};
+
+// CheckLeaderRoleAndReadyTerm passes on the leader, and fails on a master that loses leadership
+// while it holds the leader lock.
+TEST_F(MasterHeartbeatITestThreeMasters, LeaderRoleAndReadyTermFollowsLeadership) {
+  // The test's leader is master 0: the mini cluster's simulated network does not let the TServer
+  // reach the third master, and the cluster check at teardown hangs if that one is the leader.
+  ASSERT_OK(cluster_->StepDownMasterLeaderAndWaitForNewLeader(
+      cluster_->mini_master(0)->permanent_uuid()));
+
+  // No master starts an election on its own, so the leader changes only when the test does it.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_skip_election_when_fail_detected) = true;
+
+  auto check_all_masters = [this](master::MiniMaster* leader) {
+    ASSERT_OK(leader->master()->WaitUntilCatalogManagerIsLeaderAndReadyForTests());
+    for (size_t i = 0; i < cluster_->num_masters(); ++i) {
+      auto* mini_master = cluster_->mini_master(i);
+      SCOPED_LEADER_SHARED_LOCK(l, &mini_master->catalog_manager_impl());
+      if (mini_master != leader) {
+        // A follower's lock is not held, so the check must not be called.
+        ASSERT_FALSE(l.IsInitializedAndIsLeader());
+        continue;
+      }
+      ASSERT_TRUE(l.IsInitializedAndIsLeader());
+      ASSERT_OK(mini_master->catalog_manager_impl().CheckLeaderRoleAndReadyTerm());
+      ASSERT_OK(mini_master->catalog_manager().CheckIsLeaderAndReady());
+    }
+  };
+
+  auto* leader = ASSERT_RESULT(cluster_->GetLeaderMiniMaster());
+  ASSERT_NO_FATALS(check_all_masters(leader));
+
+  {
+    // Held across the step-down, like a heartbeat that started while this master was the leader.
+    SCOPED_LEADER_SHARED_LOCK(l, &leader->catalog_manager_impl());
+    ASSERT_TRUE(l.IsInitializedAndIsLeader());
+    // No successor: the cluster has no leader until the test starts an election below.
+    consensus::LeaderStepDownRequestPB req;
+    req.set_tablet_id(leader->tablet_peer()->tablet_id());
+    req.set_force_step_down(true);
+    req.set_disable_graceful_transition(true);
+    consensus::LeaderStepDownResponsePB resp;
+    ASSERT_OK(ASSERT_RESULT(leader->tablet_peer()->GetConsensus())->StepDown(&req, &resp));
+    ASSERT_FALSE(resp.has_error()) << resp.ShortDebugString();
+    ASSERT_OK(WaitFor([leader]() -> Result<bool> {
+      return !leader->catalog_manager().CheckIsLeaderAndReady().ok();
+    }, 10s, "old leader fails CheckIsLeaderAndReady"));
+    auto s = leader->catalog_manager_impl().CheckLeaderRoleAndReadyTerm();
+    ASSERT_TRUE(s.IsIllegalState()) << s;
+    ASSERT_STR_CONTAINS(s.message().ToBuffer(), "Not the leader");
+    ASSERT_STR_CONTAINS(s.message().ToBuffer(), "Role: FOLLOWER");
+  }
+
+  // The same master becomes the leader again, in a new term: it has the full log, so it can win,
+  // and it can reach the TServer. An election can still lose a vote, so repeat it.
+  ASSERT_OK(WaitFor([leader]() -> Result<bool> {
+    if (leader->catalog_manager().CheckIsLeaderAndReady().ok()) {
+      return true;
+    }
+    RETURN_NOT_OK(VERIFY_RESULT(leader->tablet_peer()->GetRaftConsensus())->StartElection(
+        consensus::LeaderElectionData{
+            .mode = consensus::ElectionMode::ELECT_EVEN_IF_LEADER_IS_ALIVE,
+            .must_be_committed_opid = {}}));
+    return false;
+  }, 30s, "old leader becomes the leader again"));
+  ASSERT_NO_FATALS(check_all_masters(leader));
 }
 
 class MasterHeartbeatITestSixTablets : public MasterHeartbeatITest {
