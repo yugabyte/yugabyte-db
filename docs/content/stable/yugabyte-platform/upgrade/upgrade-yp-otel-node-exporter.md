@@ -12,7 +12,7 @@ menu:
 type: docs
 ---
 
-YugabyteDB Anywhere v2026.1.3.3 ships updated builds of the OpenTelemetry (OTel) Collector (0.165.1) and node_exporter (1.13.1-fips) that address security vulnerabilities (PLAT-24152, PLAT-22542, PLAT-24053). Upgrading YugabyteDB Anywhere does not replace either binary on the nodes of existing universes. After you upgrade YugabyteDB Anywhere to v2026.1.3.3 or later, perform the following procedures on each universe:
+YugabyteDB Anywhere v2026.1.3.3 ships updated builds of the OpenTelemetry (OTel) Collector (0.165.1) and node_exporter (1.13.1-fips) that address security vulnerabilities (PLAT-24152, PLAT-24053). Upgrading YugabyteDB Anywhere does not replace either binary on the nodes of existing universes. After you upgrade YugabyteDB Anywhere to v2026.1.3.3 or later, perform the following procedures on each universe:
 
 - [Update the OTel Collector](#update-the-otel-collector), if the universe exports metrics, audit logs, or query logs.
 - [Update node_exporter](#update-node-exporter).
@@ -231,7 +231,7 @@ Reprovision one node first. If it succeeds, reprovision the rest.
 
 #### Install the server launcher (v2026.1.3.3) {#install-the-server-launcher}
 
-In v2026.1.3.3, reprovisioning writes new yb-master and yb-tserver systemd units that start the servers using `/home/yugabyte/bin/yb-server-exec.sh`, but does not install that file. On a node without it, yb-master doesn't start, and the task fails on the first node.
+In v2026.1.3.3, reprovisioning writes new yb-master and yb-tserver systemd units that start the servers using `/home/yugabyte/bin/yb-server-exec.sh`, but does not install that file (PLAT-23460). On a node without it, yb-master doesn't start, and the task fails on the first node. This is fixed in a later release.
 
 These steps only add one file; the database processes keep running. The commands use the default paths (node agent in `/opt/yugabyte` and `/home/yugabyte` as the yugabyte user's home directory); change them if your nodes use other paths.
 
