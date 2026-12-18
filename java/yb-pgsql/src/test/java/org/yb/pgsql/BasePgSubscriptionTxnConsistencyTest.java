@@ -12,11 +12,12 @@
 //
 package org.yb.pgsql;
 
+import static org.yb.AssertionWrappers.fail;
+
 import java.sql.Connection;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
-import org.yb.client.TestUtils;
 
 /**
  * Transaction workloads checked at fences.  Every publication carries a fence table.  sync()
@@ -118,9 +119,16 @@ public abstract class BasePgSubscriptionTxnConsistencyTest
     fenceId++;
     execOnPublisher("INSERT INTO " + FENCE + " VALUES (" + fenceId + ")");
     String fenceQuery = "SELECT count(*) FROM " + FENCE + " WHERE id = " + fenceId;
-    TestUtils.waitFor(() -> "1".equals(scalar(subConn, fenceQuery)) || applyErrorCount() > 0,
-                      TIMEOUT_MS, POLL_INTERVAL_MS);
-    checkNoApplyErrors("waiting for fence " + fenceId);
+    String what = "waiting for fence " + fenceId;
+    long deadline = System.currentTimeMillis() + TIMEOUT_MS;
+    while (!"1".equals(scalar(subConn, fenceQuery))) {
+      checkNoApplyErrors(what);
+      if (System.currentTimeMillis() > deadline) {
+        fail(what + ": it did not arrive in " + TIMEOUT_MS + " ms");
+      }
+      Thread.sleep(POLL_INTERVAL_MS);
+    }
+    checkNoApplyErrors(what);
   }
 
   /**
