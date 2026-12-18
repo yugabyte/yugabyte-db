@@ -12,6 +12,20 @@
 #define YB_ENABLED TRUE
 
 /*
+ * Store the client context that Postgres built for this client. Returns -1 if
+ * the context is empty or larger than the buffer.
+ */
+int yb_client_set_context(od_client_t *client, const char *data, size_t len)
+{
+	if (len == 0 || len > sizeof(client->yb_client_context))
+		return -1;
+
+	memcpy(client->yb_client_context, data, len);
+	client->yb_client_context_len = (uint16_t)len;
+	return 0;
+}
+
+/*
  * Set the client context on a given server connection.
  * This 'server' should be attached to 'client' (given as input parameters).
  * If there is any error, it returns -1, else number of packets to be ignored
@@ -131,6 +145,55 @@ static int yb_send_guc_state(od_client_t *client, od_server_t *server,
 	return 1;
 }
 
+/*
+ * Send the client's context as a 'G' packet of subtype 'C', unless the backend
+ * last applied this same client's. Postgres sends no reply to it, so it adds
+ * no packet to ignore. Returns 0, or -1 on error.
+ */
+static int yb_send_client_context(od_client_t *client, od_server_t *server)
+{
+	od_instance_t *instance = client->global->instance;
+	machine_msg_t *msg;
+	char data[1 + YB_CONN_MGR_CLIENT_CONTEXT_MAX_SIZE];
+	int rc;
+
+	/*
+	 * Nothing to send when the client has no context, or the backend
+	 * already holds it (od_id_cmp() returns 1 for equal ids).
+	 */
+	if (client->yb_client_context_len == 0 ||
+	    od_id_cmp(&server->yb_client_context_client_id, &client->id))
+		return 0;
+
+	data[0] = 'C';
+	memcpy(data + 1, client->yb_client_context,
+	       client->yb_client_context_len);
+
+	msg = yb_kiwi_fe_write_guc_defaults(NULL, data,
+					    1 + client->yb_client_context_len,
+					    KIWI_FE_SET_GUC_DEFAULTS);
+	if (msg == NULL) {
+		od_error(&instance->logger, "deploy", client, server,
+			 "failed to create client context packet");
+		return -1;
+	}
+
+	rc = od_write(&server->io, &msg);
+	if (rc == -1) {
+		od_error(&instance->logger, "deploy", client, server,
+			 "failed to send client context packet");
+		return -1;
+	}
+
+	server->yb_client_context_client_id = client->id;
+
+	od_debug(&instance->logger, "deploy", client, server,
+		 "sent client context packet of %d bytes",
+		 (int)client->yb_client_context_len);
+
+	return 0;
+}
+
 static int yb_send_reset_query(od_server_t *server)
 {
 	int rc = yb_send_reset_backend_default_query(server);
@@ -187,6 +250,11 @@ int od_deploy(od_client_t *client, char *context)
 			return -2;
 		}
 		yb_reset = 1;
+	}
+
+	rc = yb_send_client_context(client, server);
+	if (rc == -1) {
+		return -1;
 	}
 
 	rc = yb_send_guc_state(client, server, &client->yb_vars_startup,
