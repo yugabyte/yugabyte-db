@@ -1151,7 +1151,7 @@ class PgsqlVectorFilter {
     if (PREDICT_FALSE(TEST_vector_index_filter_check_delay_ms)) {
       SleepFor(TEST_vector_index_filter_check_delay_ms * 1ms);
     }
-    if (CoarseMonoClock::now() > stop_search_) {
+    if (CoarseMonoClock::now() >= stop_search_) {
       status_ = STATUS_FORMAT(
           TimedOut, "Vector index search exceeded deadline after checking $0 vectors",
           num_checked_entries_);
