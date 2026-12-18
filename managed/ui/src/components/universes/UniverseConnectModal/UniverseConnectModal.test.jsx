@@ -37,7 +37,7 @@ const smartDriverRow = async () => (await screen.findByText('JDBC Smart Driver')
 
 describe('UniverseConnectModal smart driver connection string', () => {
   beforeEach(() => {
-    axios.get.mockResolvedValue({ data: '10.0.0.1:5433,10.0.0.2:5433' });
+    axios.get.mockResolvedValue({ data: '192.0.2.1:5433,192.0.2.2:5433' });
   });
 
   it('enables load balancing on a VM universe and links to the smart driver FAQ', async () => {
@@ -45,7 +45,7 @@ describe('UniverseConnectModal smart driver connection string', () => {
 
     expect(
       await screen.findByText(
-        /jdbc:yugabytedb:\/\/10\.0\.0\.1:5433\/yugabyte\?load-balance=true \(/
+        /jdbc:yugabytedb:\/\/192\.0\.2\.1:5433\/yugabyte\?load-balance=true \(/
       )
     ).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'find out more' })).toHaveAttribute(
@@ -59,7 +59,7 @@ describe('UniverseConnectModal smart driver connection string', () => {
 
     expect(
       await screen.findByText(
-        /jdbc:yugabytedb:\/\/10\.0\.0\.1:5433\/yugabyte\?load-balance=true&sslmode=require \(/
+        /jdbc:yugabytedb:\/\/192\.0\.2\.1:5433\/yugabyte\?load-balance=true&sslmode=require \(/
       )
     ).toBeInTheDocument();
   });
@@ -67,7 +67,7 @@ describe('UniverseConnectModal smart driver connection string', () => {
   it('does not ask for TLS when only node-to-node encryption is on', async () => {
     renderModal({ enableNodeToNodeEncrypt: true });
 
-    await screen.findByText(/jdbc:yugabytedb:\/\/10\.0\.0\.1:5433/);
+    await screen.findByText(/jdbc:yugabytedb:\/\/192\.0\.2\.1:5433/);
     expect(screen.queryByText(/sslmode=require/)).not.toBeInTheDocument();
   });
 
@@ -75,7 +75,7 @@ describe('UniverseConnectModal smart driver connection string', () => {
     renderModal({ providerType: 'kubernetes', enableClientToNodeEncrypt: true });
 
     expect(await smartDriverRow()).toHaveTextContent(
-      'jdbc:yugabytedb://10.0.0.1:5433/yugabyte?sslmode=require (find out more)'
+      'jdbc:yugabytedb://192.0.2.1:5433/yugabyte?sslmode=require (find out more)'
     );
   });
 
