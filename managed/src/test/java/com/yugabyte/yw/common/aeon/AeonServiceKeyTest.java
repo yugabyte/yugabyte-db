@@ -54,7 +54,20 @@ public class AeonServiceKeyTest {
     ObjectNode claims = Json.newObject();
     claims.put("accountId", account.toString());
     claims.put("projectId", project.toString());
-    claims.putArray("integrations").add("SOMETHING_ELSE:" + integration);
+    claims.put("integrationType", "SOMETHING_ELSE");
+    claims.put("integrationId", integration.toString());
+
+    assertThrows(
+        IllegalArgumentException.class, () -> AeonServiceKey.parse(AeonTestTokens.token(claims)));
+  }
+
+  /** The list YBM's first drafts used; no released YBM writes it. */
+  @Test
+  public void testTheOldIntegrationListIsNotRead() {
+    ObjectNode claims = Json.newObject();
+    claims.put("accountId", account.toString());
+    claims.put("projectId", project.toString());
+    claims.putArray("integrations").add("YBA_INTEGRATION:" + integration);
 
     assertThrows(
         IllegalArgumentException.class, () -> AeonServiceKey.parse(AeonTestTokens.token(claims)));

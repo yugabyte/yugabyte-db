@@ -20,7 +20,8 @@ public final class AeonTestTokens {
     claims.put("aud", "API_JWT");
     claims.put("accountId", accountId.toString());
     claims.put("projectId", projectId.toString());
-    claims.putArray("integrations").add("YBA_INTEGRATION:" + integrationId);
+    claims.put("integrationType", "YBA_INTEGRATION");
+    claims.put("integrationId", integrationId.toString());
     return token(claims);
   }
 
