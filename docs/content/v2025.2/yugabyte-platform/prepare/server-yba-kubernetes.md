@@ -1,6 +1,6 @@
 ---
 title: YugabyteDB Anywhere software requirements for Kubernetes
-headerTitle: Prerequisites to deploy YBA on Kubernetes
+headerTitle: Prerequisites to deploy YBA
 linkTitle: Server for YBA
 description: Prerequisites for installing YugabyteDB Anywhere.
 headContent: Prepare a Kubernetes cluster for YugabyteDB Anywhere
