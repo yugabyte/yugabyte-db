@@ -5378,7 +5378,7 @@ yb_check_retry_allowed(const char *query_string)
 	return yb_is_dml_command(query_string);
 }
 
-static void
+void
 YBCheckSharedCatalogCacheVersion()
 {
 	/*
