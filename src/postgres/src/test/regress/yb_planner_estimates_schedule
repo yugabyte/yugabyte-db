@@ -29,6 +29,7 @@ test: yb.orig.bnl_inner_estimate
 test: yb.orig.bnl_cost_parity
 test: yb.orig.bnl_cost_parity_partitioned
 test: yb.orig.bnl_cost_parity_join_inner
+test: yb.orig.bnl_cost_parity_limit
 test: yb.orig.append_rescan_estimate
 
 # Dependency for the join skip-rows cost tests
