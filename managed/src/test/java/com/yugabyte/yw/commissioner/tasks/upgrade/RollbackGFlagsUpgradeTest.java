@@ -24,6 +24,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.google.common.collect.ImmutableList;
+import com.google.common.net.HostAndPort;
 import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.common.ApiUtils;
@@ -67,6 +68,8 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
           Map.of("master-flag", "m1", "added-master", "x"), Map.of("tserver-flag", "t1"));
 
   private GFlagsUpgradeRollbackComputer computer;
+  private static final HostAndPort MASTER_LEADER =
+      HostAndPort.fromString("10.0.0.2").withDefaultPort(11);
   private final List<String> autoFlags = new ArrayList<>();
 
   @Override
@@ -260,6 +263,47 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
   }
 
   @Test
+  public void testRollbackRefusedWhileYsqlMajorUpgradeIsIncomplete() {
+    setPrimaryFlags(BEFORE_FLAGS);
+    TaskInfo failed = failUpgrade(paramsWithPrimaryFlags(TARGET_FLAGS), 2);
+    when(mockSoftwareUpgradeHelper.isYsqlMajorUpgradeIncomplete(any())).thenReturn(true);
+    PlatformServiceException e =
+        assertThrows(PlatformServiceException.class, () -> compute(failed));
+    assertThat(e.getMessage(), containsString("YSQL major upgrade is in progress"));
+  }
+
+  @Test
+  public void testRollbackSkipsConsistencyCheckWhenMastersHaveNoLeader() throws Exception {
+    setPrimaryFlags(BEFORE_FLAGS);
+    TaskInfo failed = failUpgrade(paramsWithPrimaryFlags(TARGET_FLAGS), 2);
+    RollbackSubmission submission = compute(failed);
+    enableClusterConsistencyCheck();
+    when(mockClient.getLeaderMasterHostAndPort()).thenReturn(null).thenReturn(MASTER_LEADER);
+    TaskInfo rollback = submitRollback(submission);
+    assertEquals(Success, rollback.getTaskState());
+    assertEquals(0, countSubTasks(rollback, TaskType.CheckForClusterServers));
+  }
+
+  /**
+   * A failed lookup is not a missing leader: the consistency check still runs. With no leader it is
+   * skipped, and the rollback succeeds although the mocked servers would fail the check.
+   */
+  @Test
+  public void testRollbackRunsConsistencyCheckWhenLeaderLookupFails() throws Exception {
+    setPrimaryFlags(BEFORE_FLAGS);
+    TaskInfo failed = failUpgrade(paramsWithPrimaryFlags(TARGET_FLAGS), 2);
+    RollbackSubmission submission = compute(failed);
+    enableClusterConsistencyCheck();
+    when(mockClient.getLeaderMasterHostAndPort())
+        .thenThrow(new RuntimeException("lookup failed"))
+        .thenReturn(MASTER_LEADER);
+    TaskInfo rollback = submitRollback(submission);
+    // The mocked servers don't pass the check, which then fails the rollback.
+    assertEquals(Failure, rollback.getTaskState());
+    assertEquals(1, countSubTasks(rollback, TaskType.CheckForClusterServers));
+  }
+
+  @Test
   public void testRollbackRefusedWhenNotEnabled() {
     factory.globalRuntimeConf().setValue("yb.task.allow_gflags_upgrade_rollback", "false");
     setPrimaryFlags(BEFORE_FLAGS);
@@ -380,6 +424,15 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     assertEquals(Failure, failed.getTaskState());
     doReturn(null).when(mockNodeAgentClient).runServerGFlags(any(), any(), anyString());
     return failed;
+  }
+
+  /** application.test.conf turns it off. */
+  private void enableClusterConsistencyCheck() {
+    factory.forUniverse(defaultUniverse).setValue("yb.task.verify_cluster_state", "true");
+  }
+
+  private static long countSubTasks(TaskInfo taskInfo, TaskType type) {
+    return taskInfo.getSubTasks().stream().filter(t -> t.getTaskType() == type).count();
   }
 
   private RollbackSubmission compute(TaskInfo failed) {

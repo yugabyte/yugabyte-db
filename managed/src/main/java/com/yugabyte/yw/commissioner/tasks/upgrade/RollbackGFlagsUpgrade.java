@@ -87,10 +87,10 @@ public class RollbackGFlagsUpgrade extends GFlagsUpgrade {
     if (isSkipPrechecks()) {
       return;
     }
-    if (hasMasterLeader(universe)) {
-      verifyClustersConsistency();
-    } else {
+    if (mastersHaveNoLeader(universe)) {
       log.info("Skipping the cluster consistency check: the masters have no leader");
+    } else {
+      verifyClustersConsistency();
     }
     MastersAndTservers nodes = getNodesToBeRestarted();
     if (!nodes.isEmpty()) {
@@ -168,9 +168,13 @@ public class RollbackGFlagsUpgrade extends GFlagsUpgrade {
     return details;
   }
 
-  private boolean hasMasterLeader(Universe universe) {
+  /**
+   * True only when the lookup finds no leader. A lookup that fails runs the consistency check,
+   * which then reports whatever is wrong.
+   */
+  private boolean mastersHaveNoLeader(Universe universe) {
     try (YBClientApi client = ybService.getUniverseClient(universe)) {
-      return client.getLeaderMasterHostAndPort() != null;
+      return client.getLeaderMasterHostAndPort() == null;
     } catch (Exception e) {
       log.warn("Failed to look up the master leader of universe {}", universe.getUniverseUUID(), e);
       return false;

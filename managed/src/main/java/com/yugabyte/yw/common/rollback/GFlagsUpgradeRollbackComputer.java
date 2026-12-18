@@ -6,6 +6,7 @@ import static play.mvc.Http.Status.BAD_REQUEST;
 
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.SoftwareUpgradeHelper;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
@@ -49,12 +50,16 @@ public class GFlagsUpgradeRollbackComputer implements TaskRollbackComputer {
 
   private final RuntimeConfGetter confGetter;
   private final GFlagsValidation gFlagsValidation;
+  private final SoftwareUpgradeHelper softwareUpgradeHelper;
 
   @Inject
   public GFlagsUpgradeRollbackComputer(
-      RuntimeConfGetter confGetter, GFlagsValidation gFlagsValidation) {
+      RuntimeConfGetter confGetter,
+      GFlagsValidation gFlagsValidation,
+      SoftwareUpgradeHelper softwareUpgradeHelper) {
     this.confGetter = confGetter;
     this.gFlagsValidation = gFlagsValidation;
+    this.softwareUpgradeHelper = softwareUpgradeHelper;
   }
 
   @Override
@@ -83,6 +88,11 @@ public class GFlagsUpgradeRollbackComputer implements TaskRollbackComputer {
     GFlagsUpgradeParams failedParams =
         Json.fromJson(context.getOldTaskParams(), GFlagsUpgradeParams.class);
     Universe universe = Universe.getOrBadRequest(failedParams.getUniverseUUID());
+    // As for a new gflags upgrade, which UpgradeUniverseHandler refuses then.
+    if (softwareUpgradeHelper.isYsqlMajorUpgradeIncomplete(universe)) {
+      throw new PlatformServiceException(
+          BAD_REQUEST, "Cannot roll back gflags upgrade as YSQL major upgrade is in progress.");
+    }
     StateTransitionDetails details = universe.getStateTransitionDetails();
     if (details == null) {
       throw new PlatformServiceException(
