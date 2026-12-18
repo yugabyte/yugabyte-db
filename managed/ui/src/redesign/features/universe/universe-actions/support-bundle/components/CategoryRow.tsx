@@ -1,5 +1,5 @@
 import { Fragment, ReactNode, useState } from 'react';
-import { useTranslation } from 'react-i18next';
+import { Trans, useTranslation } from 'react-i18next';
 import { mui, YBCheckbox, YBTag, YBTooltip } from '@yugabyte-ui-library/core';
 
 import { formatBytes } from '@app/utils/Formatters';
@@ -116,7 +116,11 @@ export const CategoryRow = ({
         <YBTooltip
           title={
             <Typography variant="subtitle1" whiteSpace="pre-line">
-              {t(`sensitiveTooltip.${sensitiveComponent.i18nKey}`)}
+              <Trans
+                t={t}
+                i18nKey={`sensitiveTooltip.${sensitiveComponent.i18nKey}`}
+                components={{ bold: <Box component="span" fontWeight={600} /> }}
+              />
             </Typography>
           }
         >

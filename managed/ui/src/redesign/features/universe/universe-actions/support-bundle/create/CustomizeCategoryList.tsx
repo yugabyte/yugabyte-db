@@ -1,5 +1,5 @@
 import { ReactNode, useState } from 'react';
-import { useTranslation } from 'react-i18next';
+import { Trans, useTranslation } from 'react-i18next';
 import { mui, YBCheckbox, YBInput, YBTag, YBTooltip } from '@yugabyte-ui-library/core';
 
 import { SupportBundleComponentType } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
@@ -128,7 +128,15 @@ export const CustomizeCategoryList = ({
                     {t(`component.${def.i18nKey}`)}
                   </Typography>
                   {def.sensitive && (
-                    <YBTooltip title={t(`sensitiveTooltip.${def.i18nKey}`)}>
+                    <YBTooltip
+                      title={
+                        <Trans
+                          t={t}
+                          i18nKey={`sensitiveTooltip.${def.i18nKey}`}
+                          components={{ bold: <Box component="span" fontWeight={600} /> }}
+                        />
+                      }
+                    >
                       <Box display="flex" color="warning.700">
                         <InfoIcon width={16} height={16} />
                       </Box>

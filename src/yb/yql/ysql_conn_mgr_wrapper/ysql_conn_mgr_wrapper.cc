@@ -222,7 +222,8 @@ DEFINE_NON_RUNTIME_CONN_MGR_FLAG(bool, pool_attach_check, true,
     "When enabled, before attaching a pooled backend connection to a client, Ysql Connection "
     "Manager checks whether the backend has closed its socket (for example after "
     "pg_terminate_backend() or a backend crash). Such a connection is discarded and another "
-    "backend is used, instead of failing the client's query with a broken connection error.");
+    "backend is used, instead of failing the client's query with a broken connection error. "
+    "Also applies to the control connections used for logins.");
 
 DEFINE_NON_RUNTIME_CONN_MGR_FLAG(bool, full_tls_handshake, true,
     "When true, Ysql Connection Manager builds its server SSL_CTX via PostgreSQL's "

@@ -438,9 +438,10 @@ TEST_P(PgVectorIndexSingleServerTest, ConcurrentDeleteApplyDuringSearchStress) {
 // A writer keeps moving the vectors of a few rows between Vector(id) and -Vector(id), while
 // searchers read a row's vector and search near Vector(id) in one statement. Whenever the row is at
 // Vector(id), the search has to return it. The search resolves candidate vectors through the
-// reverse mapping, or fetches their rows when there is a filter or the index stores the ybctid as
-// the payload. Either could see an update in the uncertainty window, i.e. after the read time, and
-// leave out the vector without restarting the read.
+// reverse mapping, or decides them by their write and deletion times when the index stores
+// payloads, and fetches their rows when there is a filter. Each could see an update in the
+// uncertainty window, i.e. after the read time, and leave out the vector without restarting the
+// read.
 //
 // Covers https://github.com/yugabyte/yugabyte-db/issues/36618.
 void PgVectorIndexSingleServerTest::TestSearchWithConcurrentUpdates(

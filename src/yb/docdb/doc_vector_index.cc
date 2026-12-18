@@ -62,6 +62,9 @@ METRIC_DEFINE_event_stats(table, vector_index_filter_accepted,
 METRIC_DEFINE_event_stats(table, vector_index_filter_removed,
     "Removed entries during vector index search", yb::MetricUnit::kEntries,
     "Number of removed entries touched during vector index search.");
+METRIC_DEFINE_event_stats(table, vector_index_filter_read_rows,
+    "Rows read by the filter during vector index search", yb::MetricUnit::kRows,
+    "Number of indexed table rows read to check the entries found during vector index search.");
 METRIC_DEFINE_event_stats(table, vector_index_read_data_us,
     "Time to read data for vector index entries", yb::MetricUnit::kMicroseconds,
     "Time (microseconds) that operations spent reading data for found vectors.");
@@ -499,6 +502,13 @@ class DocVectorIndexImpl : public DocVectorIndex {
     return table_writes_reverse_mapping_;
   }
 
+  std::optional<vector_index::VectorLSMDeletionsLookup> DeletionsLookup() const override {
+    if (HasReverseMapping()) {
+      return std::nullopt;
+    }
+    return lsm_.DeletionsLookup();
+  }
+
   Result<DocVectorIndexViewPtr> CreateImmutableView() override {
     return std::make_unique<DocVectorIndexViewImpl<Vector, DistanceResult>>(
         VERIFY_RESULT(lsm_.ManifestIndexes()));
@@ -655,7 +665,7 @@ class DocVectorIndexImpl : public DocVectorIndex {
 
   Result<DocVectorIndexSearchResult> Search(
       Slice vector, const vector_index::SearchOptions& options, bool could_have_missing_entries,
-      DocVectorIndexReverseMappingReader& reverse_mapping_reader) override {
+      DocVectorIndexReverseMappingReader* reverse_mapping_reader) override {
     auto query_vector = VERIFY_RESULT(VectorFromYSQL<Vector>(vector));
 
     // The next page skips the vectors of this one by count, which would cut a tie at the end of
@@ -717,7 +727,8 @@ class DocVectorIndexImpl : public DocVectorIndex {
       const auto ybctid_from_payload = !ybctid.empty();
       if (ybctid.empty()) {
         // The index does not store payloads, resolve the ybctid via the reverse mapping.
-        ybctid = VERIFY_RESULT(reverse_mapping_reader.FetchYbctid(entry.vector_id));
+        SCHECK_NOTNULL(reverse_mapping_reader);
+        ybctid = VERIFY_RESULT(reverse_mapping_reader->FetchYbctid(entry.vector_id));
         if (ybctid.empty()) {
           if (could_have_missing_entries) {
             continue;
@@ -803,6 +814,10 @@ class DocVectorIndexImpl : public DocVectorIndex {
   Status ModifyFlushedFrontier(
       const ConsensusFrontier& frontier, rocksdb::FrontierModificationMode mode) override {
     if (mode == rocksdb::FrontierModificationMode::kForce) {
+      // Flushed first, as Tablet::ModifyFlushedFrontier does: unflushed data, frontiers of empty
+      // inserts included, would raise the flushed OpId above the forced one once flushed.
+      RETURN_NOT_OK(Flush());
+      RETURN_NOT_OK(WaitForFlush());
       RETURN_NOT_OK(lsm_.ModifyChunkFrontiers([&frontier](storage::UserFrontiers& frontiers) {
         SetChunkOpId(frontiers, frontier.op_id());
       }));
@@ -905,18 +920,20 @@ class DocVectorIndexImpl : public DocVectorIndex {
   Result<typename LSM::SearchResults> SearchWithinKeyBounds(
       const Vector& query_vector, const vector_index::SearchOptions& options) const {
     const auto& key_bounds = context_->key_bounds();
-    if (!StoresPayload() || !key_bounds.IsInitialized()) {
+    // Checked before the search takes its chunks: inherited chunks never come back once compacted.
+    if (!StoresPayload() || !key_bounds.IsInitialized() || ParentDataCompacted()) {
       return lsm_.Search(query_vector, options);
     }
     // Chunks inherited from the split parent keep the sibling tablet vectors until compaction.
     // Skip them, so they do not displace the vectors of this tablet from the result.
+    TEST_SYNC_POINT("DocVectorIndexImpl::SearchWithinKeyBounds:KeyBoundsFilter");
     auto search_options = options;
     search_options.filter = [&key_bounds, &filter = options.filter](
         const vector_index::VectorId& vector_id, Slice payload) {
       // A payload which fails to decode is passed through: the caller's filter
       // or the ybctid resolution in Search reports it if it reaches either.
       auto within_bounds = IsPayloadWithinKeyBounds(key_bounds, payload);
-      return (!within_bounds.ok() || *within_bounds) && filter(vector_id, payload);
+      return (!within_bounds.ok() || *within_bounds) && (!filter || filter(vector_id, payload));
     };
     return lsm_.Search(query_vector, search_options);
   }
@@ -1092,7 +1109,7 @@ void DocVectorIndex::SetBackfillStatus(const Status& status) {
   backfill_status_ = status;
 }
 
-bool DocVectorIndex::ParentDataCompacted() {
+bool DocVectorIndex::ParentDataCompacted() const {
   if (parent_data_compacted_cache_.load(std::memory_order_relaxed)) {
     return true;
   }
@@ -1160,6 +1177,7 @@ DocVectorIndexMetrics::DocVectorIndexMetrics(const MetricEntityPtr& metric_entit
       filter_checked(METRIC_vector_index_filter_checked.Instantiate(metric_entity)),
       filter_accepted(METRIC_vector_index_filter_accepted.Instantiate(metric_entity)),
       filter_removed(METRIC_vector_index_filter_removed.Instantiate(metric_entity)),
+      filter_read_rows(METRIC_vector_index_filter_read_rows.Instantiate(metric_entity)),
       read_data_us(METRIC_vector_index_read_data_us.Instantiate(metric_entity)),
       read_intents_us(METRIC_vector_index_read_intents_us.Instantiate(metric_entity)),
       merge_us(METRIC_vector_index_merge_us.Instantiate(metric_entity)),
