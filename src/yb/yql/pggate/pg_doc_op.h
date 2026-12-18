@@ -118,7 +118,7 @@ YB_STRONGLY_TYPED_BOOL(KeepOrder);
 //    - CloneOnePgsqlOp() Lazy clone of template_op_ for one tablet.
 //    - PopulateParallelSelectOps() Parallel processing of aggregate requests or requests with
 //      WHERE expressions filtering rows in DocDB.
-//      The same requests are constructed for each tablet server.
+//      The same request is constructed for each tablet whose range the request overlaps.
 //    - PopulateHashColumnListsOps() Parallel processing SELECT by hash conditions sent to DocDB
 //      as column_lists. One request per covered tablet.
 //    - PopulateNextHashPermutationOps() Parallel processing SELECT by hash conditions.
@@ -651,7 +651,7 @@ class PgDocReadOp : public PgDocOp {
   // with its column_lists.
   Result<bool> PopulateHashColumnListsOps();
 
-  // Create operators by partitions.
+  // Create operators by partitions, one per partition the request overlaps.
   // - Optimization for aggregating or filtering requests.
   Result<bool> PopulateParallelSelectOps();
 
