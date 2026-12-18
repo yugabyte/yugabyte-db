@@ -330,6 +330,15 @@ bool IsValidType(Oid pg_type) {
   return IsValidType<typename T::Type>(pg_type);
 }
 
+// Error status of a failed result, carrying its SQLSTATE and error message.
+Status PGResultErrorStatus(PGresult* result, std::string_view prefix) {
+  const auto msg = GetPQErrorMessage(result);
+  return STATUS(
+      NetworkError, Format("$0: $1, message: $2", prefix, PQresultStatus(result), msg),
+      Slice() /* msg2 */,
+      PgsqlError(GetSqlState(result))).CloneAndAddErrorCode(AuxilaryMessage(msg));
+}
+
 Result<PGResultPtr> CheckResult(PGResultPtr src, const std::string& command) {
   auto* result = src.get();
   const auto status = PQresultStatus(result);
@@ -352,12 +361,7 @@ Result<PGResultPtr> CheckResult(PGResultPtr src, const std::string& command) {
       break;
   }
 
-  const auto msg = GetPQErrorMessage(result);
-  return STATUS(
-      NetworkError,
-      Format("Fetch '$0' failed: $1, message: $2", command, status, msg),
-      Slice() /* msg2 */,
-      PgsqlError(GetSqlState(result))).CloneAndAddErrorCode(AuxilaryMessage(msg));
+  return PGResultErrorStatus(result, Format("Fetch '$0' failed", command));
 }
 
 constexpr std::initializer_list<std::pair<IsolationLevel, std::string_view>> kTxnIsoLevelMapping =
@@ -534,9 +538,7 @@ class CopyController {
       case ExecStatusType::PGRES_TUPLES_CHUNK:
         break;
     }
-    return STATUS_FORMAT(
-        NetworkError,
-        "Copy end failed, status: $0, message: $1", status, GetPQErrorMessage(result.get()));
+    return PGResultErrorStatus(result.get(), "Copy end failed, status");
   }
 
  private:

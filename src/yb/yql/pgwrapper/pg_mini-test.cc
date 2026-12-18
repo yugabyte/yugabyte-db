@@ -1153,13 +1153,20 @@ TEST_F_EX(PgMiniTest, BulkCopyWithRestart, PgMiniSmallWriteBufferTest) {
     });
 
     while (!stop.load(std::memory_order_acquire) && key < kBatchSize * kTotalBatches) {
-      ASSERT_OK(connection.CopyFromStdin(
+      auto status = connection.CopyFromStdin(
           kTableName,
           [&key](PGConn::RowMaker<int32_t, std::string_view>& row) {
             for (int j = 0; j != kBatchSize; ++j) {
               row(++key, RandomHumanReadableString(kValueSize));
             }
-          }));
+          });
+      // With write pipelining, a tablet leader restart can abort the batch's transaction.
+      if (IsAbortError(status)) {
+        LOG(INFO) << "Retrying aborted batch: " << status;
+        key -= kBatchSize;
+        continue;
+      }
+      ASSERT_OK(status);
     }
   });
 
