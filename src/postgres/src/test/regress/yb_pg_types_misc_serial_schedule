@@ -11,4 +11,6 @@ test: regproc
 test: yb.port.inet
 test: yb.port.macaddr
 test: yb.port.macaddr8
+test: pg_ndistinct
+test: pg_dependencies
 test: hash_func
