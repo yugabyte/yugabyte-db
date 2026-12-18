@@ -73,10 +73,12 @@ transactions into the postponed state, is replaced by the blocking wait in the t
 ### Resume
 
 - `ReplicaState::apply_target_op_id_` is the op id the replica applies up to as soon as nothing
-  blocks it: the highest op id passed to `AdvanceCommittedOpIdUnlocked`. That is the
-  majority-replicated op id on the leader, and the request's commit index capped at the last op the
-  request confirmed on a follower (`MarkOperationsAsCommittedUnlocked`, `EarlyCommitUnlocked`).
-  Invariant: `last_committed_op_id_ <= apply_target_op_id_ <= last received`.
+  blocks it: the highest op id passed to `AdvanceCommittedOpIdUnlocked` with `ApplyStop::kPostpone`.
+  That is the majority-replicated op id on the leader, and the request's commit index capped at the
+  last op the request confirmed on a follower (`MarkOperationsAsCommittedUnlocked`,
+  `EarlyCommitUnlocked`). The pending-election apply does not raise it: its op id comes from the
+  election request and may not be received yet.
+  Invariant: `apply_target_op_id_ <= last received`.
   Committed ops are never truncated, so it needs no reset on a term change.
 - The field is private to `ReplicaState` and used only to resume. The committed and applied getters
   keep returning the applied index, so code outside does not mix the two again.
@@ -150,16 +152,16 @@ keeps writing entries tagged with that earlier op. So the check would fire on a 
 
 ## Tests
 
-- `SnapshotTest.LongFlushDoesNotBlockLeader`: the leader's flush is held. The leader keeps its lease,
-  admin flushes of the tablet complete, followers apply later writes, and the leader does not apply
-  past the snapshot operation until the flush is done.
+- `SnapshotTest.LongFlushDoesNotBlockLeader`: the leader's flush is held. The leader keeps its
+  lease, admin flushes of the tablet complete, followers apply later writes, and the leader does not
+  apply past the snapshot operation until the flush is done.
 - `SnapshotTest.PostponeApplyForFlushOff`: with the flag off, the flush holds the Raft lock.
 - `BackupTxnTest.WritesDuringPostponedSnapshotFlush`: writes after the operation wait for the flush,
   and the restored snapshot does not have them.
 - `BackupTxnTest.FailedFlushBeforeSnapshotApply`: the apply flushes again and the snapshot succeeds.
 - `BackupTxnTest.StepDownWhilePostponingSnapshot`: the new leader serves writes, the old one applies
   as a follower after its flush.
-- `BackupTxnTest.RestartFollowerPostponingSnapshotFlush`: shutdown waits for the flush, and bootstrap
-  applies the operation after the restart.
+- `BackupTxnTest.RestartFollowerPostponingSnapshotFlush`: shutdown waits for the flush, and
+  bootstrap applies the operation after the restart.
 - `BackupTxnTest.ResumeAfterFlushWithoutPeers` (RF1): the flush completion resumes the apply with no
   peers.

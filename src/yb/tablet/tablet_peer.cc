@@ -1926,8 +1926,10 @@ bool TabletPeer::ShouldApplyWrite() {
 
 namespace {
 
+YB_STRONGLY_TYPED_BOOL(FlushTablet);
+
 // Does without ReplicaState's lock what TabletSnapshots::Create would do under it.
-Status PrepareCheckpoint(Tablet& tablet, HybridTime snapshot_hybrid_time, bool flush) {
+Status PrepareCheckpoint(Tablet& tablet, HybridTime snapshot_hybrid_time, FlushTablet flush) {
   if (auto* participant = tablet.transaction_participant()) {
     RETURN_NOT_OK(participant->WaitForPendingApplies(snapshot_hybrid_time));
   }
@@ -1974,8 +1976,9 @@ std::future<void> TabletPeer::PostponeApply(
   auto prepared = std::make_shared<std::promise<void>>();
   auto result = prepared->get_future();
   auto status = snapshot_flush_pool_->SubmitFunc(
-      [tablet = tablet_, snapshot_hybrid_time, flush = FLAGS_snapshot_postpone_apply_for_flush,
-       prepared, resume, log_prefix = LogPrefix()] {
+      [tablet = tablet_, snapshot_hybrid_time,
+       flush = FlushTablet(FLAGS_snapshot_postpone_apply_for_flush), prepared, resume,
+       log_prefix = LogPrefix()] {
     // TabletSnapshots::Create waits and flushes again, so a failure is not fatal.
     WARN_NOT_OK(
         PrepareCheckpoint(*tablet, snapshot_hybrid_time, flush),

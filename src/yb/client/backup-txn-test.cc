@@ -20,6 +20,8 @@
 
 #include "yb/common/transaction_error.h"
 
+#include "yb/consensus/raft_consensus.h"
+
 #include "yb/master/master_backup.proxy.h"
 
 #include "yb/rocksdb/db.h"
@@ -789,6 +791,7 @@ class BackupTxnSingleNodeTest : public BackupTxnTest {
 TEST_F_EX(BackupTxnTest, ResumeAfterFlushWithoutPeers, BackupTxnSingleNodeTest) {
   ASSERT_NO_FATALS(WriteData());
   auto leader = ASSERT_RESULT(TabletLeader());
+  auto consensus = ASSERT_RESULT(leader->GetRaftConsensus());
   SnapshotFlushInterceptor interceptor(ASSERT_RESULT(leader->shared_tablet()).get());
   auto snapshot_id = ASSERT_RESULT(snapshot_util_->StartSnapshot(table_));
   ASSERT_OK(interceptor.WaitIntercepted(kWaitTimeout * kTimeMultiplier));
@@ -797,7 +800,11 @@ TEST_F_EX(BackupTxnTest, ResumeAfterFlushWithoutPeers, BackupTxnSingleNodeTest) 
   threads.AddThreadFunctor([this] {
     ASSERT_NO_FATALS(WriteData(WriteOpType::UPDATE));
   });
-  SleepFor(1s * kTimeMultiplier);
+  // Writes after the postponed operation are in the log before the flush ends, so their own updates
+  // find the apply still postponed, and only the flush completion can resume it.
+  ASSERT_OK(WaitFor([&] {
+    return consensus->GetLastReceivedOpId().index > consensus->GetLastAppliedOpId().index + 1;
+  }, kWaitTimeout * kTimeMultiplier, "Writes after the snapshot operation"));
   interceptor.Release();
   ASSERT_OK(snapshot_util_->WaitSnapshotDone(snapshot_id, 10s * kTimeMultiplier));
   threads.JoinAll();

@@ -843,7 +843,8 @@ Status ReplicaState::UpdateMajorityReplicatedUnlocked(
         majority_replicated, ApplyStop::kPostpone));
     *committed_op_id = last_committed_op_id_;
     *last_applied_op_id = GetLastAppliedOpIdUnlocked();
-    LOG_WITH_PREFIX(INFO)
+    // A postponed operation keeps the committed op id in the previous term for many updates.
+    LOG_IF_WITH_PREFIX(INFO, *committed_op_id_changed)
         << "Advanced the committed_op_id across terms."
         << " Last committed operation was: " << previous
         << " New committed index is: " << last_committed_op_id_;
@@ -912,7 +913,9 @@ void ReplicaState::CheckPendingOperationsHead() const {
 Result<bool> ReplicaState::AdvanceCommittedOpIdUnlocked(
     const OpId& committed_op_id, ApplyStops stops) {
   DCHECK(IsLocked());
-  if (committed_op_id.index > apply_target_op_id_.index) {
+  // Only the callers that can postpone resume. The pending-election apply passes an op id from the
+  // election request, which may not be received yet.
+  if (stops.Test(ApplyStop::kPostpone) && committed_op_id.index > apply_target_op_id_.index) {
     apply_target_op_id_ = committed_op_id;
   }
   // If we already committed up to (or past) 'id' return.

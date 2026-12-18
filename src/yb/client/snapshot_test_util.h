@@ -158,12 +158,14 @@ class SnapshotTestUtil {
   MiniClusterBase* cluster_;
 };
 
-// Intercepts the first flush of the tablet for a snapshot: holds it until Release, or fails it
-// with the given failure. Uses the global SyncPoint, so only one can exist at a time.
+// Intercepts the first flush of the tablet for a snapshot. Uses the global SyncPoint, so only one
+// can exist at a time.
 class SnapshotFlushInterceptor {
  public:
-  explicit SnapshotFlushInterceptor(
-      const tablet::Tablet* tablet, Status failure = Status::OK());
+  // Holds the flush until Release.
+  explicit SnapshotFlushInterceptor(const tablet::Tablet* tablet);
+  // Fails the flush with failure.
+  SnapshotFlushInterceptor(const tablet::Tablet* tablet, Status failure);
   ~SnapshotFlushInterceptor();
 
   Status WaitIntercepted(MonoDelta timeout);

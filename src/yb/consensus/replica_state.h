@@ -578,8 +578,9 @@ class ReplicaState {
   std::future<void> postponed_apply_;
   ResumeApplyFunc resume_apply_;
 
-  // The highest op id passed to AdvanceCommittedOpIdUnlocked: the Raft commit index, capped by the
-  // last received op id on followers. Applying stops before it when an operation is postponed.
+  // The highest op id passed to AdvanceCommittedOpIdUnlocked with ApplyStop::kPostpone: the Raft
+  // commit index, capped by the last received op id on followers. Applying stops before it when an
+  // operation is postponed.
   OpId apply_target_op_id_;
 
   // If set, a leader election is pending upon the specific op id commitment to this peer's log.

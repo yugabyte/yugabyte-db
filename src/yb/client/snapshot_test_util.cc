@@ -512,6 +512,9 @@ Result<master::SnapshotInfoPB> SnapshotTestUtil::WaitScheduleSnapshot(
   return matching_snapshot;
 }
 
+SnapshotFlushInterceptor::SnapshotFlushInterceptor(const tablet::Tablet* tablet)
+    : SnapshotFlushInterceptor(tablet, Status::OK()) {}
+
 SnapshotFlushInterceptor::SnapshotFlushInterceptor(const tablet::Tablet* tablet, Status failure)
     : tablet_(tablet), failure_(std::move(failure)) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_sync_points) = true;
