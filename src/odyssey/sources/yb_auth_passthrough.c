@@ -837,8 +837,8 @@ int yb_auth_frontend_passthrough(od_client_t *client, od_server_t *server)
 						name_len, value, value_len);
 					if (strcmp("idle_session_timeout",
 						   name) == 0)
-						yb_client_refresh_idle_session_timeout(
-							client);
+						yb_client_set_idle_session_timeout(
+							client, value);
 				}
 			}
 

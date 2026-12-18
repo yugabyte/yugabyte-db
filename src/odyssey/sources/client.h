@@ -309,25 +309,19 @@ static inline int64_t yb_parse_ms_guc_us(const char *value)
 }
 
 /*
- * YB: Recompute the client's idle_session_timeout from its tracked GUCs: the
- * value set in the session wins over the one from the startup packet.
+ * YB: Set the client's idle_session_timeout from the value Postgres reported
+ * for it, 0 if there is none (NULL).
  */
-static inline void yb_client_refresh_idle_session_timeout(od_client_t *client)
+static inline void yb_client_set_idle_session_timeout(od_client_t *client,
+						      const char *value)
 {
 	client->yb_idle_session_timeout_us = 0;
-#ifndef YB_GUC_SUPPORT_VIA_SHMEM
-	kiwi_var_t *var = yb_kiwi_vars_get(&client->yb_vars_session,
-					   "idle_session_timeout");
-	if (var == NULL)
-		var = yb_kiwi_vars_get(&client->yb_vars_startup,
-				       "idle_session_timeout");
-	if (var == NULL)
+	if (value == NULL)
 		return;
 
-	int64_t timeout_us = yb_parse_ms_guc_us(var->value);
+	int64_t timeout_us = yb_parse_ms_guc_us(value);
 	if (timeout_us > 0)
 		client->yb_idle_session_timeout_us = (uint64_t)timeout_us;
-#endif
 }
 
 /*
