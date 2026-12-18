@@ -58,6 +58,10 @@ public class TestReservedStartupParameters extends BaseYsqlConnMgr {
     // A second end marker, after the connection manager's own.
     {"yb_ycm_internal_end", "1"},
     {"yb_conn_mgr_client_hostname", "example.com"},
+    // Only internal connections may set this. An invalid value is a FATAL in the backend that
+    // parses it, and a valid one must not be silently dropped.
+    {"yb_internal_conn_kind", "bogus"},
+    {"yb_internal_conn_kind", "relcache_init"},
   };
 
   public TestReservedStartupParameters() {
