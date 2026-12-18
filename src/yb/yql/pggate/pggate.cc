@@ -103,7 +103,6 @@ DECLARE_int32(backfill_index_client_rpc_timeout_ms);
 DECLARE_uint32(wait_for_ysql_backends_catalog_version_client_master_rpc_margin_ms);
 DECLARE_uint32(wait_for_ysql_backends_catalog_version_client_master_rpc_timeout_ms);
 DECLARE_bool(use_node_hostname_for_local_tserver);
-DECLARE_int32(ysql_ddl_rpc_timeout_sec);
 
 // TODO(#20713): Turn into an AutoFlag before enabling it by default. Packed rows go to the tablet
 // leaders, and in a cluster being upgraded an old leader may not accept the format a new pggate
@@ -2722,8 +2721,7 @@ Status PgApiImpl::AlterPublicationModifyTables(
   RETURN_NOT_OK(SetupPerformOptionsForDdlIfNeeded(*pg_session_, req));
   // Before sending: if this call times out, the abort still has to reach the master.
   pg_txn_manager_->SetDdlHasSyscatalogChanges();
-  return pg_client_.AlterPublicationModifyTables(
-      &req, CoarseMonoClock::now() + (FLAGS_ysql_ddl_rpc_timeout_sec * 1s));
+  return pg_client_.AlterPublicationModifyTables(&req, DdlDeadline());
 }
 
 Status PgApiImpl::DropPublication(PgOid database_oid, const std::string& publication_name) {
@@ -2736,8 +2734,7 @@ Status PgApiImpl::DropPublication(PgOid database_oid, const std::string& publica
   RETURN_NOT_OK(SetupPerformOptionsForDdlIfNeeded(*pg_session_, req));
   // Before sending: if this call times out, the abort still has to reach the master.
   pg_txn_manager_->SetDdlHasSyscatalogChanges();
-  return pg_client_.DropPublication(
-      &req, CoarseMonoClock::now() + (FLAGS_ysql_ddl_rpc_timeout_sec * 1s));
+  return pg_client_.DropPublication(&req, DdlDeadline());
 }
 
 Result<cdc::UpdatePublicationTableListResponsePB> PgApiImpl::UpdatePublicationTableList(
