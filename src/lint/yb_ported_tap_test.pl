@@ -48,6 +48,8 @@ sub slurp
 my @p = slurp($ported);
 my @o = slurp($orig);
 
+# arc lint parses the message as [^:]+, and drops a line whose message has a
+# colon in it.
 sub report
 {
 	my ($severity, $name, $msg, $lineno) = @_;
@@ -156,7 +158,7 @@ for my $h (@ws, [ scalar(@p) + 1, scalar(@p), scalar(@o) + 1, scalar(@o) ])
 		{
 			report('error', 'whitespace_changed_in_string',
 				"Only whitespace differs from line $oi of $orig, which is inside "
-				  . 'a string literal there: this changes the string', $pi);
+				  . 'a string literal there, so this changes the string', $pi);
 		}
 		$pi++;
 		$oi++;
