@@ -387,12 +387,22 @@ assign_tcmalloc_sample_period(int newval, void *extra)
  * caches to the central free lists, which can free whole spans for the
  * release to return.  It visits every size class on every CPU that the
  * backend ran on, which costs tens of microseconds per statement.
+ *
+ * With per-thread caches, the backend's thread cache can grow to most of
+ * TCMalloc's 32 MiB process budget, and TCMalloc shrinks it only on later
+ * frees, so an idle backend keeps it.  Above TCMalloc's nominal per-thread
+ * cap, return the whole cache, like the drain, before the release.  Below it,
+ * keep the cache warm: emptying it after every statement would restart
+ * TCMalloc's slow-start growth on the next one.
  */
+#define YB_TCMALLOC_IDLE_THREAD_CACHE_TRIM_BYTES (4 * 1024 * 1024)
+
 void
 YbReleaseTCMallocMemoryAfterStatement(void)
 {
 	if (yb_tcmalloc_drain_cpu_caches_after_statement)
 		YBCTCMallocDrainCpuCaches();
+	YBCTCMallocTrimThreadCacheIfAbove(YB_TCMALLOC_IDLE_THREAD_CACHE_TRIM_BYTES);
 	if (yb_tcmalloc_release_after_statement)
 		YBCTCMallocReleaseMemoryToSystemWithLookbacks(PG_INT64_MAX,
 													  yb_tcmalloc_skip_subrelease_short_interval,
