@@ -153,6 +153,7 @@ namespace yb::docdb {
 bool TEST_vector_index_clear_result_entries_once = false;
 bool TEST_vector_index_filter_allowed = true;
 size_t TEST_vector_index_max_checked_entries = std::numeric_limits<size_t>::max();
+uint64_t TEST_vector_index_filter_check_delay_ms = 0;
 
 using dockv::DocKey;
 using dockv::DocPath;
@@ -1110,6 +1111,10 @@ class PgsqlVectorFilter {
              "skip because filter not specified and table does not have deletions";
       return false;
     }
+
+    // A vector search page can't be cut short, so fail the search instead.
+    stop_search_ = data.read_operation_data.deadline - FLAGS_ysql_scan_deadline_margin_ms * 1ms;
+
     reverse_mapping_reader_ = VERIFY_RESULT(
         data.vector_index->context().CreateReverseMappingReader(
             data.read_operation_data.read_time, data.read_operation_data.statistics));
@@ -1141,6 +1146,15 @@ class PgsqlVectorFilter {
       return true;
     }
     if (!status_.ok()) {
+      return false;
+    }
+    if (PREDICT_FALSE(TEST_vector_index_filter_check_delay_ms)) {
+      SleepFor(TEST_vector_index_filter_check_delay_ms * 1ms);
+    }
+    if (CoarseMonoClock::now() > stop_search_) {
+      status_ = STATUS_FORMAT(
+          TimedOut, "Vector index search exceeded deadline after checking $0 vectors",
+          num_checked_entries_);
       return false;
     }
     ++num_checked_entries_;
@@ -1267,6 +1281,7 @@ class PgsqlVectorFilter {
   const std::vector<std::string>& intent_keys_;
   dockv::ReaderProjection projection_;
   docdb::DocVectorIndexReverseMappingReaderPtr reverse_mapping_reader_;
+  CoarseTimePoint stop_search_ = CoarseTimePoint::max();
   Status status_;
   size_t index_column_index_ = std::numeric_limits<size_t>::max();
   std::optional<dockv::PgTableRow> row_;
