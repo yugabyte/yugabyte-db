@@ -4,9 +4,7 @@ package com.yugabyte.yw.common.aeon;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
 import java.util.Base64;
-import java.util.List;
 import java.util.UUID;
 import play.libs.Json;
 
@@ -18,7 +16,8 @@ import play.libs.Json;
  */
 public record AeonServiceKey(UUID accountId, UUID projectId, UUID integrationId) {
 
-  static final String INTEGRATION_PREFIX = "YBA_INTEGRATION:";
+  /** The {@code integrationType} claim of a YugabyteDB Anywhere integration's service key. */
+  static final String YBA_INTEGRATION = "YBA_INTEGRATION";
 
   /**
    * @throws IllegalArgumentException if the token is not a YugabyteDB Anywhere integration's
@@ -41,25 +40,18 @@ public record AeonServiceKey(UUID accountId, UUID projectId, UUID integrationId)
       throw new IllegalArgumentException("is not a YugabyteDB Aeon service key");
     }
     UUID projectId = uuid(claims.path("projectId").asText(null));
-    List<UUID> integrations = new ArrayList<>();
-    claims
-        .path("integrations")
-        .forEach(
-            node -> {
-              String value = node.asText("");
-              if (value.startsWith(INTEGRATION_PREFIX)) {
-                UUID id = uuid(value.substring(INTEGRATION_PREFIX.length()));
-                if (id != null) {
-                  integrations.add(id);
-                }
-              }
-            });
-    if (projectId == null || integrations.size() != 1) {
+    // YBM names the one integration a service key belongs to in two claims; a key of another kind
+    // of integration carries another type.
+    UUID integrationId =
+        YBA_INTEGRATION.equals(claims.path("integrationType").asText(null))
+            ? uuid(claims.path("integrationId").asText(null))
+            : null;
+    if (projectId == null || integrationId == null) {
       throw new IllegalArgumentException(
           "is not the service key of a YugabyteDB Anywhere integration. Create the integration in"
               + " YugabyteDB Aeon, or a new service key for it, and paste the key it shows");
     }
-    return new AeonServiceKey(accountId, projectId, integrations.get(0));
+    return new AeonServiceKey(accountId, projectId, integrationId);
   }
 
   private static UUID uuid(String value) {
