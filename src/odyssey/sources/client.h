@@ -293,36 +293,19 @@ static inline void yb_client_param_status_sent(od_client_t *client, char *name,
 }
 
 /*
- * YB: Convert a time GUC value as reported by Postgres ("0", "500ms", "1s",
- * "1min", "1h", "1d"; a bare number is in ms) to microseconds. Returns -1 if
- * the value is malformed.
+ * YB: Convert a millisecond GUC value as reported to Connection Manager to
+ * microseconds. Postgres reports it as a plain integer, without a unit (see
+ * ReportGUCOption()). Returns -1 if the value is malformed.
  */
-static inline int64_t yb_parse_time_guc_us(const char *value)
+static inline int64_t yb_parse_ms_guc_us(const char *value)
 {
 	char *end;
 	errno = 0;
-	unsigned long long num = strtoull(value, &end, 10);
-	if (end == value || errno != 0 || *value == '-')
+	unsigned long long ms = strtoull(value, &end, 10);
+	if (end == value || *end != '\0' || errno != 0 || *value == '-' ||
+	    ms > INT64_MAX / 1000)
 		return -1;
-
-	static const struct {
-		const char *unit;
-		uint64_t us;
-	} units[] = { { "", 1000ULL },
-		      { "ms", 1000ULL },
-		      { "s", 1000000ULL },
-		      { "min", 60ULL * 1000000ULL },
-		      { "h", 3600ULL * 1000000ULL },
-		      { "d", 86400ULL * 1000000ULL } };
-
-	for (size_t i = 0; i < sizeof(units) / sizeof(units[0]); i++) {
-		if (strcmp(end, units[i].unit) != 0)
-			continue;
-		if (num > INT64_MAX / units[i].us)
-			return -1;
-		return (int64_t)(num * units[i].us);
-	}
-	return -1;
+	return (int64_t)(ms * 1000);
 }
 
 /*
@@ -341,7 +324,7 @@ static inline void yb_client_refresh_idle_session_timeout(od_client_t *client)
 	if (var == NULL)
 		return;
 
-	int64_t timeout_us = yb_parse_time_guc_us(var->value);
+	int64_t timeout_us = yb_parse_ms_guc_us(var->value);
 	if (timeout_us > 0)
 		client->yb_idle_session_timeout_us = (uint64_t)timeout_us;
 #endif
