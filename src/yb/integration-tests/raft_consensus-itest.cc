@@ -784,27 +784,22 @@ void RaftConsensusITest::WriteOpsToLeader(int num_writes, size_t size_bytes, boo
     AddTestRowInsert(key, key, test_payload, &req);
     key++;
 
-    const auto deadline = CoarseMonoClock::now() + 10s * kTimeMultiplier;
-    for (;;) {
+    if (accept_failure) {
+      rpc.Reset();
+      WARN_NOT_OK(leader->tserver_proxy->Write(req, &resp, &rpc), "Write failed");
+      continue;
+    }
+    // Leader lookup waits only for the old leader lease. A new leader rejects writes until the
+    // old leader's hybrid time lease expires too, which can be slightly later. Retry like
+    // YBClient does.
+    auto wait_status = WaitFor([&]() -> Result<bool> {
       rpc.Reset();
       resp.Clear();
-      auto s = leader->tserver_proxy->Write(req, &resp, &rpc);
-      if (accept_failure) {
-        break;
-      }
-      ASSERT_OK(s);
-      // Leader lookup waits only for the old leader lease. A new leader rejects writes until the
-      // old leader's hybrid time lease expires too, which can be slightly later. Retry like
-      // YBClient does.
-      if (resp.has_error() &&
-          resp.error().status().code() == AppStatusPB::LEADER_HAS_NO_LEASE &&
-          CoarseMonoClock::now() < deadline) {
-        SleepFor(10ms);
-        continue;
-      }
-      ASSERT_FALSE(resp.has_error()) << resp.DebugString();
-      break;
-    }
+      RETURN_NOT_OK(leader->tserver_proxy->Write(req, &resp, &rpc));
+      return !resp.has_error() || resp.error().status().code() != AppStatusPB::LEADER_HAS_NO_LEASE;
+    }, 10s * kTimeMultiplier, "Write accepted by leader");
+    ASSERT_FALSE(resp.has_error()) << resp.ShortDebugString();
+    ASSERT_OK(wait_status);
   }
 }
 
