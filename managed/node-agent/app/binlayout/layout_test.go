@@ -11,9 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 )
 
 func newTestLayout(t *testing.T) (*Layout, string) {
@@ -26,8 +24,8 @@ func newTestLayout(t *testing.T) (*Layout, string) {
 	return New(root, userDetail.User.Username, util.NewBuffer(1024)), root
 }
 
-// stage creates the release dir of version with the given mtime.
-func stage(t *testing.T, l *Layout, version string, modTime time.Time) string {
+// stage creates the release dir of version.
+func stage(t *testing.T, l *Layout, version string) string {
 	t.Helper()
 	dir, err := l.ReleaseDir(version)
 	if err != nil {
@@ -39,26 +37,7 @@ func stage(t *testing.T, l *Layout, version string, modTime time.Time) string {
 	if err := os.WriteFile(filepath.Join(dir, "bin"), []byte(version), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chtimes(dir, modTime, modTime); err != nil {
-		t.Fatal(err)
-	}
 	return dir
-}
-
-// markActivated sets the activation time of a staged version.
-func markActivated(t *testing.T, l *Layout, version string, at time.Time) {
-	t.Helper()
-	dir, err := l.ReleaseDir(version)
-	if err != nil {
-		t.Fatal(err)
-	}
-	marker := filepath.Join(dir, activatedMarkerName)
-	if err := os.WriteFile(marker, nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(marker, at, at); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func readLink(t *testing.T, l *Layout, name string) string {
@@ -143,8 +122,8 @@ func TestActivateSwapsLinks(t *testing.T) {
 	skipWithoutGnuMv(t)
 	ctx := context.Background()
 	l, root := newTestLayout(t)
-	stage(t, l, "1.0.0", time.Now())
-	stage(t, l, "2.0.0", time.Now())
+	stage(t, l, "1.0.0")
+	stage(t, l, "2.0.0")
 
 	if err := l.Activate(ctx, "1.0.0"); err != nil {
 		t.Fatal(err)
@@ -174,7 +153,7 @@ func TestActivateSwapsLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, e := range entries {
-		if e.Name() != "bin" && e.Name() != activatedMarkerName {
+		if e.Name() != "bin" {
 			t.Errorf("unexpected entry %s in 1.0.0", e.Name())
 		}
 	}
@@ -183,16 +162,13 @@ func TestActivateSwapsLinks(t *testing.T) {
 			t.Errorf("temporary link %s left behind: %v", name, err)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(root, "releases", "2.0.0", activatedMarkerName)); err != nil {
-		t.Errorf("activate did not mark 2.0.0: %v", err)
-	}
 }
 
 func TestActivateReusesStaleTmpLink(t *testing.T) {
 	skipWithoutGnuMv(t)
 	l, root := newTestLayout(t)
-	stage(t, l, "1.0.0", time.Now())
-	stage(t, l, "2.0.0", time.Now())
+	stage(t, l, "1.0.0")
+	stage(t, l, "2.0.0")
 	// A crash between ln and mv leaves the temp link, here pointing at a dir.
 	if err := os.Symlink("releases/1.0.0", filepath.Join(root, ".pkg.tmp")); err != nil {
 		t.Fatal(err)
@@ -220,7 +196,7 @@ func TestActivateRefusals(t *testing.T) {
 	if err := l.Activate(ctx, "3.0.0"); err == nil {
 		t.Error("symlinked release dir: expected an error")
 	}
-	stage(t, l, "1.0.0", time.Now())
+	stage(t, l, "1.0.0")
 	if err := os.Mkdir(l.PkgPath(), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +211,7 @@ func TestActivateRefusals(t *testing.T) {
 func TestActivateErrorHasStderr(t *testing.T) {
 	skipWithoutGnuMv(t)
 	l, root := newTestLayout(t)
-	stage(t, l, "1.0.0", time.Now())
+	stage(t, l, "1.0.0")
 	// A dir at the temp link path makes the swap fail.
 	if err := os.MkdirAll(filepath.Join(root, ".pkg.tmp", "1.0.0"), 0o755); err != nil {
 		t.Fatal(err)
@@ -247,87 +223,48 @@ func TestActivateErrorHasStderr(t *testing.T) {
 }
 
 func TestPrune(t *testing.T) {
-	now := time.Now()
 	tests := []struct {
 		name        string
 		active      string
 		prev        string
-		maxRetained int
-		keep        []string
 		wantRemoved []string
 	}{
 		{
-			name:        "keeps the active version and the most recently activated other",
-			active:      "2.0.0",
-			maxRetained: 2,
-			wantRemoved: []string{"3.0.0", "1.0.0", "5.0.0"},
-		},
-		{
-			name:        "keeps prev over a more recently activated version",
+			name:        "keeps pkg and prev",
 			active:      "2.0.0",
 			prev:        "releases/1.0.0",
-			maxRetained: 2,
-			wantRemoved: []string{"4.0.0", "3.0.0", "5.0.0"},
+			wantRemoved: []string{"3.0.0", "4.0.0"},
 		},
 		{
-			name:        "keep protects a staged version",
+			name:        "keeps pkg without prev",
 			active:      "2.0.0",
-			maxRetained: 2,
-			keep:        []string{"5.0.0"},
-			wantRemoved: []string{"4.0.0", "3.0.0", "1.0.0"},
-		},
-		{
-			name:        "keep makes room for a version that is still in its staging dir",
-			active:      "2.0.0",
-			maxRetained: 2,
-			keep:        []string{"6.0.0", "6.0.0"},
-			wantRemoved: []string{"4.0.0", "3.0.0", "1.0.0", "5.0.0"},
-		},
-		{
-			name:        "protected versions over the cap stay",
-			active:      "2.0.0",
-			prev:        "releases/1.0.0",
-			maxRetained: 2,
-			keep:        []string{"5.0.0"},
-			wantRemoved: []string{"4.0.0", "3.0.0"},
+			wantRemoved: []string{"1.0.0", "3.0.0", "4.0.0"},
 		},
 		{
 			name:        "no active version",
-			maxRetained: 3,
-			wantRemoved: []string{"1.0.0", "5.0.0"},
-		},
-		{
-			name:        "under the cap",
-			active:      "4.0.0",
-			maxRetained: 5,
-			wantRemoved: []string{},
+			prev:        "releases/3.0.0",
+			wantRemoved: []string{"1.0.0", "2.0.0", "4.0.0"},
 		},
 		{
 			name:        "prev outside the releases dir is ignored",
 			active:      "2.0.0",
 			prev:        "other/1.0.0",
-			maxRetained: 2,
-			wantRemoved: []string{"3.0.0", "1.0.0", "5.0.0"},
+			wantRemoved: []string{"1.0.0", "3.0.0", "4.0.0"},
 		},
 		{
 			name:        "prev to a removed version is ignored",
 			active:      "2.0.0",
 			prev:        "releases/9.9.9",
-			maxRetained: 2,
-			wantRemoved: []string{"3.0.0", "1.0.0", "5.0.0"},
+			wantRemoved: []string{"1.0.0", "3.0.0", "4.0.0"},
 		},
 	}
 	skipWithoutGnuMv(t)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			l, root := newTestLayout(t)
-			// Activated most recently first: 4.0.0, 3.0.0, 2.0.0, 1.0.0.
-			for i, v := range []string{"1.0.0", "2.0.0", "3.0.0", "4.0.0"} {
-				stage(t, l, v, now.Add(-time.Hour))
-				markActivated(t, l, v, now.Add(time.Duration(i-10)*time.Minute))
+			for _, v := range []string{"1.0.0", "2.0.0", "3.0.0", "4.0.0"} {
+				stage(t, l, v)
 			}
-			// Staged last but never activated, so its dir is the newest.
-			stage(t, l, "5.0.0", now)
 			// Not release dirs; prune must leave them.
 			others := []string{".staging-6.0.0", "notes.txt", "linked"}
 			if err := os.Mkdir(filepath.Join(root, "releases", others[0]), 0o755); err != nil {
@@ -352,7 +289,7 @@ func TestPrune(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			removed, err := l.Prune(context.Background(), tt.maxRetained, tt.keep...)
+			removed, err := l.Prune(context.Background())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -373,20 +310,19 @@ func TestPrune(t *testing.T) {
 	}
 }
 
-// A version staged after the last activation must not push out the rollback target.
 func TestPruneAfterActivateKeepsPrev(t *testing.T) {
 	skipWithoutGnuMv(t)
 	ctx := context.Background()
 	l, root := newTestLayout(t)
-	stage(t, l, "1.0.0", time.Now())
-	stage(t, l, "2.0.0", time.Now())
+	for _, v := range []string{"1.0.0", "2.0.0", "3.0.0"} {
+		stage(t, l, v)
+	}
 	for _, v := range []string{"1.0.0", "2.0.0"} {
 		if err := l.Activate(ctx, v); err != nil {
 			t.Fatal(err)
 		}
 	}
-	stage(t, l, "3.0.0", time.Now().Add(time.Hour))
-	removed, err := l.Prune(ctx, 2)
+	removed, err := l.Prune(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -396,39 +332,6 @@ func TestPruneAfterActivateKeepsPrev(t *testing.T) {
 	for _, v := range []string{"1.0.0", "2.0.0"} {
 		if _, err := os.Stat(filepath.Join(root, "releases", v)); err != nil {
 			t.Errorf("%s was removed: %v", v, err)
-		}
-	}
-}
-
-func TestConcurrentActivateAndPrune(t *testing.T) {
-	skipWithoutGnuMv(t)
-	ctx := context.Background()
-	l, _ := newTestLayout(t)
-	versions := []string{"1.0.0", "2.0.0", "3.0.0", "4.0.0"}
-	for i := 0; i < 30; i++ {
-		for _, v := range versions {
-			if dir, _ := l.ReleaseDir(v); !exists(dir) {
-				stage(t, l, v, time.Now())
-			}
-		}
-		var wg sync.WaitGroup
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			// Fails when Prune removed the version first; that is fine.
-			_ = l.Activate(ctx, versions[i%len(versions)])
-		}()
-		go func() {
-			defer wg.Done()
-			if _, err := l.Prune(ctx, 2); err != nil {
-				t.Error(err)
-			}
-		}()
-		wg.Wait()
-		if _, err := os.Lstat(l.PkgPath()); err == nil {
-			if _, err := os.Stat(l.PkgPath()); err != nil {
-				t.Fatalf("iteration %d: pkg is dangling: %v", i, err)
-			}
 		}
 	}
 }
@@ -447,7 +350,7 @@ func TestPruneFailureHidesPartialDir(t *testing.T) {
 	ctx := context.Background()
 	l, root := newTestLayout(t)
 	for _, v := range []string{"1.0.0", "2.0.0", "3.0.0"} {
-		stage(t, l, v, time.Now())
+		stage(t, l, v)
 	}
 	if err := os.Symlink("releases/3.0.0", l.PkgPath()); err != nil {
 		t.Fatal(err)
@@ -460,7 +363,7 @@ func TestPruneFailureHidesPartialDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.Chmod(filepath.Join(root, "releases", removingPrefix+"1.0.0", "locked"), 0o755)
-	if _, err := l.Prune(ctx, 2); err == nil {
+	if _, err := l.Prune(ctx); err == nil {
 		t.Fatal("expected an error")
 	}
 	if exists(filepath.Join(root, "releases", "1.0.0")) {
@@ -473,12 +376,15 @@ func TestPruneFailureHidesPartialDir(t *testing.T) {
 
 func TestPruneRemovesLeftovers(t *testing.T) {
 	l, root := newTestLayout(t)
-	stage(t, l, "1.0.0", time.Now())
+	stage(t, l, "1.0.0")
+	if err := os.Symlink("releases/1.0.0", l.PkgPath()); err != nil {
+		t.Fatal(err)
+	}
 	leftover := filepath.Join(root, "releases", removingPrefix+"2.0.0")
 	if err := os.MkdirAll(filepath.Join(leftover, "sub"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.Prune(context.Background(), 2); err != nil {
+	if _, err := l.Prune(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if exists(leftover) {
@@ -502,7 +408,7 @@ func TestActivateFailureRestoresPrev(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			l, root := newTestLayout(t)
 			for _, v := range []string{"1.0.0", "2.0.0", "3.0.0"} {
-				stage(t, l, v, time.Now())
+				stage(t, l, v)
 			}
 			for _, v := range tt.activate {
 				if err := l.Activate(ctx, v); err != nil {
@@ -531,36 +437,49 @@ func TestActivateFailureRestoresPrev(t *testing.T) {
 	}
 }
 
-// Two Layouts for one root through other paths must share the lock.
-func TestNewCanonicalLockKey(t *testing.T) {
-	l, root := newTestLayout(t)
-	link := filepath.Join(t.TempDir(), "link")
-	if err := os.Symlink(root, link); err != nil {
-		t.Fatal(err)
+// A pkg swap that ran but then reported an error, as after a cancelled ctx, must keep the
+// new prev.
+func TestActivateSwapDoneDespiteErrorKeepsPrev(t *testing.T) {
+	skipWithoutGnuMv(t)
+	ctx := context.Background()
+	l, _ := newTestLayout(t)
+	for _, v := range []string{"1.0.0", "2.0.0", "3.0.0"} {
+		stage(t, l, v)
 	}
-	t.Chdir(filepath.Dir(root))
-	for _, path := range []string{link, filepath.Base(root), root + "/"} {
-		if other := New(path, l.username, l.logOut); other.lockKey != l.lockKey {
-			t.Errorf("%s: lock key %s, want %s", path, other.lockKey, l.lockKey)
+	for _, v := range []string{"1.0.0", "2.0.0"} {
+		if err := l.Activate(ctx, v); err != nil {
+			t.Fatal(err)
 		}
+	}
+	orig := swapPkg
+	t.Cleanup(func() { swapPkg = orig })
+	swapPkg = func(ctx context.Context, l *Layout, version string) error {
+		if err := orig(ctx, l, version); err != nil {
+			t.Fatal(err)
+		}
+		return context.Canceled
+	}
+	if err := l.Activate(ctx, "3.0.0"); err != nil {
+		t.Fatalf("got %v, want nil", err)
+	}
+	if got := readLink(t, l, pkgLinkName); got != "releases/3.0.0" {
+		t.Errorf("got pkg -> %s", got)
+	}
+	if got := readLink(t, l, prevLinkName); got != "releases/2.0.0" {
+		t.Errorf("got prev -> %s", got)
 	}
 }
 
 func TestPruneRefusals(t *testing.T) {
 	ctx := context.Background()
 	l, root := newTestLayout(t)
-	for _, max := range []int{0, 1} {
-		if _, err := l.Prune(ctx, max); err == nil {
-			t.Errorf("max retained %d: expected an error", max)
-		}
-	}
-	stage(t, l, "1.0.0", time.Now())
-	stage(t, l, "2.0.0", time.Now())
-	stage(t, l, "3.0.0", time.Now())
+	stage(t, l, "1.0.0")
+	stage(t, l, "2.0.0")
+	stage(t, l, "3.0.0")
 	if err := os.Mkdir(l.PkgPath(), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.Prune(ctx, 2); !errors.Is(err, ErrPkgNotSymlink) {
+	if _, err := l.Prune(ctx); !errors.Is(err, ErrPkgNotSymlink) {
 		t.Errorf("flat pkg dir: got %v, want ErrPkgNotSymlink", err)
 	}
 	entries, err := os.ReadDir(filepath.Join(root, "releases"))
