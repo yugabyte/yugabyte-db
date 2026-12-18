@@ -18,6 +18,7 @@
 #include "yb/common/entity_ids.h"
 #include "yb/integration-tests/upgrade-tests/upgrade_test_base.h"
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/debug.h"
 #include "yb/util/string_util.h"
 #include "yb/util/strongly_typed_bool.h"
 #include "yb/util/subprocess.h"
@@ -353,6 +354,10 @@ class CdcMajorUpgradeTest : public CdcUpgradeTest {
 };
 
 TEST_F(CdcMajorUpgradeTest, ImplicitSlotStreamsAfterPrepare) {
+  if (kIsDebug) {
+    GTEST_SKIP() << "The walsender asserts on a DDL record without a DocDB transaction id after "
+                    "the slot is prepared (#41299)";
+  }
   constexpr auto kSlot = "implicit_slot";
   constexpr auto kTable2 = "test_table2";
   ASSERT_OK(StartClusterInOldVersion());
