@@ -138,7 +138,7 @@ public class PushPaExportConfigTest extends FakeDBApplication {
       assertThat(push.getMethod(), equalTo("PUT"));
       assertThat(push.getPath(), containsString("/api/v2/export-configs/" + integration.getUuid()));
       String body = push.getBody().readUtf8();
-      assertThat(body, containsString("aeon:aeon-prod"));
+      assertThat(body, containsString("\"aeon-prod\""));
       assertThat(body, containsString("https://ingest.cloud.example.com"));
       assertThat(body, containsString("integration-key"));
     }

@@ -119,18 +119,18 @@ paths:
       summary: Create an Aeon integration
       description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
         version 2026.2.0.0 that could change.</b></p>Connect to a YugabyteDB Anywhere
-        integration in YugabyteDB Aeon with its service key. Mints
+        integration in YugabyteDB Aeon with its service key.
 
-        the first integration key and probes the ingest endpoint with it from a collector,
-        so a
+        YugabyteDB Anywhere mints the first integration key in the background, within
+        a minute; until
 
-        connection that cannot carry data is an error here. Register a universe in
-        online mode
+        then no universe can be registered against the integration, and last_error
+        says why minting
 
-        against the integration to send its Perf Advisor data there. Answers 503 when
-        YugabyteDB
+        failed. Register a universe in online mode against the integration to send
+        its Perf Advisor
 
-        Aeon cannot be reached.
+        data there.
 
         '
       tags:
@@ -141,14 +141,12 @@ paths:
         '200':
           $ref: '#/components/responses/AeonIntegrationResp'
         '400':
-          description: Invalid input, or YugabyteDB Aeon refused the service key
-        '409':
-          description: YugabyteDB Aeon refused another integration key. Also returned
-            while a request with the same Idempotency-Key is still in progress.
+          description: Invalid input
         '500':
           description: Server error
-        '503':
-          description: YugabyteDB Aeon cannot be reached
+        '409':
+          description: Conflict. Also returned while a request with the same Idempotency-Key
+            is still in progress.
         '422':
           description: The Idempotency-Key was already used for a different request
       security:
@@ -225,13 +223,10 @@ paths:
         version 2026.2.0.0 that could change.</b></p>Edit an Aeon integration. A new
         service key must belong to the same YugabyteDB Aeon
 
-        integration. The new settings are checked against YugabyteDB Aeon and the
-        ingest endpoint
+        integration. The collectors using the integration get the change in the background,
+        within a
 
-        probed before they are stored, then pushed to every collector already using
-        the
-
-        integration.
+        minute; last_error says when one could not.
 
         '
       tags:
@@ -242,13 +237,13 @@ paths:
         '200':
           $ref: '#/components/responses/AeonIntegrationResp'
         '400':
-          description: Invalid input, or YugabyteDB Aeon refused the service key
+          description: Invalid input
         '404':
           description: Not found
+        '409':
+          description: The integration is being deleted
         '500':
           description: Server error
-        '503':
-          description: YugabyteDB Aeon cannot be reached
       security:
       - apiKeyAuth: []
       x-yba-api-audit:
@@ -268,13 +263,16 @@ paths:
       operationId: deleteAeonIntegration
       summary: Delete an Aeon integration
       description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
-        version 2026.2.0.0 that could change.</b></p>Disconnect an Aeon integration:
-        remove it from the collectors and revoke its integration
+        version 2026.2.0.0 that could change.</b></p>Disconnect an Aeon integration.
+        Refused with 409 while any universe is registered in online
 
-        keys. Refused with 409 while any universe is registered in online mode against
-        it, and the
+        mode against it, and the universes are named in the error. Otherwise the integration
+        is
 
-        universes are named in the error.
+        marked DELETING, and YugabyteDB Anywhere removes it from the collectors, revokes
+        its
+
+        integration keys and deletes it in the background.
 
         '
       tags:
@@ -327,16 +325,17 @@ paths:
       operationId: rotateAeonIntegrationKey
       summary: Replace an Aeon integration's integration key
       description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
-        version 2026.2.0.0 that could change.</b></p>Mint a new integration key now,
-        push it to every collector using the integration, and
+        version 2026.2.0.0 that could change.</b></p>Ask for the integration key to
+        be replaced. Within a minute YugabyteDB Anywhere mints a new
 
-        revoke the old key once they all have it. YugabyteDB Anywhere also does this
-        by itself once
+        key, gives it to every collector using the integration, and revokes the old
+        key once they all
 
-        half of a key''s lifetime has passed. When a collector could not be given
-        the new key, the old
+        have it. It also does this by itself once half of a key''s lifetime has passed.
+        While a
 
-        key is kept and last_error says so.
+        collector cannot be given the new key, the old key is kept and last_error
+        says so.
 
         '
       tags:
@@ -344,16 +343,12 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/AeonIntegrationResp'
-        '400':
-          description: YugabyteDB Aeon refused the service key
         '404':
           description: Not found
         '409':
-          description: YugabyteDB Aeon refused another integration key
+          description: The integration is being deleted
         '500':
           description: Server error
-        '503':
-          description: YugabyteDB Aeon cannot be reached
       security:
       - apiKeyAuth: []
       x-yba-api-audit:
@@ -6562,15 +6557,37 @@ components:
           items:
             $ref: '#/components/schemas/AeonIngestKeyInfo'
           readOnly: true
+        state:
+          description: 'DELETING once deletion was asked for. YugabyteDB Anywhere
+            then removes the integration from
+
+            the Perf Advisor Collectors and revokes its integration keys, and the
+            integration is gone.
+
+            '
+          type: string
+          enum:
+          - ACTIVE
+          - DELETING
+          readOnly: true
+        rotation_requested:
+          description: A key rotation was asked for and has not happened yet.
+          type: boolean
+          readOnly: true
         last_error:
-          description: 'Why the last attempt to replace or revoke an integration key
-            failed. Unset once one succeeds.
+          description: 'Why the last attempt to bring the integration up to date failed:
+            minting or revoking an
+
+            integration key, giving it to a Perf Advisor Collector, or cleaning up
+            after a delete. Unset
+
+            once one succeeds.
 
             '
           type: string
           readOnly: true
         last_error_time:
-          description: When last_error happened.
+          description: When the failure in last_error first happened.
           type: string
           format: date-time
           readOnly: true

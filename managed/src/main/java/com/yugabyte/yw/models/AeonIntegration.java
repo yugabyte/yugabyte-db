@@ -10,6 +10,8 @@ import io.ebean.Model;
 import io.ebean.annotation.DbJson;
 import io.ebean.annotation.Encrypted;
 import jakarta.persistence.Entity;
+import jakarta.persistence.EnumType;
+import jakarta.persistence.Enumerated;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
 import java.util.ArrayList;
@@ -26,15 +28,22 @@ import lombok.ToString;
  *
  * <p>The customer creates the integration in YBM and pastes its service key and YBM's URL here. YBA
  * uses the service key to mint the integration keys its collectors push data to YBM with, and
- * rotates them. The integration maintains one Perf Advisor Endpoint of type {@code PA_ONLINE} that
- * carries the current key, so registering a universe in online mode against it works like any other
- * endpoint.
+ * rotates them. A universe registered in online mode names the integration as its destination.
+ *
+ * <p>The API only records what is wanted. Everything that calls YBM or a collector - minting,
+ * pushing, revoking, cleaning up after a delete - is done by {@code PACollectorSync}.
  */
 @Data
 @EqualsAndHashCode(callSuper = false)
 @Entity
 @Table(name = "aeon_integration")
 public class AeonIntegration extends Model {
+
+  public enum State {
+    ACTIVE,
+    /** Deletion was asked for; the row goes once collectors and YBM are cleaned up. */
+    DELETING
+  }
 
   @Id private UUID uuid;
 
@@ -61,7 +70,13 @@ public class AeonIntegration extends Model {
    */
   @DbJson @Encrypted @ToString.Exclude private List<AeonIngestKey> ingestKeys = new ArrayList<>();
 
-  /** Why the last key rotation or revocation failed; cleared when one succeeds. */
+  @Enumerated(EnumType.STRING)
+  private State state = State.ACTIVE;
+
+  /** Set by "rotate now"; cleared once the replacement key is minted. */
+  private boolean rotationRequested;
+
+  /** Why the last attempt to bring the integration up to date failed; cleared when one succeeds. */
   private String lastError;
 
   private Date lastErrorTime;
@@ -69,6 +84,11 @@ public class AeonIntegration extends Model {
   private Date createTime;
 
   private Date updateTime;
+
+  @JsonIgnore
+  public boolean isDeleting() {
+    return state == State.DELETING;
+  }
 
   @JsonIgnore
   public Optional<AeonIngestKey> currentKey() {

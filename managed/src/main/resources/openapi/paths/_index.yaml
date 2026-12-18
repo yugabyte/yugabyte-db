@@ -39,11 +39,11 @@
     operationId: createAeonIntegration
     summary: Create an Aeon integration
     description: |
-      Connect to a YugabyteDB Anywhere integration in YugabyteDB Aeon with its service key. Mints
-      the first integration key and probes the ingest endpoint with it from a collector, so a
-      connection that cannot carry data is an error here. Register a universe in online mode
-      against the integration to send its Perf Advisor data there. Answers 503 when YugabyteDB
-      Aeon cannot be reached.
+      Connect to a YugabyteDB Anywhere integration in YugabyteDB Aeon with its service key.
+      YugabyteDB Anywhere mints the first integration key in the background, within a minute; until
+      then no universe can be registered against the integration, and last_error says why minting
+      failed. Register a universe in online mode against the integration to send its Perf Advisor
+      data there.
     tags:
       - Aeon Integration
     requestBody:
@@ -52,13 +52,9 @@
       '200':
         $ref: "../components/responses/AeonIntegrationResp.yaml"
       '400':
-        description: 'Invalid input, or YugabyteDB Aeon refused the service key'
-      '409':
-        description: YugabyteDB Aeon refused another integration key
+        description: Invalid input
       '500':
         description: Server error
-      '503':
-        description: YugabyteDB Aeon cannot be reached
     security:
       - apiKeyAuth: []
     x-yba-api-audit:
@@ -126,9 +122,8 @@
     summary: Edit an Aeon integration
     description: |
       Edit an Aeon integration. A new service key must belong to the same YugabyteDB Aeon
-      integration. The new settings are checked against YugabyteDB Aeon and the ingest endpoint
-      probed before they are stored, then pushed to every collector already using the
-      integration.
+      integration. The collectors using the integration get the change in the background, within a
+      minute; last_error says when one could not.
     tags:
       - Aeon Integration
     requestBody:
@@ -137,13 +132,13 @@
       '200':
         $ref: "../components/responses/AeonIntegrationResp.yaml"
       '400':
-        description: 'Invalid input, or YugabyteDB Aeon refused the service key'
+        description: Invalid input
       '404':
         description: Not found
+      '409':
+        description: The integration is being deleted
       '500':
         description: Server error
-      '503':
-        description: YugabyteDB Aeon cannot be reached
     security:
       - apiKeyAuth: []
     x-yba-api-audit:
@@ -163,9 +158,10 @@
     operationId: deleteAeonIntegration
     summary: Delete an Aeon integration
     description: |
-      Disconnect an Aeon integration: remove it from the collectors and revoke its integration
-      keys. Refused with 409 while any universe is registered in online mode against it, and the
-      universes are named in the error.
+      Disconnect an Aeon integration. Refused with 409 while any universe is registered in online
+      mode against it, and the universes are named in the error. Otherwise the integration is
+      marked DELETING, and YugabyteDB Anywhere removes it from the collectors, revokes its
+      integration keys and deletes it in the background.
     tags:
       - Aeon Integration
     responses:
@@ -216,25 +212,21 @@
     operationId: rotateAeonIntegrationKey
     summary: Replace an Aeon integration's integration key
     description: |
-      Mint a new integration key now, push it to every collector using the integration, and
-      revoke the old key once they all have it. YugabyteDB Anywhere also does this by itself once
-      half of a key's lifetime has passed. When a collector could not be given the new key, the old
-      key is kept and last_error says so.
+      Ask for the integration key to be replaced. Within a minute YugabyteDB Anywhere mints a new
+      key, gives it to every collector using the integration, and revokes the old key once they all
+      have it. It also does this by itself once half of a key's lifetime has passed. While a
+      collector cannot be given the new key, the old key is kept and last_error says so.
     tags:
       - Aeon Integration
     responses:
       '200':
         $ref: "../components/responses/AeonIntegrationResp.yaml"
-      '400':
-        description: YugabyteDB Aeon refused the service key
       '404':
         description: Not found
       '409':
-        description: YugabyteDB Aeon refused another integration key
+        description: The integration is being deleted
       '500':
         description: Server error
-      '503':
-        description: YugabyteDB Aeon cannot be reached
     security:
       - apiKeyAuth: []
     x-yba-api-audit:

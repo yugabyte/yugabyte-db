@@ -5,8 +5,6 @@ package com.yugabyte.yw.common.aeon;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.hasSize;
-import static org.hamcrest.Matchers.nullValue;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyMap;
@@ -17,8 +15,8 @@ import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.yugabyte.yw.common.ApiHelper;
-import com.yugabyte.yw.common.aeon.YbmIntegrationKeyClient.ListedKey;
-import com.yugabyte.yw.common.aeon.YbmIntegrationKeyClient.YbmException;
+import com.yugabyte.yw.common.aeon.YbmServiceClient.ListedKey;
+import com.yugabyte.yw.common.aeon.YbmServiceClient.YbmException;
 import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
 import java.time.Duration;
 import java.util.List;
@@ -28,14 +26,14 @@ import org.junit.Test;
 import org.mockito.ArgumentCaptor;
 import play.libs.Json;
 
-public class YbmIntegrationKeyClientTest {
+public class YbmServiceClientTest {
 
   private static final String YBM = "https://cloud.example.com/";
 
   private final AeonServiceKey claims =
       new AeonServiceKey(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID());
   private final ApiHelper apiHelper = mock(ApiHelper.class);
-  private final YbmIntegrationKeyClient client = new YbmIntegrationKeyClient(apiHelper);
+  private final YbmServiceClient client = new YbmServiceClient(apiHelper);
 
   private String keysUrl() {
     return "https://cloud.example.com/api/agent/v1/accounts/"
@@ -117,14 +115,11 @@ public class YbmIntegrationKeyClientTest {
             200,
             "{\"data\":[{\"id\":\""
                 + id
-                + "\",\"audience\":\"ybm-ingest\",\"status\":\"ACTIVE\"},"
-                + "{\"id\":\"not-a-uuid\",\"audience\":\"ybm-ingest\",\"status\":\"REVOKED\"}]}");
+                + "\",\"audience\":\"ybm-ingest\",\"status\":\"ACTIVE\",\"name\":\"k1\"}]}");
     when(apiHelper.getHttpRequest(eq(keysUrl()), anyMap(), any(), any())).thenReturn(listed);
 
     List<ListedKey> keys = client.list(YBM, "service-key", claims);
 
-    assertThat(keys, hasSize(2));
-    assertThat(keys.get(0), equalTo(new ListedKey(id, "ybm-ingest", "ACTIVE")));
-    assertThat(keys.get(1).id(), nullValue());
+    assertThat(keys, equalTo(List.of(new ListedKey(id, "ybm-ingest", "ACTIVE"))));
   }
 }
