@@ -18,6 +18,7 @@
 #include <string>
 #include <tuple>
 
+#include "yb/common/cdr_metadata.h"
 #include "yb/common/pgsql_protocol.pb.h"
 
 #include "yb/docdb/doc_expr.h"
@@ -87,12 +88,33 @@ class PgsqlWriteOperation :
   Status DeleteRow(const dockv::DocPath& row_path, DocWriteBatch* doc_write_batch,
                    const ReadOperationData& read_operation_data);
 
+  // Filled in only when the caller asks for it, which it does only for a replication apply.
+  struct ExistingRowFacts {
+    // Unset when the row was written locally - a local write stamps nothing.
+    std::optional<CdrMetadata> cdr_metadata;
+    // DocDB write time of the row version, always known.
+    HybridTime write_ht;
+    // On an index tablet, the base table row this entry points at.
+    std::string index_base_ybctid;
+  };
+
   // Reading current row before operating on it.
   // Returns true if row was present.
-  Result<bool> ReadRow(const DocOperationApplyData& data, dockv::PgTableRow* table_row);
+  Result<bool> ReadRow(
+      const DocOperationApplyData& data, dockv::PgTableRow* table_row,
+      ExistingRowFacts* facts = nullptr);
+  Result<bool> ReadRow(
+      const DocOperationApplyData& data, dockv::PgTableRow* table_row,
+      const dockv::ReaderProjection& projection, ExistingRowFacts* facts);
   Result<bool> ReadRow(
       const DocOperationApplyData& data, const dockv::DocKey& doc_key,
-      dockv::PgTableRow* table_row);
+      dockv::PgTableRow* table_row, const dockv::ReaderProjection& projection,
+      ExistingRowFacts* facts);
+
+  Result<bool> ReadRowForConflictFacts(
+      const DocOperationApplyData& data, dockv::PgTableRow* table_row);
+
+  bool RefuseOnConflict(const DocOperationApplyData& data);
 
   Status PopulateResultSet(const dockv::PgTableRow* table_row);
 
@@ -134,10 +156,15 @@ class PgsqlWriteOperation :
 
   const dockv::ReaderProjection& projection() const;
 
+  const dockv::ReaderProjection& ConflictFactsProjection(
+      const DocOperationApplyData& data) const;
+
   //------------------------------------------------------------------------------------------------
   // Context.
   DocReadContextPtr doc_read_context_;
   mutable std::optional<dockv::ReaderProjection> projection_;
+  mutable std::optional<dockv::ReaderProjection> conflict_facts_projection_;
+  mutable ColumnId index_base_ybctid_column_ = kInvalidColumnId;
   const TransactionOperationContext txn_op_context_;
 
   // Input arguments.
@@ -171,6 +198,9 @@ struct PgsqlReadOperationData {
   const ScopedRWOperation& pending_op;
   DocVectorIndexPtr vector_index;
   bool table_has_vector_deletion = false;
+  // Partition of the tablet serving the read. A column_lists page that ends between chunks names
+  // this tablet as the next partition, so the follow-up resumes here even after a split.
+  std::shared_ptr<const dockv::Partition> partition = nullptr;
 };
 
 class PgsqlReadOperation {
@@ -236,6 +266,9 @@ class PgsqlReadOperation {
   ReadRestartData* const read_restart_data_;
 
   YQLRowwiseIteratorIf::UniPtr table_iter_;
+  // Read restart data of iterators a column_lists scan replaced between chunks. Execute() reads
+  // restart data only from the final table_iter_ / index_iter_.
+  ReadRestartData replaced_iter_read_restart_data_;
   YQLRowwiseIteratorIf::UniPtr index_iter_;
   // Read restart data of the vector search intents scan, filter and reverse mapping reader, which
   // table_iter_ does not cover.

@@ -107,21 +107,13 @@ To run a shell from a universe node, do the following:
 
 ### Enable Tectia SSH
 
-By default, YugabyteDB Anywhere uses OpenSSH for SSH to remote nodes. YugabyteDB Anywhere also supports the use of Tectia SSH that is based on the latest SSH G3 protocol.
+By default, YugabyteDB Anywhere uses OpenSSH for SSH to remote nodes. YugabyteDB Anywhere also supports the use of [Tectia SSH](https://www.ssh.com/products/tectia-ssh/). Tectia SSH is used for secure file transfer, secure remote access, and tunnelling.
 
-[Tectia SSH](https://www.ssh.com/products/tectia-ssh/) is used for secure file transfer, secure remote access and tunnelling. YugabyteDB Anywhere is shipped with a trial version of Tectia SSH client that requires a license to notify YugabyteDB Anywhere to permanently use Tectia instead of OpenSSH.
+To use Tectia, install a licensed Tectia SSH client on the YugabyteDB Anywhere host, so that `sshg3` and `scpg3` are available in `/usr/bin`. Tectia SSH is not available when YugabyteDB Anywhere is installed on Kubernetes.
 
-To upload the Tectia license, manually copy it at `${storage_path}/yugaware/data/licenses/<license.txt>`, where _storage_path_ is the path provided during installation.
+After installing the Tectia client, enable Tectia SSH in YugabyteDB Anywhere by setting the **Enable SSH2** global runtime configuration (config key `yb.security.ssh2_enabled`) to `true`. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/). Only a Super Admin can change a global runtime configuration option.
 
-After the license is uploaded, set the global runtime flag `yb.security.ssh2_enabled` to `true`. The API token must belong to a Super Admin. This flag can be set only once.
-
-```shell
-curl --request PUT \
-  --url 'http://<yba-ip>/api/v1/customers/<customer_uuid>/runtime_config/00000000-0000-0000-0000-000000000000/key/yb.security.ssh2_enabled' \
-  --header 'Content-Type: text/plain' \
-  --header 'X-AUTH-YW-API-TOKEN: <api-token>' \
-  --data-raw 'true'
-```
+You must set the configuration option _after_ installing the Tectia client. The option can be set only once. If you set the option on a host without the Tectia client, file copies to nodes and backups will fail, and the option cannot be turned off.
 
 ## Connect from your desktop
 

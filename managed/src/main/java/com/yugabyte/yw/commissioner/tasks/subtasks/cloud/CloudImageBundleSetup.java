@@ -290,6 +290,9 @@ public class CloudImageBundleSetup extends CloudTaskBase {
         }
       }
     }
+    if (taskParams().updateBundleRequest) {
+      imageBundleUtil.fillMissingImageMarketplaceBasedFlags(provider);
+    }
   }
 
   private void updateBundles(

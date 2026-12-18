@@ -58,8 +58,16 @@ public class DeleteReplicationOnSource extends XClusterConfigTaskBase {
     long startTime = System.nanoTime();
 
     XClusterConfig xClusterConfig = getXClusterConfigFromTaskParams();
+    if (xClusterConfig.getSourceUniverseUUID() == null) {
+      // The outbound replication group was destroyed along with the source universe.
+      log.info("Skipped {}: the source universe is destroyed", getName());
+      return;
+    }
     Universe sourceUniverse = Universe.getOrBadRequest(xClusterConfig.getSourceUniverseUUID());
-    Universe targetUniverse = Universe.getOrBadRequest(xClusterConfig.getTargetUniverseUUID());
+    // The target universe might be destroyed; the outbound replication group on the source
+    // universe must still be deleted in that case.
+    Optional<Universe> targetUniverseOptional =
+        Universe.maybeGet(xClusterConfig.getTargetUniverseUUID());
     String sourceUniverseMasterAddresses = sourceUniverse.getMasterAddresses();
     String sourceUniverseCertificate = sourceUniverse.getCertificateNodetoNode();
     YbClientConfig clientConfig;
@@ -100,32 +108,46 @@ public class DeleteReplicationOnSource extends XClusterConfigTaskBase {
     }
     try (YBClientApi client =
         ybService.getClientWithConfig(clientConfig.withClientCertOf(sourceUniverse))) {
-      Set<CommonNet.HostPortPB> targetMasterAddresses =
-          new HashSet<>(
-              NetUtil.parseStringsAsPB(
-                  targetUniverse.getMasterAddresses(
-                      false /* mastersQueryable */, true /* getSecondary */)));
       try {
         XClusterDeleteOutboundReplicationGroupResponse response;
-        try {
-          response =
-              client.xClusterDeleteOutboundReplicationGroup(
-                  xClusterConfig.getReplicationGroupName(), targetMasterAddresses);
-          if (response.hasError()) {
-            throw new RuntimeException(response.errorMessage());
+        if (targetUniverseOptional.isPresent()) {
+          // Compute the addresses outside the fallback below so that only a failure of the RPC
+          // itself is retried without the target master addresses.
+          Set<CommonNet.HostPortPB> targetMasterAddresses =
+              new HashSet<>(
+                  NetUtil.parseStringsAsPB(
+                      targetUniverseOptional
+                          .get()
+                          .getMasterAddresses(
+                              false /* mastersQueryable */, true /* getSecondary */)));
+          try {
+            response =
+                client.xClusterDeleteOutboundReplicationGroup(
+                    xClusterConfig.getReplicationGroupName(), targetMasterAddresses);
+            if (response.hasError()) {
+              throw new RuntimeException(response.errorMessage());
+            }
+          } catch (Exception e) {
+            // During automatic DDL mode switchover, the DeleteOutboundReplicationGroup RPC must
+            // succeed with the target master addresses so the OID on the new primary universe is
+            // bumped. Older DB versions used by non-automatic mode do not support this argument.
+            if (isParentTaskSwitchover && xClusterConfig.isAutomaticDdlMode()) {
+              throw new RuntimeException(e);
+            }
+            log.warn(
+                "Failed to delete outbound replication group {} with target master addresses."
+                    + " Error: {}. Retrying without target master addresses",
+                xClusterConfig.getReplicationGroupName(),
+                e.getMessage());
+            response =
+                client.xClusterDeleteOutboundReplicationGroup(
+                    xClusterConfig.getReplicationGroupName());
           }
-        } catch (Exception e) {
-          // During automatic DDL mode switchover, the DeleteOutboundReplicationGroup RPC must
-          // succeed with the target master addresses so the OID on the new primary universe is
-          // bumped. Older DB versions used by non-automatic mode do not support this argument.
-          if (isParentTaskSwitchover && xClusterConfig.isAutomaticDdlMode()) {
-            throw new RuntimeException(e);
-          }
-          log.warn(
-              "Failed to delete outbound replication group {} with target master addresses. Error:"
-                  + " {}. Retrying without target master addresses",
-              xClusterConfig.getReplicationGroupName(),
-              e.getMessage());
+        } else {
+          log.info(
+              "The target universe is destroyed; deleting outbound replication group {} without"
+                  + " target master addresses",
+              xClusterConfig.getReplicationGroupName());
           response =
               client.xClusterDeleteOutboundReplicationGroup(
                   xClusterConfig.getReplicationGroupName());

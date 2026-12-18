@@ -42,6 +42,10 @@ class StubVectorIndexContext : public DocVectorIndexContext {
   }
 
   void WaitWalDurable(const OpId&) const override {}
+
+  Result<HybridTime> DeletionsCutoff() const override {
+    return HybridTime::kMin;
+  }
 };
 
 } // namespace
