@@ -39,7 +39,7 @@ import org.yb.util.BuildTypeUtil;
  * Validates:
  *  - Launcher detects new/dropped subscriptions
  *  - Tablesync with copy_data up to SYNCDONE, and its retry after a failed
- *    initial copy (stale origin cleanup)
+ *    initial copy (reusing the origin the failed attempt committed)
  *  - Tables added with copy_data = false start READY
  *
  * These tests observe worker PIDs, table sync states, and replication slot
@@ -51,8 +51,9 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
   private static final Logger LOG =
       LoggerFactory.getLogger(TestPgSubscriptionLifecycle.class);
 
-  // The launcher scans pg_subscription every DEFAULT_NAPTIME_PER_CYCLE
-  // (180s / 3 min).  Timeout must exceed that for disable/drop tests.
+  // Generous bound for worker, table-state and initial-copy waits.  An
+  // unwoken launcher rescans pg_subscription within
+  // yb_subscription_takeover_probe_interval_ms (10s, see the base class).
   private static final long LIFECYCLE_TIMEOUT_MS =
       BuildTypeUtil.adjustTimeout(240000);
 
@@ -273,7 +274,6 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
     LOG.info("All tables are ready in subscription '{}'", subName);
   }
 
-  /** Returns the count of pgoutput replication slots on the publisher. */
   /** Failed tablesync attempts reported for the subscription. */
   private long syncErrorCount(String subName) throws Exception {
     try (Statement stmt = subConn.createStatement();
@@ -284,6 +284,7 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
     }
   }
 
+  /** Returns the count of pgoutput replication slots on the publisher. */
   private int getReplicationSlotCount() throws Exception {
     try (Statement stmt = pubConn.createStatement();
          ResultSet rs = stmt.executeQuery(
@@ -502,8 +503,7 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
   /**
    * Verifies that a subscription can be dropped and recreated successfully,
    * with a new apply worker and slot.  With copy_data=false no tablesync
-   * worker runs; the stale origin cleanup is covered by
-   * testTableSyncRetriesAfterCopyFailure.
+   * worker runs.
    */
   @Test
   public void testSubscriptionRecreation() throws Exception {

@@ -120,7 +120,9 @@ public abstract class BasePgSubscriptionLifecycleTest extends BasePgSQLTest {
    * publisher.  A worker that lost the subscription advisory lock exits before
    * walrcv_connect, so it never reports received_lsn: this distinguishes the
    * one real worker from a transient loser that raced another node for a
-   * freshly freed lock.
+   * freshly freed lock.  An idle worker first reports received_lsn on a
+   * walsender keepalive, which can lag the connect, so poll this with a
+   * timeout rather than sampling it once.
    */
   protected static boolean streamingWorkerAlive(Connection conn, String subName)
       throws Exception {

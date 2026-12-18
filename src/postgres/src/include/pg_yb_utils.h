@@ -2048,7 +2048,10 @@ extern void YbAssertSubscriptionInvalsOnly(void);
  * YB_DDL_MODE_SILENT_ALTERING: for the pg_subscription_rel writes.  Made by a
  * worker, their consumers are on its own node and reached by sinval, except
  * ALTER SUBSCRIPTION ... REFRESH, which flushes its cache before reading
- * table states.  Made by subscription DDL, they ride on its version bump.
+ * table states.  Made by ALTER or DROP SUBSCRIPTION, they ride on its
+ * unconditional version bump.  CREATE SUBSCRIPTION bumps only with
+ * yb_always_increment_catalog_version_on_ddl, but its rows belong to a new
+ * subscription that no worker has read yet.
  *
  * Assert builds check that a worker's write queued no invalidation for any
  * other catalog (YbAssertSubscriptionInvalsOnly).

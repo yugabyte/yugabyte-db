@@ -217,6 +217,10 @@ static SISeg *shmInvalBuffer;	/* pointer to the shared inval buffer */
 static void SharedInvalShmemRequest(void *arg);
 static void SharedInvalShmemInit(void *arg);
 
+/* YB declarations */
+static bool YbLogicalWorkerAppliesMessage(const ProcState *stateP,
+										  const SharedInvalidationMessage *msg);
+
 const ShmemCallbacks SharedInvalShmemCallbacks = {
 	.request_fn = SharedInvalShmemRequest,
 	.init_fn = SharedInvalShmemInit,
@@ -616,27 +620,6 @@ SIGetDataEntries(SharedInvalidationMessage *data, int datasize)
 }
 
 /*
- * Whether stateP is a logical replication worker that would apply msg, a
- * subscription message from another process.  The worker's
- * LocalExecuteInvalidationMessage applies one only for its own database or a
- * shared catalog.
- */
-static bool
-YbLogicalWorkerAppliesMessage(const ProcState *stateP,
-							  const SharedInvalidationMessage *msg)
-{
-	Oid			dbId;
-
-	if (!OidIsValid(stateP->yb_logical_worker_dbid) ||
-		!YbIsCrossProcessInvalMessage(msg))
-		return false;
-
-	/* YbIsCrossProcessInvalMessage takes only catcache and catalog messages */
-	dbId = msg->id >= 0 ? msg->cc.dbId : msg->cat.dbId;
-	return dbId == InvalidOid || dbId == stateP->yb_logical_worker_dbid;
-}
-
-/*
  * SICleanupQueue
  *		Remove messages that have been consumed by all active backends
  *
@@ -869,4 +852,25 @@ GetNextLocalTransactionId(void)
 	} while (!LocalTransactionIdIsValid(result));
 
 	return result;
+}
+
+/*
+ * Whether stateP is a logical replication worker that would apply msg, a
+ * subscription message from another process.  The worker's
+ * LocalExecuteInvalidationMessage applies one only for its own database or a
+ * shared catalog.
+ */
+static bool
+YbLogicalWorkerAppliesMessage(const ProcState *stateP,
+							  const SharedInvalidationMessage *msg)
+{
+	Oid			dbId;
+
+	if (!OidIsValid(stateP->yb_logical_worker_dbid) ||
+		!YbIsCrossProcessInvalMessage(msg))
+		return false;
+
+	/* YbIsCrossProcessInvalMessage takes only catcache and catalog messages */
+	dbId = msg->id >= 0 ? msg->cc.dbId : msg->cat.dbId;
+	return dbId == InvalidOid || dbId == stateP->yb_logical_worker_dbid;
 }

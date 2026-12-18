@@ -243,7 +243,8 @@ public class TestPgSubscriptionLifecycleMultiNode
 
   /**
    * Forces node tserverIdx's launcher to scan pg_subscription now rather than
-   * after DEFAULT_NAPTIME_PER_CYCLE (180s).  ENABLE on an enabled
+   * at its next timed rescan, up to yb_subscription_takeover_probe_interval_ms
+   * away (DEFAULT_NAPTIME_PER_CYCLE, 180s, at most).  ENABLE on an enabled
    * subscription calls ApplyLauncherWakeupAtCommit and leaves it enabled; it
    * still rewrites the pg_subscription row and bumps the catalog version.
    */
@@ -723,8 +724,9 @@ public class TestPgSubscriptionLifecycleMultiNode
 
     // Launchers keep starting workers (every wal_retrieve_retry_interval,
     // 5s), each of which must exit at once.  A worker that runs shows the
-    // same pid in two samples; the layer's publisher sends no keepalives, so
-    // received_lsn cannot tell a running worker apart.
+    // same pid in two samples.  received_lsn cannot tell it apart: an idle
+    // worker first reports it on a walsender keepalive, which can come
+    // after these samples.
     Thread.sleep(LOCK_LOSER_SETTLE_MS);
     int[] first = new int[NUM_NODES];
     for (int node = 0; node < NUM_NODES; node++) {
@@ -905,7 +907,8 @@ public class TestPgSubscriptionLifecycleMultiNode
 
     // CREATE SUBSCRIPTION wakes only node 0's launcher; nudge the others so
     // whichever subscription node 0 has no slot for is claimed without
-    // waiting out their 180s nap (a no-op ENABLE wakes the local launcher).
+    // waiting for their next timed rescan (a no-op ENABLE wakes the local
+    // launcher).
     for (int node = 1; node < NUM_NODES; node++) {
       try (Connection conn = nodeConn(node, SUB_DB);
            Statement stmt = conn.createStatement()) {
