@@ -627,6 +627,9 @@ RESET plan_cache_mode;
 CREATE TABLE xint_ref (id int PRIMARY KEY, r4 int, r8 bigint);
 INSERT INTO xint_ref VALUES (1, 5, 5), (2, 7, 7), (3, 70000, 4294967301);
 ANALYZE xint_ref;
+-- With yb_prefer_bnl the NestLoop hint also allows BNL; turn it off so each
+-- join hint selects one method.
+SET yb_prefer_bnl = false;
 -- int to bigint (widening)
 \set Q1 '/*+ Leading((r t)) NestLoop(r t) IndexScan(t xint_i8_gen) */'
 \set Q2 '/*+ Leading((r t)) YbBatchedNL(r t) IndexScan(t xint_i8_gen) */'
@@ -641,6 +644,7 @@ ANALYZE xint_ref;
 \set Q2 '/*+ Leading((r t)) YbBatchedNL(r t) IndexScan(t xint_i2_gen) */'
 \set query ':P :Q SELECT r.id, t.c FROM xint_ref r JOIN xint_i2 t ON t.c = r.r4 ORDER BY r.id;'
 \i :run_query
+SET yb_prefer_bnl = true;
 
 -- An index on the bucket alone, as in GH#36121.  The derived bucket condition
 -- drives the scan and the original equality is only a filter.  For a narrowing
