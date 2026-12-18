@@ -4,6 +4,7 @@ import com.google.common.collect.ImmutableList;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
+import com.yugabyte.yw.commissioner.tasks.subtasks.xcluster.FetchXClusterSafetime;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.operator.OperatorStatusUpdater;
 import com.yugabyte.yw.common.operator.OperatorStatusUpdaterFactory;
@@ -14,6 +15,7 @@ import com.yugabyte.yw.models.Universe;
 import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.yb.client.ListSnapshotRestorationsResponse;
@@ -60,6 +62,17 @@ public class RestoreSnapshotSchedule extends UniverseTaskBase {
   @Override
   public void run() {
     log.info("Running {}", getName());
+
+    if (taskParams().xClusterSafetimeNamespaceId != null) {
+      taskParams().restoreTimeInMillis =
+          TimeUnit.MICROSECONDS.toMillis(
+              FetchXClusterSafetime.getSafetimeEpochUs(
+                  getTaskCache(), taskParams().xClusterSafetimeNamespaceId));
+      log.info(
+          "Restoring to the xCluster safetime of namespace {}: {}",
+          taskParams().xClusterSafetimeNamespaceId,
+          taskParams().restoreTimeInMillis);
+    }
 
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
     try (YBClientApi client = getClientToRestoreSnapshotSchedule(universe)) {

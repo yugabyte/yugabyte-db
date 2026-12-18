@@ -3,6 +3,7 @@ package com.yugabyte.yw.commissioner.tasks;
 
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
+import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.common.DrConfigStates.SourceUniverseState;
 import com.yugabyte.yw.common.DrConfigStates.State;
@@ -160,40 +161,46 @@ public class FailoverDrConfig extends EditDrConfig {
               namespacePitrConfigMap.put(namespace, pitrConfigOptional.get());
             }
 
-            if (MapUtils.isEmpty(namespaceIdSafetimeEpochUsMap)) {
+            boolean fetchSafetime = MapUtils.isEmpty(namespaceIdSafetimeEpochUsMap);
+            if (fetchSafetime) {
               // This read is only to fail before the replication is paused when a DB has no
-              // safetime; the safetime to restore to is read again after the pause.
+              // safetime; the safetime to restore to is read by a subtask after the pause.
               verifySafetimeExistsForNamespaces(
                   namespaces, fetchNamespaceIdSafetimeEpochUsMap(targetUniverse));
 
               // The safetime advances while the replication is running, and the restore does not
               // roll back the DDLs that an automatic mode target has already replayed. A safetime
-              // read before the pause can thus be older than such a DDL, and restoring to it keeps
-              // the DDL but drops its data. So run the subtasks created so far, which pause the
-              // replication, and only then read the safetime to restore to. The master answers
-              // the pause RPC after the pollers stop, and recomputes the safetime on each read.
-              getRunnableTask().runSubTasks();
-              namespaceIdSafetimeEpochUsMap = fetchNamespaceIdSafetimeEpochUsMap(targetUniverse);
-              log.info(
-                  "Fetched the safetime for each namespace from the target universe after the"
-                      + " replication is paused: {}",
-                  namespaceIdSafetimeEpochUsMap);
+              // read here can thus be older than such a DDL, and restoring to it keeps the DDL
+              // but drops its data. So the safetime to restore to is read by a subtask that runs
+              // after the replication is paused. The master answers the pause RPC after the
+              // pollers stop, and recomputes the safetime on each read.
+              createFetchXClusterSafetimeTask(
+                      currentXClusterConfig,
+                      namespaces.stream()
+                          .map(namespace -> namespace.getId().toStringUtf8())
+                          .collect(Collectors.toSet()))
+                  .setSubTaskGroupType(SubTaskGroupType.PITRRestore);
             } else {
               log.warn(
                   "Using the safetime from the task params; this behavior is deprecated and you"
                       + " should not pass in namespaceIdSafetimeEpochUsMap in the api call");
+              verifySafetimeExistsForNamespaces(namespaces, namespaceIdSafetimeEpochUsMap);
             }
-            verifySafetimeExistsForNamespaces(namespaces, namespaceIdSafetimeEpochUsMap);
 
             // Use pitr to restore to the safetime for all DBs.
             for (Map.Entry<NamespaceIdentifierPB, PitrConfig> entry :
                 namespacePitrConfigMap.entrySet()) {
-              createRestoreSnapshotScheduleTask(
-                      targetUniverse,
-                      entry.getValue(),
-                      TimeUnit.MICROSECONDS.toMillis(
-                          namespaceIdSafetimeEpochUsMap.get(entry.getKey().getId().toStringUtf8())))
-                  .setSubTaskGroupType(SubTaskGroupType.PITRRestore);
+              String namespaceId = entry.getKey().getId().toStringUtf8();
+              SubTaskGroup restoreSubTaskGroup =
+                  fetchSafetime
+                      ? createRestoreSnapshotScheduleToXClusterSafetimeTask(
+                          targetUniverse, entry.getValue(), namespaceId)
+                      : createRestoreSnapshotScheduleTask(
+                          targetUniverse,
+                          entry.getValue(),
+                          TimeUnit.MICROSECONDS.toMillis(
+                              namespaceIdSafetimeEpochUsMap.get(namespaceId)));
+              restoreSubTaskGroup.setSubTaskGroupType(SubTaskGroupType.PITRRestore);
             }
 
             // Delete the main replication config.

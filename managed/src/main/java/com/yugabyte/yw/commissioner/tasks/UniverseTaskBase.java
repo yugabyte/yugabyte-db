@@ -5010,11 +5010,27 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
 
   protected SubTaskGroup createRestoreSnapshotScheduleTask(
       Universe universe, PitrConfig pitrConfig, long restoreTimeMs) {
-    SubTaskGroup subTaskGroup = createSubTaskGroup("RestoreSnapshotSchedule");
     RestoreSnapshotScheduleParams params = new RestoreSnapshotScheduleParams();
+    params.restoreTimeInMillis = restoreTimeMs;
+    return createRestoreSnapshotScheduleTask(universe, pitrConfig, params);
+  }
+
+  /**
+   * Creates a subtask that restores to the xCluster safetime of the namespace. A
+   * FetchXClusterSafetime subtask must run before it.
+   */
+  protected SubTaskGroup createRestoreSnapshotScheduleToXClusterSafetimeTask(
+      Universe universe, PitrConfig pitrConfig, String namespaceId) {
+    RestoreSnapshotScheduleParams params = new RestoreSnapshotScheduleParams();
+    params.xClusterSafetimeNamespaceId = namespaceId;
+    return createRestoreSnapshotScheduleTask(universe, pitrConfig, params);
+  }
+
+  private SubTaskGroup createRestoreSnapshotScheduleTask(
+      Universe universe, PitrConfig pitrConfig, RestoreSnapshotScheduleParams params) {
+    SubTaskGroup subTaskGroup = createSubTaskGroup("RestoreSnapshotSchedule");
     params.setUniverseUUID(universe.getUniverseUUID());
     params.pitrConfigUUID = pitrConfig.getUuid();
-    params.restoreTimeInMillis = restoreTimeMs;
     RestoreSnapshotSchedule task = createTask(RestoreSnapshotSchedule.class);
     task.initialize(params);
     subTaskGroup.addSubTask(task);

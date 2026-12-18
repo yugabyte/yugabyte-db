@@ -533,10 +533,15 @@ public class FailoverDrConfigTest extends CommissionerBaseTest {
             .sorted(Comparator.comparing(TaskInfo::getPosition))
             .map(TaskInfo::getTaskType)
             .collect(Collectors.toList());
+    int pauseIdx = subtaskTypes.indexOf(TaskType.SetReplicationPaused);
+    int fetchSafetimeIdx = subtaskTypes.indexOf(TaskType.FetchXClusterSafetime);
+    int restoreIdx = subtaskTypes.indexOf(TaskType.RestoreSnapshotSchedule);
     assertTrue(
-        "SetReplicationPaused must precede RestoreSnapshotSchedule",
-        subtaskTypes.indexOf(TaskType.SetReplicationPaused)
-            < subtaskTypes.indexOf(TaskType.RestoreSnapshotSchedule));
+        "SetReplicationPaused must precede FetchXClusterSafetime",
+        pauseIdx >= 0 && pauseIdx < fetchSafetimeIdx);
+    assertTrue(
+        "FetchXClusterSafetime must precede RestoreSnapshotSchedule",
+        fetchSafetimeIdx < restoreIdx);
     assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
     assertUniversesUnlocked();
   }
