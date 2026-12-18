@@ -3500,15 +3500,13 @@ yb_contain_vars_returning_old_walker(Node *node, void *context)
  * extracted from the WHERE clause. Primary key values in the result_tlist are
  * defined in both UPDATE and DELETE cases.
  *
- * The returning_cols list contains YbExprColrefDesc nodes that represent
- * columns that need to be fetched from DocDB: every column that the RETURNING
- * clause expressions and the WITH CHECK OPTION constraints of views read.
- * That is not a big deal, the RPC request that is sent anyway can carry data
- * row, but we need make a list of the columns to request. The tuple produced
- * by the Result node is not the table's row: it contains only the primary key
- * values from the WHERE clause, which can be of other types than their
- * columns, and values from evaluation of SET clause expression that are not
- * pushed down.
+ * The returning_cols list contains YbExprColrefDesc nodes for the columns to
+ * fetch from DocDB: every column that the RETURNING clause and the WITH CHECK
+ * OPTION constraints of views read.  The values already known at planning
+ * time, such as the primary key values from the WHERE clause and the constant
+ * SET values, must not be used instead.  They are held in the Result node and
+ * are not normalized to the stored column before they populate the RETURNING
+ * clause, so their data type, typmod or size can differ from the column's.
  */
 static bool
 yb_single_row_update_or_delete_path(PlannerInfo *root,
@@ -4092,59 +4090,12 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 
 	/*
 	 * Fetch the columns that RETURNING and the WITH CHECK OPTION constraints
-	 * of views read after the write, all of them for a whole-row reference.
-	 * The fetched row replaces the Result's tuple.
+	 * of views read after the write.  The fetched row replaces the Result's
+	 * tuple.
 	 */
-	if (path->returningLists || path->withCheckOptionLists)
-	{
-		Bitmapset  *fetch_attrs = NULL;
-		bool		whole_row;
-
-		/* Add the columns that RETURNING reads. */
-		pull_varattnos_min_attr((Node *) path->returningLists, rt_index,
-								&fetch_attrs, attr_offset + 1);
-
-		/* Add the columns that the views' check options read. */
-		foreach(lc, path->withCheckOptionLists)
-		{
-			ListCell   *lc2;
-
-			foreach(lc2, (List *) lfirst(lc))
-			{
-				WithCheckOption *wco = lfirst_node(WithCheckOption, lc2);
-
-				if (wco->kind == WCO_VIEW_CHECK)
-					pull_varattnos_min_attr(wco->qual, rt_index, &fetch_attrs,
-											attr_offset + 1);
-			}
-		}
-		whole_row = bms_is_member(InvalidAttrNumber - attr_offset,
-								  fetch_attrs);
-
-		for (attr_num = 1; attr_num <= tupDesc->natts; attr_num++)
-		{
-			Form_pg_attribute att = TupleDescAttr(tupDesc, attr_num - 1);
-			YbExprColrefDesc *reference;
-
-			/*
-			 * Fetch the column if it is not dropped and
-			 * (1) the whole row is read, (RETURNING t where t is the
-			 *     table's name), or
-			 * (2) RETURNING or a view check reads this column.
-			 */
-			if (att->attisdropped ||
-				!(whole_row ||
-				  bms_is_member(attr_num - attr_offset, fetch_attrs)))
-				continue;
-
-			reference = makeNode(YbExprColrefDesc);
-			reference->attno = attr_num;
-			reference->typid = att->atttypid;
-			reference->typmod = att->atttypmod;
-			reference->collid = att->attcollation;
-			*returning_cols = lappend(*returning_cols, reference);
-		}
-	}
+	*returning_cols = YbComputeReturningColumns(relation, rt_index,
+												path->returningLists,
+												path->withCheckOptionLists);
 
 	/* Return column references collected before */
 	*column_refs = colrefs;
