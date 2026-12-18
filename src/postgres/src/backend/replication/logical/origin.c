@@ -682,7 +682,10 @@ CheckPointReplicationOrigin(void)
 	 * YB: keep origin progress in memory only.  It is advanced without WAL
 	 * (see RecordTransactionCommit), and a persisted copy would outlive its
 	 * origin: a drop clears it only on the node that runs the drop, and origin
-	 * IDs are reused.
+	 * IDs are reused.  That holds for progress set with
+	 * pg_replication_origin_advance() too, so it does not survive a restart
+	 * either, with or without subscriptions: an origin is cluster-wide, but
+	 * its progress was only ever this node's.
 	 */
 	if (YBIsEnabledInPostgresEnvVar())
 		return;
