@@ -368,7 +368,7 @@ sub _server_logfile
 }
 
 # The log the tests are allowed to see: everything this node has written since
-# the first time the running test asked for it.
+# it was created, or since the last rotate_logfile.
 #
 # Upstream scripts start from offset 0 of a log their own initdb created moments
 # earlier, so offset 0 means "the beginning of my output".  An external server's

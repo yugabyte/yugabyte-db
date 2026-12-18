@@ -1,7 +1,9 @@
 #!/bin/bash
 # Start the two YugabyteDB clusters the harness replicates between, with the
-# publisher's tables defaulting to the given replica identity.  Every setting
-# here is a gflag or PGC_POSTMASTER, so changing one needs a restart.
+# publisher's tables defaulting to the given replica identity.  Most settings
+# here take a restart to change; wal_sender_timeout, yb_enable_cbo and the
+# runtime gflags (cdcsdk_update_restart_time_interval_secs) do not, and some
+# tests change them on the running cluster.
 #
 #   ./start_yb_clusters.sh [CHANGE|DEFAULT|FULL]   # default DEFAULT
 #
