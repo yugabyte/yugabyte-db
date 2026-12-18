@@ -108,17 +108,7 @@ class YsqlMajorUpgradeExpressionPushdownTest : public YsqlMajorUpgradeTestBase {
   }
 
   bool mixed_mode_expression_pushdown_ = false;
-  bool mixed_mode_saop_pushdown_ = false;
   bool mixed_mode_ = false;
-
-  Status SetMixedModeSaopPushdown(bool value) {
-    mixed_mode_saop_pushdown_ = value;
-
-    const auto saop_flag = "ysql_yb_mixed_mode_saop_pushdown";
-    RETURN_NOT_OK(cluster_->SetFlagOnTServers(saop_flag, value ? "true" : "false"));
-    std::this_thread::sleep_for(50ms); // Sometimes the flag takes a while to propagate
-    return Status::OK();
-  }
 
   Status SetMixedModePushdown(bool value) {
     mixed_mode_expression_pushdown_ = value;
@@ -188,10 +178,6 @@ class YsqlMajorUpgradeExpressionPushdownTest : public YsqlMajorUpgradeTestBase {
       return STATUS_FORMAT(InternalError, "Expression $0 is not an error", expr_);
     }
 
-    bool IsSaopExpression() const {
-      return expr_.find("ANY") != std::string::npos || expr_.find("ALL") != std::string::npos;
-    }
-
    private:
     Behaviour pg11_behaviour_;
     Behaviour pg15_behaviour_;
@@ -230,8 +216,7 @@ class YsqlMajorUpgradeExpressionPushdownTest : public YsqlMajorUpgradeTestBase {
       LOG(INFO) << "Running " << Format("$0 $1", prefix, expr.expr_) << " on "
                 << (ts_id == std::nullopt ? "any"
                                           : (*ts_id == kMixedModeTserverPg11 ? "pg11" : "pg15"))
-                << " with mixed_mode_expression_pushdown: " << mixed_mode_expression_pushdown_
-                << " and mixed_mode_saop_pushdown: " << mixed_mode_saop_pushdown_;
+                << " with mixed_mode_expression_pushdown: " << mixed_mode_expression_pushdown_;
       auto explain_result = VERIFY_RESULT(
           conn.FetchAllAsString(Format("$0 $1", prefix, expr.expr_)));
       auto lines = strings::Split(explain_result, pgwrapper::DefaultRowSeparator(),
@@ -272,8 +257,9 @@ class YsqlMajorUpgradeExpressionPushdownTest : public YsqlMajorUpgradeTestBase {
           } else if (upgrade_compat == "0"
                      && (expr.IsPushable(ts_id) || expr.IsMMPushable(ts_id))) {
             RETURN_NOT_OK(check_filters(conn, prefix, kStorageFilter, expr, ts_id));
-          } else if (upgrade_compat == "11" && mixed_mode_expression_pushdown_
-                     && expr.IsMMPushable(ts_id)) {
+          } else if (mixed_mode_expression_pushdown_ && expr.IsMMPushable(ts_id)
+                     // The released PG15 builds push nothing down at 15 (#35884).
+                     && upgrade_compat == "15" && ts_id == kMixedModeTserverPg15) {
             RETURN_NOT_OK(check_filters(conn, prefix, kStorageFilter, expr, ts_id));
           } else {
             RETURN_NOT_OK(check_filters(conn, prefix, kLocalFilter, expr, ts_id));
@@ -281,25 +267,11 @@ class YsqlMajorUpgradeExpressionPushdownTest : public YsqlMajorUpgradeTestBase {
         }
       }
 
-      if (upgrade_compat == "11" && mixed_mode_expression_pushdown_) {
-        /* Retry any SAOP expressions with SAOP pushdown disabled */
-        RETURN_NOT_OK(SetMixedModeSaopPushdown(false));
-        for (const auto& [prefix, exprs] : cases) {
-          for (const auto& expr : exprs) {
-            if (expr.IsSaopExpression()) {
-              RETURN_NOT_OK(check_filters(conn, prefix, kLocalFilter, expr, ts_id));
-            }
-          }
-        }
-        RETURN_NOT_OK(SetMixedModeSaopPushdown(true));
-      }
-
       return Status::OK();
     };
 
     // All expressions should be pushable in PG11
     mixed_mode_ = false;
-    RETURN_NOT_OK(SetMixedModeSaopPushdown(true));
     RETURN_NOT_OK(check(kMixedModeTserverPg11));
 
     RETURN_NOT_OK(
@@ -556,11 +528,13 @@ class YsqlMajorUpgradeExpressionPushdownTest : public YsqlMajorUpgradeTestBase {
 
     for (const auto &expr : {
         Format("(($0 <-> '(1,1)'::point) < '1'::double precision)", kPointColumn),
-        Format("CASE WHEN ($0 = 1) THEN true ELSE false END", kInt4Column),
         Format("($0 = '1'::name)", kNameColumn)
     }) {
       exprs.push_back(Expression(expr, Behaviour::kPushable));
     }
+    // CaseExpr is the same in PG15 and PG19, so PG19 pushes it down at 15.
+    exprs.push_back(Expression(Format("CASE WHEN ($0 = 1) THEN true ELSE false END", kInt4Column),
+                               Behaviour::kPushable, Behaviour::kMMPushable));
 
     return PushdownCase{
         Format("EXPLAIN $0 SELECT * FROM $1 WHERE", kExplainArgs, kTableName), exprs};
@@ -637,12 +611,12 @@ class YsqlMajorUpgradeExpressionPushdownTest : public YsqlMajorUpgradeTestBase {
 
     std::vector<Expression> exprs = CreateExpressions();
 
-    for (const auto &expr : {
+    exprs.push_back(Expression(
         Format("(($0 <-> '(1,1)'::point) < '1'::double precision)", kPointColumn),
-        Format("CASE WHEN ($0 = 1) THEN true ELSE false END", kInt4Column),
-    }) {
-      exprs.push_back(Expression(expr, Behaviour::kPushable));
-    }
+        Behaviour::kPushable));
+    // CaseExpr is the same in PG15 and PG19, so PG19 pushes it down at 15.
+    exprs.push_back(Expression(Format("CASE WHEN ($0 = 1) THEN true ELSE false END", kInt4Column),
+                               Behaviour::kPushable, Behaviour::kMMPushable));
 
     return PushdownCase{prefix, exprs};
   }
