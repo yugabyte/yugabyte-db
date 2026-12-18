@@ -5721,6 +5721,14 @@ YbFlushSlotsFromBatch(ModifyTableContext *context,
 			econtext->ecxt_scantuple = save_scantuple;
 
 			/*
+			 * planSlot is dropped at the end of the flush, and the caller may
+			 * insert a non-batched row right after it, so don't leave
+			 * tcs_original_insert_tuple pointing at it.
+			 */
+			if (mtstate->mt_transition_capture != NULL)
+				mtstate->mt_transition_capture->tcs_original_insert_tuple = NULL;
+
+			/*
 			 * Hack to mark the slots of this flush_idx as processed.  We
 			 * cannot set it to NULL because then we lose track of it and
 			 * cannot ExecDropSingleTupleTableSlot; we cannot

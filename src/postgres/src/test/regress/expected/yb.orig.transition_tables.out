@@ -671,8 +671,52 @@ SELECT a, length(b) AS b_len, left(b,1) AS b_first, c FROM tt_ioc_root ORDER BY 
  4 |   150 | D       | 44.44
 (4 rows)
 
+-- Siblings that can't use ON CONFLICT read batching: one with a BEFORE ROW
+-- trigger, and one with a non-FK AFTER ROW trigger and its own column
+-- layout.  A row routed to either one makes YbFlushSlotsFromBatch flush the
+-- pending tt_ioc_child rows first.  The row must then be captured from its
+-- own slot, not from a batched row's slot that the flush already dropped.
+CREATE TABLE tt_ioc_before PARTITION OF tt_ioc_root FOR VALUES IN (5,6);
+CREATE TABLE tt_ioc_after (c numeric, xdrop int, a int UNIQUE, b text);
+ALTER TABLE tt_ioc_after DROP COLUMN xdrop;
+ALTER TABLE tt_ioc_root ATTACH PARTITION tt_ioc_after FOR VALUES IN (7,8);
+CREATE FUNCTION tt_ioc_noop() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER tt_ioc_before_row BEFORE INSERT ON tt_ioc_before
+  FOR EACH ROW EXECUTE FUNCTION tt_ioc_noop();
+CREATE TRIGGER tt_ioc_after_row AFTER INSERT ON tt_ioc_after
+  FOR EACH ROW EXECUTE FUNCTION tt_ioc_noop();
+-- Batched tt_ioc_child rows, each followed by a row for a sibling.
+INSERT INTO tt_ioc_root (a,b,c) VALUES
+  (2, 'dos', 2.0), (5, 'five', 5.5), (4, 'cuatro', 4.0), (7, 'seven', 7.7)
+ON CONFLICT DO NOTHING;
+NOTICE:  INSERT new per-col: a=5/b=five/c=5.5, a=7/b=seven/c=7.7
+INSERT INTO tt_ioc_root (a,b,c) VALUES
+  (1, 'uno', 1.0), (6, 'six', 6.6), (3, 'tres', 3.0), (8, 'eight', 8.8)
+ON CONFLICT (a) DO UPDATE SET b = excluded.b, c = excluded.c;
+NOTICE:  UPDATE old per-col: a=1/b=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/c=11.11, a=3/b=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB/c=33.33
+NOTICE:  UPDATE new per-col: a=1/b=uno/c=1.0, a=3/b=tres/c=3.0
+NOTICE:  INSERT new per-col: a=6/b=six/c=6.6, a=8/b=eight/c=8.8
+SELECT tableoid::regclass, a, length(b) AS b_len, left(b,1) AS b_first, c
+  FROM tt_ioc_root ORDER BY a;
+   tableoid    | a | b_len | b_first |   c   
+---------------+---+-------+---------+-------
+ tt_ioc_child  | 1 |     3 | u       |     1
+ tt_ioc_child  | 2 |   100 | C       | 22.22
+ tt_ioc_child  | 3 |     4 | t       |     3
+ tt_ioc_child  | 4 |   150 | D       | 44.44
+ tt_ioc_before | 5 |     4 | f       |   5.5
+ tt_ioc_before | 6 |     3 | s       |   6.6
+ tt_ioc_after  | 7 |     5 | s       |   7.7
+ tt_ioc_after  | 8 |     5 | e       |   8.8
+(8 rows)
+
 DROP TABLE tt_ioc_root;
 DROP FUNCTION tt_ioc_cap();
+DROP FUNCTION tt_ioc_noop();
 ----------------------------------------------------------------------
 -- Section 14: Single-row (primary key) UPDATE/DELETE on a partitioned table
 ----------------------------------------------------------------------
