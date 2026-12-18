@@ -27,7 +27,9 @@ You need `curl` and `jq` on the machine where you run the API commands.
 
 To prepare to run the API commands, do the following once:
 
-1. Get an API token. In YugabyteDB Anywhere, navigate to **User Profile** and click **Generate Key**. Generating a key replaces your current token, so scripts that use the old token stop working. For more information, see [YugabyteDB Anywhere API](../../anywhere-automation/anywhere-api/).
+1. Get an API token. In YugabyteDB Anywhere, navigate to **User Profile** and click **Generate Key**.
+
+    Generating a key replaces your current token, so scripts that use the old token stop working. For more information, see [YugabyteDB Anywhere API](../../anywhere-automation/anywhere-api/).
 
 1. Set the following variables. The customer UUID is the **Customer ID** shown on **User Profile**.
 
@@ -53,7 +55,11 @@ Then do the following for each universe:
 
 1. Make sure the universe is in a Ready state and no task is running on it.
 
-1. Check which telemetry exports are enabled. In the universe, navigate to **Settings > Telemetry Export**, where each card shows **Active** or **Export Off**. Or use the API:
+1. Check which telemetry exports are enabled.
+
+    In the universe, navigate to **Settings > Telemetry Export**, where each card shows **Active** or **Export Off**.
+
+    Or use the API:
 
     ```sh
     curl -sk -H "X-AUTH-YW-API-TOKEN: $TOKEN" \
@@ -264,7 +270,6 @@ Before you reprovision, do the following on each database node:
 To reprovision the nodes using the UI, do the following:
 
 1. In the universe, click **Actions > More > Reprovision Universe Nodes**.
-1. Read the note in the dialog. If it says the universe won't be available, plan a maintenance window first.
 1. Choose **Selected node**, select one node, and click **Reprovision Universe Nodes**. Wait for the task to show Success.
 1. [Verify node_exporter](#verify-node-exporter) on that node.
 1. Repeat for each of the remaining nodes, one node at a time.
@@ -322,7 +327,7 @@ Reprovisioning doesn't use the `yb.upgrade.sleep_after_master_restart_ms` and `y
 
 ### Nodes are provisioned manually
 
-Run the provisioning script from the v2026.1.3.3 node agent package on each node, limited to the node_exporter module. The database processes keep running; only node_exporter restarts. For more information about the script, see [Automatically provision on-premises nodes](../../prepare/server-nodes-software/software-on-prem/).
+Run the provisioning script from the v2026.1.3.3 node agent package on each node, limited to the node_exporter module. The database processes keep running; only node_exporter restarts. For more information about the script, see [Automatic provisioning without privileged access](../../prepare/server-nodes-software/software-on-prem/).
 
 Do the following on one node first, as a user with sudo access, and then repeat on each remaining node:
 
