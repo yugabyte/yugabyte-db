@@ -8,16 +8,15 @@
  *-------------------------------------------------------------------------
  */
 
+/* the preloaded PAM functions must be visible outside this test module */
+#pragma GCC visibility push(default)
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <security/pam_appl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-
-/* the preloaded PAM functions must be visible outside this test module */
-#pragma GCC visibility push(default)
-#include <security/pam_appl.h>
 #pragma GCC visibility pop
 
 /* The PAM ABI fixes the exported names and opaque handle tag */

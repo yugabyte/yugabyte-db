@@ -151,7 +151,9 @@ yb_test_getmessage(StringInfo buffer, int maxlen)
 	if (yb_pam_case_is("interrupted_password") || yb_pam_case_is("auth_error") ||
 		yb_pam_case_is("account_error") || yb_pam_case_is("ignored_auth_error") ||
 		yb_pam_case_is("ignored_account_error"))
-		ereport(ERROR, (errcode(ERRCODE_QUERY_CANCELED), errmsg("injected password interruption")));
+		ereport(ERROR,
+				(errcode(ERRCODE_QUERY_CANCELED),
+				 errmsg("injected password interruption")));
 	if (!yb_pam_case_is("malformed_password"))
 		appendBinaryStringInfo(buffer,
 							   yb_pam_case_is("empty_password") ? "" : "dummy_token",
