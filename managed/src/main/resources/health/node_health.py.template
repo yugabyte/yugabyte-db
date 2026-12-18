@@ -630,7 +630,9 @@ def list_yb_controller_processes(proc_root="/proc", uid=None):
     """Returns (pid, command line) of this user's yb-controller-server processes, sorted by pid.
 
     Matches on argv[0], so a controller started from any path counts, and skips the --only_bind
-    run of yb-bind_check, which exits on its own.
+    run of yb-bind_check, which exits on its own. Only this user's processes count: SO_REUSEPORT
+    lets only sockets of the same effective UID share a port, so another user's controller cannot
+    split this one's connections.
     """
     if uid is None:
         uid = os.getuid()
@@ -2113,9 +2115,9 @@ class NodeChecker():
         return e.fill_and_return_entry(errors, has_error=has_errors, metrics=[metric])
 
     def check_yb_controller_process_count(self):
-        # Two yb-controller-server processes used to share the YBC port and split connections
-        # between them, so backup polls reaching the one without the task failed with NOT_FOUND,
-        # while the ping check above kept passing.
+        # On a YBC without the exclusive port bind (PLAT-23736), two yb-controller-server processes
+        # share the YBC port and split connections between them: backup polls that reach the one
+        # without the task fail with NOT_FOUND, while the ping check above keeps passing.
         e = self._new_entry("YB-Controller process count check")
         metric = Metric.from_definition(YB_NODE_CONTROLLER_PROCESS_COUNT)
         processes = list_yb_controller_processes()
@@ -2124,8 +2126,9 @@ class NodeChecker():
         has_error = len(processes) > 1
         if has_error:
             details.append(
-                "{} yb-controller-server processes are running, expected one. Backups can fail "
-                "with NOT_FOUND until the extra ones are stopped.".format(len(processes)))
+                "{} yb-controller-server processes are running, expected one. Stop the extra "
+                "ones: on a YBC without exclusive port binding they share the port, and backups "
+                "fail with NOT_FOUND.".format(len(processes)))
             for pid, cmdline in processes:
                 start = self._check_output("ps -o lstart= -p {}".format(pid)).strip()
                 try:
@@ -3795,7 +3798,10 @@ def main():
             coordinator.add_check(checker, "check_ysql_cgroup_memory_usage")
         if n.is_ybc_enabled:
             coordinator.add_check(checker, "check_yb_controller_availability", max_tries=3)
-            coordinator.add_check(checker, "check_yb_controller_process_count")
+            if not args.metrics_only:
+                # HealthChecker stores this metric from every report, so the per-minute
+                # node_exporter collection must not publish it as well.
+                coordinator.add_check(checker, "check_yb_controller_process_count")
             coordinator.add_check(checker, "check_process_stats", YB_CONTROLLER)
         coordinator.add_check(checker, "check_process_stats", POSTMASTER)
         coordinator.add_check(checker, "check_process_stats", TSERVER)
