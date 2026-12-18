@@ -176,6 +176,32 @@ message ConsensusFrontierPB {
   // compaction. Compacted when  MinSerialNo() is at least this value. Default 0 means
   // the index has no inherited parent data.
   optional uint64 split_min_chunk_serial_no = 13;
+
+  // Vector index only: progress of large transactions applied in several batches, see
+  // LargeApplyProgressPB.
+  repeated LargeApplyProgressPB large_applies = 14;
+}
+
+// How far a vector index got applying a large transaction. A vector index cannot hold an apply
+// state record as the regular DB does, so it keeps the progress in its frontier, and resumes the
+// apply from it after a restart.
+message LargeApplyProgressPB {
+  optional bytes transaction_id = 1;
+
+  // Where the apply continues. Meaningless for LARGE_APPLY_END.
+  optional ApplyTransactionStatePB state = 2;
+
+  optional LargeApplyPartPB part = 3;
+}
+
+// Which records of a large transaction for a vector index a merged progress record includes.
+enum LargeApplyPartPB {
+  // The first record, and not the last one.
+  LARGE_APPLY_START = 1;
+  // Neither the first record nor the last one, e.g. of an apply resumed after a restart.
+  LARGE_APPLY_MIDDLE = 2;
+  // The last record, and not the first one: a tombstone.
+  LARGE_APPLY_END = 3;
 }
 
 message ApplyTransactionStatePB {

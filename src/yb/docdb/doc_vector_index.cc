@@ -123,9 +123,14 @@ namespace {
 
 // Shared by the forced OpId stamps of an open index, DocVectorIndex::ModifyFlushedFrontier, and
 // of one that is not open, ForceVectorIndexStorageOpId, so both write the same frontiers.
+// Also drops the large apply progress: a restore stamps the op id, and the applies the progress
+// describes either finished before the snapshot or are of transactions after the restore point.
 void SetChunkOpId(storage::UserFrontiers& frontiers, const OpId& op_id) {
-  down_cast<ConsensusFrontier&>(frontiers.Smallest()).set_op_id(op_id);
-  down_cast<ConsensusFrontier&>(frontiers.Largest()).set_op_id(op_id);
+  for (auto* frontier : {&frontiers.Smallest(), &frontiers.Largest()}) {
+    auto& consensus_frontier = down_cast<ConsensusFrontier&>(*frontier);
+    consensus_frontier.set_op_id(op_id);
+    consensus_frontier.ClearLargeApplies();
+  }
 }
 
 // The frontiers of the chunk without a file that a stamp adds.
@@ -588,6 +593,9 @@ class DocVectorIndexImpl : public DocVectorIndex {
         return std::make_unique<ConsensusFrontier>(
             OpId(), HybridTime::kInvalid,
             HistoryCutoff { .cotables_cutoff_ht = {}, .primary_cutoff_ht = history_cutoff });
+      },
+      .drop_non_idempotent_frontiers = [](storage::UserFrontiers& frontiers) {
+        down_cast<ConsensusFrontier&>(frontiers.Largest()).ClearLargeApplies();
       },
       .write_time_extractor = StoresPayload() ? &PayloadWriteTime : nullptr,
       .file_extension = GetVectorIndexChunkFileExtension(options_),
