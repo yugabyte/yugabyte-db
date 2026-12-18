@@ -1062,6 +1062,10 @@ ExecSimpleRelationInsert(ResultRelInfo *resultRelInfo,
  * update the indexes, and execute any constraints and per-row triggers.
  *
  * Caller is responsible for opening the indexes.
+ *
+ * YB: yb_row_missing, when not NULL, is set if the row turned out not to
+ * exist.  The write-only apply path reports the row as found without reading
+ * it, so that is only known once the write reports how many rows it affected.
  */
 void
 ExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo,
@@ -1179,6 +1183,8 @@ ExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo,
  * and per-row triggers.
  *
  * Caller is responsible for opening the indexes.
+ *
+ * YB: yb_row_missing is set as for ExecSimpleRelationUpdate.
  */
 void
 ExecSimpleRelationDelete(ResultRelInfo *resultRelInfo,
