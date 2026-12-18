@@ -50,11 +50,27 @@ export const GeneralSettingsValidationSchema = (t: TFunction) => {
           }
         }
       ),
+    // No .of(): with abortEarly:false (yupResolver) yup 0.30 skips an empty array's own tests when
+    // an inner type is set, so [] would pass.
     providerConfigurations: Yup.array()
-      .of(Yup.object().required())
-      .min(1, t('errMsg.providerConfigurationRequired'))
+      .test(
+        'atLeastOneProvider',
+        t('errMsg.providerConfigurationRequired'),
+        (value: any) => Array.isArray(value) && value.length > 0 && value.every(Boolean)
+      )
       .max(MAX_PROVIDER_CONFIGURATIONS, t('errMsg.providerLimitReachedBody'))
-      .required(t('errMsg.providerConfigurationRequired')) as any,
+      .required(t('errMsg.providerConfigurationRequired'))
+      .test(
+        'configPerSelectedCloud',
+        t('errMsg.providerConfigurationRequired'),
+        function (this: Yup.TestContext, value: any) {
+          const cloud = this.parent?.cloud;
+          if (!Array.isArray(cloud)) return true;
+          return cloud
+            .filter(Boolean)
+            .every((code: string) => value?.some((p: { code: string }) => p?.code === code));
+        }
+      ) as any,
     cloud: Yup.lazy((value) =>
       Array.isArray(value)
         ? (Yup.array()

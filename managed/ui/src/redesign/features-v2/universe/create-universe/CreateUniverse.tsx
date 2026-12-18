@@ -45,7 +45,8 @@ import { CircularProgress } from '@material-ui/core';
 import {
   getPrimaryProvider,
   isMultiProvider,
-  isSpanWithoutMultipleProviders
+  isSpanWithoutMultipleProviders,
+  isSpanWithMissingProviderConfig
 } from './helpers/providerConfigurations';
 import { areAllProvidersInstanceConfigured } from './helpers/instanceByProvider';
 
@@ -79,9 +80,7 @@ const CreateHeader = styled('div')(() => ({
   minWidth: '1200px'
 }));
 
-function buildInitialFormState(
-  settings?: Record<string, unknown> | null
-): createUniverseFormProps {
+function buildInitialFormState(settings?: Record<string, unknown> | null): createUniverseFormProps {
   const resilienceFormMode = resolveCreateUniverseFormMode(settings);
   return {
     ...initialCreateUniverseFormState,
@@ -101,13 +100,7 @@ export function CreateUniverse() {
   const [initialFormState] = useState(() => buildInitialFormState(userSettings));
   const restoreContextData = useMethods(createUniverseFormMethods, initialFormState);
   const [
-    {
-      activeStep,
-      resilienceType,
-      generalSettings,
-      instanceByProvider,
-      nodesAvailabilitySettings
-    }
+    { activeStep, resilienceType, generalSettings, instanceByProvider, nodesAvailabilitySettings }
   ] = restoreContextData;
   const isK8s =
     generalSettings?.cloud === CloudType.kubernetes ||
@@ -122,15 +115,15 @@ export function CreateUniverse() {
       instanceByProvider,
       !!nodesAvailabilitySettings?.useDedicatedNodes
     );
+  const onGeneralWithSpan =
+    activeStep === CreateUniverseSteps.GENERAL_SETTINGS && enableMultiProviderUi;
+  const spanMissingConfig = onGeneralWithSpan && isSpanWithMissingProviderConfig(generalSettings);
   const spanNeedsMoreProviders =
-    activeStep === CreateUniverseSteps.GENERAL_SETTINGS &&
-    enableMultiProviderUi &&
-    isSpanWithoutMultipleProviders(generalSettings);
-  const steps = useMemo(() => getCreateUniverseSteps(t, resilienceType, isK8s, false), [
-    t,
-    resilienceType,
-    isK8s
-  ]);
+    spanMissingConfig || (onGeneralWithSpan && isSpanWithoutMultipleProviders(generalSettings));
+  const steps = useMemo(
+    () => getCreateUniverseSteps(t, resilienceType, isK8s, false),
+    [t, resilienceType, isK8s]
+  );
   const totalSteps = steps.reduce((count, group) => count + group.subSteps.length, 0);
   const currentStepRef = useRef<StepsRef>(null);
   // Sync lock prevents double-click from advancing activeStep twice before React re-renders.
@@ -277,9 +270,14 @@ export function CreateUniverse() {
                         <YBTooltip
                           title={
                             spanNeedsMoreProviders
-                              ? t('errMsg.spanNeedsMultipleProviders', {
-                                  keyPrefix: 'createUniverseV2.generalSettings'
-                                })
+                              ? t(
+                                  spanMissingConfig
+                                    ? 'errMsg.providerConfigurationRequired'
+                                    : 'errMsg.spanNeedsMultipleProviders',
+                                  {
+                                    keyPrefix: 'createUniverseV2.generalSettings'
+                                  }
+                                )
                               : ''
                           }
                         >
@@ -289,7 +287,9 @@ export function CreateUniverse() {
                               onClick={() => {
                                 void runStepNavigation(() => currentStepRef.current?.onNext());
                               }}
-                              disabled={isNavigating || multiHardwareIncomplete || spanNeedsMoreProviders}
+                              disabled={
+                                isNavigating || multiHardwareIncomplete || spanNeedsMoreProviders
+                              }
                               endIcon={isNavigating ? <CircularProgress size={12} /> : undefined}
                               variant="ybaPrimary"
                               size="large"

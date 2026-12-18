@@ -128,6 +128,11 @@ export const GeneralSettings = forwardRef<StepsRef>((_, forwardRef) => {
   const previousPrimaryUuidRef = useRef(primaryProviderUuid);
   const previousProviderCountRef = useRef(providerCount);
   const providerSetKey = providerUuidSetKey(providerConfigurations);
+  const cloudKey = selectedClouds.join(',');
+  // Resolvers only revalidate the changed field; adding a cloud must flag its empty config right away.
+  useEffect(() => {
+    if (multiUi) methods.trigger(PROVIDER_CONFIGURATIONS);
+  }, [cloudKey, multiUi, methods]);
   const previousProviderSetKeyRef = useRef(providerSetKey);
   useEffect(() => {
     const previousPrimaryUuid = previousPrimaryUuidRef.current;

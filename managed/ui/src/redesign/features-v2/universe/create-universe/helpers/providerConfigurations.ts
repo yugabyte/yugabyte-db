@@ -42,6 +42,15 @@ export function isMultiProvider(
   return getProviderConfigurations(generalSettings).length >= 2;
 }
 
+/** "Span across providers" is on and a selected cloud has no provider config (counts selected clouds, not just configs). */
+export function isSpanWithMissingProviderConfig(
+  generalSettings?: Pick<GeneralSettingsProps, 'providerConfigurations' | 'cloud'> | null
+): boolean {
+  if (!Array.isArray(generalSettings?.cloud)) return false;
+  const configs = getProviderConfigurations(generalSettings);
+  return cloudCodes(generalSettings?.cloud).some((code) => !configs.some((p) => p?.code === code));
+}
+
 /** "Span across providers" is on (cloud is an array) but fewer than 2 providers are selected. */
 export function isSpanWithoutMultipleProviders(
   generalSettings?: Pick<GeneralSettingsProps, 'providerConfigurations' | 'cloud'> | null
