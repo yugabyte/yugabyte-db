@@ -94,8 +94,8 @@ YbIsClientYsqlConnMgr()
 bool
 YbHasConnMgrLogicalClientAddr(void)
 {
-	return YbIsClientYsqlConnMgr() && yb_ycm_internal_client_addr &&
-		   yb_ycm_internal_client_addr[0] != '\0';
+	return YbIsClientYsqlConnMgr() &&
+		yb_conn_mgr_client_context.client_addr[0] != '\0';
 }
 
 bool		yb_conn_mgr_is_auth_passthrough_backend = false;
@@ -1182,14 +1182,18 @@ YbConnMgrClientContext yb_conn_mgr_client_context = {
 
 StaticAssertDecl(sizeof(YbConnMgrClientContext) <= YB_CONN_MGR_CLIENT_CONTEXT_MAX_SIZE,
 				 "client context does not fit in the connection manager's buffer");
+StaticAssertDecl(YB_CONN_MGR_CLIENT_HOSTNAME_LEN == NAMEDATALEN,
+				 "client hostname must be as long as its PgBackendStatus field");
 
 /*
- * Apply the client context that Ysql Connection Manager replays when it
+ * Apply the client context that Ysql Connection Manager sends when it
  * attaches a logical client to this backend.
  *
- * Nothing here touches the catalogs or can fail part-way, so the caller needs
- * no transaction, and the connection manager expects no reply. A context of
- * the wrong length means the two sides disagree on the layout, which no retry
+ * The connection manager sends one only when it differs from the last one it
+ * sent here, so it is copied as it is, with no comparison. Nothing here
+ * touches the catalogs or can fail part-way, so the caller needs no
+ * transaction, and the connection manager expects no reply. A context of the
+ * wrong length means the two sides disagree on the layout, which no retry
  * fixes, hence FATAL.
  */
 void
@@ -1213,10 +1217,6 @@ YbApplyConnMgrClientContext(const char *data, int len)
 		ereport(FATAL,
 				(errcode(ERRCODE_PROTOCOL_VIOLATION),
 				 errmsg("unterminated string in ConnMgr client context")));
-
-	/* The same client as last time: its details cannot have changed. */
-	if (memcmp(&ctx, &yb_conn_mgr_client_context, sizeof(ctx)) == 0)
-		return;
 
 	yb_conn_mgr_client_context = ctx;
 	yb_pgstat_set_ycm_client_info(ctx.client_addr, &ctx.client_port,

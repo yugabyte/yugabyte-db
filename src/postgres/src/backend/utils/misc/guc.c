@@ -184,13 +184,13 @@ uint64_t	yb_conn_mgr_sighup_logical_client_version = 0;
 bool		yb_conn_mgr_sighup_had_backend_guc_change = false;
 
 /*
- * YB: GUC storage variables for CM logical-client metadata.
- * Written by Odyssey on every client attach via the 'G' packet; read back
- * by pg_stat_activity through the PgBackendStatus shared memory entry.
+ * YB: GUC storage variables for CM logical-client metadata. Nothing reads
+ * them: the assign hooks copy each value into yb_conn_mgr_client_context,
+ * which Ysql Connection Manager also overwrites directly on attach.
  */
-char	   *yb_ycm_internal_client_addr;
-int			yb_ycm_internal_client_port;
-char	   *yb_conn_mgr_client_hostname;
+static char *yb_ycm_internal_client_addr;
+static int	yb_ycm_internal_client_port;
+static char *yb_conn_mgr_client_hostname;
 
 static int	GUC_check_errcode_value;
 
@@ -271,6 +271,9 @@ static void assign_yb_conn_mgr_client_hostname(const char *newval, void *extra);
 static bool check_yb_conn_mgr_client_port(int *newval, void **extra,
 										  GucSource source);
 static void assign_yb_conn_mgr_client_port(int newval, void *extra);
+static const char *show_yb_conn_mgr_client_addr(void);
+static const char *show_yb_conn_mgr_client_hostname(void);
+static const char *show_yb_conn_mgr_client_port(void);
 static const char *show_unix_socket_permissions(void);
 static const char *show_log_file_mode(void);
 static const char *show_data_directory_mode(void);
@@ -6850,7 +6853,8 @@ static struct config_int ConfigureNamesInt[] =
 		},
 		&yb_ycm_internal_client_port,
 		-1, -1, 65535,
-		check_yb_conn_mgr_client_port, assign_yb_conn_mgr_client_port, NULL
+		check_yb_conn_mgr_client_port, assign_yb_conn_mgr_client_port,
+		show_yb_conn_mgr_client_port
 	},
 
 	/* End-of-list marker */
@@ -8080,7 +8084,8 @@ static struct config_string ConfigureNamesString[] =
 		},
 		&yb_ycm_internal_client_addr,
 		"",
-		check_yb_conn_mgr_client_addr, assign_yb_conn_mgr_client_addr, NULL
+		check_yb_conn_mgr_client_addr, assign_yb_conn_mgr_client_addr,
+		show_yb_conn_mgr_client_addr
 	},
 
 	/*
@@ -8097,7 +8102,8 @@ static struct config_string ConfigureNamesString[] =
 		},
 		&yb_conn_mgr_client_hostname,
 		"",
-		check_yb_conn_mgr_client_hostname, assign_yb_conn_mgr_client_hostname, NULL
+		check_yb_conn_mgr_client_hostname, assign_yb_conn_mgr_client_hostname,
+		show_yb_conn_mgr_client_hostname
 	},
 
 	{
@@ -17604,6 +17610,13 @@ check_yb_conn_mgr_client_addr(char **newval, void **extra, GucSource source)
 static void
 assign_yb_conn_mgr_client_addr(const char *newval, void *extra)
 {
+	/*
+	 * Readers use the client context, not this GUC's storage, so every value
+	 * that arrives through the GUC goes there too.
+	 */
+	strlcpy(yb_conn_mgr_client_context.client_addr, newval,
+			sizeof(yb_conn_mgr_client_context.client_addr));
+
 	/* See comment in check_yb_conn_mgr_client_addr() about parallel workers. */
 	if (!YbIsClientYsqlConnMgr() || yb_is_parallel_worker)
 		return;
@@ -17679,6 +17692,10 @@ check_yb_conn_mgr_client_hostname(char **newval, void **extra, GucSource source)
 static void
 assign_yb_conn_mgr_client_hostname(const char *newval, void *extra)
 {
+	/* See assign_yb_conn_mgr_client_addr(). */
+	strlcpy(yb_conn_mgr_client_context.client_hostname, newval,
+			sizeof(yb_conn_mgr_client_context.client_hostname));
+
 	/* See comment in check_yb_conn_mgr_client_hostname() about parallel workers. */
 	if (!YbIsClientYsqlConnMgr() || yb_is_parallel_worker)
 		return;
@@ -17712,11 +17729,39 @@ check_yb_conn_mgr_client_port(int *newval, void **extra, GucSource source)
 static void
 assign_yb_conn_mgr_client_port(int newval, void *extra)
 {
+	/* See assign_yb_conn_mgr_client_addr(). */
+	yb_conn_mgr_client_context.client_port = newval;
+
 	/* See comment in check_yb_conn_mgr_client_port() about parallel workers. */
 	if (!YbIsClientYsqlConnMgr() || yb_is_parallel_worker)
 		return;
 
 	yb_pgstat_set_ycm_client_info(NULL, &newval, NULL);
+}
+
+/*
+ * SHOW reports the client context, which is the live value: on attach Ysql
+ * Connection Manager overwrites it without going through these GUCs.
+ */
+static const char *
+show_yb_conn_mgr_client_addr(void)
+{
+	return yb_conn_mgr_client_context.client_addr;
+}
+
+static const char *
+show_yb_conn_mgr_client_hostname(void)
+{
+	return yb_conn_mgr_client_context.client_hostname;
+}
+
+static const char *
+show_yb_conn_mgr_client_port(void)
+{
+	static char buf[12];
+
+	snprintf(buf, sizeof(buf), "%d", yb_conn_mgr_client_context.client_port);
+	return buf;
 }
 
 

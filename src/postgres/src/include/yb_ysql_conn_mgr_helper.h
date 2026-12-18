@@ -26,6 +26,7 @@
 #include <ctype.h>
 #include <float.h>
 
+#include "common/pg_yb_conn_mgr_protocol.h"
 #include "miscadmin.h"
 
 #pragma once
@@ -125,29 +126,11 @@ extern bool yb_conn_mgr_sighup_had_backend_guc_change;
  extern bool yb_conn_mgr_is_auth_passthrough_backend;
 
 /*
- * Address and port of the logical client currently attached to this backend,
- * forwarded by Ysql Connection Manager. "" and -1 when not set.
+ * Details of the logical client currently attached to this backend. This, and
+ * not the storage of the GUCs that carry the same details at authentication,
+ * is what readers use: Ysql Connection Manager overwrites it on attach without
+ * going through those GUCs.
  */
-extern char *yb_ycm_internal_client_addr;
-extern int	yb_ycm_internal_client_port;
-
-/*
- * Details of a logical client that stay fixed for its whole session. Ysql
- * Connection Manager keeps one per client as opaque bytes and replays it on
- * attach. The backend that builds a context and the one that applies it run
- * the same binary, so the layout carries no version.
- *
- * The backend compares contexts with memcmp, so whoever builds one must zero
- * the whole struct first, including the bytes after each string's terminator.
- */
-typedef struct YbConnMgrClientContext
-{
-	int32		client_port;	/* -1 when unknown */
-	char		client_addr[64];	/* "" when unknown */
-	char		client_hostname[NAMEDATALEN];	/* "" when not resolved */
-} YbConnMgrClientContext;
-
-/* Context of the logical client currently attached to this backend. */
 extern YbConnMgrClientContext yb_conn_mgr_client_context;
 
 /*
@@ -163,7 +146,7 @@ extern bool YbIsClientYsqlConnMgr();
 
 /*
  * Check whether Ysql Connection Manager has forwarded the logical client's
- * address, i.e. whether yb_ycm_internal_client_addr/port replace MyProcPort.
+ * address, i.e. whether yb_conn_mgr_client_context replaces MyProcPort.
  */
 extern bool YbHasConnMgrLogicalClientAddr(void);
 

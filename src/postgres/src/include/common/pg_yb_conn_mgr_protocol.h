@@ -43,6 +43,22 @@
  */
 #define YB_CONN_MGR_CLIENT_CONTEXT_MAX_SIZE 1024
 
+#define YB_CONN_MGR_CLIENT_ADDR_LEN 64
+#define YB_CONN_MGR_CLIENT_HOSTNAME_LEN 64
+
+/*
+ * Details of a logical client that stay fixed for its whole session, as
+ * Connection Manager sends them in the 'C' subtype of the 'G' packet. Both
+ * sides are built from this header, so the layout carries no version.
+ */
+typedef struct YbConnMgrClientContext
+{
+	int			client_port;	/* -1 when unknown */
+	char		client_addr[YB_CONN_MGR_CLIENT_ADDR_LEN];	/* "" when unknown */
+	/* "" when not resolved */
+	char		client_hostname[YB_CONN_MGR_CLIENT_HOSTNAME_LEN];
+} YbConnMgrClientContext;
+
 /* Values of the type field of the YbParse packet */
 
 typedef enum YbParseType
