@@ -154,9 +154,7 @@ TEST_F(PgNamespaceTest, CreateNamespaceFromTemplateLeaderFailover) {
   // Step down the leader.
   LOG(INFO) << "Stepping down from " << old_leader->tablet_peer()->permanent_uuid()
             << " to " << new_leader->permanent_uuid();
-  ASSERT_OK(StepDown(
-      old_leader->tablet_peer(), new_leader->permanent_uuid(), ForceStepDown::kFalse));
-  // This waits for the new leader to be elected.
+  ASSERT_OK(cluster_->StepDownMasterLeaderAndWaitForNewLeader(new_leader->permanent_uuid()));
   ASSERT_EQ(new_leader_idx, cluster_->LeaderMasterIdx());
   // The new master's catalog loader should enqueue a DeleteYsqlDatabaseAsync task which will mark
   // the namespace as DELETED.
