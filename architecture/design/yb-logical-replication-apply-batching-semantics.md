@@ -47,8 +47,8 @@ the rest:
 - Primary-key lookups: a buffered transaction locks, before it commits, the keys its lookups did not
   find (`yb_recheck_missed_lookups`). A re-read cannot work: a REPEATABLE READ transaction keeps its
   read time even after `YbResetTransactionReadPoint`, so it misses the row again. A lock on a key a
-  local session wrote after the read point conflicts instead, the batch fails, and the one at a time
-  retry finds the row and ends as upstream (`TestPgSubscriptionApplyBatching`).
+  local session wrote after the read point conflicts instead, the batch fails, and the retry, at a
+  later read point, finds the row and ends as upstream (`TestPgSubscriptionApplyBatching`).
 - Any other lookup (no primary key, REPLICA IDENTITY FULL through another index) has no key to lock.
   A miss there ends the batch after its remote transaction, so the next one starts a local
   transaction at a new read point. The miss itself stands: the window is one remote transaction, as
@@ -173,16 +173,14 @@ table waits for the batch's table locks.
 
 ### 6. Changed, cost: failure blast radius at 1-2 s and ~1000 transactions per batch
 
-- A failed batch rolls back up to `max_txns` remote transactions. A real error is reported after two
-  restarts and up to `max_txns - 1` one-at-a-time transactions; a transient one (5, or a tablet
-  leader move) costs one restart and `max_txns` ungrouped transactions. At `max_txns = 1000` and the
-  ungrouped rate measured on the bench (200-260 transactions/s) that is 4-5 s of warm-up plus 5 s
-  per restart: 10-15 s per transient failure. A local writer that conflicts more often than that
-  holds apply at the warm-up rate.
-- The warm-up is `max_txns` long only because a failed batch could have held that many, so growing
-  batches by raising `max_txns` raises every fallback's cost linearly. A same-node hint, the failed
-  batch's real length kept in the worker's shared memory slot and ignored on another node, would
-  bound the warm-up by the batch that failed.
+- A failed batch rolls back up to `max_txns` remote transactions. After each restart the worker
+  applies one transaction unbuffered, then batches of 1, 2, 4 and so on up to `max_txns`. A real
+  error at position p of the batch is reported after about log2(p) + 2 restarts; a transient one
+  (5, or a tablet leader move) costs one restart, 5 s at the default `wal_retrieve_retry_interval`,
+  and about log2(`max_txns`) short batches. A local writer that conflicts more often than that
+  keeps apply in short batches.
+- Raising `max_txns` adds one short batch to every warm-up per doubling, and one restart per
+  doubling of a real error's position in the failed batch.
 - A failure that only happens in batch mode (anything in 2-4 that raises) repeats every batch; apply
   advances at the warm-up rate.
 - Non-transactional side effects of triggers (dblink, external calls, `nextval`) of the successful
