@@ -32,8 +32,10 @@ import org.yb.client.TestUtils;
  * restarted worker resumes its origin from that progress and asks the walsender to start there.
  *
  * Feedback is withheld (yb_test_subscription_skip_feedback), so the publisher never learns what
- * was applied and every restart is resent everything since the slot was created.  That is the
- * window a crash leaves open between a commit and the next feedback message, made permanent.
+ * was applied and each restart is resent what was applied since the previous one.  That is the
+ * window a crash leaves open between a commit and the next feedback message, made permanent.  The
+ * slot moves only past the transactions the walsender filters because the restarted worker asked
+ * to start past them (AckFilteredOrSkippedTransactions).
  *
  * Progress is kept in yb_system.pg_yb_replication_origin_progress, which the master creates when
  * ysql_yb_enable_pg_subscription is set.
@@ -67,8 +69,8 @@ public class TestPgSubscriptionApplyProgress extends BasePgSubscriptionApplyTest
     }
   }
 
-  // The master creates the table in the background; a worker that starts before it exists records
-  // nothing for its whole lifetime, so wait for it before any subscription is created.
+  // The master creates the table in the background, and until it exists a worker's commits fail
+  // and it retries.  Wait for it so those apply errors don't reach the tests' error counts.
   @Before
   public void waitForProgressTable() throws Exception {
     TestUtils.waitFor(() -> {
@@ -128,8 +130,9 @@ public class TestPgSubscriptionApplyProgress extends BasePgSubscriptionApplyTest
   }
 
   /**
-   * Progress recorded after one restart must survive the next: the second restart resends both
-   * the transactions from before the first and the one applied between them.
+   * Progress recorded after one restart must survive the next: the second restart resends the
+   * transaction applied between the two.  The ones from before the first restart are not resent
+   * again, since the walsender acknowledged them when it filtered them.
    */
   @Test
   public void testProgressSurvivesRepeatedRestarts() throws Exception {

@@ -49,8 +49,8 @@ public class TestPgSubscriptionHybridTime extends BasePgSubscriptionApplyTest {
   // A hybrid time is far above 2^40; a SEQUENCE slot's counter is not.
   private static final BigInteger MIN_HYBRID_TIME_LSN = BigInteger.ONE.shiftLeft(40);
 
-  // The master creates the progress table in the background, and a worker that starts before it
-  // exists records nothing for its whole lifetime.
+  // The master creates the progress table in the background, and until it exists a worker's
+  // commits fail and it retries.  Wait for it so the tests don't run through those retries.
   @Before
   public void waitForProgressTable() throws Exception {
     TestUtils.waitFor(() -> {
