@@ -49,6 +49,8 @@ To connect Tabularis to a YugabyteDB cluster:
 
 The connection appears in the connection manager. Open it to browse schemas, tables, views, and routines in the sidebar, run queries in the editor, and edit rows in the data grid.
 
+If you use the Tabularis MCP server to give an AI assistant access to YugabyteDB, note that the assistant can reach every saved connection with that connection's database privileges. Tabularis asks for approval before writes and has an MCP read-only mode, but the database user is what limits the assistant, so connect with a [read-only database user](/stable/secure/authorization/ysql-grant-permissions/).
+
 ## What's next
 
 For details on using Tabularis, refer to the [Tabularis documentation](https://tabularis.dev/wiki).
