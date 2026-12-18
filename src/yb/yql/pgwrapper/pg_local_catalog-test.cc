@@ -2574,7 +2574,8 @@ TEST_F(PgLocalCatalogApplyTest, OverlappingPushesAreIdempotent) {
   ASSERT_NE(result1.ok(), result2.ok())
       << "Expected exactly one push to succeed; result1=" << result1 << " result2=" << result2;
   const Status& bad = result1.ok() ? result2 : result1;
-  // The losing push is answered with ServiceUnavailable, which reaches the client as a remote error.
+  // The losing push is answered with ServiceUnavailable, which reaches the client as a remote
+  // error.
   ASSERT_TRUE(bad.IsRemoteError()) << bad;
   ASSERT_STR_CONTAINS(bad.ToString(), "Service unavailable");
   ASSERT_EQ(Copy().applied_op_id(), next);
