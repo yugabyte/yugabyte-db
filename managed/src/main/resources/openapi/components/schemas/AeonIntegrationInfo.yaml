@@ -32,16 +32,14 @@ properties:
     type: string
     format: uuid
     readOnly: true
-  effective_ingest_url:
-    description: 'Where collectors push data to, from ingest_url or derived from ybm_url.'
-    type: string
-    readOnly: true
-  perf_advisor_endpoint_uuid:
+  universe_uuids:
     description: |
-      The Perf Advisor Endpoint the integration maintains. Register a universe in online mode
-      against it to send its Perf Advisor data to YugabyteDB Aeon.
-    type: string
-    format: uuid
+      Universes registered in online mode against this integration, which send their Perf Advisor
+      data to YugabyteDB Aeon through it.
+    type: array
+    items:
+      type: string
+      format: uuid
     readOnly: true
   ingest_keys:
     description: 'The integration keys YugabyteDB Anywhere holds, oldest first.'

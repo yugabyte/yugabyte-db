@@ -14,15 +14,13 @@ properties:
     enum:
       - NONE
       - BASIC
-      - TOKEN
   username:
     description: Username. Required for BASIC.
     type: string
     example: byoc-metrics-writer
   password:
     description: |
-      Password. Required for BASIC. For TOKEN, the bearer token, which only an Aeon integration's
-      endpoint carries. Read back masked, and a masked value sent on an edit keeps the
+      Password. Required for BASIC. Read back masked, and a masked value sent on an edit keeps the
       stored password rather than overwriting it.
     type: string
     format: password

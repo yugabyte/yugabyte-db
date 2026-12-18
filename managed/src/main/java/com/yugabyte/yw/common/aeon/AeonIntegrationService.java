@@ -13,18 +13,21 @@ import com.google.inject.Singleton;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.aeon.YbmIntegrationKeyClient.ListedKey;
 import com.yugabyte.yw.common.aeon.YbmIntegrationKeyClient.YbmException;
+import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.common.pa.PerfAdvisorClient;
+import com.yugabyte.yw.common.pa.PerfAdvisorClient.ExportAuth;
+import com.yugabyte.yw.common.pa.PerfAdvisorClient.ExportAuthType;
+import com.yugabyte.yw.common.pa.PerfAdvisorClient.ExportConfig;
 import com.yugabyte.yw.common.pa.PerfAdvisorClient.ExportMetricsType;
-import com.yugabyte.yw.common.pa.PerfAdvisorEndpointService;
+import com.yugabyte.yw.common.pa.PerfAdvisorService;
 import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Customer;
-import com.yugabyte.yw.models.PerfAdvisorEndpoint;
+import com.yugabyte.yw.models.PACollector;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.filters.PACollectorFilter;
 import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
-import com.yugabyte.yw.models.helpers.paendpoint.PaEndpointAuth;
-import com.yugabyte.yw.models.helpers.paendpoint.PaEndpointAuthType;
-import com.yugabyte.yw.models.helpers.paendpoint.PerfAdvisorEndpointType;
 import java.net.URI;
 import java.time.Clock;
 import java.time.Duration;
@@ -33,6 +36,7 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -45,13 +49,14 @@ import play.libs.Json;
  * Aeon integrations: YBA's side of a YugabyteDB Anywhere integration in YBM.
  *
  * <p>YBA holds the integration's service key and uses it to mint the integration keys its
- * collectors push Perf Advisor data to YBM with. Each integration maintains one {@code PA_ONLINE}
- * Perf Advisor Endpoint carrying the current key, so online mode, the export config push and the
- * collector sync treat it like any other endpoint.
+ * collectors push Perf Advisor data to YBM with. A universe registered in online mode names the
+ * integration as its destination ({@code aeonIntegrationUuid}), and the collectors it is registered
+ * to hold the integration as an export config keyed by the integration's uuid. This is separate
+ * from Perf Advisor Endpoints, which serve BYOC until it moves to integrations too.
  *
  * <p>Keys expire, and {@link #maintainAll} replaces each before it does: it mints the replacement
- * once half the key's lifetime has passed, gives it to every collector using the endpoint, and only
- * then revokes the old key. YBM allows an integration two active keys, the one in use and its
+ * once half the key's lifetime has passed, gives it to every collector using the integration, and
+ * only then revokes the old key. YBM allows an integration two active keys, the one in use and its
  * replacement, so the old key must be gone before the next rotation.
  */
 @Singleton
@@ -60,8 +65,15 @@ public class AeonIntegrationService {
 
   static final String METRICS_PATH = "/api/v1/otlp/metrics";
 
+  /**
+   * Prefixed to the integration's name for its export config's name. Perf Advisor wants export
+   * config names unique, and Perf Advisor Endpoints are pushed under their own names.
+   */
+  static final String EXPORT_CONFIG_NAME_PREFIX = "aeon:";
+
   private final YbmIntegrationKeyClient ybm;
-  private final PerfAdvisorEndpointService endpointService;
+  private final PerfAdvisorClient paClient;
+  private final PerfAdvisorService perfAdvisorService;
   private final RuntimeConfGetter confGetter;
   private final Clock clock;
 
@@ -71,19 +83,22 @@ public class AeonIntegrationService {
   @Inject
   public AeonIntegrationService(
       YbmIntegrationKeyClient ybm,
-      PerfAdvisorEndpointService endpointService,
+      PerfAdvisorClient paClient,
+      PerfAdvisorService perfAdvisorService,
       RuntimeConfGetter confGetter) {
-    this(ybm, endpointService, confGetter, Clock.systemUTC());
+    this(ybm, paClient, perfAdvisorService, confGetter, Clock.systemUTC());
   }
 
   @VisibleForTesting
   AeonIntegrationService(
       YbmIntegrationKeyClient ybm,
-      PerfAdvisorEndpointService endpointService,
+      PerfAdvisorClient paClient,
+      PerfAdvisorService perfAdvisorService,
       RuntimeConfGetter confGetter,
       Clock clock) {
     this.ybm = ybm;
-    this.endpointService = endpointService;
+    this.paClient = paClient;
+    this.perfAdvisorService = perfAdvisorService;
     this.confGetter = confGetter;
     this.clock = clock;
   }
@@ -93,7 +108,14 @@ public class AeonIntegrationService {
 
   /** Aeon integrations are part of online mode, and share its flag. */
   public void checkEnabled(UUID customerUuid) {
-    endpointService.checkEnabled(customerUuid);
+    Customer customer = Customer.getOrBadRequest(customerUuid);
+    if (!confGetter.getConfForScope(customer, CustomerConfKeys.enablePaOnlineMode)) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          "Perf Advisor online mode is not enabled. Set "
+              + CustomerConfKeys.enablePaOnlineMode.getKey()
+              + " to true to configure Aeon integrations.");
+    }
   }
 
   public List<AeonIntegration> list(UUID customerUuid) {
@@ -107,18 +129,19 @@ public class AeonIntegrationService {
                 new PlatformServiceException(NOT_FOUND, "Aeon integration " + uuid + " not found"));
   }
 
-  /** The Perf Advisor Endpoint the integration maintains. */
-  public PerfAdvisorEndpoint endpointOf(AeonIntegration integration) {
-    return PerfAdvisorEndpoint.createQuery()
-        .eq("aeonIntegrationUuid", integration.getUuid())
-        .findOneOrEmpty()
-        .orElse(null);
+  /** An integration a universe can be registered against; a bad request if there is none. */
+  public AeonIntegration getOrBadRequest(UUID customerUuid, UUID uuid) {
+    return AeonIntegration.get(customerUuid, uuid)
+        .orElseThrow(
+            () ->
+                new PlatformServiceException(
+                    BAD_REQUEST, "Aeon integration " + uuid + " does not exist"));
   }
 
   /**
-   * Connects an integration: reads the service key, mints the first ingest key with it, and creates
-   * the integration's endpoint. Creating the endpoint probes it from a collector, which presents
-   * the new key to YBM's ingest endpoint, so a connection that cannot carry data fails here.
+   * Connects an integration: reads the service key, mints the first ingest key with it, and probes
+   * the ingest endpoint from a collector with that key, so a connection that cannot carry data
+   * fails here rather than on the first universe registered against it.
    */
   public AeonIntegration create(UUID customerUuid, Spec spec) {
     if (StringUtils.isBlank(spec.serviceKey())) {
@@ -138,17 +161,16 @@ public class AeonIntegrationService {
       throw toPlatformException(e, integration);
     }
     integration.setIngestKeys(new ArrayList<>(List.of(key)));
+    try {
+      validateAgainstDestination(integration);
+    } catch (RuntimeException e) {
+      revokeQuietly(integration, key);
+      throw e;
+    }
     Date now = Date.from(clock.instant());
     integration.setCreateTime(now);
     integration.setUpdateTime(now);
     integration.save();
-    try {
-      endpointService.createManaged(toEndpoint(integration, new PerfAdvisorEndpoint()));
-    } catch (RuntimeException e) {
-      integration.delete();
-      revokeQuietly(integration, key);
-      throw e;
-    }
     log.info(
         "Connected Aeon integration {} ({}) to YBM integration {}",
         integration.getUuid(),
@@ -185,15 +207,13 @@ public class AeonIntegrationService {
       } catch (RuntimeException e) {
         throw toPlatformException(e, integration);
       }
-      // The endpoint first: it checks its destination before storing anything, so an ingest URL
-      // the collectors cannot reach leaves both rows as they were. No transaction spans the two,
-      // since that check and the collector pushes are outside calls.
-      PerfAdvisorEndpoint endpoint = endpointOf(integration);
-      if (endpoint != null) {
-        endpointService.updateManaged(toEndpoint(integration, endpoint));
-      }
+      // An ingest URL the collectors cannot reach is refused before anything is stored.
+      validateAgainstDestination(integration);
       integration.setUpdateTime(Date.from(clock.instant()));
       integration.update();
+      // Collectors already holding the integration get the change now; one that misses it gets it
+      // from PACollectorSync, which sees the new update time.
+      pushToAllCollectorsUsing(integration);
       return integration;
     }
   }
@@ -206,18 +226,27 @@ public class AeonIntegrationService {
   public void delete(UUID customerUuid, UUID uuid) {
     synchronized (lock(uuid)) {
       AeonIntegration integration = getOrNotFound(customerUuid, uuid);
-      PerfAdvisorEndpoint endpoint = endpointOf(integration);
-      if (endpoint != null) {
-        List<Universe> inUse = endpointService.universesUsing(endpoint);
-        if (!inUse.isEmpty()) {
-          throw new PlatformServiceException(
-              CONFLICT,
-              "Aeon integration '"
-                  + integration.getName()
-                  + "' is still used by universes "
-                  + inUse.stream().map(Universe::getName).collect(Collectors.joining(", ")));
+      List<Universe> inUse = universesUsing(integration);
+      if (!inUse.isEmpty()) {
+        throw new PlatformServiceException(
+            CONFLICT,
+            "Aeon integration '"
+                + integration.getName()
+                + "' is still used by universes "
+                + inUse.stream().map(Universe::getName).collect(Collectors.joining(", ")));
+      }
+      // Best effort: with no universe naming it no collector should still hold it, and a collector
+      // that is down must not keep the integration from being removed.
+      for (PACollector collector : collectors(customerUuid)) {
+        try {
+          paClient.deleteExportConfig(collector, integration.getUuid());
+        } catch (Exception e) {
+          log.warn(
+              "Failed to remove export config {} from collector {}",
+              integration.getUuid(),
+              collector.getUuid(),
+              e);
         }
-        endpointService.deleteManaged(endpoint);
       }
       for (AeonIngestKey key : integration.getIngestKeys()) {
         revokeQuietly(integration, key);
@@ -261,7 +290,7 @@ public class AeonIntegrationService {
    *
    * <ol>
    *   <li>mint a replacement when the current key is due (or {@code force});
-   *   <li>give the current key to the endpoint and push it to every collector using it;
+   *   <li>push the integration, with that key, to every collector using it;
    *   <li>once every collector has it, revoke the older keys.
    * </ol>
    */
@@ -286,15 +315,10 @@ public class AeonIntegrationService {
               integration.getUuid());
         }
         List<AeonIngestKey> retiring = integration.retiringKeys();
-        PerfAdvisorEndpoint endpoint = endpointOf(integration);
-        boolean everyCollectorHasCurrent = true;
-        if (endpoint != null && !current.getToken().equals(token(endpoint))) {
-          everyCollectorHasCurrent =
-              endpointService.replaceManagedCredentials(endpoint, tokenAuth(current));
-        } else if (endpoint != null && !retiring.isEmpty()) {
-          // An earlier push may have missed a collector.
-          everyCollectorHasCurrent = endpointService.pushToAllCollectorsUsing(endpoint);
-        }
+        // Older keys left means the current one may not have reached every collector yet: a new
+        // one was just minted, or an earlier push missed a collector.
+        boolean everyCollectorHasCurrent =
+            retiring.isEmpty() || pushToAllCollectorsUsing(integration);
         if (!everyCollectorHasCurrent) {
           recordError(
               integration,
@@ -392,45 +416,145 @@ public class AeonIntegrationService {
     integration.update();
   }
 
-  /** The endpoint as the integration describes it, applied onto {@code endpoint}. */
-  PerfAdvisorEndpoint toEndpoint(AeonIntegration integration, PerfAdvisorEndpoint endpoint) {
-    String ingest = ingestUrl(integration);
-    endpoint.setCustomerUUID(integration.getCustomerUUID());
-    endpoint.setName(integration.getName());
-    endpoint.setType(PerfAdvisorEndpointType.PA_ONLINE);
-    endpoint.setAeonIntegrationUuid(integration.getUuid());
-    endpoint.setCollectionEndpoint(ingest);
-    endpoint.setMetricsEndpoint(ingest + METRICS_PATH);
-    endpoint.setMetricsType(ExportMetricsType.otlphttp);
-    PaEndpointAuth auth =
-        integration.currentKey().map(AeonIntegrationService::tokenAuth).orElse(null);
-    endpoint.setCollectionAuth(auth);
-    endpoint.setMetricsAuth(auth);
-    endpoint.setYbmAccountId(integration.getYbmAccountId().toString());
-    endpoint.setYbmProjectId(integration.getYbmProjectId().toString());
-    return endpoint;
+  /** The universes registered in online mode against this integration. */
+  public List<Universe> universesUsing(AeonIntegration integration) {
+    return Universe.getAllWithoutResources(Customer.get(integration.getCustomerUUID())).stream()
+        .filter(u -> integration.getUuid().equals(u.getUniverseDetails().getAeonIntegrationUuid()))
+        .toList();
+  }
+
+  /** Pushes the integration, with its current key, to one collector. */
+  public void push(PACollector collector, AeonIntegration integration) {
+    paClient.updateExportConfig(collector, toExportConfig(integration));
   }
 
   /**
-   * Where collectors push: the override if set, otherwise YBM's host with {@code ingest.} in front,
-   * which is where every YBM environment serves its ingest endpoint.
+   * Pushes the integration to every collector that has a universe using it.
+   *
+   * @return false if any collector could not be reached or refused it
    */
-  public static String ingestUrl(AeonIntegration integration) {
-    if (StringUtils.isNotBlank(integration.getIngestUrl())) {
-      return StringUtils.removeEnd(integration.getIngestUrl().trim(), "/");
+  public boolean pushToAllCollectorsUsing(AeonIntegration integration) {
+    Set<UUID> using =
+        universesUsing(integration).stream()
+            .map(u -> u.getUniverseDetails().getPaCollectorUuid())
+            .filter(Objects::nonNull)
+            .collect(Collectors.toSet());
+    boolean all = true;
+    for (PACollector collector : collectors(integration.getCustomerUUID())) {
+      if (!using.contains(collector.getUuid())) {
+        continue;
+      }
+      try {
+        push(collector, integration);
+      } catch (Exception e) {
+        all = false;
+        log.warn(
+            "Failed to push Aeon integration {} to collector {}",
+            integration.getUuid(),
+            collector.getUuid(),
+            e);
+      }
     }
-    return "https://ingest." + URI.create(integration.getYbmUrl().trim()).getHost();
+    return all;
   }
 
-  private static PaEndpointAuth tokenAuth(AeonIngestKey key) {
-    PaEndpointAuth auth = new PaEndpointAuth();
-    auth.setType(PaEndpointAuthType.TOKEN);
-    auth.setPassword(key.getToken());
-    return auth;
+  /**
+   * Removes an integration's export config from one collector once no universe on that collector
+   * uses it. Best effort: the collector refuses while a universe still names it, and
+   * PACollectorSync retries the rest.
+   */
+  public void removeIfUnused(PACollector collector, UUID integrationUuid) {
+    boolean stillNeeded =
+        Universe.getAllWithoutResources(Customer.get(collector.getCustomerUUID())).stream()
+            .anyMatch(
+                u ->
+                    collector.getUuid().equals(u.getUniverseDetails().getPaCollectorUuid())
+                        && integrationUuid.equals(u.getUniverseDetails().getAeonIntegrationUuid()));
+    if (stillNeeded) {
+      return;
+    }
+    try {
+      paClient.deleteExportConfig(collector, integrationUuid);
+    } catch (Exception e) {
+      log.warn(
+          "Failed to remove export config {} from collector {}",
+          integrationUuid,
+          collector.getUuid(),
+          e);
+    }
   }
 
-  private static String token(PerfAdvisorEndpoint endpoint) {
-    return endpoint.getCollectionAuth() == null ? null : endpoint.getCollectionAuth().getPassword();
+  /**
+   * The integration as a collector's export config, keyed by the integration's uuid. Both endpoints
+   * are YBM's ingest endpoint, and both carry the current ingest key as a bearer token.
+   */
+  public static ExportConfig toExportConfig(AeonIntegration integration) {
+    String ingest = integration.getIngestUrl();
+    ExportAuth auth =
+        integration
+            .currentKey()
+            .map(key -> new ExportAuth().setType(ExportAuthType.token).setPassword(key.getToken()))
+            .orElse(null);
+    return new ExportConfig()
+        .setId(integration.getUuid())
+        .setName(EXPORT_CONFIG_NAME_PREFIX + integration.getName())
+        .setCollectionEndpoint(ingest)
+        .setCollectionAuth(auth)
+        .setMetricsEndpoint(ingest + METRICS_PATH)
+        .setMetricsType(ExportMetricsType.otlphttp)
+        .setMetricsAuth(auth)
+        .setYbmAccountId(integration.getYbmAccountId().toString())
+        .setYbmProjectId(integration.getYbmProjectId().toString())
+        // YBM wants the whole picture, Perf Advisor's own universe-less metrics included, as it
+        // does for an endpoint.
+        .setIncludeGlobalPaMetrics(true);
+  }
+
+  /**
+   * YBM's ingest endpoint for a YBM URL: its host with {@code ingest.} in front, which is where
+   * every YBM environment serves it. Null when the host is not a DNS name in a domain.
+   */
+  public static String defaultIngestUrl(String ybmUrl) {
+    String host;
+    try {
+      host = StringUtils.isBlank(ybmUrl) ? null : URI.create(ybmUrl.trim()).getHost();
+    } catch (IllegalArgumentException e) {
+      host = null;
+    }
+    return host == null || !host.contains(".") ? null : "https://ingest." + host;
+  }
+
+  /**
+   * Probes the ingest endpoint from a collector with the integration's current key: the collector
+   * is what will send the data, and YBA may sit in another network. With no collector to probe
+   * from, nothing contradicts the integration, and it is stored.
+   */
+  private void validateAgainstDestination(AeonIntegration integration) {
+    List<PACollector> collectors = collectors(integration.getCustomerUUID());
+    if (collectors.isEmpty()) {
+      log.warn(
+          "No PA Collector for customer {}, cannot probe the ingest endpoint of Aeon integration"
+              + " {}",
+          integration.getCustomerUUID(),
+          integration.getName());
+      return;
+    }
+    PerfAdvisorClient.ExportConfigValidationReport report =
+        paClient.validateExportConfig(collectors.get(0), toExportConfig(integration));
+    if (report == null || report.isValid()) {
+      return;
+    }
+    // Both probed endpoints are the ingest URL, and the key is one YBA just had YBM mint.
+    throw fieldError(
+        "ingestUrl",
+        report.failures().stream()
+            .map(PerfAdvisorClient.ExportConfigValidationCheck::getMessage)
+            .distinct()
+            .collect(Collectors.joining("; ")));
+  }
+
+  private List<PACollector> collectors(UUID customerUuid) {
+    return perfAdvisorService.list(PACollectorFilter.builder().customerUuid(customerUuid).build());
   }
 
   private static AeonServiceKey claims(AeonIntegration integration) {
@@ -451,7 +575,13 @@ public class AeonIntegrationService {
   private static void apply(AeonIntegration integration, Spec spec, AeonServiceKey claims) {
     integration.setName(StringUtils.trimToNull(spec.name()));
     integration.setYbmUrl(StringUtils.removeEnd(StringUtils.trimToEmpty(spec.ybmUrl()), "/"));
-    integration.setIngestUrl(StringUtils.trimToNull(spec.ingestUrl()));
+    // The UI fills the ingest URL in from the YBM URL; an API caller that leaves it out gets the
+    // same. BYOC sets its own.
+    String ingestUrl =
+        StringUtils.isNotBlank(spec.ingestUrl())
+            ? spec.ingestUrl().trim()
+            : defaultIngestUrl(integration.getYbmUrl());
+    integration.setIngestUrl(ingestUrl == null ? null : StringUtils.removeEnd(ingestUrl, "/"));
     if (StringUtils.isNotBlank(spec.serviceKey())) {
       integration.setServiceKey(spec.serviceKey().trim());
     }
@@ -467,32 +597,21 @@ public class AeonIntegrationService {
     if (integration.getName().length() > 255) {
       throw fieldError("name", "must be at most 255 characters");
     }
-    URI ybmUrl = httpUrl(integration.getYbmUrl(), "ybmUrl");
-    if (integration.getIngestUrl() != null) {
-      httpUrl(integration.getIngestUrl(), "ingestUrl");
-    } else if (!ybmUrl.getHost().contains(".")) {
+    httpUrl(integration.getYbmUrl(), "ybmUrl");
+    if (integration.getIngestUrl() == null) {
       throw fieldError(
           "ingestUrl", "is required when the YugabyteDB Aeon URL is not a DNS name in a domain");
     }
-    boolean integrationNameTaken =
+    httpUrl(integration.getIngestUrl(), "ingestUrl");
+    boolean nameTaken =
         list(integration.getCustomerUUID()).stream()
             .anyMatch(
                 other ->
                     other.getName().equals(integration.getName())
                         && !other.getUuid().equals(integration.getUuid()));
-    // The endpoint the integration maintains carries its name, and endpoint names are unique too.
-    boolean endpointNameTaken =
-        endpointService.list(integration.getCustomerUUID()).stream()
-            .anyMatch(
-                endpoint ->
-                    endpoint.getName().equals(integration.getName())
-                        && !integration.getUuid().equals(endpoint.getAeonIntegrationUuid()));
-    if (integrationNameTaken || endpointNameTaken) {
+    if (nameTaken) {
       throw fieldError(
-          "name",
-          (integrationNameTaken ? "an Aeon integration named '" : "a Perf Advisor Endpoint named '")
-              + integration.getName()
-              + "' already exists");
+          "name", "an Aeon integration named '" + integration.getName() + "' already exists");
     }
   }
 

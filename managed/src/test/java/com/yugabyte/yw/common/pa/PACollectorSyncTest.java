@@ -15,14 +15,18 @@ import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
 import com.yugabyte.yw.common.pa.PerfAdvisorClient.ExportMetricsType;
+import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.PACollector;
 import com.yugabyte.yw.models.PerfAdvisorEndpoint;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
 import com.yugabyte.yw.models.helpers.paendpoint.PaEndpointAuth;
 import com.yugabyte.yw.models.helpers.paendpoint.PaEndpointAuthType;
 import com.yugabyte.yw.models.helpers.paendpoint.PerfAdvisorEndpointType;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -90,31 +94,59 @@ public class PACollectorSyncTest extends FakeDBApplication {
     }
   }
 
-  /** An Aeon integration's endpoint carries a bearer token, which Perf Advisor knows as TOKEN. */
+  /**
+   * A universe can send through an Aeon integration rather than an endpoint. The integration is
+   * pushed under its own uuid, with its current ingest key as a bearer token, which Perf Advisor
+   * knows as TOKEN.
+   */
   @Test
-  public void testATokenEndpointIsPushedAsTokenCredentials() throws Exception {
+  public void testAnIntegrationInUseIsPushedWithItsKeyAsTokenCredentials() throws Exception {
     try (MockWebServer server = new MockWebServer()) {
       server.start();
       PACollector collector = registerCollector(server);
-      PerfAdvisorEndpoint endpoint = createEndpoint("aeon-prod");
-      PaEndpointAuth token = new PaEndpointAuth();
-      token.setType(PaEndpointAuthType.TOKEN);
-      token.setPassword("integration-key");
-      endpoint.setCollectionAuth(token);
-      endpoint.setMetricsAuth(token);
-      endpoint.update();
-      registerUniverse(collector, endpoint);
+      AeonIntegration integration = createIntegration("aeon-prod");
+      registerUniverse(collector, integration);
 
       server.enqueue(new MockResponse().setBody("{}"));
       server.enqueue(new MockResponse().setBody(EMPTY_LIST));
       sync.initialize(customer);
 
-      String body = server.takeRequest().getBody().readUtf8();
-      JsonNode spec = Json.parse(body);
+      RecordedRequest push = server.takeRequest();
+      assertThat(push.getMethod(), equalTo("PUT"));
+      assertThat(push.getPath(), containsString("/api/v2/export-configs/" + integration.getUuid()));
+      JsonNode spec = Json.parse(push.getBody().readUtf8());
+      assertThat(spec.at("/name").asText(), equalTo("aeon:aeon-prod"));
       assertThat(spec.at("/collection/credentials/type").asText(), equalTo("TOKEN"));
       assertThat(spec.at("/collection/credentials/token").asText(), equalTo("integration-key"));
       assertThat(spec.at("/metrics/credentials/type").asText(), equalTo("TOKEN"));
       assertThat(spec.at("/metrics/credentials/token").asText(), equalTo("integration-key"));
+    }
+  }
+
+  /** The boot pass removes an integration's export config once no universe sends through it. */
+  @Test
+  public void testAnIntegrationNoUniverseUsesIsRemovedFromTheCollector() throws Exception {
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      PACollector collector = registerCollector(server);
+      int baseline = server.getRequestCount();
+      AeonIntegration integration = createIntegration("aeon-prod");
+
+      server.enqueue(
+          new MockResponse()
+              .setBody(
+                  "{\"entities\":[{\"info\":{\"export_config_uuid\":\""
+                      + integration.getUuid()
+                      + "\"},\"spec\":{\"name\":\"aeon:aeon-prod\"}}],\"has_next\":false}"));
+      server.enqueue(new MockResponse().setResponseCode(204));
+      sync.initialize(customer);
+
+      assertThat(server.takeRequest().getMethod(), equalTo("GET"));
+      RecordedRequest delete = server.takeRequest();
+      assertThat(delete.getMethod(), equalTo("DELETE"));
+      assertThat(
+          delete.getPath(), containsString("/api/v2/export-configs/" + integration.getUuid()));
+      assertThat(server.getRequestCount() - baseline, equalTo(2));
     }
   }
 
@@ -321,6 +353,42 @@ public class PACollectorSyncTest extends FakeDBApplication {
     endpoint.setUpdateTime(now);
     endpoint.save();
     return endpoint;
+  }
+
+  private AeonIntegration createIntegration(String name) {
+    Date now = new Date();
+    AeonIntegration integration = new AeonIntegration();
+    integration.setUuid(UUID.randomUUID());
+    integration.setCustomerUUID(customer.getUuid());
+    integration.setName(name);
+    integration.setYbmUrl("https://cloud.example.com");
+    integration.setIngestUrl("https://ingest.cloud.example.com");
+    integration.setServiceKey("service-key");
+    integration.setYbmAccountId(UUID.randomUUID());
+    integration.setYbmProjectId(UUID.randomUUID());
+    integration.setYbmIntegrationId(UUID.randomUUID());
+    integration.setIngestKeys(
+        new ArrayList<>(
+            List.of(
+                new AeonIngestKey()
+                    .setId(UUID.randomUUID())
+                    .setToken("integration-key")
+                    .setCreateTime(now)
+                    .setExpiryTime(new Date(now.getTime() + 86_400_000L)))));
+    integration.setCreateTime(now);
+    integration.setUpdateTime(now);
+    integration.save();
+    return integration;
+  }
+
+  private Universe registerUniverse(PACollector collector, AeonIntegration integration) {
+    Universe universe = ModelFactory.createUniverse(customer.getId());
+    return Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> {
+          u.getUniverseDetails().setPaCollectorUuid(collector.getUuid());
+          u.getUniverseDetails().setAeonIntegrationUuid(integration.getUuid());
+        });
   }
 
   private Universe registerUniverse(PACollector collector, PerfAdvisorEndpoint endpoint) {

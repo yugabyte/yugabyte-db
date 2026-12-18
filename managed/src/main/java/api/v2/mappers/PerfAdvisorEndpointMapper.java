@@ -46,7 +46,6 @@ public interface PerfAdvisorEndpointMapper {
     PerfAdvisorEndpointInfo info = new PerfAdvisorEndpointInfo();
     info.setUuid(endpoint.getUuid());
     info.setCustomerUuid(endpoint.getCustomerUUID());
-    info.setAeonIntegrationUuid(endpoint.getAeonIntegrationUuid());
     info.setUniverseUuids(universesUsing.stream().map(Universe::getUniverseUUID).toList());
     info.setCreateTime(toOffsetDateTime(endpoint.getCreateTime()));
     info.setUpdateTime(toOffsetDateTime(endpoint.getUpdateTime()));

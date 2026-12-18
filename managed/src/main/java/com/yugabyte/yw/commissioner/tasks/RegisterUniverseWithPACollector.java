@@ -26,8 +26,10 @@ public class RegisterUniverseWithPACollector extends UniverseTaskBase {
     public UUID paCollectorUuid;
     public PaRegistrationMode mode;
 
-    /** The destination, for ONLINE only. */
+    /** The destination, for ONLINE only: a Perf Advisor Endpoint or an Aeon integration. */
     public UUID paEndpointUuid;
+
+    public UUID aeonIntegrationUuid;
   }
 
   @Override
@@ -50,6 +52,7 @@ public class RegisterUniverseWithPACollector extends UniverseTaskBase {
         pushParams.setUniverseUUID(taskParams().getUniverseUUID());
         pushParams.paCollectorUuid = taskParams().paCollectorUuid;
         pushParams.paEndpointUuid = taskParams().paEndpointUuid;
+        pushParams.aeonIntegrationUuid = taskParams().aeonIntegrationUuid;
         PushPaExportConfig pushTask = createTask(PushPaExportConfig.class);
         pushTask.initialize(pushParams);
         pushTask.setUserTaskUUID(getUserTaskUUID());
@@ -65,6 +68,7 @@ public class RegisterUniverseWithPACollector extends UniverseTaskBase {
       subtaskParams.paCollectorUuid = taskParams().paCollectorUuid;
       subtaskParams.mode = taskParams().mode;
       subtaskParams.paEndpointUuid = taskParams().paEndpointUuid;
+      subtaskParams.aeonIntegrationUuid = taskParams().aeonIntegrationUuid;
       RegisterUniverseWithPaCollector task = createTask(RegisterUniverseWithPaCollector.class);
       task.initialize(subtaskParams);
       task.setUserTaskUUID(getUserTaskUUID());

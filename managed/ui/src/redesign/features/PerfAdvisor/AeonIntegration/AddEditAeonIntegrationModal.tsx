@@ -1,4 +1,5 @@
 import { Box, Typography } from '@material-ui/core';
+import { useEffect, useRef } from 'react';
 import { FormProvider, useForm, useWatch } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
 import { useQueryClient } from 'react-query';
@@ -9,7 +10,6 @@ import {
   useCreateAeonIntegration,
   useEditAeonIntegration
 } from '../../../../v2/api/aeon-integration/aeon-integration';
-import { getListPerfAdvisorEndpointsQueryKey } from '../../../../v2/api/perf-advisor-endpoint/perf-advisor-endpoint';
 import { createErrorMessage } from '../../universe/universe-form/utils/helpers';
 import {
   AeonIntegration,
@@ -40,7 +40,7 @@ const FORM_FIELDS: Record<keyof FormValues, true> = {
   ingestUrl: true
 };
 
-/** The ingest URL YBA uses when none is set, as AeonIntegrationService.ingestUrl derives it. */
+/** YugabyteDB Aeon's ingest endpoint for a YBM URL, as AeonIntegrationService.defaultIngestUrl. */
 const derivedIngestUrl = (ybmUrl: string): string | null => {
   try {
     const host = new URL(ybmUrl.trim()).hostname;
@@ -60,32 +60,42 @@ export const AddEditAeonIntegrationModal = ({
   const integrationUuid = integration?.info?.uuid;
   const isEdit = !!integrationUuid;
 
+  const initialYbmUrl = integration?.spec?.ybm_url ?? 'https://cloud.yugabyte.com';
   const formMethods = useForm<FormValues>({
     defaultValues: {
       name: integration?.spec?.name ?? '',
-      ybmUrl: integration?.spec?.ybm_url ?? 'https://cloud.yugabyte.com',
+      ybmUrl: initialYbmUrl,
       // Never returned; on an edit an empty value keeps the stored key.
       serviceKey: '',
-      ingestUrl: integration?.spec?.ingest_url ?? ''
+      ingestUrl: integration?.spec?.ingest_url ?? derivedIngestUrl(initialYbmUrl) ?? ''
     },
     mode: 'onChange',
     reValidateMode: 'onChange'
   });
-  const { control, handleSubmit, setError } = formMethods;
+  const { control, handleSubmit, setError, getValues, setValue } = formMethods;
   const ybmUrl = useWatch({ control, name: 'ybmUrl' });
   const derived = derivedIngestUrl(ybmUrl ?? '');
 
+  // The ingest URL follows the YugabyteDB Aeon URL for as long as it is the one derived from it
+  // (or empty): the user pastes one URL, and a URL they typed in themselves is left alone.
+  const lastDerived = useRef(derivedIngestUrl(initialYbmUrl));
+  useEffect(() => {
+    const current = getValues('ingestUrl');
+    if (!current || current === lastDerived.current) {
+      setValue('ingestUrl', derived ?? '', { shouldValidate: true });
+    }
+    lastDerived.current = derived;
+  }, [derived, getValues, setValue]);
+
   const onSuccess = () => {
     queryClient.invalidateQueries(getListAeonIntegrationsQueryKey());
-    // The integration maintains an endpoint, which the Endpoints tab lists.
-    queryClient.invalidateQueries(getListPerfAdvisorEndpointsQueryKey());
     toast.success(isEdit ? t(`${I18N}.updated`) : t(`${I18N}.created`));
     onClose();
   };
 
   const onError = (e: any) => {
     // Most failures name a field: a service key YugabyteDB Aeon refused, a URL it cannot be reached
-    // on, or a name another integration or endpoint has.
+    // on, or a name another integration has.
     const structuredError = e?.response?.data?.error;
     if (structuredError && typeof structuredError === 'object') {
       Object.entries(structuredError).forEach(([field, messages]) => {
@@ -149,13 +159,7 @@ export const AddEditAeonIntegrationModal = ({
               {t(`${I18N}.name`)}
             </YBLabel>
             <Box flex={1}>
-              <YBInputField
-                control={control}
-                name="name"
-                fullWidth
-                rules={required}
-                helperText={t(`${I18N}.nameHelp`)}
-              />
+              <YBInputField control={control} name="name" fullWidth rules={required} />
             </Box>
           </Box>
 
@@ -201,12 +205,9 @@ export const AddEditAeonIntegrationModal = ({
                 control={control}
                 name="ingestUrl"
                 fullWidth
+                rules={required}
                 placeholder={derived ?? ''}
-                helperText={
-                  derived
-                    ? t(`${I18N}.ingestUrlHelp`, { derived })
-                    : t(`${I18N}.ingestUrlHelpNoDerived`)
-                }
+                helperText={t(`${I18N}.ingestUrlHelp`)}
               />
             </Box>
           </Box>

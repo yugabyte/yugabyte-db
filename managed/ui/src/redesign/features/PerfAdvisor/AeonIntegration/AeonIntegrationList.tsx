@@ -19,10 +19,6 @@ import {
   useListAeonIntegrations,
   useRotateAeonIntegrationKey
 } from '../../../../v2/api/aeon-integration/aeon-integration';
-import {
-  getListPerfAdvisorEndpointsQueryKey,
-  useListPerfAdvisorEndpoints
-} from '../../../../v2/api/perf-advisor-endpoint/perf-advisor-endpoint';
 import { AeonIntegration } from '../../../../v2/api/yugabyteDBAnywhereV2APIs.schemas';
 
 //styles
@@ -59,12 +55,9 @@ export const AeonIntegrationList = () => {
   const [deletedIntegration, setDeletedIntegration] = useState<AeonIntegration | null>(null);
 
   const { data: integrations = [], isLoading, isError } = useListAeonIntegrations();
-  // For how many universes send through each integration's endpoint.
-  const { data: endpoints = [], isLoading: isEndpointListLoading } = useListPerfAdvisorEndpoints();
 
   const invalidate = () => {
     queryClient.invalidateQueries(getListAeonIntegrationsQueryKey());
-    queryClient.invalidateQueries(getListPerfAdvisorEndpointsQueryKey());
   };
 
   const deleteIntegration = useDeleteAeonIntegration({
@@ -102,13 +95,9 @@ export const AeonIntegrationList = () => {
   if (isError) {
     return <YBErrorIndicator customErrorMessage={t('fetchFailed')} />;
   }
-  if (isLoading || isEndpointListLoading) {
+  if (isLoading) {
     return <YBLoading />;
   }
-
-  const universeCountByEndpoint = new Map(
-    endpoints.map((endpoint) => [endpoint.info?.uuid, endpoint.info?.universe_uuids?.length ?? 0])
-  );
 
   const rows: IntegrationRow[] = integrations.map((integration) => {
     const currentKey = integration.info?.ingest_keys?.find((key) => key.current);
@@ -119,7 +108,7 @@ export const AeonIntegrationList = () => {
       projectId: integration.info?.ybm_project_id ?? '',
       keyExpires: currentKey?.expiry_time ? new Date(currentKey.expiry_time).toLocaleString() : '',
       lastError: integration.info?.last_error ?? '',
-      universeCount: universeCountByEndpoint.get(integration.info?.perf_advisor_endpoint_uuid) ?? 0,
+      universeCount: integration.info?.universe_uuids?.length ?? 0,
       integration
     };
   });

@@ -394,6 +394,17 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
   @DeltaRetainLatest
   private UUID paEndpointUuid = null;
 
+  /**
+   * The Aeon integration this universe's collected data is forwarded to, set only for an ONLINE
+   * registration, and never together with {@link #paEndpointUuid}. Kept here for the same reasons.
+   */
+  @Getter
+  @Setter
+  @ApiModelProperty(value = "YbaApi Internal. Aeon integration UUID", required = false)
+  @YbaApi(visibility = YbaApiVisibility.INTERNAL, sinceYBAVersion = "2.33.0.0")
+  @DeltaRetainLatest
+  private UUID aeonIntegrationUuid = null;
+
   @Data
   public static class UniverseSettings {
     @ApiModelProperty public boolean expertMode = false;

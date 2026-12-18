@@ -29,7 +29,7 @@ public interface AeonIntegrationMapper {
 
   /** The integration as v2 returns it. The service key and the keys' tokens are never included. */
   default api.v2.models.AeonIntegration toV2(
-      AeonIntegration integration, String effectiveIngestUrl, UUID endpointUuid) {
+      AeonIntegration integration, List<UUID> universeUuids) {
     AeonIntegrationSpec spec = new AeonIntegrationSpec();
     spec.setName(integration.getName());
     spec.setYbmUrl(integration.getYbmUrl());
@@ -44,8 +44,7 @@ public interface AeonIntegrationMapper {
     info.setYbmAccountId(integration.getYbmAccountId());
     info.setYbmProjectId(integration.getYbmProjectId());
     info.setYbmIntegrationId(integration.getYbmIntegrationId());
-    info.setEffectiveIngestUrl(effectiveIngestUrl);
-    info.setPerfAdvisorEndpointUuid(endpointUuid);
+    info.setUniverseUuids(universeUuids);
     info.setIngestKeys(
         keys.stream()
             .map(

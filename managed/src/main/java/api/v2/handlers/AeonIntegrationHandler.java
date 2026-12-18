@@ -8,7 +8,7 @@ import com.google.inject.Inject;
 import com.yugabyte.yw.common.aeon.AeonIntegrationService;
 import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Customer;
-import com.yugabyte.yw.models.PerfAdvisorEndpoint;
+import com.yugabyte.yw.models.Universe;
 import java.util.List;
 import java.util.UUID;
 
@@ -52,10 +52,8 @@ public class AeonIntegrationHandler {
   }
 
   private api.v2.models.AeonIntegration toV2(AeonIntegration integration) {
-    PerfAdvisorEndpoint endpoint = service.endpointOf(integration);
     return AeonIntegrationMapper.INSTANCE.toV2(
         integration,
-        AeonIntegrationService.ingestUrl(integration),
-        endpoint == null ? null : endpoint.getUuid());
+        service.universesUsing(integration).stream().map(Universe::getUniverseUUID).toList());
   }
 }

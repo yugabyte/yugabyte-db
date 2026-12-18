@@ -119,13 +119,16 @@ paths:
         version 2026.2.0.0 that could change.</b></p>Connect to a YugabyteDB Anywhere
         integration in YugabyteDB Aeon with its service key. Mints
 
-        the first integration key, and creates the PA_ONLINE Perf Advisor Endpoint
-        the integration
+        the first integration key and probes the ingest endpoint with it from a collector,
+        so a
 
-        maintains, probing it from a collector, so a connection that cannot carry
-        data is an error
+        connection that cannot carry data is an error here. Register a universe in
+        online mode
 
-        here. Answers 503 when YugabyteDB Aeon cannot be reached.
+        against the integration to send its Perf Advisor data there. Answers 503 when
+        YugabyteDB
+
+        Aeon cannot be reached.
 
         '
       tags:
@@ -221,9 +224,12 @@ paths:
         service key must belong to the same YugabyteDB Aeon
 
         integration. The new settings are checked against YugabyteDB Aeon and the
-        endpoint probed
+        ingest endpoint
 
-        before they are stored, then pushed to every collector already using the endpoint.
+        probed before they are stored, then pushed to every collector already using
+        the
+
+        integration.
 
         '
       tags:
@@ -261,12 +267,12 @@ paths:
       summary: Delete an Aeon integration
       description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
         version 2026.2.0.0 that could change.</b></p>Disconnect an Aeon integration:
-        delete its Perf Advisor Endpoint and revoke its integration
+        remove it from the collectors and revoke its integration
 
         keys. Refused with 409 while any universe is registered in online mode against
-        its endpoint,
+        it, and the
 
-        and the universes are named in the error.
+        universes are named in the error.
 
         '
       tags:
@@ -277,7 +283,7 @@ paths:
         '404':
           description: Not found
         '409':
-          description: Universes still use the integration's endpoint
+          description: Universes still use the integration
         '500':
           description: Server error
       security:
@@ -320,15 +326,15 @@ paths:
       summary: Replace an Aeon integration's integration key
       description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
         version 2026.2.0.0 that could change.</b></p>Mint a new integration key now,
-        push it to every collector using the integration''s endpoint,
+        push it to every collector using the integration, and
 
-        and revoke the old key once they all have it. YugabyteDB Anywhere also does
-        this by itself
+        revoke the old key once they all have it. YugabyteDB Anywhere also does this
+        by itself once
 
-        once half of a key''s lifetime has passed. When a collector could not be given
-        the new key,
+        half of a key''s lifetime has passed. When a collector could not be given
+        the new key, the old
 
-        the old key is kept and last_error says so.
+        key is kept and last_error says so.
 
         '
       tags:
@@ -2541,8 +2547,6 @@ paths:
           description: Invalid input
         '404':
           description: Not found
-        '409':
-          description: The endpoint is maintained by an Aeon integration
         '500':
           description: Server error
       security:
@@ -2579,8 +2583,6 @@ paths:
           description: Invalid input
         '404':
           description: Not found
-        '409':
-          description: The endpoint is maintained by an Aeon integration
         '500':
           description: Server error
       security:
@@ -6228,12 +6230,7 @@ components:
       - ybm_url
       properties:
         name:
-          description: 'Name of the integration, unique per customer. Also the name
-            of the Perf Advisor Endpoint the
-
-            integration maintains, so it must not be taken by another endpoint.
-
-            '
+          description: Name of the integration, unique per customer.
           type: string
           example: aeon-prod
           maxLength: 255
@@ -6242,13 +6239,13 @@ components:
           type: string
           example: https://cloud.yugabyte.com
         ingest_url:
-          description: 'URL collectors push data to. Unset to use YugabyteDB Aeon''s
+          description: 'URL collectors push data to. Defaults to YugabyteDB Aeon''s
             ingest endpoint, the host of
 
-            ybm_url with "ingest." in front. Set it to reach YugabyteDB Aeon some
-            other way, such as
+            ybm_url with "ingest." in front, which is also what it reads back as.
+            Set it to reach
 
-            through a private endpoint.
+            YugabyteDB Aeon some other way, such as through a private endpoint.
 
             '
           type: string
@@ -6341,20 +6338,17 @@ components:
           type: string
           format: uuid
           readOnly: true
-        effective_ingest_url:
-          description: Where collectors push data to, from ingest_url or derived from
-            ybm_url.
-          type: string
-          readOnly: true
-        perf_advisor_endpoint_uuid:
-          description: 'The Perf Advisor Endpoint the integration maintains. Register
-            a universe in online mode
+        universe_uuids:
+          description: 'Universes registered in online mode against this integration,
+            which send their Perf Advisor
 
-            against it to send its Perf Advisor data to YugabyteDB Aeon.
+            data to YugabyteDB Aeon through it.
 
             '
-          type: string
-          format: uuid
+          type: array
+          items:
+            type: string
+            format: uuid
           readOnly: true
         ingest_keys:
           description: The integration keys YugabyteDB Anywhere holds, oldest first.
@@ -9184,16 +9178,6 @@ components:
           type: string
           format: uuid
           readOnly: true
-        aeon_integration_uuid:
-          description: 'The Aeon integration that maintains this endpoint. Such an
-            endpoint can only be changed or
-
-            deleted through its integration. Unset for an endpoint a user configured.
-
-            '
-          type: string
-          format: uuid
-          readOnly: true
         universe_uuids:
           description: Universes currently registered in online mode against this
             endpoint.
@@ -9225,10 +9209,10 @@ components:
         differ only in which values are valid, so this selects validation rather than
         the shape of the
 
-        configuration. PA_ONLINE is YugabyteDB Aeon''s Perf Advisor, and an endpoint
-        of that type is
+        configuration. PA_ONLINE is reserved for the Yugabyte-hosted service and is
+        rejected until that
 
-        created by adding an Aeon integration rather than through this API.
+        exists.
 
         '
       type: string
@@ -9268,17 +9252,13 @@ components:
           enum:
           - NONE
           - BASIC
-          - TOKEN
         username:
           description: Username. Required for BASIC.
           type: string
           example: byoc-metrics-writer
         password:
-          description: 'Password. Required for BASIC. For TOKEN, the bearer token,
-            which only an Aeon integration''s
-
-            endpoint carries. Read back masked, and a masked value sent on an edit
-            keeps the
+          description: 'Password. Required for BASIC. Read back masked, and a masked
+            value sent on an edit keeps the
 
             stored password rather than overwriting it.
 

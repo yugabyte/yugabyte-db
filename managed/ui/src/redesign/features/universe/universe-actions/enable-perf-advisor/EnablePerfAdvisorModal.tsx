@@ -5,8 +5,14 @@ import { useDispatch } from 'react-redux';
 import { Trans, useTranslation } from 'react-i18next';
 import { toast } from 'react-toastify';
 import { AlertVariant, YBAlert, YBModal, YBRadioGroup, YBSelect } from '../../../../components';
-import { PaRegistrationMode, PerfAdvisorAPI, QUERY_KEY } from '../../../PerfAdvisor/api';
+import {
+  PaOnlineDestination,
+  PaRegistrationMode,
+  PerfAdvisorAPI,
+  QUERY_KEY
+} from '../../../PerfAdvisor/api';
 import { useListPerfAdvisorEndpoints } from '../../../../../v2/api/perf-advisor-endpoint/perf-advisor-endpoint';
+import { useListAeonIntegrations } from '../../../../../v2/api/aeon-integration/aeon-integration';
 import { Universe } from '../../universe-form/utils/dto';
 import { PerfAdvisorModalIntention } from '../../../../../redesign/helpers/constants';
 import { fetchUniverseInfo, fetchUniverseInfoResponse } from '../../../../../actions/universe';
@@ -51,14 +57,36 @@ export const EnablePerfAdvisorModal = ({
     paModalIntention === PerfAdvisorModalIntention.DISABLE_ADVANCED_OBSERVABILITY_ONLY;
 
   const [mode, setMode] = useState<PaRegistrationMode>(PaRegistrationMode.BASIC);
-  const [paEndpointUuid, setPaEndpointUuid] = useState<string>('');
+  // The selected destination as "<kind>:<uuid>", so one select can offer both kinds.
+  const [destinationKey, setDestinationKey] = useState<string>('');
 
-  // Online mode needs a destination to pick, and there is nothing to offer until one is configured
-  // under Integrations -> Perf Advisor -> Endpoints.
-  const { data: endpoints = [] } = useListPerfAdvisorEndpoints(undefined, {
+  // Online mode needs a destination to pick: an Aeon integration, or a Perf Advisor endpoint for
+  // BYOC. There is nothing to offer until one is configured under Integrations -> Perf Advisor.
+  const destinationQuery = {
     query: { enabled: isPaOnlineModeEnabled && open && !isUniverseRegisteredToPA }
-  });
-  const canSelectOnline = isPaOnlineModeEnabled && endpoints.length > 0;
+  };
+  const { data: integrations = [] } = useListAeonIntegrations(destinationQuery);
+  const { data: endpoints = [] } = useListPerfAdvisorEndpoints(undefined, destinationQuery);
+  const destinations: (PaOnlineDestination & { label: string })[] = [
+    ...integrations.map((integration) => ({
+      kind: 'aeon' as const,
+      uuid: integration.info?.uuid ?? '',
+      label: t('universeActions.paUniverseStatus.destinationAeon', {
+        name: integration.spec?.name
+      })
+    })),
+    ...endpoints.map((endpoint) => ({
+      kind: 'endpoint' as const,
+      uuid: endpoint.info?.uuid ?? '',
+      label: t('universeActions.paUniverseStatus.destinationEndpoint', {
+        name: endpoint.spec?.name
+      })
+    }))
+  ];
+  const selectedDestination = destinations.find(
+    (destination) => `${destination.kind}:${destination.uuid}` === destinationKey
+  );
+  const canSelectOnline = isPaOnlineModeEnabled && destinations.length > 0;
 
   const handleTaskSuccess = (resp: any) => {
     setTimeout(() => {
@@ -77,12 +105,12 @@ export const EnablePerfAdvisorModal = ({
   };
 
   const registerUniverse = useMutation(
-    (payload: { mode: PaRegistrationMode; paEndpointUuid?: string }) =>
+    (payload: { mode: PaRegistrationMode; destination?: PaOnlineDestination }) =>
       PerfAdvisorAPI.attachUniverseToPerfAdvisor(
         paUuid,
         universeData.universeUUID,
         payload.mode,
-        payload.paEndpointUuid
+        payload.destination
       ),
     {
       onSuccess: (resp: any) => {
@@ -122,7 +150,7 @@ export const EnablePerfAdvisorModal = ({
     } else {
       await registerUniverse.mutateAsync({
         mode,
-        paEndpointUuid: mode === PaRegistrationMode.ONLINE ? paEndpointUuid : undefined
+        destination: mode === PaRegistrationMode.ONLINE ? selectedDestination : undefined
       });
     }
     onClose();
@@ -230,14 +258,17 @@ export const EnablePerfAdvisorModal = ({
             {t('universeActions.paUniverseStatus.onlineDestinationLabel')}
           </Typography>
           <YBSelect
-            value={paEndpointUuid}
-            onChange={(event) => setPaEndpointUuid(event.target.value as string)}
+            value={destinationKey}
+            onChange={(event) => setDestinationKey(event.target.value as string)}
             fullWidth
-            data-testid="EnablePerfAdvisorModal-Endpoint"
+            data-testid="EnablePerfAdvisorModal-Destination"
           >
-            {endpoints.map((endpoint) => (
-              <MenuItem key={endpoint.info?.uuid} value={endpoint.info?.uuid}>
-                {endpoint.spec?.name}
+            {destinations.map((destination) => (
+              <MenuItem
+                key={`${destination.kind}:${destination.uuid}`}
+                value={`${destination.kind}:${destination.uuid}`}
+              >
+                {destination.label}
               </MenuItem>
             ))}
           </YBSelect>
@@ -251,7 +282,7 @@ export const EnablePerfAdvisorModal = ({
 
   // Online mode without a destination is rejected by the API, so don't let it be submitted.
   const isSubmitDisabled =
-    !isUniverseRegisteredToPA && mode === PaRegistrationMode.ONLINE && !paEndpointUuid;
+    !isUniverseRegisteredToPA && mode === PaRegistrationMode.ONLINE && !selectedDestination;
 
   return (
     <YBModal

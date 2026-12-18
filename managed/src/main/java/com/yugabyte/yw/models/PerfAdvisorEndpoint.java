@@ -96,13 +96,6 @@ public class PerfAdvisorEndpoint extends Model {
   @ApiModelProperty(value = "YugabyteDB Managed project ID, for a BYOC gateway destination")
   private String ybmProjectId;
 
-  /**
-   * The Aeon integration that maintains this endpoint, which only that integration may change. Null
-   * for an endpoint a user configured.
-   */
-  @ApiModelProperty(value = "Aeon integration that manages this endpoint", accessMode = READ_ONLY)
-  private UUID aeonIntegrationUuid;
-
   @JsonFormat(shape = JsonFormat.Shape.STRING, pattern = "yyyy-MM-dd'T'HH:mm:ss'Z'")
   @ApiModelProperty(
       value = "Creation timestamp",

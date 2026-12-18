@@ -4,8 +4,8 @@ description: |
 
   What kind of destination a Perf Advisor Endpoint points at. The kinds carry the same fields and
   differ only in which values are valid, so this selects validation rather than the shape of the
-  configuration. PA_ONLINE is YugabyteDB Aeon's Perf Advisor, and an endpoint of that type is
-  created by adding an Aeon integration rather than through this API.
+  configuration. PA_ONLINE is reserved for the Yugabyte-hosted service and is rejected until that
+  exists.
 type: string
 enum:
   - BYOC
