@@ -25,10 +25,16 @@ import org.yb.YBParameterizedTestRunner;
  * leaves stale shows up in its probe.
  */
 @RunWith(value = YBParameterizedTestRunner.class)
-public class TestPgSubscriptionConsistencyIndexes extends BasePgSubscriptionConsistencyTest {
+public class TestPgSubscriptionConsistencyIndexes
+    extends BasePgSubscriptionSchemaConsistencyTest {
 
-  public TestPgSubscriptionConsistencyIndexes(String replicaIdentity, boolean bufferWrites) {
-    super(replicaIdentity, bufferWrites);
+  public TestPgSubscriptionConsistencyIndexes(String replicaIdentity, String applyMode) {
+    super(replicaIdentity, applyMode);
+  }
+
+  protected TestPgSubscriptionConsistencyIndexes(boolean pgPublisher, String replicaIdentity,
+                                                 String applyMode) {
+    super(pgPublisher, replicaIdentity, applyMode);
   }
 
   @Test

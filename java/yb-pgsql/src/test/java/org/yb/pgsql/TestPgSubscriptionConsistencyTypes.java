@@ -24,10 +24,16 @@ import org.yb.YBParameterizedTestRunner;
  * large values.  NULLs, numeric and float8 edge values and multi-row UPDATEs are in all of them.
  */
 @RunWith(value = YBParameterizedTestRunner.class)
-public class TestPgSubscriptionConsistencyTypes extends BasePgSubscriptionConsistencyTest {
+public class TestPgSubscriptionConsistencyTypes
+    extends BasePgSubscriptionSchemaConsistencyTest {
 
-  public TestPgSubscriptionConsistencyTypes(String replicaIdentity, boolean bufferWrites) {
-    super(replicaIdentity, bufferWrites);
+  public TestPgSubscriptionConsistencyTypes(String replicaIdentity, String applyMode) {
+    super(replicaIdentity, applyMode);
+  }
+
+  protected TestPgSubscriptionConsistencyTypes(boolean pgPublisher, String replicaIdentity,
+                                               String applyMode) {
+    super(pgPublisher, replicaIdentity, applyMode);
   }
 
   @Test
@@ -35,7 +41,7 @@ public class TestPgSubscriptionConsistencyTypes extends BasePgSubscriptionConsis
     runMatrix(tables());
   }
 
-  /** The tables, which also run in a colocated database (TestPgSubscriptionConsistencyColocated). */
+  /** The tables, which also run in a colocated database (Colocated). */
   static List<Table> tables() {
     return Arrays.asList(wideTypes(), typeKeys(), numericKeys(), numericScale(), largeValues());
   }
@@ -45,7 +51,8 @@ public class TestPgSubscriptionConsistencyTypes extends BasePgSubscriptionConsis
     return "INSERT INTO ty (k, j, js, ts, u, m, b, vb, x, ci, h, e, d, c, ai, at, r, tr, n, f8, "
         + "by, pt, ln, ls, bx, pa, pg, cr) "
         + "SELECT i, "
-        + "jsonb_build_object('a', i, 'b', ARRAY[i, i + 1], 'c', jsonb_build_object('d', 'x' || i)), "
+        + "jsonb_build_object('a', i, 'b', ARRAY[i, i + 1], "
+        + "                   'c', jsonb_build_object('d', 'x' || i)), "
         + "json_build_object('a', i, 'z', 'y'), "
         + "to_tsvector('english', 'row number ' || i || ' jumps over the lazy dog'), "
         + "md5(i::text)::uuid, "
@@ -139,7 +146,6 @@ public class TestPgSubscriptionConsistencyTypes extends BasePgSubscriptionConsis
     return new Table("typk")
         .ddl("CREATE TABLE typk (u uuid, e mood, d posint, val text, "
              + "PRIMARY KEY (u, e ASC, d DESC))")
-        .orderBy("u, e, d")
         .preload(series(rows, 1, 40))
         .stream(series(rows, 41, 50),
                 "UPDATE typk SET e = 'happy' WHERE d % 6 = 1 AND e <> 'happy'",
@@ -153,7 +159,6 @@ public class TestPgSubscriptionConsistencyTypes extends BasePgSubscriptionConsis
   static Table numericKeys() {
     return new Table("numk")
         .ddl("CREATE TABLE numk (n numeric, f float8, val text, PRIMARY KEY (n ASC, f DESC))")
-        .orderBy("n, f")
         .preload("INSERT INTO numk SELECT n::numeric, f::float8, n || '/' || f "
                  + "FROM unnest(ARRAY['-1e+120', '-123456789012345678901234567890.123456789', "
                  + "'-1', '-1e-30', '0', '1e-30', '0.1', '1', '12345678901234567890', "

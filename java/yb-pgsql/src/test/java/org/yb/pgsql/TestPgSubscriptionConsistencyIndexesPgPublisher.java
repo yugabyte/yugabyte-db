@@ -28,19 +28,13 @@ import org.yb.YBParameterizedTestRunner;
 public class TestPgSubscriptionConsistencyIndexesPgPublisher
     extends TestPgSubscriptionConsistencyIndexes {
 
-  public TestPgSubscriptionConsistencyIndexesPgPublisher(String replicaIdentity,
-                                                        boolean bufferWrites) {
-    super(replicaIdentity, bufferWrites);
+  public TestPgSubscriptionConsistencyIndexesPgPublisher(String replicaIdentity, String applyMode) {
+    super(true, replicaIdentity, applyMode);
   }
 
-  @Parameterized.Parameters(name = "{0}_buffer_{1}")
-  public static List<Object[]> modes() {
-    return postgresModes();
-  }
-
-  @Override
-  protected boolean postgresPublisher() {
-    return true;
+  @Parameterized.Parameters(name = "{0}_{1}")
+  public static List<Object[]> consistencyParameters() {
+    return pgPublisherParameters();
   }
 
   @Test
