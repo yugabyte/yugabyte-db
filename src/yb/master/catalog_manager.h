@@ -1192,7 +1192,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // returned true). Under such a lock this is equivalent to CheckIsLeaderAndReady.
   Status CheckLeaderRoleAndReadyTerm() const REQUIRES_SHARED(leader_mutex_);
 
-  Status IsEpochValid(const LeaderEpoch& epoch) const;
+  Status IsEpochValid(const LeaderEpoch& epoch) const override;
 
   auto GetValidateEpochFunc() const {
     return std::bind(&CatalogManager::IsEpochValid, this, std::placeholders::_1);

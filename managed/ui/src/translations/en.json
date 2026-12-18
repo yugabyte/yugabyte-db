@@ -936,7 +936,7 @@
           "ybAdminCommands": "yb-admin Commands"
         },
         "sensitiveTooltip": {
-          "coreFiles": "Process core dumps are memory dumps and cannot be redacted. They may contain application data, credentials, or other sensitive information that was present in memory when the dump was created.\n\nUse customize bundle if you want to exclude core dumps.",
+          "coreFiles": "Process core dumps are memory dumps and cannot be redacted. They may contain application data, credentials, or other sensitive information that was present in memory when the dump was created.\n\nTo exclude core dumps, select <bold>Customize</bold>.",
           "pgAuditLogs": "PG audit logs can include SQL statement text and, depending on your audit configuration, parameter values. They are collected without filtering or redaction, so they may contain sensitive application or customer data. Review them before sharing."
         },
         "share": {
@@ -3477,6 +3477,10 @@
             "redHatOpenShift": "Red Hat OpenShift",
             "managedK8s": "Managed Kubernetes Service",
             "onPrem": "On-Premises Datacenters"
+          },
+          "onPrem": {
+            "ynpManagedProviderTitle": "On-Premises Configuration Details",
+            "ynpManagedProviderInfoBanner": "This provider is created and managed by the On-premises Node Provisioning Script, so its configuration is read-only."
           }
         },
         "backup": {

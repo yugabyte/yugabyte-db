@@ -312,6 +312,14 @@ class XClusterDBScopedTest : public XClusterYsqlTestBase {
     return result;
   }
 
+  // Waits until searches of the target see the deletions of the vectors replaced on the source.
+  // TODO(#40776): the deletions are at the hybrid times the target applied them at, which the safe
+  // time the first wait reaches may precede.
+  Status WaitForVectorDeletionsVisible() {
+    RETURN_NOT_OK(WaitForSafeTimeToAdvanceToNow());
+    return WaitForSafeTimeToAdvanceToNow();
+  }
+
   void TestNonTransactionalVectorUpdates();
 
   // Checks that the target wrote nothing to the vector reverse mapping of vec_tbl.
@@ -1266,7 +1274,7 @@ void XClusterDBScopedAutomaticModeTest::TestVectorIndexUpdatesWithDifferentTable
   for (int id = 142; id < kNumRows; id += 2) {
     ASSERT_OK(p_conn.ExecuteFormat("$0 WHERE id = $1", kMove, id));
   }
-  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(WaitForVectorDeletionsVisible());
 
   ASSERT_EQ(AsString(ASSERT_RESULT(WrongVectorSearches(p_conn, kNumRows))), "[]");
   auto stale_ids = ASSERT_RESULT(WrongVectorSearches(c_conn, kNumRows));
@@ -1308,7 +1316,7 @@ void XClusterDBScopedTest::CheckNoReverseMappingOnTarget() {
 
 // A table which writes no reverse mapping sends the replaced vector ids in delete_vector_ids too.
 // Every target tablet holding rows of the batch has to mark the vector deletion, or its searches
-// skip the row check and return rows at the vectors left in the index.
+// skip the filter and return rows at the vectors left in the index.
 TEST_F_EX(XClusterDBScopedTest, VectorIndexStoredPayloadUpdatesWithDifferentTabletLayouts,
           XClusterDBScopedAutomaticModeTest) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
@@ -1359,7 +1367,7 @@ void XClusterDBScopedTest::TestNonTransactionalVectorUpdates() {
         "UPDATE vec_tbl SET embedding = '[$0, $1, $1]' WHERE id = $1", id + 1000, id));
   }
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_simulated_lag_ms) = 0;
-  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_OK(WaitForVectorDeletionsVisible());
 
   // Returns the even rows whose search for [id + shift, id, id] does not find them first.
   auto rows_not_found = [&c_conn](int32_t shift) -> Result<std::vector<int32_t>> {
