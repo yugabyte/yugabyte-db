@@ -91,7 +91,9 @@ A community guide must do the following:
 
 1. Say what the tool costs, in the introduction, if it is a paid product or if any component the guide installs needs a paid license for some users.
 
-1. Pin a version in every install command. For example, use `image:2.3.0` and `package==1.2.3`, not `image:latest`, `uvx package`, or `npx package` without a version, and never `curl ... | sh`. Name the version the guide was written against.
+1. Name the version of the tool the guide was written for, for example "This guide was last updated for Example Studio 1.2.0." A hosted service doesn't need a version.
+
+1. Pin a version in commands that download and run code straight from a registry or URL, such as `pip`, `uvx`, `npx`, and `docker run`. For example, use `image:2.3.0` and `package==1.2.3`, not `image:latest`, or `uvx package` and `npx package` without a version. Never use `curl ... | sh`. Desktop applications installed through an operating system package manager, such as winget, Homebrew, Snap, or apt, don't need a pinned version.
 
 1. For a hosted tool, say how it meets the YugabyteDB Aeon TLS requirement and which IP addresses to add to the allow list.
 

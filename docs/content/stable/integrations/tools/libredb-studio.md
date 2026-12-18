@@ -15,7 +15,7 @@ type: docs
 
 {{< readfile "/stable/integrations/tools/include-community-note.md" >}}
 
-[LibreDB Studio](https://libredb.org) is an open source (MIT licensed) SQL IDE that runs in a browser. Unlike a desktop client, it is deployed next to your database as a container, a Helm chart, an OpenShift operator, or an npm package. Because YugabyteDB is PostgreSQL-compatible, LibreDB Studio connects to YugabyteDB YSQL using the PostgreSQL wire protocol, the same way it connects to PostgreSQL itself. This guide was contributed by the LibreDB Studio maintainers.
+[LibreDB Studio](https://libredb.org) is an open source (MIT licensed) SQL IDE that runs in a browser. Unlike a desktop client, it is deployed next to your database as a container, a Helm chart, an OpenShift operator, or an npm package. Because YugabyteDB is PostgreSQL-compatible, LibreDB Studio connects to YugabyteDB YSQL using the PostgreSQL wire protocol, the same way it connects to PostgreSQL itself. This guide was contributed by the LibreDB Studio maintainers, and was last updated for LibreDB Studio 0.15.0.
 
 ![LibreDB Studio query editor connected to YugabyteDB](/images/develop/tools/libredb-studio/libredb-studio-query-editor.png)
 
@@ -30,7 +30,7 @@ A table that has not yet been analyzed, such as a small or rarely-written lookup
 LibreDB Studio is not a desktop download. Run it as a container, replacing the version with the [release](https://github.com/libredb/libredb-studio/releases) you want:
 
 ```sh
-docker run -p 3000:3000 ghcr.io/libredb/libredb-studio:2.3.0
+docker run -p 3000:3000 ghcr.io/libredb/libredb-studio:0.15.0
 ```
 
 Helm chart, OpenShift operator, and npm package installs are also available. See the [LibreDB Studio documentation](https://github.com/libredb/libredb-studio) for details.
