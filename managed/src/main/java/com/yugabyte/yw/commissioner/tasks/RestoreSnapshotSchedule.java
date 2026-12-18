@@ -5,12 +5,14 @@ import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.tasks.subtasks.xcluster.FetchXClusterSafetime;
+import com.yugabyte.yw.common.RedactingService;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.operator.OperatorStatusUpdater;
 import com.yugabyte.yw.common.operator.OperatorStatusUpdaterFactory;
 import com.yugabyte.yw.common.services.config.YbClientConfig;
 import com.yugabyte.yw.common.services.config.YbClientConfigFactory;
 import com.yugabyte.yw.forms.RestoreSnapshotScheduleParams;
+import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import java.time.Duration;
 import java.util.List;
@@ -72,6 +74,11 @@ public class RestoreSnapshotSchedule extends UniverseTaskBase {
           "Restoring to the xCluster safetime of namespace {}: {}",
           taskParams().xClusterSafetimeNamespaceId,
           taskParams().restoreTimeInMillis);
+      // The subtask was saved when it was created, before the safetime was fetched. Save it again
+      // for its stored params to show the time it restores to.
+      TaskInfo.updateInTxn(
+          getTaskUUID(),
+          tf -> tf.setTaskParams(RedactingService.filterSecretFieldsForStorage(getTaskParams())));
     }
 
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());

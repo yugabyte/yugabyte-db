@@ -542,6 +542,16 @@ public class FailoverDrConfigTest extends CommissionerBaseTest {
     assertTrue(
         "FetchXClusterSafetime must precede RestoreSnapshotSchedule",
         fetchSafetimeIdx < restoreIdx);
+    // The restore subtask is saved before the safetime is fetched, and must be saved again with
+    // the time it restored to.
+    TaskInfo restoreSubTask =
+        taskInfo.getSubTasks().stream()
+            .filter(subTask -> subTask.getTaskType() == TaskType.RestoreSnapshotSchedule)
+            .findFirst()
+            .orElseThrow();
+    assertEquals(
+        TimeUnit.MICROSECONDS.toMillis(safetimeAfterPauseUs),
+        restoreSubTask.getTaskParams().get("restoreTimeInMillis").asLong());
     assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
     assertUniversesUnlocked();
   }
