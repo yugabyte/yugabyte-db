@@ -53,7 +53,7 @@ To enable parallel query in v2025.2.2 through v2026.1, set the following paramet
 - `yb_enable_parallel_append`: `true`.
 - `yb_parallel_range_rows`: a value other than 0 (10000 recommended).
 - `yb_enable_parallel_scan_colocated`: `true` (the default in v2026.1.1 and later).
-- `yb_enable_parallel_scan_hash_sharded`, and/or `yb_enable_parallel_scan_range_sharded`: `true` (v2025.2.3 and later only; Early Access).
+- `yb_enable_parallel_scan_hash_sharded`, and/or `yb_enable_parallel_scan_range_sharded`: `true` (v2025.2.3 and later only).
 
 To enable parallel query in v2025.2.1 and earlier, set the following parameters:
 
