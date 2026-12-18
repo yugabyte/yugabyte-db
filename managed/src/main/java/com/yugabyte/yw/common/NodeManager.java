@@ -48,6 +48,7 @@ import com.yugabyte.yw.commissioner.tasks.subtasks.ReplaceRootVolume;
 import com.yugabyte.yw.commissioner.tasks.subtasks.ResumeServer;
 import com.yugabyte.yw.commissioner.tasks.subtasks.RunHooks;
 import com.yugabyte.yw.commissioner.tasks.subtasks.TransferXClusterCerts;
+import com.yugabyte.yw.commissioner.tasks.subtasks.UpdateMetadataSshKeys;
 import com.yugabyte.yw.commissioner.tasks.subtasks.UpdateMountedDisks;
 import com.yugabyte.yw.commissioner.tasks.subtasks.check.CheckCertificateConfig;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
@@ -202,7 +203,8 @@ public class NodeManager extends DevopsBase {
     Wait_For_Connection,
     Hard_Reboot,
     Manage_Otel_Collector,
-    Verify_Certs
+    Verify_Certs,
+    Update_Metadata_Ssh_Keys
   }
 
   public enum CertRotateAction {
@@ -2434,6 +2436,28 @@ public class NodeManager extends DevopsBase {
             }
           }
           addInstanceTags(universe, userIntent, nodeTaskParam, provider, commandArgs);
+          break;
+        }
+      case Update_Metadata_Ssh_Keys:
+        {
+          if (!(nodeTaskParam instanceof UpdateMetadataSshKeys.Params)) {
+            throw new RuntimeException("NodeTaskParams is not UpdateMetadataSshKeys.Params");
+          }
+          UpdateMetadataSshKeys.Params taskParam = (UpdateMetadataSshKeys.Params) nodeTaskParam;
+          if (StringUtils.isNotBlank(taskParam.addPublicKey)) {
+            commandArgs.add("--add_public_key");
+            commandArgs.add(taskParam.addPublicKey.trim());
+            commandArgs.add("--ssh_user");
+            commandArgs.add(taskParam.sshUser);
+            if (StringUtils.isNotBlank(taskParam.oldPublicKey)) {
+              commandArgs.add("--old_public_key");
+              commandArgs.add(taskParam.oldPublicKey.trim());
+            }
+          }
+          if (StringUtils.isNotBlank(taskParam.removePublicKey)) {
+            commandArgs.add("--remove_public_key");
+            commandArgs.add(taskParam.removePublicKey.trim());
+          }
           break;
         }
       case Verify_Node_SSH_Access:

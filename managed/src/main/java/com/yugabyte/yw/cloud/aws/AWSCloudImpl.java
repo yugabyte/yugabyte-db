@@ -1775,6 +1775,12 @@ public class AWSCloudImpl implements CloudAPI {
     return Optional.of(CloudAPI.NodeDiskSpec.mergeDataDisks(instanceType, perVolume));
   }
 
+  /** The key pair the node's instance was launched with, or null if it has none. */
+  public String getLaunchKeyPairName(Provider provider, NodeDetails node) {
+    Ec2Client ec2Client = getEC2Client(provider, node.cloudInfo.region);
+    return describeInstance(ec2Client, resolveInstanceId(ec2Client, node)).keyName();
+  }
+
   private String resolveInstanceId(Ec2Client ec2Client, NodeDetails node) {
     if (StringUtils.isNotBlank(node.cloudInfo.id)) {
       return node.cloudInfo.id;

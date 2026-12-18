@@ -41,6 +41,7 @@ STARTUP_SCRIPT_META_KEY = "startup-script"
 SERVER_TYPE_META_KEY = "server_type"
 SSH_KEYS_META_KEY = "ssh-keys"
 BLOCK_PROJECT_SSH_KEY = "block-project-ssh-keys"
+OS_LOGIN_META_KEY = "enable-oslogin"
 
 META_KEYS = [STARTUP_SCRIPT_META_KEY, SERVER_TYPE_META_KEY, SSH_KEYS_META_KEY]
 
@@ -1289,6 +1290,95 @@ class GoogleCloudAdmin():
             instance=instance['name'],
             body={'fingerprint': metadata.get('fingerprint'), 'items': current_items}
         ).execute(), zone=args.zone)
+
+    def _get_instance_metadata(self, zone, instance_name):
+        return self.compute.instances().get(
+            project=self.project, zone=zone, instance=instance_name).execute().get("metadata", {})
+
+    def _set_instance_metadata(self, zone, instance_name, metadata, items):
+        # The fingerprint makes GCP reject the write if the metadata changed since it was read.
+        self.waiter.wait(self.compute.instances().setMetadata(
+            project=self.project,
+            zone=zone,
+            instance=instance_name,
+            body={"fingerprint": metadata.get("fingerprint"), "items": items}
+        ).execute(), zone=zone)
+
+    @staticmethod
+    def _is_os_login_enabled(items):
+        item = next((i for i in items if i.get("key") == OS_LOGIN_META_KEY), None)
+        return item is not None and str(item.get("value", "")).lower() == "true"
+
+    @staticmethod
+    def _ssh_key_entries(items):
+        """Returns the ssh-keys item (or None) and its (user, key type and data) entries."""
+        item = next((i for i in items if i.get("key") == SSH_KEYS_META_KEY), None)
+        entries = []
+        for line in (item.get("value") or "").splitlines() if item is not None else []:
+            user, sep, key = line.partition(":")
+            entries.append((user.strip(), key.split()[:2]) if sep else (None, None))
+        return item, entries
+
+    def add_metadata_ssh_key(self, zone, instance_name, public_key, ssh_user, old_public_key=None):
+        """Adds public_key to the instance's ssh-keys metadata during an access key rotation.
+
+        The guest agent installs ssh-keys onto every boot disk the instance gets, including a new
+        one from a VM image upgrade, so the metadata has to follow the rotation. The key is added
+        for each user that has old_public_key, or for ssh_user if none does.
+        """
+        metadata = self._get_instance_metadata(zone, instance_name)
+        items = metadata.get("items", [])
+        if self._is_os_login_enabled(items):
+            # OS Login ignores ssh-keys, and this release does not manage OS Login profiles.
+            logging.warning("[app] {} uses OS Login; not adding the new key to ssh-keys"
+                            .format(instance_name))
+            return
+
+        item, entries = self._ssh_key_entries(items)
+        old_key = old_public_key.split()[:2] if old_public_key else None
+        users = [u for u, k in entries if old_key and k == old_key]
+        if not users:
+            users = [ssh_user]
+        new_key = public_key.split()[:2]
+        lines = item["value"].splitlines() if item is not None and item.get("value") else []
+        added = []
+        for user in dict.fromkeys(users):
+            if (user, new_key) not in entries:
+                lines.append("{}:{} {}".format(user, " ".join(new_key), user))
+                added.append(user)
+        if not added:
+            logging.info("[app] ssh-keys of {} already has the key".format(instance_name))
+            return
+        if item is None:
+            items.append({"key": SSH_KEYS_META_KEY, "value": "\n".join(lines)})
+        else:
+            item["value"] = "\n".join(lines)
+        logging.info("[app] Adding the key for {} to ssh-keys of {}".format(
+            ", ".join(added), instance_name))
+        self._set_instance_metadata(zone, instance_name, metadata, items)
+
+    def remove_metadata_ssh_key(self, zone, instance_name, public_key):
+        """Removes every ssh-keys entry with public_key from the instance's metadata.
+
+        On a running instance the guest agent then removes the keys it installed for them.
+        """
+        metadata = self._get_instance_metadata(zone, instance_name)
+        items = metadata.get("items", [])
+        if self._is_os_login_enabled(items):
+            logging.warning("[app] {} uses OS Login; not removing the old key from ssh-keys"
+                            .format(instance_name))
+            return
+
+        item, entries = self._ssh_key_entries(items)
+        old_key = public_key.split()[:2]
+        if item is None or not any(k == old_key for _, k in entries):
+            logging.info("[app] ssh-keys of {} does not have the old key".format(instance_name))
+            return
+        lines = [line for line, (_, k) in zip(item["value"].splitlines(), entries)
+                 if k != old_key]
+        item["value"] = "\n".join(lines)
+        logging.info("[app] Removing the old key from ssh-keys of {}".format(instance_name))
+        self._set_instance_metadata(zone, instance_name, metadata, items)
 
     def modify_tags(self, args, instance, tags_to_set_str, tags_to_remove_str):
         tags_to_set = json.loads(tags_to_set_str) if tags_to_set_str is not None else {}
