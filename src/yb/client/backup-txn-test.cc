@@ -632,7 +632,7 @@ void BackupTxnTest::TestLargeTransactionApplyingOnFollower(ShutdownFollower shut
   ASSERT_OK(WaitAllReplicasSynchronizedWithLeader(
       cluster_.get(), kWaitTimeout * kTimeMultiplier, RequireLeaderIsReady::kFalse));
 
-  // Each replica restores its own checkpoint.
+  // Each replica restored its own checkpoint, so they must all have the same records.
   ASSERT_NO_FATALS(CheckReplicasMatch());
 }
 
@@ -651,6 +651,7 @@ TEST_F(BackupTxnTest, WritesDuringPostponedSnapshotFlush) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
   ASSERT_NO_FATALS(WriteData());
   auto leader = ASSERT_RESULT(TabletLeader());
+  auto consensus = ASSERT_RESULT(leader->GetRaftConsensus());
   SnapshotFlushInterceptor interceptor(ASSERT_RESULT(leader->shared_tablet()).get());
   auto snapshot_id = ASSERT_RESULT(snapshot_util_->StartSnapshot(table_));
   ASSERT_OK(interceptor.WaitIntercepted(kWaitTimeout * kTimeMultiplier));
@@ -670,7 +671,9 @@ TEST_F(BackupTxnTest, WritesDuringPostponedSnapshotFlush) {
     written = true;
     ASSERT_OK(txn->CommitFuture().get());
   });
-  SleepFor(1s * kTimeMultiplier);
+  ASSERT_OK(WaitFor([&] {
+    return consensus->GetLastReceivedOpId().index > consensus->GetLastAppliedOpId().index + 1;
+  }, kWaitTimeout * kTimeMultiplier, "Writes after the snapshot operation"));
   ASSERT_FALSE(ASSERT_RESULT(snapshot_util_->IsSnapshotDone(snapshot_id)));
   ASSERT_FALSE(written.load()) << "Write to the postponing tablet did not wait for the flush";
 
