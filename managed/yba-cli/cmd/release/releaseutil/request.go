@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/sirupsen/logrus"
+	"github.com/spf13/cobra"
 	ybaclient "github.com/yugabyte/platform-go-client"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
+	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 // The request builders below send only the fields the user named. The server leaves every release
@@ -34,6 +37,48 @@ func UpdateReleaseFieldsRequest(
 		req.ReleaseDate = &secs
 	}
 	return req
+}
+
+// CreateReleaseFieldsRequest builds the body for "yb-db-version create". A blank string or a nil
+// date is a flag that wasn't given, so the release is created without it.
+func CreateReleaseFieldsRequest(
+	version, releaseType, ybType, notes, tag string,
+	artifact util.UpdateReleaseArtifact,
+	dateMsecs *int64,
+) util.CreateReleaseRequest {
+	return util.CreateReleaseRequest{
+		Version:          version,
+		ReleaseType:      releaseType,
+		YbType:           ybType,
+		Artifacts:        []util.UpdateReleaseArtifact{artifact},
+		ReleaseDateMsecs: dateMsecs,
+		ReleaseNotes:     util.BlankToEmpty(notes),
+		ReleaseTag:       util.BlankToEmpty(tag),
+	}
+}
+
+// DateMsecsFlag returns the --date-msecs flag, or nil when it wasn't given. A value below 1000
+// (1 Jan 1970 00:00:01 UTC) is fatal: the server would store it as 1 Jan 1970.
+func DateMsecsFlag(cmd *cobra.Command) *int64 {
+	if !cmd.Flags().Changed("date-msecs") {
+		return nil
+	}
+	msecs, err := cmd.Flags().GetInt64("date-msecs")
+	if err != nil {
+		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+	}
+	if msecs < 1000 {
+		logrus.Fatal(
+			formatter.Colorize(
+				fmt.Sprintf(
+					"--date-msecs must be at least 1000 (1 Jan 1970 00:00:01 UTC), got %d\n",
+					msecs,
+				),
+				formatter.RedColor,
+			))
+	}
+	logrus.Debug("Setting date-msecs")
+	return &msecs
 }
 
 // AddArchitectureRequest builds the update that adds artifact to release. The server matches each

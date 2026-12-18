@@ -22,9 +22,24 @@ type UpdateReleaseRequest struct {
 	State        string                  `json:"state,omitempty"`
 }
 
-// UpdateReleaseArtifact is an artifact in an update. The server matches it to a stored artifact by
-// platform and architecture, and changes only the fields that are set; an artifact with only
-// platform and architecture is kept unchanged. An unmatched artifact is added.
+// CreateReleaseRequest is the body of POST /ybdb_release. ybaclient.CreateRelease always sends
+// release_date_msecs, which the server stores as 1 Jan 1970 when it is 0, and sends "" for each
+// unset artifact field. So this body leaves out every unset field, and a release created without
+// a date has none.
+type CreateReleaseRequest struct {
+	Version          string                  `json:"version"`
+	ReleaseType      string                  `json:"release_type"`
+	YbType           string                  `json:"yb_type"`
+	Artifacts        []UpdateReleaseArtifact `json:"artifacts"`
+	ReleaseDateMsecs *int64                  `json:"release_date_msecs,omitempty"`
+	ReleaseNotes     string                  `json:"release_notes,omitempty"`
+	ReleaseTag       string                  `json:"release_tag,omitempty"`
+}
+
+// UpdateReleaseArtifact is an artifact in an update or a create. In an update, the server matches
+// it to a stored artifact by platform and architecture, and changes only the fields that are set;
+// an artifact with only platform and architecture is kept unchanged. An unmatched artifact is
+// added.
 type UpdateReleaseArtifact struct {
 	Platform      string `json:"platform"`
 	Architecture  string `json:"architecture,omitempty"`

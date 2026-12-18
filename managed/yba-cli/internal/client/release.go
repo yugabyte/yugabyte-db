@@ -50,9 +50,46 @@ func (a *AuthAPIClient) GetNewRelease(
 	return a.APIClient.NewReleaseManagementAPI.GetNewRelease(a.ctx, a.CustomerUUID, rUUID)
 }
 
-// CreateNewRelease API to create new release
-func (a *AuthAPIClient) CreateNewRelease() ybaclient.NewReleaseManagementAPICreateNewReleaseRequest {
-	return a.APIClient.NewReleaseManagementAPI.CreateNewRelease(a.ctx, a.CustomerUUID)
+// CreateNewReleaseRest creates a release with a body that leaves out unset fields; see
+// util.CreateReleaseRequest for why ybaclient.CreateRelease can't be used.
+func (a *AuthAPIClient) CreateNewReleaseRest(
+	reqBody util.CreateReleaseRequest,
+) (ybaclient.YBPCreateSuccess, error) {
+	errorTag := fmt.Errorf("Release, Operation: Create")
+
+	reqBytes, err := json.Marshal(reqBody)
+	if err != nil {
+		return ybaclient.YBPCreateSuccess{}, fmt.Errorf("%w: %s", errorTag, err.Error())
+	}
+
+	body, err := a.RestAPICall(
+		RestAPIParameters{
+			reqBytes:        reqBytes,
+			urlRoute:        "ybdb_release",
+			method:          http.MethodPost,
+			operationString: "create YugabyteDB version",
+		},
+	)
+	if err != nil {
+		return ybaclient.YBPCreateSuccess{}, fmt.Errorf("%w: %s", errorTag, err.Error())
+	}
+
+	responseBody := ybaclient.YBPCreateSuccess{}
+	if err = json.Unmarshal(body, &responseBody); err != nil {
+		return ybaclient.YBPCreateSuccess{},
+			fmt.Errorf("%w: Failed unmarshalling create YugabyteDB version response body %s",
+				errorTag,
+				err.Error())
+	}
+
+	if !util.IsEmptyString(responseBody.GetResourceUUID()) {
+		return responseBody, nil
+	}
+
+	return ybaclient.YBPCreateSuccess{},
+		fmt.Errorf("%w: Error creating YugabyteDB version: %s",
+			errorTag,
+			errorMessageFromBody(body))
 }
 
 // DeleteNewRelease API to delete new release

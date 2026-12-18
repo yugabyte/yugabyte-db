@@ -119,3 +119,35 @@ func TestEditArchitectureRequestMissing(t *testing.T) {
 		t.Error("got no error")
 	}
 }
+
+// A create without --date-msecs, --tag or --notes leaves them out, so the server stores no date
+// rather than 1 Jan 1970; an unset artifact field is left out rather than sent as "".
+func TestCreateReleaseFieldsRequestLeavesOutUnsetFields(t *testing.T) {
+	date := int64(1800000000999)
+	urlArtifact := util.UpdateReleaseArtifact{
+		Platform: "LINUX", Architecture: "x86_64", PackageURL: "https://example.com/yb.tgz",
+	}
+	const head = `{"version":"2025.1.0.0-b1","release_type":"PREVIEW","yb_type":"YBDB",` +
+		`"artifacts":[{"platform":"LINUX","architecture":"x86_64",` +
+		`"package_url":"https://example.com/yb.tgz"}]`
+	for _, tc := range []struct {
+		name      string
+		tag, note string
+		date      *int64
+		want      string
+	}{
+		{"no optional flags", "", "", nil, head + `}`},
+		{"blank flags", " ", " ", nil, head + `}`},
+		{"all flags", "rc", "notes", &date,
+			head + `,"release_date_msecs":1800000000999,"release_notes":"notes","release_tag":"rc"}`},
+	} {
+		got, err := json.Marshal(CreateReleaseFieldsRequest(
+			"2025.1.0.0-b1", "PREVIEW", "YBDB", tc.note, tc.tag, urlArtifact, tc.date))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != tc.want {
+			t.Errorf("%s: got %s, want %s", tc.name, got, tc.want)
+		}
+	}
+}

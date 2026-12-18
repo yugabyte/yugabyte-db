@@ -91,25 +91,7 @@ var updateReleaseCmd = &cobra.Command{
 			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
 
-		var dateMsecs *int64
-		if cmd.Flags().Changed("date-msecs") {
-			msecs, err := cmd.Flags().GetInt64("date-msecs")
-			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
-			}
-			if msecs < 1000 {
-				logrus.Fatal(
-					formatter.Colorize(
-						fmt.Sprintf(
-							"--date-msecs must be at least 1000 (1 Jan 1970 00:00:01 UTC), got %d\n",
-							msecs,
-						),
-						formatter.RedColor,
-					))
-			}
-			logrus.Debug("Updating date-msecs")
-			dateMsecs = &msecs
-		}
+		dateMsecs := releaseutil.DateMsecsFlag(cmd)
 
 		notes, err := cmd.Flags().GetString("notes")
 		if err != nil {
