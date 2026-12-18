@@ -93,6 +93,20 @@ class PgCatalogVersionTest : public LibPqTestBase {
     return IsClusterFlagEnabled("ysql_yb_ddl_transaction_block_enabled");
   }
 
+  // A DDL that held global object locks puts a marker message first in its invalidation message
+  // list (YB_SHAREDINVALLOCKEDDDL_ID).
+  size_t LockedDdlMarkerBytes() const {
+    return IsObjectLockingEnabled() ? 24 : 0;
+  }
+
+  // Adds the marker to each list of an expected "version, messages in hex; ..." result.
+  std::string WithLockedDdlMarker(std::string expected) const {
+    if (IsObjectLockingEnabled()) {
+      GlobalReplaceSubstring(", ", ", 9c" + std::string(46, '0'), &expected);
+    }
+    return expected;
+  }
+
   void CheckDroppedDatabaseError(const Status& status, Oid db_oid) {
     const auto status_str = status.ToString();
     const auto contains = [&status_str](const std::string& substr) {
@@ -2042,9 +2056,9 @@ TEST_F(PgCatalogVersionTest, InvalMessageSanityTest) {
       "00000000";
   auto result = ASSERT_RESULT(conn_postgres.FetchAllAsString(query));
   if (choice) {
-    ASSERT_EQ(result, expected_result1);
+    ASSERT_EQ(result, WithLockedDdlMarker(expected_result1));
   } else {
-    ASSERT_EQ(result, expected_result0);
+    ASSERT_EQ(result, WithLockedDdlMarker(expected_result0));
   }
 }
 
@@ -2066,7 +2080,7 @@ TEST_F(PgCatalogVersionTest, InvalMessageMultiDDLTest) {
              "WHERE db_oid = $0", yugabyte_db_oid)));
   LOG(INFO) << "result: " << result;
   const string expected = IsTransactionalDdlEnabled()
-      ? "2, 576; 3, 600"
+      ? "2, 600; 3, 624"
       : "2, 576; 3, 120; 4, 144; 5, 144; 6, 144; 7, 144";
   ASSERT_EQ(result, expected);
 }
@@ -2251,7 +2265,7 @@ TEST_F(PgCatalogVersionTest, AnalyzeSingleTable) {
   auto result = ASSERT_RESULT(conn_yugabyte.FetchAllAsString(
       "SELECT db_oid, current_version, length(messages) FROM pg_yb_invalidation_messages"));
   LOG(INFO) << "result:\n" << result;
-  const string expected = Format("$0, 2, 816", yugabyte_db_oid);
+  const string expected = Format("$0, 2, $1", yugabyte_db_oid, 816 + LockedDdlMarkerBytes());
   ASSERT_EQ(result, expected);
 }
 
@@ -2267,7 +2281,7 @@ TEST_F(PgCatalogVersionTest, AnalyzeTwoTables) {
       "SELECT db_oid, current_version, length(messages) FROM pg_yb_invalidation_messages"));
   LOG(INFO) << "result:\n" << result;
   const string expected = IsTransactionalDdlEnabled()
-      ? Format("$0, 2, 816; $0, 3, 600", yugabyte_db_oid)
+      ? Format("$0, 2, 840; $0, 3, 624", yugabyte_db_oid)
       : Format("$0, 2, 1416", yugabyte_db_oid);
   ASSERT_EQ(result, expected);
 }
@@ -2281,16 +2295,16 @@ TEST_F(PgCatalogVersionTest, AnalyzeAllTables) {
       "SELECT db_oid, current_version, length(messages) FROM pg_yb_invalidation_messages"));
   LOG(INFO) << "result:\n" << result;
   string expected = IsTransactionalDdlEnabled()
-      ? "$0, 2, 120; $0, 3, 768; $0, 4, 600; $0, 5, 720; "
-        "$0, 6, 816; $0, 7, 288; $0, 8, 168; $0, 9, 648; $0, 10, 192; "
-        "$0, 11, 192; $0, 12, 216; $0, 13, 528; $0, 14, 96; $0, 15, 216; "
-        "$0, 16, 144; $0, 17, 144; $0, 18, 672; $0, 19, 192; $0, 20, 168; "
-        "$0, 21, 96; $0, 22, 504; $0, 23, 216; $0, 24, 96; $0, 25, 216; "
-        "$0, 26, 360; $0, 27, 192; $0, 28, 120; $0, 29, 192; $0, 30, 72; "
-        "$0, 31, 120; $0, 32, 288; $0, 33, 288; $0, 34, 144; $0, 35, 192; "
-        "$0, 36, 120; $0, 37, 96; $0, 38, 120; $0, 39, 216; $0, 40, 96; "
-        "$0, 41, 48; $0, 42, 240; $0, 43, 168; $0, 44, 120; $0, 45, 120; "
-        "$0, 46, 96"
+      ? "$0, 2, 144; $0, 3, 792; $0, 4, 624; $0, 5, 744; "
+        "$0, 6, 840; $0, 7, 312; $0, 8, 192; $0, 9, 672; $0, 10, 216; "
+        "$0, 11, 216; $0, 12, 240; $0, 13, 552; $0, 14, 120; $0, 15, 240; "
+        "$0, 16, 168; $0, 17, 168; $0, 18, 696; $0, 19, 216; $0, 20, 192; "
+        "$0, 21, 120; $0, 22, 528; $0, 23, 240; $0, 24, 120; $0, 25, 240; "
+        "$0, 26, 384; $0, 27, 216; $0, 28, 144; $0, 29, 216; $0, 30, 96; "
+        "$0, 31, 144; $0, 32, 312; $0, 33, 312; $0, 34, 168; $0, 35, 216; "
+        "$0, 36, 144; $0, 37, 120; $0, 38, 144; $0, 39, 240; $0, 40, 120; "
+        "$0, 41, 72; $0, 42, 264; $0, 43, 192; $0, 44, 144; $0, 45, 144; "
+        "$0, 46, 120"
       : "$0, 2, 11184";
   expected = Format(expected, yugabyte_db_oid);
   if (result != expected) {
@@ -2333,7 +2347,7 @@ ALTER TABLE testtable ADD COLUMN value INT;
   auto result = ASSERT_RESULT(conn_yugabyte.FetchAllAsString(
       "SELECT db_oid, current_version, length(messages) FROM pg_yb_invalidation_messages"));
   const string expected = IsTransactionalDdlEnabled()
-      ? Format("$0, 2, 4392", yugabyte_db_oid)
+      ? Format("$0, 2, 4416", yugabyte_db_oid)
       : Format("$0, 2, 72; $0, 3, 96; $0, 4, 2520; $0, 5, 1776", yugabyte_db_oid);
   LOG(INFO) << "result:\n" << result;
   ASSERT_EQ(result, expected);
@@ -2541,8 +2555,8 @@ DROP TABLE tempTable2;
   // (post-backfill WaitForBackendsCatalogVersion). Object locking is off by default in debug
   // builds (fastdebug, ASAN, TSAN), so they check the second pair of values.
   if (IsObjectLockingEnabled()) {
-    ASSERT_EQ(result.size(), 84371U);
-    ASSERT_EQ(fingerprint, 2847386067960096240UL);
+    ASSERT_EQ(result.size(), 88835U);
+    ASSERT_EQ(fingerprint, 11037985273808346607UL);
   } else {
     ASSERT_EQ(result.size(), 84317U);
     ASSERT_EQ(fingerprint, 15160001237822712471UL);
@@ -2789,7 +2803,7 @@ TEST_F(PgCatalogVersionTest, InvalMessageYsqlUpgradeCommit1) {
                "WHERE current_version=$0"s;
   auto result2 = ASSERT_RESULT(conn_yugabyte.FetchAllAsString(Format(query, 2)));
   // Each invalidation messages is 24 bytes, in hex is 48 bytes.
-  ASSERT_EQ(result2.size(), inval_message_count * 48U);
+  ASSERT_EQ(result2.size(), inval_message_count * 48U + 2 * LockedDdlMarkerBytes());
   // Make sure we only have simple usage of COMMIT in a migration script. PG allows
   // COMMIT inside a an anonymous code block, in YSQL upgrade we do not allow.
   migrate_sql =
@@ -2863,19 +2877,19 @@ COMMIT;
 
   // version 2 messages.
   auto result2 = ASSERT_RESULT(conn_yugabyte.FetchAllAsString(Format(query, 2)));
-  ASSERT_EQ(result2.size(), 48U);
+  ASSERT_EQ(result2.size(), 48U + 2 * LockedDdlMarkerBytes());
 
   // version 3 messages.
   auto result3 = ASSERT_RESULT(conn_yugabyte.FetchAllAsString(Format(query, 3)));
-  ASSERT_EQ(result3.size(), 144U);
+  ASSERT_EQ(result3.size(), 144U + 2 * LockedDdlMarkerBytes());
 
   // version 4 messages.
   auto result4 = ASSERT_RESULT(conn_yugabyte.FetchAllAsString(Format(query, 4)));
-  ASSERT_EQ(result4.size(), 48U);
+  ASSERT_EQ(result4.size(), 48U + 2 * LockedDdlMarkerBytes());
 
   // version 5 messages.
   auto result5 = ASSERT_RESULT(conn_yugabyte.FetchAllAsString(Format(query, 5)));
-  ASSERT_EQ(result5.size(), 144U);
+  ASSERT_EQ(result5.size(), 144U + 2 * LockedDdlMarkerBytes());
 }
 
 TEST_F(PgCatalogVersionTest, InvalMessageYsqlUpgradeCommit3) {
@@ -2923,11 +2937,11 @@ TEST_F(PgCatalogVersionTest, InvalMessageYsqlUpgradeCommit3) {
 
   // version 3 messages.
   auto result3 = ASSERT_RESULT(conn_yugabyte.FetchAllAsString(Format(query, 3)));
-  ASSERT_EQ(result3.size(), 144U);
+  ASSERT_EQ(result3.size(), 144U + 2 * LockedDdlMarkerBytes());
 
   // version 4 messages.
   auto result4 = ASSERT_RESULT(conn_yugabyte.FetchAllAsString(Format(query, 4)));
-  ASSERT_EQ(result4.size(), IsTransactionalDdlEnabled() ? 2544U : 1248U);
+  ASSERT_EQ(result4.size(), IsTransactionalDdlEnabled() ? 2592U : 1248U);
 
   if (!IsTransactionalDdlEnabled()) {
     // version 5 messages.
@@ -2980,7 +2994,7 @@ COMMIT;
   // 1 SharedInvalCatcacheMsg for PROCOID
   // 1 SharedInvalSnapshotMsg for pg_description
   // each messages is 24 raw bytes and 48 bytes in 'hex' (48 * 3 = 144).
-  ASSERT_EQ(result.size(), 144U);
+  ASSERT_EQ(result.size(), 144U + 2 * LockedDdlMarkerBytes());
 }
 
 // https://github.com/yugabyte/yugabyte-db/issues/27170

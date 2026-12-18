@@ -1338,6 +1338,8 @@ message PgGetTserverCatalogMessageListsResponsePB {
   // be fulfilled, entries will be empty. This only happens when the requested sequence does not
   // exist in the tserver's message queue.
   repeated TServerDBCatalogMessageListInfo entries = 2;
+  // See GetTserverCatalogMessageListsResponsePB.
+  bool all_from_locked_ddls = 3;
 }
 
 message PgSetTserverCatalogMessageListRequestPB {

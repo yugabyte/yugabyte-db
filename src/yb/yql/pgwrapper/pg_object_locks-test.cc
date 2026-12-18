@@ -1403,6 +1403,25 @@ INSTANTIATE_TEST_CASE_P(
 
 class PgObjectLocksTestMixModeDuringPromotion : public PgObjectLocksTest {
  protected:
+  // A transaction without global object locks keeps its catalog cache until it ends, so the
+  // tablet rejects its first use of a table whose schema version a DDL has changed since.
+  // TODO(#33037): for CREATE INDEX this stops being a guard once it no longer changes the indexed
+  // table's schema version.
+  static constexpr auto kStaleTxnError = "schema version mismatch";
+
+  // The master creates the yb_system database right after the cluster starts. With the infra flag
+  // off that is an autonomous DDL which changes every database's catalog version, and a transaction
+  // of a test that is open across it stops refreshing its catalog cache. Wait it out.
+  void SetUp() override {
+    PgObjectLocksTest::SetUp();
+    auto conn = ASSERT_RESULT(ConnectToDB("yugabyte"));
+    ASSERT_OK(LoggedWaitFor([&conn]() -> Result<bool> {
+      return VERIFY_RESULT(conn.FetchRow<int64_t>(
+          "SELECT COUNT(*) FROM pg_shdescription d JOIN pg_database db ON d.objoid = db.oid"
+          " WHERE db.datname = 'yb_system'")) > 0;
+    }, 60s * kTimeMultiplier, "the yb_system database to be created"));
+  }
+
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* opts) override {
     PgObjectLocksTest::UpdateMiniClusterOptions(opts);
     // Start off with the flag disabled.
@@ -1604,9 +1623,10 @@ TEST_F(PgObjectLocksTestMixModeDuringPromotion, TestConcurrentTxnsMayNotTakeTabl
 // A transaction must not change its mode of catalog operations partway through: catalog reads
 // would move between the legacy mode (the catalog session, with its own catalog read time) and the
 // PG mode (the transactional session, with a catalog snapshot read time), changing catalog
-// visibility under an open transaction. A transaction that takes object locks uses the PG mode of
-// catalog operations from its first statement, whether or not it latched the object locking infra
-// auto flag, so promoting the flag under it changes nothing.
+// visibility under an open transaction. A transaction that latched the object locking infra auto
+// flag off uses the legacy mode from its first statement to its last, also after the flag is
+// promoted under it, because the DDLs it can race with before the promotion take no object locks.
+// It still sees a table that a DDL with global object locks created after the promotion.
 //
 // The read path is observed through the read point that PgSession::UpdateReadPointForCatalogOps()
 // logs under yb_debug_log_snapshot_mgmt, which runs only on the non-legacy path.
@@ -1633,7 +1653,7 @@ TEST_F(PgObjectLocksTestMixModeDuringPromotion, TestCatalogOpModeStableAcrossPro
     {
       LogWaiter log_waiter(ts1, kCatalogSnapshotLogLine);
       ASSERT_OK(conn.FetchAllAsString("SELECT * FROM cold0"));
-      ASSERT_OK(log_waiter.WaitFor(MonoDelta::FromSeconds(kTimeMultiplier * 30)));
+      ASSERT_NOK(log_waiter.WaitFor(MonoDelta::FromSeconds(kTimeMultiplier * 3)));
     }
 
     ASSERT_OK(cluster_->SetFlag(ts1, "ysql_yb_enable_global_object_locking_infra", "true"));
@@ -1642,13 +1662,13 @@ TEST_F(PgObjectLocksTestMixModeDuringPromotion, TestCatalogOpModeStableAcrossPro
     {
       LogWaiter log_waiter(ts1, kCatalogSnapshotLogLine);
       ASSERT_OK(conn.FetchAllAsString("SELECT * FROM cold"));
-      ASSERT_OK(log_waiter.WaitFor(MonoDelta::FromSeconds(kTimeMultiplier * 30)));
+      ASSERT_NOK(log_waiter.WaitFor(MonoDelta::FromSeconds(kTimeMultiplier * 3)));
     }
     ASSERT_OK(conn.Execute("INSERT INTO test VALUES (1, 1)"));
     ASSERT_OK(conn.Execute("COMMIT"));
   }
 
-  // The next transaction latches the promoted value and uses the same mode of catalog operations.
+  // The next transaction latches the promoted value and uses the PG mode of catalog operations.
   // It needs a catalog read of its own, so read another relation this backend has not seen before.
   {
     ASSERT_OK(admin.Execute("CREATE TABLE cold2(k INT PRIMARY KEY, v INT)"));
@@ -1850,10 +1870,9 @@ TEST_F(PgObjectLocksTestMixModeDuringPromotion, TestChainedTxnKeepsMode) {
 
 // Test for #32224.
 //
-// A transaction without global object locks keeps the tablets' catalog version check. Usually its
-// next new lock refreshes its catalog cache first, so this
-// reads from a cursor opened before a breaking DDL: the FETCH takes no new lock and is not planned
-// again, so it reaches the tablet with the old catalog version, and the tablet must reject it.
+// A transaction without global object locks keeps the tablets' catalog version check. This reads
+// from a cursor opened before a breaking DDL: the FETCH reaches the tablet with the old catalog
+// version, and the tablet must reject it.
 TEST_F(PgObjectLocksTestMixModeDuringPromotion, LegacyCursorStoppedByCatalogVersionCheck) {
   auto* ts1 = cluster_->tablet_server(0);
   auto* ts2 = cluster_->tablet_server(1);
@@ -2028,8 +2047,9 @@ class PgObjectLocksTestLegacyTxnVsNewDdl : public PgObjectLocksTestMixModeDuring
 };
 
 // The transactions without global object locks only read the table before the CREATE INDEX, so the
-// CREATE INDEX does not wait for them. Their INSERTs after the build must succeed and add the index
-// entries. Before the fix, the INSERTs failed with a schema version mismatch. One transaction per
+// CREATE INDEX does not wait for them. Their INSERTs after the build must not skip the index
+// entries. For now the tablet rejects them. TODO(#41243): they must succeed and add the index
+// entries, as the test's name says. One transaction per
 // isolation level: in READ COMMITTED each statement takes a new snapshot, but the catalog cache
 // still lives for the whole transaction.
 TEST_P(PgObjectLocksTestLegacyTxnVsNewDdl, LegacyWriteMaintainsNewIndex) {
@@ -2057,11 +2077,13 @@ TEST_P(PgObjectLocksTestLegacyTxnVsNewDdl, LegacyWriteMaintainsNewIndex) {
   ASSERT_OK(ddl_conn.Execute("CREATE INDEX test_v_idx ON test(v)"));
 
   for (size_t i = 0; i < legacy_conns.size(); ++i) {
-    ASSERT_OK(legacy_conns[i].ExecuteFormat("INSERT INTO test VALUES ($0, 42)", 100 + i));
-    ASSERT_OK(legacy_conns[i].Execute("COMMIT"));
+    ASSERT_NOK_STR_CONTAINS(
+        legacy_conns[i].ExecuteFormat("INSERT INTO test VALUES ($0, 42)", 100 + i),
+        kStaleTxnError);
+    ASSERT_OK(legacy_conns[i].Execute("ROLLBACK"));
   }
 
-  ASSERT_NO_FATALS(CheckIndex(ddl_conn, legacy_conns.size()));
+  ASSERT_NO_FATALS(CheckIndex(ddl_conn, 0));
 }
 
 // The legacy transaction writes the table before the CREATE INDEX, so the CREATE INDEX must wait
@@ -2137,6 +2159,8 @@ TEST_P(PgObjectLocksTestLegacyTxnVsNewDdl, AddForeignKeyWaitsForLegacyDelete) {
 // The legacy transaction only reads the parent table before the ADD FOREIGN KEY, so the ADD
 // FOREIGN KEY does not wait for it. Its DELETE of a referenced parent row after that must fail.
 // Before the fix, its catalog cache had no foreign key trigger, so the DELETE left an orphan.
+// For now the tablet rejects it. TODO(#41243): it must fail on the foreign key check, with the
+// constraint in its catalog cache.
 TEST_P(PgObjectLocksTestLegacyTxnVsNewDdl, LegacyDeleteChecksNewForeignKey) {
   auto* ts1 = cluster_->tablet_server(0);
   auto* ts2 = cluster_->tablet_server(1);
@@ -2152,7 +2176,7 @@ TEST_P(PgObjectLocksTestLegacyTxnVsNewDdl, LegacyDeleteChecksNewForeignKey) {
 
   auto delete_status = legacy_conn.Execute("DELETE FROM parent WHERE k = 1");
   ASSERT_NOK(delete_status);
-  ASSERT_STR_CONTAINS(delete_status.ToString(), "violates foreign key constraint");
+  ASSERT_STR_CONTAINS(delete_status.ToString(), kStaleTxnError);
   ASSERT_OK(legacy_conn.Execute("ROLLBACK"));
 
   ASSERT_NO_FATALS(CheckNoOrphans(ddl_conn));
@@ -2282,8 +2306,9 @@ TEST_P(PgObjectLocksTestLegacyTxnVsNewDdl, LegacyFastPathWriteDeadlockIsDetected
 // later takes the same lock in the same transaction finds it there and does not send it, so a new
 // mode DDL does not wait for the DML. This gap is accepted. It can hit a lock weaker than a
 // writer's RowExclusive that a DDL of the transaction took first: AccessShare (CREATE VIEW, as
-// here), or RowShare on the referenced table (the row checks of ADD FOREIGN KEY). The reader keeps
-// reading its snapshot and commits.
+// here), or RowShare on the referenced table (the row checks of ADD FOREIGN KEY). The reader
+// keeps its catalog cache, so the tablet rejects its next read. TODO(#41243): the reader must
+// keep reading its snapshot and commit.
 TEST_P(PgObjectLocksTestLegacyTxnVsNewDdl, NewDdlDoesNotWaitForLockFirstTakenInDdlMode) {
   auto* ts1 = cluster_->tablet_server(0);
   auto* ts2 = cluster_->tablet_server(1);
@@ -2305,8 +2330,9 @@ TEST_P(PgObjectLocksTestLegacyTxnVsNewDdl, NewDdlDoesNotWaitForLockFirstTakenInD
   // If the reader's lock were sent, the ALTER would wait for it and hit this timeout.
   ASSERT_OK(ddl_conn.Execute("SET statement_timeout = '5s'"));
   ASSERT_OK(ddl_conn.Execute("ALTER TABLE test ADD COLUMN v1 INT"));
-  ASSERT_EQ(ASSERT_RESULT(legacy_conn.FetchRow<int64_t>("SELECT COUNT(*) FROM test")), 10);
-  ASSERT_OK(legacy_conn.Execute("COMMIT"));
+  ASSERT_NOK_STR_CONTAINS(
+      legacy_conn.FetchRow<int64_t>("SELECT COUNT(*) FROM test"), kStaleTxnError);
+  ASSERT_OK(legacy_conn.Execute("ROLLBACK"));
 }
 
 // A legacy CREATE INDEX takes transaction and session locks that a legacy transaction does not
@@ -2419,27 +2445,42 @@ TEST_P(PgObjectLocksTestLegacyTxnVsNewDdl, AutonomousDdlKeepsLegacyTxnLocks) {
   ASSERT_OK(alter_future.get());
 }
 
-// With the LISTEN/NOTIFY tablet present, a load balancer leader move right after the rewrite brings
-// the new catalog version to the reader early, and it reads the empty new table.
-class PgObjectLocksTestMixModeDuringPromotionNoListenNotify
-    : public PgObjectLocksTestMixModeDuringPromotion {
- protected:
-  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* opts) override {
-    PgObjectLocksTestMixModeDuringPromotion::UpdateMiniClusterOptions(opts);
-    opts->extra_master_flags.emplace_back("--ysql_yb_enable_listen_notify=false");
-  }
-};
+// What a transaction does, at a new lock in the middle of its life, with the catalog versions of
+// DDLs that committed since it last looked. A DDL that held global object locks waited for every
+// conflicting lock and marks its invalidation messages (YB_SHAREDINVALLOCKEDDDL_ID); any other DDL
+// took no object locks (an autonomous DDL) and leaves them unmarked.
+//
+//                      | marked DDL              | unmarked DDL
+//   -------------------+-------------------------+-------------------------------------------
+//   transaction with   | applies it              | fails (YbFailOnUnlockedDdls)
+//   global locks       |                         |
+//   -------------------+-------------------------+-------------------------------------------
+//   transaction with   | applies nothing until it ends, as before object locking; the
+//   local locks only   | tablets' schema version and catalog version checks still guard it
+//
+// TODO(#41243): a transaction with global locks need not fail unless an unmarked DDL invalidated
+// a relation it had locked, and one with local locks only can apply a marked DDL.
+//
+// Tests by cell. Parameterized tests are listed with the parameter values that reach the cell.
+// - Global locks, marked DDL: most tests in this file outside the mixed mode classes;
+//   TxnBehindTheInvalMessageQueue (messages gone).
+// - Global locks, unmarked DDL: ReaderWithGlobalLocksVsAutonomousDdl;
+//   TxnBehindTheInvalMessageQueue (messages gone);
+//   PgObjectLocksTestGlobalLocksOffDdlVsWriter, DdlOnGlobalLocksOffNode_WriteAfterDdlStarts.
+// - Local locks, marked DDL: LegacyWriteMaintainsNewIndex; LegacyDeleteChecksNewForeignKey;
+//   TxnBehindTheInvalMessageQueue (messages gone);
+//   PgObjectLocksTestGlobalLocksOffDdlVsWriter, DdlOnGlobalLocksNode_WriteAfterDdlStarts.
+// - Local locks, unmarked DDL: LegacyRewriteNeverEmptiesLegacyReader;
+//   PgObjectLocksTestTableLocksOffCreateIndex, DdlOnTableLocksOffNode_WriteAfterDdlStarts.
+//
+// The other tests of the mixed mode classes are outside this matrix: they cover which mode a
+// transaction latches, a DDL waiting for locks a transaction already holds, and deadlocks.
 
-// An autonomous DDL takes no object locks, so nothing makes it wait for a reader without global
-// object locks, which reads the latest catalog after its next new lock. A table rewrite then leaves
-// the reader's snapshot older than the new table. The reader must get an error or the rows it saw
-// before, never the empty new table.
-// TODO(#36687): Enable once a DDL that takes no object locks cannot rewrite a table under a reader
-// that refreshes its catalog mid-transaction. Since f23c0ff6d80 a reader without global object
-// locks refreshes this way too, so it can return 0 rows for the 10-row table (wrong result).
-TEST_F_EX(PgObjectLocksTestMixModeDuringPromotion,
-          YB_DISABLE_TEST(LegacyRewriteNeverEmptiesLegacyReader),
-          PgObjectLocksTestMixModeDuringPromotionNoListenNotify) {
+// An autonomous DDL takes no object locks, so nothing makes it wait for a reader. A reader without
+// global object locks therefore must not apply its catalog changes in the middle of the
+// transaction: after a table rewrite it would read the new table at a snapshot older than its rows.
+// The reader must get an error or the rows it saw before, never the empty new table.
+TEST_F(PgObjectLocksTestMixModeDuringPromotion, LegacyRewriteNeverEmptiesLegacyReader) {
   auto* ts1 = cluster_->tablet_server(0);
   auto* ts2 = cluster_->tablet_server(1);
   {
@@ -2457,8 +2498,9 @@ TEST_F_EX(PgObjectLocksTestMixModeDuringPromotion,
   ASSERT_EQ(ASSERT_RESULT(ddl_conn.FetchRow<std::string>(
       "SHOW yb_enable_global_object_locking_infra")), "off");
   ASSERT_OK(ddl_conn.Execute("ALTER TABLE test ALTER COLUMN v TYPE BIGINT"));
+  WaitForCatalogVersionToPropagate();
 
-  // A new lock refreshes the reader's catalog cache.
+  // A new lock is where a transaction looks for new catalog versions.
   ASSERT_EQ(ASSERT_RESULT(legacy_conn.FetchRow<int64_t>("SELECT COUNT(*) FROM other")), 0);
   auto count = legacy_conn.FetchRow<int64_t>("SELECT COUNT(*) FROM test");
   LOG(INFO) << "Legacy reader after the rewrite: " << AsString(count);
@@ -2466,6 +2508,125 @@ TEST_F_EX(PgObjectLocksTestMixModeDuringPromotion,
     ASSERT_EQ(*count, 10);
   }
   ASSERT_OK(legacy_conn.Execute("ROLLBACK"));
+}
+
+// The same rewrite, by a transaction that started before the promotion, under a reader with global
+// object locks. That reader cannot keep its old catalog, so it fails at its next new lock.
+// TODO(#41243): an autonomous DDL on a table the reader has not locked is no reason to fail. The
+// reader must pick it up.
+TEST_F(PgObjectLocksTestMixModeDuringPromotion, ReaderWithGlobalLocksVsAutonomousDdl) {
+  auto* ts1 = cluster_->tablet_server(0);
+  {
+    auto conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts1));
+    ASSERT_OK(conn.Execute("CREATE TABLE test(k INT PRIMARY KEY, v INT)"));
+    ASSERT_OK(conn.Execute("INSERT INTO test SELECT generate_series(1, 10), 0"));
+    ASSERT_OK(conn.Execute("CREATE TABLE other(k INT PRIMARY KEY)"));
+    ASSERT_OK(conn.Execute("CREATE TABLE other2(k INT PRIMARY KEY)"));
+    ASSERT_OK(conn.Execute("CREATE TABLE unlocked(k INT PRIMARY KEY)"));
+  }
+
+  auto legacy_ddl_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts1));
+  ASSERT_OK(legacy_ddl_conn.Execute("BEGIN"));
+  ASSERT_OK(legacy_ddl_conn.Fetch("SELECT 1"));
+  for (size_t i = 0; i < cluster_->num_tablet_servers(); ++i) {
+    ASSERT_OK(cluster_->SetFlag(
+        cluster_->tablet_server(i), "ysql_yb_enable_global_object_locking_infra", "true"));
+  }
+
+  auto reader = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts1));
+  ASSERT_OK(reader.Execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ"));
+  ASSERT_EQ(ASSERT_RESULT(reader.FetchRow<int64_t>("SELECT COUNT(*) FROM test")), 10);
+  ASSERT_OK(legacy_ddl_conn.Execute("ALTER TABLE unlocked ADD COLUMN v INT"));
+  WaitForCatalogVersionToPropagate();
+  ASSERT_NOK_STR_CONTAINS(
+      reader.FetchRow<int64_t>("SELECT COUNT(*) FROM other"),
+      "did not wait for this transaction");
+  ASSERT_OK(reader.Execute("ROLLBACK"));
+
+  ASSERT_OK(reader.Execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ"));
+  ASSERT_EQ(ASSERT_RESULT(reader.FetchRow<int64_t>("SELECT COUNT(v) FROM unlocked")), 0);
+  ASSERT_EQ(ASSERT_RESULT(reader.FetchRow<int64_t>("SELECT COUNT(*) FROM test")), 10);
+  ASSERT_OK(legacy_ddl_conn.Execute("ALTER TABLE test ALTER COLUMN v TYPE BIGINT"));
+  WaitForCatalogVersionToPropagate();
+  ASSERT_NOK_STR_CONTAINS(
+      reader.FetchRow<int64_t>("SELECT COUNT(*) FROM other2"),
+      "did not wait for this transaction");
+  ASSERT_OK(reader.Execute("ROLLBACK"));
+  ASSERT_EQ(ASSERT_RESULT(reader.FetchRow<int64_t>("SELECT COUNT(*) FROM test")), 10);
+  ASSERT_OK(legacy_ddl_conn.Execute("COMMIT"));
+}
+
+// The tserver keeps the invalidation messages of only the last few catalog versions, here 5.
+class PgObjectLocksTestMixModeSmallInvalMessageQueue
+    : public PgObjectLocksTestMixModeDuringPromotion {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* opts) override {
+    PgObjectLocksTestMixModeDuringPromotion::UpdateMiniClusterOptions(opts);
+    opts->extra_tserver_flags.emplace_back("--ysql_max_invalidation_message_queue_size=5");
+  }
+
+  void RunDdlsWithGlobalLocks(PGConn& conn, int count) {
+    for (int i = 0; i < count; ++i) {
+      ASSERT_OK(conn.ExecuteFormat("COMMENT ON TABLE filler IS 'c$0'", i));
+    }
+  }
+};
+
+// A transaction that falls more catalog versions behind than the tserver keeps messages for cannot
+// see which DDLs it missed. The tserver remembers whether all of them held global object locks.
+// If so, a transaction with global object locks refreshes and must not fail. With one autonomous
+// DDL among them, it fails. A transaction without global object locks does not refresh either
+// way, and the tablet rejects its write (TODO(#41243): it must maintain a new index).
+TEST_F_EX(PgObjectLocksTestMixModeDuringPromotion, TxnBehindTheInvalMessageQueue,
+          PgObjectLocksTestMixModeSmallInvalMessageQueue) {
+  constexpr auto kNumDdls = 12;
+  auto* ts1 = cluster_->tablet_server(0);
+  auto* ts2 = cluster_->tablet_server(1);
+  {
+    auto conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts1));
+    ASSERT_OK(conn.Execute("CREATE TABLE test(k INT PRIMARY KEY, v INT)"));
+    ASSERT_OK(conn.Execute("INSERT INTO test SELECT generate_series(1, 10), 0"));
+    ASSERT_OK(conn.Execute("CREATE TABLE other(k INT PRIMARY KEY)"));
+    ASSERT_OK(conn.Execute("CREATE TABLE other2(k INT PRIMARY KEY)"));
+    ASSERT_OK(conn.Execute("CREATE TABLE filler(k INT PRIMARY KEY)"));
+  }
+
+  auto legacy_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts1));
+  ASSERT_OK(legacy_conn.Execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ"));
+  ASSERT_EQ(ASSERT_RESULT(legacy_conn.FetchRow<int64_t>("SELECT COUNT(*) FROM test")), 10);
+  auto legacy_ddl_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts1));
+  ASSERT_OK(legacy_ddl_conn.Execute("BEGIN"));
+  ASSERT_OK(legacy_ddl_conn.Fetch("SELECT 1"));
+  for (size_t i = 0; i < cluster_->num_tablet_servers(); ++i) {
+    ASSERT_OK(cluster_->SetFlag(
+        cluster_->tablet_server(i), "ysql_yb_enable_global_object_locking_infra", "true"));
+  }
+
+  auto ddl_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts2));
+  auto conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts1));
+  ASSERT_OK(conn.Execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT COUNT(*) FROM test")), 10);
+  ASSERT_NO_FATALS(RunDdlsWithGlobalLocks(ddl_conn, kNumDdls));
+  ASSERT_OK(ddl_conn.Execute("CREATE INDEX test_v_idx ON test(v)"));
+  WaitForCatalogVersionToPropagate();
+
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT COUNT(*) FROM other")), 0);
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_NOK_STR_CONTAINS(
+      legacy_conn.Execute("INSERT INTO test VALUES (100, 42)"), kStaleTxnError);
+  ASSERT_OK(legacy_conn.Execute("ROLLBACK"));
+  ASSERT_OK(ddl_conn.Fetch("SELECT yb_index_check('test_v_idx'::regclass)"));
+
+  ASSERT_OK(conn.Execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT COUNT(*) FROM test")), 10);
+  ASSERT_OK(legacy_ddl_conn.Execute("ALTER TABLE filler ADD COLUMN v INT"));
+  ASSERT_NO_FATALS(RunDdlsWithGlobalLocks(ddl_conn, kNumDdls));
+  WaitForCatalogVersionToPropagate();
+  ASSERT_NOK_STR_CONTAINS(
+      conn.FetchRow<int64_t>("SELECT COUNT(*) FROM other2"),
+      "may not have waited for this transaction");
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+  ASSERT_OK(legacy_ddl_conn.Execute("COMMIT"));
 }
 
 // A CREATE INDEX takes a session lock on the table, then runs each phase in its own transaction,
@@ -2829,14 +2990,18 @@ class PgObjectLocksTestGlobalLocksRollingRestart : public PgObjectLocksTestMixMo
   // - write_before_ddl: the transaction updates a row before the CREATE INDEX starts. The CREATE
   //   INDEX must wait for its commit, or backfill reads the old value and the index keeps it
   //   (#37355).
-  // - Otherwise the transaction reads before the CREATE INDEX starts and inserts while it runs. A
-  //   transaction that takes object locks refreshes its catalog cache on the insert's new lock,
-  //   sees the index and writes its entry. One on a node with table locks off does not refresh
-  //   mid-transaction, so the tablet rejects its insert with a schema version mismatch, as before
-  //   object locking.
+  // - Otherwise the transaction reads before the CREATE INDEX starts and inserts while it runs. If
+  //   the CREATE INDEX and the transaction both hold global object locks, the transaction
+  //   refreshes its catalog cache on the insert's new lock, sees the index and writes its entry.
+  //   If not, the transaction must not apply it in the middle of its life, and the insert fails
+  //   with expected_insert_error:
+  //   - a transaction with global object locks fails by itself, because the CREATE INDEX did not
+  //     wait for it;
+  //   - a transaction without them keeps its catalog cache, so the tablet rejects the insert with
+  //     a schema version mismatch, as before object locking.
   void CheckCreateIndexWithWriter(
       ExternalTabletServer* ddl_ts, ExternalTabletServer* writer_ts, bool write_before_ddl,
-      bool writer_takes_object_locks = true) {
+      const std::string& expected_insert_error = "") {
     auto writer_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*writer_ts));
     ASSERT_OK(writer_conn.Execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ"));
     if (write_before_ddl) {
@@ -2852,8 +3017,8 @@ class PgObjectLocksTestGlobalLocksRollingRestart : public PgObjectLocksTestMixMo
       auto create_index_future = ASSERT_RESULT(StartCreateIndexUpToWait(ddl_ts));
       ASSERT_NO_FATALS(WaitForCatalogVersionOn(writer_ts));
       const auto insert_status = writer_conn.Execute("INSERT INTO test VALUES (100, 42)");
-      if (!writer_takes_object_locks) {
-        ASSERT_STR_CONTAINS(insert_status.ToString(), "schema version mismatch");
+      if (!expected_insert_error.empty()) {
+        ASSERT_STR_CONTAINS(insert_status.ToString(), expected_insert_error);
         ASSERT_OK(writer_conn.Execute("ROLLBACK"));
         ASSERT_OK(create_index_future.get());
         auto conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ddl_ts));
@@ -2929,6 +3094,8 @@ class PgObjectLocksTestGlobalLocksOffDdlVsWriter
     ASSERT_NO_FATALS(RestartWithGlobalLocksOff(ts2_));
   }
 
+  static constexpr auto kDdlDidNotWaitError = "did not wait for this transaction";
+
   bool DdlOnGlobalLocksOffNode() const { return std::get<0>(GetParam()); }
   bool WriteBeforeDdl() const { return std::get<1>(GetParam()); }
   ExternalTabletServer* DdlTs() const { return DdlOnGlobalLocksOffNode() ? ts2_ : ts1_; }
@@ -2943,7 +3110,9 @@ class PgObjectLocksTestGlobalLocksOffDdlVsWriter
 // writer's backend to reach its catalog version.
 TEST_P(PgObjectLocksTestGlobalLocksOffDdlVsWriter, CreateIndex) {
   ASSERT_NO_FATALS(SetUpNodes());
-  ASSERT_NO_FATALS(CheckCreateIndexWithWriter(DdlTs(), WriterTs(), WriteBeforeDdl()));
+  ASSERT_NO_FATALS(CheckCreateIndexWithWriter(
+      DdlTs(), WriterTs(), WriteBeforeDdl(),
+      DdlOnGlobalLocksOffNode() ? kDdlDidNotWaitError : kStaleTxnError));
 }
 
 // The transaction inserts a row with no parent; an ADD FOREIGN KEY on the other node must never add
@@ -2953,8 +3122,10 @@ TEST_P(PgObjectLocksTestGlobalLocksOffDdlVsWriter, CreateIndex) {
 // - Write first, ADD FOREIGN KEY on ts2: it takes no object locks and does not wait. Its DDL
 //   transaction does not use table locks, so the tablets abort every transaction on the table, and
 //   the writer's COMMIT fails.
-// - Write after the ADD FOREIGN KEY: the insert takes a new lock, refreshes its catalog cache, sees
-//   the constraint and fails its check.
+// - Write after an ADD FOREIGN KEY on ts1: the transaction on ts2 has no global object locks and
+//   keeps its catalog cache, so the tablet rejects the insert with a schema version mismatch.
+// - Write after an ADD FOREIGN KEY on ts2: that DDL took no object locks and changed a table the
+//   transaction on ts1 had locked, so the transaction fails at the insert's new lock.
 TEST_P(PgObjectLocksTestGlobalLocksOffDdlVsWriter, AddForeignKey) {
   ASSERT_NO_FATALS(SetUpNodes());
   constexpr auto kAddForeignKey =
@@ -2987,7 +3158,9 @@ TEST_P(PgObjectLocksTestGlobalLocksOffDdlVsWriter, AddForeignKey) {
     ASSERT_NO_FATALS(WaitForCatalogVersionOn(WriterTs()));
     const auto insert_status = writer_conn.Execute(kInsertOrphan);
     LOG(INFO) << "Insert after the ADD FOREIGN KEY: " << insert_status;
-    ASSERT_STR_CONTAINS(insert_status.ToString(), "violates foreign key constraint");
+    ASSERT_STR_CONTAINS(
+        insert_status.ToString(),
+        DdlOnGlobalLocksOffNode() ? kDdlDidNotWaitError : kStaleTxnError);
     ASSERT_OK(writer_conn.Execute("ROLLBACK"));
   }
   // Where the constraint was added, no row may violate it.
@@ -3010,7 +3183,8 @@ INSTANTIATE_TEST_SUITE_P(
 // The second rolling restart, after every node has global object locks off: ts3 restarts with
 // table locks off, so a transaction there takes no object locks. Neither node's CREATE INDEX takes
 // global object locks, so each waits for all backends to reach its catalog version, including the
-// other node's transaction, instead of waiting for lock holders (#37355).
+// other node's transaction, instead of waiting for lock holders (#37355), and no transaction
+// applies it in the middle of its life.
 // - First parameter: the CREATE INDEX runs on ts3, and the transaction on ts1. Otherwise the other
 //   way round.
 // - Second parameter: as in PgObjectLocksTestGlobalLocksOffDdlVsWriter.
@@ -3030,7 +3204,7 @@ TEST_P(PgObjectLocksTestTableLocksOffCreateIndex, CreateIndex) {
   ASSERT_NO_FATALS(RestartWithTableLocksOff(ts3));
   ASSERT_NO_FATALS(CheckCreateIndexWithWriter(
       ddl_on_table_locks_off_node ? ts3 : ts1, ddl_on_table_locks_off_node ? ts1 : ts3,
-      write_before_ddl, /* writer_takes_object_locks = */ ddl_on_table_locks_off_node));
+      write_before_ddl, "schema version mismatch"));
 }
 
 INSTANTIATE_TEST_SUITE_P(

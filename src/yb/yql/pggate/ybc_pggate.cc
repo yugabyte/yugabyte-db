@@ -2197,14 +2197,13 @@ bool YBCIsLegacyModeForCatalogOps() {
   //     transaction block (i.e., with transactional DDL enabled) go via the kTransactional session
   //     type and would use the TransactionSnapshot's read time serial number.
   //
-  // A transaction without global object locks still takes local DML locks, so it also uses the PG
-  // mode of catalog operations: a DDL with global object locks that changes an object the
-  // transaction reads either committed before the transaction's lock on that object, or waits for
-  // it. Only a transaction that takes no object locks, such as an autonomous DDL in its separate
-  // DDL transaction, uses the legacy mode of catalog operations. Against such a DDL a reader still
-  // has the old fences: the tablets' breaking catalog version and table schema version checks.
-  //
-  return !pgapi || !pgapi->UsingObjectLocksLocally() || YBCIsSysTablePrefetchingStarted();
+  // A transaction without global object locks uses the legacy mode of catalog operations, with or
+  // without local DML locks. Its DDLs take no object locks, and neither do the DDLs of the other
+  // transactions like it, so its catalog read time must not move under it the way a CatalogSnapshot
+  // does. It moves only at the start of a statement: such a transaction applies no invalidation
+  // messages in the middle of its life (AcceptInvalidationMessages).
+  return !pgapi || !pgapi->UsingObjectLocksGloballyForCurrentTxn() ||
+         YBCIsSysTablePrefetchingStarted();
 }
 
 bool YBCUsingObjectLocksGloballyForCurrentTxn() {
@@ -2415,6 +2414,7 @@ YbcStatus YBCGetTserverCatalogMessageLists(
     return ToYBCStatus(result.status());
   }
   const auto &catalog_messages_lists = result.get();
+  message_lists->all_from_locked_ddls = catalog_messages_lists.all_from_locked_ddls();
   if (catalog_messages_lists.entries_size() == 0) {
     return YBCStatusOK();
   }

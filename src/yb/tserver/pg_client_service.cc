@@ -2493,6 +2493,7 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     request.set_num_catalog_versions(num_catalog_versions);
     RETURN_NOT_OK(tablet_server_.GetTserverCatalogMessageLists(request, &response));
     resp->mutable_entries()->Swap(response.mutable_entries());
+    resp->set_all_from_locked_ddls(response.all_from_locked_ddls());
     return Status::OK();
   }
 

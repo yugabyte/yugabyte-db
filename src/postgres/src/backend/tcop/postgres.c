@@ -4967,6 +4967,42 @@ YBRefreshCacheWrapperImpl(uint64_t catalog_master_version, bool is_retry,
 				reason = 4;
 		}
 	}
+
+	/*
+	 * A refresh in the middle of a transaction is safe only if every DDL it
+	 * picks up held global object locks, and so waited for this transaction's
+	 * locks. Otherwise, fail. For example, a transaction from before the
+	 * promotion of ysql_yb_enable_global_object_locking_infra rewrites a table
+	 * that this transaction has read: applying that would make it read the new
+	 * table, which is empty at its snapshot.
+	 */
+	if (!full_refresh_allowed && reason != 3 && IsTransactionState())
+	{
+		Assert(YBCUsingObjectLocksGloballyForCurrentTxn());
+		/* Too far behind for lists: the tserver still knows the answer. */
+		if (reason == 2)
+			HandleYBStatus(YBCGetTserverCatalogMessageLists(MyDatabaseId,
+															local_catalog_version,
+															num_catalog_versions,
+															&message_lists));
+
+		/*
+		 * The tserver's answer for the range is false also when it cannot
+		 * tell, such as after a restart. The lists then decide, if there are
+		 * any.
+		 */
+		if (!message_lists.all_from_locked_ddls)
+		{
+			if (message_lists.num_lists > 0)
+				YbFailOnUnlockedDdls(&message_lists);
+			else
+				ereport(ERROR,
+						(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+						 errmsg("could not serialize access due to a concurrent DDL "
+								"that may not have waited for this transaction")));
+		}
+	}
+
 	if (message_lists.num_lists > 0)
 	{
 		YbResetNeedInvalidateAllTableCache();

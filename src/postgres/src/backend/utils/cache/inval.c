@@ -1201,7 +1201,7 @@ AcceptInvalidationMessages(void)
 #endif
 
 	if (OidIsValid(MyDatabaseId) &&
-		YbUsingObjectLocksLocally() &&
+		YBCUsingObjectLocksGloballyForCurrentTxn() &&
 		YbIsInvalidationMessageEnabled())
 	{
 		YbMaybeRefreshCache();
@@ -1544,6 +1544,14 @@ YbLogInvalidationMessages(const SharedInvalidationMessage *msgs, int nmsgs)
 						 msgs[i].rs.dbId,
 						 msgs[i].rs.relid);
 					break;
+				case YB_SHAREDINVALLOCKEDDDL_ID:
+					elog(DEBUG1, "msgs[%d]: id=%d yb_version=%d yb_sender_pid=%d full_invalidation=%d",
+						 i,
+						 msgs[i].id,
+						 msgs[i].yb_ld.yb_version,
+						 msgs[i].yb_ld.yb_sender_pid,
+						 msgs[i].yb_ld.full_invalidation);
+					break;
 			}
 		}
 }
@@ -1583,6 +1591,9 @@ YbCanApplyMessage(const SharedInvalidationMessage *msg)
 			return msg->sn.yb_version == YbSharedInvalSnapshotMsgVersion;
 		case SHAREDINVALRELSYNC_ID:
 			return msg->rs.yb_version == YbSharedInvalRelSyncMsgVersion;
+		case YB_SHAREDINVALLOCKEDDDL_ID:
+			return msg->yb_ld.yb_version == YbSharedInvalLockedDdlMsgVersion &&
+				!msg->yb_ld.full_invalidation;
 		default:
 			/* As of PG19 the above are all the message types. */
 			Assert(false);

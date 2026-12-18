@@ -1430,6 +1430,30 @@ Status TabletServer::get_ysql_db_oid_to_cat_version_info_map(
   return Status::OK();
 }
 
+void TabletServer::InvalidationMessagesInfo::Track(
+    uint64_t version, const std::optional<std::string>& message_list) {
+  if (!tracking_started) {
+    tracking_started = true;
+    last_unlocked_version = version - 1;
+  } else if (version > max_tracked_version + 1) {
+    last_unlocked_version = std::max(last_unlocked_version, version - 1);
+  }
+  // An empty list is a version that changed nothing in the catalog.
+  const bool locked =
+      message_list && (message_list->empty() ||
+                       static_cast<int8_t>(message_list->front()) == kYBCLockedDdlInvalMessageId);
+  if (!locked) {
+    last_unlocked_version = std::max(last_unlocked_version, version);
+  }
+  max_tracked_version = std::max(max_tracked_version, version);
+}
+
+bool TabletServer::InvalidationMessagesInfo::AllFromLockedDdls(
+    uint64_t after_version, uint64_t num_versions) const {
+  return tracking_started && last_unlocked_version <= after_version &&
+         max_tracked_version >= after_version + num_versions;
+}
+
 Status TabletServer::GetTserverCatalogMessageLists(
     const GetTserverCatalogMessageListsRequestPB& req,
     GetTserverCatalogMessageListsResponsePB *resp) const {
@@ -1445,6 +1469,8 @@ Status TabletServer::GetTserverCatalogMessageLists(
     LOG(WARNING) << "Could not find messages for database " << db_oid;
     return Status::OK();
   }
+  resp->set_all_from_locked_ddls(
+      it->second.AllFromLockedDdls(ysql_catalog_version, num_catalog_versions));
   const auto& messages_vec = it->second.queue;
   uint64_t expected_version = ysql_catalog_version + 1;
   // Because messages_vec is sorted, we can use std::lower_bound with a custom
@@ -1630,6 +1656,7 @@ Status TabletServer::SetTserverCatalogMessageList(
     LOG(INFO) << "appending version " << new_catalog_version << ", message_list: " << msg_info
               << ", db " << db_oid;
     db_message_lists->emplace_back(new_catalog_version, message_list, now);
+    it2->second.Track(new_catalog_version, message_list);
   } else  {
     // std::lower_bound: returns an iterator pointing to the first element in the range
     // that is not less than (i.e., greater than or equal to) new_catalog_version.
@@ -1638,6 +1665,7 @@ Status TabletServer::SetTserverCatalogMessageList(
                 << msg_info << " before existing version " << std::get<0>(*it3)
                 << ", db " << db_oid;
       db_message_lists->insert(it3, std::make_tuple(new_catalog_version, message_list, now));
+      it2->second.Track(new_catalog_version, message_list);
     } else {
       VLOG(2) << "found existing version: " << new_catalog_version;
     }
@@ -2258,14 +2286,15 @@ void TabletServer::MergeInvalMessagesIntoQueueUnlocked(
   // We do need to perform a merge, because both the queue and the incoming messages are sorted by
   // version, it is similar to a merge sort strategy.
   DoMergeInvalMessagesIntoQueueUnlocked(
-      db_oid, db_catalog_inval_messages_data, start_index, end_index, &it->second.queue, debug_id);
+      db_oid, db_catalog_inval_messages_data, start_index, end_index, &it->second, debug_id);
 }
 
 void TabletServer::DoMergeInvalMessagesIntoQueueUnlocked(
     uint32_t db_oid,
     const tserver::DBCatalogInvalMessagesDataPB& db_catalog_inval_messages_data,
-    int start_index, int end_index, InvalidationMessagesQueue *db_message_lists,
+    int start_index, int end_index, InvalidationMessagesInfo *info,
     uint64_t debug_id) {
+  InvalidationMessagesQueue *db_message_lists = &info->queue;
   bool changed = false;
   auto it = db_message_lists->begin();
   CoarseTimePoint now = CoarseMonoClock::Now();
@@ -2304,6 +2333,7 @@ void TabletServer::DoMergeInvalMessagesIntoQueueUnlocked(
                 << ", db " << db_oid << ", debug_id: " << debug_id;
       it = db_message_lists->insert(it,
           std::make_tuple(incoming_version, incoming_message_list, now));
+      info->Track(incoming_version, incoming_message_list);
       changed = true;
       // After insertion, it points to the newly inserted incoming version, advance it to the
       // original existing version.
@@ -2330,6 +2360,7 @@ void TabletServer::DoMergeInvalMessagesIntoQueueUnlocked(
     LOG(INFO) << "appending version " << current_version << ", message_list: " << msg_info
               << ", db " << db_oid << ", debug_id: " << debug_id;
     db_message_lists->emplace_back(current_version, message_list, now);
+    info->Track(current_version, message_list);
     changed = true;
   }
   if (changed) {

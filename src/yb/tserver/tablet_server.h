@@ -702,6 +702,18 @@ class TabletServer : public DbServerBase, public TabletServerIf {
   struct InvalidationMessagesInfo {
     uint64_t cutoff_catalog_version = 0;
     InvalidationMessagesQueue queue;
+
+    // A DDL that held global object locks puts a marker first in its message list
+    // (kYBCLockedDdlInvalMessageId). A PG backend must not apply any other DDL in the middle of a
+    // transaction, and it asks about catalog versions whose messages the queue may no longer have,
+    // so remember the last version without the marker. Versions that never reached this tserver
+    // count as unmarked: a gap before a new version moves last_unlocked_version to the gap's end.
+    bool tracking_started = false;
+    uint64_t last_unlocked_version = 0;
+    uint64_t max_tracked_version = 0;
+
+    void Track(uint64_t version, const std::optional<std::string>& message_list);
+    bool AllFromLockedDdls(uint64_t after_version, uint64_t num_versions) const;
   };
   using DbOidToInvalidationMessagesMap = std::unordered_map<uint32_t, InvalidationMessagesInfo>;
   DbOidToInvalidationMessagesMap ysql_db_invalidation_messages_map_ GUARDED_BY(lock_);
@@ -781,7 +793,7 @@ class TabletServer : public DbServerBase, public TabletServerIf {
       const tserver::DBCatalogInvalMessagesDataPB& db_catalog_inval_messages_data,
       int start_index,
       int end_index,
-      InvalidationMessagesQueue *db_message_lists,
+      InvalidationMessagesInfo *info,
       uint64_t debug_id) REQUIRES(lock_);
 
   void MakeRelcacheInitConnection(const std::string& dbname);

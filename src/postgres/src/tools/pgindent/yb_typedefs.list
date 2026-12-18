@@ -224,6 +224,7 @@ YbSendDirectFn
 YbSeqScan
 YbSeqScanState
 YbSessionStats
+YbSharedInvalLockedDdlMsg
 YbSkipIntentsTxnState
 YbSkippableEntities
 YbSkippableEntityType
