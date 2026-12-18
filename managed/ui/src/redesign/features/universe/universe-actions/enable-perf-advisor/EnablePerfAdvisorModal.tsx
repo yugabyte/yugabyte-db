@@ -65,7 +65,7 @@ export const EnablePerfAdvisorModal = ({
   const destinationQuery = {
     query: { enabled: isPaOnlineModeEnabled && open && !isUniverseRegisteredToPA }
   };
-  const { data: integrations = [] } = useListAeonIntegrations(destinationQuery);
+  const { data: integrations = [] } = useListAeonIntegrations(undefined, destinationQuery);
   const { data: endpoints = [] } = useListPerfAdvisorEndpoints(undefined, destinationQuery);
   const destinations: (PaOnlineDestination & { label: string })[] = [
     ...integrations.map((integration) => ({

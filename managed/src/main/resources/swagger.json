@@ -15327,6 +15327,15 @@
           "description" : "Whether advanced observability (metrics export) is enabled",
           "type" : "boolean"
         },
+        "aeonIntegrationName" : {
+          "description" : "Aeon integration name, set for ONLINE mode against an Aeon integration only",
+          "type" : "string"
+        },
+        "aeonIntegrationUuid" : {
+          "description" : "Aeon integration UUID, set for ONLINE mode against an Aeon integration only",
+          "format" : "uuid",
+          "type" : "string"
+        },
         "mode" : {
           "description" : "How the universe is registered with the collector",
           "enum" : [
@@ -15362,6 +15371,15 @@
         "advancedObservability" : {
           "description" : "Whether advanced observability (metrics export to Prometheus) is enabled",
           "type" : "boolean"
+        },
+        "aeonIntegrationName" : {
+          "description" : "Aeon integration name, set for ONLINE mode against an Aeon integration only",
+          "type" : "string"
+        },
+        "aeonIntegrationUuid" : {
+          "description" : "Aeon integration UUID, set for ONLINE mode against an Aeon integration only",
+          "format" : "uuid",
+          "type" : "string"
         },
         "mode" : {
           "description" : "How the universe is registered with the collector",
