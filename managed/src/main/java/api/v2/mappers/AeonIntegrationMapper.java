@@ -24,7 +24,11 @@ public final class AeonIntegrationMapper {
 
   public AeonIntegrationService.Spec toSpec(AeonIntegrationSpec spec) {
     return new AeonIntegrationService.Spec(
-        spec.getName(), spec.getYbmUrl(), spec.getIngestUrl(), spec.getServiceKey());
+        spec.getName(),
+        spec.getYbmUrl(),
+        spec.getIngestUrl(),
+        spec.getServiceKey(),
+        spec.getMetricsScrapeIntervalSec());
   }
 
   /** The integration as v2 returns it. The service key and the keys' tokens are never included. */
@@ -33,6 +37,7 @@ public final class AeonIntegrationMapper {
     spec.setName(integration.getName());
     spec.setYbmUrl(integration.getYbmUrl());
     spec.setIngestUrl(integration.getIngestUrl());
+    spec.setMetricsScrapeIntervalSec(integration.getMetricsScrapeIntervalSec());
 
     AeonIngestKey current = integration.currentKey().orElse(null);
     List<AeonIngestKey> keys =
