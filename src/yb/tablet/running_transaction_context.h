@@ -34,6 +34,7 @@
 #include "yb/util/math_util.h"
 #include "yb/util/shared_lock.h"
 #include "yb/util/status_callback.h"
+#include "yb/util/std_util.h"
 
 namespace yb {
 namespace tablet {
@@ -110,19 +111,6 @@ class RunningTransactionContext {
   // Used only in tests.
   Delayer delayer_;
 };
-
-// Wraps a callback so it only executes while the weak_ptr target is alive.
-// The locked shared_ptr is held for the callback's duration, preventing destruction mid-callback.
-template <class Callback>
-auto GuardedByWeak(std::weak_ptr<void> weak, Callback&& callback) {
-  return [weak = std::move(weak), callback = std::forward<Callback>(callback)](auto&&... args) {
-    auto guard = weak.lock();
-    if (!guard) {
-      return;
-    }
-    callback(std::forward<decltype(args)>(args)...);
-  };
-}
 
 } // namespace tablet
 } // namespace yb

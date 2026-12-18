@@ -31,9 +31,9 @@ class TestConsensusContext : public ConsensusContext {
 
   bool AreWritesStopped() override { return false; }
 
-  PostponedApplyPtr PostponeApply(
-      const LWReplicateMsg& replicate_msg, PostponedApplyPtr postponed) override {
-    return nullptr;
+  std::future<void> PostponeApply(
+      const LWReplicateMsg& replicate_msg, const ResumeApplyFunc& resume) override {
+    return {};
   }
 
   Result<HybridTime> PreparePeerRequest() override { return HybridTime(); }

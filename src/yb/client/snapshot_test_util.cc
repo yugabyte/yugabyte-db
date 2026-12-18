@@ -23,6 +23,10 @@
 #include "yb/rpc/rpc_controller.h"
 
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/flags.h"
+#include "yb/util/sync_point.h"
+
+DECLARE_bool(TEST_enable_sync_points);
 #include "yb/util/format.h"
 #include "yb/util/status_format.h"
 
@@ -506,6 +510,42 @@ Result<master::SnapshotInfoPB> SnapshotTestUtil::WaitScheduleSnapshot(
     return false;
   }, kSnapshotInterval + kSnapshotInterval / 2, "Schedule did not create a snapshot in time"));
   return matching_snapshot;
+}
+
+SnapshotFlushInterceptor::SnapshotFlushInterceptor(const tablet::Tablet* tablet, Status failure)
+    : tablet_(tablet), failure_(std::move(failure)) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_sync_points) = true;
+  auto* sync = SyncPoint::GetInstance();
+  sync->SetCallBack("Tablet::Flush:SnapshotCreation", [this](void* arg) {
+    auto& [tablet, status] = *static_cast<std::pair<tablet::Tablet*, Status>*>(arg);
+    if (tablet != tablet_ || taken_.exchange(true)) {
+      return;
+    }
+    LOG(INFO) << "Intercepted snapshot flush of " << tablet << ", failure: " << failure_;
+    intercepted_.CountDown();
+    if (!failure_.ok()) {
+      status = failure_;
+      return;
+    }
+    released_.Wait();
+  });
+  sync->EnableProcessing();
+}
+
+SnapshotFlushInterceptor::~SnapshotFlushInterceptor() {
+  Release();
+  auto* sync = SyncPoint::GetInstance();
+  sync->DisableProcessing();
+  sync->ClearAllCallBacks();
+}
+
+Status SnapshotFlushInterceptor::WaitIntercepted(MonoDelta timeout) {
+  SCHECK(intercepted_.WaitFor(timeout), TimedOut, "Snapshot flush was not intercepted");
+  return Status::OK();
+}
+
+void SnapshotFlushInterceptor::Release() {
+  released_.CountDown();
 }
 
 } // namespace client

@@ -1799,10 +1799,7 @@ bool PeerMessageQueue::ResponseFromPeer(const std::string& peer_uuid,
       peer->leader_lease_expiration.OnReplyFromFollower();
       peer->leader_ht_lease_expiration.OnReplyFromFollower();
 
-      majority_replicated.op_id = queue_state_.majority_replicated_op_id;
-      majority_replicated.leader_lease_expiration = LeaderLeaseExpirationWatermark();
-      majority_replicated.ht_lease_expiration = HybridTimeLeaseExpirationWatermark();
-      majority_replicated.num_sst_files = NumSSTFilesWatermark();
+      majority_replicated = GetMajorityReplicatedData();
     }
 
     UpdateAllReplicatedOpId(&queue_state_.all_replicated_op_id);
@@ -1999,6 +1996,27 @@ bool PeerMessageQueue::IsOpInLog(const yb::OpId& desired_op) const {
   }
   LOG_WITH_PREFIX(FATAL) << "Error while reading the log: " << result.status();
   return false; // Unreachable; here to squelch GCC warning.
+}
+
+void PeerMessageQueue::NotifyObserversOfMajorityReplicated() {
+  MajorityReplicatedData majority_replicated;
+  {
+    LockGuard lock(queue_lock_);
+    if (queue_state_.mode != Mode::LEADER) {
+      return;
+    }
+    majority_replicated = GetMajorityReplicatedData();
+  }
+  NotifyObserversOfMajorityReplOpChange(majority_replicated);
+}
+
+MajorityReplicatedData PeerMessageQueue::GetMajorityReplicatedData() {
+  return MajorityReplicatedData {
+    .op_id = queue_state_.majority_replicated_op_id,
+    .leader_lease_expiration = LeaderLeaseExpirationWatermark(),
+    .ht_lease_expiration = HybridTimeLeaseExpirationWatermark(),
+    .num_sst_files = NumSSTFilesWatermark(),
+  };
 }
 
 void PeerMessageQueue::NotifyObserversOfMajorityReplOpChange(

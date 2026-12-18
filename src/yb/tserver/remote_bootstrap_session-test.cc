@@ -114,6 +114,7 @@ void RemoteBootstrapSessionTest::SetUpTabletPeer() {
       /*tablet_splitter=*/nullptr,
       /*persistence_gate=*/nullptr,
       /*ysql_lease_check=*/nullptr,
+      /*snapshot_flush_pool=*/nullptr,
       std::shared_future<client::YBClient*>()));
 
   // TODO similar to code in tablet_peer-test, consider refactor.

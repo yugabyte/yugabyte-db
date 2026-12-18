@@ -443,7 +443,7 @@ Status TabletSnapshots::Create(const CreateSnapshotData& data) {
   if (data.snapshot_hybrid_time && participant && FLAGS_snapshot_wait_for_pending_applies) {
     // Restore drops intents, so transactions committed at or before the snapshot hybrid time must
     // be fully written to regular DB. Their APPLY operations precede this one, but large ones are
-    // written by ApplyIntentsTask after it. Followers postpone this operation instead of waiting
+    // written by ApplyIntentsTask after it. Replicas postpone this operation instead of waiting
     // here, see TabletPeer::PostponeApply.
     RETURN_NOT_OK(participant->WaitForPendingApplies(data.snapshot_hybrid_time));
     step_start = LogSnapshotStepDone(LogPrefix(), "Snapshot wait for pending applies", step_start);

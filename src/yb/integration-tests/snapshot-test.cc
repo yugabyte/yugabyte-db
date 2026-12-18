@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <future>
+#include <optional>
 
 #include <gtest/gtest.h>
 
@@ -29,6 +30,7 @@
 
 #include "yb/consensus/consensus.h"
 #include "yb/consensus/consensus.pb.h"
+#include "yb/consensus/raft_consensus.h"
 
 #include "yb/docdb/consensus_frontier.h"
 
@@ -93,7 +95,9 @@ DECLARE_bool(enable_load_balancing);
 DECLARE_bool(enable_ysql);
 DECLARE_bool(flush_rocksdb_on_shutdown);
 DECLARE_bool(snapshot_create_flush_before_submit);
+DECLARE_bool(snapshot_postpone_apply_for_flush);
 DECLARE_bool(TEST_enable_sync_points);
+DECLARE_int32(leader_lease_duration_ms);
 DECLARE_int32(snapshot_preflush_timeout_ms);
 DECLARE_int32(tablet_flush_concurrency);
 DECLARE_int32(tablet_flush_max_outstanding);
@@ -241,6 +245,21 @@ class SnapshotTest : public SnapshotTestBase<MiniCluster> {
     auto* leader = GetLeaderForTablet(cluster_.get(), tablet_id);
     SCHECK_NOTNULL(leader);
     return leader;
+  }
+
+  // Reads the lease status on another thread, since the call waits for the Raft lock. Returns
+  // nullopt if it does not return within timeout.
+  std::optional<consensus::LeaderLeaseStatus> TryGetLeaderLeaseStatus(
+      TestThreadHolder& threads, const std::shared_ptr<consensus::RaftConsensus>& consensus,
+      MonoDelta timeout) {
+    auto result = std::make_shared<std::atomic<int>>(-1);
+    threads.AddThreadFunctor([consensus, result] {
+      result->store(std::to_underlying(consensus->GetLeaderLeaseStatusIfLeader(nullptr)));
+    });
+    if (!WaitFor([&result] { return result->load() >= 0; }, timeout, "Lease status").ok()) {
+      return std::nullopt;
+    }
+    return static_cast<consensus::LeaderLeaseStatus>(result->load());
   }
 
   uint64_t ActiveFlushes(MiniTabletServer* server) {
@@ -701,6 +720,103 @@ TEST_F(SnapshotTest, PreflushDoesNotBlockReplication) {
   release_last.CountDown();
   threads.JoinAll();
   ASSERT_TRUE(submitted.load(std::memory_order_acquire));
+  ASSERT_NO_FATALS(VerifySnapshotFiles(snapshot_id));
+}
+
+// Before a replica applies a snapshot operation, it flushes the tablet in the background. A long
+// flush must not hold the tablet's Raft lock: the leader would stop extending its lease and
+// replicating writes.
+TEST_F(SnapshotTest, LongFlushDoesNotBlockLeader) {
+  auto workload = CreateDefaultWorkload();
+  workload.set_num_tablets(1);
+  workload.Setup();
+  const auto peers =
+      ASSERT_RESULT(ListTabletPeersForTableName(cluster_.get(), kTableName.table_name()));
+  ASSERT_EQ(peers.size(), 3);
+  const auto tablet_id = peers.front()->tablet_id();
+  ASSERT_OK(ResultToStatus(WaitForReadyLeader(tablet_id)));
+  const auto leader_peer = ASSERT_RESULT(GetLeaderPeerForTablet(cluster_.get(), tablet_id));
+  const auto leader_tablet = ASSERT_RESULT(leader_peer->shared_tablet());
+  const auto leader_consensus = ASSERT_RESULT(leader_peer->GetRaftConsensus());
+
+  client::SnapshotFlushInterceptor interceptor(leader_tablet.get());
+  TestThreadHolder threads;
+  auto cleanup = ScopeExit([&] {
+    interceptor.Release();
+    workload.StopAndJoin();
+    threads.JoinAll();
+  });
+  TxnSnapshotId snapshot_id;
+  threads.AddThreadFunctor([&] { snapshot_id = CreateSnapshot(); });
+  ASSERT_OK(interceptor.WaitIntercepted(10s * kTimeMultiplier));
+
+  // Longer than the leader lease, so the lease must have been extended during the flush.
+  SleepFor(FLAGS_leader_lease_duration_ms * 2ms);
+  ASSERT_EQ(TryGetLeaderLeaseStatus(threads, leader_consensus, 5s),
+            consensus::LeaderLeaseStatus::HAS_LEASE);
+  // Other flushes of the tablet do not wait for the held one.
+  ASSERT_OK(cluster_->FlushTablets());
+
+  std::vector<int64_t> applied_before;
+  for (const auto& peer : peers) {
+    applied_before.push_back(ASSERT_RESULT(peer->GetConsensus())->GetLastAppliedOpId().index);
+  }
+  // Clients get their writes acknowledged only after the leader applies them, so watch the
+  // followers, which apply what the majority replicated.
+  workload.Start();
+  for (size_t i = 0; i != peers.size(); ++i) {
+    if (peers[i] == leader_peer) {
+      continue;
+    }
+    auto consensus = ASSERT_RESULT(peers[i]->GetConsensus());
+    ASSERT_OK(WaitFor([&] {
+      return consensus->GetLastAppliedOpId().index > applied_before[i];
+    }, 10s * kTimeMultiplier, "Follower applies writes during the leader's snapshot flush"));
+  }
+  const auto leader_applied_before =
+      applied_before[std::find(peers.begin(), peers.end(), leader_peer) - peers.begin()];
+  ASSERT_EQ(leader_consensus->GetLastAppliedOpId().index, leader_applied_before)
+      << "Leader applied past the postponed snapshot operation";
+
+  interceptor.Release();
+  ASSERT_OK(WaitFor([&] {
+    return leader_consensus->GetLastAppliedOpId().index > leader_applied_before;
+  }, 10s * kTimeMultiplier, "Leader applies after the flush"));
+  workload.StopAndJoin();
+  threads.JoinAll();
+  ASSERT_NO_FATALS(VerifySnapshotFiles(snapshot_id));
+  ASSERT_OK(WaitAllReplicasSynchronizedWithLeader(
+      cluster_.get(), 10s * kTimeMultiplier, RequireLeaderIsReady::kTrue, WaitForApplied::kTrue));
+}
+
+// With snapshot_postpone_apply_for_flush off, the apply of a snapshot operation flushes the tablet
+// while holding the Raft lock.
+TEST_F(SnapshotTest, PostponeApplyForFlushOff) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_snapshot_postpone_apply_for_flush) = false;
+  auto workload = CreateDefaultWorkload();
+  workload.set_num_tablets(1);
+  workload.Setup();
+  const auto peers =
+      ASSERT_RESULT(ListTabletPeersForTableName(cluster_.get(), kTableName.table_name()));
+  const auto tablet_id = peers.front()->tablet_id();
+  ASSERT_OK(ResultToStatus(WaitForReadyLeader(tablet_id)));
+  const auto leader_peer = ASSERT_RESULT(GetLeaderPeerForTablet(cluster_.get(), tablet_id));
+  const auto leader_tablet = ASSERT_RESULT(leader_peer->shared_tablet());
+  const auto leader_consensus = ASSERT_RESULT(leader_peer->GetRaftConsensus());
+
+  client::SnapshotFlushInterceptor interceptor(leader_tablet.get());
+  TestThreadHolder threads;
+  auto cleanup = ScopeExit([&] {
+    interceptor.Release();
+    threads.JoinAll();
+  });
+  TxnSnapshotId snapshot_id;
+  threads.AddThreadFunctor([&] { snapshot_id = CreateSnapshot(); });
+  ASSERT_OK(interceptor.WaitIntercepted(10s * kTimeMultiplier));
+  ASSERT_EQ(TryGetLeaderLeaseStatus(threads, leader_consensus, 1s), std::nullopt)
+      << "Raft lock is not held during the snapshot flush";
+  interceptor.Release();
+  threads.JoinAll();
   ASSERT_NO_FATALS(VerifySnapshotFiles(snapshot_id));
 }
 

@@ -185,4 +185,17 @@ template<typename P>
 using PointerUnorderedSet = std::unordered_set<
     P, std_util_internal::TransparentPointerHash, std_util_internal::TransparentPointerKeyEqual>;
 
+// Wraps a callback so it only executes while the weak_ptr target is alive.
+// The locked shared_ptr is held for the callback's duration, preventing destruction mid-callback.
+template <class Callback>
+auto GuardedByWeak(std::weak_ptr<void> weak, Callback&& callback) {
+  return [weak = std::move(weak), callback = std::forward<Callback>(callback)](auto&&... args) {
+    auto guard = weak.lock();
+    if (!guard) {
+      return;
+    }
+    callback(std::forward<decltype(args)>(args)...);
+  };
+}
+
 } // namespace yb

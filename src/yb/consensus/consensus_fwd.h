@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <type_traits>
 
@@ -62,8 +63,9 @@ typedef scoped_refptr<LeaderElection> LeaderElectionPtr;
 class PeerProxy;
 typedef std::unique_ptr<PeerProxy> PeerProxyPtr;
 
-class PostponedApply;
-using PostponedApplyPtr = std::unique_ptr<PostponedApply>;
+// Resumes applying operations after ConsensusContext::PostponeApply postponed one. Can be called
+// from any thread, also after the replica is shut down.
+using ResumeApplyFunc = std::function<void()>;
 
 class MultiRaftHeartbeatBatcher;
 using MultiRaftHeartbeatBatcherPtr = std::shared_ptr<MultiRaftHeartbeatBatcher>;

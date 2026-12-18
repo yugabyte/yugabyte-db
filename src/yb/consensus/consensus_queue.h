@@ -491,6 +491,10 @@ class PeerMessageQueue {
 
   void SetNotificationStrandCgroup(Cgroup* cgroup);
 
+  // In LEADER mode, notifies observers of the current majority replicated data again, so the leader
+  // applies operations it stopped at. Does nothing in other modes.
+  void NotifyObserversOfMajorityReplicated();
+
  private:
   FRIEND_TEST(ConsensusQueueTest, TestQueueAdvancesCommittedIndex);
   FRIEND_TEST(ConsensusQueueTest, TestReadReplicatedMessagesForCDC);
@@ -645,6 +649,7 @@ class PeerMessageQueue {
   MicrosTime HybridTimeLeaseExpirationWatermark() REQUIRES(queue_lock_);
   OpId OpIdWatermark() REQUIRES(queue_lock_);
   uint64_t NumSSTFilesWatermark() REQUIRES(queue_lock_);
+  MajorityReplicatedData GetMajorityReplicatedData() REQUIRES(queue_lock_);
 
   // Reads operations from the log cache in the range (after_index, to_index].
   //
