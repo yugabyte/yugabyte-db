@@ -16688,7 +16688,13 @@ yb_lookup_tablegroups:
 												yb_index_rel->rd_indam &&
 												yb_index_rel->rd_indam->yb_amiscopartitioned);
 
-			RelationClose(yb_index_rel);
+			/*
+			 * NULL means the index was dropped after the scan read its row,
+			 * e.g. while this command waited for the lock on an earlier
+			 * relation.
+			 */
+			if (yb_index_rel != NULL)
+				RelationClose(yb_index_rel);
 
 			if (isPrimaryIndex || isCopartitionedIndex)
 			{
