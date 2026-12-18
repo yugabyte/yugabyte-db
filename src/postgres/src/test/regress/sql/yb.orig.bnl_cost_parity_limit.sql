@@ -8,17 +8,20 @@
 -- order of t or of the primary key any 512 consecutive rows hold all of
 -- them, so the first rows a LIMIT of up to 512 reads all have different
 -- keys.  In the order of k, the 40 rows of a key are adjacent.  g takes 8
--- values in rotation.  The inner is ce.r or ce.rC, joined on its primary
--- key.
+-- values in rotation.  h takes the 512 values in a pseudo-random order, so
+-- the first rows repeat some keys: the first 400 rows hold 286 of them.
+-- The inner is ce.r or ce.rC, joined on its primary key.
 --
 -- NL reads the inner once for each outer row and NL/m once for each new key.
 -- BNL reads it once for the batch, which the LIMIT trims to the outer rows
 -- it needs, so BNL takes the fewest requests in every query here.
 --
--- Hash join and merge join are left out of the ranking, which
--- yb.orig.bnl_cost_parity has for them.  chosen can still be MJ: with the
--- outer in the order of k or in no order, a merge join over the index on k
--- stops as early as BNL does.
+-- Hash join (HJ) and merge join (MJ) are left out of the ranking where they
+-- read both tables whole; yb.orig.bnl_cost_parity ranks them.  With the
+-- outer in the order of k or in no order (...904 and ...906), a merge join
+-- over the index on k stops as early as BNL does and is ranked as well.
+-- ...906 also ranks the hash join: NL/m reads the inner for 10 keys there
+-- and must be costed below the hash join, which reads both tables whole.
 --
 -- DEPENDENCY: yb.orig.bnl_cost_parity_setup
 --
@@ -33,16 +36,17 @@ create table ce.f (
     t int,
     k int,
     g int,
+    h int,
     primary key (id asc)
 ) with (colocation = on);
 create index nonconcurrently on ce.f (t asc);
 create index nonconcurrently on ce.f (k asc);
 insert into ce.f
-    select i, i, (i * 239) % 512 + 1, i % 8 + 1
+    select i, i, (i * 239) % 512 + 1, i % 8 + 1, (hashint4(i) & 511) + 1
     from generate_series(1, 20480) i;
 analyze ce.f;
 
--- ...901-...906 join ce.f to the inner alone.  ...911 and ...912 join it to
+-- ...901-...907 join ce.f to the inner alone.  ...911 and ...912 join it to
 -- ce.s as well, in a nested loop (...911) or a batched nested loop (...912)
 -- above the compared join, so the LIMIT is not directly above that join.
 delete from queries;
@@ -68,8 +72,11 @@ base(qid, descr, tmpl, leading_hint, outer_joins) as (
     (905, 'g limit 200',
         'select s.id from ce.f s join @R@ r on r.pk = s.g order by s.t limit 200',
         'Leading((s r))', 0),
-    (906, 'k in k order limit 200',
-        'select s.id from ce.f s join @R@ r on r.pk = s.k order by s.k limit 200',
+    (906, 'k in k order limit 400',
+        'select s.id from ce.f s join @R@ r on r.pk = s.k order by s.k limit 400',
+        'Leading((s r))', 0),
+    (907, 'h limit 400',
+        'select s.id from ce.f s join @R@ r on r.pk = s.h order by s.t limit 400',
         'Leading((s r))', 0),
     (911, 'k under NL limit 200',
         'select s.id from ce.f s join @R@ r on r.pk = s.k join ce.s t on t.id = s.k order by s.t limit 200',
@@ -108,30 +115,8 @@ order by qid;
 
 set yb_bnl_batch_size = 1024;
 
--- Should return only the rows explained below.
---
--- ...901: NL and NL/m are costed below BNL, and chosen is NL/m.  They take 6
--- requests against BNL's 2.  BNL is charged an inner scan of 1024 keys where
--- its batch has 5.
---
--- ...902 and ...903: NL/m is costed below BNL and chosen, and takes 201 or
--- 513 requests against BNL's 2.  The Memoize node is costed for the share of
--- the outer's 20480 rows that find their key cached, 97.5%, where the first
--- 512 rows the LIMIT reads find none (#37390).
---
--- ...904: as ...902, without the ORDER BY.  chosen is MJ.
---
--- ...905: as ...902.  The first 200 rows hold all 8 keys, so NL/m takes 9
--- requests, still above BNL's 2.
---
--- ...906: NL/m is costed below BNL.  The cost of NL/m is in line with its 6
--- requests, because the first 200 rows in the order of k hold 5 keys.  The
--- cost of BNL is too high, as in ...901.  chosen is MJ.
---
--- ...911: as ...902, with the nested loop to ce.s between the compared join
--- and the LIMIT.
---
--- ...912 is not printed: BNL is costed lowest and chosen.
+-- The cost must rank the methods as their requests do.  Should return no
+-- rows.
 with m as (
     select qid, descr, label, total_cost, actual_rows,
            read_reqs, rows_scanned,
@@ -140,6 +125,8 @@ with m as (
            rank() over (partition by qid order by read_reqs, rows_scanned)  rt_rank
     from join_costs
     where label in ('BNL', 'NL', 'NL/m')
+       or (label = 'MJ' and qid % 1000 in (904, 906))
+       or (label = 'HJ' and qid % 1000 = 906)
 )
 select qid, descr,
        rank_labels(array_agg(label order by cost_rank, label),
@@ -157,6 +144,22 @@ from m join join_choice using (qid)
 group by qid, descr, chosen
 having not rank_consistent(array_agg(cost_rank order by label),
                            array_agg(rt_rank order by label))
+order by qid;
+
+-- The planner's own choice.  Should be BNL except in the queries explained
+-- below.
+--
+-- ...905: chosen is NL/m, which takes 9 requests against BNL's 2, although
+-- BNL is costed lower under the LIMIT.  For the join without the LIMIT, NL/m
+-- is costed below BNL on startup and in total, as its 28 requests against
+-- BNL's 40 warrant.
+--
+-- ...906: chosen is MJ, which takes the same 2 requests as BNL and scans
+-- more rows, although BNL is costed lower under the LIMIT.  For the join
+-- without the LIMIT, MJ is costed below BNL on startup and in total, as its
+-- 21 requests against BNL's 40 warrant.
+select qid, descr, chosen
+from join_choice join queries using (qid)
 order by qid;
 
 reset yb_bnl_batch_size;
