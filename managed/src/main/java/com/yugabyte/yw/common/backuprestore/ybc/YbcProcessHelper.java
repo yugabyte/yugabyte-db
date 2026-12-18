@@ -176,7 +176,14 @@ public final class YbcProcessHelper {
         String.format(
             "Expected %s yb-controller-server on node %s, found %d. Processes:%n%s",
             exactlyOne ? "exactly one" : "at most one", node.nodeName, pids.size(), output);
-    throw pids.size() > 1 ? new ExtraYbcProcessException(message) : new RuntimeException(message);
+    if (pids.size() > 1) {
+      // A retried CreateBackup or RestoreBackup skips the YBC upgrade, and this check with it.
+      throw new ExtraYbcProcessException(
+          message
+              + "\nStop the extra yb-controller-server processes on the node, then retry the"
+              + " task.");
+    }
+    throw new RuntimeException(message);
   }
 
   @VisibleForTesting

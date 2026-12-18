@@ -106,5 +106,6 @@ public class YbcProcessHelperTest {
             ExtraYbcProcessException.class,
             () -> YbcProcessHelper.checkSingle(node, output("YBC_PIDS:170 171"), false));
     assertThat(e.getMessage(), containsString("found 2"));
+    assertThat(e.getMessage(), containsString("Stop the extra yb-controller-server processes"));
   }
 }
