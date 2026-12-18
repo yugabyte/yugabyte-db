@@ -100,6 +100,41 @@ public class TestPgSubscriptionIndexBuild extends BasePgSubscriptionApplyTest {
   }
 
   /**
+   * Tablesync worker started before CREATE INDEX, copying after it.  Its
+   * catalog predates the index; the lock it takes on t for the copy accepts
+   * invalidation messages, which with object locking bring the catalog up to
+   * the node's version, so the copy writes the index entries.  A session
+   * holding SHARE on t keeps the worker at that lock while it creates the
+   * index; CREATE SUBSCRIPTION's ACCESS SHARE gets past it.
+   */
+  @Test
+  public void testCopyAfterCreateIndex() throws Exception {
+    try (Statement pub = pubConn.createStatement();
+         Statement sub = subConn.createStatement()) {
+      for (Statement stmt : new Statement[] {pub, sub}) {
+        stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val INT)");
+        stmt.execute("ALTER TABLE t REPLICA IDENTITY " + replicaIdentity);
+      }
+      pub.execute("INSERT INTO t SELECT g, g FROM generate_series(1, " + NUM_ROWS + ") g");
+    }
+    exec(pubConn, "CREATE PUBLICATION " + PUB_NAME + " FOR TABLE t");
+    try (Connection lockConn = getConnectionBuilder().withDatabase(SUB_DB).connect()) {
+      lockConn.setAutoCommit(false);
+      exec(lockConn, "LOCK TABLE t IN SHARE MODE");
+      exec(subConn, createSubscriptionSql(SUB_NAME, PUB_NAME, "copy_data = true"));
+      TestUtils.waitFor(() -> "1".equals(scalar(subConn,
+          "SELECT count(*) FROM pg_stat_subscription WHERE subname = '" + SUB_NAME
+          + "' AND relid = 't'::regclass")), TIMEOUT_MS, POLL_INTERVAL_MS);
+      assertEquals("the copy must wait for the lock", "0", scalar(subConn,
+          "SELECT count(*) FROM t"));
+      exec(lockConn, "CREATE INDEX NONCONCURRENTLY t_val_idx ON t (val)");
+      lockConn.commit();
+    }
+    waitForTablesReady(1);
+    checkIndexComplete();
+  }
+
+  /**
    * Holds the worker inside its transaction at the row with the given id until
    * the test releases an advisory lock.  An AFTER hold first reads t, which
    * flushes the rows buffered so far, so they are all written; a BEFORE hold
