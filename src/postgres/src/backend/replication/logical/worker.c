@@ -521,10 +521,16 @@ static XLogRecPtr remote_final_lsn = InvalidXLogRecPtr;
  * A batch is a run of buffered remote transactions applied in one local
  * transaction and committed once, with the last one's position.  It only ever
  * holds what had already been received: it is closed when nothing more is
- * queued, and at the limits in yb_batch_add_xact.  yb_batch_xacts counts the
- * remote transactions that have ended in the open local transaction; while it
- * is not zero a transaction is open although in_remote_transaction is false,
- * and none of those remote transactions may be confirmed to the publisher.
+ * queued, and at the limits in yb_batch_add_xact.  A remote transaction that
+ * has joined it and is still arriving when the queue runs dry keeps it open
+ * until its COMMIT, however long the publisher takes to send the rest: once
+ * that transaction has run a step it cannot be split off
+ * (yb_batch_before_message), and yb_subscription_apply_batch_max_delay_ms is
+ * checked only at a COMMIT.  Meanwhile the earlier remote transactions stay
+ * uncommitted and keep their locks.  yb_batch_xacts counts the remote
+ * transactions that have ended in the open local transaction; while it is not
+ * zero a transaction is open although in_remote_transaction is false, and none
+ * of those remote transactions may be confirmed to the publisher.
  */
 static bool yb_apply_buffered = false;
 static bool yb_apply_buffering_on = false;
@@ -4561,7 +4567,11 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 			}
 		}
 
-		/* YB: nothing more is queued, so nothing more can join the batch. */
+		/*
+		 * YB: nothing more is queued, so nothing more can join the batch.  A
+		 * remote transaction still arriving keeps it open; see
+		 * yb_apply_buffered.
+		 */
 		if (yb_batch_xacts > 0 && !in_remote_transaction)
 			yb_close_batch();
 
@@ -7340,8 +7350,13 @@ yb_batch_commit_fits(LogicalRepBeginData *begin_data)
 
 /*
  * YB: whether the remote transaction now beginning can join the open batch.
- * It cannot if it would not be buffered, or after a breaking catalog change
- * (yb_batch_catalog_changed).
+ * It cannot after a breaking catalog change (yb_batch_catalog_changed), or if
+ * a term of yb_can_buffer_xact that can change while a batch is open is now
+ * false.  table_states_not_ready is not checked here: the apply worker
+ * refreshes it between batches (ProcessSyncingRelations), but with
+ * retain_dead_tuples wait_for_local_flush's AllTablesyncsReady can refresh it
+ * within one, and a transaction that joins after that has yb_apply_buffered
+ * false while pggate buffering is still on.
  *
  * Each Perform is stamped with the commit time current when it is sent, so a
  * write of one remote transaction can leave stamped with a later one's.  The

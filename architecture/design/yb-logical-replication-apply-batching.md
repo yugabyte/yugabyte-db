@@ -75,7 +75,9 @@ committed once.
 - it holds `yb_subscription_apply_batch_max_txns` remote transactions (default 100);
 - it has consumed `yb_subscription_apply_batch_max_bytes` of protocol data (default 4MB);
 - it has been open for `yb_subscription_apply_batch_max_delay_ms` (default 100);
-- the stream is idle: `walrcv_receive()` returned 0 and no remote transaction is open;
+- the stream is idle: `walrcv_receive()` returned 0 and no remote transaction is open. A
+  remote transaction that has joined the batch and is still arriving keeps it open until its
+  COMMIT, however long the publisher takes, and the earlier ones keep their locks meanwhile;
 - a keepalive that asks for a reply arrives outside a remote transaction. Other keepalives do
   not close it: a walsender sends one each time it catches up with its WAL while not everything
   it sent is confirmed, so from a live publisher they come between almost every pair of
