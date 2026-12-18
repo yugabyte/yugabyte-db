@@ -2336,8 +2336,9 @@ Status Tablet::ApplyOperation(
   auto batch_hybrid_time = operation.hybrid_time();
 
   docdb::ConsensusFrontiers frontiers;
-  // Even if we have an external hybrid time, use the local commit hybrid time in the consensus
-  // frontier.
+  // The frontier starts at the local Raft time. The largest must stay there, since bootstrap
+  // takes the max committed hybrid time from it. NonTransactionalBatchWriter lowers the smallest
+  // to the time the records are written at.
   InitFrontiers(
     skip_opid_update ? OpId() : operation.op_id(), batch_hybrid_time,
       /* commit_ht= */ HybridTime::kInvalid, frontiers);
