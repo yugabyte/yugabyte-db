@@ -3783,9 +3783,11 @@ TEST_F(CDCSDKYsqlTest, YB_DISABLE_TEST_IN_TSAN(TestDeletedStreamRowsRemoved)) {
 }
 
 TEST_F(CDCSDKYsqlTest, TestCDCSDKStreamCleanupIndependentOfCatalogBgThread) {
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_bg_task_wait_ms) = 60 * 1000;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_cdc_bg_task_wait_ms) = 100;
   ASSERT_OK(SetUpWithParams(1, 1, false));
+  // Set after the setup: the LISTEN/NOTIFY bootstrap that the setup waits for runs from a catalog
+  // bg pass.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_bg_task_wait_ms) = 60 * 1000;
 
   const uint32_t num_tablets = 1;
   auto table = ASSERT_RESULT(
@@ -9904,8 +9906,7 @@ void CDCSDKYsqlTest::TestNonEligibleTableShouldNotGetAddedToCDCStream(
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) =
       create_consistent_snapshot_stream;
   ASSERT_OK(SetUpWithParams(
-      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */,
-      true /* set_pgsql_proxy_bind_address */));
+      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
   const auto tableName1 = "test_table_1";
   const auto tableName2 = "test_table_2";
@@ -10381,8 +10382,7 @@ void CDCSDKYsqlTest::TestNonEligibleTableRemovalFromCDCStream(bool use_consisten
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replica_identity) = false;
   // Setup cluster.
   ASSERT_OK(SetUpWithParams(
-      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */,
-      true /* set_pgsql_proxy_bind_address */));
+      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
   const auto tableName1 = "test_table_1";
   const auto tableName2 = "test_table_2";
@@ -10551,8 +10551,7 @@ void CDCSDKYsqlTest::TestChildTabletsOfNonEligibleTableDoNotGetAddedToCDCStream(
   SyncPoint::GetInstance()->EnableProcessing();
   // Setup cluster.
   ASSERT_OK(SetUpWithParams(
-      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */,
-      true /* set_pgsql_proxy_bind_address */));
+      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
   const auto tableName1 = "test_table_1";
   ASSERT_OK(conn.ExecuteFormat(
@@ -10888,8 +10887,7 @@ TEST_F(CDCSDKYsqlTest, TestNonEligibleTableCleanupWithDropTable) {
   SyncPoint::GetInstance()->EnableProcessing();
   // Setup cluster.
   ASSERT_OK(SetUpWithParams(
-      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */,
-      true /* set_pgsql_proxy_bind_address */));
+      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
   const auto tableName1 = "test_table_1";
   ASSERT_OK(conn.ExecuteFormat(
@@ -11003,8 +11001,7 @@ TEST_F(CDCSDKYsqlTest, TestNonEligibleTableCleanupWithDeleteStream) {
   SyncPoint::GetInstance()->EnableProcessing();
   // Setup cluster.
   ASSERT_OK(SetUpWithParams(
-      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */,
-      true /* set_pgsql_proxy_bind_address */));
+      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
   const auto tableName1 = "test_table_1";
   ASSERT_OK(conn.ExecuteFormat(
@@ -12280,8 +12277,7 @@ TEST_F(CDCSDKYsqlTest, TestRemoveUserTablesFailsForNonEligibleTable) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_add_indexes_to_stream) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replica_identity) = false;
   ASSERT_OK(SetUpWithParams(
-      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */,
-      true /* set_pgsql_proxy_bind_address */));
+      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
   const auto tableName1 = "test_table_1";
   ASSERT_OK(conn.ExecuteFormat(
@@ -12388,8 +12384,7 @@ TEST_F(CDCSDKYsqlTest, TestCleanupOfEligibleAndNonEligibleTables) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replica_identity) = false;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_skip_processing_unqualified_tables) = true;
   ASSERT_OK(SetUpWithParams(
-      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */,
-      true /* set_pgsql_proxy_bind_address */));
+      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
   const vector<string> table_list_suffix = {"_0", "_1"};
   const int kNumTables = 2;
@@ -12998,8 +12993,7 @@ TEST_F(CDCSDKYsqlTest, TestCDCFlushLagMetricWithgRPCModel) {
 TEST_F(CDCSDKYsqlTest, TestDropIndexWithColocatedTable) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) = true;
   ASSERT_OK(SetUpWithParams(
-      1, 1, true /* colocated */, false /* cdc_populate_safepoint_record */,
-      true /* set_pgsql_proxy_bind_address */));
+      1, 1, true /* colocated */, false /* cdc_populate_safepoint_record */));
 
   auto table = ASSERT_RESULT(CreateTable(
       &test_cluster_, test_namespace_name, kTableName, 1 /* num_tablets */, true /* add_pk */,
@@ -13045,8 +13039,7 @@ TEST_F(CDCSDKYsqlTest, TestEqualityOfTxnalRecordsWithColocatedTableHavingIndex) 
   SyncPoint::GetInstance()->EnableProcessing();
 
   ASSERT_OK(SetUpWithParams(
-      1, 1, true /* colocated */, false /* cdc_populate_safepoint_record */,
-      true /* set_pgsql_proxy_bind_address */));
+      1, 1, true /* colocated */, false /* cdc_populate_safepoint_record */));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
 
   auto table = ASSERT_RESULT(CreateTable(
@@ -13157,10 +13150,6 @@ TEST_F(CDCSDKYsqlTest, TestPollingPgCatalogTables) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_dynamic_table_support) = false;
   ANNOTATE_UNPROTECTED_WRITE(
       FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) = true;
-  // The bootstrap's DDL is streamed from the catalog tablet if it lands after stream creation.
-  // Waiting for it is not possible here: MiniCluster gives non-PG tservers an unserved PG address,
-  // and with 3 masters the leader often routes the bootstrap through one of those.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_listen_notify) = false;
 
   ASSERT_OK(SetUpWithParams(3, 3));
   xrepl::StreamId stream_id =
@@ -13284,8 +13273,6 @@ TEST_F(CDCSDKYsqlTest, TestPollingPgCatalogTablesAfterLeaderStepDown) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) = true;
   ANNOTATE_UNPROTECTED_WRITE(
     FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) = true;
-  // Same reasons as TestPollingPgCatalogTables.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_listen_notify) = false;
 
   ASSERT_OK(SetUpWithParams(3, 3, false));
 

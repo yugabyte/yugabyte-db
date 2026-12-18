@@ -4,9 +4,12 @@ package com.yugabyte.yw.common.operator;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.yugabyte.yw.common.ValidatingFormFactory;
+import com.yugabyte.yw.common.backuprestore.BackupUtil;
+import com.yugabyte.yw.common.backuprestore.BackupUtil.ApiType;
 import com.yugabyte.yw.common.operator.utils.OperatorUtils;
 import com.yugabyte.yw.common.operator.utils.OperatorWorkQueue;
 import com.yugabyte.yw.common.operator.utils.OperatorWorkQueue.ResourceAction;
+import com.yugabyte.yw.common.operator.utils.ResourceAnnotationKeys;
 import com.yugabyte.yw.common.pitr.PitrConfigHelper;
 import com.yugabyte.yw.forms.CreatePitrConfigParams;
 import com.yugabyte.yw.forms.UpdatePitrConfigParams;
@@ -15,7 +18,9 @@ import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.TaskType;
 import io.fabric8.kubernetes.api.model.ObjectMeta;
+import io.fabric8.kubernetes.api.model.ObjectMetaBuilder;
 import io.fabric8.kubernetes.client.KubernetesClient;
+import io.fabric8.kubernetes.client.dsl.Resource;
 import io.yugabyte.operator.v1alpha1.PitrConfig;
 import io.yugabyte.operator.v1alpha1.YBUniverse;
 import java.util.Collections;
@@ -25,6 +30,7 @@ import java.util.Optional;
 import java.util.UUID;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
+import org.apache.commons.lang3.EnumUtils;
 
 @Slf4j
 public class PitrConfigReconciler extends AbstractReconciler<PitrConfig> {
@@ -57,9 +63,8 @@ public class PitrConfigReconciler extends AbstractReconciler<PitrConfig> {
       PitrConfig pitrConfig, Customer cust, OperatorWorkQueue.ResourceAction action)
       throws Exception {
     String mapKey = OperatorWorkQueue.getWorkQueueKey(pitrConfig.getMetadata());
-    UUID pitrConfigUUID = UUID.fromString(pitrConfig.getStatus().getResourceUUID());
     Optional<com.yugabyte.yw.models.PitrConfig> optPitrConfig =
-        com.yugabyte.yw.models.PitrConfig.maybeGet(pitrConfigUUID);
+        getPitrConfigModel(pitrConfig, cust);
     boolean pitrConfigRemoved = false;
     if (optPitrConfig.isPresent()) {
       // If owner universe is being deleted, delete PITR config from the
@@ -128,24 +133,24 @@ public class PitrConfigReconciler extends AbstractReconciler<PitrConfig> {
     String resourceName = pitrConfig.getMetadata().getName();
     String resourceNamespace = pitrConfig.getMetadata().getNamespace();
     String universeName = pitrConfig.getSpec().getUniverse();
-    boolean resourceExists =
-        pitrConfig.getStatus() != null && pitrConfig.getStatus().getResourceUUID() != null;
     CreatePitrConfigParams pitrConfigParams =
         operatorUtils.getCreatePitrConfigParamsFromCr(pitrConfig);
     Universe universe =
         operatorUtils.getUniverseFromNameAndNamespace(
             cust.getId(), universeName, resourceNamespace);
+    // It is empty when the PITR config was never created, and also when the one that the status
+    // names does not exist anymore and nothing has replaced it; it must be created in both cases.
+    Optional<com.yugabyte.yw.models.PitrConfig> optionalPitrConfig =
+        getPitrConfigModel(pitrConfig, cust);
+    boolean resourceExists = optionalPitrConfig.isPresent();
     if (!resourceExists && !universe.universeIsLocked()) {
       log.info("Creating new PITR config {}", resourceName);
       createPitrConfigTask(pitrConfigParams, pitrConfig, cust, universe);
     } else {
 
       if (resourceExists) {
-        UUID pitrConfigUuid = UUID.fromString(pitrConfig.getStatus().getResourceUUID());
-        OperatorUtils.maybeAddYbaResourceId(pitrConfig, pitrConfigUuid, resourceClient);
-        Optional<com.yugabyte.yw.models.PitrConfig> optionalPitrConfig =
-            com.yugabyte.yw.models.PitrConfig.maybeGet(pitrConfigUuid);
         com.yugabyte.yw.models.PitrConfig pitrConfigModel = optionalPitrConfig.get();
+        OperatorUtils.maybeAddYbaResourceId(pitrConfig, pitrConfigModel.getUuid(), resourceClient);
         String state = null;
         if (pitrConfig.getStatus() != null && pitrConfig.getStatus().getMessage() != null) {
           String message = pitrConfig.getStatus().getMessage();
@@ -180,10 +185,8 @@ public class PitrConfigReconciler extends AbstractReconciler<PitrConfig> {
   protected void updateActionReconcile(PitrConfig pitrConfig, Customer cust) throws Exception {
     String mapKey = OperatorWorkQueue.getWorkQueueKey(pitrConfig.getMetadata());
     String resourceName = pitrConfig.getMetadata().getName();
-    String resourceNamespace = pitrConfig.getMetadata().getNamespace();
-    UUID pitrConfigUuid = UUID.fromString(pitrConfig.getStatus().getResourceUUID());
     Optional<com.yugabyte.yw.models.PitrConfig> optionalPitrConfig =
-        com.yugabyte.yw.models.PitrConfig.maybeGet(pitrConfigUuid);
+        getPitrConfigModel(pitrConfig, cust);
     if (!optionalPitrConfig.isPresent()) {
       log.debug("PITR config does not exist, ignoring update");
       return;
@@ -231,11 +234,12 @@ public class PitrConfigReconciler extends AbstractReconciler<PitrConfig> {
           mapKey, OperatorWorkQueue.ResourceAction.CREATE, false /* incrementRetry */);
       return;
     }
-    String resourceNamespace = pitrConfig.getMetadata().getNamespace();
-    UUID pitrConfigUuid = UUID.fromString(pitrConfig.getStatus().getResourceUUID());
-    OperatorUtils.maybeAddYbaResourceId(pitrConfig, pitrConfigUuid, resourceClient);
     Optional<com.yugabyte.yw.models.PitrConfig> optionalPitrConfig =
-        com.yugabyte.yw.models.PitrConfig.maybeGet(pitrConfigUuid);
+        getPitrConfigModel(pitrConfig, cust);
+    if (optionalPitrConfig.isPresent()) {
+      OperatorUtils.maybeAddYbaResourceId(
+          pitrConfig, optionalPitrConfig.get().getUuid(), resourceClient);
+    }
 
     TaskInfo taskInfo = getCurrentTaskInfo(pitrConfig);
     if (taskInfo != null) {
@@ -257,7 +261,10 @@ public class PitrConfigReconciler extends AbstractReconciler<PitrConfig> {
       } else {
         workqueue.resetRetries(mapKey);
         pitrConfigTaskMap.remove(mapKey);
-        if (requiresEdit(pitrConfig, optionalPitrConfig.get())) {
+        if (!optionalPitrConfig.isPresent()) {
+          log.debug("NoOp Action: PITR Config {} not found, requeuing Create", resourceName);
+          workqueue.requeue(mapKey, ResourceAction.CREATE, false /* incrementRetry */);
+        } else if (requiresEdit(pitrConfig, optionalPitrConfig.get())) {
           workqueue.requeue(mapKey, ResourceAction.UPDATE, false /* incrementRetry */);
         }
       }
@@ -286,6 +293,85 @@ public class PitrConfigReconciler extends AbstractReconciler<PitrConfig> {
         workqueue.resetRetries(mapKey);
       }
     }
+  }
+
+  /**
+   * Returns the PITR config that the custom resource manages, if it exists.
+   *
+   * <p>The status of the resource names it by its UUID, which is the UUID of its snapshot schedule.
+   * A DR config that replicates the database deletes its PITR config and creates another one in its
+   * place, with another UUID, e.g., to drop the database before bootstrapping it or to change the
+   * PITR parameters. A database has at most one PITR config, so when the one that the status names
+   * is gone, the PITR config of the database is the one that replaced it, unless it was created for
+   * DR, and the resource is updated to name that one.
+   */
+  private Optional<com.yugabyte.yw.models.PitrConfig> getPitrConfigModel(
+      PitrConfig pitrConfig, Customer cust) throws Exception {
+    if (pitrConfig.getStatus() == null || pitrConfig.getStatus().getResourceUUID() == null) {
+      return Optional.empty();
+    }
+    Optional<com.yugabyte.yw.models.PitrConfig> optionalPitrConfig =
+        com.yugabyte.yw.models.PitrConfig.maybeGet(
+            UUID.fromString(pitrConfig.getStatus().getResourceUUID()));
+    if (optionalPitrConfig.isPresent()) {
+      return optionalPitrConfig;
+    }
+    Universe universe =
+        operatorUtils.getUniverseFromNameAndNamespace(
+            cust.getId(),
+            pitrConfig.getSpec().getUniverse(),
+            pitrConfig.getMetadata().getNamespace());
+    ApiType apiType =
+        EnumUtils.getEnum(ApiType.class, pitrConfig.getSpec().getTableType().getValue());
+    if (universe == null || apiType == null) {
+      return Optional.empty();
+    }
+    Optional<com.yugabyte.yw.models.PitrConfig> optionalReplacement =
+        com.yugabyte.yw.models.PitrConfig.maybeGet(
+                universe.getUniverseUUID(),
+                BackupUtil.API_TYPE_TO_TABLE_TYPE_MAP.get(apiType),
+                pitrConfig.getSpec().getDatabase())
+            .filter(replacement -> !replacement.isCreatedForDr());
+    if (optionalReplacement.isPresent()) {
+      updateResourceUuid(pitrConfig, optionalReplacement.get().getUuid());
+    }
+    return optionalReplacement;
+  }
+
+  /** Makes the custom resource name another PITR config as the one that it manages. */
+  private void updateResourceUuid(PitrConfig pitrConfig, UUID pitrConfigUuid) {
+    log.info(
+        "PitrConfig {} in namespace {} names PITR config {} which does not exist anymore;"
+            + " updating it to name {} which has replaced that one",
+        pitrConfig.getMetadata().getName(),
+        pitrConfig.getMetadata().getNamespace(),
+        pitrConfig.getStatus().getResourceUUID(),
+        pitrConfigUuid);
+    Resource<PitrConfig> resource =
+        resourceClient
+            .inNamespace(pitrConfig.getMetadata().getNamespace())
+            .withName(pitrConfig.getMetadata().getName());
+    // Both read the latest state of the resource from the server and change only what is set.
+    resource.editStatus(
+        latest -> {
+          latest.getStatus().setResourceUUID(pitrConfigUuid.toString());
+          return latest;
+        });
+    resource.edit(
+        latest -> {
+          latest.setMetadata(
+              new ObjectMetaBuilder(latest.getMetadata())
+                  .addToAnnotations(
+                      ResourceAnnotationKeys.YBA_RESOURCE_ID, pitrConfigUuid.toString())
+                  .build());
+          return latest;
+        });
+    // The reconcile in progress goes on with this copy of the resource.
+    pitrConfig.getStatus().setResourceUUID(pitrConfigUuid.toString());
+    pitrConfig.setMetadata(
+        new ObjectMetaBuilder(pitrConfig.getMetadata())
+            .addToAnnotations(ResourceAnnotationKeys.YBA_RESOURCE_ID, pitrConfigUuid.toString())
+            .build());
   }
 
   private UUID createPitrConfigTask(

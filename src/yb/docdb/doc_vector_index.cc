@@ -252,54 +252,86 @@ void VectorToYSQL(const Vector& vector, ValueBuffer* out) {
   }
 }
 
-// See VectorLSMInsertContext::min_vector_hybrid_time.
-HybridTime MinWriteTime(const DocVectorIndexInsertEntries& entries) {
-  HybridTime result;
-  for (const auto& entry : entries) {
-    const auto write_time = entry.write_time.hybrid_time();
-    if (!write_time) {
-      return HybridTime::kInvalid;
-    }
-    result.MakeAtMost(write_time);
-  }
-  return result;
-}
+YB_STRONGLY_TYPED_BOOL(SkipZeroVectors);
 
 template<vector_index::IndexableVectorType Vector>
-Result<vector_index::VectorLSMInsertEntry<Vector>> ConvertEntry(
-    const DocVectorIndexInsertEntry& entry, bool store_payload, size_t tenant_components) {
+class DocVectorIndexInsertBatchImpl : public DocVectorIndexInsertBatch {
+ public:
+  using Entries = std::vector<vector_index::VectorLSMInsertEntry<Vector>>;
+  // Otherwise std::vector copies the buffered vectors each time entries_ grows.
+  static_assert(std::is_nothrow_move_constructible_v<typename Entries::value_type>);
 
-  RSTATUS_DCHECK(!entry.value.empty(), InvalidArgument, "Vector value is not specified");
-  RSTATUS_DCHECK(
-      !store_payload || !entry.ybctid.empty(), InvalidArgument, "Vector ybctid is not specified");
+  DocVectorIndexInsertBatchImpl(
+      vector_index::StoreVectorPayload store_payload, size_t tenant_components,
+      SkipZeroVectors skip_zero_vectors)
+      : store_payload_(store_payload), tenant_components_(tenant_components),
+        skip_zero_vectors_(skip_zero_vectors) {}
 
-  auto encoded = dockv::EncodedDocVectorValue::FromSlice(entry.value.AsSlice());
-  auto vector = VERIFY_RESULT(VectorFromYSQL<Vector>(encoded.data));
-  if (FLAGS_TEST_vector_index_corrupt_inserted_vectors && !vector.empty()) {
-    vector.front() += 1;
-  }
-  ValueBuffer payload;
-  if (store_payload) {
-    // Master keeps the tenant components below the components of the table.
-    auto tenant_prefix_size = VERIFY_RESULT(
-        dockv::DocKey::EncodedHashGroupAndRangeComponentsSizeStrict(
-            entry.ybctid.AsSlice(), tenant_components));
-    if (FLAGS_TEST_vector_index_corrupt_inserted_payloads) {
-      // Sorts after every key of the row.
-      dockv::KeyBytes ybctid(entry.ybctid.AsSlice(), dockv::KeyEntryTypeAsChar::kMaxByte);
-      payload = dockv::DocVectorIndexPayload(
-          ybctid.AsSlice(), tenant_prefix_size, entry.write_time);
+  Status Add(Slice value, Slice ybctid, DocHybridTime write_time) override {
+    const auto write_ht = write_time.hybrid_time();
+    if (write_ht) {
+      min_write_time_.MakeAtMost(write_ht);
     } else {
-      payload = dockv::DocVectorIndexPayload(
-          entry.ybctid.AsSlice(), tenant_prefix_size, entry.write_time);
+      has_unknown_write_time_ = true;
     }
+    if (FLAGS_TEST_vector_index_skip_insert) {
+      return Status::OK();
+    }
+
+    RSTATUS_DCHECK(!value.empty(), InvalidArgument, "Vector value is not specified");
+    RSTATUS_DCHECK(
+        !store_payload_ || !ybctid.empty(), InvalidArgument, "Vector ybctid is not specified");
+
+    auto encoded = dockv::EncodedDocVectorValue::FromSlice(value);
+    auto vector = VERIFY_RESULT(VectorFromYSQL<Vector>(encoded.data));
+    if (FLAGS_TEST_vector_index_corrupt_inserted_vectors && !vector.empty()) {
+      vector.front() += 1;
+    }
+    auto vector_id = VERIFY_RESULT(encoded.DecodeId());
+    // Not SquaredLength(vector) != 0: it gives the same answer, but goes through all
+    // coordinates, while IsZeroVector usually stops at the first one.
+    if (skip_zero_vectors_ && vector_index::IsZeroVector(vector)) {
+      return Status::OK();
+    }
+    ValueBuffer payload;
+    if (store_payload_) {
+      // Master keeps the tenant components below the components of the table.
+      auto tenant_prefix_size = VERIFY_RESULT(
+          dockv::DocKey::EncodedHashGroupAndRangeComponentsSizeStrict(ybctid, tenant_components_));
+      if (FLAGS_TEST_vector_index_corrupt_inserted_payloads) {
+        // Sorts after every key of the row.
+        dockv::KeyBytes corrupted_ybctid(ybctid, dockv::KeyEntryTypeAsChar::kMaxByte);
+        payload = dockv::DocVectorIndexPayload(
+            corrupted_ybctid.AsSlice(), tenant_prefix_size, write_time);
+      } else {
+        payload = dockv::DocVectorIndexPayload(ybctid, tenant_prefix_size, write_time);
+      }
+    }
+    entries_.push_back(vector_index::VectorLSMInsertEntry<Vector> {
+      .vector_id = vector_id,
+      .vector = std::move(vector),
+      .payload = std::move(payload),
+    });
+    return Status::OK();
   }
-  return vector_index::VectorLSMInsertEntry<Vector> {
-    .vector_id = VERIFY_RESULT(encoded.DecodeId()),
-    .vector = std::move(vector),
-    .payload = std::move(payload),
-  };
-}
+
+  Entries& entries() {
+    return entries_;
+  }
+
+  // See VectorLSMInsertContext::min_vector_hybrid_time.
+  HybridTime min_write_time() const {
+    return has_unknown_write_time_ ? HybridTime::kInvalid : min_write_time_;
+  }
+
+ private:
+  const vector_index::StoreVectorPayload store_payload_;
+  const size_t tenant_components_;
+  const SkipZeroVectors skip_zero_vectors_;
+  Entries entries_;
+  HybridTime min_write_time_;
+  bool has_unknown_write_time_ = false;
+};
 
 template<vector_index::IndexableVectorType Vector,
          vector_index::ValidDistanceResultType DistanceResult>
@@ -541,6 +573,17 @@ class DocVectorIndexImpl : public DocVectorIndex {
         context_->WaitWalDurable(down_cast<const ConsensusFrontier&>(frontier).op_id());
       },
       .vector_merge_filter_factory = std::move(merge_filter_factory),
+      // Only indexes without the reverse mapping get deletions, see
+      // VectorIndexesUpdater::DeleteVectors. A backfill inserts the vectors of the rows it read
+      // later than their deletions, so they stay until it is done.
+      .deletions_cutoff = HasReverseMapping()
+          ? typename LSM::Options::DeletionsCutoffProvider()
+          : [this]() -> Result<HybridTime> {
+              if (!VERIFY_RESULT(BackfillDone())) {
+                return HybridTime::kMin;
+              }
+              return context_->DeletionsCutoff();
+            },
       .compaction_frontier = [](HybridTime history_cutoff) -> storage::UserFrontierPtr {
         return std::make_unique<ConsensusFrontier>(
             OpId(), HybridTime::kInvalid,
@@ -569,39 +612,36 @@ class DocVectorIndexImpl : public DocVectorIndex {
     return lsm_.Destroy();
   }
 
+  DocVectorIndexInsertBatchPtr CreateInsertBatch() const override {
+    return std::make_unique<InsertBatch>(
+        vector_index::StoreVectorPayload(StoresPayload()),
+        options_.tenant_hash_group_and_range_components(),
+        SkipZeroVectors(
+            !ZeroVectorsEligible() && !FLAGS_TEST_vector_index_insert_ineligible_vectors));
+  }
+
   Result<size_t> Insert(
-      const DocVectorIndexInsertEntries& entries,
-      const InsertOptions& insert_options) override {
-    typename LSM::InsertEntries lsm_entries;
-    if (!FLAGS_TEST_vector_index_skip_insert) {
-      lsm_entries.reserve(entries.size());
-      const bool skip_zero_vectors =
-          !ZeroVectorsEligible() && !FLAGS_TEST_vector_index_insert_ineligible_vectors;
-      for (const auto& entry : entries) {
-        auto lsm_entry = VERIFY_RESULT(ConvertEntry<Vector>(
-            entry, StoresPayload(), options_.tenant_hash_group_and_range_components()));
-        // Not SquaredLength(vector) != 0: it gives the same answer, but goes through all
-        // coordinates, while IsZeroVector usually stops at the first one.
-        if (skip_zero_vectors && vector_index::IsZeroVector(lsm_entry.vector)) {
-          continue;
-        }
-        lsm_entries.push_back(std::move(lsm_entry));
-      }
-    }
+      DocVectorIndexInsertBatch&& batch, const InsertOptions& insert_options) override {
+    auto& batch_impl = down_cast<InsertBatch&>(batch);
+    auto& entries = batch_impl.entries();
     vector_index::VectorLSMInsertContext context {
       .frontiers = insert_options.frontiers,
       .chunk_size = insert_options.chunk_size,
       .reservation_mode = insert_options.reservation_mode,
       .chunk_holds = insert_options.chunk_holds,
-      .min_vector_hybrid_time = MinWriteTime(entries),
+      .deletions = insert_options.deletions,
+      .min_vector_hybrid_time = insert_options.source_write_times
+          ? HybridTime::kInvalid : batch_impl.min_write_time(),
     };
-    RETURN_NOT_OK(lsm_.Insert(lsm_entries, context));
-    auto num_inserted = lsm_entries.size();
-    if (FLAGS_TEST_vector_index_duplicate_inserted_vectors && !lsm_entries.empty()) {
+    auto num_inserted = entries.size();
+    if (FLAGS_TEST_vector_index_duplicate_inserted_vectors && !entries.empty()) {
+      RETURN_NOT_OK(lsm_.Insert(entries, context));
       // The mutable chunk could keep only one copy.
       RETURN_NOT_OK(lsm_.Flush(/* wait= */ false));
-      RETURN_NOT_OK(lsm_.Insert(std::move(lsm_entries), context));
+      // A vector is deleted once.
+      context.deletions = {};
     }
+    RETURN_NOT_OK(lsm_.Insert(std::move(entries), context));
     return num_inserted;
   }
 
@@ -763,6 +803,10 @@ class DocVectorIndexImpl : public DocVectorIndex {
   Status ModifyFlushedFrontier(
       const ConsensusFrontier& frontier, rocksdb::FrontierModificationMode mode) override {
     if (mode == rocksdb::FrontierModificationMode::kForce) {
+      // Flushed first, as Tablet::ModifyFlushedFrontier does: unflushed data, frontiers of empty
+      // inserts included, would raise the flushed OpId above the forced one once flushed.
+      RETURN_NOT_OK(Flush());
+      RETURN_NOT_OK(WaitForFlush());
       RETURN_NOT_OK(lsm_.ModifyChunkFrontiers([&frontier](storage::UserFrontiers& frontiers) {
         SetChunkOpId(frontiers, frontier.op_id());
       }));
@@ -770,8 +814,7 @@ class DocVectorIndexImpl : public DocVectorIndex {
     // An empty insert only carries the frontier into the mutable chunk, the following flush
     // persists it. Same shape as the split generation update above.
     auto frontiers = StampChunkFrontiers(frontier.op_id());
-    RETURN_NOT_OK(Insert(
-        DocVectorIndexInsertEntries{}, InsertOptions{ .frontiers = &frontiers, }));
+    RETURN_NOT_OK(InsertFrontiers(frontiers));
     // Wait for the flush: callers stamp an OpId to make it durable, and an ungraceful restart
     // could otherwise happen before the chunk reaches the manifest.
     RETURN_NOT_OK(Flush());
@@ -827,9 +870,19 @@ class DocVectorIndexImpl : public DocVectorIndex {
 
  private:
   using LSM = vector_index::VectorLSM<Vector, DistanceResult>;
+  using InsertBatch = DocVectorIndexInsertBatchImpl<Vector>;
 
   const std::string& LogPrefix() const {
     return lsm_.LogPrefix();
+  }
+
+  // Carries the frontiers into the mutable chunk without vectors.
+  Status InsertFrontiers(const storage::UserFrontiers& frontiers) {
+    return ResultToStatus(Insert(
+        InsertBatch(
+            vector_index::StoreVectorPayload::kFalse, /* tenant_components= */ 0,
+            SkipZeroVectors::kFalse),
+        { .frontiers = &frontiers }));
   }
 
   // Checks that the query has a tenant of the index, see PgVectorReadOptionsPB::tenant.
@@ -856,18 +909,20 @@ class DocVectorIndexImpl : public DocVectorIndex {
   Result<typename LSM::SearchResults> SearchWithinKeyBounds(
       const Vector& query_vector, const vector_index::SearchOptions& options) const {
     const auto& key_bounds = context_->key_bounds();
-    if (!StoresPayload() || !key_bounds.IsInitialized()) {
+    // Checked before the search takes its chunks: inherited chunks never come back once compacted.
+    if (!StoresPayload() || !key_bounds.IsInitialized() || ParentDataCompacted()) {
       return lsm_.Search(query_vector, options);
     }
     // Chunks inherited from the split parent keep the sibling tablet vectors until compaction.
     // Skip them, so they do not displace the vectors of this tablet from the result.
+    TEST_SYNC_POINT("DocVectorIndexImpl::SearchWithinKeyBounds:KeyBoundsFilter");
     auto search_options = options;
     search_options.filter = [&key_bounds, &filter = options.filter](
         const vector_index::VectorId& vector_id, Slice payload) {
       // A payload which fails to decode is passed through: the caller's filter
       // or the ybctid resolution in Search reports it if it reaches either.
       auto within_bounds = IsPayloadWithinKeyBounds(key_bounds, payload);
-      return (!within_bounds.ok() || *within_bounds) && filter(vector_id, payload);
+      return (!within_bounds.ok() || *within_bounds) && (!filter || filter(vector_id, payload));
     };
     return lsm_.Search(query_vector, search_options);
   }
@@ -931,8 +986,7 @@ class DocVectorIndexImpl : public DocVectorIndex {
 
     // No need to wait for flush here, as Insert happens on vector index open, before any data
     // is inserted, and VectorLSM keeps flushes ordered, so the boundary can not miss a chunk.
-    RETURN_NOT_OK(Insert(
-        DocVectorIndexInsertEntries{}, InsertOptions{ .frontiers = &frontiers, }));
+    RETURN_NOT_OK(InsertFrontiers(frontiers));
     return Flush();
   }
 
@@ -1044,7 +1098,7 @@ void DocVectorIndex::SetBackfillStatus(const Status& status) {
   backfill_status_ = status;
 }
 
-bool DocVectorIndex::ParentDataCompacted() {
+bool DocVectorIndex::ParentDataCompacted() const {
   if (parent_data_compacted_cache_.load(std::memory_order_relaxed)) {
     return true;
   }
@@ -1058,14 +1112,13 @@ bool DocVectorIndex::ParentDataCompacted() {
 }
 
 void DocVectorIndex::ApplyReverseEntry(
-    rocksdb::DirectWriteHandler& handler, Slice ybctid, Slice value, DocHybridTime write_ht,
+    rocksdb::DirectWriteHandler& handler, Slice ybctid, Slice vector_id, DocHybridTime write_ht,
     ColumnId column_id, Slice table_key_prefix) {
   if (FLAGS_TEST_vector_index_skip_reverse_mapping_write) {
     return;
   }
   DocHybridTimeBuffer ht_buf;
   auto encoded_write_time = ht_buf.EncodeWithValueType(write_ht);
-  auto vector_id = dockv::EncodedDocVectorValue::FromSlice(value).id;
 
   // Legacy format.
   if (column_id == kInvalidColumnId) {
