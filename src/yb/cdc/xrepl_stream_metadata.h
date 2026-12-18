@@ -201,6 +201,10 @@ class StreamMetadata {
       const xrepl::StreamId& stream_id, RefreshStreamMapOption opts, client::YBClient* client)
       EXCLUDES(load_mutex_);
 
+  // Initializes the metadata for use with the sys catalog change stream. Does not need a DB
+  // round-trip. The stream is not transactional; callers supply their own safe time.
+  void InitForSysCatalogChangeStream() EXCLUDES(mutex_);
+
   std::string ToString() const;
 
  private:
