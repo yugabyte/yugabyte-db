@@ -3098,7 +3098,7 @@ ybBindSearchHashCodeScanKeys(YbOpaque ybScan, bool is_for_precheck)
  * unreported.
  */
 static void
-ybRejectUnsupportedSearchArrayKeys(YbOpaque ybScan)
+ybRejectUnexpectedSearchArrayKeys(YbOpaque ybScan)
 {
 	for (int i = 0; i < ybScan->nkeys; i++)
 	{
@@ -3170,7 +3170,7 @@ ybBindScanKeys(YbOpaque ybScan, YbScanPlan scan_plan, Scan *scan,
 	 * execution.
 	 */
 	if (!is_for_precheck)
-		ybRejectUnsupportedSearchArrayKeys(ybScan);
+		ybRejectUnexpectedSearchArrayKeys(ybScan);
 
 	if (!ybBindOrdinaryScanKeys(ybScan, scan_plan, scan, is_for_precheck))
 	{
