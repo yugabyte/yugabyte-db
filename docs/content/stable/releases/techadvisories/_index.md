@@ -24,7 +24,7 @@ For an RSS feed of all technical advisories, point your feed reader to the [RSS 
 | {{<ta PLAT-24496>}}
 | YugabyteDB Anywhere operations may fail with RDSEED errors on x86_64 hosts
 | {{<product "yba">}}
-| {{<release "2025.1">}}, {{<release "2025.2">}}, {{<release "2026.1">}}
+| {{<release "2025.1" "yba">}}, {{<release "2025.2" "yba">}}, {{<release "2026.1" "yba">}}
 | {{<nobreak "18 December 2026">}}
 |
 | {{<ta 35465>}}

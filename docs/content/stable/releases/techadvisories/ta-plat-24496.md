@@ -17,7 +17,7 @@ rightNav:
 
 |          Product           |  Affected Versions  |  Related Issues   | Fixed In |
 | :------------------------- | :------------------ | :---------------- | :------- |
-| {{<product "yba">}} | {{<release "2025.1">}}, {{<release "2025.2">}}, {{<release "2026.1">}} (x86_64 only) | PLAT-24496 | Not yet available |
+| {{<product "yba">}} | {{<release "2025.1" "yba">}}, {{<release "2025.2" "yba">}}, {{<release "2026.1" "yba">}} (x86_64 only) | PLAT-24496 | Not yet available |
 
 ## Description
 
