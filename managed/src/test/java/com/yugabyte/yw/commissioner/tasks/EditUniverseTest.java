@@ -113,6 +113,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -125,6 +126,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -1218,6 +1220,237 @@ public class EditUniverseTest extends UniverseModifyBaseTest {
     } finally {
       clearAbortOrPausePositions();
     }
+  }
+
+  // The request carries the unchanged primary too, as the UI and V2 send it.
+  private UniverseDefinitionTaskParams prepareReadReplicaFullMove(Universe universe) {
+    factory
+        .forUniverse(universe)
+        .setValue(UniverseConfKeys.enableComprehensivePrechecks.getKey(), "false");
+    factory.forUniverse(universe).setValue("yb.checks.node_disk_size.target_usage_percentage", "0");
+    factory.globalRuntimeConf().setValue("yb.task.enable_edit_auto_rollback", "false");
+    UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
+    taskParams.setUniverseUUID(universe.getUniverseUUID());
+    taskParams.expectedUniverseVersion = -1;
+    taskParams.nodePrefix = universe.getUniverseDetails().nodePrefix;
+    taskParams.nodeDetailsSet = universe.getUniverseDetails().nodeDetailsSet;
+    taskParams.clusters = universe.getUniverseDetails().clusters;
+    taskParams.creatingUser = defaultUser;
+    Cluster readReplica = taskParams.getReadOnlyClusters().get(0);
+    UniverseDefinitionTaskParams.UserIntent newUserIntent = readReplica.userIntent.clone();
+    TestUtils.existingProviderInitializer(newUserIntent).setInstanceType("c10.large");
+    readReplica.userIntent = newUserIntent;
+    PlacementInfoUtil.updateUniverseDefinition(
+        taskParams, defaultCustomer.getId(), readReplica.uuid, EDIT);
+    assertTrue(
+        taskParams.getNodesInCluster(taskParams.getPrimaryCluster().uuid).stream()
+            .allMatch(n -> n.state == NodeState.Live));
+    assertTrue(
+        taskParams.getNodesInCluster(readReplica.uuid).stream()
+            .anyMatch(n -> n.state == NodeState.ToBeAdded));
+    updateIPs(taskParams);
+    return taskParams;
+  }
+
+  @Test
+  public void testReadReplicaFullMoveMarksRollbackUnsafeAfterCreatingVms() {
+    Universe universe = createUniverseForProviderWithReadReplica("rr-full-move", defaultProvider);
+    UniverseDefinitionTaskParams taskParams = prepareReadReplicaFullMove(universe);
+    factory
+        .forUniverse(universe)
+        .setValue(UniverseConfKeys.clusterMembershipCheckEnabled.getKey(), "false");
+    TaskInfo taskInfo = submitTask(taskParams);
+    assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
+    List<TaskType> subTasks = subTaskTypes(taskInfo);
+    assertTrue(
+        subTasks.toString(),
+        subTasks.lastIndexOf(TaskType.AnsibleCreateServer)
+            < subTasks.indexOf(TaskType.MarkRollbackUnsafe));
+    assertEquals(
+        subTasks.toString(),
+        1,
+        subTasks.stream().filter(t -> t == TaskType.UpdatePlacementInfo).count());
+  }
+
+  @Test
+  public void testReadReplicaFullMoveStaysRollbackSafeWhenVmCreateFails() {
+    Universe universe = createUniverseForProviderWithReadReplica("rr-full-move", defaultProvider);
+    assertReadReplicaFullMoveStaysRollbackSafeWhenVmCreateFails(
+        universe, prepareReadReplicaFullMove(universe));
+  }
+
+  private void assertReadReplicaFullMoveStaysRollbackSafeWhenVmCreateFails(
+      Universe universe, UniverseDefinitionTaskParams taskParams) {
+    doAnswer(
+            invocation -> {
+              ShellResponse response = new ShellResponse();
+              if (NodeManager.NodeCommandType.Create.equals(invocation.getArgument(0))) {
+                response.code = 100;
+                response.message = "Insufficient capacity";
+              } else {
+                response.message = "";
+              }
+              return response;
+            })
+        .when(mockNodeManager)
+        .nodeCommand(any(), any());
+    TaskInfo taskInfo = submitTask(taskParams);
+    assertEquals(Failure, taskInfo.getTaskState());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(
+                t ->
+                    t.getTaskType() == TaskType.MarkRollbackUnsafe && t.getTaskState() == Success));
+    universe = Universe.getOrBadRequest(universe.getUniverseUUID());
+    assertTrue(universe.getStateTransitionDetails().isRollbackSafe());
+  }
+
+  @Test
+  public void testReadReplicaFullMoveNextToPrimaryLoadBalancerStaysRollbackSafe() {
+    allowManagedLoadBalancer();
+    Universe universe =
+        withPrimaryManagedLoadBalancer(
+            createUniverseForProviderWithReadReplica("rr-full-move-lb", defaultProvider));
+    when(cloudAPI.ensureManagedLoadBalancer(any(), any(), any(), any(), any(), any()))
+        .thenReturn("lbi-0123.elb.us-west-2.amazonaws.com");
+    assertReadReplicaFullMoveStaysRollbackSafeWhenVmCreateFails(
+        universe, prepareReadReplicaFullMove(universe));
+  }
+
+  @Test
+  public void testTurningOffPrimaryLoadBalancerNextToReadReplicaDeletesAfterCheckpoint() {
+    allowManagedLoadBalancer();
+    Universe universe = createUniverseForProviderWithReadReplica("rr-lb-off", defaultProvider);
+    factory
+        .forUniverse(universe)
+        .setValue(UniverseConfKeys.enableComprehensivePrechecks.getKey(), "false");
+    factory.forUniverse(universe).setValue("yb.checks.node_disk_size.target_usage_percentage", "0");
+    universe = withPrimaryManagedLoadBalancer(universe);
+    // The request carries the unchanged read replica after the primary.
+    TaskInfo taskInfo = submitTask(flipManagedLoadBalancer(universe, false));
+    assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
+    List<TaskType> subTasks = subTaskTypes(taskInfo);
+    // Rollback can't recreate a deleted load balancer.
+    assertTrue(
+        subTasks.toString(),
+        subTasks.indexOf(TaskType.MarkRollbackUnsafe) >= 0
+            && subTasks.indexOf(TaskType.MarkRollbackUnsafe)
+                < subTasks.indexOf(TaskType.DeleteManagedLoadBalancer));
+  }
+
+  // Gives the primary a private managed load balancer, with its state saved.
+  private Universe withPrimaryManagedLoadBalancer(Universe universe) {
+    UUID primaryUUID = universe.getUniverseDetails().getPrimaryCluster().uuid;
+    return Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> {
+          UniverseDefinitionTaskParams details = u.getUniverseDetails();
+          details.getPrimaryCluster().userIntent.setManagedLoadBalancer(privateLb());
+          ManagedLoadBalancerState state = new ManagedLoadBalancerState();
+          state.put(
+              new ManagedLoadBalancer(
+                  primaryUUID,
+                  Region.getByCode(defaultProvider, "region-1").getUuid(),
+                  ManagedLoadBalancer.Scheme.PRIVATE,
+                  ImmutableList.of(),
+                  ManagedLoadBalancerUtil.getPrivateName(primaryUUID),
+                  "lbi-0123.elb.us-west-2.amazonaws.com"));
+          details.setManagedLoadBalancerState(state);
+        });
+  }
+
+  @Test
+  public void testTakeoverNextToReadReplicaMarksBeforeRegisteringNodes() {
+    allowManagedLoadBalancer();
+    Universe universe = createUniverseForProviderWithReadReplica("rr-takeover", defaultProvider);
+    factory
+        .forUniverse(universe)
+        .setValue(UniverseConfKeys.enableComprehensivePrechecks.getKey(), "false");
+    factory.forUniverse(universe).setValue("yb.checks.node_disk_size.target_usage_percentage", "0");
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u -> {
+              Cluster primary = u.getUniverseDetails().getPrimaryCluster();
+              primary.userIntent.enableLB = true;
+              primary.placementInfo.azStream().forEach(az -> az.lbName = "byo-lb");
+            });
+    when(cloudAPI.ensureManagedLoadBalancer(any(), any(), any(), any(), any(), any()))
+        .thenReturn("byo-lb.elb");
+    // The request carries the unchanged read replica after the primary.
+    TaskInfo taskInfo = submitTask(flipManagedLoadBalancer(universe, true));
+    assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
+    List<TaskType> subTasks = subTaskTypes(taskInfo);
+    // Once the names are cleared, a rollback would treat byo-lb as ours.
+    int mark = subTasks.indexOf(TaskType.MarkRollbackUnsafe);
+    assertTrue(
+        subTasks.toString(),
+        mark >= 0
+            && mark < subTasks.indexOf(TaskType.ManageLoadBalancerGroup)
+            && mark < subTasks.indexOf(TaskType.UpdateUniverseFields));
+  }
+
+  @Test
+  public void testEditChangingNoClusterMarksAndPushesOnceAfterTheClusters() {
+    Universe universe = createUniverseForProviderWithReadReplica("rr-no-change", defaultProvider);
+    factory
+        .forUniverse(universe)
+        .setValue(UniverseConfKeys.enableComprehensivePrechecks.getKey(), "false");
+    factory.forUniverse(universe).setValue("yb.checks.node_disk_size.target_usage_percentage", "0");
+    // Both clusters, unchanged.
+    TaskInfo taskInfo = submitTask(flipManagedLoadBalancer(universe, false));
+    assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
+    List<TaskType> subTasks = subTaskTypes(taskInfo);
+    assertEquals(
+        subTasks.toString(),
+        1,
+        subTasks.stream().filter(t -> t == TaskType.MarkRollbackUnsafe).count());
+    assertEquals(
+        subTasks.toString(),
+        1,
+        subTasks.stream().filter(t -> t == TaskType.UpdatePlacementInfo).count());
+    int mark = subTasks.indexOf(TaskType.MarkRollbackUnsafe);
+    assertTrue(
+        subTasks.toString(),
+        subTasks.lastIndexOf(TaskType.UpdateUniverseIntent) < mark
+            && mark < subTasks.indexOf(TaskType.UpdatePlacementInfo));
+  }
+
+  @Test
+  public void testIsPushedPlacementSameSeesEachPushedField() {
+    Universe universe = createUniverseForProviderWithReadReplica("rr-pushed", defaultProvider);
+    Cluster primary = universe.getUniverseDetails().getPrimaryCluster();
+    Cluster readReplica = universe.getUniverseDetails().getReadOnlyClusters().get(0);
+    UUID unusedAz = readReplica.placementInfo.azStream().findFirst().get().uuid;
+    Map<String, Consumer<Cluster>> pushedChanges = new LinkedHashMap<>();
+    pushedChanges.put("zone", c -> firstAz(c).uuid = unusedAz);
+    pushedChanges.put("min replicas", c -> firstAz(c).replicationFactor += 1);
+    pushedChanges.put("replication factor", c -> c.userIntent.replicationFactor += 2);
+    pushedChanges.put("leader rank", c -> firstAz(c).leaderPreference += 1);
+    pushedChanges.put("affinitized zone", c -> firstAz(c).isAffinitized ^= true);
+    assertTrue(EditUniverseTaskBase.isPushedPlacementSame(primary, copyOf(primary)));
+    pushedChanges.forEach(
+        (field, change) -> {
+          Cluster changed = copyOf(primary);
+          change.accept(changed);
+          assertFalse(field, EditUniverseTaskBase.isPushedPlacementSame(primary, changed));
+        });
+    // The node count isn't pushed.
+    Cluster moreNodes = copyOf(primary);
+    firstAz(moreNodes).numNodesInAZ += 1;
+    assertTrue(EditUniverseTaskBase.isPushedPlacementSame(primary, moreNodes));
+    // Leader zones are pushed only for the primary.
+    Cluster affinitizedReadReplica = copyOf(readReplica);
+    firstAz(affinitizedReadReplica).isAffinitized ^= true;
+    assertTrue(EditUniverseTaskBase.isPushedPlacementSame(readReplica, affinitizedReadReplica));
+  }
+
+  private static Cluster copyOf(Cluster cluster) {
+    return Json.fromJson(Json.toJson(cluster), Cluster.class);
+  }
+
+  private static PlacementInfo.PlacementAZ firstAz(Cluster cluster) {
+    return cluster.placementInfo.azStream().findFirst().get();
   }
 
   @Test
