@@ -77,9 +77,12 @@ struct CollectedVector {
 // The checker reads the indexed table and the reverse mapping at a single hybrid time which no
 // transaction still running could have written at, from the regular DB only. No intent apply
 // can add data at such a time, so all the reads see the same applied state however they are
-// interleaved with applies. The vector index chunks carry no hybrid times, so the index is read
-// as is: a vector written after the read time resolves to no row at it and counts as
-// invisible, which is also what the search path does with it.
+// interleaved with applies. The index is read as is, without the write times and deletions of an
+// index which stores payloads: a vector written after the read time resolves to no row at it and
+// counts as invisible, which the search decides by its write time.
+// TODO(vector_index): apply the visibility rules of the search, see
+// PgsqlVectorFilter::PayloadOnlyChecker, so a vector it skips while its row still references
+// it is reported.
 // Compaction cannot drop a vector referenced at the read time: VectorMergeFilter drops a vector
 // only when its reverse mapping entry is gone, not just tombstoned, and regular compaction removes
 // a tombstone only below the history cutoff, which the read time is registered at or above. An

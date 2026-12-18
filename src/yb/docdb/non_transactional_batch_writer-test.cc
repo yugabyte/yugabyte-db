@@ -88,13 +88,16 @@ class CountingVectorIndex : public DocVectorIndex {
   const DocVectorIndexContext& context() const override { LOG(FATAL) << "Unexpected call"; }
   const DocVectorIndexMetrics& metrics() const override { LOG(FATAL) << "Unexpected call"; }
   Result<bool> IsEligibleVector(Slice) const override { LOG(FATAL) << "Unexpected call"; }
+  std::optional<vector_index::VectorLSMDeletionsLookup> DeletionsLookup() const override {
+    LOG(FATAL) << "Unexpected call";
+  }
   Result<DocVectorIndexViewPtr> CreateImmutableView() override {
     LOG(FATAL) << "Unexpected call";
   }
   size_t EstimateNumVectorsForBytes(size_t) const override { LOG(FATAL) << "Unexpected call"; }
   size_t DefaultChunkCapacity() const override { LOG(FATAL) << "Unexpected call"; }
   Result<DocVectorIndexSearchResult> Search(
-      Slice, const vector_index::SearchOptions&, bool, DocVectorIndexReverseMappingReader&)
+      Slice, const vector_index::SearchOptions&, bool, DocVectorIndexReverseMappingReader*)
       override {
     LOG(FATAL) << "Unexpected call";
   }
