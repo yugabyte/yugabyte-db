@@ -3,6 +3,7 @@
 package com.yugabyte.yw.commissioner.tasks.upgrade;
 
 import static com.yugabyte.yw.common.ApiUtils.getTestUserIntent;
+import static com.yugabyte.yw.models.TaskInfo.State.Failure;
 import static com.yugabyte.yw.models.TaskInfo.State.Success;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -11,6 +12,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
@@ -1691,6 +1693,84 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
     AdditionalServicesStateData finalState =
         defaultUniverse.getUniverseDetails().additionalServicesStateData;
     assertEquals(expectEnabled, finalState != null && finalState.isEarlyoomEnabled());
+  }
+
+  @Test
+  public void testVMImageUpgradeRemovesStaleLaunchKeyByDefault() {
+    assertEquals(defaultUniverse.getNodes().size(), countRemoveLaunchSshKeyTasks(null));
+  }
+
+  @Test
+  public void testVMImageUpgradeSkipsLaunchKeyRemovalWhenTurnedOff() {
+    assertEquals(0, countRemoveLaunchSshKeyTasks("false"));
+  }
+
+  @Test
+  public void testVMImageUpgradeFailsAfterFinishingWhenLaunchKeyRemovalFails() {
+    when(mockNodeAgentClient.maybeGetAndUpgrade(anyString()))
+        .thenReturn(Optional.of(new NodeAgent()));
+    when(mockNodeAgentClient.executeCommand(any(NodeAgent.class), anyList()))
+        .thenThrow(new RuntimeException("IMDS unreachable"));
+
+    TaskInfo taskInfo = runUpgradeWithLaunchKeyRemoval(null);
+
+    assertEquals(Failure, taskInfo.getTaskState());
+    List<TaskInfo> subTasks = taskInfo.getSubTasks();
+    assertTrue(
+        subTasks.stream()
+            .anyMatch(
+                t ->
+                    t.getTaskType() == TaskType.RemoveLaunchSshKey && t.getTaskState() == Failure));
+    // The steps after the removal still ran.
+    assertTrue(
+        subTasks.stream()
+            .anyMatch(
+                t ->
+                    t.getTaskType() == TaskType.UniverseUpdateSucceeded
+                        && t.getTaskState() == Success));
+  }
+
+  private long countRemoveLaunchSshKeyTasks(String removeLaunchKey) {
+    TaskInfo taskInfo = runUpgradeWithLaunchKeyRemoval(removeLaunchKey);
+    assertEquals(Success, taskInfo.getTaskState());
+    return taskInfo.getSubTasks().stream()
+        .filter(t -> t.getTaskType() == TaskType.RemoveLaunchSshKey)
+        .count();
+  }
+
+  // removeLaunchKey sets the runtime config key on the provider; null keeps the default.
+  private TaskInfo runUpgradeWithLaunchKeyRemoval(String removeLaunchKey) {
+    if (removeLaunchKey != null) {
+      RuntimeConfigEntry.upsert(
+          defaultProvider,
+          ProviderConfKeys.removeStaleLaunchKeyOnVmImageUpgrade.getKey(),
+          removeLaunchKey);
+    }
+    when(mockNodeAgentClient.isClientEnabled(any(), any())).thenReturn(true);
+    ImageBundleDetails ibDetails = new ImageBundleDetails();
+    ibDetails.setArch(Architecture.x86_64);
+    ImageBundleDetails.BundleInfo bundleInfo = new ImageBundleDetails.BundleInfo();
+    bundleInfo.setYbImage("region-1-yb-image");
+    ibDetails.setRegions(ImmutableMap.of("region-1", bundleInfo));
+    ImageBundle bundle = ImageBundle.create(defaultProvider, "ib-1", ibDetails, true);
+
+    VMImageUpgradeParams taskParams = new VMImageUpgradeParams();
+    taskParams.clusters = defaultUniverse.getUniverseDetails().clusters;
+    taskParams.imageBundleUUID = bundle.getUuid();
+    for (AvailabilityZone az : List.of(az1, az2, az3)) {
+      when(mockNodeManager.nodeCommand(
+              eq(NodeCommandType.Create_Root_Volumes),
+              argThat(new CreateRootVolumesMatcher(az.getUuid()))))
+          .thenReturn(
+              ShellResponse.create(
+                  0,
+                  String.format(
+                      "{\"boot_disks_per_zone\":[\"root-volume-%s\"], "
+                          + "\"root_device_name\":\"/dev/sda1\"}",
+                      az.getCode())));
+    }
+
+    return submitTask(taskParams, defaultUniverse.getVersion());
   }
 
   @Test
