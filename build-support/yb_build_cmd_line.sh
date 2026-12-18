@@ -932,7 +932,7 @@ parse_yb_build_cmd_line() {
         build_tests=false
       ;;
       --with-tests)
-        # We use this variable indirectly via propagate_bool_var_to_cmake
+        # We use this variable indirectly via propagate_bool_var_to_cmake.
         # shellcheck disable=SC2034
         build_tests=true
       ;;
