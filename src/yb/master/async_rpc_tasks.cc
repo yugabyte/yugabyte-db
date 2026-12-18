@@ -1264,8 +1264,13 @@ void AsyncAddTableToTablet::HandleResponse(int attempt) {
     VLOG_WITH_FUNC(1) << "Marking table " << table_->ToString() << " as RUNNING";
     Status s = master_->catalog_manager()->PromoteTableToRunningState(table_, epoch());
     if (!s.ok()) {
-      auto started_hiding_or_deleting = table_->LockForRead()->started_hiding_or_deleting();
-      (started_hiding_or_deleting ? LOG(WARNING) : LOG(DFATAL))
+      // The sys catalog write is expected to fail when this master shuts down or the task's
+      // leader epoch is stale; the new epoch's reload re-sends the task for the PREPARING table.
+      auto* catalog_manager = master_->catalog_manager();
+      auto expected = table_->LockForRead()->started_hiding_or_deleting() ||
+                      !(epoch() == catalog_manager->GetLeaderEpochInternal()) ||
+                      !catalog_manager->CheckIsLeaderAndReady().ok();
+      (expected ? LOG(WARNING) : LOG(DFATAL))
           << "Error updating table " << table_->ToString() << ": " << s;
       TransitionToFailedState(MonitoredTaskState::kRunning, s);
       return;
