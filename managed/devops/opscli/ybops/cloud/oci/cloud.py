@@ -186,7 +186,8 @@ class OciCloud(AbstractCloud):
             ocpus=ocpus,
             memory_in_gbs=memory_in_gbs,
             node_uuid=getattr(args, 'node_uuid', None),
-            instance_template=getattr(args, 'instance_template', None)
+            instance_template=getattr(args, 'instance_template', None),
+            capacity_reservation_id=getattr(args, 'capacity_reservation', None)
         )
         return host_info
 
@@ -233,6 +234,8 @@ class OciCloud(AbstractCloud):
 
     def start_instance(self, host_info, server_ports, capacity_reservation=None):
         instance_id = host_info['id']
+        if capacity_reservation:
+            self.get_admin().set_capacity_reservation(instance_id, capacity_reservation)
         instance = self.get_admin().get_instance(instance_id)
 
         if instance.lifecycle_state == OCI_INSTANCE_RUNNING:
@@ -270,6 +273,12 @@ class OciCloud(AbstractCloud):
             raise YBOpsRuntimeError(
                 "Instance {} cannot be stopped from state {}".format(
                     host_info['name'], instance.lifecycle_state))
+        # Leave the instance in whatever reservation it already has. Deleting a reservation
+        # YBA created detaches its instances first. Clearing here would also drop a customer
+        # or default reservation, and this method runs for every stop.
+
+    def set_capacity_reservation(self, host_info, capacity_reservation):
+        self.get_admin().set_capacity_reservation(host_info['id'], capacity_reservation)
 
     def reboot_instance(self, host_info, server_ports):
         self.get_admin().reboot_instance(host_info['id'])
@@ -280,12 +289,14 @@ class OciCloud(AbstractCloud):
             server_ports
         )
 
-    def change_instance_type(self, host_info, instance_type, ocpus=None, memory_in_gbs=None):
+    def change_instance_type(self, host_info, instance_type, ocpus=None, memory_in_gbs=None,
+                             capacity_reservation=None):
         self.get_admin().change_instance_type(
             host_info['id'],
             instance_type,
             ocpus=ocpus,
-            memory_in_gbs=memory_in_gbs
+            memory_in_gbs=memory_in_gbs,
+            capacity_reservation_id=capacity_reservation
         )
 
     def update_disk(self, args):

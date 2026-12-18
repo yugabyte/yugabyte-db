@@ -24,6 +24,7 @@ import com.yugabyte.yw.common.UniverseInProgressException;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.XClusterUniverseService;
 import com.yugabyte.yw.common.operator.KubernetesResourceDetails;
+import com.yugabyte.yw.common.utils.CapacityReservationUtil;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.models.Backup;
@@ -155,9 +156,13 @@ public class DestroyUniverse extends UniverseDefinitionTaskBase {
       // Release capacity reservations while VMs still hold them. For GCP, deletion only proceeds
       // when the reservation is fully utilized (inUseCount == count); destroying nodes first would
       // drop utilization and skip cleanup of shared reservations that are safe to release.
-      if (universe.getUniverseDetails().getCapacityReservationState() != null
-          && !universe.getUniverseDetails().getCapacityReservationState().isEmpty()) {
-        createDeleteCapacityReservationTask();
+      // OCI reservations left untracked by an interrupted task are found by their tag.
+      if ((universe.getUniverseDetails().getCapacityReservationState() != null
+              && !universe.getUniverseDetails().getCapacityReservationState().isEmpty())
+          || !CapacityReservationUtil.getOciProvidersWithReservationEnabled(confGetter, universe)
+              .isEmpty()) {
+        createDeleteCapacityReservationTask(
+            true /* deleteOnlyIfFullyUtilized */, params().isForceDelete /* ignoreErrors */);
       }
 
       if (!universe.getUniverseDetails().isImportedUniverse()) {

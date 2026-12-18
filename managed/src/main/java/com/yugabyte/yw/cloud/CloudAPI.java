@@ -153,6 +153,29 @@ public interface CloudAPI {
   }
 
   /**
+   * Deletes every capacity reservation in the region tagged with the universe UUID, including ones
+   * the universe details never recorded, and returns their IDs (OCI-specific feature)
+   *
+   * @throws UnsupportedOperationException if the cloud provider doesn't support it
+   */
+  default List<String> deleteUniverseCapacityReservations(
+      Provider provider, String regionCode, UUID universeUUID) {
+    throw new UnsupportedOperationException(
+        "Deleting capacity reservations by universe is not supported by this cloud provider");
+  }
+
+  /**
+   * Instance types that can be reserved in the given zone (OCI-specific feature)
+   *
+   * @throws UnsupportedOperationException if the cloud provider doesn't support listing them
+   */
+  default Set<String> getCapacityReservationSupportedInstanceTypes(
+      Provider provider, String regionCode, String availabilityZone) {
+    throw new UnsupportedOperationException(
+        "Listing capacity reservation instance types is not supported by this cloud provider");
+  }
+
+  /**
    * Current instance type and data-disk IOPS/throughput/size for a node, plus the latest
    * disk-modify start when the cloud records one. Boot/root disks are excluded (same volume set a
    * resize would modify). Volumes that disagree on IOPS, throughput, or size fail closed rather

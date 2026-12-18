@@ -115,6 +115,10 @@ public class DoCapacityReservation extends ServerSubTaskBase {
         UniverseDefinitionTaskParams.GcpReservationInfo gcpReservationInfo =
             fillGcpReservationInfo(capacityReservationState, provider);
         doGcpReservation(universe, gcpReservationInfo, provider, retries, sleepMs);
+      } else if (provider.getCloudCode() == Common.CloudType.oci) {
+        UniverseDefinitionTaskParams.OciReservationInfo ociReservationInfo =
+            fillOciReservationInfo(capacityReservationState, provider);
+        doOciReservation(universe, ociReservationInfo, provider, retries, sleepMs);
       } else {
         throw new UnsupportedOperationException("Not supported for " + provider.getCloudCode());
       }
@@ -487,6 +491,106 @@ public class DoCapacityReservation extends ServerSubTaskBase {
                         log.info(
                             "Created reservation {} for {}", capacityReservation, instanceType);
                         reservation.setReservationName(reservationName);
+                        processedReservations.add(reservationName);
+                      });
+            }
+          }
+        });
+  }
+
+  private UniverseDefinitionTaskParams.OciReservationInfo fillOciReservationInfo(
+      UniverseDefinitionTaskParams.CapacityReservationState capacityReservationState,
+      Provider provider) {
+    UniverseDefinitionTaskParams.OciReservationInfo ociReservationInfo =
+        CapacityReservationUtil.getReservationForProvider(capacityReservationState, provider);
+    Map<UUID, AvailabilityZone> zones = new HashMap<>();
+    for (NodeDetails node : taskParams().nodes) {
+      AvailabilityZone zone =
+          zones.computeIfAbsent(node.azUuid, uuid -> AvailabilityZone.getOrBadRequest(node.azUuid));
+      String instanceType = taskParams().nodeToInstanceType.get(node.nodeName);
+      UniverseDefinitionTaskParams.OciZoneReservation zoneReservation =
+          ociReservationInfo
+              .getReservationsByZoneMap()
+              .computeIfAbsent(
+                  zone.getCode(),
+                  code -> {
+                    UniverseDefinitionTaskParams.OciZoneReservation r =
+                        new UniverseDefinitionTaskParams.OciZoneReservation();
+                    r.setRegion(zone.getRegion().getCode());
+                    r.setZone(code);
+                    return r;
+                  });
+      UniverseDefinitionTaskParams.ZonedReservation zonedReservation =
+          zoneReservation
+              .getReservationsByType()
+              .computeIfAbsent(
+                  instanceType, t -> new UniverseDefinitionTaskParams.PerInstanceTypeReservation())
+              .getZonedReservation()
+              .computeIfAbsent(
+                  zone.getCode(), x -> new UniverseDefinitionTaskParams.ZonedReservation());
+      zonedReservation.setZone(zone.getCode());
+      zonedReservation.getVmNames().add(node.nodeName);
+    }
+    return ociReservationInfo;
+  }
+
+  private void doOciReservation(
+      Universe universe,
+      UniverseDefinitionTaskParams.OciReservationInfo ociReservationInfo,
+      Provider provider,
+      int retries,
+      long sleepBetweenRetriesMs) {
+    CloudAPI cloudAPI = cloudAPIFactory.get(provider.getCloudCode().name());
+    Set<String> processedReservations = new HashSet<>();
+    String providerStr = getProviderStr(provider, universe);
+
+    doWithConstTimeout(
+        sleepBetweenRetriesMs,
+        sleepBetweenRetriesMs * retries,
+        () -> {
+          for (UniverseDefinitionTaskParams.OciZoneReservation zoneReservation :
+              ociReservationInfo.getReservationsByZoneMap().values()) {
+            for (Map.Entry<String, UniverseDefinitionTaskParams.PerInstanceTypeReservation> entry :
+                zoneReservation.getReservationsByType().entrySet()) {
+              String instanceType = entry.getKey();
+              entry
+                  .getValue()
+                  .getZonedReservation()
+                  .forEach(
+                      (zoneCode, reservation) -> {
+                        String reservationName =
+                            getZoneInstanceCapacityReservationName(
+                                universe.getUniverseUUID(), providerStr, zoneCode, instanceType);
+                        if (processedReservations.contains(reservationName)) {
+                          return;
+                        }
+                        log.debug(
+                            "Processing {} zone {} vms {}",
+                            instanceType,
+                            reservation.getZone(),
+                            reservation.getVmNames());
+                        int count = reservation.getVmNames().size();
+                        String reservationId =
+                            reservationMetrics.wrapWithMetrics(
+                                universe.getUniverseUUID(),
+                                count,
+                                Common.CloudType.oci,
+                                CapacityReservationUtil.ReservationAction.RESERVE,
+                                () ->
+                                    cloudAPI.createCapacityReservation(
+                                        provider,
+                                        reservationName,
+                                        zoneReservation.getRegion(),
+                                        reservation.getZone(),
+                                        instanceType,
+                                        count,
+                                        Map.of(
+                                            "universe-name",
+                                            universe.getName(),
+                                            "universe-uuid",
+                                            universe.getUniverseUUID().toString())));
+                        log.info("Created reservation {} for {}", reservationId, instanceType);
+                        reservation.setReservationName(reservationId);
                         processedReservations.add(reservationName);
                       });
             }

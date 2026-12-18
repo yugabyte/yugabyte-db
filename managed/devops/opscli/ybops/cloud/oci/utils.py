@@ -662,7 +662,7 @@ class OciCloudAdmin:
                         ssh_public_key=None, user_data=None, tags=None,
                         fault_domain=None, volume_type=OCI_VOLUME_TYPE_STANDARD,
                         ocpus=None, memory_in_gbs=None, node_uuid=None,
-                        instance_template=None, **kwargs):
+                        instance_template=None, capacity_reservation_id=None, **kwargs):
         self.set_region(region)
 
         availability_domain = self.resolve_availability_domain(availability_domain)
@@ -760,6 +760,16 @@ class OciCloudAdmin:
                 metadata=metadata,
                 freeform_tags=freeform_tags
             )
+
+        if capacity_reservation_id:
+            template_reservation_id = getattr(launch_details, "capacity_reservation_id", None)
+            if template_reservation_id and template_reservation_id != capacity_reservation_id:
+                logging.info(
+                    "[app] Keeping capacity reservation {} from the instance template instead "
+                    "of {}".format(template_reservation_id, capacity_reservation_id))
+            else:
+                logging.info("[app] Using capacity reservation {}".format(capacity_reservation_id))
+                launch_details.capacity_reservation_id = capacity_reservation_id
 
         logging.info("[app] Creating OCI instance {}".format(instance_name))
         try:
@@ -1009,11 +1019,52 @@ class OciCloudAdmin:
         self._invoke_instance_action(instance_id, "START")
         return self._wait_for_instance_state(instance_id, OCI_INSTANCE_RUNNING)
 
+    @staticmethod
+    def _reservation_to_join(instance, capacity_reservation_id):
+        """Returns capacity_reservation_id unless the instance is in another reservation.
+
+        YBA detaches the instances of its reservation when it deletes it, so an instance moved
+        out of a customer or default reservation would end up in none.
+        """
+        current = getattr(instance, "capacity_reservation_id", None)
+        if current and current != capacity_reservation_id:
+            logging.info(
+                "[app] Leaving instance {} in capacity reservation {} instead of {}".format(
+                    instance.id, current, capacity_reservation_id))
+            return None
+        return capacity_reservation_id
+
+    def set_capacity_reservation(self, instance_id, capacity_reservation_id):
+        instance = self.get_instance(instance_id)
+        if getattr(instance, "capacity_reservation_id", None) == capacity_reservation_id:
+            return instance
+        if not self._reservation_to_join(instance, capacity_reservation_id):
+            return instance
+        target_state = instance.lifecycle_state
+        if target_state not in (OCI_INSTANCE_STOPPED, OCI_INSTANCE_RUNNING):
+            raise YBOpsRuntimeError(
+                "Instance {} cannot join a capacity reservation from state {}".format(
+                    instance_id, target_state))
+        logging.info("[app] Moving instance {} into capacity reservation {}".format(
+            instance_id, capacity_reservation_id))
+        self.compute_client.update_instance(
+            instance_id, UpdateInstanceDetails(capacity_reservation_id=capacity_reservation_id))
+        # update_instance returns while the instance is still UPDATING.
+        return self._wait_for_instance_state(
+            instance_id,
+            target_state,
+            ready_check=lambda current: (
+                getattr(current, "capacity_reservation_id", None) == capacity_reservation_id))
+
     def reboot_instance(self, instance_id):
         self.compute_client.instance_action(instance_id, "RESET")
         return self._wait_for_instance_state(instance_id, OCI_INSTANCE_RUNNING)
 
-    def change_instance_type(self, instance_id, new_shape, ocpus=None, memory_in_gbs=None):
+    def change_instance_type(self, instance_id, new_shape, ocpus=None, memory_in_gbs=None,
+                             capacity_reservation_id=None):
+        if capacity_reservation_id:
+            capacity_reservation_id = self._reservation_to_join(
+                self.get_instance(instance_id), capacity_reservation_id)
         shape_config = None
         if "Flex" in new_shape:
             if ocpus is None or memory_in_gbs is None:
@@ -1036,13 +1087,31 @@ class OciCloudAdmin:
 
         update_details = UpdateInstanceDetails(
             shape=new_shape,
-            shape_config=shape_config
+            shape_config=shape_config,
+            capacity_reservation_id=capacity_reservation_id
         )
         self.compute_client.update_instance(instance_id, update_details)
+
+        def shape_ready(instance):
+            if instance.shape != new_shape:
+                return False
+            if capacity_reservation_id and (
+                    getattr(instance, "capacity_reservation_id", None) != capacity_reservation_id):
+                return False
+            if shape_config is None:
+                return True
+            current = getattr(instance, "shape_config", None)
+            if current is None:
+                return False
+            return (float(getattr(current, "ocpus", -1)) == float(ocpus)
+                    and float(getattr(current, "memory_in_gbs", -1)) == float(memory_in_gbs))
+
+        # A Flex resize keeps the same shape name, so waiting only for the name returns before
+        # the new OCPU count or reservation association has landed.
         return self._wait_for_instance_state(
             instance_id,
             OCI_INSTANCE_STOPPED,
-            ready_check=lambda instance: instance.shape == new_shape)
+            ready_check=shape_ready)
 
     def replace_boot_volume(self, instance_id, image_id, force=False):
         """Replaces the boot volume of an instance with one OCI generates from image_id.

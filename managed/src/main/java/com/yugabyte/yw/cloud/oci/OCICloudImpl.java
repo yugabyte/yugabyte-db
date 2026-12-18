@@ -3,6 +3,7 @@
 package com.yugabyte.yw.cloud.oci;
 
 import static play.mvc.Http.Status.BAD_REQUEST;
+import static play.mvc.Http.Status.CONFLICT;
 import static play.mvc.Http.Status.NOT_FOUND;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -12,23 +13,45 @@ import com.oracle.bmc.auth.InstancePrincipalsAuthenticationDetailsProvider;
 import com.oracle.bmc.auth.SimpleAuthenticationDetailsProvider;
 import com.oracle.bmc.core.ComputeClient;
 import com.oracle.bmc.core.VirtualNetworkClient;
+import com.oracle.bmc.core.model.CapacityReservationInstanceSummary;
+import com.oracle.bmc.core.model.ComputeCapacityReservation;
+import com.oracle.bmc.core.model.ComputeCapacityReservationSummary;
+import com.oracle.bmc.core.model.CreateComputeCapacityReservationDetails;
 import com.oracle.bmc.core.model.Image;
+import com.oracle.bmc.core.model.InstanceReservationConfig;
+import com.oracle.bmc.core.model.InstanceReservationConfigDetails;
+import com.oracle.bmc.core.model.InstanceReservationShapeConfigDetails;
 import com.oracle.bmc.core.model.Subnet;
+import com.oracle.bmc.core.model.UpdateInstanceDetails;
 import com.oracle.bmc.core.model.Vcn;
+import com.oracle.bmc.core.requests.CreateComputeCapacityReservationRequest;
+import com.oracle.bmc.core.requests.DeleteComputeCapacityReservationRequest;
+import com.oracle.bmc.core.requests.GetComputeCapacityReservationRequest;
 import com.oracle.bmc.core.requests.GetImageRequest;
 import com.oracle.bmc.core.requests.GetSubnetRequest;
 import com.oracle.bmc.core.requests.GetVcnRequest;
+import com.oracle.bmc.core.requests.ListComputeCapacityReservationInstanceShapesRequest;
+import com.oracle.bmc.core.requests.ListComputeCapacityReservationInstancesRequest;
+import com.oracle.bmc.core.requests.ListComputeCapacityReservationsRequest;
+import com.oracle.bmc.core.requests.UpdateInstanceRequest;
+import com.oracle.bmc.core.responses.GetComputeCapacityReservationResponse;
+import com.oracle.bmc.core.responses.ListComputeCapacityReservationInstanceShapesResponse;
+import com.oracle.bmc.core.responses.ListComputeCapacityReservationInstancesResponse;
+import com.oracle.bmc.core.responses.ListComputeCapacityReservationsResponse;
 import com.oracle.bmc.dns.DnsClient;
 import com.oracle.bmc.dns.model.Zone;
 import com.oracle.bmc.dns.requests.GetZoneRequest;
 import com.oracle.bmc.identity.IdentityClient;
+import com.oracle.bmc.identity.model.AvailabilityDomain;
 import com.oracle.bmc.identity.requests.ListAvailabilityDomainsRequest;
 import com.oracle.bmc.identity.requests.ListRegionsRequest;
 import com.oracle.bmc.model.BmcException;
 import com.yugabyte.yw.cloud.CloudAPI;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.models.AvailabilityZone;
+import com.yugabyte.yw.models.InstanceType;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.helpers.NLBHealthCheckConfiguration;
@@ -36,6 +59,7 @@ import com.yugabyte.yw.models.helpers.NodeID;
 import com.yugabyte.yw.models.helpers.provider.OCICloudInfo;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -57,6 +81,9 @@ public class OCICloudImpl implements CloudAPI {
   public static final String OCI_PRIVATE_KEY_CONTENT = "OCI_PRIVATE_KEY_CONTENT";
   public static final String OCI_REGION = "OCI_REGION";
   public static final String OCI_COMPARTMENT_ID = "OCI_COMPARTMENT_ID";
+
+  // Set by DoCapacityReservation on every reservation it creates.
+  private static final String UNIVERSE_UUID_TAG = "universe-uuid";
 
   @Inject private RuntimeConfGetter runtimeConfGetter;
 
@@ -388,6 +415,611 @@ public class OCICloudImpl implements CloudAPI {
               "Invalid OCI region '%s' for provider %s: %s",
               regionStr, providerName, e.getMessage()));
     }
+  }
+
+  @Override
+  public String createCapacityReservation(
+      Provider provider,
+      String reservationName,
+      String regionCode,
+      String availabilityZone,
+      String instanceType,
+      int count,
+      Map<String, String> tags) {
+    String compartmentId = requireOciCloudInfo(provider).getOciCompartmentId();
+    InstanceReservationShapeConfigDetails shapeConfig = getFlexShapeConfig(provider, instanceType);
+    String availabilityDomain =
+        resolveAvailabilityDomain(provider, regionCode, compartmentId, availabilityZone);
+    InstanceReservationConfigDetails config = reservationConfig(instanceType, count, shapeConfig);
+    try (ComputeClient computeClient = getComputeClient(provider, regionCode)) {
+      ComputeCapacityReservationSummary existing =
+          selectExistingReservation(
+              withDisplayName(
+                  listCapacityReservations(
+                      computeClient, compartmentId, availabilityDomain, reservationName),
+                  reservationName));
+      if (existing != null) {
+        log.info(
+            "Capacity reservation already exists: {} (ID: {}, state: {})",
+            reservationName,
+            existing.getId(),
+            existing.getLifecycleState());
+        return adoptCapacityReservation(
+            computeClient, existing.getId(), instanceType, count, shapeConfig);
+      }
+
+      String reservationId =
+          computeClient
+              .createComputeCapacityReservation(
+                  CreateComputeCapacityReservationRequest.builder()
+                      .createComputeCapacityReservationDetails(
+                          CreateComputeCapacityReservationDetails.builder()
+                              .compartmentId(compartmentId)
+                              .availabilityDomain(availabilityDomain)
+                              .displayName(reservationName)
+                              .isDefaultReservation(false)
+                              .instanceReservationConfigs(List.of(config))
+                              .freeformTags(tags == null ? Map.of() : tags)
+                              .build())
+                      .build())
+              .getComputeCapacityReservation()
+              .getId();
+      try {
+        // Active is set before the capacity configuration's reserved count is filled in.
+        ComputeCapacityReservation reservation =
+            waitUntilCapacityReservationActive(computeClient, reservationId, count);
+        requireReservedCount(reservation, count);
+      } catch (RuntimeException e) {
+        // OCI reservations have no TTL; one the task never records is never released.
+        try {
+          deleteCapacityReservation(provider, regionCode, reservationId);
+        } catch (RuntimeException deleteError) {
+          log.error("Failed to delete capacity reservation {}", reservationId, deleteError);
+          e.addSuppressed(deleteError);
+        }
+        throw e;
+      }
+      log.info(
+          "Created capacity reservation {} (ID: {}) in {} for {} {} instances",
+          reservationName,
+          reservationId,
+          availabilityDomain,
+          count,
+          instanceType);
+      return reservationId;
+    } catch (PlatformServiceException e) {
+      throw e;
+    } catch (BmcException e) {
+      log.error("OCI capacity reservation creation failed: ", e);
+      throw new PlatformServiceException(
+          BAD_REQUEST, "Capacity reservation creation failed: " + e.getMessage());
+    }
+  }
+
+  @Override
+  public void deleteCapacityReservation(
+      Provider provider, String regionCode, String capacityReservationId) {
+    try (ComputeClient computeClient = getComputeClient(provider, regionCode)) {
+      long deadline = capacityReservationDeadline();
+      while (true) {
+        if (isReservationGone(computeClient, capacityReservationId)) {
+          log.info("Capacity reservation {} is already deleted", capacityReservationId);
+          return;
+        }
+        detachInstancesFromReservation(computeClient, capacityReservationId, deadline);
+        try {
+          computeClient.deleteComputeCapacityReservation(
+              DeleteComputeCapacityReservationRequest.builder()
+                  .capacityReservationId(capacityReservationId)
+                  .build());
+        } catch (BmcException e) {
+          if (e.getStatusCode() == NOT_FOUND) {
+            log.info("Capacity reservation {} is already deleted", capacityReservationId);
+            return;
+          }
+          // Instances can still be leaving the reservation when delete is attempted.
+          if (e.getStatusCode() != CONFLICT || System.currentTimeMillis() >= deadline) {
+            log.error("OCI capacity reservation deletion failed: ", e);
+            throw new PlatformServiceException(
+                BAD_REQUEST, "Capacity reservation deletion failed: " + e.getMessage());
+          }
+          sleepBetweenPolls();
+          continue;
+        }
+        if (waitUntilReservationGone(computeClient, capacityReservationId, deadline)) {
+          log.info(
+              "Deleted capacity reservation {} in region {}", capacityReservationId, regionCode);
+          return;
+        }
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            String.format(
+                "Timed out waiting for capacity reservation %s to delete", capacityReservationId));
+      }
+    } catch (PlatformServiceException e) {
+      throw e;
+    } catch (BmcException e) {
+      if (e.getStatusCode() == NOT_FOUND) {
+        log.info("Capacity reservation {} is already deleted", capacityReservationId);
+        return;
+      }
+      log.error("OCI capacity reservation deletion failed: ", e);
+      throw new PlatformServiceException(
+          BAD_REQUEST, "Capacity reservation deletion failed: " + e.getMessage());
+    }
+  }
+
+  @Override
+  public List<String> deleteUniverseCapacityReservations(
+      Provider provider, String regionCode, UUID universeUUID) {
+    String compartmentId = requireOciCloudInfo(provider).getOciCompartmentId();
+    List<String> reservationIds;
+    try (ComputeClient computeClient = getComputeClient(provider, regionCode)) {
+      reservationIds =
+          listCapacityReservations(computeClient, compartmentId, null, null).stream()
+              .filter(
+                  r ->
+                      r.getFreeformTags() != null
+                          && universeUUID
+                              .toString()
+                              .equals(r.getFreeformTags().get(UNIVERSE_UUID_TAG)))
+              .map(ComputeCapacityReservationSummary::getId)
+              .collect(Collectors.toList());
+    } catch (BmcException e) {
+      log.error("Listing OCI capacity reservations failed: ", e);
+      throw new PlatformServiceException(
+          BAD_REQUEST, "Listing capacity reservations failed: " + e.getMessage());
+    }
+    for (String reservationId : reservationIds) {
+      log.info(
+          "Deleting capacity reservation {} tagged with universe {}", reservationId, universeUUID);
+      deleteCapacityReservation(provider, regionCode, reservationId);
+    }
+    return reservationIds;
+  }
+
+  @Override
+  public Set<String> getCapacityReservationSupportedInstanceTypes(
+      Provider provider, String regionCode, String availabilityZone) {
+    String compartmentId = requireOciCloudInfo(provider).getOciCompartmentId();
+    String availabilityDomain =
+        resolveAvailabilityDomain(provider, regionCode, compartmentId, availabilityZone);
+    Set<String> shapes = new HashSet<>();
+    try (ComputeClient computeClient = getComputeClient(provider, regionCode)) {
+      String page = null;
+      do {
+        ListComputeCapacityReservationInstanceShapesResponse response =
+            computeClient.listComputeCapacityReservationInstanceShapes(
+                ListComputeCapacityReservationInstanceShapesRequest.builder()
+                    .compartmentId(compartmentId)
+                    .availabilityDomain(availabilityDomain)
+                    .page(page)
+                    .build());
+        if (response != null && response.getItems() != null) {
+          response.getItems().forEach(s -> shapes.add(s.getInstanceShape()));
+        }
+        page = response == null ? null : response.getOpcNextPage();
+      } while (StringUtils.isNotBlank(page));
+    } catch (BmcException e) {
+      log.error("Listing OCI capacity reservation shapes failed: ", e);
+      throw new PlatformServiceException(
+          BAD_REQUEST, "Listing capacity reservation shapes failed: " + e.getMessage());
+    }
+    return shapes;
+  }
+
+  @Nullable
+  static InstanceReservationShapeConfigDetails getFlexShapeConfig(
+      Provider provider, String instanceTypeCode) {
+    if (!instanceTypeCode.contains("Flex")) {
+      return null;
+    }
+    InstanceType instanceType = InstanceType.get(provider.getUuid(), instanceTypeCode);
+    if (instanceType == null
+        || instanceType.getNumCores() == null
+        || instanceType.getMemSizeGB() == null) {
+      throw new PlatformServiceException(
+          BAD_REQUEST, "OCPUs and memory are required to reserve Flex shape " + instanceTypeCode);
+    }
+    // Must equal the shape config NodeManager passes at launch, or OCI will not place the
+    // instance in the reservation. This SDK's reservation shape config has no NVMe field;
+    // DenseIO and HPC Flex derive the drive count from the OCPU count.
+    return InstanceReservationShapeConfigDetails.builder()
+        .ocpus(instanceType.getNumCores().floatValue())
+        .memoryInGBs(instanceType.getMemSizeGB().floatValue())
+        .build();
+  }
+
+  String resolveAvailabilityDomain(
+      Provider provider, String regionCode, String compartmentId, String zoneCode) {
+    if (zoneCode.startsWith("ocid1.")) {
+      return zoneCode;
+    }
+    List<String> names = listAvailabilityDomainNames(provider, regionCode, compartmentId);
+    if (zoneCode.contains(":")) {
+      for (String name : names) {
+        if (name.equalsIgnoreCase(zoneCode)) {
+          return name;
+        }
+      }
+    }
+    String target = zoneCode.toLowerCase();
+    String suffix = null;
+    if (target.startsWith("availability domain ")) {
+      suffix = "-ad-" + target.substring("availability domain ".length()).trim();
+    } else if (target.contains("-ad-")) {
+      suffix = "-ad-" + target.substring(target.lastIndexOf("-ad-") + "-ad-".length());
+    }
+    if (suffix != null) {
+      for (String name : names) {
+        if (name.toLowerCase().endsWith(suffix)) {
+          return name;
+        }
+      }
+    }
+    for (String name : names) {
+      if (name.equalsIgnoreCase(zoneCode)) {
+        return name;
+      }
+    }
+    throw new PlatformServiceException(
+        BAD_REQUEST,
+        String.format(
+            "Could not resolve OCI availability domain '%s'. Available: %s", zoneCode, names));
+  }
+
+  private List<String> listAvailabilityDomainNames(
+      Provider provider, String regionCode, String compartmentId) {
+    try (IdentityClient identityClient = getIdentityClient(provider, regionCode)) {
+      return identityClient
+          .listAvailabilityDomains(
+              ListAvailabilityDomainsRequest.builder().compartmentId(compartmentId).build())
+          .getItems()
+          .stream()
+          .map(AvailabilityDomain::getName)
+          .collect(Collectors.toList());
+    } catch (BmcException e) {
+      throw new PlatformServiceException(
+          BAD_REQUEST, "Availability domain lookup failed: " + e.getMessage());
+    }
+  }
+
+  private static InstanceReservationConfigDetails reservationConfig(
+      String instanceType, int count, InstanceReservationShapeConfigDetails shapeConfig) {
+    InstanceReservationConfigDetails.Builder config =
+        InstanceReservationConfigDetails.builder()
+            .instanceShape(instanceType)
+            .reservedCount((long) count);
+    if (shapeConfig != null) {
+      config.instanceShapeConfig(shapeConfig);
+    }
+    return config.build();
+  }
+
+  @Nullable
+  private static ComputeCapacityReservationSummary selectExistingReservation(
+      List<ComputeCapacityReservationSummary> existing) {
+    ComputeCapacityReservationSummary pending = null;
+    for (ComputeCapacityReservationSummary summary : existing) {
+      ComputeCapacityReservation.LifecycleState state = summary.getLifecycleState();
+      if (state == ComputeCapacityReservation.LifecycleState.Active) {
+        return summary;
+      }
+      if ((state == ComputeCapacityReservation.LifecycleState.Creating
+              || state == ComputeCapacityReservation.LifecycleState.Updating)
+          && pending == null) {
+        pending = summary;
+      }
+    }
+    return pending;
+  }
+
+  // The name is unique to the universe, zone and instance type, and a retry cannot change the
+  // count or shape, so a mismatch means the reservation was not left behind by this task.
+  private String adoptCapacityReservation(
+      ComputeClient computeClient,
+      String reservationId,
+      String instanceType,
+      int count,
+      InstanceReservationShapeConfigDetails shapeConfig) {
+    ComputeCapacityReservation reservation =
+        waitUntilCapacityReservationActive(computeClient, reservationId, count);
+    if (!reservationMatches(reservation, instanceType, count, shapeConfig)) {
+      List<InstanceReservationConfig> configs = reservation.getInstanceReservationConfigs();
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          String.format(
+              "Capacity reservation %s already exists with a different configuration: reserved %d"
+                  + " %s, expected %d %s",
+              reservationId,
+              reservedCount(reservation),
+              configs == null
+                  ? null
+                  : configs.stream()
+                      .map(InstanceReservationConfig::getInstanceShape)
+                      .collect(Collectors.joining(",")),
+              count,
+              instanceType));
+    }
+    return reservationId;
+  }
+
+  private static boolean reservationMatches(
+      ComputeCapacityReservation reservation,
+      String instanceType,
+      int count,
+      InstanceReservationShapeConfigDetails shapeConfig) {
+    List<InstanceReservationConfig> configs = reservation.getInstanceReservationConfigs();
+    if (configs == null || configs.size() != 1) {
+      return false;
+    }
+    InstanceReservationConfig config = configs.get(0);
+    return instanceType.equals(config.getInstanceShape())
+        && reservedCount(reservation) == count
+        && shapeConfigMatches(config.getInstanceShapeConfig(), shapeConfig);
+  }
+
+  private static boolean shapeConfigMatches(
+      InstanceReservationShapeConfigDetails actual,
+      InstanceReservationShapeConfigDetails expected) {
+    if (expected == null) {
+      return actual == null || (actual.getOcpus() == null && actual.getMemoryInGBs() == null);
+    }
+    if (actual == null) {
+      return false;
+    }
+    return floatsEqual(actual.getOcpus(), expected.getOcpus())
+        && floatsEqual(actual.getMemoryInGBs(), expected.getMemoryInGBs());
+  }
+
+  private static boolean floatsEqual(Float left, Float right) {
+    if (left == null || right == null) {
+      return left == null && right == null;
+    }
+    return Float.compare(left, right) == 0;
+  }
+
+  private static void requireReservedCount(ComputeCapacityReservation reservation, int count) {
+    long reserved = reservedCount(reservation);
+    if (reserved < count) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          String.format(
+              "Capacity reservation %s reserved %d of %d instances",
+              reservation.getId(), reserved, count));
+    }
+  }
+
+  // The console's "Reserved capacity" is the per-config count. The top-level field is that sum
+  // and stays 0 until the create work request finishes.
+  static long reservedCount(ComputeCapacityReservation reservation) {
+    long fromConfigs = 0;
+    boolean sawConfig = false;
+    if (reservation.getInstanceReservationConfigs() != null) {
+      for (InstanceReservationConfig config : reservation.getInstanceReservationConfigs()) {
+        if (config.getReservedCount() != null) {
+          sawConfig = true;
+          fromConfigs += config.getReservedCount();
+        }
+      }
+    }
+    long topLevel =
+        reservation.getReservedInstanceCount() == null ? 0 : reservation.getReservedInstanceCount();
+    return sawConfig ? Math.max(fromConfigs, topLevel) : topLevel;
+  }
+
+  private List<ComputeCapacityReservationSummary> listCapacityReservations(
+      ComputeClient computeClient,
+      String compartmentId,
+      @Nullable String availabilityDomain,
+      @Nullable String displayName) {
+    List<ComputeCapacityReservationSummary> all = new ArrayList<>();
+    String page = null;
+    do {
+      ListComputeCapacityReservationsResponse response =
+          computeClient.listComputeCapacityReservations(
+              ListComputeCapacityReservationsRequest.builder()
+                  .compartmentId(compartmentId)
+                  .availabilityDomain(availabilityDomain)
+                  .displayName(displayName)
+                  .page(page)
+                  .build());
+      if (response != null && response.getItems() != null) {
+        all.addAll(response.getItems());
+      }
+      page = response == null ? null : response.getOpcNextPage();
+    } while (StringUtils.isNotBlank(page));
+    return all.stream()
+        .filter(
+            r ->
+                r.getLifecycleState() != ComputeCapacityReservation.LifecycleState.Deleted
+                    && r.getLifecycleState() != ComputeCapacityReservation.LifecycleState.Deleting)
+        .collect(Collectors.toList());
+  }
+
+  // The display name filter of the list call can return differently named reservations.
+  private static List<ComputeCapacityReservationSummary> withDisplayName(
+      List<ComputeCapacityReservationSummary> reservations, String displayName) {
+    return reservations.stream()
+        .filter(
+            r -> {
+              if (!displayName.equals(r.getDisplayName())) {
+                log.info(
+                    "Ignoring capacity reservation {} named {}; expected {}",
+                    r.getId(),
+                    r.getDisplayName(),
+                    displayName);
+                return false;
+              }
+              return true;
+            })
+        .collect(Collectors.toList());
+  }
+
+  private ComputeCapacityReservation waitUntilCapacityReservationActive(
+      ComputeClient computeClient, String reservationId) {
+    return waitUntilCapacityReservationActive(computeClient, reservationId, 0);
+  }
+
+  private ComputeCapacityReservation waitUntilCapacityReservationActive(
+      ComputeClient computeClient, String reservationId, int count) {
+    long deadline = capacityReservationDeadline();
+    while (true) {
+      ComputeCapacityReservation reservation = getCapacityReservation(computeClient, reservationId);
+      if (reservation == null) {
+        throw new PlatformServiceException(
+            BAD_REQUEST, "Capacity reservation " + reservationId + " was not found");
+      }
+      ComputeCapacityReservation.LifecycleState state = reservation.getLifecycleState();
+      if (state == ComputeCapacityReservation.LifecycleState.Active
+          && (count <= 0 || reservedCount(reservation) > 0)) {
+        return reservation;
+      }
+      if (state == ComputeCapacityReservation.LifecycleState.Deleted
+          || state == ComputeCapacityReservation.LifecycleState.Deleting) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            String.format(
+                "Capacity reservation %s entered %s before becoming active", reservationId, state));
+      }
+      if (System.currentTimeMillis() >= deadline) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            String.format(
+                "Timed out waiting for capacity reservation %s; last state %s, reserved %d of %d",
+                reservationId, state, reservedCount(reservation), count));
+      }
+      sleepBetweenPolls();
+    }
+  }
+
+  @Nullable
+  private ComputeCapacityReservation getCapacityReservation(
+      ComputeClient computeClient, String reservationId) {
+    try {
+      GetComputeCapacityReservationResponse response =
+          computeClient.getComputeCapacityReservation(
+              GetComputeCapacityReservationRequest.builder()
+                  .capacityReservationId(reservationId)
+                  .build());
+      if (response == null || response.getComputeCapacityReservation() == null) {
+        throw new PlatformServiceException(
+            BAD_REQUEST, "Capacity reservation " + reservationId + " was not found");
+      }
+      return response.getComputeCapacityReservation();
+    } catch (BmcException e) {
+      if (e.getStatusCode() == NOT_FOUND) {
+        return null;
+      }
+      throw e;
+    }
+  }
+
+  private boolean isReservationGone(ComputeClient computeClient, String reservationId) {
+    ComputeCapacityReservation reservation = getCapacityReservation(computeClient, reservationId);
+    return reservation == null
+        || reservation.getLifecycleState() == ComputeCapacityReservation.LifecycleState.Deleted;
+  }
+
+  private boolean waitUntilReservationGone(
+      ComputeClient computeClient, String reservationId, long deadline) {
+    while (true) {
+      if (isReservationGone(computeClient, reservationId)) {
+        return true;
+      }
+      if (System.currentTimeMillis() >= deadline) {
+        return false;
+      }
+      sleepBetweenPolls();
+    }
+  }
+
+  private void detachInstancesFromReservation(
+      ComputeClient computeClient, String reservationId, long deadline) {
+    while (true) {
+      List<CapacityReservationInstanceSummary> instances =
+          listReservationInstances(computeClient, reservationId);
+      if (instances.isEmpty()) {
+        return;
+      }
+      for (CapacityReservationInstanceSummary instance : instances) {
+        try {
+          log.info(
+              "Removing instance {} from capacity reservation {}", instance.getId(), reservationId);
+          computeClient.updateInstance(
+              UpdateInstanceRequest.builder()
+                  .instanceId(instance.getId())
+                  .updateInstanceDetails(
+                      UpdateInstanceDetails.builder().capacityReservationId("").build())
+                  .build());
+        } catch (BmcException e) {
+          if (e.getStatusCode() == NOT_FOUND || e.getStatusCode() == CONFLICT) {
+            continue;
+          }
+          throw e;
+        }
+      }
+      if (System.currentTimeMillis() >= deadline) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            String.format(
+                "Timed out removing instances from capacity reservation %s", reservationId));
+      }
+      sleepBetweenPolls();
+    }
+  }
+
+  private List<CapacityReservationInstanceSummary> listReservationInstances(
+      ComputeClient computeClient, String reservationId) {
+    List<CapacityReservationInstanceSummary> all = new ArrayList<>();
+    String page = null;
+    do {
+      ListComputeCapacityReservationInstancesResponse response;
+      try {
+        response =
+            computeClient.listComputeCapacityReservationInstances(
+                ListComputeCapacityReservationInstancesRequest.builder()
+                    .capacityReservationId(reservationId)
+                    .page(page)
+                    .build());
+      } catch (BmcException e) {
+        if (e.getStatusCode() == NOT_FOUND) {
+          return List.of();
+        }
+        throw e;
+      }
+      if (response != null && response.getItems() != null) {
+        all.addAll(response.getItems());
+      }
+      page = response == null ? null : response.getOpcNextPage();
+    } while (StringUtils.isNotBlank(page));
+    return all;
+  }
+
+  private long capacityReservationDeadline() {
+    return System.currentTimeMillis()
+        + runtimeConfGetter.getGlobalConf(GlobalConfKeys.ociCapacityReservationTimeout).toMillis();
+  }
+
+  /** Package-visible for tests. */
+  void sleepBetweenPolls() {
+    try {
+      Thread.sleep(
+          runtimeConfGetter
+              .getGlobalConf(GlobalConfKeys.ociCapacityReservationPollInterval)
+              .toMillis());
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new RuntimeException("Interrupted waiting for OCI capacity reservation", e);
+    }
+  }
+
+  /** Builds an IdentityClient for the given region code. Package-visible for tests. */
+  IdentityClient getIdentityClient(Provider provider, String regionCode) {
+    OCICloudInfo ociCloudInfo = requireOciCloudInfo(provider);
+    AbstractAuthenticationDetailsProvider authProvider = buildAuthProvider(ociCloudInfo);
+    com.oracle.bmc.Region region = resolveRegion(regionCode, provider.getName());
+    return IdentityClient.builder().region(region).build(authProvider);
   }
 
   @Override

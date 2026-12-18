@@ -457,10 +457,23 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
   }
 
   @Data
+  public static class OciZoneReservation {
+    private String zone;
+    private String region;
+    private Map<String, PerInstanceTypeReservation> reservationsByType = new HashMap<>();
+  }
+
+  @Data
+  public static class OciReservationInfo implements ReservationInfo {
+    private Map<String, OciZoneReservation> reservationsByZoneMap = new HashMap<>();
+  }
+
+  @Data
   public static class CapacityReservationState {
     private Map<UUID, AzureReservationInfo> azureReservationInfos = new HashMap<>();
     private Map<UUID, AwsReservationInfo> awsReservationInfos = new HashMap<>();
     private Map<UUID, GcpReservationInfo> gcpReservationInfos = new HashMap<>();
+    private Map<UUID, OciReservationInfo> ociReservationInfos = new HashMap<>();
 
     // other reservation types
 
@@ -468,7 +481,8 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
     public boolean isEmpty() {
       return azureReservationInfos.isEmpty()
           && awsReservationInfos.isEmpty()
-          && gcpReservationInfos.isEmpty();
+          && gcpReservationInfos.isEmpty()
+          && ociReservationInfos.isEmpty();
     }
   }
 
