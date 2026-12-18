@@ -13,7 +13,10 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -25,6 +28,7 @@ import com.google.protobuf.ByteString;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.gflags.GFlagsValidation;
+import com.yugabyte.yw.forms.CreatePitrConfigParams;
 import com.yugabyte.yw.forms.DrConfigCreateForm.PitrParams;
 import com.yugabyte.yw.forms.DrConfigTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
@@ -32,6 +36,7 @@ import com.yugabyte.yw.forms.XClusterConfigCreateFormData.BootstrapParams.Bootst
 import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.CustomerTask.TargetType;
 import com.yugabyte.yw.models.DrConfig;
+import com.yugabyte.yw.models.PitrConfig;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
@@ -44,26 +49,38 @@ import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.InOrder;
 import org.mockito.junit.MockitoJUnitRunner;
+import org.yb.CommonTypes.TableType;
 import org.yb.CommonTypes.YQLDatabase;
 import org.yb.WireProtocol.AppStatusPB;
 import org.yb.client.GetMasterClusterConfigResponse;
+import org.yb.client.GetXClusterSafeTimeResponse;
 import org.yb.client.IsXClusterFailoverDoneResponse;
 import org.yb.client.ListNamespacesResponse;
+import org.yb.client.ListSnapshotRestorationsResponse;
 import org.yb.client.PromoteAutoFlagsResponse;
+import org.yb.client.RestoreSnapshotScheduleResponse;
+import org.yb.client.SetUniverseReplicationEnabledResponse;
+import org.yb.client.SnapshotRestorationInfo;
 import org.yb.client.XClusterFailoverResponse;
 import org.yb.client.YBClientApi;
 import org.yb.master.CatalogEntityInfo;
+import org.yb.master.CatalogEntityInfo.SysSnapshotEntryPB.State;
 import org.yb.master.MasterClusterOuterClass;
+import org.yb.master.MasterReplicationOuterClass.GetXClusterSafeTimeResponsePB.NamespaceSafeTimePB;
 import org.yb.master.MasterTypes;
 import play.libs.Json;
 
@@ -400,6 +417,144 @@ public class FailoverDrConfigTest extends CommissionerBaseTest {
 
     verify(mockClient, never()).xClusterFailover(anyString());
     verify(mockClient, never()).isXClusterFailoverDone(anyString());
+    assertUniversesUnlocked();
+  }
+
+  // Failover params of a config that fails over with PITR, without a safetime in the params.
+  private DrConfigTaskParams createPitrFailoverParams() throws Exception {
+    DrConfig drConfig = createDbScopedDrConfig(false /* skipSnapshotSchedules */);
+    DrConfigTaskParams params = createFailoverParams(drConfig);
+
+    when(mockYBClient.getUniverseClient(any())).thenReturn(mockClient);
+    ListNamespacesResponse listNamespacesResponse = mock(ListNamespacesResponse.class);
+    when(listNamespacesResponse.getNamespacesList())
+        .thenReturn(
+            List.of(
+                MasterTypes.NamespaceIdentifierPB.newBuilder()
+                    .setDatabaseType(YQLDatabase.YQL_DATABASE_PGSQL)
+                    .setId(ByteString.copyFromUtf8(namespace1Id))
+                    .setName("db1")
+                    .build()));
+    when(mockClient.getNamespacesList()).thenReturn(listNamespacesResponse);
+
+    return new DrConfigTaskParams(
+        drConfig,
+        params.getOldXClusterConfig(),
+        params.xClusterConfig,
+        Set.of(namespace1Id),
+        null /* namespaceIdSafetimeEpochUsMap */);
+  }
+
+  private PitrConfig createTargetPitrConfig() {
+    CreatePitrConfigParams pitrParams = new CreatePitrConfigParams();
+    pitrParams.setUniverseUUID(targetUniverse.getUniverseUUID());
+    pitrParams.customerUUID = defaultCustomer.getUuid();
+    pitrParams.name = "db1-pitr";
+    pitrParams.keyspaceName = "db1";
+    pitrParams.tableType = TableType.PGSQL_TABLE_TYPE;
+    pitrParams.intervalInSeconds = 3600;
+    pitrParams.retentionPeriodInSeconds = 86400;
+    pitrParams.createdForDr = true;
+    return PitrConfig.create(UUID.randomUUID(), pitrParams);
+  }
+
+  private static GetXClusterSafeTimeResponse safeTimeResponse(String namespaceId, long epochUs) {
+    return new GetXClusterSafeTimeResponse(
+        0,
+        "",
+        null,
+        List.of(
+            NamespaceSafeTimePB.newBuilder()
+                .setNamespaceId(namespaceId)
+                .setSafeTimeHt(
+                    epochUs << XClusterConfigTaskBase.LOGICAL_CLOCK_NUM_BITS_IN_HYBRID_CLOCK)
+                .build()));
+  }
+
+  // The safetime advances until the replication is paused, so the PITR path must restore to the
+  // safetime read after the pause, not to one read while the subtasks are being created.
+  @Test
+  public void testPitrFailover_RestoresToSafetimeReadAfterPause() throws Exception {
+    DrConfigTaskParams params = createPitrFailoverParams();
+    PitrConfig pitrConfig = createTargetPitrConfig();
+
+    // The safetime is 1s until the replication is paused, and 5s after that.
+    long safetimeBeforePauseUs = 1_000_000L;
+    long safetimeAfterPauseUs = 5_000_000L;
+    AtomicBoolean replicationPaused = new AtomicBoolean(false);
+    when(mockClient.setUniverseReplicationEnabled(anyString(), eq(false)))
+        .thenAnswer(
+            invocation -> {
+              replicationPaused.set(true);
+              return new SetUniverseReplicationEnabledResponse(0, "", null);
+            });
+    when(mockClient.getXClusterSafeTime())
+        .thenAnswer(
+            invocation ->
+                safeTimeResponse(
+                    namespace1Id,
+                    replicationPaused.get() ? safetimeAfterPauseUs : safetimeBeforePauseUs));
+
+    UUID restorationUuid = UUID.randomUUID();
+    when(mockClient.listSnapshotRestorations(null))
+        .thenReturn(mock(ListSnapshotRestorationsResponse.class));
+    RestoreSnapshotScheduleResponse restoreResponse = mock(RestoreSnapshotScheduleResponse.class);
+    when(restoreResponse.getRestorationUUID()).thenReturn(restorationUuid);
+    when(mockClient.restoreSnapshotSchedule(any(), anyLong())).thenReturn(restoreResponse);
+    ListSnapshotRestorationsResponse restoredResponse =
+        mock(ListSnapshotRestorationsResponse.class);
+    when(restoredResponse.getSnapshotRestorationInfoList())
+        .thenReturn(
+            List.of(
+                new SnapshotRestorationInfo(
+                    restorationUuid,
+                    UUID.randomUUID(),
+                    pitrConfig.getUuid(),
+                    TimeUnit.MICROSECONDS.toMillis(safetimeAfterPauseUs),
+                    0L,
+                    State.RESTORED)));
+    when(mockClient.listSnapshotRestorations(restorationUuid)).thenReturn(restoredResponse);
+
+    TaskInfo taskInfo = submitTask(params);
+    assertNotNull(taskInfo);
+
+    InOrder inOrder = inOrder(mockClient);
+    inOrder.verify(mockClient).setUniverseReplicationEnabled(anyString(), eq(false));
+    inOrder
+        .verify(mockClient)
+        .restoreSnapshotSchedule(
+            pitrConfig.getUuid(), TimeUnit.MICROSECONDS.toMillis(safetimeAfterPauseUs));
+    verify(mockClient, never())
+        .restoreSnapshotSchedule(
+            pitrConfig.getUuid(), TimeUnit.MICROSECONDS.toMillis(safetimeBeforePauseUs));
+
+    List<TaskType> subtaskTypes =
+        taskInfo.getSubTasks().stream()
+            .sorted(Comparator.comparing(TaskInfo::getPosition))
+            .map(TaskInfo::getTaskType)
+            .collect(Collectors.toList());
+    assertTrue(
+        "SetReplicationPaused must precede RestoreSnapshotSchedule",
+        subtaskTypes.indexOf(TaskType.SetReplicationPaused)
+            < subtaskTypes.indexOf(TaskType.RestoreSnapshotSchedule));
+    assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
+    assertUniversesUnlocked();
+  }
+
+  // A failover that cannot be done must fail before it pauses the replication.
+  @Test
+  public void testPitrFailover_MissingSafetimeFailsBeforePause() throws Exception {
+    DrConfigTaskParams params = createPitrFailoverParams();
+    createTargetPitrConfig();
+    when(mockClient.getXClusterSafeTime())
+        .thenReturn(new GetXClusterSafeTimeResponse(0, "", null, List.of()));
+
+    TaskInfo taskInfo = submitTask(params);
+    assertNotNull(taskInfo);
+    assertEquals(Failure, taskInfo.getTaskState());
+    assertTrue(taskInfo.getErrorMessage(), taskInfo.getErrorMessage().contains("No safetime"));
+    verify(mockClient, never()).setUniverseReplicationEnabled(anyString(), anyBoolean());
+    verify(mockClient, never()).restoreSnapshotSchedule(any(), anyLong());
     assertUniversesUnlocked();
   }
 }
