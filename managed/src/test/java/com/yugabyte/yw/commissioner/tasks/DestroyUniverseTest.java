@@ -5,6 +5,7 @@ package com.yugabyte.yw.commissioner.tasks;
 import static com.yugabyte.yw.common.TestHelper.createTempFile;
 import static com.yugabyte.yw.common.metrics.MetricService.buildMetricTemplate;
 import static com.yugabyte.yw.models.TaskInfo.State.Aborted;
+import static com.yugabyte.yw.models.TaskInfo.State.Failure;
 import static com.yugabyte.yw.models.TaskInfo.State.Success;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.nullValue;
@@ -36,6 +37,7 @@ import com.yugabyte.yw.common.ProviderInitializer;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.certmgmt.CertConfigType;
+import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagsValidation;
 import com.yugabyte.yw.common.metrics.MetricService;
@@ -46,6 +48,7 @@ import com.yugabyte.yw.models.Backup;
 import com.yugabyte.yw.models.CertificateInfo;
 import com.yugabyte.yw.models.MetricKey;
 import com.yugabyte.yw.models.NodeInstance;
+import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
@@ -572,6 +575,63 @@ public class DestroyUniverseTest extends UniverseModifyBaseTest {
     int deleteLb = subTasks.indexOf(TaskType.DeleteManagedLoadBalancer);
     int removeUniverse = subTasks.indexOf(TaskType.RemoveUniverseEntry);
     assertTrue(subTasks.toString(), destroyServer < deleteLb && deleteLb < removeUniverse);
+    assertFalse(Universe.maybeGet(defaultUniverse.getUniverseUUID()).isPresent());
+  }
+
+  // Moves the default universe to an OCI provider with capacity reservation enabled.
+  private Provider useOciProviderWithReservation() {
+    Provider ociProvider = ModelFactory.ociProvider(defaultCustomer);
+    Region region = Region.create(ociProvider, "us-ashburn-1", "us-ashburn-1", "yb-image");
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        u -> {
+          UniverseDefinitionTaskParams.UserIntent userIntent =
+              u.getUniverseDetails().getPrimaryCluster().userIntent;
+          userIntent.provider = ociProvider.getUuid().toString();
+          userIntent.providerType = CloudType.oci;
+          userIntent.regionList = List.of(region.getUuid());
+        });
+    factory
+        .globalRuntimeConf()
+        .setValue(ProviderConfKeys.enableCapacityReservationOci.getKey(), "true");
+    return ociProvider;
+  }
+
+  @Test
+  public void testDestroyOciUniverseDeletesUntrackedReservations() {
+    Provider ociProvider = useOciProviderWithReservation();
+
+    TaskInfo taskInfo = submitTask(destroyParams(false), -1);
+
+    assertEquals(Success, taskInfo.getTaskState());
+    verify(cloudAPI)
+        .deleteUniverseCapacityReservations(
+            ociProvider, "us-ashburn-1", defaultUniverse.getUniverseUUID());
+  }
+
+  @Test
+  public void testDestroyOciUniverseFailsOnReservationDeleteFailure() {
+    useOciProviderWithReservation();
+    doThrow(new RuntimeException("Conflict"))
+        .when(cloudAPI)
+        .deleteUniverseCapacityReservations(any(), any(), any());
+
+    TaskInfo taskInfo = submitTask(destroyParams(false), -1);
+
+    assertEquals(Failure, taskInfo.getTaskState());
+    assertTrue(Universe.maybeGet(defaultUniverse.getUniverseUUID()).isPresent());
+  }
+
+  @Test
+  public void testForceDestroyOciUniverseIgnoresReservationDeleteFailure() {
+    useOciProviderWithReservation();
+    doThrow(new RuntimeException("Conflict"))
+        .when(cloudAPI)
+        .deleteUniverseCapacityReservations(any(), any(), any());
+
+    TaskInfo taskInfo = submitTask(destroyParams(true), -1);
+
+    assertEquals(Success, taskInfo.getTaskState());
     assertFalse(Universe.maybeGet(defaultUniverse.getUniverseUUID()).isPresent());
   }
 

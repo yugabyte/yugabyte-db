@@ -32,6 +32,7 @@ import com.yugabyte.yw.cloud.aws.AWSCloudImpl;
 import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleCreateServer;
 import com.yugabyte.yw.commissioner.tasks.subtasks.DoCapacityReservation;
 import com.yugabyte.yw.common.ApiUtils;
+import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.NodeManager;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.ShellResponse;
@@ -48,6 +49,7 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.InstanceType;
+import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
@@ -844,6 +846,64 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
                     .userIntent
                     .getBaseInstanceType(defaultProvider.getUuid())),
             nodesByAZ.get(zone3.getUuid())));
+  }
+
+  @Test
+  public void testCreateUniverseWithCapacityReservationOciSuccess() {
+    factory
+        .globalRuntimeConf()
+        .setValue(ProviderConfKeys.enableCapacityReservationOci.getKey(), "true");
+    Provider ociProvider = ModelFactory.ociProvider(defaultCustomer);
+    Region region = Region.create(ociProvider, "region-1", "region-1", "yb-image");
+    List<AvailabilityZone> zones =
+        Arrays.asList(
+            AvailabilityZone.getOrCreate(region, "ad-1", "AD 1", "subnet"),
+            AvailabilityZone.getOrCreate(region, "ad-2", "AD 2", "subnet"));
+    Universe universe = createUniverseForProvider("universe-test", ociProvider);
+    UniverseDefinitionTaskParams taskParams = getTaskParams(false, universe);
+    PlacementInfo placementInfo = new PlacementInfo();
+    zones.forEach(zone -> PlacementInfoUtil.addPlacementZone(zone.getUuid(), placementInfo));
+    taskParams.getPrimaryCluster().placementInfo = placementInfo;
+    int i = 0;
+    for (NodeDetails nodeDetails : taskParams.nodeDetailsSet) {
+      AvailabilityZone zone = zones.get(i++ % zones.size());
+      nodeDetails.cloudInfo.az = zone.getCode();
+      nodeDetails.azUuid = zone.getUuid();
+    }
+    TaskInfo taskInfo = submitTask(taskParams);
+    assertEquals(Success, taskInfo.getTaskState());
+
+    universe = Universe.getOrBadRequest(taskParams.getUniverseUUID());
+    String instanceType =
+        universe
+            .getUniverseDetails()
+            .getPrimaryCluster()
+            .userIntent
+            .getBaseInstanceType(ociProvider.getUuid());
+    String providerStr = DoCapacityReservation.getProviderStr(ociProvider, universe);
+    for (AvailabilityZone zone : zones) {
+      long nodesInZone =
+          universe.getNodes().stream().filter(n -> zone.getUuid().equals(n.azUuid)).count();
+      String reservationName =
+          DoCapacityReservation.getZoneInstanceCapacityReservationName(
+              universe.getUniverseUUID(), providerStr, zone.getCode(), instanceType);
+      verify(cloudAPI)
+          .createCapacityReservation(
+              eq(ociProvider),
+              eq(reservationName),
+              eq("region-1"),
+              eq(zone.getCode()),
+              eq(instanceType),
+              eq((int) nodesInZone),
+              eq(
+                  Map.of(
+                      "universe-name",
+                      "universe-test",
+                      "universe-uuid",
+                      universe.getUniverseUUID().toString())));
+      // The mock returns the name as the reservation ID; it is released once the nodes exist.
+      verify(cloudAPI).deleteCapacityReservation(ociProvider, "region-1", reservationName);
+    }
   }
 
   @Test
