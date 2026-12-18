@@ -8084,9 +8084,10 @@ YbGetConfigOptionSource(const char *name)
 
 /*
  * Under Connection Manager, whether this session's value of a parameter came
- * from the logical client, by SET (also as restored by Connection Manager) or
- * in its startup packet, as opposed to a default of the role, database or
- * server.
+ * from the logical client, by SET or in its startup packet, as opposed to a
+ * default of the role, database or server.  Those two sources are the ones
+ * Connection Manager tracks and replays, as in the stickiness check in
+ * set_config_with_handle().
  */
 bool
 YbIsGucSetByConnMgrClient(const char *name)
@@ -8097,8 +8098,7 @@ YbIsGucSetByConnMgrClient(const char *name)
 		return false;
 
 	source = YbGetConfigOptionSource(name);
-	return source == PGC_S_CLIENT || source == PGC_S_SESSION ||
-		source == YSQL_CONN_MGR;
+	return source == PGC_S_SESSION || source == PGC_S_CLIENT;
 }
 
 /*
