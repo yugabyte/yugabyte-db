@@ -64,8 +64,11 @@ operation applies and `Create` waits and flushes again.
 Postponing runs only when `snapshot_wait_for_pending_applies` is on. That AutoFlag also covers the
 resend fix of #37369: before it, a leader resent at once to a follower whose committed index lagged
 its own, so a postponing follower would get a tight loop of requests for the whole flush.
-The flush also needs the runtime flag `snapshot_postpone_apply_for_flush`, on by default.
-Turned off, the task only waits, and the operation flushes under the lock at apply time, as before.
+The flush and the leader postponing also need the runtime flag `snapshot_postpone_apply_for_flush`,
+on by default. Turned off, the leader behaves as before this change: it does not postpone
+(`ConsensusContext::PostponeApplyOnLeader`), and its apply waits and flushes under the lock.
+Followers still postpone, but their task only waits for pending applies, as #37369 did.
+A leader that postponed an operation as a follower then applies it without waiting for its task.
 
 `TransactionParticipant::PostponeForPendingApplies` of #37369, which collected the applying
 transactions into the postponed state, is replaced by the blocking wait in the task.
@@ -109,8 +112,8 @@ transactions into the postponed state, is replaced by the blocking wait in the t
 
 ### Leader
 
-- `UpdateMajorityReplicatedUnlocked` applies with `ApplyStop::kPostpone` only: the leader postpones,
-  but does not stop on a write stall.
+- `UpdateMajorityReplicatedUnlocked` applies with `ApplyStop::kPostpone` only, when
+  `PostponeApplyOnLeader` allows it: the leader postpones, but does not stop on a write stall.
 - The pending-election apply (empty `ApplyStops`) applies a postponed operation at once, flushing
   under the lock, as before.
 - Followers already apply ahead of the leader: `PeerMessageQueue` sends the majority-replicated op
@@ -156,7 +159,8 @@ keeps writing entries tagged with that earlier op. So the check would fire on a 
 - `SnapshotTest.LongFlushDoesNotBlockLeader`: the leader's flush is held. The leader keeps its
   lease, admin flushes of the tablet complete, followers apply later writes, and the leader does not
   apply past the snapshot operation until the flush is done.
-- `SnapshotTest.PostponeApplyForFlushOff`: with the flag off, the flush holds the Raft lock.
+- `SnapshotTest.PostponeApplyForFlushOff`: with the flag off, the leader does not postpone, and the
+  flush holds the Raft lock.
 - `BackupTxnTest.WritesDuringPostponedSnapshotFlush`: writes after the operation wait for the flush,
   and the restored snapshot does not have them.
 - `BackupTxnTest.FailedFlushBeforeSnapshotApply`: the apply flushes again and the snapshot succeeds.

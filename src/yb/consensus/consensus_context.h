@@ -64,6 +64,9 @@ class ConsensusContext {
   virtual std::future<void> PostponeApply(
       const LWReplicateMsg& replicate_msg, const ResumeApplyFunc& resume) = 0;
 
+  // Whether a leader postpones as PostponeApply says. Otherwise only followers postpone.
+  virtual bool PostponeApplyOnLeader() = 0;
+
   // Performs steps to prepare request for peer.
   // For instance it could enqueue some operations to the Raft.
   //

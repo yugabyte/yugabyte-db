@@ -79,6 +79,7 @@
 #include "yb/util/cast.h"
 #include "yb/util/countdown_latch.h"
 #include "yb/util/format.h"
+#include "yb/util/logging_test_util.h"
 #include "yb/util/metrics.h"
 #include "yb/util/pb_util.h"
 #include "yb/util/scope_exit.h"
@@ -789,8 +790,8 @@ TEST_F(SnapshotTest, LongFlushDoesNotBlockLeader) {
       cluster_.get(), 10s * kTimeMultiplier, RequireLeaderIsReady::kTrue, WaitForApplied::kTrue));
 }
 
-// With snapshot_postpone_apply_for_flush off, the apply of a snapshot operation flushes the tablet
-// while holding the Raft lock.
+// With snapshot_postpone_apply_for_flush off, the leader does not postpone a snapshot operation,
+// and its apply flushes the tablet while holding the Raft lock.
 TEST_F(SnapshotTest, PostponeApplyForFlushOff) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_snapshot_postpone_apply_for_flush) = false;
   auto workload = CreateDefaultWorkload();
@@ -804,6 +805,8 @@ TEST_F(SnapshotTest, PostponeApplyForFlushOff) {
   const auto leader_tablet = ASSERT_RESULT(leader_peer->shared_tablet());
   const auto leader_consensus = ASSERT_RESULT(leader_peer->GetRaftConsensus());
 
+  RegexWaiterLogSink leader_postponed(Format(
+      ".*P $0 .*Postpone applying SNAPSHOT_OP.*", leader_peer->permanent_uuid()));
   client::SnapshotFlushInterceptor interceptor(leader_tablet.get());
   TestThreadHolder threads;
   auto cleanup = ScopeExit([&] {
@@ -818,6 +821,7 @@ TEST_F(SnapshotTest, PostponeApplyForFlushOff) {
   interceptor.Release();
   threads.JoinAll();
   ASSERT_NO_FATALS(VerifySnapshotFiles(snapshot_id));
+  ASSERT_FALSE(leader_postponed.IsEventOccurred()) << "Leader postponed the snapshot operation";
 }
 
 TEST_F(SnapshotTest, UnavailablePreflushReplicaDoesNotBlockQuorumWrites) {

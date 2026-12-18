@@ -300,6 +300,8 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
       const consensus::LWReplicateMsg& replicate_msg,
       const consensus::ResumeApplyFunc& resume) override;
 
+  bool PostponeApplyOnLeader() override;
+
   // Returns valid shared pointer to the consensus. Returns a not OK status if the consensus is not
   // in a valid state or a peer is not running (shutting down or shut down).
   Result<std::shared_ptr<consensus::Consensus>> GetConsensus() const EXCLUDES(lock_);

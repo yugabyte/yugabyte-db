@@ -826,9 +826,10 @@ Status ReplicaState::UpdateMajorityReplicatedUnlocked(
 
   // If the last committed operation was in the current term (the normal case)
   // then 'committed_op_id' is simply equal to majority replicated.
+  const auto stops = context_->PostponeApplyOnLeader() ? ApplyStop::kPostpone : ApplyStops();
   if (last_committed_op_id_.term == GetCurrentTermUnlocked()) {
     *committed_op_id_changed = VERIFY_RESULT(AdvanceCommittedOpIdUnlocked(
-        majority_replicated, ApplyStop::kPostpone));
+        majority_replicated, stops));
     *committed_op_id = last_committed_op_id_;
     *last_applied_op_id = GetLastAppliedOpIdUnlocked();
     return Status::OK();
@@ -840,7 +841,7 @@ Status ReplicaState::UpdateMajorityReplicatedUnlocked(
   if (majority_replicated.term == GetCurrentTermUnlocked()) {
     auto previous = last_committed_op_id_;
     *committed_op_id_changed = VERIFY_RESULT(AdvanceCommittedOpIdUnlocked(
-        majority_replicated, ApplyStop::kPostpone));
+        majority_replicated, stops));
     *committed_op_id = last_committed_op_id_;
     *last_applied_op_id = GetLastAppliedOpIdUnlocked();
     // A postponed operation keeps the committed op id in the previous term for many updates.

@@ -134,8 +134,9 @@ DEFINE_RUNTIME_int32(quiescent_tablet_idle_sec, 24 * 60 * 60,
 
 DEFINE_RUNTIME_bool(snapshot_postpone_apply_for_flush, true,
     "Flush a tablet in the background before applying an operation that creates a checkpoint of "
-    "it, such as a snapshot, while applying that operation and the following ones is postponed. "
-    "Otherwise the apply flushes while holding the Raft lock of the tablet. Works only when "
+    "it, such as a snapshot, while applying that operation and the following ones is postponed, "
+    "on the leader too. Otherwise only followers postpone, to wait for pending transaction "
+    "applies, and the apply flushes while holding the Raft lock of the tablet. Works only when "
     "snapshot_wait_for_pending_applies is set.");
 
 DECLARE_bool(snapshot_wait_for_pending_applies);
@@ -1992,6 +1993,10 @@ std::future<void> TabletPeer::PostponeApply(
     return {};
   }
   return result;
+}
+
+bool TabletPeer::PostponeApplyOnLeader() {
+  return FLAGS_snapshot_postpone_apply_for_flush;
 }
 
 bool TabletPeer::AreWritesStopped() {
