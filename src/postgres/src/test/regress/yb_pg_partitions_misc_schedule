@@ -6,6 +6,7 @@
 #####################################################################
 # Dependency for hash_part.
 test: yb.port.test_setup
+
 test: yb.port.update
 test: hash_part
 test: yb.port.partition_aggregate
