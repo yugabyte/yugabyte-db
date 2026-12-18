@@ -44,6 +44,11 @@ DEFINE_test_flag(bool, fail_async_delete_replica_task, false,
 DEFINE_test_flag(string, skip_async_insert_packed_schema_for_tablet_id, "",
     "Tablet ID to skip AsyncInsertPackedSchemaForXClusterTarget requests for.");
 
+DEFINE_RUNTIME_int32(remove_server_after_stepdown_retry_window_ms, 10000,
+    "How long the master retries removing a replica right after stepping it down as leader, "
+    "while the request reaches a peer that is not the leader yet. 0 disables the retry, and the "
+    "cluster balancer decides the removal again in a later run.");
+
 DECLARE_int32(tablet_creation_timeout_ms);
 DECLARE_int32(TEST_slowdown_alter_table_rpcs_ms);
 
@@ -870,17 +875,27 @@ void AsyncChangeConfigTask::HandleResponse(int attempt) {
 
   Status status = StatusFromPB(resp_.error().status());
 
+  auto stop_retrying = [&] {
+    LOG_WITH_PREFIX(WARNING) << "ChangeConfig() failed on leader " << permanent_uuid()
+                             << ". No further retry: " << status.ToString();
+    TransitionToCompleteState();
+  };
+
   // Do not retry on some known errors, otherwise retry forever or until cancelled.
   switch (resp_.error().code()) {
     case TabletServerErrorPB::CAS_FAILED:
     case TabletServerErrorPB::ADD_CHANGE_CONFIG_ALREADY_PRESENT:
     case TabletServerErrorPB::REMOVE_CHANGE_CONFIG_NOT_PRESENT:
+      stop_retrying();
+      break;
     case TabletServerErrorPB::LEADER_NEEDS_STEP_DOWN:
     case TabletServerErrorPB::NOT_THE_LEADER:
-      LOG_WITH_PREFIX(WARNING) << "ChangeConfig() failed on leader " << permanent_uuid()
-                               << ". No further retry: " << status.ToString();
-      TransitionToCompleteState();
-      break;
+      if (!leader_change_retry_deadline_.Initialized() ||
+          MonoTime::Now() >= leader_change_retry_deadline_) {
+        stop_retrying();
+        break;
+      }
+      [[fallthrough]];
     default:
       LOG_WITH_PREFIX(INFO) << "ChangeConfig() failed on leader " << permanent_uuid()
                             << " due to error "
@@ -943,6 +958,23 @@ Status AsyncAddServerTask::PrepareRequest(int attempt) {
 // ============================================================================
 //  Class AsyncRemoveServerTask.
 // ============================================================================
+Status AsyncRemoveServerTask::PickReplica() {
+  // Until a tablet report names the new leader, the master still has the stepped-down peer as
+  // leader: send to its nominated successor instead.
+  if (!expected_leader_uuid_.empty()) {
+    auto leader = tablet_->GetLeader();
+    if (!leader.ok() || (*leader)->permanent_uuid() == change_config_ts_uuid_) {
+      auto expected_leader = master_->ts_manager()->LookupTSByUUID(expected_leader_uuid_);
+      if (expected_leader.ok()) {
+        std::lock_guard l(target_ts_mutex_);
+        target_ts_desc_ = *expected_leader;
+        return Status::OK();
+      }
+    }
+  }
+  return AsyncChangeConfigTask::PickReplica();
+}
+
 Status AsyncRemoveServerTask::PrepareRequest(int attempt) {
   bool found = false;
   for (const RaftPeerPB& peer : cstate_.config().peers()) {
@@ -1046,14 +1078,27 @@ void AsyncTryStepDown::HandleResponse(int attempt) {
                                     stepdown_resp_.time_since_election_failure_ms() : 0));
   }
 
-  if (also_remove_replica_) {
-    auto task = std::make_shared<AsyncRemoveServerTask>(
-        master_, callback_pool_, tablet_, cstate_, change_config_ts_uuid_, epoch(),
-        Format("Done stepping down leader. Now removing replica as requested: $0", reason_));
-    tablet_->table()->AddTask(task);
-    Status status = task->Run();
-    WARN_NOT_OK(status, "Failed to send new RemoveServer request");
+  if (!also_remove_replica_) {
+    return;
   }
+  // Any other stepdown error means the peer is still leader, and it refuses to remove itself. A
+  // peer that was not the leader is removed like any follower, once the leader is found.
+  if (stepdown_failed &&
+      stepdown_resp_.error().code() != TabletServerErrorPB::NOT_THE_LEADER) {
+    LOG_WITH_PREFIX(INFO) << Format(
+        "Not removing replica $0 of tablet $1: the leader did not step down",
+        change_config_ts_uuid_, tablet_->tablet_id());
+    return;
+  }
+  const auto retry_window_ms = FLAGS_remove_server_after_stepdown_retry_window_ms;
+  auto task = std::make_shared<AsyncRemoveServerTask>(
+      master_, callback_pool_, tablet_, cstate_, change_config_ts_uuid_, epoch(),
+      Format("Done stepping down leader. Now removing replica as requested: $0", reason_),
+      retry_window_ms > 0 ? MonoDelta::FromMilliseconds(retry_window_ms) : MonoDelta(),
+      stepdown_failed ? "" : new_leader_uuid_);
+  tablet_->table()->AddTask(task);
+  Status status = task->Run();
+  WARN_NOT_OK(status, "Failed to send new RemoveServer request");
 }
 
 // ============================================================================
