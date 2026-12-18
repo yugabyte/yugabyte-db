@@ -1092,6 +1092,7 @@ class Tablet : public AbstractTablet,
   Status MayAdvanceDeactivatedVectorIndexesFlushedOpId();
 
   bool is_sys_catalog() const { return is_sys_catalog_; }
+  bool local_catalog_copy() const { return local_catalog_copy_; }
   bool IsTransactionalRequest(bool is_ysql_request) const override;
 
   void SetCleanupPool(ThreadPool* snapshot_cleanup_pool, rpc::Scheduler* scheduler);
@@ -1886,6 +1887,7 @@ class Tablet : public AbstractTablet,
   TabletContext* const tablet_context_;
 
   IsSysCatalogTablet is_sys_catalog_;
+  const bool local_catalog_copy_;
   TransactionsEnabled txns_enabled_;
   // Primary table's is_transactional, fixed for the table's lifetime.
   const bool is_transactional_table_;

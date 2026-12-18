@@ -212,11 +212,9 @@ Status RemoteBootstrapClient::SetTabletToReplace(const RaftGroupMetadataPtr& met
   return Status::OK();
 }
 
-void RemoteBootstrapClient::SetPrivateCopyOfSourceTablet(
-    const TabletId& source_tablet_id, const consensus::RaftPeerPB& local_peer_pb) {
+void RemoteBootstrapClient::SetPrivateCopyOfSourceTablet(const TabletId& source_tablet_id) {
   CHECK(!started_);
   source_tablet_id_ = source_tablet_id;
-  single_peer_config_ = local_peer_pb;
 }
 
 Status RemoteBootstrapClient::Start(const string& bootstrap_peer_uuid,
@@ -834,27 +832,6 @@ Status RemoteBootstrapClient::DownloadTabletBootstrapStateFile() {
 }
 
 Status RemoteBootstrapClient::WriteConsensusMetadata() {
-  if (single_peer_config_) {
-    // A private copy is not a member of the source's Raft group. Its committed config holds this
-    // server alone, so its consensus elects it leader and never contacts the source's peers. The
-    // term is carried over so that the log entries replayed from the source do not appear to come
-    // from a future term.
-    consensus::RaftConfigPB config;
-    config.set_committed_op_index(consensus::kInvalidOpIdIndex);
-    auto* peer = config.add_peers();
-    *peer = *single_peer_config_;
-    peer->set_member_type(consensus::PeerMemberType::VOTER);
-    if (!cmeta_) {
-      cmeta_ = VERIFY_RESULT(ConsensusMetadata::Create(
-          &fs_manager(), tablet_id_, fs_manager().uuid(), config,
-          remote_committed_cstate_->current_term()));
-    } else {
-      cmeta_->set_committed_config(config);
-      cmeta_->set_current_term(remote_committed_cstate_->current_term());
-    }
-    return cmeta_->Flush();
-  }
-
   // If we didn't find a previous consensus meta file, create one.
   if (!cmeta_) {
     cmeta_ = VERIFY_RESULT(ConsensusMetadata::Create(

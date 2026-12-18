@@ -877,6 +877,7 @@ Tablet::Tablet(const TabletInitData& data)
       log_prefix_suffix_(data.log_prefix_suffix),
       tablet_context_(DCHECK_NOTNULL(data.tablet_context)),
       is_sys_catalog_(data.is_sys_catalog),
+      local_catalog_copy_(data.local_catalog_copy),
       txns_enabled_(data.txns_enabled),
       is_transactional_table_(data.metadata->schema()->table_properties().is_transactional()),
       allowed_history_cutoff_provider_(data.allowed_history_cutoff_provider),
@@ -923,10 +924,12 @@ Tablet::Tablet(const TabletInitData& data)
   }
   if (txns_enabled_ &&
       data.transaction_participant_context &&
-      (is_sys_catalog_ || is_transactional_table_)) {
+      (is_sys_catalog_ || is_transactional_table_ || local_catalog_copy_)) {
+    // The copy's log carries catalog transactions, whose replay needs a participant and the
+    // intents DB. The transactions are master's, so the copy never resolves their statuses.
     transaction_participant_ = std::make_unique<TransactionParticipant>(
         data.transaction_participant_context, this, DCHECK_NOTNULL(tablet_metrics_entity_),
-        data.parent_mem_tracker);
+        data.parent_mem_tracker, ResolveTransactionStatuses(!local_catalog_copy_));
     if (data.waiting_txn_registry) {
       auto wq_token =
           DCHECK_NOTNULL(data.wait_queue_pool)->NewToken(ThreadPool::ExecutionMode::SERIAL);

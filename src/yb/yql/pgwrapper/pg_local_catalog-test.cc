@@ -35,6 +35,7 @@
 
 #include "yb/master/catalog_manager.h"
 #include "yb/master/master.h"
+#include "yb/master/master_cluster.proxy.h"
 #include "yb/master/mini_master.h"
 #include "yb/master/sys_catalog.h"
 #include "yb/master/sys_catalog_pusher.h"
@@ -48,6 +49,7 @@
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_peer.h"
+#include "yb/tablet/transaction_participant.h"
 
 #include "yb/tserver/backup.pb.h"
 #include "yb/tserver/heartbeater.h"
@@ -61,6 +63,7 @@
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/env.h"
+#include "yb/util/flags/auto_flags.h"
 #include "yb/util/mem_tracker.h"
 #include "yb/util/metrics.h"
 #include "yb/util/path_util.h"
@@ -107,6 +110,7 @@ DECLARE_uint64(consensus_max_batch_size_bytes);
 DECLARE_uint64(rpc_max_message_size);
 DECLARE_uint64(transaction_resend_applying_interval_usec);
 
+METRIC_DECLARE_counter(local_catalog_bootstrap_attempts);
 METRIC_DECLARE_counter(local_catalog_bootstraps);
 METRIC_DECLARE_counter(local_catalog_push_bytes);
 METRIC_DECLARE_counter(local_catalog_push_cycle_failures);
@@ -1888,6 +1892,81 @@ TEST_F(PgLocalCatalogCopyTest, CopyIsNotOpenedWithFlagOff) {
         30s * kTimeMultiplier, "Heartbeat processed"));
   }
   ASSERT_TRUE(Env::Default()->FileExists(meta_path));
+}
+
+// The copy is not a system catalog tablet: it has a transaction participant that does not resolve
+// transaction statuses, and it does not enter quiescent mode.
+TEST_F(PgLocalCatalogCopyTest, CopyIsNotSysCatalogTablet) {
+  MatchingLogSink resolution_off("transaction status resolution is off");
+  MatchingLogSink resolution_on("starting transaction status resolution");
+  ASSERT_OK(RestartCopyTs());
+  ASSERT_OK(WaitForCopyState(CopyState::kOpen));
+
+  const auto copy_lines = [](const MatchingLogSink& sink) {
+    return std::ranges::count_if(sink.lines(), [](const auto& line) {
+      return line.find(kLocalCatalogTabletId) != std::string::npos;
+    });
+  };
+  ASSERT_OK(WaitFor(
+      [&] { return copy_lines(resolution_off) > 0; }, 30s * kTimeMultiplier,
+      "Copy's transaction load finished"));
+  ASSERT_EQ(copy_lines(resolution_on), 0);
+
+  auto peer = Copy().TEST_tablet_peer();
+  ASSERT_TRUE(peer);
+  auto tablet = ASSERT_RESULT(peer->shared_tablet());
+  ASSERT_FALSE(tablet->is_sys_catalog());
+  ASSERT_TRUE(tablet->local_catalog_copy());
+  ASSERT_TRUE(tablet->transaction_participant());
+
+  auto status = peer->EnterQuiescentMode(OpId(1, 1));
+  ASSERT_TRUE(status.IsNotSupported()) << status;
+}
+
+// Master writes an AutoFlags config op on every promotion. The op writes nothing to RocksDB, so
+// when it is master's last op, the copy's bootstrap replays it from the copied log, and skips it.
+TEST_F(PgLocalCatalogCopyTest, AutoFlagsConfigOpIsSkipped) {
+  // The restart's own catalog writes land before the copy downloads.
+  ASSERT_OK(WaitForPause(
+      &FLAGS_TEST_local_catalog_pause_before_download, "before download",
+      [this] { return RestartCopyTs(); }));
+  auto resume = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_before_download) = false;
+  });
+  auto leader_consensus =
+      ASSERT_RESULT(LeaderMaster().sys_catalog().tablet_peer()->GetRaftConsensus());
+  // Wait for master's log to stop growing, so the promotion is its last op.
+  ASSERT_OK(WaitFor(
+      [&leader_consensus, last = OpId()]() mutable {
+        const auto current = leader_consensus->GetLastReceivedOpId();
+        const bool stable = current == last;
+        last = current;
+        return stable;
+      },
+      60s * kTimeMultiplier, "Master's log is idle", 2s));
+
+  auto proxy = ASSERT_RESULT(cluster_->GetLeaderMasterProxy<master::MasterClusterProxy>());
+  master::PromoteAutoFlagsRequestPB req;
+  req.set_max_flag_class(ToString(AutoFlagClass::kExternal));
+  req.set_promote_non_runtime_flags(true);
+  // Bumps the config version, and so writes the op, even when no flag is left to promote.
+  req.set_force(true);
+  master::PromoteAutoFlagsResponsePB resp;
+  rpc::RpcController controller;
+  controller.set_timeout(30s * kTimeMultiplier);
+  ASSERT_OK(proxy.PromoteAutoFlags(req, &resp, &controller));
+  ASSERT_FALSE(resp.has_error()) << resp.ShortDebugString();
+  ASSERT_TRUE(resp.flags_promoted()) << resp.ShortDebugString();
+
+  const auto promotion_op_id = leader_consensus->GetLastReceivedOpId();
+
+  MatchingLogSink skipped("Skipping AutoFlags config op");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_before_download) = false;
+  ASSERT_OK(WaitForCopyState(CopyState::kOpen));
+  ASSERT_GT(skipped.size(), 0) << "Promotion at " << promotion_op_id << ", master's last op "
+                               << leader_consensus->GetLastReceivedOpId();
+  ASSERT_EQ(CopyCounter(METRIC_local_catalog_bootstrap_attempts), 1);
+  ASSERT_EQ(CopyCounter(METRIC_local_catalog_bootstraps), 1);
 }
 
 // The fields a master sets only for a restore, CDC, xCluster or stateful services are not checked:

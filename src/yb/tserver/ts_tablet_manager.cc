@@ -2835,11 +2835,7 @@ void TSTabletManager::OpenTabletPeer(
         .local_tablet_filter = std::bind(&TSTabletManager::PreserveLocalLeadersOnly, this, _1),
         .transaction_coordinator_context = tablet_peer.get(),
         .txns_enabled = tablet::TransactionsEnabled::kTrue,
-        // The only system catalog tablet TSTabletManager ever opens is the tserver-local copy of
-        // master's. Marking it as one is what gives it a transaction participant: the copy's
-        // primary table is not declared transactional, yet its log and the records master pushes
-        // carry catalog transactions whose intents must be resolved and applied.
-        .is_sys_catalog = tablet::IsSysCatalogTablet(private_copy),
+        .local_catalog_copy = private_copy,
         .snapshot_coordinator = nullptr,
         .tablet_splitter = this,
         .allowed_history_cutoff_provider =
@@ -3142,7 +3138,7 @@ Result<TabletPeerPtr> TSTabletManager::OpenOrCreateLocalCatalogTablet(
     auto rb_client = InitRemoteClient<RemoteBootstrapClient>(
         kLogPrefix, local_tablet_id, source_uuid, source_addr.ToString(), kDebugBootstrapString,
         [this] { return IsShutdownStarted(); });
-    rb_client->SetPrivateCopyOfSourceTablet(source_tablet_id, local_peer_pb_);
+    rb_client->SetPrivateCopyOfSourceTablet(source_tablet_id);
     RETURN_NOT_OK(rb_client->Start(
         source_uuid, &server_->proxy_cache(), source_addr, ServerRegistrationPB(), yb::OpId(),
         &meta, this));
