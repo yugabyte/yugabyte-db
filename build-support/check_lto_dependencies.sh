@@ -27,7 +27,7 @@ linux-vdso
 "
 
 if [[ ${1:-} == "--with-pam" ]]; then
-  # PAM and its EL8 dependencies remain dynamically linked in PAM-enabled builds.
+  # libpam and its dependencies remain dynamically linked
   ALLOWED_LIBRARIES+="
 libaudit
 libcap-ng

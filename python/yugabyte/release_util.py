@@ -257,7 +257,7 @@ class ReleaseUtil:
 
         # Installed for pg_regress only, macOS packaging also copies PostgreSQL libraries to bin
         for subdir in ('postgres/lib', 'bin'):
-            test_pam_path = os.path.join(distribution_dir, subdir, 'yb_test_pam.so')
+            test_pam_path = os.path.join(distribution_dir, subdir, f'yb_test_pam{DYLIB_SUFFIX}')
             if os.path.lexists(test_pam_path):
                 os.remove(test_pam_path)
         logging.info("Created the distribution at '{}'".format(distribution_dir))
