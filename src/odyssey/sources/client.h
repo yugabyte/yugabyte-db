@@ -17,7 +17,7 @@ typedef struct yb_conn_limit_value {
 	bool superuser;
 } yb_conn_limit_value_t;
 
-#define YB_CONN_LIMIT_UNKNOWN -2
+#define YB_CONN_LIMIT_UNKNOWN (-2)
 
 typedef enum {
 	OD_CLIENT_UNDEF,

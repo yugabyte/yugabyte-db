@@ -39,8 +39,8 @@ struct od_router {
 	od_atomic_u32_t yb_backends_in_use;
 
 	/*
-	 * YB: Guards yb_conn_limit_entries; taken after the router and route
-	 * locks.
+	 * YB: Guards the yb_conn_limit_entries list, not the entries' values;
+	 * taken after the router and route locks.
 	 */
 	pthread_mutex_t yb_conn_limit_lock;
 	od_list_t yb_conn_limit_entries;

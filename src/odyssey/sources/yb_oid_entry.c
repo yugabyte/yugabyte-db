@@ -265,7 +265,7 @@ yb_conn_limit_entry_ref_locked(od_router_t *router, char kind, uint32_t oid)
 		return NULL;
 	entry->kind = kind;
 	entry->oid = oid;
-	entry->connlimit = YB_CONN_LIMIT_UNKNOWN;
+	entry->value = yb_conn_limit_pack(YB_CONN_LIMIT_UNKNOWN, false);
 	entry->refs = 1;
 	od_list_init(&entry->link);
 	od_list_append(&router->yb_conn_limit_entries, &entry->link);
@@ -325,29 +325,44 @@ static int yb_read_conn_limit_pkt(char *pos, uint32_t pos_size, uint32_t oid,
  * Updates the entry only if a route holds it. Limits learned at login are
  * applied when the client is routed or refused, so they can replace a newer
  * value from a backend start until the next login or backend start.
+ *
+ * held is an entry the caller's route holds, or NULL. When it is the entry
+ * for value's OID, the value is written through it without the lock, since
+ * the route's reference keeps it alive. Otherwise (no route, a control
+ * backend, or a role or database recreated with a new OID) the list is
+ * searched under the lock.
  */
 static void yb_update_conn_limit(od_router_t *router, char kind,
+				 yb_conn_limit_entry_t *held,
 				 const yb_conn_limit_value_t *value)
 {
 	if (value->connlimit == YB_CONN_LIMIT_UNKNOWN)
 		return;
 
+	uint64_t packed = yb_conn_limit_pack(value->connlimit, value->superuser);
+
+	if (held != NULL && held->oid == value->oid) {
+		__atomic_store_n(&held->value, packed, __ATOMIC_SEQ_CST);
+		return;
+	}
+
 	pthread_mutex_lock(&router->yb_conn_limit_lock);
 	yb_conn_limit_entry_t *entry =
 		yb_conn_limit_entry_find_locked(router, kind, value->oid);
-	if (entry != NULL) {
-		entry->connlimit = value->connlimit;
-		entry->superuser = value->superuser;
-	}
+	if (entry != NULL)
+		__atomic_store_n(&entry->value, packed, __ATOMIC_SEQ_CST);
 	pthread_mutex_unlock(&router->yb_conn_limit_lock);
 }
 
 void yb_update_conn_limits(od_router_t *router,
+			   yb_conn_limit_entry_t *role_entry,
+			   yb_conn_limit_entry_t *db_entry,
 			   const yb_conn_limit_value_t *role,
 			   const yb_conn_limit_value_t *db)
 {
-	yb_update_conn_limit(router, YB_OID_PKT_ROLE_CONN_LIMIT, role);
-	yb_update_conn_limit(router, YB_OID_PKT_DB_CONN_LIMIT, db);
+	yb_update_conn_limit(router, YB_OID_PKT_ROLE_CONN_LIMIT, role_entry,
+			     role);
+	yb_update_conn_limit(router, YB_OID_PKT_DB_CONN_LIMIT, db_entry, db);
 }
 
 void yb_conn_limit_entries_stat(od_router_t *router, od_instance_t *instance)
@@ -357,7 +372,6 @@ void yb_conn_limit_entries_stat(od_router_t *router, od_instance_t *instance)
 	struct YsqlConnMgrConnLimitStats *rows =
 		YSQL_CONN_MGR_CONN_LIMIT_STATS(instance->yb_stats, max_pools);
 	int n = 0;
-	int dropped = 0;
 	od_list_t *i;
 
 	pthread_mutex_lock(&router->yb_conn_limit_lock);
@@ -365,31 +379,30 @@ void yb_conn_limit_entries_stat(od_router_t *router, od_instance_t *instance)
 	{
 		yb_conn_limit_entry_t *entry =
 			od_container_of(i, yb_conn_limit_entry_t, link);
-		if (entry->connlimit == YB_CONN_LIMIT_UNKNOWN)
+		int connlimit;
+		bool superuser;
+
+		yb_conn_limit_entry_load(entry, &connlimit, &superuser);
+		if (connlimit == YB_CONN_LIMIT_UNKNOWN)
 			continue;
-		if (n == max_rows) {
-			dropped++;
-			continue;
-		}
+		/*
+		 * Each of at most max_pools routes holds one role and one
+		 * database entry, so there are never more than max_rows. The
+		 * break only keeps a release build inside the shared memory.
+		 */
+		assert(n < max_rows);
+		if (n == max_rows)
+			break;
 		rows[n].is_role = entry->kind == YB_OID_PKT_ROLE_CONN_LIMIT;
 		rows[n].oid = entry->oid;
-		rows[n].connlimit = entry->connlimit;
-		rows[n].superuser = entry->superuser;
+		rows[n].connlimit = connlimit;
+		rows[n].superuser = superuser;
 		n++;
 	}
 	pthread_mutex_unlock(&router->yb_conn_limit_lock);
 
 	if (n < max_rows)
 		rows[n].oid = 0;
-
-	/* Only the cron coroutine calls this, so the flag needs no lock. */
-	static bool truncated = false;
-	if (dropped > 0 && !truncated)
-		od_log(&instance->logger, "stats", NULL, NULL,
-		       "%d connection limits not shown in stats: more than %d"
-		       " are known",
-		       dropped, max_rows);
-	truncated = dropped > 0;
 }
 
 int read_oid_pkt(machine_msg_t *msg, od_instance_t *instance, char *oid_type,
@@ -442,8 +455,18 @@ int yb_handle_oid_pkt_server(od_instance_t *instance, od_server_t *server,
 		if (yb_read_conn_limit_pkt(rest, rest_size, oid_val, &value) ==
 		    -1)
 			return -1;
-		/* The OIDs may belong to a route other than this server's. */
-		yb_update_conn_limit(server->global->router, oid_type, &value);
+		/*
+		 * A pool backend's route holds the entries of its OIDs. A control
+		 * backend's route holds none, so the entry is searched for.
+		 */
+		od_route_t *route = server->route;
+		yb_conn_limit_entry_t *held = NULL;
+		if (route != NULL)
+			held = oid_type == YB_OID_PKT_ROLE_CONN_LIMIT ?
+				       route->yb_role_conn_limit :
+				       route->yb_db_conn_limit;
+		yb_update_conn_limit(server->global->router, oid_type, held,
+				     &value);
 		return 0;
 	}
 

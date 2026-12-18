@@ -808,8 +808,12 @@ od_router_status_t od_router_route(od_router_t *router, od_client_t *client)
 		}
 	}
 
-	/* YB: The route now holds the entries the client's limits belong to. */
-	yb_update_conn_limits(router, &client->yb_role_conn_limit,
+	/*
+	 * YB: The client was routed by its OIDs, so the route holds the entries
+	 * its limits belong to and they are written through without a search.
+	 */
+	yb_update_conn_limits(router, route->yb_role_conn_limit,
+			      route->yb_db_conn_limit, &client->yb_role_conn_limit,
 			      &client->yb_db_conn_limit);
 
 	od_rules_ref(rule);

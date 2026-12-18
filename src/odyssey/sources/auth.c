@@ -676,7 +676,7 @@ int od_auth_frontend(od_client_t *client)
 		 * A refused client is never routed, but the limit that refused
 		 * it still updates the entries other routes hold.
 		 */
-		yb_update_conn_limits(client->global->router,
+		yb_update_conn_limits(client->global->router, NULL, NULL,
 				      &client->yb_role_conn_limit,
 				      &client->yb_db_conn_limit);
 		return -1;

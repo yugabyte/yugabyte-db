@@ -1011,7 +1011,6 @@ YbSendConnLimitToConnMgr(char kind, Oid oid, int connlimit, bool is_superuser)
 	pq_sendint32(&buf, connlimit);
 	pq_sendint8(&buf, is_superuser);
 	pq_endmessage(&buf);
-	pq_flush();
 }
 
 bool
