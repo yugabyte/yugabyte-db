@@ -44,11 +44,9 @@ describe('UniverseConnectModal smart driver connection string', () => {
     renderModal({});
 
     expect(
-      await screen.findByText(
-        /jdbc:yugabytedb:\/\/192\.0\.2\.1:5433\/yugabyte\?load-balance=true \(/
-      )
+      await screen.findByText(/jdbc:yugabytedb:\/\/192\.0\.2\.1:5433\/yugabyte\?load-balance=true$/)
     ).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'find out more' })).toHaveAttribute(
+    expect(screen.getByRole('link', { name: 'JDBC Smart Driver' })).toHaveAttribute(
       'href',
       'https://docs.yugabyte.com/stable/faq/smart-drivers-faq/'
     );
@@ -59,7 +57,7 @@ describe('UniverseConnectModal smart driver connection string', () => {
 
     expect(
       await screen.findByText(
-        /jdbc:yugabytedb:\/\/192\.0\.2\.1:5433\/yugabyte\?load-balance=true&sslmode=require \(/
+        /jdbc:yugabytedb:\/\/192\.0\.2\.1:5433\/yugabyte\?load-balance=true&sslmode=require$/
       )
     ).toBeInTheDocument();
   });
@@ -75,7 +73,7 @@ describe('UniverseConnectModal smart driver connection string', () => {
     renderModal({ providerType: 'kubernetes', enableClientToNodeEncrypt: true });
 
     expect(await smartDriverRow()).toHaveTextContent(
-      'jdbc:yugabytedb://192.0.2.1:5433/yugabyte?sslmode=require (find out more)'
+      'jdbc:yugabytedb://192.0.2.1:5433/yugabyte?sslmode=require'
     );
   });
 

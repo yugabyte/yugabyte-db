@@ -192,15 +192,20 @@ class UniverseConnectModal extends Component {
                 </tr>
                 {userIntent.enableYSQL && (
                   <tr>
-                    <td>JDBC Smart Driver</td>
-                    <td>:</td>
-                    <td className="smart-driver-connection">
-                      {smartDriverConnection} (
-                      <a href={SMART_DRIVER_DOCS_URL} target="_blank" rel="noopener noreferrer">
-                        find out more
+                    <td>
+                      {/* This modal is mounted inside a tab title, and React bubbles the click to
+                          that tab's anchor, which cancels it. */}
+                      <a
+                        href={SMART_DRIVER_DOCS_URL}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        JDBC Smart Driver
                       </a>
-                      )
                     </td>
+                    <td>:</td>
+                    <td className="smart-driver-connection">{smartDriverConnection}</td>
                   </tr>
                 )}
                 {(userIntent.enableYSQL ||
