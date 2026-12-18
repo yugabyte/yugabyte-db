@@ -20,11 +20,11 @@ import com.yugabyte.yw.models.AccessKey;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.TimeUnit;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -167,45 +167,114 @@ public class NodeUniverseManagerTest extends FakeDBApplication {
     assertFalse(command, command.contains(".s.PGSQL.*"));
   }
 
-  // An INSERT into slow_queries_data, with characters bash treats specially inside double quotes.
-  private static final String SHELL_SPECIAL_QUERY =
-      "INSERT INTO t VALUES (E'x\\\\''); SELECT 1; --', E'$$ $HOME \"q\" `echo hi` \\\\n')";
-
+  /** On SSH the argv is escaped after the context is built; the redaction must still match. */
   @Test
-  public void testEscapeYsqlQueryForShellReachesYsqlshUnchanged() throws Exception {
-    // On Kubernetes, bash on the node parses the -c "..." wrapper directly.
-    String escaped = NodeUniverseManager.escapeYsqlQueryForShell(SHELL_SPECIAL_QUERY);
-    assertEquals(SHELL_SPECIAL_QUERY, runBash("printf %s \"" + escaped + "\""));
+  public void testRunYsqlBatchCommandsRedactsPasswordOverSsh() {
+    String logged =
+        runYsqlBatchOverSsh(
+            "admin-password-test",
+            "ALTER USER \"yugabyte\" WITH PASSWORD 'S3cr3t-pw'; SELECT pg_stat_statements_reset();",
+            true);
+
+    assertTrue(logged.contains("PASSWORD"));
+    assertFalse(logged.contains("S3cr3t-pw"));
+  }
+
+  /** A secret with a shell character is quoted for ssh.py; the redaction must match that form. */
+  @Test
+  public void testRunCommandRedactsQuotedSecretOverSsh() {
+    Universe universe =
+        ModelFactory.createFromConfig(defaultProvider, "quoted-secret-test", "r1-az1-1-1");
+    NodeDetails node = universe.getUniverseDetails().nodeDetailsSet.iterator().next();
+    when(shellProcessHandler.run(anyList(), any(ShellProcessContext.class)))
+        .thenReturn(ShellResponse.create(0, "ok"));
+    String secret = "--password=pa$$w0rd";
+    ShellProcessContext context =
+        ShellProcessContext.builder().redactedVals(Map.of(secret, "--password=REDACTED")).build();
+
+    nodeUniverseManager.runCommand(node, universe, List.of("/bin/tool", secret), context, false);
+
+    verify(shellProcessHandler).run(commandCaptor.capture(), shellProcessContextCaptor.capture());
+    List<String> sent = commandCaptor.getValue();
+    assertTrue(sent.contains("'" + secret + "'"));
+    String logged =
+        String.join(" ", shellProcessContextCaptor.getValue().redactCommand(new ArrayList<>(sent)));
+    assertTrue(logged.contains("--password=REDACTED"));
+    assertFalse(logged.contains("w0rd"));
   }
 
   @Test
-  public void testRunYsqlBatchCommandsQueryReachesYsqlshUnchanged() throws Exception {
-    Universe universe =
-        ModelFactory.createFromConfig(defaultProvider, "shell-escape-test", "r1-az1-1-1");
-    NodeDetails node = universe.getUniverseDetails().nodeDetailsSet.iterator().next();
+  public void testRunYsqlBatchCommandsRedactsQueryOverSsh() {
+    String logged =
+        runYsqlBatchOverSsh(
+            "redacted-query-test",
+            "SELECT query FROM pg_stat_statements WHERE query LIKE '%ssn%'",
+            false);
 
+    assertTrue(logged.contains(Util.REDACTED_YSQL_QUERY));
+    assertFalse(logged.contains("ssn"));
+  }
+
+  /** run_query passes user SQL through, which may end without ';' or use lowercase. */
+  @Test
+  public void testRunYsqlBatchCommandsRedactsUnterminatedPasswordOverSsh() {
+    String logged =
+        runYsqlBatchOverSsh(
+            "unterminated-password-test", "create user s_live password 'S3cr3t pw$1'", true);
+
+    assertTrue(logged.contains("PASSWORD REDACTED"));
+    assertFalse(logged.contains("S3cr3t"));
+  }
+
+  /** ManageCatalogUpgradeSuperUser's query: the password is doubled inside a format() string. */
+  @Test
+  public void testRunYsqlBatchCommandsRedactsFormatStringPasswordOverSsh() {
+    String logged =
+        runYsqlBatchOverSsh(
+            "format-password-test",
+            "DO $$DECLARE time TIMESTAMP := now() + INTERVAL '4 HOURS';\nBEGIN\n"
+                + "EXECUTE format('CREATE ROLE yugabyte_upgrade WITH SUPERUSER LOGIN PASSWORD"
+                + " ''Ab1!@^*zQ9'' VALID UNTIL ''%s'';', time);\nEND$$;\n",
+            true);
+
+    assertTrue(logged, logged.contains("PASSWORD REDACTED VALID UNTIL ''%s''"));
+    assertFalse(logged, logged.contains("Ab1!@^*zQ9"));
+  }
+
+  /** run_node_action.py joins params with spaces for the node's shell, so each is quoted. */
+  @Test
+  public void testRunScriptQuotesParamsOverSsh() {
+    Universe universe =
+        ModelFactory.createFromConfig(defaultProvider, "run-script-test", "r1-az1-1-1");
+    NodeDetails node = universe.getUniverseDetails().nodeDetailsSet.iterator().next();
+    when(shellProcessHandler.run(anyList(), any(ShellProcessContext.class)))
+        .thenReturn(ShellResponse.create(0, "ok"));
+
+    nodeUniverseManager.runScript(
+        node, universe, "/tmp/script.sh", List.of("collect_files", "postgres .* log", "it's"));
+
+    verify(shellProcessHandler).run(commandCaptor.capture(), any(ShellProcessContext.class));
+    List<String> argv = commandCaptor.getValue();
+    assertEquals(
+        List.of("'collect_files'", "'postgres .* log'", "'it'\\''s'"),
+        argv.subList(argv.indexOf("--params") + 1, argv.size()));
+  }
+
+  /** Returns the argv as ShellProcessHandler logs it. */
+  private String runYsqlBatchOverSsh(String universeName, String query, boolean logCmdOutput) {
+    Universe universe = ModelFactory.createFromConfig(defaultProvider, universeName, "r1-az1-1-1");
+    NodeDetails node = universe.getUniverseDetails().nodeDetailsSet.iterator().next();
     when(shellProcessHandler.run(anyList(), any(ShellProcessContext.class)))
         .thenReturn(ShellResponse.create(0, "ok"));
 
     nodeUniverseManager.runYsqlBatchCommands(
-        node, universe, "postgres", List.of(SHELL_SPECIAL_QUERY), 180L, false, false);
+        node, universe, "yugabyte", List.of(query), 180L, false, false, logCmdOutput);
 
-    verify(shellProcessHandler).run(commandCaptor.capture(), any(ShellProcessContext.class));
-    String bashCommand =
-        commandCaptor.getValue().stream()
-            .filter(part -> part != null && part.contains("/tserver/bin/ysqlsh"))
-            .findFirst()
-            .orElseThrow();
-    String queryArg = bashCommand.substring(bashCommand.indexOf(" -c \"") + 4);
-    // ssh.py and node agent wrap an argument holding a space in single quotes for the node's shell.
-    assertEquals(SHELL_SPECIAL_QUERY, runBash("bash -c 'printf %s " + queryArg + "'"));
-  }
-
-  private static String runBash(String script) throws Exception {
-    Process process = new ProcessBuilder("bash", "-c", script).start();
-    String out = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-    assertTrue(process.waitFor(30, TimeUnit.SECONDS));
-    assertEquals(0, process.exitValue());
-    return out;
+    verify(shellProcessHandler).run(commandCaptor.capture(), shellProcessContextCaptor.capture());
+    List<String> sent = commandCaptor.getValue();
+    // The query is really sent, escaped for ssh.py; only the log copy is redacted.
+    assertTrue(String.join(" ", sent).contains("'\"'\"'"));
+    return String.join(
+        " ", shellProcessContextCaptor.getValue().redactCommand(new ArrayList<>(sent)));
   }
 }
