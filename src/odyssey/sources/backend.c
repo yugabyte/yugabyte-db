@@ -1102,6 +1102,10 @@ static inline int od_backend_startup(od_server_t *server,
 							 ->yb_vars_startup,
 						name, name_len, value,
 						value_len);
+					if (strcmp("idle_session_timeout",
+						   name) == 0)
+						yb_client_refresh_idle_session_timeout(
+							client->yb_external_client);
 				}
 			} else if ((name_len != sizeof("session_authorization") ||
 				strncmp(name, "session_authorization", name_len))) {
@@ -1704,6 +1708,9 @@ int od_backend_update_parameter(od_server_t *server, char *context, char *data,
 		else if (flags & YB_PARAM_STATUS_SESSION_VAL_RESET)
 			yb_kiwi_vars_remove_if_exists(&client->yb_vars_session,
 						      name, name_len);
+
+		if (strcmp("idle_session_timeout", name) == 0)
+			yb_client_refresh_idle_session_timeout(client);
 	}
 
 	return 0;

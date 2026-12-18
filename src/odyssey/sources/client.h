@@ -50,6 +50,8 @@ struct od_client {
 	uint64_t time_accept;
 	uint64_t time_setup;
 	uint64_t time_last_active;
+	/* YB: the client's idle_session_timeout in microseconds, 0 if disabled */
+	uint64_t yb_idle_session_timeout_us;
 
 	bool physical_rep;
 	bool logical_rep;
@@ -167,6 +169,8 @@ static inline void od_client_init(od_client_t *client)
 	client->global = NULL;
 	client->time_accept = 0;
 	client->time_setup = 0;
+	client->time_last_active = 0;
+	client->yb_idle_session_timeout_us = 0;
 	client->notify_io = NULL;
 	client->ctl.op = OD_CLIENT_OP_NONE;
 	client->physical_rep = false;
@@ -286,6 +290,61 @@ static inline void yb_client_param_status_sent(od_client_t *client, char *name,
 	else if (yb_kiwi_var_set(var, value, value_len) == -1)
 		yb_kiwi_vars_remove_if_exists(&client->yb_vars_reported, name,
 					      name_len);
+}
+
+/*
+ * YB: Convert a time GUC value as reported by Postgres ("0", "500ms", "1s",
+ * "1min", "1h", "1d"; a bare number is in ms) to microseconds. Returns -1 if
+ * the value is malformed.
+ */
+static inline int64_t yb_parse_time_guc_us(const char *value)
+{
+	char *end;
+	errno = 0;
+	unsigned long long num = strtoull(value, &end, 10);
+	if (end == value || errno != 0 || *value == '-')
+		return -1;
+
+	static const struct {
+		const char *unit;
+		uint64_t us;
+	} units[] = { { "", 1000ULL },
+		      { "ms", 1000ULL },
+		      { "s", 1000000ULL },
+		      { "min", 60ULL * 1000000ULL },
+		      { "h", 3600ULL * 1000000ULL },
+		      { "d", 86400ULL * 1000000ULL } };
+
+	for (size_t i = 0; i < sizeof(units) / sizeof(units[0]); i++) {
+		if (strcmp(end, units[i].unit) != 0)
+			continue;
+		if (num > INT64_MAX / units[i].us)
+			return -1;
+		return (int64_t)(num * units[i].us);
+	}
+	return -1;
+}
+
+/*
+ * YB: Recompute the client's idle_session_timeout from its tracked GUCs: the
+ * value set in the session wins over the one from the startup packet.
+ */
+static inline void yb_client_refresh_idle_session_timeout(od_client_t *client)
+{
+	client->yb_idle_session_timeout_us = 0;
+#ifndef YB_GUC_SUPPORT_VIA_SHMEM
+	kiwi_var_t *var = yb_kiwi_vars_get(&client->yb_vars_session,
+					   "idle_session_timeout");
+	if (var == NULL)
+		var = yb_kiwi_vars_get(&client->yb_vars_startup,
+				       "idle_session_timeout");
+	if (var == NULL)
+		return;
+
+	int64_t timeout_us = yb_parse_time_guc_us(var->value);
+	if (timeout_us > 0)
+		client->yb_idle_session_timeout_us = (uint64_t)timeout_us;
+#endif
 }
 
 /*

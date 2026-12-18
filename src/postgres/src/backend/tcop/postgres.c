@@ -7352,8 +7352,14 @@ PostgresMain(const char *dbname, const char *username)
 				set_ps_display("idle");
 				pgstat_report_activity(STATE_IDLE, NULL);
 
+				/*
+				 * YB: Connection Manager enforces idle_session_timeout on the
+				 * logical client. A pooled backend keeps the previous client's
+				 * setting until the next client attaches, and must not exit
+				 * because of it.
+				 */
 				/* Start the idle-session timer */
-				if (IdleSessionTimeout > 0)
+				if (IdleSessionTimeout > 0 && !YbIsClientYsqlConnMgr())
 				{
 					idle_session_timeout_enabled = true;
 					enable_timeout_after(IDLE_SESSION_TIMEOUT,
