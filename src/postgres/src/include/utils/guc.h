@@ -580,6 +580,5 @@ extern char *YbResolveGucValue(const char *name, const char *value);
 extern bool YbIsValidConfigFileName(const char *name);
 extern bool YbDbAdminCanSetRoleSetting(const char *name);
 extern GucSource YbGetConfigOptionSource(const char *name);
-extern bool YbIsGucSetByConnMgrClient(const char *name);
 
 #endif							/* GUC_H */

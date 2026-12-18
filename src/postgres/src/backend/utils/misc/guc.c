@@ -8083,25 +8083,6 @@ YbGetConfigOptionSource(const char *name)
 }
 
 /*
- * Under Connection Manager, whether this session's value of a parameter came
- * from the logical client, by SET or in its startup packet, as opposed to a
- * default of the role, database or server.  Those two sources are the ones
- * Connection Manager tracks and replays, as in the stickiness check in
- * set_config_with_handle().
- */
-bool
-YbIsGucSetByConnMgrClient(const char *name)
-{
-	GucSource	source;
-
-	if (!YbIsClientYsqlConnMgr())
-		return false;
-
-	source = YbGetConfigOptionSource(name);
-	return source == PGC_S_SESSION || source == PGC_S_CLIENT;
-}
-
-/*
  * The values that ysql_pg.conf gives the password policy settings, saved each
  * time this process loads the file.  A session whose login role has its own
  * setting (ALTER ROLE ... SET) keeps no copy of the file's value, and
