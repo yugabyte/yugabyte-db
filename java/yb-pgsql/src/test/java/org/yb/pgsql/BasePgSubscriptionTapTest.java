@@ -16,6 +16,7 @@ import static org.yb.AssertionWrappers.fail;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -48,6 +49,7 @@ import org.yb.minicluster.MiniYBCluster;
 import org.yb.minicluster.MiniYBClusterBuilder;
 import org.yb.util.EnvAndSysPropertyUtil;
 import org.yb.util.ProcessUtil;
+import org.yb.util.Timeouts;
 
 /**
  * Runs the logical replication subscriber TAP tests (src/postgres/src/test/subscription/t, with
@@ -131,7 +133,15 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSubscriptionLifecy
     return 1;
   }
 
+  // JUnit's timeout also covers @Before and @After, and when it fires the next test starts while
+  // this one's cleanUpAfter may still be running.  So a TAP file gets the test's budget less this
+  // much, and is stopped as an ordinary failure before JUnit's timeout.
+  private static final long TEARDOWN_MARGIN_MS = TimeUnit.MINUTES.toMillis(2);
+
   private final String tapTest;
+
+  // JUnit creates the test object just before the timeout starts.
+  private final long createdAtMs = System.currentTimeMillis();
 
   protected BasePgSubscriptionTapTest(String tapTest) {
     this.tapTest = tapTest;
@@ -407,41 +417,69 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSubscriptionLifecy
     long start = System.currentTimeMillis();
     Process proc = pb.start();
     int pid = ProcessUtil.pidOfProcess(proc);
+    // Read on another thread: a read from a pipe ignores interrupts, so reading on this one would
+    // keep a hung test from ever reaching the timeout below.
+    List<String> output = Collections.synchronizedList(new ArrayList<>());
+    Thread reader = new Thread(() -> {
+      try (BufferedReader in = new BufferedReader(
+               new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+        String line;
+        while ((line = in.readLine()) != null) {
+          LOG.info("tap|{}| {}", name, line);
+          output.add(line);
+        }
+      } catch (IOException e) {
+        LOG.warn("Reading the output of TAP test {} failed", name, e);
+      }
+    }, "tap-" + name);
+    reader.setDaemon(true);
+    reader.start();
+    long budgetMs = TimeUnit.SECONDS.toMillis(TestUtils.finalizeTestTimeoutSec(
+        Timeouts.adjustTimeoutSecForBuildType(getTestMethodTimeoutSec())));
+    long waitMs = Math.max(0, createdAtMs + budgetMs - TEARDOWN_MARGIN_MS
+                              - System.currentTimeMillis());
+    boolean exited = false;
+    try {
+      exited = proc.waitFor(waitMs, TimeUnit.MILLISECONDS);
+    } finally {
+      // Also reached when JUnit's timeout interrupts the wait.  Kill the psql children first, as
+      // they would outlive perl.
+      if (!exited) {
+        new ProcessBuilder("pkill", "-KILL", "-P", Integer.toString(pid)).start().waitFor();
+        proc.destroyForcibly().waitFor();
+      }
+    }
+    // The pipe closes once perl and its children are gone; a grandchild that kept it open must
+    // not hold the test.
+    reader.join(TimeUnit.SECONDS.toMillis(30));
+    long elapsedSec = (System.currentTimeMillis() - start) / 1000;
+    if (!exited) {
+      fail("TAP test " + name + " (" + tapFile + ") killed after " + elapsedSec + " s, "
+           + TEARDOWN_MARGIN_MS / 1000 + " s before the test's timeout");
+    }
+    int exitCode = proc.exitValue();
+    LOG.info("TAP test {} exited with {} after {} s", name, exitCode, elapsedSec);
+
     List<String> failures = new ArrayList<>();
     List<String> todoPasses = new ArrayList<>();
     String plan = null;
     String skipReason = null;
     boolean bailedOut = false;
-    int exitCode;
-    try {
-      try (BufferedReader reader = new BufferedReader(
-               new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
-        String line;
-        while ((line = reader.readLine()) != null) {
-          LOG.info("tap|{}| {}", name, line);
-          Matcher planMatcher = PLAN_RE.matcher(line);
-          if (planMatcher.matches()) {
-            plan = planMatcher.group(1);
-            skipReason = planMatcher.group(2);
-          } else if (NOT_OK_RE.matcher(line).matches() && !TODO_RE.matcher(line).find()) {
-            failures.add(line);
-          } else if (OK_TODO_RE.matcher(line).find()) {
-            todoPasses.add(line);
-          } else if (line.startsWith("Bail out!")) {
-            bailedOut = true;
-          }
+    synchronized (output) {
+      for (String line : output) {
+        Matcher planMatcher = PLAN_RE.matcher(line);
+        if (planMatcher.matches()) {
+          plan = planMatcher.group(1);
+          skipReason = planMatcher.group(2);
+        } else if (NOT_OK_RE.matcher(line).matches() && !TODO_RE.matcher(line).find()) {
+          failures.add(line);
+        } else if (OK_TODO_RE.matcher(line).find()) {
+          todoPasses.add(line);
+        } else if (line.startsWith("Bail out!")) {
+          bailedOut = true;
         }
       }
-      exitCode = proc.waitFor();
-    } finally {
-      // A JUnit timeout interrupts this thread; take the test and its psql children down too.
-      if (proc.isAlive()) {
-        new ProcessBuilder("pkill", "-KILL", "-P", Integer.toString(pid)).start().waitFor();
-        proc.destroyForcibly();
-      }
     }
-    LOG.info("TAP test {} exited with {} after {} s", name, exitCode,
-             (System.currentTimeMillis() - start) / 1000);
     if (!todoPasses.isEmpty()) {
       LOG.info("TAP test {}: TODO tests that now pass: {}", name, todoPasses);
     }
