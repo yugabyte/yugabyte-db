@@ -91,9 +91,7 @@ class PgsqlVectorFilter::CandidateChecker {
   virtual Result<VectorCandidateDecision> Decide(
       const vector_index::VectorId& vector_id, const ResolvedCandidate& candidate) = 0;
 
-  virtual bool UsesReverseMapping() const {
-    return false;
-  }
+  virtual bool UsesReverseMapping() const = 0;
 
   // See PgsqlVectorFilter::GetReverseMappingReader. Also used when the filter is inactive.
   virtual Result<DocVectorIndexReverseMappingReader*> GetReverseMappingReader() {
@@ -108,9 +106,9 @@ class PgsqlVectorFilter::CandidateChecker {
 // An index without payloads resolves its candidates through the reverse mapping. That also proves
 // the row exists and still references the vector, since the entry is tombstoned when the row is
 // deleted or its vector is replaced.
-class PgsqlVectorFilter::ReverseMappingChecker : public CandidateChecker {
+class PgsqlVectorFilter::ReverseMappingOnlyChecker : public CandidateChecker {
  public:
-  ReverseMappingChecker(const PgsqlReadOperationData& data, RequestFilter request_filter)
+  ReverseMappingOnlyChecker(const PgsqlReadOperationData& data, RequestFilter request_filter)
       : data_(data), request_filter_(request_filter) {
   }
 
@@ -166,9 +164,9 @@ class PgsqlVectorFilter::ReverseMappingChecker : public CandidateChecker {
 // VectorIndexesUpdater::DeleteVectors. The ybctid in the payload proves neither that the row exists
 // nor that it still references the vector, so the rows are read once the tablet has vector
 // deletions.
-class PgsqlVectorFilter::PayloadChecker : public CandidateChecker {
+class PgsqlVectorFilter::HybridChecker : public CandidateChecker {
  public:
-  PayloadChecker(
+  HybridChecker(
       const PgsqlReadOperationData& data, RequestFilter request_filter,
       CheckEveryRow check_every_row)
       : data_(data),
@@ -177,6 +175,10 @@ class PgsqlVectorFilter::PayloadChecker : public CandidateChecker {
 
   bool NeedsCheck() const override {
     return data_.table_has_vector_deletion;
+  }
+
+  bool UsesReverseMapping() const override {
+    return false;
   }
 
   Result<ResolvedCandidate> Resolve(
@@ -199,9 +201,9 @@ class PgsqlVectorFilter::PayloadChecker : public CandidateChecker {
 
 // An index of a table which writes no reverse mapping decides its candidates by the write times in
 // their payloads and by its deletions, and reads a row only when they cannot decide.
-class PgsqlVectorFilter::NoReverseMappingChecker : public CandidateChecker {
+class PgsqlVectorFilter::PayloadOnlyChecker : public CandidateChecker {
  public:
-  NoReverseMappingChecker(
+  PayloadOnlyChecker(
       const PgsqlReadOperationData& data, RequestFilter request_filter,
       CheckEveryRow check_every_row)
       : data_(data),
@@ -219,6 +221,10 @@ class PgsqlVectorFilter::NoReverseMappingChecker : public CandidateChecker {
     // A colocated table cached as having no tombstone is as cheap as a non-colocated one.
     return data_.table_has_vector_deletion ||
            (colocated_ && (!table_tombstone_time_ || table_tombstone_time_->is_valid()));
+  }
+
+  bool UsesReverseMapping() const override {
+    return false;
   }
 
   Status Init() override {
@@ -331,17 +337,17 @@ std::unique_ptr<PgsqlVectorFilter::CandidateChecker> PgsqlVectorFilter::CreateCa
     CheckEveryRow check_every_row) {
   const auto& index = *data.vector_index;
   if (!index.StoresPayload()) {
-    return std::make_unique<ReverseMappingChecker>(data, request_filter);
+    return std::make_unique<ReverseMappingOnlyChecker>(data, request_filter);
   }
   if (index.HasReverseMapping()) {
-    return std::make_unique<PayloadChecker>(data, request_filter, check_every_row);
+    return std::make_unique<HybridChecker>(data, request_filter, check_every_row);
   }
-  return std::make_unique<NoReverseMappingChecker>(data, request_filter, check_every_row);
+  return std::make_unique<PayloadOnlyChecker>(data, request_filter, check_every_row);
 }
 
 PgsqlVectorFilter::PgsqlVectorFilter(
     std::reference_wrapper<const docdb::DocVectorIndexMetrics> metrics,
-    const dockv::IntentRowKeys& intent_keys)
+    const IntentRowKeys& intent_keys)
     : metrics_(metrics), iter_(&iter_holder_), intent_keys_(intent_keys) {
 }
 

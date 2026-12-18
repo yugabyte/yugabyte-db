@@ -39,10 +39,11 @@ class PgsqlVectorFilter {
  public:
   PgsqlVectorFilter(
       std::reference_wrapper<const docdb::DocVectorIndexMetrics> metrics,
-      const dockv::IntentRowKeys& intent_keys);
+      const IntentRowKeys& intent_keys);
 
   ~PgsqlVectorFilter();
 
+  // Returns whether the search has to filter its candidates.
   Result<bool> Init(const PgsqlReadOperationData& data);
 
   bool operator()(const vector_index::VectorId& vector_id, Slice payload);
@@ -63,13 +64,13 @@ class PgsqlVectorFilter {
   // The request has a filter of its own, e.g. a WHERE clause pushed down to DocDB, so only the row
   // of a candidate can tell whether it is a search result.
   YB_STRONGLY_TYPED_BOOL(RequestFilter);
-  // vector_index_no_deletions_skip_filter_check is off.
+  // Read the row of every candidate, i.e. vector_index_no_deletions_skip_filter_check is off.
   YB_STRONGLY_TYPED_BOOL(CheckEveryRow);
 
   class CandidateChecker;
-  class NoReverseMappingChecker;
-  class PayloadChecker;
-  class ReverseMappingChecker;
+  class HybridChecker;
+  class PayloadOnlyChecker;
+  class ReverseMappingOnlyChecker;
   struct ResolvedCandidate;
 
   static std::unique_ptr<CandidateChecker> CreateCandidateChecker(
@@ -85,7 +86,7 @@ class PgsqlVectorFilter {
   // restart data.
   YQLRowwiseIteratorIf::UniPtr iter_holder_;
   FilteringIterator iter_;
-  const dockv::IntentRowKeys& intent_keys_;
+  const IntentRowKeys& intent_keys_;
   dockv::ReaderProjection projection_;
   // Set by Init.
   std::unique_ptr<CandidateChecker> checker_;

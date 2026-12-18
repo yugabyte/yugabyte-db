@@ -711,7 +711,7 @@ std::string DocDbStatsToString(const DocDBStatistics* doc_db_stats) {
 }
 
 // Returns the keys of the rows with intents visible at the read time, in key order.
-Result<dockv::IntentRowKeys> ReadIntentRowKeys(
+Result<IntentRowKeys> ReadIntentRowKeys(
     const PgsqlReadOperationData& data, ReadRestartData& read_restart_data) {
   std::unique_ptr<YQLRowwiseIteratorIf> iterator_holder;
   FilteringIterator iterator(&iterator_holder);
@@ -720,7 +720,7 @@ Result<dockv::IntentRowKeys> ReadIntentRowKeys(
   auto& iterator_impl = down_cast<DocRowwiseIterator&>(iterator.impl());
   iterator_impl.Refresh(SeekFilter::kIntentsOnly);
   iterator_impl.Seek(Slice());
-  dockv::IntentRowKeys result;
+  IntentRowKeys result;
   dockv::PgTableRow row(projection);
   // TODO(vector_index) Use limit during prefetch.
   while (VERIFY_RESULT(iterator_impl.PgFetchNext(&row))) {
@@ -734,7 +734,7 @@ class VectorIndexKeyProvider {
  public:
   VectorIndexKeyProvider(
       DocVectorIndexSearchResult& search_result, PgsqlResponseMsg& response,
-      DocVectorIndex& vector_index, Slice vector_slice, const dockv::IntentRowKeys& intent_keys,
+      DocVectorIndex& vector_index, Slice vector_slice, const IntentRowKeys& intent_keys,
       size_t num_top_vectors_to_remove, size_t max_results, WriteBuffer& result_buffer)
       : could_have_more_data_(search_result.could_have_more_data),
         result_entries_(search_result.entries), response_(response), vector_index_(vector_index),
@@ -861,7 +861,7 @@ class VectorIndexKeyProvider {
   PgsqlResponseMsg& response_;
   DocVectorIndex& vector_index_;
   Slice vector_slice_;
-  const dockv::IntentRowKeys& intent_keys_;
+  const IntentRowKeys& intent_keys_;
   const size_t num_top_vectors_to_remove_;
   // Please note that max_results_ includes vectors that should be removed.
   const size_t max_results_;

@@ -49,6 +49,7 @@
 #include "yb/yql/pgwrapper/pg_vector_index_test_base.h"
 
 DECLARE_bool(enable_automatic_tablet_splitting);
+DECLARE_bool(enable_load_balancing);
 DECLARE_bool(TEST_skip_flush_deactivated_vector_indexes);
 DECLARE_bool(vector_index_enable_compactions);
 DECLARE_bool(vector_index_store_payload);
@@ -345,6 +346,8 @@ TEST_P(PgVectorIndexColocationOnlyTest, StoredPayloadInPlaceTruncate) {
     GTEST_SKIP() << "Only a colocated table is truncated in place";
   }
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+  // The tombstone cache is per replica, so the leader must not move between the searches.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
 
   constexpr size_t kNumRows = 5;
   auto conn = ASSERT_RESULT(MakeIndex());

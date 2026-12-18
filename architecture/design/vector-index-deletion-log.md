@@ -109,7 +109,7 @@ Part D for the write time and F for the search, done.
 
 The payload of every vector of such an index stores, next to the ybctid, its write time W: the hybrid time at or after which its row is visible. It is the commit time or the batch hybrid time of the write, and the backfill time for a backfilled vector.
 
-`PgsqlVectorFilter` takes the deletions of the index (`DocVectorIndex::DeletionsLookup`) after reading the intents and before the search: an applied deletion is in the index before its intents are removed, and a compaction drops a deletion only together with its vector. Rows with intents are still decided by the intent row path. Any other candidate is visible at the read time R when W <= R and it has no deletion at or below R (`PgsqlVectorFilter::NoReverseMappingChecker`). A time is compared with the read limits as a row read would:
+`PgsqlVectorFilter` takes the deletions of the index (`DocVectorIndex::DeletionsLookup`) after reading the intents and before the search: an applied deletion is in the index before its intents are removed, and a compaction drops a deletion only together with its vector. Rows with intents are still decided by the intent row path. Any other candidate is visible at the read time R when W <= R and it has no deletion at or below R (`PgsqlVectorFilter::PayloadOnlyChecker`). A time is compared with the read limits as a row read would:
 
 - in (R, local limit]: the read restarts;
 - in (local limit, global limit]: the row is read. A row read restarts there for a transaction which wrote its intents at or below the local limit, and the payload has only the commit time;

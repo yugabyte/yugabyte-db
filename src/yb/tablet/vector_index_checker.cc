@@ -81,7 +81,7 @@ struct CollectedVector {
 // index which stores payloads: a vector written after the read time resolves to no row at it and
 // counts as invisible, which the search decides by its write time.
 // TODO(vector_index): apply the visibility rules of the search, see
-// PgsqlVectorFilter::NoReverseMappingChecker, so a vector it skips while its row still references
+// PgsqlVectorFilter::PayloadOnlyChecker, so a vector it skips while its row still references
 // it is reported.
 // Compaction cannot drop a vector referenced at the read time: VectorMergeFilter drops a vector
 // only when its reverse mapping entry is gone, not just tombstoned, and regular compaction removes
