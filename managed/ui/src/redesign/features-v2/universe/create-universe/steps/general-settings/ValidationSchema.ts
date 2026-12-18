@@ -74,8 +74,12 @@ export const GeneralSettingsValidationSchema = (t: TFunction) => {
     cloud: Yup.lazy((value) =>
       Array.isArray(value)
         ? (Yup.array()
-            .of(Yup.string().required())
-            .min(1, t('errMsg.cloudProviderRequired'))
+            // No .of(): see providerConfigurations (yup 0.30 skips empty-array tests with it).
+            .test(
+              'atLeastOneCloud',
+              t('errMsg.cloudProviderRequired'),
+              (v: any) => Array.isArray(v) && v.length > 0 && v.every(Boolean)
+            )
             .max(MAX_PROVIDER_CONFIGURATIONS, t('errMsg.providerLimitReachedBody'))
             .required(t('errMsg.cloudProviderRequired')) as any)
         : Yup.string().required(t('errMsg.cloudProviderRequired'))
