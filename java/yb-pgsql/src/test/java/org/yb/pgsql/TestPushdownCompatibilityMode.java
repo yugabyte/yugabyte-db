@@ -542,6 +542,9 @@ public class TestPushdownCompatibilityMode extends BasePgSQLTest {
     exprs.add(new Expression(
       String.format("CASE WHEN (%s = 1) THEN true ELSE false END", kInt4Column),
       Behaviour.kMMPushable));
+    // A name column is the same in PG15 and PG19. Its = operator is not on the list.
+    exprs.add(new Expression(String.format("(%s IS NOT NULL)", kNameColumn),
+                             Behaviour.kMMPushable));
 
     TestPushdowns(
       String.format("EXPLAIN %s SELECT * FROM %s WHERE", kExplainArgs, kTableName),
@@ -644,7 +647,9 @@ public class TestPushdownCompatibilityMode extends BasePgSQLTest {
       Arrays.asList(
         new Expression("(relname = 'pg_proc'::name)", Behaviour.kPushable),
         new Expression("(relowner = '10'::oid)", Behaviour.kPushable),
-        new Expression("(relkind = 'r'::\"char\")", Behaviour.kPushable)
+        new Expression("(relkind = 'r'::\"char\")", Behaviour.kPushable),
+        // System tables are the same in PG15 and PG19. int4gt is on the list.
+        new Expression("(relpages > 0)", Behaviour.kMMPushable)
       )
     );
   }

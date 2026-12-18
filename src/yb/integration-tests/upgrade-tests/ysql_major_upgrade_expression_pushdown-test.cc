@@ -536,6 +536,10 @@ class YsqlMajorUpgradeExpressionPushdownTest : public YsqlMajorUpgradeTestBase {
     // CaseExpr is the same in PG15 and PG19, so PG19 pushes it down at 15.
     exprs.push_back(Expression(Format("CASE WHEN ($0 = 1) THEN true ELSE false END", kInt4Column),
                                Behaviour::kPushable, Behaviour::kMMPushable));
+    // A name column is the same in PG15 and PG19, so PG19 pushes it down at 15. Its = operator is
+    // not on the list.
+    exprs.push_back(Expression(Format("($0 IS NOT NULL)", kNameColumn),
+                               Behaviour::kPushable, Behaviour::kMMPushable));
 
     return PushdownCase{
         Format("EXPLAIN $0 SELECT * FROM $1 WHERE", kExplainArgs, kTableName), exprs};
@@ -631,6 +635,9 @@ class YsqlMajorUpgradeExpressionPushdownTest : public YsqlMajorUpgradeTestBase {
       Expression("(relname = 'pg_proc'::name)", Behaviour::kPushable),
       Expression("(relowner = '10'::oid)", Behaviour::kPushable),
       Expression("(relkind = 'r'::\"char\")", Behaviour::kPushable),
+      // System tables are the same in PG15 and PG19, so PG19 pushes this down at 15. int4gt is on
+      // the list.
+      Expression("(relpages > 0)", Behaviour::kPushable, Behaviour::kMMPushable),
     }};
   }
 
