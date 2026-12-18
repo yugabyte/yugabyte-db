@@ -558,6 +558,26 @@ bool TSDescriptor::HasTabletDeletePending() const {
   return !tablets_pending_delete_.empty();
 }
 
+void TSDescriptor::EnqueueRemovedTServer(const std::string& uuid) {
+  constexpr int kRemovedTServerHintAttempts = 3;
+  std::lock_guard l(mutex_);
+  pending_removed_tservers_[uuid] = kRemovedTServerHintAttempts;
+}
+
+std::set<std::string> TSDescriptor::TakeRemovedTServers() {
+  std::set<std::string> result;
+  std::lock_guard l(mutex_);
+  for (auto it = pending_removed_tservers_.begin(); it != pending_removed_tservers_.end();) {
+    result.insert(it->first);
+    if (--it->second == 0) {
+      it = pending_removed_tservers_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  return result;
+}
+
 void TSDescriptor::AddPendingTabletDelete(const std::string& tablet_id) {
   std::lock_guard l(mutex_);
   tablets_pending_delete_.insert(tablet_id);

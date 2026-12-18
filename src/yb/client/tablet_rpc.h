@@ -178,6 +178,7 @@ class TabletInvoker {
  private:
   friend class TabletRpcTest;
   FRIEND_TEST(TabletRpcTest, TabletInvokerSelectTabletServerRace);
+  FRIEND_TEST(TabletRpcTest, ReplicaRemovedBeforeFollowerAdjustment);
 
   void SelectTabletServer();
 

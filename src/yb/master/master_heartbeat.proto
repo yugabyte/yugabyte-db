@@ -412,6 +412,10 @@ message TSHeartbeatResponsePB {
   // If present, this heartbeat response grants the TServer a xCluster-guarded information lease
   // of this duration from when the TServer sent the heartbeat request.
   optional uint32 xcluster_guarded_lease_duration_ms = 36;
+
+  // Best-effort invalidation of cached replicas after explicit tserver removal. Metadata can
+  // restore replicas after invalidation.
+  repeated string removed_tserver_uuids = 39;
 }
 
 service MasterHeartbeat {

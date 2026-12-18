@@ -67,6 +67,7 @@
 #include "yb/util/slice.h"
 #include "yb/util/status.h"
 #include "yb/util/status_format.h"
+#include "yb/util/sync_point.h"
 
 using namespace std::literals;
 
@@ -427,6 +428,7 @@ Status HeartbeatPoller::TryHeartbeat() {
     master::TSHeartbeatResponsePB resp;
     RETURN_NOT_OK_PREPEND(proxy_->TSHeartbeat(req, &resp, &rpc),
                           "Failed to send heartbeat");
+    TEST_SYNC_POINT_CALLBACK("Heartbeater::HeartbeatResponse", &resp);
     MonoTime end_time = MonoTime::Now();
     if (!resp.universe_uuid().empty()) {
       RETURN_NOT_OK(server_.ValidateAndMaybeSetUniverseUuid(
@@ -453,6 +455,12 @@ Status HeartbeatPoller::TryHeartbeat() {
           }
           return status;
       }
+    }
+
+    // Apply validated hints even if an unrelated response handler below fails.
+    if (!resp.removed_tserver_uuids().empty() && resp.leader_master() && !resp.needs_reregister()) {
+      server_.InvalidateTServerReplicas({
+          resp.removed_tserver_uuids().begin(), resp.removed_tserver_uuids().end()});
     }
 
     VLOG_WITH_PREFIX(2) << "Received heartbeat response:\n" << HeartbeatResponseToString(resp);
