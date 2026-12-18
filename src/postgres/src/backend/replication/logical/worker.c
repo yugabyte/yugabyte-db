@@ -3941,7 +3941,9 @@ apply_handle_truncate(StringInfo s)
 	/*
 	 * YB: TRUNCATE is a DDL here.  It runs in the surrounding transaction, so
 	 * it applies atomically with the transaction's DML, and an error aborts
-	 * both.
+	 * both.  That needs transactional DDL: CREATE SUBSCRIPTION requires it,
+	 * but the worker does not check it again, and YBAddDdlTxnState only
+	 * asserts it.
 	 */
 	if (IsYugaByteEnabled())
 		YBAddDdlTxnState(YB_DDL_MODE_VERSION_INCREMENT);
