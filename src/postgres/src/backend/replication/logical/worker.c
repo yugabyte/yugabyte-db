@@ -3941,9 +3941,8 @@ apply_handle_truncate(StringInfo s)
 	/*
 	 * YB: TRUNCATE is a DDL here.  It runs in the surrounding transaction, so
 	 * it applies atomically with the transaction's DML, and an error aborts
-	 * both.  That needs transactional DDL: CREATE SUBSCRIPTION requires it,
-	 * but the worker does not check it again, and YBAddDdlTxnState only
-	 * asserts it.
+	 * both.  That needs transactional DDL, which CREATE SUBSCRIPTION and
+	 * yb_acquire_subscription_lock check.
 	 */
 	if (IsYugaByteEnabled())
 		YBAddDdlTxnState(YB_DDL_MODE_VERSION_INCREMENT);
@@ -6747,25 +6746,29 @@ yb_acquire_subscription_lock(void)
 		YbSubscriptionAdvisoryLockId(MySubscription->oid);
 	int			attempts = 0;
 	bool		global_locks;
+	bool		ddl_txn_block;
 
 	/*
 	 * Subscription DDL run on another node reaches this worker only as
 	 * invalidation messages applied by AcceptInvalidationMessages, which
 	 * needs cluster-wide object locking and invalidation messages.  Without
-	 * them a cross-node DISABLE or DROP would go unnoticed.  A transaction
-	 * latches whether it takes global object locks, hence the transaction.
-	 * The launcher starts the worker again every wal_retrieve_retry_interval,
-	 * so it starts once they are on.
+	 * them a cross-node DISABLE or DROP would go unnoticed.  A replicated
+	 * TRUNCATE joins the apply transaction, which needs transactional DDL.
+	 * CREATE SUBSCRIPTION checks the same, but the settings can change after
+	 * it.  A transaction latches whether it takes global object locks, hence
+	 * the transaction.  The launcher starts the worker again every
+	 * wal_retrieve_retry_interval, so it starts once they are on.
 	 */
 	StartTransactionCommand();
 	global_locks = YBCUsingObjectLocksGloballyForCurrentTxn();
+	ddl_txn_block = YBIsDdlTransactionBlockEnabled();
 	CommitTransactionCommand();
-	if (!global_locks || !YbIsInvalidationMessageEnabled())
+	if (!global_locks || !ddl_txn_block || !YbIsInvalidationMessageEnabled())
 	{
 		ereport(WARNING,
 				(errmsg("logical replication apply worker for subscription \"%s\" is not started",
 						MySubscription->name),
-				 errdetail("Subscriptions require cluster-wide object locking and invalidation messages (ysql_yb_enable_invalidation_messages, in per-database catalog version mode). Cluster-wide object locking is off while disable_global_object_locks is set, and until the upgrade that turns it on is finalized.")));
+				 errdetail("Subscriptions require transactional DDL, cluster-wide object locking and invalidation messages (ysql_yb_enable_invalidation_messages, in per-database catalog version mode). Cluster-wide object locking is off while disable_global_object_locks is set, and until the upgrade that turns it on is finalized.")));
 		proc_exit(0);
 	}
 
