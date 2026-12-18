@@ -1540,6 +1540,11 @@ EXPLAIN (COSTS OFF) UPDATE sr_ret_wr SET v = 1 WHERE k = 1 RETURNING sr_ret_wr;
 UPDATE sr_ret_wr SET v = 1 WHERE k = 1 RETURNING sr_ret_wr;
 UPDATE sr_ret_wr SET v = 2 WHERE k = 1 RETURNING sr_ret_wr, w;
 UPDATE sr_ret_wr SET v = 3 WHERE k = 1 RETURNING row_to_json(sr_ret_wr);
+-- A column read only in a subquery, and no user column read.
+EXPLAIN (COSTS OFF) UPDATE sr_ret_wr SET v = 3 WHERE k = 1 RETURNING (SELECT w);
+UPDATE sr_ret_wr SET v = 3 WHERE k = 1 RETURNING (SELECT w);
+EXPLAIN (COSTS OFF) UPDATE sr_ret_wr SET v = 3 WHERE k = 1 RETURNING tableoid::regclass, 42;
+UPDATE sr_ret_wr SET v = 3 WHERE k = 1 RETURNING tableoid::regclass, 42;
 SET yb_enable_expression_pushdown TO on;
 EXPLAIN (COSTS OFF) UPDATE sr_ret_wr SET v = v + 1 WHERE k = 1 RETURNING v, sr_ret_wr;
 UPDATE sr_ret_wr SET v = v + 1 WHERE k = 1 RETURNING v, sr_ret_wr;
@@ -1551,6 +1556,13 @@ DELETE FROM sr_ret_wr WHERE k = 999 RETURNING sr_ret_wr;
 EXPLAIN (COSTS OFF) DELETE FROM sr_ret_wr WHERE k = 2 RETURNING k;
 DELETE FROM sr_ret_wr WHERE k = 2 RETURNING k;
 DELETE FROM sr_ret_wr WHERE k = 3 RETURNING sr_ret_wr;
+-- Whole-row new and old.  RETURNING old on an UPDATE leaves the single-row
+-- path, so a DELETE covers old.
+INSERT INTO sr_ret_wr VALUES (4, 0, 9, NULL);
+EXPLAIN (COSTS OFF) UPDATE sr_ret_wr SET v = 1 WHERE k = 4 RETURNING new;
+UPDATE sr_ret_wr SET v = 1 WHERE k = 4 RETURNING new;
+EXPLAIN (COSTS OFF) DELETE FROM sr_ret_wr WHERE k = 4 RETURNING old, new;
+DELETE FROM sr_ret_wr WHERE k = 4 RETURNING old, new;
 CALL check_fast_path_txn('UPDATE sr_ret_wr SET v = 6 WHERE k = 1 RETURNING sr_ret_wr', true);
 -- A column added after the row was written, and one added after a drop.
 ALTER TABLE sr_ret_wr ADD COLUMN d int DEFAULT 7;
@@ -1605,7 +1617,7 @@ INSERT INTO sr_ret_numv VALUES (1, 0);
 EXPLAIN (COSTS OFF) UPDATE sr_ret_numv SET n = 1.50 WHERE k = 1 RETURNING n;
 UPDATE sr_ret_numv SET n = 1.50 WHERE k = 1 RETURNING n;
 SELECT n FROM sr_ret_numv;
--- An AFTER STATEMENT trigger keeps the single-row path.
+-- An AFTER STATEMENT trigger keeps Update -> Result, but not the fast path.
 CREATE TABLE sr_ret_trg (k int PRIMARY KEY, v int, w int);
 INSERT INTO sr_ret_trg VALUES (1, 0, 6);
 CREATE FUNCTION sr_ret_trg_fn() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
@@ -1613,6 +1625,7 @@ CREATE TRIGGER sr_ret_trg_t AFTER UPDATE ON sr_ret_trg FOR EACH STATEMENT
 	EXECUTE FUNCTION sr_ret_trg_fn();
 EXPLAIN (COSTS OFF) UPDATE sr_ret_trg SET v = 1 WHERE k = 1 RETURNING sr_ret_trg;
 UPDATE sr_ret_trg SET v = 1 WHERE k = 1 RETURNING sr_ret_trg;
+CALL check_fast_path_txn('UPDATE sr_ret_trg SET v = 2 WHERE k = 1 RETURNING sr_ret_trg', false);
 -- A row security policy, whose WITH CHECK runs before the write.
 CREATE TABLE sr_ret_rls (k int PRIMARY KEY, v int, w int);
 INSERT INTO sr_ret_rls VALUES (1, 0, 6);
@@ -1626,6 +1639,22 @@ UPDATE sr_ret_rls SET v = 1 WHERE k = 1 RETURNING sr_ret_rls;
 UPDATE sr_ret_rls SET v = 200 WHERE k = 1 RETURNING sr_ret_rls;
 RESET ROLE;
 SELECT * FROM sr_ret_rls;
+-- A view with check_option over a table with a row security policy.  The
+-- policy checks the row before the write, and the view checks it after the
+-- write.  security_invoker applies the policy to the role that runs the UPDATE.
+CREATE TABLE sr_ret_rv (tenant int, k int, v int, w int, PRIMARY KEY (tenant, k));
+INSERT INTO sr_ret_rv VALUES (42, 1, 0, 6);
+ALTER TABLE sr_ret_rv ENABLE ROW LEVEL SECURITY;
+CREATE POLICY sr_ret_rv_p ON sr_ret_rv USING (true) WITH CHECK (v < 100);
+CREATE VIEW sr_ret_rv42 WITH (check_option = cascaded, security_invoker = true) AS
+	SELECT k, v, w FROM sr_ret_rv WHERE tenant = 42;
+GRANT ALL ON sr_ret_rv, sr_ret_rv42 TO regress_sr_ret_user;
+SET ROLE regress_sr_ret_user;
+EXPLAIN (COSTS OFF) UPDATE sr_ret_rv42 SET v = 1 WHERE k = 1 RETURNING w;
+UPDATE sr_ret_rv42 SET v = 1 WHERE k = 1 RETURNING w;
+UPDATE sr_ret_rv42 SET v = 200 WHERE k = 1 RETURNING w;
+RESET ROLE;
+SELECT * FROM sr_ret_rv;
 -- Partitioned tables.
 SET yb_enable_expression_pushdown TO on;
 CREATE TABLE sr_ret_p (id int PRIMARY KEY, bal int) PARTITION BY LIST (id);
@@ -1648,8 +1677,15 @@ UPDATE sr_ret_p SET bal = bal + 1 FROM (VALUES (2)) AS v(vid)
 	WHERE sr_ret_p.id = v.vid RETURNING sr_ret_p;
 EXPLAIN (COSTS OFF) UPDATE sr_ret_p SET bal = bal + 1 WHERE id = 3 RETURNING sr_ret_p;
 UPDATE sr_ret_p SET bal = bal + 1 WHERE id = 3 RETURNING sr_ret_p;
+UPDATE sr_ret_p SET bal = bal + 1 WHERE id = 3 RETURNING tableoid::regclass, sr_ret_p;
+UPDATE sr_ret_p SET bal = bal + 1 FROM (VALUES (3)) AS v(vid)
+	WHERE sr_ret_p.id = v.vid RETURNING sr_ret_p;
 UPDATE sr_ret_p SET bal = bal + 1 WHERE id = 4 RETURNING sr_ret_p;
 SELECT * FROM sr_ret_p ORDER BY id;
+EXPLAIN (COSTS OFF) DELETE FROM sr_ret_p WHERE id = 1 RETURNING sr_ret_p;
+DELETE FROM sr_ret_p WHERE id = 1 RETURNING sr_ret_p;
+DELETE FROM sr_ret_p WHERE id = 3 RETURNING sr_ret_p;
+DELETE FROM sr_ret_p WHERE id = 4 RETURNING sr_ret_p;
 SET yb_enable_expression_pushdown TO off;
 -- Views with check_option.
 CREATE TABLE sr_ret_vt (tenant int, k int, v int, note text, PRIMARY KEY (tenant, k));
@@ -1688,8 +1724,9 @@ DROP VIEW sr_ret_vn;
 DROP VIEW sr_ret_v42sb;
 DROP VIEW sr_ret_v42r;
 DROP VIEW sr_ret_v42;
+DROP VIEW sr_ret_rv42;
 DROP TABLE sr_ret_num, sr_ret_wr, sr_ret_types, sr_ret_coll, sr_ret_gen, sr_ret_big,
-	sr_ret_numv, sr_ret_trg, sr_ret_rls, sr_ret_p, sr_ret_vt;
+	sr_ret_numv, sr_ret_trg, sr_ret_rls, sr_ret_rv, sr_ret_p, sr_ret_vt;
 DROP FUNCTION sr_ret_trg_fn;
 DROP DOMAIN sr_ret_dom;
 DROP TYPE sr_ret_enum;
