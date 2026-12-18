@@ -56,6 +56,7 @@ DECLARE_bool(vector_index_no_deletions_skip_filter_check);
 DECLARE_bool(vector_index_store_payload);
 DECLARE_bool(TEST_simulate_abrupt_server_restart);
 DECLARE_int32(bytes_durable_wal_write_mb);
+DECLARE_int32(db_block_cache_num_shard_bits);
 DECLARE_int32(heartbeat_interval_ms);
 DECLARE_int32(interval_durable_wal_write_ms);
 DECLARE_int32(max_nexts_to_avoid_seek);
@@ -437,9 +438,10 @@ TEST_P(PgVectorIndexSingleServerTest, ConcurrentDeleteApplyDuringSearchStress) {
 // A writer keeps moving the vectors of a few rows between Vector(id) and -Vector(id), while
 // searchers read a row's vector and search near Vector(id) in one statement. Whenever the row is at
 // Vector(id), the search has to return it. The search resolves candidate vectors through the
-// reverse mapping, or fetches their rows when there is a filter or the index stores the ybctid as
-// the payload. Either could see an update in the uncertainty window, i.e. after the read time, and
-// leave out the vector without restarting the read.
+// reverse mapping, or decides them by their write and deletion times when the index stores
+// payloads, and fetches their rows when there is a filter. Each could see an update in the
+// uncertainty window, i.e. after the read time, and leave out the vector without restarting the
+// read.
 //
 // Covers https://github.com/yugabyte/yugabyte-db/issues/36618.
 void PgVectorIndexSingleServerTest::TestSearchWithConcurrentUpdates(
@@ -1294,6 +1296,9 @@ class PgVectorIndexSmallBlockCacheTest
     // db_block_cache_size_bytes is read once when the shared block cache is built during cluster
     // startup, so unlike the other flags this test tweaks it cannot be set from the test body.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_block_cache_size_bytes) = kBlockCacheBytes;
+    // On a machine with many CPUs the cache has hundreds of shards; each holds only a few blocks
+    // and does not fill.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_block_cache_num_shard_bits) = 4;
     Base::SetUp();
   }
 };

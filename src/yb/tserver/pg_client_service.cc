@@ -813,6 +813,7 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
                                        ? &tablet_server_.ObjectLockSharedStateManager()->registry()
                                        : nullptr,
             .transaction_manager_provider = transaction_manager_provider_,
+            .tablet_server = tablet_server_,
 #ifdef __linux__
             .cgroup_manager = tablet_server_.cgroup_manager(),
 #endif
@@ -2416,6 +2417,9 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
           sample_size, tserver_samples_considered);
       AddWaitStatesToResponse(
           ash::SharedMemoryPgPerformTracker(), req.export_wait_state_code_as_string(),
+          resp->mutable_tserver_wait_states(), sample_size, tserver_samples_considered);
+      AddWaitStatesToResponse(
+          ash::SharedMemoryPgAcquireObjectLockTracker(), req.export_wait_state_code_as_string(),
           resp->mutable_tserver_wait_states(), sample_size, tserver_samples_considered);
     }
     if (req.fetch_flush_and_compaction_states()) {

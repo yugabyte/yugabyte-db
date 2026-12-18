@@ -253,6 +253,15 @@ public class EditUniverse extends EditUniverseTaskBase {
               u -> ManagedLoadBalancerUtil.clearTakenOverNames(u.getCluster(cluster.uuid)));
         }
       }
+      // No cluster may have ended the rollback-safe window: none changed nodes, placement,
+      // tablespaces or load balancers. The steps below, such as the orphaned load balancer
+      // deletes, still come after it.
+      createMarkRollbackUnsafeTaskOnce();
+      if (!placementPushQueued) {
+        // Every pushed placement is unchanged, so this only makes sure the masters have it.
+        createPlacementInfoTask(null /* additional blacklist */, taskParams().clusters)
+            .setSubTaskGroupType(SubTaskGroupType.WaitForDataMigration);
+      }
       if (deleteCapacityReservation) {
         createDeleteCapacityReservationTask();
       }
@@ -282,8 +291,13 @@ public class EditUniverse extends EditUniverseTaskBase {
       // mixed state.
       if (isUniverseFederationConfigured()) {
         for (Cluster cluster : taskParams().clusters) {
+          // The nodes this edit removes are gone from the universe by the time this runs.
           createConfigureCloudFederationTasks(
-              cluster.userIntent, taskParams().getNodesInCluster(cluster.uuid), true);
+              cluster.userIntent,
+              taskParams().getNodesInCluster(cluster.uuid).stream()
+                  .filter(n -> n.state != NodeDetails.NodeState.ToBeRemoved)
+                  .collect(Collectors.toList()),
+              true);
         }
       }
 

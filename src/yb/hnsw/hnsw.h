@@ -28,6 +28,7 @@
 
 #include "yb/vector_index/vector_index_fwd.h"
 #include "yb/vector_index/distance.h"
+#include "yb/vector_index/float_distance.h"
 #include "yb/vector_index/hnsw_util.h"
 #include "yb/vector_index/vector_lsm_deletions.h"
 #include "yb/vector_index/hnswlib_include.h"
@@ -139,6 +140,19 @@ class UsearchMetric : public YbHnswMetric {
   unum::usearch::metric_punned_t impl_;
 };
 
+// Distance computed by the shared float distance functions, see vector_index::FloatDistance.
+class FloatDistanceMetric : public YbHnswMetric {
+ public:
+  explicit FloatDistanceMetric(const vector_index::FloatDistance& distance) : distance_(distance) {}
+
+  HnswDistanceType Distance(const std::byte* lhs, const std::byte* rhs) override {
+    return distance_(lhs, rhs);
+  }
+
+ private:
+  const vector_index::FloatDistance distance_;
+};
+
 class YbHnsw {
  public:
   using CoordinateType = float;
@@ -146,10 +160,6 @@ class YbHnsw {
   using Metric = YbHnswMetric;
   using MetricPtr = std::unique_ptr<Metric>;
   using SearchResult = std::vector<vector_index::VectorWithDistance<DistanceType>>;
-
-  YbHnsw(const UsearchMetric::Impl& metric, BlockCachePtr block_cache)
-      : YbHnsw(std::make_unique<UsearchMetric>(metric), block_cache) {
-  }
 
   YbHnsw(MetricPtr&& metric, BlockCachePtr block_cache);
   ~YbHnsw();
@@ -185,8 +195,7 @@ class YbHnsw {
   DistanceType Distance(const std::byte* lhs, const std::byte* rhs) const;
 
   // Calls f for every deletion, in vector id order, stopping at the first error it returns.
-  Status ForEachDeletion(
-      const std::function<Status(const vector_index::VectorLSMDeletion&)>& f) const;
+  Status ForEachDeletion(const vector_index::VectorLSMDeletionCallback& f) const;
 
   const Header& header() const;
 
@@ -223,7 +232,7 @@ class YbHnsw {
 
 // Looks up the deletions of a YbHnsw, see Header::deletion_block. Keeps the blocks it reads until
 // destroyed, so a search that looks up many vectors takes each block once.
-class YbHnswDeletionsLookup {
+class YbHnswDeletionsLookup : public vector_index::VectorDeletionsLookupIf {
  public:
   explicit YbHnswDeletionsLookup(const YbHnsw& hnsw);
   ~YbHnswDeletionsLookup();
@@ -232,7 +241,7 @@ class YbHnswDeletionsLookup {
   void operator=(const YbHnswDeletionsLookup&) = delete;
 
   // Returns the hybrid time vector_id was deleted at, invalid when it was not deleted.
-  Result<HybridTime> Find(const vector_index::VectorId& vector_id);
+  Result<HybridTime> Find(const vector_index::VectorId& vector_id) override;
 
  private:
   Result<const std::byte*> TakeDataBlock(size_t index);

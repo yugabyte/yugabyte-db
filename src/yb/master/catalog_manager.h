@@ -64,6 +64,7 @@
 #include "yb/master/table_index.h"
 #include "yb/rocksdb/rocksdb_fwd.h"
 
+#include "yb/util/absl_mutex.h"
 #include "yb/util/async_task_util.h"
 #include "yb/util/debug/lock_debug.h"
 #include "yb/util/flags/flags_callback.h"
@@ -1173,13 +1174,25 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
     // Set the current committed config.
   Status GetCurrentConfig(consensus::ConsensusStatePB *cpb) const override;
 
+  // Returns the committed_op_index of the sys catalog's committed config. Does not take the Raft
+  // state lock.
+  Result<int64_t> GetCommittedConfigIndex() const;
+
   // Return OK if this CatalogManager is a leader in a consensus configuration and if
   // the required leader state (metadata for tables and tablets) has
   // been successfully loaded into memory. CatalogManager must be
   // initialized before calling this method.
   Status CheckIsLeaderAndReady() const override;
 
-  Status IsEpochValid(const LeaderEpoch& epoch) const;
+  // Returns OK if the catalog manager is running and not in shell mode, the sys catalog tablet
+  // peer's consensus is available, this master's role in the active Raft config is LEADER, and its
+  // current term equals leader_ready_term_. Takes neither the Raft state lock nor state_lock_.
+  //
+  // Precondition: the caller holds a ScopedLeaderSharedLock that passed (IsInitializedAndIsLeader()
+  // returned true). Under such a lock this is equivalent to CheckIsLeaderAndReady.
+  Status CheckLeaderRoleAndReadyTerm() const REQUIRES_SHARED(leader_mutex_);
+
+  Status IsEpochValid(const LeaderEpoch& epoch) const override;
 
   auto GetValidateEpochFunc() const {
     return std::bind(&CatalogManager::IsEpochValid, this, std::placeholders::_1);
@@ -1207,6 +1220,11 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // on the server, the change will fail and the client will have to retry the get, as someone
   // must have updated the config in the meantime.
   Result<SysClusterConfigEntryPB> GetClusterConfig() override;
+  struct ClusterConfigUuids {
+    std::string cluster_uuid;
+    std::string universe_uuid;
+  };
+  Result<ClusterConfigUuids> GetClusterConfigUuids();
   Result<int32_t> GetClusterConfigVersion();
   Result<uint32_t> GetOidCacheInvalidationsCount();
 
@@ -1339,6 +1357,9 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   void AssertLeaderLockAcquiredForWriting() const {
     leader_mutex_.AssertAcquiredForWriting();
   }
+
+  // For thread safety annotations outside this class.
+  const RWMutex& leader_mutex() const RETURN_CAPABILITY(leader_mutex_) { return leader_mutex_; }
 
   std::string GenerateId() override { return GenerateId(std::nullopt); }
 
@@ -1804,6 +1825,14 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   using TableStreamIdsMap = std::unordered_map<TableId, std::list<CDCStreamInfoPtr>>;
 
+  // Returns true if the CDC bg thread would add 'table' to 'stream_info'. For a stream bound to a
+  // publication with a table list, a caller that tests many tables against it passes
+  // 'stream_pg_table_oids' so it is built once; otherwise it is null.
+  bool CanUnprocessedTableBePartOfCDCSDKStream(
+      const CDCStreamInfoPtr& stream_info, const TableInfoPtr& table,
+      const std::unordered_set<uint32_t>* stream_pg_table_oids) const
+      REQUIRES_SHARED(mutex_);
+
   // Find all CDCSDK streams which do not have metadata for the newly added tables.
   Status FindCDCSDKStreamsForAddedTables(TableStreamIdsMap* table_to_unprocessed_streams_map);
 
@@ -1859,7 +1888,11 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // Whether 'table', created after the CDCSDK stream, can be added to the stream: a regular stream
   // and one bound to a FOR ALL TABLES publication take every new table, while a stream bound to a
   // publication with a table list takes it only if it is a rewrite of one of its tables.
-  bool CDCSDKStreamTakesNewTable(const CDCStreamInfo& stream, const TableInfo& table) const
+  // 'stream_pg_table_oids', if given, is GetPgTableOidsOfCDCSDKStreamTables of the stream's tables,
+  // so a caller testing many tables builds it once; otherwise it is computed here when needed.
+  bool CDCSDKStreamTakesNewTable(
+      const CDCStreamInfo& stream, const TableInfo& table,
+      const std::unordered_set<uint32_t>* stream_pg_table_oids = nullptr) const
       REQUIRES_SHARED(mutex_);
 
   // Whether 'table' is a rewrite of one of the tables of a CDCSDK stream, whose tables have the PG
@@ -2231,10 +2264,10 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   // This method is submitted to 'leader_initialization_pool_' by
   // ElectedAsLeaderCb above. It:
-  // 1) Acquired 'lock_'
+  // 1) Acquired 'mutex_'
   // 2) Runs the various Visitors defined below
-  // 3) Releases 'lock_' and if successful, updates 'leader_ready_term_'
-  // to true (under state_lock_).
+  // 3) Releases 'mutex_' and, if successful, sets 'leader_ready_term_' to the loaded term
+  //    while still holding leader_mutex_ exclusively.
   void LoadSysCatalogDataTask();
 
   // This method checks that resource such as keyspace is available for GrantRevokePermission
@@ -2694,6 +2727,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // Is this table part of xCluster or CDCSDK?
   bool IsTablePartOfXRepl(const TableId& table_id) const REQUIRES_SHARED(mutex_);
 
+  // Returns true if the table is in a CDCSDK stream, or is waiting in the unprocessed map and a
+  // stream would accept it once the CDC bg thread runs.
   bool IsTablePartOfCDCSDK(const TableId& table_id, bool require_logical_replication = false) const
       REQUIRES_SHARED(mutex_);
 
@@ -2749,7 +2784,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // easy to make a "gettable set".
 
   // Lock protecting the various in memory storage structures.
-  using MutexType = rw_spinlock;
+  using MutexType = CatalogManagerMutexType;
   using SharedLock = NonRecursiveSharedLock<MutexType>;
   using UniqueLock = yb::UniqueLock<MutexType>;
   using LockGuard = std::lock_guard<MutexType>;
@@ -2892,9 +2927,11 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
     kClosing
   };
 
-  // Lock protecting state_, leader_ready_term_
+  // Lock protecting state_. Writers of state_ hold it; GetStateLockFree() reads without it.
   mutable simple_spinlock state_lock_;
-  State state_ GUARDED_BY(state_lock_);
+  std::atomic<State> state_ GUARDED_BY(state_lock_);
+
+  State GetStateLockFree() const NO_THREAD_SAFETY_ANALYSIS { return state_.load(); }
 
   // Used to defer Master<->TabletServer work from reactor threads onto a thread where
   // blocking behavior is permissible.
@@ -2913,6 +2950,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // data structures. This is used to "fence" client and tablet server requests
   // that depend on the in-memory state until this master can respond
   // correctly.
+  // Written only with leader_mutex_ held exclusively, so it does not change while a
+  // ScopedLeaderSharedLock is held. Not reset when leadership is lost.
   std::atomic<int64_t> leader_ready_term_ = -1;
 
   // See catalog_loaded_term().
@@ -3511,10 +3550,14 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   void GetAllCDCStreams(std::vector<CDCStreamInfoPtr>* streams);
 
   // This method returns all tables in the namespace based on the criteria specified by
-  // 'allows_tables_without_primary_key'.
+  // 'allows_tables_without_primary_key'. With 'include_hidden_tables', it also returns eligible
+  // tables that are hiding, or that were hidden at or after 'min_hide_time', and are not being
+  // deleted.
   std::vector<TableInfoPtr> FindAllTablesForCDCSDK(
       const NamespaceId& ns_id, const bool allow_tables_without_primary_key,
-      const bool include_catalog_tables = false) REQUIRES_SHARED(mutex_);
+      const bool include_catalog_tables = false,
+      IncludeHiddenTables include_hidden_tables = IncludeHiddenTables::kFalse,
+      HybridTime min_hide_time = HybridTime::kMin) REQUIRES_SHARED(mutex_);
 
   // Find CDC streams for a table.
   std::vector<CDCStreamInfoPtr> GetXReplStreamsForTable(
@@ -3531,18 +3574,17 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   Result<std::optional<CDCStreamInfoPtr>> GetReplicationSlotStreamForDelete(
       const ReplicationSlotName& slot_name, bool force_delete) REQUIRES_SHARED(mutex_);
 
-  Status FillHeartbeatResponseEncryption(
-      const SysClusterConfigEntryPB& cluster_config,
-      const TSHeartbeatRequestPB& req,
-      TSHeartbeatResponsePB* resp);
-
   void FillHeartbeatResponseClusterConfig(
       const SysClusterConfigEntryPB& cluster_config,
       const TSHeartbeatRequestPB& req,
       TSHeartbeatResponsePB* resp);
 
-  Status FillHeartbeatResponseCDC(
+  void FillHeartbeatResponseCDCClusterConfig(
       const SysClusterConfigEntryPB& cluster_config,
+      const TSHeartbeatRequestPB& req,
+      TSHeartbeatResponsePB* resp);
+
+  Status FillHeartbeatResponseCDC(
       const TSHeartbeatRequestPB& req,
       TSHeartbeatResponsePB* resp);
 
@@ -3564,6 +3606,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   std::unordered_set<xrepl::StreamId> GetCDCSDKStreamsForTable(const TableId& table_id) const
       REQUIRES_SHARED(mutex_);
+
+  bool IsCDCSDKUnprocessedTable(const TableId& table_id) const REQUIRES_SHARED(mutex_);
 
   std::unordered_set<xrepl::StreamId> GetAllCDCSDKStreamsForNamespace(
       const NamespaceId& ns_id) const REQUIRES_SHARED(mutex_);

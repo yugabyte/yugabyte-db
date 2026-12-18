@@ -85,6 +85,7 @@
 #include "yb/util/sync_point.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_thread_holder.h"
+#include "yb/util/tostring.h"
 #include "yb/util/tsan_util.h"
 
 #include "yb/rpc/rpc_context.h"
@@ -106,12 +107,14 @@ DECLARE_bool(TEST_enable_pg_client_mock);
 DECLARE_bool(TEST_fail_batcher_rpc);
 DECLARE_bool(TEST_force_master_leader_resolution);
 DECLARE_bool(TEST_no_schedule_remove_intents);
+DECLARE_bool(TEST_pause_catalog_manager_bg_loop_end);
 DECLARE_bool(TEST_request_unknown_tables_during_perform);
 DECLARE_bool(TEST_skip_process_apply);
 DECLARE_bool(TEST_tablet_pause_apply_write_ops);
 DECLARE_bool(delete_intents_sst_files);
 DECLARE_bool(enable_automatic_tablet_splitting);
 DECLARE_bool(enable_colocated_table_tombstone_cache);
+DECLARE_bool(enable_object_lock_fastpath);
 DECLARE_bool(enable_schema_packing_gc);
 DECLARE_bool(enable_tracing);
 DECLARE_bool(enable_wait_queues);
@@ -135,12 +138,12 @@ DECLARE_double(auto_compact_percent_obsolete);
 DECLARE_int32(TEST_inject_mvcc_delay_add_leader_pending_ms);
 DECLARE_int32(TEST_txn_participant_inject_latency_on_apply_update_txn_ms);
 DECLARE_int32(auto_compact_check_interval_sec);
-DECLARE_int32(catalog_manager_bg_task_wait_ms);
 DECLARE_int32(gzip_stream_compression_level);
 DECLARE_int32(heartbeat_interval_ms);
 DECLARE_int32(history_cutoff_propagation_interval_ms);
 DECLARE_int32(sampled_trace_1_in_n);
 DECLARE_int32(pg_client_extra_timeout_ms);
+DECLARE_int32(rocksdb_level0_file_num_compaction_trigger);
 DECLARE_int32(stream_compression_algo);
 DECLARE_int32(timestamp_history_retention_interval_sec);
 DECLARE_int32(timestamp_syscatalog_history_retention_interval_sec);
@@ -1206,7 +1209,7 @@ TEST_F_EX(PgMiniTest, SmallParallelScan, PgMiniTestSingleNode) {
 
   ASSERT_OK(conn.Execute("SET yb_parallel_range_rows to 10"));
   ASSERT_OK(conn.Execute("SET yb_enable_base_scans_cost_model to true"));
-  ASSERT_OK(conn.Execute("SET force_parallel_mode = TRUE"));
+  ASSERT_OK(conn.Execute("SET debug_parallel_query = TRUE"));
 
   LOG(INFO) << "Starting scan";
   auto res = ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT COUNT(*) FROM t"));
@@ -3471,6 +3474,8 @@ class PgSysCatalogFullCompactionTest : public PgMiniTestBase {
     // Disable the background task of the full compaction manager. The test collects the
     // statistics and schedules the compactions itself.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_auto_compact_check_interval_sec) = 0;
+    // A background full compaction triggered by the L0 file count would reset the stats window.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_level0_file_num_compaction_trigger) = -1;
     PgMiniTestBase::SetUp();
   }
 };
@@ -5162,11 +5167,17 @@ TEST_F(PgMiniTest, TabletMetadataStateColumn) {
   ASSERT_EQ(peers.size(), 1);
   auto deleted_tablet_id = peers[0]->tablet_id();
 
-  // CleanUpDeletedTables marks the table DELETED on one cycle and erases it from tablet_map_ on
-  // the next, so DELETED is observable for a single cycle only. Stretch the cycle so that window
-  // outlives DROP, whose PG-side commit work is slow under sanitizers.
-  const auto bg_task_wait_ms = FLAGS_catalog_manager_bg_task_wait_ms;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_bg_task_wait_ms) = 5000 * kTimeMultiplier;
+  // The DeleteTablet callback marks the table DELETED and the next bg task cycle, which DROP
+  // wakes right away, erases it from tablet_map_. Park the bg loop so DELETED stays observable.
+  // TEST_PAUSE_IF_FLAG logs this only once the loop has parked.
+  StringWaiterLogSink bg_loop_parked(
+      "Pausing due to flag TEST_pause_catalog_manager_bg_loop_end");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_catalog_manager_bg_loop_end) = true;
+  // Unpause on any exit, as a paused bg loop would hang master shutdown.
+  auto unpause_bg_loop = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_catalog_manager_bg_loop_end) = false;
+  });
+  ASSERT_OK(bg_loop_parked.WaitFor(10s * kTimeMultiplier));
 
   ASSERT_OK(pg_conn.Execute("DROP TABLE delete_test"));
 
@@ -5179,8 +5190,8 @@ TEST_F(PgMiniTest, TabletMetadataStateColumn) {
       },
       30s * kTimeMultiplier, "Wait for DELETED tablet state after DROP TABLE"));
   LOG(INFO) << "DELETED state verified for tablet " << deleted_tablet_id;
-  // The REPLACED phase below needs the background task back at its normal cadence.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_bg_task_wait_ms) = bg_task_wait_ms;
+  // The REPLACED phase below needs the background task running.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_catalog_manager_bg_loop_end) = false;
 
   // ======== REPLACED via creation timeout ========
   // Set a very low creation timeout, shut down 2 of 3 tservers so new tablets can't
@@ -5541,14 +5552,27 @@ Status AttachOnlineSchemaChangeTriggers(
   return Status::OK();
 }
 
-Result<double> ExplainStorageStat(PGConn* conn, const std::string& dml, const char* key) {
-  auto doc = VERIFY_RESULT(conn->FetchRow<JsonDocument>(
-      Format("EXPLAIN (ANALYZE, DIST, DEBUG, FORMAT JSON) $0", dml)));
-  return doc.Root()[0][key].GetDouble();
+constexpr auto kStorageStatFlushRequests = "Storage Flush Requests"sv;
+constexpr auto kStorageStatReadRequests = "Storage Read Requests"sv;
+constexpr auto kStorageStatReadOps = "Storage Read Ops"sv;
+constexpr auto kStorageStatRowsScanned = "Storage Rows Scanned"sv;
+
+Result<JsonDocument> ExplainQuery(PGConn& conn, std::string_view query) {
+  return conn.FetchRow<JsonDocument>(
+      Format("EXPLAIN (ANALYZE, DIST, DEBUG, FORMAT JSON) $0", query));
 }
 
-Result<double> ExplainFlushes(PGConn* conn, const std::string& dml) {
-  return ExplainStorageStat(conn, dml, "Storage Flush Requests");
+JsonValue GetStorageStat(JsonDocument& explain, std::string_view key) {
+  return explain.Root()[0][key];
+}
+
+Result<double> ExplainStorageStat(PGConn& conn, std::string_view dml, std::string_view key) {
+  auto explain = VERIFY_RESULT(ExplainQuery(conn, dml));
+  return GetStorageStat(explain, key).GetDouble();
+}
+
+Result<double> ExplainFlushes(PGConn* conn, std::string_view dml) {
+  return ExplainStorageStat(*conn, dml, kStorageStatFlushRequests);
 }
 
 // The rows t2 should hold for the current rows of t1, and the rows it holds.
@@ -6264,9 +6288,20 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerFlushSecondaryIndexes) {
   ASSERT_LE(three_idx, 30) << "secondary indexes add writes, not O(rows) flushes";
 }
 
+// Without the lock fast path (off by default on macOS) each trigger firing takes the target's
+// object lock by RPC, which flushes the write buffer.
+class PgMiniTestSingleNodeObjectLockFastpath : public PgMiniTestSingleNode {
+ protected:
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_pg_client_use_shared_memory) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_object_lock_fastpath) = true;
+    PgMiniTestSingleNode::SetUp();
+  }
+};
+
 // With yb_speculatively_execute_pl_statements on, a PL/pgSQL loop of INSERTs batches into one
 // flush, and the trigger must not turn that back into a flush per iteration.
-TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerFlushPlpgsqlLoop) {
+TEST_F(PgMiniTestSingleNodeObjectLockFastpath, OnlineSchemaChangeTriggerFlushPlpgsqlLoop) {
   constexpr int kIters = 50;
   auto conn = ASSERT_RESULT(Connect());
 
@@ -6308,6 +6343,75 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerFlushPlpgsqlLoop) {
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t2")), kIters);
   ASSERT_LE(osc_spec, base_spec + 5)
       << "trigger flush defeats yb_speculatively_execute_pl_statements";
+}
+
+// The test checks number of rows fetched from DocDB matches number specified in query's LIMIT
+// clause when the scan reaches a tablet boundary.
+TEST_F_EX(PgMiniTest, PlanLimitAcrossTabletBoundary, PgMiniTestSingleNode) {
+  struct ReadMetrics : EnableStreamOutViaToString<ReadMetrics> {
+    size_t requests;
+    size_t ops;
+    size_t rows_scanned;
+
+    auto ToString() const { return YB_STRUCT_TO_STRING(requests, ops, rows_scanned); }
+
+    bool operator==(const ReadMetrics&) const = default;
+  };
+
+  constexpr auto kLimit = 5;
+  constexpr auto kSplitKey = 10;
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.ExecuteFormat(
+      "CREATE TABLE t (k INT, v INT, PRIMARY KEY (k ASC)) SPLIT AT VALUES (($0))", kSplitKey));
+  ASSERT_OK(conn.Execute("CREATE TEMP TABLE tmp_t(LIKE t)"));
+  ASSERT_OK(conn.Execute("INSERT INTO t SELECT i, i FROM generate_series(1, 2000) AS i"));
+
+  auto fetcher = [&conn](std::string_view query) -> Result<std::pair<std::string, ReadMetrics>> {
+    LOG(INFO) << "Checking query " << query;
+    RETURN_NOT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+    auto stat =
+        [explain = VERIFY_RESULT(ExplainQuery(conn, Format("INSERT INTO tmp_t $0", query)))](
+            auto key) mutable {
+          return GetStorageStat(explain, key).GetUint32();
+        };
+    auto result = VERIFY_RESULT(conn.FetchAllAsString("SELECT * FROM tmp_t ORDER BY k"));
+    RETURN_NOT_OK(conn.RollbackTransaction());
+    return std::make_pair(
+        std::move(result),
+        ReadMetrics{
+            .requests = VERIFY_RESULT(stat(kStorageStatReadRequests)),
+            .ops = VERIFY_RESULT(stat(kStorageStatReadOps)),
+            .rows_scanned = VERIFY_RESULT(stat(kStorageStatRowsScanned))
+        });
+  };
+
+  const auto query_pattern = "SELECT * FROM t WHERE k > $0 ORDER BY k LIMIT $1"s;
+
+  {
+    auto [rows, metrics] = ASSERT_RESULT(fetcher(
+        Format(query_pattern, kSplitKey - kLimit - 1, kLimit)));
+    ASSERT_EQ(rows, "5, 5; 6, 6; 7, 7; 8, 8; 9, 9");
+    const ReadMetrics expected_metrics{.requests = 1, .ops = 1, .rows_scanned = kLimit};
+    ASSERT_EQ(metrics, expected_metrics);
+  }
+
+  {
+    auto [rows, metrics] =
+        ASSERT_RESULT(fetcher(Format(query_pattern, kSplitKey - kLimit + 1, kLimit)));
+    ASSERT_EQ(rows, "7, 7; 8, 8; 9, 9; 10, 10; 11, 11");
+    const ReadMetrics expected_metrics{.requests = 2, .ops = 2, .rows_scanned = kLimit};
+    ASSERT_EQ(metrics, expected_metrics);
+  }
+
+  {
+    ASSERT_OK(conn.Execute("SET yb_fetch_row_limit = 3"));
+    auto [rows, metrics] =
+        ASSERT_RESULT(fetcher(Format(query_pattern, kSplitKey - 2, kLimit)));
+    ASSERT_EQ(rows, "9, 9; 10, 10; 11, 11; 12, 12; 13, 13");
+    const ReadMetrics expected_metrics{.requests = 3, .ops = 3, .rows_scanned = kLimit};
+    ASSERT_EQ(metrics, expected_metrics);
+  }
 }
 
 }  // namespace yb::pgwrapper

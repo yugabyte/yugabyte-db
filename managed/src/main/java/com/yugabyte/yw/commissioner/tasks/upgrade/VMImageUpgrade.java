@@ -15,6 +15,7 @@ import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.UpdateOOMServiceState;
 import com.yugabyte.yw.commissioner.tasks.subtasks.CreateRootVolumes;
+import com.yugabyte.yw.commissioner.tasks.subtasks.RemoveLaunchSshKey;
 import com.yugabyte.yw.commissioner.tasks.subtasks.ReplaceRootVolume;
 import com.yugabyte.yw.commissioner.tasks.subtasks.RunNodeCommand;
 import com.yugabyte.yw.commissioner.tasks.subtasks.check.CheckOCIImageEligibility;
@@ -22,6 +23,7 @@ import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ShellProcessContext;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.XClusterUniverseService;
+import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.utils.CapacityReservationUtil;
 import com.yugabyte.yw.common.utils.Pair;
@@ -171,10 +173,13 @@ public class VMImageUpgrade extends UpgradeTaskBase {
             confGetter, universe.getUniverseDetails(), customer);
     log.debug("Earlyoom enablement state {}", enablementState);
 
+    AdditionalServicesStateData servicesStateData =
+        universe.getUniverseDetails().additionalServicesStateData;
     enableEarlyoom =
         enablementState.isInstallationPossible()
-            && (universe.getUniverseDetails().additionalServicesStateData == null
-                || !universe.getUniverseDetails().additionalServicesStateData.isEarlyoomEnabled())
+            && (servicesStateData == null
+                || (!servicesStateData.isEarlyoomEnabled()
+                    && !servicesStateData.isEarlyoomDisabledByUser()))
             && enablementState.isEnableOnUpgrade();
 
     if (enableEarlyoom) {
@@ -336,6 +341,19 @@ public class VMImageUpgrade extends UpgradeTaskBase {
               nodeSet,
               context,
               taskParams().isYbcInstalled());
+          // A new root volume has none of the node's federation setup. Every node of the upgrade
+          // is passed, so nodes an earlier attempt re-imaged are covered on a retry; a node that
+          // still has it is left as is.
+          if (isUniverseFederationConfigured()) {
+            for (Cluster cluster : universe.getUniverseDetails().clusters) {
+              createConfigureCloudFederationTasks(
+                  cluster.userIntent,
+                  allNodesSet.stream()
+                      .filter(n -> cluster.uuid.equals(n.placementUuid))
+                      .collect(Collectors.toList()),
+                  true);
+            }
+          }
           // Having re-provisioned every node, the upgrade may decide the universe's node_exporter
           // scheme.
           Set<String> upgraded =
@@ -382,6 +400,8 @@ public class VMImageUpgrade extends UpgradeTaskBase {
                 universe.getUniverseDetails().additionalServicesStateData;
             if (servicesStateData == null) {
               servicesStateData = new AdditionalServicesStateData();
+            }
+            if (servicesStateData.getEarlyoomConfig() == null) {
               servicesStateData.setEarlyoomConfig(enablementState.getConfig());
             }
             servicesStateData.setEarlyoomEnabled(true);
@@ -605,6 +625,7 @@ public class VMImageUpgrade extends UpgradeTaskBase {
     }
     createInstallNodeAgentTasks(universe, nodes).setSubTaskGroupType(SubTaskGroupType.Provisioning);
     createWaitForNodeAgentTasks(nodes).setSubTaskGroupType(SubTaskGroupType.Provisioning);
+    createRemoveLaunchSshKeyTasks(universe, nodes, providerGetter);
     if (isLocal) {
       createSetupServerTasks(
               nodes,
@@ -682,6 +703,14 @@ public class VMImageUpgrade extends UpgradeTaskBase {
           fillCreateParamsForNode(cluster.getProviderUUIDForNode(node), params, userIntent, node);
           params.numVolumes = numVolumes;
           params.setMachineImage(machineImage);
+          // The temporary instance runs the target image, and ybops logs in to it to wait for its
+          // first boot, so it needs that image's SSH user and port, not the node's current ones.
+          if (StringUtils.isNotBlank(imageSettings.sshUserOverride)) {
+            params.sshUserOverride = imageSettings.sshUserOverride;
+          }
+          if (imageSettings.sshPortOverride != null) {
+            params.sshPortOverride = imageSettings.sshPortOverride;
+          }
           params.bootDisksPerNodePerZone = this.replacementRootVolumes;
           params.rootDevicePerZone = this.replacementRootDevices;
           params.nodeNames =
@@ -700,6 +729,41 @@ public class VMImageUpgrade extends UpgradeTaskBase {
         });
 
     getRunnableTask().addSubTaskGroup(subTaskGroup);
+    return subTaskGroup;
+  }
+
+  private SubTaskGroup createRemoveLaunchSshKeyTasks(
+      Universe universe,
+      Collection<NodeDetails> nodes,
+      Function<NodeDetails, Provider> providerGetter) {
+    // With ignoreErrors, a failure here does not stop the steps after it, so the nodes finish on
+    // the new image, but the task still fails with this error.
+    SubTaskGroup subTaskGroup =
+        createSubTaskGroup(
+            RemoveLaunchSshKey.class.getSimpleName(),
+            SubTaskGroupType.Provisioning,
+            true /* ignoreErrors */);
+    for (NodeDetails node : nodes) {
+      Provider provider = providerGetter.apply(node);
+      CloudType cloudType = provider.getCloudCode();
+      // GCP keys come from ssh-keys metadata, which rotation keeps current.
+      if ((cloudType != CloudType.aws && cloudType != CloudType.azu)
+          || !confGetter.getConfForScope(
+              provider, ProviderConfKeys.removeStaleLaunchKeyOnVmImageUpgrade)
+          || !nodeAgentClient.isClientEnabled(provider, universe)) {
+        continue;
+      }
+      RemoveLaunchSshKey.Params params = new RemoveLaunchSshKey.Params();
+      params.setUniverseUUID(universe.getUniverseUUID());
+      params.nodeName = node.nodeName;
+      params.azUuid = node.azUuid;
+      RemoveLaunchSshKey task = createTask(RemoveLaunchSshKey.class);
+      task.initialize(params);
+      subTaskGroup.addSubTask(task);
+    }
+    if (subTaskGroup.getSubTaskCount() > 0) {
+      getRunnableTask().addSubTaskGroup(subTaskGroup);
+    }
     return subTaskGroup;
   }
 

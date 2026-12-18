@@ -127,7 +127,9 @@ static void pg_decode_commit_txn(LogicalDecodingContext *ctx,
 static void pg_decode_change(LogicalDecodingContext *ctx,
 				 ReorderBufferTXN *txn, Relation rel,
 				 ReorderBufferChange *change);
-#if PG_VERSION_NUM >= 90500
+#if PG_VERSION_NUM >= 190000
+static bool pg_filter_by_origin(LogicalDecodingContext *ctx, ReplOriginId origin_id);
+#elif PG_VERSION_NUM >= 90500
 static bool pg_filter_by_origin(LogicalDecodingContext *ctx, RepOriginId origin_id);
 #endif
 #if PG_VERSION_NUM >= 90600
@@ -232,7 +234,11 @@ _PG_init(void)
 void
 _PG_output_plugin_init(OutputPluginCallbacks *cb)
 {
+#if PG_VERSION_NUM >= 190000
+	StaticAssertVariableIsOfType(&_PG_output_plugin_init, LogicalOutputPluginInit);
+#else
 	AssertVariableIsOfType(&_PG_output_plugin_init, LogicalOutputPluginInit);
+#endif
 
 	cb->startup_cb = pg_decode_startup;
 	cb->begin_cb = pg_decode_begin_txn;
@@ -795,14 +801,22 @@ pg_decode_shutdown(LogicalDecodingContext *ctx)
 
 #if PG_VERSION_NUM >= 90500
 static bool
+#if PG_VERSION_NUM >= 190000
+pg_filter_by_origin(LogicalDecodingContext *ctx, ReplOriginId origin_id)
+#else
 pg_filter_by_origin(LogicalDecodingContext *ctx, RepOriginId origin_id)
+#endif
 {
 	JsonDecodingData *data = ctx->output_plugin_private;
 
 	elog(DEBUG3, "origin: %u", origin_id);
 
 	/* changes produced locally are never filtered */
+#if PG_VERSION_NUM >= 190000
+	if (origin_id == InvalidReplOriginId)
+#else
 	if (origin_id == InvalidRepOriginId)
+#endif
 		return false;
 
 	/* Filter origins, if available */
@@ -858,7 +872,10 @@ pg_decode_begin_txn_v1(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 		pfree(lsn_str);
 	}
 
-#if PG_VERSION_NUM >= 150000
+#if PG_VERSION_NUM >= 190000
+	if (data->include_timestamp)
+		appendStringInfo(ctx->out, "%s\"timestamp\":%s\"%s\",%s", data->ht, data->sp, timestamptz_to_str(txn->commit_time), data->nl);
+#elif PG_VERSION_NUM >= 150000
 	if (data->include_timestamp)
 		appendStringInfo(ctx->out, "%s\"timestamp\":%s\"%s\",%s", data->ht, data->sp, timestamptz_to_str(txn->xact_time.commit_time), data->nl);
 #else
@@ -891,7 +908,10 @@ pg_decode_begin_txn_v2(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 	if (data->include_xids)
 		appendStringInfo(ctx->out, ",\"xid\":%u", txn->xid);
 
-#if PG_VERSION_NUM >= 150000
+#if PG_VERSION_NUM >= 190000
+	if (data->include_timestamp)
+			appendStringInfo(ctx->out, ",\"timestamp\":\"%s\"", timestamptz_to_str(txn->commit_time));
+#elif PG_VERSION_NUM >= 150000
 	if (data->include_timestamp)
 			appendStringInfo(ctx->out, ",\"timestamp\":\"%s\"", timestamptz_to_str(txn->xact_time.commit_time));
 #else
@@ -1007,7 +1027,10 @@ pg_decode_commit_txn_v2(LogicalDecodingContext *ctx, ReorderBufferTXN *txn,
 	if (data->include_xids)
 		appendStringInfo(ctx->out, ",\"xid\":%u", txn->xid);
 
-#if PG_VERSION_NUM >= 150000
+#if PG_VERSION_NUM >= 190000
+	if (data->include_timestamp)
+			appendStringInfo(ctx->out, ",\"timestamp\":\"%s\"", timestamptz_to_str(txn->commit_time));
+#elif PG_VERSION_NUM >= 150000
 	if (data->include_timestamp)
 			appendStringInfo(ctx->out, ",\"timestamp\":\"%s\"", timestamptz_to_str(txn->xact_time.commit_time));
 #else
@@ -1166,7 +1189,7 @@ tuple_to_stringinfo(LogicalDecodingContext *ctx, TupleDesc tupdesc, HeapTuple tu
 
 		/* XXX Unchanged TOAST Datum does not need to be output */
 		if (yb_send_unchanged_toasted ||
-		   (!isnull && typisvarlena && VARATT_IS_EXTERNAL_ONDISK(origval))) 
+		   (!isnull && typisvarlena && VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(origval)))) 
 		{
 			elog(DEBUG1, "column \"%s\" has an unchanged TOAST", NameStr(attr->attname));
 			continue;
@@ -1724,7 +1747,11 @@ pg_decode_change_v1(LogicalDecodingContext *ctx, ReorderBufferTXN *txn,
 	char		*schemaname;
 	char		*tablename;
 
+#if PG_VERSION_NUM >= 190000
+	StaticAssertVariableIsOfType(&pg_decode_change, LogicalDecodeChangeCB);
+#else
 	AssertVariableIsOfType(&pg_decode_change, LogicalDecodeChangeCB);
+#endif
 
 	data = ctx->output_plugin_private;
 
@@ -1887,7 +1914,7 @@ pg_decode_change_v1(LogicalDecodingContext *ctx, ReorderBufferTXN *txn,
 #endif
 			{
 #if	PG_VERSION_NUM >= 170000
-				columns_to_stringinfo(ctx, tupdesc, change->data.tp.newtuple, true, relation, change->data.tp.newtuple->yb_is_omitted);
+				columns_to_stringinfo(ctx, tupdesc, change->data.tp.newtuple, true, relation, change->data.tp.yb_new_is_omitted);
 				pk_to_stringinfo(ctx, tupdesc, change->data.tp.newtuple, pkbs, false, relation);
 #else
 				columns_to_stringinfo(ctx, tupdesc, &change->data.tp.newtuple->tuple, true, relation, change->data.tp.newtuple->yb_is_omitted);
@@ -1897,7 +1924,7 @@ pg_decode_change_v1(LogicalDecodingContext *ctx, ReorderBufferTXN *txn,
 			else
 			{
 #if	PG_VERSION_NUM >= 170000
-				columns_to_stringinfo(ctx, tupdesc, change->data.tp.newtuple, false, relation, change->data.tp.newtuple->yb_is_omitted);
+				columns_to_stringinfo(ctx, tupdesc, change->data.tp.newtuple, false, relation, change->data.tp.yb_new_is_omitted);
 #else
 				columns_to_stringinfo(ctx, tupdesc, &change->data.tp.newtuple->tuple, false, relation, change->data.tp.newtuple->yb_is_omitted);
 #endif
@@ -1908,9 +1935,9 @@ pg_decode_change_v1(LogicalDecodingContext *ctx, ReorderBufferTXN *txn,
 #if	PG_VERSION_NUM >= 170000
 			/* YB Note: Since no before image will come for CHANGE, skip adding the trailing comma */
 			if (IsYugaByteEnabled())
-				columns_to_stringinfo(ctx, tupdesc, change->data.tp.newtuple, relation->rd_rel->relreplident != YB_REPLICA_IDENTITY_CHANGE, relation, change->data.tp.newtuple->yb_is_omitted);
+				columns_to_stringinfo(ctx, tupdesc, change->data.tp.newtuple, relation->rd_rel->relreplident != YB_REPLICA_IDENTITY_CHANGE, relation, change->data.tp.yb_new_is_omitted);
 			else
-			columns_to_stringinfo(ctx, tupdesc, change->data.tp.newtuple, true, relation, change->data.tp.newtuple->yb_is_omitted);
+			columns_to_stringinfo(ctx, tupdesc, change->data.tp.newtuple, true, relation, change->data.tp.yb_new_is_omitted);
 #else
 			/* YB Note: Since no before image will come for CHANGE, skip adding the trailing comma */
 			if (IsYugaByteEnabled())
@@ -1955,7 +1982,7 @@ pg_decode_change_v1(LogicalDecodingContext *ctx, ReorderBufferTXN *txn,
 				{
 					ribs = RelationGetIndexAttrBitmap(relation, INDEX_ATTR_BITMAP_IDENTITY_KEY);
 #if	PG_VERSION_NUM >= 170000
-					identity_to_stringinfo(ctx, tupdesc, change->data.tp.newtuple, ribs, change->data.tp.newtuple->yb_is_omitted, relation);
+					identity_to_stringinfo(ctx, tupdesc, change->data.tp.newtuple, ribs, change->data.tp.yb_new_is_omitted, relation);
 #else
 					identity_to_stringinfo(ctx, tupdesc, &change->data.tp.newtuple->tuple, ribs, change->data.tp.newtuple->yb_is_omitted, relation);
 #endif
@@ -1965,7 +1992,7 @@ pg_decode_change_v1(LogicalDecodingContext *ctx, ReorderBufferTXN *txn,
 			{
 				elog(DEBUG1, "old tuple is not null");
 #if	PG_VERSION_NUM >= 170000
-				identity_to_stringinfo(ctx, tupdesc, change->data.tp.oldtuple, NULL, change->data.tp.oldtuple->yb_is_omitted, relation);
+				identity_to_stringinfo(ctx, tupdesc, change->data.tp.oldtuple, NULL, NULL /* yb_is_omitted */ , relation);
 #else
 				identity_to_stringinfo(ctx, tupdesc, &change->data.tp.oldtuple->tuple, NULL, change->data.tp.oldtuple->yb_is_omitted, relation);
 #endif
@@ -1988,7 +2015,7 @@ pg_decode_change_v1(LogicalDecodingContext *ctx, ReorderBufferTXN *txn,
 
 			ribs = RelationGetIndexAttrBitmap(relation, INDEX_ATTR_BITMAP_IDENTITY_KEY);
 #if	PG_VERSION_NUM >= 170000
-			identity_to_stringinfo(ctx, tupdesc, change->data.tp.oldtuple, ribs, change->data.tp.oldtuple->yb_is_omitted, relation);
+			identity_to_stringinfo(ctx, tupdesc, change->data.tp.oldtuple, ribs, NULL /* yb_is_omitted */ , relation);
 #else
 			identity_to_stringinfo(ctx, tupdesc, &change->data.tp.oldtuple->tuple, ribs, change->data.tp.oldtuple->yb_is_omitted, relation);
 #endif
@@ -2034,7 +2061,7 @@ pg_decode_write_value(LogicalDecodingContext *ctx, Datum value, bool isnull, Oid
 	getTypeOutputInfo(typid, &typoutfunc, &isvarlena);
 
 	/* XXX dead code? check is one level above. */
-	if ((yb_unchanged_toasted) || (isvarlena && VARATT_IS_EXTERNAL_ONDISK(value)))
+	if ((yb_unchanged_toasted) || (isvarlena && VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(value))))
 	{
 		elog(WARNING, "unchanged TOAST Datum");
 		return;
@@ -2180,7 +2207,7 @@ pg_decode_write_tuple(LogicalDecodingContext *ctx, Relation relation, HeapTuple 
 
 		/* don't send unchanged TOAST Datum */
 		if (yb_unchanged_toasted ||
-		   (!nulls[i] && (attr->attlen == -1 && VARATT_IS_EXTERNAL_ONDISK(values[i])))) 
+		   (!nulls[i] && (attr->attlen == -1 && VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(values[i]))))) 
 			continue;
 
 		if (need_sep)
@@ -2421,7 +2448,10 @@ pg_decode_write_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relat
 	if (data->include_xids)
 		appendStringInfo(ctx->out, ",\"xid\":%u", txn->xid);
 
-#if PG_VERSION_NUM >= 150000
+#if PG_VERSION_NUM >= 190000
+	if (data->include_timestamp)
+		appendStringInfo(ctx->out, ",\"timestamp\":\"%s\"", timestamptz_to_str(txn->commit_time));
+#elif PG_VERSION_NUM >= 150000
 	if (data->include_timestamp)
 		appendStringInfo(ctx->out, ",\"timestamp\":\"%s\"", timestamptz_to_str(txn->xact_time.commit_time));
 #else
@@ -2455,7 +2485,7 @@ pg_decode_write_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relat
 	{
 		appendStringInfoString(ctx->out, ",\"columns\":[");
 #if PG_VERSION_NUM >= 170000
-		pg_decode_write_tuple(ctx, relation, change->data.tp.newtuple, PGOUTPUTJSON_CHANGE, change->data.tp.newtuple->yb_is_omitted);
+		pg_decode_write_tuple(ctx, relation, change->data.tp.newtuple, PGOUTPUTJSON_CHANGE, change->data.tp.yb_new_is_omitted);
 #else
 		pg_decode_write_tuple(ctx, relation, &change->data.tp.newtuple->tuple, PGOUTPUTJSON_CHANGE, change->data.tp.newtuple->yb_is_omitted);
 #endif
@@ -2479,7 +2509,7 @@ pg_decode_write_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relat
 	{
 		appendStringInfoString(ctx->out, ",\"identity\":[");
 #if	PG_VERSION_NUM >= 170000
-		pg_decode_write_tuple(ctx, relation, change->data.tp.oldtuple, PGOUTPUTJSON_IDENTITY, change->data.tp.oldtuple->yb_is_omitted);
+		pg_decode_write_tuple(ctx, relation, change->data.tp.oldtuple, PGOUTPUTJSON_IDENTITY, NULL /* yb_is_omitted */ );
 #else
 		pg_decode_write_tuple(ctx, relation, &change->data.tp.oldtuple->tuple, PGOUTPUTJSON_IDENTITY, change->data.tp.oldtuple->yb_is_omitted);
 #endif
@@ -2516,7 +2546,7 @@ pg_decode_write_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relat
 					elog(DEBUG1, "REPLICA IDENTITY: obtain old tuple using new tuple");
 					appendStringInfoString(ctx->out, ",\"identity\":[");
 #if PG_VERSION_NUM >= 170000
-					pg_decode_write_tuple(ctx, relation, change->data.tp.newtuple, PGOUTPUTJSON_IDENTITY, change->data.tp.newtuple->yb_is_omitted);
+					pg_decode_write_tuple(ctx, relation, change->data.tp.newtuple, PGOUTPUTJSON_IDENTITY, change->data.tp.yb_new_is_omitted);
 #else
 					pg_decode_write_tuple(ctx, relation, &change->data.tp.newtuple->tuple, PGOUTPUTJSON_IDENTITY, change->data.tp.newtuple->yb_is_omitted);
 #endif
@@ -2548,9 +2578,9 @@ pg_decode_write_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relat
 		{
 #if PG_VERSION_NUM >= 170000
 			if (change->data.tp.oldtuple != NULL)
-				pg_decode_write_tuple(ctx, relation, change->data.tp.oldtuple, PGOUTPUTJSON_PK, change->data.tp.oldtuple->yb_is_omitted);
+				pg_decode_write_tuple(ctx, relation, change->data.tp.oldtuple, PGOUTPUTJSON_PK, NULL /* yb_is_omitted */ );
 			else
-				pg_decode_write_tuple(ctx, relation, change->data.tp.newtuple, PGOUTPUTJSON_PK, change->data.tp.newtuple->yb_is_omitted);
+				pg_decode_write_tuple(ctx, relation, change->data.tp.newtuple, PGOUTPUTJSON_PK, change->data.tp.yb_new_is_omitted);
 #else
 			if (change->data.tp.oldtuple != NULL)
 				pg_decode_write_tuple(ctx, relation, &change->data.tp.oldtuple->tuple, PGOUTPUTJSON_PK, change->data.tp.oldtuple->yb_is_omitted);
@@ -2785,7 +2815,10 @@ pg_decode_message_v2(LogicalDecodingContext *ctx, ReorderBufferTXN *txn,
 
 	if (data->include_timestamp)
 	{
-#if PG_VERSION_NUM >= 150000
+#if PG_VERSION_NUM >= 190000
+		if (transactional)
+			appendStringInfo(ctx->out, ",\"timestamp\":\"%s\"", timestamptz_to_str(txn->commit_time));
+#elif PG_VERSION_NUM >= 150000
 		if (transactional)
 			appendStringInfo(ctx->out, ",\"timestamp\":\"%s\"", timestamptz_to_str(txn->xact_time.commit_time));
 #else
@@ -2924,7 +2957,10 @@ static void pg_decode_truncate_v1(LogicalDecodingContext *ctx,
 	if (data->include_xids)
 		appendStringInfo(ctx->out, "%s%s%s\"xid\":%s%u,%s", data->ht, data->ht, data->ht, data->sp, txn->xid, data->nl);
 
-#if PG_VERSION_NUM >= 150000
+#if PG_VERSION_NUM >= 190000
+	if (data->include_timestamp)
+		appendStringInfo(ctx->out, "%s%s%s\"timestamp\":%s\"%s\",%s", data->ht, data->ht, data->ht, data->sp, timestamptz_to_str(txn->commit_time), data->nl);
+#elif PG_VERSION_NUM >= 150000
 	if (data->include_timestamp)
 		appendStringInfo(ctx->out, "%s%s%s\"timestamp\":%s\"%s\",%s", data->ht, data->ht, data->ht, data->sp, timestamptz_to_str(txn->xact_time.commit_time), data->nl);
 #else
@@ -3014,7 +3050,10 @@ static void pg_decode_truncate_v2(LogicalDecodingContext *ctx,
 		if (data->include_xids)
 			appendStringInfo(ctx->out, ",\"xid\":%u", txn->xid);
 
-#if PG_VERSION_NUM >= 150000
+#if PG_VERSION_NUM >= 190000
+		if (data->include_timestamp)
+			appendStringInfo(ctx->out, ",\"timestamp\":\"%s\"", timestamptz_to_str(txn->commit_time));
+#elif PG_VERSION_NUM >= 150000
 		if (data->include_timestamp)
 			appendStringInfo(ctx->out, ",\"timestamp\":\"%s\"", timestamptz_to_str(txn->xact_time.commit_time));
 #else

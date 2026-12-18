@@ -3,6 +3,7 @@
 package com.yugabyte.yw.commissioner.tasks.upgrade;
 
 import static com.yugabyte.yw.common.ApiUtils.getTestUserIntent;
+import static com.yugabyte.yw.models.TaskInfo.State.Failure;
 import static com.yugabyte.yw.models.TaskInfo.State.Success;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -11,6 +12,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
@@ -52,6 +54,7 @@ import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
+import com.yugabyte.yw.forms.AdditionalServicesStateData;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
@@ -72,8 +75,10 @@ import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
+import com.yugabyte.yw.models.helpers.StateTransitionDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.nodeagent.ConfigureServiceOutput;
+import io.ebean.DB;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -87,6 +92,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
@@ -849,6 +855,124 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
   }
 
   @Test
+  public void testRerunKeepsTheFailedAttemptsBeforeState() {
+    ImageBundle ociBundle = addOciNodes();
+    AtomicInteger replacements = new AtomicInteger();
+    doAnswer(
+            inv ->
+                replacements.incrementAndGet() > 1
+                    ? ShellResponse.create(1, "Failed to update the boot volume")
+                    : new ShellResponse())
+        .when(mockNodeManager)
+        .nodeCommand(eq(NodeCommandType.Replace_Root_Volume), any());
+    TaskInfo failedTask = submitOciOnlyUpgradeTask(ociBundle, false);
+    assertEquals(TaskInfo.State.Failure, failedTask.getTaskState());
+    Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    NodeDetails finished =
+        universe.getNodes().stream().filter(n -> n.machineImage != null).findFirst().get();
+    StateTransitionDetails firstCheckpoint = universe.getStateTransitionDetails();
+    assertNull(beforeNode(firstCheckpoint, finished.nodeName).machineImage);
+    // VMImageUpgrade can't be rolled back yet.
+    assertEquals(Boolean.FALSE, firstCheckpoint.getRollbackSupported());
+
+    // A new submission, not a retry, that fails too.
+    TaskInfo rerun = submitOciOnlyUpgradeTask(ociBundle, false);
+    assertEquals(TaskInfo.State.Failure, rerun.getTaskState());
+    universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    assertEquals(rerun.getUuid(), universe.getUniverseDetails().placementModificationTaskUuid);
+    assertNotNull(universe.getNode(finished.nodeName).machineImage);
+    StateTransitionDetails checkpoint = universe.getStateTransitionDetails();
+    assertNull(beforeNode(checkpoint, finished.nodeName).machineImage);
+    assertTrue(checkpoint.isRollbackSafe());
+    assertEquals(Boolean.FALSE, checkpoint.getRollbackSupported());
+  }
+
+  @Test
+  public void testRerunKeepsACheckpointFromAnOlderBuildWithoutTheMarker() {
+    ImageBundle ociBundle = addOciNodes();
+    AtomicInteger replacements = new AtomicInteger();
+    doAnswer(
+            inv ->
+                replacements.incrementAndGet() > 1
+                    ? ShellResponse.create(1, "Failed to update the boot volume")
+                    : new ShellResponse())
+        .when(mockNodeManager)
+        .nodeCommand(eq(NodeCommandType.Replace_Root_Volume), any());
+    assertEquals(TaskInfo.State.Failure, submitOciOnlyUpgradeTask(ociBundle, false).getTaskState());
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        u -> u.getStateTransitionDetails().setRollbackSupported(null));
+    int replacementsBeforeRerun = replacements.get();
+
+    TaskInfo rerun = submitOciOnlyUpgradeTask(ociBundle, false);
+    assertEquals(TaskInfo.State.Failure, rerun.getTaskState());
+    // It failed replacing a root volume, past the freeze.
+    assertTrue(replacements.get() > replacementsBeforeRerun);
+    assertNull(
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+            .getStateTransitionDetails()
+            .getRollbackSupported());
+  }
+
+  /**
+   * A rerun's capacity reservation runs after the failed attempt changed nodes, so its failure is
+   * not an auto-rollback: the rerun keeps the lock and the attempt's checkpoint.
+   */
+  @Test
+  public void testRerunFailingCapacityReservationKeepsTheCheckpoint() {
+    factory
+        .globalRuntimeConf()
+        .setValue(ProviderConfKeys.enableCapacityReservationAws.getKey(), "true");
+    factory.globalRuntimeConf().setValue("yb.task.capacity_reservation.max_retries", "1");
+    factory.globalRuntimeConf().setValue("yb.task.capacity_reservation.retry_delay_seconds", "0");
+    Region crRegion = prepareOsUpgradeUniverse(defaultProvider, ApiUtils.UTIL_INST_TYPE);
+    AtomicInteger replacements = new AtomicInteger();
+    doAnswer(
+            inv ->
+                replacements.incrementAndGet() > 1
+                    ? ShellResponse.create(1, "Failed to update the boot volume")
+                    : new ShellResponse())
+        .when(mockNodeManager)
+        .nodeCommand(eq(NodeCommandType.Replace_Root_Volume), any());
+    TaskInfo failedTask = submitOsUpgradeWithCapacityReservation(crRegion);
+    assertEquals(TaskInfo.State.Failure, failedTask.getTaskState());
+    defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    NodeDetails finished =
+        defaultUniverse.getNodes().stream().filter(n -> n.machineImage != null).findFirst().get();
+    assertNull(
+        beforeNode(defaultUniverse.getStateTransitionDetails(), finished.nodeName).machineImage);
+
+    doAnswer(
+            inv -> {
+              throw new RuntimeException("Insufficient capacity");
+            })
+        .when(cloudAPI)
+        .createCapacityReservation(
+            any(), anyString(), anyString(), anyString(), anyString(), any(Integer.class), any());
+    // A new submission, not a retry.
+    TaskInfo rerun = submitOsUpgradeWithCapacityReservation(crRegion);
+    assertEquals(TaskInfo.State.Failure, rerun.getTaskState());
+    assertTrue(
+        rerun.getSubTasks().stream()
+            .anyMatch(
+                t ->
+                    t.getTaskType() == TaskType.DoCapacityReservation
+                        && t.getTaskState() == TaskInfo.State.Failure));
+    Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    assertFalse(universe.getUniverseDetails().autoRollbackPerformed);
+    assertEquals(rerun.getUuid(), universe.getUniverseDetails().placementModificationTaskUuid);
+    assertNotNull(universe.getNode(finished.nodeName).machineImage);
+    assertNull(beforeNode(universe.getStateTransitionDetails(), finished.nodeName).machineImage);
+  }
+
+  private static NodeDetails beforeNode(StateTransitionDetails checkpoint, String nodeName) {
+    return checkpoint.getBeforeUniverseDetails().nodeDetailsSet.stream()
+        .filter(n -> n.nodeName.equals(nodeName))
+        .findFirst()
+        .get();
+  }
+
+  @Test
   public void testVMImageUpgradeOciRerunReusesMappingOfEarlierRerun() {
     ImageBundle ociBundle = addOciNodes();
     // A failed replacement leaves the node on its new root volume, without a node agent until a
@@ -1477,6 +1601,43 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
 
   @Test
   public void testVMImageUpgradeEnableEarlyoom() {
+    assertEarlyoomEnabledOnUpgrade(null, true);
+  }
+
+  @Test
+  public void testVMImageUpgradeEnablesEarlyoomOffByDefault() {
+    // As stored by a build without earlyoomDisabledByUser, for a universe created while
+    // enable_earlyoom_by_default was off.
+    ObjectNode stored = Json.newObject().put("earlyoomEnabled", false);
+    stored.set("earlyoomConfig", Json.newObject());
+    stored.putNull("perProviderConfig");
+    assertEarlyoomEnabledOnUpgrade(stored, true);
+  }
+
+  @Test
+  public void testVMImageUpgradeKeepsEarlyoomDisabledByUser() {
+    ObjectNode stored =
+        Json.newObject().put("earlyoomEnabled", false).put("earlyoomDisabledByUser", true);
+    stored.set("earlyoomConfig", Json.newObject());
+    stored.putNull("perProviderConfig");
+    assertEarlyoomEnabledOnUpgrade(stored, false);
+  }
+
+  // storedState is the additionalServicesStateData JSON in universe_details_json; null leaves it
+  // out. It is written to the column directly so the upgrade reads it the way an older build
+  // stored it.
+  private void assertEarlyoomEnabledOnUpgrade(ObjectNode storedState, boolean expectEnabled) {
+    ObjectNode details = (ObjectNode) Json.toJson(defaultUniverse.getUniverseDetails());
+    if (storedState == null) {
+      details.remove("additionalServicesStateData");
+    } else {
+      details.set("additionalServicesStateData", storedState);
+    }
+    DB.sqlUpdate("update universe set universe_details_json = :details where universe_uuid = :uuid")
+        .setParameter("details", Json.stringify(details))
+        .setParameter("uuid", defaultUniverse.getUniverseUUID())
+        .execute();
+    defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
     ImageBundleDetails ibDetails = new ImageBundleDetails();
     ibDetails.setArch(Architecture.x86_64);
     ImageBundleDetails.BundleInfo bundleInfoRegion1 = new ImageBundleDetails.BundleInfo();
@@ -1523,16 +1684,129 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
     TaskInfo taskInfo = submitTask(taskParams, defaultUniverse.getVersion());
     assertEquals(Success, taskInfo.getTaskState());
 
-    List<TaskInfo> subTasks = taskInfo.getSubTasks();
     long configureOOMTasks =
-        subTasks.stream()
+        taskInfo.getSubTasks().stream()
             .filter(t -> t.getTaskType() == TaskType.ConfigureOOMServiceOnNode)
             .count();
-    assertEquals(defaultUniverse.getNodes().size(), configureOOMTasks);
+    assertEquals(expectEnabled ? defaultUniverse.getNodes().size() : 0, configureOOMTasks);
     defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
-    assertNotNull(defaultUniverse.getUniverseDetails().additionalServicesStateData);
+    AdditionalServicesStateData finalState =
+        defaultUniverse.getUniverseDetails().additionalServicesStateData;
+    assertEquals(expectEnabled, finalState != null && finalState.isEarlyoomEnabled());
+  }
+
+  @Test
+  public void testVMImageUpgradeRemovesStaleLaunchKeyByDefault() {
+    assertEquals(defaultUniverse.getNodes().size(), countRemoveLaunchSshKeyTasks(null));
+  }
+
+  @Test
+  public void testVMImageUpgradeSkipsLaunchKeyRemovalWhenTurnedOff() {
+    assertEquals(0, countRemoveLaunchSshKeyTasks("false"));
+  }
+
+  @Test
+  public void testVMImageUpgradeFailsAfterFinishingWhenLaunchKeyRemovalFails() {
+    when(mockNodeAgentClient.maybeGetAndUpgrade(anyString()))
+        .thenReturn(Optional.of(new NodeAgent()));
+    when(mockNodeAgentClient.executeCommand(any(NodeAgent.class), anyList()))
+        .thenThrow(new RuntimeException("IMDS unreachable"));
+
+    TaskInfo taskInfo = runUpgradeWithLaunchKeyRemoval(null);
+
+    assertEquals(Failure, taskInfo.getTaskState());
+    List<TaskInfo> subTasks = taskInfo.getSubTasks();
     assertTrue(
-        defaultUniverse.getUniverseDetails().additionalServicesStateData.isEarlyoomEnabled());
+        subTasks.stream()
+            .anyMatch(
+                t ->
+                    t.getTaskType() == TaskType.RemoveLaunchSshKey && t.getTaskState() == Failure));
+    // The steps after the removal still ran.
+    assertTrue(
+        subTasks.stream()
+            .anyMatch(
+                t ->
+                    t.getTaskType() == TaskType.UniverseUpdateSucceeded
+                        && t.getTaskState() == Success));
+  }
+
+  private long countRemoveLaunchSshKeyTasks(String removeLaunchKey) {
+    TaskInfo taskInfo = runUpgradeWithLaunchKeyRemoval(removeLaunchKey);
+    assertEquals(Success, taskInfo.getTaskState());
+    return taskInfo.getSubTasks().stream()
+        .filter(t -> t.getTaskType() == TaskType.RemoveLaunchSshKey)
+        .count();
+  }
+
+  // removeLaunchKey sets the runtime config key on the provider; null keeps the default.
+  private TaskInfo runUpgradeWithLaunchKeyRemoval(String removeLaunchKey) {
+    if (removeLaunchKey != null) {
+      RuntimeConfigEntry.upsert(
+          defaultProvider,
+          ProviderConfKeys.removeStaleLaunchKeyOnVmImageUpgrade.getKey(),
+          removeLaunchKey);
+    }
+    when(mockNodeAgentClient.isClientEnabled(any(), any())).thenReturn(true);
+    ImageBundleDetails ibDetails = new ImageBundleDetails();
+    ibDetails.setArch(Architecture.x86_64);
+    ImageBundleDetails.BundleInfo bundleInfo = new ImageBundleDetails.BundleInfo();
+    bundleInfo.setYbImage("region-1-yb-image");
+    ibDetails.setRegions(ImmutableMap.of("region-1", bundleInfo));
+    ImageBundle bundle = ImageBundle.create(defaultProvider, "ib-1", ibDetails, true);
+
+    VMImageUpgradeParams taskParams = new VMImageUpgradeParams();
+    taskParams.clusters = defaultUniverse.getUniverseDetails().clusters;
+    taskParams.imageBundleUUID = bundle.getUuid();
+    for (AvailabilityZone az : List.of(az1, az2, az3)) {
+      when(mockNodeManager.nodeCommand(
+              eq(NodeCommandType.Create_Root_Volumes),
+              argThat(new CreateRootVolumesMatcher(az.getUuid()))))
+          .thenReturn(
+              ShellResponse.create(
+                  0,
+                  String.format(
+                      "{\"boot_disks_per_zone\":[\"root-volume-%s\"], "
+                          + "\"root_device_name\":\"/dev/sda1\"}",
+                      az.getCode())));
+    }
+
+    return submitTask(taskParams, defaultUniverse.getVersion());
+  }
+
+  @Test
+  public void testVMImageUpgradeReappliesFederatedIam() {
+    // One node is already on the target image, as after an earlier attempt re-imaged it.
+    String reimaged = defaultUniverse.getNodes().iterator().next().nodeName;
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        u -> u.getNode(reimaged).machineImage = "region-1-yb-image");
+    defaultUniverse = enableFederatedIam(defaultUniverse);
+    ImageBundleDetails ibDetails = new ImageBundleDetails();
+    ibDetails.setArch(Architecture.x86_64);
+    ImageBundleDetails.BundleInfo bundleInfo = new ImageBundleDetails.BundleInfo();
+    bundleInfo.setYbImage("region-1-yb-image");
+    ibDetails.setRegions(ImmutableMap.of("region-1", bundleInfo));
+    ImageBundle bundle = ImageBundle.create(defaultProvider, "ib-1", ibDetails, true);
+    VMImageUpgradeParams taskParams = new VMImageUpgradeParams();
+    taskParams.clusters = defaultUniverse.getUniverseDetails().clusters;
+    taskParams.machineImages = null;
+    taskParams.imageBundleUUID = bundle.getUuid();
+    for (AvailabilityZone az : Arrays.asList(az1, az2, az3)) {
+      when(mockNodeManager.nodeCommand(
+              eq(NodeCommandType.Create_Root_Volumes),
+              argThat(new CreateRootVolumesMatcher(az.getUuid()))))
+          .thenReturn(
+              ShellResponse.create(
+                  0,
+                  String.format(
+                      "{\"boot_disks_per_zone\":[\"root-volume-%s\"], "
+                          + "\"root_device_name\":\"/dev/sda1\"}",
+                      az.getCode())));
+    }
+    TaskInfo taskInfo = submitTask(taskParams, defaultUniverse.getVersion());
+    assertEquals(Success, taskInfo.getTaskState());
+    // Every node gets it again, including the one this run skipped for being on the image.
+    assertEquals(sortedNodeNames(defaultUniverse.getNodes()), federatedNodeNames(taskInfo));
   }
 
   @Test

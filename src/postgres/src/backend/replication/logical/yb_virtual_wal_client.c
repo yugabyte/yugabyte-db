@@ -158,6 +158,7 @@ static void AckFilteredOrSkippedTransactions(void);
 static XLogRecPtr CalculateRestartLSN(XLogRecPtr confirmed_flush);
 static void CleanupAckedTransactions(XLogRecPtr confirmed_flush);
 
+static bool YbIsInVirtualWalContext(MemoryContext context);
 static Oid *YBCGetTableOids(List *tables);
 static void YBCRefreshReplicaIdentities(Oid *table_oids, int num_tables);
 static void ValidateReplicaIdentities(Oid *table_oids, int num_tables);
@@ -285,10 +286,37 @@ YBCInitVirtualWal(List *yb_publication_names)
 		pfree(slot_hash_range);
 }
 
+/* Is context virtual_wal_context or one of its descendants? */
+static bool
+YbIsInVirtualWalContext(MemoryContext context)
+{
+	if (virtual_wal_context == NULL)
+		return false;
+
+	for (; context != NULL; context = context->parent)
+		if (context == virtual_wal_context)
+			return true;
+
+	return false;
+}
+
 void
 YBCDestroyVirtualWal()
 {
+	MemoryContext caller_context = CurrentMemoryContext;
+
 	YBCDestroyVirtualWalForCDC();
+
+	/*
+	 * On the error path CurrentMemoryContext can be inside the subtree being
+	 * freed: YBCReadRecord starts transactions while cached_records_context
+	 * is current, and the AbortCurrentTransaction in error recovery returns
+	 * to that context (AtCleanup_Memory restores priorContext).  Leave the
+	 * subtree before deleting it, and don't switch back into it afterwards.
+	 */
+	if (YbIsInVirtualWalContext(caller_context))
+		caller_context = TopMemoryContext;
+	MemoryContextSwitchTo(TopMemoryContext);
 
 	if (unacked_txn_list_context)
 		MemoryContextDelete(unacked_txn_list_context);
@@ -302,11 +330,14 @@ YBCDestroyVirtualWal()
 	if (virtual_wal_context)
 		MemoryContextDelete(virtual_wal_context);
 
+	/* A later destroy, e.g. from an error path, must not free these again. */
 	unacked_txn_list_context = NULL;
 	cached_records_context = NULL;
 	virtual_wal_context = NULL;
 	decode_record_context = NULL;
+	unacked_transactions = NIL;
 	aborted_subtxn_sets_context = NULL;
+
 	/*
 	 * Reset cached_records to avoid dangling pointer. The memory it pointed
 	 * to was freed when cached_records_context was deleted above.
@@ -325,6 +356,8 @@ YBCDestroyVirtualWal()
 
 	/* Reset catalog snapshot set by InitVirtualWal. */
 	YbResetVirtualWalCatalogSnapshot();
+
+	MemoryContextSwitchTo(caller_context);
 }
 
 static List *
@@ -351,7 +384,8 @@ YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables)
 		 * it targets all the tables present in the database and it uses
 		 * publish_via_partition_root = false (default).
 		 */
-		tables = GetAllTablesPublicationRelations(false /* pubviaroot */ );
+		tables = GetAllPublicationRelations(InvalidOid, RELKIND_RELATION,
+											false /* pubviaroot */ );
 		*yb_is_pub_all_tables = true;
 	}
 
@@ -787,7 +821,7 @@ PreProcessBeforeFetchingNextBatch()
 	int			microsecs;
 
 	/* Log the summary of time spent in processing the previous batch. */
-	if (log_min_messages <= DEBUG1 &&
+	if (log_min_messages[MyBackendType] <= DEBUG1 &&
 		last_getconsistentchanges_response_receipt_time != 0)
 	{
 		TimestampDifference(last_getconsistentchanges_response_receipt_time,
@@ -1025,7 +1059,8 @@ AckFilteredOrSkippedTransactions(void)
 	if (last_filtered_commit_lsn > confirmed_flush)
 	{
 		elog(DEBUG1,
-			 "Acking transactions filtered by the decoder upto commit_lsn %lu",
+			 "Acking transactions filtered by the decoder upto commit_lsn "
+			 UINT64_FORMAT,
 			 last_filtered_commit_lsn);
 		confirmed_flush = last_filtered_commit_lsn;
 	}
@@ -1045,7 +1080,8 @@ AckFilteredOrSkippedTransactions(void)
 
 	if (skipped_commit_lsn != InvalidXLogRecPtr)
 		elog(DEBUG1,
-			 "Acking transactions the client never received upto commit_lsn %lu",
+			 "Acking transactions the client never received upto commit_lsn "
+			 UINT64_FORMAT,
 			 skipped_commit_lsn);
 
 	if (confirmed_flush == slot_confirmed_flush)
@@ -1094,7 +1130,7 @@ YBCCalculatePersistAndGetRestartLSN(XLogRecPtr confirmed_flush)
 		return restart_lsn_hint;
 	}
 
-	elog(DEBUG1, "Updating confirmed_flush to %lu and restart_lsn_hint to %lu",
+	elog(DEBUG1, "Updating confirmed_flush to " UINT64_FORMAT " and restart_lsn_hint to " UINT64_FORMAT,
 		 confirmed_flush, restart_lsn_hint);
 
 	YBCUpdateAndPersistLSN(MyReplicationSlot->data.yb_stream_id,

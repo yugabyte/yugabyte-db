@@ -13,6 +13,7 @@ import com.yugabyte.yw.commissioner.tasks.KubernetesTaskBase.KubernetesPlacement
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.ConfigureNodeExporterTls;
+import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.helm.HelmUtils;
@@ -262,6 +263,46 @@ public class KubernetesUtil {
   private static Object getNested(Map<String, Object> values, String key, String subKey) {
     Object nested = values.get(key);
     return nested instanceof Map ? ((Map<String, Object>) nested).get(subKey) : null;
+  }
+
+  /**
+   * Whether a set of Helm values gives the tserver a readiness probe, decided as the chart's
+   * template does: tserver.customReadinessProbe when set, else tserver.readinessProbe.enabled, each
+   * true the way a Helm "if" sees it. A chart that predates the probe renders none, so this can say
+   * true for a probe that never appears, but never false for one that does.
+   */
+  public static boolean isTserverReadinessProbeEnabled(Map<String, Object> helmValues) {
+    return isHelmTrue(getNested(helmValues, "tserver", "customReadinessProbe"))
+        || isHelmTrue(getNested(getNestedMap(helmValues, "tserver"), "readinessProbe", "enabled"));
+  }
+
+  // Go template truth: false, 0, nil and empty strings, maps and lists are false.
+  private static boolean isHelmTrue(@Nullable Object value) {
+    if (value == null) {
+      return false;
+    }
+    if (value instanceof Boolean) {
+      return (Boolean) value;
+    }
+    if (value instanceof Number) {
+      return ((Number) value).doubleValue() != 0;
+    }
+    if (value instanceof CharSequence) {
+      return ((CharSequence) value).length() > 0;
+    }
+    if (value instanceof Map) {
+      return !((Map<?, ?>) value).isEmpty();
+    }
+    if (value instanceof Collection) {
+      return !((Collection<?>) value).isEmpty();
+    }
+    return true;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> getNestedMap(Map<String, Object> values, String key) {
+    Object nested = values.get(key);
+    return nested instanceof Map ? (Map<String, Object>) nested : Map.of();
   }
 
   // ToDo: Old k8s provider needs to be fixed, so that we can get
@@ -2047,5 +2088,112 @@ public class KubernetesUtil {
     Map<String, Object> podSecurityContext = new HashMap<>();
     podSecurityContext.put("enabled", true);
     return podSecurityContext;
+  }
+
+  /**
+   * Sets the tserver k8s resource spec of every cluster, and the master spec of the primary, from
+   * the cluster's instance type, replacing existing specs. Clusters without instance type are left
+   * untouched.
+   */
+  public static void initializeK8sNodeResourceSpecsFromInstanceType(
+      UniverseDefinitionTaskParams taskParams, RuntimeConfGetter runtimeConfGetter) {
+    initializeK8sNodeResourceSpecsFromInstanceType(
+        taskParams, true /* overwrite */, runtimeConfGetter);
+  }
+
+  /**
+   * Like {@link #initializeK8sNodeResourceSpecsFromInstanceType(UniverseDefinitionTaskParams,
+   * RuntimeConfGetter)}, but sets only specs that are unset, so explicitly requested specs are not
+   * replaced.
+   */
+  public static void fillMissingK8sNodeResourceSpecsFromInstanceType(
+      UniverseDefinitionTaskParams taskParams, RuntimeConfGetter runtimeConfGetter) {
+    initializeK8sNodeResourceSpecsFromInstanceType(
+        taskParams, false /* overwrite */, runtimeConfGetter);
+  }
+
+  private static void initializeK8sNodeResourceSpecsFromInstanceType(
+      UniverseDefinitionTaskParams taskParams,
+      boolean overwrite,
+      RuntimeConfGetter runtimeConfGetter) {
+    if (taskParams == null
+        || taskParams.clusters == null
+        || !Util.isKubernetesBasedUniverse(taskParams)) {
+      return;
+    }
+    for (Cluster cluster : taskParams.clusters) {
+      initializeK8sNodeResourceSpecsFromInstanceType(
+          cluster.clusterType, cluster.userIntent, overwrite, runtimeConfGetter);
+    }
+  }
+
+  public static void initializeK8sNodeResourceSpecsFromInstanceType(
+      ClusterType clusterType, UserIntent userIntent, RuntimeConfGetter runtimeConfGetter) {
+    initializeK8sNodeResourceSpecsFromInstanceType(
+        clusterType, userIntent, true /* overwrite */, runtimeConfGetter);
+  }
+
+  public static void fillMissingK8sNodeResourceSpecsFromInstanceType(
+      ClusterType clusterType, UserIntent userIntent, RuntimeConfGetter runtimeConfGetter) {
+    initializeK8sNodeResourceSpecsFromInstanceType(
+        clusterType, userIntent, false /* overwrite */, runtimeConfGetter);
+  }
+
+  public static void initializeK8sNodeResourceSpecsFromInstanceType(
+      ClusterType clusterType,
+      UserIntent userIntent,
+      boolean overwrite,
+      RuntimeConfGetter runtimeConfGetter) {
+    if (userIntent == null || !Util.isKubernetesBased(userIntent)) {
+      return;
+    }
+    if (!runtimeConfGetter.getGlobalConf(GlobalConfKeys.usek8sCustomResources)) {
+      return;
+    }
+    UUID providerUUID = Util.getSingleProviderUUID(userIntent);
+    ProviderInitializer pi = Util.providerInitializerForExistingIntent(userIntent, providerUUID);
+    Set<ServerType> serverTypes = new HashSet<>();
+    serverTypes.add(ServerType.TSERVER);
+    if (clusterType == ClusterType.PRIMARY) {
+      serverTypes.add(ServerType.MASTER);
+    }
+    for (ServerType serverType : serverTypes) {
+      if (!overwrite) {
+        UserIntent.K8SNodeResourceSpec existing =
+            serverType == ServerType.MASTER
+                ? userIntent.getMasterK8SNodeResourceSpec(providerUUID)
+                : userIntent.getTserverK8SNodeResourceSpec(providerUUID);
+        if (existing != null) {
+          continue;
+        }
+      }
+      // The PLAT-9690 added initialization from the instanceType only,
+      // masterInstanceType is ignored.
+      UserIntent.K8SNodeResourceSpec k8SNodeResourceSpec = initK8sResourceSpec(userIntent);
+      if (k8SNodeResourceSpec != null) {
+        pi.setNodeResourceSpec(k8SNodeResourceSpec, serverType);
+      }
+    }
+  }
+
+  // Currently it clears only the root level specs.
+  // Any AZ/Region level specs survive, but are ignored by EditKubernetesUniverse tasks anyway.
+  public static void clearK8sNodeResourceSpec(UserIntent userIntent, ServerType serverType) {
+    Util.providerInitializerForExistingIntent(userIntent, Util.getSingleProviderUUID(userIntent))
+        .setNodeResourceSpec(null, serverType);
+  }
+
+  public static UserIntent.K8SNodeResourceSpec initK8sResourceSpec(UserIntent userIntent) {
+    UUID providerUUID = Util.getSingleProviderUUID(userIntent);
+
+    String instanceTypeCode = userIntent.getBaseInstanceType(providerUUID);
+    if (instanceTypeCode == null) {
+      return null;
+    }
+    UserIntent.K8SNodeResourceSpec spec = new UserIntent.K8SNodeResourceSpec();
+    InstanceType instanceType = InstanceType.getOrBadRequest(providerUUID, instanceTypeCode);
+    spec.memoryGib = instanceType.getMemSizeGB();
+    spec.cpuCoreCount = instanceType.getNumCores();
+    return spec;
   }
 }
