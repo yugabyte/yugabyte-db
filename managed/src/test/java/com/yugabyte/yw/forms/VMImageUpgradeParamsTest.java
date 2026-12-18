@@ -147,6 +147,53 @@ public class VMImageUpgradeParamsTest extends FakeDBApplication {
   }
 
   @Test
+  public void testVerifyParamsValidatesImageBundlesOverMachineImages() {
+    // The task upgrades from imageBundles, so a valid machineImages must not stand in for them.
+    ImageBundle incompletePrimaryBundle = createImageBundle("primary-ib", "region-2");
+
+    VMImageUpgradeParams params = new VMImageUpgradeParams();
+    params.upgradeOption = UpgradeTaskParams.UpgradeOption.ROLLING_UPGRADE;
+    params.clusters = universe.getUniverseDetails().clusters;
+    params.machineImages =
+        Map.of(region1.getUuid(), "machine-image-1", region2.getUuid(), "machine-image-2");
+    params.imageBundles =
+        Arrays.asList(
+            new ImageBundleUpgradeInfo(
+                primaryClusterUuid, incompletePrimaryBundle.getUuid(), null));
+
+    PlatformServiceException ex =
+        assertThrows(PlatformServiceException.class, () -> params.verifyParams(universe, true));
+    assertTrue(
+        ex.getMessage(),
+        ex.getMessage().contains("Image Bundle primary-ib is missing the image for region"));
+  }
+
+  @Test
+  public void testVerifyParamsTakesImageBundleUUIDOverMachineImages() {
+    ImageBundleDetails ibDetails = new ImageBundleDetails();
+    ibDetails.setArch(Architecture.x86_64);
+    ibDetails.setRegions(
+        Map.of(
+            "region-1", new ImageBundleDetails.BundleInfo(),
+            "region-2", new ImageBundleDetails.BundleInfo()));
+    ImageBundle bundle = ImageBundle.create(provider, "ib", ibDetails, true);
+
+    VMImageUpgradeParams params = new VMImageUpgradeParams();
+    params.upgradeOption = UpgradeTaskParams.UpgradeOption.ROLLING_UPGRADE;
+    params.clusters = universe.getUniverseDetails().clusters;
+    params.machineImages =
+        Map.of(region1.getUuid(), "machine-image-1", region2.getUuid(), "machine-image-2");
+    params.imageBundleUUID = bundle.getUuid();
+    params.verifyParams(universe, true);
+
+    // VMImageUpgrade reads the images from imageBundles once it has entries.
+    assertEquals(2, params.imageBundles.size());
+    assertTrue(
+        params.imageBundles.stream()
+            .allMatch(ib -> bundle.getUuid().equals(ib.getImageBundleUuid())));
+  }
+
+  @Test
   public void testVerifyParamsAcceptsOciPrimaryUniverse() {
     Universe ociUniverse = createOciUniverse();
     UserIntent ociIntent = ociUniverse.getUniverseDetails().getPrimaryCluster().userIntent;

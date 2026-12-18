@@ -3,11 +3,11 @@ package com.yugabyte.yw.commissioner.tasks.subtasks;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.forms.VMImageUpgradeParams.ImageBundleUpgradeInfo;
+import com.yugabyte.yw.models.ImageBundle;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Universe.UniverseUpdater;
-import com.yugabyte.yw.models.helpers.NodeDetails;
-import java.util.HashMap;
-import java.util.Map;
+import java.util.List;
 import java.util.UUID;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
@@ -21,7 +21,7 @@ public class UpdateClusterUserIntent extends UniverseTaskBase {
   }
 
   public static class Params extends UniverseDefinitionTaskParams {
-    public Map<String, UUID> nodeToImageBundleMap;
+    public List<ImageBundleUpgradeInfo> imageBundles;
   }
 
   protected Params taskParams() {
@@ -37,22 +37,6 @@ public class UpdateClusterUserIntent extends UniverseTaskBase {
   public void run() {
     try {
       log.info("Running {}", getName());
-      Map<UUID, Map<UUID, UUID>> bundleMapByClusterUUID = new HashMap<>();
-      Universe universe = getUniverse();
-
-      taskParams()
-          .nodeToImageBundleMap
-          .forEach(
-              (nodeName, imageBundleUUID) -> {
-                NodeDetails node = universe.getNode(nodeName);
-                UniverseDefinitionTaskParams.Cluster cluster =
-                    universe.getCluster(node.placementUuid);
-                Map<UUID, UUID> bundleMap =
-                    bundleMapByClusterUUID.computeIfAbsent(cluster.uuid, x -> new HashMap<>());
-                UUID providerUUID = cluster.getProviderUUIDForNode(node);
-                bundleMap.put(providerUUID, imageBundleUUID);
-              });
-
       // Create the update lambda.
       UniverseUpdater updater =
           new UniverseUpdater() {
@@ -67,18 +51,25 @@ public class UpdateClusterUserIntent extends UniverseTaskBase {
                 throw new RuntimeException(errMsg);
               }
 
-              universeDetails.clusters.forEach(
-                  (cluster) -> {
-                    Map<UUID, UUID> bundleMap =
-                        bundleMapByClusterUUID.getOrDefault(cluster.uuid, new HashMap<>());
-                    bundleMap.forEach(
-                        (providerUUID, imageBundleUUID) -> {
-                          // Update the imageBundle reference for the cluster in which node
-                          // is provisioned.
-                          cluster.userIntent.setProviderImageBundleUUID(
-                              providerUUID, imageBundleUUID);
-                        });
-                  });
+              for (ImageBundleUpgradeInfo info : taskParams().imageBundles) {
+                UniverseDefinitionTaskParams.Cluster cluster =
+                    universeDetails.getClusterByUuid(info.getClusterUuid());
+                if (cluster == null) {
+                  // Should not happen since we fill the taskParams().imageBundles based on
+                  // cluster ids.
+                  throw new IllegalStateException(
+                      "Cluster " + info.getClusterUuid() + " not found");
+                }
+                UUID providerUUID =
+                    ImageBundle.getOrBadRequest(info.getImageBundleUuid()).getProvider().getUuid();
+                if (!cluster.userIntent.getAllProviderUUIDs().contains(providerUUID)) {
+                  // Should not happen since we validate that in VMImageUpgradeParams.
+                  throw new IllegalStateException(
+                      "Provider " + providerUUID + " is not in cluster " + cluster.uuid);
+                }
+                cluster.userIntent.setProviderImageBundleUUID(
+                    providerUUID, info.getImageBundleUuid());
+              }
               universe.setUniverseDetails(universeDetails);
             }
           };
