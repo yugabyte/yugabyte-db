@@ -74,7 +74,8 @@ wal_level=logical and max_logical_replication_workers >= 6.
 Flags that matter
 -----------------
 
-Each of these fails as a hang rather than an error.
+Missing, most of these show up as a hang rather than an error; the last is a
+debug-build crash.
 
 The publisher's replica identity is set by the tserver gflag
 ysql_yb_default_replica_identity as well as the GUC yb_default_replica_identity.

@@ -218,6 +218,9 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSubscriptionLifecy
 
   @Before
   public void startPublisherBefore() throws Exception {
+    // A setup failure fails the test too, so cleanUpAfter drops a half-started publisher rather
+    // than hand it to every later test.
+    lastTestSucceeded = false;
     if (publisherCluster != null) {
       return;
     }
@@ -288,12 +291,13 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSubscriptionLifecy
   protected static List<Object[]> discoverTapTests() {
     TreeSet<String> names = new TreeSet<>();
     File dir = new File(PG_TAP_DIR, "t");
-    File[] files = dir.listFiles((d, n) -> n.endsWith(".pl") && !n.startsWith("yb.port."));
+    File[] files = dir.listFiles((d, n) -> n.endsWith(".pl"));
     if (files == null) {
       throw new IllegalStateException("No TAP tests found in " + dir);
     }
+    // A port goes by its upstream file's name, with or without that file beside it.
     for (File f : files) {
-      names.add(f.getName().replaceFirst("\\.pl$", ""));
+      names.add(f.getName().replaceFirst("^yb\\.port\\.", "").replaceFirst("\\.pl$", ""));
     }
     List<Object[]> params = new ArrayList<>();
     for (String name : names) {

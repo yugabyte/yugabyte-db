@@ -22,7 +22,9 @@
 #    insensitive).  Unlike the per-line rule for .sql and .spec ports, one
 #    marker per hunk is enough, and a hunk that only adds braces and blank lines
 #    needs none: wrapping upstream lines in a SKIP or TODO block adds a closing
-#    brace that cannot carry one.
+#    brace that cannot carry one.  A hunk that only removes upstream lines has
+#    no line to carry one: leave a "# YB: ..." comment in their place, which
+#    makes it a change hunk.
 # 2. A line whose only change is whitespace must not start inside a string
 #    literal in upstream: re-indenting the continuation lines of a multi-line
 #    string changes the string, and with it what a test expects.
