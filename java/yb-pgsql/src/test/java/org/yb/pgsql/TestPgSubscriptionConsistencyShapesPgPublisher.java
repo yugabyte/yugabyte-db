@@ -22,18 +22,12 @@ import org.yb.YBParameterizedTestRunner;
 public class TestPgSubscriptionConsistencyShapesPgPublisher
     extends TestPgSubscriptionConsistencyShapes {
 
-  public TestPgSubscriptionConsistencyShapesPgPublisher(String replicaIdentity,
-                                                       boolean bufferWrites) {
-    super(replicaIdentity, bufferWrites);
+  public TestPgSubscriptionConsistencyShapesPgPublisher(String replicaIdentity, String applyMode) {
+    super(true, replicaIdentity, applyMode);
   }
 
-  @Parameterized.Parameters(name = "{0}_buffer_{1}")
-  public static List<Object[]> modes() {
-    return postgresModes();
-  }
-
-  @Override
-  protected boolean postgresPublisher() {
-    return true;
+  @Parameterized.Parameters(name = "{0}_{1}")
+  public static List<Object[]> consistencyParameters() {
+    return pgPublisherParameters();
   }
 }

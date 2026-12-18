@@ -24,10 +24,16 @@ import org.yb.YBParameterizedTestRunner;
  * subscription's changes to all of them arrive interleaved from it.
  */
 @RunWith(value = YBParameterizedTestRunner.class)
-public class TestPgSubscriptionConsistencyColocated extends BasePgSubscriptionConsistencyTest {
+public class TestPgSubscriptionConsistencyColocated
+    extends BasePgSubscriptionSchemaConsistencyTest {
 
-  public TestPgSubscriptionConsistencyColocated(String replicaIdentity, boolean bufferWrites) {
-    super(replicaIdentity, bufferWrites);
+  public TestPgSubscriptionConsistencyColocated(String replicaIdentity, String applyMode) {
+    super(replicaIdentity, applyMode);
+  }
+
+  protected TestPgSubscriptionConsistencyColocated(boolean pgPublisher, String replicaIdentity,
+                                                   String applyMode) {
+    super(pgPublisher, replicaIdentity, applyMode);
   }
 
   @Override
