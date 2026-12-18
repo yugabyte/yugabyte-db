@@ -4330,6 +4330,7 @@
           "databaseVersionRequired": "Database version is required",
           "providerLimitReachedTitle": "Provider limit reached",
           "providerLimitReachedBody": "You can select up to 3 providers. Deselect one to select another.",
+          "spanNeedsMultipleProviders": "'Span across providers' requires atleast two providers",
           "kubernetesNotSupportedMulti": "Provider not supported. Kubernetes isn’t available for multi-provider universes."
         }
       },

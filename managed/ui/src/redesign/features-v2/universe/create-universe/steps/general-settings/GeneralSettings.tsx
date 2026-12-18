@@ -38,6 +38,7 @@ import {
   CREATE_UNIVERSE_PROVIDERS_QUERY_KEY,
   fetchCreateUniverseDbVersions,
   fetchCreateUniverseProviders,
+  getOrderedCloudOptions,
   transformDbVersionQueryData
 } from '../../helpers/generalSettingsDefaults';
 import { GeneralSettingsValidationSchema } from './ValidationSchema';
@@ -168,14 +169,17 @@ export const GeneralSettings = forwardRef<StepsRef>((_, forwardRef) => {
     if (methods.getValues(UNIVERSE_NAME)) methods.trigger(UNIVERSE_NAME);
   }, [providerSetKey, methods]);
 
-  // The library span toggle cannot be disabled. Kubernetes stays single-cloud.
+  // The library span toggle cannot be disabled. Kubernetes stays single-cloud: turning span on
+  // moves a Kubernetes selection to the first non-Kubernetes provider.
   useEffect(() => {
     if (!Array.isArray(cloud) || !includesKubernetesCloud(cloud)) return;
     const rest = cloud.filter((code) => code && code !== CloudType.kubernetes);
-    methods.setValue(CLOUD, rest.length ? rest : cloud.find(Boolean) ?? '', {
-      shouldValidate: true
-    });
-  }, [cloud, methods]);
+    const firstNonK8s = getOrderedCloudOptions(providers).clouds.find(
+      (option) => option.value !== CloudType.kubernetes
+    )?.value;
+    const next = rest.length ? rest : firstNonK8s ? [firstNonK8s] : cloud.find(Boolean) ?? '';
+    methods.setValue(CLOUD, next, { shouldValidate: true });
+  }, [cloud, methods, providers]);
 
   return (
     <FormProvider {...methods}>

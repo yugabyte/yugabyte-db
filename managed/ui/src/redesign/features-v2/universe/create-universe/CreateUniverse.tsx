@@ -13,7 +13,7 @@ import { useSelector } from 'react-redux';
 import { useMethods } from 'react-use';
 import { useQuery } from 'react-query';
 import { useTranslation } from 'react-i18next';
-import { YBMultiLevelStepper, mui, yba } from '@yugabyte-ui-library/core';
+import { YBMultiLevelStepper, YBTooltip, mui, yba } from '@yugabyte-ui-library/core';
 import { YBLoadingCircleIcon } from '@app/components/common/indicators';
 import { CreateUniverseBreadCrumb } from './CreateUniverseBreadCrumb';
 import AuthenticatedArea from '@app/pages/AuthenticatedArea';
@@ -44,7 +44,8 @@ import Close from '../../../assets/close rounded.svg';
 import { CircularProgress } from '@material-ui/core';
 import {
   getPrimaryProvider,
-  isMultiProvider
+  isMultiProvider,
+  isSpanWithoutMultipleProviders
 } from './helpers/providerConfigurations';
 import { areAllProvidersInstanceConfigured } from './helpers/instanceByProvider';
 
@@ -121,6 +122,10 @@ export function CreateUniverse() {
       instanceByProvider,
       !!nodesAvailabilitySettings?.useDedicatedNodes
     );
+  const spanNeedsMoreProviders =
+    activeStep === CreateUniverseSteps.GENERAL_SETTINGS &&
+    enableMultiProviderUi &&
+    isSpanWithoutMultipleProviders(generalSettings);
   const steps = useMemo(() => getCreateUniverseSteps(t, resilienceType, isK8s, false), [
     t,
     resilienceType,
@@ -269,18 +274,31 @@ export function CreateUniverse() {
                         >
                           {t('back', { keyPrefix: 'common' })}
                         </YBButton>
-                        <YBButton
-                          onClick={() => {
-                            void runStepNavigation(() => currentStepRef.current?.onNext());
-                          }}
-                          disabled={isNavigating || multiHardwareIncomplete}
-                          endIcon={isNavigating ? <CircularProgress size={12} /> : undefined}
-                          variant="ybaPrimary"
-                          size="large"
-                          dataTestId="create-universe-next-button"
+                        <YBTooltip
+                          title={
+                            spanNeedsMoreProviders
+                              ? t('errMsg.spanNeedsMultipleProviders', {
+                                  keyPrefix: 'createUniverseV2.generalSettings'
+                                })
+                              : ''
+                          }
                         >
-                          {getButtonLabel(activeStep)}
-                        </YBButton>
+                          {/* span lets the tooltip receive hover events from a disabled button */}
+                          <span>
+                            <YBButton
+                              onClick={() => {
+                                void runStepNavigation(() => currentStepRef.current?.onNext());
+                              }}
+                              disabled={isNavigating || multiHardwareIncomplete || spanNeedsMoreProviders}
+                              endIcon={isNavigating ? <CircularProgress size={12} /> : undefined}
+                              variant="ybaPrimary"
+                              size="large"
+                              dataTestId="create-universe-next-button"
+                            >
+                              {getButtonLabel(activeStep)}
+                            </YBButton>
+                          </span>
+                        </YBTooltip>
                       </Grid>
                     </Grid>
                   </Box>

@@ -42,6 +42,15 @@ export function isMultiProvider(
   return getProviderConfigurations(generalSettings).length >= 2;
 }
 
+/** "Span across providers" is on (cloud is an array) but fewer than 2 providers are selected. */
+export function isSpanWithoutMultipleProviders(
+  generalSettings?: Pick<GeneralSettingsProps, 'providerConfigurations' | 'cloud'> | null
+): boolean {
+  return (
+    Array.isArray(generalSettings?.cloud) && getProviderConfigurations(generalSettings).length < 2
+  );
+}
+
 export function providerCountBand(count: number): 'single' | 'multi' {
   return count >= 2 ? 'multi' : 'single';
 }
@@ -51,7 +60,9 @@ export function crossedProviderCountBoundary(previousCount: number, nextCount: n
   return providerCountBand(previousCount) !== providerCountBand(nextCount);
 }
 
-export function includesKubernetesCloud(cloud: GeneralSettingsProps['cloud'] | null | undefined): boolean {
+export function includesKubernetesCloud(
+  cloud: GeneralSettingsProps['cloud'] | null | undefined
+): boolean {
   return cloudCodes(cloud).includes(CloudType.kubernetes);
 }
 
