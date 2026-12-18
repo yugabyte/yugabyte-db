@@ -2042,12 +2042,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
                   taskParams().useNewHelmNamingStyle,
                   isReadOnlyCluster);
           for (NodeDetails pod : pods) {
-            // A node name is its pod's hostname without the helm full name, plus the AZ and read
-            // replica suffixes (see POD_INFO).
-            String hostname =
-                helmFullName
-                    + StringUtils.substringBefore(
-                        StringUtils.removeEnd(pod.nodeName, Universe.READONLY), "_");
+            String hostname = KubernetesUtil.getPodHostname(pod.nodeName, helmFullName);
             NodeDetails tserver = new NodeDetails();
             tserver.nodeName = pod.nodeName;
             tserver.azUuid = azUuid;

@@ -1984,6 +1984,18 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
    * the given position, which must be before MarkRollbackUnsafe.
    */
   private TaskInfo abortExpandAt(ToIntFunction<UUID> abortPosition) throws InterruptedException {
+    TaskInfo failedEdit = abortExpandAtAnyPosition(abortPosition);
+    Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    assertTrue(universe.getStateTransitionDetails().isRollbackSafe());
+    return failedEdit;
+  }
+
+  /**
+   * Expands the single-AZ universe from 3 to 5 tservers and aborts the edit before the subtask at
+   * the given position.
+   */
+  private TaskInfo abortExpandAtAnyPosition(ToIntFunction<UUID> abortPosition)
+      throws InterruptedException {
     when(mockKubernetesManager.getPodInfos(any(), any(), any())).thenReturn(rollbackPods(5));
     TaskInfo failedEdit;
     try {
@@ -2000,8 +2012,6 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
       clearAbortOrPausePositions();
     }
     assertEquals(Aborted, failedEdit.getTaskState());
-    Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
-    assertTrue(universe.getStateTransitionDetails().isRollbackSafe());
     return failedEdit;
   }
 
@@ -2119,6 +2129,64 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     assertEquals(
         ImmutableSet.of("yb-tserver-3", "yb-tserver-4"),
         blacklistHosts(blacklists.get(1), "removeNodes").keySet());
+  }
+
+  @Test
+  public void testExpandWithDiskResizeDoesNotBlacklistTheAddedTservers()
+      throws InterruptedException {
+    setupUniverseSingleAZ(/* Create Masters */ true);
+    when(mockKubernetesManager.getPodInfos(any(), any(), any())).thenReturn(rollbackPods(5));
+    UniverseDefinitionTaskParams params = expandParams(5);
+    TestUtils.updateDeviceInfo(
+        params.getPrimaryCluster().userIntent, ServerType.TSERVER, d -> d.volumeSize += 10);
+    TaskInfo edit = waitForTask(commissioner.submit(TaskType.EditKubernetesUniverse, params));
+    assertEquals(describeFailure(edit), Success, edit.getTaskState());
+
+    // The disk resize crosses the rollback checkpoint before the new pods start.
+    List<TaskInfo> plan = plan(edit);
+    int checkpoint = subtasks(plan, TaskType.MarkRollbackUnsafe, p -> true).get(0).getPosition();
+    assertTrue(checkpoint < helmUpgrades(plan).get(0).getPosition());
+    List<TaskInfo> blacklists = subtasks(plan, TaskType.ModifyBlackList, p -> true);
+    assertEquals(1, blacklists.size());
+    assertEquals(Collections.emptyMap(), blacklistHosts(blacklists.get(0), "addNodes"));
+  }
+
+  @Test
+  public void testRetryPastTheRollbackCheckpointDoesNotBlacklistTheAddedTservers()
+      throws Exception {
+    setupUniverseSingleAZ(/* Create Masters */ true);
+    // The first attempt stops after the checkpoint, before it takes the new tservers off the
+    // blacklist.
+    TaskInfo failedEdit =
+        abortExpandAtAnyPosition(
+            uuid ->
+                subtasks(plan(TaskInfo.getOrBadRequest(uuid)), TaskType.ModifyBlackList, p -> true)
+                    .get(1)
+                    .getPosition());
+    Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    assertFalse(universe.getStateTransitionDetails().isRollbackSafe());
+    // Neither new tserver is reported live, so only the checkpoint keeps them off the blacklist.
+    mockLiveTservers(
+        universe.getTServers().stream()
+            .filter(n -> !n.nodeName.equals("yb-tserver-3") && !n.nodeName.equals("yb-tserver-4"))
+            .map(n -> n.cloudInfo.private_ip)
+            .toArray(String[]::new));
+
+    UniverseDefinitionTaskParams retryParams =
+        Json.fromJson(
+            TaskInfo.getOrBadRequest(failedEdit.getUuid()).getTaskParams(),
+            UniverseDefinitionTaskParams.class);
+    retryParams.setPreviousTaskUUID(failedEdit.getUuid());
+    TaskInfo retry = waitForTask(commissioner.submit(TaskType.EditKubernetesUniverse, retryParams));
+    assertEquals(describeFailure(retry), Success, retry.getTaskState());
+
+    // The retry still clears the entries the first attempt left.
+    List<TaskInfo> blacklists = subtasks(plan(retry), TaskType.ModifyBlackList, p -> true);
+    assertEquals(1, blacklists.size());
+    assertEquals(Collections.emptyMap(), blacklistHosts(blacklists.get(0), "addNodes"));
+    assertEquals(
+        ImmutableSet.of("yb-tserver-3", "yb-tserver-4"),
+        blacklistHosts(blacklists.get(0), "removeNodes").keySet());
   }
 
   /**

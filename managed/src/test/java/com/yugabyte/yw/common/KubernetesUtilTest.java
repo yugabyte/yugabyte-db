@@ -729,6 +729,38 @@ public class KubernetesUtilTest extends FakeDBApplication {
     assertFalse(KubernetesUtil.isNonRootDbByDefault("2.29.0.0-b603"));
   }
 
+  @Test
+  public void testGetPodHostnameReversesTheNodeName() {
+    for (boolean isMultiAz : new boolean[] {false, true}) {
+      for (boolean isReadCluster : new boolean[] {false, true}) {
+        for (ServerType serverType : new ServerType[] {ServerType.MASTER, ServerType.TSERVER}) {
+          for (int stsIndex : new int[] {0, 1}) {
+            String helmFullName =
+                KubernetesUtil.getHelmFullNameWithSuffix(
+                    isMultiAz, "yb-admin-u1", "u1", "az-1", true, isReadCluster);
+            String nodeName =
+                KubernetesUtil.getKubernetesNodeName(
+                        2, "az-1", serverType, isMultiAz, isReadCluster, stsIndex)
+                    .nodeName;
+            assertEquals(
+                nodeName,
+                KubernetesUtil.getPodName(
+                    2,
+                    "az-1",
+                    serverType,
+                    "yb-admin-u1",
+                    isMultiAz,
+                    true,
+                    "u1",
+                    isReadCluster,
+                    stsIndex),
+                KubernetesUtil.getPodHostname(nodeName, helmFullName));
+          }
+        }
+      }
+    }
+  }
+
   private Map<String, Object> securityContextValues(
       Boolean podEnabled,
       Object podRunAsUser,

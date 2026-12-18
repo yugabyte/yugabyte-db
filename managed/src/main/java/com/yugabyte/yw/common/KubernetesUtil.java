@@ -1031,7 +1031,8 @@ public class KubernetesUtil {
   // TODO(bhavin192): should we just override the getNodeName from
   // UniverseDefinitionTaskBase?
   /*
-  Returns the NodeDetails of the pod that we need to wait for.
+  Returns the NodeDetails of the pod that we need to wait for. getPodHostname reverses the node
+  name, so a change to its format must change getPodHostname too.
   */
   public static NodeDetails getKubernetesNodeName(
       int partition,
@@ -1050,6 +1051,15 @@ public class KubernetesUtil {
     NodeDetails node = new NodeDetails();
     node.nodeName = nodeName;
     return node;
+  }
+
+  /**
+   * The hostname of the pod a {@link #getKubernetesNodeName} node name names: the helm full name
+   * followed by the node name without its AZ and read replica suffixes.
+   */
+  public static String getPodHostname(String nodeName, String helmFullNameWithSuffix) {
+    return helmFullNameWithSuffix
+        + StringUtils.substringBefore(StringUtils.removeEnd(nodeName, Universe.READONLY), "_");
   }
 
   public static boolean shouldConfigureNamespacedService(

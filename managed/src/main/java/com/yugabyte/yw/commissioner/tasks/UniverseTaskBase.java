@@ -1867,6 +1867,15 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     markRollbackUnsafeAdded = true;
   }
 
+  /**
+   * Whether the subtasks queued from here on run past the rollback checkpoint: this build already
+   * queued it, or an earlier attempt of this task crossed it.
+   */
+  protected boolean isPastRollbackCheckpoint(Universe universe) {
+    StateTransitionDetails details = universe.getStateTransitionDetails();
+    return markRollbackUnsafeAdded || (details != null && !details.isRollbackSafe());
+  }
+
   protected SubTaskGroup createRestoreUniverseDetailsFromDeltaTask(
       StateTransitionDetails stateTransitionDetails) {
     SubTaskGroup subTaskGroup =
