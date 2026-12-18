@@ -30,7 +30,6 @@ import com.yugabyte.yw.commissioner.UniverseArchitectureBackfill;
 import com.yugabyte.yw.commissioner.UpdateProviderMetadata;
 import com.yugabyte.yw.commissioner.XClusterScheduler;
 import com.yugabyte.yw.commissioner.YbcUpgrade;
-import com.yugabyte.yw.common.aeon.AeonIngestKeyRotator;
 import com.yugabyte.yw.common.alerts.AlertConfigurationService;
 import com.yugabyte.yw.common.alerts.AlertConfigurationWriter;
 import com.yugabyte.yw.common.alerts.AlertDestinationService;
@@ -152,7 +151,6 @@ public class AppInit {
       RoleBindingUtil roleBindingUtil,
       SlowQueriesAggregator slowQueriesAggregator,
       PACollectorSync paCollectorSync,
-      AeonIngestKeyRotator aeonIngestKeyRotator,
       SettableRuntimeConfigFactory sConfigFactory,
       LegacyLogArchiveCleanup legacyLogArchiveCleanup,
       CustomCAStoreManager customCAStoreManager)
@@ -396,7 +394,6 @@ public class AppInit {
         CertificateHelper.createChecksums();
 
         paCollectorSync.start();
-        aeonIngestKeyRotator.start();
 
         long elapsed = (System.currentTimeMillis() - startupTime) / 1000;
         String elapsedStr = String.valueOf(elapsed);

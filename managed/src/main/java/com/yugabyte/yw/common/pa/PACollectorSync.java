@@ -27,6 +27,7 @@ import com.yugabyte.yw.models.rbac.ResourceGroup;
 import com.yugabyte.yw.models.rbac.Role;
 import com.yugabyte.yw.models.rbac.RoleBinding.RoleBindingType;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -388,6 +389,26 @@ public class PACollectorSync {
       return;
     }
 
+    List<PACollector> collectors =
+        perfAdvisorService.list(
+            PACollectorFilter.builder().customerUuid(customer.getUuid()).build());
+
+    // Aeon integrations' keys first, so a key minted now goes out with this tick's pushes. What
+    // goes
+    // wrong for an integration is collected here and reported once per tick.
+    Map<UUID, String> integrationErrors = new HashMap<>();
+    List<AeonIntegration> integrations = new ArrayList<>();
+    for (AeonIntegration integration : aeonIntegrationService.list(customer.getUuid())) {
+      try {
+        integrations.add(aeonIntegrationService.rotateIfDue(integration));
+      } catch (Exception e) {
+        log.warn("Failed to mint an ingest key for Aeon integration {}", integration.getUuid(), e);
+        integrationErrors.put(
+            integration.getUuid(), AeonIntegrationService.describe(e, integration));
+        integrations.add(integration);
+      }
+    }
+
     Map<UUID, Destination> byUuid = new HashMap<>();
     for (PerfAdvisorEndpoint endpoint : endpointService.list(customer.getUuid())) {
       byUuid.put(
@@ -398,7 +419,8 @@ public class PACollectorSync {
               collector -> endpointService.push(collector, endpoint),
               collector -> endpointService.removeIfUnused(collector, endpoint.getUuid())));
     }
-    for (AeonIntegration integration : aeonIntegrationService.list(customer.getUuid())) {
+    // Integrations being deleted included, so the pass below still recognizes them as this YBA's.
+    for (AeonIntegration integration : integrations) {
       byUuid.put(
           integration.getUuid(),
           new Destination(
@@ -410,9 +432,7 @@ public class PACollectorSync {
     }
 
     Set<Universe> universes = Universe.getAllWithoutResources(customer);
-    for (PACollector collector :
-        perfAdvisorService.list(
-            PACollectorFilter.builder().customerUuid(customer.getUuid()).build())) {
+    for (PACollector collector : collectors) {
       Set<UUID> needed = new HashSet<>();
       for (Universe universe : universes) {
         if (!collector.getUuid().equals(universe.getUniverseDetails().getPaCollectorUuid())) {
@@ -458,6 +478,12 @@ public class PACollectorSync {
               destinationUuid,
               collector.getUuid(),
               e);
+          integrationErrors.putIfAbsent(
+              destinationUuid,
+              "Could not give the integration to Perf Advisor Collector "
+                  + collector.getPaUrl()
+                  + ": "
+                  + e.getMessage());
         }
       }
 
@@ -470,6 +496,26 @@ public class PACollectorSync {
       } catch (Exception e) {
         log.warn("Failed to reconcile export configs on collector {}", collector.getUuid(), e);
       }
+    }
+
+    for (AeonIntegration integration : integrations) {
+      UUID uuid = integration.getUuid();
+      try {
+        if (integration.isDeleting()) {
+          aeonIntegrationService.finishDelete(integration, collectors);
+          lastSynced.keySet().removeIf(key -> key.endpointUuid().equals(uuid));
+          continue;
+        }
+        // No failed push this tick means every collector using the integration has its current
+        // key, so the older ones can go.
+        if (!integrationErrors.containsKey(uuid)) {
+          aeonIntegrationService.revokeRetiredKeys(integration);
+        }
+      } catch (Exception e) {
+        log.warn("Failed to bring Aeon integration {} up to date", uuid, e);
+        integrationErrors.putIfAbsent(uuid, AeonIntegrationService.describe(e, integration));
+      }
+      aeonIntegrationService.reportStatus(integration, integrationErrors.get(uuid));
     }
   }
 

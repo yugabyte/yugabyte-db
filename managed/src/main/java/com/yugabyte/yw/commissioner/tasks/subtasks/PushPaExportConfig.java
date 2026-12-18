@@ -79,7 +79,7 @@ public class PushPaExportConfig extends UniverseTaskBase {
           perfAdvisorService.getOrBadRequest(customer.getUuid(), taskParams().paCollectorUuid);
       if (taskParams().aeonIntegrationUuid != null) {
         AeonIntegration integration =
-            aeonIntegrationService.getOrBadRequest(
+            aeonIntegrationService.getForRegistration(
                 customer.getUuid(), taskParams().aeonIntegrationUuid);
         aeonIntegrationService.push(collector, integration);
         log.info(

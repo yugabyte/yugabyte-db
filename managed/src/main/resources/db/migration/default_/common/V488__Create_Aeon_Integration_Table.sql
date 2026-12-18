@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS aeon_integration (
     ybm_project_id     UUID          NOT NULL,
     ybm_integration_id UUID          NOT NULL,
     ingest_keys        bytea,
+    state              VARCHAR(16)   NOT NULL DEFAULT 'ACTIVE',
+    rotation_requested BOOLEAN       NOT NULL DEFAULT false,
     last_error         TEXT,
     last_error_time    TIMESTAMP,
     create_time        TIMESTAMP     NOT NULL DEFAULT current_timestamp(0),

@@ -6,10 +6,21 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.ArgumentMatchers.contains;
+import static org.mockito.ArgumentMatchers.endsWith;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.yugabyte.yw.common.ApiHelper;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
@@ -24,6 +35,8 @@ import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
 import com.yugabyte.yw.models.helpers.paendpoint.PaEndpointAuth;
 import com.yugabyte.yw.models.helpers.paendpoint.PaEndpointAuthType;
 import com.yugabyte.yw.models.helpers.paendpoint.PerfAdvisorEndpointType;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
@@ -115,7 +128,7 @@ public class PACollectorSyncTest extends FakeDBApplication {
       assertThat(push.getMethod(), equalTo("PUT"));
       assertThat(push.getPath(), containsString("/api/v2/export-configs/" + integration.getUuid()));
       JsonNode spec = Json.parse(push.getBody().readUtf8());
-      assertThat(spec.at("/name").asText(), equalTo("aeon:aeon-prod"));
+      assertThat(spec.at("/name").asText(), equalTo("aeon-prod"));
       assertThat(spec.at("/collection/credentials/type").asText(), equalTo("TOKEN"));
       assertThat(spec.at("/collection/credentials/token").asText(), equalTo("integration-key"));
       assertThat(spec.at("/metrics/credentials/type").asText(), equalTo("TOKEN"));
@@ -137,7 +150,7 @@ public class PACollectorSyncTest extends FakeDBApplication {
               .setBody(
                   "{\"entities\":[{\"info\":{\"export_config_uuid\":\""
                       + integration.getUuid()
-                      + "\"},\"spec\":{\"name\":\"aeon:aeon-prod\"}}],\"has_next\":false}"));
+                      + "\"},\"spec\":{\"name\":\"aeon-prod\"}}],\"has_next\":false}"));
       server.enqueue(new MockResponse().setResponseCode(204));
       sync.initialize(customer);
 
@@ -147,6 +160,105 @@ public class PACollectorSyncTest extends FakeDBApplication {
       assertThat(
           delete.getPath(), containsString("/api/v2/export-configs/" + integration.getUuid()));
       assertThat(server.getRequestCount() - baseline, equalTo(2));
+    }
+  }
+
+  /**
+   * A rotation, start to end in one tick: the new key is minted, given to the collector using the
+   * integration, and only then is the old key revoked.
+   */
+  @Test
+  public void testARotationReachesTheCollectorBeforeTheOldKeyIsRevoked() throws Exception {
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      PACollector collector = registerCollector(server);
+      AeonIntegration integration = createIntegration("aeon-prod");
+      UUID oldKey = integration.currentKey().get().getId();
+      integration.setRotationRequested(true);
+      integration.update();
+      registerUniverse(collector, integration);
+      UUID newKey = UUID.randomUUID();
+      ybmMints(newKey, "integration-key-2");
+      ybmRevokes();
+
+      server.enqueue(new MockResponse().setBody("{}"));
+      server.enqueue(new MockResponse().setBody(EMPTY_LIST));
+      sync.initialize(customer);
+
+      RecordedRequest push = server.takeRequest(10, TimeUnit.SECONDS);
+      assertThat(push.getMethod(), equalTo("PUT"));
+      JsonNode spec = Json.parse(push.getBody().readUtf8());
+      assertThat(spec.at("/collection/credentials/token").asText(), equalTo("integration-key-2"));
+      verify(mockApiHelper).postHttpRequest(contains(oldKey + "/revoke"), any(), anyMap(), any());
+
+      AeonIntegration stored = AeonIntegration.get(customer.getUuid(), integration.getUuid()).get();
+      assertThat(stored.getIngestKeys().size(), equalTo(1));
+      assertThat(stored.currentKey().get().getId(), equalTo(newKey));
+      assertFalse(stored.isRotationRequested());
+      assertThat(stored.getLastError(), nullValue());
+    }
+  }
+
+  /** The old key stays valid until every collector using the integration has the new one. */
+  @Test
+  public void testTheOldKeyStaysWhileACollectorLacksTheNewOne() throws Exception {
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      PACollector collector = registerCollector(server);
+      AeonIntegration integration = createIntegration("aeon-prod");
+      UUID oldKey = integration.currentKey().get().getId();
+      integration.setRotationRequested(true);
+      integration.update();
+      registerUniverse(collector, integration);
+      ybmMints(UUID.randomUUID(), "integration-key-2");
+      ybmRevokes();
+
+      server.enqueue(new MockResponse().setResponseCode(502).setBody("{}"));
+      server.enqueue(new MockResponse().setBody(EMPTY_LIST));
+      sync.initialize(customer);
+
+      AeonIntegration stored = AeonIntegration.get(customer.getUuid(), integration.getUuid()).get();
+      assertThat(stored.getIngestKeys().size(), equalTo(2));
+      assertThat(stored.getLastError(), containsString("Could not give the integration"));
+      verify(mockApiHelper, never()).postHttpRequest(contains("/revoke"), any(), anyMap(), any());
+
+      // The collector is back: the next tick pushes again and finishes the rotation, without
+      // minting another key.
+      server.enqueue(new MockResponse().setBody("{}"));
+      sync.initialize(customer);
+
+      verify(mockApiHelper, times(1))
+          .postHttpRequest(endsWith("/integration-keys"), any(), anyMap(), any());
+      verify(mockApiHelper).postHttpRequest(contains(oldKey + "/revoke"), any(), anyMap(), any());
+      stored = AeonIntegration.get(customer.getUuid(), integration.getUuid()).get();
+      assertThat(stored.getIngestKeys().size(), equalTo(1));
+      assertThat(stored.getLastError(), nullValue());
+    }
+  }
+
+  /** A delete is finished by the tick: off the collectors, keys revoked, then gone. */
+  @Test
+  public void testADeletedIntegrationIsCleanedUpAndRemoved() throws Exception {
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      registerCollector(server);
+      AeonIntegration integration = createIntegration("aeon-prod");
+      UUID key = integration.currentKey().get().getId();
+      integration.setState(AeonIntegration.State.DELETING);
+      integration.update();
+      ybmRevokes();
+
+      server.enqueue(new MockResponse().setBody(EMPTY_LIST));
+      server.enqueue(new MockResponse().setResponseCode(204));
+      sync.initialize(customer);
+
+      assertThat(server.takeRequest(10, TimeUnit.SECONDS).getMethod(), equalTo("GET"));
+      RecordedRequest delete = server.takeRequest(10, TimeUnit.SECONDS);
+      assertThat(delete.getMethod(), equalTo("DELETE"));
+      assertThat(
+          delete.getPath(), containsString("/api/v2/export-configs/" + integration.getUuid()));
+      verify(mockApiHelper).postHttpRequest(contains(key + "/revoke"), any(), anyMap(), any());
+      assertTrue(AeonIntegration.get(customer.getUuid(), integration.getUuid()).isEmpty());
     }
   }
 
@@ -356,12 +468,44 @@ public class PACollectorSyncTest extends FakeDBApplication {
   }
 
   private AeonIntegration createIntegration(String name) {
+    return createIntegration(name, "https://cloud.example.com");
+  }
+
+  /** YBM, reached through the mocked ApiHelper, mints this key when asked for one. */
+  private void ybmMints(UUID id, String token) {
+    ApiHelper.HttpResponse response = mock(ApiHelper.HttpResponse.class);
+    when(response.getStatus()).thenReturn(200);
+    when(response.getBody())
+        .thenReturn(
+            Json.parse(
+                "{\"data\":{\"id\":\""
+                    + id
+                    + "\",\"created_on\":\""
+                    + Instant.now()
+                    + "\",\"expiry_time\":\""
+                    + Instant.now().plus(Duration.ofDays(30))
+                    + "\"},\"jwt\":\""
+                    + token
+                    + "\"}"));
+    when(mockApiHelper.postHttpRequest(endsWith("/integration-keys"), any(), anyMap(), any()))
+        .thenReturn(response);
+  }
+
+  private void ybmRevokes() {
+    ApiHelper.HttpResponse response = mock(ApiHelper.HttpResponse.class);
+    when(response.getStatus()).thenReturn(200);
+    when(response.getBody()).thenReturn(Json.newObject());
+    when(mockApiHelper.postHttpRequest(contains("/revoke"), any(), anyMap(), any()))
+        .thenReturn(response);
+  }
+
+  private AeonIntegration createIntegration(String name, String ybmUrl) {
     Date now = new Date();
     AeonIntegration integration = new AeonIntegration();
     integration.setUuid(UUID.randomUUID());
     integration.setCustomerUUID(customer.getUuid());
     integration.setName(name);
-    integration.setYbmUrl("https://cloud.example.com");
+    integration.setYbmUrl(ybmUrl);
     integration.setIngestUrl("https://ingest.cloud.example.com");
     integration.setServiceKey("service-key");
     integration.setYbmAccountId(UUID.randomUUID());

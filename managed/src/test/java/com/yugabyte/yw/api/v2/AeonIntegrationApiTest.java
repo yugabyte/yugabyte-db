@@ -10,18 +10,16 @@ import static org.hamcrest.Matchers.nullValue;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyMap;
-import static org.mockito.ArgumentMatchers.contains;
-import static org.mockito.ArgumentMatchers.endsWith;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 import com.yugabyte.yba.v2.client.ApiClient;
 import com.yugabyte.yba.v2.client.ApiException;
 import com.yugabyte.yba.v2.client.Configuration;
 import com.yugabyte.yba.v2.client.api.AeonIntegrationApi;
 import com.yugabyte.yba.v2.client.models.AeonIntegration;
+import com.yugabyte.yba.v2.client.models.AeonIntegrationInfo;
 import com.yugabyte.yba.v2.client.models.AeonIntegrationSpec;
-import com.yugabyte.yw.common.ApiHelper;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.aeon.AeonTestTokens;
@@ -34,7 +32,6 @@ import java.util.List;
 import java.util.UUID;
 import org.junit.Before;
 import org.junit.Test;
-import play.libs.Json;
 
 public class AeonIntegrationApiTest extends FakeDBApplication {
 
@@ -65,29 +62,10 @@ public class AeonIntegrationApiTest extends FakeDBApplication {
         .setValue(CustomerConfKeys.enablePaOnlineMode.getKey(), Boolean.toString(enabled));
   }
 
-  /** YBM answers the next key it is asked for with this id and token. */
-  private void ybmMints(UUID keyId, String token) {
-    ApiHelper.HttpResponse response = mock(ApiHelper.HttpResponse.class);
-    when(response.getStatus()).thenReturn(200);
-    when(response.getBody())
-        .thenReturn(
-            Json.parse(
-                "{\"data\":{\"id\":\""
-                    + keyId
-                    + "\",\"created_on\":\"2026-12-01T00:00:00Z\","
-                    + "\"expiry_time\":\"2026-12-31T00:00:00Z\"},\"jwt\":\""
-                    + token
-                    + "\"}"));
-    when(mockApiHelper.postHttpRequest(endsWith("/integration-keys"), any(), anyMap(), any()))
-        .thenReturn(response);
-  }
-
-  private void ybmRevokes() {
-    ApiHelper.HttpResponse response = mock(ApiHelper.HttpResponse.class);
-    when(response.getStatus()).thenReturn(200);
-    when(response.getBody()).thenReturn(Json.newObject());
-    when(mockApiHelper.postHttpRequest(contains("/revoke"), any(), anyMap(), any()))
-        .thenReturn(response);
+  /** The API only records what is wanted; YBM is called by the sync loop, never from here. */
+  private void assertYbmNotCalled() {
+    verify(mockApiHelper, never()).postHttpRequest(any(), any(), anyMap(), any());
+    verify(mockApiHelper, never()).getHttpRequest(any(), anyMap(), any(), any());
   }
 
   private AeonIntegrationSpec spec(String name) {
@@ -99,9 +77,6 @@ public class AeonIntegrationApiTest extends FakeDBApplication {
 
   @Test
   public void testCreateReturnsTheIntegrationWithoutItsSecrets() throws ApiException {
-    UUID keyId = UUID.randomUUID();
-    ybmMints(keyId, "ingest-token");
-
     AeonIntegration created =
         api.createAeonIntegration(customer.getUuid(), spec("aeon-prod"), null);
 
@@ -112,9 +87,10 @@ public class AeonIntegrationApiTest extends FakeDBApplication {
     // Left out of the request, so YBM's own ingest endpoint, which is also what reads back.
     assertThat(created.getSpec().getIngestUrl(), equalTo("https://ingest.cloud.example.com"));
     assertThat(created.getInfo().getUniverseUuids(), hasSize(0));
-    assertThat(created.getInfo().getIngestKeys(), hasSize(1));
-    assertThat(created.getInfo().getIngestKeys().get(0).getId(), equalTo(keyId));
-    assertThat(created.getInfo().getIngestKeys().get(0).getCurrent(), equalTo(true));
+    // Minted by the sync loop's next tick.
+    assertThat(created.getInfo().getIngestKeys(), hasSize(0));
+    assertThat(created.getInfo().getState(), equalTo(AeonIntegrationInfo.StateEnum.ACTIVE));
+    assertYbmNotCalled();
 
     assertThat(api.listAeonIntegrations(customer.getUuid()), hasSize(1));
   }
@@ -142,27 +118,19 @@ public class AeonIntegrationApiTest extends FakeDBApplication {
   }
 
   @Test
-  public void testRotateReplacesTheKey() throws ApiException {
-    UUID first = UUID.randomUUID();
-    ybmMints(first, "token-1");
+  public void testRotateIsRequestedForTheSyncLoop() throws ApiException {
     AeonIntegration created =
         api.createAeonIntegration(customer.getUuid(), spec("aeon-prod"), null);
-    UUID second = UUID.randomUUID();
-    ybmMints(second, "token-2");
-    ybmRevokes();
 
     AeonIntegration rotated =
         api.rotateAeonIntegrationKey(customer.getUuid(), created.getInfo().getUuid());
 
-    // No collector uses it, so nothing holds the rotation back.
-    assertThat(rotated.getInfo().getIngestKeys(), hasSize(1));
-    assertThat(rotated.getInfo().getIngestKeys().get(0).getId(), equalTo(second));
-    assertThat(rotated.getInfo().getLastError(), nullValue());
+    assertThat(rotated.getInfo().getRotationRequested(), equalTo(true));
+    assertYbmNotCalled();
   }
 
   @Test
   public void testTheUniversesSendingThroughItAreListed() throws ApiException {
-    ybmMints(UUID.randomUUID(), "token-1");
     AeonIntegration created =
         api.createAeonIntegration(customer.getUuid(), spec("aeon-prod"), null);
     Universe universe = ModelFactory.createUniverse(customer.getId());
@@ -181,15 +149,22 @@ public class AeonIntegrationApiTest extends FakeDBApplication {
   }
 
   @Test
-  public void testDeleteRemovesTheIntegration() throws ApiException {
-    ybmMints(UUID.randomUUID(), "token-1");
-    ybmRevokes();
+  public void testDeleteMarksTheIntegrationForTheSyncLoop() throws ApiException {
     AeonIntegration created =
         api.createAeonIntegration(customer.getUuid(), spec("aeon-prod"), null);
 
     api.deleteAeonIntegration(customer.getUuid(), created.getInfo().getUuid());
 
-    assertThat(api.listAeonIntegrations(customer.getUuid()), hasSize(0));
+    AeonIntegration read = api.getAeonIntegration(customer.getUuid(), created.getInfo().getUuid());
+    assertThat(read.getInfo().getState(), equalTo(AeonIntegrationInfo.StateEnum.DELETING));
+    assertYbmNotCalled();
+    ApiException e =
+        assertThrows(
+            ApiException.class,
+            () ->
+                api.editAeonIntegration(
+                    customer.getUuid(), created.getInfo().getUuid(), spec("x")));
+    assertThat(e.getCode(), equalTo(409));
   }
 
   @Test

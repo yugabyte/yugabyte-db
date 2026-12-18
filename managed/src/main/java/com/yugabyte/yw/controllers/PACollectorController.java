@@ -304,7 +304,7 @@ public class PACollectorController extends AuthenticatedController {
       // turns an unknown uuid into a bad request instead of a failed subtask.
       perfAdvisorEndpointService.checkEnabled(customerUUID);
       if (aeonIntegrationUUID != null) {
-        aeonIntegrationService.getOrBadRequest(customerUUID, aeonIntegrationUUID);
+        aeonIntegrationService.getForRegistration(customerUUID, aeonIntegrationUUID);
       } else {
         perfAdvisorEndpointService.getOrBadRequest(customerUUID, paEndpointUUID);
       }

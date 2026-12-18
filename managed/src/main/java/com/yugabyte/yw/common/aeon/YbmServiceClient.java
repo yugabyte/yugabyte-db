@@ -2,15 +2,14 @@
 
 package com.yugabyte.yw.common.aeon;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.yugabyte.yw.common.ApiHelper;
 import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
 import java.time.Duration;
-import java.time.OffsetDateTime;
-import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
@@ -20,11 +19,11 @@ import org.apache.commons.lang3.StringUtils;
 import play.libs.Json;
 
 /**
- * Calls YBM's agent routes for a YugabyteDB Anywhere integration's integration keys, with the
- * integration's service key.
+ * Calls YBM's agent routes for a YugabyteDB Anywhere integration, with the integration's service
+ * key.
  */
 @Singleton
-public class YbmIntegrationKeyClient {
+public class YbmServiceClient {
 
   /** The service that accepts the keys, and what they are for. */
   static final String AUDIENCE = "ybm-ingest";
@@ -36,7 +35,7 @@ public class YbmIntegrationKeyClient {
   private final ApiHelper apiHelper;
 
   @Inject
-  public YbmIntegrationKeyClient(ApiHelper apiHelper) {
+  public YbmServiceClient(ApiHelper apiHelper) {
     this.apiHelper = apiHelper;
   }
 
@@ -52,30 +51,51 @@ public class YbmIntegrationKeyClient {
   }
 
   /** An integration key as YBM lists it. Its token is shown only when it is created. */
+  @JsonIgnoreProperties(ignoreUnknown = true)
   public record ListedKey(UUID id, String audience, String status) {}
+
+  record CreateKeyRequest(
+      String audience,
+      List<String> scopes,
+      @JsonProperty("expire_after_hours") long expireAfterHours) {}
+
+  @JsonIgnoreProperties(ignoreUnknown = true)
+  record CreatedKey(
+      UUID id,
+      @JsonProperty("created_on") Date createdOn,
+      @JsonProperty("expiry_time") Date expiryTime) {}
+
+  @JsonIgnoreProperties(ignoreUnknown = true)
+  record CreateKeyResponse(CreatedKey data, String jwt) {}
+
+  @JsonIgnoreProperties(ignoreUnknown = true)
+  record ListKeysResponse(List<ListedKey> data) {}
+
+  @JsonIgnoreProperties(ignoreUnknown = true)
+  record ErrorResponse(Error error) {
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    record Error(String detail) {}
+  }
 
   /** Creates an integration key that expires after {@code lifetime}. */
   public AeonIngestKey create(
       String ybmUrl, String serviceKey, AeonServiceKey claims, Duration lifetime) {
-    ObjectNode body = Json.newObject();
-    body.put("audience", AUDIENCE);
-    body.putArray("scopes").add(SCOPE);
-    body.put("expire_after_hours", Math.max(1, lifetime.toHours()));
-    JsonNode response =
+    CreateKeyRequest request =
+        new CreateKeyRequest(AUDIENCE, List.of(SCOPE), Math.max(1, lifetime.toHours()));
+    CreateKeyResponse response =
         check(
-            apiHelper.postHttpRequest(keysUrl(ybmUrl, claims), body, headers(serviceKey), TIMEOUT),
-            "create an integration key");
-    JsonNode data = response.path("data");
-    String token = response.path("jwt").asText(null);
-    UUID id = uuidOrNull(data.path("id").asText(null));
-    if (id == null || StringUtils.isEmpty(token)) {
+            apiHelper.postHttpRequest(
+                keysUrl(ybmUrl, claims), Json.toJson(request), headers(serviceKey), TIMEOUT),
+            "create an integration key",
+            CreateKeyResponse.class);
+    if (response.data() == null || StringUtils.isEmpty(response.jwt())) {
       throw new YbmException(502, "YugabyteDB Aeon returned no integration key");
     }
     return new AeonIngestKey()
-        .setId(id)
-        .setToken(token)
-        .setCreateTime(date(data.path("created_on").asText(null), new Date()))
-        .setExpiryTime(date(data.path("expiry_time").asText(null), null));
+        .setId(response.data().id())
+        .setToken(response.jwt())
+        .setCreateTime(response.data().createdOn())
+        .setExpiryTime(response.data().expiryTime());
   }
 
   /** Revokes a key. A key YBM no longer has, or no longer counts as active, is already gone. */
@@ -89,26 +109,17 @@ public class YbmIntegrationKeyClient {
     if (response.getStatus() == 404 || response.getStatus() == 400) {
       return;
     }
-    check(response, "revoke integration key " + keyId);
+    check(response, "revoke integration key " + keyId, null);
   }
 
   /** The integration's keys, including revoked and expired ones. */
   public List<ListedKey> list(String ybmUrl, String serviceKey, AeonServiceKey claims) {
-    JsonNode response =
+    ListKeysResponse response =
         check(
             apiHelper.getHttpRequest(keysUrl(ybmUrl, claims), headers(serviceKey), null, TIMEOUT),
-            "list integration keys");
-    List<ListedKey> keys = new ArrayList<>();
-    response
-        .path("data")
-        .forEach(
-            key ->
-                keys.add(
-                    new ListedKey(
-                        uuidOrNull(key.path("id").asText(null)),
-                        key.path("audience").asText(null),
-                        key.path("status").asText(null))));
-    return keys;
+            "list integration keys",
+            ListKeysResponse.class);
+    return response.data() == null ? List.of() : response.data();
   }
 
   static String keysUrl(String ybmUrl, AeonServiceKey claims) {
@@ -126,13 +137,15 @@ public class YbmIntegrationKeyClient {
     return Map.of("Authorization", "Bearer " + serviceKey.trim(), "Accept", "application/json");
   }
 
-  private static JsonNode check(ApiHelper.HttpResponse response, String what) {
+  /** The body of a successful answer as {@code type}, or a {@link YbmException} for a refusal. */
+  private static <T> T check(ApiHelper.HttpResponse response, String what, Class<T> type) {
     int status = response.getStatus();
+    JsonNode body = response.getBody();
     if (status >= 200 && status < 300) {
-      return response.getBody();
+      return type == null || body == null ? null : Json.fromJson(body, type);
     }
-    JsonNode error = response.getBody() == null ? null : response.getBody().path("error");
-    String detail = error == null ? null : error.path("detail").asText(null);
+    ErrorResponse error = body == null ? null : Json.fromJson(body, ErrorResponse.class);
+    String detail = error == null || error.error() == null ? null : error.error().detail();
     throw new YbmException(
         status,
         "YugabyteDB Aeon refused to "
@@ -141,24 +154,5 @@ public class YbmIntegrationKeyClient {
             + status
             + ")"
             + (StringUtils.isEmpty(detail) ? "" : ": " + detail));
-  }
-
-  private static UUID uuidOrNull(String value) {
-    try {
-      return value == null ? null : UUID.fromString(value);
-    } catch (IllegalArgumentException e) {
-      return null;
-    }
-  }
-
-  private static Date date(String value, Date fallback) {
-    if (StringUtils.isEmpty(value)) {
-      return fallback;
-    }
-    try {
-      return Date.from(OffsetDateTime.parse(value).toInstant());
-    } catch (RuntimeException e) {
-      return fallback;
-    }
   }
 }

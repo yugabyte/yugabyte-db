@@ -37,11 +37,15 @@ interface IntegrationRow {
   projectId: string;
   keyExpires: string;
   lastError: string;
+  deleting: boolean;
+  rotationRequested: boolean;
+  hasKey: boolean;
   universeCount: number;
   integration: AeonIntegration;
 }
 
 const TRANSLATION_KEY_PREFIX = 'clusterDetail.aeonIntegration';
+const PENDING_REFETCH_MS = 10_000;
 
 export const AeonIntegrationList = () => {
   const classes = useExportTelemetryStyles();
@@ -54,7 +58,25 @@ export const AeonIntegrationList = () => {
   const [showEditDialog, setShowEditDialog] = useState(false);
   const [deletedIntegration, setDeletedIntegration] = useState<AeonIntegration | null>(null);
 
-  const { data: integrations = [], isLoading, isError } = useListAeonIntegrations();
+  // YBA mints keys, replaces them and finishes deletes in the background, within a minute: poll
+  // while any of that is pending so the list catches up on its own.
+  const {
+    data: integrations = [],
+    isLoading,
+    isError
+  } = useListAeonIntegrations(undefined, {
+    query: {
+      refetchInterval: (data) =>
+        data?.some(
+          (integration) =>
+            integration.info?.state === 'DELETING' ||
+            integration.info?.rotation_requested ||
+            !integration.info?.ingest_keys?.some((key) => key.current)
+        )
+          ? PENDING_REFETCH_MS
+          : false
+    }
+  });
 
   const invalidate = () => {
     queryClient.invalidateQueries(getListAeonIntegrationsQueryKey());
@@ -64,7 +86,7 @@ export const AeonIntegrationList = () => {
     mutation: {
       onSuccess: () => {
         invalidate();
-        toast.success(t('deleted'));
+        toast.success(t('deleteRequested'));
         setDeletedIntegration(null);
       },
       onError: (e: any) => {
@@ -75,16 +97,9 @@ export const AeonIntegrationList = () => {
 
   const rotateKey = useRotateAeonIntegrationKey({
     mutation: {
-      onSuccess: (rotated: AeonIntegration) => {
+      onSuccess: () => {
         invalidate();
-        // A key that could not reach every collector is kept alongside the old one, and the
-        // integration says why rather than the request failing.
-        const lastError = rotated?.info?.last_error;
-        if (lastError) {
-          toast.warn(t('rotatedWithError', { error: lastError }));
-        } else {
-          toast.success(t('rotated'));
-        }
+        toast.success(t('rotateRequested'));
       },
       onError: (e: any) => {
         toast.error(createErrorMessage(e) ?? t('rotateFailed'));
@@ -108,6 +123,9 @@ export const AeonIntegrationList = () => {
       projectId: integration.info?.ybm_project_id ?? '',
       keyExpires: currentKey?.expiry_time ? new Date(currentKey.expiry_time).toLocaleString() : '',
       lastError: integration.info?.last_error ?? '',
+      deleting: integration.info?.state === 'DELETING',
+      rotationRequested: integration.info?.rotation_requested ?? false,
+      hasKey: !!currentKey,
       universeCount: integration.info?.universe_uuids?.length ?? 0,
       integration
     };
@@ -118,16 +136,25 @@ export const AeonIntegrationList = () => {
     setShowEditDialog(true);
   };
 
-  const formatStatus = (_: unknown, row: IntegrationRow) =>
-    row.lastError ? (
-      <YBTooltip title={row.lastError}>
-        <Typography variant="body2" color="error">
-          {t('statusError')}
-        </Typography>
-      </YBTooltip>
-    ) : (
-      <Typography variant="body2">{t('statusOk')}</Typography>
-    );
+  const formatStatus = (_: unknown, row: IntegrationRow) => {
+    if (row.lastError) {
+      return (
+        <YBTooltip title={row.lastError}>
+          <Typography variant="body2" color="error">
+            {row.deleting ? t('statusDeleteFailed') : t('statusError')}
+          </Typography>
+        </YBTooltip>
+      );
+    }
+    const status = row.deleting
+      ? 'statusDeleting'
+      : !row.hasKey
+        ? 'statusConnecting'
+        : row.rotationRequested
+          ? 'statusRotating'
+          : 'statusOk';
+    return <Typography variant="body2">{t(status)}</Typography>;
+  };
 
   const formatActions = (_: unknown, row: IntegrationRow) => (
     <Dropdown id="table-actions-dropdown" pullRight onClick={(e) => e.stopPropagation()}>
@@ -139,13 +166,14 @@ export const AeonIntegrationList = () => {
           eventKey="1"
           onSelect={() => openEditDialog(row.integration)}
           data-testid="AeonIntegrationList-Edit"
+          disabled={row.deleting}
         >
           <YBLabelWithIcon icon="fa fa-pencil">{t('editIntegration')}</YBLabelWithIcon>
         </MenuItem>
         <MenuItem
           eventKey="2"
           onSelect={() => rotateKey.mutate({ aiUUID: row.uuid })}
-          disabled={rotateKey.isLoading}
+          disabled={rotateKey.isLoading || row.deleting}
           data-testid="AeonIntegrationList-RotateKey"
         >
           <YBLabelWithIcon icon="fa fa-refresh">{t('rotateKey')}</YBLabelWithIcon>
@@ -155,7 +183,7 @@ export const AeonIntegrationList = () => {
           onSelect={() => setDeletedIntegration(row.integration)}
           data-testid="AeonIntegrationList-Delete"
           // YBA refuses while a universe still sends through it.
-          disabled={row.universeCount > 0}
+          disabled={row.universeCount > 0 || row.deleting}
         >
           <YBLabelWithIcon icon="fa fa-trash">{t('deleteIntegration')}</YBLabelWithIcon>
         </MenuItem>

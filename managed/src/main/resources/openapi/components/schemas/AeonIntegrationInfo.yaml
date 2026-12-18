@@ -47,13 +47,28 @@ properties:
     items:
       $ref: "./AeonIngestKeyInfo.yaml"
     readOnly: true
+  state:
+    description: |
+      DELETING once deletion was asked for. YugabyteDB Anywhere then removes the integration from
+      the Perf Advisor Collectors and revokes its integration keys, and the integration is gone.
+    type: string
+    enum:
+      - ACTIVE
+      - DELETING
+    readOnly: true
+  rotation_requested:
+    description: A key rotation was asked for and has not happened yet.
+    type: boolean
+    readOnly: true
   last_error:
     description: |
-      Why the last attempt to replace or revoke an integration key failed. Unset once one succeeds.
+      Why the last attempt to bring the integration up to date failed: minting or revoking an
+      integration key, giving it to a Perf Advisor Collector, or cleaning up after a delete. Unset
+      once one succeeds.
     type: string
     readOnly: true
   last_error_time:
-    description: When last_error happened.
+    description: When the failure in last_error first happened.
     type: string
     format: date-time
     readOnly: true
