@@ -26,7 +26,7 @@ Yugabyte has partnered with open-source projects and vendors to support many pop
 | :--- | :--- |
 | Full    | Compatibility with the vast majority of the tool or driver features is maintained. These tools are regularly tested against the latest version documented. |
 | Partial | Core functions, such as connecting and performing basic database operations, are compatible with YugabyteDB. Full integration may require additional steps, and some features may not be supported or exhibit unexpected behavior. These tools will eventually have full support from YugabyteDB. |
-| Community | Integration guide contributed by a member of the YugabyteDB community. Not tested, supported, or warranted by Yugabyte. |
+| Community | Integration guide contributed by a member of the YugabyteDB community, often the tool's maker. Not tested, supported, warranted, or endorsed by Yugabyte, and may be removed at any time. |
 
 Version refers to the latest tested version of the integration.
 

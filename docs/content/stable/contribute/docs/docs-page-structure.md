@@ -69,7 +69,35 @@ There are two different types of documentation pages: index pages, and content p
 
 ## Community-submitted integration guides
 
-Integration guides contributed by the community, and not tested by Yugabyte, must do the following:
+Integration guides contributed by the community, and not tested by Yugabyte, are listed under "Community submitted" in [Integrations](/stable/integrations/). Most are submitted by the people who make the tool. Readers find these tools through the YugabyteDB docs and often give them database credentials, so reviewers decide whether to accept a guide, and Yugabyte may update or remove one at any time.
+
+### Acceptance
+
+Reviewers weigh the following when deciding whether to accept a guide:
+
+- **Maturity**: how long the tool has been publicly released, and whether it is actively maintained.
+- **Adoption beyond the author**: contributors, issues, and users other than the person submitting the guide.
+- **Maintainers**: whether the tool depends on a single person.
+- **License**: the license of everything the guide has readers install or run, not just the main package. A guide for a tool with a proprietary or paid component must say so (see [Content](#content)).
+- **Access to data**: tools that hold database credentials, run as a hosted service, or give AI assistants or agents access to the database (for example, MCP servers) get more scrutiny than tools that only connect when a person uses them.
+
+Reviewers also remove claims the guide can't back up, such as statements that the tool is read-only or secure, or performance numbers that weren't measured against YugabyteDB.
+
+### Content
+
+A community guide must do the following:
+
+1. Say who contributed it, in the introduction, if the author makes, maintains, or works for the tool. For example, "This guide was contributed by the DBine maintainers."
+
+1. Say what the tool costs, in the introduction, if it is a paid product or if any component the guide installs needs a paid license for some users.
+
+1. Pin a version in every install command. For example, use `image:2.3.0` and `package==1.2.3`, not `image:latest`, `uvx package`, or `npx package` without a version, and never `curl ... | sh`. Name the version the guide was written against.
+
+1. For a hosted tool, say how it meets the YugabyteDB Aeon TLS requirement and which IP addresses to add to the allow list.
+
+### Format
+
+A community guide must also do the following:
 
 1. Add the community tag to the front matter:
 
@@ -85,3 +113,4 @@ Integration guides contributed by the community, and not tested by Yugabyte, mus
     ```
 
 1. List the guide in [Integrations](/stable/integrations/) with Support type "Community", and in the section's landing page (for example, [GUI clients](/stable/integrations/tools/)).
+Outbound links on community pages are rendered with `rel="nofollow"` automatically, based on the community tag, so a listing doesn't pass search ranking to the tool's site.
