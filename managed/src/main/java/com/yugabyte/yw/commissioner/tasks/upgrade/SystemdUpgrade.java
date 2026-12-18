@@ -105,8 +105,9 @@ public class SystemdUpgrade extends UpgradeTaskBase {
                 n -> YbcProcessHelper.killAllCommand(nodeUniverseManager.getYbHomeDir(n, universe)),
                 YbcProcessHelper::checkKillAll,
                 YbcProcessHelper.shellContext());
-            // Configure only rewrites the YBC unit, and the rolling flow skips starting processes.
-            // Start YBC under systemd, then require exactly one.
+            // Configure covers only master and tserver, and the rolling flow above runs without
+            // YBC (isYbcPresent false), so nothing has started YBC since the stop. Start it under
+            // systemd, then require exactly one.
             createServerControlTasks(
                     nodes.tserversList,
                     ServerType.CONTROLLER,

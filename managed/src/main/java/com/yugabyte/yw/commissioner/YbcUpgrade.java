@@ -2,6 +2,7 @@
 
 package com.yugabyte.yw.commissioner;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
@@ -507,19 +508,16 @@ public class YbcUpgrade {
               node,
               ybcServerControlParams("stop" /* command */, universe, node, ybcVersion)),
           NodeAgentRpcPayload.DEFAULT_CONFIGURE_USER);
-      // The start runs even if the kill-all fails, so a failed command can't leave the node
-      // without YBC; the kill-all's error still fails the node.
-      try {
-        stopLeftoverYbcProcesses(universe, node);
-      } finally {
-        nodeAgentClient.runServerControl(
-            nodeAgent,
-            nodeAgentRpcPayload.setupServerControlBits(
-                universe,
-                node,
-                ybcServerControlParams("start" /* command */, universe, node, ybcVersion)),
-            NodeAgentRpcPayload.DEFAULT_CONFIGURE_USER);
-      }
+      killAllThenStart(
+          () -> stopLeftoverYbcProcesses(universe, node),
+          () ->
+              nodeAgentClient.runServerControl(
+                  nodeAgent,
+                  nodeAgentRpcPayload.setupServerControlBits(
+                      universe,
+                      node,
+                      ybcServerControlParams("start" /* command */, universe, node, ybcVersion)),
+                  NodeAgentRpcPayload.DEFAULT_CONFIGURE_USER));
       waitForSingleYbcProcess(universe, node);
     } else {
       nodeManager.nodeCommand(NodeManager.NodeCommandType.Configure, params).processErrors();
@@ -528,17 +526,36 @@ public class YbcUpgrade {
               NodeManager.NodeCommandType.Control,
               ybcServerControlParams("stop" /* command */, universe, node, ybcVersion))
           .processErrors();
-      try {
-        stopLeftoverYbcProcesses(universe, node);
-      } finally {
-        nodeManager
-            .nodeCommand(
-                NodeManager.NodeCommandType.Control,
-                ybcServerControlParams("start" /* command */, universe, node, ybcVersion))
-            .processErrors();
-      }
+      killAllThenStart(
+          () -> stopLeftoverYbcProcesses(universe, node),
+          () ->
+              nodeManager
+                  .nodeCommand(
+                      NodeManager.NodeCommandType.Control,
+                      ybcServerControlParams("start" /* command */, universe, node, ybcVersion))
+                  .processErrors());
       waitForSingleYbcProcess(universe, node);
     }
+  }
+
+  /**
+   * Runs the kill-all, then the start even if the kill-all failed, so a failed command can't leave
+   * the node without YBC. The kill-all's error still fails the node, with the start's attached when
+   * that fails too: it names the surviving PIDs and what to do.
+   */
+  @VisibleForTesting
+  static void killAllThenStart(Runnable killAll, Runnable start) {
+    try {
+      killAll.run();
+    } catch (RuntimeException e) {
+      try {
+        start.run();
+      } catch (RuntimeException startError) {
+        e.addSuppressed(startError);
+      }
+      throw e;
+    }
+    start.run();
   }
 
   /**

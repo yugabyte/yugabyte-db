@@ -4,6 +4,8 @@ package com.yugabyte.yw.commissioner;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -212,6 +214,43 @@ public class YbcUpgradeTest extends FakeDBApplication {
                 p ->
                     p instanceof AnsibleClusterServerCtl.Params
                         && "start".equals(((AnsibleClusterServerCtl.Params) p).command)));
+  }
+
+  @Test
+  public void testKillAllThenStartKeepsKillAllError() {
+    RuntimeException killAllError = new RuntimeException("yb-controller-server is still running");
+    RuntimeException startError = new RuntimeException("node agent unreachable");
+    List<String> ran = new ArrayList<>();
+    RuntimeException thrown =
+        assertThrows(
+            RuntimeException.class,
+            () ->
+                YbcUpgrade.killAllThenStart(
+                    () -> {
+                      throw killAllError;
+                    },
+                    () -> {
+                      ran.add("start");
+                      throw startError;
+                    }));
+    assertSame(killAllError, thrown);
+    assertSame(startError, thrown.getSuppressed()[0]);
+    assertEquals(List.of("start"), ran);
+
+    ran.clear();
+    RuntimeException killAllOnly = new RuntimeException("pgrep failed with exit 2");
+    thrown =
+        assertThrows(
+            RuntimeException.class,
+            () ->
+                YbcUpgrade.killAllThenStart(
+                    () -> {
+                      throw killAllOnly;
+                    },
+                    () -> ran.add("start")));
+    assertSame(killAllOnly, thrown);
+    assertEquals(0, thrown.getSuppressed().length);
+    assertEquals(List.of("start"), ran);
   }
 
   @Test
