@@ -59,6 +59,16 @@ sub set_retention
 		'cdc_intent_retention_ms', $ms) == 0;
 }
 
+# The flag outlives the test, and the harness does not reset it, so restore the
+# default even when the test dies.  local $?: system() would overwrite the
+# test's exit status.
+my $retention_lowered = 0;
+END
+{
+	local $?;
+	set_retention(28800000) if $retention_lowered;
+}
+
 sub set_sender_timeout
 {
 	my ($value) = @_;
@@ -171,6 +181,7 @@ SKIP:
 {
 	skip "cannot set cdc_intent_retention_ms with $ts_cli on $ts_addr", 9
 	  unless set_retention($retention_ms);
+	$retention_lowered = 1;
 	my $sender_timeout = set_sender_timeout('60s');
 	note("windows 1 and 2: cdc_intent_retention_ms = $retention_ms, wal_sender_timeout = $sender_timeout");
 
@@ -265,6 +276,7 @@ SKIP:
 	}
 
 	set_retention(28800000);
+	$retention_lowered = 0;
 }
 
 # Window 3: the publisher's wal_sender_timeout is low.  The subscriber
