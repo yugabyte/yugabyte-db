@@ -86,7 +86,7 @@ With a replication factor of 3 or more, the universe stays online during a rolli
 
 ## Update the OTel Collector
 
-Any change to a universe's telemetry export configuration causes YugabyteDB Anywhere to reinstall the OTel Collector from the v2026.1.3.3 package. YugabyteDB Anywhere rejects a request that changes nothing, so you make one small change.
+Any change to a universe's telemetry export configuration causes YugabyteDB Anywhere to reinstall the OTel Collector from the package of the installed YugabyteDB Anywhere version. YugabyteDB Anywhere rejects a request that changes nothing, so you make one small change.
 
 If the universe exports metrics, change the metrics exporter. In this case, only the OTel Collector restarts, and the database keeps running. If the universe exports only audit logs or query logs, use the API to tag that exporter; YugabyteDB Anywhere then performs a rolling restart of the database.
 
@@ -327,7 +327,7 @@ Reprovisioning doesn't use the `yb.upgrade.sleep_after_master_restart_ms` and `y
 
 ### Nodes are provisioned manually
 
-Run the provisioning script from the v2026.1.3.3 node agent package on each node, limited to the node_exporter module. The database processes keep running; only node_exporter restarts. For more information about the script, see [Automatic provisioning without privileged access](../../prepare/server-nodes-software/software-on-prem/).
+Run the provisioning script from the node agent package for your YugabyteDB Anywhere version (v2026.1.3.3 or later) on each node, limited to the node_exporter module. The database processes keep running; only node_exporter restarts. For more information about the script, see [Automatic provisioning without privileged access](../../prepare/server-nodes-software/software-on-prem/).
 
 Do the following on one node first, as a user with sudo access, and then repeat on each remaining node:
 
@@ -341,26 +341,30 @@ Do the following on one node first, as a user with sudo access, and then repeat 
     tar -xzf node-agent.tar.gz && ls
     ```
 
-    The directory name must start with `2026.1.3.3` (for example, `2026.1.3.3-b3`).
+    The package extracts to a directory whose name starts with your YugabyteDB Anywhere version (for example, `2026.1.3.3-b3`). Change to that directory:
+
+    ```sh
+    cd <directory-name>
+    ```
 
 1. Check that the package has the new node_exporter:
 
     ```sh
-    ls 2026.1.3.3*/thirdparty/ | grep node_exporter
+    ls thirdparty/ | grep node_exporter
     ```
 
     You should see `node_exporter-1.13.1-fips.linux-amd64.tar.gz` (or `linux-arm64`). If you see nothing or a different version, stop and contact {{% support-platform %}}.
 
-1. In `2026.1.3.3*/scripts/node-agent-provision.yaml`, enter the values you used when you first provisioned the node. The script rejects placeholder values such as `<number_of_cores>`.
+1. In `scripts/node-agent-provision.yaml`, enter the values you used when you first provisioned the node. The script rejects placeholder values such as `<number_of_cores>`.
 
 1. Run only the node_exporter module of the script:
 
     ```sh
-    cd 2026.1.3.3*/scripts/
+    cd scripts/
     sudo ./node-agent-provision.sh --specific_module ConfigureNodeExporter
     ```
 
-    Near the end of the output, you should see `Node exporter setup is complete.` and `Pre-flight checks successful.`
+    Near the end of the output, you should see `Node exporter setup is complete.` and `Pre-flight checks successful`.
 
 1. [Verify node_exporter](#verify-node-exporter) on the node.
 
@@ -429,7 +433,7 @@ To remove the old files, do the following on each node:
 | `Node ... is running a user-level node agent ...` | Node agent on that node was installed manually, under the yugabyte user. | On that node, as the yugabyte user, run `systemctl --user disable --now yb-node-agent.service`, and then retry the task. |
 | A reprovision task fails at `WaitForServer(type=MASTER)`, and `sudo journalctl _SYSTEMD_USER_UNIT=yb-master.service` on the node shows `Failed at step EXEC spawning /home/yugabyte/bin/yb-server-exec.sh` | The server launcher wasn't installed before reprovisioning. | [Install the server launcher](#install-the-server-launcher) on every node. Then, on the failed node, run `sudo -u yugabyte XDG_RUNTIME_DIR=/run/user/$(id -u yugabyte) systemctl --user restart yb-master`, and retry the task. |
 | A reprovision task fails for another reason | YugabyteDB Anywhere stopped at that node. The database processes on that node may be down. | Don't start another action on the universe. Copy the error from the failed task and contact {{% support-platform %}}. You can retry the task after the cause is fixed. |
-| `node_exporter-1.13.1-fips... not found` when running the provisioning script | The package's `thirdparty` directory has no node_exporter 1.13.1-fips file. | Make sure you ran the script from the extracted v2026.1.3.3 package. If the file is still missing, contact {{% support-platform %}}. |
+| `node_exporter-1.13.1-fips... not found` when running the provisioning script | The package's `thirdparty` directory has no node_exporter 1.13.1-fips file. | Make sure you ran the script from the package you downloaded from YugabyteDB Anywhere v2026.1.3.3 or later. If the file is still missing, contact {{% support-platform %}}. |
 | `jsonschema validation failed ... got string, want integer` | A field in `node-agent-provision.yaml` still has a placeholder. | Enter a value for every field named in the error. |
 | `Required package ... is not installed` | The script checks for some OS packages before it starts. | Install the package named in the error (for example, `sudo dnf install policycoreutils`), and run the script again. |
 | The crypto library check prints nothing | The path is wrong, or the node isn't running the 1.13.1-fips build. | Run `sudo systemctl cat node_exporter \| grep ExecStart`, and repeat the check with the path it shows. If it still prints nothing, contact {{% support-platform %}}. |

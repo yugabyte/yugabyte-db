@@ -35,7 +35,7 @@ ARM (aarch64) hosts are not affected.
 
 Configure BouncyCastle to use its Java implementation, seeded from `/dev/urandom`, instead of the native RDSEED code. Apply the workaround before you upgrade to an affected release. It persists across YBA restarts and upgrades.
 
-When you upgrade to a release that includes the fix for PLAT-24496, [remove the workaround](#remove-the-workaround-yba-installer) as part of that upgrade.
+When you upgrade to a release that includes the fix for PLAT-24496, remove the workaround as part of that upgrade ([YBA Installer](#remove-the-workaround-yba-installer) or [Kubernetes](#remove-the-workaround-kubernetes)).
 
 Applying the workaround restarts YBA and the PA Collector. The YBA UI and API are unavailable for a short time; universes keep running.
 
@@ -92,17 +92,18 @@ sudo rm -f /etc/systemd/system/yb-platform.service.d/entropy.conf \
   /etc/yb-entropy.security && sudo systemctl daemon-reload
 ```
 
+For a non-root installation, delete `~/.config/systemd/user/yb-platform.service.d/entropy.conf` and `~/.config/systemd/user/yb-perf-advisor.service.d/entropy.conf`, and run `systemctl --user daemon-reload`.
+
 ### Kubernetes
 
 #### Apply the workaround
 
 To apply the workaround, do the following:
 
-1. Create a ConfigMap in the YBA namespace:
+1. Create a ConfigMap in the YBA namespace. If the namespace doesn't exist, create it first using `kubectl create namespace <yba-namespace>`.
 
     ```sh
     NS=<yba-namespace>
-    kubectl create namespace "$NS"   # if it does not exist
     kubectl -n "$NS" create configmap yba-entropy \
       --from-literal=entropy.security='securerandom.strongAlgorithms=NativePRNGNonBlocking:SUN'
     ```
