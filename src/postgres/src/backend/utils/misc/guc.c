@@ -11061,9 +11061,15 @@ ReportGUCOption(struct config_generic *record)
 				flags |= YB_PARAM_STATUS_REPORT_ENABLED;
 
 			/*
-			 * YB: Placeholder GUCs don't have check hooks but replaying them
-			 * on a backend with a loaded extension will have a check hook, so
-			 * their check hook should never be skipped
+			 * YB: A check hook validates the value, rewrites it into its
+			 * standard form, and may build extra. This value was already
+			 * validated here and is reported in its standard form, so replay
+			 * only needs the check to rebuild extra. With extra NULL, the
+			 * assign hook gets (newval, NULL) either way, so ConnMgr may skip
+			 * the check on replay. GUC_YB_CONN_MGR_REPLAY_CHECK_HOOK marks a
+			 * check that must run on replay anyway. A placeholder has no
+			 * check hook here but may have one on a backend that has loaded
+			 * the extension, so it is always checked.
 			 */
 			if (record->extra == NULL &&
 				!(record->flags & (GUC_YB_CONN_MGR_REPLAY_CHECK_HOOK |

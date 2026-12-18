@@ -75,7 +75,7 @@ static int yb_send_guc_state(od_client_t *client, od_server_t *server,
 		kiwi_var_t *client_var = &client_vars->vars[i];
 		kiwi_var_t *server_var;
 
-		/* we do not support odyssey-to-backend compression yet */
+		/* YB: ConnMgr does not support compression to the backend yet */
 		if (strcmp(client_var->name, "compression") == 0)
 			continue;
 
