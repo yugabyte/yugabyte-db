@@ -142,7 +142,6 @@
 /* YB includes */
 #include "pg_yb_utils.h"
 
-
 /*
  * This struct contains the current state of the snapshot building
  * machinery. Besides a forward declaration in the header, it is not exposed

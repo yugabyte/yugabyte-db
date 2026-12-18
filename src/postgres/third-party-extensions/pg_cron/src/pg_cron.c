@@ -97,7 +97,6 @@
 #include "pg_yb_utils.h"
 #include "catalog/yb_catalog_version.h"
 
-
 PG_MODULE_MAGIC;
 
 #ifndef MAXINT8LEN
