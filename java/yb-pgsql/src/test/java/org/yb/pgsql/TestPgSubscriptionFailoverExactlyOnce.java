@@ -83,8 +83,8 @@ public class TestPgSubscriptionFailoverExactlyOnce extends BasePgSubscriptionLif
     }
     pubConn = nodeConn(0, PUB_DB);
     subConn = nodeConn(0, SUB_DB);
-    // The progress table is created by the master in the background; a worker that starts
-    // before it exists records nothing.
+    // The progress table is created by the master in the background; until it exists a worker's
+    // commits fail and it retries.
     TestUtils.waitFor(() -> {
       try (Connection conn = nodeConn(0, "yb_system");
            Statement stmt = conn.createStatement()) {

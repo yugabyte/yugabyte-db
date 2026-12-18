@@ -1026,7 +1026,10 @@ replorigin_advance(ReplOriginId node,
 	if (node == DoNotReplicateId)
 		return;
 
-	/* YB: in place of the WAL record below, before taking any LWLock. */
+	/*
+	 * YB: the durable copy, before taking any LWLock.  The WAL record below
+	 * is still written but stays on this node.
+	 */
 	if (IsYugaByteEnabled() && wal_log)
 		yb_replorigin_persist(node, remote_commit, go_backward);
 
