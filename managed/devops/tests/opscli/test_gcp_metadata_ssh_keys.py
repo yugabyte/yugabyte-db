@@ -65,6 +65,15 @@ class TestAddMetadataSshKey(MetadataTestBase):
         self.assertEqual(["centos:ssh-rsa K0 centos", "ec2-user:{} ec2-user".format(K2)],
                          self._written_items()["ssh-keys"].splitlines())
 
+    def test_entry_drops_the_key_comment(self):
+        self._ssh_keys("centos:{} centos".format(K1))
+
+        self.admin.add_metadata_ssh_key("us-west1-a", "yb-n1", K2 + " yb-key-comment",
+                                        "ec2-user", K1)
+
+        self.assertEqual("centos:{} centos".format(K2),
+                         self._written_items()["ssh-keys"].splitlines()[-1])
+
     def test_adds_ssh_keys_item_when_missing(self):
         self._set_items([{"key": "server_type", "value": "cluster-server"}])
 

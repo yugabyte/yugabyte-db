@@ -1418,7 +1418,7 @@ class GoogleCloudAdmin():
         added = []
         for user in dict.fromkeys(users):
             if (user, new_key) not in entries:
-                lines.append("{}:{} {}".format(user, public_key, user))
+                lines.append("{}:{} {}".format(user, " ".join(new_key), user))
                 added.append(user)
         if not added:
             logging.info("[app] ssh-keys of {} already has the key".format(instance_name))
@@ -1439,9 +1439,12 @@ class GoogleCloudAdmin():
         metadata = self._get_instance_metadata(zone, instance_name)
         items = metadata.get("items", [])
         if self._is_os_login_enabled(items):
-            # The OS Login profile is shared by every instance the principal logs in to.
-            logging.info("[app] {} uses OS Login; leaving the old key on the OS Login profile"
-                         .format(instance_name))
+            # The OS Login profile is shared by every instance the principal logs in to, and
+            # other universes may still use the old key.
+            logging.warning(
+                "[app] {} uses OS Login; the old key stays on the OS Login profile and still "
+                "logs in. Once no universe uses it, remove it with `gcloud compute os-login "
+                "ssh-keys remove --key <old public key>`".format(instance_name))
             return
 
         item, entries = self._ssh_key_entries(items)

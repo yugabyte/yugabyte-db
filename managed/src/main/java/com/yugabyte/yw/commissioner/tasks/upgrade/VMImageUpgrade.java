@@ -736,8 +736,8 @@ public class VMImageUpgrade extends UpgradeTaskBase {
       Universe universe,
       Collection<NodeDetails> nodes,
       Function<NodeDetails, Provider> providerGetter) {
-    // A failure leaves the node as cloud-init set it up; it should not fail an upgrade that has
-    // already succeeded on the node, but should show in the task details.
+    // With ignoreErrors, a failure here does not stop the steps after it, so the nodes finish on
+    // the new image, but the task still fails with this error.
     SubTaskGroup subTaskGroup =
         createSubTaskGroup(
             RemoveLaunchSshKey.class.getSimpleName(),

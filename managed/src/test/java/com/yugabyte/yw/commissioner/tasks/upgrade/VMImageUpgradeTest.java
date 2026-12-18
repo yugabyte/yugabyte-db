@@ -3,6 +3,7 @@
 package com.yugabyte.yw.commissioner.tasks.upgrade;
 
 import static com.yugabyte.yw.common.ApiUtils.getTestUserIntent;
+import static com.yugabyte.yw.models.TaskInfo.State.Failure;
 import static com.yugabyte.yw.models.TaskInfo.State.Success;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -10,6 +11,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
@@ -1582,8 +1584,41 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
     assertEquals(0, countRemoveLaunchSshKeyTasks("false"));
   }
 
-  // removeLaunchKey sets the runtime config key on the provider; null keeps the default.
+  @Test
+  public void testVMImageUpgradeFailsAfterFinishingWhenLaunchKeyRemovalFails() {
+    when(mockNodeAgentClient.maybeGetAndUpgrade(anyString()))
+        .thenReturn(Optional.of(new NodeAgent()));
+    when(mockNodeAgentClient.executeCommand(any(NodeAgent.class), anyList()))
+        .thenThrow(new RuntimeException("IMDS unreachable"));
+
+    TaskInfo taskInfo = runUpgradeWithLaunchKeyRemoval(null);
+
+    assertEquals(Failure, taskInfo.getTaskState());
+    List<TaskInfo> subTasks = taskInfo.getSubTasks();
+    assertTrue(
+        subTasks.stream()
+            .anyMatch(
+                t ->
+                    t.getTaskType() == TaskType.RemoveLaunchSshKey && t.getTaskState() == Failure));
+    // The steps after the removal still ran.
+    assertTrue(
+        subTasks.stream()
+            .anyMatch(
+                t ->
+                    t.getTaskType() == TaskType.UniverseUpdateSucceeded
+                        && t.getTaskState() == Success));
+  }
+
   private long countRemoveLaunchSshKeyTasks(String removeLaunchKey) {
+    TaskInfo taskInfo = runUpgradeWithLaunchKeyRemoval(removeLaunchKey);
+    assertEquals(Success, taskInfo.getTaskState());
+    return taskInfo.getSubTasks().stream()
+        .filter(t -> t.getTaskType() == TaskType.RemoveLaunchSshKey)
+        .count();
+  }
+
+  // removeLaunchKey sets the runtime config key on the provider; null keeps the default.
+  private TaskInfo runUpgradeWithLaunchKeyRemoval(String removeLaunchKey) {
     if (removeLaunchKey != null) {
       RuntimeConfigEntry.upsert(
           defaultProvider,
@@ -1614,11 +1649,7 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
                       az.getCode())));
     }
 
-    TaskInfo taskInfo = submitTask(taskParams, defaultUniverse.getVersion());
-    assertEquals(Success, taskInfo.getTaskState());
-    return taskInfo.getSubTasks().stream()
-        .filter(t -> t.getTaskType() == TaskType.RemoveLaunchSshKey)
-        .count();
+    return submitTask(taskParams, defaultUniverse.getVersion());
   }
 
   @Test

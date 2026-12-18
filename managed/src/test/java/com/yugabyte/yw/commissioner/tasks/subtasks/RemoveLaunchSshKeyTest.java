@@ -35,6 +35,7 @@ import com.yugabyte.yw.nodeagent.RotateSshKeyInput;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -99,6 +100,7 @@ public class RemoveLaunchSshKeyTest extends CommissionerBaseTest {
     params.setUniverseUUID(universeUUID);
     params.nodeName = node.nodeName;
     RemoveLaunchSshKey task = new RemoveLaunchSshKey(mockBaseTaskDependencies, mockAwsCloudImpl);
+    task.imdsRetryDelay = Duration.ZERO;
     task.initialize(params);
     task.run();
   }
@@ -169,8 +171,6 @@ public class RemoveLaunchSshKeyTest extends CommissionerBaseTest {
     mockImds(22, "");
     when(mockAwsCloudImpl.getLaunchKeyPairName(any(), any()))
         .thenThrow(new RuntimeException("UnauthorizedOperation"));
-    // VMImageUpgrade runs this in an ignore-errors group, so the failure shows without failing
-    // the upgrade.
     assertThrows(RuntimeException.class, () -> run(node));
     verifyNothingRemoved();
   }
@@ -179,6 +179,33 @@ public class RemoveLaunchSshKeyTest extends CommissionerBaseTest {
   public void testAzureImdsFailureFailsTheTask() throws IOException {
     NodeDetails node = createUniverse(azuProvider);
     mockImds(7, "connection refused");
+    assertThrows(RuntimeException.class, () -> run(node));
+    verify(mockNodeAgentClient, times(3)).executeCommand(any(NodeAgent.class), anyList());
+    verifyNothingRemoved();
+  }
+
+  @Test
+  public void testImdsReadIsRetried() throws IOException {
+    NodeDetails node = createUniverse(defaultProvider);
+    mockImds(7, "");
+    when(mockNodeAgentClient.executeCommand(any(NodeAgent.class), anyList()))
+        .thenReturn(ShellResponse.create(7, ""))
+        .thenReturn(ShellResponse.create(0, OLD_KEY));
+    run(node);
+    verify(mockAwsCloudImpl, never()).getLaunchKeyPairName(any(), any());
+    verifyRemoved(OLD_KEY);
+  }
+
+  @Test
+  public void testUnparseableCurrentKeyFailsWithoutRemoving() throws IOException {
+    NodeDetails node = createUniverse(defaultProvider);
+    Files.writeString(
+        Path.of(
+            AccessKey.getOrBadRequest(defaultProvider.getUuid(), "current-key")
+                .getKeyInfo()
+                .publicKey),
+        "");
+    mockImds(0, CURRENT_KEY);
     assertThrows(RuntimeException.class, () -> run(node));
     verifyNothingRemoved();
   }

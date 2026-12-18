@@ -19,6 +19,7 @@ import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.nodeagent.RotateSshKeyInput;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
@@ -55,6 +56,11 @@ public class RemoveLaunchSshKey extends NodeTaskBase {
       "curl -sf -m 5 -H Metadata:true"
           + " 'http://169.254.169.254/metadata/instance/compute/publicKeys?api-version=2021-02-01'";
 
+  // A node that just booted can briefly fail IMDS requests.
+  private static final int IMDS_ATTEMPTS = 3;
+
+  @VisibleForTesting Duration imdsRetryDelay = Duration.ofSeconds(2);
+
   private final AWSCloudImpl awsCloudImpl;
 
   @Inject
@@ -83,11 +89,18 @@ public class RemoveLaunchSshKey extends NodeTaskBase {
       log.warn("No node agent on {}; not checking for a stale launch key", node.nodeName);
       return;
     }
-    String currentKey =
+    AccessKey accessKey =
         AccessKey.getOrBadRequest(
-                provider.getUuid(),
-                cluster.userIntent.getAccessKeyCodeForProvider(provider.getUuid()))
-            .getPublicKeyContent();
+            provider.getUuid(), cluster.userIntent.getAccessKeyCodeForProvider(provider.getUuid()));
+    String currentKey = accessKey.getPublicKeyContent();
+    // Otherwise every launch key, even the current one, would compare as stale.
+    if (keyTypeAndBody(currentKey) == null) {
+      throw new RuntimeException(
+          "Public key of access key "
+              + accessKey.getKeyCode()
+              + " is not an OpenSSH public key; not removing any key from "
+              + node.nodeName);
+    }
     List<String> staleKeys = new ArrayList<>();
     for (String launchKey : getLaunchKeys(provider, node, nodeAgent.get())) {
       if (!isSameKey(launchKey, currentKey)) {
@@ -164,7 +177,17 @@ public class RemoveLaunchSshKey extends NodeTaskBase {
   }
 
   private ShellResponse runImdsScript(NodeAgent nodeAgent, String script) {
-    return nodeAgentClient.executeCommand(nodeAgent, ImmutableList.of("bash", "-c", script));
+    ShellResponse response = null;
+    for (int attempt = 1; attempt <= IMDS_ATTEMPTS; attempt++) {
+      response = nodeAgentClient.executeCommand(nodeAgent, ImmutableList.of("bash", "-c", script));
+      if (response.code == 0) {
+        break;
+      }
+      if (attempt < IMDS_ATTEMPTS && !imdsRetryDelay.isZero()) {
+        waitFor(imdsRetryDelay);
+      }
+    }
+    return response;
   }
 
   @VisibleForTesting
