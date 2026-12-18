@@ -33,6 +33,16 @@ import org.apache.commons.lang3.StringUtils;
  */
 public final class YbcProcessHelper {
 
+  /**
+   * A yb-controller-server survived the kill-all, or more than one runs: a stray YBC, as opposed to
+   * a command that could not run on the node.
+   */
+  public static class ExtraYbcProcessException extends RuntimeException {
+    public ExtraYbcProcessException(String message) {
+      super(message);
+    }
+  }
+
   /** Enough for kill-all (10 s TERM + 5 s KILL) and the single-process wait (60 s). */
   public static final long COMMAND_TIMEOUT_SECS = 120;
 
@@ -144,7 +154,7 @@ public final class YbcProcessHelper {
             .extractRunCommandOutput();
     List<String> left = pidsAfter(output, LEFT_MARKER);
     if (!left.isEmpty()) {
-      throw new RuntimeException(
+      throw new ExtraYbcProcessException(
           String.format(
               "yb-controller-server is still running on node %s after SIGKILL (PIDs %s). Stop"
                   + " these processes on the node, then retry the task.",
@@ -159,13 +169,14 @@ public final class YbcProcessHelper {
             .processErrors("Failed to list yb-controller-server processes on " + node.nodeName)
             .extractRunCommandOutput();
     List<String> pids = pidsAfter(output, PIDS_MARKER);
-    boolean ok = exactlyOne ? pids.size() == 1 : pids.size() <= 1;
-    if (!ok) {
-      throw new RuntimeException(
-          String.format(
-              "Expected %s yb-controller-server on node %s, found %d. Processes:%n%s",
-              exactlyOne ? "exactly one" : "at most one", node.nodeName, pids.size(), output));
+    if (exactlyOne ? pids.size() == 1 : pids.size() <= 1) {
+      return;
     }
+    String message =
+        String.format(
+            "Expected %s yb-controller-server on node %s, found %d. Processes:%n%s",
+            exactlyOne ? "exactly one" : "at most one", node.nodeName, pids.size(), output);
+    throw pids.size() > 1 ? new ExtraYbcProcessException(message) : new RuntimeException(message);
   }
 
   @VisibleForTesting

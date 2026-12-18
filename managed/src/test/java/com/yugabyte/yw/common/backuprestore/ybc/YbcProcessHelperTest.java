@@ -5,12 +5,14 @@ package com.yugabyte.yw.common.backuprestore.ybc;
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import com.yugabyte.yw.common.RemoteTransportSimulator;
 import com.yugabyte.yw.common.RemoteTransportSimulator.Transport;
 import com.yugabyte.yw.common.ShellResponse;
+import com.yugabyte.yw.common.backuprestore.ybc.YbcProcessHelper.ExtraYbcProcessException;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.util.Arrays;
 import java.util.Collections;
@@ -77,13 +79,15 @@ public class YbcProcessHelperTest {
     YbcProcessHelper.checkKillAll(node, output("YBC_STOPPED:12 13\nYBC_LEFT:"));
     RuntimeException e =
         assertThrows(
-            RuntimeException.class,
+            ExtraYbcProcessException.class,
             () -> YbcProcessHelper.checkKillAll(node, output("YBC_STOPPED:12 13\nYBC_LEFT:13")));
     assertThat(e.getMessage(), containsString("still running on node yb-n1"));
     assertThat(e.getMessage(), containsString("13"));
-    assertThrows(
-        RuntimeException.class,
-        () -> YbcProcessHelper.checkKillAll(node, ShellResponse.create(1, "ssh failed")));
+    e =
+        assertThrows(
+            RuntimeException.class,
+            () -> YbcProcessHelper.checkKillAll(node, ShellResponse.create(1, "ssh failed")));
+    assertFalse(e instanceof ExtraYbcProcessException);
   }
 
   @Test
@@ -92,12 +96,14 @@ public class YbcProcessHelperTest {
     YbcProcessHelper.checkSingle(node, output(one), true);
     YbcProcessHelper.checkSingle(node, output(one), false);
     YbcProcessHelper.checkSingle(node, output("YBC_PIDS:"), false);
-    assertThrows(
-        RuntimeException.class,
-        () -> YbcProcessHelper.checkSingle(node, output("YBC_PIDS:"), true));
     RuntimeException e =
         assertThrows(
             RuntimeException.class,
+            () -> YbcProcessHelper.checkSingle(node, output("YBC_PIDS:"), true));
+    assertFalse(e instanceof ExtraYbcProcessException);
+    e =
+        assertThrows(
+            ExtraYbcProcessException.class,
             () -> YbcProcessHelper.checkSingle(node, output("YBC_PIDS:170 171"), false));
     assertThat(e.getMessage(), containsString("found 2"));
   }

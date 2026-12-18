@@ -22,6 +22,7 @@ import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcManager;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcProcessHelper;
+import com.yugabyte.yw.common.backuprestore.ybc.YbcProcessHelper.ExtraYbcProcessException;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
@@ -351,6 +352,7 @@ public class YbcUpgrade {
       setYBCUpgradeProcess(universeUUID);
     }
 
+    ExtraYbcProcessException extraYbc = null;
     for (NodeDetails node : universe.getNodes()) {
       if (isMasterOnlyNode(node)) {
         continue;
@@ -364,7 +366,20 @@ public class YbcUpgrade {
             universe.getUniverseUUID(),
             e);
         failedYBCUpgradeUniverseSet.add(universeUUID);
+        if (e instanceof ExtraYbcProcessException extra) {
+          if (extraYbc == null) {
+            extraYbc = extra;
+          } else {
+            extraYbc.addSuppressed(extra);
+          }
+        }
       }
+    }
+    // UpgradeYbc sees only what its poll of the YBC port finds, which may be the new copy of a
+    // pair, so rethrow a stray YBC. Other node failures stay caught: with validateOnlyLiveNodes it
+    // must tolerate the nodes that are down.
+    if (extraYbc != null) {
+      throw extraYbc;
     }
   }
 

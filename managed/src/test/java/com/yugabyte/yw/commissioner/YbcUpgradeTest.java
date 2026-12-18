@@ -37,6 +37,7 @@ import com.yugabyte.yw.common.PlatformScheduler;
 import com.yugabyte.yw.common.ReleaseManager;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.backuprestore.ybc.YbcProcessHelper.ExtraYbcProcessException;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
@@ -214,6 +215,26 @@ public class YbcUpgradeTest extends FakeDBApplication {
                 p ->
                     p instanceof AnsibleClusterServerCtl.Params
                         && "start".equals(((AnsibleClusterServerCtl.Params) p).command)));
+  }
+
+  @Test
+  public void testUpgradeYbcThrowsOnStrayYbc() {
+    lenient()
+        .when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList()))
+        .thenAnswer(inv -> ybcCommandResponse(inv.getArgument(1), "", "1234 5678"));
+    // UpgradeYbc's own checks may pass on such a node, so the error must reach it.
+    assertThrows(
+        ExtraYbcProcessException.class,
+        () -> ybcUpgrade.upgradeYBC(defaultUniverse.getUniverseUUID(), NEW_YBC_VERSION, true));
+  }
+
+  @Test
+  public void testUpgradeYbcKeepsOtherNodeFailuresCaught() throws Exception {
+    lenient()
+        .when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList()))
+        .thenReturn(ShellResponse.create(1, "connection reset"));
+    // UpgradeYbc with validateOnlyLiveNodes must get past a node that is down.
+    ybcUpgrade.upgradeYBC(defaultUniverse.getUniverseUUID(), NEW_YBC_VERSION, true);
   }
 
   @Test

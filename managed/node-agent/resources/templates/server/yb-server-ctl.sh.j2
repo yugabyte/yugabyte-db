@@ -224,6 +224,18 @@ is_systemd_install() {
   [[ "$(echo "$SYSTEMD_OPTION" | tr '[:upper:]' '[:lower:]')" == "true" ]]
 }
 
+# Starts yb-<arg1> through systemd: its user unit when there is one, else the system unit, as node
+# agent picks them (module/systemd.go). Cron sets no XDG_RUNTIME_DIR, which systemctl --user needs.
+start_systemd_unit() {
+  local unit="yb-$1.service" home
+  home=$(getent passwd "$(id -un)" | cut -d: -f6)
+  if [[ -f "$home/.config/systemd/user/$unit" ]]; then
+    XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" systemctl --user start "$unit"
+  else
+    sudo -n systemctl start "$unit"
+  fi
+}
+
 
 command=""
 daemon=""
@@ -300,12 +312,6 @@ if [[ "$daemon" == "controller" ]] && is_systemd_install; then
       echo "Please use systemctl commands instead."
       exit 1
     ;;
-    cron-check)
-      # YBA writes a "cron-check || start" crontab entry on a YBC upgrade of a useSystemd=false
-      # universe (YbcUpgrade.checkCronStatus). systemd restarts the daemon itself, so report it
-      # healthy: the entry is a no-op here rather than a refused start each minute.
-      exit 0
-    ;;
   esac
 fi
 
@@ -366,9 +372,22 @@ case "$command" in
   # As a result, this means that the cron should try to start the process only if the pid file
   # exists and the process is down. Therefore, if this check sees that we don't have a pid file, it
   # should just return 0 indicating to the cron that all is well.
-    yb_status=$(check_running)
+    # On a dead PID, check_running's set -e stops it at kill -0 with no output: take its status.
+    yb_status=$(check_running) || yb_status=$?
     if [[ $yb_status -eq $NO_PID_FILE ]]; then
       exit 0
+    fi
+    if [[ $yb_status -ne 0 && "$daemon" == "controller" ]] && is_systemd_install; then
+      # YBA writes a "cron-check || start" entry for useSystemd=false universes
+      # (YbcUpgrade.checkCronStatus), and an older YBA may have started this node's YBC from cron,
+      # outside systemd. That YBC has died, and the entry's start is refused above, so start the
+      # unit instead: a no-op if systemd's copy runs. Keep the PID file until it succeeds, so cron
+      # retries; without it, cron-check passes from then on.
+      if start_systemd_unit "$daemon"; then
+        rm -f "${daemon_pid_file}"
+        exit 0
+      fi
+      exit 1
     fi
     exit $yb_status
   ;;
