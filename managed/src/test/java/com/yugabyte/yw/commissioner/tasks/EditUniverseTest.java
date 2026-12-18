@@ -1927,6 +1927,17 @@ public class EditUniverseTest extends UniverseModifyBaseTest {
             any(), eq("region-1"), any(), any(), eq(List.of(5434, 9042)), any());
   }
 
+  private void allowManagedLoadBalancer() {
+    factory
+        .forUniverse(defaultUniverse)
+        .setValue("yb.checks.node_disk_size.target_usage_percentage", "0");
+    factory.globalRuntimeConf().setValue("yb.checks.change_master_config.enabled", "false");
+    factory
+        .forProvider(defaultProvider)
+        .setValue("yb.universe.managed_load_balancer_enabled", "true");
+    when(cloudAPI.supportsManagedLoadBalancer()).thenReturn(true);
+  }
+
   private Universe givenUserLoadBalancer() {
     factory
         .forUniverse(defaultUniverse)
