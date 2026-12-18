@@ -121,7 +121,8 @@ TEST_F(DocVectorIndexTest, ForcedStampFlushesFrontiersOfEmptyInserts) {
 
   ConsensusFrontiers frontiers;
   frontiers.Largest().set_op_id(OpId(1, 10));
-  ASSERT_OK(index->Insert({}, InsertOptions { .frontiers = &frontiers }));
+  auto batch = index->CreateInsertBatch();
+  ASSERT_OK(index->Insert(std::move(*batch), InsertOptions { .frontiers = &frontiers }));
 
   const OpId kForcedOpId(1, 5);
   ConsensusFrontier stamp;
