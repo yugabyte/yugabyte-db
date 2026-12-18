@@ -2517,8 +2517,8 @@ Status PgsqlWriteOperation::FillRemovedVectorId(
   if (!old_vector_value) {
     return Status::OK();
   }
-  // A table which writes no reverse mapping gets tombstones with nothing behind them, which regular
-  // compactions drop, while its vector indexes get the deletions, see
+  // The apply tombstones the reverse mapping entry of the vector, or for a table which writes no
+  // reverse mapping adds the deletion to its vector indexes, see
   // VectorIndexesUpdater::DeleteVectors.
   auto vector_value = dockv::EncodedDocVectorValue::FromSlice(old_vector_value->binary_value());
   VLOG_WITH_FUNC(4) << "Old vector id: " << AsString(vector_value.DecodeId());

@@ -941,8 +941,8 @@ TEST_F(PgVectorIndexUtilTest, SstDump) {
       output);
 }
 
-// With vector_index_store_payload enabled the vector index writes no reverse mapping entries, only
-// the tombstones of deleted and replaced vectors, see PgsqlWriteOperation::FillRemovedVectorId.
+// With vector_index_store_payload enabled writes add nothing to the reverse mapping, not even the
+// tombstones of deleted and replaced vectors (GH#40775).
 TEST_F(PgVectorIndexUtilTest, SstDumpStoredYbctid) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
 
@@ -956,15 +956,9 @@ TEST_F(PgVectorIndexUtilTest, SstDumpStoredYbctid) {
   ASSERT_OK(conn.Execute("DELETE FROM test WHERE id = 2"));
   ASSERT_OK(conn.Execute("UPDATE test SET embedding = '[10, 20, 30]' WHERE id = 4"));
 
-  // The deleted vector of row 2 and the vector replaced by the update of row 4 add only
-  // tombstones.
-  ASSERT_OK(cluster_->FlushTablets());
-  ASSERT_STR_EQ_VERBOSE_TRIMMED(
-      R"#(
-          vector_0 -> DEL
-          vector_1 -> DEL
-      )#",
-      ASSERT_RESULT(DumpSingleTabletReverseMapping()));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_TRUE(ASSERT_RESULT(HasVectorDeletion()));
+  ASSERT_STR_EQ_VERBOSE_TRIMMED("", ASSERT_RESULT(DumpSingleTabletReverseMapping()));
 
   // Search resolves rows from the ybctids stored in the vector index and skips both the deleted
   // row and the vector left behind by the update, because it fetches the row they point to.
@@ -1137,8 +1131,7 @@ TEST_F(PgVectorIndexUtilTest, IndexCheckStoredPayload) {
 }
 
 // The reverse mapping decision is fixed for the table, so an index created after the gflag is
-// turned off still stores payloads and the table keeps writing no reverse mapping entries, only the
-// tombstones of deleted vectors.
+// turned off still stores payloads and the table keeps writing nothing to the reverse mapping.
 TEST_F(PgVectorIndexUtilTest, StoredYbctidFixedForTable) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
 
@@ -1153,10 +1146,8 @@ TEST_F(PgVectorIndexUtilTest, StoredYbctidFixedForTable) {
   ASSERT_OK(InsertRows(conn, kNumRows + 1, kNumRows * 2));
   ASSERT_OK(conn.Execute("DELETE FROM test WHERE id = 2"));
   ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
-  ASSERT_OK(cluster_->FlushTablets());
-
-  ASSERT_STR_EQ_VERBOSE_TRIMMED(
-      "vector_0 -> DEL", ASSERT_RESULT(DumpSingleTabletReverseMapping()));
+  ASSERT_TRUE(ASSERT_RESULT(HasVectorDeletion()));
+  ASSERT_STR_EQ_VERBOSE_TRIMMED("", ASSERT_RESULT(DumpSingleTabletReverseMapping()));
 }
 
 // A table created with vector_index_store_payload writes no reverse mapping, so compaction drops
@@ -1564,6 +1555,7 @@ void PgVectorIndexUtilTest::TestFastPathVectorDeletion(const std::string& statem
   ASSERT_OK(conn.Execute(statement));
   ASSERT_TRUE(ASSERT_RESULT(HasVectorDeletion()));
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_transaction_ignore_applying_probability) = 0.0;
+  ASSERT_STR_EQ_VERBOSE_TRIMMED("", ASSERT_RESULT(DumpSingleTabletReverseMapping()));
 }
 
 TEST_F(PgVectorIndexUtilTest, StoredPayloadFastPathUpdate) {

@@ -846,6 +846,11 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
   Status CheckColocationPacking(
       ColocationId colocation_id, uint32_t schema_version, HybridTime history_cutoff) override;
 
+  // False when the tablet has tables with vectors, and none of them writes the reverse mapping.
+  // With no such table it is true: an automatic mode xCluster target applies the rows of a new
+  // colocated table before the table is added, and its reverse mapping repair needs the tombstones.
+  bool MayHaveVectorReverseMapping() override EXCLUDES(data_mutex_);
+
   // Apply path: a table tombstone was written for this table. Forward to DocReadContext so the
   // colocated tombstone-time cache is invalidated (watermark/generation advanced, cache cleared).
   void NotifyTableTombstoneWritten(ColocationId colocation_id, HybridTime write_ht) override;
@@ -998,6 +1003,9 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
 
   // KV-store for this Raft group.
   KvStoreInfo kv_store_;
+
+  // Cached MayHaveVectorReverseMapping(), reset when the tables or their schemas change.
+  std::optional<bool> may_have_vector_reverse_mapping_ GUARDED_BY(data_mutex_);
 
   FsManager* const fs_manager_;
 

@@ -26,6 +26,7 @@
 #include "yb/common/ddl_mode-test-util.h"
 #include "yb/common/xcluster_util.h"
 #include "yb/docdb/consensus_frontier.h"
+#include "yb/dockv/value_type.h"
 #include "yb/gutil/strings/join.h"
 #include "yb/integration-tests/cdc_test_util.h"
 #include "yb/integration-tests/xcluster/xcluster_test_utils.h"
@@ -312,6 +313,9 @@ class XClusterDBScopedTest : public XClusterYsqlTestBase {
   }
 
   void TestNonTransactionalVectorUpdates();
+
+  // Checks that the target wrote nothing to the vector reverse mapping of vec_tbl.
+  void CheckNoReverseMappingOnTarget();
   void TestColocationParentCreatedAfterSetup();
 };
 
@@ -1286,13 +1290,30 @@ TEST_F_EX(XClusterDBScopedTest, VectorIndexUpdatesWithDifferentTabletLayouts,
   TestVectorIndexUpdatesWithDifferentTabletLayouts();
 }
 
+void XClusterDBScopedTest::CheckNoReverseMappingOnTarget() {
+  for (const auto& peer :
+       ASSERT_RESULT(ListTabletPeersForTableName(consumer_cluster(), "vec_tbl"))) {
+    auto tablet = ASSERT_RESULT(peer->shared_tablet());
+    std::unique_ptr<rocksdb::Iterator> iter(
+        tablet->regular_db()->NewIterator(rocksdb::ReadOptions()));
+    const Slice prefix(&dockv::KeyEntryTypeAsChar::kVectorIndexMetadata, 1);
+    size_t num_entries = 0;
+    for (iter->Seek(prefix); iter->Valid() && iter->key().starts_with(prefix); iter->Next()) {
+      ++num_entries;
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(num_entries, 0) << peer->LogPrefix();
+  }
+}
+
 // A table which writes no reverse mapping sends the replaced vector ids in delete_vector_ids too.
 // Every target tablet holding rows of the batch has to mark the vector deletion, or its searches
 // skip the row check and return rows at the vectors left in the index.
 TEST_F_EX(XClusterDBScopedTest, VectorIndexStoredPayloadUpdatesWithDifferentTabletLayouts,
           XClusterDBScopedAutomaticModeTest) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
-  TestVectorIndexUpdatesWithDifferentTabletLayouts();
+  ASSERT_NO_FATALS(TestVectorIndexUpdatesWithDifferentTabletLayouts());
+  CheckNoReverseMappingOnTarget();
 }
 
 // A single-row autocommit update of a table without secondary indexes takes the fast path, so the
@@ -1398,7 +1419,8 @@ TEST_F(XClusterDBScopedTest, VectorIndexNonTransactionalUpdates) {
 
 TEST_F(XClusterDBScopedTest, VectorIndexStoredPayloadNonTransactionalUpdates) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
-  TestNonTransactionalVectorUpdates();
+  ASSERT_NO_FATALS(TestNonTransactionalVectorUpdates());
+  CheckNoReverseMappingOnTarget();
 }
 
 // The source deletes a row or updates its vector while the transaction that inserted it is
