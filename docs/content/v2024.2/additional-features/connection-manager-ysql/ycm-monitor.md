@@ -96,6 +96,14 @@ Connection Manager provides the following log levels that you can set using the 
 
 In v2024.2.12.0 and later, configuration logging is always on, so you don't need to set `log_config`. If you include it in the flag, it is accepted but has no effect. In earlier releases, `log_config` is off unless you add it to the flag.
 
+In v2024.2.12.0 and later, you can change `ysql_conn_mgr_log_settings` at runtime without restarting the YB-TServer. For example:
+
+```sh
+./bin/yb-ts-cli --server_address=<tserver_ip>:9100 set_flag ysql_conn_mgr_log_settings "log_debug,log_query"
+```
+
+Connection Manager reloads its configuration and applies the new log settings. In earlier releases, changing the flag requires a YB-TServer restart.
+
 The structure of a log line is as follows:
 
 ```prolog
