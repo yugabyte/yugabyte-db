@@ -79,7 +79,7 @@ public class NodeUniverseManagerTransportTest extends FakeDBApplication {
 
   private RemoteBashRunSpec ysqlSpec(String dbName, String query, boolean authEnabled) {
     return nodeUniverseManager.buildYsqlBatchRunSpec(
-        node, universe, dbName, List.of(query), 300L, authEnabled, false);
+        node, universe, dbName, List.of(query), 300L, authEnabled, false, true);
   }
 
   /** Asserts the argv arrives unchanged on every transport that carries this command. */

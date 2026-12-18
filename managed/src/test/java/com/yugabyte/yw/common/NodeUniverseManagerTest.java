@@ -67,6 +67,67 @@ public class NodeUniverseManagerTest extends FakeDBApplication {
   }
 
   @Test
+  public void testRunYsqlBatchCommandsDisablesCommandLogging() {
+    Universe universe =
+        ModelFactory.createFromConfig(defaultProvider, "slow-query-test", "r1-az1-1-1");
+    NodeDetails node = universe.getUniverseDetails().nodeDetailsSet.iterator().next();
+    String sensitiveQuery = "SELECT query, calls FROM pg_stat_statements WHERE query LIKE '%ssn%'";
+
+    when(shellProcessHandler.run(anyList(), any(ShellProcessContext.class)))
+        .thenReturn(ShellResponse.create(0, "ok"));
+
+    nodeUniverseManager.runYsqlBatchCommands(
+        node, universe, "postgres", List.of(sensitiveQuery), 180L, false, false, false);
+
+    verify(shellProcessHandler).run(commandCaptor.capture(), shellProcessContextCaptor.capture());
+    ShellProcessContext context = shellProcessContextCaptor.getValue();
+    assertFalse(context.isLogCmdOutput());
+    assertTrue(context.isSensitiveOutput());
+    assertTrue(context.getRedactedVals().containsValue(Util.REDACTED_YSQL_QUERY));
+    assertTrue(
+        context.getRedactedVals().keySet().stream()
+            .anyMatch(val -> val.contains("pg_stat_statements")));
+  }
+
+  @Test
+  public void testRunYsqlBatchCommandsLogsCommandByDefault() {
+    Universe universe =
+        ModelFactory.createFromConfig(defaultProvider, "slow-query-test-2", "r1-az1-1-1");
+    NodeDetails node = universe.getUniverseDetails().nodeDetailsSet.iterator().next();
+    String query = "SELECT 1";
+
+    when(shellProcessHandler.run(anyList(), any(ShellProcessContext.class)))
+        .thenReturn(ShellResponse.create(0, "ok"));
+
+    nodeUniverseManager.runYsqlBatchCommands(
+        node, universe, "postgres", List.of(query), 180L, false, false, true);
+
+    verify(shellProcessHandler).run(commandCaptor.capture(), shellProcessContextCaptor.capture());
+    ShellProcessContext context = shellProcessContextCaptor.getValue();
+    assertTrue(context.isLogCmdOutput());
+    assertFalse(context.isSensitiveOutput());
+    assertTrue(context.getRedactedVals().isEmpty());
+  }
+
+  @Test
+  public void testRunYsqlBatchCommandsWithPasswordIsNotSensitiveOutput() {
+    Universe universe =
+        ModelFactory.createFromConfig(defaultProvider, "slow-query-test-3", "r1-az1-1-1");
+    NodeDetails node = universe.getUniverseDetails().nodeDetailsSet.iterator().next();
+
+    when(shellProcessHandler.run(anyList(), any(ShellProcessContext.class)))
+        .thenReturn(ShellResponse.create(0, "ok"));
+
+    nodeUniverseManager.runYsqlBatchCommands(
+        node, universe, "postgres", List.of("ALTER USER u PASSWORD 'p'"), 180L, false, false, true);
+
+    verify(shellProcessHandler).run(commandCaptor.capture(), shellProcessContextCaptor.capture());
+    ShellProcessContext context = shellProcessContextCaptor.getValue();
+    assertFalse(context.isLogCmdOutput());
+    assertFalse(context.isSensitiveOutput());
+  }
+
+  @Test
   public void testGetYsqlSocketDirExpressionMatchesPort() {
     assertEquals(
         "$(dirname \"$(ls -t /tmp/.yb.*/.s.PGSQL.6970 2>/dev/null | head -1)\")",
@@ -112,7 +173,8 @@ public class NodeUniverseManagerTest extends FakeDBApplication {
     String logged =
         runYsqlBatchOverSsh(
             "admin-password-test",
-            "ALTER USER \"yugabyte\" WITH PASSWORD 'S3cr3t-pw'; SELECT pg_stat_statements_reset();");
+            "ALTER USER \"yugabyte\" WITH PASSWORD 'S3cr3t-pw'; SELECT pg_stat_statements_reset();",
+            true);
 
     assertTrue(logged.contains("PASSWORD"));
     assertFalse(logged.contains("S3cr3t-pw"));
@@ -141,12 +203,24 @@ public class NodeUniverseManagerTest extends FakeDBApplication {
     assertFalse(logged.contains("w0rd"));
   }
 
+  @Test
+  public void testRunYsqlBatchCommandsRedactsQueryOverSsh() {
+    String logged =
+        runYsqlBatchOverSsh(
+            "redacted-query-test",
+            "SELECT query FROM pg_stat_statements WHERE query LIKE '%ssn%'",
+            false);
+
+    assertTrue(logged.contains(Util.REDACTED_YSQL_QUERY));
+    assertFalse(logged.contains("ssn"));
+  }
+
   /** run_query passes user SQL through, which may end without ';' or use lowercase. */
   @Test
   public void testRunYsqlBatchCommandsRedactsUnterminatedPasswordOverSsh() {
     String logged =
         runYsqlBatchOverSsh(
-            "unterminated-password-test", "create user s_live password 'S3cr3t pw$1'");
+            "unterminated-password-test", "create user s_live password 'S3cr3t pw$1'", true);
 
     assertTrue(logged.contains("PASSWORD REDACTED"));
     assertFalse(logged.contains("S3cr3t"));
@@ -160,7 +234,8 @@ public class NodeUniverseManagerTest extends FakeDBApplication {
             "format-password-test",
             "DO $$DECLARE time TIMESTAMP := now() + INTERVAL '4 HOURS';\nBEGIN\n"
                 + "EXECUTE format('CREATE ROLE yugabyte_upgrade WITH SUPERUSER LOGIN PASSWORD"
-                + " ''Ab1!@^*zQ9'' VALID UNTIL ''%s'';', time);\nEND$$;\n");
+                + " ''Ab1!@^*zQ9'' VALID UNTIL ''%s'';', time);\nEND$$;\n",
+            true);
 
     assertTrue(logged, logged.contains("PASSWORD REDACTED VALID UNTIL ''%s''"));
     assertFalse(logged, logged.contains("Ab1!@^*zQ9"));
@@ -186,14 +261,14 @@ public class NodeUniverseManagerTest extends FakeDBApplication {
   }
 
   /** Returns the argv as ShellProcessHandler logs it. */
-  private String runYsqlBatchOverSsh(String universeName, String query) {
+  private String runYsqlBatchOverSsh(String universeName, String query, boolean logCmdOutput) {
     Universe universe = ModelFactory.createFromConfig(defaultProvider, universeName, "r1-az1-1-1");
     NodeDetails node = universe.getUniverseDetails().nodeDetailsSet.iterator().next();
     when(shellProcessHandler.run(anyList(), any(ShellProcessContext.class)))
         .thenReturn(ShellResponse.create(0, "ok"));
 
     nodeUniverseManager.runYsqlBatchCommands(
-        node, universe, "yugabyte", List.of(query), 180L, false, false);
+        node, universe, "yugabyte", List.of(query), 180L, false, false, logCmdOutput);
 
     verify(shellProcessHandler).run(commandCaptor.capture(), shellProcessContextCaptor.capture());
     List<String> sent = commandCaptor.getValue();

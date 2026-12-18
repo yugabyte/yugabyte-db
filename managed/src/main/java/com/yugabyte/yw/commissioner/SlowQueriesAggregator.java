@@ -48,7 +48,7 @@ public class SlowQueriesAggregator {
   private final String DELETE_DATA_QUERY =
       "DELETE FROM %s WHERE timestamp < now() - interval '%d days';";
   private final String INSERT_DATA_QUERY =
-      "INSERT INTO %s VALUES ('%s', %s, %s, %s, $$%s$$, '%s', %s, %s, %s, %s);";
+      "INSERT INTO %s VALUES ('%s', %s, %s, %s, %s, %s, %s, %s, %s, %s);";
   private final DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
   @Inject
@@ -88,6 +88,8 @@ public class SlowQueriesAggregator {
       }
       try {
         var node = CommonUtils.getServerToRunYsqlQuery(universe);
+        boolean slowQueryDisableCommandLogging =
+            confGetter.getConfForScope(universe, UniverseConfKeys.slowQueryDisableCommandLogging);
         log.info("Saving slow queries data for universe {}", universe.getName());
         RunQueryFormData runQueryFormData = new RunQueryFormData();
         runQueryFormData.setDbName(Util.SYSTEM_PLATFORM_DB);
@@ -95,7 +97,8 @@ public class SlowQueriesAggregator {
             String.format(CREATE_TABLE_QUERY, Util.SLOW_QUERIES_AGGREGATATION_TABLE));
 
         // Run idempotent create table query.
-        queryExecutor.executeQueryInNodeShell(universe, runQueryFormData, node);
+        queryExecutor.executeQueryInNodeShell(
+            universe, runQueryFormData, node, !slowQueryDisableCommandLogging);
 
         // Delete old data.
         runQueryFormData.setQuery(
@@ -103,7 +106,8 @@ public class SlowQueriesAggregator {
                 DELETE_DATA_QUERY,
                 Util.SLOW_QUERIES_AGGREGATATION_TABLE,
                 confGetter.getConfForScope(universe, UniverseConfKeys.slowQueryRetentionDays)));
-        queryExecutor.executeQueryInNodeShell(universe, runQueryFormData, node);
+        queryExecutor.executeQueryInNodeShell(
+            universe, runQueryFormData, node, !slowQueryDisableCommandLogging);
 
         // Fetch slow queries and insert in the table.
         JsonNode newData = queryHelper.slowQueries(universe);
@@ -120,15 +124,19 @@ public class SlowQueriesAggregator {
                     data.get("dbid").asText(),
                     data.get("userid").asText(),
                     data.get("queryid").asText(),
-                    data.get("query").asText(),
-                    data.get("datname").asText(),
+                    toEscapeStringLiteral(data.get("query").asText()),
+                    toEscapeStringLiteral(data.get("datname").asText()),
                     data.get("P99").asText(),
                     data.get("rows").asText(),
                     data.get("calls").asText(),
                     data.get("mean_time").asText()));
           }
           queryExecutor.executeQueryBatchInNodeShell(
-              universe, Util.SYSTEM_PLATFORM_DB, insertQueries, node);
+              universe,
+              Util.SYSTEM_PLATFORM_DB,
+              insertQueries,
+              node,
+              !slowQueryDisableCommandLogging);
         }
       } catch (Exception e) {
         log.error(
@@ -137,5 +145,10 @@ public class SlowQueriesAggregator {
             e.getMessage());
       }
     }
+  }
+
+  // An E'' literal reads backslashes the same whatever standard_conforming_strings is set to.
+  private static String toEscapeStringLiteral(String value) {
+    return "E'" + value.replace("\\", "\\\\").replace("'", "''") + "'";
   }
 }

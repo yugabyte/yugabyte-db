@@ -3,26 +3,41 @@ package com.yugabyte.yw.common;
 import static com.yugabyte.yw.common.TestHelper.testDatabase;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static play.inject.Bindings.bind;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.collect.ImmutableList;
 import com.typesafe.config.Config;
 import com.yugabyte.yw.commissioner.HealthChecker;
 import com.yugabyte.yw.common.config.DummyRuntimeConfigFactoryImpl;
+import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.RuntimeConfigFactory;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagsValidation;
 import com.yugabyte.yw.forms.DatabaseUserDropFormData;
 import com.yugabyte.yw.forms.DatabaseUserFormData;
+import com.yugabyte.yw.forms.RunQueryFormData;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.stream.Collectors;
 import junitparams.JUnitParamsRunner;
 import junitparams.Parameters;
 import kamon.instrumentation.play.GuiceModule;
@@ -30,6 +45,7 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.pac4j.play.LogoutController;
+import org.slf4j.LoggerFactory;
 import play.Application;
 import play.inject.guice.GuiceApplicationBuilder;
 
@@ -65,6 +81,7 @@ public class YsqlQueryExecutorTest extends PlatformGuiceApplicationBaseTest {
   }
 
   protected RuntimeConfigFactory mockRuntimeConfigFactory;
+  protected RuntimeConfGetter mockConfGetter;
   protected YsqlQueryExecutor ysqlQueryExecutor;
   protected Universe universe;
   protected UniverseDefinitionTaskParams details;
@@ -76,15 +93,19 @@ public class YsqlQueryExecutorTest extends PlatformGuiceApplicationBaseTest {
   @Before
   public void setUp() {
     mockRuntimeConfigFactory = mock(RuntimeConfigFactory.class);
+    mockConfGetter = mock(RuntimeConfGetter.class);
     when(mockRuntimeConfigFactory.forUniverse(any())).thenReturn(mockRuntimeConfig);
     when(mockRuntimeConfigFactory.forCustomer(any())).thenReturn(mockRuntimeConfig);
     when(mockRuntimeConfig.getBoolean("yb.cloud.enabled")).thenReturn(true);
     when(mockRuntimeConfig.getLong("yb.ysql_timeout_secs")).thenReturn(180L);
+    when(mockConfGetter.getConfForScope(any(Universe.class), eq(UniverseConfKeys.ysqlTimeoutSecs)))
+        .thenReturn(180L);
 
     ysqlQueryExecutor =
         spy(
             new YsqlQueryExecutor(
                 mockRuntimeConfigFactory, mockNodeUniverseManager, mockGFlagsValidation));
+    ysqlQueryExecutor.confGetter = mockConfGetter;
 
     universe = mock(Universe.class);
     when(universe.getVersions()).thenReturn(ImmutableList.of("2.15.0.0-b1"));
@@ -127,7 +148,7 @@ public class YsqlQueryExecutorTest extends PlatformGuiceApplicationBaseTest {
   public void createUser(boolean failure, int errorCode) {
     when(universe.getMasterLeaderNode()).thenReturn(errorCode == 500 ? null : node);
     when(mockNodeUniverseManager.runYsqlCommand(
-            any(), any(), any(), any(), anyLong(), anyBoolean(), anyBoolean()))
+            any(), any(), any(), any(), anyLong(), anyBoolean(), anyBoolean(), anyBoolean()))
         .thenReturn(errorCode == 400 ? failureResponse : new ShellResponse());
     if (failure) {
       PlatformServiceException exception =
@@ -144,7 +165,7 @@ public class YsqlQueryExecutorTest extends PlatformGuiceApplicationBaseTest {
   public void createRestrictedUser(boolean failure, int errorCode) {
     when(universe.getMasterLeaderNode()).thenReturn(errorCode == 500 ? null : node);
     when(mockNodeUniverseManager.runYsqlCommand(
-            any(), any(), any(), any(), anyLong(), anyBoolean(), anyBoolean()))
+            any(), any(), any(), any(), anyLong(), anyBoolean(), anyBoolean(), anyBoolean()))
         .thenReturn(errorCode == 400 ? failureResponse : new ShellResponse());
     if (failure) {
       PlatformServiceException exception =
@@ -166,7 +187,7 @@ public class YsqlQueryExecutorTest extends PlatformGuiceApplicationBaseTest {
 
     when(universe.getMasterLeaderNode()).thenReturn(errorCode == 500 ? null : node);
     when(mockNodeUniverseManager.runYsqlCommand(
-            any(), any(), any(), any(), anyLong(), anyBoolean(), anyBoolean()))
+            any(), any(), any(), any(), anyLong(), anyBoolean(), anyBoolean(), anyBoolean()))
         .thenReturn(errorCode == 400 ? failureResponse : new ShellResponse());
     if (failure) {
       PlatformServiceException exception =
@@ -176,6 +197,176 @@ public class YsqlQueryExecutorTest extends PlatformGuiceApplicationBaseTest {
     } else {
       ysqlQueryExecutor.dropUser(universe, dropForm);
     }
+  }
+
+  @Test
+  public void testExecuteQueryInNodeShellDisablesCommandLogging() {
+    RunQueryFormData queryParams = new RunQueryFormData();
+    queryParams.setDbName("postgres");
+    queryParams.setQuery("SELECT query, calls FROM pg_stat_statements");
+
+    when(mockNodeUniverseManager.runYsqlCommand(
+            eq(node),
+            eq(universe),
+            eq("postgres"),
+            anyString(),
+            eq(180L),
+            anyBoolean(),
+            anyBoolean(),
+            eq(false)))
+        .thenReturn(new ShellResponse());
+
+    ysqlQueryExecutor.executeQueryInNodeShell(universe, queryParams, node, false);
+
+    verify(mockNodeUniverseManager)
+        .runYsqlCommand(
+            eq(node),
+            eq(universe),
+            eq("postgres"),
+            anyString(),
+            eq(180L),
+            anyBoolean(),
+            anyBoolean(),
+            eq(false));
+  }
+
+  @Test
+  public void testExecuteQueryInNodeShellLogsCommandByDefault() {
+    RunQueryFormData queryParams = new RunQueryFormData();
+    queryParams.setDbName("postgres");
+    queryParams.setQuery("SELECT 1");
+
+    when(mockNodeUniverseManager.runYsqlCommand(
+            eq(node),
+            eq(universe),
+            eq("postgres"),
+            anyString(),
+            eq(180L),
+            anyBoolean(),
+            anyBoolean(),
+            eq(true)))
+        .thenReturn(new ShellResponse());
+
+    ysqlQueryExecutor.executeQueryInNodeShell(universe, queryParams, node);
+
+    verify(mockNodeUniverseManager)
+        .runYsqlCommand(
+            eq(node),
+            eq(universe),
+            eq("postgres"),
+            anyString(),
+            eq(180L),
+            anyBoolean(),
+            anyBoolean(),
+            eq(true));
+  }
+
+  @Test
+  public void testExecuteQueryBatchInNodeShellDisablesCommandLogging() {
+    List<String> queries = List.of("INSERT INTO slow_queries_data VALUES ('secret query')");
+
+    when(mockNodeUniverseManager.runYsqlBatchCommands(
+            eq(node),
+            eq(universe),
+            eq(Util.SYSTEM_PLATFORM_DB),
+            eq(queries),
+            eq(180L),
+            anyBoolean(),
+            anyBoolean(),
+            eq(false)))
+        .thenReturn(new ShellResponse());
+
+    ysqlQueryExecutor.executeQueryBatchInNodeShell(
+        universe, Util.SYSTEM_PLATFORM_DB, queries, node, false);
+
+    verify(mockNodeUniverseManager)
+        .runYsqlBatchCommands(
+            eq(node),
+            eq(universe),
+            eq(Util.SYSTEM_PLATFORM_DB),
+            eq(queries),
+            eq(180L),
+            anyBoolean(),
+            anyBoolean(),
+            eq(false));
+  }
+
+  @Test
+  @Parameters({"true", "false"})
+  public void testParseErrorLogsResponseOnlyWhenLoggingEnabled(boolean logCmdOutput) {
+    RunQueryFormData queryParams = new RunQueryFormData();
+    queryParams.setDbName("postgres");
+    queryParams.setQuery("SELECT query FROM pg_stat_statements");
+    when(mockNodeUniverseManager.runYsqlCommand(
+            any(), any(), any(), any(), anyLong(), anyBoolean(), anyBoolean(), anyBoolean()))
+        .thenReturn(
+            ShellResponse.create(0, " jsonb_agg\n---\n [{\"query\": sentinel_query}]\n(1 row)"));
+    List<JsonNode> results = new ArrayList<>();
+
+    List<String> logged =
+        loggedErrors(
+            YsqlQueryExecutor.class,
+            () ->
+                results.add(
+                    ysqlQueryExecutor.executeQueryInNodeShell(
+                        universe, queryParams, node, logCmdOutput)));
+
+    assertTrue(results.get(0).has("error"));
+    assertEquals(1, logged.size());
+    assertEquals(logged.get(0), logCmdOutput, logged.get(0).contains("sentinel_query"));
+  }
+
+  @Test
+  @Parameters({"true", "false"})
+  public void testFailedQueriesLogOutputOnlyWhenLoggingEnabled(boolean logCmdOutput) {
+    RunQueryFormData queryParams = new RunQueryFormData();
+    queryParams.setDbName("postgres");
+    queryParams.setQuery("SELECT 1");
+    ShellResponse failure = ShellResponse.create(1, "ERROR:  sentinel_query");
+    when(mockNodeUniverseManager.runYsqlCommand(
+            any(), any(), any(), any(), anyLong(), anyBoolean(), anyBoolean(), anyBoolean()))
+        .thenReturn(failure);
+    when(mockNodeUniverseManager.runYsqlBatchCommands(
+            any(), any(), any(), any(), anyLong(), anyBoolean(), anyBoolean(), anyBoolean()))
+        .thenReturn(failure);
+    List<JsonNode> results = new ArrayList<>();
+
+    List<String> logged =
+        loggedErrors(
+            ShellResponse.class,
+            () -> {
+              results.add(
+                  ysqlQueryExecutor.executeQueryInNodeShell(
+                      universe, queryParams, node, logCmdOutput));
+              results.add(
+                  ysqlQueryExecutor.executeQueryBatchInNodeShell(
+                      universe, "postgres", List.of("SELECT 1"), node, logCmdOutput));
+            });
+
+    assertEquals(2, logged.size());
+    for (String line : logged) {
+      assertEquals(line, logCmdOutput, line.contains("sentinel_query"));
+    }
+    // Callers get the output either way.
+    for (JsonNode result : results) {
+      assertEquals("ERROR:  sentinel_query", result.get("error").asText());
+    }
+  }
+
+  private static List<String> loggedErrors(Class<?> loggerClass, Runnable action) {
+    Logger logger = (Logger) LoggerFactory.getLogger(loggerClass);
+    ListAppender<ILoggingEvent> appender = new ListAppender<>();
+    appender.start();
+    logger.addAppender(appender);
+    try {
+      action.run();
+    } finally {
+      logger.detachAppender(appender);
+    }
+    return appender.list.stream()
+        .filter(event -> Level.ERROR.equals(event.getLevel()))
+        .map(ILoggingEvent::getFormattedMessage)
+        .collect(Collectors.toList());
   }
 
   @Test

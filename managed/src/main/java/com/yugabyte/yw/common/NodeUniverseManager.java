@@ -596,14 +596,46 @@ public class NodeUniverseManager extends DevopsBase {
       long timeoutSec,
       boolean authEnabled,
       boolean cpEnabled) {
+    return runYsqlCommand(
+        node, universe, dbName, ysqlCommand, timeoutSec, authEnabled, cpEnabled, true);
+  }
+
+  public ShellResponse runYsqlCommand(
+      NodeDetails node,
+      Universe universe,
+      String dbName,
+      String ysqlCommand,
+      long timeoutSec,
+      boolean authEnabled,
+      boolean cpEnabled,
+      boolean logCmdOutput) {
     Cluster curCluster = universe.getCluster(node.placementUuid);
     Provider provider = Util.getProviderForNode(node, universe);
     if (provider.getCloudCode() == CloudType.local) {
       return localNodeUniverseManager.runYsqlCommand(
-          node, universe, dbName, ysqlCommand, timeoutSec, authEnabled, cpEnabled);
+          node, universe, dbName, ysqlCommand, timeoutSec, authEnabled, cpEnabled, logCmdOutput);
     }
     return runYsqlBatchCommands(
-        node, universe, dbName, List.of(ysqlCommand), timeoutSec, authEnabled, cpEnabled);
+        node,
+        universe,
+        dbName,
+        List.of(ysqlCommand),
+        timeoutSec,
+        authEnabled,
+        cpEnabled,
+        logCmdOutput);
+  }
+
+  public ShellResponse runYsqlBatchCommands(
+      NodeDetails node,
+      Universe universe,
+      String dbName,
+      List<String> ysqlCommands,
+      long timeoutSec,
+      boolean authEnabled,
+      boolean cpEnabled) {
+    return runYsqlBatchCommands(
+        node, universe, dbName, ysqlCommands, timeoutSec, authEnabled, cpEnabled, true);
   }
 
   /**
@@ -617,10 +649,11 @@ public class NodeUniverseManager extends DevopsBase {
       List<String> ysqlCommands,
       long timeoutSec,
       boolean authEnabled,
-      boolean cpEnabled) {
+      boolean cpEnabled,
+      boolean logCmdOutput) {
     RemoteBashRunSpec spec =
         buildYsqlBatchRunSpec(
-            node, universe, dbName, ysqlCommands, timeoutSec, authEnabled, cpEnabled);
+            node, universe, dbName, ysqlCommands, timeoutSec, authEnabled, cpEnabled, logCmdOutput);
     return runCommand(node, universe, spec.command, spec.context, false /* useBash */);
   }
 
@@ -632,7 +665,8 @@ public class NodeUniverseManager extends DevopsBase {
       List<String> ysqlCommands,
       long timeoutSec,
       boolean authEnabled,
-      boolean cpEnabled) {
+      boolean cpEnabled,
+      boolean logCmdOutput) {
     List<String> command = new ArrayList<>();
     command.add("bash");
     command.add("-c");
@@ -647,7 +681,7 @@ public class NodeUniverseManager extends DevopsBase {
     String bashCommandStr = String.join(" ", bashCommand);
     command.add(bashCommandStr);
     return new RemoteBashRunSpec(
-        command, buildYsqlShellContext(bashCommandStr, timeoutSec));
+        command, buildYsqlShellContext(bashCommandStr, timeoutSec, logCmdOutput));
   }
 
   private void appendYsqlSslExport(List<String> bashCommand, Cluster cluster) {
@@ -695,13 +729,17 @@ public class NodeUniverseManager extends DevopsBase {
         .replace("$", "\\$");
   }
 
-  private ShellProcessContext buildYsqlShellContext(String bashCommandStr, long timeoutSec) {
+  private ShellProcessContext buildYsqlShellContext(
+      String bashCommandStr, long timeoutSec, boolean logCmdOutput) {
     Map<String, String> valsToRedact = new HashMap<>();
-    if (StringUtils.containsIgnoreCase(bashCommandStr, Util.YSQL_PASSWORD_KEYWORD)) {
+    if (!logCmdOutput) {
+      valsToRedact.put(bashCommandStr, Util.REDACTED_YSQL_QUERY);
+    } else if (StringUtils.containsIgnoreCase(bashCommandStr, Util.YSQL_PASSWORD_KEYWORD)) {
       valsToRedact.put(bashCommandStr, Util.redactYsqlQuery(bashCommandStr));
     }
     return ShellProcessContext.builder()
-        .logCmdOutput(valsToRedact.isEmpty())
+        .logCmdOutput(logCmdOutput && valsToRedact.isEmpty())
+        .sensitiveOutput(!logCmdOutput)
         .timeoutSecs(timeoutSec)
         .redactedVals(valsToRedact)
         .build();
