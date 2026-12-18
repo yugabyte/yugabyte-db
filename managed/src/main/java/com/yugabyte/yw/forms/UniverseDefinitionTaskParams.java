@@ -412,8 +412,21 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
     private String reservationName;
   }
 
+  /** Per-zone reservations of the clouds that reserve by zone. */
+  public interface ZoneReservation {
+    String getZone();
+
+    void setZone(String zone);
+
+    String getRegion();
+
+    void setRegion(String region);
+
+    Map<String, PerInstanceTypeReservation> getReservationsByType();
+  }
+
   @Data
-  public static class AwsZoneReservation {
+  public static class AwsZoneReservation implements ZoneReservation {
     private UUID providerUUID;
     private String zone;
     private String region;
@@ -422,7 +435,7 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
   }
 
   @Data
-  public static class GcpZoneReservation {
+  public static class GcpZoneReservation implements ZoneReservation {
     private UUID providerUUID;
     private String zone;
     private String region;
@@ -457,7 +470,7 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
   }
 
   @Data
-  public static class OciZoneReservation {
+  public static class OciZoneReservation implements ZoneReservation {
     private String zone;
     private String region;
     private Map<String, PerInstanceTypeReservation> reservationsByType = new HashMap<>();

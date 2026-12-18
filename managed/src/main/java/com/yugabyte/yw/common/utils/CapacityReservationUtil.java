@@ -173,24 +173,15 @@ public class CapacityReservationUtil {
               }
             }
           }
-        } else if (reservationInfo instanceof UniverseDefinitionTaskParams.OciReservationInfo) {
-          for (UniverseDefinitionTaskParams.OciZoneReservation zoneReservation :
-              ((UniverseDefinitionTaskParams.OciReservationInfo) reservationInfo)
-                  .getReservationsByZoneMap()
-                  .values()) {
-            for (UniverseDefinitionTaskParams.PerInstanceTypeReservation perInstanceType :
-                zoneReservation.getReservationsByType().values()) {
-              for (UniverseDefinitionTaskParams.ZonedReservation zonedReservation :
-                  perInstanceType.getZonedReservation().values()) {
-                if (zonedReservation.getReservationName() != null
-                    && zonedReservation.getVmNames().contains(nodeName)) {
-                  log.debug(
-                      "Using oci capacity reservation {}", zonedReservation.getReservationName());
-                  return zonedReservation.getReservationName();
-                }
-              }
-            }
-          }
+        } else if (reservationInfo
+            instanceof UniverseDefinitionTaskParams.OciReservationInfo ociReservationInfo) {
+          return ociReservationInfo.getReservationsByZoneMap().values().stream()
+              .flatMap(zone -> zone.getReservationsByType().values().stream())
+              .flatMap(perType -> perType.getZonedReservation().values().stream())
+              .filter(r -> r.getReservationName() != null && r.getVmNames().contains(nodeName))
+              .map(UniverseDefinitionTaskParams.ZonedReservation::getReservationName)
+              .findFirst()
+              .orElse(null);
         }
       } catch (Exception e) {
         log.error("Failed to deserialize reservation", e);
