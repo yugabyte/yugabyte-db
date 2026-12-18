@@ -267,16 +267,16 @@ class DocVectorIndex {
   // maximum over the index chunks. That covers a truncate and a restore within the same Raft group,
   // whose chunks carry lower OpIds. kForce first sets the OpId of every chunk to the one of
   // `frontier`, for a restore whose chunks carry OpIds of another Raft group, which can be higher.
-  // It needs an index without unflushed data and with compactions off, as right after a restore.
+  // It flushes the index first and needs compactions off, as right after a restore.
   //
-  // Each stamp adds a frontier only chunk that stays in the manifest until a full compaction, so
-  // it is reserved for storage replacement and not used to advance an idle index.
+  // Each stamp flushes a frontiers only chunk and waits for it, so it is reserved for storage
+  // replacement and not used to advance an idle index.
   virtual Status ModifyFlushedFrontier(
       const ConsensusFrontier& frontier, rocksdb::FrontierModificationMode mode) = 0;
 
-  // Advances the flushed OpId of an index that holds nothing unflushed, without a chunk file.
-  // Unlike ModifyFlushedFrontier, repeated calls keep a single frontier only chunk, so it can be
-  // used to advance an idle index. Returns false when the index has unflushed data.
+  // Advances the flushed OpId of an index that holds nothing unflushed, without a flush, so it can
+  // be used to advance an idle index. Returns false when the index has unflushed data, frontiers
+  // of empty inserts included.
   virtual Result<bool> AdvanceFlushedOpId(const OpId& op_id) = 0;
 
   // Computes the requested frontiers (flushed and/or in-memory) atomically, so the views are
