@@ -28,6 +28,7 @@
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/countdown_latch.h"
 #include "yb/util/env.h"
+#include "yb/util/logging_test_util.h"
 #include "yb/util/path_util.h"
 #include "yb/util/power_loss_env.h"
 #include "yb/util/sync_point.h"
@@ -42,6 +43,7 @@ DECLARE_bool(allow_encryption_at_rest);
 DECLARE_bool(enable_automatic_tablet_splitting);
 DECLARE_bool(enable_table_owned_vector_reverse_mapping);
 DECLARE_bool(vector_index_enable_compactions);
+DECLARE_bool(vector_index_dump_stats);
 DECLARE_bool(vector_index_no_deletions_skip_filter_check);
 DECLARE_int32(heartbeat_interval_ms);
 DECLARE_int32(max_nexts_to_avoid_seek);
@@ -54,6 +56,12 @@ DECLARE_bool(vector_index_allow_parallel_compactions);
 DECLARE_int32(vector_index_files_number_compaction_trigger);
 DECLARE_uint32(vector_index_num_compactions_limit);
 DECLARE_uint64(vector_index_initial_chunk_size);
+
+namespace yb::docdb {
+
+extern uint64_t TEST_vector_index_filter_check_delay_ms;
+
+} // namespace yb::docdb
 
 namespace yb::vector_index {
 
@@ -260,6 +268,35 @@ TEST_P(PgVectorIndexSingleServerTest, SnapshotReadWithConcurrentDelete) {
   // Row 2 was deleted after the read time, so it should still be visible to the query.
   ASSERT_NO_FATALS(VerifyRows(read_conn, AddFilter::kFalse, ExpectedRows(kQueryLimit)));
   ASSERT_OK(read_conn.CommitTransaction());
+}
+
+// The tablet server should stop a search soon after the statement timeout cancels it.
+TEST_P(PgVectorIndexSingleServerTest, SearchStopsAtDeadline) {
+  constexpr size_t kNumRows = 100;
+
+  auto conn = ASSERT_RESULT(MakeIndexAndFill(kNumRows));
+  // Marks the tablet as having vector deletions, so the search checks every candidate.
+  ASSERT_OK(conn.ExecuteFormat("DELETE FROM test WHERE id = $0", kNumRows));
+
+  // The search checks at least 10 vectors, which takes at least 5s.
+  ANNOTATE_UNPROTECTED_WRITE(docdb::TEST_vector_index_filter_check_delay_ms) = 500;
+  auto reset_delay = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(docdb::TEST_vector_index_filter_check_delay_ms) = 0;
+  });
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_dump_stats) = true;
+  StringWaiterLogSink search_done("VI_STATS: PgsqlVectorFilter");
+  ASSERT_OK(conn.Execute("SET statement_timeout = '1s'"));
+  auto result = conn.Fetch(
+      Format("SELECT * FROM test $0", IndexQuerySuffix("[0.0, 0.0, 0.0]", 10)));
+  ASSERT_NOK(result);
+  ASSERT_STR_CONTAINS(result.status().ToString(), "statement timeout");
+  auto cancel_time = MonoTime::Now();
+  ASSERT_OK(search_done.WaitFor(30s * kTimeMultiplier));
+  auto search_time_after_cancel = MonoTime::Now() - cancel_time;
+  LOG(INFO) << "Search kept running for " << search_time_after_cancel << " after the cancel";
+  // The tablet server stops ysql_scan_deadline_margin_ms (1s) before the RPC deadline, which is
+  // pg_client_extra_timeout_ms (2s) after the statement timeout, plus up to one check delay.
+  ASSERT_LE(search_time_after_cancel, 3s * kTimeMultiplier);
 }
 
 // Reproduces the "Vector not found" flake from PgVectorIndexSnapshotTest.SnapshotSchedule by
