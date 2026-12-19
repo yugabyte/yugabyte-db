@@ -1122,6 +1122,14 @@ GetAllPublicationRelations(Oid pubid, char relkind, bool pubviaroot)
 												  PUBLICATION_PART_ROOT :
 												  PUBLICATION_PART_LEAF);
 
+	/*
+	 * YB: the YB branch below lists partitions even with pubviaroot, since
+	 * the virtual WAL polls their tablets, so it also has to skip the
+	 * partitions of an excluded partitioned table.
+	 */
+	if (IsYugaByteEnabled() && pubviaroot && exceptlist != NIL)
+		exceptlist = GetExcludedPublicationTables(pubid, PUBLICATION_PART_ALL);
+
 	classRel = table_open(RelationRelationId, AccessShareLock);
 
 	ScanKeyInit(&key[0],
@@ -1141,7 +1149,8 @@ GetAllPublicationRelations(Oid pubid, char relkind, bool pubviaroot)
 			Relation	rel;
 
 			rel = table_open(relid, AccessShareLock);
-			if (yb_is_publishable_relation(rel))
+			if (yb_is_publishable_relation(rel) &&
+				!list_member_oid(exceptlist, relid))
 				result = lappend_oid(result, relid);
 			table_close(rel, AccessShareLock);
 
@@ -1952,15 +1961,23 @@ yb_pg_get_publications_tables(List *publications, bool *yb_is_pub_all_tables,
 
 		list_free(pub_tables);
 
-		/*
-		 * Once we have processed a publication with alltables, we have found
-		 * all tables of the database. So, we don't need to process other
-		 * publications.
-		 */
 		if (has_alltables)
 		{
+			bool		has_except;
+
 			*yb_is_pub_all_tables = true;
-			break;
+
+			/*
+			 * Unless it has an EXCEPT list, a FOR ALL TABLES publication
+			 * lists every table, so the other publications cannot add any.
+			 * With one, another publication may still list an excluded
+			 * table.
+			 */
+			has_except = (yb_expand_all_tables_pub &&
+						  GetExcludedPublicationTables(pub->oid,
+													   PUBLICATION_PART_ROOT) != NIL);
+			if (!has_except)
+				break;
 		}
 	}
 
