@@ -16,6 +16,8 @@ To enhance the security of your database, you can enable login profiles to lock 
 
 When enabled, database administrators with superuser (or in YugabyteDB Aeon, `yb_db_admin`) privileges can create login profiles and assign roles to the profiles.
 
+To make passwords expire, or to prevent password reuse, see [Password expiry and reuse](../ysql-password-policy/). These settings are separate from login profiles.
+
 There is no default profile for roles; you must explicitly assign all roles with login privileges to the profile if you want the policy to apply to all users. Users not associated with a profile continue to have unlimited login attempts.
 
 When creating a profile, you must specify the number of failed attempts that are allowed before the account with the profile is locked.
