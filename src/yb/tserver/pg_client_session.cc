@@ -4944,6 +4944,9 @@ class PgClientSession::Impl {
     saved_priority_.reset();
     const auto is_ddl_mode = req.has_ddl_mode();
     const auto is_commit = req.commit();
+    if (is_ddl_mode && is_commit) {
+      TEST_SYNC_POINT("PgClientSession::FinishTransaction:BeforeDdlCommit");
+    }
     const auto ddl_use_regular_transaction_block =
         is_ddl_mode && req.ddl_mode().use_regular_transaction_block();
     const auto kind =

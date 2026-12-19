@@ -727,10 +727,9 @@ typedef struct {
 // YBCPgGetCDCConsistentChanges allocates this with YBCPAlloc in the cached_records_context; the
 // caller frees it by resetting that context in PreProcessBeforeFetchingNextBatch.
 typedef struct {
+  // NULL when ysql_yb_enable_replication_slot_transactional_ddl is on.
   const char* column_name;
-  // When ysql_yb_enable_replication_slot_transactional_ddl is on, the column is identified by
-  // column_attr_num and column_name is NULL. Otherwise it is identified by column_name and
-  // column_attr_num is 0.
+  // 0 if the tserver sent none.
   int column_attr_num;
   // Entity for the type oid that DocDB recorded for the column. NULL when DocDB recorded none
   // (column type 0, as for extension types) or pggate does not know the oid; the caller then
