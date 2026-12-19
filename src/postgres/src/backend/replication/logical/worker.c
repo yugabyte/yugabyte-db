@@ -7227,12 +7227,18 @@ yb_send_drain_feedback(XLogRecPtr last_received,
  * worker stops its tablesync workers (yb_apply_worker_onexit), which would
  * empty and redo their copies.  The apply worker refreshes
  * table_states_not_ready before it starts a tablesync worker, and none starts
- * while a batch is open, so the list is never empty while one can run.
+ * while a batch is open, so the list is never empty while one can run.  A
+ * tablesync worker never fills the list (ProcessSyncingRelations sends it to
+ * ProcessSyncingTablesForSync), so its catch-up is excluded by name: a failed
+ * buffered attempt there would exit without disable_on_error or the error
+ * statistics, and its batched lookups would lock other tables of the
+ * subscription until its commit.
  */
 static bool
 yb_can_buffer_xact(void)
 {
 	return IsYugaByteEnabled() && yb_subscription_apply_buffer_writes &&
+		!am_tablesync_worker() &&
 		yb_apply_first_xact_done && !is_skipping_changes() &&
 		XLogRecPtrIsInvalid(MySubscription->skiplsn) &&
 		table_states_not_ready == NIL;
@@ -7668,8 +7674,8 @@ yb_prefetch_run_table(YbPrefetchRunTable *tables, int *ntables,
  * lock is held until the local transaction commits, which in a batch is the
  * batch's commit, as for any table the batch applies changes to.  That also
  * holds for a table that is not READY, whose lock upstream releases at once;
- * no tablesync worker runs while a batch is open (see yb_can_buffer_xact), so
- * none waits on it.
+ * no tablesync worker runs while a batch is open, and none buffers (see
+ * yb_can_buffer_xact), so none waits on it.
  */
 static YbPrefetchRelInfo *
 yb_prefetch_lock_rel(LogicalRepRelId remoteid)

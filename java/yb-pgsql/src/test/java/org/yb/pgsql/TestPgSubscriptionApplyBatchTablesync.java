@@ -79,4 +79,53 @@ public class TestPgSubscriptionApplyBatchTablesync extends BasePgSubscriptionApp
                localTxns < 20);
     assertEquals("apply errors", 0L, applyErrorCount());
   }
+
+  /**
+   * A tablesync worker's catch-up is not buffered either: its own table is not READY, though it
+   * never reads table_states_not_ready.  A buffered transaction runs at REPEATABLE READ, which a
+   * trigger on s records for each row; the apply worker's transactions to s, once s is ready, show
+   * that the probe sees buffering.
+   */
+  @Test
+  public void testTablesyncCatchUpIsNotBuffered() throws Exception {
+    createBatchTable("r");
+    createPubSub("r");
+    insertEach("r", 1, 4);
+    waitForRowCount("r", 4);
+
+    exec(pubConn, "CREATE TABLE s (id INT PRIMARY KEY, val TEXT)");
+    exec(pubConn, "ALTER TABLE s REPLICA IDENTITY DEFAULT");
+    exec(pubConn, "INSERT INTO s VALUES (1, 'slow')");
+    exec(subConn, "CREATE TABLE s (id INT PRIMARY KEY, val TEXT)");
+    exec(subConn, "ALTER TABLE s REPLICA IDENTITY DEFAULT");
+    exec(subConn, "CREATE TABLE s_iso (id INT PRIMARY KEY, iso TEXT)");
+    exec(subConn, "CREATE FUNCTION s_probe() RETURNS trigger LANGUAGE plpgsql AS $$ "
+                  + "BEGIN IF NEW.val = 'slow' THEN PERFORM pg_sleep(15); END IF; "
+                  + "INSERT INTO public.s_iso "
+                  + "VALUES (NEW.id, current_setting('transaction_isolation')); "
+                  + "RETURN NEW; END $$");
+    exec(subConn, "CREATE TRIGGER s_probe BEFORE INSERT ON s FOR EACH ROW "
+                  + "EXECUTE FUNCTION s_probe()");
+    exec(subConn, "ALTER TABLE s ENABLE ALWAYS TRIGGER s_probe");
+    exec(pubConn, "ALTER PUBLICATION " + PUB_NAME + " ADD TABLE s");
+    exec(subConn, "ALTER SUBSCRIPTION " + SUB_NAME
+                  + " REFRESH PUBLICATION WITH (copy_data = true)");
+    waitForSubscriberValue(
+        "SELECT count(*) FROM pg_stat_activity a JOIN pg_stat_subscription s ON a.pid = s.pid "
+        + "WHERE s.subname = '" + SUB_NAME + "' AND s.relid IS NOT NULL "
+        + "AND a.wait_event = 'PgSleep'", "1");
+
+    // Committed after the copy's snapshot, so the tablesync worker applies them in its catch-up.
+    insertEach("s", 2, 11);
+    waitForTablesReady(2);
+    waitForRowCount("s", 11);
+    assertEquals("catch-up transactions applied at REPEATABLE READ", "0", scalar(subConn,
+        "SELECT count(*) FROM s_iso WHERE id BETWEEN 2 AND 11 AND iso = 'repeatable read'"));
+
+    insertEach("s", 12, 21);
+    waitForRowCount("s", 21);
+    assertTrue("the apply worker's transactions to s are buffered", Integer.parseInt(scalar(
+        subConn, "SELECT count(*) FROM s_iso WHERE id >= 12 AND iso = 'repeatable read'")) > 0);
+    assertEquals("apply errors", 0L, applyErrorCount());
+  }
 }
