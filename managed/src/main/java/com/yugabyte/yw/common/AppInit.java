@@ -24,6 +24,7 @@ import com.yugabyte.yw.commissioner.RedactSecretsFromAudit;
 import com.yugabyte.yw.commissioner.RefreshKmsService;
 import com.yugabyte.yw.commissioner.SetUniverseKey;
 import com.yugabyte.yw.commissioner.SlowQueriesAggregator;
+import com.yugabyte.yw.commissioner.StaleUniverseLockSweeper;
 import com.yugabyte.yw.commissioner.SupportBundleCleanup;
 import com.yugabyte.yw.commissioner.TaskGarbageCollector;
 import com.yugabyte.yw.commissioner.UniverseArchitectureBackfill;
@@ -111,6 +112,7 @@ public class AppInit {
       PitrConfigPoller pitrConfigPoller,
       AutoMasterFailoverScheduler autoMasterFailoverScheduler,
       TaskGarbageCollector taskGC,
+      StaleUniverseLockSweeper staleUniverseLockSweeper,
       SetUniverseKey setUniverseKey,
       RedactSecretsFromAudit redactSecretsFromAudit,
       RefreshKmsService refreshKmsService,
@@ -325,6 +327,7 @@ public class AppInit {
 
         // Schedule garbage collection of old completed tasks in database.
         taskGC.start();
+        staleUniverseLockSweeper.start();
         alertsGC.start();
         perfRecGC.start();
 

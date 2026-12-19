@@ -186,6 +186,7 @@ public class StateTransitionDetailsTest {
             "updateInProgress",
             "updatingTask",
             "updatingTaskUUID",
+            "lockingTaskUUID",
             "updateSucceeded",
             "placementModificationTaskUuid",
             "sequenceNumber",
