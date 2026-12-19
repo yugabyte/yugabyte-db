@@ -3089,6 +3089,61 @@ TEST_F(PgObjectLocksTest, ExclusiveLockReleaseInvalidatesCatalogCache) {
   ASSERT_OK(conn2.FetchMatrix("SELECT * FROM test WHERE k=1", 1 /* rows */, 3 /* columns */));
 }
 
+// An online CREATE INDEX makes its index live and then ready for inserts while a batched COPY is
+// loading (GH #34963). Advisory locks in a CHECK function hold the COPY in batch 3 while the index
+// goes live, and in batch 4 while it goes ready. The backfill is held until the COPY ends, so it
+// covers every row: a batch that overlaps the backfill's schema version bump fails, and COPY
+// cannot retry it.
+TEST_F(PgObjectLocksTest, BatchedCopyMaintainsIndexBecomingReady) {
+  constexpr auto kCopyGate = "PERFORM pg_advisory_lock($0); PERFORM pg_advisory_unlock($0);";
+  auto* ts = cluster_->tablet_server(0);
+  auto conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts));
+  ASSERT_OK(conn.ExecuteFormat(
+      "CREATE FUNCTION copy_gate(k int) RETURNS bool LANGUAGE plpgsql AS $$$$ BEGIN "
+      "IF k = 25 THEN $0 END IF; IF k = 32 THEN $1 END IF; RETURN true; END $$$$",
+      Format(kCopyGate, 1), Format(kCopyGate, 2)));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE test(k INT PRIMARY KEY, v INT, CONSTRAINT gate CHECK (copy_gate(k)))"));
+
+  auto gate_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts));
+  ASSERT_OK(gate_conn.Fetch("SELECT pg_advisory_lock(1), pg_advisory_lock(2)"));
+
+  auto copy_future = std::async(std::launch::async, [this, ts]() -> Status {
+    auto copy_conn = VERIFY_RESULT(LibPqTestBase::ConnectToTs(*ts));
+    return copy_conn.Execute(
+        "COPY test FROM PROGRAM 'seq -f \"%g,42\" 1 200' "
+        "WITH (FORMAT csv, ROWS_PER_TRANSACTION 10)");
+  });
+  ASSERT_OK(LoggedWaitFor(
+      [&conn]() -> Result<bool> {
+        return VERIFY_RESULT(conn.FetchRow<int64_t>("SELECT COUNT(*) FROM test")) == 20;
+      },
+      MonoDelta::FromSeconds(kTimeMultiplier * 30), "COPY to reach batch 3"));
+
+  ASSERT_OK(cluster_->SetFlag(ts, "ysql_yb_test_block_index_phase", "indisready"));
+  LogWaiter live(ts, "blocking index state change indisready=true");
+  auto create_index_future = std::async(std::launch::async, [this, ts]() -> Status {
+    auto ddl_conn = VERIFY_RESULT(LibPqTestBase::ConnectToTs(*ts));
+    return ddl_conn.Execute("CREATE INDEX test_v_idx ON test(v)");
+  });
+  ASSERT_OK(live.WaitFor(MonoDelta::FromSeconds(kTimeMultiplier * 60)));
+
+  // indisready waits for batch 3 to commit and lands while batch 4 is held.
+  LogWaiter ready(ts, "blocking concurrent index backfill");
+  ASSERT_OK(cluster_->SetFlag(ts, "ysql_yb_test_block_index_phase", "backfill"));
+  ASSERT_OK(gate_conn.Fetch("SELECT pg_advisory_unlock(1)"));
+  ASSERT_OK(ready.WaitFor(MonoDelta::FromSeconds(kTimeMultiplier * 60)));
+
+  ASSERT_OK(gate_conn.Fetch("SELECT pg_advisory_unlock(2)"));
+  ASSERT_OK(copy_future.get());
+  ASSERT_OK(cluster_->SetFlag(ts, "ysql_yb_test_block_index_phase", "none"));
+  ASSERT_OK(create_index_future.get());
+
+  ASSERT_OK(conn.Fetch("SELECT yb_index_check('test_v_idx'::regclass)"));
+  ASSERT_OK(conn.Execute("SET enable_seqscan = off"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT COUNT(*) FROM test WHERE v = 42")), 200);
+}
+
 TEST_F(PgObjectLocksTest, ConcurrentAlterSelectFreshCache) {
   testConcurrentAlterSelect(true);
 }

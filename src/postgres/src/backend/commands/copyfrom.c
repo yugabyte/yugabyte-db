@@ -58,6 +58,7 @@
 #include "pg_yb_utils.h"
 #include "storage/lmgr.h"
 #include "utils/builtins.h"
+#include "utils/inval.h"
 
 /*
  * No more than this many tuples per CopyMultiInsertBuffer
@@ -126,6 +127,11 @@ static void CopyFromBinaryInFunc(CopyFromState cstate, Oid atttypid,
 								 FmgrInfo *finfo, Oid *typioparam);
 static void CopyFromBinaryStart(CopyFromState cstate, TupleDesc tupDesc);
 static void CopyFromBinaryEnd(CopyFromState cstate);
+
+/* YB declarations */
+static void YbCommitCopyBatch(bool has_more_tuples);
+static bool YbReopenIndicesIfChanged(ResultRelInfo *resultRelInfo,
+									 EState *estate);
 
 
 /*
@@ -821,6 +827,8 @@ CopyFrom(CopyFromState cstate)
 	bool		yb_is_copy_replace = false;
 	/* on_conflict_action for the relation or partition being inserted into */
 	OnConflictAction yb_on_conflict_action = ONCONFLICT_NONE;
+	/* the upsert choice before any relation was found unsafe for it */
+	OnConflictAction yb_requested_on_conflict_action = ONCONFLICT_NONE;
 
 	Assert(cstate->rel);
 	Assert(list_length(cstate->range_table) == 1);
@@ -1251,6 +1259,7 @@ CopyFrom(CopyFromState cstate)
 		else if (yb_enable_upsert_mode &&
 				 cstate->opts.on_conflict_action == ONCONFLICT_NONE)
 			cstate->opts.on_conflict_action = ONCONFLICT_YB_REPLACE;
+		yb_requested_on_conflict_action = cstate->opts.on_conflict_action;
 
 		/* If upsert was requested, drop it when the target is unsafe for it. */
 		if (cstate->opts.on_conflict_action == ONCONFLICT_YB_REPLACE &&
@@ -1740,7 +1749,7 @@ yb_process_more_batches:
 		 * When CopyFrom method is called, we are already inside a transaction block
 		 * and relevant transaction state properties have been previously set.
 		 */
-		YBCommitTransactionIntermediate();
+		YbCommitCopyBatch(has_more_tuples);
 
 		/*
 		 * Update progress of the COPY command as well.
@@ -1768,28 +1777,45 @@ yb_process_more_batches:
 	{
 		if (cstate->opts.batch_size > 0)
 		{
+			bool		yb_indices_changed = false;
+
 			/*
-			 * Re-acquire the relation lock(s) for the new transaction. This is
-			 * necessary because when YB performs batched COPY, it commits the
-			 * intermediate transaction, resulting in release of all the object
-			 * locks associated with that transaction.
-			 *
-			 * It still doesn't resolve the problem fully as a ddl could have
-			 * changed the schema and 'cstate' would need to be computed again,
-			 * without which the subsequent batches may fail. Nevertheless,
-			 * acquire locks to gate ddls for the duration of the batch.
-			 *
-			 * TODO(#27120): Once session level object locking is supported, we
-			 * could acquire session locks and skip transactional object locks
-			 * all together, leaving no window for DDLs to come in between
-			 * internal batches of COPY execution.
+			 * A DDL that does not conflict with the locks COPY holds, such
+			 * as an online CREATE INDEX, can commit between two batches.
+			 * Process invalidations, as a new transaction does (see
+			 * AtStart_Cache), and open any new index of the relations this
+			 * COPY has opened so far, so that the next batch maintains it.
+			 * DDLs that change anything else conflict with those locks and
+			 * wait for the whole COPY.
 			 */
-			LockRelation(resultRelInfo->ri_RelationDesc, RowExclusiveLock);
-			for (int i = 0; i < resultRelInfo->ri_NumIndices; ++i)
+			AcceptInvalidationMessages();
+
+			if (YbReopenIndicesIfChanged(target_resultRelInfo, estate))
 			{
-				LockRelation(resultRelInfo->ri_IndexRelationDescs[i],
-							 RowExclusiveLock);
+				yb_indices_changed = true;
+				cstate->opts.on_conflict_action = yb_requested_on_conflict_action;
+				if (cstate->opts.on_conflict_action == ONCONFLICT_YB_REPLACE &&
+					!YbCanUseUpsertMode(target_resultRelInfo,
+										yb_is_copy_replace))
+					cstate->opts.on_conflict_action = ONCONFLICT_NONE;
+				if (!proute)
+					yb_on_conflict_action = cstate->opts.on_conflict_action;
 			}
+
+			foreach_node(ResultRelInfo, yb_rri,
+						 estate->es_tuple_routing_result_relations)
+			{
+				if (YbReopenIndicesIfChanged(yb_rri, estate))
+					yb_indices_changed = true;
+			}
+
+			/*
+			 * Make the row loop decide upsert again for the partition of the
+			 * next row.  The decision is cached in each ResultRelInfo, so
+			 * only a relation whose indexes changed is checked again.
+			 */
+			if (yb_indices_changed)
+				prevResultRelInfo = NULL;
 		}
 		goto yb_process_more_batches;
 	}
@@ -2351,4 +2377,113 @@ ClosePipeFromProgram(CopyFromState cstate)
 						cstate->filename),
 				 errdetail_internal("%s", wait_result_to_str(pclose_rc))));
 	}
+}
+
+/*
+ * YB: Commit the YB transaction of a batch of a batched COPY.  If more batches
+ * follow, keep the locks it holds.
+ *
+ * DocDB releases a transaction's object locks when it commits, but the local
+ * lock table still shows them as held: a LockAcquire would stop at the local
+ * entry and never reach the tserver.  So carry them across the commit with
+ * session locks, then send them to the tserver directly for the new
+ * transaction, so that a DDL that conflicts with them waits for the whole
+ * COPY.
+ */
+static void
+YbCommitCopyBatch(bool has_more_tuples)
+{
+	if (!has_more_tuples || YBGetObjectLockMode() != YB_OBJECT_LOCK_ENABLED)
+	{
+		YBCommitTransactionIntermediate();
+		return;
+	}
+
+	/*
+	 * A session lock outlives the transaction, and a subtransaction abort
+	 * does not release it: an error caught by a subtransaction would leave
+	 * the session locks taken here held.
+	 *
+	 * Interrupts are held so that a cancel cannot land between the tserver
+	 * granting a session lock and the local lock table recording it, which
+	 * would leave a session lock that no release names.
+	 */
+	HOLD_INTERRUPTS();
+	PG_TRY();
+	{
+		YbHoldTxnObjectLocksForSession();
+		YBCommitTransactionIntermediate();
+		YbReacquireTxnObjectLocks();
+		YbReleaseAllSessionObjectLocks(ERROR);
+	}
+	PG_CATCH();
+	{
+		/* Do not let a failed release replace the original error. */
+		YbReleaseAllSessionObjectLocks(WARNING);
+		RESUME_INTERRUPTS();
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	RESUME_INTERRUPTS();
+}
+
+/*
+ * YB: If the index list of the relation, or whether one of its indexes is
+ * ready for inserts, changed since its indexes were opened, open them again
+ * and return true.  The upsert decision cached in
+ * resultRelInfo is reset, since a new index can make upsert unsafe.
+ *
+ * The new indexes are opened before the old ones are closed, so that the lock
+ * count of an index that stays never drops to zero.
+ */
+static bool
+YbReopenIndicesIfChanged(ResultRelInfo *resultRelInfo, EState *estate)
+{
+	Relation	rel = resultRelInfo->ri_RelationDesc;
+	List	   *index_oids;
+	bool		changed;
+	int			num_old;
+	RelationPtr old_descs;
+	IndexInfo **old_infos;
+	MemoryContext oldcontext;
+
+	index_oids = RelationGetForm(rel)->relhasindex ?
+		RelationGetIndexList(rel) : NIL;
+	changed = list_length(index_oids) != resultRelInfo->ri_NumIndices;
+	/*
+	 * An online CREATE INDEX adds the index to the list while it is not yet
+	 * ready for inserts, and makes it ready in a later step: reopen then too,
+	 * since the insert path skips an index whose IndexInfo says it is not
+	 * ready.
+	 */
+	for (int i = 0; !changed && i < resultRelInfo->ri_NumIndices; i++)
+	{
+		Relation	index = resultRelInfo->ri_IndexRelationDescs[i];
+
+		changed = (!list_member_oid(index_oids, RelationGetRelid(index)) ||
+				   resultRelInfo->ri_IndexRelationInfo[i]->ii_ReadyForInserts !=
+				   index->rd_index->indisready);
+	}
+	list_free(index_oids);
+
+	if (!changed)
+		return false;
+
+	num_old = resultRelInfo->ri_NumIndices;
+	old_descs = resultRelInfo->ri_IndexRelationDescs;
+	old_infos = resultRelInfo->ri_IndexRelationInfo;
+
+	oldcontext = MemoryContextSwitchTo(estate->es_query_cxt);
+	resultRelInfo->ri_NumIndices = 0;
+	ExecOpenIndices(resultRelInfo, false);
+	MemoryContextSwitchTo(oldcontext);
+
+	for (int i = 0; i < num_old; i++)
+	{
+		index_insert_cleanup(old_descs[i], old_infos[i]);
+		index_close(old_descs[i], RowExclusiveLock);
+	}
+
+	resultRelInfo->ri_ybUpsertModeChecked = false;
+	return true;
 }
