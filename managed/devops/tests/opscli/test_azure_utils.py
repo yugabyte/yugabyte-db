@@ -181,3 +181,34 @@ class TestAzureCloudAdmin(TestCase):
 
         with self.assertRaises(HttpResponseError):
             admin.destroy_orphaned_resources("yb-universe-n1", "node-uuid")
+
+    def _admin_for_os_disk_swap(self):
+        admin = object.__new__(AzureCloudAdmin)
+        admin.compute_client = MagicMock()
+        admin.compute_client.virtual_machines.get.return_value.as_dict.return_value = {
+            "storage_profile": {"os_disk": {"create_option": "FromImage"}}}
+        admin.compute_client.disks.get.return_value.as_dict.return_value = {}
+        return admin
+
+    @patch("ybops.cloud.azure.utils.RESOURCE_GROUP", "rg")
+    def test_update_os_disk_raises_and_keeps_the_disk_when_the_swap_fails(self):
+        admin = self._admin_for_os_disk_swap()
+        poller = admin.compute_client.virtual_machines.begin_create_or_update.return_value
+        poller.wait.side_effect = self._azure_error("OperationNotAllowed")
+
+        with self.assertRaises(YBOpsRuntimeError):
+            admin.update_os_disk("vm1", "/subscriptions/sub/resourceGroups/rg/disks/vm1-new")
+
+        admin.compute_client.disks.begin_delete.assert_not_called()
+
+    @patch("ybops.cloud.azure.utils.RESOURCE_GROUP", "rg")
+    def test_update_os_disk_points_the_vm_at_the_new_disk(self):
+        admin = self._admin_for_os_disk_swap()
+        disk = "/subscriptions/sub/resourceGroups/rg/disks/vm1-new"
+
+        admin.update_os_disk("vm1", disk)
+
+        args = admin.compute_client.virtual_machines.begin_create_or_update.call_args.args
+        self.assertEqual(args[:2], ("rg", "vm1"))
+        self.assertEqual(args[2]["storage_profile"]["os_disk"]["managed_disk"]["id"], disk)
+        admin.compute_client.disks.begin_delete.assert_not_called()

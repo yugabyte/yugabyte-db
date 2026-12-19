@@ -10,6 +10,7 @@
 
 import json
 import logging
+import os
 
 from ybops.cloud.common.method import (AbstractInstancesMethod, AbstractAccessMethod,
                                        AbstractMethod, UpdateMountedDisksMethod,
@@ -37,6 +38,12 @@ class GcpReplaceRootVolumeMethod(ReplaceRootVolumeMethod):
     def _host_info_with_current_root_volume(self, args, host_info):
         args.private_ip = host_info["private_ip"]
         return (vars(args), host_info.get("root_volume_device_name"))
+
+    def _original_root_volume(self, args, current_root_volume):
+        # current_root_volume is a device name, and attaching needs the disk URL. Guess the URL
+        # from the instance name, which matches only before the node's first image upgrade.
+        return os.path.join(
+            args.replacement_disk[:args.replacement_disk.rfind('/')], args.search_pattern)
 
 
 class GcpCreateInstancesMethod(CreateInstancesMethod):

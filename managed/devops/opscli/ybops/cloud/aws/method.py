@@ -21,6 +21,10 @@ from ybops.utils.ssh import DEFAULT_SSH_PORT
 import json
 import os
 import logging
+import time
+
+ATTACH_SETTLE_POLLS = 60
+ATTACH_SETTLE_POLL_SECONDS = 5
 
 
 class AwsReplaceRootVolumeMethod(ReplaceRootVolumeMethod):
@@ -44,6 +48,19 @@ class AwsReplaceRootVolumeMethod(ReplaceRootVolumeMethod):
 
     def _host_info_with_current_root_volume(self, args, host_info):
         return (host_info, host_info.get("root_volume"))
+
+    def _detach_failed_replacement(self, args, host_info):
+        volume = args.replacement_disk
+        # AWS doesn't detach a volume that is still attaching.
+        for _ in range(ATTACH_SETTLE_POLLS):
+            if not self._is_disk_mounting(host_info, volume, args):
+                break
+            time.sleep(ATTACH_SETTLE_POLL_SECONDS)
+        if (self._is_disk_mounted(host_info, volume, args)
+                or self._is_disk_mounting(host_info, volume, args)):
+            logging.warning("Detaching {} from {}: the failed attach left it there".format(
+                volume, host_info["id"]))
+            self.cloud.unmount_disk(host_info, volume)
 
 
 class AwsListInstancesMethod(ListInstancesMethod):

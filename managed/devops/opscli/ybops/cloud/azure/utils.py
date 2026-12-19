@@ -576,15 +576,17 @@ class AzureCloudAdmin():
             vm["plan"] = disk.get("purchase_plan")
         else:
             vm.pop("plan", None)
+        # A failure must reach the caller, which otherwise records a swap that didn't happen. The
+        # disk is kept: a rollback passes the original root here, and a swap that failed late may
+        # have attached it anyway. Unattached replacement disks are deleted by tag later.
         try:
             res = self.compute_client.virtual_machines.begin_create_or_update(RESOURCE_GROUP,
                                                                               vm_name, vm)
             res.wait()
-            logging.info("[app] Successfully updated OS disk for {}.".format(vm_name))
         except Exception as e:
-            logging.error("Error updating {} to OS disk {}. Failed with error {}"
-                          .format(vm_name, os_disk, e))
-            self.delete_disk(os_disk)
+            raise YBOpsRuntimeError("Error updating {} to OS disk {}: {}"
+                                    .format(vm_name, os_disk, e)) from e
+        logging.info("[app] Successfully updated OS disk for {}.".format(vm_name))
 
     # Deletes a disk. Accepts both disk name and full resource id.
     def delete_disk(self, disk_name):
