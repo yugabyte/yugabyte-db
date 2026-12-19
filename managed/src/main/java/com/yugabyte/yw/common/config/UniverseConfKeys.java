@@ -1686,6 +1686,16 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
               + " YBA runs the full collector install on every node to stop it.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Boolean> otelCollectorUndoFailedInstall =
+      new ConfKeyInfo<>(
+          "yb.universe.otel_collector_undo_failed_install",
+          ScopeType.UNIVERSE,
+          "Undo a failed first OpenTelemetry Collector install",
+          "If true and no telemetry export config is saved, node agent stops and disables a"
+              + " collector that fails to start, and removes its config and credentials. If"
+              + " false, a collector that fails to start is left as it is.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Boolean> otelCollectorStopRootUnit =
       new ConfKeyInfo<>(
           "yb.universe.otel_collector_stop_root_unit",

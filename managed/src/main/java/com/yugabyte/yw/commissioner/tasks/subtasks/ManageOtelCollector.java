@@ -68,6 +68,9 @@ public class ManageOtelCollector extends NodeTaskBase {
     public boolean useSudo = false;
     // Log instead of failing the task. Failover and sync only: can leave the collector stopped.
     public boolean ignoreErrors = false;
+    // Node agent tears down a collector that fails to start on this node. Set only when no
+    // export config is saved; other nodes of a failed task need the empty-config disable.
+    public boolean undoOnStartFailure = false;
 
     @JsonIgnore
     public AuditLogConfig getAuditLogConfig() {

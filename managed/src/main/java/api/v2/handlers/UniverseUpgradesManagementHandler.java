@@ -50,6 +50,7 @@ import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.audit.AuditService;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
+import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.export.ExportTelemetryConfigMapper;
@@ -74,7 +75,9 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UpgradeTaskParams;
 import com.yugabyte.yw.forms.VMImageUpgradeParams;
 import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.Release;
+import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.TelemetryProvider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.extended.FinalizeUpgradeInfoResponse;
@@ -84,17 +87,28 @@ import com.yugabyte.yw.models.helpers.TelemetryProviderService;
 import com.yugabyte.yw.models.helpers.exporters.audit.UniverseLogsExporterConfig;
 import com.yugabyte.yw.models.helpers.exporters.metrics.UniverseMetricsExporterConfig;
 import com.yugabyte.yw.models.helpers.exporters.query.UniverseQueryLogsExporterConfig;
+import com.yugabyte.yw.models.helpers.telemetry.ExportType;
 import com.yugabyte.yw.models.helpers.telemetry.ProviderType;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
+import play.libs.Json;
 import play.mvc.Http.Request;
 
 @Singleton
 @Slf4j
 public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
+  // Failed export tasks a disable looks back over. A longer run of failures counts as unknown.
+  private static final int MAX_FAILED_EXPORT_TASKS = 20;
+
   private final UpgradeUniverseHandler v1Handler;
   private final RuntimeConfGetter confGetter;
   private final TelemetryProviderService telemetryProviderService;
@@ -511,12 +525,31 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
 
     TelemetryConfig currentTelemetryConfig = OtelCollectorUtil.getCurrentTelemetryConfig(universe);
     if (TelemetryConfig.diff(params.getTelemetryConfig(), currentTelemetryConfig).isEmpty()) {
-      throw new PlatformServiceException(
-          BAD_REQUEST,
-          String.format(
-              "Telemetry export config is same as existing config on universe '%s'. No changes to"
-                  + " apply.",
-              universe.getUniverseUUID()));
+      // After a failed or aborted export task, an unchanged config with no export still runs: the
+      // task saved nothing but can have left collectors, gflags or sidecars on the nodes.
+      List<CustomerTask> exportTasks =
+          OtelCollectorUtil.isAnyExportEnabledInUniverse(params.getTelemetryConfig())
+              ? List.of()
+              : CustomerTask.findCompletedByTargetUuidTaskType(
+                  universe.getUniverseUUID(),
+                  CustomerTask.TaskType.ConfigureExportTelemetryConfig,
+                  MAX_FAILED_EXPORT_TASKS);
+      List<TaskInfo> failedTasks = failedTasksUntilSuccess(exportTasks);
+      // Task GC can delete the failed task (default 120 days): submit an enable, then the disable.
+      if (failedTasks.isEmpty()) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            String.format(
+                "Telemetry export config is same as existing config on universe '%s'. No changes"
+                    + " to apply.",
+                universe.getUniverseUUID()));
+      }
+      // The disable undoes what the failed tasks changed, which decides whether it restarts.
+      boolean listEndsAtSuccess = failedTasks.size() < exportTasks.size();
+      params.setModifiedExportTypes(
+          listEndsAtSuccess || !olderTasksMayBeCollected(customer, universe)
+              ? modifiedExportTypes(failedTasks)
+              : List.of());
     }
 
     // Verify if the exporter credentials are consistent on the universe.
@@ -539,6 +572,48 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
         universe.getName(),
         taskUUID);
     return new YBATask().resourceUuid(uniUUID).taskUuid(taskUUID);
+  }
+
+  // The failed or aborted tasks before the first other one, newest first. Each one saved
+  // nothing, so each can have left changes on the nodes.
+  private static List<TaskInfo> failedTasksUntilSuccess(List<CustomerTask> tasks) {
+    List<TaskInfo> failedTasks = new ArrayList<>();
+    for (CustomerTask task : tasks) {
+      Optional<TaskInfo> taskInfo = TaskInfo.maybeGet(task.getTaskUUID());
+      if (taskInfo.isEmpty() || !TaskInfo.ERROR_STATES.contains(taskInfo.get().getTaskState())) {
+        break;
+      }
+      failedTasks.add(taskInfo.get());
+    }
+    return failedTasks;
+  }
+
+  // Task GC deletes tasks older than the retention period, so older failed ones can be gone.
+  private boolean olderTasksMayBeCollected(Customer customer, Universe universe) {
+    Duration retention =
+        confGetter.getConfForScope(customer, CustomerConfKeys.taskGcRetentionDuration);
+    return universe.getCreationDate() == null
+        || universe.getCreationDate().toInstant().isBefore(Instant.now().minus(retention));
+  }
+
+  // The sections the tasks changed. Empty, which means a restart, if any task's params cannot be
+  // read or the scan may have missed older failed tasks.
+  private static List<ExportType> modifiedExportTypes(List<TaskInfo> tasks) {
+    if (tasks.size() >= MAX_FAILED_EXPORT_TASKS) {
+      return List.of();
+    }
+    Set<ExportType> modified = EnumSet.noneOf(ExportType.class);
+    for (TaskInfo task : tasks) {
+      try {
+        modified.addAll(
+            Json.fromJson(task.getTaskParams(), ExportTelemetryConfigParams.class)
+                .getModifiedExportTypes());
+      } catch (RuntimeException e) {
+        log.warn("Cannot read the params of task {}", task.getUuid(), e);
+        return List.of();
+      }
+    }
+    return new ArrayList<>(modified);
   }
 
   /**
