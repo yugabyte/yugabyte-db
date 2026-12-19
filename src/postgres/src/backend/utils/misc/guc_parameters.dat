@@ -4705,6 +4705,15 @@
   max => 'INT_MAX',
 },
 
+{ name => 'yb_fk_cascade_delete_batch_size', type => 'int', context => 'PGC_SUSET', group => 'CLIENT_CONN_STATEMENT',
+  short_desc => 'Batch size for foreign-key ON DELETE CASCADE: parent keys buffered per constraint before one batched DELETE is issued.',
+  long_desc => 'A value of 0 disables this feature.',
+  variable => 'yb_fk_cascade_delete_batch_size',
+  boot_val => '0',
+  min => '0',
+  max => 'INT_MAX',
+},
+
 { name => 'yb_fk_references_cache_limit', type => 'int', context => 'PGC_USERSET', group => 'CLIENT_CONN_STATEMENT',
   short_desc => 'Sets the maximum size for the FK reference cache filled by the INSERT, SELECT ... FOR KEY SHARE or similar statmements',
   variable => 'yb_fk_references_cache_limit',

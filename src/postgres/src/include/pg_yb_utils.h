@@ -687,6 +687,9 @@ extern bool yb_prefer_bnl;
  */
 extern bool yb_explain_hide_non_deterministic_fields;
 
+/* Batch size for FK ON DELETE CASCADE. 0 disables. */
+extern int	yb_fk_cascade_delete_batch_size;
+
 /*
  * Enables scalar array operation pushdown.
  * If true, planner sends supported expressions to DocDB for evaluation

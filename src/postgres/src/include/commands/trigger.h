@@ -308,4 +308,7 @@ extern bool HasNonRITrigger(const TriggerDesc *trigDesc);
 /* YB: Returns MyTriggerDepth */
 extern int YbGetTriggerDepth();
 
+/* YB: in utils/adt/ri_triggers.c */
+extern bool YbRIFlushCascadeBatches(EState *estate);
+
 #endif							/* TRIGGER_H */
