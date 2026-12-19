@@ -55,6 +55,8 @@ When upgrading a deployment to a version of YugabyteDB that supports the `yb_ena
 
 You should migrate existing deployments from using `legacy_mode` or `legacy_stats_mode` to either `on` (recommended) or, if you do not want to use CBO, `off`.
 
+Some planner features require `yb_enable_cbo` to be `on`. For example, [merge scan](../../architecture/query-layer/merge-scan/), which reads IN lists and [bucket-based indexes](../../develop/data-modeling/bucket-based-index-ysql/) in order, isn't used with `off` or any of the `legacy_*` values.
+
 Note that when upgrading a deployment to v2025.2 or later, if the universe has the cost-based optimizer enabled (`on`), YugabyteDB will enable the following features:
 
 - [Auto Analyze](../../additional-features/auto-analyze/): ysql_enable_auto_analyze is set to true.

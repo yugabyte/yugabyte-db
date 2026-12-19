@@ -20,7 +20,7 @@ Use the EXPLAIN statement to show the execution plan for a statement. If the ANA
 The EXPLAIN statement is designed to work primarily for DML statements (for example, SELECT, INSERT, and so on). DDL statements are _not_ explainable and in cases where DDL and DML are combined, the EXPLAIN statement shows only an approximation. For example, EXPLAIN on `SELECT * FROM <TABLE-1> INTO <TABLE-2>` provides only an approximation as INTO is a DDL statement.
 {{</ warning >}}
 
-If you are using bucket-based scan optimizations, EXPLAIN output includes additional fields. Refer to [Bucket-based indexes](../../../../../develop/data-modeling/bucket-based-index-ysql/).
+When the planner reads an index with a [merge scan](/stable/architecture/query-layer/merge-scan/#read-the-explain-output), as it does for IN lists and [bucket-based indexes](/stable/develop/data-modeling/bucket-based-index-ysql/), the index scan node includes the Merge Sort Key, Merge Stream Key, and Merge Streams properties, and Merge Cond with the VERBOSE option.
 
 ## Syntax
 

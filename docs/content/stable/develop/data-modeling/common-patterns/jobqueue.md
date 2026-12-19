@@ -55,10 +55,10 @@ The job data itself will be distributed based on the `ID` of the job.
 
 You need to be able to get the head of the queue efficiently. To do this, you need to ensure you can retrieve the earliest inserted job based on the create timestamp efficiently.
 
-Later, you'll create an index based on the create timestamp, but so that index can be distributed properly and avoid hot spots, you will create virtual buckets.
+Later, you'll create an index on the create timestamp. Every new job has the latest timestamp, so a plain range index on it would send every insert to the same tablet. To spread the inserts, you'll make it a bucket-based index.
 
 {{<tip>}}
-For more information on avoiding hot spots, see [How to Avoid Hotspots on Range-based Indexes in Distributed Databases](https://www.yugabyte.com/blog/distributed-databases-hotspots-range-based-indexes/).
+For more information on avoiding hot spots on an index of increasing values, see [Bucket-based indexes](../../bucket-based-index-ysql/).
 {{</tip>}}
 
 ```sql
@@ -70,7 +70,6 @@ CREATE TABLE jobs (
   create_ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   status JobStatus DEFAULT 'Queued',
   data TEXT,
-  bucket smallint DEFAULT floor(random()*4),
 
   PRIMARY KEY (id)
 );
@@ -88,64 +87,70 @@ INSERT INTO Jobs(id, create_ts, data)
 The inserted data looks like the following:
 
 ```caddyfile{.nocopy}
-   id   |      create_ts      | status |      data       | bucket
---------+---------------------+--------+-----------------+--------
-   4443 | 2022-11-02 01:18:00 | Queued | iteminfo-4443   |      1
-  17195 | 2022-11-10 20:50:00 | Queued | iteminfo-17195  |      3
-  22363 | 2022-11-14 10:58:00 | Queued | iteminfo-22363  |      3
- 102397 | 2023-01-09 00:52:00 | Queued | iteminfo-102397 |      1
- 148060 | 2023-02-09 17:55:00 | Queued | iteminfo-148060 |      0
+   id   |      create_ts      | status |      data
+--------+---------------------+--------+-----------------
+   4443 | 2025-01-10 22:08:00 | Queued | iteminfo-4443
+  17195 | 2025-01-19 18:40:00 | Queued | iteminfo-17195
+  22363 | 2025-01-23 08:48:00 | Queued | iteminfo-22363
+ 102397 | 2025-03-19 22:42:00 | Queued | iteminfo-102397
+ 148060 | 2025-04-20 15:45:00 | Queued | iteminfo-148060
 ```
 
 ## Retrieve the head of the queue
 
 To begin processing the jobs in sequence, you need to identify the earliest inserted item. This is essentially the head of the queue – the top element when the queue jobs are sorted by `create_ts`. To do this, you need an index in ascending order of `create_ts`. Additionally, you only want to retrieve the queued jobs that have yet to be processed.
 
-Create an index on `status` and `create_ts`.
+Create a bucket-based index on `status` and `create_ts`. The first key column assigns each job to one of four buckets by the hash of its ID, and `SPLIT AT VALUES` gives each bucket its own tablet:
 
 ```sql
-CREATE INDEX idx ON jobs (bucket HASH, status, create_ts ASC) INCLUDE(id);
+CREATE INDEX idx ON jobs ((yb_hash_code(id) % 4) ASC, status, create_ts ASC) INCLUDE (id)
+    SPLIT AT VALUES ((1), (2), (3));
 ```
 
 {{<note>}}
 The `id` column is added in the INCLUDE clause so that you can fetch it with an Index-Only scan (without making a trip to the Jobs table).
 {{</note>}}
 
-This index is distributed based on the virtual buckets, but the data in each bucket is ordered based on the create timestamp. To efficiently retrieve the earliest job inserted, create a view as follows:
+New jobs are spread across the four buckets, and within each bucket the queued jobs are ordered by `create_ts`. The query planner reads the four buckets in order and merges them, so a query for the earliest queued job doesn't need to list the buckets or sort. Create a view for the queue:
 
 ```sql
 CREATE OR REPLACE VIEW jobqueue AS
-    (select id,create_ts from Jobs where
-          bucket = 0 and status = 'Queued' order by create_ts ASC) union all
-    (select id,create_ts from Jobs where
-          bucket = 1 and status = 'Queued' order by create_ts ASC) union all
-    (select id,create_ts from Jobs where
-          bucket = 2 and status = 'Queued' order by create_ts ASC) union all
-    (select id,create_ts from Jobs where
-          bucket = 3 and status = 'Queued' order by create_ts ASC)
-    order by create_ts ASC ;
+    SELECT id, create_ts FROM jobs WHERE status = 'Queued' ORDER BY create_ts ASC;
 ```
-
-{{<tip>}}
-For a detailed understanding of how this view operates, see [Optimal Pagination for Distributed, Ordered Data](https://www.yugabyte.com/blog/optimize-pagination-distributed-data-maintain-ordering/).
-{{</tip>}}
 
 Using the `jobqueue` view, you can retrieve the unprocessed jobs in the required order as follows:
 
 ```sql
-select * from jobqueue limit 1;
+select * from jobqueue limit 5;
 ```
-
-Effectively , `jobqueue` returns the inserted data as follows:
 
 ```caddyfile{.nocopy}
  id |      create_ts
 ----+---------------------
-  1 | 2022-10-29 23:16:00
-  2 | 2022-10-29 23:17:00
-  3 | 2022-10-29 23:18:00
-  4 | 2022-10-29 23:19:00
-  5 | 2022-10-29 23:20:00
+  1 | 2025-01-07 20:06:00
+  2 | 2025-01-07 20:07:00
+  3 | 2025-01-07 20:08:00
+  4 | 2025-01-07 20:09:00
+  5 | 2025-01-07 20:10:00
+```
+
+The query plan for the head of the queue shows a merge scan over the four buckets, with no sort:
+
+```sql
+EXPLAIN (ANALYZE, COSTS off) SELECT * FROM jobqueue LIMIT 1;
+```
+
+```sql{.nocopy}
+ Limit (actual time=0.717..0.717 rows=1 loops=1)
+   ->  Index Only Scan using idx on jobs (actual time=0.716..0.716 rows=1 loops=1)
+         Index Cond: ((status = 'Queued'::jobstatus) AND (((yb_hash_code(id) % 4)) = ANY ('{0,1,2,3}'::integer[])))
+         Merge Sort Key: jobs.create_ts
+         Merge Stream Key: (yb_hash_code(jobs.id) % 4), jobs.status
+         Merge Streams: 4
+         Heap Fetches: 0
+ Planning Time: 0.051 ms
+ Execution Time: 0.739 ms
+ Peak Memory Usage: 64 kB
 ```
 
 ## Fetch jobs from the queue
@@ -173,7 +178,7 @@ During execution, the row is temporarily locked so other workers don't pick it. 
 Over a period of time, the queue could become slower because of ordered deletes of the data. Although YugabyteDB has optimizations to identify this scenario and automatically trigger smart compaction, it is advisable to store the timestamp of the last processed job and give it as a hint to the executor to retrieve the head of the queue.
 
 ```sql
-select * from jobqueue where create_ts > '2023-07-20 06:41:00' limit 1;
+select * from jobqueue where create_ts > '2025-01-10 22:08:00' limit 1;
 ```
 
 {{<tip>}}

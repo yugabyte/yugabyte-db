@@ -66,6 +66,19 @@ The following example uses the `employees` table from the Secondary indexes [exa
       Index Cond: (lower(department) = 'operations'::text)
     ```
 
+## Bucket-based indexes
+
+A bucket-based index is an expression index whose first key column is `yb_hash_code(column) % N`. It spreads inserts on an ever-increasing column, such as a timestamp, across N tablets, and still returns rows in that column's order. Unlike other expression indexes, queries don't include the bucket expression: the query planner recognizes it and adds the bucket condition itself. For example:
+
+```sql{.nocopy}
+CREATE INDEX events_created_at_idx ON events ((yb_hash_code(created_at) % 3) ASC, created_at DESC)
+  SPLIT AT VALUES ((1), (2));
+
+SELECT * FROM events ORDER BY created_at DESC LIMIT 10;  -- uses the index, reading all 3 buckets
+```
+
+For more information, see [Bucket-based indexes](../../../../develop/data-modeling/bucket-based-index-ysql/).
+
 ## Explore covering indexes
 
 - Learn how [covering indexes](../covering-index-ysql/) can optimize query performance by covering all the columns needed by a query.
