@@ -159,12 +159,11 @@ bool ShouldYsqlPackRow(bool is_colocated) {
          (!is_colocated || FLAGS_ysql_enable_packed_row_for_colocated_table);
 }
 
-namespace {
-
-// A read stops ysql_scan_deadline_margin_ms before its deadline, so the client gets its answer.
 CoarseTimePoint StopScanTime(const ReadOperationData& data) {
   return data.deadline - FLAGS_ysql_scan_deadline_margin_ms * 1ms;
 }
+
+namespace {
 
 class DocKeyColumnPathBuilder {
  public:
@@ -2628,9 +2627,7 @@ Result<size_t> PgsqlReadOperation::ExecuteVectorLSMSearch(const PgVectorReadOpti
 
   auto intent_keys = VERIFY_RESULT(ReadIntentRowKeys(data_, vector_search_read_restart_data_));
   PgsqlVectorFilter filter(data_.vector_index->metrics(), intent_keys);
-  // A vector search page can't be cut short, so the filter fails the search at this time instead.
-  auto filter_active =
-      VERIFY_RESULT(filter.Init(data_, StopScanTime(data_.read_operation_data)));
+  auto filter_active = VERIFY_RESULT(filter.Init(data_));
   auto could_have_missing_entries = !filter_active;
   auto backfill_done = VERIFY_RESULT(data_.vector_index->BackfillDone());
   RSTATUS_DCHECK(

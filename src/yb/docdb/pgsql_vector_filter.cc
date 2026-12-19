@@ -367,10 +367,9 @@ PgsqlVectorFilter::~PgsqlVectorFilter() {
   DCHECK_LE(num_checked_entries_, TEST_vector_index_max_checked_entries);
 }
 
-Result<bool> PgsqlVectorFilter::Init(
-    const PgsqlReadOperationData& data, CoarseTimePoint stop_search) {
+Result<bool> PgsqlVectorFilter::Init(const PgsqlReadOperationData& data) {
   data_ = &data;
-  stop_search_ = stop_search;
+  stop_search_ = StopScanTime(data.read_operation_data);
   const RequestFilter request_filter(FilteringIterator::NeedFilter(data.request));
   // Read once, so this and the checker agree on it for the whole search.
   const CheckEveryRow check_every_row(!FLAGS_vector_index_no_deletions_skip_filter_check);

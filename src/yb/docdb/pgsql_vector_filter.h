@@ -44,9 +44,8 @@ class PgsqlVectorFilter {
 
   ~PgsqlVectorFilter();
 
-  // Returns whether the search has to filter its candidates. If it does, the first candidate
-  // checked after stop_search fails the search with TimedOut.
-  Result<bool> Init(const PgsqlReadOperationData& data, CoarseTimePoint stop_search);
+  // Returns whether the search has to filter its candidates.
+  Result<bool> Init(const PgsqlReadOperationData& data);
 
   bool operator()(const vector_index::VectorId& vector_id, Slice payload);
 
@@ -75,26 +74,33 @@ class PgsqlVectorFilter {
   class ReverseMappingOnlyChecker;
   struct ResolvedCandidate;
 
+  Status InitRowRead();
+
   static std::unique_ptr<CandidateChecker> CreateCandidateChecker(
       const PgsqlReadOperationData& data, RequestFilter request_filter,
       CheckEveryRow check_every_row);
 
-  Status InitRowRead();
-
   const docdb::DocVectorIndexMetrics& metrics_;
+
   // Set by Init, outlives the search.
   const PgsqlReadOperationData* data_ = nullptr;
+
   // Not table_iter_ of the read operation: ExecuteBatchKeys replaces that one, discarding its read
   // restart data.
   YQLRowwiseIteratorIf::UniPtr iter_holder_;
+
   FilteringIterator iter_;
   const IntentRowKeys& intent_keys_;
   dockv::ReaderProjection projection_;
   // Set by Init.
   std::unique_ptr<CandidateChecker> checker_;
+
   // Init decided that the search needs the filter.
   bool active_ = false;
+
+  // After this time, the filter fails the search with TimedOut.
   CoarseTimePoint stop_search_ = CoarseTimePoint::max();
+
   Status status_;
   size_t index_column_index_ = std::numeric_limits<size_t>::max();
   std::optional<dockv::PgTableRow> row_;
