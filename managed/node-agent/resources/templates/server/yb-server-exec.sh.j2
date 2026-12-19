@@ -34,10 +34,30 @@ kernel_breaks_tcmalloc_rseq() {
   (( major == 6 && minor >= 19 )) || (( major == 7 && minor == 0 && patch <= 13 ))
 }
 
+# False when this starts a yb-tserver from a DB release older than yugabyte/yugabyte-db#40365.
+# Postgres inherits the tunable from the tserver, and before #40365 per-CPU caches made each
+# backend keep a separate cache on every CPU it ran on. Releases with #40365 keep YSQL processes
+# on per-thread caches whatever the tunable says, and list the gflag ysql_tcmalloc_per_cpu_caches
+# in tserver_flags.xml, which is part of every release. Checked on every start, so a software
+# upgrade or rollback takes effect without re-rendering this script. yb-master runs no YSQL.
+db_keeps_ysql_per_thread_caches() {
+  local arg bin=""
+  for arg in "$@"; do
+    if [[ "${arg##*/}" == yb-tserver ]]; then
+      bin=$arg
+      break
+    fi
+  done
+  [[ -n "$bin" ]] || return 0
+  grep -qs '<name>ysql_tcmalloc_per_cpu_caches</name>' \
+    "$(dirname -- "$(readlink -f -- "$bin")")/../tserver_flags.xml"
+}
+
 # glibc registers its own rseq area, which pushes TCMalloc from per-CPU to per-thread caches
 # (about 5% latency/throughput). Postgres and the connection manager inherit this from the tserver.
 # An explicit rseq setting is the operator's call; keep it.
-if [[ "${GLIBC_TUNABLES:-}" != *glibc.pthread.rseq=* ]] && ! kernel_breaks_tcmalloc_rseq; then
+if [[ "${GLIBC_TUNABLES:-}" != *glibc.pthread.rseq=* ]] && ! kernel_breaks_tcmalloc_rseq \
+    && db_keeps_ysql_per_thread_caches "$@"; then
   export GLIBC_TUNABLES="${GLIBC_TUNABLES:+${GLIBC_TUNABLES}:}glibc.pthread.rseq=0"
 fi
 
