@@ -1213,6 +1213,8 @@ static od_frontend_status_t od_frontend_remote_server(od_relay_t *relay,
 	case KIWI_BE_READY_FOR_QUERY: {
 		is_ready_for_query = 1;
 		od_backend_ready(server, data, size);
+		/* YB: The client is idle from the end of its command. */
+		client->time_last_active = machine_time_us();
 
 		if (is_deploy)
 			server->deploy_sync--;
@@ -2544,6 +2546,36 @@ static bool yb_paused_client_disconnected(od_client_t *client,
 	return true;
 }
 
+/*
+ * YB: Like Postgres, idle_session_timeout only applies to a client that is
+ * idle outside a transaction block. Unlike pool_client_idle_timeout, it also
+ * covers clients without a server attached, which is the usual idle state with
+ * transaction pooling.
+ */
+static bool yb_client_idle_session_timed_out(od_client_t *client)
+{
+	/*
+	 * Not the loop's local server: it is only refreshed after the next client
+	 * event, so after a detach it points at a server the pool may have given
+	 * to another client.
+	 */
+	od_server_t *server = client->server;
+
+	if (client->yb_idle_session_timeout_us == 0)
+		return false;
+
+	if (yb_is_relay_paused(&client->relay))
+		return false;
+
+	if (server != NULL &&
+	    (!server->is_allocated || server->is_transaction ||
+	     !od_server_synchronized(server)))
+		return false;
+
+	return client->time_last_active + client->yb_idle_session_timeout_us <
+	       machine_time_us();
+}
+
 static od_frontend_status_t od_frontend_remote(od_client_t *client)
 {
 	od_route_t *route = client->route;
@@ -2579,9 +2611,24 @@ static od_frontend_status_t od_frontend_remote(od_client_t *client)
 	od_instance_t *instance = client->global->instance;
 	/* YB */
 	uint64_t yb_last_poll_ms = 0;
+	client->time_last_active = machine_time_us();
 
 	for (;;) {
 		for (;;) {
+			/* YB */
+			if (yb_client_idle_session_timed_out(client)) {
+				od_log(&instance->logger, "shutdown", client,
+				       server,
+				       "drop client connection on idle_session_timeout %" PRIu64
+				       " us",
+				       client->yb_idle_session_timeout_us);
+				od_frontend_fatal_forward(
+					client, KIWI_IDLE_SESSION_TIMEOUT,
+					"terminating connection due to idle-session timeout");
+				status = OD_ECLIENT_READ;
+				break;
+			}
+
 			if (od_should_drop_connection(client, server)) {
 				/* Odyssey is going to shut down or client conn is dropped
 				* due some idle timeout, we drop the connection  */
