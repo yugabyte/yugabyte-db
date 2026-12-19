@@ -149,8 +149,10 @@ import org.yb.client.LeaderStepDownResponse;
 import org.yb.client.ListLiveTabletServersResponse;
 import org.yb.client.ListMasterRaftPeersResponse;
 import org.yb.client.ListTabletServersResponse;
+import org.yb.client.RemoveTabletServerResponse;
 import org.yb.master.CatalogEntityInfo;
 import org.yb.util.PeerInfo;
+import org.yb.util.ServerInfo;
 import org.yb.util.TabletServerInfo;
 import play.libs.Json;
 
@@ -303,8 +305,6 @@ public class EditUniverseTest extends UniverseModifyBaseTest {
     ChangeMasterClusterConfigResponse mockMasterChangeConfigResponse =
         new ChangeMasterClusterConfigResponse(1111, "", null);
     ChangeConfigResponse mockChangeConfigResponse = mock(ChangeConfigResponse.class);
-    ListTabletServersResponse mockListTabletServersResponse = mock(ListTabletServersResponse.class);
-    when(mockListTabletServersResponse.getTabletServersCount()).thenReturn(10);
 
     try {
       when(mockClient.waitForMaster(any(), anyLong())).thenReturn(true);
@@ -315,7 +315,7 @@ public class EditUniverseTest extends UniverseModifyBaseTest {
           .thenReturn(mockChangeConfigResponse);
       when(mockClient.setFlag(any(), anyString(), anyString(), anyBoolean()))
           .thenReturn(Boolean.TRUE);
-      when(mockClient.listTabletServers()).thenReturn(mockListTabletServersResponse);
+      mockTabletServersFromUniverses(mockClient);
       ListMasterRaftPeersResponse listMastersResponse = mock(ListMasterRaftPeersResponse.class);
       lenient().when(listMastersResponse.getPeersList()).thenReturn(Collections.emptyList());
       lenient().when(mockClient.listMasterRaftPeers()).thenReturn(listMastersResponse);
@@ -3637,6 +3637,99 @@ public class EditUniverseTest extends UniverseModifyBaseTest {
           .nodeCommand(eq(NodeManager.NodeCommandType.Destroy), any());
     } finally {
       clearAbortOrPausePositions();
+    }
+  }
+
+  @Test
+  public void testRollbackEditUniverseRemovesAddedTserversFromMaster() throws Exception {
+    Universe universe = defaultUniverse;
+    Set<String> beforeNames =
+        universe.getNodes().stream().map(NodeDetails::getNodeName).collect(Collectors.toSet());
+    enableManualEditRollback(universe);
+    factory
+        .forUniverse(universe)
+        .setValue(UniverseConfKeys.ybEditRemoveDeadTservers.getKey(), "true");
+    UniverseDefinitionTaskParams taskParams = performExpand(universe, false /* move master */);
+    factory.globalRuntimeConf().setValue("yb.checks.change_master_config.enabled", "false");
+    setAbortPosition(UNIVERSE_EXPAND_TASK_SEQUENCE.indexOf(TaskType.SetupYNP));
+    try {
+      TaskInfo failedEdit = submitTask(taskParams);
+      assertEquals(Aborted, failedEdit.getTaskState());
+      universe = Universe.getOrBadRequest(universe.getUniverseUUID());
+      List<ServerInfo> addedTservers = new ArrayList<>();
+      for (NodeDetails node : universe.getNodes()) {
+        if (!beforeNames.contains(node.getNodeName())) {
+          addedTservers.add(
+              new ServerInfo(
+                  "ts-" + node.getNodeName(), node.cloudInfo.private_ip, 9100, false, ""));
+        }
+      }
+      assertFalse(addedTservers.isEmpty());
+      ListTabletServersResponse listResponse = mock(ListTabletServersResponse.class);
+      when(listResponse.getTabletServersList()).thenReturn(addedTservers);
+      when(mockClient.listTabletServers()).thenReturn(listResponse);
+      when(mockClient.removeTabletServer(anyString()))
+          .thenReturn(new RemoveTabletServerResponse(0, ""));
+      stubNodeManagerOkWithInstancesPresent();
+      clearAbortOrPausePositions();
+
+      TaskInfo rollbackInfo = submitRollbackEditUniverse(failedEdit, universe);
+
+      assertEquals(Success, rollbackInfo.getTaskState());
+      List<TaskType> types =
+          rollbackInfo.getSubTasks().stream()
+              .sorted(Comparator.comparing(TaskInfo::getPosition))
+              .map(TaskInfo::getTaskType)
+              .collect(Collectors.toList());
+      int removeIdx = types.indexOf(TaskType.RemoveTabletServers);
+      assertTrue(removeIdx > types.indexOf(TaskType.AnsibleDestroyServer));
+      assertTrue(removeIdx < types.lastIndexOf(TaskType.ModifyBlackList));
+      for (ServerInfo tserver : addedTservers) {
+        verify(mockClient).removeTabletServer(tserver.getUuid());
+      }
+    } finally {
+      clearAbortOrPausePositions();
+    }
+  }
+
+  @Test
+  public void testShrinkRemovesTserversFromMaster() throws Exception {
+    Universe universe = defaultUniverse;
+    factory
+        .forUniverse(universe)
+        .setValue(UniverseConfKeys.ybEditRemoveDeadTservers.getKey(), "true");
+    factory.globalRuntimeConf().setValue("yb.checks.change_master_config.enabled", "false");
+    factory.forUniverse(universe).setValue("yb.checks.node_disk_size.target_usage_percentage", "0");
+    UniverseDefinitionTaskParams taskParams = performShrink(universe);
+    List<ServerInfo> removedTservers = new ArrayList<>();
+    for (NodeDetails node : taskParams.nodeDetailsSet) {
+      if (node.state == NodeState.ToBeRemoved) {
+        removedTservers.add(
+            new ServerInfo("ts-" + node.getNodeName(), node.cloudInfo.private_ip, 9100, false, ""));
+      }
+    }
+    assertFalse(removedTservers.isEmpty());
+    ListTabletServersResponse listResponse = mock(ListTabletServersResponse.class);
+    when(listResponse.getTabletServersList()).thenReturn(removedTservers);
+    // The heartbeat wait counts entries here: tests run with verify_cluster_state off.
+    when(listResponse.getTabletServersCount()).thenReturn(taskParams.nodeDetailsSet.size());
+    when(mockClient.listTabletServers()).thenReturn(listResponse);
+    when(mockClient.removeTabletServer(anyString()))
+        .thenReturn(new RemoveTabletServerResponse(0, ""));
+    NodeDetails liveNode =
+        taskParams.nodeDetailsSet.stream()
+            .filter(n -> n.state != NodeState.ToBeRemoved)
+            .findFirst()
+            .get();
+    setDumpEntitiesMock(universe, "", false);
+    when(mockClient.getLeaderMasterHostAndPort())
+        .thenReturn(HostAndPort.fromHost(liveNode.cloudInfo.private_ip));
+
+    TaskInfo taskInfo = submitTask(taskParams);
+
+    assertEquals(Success, taskInfo.getTaskState());
+    for (ServerInfo tserver : removedTservers) {
+      verify(mockClient).removeTabletServer(tserver.getUuid());
     }
   }
 
