@@ -1152,6 +1152,10 @@ public class UniverseCRUDHandler {
     }
     boolean isK8s = false;
     Util.TaskParamsUpdater updater = new Util.TaskParamsUpdater(taskParams);
+    // A sent otel port wins. 0 or the default port means unset, so the provider config fills it.
+    int sentOtelPort = taskParams.communicationPorts.otelCollectorMetricsPort;
+    boolean otelPortSent =
+        sentOtelPort != 0 && sentOtelPort != NodeDetails.DEFAULT_OTEL_COLLECTOR_METRICS_PORT;
 
     for (Cluster c : taskParams.clusters) {
       if (!c.userIntent.isMulticloudSupport()) {
@@ -1229,9 +1233,10 @@ public class UniverseCRUDHandler {
           updater.setOtelCollectorEnabled(
               provider,
               confGetter.getConfForScope(provider, ProviderConfKeys.otelCollectorEnabled));
-          // update otel port
           int otelPort =
-              confGetter.getConfForScope(provider, ProviderConfKeys.otelCollectorMetricsPort);
+              otelPortSent
+                  ? sentOtelPort
+                  : confGetter.getConfForScope(provider, ProviderConfKeys.otelCollectorMetricsPort);
           updater.setOtelPort(provider, otelPort);
         }
       }
@@ -1272,6 +1277,8 @@ public class UniverseCRUDHandler {
             taskParams.getPrimaryCluster().userIntent.azOverrides);
       }
     }
+    // Checked after the provider config sets the other ports, such as the node exporter port.
+    UniverseTaskParams.CommunicationPorts.validatePorts(taskParams.communicationPorts);
 
     if (taskParams.getPrimaryCluster() != null) {
       UniverseDefinitionTaskParams.UserIntent userIntent =
@@ -3285,10 +3292,13 @@ public class UniverseCRUDHandler {
 
     UniverseTaskParams.CommunicationPorts communicationPorts = taskParams.communicationPorts;
     if (communicationPorts != null
-        && !Objects.equals(communicationPorts, universe.getUniverseDetails().communicationPorts)
-        && isK8s) {
-      throw new PlatformServiceException(
-          BAD_REQUEST, "Cannot change communication ports for k8s universe");
+        && !Objects.equals(communicationPorts, universe.getUniverseDetails().communicationPorts)) {
+      if (isK8s) {
+        throw new PlatformServiceException(
+            BAD_REQUEST, "Cannot change communication ports for k8s universe");
+      }
+      // Only on a change, so a universe that already stores clashing ports can still be edited.
+      UniverseTaskParams.CommunicationPorts.validatePorts(communicationPorts);
     }
     boolean rfChangeEnabled = confGetter.getGlobalConf(GlobalConfKeys.enableRFChange);
 
