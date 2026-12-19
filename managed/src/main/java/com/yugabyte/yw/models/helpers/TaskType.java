@@ -1013,6 +1013,9 @@ public enum TaskType {
   SetReplicationPaused(
       com.yugabyte.yw.commissioner.tasks.subtasks.xcluster.SetReplicationPaused.class),
 
+  FetchXClusterSafetime(
+      com.yugabyte.yw.commissioner.tasks.subtasks.xcluster.FetchXClusterSafetime.class),
+
   ChangeXClusterRole(com.yugabyte.yw.commissioner.tasks.subtasks.xcluster.ChangeXClusterRole.class),
 
   SetDrStates(com.yugabyte.yw.commissioner.tasks.subtasks.xcluster.SetDrStates.class),
