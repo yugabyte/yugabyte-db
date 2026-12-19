@@ -62,6 +62,13 @@ SELECT * FROM tab_range_multicol;
  1 | 1
 (2 rows)
 
+-- A row bound on top of equality on every key column (#40821).
+SELECT * FROM tab_range_multicol WHERE a = 1 AND b = 1 AND (a, b) <= (2, 2);
+ a | b 
+---+---
+ 1 | 1
+(1 row)
+
 SELECT * FROM tab_nonkey_nogrp ORDER BY a ASC;
  a 
 ---

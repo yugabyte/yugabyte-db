@@ -38,6 +38,8 @@ SELECT * FROM tab_range;
 SELECT * FROM tab_range WHERE a = 2;
 SELECT * FROM tab_range WHERE n = '0'; -- fail
 SELECT * FROM tab_range_multicol;
+-- A row bound on top of equality on every key column (#40821).
+SELECT * FROM tab_range_multicol WHERE a = 1 AND b = 1 AND (a, b) <= (2, 2);
 SELECT * FROM tab_nonkey_nogrp ORDER BY a ASC;
 SELECT * FROM tab_hash_nogrp ORDER BY a ASC;
 
