@@ -133,10 +133,10 @@ class PgSession final : public std::enable_shared_from_this<PgSession> {
   Status AdjustOperationsBuffering(int multiple = 1);
 
   Result<SetupPerformOptionsAccessorTag> FlushBufferedEntities(const PgFlushDebugContext& dbg_ctx);
-  // On rollback to a subtransaction pass its id: INSERT ... ON CONFLICT buffers of statements
-  // that started before it belong to statements still running, so they survive.
-  SetupPerformOptionsAccessorTag ClearState(
-      SubTransactionId rolled_back_sub_txn_id = kMinSubTransactionId);
+  // On rollback to a subtransaction pass its id: INSERT ... ON CONFLICT buffers and intents that
+  // are older than it belong to statements still running, so they survive. Pass
+  // kMinSubTransactionId to clear everything.
+  SetupPerformOptionsAccessorTag ClearState(SubTransactionId rolled_back_sub_txn_id);
 
   PgIsolationLevel GetIsolationLevel();
 
@@ -190,8 +190,8 @@ class PgSession final : public std::enable_shared_from_this<PgSession> {
 
   InsertOnConflictBuffer& GetInsertOnConflictBuffer(void* plan);
   InsertOnConflictBuffer& GetInsertOnConflictBuffer();
-  void ClearAllInsertOnConflictBuffers(
-      SubTransactionId min_sub_txn_id = kMinSubTransactionId);
+  // Drops the buffers and intents created in subtransaction min_sub_txn_id or later.
+  void ClearInsertOnConflictBuffersSince(SubTransactionId min_sub_txn_id);
   void ClearInsertOnConflictBuffer(void* plan);
   bool IsInsertOnConflictBufferEmpty() const;
 

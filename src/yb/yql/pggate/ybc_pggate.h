@@ -941,7 +941,6 @@ YbcStatus YBCPgDeleteInsertOnConflictKey(const YbcPgYBTupleIdDescriptor* tupleid
                                          YbcPgInsertOnConflictKeyInfo* info);
 YbcStatus YBCPgDeleteNextInsertOnConflictKey(void* state, YbcPgInsertOnConflictKeyInfo* info);
 YbcStatus YBCPgAddInsertOnConflictKeyIntent(const YbcPgYBTupleIdDescriptor* tupleid);
-void YBCPgClearAllInsertOnConflictCaches();
 void YBCPgClearInsertOnConflictCache(void* state);
 uint64_t YBCPgGetInsertOnConflictKeyCount(void* state);
 //--------------------------------------------------------------------------------------------------

@@ -833,7 +833,7 @@ Result<SetupPerformOptionsAccessorTag> PgSession::FlushBufferedEntities(
 SetupPerformOptionsAccessorTag PgSession::ClearState(SubTransactionId rolled_back_sub_txn_id) {
   buffer_.Clear();
   explicit_row_lock_buffer_.Clear();
-  ClearAllInsertOnConflictBuffers(rolled_back_sub_txn_id);
+  ClearInsertOnConflictBuffersSince(rolled_back_sub_txn_id);
   return {};
 }
 
@@ -1132,17 +1132,20 @@ InsertOnConflictBuffer& PgSession::GetInsertOnConflictBuffer() {
   return insert_on_conflict_buffers_.front().buffer;
 }
 
-void PgSession::ClearAllInsertOnConflictBuffers(SubTransactionId min_sub_txn_id) {
+void PgSession::ClearInsertOnConflictBuffersSince(SubTransactionId min_sub_txn_id) {
   for (auto iter = insert_on_conflict_buffers_.begin();
        iter != insert_on_conflict_buffers_.end();) {
     if (iter->sub_txn_id < min_sub_txn_id) {
       ++iter;
       continue;
     }
-    // Only clear the global intents cache if this is the final buffer.
-    iter->buffer.Clear(insert_on_conflict_buffers_.size() == 1 /* clear_intents */);
+    iter->buffer.Clear(false /* clear_intents */);
     iter = insert_on_conflict_buffers_.erase(iter);
   }
+  // Intents follow their subtransaction, not their buffer: a surviving buffer must not keep the
+  // intents of a rolled-back nested statement. With no buffer left, no statement reads them.
+  InsertOnConflictBuffer::ClearIntentsSince(
+      insert_on_conflict_buffers_.empty() ? kMinSubTransactionId : min_sub_txn_id);
 }
 
 void PgSession::ClearInsertOnConflictBuffer(void* plan) {

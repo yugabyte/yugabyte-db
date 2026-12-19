@@ -572,8 +572,7 @@ class PgApiImpl {
   Status StartOperationsBuffering();
   Status StopOperationsBuffering();
   void ResetOperationsBuffering();
-  SetupPerformOptionsAccessorTag ClearSessionState(
-      SubTransactionId rolled_back_sub_txn_id = kMinSubTransactionId);
+  SetupPerformOptionsAccessorTag ClearSessionState(SubTransactionId rolled_back_sub_txn_id);
   Status FlushBufferedOperations(const PgFlushDebugContext& dbg_ctx);
   Status AdjustOperationsBuffering(int multiple = 1);
 
@@ -804,7 +803,6 @@ class PgApiImpl {
   Result<YbcPgInsertOnConflictKeyInfo> DeleteNextInsertOnConflictKey(void* state);
   uint64_t GetInsertOnConflictKeyCount(void* state);
   void AddInsertOnConflictKeyIntent(PgOid table_id, const Slice& ybctid);
-  void ClearAllInsertOnConflictCaches();
   void ClearInsertOnConflictCache(void* state);
   //------------------------------------------------------------------------------------------------
 

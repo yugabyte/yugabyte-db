@@ -13,6 +13,7 @@
 
 #include "yb/yql/pggate/insert_on_conflict_buffer.h"
 
+#include <algorithm>
 #include <utility>
 
 #include "yb/util/status_format.h"
@@ -70,7 +71,7 @@ int64_t InsertOnConflictBuffer::GetNumIndexKeys() const {
 
 YbcPgInsertOnConflictKeyState InsertOnConflictBuffer::IndexKeyExists(
     const TableYbctid& index_key) const {
-  if (IntentKeys().find(index_key) != IntentKeys().end()) {
+  if (GetIntents().keys.contains(index_key)) {
     return YbcPgInsertOnConflictKeyState::KEY_JUST_INSERTED;
   }
 
@@ -86,12 +87,31 @@ YbcPgInsertOnConflictKeyState InsertOnConflictBuffer::IndexKeyExists(
   return IndexKeyExists(TableYbctid(key));
 }
 
-void InsertOnConflictBuffer::AddIndexKeyIntent(const LightweightTableYbctid& key) {
-  IntentKeys().emplace(TableYbctid(key));
+void InsertOnConflictBuffer::AddIndexKeyIntent(
+    const LightweightTableYbctid& key, SubTransactionId sub_txn_id) {
+  auto& intents = GetIntents();
+  const auto [iter, inserted] = intents.keys.emplace(TableYbctid(key));
+  // A key that is already present keeps its subtransaction: the write that added it is still live.
+  if (inserted) {
+    intents.log.emplace_back(sub_txn_id, &*iter);
+  }
 }
 
-void InsertOnConflictBuffer::ClearIntents() {
-  IntentKeys().clear();
+void InsertOnConflictBuffer::ClearIntentsSince(SubTransactionId min_sub_txn_id) {
+  auto& intents = GetIntents();
+  if (min_sub_txn_id <= kMinSubTransactionId) {
+    intents.keys.clear();
+    intents.log.clear();
+    return;
+  }
+  // Not std::erase_if on keys: it visits every intent on each rollback, quadratic for a statement.
+  while (!intents.log.empty() && intents.log.back().first >= min_sub_txn_id) {
+    intents.keys.erase(intents.keys.find(*intents.log.back().second));
+    intents.log.pop_back();
+  }
+  DCHECK(std::ranges::none_of(intents.log, [min_sub_txn_id](const auto& intent) {
+    return intent.first >= min_sub_txn_id;
+  })) << "Intents of subtransaction " << min_sub_txn_id << " are not a suffix of the log";
 }
 
 // Since this clears the keys_ map containing slots from the batch read operation, the caller should
@@ -102,17 +122,17 @@ void InsertOnConflictBuffer::Clear(bool clear_intents) {
   keys_.clear();
   keys_iter_ = keys_.end();
   if (clear_intents) {
-    IntentKeys().clear();
+    ClearIntentsSince(kMinSubTransactionId);
   }
 }
 
 bool InsertOnConflictBuffer::IsEmpty() const {
-  return keys_.empty() && IntentKeys().empty();
+  return keys_.empty() && GetIntents().keys.empty();
 }
 
-TableYbctidSet& InsertOnConflictBuffer::IntentKeys() {
-  static TableYbctidSet intent_keys_;
-  return intent_keys_;
+InsertOnConflictBuffer::Intents& InsertOnConflictBuffer::GetIntents() {
+  static Intents intents;
+  return intents;
 }
 
 }  // namespace yb::pggate

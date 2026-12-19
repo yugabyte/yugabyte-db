@@ -556,30 +556,535 @@ TEST_F(PgOnConflictTest, InconsistentFastPathUpdate) {
   thread_holder.WaitAndStop(kTimeout);
 }
 
-// A function in DO UPDATE SET that catches an exception rolls back a subtransaction while the
-// INSERT is still running (#34969).
-TEST_F(PgOnConflictTest, SubtxnRollbackInDoUpdate) {
-  auto conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
-  ASSERT_OK(conn.Execute("INSERT INTO t VALUES (1, 0), (2, 0)"));
-  ASSERT_OK(conn.Execute(
-      "CREATE FUNCTION f(x INT) RETURNS INT LANGUAGE plpgsql AS $$ BEGIN "
-      "  BEGIN RAISE EXCEPTION 'x'; EXCEPTION WHEN OTHERS THEN RETURN x; END; "
-      "END $$"));
-  ASSERT_OK(conn.Execute(
+// The tests below run a batched INSERT ... ON CONFLICT while a PL/pgSQL exception block rolls back
+// a subtransaction (#34969). The outer statement must keep its state and must not see the state of
+// the statements the rollback undid.
+
+class PgOnConflictReadCommittedTest : public PgOnConflictTest {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* opts) override {
+    PgOnConflictTest::UpdateMiniClusterOptions(opts);
+    // Each statement then runs in its own internal subtransaction.
+    opts->extra_tserver_flags.push_back("--yb_enable_read_committed_isolation=true");
+  }
+};
+
+namespace {
+
+const std::string kSecondTimeError = "cannot affect row a second time";
+
+// Each scenario gets its own schema, so scenarios can share a cluster and reuse names.
+Status UseFreshSchema(PGConn* conn, const std::string& name) {
+  RETURN_NOT_OK(conn->ExecuteFormat("CREATE SCHEMA $0", name));
+  RETURN_NOT_OK(conn->ExecuteFormat("SET search_path = $0", name));
+  return conn->Execute("RESET yb_insert_on_conflict_read_batch_size");
+}
+
+Status CreateFunction(PGConn* conn, const std::string& signature, const std::string& body) {
+  return conn->Execute(
+      "CREATE FUNCTION " + signature + " RETURNS INT LANGUAGE plpgsql AS $$ BEGIN " + body +
+      " END $$");
+}
+
+Result<std::string> Rows(PGConn* conn, const std::string& table) {
+  return conn->FetchAllAsString(Format("SELECT * FROM $0 ORDER BY 1", table));
+}
+
+// A function in DO UPDATE SET catches an exception. The rollback must keep the outer buffer.
+void CheckRollbackInDoUpdate(PGConn* conn) {
+  ASSERT_OK(UseFreshSchema(conn, "rollback_in_do_update"));
+  ASSERT_OK(conn->Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn->Execute("INSERT INTO t VALUES (1, 0), (2, 0)"));
+  ASSERT_OK(CreateFunction(
+      conn, "f(x INT)", "BEGIN RAISE EXCEPTION 'x'; EXCEPTION WHEN OTHERS THEN RETURN x; END;"));
+  ASSERT_OK(conn->Execute(
       "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30) "
       "ON CONFLICT (k) DO UPDATE SET v = f(EXCLUDED.v)"));
-  ASSERT_EQ(ASSERT_RESULT(conn.FetchAllAsString("SELECT * FROM t ORDER BY k")),
-            "1, 10; 2, 20; 3, 30");
+  ASSERT_EQ(ASSERT_RESULT(Rows(conn, "t")), "1, 10; 2, 20; 3, 30");
+
+  // Same rollback in the DO UPDATE WHERE clause and in RETURNING.
+  ASSERT_OK(conn->Fetch(
+      "INSERT INTO t VALUES (1, 11), (2, 21), (4, 41) "
+      "ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v WHERE f(t.k) > 1 RETURNING f(v)"));
+  ASSERT_EQ(ASSERT_RESULT(Rows(conn, "t")), "1, 10; 2, 21; 3, 30; 4, 41");
 
   // A statement that fails inside the subtransaction still loses its batch state: COMMIT checks.
-  ASSERT_OK(conn.Execute("BEGIN"));
-  ASSERT_OK(conn.Execute("SAVEPOINT s"));
-  ASSERT_NOK(conn.Execute(
+  ASSERT_OK(conn->Execute("BEGIN"));
+  ASSERT_OK(conn->Execute("SAVEPOINT s"));
+  ASSERT_NOK(conn->Execute(
       "INSERT INTO t VALUES (1, 1), (2, 2) "
       "ON CONFLICT (k) DO UPDATE SET v = 1 / (EXCLUDED.v - 1)"));
-  ASSERT_OK(conn.Execute("ROLLBACK TO s"));
-  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_OK(conn->Execute("ROLLBACK TO s"));
+  ASSERT_OK(conn->Execute("COMMIT"));
+}
+
+// A nested INSERT that is rolled back must not leave its keys behind: the outer statement would
+// treat them as rows of its own command and skip them, or fail with kSecondTimeError.
+void CheckNestedIntentsDropped(PGConn* conn) {
+  ASSERT_OK(UseFreshSchema(conn, "nested_intents_dropped"));
+  ASSERT_OK(conn->Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(CreateFunction(
+      conn, "f(x INT)",
+      "BEGIN "
+      "  INSERT INTO t VALUES (x + 1, 0) ON CONFLICT DO NOTHING; "
+      "  RAISE EXCEPTION 'x'; "
+      "EXCEPTION WHEN OTHERS THEN NULL; END; "
+      "RETURN x;"));
+  // With a small batch the outer buffer already exists when later calls of f roll back.
+  for (const auto batch_size : {1, 2, 3, 1024}) {
+    for (const auto* action : {"DO NOTHING", "(k) DO UPDATE SET v = 1"}) {
+      SCOPED_TRACE(Format("batch size $0, action $1", batch_size, action));
+      ASSERT_OK(conn->ExecuteFormat(
+          "SET yb_insert_on_conflict_read_batch_size = $0", batch_size));
+      ASSERT_OK(conn->Execute("DELETE FROM t"));
+      ASSERT_OK(conn->ExecuteFormat(
+          "INSERT INTO t SELECT f(g), 0 FROM generate_series(1, 6) g ON CONFLICT $0", action));
+      ASSERT_EQ(ASSERT_RESULT(Rows(conn, "t")), "1, 0; 2, 0; 3, 0; 4, 0; 5, 0; 6, 0");
+    }
+  }
+  ASSERT_OK(conn->Execute("RESET yb_insert_on_conflict_read_batch_size"));
+
+  // The nested statement runs in the middle of a batch, and its key (2) is still to come.
+  ASSERT_OK(conn->Execute("CREATE TABLE u (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn->Execute("INSERT INTO u VALUES (1, 0)"));
+  ASSERT_OK(CreateFunction(
+      conn, "g()",
+      "BEGIN "
+      "  INSERT INTO u VALUES (2, 0) ON CONFLICT (k) DO UPDATE SET v = 0; "
+      "  RAISE EXCEPTION 'x'; "
+      "EXCEPTION WHEN OTHERS THEN NULL; END; "
+      "RETURN 7;"));
+  ASSERT_OK(conn->Execute(
+      "INSERT INTO u VALUES (1, 1), (2, 2) ON CONFLICT (k) DO UPDATE SET v = g()"));
+  ASSERT_EQ(ASSERT_RESULT(Rows(conn, "u")), "1, 7; 2, 2");
+
+  // Two arbiter indexes: the rollback must drop the nested keys of both.
+  ASSERT_OK(conn->Execute("CREATE TABLE w (k INT PRIMARY KEY, u INT UNIQUE)"));
+  ASSERT_OK(CreateFunction(
+      conn, "h(x INT)",
+      "BEGIN "
+      "  INSERT INTO w VALUES (x + 100, x + 1) ON CONFLICT DO NOTHING; "
+      "  RAISE EXCEPTION 'x'; "
+      "EXCEPTION WHEN OTHERS THEN NULL; END; "
+      "RETURN x;"));
+  ASSERT_OK(conn->Execute("SET yb_insert_on_conflict_read_batch_size = 2"));
+  ASSERT_OK(conn->Execute(
+      "INSERT INTO w SELECT h(g), g FROM generate_series(1, 6) g ON CONFLICT DO NOTHING"));
+  ASSERT_EQ(ASSERT_RESULT(Rows(conn, "w")), "1, 1; 2, 2; 3, 3; 4, 4; 5, 5; 6, 6");
+}
+
+// A nested DO UPDATE fails with kSecondTimeError inside an exception block. The error path must
+// not drop the buffer of the outer statement.
+void CheckSecondTimeErrorInNestedStatement(PGConn* conn) {
+  ASSERT_OK(UseFreshSchema(conn, "second_time_error"));
+  ASSERT_OK(conn->Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn->Execute("CREATE TABLE u (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn->Execute("INSERT INTO t VALUES (1, 0)"));
+  // The nested statement proposes one key twice.
+  ASSERT_OK(CreateFunction(
+      conn, "f()",
+      "BEGIN "
+      "  INSERT INTO u VALUES (1, 0), (1, 0) ON CONFLICT (k) DO UPDATE SET v = 1; "
+      "EXCEPTION WHEN cardinality_violation THEN NULL; END; "
+      "RETURN 1;"));
+  ASSERT_OK(conn->Execute("INSERT INTO t VALUES (1, 1) ON CONFLICT (k) DO UPDATE SET v = f()"));
+  ASSERT_EQ(ASSERT_RESULT(Rows(conn, "t")), "1, 1");
+  ASSERT_EQ(ASSERT_RESULT(Rows(conn, "u")), "");
+
+  // The nested statement hits a key (5) that the outer statement inserted earlier in the batch.
+  // Only the outer result is checked: whether the nested statement fails is tracked in #39868.
+  ASSERT_OK(CreateFunction(
+      conn, "g()",
+      "BEGIN "
+      "  INSERT INTO t VALUES (5, 9) ON CONFLICT (k) DO UPDATE SET v = 9; "
+      "EXCEPTION WHEN cardinality_violation THEN NULL; END; "
+      "RETURN 7;"));
+  ASSERT_OK(conn->Execute(
+      "INSERT INTO t VALUES (5, 0), (1, 1) ON CONFLICT (k) DO UPDATE SET v = g()"));
+  ASSERT_EQ(ASSERT_RESULT(conn->FetchAllAsString("SELECT k, v FROM t WHERE k = 1")), "1, 7");
+  ASSERT_EQ(ASSERT_RESULT(conn->FetchRow<int64_t>("SELECT COUNT(*) FROM t")), 2);
+}
+
+// A nested rollback must keep the keys the outer statement itself wrote: a later row of the same
+// command with one of those keys is still a duplicate.
+void CheckOuterIntentsKept(PGConn* conn) {
+  ASSERT_OK(UseFreshSchema(conn, "outer_intents_kept"));
+  ASSERT_OK(conn->Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(CreateFunction(
+      conn, "f()",
+      "BEGIN "
+      "  INSERT INTO t VALUES (50, 0) ON CONFLICT DO NOTHING; "
+      "  RAISE EXCEPTION 'x'; "
+      "EXCEPTION WHEN OTHERS THEN NULL; END; "
+      "RETURN 1;"));
+  ASSERT_OK(conn->Execute("SET yb_insert_on_conflict_read_batch_size = 2"));
+  // f() returns key 1 again, after the first batch inserted key 1.
+  const std::string kInsert = "INSERT INTO t VALUES (1, 0), (2, 0), (f(), 5), (3, 0) ON CONFLICT ";
+  ASSERT_NOK_STR_CONTAINS(conn->Execute(kInsert + "(k) DO UPDATE SET v = 9"), kSecondTimeError);
+  ASSERT_EQ(ASSERT_RESULT(Rows(conn, "t")), "");
+  ASSERT_OK(conn->Execute(kInsert + "DO NOTHING"));
+  ASSERT_EQ(ASSERT_RESULT(Rows(conn, "t")), "1, 0; 2, 0; 3, 0");
+  ASSERT_OK(conn->Execute("RESET yb_insert_on_conflict_read_batch_size"));
+
+  // The failed nested statement adds key 5 again (row 2 moves to key 5). Its rollback must not
+  // take the outer statement's key 5 with it: the last row must fail as a duplicate of the
+  // command, not as a unique violation in DocDB.
+  ASSERT_OK(conn->Execute("CREATE TABLE u (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn->Execute("INSERT INTO u VALUES (1, 0), (2, 0)"));
+  ASSERT_OK(CreateFunction(
+      conn, "g()",
+      "BEGIN "
+      "  INSERT INTO u VALUES (2, 0) ON CONFLICT (k) DO UPDATE SET k = 5; "
+      "EXCEPTION WHEN unique_violation THEN NULL; END; "
+      "RETURN 7;"));
+  ASSERT_NOK_STR_CONTAINS(
+      conn->Execute(
+          "INSERT INTO u VALUES (5, 0), (1, 1), (5, 2) ON CONFLICT (k) DO UPDATE SET v = g()"),
+      kSecondTimeError);
+  ASSERT_EQ(ASSERT_RESULT(Rows(conn, "u")), "1, 0; 2, 0");
+}
+
+// A block that ends without an error commits its subtransaction: the keys of its nested statement
+// stay. The outer statement skips them, or fails with kSecondTimeError as PostgreSQL does.
+void CheckCommittedNestedIntentsKept(PGConn* conn) {
+  ASSERT_OK(UseFreshSchema(conn, "committed_nested_intents_kept"));
+  ASSERT_OK(conn->Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(CreateFunction(
+      conn, "f(x INT)",
+      "BEGIN "
+      "  INSERT INTO t VALUES (x + 1, 100) ON CONFLICT DO NOTHING; "
+      "EXCEPTION WHEN OTHERS THEN NULL; END; "
+      "RETURN x;"));
+  ASSERT_OK(conn->Execute("SET yb_insert_on_conflict_read_batch_size = 2"));
+  const std::string kInsert =
+      "INSERT INTO t SELECT f(g), 0 FROM generate_series(1, 6) g ON CONFLICT ";
+  ASSERT_OK(conn->Execute(kInsert + "DO NOTHING"));
+  ASSERT_EQ(
+      ASSERT_RESULT(Rows(conn, "t")), "1, 0; 2, 100; 3, 100; 4, 100; 5, 100; 6, 100; 7, 100");
+  ASSERT_OK(conn->Execute("DELETE FROM t"));
+  ASSERT_NOK_STR_CONTAINS(
+      conn->Execute(kInsert + "(k) DO UPDATE SET v = t.v + 1"), kSecondTimeError);
+  ASSERT_EQ(ASSERT_RESULT(Rows(conn, "t")), "");
+}
+
+// Nested blocks: a rollback drops the keys of its own subtransaction and of the committed
+// subtransactions inside it, and nothing else.
+void CheckNestedBlocks(PGConn* conn) {
+  ASSERT_OK(UseFreshSchema(conn, "nested_blocks"));
+  ASSERT_OK(conn->Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  // Key 10 belongs to the enclosing block, key 11 to the inner block.
+  ASSERT_OK(CreateFunction(
+      conn, "f(fail_enclosing BOOL)",
+      "BEGIN "
+      "  INSERT INTO t VALUES (10, 0) ON CONFLICT DO NOTHING; "
+      "  BEGIN "
+      "    INSERT INTO t VALUES (11, 0) ON CONFLICT DO NOTHING; "
+      "    IF NOT fail_enclosing THEN RAISE EXCEPTION 'inner'; END IF; "
+      "  EXCEPTION WHEN OTHERS THEN NULL; END; "
+      "  IF fail_enclosing THEN RAISE EXCEPTION 'enclosing'; END IF; "
+      "EXCEPTION WHEN OTHERS THEN NULL; END; "
+      "RETURN 3;"));
+  ASSERT_OK(conn->Execute("SET yb_insert_on_conflict_read_batch_size = 2"));
+  const std::string kInsert =
+      "INSERT INTO t VALUES (1, 1), (2, 1), (f($0), 1), (10, 1), (11, 1) ON CONFLICT DO NOTHING";
+
+  // The inner block rolls back, the enclosing block commits: the outer statement must skip key
+  // 10 and insert key 11.
+  ASSERT_OK(conn->ExecuteFormat(kInsert, "false"));
+  ASSERT_EQ(ASSERT_RESULT(Rows(conn, "t")), "1, 1; 2, 1; 3, 1; 10, 0; 11, 1");
+
+  // The inner block commits, then the enclosing block rolls back: both keys are free again.
+  ASSERT_OK(conn->Execute("DELETE FROM t"));
+  ASSERT_OK(conn->ExecuteFormat(kInsert, "true"));
+  ASSERT_EQ(ASSERT_RESULT(Rows(conn, "t")), "1, 1; 2, 1; 3, 1; 10, 1; 11, 1");
+}
+
+// Three statements deep, and a function that calls itself. Each rollback must drop the state of
+// the levels below it only.
+void CheckNestedStatements(PGConn* conn) {
+  ASSERT_OK(UseFreshSchema(conn, "nested_statements"));
+  for (const auto* table : {"a", "b", "c"}) {
+    ASSERT_OK(conn->ExecuteFormat("CREATE TABLE $0 (k INT PRIMARY KEY, v INT)", table));
+  }
+  // Level 3 fails with kSecondTimeError. Level 2 survives it, then its own block may fail.
+  ASSERT_OK(CreateFunction(
+      conn, "f2()",
+      "BEGIN "
+      "  INSERT INTO c VALUES (1, 0), (1, 0) ON CONFLICT (k) DO UPDATE SET v = 1; "
+      "EXCEPTION WHEN OTHERS THEN NULL; END; "
+      "RETURN 2;"));
+  ASSERT_OK(CreateFunction(
+      conn, "f1(fail BOOL)",
+      "BEGIN "
+      "  INSERT INTO b VALUES (1, 9) ON CONFLICT (k) DO UPDATE SET v = f2(); "
+      "  IF fail THEN RAISE EXCEPTION 'x'; END IF; "
+      "EXCEPTION WHEN OTHERS THEN NULL; END; "
+      "RETURN 1;"));
+  for (const auto fail : {false, true}) {
+    SCOPED_TRACE(Format("fail $0", fail));
+    ASSERT_OK(conn->Execute("DELETE FROM a"));
+    ASSERT_OK(conn->Execute("DELETE FROM b"));
+    ASSERT_OK(conn->Execute("INSERT INTO a VALUES (1, 0)"));
+    ASSERT_OK(conn->Execute("INSERT INTO b VALUES (1, 0)"));
+    ASSERT_OK(conn->ExecuteFormat(
+        "INSERT INTO a VALUES (1, 9) ON CONFLICT (k) DO UPDATE SET v = f1($0)",
+        fail ? "true" : "false"));
+    ASSERT_EQ(ASSERT_RESULT(Rows(conn, "a")), "1, 1");
+    ASSERT_EQ(ASSERT_RESULT(Rows(conn, "b")), fail ? "1, 0" : "1, 2");
+    ASSERT_EQ(ASSERT_RESULT(Rows(conn, "c")), "");
+  }
+
+  // Every level runs the same statement on the same table and rolls it back.
+  ASSERT_OK(conn->Execute("CREATE TABLE r (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn->Execute("INSERT INTO r VALUES (1, 0), (2, 0)"));
+  ASSERT_OK(CreateFunction(
+      conn, "rec(depth INT)",
+      "IF depth > 0 THEN "
+      "  BEGIN "
+      "    INSERT INTO r VALUES (1, 50), (2, 50), (3, 50) "
+      "    ON CONFLICT (k) DO UPDATE SET v = 50 + rec(depth - 1); "
+      "    RAISE EXCEPTION 'x'; "
+      "  EXCEPTION WHEN OTHERS THEN NULL; END; "
+      "END IF; "
+      "RETURN 1;"));
+  ASSERT_OK(conn->Execute(
+      "INSERT INTO r VALUES (1, 9), (2, 9), (3, 1) ON CONFLICT (k) DO UPDATE SET v = rec(2)"));
+  ASSERT_EQ(ASSERT_RESULT(Rows(conn, "r")), "1, 1; 2, 1; 3, 1");
+}
+
+// More than one batched INSERT ... ON CONFLICT is live in the outer statement when the rollback
+// happens.
+void CheckMultiplePlans(PGConn* conn) {
+  ASSERT_OK(UseFreshSchema(conn, "multiple_plans"));
+  ASSERT_OK(conn->Execute("CREATE TABLE a (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn->Execute("CREATE TABLE b (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn->Execute("INSERT INTO a VALUES (1, 0), (2, 0), (3, 0)"));
+  ASSERT_OK(conn->Execute("INSERT INTO b VALUES (1, 0)"));
+  ASSERT_OK(CreateFunction(
+      conn, "f()",
+      "BEGIN "
+      "  INSERT INTO b VALUES (99, 0) ON CONFLICT DO NOTHING; "
+      "  RAISE EXCEPTION 'x'; "
+      "EXCEPTION WHEN OTHERS THEN RETURN 5; END;"));
+  ASSERT_OK(conn->Execute(
+      "WITH ins AS ("
+      "  INSERT INTO a VALUES (1, 1), (2, 1), (3, 1) "
+      "  ON CONFLICT (k) DO UPDATE SET v = f() RETURNING k) "
+      "INSERT INTO b SELECT k, 0 FROM ins ON CONFLICT (k) DO UPDATE SET v = f()"));
+  ASSERT_EQ(ASSERT_RESULT(Rows(conn, "a")), "1, 5; 2, 5; 3, 5");
+  ASSERT_EQ(ASSERT_RESULT(Rows(conn, "b")), "1, 5; 2, 0; 3, 0");
+
+  // RETURNING feeds the outer SELECT row by row, so the INSERT is suspended in the middle of its
+  // batch, with rows still in its read cache, each time g rolls back.
+  ASSERT_OK(conn->Execute("UPDATE a SET v = 0"));
+  ASSERT_OK(CreateFunction(
+      conn, "g(x INT)",
+      "BEGIN "
+      "  INSERT INTO a VALUES (4, 9) ON CONFLICT DO NOTHING; "
+      "  RAISE EXCEPTION 'x'; "
+      "EXCEPTION WHEN OTHERS THEN RETURN x; END;"));
+  ASSERT_EQ(
+      ASSERT_RESULT(conn->FetchRow<int64_t>(
+          "WITH ins AS ("
+          "  INSERT INTO a VALUES (1, 1), (2, 1), (3, 1), (4, 1) "
+          "  ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v RETURNING k) "
+          "SELECT COUNT(g(k)) FROM ins")),
+      4);
+  ASSERT_EQ(ASSERT_RESULT(Rows(conn, "a")), "1, 1; 2, 1; 3, 1; 4, 1");
+}
+
+// No nested statement at all: the rollback comes from a function that the INSERT evaluates for
+// each row, in a unique expression index, a CHECK constraint and a generated column.
+void CheckRollbackInExpression(PGConn* conn) {
+  ASSERT_OK(UseFreshSchema(conn, "rollback_in_expression"));
+  ASSERT_OK(conn->Execute(
+      "CREATE FUNCTION safe_int(s TEXT) RETURNS INT LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN "
+      "  RETURN s::INT; "
+      "EXCEPTION WHEN OTHERS THEN RETURN NULL; END $$"));
+  ASSERT_OK(conn->Execute("CREATE TABLE t (k INT PRIMARY KEY, s TEXT)"));
+  ASSERT_OK(conn->Execute("CREATE UNIQUE INDEX t_idx ON t (safe_int(s))"));
+  ASSERT_OK(conn->Execute("INSERT INTO t VALUES (1, '10'), (2, 'x')"));
+  ASSERT_OK(conn->Execute(
+      "INSERT INTO t VALUES (3, '10'), (4, 'y'), (5, '20'), (1, '30') ON CONFLICT DO NOTHING"));
+  ASSERT_EQ(ASSERT_RESULT(Rows(conn, "t")), "1, 10; 2, x; 4, y; 5, 20");
+  ASSERT_OK(conn->Execute(
+      "INSERT INTO t VALUES (6, 'z'), (9, '10'), (7, '40') "
+      "ON CONFLICT (safe_int(s)) DO UPDATE SET s = t.s || '!'"));
+  ASSERT_EQ(ASSERT_RESULT(Rows(conn, "t")), "1, 10!; 2, x; 4, y; 5, 20; 6, z; 7, 40");
+
+  ASSERT_OK(conn->Execute(
+      "CREATE TABLE u ("
+      "  k INT PRIMARY KEY,"
+      "  s TEXT CHECK (safe_int(s) IS NULL OR safe_int(s) < 100),"
+      "  g INT GENERATED ALWAYS AS (COALESCE(safe_int(s), -1)) STORED)"));
+  ASSERT_OK(conn->Execute("INSERT INTO u VALUES (1, 'q')"));
+  ASSERT_OK(conn->Execute(
+      "INSERT INTO u VALUES (1, 'a'), (2, '7'), (3, 'b'), (4, '8') "
+      "ON CONFLICT (k) DO UPDATE SET s = EXCLUDED.s"));
+  ASSERT_EQ(ASSERT_RESULT(Rows(conn, "u")), "1, a, -1; 2, 7, 7; 3, b, -1; 4, 8, 8");
+}
+
+// The rolled-back nested statement changed more than it inserted: it moved a row to a new key, or
+// it failed with rows left in its own read cache.
+void CheckNestedStatementState(PGConn* conn) {
+  ASSERT_OK(UseFreshSchema(conn, "nested_statement_state"));
+  ASSERT_OK(conn->Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn->Execute("INSERT INTO t VALUES (1, 0), (2, 0)"));
+  // Row 2 moves to key 7 and back. The outer statement must update row 2 and insert key 7.
+  ASSERT_OK(CreateFunction(
+      conn, "f()",
+      "BEGIN "
+      "  INSERT INTO t VALUES (2, 0) ON CONFLICT (k) DO UPDATE SET k = 7; "
+      "  RAISE EXCEPTION 'x'; "
+      "EXCEPTION WHEN OTHERS THEN NULL; END; "
+      "RETURN 1;"));
+  ASSERT_OK(conn->Execute(
+      "INSERT INTO t VALUES (1, 5), (2, 5), (7, 1) "
+      "ON CONFLICT (k) DO UPDATE SET v = t.v + f() + EXCLUDED.v"));
+  ASSERT_EQ(ASSERT_RESULT(Rows(conn, "t")), "1, 6; 2, 6; 7, 1");
+
+  // The nested statement fails on its first row, with row 3 still in its read cache.
+  ASSERT_OK(conn->Execute("CREATE TABLE u (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn->Execute("INSERT INTO u VALUES (1, 0), (2, 0), (3, 0)"));
+  ASSERT_OK(CreateFunction(
+      conn, "g()",
+      "BEGIN "
+      "  INSERT INTO u VALUES (2, 2), (3, 3) "
+      "  ON CONFLICT (k) DO UPDATE SET v = 1 / (EXCLUDED.v - 2); "
+      "EXCEPTION WHEN division_by_zero THEN NULL; END; "
+      "RETURN 7;"));
+  ASSERT_OK(conn->Execute("BEGIN"));
+  ASSERT_OK(conn->Execute("INSERT INTO u VALUES (1, 1) ON CONFLICT (k) DO UPDATE SET v = g()"));
+  ASSERT_OK(conn->Execute("COMMIT"));
+  ASSERT_EQ(ASSERT_RESULT(Rows(conn, "u")), "1, 7; 2, 0; 3, 0");
+}
+
+// The outer statement itself fails inside a block, after a nested statement committed key 20.
+// The next statement of the same transaction must not see anything of the failed one.
+void CheckFailedOuterStatement(PGConn* conn) {
+  ASSERT_OK(UseFreshSchema(conn, "failed_outer_statement"));
+  ASSERT_OK(conn->Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn->Execute("INSERT INTO t VALUES (1, 0), (2, 0), (3, 0)"));
+  ASSERT_OK(CreateFunction(
+      conn, "f()",
+      "BEGIN "
+      "  INSERT INTO t VALUES (20, 0) ON CONFLICT DO NOTHING; "
+      "EXCEPTION WHEN OTHERS THEN NULL; END; "
+      "RETURN 0;"));
+  ASSERT_OK(conn->Execute(
+      "DO $$ BEGIN "
+      "  BEGIN "
+      "    INSERT INTO t VALUES (1, 1), (2, 1), (3, 0) "
+      "    ON CONFLICT (k) DO UPDATE SET v = f() + 1 / EXCLUDED.v; "
+      "  EXCEPTION WHEN division_by_zero THEN NULL; END; "
+      "  INSERT INTO t VALUES (1, 5), (20, 5) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v; "
+      "END $$"));
+  ASSERT_EQ(ASSERT_RESULT(Rows(conn, "t")), "1, 5; 2, 0; 3, 0; 20, 5");
+}
+
+// Partitioned table: each partition batches on its own, and the nested statement writes to both.
+void CheckPartitionedTable(PGConn* conn) {
+  ASSERT_OK(UseFreshSchema(conn, "partitioned_table"));
+  ASSERT_OK(conn->Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT) PARTITION BY RANGE (k)"));
+  ASSERT_OK(conn->Execute("CREATE TABLE t_low PARTITION OF t FOR VALUES FROM (0) TO (10)"));
+  ASSERT_OK(conn->Execute("CREATE TABLE t_high PARTITION OF t FOR VALUES FROM (10) TO (20)"));
+  ASSERT_OK(conn->Execute("INSERT INTO t VALUES (1, 0), (2, 0), (11, 0)"));
+  ASSERT_OK(CreateFunction(
+      conn, "f()",
+      "BEGIN "
+      "  INSERT INTO t VALUES (12, 9), (3, 9) ON CONFLICT DO NOTHING; "
+      "  RAISE EXCEPTION 'x'; "
+      "EXCEPTION WHEN OTHERS THEN NULL; END; "
+      "RETURN 7;"));
+  ASSERT_OK(conn->Execute(
+      "INSERT INTO t VALUES (1, 1), (11, 1), (2, 1), (12, 1) "
+      "ON CONFLICT (k) DO UPDATE SET v = f()"));
+  ASSERT_EQ(ASSERT_RESULT(Rows(conn, "t")), "1, 7; 2, 7; 11, 7; 12, 1");
+}
+
+// One rollback for each row of a large statement. Each rollback must drop only its own keys.
+void CheckManyRollbacks(PGConn* conn) {
+  ASSERT_OK(UseFreshSchema(conn, "many_rollbacks"));
+  ASSERT_OK(conn->Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  // Every third call commits its key, so the outer statement must skip that key later.
+  ASSERT_OK(CreateFunction(
+      conn, "f(x INT)",
+      "BEGIN "
+      "  INSERT INTO t VALUES (x + 1, 1) ON CONFLICT DO NOTHING; "
+      "  IF x % 3 <> 0 THEN RAISE EXCEPTION 'x'; END IF; "
+      "EXCEPTION WHEN OTHERS THEN NULL; END; "
+      "RETURN x;"));
+  ASSERT_OK(conn->Execute("SET yb_insert_on_conflict_read_batch_size = 16"));
+  ASSERT_OK(conn->Execute(
+      "INSERT INTO t SELECT f(g), 0 FROM generate_series(1, 300) g ON CONFLICT DO NOTHING"));
+  // Keys 4, 7, ..., 301 come from the calls that committed (v = 1).
+  ASSERT_EQ(
+      ASSERT_RESULT(conn->FetchAllAsString(
+          "SELECT COUNT(*), SUM(v), COUNT(*) FILTER (WHERE v = 1 AND k % 3 <> 1) FROM t")),
+      "301, 100, 0");
+}
+
+void CheckAllSubtxnScenarios(PGConn* conn) {
+  ASSERT_NO_FATALS(CheckRollbackInDoUpdate(conn));
+  ASSERT_NO_FATALS(CheckNestedIntentsDropped(conn));
+  ASSERT_NO_FATALS(CheckSecondTimeErrorInNestedStatement(conn));
+  ASSERT_NO_FATALS(CheckOuterIntentsKept(conn));
+  ASSERT_NO_FATALS(CheckCommittedNestedIntentsKept(conn));
+  ASSERT_NO_FATALS(CheckNestedBlocks(conn));
+  ASSERT_NO_FATALS(CheckNestedStatements(conn));
+  ASSERT_NO_FATALS(CheckMultiplePlans(conn));
+  ASSERT_NO_FATALS(CheckRollbackInExpression(conn));
+  ASSERT_NO_FATALS(CheckNestedStatementState(conn));
+  ASSERT_NO_FATALS(CheckFailedOuterStatement(conn));
+  ASSERT_NO_FATALS(CheckPartitionedTable(conn));
+  ASSERT_NO_FATALS(CheckManyRollbacks(conn));
+}
+
+} // namespace
+
+TEST_F(PgOnConflictTest, SubtxnRollbackInDoUpdate) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_NO_FATALS(CheckRollbackInDoUpdate(&conn));
+}
+
+TEST_F(PgOnConflictTest, SubtxnRollbackDropsNestedIntents) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_NO_FATALS(CheckNestedIntentsDropped(&conn));
+}
+
+TEST_F(PgOnConflictTest, SubtxnRollbackAfterSecondTimeError) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_NO_FATALS(CheckSecondTimeErrorInNestedStatement(&conn));
+}
+
+TEST_F(PgOnConflictTest, SubtxnRollbackKeepsLiveIntents) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_NO_FATALS(CheckOuterIntentsKept(&conn));
+  ASSERT_NO_FATALS(CheckCommittedNestedIntentsKept(&conn));
+}
+
+TEST_F(PgOnConflictTest, SubtxnRollbackNesting) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_NO_FATALS(CheckNestedBlocks(&conn));
+  ASSERT_NO_FATALS(CheckNestedStatements(&conn));
+  ASSERT_NO_FATALS(CheckMultiplePlans(&conn));
+}
+
+TEST_F(PgOnConflictTest, SubtxnRollbackStatementShapes) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_NO_FATALS(CheckRollbackInExpression(&conn));
+  ASSERT_NO_FATALS(CheckNestedStatementState(&conn));
+  ASSERT_NO_FATALS(CheckFailedOuterStatement(&conn));
+  ASSERT_NO_FATALS(CheckPartitionedTable(&conn));
+  ASSERT_NO_FATALS(CheckManyRollbacks(&conn));
+}
+
+// In read committed isolation the outer statement is not in the top-level subtransaction.
+TEST_F_EX(PgOnConflictTest, SubtxnRollbackReadCommitted, PgOnConflictReadCommittedTest) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>("SHOW transaction_isolation")),
+            "read committed");
+  ASSERT_NO_FATALS(CheckAllSubtxnScenarios(&conn));
 }
 
 } // namespace pgwrapper

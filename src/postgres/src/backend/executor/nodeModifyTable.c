@@ -6952,9 +6952,10 @@ YbExecCheckIndexConstraints(EState *estate,
 				 * We found an existing row that was inserted earlier by this
 				 * command. Throw an error if the on-conflict action is DO
 				 * UPDATE.
-				 * Clear the INSERT ... ON CONFLICT buffer. We don't have to
-				 * worry about clearing the slots populated in the buffer as the
-				 * upper layers will handle that.
+				 * The abort that follows the error clears the INSERT ... ON
+				 * CONFLICT buffers of the failed (sub)transaction. Do not clear
+				 * them here: that would also drop the buffer of an outer
+				 * statement that survives the error.
 				 *
 				 * YB: error message copied from ExecOnConflictUpdate.
 				 */
@@ -6963,8 +6964,6 @@ YbExecCheckIndexConstraints(EState *estate,
 					retval = false;
 					goto yb_check_constr_cleanup;
 				}
-
-				YBCPgClearAllInsertOnConflictCaches();
 
 				ereport(ERROR,
 						(errcode(ERRCODE_CARDINALITY_VIOLATION),

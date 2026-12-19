@@ -2346,10 +2346,6 @@ YbcStatus YBCPgAddInsertOnConflictKeyIntent(const YbcPgYBTupleIdDescriptor* tupl
   });
 }
 
-void YBCPgClearAllInsertOnConflictCaches() {
-  pgapi->ClearAllInsertOnConflictCaches();
-}
-
 void YBCPgClearInsertOnConflictCache(void* state) {
   pgapi->ClearInsertOnConflictCache(state);
 }
