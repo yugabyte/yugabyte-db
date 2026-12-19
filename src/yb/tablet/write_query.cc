@@ -342,6 +342,18 @@ void WriteQuery::DoStartSynchronization(const Status& status) {
     return;
   }
 
+  // A NON_TRANSACTIONAL skip has no transaction metadata or data to write, so there is no need to
+  // replicate it. Since this request is not tracked by Raft, a retry whose first attempt inserted
+  // the row can report INSERT 0 0 instead of "Duplicate request".
+  if (skipped_without_locks_ && CanSkipRaftOnConflict(*client_request_)) {
+    // TODO: Check the YSQL lease here. This reply does not go through Raft, so it misses the
+    // lease check in TabletPeer::CheckReplicateAllowed(). Nothing is written, but a session
+    // whose YSQL lease was revoked can still get INSERT 0 0. Reads check the lease after the
+    // read, so we should do the same here.
+    Cancel(Status::OK());
+    return;
+  }
+
   if (use_async_write_ || (client_request_ && client_request_->use_async_write())) {
     LOG_IF(DFATAL, !response_) << "Response is not set for async write query";
     if (response_) {
@@ -896,6 +908,18 @@ Status WriteQuery::DoExecute() {
         << operation_->ToString();
   }
 
+  // This is only an optimization. If the check cannot decide or returns an error, continue with
+  // the existing locked path, which handles the request as before.
+  auto skipped = TrySkipOnConflictWithoutLocks(*tablet);
+  if (!skipped.ok()) {
+    VLOG_WITH_FUNC(2) << "Lock-free ON CONFLICT check failed: " << skipped.status();
+  } else if (*skipped) {
+    // Even if there is no DocDB write, get the write permit and check the schema version before
+    // returning.
+    CompleteExecute();
+    return Status::OK();
+  }
+
   auto* transaction_participant = tablet->transaction_participant();
 
   // Doesn't support skip prefix lock for CQL, Redis, kPgsqlLock and sys catlog. For them, the locks
@@ -1050,6 +1074,106 @@ Status WriteQuery::DoExecute() {
       skip_prefix_locks);
 }
 
+bool WriteQuery::CanSkipRaftOnConflict(const tserver::WriteRequestMsg& req) {
+  // A transactional skip still goes through Raft, so that Raft can reject a retry as a duplicate.
+  // Say the first attempt inserted the row and its response was lost. The retry can then see the
+  // row in the transaction's own intents and skip it. Raft rejects the retry, so the transaction
+  // aborts. Without Raft, the retry would report a skip, the client would leave this tablet out of
+  // the commit, and the commit would not apply the row.
+  if (req.write_batch().has_transaction() || req.pgsql_write_batch().empty()) {
+    return false;
+  }
+  for (const auto& op : req.pgsql_write_batch()) {
+    if (!docdb::PgsqlWriteOperation::CanSkipOnConflictWithoutLocks(op)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+Result<bool> WriteQuery::TrySkipOnConflictWithoutLocks(Tablet& tablet) {
+  // A SERIALIZABLE read has to take read locks. An autocommit statement must not bring its own
+  // read time, because the fall-through cleanup discards it.
+  if (execute_mode_ != ExecuteMode::kPgsql ||
+      isolation_level_ == IsolationLevel::SERIALIZABLE_ISOLATION ||
+      (isolation_level_ == IsolationLevel::NON_TRANSACTIONAL && read_time_) ||
+      tablet.is_sys_catalog() || doc_ops_.empty()) {
+    return false;
+  }
+  for (const auto& doc_op : doc_ops_) {
+    if (doc_op->OpType() != docdb::DocOperation::Type::PGSQL_WRITE_OPERATION ||
+        !down_cast<const docdb::PgsqlWriteOperation&>(*doc_op).CanSkipOnConflictWithoutLocks()) {
+      return false;
+    }
+  }
+
+  auto reset_on_fall_through = CancelableScopeExit([this] {
+    for (auto& doc_op : doc_ops_) {
+      doc_op->ClearResponse();
+    }
+
+    // ApplyInsert() checks the row with ReadRow() at read_time_, which misses a row committed after
+    // the check (lost update). For NON_TRANSACTIONAL, pick a new read time after taking locks. A
+    // transaction keeps it, as the non-pushdown path does: ResolveTransactionConflicts() returns a
+    // conflict for such a row and YSQL retries the statement.
+    if (isolation_level_ == IsolationLevel::NON_TRANSACTIONAL) {
+      read_time_ = ReadHybridTime();
+    }
+  });
+
+  if (read_time_) {
+    // Client read time can be ahead of safe time, so some writes at or below the read time may not
+    // be applied yet. Wait for safe time, as ReadQuery does, so the check sees the correct row.
+    scoped_read_operation_.Reset();
+    auto safe_time = tablet.SafeTime(RequireLease::kTrue, read_time_.read, deadline());
+    scoped_read_operation_ = tablet.CreateScopedRWOperationNotBlockingRocksDbShutdownStart();
+    RETURN_NOT_OK(safe_time);
+    RETURN_NOT_OK(scoped_read_operation_);
+  }
+
+  RETURN_NOT_OK(PickReadTimeIfNecessary());
+
+  auto read_time = read_time_;
+  auto request_scope = VERIFY_RESULT(tablet.CreateRequestScope());
+  read_time.serial_no = request_scope.request_id();
+  auto read_op = VERIFY_RESULT(
+      ScopedReadOperation::Create(&tablet, RequireLease::kTrue, read_time));
+
+  docdb::DocWriteBatch doc_write_batch(
+      tablet.doc_db(),
+      docdb::InitMarkerBehavior::kOptional,
+      scoped_read_operation_,
+      tablet.monotonic_counter());
+  ReadRestartData read_restart_data;
+  const docdb::DocOperationApplyData data = {
+    .doc_write_batch = &doc_write_batch,
+    .read_operation_data = {
+      .deadline = deadline(),
+      .read_time = read_op.read_time(),
+      .statistics = &scoped_statistics_,
+    },
+    .read_restart_data = &read_restart_data,
+    .schema_packing_provider = &tablet.GetSchemaPackingProvider(),
+  };
+
+  // TODO(#4275): If any row is missing, every op in the batch takes the locked path. For multi-row
+  // batches, skip the rows that exist and lock only the missing ones, as the non-pushdown path
+  // does. The skipped ops must then stay out of locking, conflict resolution and
+  // AssembleDocWriteBatch(), and keep their responses through the read-restart loop in
+  // DoCompleteExecute().
+  for (auto& doc_op : doc_ops_) {
+    auto& pgsql_op = down_cast<docdb::PgsqlWriteOperation&>(*doc_op);
+    if (!VERIFY_RESULT(pgsql_op.TrySkipOnConflictWithoutLocks(data))) {
+      TEST_SYNC_POINT("WriteQuery::TrySkipOnConflictWithoutLocks::NotSkipped");
+      return false;
+    }
+  }
+  TEST_SYNC_POINT("WriteQuery::TrySkipOnConflictWithoutLocks::Skipped");
+  reset_on_fall_through.Cancel();
+  skipped_without_locks_ = true;
+  return true;
+}
+
 void WriteQuery::NonTransactionalConflictsResolved(HybridTime now, HybridTime result) {
   auto tablet_result = tablet_safe();
   if (!tablet_result.ok()) {
@@ -1136,6 +1260,16 @@ Status WriteQuery::DoCompleteExecute() {
 
   if (!VERIFY_RESULT(ExecuteSchemaVersionCheck())) {
     DCHECK(schema_version_mismatch_) << "Expected schema_version_mismatch_ to be set";
+    return Status::OK();
+  }
+
+  if (skipped_without_locks_) {
+    // If the client did not send a read time, return the read time used by the check, so the
+    // client uses it as the read time for the rest of the transaction.
+    if (isolation_level_ != IsolationLevel::NON_TRANSACTIONAL &&
+        allow_immediate_read_restart_ && response_) {
+      read_time_.ToPB(response_->mutable_used_read_time());
+    }
     return Status::OK();
   }
 
