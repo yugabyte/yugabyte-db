@@ -189,7 +189,7 @@ class PgTxnManager : public RefCountedThreadSafe<PgTxnManager> {
     }
   };
 
-  YbcTxnPriorityRequirement GetTxnPriorityRequirement(RowMarkType row_mark_type) const;
+  YbcTxnPriorityRequirement GetTxnPriorityRequirement() const;
 
   auto TemporaryDisableReadTimeHistoryCutoff() {
     const auto original_value = is_read_time_history_cutoff_disabled_;

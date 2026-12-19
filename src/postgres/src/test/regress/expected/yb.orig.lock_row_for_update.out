@@ -113,3 +113,13 @@ SELECT * FROM get_lock_status(); -- lock
 (3 rows)
 
 COMMIT;
+-- SKIP LOCKED is not supported in SERIALIZABLE yet: it warns, and waits for locks instead.
+BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+SELECT hk, rk FROM yb_row_locking WHERE v1 = 4 FOR UPDATE SKIP LOCKED;
+WARNING:  SKIP LOCKED clause is not supported yet for SERIALIZABLE isolation (GH issue #11761)
+ hk | rk 
+----+----
+  1 |  1
+(1 row)
+
+COMMIT;

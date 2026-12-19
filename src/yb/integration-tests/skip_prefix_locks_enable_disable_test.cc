@@ -202,7 +202,6 @@ TEST_F(EnableDisableTest, TestSerializableEnableDisable) {
 
   // Start a transaction with SERIALIZABLE isolation level. skip_prefix_locks is disable.
   ASSERT_OK(conn.StartTransaction(IsolationLevel::SERIALIZABLE_ISOLATION));
-  ASSERT_OK(conn.Execute("SET yb_transaction_priority_lower_bound=0.5"));
 
   // Run SELECT FOR UPDATE on the prefix
   ASSERT_OK(conn.Fetch(
@@ -214,7 +213,6 @@ TEST_F(EnableDisableTest, TestSerializableEnableDisable) {
   // Run SELECT FOR UPDATE on the row - should conflict
   auto conn2 = ASSERT_RESULT(cluster_->ConnectToDB());
   ASSERT_OK(conn2.StartTransaction(IsolationLevel::SERIALIZABLE_ISOLATION));
-  ASSERT_OK(conn2.Execute("SET yb_transaction_priority_upper_bound=0.4"));
 
   ASSERT_NOK_STR_CONTAINS(
       conn2.Fetch("SELECT * FROM test WHERE r1 = '1' AND r2 = '3' FOR UPDATE"),
@@ -238,7 +236,6 @@ TEST_F(EnableDisableTest, TestEnableDisableFirstOpSlowMode) {
   // Start a snapshot txn with higher priority and update row2
   auto conn1 = ASSERT_RESULT(cluster_->ConnectToDB());
   ASSERT_OK(conn1.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
-  ASSERT_OK(conn1.Execute("SET yb_transaction_priority_lower_bound=0.5"));
   ASSERT_OK(conn1.Fetch("SELECT * FROM test WHERE h = '2' AND r = '4' FOR UPDATE"));
 
   // Enable skip_prefix_locks and update row1
@@ -250,7 +247,6 @@ TEST_F(EnableDisableTest, TestEnableDisableFirstOpSlowMode) {
   ASSERT_OK(cluster_->SetFlag(cluster_->tablet_server(0), "skip_prefix_locks", "false"));
   auto conn2 = ASSERT_RESULT(cluster_->ConnectToDB());
   ASSERT_OK(conn2.StartTransaction(IsolationLevel::SERIALIZABLE_ISOLATION));
-  ASSERT_OK(conn2.Execute("SET yb_transaction_priority_upper_bound=0.4"));
 
   ASSERT_NOK_STR_CONTAINS(
       conn2.Fetch("SELECT * FROM test WHERE h = '1' FOR UPDATE"),
