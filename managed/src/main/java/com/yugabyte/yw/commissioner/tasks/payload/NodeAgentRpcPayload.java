@@ -66,6 +66,7 @@ import com.yugabyte.yw.nodeagent.InstallOtelCollectorInput;
 import com.yugabyte.yw.nodeagent.InstallSoftwareInput;
 import com.yugabyte.yw.nodeagent.InstallYbcInput;
 import com.yugabyte.yw.nodeagent.OciSourceConfig;
+import com.yugabyte.yw.nodeagent.RefreshLogPurgeInput;
 import com.yugabyte.yw.nodeagent.S3Config;
 import com.yugabyte.yw.nodeagent.ServerControlInput;
 import com.yugabyte.yw.nodeagent.ServerControlType;
@@ -522,56 +523,169 @@ public class NodeAgentRpcPayload {
     return configureServerInputBuilder.build();
   }
 
+  /** The telemetry inputs of the subtasks that configure the collector and the purge script. */
+  private record OtelTaskInputs(
+      TelemetryConfig telemetryConfig, Map<String, String> gflags, boolean otelCollectorEnabled) {}
+
+  private OtelTaskInputs getOtelTaskInputs(
+      Universe universe, Cluster cluster, NodeTaskParams taskParams) {
+    if (taskParams instanceof ManageOtelCollector.Params) {
+      ManageOtelCollector.Params params = (ManageOtelCollector.Params) taskParams;
+      return new OtelTaskInputs(params.telemetryConfig, params.gflags, params.otelCollectorEnabled);
+    }
+    if (taskParams instanceof AnsibleConfigureServers.Params) {
+      AnsibleConfigureServers.Params params = (AnsibleConfigureServers.Params) taskParams;
+      Map<String, String> gflags =
+          GFlagsUtil.getGFlagsForAZ(
+              taskParams.azUuid,
+              UniverseTaskBase.ServerType.TSERVER,
+              cluster,
+              universe.getUniverseDetails().clusters);
+      return new OtelTaskInputs(params.telemetryConfig, gflags, params.otelCollectorEnabled);
+    }
+    // Without the telemetry config, the refresh would turn audit-log retention off.
+    throw new IllegalArgumentException(
+        "No telemetry inputs in " + taskParams.getClass().getSimpleName());
+  }
+
+  /** Builds the input that rewrites zip_purge_yb_logs.sh and its log_cleanup_env. */
+  @VisibleForTesting
+  RefreshLogPurgeInput setupRefreshLogPurgeBits(
+      Universe universe, NodeDetails nodeDetails, NodeTaskParams taskParams) {
+    Cluster cluster = universe.getCluster(nodeDetails.placementUuid);
+    return setupRefreshLogPurgeBits(
+        nodeDetails, cluster, getOtelTaskInputs(universe, cluster, taskParams));
+  }
+
+  private RefreshLogPurgeInput setupRefreshLogPurgeBits(
+      NodeDetails nodeDetails, Cluster cluster, OtelTaskInputs inputs) {
+    Provider provider = Util.getProviderForNode(nodeDetails, cluster);
+    TelemetryConfig telemetryConfig = inputs.telemetryConfig();
+    AuditLogConfig config = telemetryConfig != null ? telemetryConfig.getAuditLogConfig() : null;
+    QueryLogConfig queryLogConfig =
+        telemetryConfig != null ? telemetryConfig.getQueryLogConfig() : null;
+    RefreshLogPurgeInput.Builder builder = RefreshLogPurgeInput.newBuilder();
+    builder.setYbHomeDir(provider.getYbHome());
+    // The purge script groups multi-line YSQL audit records with this pattern. Recompute it from
+    // current gflags on every run, so a log_line_prefix change reaches the node.
+    builder.setYsqlAuditLineStartRegex(
+        otelCollectorConfigGenerator.generateAuditLineStartEre(
+            GFlagsUtil.getLogLinePrefix(
+                queryLogConfig, inputs.gflags().get(GFlagsUtil.YSQL_PG_CONF_CSV))));
+    String ycqlAuditLogLevel = "NONE";
+    if (config != null && config.getYcqlAuditConfig() != null) {
+      YCQLAuditConfig.YCQLAuditLogLevel logLevel =
+          config.getYcqlAuditConfig().getLogLevel() != null
+              ? config.getYcqlAuditConfig().getLogLevel()
+              : YCQLAuditConfig.YCQLAuditLogLevel.ERROR;
+      ycqlAuditLogLevel = logLevel.name();
+    }
+    builder.setYcqlAuditLogLevel(ycqlAuditLogLevel);
+    if (config != null) {
+      if (config.getYsqlAuditConfig() != null
+          && config.getYsqlAuditConfig().getLogRetentionDays() != null
+          && config.getYsqlAuditConfig().getLogRetentionDays() > 0) {
+        builder.setYsqlAuditLogRetentionDays(config.getYsqlAuditConfig().getLogRetentionDays());
+      }
+      if (config.getYcqlAuditConfig() != null
+          && config.getYcqlAuditConfig().getLogRetentionDays() != null
+          && config.getYcqlAuditConfig().getLogRetentionDays() > 0) {
+        builder.setYcqlAuditLogRetentionDays(config.getYcqlAuditConfig().getLogRetentionDays());
+      }
+    }
+    return builder.build();
+  }
+
+  /** Runs the collector task, if any, then the purge refresh last, so it cannot block a disable. */
+  public void runOtelCollectorAndLogPurge(
+      NodeAgent nodeAgent, Universe universe, NodeDetails nodeDetails, NodeTaskParams taskParams) {
+    Cluster cluster = universe.getCluster(nodeDetails.placementUuid);
+    OtelTaskInputs inputs = getOtelTaskInputs(universe, cluster, taskParams);
+    if (inputs.otelCollectorEnabled()) {
+      nodeAgentClient.runInstallOtelCollector(
+          nodeAgent,
+          setupInstallOtelCollectorBits(universe, nodeDetails, taskParams, nodeAgent, inputs),
+          DEFAULT_CONFIGURE_USER);
+    }
+    runRefreshLogPurge(nodeAgent, nodeDetails, cluster, inputs);
+  }
+
+  /** An agent not on the YBA version may lack RefreshLogPurge, so it refreshes in the install. */
+  @VisibleForTesting
+  void runRefreshLogPurge(
+      NodeAgent nodeAgent, Universe universe, NodeDetails nodeDetails, NodeTaskParams taskParams) {
+    Cluster cluster = universe.getCluster(nodeDetails.placementUuid);
+    runRefreshLogPurge(
+        nodeAgent, nodeDetails, cluster, getOtelTaskInputs(universe, cluster, taskParams));
+  }
+
+  private void runRefreshLogPurge(
+      NodeAgent nodeAgent, NodeDetails nodeDetails, Cluster cluster, OtelTaskInputs inputs) {
+    RefreshLogPurgeInput input = setupRefreshLogPurgeBits(nodeDetails, cluster, inputs);
+    if (nodeAgent.isOnYbaVersion()) {
+      nodeAgentClient.runRefreshLogPurge(nodeAgent, input, DEFAULT_CONFIGURE_USER);
+      return;
+    }
+    if (inputs.otelCollectorEnabled()) {
+      // An agent built before refreshScriptOnly would read that call as a full install.
+      log.info("Node agent {} refreshed the purge script in the install", nodeAgent);
+      return;
+    }
+    log.info("Node agent {} is not on the YBA version; refreshing the purge script", nodeAgent);
+    nodeAgentClient.runInstallOtelCollector(
+        nodeAgent,
+        setLogPurgeFields(InstallOtelCollectorInput.newBuilder(), input)
+            .setRefreshScriptOnly(true)
+            .setYbHomeDir(input.getYbHomeDir())
+            .build(),
+        DEFAULT_CONFIGURE_USER);
+  }
+
+  private static InstallOtelCollectorInput.Builder setLogPurgeFields(
+      InstallOtelCollectorInput.Builder builder, RefreshLogPurgeInput input) {
+    return builder
+        .setYcqlAuditLogLevel(input.getYcqlAuditLogLevel())
+        .setYsqlAuditLogRetentionDays(input.getYsqlAuditLogRetentionDays())
+        .setYcqlAuditLogRetentionDays(input.getYcqlAuditLogRetentionDays())
+        .setYsqlAuditLineStartRegex(input.getYsqlAuditLineStartRegex());
+  }
+
+  /** Does not refresh the purge script for a current node agent; see runRefreshLogPurge. */
   public InstallOtelCollectorInput setupInstallOtelCollectorBits(
       Universe universe, NodeDetails nodeDetails, NodeTaskParams taskParams, NodeAgent nodeAgent) {
+    Cluster cluster = universe.getCluster(nodeDetails.placementUuid);
+    OtelTaskInputs inputs = getOtelTaskInputs(universe, cluster, taskParams);
+    if (!inputs.otelCollectorEnabled()) {
+      throw new IllegalArgumentException(
+          "The collector install needs otelCollectorEnabled; use runOtelCollectorAndLogPurge");
+    }
+    return setupInstallOtelCollectorBits(universe, nodeDetails, taskParams, nodeAgent, inputs);
+  }
+
+  private InstallOtelCollectorInput setupInstallOtelCollectorBits(
+      Universe universe,
+      NodeDetails nodeDetails,
+      NodeTaskParams taskParams,
+      NodeAgent nodeAgent,
+      OtelTaskInputs inputs) {
     InstallOtelCollectorInput.Builder installOtelCollectorInputBuilder =
         InstallOtelCollectorInput.newBuilder();
     Cluster cluster = universe.getCluster(nodeDetails.placementUuid);
     Provider provider = Util.getProviderForNode(nodeDetails, cluster);
     String customTmpDirectory =
         confGetter.getConfForScope(provider, ProviderConfKeys.remoteTmpDirectory);
-    Map<String, String> gflags = new HashMap<>();
-    AuditLogConfig config = null;
-    QueryLogConfig queryLogConfig = null;
-    TelemetryConfig telemetryConfig = null;
-    // Refresh-only mode: node-agent should just rewrite log_cleanup_env +
-    // refresh the on-node zip_purge_yb_logs.sh script, without going through
-    // the (expensive) otel-collector install steps. Triggered when the caller
-    // isn't actually installing/keeping otel-collector on the universe but we
-    // still want audit-log setting changes to reach the node.
-    boolean refreshScriptOnly = false;
-    boolean disableCollector = false;
-    if (taskParams instanceof ManageOtelCollector.Params) {
-      ManageOtelCollector.Params params = (ManageOtelCollector.Params) taskParams;
-      telemetryConfig = params.telemetryConfig;
-      config = params.getAuditLogConfig();
-      queryLogConfig = params.getQueryLogConfig();
-      gflags = params.gflags;
-      refreshScriptOnly = !params.otelCollectorEnabled;
-      // Telemetry config is universe-wide, so with no enabled export, every collector this task
-      // reaches stops. Skipping the package keeps a broken package from blocking the disable. An
-      // older node agent ignores disableCollector and fails the full install for lack of the
-      // package, without changing the collector; the retry upgrades it first.
-      disableCollector =
-          !refreshScriptOnly
-              && !OtelCollectorUtil.isAnyExportEnabledInUniverse(telemetryConfig)
-              && confGetter.getConfForScope(universe, UniverseConfKeys.otelCollectorFastDisable);
-    } else if (taskParams instanceof AnsibleConfigureServers.Params) {
-      AnsibleConfigureServers.Params params = (AnsibleConfigureServers.Params) taskParams;
-      telemetryConfig = params.telemetryConfig;
-      config = params.getAuditLogConfig();
-      queryLogConfig = params.getQueryLogConfig();
-      gflags =
-          GFlagsUtil.getGFlagsForAZ(
-              taskParams.azUuid,
-              UniverseTaskBase.ServerType.TSERVER,
-              cluster,
-              universe.getUniverseDetails().clusters);
-      refreshScriptOnly = !params.otelCollectorEnabled;
-    }
+    TelemetryConfig telemetryConfig = inputs.telemetryConfig();
+    Map<String, String> gflags = inputs.gflags();
+    QueryLogConfig queryLogConfig =
+        telemetryConfig != null ? telemetryConfig.getQueryLogConfig() : null;
+    // With no export enabled universe-wide, skip the package so a broken one cannot block the
+    // disable. An older agent fails the install before any change; the retry upgrades it first.
+    boolean disableCollector =
+        taskParams instanceof ManageOtelCollector.Params
+            && !OtelCollectorUtil.isAnyExportEnabledInUniverse(telemetryConfig)
+            && confGetter.getConfForScope(universe, UniverseConfKeys.otelCollectorFastDisable);
 
-    boolean installsConfig =
-        !refreshScriptOnly && OtelCollectorUtil.isAnyExportEnabledInUniverse(telemetryConfig);
+    boolean installsConfig = OtelCollectorUtil.isAnyExportEnabledInUniverse(telemetryConfig);
     List<TelemetryProvider> exporters =
         installsConfig ? getVmExporters(telemetryConfig) : List.of();
     if (installsConfig) {
@@ -584,19 +698,15 @@ public class NodeAgentRpcPayload {
 
     installOtelCollectorInputBuilder.setRemoteTmp(customTmpDirectory);
     installOtelCollectorInputBuilder.setYbHomeDir(provider.getYbHome());
-    installOtelCollectorInputBuilder.setRefreshScriptOnly(refreshScriptOnly);
+    // Only an older agent refreshes from these; a current one gets RefreshLogPurge.
+    if (!nodeAgent.isOnYbaVersion()) {
+      setLogPurgeFields(
+          installOtelCollectorInputBuilder, setupRefreshLogPurgeBits(nodeDetails, cluster, inputs));
+    }
     installOtelCollectorInputBuilder.setDisableCollector(disableCollector);
     // The kill switch for the root-unit stop. It applies to every call, not only to the disable.
     installOtelCollectorInputBuilder.setStopRootCollector(
         confGetter.getConfForScope(universe, UniverseConfKeys.otelCollectorStopRootUnit));
-
-    // The purge script groups multi-line YSQL audit records using this pattern,
-    // derived from the same log_line_prefix the collector uses. Set in both
-    // full and refresh-only modes, and recomputed from current gflags on every
-    // ManageOtelCollector run, so a log_line_prefix change reaches the node.
-    installOtelCollectorInputBuilder.setYsqlAuditLineStartRegex(
-        otelCollectorConfigGenerator.generateAuditLineStartEre(
-            GFlagsUtil.getLogLinePrefix(queryLogConfig, gflags.get(GFlagsUtil.YSQL_PG_CONF_CSV))));
 
     // Set memory limit for OTel collector
     int otelColMaxMemory =
@@ -605,10 +715,8 @@ public class NodeAgentRpcPayload {
       installOtelCollectorInputBuilder.setOtelColMaxMemory(otelColMaxMemory);
     }
 
-    // Skip the (expensive) otel-collector package upload/extract in
-    // refresh-only and disable modes - node-agent's InstallOtelCollector.Handle
-    // returns early in both, without touching these bits.
-    if (!refreshScriptOnly && !disableCollector) {
+    // The disable mode skips the package: node-agent returns before it reads these bits.
+    if (!disableCollector) {
       String otelCollectorPackagePath =
           getThirdpartyPackagePath()
               + "/"
@@ -624,29 +732,6 @@ public class NodeAgentRpcPayload {
           null);
       installOtelCollectorInputBuilder.setOtelColPackagePath(
           getOtelCollectorPackagePath(universe.getUniverseDetails().arch));
-    }
-    String ycqlAuditLogLevel = "NONE";
-    if (config != null && config.getYcqlAuditConfig() != null) {
-      YCQLAuditConfig.YCQLAuditLogLevel logLevel =
-          config.getYcqlAuditConfig().getLogLevel() != null
-              ? config.getYcqlAuditConfig().getLogLevel()
-              : YCQLAuditConfig.YCQLAuditLogLevel.ERROR;
-      ycqlAuditLogLevel = logLevel.name();
-    }
-    installOtelCollectorInputBuilder.setYcqlAuditLogLevel(ycqlAuditLogLevel);
-    if (config != null) {
-      if (config.getYsqlAuditConfig() != null
-          && config.getYsqlAuditConfig().getLogRetentionDays() != null
-          && config.getYsqlAuditConfig().getLogRetentionDays() > 0) {
-        installOtelCollectorInputBuilder.setYsqlAuditLogRetentionDays(
-            config.getYsqlAuditConfig().getLogRetentionDays());
-      }
-      if (config.getYcqlAuditConfig() != null
-          && config.getYcqlAuditConfig().getLogRetentionDays() != null
-          && config.getYcqlAuditConfig().getLogRetentionDays() > 0) {
-        installOtelCollectorInputBuilder.setYcqlAuditLogRetentionDays(
-            config.getYcqlAuditConfig().getLogRetentionDays());
-      }
     }
     installOtelCollectorInputBuilder.addAllMountPoints(
         getMountPoints(taskParams.deviceInfo, provider.getCloudCode()));

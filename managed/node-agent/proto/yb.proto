@@ -186,11 +186,8 @@ message InstallOtelCollectorInput {
     uint32 ysqlAuditLogRetentionDays = 11;
     // Days to keep gzipped YCQL audit log archives on the node. 0 = disabled.
     uint32 ycqlAuditLogRetentionDays = 12;
-    // When true, skip the heavy otel-collector install steps (package
-    // upload/untar, service unit placement) and only rewrite the audit-log
-    // cleanup env file + refresh the on-node zip_purge_yb_logs.sh script.
-    // Used to propagate audit-log setting changes even when otel-collector
-    // is not being (re)installed.
+    // Deprecated: for a node agent not on the YBA version only, which also refreshes the purge
+    // script in an install or disable from fields 4, 11, 12 and 14. Others get RefreshLogPurge.
     bool refreshScriptOnly = 13;
     // POSIX-ERE record-start pattern for YSQL logs, derived from the universe's
     // log_line_prefix (the same source the collector's multiline config uses).
@@ -199,9 +196,8 @@ message InstallOtelCollectorInput {
     string ysqlAuditLineStartRegex = 14;
     // Exporter credentials the collector config references as ${env:NAME}, keyed by NAME.
     map<string, string> otelColSecretEnv = 15;
-    // When true, no export is enabled: stop and disable the collector if it is installed,
-    // remove its config and credentials, and refresh the log-purge script. The package is not
-    // installed, so a broken package cannot block turning export off.
+    // True when no export is enabled: stop and disable the collector and remove its config and
+    // credentials. It skips the package, so a broken package cannot block turning export off.
     bool disableCollector = 16;
     // When true, node agent stops and disables a root-level otel-collector unit that runs the
     // YBA collector. YBA sets it from a runtime flag, so false is the kill switch for that stop.
@@ -210,6 +206,22 @@ message InstallOtelCollectorInput {
 
 message InstallOtelCollectorOutput {
     int32 pid = 1;
+}
+
+// Input to rewrite <yb_home>/bin/zip_purge_yb_logs.sh and its log_cleanup_env. YBA also sends it
+// to nodes that have no collector.
+message RefreshLogPurgeInput {
+    string ybHomeDir = 1;
+    string ycqlAuditLogLevel = 2;
+    // Days to keep extracted YSQL audit log archives on the node. 0 = disabled.
+    uint32 ysqlAuditLogRetentionDays = 3;
+    // Days to keep gzipped YCQL audit log archives on the node. 0 = disabled.
+    uint32 ycqlAuditLogRetentionDays = 4;
+    // POSIX-ERE record-start pattern for YSQL logs. Empty falls back to the script's default.
+    string ysqlAuditLineStartRegex = 5;
+}
+
+message RefreshLogPurgeOutput {
 }
 
 // Input to set up cross-cloud federated IAM on a DB node, so YBC can reach backup

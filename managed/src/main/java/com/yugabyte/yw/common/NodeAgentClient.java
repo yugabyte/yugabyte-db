@@ -63,6 +63,8 @@ import com.yugabyte.yw.nodeagent.PingRequest;
 import com.yugabyte.yw.nodeagent.PingResponse;
 import com.yugabyte.yw.nodeagent.PreflightCheckInput;
 import com.yugabyte.yw.nodeagent.PreflightCheckOutput;
+import com.yugabyte.yw.nodeagent.RefreshLogPurgeInput;
+import com.yugabyte.yw.nodeagent.RefreshLogPurgeOutput;
 import com.yugabyte.yw.nodeagent.RotateSshKeyInput;
 import com.yugabyte.yw.nodeagent.RotateSshKeyOutput;
 import com.yugabyte.yw.nodeagent.ServerControlInput;
@@ -1311,6 +1313,18 @@ public class NodeAgentClient {
       builder.setUser(user);
     }
     return runAsyncTask(nodeAgent, builder.build(), InstallOtelCollectorOutput.class);
+  }
+
+  public RefreshLogPurgeOutput runRefreshLogPurge(
+      NodeAgent nodeAgent, RefreshLogPurgeInput input, String user) {
+    SubmitTaskRequest.Builder builder =
+        SubmitTaskRequest.newBuilder()
+            .setRefreshLogPurgeInput(input)
+            .setTaskId(UUID.randomUUID().toString());
+    if (StringUtils.isNotBlank(user)) {
+      builder.setUser(user);
+    }
+    return runAsyncTask(nodeAgent, builder.build(), RefreshLogPurgeOutput.class);
   }
 
   public ConfigureCloudFederationOutput runConfigureCloudFederation(
