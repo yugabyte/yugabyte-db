@@ -68,4 +68,9 @@ Status DocPgPrepareExprCtx(const dockv::PgTableRow& table_row,
 Result<std::pair<uint64_t, bool>> DocPgEvalExpr(
     YbgPreparedExpr expr, YbgExprContext expr_ctx);
 
+// type_entity->datum_to_yb with Postgres error reporting set up: a pggate::DatumToYbFn for use
+// outside a Postgres backend.
+Status DocPgDatumToData(
+    const YbcPgTypeEntity* type_entity, uint64_t datum, void* ybdata, int64_t* bytes);
+
 } // namespace yb::docdb

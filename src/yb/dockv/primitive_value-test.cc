@@ -21,10 +21,13 @@
 #include "yb/common/ql_value.h"
 #include "yb/common/types.h"
 
+#include "yb/dockv/decimal_special.h"
 #include "yb/dockv/key_bytes.h"
 #include "yb/dockv/key_entry_value.h"
 #include "yb/dockv/primitive_value.h"
 #include "yb/dockv/value_type.h"
+
+#include "yb/gutil/strings/escaping.h"
 
 #include "yb/util/decimal.h"
 #include "yb/util/format.h"
@@ -715,6 +718,155 @@ TEST(PrimitiveValueTest, RandomQLValuePBToKeyEntryEncoding) {
       ASSERT_EQ(key_bytes.AsSlice(), encoded_slice) << "Value: " << AsString(value);
     }
   }
+}
+
+// ASC: -Infinity < finite < +Infinity < NaN. DESC type bytes reverse that order.
+TEST(PrimitiveValueTest, DecimalSpecialKeyOrdering) {
+  const auto neg_inf = util::Decimal::NegInfinity().EncodeToComparable();
+  const auto neg_one = util::Decimal("-1").EncodeToComparable();
+  const auto zero = util::Decimal("0").EncodeToComparable();
+  const auto pos_one = util::Decimal("1").EncodeToComparable();
+  const auto pos_inf = util::Decimal::PosInfinity().EncodeToComparable();
+  const auto nan = util::Decimal::NaN().EncodeToComparable();
+
+  auto asc = [](const std::string& enc) {
+    return KeyEntryValue::Decimal(enc, SortOrder::kAscending).ToKeyBytes();
+  };
+  auto desc = [](const std::string& enc) {
+    return KeyEntryValue::Decimal(enc, SortOrder::kDescending).ToKeyBytes();
+  };
+
+  EXPECT_LT(asc(neg_inf).AsSlice(), asc(neg_one).AsSlice());
+  EXPECT_LT(asc(neg_one).AsSlice(), asc(zero).AsSlice());
+  EXPECT_LT(asc(zero).AsSlice(), asc(pos_one).AsSlice());
+  EXPECT_LT(asc(pos_one).AsSlice(), asc(pos_inf).AsSlice());
+  EXPECT_LT(asc(pos_inf).AsSlice(), asc(nan).AsSlice());
+
+  // DESC RocksDB order: NaN < +Inf < finite < -Inf.
+  EXPECT_LT(desc(nan).AsSlice(), desc(pos_inf).AsSlice());
+  EXPECT_LT(desc(pos_inf).AsSlice(), desc(pos_one).AsSlice());
+  EXPECT_LT(desc(pos_one).AsSlice(), desc(zero).AsSlice());
+  EXPECT_LT(desc(zero).AsSlice(), desc(neg_one).AsSlice());
+  EXPECT_LT(desc(neg_one).AsSlice(), desc(neg_inf).AsSlice());
+
+  // Round-trip specials through key encode/decode.
+  for (const auto& enc : {neg_inf, pos_inf, nan}) {
+    KeyBytes kb = KeyEntryValue::Decimal(enc, SortOrder::kAscending).ToKeyBytes();
+    Slice slice = kb.AsSlice();
+    KeyEntryValue decoded;
+    ASSERT_OK(KeyEntryValue::DecodeKey(&slice, &decoded));
+    EXPECT_TRUE(slice.empty());
+    QLValuePB ql;
+    decoded.ToQLValuePB(QLType::Create(DataType::DECIMAL), &ql);
+    EXPECT_EQ(enc, ql.decimal_value());
+  }
+}
+
+// Decimals as master's encoder wrote them before NaN/Infinity support (b88d9dc04d1, from
+// util::Decimal::EncodeToComparable, AppendEncodedValue and KeyEntryValue::Decimal). Values and
+// keys already on disk must still decode, and finite values must still encode to the same bytes.
+// Their first bytes (0x0e-0x31, 0x80, 0xce-0xf1) never collide with the special sentinels.
+TEST(PrimitiveValueTest, DecimalReadsOldFormat) {
+  struct OldDecimal {
+    const char* value;
+    const char* comparable;   // QLValue and hash payload.
+    const char* value_bytes;  // DocDB value.
+    const char* asc_key;
+    const char* desc_key;
+  };
+  const OldDecimal kOldDecimals[] = {
+    {"0",
+     "80", "4580",
+     "4580", "6480"},
+    {"1",
+     "e114", "45e114",
+     "45e114", "641eeb"},
+    {"-1",
+     "1eeb", "451eeb",
+     "451eeb", "64e114"},
+    {"12.34",
+     "e21944", "45e21944",
+     "45e21944", "641de6bb"},
+    {"-12.34",
+     "1de6bb", "451de6bb",
+     "451de6bb", "64e21944"},
+    {"1.e+30",
+     "f01f14", "45f01f14",
+     "45f01f14", "640fe0eb"},
+    {"-1.e+30",
+     "0fe0eb", "450fe0eb",
+     "450fe0eb", "64f01f14"},
+    {"1.e-30",
+     "cfe214", "45cfe214",
+     "45cfe214", "64301deb"},
+    {"-1.e-30",
+     "301deb", "45301deb",
+     "45301deb", "64cfe214"},
+    {"1.5e+300",
+     "f12d1e", "45f12d1e",
+     "45f12d1e", "640ed2e1"},
+    {"-1.5e+300",
+     "0ed2e1", "450ed2e1",
+     "450ed2e1", "64f12d1e"},
+    {"1.5e-300",
+     "ced41e", "45ced41e",
+     "45ced41e", "64312be1"},
+    {"-1.5e-300",
+     "312be1", "45312be1",
+     "45312be1", "64ced41e"},
+    {"1.2345678901234567890123456789e+29",
+     "f01e1945719db51945719db51945719db4", "45f01e1945719db51945719db51945719db4",
+     "45f01e1945719db51945719db51945719db4", "640fe1e6ba8e624ae6ba8e624ae6ba8e624b"},
+    {"-1.2345678901234567890123456789e+29",
+     "0fe1e6ba8e624ae6ba8e624ae6ba8e624b", "450fe1e6ba8e624ae6ba8e624ae6ba8e624b",
+     "450fe1e6ba8e624ae6ba8e624ae6ba8e624b", "64f01e1945719db51945719db51945719db4"},
+  };
+  auto unhex = [](const char* hex) { return a2b_hex(hex); };
+  for (const auto& old : kOldDecimals) {
+    SCOPED_TRACE(old.value);
+    const auto comparable = unhex(old.comparable);
+
+    util::Decimal decimal;
+    ASSERT_OK(decimal.DecodeFromComparable(comparable));
+    ASSERT_FALSE(decimal.IsSpecial());
+    ASSERT_EQ(old.value, decimal.ToString());
+    ASSERT_EQ(comparable, decimal.EncodeToComparable());
+
+    PrimitiveValue value;
+    ASSERT_OK(value.DecodeFromValue(unhex(old.value_bytes)));
+    ASSERT_EQ(comparable, value.GetDecimal());
+    QLValuePB ql_value;
+    ql_value.set_decimal_value(comparable);
+    std::string value_bytes;
+    AppendEncodedValue(ql_value, &value_bytes);
+    ASSERT_EQ(unhex(old.value_bytes), value_bytes);
+
+    for (const auto& [key_hex, sort_order] : {std::pair{old.asc_key, SortOrder::kAscending},
+                                              std::pair{old.desc_key, SortOrder::kDescending}}) {
+      const auto key_bytes = unhex(key_hex);
+      Slice slice(key_bytes);
+      KeyEntryValue key;
+      ASSERT_OK(KeyEntryValue::DecodeKey(&slice, &key));
+      ASSERT_TRUE(slice.empty());
+      ASSERT_EQ(comparable, key.GetDecimal());
+      ASSERT_EQ(key_bytes, KeyEntryValue::Decimal(comparable, sort_order).ToKeyBytes().AsSlice()
+                               .ToBuffer());
+    }
+  }
+}
+
+TEST(PrimitiveValueTest, DecimalSpecialMapping) {
+  for (auto sentinel : {util::kDecimalNegInfinitySentinel, util::kDecimalPosInfinitySentinel,
+                        util::kDecimalNaNSentinel}) {
+    for (auto sort_order : {SortOrder::kAscending, SortOrder::kDescending}) {
+      const auto type = DecimalSpecialKeyEntryType(sentinel, sort_order);
+      ASSERT_NE(KeyEntryType::kInvalid, type);
+      ASSERT_EQ(sentinel, DecimalSpecialSentinel(type));
+    }
+  }
+  ASSERT_EQ(KeyEntryType::kInvalid, DecimalSpecialKeyEntryType('x', SortOrder::kAscending));
+  ASSERT_EQ(0, DecimalSpecialSentinel(KeyEntryType::kDecimal));
+  ASSERT_EQ(0, DecimalSpecialSentinel(KeyEntryType::kDecimalDescending));
 }
 
 }  // namespace yb::dockv

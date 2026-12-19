@@ -43,17 +43,32 @@ Status PBToDatum(const YbcPgTypeEntity *type_entity,
                  bool* is_null);
 
 /*
+ * Converts a Datum to its DocDB form, as type_entity->datum_to_yb does. datum_to_yb can raise a
+ * Postgres error, so outside a Postgres backend this must set up Postgres error reporting first.
+ */
+using DatumToYbFn = Status (*)(const YbcPgTypeEntity* type_entity, uint64_t datum, void* ybdata,
+                               int64_t* bytes);
+
+/*
+ * The DatumToYbFn for a Postgres backend, whose own error handling catches what datum_to_yb raises.
+ */
+Status DatumToYbInBackend(const YbcPgTypeEntity* type_entity, uint64_t datum, void* ybdata,
+                          int64_t* bytes);
+
+/*
  * Convert a Datum to QLValue given its type entity.
  */
 Status PgValueToPB(const YbcPgTypeEntity *type_entity,
                    uint64_t datum,
                    bool is_null,
-                   QLValuePB* ql_value);
+                   QLValuePB* ql_value,
+                   DatumToYbFn datum_to_yb);
 
 Status PgValueToPB(const YbcPgTypeEntity *type_entity,
                    uint64_t datum,
                    bool is_null,
-                   LWQLValuePB* ql_value);
+                   LWQLValuePB* ql_value,
+                   DatumToYbFn datum_to_yb);
 
 }  // namespace pggate
 }  // namespace yb

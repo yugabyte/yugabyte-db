@@ -16,6 +16,7 @@
 #include "yb/common/ql_type.h"
 #include "yb/common/schema.h"
 
+#include "yb/dockv/decimal_special.h"
 #include "yb/dockv/doc_bson.h"
 #include "yb/dockv/doc_kv_util.h"
 #include "yb/dockv/pg_row.h"
@@ -299,6 +300,48 @@ UnsafeStatus DecodeBsonColumn(
 }
 
 template <bool kConsumeGroupEnd, bool kMatchedId, bool kLastColumn, SortOrder kSortOrder>
+UnsafeStatus DecodeDecimalColumn(
+    const char* input, const char* end, PgTableRow* row, size_t index, void* const* chain) {
+  CONSUME_GROUP_END();
+  if (PREDICT_FALSE(input >= end)) {
+    return STATUS(Corruption, "Not enough bytes to decode decimal column").UnsafeRelease();
+  }
+  auto entry_type = static_cast<KeyEntryType>(*input++);
+  constexpr auto kFinite =
+      kSortOrder == SortOrder::kAscending ? KeyEntryType::kDecimal
+                                         : KeyEntryType::kDecimalDescending;
+
+  if (entry_type == kFinite) {
+    DecimalDecoder<kSortOrder> decoder;
+    PERFORM_DECODE();
+    if (PREDICT_FALSE(input > end)) {
+      return STATUS_FORMAT(
+          Corruption, "Not enough bytes to decode $0", kFinite).UnsafeRelease();
+    }
+    return CallNextDecoder<kMatchedId, kLastColumn>(input, end, row, index, chain);
+  }
+
+  if (entry_type == KeyEntryType::kNullLow || entry_type == KeyEntryType::kNullHigh) {
+    if (kMatchedId) {
+      row->SetNull(index);
+    }
+    return CallNextDecoder<kMatchedId, kLastColumn>(input, end, row, index, chain);
+  }
+
+  // A special of the other sort order does not belong in this column either.
+  const char sentinel = DecimalSpecialSentinel(entry_type);
+  if (sentinel == 0 || DecimalSpecialKeyEntryType(sentinel, kSortOrder) != entry_type) {
+    return STATUS_FORMAT(
+        Corruption, "Wrong key entry type $0 for decimal column", entry_type).UnsafeRelease();
+  }
+
+  if (kMatchedId) {
+    row->SetBinary(index, Slice(&sentinel, 1), true);
+  }
+  return CallNextDecoder<kMatchedId, kLastColumn>(input, end, row, index, chain);
+}
+
+template <bool kConsumeGroupEnd, bool kMatchedId, bool kLastColumn, SortOrder kSortOrder>
 struct DecodeColumnFactory {
   template <KeyEntryType kAscEntryType, KeyEntryType kDescEntryType, class Decoder>
   static PgKeyColumnDecoder Apply() {
@@ -319,6 +362,10 @@ struct DecodeColumnFactory {
   static PgKeyColumnDecoder ApplyBsonColumn() {
     return DecodeBsonColumn<kConsumeGroupEnd, kMatchedId, kLastColumn, kSortOrder>;
   }
+
+  static PgKeyColumnDecoder ApplyDecimalColumn() {
+    return DecodeDecimalColumn<kConsumeGroupEnd, kMatchedId, kLastColumn, kSortOrder>;
+  }
 };
 
 template <bool kConsumeGroupEnd, bool kMatchedId, bool kLastColumn, SortOrder kSortOrder>
@@ -331,9 +378,7 @@ PgKeyColumnDecoder GetDecoder5(const ColumnSchema& column) {
     case DataType::STRING:
       return Factory::template ApplyStringColumn<true>();
     case DataType::DECIMAL:
-      return Factory::template Apply<
-          KeyEntryType::kDecimal, KeyEntryType::kDecimalDescending,
-          DecimalDecoder<kSortOrder>>();
+      return Factory::ApplyDecimalColumn();
     case DataType::INT8: [[fallthrough]];
     case DataType::INT16: [[fallthrough]];
     case DataType::INT32:

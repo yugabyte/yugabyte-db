@@ -76,7 +76,8 @@ Status Executor::AggregateResultSets(const PTSelectStmt* pt_select, TnodeContext
     }
 
     // Serialize the return value.
-    qlexpr::SerializeValue(expr_node->ql_type(), rows_result->client(), ql_value.value(), &buffer);
+    RETURN_NOT_OK(qlexpr::SerializeValue(
+        expr_node->ql_type(), rows_result->client(), ql_value.value(), &buffer));
     column_index++;
   }
 

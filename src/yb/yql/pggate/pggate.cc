@@ -2791,7 +2791,8 @@ Result<std::string> PgApiImpl::GetTabletForKey(
     DCHECK(kv.type_entity) << "Primary key column " << (i + 1)
                            << " must have a supported type (type_entity is null)";
     if (kv.type_entity) {
-      RETURN_NOT_OK(PgValueToPB(kv.type_entity, kv.datum, kv.is_null, &ql_value));
+      RETURN_NOT_OK(PgValueToPB(
+          kv.type_entity, kv.datum, kv.is_null, &ql_value, &DatumToYbInBackend));
     }
     auto key_entry = dockv::KeyEntryValue::FromQLValuePB(
       ql_value, schema.column(i).sorting_type());

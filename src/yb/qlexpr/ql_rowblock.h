@@ -71,7 +71,7 @@ class QLRow {
   //----------------------------- serializer / deserializer ---------------------------------
   // Note: QLRow's serialize / deserialize methods are private because we expect QL rows
   // to be serialized / deserialized as part of a row block. See QLRowBlock.
-  void Serialize(QLClient client, WriteBuffer* buffer) const;
+  Status Serialize(QLClient client, WriteBuffer* buffer) const;
   Status Deserialize(QLClient client, Slice* data);
 
   std::shared_ptr<const Schema> schema_;
@@ -119,9 +119,9 @@ class QLRowBlock {
   std::string ToString() const;
 
   //----------------------------- serializer / deserializer ---------------------------------
-  void Serialize(QLClient client, WriteBuffer* buffer) const;
-  std::string SerializeToString() const;
-  RefCntSlice SerializeToRefCntSlice() const;
+  Status Serialize(QLClient client, WriteBuffer* buffer) const;
+  Result<std::string> SerializeToString() const;
+  Result<RefCntSlice> SerializeToRefCntSlice() const;
   Status Deserialize(QLClient client, Slice* data);
 
   //-------------------------- utility functions for rows data ------------------------------
