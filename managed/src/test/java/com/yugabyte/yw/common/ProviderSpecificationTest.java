@@ -71,12 +71,8 @@ public class ProviderSpecificationTest extends FakeDBApplication {
     providerSpecification.setProviderType(Common.CloudType.gcp);
     providerSpecification.setInstanceTags(tags);
     providerSpecification.setImageBundleUUID(imageBundleUUID);
-    providerSpecification.setEnableLoadBalancer(true);
     providerSpecification.setHelmOverrides("Helm overrides");
     providerSpecification.setAccessKeyCode("accessKey");
-    providerSpecification.setEnableLoadBalancer(true);
-    providerSpecification.setExposingServiceState(
-        UniverseDefinitionTaskParams.ExposingServiceState.UNEXPOSED);
     providerSpecification.setAwsInstanceProfile("aws profile");
 
     providerSpecification.setNodesSpecs(
@@ -382,9 +378,6 @@ public class ProviderSpecificationTest extends FakeDBApplication {
     providerSpecification.setInstanceTags(tags);
     providerSpecification.setImageBundleUUID(imageBundleUUID);
     providerSpecification.setAccessKeyCode("accessKey");
-    providerSpecification.setEnableLoadBalancer(true);
-    providerSpecification.setExposingServiceState(
-        UniverseDefinitionTaskParams.ExposingServiceState.EXPOSED);
     providerSpecification.setAwsInstanceProfile("aws profile");
     providerSpecification.setHelmOverrides("Helm overrides");
     providerSpecification.setNodesSpecs(
@@ -427,10 +420,6 @@ public class ProviderSpecificationTest extends FakeDBApplication {
     assertEquals("tserverType", userIntent.instanceType);
     assertEquals(Integer.valueOf(10), userIntent.getCgroupSize());
     assertEquals("masterType", userIntent.masterInstanceType);
-    assertEquals(true, userIntent.enableLB);
-    assertEquals(
-        UniverseDefinitionTaskParams.ExposingServiceState.EXPOSED,
-        userIntent.enableExposingService);
     assertEquals("aws profile", userIntent.awsArnString);
     assertEquals(imageBundleUUID, userIntent.imageBundleUUID);
     assertEquals(tags, userIntent.instanceTags);
@@ -457,10 +446,6 @@ public class ProviderSpecificationTest extends FakeDBApplication {
     assertEquals("aws profile", roundTrip.getAwsInstanceProfile());
     assertEquals(imageBundleUUID, roundTrip.getImageBundleUUID());
     assertEquals(tags, roundTrip.getInstanceTags());
-    assertEquals(true, roundTrip.isEnableLoadBalancer());
-    assertEquals(
-        UniverseDefinitionTaskParams.ExposingServiceState.EXPOSED,
-        roundTrip.getExposingServiceState());
     assertEquals("Helm overrides", roundTrip.getHelmOverrides());
     assertEquals(
         "tserverType", roundTrip.getNodesSpecs().getTserverSpecification().getInstanceType());
@@ -496,7 +481,6 @@ public class ProviderSpecificationTest extends FakeDBApplication {
     userIntent.imageBundleUUID = imageBundleUUID;
     userIntent.instanceTags = tags;
     userIntent.awsArnString = "arn";
-    userIntent.enableLB = true;
 
     Util.convertOldSchemaToProviderSpecification(confGetter, userIntent);
 
@@ -511,7 +495,6 @@ public class ProviderSpecificationTest extends FakeDBApplication {
     assertEquals(
         proxyConfig, spec.getNodesSpecs().getTserverSpecification().getBackupProxyConfig());
     assertEquals("arn", spec.getAwsInstanceProfile());
-    assertEquals(true, spec.isEnableLoadBalancer());
   }
 
   private void expectValidationError(
