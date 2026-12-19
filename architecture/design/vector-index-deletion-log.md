@@ -24,7 +24,9 @@ The deletion log gives such an index the deletions of its vectors, so compaction
 
 Part C, done.
 
-`PgsqlWriteOperation::FillRemovedVectorId` reads the old vector id of a row a DELETE or UPDATE removes or replaces, and sends it in `delete_vector_ids` for every table. For a table with the reverse mapping the ids become mapping tombstones, as before. For a table without it they become mapping tombstones with nothing behind them, which regular compactions drop, and deletions in every vector index of the tablet without the reverse mapping (`VectorIndexesUpdater::DeleteVectors`): the list does not say which table or column the ids are from.
+`PgsqlWriteOperation::FillRemovedVectorId` reads the old vector id of a row a DELETE or UPDATE removes or replaces, and sends it in `delete_vector_ids` for every table. For a table with the reverse mapping the ids become mapping tombstones, as before. For a table without it they become deletions in every vector index of the tablet without the reverse mapping (`VectorIndexesUpdater::DeleteVectors`): the list does not say which table or column the ids are from.
+
+For the same reason the apply decides about the mapping tombstones for the whole tablet (`RaftGroupMetadata::MayHaveVectorReverseMapping`). It writes none once the tablet has tables with vectors and none of them has the reverse mapping. A colocated tablet with both kinds of tables writes them for the vectors of both, and regular compactions drop the ones with no mapping behind them. The decision uses the tables of the applying tablet, so an xCluster target follows its own tables and not those of the source.
 
 A deletion is the pair (vector id, hybrid time): the vector is not visible at that time and later. The time is the one the row removal is stored at:
 
@@ -145,6 +147,7 @@ Of the design as a whole, once all parts land. Setting `vector_index_no_deletion
 
 - The delete list does not tell tables or columns apart, so an index without the reverse mapping also gets the deletions of the other vector columns of its table and, on a colocated tablet, of the other tables. They match none of its vectors, but take capacity of its mutable chunk, memory and space in its chunk files. The list needs scoping by table and column, through the intents and xCluster, before `vector_index_store_payload` is enabled by default.
 - Vector indexes with xCluster are not supported yet. On a target the deletions are at local hybrid times, while the rows and the write times keep the source hybrid times, so a search, and a restore to a time, compare times of different clocks.
+- An automatic mode xCluster target applies the rows of a colocated table before its CREATE TABLE replays (#41266). If the tablet already has only tables without the reverse mapping, but the new table has it, its deletions get no mapping tombstones, and the reverse mapping repair then restores the mappings of deleted vectors.
 - The backfill insert of an online schema change overwrites a row without reading it, so it deletes no vector. An upsert does too, but upsert mode is refused on a table with an index, except for #37994.
 - `yb-data-patcher` does not shift the write times and the deletion times.
 - A compaction drops the table tombstone of an in-place truncate of a colocated table, after which a search accepts the vectors of the truncated rows (#41222).

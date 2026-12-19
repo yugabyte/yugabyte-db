@@ -1422,6 +1422,7 @@ Status RaftGroupMetadata::LoadFromSuperBlock(const RaftGroupReplicaSuperBlockPB&
     primary_table_id_ = superblock.primary_table_id();
     colocated_ = superblock.colocated();
 
+    may_have_vector_reverse_mapping_.reset();
     RETURN_NOT_OK(kv_store_.LoadFromPB(
         log_prefix_, superblock.kv_store(), primary_table_id_, local_superblock));
 
@@ -1756,6 +1757,7 @@ void RaftGroupMetadata::SetSchemaUnlocked(const Schema& schema,
                       << " to \n" << AsString(new_table_info);
   auto old_index_map = it->second->index_map;
   it->second.swap(new_table_info);
+  may_have_vector_reverse_mapping_.reset();
   UpdateVectorIndexDeactivationUnlocked(*old_index_map, index_map, hybrid_time);
   // Update op id if it is a change metadata operation.
   // We don't update if the passed op id is invalid. Cases when this will happen:
@@ -1929,6 +1931,7 @@ Result<TableInfoPtr> RaftGroupMetadata::AddTable(
     VLOG_WITH_PREFIX(1) << "Added table with schema version " << schema_version << "\n"
                         << AsString(new_table_info);
     kv_store_.UpdateColocationMap(new_table_info);
+    may_have_vector_reverse_mapping_.reset();
     return new_table_info;
   }
 
@@ -1976,6 +1979,7 @@ void RaftGroupMetadata::RemoveTable(const TableId& table_id, const OpId& op_id) 
       kv_store_.colocation_to_table.erase(colocation_id);
     }
     tables.erase(it);
+    may_have_vector_reverse_mapping_.reset();
   }
   OnChangeMetadataOperationAppliedUnlocked(op_id);
 }
@@ -2545,6 +2549,29 @@ Status RaftGroupMetadata::CheckColocationPacking(
     return Status::OK();
   }
   return packing.status();
+}
+
+bool RaftGroupMetadata::MayHaveVectorReverseMapping() {
+  std::lock_guard lock(data_mutex_);
+  if (may_have_vector_reverse_mapping_) {
+    return *may_have_vector_reverse_mapping_;
+  }
+  bool has_vectors = false;
+  bool writes_reverse_mapping = false;
+  for (const auto& [_, table_info] : kv_store_.tables) {
+    // Indexes have no reverse mapping of their own.
+    if (table_info->index_info || !table_info->schema().has_vectors()) {
+      continue;
+    }
+    has_vectors = true;
+    if (table_info->schema().table_properties().writes_vector_reverse_mapping()) {
+      writes_reverse_mapping = true;
+      break;
+    }
+  }
+  // See the MayHaveVectorReverseMapping comment for why it is true without vector tables.
+  may_have_vector_reverse_mapping_ = !has_vectors || writes_reverse_mapping;
+  return *may_have_vector_reverse_mapping_;
 }
 
 // Apply path: table tombstone written for this colocation id, invalidate its tombstone-time cache.
