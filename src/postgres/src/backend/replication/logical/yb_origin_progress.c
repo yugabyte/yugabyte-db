@@ -72,15 +72,18 @@ static FormData_pg_attribute *YbProgressAtts[] = {
 static Relation yb_progress_rel = NULL;
 
 /*
- * The table, or NULL when it does not exist or subscriptions are disabled.
- * With subscriptions disabled, origin progress lives in memory only, as in PG
- * without durable origins.  The master creates the table, after startup,
- * only when ysql_yb_enable_pg_subscription is set on it.  With subscriptions
- * enabled here, a write without it is an ERROR: a worker that cannot persist
- * its progress would apply some transactions twice after a restart.  It
- * retries until the master has created the table, so a missing table is not
- * remembered.  Like ybNotificationsRel(), only the fields the YB DML helpers
- * read are populated.
+ * The table, or NULL when it does not exist.  The master creates it, after
+ * startup, only when ysql_yb_enable_pg_subscription is set on it.  With
+ * subscriptions enabled here, a write without it is an ERROR: a worker that
+ * cannot persist its progress would apply some transactions twice after a
+ * restart.  It retries until the master has created the table, so a missing
+ * table is not remembered.  Like ybNotificationsRel(), only the fields the YB
+ * DML helpers read are populated.
+ *
+ * Callers check yb_enable_pg_subscription, which is PGC_POSTMASTER and so
+ * fixed for the process.  With subscriptions disabled, origin progress lives
+ * in memory only, as in PG without durable origins, but rows are still
+ * deleted: see YbDeleteOriginProgress().
  *
  * Needs a transaction: the first call looks yb_system up in pg_database.
  */
@@ -93,10 +96,6 @@ yb_progress_relation(bool missing_ok)
 	Form_pg_class rel_form;
 
 	Assert(IsTransactionState());
-
-	/* PGC_POSTMASTER, so fixed for the process. */
-	if (!yb_enable_pg_subscription)
-		return NULL;
 
 	if (yb_progress_rel)
 		return yb_progress_rel;
@@ -159,10 +158,13 @@ yb_progress_key_slot(Relation rel, ReplOriginId roident)
 bool
 YbReadOriginProgress(ReplOriginId roident, XLogRecPtr *remote_lsn)
 {
-	Relation	rel = yb_progress_relation(true /* missing_ok */ );
+	Relation	rel;
 	TupleTableSlot *slot;
 	HeapTuple	tuple = NULL;
 
+	if (!yb_enable_pg_subscription)
+		return false;
+	rel = yb_progress_relation(true /* missing_ok */ );
 	if (!rel)
 		return false;
 
@@ -188,11 +190,12 @@ YbReadOriginProgress(ReplOriginId roident, XLogRecPtr *remote_lsn)
 void
 YbWriteOriginProgress(ReplOriginId roident, XLogRecPtr remote_lsn)
 {
-	Relation	rel = yb_progress_relation(false /* missing_ok */ );
+	Relation	rel;
 	TupleTableSlot *slot;
 
-	if (!rel)
+	if (!yb_enable_pg_subscription)
 		return;
+	rel = yb_progress_relation(false /* missing_ok */ );
 
 	slot = yb_progress_key_slot(rel, roident);
 	slot->tts_values[1] = LSNGetDatum(remote_lsn);
@@ -204,7 +207,12 @@ YbWriteOriginProgress(ReplOriginId roident, XLogRecPtr remote_lsn)
 	ExecDropSingleTupleTableSlot(slot);
 }
 
-/* Forgets roident's progress, in the current transaction. */
+/*
+ * Forgets roident's progress, in the current transaction.  This runs whenever
+ * the table exists, even with subscriptions disabled here: roidents are
+ * reused, and a node with subscriptions enabled would load a row left behind
+ * as the progress of the next origin to take that roident.
+ */
 void
 YbDeleteOriginProgress(ReplOriginId roident)
 {

@@ -390,6 +390,12 @@ replorigin_create(const char *roname)
 					YBMergeDdlTxnState();
 				else
 					YBDecrementDdlNestingLevel();
+
+				/*
+				 * The roident may be a dropped origin's.  The new origin
+				 * starts with no persisted progress, whatever left a row.
+				 */
+				YbDeleteOriginProgress(roident);
 			}
 
 			CommandCounterIncrement();
