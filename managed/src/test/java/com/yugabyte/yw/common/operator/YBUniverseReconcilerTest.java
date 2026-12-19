@@ -108,6 +108,7 @@ import io.yugabyte.operator.v1alpha1.YBUniverse;
 import io.yugabyte.operator.v1alpha1.ybuniversespec.EncryptionAtRest;
 import io.yugabyte.operator.v1alpha1.ybuniversespec.KubernetesOverrides;
 import io.yugabyte.operator.v1alpha1.ybuniversespec.Telemetry;
+import io.yugabyte.operator.v1alpha1.ybuniversespec.YbcThrottleParameters;
 import io.yugabyte.operator.v1alpha1.ybuniversespec.YcqlPassword;
 import io.yugabyte.operator.v1alpha1.ybuniversespec.YsqlPassword;
 import io.yugabyte.operator.v1alpha1.ybuniversespec.kubernetesoverrides.Resource;
@@ -629,6 +630,98 @@ public class YBUniverseReconcilerTest extends FakeDBApplication {
     ybUniverseReconciler.reconcile(ybUniverse, OperatorWorkQueue.ResourceAction.NO_OP);
 
     Mockito.verify(ybcManager, Mockito.times(1)).getThrottleParams(eq(universe.getUniverseUUID()));
+  }
+
+  private static final long THROTTLE_DEFAULT = 2L;
+  // Above the Long.valueOf cache range, so a boxed identity comparison would see them as unequal.
+  private static final long DISK_READ_BYTES = 100L * 1024 * 1024;
+  private static final long DISK_WRITE_BYTES = 200L * 1024 * 1024;
+
+  private Universe createUniverseWithThrottleParams(
+      YBUniverse ybUniverse, long currentDiskRead, long currentDiskWrite) throws Exception {
+    UniverseDefinitionTaskParams taskParams =
+        ybUniverseReconciler.createTaskParams(ybUniverse, defaultCustomer.getUuid());
+    Universe universe = Universe.create(taskParams, defaultCustomer.getId());
+    ModelFactory.addNodesToUniverse(universe.getUniverseUUID(), 1);
+
+    Map<String, YbcThrottleParametersResponse.ThrottleParamValue> paramsMap = new HashMap<>();
+    for (String key :
+        List.of(
+            GFlagsUtil.YBC_MAX_CONCURRENT_DOWNLOADS,
+            GFlagsUtil.YBC_MAX_CONCURRENT_UPLOADS,
+            GFlagsUtil.YBC_PER_DOWNLOAD_OBJECTS,
+            GFlagsUtil.YBC_PER_UPLOAD_OBJECTS)) {
+      paramsMap.put(key, throttleParamValue(THROTTLE_DEFAULT));
+    }
+    paramsMap.put(GFlagsUtil.YBC_DISK_READ_BYTES_PER_SECOND, throttleParamValue(currentDiskRead));
+    paramsMap.put(GFlagsUtil.YBC_DISK_WRITE_BYTES_PER_SECOND, throttleParamValue(currentDiskWrite));
+    YbcThrottleParametersResponse throttleResponse = new YbcThrottleParametersResponse();
+    throttleResponse.setThrottleParamsMap(paramsMap);
+    Mockito.when(ybcManager.getThrottleParams(eq(universe.getUniverseUUID())))
+        .thenReturn(throttleResponse);
+    return universe;
+  }
+
+  private static YbcThrottleParametersResponse.ThrottleParamValue throttleParamValue(
+      long currentValue) {
+    return new YbcThrottleParametersResponse.ThrottleParamValue(
+        currentValue,
+        new YbcThrottleParametersResponse.PresetThrottleValues(
+            THROTTLE_DEFAULT, 1L, Long.MAX_VALUE));
+  }
+
+  private static YBUniverse ybUniverseWithDiskThrottle(String name, Provider provider) {
+    YBUniverse ybUniverse = ModelFactory.createYbUniverse(name, provider);
+    ybUniverse.getSpec().setPaused(false);
+    YbcThrottleParameters specParams = new YbcThrottleParameters();
+    specParams.setDiskReadBytesPerSec(DISK_READ_BYTES);
+    specParams.setDiskWriteBytesPerSec(DISK_WRITE_BYTES);
+    ybUniverse.getSpec().setYbcThrottleParameters(specParams);
+    return ybUniverse;
+  }
+
+  @Test
+  public void testThrottleUpdateAppliesDistinctDiskReadAndWriteLimits() throws Exception {
+    YBUniverse ybUniverse =
+        ybUniverseWithDiskThrottle("test-throttle-update-universe", defaultProvider);
+    Universe universe =
+        createUniverseWithThrottleParams(ybUniverse, THROTTLE_DEFAULT, THROTTLE_DEFAULT);
+    Mockito.when(
+            confGetter.getConfForScope(
+                any(Universe.class), eq(UniverseConfKeys.rollingOpsWaitAfterEachPodMs)))
+        .thenReturn(10000);
+
+    ybUniverseReconciler.editUniverse(defaultCustomer, universe, ybUniverse);
+
+    ArgumentCaptor<com.yugabyte.yw.forms.YbcThrottleParameters> paramsCaptor =
+        ArgumentCaptor.forClass(com.yugabyte.yw.forms.YbcThrottleParameters.class);
+    Mockito.verify(ybcManager)
+        .setThrottleParams(eq(universe.getUniverseUUID()), paramsCaptor.capture());
+    assertEquals(DISK_READ_BYTES, paramsCaptor.getValue().diskReadBytesPerSecond);
+    assertEquals(DISK_WRITE_BYTES, paramsCaptor.getValue().diskWriteBytesPerSecond);
+    assertEquals(THROTTLE_DEFAULT, paramsCaptor.getValue().maxConcurrentDownloads);
+  }
+
+  @Test
+  public void testNoThrottleUpdateWhenAppliedParamsMatchSpec() throws Exception {
+    // Fields the spec leaves unset sit at their preset default, which is what the reconciler
+    // applies for them.
+    YBUniverse ybUniverse =
+        ybUniverseWithDiskThrottle("test-throttle-in-sync-universe", defaultProvider);
+    Universe universe =
+        createUniverseWithThrottleParams(ybUniverse, DISK_READ_BYTES, DISK_WRITE_BYTES);
+
+    assertFalse(operatorUtils.isThrottleParamUpdate(universe, ybUniverse));
+  }
+
+  @Test
+  public void testThrottleUpdateNeededWhenDiskWriteDiffersFromSpec() throws Exception {
+    YBUniverse ybUniverse =
+        ybUniverseWithDiskThrottle("test-throttle-write-drift-universe", defaultProvider);
+    Universe universe =
+        createUniverseWithThrottleParams(ybUniverse, DISK_READ_BYTES, DISK_READ_BYTES);
+
+    assertTrue(operatorUtils.isThrottleParamUpdate(universe, ybUniverse));
   }
 
   @Test
