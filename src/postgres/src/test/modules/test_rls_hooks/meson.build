@@ -12,7 +12,8 @@ endif
 
 test_rls_hooks = shared_module('test_rls_hooks',
   test_rls_hooks_sources,
-  kwargs: pg_test_mod_args,
+  # YB: installed, as YB's build_postgres.py installs it for YB's tests.
+  kwargs: pg_mod_args,
 )
 test_install_libs += test_rls_hooks
 

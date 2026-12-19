@@ -32,9 +32,9 @@ install_data(
   'hstore--1.3--1.4.sql',
   'hstore--1.4.sql',
   'hstore--1.4--1.5.sql',
-  'hstore--1.5--1.6.sql',
-  'hstore--1.6--1.7.sql',
-  'hstore--1.7--1.8.sql',
+  # YB: Makefile installs YB upgrade scripts in place of some upstream ones.
+  'hstore--1.5-yb-1.0--1.8-yb-1.0.sql',
+  'hstore--1.5--1.5-yb-1.0.sql',
   kwargs: contrib_data_args,
 )
 

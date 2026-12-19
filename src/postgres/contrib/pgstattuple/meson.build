@@ -19,16 +19,18 @@ pgstattuple = shared_module('pgstattuple',
 )
 contrib_targets += pgstattuple
 
-install_data(
-  'pgstattuple--1.0--1.1.sql',
-  'pgstattuple--1.1--1.2.sql',
-  'pgstattuple--1.2--1.3.sql',
-  'pgstattuple--1.3--1.4.sql',
-  'pgstattuple--1.4--1.5.sql',
-  'pgstattuple--1.4.sql',
-  'pgstattuple.control',
-  kwargs: contrib_data_args,
-)
+# YB: pgstattuple is no longer offered (see Makefile): install only the library,
+# not the control and SQL files.
+# install_data(
+#   'pgstattuple--1.0--1.1.sql',
+#   'pgstattuple--1.1--1.2.sql',
+#   'pgstattuple--1.2--1.3.sql',
+#   'pgstattuple--1.3--1.4.sql',
+#   'pgstattuple--1.4--1.5.sql',
+#   'pgstattuple--1.4.sql',
+#   'pgstattuple.control',
+#   kwargs: contrib_data_args,
+# )
 
 tests += {
   'name': 'pgstattuple',

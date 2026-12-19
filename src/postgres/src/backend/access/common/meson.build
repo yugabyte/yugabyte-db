@@ -19,3 +19,11 @@ backend_sources += files(
   'tupconvert.c',
   'tupdesc.c',
 )
+
+# YB
+backend_sources += files(
+  'yb_cost.c',
+  'yb_lockrows.c',
+  'yb_parallel_scan.c',
+  'yb_target.c',
+)

@@ -988,8 +988,10 @@ elif [[ ${remove_build_root_before_build} == "true" ]]; then
   save_paths_and_archive_urls_to_build_dir
 else
   if [[ ${clean_postgres} == "true" ]]; then
-    log "Removing contents of 'postgres_build' and 'postgres' subdirectories of '$BUILD_ROOT'"
-    ( set -x; rm -rf "$BUILD_ROOT/postgres_build"/* "$BUILD_ROOT/postgres"/* )
+    log "Removing contents of 'postgres_build', 'postgres' and 'postgres_meson_build'" \
+        "subdirectories of '$BUILD_ROOT'"
+    ( set -x; rm -rf "$BUILD_ROOT/postgres_build"/* "$BUILD_ROOT/postgres"/* \
+                     "$BUILD_ROOT/postgres_meson_build" )
   fi
 fi
 

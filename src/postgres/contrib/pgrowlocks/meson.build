@@ -16,13 +16,15 @@ pgrowlocks = shared_module('pgrowlocks',
 )
 contrib_targets += pgrowlocks
 
-install_data(
-  'pgrowlocks--1.0--1.1.sql',
-  'pgrowlocks--1.1--1.2.sql',
-  'pgrowlocks--1.2.sql',
-  'pgrowlocks.control',
-  kwargs: contrib_data_args,
-)
+# YB: pgrowlocks is no longer offered (see Makefile): install only the library,
+# not the control and SQL files.
+# install_data(
+#   'pgrowlocks--1.0--1.1.sql',
+#   'pgrowlocks--1.1--1.2.sql',
+#   'pgrowlocks--1.2.sql',
+#   'pgrowlocks.control',
+#   kwargs: contrib_data_args,
+# )
 
 tests += {
   'name': 'pgrowlocks',

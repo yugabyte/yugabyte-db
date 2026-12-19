@@ -20,3 +20,9 @@ backend_sources += files(
   'tablesync.c',
   'worker.c',
 )
+
+# YB
+backend_sources += files(
+  'yb_decode.c',
+  'yb_virtual_wal_client.c',
+)

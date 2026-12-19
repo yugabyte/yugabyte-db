@@ -67,6 +67,7 @@ $YB_SRC_ROOT/python/yugabyte/kill_long_running_minicluster_daemons.py
 $YB_SRC_ROOT/python/yugabyte/postprocess_test_result.py
   export YB_SCRIPT_PATH_PROCESS_TREE_SUPERVISOR=\
 $YB_SRC_ROOT/python/yugabyte/process_tree_supervisor.py
+  export YB_SCRIPT_PATH_READ_RESPONSE_FILE=$YB_SRC_ROOT/python/yugabyte/read_response_file.py
   export YB_SCRIPT_PATH_REWRITE_TEST_LOG=$YB_SRC_ROOT/python/yugabyte/rewrite_test_log.py
   export YB_SCRIPT_PATH_RUN_PVS_STUDIO_ANALYZER=\
 $YB_SRC_ROOT/python/yugabyte/run_pvs_studio_analyzer.py

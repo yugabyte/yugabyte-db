@@ -39,10 +39,11 @@ if host_system == 'windows'
     '--FILEDESC', 'pg_dump - backup one PostgreSQL database',])
 endif
 
-pg_dump = executable('pg_dump',
+# YB: installed as ysql_dump
+pg_dump = executable('ysql_dump',
   pg_dump_sources,
   link_with: [pg_dump_common],
-  dependencies: [frontend_code, libpq, zlib],
+  dependencies: [frontend_code, libpq, zlib, yb_util_exe_dep],
   kwargs: default_bin_args,
 )
 bin_targets += pg_dump
@@ -58,10 +59,11 @@ if host_system == 'windows'
     '--FILEDESC', 'pg_dumpall - backup PostgreSQL databases'])
 endif
 
-pg_dumpall = executable('pg_dumpall',
+# YB: installed as ysql_dumpall
+pg_dumpall = executable('ysql_dumpall',
   pg_dumpall_sources,
   link_with: [pg_dump_common],
-  dependencies: [frontend_code, libpq, zlib],
+  dependencies: [frontend_code, libpq, zlib, yb_util_exe_dep],
   kwargs: default_bin_args,
 )
 bin_targets += pg_dumpall
@@ -80,7 +82,7 @@ endif
 pg_restore = executable('pg_restore',
   pg_restore_sources,
   link_with: [pg_dump_common],
-  dependencies: [frontend_code, libpq, zlib],
+  dependencies: [frontend_code, libpq, zlib, yb_util_exe_dep],
   kwargs: default_bin_args,
 )
 bin_targets += pg_restore
