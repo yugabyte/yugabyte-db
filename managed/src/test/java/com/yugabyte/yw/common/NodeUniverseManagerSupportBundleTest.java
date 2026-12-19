@@ -12,9 +12,11 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
+import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.NodeUniverseManager.RemoteBashRunSpec;
 import com.yugabyte.yw.common.RemoteTransportSimulator.Transport;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Universe;
@@ -23,6 +25,7 @@ import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -167,6 +170,8 @@ public class NodeUniverseManagerSupportBundleTest extends FakeDBApplication {
     assertTrue(bashCommand.contains("2>&1"));
     assertTrue(bashCommand.contains("(exit code $_ec)"));
     assertTrue(bashCommand.endsWith("exit 0"));
+    assertFalse(bashCommand.contains("SSL_CERTFILE"));
+    assertFalse(bashCommand.contains("--ssl"));
     assertEquals(300L, spec.context.getTimeoutSecs());
   }
 
@@ -257,22 +262,85 @@ public class NodeUniverseManagerSupportBundleTest extends FakeDBApplication {
     assertFalse(script.contains("-e \"SELECT `id`"));
   }
 
-  @Test
-  public void testBuildYcqlSupportBundleBatchRunSpecClientToNodeEncryption() {
+  private void enableClientToNodeEncrypt(CloudType providerType) {
     universe =
         Universe.saveDetails(
             universe.getUniverseUUID(),
             u -> {
               UniverseDefinitionTaskParams details = u.getUniverseDetails();
               details.getPrimaryCluster().userIntent.enableClientToNodeEncrypt = true;
+              details.getPrimaryCluster().userIntent.providerType = providerType;
               u.setUniverseDetails(details);
             });
+  }
+
+  @Test
+  public void testBuildYcqlSupportBundleBatchRunSpecClientToNodeEncryption() {
+    enableClientToNodeEncrypt(CloudType.aws);
 
     RemoteBashRunSpec spec =
         nodeUniverseManager.buildYcqlSupportBundleBatchRunSpec(
             node, universe, null, List.of("SELECT * FROM system.local;"), 300L);
 
-    assertTrue(spec.command.get(2).contains("--ssl"));
+    // The client CA first; yugabyte-tls-config only when the client CA was never deployed.
+    String bashCommand = spec.command.get(2);
+    assertTrue(
+        bashCommand.startsWith(
+            "export SSL_VERSION='TLSv1_2'"
+                + " SSL_CERTFILE='/home/yugabyte/yugabyte-client-tls-config/ca.crt';"
+                + " [ -f \"$SSL_CERTFILE\" ] ||"
+                + " SSL_CERTFILE='/home/yugabyte/yugabyte-tls-config/ca.crt'; "));
+    assertTrue(bashCommand.contains("/home/yugabyte/tserver/bin/ycqlsh --ssl 10.0.0.1 9042"));
+    assertSurvivesAllTransports(spec.command, false);
+  }
+
+  @Test
+  public void testBuildYcqlSupportBundleBatchRunSpecClientToNodeEncryptionKubernetes() {
+    enableClientToNodeEncrypt(CloudType.kubernetes);
+
+    RemoteBashRunSpec spec =
+        nodeUniverseManager.buildYcqlSupportBundleBatchRunSpec(
+            node, universe, null, List.of("SELECT * FROM system.local;"), 300L);
+
+    String bashCommand = spec.command.get(2);
+    assertTrue(
+        bashCommand.startsWith(
+            "export SSL_VERSION='TLSv1_2' SSL_CERTFILE='/opt/certs/yugabyte/ca.crt'; "));
+    assertFalse(bashCommand.contains("[ -f"));
+    assertTrue(bashCommand.contains("--ssl"));
+    assertSurvivesAllTransports(spec.command, false);
+  }
+
+  @Test
+  public void testBuildYcqlSupportBundleBatchRunSpecSslVersionFromTserverGFlag() {
+    enableClientToNodeEncrypt(CloudType.aws);
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              details.getPrimaryCluster().userIntent.specificGFlags =
+                  SpecificGFlags.construct(
+                      Map.of("ssl_protocols", "tls12"), Map.of("ssl_protocols", "tls13"));
+              u.setUniverseDetails(details);
+            });
+
+    String script =
+        nodeUniverseManager.buildYcqlSupportBundleBatchBashScript(
+            node, universe, null, List.of("SELECT * FROM system.local;"));
+
+    assertTrue(script.startsWith("export SSL_VERSION='TLS' "));
+  }
+
+  @Test
+  public void testToYcqlshSslVersion() {
+    assertEquals("TLSv1_2", NodeUniverseManager.toYcqlshSslVersion(null));
+    assertEquals("TLSv1_2", NodeUniverseManager.toYcqlshSslVersion(""));
+    assertEquals("TLSv1_2", NodeUniverseManager.toYcqlshSslVersion("bogus"));
+    assertEquals("TLS", NodeUniverseManager.toYcqlshSslVersion("tls13"));
+    assertEquals("TLSv1_2", NodeUniverseManager.toYcqlshSslVersion("tls12,tls13"));
+    assertEquals("TLS", NodeUniverseManager.toYcqlshSslVersion(" bogus tls13"));
+    assertEquals("TLSv1_1", NodeUniverseManager.toYcqlshSslVersion("tls11 tls12"));
   }
 
   @Test
