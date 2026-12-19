@@ -8,11 +8,13 @@ import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.backuprestore.ybc.YbcProcessHelper;
 import com.yugabyte.yw.forms.SystemdUpgradeParams;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import java.util.List;
+import java.util.stream.Collectors;
 import javax.inject.Inject;
 
 @Abortable
@@ -82,8 +84,47 @@ public class SystemdUpgrade extends UpgradeTaskBase {
                   .build(),
               false);
 
-          // Persist useSystemd changes
+          // Persist useSystemd changes. Every node runs under systemd by now; the YBC steps below
+          // check for stray YBCs, and their failure must not leave the universe marked cron-based.
           createPersistSystemdUpgradeTask(true).setSubTaskGroupType(getTaskSubGroupType());
+
+          if (taskParams().isYbcInstalled()) {
+            // The stop above reaches only the unit's cgroup (node agent) or the PID-file process
+            // (yb-server-ctl.sh), so a cron-started YBC survives it, and until configure re-renders
+            // yb-server-ctl.sh the cron entry can start one again. Stop every yb-controller-server
+            // only now.
+            Universe universe = getUniverse();
+            List<NodeDetails> ybcNodes =
+                nodes.tserversList.stream()
+                    .filter(n -> YbcProcessHelper.canRunOnNode(universe, n))
+                    .collect(Collectors.toList());
+            createRunNodeCommandTask(
+                "StopLeftoverYbcProcesses",
+                getTaskSubGroupType(),
+                ybcNodes,
+                n -> YbcProcessHelper.killAllCommand(nodeUniverseManager.getYbHomeDir(n, universe)),
+                YbcProcessHelper::checkKillAll,
+                YbcProcessHelper.shellContext());
+            // The rolling flow's configure reinstalls YBC and rewrites its unit but doesn't start
+            // it, and the flow runs without YBC (isYbcPresent false), so nothing has started YBC
+            // since the stop. Start it under systemd, then require exactly one.
+            createServerControlTasks(
+                    nodes.tserversList,
+                    ServerType.CONTROLLER,
+                    "start",
+                    params -> params.useSystemd = true)
+                .setSubTaskGroupType(getTaskSubGroupType());
+            createWaitForYbcServerTask(nodes.tserversList)
+                .setSubTaskGroupType(getTaskSubGroupType());
+            createRunNodeCommandTask(
+                "CheckSingleYbcProcess",
+                getTaskSubGroupType(),
+                ybcNodes,
+                n -> YbcProcessHelper.waitForSingleCommand(true /* exactlyOne */),
+                (node, response) ->
+                    YbcProcessHelper.checkSingle(node, response, true /* exactlyOne */),
+                YbcProcessHelper.shellContext());
+          }
         });
   }
 
