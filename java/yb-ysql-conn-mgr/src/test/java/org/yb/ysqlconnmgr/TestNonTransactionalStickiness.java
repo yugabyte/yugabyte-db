@@ -122,6 +122,20 @@ public class TestNonTransactionalStickiness extends BaseYsqlConnMgr {
           return false;
         }
       }
+    },
+    // setval defines currval but not lastval, so this checks currval.
+    SESSION_SEQUENCE_SETVAL("SELECT setval('" + SEQUENCE + "', 42)",
+        "PERFORM setval('" + SEQUENCE + "', 42)") {
+      @Override
+      boolean hasState(Statement stmt) throws Exception {
+        try {
+          stmt.executeQuery("SELECT currval('" + SEQUENCE + "')").close();
+          return true;
+        } catch (SQLException e) {
+          assertTrue(e.getMessage(), e.getMessage().contains("not yet defined"));
+          return false;
+        }
+      }
     };
 
     final String sql;

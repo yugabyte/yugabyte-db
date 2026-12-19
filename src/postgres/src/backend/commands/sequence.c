@@ -836,6 +836,23 @@ yb_sequence_limit_reached(char *relname, bool is_asc, int64 limit)
 			 errmsg(msg, relname, buf)));
 }
 
+/*
+ * Called once a sequence function has defined currval() or lastval() on this
+ * backend. With ysql_conn_mgr_sequence_support_mode=session that state belongs
+ * to the client, so the Connection Manager connection becomes sticky.
+ */
+static void
+yb_make_conn_sticky_for_sequence(Relation seqrel)
+{
+	if (YbIsClientYsqlConnMgr() &&
+		(strcmp((YBCGetGFlags()->ysql_conn_mgr_sequence_support_mode), "session") == 0))
+	{
+		yb_ysql_conn_mgr_sticky_nontxn_object = true;
+		elog(LOG_SERVER_ONLY, "Making connection sticky for sequence %s",
+			 RelationGetRelationName(seqrel));
+	}
+}
+
 int64
 nextval_internal(Oid relid, bool check_permissions)
 {
@@ -1044,13 +1061,7 @@ nextval_internal(Oid relid, bool check_permissions)
 		elm->last_valid = true;
 		last_used_seq = elm;
 		relation_close(seqrel, NoLock);
-		if (YbIsClientYsqlConnMgr() &&
-			(strcmp((YBCGetGFlags()->ysql_conn_mgr_sequence_support_mode), "session") == 0))
-		{
-			yb_ysql_conn_mgr_sticky_nontxn_object = true;
-			elog(LOG_SERVER_ONLY, "Making connection sticky for sequence %s",
-				 RelationGetRelationName(seqrel));
-		}
+		yb_make_conn_sticky_for_sequence(seqrel);
 		return first_val;
 	}
 
@@ -1406,6 +1417,12 @@ SetSequence(Oid relid, int64 next, bool iscalled)
 	 */
 	if (IsYugaByteEnabled())
 	{
+		/*
+		 * The currval() state set above stays even if the update below fails,
+		 * so make the connection sticky first.
+		 */
+		if (iscalled)
+			yb_make_conn_sticky_for_sequence(seqrel);
 		HandleYBStatus(YBCUpdateSequenceTuple(MyDatabaseId,
 											  relid,
 											  YbGetCatalogCacheVersion(),
