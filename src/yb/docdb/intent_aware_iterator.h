@@ -155,10 +155,14 @@ class IntentAwareIterator final {
   // Utility function to execute Next and retrieve result via Fetch in one call.
   Result<const FetchedEntry&> FetchNext();
 
-  // Directly fetches the value from the underlying iterator for the specified key. Returns an
-  // empty slice when the entry is not found. If `update_filter_key` is true, the key must remain
-  // alive until the next filter-key update is performed. The latter only makes sense if the
-  // iterator was created with a variable bloom filter.
+  // Directly fetches the entry from the underlying iterator for the specified key. Returns null
+  // when the entry is not found. If `update_filter_key` is true, the key must remain alive until
+  // the next filter-key update is performed. The latter only makes sense if the iterator was
+  // created with a variable bloom filter.
+  Result<const FetchedEntry*> FetchEntry(
+      Slice key, UpdateFilterKey update_filter_key = UpdateFilterKey::kFalse);
+
+  // As FetchEntry, returning the value, or an empty slice when the entry is not found.
   Result<Slice> FetchValue(Slice key, UpdateFilterKey update_filter_key = UpdateFilterKey::kFalse);
 
   const ReadHybridTime& read_time() const {

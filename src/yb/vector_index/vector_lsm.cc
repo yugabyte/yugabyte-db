@@ -2195,6 +2195,19 @@ auto VectorLSM<Vector, DistanceResult>::Search(
 }
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+HybridTime VectorLSM<Vector, DistanceResult>::MinVectorHybridTime() const {
+  auto result = HybridTime::kInvalid;
+  SharedLock lock(mutex_);
+  for (const auto& chunk : immutable_chunks_) {
+    result.MakeAtMost(chunk->hybrid_times.min_vector);
+  }
+  if (mutable_chunk_) {
+    result.MakeAtMost(mutable_chunk_->min_vector_hybrid_time);
+  }
+  return result;
+}
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 VectorLSMDeletionsLookup VectorLSM<Vector, DistanceResult>::DeletionsLookup() const {
   std::vector<ChunkIndex> indexes;
   {
@@ -3467,6 +3480,10 @@ class VectorLSM<Vector, DistanceResult>::MergingIterator {
     return input_failed_;
   }
 
+  const VectorLSMMergeFilter& filter() const {
+    return filter_;
+  }
+
   // The number of vectors skipped as deleted at or below the cutoff, or written above the hybrid
   // time filter of their chunk.
   size_t num_deleted() const {
@@ -3731,6 +3748,9 @@ class VectorLSM<Vector, DistanceResult>::Merger {
         auto output_times = deletions.output_times;
         if (!merged_index || !merged_index->Size()) {
           output_times.min_vector = HybridTime::kInvalid;
+        } else if (output_times.min_vector) {
+          // The filter could drop the vectors written up to some time.
+          output_times.min_vector.MakeAtLeast(input_it.filter().MinKeptVectorHybridTime());
         }
         // Create new immutable chunk and add it to the list of new chunks.
         merged_chunks.push_back(std::make_shared<ImmutableChunk>(
