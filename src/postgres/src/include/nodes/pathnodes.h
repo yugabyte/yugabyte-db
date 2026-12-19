@@ -2266,6 +2266,10 @@ typedef struct YbIndexPathInfo
  * yb_startup_rows.  Read the two with yb_path_startup_rows() and
  * yb_path_even_run_cost(), which look through the path types that do not
  * store them.
+ * 'yb_startup_rows_cost' is the part of a scan's startup_cost that is the
+ * storage work for its yb_startup_rows.  The rest of the startup cost is
+ * what a request costs whatever the number of its rows.  It is 0 for a path
+ * that does not split its startup cost in that way.
  */
 typedef struct Path
 {
@@ -2324,6 +2328,7 @@ typedef struct Path
 	bool		ybHasHintedUid; /* force this path using UID? */
 	Cardinality yb_startup_rows;	/* rows that startup_cost pays for */
 	Cost		yb_even_run_cost;	/* run cost spread over all rows */
+	Cost		yb_startup_rows_cost;	/* startup cost of yb_startup_rows */
 } Path;
 
 /* Macro for extracting a path's parameterization relids; beware double eval */
@@ -2789,7 +2794,8 @@ typedef struct JoinPath
  *
  * YB: yb_first_batch_size is the number of outer rows the BNL pulls for
  * its first batch: yb_bnl_batch_size unless the LIMIT-driven first-batch
- * trimming shrinks it.
+ * trimming shrinks it.  A BNL also stores the yb_startup_rows and the
+ * yb_even_run_cost of its Path (final_cost_nestloop).
  */
 
 typedef struct NestPath
@@ -4140,7 +4146,11 @@ typedef struct
  * the NestPath (see there); yb_outer_skip_rows is the estimated count of
  * leading outer rows with no inner match, and yb_sorted_batches whether the
  * BNL sorts each batch's output, both consumed by initial_cost_nestloop's
- * startup adjustment.
+ * startup adjustment.  yb_limit_bound_kept is whether the LIMIT's row bound
+ * is still in effect when the BNL runs, which the executor's trimming of the
+ * first batch needs.  yb_startup_rows_frac is the share of the BNL's rows
+ * that its startup cost pays for, which initial_cost_nestloop passes to
+ * final_cost_nestloop.
  */
 typedef struct JoinCostWorkspace
 {
@@ -4171,6 +4181,8 @@ typedef struct JoinCostWorkspace
 	int			yb_first_batch_size; /* LIMIT-trimmed first-batch size */
 	double		yb_outer_skip_rows; /* leading outer rows with no match */
 	bool		yb_sorted_batches;	/* BNL sorts each batch's output */
+	bool		yb_limit_bound_kept;	/* no Sort clears the LIMIT's bound */
+	double		yb_startup_rows_frac;	/* share of rows paid by startup */
 } JoinCostWorkspace;
 
 /*
