@@ -200,6 +200,7 @@ Status MiniSysCatalogTable::OpenTablet(const scoped_refptr<tablet::RaftGroupMeta
       nullptr, // tablet_splitter
       nullptr, // persistence_gate
       nullptr, // ysql_lease_check
+      nullptr, // snapshot_flush_pool
       client_future);
 
   tablet::TabletInitData tablet_init_data = {

@@ -33,6 +33,7 @@
 
 #include <atomic>
 #include <deque>
+#include <future>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -65,7 +66,11 @@ namespace consensus {
 
 class RetryableRequests;
 
-YB_STRONGLY_TYPED_BOOL(CouldStop);
+// What may stop applying pending operations before the requested op id.
+// kPostpone: ConsensusContext::PostponeApply.
+// kWriteStall: ConsensusContext::ShouldApplyWrite returning false.
+YB_DEFINE_ENUM(ApplyStop, (kPostpone)(kWriteStall));
+using ApplyStops = EnumBitSet<ApplyStop>;
 
 // Whether we add pending operation while running as leader or follower.
 YB_DEFINE_ENUM(OperationMode, (kLeader)(kFollower));
@@ -303,7 +308,15 @@ class ReplicaState {
   // Advances the committed index.
   // This is a no-op if the committed index has not changed.
   // Returns in whether the operation actually advanced the index.
-  Result<bool> AdvanceCommittedOpIdUnlocked(const yb::OpId& committed_op_id, CouldStop could_stop);
+  Result<bool> AdvanceCommittedOpIdUnlocked(const OpId& committed_op_id, ApplyStops stops);
+
+  // Resumes a postponed apply on a follower: applies pending operations up to the highest op id
+  // passed to AdvanceCommittedOpIdUnlocked. Returns false on a leader, which applies only in the
+  // majority replicated update, so the caller has to repeat that update.
+  bool ResumeApplyOnFollower();
+
+  // Sets the function that ConsensusContext::PostponeApply calls to resume applying.
+  void SetResumeApplyUnlocked(ResumeApplyFunc resume);
 
   // Initializes the committed index.
   // Function checks that we are in initial state, then updates committed index.
@@ -493,8 +506,7 @@ class ReplicaState {
 
   // Apply pending operations beginning at iter up to and including committed_op_id.
   // Updates last_committed_op_id_ to committed_op_id.
-  Status ApplyPendingOperationsUnlocked(
-      const yb::OpId& committed_op_id, CouldStop could_stop);
+  Status ApplyPendingOperationsUnlocked(const OpId& committed_op_id, ApplyStops stops);
 
   void SetLastCommittedIndexUnlocked(const yb::OpId& committed_op_id);
 
@@ -561,9 +573,15 @@ class ReplicaState {
   // participant strand, because a Raft apply could wait for them under update_lock_.
   std::atomic<OpId> last_committed_op_id_copy_{OpId()};
 
-  // The last operation that ConsensusContext::PostponeApply postponed, and its state.
+  // The last operation that ConsensusContext::PostponeApply postponed, and when it can be applied.
   OpId postponed_op_id_;
-  PostponedApplyPtr postponed_apply_;
+  std::future<void> postponed_apply_;
+  ResumeApplyFunc resume_apply_;
+
+  // The highest op id passed to AdvanceCommittedOpIdUnlocked with ApplyStop::kPostpone: the Raft
+  // commit index, capped by the last received op id on followers. Applying stops before it when an
+  // operation is postponed.
+  OpId apply_target_op_id_;
 
   // If set, a leader election is pending upon the specific op id commitment to this peer's log.
   OpId pending_election_opid_;

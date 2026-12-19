@@ -19,6 +19,10 @@
 #include "yb/integration-tests/mini_cluster.h"
 #include "yb/master/master_backup.proxy.h"
 #include "yb/rpc/proxy.h"
+
+#include "yb/tablet/tablet_fwd.h"
+
+#include "yb/util/countdown_latch.h"
 #include "yb/util/net/net_fwd.h"
 #include "yb/util/net/net_util.h"
 #include "yb/util/tsan_util.h"
@@ -152,6 +156,27 @@ class SnapshotTestUtil {
 
   rpc::ProxyCache* proxy_cache_;
   MiniClusterBase* cluster_;
+};
+
+// Intercepts the first flush of the tablet for a snapshot. Uses the global SyncPoint, so only one
+// can exist at a time.
+class SnapshotFlushInterceptor {
+ public:
+  // Holds the flush until Release.
+  explicit SnapshotFlushInterceptor(const tablet::Tablet* tablet);
+  // Fails the flush with failure.
+  SnapshotFlushInterceptor(const tablet::Tablet* tablet, Status failure);
+  ~SnapshotFlushInterceptor();
+
+  Status WaitIntercepted(MonoDelta timeout);
+  void Release();
+
+ private:
+  const tablet::Tablet* const tablet_;
+  const Status failure_;
+  std::atomic<bool> taken_{false};
+  CountDownLatch intercepted_{1};
+  CountDownLatch released_{1};
 };
 
 } // namespace client

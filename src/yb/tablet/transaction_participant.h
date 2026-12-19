@@ -28,7 +28,6 @@
 #include "yb/common/opid.pb.h"
 #include "yb/common/transaction.h"
 
-#include "yb/consensus/consensus_fwd.h"
 
 #include "yb/docdb/docdb_fwd.h"
 #include "yb/docdb/storage_set.h"
@@ -223,19 +222,12 @@ class TransactionParticipant : public TransactionStatusManager {
   Status ResolveIntents(
       HybridTime resolve_at, CoarseTimePoint deadline, WaitForApply wait_for_apply);
 
-  // Returns non-null if WaitForPendingApplies(commit_ht) could wait: transactions are still being
-  // loaded, or one with local commit time <= commit_ht is still writing its intents to regular DB.
-  // Called for a snapshot operation after the operations preceding it are applied, and gets the
-  // result of the previous call for it.
-  consensus::PostponedApplyPtr PostponeForPendingApplies(
-      HybridTime commit_ht, consensus::PostponedApplyPtr postponed);
-
   // Waits until transactions with local commit time <= commit_ht have all their intents written to
   // regular DB. During bootstrap, when apply tasks do not run yet, writes them on the calling
   // thread. Fails if transactions could not be loaded or shutdown has started.
-  // Called by a Raft apply under ReplicaState's lock, or during bootstrap, so shutdown waits for
-  // it, and tasks on the participant strand must not block on that apply, e.g. by taking the lock
-  // or waiting for safe time.
+  // Called by TabletPeer::PostponeApply's task, by a Raft apply under ReplicaState's lock, or
+  // during bootstrap. Tasks on the participant strand must not block on that apply, e.g. by taking
+  // the lock or waiting for safe time.
   Status WaitForPendingApplies(HybridTime commit_ht);
 
   // Attempts to abort all transactions that started prior to cutoff time.

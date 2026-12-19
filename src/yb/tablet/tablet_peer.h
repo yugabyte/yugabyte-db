@@ -179,6 +179,7 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
       TabletSplitter* tablet_splitter,
       const PersistenceGate* persistence_gate,
       const YsqlLeaseCheckFunc* ysql_lease_check,
+      ThreadPool* snapshot_flush_pool,
       const std::shared_future<client::YBClient*>& client_future);
 
   ~TabletPeer() override;
@@ -295,9 +296,11 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
 
   bool AreWritesStopped() override;
 
-  consensus::PostponedApplyPtr PostponeApply(
+  std::future<void> PostponeApply(
       const consensus::LWReplicateMsg& replicate_msg,
-      consensus::PostponedApplyPtr postponed) override;
+      const consensus::ResumeApplyFunc& resume) override;
+
+  bool PostponeApplyOnLeader() override;
 
   // Returns valid shared pointer to the consensus. Returns a not OK status if the consensus is not
   // in a valid state or a peer is not running (shutting down or shut down).
@@ -747,6 +750,10 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
   const PersistenceGate* const persistence_gate_;
 
   const YsqlLeaseCheckFunc* const ysql_lease_check_;
+
+  // Waits for pending applies and flushes the tablet before an operation that creates a checkpoint
+  // is applied, see PostponeApply. Null if such operations are not postponed.
+  ThreadPool* const snapshot_flush_pool_;
 
   std::shared_future<client::YBClient*> client_future_;
   mutable std::atomic<client::YBClient*> client_cache_{nullptr};

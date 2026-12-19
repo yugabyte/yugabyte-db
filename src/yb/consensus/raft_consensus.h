@@ -733,6 +733,12 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   // being shut down).
   void ReportFailureDetectedTask();
 
+  // Submits ResumeApplyTask() to a thread pool.
+  void ResumeApply();
+
+  // Applies operations after a postponed one, see ConsensusContext::PostponeApply.
+  void ResumeApplyTask();
+
   // OK unless a live PRE_VOTER/PRE_OBSERVER is in the active or committed config.
   // Unreachable transitioning peers (follower_unavailable_considered_failed_sec) do not count.
   Status CheckNoLiveServersInTransitionUnlocked();

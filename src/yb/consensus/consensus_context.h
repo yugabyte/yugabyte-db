@@ -13,6 +13,8 @@
 
 #pragma once
 
+#include <future>
+
 #include "yb/common/common_fwd.h"
 
 #include "yb/consensus/consensus_fwd.h"
@@ -22,12 +24,6 @@
 
 namespace yb {
 namespace consensus {
-
-// State that ConsensusContext::PostponeApply keeps for the operation it postponed.
-class PostponedApply {
- public:
-  virtual ~PostponedApply() = default;
-};
 
 class ConsensusContext {
  public:
@@ -61,12 +57,15 @@ class ConsensusContext {
   // when a DB is stalled. See #30728.
   virtual bool AreWritesStopped() = 0;
 
-  // Returns non-null if a follower should postpone applying the non-write operation, without
-  // holding ReplicaState's lock, until a later update from the leader. The result is passed back to
-  // the next call for the same operation. Leaders do not postpone.
-  // Called under ReplicaState's lock, so it must not block.
-  virtual PostponedApplyPtr PostponeApply(
-      const LWReplicateMsg& replicate_msg, PostponedApplyPtr postponed) = 0;
+  // Returns a valid future if the replica should postpone applying the non-write operation, without
+  // holding ReplicaState's lock, until the future is ready. The context calls resume after making
+  // it ready. Called once for the operation, under ReplicaState's lock, so it must not block, and
+  // must not call resume inline.
+  virtual std::future<void> PostponeApply(
+      const LWReplicateMsg& replicate_msg, const ResumeApplyFunc& resume) = 0;
+
+  // Whether a leader postpones as PostponeApply says. Otherwise only followers postpone.
+  virtual bool PostponeApplyOnLeader() = 0;
 
   // Performs steps to prepare request for peer.
   // For instance it could enqueue some operations to the Raft.

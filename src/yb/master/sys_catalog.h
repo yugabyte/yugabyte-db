@@ -507,6 +507,10 @@ class SysCatalogTable {
 
   std::unique_ptr<ThreadPool> snapshot_cleanup_pool_;
 
+  // Waits for pending applies and flushes the tablet before it applies an operation that creates a
+  // checkpoint, see TabletPeer::PostponeApply.
+  std::unique_ptr<ThreadPool> snapshot_flush_pool_;
+
   // Thread pool for preparing transactions, shared between all tablets.
   std::unique_ptr<ThreadPool> tablet_prepare_pool_;
 

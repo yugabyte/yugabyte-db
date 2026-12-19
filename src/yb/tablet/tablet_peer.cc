@@ -132,6 +132,13 @@ DEFINE_RUNTIME_int32(quiescent_tablet_idle_sec, 24 * 60 * 60,
     "A tablet enters the quiescent mode after nothing was appended to its log for this many "
     "seconds. 0 disables entering the mode.");
 
+DEFINE_RUNTIME_bool(snapshot_postpone_apply_for_flush, true,
+    "Flush a tablet in the background before applying an operation that creates a checkpoint of "
+    "it, such as a snapshot, while applying that operation and the following ones is postponed, "
+    "on the leader too. Otherwise only followers postpone, to wait for pending transaction "
+    "applies, and the apply flushes while holding the Raft lock of the tablet. Works only when "
+    "snapshot_wait_for_pending_applies is set.");
+
 DECLARE_bool(snapshot_wait_for_pending_applies);
 DECLARE_int32(ysql_transaction_abort_timeout_ms);
 
@@ -195,6 +202,7 @@ TabletPeer::TabletPeer(
     TabletSplitter* tablet_splitter,
     const PersistenceGate* persistence_gate,
     const YsqlLeaseCheckFunc* ysql_lease_check,
+    ThreadPool* snapshot_flush_pool,
     const std::shared_future<client::YBClient*>& client_future)
     : meta_(meta),
       tablet_id_(meta->raft_group_id()),
@@ -211,6 +219,7 @@ TabletPeer::TabletPeer(
       tablet_splitter_(tablet_splitter),
       persistence_gate_(persistence_gate),
       ysql_lease_check_(ysql_lease_check),
+      snapshot_flush_pool_(snapshot_flush_pool),
       client_future_(client_future),
       data_disk_space_checker_(meta->fs_manager()->env(), meta->data_root_dir()) {}
 
@@ -1916,13 +1925,30 @@ bool TabletPeer::ShouldApplyWrite() {
   return tablet_->ShouldApplyWrite();
 }
 
-consensus::PostponedApplyPtr TabletPeer::PostponeApply(
-    const consensus::LWReplicateMsg& replicate_msg, consensus::PostponedApplyPtr postponed) {
-  if (!FLAGS_snapshot_wait_for_pending_applies) {
-    return nullptr;
+namespace {
+
+YB_STRONGLY_TYPED_BOOL(FlushTablet);
+
+// Does without ReplicaState's lock what TabletSnapshots::Create would do under it.
+Status PrepareCheckpoint(Tablet& tablet, HybridTime snapshot_hybrid_time, FlushTablet flush) {
+  if (auto* participant = tablet.transaction_participant()) {
+    RETURN_NOT_OK(participant->WaitForPendingApplies(snapshot_hybrid_time));
   }
-  // Operations that create a checkpoint with TabletSnapshots::Create, which would otherwise wait
-  // for these applies under ReplicaState's lock.
+  if (!flush) {
+    return Status::OK();
+  }
+  return tablet.Flush(
+      FlushMode::kSync, FlushFlags::kAllDbs, rocksdb::FlushReason::kSnapshotCreation);
+}
+
+} // namespace
+
+std::future<void> TabletPeer::PostponeApply(
+    const consensus::LWReplicateMsg& replicate_msg, const consensus::ResumeApplyFunc& resume) {
+  if (!FLAGS_snapshot_wait_for_pending_applies || !snapshot_flush_pool_) {
+    return {};
+  }
+  // Operations that create a checkpoint with TabletSnapshots::Create.
   HybridTime snapshot_hybrid_time;
   switch (replicate_msg.op_type()) {
     case consensus::SNAPSHOT_OP: {
@@ -1943,11 +1969,34 @@ consensus::PostponedApplyPtr TabletPeer::PostponeApply(
     default:
       break;
   }
-  auto* participant = tablet_->transaction_participant();
-  if (!snapshot_hybrid_time || !participant) {
-    return nullptr;
+  if (!snapshot_hybrid_time) {
+    return {};
   }
-  return participant->PostponeForPendingApplies(snapshot_hybrid_time, std::move(postponed));
+  // Shared, because SubmitFunc copies the task. A task dropped at shutdown breaks the promise,
+  // which also makes the future ready.
+  auto prepared = std::make_shared<std::promise<void>>();
+  auto result = prepared->get_future();
+  auto status = snapshot_flush_pool_->SubmitFunc(
+      [tablet = tablet_, snapshot_hybrid_time,
+       flush = FlushTablet(FLAGS_snapshot_postpone_apply_for_flush), prepared, resume,
+       log_prefix = LogPrefix()] {
+    // TabletSnapshots::Create waits and flushes again, so a failure is not fatal.
+    WARN_NOT_OK(
+        PrepareCheckpoint(*tablet, snapshot_hybrid_time, flush),
+        log_prefix + "Failed to prepare checkpoint");
+    prepared->set_value();
+    resume();
+  });
+  if (!status.ok()) {
+    LOG_WITH_PREFIX(WARNING) << "Failed to postpone "
+                             << OperationType_Name(replicate_msg.op_type()) << ": " << status;
+    return {};
+  }
+  return result;
+}
+
+bool TabletPeer::PostponeApplyOnLeader() {
+  return FLAGS_snapshot_postpone_apply_for_flush;
 }
 
 bool TabletPeer::AreWritesStopped() {

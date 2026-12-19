@@ -218,6 +218,9 @@ Status SysCatalogTable::Start(ElectedLeaderCallback leader_cb) {
                     .set_min_threads(1)
                     .set_max_threads(FLAGS_snapshot_cleanup_pool_size)
                     .Build(&snapshot_cleanup_pool_));
+  // One sys catalog tablet, so one task at a time.
+  RETURN_NOT_OK(
+      ThreadPoolBuilder("snapshot-flush").set_max_threads(1).Build(&snapshot_flush_pool_));
   RETURN_NOT_OK(ThreadPoolBuilder("prepare").set_min_threads(1).Build(&tablet_prepare_pool_));
   RETURN_NOT_OK(ThreadPoolBuilder("append").set_min_threads(1).Build(&append_pool_));
   RETURN_NOT_OK(ThreadPoolBuilder("log-sync").set_min_threads(1).Build(&log_sync_pool_));
@@ -266,6 +269,8 @@ void SysCatalogTable::CompleteShutdown() {
     return;
   }
 
+  // Before the tablet peer completes its shutdown, so no task runs on it.
+  snapshot_flush_pool_->Shutdown();
   auto peer = tablet_peer();
   if (peer) {
     peer->CompleteShutdown();
@@ -599,6 +604,7 @@ Status SysCatalogTable::GoIntoShellMode() {
   inform_removed_master_pool_.reset();
   raft_pool_.reset();
   snapshot_cleanup_pool_.reset();
+  snapshot_flush_pool_.reset();
   tablet_prepare_pool_.reset();
 
   return Status::OK();
@@ -630,7 +636,7 @@ void SysCatalogTable::SetupTabletPeer(const scoped_refptr<tablet::RaftGroupMetad
       metadata->fs_manager()->uuid(),
       Bind(&SysCatalogTable::SysCatalogStateChanged, Unretained(this), metadata->raft_group_id()),
       metric_registry_, /*tablet_splitter=*/nullptr, persistence_gate_.get(),
-      /*ysql_lease_check=*/nullptr, master_->client_future());
+      /*ysql_lease_check=*/nullptr, snapshot_flush_pool_.get(), master_->client_future());
 
   leader_cb_term_ = -1;
   std::atomic_store(&tablet_peer_, tablet_peer);
