@@ -2164,6 +2164,14 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           "List of operations that use capacity reservation in gcp",
           ConfDataType.StringListType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<List> capacityReservationOperationsOci =
+      new ConfKeyInfo<>(
+          "yb.task.capacity_reservation_supported_operations_oci",
+          ScopeType.GLOBAL,
+          "Capacity reservations operations for oci",
+          "List of operations that use capacity reservation in oci",
+          ConfDataType.StringListType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Boolean> verifyGFlagsOnNodeDuringUpgrade =
       new ConfKeyInfo<>(
           "yb.task.verify_gflags_on_node",
@@ -2514,6 +2522,23 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           "Time to live for AWS capacity reservation",
           "Time to live for AWS capacity reservation. Reservations are created with a limited"
               + " end date so AWS auto-releases them after this duration.",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Duration> ociCapacityReservationTimeout =
+      new ConfKeyInfo<>(
+          "yb.task.capacity_reservation.oci_timeout",
+          ScopeType.GLOBAL,
+          "Timeout for OCI capacity reservation operations",
+          "Maximum time to wait for an OCI capacity reservation to become active, or to be"
+              + " detached from its instances and deleted.",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Duration> ociCapacityReservationPollInterval =
+      new ConfKeyInfo<>(
+          "yb.task.capacity_reservation.oci_poll_interval",
+          ScopeType.GLOBAL,
+          "Poll interval for OCI capacity reservation state",
+          "Interval between polls of OCI capacity reservation state",
           ConfDataType.DurationType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Integer> paMemoryPerNodeAdvancedObservabilityMb =

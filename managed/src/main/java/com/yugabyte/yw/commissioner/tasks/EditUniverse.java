@@ -109,6 +109,10 @@ public class EditUniverse extends EditUniverseTaskBase {
     if (isFirstTry()) {
       configureTaskParams(universe, false /* moveMastersFirst */);
     }
+    validateOciCapacityReservationInstanceTypes(
+        universe,
+        PlacementInfoUtil.getNodesToProvision(taskParams().nodeDetailsSet),
+        CapacityReservationUtil.OperationType.EDIT);
     createComprehensivePrecheckTasks(universe);
     if (universe.getUniverseDetails().getPrimaryCluster().isGeoPartitioned()
         && universe.getUniverseDetails().getPrimaryCluster().userIntent.enableYSQL) {

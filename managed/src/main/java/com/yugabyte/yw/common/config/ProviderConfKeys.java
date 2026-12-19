@@ -648,6 +648,14 @@ public class ProviderConfKeys extends RuntimeConfigKeysModule {
           "Enable capacity reservations for GCP for tasks that need new nodes",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Boolean> enableCapacityReservationOci =
+      new ConfKeyInfo<>(
+          "yb.task.enable_capacity_reservation_oci",
+          ScopeType.PROVIDER,
+          "Enable capacity reservations for OCI",
+          "Enable capacity reservations for OCI for tasks that need new nodes",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<String> ybUserHomeOverride =
       new ConfKeyInfo<>(
           "yb.internal.yb_user_home_override",
