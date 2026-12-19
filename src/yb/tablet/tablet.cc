@@ -2336,7 +2336,7 @@ Status Tablet::ApplyOperation(
   auto batch_hybrid_time = operation.hybrid_time();
 
   docdb::ConsensusFrontiers frontiers;
-  // The frontier starts at the local Raft time. The largest must stay there, since bootstrap
+  // The frontier starts at the batch hybrid time. The largest must stay there, since bootstrap
   // takes the max committed hybrid time from it. NonTransactionalBatchWriter lowers the smallest
   // to the time the records are written at.
   InitFrontiers(
@@ -7586,7 +7586,8 @@ docdb::CompactionHybridTimeConstraints Tablet::CompactionHybridTimeConstraints(
       continue;
     }
     auto& smallest = down_cast<docdb::ConsensusFrontier&>(*file->smallest.user_frontier);
-    // Hybrid time is defined by Raft hybrid time and commit hybrid time of all records.
+    // Hybrid time is defined by Raft hybrid time and commit hybrid time of all records, and for
+    // the smallest also by the external hybrid time of index backfill and xCluster records.
     result.input_min = std::min(result.input_min, smallest.hybrid_time());
     auto& largest = down_cast<docdb::ConsensusFrontier&>(*file->largest.user_frontier);
     result.input_max = std::max(result.input_max, largest.hybrid_time());

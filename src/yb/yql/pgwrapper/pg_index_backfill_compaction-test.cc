@@ -79,13 +79,13 @@ TEST_F(PgIndexBackfillCompactionTest, DeleteMarkersOutliveBackfilledEntries) {
   // DoBackfill only runs once the read time is chosen, so the DML below is above it.
   RegexWaiterLogSink backfill_blocked(".*Blocking DoBackfill.*");
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_block_do_backfill) = true;
-  // Runs before the holder joins the CREATE INDEX thread, so an assertion that fires while the
-  // backfill is blocked fails the test instead of hanging it.
+  Status create_index_status;
+  TestThreadHolder thread_holder;
+  // Declared after the holder, so it runs before the holder joins the CREATE INDEX thread: an
+  // assertion that fires while the backfill is blocked fails the test instead of hanging it.
   auto backfill_unblocker_guard = ScopeExit([] {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_block_do_backfill) = false;
   });
-  Status create_index_status;
-  TestThreadHolder thread_holder;
   thread_holder.AddThreadFunctor([this, &create_index_status] {
     auto index_conn = ASSERT_RESULT(Connect());
     create_index_status = index_conn.Execute("CREATE INDEX idx ON t (v ASC)");
@@ -100,6 +100,14 @@ TEST_F(PgIndexBackfillCompactionTest, DeleteMarkersOutliveBackfilledEntries) {
   ASSERT_EQ(peers.size(), 1);
   auto tablet = ASSERT_RESULT(peers[0]->shared_tablet());
   auto* db = tablet->regular_db();
+  // A transaction counts as running until it is applied, and the flushes below must hold the
+  // applied records.
+  auto wait_for_applies = [&tablet] {
+    return WaitFor([&tablet] {
+      return tablet->transaction_participant()->MinRunningHybridTime() == HybridTime::kMax;
+    }, 30s * kTimeMultiplier, "No running transactions on the index tablet");
+  };
+  ASSERT_OK(wait_for_applies());
   const auto after_dml = tablet->clock()->Now();
 
   // Older file: the delete markers.
@@ -118,21 +126,24 @@ TEST_F(PgIndexBackfillCompactionTest, DeleteMarkersOutliveBackfilledEntries) {
   auto files = db->GetLiveFilesMetaData();
   ASSERT_EQ(files.size(), 2);
   std::ranges::sort(files, std::less<>(), &rocksdb::LiveFileMetaData::name_id);
+  const auto marker_file_id = files.front().name_id;
   const auto& backfilled_file = files.back();
-  EXPECT_LT(
+  ASSERT_LT(
       down_cast<docdb::ConsensusFrontier&>(*backfilled_file.smallest.user_frontier).hybrid_time(),
       after_dml);
 
-  ASSERT_OK(WaitFor([&tablet] {
-    return tablet->transaction_participant()->MinRunningHybridTime() == HybridTime::kMax;
-  }, 30s * kTimeMultiplier, "No running transactions"));
+  ASSERT_OK(wait_for_applies());
 
   // Compact the older file alone, as the size-limited post-split compaction does.
   rocksdb::CompactRangeOptions options;
   options.input_size_limit_per_job = 1;
   options.file_number_upper_bound = backfilled_file.name_id;
   ASSERT_OK(db->CompactRange(options, /* begin= */ nullptr, /* end= */ nullptr));
-  ASSERT_EQ(db->GetLiveFilesMetaData().size(), 2);
+  files = db->GetLiveFilesMetaData();
+  ASSERT_EQ(files.size(), 2);
+  ASSERT_TRUE(std::ranges::none_of(files, [marker_file_id](const auto& file) {
+    return file.name_id == marker_file_id;
+  })) << "The compaction did not rewrite the file holding the delete markers";
 
   const auto query = "/*+ IndexOnlyScan(t idx) */ SELECT count(*) FROM t WHERE v > 0";
   ASSERT_TRUE(ASSERT_RESULT(conn.HasIndexScan(query)));
