@@ -55,6 +55,7 @@ set(TABLET_SRCS
   preparer.cc
   remove_intents_task.cc
   restore_util.cc
+  running_requests_shard.cc
   running_transaction.cc
   tablet.cc
   tablet_bootstrap.cc
