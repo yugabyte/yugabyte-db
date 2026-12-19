@@ -846,19 +846,30 @@ public class HealthChecker {
   }
 
   public void checkSingleUniverse(CheckSingleUniverseParams params) {
+    boolean metricsProcessed = false;
+    try {
+      metricsProcessed = runSingleUniverseCheck(params);
+    } finally {
+      if (!metricsProcessed) {
+        clearYbControllerProcessCount(params.customer, params.universe);
+      }
+    }
+  }
+
+  // Returns false when it stops before processing the nodes' metrics.
+  private boolean runSingleUniverseCheck(CheckSingleUniverseParams params) {
     // Validate universe data and make sure nothing is in progress.
     UniverseDefinitionTaskParams details = params.universe.getUniverseDetails();
     if (details == null) {
       log.warn(
           "Skipping universe " + params.universe.getName() + " due to invalid details json...");
       setHealthCheckFailedMetric(params.customer, params.universe);
-      return;
+      return false;
     }
     if (details.universePaused) {
       log.warn(
           "Skipping universe " + params.universe.getName() + " as it is in the paused state...");
-      clearYbControllerProcessCount(params.customer, params.universe);
-      return;
+      return false;
     }
     boolean universeBusyByTask = details.isUniverseBusyByTask();
     if (universeBusyByTask) {
@@ -901,7 +912,7 @@ public class HealthChecker {
           if (!universeBusyByTask) {
             setHealthCheckFailedMetric(params.customer, params.universe);
           }
-          return;
+          return false;
         }
       }
       List<NodeDetails> sortedDetails =
@@ -941,7 +952,7 @@ public class HealthChecker {
             setHealthCheckFailedMetric(params.customer, params.universe);
           }
 
-          return;
+          return false;
         }
         NodeInstance nodeInstance = nodeInstanceMap.get(nodeDetails.getNodeUuid());
         String nodeIdentifier = StringUtils.EMPTY;
@@ -1086,8 +1097,7 @@ public class HealthChecker {
     // Exit without calling script if the universe is in the "updating" state.
     // Doing the check before the Python script is executed.
     if (!canHealthCheckUniverse(params.universe.getUniverseUUID()) || isShutdown()) {
-      clearYbControllerProcessCount(params.customer, params.universe);
-      return;
+      return false;
     }
 
     List<NodeData> nodeReports = checkNodes(params, nodeMetadata);
@@ -1106,8 +1116,7 @@ public class HealthChecker {
     // It is not needed to analyze results if the universe has the "update in
     // progress" state.
     if (!canHealthCheckUniverse(params.universe.getUniverseUUID()) || isShutdown()) {
-      clearYbControllerProcessCount(params.customer, params.universe);
-      return;
+      return false;
     }
 
     long durationMs = System.currentTimeMillis() - startTime.getTime();
@@ -1149,6 +1158,7 @@ public class HealthChecker {
 
     metricService.setOkStatusMetric(
         buildMetricTemplate(PlatformMetrics.HEALTH_CHECK_STATUS, params.universe));
+    return true;
   }
 
   private void addUnexpectedServersChecks(
@@ -1641,9 +1651,10 @@ public class HealthChecker {
     long uploadId;
   }
 
-  // The extra YB-Controller alert waits 10 minutes on the stored process count. A skipped check
-  // stores nothing new, so a count from before the skip would outlast the wait and fire for a
-  // duplicate that may be gone.
+  // The extra YB-Controller alert waits 10 minutes on the stored process count. A check that stops
+  // before processing metrics (paused universe, a task holding it, a node not yet provisioned)
+  // stores nothing new, so a count from before it would outlast the wait and fire for a duplicate
+  // that may be gone.
   private void clearYbControllerProcessCount(Customer customer, Universe universe) {
     metricService.delete(
         MetricFilter.builder()

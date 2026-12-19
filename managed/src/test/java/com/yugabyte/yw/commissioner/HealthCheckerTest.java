@@ -891,6 +891,26 @@ public class HealthCheckerTest extends FakeDBApplication {
     assertThat(ybControllerProcessCounts(u), hasSize(0));
   }
 
+  @Test
+  public void testCheckSingleUniverse_BusyWithUnprovisionedNodeClearsYbControllerProcessCount() {
+    Universe u = setupUniverse("test");
+    UniverseDefinitionTaskParams details = u.getUniverseDetails();
+    details.updateInProgress = true;
+    details.updatingTask = TaskType.AddNodeToUniverse;
+    NodeDetails nd = new NodeDetails();
+    nd.nodeName = "being-added";
+    nd.placementUuid = details.clusters.get(0).uuid;
+    nd.cloudInfo = new CloudSpecificInfo();
+    details.nodeDetailsSet.add(nd);
+    saveYbControllerProcessCount(u, 2);
+
+    // The node being added has no IP yet, so the check stops without a report, and without the
+    // health-check-failed metric that would otherwise clean the stored count.
+    runHealthCheck(u);
+
+    assertThat(ybControllerProcessCounts(u), hasSize(0));
+  }
+
   private void saveYbControllerProcessCount(Universe u, double value) {
     metricService.setMetric(
         new Metric()
