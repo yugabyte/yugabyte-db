@@ -31,6 +31,9 @@
 #include "utils/syscache.h"
 #include "utils/typcache.h"
 
+/* YB includes */
+#include "pg_yb_utils.h"
+
 
 static MemoryContext LogicalRepRelMapContext = NULL;
 
@@ -311,6 +314,10 @@ logicalrep_rel_mark_updatable(LogicalRepRelMapEntry *entry)
 	LogicalRepRelation *remoterel = &entry->remoterel;
 	int			i;
 
+	/* YB: attribute bitmaps start at YBGetFirstLowInvalidAttributeNumber */
+	AttrNumber	yb_attr_offset =
+		YBGetFirstLowInvalidAttributeNumber(entry->localrel);
+
 	entry->updatable = true;
 
 	idkey = RelationGetIndexAttrBitmap(entry->localrel,
@@ -332,7 +339,7 @@ logicalrep_rel_mark_updatable(LogicalRepRelMapEntry *entry)
 	i = -1;
 	while ((i = bms_next_member(idkey, i)) >= 0)
 	{
-		int			attnum = i + FirstLowInvalidHeapAttributeNumber;
+		int			attnum = i + yb_attr_offset;
 
 		if (!AttrNumberIsForUserDefinedAttr(attnum))
 			ereport(ERROR,

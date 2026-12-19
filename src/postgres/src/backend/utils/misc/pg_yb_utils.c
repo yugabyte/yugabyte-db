@@ -793,6 +793,54 @@ YBRelHasOldRowTriggers(Relation rel, CmdType operation)
 			trigdesc->trig_delete_old_table);
 }
 
+/*
+ * As YBRelHasOldRowTriggers, but counting only the row triggers that fire
+ * under the current session_replication_role, by the test TriggerEnabled
+ * makes first.  A trigger with a column list or a WHEN clause counts as firing.
+ * Transition tables are not looked at: the caller, the apply worker, has none.
+ *
+ * Not folded into YBRelHasOldRowTriggers, which the planner uses: a cached plan
+ * can outlive a change of session_replication_role.
+ */
+bool
+YbRelHasFiringOldRowTriggers(Relation rel, CmdType operation)
+{
+	TriggerDesc *trigdesc = rel->trigdesc;
+	int16		events;
+
+	if (!trigdesc)
+		return false;
+
+	if (operation == CMD_DELETE)
+		events = TRIGGER_TYPE_DELETE;
+	else if (operation == CMD_UPDATE)
+	{
+		events = TRIGGER_TYPE_UPDATE;
+		/* A cross-partition UPDATE is a DELETE plus an INSERT on the leaves. */
+		if (rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE ||
+			rel->rd_rel->relispartition)
+			events |= TRIGGER_TYPE_DELETE;
+	}
+	else
+		return false;
+
+	for (int i = 0; i < trigdesc->numtriggers; i++)
+	{
+		Trigger    *trigger = &trigdesc->triggers[i];
+
+		if (!TRIGGER_FOR_ROW(trigger->tgtype) ||
+			(trigger->tgtype & events) == 0 ||
+			trigger->tgenabled == TRIGGER_DISABLED)
+			continue;
+
+		if (SessionReplicationRole == SESSION_REPLICATION_ROLE_REPLICA ?
+			trigger->tgenabled != TRIGGER_FIRES_ON_ORIGIN :
+			trigger->tgenabled != TRIGGER_FIRES_ON_REPLICA)
+			return true;
+	}
+	return false;
+}
+
 bool
 YbIsDatabaseColocated(Oid dbid, bool *legacy_colocated_database)
 {
@@ -2525,6 +2573,8 @@ bool		yb_whitelist_extra_stmts_for_pl_speculative_execution = false;
  */
 
 bool		yb_debug_log_docdb_error_backtrace = false;
+
+bool		yb_keep_docdb_error_context = false;
 
 bool		yb_debug_original_backtrace_format = false;
 
@@ -11647,7 +11697,7 @@ HandleYBStatusAtErrorLevelImpl(YbcStatus status, int elevel, const char *text_do
 		YBCFreeStatus(status);
 		yb_errapply_yb_status(&status_data, 1);
 		errcode(pg_err_code);
-		errhidecontext(true);
+		errhidecontext(!yb_keep_docdb_error_context);
 		if (yb_debug_log_docdb_error_backtrace)
 			errbacktrace();
 		errfinish(filename, lineno, funcname);
