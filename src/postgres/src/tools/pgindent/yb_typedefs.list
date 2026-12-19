@@ -103,6 +103,7 @@ YbFKTriggerScanDescData
 YbFKTriggerVTable
 YbFetchKeysParam
 YbFetchStatus
+YbFilterStage
 YbFlushTupleFn_t
 YbForceParallel
 YbFreeBatchFn_t
