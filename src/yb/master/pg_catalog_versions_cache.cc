@@ -97,6 +97,14 @@ bool PgCatalogVersionsCache::Install(
   return true;
 }
 
+std::optional<uint64_t> PgCatalogVersionsCache::Fingerprint() const {
+  SharedLock lock(mutex_);
+  if (!versions_) {
+    return std::nullopt;
+  }
+  return fingerprint_;
+}
+
 bool PgCatalogVersionsCache::GetAll(
     DbOidToCatalogVersionMap* versions, uint64_t* fingerprint, HybridTime* read_ht) const {
   SharedLock lock(mutex_);

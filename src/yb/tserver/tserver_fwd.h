@@ -41,6 +41,7 @@ namespace tserver {
 
 class DbServerBase;
 class Heartbeater;
+class LocalCatalogCopy;
 class LocalTabletServer;
 class MetricsSnapshotter;
 class PgClientServiceMockImpl;

@@ -27,12 +27,16 @@
 #include "yb/common/hybrid_time.h"
 #include "yb/common/opid.h"
 
+#include "yb/consensus/consensus_fwd.h"
+
 #include "yb/gutil/ref_counted.h"
 #include "yb/gutil/thread_annotations.h"
 
 #include "yb/master/master_fwd.h"
 
 #include "yb/server/server_fwd.h"
+
+#include "yb/tablet/tablet_fwd.h"
 
 #include "yb/util/mem_tracker_fwd.h"
 #include "yb/util/metrics_fwd.h"
@@ -69,6 +73,45 @@ class SysCatalogPusher {
   // a version-incrementing DDL, which without object locking is the only repair for a lost release,
   // and tservers that wait for their copy to reach a time.
   void RequestCycle();
+
+  // What a lock release is gated on: every catalog transaction committed at or before safe_time
+  // is in the WAL at or before end_index, as certified by this master in term.
+  struct ReleaseCertificate {
+    HybridTime safe_time;
+    int64_t end_index;
+    int64_t term;
+    std::shared_ptr<tablet::TabletPeer> tablet_peer;
+    std::shared_ptr<consensus::RaftConsensus> consensus;
+  };
+  using ReleaseCertificatePtr = std::shared_ptr<const ReleaseCertificate>;
+  using ReleaseCertificateCallback = std::function<void(Result<ReleaseCertificatePtr>)>;
+
+  // Whether lock releases that carry catalog versions are gated on the copies. They are not while
+  // the YSQL lease or invalidation messages are off, as no cycle pushes then. A pusher that has
+  // shut down still gates them: their certification fails and nothing is sent, as on a master that
+  // is not the leader.
+  bool GatesReleases() const;
+
+  // Counts a release that carried catalog versions but was sent without a gate.
+  void NoteUngatedRelease();
+
+  // Certifies a safe time at or above min_safe_time and runs the callback with it, on the
+  // certifier thread, or with the error that stopped it. Requests that arrive while a
+  // certification runs share the next one. A failure requests a push cycle.
+  void CertifyForRelease(HybridTime min_safe_time, ReleaseCertificateCallback callback);
+
+  // A serialized tserver::LocalCatalogChangesPB with the whole pages, at most budget bytes in all,
+  // that take the tserver's copy from its last known position to the certificate's end. Empty when
+  // the position is unknown under this lease epoch and term, the copy needs a reseed, the first
+  // page is over the budget, or the pages cannot be built by the deadline.
+  std::string BuildReleasePages(
+      const ReleaseCertificate& certificate, const std::string& ts_uuid, uint64_t lease_epoch,
+      size_t budget, CoarseTimePoint deadline);
+
+  // Records the position and safe time a tserver's copy answered a lock release with.
+  void NoteReleaseAnswer(
+      const std::string& ts_uuid, uint64_t lease_epoch, int64_t term, const OpId& position,
+      HybridTime safe_time);
 
   struct PushCycleResult {
     // The certified safe time and position of the cycle.
@@ -128,8 +171,11 @@ class SysCatalogPusher {
   struct Batch;
   struct CycleState;
   class RunThread;
+  struct CertifyRequest;
+  struct BuiltPages;
 
   void Run();
+  void RunCertifier();
   // Waits for the timeout, returning false if the pusher is shutting down.
   bool WaitUnlessClosing(std::chrono::milliseconds timeout);
 
@@ -152,12 +198,21 @@ class SysCatalogPusher {
   // Certifies the safe time S and end index E of a cycle. Returns nullopt when the leader term
   // changed meanwhile.
   Result<std::optional<Certificate>> Certify(const CycleLeader& leader) REQUIRES(cycle_mutex_);
+  // Certifies a safe time at or above min_allowed and its end index on the given leader term.
+  // Returns nullopt when the term changed meanwhile, and sets changed_term and lease_lapsed, if
+  // given, from the leader state it read. Touches no target state.
+  Result<std::optional<Certificate>> CertifyAt(
+      const std::shared_ptr<tablet::TabletPeer>& tablet_peer, consensus::RaftConsensus& consensus,
+      int64_t term, HybridTime min_allowed, CoarseTimePoint deadline,
+      int64_t* changed_term = nullptr, bool* lease_lapsed = nullptr);
+  // Runs one certification for lock releases.
+  Result<ReleaseCertificatePtr> CertifyRelease(HybridTime min_safe_time);
   // Calls attempt with deadlines of at most kShutdownCheckInterval until it returns true, fails,
   // the deadline passes, or the pusher shuts down. attempt returns false when its deadline passed
   // first.
   Status RetryInSlices(
       CoarseTimePoint deadline, const char* what,
-      const std::function<Result<bool>(CoarseTimePoint)>& attempt) REQUIRES(cycle_mutex_);
+      const std::function<Result<bool>(CoarseTimePoint)>& attempt);
   // Records the leader term, kUnknownTerm when this master is not the leader. On a change, forgets
   // what the copies last answered.
   void NoteLeaderTerm(int64_t term) REQUIRES(cycle_mutex_);
@@ -185,6 +240,21 @@ class SysCatalogPusher {
   void RebuildTargets(CycleState* cycle) REQUIRES(cycle_mutex_);
   // Builds the batch that starts at from, stores it in the cycle and returns it.
   Result<const Batch*> BuildBatch(CycleState* cycle, const OpId& from) REQUIRES(cycle_mutex_);
+  // Builds the pages that take a copy at from toward end_index; the page that reaches it carries
+  // safe_time. A page is sealed once its records reach local_catalog_push_page_bytes, after a
+  // change metadata entry, or before a read that would take it over the RPC size limit. With a
+  // budget of 0 it returns one page; otherwise whole pages of at most budget bytes in all. Pages
+  // carry leader_term and end before a restore of the system catalog. Sets reseed, with no pages,
+  // when the copy cannot be continued from from, as at a restore. Reads end by the deadline.
+  Result<BuiltPages> BuildPages(
+      const std::shared_ptr<tablet::TabletPeer>& tablet_peer, consensus::RaftConsensus& consensus,
+      const OpId& from, int64_t end_index, HybridTime safe_time, int64_t leader_term,
+      size_t budget, CoarseTimePoint deadline);
+  // Records a copy's position, unless a later one is known for the same lease epoch and term.
+  void NotePosition(
+      const std::string& ts_uuid, uint64_t lease_epoch, int64_t term, const OpId& position,
+      HybridTime safe_time) EXCLUDES(positions_mutex_);
+  void ForgetPosition(const std::string& ts_uuid) EXCLUDES(positions_mutex_);
   void Send(CycleState* cycle, Target* target) REQUIRES(cycle_mutex_);
 
   CatalogManager& catalog_manager_;
@@ -196,6 +266,7 @@ class SysCatalogPusher {
   bool closing_ GUARDED_BY(wake_mutex_) = false;
   std::condition_variable wake_cv_;
   bool cycle_requested_ GUARDED_BY(wake_mutex_) = false;
+  std::vector<CertifyRequest> certify_requests_ GUARDED_BY(wake_mutex_);
 
   // Serializes cycles and their state. In production only the pusher thread runs cycles; tests also
   // run and inspect them from their own threads.
@@ -212,12 +283,24 @@ class SysCatalogPusher {
   // position.
   int64_t leader_term_ GUARDED_BY(cycle_mutex_) = OpId::kUnknownTerm;
 
+  // The copies' positions as last answered to a cycle or a lock release, which releases build
+  // their pages from. Cleared when the leader term changes.
+  struct KnownPosition {
+    uint64_t lease_epoch;
+    int64_t term;
+    OpId position;
+    HybridTime safe_time;
+  };
+  std::mutex positions_mutex_;
+  std::unordered_map<std::string, KnownPosition> positions_ GUARDED_BY(positions_mutex_);
+
   std::atomic<int64_t> TEST_resolve_intents_timeouts_{0};
   std::atomic<int64_t> TEST_failed_batch_builds_{0};
 
   // Set by Start, before the pusher is shared, and kept until the pusher is destroyed. Last, so it
   // is destroyed before the members its thread uses.
   std::unique_ptr<RunThread> thread_;
+  std::unique_ptr<RunThread> certifier_thread_;
 };
 
 }  // namespace yb::master
