@@ -81,9 +81,13 @@ func runPurgeOnJsonlogDir(t *testing.T, preserveAuditLogs bool) {
 			`"message":"AUDIT: SESSION,1,1,READ,SELECT,,,x,<none>"}`+"\n"),
 		2*day)
 	// Written before jsonlog was turned on: no .json twin.
-	write("postgresql-0.log",
-		[]byte("2024-04-18 15:26:08.973 UTC [1] WARNING:  AUDIT: SESSION,1,1,READ,SELECT,,,w,<none>\n"),
-		3*day)
+	write(
+		"postgresql-0.log",
+		[]byte(
+			"2024-04-18 15:26:08.973 UTC [1] WARNING:  AUDIT: SESSION,1,1,READ,SELECT,,,w,<none>\n",
+		),
+		3*day,
+	)
 	// log_destination=jsonlog: the syslogger still opens the .log, which gets only stray stderr
 	// output.
 	write("postgresql-3.log", []byte("stray stderr output\n"), time.Hour)
