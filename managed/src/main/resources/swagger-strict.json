@@ -7186,7 +7186,7 @@
     "CrossCloudFederationTarget" : {
       "properties" : {
         "audience" : {
-          "description" : "Token audience. For a gcp target this is the GCP Workload Identity Federation audience (//iam.googleapis.com/projects/.../providers/...); for an aws target it is the audience requested for the node's web-identity token.",
+          "description" : "Token audience. For a gcp target this is the GCP Workload Identity Federation audience (//iam.googleapis.com/projects/.../providers/...); for an aws target it is the audience requested for the node's web-identity token, unused on a node running on OCI, whose identity domain sets the token's audience.",
           "type" : "string"
         },
         "roleArn" : {
@@ -7207,6 +7207,10 @@
             "local",
             "other"
           ],
+          "type" : "string"
+        },
+        "ybaAudience" : {
+          "description" : "GCP Workload Identity Federation audience that YBA itself presents to reach the bucket, for work YBA does on it such as deleting backups. Optional, and only for a gcp target that is for nodes on OCI, whose audience YBA cannot use: it must name a provider that admits YBA's own host identity. Without it YBA uses its own credentials for the bucket.",
           "type" : "string"
         }
       },
@@ -15153,6 +15157,10 @@
         },
         "federatedIamAudience" : {
           "description" : "WARNING: This is a preview API that could change. Deprecated: use crossCloudFederationTargets. GCP Workload Identity Federation audience used when federated IAM is enabled.",
+          "type" : "string"
+        },
+        "ociIdentityDomainUrl" : {
+          "description" : "WARNING: This is a preview API that could change. Base URL of the OCI identity domain for nodes running on OCI. Setting it declares that the audience of this provider's gcp target is for those nodes, not for nodes on AWS.",
           "type" : "string"
         },
         "useClockbound" : {
