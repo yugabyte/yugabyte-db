@@ -167,6 +167,11 @@ class LoadBalancerMockedBase : public YBTest {
     ts_desc->last_heartbeat_ = MonoTime::Now();
   }
 
+  void SetFaultyDrive(const std::shared_ptr<TSDescriptor>& ts_desc, bool faulty_drive) {
+    std::lock_guard l(ts_desc->mutex_);
+    ts_desc->has_faulty_drive_ = faulty_drive;
+  }
+
   void AddLeaderBlacklist(const ::std::string& host_uuid) {
     leader_blacklist_.add_hosts()->set_host(host_uuid);
   }
