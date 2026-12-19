@@ -122,9 +122,12 @@ YB_STRONGLY_TYPED_BOOL(WaitForApply);
 // instance per tablet.
 class TransactionParticipant : public TransactionStatusManager {
  public:
+  // Without resolve_transaction_statuses, the participant does not resolve the statuses of the
+  // transactions it loads and does not check its running transactions for aborts.
   TransactionParticipant(
       TransactionParticipantContext* context, TransactionIntentApplier* applier,
-      const scoped_refptr<MetricEntity>& entity, const std::shared_ptr<MemTracker>& parent);
+      const scoped_refptr<MetricEntity>& entity, const std::shared_ptr<MemTracker>& parent,
+      ResolveTransactionStatuses resolve_transaction_statuses = ResolveTransactionStatuses::kTrue);
   virtual ~TransactionParticipant();
 
   void SetWaitQueue(std::unique_ptr<docdb::WaitQueue> wait_queue);

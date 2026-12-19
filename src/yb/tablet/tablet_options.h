@@ -100,6 +100,10 @@ struct TabletInitData {
   TransactionCoordinatorContext* transaction_coordinator_context = nullptr;
   TransactionsEnabled txns_enabled = TransactionsEnabled::kTrue;
   IsSysCatalogTablet is_sys_catalog = IsSysCatalogTablet::kFalse;
+  // A tserver's private copy of the master system catalog tablet. It has a transaction participant
+  // that never asks a coordinator for a transaction's status, it ignores AutoFlags config ops, and
+  // it never enters quiescent mode.
+  bool local_catalog_copy = false;
   SnapshotCoordinator* snapshot_coordinator = nullptr;
   TabletSplitter* tablet_splitter = nullptr;
   AllowedHistoryCutoffProvider allowed_history_cutoff_provider;

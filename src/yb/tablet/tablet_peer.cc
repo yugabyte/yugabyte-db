@@ -1062,7 +1062,7 @@ bool TabletPeer::IsQuiescent() const {
 Status TabletPeer::EnterQuiescentMode(const OpId& op_id) {
   SCHECK_GT(op_id.index, 0, TryAgain, "Empty log");
   auto tablet = VERIFY_RESULT(shared_tablet());
-  if (tablet->is_sys_catalog() ||
+  if (tablet->is_sys_catalog() || tablet->local_catalog_copy() ||
       tablet->table_type() == TableType::TRANSACTION_STATUS_TABLE_TYPE) {
     return STATUS(NotSupported, "Tablet type");
   }

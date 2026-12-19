@@ -87,6 +87,7 @@
 #include "yb/tserver/backup_service.h"
 #include "yb/tserver/heartbeater.h"
 #include "yb/tserver/heartbeater_factory.h"
+#include "yb/tserver/local_catalog_copy.h"
 #include "yb/tserver/local_catalog_service.h"
 #include "yb/tserver/metrics_snapshotter.h"
 #include "yb/tserver/pg_client.pb.h"
@@ -330,6 +331,7 @@ DECLARE_string(tmp_dir);
 DECLARE_string(ysql_hba_conf_csv);
 DECLARE_string(ysql_ident_conf_csv);
 DECLARE_string(ysql_pg_conf_csv);
+DECLARE_bool(TEST_local_catalog_skip_copy);
 
 METRIC_DEFINE_gauge_int64(server, xcluster_guarded_info_lease_held,
     "xCluster-Guarded Information Lease Held",
@@ -765,6 +767,12 @@ Status TabletServer::Init() {
   RETURN_NOT_OK_PREPEND(tablet_manager_->Init(),
                         "Could not init Tablet Manager");
 
+  // The copy waits for initdb, which never runs without YSQL.
+  if (FLAGS_enable_local_tserver_catalog && FLAGS_enable_ysql &&
+      !FLAGS_TEST_local_catalog_skip_copy) {
+    local_catalog_copy_ = std::make_unique<LocalCatalogCopy>(this, tablet_manager_.get());
+  }
+
   initted_.store(true, std::memory_order_release);
 
   auto shared = shared_object();
@@ -1014,7 +1022,8 @@ Status TabletServer::RegisterServices() {
       FLAGS_thin_client_svc_queue_length, std::move(thin_client_service)));
 
   if (FLAGS_enable_local_tserver_catalog) {
-    auto local_catalog_service = std::make_shared<LocalCatalogServiceImpl>(metric_entity());
+    auto local_catalog_service = std::make_shared<LocalCatalogServiceImpl>(
+        metric_entity(), local_catalog_copy_.get());
     local_catalog_service_ = local_catalog_service;
     RETURN_NOT_OK(RegisterService(
         FLAGS_local_catalog_svc_queue_length, std::move(local_catalog_service)));
@@ -1071,6 +1080,9 @@ Status TabletServer::Start() {
   RETURN_NOT_OK(DbServerBase::Start());
 
   RETURN_NOT_OK(tablet_manager_->Start());
+  if (local_catalog_copy_) {
+    RETURN_NOT_OK(local_catalog_copy_->Start());
+  }
 
   RETURN_NOT_OK(heartbeater_->Start());
   ysql_lease_manager_->StartTSLocalLockManager();
@@ -1170,6 +1182,9 @@ void TabletServer::Shutdown() {
   if (auto remote_bootstrap_service = remote_bootstrap_service_.lock()) {
     remote_bootstrap_service->StartShutdown();
   }
+  if (local_catalog_copy_) {
+    local_catalog_copy_->StartShutdown();
+  }
 
   // Release pending snapshot history guards before tablet storage teardown. Outstanding flush
   // callbacks retain only their result/admission state, not the backup service or snapshot RPC.
@@ -1185,6 +1200,9 @@ void TabletServer::Shutdown() {
 
   DbServerBase::Shutdown();
   RpcAndWebServerBase::Shutdown();
+  if (local_catalog_copy_) {
+    local_catalog_copy_->CompleteShutdown();
+  }
   tablet_manager_->CompleteShutdown();
 
   LOG(INFO) << "TabletServer shut down complete. Bye!";

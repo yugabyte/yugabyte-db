@@ -111,6 +111,9 @@ class SysCatalogPusher {
     // The target has no local catalog service, which it gains only by restarting under a new lease,
     // so it is not pushed to again under its current lease.
     bool no_service = false;
+    // The target's copy is being built: it answered BOOTSTRAPPING, and has not answered otherwise
+    // since, under its current lease. It is not caught up, and gets nothing more in that cycle.
+    bool bootstrapping = false;
 
     // State of the current cycle.
     bool done = false;
@@ -165,6 +168,7 @@ class SysCatalogPusher {
   struct TargetSummary {
     std::vector<std::string> caught_up_ts_uuids;
     size_t without_copy = 0;
+    size_t bootstrapping = 0;
     // WAL entries between the end and the copy furthest behind it.
     int64_t max_lag = 0;
   };
