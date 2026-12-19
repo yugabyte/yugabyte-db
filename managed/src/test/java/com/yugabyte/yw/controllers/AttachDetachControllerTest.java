@@ -8,6 +8,7 @@ import static com.yugabyte.yw.common.ModelFactory.createUniverse;
 import static com.yugabyte.yw.common.ModelFactory.testCustomer;
 import static com.yugabyte.yw.common.ModelFactory.testUser;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
@@ -15,6 +16,7 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
@@ -38,8 +40,13 @@ import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.YsqlQueryExecutor;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
 import com.yugabyte.yw.common.metrics.MetricService;
+import com.yugabyte.yw.forms.HierarchicalNodesSpec;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ProviderSpecification;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.AccessKey;
 import com.yugabyte.yw.models.AttachDetachSpec;
@@ -52,6 +59,8 @@ import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
 import com.yugabyte.yw.models.YugawareProperty;
+import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
+import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlatformMetrics;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.helpers.provider.AWSCloudInfo;
@@ -66,6 +75,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import org.apache.commons.io.FileUtils;
 import org.apache.pekko.stream.javadsl.FileIO;
 import org.apache.pekko.stream.javadsl.Source;
@@ -96,6 +107,7 @@ public class AttachDetachControllerTest extends FakeDBApplication {
   private UUID mainUniverseUUID;
   private Universe mainUniverse;
 
+  private UUID yugawareUuid;
   private Provider defaultProvider;
   private Region defaultRegion;
   private AvailabilityZone defaultAZ1;
@@ -116,7 +128,7 @@ public class AttachDetachControllerTest extends FakeDBApplication {
     confGetter = app.injector().instanceOf(RuntimeConfGetter.class);
 
     // Set up YugawareMetadata with UUID for ownership validation
-    UUID yugawareUuid = UUID.randomUUID();
+    yugawareUuid = UUID.randomUUID();
     ObjectNode ywMetadata = Json.newObject();
     ywMetadata.put("yugaware_uuid", yugawareUuid.toString());
     ywMetadata.put("version", "2024.2.0.0-b1");
@@ -539,6 +551,237 @@ public class AttachDetachControllerTest extends FakeDBApplication {
             authToken);
     assertOk(result);
     assertNull(metricService.get(key));
+  }
+
+  @Test
+  public void testV2DetachAttachProviderSpecification() throws Exception {
+    useProviderSpecifications(defaultProvider);
+    enableMulticloud();
+    UUID providerUUID = defaultProvider.getUuid();
+    detachAndAttachV2();
+
+    assertTrue(Provider.maybeGet(providerUUID).isPresent());
+    Universe imported = Universe.getOrBadRequest(mainUniverseUUID);
+    assertEquals(2, imported.getUniverseDetails().clusters.size());
+    for (Cluster cluster : imported.getUniverseDetails().clusters) {
+      assertTrue(cluster.userIntent.isMulticloudSupport());
+      assertEquals(Set.of(providerUUID), cluster.userIntent.getAllProviderUUIDs());
+    }
+  }
+
+  // A universe from a YBA without multicloud is stored as ProviderSpecification on attach.
+  @Test
+  public void testV2AttachConvertsLegacySchemaWhenMulticloudEnabled() throws Exception {
+    prepareForV2Detach(
+        details -> {
+          UserIntent intent = details.getPrimaryCluster().userIntent;
+          intent.provider = defaultProvider.getUuid().toString();
+          intent.providerType = defaultProvider.getCloudCode();
+          intent.instanceType = "c5.large";
+          intent.providerSpecifications = null;
+        });
+    assertFalse(
+        mainUniverse.getUniverseDetails().getPrimaryCluster().userIntent.isMulticloudSupport());
+    enableMulticloud();
+    UUID providerUUID = defaultProvider.getUuid();
+    detachAndAttachV2();
+
+    UserIntent intent =
+        Universe.getOrBadRequest(mainUniverseUUID)
+            .getUniverseDetails()
+            .getPrimaryCluster()
+            .userIntent;
+    assertTrue(intent.isMulticloudSupport());
+    assertNull(intent.provider);
+    assertEquals(Set.of(providerUUID), intent.getAllProviderUUIDs());
+    assertEquals(
+        "c5.large",
+        intent
+            .providerSpecifications
+            .get(0)
+            .getNodesSpecs()
+            .getTserverSpecification()
+            .getInstanceType());
+  }
+
+  // v1 export checks only the primary's provider, so it can export a read replica that spans
+  // providers; the legacy schema can't hold that cluster.
+  @Test
+  public void testAttachClusterWithMultipleProvidersFailsWhenMulticloudDisabled() throws Exception {
+    Provider otherProvider =
+        Provider.create(
+            customer.getUuid(),
+            UUID.randomUUID(),
+            Common.CloudType.gcp,
+            "gcp-test-provider",
+            new ProviderDetails());
+    useProviderSpecifications(defaultProvider);
+    mainUniverse =
+        Universe.saveDetails(
+            mainUniverseUUID,
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              UserIntent readReplicaIntent = details.getReadOnlyClusters().get(0).userIntent;
+              UserIntent otherIntent = readReplicaIntent.clone();
+              setProviderSpecification(otherIntent, otherProvider);
+              readReplicaIntent.providerSpecifications.addAll(otherIntent.providerSpecifications);
+              u.setUniverseDetails(details);
+            });
+
+    Result result = detachUniverse(Json.newObject().put("skipReleases", true));
+    assertEquals(OK, result.status());
+    File tarFile = File.createTempFile("attach-detach-spec", ".tar.gz");
+    tarFile.deleteOnExit();
+    FileUtils.writeByteArrayToFile(tarFile, contentAsBytes(result, mat).toArray());
+    UUID providerUUID = defaultProvider.getUuid();
+    mainUniverse.delete();
+    defaultProvider.delete();
+
+    List<Http.MultipartFormData.Part<Source<org.apache.pekko.util.ByteString, ?>>> bodyData =
+        new ArrayList<>();
+    bodyData.add(
+        new Http.MultipartFormData.FilePart<>(
+            "spec", "test.tar.gz", "application/gzip", FileIO.fromFile(tarFile)));
+    result = assertPlatformException(() -> attachUniverse(bodyData));
+    assertEquals(BAD_REQUEST, result.status());
+    assertFalse(Universe.maybeGet(mainUniverseUUID).isPresent());
+    assertFalse(Provider.maybeGet(providerUUID).isPresent());
+  }
+
+  // The spec carries one provider, so a read replica on another provider can't be detached.
+  @Test
+  public void testV2DetachMultipleProvidersFails() {
+    Provider otherProvider =
+        Provider.create(
+            customer.getUuid(),
+            UUID.randomUUID(),
+            Common.CloudType.gcp,
+            "gcp-test-provider",
+            new ProviderDetails());
+    useProviderSpecifications(otherProvider);
+
+    Result result = assertPlatformException(this::detachUniverseV2);
+    assertEquals(BAD_REQUEST, result.status());
+    assertFalse(Universe.getOrBadRequest(mainUniverseUUID).getUniverseDetails().updateInProgress);
+  }
+
+  /**
+   * Stores the main universe in the provider specification schema, with a read replica on {@code
+   * readReplicaProvider} and the primary on the default provider.
+   */
+  private void useProviderSpecifications(Provider readReplicaProvider) {
+    prepareForV2Detach(
+        details -> {
+          UserIntent primaryIntent = details.getPrimaryCluster().userIntent;
+          UserIntent readReplicaIntent = primaryIntent.clone();
+          setProviderSpecification(primaryIntent, defaultProvider);
+          setProviderSpecification(readReplicaIntent, readReplicaProvider);
+          details.clusters.add(new Cluster(ClusterType.ASYNC, readReplicaIntent));
+        });
+  }
+
+  private void enableMulticloud() {
+    app.injector()
+        .instanceOf(SettableRuntimeConfigFactory.class)
+        .globalRuntimeConf()
+        .setValue("yb.multicloud.enabled", "true");
+  }
+
+  /** Makes the main universe detachable through v2, then applies {@code customizer}. */
+  private void prepareForV2Detach(Consumer<UniverseDefinitionTaskParams> customizer) {
+    mainUniverse =
+        Universe.saveDetails(
+            mainUniverseUUID,
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              details.getPrimaryCluster().userIntent.ybSoftwareVersion = "2024.2.0.0-b2";
+              // Detach and attach update the consistency table through a live tserver; the
+              // mocked master leader is at 1.2.3.4.
+              NodeDetails node = new NodeDetails();
+              node.nodeName = "host-n1";
+              node.cloudInfo = new CloudSpecificInfo();
+              node.cloudInfo.private_ip = "1.2.3.4";
+              node.isMaster = true;
+              node.isTserver = true;
+              node.state = NodeDetails.NodeState.Live;
+              node.placementUuid = details.getPrimaryCluster().uuid;
+              node.azUuid = defaultAZ1.getUuid();
+              details.nodeDetailsSet.add(node);
+              customizer.accept(details);
+              u.setUniverseDetails(details);
+            });
+  }
+
+  /** Detaches the main universe through v2, deletes it and its provider, and attaches it back. */
+  private void detachAndAttachV2() throws Exception {
+    // Attach requires this YBA's version to match the source's YugawareMetadata version.
+    YugawareProperty.addConfigProperty(
+        ConfigHelper.ConfigType.SoftwareVersion.name(),
+        Json.newObject().put("version", "2024.2.0.0-b1"),
+        "Software Version");
+    // Stands in for the universe's consistency table, which detach and attach hand over.
+    AtomicReference<UUID> owner = new AtomicReference<>(yugawareUuid);
+    doAnswer(invocation -> consistencyInfo(owner.get()))
+        .when(mockYsqlQueryExecutor)
+        .getConsistencyInfo(any());
+
+    Result result = detachUniverseV2();
+    assertEquals(OK, result.status());
+    owner.set(AttachDetachSpec.DETACHED_UNIVERSE_UUID);
+    File tarFile = File.createTempFile("attach-detach-spec", ".tar.gz");
+    tarFile.deleteOnExit();
+    FileUtils.writeByteArrayToFile(tarFile, contentAsBytes(result, mat).toArray());
+
+    mainUniverse.delete();
+    defaultProvider.delete();
+
+    List<Http.MultipartFormData.Part<Source<org.apache.pekko.util.ByteString, ?>>> bodyData =
+        new ArrayList<>();
+    bodyData.add(
+        new Http.MultipartFormData.FilePart<>(
+            "downloaded_spec_file", "test.tar.gz", "application/gzip", FileIO.fromFile(tarFile)));
+    assertOk(
+        doRequestWithAuthTokenAndMultipartData(
+            "POST", v2Endpoint("attach"), authToken, bodyData, mat));
+  }
+
+  private static void setProviderSpecification(UserIntent userIntent, Provider provider) {
+    ProviderSpecification spec = new ProviderSpecification();
+    spec.setProviderUUID(provider.getUuid());
+    spec.setProviderType(provider.getCloudCode());
+    spec.setNodesSpecs(
+        HierarchicalNodesSpec.RootNodesSpec.builder()
+            .tserverSpecification(
+                HierarchicalNodesSpec.NodeSpec.builder().instanceType("c5.large").build())
+            .build());
+    userIntent.providerSpecifications = new ArrayList<>(List.of(spec));
+    userIntent.provider = null;
+    userIntent.providerType = null;
+  }
+
+  private static YsqlQueryExecutor.ConsistencyInfoResp consistencyInfo(UUID ywUuid)
+      throws ReflectiveOperationException {
+    YsqlQueryExecutor.ConsistencyInfoResp consistencyInfo =
+        new YsqlQueryExecutor.ConsistencyInfoResp();
+    java.lang.reflect.Field ywUuidField =
+        YsqlQueryExecutor.ConsistencyInfoResp.class.getDeclaredField("ywUuid");
+    ywUuidField.setAccessible(true);
+    ywUuidField.set(consistencyInfo, ywUuid);
+    return consistencyInfo;
+  }
+
+  private Result detachUniverseV2() {
+    return doRequestWithAuthTokenAndBody(
+        "POST", v2Endpoint("detach"), authToken, Json.newObject().put("skip_releases", true));
+  }
+
+  private String v2Endpoint(String action) {
+    return "/api/v2/customers/"
+        + customer.getUuid()
+        + "/universes/"
+        + mainUniverseUUID
+        + "/"
+        + action;
   }
 
   private MetricKey universeMetric(Universe universe) {
