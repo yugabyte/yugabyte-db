@@ -4641,6 +4641,7 @@
         },
         "multiProvider": {
           "tserverModalTitle": "Cluster TServer Instance",
+          "clusterModalTitle": "Cluster Instance",
           "masterModalTitle": "Configure Master Server Instances",
           "configureEmpty": "Configure compute and storage for the TServer nodes.",
           "configureMasterReady": "Configure compute and storage for the Master server nodes.",
@@ -4655,7 +4656,63 @@
           "capacityBannerBody": "Configure similar instance capacity for every provider to maintain balanced performance.",
           "volumePerNode": "Volume / Node",
           "storage": "Storage",
-          "defaultLinux": "Default"
+          "defaultLinux": "Default",
+          "crossProvider": {
+            "bannerTitle": "Instance capacity doesn\u2019t meet cross-provider requirements.",
+            "rule": {
+              "instance": "Cores and RAM can differ, but by no more than {{percent}}% between any two providers.",
+              "volume": "Storage can differ, but by no more than {{percent}}% between any two providers.",
+              "iops": "Provisioned IOPS can differ, but by no more than {{percent}}% between any two providers.",
+              "throughput": "Provisioned throughput can differ, but by no more than {{percent}}% between any two providers."
+            },
+            "ruleShort": {
+              "instance": "Cores and RAM, by no more than {{percent}}%.",
+              "volume": "Storage, by no more than {{percent}}%.",
+              "iops": "Provisioned IOPS, by no more than {{percent}}%.",
+              "throughput": "Provisioned throughput, by no more than {{percent}}%."
+            },
+            "value": {
+              "instance": "{{cores}} cores, {{ram}} GB RAM",
+              "volume": "{{volume}} GB disk",
+              "iops": "{{iops}} IOPS",
+              "throughput": "{{throughput}} MB/s"
+            },
+            "range": {
+              "cores": "{{range}} cores",
+              "ram": "{{range}} GB RAM",
+              "volume": "{{range}} GB",
+              "iops": "{{range}} IOPS",
+              "throughput": "{{range}} MB/s"
+            },
+            "inline": {
+              "instance": {
+                "odd": "This instance type is not comparable to {{peers}}.",
+                "oddAction": "Select an instance type with <b>{{range}}</b>, or configure {{peers}} to match.",
+                "hint": "Select an instance type with <b>{{range}}</b> to keep this provider comparable with {{peers}}.",
+                "noAgreement": "Instance type is not comparable across providers."
+              },
+              "volume": {
+                "odd": "This volume is not comparable to {{peers}}.",
+                "oddAction": "Set <b>{{range}}</b> per node, or configure {{peers}} to match.",
+                "hint": "Set total volume per node to <b>{{range}}</b> to keep this provider comparable with {{peers}}.",
+                "noAgreement": "This volume size is not comparable across providers."
+              },
+              "iops": {
+                "odd": "These provisioned IOPS are not comparable to {{peers}}.",
+                "oddAction": "Set <b>{{range}}</b> per node, or configure {{peers}} to match.",
+                "hint": "Set provisioned IOPS to <b>{{range}}</b> to keep this provider comparable with {{peers}}.",
+                "noAgreement": "Provisioned IOPS are not comparable across providers."
+              },
+              "throughput": {
+                "odd": "This provisioned throughput is not comparable to {{peers}}.",
+                "oddAction": "Set <b>{{range}}</b> per node, or configure {{peers}} to match.",
+                "hint": "Set provisioned throughput to <b>{{range}}</b> to keep this provider comparable with {{peers}}.",
+                "noAgreement": "Provisioned throughput is not comparable across providers."
+              },
+              "undo": "Undo this change",
+              "and": " and "
+            }
+          }
         }
       },
       "databaseSettings": {
