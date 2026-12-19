@@ -125,6 +125,7 @@ DECLARE_bool(use_bootstrap_intent_ht_filter);
 DECLARE_bool(ysql_allow_duplicating_repeatable_read_queries);
 DECLARE_bool(ysql_disable_index_backfill);
 DECLARE_bool(ysql_enable_packed_row);
+DECLARE_bool(ysql_enable_write_pipelining);
 DECLARE_bool(ysql_yb_enable_ash);
 DECLARE_bool(ysql_yb_enable_listen_notify);
 DECLARE_bool(ysql_yb_enable_replica_identity);
@@ -1130,6 +1131,10 @@ TEST_F(PgMiniTest, TruncateColocatedBigTable) {
 
 TEST_F_EX(PgMiniTest, BulkCopyWithRestart, PgMiniSmallWriteBufferTest) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_allow_duplicating_repeatable_read_queries) = true;
+  // Deleting whole intents SST files would hide leaked intents from the check below.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_delete_intents_sst_files) = false;
+  // Restarts would abort pipelined batches, and COPY cannot be retried by the query layer.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_write_pipelining) = false;
 
   const std::string kTableName = "key_value";
   auto conn = ASSERT_RESULT(Connect());
@@ -1143,8 +1148,10 @@ TEST_F_EX(PgMiniTest, BulkCopyWithRestart, PgMiniSmallWriteBufferTest) {
   constexpr int kValueSize = 128;
 
   std::atomic<int> key(0);
+  std::atomic<int> batches(0);
 
-  thread_holder.AddThreadFunctor([this, &kTableName, &stop = thread_holder.stop_flag(), &key] {
+  thread_holder.AddThreadFunctor(
+      [this, &kTableName, &stop = thread_holder.stop_flag(), &key, &batches] {
     SetFlagOnExit set_flag(&stop);
     auto connection = ASSERT_RESULT(Connect());
 
@@ -1152,14 +1159,25 @@ TEST_F_EX(PgMiniTest, BulkCopyWithRestart, PgMiniSmallWriteBufferTest) {
       LOG(INFO) << "Total keys: " << key;
     });
 
-    while (!stop.load(std::memory_order_acquire) && key < kBatchSize * kTotalBatches) {
-      ASSERT_OK(connection.CopyFromStdin(
+    while (!stop.load(std::memory_order_acquire) && batches < kTotalBatches) {
+      auto status = connection.CopyFromStdin(
           kTableName,
           [&key](PGConn::RowMaker<int32_t, std::string_view>& row) {
             for (int j = 0; j != kBatchSize; ++j) {
               row(++key, RandomHumanReadableString(kValueSize));
             }
-          }));
+          });
+      if (status.ok()) {
+        ++batches;
+        continue;
+      }
+      // Postgres restarts with its tserver (ts index 0). The batch may have committed, so go on
+      // with new keys. Fail on any other error.
+      if (connection.Fetch("SELECT 1").ok()) {
+        ASSERT_OK(status);
+      }
+      LOG(INFO) << "Connection lost: " << status;
+      connection = ASSERT_RESULT(Connect());
     }
   });
 
@@ -1167,7 +1185,7 @@ TEST_F_EX(PgMiniTest, BulkCopyWithRestart, PgMiniSmallWriteBufferTest) {
 
   thread_holder.WaitAndStop(120s); // Actually will stop when enough batches were copied
 
-  ASSERT_EQ(key.load(std::memory_order_relaxed), kTotalBatches * kBatchSize);
+  ASSERT_EQ(batches.load(std::memory_order_relaxed), kTotalBatches);
 
   LOG(INFO) << "Restarting cluster";
   ASSERT_OK(RestartCluster());

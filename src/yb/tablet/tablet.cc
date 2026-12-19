@@ -1794,6 +1794,11 @@ void Tablet::FlushRegularDbForIntentsFlush() {
       << "Failed to flush the regular DB: " << status;
 }
 
+bool Tablet::CanDeleteIntentFiles() const {
+  return FLAGS_delete_intents_sst_files && FLAGS_cleanup_intents_sst_files &&
+         !metadata_->IsUnderXClusterReplication();
+}
+
 void Tablet::DoCleanupIntentFiles() {
   if (metadata_->IsUnderXClusterReplication()) {
     VLOG_WITH_PREFIX_AND_FUNC(4) << "Exit because of xCluster replication";
@@ -3139,13 +3144,16 @@ Status Tablet::RemoveIntentsImpl(
   RETURN_NOT_OK(scoped_read_operation);
 
   rocksdb::WriteBatch intents_write_batch;
-  HybridTime min_running_ht = CHECK_NOTNULL(transaction_participant_)->MinRunningHybridTime();
+  // Removed transactions are no longer running, so the filter skips files holding only their
+  // intents. That is safe only if DoCleanupIntentFiles deletes those files.
+  HybridTime file_filter_ht = CanDeleteIntentFiles()
+      ? CHECK_NOTNULL(transaction_participant_)->MinRunningHybridTime() : HybridTime::kMin;
   for (const auto& id : ids) {
     std::optional<docdb::ApplyTransactionState> apply_state;
     for (;;) {
       docdb::RemoveIntentsContext context(id, static_cast<uint8_t>(reason));
       docdb::IntentsWriter writer(
-          apply_state ? apply_state->key : Slice(), min_running_ht, intents_db_.get(), &context);
+          apply_state ? apply_state->key : Slice(), file_filter_ht, intents_db_.get(), &context);
       intents_write_batch.SetDirectWriter(&writer);
       docdb::ConsensusFrontiers frontiers;
       InitFrontiers(data, frontiers);
