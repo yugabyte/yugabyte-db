@@ -25,6 +25,7 @@
 #ifndef YB_RETRY_H
 #define YB_RETRY_H
 
+#include "nodes/params.h"
 #include "nodes/pg_list.h"
 #include "tcop/cmdtag.h"
 #include "tcop/dest.h"
@@ -40,8 +41,9 @@ typedef struct YBTaggedQueryString
 /*
  * Data needed to restart a query (plaintext or portal) after its execution failed.
  *
- * Note that in case of a portal query, it refers to values from portal's memory context,
- * so it's only valid as long as the portal exists.
+ * Note that in case of a portal query, the query string is in the portal's memory context,
+ * so it's only valid as long as the portal exists. A whole-transaction retry that binds the
+ * portal again points it at the new portal.
  */
 typedef struct YBQueryRetryData
 {
@@ -81,5 +83,6 @@ extern void exec_simple_query(const char *query_string, CommandTag yb_command_ta
 extern void exec_execute_message(const char *portal_name, long max_rows);
 extern List *yb_parse_query_silently(const char *query_string);
 extern bool YBTableSchemaVersionMismatchError(ErrorData *edata, char **table_id);
+extern void exec_bind_message(StringInfo input_message);
 
 #endif							/* YB_RETRY_H */
