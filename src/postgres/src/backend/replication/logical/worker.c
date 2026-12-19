@@ -302,6 +302,10 @@
 #include "utils/usercontext.h"
 #include "utils/wait_event.h"
 
+/* YB includes */
+#include "pg_yb_utils.h"
+#include "yb/yql/pggate/ybc_pggate.h"
+
 #define NAPTIME_PER_CYCLE 1000	/* max sleep time between cycles (1s) */
 
 typedef struct FlushPosition
@@ -635,6 +639,18 @@ static TransApplyAction get_transaction_apply_action(TransactionId xid,
 static void set_wal_receiver_timeout(void);
 
 static void on_exit_clear_xact_state(int code, Datum arg);
+
+/* YB declarations */
+/*
+ * YB: subscription-lock acquire attempts (1s apart) before a losing apply
+ * worker concludes another node owns the subscription and stands down.
+ * More than one only to ride out the window in which a launcher's probe
+ * transiently holds the lock.
+ */
+#define YB_SUBSCRIPTION_LOCK_ATTEMPTS 3
+
+static void yb_apply_worker_onexit(int code, Datum arg);
+static void yb_acquire_subscription_lock(void);
 
 /*
  * Form the origin name for the subscription.
@@ -5757,6 +5773,9 @@ run_apply_worker(void)
 	char	   *err;
 	bool		must_use_password;
 
+	if (IsYugaByteEnabled())
+		yb_acquire_subscription_lock();
+
 	slotname = MySubscription->slotname;
 
 	/*
@@ -6311,7 +6330,14 @@ clear_subscription_skip_lsn(XLogRecPtr finish_lsn)
 
 		tup = heap_modify_tuple(tup, RelationGetDescr(rel), values, nulls,
 								replaces);
+
+		/*
+		 * YB: other nodes cache the row too, and an ALTER SUBSCRIPTION there
+		 * would write the old subskiplsn back
+		 */
+		YB_BEGIN_SYS_TABLE_WRITE(YB_DDL_MODE_VERSION_INCREMENT);
 		CatalogTupleUpdate(rel, &tup->t_self, tup);
+		YB_END_SYS_TABLE_WRITE();
 
 		if (myskiplsn != finish_lsn)
 			ereport(WARNING,
@@ -6529,4 +6555,131 @@ get_transaction_apply_action(TransactionId xid, ParallelApplyWorkerInfo **winfo)
 	{
 		return TRANS_LEADER_APPLY;
 	}
+}
+
+/*
+ * before_shmem_exit callback of an apply worker that took its
+ * subscription's lock.  Tablesync workers must not outlive it: the SYNCWAIT /
+ * CATCHUP handoff lives in this node's shared memory, and once the lock is
+ * free another node can take the subscription over and start a second
+ * tablesync worker for a table one of them is still syncing.  So stop them
+ * first, then release the lock.  This runs for every exit except a signal
+ * kill, which restarts the whole postmaster anyway.
+ */
+static void
+yb_apply_worker_onexit(int code, Datum arg)
+{
+	YbcAdvisoryLockId lock_id =
+		YbSubscriptionAdvisoryLockId(MyLogicalRepWorker->subid);
+	YbcStatus	status;
+
+	/* An ERROR exit can get here holding LWLocks; nothing below needs them. */
+	LWLockReleaseAll();
+
+	yb_logicalrep_stop_sync_workers(MyLogicalRepWorker->subid);
+
+	LWLockAcquire(LogicalRepWorkerLock, LW_EXCLUSIVE);
+	MyLogicalRepWorker->yb_owns_subscription = false;
+	LWLockRelease(LogicalRepWorkerLock);
+
+	/*
+	 * The session's end releases the lock too; this only does it sooner.  It
+	 * fails on a SIGTERM exit, which has already shut the session down.
+	 */
+	status = YBCReleaseAdvisoryLock(lock_id, YB_ADVISORY_LOCK_EXCLUSIVE);
+	if (status)
+	{
+		ereport(DEBUG1,
+				(errmsg("logical replication apply worker for subscription %u could not release its advisory lock",
+						MyLogicalRepWorker->subid),
+				 errdetail("%s", YBCStatusMessageBegin(status))));
+		YBCFreeStatus(status);
+	}
+}
+
+/*
+ * Only the holder of the subscription's advisory lock streams.  Retry
+ * briefly, then stand down.
+ */
+static void
+yb_acquire_subscription_lock(void)
+{
+	YbcAdvisoryLockId lock_id =
+		YbSubscriptionAdvisoryLockId(MySubscription->oid);
+	int			attempts = 0;
+	bool		global_locks;
+
+	/*
+	 * Subscription DDL run on another node reaches this worker only as
+	 * invalidation messages applied by AcceptInvalidationMessages, which
+	 * needs cluster-wide object locking and invalidation messages.  Without
+	 * them a cross-node DISABLE or DROP would go unnoticed.  A transaction
+	 * latches whether it takes global object locks, hence the transaction.
+	 * The launcher starts the worker again every wal_retrieve_retry_interval,
+	 * so it starts once they are on.
+	 */
+	StartTransactionCommand();
+	global_locks = YBCUsingObjectLocksGloballyForCurrentTxn();
+	CommitTransactionCommand();
+	if (!global_locks || !YbIsInvalidationMessageEnabled())
+	{
+		ereport(WARNING,
+				(errmsg("logical replication apply worker for subscription \"%s\" is not started",
+						MySubscription->name),
+				 errdetail("Subscriptions require cluster-wide object locking and invalidation messages (ysql_yb_enable_invalidation_messages, in per-database catalog version mode). Cluster-wide object locking is off while disable_global_object_locks is set, and until the upgrade that turns it on is finalized.")));
+		proc_exit(0);
+	}
+
+	for (;;)
+	{
+		YbcStatus	status = YBCAcquireAdvisoryLock(lock_id,
+												   YB_ADVISORY_LOCK_EXCLUSIVE,
+												   false /* wait */ ,
+												   true /* session */ );
+		int			rc;
+
+		if (!status)
+			break;			/* this worker owns the subscription */
+
+		/*
+		 * Skip-locking is the expected failure: another worker holds the
+		 * lock.  Anything else - advisory locks disabled being the
+		 * likely one - will not resolve by retrying.
+		 */
+		if (YBCStatusPgsqlError(status) != ERRCODE_YB_TXN_SKIP_LOCKING)
+		{
+			ereport(WARNING,
+					(errmsg("logical replication apply worker for subscription \"%s\" is not started",
+							MySubscription->name),
+					 errdetail("Could not acquire the subscription's advisory lock: %s",
+							   YBCStatusMessageBegin(status)),
+					 YBCStatusIsNotSupported(status) ?
+					 errhint("Without the lock, apply workers on other nodes cannot be excluded and changes could be applied more than once.  Advisory locks require ysql_yb_enable_advisory_locks.") : 0));
+			YBCFreeStatus(status);
+			proc_exit(0);
+		}
+
+		YBCFreeStatus(status);
+
+		if (++attempts >= YB_SUBSCRIPTION_LOCK_ATTEMPTS)
+		{
+			ereport(LOG,
+					(errmsg("logical replication apply worker for subscription \"%s\" is standing down: a worker on another node runs this subscription",
+							MySubscription->name)));
+			proc_exit(0);
+		}
+
+		rc = WaitLatch(MyLatch,
+					   WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+					   1000L /* ms */ ,
+					   WAIT_EVENT_LOGICAL_APPLY_MAIN);
+		if (rc & WL_LATCH_SET)
+			ResetLatch(MyLatch);
+		CHECK_FOR_INTERRUPTS();
+	}
+
+	before_shmem_exit(yb_apply_worker_onexit, (Datum) 0);
+	LWLockAcquire(LogicalRepWorkerLock, LW_EXCLUSIVE);
+	MyLogicalRepWorker->yb_owns_subscription = true;
+	LWLockRelease(LogicalRepWorkerLock);
 }

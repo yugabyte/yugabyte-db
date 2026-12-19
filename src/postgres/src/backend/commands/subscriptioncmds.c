@@ -60,6 +60,7 @@
 
 /* YB includes */
 #include "pg_yb_utils.h"
+#include "utils/catcache.h"
 
 /*
  * Options that can be specified by the user in CREATE/ALTER SUBSCRIPTION
@@ -678,6 +679,20 @@ CreateSubscription(ParseState *pstate, CreateSubscriptionStmt *stmt,
 				 errmsg("CREATE SUBSCRIPTION is unavailable"),
 				 errdetail("yb_enable_pg_subscription is false")));
 
+	/*
+	 * YB: the workers rely on transactional DDL, and on cluster-wide object
+	 * locking and invalidation messages to see subscription DDL run on other
+	 * nodes.
+	 */
+	if (IsYugaByteEnabled() &&
+		(!YBIsDdlTransactionBlockEnabled() ||
+		 !YBCUsingObjectLocksGloballyForCurrentTxn() ||
+		 !YbIsInvalidationMessageEnabled()))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("CREATE SUBSCRIPTION is unavailable"),
+				 errdetail("Subscriptions require transactional DDL, cluster-wide object locking and invalidation messages. Cluster-wide object locking is off while disable_global_object_locks is set, and until the upgrade that turns it on is finalized.")));
+
 	Relation	rel;
 	ObjectAddress myself;
 	Oid			subid;
@@ -1248,10 +1263,37 @@ AlterSubscription_refresh(Subscription *sub, bool copy_data,
 				 * change till we are done with this refresh operation.
 				 */
 				if (!rel)
+				{
+					/*
+					 * YB: workers on another node update pg_subscription_rel
+					 * with no catalog version bump, and their sinval stays
+					 * there, so this node's cached state can be stale.  Flush
+					 * it once the lock is held.
+					 */
 					rel = table_open(SubscriptionRelRelationId, AccessExclusiveLock);
+					if (IsYugaByteEnabled())
+						CatalogCacheFlushCatalog(SubscriptionRelRelationId);
+				}
 
 				/* Last known rel state. */
 				state = GetSubscriptionRelState(sub->oid, relid, &statelsn);
+
+				/*
+				 * YB: the table may still have a tablesync worker, which runs
+				 * on the apply worker's node, and logicalrep_worker_stop below
+				 * reaches only this node.  The slot drop below would then wait
+				 * forever for that worker.
+				 */
+				if (IsYugaByteEnabled() &&
+					state != SUBREL_STATE_READY &&
+					state != SUBREL_STATE_SYNCDONE &&
+					!yb_logicalrep_owns_subscription(sub->oid))
+					ereport(ERROR,
+							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+							 errmsg("cannot remove table \"%s\" from subscription \"%s\" on this node while the table is being synchronized",
+									get_rel_name(relid), sub->name),
+							 errdetail("Only the node that runs the subscription's apply worker can stop the table's synchronization."),
+							 errhint("Run the command on the node whose pg_stat_subscription shows the subscription's apply worker; if no node shows one, retry once it starts.")));
 
 				RemoveSubscriptionRel(sub->oid, relid);
 
@@ -2564,6 +2606,20 @@ DropSubscription(DropSubscriptionStmt *stmt, bool isTopLevel)
 	 */
 	if (slotname)
 		PreventInTransactionBlock(isTopLevel, "DROP SUBSCRIPTION");
+
+	/*
+	 * YB: an enabled subscription's workers may run on another node, which
+	 * logicalrep_worker_stop below does not reach.  The slot drop below would
+	 * wait for those workers to exit, while they exit only once they see this
+	 * DROP committed: a deadlock.  After a committed DISABLE they exit on
+	 * their own.
+	 */
+	if (IsYugaByteEnabled() && form->subenabled)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("cannot drop subscription \"%s\" while it is enabled",
+						subname),
+				 errhint("Disable the subscription with ALTER SUBSCRIPTION ... DISABLE first.")));
 
 	ObjectAddressSet(myself, SubscriptionRelationId, subid);
 	EventTriggerSQLDropAddObject(&myself, true, true);
