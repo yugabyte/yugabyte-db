@@ -34,9 +34,13 @@
 #include "utils/lsyscache.h"
 
 /* YB includes */
+#include "access/nbtree.h"
 #include "access/yb_scan_plan.h"
+#include "catalog/pg_am.h"
 #include "catalog/pg_opfamily.h"
+#include "commands/defrem.h"
 #include "parser/parse_coerce.h"
+#include "utils/fmgroids.h"
 
 
 static EquivalenceMember *make_eq_member(EquivalenceClass *ec,
@@ -4187,31 +4191,193 @@ yb_expr_as_var_type(Expr *expr, Var *var)
 }
 
 /*
+ * yb_expr_safe_to_derive
+ *	  If expr matches one of the allowlisted index-expression shapes, return
+ *	  its yb_hash_code call; otherwise NULL.  Used to gate derivation when the
+ *	  substituted side cannot be const-folded at plan time.
+ *
+ *	  Currently allows yb_hash_code(...) and yb_hash_code(...) % const_int,
+ *	  matching the cases the derived-equalities feature was built around
+ *	  (sharding/bucket helpers).  Other shapes can be added here as needed.
+ */
+FuncExpr *
+yb_expr_safe_to_derive(Expr *expr)
+{
+	if (expr == NULL)
+		return NULL;
+
+	/* The expression itself may be wrapped in a no-op cast. */
+	while (expr && IsA(expr, RelabelType))
+		expr = ((RelabelType *) expr)->arg;
+
+	if (IsA(expr, FuncExpr) &&
+		((FuncExpr *) expr)->funcid == F_YB_HASH_CODE)
+		return (FuncExpr *) expr;
+
+	/* yb_hash_code(...) % const */
+	if (IsA(expr, OpExpr))
+	{
+		OpExpr	   *op = (OpExpr *) expr;
+		Node	   *lhs;
+		Node	   *rhs;
+
+		/* int4 modulus operator oid */
+		if (op->opno != 530 || list_length(op->args) != 2)
+			return NULL;
+		lhs = (Node *) linitial(op->args);
+		rhs = (Node *) lsecond(op->args);
+		while (lhs && IsA(lhs, RelabelType))
+			lhs = (Node *) ((RelabelType *) lhs)->arg;
+		while (rhs && IsA(rhs, RelabelType))
+			rhs = (Node *) ((RelabelType *) rhs)->arg;
+		if (lhs && IsA(lhs, FuncExpr) &&
+			((FuncExpr *) lhs)->funcid == F_YB_HASH_CODE &&
+			rhs && IsA(rhs, Const) &&
+			!((Const *) rhs)->constisnull)
+			return (FuncExpr *) lhs;
+	}
+
+	return NULL;
+}
+
+/*
+ * yb_expr_hashes_only_vars
+ *	  True if expr is yb_hash_code(...) or yb_hash_code(...) % n (as
+ *	  yb_expr_safe_to_derive accepts) and every yb_hash_code argument is a
+ *	  plain column, so a column's value is seen only through yb_hash_code.
+ */
+bool
+yb_expr_hashes_only_vars(Expr *expr)
+{
+	FuncExpr   *hash = yb_expr_safe_to_derive(expr);
+	ListCell   *lc;
+
+	if (hash == NULL)
+		return false;
+
+	foreach(lc, hash->args)
+	{
+		Node	   *arg = (Node *) lfirst(lc);
+
+		while (arg && IsA(arg, RelabelType))
+			arg = (Node *) ((RelabelType *) arg)->arg;
+		if (!arg || !IsA(arg, Var))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * yb_hash_code_normalizes
+ *	  True if yb_hash_code hashes equal values of the type identically,
+ *	  although the type has no equalimage.
+ *
+ * yb_hash_code hashes the DocDB key encoding (YBCAppendDatumToKey), which
+ * normalizes these types before encoding: numeric drops its display scale
+ * (YbDatumToDecimalText uses numeric_normalize), bpchar drops trailing spaces
+ * (YbDatumToBPChar), and every float NaN becomes one NaN (AppendToKey uses
+ * CanonicalizeFloat/CanonicalizeDouble).  The encoding keeps the sign of a
+ * float zero, so 0 and -0 still hash differently (GH#23815).  A bpchar under a
+ * nondeterministic collation can equal a value with other bytes, so it is not
+ * covered.
+ */
+static bool
+yb_hash_code_normalizes(Oid typid, Oid collation)
+{
+	switch (typid)
+	{
+		case NUMERICOID:
+		case FLOAT4OID:
+		case FLOAT8OID:
+			return true;
+		case BPCHAROID:
+			return !OidIsValid(collation) ||
+				get_collation_isdeterministic(collation);
+		default:
+			return false;
+	}
+}
+
+/*
  * yb_safe_to_substitute_for_var
  *	  True if a clause "var = expr" lets expr stand in for var inside an index
  *	  generation expression.
  *
- * The caller substitutes yb_expr_as_var_type(expr, var).  expr must be
- * binary-coercible to var's type, or the generation expression reads its
- * datum as the wrong type (a float8 const where a float4 var sat).  The one
- * exception is an integer of another width, which yb_expr_as_var_type
- * converts; a constant outside var's range is rejected instead, since it
- * equals no row.
+ * opfamilies are the families of the equality operator that binds var to
+ * expr, and collation is its collation.  hash_only says that the generation
+ * expression sees var only as a yb_hash_code argument
+ * (yb_expr_hashes_only_vars).  The caller substitutes
+ * yb_expr_as_var_type(expr, var).
+ *
+ * expr must not be a null constant: "var = NULL" does not pin var to a
+ * value.
+ *
+ * expr must be binary-coercible to var's type, or the generation expression
+ * reads its datum as the wrong type (a float8 const where a float4 var sat).
+ * The one exception is an integer of another width, which
+ * yb_expr_as_var_type converts; a constant outside var's range is rejected
+ * instead, since it equals no row.
+ *
+ * expr must also be identical to every stored value it equals, or the
+ * generation expression can see what the equality ignores: numeric display
+ * scale, float -0, a nondeterministic collation.  The btree equalimage
+ * support function certifies that for the equality of its own opfamily
+ * (resolved through the default btree opclass: the lsm families lack
+ * equalimage, GH#40681), so the binding equality must belong to that family;
+ * a coarser user-defined equality (say, on absolute value) would otherwise
+ * pass.  Under hash_only, a type that yb_hash_code normalizes is accepted
+ * without equalimage, since yb_hash_code is all that sees the value.
  */
 bool
-yb_safe_to_substitute_for_var(Expr *expr, Var *var)
+yb_safe_to_substitute_for_var(Expr *expr, Var *var, Oid collation,
+							  List *opfamilies, bool hash_only)
 {
 	Oid			exprtype = exprType((Node *) expr);
+	Oid			opclass;
+	Oid			opfamily;
+	Oid			opcintype;
+	Oid			equalimageproc;
 
-	if (IsBinaryCoercible(exprtype, var->vartype))
-		return true;
-
-	if (!yb_is_integer_type(exprtype) || !yb_is_integer_type(var->vartype))
+	if (IsA(expr, Const) && ((Const *) expr)->constisnull)
 		return false;
 
-	return !(IsA(expr, Const) && !((Const *) expr)->constisnull &&
-			 YbIsValueOutOfRange(var->vartype, exprtype,
-								 ((Const *) expr)->constvalue));
+	if (!IsBinaryCoercible(exprtype, var->vartype))
+	{
+		if (!yb_is_integer_type(exprtype) || !yb_is_integer_type(var->vartype))
+			return false;
+		if (IsA(expr, Const) &&
+			YbIsValueOutOfRange(var->vartype, exprtype,
+								((Const *) expr)->constvalue))
+			return false;
+	}
+
+	/*
+	 * The equalimage check of upstream eager aggregation
+	 * (create_grouping_expr_infos) and btree deduplication
+	 * (_bt_allequalimage), resolved through the default btree opclass instead
+	 * of the typcache: under YB the typcache gives the lsm family, which has
+	 * no equalimage (GH#40681).
+	 */
+	opclass = GetDefaultOpClass(var->vartype, BTREE_AM_OID);
+	if (!OidIsValid(opclass))
+		return false;
+
+	opfamily = get_opclass_family(opclass);
+	if (!list_member_oid(opfamilies, opfamily))
+		return false;
+
+	if (hash_only && yb_hash_code_normalizes(getBaseType(var->vartype),
+											 collation))
+		return true;
+
+	opcintype = get_opclass_input_type(opclass);
+	equalimageproc = get_opfamily_proc(opfamily, opcintype, opcintype,
+									   BTEQUALIMAGE_PROC);
+	if (!OidIsValid(equalimageproc))
+		return false;
+
+	return DatumGetBool(OidFunctionCall1Coll(equalimageproc, collation,
+											 ObjectIdGetDatum(opcintype)));
 }
 
 /*
@@ -4221,10 +4387,12 @@ yb_safe_to_substitute_for_var(Expr *expr, Var *var)
  *   When target_rti != 0: looks for a var from target_rti in the same EC as var
  *   Prefers a member of var's type over an integer of another width, which
  *   yb_expr_as_var_type has to convert (and guard, when narrowing).
+ *   hash_only is passed to yb_safe_to_substitute_for_var.
  *   Returns NULL if no suitable substitution is found.
  */
 EquivalenceMember *
-yb_find_ec_member_for_var(PlannerInfo *root, Var *var, Index rti, Index target_rti)
+yb_find_ec_member_for_var(PlannerInfo *root, Var *var, Index rti, Index target_rti,
+						  bool hash_only)
 {
 	ListCell   *lc;
 
@@ -4260,7 +4428,11 @@ yb_find_ec_member_for_var(PlannerInfo *root, Var *var, Index rti, Index target_r
 			else
 				candidate = em->em_is_const;
 
-			if (!candidate || !yb_safe_to_substitute_for_var(em->em_expr, var))
+			if (!candidate ||
+				!yb_safe_to_substitute_for_var(em->em_expr, var,
+											   ec->ec_collation,
+											   ec->ec_opfamilies,
+											   hash_only))
 				continue;
 
 			if (IsBinaryCoercible(exprType((Node *) em->em_expr), var->vartype))
