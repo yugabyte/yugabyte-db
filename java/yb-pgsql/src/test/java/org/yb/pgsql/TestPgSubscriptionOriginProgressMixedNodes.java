@@ -111,4 +111,70 @@ public class TestPgSubscriptionOriginProgressMixedNodes extends BasePgSubscripti
       stmt.execute("SELECT pg_replication_origin_session_reset()");
     }
   }
+
+  private long progressRows(String roident) throws Exception {
+    try (Connection conn = getConnectionBuilder().withTServer(ENABLED_NODE)
+                               .withDatabase("yb_system").connect();
+         Statement stmt = conn.createStatement()) {
+      return Long.parseLong(scalar(stmt,
+          "SELECT count(*) FROM pg_yb_replication_origin_progress WHERE roident = " + roident));
+    }
+  }
+
+  /**
+   * A drop on a node with subscriptions disabled still deletes the origin's progress row.  Origin
+   * IDs are reused, so otherwise a node with subscriptions enabled would load the dropped origin's
+   * progress as the next origin's, and a subscription using it would skip transactions.
+   */
+  @Test
+  public void testDropWhenDisabledDeletesProgress() throws Exception {
+    try (Connection enabled = nodeConn(ENABLED_NODE);
+         Statement enabledStmt = enabled.createStatement();
+         Connection disabled = nodeConn(DISABLED_NODE);
+         Statement disabledStmt = disabled.createStatement()) {
+      String id = scalar(enabledStmt, "SELECT pg_replication_origin_create('o1')");
+      enabledStmt.execute("SELECT pg_replication_origin_advance('o1', '1000/0')");
+      assertEquals("rows after the advance", 1L, progressRows(id));
+
+      // The disabled node may need a moment to see o1 in the catalog.
+      TestUtils.waitFor(() -> {
+        try {
+          disabledStmt.execute("SELECT pg_replication_origin_drop('o1')");
+          return true;
+        } catch (SQLException e) {
+          return false;
+        }
+      }, TIMEOUT_MS, POLL_INTERVAL_MS);
+      assertEquals("rows after the drop", 0L, progressRows(id));
+
+      // The enabled node's memory still holds o1's progress under the same ID.
+      assertEquals("the new origin reuses the dropped origin's ID", id,
+                   scalar(enabledStmt, "SELECT pg_replication_origin_create('o2')"));
+      enabledStmt.execute("SELECT pg_replication_origin_session_setup('o2')");
+      assertEquals("o2's progress", null,
+                   scalar(enabledStmt, "SELECT pg_replication_origin_session_progress(false)"));
+      enabledStmt.execute("SELECT pg_replication_origin_session_reset()");
+    }
+  }
+
+  /**
+   * Creating an origin deletes a progress row left under its ID, so the new origin starts with no
+   * progress even if the drop that freed the ID did not delete the row.
+   */
+  @Test
+  public void testCreateDeletesLeftoverProgress() throws Exception {
+    try (Connection conn = nodeConn(DISABLED_NODE); Statement stmt = conn.createStatement()) {
+      String id = scalar(stmt, "SELECT pg_replication_origin_create('o1')");
+      stmt.execute("SELECT pg_replication_origin_drop('o1')");
+      try (Connection sys = getConnectionBuilder().withTServer(ENABLED_NODE)
+                                .withDatabase("yb_system").connect();
+           Statement sysStmt = sys.createStatement()) {
+        sysStmt.execute("INSERT INTO pg_yb_replication_origin_progress VALUES ("
+                        + id + ", '1000/0')");
+      }
+      assertEquals("the new origin reuses the dropped origin's ID", id,
+                   scalar(stmt, "SELECT pg_replication_origin_create('o2')"));
+      assertEquals("rows after the create", 0L, progressRows(id));
+    }
+  }
 }
