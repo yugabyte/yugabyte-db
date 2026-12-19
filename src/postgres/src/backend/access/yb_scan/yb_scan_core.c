@@ -3849,10 +3849,19 @@ YbNeedsPgRecheck(YbOpaque yb_scan)
 	return ybRecheck(NULL /* tup */ , yb_scan);
 }
 
+/*
+ * How many consecutive rows one ybc_getnext_heaptuple call may reject in the
+ * caller's memory context before later fetches move to recheck_cxt.
+ */
+#define YB_RECHECK_CXT_SWITCH_ROWS 16
+
 HeapTuple
 ybc_getnext_heaptuple(YbOpaque ybScan, ScanDirection dir)
 {
 	HeapTuple	tup = NULL;
+	MemoryContext caller_cxt = CurrentMemoryContext;
+	bool		in_recheck_cxt = false;
+	int			nrejected = 0;
 
 	if (ybScan->quit_scan)
 		return NULL;
@@ -3861,20 +3870,55 @@ ybc_getnext_heaptuple(YbOpaque ybScan, ScanDirection dir)
 	while (HeapTupleIsValid(tup = ybcFetchNextHeapTuple(ybScan, dir)))
 	{
 		if (!ybScan->needs_recheck)
-			return tup;
+			break;
 
 		/*
 		 * Do a YB recheck first before deferring to a PG recheck if needed.
 		 * In case of heap/system scans, this is the main check, and it is
 		 * unexpected to need a PG recheck as there is no such code to do that.
 		 */
-		if (ybRecheck(tup, ybScan))
+		if (!ybRecheck(tup, ybScan))
+			break;
+
+		YBCPgIncrementIndexRecheckCount();
+
+		/*
+		 * heap_freetuple frees only the tuple: the column values and ybctid
+		 * the fetch allocated stay in the caller's context, which the
+		 * executor resets only after a row is returned.  Without a bound key
+		 * the run of rejections before that can be most of a table.
+		 *
+		 * After YB_RECHECK_CXT_SWITCH_ROWS consecutive rejections, fetch the
+		 * rest into recheck_cxt and reset it after each rejection; the row
+		 * finally accepted is copied out to the caller's context.  The switch
+		 * waits for a run so that scans with closely interleaved accepted and
+		 * rejected rows, which leave little behind between returned rows, do
+		 * not pay that copy on every row they return.  Callers that never
+		 * reset their context keep up to that many rejected rows per call.
+		 */
+		if (in_recheck_cxt)
+			MemoryContextReset(ybScan->recheck_cxt);
+		else
 		{
-			YBCPgIncrementIndexRecheckCount();
 			heap_freetuple(tup);
-			continue;
+			if (++nrejected < YB_RECHECK_CXT_SWITCH_ROWS)
+				continue;
+			if (ybScan->recheck_cxt == NULL)
+				ybScan->recheck_cxt =
+					AllocSetContextCreate(GetMemoryChunkContext(ybScan),
+										  "YB recheck",
+										  ALLOCSET_DEFAULT_SIZES);
+			MemoryContextSwitchTo(ybScan->recheck_cxt);
+			in_recheck_cxt = true;
 		}
-		break;
+	}
+
+	if (in_recheck_cxt)
+	{
+		MemoryContextSwitchTo(caller_cxt);
+		if (HeapTupleIsValid(tup))
+			tup = heap_copytuple(tup);
+		MemoryContextReset(ybScan->recheck_cxt);
 	}
 	return tup;
 }
@@ -3927,6 +3971,8 @@ ybc_free_ybscan(YbOpaque ybscan)
 	if (ybscan != NULL)
 	{
 		YBCPgDeleteStatement(ybscan->handle);
+		if (ybscan->recheck_cxt != NULL)
+			MemoryContextDelete(ybscan->recheck_cxt);
 		pfree(ybscan);
 	}
 }
