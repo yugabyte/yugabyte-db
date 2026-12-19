@@ -61,9 +61,36 @@ func SetHostVersion(version string) {
 	hostVersion = version
 }
 
+// userAgentPrefixEnv lets a program that runs the CLI put its own product token first.
+const userAgentPrefixEnv = "YBA_USER_AGENT_PREFIX"
+
+const maxUserAgentPrefixLength = 256
+
 // UserAgent identifies YBA CLI requests in YBA's API usage telemetry
 func UserAgent() string {
-	return "yba-cli/" + cliVersion
+	ua := "yba-cli/" + cliVersion
+	// YBA counts calls by the first product token, so the caller's token goes first.
+	if prefix := userAgentPrefix(); prefix != "" {
+		return prefix + " " + ua
+	}
+	return ua
+}
+
+// userAgentPrefix drops a value that would break the header, so a bad value never fails a call.
+func userAgentPrefix() string {
+	prefix := strings.TrimSpace(os.Getenv(userAgentPrefixEnv))
+	if len(prefix) > maxUserAgentPrefixLength {
+		logrus.Debugf("Ignoring %s: longer than %d bytes\n",
+			userAgentPrefixEnv, maxUserAgentPrefixLength)
+		return ""
+	}
+	for i := 0; i < len(prefix); i++ {
+		if prefix[i] < 0x20 || prefix[i] > 0x7e {
+			logrus.Debugf("Ignoring %s: not printable ASCII\n", userAgentPrefixEnv)
+			return ""
+		}
+	}
+	return prefix
 }
 
 // GetHostVersion fetches the version of YBA Host
