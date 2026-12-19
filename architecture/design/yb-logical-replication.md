@@ -487,7 +487,8 @@ and commits once per remote transaction. With it, a transaction's writes are buf
 consecutive received transactions are grouped into one local REPEATABLE READ transaction, whose
 commit writes the origin's progress once, at the batch's last `end_lsn`; and the rows that queued UPDATEs and DELETEs
 need are read in one round trip per run, bounded in rows and bytes. A row a lookup missed is
-reported as missing and the change skipped, as without batching, and the miss ends the batch.
+reported as missing and the change skipped, as without batching, and the miss ends the batch;
+a DELETE writes without reading the row, so it still deletes one committed after the lookup.
 Because a batch reads at its start, that transaction can also miss a row a local session committed
 after that but before the lookup (limitation 15).
 
@@ -736,8 +737,8 @@ subscription, the table and the universe.
 origin advance, so 3.1 and 3.2 hold per batch and G3's argument is unchanged. While a batch is open
 its transactions are pending, so `flush` stays at the last closed batch, and a keepalive is taken
 only between batches. Grouping does change some apply semantics; the most serious is that an
-UPDATE or DELETE can miss a row that a local session committed after the batch's read point, which
-is then reported as missing and skipped, as an unbatched miss is. The full list is in
+UPDATE can miss a row that a local session committed after the batch's read point, which is then
+reported as missing and skipped, as an unbatched miss is. The full list is in
 [apply-batching-semantics](yb-logical-replication-apply-batching-semantics.md).
 
 **Pull mode.** A peek always starts at the slot's confirmed position, so START_REPLICATION's
@@ -952,7 +953,7 @@ Known failing tests:
 15. **Apply skips a row committed after its lookup missed it**, reporting `update_missing` or
     `delete_missing` as upstream does ([Invariant 2.2](#g2-a-change-is-applied-as-upstream-would-apply-it)).
     In a batch the lookup reads at the batch's start, so a row committed after that is also
-    missed. Locking missed keys at commit (`yb_lock_missed_row`) is kept for a separate PR, local
+    missed by an UPDATE (a batched DELETE still deletes it). Locking missed keys at commit (`yb_lock_missed_row`) is kept for a separate PR, local
     branch `09b-missed-row-lock`.
 
 ## Miscellaneous
