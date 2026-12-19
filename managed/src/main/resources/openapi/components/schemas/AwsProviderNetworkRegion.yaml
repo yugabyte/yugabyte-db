@@ -1,0 +1,37 @@
+title: AwsProviderNetworkRegion
+description: |
+  AwsProviderNetworkRegion
+
+  An AWS region of a provider. Part of AwsProviderNetworkSpec.
+type: object
+required:
+  - code
+  - vpc_id
+  - security_group_ids
+  - zones
+properties:
+  code:
+    description: AWS region code
+    type: string
+    example: us-west-2
+    minLength: 1
+  vpc_id:
+    description: ID of the VPC of the region
+    type: string
+    example: vpc-0a1b2c3d4e5f67890
+    minLength: 1
+  security_group_ids:
+    description: IDs of the security groups that YBA attaches to the nodes. They must be in the VPC.
+    type: array
+    items:
+      type: string
+      minLength: 1
+    minItems: 1
+  zones:
+    description: 'Availability zones of the region, each with its subnet'
+    type: array
+    items:
+      $ref: "./AwsProviderNetworkZone.yaml"
+    minItems: 1
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview

@@ -1,0 +1,19 @@
+title: ProviderNetworkSpec
+description: |
+  ProviderNetworkSpec
+
+  The networks that a provider of one cloud uses, which the customer has created: YBA checks
+  them and never creates or changes them. cloud selects the variant. Part of
+  ProviderValidationSpec.
+oneOf:
+  - $ref: "./AwsProviderNetworkSpec.yaml"
+  - $ref: "./GcpProviderNetworkSpec.yaml"
+  - $ref: "./AzuProviderNetworkSpec.yaml"
+discriminator:
+  propertyName: cloud
+  mapping:
+    AWS: ./AwsProviderNetworkSpec.yaml
+    GCP: ./GcpProviderNetworkSpec.yaml
+    AZU: ./AzuProviderNetworkSpec.yaml
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview
