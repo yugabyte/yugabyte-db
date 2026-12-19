@@ -503,12 +503,24 @@ public class TaskInfo extends Model {
     return query.findList();
   }
 
+  /**
+   * @deprecated Use {@link #getIncompleteTasks(Set)}, which returns the tasks unsorted.
+   */
+  @Deprecated
   public static List<TaskInfo> getLatestIncompleteBackupTask() {
     return find.query()
         .where()
         .eq("task_type", TaskType.CreateBackup)
         .notIn("task_state", COMPLETED_STATES)
         .orderBy("create_time desc")
+        .findList();
+  }
+
+  public static List<TaskInfo> getIncompleteTasks(Set<TaskType> taskTypes) {
+    return find.query()
+        .where()
+        .in("task_type", taskTypes)
+        .notIn("task_state", COMPLETED_STATES)
         .findList();
   }
 
