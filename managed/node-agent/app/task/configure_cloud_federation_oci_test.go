@@ -21,6 +21,7 @@ const (
 	testAudience = "//iam.googleapis.com/projects/1/locations/global/" +
 		"workloadIdentityPools/p/providers/a"
 	testDomain    = "https://idcs-abc123.identity.oraclecloud.com"
+	testRoleArn   = "arn:aws:iam::123456789012:role/r"
 	testHome      = "/home/yugabyte"
 	testBin       = testHome + "/node-agent/pkg/bin/node-agent"
 	testTokenFile = testHome + "/.yugabyte/federation/oci-identity-token.jwt"
@@ -55,18 +56,89 @@ func TestDesiredStateHashOciSource(t *testing.T) {
 		base == hash(testAudience, testDomain, "/home/other") {
 		t.Error("the hash must be stable and change with the source, audience, domain and home")
 	}
-	ociToS3 := s3Handler("arn:aws:iam::123456789012:role/r", testAudience, "p")
-	ociToS3.param.SourceCloud = pb.ConfigureCloudFederationInput_OCI
 	for want, h := range map[string]*ConfigureCloudFederation{
 		"ociSource config is required": ociHandler(testAudience, ""),
 		"invalid identity domain":      ociHandler(testAudience, "http://insecure.example.com"),
 		"audience":                     ociHandler("not a valid audience!!", testDomain),
 		"unsupported federation":       {param: &pb.ConfigureCloudFederationInput{}},
-		"is not supported":             ociToS3,
+		"is not supported":             awsToAws(),
 	} {
 		if _, err := h.desiredStateHash(testHome); !strings.Contains(fmt.Sprint(err), want) {
 			t.Errorf("want an error with %q, got %v", want, err)
 		}
+	}
+}
+
+func awsToAws() *ConfigureCloudFederation {
+	h := s3Handler(testRoleArn, testAudience, "p")
+	h.param.SourceCloud = pb.ConfigureCloudFederationInput_AWS
+	return h
+}
+
+func ociS3Handler(audience, domain string) *ConfigureCloudFederation {
+	h := s3Handler(testRoleArn, audience, "p")
+	h.param.SourceCloud = pb.ConfigureCloudFederationInput_OCI
+	if domain != "" {
+		h.param.OciSource = &pb.OciSourceConfig{IdentityDomainUrl: domain}
+	}
+	return h
+}
+
+func TestDesiredStateHashOciToS3(t *testing.T) {
+	hash := func(h *ConfigureCloudFederation, home string) string {
+		got, err := h.desiredStateHash(home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	base := hash(ociS3Handler(testAudience, testDomain), testHome)
+	gcpSource := s3Handler(testRoleArn, testAudience, "p")
+	other := ociS3Handler(testAudience, "https://idcs-x.identity.oraclecloud.com")
+	roleB := ociS3Handler(testAudience, testDomain)
+	roleB.param.GetS3().RoleArn = "arn:aws:iam::123456789012:role/other"
+	if base != hash(ociS3Handler(testAudience, testDomain), testHome) ||
+		base == hash(gcpSource, testHome) || base == hash(other, testHome) ||
+		base == hash(roleB, testHome) || base == hash(ociS3Handler(testAudience, testDomain), "/h") {
+		t.Error("the hash must be stable and change with the source, domain, role and home")
+	}
+	// The audience is not used on the node, so changing it must not restart YBC.
+	if base != hash(ociS3Handler(testAudience+"x", testDomain), testHome) {
+		t.Error("the audience must not change the OCI -> S3 hash")
+	}
+	for want, h := range map[string]*ConfigureCloudFederation{
+		"ociSource config is required": ociS3Handler(testAudience, ""),
+		"invalid identity domain":      ociS3Handler(testAudience, "http://insecure.example.com"),
+	} {
+		if _, err := h.desiredStateHash(testHome); !strings.Contains(fmt.Sprint(err), want) {
+			t.Errorf("want an error with %q, got %v", want, err)
+		}
+	}
+}
+
+// The OCI variant reads the refresher's token file and never the GCE metadata server.
+func TestAwsCredentialProcessTemplateOci(t *testing.T) {
+	render := func(tokenFile string) string {
+		path := filepath.Join("../../resources/templates/server", awsCredentialProcessTemplate)
+		out, err := module.ResolveTemplateStrict(context.Background(), map[string]any{
+			"audience": testAudience, "role_arn": testRoleArn, "token_file": tokenFile,
+		}, path, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	oci, gce := render(testTokenFile), render("")
+	for _, want := range []string{`jwt=$(cat "` + testTokenFile + `"`, "AssumeRoleWithWebIdentity"} {
+		if !strings.Contains(oci, want) {
+			t.Errorf("missing %q in the OCI script:\n%s", want, oci)
+		}
+	}
+	if strings.Contains(oci, "metadata.google.internal") || strings.Contains(oci, "AUDIENCE") {
+		t.Errorf("the OCI script must not use the GCE metadata server:\n%s", oci)
+	}
+	if !strings.Contains(gce, "metadata.google.internal") || strings.Contains(gce, "cat ") {
+		t.Errorf("the GCE script changed:\n%s", gce)
 	}
 }
 
@@ -159,5 +231,32 @@ func TestOciTokenFresh(t *testing.T) {
 				t.Errorf("%s past the floor, written %s ago: fresh = %t", margin, age, got)
 			}
 		}
+	}
+}
+
+func TestDropStaleOciRefresher(t *testing.T) {
+	for name, tc := range map[string]struct {
+		handler *ConfigureCloudFederation
+		removed bool
+	}{
+		"aws source removes the refresher": {gcsHandler(testAudience), true},
+		"gcp source removes the refresher": {
+			s3Handler("arn:aws:iam::123456789012:role/r", testAudience, "p"), true,
+		},
+		"oci source keeps the refresher": {ociHandler(testAudience, testDomain), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			called := false
+			err := tc.handler.dropStaleOciRefresher(context.Background(), func(context.Context) error {
+				called = true
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if called != tc.removed {
+				t.Errorf("remove called = %v, want %v", called, tc.removed)
+			}
+		})
 	}
 }

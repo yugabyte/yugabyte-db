@@ -15,6 +15,7 @@ import com.yugabyte.yw.common.certmgmt.CertificateHelper;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.models.AccessKey;
 import com.yugabyte.yw.models.AvailabilityZone;
+import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.helpers.BaseBeanValidator;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
@@ -121,15 +122,36 @@ public abstract class ProviderFieldsValidator extends BaseBeanValidator {
             null);
       }
     }
+    // A cloud provider's nodes all run on its cloud and hold one set of federation artifacts, so
+    // two targets they can reach would fail every node in ManageCloudFederation. An on-prem
+    // provider spans clouds, so each node takes the one its own cloud reaches.
+    if (providerCloud != CloudType.onprem) {
+      long reachable =
+          targets.stream()
+              .filter(t -> CrossCloudFederationDirections.isSupported(providerCloud, t.targetCloud))
+              .count();
+      if (reachable > 1) {
+        throwBeanProviderValidatorError(
+            "FEDERATED_IAM_TARGET_CLOUD",
+            String.format(
+                "Nodes on cloud %s can federate to only one target cloud, but %d are configured."
+                    + " Keep one.",
+                providerCloud, reachable),
+            null);
+      }
+    }
     validateOciIdentityDomainUrl(provider);
   }
 
-  /** An OCI provider needs a well-formed identity domain URL to federate. */
+  /**
+   * An OCI provider needs a well-formed identity domain URL to federate; an on-prem one may set
+   * one, and it must be well formed.
+   */
   private void validateOciIdentityDomainUrl(Provider provider) {
-    if (provider.getCloudCode() != CloudType.oci) {
+    String url = CloudInfoInterface.getOciIdentityDomainUrl(provider);
+    if (url == null && provider.getCloudCode() != CloudType.oci) {
       return;
     }
-    String url = CloudInfoInterface.getOciIdentityDomainUrl(provider);
     if (url == null) {
       throwBeanProviderValidatorError(
           "OCI_IDENTITY_DOMAIN_URL",
@@ -153,6 +175,36 @@ public abstract class ProviderFieldsValidator extends BaseBeanValidator {
   public void validate(Provider provider, @Nullable Provider existingProvider) {
     validate(provider);
     validateGcpFederationAudience(provider, existingProvider);
+    validateOciUrlOnProviderWithAwsNodes(provider, existingProvider);
+  }
+
+  /**
+   * Setting the OCI identity domain URL declares the gcp audience to be for OCI nodes, which AWS
+   * nodes cannot use, so it is refused while the provider backs a node recorded as running on AWS.
+   */
+  private void validateOciUrlOnProviderWithAwsNodes(
+      Provider provider, @Nullable Provider existingProvider) {
+    if (existingProvider == null
+        || provider.getCloudCode() != CloudType.onprem
+        || CloudInfoInterface.getOciIdentityDomainUrl(provider) == null
+        || CloudInfoInterface.getOciIdentityDomainUrl(existingProvider) != null) {
+      return;
+    }
+    boolean hasAwsNodes =
+        Customer.get(provider.getCustomerUUID())
+            .getUniversesForProvider(provider.getUuid())
+            .stream()
+            .flatMap(u -> u.getNodes().stream())
+            .anyMatch(
+                n -> n.cloudInfo != null && CloudType.aws.name().equals(n.cloudInfo.physicalCloud));
+    if (hasAwsNodes) {
+      throwBeanProviderValidatorError(
+          "OCI_IDENTITY_DOMAIN_URL",
+          "OCI identity domain URL cannot be set: the provider has nodes running on AWS, which"
+              + " cannot use a gcp target that is for OCI nodes. Use a separate provider for the"
+              + " OCI nodes.",
+          null);
+    }
   }
 
   /**

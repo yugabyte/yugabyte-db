@@ -53,6 +53,7 @@ public class NodeCloudDetectorTest {
     String gcpInstanceId;
     String imdsV2Token;
     String awsInstanceId;
+    String ociInstanceId;
     boolean resolveGcpDnsName = true;
     // Set for an instance whose IMDS is configured to require a v2 token.
     boolean requireImdsV2;
@@ -79,6 +80,11 @@ public class NodeCloudDetectorTest {
       }
       if (url.contains("/latest/api/token")) {
         return respond(imdsV2Token);
+      }
+      if (url.contains("/opc/v2/")) {
+        return command.contains("Authorization:Bearer Oracle")
+            ? respond(ociInstanceId)
+            : ShellResponse.create(CURL_HTTP_ERROR, "");
       }
       boolean sentToken = command.stream().anyMatch(a -> a.startsWith("X-aws-ec2-metadata-token:"));
       if (requireImdsV2 && !sentToken) {
@@ -143,6 +149,22 @@ public class NodeCloudDetectorTest {
     node.gcpInstanceId = "4philo2932481";
     node.awsInstanceId = "i-0abc123";
     assertEquals(CloudType.gcp, detect(node));
+  }
+
+  @Test
+  public void testDetectOci() {
+    FakeNode node = new FakeNode();
+    node.ociInstanceId = "ocid1.instance.oc1..aaaa";
+    assertEquals(CloudType.oci, detect(node));
+  }
+
+  @Test
+  public void testOciIsProbedOnlyAfterGcpAndAwsDecline() {
+    FakeNode node = new FakeNode();
+    node.gcpInstanceId = "4philo2932481";
+    node.ociInstanceId = "ocid1.instance.oc1..aaaa";
+    assertEquals(CloudType.gcp, detect(node));
+    assertTrue(node.commands.stream().flatMap(List::stream).noneMatch(a -> a.contains("/opc/")));
   }
 
   @Test
@@ -217,12 +239,12 @@ public class NodeCloudDetectorTest {
     node.requireImdsV2 = true;
     detect(node);
     // The node-agent bash wrapper single-quotes any argument containing a space without escaping
-    // it, so no probe argument may contain a space or a quote.
+    // it, so no probe argument may contain a quote.
     for (List<String> command : node.commands) {
       for (String arg : command) {
         assertTrue(
             "argument must be shell-safe: " + arg,
-            !arg.contains(" ") && !arg.contains("'") && !arg.contains("\"") && !arg.contains("*"));
+            !arg.contains("'") && !arg.contains("\"") && !arg.contains("*"));
       }
     }
   }

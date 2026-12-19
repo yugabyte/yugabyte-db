@@ -18,7 +18,7 @@ public class CrossCloudFederationDirectionsTest {
         Map.of(
             CloudType.aws, Set.of(CloudType.gcp),
             CloudType.gcp, Set.of(CloudType.aws),
-            CloudType.oci, Set.of(CloudType.gcp));
+            CloudType.oci, Set.of(CloudType.gcp, CloudType.aws));
     for (CloudType source : CloudType.values()) {
       Set<CloudType> targets = served.getOrDefault(source, Set.of());
       assertEquals(source.name(), targets, CrossCloudFederationDirections.supportedTargets(source));
@@ -38,14 +38,13 @@ public class CrossCloudFederationDirectionsTest {
   @Test
   public void testConfigurableTargets() {
     Set<CloudType> both = Set.of(CloudType.aws, CloudType.gcp);
+    Set<CloudType> ociTargets = Set.of(CloudType.aws, CloudType.gcp, CloudType.oci);
     assertEquals(both, CrossCloudFederationDirections.configurableTargets(CloudType.aws));
     assertEquals(both, CrossCloudFederationDirections.configurableTargets(CloudType.gcp));
     assertEquals(both, CrossCloudFederationDirections.configurableTargets(CloudType.onprem));
     assertEquals(
         Set.of(CloudType.azu), CrossCloudFederationDirections.configurableTargets(CloudType.azu));
-    assertEquals(
-        Set.of(CloudType.gcp, CloudType.oci),
-        CrossCloudFederationDirections.configurableTargets(CloudType.oci));
+    assertEquals(ociTargets, CrossCloudFederationDirections.configurableTargets(CloudType.oci));
   }
 
   private static void assertValidOciIdentityDomainUrl(boolean valid, String... urls) {
