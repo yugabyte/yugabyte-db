@@ -4333,6 +4333,14 @@
   boot_val => 'true',
 },
 
+{ name => 'yb_enable_implied_clause_detection', type => 'bool', context => 'PGC_USERSET', group => 'QUERY_TUNING_METHOD',
+  short_desc => 'Leave a condition out of row estimates when the other conditions imply it.',
+  long_desc => 'Applies to conditions on stored generated columns and on index expressions.  The legacy cost model counts every condition.',
+  flags => 'GUC_EXPLAIN',
+  variable => 'yb_enable_implied_clause_detection',
+  boot_val => 'true',
+},
+
 { name => 'yb_enable_index_aggregate_pushdown', type => 'bool', context => 'PGC_USERSET', group => 'QUERY_TUNING_METHOD',
   short_desc => 'Push supported index aggregate operations to DocDB.',
   long_desc => 'This affects IndexScan, not IndexOnlyScan.',

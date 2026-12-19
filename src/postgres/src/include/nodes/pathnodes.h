@@ -782,6 +782,16 @@ struct PlannerInfo
 	 * yb_first_fetch_limit applies the executor's own pass-through rules.
 	 */
 	Cardinality yb_limit_tuples;
+
+	/*
+	 * YB: The functional dependencies of the query's relations (YbFuncDep),
+	 * and the relations whose dependencies are in the list.  They are kept
+	 * here so that each relation is examined once per planner run.
+	 * yb_find_func_dep fills and reads them.  A YbFuncDep is not a Node, so
+	 * the list is not written.
+	 */
+	List	   *yb_func_deps pg_node_attr(read_write_ignore);
+	Relids		yb_func_dep_relids;
 };
 
 

@@ -13,6 +13,7 @@ top_builddir = ../../../..
 include $(top_builddir)/src/Makefile.global
 
 OBJS = \
+	yb_funcdeps.o \
 	yb_uniqkeys.o \
 	\
 	allpaths.o \

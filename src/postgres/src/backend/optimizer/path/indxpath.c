@@ -44,6 +44,7 @@
 #include "executor/ybExpr.h"
 #include "optimizer/planmain.h"
 #include "optimizer/tlist.h"
+#include "optimizer/yb_funcdeps.h"
 #include "optimizer/yb_merge_scan.h"
 #include "parser/parse_coerce.h"
 #include "parser/parsetree.h"
@@ -5538,39 +5539,12 @@ yb_can_pushdown_distinct(PlannerInfo *root, IndexOptInfo *index)
 }
 
 /*
- * yb_op_is_btree_equality
- *	  Return true if opno is an equality operator in some btree opfamily.
+ * yb_try_derive_equal_from_clauses
+ *	  Try to derive an equality clause for an index column by substituting
+ *	  Var = Const bindings from the given clause list into the generation
+ *	  expression.  Returns a RestrictInfo if successful, NULL otherwise.
  *
- * This is a semantic equality test.  Testing the restriction estimator
- * (get_oprrest == F_EQSEL) is not: many non-equality operators borrow eqsel
- * (e.g. the geometric "same as" ~= operators), and treating such an operator
- * as equality would derive a binding the clause does not imply.
- */
-static bool
-yb_op_is_btree_equality(Oid opno)
-{
-	List	   *interpretations = get_op_index_interpretation(opno);
-	ListCell   *lc;
-	bool		result = false;
-
-	foreach(lc, interpretations)
-	{
-		OpIndexInterpretation *interp = (OpIndexInterpretation *) lfirst(lc);
-
-		if (interp->cmptype == COMPARE_EQ)
-		{
-			result = true;
-			break;
-		}
-	}
-	list_free_deep(interpretations);
-	return result;
-}
-
-/*
- * yb_find_eq_const_for_var_in_clauses
- *	  Search a list of RestrictInfo clauses for an equality "var = const"
- *	  matching the given Var.  Returns the Const node if found, NULL otherwise.
+ * This is used for OR-arm clauses which don't form equivalence classes.
  *
  * Two limitations bound what this derives:
  * - Binding source: only the passed-in clauses are searched.  For OR arms that
@@ -5582,120 +5556,26 @@ yb_op_is_btree_equality(Oid opno)
  *   f(t1.x) = f(t2.x) for an indexed expression or generated column f.
  * Widening either would let more OR-arm cases derive.  See issue #31672.
  */
-static Expr *
-yb_find_eq_const_for_var_in_clauses(Var *var, List *clauses)
-{
-	ListCell   *lc;
-
-	foreach(lc, clauses)
-	{
-		RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);
-		OpExpr	   *opexpr;
-		Node	   *leftop;
-		Node	   *rightop;
-
-		if (!IsA(rinfo->clause, OpExpr))
-			continue;
-
-		opexpr = (OpExpr *) rinfo->clause;
-		if (list_length(opexpr->args) != 2)
-			continue;
-
-		if (!yb_op_is_btree_equality(opexpr->opno))
-			continue;
-
-		leftop = (Node *) linitial(opexpr->args);
-		rightop = (Node *) lsecond(opexpr->args);
-
-		if (leftop && IsA(leftop, RelabelType))
-			leftop = (Node *) ((RelabelType *) leftop)->arg;
-		if (rightop && IsA(rightop, RelabelType))
-			rightop = (Node *) ((RelabelType *) rightop)->arg;
-
-		/*
-		 * The Const is substituted in place of the Var, so it must be
-		 * non-null (a Var = NULL binding does not pin the column to a value)
-		 * and must have the column's type or be an integer of another width,
-		 * which yb_expr_as_var_type converts --- see
-		 * yb_safe_to_substitute_for_var.
-		 */
-		if (IsA(leftop, Var) && IsA(rightop, Const) &&
-			((Var *) leftop)->varno == var->varno &&
-			((Var *) leftop)->varattno == var->varattno &&
-			!((Const *) rightop)->constisnull &&
-			yb_safe_to_substitute_for_var((Expr *) rightop, var))
-			return (Expr *) rightop;
-
-		if (IsA(rightop, Var) && IsA(leftop, Const) &&
-			((Var *) rightop)->varno == var->varno &&
-			((Var *) rightop)->varattno == var->varattno &&
-			!((Const *) leftop)->constisnull &&
-			yb_safe_to_substitute_for_var((Expr *) leftop, var))
-			return (Expr *) leftop;
-	}
-	return NULL;
-}
-
-/* Context for yb_substitute_consts_mutator */
-typedef struct
-{
-	Index		relid;
-	List	   *clauses;
-	bool		failed;
-} YbSubstConstsContext;
-
-static Node *
-yb_substitute_consts_mutator(Node *node, void *context)
-{
-	YbSubstConstsContext *ctx = (YbSubstConstsContext *) context;
-
-	if (node == NULL || ctx->failed)
-		return NULL;
-
-	if (IsA(node, Var))
-	{
-		Var		   *var = (Var *) node;
-
-		if (var->varno == ctx->relid && var->varattno > 0)
-		{
-			Expr	   *constval =
-				yb_find_eq_const_for_var_in_clauses(var, ctx->clauses);
-
-			if (constval)
-				return (Node *) yb_expr_as_var_type(copyObject(constval), var);
-
-			ctx->failed = true;
-			return NULL;
-		}
-	}
-
-	return expression_tree_mutator(node, yb_substitute_consts_mutator, context);
-}
-
-/*
- * yb_try_derive_equal_from_clauses
- *	  Try to derive an equality clause for an index column by substituting
- *	  Var = Const bindings from the given clause list into the generation
- *	  expression.  Returns a RestrictInfo if successful, NULL otherwise.
- *
- * This is used for OR-arm clauses which don't form equivalence classes.
- */
 static RestrictInfo *
-yb_try_derive_equal_from_clauses(PlannerInfo *root, Index relid,
-								 Expr *inferrable_expr, Expr *generation_expr,
+yb_try_derive_equal_from_clauses(PlannerInfo *root, YbFuncDep *fd,
 								 Oid opfamily, List *clauses)
 {
-	YbSubstConstsContext context;
 	Expr	   *substituted;
 	OpExpr	   *derived_clause;
+	bool		all_const;
 
-	context.relid = relid;
-	context.clauses = clauses;
-	context.failed = false;
-
-	substituted = (Expr *)
-		yb_substitute_consts_mutator((Node *) generation_expr, &context);
-	if (context.failed || substituted == NULL)
+	/*
+	 * A Const is substituted in place of each Var, so it must be non-null (a
+	 * Var = NULL binding does not pin the column to a value) and must have
+	 * the column's type or be an integer of another width, which
+	 * yb_expr_as_var_type converts --- see yb_safe_to_substitute_for_var.
+	 * yb_func_dep_value takes no other constant as a value here.
+	 */
+	substituted = (Expr *) yb_func_dep_value(root, fd, clauses,
+											 NULL /* self */ ,
+											 false /* for_estimate */ ,
+											 &all_const);
+	if (substituted == NULL || !all_const)
 		return NULL;
 
 	/*
@@ -5714,8 +5594,8 @@ yb_try_derive_equal_from_clauses(PlannerInfo *root, Index relid,
 	 * level and is run through check_mergejoinable/check_batchable.
 	 * make_simple_restrictinfo would instead hardcode security_level 0.
 	 */
-	derived_clause = yb_create_derived_clause(inferrable_expr, substituted,
-											  opfamily);
+	derived_clause = yb_create_derived_clause((Expr *) copyObject(fd->dependent),
+											  substituted, opfamily);
 	if (derived_clause == NULL)
 		return NULL;
 
@@ -5741,8 +5621,6 @@ yb_derive_equal_cond(PlannerInfo *root, RelOptInfo *rel,
 					 IndexClauseSet *clauseset)
 {
 	Relids		outer_relids = NULL;
-	Relation	base_rel;
-	RangeTblEntry *rte;
 	ListCell   *expr_lc;
 
 	/* skip non-YB and hypothetical indexes */
@@ -5760,8 +5638,6 @@ yb_derive_equal_cond(PlannerInfo *root, RelOptInfo *rel,
 		}
 	}
 
-	rte = root->simple_rte_array[rel->relid];
-	base_rel = table_open(rte->relid, NoLock);
 	expr_lc = list_head(index->indexprs);
 
 	/* process each index key */
@@ -5772,6 +5648,7 @@ yb_derive_equal_cond(PlannerInfo *root, RelOptInfo *rel,
 		AttrNumber	attnum = index->indexkeys[i];
 		List	   *rinfos = NIL;
 		Node	   *index_expr = NULL;
+		YbFuncDep  *fd;
 
 		/* An expression key takes the next index expression. */
 		if (attnum == InvalidAttrNumber)
@@ -5788,46 +5665,23 @@ yb_derive_equal_cond(PlannerInfo *root, RelOptInfo *rel,
 		if (yb_equality_index_clause(index, clauseset->indexclauses[i], i))
 			continue;
 
-		if (attnum == InvalidAttrNumber)
-		{
-			/* expression index */
-			index_expr = copyObject(index_expr);
-			ChangeVarNodes(index_expr, 1, rel->relid, 0);
+		/*
+		 * Skip a key that is not a stored generated column or an index
+		 * expression that reads a column.
+		 */
+		fd = yb_find_func_dep(root, rel, attnum, index_expr);
+		if (fd == NULL)
+			continue;
 
-			/*
-			 * A constant index expression (no Vars) would yield a trivial
-			 * "const = const" clause after EC substitution; skip it.
-			 */
-			if (!contain_var_clause(index_expr))
-				continue;
-
-			inferrable_expr = (Expr *) index_expr;
-			generation_expr = (Expr *) index_expr;
-		}
-		else
-		{
-			/* regular column - check if generated */
-			TupleDesc	tupdesc = RelationGetDescr(base_rel);
-			Form_pg_attribute attr = TupleDescAttr(tupdesc, attnum - 1);
-
-			if (attr->attgenerated != ATTRIBUTE_GENERATED_STORED)
-				continue;
-
-			generation_expr = (Expr *) build_column_default(base_rel, attnum);
-			ChangeVarNodes((Node *) generation_expr, 1, rel->relid, 0);
-
-			inferrable_expr = (Expr *) makeVar(rel->relid, attnum, attr->atttypid,
-											   attr->atttypmod, attr->attcollation, 0);
-		}
+		/* The record is shared.  A derived clause keeps parts of its inputs. */
+		inferrable_expr = (Expr *) copyObject(fd->dependent);
+		generation_expr = (Expr *) copyObject(fd->function);
 
 		if (or_clauses != NULL)
 		{
 			/* OR-arm: derive from clause-level Var = Const bindings */
 			RestrictInfo *rinfo =
-				yb_try_derive_equal_from_clauses(root,
-												 rel->relid,
-												 inferrable_expr,
-												 generation_expr,
+				yb_try_derive_equal_from_clauses(root, fd,
 												 index->opfamily[i],
 												 or_clauses);
 
@@ -5888,7 +5742,6 @@ yb_derive_equal_cond(PlannerInfo *root, RelOptInfo *rel,
 		}
 	}
 
-	table_close(base_rel, NoLock);
 	if (outer_relids)
 		bms_free(outer_relids);
 }

@@ -8,7 +8,19 @@ import static org.yb.pgsql.ExplainAnalyzeUtils.NODE_INDEX_ONLY_SCAN;
 import static org.yb.pgsql.ExplainAnalyzeUtils.NODE_SEQ_SCAN;
 import static org.yb.pgsql.ExplainAnalyzeUtils.NODE_YB_BATCHED_NESTED_LOOP;
 import static org.yb.pgsql.ExplainAnalyzeUtils.NODE_YB_BITMAP_TABLE_SCAN;
+import static org.yb.pgsql.ExplainAnalyzeUtils.PLAN;
+import static org.yb.pgsql.ExplainAnalyzeUtils.getExplainOutput;
+import static org.yb.pgsql.ExplainAnalyzeUtils.getExplainTotalCost;
+import static org.yb.pgsql.ExplainAnalyzeUtils.testExplain;
 import static org.yb.pgsql.ExplainAnalyzeUtils.testExplainDebug;
+
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
 
 import java.sql.Connection;
 import java.sql.Statement;
@@ -21,6 +33,7 @@ import org.junit.runner.RunWith;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.yb.YBTestRunner;
+import org.yb.pgsql.ExplainAnalyzeUtils.Cost;
 import org.yb.pgsql.ExplainAnalyzeUtils.MetricsCheckerBuilder;
 import org.yb.pgsql.ExplainAnalyzeUtils.PlanCheckerBuilder;
 import org.yb.pgsql.ExplainAnalyzeUtils.TopLevelCheckerBuilder;
@@ -1384,6 +1397,585 @@ public class TestPgCostModelSeekNextEstimation extends BasePgSQLTest {
         NODE_YB_BATCHED_NESTED_LOOP,
         "t2_26463", NODE_SEQ_SCAN, 97656248.0, 100097654198.0,
         "t1_26463", NODE_INDEX_SCAN, 1024.0, 2048.0);
+    }
+  }
+
+  // The first node of type nodeType in the plan of query, with its DEBUG estimates.  DEBUG needs
+  // DIST, which needs ANALYZE, so the query runs.
+  private JsonObject getPlanNode(Statement stmt, String query, String nodeType) throws Exception {
+    JsonObject plan = JsonParser.parseString(getExplainOutput(stmt, query, "json",
+        true /* analyze */, true /* costs */, true /* debug */, true /* dist */,
+        false /* summary */, false /* timing */, false /* verbose */))
+        .getAsJsonArray().get(0).getAsJsonObject().getAsJsonObject(PLAN);
+    JsonObject node = findPlanNode(plan, nodeType);
+    assertNotNull("No " + nodeType + " in the plan of " + query, node);
+    return node;
+  }
+
+  private static JsonObject findPlanNode(JsonObject plan, String nodeType) {
+    if (nodeType.equals(plan.get("Node Type").getAsString()))
+      return plan;
+    if (plan.has("Plans")) {
+      for (JsonElement child : plan.getAsJsonArray("Plans")) {
+        JsonObject node = findPlanNode(child.getAsJsonObject(), nodeType);
+        if (node != null)
+          return node;
+      }
+    }
+    return null;
+  }
+
+  private void assertSameSeeksAndNexts(JsonObject expected, JsonObject actual) {
+    for (String field : new String[] {"Estimated Seeks", "Estimated Nexts"}) {
+      double value = expected.get(field).getAsDouble();
+      assertEquals(field, value, actual.get(field).getAsDouble(),
+          value * SEEK_ESTIMATE_TOLERANCE_RATE + NEXT_PREV_FAULT_TOLERANCE_OFFSET);
+    }
+  }
+
+  // The bucket of value, for a bucket key computed as yb_hash_code(...) % 16.
+  private int getBucket(Statement stmt, int value) throws Exception {
+    try (java.sql.ResultSet rs = stmt.executeQuery("SELECT yb_hash_code(" + value + ") % 16")) {
+      assertTrue(rs.next());
+      return rs.getInt(1);
+    }
+  }
+
+  // A bucket condition that the planner derives is estimated like one that the query writes.
+  // 'derivedQuery' leaves the bucket condition to the planner, and 'writtenQuery' is the same
+  // query with the condition written out.  Each node type has the same seek and next estimates
+  // in the two plans.
+  private void assertDerivedBucketIsLikeWritten(Statement stmt, String derivedQuery,
+                                                String writtenQuery,
+                                                String... nodeTypes) throws Exception {
+    for (String nodeType : nodeTypes) {
+      stmt.execute("SET yb_enable_derived_equalities = true");
+      JsonObject derived = getPlanNode(stmt, derivedQuery, nodeType);
+      stmt.execute("SET yb_enable_derived_equalities = false");
+      JsonObject written = getPlanNode(stmt, writtenQuery, nodeType);
+      stmt.execute("RESET yb_enable_derived_equalities");
+      assertSameSeeksAndNexts(derived, written);
+    }
+  }
+
+  @Test
+  public void test37603DerivedEqualitySelectivity() throws Exception {
+    /*
+     * #37603: the bucket index below is (b, c2), with b generated as yb_hash_code(c2) % 16.
+     * From c2 = 7 the planner derives the condition on b.  The condition is implied by c2 = 7,
+     * so the scan returns the 100 rows of c2 = 7 with or without it.  Counting its selectivity
+     * again had sized the scan at 6 rows.
+     *
+     * The condition does change the work in the index.  With it the scan seeks into one bucket.
+     * Without it the scan probes all 16.  So the estimates are not compared with and without
+     * the condition.  They are compared between a derived and a written condition, which make
+     * the same scan.
+     */
+    try (Statement stmt = this.connection2.createStatement()) {
+      stmt.execute("CREATE TABLE t_37603 (id INT PRIMARY KEY, c2 INT, c3 INT, "
+          + "b INT GENERATED ALWAYS AS (yb_hash_code(c2) % 16) STORED) "
+          + "WITH (colocation = false)");
+      stmt.execute("CREATE INDEX t_37603_bucket_idx ON t_37603 (b ASC, c2 ASC)");
+      stmt.execute("CREATE INDEX t_37603_c3_idx ON t_37603 (c3 ASC)");
+      stmt.execute("INSERT INTO t_37603 (id, c2, c3) SELECT s, s % 100, s % 500 "
+          + "FROM generate_series(1, 10000) s");
+      stmt.execute("CREATE TABLE t_37603_outer (x INT PRIMARY KEY) WITH (colocation = false)");
+      stmt.execute("INSERT INTO t_37603_outer SELECT s FROM generate_series(1, 50) s");
+      stmt.execute("ANALYZE t_37603, t_37603_outer");
+      stmt.execute("SET yb_enable_bitmapscan = true");
+      String bucketAndC2Is7 = "b = " + getBucket(stmt, 7) + " AND c2 = 7";
+      String bucketAndC2Is9 = "b = " + getBucket(stmt, 9) + " AND c2 = 9";
+
+      // With the bucket condition, the index scan seeks to the 100 rows of c2 = 7 in their
+      // bucket.  It reads them and fetches each one from the table.
+      String indexScanQuery =
+          "/*+ IndexScan(t_37603 t_37603_bucket_idx) */ SELECT id FROM t_37603 WHERE ";
+      JsonObject indexScan = getPlanNode(stmt, indexScanQuery + "c2 = 7", NODE_INDEX_SCAN);
+      assertEquals(101, indexScan.get("Estimated Seeks").getAsDouble(), 2);
+      assertEquals(200, indexScan.get("Estimated Nexts").getAsDouble(), 6);
+      assertDerivedBucketIsLikeWritten(stmt, indexScanQuery + "c2 = 7",
+          indexScanQuery + bucketAndC2Is7, NODE_INDEX_SCAN);
+
+      String bitmapScanQuery =
+          "/*+ BitmapScan(t_37603 t_37603_bucket_idx) */ SELECT id FROM t_37603 WHERE ";
+      assertDerivedBucketIsLikeWritten(stmt, bitmapScanQuery + "c2 = 7",
+          bitmapScanQuery + bucketAndC2Is7, NODE_YB_BITMAP_TABLE_SCAN, NODE_BITMAP_INDEX_SCAN);
+      // Each arm of an OR derives its own bucket.  Each arm has a second condition.  Without
+      // it PG turns the OR into one "c2 = ANY" condition.
+      assertDerivedBucketIsLikeWritten(stmt,
+          bitmapScanQuery + "(c2 = 7 AND c3 < 250) OR (c2 = 9 AND c3 >= 250)",
+          bitmapScanQuery + "(" + bucketAndC2Is7 + " AND c3 < 250) OR ("
+              + bucketAndC2Is9 + " AND c3 >= 250)",
+          NODE_YB_BITMAP_TABLE_SCAN, NODE_BITMAP_INDEX_SCAN);
+      // A batched nested loop derives the bucket from the batched join clause.  The scan then
+      // seeks to each (bucket, c2) pair of the batch.  Without the bucket it skips over all 16
+      // buckets for each c2 value.  So the derived bucket lowers the seeks.  It must not change
+      // the rows.  The bucket of a batch tuple follows from its c2 value, so the batch has 50
+      // targets with 100 rows each.  The scan seeks to each target and reads its rows, and it
+      // fetches each of the 5000 rows from the table.
+      String batchedJoin =
+          "/*+ Leading((t_37603_outer t_37603)) YbBatchedNL(t_37603_outer t_37603) "
+              + "IndexScan(t_37603 t_37603_bucket_idx) */ "
+              + "SELECT t_37603.id FROM t_37603_outer JOIN t_37603 ON t_37603.c2 = t_37603_outer.x";
+      stmt.execute("SET yb_enable_derived_equalities = false");
+      JsonObject batchedWithout = getPlanNode(stmt, batchedJoin, NODE_INDEX_SCAN);
+      stmt.execute("SET yb_enable_derived_equalities = true");
+      JsonObject batchedWith = getPlanNode(stmt, batchedJoin, NODE_INDEX_SCAN);
+      assertEquals(batchedWithout.get("Plan Rows").getAsDouble(),
+          batchedWith.get("Plan Rows").getAsDouble(), 0);
+      assertTrue(batchedWith.get("Estimated Seeks").getAsDouble()
+          <= batchedWithout.get("Estimated Seeks").getAsDouble());
+      assertEquals(5050, batchedWith.get("Estimated Seeks").getAsDouble(), 100);
+      assertEquals(10050, batchedWith.get("Estimated Nexts").getAsDouble(), 200);
+
+      // The issue's query: c2 = 7 matches 100 rows and c3 = 107 matches 20, so the c3 index is
+      // the cheaper path.  The derived bucket condition lets the bucket scan seek into one bucket
+      // instead of probing all 16, so it may only make that scan cheaper, never cheaper than the
+      // c3 scan.
+      String query = "SELECT id FROM t_37603 WHERE c2 = 7 AND c3 = 107";
+      String bucketScan = "/*+ IndexScan(t_37603 t_37603_bucket_idx) */ " + query;
+      String c3Scan = "/*+ IndexScan(t_37603 t_37603_c3_idx) */ " + query;
+      stmt.execute("SET yb_enable_derived_equalities = false");
+      Cost bucketCostWithout = getExplainTotalCost(stmt, bucketScan);
+      stmt.execute("SET yb_enable_derived_equalities = true");
+      Cost bucketCost = getExplainTotalCost(stmt, bucketScan);
+      assertTrue(bucketCost.compareTo(bucketCostWithout) <= 0);
+      assertTrue(getExplainTotalCost(stmt, c3Scan).compareTo(bucketCost) < 0);
+      testExplain(stmt, query,
+          makeTopLevelBuilder()
+              .plan(makePlanBuilder()
+                  .nodeType(NODE_INDEX_SCAN)
+                  .indexName("t_37603_c3_idx")
+                  .build())
+              .build());
+    }
+  }
+
+  @Test
+  public void test37603DerivedEqualitySourceOutsideIndex() throws Exception {
+    /*
+     * #37603, with the bucket index (yb_hash_code(c2) % 16, c3): c2 = 7 is now a table filter,
+     * not an index condition.  The derived bucket condition is what bounds the index sweep and
+     * keeps its selectivity there, but the result is bounded by c2 = 7 and must not count the
+     * bucket on top of it.  The result rows are paged into the table round trips: with 1 kB rows
+     * and 30 kB response pages, 29 rows fit a page and the 100 result rows take 4 round trips,
+     * for the index scan and the bitmap scan alike.  (The sweep of one bucket fits a single index
+     * page, so it sets no higher floor.)  Counting the bucket again sized the result at 6 rows,
+     * one page.
+     */
+    try (Statement stmt = this.connection2.createStatement()) {
+      stmt.execute("CREATE TABLE t_37603 (id INT PRIMARY KEY, c2 INT, c3 INT, pad TEXT, "
+          + "g INT GENERATED ALWAYS AS (c2 * 3) STORED) WITH (colocation = false)");
+      stmt.execute("CREATE INDEX t_37603_bucket_idx ON t_37603 "
+          + "((yb_hash_code(c2) % 16) ASC, c3 ASC)");
+      stmt.execute("INSERT INTO t_37603 (id, c2, c3, pad) "
+          + "SELECT s, s % 100, s % 500, repeat('x', 1000) FROM generate_series(1, 10000) s");
+      stmt.execute("ANALYZE t_37603");
+      stmt.execute("SET yb_enable_bitmapscan = true");
+      stmt.execute("SET yb_fetch_row_limit = 0");
+      stmt.execute("SET yb_fetch_size_limit = 30000");
+
+      JsonObject indexScan = getPlanNode(stmt,
+          "/*+ IndexScan(t_37603 t_37603_bucket_idx) */ SELECT pad FROM t_37603 WHERE c2 = 7",
+          NODE_INDEX_SCAN);
+      assertEquals(1, indexScan.get("Estimated Index Roundtrips").getAsDouble(), 0);
+      assertEquals(4, indexScan.get("Estimated Table Roundtrips").getAsDouble(), 0);
+      JsonObject bitmapScan = getPlanNode(stmt,
+          "/*+ BitmapScan(t_37603 t_37603_bucket_idx) */ SELECT pad FROM t_37603 WHERE c2 = 7",
+          NODE_YB_BITMAP_TABLE_SCAN);
+      assertEquals(4, bitmapScan.get("Estimated Table Roundtrips").getAsDouble(), 0);
+
+      // A generated column derives like an index expression: the index on (g, c2) with
+      // g = c2 * 3 is estimated like the index on (c2 * 3, c2).
+      stmt.execute("RESET yb_fetch_row_limit");
+      stmt.execute("RESET yb_fetch_size_limit");
+      stmt.execute("CREATE INDEX t_37603_g_idx ON t_37603 (g ASC, c2 ASC)");
+      stmt.execute("CREATE INDEX t_37603_expr_idx ON t_37603 ((c2 * 3) ASC, c2 ASC)");
+      stmt.execute("ANALYZE t_37603");
+      assertSameSeeksAndNexts(
+          getPlanNode(stmt,
+              "/*+ IndexScan(t_37603 t_37603_expr_idx) */ SELECT id FROM t_37603 WHERE c2 = 7",
+              NODE_INDEX_SCAN),
+          getPlanNode(stmt,
+              "/*+ IndexScan(t_37603 t_37603_g_idx) */ SELECT id FROM t_37603 WHERE c2 = 7",
+              NODE_INDEX_SCAN));
+    }
+  }
+
+  @Test
+  public void test37603DerivedEqualityDistinctScan() throws Exception {
+    /*
+     * #37603, distinct index scan.  The model divides the selectivity of all index conditions
+     * by the selectivity of the prefix.  Both must count a derived bucket condition the same
+     * way.
+     */
+    try (Statement stmt = this.connection2.createStatement()) {
+      stmt.execute("CREATE TABLE t_37603 (id INT PRIMARY KEY, c2 INT, c3 INT) "
+          + "WITH (colocation = false)");
+      stmt.execute("CREATE INDEX t_37603_bucket_idx ON t_37603 "
+          + "((yb_hash_code(c2) % 16) ASC, c2 ASC, c3 ASC)");
+      stmt.execute("CREATE INDEX t_37603_plain_idx ON t_37603 (c2 ASC, c3 ASC)");
+      stmt.execute("CREATE INDEX t_37603_bucket_c3_idx ON t_37603 "
+          + "((yb_hash_code(c2) % 16) ASC, c3 ASC, c2 ASC)");
+      stmt.execute("INSERT INTO t_37603 SELECT s, s % 50, (s / 50) % 20 "
+          + "FROM generate_series(0, 9999) s");
+      stmt.execute("ANALYZE t_37603");
+      stmt.execute("SET yb_enable_derived_saops = false");
+      stmt.execute("SET yb_enable_derived_equalities = true");
+
+      // The prefix is (bucket, c2).  c2 = 7 implies the bucket condition, so neither
+      // selectivity counts it.  The scan is estimated like the one on (c2, c3), which has no
+      // bucket to derive.  This case is a control.  The prefix has one group, and the estimates
+      // of one group are the same when both selectivities count the bucket.
+      String query = "SELECT DISTINCT c2 FROM t_37603 WHERE c2 = 7 AND c3 = 1";
+      assertSameSeeksAndNexts(
+          getPlanNode(stmt, "/*+ IndexScan(t_37603 t_37603_plain_idx) */ " + query,
+              "Distinct Index Scan"),
+          getPlanNode(stmt, "/*+ IndexScan(t_37603 t_37603_bucket_idx) */ " + query,
+              "Distinct Index Scan"));
+
+      // Here the prefix is (bucket, c3), and c2 = 7 is a condition past the prefix.  The
+      // derived bucket limits the rows of the prefix to one bucket, so the prefix's selectivity
+      // counts it.  The selectivity of all index conditions does not count it next to c2 = 7.
+      // Every c3 value has rows with c2 = 7, so the scan returns all 20 values.  It makes
+      // about three seeks for each one.  Counting the bucket in both selectivities gave 13 rows
+      // and 54 seeks.
+      JsonObject scan = getPlanNode(stmt, "/*+ IndexScan(t_37603 t_37603_bucket_c3_idx) */ "
+          + "SELECT DISTINCT c3 FROM t_37603 WHERE c2 = 7", "Distinct Index Scan");
+      assertEquals(20, scan.get("Plan Rows").getAsDouble(), 1);
+      assertEquals(61, scan.get("Estimated Seeks").getAsDouble(), 3);
+    }
+  }
+
+  private double getSeqScanRows(Statement stmt, String query) throws Exception {
+    return getPlanNode(stmt, query, NODE_SEQ_SCAN).get("Plan Rows").getAsDouble();
+  }
+
+  private double getTopPlanRows(Statement stmt, String query) throws Exception {
+    return JsonParser.parseString(getExplainOutput(stmt, query, "json",
+        true /* analyze */, true /* costs */, false /* debug */, false /* dist */,
+        false /* summary */, false /* timing */, false /* verbose */))
+        .getAsJsonArray().get(0).getAsJsonObject().getAsJsonObject(PLAN)
+        .get("Plan Rows").getAsDouble();
+  }
+
+  @Test
+  public void test37603WrittenBucketConditions() throws Exception {
+    /*
+     * #37603: b is computed as yb_hash_code(k1) % 16.  A condition on b that the query writes
+     * is implied by the condition on k1.  The planner treats it like a derived condition.  It
+     * must not change an estimate.  k1 = 7 matches 100 rows.  All of them are in one bucket.
+     */
+    try (Statement stmt = this.connection2.createStatement()) {
+      stmt.execute("CREATE TABLE t_37603 (k1 INT, k2 INT, v1 INT, "
+          + "b INT GENERATED ALWAYS AS (yb_hash_code(k1) % 16) STORED, "
+          + "PRIMARY KEY (k1 ASC, k2 ASC)) WITH (colocation = false)");
+      stmt.execute("CREATE INDEX t_37603_b_k1_idx ON t_37603 (b ASC, k1 ASC)");
+      stmt.execute("CREATE INDEX t_37603_k1_b_idx ON t_37603 (k1 ASC, b ASC)");
+      stmt.execute("CREATE INDEX t_37603_b_mod_idx ON t_37603 ((b % 4) ASC)");
+      stmt.execute("INSERT INTO t_37603 (k1, k2, v1) SELECT s % 100, s / 100, s "
+          + "FROM generate_series(0, 9999) s");
+      String seqScan = "/*+ SeqScan(t_37603) */ SELECT v1 FROM t_37603 WHERE ";
+      String everyBucket = "b IN (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)";
+
+      // A list of every bucket is true for every row.  Without this fix and without
+      // statistics, its selectivity is the sum of 16 default estimates.
+      double rangeRows = getSeqScanRows(stmt, seqScan + "k1 > 50");
+      assertEquals(rangeRows, getSeqScanRows(stmt, seqScan + everyBucket + " AND k1 > 50"), 0);
+
+      stmt.execute("ANALYZE t_37603");
+      int bucket;
+      try (java.sql.ResultSet rs = stmt.executeQuery("SELECT yb_hash_code(7) % 16")) {
+        assertTrue(rs.next());
+        bucket = rs.getInt(1);
+      }
+      String otherBuckets = "b IN (" + (bucket + 1) % 16 + ", " + (bucket + 2) % 16 + ")";
+      String bucketEquality = "b = " + bucket + " AND k1 = 7";
+      String bucketList = "b IN (" + bucket + ", " + (bucket + 1) % 16 + ") AND k1 = 7";
+
+      // The relation's row estimate.
+      double equalityRows = getSeqScanRows(stmt, seqScan + "k1 = 7");
+      assertEquals(equalityRows, getSeqScanRows(stmt, seqScan + bucketEquality), 0);
+      assertEquals(equalityRows, getSeqScanRows(stmt, seqScan + bucketList), 0);
+      rangeRows = getSeqScanRows(stmt, seqScan + "k1 > 50");
+      assertEquals(rangeRows, getSeqScanRows(stmt, seqScan + everyBucket + " AND k1 > 50"), 0);
+      // A bucket condition that the other conditions do not imply still filters rows.
+      assertTrue(getSeqScanRows(stmt, seqScan + otherBuckets + " AND k1 > 50") < rangeRows / 2);
+      // The value 7 is in none of these buckets, so no row passes.
+      assertEquals(1, getSeqScanRows(stmt, seqScan + otherBuckets + " AND k1 = 7"), 0);
+      assertEquals(1,
+          getSeqScanRows(stmt, seqScan + "b = " + (bucket + 1) % 16 + " AND k1 = 7"), 0);
+
+      // A constant of another type is converted to the type of k1 before the bucket is
+      // computed.  The bucket of the bigint value 7 is not the bucket of the row.
+      assertEquals(equalityRows,
+          getSeqScanRows(stmt, seqScan + "b = " + bucket + " AND k1 = 7::bigint"), 0);
+      assertEquals(1, getSeqScanRows(stmt,
+          seqScan + "b = " + (bucket + 1) % 16 + " AND k1 = 7::bigint"), 0);
+      // No int value equals this constant.  The conversion fails, and the query must still be
+      // planned.
+      assertEquals(1,
+          getSeqScanRows(stmt, seqScan + "b = " + bucket + " AND k1 = 3000000000"), 0);
+      // A record constant cannot be converted to the composite type of a column.  The query
+      // must still be planned.
+      stmt.execute("CREATE TYPE t_37603_pair AS (x INT, y INT)");
+      stmt.execute("CREATE TABLE t_37603_composite (id INT PRIMARY KEY, k t_37603_pair) "
+          + "WITH (colocation = false)");
+      stmt.execute("CREATE INDEX t_37603_composite_idx ON t_37603_composite (((k).x) ASC)");
+      stmt.execute("EXPLAIN SELECT * FROM t_37603_composite WHERE k = ROW(1, 2) AND (k).x = 1");
+
+      // A bigint column is compared with an integer literal through a cross-type operator.
+      // The literal stays an int4 constant.
+      stmt.execute("CREATE TABLE t_37603_big (k1 BIGINT, k2 INT, v1 INT, "
+          + "b INT GENERATED ALWAYS AS (yb_hash_code(k1) % 16) STORED, "
+          + "PRIMARY KEY (k1 ASC, k2 ASC)) WITH (colocation = false)");
+      stmt.execute("INSERT INTO t_37603_big (k1, k2, v1) SELECT s % 100, s / 100, s "
+          + "FROM generate_series(0, 9999) s");
+      stmt.execute("ANALYZE t_37603_big");
+      int bigBucket;
+      try (java.sql.ResultSet rs = stmt.executeQuery("SELECT yb_hash_code(7::bigint) % 16")) {
+        assertTrue(rs.next());
+        bigBucket = rs.getInt(1);
+      }
+      String bigSeqScan = "/*+ SeqScan(t_37603_big) */ SELECT v1 FROM t_37603_big WHERE ";
+      assertEquals(getSeqScanRows(stmt, bigSeqScan + "k1 = 7"),
+          getSeqScanRows(stmt, bigSeqScan + "b = " + bigBucket + " AND k1 = 7"), 0);
+      assertEquals(1, getSeqScanRows(stmt,
+          bigSeqScan + "b = " + (bigBucket + 1) % 16 + " AND k1 = 7"), 0);
+
+      // An index expression over the bucket column is computed from k1 too, through b.  The
+      // order of the conditions does not matter.
+      String bucketMod = "(b % 4) = " + bucket % 4;
+      assertEquals(equalityRows,
+          getSeqScanRows(stmt, seqScan + "k1 = 7 AND b = " + bucket + " AND " + bucketMod), 0);
+      assertEquals(equalityRows,
+          getSeqScanRows(stmt, seqScan + bucketMod + " AND b = " + bucket + " AND k1 = 7"), 0);
+      assertEquals(equalityRows, getSeqScanRows(stmt, seqScan + bucketMod + " AND k1 = 7"), 0);
+
+      // A generic plan does not know the values.  The bucket parameter is expected to match
+      // the k1 parameter, so the bucket condition is not counted.
+      stmt.execute("SET plan_cache_mode = force_generic_plan");
+      stmt.execute("PREPARE by_k1(int) AS SELECT v1 FROM t_37603 WHERE k1 = $1");
+      stmt.execute("PREPARE by_b_k1(int, int) AS SELECT v1 FROM t_37603 WHERE b = $1 AND k1 = $2");
+      double genericRows = getTopPlanRows(stmt, "EXECUTE by_k1(7)");
+      assertEquals(genericRows, getTopPlanRows(stmt, "EXECUTE by_b_k1(" + bucket + ", 7)"), 0);
+      // A constant bucket is not expected to match.  The k1 parameter can name a row of any
+      // bucket, so the bucket condition is counted.
+      stmt.execute("PREPARE by_const_b_k1(int) AS SELECT v1 FROM t_37603 "
+          + "WHERE b = " + bucket + " AND k1 = $1");
+      assertTrue(getTopPlanRows(stmt, "EXECUTE by_const_b_k1(7)") < genericRows / 2);
+      // The same holds for a bucket parameter next to a constant k1.
+      stmt.execute("PREPARE by_b_const_k1(int) AS SELECT v1 FROM t_37603 "
+          + "WHERE b = $1 AND k1 = 7");
+      assertTrue(getTopPlanRows(stmt, "EXECUTE by_b_const_k1(" + bucket + ")")
+          < genericRows / 2);
+      // A bucket that is written as the function of the k1 parameter is implied.
+      stmt.execute("PREPARE by_computed_b_k1(int) AS SELECT v1 FROM t_37603 "
+          + "WHERE b = yb_hash_code($1) % 16 AND k1 = $1");
+      assertEquals(genericRows, getTopPlanRows(stmt, "EXECUTE by_computed_b_k1(7)"), 0);
+      stmt.execute("DEALLOCATE by_k1");
+      stmt.execute("DEALLOCATE by_b_k1");
+      stmt.execute("DEALLOCATE by_const_b_k1");
+      stmt.execute("DEALLOCATE by_b_const_k1");
+      stmt.execute("DEALLOCATE by_computed_b_k1");
+      stmt.execute("RESET plan_cache_mode");
+
+      // The join on k1 implies a join on the bucket columns of the two tables.  The second
+      // table is a copy, because PG removes a join of a table to itself on its key.
+      stmt.execute("CREATE TABLE t_37603_copy (k1 INT, k2 INT, v1 INT, "
+          + "b INT GENERATED ALWAYS AS (yb_hash_code(k1) % 16) STORED, "
+          + "PRIMARY KEY (k1 ASC, k2 ASC)) WITH (colocation = false)");
+      stmt.execute("INSERT INTO t_37603_copy (k1, k2, v1) SELECT k1, k2, v1 FROM t_37603");
+      stmt.execute("ANALYZE t_37603_copy");
+      String join = "SELECT * FROM t_37603 t1 JOIN %s t2 ON t1.k1 = t2.k1 AND t1.k2 = t2.k2";
+      String copyJoin = String.format(join, "t_37603_copy");
+      assertEquals(getTopPlanRows(stmt, copyJoin),
+          getTopPlanRows(stmt, copyJoin + " AND t1.b = t2.b"), 0);
+      // yb_hash_code gives an int and a bigint of the same value different results.  The
+      // buckets of an int column and of a bigint column do not follow from each other, so the
+      // join on them still filters rows.
+      String bigJoin = String.format(join, "t_37603_big");
+      assertTrue(getTopPlanRows(stmt, bigJoin + " AND t1.b = t2.b")
+          < getTopPlanRows(stmt, bigJoin) / 2);
+
+      // A join clause with an OR makes the planner estimate a selectivity early, before it
+      // has finished setting up the relation.  The bucket condition must be left out then too.
+      String orJoin = "SELECT * FROM t_37603 t, t_37603 u "
+          + "WHERE ((t.v1 >= 0 AND t.k2 >= 0) OR (t.v1 < 0 AND u.v1 = 5)) "
+          + "AND u.k1 = 5 AND u.k2 = 5 AND t.k1 = 7";
+      assertEquals(getTopPlanRows(stmt, orJoin),
+          getTopPlanRows(stmt, orJoin + " AND t.b = " + bucket), 0);
+
+      // The bucket index scan has the same estimates in three cases: the planner derives the
+      // bucket condition, the query writes it, or both.
+      String indexScan =
+          "/*+ IndexScan(t_37603 t_37603_b_k1_idx) */ SELECT v1 FROM t_37603 WHERE ";
+      stmt.execute("SET yb_enable_derived_equalities = true");
+      JsonObject derived = getPlanNode(stmt, indexScan + "k1 = 7", NODE_INDEX_SCAN);
+      assertSameSeeksAndNexts(derived,
+          getPlanNode(stmt, indexScan + bucketEquality, NODE_INDEX_SCAN));
+      assertSameSeeksAndNexts(derived, getPlanNode(stmt, indexScan + bucketList, NODE_INDEX_SCAN));
+      stmt.execute("SET yb_enable_derived_equalities = false");
+      assertSameSeeksAndNexts(derived,
+          getPlanNode(stmt, indexScan + bucketEquality, NODE_INDEX_SCAN));
+
+      // The bucket column follows k1 in this index.  All rows of one k1 value pass the bucket
+      // condition, so the scan reads as many rows as it does without that condition.
+      String k1Scan = "/*+ IndexScan(t_37603 t_37603_k1_b_idx) */ SELECT v1 FROM t_37603 WHERE ";
+      assertSameSeeksAndNexts(getPlanNode(stmt, k1Scan + "k1 = 7", NODE_INDEX_SCAN),
+          getPlanNode(stmt, k1Scan + bucketEquality, NODE_INDEX_SCAN));
+
+      // A generated column with a constant expression has the same value in every row.  The
+      // planner derives the condition on it.
+      stmt.execute("CREATE TABLE t_37603_const (k INT PRIMARY KEY, v INT, "
+          + "c INT GENERATED ALWAYS AS (42) STORED) WITH (colocation = false)");
+      stmt.execute("CREATE INDEX t_37603_const_idx ON t_37603_const (c ASC, k ASC)");
+      stmt.execute("INSERT INTO t_37603_const (k, v) SELECT s, s FROM generate_series(1, 1000) s");
+      stmt.execute("ANALYZE t_37603_const");
+      stmt.execute("SET yb_enable_derived_equalities = true");
+      assertEquals("((c = 42) AND (k = 5))",
+          getPlanNode(stmt, "/*+ IndexScan(t_37603_const t_37603_const_idx) */ "
+              + "SELECT v FROM t_37603_const WHERE k = 5", NODE_INDEX_SCAN)
+              .get("Index Cond").getAsString());
+
+      // With yb_enable_implied_clause_detection off, the bucket condition is counted again.
+      stmt.execute("SET yb_enable_implied_clause_detection = false");
+      assertTrue(getSeqScanRows(stmt, seqScan + bucketEquality) < equalityRows / 2);
+      stmt.execute("RESET yb_enable_implied_clause_detection");
+
+      // The legacy cost model keeps its estimates.
+      stmt.execute("SET yb_enable_base_scans_cost_model = false");
+      assertTrue(getSeqScanRows(stmt, seqScan + bucketEquality) < equalityRows / 2);
+      stmt.execute("SET yb_enable_base_scans_cost_model = true");
+    }
+  }
+
+  @Test
+  public void test37603PinnedDependentKey() throws Exception {
+    /*
+     * #37603: b and c are computed from k1.  With k1 = 7, the conditions on b and c are implied,
+     * and the 100 rows of k1 = 7 all have one value of b and of c.  The seek model divided those
+     * rows by the distinct count of the keys before the last one, as if they were spread over
+     * all 16 buckets.  A scan that pins b and k1 was then estimated to read 6 or 10 rows.
+     */
+    try (Statement stmt = this.connection2.createStatement()) {
+      stmt.execute("CREATE TABLE t_37603 (k1 INT, k2 INT, v1 INT, "
+          + "b INT GENERATED ALWAYS AS (yb_hash_code(k1) % 16) STORED, "
+          + "c INT GENERATED ALWAYS AS (k1 * 3) STORED, "
+          + "PRIMARY KEY (k1 ASC, k2 ASC)) WITH (colocation = false)");
+      stmt.execute("CREATE INDEX t_37603_k1_k2_idx ON t_37603 (k1 ASC, k2 ASC)");
+      stmt.execute("CREATE INDEX t_37603_k1_b_c_idx ON t_37603 (k1 ASC, b ASC, c ASC)");
+      stmt.execute("CREATE INDEX t_37603_b_k1_idx ON t_37603 (b ASC, k1 ASC)");
+      stmt.execute("CREATE INDEX t_37603_b_k1_k2_idx ON t_37603 (b ASC, k1 ASC, k2 ASC)");
+      stmt.execute("CREATE INDEX t_37603_expr_k1_idx ON t_37603 "
+          + "((yb_hash_code(k1) % 16) ASC, k1 ASC)");
+      stmt.execute("CREATE INDEX t_37603_expr_k1_k2_idx ON t_37603 "
+          + "((yb_hash_code(k1) % 8) ASC, k1 ASC, k2 ASC)");
+      stmt.execute("CREATE INDEX t_37603_text_k1_idx ON t_37603 ((k1::text) ASC, k1 ASC)");
+      stmt.execute("INSERT INTO t_37603 (k1, k2, v1) SELECT s % 100, s / 100, s "
+          + "FROM generate_series(0, 9999) s");
+      stmt.execute("ANALYZE t_37603");
+      int bucket = getBucket(stmt, 7);
+      // Takes the index to scan and the conditions.
+      final String query = "/*+ IndexScan(t_37603 %s) */ SELECT v1 FROM t_37603 WHERE %s";
+
+      // The scan of the plain index reads the 100 rows of k1 = 7.
+      JsonObject plain = getPlanNode(stmt,
+          String.format(query, "t_37603_k1_k2_idx", "k1 = 7"), NODE_INDEX_SCAN);
+
+      // The dependent keys follow k1.  The planner derives their conditions, or the query
+      // writes them.
+      for (String conds : new String[] {
+          "k1 = 7",
+          "k1 = 7 AND b = " + bucket,
+          "k1 = 7 AND b = " + bucket + " AND c = 21"}) {
+        assertSameSeeksAndNexts(plain, getPlanNode(stmt,
+            String.format(query, "t_37603_k1_b_c_idx", conds), NODE_INDEX_SCAN));
+      }
+
+      // The dependent key leads the index.  It is a generated column, an operator expression
+      // or a cast.
+      for (String index : new String[] {
+          "t_37603_b_k1_idx", "t_37603_b_k1_k2_idx", "t_37603_expr_k1_idx",
+          "t_37603_expr_k1_k2_idx", "t_37603_text_k1_idx"}) {
+        assertSameSeeksAndNexts(plain, getPlanNode(stmt,
+            String.format(query, index, "k1 = 7"), NODE_INDEX_SCAN));
+      }
+      assertSameSeeksAndNexts(plain, getPlanNode(stmt,
+          String.format(query, "t_37603_b_k1_idx", "b = " + bucket + " AND k1 = 7"),
+          NODE_INDEX_SCAN));
+
+      // No condition pins b here.  The scan visits every bucket, and the 500 rows are spread
+      // over them.  It reads about as many rows as the scan of the plain index.
+      double plainNexts = getPlanNode(stmt,
+          String.format(query, "t_37603_k1_k2_idx", "k1 < 5"), NODE_INDEX_SCAN)
+          .get("Estimated Nexts").getAsDouble();
+      double bucketNexts = getPlanNode(stmt,
+          String.format(query, "t_37603_b_k1_k2_idx", "k1 < 5"), NODE_INDEX_SCAN)
+          .get("Estimated Nexts").getAsDouble();
+      assertTrue("Estimated Nexts: " + bucketNexts,
+          bucketNexts >= plainNexts && bucketNexts < plainNexts * 1.25);
+
+      // With yb_enable_implied_clause_detection off, the rows are divided again.
+      stmt.execute("SET yb_enable_implied_clause_detection = false");
+      assertTrue(
+          getPlanNode(stmt, String.format(query, "t_37603_b_k1_idx", "k1 = 7"), NODE_INDEX_SCAN)
+              .get("Estimated Nexts").getAsDouble()
+          < plain.get("Estimated Nexts").getAsDouble() * 0.75);
+      stmt.execute("RESET yb_enable_implied_clause_detection");
+    }
+  }
+
+  @Test
+  public void test37603JoinClausesOfOneEquivalenceClass() throws Exception {
+    /*
+     * #37603: the detection leaves out only a condition on a computed expression.  Here no
+     * column is computed.  PG generates x = z and y = z for the index scan from one equivalence
+     * class.  The two conditions are on different key columns and both filter rows, so the
+     * plan costs the same with the detection on and off.
+     */
+    try (Statement stmt = this.connection2.createStatement()) {
+      stmt.execute("CREATE TABLE t_37603 (id INT PRIMARY KEY, x INT, y INT, v INT) "
+          + "WITH (colocation = false)");
+      stmt.execute("CREATE INDEX t_37603_x_y_idx ON t_37603 (x ASC, y ASC)");
+      stmt.execute("INSERT INTO t_37603 SELECT s, s % 100, s % 100, s "
+          + "FROM generate_series(0, 9999) s");
+      stmt.execute("CREATE TABLE t_37603_outer (z INT PRIMARY KEY, w INT) "
+          + "WITH (colocation = false)");
+      stmt.execute("INSERT INTO t_37603_outer SELECT s, s FROM generate_series(0, 99) s");
+      stmt.execute("ANALYZE t_37603, t_37603_outer");
+      String query = "/*+ Leading((t_37603_outer t_37603)) NestLoop(t_37603_outer t_37603) "
+          + "IndexScan(t_37603 t_37603_x_y_idx) Set(yb_bnl_batch_size 1) */ "
+          + "SELECT * FROM t_37603 JOIN t_37603_outer "
+          + "ON t_37603.x = t_37603_outer.z AND t_37603.y = t_37603_outer.z "
+          + "WHERE t_37603_outer.w < 10";
+      assertEquals("((x = t_37603_outer.z) AND (y = t_37603_outer.z))",
+          getPlanNode(stmt, query, NODE_INDEX_SCAN).get("Index Cond").getAsString());
+      Cost cost = getExplainTotalCost(stmt, query);
+      stmt.execute("SET yb_enable_implied_clause_detection = false");
+      assertEquals(0, cost.compareTo(getExplainTotalCost(stmt, query)));
+      stmt.execute("RESET yb_enable_implied_clause_detection");
+    }
+  }
+
+  @Test
+  public void test37603CancelDuringPlanTimeEvaluation() throws Exception {
+    /*
+     * #37603: the planner evaluates the expression of a generated column at plan time, and it
+     * ignores an error of the expression.  A statement timeout that fires during the
+     * evaluation is not such an error.  It must cancel the statement.
+     */
+    try (Statement stmt = this.connection2.createStatement()) {
+      stmt.execute("CREATE FUNCTION slow_bucket_37603(int) RETURNS int IMMUTABLE "
+          + "LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.5); RETURN $1 % 16; END $$");
+      stmt.execute("CREATE TABLE t_37603 (k1 INT PRIMARY KEY, v1 INT, "
+          + "b INT GENERATED ALWAYS AS (slow_bucket_37603(k1)) STORED) "
+          + "WITH (colocation = false)");
+      stmt.execute("CREATE INDEX t_37603_b_k1_idx ON t_37603 (b ASC, k1 ASC)");
+      stmt.execute("SET statement_timeout = 100");
+      runInvalidQuery(stmt, "EXPLAIN SELECT v1 FROM t_37603 WHERE b = 7 AND k1 = 7",
+          "canceling statement due to statement timeout");
+      stmt.execute("RESET statement_timeout");
     }
   }
 }
