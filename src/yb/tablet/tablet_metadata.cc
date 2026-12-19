@@ -947,6 +947,18 @@ namespace {
 
 constexpr size_t kMaxTierPaths = 32;
 
+// Returns the tier of data_root, or nullptr when it is not a data dir of this node.
+const std::string* TierOfDataRoot(
+    const std::map<std::string, std::vector<std::string>>& roots_by_tier,
+    const std::string& data_root) {
+  for (const auto& [tier, roots] : roots_by_tier) {
+    if (std::find(roots.begin(), roots.end(), data_root) != roots.end()) {
+      return &tier;
+    }
+  }
+  return nullptr;
+}
+
 // Builds the db_paths list for a tablet. Slot 0 is the home dir.
 std::vector<TierPathInfo> BuildTierPaths(
     FsManager* fs_manager, const std::string& home_rocksdb_dir) {
@@ -961,14 +973,8 @@ std::vector<TierPathInfo> BuildTierPaths(
 
   const auto& roots_by_tier = fs_manager->GetDataRootsByTier();
 
-  // Identify the home tier by finding which tier's roots contain home_data_root.
-  std::string home_tier(kDefaultStorageTier);
-  for (const auto& [tier, roots] : roots_by_tier) {
-    if (std::find(roots.begin(), roots.end(), home_data_root) != roots.end()) {
-      home_tier = tier;
-      break;
-    }
-  }
+  const auto* tier_of_home = TierOfDataRoot(roots_by_tier, home_data_root);
+  const std::string home_tier = tier_of_home ? *tier_of_home : std::string(kDefaultStorageTier);
 
   std::vector<TierPathInfo> result;
   result.push_back({.path_id = 0, .tier = home_tier, .path = home_rocksdb_dir});
@@ -1191,6 +1197,27 @@ Status RaftGroupMetadata::ClearTargetTierPathId() {
     kv_store_.target_tier_path_id = 0;
   }
   return Flush();
+}
+
+Status RaftGroupMetadata::RefreshTiers() {
+  if (!FLAGS_enable_tiered_storage) {
+    return Status::OK();
+  }
+  bool changed = false;
+  {
+    std::lock_guard lock(data_mutex_);
+    const auto& roots_by_tier = fs_manager_->GetDataRootsByTier();
+    for (auto& tier_path : kv_store_.tier_paths) {
+      const auto* tier = TierOfDataRoot(roots_by_tier, GetDataRootFromTabletDir(tier_path.path));
+      if (tier && tier_path.tier != *tier) {
+        LOG_WITH_PREFIX(INFO) << "Tier of " << tier_path.path << " changed from " << tier_path.tier
+                              << " to " << *tier;
+        tier_path.tier = *tier;
+        changed = true;
+      }
+    }
+  }
+  return changed ? Flush() : Status::OK();
 }
 
 Status RaftGroupMetadata::DeleteTabletData(TabletDataState delete_type,

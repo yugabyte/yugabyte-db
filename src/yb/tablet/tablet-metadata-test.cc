@@ -90,19 +90,24 @@ class TestRaftGroupMetadata : public YBTabletTest {
                        QLWriteRequestPB* req);
 
   // Builds a standalone FsManager backed by the given (path -> tier) data disks, so tests can
-  // exercise multi-drive behaviour independently of the single-disk test harness.
+  // exercise multi-drive behaviour independently of the single-disk test harness. With reopen,
+  // the disks are the ones of an earlier call, as on a restart with another --fs_data_dirs.
   std::unique_ptr<FsManager> MakeMultiDriveFsManager(
-      const std::vector<std::pair<std::string, std::string>>& disks) {
+      const std::vector<std::pair<std::string, std::string>>& disks, bool reopen = false) {
     FsManagerOpts opts;
     for (const auto& [path, tier] : disks) {
-      CHECK_OK(env_->CreateDir(path));
+      if (!reopen) {
+        CHECK_OK(env_->CreateDir(path));
+      }
       opts.data_paths.push_back(path);
       opts.wal_paths.push_back(path);
       opts.tier_by_path[path] = tier;
     }
     opts.server_type = "tserver_test";
     auto fs = std::make_unique<FsManager>(env_.get(), opts);
-    CHECK_OK(fs->CreateInitialFileSystemLayout());
+    if (!reopen) {
+      CHECK_OK(fs->CreateInitialFileSystemLayout());
+    }
     CHECK_OK(fs->CheckAndOpenFileSystemRoots());
     return fs;
   }
@@ -716,6 +721,56 @@ TEST_F(TestRaftGroupMetadata, MigrateOldSuperblockOnMultiDrivePopulatesAllDisks)
   RaftGroupReplicaSuperBlockPB after_migration;
   ASSERT_OK(reloaded->ReadSuperBlockFromDisk(&after_migration));
   ASSERT_EQ(after_migration.kv_store().tier_paths_size(), 2);
+}
+
+// A tablet created before its data dirs were labelled gets the new labels from RefreshTiers(), on
+// the home dir and on the others, and they are persisted. Load() alone must leave the superblock
+// as it is, because offline tools that only read it call Load() too.
+TEST_F(TestRaftGroupMetadata, RelabelledDataDirsRefreshTierPaths) {
+  const auto disk_a = GetTestPath("relabel_a");
+  const auto disk_b = GetTestPath("relabel_b");
+  const auto disk_c = GetTestPath("relabel_c");
+  auto fs = MakeMultiDriveFsManager({{disk_a, "ssd"}, {disk_b, "ssd"}, {disk_c, "ssd"}});
+
+  const RaftGroupId kTabletId = "0123456789abcdef0123456789abcde4";
+  auto meta = ASSERT_RESULT(CreateTabletOn(fs.get(), "ssd", kTabletId));
+  const auto original = meta->tier_paths();
+  ASSERT_EQ(original.size(), 3u);
+  for (const auto& tier_path : original) {
+    ASSERT_EQ(tier_path.tier, "ssd") << tier_path.path;
+  }
+  const auto home_root = GetDataRootFromTabletDir(meta->rocksdb_dir());
+  ASSERT_NE(home_root.find("relabel_a"), std::string::npos) << home_root;
+  meta.reset();
+
+  fs = MakeMultiDriveFsManager(
+      {{disk_a, "hdd"}, {disk_b, "ssd"}, {disk_c, "hdd"}}, /* reopen = */ true);
+  fs->SetTabletPathByDataPath(kTabletId, home_root);
+  auto reloaded = ASSERT_RESULT(RaftGroupMetadata::Load(fs.get(), kTabletId));
+
+  RaftGroupReplicaSuperBlockPB on_disk;
+  ASSERT_OK(reloaded->ReadSuperBlockFromDisk(&on_disk));
+  ASSERT_EQ(reloaded->tier_paths().size(), original.size());
+  ASSERT_EQ(on_disk.kv_store().tier_paths_size(), 3);
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_EQ(reloaded->tier_paths()[i].tier, "ssd") << original[i].path;
+    ASSERT_EQ(on_disk.kv_store().tier_paths(i).tier(), "ssd") << original[i].path;
+  }
+
+  ASSERT_OK(reloaded->RefreshTiers());
+
+  ASSERT_OK(reloaded->ReadSuperBlockFromDisk(&on_disk));
+  const auto& tier_paths = reloaded->tier_paths();
+  ASSERT_EQ(tier_paths.size(), original.size());
+  ASSERT_EQ(on_disk.kv_store().tier_paths_size(), 3);
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_EQ(tier_paths[i].path_id, original[i].path_id);
+    ASSERT_EQ(tier_paths[i].path, original[i].path);
+    const std::string expected_tier =
+        tier_paths[i].path.find("relabel_b") != std::string::npos ? "ssd" : "hdd";
+    ASSERT_EQ(tier_paths[i].tier, expected_tier) << tier_paths[i].path;
+    ASSERT_EQ(on_disk.kv_store().tier_paths(i).tier(), expected_tier) << tier_paths[i].path;
+  }
 }
 
 // Test for a colocated-restore: RaftGroupMetadata::LoadFromPath() (used by
