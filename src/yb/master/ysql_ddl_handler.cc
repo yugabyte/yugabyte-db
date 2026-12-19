@@ -859,7 +859,7 @@ Status CatalogManager::IsYsqlDdlVerificationDone(
   bool is_done = false;
   {
     LockGuard lock(ddl_txn_verifier_mutex_);
-    // A publication DDL is done once its record is gone: deleted on commit, or after its undo.
+    // A publication DDL is done once its record is gone: deleted on commit, or after its rollback.
     is_done = !ysql_ddl_txn_verfication_state_map_.contains(req_txn) &&
               !HasPublicationDdlState(req_txn);
   }
@@ -1642,6 +1642,7 @@ Status CatalogManager::HandlePublicationDdlTxnCompletion(
 Status CatalogManager::ResolvePublicationDdlState(
     const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, bool committed,
     const LeaderEpoch& epoch) {
+  HybridTime drop_time;
   {
     auto l = state->LockForWrite();
     if (state->deleted()) {
@@ -1665,14 +1666,28 @@ Status CatalogManager::ResolvePublicationDdlState(
       case SysCdcsdkPublicationDdlStateEntryPB::UNKNOWN:
         return Status::OK();
     }
+    if (committed) {
+      // The drop time must not be before the commit. The slot still streams the changes made to the
+      // dropped tables before the commit, and the cleanup takes a table out of the slot once the
+      // slot is past the drop time. The commit report and the verification task both move the
+      // clock past the commit before they get here, so Now() is not before the commit.
+      if (!state->drop_time().is_valid()) {
+        state->set_drop_time(master_->clock()->Now());
+      }
+      drop_time = state->drop_time();
+    }
   }
+  TEST_SYNC_POINT("ResolvePublicationDdlState::AfterOutcomeCheck");
 
   if (!committed) {
     return MarkPublicationDdlStateAborted(state, epoch);
   }
-  // The RPC did all the work before PG committed, so only the record is left to delete, which
+  // The RPC set up the added tables before PG committed. Now save the time they were added to the
+  // publication, and the pending cleanups of the dropped tables, then delete the record, which
   // unlocks the publication.
   LOG_WITH_FUNC(INFO) << "Publication DDL " << state->id() << " committed";
+  RETURN_NOT_OK(SetTimeTablesLastAddedToPublication(*state, epoch));
+  RETURN_NOT_OK(ScheduleCleanupOfPublicationDroppedTables(*state, drop_time, epoch));
   return DeletePublicationDdlState(state, epoch);
 }
 
