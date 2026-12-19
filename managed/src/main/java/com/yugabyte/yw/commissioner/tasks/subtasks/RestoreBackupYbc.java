@@ -8,7 +8,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.api.client.util.Throwables;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
-import com.yugabyte.yw.commissioner.TaskExecutor;
 import com.yugabyte.yw.commissioner.YbcTaskBase;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.Util;
@@ -30,7 +29,6 @@ import com.yugabyte.yw.models.helpers.TaskType;
 import java.io.IOException;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.CancellationException;
 import javax.inject.Inject;
 import lombok.Getter;
 import lombok.Setter;
@@ -50,18 +48,15 @@ public class RestoreBackupYbc extends YbcTaskBase {
 
   private YbcClient ybcClient;
   private YbcManager ybcManager;
-  private TaskExecutor taskExecutor;
 
   @Inject
   public RestoreBackupYbc(
       BaseTaskDependencies baseTaskDependencies,
       YbcClientService ybcService,
       YbcBackupUtil ybcBackupUtil,
-      YbcManager ybcManager,
-      TaskExecutor taskExecutor) {
+      YbcManager ybcManager) {
     super(baseTaskDependencies, ybcService, ybcBackupUtil);
     this.ybcManager = ybcManager;
-    this.taskExecutor = taskExecutor;
   }
 
   public static class Params extends RestoreBackupParams {
@@ -238,27 +233,18 @@ public class RestoreBackupYbc extends YbcTaskBase {
       if (restoreKeyspace != null) {
         restoreKeyspace.update(getTaskUUID(), RestoreKeyspace.State.Completed);
       }
-    } catch (CancellationException ce) {
-      if (!taskExecutor.isShutdown()
-          || !getRunnableTask().getTaskInfo().getTaskType().equals(TaskType.RestoreBackup)) {
-        // update aborted/failed - not showing aborted from here.
-        if (restoreKeyspace != null) {
-          restoreKeyspace.update(getTaskUUID(), RestoreKeyspace.State.Aborted);
-        }
-        ybcManager.abortRestoreTask(
-            taskParams().customerUUID, taskParams().prefixUUID, taskId, ybcClient);
-        ybcManager.deleteYbcBackupTask(taskId, ybcClient);
-      }
-      Throwables.propagate(ce);
     } catch (Throwable e) {
-      log.error(String.format("Failed with error %s", e.getMessage()));
+      boolean cancelled = isCancellation(e);
+      if (!cancelled) {
+        log.error(String.format("Failed with error %s", e.getMessage()));
+      }
       if (restoreKeyspace != null) {
-        restoreKeyspace.update(getTaskUUID(), RestoreKeyspace.State.Failed);
+        restoreKeyspace.update(
+            getTaskUUID(),
+            cancelled ? RestoreKeyspace.State.Aborted : RestoreKeyspace.State.Failed);
       }
-      if (StringUtils.isNotBlank(taskId)) {
-        ybcManager.deleteYbcBackupTask(taskId, ybcClient);
-      }
-      Throwables.propagate(e);
+      ybcManager.stopYbcTask(taskParams().getUniverseUUID(), nodeIp, taskId, cancelled);
+      rethrow(e, cancelled);
     } finally {
       if (ybcClient != null) {
         ybcService.closeClient(ybcClient);

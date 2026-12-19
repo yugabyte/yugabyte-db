@@ -13,9 +13,11 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.yugabyte.yw.common.certmgmt.RpcClientCert;
+import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.models.Universe;
 import java.util.Optional;
+import java.util.function.Consumer;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.MockedStatic;
@@ -27,6 +29,7 @@ public class YbcClientServiceTest {
   private static final String CA_FILE = "/certs/ca.crt";
 
   private RpcClientCert rpcClientCert;
+  private RuntimeConfGetter confGetter;
   private Universe universe;
   private YbcClientService ybcClientService;
 
@@ -35,18 +38,29 @@ public class YbcClientServiceTest {
     rpcClientCert = mock(RpcClientCert.class);
     universe = mock(Universe.class);
     when(universe.getCertificateNodetoNode()).thenReturn(CA_FILE);
-    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+    confGetter = mock(RuntimeConfGetter.class);
     doReturn(0).when(confGetter).getGlobalConf(any());
     ybcClientService = new YbcClientService(confGetter, rpcClientCert);
   }
 
   private YbcClientBuilder buildClient() {
+    return buildClient(service -> service.getNewClient("10.0.0.1", 18018, universe));
+  }
+
+  private YbcClientBuilder buildClient(Consumer<YbcClientService> newClient) {
     YbcClientBuilder builder = mock(YbcClientBuilder.class, RETURNS_SELF);
     try (MockedStatic<YbcClient> ybcClient = mockStatic(YbcClient.class)) {
       ybcClient.when(YbcClient::builder).thenReturn(builder);
-      ybcClientService.getNewClient("10.0.0.1", 18018, universe);
+      newClient.accept(ybcClientService);
     }
     return builder;
+  }
+
+  private void stubConf() {
+    when(rpcClientCert.getFiles(universe)).thenReturn(Optional.empty());
+    doReturn(10).when(confGetter).getGlobalConf(GlobalConfKeys.ybcClientMaxUnavailableRetries);
+    doReturn(1200000).when(confGetter).getGlobalConf(GlobalConfKeys.ybcClientDeadlineMs);
+    doReturn(60000).when(confGetter).getGlobalConf(GlobalConfKeys.ybcClientCleanupDeadlineMs);
   }
 
   @Test
@@ -66,5 +80,22 @@ public class YbcClientServiceTest {
     verify(builder).withCertsFilepath(CA_FILE);
     verify(builder, never()).withClientCertFilepath(anyString());
     verify(builder, never()).withClientKeyFilepath(anyString());
+  }
+
+  @Test
+  public void testClientRetriesUnderRegularDeadline() {
+    stubConf();
+    YbcClientBuilder builder = buildClient();
+    verify(builder).withNumRetries(10);
+    verify(builder).withDeadlineMs(1200000);
+  }
+
+  @Test
+  public void testCleanupClientSendsEachRpcOnceUnderCleanupDeadline() {
+    stubConf();
+    YbcClientBuilder builder =
+        buildClient(service -> service.getNewCleanupClient("10.0.0.1", 18018, universe));
+    verify(builder).withNumRetries(1);
+    verify(builder).withDeadlineMs(60000);
   }
 }
