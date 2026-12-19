@@ -12,11 +12,13 @@ import { getPromiseState } from '../../../utils/PromiseUtils';
 import { isNonEmptyObject } from '../../../utils/ObjectUtils';
 import { YBLoading } from '../../common/indicators';
 import { YBCodeBlock, YBCopyButton } from '../../common/descriptors';
-import { getPrimaryCluster } from '../../../utils/UniverseUtils';
+import { getIsKubernetesUniverse, getPrimaryCluster } from '../../../utils/UniverseUtils';
 import { isEnabled } from '../../../utils/LayoutUtils';
 import _ from 'lodash';
 
 import './UniverseConnectModal.scss';
+
+const SMART_DRIVER_DOCS_URL = 'https://docs.yugabyte.com/stable/faq/smart-drivers-faq/';
 
 class UniverseConnectModal extends Component {
   constructor(props) {
@@ -153,13 +155,23 @@ class UniverseConnectModal extends Component {
         </Fragment>
       );
 
-      // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing
-      const isTLSEnabled =
-        userIntent.enableNodeToNodeEncrypt || userIntent.enableClientToNodeEncrypt;
+      // Only client-to-node encryption makes the servers accept TLS from clients. sslmode=require
+      // against a universe with node-to-node encryption alone is refused.
+      const isTLSEnabled = !!userIntent.enableClientToNodeEncrypt;
       const connectIp = this.state.connectIp ?? '127.0.0.1';
       const jdbcConnection = `jdbc:postgresql://${connectIp}:${ysqlRpcPort}/yugabyte`;
 
       const jdbcTLSConnection = `${jdbcConnection}?sslmode=require`;
+      // The smart driver balances connections only when load-balance is set, and then connects to
+      // the addresses the nodes report. A Kubernetes universe is reached through its service, and
+      // its pod addresses are usually unreachable from where the client runs, so leave it off.
+      const smartDriverParams = [
+        ...(getIsKubernetesUniverse(universeInfo) ? [] : ['load-balance=true']),
+        ...(isTLSEnabled ? ['sslmode=require'] : [])
+      ];
+      const smartDriverConnection =
+        `jdbc:yugabytedb://${connectIp}:${ysqlRpcPort}/yugabyte` +
+        (smartDriverParams.length ? `?${smartDriverParams.join('&')}` : '');
       const ysqlConnection = `tserver/bin/ysqlsh -h ${connectIp}`;
       const ySqlTLSConnection = `${ysqlConnection} sslmode=require`;
       const ycqlConnection = 'tserver/bin/ycqlsh';
@@ -178,6 +190,24 @@ class UniverseConnectModal extends Component {
                     {isTLSEnabled ? jdbcTLSConnection : jdbcConnection}
                   </td>
                 </tr>
+                {userIntent.enableYSQL && (
+                  <tr>
+                    <td>
+                      {/* This modal is mounted inside a tab title, and React bubbles the click to
+                          that tab's anchor, which cancels it. */}
+                      <a
+                        href={SMART_DRIVER_DOCS_URL}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        JDBC Smart Driver
+                      </a>
+                    </td>
+                    <td>:</td>
+                    <td className="smart-driver-connection">{smartDriverConnection}</td>
+                  </tr>
+                )}
                 {(userIntent.enableYSQL ||
                   isEnabled(currentCustomer.data.features, 'universe.defaultYSQL')) && (
                   <tr>
