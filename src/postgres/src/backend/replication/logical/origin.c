@@ -1933,7 +1933,8 @@ yb_replorigin_persist(ReplOriginId node, XLogRecPtr remote_commit,
  * memory may instead hold nothing, or the progress of a dropped origin whose ID
  * was reused (a drop clears it only on the node that runs the drop).  With
  * nothing persisted, progress is reset, and a logical replication worker
- * starts from its slot's confirmed position.
+ * starts from its slot's confirmed position.  A node that does not persist
+ * progress keeps what its memory holds, as in PG.
  */
 static void
 yb_replorigin_session_load(void)
@@ -1949,8 +1950,9 @@ yb_replorigin_session_load(void)
 		registered_callback = true;
 	}
 
-	(void) YbReadOriginProgress(session_replication_state->roident,
-								&remote_lsn);
+	if (!YbReadOriginProgress(session_replication_state->roident,
+							  &remote_lsn))
+		return;
 
 	LWLockAcquire(&session_replication_state->lock, LW_EXCLUSIVE);
 	session_replication_state->remote_lsn = remote_lsn;
