@@ -550,6 +550,8 @@ extern bool YbWholeRowAttrRequired(Relation relation, Relation root_relation,
 								   CmdType operation);
 
 extern Oid YbSystemDbOid();
+extern Relation YbBuildYbSystemRelation(Oid reloid, Oid relfilenode, int natts,
+										Form_pg_attribute *atts);
 
 /* ------------------------------------------------------------------------------ */
 /* YB GUC variables. */
