@@ -228,6 +228,9 @@ class TabletVectorIndexes :
 
   HybridTime MinRunningHybridTime() const override;
 
+  bool VectorIndexesNeedTableTombstone(
+      Slice table_key_prefix, HybridTime hybrid_time) const override;
+
   void SetHasVectorDeletion() {
     has_vector_deletion_.store(true);
   }

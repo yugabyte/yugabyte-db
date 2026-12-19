@@ -1315,6 +1315,10 @@ class DocDBVectorMetadataCompactionTest
     return min_running_ht_;
   }
 
+  bool VectorIndexesNeedTableTombstone(Slice, HybridTime) const override {
+    return false;
+  }
+
   // Writes a legacy reverse mapping record, whose value is the ybctid.
   Status PutReverseMapping(vector_index::VectorId vector_id, HybridTime ht, Slice value) {
     DocHybridTimeBuffer ht_buf;

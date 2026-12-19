@@ -111,19 +111,72 @@ struct DocVectorIndexSearchResult {
   }
 };
 
+// The in-place truncate of an indexed colocated table, at its table tombstone time. It deletes the
+// vectors written at or below that time, see DocVectorIndexContext::IndexedTableTombstoneTime.
+// Searches and vector compactions share it, so they agree on which vectors it deletes.
+class VectorIndexTruncate {
+ public:
+  explicit VectorIndexTruncate(HybridTime time)
+      : time_(time), encoded_time_(time, kMaxWriteId) {}
+
+  explicit operator bool() const {
+    return time_.is_valid();
+  }
+
+  HybridTime time() const {
+    return time_;
+  }
+
+  // Whether the vector written at write_time is deleted. False for an unknown write time.
+  bool Deletes(DocHybridTime write_time) const {
+    return time_ && write_time.is_valid() && write_time.hybrid_time() <= time_;
+  }
+
+  bool Deletes(EncodedDocHybridTimeRef write_time) const {
+    return time_ && !write_time.empty() && write_time <= encoded_time_;
+  }
+
+ private:
+  HybridTime time_;
+  // Compares at or above every write at time_.
+  EncodedDocHybridTime encoded_time_;
+};
+
+// An entry of the vector reverse mapping, valid until the next fetch of its reader. Both fields are
+// empty when there is no entry.
+struct DocVectorIndexReverseMappingEntry {
+  Slice value;
+  // The time the entry, and so its vector, was written at.
+  EncodedDocHybridTimeRef write_time;
+
+  explicit operator bool() const {
+    return !write_time.empty();
+  }
+};
+
 class DocVectorIndexReverseMappingReader {
  public:
   virtual ~DocVectorIndexReverseMappingReader() = default;
 
-  // Returns the value which corresponds to the specified key without DocHybridTime.
-  virtual Result<Slice> Fetch(Slice key) = 0;
+  // Returns the entry with the specified key, its value without DocHybridTime.
+  virtual Result<DocVectorIndexReverseMappingEntry> FetchEntry(Slice key) = 0;
+
+  Result<Slice> Fetch(Slice key) {
+    return VERIFY_RESULT(FetchEntry(key)).value;
+  }
 
   // Returns the value which corresponds to the specified vector_id.
   Result<Slice> Fetch(const vector_index::VectorId& vector_id);
 
-  // Returns ybctid which corresponds to the specified vector_id. Returns empty value if
-  // no ybctid is found or kTombstone corresponds to the specified vector_id.
-  Result<Slice> FetchYbctid(const vector_index::VectorId& vector_id);
+  // Returns the entry of the specified vector_id with the ybctid as its value. Returns an empty
+  // entry if no ybctid is found or kTombstone corresponds to the specified vector_id.
+  Result<DocVectorIndexReverseMappingEntry> FetchYbctidEntry(
+      const vector_index::VectorId& vector_id);
+
+  // Returns ybctid which corresponds to the specified vector_id, see FetchYbctidEntry.
+  Result<Slice> FetchYbctid(const vector_index::VectorId& vector_id) {
+    return VERIFY_RESULT(FetchYbctidEntry(vector_id)).value;
+  }
 
   // Read restart data for entries the fetches observed in the uncertainty window, see
   // IntentAwareIterator::GetReadRestartData.
@@ -146,6 +199,12 @@ class DocVectorIndexContext {
 
   // See VectorLSMOptions::deletions_cutoff.
   virtual Result<HybridTime> DeletionsCutoff() const = 0;
+
+  // Returns the time of the table tombstone of the indexed table visible at read_ht, invalid when
+  // there is none. An in-place truncate of a colocated table writes it, and no vector deletions or
+  // reverse mapping tombstones, so it deletes the vectors written at or below its time. Not cached,
+  // unlike YQLStorageIf::GetTableTombstoneTime of the searches: compactions read it at the cutoff.
+  virtual Result<HybridTime> IndexedTableTombstoneTime(const ReadHybridTime& read_ht) const = 0;
 };
 
 using DocVectorIndexContextPtr = std::unique_ptr<DocVectorIndexContext>;
@@ -223,6 +282,9 @@ class DocVectorIndex {
   // The deletions of the index, see vector_index::VectorLSM::DeletionsLookup. Only the indexes of
   // tables which write no reverse mapping have them.
   virtual std::optional<vector_index::VectorLSMDeletionsLookup> DeletionsLookup() const = 0;
+
+  // See vector_index::VectorLSM::MinVectorHybridTime.
+  virtual HybridTime MinVectorHybridTime() const = 0;
 
   // Whether the vector with the specified value is eligible for the index, see
   // DocVectorIndexInsertBatch::Add. Ineligible vectors are not added to the index. E.g. a zero

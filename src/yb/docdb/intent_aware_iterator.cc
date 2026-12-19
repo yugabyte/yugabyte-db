@@ -816,19 +816,25 @@ Result<const FetchedEntry&> IntentAwareIterator::Fetch() {
   return result;
 }
 
-Result<Slice> IntentAwareIterator::FetchValue(Slice key, docdb::UpdateFilterKey update_filter_key) {
+Result<const FetchedEntry*> IntentAwareIterator::FetchEntry(
+    Slice key, docdb::UpdateFilterKey update_filter_key) {
   if (update_filter_key) {
     // No-op if variable bloom filter is not used.
     UpdateFilterKey(key);
   }
 
   Seek(key, SeekFilter::kAll, Full::kTrue);
-  auto fetch_result = VERIFY_RESULT_REF(Fetch());
+  const auto& fetch_result = VERIFY_RESULT_REF(Fetch());
 
   // When the seek finds no matching entry, FillEntry() leaves entry_.key pointing at the
   // previously fetched key, whose backing RocksDB block may already have been freed by this
   // seek. Guard on validity so we never read that stale slice.
-  return fetch_result && fetch_result.key == key ? fetch_result.value : Slice{};
+  return fetch_result && fetch_result.key == key ? &fetch_result : nullptr;
+}
+
+Result<Slice> IntentAwareIterator::FetchValue(Slice key, docdb::UpdateFilterKey update_filter_key) {
+  auto* entry = VERIFY_RESULT(FetchEntry(key, update_filter_key));
+  return entry ? entry->value : Slice{};
 }
 
 template <bool kDescending>

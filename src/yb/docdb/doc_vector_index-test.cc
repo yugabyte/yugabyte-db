@@ -50,6 +50,10 @@ class StubVectorIndexContext : public DocVectorIndexContext {
   Result<HybridTime> DeletionsCutoff() const override {
     return HybridTime::kMin;
   }
+
+  Result<HybridTime> IndexedTableTombstoneTime(const ReadHybridTime&) const override {
+    return HybridTime::kInvalid;
+  }
 };
 
 } // namespace

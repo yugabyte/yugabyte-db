@@ -26,6 +26,7 @@
 
 #include "yb/docdb/doc_pgsql_scanspec.h"
 #include "yb/docdb/doc_read_context.h"
+#include "yb/docdb/doc_reader.h"
 #include "yb/docdb/doc_rowwise_iterator.h"
 #include "yb/docdb/doc_ql_scanspec.h"
 #include "yb/docdb/docdb_statistics.h"
@@ -301,6 +302,16 @@ Status QLRocksDBStorage::GetIterator(
 
   *iter = std::move(doc_iter);
   return Status::OK();
+}
+
+Result<DocHybridTime> QLRocksDBStorage::GetTableTombstoneTime(
+    std::reference_wrapper<const DocReadContext> doc_read_context,
+    const TransactionOperationContext& txn_op_context,
+    const ReadOperationData& read_operation_data) const {
+  const auto& context = doc_read_context.get();
+  return docdb::GetTableTombstoneTime(
+      context, dockv::DocKey(context.schema()).Encode().AsSlice(), doc_db_, txn_op_context,
+      read_operation_data);
 }
 
 std::string QLRocksDBStorage::ToString() const {
