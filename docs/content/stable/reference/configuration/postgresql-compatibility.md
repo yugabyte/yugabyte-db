@@ -220,7 +220,6 @@ The following PostgreSQL features are not supported in YugabyteDB:
 | Deferrable constraints | {{<issue 1709>}}|
 | Constraint Triggers|{{<issue 4700>}}|
 | GiST indexes | {{<issue 1337>}}|
-| Events (Listen/Notify) ({{<tags/feature/ea idea="1901">}}supported in v2025.2.3.0 and later) | {{<issue 1872>}}|
 | XML Functions | {{<issue 1043>}}|
 | XA syntax | {{<issue 11084>}}|
 | Some ALTER TYPE variants | {{<issue 1893>}}|
