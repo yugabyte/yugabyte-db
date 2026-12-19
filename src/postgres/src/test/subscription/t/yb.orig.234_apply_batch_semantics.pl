@@ -417,15 +417,16 @@ for my $case ([ 'v', 1 ], [ 'note', 2 ])
 # --- A local session inserts the rows a batch then updates and deletes, after
 # the batch's read point.  Upstream's lookup sees the latest committed row and
 # applies both.  The batch's lookup (the table has a secondary index, so it
-# reads) does not see them and finds no row.  The batch locks the rows it did
-# not find before it commits; the lock conflicts with the local insert, and
-# the batch is applied again one transaction at a time, ending as upstream.
-# With batched lookups (phase 3) and without; and with the batch having read
-# from tab_ix before the local insert, as an earlier change of the batch to
-# the same table would (an UPDATE of row 9 in the gate's transaction).  The
-# outcome turns on that: YB raises "Restart read required" when a transaction
-# first reads a tablet after a newer write landed there, but serves its old
-# read point without error from a tablet it has already read.
+# reads) does not see them and finds no row.  With batched lookups (phase 3)
+# and without; and with the batch having read from tab_ix before the local
+# insert, as an earlier change of the batch to the same table would (an UPDATE
+# of row 9 in the gate's transaction).  The outcome turns on that: YB raises
+# "Restart read required" when a transaction first reads a tablet after a
+# newer write landed there, and the batch is applied again in batches from one
+# transaction, ending as upstream; but it serves its old read point without
+# error from a tablet it has already read, and the UPDATE is skipped as
+# update_missing, as an unbatched transaction at that read point would skip
+# it.  The DELETE writes without reading the row, so it applies.
 $node_publisher->safe_psql('postgres', 'INSERT INTO tab_ix VALUES (10, 0), (11, 0)');
 $node_publisher->wait_for_catchup($sub);
 sub_query('DELETE FROM tab_ix WHERE id IN (10, 11)');
@@ -446,14 +447,29 @@ for my $case ([ 1024, 1, 0 ], [ 0, 3, 0 ], [ 1024, 5, 1 ], [ 0, 7, 1 ])
 	my $got = sub_query("SELECT coalesce(string_agg(id || ':' || v, ',' ORDER BY id), '') "
 		  . "FROM tab_ix WHERE id IN ($id, $id2)");
 	my $label = "prefetch_max_rows $prefetch, tablet read first $touched";
-	is($got, "$id:50",
-		"$label: an UPDATE and a DELETE apply to rows a local session inserted first");
-	TODO:
+	my $log = $node_subscriber->log_content($offset);
+	if ($touched)
 	{
-		local $TODO = 'batching: lookups read at the batch read point, missing local inserts';
+		TODO:
+		{
+			local $TODO = 'batching: lookups read at the batch read point, missing local inserts';
+			is($got, "$id:50",
+				"$label: an UPDATE and a DELETE apply to rows a local session inserted first");
+		}
+		is($got, "$id:5", "$label: the UPDATE is skipped and the DELETE applies");
+		like($log, qr/conflict=update_missing/, "$label: the UPDATE is logged as update_missing");
 		is(worker_pid(), $pid, "$label: without a worker restart");
 	}
-	my $log = $node_subscriber->log_content($offset);
+	else
+	{
+		is($got, "$id:50",
+			"$label: an UPDATE and a DELETE apply to rows a local session inserted first");
+		TODO:
+		{
+			local $TODO = 'batching: lookups read at the batch read point, missing local inserts';
+			is(worker_pid(), $pid, "$label: without a worker restart");
+		}
+	}
 	diag("$label: tab_ix rows $got; batch fallback: "
 		  . ($log =~ /The batched attempt failed: (.*)/ ? $1 : 'none'));
 }

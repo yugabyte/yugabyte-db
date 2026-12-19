@@ -28,7 +28,7 @@ fixed behavior.
 | Unique value freed and reused, swap through a third value, across transactions | as upstream | as upstream |
 | Trigger on A writes a row of B between two batched lookups of B | as upstream, index consistent | as upstream |
 | TRUNCATE between earlier and later transactions' rows | as upstream | as upstream |
-| UPDATE and DELETE of rows a local session inserted after the batch's read point, batch already read that tablet | **both skipped silently** (with and without phase 3) | applied |
+| UPDATE and DELETE of rows a local session inserted after the batch's read point, batch already read that tablet | **UPDATE skipped**, logged as `update_missing`; the DELETE, which does not read, applied (with and without phase 3) | applied |
 | Same, tablet first read after the insert | "Restart read required", batch retried, then applied | applied |
 | Deferred FK with RI triggers `ENABLE ALWAYS`, child before parent in the next transaction | **passes** | violation reported, apply stops |
 | `now()` default in 10 remote transactions | 1 value | 10 values |
@@ -39,20 +39,18 @@ fixed behavior.
 
 ## Findings, most severe first
 
-### 1. Wrong, silent: an UPDATE or DELETE misses a row a local session committed after the batch's read point
+### 1. Wrong: an UPDATE or DELETE misses a row a local session committed after the batch's read point
 
-Fixed since for tables looked up by their primary key, and narrowed to one remote transaction for
-the rest:
+Narrowed to one remote transaction: a miss ends the batch after its remote transaction, so the next
+one starts a local transaction at a new read point. The miss itself stands, logged as
+`update_missing` or `delete_missing` and skipped as in unbatched apply: the window is one remote
+transaction, as in phase 1, instead of the batch (`TestPgSubscriptionApplyBatching`, 234).
 
-- Primary-key lookups: a buffered transaction locks, before it commits, the keys its lookups did not
-  find (`yb_recheck_missed_lookups`). A re-read cannot work: a REPEATABLE READ transaction keeps its
-  read time even after `YbResetTransactionReadPoint`, so it misses the row again. A lock on a key a
-  local session wrote after the read point conflicts instead, the batch fails, and the retry, at a
-  later read point, finds the row and ends as upstream (`TestPgSubscriptionApplyBatching`).
-- Any other lookup (no primary key, REPLICA IDENTITY FULL through another index) has no key to lock.
-  A miss there ends the batch after its remote transaction, so the next one starts a local
-  transaction at a new read point. The miss itself stands: the window is one remote transaction, as
-  in phase 1, instead of the batch.
+A re-read cannot close it: a REPEATABLE READ transaction keeps its read time even after
+`YbResetTransactionReadPoint`, so it misses the row again. Locking each missed key before the batch
+commits would: the lock reads at the read point, but DocDB checks it against later commits to the
+key, so a local write there fails the batch and the retry finds the row. That check is left to a
+separate change.
 
 Conflict reporting is out of scope for this work.
 
@@ -62,13 +60,12 @@ local session inserted and committed after the read point is not seen by later l
 batch. Upstream sees it.
 
 If the table's UPDATE or DELETE reads the local row (secondary index, old-row trigger, check
-constraint, stored generated column, unsupplied NOT NULL column; `YbApplyCanSkipLocalFetch`,
-worker.c:5193), the change is skipped as "did not find row" (DEBUG1, worker.c:2308, :2451) and
-nothing is written, so there is no write conflict and no retry: the subscriber keeps the local row
-where upstream updates or deletes it. Phase 3 does not change this; the absent key is cached as
-absent at the same read point.
+constraint, stored generated column, unsupplied NOT NULL column; `YbApplyCanSkipLocalFetch`), the
+change is skipped as `update_missing` or `delete_missing` and nothing is written, so there is no
+write conflict and no retry: the subscriber keeps the local row where upstream updates or deletes
+it. Phase 3 does not change this; the absent key is cached as absent at the same read point.
 
-Whether it is silent depends on YB's read restart, measured in 234: if the batch's first read from
+Whether it is skipped depends on YB's read restart, measured in 234: if the batch's first read from
 that tablet comes after the insert, the read fails with "Restart read required" (even 11 s after
 the insert, so not the clock-skew window), the batch is retried one transaction at a time and the
 result matches upstream. If the batch has already read the tablet, as any earlier change to the same

@@ -89,8 +89,7 @@ committed once.
 - the remote transaction left deferred trigger events pending, unless
   `yb_subscription_apply_batch_defer_checks` is on (see the
   [semantics write-up](yb-logical-replication-apply-batching-semantics.md), finding 2);
-- a lookup in the batch missed a row that cannot be locked at commit
-  ([Locking](#phase-3-batched-lookups));
+- a lookup in the batch missed a row ([Locking](#phase-3-batched-lookups));
 - a breaking catalog change committed, or the subscription was invalidated, since the batch
   began;
 - `subskiplsn` is set.
@@ -351,17 +350,16 @@ OLTP drain (no secondary index, so no reads) was unchanged at 5,540/s, and every
 check matched.
 
 **Locking.** A row the lookup found needs no lock step: under REPEATABLE READ a local write to
-it after the batch's read point fails the batch's write, and the batch replays one transaction
-at a time, which is why the per-change lookup takes no lock either. A row the lookup did not
-find is never written, so a local session that inserted it after the read point would go
-unnoticed. Before a buffered transaction commits, the worker therefore locks each key its
-lookups missed (`yb_recheck_missed_lookups`): the lock reads at the read point, where the row is
-absent, but DocDB checks it against later commits to the key, and one there fails the batch,
-whose retry finds the row. A key nobody wrote locks nothing. This needs the key, so it covers
-tables looked up by their primary key. For any other lookup that misses (no primary key, or
-REPLICA IDENTITY FULL through another index), the batch ends after that remote transaction,
-so the next one reads at a new read point; the miss itself stands, as it would in one
-unbatched transaction at REPEATABLE READ. A table a run locks before the batch reaches it
+it after the batch's read point fails the batch's write, and the batch is applied again in
+batches from one transaction, which is why the per-change lookup takes no lock either. A row the
+lookup did not find is never written: the change is logged as `update_missing` or
+`delete_missing` and skipped, as in unbatched apply. The batch's read point is older than an
+unbatched transaction's, though, so a lookup can miss a row a local session committed after the
+batch began, which upstream's lookup would find. The batch therefore ends after the remote
+transaction whose lookup missed, so the next one reads at a new read point and the window is
+one remote transaction, as unbatched. A commit-time check that fails the batch when a missed
+key was written after its read point is left to a separate change. A table a run locks before
+the batch reaches it
 (`yb_prefetch_lock_rel`) stays locked until the batch commits, as any table the batch writes
 does.
 
@@ -533,9 +531,9 @@ local transactions.
 
 - `TestPgSubscriptionApplyBatching`: a backlog is grouped; a conflict mid-batch leaves the
   transactions before it applied once and, with `disable_on_error`, disables the subscription
-  with one apply error; a row a local session inserted after the batch's read point is found by
-  the retry that the missed-row lock forces; on a table without a primary key the batch ends
-  after the miss.
+  with one apply error; an UPDATE of a row a local session inserted after the batch's read
+  point is skipped as `update_missing`, and the batch ends there, so the next remote
+  transaction finds the row; the same on a table without a primary key.
 - `TestPgSubscriptionApplyBatchLookups`: batched lookups over two secondary indexes, repeated and
   changed keys, a unique value freed and taken again, rows the subscriber lacks; a 1000-row
   UPDATE of 8KB rows within the byte cap; deferred checks end the batch by default.

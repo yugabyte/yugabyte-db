@@ -576,26 +576,15 @@ static List *yb_prefetch_safe_rels = NIL;
 static bool yb_prefetch_key_changes = false;
 
 /*
- * YB: the rows a buffered transaction's UPDATEs and DELETEs looked up and did
- * not find.  Its read point is up to a batch's age old, so a lookup misses a
- * row a local session committed since, where upstream's, at the latest
- * snapshot, finds it.  They are locked before the local transaction commits;
- * see yb_recheck_missed_lookups.  In TopTransactionContext.
+ * YB: an UPDATE's or DELETE's lookup in this batch found no row; the batch
+ * ends with this remote transaction.  A batch reads at one read point, up to a
+ * batch's age old, so a lookup can miss a row a local session committed since,
+ * where upstream's, at the latest snapshot, finds it.  The miss is logged and
+ * the change skipped, as any update_missing or delete_missing is; ending the
+ * batch makes the next remote transaction read at a new read point, so that
+ * no more than one remote transaction reads at the stale one, as unbatched.
  */
-typedef struct YbMissedLookup
-{
-	Oid			relid;
-	bytea	   *ybctid;
-} YbMissedLookup;
-
-static List *yb_missed_lookups = NIL;
-
-/*
- * YB: a buffered lookup in this batch missed a row that
- * yb_recheck_missed_lookups cannot lock; the batch ends with this remote
- * transaction.
- */
-static bool yb_batch_has_unchecked_miss = false;
+static bool yb_batch_has_missed_lookup = false;
 
 /* fields valid only when processing streamed transaction */
 static bool in_streamed_transaction = false;
@@ -757,7 +746,6 @@ static bool yb_can_buffer_xact(void);
 static void yb_start_buffered_xact(void);
 static void yb_stop_apply_buffering(void);
 static void yb_exit_for_unbuffered_retry(void);
-static void yb_before_local_commit(void);
 static void yb_after_local_commit(bool skipped);
 static int	yb_walrcv_receive(char **buf, pgsocket *fd);
 static bool yb_batch_takes_xact(LogicalRepBeginData *begin_data);
@@ -777,9 +765,7 @@ typedef enum YbPrefetchResult
 static YbPrefetchResult yb_prefetch_find(EState *estate, Relation localrel,
 										 TupleTableSlot *remoteslot,
 										 TupleTableSlot *localslot);
-static void yb_note_missed_lookup(Relation localrel, Oid idxoid,
-								  TupleTableSlot *remoteslot);
-static void yb_recheck_missed_lookups(void);
+static void yb_note_missed_lookup(void);
 static void yb_prefetch_note_rel(LogicalRepRelMapEntry *rel);
 static void yb_prefetch_note_partition(Relation partrel);
 static YbPrefetchRelInfo *yb_prefetch_lock_rel(LogicalRepRelId remoteid);
@@ -2775,9 +2761,9 @@ apply_handle_commit_internal(LogicalRepCommitData *commit_data)
 		replorigin_xact_state.origin_lsn = commit_data->end_lsn;
 		replorigin_xact_state.origin_timestamp = commit_data->committime;
 
-		/* YB: lock the rows buffered lookups missed, then send the writes. */
+		/* YB: send the buffered writes. */
 		if (IsYugaByteEnabled())
-			yb_before_local_commit();
+			yb_stop_apply_buffering();
 
 		CommitTransactionCommand();
 
@@ -3592,7 +3578,7 @@ FindReplTupleInLocalRel(ApplyExecutionData *edata, Relation localrel,
 										 remoteslot, *localslot);
 
 	if (!found)
-		yb_note_missed_lookup(localrel, localidxoid, remoteslot);	/* YB */
+		yb_note_missed_lookup();	/* YB */
 
 	return found;
 }
@@ -7269,8 +7255,7 @@ yb_start_buffered_xact(void)
 	yb_batch_first_commit = replorigin_xact_state.origin_timestamp;
 	/* Their memory went with the previous local transaction. */
 	yb_prefetch_safe_rels = NIL;
-	yb_missed_lookups = NIL;
-	yb_batch_has_unchecked_miss = false;
+	yb_batch_has_missed_lookup = false;
 	yb_batch_catalog_version = YbGetSharedCatalogVersion();
 	yb_batch_checked_version = yb_batch_catalog_version;
 }
@@ -7404,9 +7389,8 @@ yb_batch_grow(void)
  * unwaited one overlapping the next transaction lost updates on a three-node
  * subscriber, for a reason not yet found; do not add one without finding it.
  *
- * A batch ends after a lookup miss that cannot be rechecked
- * (yb_note_missed_lookup), so that the next remote transaction reads at a new
- * read point.
+ * A batch ends after a lookup miss (yb_batch_has_missed_lookup), so that the
+ * next remote transaction reads at a new read point.
  */
 static bool
 yb_batch_add_xact(LogicalRepCommitData *commit_data)
@@ -7416,7 +7400,7 @@ yb_batch_add_xact(LogicalRepCommitData *commit_data)
 	 * is retried as an unbatched transaction.
 	 */
 	if (!yb_apply_buffering_on || am_tablesync_worker() ||
-		yb_batch_has_unchecked_miss ||
+		yb_batch_has_missed_lookup ||
 		(!yb_subscription_apply_batch_defer_checks &&
 		 YbAfterTriggerHasDeferredEvents()) ||
 		yb_batch_xacts + 1 >= yb_batch_max_txns() ||
@@ -7451,7 +7435,7 @@ yb_close_batch(void)
 	clear_subscription_skip_lsn(commit_data->commit_lsn);
 	replorigin_xact_state.origin_lsn = commit_data->end_lsn;
 	replorigin_xact_state.origin_timestamp = commit_data->committime;
-	yb_before_local_commit();
+	yb_stop_apply_buffering();
 
 	CommitTransactionCommand();
 	yb_after_local_commit(false);
@@ -7979,114 +7963,14 @@ yb_prefetch_run(EState *estate, LogicalRepRelMapEntry *rel, Datum first_ybctid)
 }
 
 /*
- * YB: an UPDATE's or DELETE's lookup found no row; see yb_missed_lookups.  Only
- * a table looked up by its primary key, whose key gives the row's ybctid, is
- * rechecked.  For any other the batch ends with this remote transaction, so
- * the next reads at a new read point; the miss itself stands, as one in an
- * unbatched transaction at REPEATABLE READ would.
+ * YB: an UPDATE's or DELETE's lookup found no row; see
+ * yb_batch_has_missed_lookup.
  */
 static void
-yb_note_missed_lookup(Relation localrel, Oid idxoid, TupleTableSlot *remoteslot)
+yb_note_missed_lookup(void)
 {
-	MemoryContext oldcxt;
-	YbMissedLookup *missed;
-	Datum		ybctid;
-
-	if (!yb_apply_buffered || !IsYBRelation(localrel))
-		return;
-	if (bms_is_empty(YBGetTablePrimaryKeyBms(localrel)) ||
-		idxoid != RelationGetPrimaryKeyIndex(localrel, false))
-	{
-		yb_batch_has_unchecked_miss = true;
-		return;
-	}
-	ybctid = YBCComputeYBTupleIdFromSlot(localrel, remoteslot);
-	if (ybctid == (Datum) 0)
-	{
-		yb_batch_has_unchecked_miss = true;
-		return;
-	}
-	oldcxt = MemoryContextSwitchTo(TopTransactionContext);
-	missed = palloc(sizeof(YbMissedLookup));
-	missed->relid = RelationGetRelid(localrel);
-	missed->ybctid = DatumGetByteaPCopy(ybctid);
-	yb_missed_lookups = lappend(yb_missed_lookups, missed);
-	MemoryContextSwitchTo(oldcxt);
-}
-
-/*
- * YB: lock a row a lookup did not find.  The select reads at the transaction's
- * read point, where the row is absent, but DocDB checks the lock against later
- * commits to the key: one there is a conflict.  An absent key nobody wrote
- * locks nothing and raises nothing.  pggate's batched row locks
- * (YBCLockTuple) are not used: they fail on a key that has no row.
- */
-static void
-yb_lock_missed_row(Relation rel, Datum ybctid)
-{
-	YbcPgStatement stmt = YbNewSelect(rel, NULL /* prepare_params */ );
-	YbcPgExecParameters exec_params = {0};
-	YbcPgSysColumns syscols;
-	bool		has_data = false;
-	YbcStatus	status;
-
-	HandleYBStatus(YBCPgDmlBindColumn(stmt, YBTupleIdAttributeNumber,
-									  YBCNewConstant(stmt, BYTEAOID, InvalidOid,
-													 ybctid, false)));
-	exec_params.plan_limit = 1;
-	exec_params.rowmark = ROW_MARK_EXCLUSIVE;
-	exec_params.pg_wait_policy = LockWaitBlock;
-	exec_params.docdb_wait_policy = YBGetDocDBWaitPolicy(LockWaitBlock);
-	HandleYBStatus(YBCPgExecSelect(stmt, &exec_params));
-	status = YBCPgDmlFetch(stmt, 0, NULL, NULL, &syscols, &has_data);
-	YBCPgDeleteStatement(stmt);
-	if (status && YBCStatusPgsqlError(status) == ERRCODE_YB_TXN_CONFLICT)
-	{
-		YBCFreeStatus(status);
-		ereport(ERROR,
-				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
-				 errmsg("could not serialize access due to concurrent update"),
-				 errdetail("A row of logical replication target relation \"%s\" that this transaction did not find was written after its read point.",
-						   RelationGetRelationName(rel))));
-	}
-	HandleYBStatus(status);
-}
-
-/*
- * YB: lock the rows the transaction's lookups did not find, before it commits.
- * The transaction cannot read past its read point, and a REPEATABLE READ one
- * keeps it even across YbResetTransactionReadPoint, but a lock on a key that a
- * local session wrote after it conflicts, which fails the transaction: it is
- * then applied again in batches from one transaction, the first unbuffered,
- * at the latest snapshot, where the lookup finds the row.
- */
-static void
-yb_recheck_missed_lookups(void)
-{
-	ListCell   *lc;
-
-	if (yb_missed_lookups == NIL)
-		return;
-
-	/* The lock reads see the buffered writes once they are sent. */
-	YBFlushBufferedOperations(YBCMakeFlushDebugContextEndOfTopLevelStmt());
-	foreach(lc, yb_missed_lookups)
-	{
-		YbMissedLookup *missed = lfirst(lc);
-		Relation	rel = table_open(missed->relid, NoLock);
-
-		yb_lock_missed_row(rel, PointerGetDatum(missed->ybctid));
-		table_close(rel, NoLock);
-	}
-	yb_missed_lookups = NIL;
-}
-
-/* YB: before a local commit of applied changes. */
-static void
-yb_before_local_commit(void)
-{
-	yb_recheck_missed_lookups();
-	yb_stop_apply_buffering();
+	if (yb_apply_buffered)
+		yb_batch_has_missed_lookup = true;
 }
 
 /*
@@ -8146,8 +8030,7 @@ yb_prefetch_find(EState *estate, Relation localrel, TupleTableSlot *remoteslot,
 
 	if (tuple == NULL)
 	{
-		yb_note_missed_lookup(localrel, GetRelationIdentityOrPK(localrel),
-							  remoteslot);
+		yb_note_missed_lookup();
 		return YB_PREFETCH_ABSENT;
 	}
 	ExecForceStoreHeapTuple(tuple, localslot, false);

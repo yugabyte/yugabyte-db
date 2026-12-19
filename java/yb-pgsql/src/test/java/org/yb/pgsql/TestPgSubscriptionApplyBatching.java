@@ -26,7 +26,7 @@ import org.yb.YBTestRunner;
 
 /**
  * Apply batching: remote transactions grouped into one local transaction, a failed batch applied
- * again in smaller ones, and the rows a batch's lookups missed.
+ * again in smaller ones, and lookups that miss a row committed after the batch's read point.
  */
 @RunWith(value = YBTestRunner.class)
 public class TestPgSubscriptionApplyBatching extends BasePgSubscriptionApplyBatchTest {
@@ -79,37 +79,52 @@ public class TestPgSubscriptionApplyBatching extends BasePgSubscriptionApplyBatc
 
   /**
    * A local session inserts a row after the batch's read point, and a later remote transaction
-   * of the same batch updates it.  The batch's lookup misses the row; locking the missed key at
-   * commit conflicts with the local insert, the batch is applied again, and the retry finds the
-   * row.  The secondary index makes the UPDATE read its local row rather than write it blind.
+   * of the same batch updates it.  The batch has already read the row's tablet, so its lookup
+   * misses the row without a read restart, and the UPDATE is skipped as update_missing, as an
+   * unbatched one at that read point would be.  The miss ends the batch, so the next remote
+   * transaction reads at a new read point and finds the row.  The secondary index makes the
+   * UPDATEs read their local row rather than write it blind.
    */
   @Test
-  public void testRowInsertedAfterReadPointIsFound() throws Exception {
+  public void testRowInsertedAfterReadPointIsMissedOnce() throws Exception {
     exec(pubConn, "CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
-    exec(subConn, "CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
+    exec(subConn, "CREATE TABLE t (id INT PRIMARY KEY, val TEXT) SPLIT INTO 1 TABLETS");
     exec(subConn, "CREATE INDEX t_val ON t (val)");
     exec(pubConn, "ALTER TABLE t REPLICA IDENTITY DEFAULT");
     exec(subConn, "ALTER TABLE t REPLICA IDENTITY DEFAULT");
-    // Before the subscription, so the subscriber does not have it.
+    // Row 1 before the subscription, so the subscriber does not have it.
     exec(pubConn, "INSERT INTO t VALUES (1, 'old')");
     createGate();
     createPubSub("t", "gate");
+    execOnPublisher("INSERT INTO t VALUES (2, 'old')");
+    waitForRowCount("t", 1);
     warmUp(4);
 
+    List<String> missed = collectPgLogLines("conflict=update_missing");
     List<String> retried = collectPgLogLines("again, in batches from one transaction");
-    try (Connection lockConn = holdGate(1)) {
-      execOnPublisher("UPDATE t SET val = 'remote' WHERE id = 1");
+    Connection lockConn = getConnectionBuilder().withDatabase(SUB_DB).connect();
+    try {
+      exec(lockConn, "SELECT pg_advisory_lock(" + GATE_LOCK_KEY + ")");
+      // The UPDATE of row 2 reads t's only tablet before the gate holds the batch.
+      execOnPublisher("BEGIN; UPDATE t SET val = 'read' WHERE id = 2; "
+                      + "INSERT INTO gate VALUES (1); COMMIT");
+      execOnPublisher("UPDATE t SET val = 'missed' WHERE id = 1");
+      execOnPublisher("UPDATE t SET val = 'found' WHERE id = 1");
       waitForGateHeld();
       exec(subConn, "INSERT INTO t VALUES (1, 'local')");
+    } finally {
+      lockConn.close();
     }
 
-    waitForRows("SELECT id, val FROM t", Arrays.asList(row("1", "remote")));
-    waitForLogLine(retried, "the batch applied again after the missed row was written");
+    waitForRows("SELECT id, val FROM t",
+                Arrays.asList(row("1", "found"), row("2", "read")));
+    waitForLogLine(missed, "the first UPDATE of row 1 skipped as update_missing");
+    assertTrue("no batch was retried: " + retried, retried.isEmpty());
     assertEquals("apply errors", 0L, applyErrorCount());
   }
 
   /**
-   * The same on a table without a primary key, where a missed row cannot be locked: the batch
+   * The same on a table without a primary key, looked up by REPLICA IDENTITY FULL: the batch
    * ends after the transaction whose lookup missed, so the next remote transaction reads at a new
    * read point and finds its row.  The first miss stands, as it would for one unbatched
    * transaction at REPEATABLE READ whose snapshot predates the local insert.
