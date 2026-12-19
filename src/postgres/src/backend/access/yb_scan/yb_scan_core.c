@@ -240,7 +240,7 @@ YbBindColumnNotNull(YbOpaque ybScan, TupleDesc bind_desc, AttrNumber attnum)
  */
 static void
 ybcBindColumnCondIn(YbOpaque ybScan, TupleDesc bind_desc, AttrNumber attnum,
-					int nvalues, Datum *values, bool bind_to_null)
+					int nvalues, Datum *values, bool append_null)
 {
 	Oid			atttypid = ybc_get_atttypid(bind_desc, attnum);
 	Oid			attcollation = YBEncodingCollation(ybScan->handle, attnum,
@@ -250,17 +250,15 @@ ybcBindColumnCondIn(YbOpaque ybScan, TupleDesc bind_desc, AttrNumber attnum,
 	YbcPgExpr	colref = YBCNewColumnRef(ybScan->handle, attnum, atttypid,
 										 attcollation, NULL);
 
-	int			total_num_values = nvalues + (bind_to_null ? 1 : 0);
+	int			total_num_values = nvalues + (append_null ? 1 : 0);
 	Assert(total_num_values > 0);
 	YbcPgExpr  *ybc_exprs = palloc(sizeof(YbcPgExpr) * total_num_values);
 
-	/* First, create expr for non-null values. */
 	for (int i = 0; i < nvalues; i++)
 		ybc_exprs[i] = YBCNewConstant(ybScan->handle, atttypid, attcollation,
 									  values[i], false /* is_null */ );
 
-	/* Create expr for NULL if bind_to_null is set. */
-	if (bind_to_null)
+	if (append_null)
 		ybc_exprs[nvalues] = YBCNewConstant(ybScan->handle, atttypid,
 											attcollation, (Datum) 0,
 											true /* is_null */ );
