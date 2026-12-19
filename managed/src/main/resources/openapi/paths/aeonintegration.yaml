@@ -1,0 +1,266 @@
+'/customers/{cUUID}/aeon-integrations':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  get:
+    operationId: listAeonIntegrations
+    summary: List Aeon integrations
+    description: List the connections to YugabyteDB Anywhere integrations in YugabyteDB Aeon.
+    tags:
+      - Aeon Integration
+    responses:
+      '200':
+        $ref: "../components/responses/AeonIntegrationListResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+  post:
+    operationId: createAeonIntegration
+    summary: Create an Aeon integration
+    description: |
+      Connect to a YugabyteDB Anywhere integration in YugabyteDB Aeon with its service key, and
+      mint the first integration key with it. Register a universe in online mode against the
+      integration to send its Perf Advisor data there.
+    tags:
+      - Aeon Integration
+    requestBody:
+      $ref: "../components/requestBodies/AeonIntegrationReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/AeonIntegrationResp.yaml"
+      '400':
+        description: 'Invalid input, or YugabyteDB Aeon refused the service key'
+      '409':
+        description: YugabyteDB Aeon refused another integration key
+      '500':
+        description: Server error
+      '503':
+        description: YugabyteDB Aeon cannot be reached
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: AeonIntegration
+      auditTargetId: 'null'
+      auditActionType: CreateAeonIntegration
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: create
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-idempotent: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/aeon-integrations/{aiUUID}':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: aiUUID
+      in: path
+      description: Aeon integration UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  get:
+    operationId: getAeonIntegration
+    summary: Get an Aeon integration
+    description: Get one connection to a YugabyteDB Anywhere integration in YugabyteDB Aeon.
+    tags:
+      - Aeon Integration
+    responses:
+      '200':
+        $ref: "../components/responses/AeonIntegrationResp.yaml"
+      '404':
+        description: Not found
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+  put:
+    operationId: editAeonIntegration
+    summary: Edit an Aeon integration
+    description: |
+      Edit an Aeon integration. A new service key must belong to the same YugabyteDB Aeon
+      integration, and a new URL or service key is checked with YugabyteDB Aeon. The collectors
+      using the integration get the change in the background, within a minute; last_error says
+      when one could not.
+    tags:
+      - Aeon Integration
+    requestBody:
+      $ref: "../components/requestBodies/AeonIntegrationReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/AeonIntegrationResp.yaml"
+      '400':
+        description: 'Invalid input, or YugabyteDB Aeon refused the service key'
+      '404':
+        description: Not found
+      '409':
+        description: The integration is being deleted
+      '500':
+        description: Server error
+      '503':
+        description: YugabyteDB Aeon cannot be reached
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: AeonIntegration
+      auditTargetId: aiUUID.toString()
+      auditActionType: EditAeonIntegration
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: update
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+  delete:
+    operationId: deleteAeonIntegration
+    summary: Delete an Aeon integration
+    description: |
+      Disconnect an Aeon integration. Refused with 409 while any universe is registered in online
+      mode against it, and the universes are named in the error. Otherwise its integration keys
+      are revoked in YugabyteDB Aeon and it is marked DELETING; YugabyteDB Anywhere removes it from
+      the collectors and deletes it in the background. When YugabyteDB Aeon refuses to revoke the
+      keys, for instance because the service key was revoked, set force to delete it anyway; the
+      keys expire on their own.
+    tags:
+      - Aeon Integration
+    parameters:
+      - name: force
+        in: query
+        description: Delete even if YugabyteDB Aeon refuses to revoke the integration keys.
+        schema:
+          type: boolean
+          default: false
+        required: false
+    responses:
+      '200':
+        description: successful operation
+      '400':
+        description: YugabyteDB Aeon refused to revoke the keys; retry with force
+      '404':
+        description: Not found
+      '409':
+        description: Universes still use the integration
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: AeonIntegration
+      auditTargetId: aiUUID.toString()
+      auditActionType: DeleteAeonIntegration
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: delete
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/aeon-integrations/{aiUUID}/rotate-key':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: aiUUID
+      in: path
+      description: Aeon integration UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: rotateAeonIntegrationKey
+    summary: Replace an Aeon integration's integration key
+    description: |
+      Mint a new integration key now. Within a minute YugabyteDB Anywhere gives it to every
+      collector using the integration, and revokes the old key once they all have it. It also
+      replaces a key by itself once half of its lifetime has passed. While a collector cannot be
+      given the new key, the old key is kept and last_error says so.
+    tags:
+      - Aeon Integration
+    responses:
+      '200':
+        $ref: "../components/responses/AeonIntegrationResp.yaml"
+      '400':
+        description: YugabyteDB Aeon refused the service key
+      '404':
+        description: Not found
+      '409':
+        description: 'The integration is being deleted, or YugabyteDB Aeon refused another key'
+      '500':
+        description: Server error
+      '503':
+        description: YugabyteDB Aeon cannot be reached
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: AeonIntegration
+      auditTargetId: aiUUID.toString()
+      auditActionType: RotateAeonIntegrationKey
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: update
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+    x-yba-no-request-body: true

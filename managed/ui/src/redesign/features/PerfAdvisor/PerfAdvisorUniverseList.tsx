@@ -24,6 +24,8 @@ interface PaUniverseInfo {
   mode: PaRegistrationMode;
   paEndpointUuid: string | null;
   paEndpointName: string | null;
+  aeonIntegrationUuid: string | null;
+  aeonIntegrationName: string | null;
 }
 
 const MODE_LABEL: Record<PaRegistrationMode, string> = {
@@ -96,8 +98,9 @@ export const PerfAdvisorUniverseList = ({
 
   const formatMode = (_cell: any, row: PaUniverseInfo) => {
     const label = MODE_LABEL[row.mode] ?? row.mode;
-    return row.mode === PaRegistrationMode.ONLINE && row.paEndpointName
-      ? `${label} (${row.paEndpointName})`
+    const destination = row.aeonIntegrationName ?? row.paEndpointName;
+    return row.mode === PaRegistrationMode.ONLINE && destination
+      ? `${label} (${destination})`
       : label;
   };
 

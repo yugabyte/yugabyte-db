@@ -8,6 +8,7 @@ import com.yugabyte.yw.common.BeanValidator;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.PACollector;
 import com.yugabyte.yw.models.PerfAdvisorEndpoint;
@@ -278,6 +279,17 @@ public class PerfAdvisorEndpointService {
       beanValidator
           .error()
           .forField("name", "endpoint with name '" + endpoint.getName() + "' already exists")
+          .throwError();
+    }
+    // Collectors hold endpoints and Aeon integrations side by side, and Perf Advisor wants export
+    // config names unique.
+    boolean integrationNamed =
+        AeonIntegration.list(endpoint.getCustomerUUID()).stream()
+            .anyMatch(integration -> integration.getName().equals(endpoint.getName()));
+    if (integrationNamed) {
+      beanValidator
+          .error()
+          .forField("name", "an Aeon integration is named '" + endpoint.getName() + "'")
           .throwError();
     }
     validateAuth(endpoint.getMetricsAuth(), "metricsAuth");

@@ -6,6 +6,7 @@ import com.google.common.collect.ImmutableList;
 import com.yugabyte.yw.common.PlatformScheduler;
 import com.yugabyte.yw.common.SwamperHelper;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.aeon.AeonIntegrationService;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
@@ -13,6 +14,7 @@ import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
 import com.yugabyte.yw.common.metrics.MetricService;
 import com.yugabyte.yw.common.rbac.RoleBindingUtil;
 import com.yugabyte.yw.metrics.MetricUrlProvider;
+import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.HighAvailabilityConfig;
 import com.yugabyte.yw.models.PACollector;
@@ -25,7 +27,9 @@ import com.yugabyte.yw.models.rbac.ResourceGroup;
 import com.yugabyte.yw.models.rbac.Role;
 import com.yugabyte.yw.models.rbac.RoleBinding.RoleBindingType;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -34,8 +38,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.function.Function;
-import java.util.stream.Collectors;
+import java.util.function.Consumer;
 import javax.inject.Inject;
 import javax.inject.Singleton;
 import lombok.extern.slf4j.Slf4j;
@@ -52,10 +55,11 @@ public class PACollectorSync {
   private final RoleBindingUtil roleBindingUtil;
   private final PlatformScheduler platformScheduler;
   private final PerfAdvisorEndpointService endpointService;
+  private final AeonIntegrationService aeonIntegrationService;
   private final RuntimeConfGetter confGetter;
 
   /**
-   * What was last pushed to which collector, as the endpoint's {@code updateTime}. The collector
+   * What was last pushed to which collector, as the destination's {@code updateTime}. The collector
    * returns passwords masked, so comparing its copy field by field cannot tell a changed credential
    * from an unchanged one - and every push makes the collector dial the destination, so re-pushing
    * on every tick is not an option either. An empty map after a restart is what produces the one
@@ -71,6 +75,17 @@ public class PACollectorSync {
   private final Set<UUID> reconciledCollectors = ConcurrentHashMap.newKeySet();
 
   private record CollectorEndpoint(UUID collectorUuid, UUID endpointUuid) {}
+
+  /**
+   * Something a universe registered in online mode sends its data to, as a collector holds it: a
+   * Perf Advisor Endpoint or an Aeon integration, each pushed as an export config keyed by its
+   * uuid.
+   */
+  private record Destination(
+      String kind,
+      Date updateTime,
+      Consumer<PACollector> push,
+      Consumer<PACollector> removeIfUnused) {}
 
   /** How long a caller acting on a just-happened change waits for a running sync to finish. */
   private static final Duration SYNC_LOCK_WAIT = Duration.ofSeconds(30);
@@ -105,6 +120,7 @@ public class PACollectorSync {
       PlatformScheduler platformScheduler,
       MetricService metricService,
       PerfAdvisorEndpointService endpointService,
+      AeonIntegrationService aeonIntegrationService,
       RuntimeConfGetter confGetter) {
     this.configFactory = configFactory;
     this.perfAdvisorService = perfAdvisorService;
@@ -114,6 +130,7 @@ public class PACollectorSync {
     this.platformScheduler = platformScheduler;
     this.metricService = metricService;
     this.endpointService = endpointService;
+    this.aeonIntegrationService = aeonIntegrationService;
     this.confGetter = confGetter;
   }
 
@@ -354,8 +371,8 @@ public class PACollectorSync {
   }
 
   /**
-   * Brings each collector's export configs in line with the Perf Advisor Endpoints the universes
-   * registered to it actually use.
+   * Brings each collector's export configs in line with the destinations - Perf Advisor Endpoints
+   * and Aeon integrations - the universes registered to it actually use.
    *
    * <p>Pushes only what changed. Every push makes the collector open a connection to the
    * destination, so a tick where nothing moved issues no requests at all; the state that makes that
@@ -372,51 +389,101 @@ public class PACollectorSync {
       return;
     }
 
-    List<PerfAdvisorEndpoint> endpoints = endpointService.list(customer.getUuid());
-    Map<UUID, PerfAdvisorEndpoint> byUuid =
-        endpoints.stream()
-            .collect(Collectors.toMap(PerfAdvisorEndpoint::getUuid, Function.identity()));
+    List<PACollector> collectors =
+        perfAdvisorService.list(
+            PACollectorFilter.builder().customerUuid(customer.getUuid()).build());
+
+    // Aeon integrations' keys first, so a key minted now goes out with this tick's pushes. What
+    // goes
+    // wrong for an integration is collected here and reported once per tick.
+    Map<UUID, String> integrationErrors = new HashMap<>();
+    List<AeonIntegration> integrations = new ArrayList<>();
+    for (AeonIntegration integration : aeonIntegrationService.list(customer.getUuid())) {
+      try {
+        integrations.add(aeonIntegrationService.rotateIfDue(integration));
+      } catch (Exception e) {
+        log.warn("Failed to mint an ingest key for Aeon integration {}", integration.getUuid(), e);
+        integrationErrors.put(
+            integration.getUuid(), AeonIntegrationService.describe(e, integration));
+        integrations.add(integration);
+      }
+    }
+
+    Map<UUID, Destination> byUuid = new HashMap<>();
+    for (PerfAdvisorEndpoint endpoint : endpointService.list(customer.getUuid())) {
+      byUuid.put(
+          endpoint.getUuid(),
+          new Destination(
+              "Perf Advisor Endpoint",
+              endpoint.getUpdateTime(),
+              collector -> endpointService.push(collector, endpoint),
+              collector -> endpointService.removeIfUnused(collector, endpoint.getUuid())));
+    }
+    // Integrations being deleted included, so the pass below still recognizes them as this YBA's.
+    for (AeonIntegration integration : integrations) {
+      byUuid.put(
+          integration.getUuid(),
+          new Destination(
+              "Aeon integration",
+              integration.getUpdateTime(),
+              collector -> aeonIntegrationService.push(collector, integration),
+              collector ->
+                  aeonIntegrationService.removeIfUnused(collector, integration.getUuid())));
+    }
 
     Set<Universe> universes = Universe.getAllWithoutResources(customer);
-    for (PACollector collector :
-        perfAdvisorService.list(
-            PACollectorFilter.builder().customerUuid(customer.getUuid()).build())) {
+    for (PACollector collector : collectors) {
       Set<UUID> needed = new HashSet<>();
       for (Universe universe : universes) {
-        UUID collectorUuid = universe.getUniverseDetails().getPaCollectorUuid();
+        if (!collector.getUuid().equals(universe.getUniverseDetails().getPaCollectorUuid())) {
+          continue;
+        }
         UUID endpointUuid = universe.getUniverseDetails().getPaEndpointUuid();
-        if (collector.getUuid().equals(collectorUuid) && endpointUuid != null) {
+        if (endpointUuid != null) {
           needed.add(endpointUuid);
+        }
+        UUID integrationUuid = universe.getUniverseDetails().getAeonIntegrationUuid();
+        if (integrationUuid != null) {
+          needed.add(integrationUuid);
         }
       }
 
-      for (UUID endpointUuid : needed) {
-        PerfAdvisorEndpoint endpoint = byUuid.get(endpointUuid);
-        if (endpoint == null) {
+      for (UUID destinationUuid : needed) {
+        Destination destination = byUuid.get(destinationUuid);
+        if (destination == null) {
           log.warn(
-              "Universe on collector {} references Perf Advisor Endpoint {}, which no longer"
-                  + " exists",
+              "Universe on collector {} references destination {}, which no longer exists",
               collector.getUuid(),
-              endpointUuid);
+              destinationUuid);
           continue;
         }
-        CollectorEndpoint key = new CollectorEndpoint(collector.getUuid(), endpointUuid);
+        CollectorEndpoint key = new CollectorEndpoint(collector.getUuid(), destinationUuid);
         Date synced = lastSynced.get(key);
-        if (synced != null && !endpoint.getUpdateTime().after(synced)) {
+        if (synced != null && !destination.updateTime().after(synced)) {
           continue;
         }
         try {
-          endpointService.push(collector, endpoint);
+          destination.push().accept(collector);
           // Recorded only on success, so a failure is retried on the next tick.
-          lastSynced.put(key, endpoint.getUpdateTime());
+          lastSynced.put(key, destination.updateTime());
           log.info(
-              "Synced Perf Advisor Endpoint {} to collector {}", endpointUuid, collector.getUuid());
+              "Synced {} {} to collector {}",
+              destination.kind(),
+              destinationUuid,
+              collector.getUuid());
         } catch (Exception e) {
           log.warn(
-              "Failed to sync Perf Advisor Endpoint {} to collector {}",
-              endpointUuid,
+              "Failed to sync {} {} to collector {}",
+              destination.kind(),
+              destinationUuid,
               collector.getUuid(),
               e);
+          integrationErrors.putIfAbsent(
+              destinationUuid,
+              "Could not give the integration to Perf Advisor Collector "
+                  + collector.getPaUrl()
+                  + ": "
+                  + e.getMessage());
         }
       }
 
@@ -424,31 +491,51 @@ public class PACollectorSync {
         continue;
       }
       try {
-        removeOrphanedExportConfigs(collector, byUuid.keySet(), needed);
+        removeOrphanedExportConfigs(collector, byUuid, needed);
         reconciledCollectors.add(collector.getUuid());
       } catch (Exception e) {
         log.warn("Failed to reconcile export configs on collector {}", collector.getUuid(), e);
       }
+    }
+
+    for (AeonIntegration integration : integrations) {
+      UUID uuid = integration.getUuid();
+      try {
+        if (integration.isDeleting()) {
+          aeonIntegrationService.finishDelete(integration, collectors);
+          lastSynced.keySet().removeIf(key -> key.endpointUuid().equals(uuid));
+          continue;
+        }
+        // No failed push this tick means every collector using the integration has its current
+        // key, so the older ones can go.
+        if (!integrationErrors.containsKey(uuid)) {
+          aeonIntegrationService.revokeRetiredKeys(integration);
+        }
+      } catch (Exception e) {
+        log.warn("Failed to bring Aeon integration {} up to date", uuid, e);
+        integrationErrors.putIfAbsent(uuid, AeonIntegrationService.describe(e, integration));
+      }
+      aeonIntegrationService.reportStatus(integration, integrationErrors.get(uuid));
     }
   }
 
   /**
    * Drops export configs this YBA put on the collector and no longer needs.
    *
-   * <p>Only ids that match one of this customer's endpoints are touched: a Perf Advisor operator
-   * can add an export config of their own through the PA UI, and sync must not treat that as
-   * garbage.
+   * <p>Only ids that match one of this customer's endpoints or integrations are touched: a Perf
+   * Advisor operator can add an export config of their own through the PA UI, and sync must not
+   * treat that as garbage.
    */
   private void removeOrphanedExportConfigs(
-      PACollector collector, Set<UUID> knownEndpoints, Set<UUID> needed) {
+      PACollector collector, Map<UUID, Destination> knownDestinations, Set<UUID> needed) {
     perfAdvisorService.listExportConfigs(collector).stream()
         .map(PerfAdvisorClient.ExportConfig::getId)
-        .filter(id -> knownEndpoints.contains(id) && !needed.contains(id))
+        .filter(id -> knownDestinations.containsKey(id) && !needed.contains(id))
         .forEach(
             id -> {
               log.info(
                   "Removing unused export config {} from collector {}", id, collector.getUuid());
-              endpointService.removeIfUnused(collector, id);
+              knownDestinations.get(id).removeIfUnused().accept(collector);
               lastSynced.remove(new CollectorEndpoint(collector.getUuid(), id));
             });
   }

@@ -8,6 +8,7 @@ import com.yugabyte.yw.commissioner.tasks.RegisterUniverseWithPACollector;
 import com.yugabyte.yw.commissioner.tasks.UnregisterUniverseFromPACollector;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.aeon.AeonIntegrationService;
 import com.yugabyte.yw.common.pa.PaRegistrationMode;
 import com.yugabyte.yw.common.pa.PerfAdvisorEndpointService;
 import com.yugabyte.yw.common.pa.PerfAdvisorService;
@@ -20,6 +21,7 @@ import com.yugabyte.yw.forms.PlatformResults.YBPSuccess;
 import com.yugabyte.yw.forms.PlatformResults.YBPTask;
 import com.yugabyte.yw.forms.paging.PaUniversePagedApiQuery;
 import com.yugabyte.yw.forms.paging.PaUniversePagedApiResponse;
+import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Audit;
 import com.yugabyte.yw.models.Audit.ActionType;
 import com.yugabyte.yw.models.Audit.TargetType;
@@ -56,6 +58,7 @@ public class PACollectorController extends AuthenticatedController {
 
   @Inject private PerfAdvisorService perfAdvisorService;
   @Inject private PerfAdvisorEndpointService perfAdvisorEndpointService;
+  @Inject private AeonIntegrationService aeonIntegrationService;
   @Inject private Commissioner commissioner;
 
   @ApiOperation(
@@ -242,21 +245,31 @@ public class PACollectorController extends AuthenticatedController {
     }
 
     PaRegistrationMode mode = PaRegistrationMode.of(metadata);
-    // The collector reports its own export config ids, which are Perf Advisor Endpoint uuids by
-    // construction. Resolved to a local record so callers see a name rather than a bare uuid.
-    UUID endpointUuid =
+    // The collector reports its own export config ids, which are the uuids of Perf Advisor
+    // Endpoints or Aeon integrations by construction. Resolved to a local record so callers see
+    // which kind it is, and a name rather than a bare uuid.
+    UUID destinationUuid =
         CollectionUtils.isEmpty(metadata.getExportConfigIds())
             ? null
             : metadata.getExportConfigIds().get(0);
-    String endpointName =
-        endpointUuid == null
-            ? null
-            : Optional.ofNullable(perfAdvisorEndpointService.get(customerUUID, endpointUuid))
+    PaRegistrationStatusResponse response = new PaRegistrationStatusResponse();
+    response.setSuccess(true);
+    response.setAdvancedObservability(metadata.isMetricsExportToPrometheusEnabled());
+    response.setMode(mode);
+    if (destinationUuid != null) {
+      Optional<AeonIntegration> integration = AeonIntegration.get(customerUUID, destinationUuid);
+      if (integration.isPresent()) {
+        response.setAeonIntegrationUuid(destinationUuid);
+        response.setAeonIntegrationName(integration.get().getName());
+      } else {
+        response.setPaEndpointUuid(destinationUuid);
+        response.setPaEndpointName(
+            Optional.ofNullable(perfAdvisorEndpointService.get(customerUUID, destinationUuid))
                 .map(PerfAdvisorEndpoint::getName)
-                .orElse(null);
-    return PlatformResults.withData(
-        new PaRegistrationStatusResponse(
-            true, metadata.isMetricsExportToPrometheusEnabled(), mode, endpointUuid, endpointName));
+                .orElse(null));
+      }
+    }
+    return PlatformResults.withData(response);
   }
 
   @ApiOperation(
@@ -277,19 +290,24 @@ public class PACollectorController extends AuthenticatedController {
       Boolean advancedObservability,
       String mode,
       UUID paEndpointUUID,
+      UUID aeonIntegrationUUID,
       Http.Request request) {
     Customer customer = Customer.getOrBadRequest(customerUUID);
     PACollector collector = perfAdvisorService.getOrBadRequest(customerUUID, collectorUUID);
     Universe universe = Universe.getOrBadRequest(universeUUID);
 
     PaRegistrationMode targetRegistrationMode =
-        resolveRegistrationMode(mode, advancedObservability, paEndpointUUID);
+        resolveRegistrationMode(mode, advancedObservability, paEndpointUUID, aeonIntegrationUUID);
     if (targetRegistrationMode.requiresExportConfig()) {
       // Gated here rather than inside the task: online mode is off by default, and a task that can
-      // only fail is a worse answer than a rejected request. Resolving the endpoint now also turns
-      // an unknown uuid into a bad request instead of a failed subtask.
+      // only fail is a worse answer than a rejected request. Resolving the destination now also
+      // turns an unknown uuid into a bad request instead of a failed subtask.
       perfAdvisorEndpointService.checkEnabled(customerUUID);
-      perfAdvisorEndpointService.getOrBadRequest(customerUUID, paEndpointUUID);
+      if (aeonIntegrationUUID != null) {
+        aeonIntegrationService.getForRegistration(customerUUID, aeonIntegrationUUID);
+      } else {
+        perfAdvisorEndpointService.getOrBadRequest(customerUUID, paEndpointUUID);
+      }
     }
 
     PerfAdvisorService.PaMemoryMode currentMode = currentPaMemoryMode(universe, collector);
@@ -307,6 +325,7 @@ public class PACollectorController extends AuthenticatedController {
     params.paCollectorUuid = collectorUUID;
     params.mode = targetRegistrationMode;
     params.paEndpointUuid = paEndpointUUID;
+    params.aeonIntegrationUuid = aeonIntegrationUUID;
 
     UUID taskUUID = commissioner.submit(TaskType.RegisterUniverseWithPACollector, params);
     CustomerTask.create(
@@ -426,7 +445,7 @@ public class PACollectorController extends AuthenticatedController {
    * and stays accepted so existing callers keep working.
    */
   private PaRegistrationMode resolveRegistrationMode(
-      String mode, Boolean advancedObservability, UUID paEndpointUUID) {
+      String mode, Boolean advancedObservability, UUID paEndpointUUID, UUID aeonIntegrationUUID) {
     PaRegistrationMode registrationMode;
     if (StringUtils.isEmpty(mode)) {
       registrationMode = PaRegistrationMode.of(Boolean.TRUE.equals(advancedObservability));
@@ -444,14 +463,23 @@ public class PACollectorController extends AuthenticatedController {
     }
     // PA rejects an ONLINE universe with no destination too, but failing here keeps the user out
     // of a task that can only fail.
-    if (registrationMode.requiresExportConfig() && paEndpointUUID == null) {
-      throw new PlatformServiceException(
-          BAD_REQUEST, "A Perf Advisor Endpoint is required to register a universe in ONLINE mode");
-    }
-    if (!registrationMode.requiresExportConfig() && paEndpointUUID != null) {
+    boolean hasDestination = paEndpointUUID != null || aeonIntegrationUUID != null;
+    if (paEndpointUUID != null && aeonIntegrationUUID != null) {
       throw new PlatformServiceException(
           BAD_REQUEST,
-          "A Perf Advisor Endpoint only applies to ONLINE mode, not " + registrationMode);
+          "A universe sends its data to a Perf Advisor Endpoint or an Aeon integration, not both");
+    }
+    if (registrationMode.requiresExportConfig() && !hasDestination) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          "A Perf Advisor Endpoint or an Aeon integration is required to register a universe in"
+              + " ONLINE mode");
+    }
+    if (!registrationMode.requiresExportConfig() && hasDestination) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          "A Perf Advisor Endpoint or an Aeon integration only applies to ONLINE mode, not "
+              + registrationMode);
     }
     return registrationMode;
   }

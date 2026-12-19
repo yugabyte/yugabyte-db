@@ -22,6 +22,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.collect.ImmutableList;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.config.CustomerConfKeys;
+import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
 import com.yugabyte.yw.common.pa.PerfAdvisorService;
 import com.yugabyte.yw.common.pa.PerfAdvisorServiceTest;
 import com.yugabyte.yw.forms.PACollectorExt;
@@ -119,7 +121,9 @@ public class PACollectorControllerTest extends FakeDBApplication {
                   doRequestWithAuthToken(
                       "PUT", registerUrl(universe, collector) + "?mode=ONLINE", authToken));
       assertThat(result.status(), equalTo(BAD_REQUEST));
-      assertThat(contentAsString(result), containsString("Perf Advisor Endpoint is required"));
+      assertThat(
+          contentAsString(result),
+          containsString("Perf Advisor Endpoint or an Aeon integration is required"));
     }
   }
 
@@ -141,6 +145,56 @@ public class PACollectorControllerTest extends FakeDBApplication {
                       authToken));
       assertThat(result.status(), equalTo(BAD_REQUEST));
       assertThat(contentAsString(result), containsString("only applies to ONLINE mode"));
+    }
+  }
+
+  @Test
+  public void testRegisterUniverseRejectsTwoDestinations() throws IOException {
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      PACollector collector = registerCollector(server);
+      Universe universe = ModelFactory.createUniverse(customer.getId());
+
+      Result result =
+          assertPlatformException(
+              () ->
+                  doRequestWithAuthToken(
+                      "PUT",
+                      registerUrl(universe, collector)
+                          + "?mode=ONLINE&paEndpointUUID="
+                          + UUID.randomUUID()
+                          + "&aeonIntegrationUUID="
+                          + UUID.randomUUID(),
+                      authToken));
+      assertThat(result.status(), equalTo(BAD_REQUEST));
+      assertThat(contentAsString(result), containsString("not both"));
+    }
+  }
+
+  @Test
+  public void testRegisterUniverseRejectsAnUnknownAeonIntegration() throws IOException {
+    app.injector()
+        .instanceOf(SettableRuntimeConfigFactory.class)
+        .forCustomer(customer)
+        .setValue(CustomerConfKeys.enablePaOnlineMode.getKey(), "true");
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      PACollector collector = registerCollector(server);
+      Universe universe = ModelFactory.createUniverse(customer.getId());
+      UUID unknown = UUID.randomUUID();
+
+      Result result =
+          assertPlatformException(
+              () ->
+                  doRequestWithAuthToken(
+                      "PUT",
+                      registerUrl(universe, collector)
+                          + "?mode=ONLINE&aeonIntegrationUUID="
+                          + unknown,
+                      authToken));
+      assertThat(result.status(), equalTo(BAD_REQUEST));
+      assertThat(
+          contentAsString(result), containsString("Aeon integration " + unknown + " does not"));
     }
   }
 

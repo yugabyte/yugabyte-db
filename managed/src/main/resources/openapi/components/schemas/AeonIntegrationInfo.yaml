@@ -1,0 +1,80 @@
+title: AeonIntegrationInfo
+description: |
+  AeonIntegrationInfo
+
+  System generated, read-only properties of an Aeon integration. Part of AeonIntegration.
+type: object
+required:
+  - uuid
+properties:
+  uuid:
+    description: UUID of the integration in YugabyteDB Anywhere.
+    type: string
+    format: uuid
+    readOnly: true
+  customer_uuid:
+    description: UUID of the customer that owns the integration.
+    type: string
+    format: uuid
+    readOnly: true
+  ybm_account_id:
+    description: 'YugabyteDB Aeon account, read from the service key.'
+    type: string
+    format: uuid
+    readOnly: true
+  ybm_project_id:
+    description: 'YugabyteDB Aeon project, read from the service key.'
+    type: string
+    format: uuid
+    readOnly: true
+  ybm_integration_id:
+    description: 'The YugabyteDB Anywhere integration in YugabyteDB Aeon, read from the service key.'
+    type: string
+    format: uuid
+    readOnly: true
+  universe_uuids:
+    description: |
+      Universes registered in online mode against this integration, which send their Perf Advisor
+      data to YugabyteDB Aeon through it.
+    type: array
+    items:
+      type: string
+      format: uuid
+    readOnly: true
+  ingest_keys:
+    description: 'The integration keys YugabyteDB Anywhere holds, oldest first.'
+    type: array
+    items:
+      $ref: "./AeonIngestKeyInfo.yaml"
+    readOnly: true
+  state:
+    description: |
+      DELETING once it was deleted: its integration keys are revoked, and YugabyteDB Anywhere
+      removes it from the Perf Advisor Collectors in the background, after which it is gone.
+    type: string
+    enum:
+      - ACTIVE
+      - DELETING
+    readOnly: true
+  last_error:
+    description: |
+      Why the last background attempt to bring the integration up to date failed: giving it to a
+      Perf Advisor Collector, revoking a replaced integration key, replacing a key half way to
+      expiry, or removing a deleted integration from the collectors. Unset once one succeeds.
+    type: string
+    readOnly: true
+  last_error_time:
+    description: When the failure in last_error first happened.
+    type: string
+    format: date-time
+    readOnly: true
+  create_time:
+    description: Creation time.
+    type: string
+    format: date-time
+    readOnly: true
+  update_time:
+    description: Time of the last change.
+    type: string
+    format: date-time
+    readOnly: true

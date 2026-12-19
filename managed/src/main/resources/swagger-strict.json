@@ -990,6 +990,7 @@
             "PA_UNIVERSE_COLLECTION_FAILURE",
             "PA_UNIVERSE_COLLECTION_STALE",
             "PA_EMBEDDED_COLLECTOR_ERROR",
+            "AEON_INTEGRATION_ERROR",
             "NODE_MAINTENANCE_SERVICE_FAILED",
             "NODE_MAINTENANCE_SERVICE_NOT_RUN",
             "NODE_MAINTENANCE_SERVICE_DEFINITION_MISSING",
@@ -1200,6 +1201,7 @@
             "PA_UNIVERSE_COLLECTION_FAILURE",
             "PA_UNIVERSE_COLLECTION_STALE",
             "PA_EMBEDDED_COLLECTOR_ERROR",
+            "AEON_INTEGRATION_ERROR",
             "NODE_MAINTENANCE_SERVICE_FAILED",
             "NODE_MAINTENANCE_SERVICE_NOT_RUN",
             "NODE_MAINTENANCE_SERVICE_DEFINITION_MISSING",
@@ -1506,6 +1508,7 @@
             "PA_UNIVERSE_COLLECTION_FAILURE",
             "PA_UNIVERSE_COLLECTION_STALE",
             "PA_EMBEDDED_COLLECTOR_ERROR",
+            "AEON_INTEGRATION_ERROR",
             "NODE_MAINTENANCE_SERVICE_FAILED",
             "NODE_MAINTENANCE_SERVICE_NOT_RUN",
             "NODE_MAINTENANCE_SERVICE_DEFINITION_MISSING",
@@ -2121,6 +2124,10 @@
             "CreatePerfAdvisorEndpoint",
             "EditPerfAdvisorEndpoint",
             "DeletePerfAdvisorEndpoint",
+            "CreateAeonIntegration",
+            "EditAeonIntegration",
+            "DeleteAeonIntegration",
+            "RotateAeonIntegrationKey",
             "UpgradeKubernetesOverrides",
             "UpgradeCerts",
             "UpgradeTLS",
@@ -2309,6 +2316,7 @@
             "TelemetryProvider",
             "PACollector",
             "PerfAdvisorEndpoint",
+            "AeonIntegration",
             "GFlags",
             "Hook",
             "HookScope",
@@ -15244,6 +15252,15 @@
           "description" : "Whether advanced observability (metrics export) is enabled",
           "type" : "boolean"
         },
+        "aeonIntegrationName" : {
+          "description" : "Aeon integration name, set for ONLINE mode against an Aeon integration only",
+          "type" : "string"
+        },
+        "aeonIntegrationUuid" : {
+          "description" : "Aeon integration UUID, set for ONLINE mode against an Aeon integration only",
+          "format" : "uuid",
+          "type" : "string"
+        },
         "mode" : {
           "description" : "How the universe is registered with the collector",
           "enum" : [
@@ -15279,6 +15296,15 @@
         "advancedObservability" : {
           "description" : "Whether advanced observability (metrics export to Prometheus) is enabled",
           "type" : "boolean"
+        },
+        "aeonIntegrationName" : {
+          "description" : "Aeon integration name, set for ONLINE mode against an Aeon integration only",
+          "type" : "string"
+        },
+        "aeonIntegrationUuid" : {
+          "description" : "Aeon integration UUID, set for ONLINE mode against an Aeon integration only",
+          "format" : "uuid",
+          "type" : "string"
         },
         "mode" : {
           "description" : "How the universe is registered with the collector",
