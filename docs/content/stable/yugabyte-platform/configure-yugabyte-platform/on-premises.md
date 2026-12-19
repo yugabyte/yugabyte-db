@@ -20,6 +20,8 @@ With on-premises providers, VMs are _not_ auto-created by YugabyteDB Anywhere. Y
 
 How you prepare the VMs depends on whether you give YugabyteDB Anywhere SSH access. Refer to [On-premises provisioning](../../prepare/server-nodes-software/software-on-prem-legacy/).
 
+If those VMs run on AWS or GCP and back up to the other cloud, turn on **Cross Cloud Federated Access** on the provider. Refer to [Federated IAM backups](../../back-up-restore-universes/federated-iam-backups/).
+
 ## Non-privileged access
 
 You do not give YugabyteDB Anywhere SSH credentials. On each VM, the provisioning script prepares the node, and can create the provider and add the VM.
