@@ -30,7 +30,8 @@ namespace yb::tserver {
 
 struct PgSessionGuardState {
   YB_STRONGLY_TYPED_BOOL(IsCrossThreadLock);
-  using BeforeReleaseLockFunctor = std::function<void(IsCrossThreadLock)>;
+  using AfterReleaseLockFunctor = std::function<void()>;
+  using BeforeReleaseLockFunctor = std::function<AfterReleaseLockFunctor(IsCrossThreadLock)>;
 
   PgSessionGuardState(std::mutex& mutex, BeforeReleaseLockFunctor&& before_release_lock)
       : mutex_{mutex}, before_release_{std::move(before_release_lock)} {};
