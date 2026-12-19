@@ -2233,11 +2233,11 @@ Status PgApiImpl::BeginTransaction(int64_t start_time, uint64_t origination_time
 }
 
 Status PgApiImpl::RecreateTransaction() {
-  return pg_txn_manager_->RecreateTransaction(ClearSessionState());
+  return pg_txn_manager_->RecreateTransaction(ClearSessionState(kMinSubTransactionId));
 }
 
 Status PgApiImpl::RestartTransaction() {
-  return pg_txn_manager_->RestartTransaction(ClearSessionState());
+  return pg_txn_manager_->RestartTransaction(ClearSessionState(kMinSubTransactionId));
 }
 
 Status PgApiImpl::ResetTransactionReadPoint(bool is_catalog_snapshot) {
@@ -2249,7 +2249,7 @@ Status PgApiImpl::EnsureReadPoint() {
 }
 
 Status PgApiImpl::RestartReadPoint() {
-  return pg_txn_manager_->RestartReadPoint(ClearSessionState());
+  return pg_txn_manager_->RestartReadPoint(ClearSessionState(kMinSubTransactionId));
 }
 
 void PgApiImpl::ResetRetryReadLimitCaps() {
@@ -2276,7 +2276,7 @@ Status PgApiImpl::CommitPlainTransaction(const std::optional<PgDdlCommitInfo>& d
 }
 
 Status PgApiImpl::AbortPlainTransaction() {
-  ClearSessionState();
+  ClearSessionState(kMinSubTransactionId);
   return pg_txn_manager_->AbortPlainTransaction();
 }
 
@@ -2342,7 +2342,7 @@ Status PgApiImpl::ExitSeparateDdlTxnMode(PgOid db_oid, bool is_silent_modificati
 }
 
 Status PgApiImpl::ClearSeparateDdlTxnMode() {
-  ClearSessionState();
+  ClearSessionState(kMinSubTransactionId);
   return pg_txn_manager_->ExitSeparateDdlTxnModeWithAbort();
 }
 
@@ -2360,7 +2360,7 @@ Status PgApiImpl::SetActiveSubTransaction(SubTransactionId id) {
 }
 
 Status PgApiImpl::RollbackToSubTransaction(SubTransactionId id) {
-  const auto status = pg_txn_manager_->RollbackToSubTransaction(ClearSessionState(), id);
+  const auto status = pg_txn_manager_->RollbackToSubTransaction(ClearSessionState(id), id);
   VLOG_WITH_FUNC(4) << "id: " << id << ", error: " << status;
   return status;
 }
@@ -2533,11 +2533,7 @@ Result<YbcPgInsertOnConflictKeyInfo> PgApiImpl::DeleteNextInsertOnConflictKey(vo
 
 void PgApiImpl::AddInsertOnConflictKeyIntent(PgOid table_id, const Slice& ybctid) {
   pg_session_->GetInsertOnConflictBuffer().AddIndexKeyIntent(
-      LightweightTableYbctid(table_id, ybctid));
-}
-
-void PgApiImpl::ClearAllInsertOnConflictCaches() {
-  pg_session_->ClearAllInsertOnConflictBuffers();
+      LightweightTableYbctid(table_id, ybctid), pg_txn_manager_->GetActiveSubTransactionId());
 }
 
 void PgApiImpl::ClearInsertOnConflictCache(void* state) {
@@ -2821,9 +2817,10 @@ Result<tserver::PgServersMetricsResponsePB> PgApiImpl::ServersMetrics() {
     return pg_client_.ServersMetrics();
 }
 
-SetupPerformOptionsAccessorTag PgApiImpl::ClearSessionState() {
+SetupPerformOptionsAccessorTag PgApiImpl::ClearSessionState(
+    SubTransactionId rolled_back_sub_txn_id) {
   fk_reference_cache_.Clear();
-  return pg_session_->ClearState();
+  return pg_session_->ClearState(rolled_back_sub_txn_id);
 }
 
 bool PgApiImpl::HasCronLease() const { return tserver_shared_object_.HasCronLease(); }
