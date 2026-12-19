@@ -1015,6 +1015,10 @@ Universal / javaOptions += "-J-XX:+PreserveFramePointer"
 // Disable shutdown hook of ebean to let play manage its lifecycle.
 Universal / javaOptions += "-Debean.registerShutdownHook=false"
 
+// Keep BouncyCastle off its native random source: its RDSEED reads fail on hosts where RDSEED is
+// exhausted. It then seeds from getInstanceStrong(); EntropySourceConfig picks that source.
+Universal / javaOptions += "-Dorg.bouncycastle.native.cpu_variant=java"
+
 Universal / mappings ++= {
   val (status, cliFolders) = compileYbaCliBinary.value
   if (status == 0) {
