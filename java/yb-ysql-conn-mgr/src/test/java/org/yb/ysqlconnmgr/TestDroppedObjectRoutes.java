@@ -16,10 +16,15 @@ import static org.yb.AssertionWrappers.assertEquals;
 import static org.yb.AssertionWrappers.assertTrue;
 import static org.yb.AssertionWrappers.fail;
 
+import java.io.BufferedInputStream;
+import java.io.DataInputStream;
+import java.io.OutputStream;
+import java.net.Socket;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.Collections;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
@@ -176,6 +181,50 @@ public class TestDroppedObjectRoutes extends BaseYsqlConnMgr {
         LOG.info("Got error", e);
       }
       assertConnectionLost(conn1);
+      assertConnectionLost(conn2);
+    }
+  }
+
+  // Two sessions of a role, each with its own backend, then DROP ROLE on another node.
+  // The first session's statement catches the failing current_user and then sends more than the
+  // socket buffers hold, so conn mgr is still writing it out when the client resets its socket,
+  // before ReadyForQuery. Conn mgr then closes that backend through od_router_detach, which must
+  // still mark the role's routes inactive, so the second session gets disconnected.
+  @Test
+  public void testDroppedRoleClosesItsSessionsAfterClientReset() throws Exception {
+    String role = "ycm_dropped_role_reset";
+    runDirect("CREATE ROLE " + role + " LOGIN");
+
+    try (Connection conn2 = connMgrConn("yugabyte", role);
+         Socket conn1 = new Socket()) {
+      conn1.connect(miniCluster.getYsqlConnMgrContactPoints().get(SESSION_TSERVER_IDX));
+      DataInputStream in1 = new DataInputStream(new BufferedInputStream(conn1.getInputStream()));
+      OutputStream out1 = conn1.getOutputStream();
+      out1.write(PgWireProtocol.buildStartupMessage(role, "yugabyte", Collections.emptyMap()));
+      PgWireProtocol.readUntilReady(in1);
+
+      // conn2 holds its backend in a transaction while conn1 runs a query, so the role's pool
+      // keeps two backends.
+      conn2.setAutoCommit(false);
+      execute(conn2, "SELECT 1");
+      out1.write(PgWireProtocol.buildQuery("SELECT 1"));
+      PgWireProtocol.readUntilReady(in1);
+      conn2.commit();
+      conn2.setAutoCommit(true);
+
+      runDirect("DROP ROLE " + role);
+      waitForCatalogChange();
+
+      out1.write(PgWireProtocol.buildQuery("DO $$ BEGIN "
+          + "BEGIN PERFORM current_user; EXCEPTION WHEN undefined_object THEN NULL; END; "
+          + "RAISE NOTICE '%', repeat('x', 32 * 1024 * 1024); "
+          + "PERFORM pg_sleep(5); END $$"));
+      // Not reading lets the notice fill the socket buffers; the reset comes during the sleep.
+      Thread.sleep(1000);
+      conn1.setSoLinger(true, 0);
+      conn1.close();
+      waitForCatalogChange();
+
       assertConnectionLost(conn2);
     }
   }
