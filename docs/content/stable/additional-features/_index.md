@@ -62,4 +62,10 @@ type: indexpage
     href="auto-analyze/"
     icon="fa-thin fa-microscope">}}
 
+  {{<index/item
+    title="History retention"
+    body="Keep the snapshot of a long-running transaction readable."
+    href="history-retention/"
+    icon="fa-thin fa-clock-rotate-left">}}
+
 {{</index/block>}}
