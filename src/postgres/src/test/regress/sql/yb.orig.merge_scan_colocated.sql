@@ -40,6 +40,17 @@
 -- DISTINCT
 \set query ':P :Q SELECT DISTINCT r2, r3 FROM r5n WHERE r1 IN (0, 1, 2, 3) ORDER BY r2, r3 LIMIT 5;'
 \i :run_query
+\set query ':P :Q SELECT DISTINCT r2, r3, r1 + 0 FROM r5n WHERE r1 IN (0, 1, 2, 3) ORDER BY r2, r3, r1 + 0 LIMIT 5;'
+\i :run_query
+-- r3 has an IN list after the last merge sort column r2, so it is not a stream
+-- key.  The planner picks merge scan for the r1 IN (1, 2) query but not for
+-- the r1 = 1 query, so the third hint forces it there.
+\set query ':P :Q SELECT DISTINCT r2, r3 + 0 FROM r5n WHERE r1 = 1 AND r3 IN (1, 2) ORDER BY r2, r3 + 0 LIMIT 5;'
+\set Q3 '/*+IndexScan(r5n r5n_pkey(merge=on)) Set(yb_max_merge_scan_streams 64)*/'
+\i :run_query
+\unset Q3
+\set query ':P :Q SELECT DISTINCT r2, r3 + 0 FROM r5n WHERE r1 IN (1, 2) AND r3 IN (1, 2) ORDER BY r2, r3 + 0 LIMIT 5;'
+\i :run_query
 
 -- GROUP BY
 \set query ':P :Q SELECT COUNT(*), r2, r3 FROM r5n WHERE r1 IN (0, 1, 2, 3) GROUP BY r2, r3 ORDER BY r2, r3 LIMIT 5;'
