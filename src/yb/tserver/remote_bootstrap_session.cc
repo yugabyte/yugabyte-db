@@ -178,7 +178,10 @@ Result<OpId> RemoteBootstrapSession::CreateSnapshot(int retry) {
   // Clear any previous RocksDB files in the superblock. Each session should create a new list
   // based the checkpoint directory files.
   kv_store->clear_rocksdb_files();
+  // TODO(tiered_storage): kFalse because only checkpoint_dir_ is sent, so the session fails for a
+  // tablet with an SST file off its home tier path.
   auto status = tablet->snapshots().CreateCheckpoint(checkpoint_dir_,
+      tablet::TabletSnapshots::UseTierPathDirs::kFalse,
       tablet::CreateCheckpointIn::kSubDir,
       tablet::TabletSnapshots::UseTryLock::kTrue,
       tablet::TabletSnapshots::SkipVectorIndexFlush::kTrue);

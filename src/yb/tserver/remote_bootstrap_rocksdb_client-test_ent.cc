@@ -278,5 +278,17 @@ TEST_F(RemoteSnapshotTransferDocksDBClientTest, TestDownloadSnapshotFiles) {
   VerifySnapshotFilesAreValid(rocksdb_dir_, top_snapshots_dir);
 }
 
+// The source lists no file for a snapshot it does not have, and none for one it cannot send. A
+// transfer of such a snapshot gets nothing, and must not be reported as done.
+TEST_F(RemoteSnapshotTransferDocksDBClientTest, FetchOfSnapshotWithoutFilesFails) {
+  ASSERT_NO_FATAL_FAILURE(CheckSnapshotsInSrc());
+
+  const SnapshotId snapshot_id = "snapshot_not_on_source";
+  const auto status = client_->FetchSnapshot(snapshot_id);
+  ASSERT_TRUE(status.IsNotFound()) << status;
+  ASSERT_FALSE(env_->FileExists(JoinPathSegments(
+      tablet::TabletSnapshots::SnapshotsDirName(rocksdb_dir_), snapshot_id)));
+}
+
 } // namespace tserver
 } // namespace yb

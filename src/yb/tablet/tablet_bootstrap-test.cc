@@ -1175,6 +1175,41 @@ TEST_F(BootstrapTest, ReplayOpsFromFirstOpIfSegmentUnclosed) {
   ASSERT_EQ(test_hooks_->actual_report.first_op_ids_read_from_replayed_segments[0], OpId(1, 1));
 }
 
+// A snapshot directory on a non-home tier path is a part of the snapshot whose main directory has
+// the same name in the home snapshots dir. A crash in the middle of a snapshot create or delete
+// can leave one without its main directory.
+TEST_F(BootstrapTest, CleansUpSnapshotDirsOfEveryTierPath) {
+  BuildLog();
+  const auto current_op_id = MakeOpId(1, current_index_);
+  AppendReplicateBatch(current_op_id, current_op_id);
+
+  auto meta = ASSERT_RESULT(LoadOrCreateTestRaftGroupMetadata());
+  const auto home_dir = meta->rocksdb_dir();
+  const auto other_dir =
+      GetTestPath("other_disk") + home_dir.substr(GetDataRootFromTabletDir(home_dir).size());
+  meta->TEST_SetTierPaths({
+      TierPathInfo{.path_id = 0, .tier = "ssd", .path = home_dir},
+      TierPathInfo{.path_id = 1, .tier = "hdd", .path = other_dir},
+  });
+  const auto snapshots_dirs = meta->TierPathDirs(meta->snapshots_dir());
+  ASSERT_EQ(snapshots_dirs.size(), 2);
+  ASSERT_TRUE(snapshots_dirs[1].starts_with(GetTestPath("other_disk"))) << snapshots_dirs[1];
+
+  auto* env = fs_manager_->env();
+  ASSERT_OK(env->CreateDirs(JoinPathSegments(snapshots_dirs[0], "kept")));
+  for (const auto* name : {"kept", "orphan", "unfinished.tmp"}) {
+    ASSERT_OK(env->CreateDirs(JoinPathSegments(snapshots_dirs[1], name)));
+  }
+
+  ASSERT_OK(CreateTestConsensusMetadata(meta, kMinimumTerm));
+  TabletPtr tablet;
+  ConsensusBootstrapInfo boot_info;
+  ASSERT_OK(RunBootstrapOnTestTablet(meta, &tablet, &boot_info));
+
+  ASSERT_EQ(
+      AsString(ASSERT_RESULT(env->GetChildren(snapshots_dirs[1], ExcludeDots::kTrue))), "[kept]");
+  ASSERT_TRUE(env->FileExists(JoinPathSegments(snapshots_dirs[0], "kept")));
+}
 
 } // namespace tablet
 } // namespace yb
