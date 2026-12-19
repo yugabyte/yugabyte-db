@@ -145,8 +145,10 @@ static StringInfo copybuf = NULL;
 pg_noreturn static void YbExitNoApplyWorker(void);
 static const char *yb_universe_uuid_hex(void);
 static void YbRemovePartialCopy(void);
-static Oid	yb_logicalrep_other_subscription(Oid relid, Oid subid,
-											 bool copying_only);
+static Oid	yb_logicalrep_overlapping_sync(Oid relid, Oid subid,
+										   bool copying_only,
+										   Oid *other_relid);
+static int	yb_overlap_errdetail(Oid relid, Oid other_relid);
 static void yb_advance_sync_origin(ReplOriginId originid, XLogRecPtr startpos);
 
 /*
@@ -1939,19 +1941,28 @@ yb_logicalrep_table_has_rows(Oid relid)
 /*
  * YB: Whether a table may become a sync target of subscription subid.
  *
- * With copy_data, the table must hold no rows and no other subscription may
- * replicate into it: a retry of a failed copy empties the table
- * (YbRemovePartialCopy), so it must hold only what this copy wrote.  Without
- * copy_data, no other subscription may still be copying it, as that copy's
- * retry would remove this subscription's rows.  Raising the error here, in
- * CREATE SUBSCRIPTION or REFRESH PUBLICATION, beats a worker that keeps
- * failing.
+ * With copy_data, the table must hold no rows and nothing else may replicate
+ * into it, not even another table of the same subscription: a retry of a
+ * failed copy empties the table (YbRemovePartialCopy), so it must hold only
+ * what this copy wrote.  Without copy_data, nothing else may still be copying
+ * it, as that copy's retry would remove this table's rows.  Raising the error
+ * here, in CREATE SUBSCRIPTION or REFRESH PUBLICATION, beats a worker that
+ * keeps failing.
  */
 void
 yb_logicalrep_check_copy_target(Oid relid, Oid subid, bool copy_data)
 {
-	Oid			other = yb_logicalrep_other_subscription(relid, subid,
-														 !copy_data);
+	Oid			other;
+	Oid			other_relid = InvalidOid;
+
+	/*
+	 * CREATE SUBSCRIPTION and REFRESH add the rows of all their tables in one
+	 * command; this makes the ones already added visible to the check.
+	 */
+	CommandCounterIncrement();
+
+	other = yb_logicalrep_overlapping_sync(relid, subid, !copy_data,
+										   &other_relid);
 
 	if (OidIsValid(other) && copy_data)
 		ereport(ERROR,
@@ -1960,6 +1971,9 @@ yb_logicalrep_check_copy_target(Oid relid, Oid subid, bool copy_data)
 						get_namespace_name(get_rel_namespace(relid)),
 						get_rel_name(relid),
 						get_subscription_name(other, false)),
+				 yb_overlap_errdetail(relid, other_relid),
+				 other == subid ?
+				 errhint("Use copy_data = false, or publish only one of the two tables.") :
 				 errhint("Use copy_data = false, or replicate the table through one subscription.")));
 	if (OidIsValid(other))
 		ereport(ERROR,
@@ -1968,6 +1982,7 @@ yb_logicalrep_check_copy_target(Oid relid, Oid subid, bool copy_data)
 						get_namespace_name(get_rel_namespace(relid)),
 						get_rel_name(relid),
 						get_subscription_name(other, false)),
+				 yb_overlap_errdetail(relid, other_relid),
 				 errhint("Retry once the table is ready in subscription \"%s\".",
 						 get_subscription_name(other, false))));
 
@@ -1997,6 +2012,7 @@ YbRemovePartialCopy(void)
 {
 	Oid			relid = MyLogicalRepWorker->relid;
 	Oid			other;
+	Oid			other_relid = InvalidOid;
 	char		relname[NAMEDATALEN];
 	List	   *relids;
 	ListCell   *lc;
@@ -2011,13 +2027,14 @@ YbRemovePartialCopy(void)
 	}
 
 	/*
-	 * Another subscription's rows are in the table too, and nothing tells
-	 * them apart from this copy's.  Normally refused before the copy starts
-	 * (yb_logicalrep_check_copy_target), this is reached when two
-	 * subscriptions were created at once.
+	 * Rows another table's sync wrote, of this subscription or another, are
+	 * in the table too, and nothing tells them apart from this copy's.
+	 * Normally refused before the copy starts
+	 * (yb_logicalrep_check_copy_target), this is reached when the two were
+	 * added at once, for example by two CREATE SUBSCRIPTIONs.
 	 */
-	other = yb_logicalrep_other_subscription(relid, MySubscription->oid,
-											 false);
+	other = yb_logicalrep_overlapping_sync(relid, MySubscription->oid, false,
+										   &other_relid);
 	if (OidIsValid(other))
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -2025,6 +2042,9 @@ YbRemovePartialCopy(void)
 						get_namespace_name(get_rel_namespace(relid)),
 						get_rel_name(relid),
 						get_subscription_name(other, false)),
+				 yb_overlap_errdetail(relid, other_relid),
+				 other == MySubscription->oid ?
+				 errhint("Remove one of the two tables from the publication.") :
 				 errhint("Remove the table from one of the subscriptions.")));
 
 	strlcpy(relname, get_rel_name(relid), sizeof(relname));
@@ -2081,13 +2101,17 @@ YbRemovePartialCopy(void)
 }
 
 /*
- * YB: A subscription other than subid that replicates into relid, into a
- * partition of it, or into a table it is a partition of, or InvalidOid.  With
- * copying_only, only one that is still copying the table (INIT or DATASYNC)
- * counts.
+ * YB: A subscription that replicates into relid, into a partition of it, or
+ * into a table it is a partition of, through any pg_subscription_rel row but
+ * relid's own in subid, or InvalidOid.  It can be subid itself: a
+ * subscription can sync a partitioned table and one of its partitions from
+ * two publisher tables, and their rows mix just as two subscriptions' do.
+ * *other_relid is set to that row's table.  With copying_only, only a row
+ * that is still copying (INIT or DATASYNC) counts.
  */
 static Oid
-yb_logicalrep_other_subscription(Oid relid, Oid subid, bool copying_only)
+yb_logicalrep_overlapping_sync(Oid relid, Oid subid, bool copying_only,
+							   Oid *other_relid)
 {
 	List	   *relids;
 	Relation	subrel;
@@ -2117,13 +2141,14 @@ yb_logicalrep_other_subscription(Oid relid, Oid subid, bool copying_only)
 			Form_pg_subscription_rel form =
 				(Form_pg_subscription_rel) GETSTRUCT(tup);
 
-			if (form->srsubid == subid)
+			if (form->srsubid == subid && form->srrelid == relid)
 				continue;
 			if (copying_only &&
 				form->srsubstate != SUBREL_STATE_INIT &&
 				form->srsubstate != SUBREL_STATE_DATASYNC)
 				continue;
 			other = form->srsubid;
+			*other_relid = form->srrelid;
 			break;
 		}
 		systable_endscan(scan);
@@ -2133,6 +2158,22 @@ yb_logicalrep_other_subscription(Oid relid, Oid subid, bool copying_only)
 	table_close(subrel, AccessShareLock);
 
 	return other;
+}
+
+/*
+ * YB: errdetail naming the table that shares rows with relid, unless it is
+ * relid itself.
+ */
+static int
+yb_overlap_errdetail(Oid relid, Oid other_relid)
+{
+	if (other_relid == relid)
+		return 0;
+	return errdetail("It replicates into table \"%s.%s\", which shares rows with \"%s.%s\".",
+					 get_namespace_name(get_rel_namespace(other_relid)),
+					 get_rel_name(other_relid),
+					 get_namespace_name(get_rel_namespace(relid)),
+					 get_rel_name(relid));
 }
 
 /*
