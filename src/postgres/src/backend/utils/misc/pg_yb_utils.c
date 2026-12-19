@@ -1241,6 +1241,7 @@ YBInitPostgresBackend(const char *program_name, const YbcPgInitPostgresInfo *ini
 		};
 
 		ash_config.metadata = &MyProc->yb_ash_metadata;
+		ash_config.is_conn_mgr_client = &yb_is_client_ysqlconnmgr;
 
 		IpAddressToBytes(&ash_config);
 		const YbcPgInitPostgresInfo default_init_info = {
