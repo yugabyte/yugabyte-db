@@ -34,7 +34,7 @@ fixed behavior.
 | `now()` default in 10 remote transactions | 1 value | 10 values |
 | `SET LOCAL` in a trigger | **visible in the next remote transaction** | gone |
 | Trigger reads a row a local session committed during the batch | old value | new value |
-| Local write to a replicated row, after the read point | batch fails, restart, warm-up: caught up 12-13 s after the write | 3.3 s, no restart |
+| Local write to a replicated row, after the read point | batch fails, restart, warm-up: caught up about 10 s after the write | 3.3 s, no restart |
 | Same, local write to a subscriber-only column of that row | same: serialization failure | 3.8 s, no restart |
 
 ## Findings, most severe first
@@ -66,8 +66,8 @@ write conflict and no retry: the subscriber keeps the local row where upstream u
 it. Phase 3 does not change this; the absent key is cached as absent at the same read point.
 
 Whether it is skipped depends on YB's read restart, measured in 234: if the batch's first read from
-that tablet comes after the insert, the read fails with "Restart read required" (even 11 s after
-the insert, so not the clock-skew window), the batch is retried one transaction at a time and the
+that tablet comes after the insert, the read fails with "Restart read required" (even 11 s after the
+insert, so not the clock-skew window), the batch is retried in batches from one transaction and the
 result matches upstream. If the batch has already read the tablet, as any earlier change to the same
 table in the batch does, the read returns the old state without error. A plain session at REPEATABLE
 READ gets the old state without error in both cases, so the restart is particular to the apply path;
@@ -157,10 +157,10 @@ after a restart.
 
 A local commit to a row after the batch's read point fails the batch's write to it ("could not
 serialize access due to concurrent update"), where upstream's write lands after the local one. The
-batch rolls back, the worker restarts, re-applies one transaction at a time, and ends with the
+batch rolls back, the worker restarts, re-applies in batches from one transaction, and ends with the
 upstream result. That includes a local write to a subscriber-only column the publisher never sends,
 so the conflict is per row, not per column. In 234 (`max_txns = 20`, 5 s
-`wal_retrieve_retry_interval`) each such conflict delayed apply by about 9 s.
+`wal_retrieve_retry_interval`) each such conflict delayed apply by about 10 s.
 
 While a batch is open its provisional writes hold its rows: a local writer to one waits for the batch
 to commit, or with fail-on-conflict one of the two aborts. The batch takes row locks in the

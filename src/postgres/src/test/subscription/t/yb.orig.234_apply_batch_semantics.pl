@@ -388,8 +388,9 @@ $node_subscriber->append_conf('postgresql.conf',
 # --- A local session commits a write to a row the batch writes later, after
 # the batch's read point.  Upstream (READ COMMITTED, one local transaction per
 # remote one) the replicated write simply lands after it.  Under REPEATABLE
-# READ the batch fails and is retried one transaction at a time, also when the
-# local write is to a subscriber-only column the publisher never sends.
+# READ the batch fails and is retried in batches from one transaction, also
+# when the local write is to a subscriber-only column the publisher never
+# sends.
 for my $case ([ 'v', 1 ], [ 'note', 2 ])
 {
 	my ($col, $id) = @$case;
