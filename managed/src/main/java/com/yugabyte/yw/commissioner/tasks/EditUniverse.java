@@ -109,6 +109,7 @@ public class EditUniverse extends EditUniverseTaskBase {
     if (isFirstTry()) {
       configureTaskParams(universe, false /* moveMastersFirst */);
     }
+    createCheckUniverseKeyForAddedMasters(universe);
     createComprehensivePrecheckTasks(universe);
     if (universe.getUniverseDetails().getPrimaryCluster().isGeoPartitioned()
         && universe.getUniverseDetails().getPrimaryCluster().userIntent.enableYSQL) {
