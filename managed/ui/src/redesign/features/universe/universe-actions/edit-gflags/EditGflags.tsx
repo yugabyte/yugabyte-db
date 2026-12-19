@@ -206,14 +206,20 @@ export const EditGflagsModal: FC<EditGflagsModalProps> = ({
           payload.clusters = [primaryCluster];
         }
         if (asyncClusterCopy && !_.isEmpty(asyncClusterCopy)) {
+          const existingRRFlags = asyncClusterCopy.userIntent.specificGFlags;
+          // gflagGroups mirror the primary's; send the stored list, or the backend sees a groups
+          // change on the read replica and rejects a non-restart upgrade.
           if (inheritFlagsFromPrimary) {
             asyncClusterCopy.userIntent.specificGFlags = {
               inheritFromPrimary: true,
-              perProcessFlags: {}
+              perProcessFlags: {},
+              perAZ: {},
+              gflagGroups: existingRRFlags?.gflagGroups
             };
           } else {
             const { tserverGFlags } = transformFlagArrayToObject(asyncGflags);
             asyncClusterCopy.userIntent.specificGFlags = {
+              ...existingRRFlags,
               inheritFromPrimary: false,
               perProcessFlags: {
                 value: {
