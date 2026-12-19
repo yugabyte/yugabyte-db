@@ -103,6 +103,10 @@ DEFINE_test_flag(double, outbound_call_skip_callback_probability, 0.0,
     "Test flag for skipping an OutboundCall callback, to simulate a bug with a stuck "
     "OutboundCall.");
 
+DEFINE_test_flag(int32, max_outbound_call_id, 0,
+    "If positive, outbound call ids wrap around to 1 after this value instead of after INT32_MAX, "
+    "so that tests can reuse call ids quickly.");
+
 DEFINE_RUNTIME_AUTO_bool(enable_rpc_pool_tags, kLocalVolatile, false, true,
     "Enable support for tagging RPCs for specific servicer thread pools.");
 
@@ -125,7 +129,8 @@ int32_t NextCallId() {
   for (;;) {
     auto result = call_id_.fetch_add(1, std::memory_order_acquire);
     ++result;
-    if (result > 0) {
+    if (result > 0 &&
+        (FLAGS_TEST_max_outbound_call_id <= 0 || result <= FLAGS_TEST_max_outbound_call_id)) {
       return result;
     }
     // When call id overflows, we reset it to zero.

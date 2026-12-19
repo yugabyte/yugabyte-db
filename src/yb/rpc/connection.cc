@@ -68,6 +68,12 @@ METRIC_DEFINE_histogram(server, handler_latency_outbound_transfer,
     yb::MetricUnit::kMicroseconds, "Microseconds spent to queue and write the response to the wire",
     60000000LU, 2);
 
+DEFINE_RUNTIME_uint32(rpc_timed_out_call_id_reservation_ms, 20 * 60 * 1000,
+    "How long a client connection keeps the id of a call that timed out after being sent "
+    "reserved, so that a late response to it is recognized and dropped. Should exceed the longest "
+    "time a response can be delayed on a live connection, such as the TCP retransmission give-up "
+    "time.");
+
 DEFINE_test_flag(double, simulated_sent_stuck_call_probability, 0.0,
     "Probability of a simulated stuck call in SENT state. We set the state to SENT without "
     "actually sending the call.");
@@ -78,6 +84,10 @@ DEFINE_test_flag(double, simulated_failure_to_send_call_probability, 0.0,
 
 DEFINE_test_flag(bool, disable_connection_timeout, false,
     "If true, disable connection timeout handling.");
+
+DEFINE_test_flag(bool, drop_outbound_call_responses, false,
+    "If true, discard responses to outbound calls on arrival, as if they were lost in the "
+    "network.");
 
 namespace yb::rpc {
 
@@ -91,7 +101,8 @@ void ActiveCallExpired(
     Stream* stream) ON_REACTOR_THREAD {
   auto call = iter->call;
   if (!call) {
-    LOG(DFATAL) << __func__ << ": call is null in " << iter->ToString();
+    // The reservation of a timed out call's id is over.
+    index.erase(iter);
     return;
   }
   auto handle = iter->handle;
@@ -106,9 +117,15 @@ void ActiveCallExpired(
     index.erase(iter);
     call->SetActiveCallState(ActiveCallState::kErasedOnExpiration);
   } else {
-    index.modify(iter, [](auto& active_call) {
+    // The request is on the wire, so keep its id reserved for a while to recognize a late
+    // response. Without a limit, a response lost on a connection that stays up would reserve the id
+    // until the connection closes, and the call that reuses it after the process-wide call id
+    // wraps around would collide with it.
+    auto reserved_until =
+        CoarseMonoClock::Now() + FLAGS_rpc_timed_out_call_id_reservation_ms * 1ms;
+    index.modify(iter, [reserved_until](auto& active_call) {
       active_call.call.reset();
-      active_call.expires_at = CoarseTimePoint::max();
+      active_call.expires_at = reserved_until;
     });
     call->SetActiveCallState(ActiveCallState::kResetOnExpiration);
   }
@@ -288,9 +305,40 @@ void Connection::CleanupExpirationQueue(CoarseTimePoint now) {
   }
 }
 
+bool Connection::AcquireCallId(const OutboundCallPtr& call) {
+  auto it = active_calls_.find(call->call_id());
+  if (PREDICT_TRUE(it == active_calls_.end())) {
+    return true;
+  }
+  if (!it->call && it->expires_at <= CoarseMonoClock::Now()) {
+    // The reservation is over, the connection timer just has not erased it yet.
+    active_calls_.erase(it);
+    return true;
+  }
+  IncrementCounter(rpc_metrics_.outbound_call_id_collisions);
+  if (!it->call) {
+    // Call ids are unique within one wraparound of the process-wide counter, so the timed out call
+    // holding this id was sent at least one wraparound ago and its response is not coming.
+    LOG_WITH_PREFIX(WARNING) << "Releasing call id " << it->id << " held by a timed out call: "
+                             << it->ToString() << ", for " << call->ToString();
+    active_calls_.erase(it);
+    return true;
+  }
+  LOG_WITH_PREFIX(DFATAL) << "Call id " << it->id << " is in use by " << it->ToString()
+                          << ", failing " << call->ToString();
+  call->SetFailed(STATUS_FORMAT(
+      ServiceUnavailable, "Call id $0 is in use by another call on this connection",
+      call->call_id()));
+  return false;
+}
+
 void Connection::QueueOutboundCall(const OutboundCallPtr& call) {
   CHECK_NOTNULL(call);
   CHECK_EQ(direction_, Direction::CLIENT);
+
+  if (!AcquireCallId(call)) {
+    return;
+  }
 
   size_t handle;
 
@@ -330,12 +378,14 @@ void Connection::QueueOutboundCall(const OutboundCallPtr& call) {
   }
   if (!PREDICT_FALSE(simulate_stuck_sent_call)) {
     call->SetActiveCallState(ActiveCallState::kAdded);
-    active_calls_.insert(ActiveCall {
+    auto inserted = active_calls_.insert(ActiveCall {
       .id = call->call_id(),
       .call = call,
       .expires_at = expires_at,
       .handle = handle,
-    });
+    }).second;
+    LOG_IF_WITH_PREFIX(DFATAL, !inserted)
+        << "Call id " << call->call_id() << " is already in active calls: " << call->ToString();
 
     call->SetQueued();
   }
@@ -440,6 +490,11 @@ Result<size_t> Connection::ProcessReceived(ReadBufferFull read_buffer_full) {
 Status Connection::HandleCallResponse(CallData* call_data) {
   CallResponse resp;
   RETURN_NOT_OK(resp.ParseFrom(call_data));
+
+  if (PREDICT_FALSE(FLAGS_TEST_drop_outbound_call_responses)) {
+    LOG_WITH_PREFIX(INFO) << "Dropping response for call id " << resp.call_id();
+    return Status::OK();
+  }
 
   ++responded_call_count_;
   auto awaiting = active_calls_.find(resp.call_id());
@@ -677,10 +732,14 @@ Status Connection::ShutdownStatus() const {
 void Connection::ForceCallExpiration(const OutboundCallPtr& call) {
   auto call_id = call->call_id();
   auto it = active_calls_.find(call_id);
-  if (it != active_calls_.end()) {
+  if (it != active_calls_.end() && it->call == call) {
     // This will call SetTimedOut in addition to updating active_calls_.
     ActiveCallExpired(active_calls_, it, reactor_, stream_.get());
-  } else if (!call->IsFinished()) {
+    return;
+  }
+  LOG_IF_WITH_PREFIX(WARNING, it != active_calls_.end())
+      << "Call id " << call_id << " of " << call->ToString() << " is held by " << it->ToString();
+  if (!call->IsFinished()) {
     call->SetTimedOut();
   }
 }

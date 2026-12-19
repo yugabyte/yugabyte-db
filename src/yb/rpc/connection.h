@@ -255,6 +255,11 @@ class Connection final : public StreamContext, public std::enable_shared_from_th
   StreamReadBuffer& ReadBuffer() override;
 
   void CleanupExpirationQueue(CoarseTimePoint now) ON_REACTOR_THREAD;
+
+  // Makes the call's id available on this connection, releasing it if a timed out call still
+  // reserves it. Fails the call and returns false if a live call is using the id.
+  bool AcquireCallId(const OutboundCallPtr& call) ON_REACTOR_THREAD;
+
   // call_ptr is used only for logging to correlate with OutboundCall trace.
   void DumpConnectionState(int32_t call_id, const void* call_ptr) const ON_REACTOR_THREAD
       EXCLUDES(outbound_data_queue_mtx_);
@@ -295,7 +300,8 @@ class Connection final : public StreamContext, public std::enable_shared_from_th
   struct ActiveCall {
     int32_t id = 0; // Call id.
     OutboundCallPtr call; // Call object, null if call has expired.
-    CoarseTimePoint expires_at; // Expiration time, kMax when call has expired.
+    // Expiration time. After the call has expired, the time until which its id stays reserved.
+    CoarseTimePoint expires_at;
     CallHandle handle = 0; // Call handle in outbound stream.
 
     std::string ToString(std::optional<CoarseTimePoint> now = std::nullopt) const {
