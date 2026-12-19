@@ -140,7 +140,11 @@ bool CatalogManager::CreateOrUpdateDdlTxnVerificationState(
     LOG(INFO) << "Enqueuing table " << table->ToString()
               << " to the list of tables being verified for transaction " << txn
               << ", txn_state: " << state->txn_state << ", state: " << state->state;
-    state->tables.push_back(table);
+    // A table is listed once: RemoveDdlTransactionState removes all of its copies at once.
+    if (std::none_of(state->tables.begin(), state->tables.end(),
+                     [&table](const TableInfoPtr& t) { return t->id() == table->id(); })) {
+      state->tables.push_back(table);
+    }
     return false;
   }
 
@@ -1013,6 +1017,64 @@ void CatalogManager::RemoveDdlRollbackToSubTxnState(const TableId& table_id, Tra
   RemoveDdlRollbackToSubTxnStateUnlocked(table_id, txn_id);
 }
 
+Status CatalogManager::CheckDdlTxnOutcomeUnknown(const TransactionMetadata& txn) {
+  LockGuard lock(ddl_txn_verifier_mutex_);
+  const auto* verifier_state = FindOrNull(ysql_ddl_txn_verfication_state_map_, txn.transaction_id);
+  if (verifier_state && verifier_state->txn_state != TxnState::kUnknown) {
+    return STATUS_FORMAT(
+        IllegalState, "DDL transaction $0 is already $1, its DDL verification is in progress",
+        txn.transaction_id, verifier_state->txn_state);
+  }
+  return Status::OK();
+}
+
+Status CatalogManager::TriggerDdlVerificationIfNeeded(
+    const TableInfoPtr& table, const TransactionMetadata& txn, const LeaderEpoch& epoch) {
+  bool has_verifier_state = false;
+  std::optional<TxnState> post_processing_txn_state;
+  {
+    LockGuard lock(ddl_txn_verifier_mutex_);
+    const auto* verifier_state =
+        FindOrNull(ysql_ddl_txn_verfication_state_map_, txn.transaction_id);
+    if (verifier_state) {
+      has_verifier_state = true;
+      if (verifier_state->state == YsqlDdlVerificationState::kDdlPostProcessing) {
+        post_processing_txn_state = verifier_state->txn_state;
+      }
+    }
+  }
+
+  if (post_processing_txn_state && !FLAGS_TEST_disable_ysql_ddl_txn_verification) {
+    // The table may have been added to the transaction after the verifier took the tables to
+    // process. Process the tables of the transaction again: the ones already processed are
+    // skipped.
+    std::optional<bool> is_committed;
+    if (*post_processing_txn_state != TxnState::kNoChange) {
+      is_committed = *post_processing_txn_state == TxnState::kCommitted;
+    }
+    return background_tasks_thread_pool_->SubmitFunc(
+        [this, table, pb_txn_id = txn.transaction_id.AsSlice().ToBuffer(), is_committed, epoch]() {
+          WARN_NOT_OK(
+              YsqlDdlTxnCompleteCallback(
+                  table, pb_txn_id, is_committed, epoch, "TriggerDdlVerificationIfNeeded"),
+              Format("YsqlDdlTxnCompleteCallback failed, table: $0", table->id()));
+        });
+  }
+
+  if (has_verifier_state) {
+    return TriggerDdlVerificationIfNeeded(txn, epoch);
+  }
+
+  // There is no verifier state for the transaction yet the table has the DDL verifier state.
+  // Either the verifier is done with the transaction and left the mark behind, or the DDL that
+  // marked the table has yet to register the table. Schedule transaction verification so that
+  // the table marker is cleared in the first case. In the second case, the registration finds
+  // the verifier state that this creates.
+  LOG(INFO) << "Table " << table->ToString() << " is marked by DDL transaction " << txn
+            << " which has no DDL verification state, scheduling its verification";
+  return ScheduleYsqlTxnVerification(table, txn, epoch);
+}
+
 Status CatalogManager::TriggerDdlVerificationIfNeeded(
     const TransactionMetadata& txn, const LeaderEpoch& epoch) {
   if (FLAGS_TEST_disable_ysql_ddl_txn_verification) {
@@ -1158,6 +1220,30 @@ void CatalogManager::TriggerDdlVerificationForPostProcessingFailedTxns(const Lea
         TriggerDdlVerificationIfNeeded(txn_meta, epoch),
         Format(
             "Failed to re-trigger DDL verification for transaction $0", txn_meta.transaction_id));
+  }
+}
+
+void CatalogManager::TriggerDdlVerificationForMarkedTables(const LeaderEpoch& epoch) {
+  for (const auto& table : GetTables(GetTablesMode::kRunning)) {
+    if (table->GetTableType() != PGSQL_TABLE_TYPE ||
+        !table->LockForRead()->has_ysql_ddl_txn_verifier_state()) {
+      continue;
+    }
+    // TriggerDdlVerificationIfNeeded needs a lock on the table, and must not take a read lock
+    // again from under a read lock.
+    auto l = table->LockForWrite();
+    if (!l->has_ysql_ddl_txn_verifier_state()) {
+      continue;
+    }
+    auto txn = TransactionMetadata::FromPB(l->pb.transaction());
+    if (!txn.ok()) {
+      LOG(WARNING) << "Invalid DDL transaction on table " << table->ToString() << ": "
+                   << txn.status();
+      continue;
+    }
+    WARN_NOT_OK(
+        TriggerDdlVerificationIfNeeded(table, *txn, epoch),
+        Format("Failed to trigger DDL verification for table $0", table->ToString()));
   }
 }
 

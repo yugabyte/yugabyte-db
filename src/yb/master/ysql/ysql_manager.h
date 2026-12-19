@@ -222,6 +222,9 @@ class YsqlManager : public YsqlManagerIf {
   std::atomic<bool> ddl_post_processing_failed_verification_retrigger_running_{false};
 
   rpc::ScheduledTaskTracker refresh_ysql_ddl_post_processing_failed_verification_task_;
+  // Number of runs of that job, which re-triggers DDL verification for marked tables on every
+  // fifth run. Only that job uses it.
+  uint64_t ddl_verification_retrigger_runs_ = 0;
 
   std::atomic<bool> pg_catalog_versions_bg_task_running_ = {false};
   rpc::ScheduledTaskTracker refresh_ysql_pg_catalog_versions_task_;
