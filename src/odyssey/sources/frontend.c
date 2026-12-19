@@ -3825,8 +3825,10 @@ cleanup:
 	od_client_free_extended(control_conn_client);
 
 	if (rc == NOT_OK_RESPONSE) {
-		od_frontend_fatal(client, KIWI_CONNECTION_FAILURE,
-				"failed to connect to remote server");
+		/* The client already got the reason for the rejected startup. */
+		if (!client->yb_startup_rejected)
+			od_frontend_fatal(client, KIWI_CONNECTION_FAILURE,
+					  "failed to connect to remote server");
 		return NOT_OK_RESPONSE;
 	}
 
