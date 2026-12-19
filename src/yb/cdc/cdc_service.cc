@@ -262,6 +262,7 @@ DECLARE_uint64(cdc_intent_retention_ms);
 DECLARE_bool(ysql_yb_enable_replication_commands);
 DECLARE_bool(enable_xcluster_auto_flag_validation);
 DECLARE_bool(ysql_yb_enable_replication_slot_consumption);
+DECLARE_bool(ysql_yb_enable_replication_slot_exclusive_lock);
 
 DECLARE_bool(ysql_yb_enable_replica_identity);
 
@@ -5571,6 +5572,32 @@ void CDCServiceImpl::GetLagMetrics(
   context.RespondSuccess();
 }
 
+namespace {
+
+Status SlotLockLostStatus(uint64_t session_id) {
+  return STATUS_FORMAT(
+      IllegalState,
+      "Replication slot lock lost: the session transaction of session_id $0 expired or was "
+      "aborted. Reconnect to resume streaming",
+      session_id);
+}
+
+}  // namespace
+
+void CDCServiceImpl::SessionTxnLost(uint64_t session_id) {
+  // DestroyVirtualWALBatchForCDC removes the entry under the same consumption gate. Without the
+  // exclusive-lock flag, the session txn holds no slot lock.
+  if (!FLAGS_ysql_yb_enable_replication_slot_consumption ||
+      !FLAGS_ysql_yb_enable_replication_slot_exclusive_lock) {
+    return;
+  }
+
+  LOG_WITH_FUNC(INFO) << "Session-level txn aborted for session_id: " << session_id
+                      << ", rejecting its replication slot streaming calls";
+  std::lock_guard l(mutex_);
+  sessions_with_lost_txn_.insert(session_id);
+}
+
 void CDCServiceImpl::InitVirtualWALForCDC(
     const InitVirtualWALForCDCRequestPB* req, InitVirtualWALForCDCResponsePB* resp,
     rpc::RpcContext context) {
@@ -5632,6 +5659,10 @@ void CDCServiceImpl::InitVirtualWALForCDC(
   // same session_id.
   {
     std::lock_guard l(mutex_);
+    RPC_CHECK_AND_RETURN_ERROR(
+        !sessions_with_lost_txn_.contains(session_id), SlotLockLostStatus(session_id),
+        resp->mutable_error(), CDCErrorPB::INTERNAL_ERROR, context);
+
     RPC_CHECK_AND_RETURN_ERROR(
         !session_virtual_wal_.contains(session_id),
         STATUS_FORMAT(
@@ -5751,6 +5782,10 @@ void CDCServiceImpl::GetConsistentChanges(
   {
     SharedLock l(mutex_);
     RPC_CHECK_AND_RETURN_ERROR(
+        !sessions_with_lost_txn_.contains(session_id), SlotLockLostStatus(session_id),
+        resp->mutable_error(), CDCErrorPB::INTERNAL_ERROR, context);
+
+    RPC_CHECK_AND_RETURN_ERROR(
         session_virtual_wal_.contains(session_id),
         STATUS_FORMAT(
             NotFound, "Virtual WAL instance not found for the session_id: $0", session_id),
@@ -5862,6 +5897,7 @@ void CDCServiceImpl::DestroyVirtualWALBatchForCDC(
   {
     std::lock_guard l(mutex_);
     for (auto it = expired_session_ids.begin(); it != expired_session_ids.end(); ++it) {
+      sessions_with_lost_txn_.erase(*it);
       if (!session_virtual_wal_.contains(*it)) {
         VLOG_WITH_FUNC(2) << "Session id: " << *it
                           << " does not have a virtual WAL associated with it";
@@ -5925,6 +5961,10 @@ void CDCServiceImpl::UpdateAndPersistLSN(
   std::shared_ptr<CDCSDKVirtualWAL> virtual_wal;
   {
     SharedLock l(mutex_);
+    RPC_CHECK_AND_RETURN_ERROR(
+        !sessions_with_lost_txn_.contains(session_id), SlotLockLostStatus(session_id),
+        resp->mutable_error(), CDCErrorPB::INTERNAL_ERROR, context);
+
     RPC_CHECK_AND_RETURN_ERROR(
         session_virtual_wal_.contains(session_id),
         STATUS_FORMAT(
@@ -5995,6 +6035,10 @@ void CDCServiceImpl::UpdatePublicationTableList(
   std::shared_ptr<CDCSDKVirtualWAL> virtual_wal;
   {
     SharedLock l(mutex_);
+    RPC_CHECK_AND_RETURN_ERROR(
+        !sessions_with_lost_txn_.contains(session_id), SlotLockLostStatus(session_id),
+        resp->mutable_error(), CDCErrorPB::INTERNAL_ERROR, context);
+
     RPC_CHECK_AND_RETURN_ERROR(
         session_virtual_wal_.contains(session_id),
         STATUS_FORMAT(

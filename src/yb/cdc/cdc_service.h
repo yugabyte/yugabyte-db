@@ -201,6 +201,10 @@ class CDCServiceImpl : public CDCServiceIf {
   void DestroyVirtualWALBatchForCDC(const std::vector<uint64_t>& expired_session_ids)
       EXCLUDES(mutex_);
 
+  // The session-level txn of this PG session, which owns its replication slot lock, was aborted
+  // remotely. Called from a txn heartbeat callback, so it must not block.
+  void SessionTxnLost(uint64_t session_id) EXCLUDES(mutex_);
+
   void UpdateAndPersistLSN(
       const UpdateAndPersistLSNRequestPB* req, UpdateAndPersistLSNResponsePB* resp,
       rpc::RpcContext context) override;
@@ -726,6 +730,10 @@ class CDCServiceImpl : public CDCServiceIf {
 
   // Map of streamId to session_id (uint64) for which VirtualWAL instance was created.
   std::unordered_map<xrepl::StreamId, uint64_t> stream_to_session_;
+
+  // Sessions whose session-level txn was aborted remotely. Kept until the session is removed,
+  // since a session never gets a new session-level txn.
+  std::unordered_set<uint64_t> sessions_with_lost_txn_ GUARDED_BY(mutex_);
 
   mutable rw_spinlock xcluster_replication_maps_mutex_;
 
