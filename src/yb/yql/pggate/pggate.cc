@@ -1145,6 +1145,11 @@ Status PgApiImpl::CreateTableSetNumTablets(PgStatement* handle, int32_t num_tabl
   return VERIFY_RESULT_REF(GetStatementAs<PgCreateTable>(handle)).SetNumTablets(num_tablets);
 }
 
+Status PgApiImpl::CreateTableSetReplicaIdentity(PgStatement* handle, char identity_type) {
+  return VERIFY_RESULT_REF(GetStatementAs<PgCreateTable>(handle)).SetReplicaIdentity(
+      identity_type);
+}
+
 Status PgApiImpl::AddSplitBoundary(PgStatement* handle, PgExpr** exprs, int expr_count) {
   return VERIFY_RESULT_REF(GetStatementAs<PgCreateTableBase>(handle)).AddSplitBoundary(
     exprs, expr_count);
