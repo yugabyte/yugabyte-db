@@ -1560,6 +1560,15 @@ class PgClient::Impl : public BigDataFetcher {
     return result;
   }
 
+  Result<std::string> GetUniverseUuid() {
+    tserver::PgGetUniverseUuidRequestPB req;
+    tserver::PgGetUniverseUuidResponsePB resp;
+    RETURN_NOT_OK(DoSyncRPC(&PgClientServiceProxy::GetUniverseUuid,
+        req, resp, PggateRPC::kGetUniverseUuid));
+    RETURN_NOT_OK(ResponseStatus(resp));
+    return resp.universe_uuid();
+  }
+
   Status ValidatePlacement(tserver::PgValidatePlacementRequestPB* req) {
     tserver::PgValidatePlacementResponsePB resp;
     RETURN_NOT_OK(DoSyncRPC(&PgClientServiceProxy::ValidatePlacement,
@@ -2403,6 +2412,10 @@ Result<int32> PgClient::TabletServerCount(bool primary_only) {
 
 Result<client::TabletServersInfo> PgClient::ListLiveTabletServers(bool primary_only) {
   return impl_->ListLiveTabletServers(primary_only);
+}
+
+Result<std::string> PgClient::GetUniverseUuid() {
+  return impl_->GetUniverseUuid();
 }
 
 Status PgClient::RollbackToSubTransaction(
