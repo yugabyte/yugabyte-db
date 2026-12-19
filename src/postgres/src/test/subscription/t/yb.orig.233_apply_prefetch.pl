@@ -110,7 +110,11 @@ $node_publisher->safe_psql('postgres', q{
 	INSERT INTO tab_pf2 SELECT g, g, 'init' FROM generate_series(1, 100) g;
 	CREATE TABLE tab_gate (a int PRIMARY KEY);
 	CREATE TABLE tab_warm (a serial PRIMARY KEY);
-	CREATE PUBLICATION tap_pub_prefetch FOR TABLE tab_pf, tab_pf2, tab_gate, tab_warm;
+	CREATE TABLE tab_full (a int PRIMARY KEY, k int, v text);
+	ALTER TABLE tab_full REPLICA IDENTITY FULL;
+	INSERT INTO tab_full SELECT g, g, 'init' FROM generate_series(1, 100) g;
+	CREATE PUBLICATION tap_pub_prefetch
+	  FOR TABLE tab_pf, tab_pf2, tab_gate, tab_warm, tab_full;
 });
 $node_subscriber->safe_psql('postgres', q{
 	CREATE TABLE tab_pf (a int PRIMARY KEY, k int, v text);
@@ -121,6 +125,9 @@ $node_subscriber->safe_psql('postgres', q{
 	INSERT INTO tab_pf2 SELECT g, g, 'init' FROM generate_series(1, 100) g;
 	CREATE TABLE tab_gate (a int PRIMARY KEY);
 	CREATE TABLE tab_warm (a serial PRIMARY KEY);
+	CREATE TABLE tab_full (a int PRIMARY KEY, k int, v text);
+	CREATE INDEX tab_full_k ON tab_full (k);
+	INSERT INTO tab_full SELECT g, g, 'init' FROM generate_series(1, 100) g;
 	CREATE FUNCTION tab_gate_sleep() RETURNS trigger LANGUAGE plpgsql AS $$
 	BEGIN
 		PERFORM pg_sleep(3);
@@ -150,6 +157,21 @@ SKIP:
 {
 	skip 'cannot read the subscriber tserver metrics', 1 unless defined $reads_used;
 	cmp_ok($reads_used, '<', 40, "in far fewer reads than changes ($reads_used)");
+}
+
+# The same with the old row sent too (REPLICA IDENTITY FULL), so each UPDATE's
+# key is computed twice: one that keeps its key must not end the run.
+warm_up();
+$reads = tablet_reads();
+backlog(join('', map { "UPDATE tab_full SET k = k + 1000, v = 'u' WHERE a = $_;\n" } 1 .. 100));
+$reads_used = defined $reads ? tablet_reads() - $reads : undef;
+is(contents($node_subscriber, 'tab_full'), contents($node_publisher, 'tab_full'),
+	'a backlog of REPLICA IDENTITY FULL UPDATEs is applied');
+SKIP:
+{
+	skip 'cannot read the subscriber tserver metrics', 1 unless defined $reads_used;
+	cmp_ok($reads_used, '<', 40,
+		"REPLICA IDENTITY FULL: in far fewer reads than changes ($reads_used)");
 }
 
 # Changes whose rows the batch must not take from an earlier read.  Row 150 is

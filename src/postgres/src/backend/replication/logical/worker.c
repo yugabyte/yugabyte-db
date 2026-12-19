@@ -309,6 +309,7 @@
 #include "replication/yb_apply_prefetch.h"
 #include "utils/builtins.h"
 #include "utils/catcache.h"
+#include "utils/datum.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 
 #define NAPTIME_PER_CYCLE 1000	/* max sleep time between cycles (1s) */
@@ -7909,10 +7910,14 @@ yb_prefetch_run(EState *estate, LogicalRepRelMapEntry *rel, Datum first_ybctid)
 					break;
 			}
 
-			/* A stopping change may add a key: the set ends with the run. */
+			/*
+			 * A stopping change may add a key: the set ends with the run.  An
+			 * UPDATE with an old tuple computes its two keys apart, so they
+			 * are compared by value.
+			 */
 			if (newkey == (Datum) 0 || (!is_insert && key == (Datum) 0) ||
 				yb_prefetch_keyset_add(seen, RelationGetRelid(t->rel), newkey) ||
-				(key != (Datum) 0 && key != newkey &&
+				(key != (Datum) 0 && !datumIsEqual(key, newkey, false, -1) &&
 				 yb_prefetch_keyset_add(seen, RelationGetRelid(t->rel), key)))
 				stop = true;
 			else if (!is_insert)
