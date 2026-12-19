@@ -1082,6 +1082,36 @@ public class YBUniverseReconcilerTest extends FakeDBApplication {
   }
 
   @Test
+  public void testUseNodeToNodeClientCertsSpecChangeIsUniverseMismatch() throws Exception {
+    YBUniverse ybUniverse =
+        ModelFactory.createYbUniverse("test-n2n-client-certs-mismatch", defaultProvider);
+    UniverseDefinitionTaskParams taskParams =
+        ybUniverseReconciler.createTaskParams(ybUniverse, defaultCustomer.getUuid());
+    taskParams.nodeDetailsSet = new HashSet<>();
+    Universe universe = Universe.create(taskParams, defaultCustomer.getId());
+    UserIntent incomingIntent = taskParams.getPrimaryCluster().userIntent;
+    assertFalse(
+        operatorUtils.universeAndSpecMismatch(
+            defaultCustomer, universe, ybUniverse, incomingIntent, null));
+
+    // CR edits arrive as No-Op actions; without a mismatch the enable never runs.
+    ybUniverse.getSpec().setUseNodeToNodeClientCerts(true);
+    assertTrue(
+        operatorUtils.universeAndSpecMismatch(
+            defaultCustomer, universe, ybUniverse, incomingIntent, null));
+
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u ->
+                u.getUniverseDetails().getPrimaryCluster().userIntent.useNodeToNodeClientCerts =
+                    true);
+    assertFalse(
+        operatorUtils.universeAndSpecMismatch(
+            defaultCustomer, universe, ybUniverse, incomingIntent, null));
+  }
+
+  @Test
   public void testHandleEncryptionAtRestChangeSameConfigIsNoOp() throws Exception {
     String universeName = "test-ear-same-config-universe";
     YBUniverse ybUniverse = ModelFactory.createYbUniverse(universeName, defaultProvider);
