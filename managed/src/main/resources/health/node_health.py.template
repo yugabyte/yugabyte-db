@@ -2126,9 +2126,10 @@ class NodeChecker():
         has_error = len(processes) > 1
         if has_error:
             details.append(
-                "{} yb-controller-server processes are running, expected one. Stop the extra "
-                "ones: on a YBC without exclusive port binding they share the port, and backups "
-                "fail with NOT_FOUND.".format(len(processes)))
+                "{} yb-controller-server processes are running, expected one. The extra ones "
+                "run outside YBA's control, often an old binary left after a YBC upgrade (its exe "
+                "shows (deleted)). Stop them: a YBC without exclusive port binding shares its "
+                "port with them, and backups then fail with NOT_FOUND.".format(len(processes)))
             for pid, cmdline in processes:
                 start = self._check_output("ps -o lstart= -p {}".format(pid)).strip()
                 try:

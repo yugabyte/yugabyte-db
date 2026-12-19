@@ -73,11 +73,16 @@ public class HealthCheckMetrics {
 
   public static final String YNP_VERSION_METRIC = "yb_node_ynp_version";
   public static final String YNP_VERSION_SKEW_METRIC = "yb_node_ynp_version_skew";
-  // Metrics of node health checks that a runtime config can turn off. Nothing re-publishes their
-  // names once the check stops running, so they are seeded into the cleanup set instead - otherwise
-  // values written while the check was enabled outlive it by the metric TTL and keep alerting.
+  public static final String YB_CONTROLLER_PROCESS_COUNT_METRIC =
+      "yb_node_controller_process_count";
+  // Metrics of node health checks that can stop running for a whole universe: a runtime config
+  // turns the YNP checks off, and disabling YBC stops the YB-Controller process count. Nothing
+  // re-publishes their names once the check stops running, so they are seeded into the cleanup set
+  // instead - otherwise values written while the check ran outlive it by the metric TTL and keep
+  // alerting.
   public static final Set<String> RUNTIME_DISABLEABLE_CHECK_METRICS =
-      ImmutableSet.of(YNP_VERSION_METRIC, YNP_VERSION_SKEW_METRIC);
+      ImmutableSet.of(
+          YNP_VERSION_METRIC, YNP_VERSION_SKEW_METRIC, YB_CONTROLLER_PROCESS_COUNT_METRIC);
 
   public static final List<PlatformMetrics> HEALTH_CHECK_METRICS_WITHOUT_STATUS =
       ImmutableList.<PlatformMetrics>builder()
