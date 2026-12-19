@@ -157,6 +157,9 @@ class TabletServerIf : public LocalTabletServer {
 
   virtual std::shared_ptr<cdc::CDCServiceImpl> GetCDCService() const = 0;
 
+  // The tserver's copy of the master's system catalog, or nullptr when it keeps none, as on master.
+  virtual LocalCatalogCopy* local_catalog_copy() const { return nullptr; }
+
   virtual void ClearAllMetaCachesOnServer() = 0;
 
   virtual Status ClearMetacache(const std::string& namespace_id) = 0;

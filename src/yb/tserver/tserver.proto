@@ -591,6 +591,17 @@ message ReleaseObjectLockRequestPB {
   // expired lease epochs. tservers reject any further acquires with lesser
   // lease epochs for the same source tserver.
   optional uint64 ignore_lease_epochs_before = 14;
+
+  // Set by the master leader per recipient, never persisted. The recipient's copy of the system
+  // catalog must reach this safe time before the release publishes the catalog versions and
+  // unlocks; otherwise the release is answered LOCAL_CATALOG_BEHIND and the locks are kept. A copy
+  // that is not open records it as the safe time it must reach before serving reads.
+  optional fixed64 local_catalog_min_safe_time = 15;
+  // A serialized LocalCatalogChangesPB (tserver/local_catalog.proto): change pages that start at
+  // the recipient copy's last known position. Bytes, because local_catalog.proto imports this file
+  // through cdc_service.proto.
+  optional bytes local_catalog_changes = 16;
+
   // If any new field is added here. Do not forget to update
   // ReleaseRequestToPersist accordingly.
 }
@@ -598,6 +609,10 @@ message ReleaseObjectLockRequestPB {
 message ReleaseObjectLockResponsePB {
   optional TabletServerErrorPB error = 1;
   optional fixed64 propagated_hybrid_time = 2;
+  // Set in answer to a release with local_catalog_min_safe_time, when the copy is open: its
+  // position and safe time.
+  optional OpIdPB local_catalog_applied_op_id = 3;
+  optional fixed64 local_catalog_safe_time = 4;
 }
 
 message WaitForLockersMultipleRequestPB {

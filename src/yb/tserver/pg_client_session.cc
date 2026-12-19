@@ -191,6 +191,10 @@ DEFINE_test_flag(bool, pause_perform_with_packed_rows, false,
 DEFINE_test_flag(bool, pause_session_lock_after_release, false,
     "Pause after releasing session object lock.");
 
+DEFINE_test_flag(bool, drop_pg_object_lock_release, false,
+    "Do not send master the release of a transaction's global object locks when the transaction "
+    "finishes; only master's DDL verifier or lease cleanup releases them.");
+
 DEFINE_test_flag(uint64, shared_exchange_big_response_delay_ms, 0,
     "Delay before sending response that does not fit into the shared exchange buffer.");
 
@@ -5148,6 +5152,10 @@ class PgClientSession::Impl {
           ReleaseRequestFor<tserver::ReleaseObjectLockRequestPB>(
               instance_uuid(), txn_id, subtxn_id),
           deadline);
+    }
+    if (PREDICT_FALSE(FLAGS_TEST_drop_pg_object_lock_release) && !subtxn_id) {
+      LOG_WITH_PREFIX(INFO) << "Dropping the global release of the locks of txn " << txn_id;
+      return docdb::TxnBlockedTableLockRequests::kTrue;
     }
     auto release_req = std::make_shared<master::ReleaseObjectLocksGlobalRequestPB>(
         ReleaseRequestFor<master::ReleaseObjectLocksGlobalRequestPB>(

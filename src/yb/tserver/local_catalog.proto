@@ -22,6 +22,9 @@ import "yb/common/opid.proto";
 // The master leader pushes its system catalog changes to the tserver's copy of the catalog.
 service LocalCatalogService {
   rpc PushCatalogChanges(PushCatalogChangesRequestPB) returns (PushCatalogChangesResponsePB);
+
+  // For tests: reads the rows of one table of the copy at the copy's safe time.
+  rpc TEST_ReadCopyRows(TEST_ReadCopyRowsRequestPB) returns (TEST_ReadCopyRowsResponsePB);
 }
 
 message PushCatalogChangesRequestPB {
@@ -71,4 +74,21 @@ message PushCatalogChangesResponsePB {
   // DocDB safe time of the copy's own tablet.
   optional OpIdPB applied_op_id = 2;
   optional fixed64 safe_time = 3;
+}
+
+// The change pages a lock release carries to one tserver, in order. Each page has the form of a
+// push and is applied like one; the first starts at the copy's position as master last knew it.
+message LocalCatalogChangesPB {
+  repeated PushCatalogChangesRequestPB pages = 1;
+}
+
+message TEST_ReadCopyRowsRequestPB {
+  optional bytes table_id = 1;
+}
+
+message TEST_ReadCopyRowsResponsePB {
+  // One entry per row, as name=value pairs separated by ", ".
+  repeated string rows = 1;
+  // The hybrid time the rows were read at: the copy's safe time.
+  optional fixed64 read_time = 2;
 }

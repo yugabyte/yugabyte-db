@@ -162,6 +162,11 @@ message TabletServerErrorPB {
     // its stale path_id (ResolveTargetTierPathId), and re-requesting that tier re-resolves it
     // (SelectPathIdForTier) and fails here.
     STORAGE_TIER_NOT_AVAILABLE = 38;
+
+    // A lock release asked the tserver's copy of the system catalog to reach a safe time it did
+    // not reach in time. The locks are kept; the response carries the copy's position and safe
+    // time. Sent only in answer to a release that set local_catalog_min_safe_time.
+    LOCAL_CATALOG_BEHIND = 39;
   }
 
   // The error code.

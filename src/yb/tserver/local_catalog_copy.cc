@@ -18,12 +18,19 @@
 #include "yb/cdc/cdc_service.pb.h"
 
 #include "yb/common/constants.h"
+#include "yb/common/ql_value.h"
+#include "yb/common/schema.h"
 #include "yb/common/wire_protocol.h"
 
+#include "yb/docdb/ql_rowwise_iterator_interface.h"
+
+#include "yb/dockv/reader_projection.h"
 
 #include "yb/master/master_admin.pb.h"
 #include "yb/master/master_admin.proxy.h"
 #include "yb/master/sys_catalog_constants.h"
+
+#include "yb/qlexpr/ql_expr.h"
 
 #include "yb/rpc/lightweight_message.h"
 #include "yb/rpc/rpc_controller.h"
@@ -32,6 +39,8 @@
 #include "yb/server/server_base.proxy.h"
 
 #include "yb/tablet/operations/change_metadata_operation.h"
+#include "yb/tablet/tablet.h"
+#include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_peer.h"
 #include "yb/tablet/write_query.h"
 
@@ -44,11 +53,13 @@
 #include "yb/util/async_util.h"
 #include "yb/util/flags.h"
 #include "yb/util/logging.h"
+#include "yb/util/mem_tracker.h"
 #include "yb/util/metrics.h"
 #include "yb/util/random_util.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 #include "yb/util/thread.h"
+#include "yb/util/threadpool.h"
 
 DEFINE_RUNTIME_uint32(local_catalog_bootstrap_retry_max_backoff_ms, 30000,
     "Upper bound of the jittered backoff between attempts to bootstrap the tserver's copy of the "
@@ -60,6 +71,17 @@ DEFINE_RUNTIME_uint32(local_catalog_master_rpc_timeout_ms, 30000,
 
 DEFINE_RUNTIME_uint32(local_catalog_apply_write_timeout_ms, 60000,
     "Timeout for one write of pushed records into the tserver-local catalog copy.");
+
+DEFINE_RUNTIME_uint32(local_catalog_release_apply_wait_ms, 500,
+    "How long an object lock release waits for the tserver's copy of the system catalog to reach "
+    "the release's safe time before it answers that the copy is behind and keeps its locks.");
+
+DEFINE_test_flag(bool, local_catalog_pause_applier, false,
+    "Pause the applier of the tserver's copy of the system catalog before each task until the "
+    "flag is cleared.");
+
+DEFINE_test_flag(bool, local_catalog_record_queued_release_pages, false,
+    "Record the number of pages and bytes of each release whose pages the copy queues.");
 
 DEFINE_test_flag(bool, local_catalog_inject_apply_error, false,
     "Make every ApplyBatch call return an error, for testing.");
@@ -94,6 +116,14 @@ METRIC_DEFINE_counter(server, local_catalog_apply_batches,
 METRIC_DEFINE_counter(server, local_catalog_apply_errors,
     "Local catalog apply errors", yb::MetricUnit::kOperations,
     "Number of ApplyBatch failures on the tserver's local catalog copy.");
+METRIC_DEFINE_gauge_uint64(server, local_catalog_safe_time_micros,
+    "Local catalog safe time", yb::MetricUnit::kMicroseconds,
+    "Physical microseconds of the safe time of the tserver's copy of the system catalog: the copy "
+    "holds every catalog transaction committed at or before it. 0 while the copy has none.");
+METRIC_DEFINE_counter(server, local_catalog_release_behind,
+    "Local catalog releases behind", yb::MetricUnit::kRequests,
+    "Object lock releases answered that the tserver's copy of the system catalog had not reached "
+    "their safe time in time. Their locks were kept.");
 METRIC_DEFINE_gauge_uint64(server, local_catalog_apply_safe_time_lag_ms,
     "Local catalog apply safe time lag", yb::MetricUnit::kMilliseconds,
     "Milliseconds between the wall clock and the safe time the tserver's local catalog copy "
@@ -122,7 +152,9 @@ struct LocalCatalogCopy::Metrics {
         apply_batches(METRIC_local_catalog_apply_batches.Instantiate(entity)),
         apply_errors(METRIC_local_catalog_apply_errors.Instantiate(entity)),
         apply_safe_time_lag_ms(
-            METRIC_local_catalog_apply_safe_time_lag_ms.Instantiate(entity, 0)) {}
+            METRIC_local_catalog_apply_safe_time_lag_ms.Instantiate(entity, 0)),
+        safe_time_micros(METRIC_local_catalog_safe_time_micros.Instantiate(entity, 0)),
+        release_behind(METRIC_local_catalog_release_behind.Instantiate(entity)) {}
 
   scoped_refptr<AtomicGauge<int64_t>> state;
   scoped_refptr<Counter> bootstraps;
@@ -130,11 +162,105 @@ struct LocalCatalogCopy::Metrics {
   scoped_refptr<Counter> apply_batches;
   scoped_refptr<Counter> apply_errors;
   scoped_refptr<AtomicGauge<uint64_t>> apply_safe_time_lag_ms;
+  scoped_refptr<AtomicGauge<uint64_t>> safe_time_micros;
+  scoped_refptr<Counter> release_behind;
 };
+
+struct LocalCatalogCopy::ApplyWait {
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::optional<Status> status GUARDED_BY(mutex);
+
+  void Set(const Status& value) {
+    {
+      std::lock_guard lock(mutex);
+      if (status) {
+        return;
+      }
+      status = value;
+    }
+    cv.notify_all();
+  }
+
+  // Returns nullopt if the deadline passes first.
+  // NO_THREAD_SAFETY_ANALYSIS: the analysis does not track std::unique_lock.
+  std::optional<Status> WaitUntil(CoarseTimePoint deadline) NO_THREAD_SAFETY_ANALYSIS {
+    std::unique_lock lock(mutex);
+    auto ready = [this]() NO_THREAD_SAFETY_ANALYSIS { return status.has_value(); };
+    if (deadline == CoarseTimePoint::max()) {
+      cv.wait(lock, ready);
+    } else if (!cv.wait_until(lock, deadline, ready)) {
+      return std::nullopt;
+    }
+    return *status;
+  }
+};
+
+// A push owned by its applier task, which can outlive the RPCs that waited for it.
+struct LocalCatalogCopy::PushTask {
+  PushCatalogChangesRequestPB req;
+  PushCatalogChangesResponsePB resp;
+  std::shared_ptr<ApplyWait> wait = std::make_shared<ApplyWait>();
+  ScopedTrackedConsumption consumption;
+};
+
+namespace {
+
+// Answers the wait of a task that the applier drops at shutdown without running it.
+class ApplyAnswerer {
+ public:
+  explicit ApplyAnswerer(std::function<void(const Status&)> answer) : answer_(std::move(answer)) {}
+
+  ~ApplyAnswerer() {
+    if (answer_) {
+      answer_(STATUS(ServiceUnavailable, "The local catalog copy is shutting down"));
+    }
+  }
+
+  void Answer(const Status& status) {
+    if (answer_) {
+      answer_(status);
+      answer_ = nullptr;
+    }
+  }
+
+ private:
+  std::function<void(const Status&)> answer_;
+};
+
+// The time to stop waiting for the applier so that the answer reaches the caller by its deadline.
+CoarseTimePoint PushWaitDeadline(CoarseTimePoint deadline) {
+  if (deadline == CoarseTimePoint::max()) {
+    return deadline;
+  }
+  const auto now = CoarseMonoClock::Now();
+  if (deadline <= now) {
+    return now;
+  }
+  const CoarseDuration slack = std::max<CoarseDuration>(1s, (deadline - now) / 5);
+  return deadline - slack;
+}
+
+// Runs a function when destroyed: after the applier runs the task holding it, or drops it.
+class RunOnDestroy {
+ public:
+  explicit RunOnDestroy(std::function<void()> fn) : fn_(std::move(fn)) {}
+  ~RunOnDestroy() { fn_(); }
+
+ private:
+  std::function<void()> fn_;
+};
+
+}  // namespace
 
 LocalCatalogCopy::LocalCatalogCopy(TabletServer* server, TSTabletManager* tablet_manager)
     : server_(server), tablet_manager_(tablet_manager),
-      metrics_(std::make_unique<Metrics>(server->metric_entity())) {}
+      metrics_(std::make_unique<Metrics>(server->metric_entity())),
+      queued_changes_mem_tracker_(MemTracker::FindOrCreateTracker(
+          -1 /* byte_limit */, "LocalCatalogQueuedChanges", server->mem_tracker())) {
+  CHECK_OK(ThreadPoolBuilder("local_catalog_apply").set_max_threads(1).Build(&apply_pool_));
+  apply_token_ = apply_pool_->NewToken(ThreadPool::ExecutionMode::SERIAL);
+}
 
 LocalCatalogCopy::~LocalCatalogCopy() {
   CompleteShutdown();
@@ -159,9 +285,14 @@ void LocalCatalogCopy::StartShutdown() {
     peer = std::move(peer_);
     peer_ = nullptr;
   }
-  stop_cv_.notify_all();
+  NotifyAll();
   if (finder_) {
     finder_->Shutdown();
+  }
+  // The task applying finishes on a live peer and answers while the messenger still runs; queued
+  // tasks answer ServiceUnavailable.
+  if (!apply_token_shut_down_.exchange(true)) {
+    apply_token_->Shutdown();
   }
   if (peer) {
     if (peer->StartShutdown(tablet::DisableFlushOnShutdown::kFalse, tablet::AbortOps::kTrue)) {
@@ -195,11 +326,151 @@ void LocalCatalogCopy::CompleteShutdown() {
       opened_later->CompleteShutdown();
     }
   }
+  apply_pool_->Shutdown();
+}
+
+Status LocalCatalogCopy::HandlePush(
+    const PushCatalogChangesRequestPB& req, PushCatalogChangesResponsePB* resp,
+    CoarseTimePoint deadline) {
+  {
+    std::lock_guard lock(mutex_);
+    switch (state_) {
+      case LocalCatalogCopyState::kAbsent: [[fallthrough]];
+      case LocalCatalogCopyState::kBootstrapping:
+        resp->set_code(PushCatalogChangesResponsePB::BOOTSTRAPPING);
+        OpId(0, 0).ToPB(resp->mutable_applied_op_id());
+        return Status::OK();
+      case LocalCatalogCopyState::kStopped:
+        return STATUS(ServiceUnavailable, "The local catalog copy is shutting down");
+      case LocalCatalogCopyState::kOpen:
+        break;
+    }
+
+    if (req.has_leader_term() && req.leader_term() > newest_seen_leader_term_) {
+      newest_seen_leader_term_ = req.leader_term();
+    }
+
+    if (req.reseed_required()) {
+      // A reseed from a term lower than the highest seen is from a stale leader; ignore it.
+      if (req.has_leader_term() && req.leader_term() < newest_seen_leader_term_) {
+        FillAnswer(PushCatalogChangesResponsePB::OK, resp);
+        return Status::OK();
+      }
+      // Set state directly without calling SetState, which would deadlock by re-acquiring mutex_.
+      state_ = LocalCatalogCopyState::kBootstrapping;
+      metrics_->state->set_value(static_cast<int64_t>(state_));
+      reseed_ = true;
+      OpId(0, 0).ToPB(resp->mutable_applied_op_id());
+      resp->set_code(PushCatalogChangesResponsePB::OK);
+    }
+  }
+  if (req.reseed_required()) {
+    NotifyAll();
+    return Status::OK();
+  }
+
+  // The master resends a push its RPC timed out on. One equal to a push still queued waits for
+  // that push instead of queueing another copy.
+  const PushKey key(
+      OpId::FromPB(req.from_op_id()), OpId::FromPB(req.to_op_id()),
+      req.has_safe_time() ? req.safe_time() : 0);
+  auto task = std::make_shared<PushTask>();
+  bool queued;
+  {
+    std::lock_guard lock(mutex_);
+    auto it = queued_pushes_.find(key);
+    queued = it != queued_pushes_.end();
+    if (queued) {
+      task = it->second;
+    } else {
+      queued_pushes_.emplace(key, task);
+    }
+  }
+  if (!queued) {
+    task->req = req;
+    task->consumption = ScopedTrackedConsumption(
+        queued_changes_mem_tracker_, task->req.SpaceUsedLong());
+    auto dequeue = std::make_shared<RunOnDestroy>([this, key, task_ptr = task.get()] {
+      std::lock_guard lock(mutex_);
+      auto it = queued_pushes_.find(key);
+      if (it != queued_pushes_.end() && it->second.get() == task_ptr) {
+        queued_pushes_.erase(it);
+      }
+    });
+    RETURN_NOT_OK(SubmitToApplier(
+        [this, task, dequeue] { return ApplyPushOnApplier(task->req, &task->resp); },
+        task->wait));
+  }
+  auto status = task->wait->WaitUntil(PushWaitDeadline(deadline));
+  if (status) {
+    RETURN_NOT_OK(*status);
+    if (!queued) {
+      *resp = task->resp;
+      return Status::OK();
+    }
+  }
+  std::lock_guard lock(mutex_);
+  switch (state_) {
+    case LocalCatalogCopyState::kAbsent: [[fallthrough]];
+    case LocalCatalogCopyState::kBootstrapping:
+      resp->set_code(PushCatalogChangesResponsePB::BOOTSTRAPPING);
+      OpId(0, 0).ToPB(resp->mutable_applied_op_id());
+      return Status::OK();
+    case LocalCatalogCopyState::kStopped:
+      return STATUS(ServiceUnavailable, "The local catalog copy is shutting down");
+    case LocalCatalogCopyState::kOpen:
+      break;
+  }
+  if (!status) {
+    FillAnswer(PushCatalogChangesResponsePB::GAP, resp);
+    return Status::OK();
+  }
+  // Answered as if applied after the equal push it waited for: OK when that push took the copy
+  // past it, or it starts at the position; GAP when it no longer starts at the position.
+  const auto& from_op_id = std::get<0>(key);
+  const auto& to_op_id = std::get<1>(key);
+  FillAnswer(
+      to_op_id.index < applied_op_id_.index || from_op_id == applied_op_id_
+          ? PushCatalogChangesResponsePB::OK
+          : PushCatalogChangesResponsePB::GAP,
+      resp);
+  return Status::OK();
+}
+
+Status LocalCatalogCopy::SubmitToApplier(
+    std::function<Status()> task, std::shared_ptr<ApplyWait> wait) {
+  auto answerer = std::make_shared<ApplyAnswerer>(
+      wait ? std::function<void(const Status&)>([wait](const Status& status) { wait->Set(status); })
+           : std::function<void(const Status&)>());
+  return apply_token_->SubmitFunc([this, task = std::move(task), answerer] {
+    PauseWhile(FLAGS_TEST_local_catalog_pause_applier, "applier");
+    answerer->Answer(task());
+  });
+}
+
+void LocalCatalogCopy::FillAnswer(
+    PushCatalogChangesResponsePB::Code code, PushCatalogChangesResponsePB* resp) {
+  applied_op_id_.ToPB(resp->mutable_applied_op_id());
+  if (safe_time_.is_valid()) {
+    resp->set_safe_time(safe_time_.ToUint64());
+  }
+  resp->set_code(code);
+}
+
+void LocalCatalogCopy::SetSafeTime(HybridTime safe_time) {
+  safe_time_ = safe_time;
+  metrics_->safe_time_micros->set_value(
+      safe_time.is_valid() ? safe_time.GetPhysicalValueMicros() : 0);
+}
+
+void LocalCatalogCopy::NotifyAll() {
+  stop_cv_.notify_all();
+  safe_time_cv_.notify_all();
 }
 
 // NO_THREAD_SAFETY_ANALYSIS: uses unique_lock with explicit unlock/relock, which the analysis
 // does not track correctly.
-Status LocalCatalogCopy::HandlePush(
+Status LocalCatalogCopy::ApplyPushOnApplier(
     const PushCatalogChangesRequestPB& req, PushCatalogChangesResponsePB* resp)
     NO_THREAD_SAFETY_ANALYSIS {
   std::unique_lock lock(mutex_);
@@ -215,31 +486,6 @@ Status LocalCatalogCopy::HandlePush(
       break;
   }
 
-  if (req.has_leader_term() && req.leader_term() > newest_seen_leader_term_) {
-    newest_seen_leader_term_ = req.leader_term();
-  }
-
-  if (req.reseed_required()) {
-    // A reseed from a term lower than the highest seen is from a stale leader; ignore it.
-    if (req.has_leader_term() && req.leader_term() < newest_seen_leader_term_) {
-      applied_op_id_.ToPB(resp->mutable_applied_op_id());
-      if (safe_time_.is_valid()) {
-        resp->set_safe_time(safe_time_.ToUint64());
-      }
-      resp->set_code(PushCatalogChangesResponsePB::OK);
-      return Status::OK();
-    }
-    // Set state directly without calling SetState, which would deadlock by re-acquiring mutex_.
-    state_ = LocalCatalogCopyState::kBootstrapping;
-    metrics_->state->set_value(static_cast<int64_t>(state_));
-    reseed_ = true;
-    lock.unlock();
-    stop_cv_.notify_all();
-    OpId(0, 0).ToPB(resp->mutable_applied_op_id());
-    resp->set_code(PushCatalogChangesResponsePB::OK);
-    return Status::OK();
-  }
-
   const auto to_op_id = OpId::FromPB(req.to_op_id());
   const auto from_op_id = OpId::FromPB(req.from_op_id());
 
@@ -247,27 +493,20 @@ Status LocalCatalogCopy::HandlePush(
   // When to_op_id == applied_op_id_ the master may be sending a safe-time-only empty batch;
   // fall through to the apply path so safe_time_ advances.
   if (to_op_id.index < applied_op_id_.index) {
-    applied_op_id_.ToPB(resp->mutable_applied_op_id());
-    if (safe_time_.is_valid()) {
-      resp->set_safe_time(safe_time_.ToUint64());
-    }
-    resp->set_code(PushCatalogChangesResponsePB::OK);
+    FillAnswer(PushCatalogChangesResponsePB::OK, resp);
     return Status::OK();
   }
 
+  // Batches are applied one at a time, so one that does not start at the position was overtaken,
+  // or was built from a position the copy has not reached.
   if (from_op_id != applied_op_id_) {
-    applied_op_id_.ToPB(resp->mutable_applied_op_id());
-    if (safe_time_.is_valid()) {
-      resp->set_safe_time(safe_time_.ToUint64());
-    }
-    resp->set_code(PushCatalogChangesResponsePB::GAP);
+    FillAnswer(PushCatalogChangesResponsePB::GAP, resp);
     return Status::OK();
   }
 
-  // Snapshot the peer and position. After re-locking we verify the position is unchanged: if a
-  // reseed completed mid-apply, ThreadMain would have reset applied_op_id_ to OpId(), which
-  // differs from the snapshot, and we return ServiceUnavailable instead of advancing past a
-  // batch that was written to the now-abandoned peer.
+  // After re-locking the position is verified unchanged: if a reseed completed mid-apply,
+  // ThreadMain would have reset applied_op_id_ to OpId(), and the batch, written to the abandoned
+  // peer, must not advance it.
   const auto snapshot_applied = applied_op_id_;
   auto peer = peer_;
   lock.unlock();
@@ -291,20 +530,150 @@ Status LocalCatalogCopy::HandlePush(
   if (req.has_safe_time()) {
     const auto batch_safe_time = HybridTime(req.safe_time());
     if (!safe_time_.is_valid() || batch_safe_time > safe_time_) {
-      safe_time_ = batch_safe_time;
+      SetSafeTime(batch_safe_time);
     }
     const auto now_us = server_->Clock()->Now().GetPhysicalValueMicros();
     const auto safe_time_us = safe_time_.GetPhysicalValueMicros();
     const uint64_t lag_ms = now_us > safe_time_us ? (now_us - safe_time_us) / 1000 : 0;
     metrics_->apply_safe_time_lag_ms->set_value(lag_ms);
   }
-
-  applied_op_id_.ToPB(resp->mutable_applied_op_id());
-  if (safe_time_.is_valid()) {
-    resp->set_safe_time(safe_time_.ToUint64());
-  }
-  resp->set_code(PushCatalogChangesResponsePB::OK);
+  FillAnswer(PushCatalogChangesResponsePB::OK, resp);
+  lock.unlock();
+  safe_time_cv_.notify_all();
   return Status::OK();
+}
+
+// NO_THREAD_SAFETY_ANALYSIS: the wait uses std::unique_lock, which the analysis does not track.
+LocalCatalogGateResult LocalCatalogCopy::GateRelease(
+    HybridTime min_safe_time, const std::string& pages, CoarseTimePoint deadline)
+    NO_THREAD_SAFETY_ANALYSIS {
+  auto reached = [this, min_safe_time]() REQUIRES(mutex_) {
+    return safe_time_.is_valid() && safe_time_ >= min_safe_time;
+  };
+  {
+    std::lock_guard lock(mutex_);
+    // TODO: a copy that is not open passes the gate; once reads come from the copy, it must not
+    // serve reads below the release's min_safe_time.
+    if (state_ != LocalCatalogCopyState::kOpen) {
+      return LocalCatalogGateResult::kPass;
+    }
+    if (reached()) {
+      return LocalCatalogGateResult::kPass;
+    }
+  }
+
+  if (!pages.empty()) {
+    auto changes = std::make_shared<LocalCatalogChangesPB>();
+    if (!changes->ParseFromString(pages)) {
+      LOG_WITH_PREFIX(WARNING) << "Cannot parse the system catalog pages of an object lock release";
+    } else if (changes->pages_size() > 0) {
+      // A retried release carries pages from the position the master last learned. While the
+      // copy has not moved, they repeat pages already queued, unless a later certificate let them
+      // reach further.
+      const auto& last = changes->pages(changes->pages_size() - 1);
+      QueuedReleasePages entry {
+        .id = 0,
+        .from = OpId::FromPB(changes->pages(0).from_op_id()),
+        .to = OpId::FromPB(last.to_op_id()),
+        .safe_time = last.has_safe_time() ? HybridTime(last.safe_time()) : HybridTime::kInvalid,
+      };
+      bool covered = false;
+      {
+        std::lock_guard lock(mutex_);
+        for (const auto& queued : queued_release_pages_) {
+          if (!queued.superseded && queued.from == entry.from &&
+              queued.to.index >= entry.to.index &&
+              (!entry.safe_time.is_valid() ||
+               (queued.safe_time.is_valid() && queued.safe_time >= entry.safe_time))) {
+            covered = true;
+            break;
+          }
+        }
+        if (!covered) {
+          for (auto& queued : queued_release_pages_) {
+            if (queued.from == entry.from) {
+              queued.superseded = true;
+            }
+          }
+          entry.id = ++next_release_pages_id_;
+          queued_release_pages_.push_back(entry);
+          if (FLAGS_TEST_local_catalog_record_queued_release_pages) {
+            size_t bytes = 0;
+            for (const auto& page : changes->pages()) {
+              bytes += page.ByteSizeLong();
+            }
+            TEST_queued_release_pages_.emplace_back(changes->pages_size(), bytes);
+          }
+        }
+      }
+      if (!covered) {
+        auto consumption = std::make_shared<ScopedTrackedConsumption>(
+            queued_changes_mem_tracker_, pages.size());
+        auto dequeue = std::make_shared<RunOnDestroy>([this, id = entry.id] {
+          std::lock_guard lock(mutex_);
+          std::erase_if(queued_release_pages_, [id](const auto& queued) {
+            return queued.id == id;
+          });
+        });
+        // Not waited for here: the wait below is on the safe time, which a push can also advance.
+        auto apply = [this, changes, consumption, dequeue, id = entry.id]() -> Status {
+          {
+            std::lock_guard lock(mutex_);
+            auto it = std::find_if(
+                queued_release_pages_.begin(), queued_release_pages_.end(),
+                [id](const auto& queued) { return queued.id == id; });
+            if (it != queued_release_pages_.end() && it->superseded) {
+              return Status::OK();
+            }
+          }
+          for (const auto& page : changes->pages()) {
+            PushCatalogChangesResponsePB resp;
+            auto status = ApplyPushOnApplier(page, &resp);
+            if (!status.ok()) {
+              LOG_WITH_PREFIX(WARNING)
+                  << "Cannot apply the system catalog page of a release from "
+                  << OpId::FromPB(page.from_op_id()) << " to " << OpId::FromPB(page.to_op_id())
+                  << ": " << status;
+              return status;
+            }
+          }
+          return Status::OK();
+        };
+        auto status = SubmitToApplier(std::move(apply), /* wait= */ nullptr);
+        WARN_NOT_OK(status, LogPrefix() + "Cannot queue the system catalog pages of a release");
+      }
+    }
+  }
+
+  const auto wait_deadline = std::min(
+      deadline, CoarseMonoClock::Now() + FLAGS_local_catalog_release_apply_wait_ms * 1ms);
+  std::unique_lock lock(mutex_);
+  safe_time_cv_.wait_until(lock, wait_deadline, [this, &reached]() NO_THREAD_SAFETY_ANALYSIS {
+    return state_ != LocalCatalogCopyState::kOpen || reached();
+  });
+  if (state_ != LocalCatalogCopyState::kOpen) {
+    return LocalCatalogGateResult::kPass;
+  }
+  if (reached()) {
+    return LocalCatalogGateResult::kPass;
+  }
+  metrics_->release_behind->Increment();
+  VLOG_WITH_PREFIX(1) << "Copy at " << applied_op_id_ << " with safe time " << safe_time_
+                      << " is behind a release at " << min_safe_time;
+  return LocalCatalogGateResult::kBehind;
+}
+
+std::optional<std::pair<OpId, HybridTime>> LocalCatalogCopy::OpenPosition() const {
+  std::lock_guard lock(mutex_);
+  if (state_ != LocalCatalogCopyState::kOpen) {
+    return std::nullopt;
+  }
+  return std::make_pair(applied_op_id_, safe_time_);
+}
+
+std::vector<std::pair<int, size_t>> LocalCatalogCopy::TEST_queued_release_pages() const {
+  std::lock_guard lock(mutex_);
+  return TEST_queued_release_pages_;
 }
 
 LocalCatalogCopyState LocalCatalogCopy::state() const {
@@ -327,18 +696,59 @@ tablet::TabletPeerPtr LocalCatalogCopy::TEST_tablet_peer() const {
   return peer_;
 }
 
+Result<std::pair<std::vector<std::string>, HybridTime>> LocalCatalogCopy::TEST_ReadCopyRows(
+    const std::string& table_id) const {
+  tablet::TabletPeerPtr peer;
+  HybridTime read_time;
+  {
+    std::lock_guard lock(mutex_);
+    SCHECK_EQ(
+        state_, LocalCatalogCopyState::kOpen, IllegalState, "The local catalog copy is not open");
+    SCHECK(safe_time_.is_valid(), IllegalState, "The local catalog copy has no safe time");
+    peer = peer_;
+    read_time = safe_time_;
+  }
+  auto tablet = VERIFY_RESULT(peer->shared_tablet());
+  RETURN_NOT_OK(tablet->SafeTime(
+      tablet::RequireLease::kFalse, read_time,
+      CoarseMonoClock::Now() + MasterRpcTimeout().ToSteadyDuration()));
+  auto table_info = VERIFY_RESULT(tablet->metadata()->GetTableInfo(table_id));
+  const auto& schema = table_info->schema();
+  dockv::ReaderProjection projection(schema);
+  auto iter = VERIFY_RESULT(tablet->NewRowIterator(
+      projection, ReadHybridTime::SingleTime(read_time), table_id));
+  std::vector<std::string> rows;
+  qlexpr::QLTableRow row;
+  while (VERIFY_RESULT(iter->FetchNext(&row))) {
+    std::string text;
+    for (size_t i = 0; i != schema.num_columns(); ++i) {
+      const auto& column = schema.column(i);
+      auto value = row.GetValue(schema.column_id(i));
+      if (!text.empty()) {
+        text += ", ";
+      }
+      text += column.name() + "=" + (value ? value->get().ShortDebugString() : "null");
+    }
+    rows.push_back(std::move(text));
+  }
+  return std::make_pair(std::move(rows), read_time);
+}
+
 std::string LocalCatalogCopy::LogPrefix() const {
   return Format(
       "T $0 P $1 [local catalog copy]: ", kLocalCatalogTabletId, server_->permanent_uuid());
 }
 
 void LocalCatalogCopy::SetState(LocalCatalogCopyState state) {
-  std::lock_guard lock(mutex_);
-  if (state_ == LocalCatalogCopyState::kStopped) {
-    return;
+  {
+    std::lock_guard lock(mutex_);
+    if (state_ == LocalCatalogCopyState::kStopped) {
+      return;
+    }
+    state_ = state;
+    metrics_->state->set_value(static_cast<int64_t>(state));
   }
-  state_ = state;
-  metrics_->state->set_value(static_cast<int64_t>(state));
+  safe_time_cv_.notify_all();
 }
 
 bool LocalCatalogCopy::WaitUnlessStopped(MonoDelta delay) {
@@ -399,7 +809,7 @@ void LocalCatalogCopy::ThreadMain() {
       reseed_ = false;
       old_peer = std::move(peer_);
       applied_op_id_ = OpId();
-      safe_time_ = HybridTime::kInvalid;
+      SetSafeTime(HybridTime::kInvalid);
       // newest_seen_leader_term_ is intentionally kept: a reseed never lowers the
       // high-water mark, so a delayed reseed from the same stale leader cannot
       // re-trigger a reseed after the new bootstrap completes.
@@ -465,7 +875,7 @@ Status LocalCatalogCopy::DoBootstrapAndOpen(tablet::TabletPeerPtr* peer) {
   {
     std::lock_guard lock(mutex_);
     applied_op_id_ = applied_op_id;
-    safe_time_ = HybridTime::kInvalid;
+    SetSafeTime(HybridTime::kInvalid);
   }
   LOG_WITH_PREFIX(INFO) << "Opened the local catalog copy at " << applied_op_id;
 

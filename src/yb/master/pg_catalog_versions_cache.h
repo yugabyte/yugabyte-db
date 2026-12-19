@@ -109,6 +109,10 @@ class PgCatalogVersionsCache {
       DbOidToCatalogVersionMap* versions, uint64_t* fingerprint,
       HybridTime* read_ht = nullptr) const EXCLUDES(mutex_);
 
+  // The fingerprint of the cached versions, or nullopt before the first Install(), when GetAll()
+  // returns false.
+  std::optional<uint64_t> Fingerprint() const EXCLUDES(mutex_);
+
   // Copies out one database's cached versions. Returns false before the first Install(), after a
   // Reset(), or when the database is absent; the outputs are untouched in all three cases.
   bool GetForDb(uint32_t db_oid, uint64_t* catalog_version, uint64_t* last_breaking_version) const

@@ -15649,9 +15649,17 @@ bool CatalogManager::RefreshPgCatalogVersionCache() {
     VLOG_WITH_FUNC(2) << "Refreshed " << messages->size() << " catalog inval messages in memory";
     messages_to_install = std::move(messages);
   }
+  // A DDL that bumps a version without an object lock release, such as an autonomous DDL, reaches
+  // the tserver copies of the catalog through a push cycle requested here.
+  auto pusher = sys_catalog_pusher();
+  const auto previous_fingerprint =
+      pusher ? pg_catalog_versions_cache_.Fingerprint() : std::nullopt;
   const bool installed = pg_catalog_versions_cache_.Install(
       generation, read_ht, std::move(versions), fingerprint, update_messages,
       std::move(messages_to_install));
+  if (installed && previous_fingerprint && *previous_fingerprint != fingerprint) {
+    pusher->RequestCycle();
+  }
   LOG_IF(INFO, PREDICT_FALSE(FLAGS_TEST_log_catalog_version_cache_events))
       << "RefreshPgCatalogVersionCache: cache refreshed, installed: " << installed;
 
