@@ -150,9 +150,11 @@ yb_progress_key_slot(Relation rel, ReplOriginId roident)
 }
 
 /*
- * Reads the progress persisted for roident, in the current transaction.
- * Returns false when there is none, including when the table does not exist:
- * then nothing can have been persisted.
+ * Reads the progress persisted for roident, in the current transaction, into
+ * *remote_lsn, which is InvalidXLogRecPtr when there is none.  Returns false,
+ * leaving *remote_lsn unset, when this node does not persist origin progress
+ * (subscriptions are disabled or the table does not exist): progress then
+ * lives in memory only.
  */
 bool
 YbReadOriginProgress(ReplOriginId roident, XLogRecPtr *remote_lsn)
@@ -160,16 +162,14 @@ YbReadOriginProgress(ReplOriginId roident, XLogRecPtr *remote_lsn)
 	Relation	rel = yb_progress_relation(true /* missing_ok */ );
 	TupleTableSlot *slot;
 	HeapTuple	tuple = NULL;
-	bool		found;
 
-	*remote_lsn = InvalidXLogRecPtr;
 	if (!rel)
 		return false;
 
+	*remote_lsn = InvalidXLogRecPtr;
 	slot = yb_progress_key_slot(rel, roident);
 	ExecStoreVirtualTuple(slot);
-	found = YbFetchHeapTuple(rel, YBCComputeYBTupleIdFromSlot(rel, slot), &tuple);
-	if (found)
+	if (YbFetchHeapTuple(rel, YBCComputeYBTupleIdFromSlot(rel, slot), &tuple))
 	{
 		bool		isnull;
 
@@ -178,7 +178,7 @@ YbReadOriginProgress(ReplOriginId roident, XLogRecPtr *remote_lsn)
 		heap_freetuple(tuple);
 	}
 	ExecDropSingleTupleTableSlot(slot);
-	return found;
+	return true;
 }
 
 /*
