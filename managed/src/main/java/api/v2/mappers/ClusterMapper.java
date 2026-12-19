@@ -19,7 +19,9 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
+import org.apache.commons.collections4.CollectionUtils;
 import org.mapstruct.AfterMapping;
 import org.mapstruct.BeanMapping;
 import org.mapstruct.InheritInverseConfiguration;
@@ -66,6 +68,21 @@ public interface ClusterMapper {
   // null check is required here to avoid overwriting the auto generated uuid with null
   @Mapping(target = "uuid", nullValueCheckStrategy = NullValueCheckStrategy.ALWAYS)
   Cluster toV1Cluster(ClusterSpec clusterSpec);
+
+  // With partitions, num_nodes is read-only in v2: the partition placements are the source of
+  // truth, so a client-sent value (or the one left from before an edit) is overwritten.
+  @AfterMapping
+  default void setNumNodesFromPartitions(@MappingTarget Cluster v1Cluster) {
+    if (v1Cluster.userIntent == null || CollectionUtils.isEmpty(v1Cluster.getPartitions())) {
+      return;
+    }
+    v1Cluster.userIntent.numNodes =
+        v1Cluster.getPartitions().stream()
+            .map(UniverseDefinitionTaskParams.PartitionInfo::getPlacement)
+            .filter(Objects::nonNull)
+            .mapToInt(PlacementInfoUtil::getNodeCountInPlacement)
+            .sum();
+  }
 
   @Mapping(target = ".", source = "userIntent")
   ClusterInfo toV2ClusterInfo(Cluster v1Cluster);
