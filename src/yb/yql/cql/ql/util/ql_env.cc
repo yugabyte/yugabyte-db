@@ -30,6 +30,8 @@
 
 #include "yb/common/ql_type.h"
 
+#include "yb/master/master_ddl.pb.h"
+
 #include "yb/util/result.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
@@ -206,6 +208,19 @@ Status QLEnv::GrantRevokePermission(client::GrantRevokeStatementType statement_t
 
 //------------------------------------------------------------------------------------------------
 Status QLEnv::CreateKeyspace(const std::string& keyspace_name) {
+  // A new keyspace name cannot contain '/'. One that already exists still reports AlreadyPresent,
+  // so CREATE KEYSPACE IF NOT EXISTS keeps working for it.
+  if (keyspace_name.find('/') != std::string::npos) {
+    master::GetNamespaceInfoResponsePB resp;
+    const auto s = client_->GetNamespaceInfo(keyspace_name, YQLDatabase::YQL_DATABASE_CQL, &resp);
+    if (s.ok()) {
+      return STATUS_FORMAT(AlreadyPresent, "Keyspace '$0' already exists", keyspace_name);
+    }
+    if (!s.IsNotFound()) {
+      return s;
+    }
+    return STATUS_FORMAT(InvalidArgument, "\"$0\" is not a valid keyspace name", keyspace_name);
+  }
   return client_->CreateNamespace(keyspace_name, YQLDatabase::YQL_DATABASE_CQL, CurrentRoleName());
 }
 

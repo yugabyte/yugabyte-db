@@ -13,6 +13,8 @@
 //
 //--------------------------------------------------------------------------------------------------
 
+#include "yb/client/client.h"
+
 #include "yb/common/ql_value.h"
 
 #include "yb/gutil/dynamic_annotations.h"
@@ -131,6 +133,35 @@ TEST_F(TestQLKeyspace, TestQLCreateKeyspaceSimple) {
   LOG(INFO) << "Exec SQL: " << CreateKeyspaceStmt("ks1 AUTHORIZATION user1;");
   EXEC_INVALID_STMT_WITH_ERROR(CreateKeyspaceStmt("ks1 AUTHORIZATION user1;"),
       "Feature Not Supported");
+}
+
+TEST_F(TestQLKeyspace, TestQLCreateKeyspaceNameWithSlash) {
+  // Init the simulated cluster.
+  ASSERT_NO_FATALS(CreateSimulatedCluster());
+
+  // Get an available processor.
+  TestQLProcessor *processor = GetQLProcessor();
+
+  const string slash_name = "\"a/b\"";
+  const string error = "Invalid Request. \"a/b\" is not a valid keyspace name";
+
+  EXEC_INVALID_STMT_WITH_ERROR(CreateKeyspaceStmt(slash_name), error);
+  EXEC_INVALID_STMT_WITH_ERROR(CreateKeyspaceIfNotExistsStmt(slash_name), error);
+  EXEC_INVALID_STMT_WITH_ERROR(CreateSchemaStmt(slash_name), error);
+  EXEC_INVALID_STMT_WITH_ERROR(CreateSchemaIfNotExistsStmt(slash_name), error);
+
+  // Other quoted names are still accepted.
+  const string quoted_name = "\"a.b-C\"";
+  EXEC_VALID_STMT(CreateKeyspaceStmt(quoted_name));
+  EXEC_VALID_STMT(DropKeyspaceStmt(quoted_name));
+
+  // A keyspace that already has such a name keeps the usual already-exists handling.
+  ASSERT_OK(client_->CreateNamespace("a/b", YQLDatabase::YQL_DATABASE_CQL));
+  EXEC_VALID_STMT(CreateKeyspaceIfNotExistsStmt(slash_name));
+  EXEC_VALID_STMT(CreateSchemaIfNotExistsStmt(slash_name));
+  EXEC_INVALID_STMT_WITH_ERROR(CreateKeyspaceStmt(slash_name),
+      "Keyspace Already Exists. Keyspace 'a/b' already exists");
+  EXEC_VALID_STMT(DropKeyspaceStmt(slash_name));
 }
 
 TEST_F(TestQLKeyspace, TestQLCreateKeyspaceIfNotExists) {
