@@ -1206,6 +1206,9 @@ public class UniverseCRUDHandler {
     for (Cluster cluster : taskParams.clusters) {
       validateUserTags(customer, cluster.userIntent);
     }
+    // The checks above reject a change to any node's gflags. This also drops changes that don't
+    // reach a node, such as to the legacy gflags maps of a cluster with specificGFlags.
+    GFlagsUtil.keepStoredGFlags(taskParams.clusters, u);
     if (u.isYbcEnabled()) {
       taskParams.installYbc = true;
       taskParams.setEnableYbc(true);
@@ -2121,6 +2124,7 @@ public class UniverseCRUDHandler {
   public UUID updateDiskSize(
       Customer customer, Universe universe, DiskIncreaseFormData taskParams) {
     LOG.info("Disk Size Increase {} for {}.", customer.getUuid(), universe.getUniverseUUID());
+    GFlagsUtil.keepStoredGFlags(taskParams.clusters, universe);
     if (taskParams.size == 0) {
       throw new PlatformServiceException(BAD_REQUEST, "Size cannot be 0.");
     }
@@ -2540,6 +2544,36 @@ public class UniverseCRUDHandler {
             mappings.put("volume size", d -> d.volumeSize); // We can edit volume size for k8s.
           }
           verifyDeviceUnchanged(newDeviceInfo, curDeviceInfo, mappings, nodeDetails.nodeName);
+          if (!Objects.equals(curIntent.useSystemd, newIntent.useSystemd)) {
+            throw new PlatformServiceException(
+                BAD_REQUEST,
+                String.format(
+                    "Cannot change systemd setting for existing node %s"
+                        + " through EditUniverse: from %s to %s",
+                    nodeDetails.nodeName, curIntent.useSystemd, newIntent.useSystemd));
+          }
+          if (proxyConfigChanged(newIntent, curIntent, nodeDetails)) {
+            throw new PlatformServiceException(
+                BAD_REQUEST,
+                String.format(
+                    "Cannot change proxy config for existing node %s" + " through EditUniverse",
+                    nodeDetails.nodeName));
+          }
+          if (!Objects.equals(curIntent.isUseYbdbInbuiltYbc(), newIntent.isUseYbdbInbuiltYbc())) {
+            throw new PlatformServiceException(
+                BAD_REQUEST,
+                String.format(
+                    "Cannot change YBC's deployment setting for existing node %s"
+                        + " through EditUniverse: from %s to %s",
+                    nodeDetails.nodeName,
+                    curIntent.isUseYbdbInbuiltYbc(),
+                    newIntent.isUseYbdbInbuiltYbc()));
+          }
+        }
+        // New nodes too: a full move or a new AZ would otherwise apply the request's gflags
+        // to the new nodes and store them, which only the gflags upgrade API may do.
+        if (nodeDetails.state != NodeState.ToBeRemoved) {
+          String nodeState = nodeDetails.state == NodeState.ToBeAdded ? "new" : "existing";
           Map<String, String> curMasterGFlags =
               GFlagsUtil.getGFlagsForNode(
                   nodeDetails,
@@ -2567,8 +2601,9 @@ public class UniverseCRUDHandler {
             throw new PlatformServiceException(
                 BAD_REQUEST,
                 String.format(
-                    "Cannot change master gflags for existing node %s"
-                        + " through EditUniverse: from %s to %s",
+                    "Cannot change master gflags for %s node %s through EditUniverse, use"
+                        + " the gflags upgrade API: from %s to %s",
+                    nodeState,
                     nodeDetails.nodeName,
                     redactGFlags(curMasterGFlags, curIntent),
                     redactGFlags(newMasterGFlags, curIntent)));
@@ -2577,37 +2612,12 @@ public class UniverseCRUDHandler {
             throw new PlatformServiceException(
                 BAD_REQUEST,
                 String.format(
-                    "Cannot change tserver gflags for existing node %s"
-                        + " through EditUniverse: from %s to %s",
+                    "Cannot change tserver gflags for %s node %s through EditUniverse, use"
+                        + " the gflags upgrade API: from %s to %s",
+                    nodeState,
                     nodeDetails.nodeName,
                     redactGFlags(curTserverGFlags, curIntent),
                     redactGFlags(newTserverGFlags, curIntent)));
-          }
-
-          if (!Objects.equals(curIntent.useSystemd, newIntent.useSystemd)) {
-            throw new PlatformServiceException(
-                BAD_REQUEST,
-                String.format(
-                    "Cannot change systemd setting for existing node %s"
-                        + " through EditUniverse: from %s to %s",
-                    nodeDetails.nodeName, curIntent.useSystemd, newIntent.useSystemd));
-          }
-          if (proxyConfigChanged(newIntent, curIntent, nodeDetails)) {
-            throw new PlatformServiceException(
-                BAD_REQUEST,
-                String.format(
-                    "Cannot change proxy config for existing node %s" + " through EditUniverse",
-                    nodeDetails.nodeName));
-          }
-          if (!Objects.equals(curIntent.isUseYbdbInbuiltYbc(), newIntent.isUseYbdbInbuiltYbc())) {
-            throw new PlatformServiceException(
-                BAD_REQUEST,
-                String.format(
-                    "Cannot change YBC's deployment setting for existing node %s"
-                        + " through EditUniverse: from %s to %s",
-                    nodeDetails.nodeName,
-                    curIntent.isUseYbdbInbuiltYbc(),
-                    newIntent.isUseYbdbInbuiltYbc()));
           }
         }
       }
