@@ -62,6 +62,9 @@ public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
       log.error(msg);
       throw new RuntimeException(msg);
     }
+    // Without dedicatedTo the node would start a master in place of its tserver.
+    PlacementInfoUtil.checkDedicatedToIsSet(
+        universe.getCluster(currentNode.placementUuid), Collections.singletonList(currentNode));
   }
 
   @Override
@@ -146,8 +149,8 @@ public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
       }
 
       boolean startTserver = true;
-      if (cluster.userIntent.dedicatedNodes) {
-        startTserver = currentNode.dedicatedTo == ServerType.TSERVER;
+      if (cluster.hasDedicatedNodes()) {
+        startTserver = cluster.getDedicatedTo(currentNode) == ServerType.TSERVER;
         startMaster = !startTserver;
       }
 
@@ -214,7 +217,7 @@ public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
       // The node may have lost its master while stopped; a master start rewrites it on its own.
       if (!startMaster
           && cluster.clusterType == UniverseDefinitionTaskParams.ClusterType.PRIMARY
-          && currentNode.dedicatedTo != ServerType.TSERVER) {
+          && cluster.getDedicatedTo(currentNode) != ServerType.TSERVER) {
         queueOtelCollectorConfigRewrite(nodeCollection, false /* ignoreErrors */);
       }
 

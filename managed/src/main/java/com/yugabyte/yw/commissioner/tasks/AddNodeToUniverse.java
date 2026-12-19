@@ -201,10 +201,11 @@ public class AddNodeToUniverse extends UniverseDefinitionTaskBase {
     // Check again after locking.
     runBasicChecks(universe);
     currentNode = universe.getNode(taskParams().nodeName);
+    ServerType dedicatedTo = universe.getUniverseDetails().getDedicatedTo(currentNode);
     addMaster =
         areMastersUnderReplicated(currentNode, universe)
-            && (currentNode.dedicatedTo == null || currentNode.dedicatedTo == ServerType.MASTER);
-    addTserver = currentNode.dedicatedTo == null || currentNode.dedicatedTo == ServerType.TSERVER;
+            && (dedicatedTo == null || dedicatedTo == ServerType.MASTER);
+    addTserver = dedicatedTo == null || dedicatedTo == ServerType.TSERVER;
     if (currentNode.state != NodeState.Decommissioned) {
       // Validate instance existence and connectivity before changing the state.
       createInstanceExistsCheckTasks(

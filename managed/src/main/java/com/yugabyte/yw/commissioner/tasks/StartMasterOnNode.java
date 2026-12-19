@@ -59,7 +59,7 @@ public class StartMasterOnNode extends UniverseDefinitionTaskBase {
       throw new RuntimeException(msg);
     }
 
-    if (currentNode.dedicatedTo == ServerType.TSERVER) {
+    if (universe.getUniverseDetails().getDedicatedTo(currentNode) == ServerType.TSERVER) {
       String msg =
           "Unable to start the Master process on node "
               + taskParams().nodeName

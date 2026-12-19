@@ -292,6 +292,68 @@ public class GFlagsUtilTest extends FakeDBApplication {
   }
 
   @Test
+  public void testDedicatedMemoryRatioForReadReplicaAndStaleDedicatedTo() {
+    Customer customer = ModelFactory.testCustomer();
+    Provider provider = ModelFactory.awsProvider(customer);
+    Region region = Region.create(provider, "region-1", "Region 1", "yb-image-1");
+    AvailabilityZone az = AvailabilityZone.createOrThrow(region, "az-1", "AZ 1", "subnet-1");
+    Universe universe = ModelFactory.createUniverse("ratio-universe", customer.getId());
+    UUID rrUuid = UUID.randomUUID();
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              Cluster primary = details.getPrimaryCluster();
+              primary.userIntent.provider = provider.getUuid().toString();
+              Cluster rr = new Cluster(ClusterType.ASYNC, primary.userIntent.clone());
+              rr.uuid = rrUuid;
+              details.clusters.add(rr);
+              // Left over from a dedicated primary: the primary is not dedicated any more.
+              NodeDetails primaryNode = ApiUtils.getDummyNodeDetails(1);
+              primaryNode.nodeName = "primary-n1";
+              primaryNode.placementUuid = primary.uuid;
+              primaryNode.dedicatedTo = ServerType.TSERVER;
+              NodeDetails rrNode = ApiUtils.getDummyNodeDetails(2);
+              rrNode.nodeName = "rr-n1";
+              rrNode.placementUuid = rrUuid;
+              for (NodeDetails n : List.of(primaryNode, rrNode)) {
+                n.azUuid = az.getUuid();
+                n.isTserver = true;
+              }
+              details.nodeDetailsSet = new HashSet<>(Set.of(primaryNode, rrNode));
+              u.setUniverseDetails(details);
+            });
+
+    assertNull(
+        defaultGFlagsForNode(universe, az, "primary-n1")
+            .get(GFlagsUtil.DEFAULT_MEMORY_LIMIT_TO_RAM_RATIO));
+    assertEquals(
+        "0.9",
+        defaultGFlagsForNode(universe, az, "rr-n1")
+            .get(GFlagsUtil.DEFAULT_MEMORY_LIMIT_TO_RAM_RATIO));
+  }
+
+  private Map<String, String> defaultGFlagsForNode(
+      Universe universe, AvailabilityZone az, String nodeName) {
+    NodeDetails node = universe.getNode(nodeName);
+    AnsibleConfigureServers.Params params = new AnsibleConfigureServers.Params();
+    params.setUniverseUUID(universe.getUniverseUUID());
+    params.nodeName = nodeName;
+    params.azUuid = az.getUuid();
+    params.placementUuid = node.placementUuid;
+    params.deviceInfo = new DeviceInfo();
+    params.deviceInfo.mountPoints = "/mnt/d0";
+    params.setProperty("processType", ServerType.TSERVER.toString());
+    return GFlagsUtil.getAllDefaultGFlags(
+        params,
+        universe,
+        universe.getCluster(node.placementUuid).userIntent,
+        false /* useHostname */,
+        app.injector().instanceOf(RuntimeConfGetter.class));
+  }
+
+  @Test
   public void testDefaultGFlagsMergeQueryLogPgConfWithNewInstallPgConf() {
     Customer customer = ModelFactory.testCustomer();
     Provider provider = ModelFactory.awsProvider(customer);

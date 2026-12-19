@@ -302,8 +302,9 @@ public class ResizeNode extends UpgradeTaskBase {
           for (UniverseDefinitionTaskParams.Cluster cluster : taskParams().clusters) {
             final UniverseDefinitionTaskParams.UserIntent userIntent = cluster.userIntent;
 
-            UniverseDefinitionTaskParams.UserIntent currentIntent =
-                universe.getUniverseDetails().getClusterByUuid(cluster.uuid).userIntent;
+            UniverseDefinitionTaskParams.Cluster currentCluster =
+                universe.getUniverseDetails().getClusterByUuid(cluster.uuid);
+            UniverseDefinitionTaskParams.UserIntent currentIntent = currentCluster.userIntent;
 
             // Nodes an earlier attempt left mid-batch go first, so their processes are back up
             // before any running node is stopped.
@@ -323,7 +324,8 @@ public class ResizeNode extends UpgradeTaskBase {
             createPreResizeNodeTasks(instanceChangingNodes, currentIntent);
             createRollingNodesUpgradeTaskFlow(
                 (nodes, processTypes) -> {
-                  createResizeNodeTasks(nodes, userIntent, currentIntent);
+                  createResizeNodeTasks(
+                      nodes, userIntent, currentIntent, currentCluster.hasDedicatedNodes());
                   if (flagsProvided) {
                     createGFlagsUpgradeTasks(
                         nodesToApply.userIntentsForFlags,
@@ -557,9 +559,10 @@ public class ResizeNode extends UpgradeTaskBase {
   private void createResizeNodeTasks(
       List<NodeDetails> allNodes,
       UniverseDefinitionTaskParams.UserIntent newIntent,
-      UniverseDefinitionTaskParams.UserIntent currentIntent) {
+      UniverseDefinitionTaskParams.UserIntent currentIntent,
+      boolean dedicatedNodes) {
     Map<ServerType, List<NodeDetails>> byServerType = new HashMap<>();
-    if (currentIntent.dedicatedNodes) {
+    if (dedicatedNodes) {
       byServerType = allNodes.stream().collect(Collectors.groupingBy(n -> n.dedicatedTo));
     } else {
       byServerType.put(ServerType.EITHER, allNodes);
