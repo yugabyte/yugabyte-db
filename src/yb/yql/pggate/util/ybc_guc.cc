@@ -103,6 +103,8 @@ int yb_test_cdc_table_reader_batch_rows = 0;
 
 int yb_walsender_poll_sleep_duration_empty_ms = 10;
 
+int yb_cdc_table_slot_stats_report_interval_ms = 15000;
+
 int yb_reorderbuffer_max_memory_kb = 4096;
 
 int yb_reorderbuffer_max_changes_in_memory = 4096;

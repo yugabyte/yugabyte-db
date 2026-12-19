@@ -2127,8 +2127,10 @@ Status ProcessIntents(
     TEST_SYNC_POINT("AddBeginRecord::End");
   }
 
+  const auto intent_read_start = MonoTime::Now();
   RETURN_NOT_OK(tablet->GetIntentsForCDC(transaction_id, aborted, keyValueIntents,
     stream_state));
+  throughput_metrics->intent_read_time += MonoTime::Now() - intent_read_start;
   VLOG(1) << "The size of intentKeyValues for transaction id: " << transaction_id
           << ", with apply record op_id : " << op_id << ", is: " << (*keyValueIntents).size();
 
@@ -3088,6 +3090,7 @@ Status GetChangesForCDCSDK(
     std::vector<std::shared_ptr<yb::consensus::LWReplicateMsg>> wal_records, all_checkpoints;
 
     DCHECK(last_readable_opid_index);
+    const auto wal_read_start = MonoTime::Now();
     if (FLAGS_cdc_enable_consistent_records) {
       RETURN_NOT_OK(GetConsistentWALRecords(
           tablet_peer, mem_tracker, msgs_holder, &consumption, &consistent_stream_safe_time,
@@ -3104,6 +3107,7 @@ Status GetChangesForCDCSDK(
           &last_seen_op_id, &last_readable_opid_index, safe_hybrid_time_req, deadline, true,
           &wal_records, &all_checkpoints));
       }
+    throughput_metrics->wal_read_time += MonoTime::Now() - wal_read_start;
 
     have_more_messages = HaveMoreMessages(true);
 
@@ -3206,6 +3210,7 @@ Status GetChangesForCDCSDK(
         // what every request comes to while the replica identities are not known any further,
         // which lasts for as long as the catalog changes of the database are not polled.
         wait_for_wal_update = true;
+        throughput_metrics->held_by_max_commit_time = true;
         break;
       }
 
@@ -3225,6 +3230,7 @@ Status GetChangesForCDCSDK(
       }
 
       DCHECK(last_readable_opid_index);
+      const auto wal_read_start = MonoTime::Now();
       if (FLAGS_cdc_enable_consistent_records) {
         RETURN_NOT_OK(GetConsistentWALRecords(
             tablet_peer, mem_tracker, msgs_holder, &consumption, &consistent_stream_safe_time,
@@ -3243,6 +3249,7 @@ Status GetChangesForCDCSDK(
             &last_seen_op_id, &last_readable_opid_index, safe_hybrid_time_req, deadline, false,
             &wal_records, &all_checkpoints));
         }
+      throughput_metrics->wal_read_time += MonoTime::Now() - wal_read_start;
 
       if (wait_for_wal_update) {
         VLOG_WITH_FUNC(1)

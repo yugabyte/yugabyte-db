@@ -297,6 +297,10 @@ extern int yb_test_cdc_table_reader_batch_rows;
  */
 extern int yb_walsender_poll_sleep_duration_empty_ms;
 
+// Interval at which the walsender of a slot that streams from the CDC table reports the slot's
+// statistics to its tserver, which publishes the slot's metrics from them.
+extern int yb_cdc_table_slot_stats_report_interval_ms;
+
 /*
  * GUC flag: Specifies the maximum memory in kilobytes used by the reorder buffer before logical
  * replication changes are streamed or spilled to disk.

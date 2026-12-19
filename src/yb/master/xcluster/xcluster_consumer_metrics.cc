@@ -31,7 +31,12 @@
 //
 #include "yb/master/xcluster/xcluster_consumer_metrics.h"
 
+#include <algorithm>
+
+#include "yb/util/format.h"
+#include "yb/util/logging.h"
 #include "yb/util/metrics.h"
+#include "yb/util/monotime.h"
 #include "yb/util/trace.h"
 
 // Cluster wide metrics
@@ -47,20 +52,89 @@ METRIC_DEFINE_gauge_uint64(
     "Difference in ms between the max xCluster safe time and min safe time within a namespace. Can "
     "indicate if there is an issue with a single replication stream.");
 
+METRIC_DEFINE_gauge_uint64(
+    cluster, cdc_consumer_safe_time_lag, "CDC table lag between current time and CDC safe time",
+    yb::MetricUnit::kMilliseconds,
+    "Lag in ms of the CDC safe time of a database compared to the current time. Can indicate that "
+    "the changes of the database are late to reach its CDC table.");
+
+METRIC_DEFINE_gauge_uint64(
+    cluster, cdc_consumer_safe_time_skew, "CDC table safe time skew",
+    yb::MetricUnit::kMilliseconds,
+    "Difference in ms between the max safe time of the polled tablets of a database and its CDC "
+    "safe time. Can indicate that the poller of a single tablet is behind.");
+
+METRIC_DECLARE_entity(cluster);
+
 namespace yb {
 namespace xcluster {
 
-#define MINIT(x) x(METRIC_##x.Instantiate(entity))
-#define GINIT(x) x(METRIC_##x.Instantiate(entity, 0))
+namespace {
+
+struct SafeTimeGaugePrototypes {
+  const GaugePrototype<uint64_t>& lag;
+  const GaugePrototype<uint64_t>& skew;
+};
+
+SafeTimeGaugePrototypes GaugePrototypes(SafeTimeMetricsKind kind) {
+  switch (kind) {
+    case SafeTimeMetricsKind::kXCluster:
+      return {METRIC_consumer_safe_time_lag, METRIC_consumer_safe_time_skew};
+    case SafeTimeMetricsKind::kCdcTable:
+      return {METRIC_cdc_consumer_safe_time_lag, METRIC_cdc_consumer_safe_time_skew};
+  }
+  FATAL_INVALID_ENUM_VALUE(SafeTimeMetricsKind, kind);
+}
+
+scoped_refptr<MetricEntity> InstantiateEntity(
+    MetricRegistry* metric_registry, SafeTimeMetricsKind kind, const NamespaceId& namespace_id) {
+  MetricEntity::AttributeMap attrs;
+  attrs["namespace_id"] = namespace_id;
+  return METRIC_ENTITY_cluster.Instantiate(
+      metric_registry, SafeTimeMetricsEntityId(kind, namespace_id), attrs);
+}
+
+}  // namespace
+
+std::string SafeTimeMetricsEntityId(SafeTimeMetricsKind kind, const NamespaceId& namespace_id) {
+  switch (kind) {
+    case SafeTimeMetricsKind::kXCluster:
+      return namespace_id;
+    case SafeTimeMetricsKind::kCdcTable:
+      return Format("cdc_table:$0", namespace_id);
+  }
+  FATAL_INVALID_ENUM_VALUE(SafeTimeMetricsKind, kind);
+}
+
+std::optional<SafeTimeLagAndSkew> ComputeSafeTimeLagAndSkew(
+    HybridTime safe_time, HybridTime max_safe_time, uint64_t now_micros) {
+  if (safe_time.is_special() || max_safe_time.is_special()) {
+    return std::nullopt;
+  }
+  DCHECK_GE(max_safe_time, safe_time);
+
+  SafeTimeLagAndSkew result;
+  // Note conversion to milliseconds.
+  result.skew_ms = std::max(max_safe_time, safe_time).PhysicalDiff(safe_time).ToMilliseconds();
+  const auto safe_time_micros = safe_time.GetPhysicalValueMicros();
+  if (now_micros > safe_time_micros) {
+    result.lag_ms = (now_micros - safe_time_micros) / MonoTime::kMicrosecondsPerMillisecond;
+  }
+  return result;
+}
 
 XClusterConsumerClusterMetrics::XClusterConsumerClusterMetrics(
-    const scoped_refptr<MetricEntity>& entity)
-    : GINIT(consumer_safe_time_lag),
-      GINIT(consumer_safe_time_skew),
-      entity_(entity) {}
+    MetricRegistry* metric_registry, SafeTimeMetricsKind kind, const NamespaceId& namespace_id)
+    : entity_(InstantiateEntity(metric_registry, kind, namespace_id)) {
+  const auto prototypes = GaugePrototypes(kind);
+  consumer_safe_time_lag = prototypes.lag.Instantiate(entity_, 0);
+  consumer_safe_time_skew = prototypes.skew.Instantiate(entity_, 0);
+}
 
-#undef MINIT
-#undef GINIT
+void XClusterConsumerClusterMetrics::Set(const SafeTimeLagAndSkew& lag_and_skew) {
+  consumer_safe_time_skew->set_value(lag_and_skew.skew_ms);
+  consumer_safe_time_lag->set_value(lag_and_skew.lag_ms);
+}
 
 }  // namespace xcluster
 }  // namespace yb

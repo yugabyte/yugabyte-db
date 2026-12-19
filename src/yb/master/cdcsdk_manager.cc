@@ -29,6 +29,9 @@
 #include "yb/common/pg_types.h"
 #include "yb/common/read_hybrid_time.h"
 
+#include "yb/gutil/map-util.h"
+#include "yb/gutil/walltime.h"
+
 #include "yb/master/alter_table_batch_tracker.h"
 #include "yb/master/catalog_entity_info.h"
 #include "yb/master/async_rpc_tasks.h"
@@ -40,6 +43,7 @@
 #include "yb/master/sys_catalog.h"
 #include "yb/master/ts_descriptor.h"
 #include "yb/master/ts_manager.h"
+#include "yb/master/xcluster/xcluster_consumer_metrics.h"
 
 #include "yb/rpc/rpc_context.h"
 
@@ -384,6 +388,101 @@ Result<cdc::CdcTablePollerRegistryPB> CdcsdkManager::GetCdcTableRegistry() const
   return cdc_table_registry_;
 }
 
+CdcsdkManager::CdcTableStatus CdcsdkManager::GetCdcTableStatus() const {
+  CdcTableStatus status;
+  if (!FLAGS_TEST_cdcsdk_enable_cdc_table) {
+    return status;
+  }
+  status.enabled = true;
+
+  const auto leader_term = catalog_manager_.GetLeaderEpochInternal().leader_term;
+  cdc::CdcTablePollerRegistryPB registry;
+  std::unordered_map<xrepl::StreamId, HybridTime> catalog_safe_times;
+  {
+    std::lock_guard l(cdc_table_registry_mutex_);
+    // What an earlier leader term of this master left is not what is polled now.
+    if (cdc_table_registry_leader_term_ == leader_term) {
+      status.registry_computed = true;
+      registry = cdc_table_registry_;
+      catalog_safe_times = cdc_table_catalog_safe_times_;
+    }
+  }
+  status.registry_version = registry.version();
+  std::unordered_map<std::string, const cdc::CdcTableStreamEntryPB*> registry_entries;
+  for (const auto& entry : registry.streams()) {
+    registry_entries.emplace(entry.stream_id(), &entry);
+  }
+
+  for (const auto& stream : GetInternalStreams()) {
+    std::optional<CdcTablePolledTablesPB> polled_tables;
+    {
+      auto l = stream->LockForRead();
+      if (l->pb.has_cdc_table_polled_tables()) {
+        polled_tables = l->pb.cdc_table_polled_tables();
+      }
+    }
+    const auto registry_entry_it = registry_entries.find(stream->id());
+    const auto* registry_entry =
+        registry_entry_it != registry_entries.end() ? registry_entry_it->second : nullptr;
+    if (!polled_tables && !registry_entry) {
+      continue;
+    }
+
+    auto& stream_status = status.streams.emplace_back();
+    stream_status.namespace_id = stream->namespace_id();
+    if (auto ns = catalog_manager_.FindNamespaceById(stream->namespace_id()); ns.ok()) {
+      stream_status.namespace_name = (*ns)->name();
+    }
+    stream_status.stream_id = stream->id();
+    for (const auto& slot : GetSlots(stream->namespace_id())) {
+      stream_status.slots.push_back(CdcTableStatus::Slot{
+          .slot_id = slot.slot_id.ToString(),
+          .slot_name = slot.slot_name,
+          .publication_name = slot.publication_name,
+          .takes_new_tables = slot.takes_new_tables,
+          .start_time = slot.start_time});
+    }
+
+    std::unordered_map<TableId, size_t> num_tablets_by_table;
+    if (registry_entry) {
+      stream_status.in_registry = true;
+      stream_status.cdc_table_id = registry_entry->cdc_table_id();
+      stream_status.num_polled_tablets = registry_entry->tablet_ids_size();
+      stream_status.poll_sys_catalog = registry_entry->poll_sys_catalog();
+      stream_status.sys_catalog_poller_ts_uuid = registry_entry->sys_catalog_poller_ts_uuid();
+      for (const auto& polled_table : registry_entry->polled_tables()) {
+        num_tablets_by_table[polled_table.table_id()] = polled_table.tablet_ids_size();
+      }
+    }
+    if (polled_tables) {
+      for (const auto& polled_table : polled_tables->tables()) {
+        auto& table_status = stream_status.polled_tables.emplace_back();
+        table_status.table_id = polled_table.table_id();
+        if (const auto table = catalog_manager_.GetTableInfo(polled_table.table_id())) {
+          table_status.table_name = table->name();
+        }
+        if (polled_table.has_start_time()) {
+          table_status.start_time = HybridTime(polled_table.start_time());
+        }
+        if (polled_table.has_stop_time()) {
+          table_status.stop_time = HybridTime(polled_table.stop_time());
+        }
+        if (const auto it = num_tablets_by_table.find(polled_table.table_id());
+            it != num_tablets_by_table.end()) {
+          table_status.num_tablets = it->second;
+        }
+      }
+    }
+
+    stream_status.cdc_safe_time = CdcSafeTime(stream->StreamId());
+    if (const auto it = catalog_safe_times.find(stream->StreamId());
+        it != catalog_safe_times.end()) {
+      stream_status.catalog_safe_time = it->second;
+    }
+  }
+  return status;
+}
+
 std::shared_ptr<CdcsdkManager::Database> CdcsdkManager::GetDatabase(
     const NamespaceId& namespace_id) {
   std::lock_guard l(cdc_table_databases_mutex_);
@@ -501,7 +600,8 @@ std::vector<CdcsdkManager::SlotScope> CdcsdkManager::GetSlots(
         .takes_new_tables = !is_bound || l->pb.cdcsdk_ysql_include_new_tables(),
         .start_time = l->pb.state() == SysCDCStreamEntryPB::ACTIVE && metadata.has_snapshot_time()
                           ? HybridTime(metadata.snapshot_time())
-                          : HybridTime::kMin});
+                          : HybridTime::kMin,
+        .slot_name = l->pb.cdcsdk_ysql_replication_slot_name()});
   }
   return result;
 }
@@ -2035,6 +2135,7 @@ void CdcsdkManager::StartCdcTableRegistry(const LeaderEpoch& epoch) {
   cdc_table_registry_.clear_unloaded_stream_ids();
   cdc_table_sys_catalog_pollers_.Clear();
   cdc_table_catalog_safe_times_.clear();
+  cdc_safe_time_metrics_.clear();
   cdc_table_refresh_failures_.clear();
   cdc_table_split_reports_.clear();
   cdc_table_restart_times_.clear();
@@ -2512,6 +2613,45 @@ void CdcsdkManager::UpdateCdcSafeTimesUnlocked(int64_t leader_term) {
     }
     VLOG(2) << "CDC safe time of internal stream " << stream_id << ": " << it->second;
   }
+  UpdateCdcSafeTimeMetricsUnlocked();
+}
+
+void CdcsdkManager::UpdateCdcSafeTimeMetricsUnlocked() {
+  const auto max_reported = cdc_table_safe_time_tracker_.MaxReportedSafeTimes();
+  const auto now_micros = static_cast<uint64_t>(GetCurrentTimeMicros());
+  std::unordered_set<NamespaceId> polled_namespace_ids;
+  for (const auto& [stream_id, namespace_id] : cdc_table_polled_streams_) {
+    polled_namespace_ids.insert(namespace_id);
+    const auto safe_time = FindWithDefault(cdc_safe_times_, stream_id, HybridTime::kInvalid);
+    auto max_safe_time = FindWithDefault(max_reported, stream_id, HybridTime::kInvalid);
+    // The CDC safe time never goes back in a leader term, and the reports can.
+    if (!safe_time.is_special() && !max_safe_time.is_special()) {
+      max_safe_time = std::max(max_safe_time, safe_time);
+    }
+    auto& metrics = cdc_safe_time_metrics_[namespace_id];
+    if (!metrics) {
+      metrics = std::make_unique<xcluster::XClusterConsumerClusterMetrics>(
+          master_.metric_registry(), xcluster::SafeTimeMetricsKind::kCdcTable, namespace_id);
+    }
+    // 0 while the database has no CDC safe time.
+    metrics->Set(xcluster::ComputeSafeTimeLagAndSkew(safe_time, max_safe_time, now_micros)
+                     .value_or(xcluster::SafeTimeLagAndSkew{}));
+  }
+  std::erase_if(cdc_safe_time_metrics_, [&polled_namespace_ids](const auto& entry) {
+    return !polled_namespace_ids.contains(entry.first);
+  });
+}
+
+xcluster::XClusterConsumerClusterMetrics* CdcsdkManager::TEST_GetCdcSafeTimeMetrics(
+    const NamespaceId& namespace_id) const {
+  std::lock_guard l(cdc_table_registry_mutex_);
+  const auto it = cdc_safe_time_metrics_.find(namespace_id);
+  return it != cdc_safe_time_metrics_.end() ? it->second.get() : nullptr;
+}
+
+void CdcsdkManager::ClearCdcSafeTimeMetrics() {
+  std::lock_guard l(cdc_table_registry_mutex_);
+  cdc_safe_time_metrics_.clear();
 }
 
 void CdcsdkManager::PersistCdcSafeTimes(const LeaderEpoch& epoch) {

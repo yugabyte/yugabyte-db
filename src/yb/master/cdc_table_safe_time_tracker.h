@@ -66,6 +66,10 @@ class CdcTableSafeTimeTracker {
   // CdcsdkManager::ProcessSysCatalogChanges.
   SafeTimes Compute(const cdc::CdcTablePollerRegistryPB& registry) const;
 
+  // By stream, the highest safe time of the reports that cover tablets of it: how far its most
+  // caught up tablets can be. Not below the CDC safe time of a stream that has one.
+  SafeTimes MaxReportedSafeTimes() const;
+
   // By stream, the tablets that the reports cover.
   std::unordered_map<xrepl::StreamId, std::vector<TabletId>> TEST_CoveredTablets() const;
 

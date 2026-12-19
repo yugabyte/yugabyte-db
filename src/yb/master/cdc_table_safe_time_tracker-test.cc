@@ -241,4 +241,26 @@ TEST_F(CdcTableSafeTimeTrackerTest, TabletsNotInRegistry) {
   ASSERT_EQ(SafeTimeOf(safe_times, stream1_), HybridTime(100));
 }
 
+// The highest safe time that a tserver reports for a stream, whether or not every tablet of the
+// stream is covered. A report whose tablets are not known says nothing of how far a tablet is.
+TEST_F(CdcTableSafeTimeTrackerTest, MaxReportedSafeTimes) {
+  ASSERT_TRUE(tracker_.MaxReportedSafeTimes().empty());
+
+  ASSERT_EQ(tracker_.ProcessReport("ts1", 1, MakeReport(1, true, {{stream1_, 100, {"t1"}}})), 1);
+  ASSERT_EQ(
+      tracker_.ProcessReport(
+          "ts2", 1, MakeReport(1, true, {{stream1_, 50, {"t2"}}, {stream2_, 30, {"t4"}}})),
+      1);
+  auto max_safe_times = tracker_.MaxReportedSafeTimes();
+  ASSERT_EQ(SafeTimeOf(max_safe_times, stream1_), HybridTime(100));
+  ASSERT_EQ(SafeTimeOf(max_safe_times, stream2_), HybridTime(30));
+
+  ASSERT_EQ(
+      tracker_.ProcessReport("ts3", 1, MakeReport(7, false, {{stream2_, 200, {}}})),
+      std::nullopt);
+  max_safe_times = tracker_.MaxReportedSafeTimes();
+  ASSERT_EQ(SafeTimeOf(max_safe_times, stream1_), HybridTime(100));
+  ASSERT_EQ(SafeTimeOf(max_safe_times, stream2_), HybridTime(30));
+}
+
 }  // namespace yb::master

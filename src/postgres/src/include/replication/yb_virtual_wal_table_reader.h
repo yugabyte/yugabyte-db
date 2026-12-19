@@ -74,4 +74,10 @@ extern YbcPgChangeRecordBatch *YbTableReaderGetChanges(void);
  */
 extern XLogRecPtr YbTableReaderDroppedUpTo(void);
 
+/*
+ * The commit hybrid time that the next batch starts at. Every commit group
+ * below it has been returned, and none can appear below it any more.
+ */
+extern XLogRecPtr YbTableReaderNextCommitTime(void);
+
 #endif							/* YB_VIRTUAL_WAL_TABLE_READER_H */

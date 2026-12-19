@@ -165,6 +165,26 @@ CdcTableSafeTimeTracker::SafeTimes CdcTableSafeTimeTracker::Compute(
   return result;
 }
 
+CdcTableSafeTimeTracker::SafeTimes CdcTableSafeTimeTracker::MaxReportedSafeTimes() const {
+  SafeTimes result;
+  for (const auto& [_, report] : reports_) {
+    if (!report.tablets) {
+      continue;
+    }
+    for (const auto& [stream_id, tablet_ids] : *report.tablets) {
+      const auto safe_time_it = report.safe_times.find(stream_id);
+      if (tablet_ids.empty() || safe_time_it == report.safe_times.end()) {
+        continue;
+      }
+      auto [it, inserted] = result.try_emplace(stream_id, safe_time_it->second);
+      if (!inserted) {
+        it->second = std::max(it->second, safe_time_it->second);
+      }
+    }
+  }
+  return result;
+}
+
 std::unordered_map<xrepl::StreamId, std::vector<TabletId>>
 CdcTableSafeTimeTracker::TEST_CoveredTablets() const {
   std::unordered_map<xrepl::StreamId, std::vector<TabletId>> result;

@@ -384,6 +384,11 @@ DEFINE_RUNTIME_PG_FLAG(uint32, yb_walsender_poll_sleep_duration_empty_ms, 10,  /
     "the CDC service in case the last received response was empty. The response can be empty in "
     "case there are no DMLs happening in the system.");
 
+DEFINE_RUNTIME_PG_FLAG(uint32, yb_cdc_table_slot_stats_report_interval_ms, 15000,  // 15 sec
+    "Interval in milliseconds at which the walsender of a replication slot that streams from the "
+    "CDC table reports the statistics of the slot to its tserver, which publishes the metrics of "
+    "the slot from the reports.");
+
 DEFINE_RUNTIME_PG_FLAG(uint32, yb_reorderbuffer_max_memory_kb, 4096,
     "Maximum reorder buffer memory in kilobytes before logical replication changes are streamed "
     "or spilled to disk.");

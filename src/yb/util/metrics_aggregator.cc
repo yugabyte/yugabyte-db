@@ -88,7 +88,8 @@ bool MetricsAggregator::IsPreAggregationSupported(
   }
 
   if (strcmp(metric_prototype->entity_type(), kXClusterMetricEntityName) == 0 ||
-      strcmp(metric_prototype->entity_type(), kCdcsdkMetricEntityName) == 0) {
+      strcmp(metric_prototype->entity_type(), kCdcsdkMetricEntityName) == 0 ||
+      strcmp(metric_prototype->entity_type(), kCdcTableStreamMetricEntityName) == 0) {
     DCHECK(default_aggregation_levels & kStreamLevel);
     return true;
   }

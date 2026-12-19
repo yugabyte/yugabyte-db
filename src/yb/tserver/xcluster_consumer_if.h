@@ -25,6 +25,7 @@
 
 namespace yb {
 
+struct CdcTableStats;
 class JsonWriter;
 struct XClusterPollerStats;
 
@@ -81,6 +82,9 @@ class XClusterConsumerIf {
   virtual void PopulateMasterHeartbeatRequest(
       master::TSHeartbeatRequestPB* req, bool needs_full_tablet_report) = 0;
   virtual std::vector<XClusterPollerStats> GetPollerStats() const = 0;
+  // The streams of the last CDC table registry, each with the statistics of its pollers that this
+  // tserver runs.
+  virtual CdcTableStats GetCdcTableStats() const = 0;
 
   virtual std::vector<TabletId> TEST_producer_tablets_running() const = 0;
   virtual uint32_t TEST_GetNumSuccessfulWriteRpcs() = 0;

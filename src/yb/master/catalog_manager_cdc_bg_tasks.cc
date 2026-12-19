@@ -146,6 +146,8 @@ void CatalogManagerCdcBgTasks::RunSafeTimeTask() {
   SCOPED_LEADER_SHARED_LOCK(l, catalog_manager_);
   if (l.catalog_status().ok() && l.leader_status().ok()) {
     catalog_manager_->cdcsdk_manager_->RunSafeTimeTask(l.epoch());
+  } else {
+    catalog_manager_->cdcsdk_manager_->ClearCdcSafeTimeMetrics();
   }
 }
 

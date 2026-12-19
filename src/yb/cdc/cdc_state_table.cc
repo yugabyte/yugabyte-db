@@ -73,6 +73,10 @@ static const char* const kCDCSDKLastDecidedPubRefreshTime = "last_decided_pub_re
 static const char* const kCDCSDKStartHashRange = "start_hash_range";
 static const char* const kCDCSDKEndHashRange = "end_hash_range";
 static const char* const kCDCSDKActivePid = "active_pid";
+static const char* const kCdcTableSlotHostTserver = "slot_host_tserver";
+static const char* const kCdcTableSlotLastSentTime = "slot_last_sent_time";
+static const char* const kCdcTableSlotChangeEventCount = "slot_change_event_count";
+static const char* const kCdcTableSlotTrafficSent = "slot_traffic_sent";
 
 namespace {
 const client::YBTableName kCdcStateYBTableName(
@@ -186,6 +190,27 @@ void SerializeEntry(
           get_map_value_pb(), kCDCSDKVWALInstanceId, *entry.vwal_instance_id);
     }
 
+    if (entry.slot_host_tserver) {
+      client::AddMapEntryToColumn(
+          get_map_value_pb(), kCdcTableSlotHostTserver, *entry.slot_host_tserver);
+    }
+
+    if (entry.slot_last_sent_time) {
+      client::AddMapEntryToColumn(
+          get_map_value_pb(), kCdcTableSlotLastSentTime, AsString(*entry.slot_last_sent_time));
+    }
+
+    if (entry.slot_change_event_count) {
+      client::AddMapEntryToColumn(
+          get_map_value_pb(), kCdcTableSlotChangeEventCount,
+          AsString(*entry.slot_change_event_count));
+    }
+
+    if (entry.slot_traffic_sent) {
+      client::AddMapEntryToColumn(
+          get_map_value_pb(), kCdcTableSlotTrafficSent, AsString(*entry.slot_traffic_sent));
+    }
+
     if (entry.pub_refresh_times) {
       client::AddMapEntryToColumn(
           get_map_value_pb(), kCDCSDKPubRefreshTimes, AsString(*entry.pub_refresh_times));
@@ -259,6 +284,29 @@ void SerializeEntry(
     if (entry.vwal_instance_id) {
       client::UpdateMapUpsertKeyValue(
           req, cdc_table->ColumnId(kCdcData), kCDCSDKVWALInstanceId, *entry.vwal_instance_id);
+    }
+
+    if (entry.slot_host_tserver) {
+      client::UpdateMapUpsertKeyValue(
+          req, cdc_table->ColumnId(kCdcData), kCdcTableSlotHostTserver, *entry.slot_host_tserver);
+    }
+
+    if (entry.slot_last_sent_time) {
+      client::UpdateMapUpsertKeyValue(
+          req, cdc_table->ColumnId(kCdcData), kCdcTableSlotLastSentTime,
+          AsString(*entry.slot_last_sent_time));
+    }
+
+    if (entry.slot_change_event_count) {
+      client::UpdateMapUpsertKeyValue(
+          req, cdc_table->ColumnId(kCdcData), kCdcTableSlotChangeEventCount,
+          AsString(*entry.slot_change_event_count));
+    }
+
+    if (entry.slot_traffic_sent) {
+      client::UpdateMapUpsertKeyValue(
+          req, cdc_table->ColumnId(kCdcData), kCdcTableSlotTrafficSent,
+          AsString(*entry.slot_traffic_sent));
     }
 
     if (entry.pub_refresh_times) {
@@ -362,6 +410,18 @@ Status DeserializeColumn(
     }
 
     entry->vwal_instance_id = GetValueFromMap(map_value, kCDCSDKVWALInstanceId);
+
+    entry->slot_host_tserver = GetValueFromMap(map_value, kCdcTableSlotHostTserver);
+
+    for (const auto& [key, field] :
+         {std::pair{kCdcTableSlotLastSentTime, &entry->slot_last_sent_time},
+          std::pair{kCdcTableSlotChangeEventCount, &entry->slot_change_event_count},
+          std::pair{kCdcTableSlotTrafficSent, &entry->slot_traffic_sent}}) {
+      auto value = VERIFY_PARSE_COLUMN(GetIntValueFromMap<uint64_t>(map_value, key));
+      if (value) {
+        *field = *value;
+      }
+    }
 
     entry->pub_refresh_times = GetValueFromMap(map_value, kCDCSDKPubRefreshTimes);
 
@@ -514,6 +574,22 @@ std::string CDCStateTableEntry::ToString() const {
 
   if (vwal_instance_id) {
     result += Format(", VWALInstanceId: $0", *vwal_instance_id);
+  }
+
+  if (slot_host_tserver) {
+    result += Format(", SlotHostTserver: $0", *slot_host_tserver);
+  }
+
+  if (slot_last_sent_time) {
+    result += Format(", SlotLastSentTime: $0", *slot_last_sent_time);
+  }
+
+  if (slot_change_event_count) {
+    result += Format(", SlotChangeEventCount: $0", *slot_change_event_count);
+  }
+
+  if (slot_traffic_sent) {
+    result += Format(", SlotTrafficSent: $0", *slot_traffic_sent);
   }
 
   return result;

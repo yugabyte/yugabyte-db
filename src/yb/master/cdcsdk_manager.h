@@ -53,6 +53,10 @@ namespace yb::rpc {
 class RpcContext;
 }  // namespace yb::rpc
 
+namespace yb::xcluster {
+class XClusterConsumerClusterMetrics;
+}  // namespace yb::xcluster
+
 namespace yb::master {
 
 class CDCStreamInfo;
@@ -139,6 +143,62 @@ class CdcsdkManager : public CdcsdkManagerIf {
     std::unique_lock<std::timed_mutex> lock_;
   };
 
+  // What the master leader has for the databases that are polled into their CDC table, for its
+  // /cdc-table page.
+  struct CdcTableStatus {
+    struct Slot {
+      std::string slot_id;
+      std::string slot_name;
+      // Empty if the slot is bound to no publication.
+      std::string publication_name;
+      bool takes_new_tables = false;
+      // kMin while the slot is being created.
+      HybridTime start_time;
+    };
+
+    struct PolledTable {
+      TableId table_id;
+      // Empty if the master no longer has the table.
+      std::string table_name;
+      // Invalid if not set, see CdcTablePolledTablePB.
+      HybridTime start_time;
+      HybridTime stop_time;
+      // Those of its tablets that are in the registry.
+      size_t num_tablets = 0;
+    };
+
+    struct Stream {
+      NamespaceId namespace_id;
+      // Empty if the database is gone.
+      NamespaceName namespace_name;
+      std::string stream_id;
+      // Without an entry in the registry no tserver polls for the stream, and its CDC table and
+      // tablets are not known here.
+      bool in_registry = false;
+      TableId cdc_table_id;
+      // Not counting the sys catalog tablet.
+      size_t num_polled_tablets = 0;
+      bool poll_sys_catalog = false;
+      // The tserver that polls the sys catalog tablet for the stream. Empty if none is picked.
+      std::string sys_catalog_poller_ts_uuid;
+      std::vector<Slot> slots;
+      std::vector<PolledTable> polled_tables;
+      // nullopt while the database has none.
+      std::optional<HybridTime> cdc_safe_time;
+      std::optional<HybridTime> catalog_safe_time;
+    };
+
+    // TEST_cdcsdk_enable_cdc_table.
+    bool enabled = false;
+    // Whether the registry has been started in the current leader term. Until then the registry
+    // version is not set, and no stream is in the registry.
+    bool registry_computed = false;
+    uint64_t registry_version = 0;
+    // The internal streams that are polled, in the order of their ids. Every database has an
+    // internal stream, and only those with replication slots are polled.
+    std::vector<Stream> streams;
+  };
+
   explicit CdcsdkManager(
       Master& master, CatalogManager& catalog_manager, SysCatalogTable& sys_catalog);
 
@@ -172,6 +232,18 @@ class CdcsdkManager : public CdcsdkManagerIf {
 
   std::unordered_map<xrepl::StreamId, std::vector<TabletId>> TEST_CdcTableCoveredTablets() const
       EXCLUDES(cdc_table_registry_mutex_);
+
+  // For the /cdc-table page. Takes the lock of no database, which a pass of the CDC bg task holds
+  // across RPCs: what is polled is taken from the registry and from what is persisted with the
+  // streams.
+  CdcTableStatus GetCdcTableStatus() const EXCLUDES(cdc_table_registry_mutex_);
+
+  // The CDC safe time gauges of the database, or nullptr if it has none.
+  xcluster::XClusterConsumerClusterMetrics* TEST_GetCdcSafeTimeMetrics(
+      const NamespaceId& namespace_id) const EXCLUDES(cdc_table_registry_mutex_);
+
+  // A master that is not the leader computes no CDC safe time, so it has no gauges of one.
+  void ClearCdcSafeTimeMetrics() EXCLUDES(cdc_table_registry_mutex_);
 
   // Called by the CDC service of the master with the changes of the sys catalog tablet that it is
   // about to return to the poller of an internal stream. Applies the changes to the catalog of
@@ -298,6 +370,7 @@ class CdcsdkManager : public CdcsdkManagerIf {
     bool takes_new_tables;
     // The time the slot starts from. kMin while it is being created.
     HybridTime start_time;
+    std::string slot_name;
   };
 
   using PgClassByReadTime = std::map<HybridTime, PgOidToRelfilenodeAndReplidentMap>;
@@ -628,6 +701,11 @@ class CdcsdkManager : public CdcsdkManagerIf {
   // Also run by the heartbeats, which bring the reports.
   void UpdateCdcSafeTimesUnlocked(int64_t leader_term) REQUIRES(cdc_table_registry_mutex_);
 
+  // Sets cdc_consumer_safe_time_lag and cdc_consumer_safe_time_skew of each polled database. The
+  // skew is taken to the highest safe time that a tserver reports for the stream, which is the
+  // minimum over that tserver's pollers: it shows a tserver that is behind, not a single tablet.
+  void UpdateCdcSafeTimeMetricsUnlocked() REQUIRES(cdc_table_registry_mutex_);
+
   // Every cdc_table_safe_time_persist_interval_secs.
   void PersistCdcSafeTimes(const LeaderEpoch& epoch) EXCLUDES(cdc_table_registry_mutex_);
 
@@ -786,6 +864,9 @@ class CdcsdkManager : public CdcsdkManagerIf {
   std::optional<int64_t> cdc_safe_times_sent_leader_term_ GUARDED_BY(cdc_table_registry_mutex_);
   // Only used by RunSafeTimeTask.
   MonoTime cdc_safe_times_persisted_at_;
+  // By database that is polled, in the leader term of the registry.
+  std::unordered_map<NamespaceId, std::unique_ptr<xcluster::XClusterConsumerClusterMetrics>>
+      cdc_safe_time_metrics_ GUARDED_BY(cdc_table_registry_mutex_);
 
   scoped_refptr<Counter> metric_refresh_failures_;
 };
