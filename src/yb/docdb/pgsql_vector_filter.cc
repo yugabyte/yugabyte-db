@@ -48,6 +48,7 @@ namespace yb::docdb {
 
 bool TEST_vector_index_filter_allowed = true;
 size_t TEST_vector_index_max_checked_entries = std::numeric_limits<size_t>::max();
+uint64_t TEST_vector_index_filter_check_delay_ms = 0;
 
 namespace {
 
@@ -368,6 +369,7 @@ PgsqlVectorFilter::~PgsqlVectorFilter() {
 
 Result<bool> PgsqlVectorFilter::Init(const PgsqlReadOperationData& data) {
   data_ = &data;
+  stop_search_ = StopScanTime(data.read_operation_data);
   const RequestFilter request_filter(FilteringIterator::NeedFilter(data.request));
   // Read once, so this and the checker agree on it for the whole search.
   const CheckEveryRow check_every_row(!FLAGS_vector_index_no_deletions_skip_filter_check);
@@ -396,6 +398,15 @@ bool PgsqlVectorFilter::operator()(const vector_index::VectorId& vector_id, Slic
     return true;
   }
   if (!status_.ok()) {
+    return false;
+  }
+  if (PREDICT_FALSE(TEST_vector_index_filter_check_delay_ms)) {
+    SleepFor(MonoDelta::FromMilliseconds(TEST_vector_index_filter_check_delay_ms));
+  }
+  if (CoarseMonoClock::now() >= stop_search_) {
+    status_ = STATUS_FORMAT(
+        TimedOut, "Vector index search exceeded deadline after checking $0 vectors",
+        num_checked_entries_);
     return false;
   }
   ++num_checked_entries_;
