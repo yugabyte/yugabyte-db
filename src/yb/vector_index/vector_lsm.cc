@@ -3513,6 +3513,11 @@ class VectorLSM<Vector, DistanceResult>::MergingIterator {
     std::swap(result, frontiers_);
     if (Valid()) {
       UpdateFrontiers();
+      // The previous output already has the frontiers of the current chunk.
+      const auto& drop_non_idempotent = lsm_.options_.drop_non_idempotent_frontiers;
+      if (result && drop_non_idempotent) {
+        drop_non_idempotent(*frontiers_);
+      }
 
       // Resetting because we need to track the frontiers update state after this call.
       frontiers_updated_ = false;

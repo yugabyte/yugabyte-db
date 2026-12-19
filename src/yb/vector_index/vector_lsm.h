@@ -123,6 +123,7 @@ struct VectorLSMOptions {
   using FrontierDurabilityWaiter = std::function<void(const storage::UserFrontier&)>;
   using DeletionsCutoffProvider = std::function<Result<HybridTime>()>;
   using CompactionFrontierFactory = std::function<storage::UserFrontierPtr(HybridTime)>;
+  using FrontiersModifier = std::function<void(storage::UserFrontiers&)>;
 
   std::string log_prefix;
   std::string storage_dir;
@@ -144,6 +145,10 @@ struct VectorLSMOptions {
   // with the passed cutoff, as a regular DB compaction records its history cutoff. Reads below it
   // could miss the vectors the compaction removed.
   CompactionFrontierFactory compaction_frontier = {};
+  // Drops the frontier fields whose merge is not idempotent. A compaction that ends an output chunk
+  // in the middle of an input chunk passes that chunk's frontiers through it to the next output, so
+  // such fields reach one output only.
+  FrontiersModifier drop_non_idempotent_frontiers = {};
   // Without it, the vectors written above the hybrid time filter of their chunk stay, see
   // VectorLSMChunkPB::hybrid_time_filter.
   VectorWriteTimeExtractor write_time_extractor = {};
