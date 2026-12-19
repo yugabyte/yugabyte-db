@@ -675,6 +675,28 @@ Last SSH key rotation task for universe `'$universe_name'` failed. To retry, che
 last_over_time(ybp_ssh_key_rotation_status{universe_uuid = "__universeUuid__"}[1d]) {{ query_condition }} 1
 ```
 
+#### Node exporter TLS off due to root-level nodes
+
+Node-to-node encryption is on for universe `'$universe_name'`, but node_exporter serves plain HTTP because `$value` nodes still run it from the root-level systemd unit. Reprovision nodes that YugabyteDB Anywhere provisioned. For a manually provisioned node, or a node with a user-level node agent, move the unit with `node-agent-provision.sh` while the node is in maintenance mode. That run does not switch the universe to HTTPS. The universe stays on HTTP until YugabyteDB Anywhere next sets the scheme. Refer to [Node exporter](../../security/enable-encryption-in-transit/#node-exporter).
+
+```promql
+(count(label_replace(max_over_time(ybp_nodeagent_root_node_exporter{customer_uuid="__customerUuid__"}[1m]), "node_address", "$1", "node_address", "(.+):([0-9]+)") == 1
+  and on (node_address) min_over_time(ybp_universe_node_function{universe_uuid="__universeUuid__"}[1m]))
+  and on () (max_over_time(ybp_universe_node_exporter_https_allowed{universe_uuid="__universeUuid__"}[1m]) == 1)
+  unless on () (max_over_time(ybp_universe_node_exporter_https{universe_uuid="__universeUuid__"}[1m]) == 1))
+  {{ query_condition }} {{ query_threshold }}
+```
+
+#### Non-universe node with root-level node exporter
+
+`$value` nodes that aren't in a universe still run node_exporter from the root-level systemd unit. They can't be added to a universe that serves node_exporter over HTTPS until you re-run `node-agent-provision.sh` with root on them.
+
+```promql
+count(label_replace(max_over_time(ybp_nodeagent_root_node_exporter{customer_uuid="__customerUuid__"}[1m]), "node_ip", "$1", "node_address", "(.+):([0-9]+)") == 1
+  unless on (node_ip) label_replace(min_over_time(ybp_universe_node_function{customer_uuid="__customerUuid__"}[1m]), "node_ip", "$1", "node_address", "(.*)"))
+  {{ query_condition }} {{ query_threshold }}
+```
+
 ### YSQL ops and latency
 
 #### DB YSQLSH connection

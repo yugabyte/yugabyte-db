@@ -272,6 +272,14 @@ Finally, when creating universes using the provider, set YB-Master and YB-TServe
 
 ## Install Prometheus Node Exporter
 
+On YugabyteDB Anywhere v2026.2.0.0 and later, install node_exporter by running [node-agent-provision.sh](../software-on-prem/#run-the-provisioning-script) instead of following the steps in this section. Run the script as root, or run `--root` and then `--noroot` if you [split root and user privileges](../software-on-prem/#split-root-and-user-privileges-separation-of-duties). The script installs node_exporter as a user-level systemd unit of the `yugabyte` user. A universe with node-to-node encryption needs that unit on every node to serve node_exporter over HTTPS. Refer to [Node exporter](../../../security/enable-encryption-in-transit/#node-exporter).
+
+To move a node that already runs the root-level unit, including a node that is in a universe, re-run the script. Follow [Re-provision nodes of an existing universe](../software-on-prem/#re-provision-nodes-of-an-existing-universe-non-sudo-on-premises), one node at a time, with the node in maintenance mode. Run the root step before `--noroot`; a `--noroot` run stops while the root-level unit is still installed. The script doesn't switch the universe to HTTPS by itself, and the universe serves node_exporter over HTTP until every node runs the user-level unit.
+
+### Legacy root-level unit (HTTP only)
+
+Use these steps only if you can't run the provisioning script. They install a root-level node_exporter unit. A universe with any node on this unit serves node_exporter over HTTP, even when node-to-node encryption is on.
+
 Download the Prometheus Node Exporter, as follows:
 
 ```sh

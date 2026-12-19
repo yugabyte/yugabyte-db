@@ -71,3 +71,5 @@ To apply operating system patch or upgrade, do the following:
 1. Click **Upgrade**.
 
 When finished, you can confirm all nodes in the universe are running correctly in YugabyteDB Anywhere by navigating to the universe **Nodes** tab.
+
+On YugabyteDB Anywhere v2026.2.0.0 and later, this upgrade re-provisions every node. A universe that uses node-to-node encryption switches node_exporter to HTTPS when the upgrade finishes. Refer to [Node exporter](../../security/enable-encryption-in-transit/#node-exporter).

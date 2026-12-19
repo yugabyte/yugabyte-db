@@ -89,6 +89,10 @@ What action you take will depend on the type of provider used to create a univer
 | AWS, Google, Azure, OCI | Minimal user action needed.<br><br>For new universes, YBA automatically configures nodes with the correct THP settings.<br><br>For existing universes that lack THP or have THP mis-configured, [reprovision the nodes](../../manage-deployments/reprovision-nodes/) (v2026.1.2.0 and later), or run any universe task that causes node re-provisioning (for example, [upgrading Linux](../../manage-deployments/upgrade-nodes-csp/) to apply security patches). |
 | On-premises | Some user action is needed.<br><br>New nodes prepared with [privileged access](../../prepare/server-nodes-software/software-on-prem-auto/) or the [non-privileged provisioning script](../../prepare/server-nodes-software/software-on-prem/) get the correct THP settings.<br><br>For an existing privileged universe that lacks THP or has THP misconfigured, [reprovision the nodes](../../manage-deployments/reprovision-nodes/) (v2026.1.2.0 and later). Before v2026.1.2.0, follow the boot disk replacement procedure in [Patch and upgrade the Linux operating system](../../manage-deployments/upgrade-nodes/). THP settings are applied when the node is provisioned again in step 3.<br><br>For an existing non-privileged universe, or for nodes you prepared by hand, re-run [node-agent-provision.sh](../../prepare/server-nodes-software/software-on-prem/#re-provision-nodes-of-an-existing-universe-non-sudo-on-premises). **Reprovision Universe Nodes** is unavailable when YugabyteDB Anywhere has no passwordless sudo. |
 
+## Node exporter
+
+Upgrading YugabyteDB Anywhere to v2026.2.0.0 or later doesn't move node_exporter on existing nodes, so node_exporter keeps serving HTTP, even on universes with node-to-node encryption. To serve it over HTTPS, refer to [Node exporter](../../security/enable-encryption-in-transit/#node-exporter).
+
 ## Node agent
 
 YugabyteDB Anywhere v2025.2 and later require universes have node agent running on their nodes. Before you can upgrade to v2025.2 or later, all your universes must be using node agent. (Note that this does not apply to universes deployed on Kubernetes.)
