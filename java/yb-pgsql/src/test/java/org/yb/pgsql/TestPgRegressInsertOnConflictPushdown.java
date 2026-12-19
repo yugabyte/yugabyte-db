@@ -23,20 +23,29 @@ import org.yb.YBTestRunner;
  * {@link TestPgRegressInsertOnConflict} and its Batch* subclasses.
  *
  * Pushdown only changes the request pattern, never the result, so the same expected files apply.
- * As the eligibility gate widens (multi-row, DO UPDATE, partitioned targets), those files start
- * validating pushdown results without any further test changes.
+ * DO NOTHING and DO UPDATE each have their own preview flag, and both are enabled here. As the
+ * eligibility gate widens (multi-row, partitioned targets), those files start validating pushdown
+ * results without any further test changes.
  */
 @RunWith(value=YBTestRunner.class)
 public class TestPgRegressInsertOnConflictPushdown extends TestPgRegressInsertOnConflict {
-  public static final String YB_INSERT_ON_CONFLICT_PUSHDOWN_FLAG =
-      "ysql_yb_enable_ioc_do_nothing_pushdown";
+  private static final String[] PUSHDOWN_FLAGS = {
+      "ysql_yb_enable_ioc_do_nothing_pushdown",
+      "ysql_yb_enable_ioc_do_update_pushdown",
+  };
+
+  // Also used by TestPgRegressIsolationInsertOnConflictPushdown.
+  static void enablePushdownFlags(Map<String, String> flags) {
+    for (String flag : PUSHDOWN_FLAGS) {
+      flags.merge("allowed_preview_flags_csv", flag, (e, a) -> e + "," + a);
+      flags.put(flag, "true");
+    }
+  }
 
   @Override
   protected Map<String, String> getTServerFlags() {
     Map<String, String> flags = super.getTServerFlags();
-    flags.merge("allowed_preview_flags_csv", YB_INSERT_ON_CONFLICT_PUSHDOWN_FLAG,
-                (e, a) -> e + "," + a);
-    flags.put(YB_INSERT_ON_CONFLICT_PUSHDOWN_FLAG, "true");
+    enablePushdownFlags(flags);
     return flags;
   }
 }
