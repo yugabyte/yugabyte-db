@@ -71,3 +71,5 @@ To apply operating system patch or upgrade, do the following:
 1. Click **Upgrade**.
 
 When finished, you can confirm all nodes in the universe are running correctly in YugabyteDB Anywhere by navigating to the universe **Nodes** tab.
+
+In YugabyteDB Anywhere v2026.2 and later, a Linux version upgrade can also install [earlyoom](../../create-deployments/create-universes-overview/#user-level-oom-killer), a service that protects YB-TServer and YB-Master when a node runs low on memory. Refer to [Install earlyoom on existing universes](../../create-deployments/create-universes-overview/#install-earlyoom-on-existing-universes).
