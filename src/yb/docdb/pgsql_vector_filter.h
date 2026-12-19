@@ -44,8 +44,8 @@ class PgsqlVectorFilter {
 
   ~PgsqlVectorFilter();
 
-  // Returns whether the search has to filter its candidates. Once stop_search passes, the filter
-  // fails the search with TimedOut.
+  // Returns whether the search has to filter its candidates. If it does, the first candidate
+  // checked after stop_search fails the search with TimedOut.
   Result<bool> Init(const PgsqlReadOperationData& data, CoarseTimePoint stop_search);
 
   bool operator()(const vector_index::VectorId& vector_id, Slice payload);
