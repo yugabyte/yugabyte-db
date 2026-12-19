@@ -1018,24 +1018,23 @@ static void
 LWLockQueueSelf(LWLock *lock, LWLockMode mode)
 {
 	/*
+	 * YB: The postmaster acquires LWLocks while cleaning up after a killed
+	 * backend, but it must not wait for one: the holder may be dead too, and
+	 * then nobody would ever wake the postmaster up.  Raise an ERROR, so the
+	 * caller can fall back to restarting all backends.
+	 */
+	if (MyProc == NULL && !IsUnderPostmaster)
+		elog(ERROR, "postmaster cannot wait for an LWLock");
+
+	/*
 	 * If we don't have a PGPROC structure, there's no way to wait. This
 	 * should never occur, since MyProc should only be null during shared
 	 * memory initialization.
 	 */
-	PGPROC	   *proc = MyProc;
-
-	/* YB */
-	if (!IsUnderPostmaster && proc == NULL)
-	{
-		if (KilledProcToClean == NULL)
-			elog(PANIC, "postmaster cannot wait without a killed process struct");
-		proc = KilledProcToClean;
-	}
-
-	if (proc == NULL)
+	if (MyProc == NULL)
 		elog(PANIC, "cannot wait without a PGPROC structure");
 
-	if (proc->lwWaiting != LW_WS_NOT_WAITING)
+	if (MyProc->lwWaiting != LW_WS_NOT_WAITING)
 		elog(PANIC, "queueing for lock while waiting on another one");
 
 	LWLockWaitListLock(lock);
@@ -1043,14 +1042,14 @@ LWLockQueueSelf(LWLock *lock, LWLockMode mode)
 	/* setting the flag is protected by the spinlock */
 	pg_atomic_fetch_or_u32(&lock->state, LW_FLAG_HAS_WAITERS);
 
-	proc->lwWaiting = LW_WS_WAITING;
-	proc->lwWaitMode = mode;
+	MyProc->lwWaiting = LW_WS_WAITING;
+	MyProc->lwWaitMode = mode;
 
 	/* LW_WAIT_UNTIL_FREE waiters are always at the front of the queue */
 	if (mode == LW_WAIT_UNTIL_FREE)
-		proclist_push_head(&lock->waiters, GetNumberFromPGProc(proc), lwWaitLink);
+		proclist_push_head(&lock->waiters, MyProcNumber, lwWaitLink);
 	else
-		proclist_push_tail(&lock->waiters, GetNumberFromPGProc(proc), lwWaitLink);
+		proclist_push_tail(&lock->waiters, MyProcNumber, lwWaitLink);
 
 	/* Can release the mutex now */
 	LWLockWaitListUnlock(lock);
@@ -1071,16 +1070,6 @@ static void
 LWLockDequeueSelf(LWLock *lock)
 {
 	bool		on_waitlist;
-	PGPROC	   *proc = MyProc;
-
-	/* YB */
-	if (proc == NULL)
-	{
-		Assert(!IsUnderPostmaster);
-		if (KilledProcToClean == NULL)
-			elog(PANIC, "postmaster cannot wait without a killed process struct");
-		proc = KilledProcToClean;
-	}
 
 #ifdef LWLOCK_STATS
 	lwlock_stats *lwstats;
@@ -1097,9 +1086,9 @@ LWLockDequeueSelf(LWLock *lock)
 	 * The removal happens with the wait list lock held, so there's no race in
 	 * this check.
 	 */
-	on_waitlist = proc->lwWaiting == LW_WS_WAITING;
+	on_waitlist = MyProc->lwWaiting == LW_WS_WAITING;
 	if (on_waitlist)
-		proclist_delete(&lock->waiters, GetNumberFromPGProc(proc), lwWaitLink);
+		proclist_delete(&lock->waiters, MyProcNumber, lwWaitLink);
 
 	if (proclist_is_empty(&lock->waiters) &&
 		(pg_atomic_read_u32(&lock->state) & LW_FLAG_HAS_WAITERS) != 0)
@@ -1112,7 +1101,7 @@ LWLockDequeueSelf(LWLock *lock)
 
 	/* clear waiting state again, nice for debugging */
 	if (on_waitlist)
-		proc->lwWaiting = LW_WS_NOT_WAITING;
+		MyProc->lwWaiting = LW_WS_NOT_WAITING;
 	else
 	{
 		int			extraWaits = 0;
@@ -1135,8 +1124,8 @@ LWLockDequeueSelf(LWLock *lock)
 		 */
 		for (;;)
 		{
-			PGSemaphoreLock(proc->sem);
-			if (proc->lwWaiting == LW_WS_NOT_WAITING)
+			PGSemaphoreLock(MyProc->sem);
+			if (MyProc->lwWaiting == LW_WS_NOT_WAITING)
 				break;
 			extraWaits++;
 		}
@@ -1145,7 +1134,7 @@ LWLockDequeueSelf(LWLock *lock)
 		 * Fix the process wait semaphore's count for any absorbed wakeups.
 		 */
 		while (extraWaits-- > 0)
-			PGSemaphoreUnlock(proc->sem);
+			PGSemaphoreUnlock(MyProc->sem);
 	}
 
 #ifdef LOCK_DEBUG
@@ -1177,9 +1166,6 @@ LWLockAcquire(LWLock *lock, LWLockMode mode)
 
 	lwstats = get_lwlock_stats_entry(lock);
 #endif
-
-	if (!IsUnderPostmaster && MyProc == NULL && KilledProcToClean != NULL)
-		proc = KilledProcToClean;
 
 	Assert(mode == LW_SHARED || mode == LW_EXCLUSIVE);
 
