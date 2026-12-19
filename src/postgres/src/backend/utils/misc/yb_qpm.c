@@ -852,7 +852,16 @@ qpmProcess(QueryDesc *queryDesc)
 		(yb_qpm_configuration.track_catalog_queries ||
 		 !qpmReferencesCatalogRelation(queryDesc)))
 	{
+		MemoryContext oldContext;
+
 		CHECK_GLOBALS;
+		/*
+		 * The caller's context can outlive this execution, so allocate in the
+		 * query's context, which standard_ExecutorEnd frees right after this
+		 * hook.
+		 */
+		oldContext = MemoryContextSwitchTo(queryDesc->estate->es_query_cxt);
+
 		/*
 		 * Insert or update an entry. query_instr->total is already final:
 		 * ExecutorRun and ExecutorFinish start and stop the timer.
@@ -860,6 +869,8 @@ qpmProcess(QueryDesc *queryDesc)
 		qpmInsert(0, 0, queryDesc->plannedstmt->queryId, 0,
 				  NULL, NULL, NULL,
 				  queryDesc, NULL, NULL, 0.0, 0.0);
+
+		MemoryContextSwitchTo(oldContext);
 	}
 }
 
