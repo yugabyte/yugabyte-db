@@ -1946,6 +1946,61 @@ public class TestYbQueryDiagnostics extends BasePgSQLTest {
     }
 
     /**
+     * Verifies that at most 100 bundles can be in progress at the same time (GH#36527).
+     *
+     * The limit used to be unenforced: when more than 100 bundles expired together,
+     * the bgworker copied them into a fixed-size array of 100 entries and crashed.
+     *
+     * Opens 100 bundles with an interval long enough that none expires during the test,
+     * then checks that:
+     * - the 101st bundle is rejected,
+     * - a duplicate query id is still reported as a duplicate while the limit is reached,
+     * - cancelling a bundle frees a slot for a new one.
+     */
+    @Test
+    public void testMaxBundlesInProgress() throws Exception {
+        setUpQueryDiagnostics();
+        final int maxBundlesInProgress = 100;
+        final int diagnosticsInterval = 300;
+
+        try (Statement statement = connection.createStatement()) {
+            /* Reserve 100 consecutive unique query ids */
+            int lastQueryId = queryIdGenerator.addAndGet(maxBundlesInProgress);
+            int firstQueryId = lastQueryId - maxBundlesInProgress + 1;
+
+            /* Start 100 bundles */
+            ResultSet resultSet = statement.executeQuery(String.format(
+                "SELECT count(yb_query_diagnostics(q, %d)) FROM generate_series(%d, %d) q",
+                diagnosticsInterval, firstQueryId, lastQueryId));
+            assertTrue(resultSet.next());
+            assertEquals(maxBundlesInProgress, resultSet.getInt(1));
+
+            /* The 101st bundle must be rejected */
+            String extraQueryId = generateUniqueQueryId();
+            String startExtraBundle = String.format("SELECT yb_query_diagnostics(%s, %d)",
+                                                    extraQueryId, diagnosticsInterval);
+            runInvalidQuery(statement, startExtraBundle,
+                            "too many query diagnostics bundles in progress");
+
+            /* A duplicate query id is still reported as a duplicate */
+            runInvalidQuery(statement,
+                            String.format("SELECT yb_query_diagnostics(%d, %d)",
+                                          firstQueryId, diagnosticsInterval),
+                            "is already being generated");
+
+            /* Cancelling a bundle frees a slot */
+            statement.execute("SELECT yb_cancel_query_diagnostics(" + firstQueryId + ")");
+            statement.execute(startExtraBundle);
+
+            /* Cancel the remaining bundles so that they do not outlive the test */
+            statement.execute(String.format(
+                "SELECT yb_cancel_query_diagnostics(q) FROM generate_series(%d, %d) q",
+                firstQueryId + 1, lastQueryId));
+            statement.execute("SELECT yb_cancel_query_diagnostics(" + extraQueryId + ")");
+        }
+    }
+
+    /**
      * Tests query diagnostics for constants collection in a multi-threaded environment.
      * Spawns multiple threads that concurrently insert random data into a table,
      * then validates if all constants are correctly formatted in the diagnostics output.
