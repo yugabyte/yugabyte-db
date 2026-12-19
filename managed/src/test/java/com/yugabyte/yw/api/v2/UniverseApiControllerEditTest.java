@@ -26,6 +26,7 @@ import api.v2.models.YBAValidationResponse;
 import com.yugabyte.yba.v2.client.ApiException;
 import com.yugabyte.yba.v2.client.api.UniverseApi;
 import com.yugabyte.yba.v2.client.models.AvailabilityZoneGFlags;
+import com.yugabyte.yba.v2.client.models.AvailabilityZoneNodeSpec;
 import com.yugabyte.yba.v2.client.models.ClusterAddSpec;
 import com.yugabyte.yba.v2.client.models.ClusterEditSpec;
 import com.yugabyte.yba.v2.client.models.ClusterGFlags;
@@ -71,11 +72,14 @@ import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.forms.UniverseConfigureTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.AZOverrides;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.PerProcessDetails;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ProviderSpecification;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent.ManagedLoadBalancerConfig;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntentOverrides;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.ImageBundle;
 import com.yugabyte.yw.models.ImageBundleDetails;
@@ -83,6 +87,7 @@ import com.yugabyte.yw.models.InstanceType;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
@@ -2078,6 +2083,106 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
     universe.updateConfig(Map.of(Universe.HELM2_LEGACY, Universe.HelmLegacy.V3.toString()));
     universe.save();
     return Universe.getOrBadRequest(k8sUuid);
+  }
+
+  // Gives every AZ of the K8s universe's primary cluster a tserver per-AZ storage class, as a
+  // provider zone's STORAGE_CLASS does when the universe is created.
+  private void seedTserverZoneStorageClass(UUID universeUuid, String storageClass) {
+    Universe.saveDetails(
+        universeUuid,
+        univ -> {
+          UniverseDefinitionTaskParams details = univ.getUniverseDetails();
+          UserIntent userIntent = details.getPrimaryCluster().userIntent;
+          Map<UUID, AZOverrides> azOverrides = new HashMap<>();
+          for (UUID azUuid : details.getPrimaryCluster().placementInfo.getAllAZUUIDs()) {
+            DeviceInfo deviceInfo = new DeviceInfo();
+            deviceInfo.storageClass = storageClass;
+            PerProcessDetails perProcess = new PerProcessDetails();
+            perProcess.setDeviceInfo(deviceInfo);
+            AZOverrides azOverride = new AZOverrides();
+            azOverride.setPerProcess(new HashMap<>(Map.of(ServerType.TSERVER, perProcess)));
+            azOverrides.put(azUuid, azOverride);
+          }
+          UserIntentOverrides overrides = new UserIntentOverrides();
+          overrides.setAzOverrides(azOverrides);
+          userIntent.setUserIntentOverrides(overrides);
+          univ.setUniverseDetails(details);
+        });
+  }
+
+  private UniverseEditSpec k8sTserverStorageClassEditSpec(
+      UUID universeUuid, String storageClass, boolean alsoSetAzNodeSpec) throws ApiException {
+    UniverseSpec universeSpec =
+        new UniverseApi().getUniverse(customer.getUuid(), universeUuid).getSpec();
+    ClusterSpec primaryClusterSpec =
+        universeSpec.getClusters().stream()
+            .filter(c -> c.getClusterType() == ClusterTypeEnum.PRIMARY)
+            .findAny()
+            .orElseThrow();
+    ClusterNodeSpec nodeSpec = primaryClusterSpec.getNodeSpec();
+    nodeSpec.getStorageSpec().storageClass(storageClass);
+    if (nodeSpec.getTserver() != null && nodeSpec.getTserver().getStorageSpec() != null) {
+      nodeSpec.getTserver().getStorageSpec().storageClass(storageClass);
+    }
+    assertTrue("expected per-AZ node specs", MapUtils.isNotEmpty(nodeSpec.getAzNodeSpec()));
+    if (alsoSetAzNodeSpec) {
+      for (AvailabilityZoneNodeSpec azSpec : nodeSpec.getAzNodeSpec().values()) {
+        if (azSpec.getStorageSpec() != null) {
+          azSpec.getStorageSpec().storageClass(storageClass);
+        }
+        if (azSpec.getTserver() != null && azSpec.getTserver().getStorageSpec() != null) {
+          azSpec.getTserver().getStorageSpec().storageClass(storageClass);
+        }
+      }
+    }
+    return new UniverseEditSpec()
+        .expectedUniverseVersion(-1)
+        .clusters(
+            List.of(new ClusterEditSpec().uuid(primaryClusterSpec.getUuid()).nodeSpec(nodeSpec)))
+        .universeSettings(new UniverseSettings().expertMode(true));
+  }
+
+  // PLAT-23423: a per-AZ storage class outranks the cluster-level one, so a v2 edit of only the
+  // cluster-level class would be recorded but never reach the PVCs.
+  @Test
+  public void testEditUniverseV2K8sStorageClassRejectedWhenZoneOverrides() throws ApiException {
+    UUID k8sUuid = setupKubernetesUniverseInDB().getUniverseUUID();
+    seedTserverZoneStorageClass(k8sUuid, "zone-sc");
+    UniverseEditSpec universeEditSpec =
+        k8sTserverStorageClassEditSpec(k8sUuid, "new-sc", false /* alsoSetAzNodeSpec */);
+
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () -> new UniverseApi().editUniverse(customer.getUuid(), k8sUuid, universeEditSpec));
+    assertEquals(400, ex.getCode());
+    assertThat(ex.getResponseBody(), containsString("have their own storage class"));
+    verify(mockCommissioner, never())
+        .submit(eq(TaskType.EditKubernetesUniverse), any(UniverseDefinitionTaskParams.class));
+  }
+
+  // The remedy the error names: change the per-AZ storage class in the same edit.
+  @Test
+  public void testEditUniverseV2K8sStorageClassAllowedWithAzNodeSpec() throws ApiException {
+    UUID k8sUuid = setupKubernetesUniverseInDB().getUniverseUUID();
+    seedTserverZoneStorageClass(k8sUuid, "zone-sc");
+    UniverseEditSpec universeEditSpec =
+        k8sTserverStorageClassEditSpec(k8sUuid, "new-sc", true /* alsoSetAzNodeSpec */);
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.EditKubernetesUniverse);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseDefinitionTaskParams.class)))
+        .thenReturn(fakeTaskUUID);
+
+    new UniverseApi().editUniverse(customer.getUuid(), k8sUuid, universeEditSpec);
+
+    ArgumentCaptor<UniverseConfigureTaskParams> captor =
+        ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.EditKubernetesUniverse), captor.capture());
+    Cluster primary = captor.getValue().getPrimaryCluster();
+    for (UUID azUuid : primary.placementInfo.getAllAZUUIDs()) {
+      assertEquals(
+          "new-sc",
+          primary.userIntent.evaluateDeviceInfoForAz(azUuid, ServerType.TSERVER).storageClass);
+    }
   }
 
   // A K8s full move (here triggered by changing the tserver storage volume count) must bump the
