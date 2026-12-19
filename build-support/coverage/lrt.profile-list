@@ -1,0 +1,29 @@
+# Clang -fprofile-list for the "cov" build type: the transactions and locking (LRT) C++ code.
+# PostgreSQL compiles with relative paths that these globs cannot match; postgres.profile-list
+# instruments it instead. Format: https://clang.llvm.org/docs/SanitizerSpecialCaseList.html
+# An "allow" match wins over "skip" and "forbid" entries, so exclusions inside an allowed path do
+# not work: narrow the allow globs instead.
+default:skip
+
+source:*/src/yb/yql/pggate/*=allow
+source:*/src/yb/docdb/*=allow
+
+source:*/src/yb/tablet/tablet.cc=allow
+source:*/src/yb/tablet/write_query.cc=allow
+source:*/src/yb/tablet/transaction_*=allow
+source:*/src/yb/tablet/running_transaction*=allow
+source:*/src/yb/tablet/*_intents_task.cc=allow
+
+source:*/src/yb/tserver/pg_client_s*=allow
+source:*/src/yb/tserver/read_query.cc=allow
+source:*/src/yb/tserver/ts_local_lock_manager.cc=allow
+source:*/src/yb/tserver/ysql_advisory_lock_table.cc=allow
+
+source:*/src/yb/client/transaction*=allow
+
+source:*/src/yb/common/transaction.cc=allow
+source:*/src/yb/common/object_lock_tracker.cc=allow
+
+source:*/src/yb/master/object_lock_info_manager.cc=allow
+source:*/src/yb/master/ysql_ddl_handler.cc=allow
+source:*/src/yb/master/ysql_ddl_verification_task.cc=allow
