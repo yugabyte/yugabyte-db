@@ -69,6 +69,7 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.filters.MetricFilter;
 import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
+import com.yugabyte.yw.models.helpers.KnownAlertLabels;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.PlatformMetrics;
@@ -852,6 +853,63 @@ public class HealthCheckerTest extends FakeDBApplication {
     // when the universe is busy with a task, so they never go stale. The health check command
     // (3 = one per node) only runs when the universe is not busy.
     verifyNodeUniverseManager(6, shouldCheck ? 3 : 0);
+  }
+
+  @Test
+  public void testCheckSingleUniverse_PausedClearsYbControllerProcessCount() {
+    Universe u =
+        Universe.saveDetails(
+            setupUniverse("test").getUniverseUUID(),
+            univ -> {
+              UniverseDefinitionTaskParams details = univ.getUniverseDetails();
+              details.universePaused = true;
+              univ.setUniverseDetails(details);
+            });
+    saveYbControllerProcessCount(u, 2);
+
+    runHealthCheck(u);
+
+    assertThat(ybControllerProcessCounts(u), hasSize(0));
+  }
+
+  @Test
+  public void testCheckSingleUniverse_BusyClearsYbControllerProcessCount() {
+    Universe u =
+        Universe.saveDetails(
+            setupUniverse("test").getUniverseUUID(),
+            univ -> {
+              UniverseDefinitionTaskParams details = univ.getUniverseDetails();
+              details.updateInProgress = true;
+              details.updatingTask = TaskType.AddNodeToUniverse;
+              univ.setUniverseDetails(details);
+            });
+    setupAlertingData(null, false, false);
+    saveYbControllerProcessCount(u, 2);
+
+    runHealthCheck(u);
+
+    assertThat(ybControllerProcessCounts(u), hasSize(0));
+  }
+
+  private void saveYbControllerProcessCount(Universe u, double value) {
+    metricService.setMetric(
+        new Metric()
+            .setCustomerUUID(defaultCustomer.getUuid())
+            .setName(HealthCheckMetrics.YB_CONTROLLER_PROCESS_COUNT_METRIC)
+            .setSourceUuid(u.getUniverseUUID())
+            .setExpireTime(Date.from(Instant.now().plusSeconds(600)))
+            .setKeyLabel(KnownAlertLabels.NODE_NAME, "host-n1"),
+        value);
+    assertThat(ybControllerProcessCounts(u), hasSize(1));
+  }
+
+  private List<Metric> ybControllerProcessCounts(Universe u) {
+    return metricService.list(
+        MetricFilter.builder()
+            .customerUuid(defaultCustomer.getUuid())
+            .sourceUuid(u.getUniverseUUID())
+            .metricNamesStr(List.of(HealthCheckMetrics.YB_CONTROLLER_PROCESS_COUNT_METRIC))
+            .build());
   }
 
   @Test

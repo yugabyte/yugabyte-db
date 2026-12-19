@@ -857,6 +857,7 @@ public class HealthChecker {
     if (details.universePaused) {
       log.warn(
           "Skipping universe " + params.universe.getName() + " as it is in the paused state...");
+      clearYbControllerProcessCount(params.customer, params.universe);
       return;
     }
     boolean universeBusyByTask = details.isUniverseBusyByTask();
@@ -1085,6 +1086,7 @@ public class HealthChecker {
     // Exit without calling script if the universe is in the "updating" state.
     // Doing the check before the Python script is executed.
     if (!canHealthCheckUniverse(params.universe.getUniverseUUID()) || isShutdown()) {
+      clearYbControllerProcessCount(params.customer, params.universe);
       return;
     }
 
@@ -1104,6 +1106,7 @@ public class HealthChecker {
     // It is not needed to analyze results if the universe has the "update in
     // progress" state.
     if (!canHealthCheckUniverse(params.universe.getUniverseUUID()) || isShutdown()) {
+      clearYbControllerProcessCount(params.customer, params.universe);
       return;
     }
 
@@ -1636,6 +1639,21 @@ public class HealthChecker {
   private static class UploadedScripts {
     String fingerprint;
     long uploadId;
+  }
+
+  // The extra YB-Controller alert waits 10 minutes on the stored process count. A skipped check
+  // stores nothing new, so a count from before the skip would outlast the wait and fire for a
+  // duplicate that may be gone.
+  private void clearYbControllerProcessCount(Customer customer, Universe universe) {
+    metricService.delete(
+        MetricFilter.builder()
+            .sourceKeys(
+                MetricSourceKey.builder()
+                    .customerUuid(customer.getUuid())
+                    .name(YB_CONTROLLER_PROCESS_COUNT_METRIC)
+                    .sourceUuid(universe.getUniverseUUID())
+                    .build())
+            .build());
   }
 
   private MetricFilter metricSourceKeysFilterWithHealthScriptMetrics(
