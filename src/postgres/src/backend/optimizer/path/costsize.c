@@ -10878,43 +10878,11 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		}
 	}
 
+	/* Finalised below once index_tuple_width is known. */
 	Cardinality	saop_pages_per_worker = 0;
 
 	index_tuple_width = yb_get_index_tuple_width(index, baserel_oid,
 												 is_primary_index);
-
-	/*
-	 * Per-worker SAOP page floor.  A colocated PK SAOP is dispatched by pggate
-	 * as one ybctid batch to the single colocated tablet
-	 * (SubstituteKeyBindsWithYbctids), so its RPCs do not scale with parallel
-	 * ranges.  Every other path (non-colocated PK, IOS, non-PK, serial)
-	 * sweeps one RPC per parallel-range partition (per executor when parallel).
-	 */
-	if (any_saop_bounded && num_sa_scans > 1.0)
-	{
-		if (is_primary_index && path->path.parallel_workers > 0 &&
-			baserel_is_colocated)
-		{
-			saop_pages_per_worker = 1.0;
-		}
-		else
-		{
-			Cardinality	saop_bounding_range_tuples =
-				clamp_row_est(saop_bounding_range_selectivity * index->tuples);
-			Cardinality	page_cap = (path->path.parallel_workers > 0)
-				? (Cardinality) yb_parallel_range_size
-				: (Cardinality) (yb_fetch_size_limit > 0 ? yb_fetch_size_limit
-														 : yb_parallel_range_size);
-			double		executors = (path->path.parallel_workers > 0
-									 ? num_executors : 1.0);
-
-			saop_pages_per_worker =
-				ceil(ceil(saop_bounding_range_tuples * index_tuple_width /
-						  page_cap) / executors);
-		}
-		saop_pages_per_worker =
-			fmin((double) num_sa_scans, fmax(saop_pages_per_worker, 1.0));
-	}
 
 	ybctid_width = yb_get_ybctid_width(baserel_oid, index, is_primary_index);
 	path->ybctid_width = ybctid_width;
@@ -10946,23 +10914,34 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		 * parallel ranges it reads.  An executor reads whole ranges, so
 		 * with fewer ranges than executors the full divisor would cost the
 		 * scan at less than the work of an executor that reads one range.
+		 * The row estimate above keeps the full divisor, which Gather
+		 * multiplies back.
+		 *
 		 * The scan reads the ranges that hold the tuples its index
-		 * conditions select; without a condition on the first index column
-		 * those tuples are spread over every range of the index.  The row
-		 * estimate above keeps the full divisor, which Gather multiplies
-		 * back.
+		 * conditions select.  Without a condition on the first index column
+		 * those tuples are spread over every range of the index.  The
+		 * elements of an IN list are spread over the ranges of its bounding
+		 * range, in at most one range for each element unless the selected
+		 * tuples fill more.
 		 */
-		Cardinality	range_tuples =
-			(index_conditions_on_each_column[0] != NIL) ?
-			num_index_tuples_in_range_total : index->tuples;
+		Cardinality	ranges;
 
-		parallel_divisor =
-			Min(parallel_divisor,
-				num_executors *
-				yb_parallel_partition_pages(range_tuples,
-											disk_index_tuple_width,
-											num_executors,
-											saop_pages_per_worker));
+		if (index_conditions_on_each_column[0] == NIL)
+			ranges = yb_parallel_ranges(index->tuples, disk_index_tuple_width);
+		else
+		{
+			ranges = yb_parallel_ranges(num_index_tuples_in_range_total,
+										disk_index_tuple_width);
+			if (num_sa_scans > 1.0)
+				ranges =
+					Max(ranges,
+						Min(num_sa_scans,
+							yb_parallel_ranges(saop_bounding_range_selectivity *
+											   index->tuples,
+											   disk_index_tuple_width)));
+		}
+
+		parallel_divisor = Min(parallel_divisor, ranges);
 
 		adjusted_index_tuples = index->tuples / parallel_divisor;
 		num_seeks = ceil(num_seeks / parallel_divisor);
@@ -11059,6 +11038,39 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	 */
 	first_fetch_limit = yb_first_fetch_limit(root, &path->path,
 											 local_clauses != NIL);
+
+	/*
+	 * Per-worker SAOP page floor.  A colocated PK SAOP is dispatched by pggate
+	 * as one ybctid batch to the single colocated tablet
+	 * (SubstituteKeyBindsWithYbctids), so its RPCs do not scale with parallel
+	 * ranges.  Every other path (non-colocated PK, IOS, non-PK, serial)
+	 * sweeps one RPC per parallel-range partition (per executor when parallel).
+	 */
+	if (any_saop_bounded && num_sa_scans > 1.0)
+	{
+		if (is_primary_index && path->path.parallel_workers > 0 &&
+			baserel_is_colocated)
+		{
+			saop_pages_per_worker = 1.0;
+		}
+		else
+		{
+			Cardinality	saop_bounding_range_tuples =
+				clamp_row_est(saop_bounding_range_selectivity * index->tuples);
+			Cardinality	page_cap = (path->path.parallel_workers > 0)
+				? (Cardinality) yb_parallel_range_size
+				: (Cardinality) (yb_fetch_size_limit > 0 ? yb_fetch_size_limit
+														 : yb_parallel_range_size);
+			double		executors = (path->path.parallel_workers > 0
+									 ? num_executors : 1.0);
+
+			saop_pages_per_worker =
+				ceil(ceil(saop_bounding_range_tuples * index_tuple_width /
+						  page_cap) / executors);
+		}
+		saop_pages_per_worker =
+			fmin((double) num_sa_scans, fmax(saop_pages_per_worker, 1.0));
+	}
 
 	/*
 	 * Compute the final result width.
