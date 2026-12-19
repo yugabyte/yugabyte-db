@@ -84,6 +84,11 @@ Result<bool> ShouldReplicateKey(
   return hashed_group[0].GetInt64() == *db_oid_to_get_sequences_for;
 }
 
+bool IncludeSubtransactions(const XClusterGetChangesContext& context) {
+  return context.override_include_subtransactions.value_or(
+      FLAGS_xcluster_enable_subtxn_abort_propagation);
+}
+
 Status PopulateWriteRecord(
     const XClusterGetChangesContext& context,
     const consensus::LWReplicateMsg& msg) {
@@ -155,8 +160,7 @@ Status PopulateWriteRecord(
         auto* transaction_state = record->mutable_transaction_state();
         transaction_state->set_transaction_id(batch.transaction().transaction_id().ToBuffer());
         transaction_state->add_tablets(context.tablet_peer->tablet_id());
-        if (FLAGS_xcluster_enable_subtxn_abort_propagation &&
-            batch.subtransaction().has_subtransaction_id()) {
+        if (IncludeSubtransactions(context) && batch.subtransaction().has_subtransaction_id()) {
           record->set_subtransaction_id(batch.subtransaction().subtransaction_id());
         }
       }
@@ -196,7 +200,7 @@ Status PopulateTransactionRecord(
 
   record->set_operation(CDCRecordPB::APPLY);
   txn_state->set_commit_hybrid_time(transaction_state.commit_hybrid_time());
-  if (FLAGS_xcluster_enable_subtxn_abort_propagation) {
+  if (IncludeSubtransactions(context)) {
     auto aborted_subtransactions =
         VERIFY_RESULT(SubtxnSet::FromPB(transaction_state.aborted().set()));
     aborted_subtransactions.ToPB(txn_state->mutable_aborted()->mutable_set());
@@ -416,6 +420,7 @@ Status GetChangesForXCluster(const XClusterGetChangesContext& context) {
   OpId previous_checkpoint = context.from_op_id;
 
   bool exit_early = false;
+  bool stop_before = false;
   for (const auto& msg_ptr : messages) {
     const auto& msg = *msg_ptr;
     checkpoint = OpId::FromPB(msg.id());
@@ -435,9 +440,19 @@ Status GetChangesForXCluster(const XClusterGetChangesContext& context) {
           exit_early = true;
         }
         break;
+      case consensus::OperationType::SNAPSHOT_OP:
+        stop_before = context.update_on_snapshot_op_func &&
+                      VERIFY_RESULT(context.update_on_snapshot_op_func(msg.ToGoogleProtobuf()));
+        break;
       default:
         // Nothing to do for other operation types.
         break;
+    }
+    if (stop_before) {
+      checkpoint = previous_checkpoint;
+      *context.have_more_messages = HaveMoreMessages::kTrue;
+      exit_early = true;
+      break;
     }
     ht_of_last_returned_message = HybridTime(msg.hybrid_time());
 
