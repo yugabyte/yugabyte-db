@@ -2038,11 +2038,55 @@ The [all_masters_have_universe_key_in_memory](#all-masters-have-universe-key-in-
 
 ```sh
 yb-admin \
-    --master_addresses <master-addresses> rotate_universe_key_in_memory <key-id>
+    --master_addresses <master-addresses> rotate_universe_key_in_memory <key-id> [allow_short_key]
 ```
 
 * *master-addresses*: Comma-separated list of YB-Master hosts and ports. Default is `localhost:7100`.
 * *key-id*: Universe-unique identifier (can be any string, such as a string of a UUID) that will be associated to the universe key contained in the contents of *key-path* as a byte[].
+* `allow_short_key`: (Optional) Rotate to the key even if it is shorter than the cluster's data keys, such as a 32-byte key on a cluster that uses AES-256. Without it, the rotation fails, because a shorter universe key limits the protection of every data key it encrypts to its own size. If the YB-Master flag `encryption_reject_short_universe_key` is true, such a rotation fails even with `allow_short_key`.
+
+#### set_encryption_algorithm
+
+Sets the encryption algorithm for newly written data files. With `AES_256_CTR`, new data files use 256-bit (AES-256) data keys. Existing files keep their keys until compaction rewrites them. Encryption at rest must be enabled, and any upgrade of the cluster must be finalized.
+
+Clusters that enable encryption at rest for the first time already use `AES_256_CTR`. Use this command to [migrate a cluster](../../secure/encryption-at-rest/#migrate-an-existing-cluster-to-aes-256) that enabled encryption at rest earlier.
+
+**Syntax**
+
+```sh
+yb-admin \
+    --master_addresses <master-addresses> set_encryption_algorithm <algorithm>
+```
+
+* *master-addresses*: Comma-separated list of YB-Master hosts and ports. Default is `localhost:7100`.
+* *algorithm*: `AES_256_CTR` or `AES_128_CTR`.
+
+#### get_universe_key_usage
+
+Lists every universe key in the universe key registry, and every key that a file on a YB-TServer needs, with the number of files and bytes that need it and the YB-TServers that hold them. Keys that no file needs are listed as `unused`. The latest universe key is marked `latest` while encryption at rest is enabled. The command reads the header of every file on every YB-TServer. If a YB-TServer cannot answer, for example because it is down, the output lists it as `Blocked` with the reason, and the key usage covers only the other YB-TServers. See [Retire an old universe key](../../secure/encryption-at-rest/#retire-an-old-universe-key).
+
+**Syntax**
+
+```sh
+yb-admin \
+    --master_addresses <master-addresses> get_universe_key_usage
+```
+
+* *master-addresses*: Comma-separated list of YB-Master hosts and ports. Default is `localhost:7100`.
+
+#### remove_universe_keys
+
+Removes the listed universe keys from the universe key registry. Checks key usage the same way as [get_universe_key_usage](#get-universe-key-usage) first, and removes nothing if any listed key is in use, is not in the registry, or is the latest universe key while encryption at rest is enabled, or if any YB-TServer is blocked. Also fails, removing nothing, if a YB-TServer moved existing files while key usage was being collected, for example by bootstrapping a tablet or creating a snapshot, or if the universe key was rotated meanwhile; in that case, run the command again. It also fails while an imported snapshot has not been restored, or an xCluster replication bootstrap is in progress, because either can copy in files from another universe.
+
+**Syntax**
+
+```sh
+yb-admin \
+    --master_addresses <master-addresses> remove_universe_keys <key-id> [<key-id>...]
+```
+
+* *master-addresses*: Comma-separated list of YB-Master hosts and ports. Default is `localhost:7100`.
+* *key-id*: Identifier of a universe key to remove, as listed by `get_universe_key_usage`.
 
 #### disable_encryption_in_memory
 

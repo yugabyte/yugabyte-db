@@ -22,6 +22,10 @@ type: docs
 
 You can enable and disable encryption at rest in a YugabyteDB cluster with a self-generated key.
 
+YugabyteDB uses two layers of keys. Each data file (SST file or WAL segment) is encrypted with its own randomly generated data key, using AES in CTR mode. The data key is stored in the file header, encrypted with the cluster-wide _universe key_ that you supply. The strength of the universe key depends on the length of the key file you generate, as described in the following section.
+
+The data key size is recorded when encryption at rest is enabled for the first time. Clusters that enable encryption at rest for the first time use 256-bit (AES-256) data keys. Clusters that enabled it earlier keep 128-bit (AES-128) data keys, including after an upgrade, until you [migrate them to AES-256](#migrate-an-existing-cluster-to-aes-256).
+
 Note that encryption can be applied at the following levels:
 
 - At the database layer, in which case the encryption process and its associated capabilities, such as key rotation, are cluster-wide.
@@ -35,13 +39,13 @@ Note that encryption can be applied at the following levels:
 
 You enable encryption as follows:
 
-1. Generate the universe key data of length 32, 40, or 48 by executing the following command on your local file system:
+1. Generate a 48-byte universe key by executing the following command on your local file system:
 
     ```sh
-    openssl rand -out /path/to/universe_key [ 32 | 40 | 48 ]
+    openssl rand -out /path/to/universe_key 48
     ```
 
-    Note that larger keys are more secure with slightly worse performance.
+    The first 16 bytes of the key file are used as the nonce and counter, and the rest is the AES key. A 48-byte file is therefore an AES-256 key. Key files of 32 and 40 bytes hold AES-128 and AES-192 keys. A universe key shorter than the cluster's data keys limits their protection to its own size, so on a cluster that uses AES-256 `rotate_universe_key_in_memory` rejects such a key unless you pass `allow_short_key`, and `set_encryption_algorithm` rejects a change to an algorithm whose data keys are longer than the latest universe key.
 
 1. Copy the key to master nodes. In the following example, assume a 3-node RF=3 cluster with `MASTER_ADDRESSES=ip1:7100,ip2:7100,ip3:7100`. Choose any string `<key_id>` for this key and use yb-admin to copy the key to each of the masters:
 
@@ -84,7 +88,7 @@ You can rotate the new key as follows:
 1. Create the key to be rotated by executing the following command:
 
     ```sh
-    openssl rand -out /path_to_universe_key_2 [ 32 | 40 | 48 ]
+    openssl rand -out /path_to_universe_key_2 48
     ```
 
     Make sure to use a different key path to avoid overwriting the previous key file.
@@ -104,7 +108,7 @@ You can rotate the new key as follows:
     yb-admin --master_addresses $MASTER_ADDRESSES rotate_universe_key_in_memory <key_id_2>
     ```
 
-    The new universe key encrypts new data. Existing files stay under the previous universe key until compaction rewrites them. There is no indicator of how much data is still under an earlier universe key. Keep every rotated universe key; the cluster needs it to read that data.
+    The new universe key encrypts new data. Existing files stay under the previous universe key until compaction rewrites them. The [encryption key report](#migrate-an-existing-cluster-to-aes-256) on each YB-TServer shows how many files are still under each universe key. Keep every rotated universe key; the cluster needs it to read that data.
 
 1. Verify the new key. To do this, check that the new key is encrypting the cluster, as follows:
 
@@ -119,6 +123,77 @@ You can rotate the new key as follows:
     ```
 
     `<key_id_2>` must be different from the previous `<key_id>`.
+
+## Migrate an existing cluster to AES-256
+
+Clusters that enabled encryption at rest before AES-256 became the default, or with a 32-byte universe key, have data protected by 128-bit keys. They remain supported. You can move such a cluster to AES-256 in place, without downtime, as follows. If you are upgrading the cluster, finalize the upgrade first.
+
+1. Rotate to a 48-byte universe key by following the steps in [Rotate new key](#rotate-new-key).
+
+1. Switch new data files to 256-bit data keys:
+
+    ```sh
+    yb-admin --master_addresses $MASTER_ADDRESSES set_encryption_algorithm AES_256_CTR
+    ```
+
+    YB-TServers pick up the change on their next heartbeat to the YB-Master leader.
+
+1. Perform a rolling restart of the YB-TServers, one node at a time.
+
+    The restart is not needed for the new key size: after the previous step, new data files, including those written by compaction, already use 256-bit keys. It is needed for the small files that a tablet otherwise writes once: each tablet's RocksDB `MANIFEST` and `IDENTITY` files, and its tablet and consensus metadata. A tablet keeps appending to the same `MANIFEST`, under the key it was created with, until the tablet is reopened, so without a restart the `MANIFEST` stays on its 128-bit key after every data file has been rewritten. Reopening a tablet rewrites its `IDENTITY` and metadata files that are under an older universe key.
+
+1. Rewrite existing data by running a full compaction of every table, including indexes. For example:
+
+    ```sh
+    yb-admin --master_addresses $MASTER_ADDRESSES compact_table ysql.yugabyte table_name 3600
+    ```
+
+    Compaction rewrites every data file under the new keys. Because it is the first change to each tablet's file list since the restart, it also makes RocksDB write a new `MANIFEST` and `CURRENT` file under the new keys. Restarting alone does not replace them, so compact after the restart, not before. Compaction adds disk I/O and CPU load, so compact one table at a time during a low-traffic period.
+
+1. Account for files that compaction does not rewrite:
+
+    - Snapshots, including those taken by [snapshot schedules](../../manage/backup-restore/point-in-time-recovery/), keep the files they reference until the snapshot is deleted or expires.
+    - WAL segments retained for xCluster replication, CDC, or WAL retention settings keep their keys until they are garbage-collected.
+
+1. Verify the result on each YB-TServer:
+
+    ```sh
+    curl "http://<tserver-host>:9000/api/v1/encryption-key-report?list_aes128_files"
+    ```
+
+    The report groups the files on the node by category (`Data`, `Wal`, `Snapshot`, `Metadata`), file type, data key size (`data_key_bits`), and the universe key that encrypts the data key (`universe_key_id`, `universe_key_bits`). `aes128_files` is the number of files still protected by a 128-bit key; with `list_aes128_files`, the report also lists their paths, up to 1000, and sets `aes128_paths_truncated` if there are more. `unreadable_files` counts files whose header could not be read, and `undecodable_files` counts encrypted files whose universe key is missing from the cluster, so their key sizes are unknown. Migration is complete when both are 0 and only the files described in the previous step remain on 128-bit keys. The report reads the header of every file on the node, so avoid running it frequently on nodes with many files.
+
+## Retire an old universe key
+
+Rotating the universe key or disabling encryption at rest does not rewrite existing files, so the cluster keeps needing old universe keys to read them. Once no file needs a key, you can remove it from the cluster's universe key registry, and then delete it from your key store.
+
+1. Move every file off the old key: perform a rolling restart of the YB-TServers, then run a full compaction of every table, as described in [Migrate an existing cluster to AES-256](#migrate-an-existing-cluster-to-aes-256). Delete or wait for the expiry of snapshots that reference files under the old key, and let retained WAL segments be garbage-collected.
+
+1. List the universe keys and their usage:
+
+    ```sh
+    yb-admin --master_addresses $MASTER_ADDRESSES get_universe_key_usage
+    ```
+
+    For each key in use, the output gives the number of files and bytes that need it and the YB-TServers that hold them; keys that no file needs are listed as `unused`. The command reads the header of every file on every YB-TServer. If a YB-TServer cannot answer, for example because it is down, the output lists it as `Blocked` with the reason, the key usage covers only the other YB-TServers, and no key can be removed until the blockers are resolved.
+
+1. Remove the unused keys you want to retire:
+
+    ```sh
+    yb-admin --master_addresses $MASTER_ADDRESSES remove_universe_keys <key-id> [<key-id>...]
+    ```
+
+    The command checks key usage again and removes nothing if any listed key is in use, or is the latest universe key while encryption at rest is enabled. It also fails, removing nothing, if any YB-TServer is not live, if a tablet's Raft configuration includes a YB-TServer that is not registered, or if a YB-TServer moved existing files while key usage was being collected, for example by bootstrapping a tablet from another node, creating a snapshot, splitting a tablet, or restoring a snapshot; in that case, run the command again. To avoid having to run it again, run it when YB-TServers are not moving files: outside snapshot schedule and backup windows, and when no tablets are being moved or split, for example after the load balancer is idle. A YB-TServer that is down still has files that need their keys, so bring it back or remove it from the cluster first. The command also fails while a backup is being restored (an imported snapshot that has not been restored yet) or an xCluster replication bootstrap is in progress, because both copy in files encrypted by another universe; restore or delete the imported snapshot, or wait for the bootstrap to finish.
+
+To retire a key while a YB-TServer is permanently lost:
+
+1. Drop any table whose only replica was on the lost node, if you accept losing its data. If a snapshot schedule, xCluster replication, or CDC covers the table, the drop keeps its tablets until the table is removed from the schedule and its snapshots expire, or until the replication or stream is dropped.
+1. Blacklist the node (`change_blacklist ADD`) and wait for its replicas to move to other nodes.
+1. Remove it with `remove_tablet_server`.
+
+A removed node must not rejoin the cluster with its old data directories after a key it used has been removed: it can no longer read those files. Clear its data directories first.
+
+`get_universe_key_usage` and `remove_universe_keys` check only the files on the YB-TServers. Before removing a key, and before deleting it from your key store, make sure that no backup you might restore needs it.
 
 ## Disable encryption
 
