@@ -69,6 +69,7 @@ import com.yugabyte.yw.models.Backup.BackupCategory;
 import com.yugabyte.yw.models.Backup.BackupState;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.CustomerTask;
+import com.yugabyte.yw.models.NodeAgent;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
@@ -86,7 +87,9 @@ import com.yugabyte.yw.models.helpers.CustomerConfigConsts;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.io.IOException;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -1198,16 +1201,25 @@ public class BackupHelper {
   }
 
   /**
-   * The provider's entry YBA itself can use for {@code targetCloud}, or null. Never an OCI
-   * provider's gcp entry: its OIDC audience does not fit the AWS-based credential YBA builds.
+   * The provider's entry YBA itself can use for {@code targetCloud}, or null. A gcp entry that is
+   * for OCI nodes has an OIDC audience that does not fit the AWS-based credential YBA builds, so
+   * YBA takes its {@code ybaAudience} instead, and nothing when that is unset. Never an OCI
+   * provider's aws entry, for the same reason.
    */
   @Nullable
   private static CrossCloudFederationTarget ybaUsableTarget(
       Provider provider, CloudType targetCloud) {
-    if (targetCloud == CloudType.gcp && provider.getCloudCode() == CloudType.oci) {
+    CrossCloudFederationTarget target =
+        CloudInfoInterface.getCrossCloudFederationTarget(provider, targetCloud);
+    if (targetCloud == CloudType.gcp && CloudInfoInterface.isGcpTargetForOciNodes(provider)) {
+      return target == null || StringUtils.isBlank(target.ybaAudience)
+          ? null
+          : CrossCloudFederationTarget.of(CloudType.gcp, target.ybaAudience, null);
+    }
+    if (targetCloud == CloudType.aws && provider.getCloudCode() == CloudType.oci) {
       return null;
     }
-    return CloudInfoInterface.getCrossCloudFederationTarget(provider, targetCloud);
+    return target;
   }
 
   public void validateRestoreOverwrites(
@@ -1404,6 +1416,12 @@ public class BackupHelper {
       // ReadOnlyClusterCreate then configure it on the nodes of every cluster they touch. A read
       // replica added, or a node re-imaged, by an older YBA has none, which is left to the YBC
       // check. Enabling it on the universe again configures them.
+      validateFederationTokensFresh(
+          universe,
+          forRestore
+              ? universe.getUniverseDetails().clusters
+              : Collections.singletonList(primaryCluster),
+          probeNodes);
       return;
     }
     // Once the API accepts a universe, it configures every cluster, read replicas included, each
@@ -1444,6 +1462,65 @@ public class BackupHelper {
                   provider.getName(),
                   storageConfig.getCustomerUUID(),
                   universe.getUniverseUUID()));
+        }
+      }
+    }
+  }
+
+  /**
+   * Fails when a node whose identity token is kept in a file (see {@link
+   * CrossCloudFederationDirections#writesTokenFile}) has an expired one, because its refresher
+   * stopped. Without this the backup fails later with an auth error from the bucket. A node whose
+   * token cannot be read, for example one with an older node-agent, is left to that error.
+   */
+  private void validateFederationTokensFresh(
+      Universe universe, List<Cluster> clusters, boolean probeNodes) {
+    for (Cluster cluster : clusters) {
+      if (cluster.userIntent.isMulticloudSupport()) {
+        continue;
+      }
+      for (NodeDetails node : universe.getRunningTserversinCluster(cluster.uuid)) {
+        CloudType nodeCloud = nodeCloud(universe, cluster, node, probeNodes);
+        if (nodeCloud == null || !CrossCloudFederationDirections.writesTokenFile(nodeCloud)) {
+          continue;
+        }
+        Optional<NodeAgent> nodeAgent =
+            nodeUniverseManager.maybeUpgradeAndGetNodeAgent(universe, node);
+        if (nodeAgent == null || !nodeAgent.isPresent()) {
+          continue;
+        }
+        Provider provider = Util.getProviderForNode(node, cluster);
+        List<String> command =
+            Arrays.asList(
+                nodeAgent.get().getHome() + "/pkg/bin/node-agent",
+                "federation",
+                "token-expiry",
+                "--dir",
+                provider.getYbHome() + "/.yugabyte/federation",
+                "--fips_enabled=false");
+        List<String> expired = Collections.emptyList();
+        try {
+          ShellResponse response = nodeUniverseManager.runCommand(node, universe, command);
+          if (response != null && response.code == ShellResponse.ERROR_CODE_SUCCESS) {
+            expired =
+                FederationTokenFreshness.expiredTokens(
+                    node.nodeName, response.extractRunCommandOutput(), Instant.now());
+          } else {
+            log.warn("Could not read the federation token expiry of node {}", node.nodeName);
+          }
+        } catch (RuntimeException e) {
+          log.warn(
+              "Could not read the federation token expiry of node {}: {}",
+              node.nodeName,
+              e.getMessage());
+        }
+        if (!expired.isEmpty()) {
+          throw new PlatformServiceException(
+              BAD_REQUEST,
+              String.format(
+                  "Universe %s cannot reach its bucket: %s. Check that the token refresher on the"
+                      + " node is running and can reach its identity domain.",
+                  universe.getName(), String.join("; ", expired)));
         }
       }
     }

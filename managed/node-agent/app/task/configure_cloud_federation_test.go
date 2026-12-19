@@ -143,9 +143,10 @@ func TestValidateFederationDirection(t *testing.T) {
 		pb.ConfigureCloudFederationInput_AWS, pb.ConfigureCloudFederationInput_GCP,
 		pb.ConfigureCloudFederationInput_OCI
 	for pair, ok := range map[[2]pb.ConfigureCloudFederationInput_CloudProvider]bool{
-		{aws, gcp}: true, {gcp, aws}: true, {oci, gcp}: true, {none, gcp}: true, {none, aws}: true,
-		{aws, aws}: false, {gcp, gcp}: false, {aws, none}: false, {gcp, none}: false,
-		{oci, aws}: false, {aws, oci}: false, {gcp, oci}: false, {oci, oci}: false,
+		{aws, gcp}: true, {gcp, aws}: true, {oci, gcp}: true, {oci, aws}: true, {none, gcp}: true,
+		{none, aws}: true,
+		{aws, aws}:  false, {gcp, gcp}: false, {aws, none}: false, {gcp, none}: false,
+		{aws, oci}: false, {gcp, oci}: false, {oci, oci}: false,
 	} {
 		if err := validateFederationDirection(pair[0], pair[1]); (err == nil) != ok {
 			t.Errorf("%s -> %s: want supported=%t, got %v", pair[0], pair[1], ok, err)
