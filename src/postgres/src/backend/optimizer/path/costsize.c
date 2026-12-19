@@ -12738,46 +12738,99 @@ yb_run_cost_for_rows(Cost run_cost, Cost even_run_cost, double path_rows,
 }
 
 /*
- * yb_cost_append_for_one_partition
- *	  Redo the costs of cost_append() for an Append whose rescans each run at
- *	  most one subpath.
+ * yb_cost_append_for_exec_pruning
+ *	  Redo the costs of cost_append() for an Append whose rescans each run
+ *	  only the subpaths that the executor's partition pruning leaves.
  *
- * Unlike cost_append(), which sums the subpaths, this charges the Append one
- * subpath when the executor's partition pruning leaves at most one of them to
- * each rescan (yb_exec_pruning_leaves_one_subpath).  Pruning does so when the
- * join clauses of the path's parameterization equate the whole partition key
- * with values of the outer row, so summing the subpaths charges a nested loop
- * every partition of its inner table for each outer row.
+ * Unlike cost_append(), which sums the subpaths, this charges a rescan the
+ * subpaths that it is expected to run, when each value of the partition key
+ * that a rescan brings selects at most one of them
+ * (yb_exec_pruning_num_key_values).  Pruning does so when the join clauses of
+ * the path's parameterization equate the whole partition key with values of
+ * the outer row, so summing the subpaths charges a nested loop every
+ * partition of its inner table for each outer row, or for each batch of outer
+ * rows.
  *
- * Which subpath a rescan runs depends on the values of the parameters, so
- * the subpaths are averaged, each weighted by the tuples of its partition:
- * the rescans are assumed to reach the partitions in proportion to their
- * sizes.  A partition that no rescan reaches is therefore still charged its
- * share.
+ * Which subpath a value selects depends on the value, so each subpath is
+ * weighted by the tuples of its partition: the values are assumed to reach
+ * the partitions in proportion to their sizes.  A partition that no rescan
+ * reaches is therefore still charged its share.
  *
- * A batched Append is left as cost_append() costs it, because the keys of one
- * batch can be in several partitions.
+ * An unbatched rescan brings one value and runs one subpath, so the Append is
+ * charged the weighted average of the subpaths.  A batched rescan brings the
+ * values of one batch and runs the subpaths that at least one of them
+ * selects, so each subpath is charged by the probability that the batch
+ * reaches its partition.  For a batch of one value, that is the unbatched
+ * charge.
+ *
+ * Each subpath is costed as if every value of the batch matched in its
+ * partition.  A subpath that runs keeps that cost, because its scan looks up
+ * every value.  Its rows are scaled down to the values that are expected to
+ * reach its partition, so that the Append's rows take each value to match in
+ * one partition.
  */
 void
-yb_cost_append_for_one_partition(PlannerInfo *root, AppendPath *apath)
+yb_cost_append_for_exec_pruning(PlannerInfo *root, AppendPath *apath)
 {
 	RelOptInfo *rel = apath->path.parent;
 	ParamPathInfo *param_info = apath->path.param_info;
+	List	   *prmquals;
 	List	   *prunequal;
+	int			nvalues;
+	Relids		batchedrelids = YB_PATH_REQ_OUTER_BATCHED(&apath->path);
+	double		batch_values = 1;
 	double		total_tuples = 0;
 	double		rows = 0;
+	double		subpaths_run = 0;
 	Cost		startup_cost = 0;
 	Cost		total_cost = 0;
 	ListCell   *lc;
 
 	if (!enable_partition_pruning ||
-		param_info == NULL || param_info->ppi_clauses == NIL ||
-		YB_PATH_NEEDS_BATCHED_RELS(&apath->path))
+		param_info == NULL || param_info->ppi_clauses == NIL)
 		return;
 
 	/* cost_append() costs an ordered or parallel-aware Append its own way. */
 	if (apath->path.pathkeys != NIL || apath->path.parallel_aware)
 		return;
+
+	/*
+	 * The clauses that create_append_plan() passes for run-time pruning.  A
+	 * rescan of an unbatched path brings one value, so pruning has to look up
+	 * one.  For a batched path, only the lookups of the batch's values count:
+	 * the other lookups leave the same partitions for every batch.
+	 */
+	prmquals = yb_get_append_prmquals(root, &apath->path, batchedrelids);
+	prunequal = list_concat(extract_actual_clauses(rel->baserestrictinfo,
+												   false),
+							prmquals);
+	nvalues = yb_exec_pruning_num_key_values(root, rel, apath->subpaths,
+											 prunequal,
+											 !bms_is_empty(batchedrelids));
+	if (nvalues == 0 || (bms_is_empty(batchedrelids) && nvalues != 1))
+		return;
+
+	if (!bms_is_empty(batchedrelids))
+	{
+		/*
+		 * The size of the batch, from the batched clause among the join
+		 * clauses.  Several batched clauses are passed as one row comparison,
+		 * which gives no size for a single clause.
+		 */
+		batch_values = 0;
+		foreach(lc, prmquals)
+		{
+			Node	   *clause = (Node *) lfirst(lc);
+
+			if (is_opclause(clause) &&
+				list_length(((OpExpr *) clause)->args) == 2 &&
+				IsA(get_rightop(clause), YbBatchedExpr))
+				batch_values = yb_batch_expr_size(root, rel->relid,
+												  get_rightop(clause));
+		}
+		if (batch_values == 0)
+			return;
+	}
 
 	foreach(lc, apath->subpaths)
 	{
@@ -12790,27 +12843,72 @@ yb_cost_append_for_one_partition(PlannerInfo *root, AppendPath *apath)
 		total_tuples += subpath->parent->tuples;
 	}
 
-	/* The clauses that create_append_plan() passes for run-time pruning. */
-	prunequal = list_concat(extract_actual_clauses(rel->baserestrictinfo,
-												   false),
-							get_actual_clauses(param_info->ppi_clauses));
-	if (!yb_exec_pruning_leaves_one_subpath(root, rel, apath->subpaths,
-											prunequal))
-		return;
-
 	foreach(lc, apath->subpaths)
 	{
 		Path	   *subpath = (Path *) lfirst(lc);
 		double		weight;
+		double		run;
+		double		rows_scale;
 
 		weight = (total_tuples > 0)
 			? subpath->parent->tuples / total_tuples
 			: 1.0 / list_length(apath->subpaths);
 
-		rows += weight * subpath->rows;
-		startup_cost += weight * subpath->startup_cost;
-		total_cost += weight * subpath->total_cost;
+		run = weight;
+		rows_scale = weight;
+		if (batch_values > 1)
+		{
+			RestrictInfo *clause = NULL;
+			RestrictInfo *batched = NULL;
+			Selectivity value_sel;
+			Selectivity matched;
+			ListCell   *lc2;
+
+			/* The probability that a value of the batch selects the subpath. */
+			run = 1.0 - pow(1.0 - weight, batch_values);
+
+			/* The rows of a batched subpath are scaled by its batched clause. */
+			if (subpath->param_info == NULL)
+				return;
+			foreach(lc2, subpath->param_info->ppi_clauses)
+			{
+				clause = lfirst_node(RestrictInfo, lc2);
+				batched = yb_get_batched_restrictinfo(clause, batchedrelids,
+													  subpath->parent->relids);
+				if (batched != NULL)
+					break;
+			}
+			if (batched == NULL)
+				return;
+
+			/*
+			 * The subpath's rows are the fraction 'matched' of its partition,
+			 * the selectivity of the batched clause: what one value matches
+			 * times the values of the batch, capped at the whole partition.
+			 * Because of the cap, the scale is the ratio of that fraction for
+			 * the values that are expected to reach the partition to
+			 * 'matched', not the weight itself.
+			 */
+			value_sel = clause_selectivity(root, (Node *) clause,
+										   subpath->parent->relid,
+										   JOIN_INNER, NULL);
+			matched = clause_selectivity(root, (Node *) batched,
+										 subpath->parent->relid,
+										 JOIN_INNER, NULL);
+			if (matched > 0)
+				rows_scale = Min(1.0, batch_values * weight * value_sel) /
+					matched;
+		}
+
+		rows += rows_scale * subpath->rows;
+		subpaths_run += run;
+		startup_cost += run * subpath->startup_cost;
+		total_cost += run * subpath->total_cost;
 	}
+
+	/* The first row comes from the first subpath that runs. */
+	if (batch_values > 1 && subpaths_run > 0)
+		startup_cost /= subpaths_run;
 
 	apath->path.rows = clamp_row_est(rows);
 	apath->path.startup_cost = startup_cost;
