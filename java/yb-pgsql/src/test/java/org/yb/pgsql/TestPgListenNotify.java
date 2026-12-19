@@ -103,6 +103,17 @@ public class TestPgListenNotify extends BasePgListenNotifyTest {
     return flagMap;
   }
 
+  @Override
+  protected Map<String, String> getTServerFlags() {
+    Map<String, String> flagMap = super.getTServerFlags();
+    // cdc_intent_retention_ms must be at least these intervals, and triggerCdcStreamExpiry lowers
+    // the retention to 2s.
+    flagMap.put("update_min_cdc_indices_interval_secs", "1");
+    flagMap.put("update_min_cdc_indices_master_interval_secs", "1");
+    flagMap.put("cdcsdk_retention_barrier_no_revision_interval_secs", "1");
+    return flagMap;
+  }
+
   private HostAndPort getRpcHostPortForTServer(int index) {
     String pgHost = getPgHost(index);
     for (HostAndPort hp : miniCluster.getTabletServers().keySet()) {
