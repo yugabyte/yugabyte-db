@@ -11,6 +11,7 @@ import com.yugabyte.yw.forms.DeleteBackupParams;
 import com.yugabyte.yw.forms.DeleteBackupParams.DeleteBackupInfo;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Universe;
+import io.fabric8.kubernetes.api.model.DeletionPropagation;
 import io.fabric8.kubernetes.api.model.KubernetesResourceList;
 import io.fabric8.kubernetes.api.model.ObjectMeta;
 import io.fabric8.kubernetes.client.dsl.MixedOperation;
@@ -25,16 +26,21 @@ import io.yugabyte.operator.v1alpha1.StorageConfig;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.collections4.MapUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.yb.CommonTypes.TableType;
 import play.libs.Json;
 
 @Slf4j
 public class BackupReconciler implements ResourceEventHandler<Backup>, Runnable {
+  static final String DELETED_MESSAGE =
+      "Backup State: " + com.yugabyte.yw.models.Backup.BackupState.Deleted.name();
+
   private final SharedIndexInformer<Backup> informer;
   private final Lister<Backup> lister;
   private final MixedOperation<Backup, KubernetesResourceList<Backup>, Resource<Backup>>
@@ -209,17 +215,100 @@ public class BackupReconciler implements ResourceEventHandler<Backup>, Runnable 
   @Override
   public void onUpdate(Backup oldBackup, Backup newBackup) {
     if (newBackup.getMetadata().getDeletionTimestamp() != null) {
-      log.info("Backup has deletion timestamp set, treating as delete");
+      log.debug("Backup {} has deletion timestamp set, treating as delete", crName(newBackup));
       handleDelete(newBackup);
+      return;
+    }
+    // The informer resync runs every CR through here, so this also catches backups deleted
+    // without going through the garbage collector, and CRs left behind by older YBA versions.
+    if (isYbaBackupDeleted(newBackup)) {
+      cleanUpAfterBackupDeleted(newBackup, resourceClient, operatorUtils);
       return;
     }
     // Persist the latest resource YAML so the OperatorResource table stays current.
     resourceTracker.trackResource(
         newBackup, operatorUtils.getLocalPlatformInstanceUuid().orElse(null));
-    log.info(
-        "Got backup update {} {}, ignoring as backup does not support update.",
-        oldBackup,
-        newBackup);
+    if (!Objects.equals(
+        oldBackup.getMetadata().getResourceVersion(),
+        newBackup.getMetadata().getResourceVersion())) {
+      log.debug(
+          "Got backup update {}, ignoring as backup does not support update.", crName(newBackup));
+    }
+  }
+
+  // True when the CR's YBA backup no longer exists and the CR hasn't been marked deleted yet.
+  private boolean isYbaBackupDeleted(Backup backup) {
+    BackupStatus status = backup.getStatus();
+    if (status == null
+        || StringUtils.isBlank(status.getResourceUUID())
+        || DELETED_MESSAGE.equals(status.getMessage())) {
+      return false;
+    }
+    UUID backupUUID;
+    try {
+      backupUUID = UUID.fromString(status.getResourceUUID());
+    } catch (IllegalArgumentException e) {
+      return false;
+    }
+    return !com.yugabyte.yw.models.Backup.maybeGet(backupUUID).isPresent();
+  }
+
+  /**
+   * Updates the CR of a backup whose YBA record has been deleted. A CR that YBA created (for a
+   * scheduled or imported backup) is deleted. A CR the user created is only marked deleted, because
+   * a GitOps tool would re-apply a deleted CR and the re-applied CR would start a new backup.
+   */
+  static void cleanUpAfterBackupDeleted(
+      Backup backup,
+      MixedOperation<Backup, KubernetesResourceList<Backup>, Resource<Backup>> client,
+      OperatorUtils operatorUtils) {
+    String namespace = backup.getMetadata().getNamespace();
+    String name = backup.getMetadata().getName();
+    try {
+      if (isCreatedByYba(backup)) {
+        // The finalizer is there to delete the YBA backup, which is already gone. Removing it
+        // before the delete keeps the patch away from the orphan finalizer the delete adds:
+        // dropping that finalizer would cascade the delete after all.
+        operatorUtils.removeFinalizer(backup, client);
+        // Orphan, because incremental CRs are owned by the previous CR in their chain. Each CR
+        // gets here when its own backup is deleted, and a cascade would also delete a user's
+        // incremental CR built on this one.
+        client
+            .inNamespace(namespace)
+            .withName(name)
+            .withPropagationPolicy(DeletionPropagation.ORPHAN)
+            .delete();
+        log.info("Deleted Backup CR {}/{} because its backup was deleted", namespace, name);
+      } else {
+        client
+            .inNamespace(namespace)
+            .withName(name)
+            .editStatus(
+                cr -> {
+                  if (cr.getStatus() == null) {
+                    cr.setStatus(new BackupStatus());
+                  }
+                  cr.getStatus().setMessage(DELETED_MESSAGE);
+                  return cr;
+                });
+        log.info("Marked Backup CR {}/{} deleted because its backup was deleted", namespace, name);
+      }
+    } catch (Exception e) {
+      log.warn(
+          "Failed to update Backup CR {}/{} after its backup was deleted, the next resync retries",
+          namespace,
+          name,
+          e);
+    }
+  }
+
+  private static boolean isCreatedByYba(Backup backup) {
+    return MapUtils.isNotEmpty(backup.getMetadata().getLabels())
+        && backup.getMetadata().getLabels().containsKey(OperatorUtils.IGNORE_RECONCILER_ADD_LABEL);
+  }
+
+  private static String crName(Backup backup) {
+    return backup.getMetadata().getNamespace() + "/" + backup.getMetadata().getName();
   }
 
   @Override
@@ -228,7 +317,7 @@ public class BackupReconciler implements ResourceEventHandler<Backup>, Runnable 
   }
 
   private void handleDelete(Backup backup) {
-    log.info("Got backup delete {}", backup);
+    log.info("Got backup delete {}", crName(backup));
     KubernetesResourceDetails resourceDetails = KubernetesResourceDetails.fromResource(backup);
     UUID localUuid = operatorUtils.getLocalPlatformInstanceUuid().orElse(null);
     Set<KubernetesResourceDetails> orphaned =
@@ -267,7 +356,10 @@ public class BackupReconciler implements ResourceEventHandler<Backup>, Runnable 
       bkp = com.yugabyte.yw.models.Backup.getOrBadRequest(customerUUID, backupUUID);
     } catch (Exception e) {
       // If the backup does not exist or wasn't created in the first place, remove the finalizer
-      log.error("Got error in fetching backup: {} {}", backup.getMetadata().getName(), e);
+      log.info(
+          "No YBA backup to delete for Backup CR {}, removing finalizer: {}",
+          crName(backup),
+          e.getMessage());
       try {
         operatorUtils.removeFinalizer(backup, resourceClient);
       } catch (Exception ex) {

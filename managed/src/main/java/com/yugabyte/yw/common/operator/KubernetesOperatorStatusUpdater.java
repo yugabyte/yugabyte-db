@@ -16,12 +16,15 @@ import com.yugabyte.yw.models.Universe;
 import io.fabric8.kubernetes.api.model.ConfigMap;
 import io.fabric8.kubernetes.api.model.Event;
 import io.fabric8.kubernetes.api.model.EventBuilder;
+import io.fabric8.kubernetes.api.model.KubernetesResourceList;
 import io.fabric8.kubernetes.api.model.ObjectMeta;
 import io.fabric8.kubernetes.api.model.ObjectReference;
 import io.fabric8.kubernetes.client.Config;
 import io.fabric8.kubernetes.client.ConfigBuilder;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.KubernetesClientBuilder;
+import io.fabric8.kubernetes.client.dsl.MixedOperation;
+import io.fabric8.kubernetes.client.dsl.Resource;
 import io.yugabyte.operator.v1alpha1.*;
 import io.yugabyte.operator.v1alpha1.ybuniversestatus.Actions;
 import java.io.BufferedReader;
@@ -169,6 +172,32 @@ public class KubernetesOperatorStatusUpdater implements OperatorStatusUpdater {
       // This can happen for a variety of reasons.
       // We might fail to talk to the API server, might need to add retries around this logic
       log.error("Exception in updating backup cr status {}", e);
+    }
+  }
+
+  @Override
+  public void markBackupDeleted(com.yugabyte.yw.models.Backup backup) {
+    KubernetesResourceDetails crDetails = backup.getBackupInfo().getKubernetesResourceDetails();
+    if (crDetails == null) {
+      return;
+    }
+    try (final KubernetesClient kubernetesClient =
+        new KubernetesClientBuilder().withConfig(k8sClientConfig).build()) {
+      MixedOperation<Backup, KubernetesResourceList<Backup>, Resource<Backup>> backupClient =
+          kubernetesClient.resources(Backup.class);
+      Backup backupCr = operatorUtils.getResource(crDetails, backupClient, Backup.class);
+      // The CR may be gone, or its name reused by a user for a new backup.
+      if (backupCr == null
+          || backupCr.getStatus() == null
+          || !backup.getBackupUUID().toString().equals(backupCr.getStatus().getResourceUUID())) {
+        return;
+      }
+      BackupReconciler.cleanUpAfterBackupDeleted(backupCr, backupClient, operatorUtils);
+    } catch (Exception e) {
+      log.warn(
+          "Failed to update the Backup CR of deleted backup {}, the next resync retries",
+          backup.getBackupUUID(),
+          e);
     }
   }
 
