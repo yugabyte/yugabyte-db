@@ -115,6 +115,9 @@ DEFINE_NON_RUNTIME_bool(
     ysql_minimal_catalog_caches_preload, false,
     "Fill postgres' caches with system items only");
 
+DEFINE_NON_RUNTIME_bool(ysql_catalog_prefetch_minimize_index_scans, true,
+    "Read system table during catalog prefetching without index scan (if possible)");
+
 DEPRECATE_FLAG(bool, ysql_conn_mgr_version_matching, "2026_02");
 
 DEPRECATE_FLAG(bool, ysql_conn_mgr_version_matching_connect_higher_version, "2026_02");
@@ -303,6 +306,8 @@ const YbcPgGFlagsAccessor* YBCGetGFlags() {
           &FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots,
       .ysql_catalog_prefetch_row_limit = &FLAGS_ysql_catalog_prefetch_row_limit,
       .ysql_catalog_prefetch_size_limit = &FLAGS_ysql_catalog_prefetch_size_limit,
+      .ysql_catalog_prefetch_minimize_index_scans =
+          &FLAGS_ysql_catalog_prefetch_minimize_index_scans,
       .ysql_enable_startup_client_connection_check =
           &FLAGS_ysql_enable_startup_client_connection_check,
       .pg_cache_response_trust_auth_lifetime_limit_ms =
