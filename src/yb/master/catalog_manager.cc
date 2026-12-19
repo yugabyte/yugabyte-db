@@ -5429,6 +5429,7 @@ Status CatalogManager::CreateTable(const CreateTableRequestPB* orig_req,
   // Store this on the table persistent state until the transaction has been a verified success.
   TransactionMetadata txn;
   bool schedule_ysql_txn_verifier = false;
+  uint32_t active_sub_txn_id = 0;
   if (req.has_transaction() &&
       (FLAGS_enable_transactional_ddl_gc || req.ysql_yb_ddl_rollback_enabled())) {
     table->mutable_metadata()->mutable_dirty()->pb.mutable_transaction()->
@@ -5442,10 +5443,11 @@ Status CatalogManager::CreateTable(const CreateTableRequestPB* orig_req,
           table->mutable_metadata()->mutable_dirty()->pb.add_ysql_ddl_txn_verifier_state();
       verifier_state->set_contains_create_table_op(true);
       if (req.has_sub_transaction_id()) {
+        active_sub_txn_id = req.sub_transaction_id();
         RSTATUS_DCHECK_GE(
-            req.sub_transaction_id(), kMinSubTransactionId, InvalidArgument,
+            active_sub_txn_id, kMinSubTransactionId, InvalidArgument,
             "Given invalid sub_transaction_id");
-        verifier_state->set_sub_transaction_id(req.sub_transaction_id());
+        verifier_state->set_sub_transaction_id(active_sub_txn_id);
       }
       schedule_ysql_txn_verifier = true;
     }
@@ -5562,7 +5564,7 @@ Status CatalogManager::CreateTable(const CreateTableRequestPB* orig_req,
   // Verify Transaction gets committed, which occurs after table create finishes.
   if (req.has_transaction()) {
     if (schedule_ysql_txn_verifier) {
-      RETURN_NOT_OK(ScheduleYsqlTxnVerification(table, txn, epoch));
+      RETURN_NOT_OK(ScheduleYsqlTxnVerification(table, txn, active_sub_txn_id, epoch));
     } else if (PREDICT_TRUE(FLAGS_enable_transactional_ddl_gc)) {
       LOG(INFO) << "Enqueuing table for Transaction Verification: " << req.name();
       ScheduleVerifyTablePgLayer(txn, table, epoch);
@@ -8062,7 +8064,7 @@ Status CatalogManager::DeleteTable(
                       << " after the DeleteTable operation is: " << pb.DebugString();
     l.Commit();
     if (!ysql_txn_verifier_state_present) {
-      RETURN_NOT_OK(ScheduleYsqlTxnVerification(table, txn, epoch));
+      RETURN_NOT_OK(ScheduleYsqlTxnVerification(table, txn, active_sub_transaction_id, epoch));
     }
     return Status::OK();
   }
@@ -9270,6 +9272,7 @@ Status CatalogManager::AlterTableWithBatchTracker(
   TransactionId txn_id = TransactionId::Nil();
   bool schedule_ysql_txn_verifier = false;
   bool need_remove_ddl_state = false;
+  uint32_t active_sub_txn_id = 0;
   // DDL rollback is not applicable for the alter change that sets wal_retention_secs.
   if (!req->has_wal_retention_secs()) {
     if (!req->ysql_yb_ddl_rollback_enabled()) {
@@ -9282,7 +9285,7 @@ Status CatalogManager::AlterTableWithBatchTracker(
         need_remove_ddl_state = true;
       }
     } else if (req->has_transaction() && table->GetTableType() == PGSQL_TABLE_TYPE) {
-      uint32_t active_sub_txn_id = req->sub_transaction_id();
+      active_sub_txn_id = req->sub_transaction_id();
       // Add a new ysql_ddl_txn_verifier_state if:
       // 1. None exists
       // 2. The sub_transaction_id of the last state is different from the one given in the
@@ -9359,7 +9362,7 @@ Status CatalogManager::AlterTableWithBatchTracker(
 
   // Verify Transaction gets committed, which occurs after table alter finishes.
   if (schedule_ysql_txn_verifier) {
-    RETURN_NOT_OK(ScheduleYsqlTxnVerification(table, txn, epoch));
+    RETURN_NOT_OK(ScheduleYsqlTxnVerification(table, txn, active_sub_txn_id, epoch));
   }
   RETURN_NOT_OK(SendAlterTableRequest(table, epoch, req, cdc_alter_batch_tracker));
 
