@@ -106,6 +106,16 @@ struct CDCStateTableEntry {
   // Instance id of the VirtualWAL that set active_pid.
   std::optional<std::string> vwal_instance_id;
 
+  // In the entry of a slot that streams from the CDC table, from the last report of its
+  // walsender. The tserver named here publishes the slot's metrics, also while the slot has no
+  // walsender, until a walsender on another tserver reports.
+  std::optional<std::string> slot_host_tserver;
+  // Commit time up to which the walsender has sent the changes to its client.
+  std::optional<uint64_t> slot_last_sent_time;
+  // Totals over the life of the slot, so that they don't restart with each walsender.
+  std::optional<uint64_t> slot_change_event_count;
+  std::optional<uint64_t> slot_traffic_sent;
+
   std::string ToString() const;
 };
 

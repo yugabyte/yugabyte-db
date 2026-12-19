@@ -37,6 +37,10 @@ static const char* const kTabletMetricEntityName = "tablet";
 static const char* const kTableMetricEntityName = "table";
 static const char* const kXClusterMetricEntityName = "xcluster";
 static const char* const kCdcsdkMetricEntityName = "cdcsdk";
+// The metrics of the CDC table's internal stream of a database, one entity per tablet polled.
+// Exposed per (stream, table): the stream covers every polled table of its database, unlike an
+// xCluster stream, which is of one table.
+static const char* const kCdcTableStreamMetricEntityName = "cdc_table_stream";
 static const char* const kServerLevelAggregationId = "server_level";
 
 class JsonWriter;
@@ -65,6 +69,9 @@ constexpr AggregationLevels kStreamLevel = 1 << 1;
 constexpr AggregationLevels kTableLevel = 1 << 2;
 
 using MetricAggregationMap = std::unordered_map<std::string, AggregationLevels>;
+
+// The id that the metrics of kCdcTableStreamMetricEntityName entities are aggregated by.
+std::string CdcTableStreamAggregationId(const std::string& stream_id, const std::string& table_id);
 
 struct MetricOptions {
   // Determine whether system reset histogram or not

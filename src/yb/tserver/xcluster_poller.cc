@@ -400,9 +400,9 @@ void XClusterPoller::DoPoll() {
                                  << ddl_queue_status.ToString();
         StoreDdlQueueReplicationError(ddl_queue_status);
         if (FLAGS_enable_xcluster_stat_collection) {
-          poll_stats_history_.SetError(std::move(ddl_queue_status));
+          poll_stats_history_.SetError(ddl_queue_status);
         }
-        IncrementPollFailures();
+        IncrementPollFailures(ddl_queue_status);
         return SchedulePoll();
       }
       // We can only send a new GetChanges request once we finish processing this batch.
@@ -467,9 +467,9 @@ void XClusterPoller::DoPoll() {
   if (!prepare_status.ok()) {
     LOG_WITH_PREFIX(WARNING) << "Failed to prepare GetChanges request: " << prepare_status;
     if (FLAGS_enable_xcluster_stat_collection) {
-      poll_stats_history_.SetError(std::move(prepare_status));
+      poll_stats_history_.SetError(prepare_status);
     }
-    IncrementPollFailures();
+    IncrementPollFailures(prepare_status);
     return SchedulePoll();
   }
 
@@ -613,11 +613,11 @@ void XClusterPoller::HandleGetChangesResponse(
       }
 
       if (FLAGS_enable_xcluster_stat_collection) {
-        poll_stats_history_.SetError(std::move(status));
+        poll_stats_history_.SetError(status);
       }
 
       // In case of errors, try polling again with backoff
-      IncrementPollFailures();
+      IncrementPollFailures(status);
       return SchedulePoll();
     }
     // Recover slowly if we're congested.
@@ -707,7 +707,7 @@ void XClusterPoller::VerifyApplyChangesResponse(XClusterOutputClientResponse res
     StoreNOKReplicationError();
 
     if (FLAGS_enable_xcluster_stat_collection) {
-      poll_stats_history_.SetError(std::move(response.status));
+      poll_stats_history_.SetError(response.status);
     }
 
     // We've ack-ed the previous batch to the source, so it will have updated the cdc_state
@@ -717,7 +717,7 @@ void XClusterPoller::VerifyApplyChangesResponse(XClusterOutputClientResponse res
     // Repeat the ApplyChanges step, with exponential backoff.
     apply_failures_ =
         std::min(apply_failures_ + 1, FLAGS_replication_failure_delay_exponent);
-    CountApplyFailure();
+    CountApplyFailure(response.status);
     ScheduleApplyChanges(std::move(response.get_changes_response));
     return;
   }
@@ -747,7 +747,7 @@ void XClusterPoller::HandleApplyChangesResponse(XClusterOutputClientResponse res
       }
       StoreDdlQueueReplicationError(s);
       if (FLAGS_enable_xcluster_stat_collection) {
-        poll_stats_history_.SetError(std::move(s));
+        poll_stats_history_.SetError(s);
       }
 
       // If we're paused or failed, then stop processing the DDL queue table.
@@ -765,13 +765,8 @@ void XClusterPoller::HandleApplyChangesResponse(XClusterOutputClientResponse res
   }
 
   if (FLAGS_enable_xcluster_stat_collection) {
-    size_t resp_size = 0;
-    auto received_index = response.last_applied_op_id.index();
-    const auto& num_records = response.get_changes_response->records_size();
-    if (num_records > 0) {
-      resp_size = response.get_changes_response->ByteSizeLong();
-    }
-    poll_stats_history_.RecordEndPoll(num_records, received_index, resp_size);
+    const auto received = GetReceivedChanges(response);
+    poll_stats_history_.RecordEndPoll(received.num_records, received.index, received.bytes);
   }
 
   ClearReplicationError();
@@ -789,6 +784,17 @@ void XClusterPoller::HandleApplyChangesResponse(XClusterOutputClientResponse res
   }
 
   SchedulePoll();
+}
+
+XClusterPoller::ReceivedChanges XClusterPoller::GetReceivedChanges(
+    const XClusterOutputClientResponse& response) const {
+  ReceivedChanges received;
+  received.num_records = response.get_changes_response->records_size();
+  received.index = response.last_applied_op_id.index();
+  if (received.num_records > 0) {
+    received.bytes = response.get_changes_response->ByteSizeLong();
+  }
+  return received;
 }
 
 void XClusterPoller::ScheduleApplyChanges(
@@ -1013,16 +1019,20 @@ Status XClusterPoller::InitializeWaitState(const std::string& ts_uuid) {
   return Status::OK();
 }
 
-void XClusterPoller::IncrementPollFailures() {
+void XClusterPoller::IncrementPollFailures(const Status& status) {
   poll_failures_ =
       std::min(poll_failures_ + 1, FLAGS_replication_failure_delay_exponent);
 
-  CountPollFailure();
+  CountPollFailure(status);
 }
 
-void XClusterPoller::CountApplyFailure() { xcluster_consumer_->IncrementApplyFailureCount(); }
+void XClusterPoller::CountApplyFailure(const Status& status) {
+  xcluster_consumer_->IncrementApplyFailureCount();
+}
 
-void XClusterPoller::CountPollFailure() { xcluster_consumer_->IncrementPollFailureCount(); }
+void XClusterPoller::CountPollFailure(const Status& status) {
+  xcluster_consumer_->IncrementPollFailureCount();
+}
 
 }  // namespace tserver
 }  // namespace yb

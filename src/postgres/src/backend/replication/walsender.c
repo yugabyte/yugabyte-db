@@ -2008,6 +2008,9 @@ WalSndWriteData(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId xid,
 
 	CHECK_FOR_INTERRUPTS();
 
+	if (IsYugaByteEnabled())
+		YbVirtualWalAddTrafficSent(ctx->out->len);
+
 	/*
 	 * YB: With yb_walsender_records_per_flush above 1, WalSndLoop flushes after
 	 * a batch of records. Flushing after every message instead was a send()

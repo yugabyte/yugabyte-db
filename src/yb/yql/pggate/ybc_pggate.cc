@@ -3454,6 +3454,24 @@ YbcStatus YBCPgUpdateAndPersistLSN(
   return YBCStatusOK();
 }
 
+YbcStatus YBCPgReportCdcTableSlotStats(
+    const char* stream_id, uint64_t last_sent_time, bool has_totals, uint64_t* change_event_count,
+    uint64_t* traffic_sent, uint64_t active_pid, bool walsender_exiting) {
+  std::optional<std::pair<uint64_t, uint64_t>> totals;
+  if (has_totals) {
+    totals.emplace(*change_event_count, *traffic_sent);
+  }
+  const auto result = pgapi->ReportCdcTableSlotStats(
+      std::string(stream_id), last_sent_time, totals, active_pid, walsender_exiting);
+  if (!result.ok()) {
+    return ToYBCStatus(result.status());
+  }
+
+  *change_event_count = result->change_event_count();
+  *traffic_sent = result->traffic_sent();
+  return YBCStatusOK();
+}
+
 YbcStatus YBCPgGetCdcSafeTime(YbcPgOid db_oid, uint64_t* safe_time) {
   return ExtractValueFromResult(pgapi->GetCdcSafeTime(db_oid), safe_time);
 }

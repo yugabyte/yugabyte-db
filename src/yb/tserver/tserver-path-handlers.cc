@@ -72,6 +72,7 @@
 #include "yb/rocksdb/db.h"
 #include "yb/rocksdb/util/options_parser.h"
 
+#include "yb/server/clock.h"
 #include "yb/server/webui_util.h"
 
 #include "yb/tablet/maintenance_manager.h"
@@ -97,6 +98,7 @@
 #include "yb/util/monotime.h"
 #include "yb/util/prometheus_metric_filter.h"
 #include "yb/util/stol_utils.h"
+#include "yb/util/timestamp.h"
 #include "yb/util/url-coding.h"
 
 using yb::consensus::GetConsensusRole;
@@ -883,6 +885,10 @@ Status TabletServerPathHandlers::Register(Webserver* server) {
       "/xcluster", "xCluster",
       std::bind(&TabletServerPathHandlers::HandleXClusterPage, this, _1, _2), true /* styled */,
       false /* is_on_nav_bar */);
+  server->RegisterPathHandler(
+      "/cdc-table", "CDC table",
+      std::bind(&TabletServerPathHandlers::HandleCdcTablePage, this, _1, _2), true /* styled */,
+      false /* is_on_nav_bar */);
 
   // APIS.
   server->RegisterPathHandler(
@@ -912,6 +918,10 @@ Status TabletServerPathHandlers::Register(Webserver* server) {
   server->RegisterPathHandler(
       "/api/v1/xcluster", "xcluster",
       std::bind(&TabletServerPathHandlers::HandleXClusterJSON, this, _1, _2), false /* styled */,
+      false /* is_on_nav_bar */);
+  server->RegisterPathHandler(
+      "/api/v1/cdc-table", "cdc-table",
+      std::bind(&TabletServerPathHandlers::HandleCdcTableJSON, this, _1, _2), false /* styled */,
       false /* is_on_nav_bar */);
   return Status::OK();
 }
@@ -1748,6 +1758,224 @@ void TabletServerPathHandlers::HandleXClusterJSON(
     }
     jw.EndArray();
   }
+  jw.EndObject();
+}
+
+namespace {
+
+CdcTableStats GetCdcTableStats(TabletServer* const tserver) {
+  auto* xcluster_consumer = tserver->GetXClusterConsumer();
+  return xcluster_consumer ? xcluster_consumer->GetCdcTableStats() : CdcTableStats();
+}
+
+std::string HybridTimeToHumanReadableTime(HybridTime ht) {
+  return Timestamp(ht.GetPhysicalValueMicros()).ToHumanReadableTime();
+}
+
+// The cells of a hybrid time on the page: its value, the time it stands for, and how far the
+// clock of this tserver is past it. Empty for an invalid time.
+struct HybridTimeCells {
+  HybridTimeCells(HybridTime ht, HybridTime now) {
+    if (ht.is_valid()) {
+      value = std::to_string(ht.ToUint64());
+      time = HybridTimeToHumanReadableTime(ht);
+      lag_ms = std::to_string(now.PhysicalDiff(ht).ToMilliseconds());
+    }
+  }
+
+  std::string value;
+  std::string time;
+  std::string lag_ms;
+};
+
+// Null for an invalid time.
+void WriteHybridTimeJson(JsonWriter& jw, const char* name, HybridTime ht, HybridTime now) {
+  jw.String(name);
+  if (!ht.is_valid()) {
+    jw.Null();
+    return;
+  }
+  jw.StartObject();
+  jw.String("hybrid_time");
+  jw.Uint64(ht.ToUint64());
+  jw.String("time");
+  jw.String(HybridTimeToHumanReadableTime(ht));
+  jw.String("lag_ms");
+  jw.Int64(now.PhysicalDiff(ht).ToMilliseconds());
+  jw.EndObject();
+}
+
+void WriteStringsJson(JsonWriter& jw, const char* name, const std::vector<std::string>& values) {
+  jw.String(name);
+  jw.StartArray();
+  for (const auto& value : values) {
+    jw.String(value);
+  }
+  jw.EndArray();
+}
+
+// Empty for a time that was never set.
+std::string FormatMonoTime(MonoTime time) {
+  return time ? time.ToFormattedString() : "";
+}
+
+}  // anonymous namespace
+
+void TabletServerPathHandlers::HandleCdcTablePage(
+    const Webserver::WebRequest& req, Webserver::WebResponse* resp) {
+  std::stringstream& output = resp->output;
+  HtmlPrintHelper html_print_helper(output);
+
+  const auto stats = GetCdcTableStats(tserver_);
+  if (stats.streams.empty()) {
+    output << "<h3>CDC table polling is not enabled</h3>\n";
+    return;
+  }
+  const auto now = tserver_->Clock()->Now();
+
+  output << "<h1>CDC table state</h1>\n";
+
+  {
+    auto group_fs = html_print_helper.CreateFieldset("Databases");
+    auto cdc_table_streams = html_print_helper.CreateTablePrinter(
+        "cdc_table_streams",
+        {"Namespace Id", "Internal Stream Id", "CDC Table Id", "Registry version",
+         "Polled tables", "Tables polled on this tserver", "CDC safe time (hybrid time)",
+         "CDC safe time", "CDC safe time lag (ms)", "Catalog safe time (hybrid time)",
+         "Catalog safe time", "Catalog safe time lag (ms)"});
+
+    for (const auto& stream : stats.streams) {
+      const HybridTimeCells cdc_safe_time(stream.cdc_safe_time, now);
+      const HybridTimeCells catalog_safe_time(stream.catalog_safe_time, now);
+      cdc_table_streams.AddRow(
+          stream.namespace_id, stream.stream_id, stream.cdc_table_id, stats.registry_version,
+          JoinStrings(stream.polled_table_ids, ", "),
+          JoinStrings(stream.locally_polled_table_ids, ", "), cdc_safe_time.value,
+          cdc_safe_time.time, cdc_safe_time.lag_ms, catalog_safe_time.value,
+          catalog_safe_time.time, catalog_safe_time.lag_ms);
+    }
+    cdc_table_streams.Print();
+  }
+
+  {
+    auto group_fs = html_print_helper.CreateFieldset("Pollers on this tserver");
+    auto cdc_table_pollers = html_print_helper.CreateTablePrinter(
+        "cdc_table_pollers",
+        {"Namespace Id", "Internal Stream Id", "Tablet Id", "Tables", "Sys catalog", "State",
+         "Last poll at", "Checkpoint", "Safe time (hybrid time)", "Safe time", "Lag (ms)",
+         "Avg GetChanges latency (ms)", "Avg apply latency (ms)", "Records received",
+         "Data received (MiB)", "Rows written", "Bytes written", "Poll failures",
+         "Apply failures", "Last error", "Last error at", "Status"});
+
+    for (const auto& stream : stats.streams) {
+      for (const auto& stat : stream.pollers) {
+        const auto& progress = stat.progress;
+        const HybridTimeCells safe_time(progress.safe_time, now);
+        cdc_table_pollers
+            .AddRow(
+                stream.namespace_id, stream.stream_id, stat.poll.producer_tablet_id,
+                JoinStrings(stat.table_ids, ", "), stat.is_sys_catalog, stat.poll.state,
+                FormatMonoTime(stat.poll.last_poll_time),
+                progress.checkpoint.valid() ? progress.checkpoint.ToString() : "",
+                safe_time.value, safe_time.time, safe_time.lag_ms,
+                stat.poll.avg_get_changes_latency_ms, stat.poll.avg_apply_latency_ms,
+                stat.poll.records_received, FixedPoint(stat.poll.mbs_received, 3),
+                progress.rows_written, progress.bytes_written, progress.poll_failures,
+                progress.apply_failures,
+                progress.last_error.ok()
+                    ? "" : EscapeForHtmlToString(progress.last_error.ToString()),
+                FormatMonoTime(progress.last_error_time),
+                EscapeForHtmlToString(stat.poll.status.ToString()))
+            .SetColor(stat.poll.status);
+      }
+    }
+    cdc_table_pollers.Print();
+  }
+
+  output << "\n<aside><h5>Note:</h5><p>The last poll time, the latencies, what was received and "
+            "the status are of the last few polls, and are only collected with "
+            "enable_xcluster_stat_collection. What was written, the failures and the last error "
+            "are since the poller started, and the last error stays once the poller has "
+            "recovered.</p></aside>";
+}
+
+void TabletServerPathHandlers::HandleCdcTableJSON(
+    const Webserver::WebRequest& req, Webserver::WebResponse* resp) {
+  const auto stats = GetCdcTableStats(tserver_);
+  const auto now = tserver_->Clock()->Now();
+
+  JsonWriter jw(&resp->output, JsonWriter::COMPACT);
+  jw.StartObject();
+  jw.String("registry_version");
+  jw.Uint64(stats.registry_version);
+  jw.String("streams");
+  jw.StartArray();
+  for (const auto& stream : stats.streams) {
+    jw.StartObject();
+    jw.String("namespace_id");
+    jw.String(stream.namespace_id);
+    jw.String("stream_id");
+    jw.String(stream.stream_id);
+    jw.String("cdc_table_id");
+    jw.String(stream.cdc_table_id);
+    WriteStringsJson(jw, "polled_table_ids", stream.polled_table_ids);
+    WriteStringsJson(jw, "locally_polled_table_ids", stream.locally_polled_table_ids);
+    WriteHybridTimeJson(jw, "cdc_safe_time", stream.cdc_safe_time, now);
+    WriteHybridTimeJson(jw, "catalog_safe_time", stream.catalog_safe_time, now);
+    jw.String("pollers");
+    jw.StartArray();
+    for (const auto& stat : stream.pollers) {
+      const auto& progress = stat.progress;
+      jw.StartObject();
+      jw.String("tablet_id");
+      jw.String(stat.poll.producer_tablet_id);
+      WriteStringsJson(jw, "table_ids", stat.table_ids);
+      jw.String("is_sys_catalog");
+      jw.Bool(stat.is_sys_catalog);
+      jw.String("state");
+      jw.String(stat.poll.state);
+      jw.String("last_poll_time");
+      jw.String(FormatMonoTime(stat.poll.last_poll_time));
+      jw.String("checkpoint");
+      if (progress.checkpoint.valid()) {
+        jw.StartObject();
+        jw.String("term");
+        jw.Int64(progress.checkpoint.term);
+        jw.String("index");
+        jw.Int64(progress.checkpoint.index);
+        jw.EndObject();
+      } else {
+        jw.Null();
+      }
+      WriteHybridTimeJson(jw, "safe_time", progress.safe_time, now);
+      jw.String("avg_get_changes_latency_ms");
+      jw.Uint64(stat.poll.avg_get_changes_latency_ms);
+      jw.String("avg_apply_latency_ms");
+      jw.Uint64(stat.poll.avg_apply_latency_ms);
+      jw.String("records_received");
+      jw.Uint64(stat.poll.records_received);
+      jw.String("MiBs_received");
+      jw.Double(stat.poll.mbs_received);
+      jw.String("rows_written");
+      jw.Uint64(progress.rows_written);
+      jw.String("bytes_written");
+      jw.Uint64(progress.bytes_written);
+      jw.String("poll_failures");
+      jw.Uint64(progress.poll_failures);
+      jw.String("apply_failures");
+      jw.Uint64(progress.apply_failures);
+      jw.String("last_error");
+      jw.String(progress.last_error.ok() ? "" : progress.last_error.ToString());
+      jw.String("last_error_time");
+      jw.String(FormatMonoTime(progress.last_error_time));
+      jw.String("status");
+      jw.String(stat.poll.status.ToString());
+      jw.EndObject();
+    }
+    jw.EndArray();
+    jw.EndObject();
+  }
+  jw.EndArray();
   jw.EndObject();
 }
 

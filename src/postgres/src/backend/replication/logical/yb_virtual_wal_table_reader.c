@@ -312,6 +312,12 @@ YbTableReaderIsActive(void)
 	return yb_reader_active;
 }
 
+XLogRecPtr
+YbTableReaderNextCommitTime(void)
+{
+	return yb_reader_next_commit_time;
+}
+
 /* Whether the pinned catalog has the table. */
 static bool
 YbTableInCatalog(Oid table_oid)

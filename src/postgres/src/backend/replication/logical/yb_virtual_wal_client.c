@@ -71,6 +71,21 @@ static XLogRecPtr last_txn_begin_lsn = InvalidXLogRecPtr;
 static XLogRecPtr last_filtered_commit_lsn = InvalidXLogRecPtr;
 
 /*
+ * What a walsender that reads the CDC table reports to its tserver, which
+ * publishes the metrics of the slot from it (ReportSlotStats). The counts are
+ * totals over the life of the slot. Until the tserver has answered the first
+ * report with the totals from before this walsender, they hold only what this
+ * walsender has sent.
+ */
+static char slot_stats_stream_id[sizeof(((ReplicationSlotPersistentData *) 0)->yb_stream_id)] = "";
+static bool slot_stats_have_totals = false;
+static uint64_t slot_stats_change_event_count = 0;
+static uint64_t slot_stats_traffic_sent = 0;
+/* Commit time of the last record given to the decoder. */
+static XLogRecPtr slot_stats_last_sent_lsn = InvalidXLogRecPtr;
+static TimestampTz slot_stats_last_report_time = 0;
+
+/*
  * Aborted subtransaction sets (YbcPgAbortedSubtxnSet) of the DocDB
  * transactions being streamed, from the aborted_subtxns map of the
  * GetConsistentChanges responses. In the case of commit time ties between
@@ -162,6 +177,7 @@ static void YBCRemoveTablesWithoutPrimaryKeyIfNotAllowedBySlot(List **tables);
 
 static void InitVirtualWal(List *publication_names,
 						   const YbcReplicationSlotHashRange *slot_hash_range);
+static void ReportSlotStats(bool exiting);
 static void YbSetVirtualWalCatalogSnapshot(uint64_t read_time_ht,
 										   uint64_t in_txn_limit_ht,
 										   const char *docdb_txn_id);
@@ -365,7 +381,10 @@ YBCDestroyVirtualWal()
 	MemoryContext caller_context = CurrentMemoryContext;
 
 	if (use_table_reader)
+	{
+		ReportSlotStats(true /* exiting */ );
 		YbTableReaderDestroy();
+	}
 	else
 		YBCDestroyVirtualWalForCDC();
 
@@ -724,6 +743,15 @@ InitVirtualWal(List *publication_names,
 		 * changes (YbCacheReplicaIdentity).
 		 */
 		YbTableReaderInit(table_oids, list_length(tables), resume_commit_time);
+
+		strlcpy(slot_stats_stream_id, MyReplicationSlot->data.yb_stream_id,
+				sizeof(slot_stats_stream_id));
+		slot_stats_have_totals = false;
+		slot_stats_change_event_count = 0;
+		slot_stats_traffic_sent = 0;
+		slot_stats_last_sent_lsn = resume_commit_time - 1;
+		slot_stats_last_report_time = 0;
+		ReportSlotStats(false /* exiting */ );
 	}
 	else
 	{
@@ -915,6 +943,8 @@ YBCReadRecord(List *publication_names)
 
 		Assert(CurrentMemoryContext == cached_records_context);
 		if (use_table_reader)
+			ReportSlotStats(false /* exiting */ );
+		if (use_table_reader)
 			cached_records = YbTableReaderGetChanges();
 		else
 			YBCGetCDCConsistentChanges(MyReplicationSlot->data.yb_stream_id,
@@ -986,6 +1016,11 @@ YBCReadRecord(List *publication_names)
 	if (record)
 	{
 		TrackUnackedTransaction(record);
+		if (use_table_reader)
+		{
+			slot_stats_change_event_count++;
+			slot_stats_last_sent_lsn = record->lsn;
+		}
 	}
 
 	return record;
@@ -1598,4 +1633,105 @@ ValidateReplicaIdentities(Oid *table_oids, int num_tables)
 							"plugin pgoutput", table_oids[i]),
 					 errhint("Consider using output plugin yboutput instead. ")));
 	}
+}
+
+void
+YbVirtualWalAddTrafficSent(Size bytes)
+{
+	if (use_table_reader)
+		slot_stats_traffic_sent += bytes;
+}
+
+/*
+ * Moves the slot to the commit time that the reader reads from next, as if the
+ * client had confirmed everything below it. Called only when that is so: the
+ * reader has returned every change below that time, all of them were sent, and
+ * the client has confirmed them. The slot of a database without writes would
+ * otherwise stay at its last transaction: its lag would grow as if its client
+ * were behind, and it would retain what it will never read.
+ */
+static void
+AdvanceCaughtUpSlot(XLogRecPtr next_commit_time)
+{
+	XLogRecPtr	confirmed_flush = next_commit_time - 1;
+	XLogRecPtr	slot_confirmed_flush;
+	YbcPgXLogRecPtr restart_lsn = InvalidXLogRecPtr;
+
+	SpinLockAcquire(&MyReplicationSlot->mutex);
+	slot_confirmed_flush = MyReplicationSlot->data.confirmed_flush;
+	SpinLockRelease(&MyReplicationSlot->mutex);
+
+	if (confirmed_flush <= slot_confirmed_flush)
+		return;
+
+	YBCUpdateAndPersistLSN(MyReplicationSlot->data.yb_stream_id,
+						   next_commit_time /* restart_lsn_hint */ ,
+						   confirmed_flush, true /* table_based */ ,
+						   &restart_lsn);
+
+	SpinLockAcquire(&MyReplicationSlot->mutex);
+	MyReplicationSlot->data.confirmed_flush = confirmed_flush;
+	if (restart_lsn != InvalidXLogRecPtr)
+		MyReplicationSlot->data.restart_lsn = restart_lsn;
+	SpinLockRelease(&MyReplicationSlot->mutex);
+}
+
+/*
+ * Reports the statistics of the slot to the tserver, when
+ * yb_cdc_table_slot_stats_report_interval_ms has passed since the last report,
+ * and always when exiting. Otherwise called between batches, when every
+ * record read has been given to the decoder.
+ */
+static void
+ReportSlotStats(bool exiting)
+{
+	TimestampTz now = GetCurrentTimestamp();
+	XLogRecPtr	last_sent_lsn = slot_stats_last_sent_lsn;
+	uint64_t	change_event_count = slot_stats_change_event_count;
+	uint64_t	traffic_sent = slot_stats_traffic_sent;
+	YbcStatus	status;
+
+	/* Nothing to report for a reader that never started. */
+	if (slot_stats_stream_id[0] == '\0')
+		return;
+
+	if (!exiting && slot_stats_last_report_time != 0 &&
+		!TimestampDifferenceExceeds(slot_stats_last_report_time, now,
+									yb_cdc_table_slot_stats_report_interval_ms))
+		return;
+	slot_stats_last_report_time = now;
+
+	/*
+	 * With the last batch empty and no change of the publications pending,
+	 * the client has been sent everything below the commit time that the
+	 * reader reads from next.
+	 */
+	if (!exiting && last_getconsistentchanges_response_empty &&
+		!needs_publication_table_list_refresh &&
+		!explicit_alter_publication_detected &&
+		YbTableReaderNextCommitTime() > last_sent_lsn + 1)
+	{
+		last_sent_lsn = slot_stats_last_sent_lsn = YbTableReaderNextCommitTime() - 1;
+		if (unacked_transactions == NIL)
+			AdvanceCaughtUpSlot(last_sent_lsn + 1);
+	}
+
+	status = YBCPgReportCdcTableSlotStats(slot_stats_stream_id, last_sent_lsn,
+										  slot_stats_have_totals,
+										  &change_event_count, &traffic_sent,
+										  MyProcPid, exiting);
+	if (status)
+	{
+		/* The metrics of the slot go stale until a report succeeds. */
+		HandleYBStatusAtErrorLevel(status, LOG);
+	}
+	else if (!slot_stats_have_totals)
+	{
+		slot_stats_change_event_count += change_event_count;
+		slot_stats_traffic_sent += traffic_sent;
+		slot_stats_have_totals = true;
+	}
+
+	if (exiting)
+		slot_stats_stream_id[0] = '\0';
 }

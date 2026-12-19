@@ -285,6 +285,8 @@ class MasterPathHandlers {
   void HandleGetXClusterJSON(const Webserver::WebRequest& req, Webserver::WebResponse* resp);
   void GetXClusterJSON(std::stringstream& output, bool pretty);
   void HandleXCluster(const Webserver::WebRequest& req, Webserver::WebResponse* resp);
+  void HandleGetCdcTableJSON(const Webserver::WebRequest& req, Webserver::WebResponse* resp);
+  void HandleCdcTable(const Webserver::WebRequest& req, Webserver::WebResponse* resp);
   void HandleHealthCheck(const Webserver::WebRequest& req, Webserver::WebResponse* resp);
   void HandleCheckIfLeader(const Webserver::WebRequest& req, Webserver::WebResponse* resp);
   void HandleGetMastersStatus(const Webserver::WebRequest& req, Webserver::WebResponse* resp);

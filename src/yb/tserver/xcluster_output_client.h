@@ -46,6 +46,9 @@ struct XClusterOutputClientResponse {
   std::shared_ptr<cdc::GetChangesResponsePB> get_changes_response;
   std::set<HybridTime> ddl_queue_commit_times;
   bool processed_change_metadata_op = false;
+  // Only set by CdcTableOutputClient: the serialized size of the processed_record_count rows that
+  // it wrote.
+  uint64_t written_bytes = 0;
 };
 
 class XClusterPoller;

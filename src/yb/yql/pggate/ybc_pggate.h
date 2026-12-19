@@ -1148,6 +1148,15 @@ YbcStatus YBCPgUpdateAndPersistLSN(
     const char* stream_id, YbcPgXLogRecPtr restart_lsn_hint, YbcPgXLogRecPtr confirmed_flush,
     bool table_based, YbcPgXLogRecPtr* restart_lsn);
 
+// Reports what the walsender of a slot streamed from the CDC table has sent, to the tserver of
+// this node, which publishes the slot's metrics from it. last_sent_time is the commit time up to
+// which the client has been sent the changes. change_event_count and traffic_sent are totals over
+// the life of the slot: with has_totals false, as in the walsender's first report, they are only
+// returned; otherwise they are what was returned then plus what the walsender has sent since.
+YbcStatus YBCPgReportCdcTableSlotStats(
+    const char* stream_id, uint64_t last_sent_time, bool has_totals, uint64_t* change_event_count,
+    uint64_t* traffic_sent, uint64_t active_pid, bool walsender_exiting);
+
 // The CDC safe time of a database, as a hybrid time comparable to pg_yb_cdc_changes.commit_time.
 // Every change that commits at or before it is in pg_yb_cdc_changes. 0 while the database has
 // none: no replication slot, or the tablets have not all been polled yet. While the database

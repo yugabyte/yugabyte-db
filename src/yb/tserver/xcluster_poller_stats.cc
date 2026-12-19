@@ -85,9 +85,9 @@ void PollStatsHistory::RecordEndApplyChanges() {
   current_poll_info_.end_apply_time = MonoTime::Now();
 }
 
-void PollStatsHistory::SetError(Status&& error) {
+void PollStatsHistory::SetError(const Status& error) {
   std::lock_guard l(mutex_);
-  last_status_ = std::move(error);
+  last_status_ = error;
 }
 
 void PollStatsHistory::RecordEndPoll(

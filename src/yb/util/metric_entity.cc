@@ -195,6 +195,10 @@ std::string EscapePrometheusLabelValue(const std::string& s) {
   return result;
 }
 
+std::string CdcTableStreamAggregationId(const std::string& stream_id, const std::string& table_id) {
+  return stream_id + ":" + table_id;
+}
+
 AggregationLevels MetricEntity::ReconstructPrometheusAttributesUnlocked() {
   auto default_aggregation_level = kNoLevel;
 
@@ -236,6 +240,18 @@ AggregationLevels MetricEntity::ReconstructPrometheusAttributesUnlocked() {
     if (it != attributes_.end() && !it->second.empty()) {
       prometheus_attributes_["slot_name"] = it->second;
     }
+    default_aggregation_level = kStreamLevel;
+  } else if (prototype_type == kCdcTableStreamMetricEntityName) {
+    aggregation_id_for_pre_aggregation_ =
+        CdcTableStreamAggregationId(attributes_["stream_id"], attributes_["table_id"]);
+    prometheus_attributes_["table_id"] = attributes_["table_id"];
+    prometheus_attributes_["table_name"] = EscapePrometheusLabelValue(attributes_["table_name"]);
+    prometheus_attributes_["table_type"] = attributes_["table_type"];
+    prometheus_attributes_["namespace_name"] =
+        EscapePrometheusLabelValue(attributes_["namespace_name"]);
+    prometheus_attributes_["stream_id"] = attributes_["stream_id"];
+    // Stream level, not table level, so that the filters of table-level metrics don't apply,
+    // as for xCluster's.
     default_aggregation_level = kStreamLevel;
   } else if (prototype_type == "drive") {
     prometheus_attributes_["drive_path"] = attributes_["drive_path"];

@@ -110,6 +110,9 @@ class CdcTablePoller : public XClusterPoller {
   std::optional<cdc::CdcTablePollerPositionPB> GetSplitPosition() const
       EXCLUDES(split_position_lock_);
 
+  // Without table_ids, which the consumer knows.
+  CdcTablePollerStats GetCdcTableStats() const EXCLUDES(stats_lock_);
+
  protected:
   // The replication errors are reported to the master per xCluster replication group, and this
   // poller belongs to none.
@@ -134,8 +137,10 @@ class CdcTablePoller : public XClusterPoller {
   void ChangesApplied(const XClusterOutputClientResponse& response) override
       REQUIRES(data_mutex_);
 
-  void CountApplyFailure() override;
-  void CountPollFailure() override;
+  void CountApplyFailure(const Status& status) override;
+  void CountPollFailure(const Status& status) override;
+
+  ReceivedChanges GetReceivedChanges(const XClusterOutputClientResponse& response) const override;
 
  private:
   // Where the next GetChanges continues from. All of it comes from the previous response.
@@ -171,6 +176,14 @@ class CdcTablePoller : public XClusterPoller {
   // with backoff until the read succeeds.
   void ReadStartingPoint() EXCLUDES(data_mutex_);
 
+  // Sets the position in progress_ from next_request_, and adds what an apply wrote.
+  void RecordProgress(uint64_t rows_written, uint64_t bytes_written)
+      REQUIRES(data_mutex_) EXCLUDES(stats_lock_);
+
+  // Counts a failure in progress_, and keeps its status as the last error unless it is OK.
+  void RecordFailure(const Status& status, uint64_t CdcTablePollerProgress::*failures)
+      EXCLUDES(stats_lock_);
+
   cdc::CDCStateTable& cdc_state_table_;
 
   const std::string stream_id_str_;
@@ -192,6 +205,11 @@ class CdcTablePoller : public XClusterPoller {
   mutable simple_spinlock split_position_lock_;
   std::optional<cdc::CdcTablePollerPositionPB> split_position_ GUARDED_BY(split_position_lock_);
   const bool is_sys_catalog_;
+
+  // Not under data_mutex_, which is held while the output client opens the CDC table: the
+  // consumer reads the statistics of all its pollers with pollers_map_mutex_ held.
+  mutable simple_spinlock stats_lock_;
+  CdcTablePollerProgress progress_ GUARDED_BY(stats_lock_);
 
   // The rest is only used for the sys catalog tablet.
   SysCatalogRetainedCheckpoint retained_checkpoint_ GUARDED_BY(data_mutex_);

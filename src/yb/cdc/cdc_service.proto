@@ -77,6 +77,8 @@ service CDCService {
   rpc DestroyVirtualWALForCDC (DestroyVirtualWALForCDCRequestPB)
       returns (DestroyVirtualWALForCDCResponsePB);
   rpc UpdateAndPersistLSN (UpdateAndPersistLSNRequestPB) returns (UpdateAndPersistLSNResponsePB);
+  rpc ReportCdcTableSlotStats (ReportCdcTableSlotStatsRequestPB)
+      returns (ReportCdcTableSlotStatsResponsePB);
   rpc UpdatePublicationTableList (UpdatePublicationTableListRequestPB)
       returns (UpdatePublicationTableListResponsePB);
   rpc InvalidateStreamMetadataCache (InvalidateStreamMetadataCacheRequestPB)
@@ -268,6 +270,29 @@ message UpdateAndPersistLSNRequestPB {
   // The walsender streams the slot from the CDC table (yb_use_table_based_cdc) and has no virtual
   // WAL. Its LSNs are commit times, so restart_lsn is persisted as given.
   optional bool table_based = 6;
+}
+
+// Sent periodically by the walsender of a replication slot that streams from the CDC table, to
+// the tserver it runs on. That tserver publishes the slot's metrics from the report, and keeps
+// what must outlive the walsender in the slot's cdc_state entry.
+message ReportCdcTableSlotStatsRequestPB {
+  optional bytes stream_id = 1 [(yb.rpc.trace) = {enabled: true, bytes_as_string: true}];
+  // Commit time up to which the walsender has sent the changes to its client.
+  optional uint64 last_sent_time = 2;
+  // Totals over the life of the slot: what the walsender's first report was answered with, plus
+  // what it has sent since. Absent in that first report.
+  optional uint64 change_event_count = 3;
+  optional uint64 traffic_sent = 4;
+  optional uint64 active_pid = 5;
+  // The last report of the walsender, as it exits.
+  optional bool walsender_exiting = 6;
+}
+
+message ReportCdcTableSlotStatsResponsePB {
+  optional CDCErrorPB error = 1;
+  // The totals of the slot after this report.
+  optional uint64 change_event_count = 2;
+  optional uint64 traffic_sent = 3;
 }
 
 message UpdateAndPersistLSNResponsePB {

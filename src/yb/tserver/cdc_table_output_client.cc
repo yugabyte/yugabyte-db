@@ -140,6 +140,8 @@ struct CdcTableOutputClient::Batch {
   std::string aborted_subtxns_before;
   // Whether the batch has the COMMIT of a transaction whose BEGIN came in an earlier batch.
   bool commits_earlier_transaction = false;
+  // The serialized size of ops.
+  uint64_t bytes = 0;
 };
 
 CdcTableOutputClient::CdcTableOutputClient(
@@ -303,6 +305,7 @@ Status CdcTableOutputClient::AddWrites(Batch& batch) {
       add_column(aborted_subtxns_column_id_)->dup_binary_value(current_aborted_subtxns_);
     }
 
+    batch.bytes += req->SerializedSize();
     batch.session->Apply(write);
     batch.ops.push_back(std::move(write));
   }
@@ -398,6 +401,9 @@ void CdcTableOutputClient::Respond(const Status& status, const Batch& batch) {
   response.status = status;
   response.get_changes_response = batch.get_changes_response;
   response.processed_record_count = status.ok() ? static_cast<uint32_t>(batch.ops.size()) : 0;
+  // A batch that failed may have written some of its rows. The poller applies it again, and the
+  // rows are counted then, once.
+  response.written_bytes = status.ok() ? batch.bytes : 0;
   poller_->ApplyChangesCallback(std::move(response));
 }
 

@@ -53,6 +53,14 @@ using consensus::HaveMoreMessages;
 struct CDCThroughputMetrics {
   uint64_t records_sent = 0;
   uint64_t bytes_sent = 0;
+
+  // Where the GetChanges call spent its time, for the profiling metrics of a CDC table stream.
+  MonoDelta wal_read_time = MonoDelta::kZero;
+  MonoDelta intent_read_time = MonoDelta::kZero;
+
+  // The call returned nothing because it reached the request's max_commit_time, not because the
+  // tablet has nothing more. Such a response doesn't mean the caller has caught up.
+  bool held_by_max_commit_time = false;
 };
 
 using UpdateOnSplitOpFunc = std::function<Status(const consensus::ReplicateMsg&)>;

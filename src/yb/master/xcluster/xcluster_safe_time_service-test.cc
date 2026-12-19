@@ -12,13 +12,18 @@
 //
 
 #include <mutex>
+#include <set>
 
 #include "yb/common/hybrid_time.h"
 
+#include "yb/gutil/walltime.h"
+
 #include "yb/master/master_replication.pb.h"
+#include "yb/master/xcluster/xcluster_consumer_metrics.h"
 #include "yb/master/xcluster/xcluster_safe_time_service.h"
 
 #include "yb/util/format.h"
+#include "yb/util/metrics.h"
 #include "yb/util/status_log.h"
 #include "yb/util/test_util.h"
 
@@ -92,6 +97,17 @@ class XClusterSafeTimeServiceMocked : public XClusterSafeTimeService {
     for (const auto& tablet_info : tablet_infos) {
       ddl_queue_tablet_ids_.insert(tablet_info.tablet_id());
     }
+  }
+
+  // What the namespaces of consumer_registry_ are published as, which the service takes from the
+  // registries that RefreshProducerTabletToNamespaceMap reads, and where their gauges go.
+  void SetUpMetrics(
+      MetricRegistry* metric_registry, const std::set<NamespaceId>& xcluster_namespace_ids,
+      const std::set<NamespaceId>& cdc_table_namespace_ids) {
+    std::lock_guard lock(mutex_);
+    metric_registry_ = metric_registry;
+    xcluster_namespace_ids_ = xcluster_namespace_ids;
+    cdc_table_namespace_ids_ = cdc_table_namespace_ids;
   }
 
   std::map<SafeTimeTablePK, HybridTime> table_entries_;
@@ -408,6 +424,91 @@ TEST_F(XClusterSafeTimeServiceTest, ComputeSafeTimeWithFiltersSingleTablet) {
   db1_ddlqueue = ASSERT_RESULT(GetXClusterSafeTimeFilterOutDdlQueue(safe_time_service, db1));
   ASSERT_EQ(db1_none, ht1);
   ASSERT_EQ(db1_ddlqueue, ht3);
+}
+
+TEST_F(XClusterSafeTimeServiceTest, SafeTimeLagAndSkew) {
+  constexpr uint64_t kNowMicros = 100'000'000;
+  const auto safe_time = HybridTime::FromMicros(kNowMicros - 7'000'000);
+  const auto max_safe_time = HybridTime::FromMicros(kNowMicros - 2'000'000);
+
+  auto lag_and_skew = xcluster::ComputeSafeTimeLagAndSkew(safe_time, max_safe_time, kNowMicros);
+  ASSERT_TRUE(lag_and_skew.has_value());
+  ASSERT_EQ(lag_and_skew->lag_ms, 7000);
+  ASSERT_EQ(lag_and_skew->skew_ms, 5000);
+
+  // A safe time from a clock that is ahead has no lag.
+  lag_and_skew = xcluster::ComputeSafeTimeLagAndSkew(
+      safe_time, max_safe_time, safe_time.GetPhysicalValueMicros() - 1);
+  ASSERT_TRUE(lag_and_skew.has_value());
+  ASSERT_EQ(lag_and_skew->lag_ms, 0);
+  ASSERT_EQ(lag_and_skew->skew_ms, 5000);
+
+  // Nothing to report until every tablet of the namespace has a safe time.
+  ASSERT_FALSE(
+      xcluster::ComputeSafeTimeLagAndSkew(ht_invalid, max_safe_time, kNowMicros).has_value());
+  ASSERT_FALSE(xcluster::ComputeSafeTimeLagAndSkew(safe_time, ht_invalid, kNowMicros).has_value());
+}
+
+// A namespace is published under the gauges of each kind that it is, on an entity of its own for
+// each, and under no others. One that is both an xCluster target and has a CDC table has the same
+// values under both.
+TEST_F(XClusterSafeTimeServiceTest, MetricsByKind) {
+  MetricRegistry metric_registry;
+  XClusterSafeTimeServiceMocked safe_time_service;
+  const NamespaceId db3 = "db3";
+  safe_time_service.consumer_registry_ = default_consumer_registry;
+  safe_time_service.consumer_registry_[t4] = db3;
+  // db1 is an xCluster target, db2 has a CDC table and db3 is both.
+  safe_time_service.SetUpMetrics(&metric_registry, {db1, db3}, {db2, db3});
+
+  const auto now_micros = GetCurrentTimeMicros();
+  const auto seconds_ago = [now_micros](int64_t seconds) {
+    return HybridTime::FromMicros(now_micros - seconds * 1'000'000);
+  };
+  safe_time_service.table_entries_[t1] = seconds_ago(10);
+  safe_time_service.table_entries_[t2] = seconds_ago(20);
+  safe_time_service.table_entries_[t3] = seconds_ago(50);
+  safe_time_service.table_entries_[t4] = seconds_ago(30);
+  ASSERT_OK(safe_time_service.ComputeSafeTime(dummy_leader_term, /* update_metrics= */ true));
+
+  auto* db1_xcluster = safe_time_service.TEST_GetMetricsForNamespace(db1);
+  ASSERT_NE(db1_xcluster, nullptr);
+  ASSERT_EQ(db1_xcluster->entity()->id(), db1);
+  ASSERT_STREQ(db1_xcluster->consumer_safe_time_lag->prototype()->name(), "consumer_safe_time_lag");
+  ASSERT_GE(db1_xcluster->consumer_safe_time_lag->value(), 10000);
+  ASSERT_EQ(db1_xcluster->consumer_safe_time_skew->value(), 0);
+  ASSERT_EQ(safe_time_service.TEST_GetCdcTableMetricsForNamespace(db1), nullptr);
+
+  ASSERT_EQ(safe_time_service.TEST_GetMetricsForNamespace(db2), nullptr);
+  auto* db2_cdc = safe_time_service.TEST_GetCdcTableMetricsForNamespace(db2);
+  ASSERT_NE(db2_cdc, nullptr);
+  ASSERT_EQ(db2_cdc->entity()->id(), "cdc_table:db2");
+  ASSERT_STREQ(db2_cdc->consumer_safe_time_lag->prototype()->name(), "cdc_consumer_safe_time_lag");
+  ASSERT_STREQ(
+      db2_cdc->consumer_safe_time_skew->prototype()->name(), "cdc_consumer_safe_time_skew");
+  ASSERT_GE(db2_cdc->consumer_safe_time_lag->value(), 50000);
+  ASSERT_EQ(db2_cdc->consumer_safe_time_skew->value(), 30000);
+
+  auto* db3_xcluster = safe_time_service.TEST_GetMetricsForNamespace(db3);
+  auto* db3_cdc = safe_time_service.TEST_GetCdcTableMetricsForNamespace(db3);
+  ASSERT_NE(db3_xcluster, nullptr);
+  ASSERT_NE(db3_cdc, nullptr);
+  ASSERT_NE(db3_xcluster->entity().get(), db3_cdc->entity().get());
+  ASSERT_GE(db3_xcluster->consumer_safe_time_lag->value(), 30000);
+  ASSERT_EQ(
+      db3_xcluster->consumer_safe_time_lag->value(), db3_cdc->consumer_safe_time_lag->value());
+  ASSERT_EQ(
+      db3_xcluster->consumer_safe_time_skew->value(), db3_cdc->consumer_safe_time_skew->value());
+
+  // db2 is no longer polled, and db3 no longer has a CDC table.
+  safe_time_service.consumer_registry_.erase(t2);
+  safe_time_service.consumer_registry_.erase(t3);
+  safe_time_service.SetUpMetrics(&metric_registry, {db1, db3}, {});
+  ASSERT_OK(safe_time_service.ComputeSafeTime(dummy_leader_term, /* update_metrics= */ true));
+  ASSERT_EQ(safe_time_service.TEST_GetCdcTableMetricsForNamespace(db2), nullptr);
+  ASSERT_EQ(safe_time_service.TEST_GetCdcTableMetricsForNamespace(db3), nullptr);
+  ASSERT_NE(safe_time_service.TEST_GetMetricsForNamespace(db1), nullptr);
+  ASSERT_NE(safe_time_service.TEST_GetMetricsForNamespace(db3), nullptr);
 }
 
 using SafeTimeTablePKTest = YBTest;

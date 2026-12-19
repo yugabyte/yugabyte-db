@@ -94,6 +94,9 @@ class XClusterConsumer : public XClusterConsumerIf {
 
   std::vector<XClusterPollerStats> GetPollerStats() const override;
 
+  CdcTableStats GetCdcTableStats() const override
+      EXCLUDES(master_data_mutex_, pollers_map_mutex_, cdc_table_polling_mutex_);
+
   std::string LogPrefix();
 
   // Return the value stored in cluster_config_version_. Since we are reading an atomic variable,
@@ -240,7 +243,7 @@ class XClusterConsumer : public XClusterConsumerIf {
   std::atomic_bool is_shutdown_ = false;
 
   // Mutex for producer_consumer_tablet_map_from_master_.
-  rw_spinlock master_data_mutex_;
+  mutable rw_spinlock master_data_mutex_;
 
   // Mutex for producer_pollers_map_.
   mutable rw_spinlock pollers_map_mutex_ ACQUIRED_AFTER(master_data_mutex_);

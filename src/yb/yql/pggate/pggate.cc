@@ -2752,6 +2752,14 @@ Result<cdc::UpdateAndPersistLSNResponsePB> PgApiImpl::UpdateAndPersistLSN(
   return pg_client_.UpdateAndPersistLSN(stream_id, restart_lsn, confirmed_flush, table_based);
 }
 
+Result<cdc::ReportCdcTableSlotStatsResponsePB> PgApiImpl::ReportCdcTableSlotStats(
+    const std::string& stream_id, uint64_t last_sent_time,
+    const std::optional<std::pair<uint64_t, uint64_t>>& totals, uint64_t active_pid,
+    bool walsender_exiting) {
+  return pg_client_.ReportCdcTableSlotStats(
+      stream_id, last_sent_time, totals, active_pid, walsender_exiting);
+}
+
 Result<uint64_t> PgApiImpl::GetCdcSafeTime(PgOid db_oid) {
   return pg_client_.GetCdcSafeTime(db_oid);
 }

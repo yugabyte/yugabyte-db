@@ -81,6 +81,61 @@ class CdcsdkManager : public CdcsdkManagerIf {
   // By CDC table, the time that no replication slot of its database reads a change from before.
   using CdcTableGcBounds = std::unordered_map<TableId, HybridTime>;
 
+  // What the master leader has for the databases that are polled into their CDC table, for its
+  // /cdc-table page.
+  struct CdcTableStatus {
+    struct Slot {
+      std::string slot_id;
+      std::string slot_name;
+      // Empty if the slot is bound to no publication.
+      std::string publication_name;
+      bool takes_new_tables = false;
+      // kMin while the slot is being created.
+      HybridTime start_time;
+    };
+
+    struct PolledTable {
+      TableId table_id;
+      // Empty if the master no longer has the table.
+      std::string table_name;
+      // Invalid if not set, see CdcTablePolledTablePB.
+      HybridTime start_time;
+      HybridTime stop_time;
+      // Those of its tablets that are in the registry.
+      size_t num_tablets = 0;
+    };
+
+    struct Stream {
+      NamespaceId namespace_id;
+      // Empty if the database is gone.
+      NamespaceName namespace_name;
+      std::string stream_id;
+      // Without an entry in the registry no tserver polls for the stream, and its CDC table and
+      // tablets are not known here.
+      bool in_registry = false;
+      TableId cdc_table_id;
+      // Not counting the sys catalog tablet.
+      size_t num_polled_tablets = 0;
+      bool poll_sys_catalog = false;
+      std::vector<Slot> slots;
+      std::vector<PolledTable> polled_tables;
+      // nullopt while the database has none.
+      std::optional<HybridTime> cdc_safe_time;
+      std::optional<HybridTime> catalog_safe_time;
+    };
+
+    // TEST_cdcsdk_enable_cdc_table.
+    bool enabled = false;
+    // Whether the registry has been computed in the current leader term. Until then the registry
+    // version and the sys catalog poller are not set, and no stream is in the registry.
+    bool registry_computed = false;
+    uint64_t registry_version = 0;
+    std::string sys_catalog_poller_ts_uuid;
+    // The internal streams that are polled, in the order of their ids. Every database has an
+    // internal stream, and only those with replication slots are polled.
+    std::vector<Stream> streams;
+  };
+
   explicit CdcsdkManager(
       Master& master, CatalogManager& catalog_manager, SysCatalogTable& sys_catalog);
 
@@ -98,6 +153,10 @@ class CdcsdkManager : public CdcsdkManagerIf {
   // leader term: an older one, or none, must not pass for the tablets that are polled now.
   Result<cdc::CdcTablePollerRegistryPB> GetCdcTableRegistry() const
       EXCLUDES(cdc_table_registry_mutex_);
+
+  // Does not wait for cdc_table_mutex_, which a pass of the CDC bg task holds across RPCs: what
+  // is polled is taken from the registry and from what is persisted with the streams.
+  CdcTableStatus GetCdcTableStatus() const EXCLUDES(cdc_table_registry_mutex_);
 
   // Called by the CDC service of the master with the changes of the sys catalog tablet that it is
   // about to return to the poller of an internal stream. Applies the changes to the catalog of
@@ -205,6 +264,7 @@ class CdcsdkManager : public CdcsdkManagerIf {
     bool takes_new_tables;
     // The time the slot starts from. kMin while it is being created.
     HybridTime start_time;
+    std::string slot_name;
   };
 
   using PgClassByReadTime = std::map<HybridTime, PgOidToRelfilenodeAndReplidentMap>;

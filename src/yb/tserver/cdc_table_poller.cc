@@ -58,6 +58,7 @@ DEFINE_RUNTIME_int32(cdc_table_poller_slot_restart_time_read_interval_ms, 1000,
 DECLARE_bool(cdc_enable_consistent_records);
 DECLARE_int32(cdc_read_rpc_timeout_ms);
 DECLARE_uint32(replication_failure_delay_exponent);
+DECLARE_bool(TEST_xcluster_simulate_get_changes_response_error);
 
 namespace yb::tserver {
 
@@ -197,7 +198,7 @@ void CdcTablePoller::ReadStartingPoint() {
   auto next = ReadCheckpointFromCdcState(split_ancestor_tablet_ids);
   if (!next.ok()) {
     LOG_WITH_PREFIX(WARNING) << "Failed to read the checkpoint from cdc_state: " << next.status();
-    CountPollFailure();
+    CountPollFailure(next.status());
     start_read_failures_ =
         std::min(start_read_failures_ + 1, FLAGS_replication_failure_delay_exponent);
     ScheduleFuncWithDelay(
@@ -239,6 +240,7 @@ void CdcTablePoller::ReadStartingPoint() {
       retained_checkpoint_.Start(
           OpId::FromPB(next_request_->checkpoint), next_request_->safe_hybrid_time);
     }
+    RecordProgress(/* rows_written= */ 0, /* bytes_written= */ 0);
   }
   SchedulePoll();
 }
@@ -385,6 +387,9 @@ bool CdcTablePoller::CanSkipApply(const cdc::GetChangesResponsePB& resp) const {
 }
 
 Status CdcTablePoller::ProcessGetChangesResponseError(const cdc::GetChangesResponsePB& resp) {
+  if (PREDICT_FALSE(FLAGS_TEST_xcluster_simulate_get_changes_response_error)) {
+    return STATUS(IllegalState, "Failed by TEST_xcluster_simulate_get_changes_response_error");
+  }
   if (resp.has_error() && resp.error().code() == cdc::CDCErrorPB::TABLET_SPLIT) {
     // The CDC service says so as soon as the tablet is marked split, wherever this poller is in
     // the tablet's WAL, and returns nothing more for the tablet. The changes this poller has not
@@ -431,6 +436,8 @@ void CdcTablePoller::ChangesApplied(const XClusterOutputClientResponse& response
   next.max_index_in_sort_window = resp.max_index_in_sort_window();
   next_request_ = std::move(next);
   applied_a_response_ = true;
+  // Both are 0 for a response whose apply was skipped.
+  RecordProgress(response.processed_record_count, response.written_bytes);
 
   if (is_sys_catalog_) {
     uint64_t max_commit_time = 0;
@@ -453,12 +460,56 @@ void CdcTablePoller::ChangesApplied(const XClusterOutputClientResponse& response
   }
 }
 
-void CdcTablePoller::CountApplyFailure() {
+void CdcTablePoller::CountApplyFailure(const Status& status) {
   xcluster_consumer()->cdc_table_poller_metrics().apply_failures->Increment();
+  RecordFailure(status, &CdcTablePollerProgress::apply_failures);
 }
 
-void CdcTablePoller::CountPollFailure() {
+void CdcTablePoller::CountPollFailure(const Status& status) {
   xcluster_consumer()->cdc_table_poller_metrics().poll_failures->Increment();
+  RecordFailure(status, &CdcTablePollerProgress::poll_failures);
+}
+
+void CdcTablePoller::RecordFailure(
+    const Status& status, uint64_t CdcTablePollerProgress::*failures) {
+  std::lock_guard l(stats_lock_);
+  ++(progress_.*failures);
+  if (!status.ok()) {
+    progress_.last_error = status;
+    progress_.last_error_time = MonoTime::Now();
+  }
+}
+
+void CdcTablePoller::RecordProgress(uint64_t rows_written, uint64_t bytes_written) {
+  std::lock_guard l(stats_lock_);
+  progress_.checkpoint = OpId::FromPB(next_request_->checkpoint);
+  progress_.safe_time = next_request_->safe_hybrid_time > 0
+      ? HybridTime(static_cast<uint64_t>(next_request_->safe_hybrid_time))
+      : HybridTime::kInvalid;
+  progress_.rows_written += rows_written;
+  progress_.bytes_written += bytes_written;
+}
+
+auto CdcTablePoller::GetReceivedChanges(const XClusterOutputClientResponse& response) const
+    -> ReceivedChanges {
+  // A CDCSDK response has its records and its checkpoint in fields of their own, and the output
+  // client does not set last_applied_op_id.
+  const auto& resp = *response.get_changes_response;
+  ReceivedChanges received;
+  received.num_records = resp.cdc_sdk_proto_records_size();
+  received.index = resp.cdc_sdk_checkpoint().index();
+  if (received.num_records > 0) {
+    received.bytes = resp.ByteSizeLong();
+  }
+  return received;
+}
+
+CdcTablePollerStats CdcTablePoller::GetCdcTableStats() const {
+  CdcTablePollerStats stats(GetStats());
+  stats.is_sys_catalog = is_sys_catalog_;
+  std::lock_guard l(stats_lock_);
+  stats.progress = progress_;
+  return stats;
 }
 
 }  // namespace yb::tserver

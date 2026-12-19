@@ -176,7 +176,7 @@ class XClusterPoller : public XClusterAsyncExecutor {
 
   Status InitializeWaitState(const std::string& ts_uuid);
 
-  void IncrementPollFailures();
+  void IncrementPollFailures(const Status& status);
 
  protected:
   // The hooks below let a subclass poll a stream that is not an xCluster stream and apply its
@@ -220,9 +220,19 @@ class XClusterPoller : public XClusterAsyncExecutor {
   virtual void ReportReplicationError(ReplicationErrorPb error, const std::string& error_detail)
       REQUIRES(replication_error_mutex_);
 
-  // Count a failed apply and a failed poll in the consumer's xCluster metrics.
-  virtual void CountApplyFailure();
-  virtual void CountPollFailure();
+  // Count a failed apply and a failed poll in the consumer's xCluster metrics. The status is what
+  // failed, and is OK for an apply that TEST_xcluster_simulate_random_failure_after_apply fails.
+  virtual void CountApplyFailure(const Status& status);
+  virtual void CountPollFailure(const Status& status);
+
+  // What the poll statistics record of a response once it has been applied.
+  struct ReceivedChanges {
+    int num_records = 0;
+    // WAL index that the response got to.
+    int64_t index = 0;
+    size_t bytes = 0;
+  };
+  virtual ReceivedChanges GetReceivedChanges(const XClusterOutputClientResponse& response) const;
 
   // The consumer is unsafe to use after shutdown.
   XClusterConsumer* xcluster_consumer() const { return xcluster_consumer_; }

@@ -13,6 +13,9 @@
 
 #include "yb/tserver/xcluster_consumer.h"
 
+#include <algorithm>
+#include <set>
+
 #include "yb/cdc/cdc_consumer.pb.h"
 #include "yb/cdc/cdc_state_table.h"
 #include "yb/cdc/xcluster_types.h"
@@ -380,6 +383,86 @@ std::vector<XClusterPollerStats> XClusterConsumer::GetPollerStats() const {
     ret.push_back(poller->GetStats());
   }
   return ret;
+}
+
+CdcTableStats XClusterConsumer::GetCdcTableStats() const {
+  CdcTableStats stats;
+  {
+    SharedLock master_lock(master_data_mutex_);
+    stats.registry_version = cdc_table_registry_.version();
+    // Parallel to stats.streams.
+    std::vector<xrepl::StreamId> stream_ids;
+    std::unordered_map<xrepl::StreamId, size_t> stream_indexes;
+    for (const auto& [stream_id, stream] : cdc_table_streams_) {
+      stream_indexes.emplace(stream_id, stats.streams.size());
+      stream_ids.push_back(stream_id);
+      auto& stream_stats = stats.streams.emplace_back();
+      stream_stats.stream_id = stream.stream_id();
+      stream_stats.namespace_id = stream.namespace_id();
+      stream_stats.cdc_table_id = stream.cdc_table_id();
+      stream_stats.polled_table_ids.assign(
+          stream.published_table_ids().begin(), stream.published_table_ids().end());
+    }
+
+    {
+      SharedLock pollers_lock(pollers_map_mutex_);
+      for (const auto& [producer_info, poller] : pollers_map_) {
+        const auto* cdc_table_poller = dynamic_cast<const CdcTablePoller*>(poller.get());
+        if (!cdc_table_poller) {
+          continue;
+        }
+        const auto [it, inserted] =
+            stream_indexes.try_emplace(producer_info.stream_id, stats.streams.size());
+        if (inserted) {
+          // The stream has left the registry, and the poller is about to be stopped.
+          stream_ids.push_back(producer_info.stream_id);
+          auto& stream_stats = stats.streams.emplace_back();
+          stream_stats.stream_id = producer_info.stream_id.ToString();
+          stream_stats.namespace_id = poller->GetConsumerNamespaceId();
+          stream_stats.cdc_table_id = poller->GetConsumerTabletInfo().table_id;
+        }
+        stats.streams[it->second].pollers.push_back(cdc_table_poller->GetCdcTableStats());
+      }
+    }
+
+    // Not taken with pollers_map_mutex_ held: the pollers take it with their own mutex held.
+    std::lock_guard polling_lock(cdc_table_polling_mutex_);
+    for (size_t i = 0; i < stats.streams.size(); ++i) {
+      auto& stream_stats = stats.streams[i];
+      if (const auto* safe_time = FindOrNull(cdc_table_catalog_safe_times_, stream_ids[i])) {
+        stream_stats.catalog_safe_time = *safe_time;
+      }
+      const auto* tables_of_tablets = FindOrNull(cdc_table_tablet_tables_, stream_ids[i]);
+      if (!tables_of_tablets) {
+        continue;
+      }
+      std::set<TableId> locally_polled_table_ids;
+      for (auto& poller_stats : stream_stats.pollers) {
+        const auto* tables = FindOrNull(*tables_of_tablets, poller_stats.poll.producer_tablet_id);
+        if (!tables) {
+          continue;
+        }
+        for (const auto* table : *tables) {
+          poller_stats.table_ids.push_back(table->table_id());
+          locally_polled_table_ids.insert(table->table_id());
+        }
+      }
+      stream_stats.locally_polled_table_ids.assign(
+          locally_polled_table_ids.begin(), locally_polled_table_ids.end());
+    }
+  }
+
+  for (auto& stream_stats : stats.streams) {
+    // Outside the locks above: the context has a lock of its own.
+    stream_stats.cdc_safe_time = xcluster_context_.GetCdcSafeTime(stream_stats.namespace_id);
+    std::ranges::sort(
+        stream_stats.pollers, {},
+        [](const CdcTablePollerStats& poller_stats) -> const TabletId& {
+          return poller_stats.poll.producer_tablet_id;
+        });
+  }
+  std::ranges::sort(stats.streams, {}, &CdcTableStreamStats::namespace_id);
+  return stats;
 }
 
 void XClusterConsumer::HandleMasterHeartbeatResponse(

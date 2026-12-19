@@ -945,6 +945,56 @@ the database's safe time waits for the slowest new poller. The CDC table's own t
 and its writers retry. The sys catalog poller leaves a blacklisted node within about a pass, and a stopped one
 after 5 s without heartbeats instead of the 60 s `tserver_unresponsive_timeout_ms`.
 
+### Observability
+
+**Prometheus metrics.** Three groups, each on the server that owns the state:
+
+| What | Where | Entity and metrics | Computed from |
+|---|---|---|---|
+| A slot | The tserver that hosts the slot's walsender | `cdcsdk` entity, one per slot, with `slot_name`: `cdcsdk_sent_lag_micros`, `cdcsdk_flush_lag`, `cdcsdk_change_event_count`, `cdcsdk_traffic_sent` | The walsender's reports (below) |
+| A polled table | The tserver that leads the tablet | `cdc_table_stream` entity, one per (internal stream, tablet), exposed per table: the xCluster source metrics with a `cdc_` prefix (`cdc_async_replication_sent_lag_micros`, `cdc_async_replication_committed_lag_micros`, `cdc_time_since_last_getchanges`, `cdc_last_getchanges_time`, `cdc_last_read_physicaltime`, `cdc_last_read_hybridtime`, `cdc_rpc_payload_bytes_responded`, `cdc_rpc_heartbeats_responded`), and `cdc_wal_read_time`, `cdc_intent_read_time`, `cdc_getchanges_total_processing_latency` | Each GetChanges on the internal stream, and the CDC service's periodic pass (`update_metrics_interval_ms`) |
+| A tserver's pollers | Each tserver | Server counters `cdc_table_poller_poll_failure_count`, `cdc_table_poller_apply_failure_count`, `cdc_table_rpc_proxy_count` | The pollers, and GetChanges calls forwarded to the leader |
+| A database | The master leader | `cluster` entity `cdc_table:<namespace id>`: `cdc_consumer_safe_time_lag`, `cdc_consumer_safe_time_skew` | The CDC safe time computation |
+
+The metrics shared with xCluster are computed by the same code as xCluster's, so the two can't drift:
+`GetChangesTabletMetrics` and `UpdateGetChangesTabletMetrics` on a tserver, `ComputeSafeTimeLagAndSkew` on
+the master, and the poller hooks `CountPollFailure` and `CountApplyFailure`. They differ only in entity and
+name. The internal stream has none of the `cdcsdk` tablet metrics of a virtual WAL stream, and a database
+with a CDC table and no xCluster replication has none of xCluster's `consumer_safe_time_*`.
+
+The table metrics are per table because an internal stream has every polled table of its database, where
+an xCluster stream has one. Prometheus never gets a series per tablet; the per-tablet values are in the
+JSON metrics and on the tserver's `/cdc-table` page. An empty GetChanges response counts as caught up
+unless the request's `max_commit_time` held it back.
+
+**Slot metrics.** A walsender that reads the CDC table reports to its tserver every
+`yb_cdc_table_slot_stats_report_interval_ms` (`ReportCdcTableSlotStats`): the commit time it has sent up
+to, and the slot's totals of change events and bytes sent. The tserver writes them into the slot's
+cdc_state entry with its own uuid, and publishes the metrics:
+- The lags are measured to now: sent lag from the last commit time sent, flush lag from the slot's restart
+  time. There is no `cdcsdk_expiry_time_ms`; a slot that is behind by more than the table's retention is
+  what it would have shown.
+- The tserver named in the entry goes on publishing while the slot has no walsender, from the entry, so
+  the lags of a slot nobody reads grow. It stops when a walsender on another tserver reports, which it sees
+  on its next periodic pass, or when the slot is dropped. A tserver that restarts picks its slots up from
+  the entries once its CDC service has served a GetChanges.
+- The totals are over the life of the slot. A walsender's first report gets them back and adds to them,
+  and a report never lowers them, so they survive walsender and tserver restarts and a move to another
+  tserver. What a walsender sent since its last report is lost if it dies.
+- A slot whose client has confirmed everything, with nothing more to send, is moved by its walsender to the
+  commit time its reader reads from next, which is at most the CDC safe time (`AdvanceCaughtUpSlot`).
+  Otherwise the slot of a database without writes would stay at its last transaction, its lag would grow,
+  and it would hold back what is retained for it.
+
+**Web pages.** `/cdc-table` and `/api/v1/cdc-table`:
+- On the master leader, per database: the internal stream, the CDC table, the registry version and the
+  tserver that polls the sys catalog, the slots with their publications, the polled tables, and the CDC
+  and catalog safe times with their lag.
+- On a tserver, per database: the registry version, the polled tables, and the two safe times as that
+  tserver has them. Per poller: its tablet and tables, state, last poll time, checkpoint, safe time and
+  lag, average GetChanges and apply latencies, rows and bytes written, poll and apply failure counts, and
+  the last error with its time. A tserver doesn't know the publications, only the tables.
+
 ## Correctness
 
 ### Failure model
@@ -1156,9 +1206,9 @@ The only signal is the WARNING "Failed to refresh the CDC table poller registry"
 6. **Never re-create an internal stream silently while its database has slots.** Mark the slots invalidated,
    since changes were lost, with the error a PostgreSQL slot gives when it can't be read. A database without
    slots may get a new stream.
-7. **Report a stuck tablet.** `CdcTablePoller::ReportReplicationError` is a no-op. Keep each tablet's error,
-   and add metrics that name the tablet and the database (limitation 4), plus a counter of failed registry
-   passes per database.
+7. **Report a stuck tablet.** `CdcTablePoller::ReportReplicationError` is a no-op. Each tablet's last
+   error is kept and shown on the tserver's `/cdc-table` page; report it to the master too
+   (limitation 4), and add a counter of failed registry passes per database.
 
 ### Admin recovery
 
@@ -1256,16 +1306,16 @@ test flag off nothing in xCluster changes. The stack doesn't meet it yet.
   - In a database that is an xCluster target and also has a slot, the CDC tablets join that database's
     xCluster minimum. A stuck poller then holds back xCluster reads and DDL replication, and the combined value
     goes into the xCluster map, not the CDC map.
-  - `UpdateMetrics` runs over the combined map, so a CDC-only database gets xCluster's
-    `consumer_safe_time_lag` and `consumer_safe_time_skew`, and xCluster's lag warnings name it. Alerts on
-    those metrics would fire for the CDC table **[inferred]**.
+  - `UpdateMetrics` runs over the combined map, and publishes each database's lag and skew under the
+    names of what it is: xCluster's for a target, `cdc_consumer_safe_time_*` for a database with a CDC
+    table, and both, with the one combined value, for a database that is both.
 - **The tserver's safe-time publishing.** Pollers write their safe times into `system.xcluster_safe_time`, in
   the same session and flush as xCluster's, under group `cdc_table`. A slow or failing CDC row fails xCluster's
   publish. A registry starts an `XClusterConsumer`, with its thread and `xcluster_consumer_*` metrics, on a
   universe without xCluster.
 - **The tserver's consumer.** The same maps (`pollers_map_`, `producer_consumer_tablet_map_from_master_`),
   mutexes and `rpc::Rpcs`, and the same stuck-poller detection. `GetPollerStats` leaves the CDC pollers out of
-  `/xcluster`, but their stats history is still recorded. The thread pool and write limiter are the CDC
+  `/xcluster`; they are on `/cdc-table`. The thread pool and write limiter are the CDC
   table's own. ASH reports a CDC poller's wait as `XCluster_WaitingForGetChanges`.
 - **gflags.** These xCluster flags also tune the pollers:
   - `async_replication_polling_delay_ms`, `async_replication_idle_delay_ms`, `async_replication_max_idle_wait`;
@@ -1411,9 +1461,11 @@ writes nothing per row, and costs a new ChangeMetadata field and changes to shar
 | `cdc_table_poller_local_get_changes` | true | tserver, runtime | 13 | In-process GetChanges in the poller's thread. Off: `GetChangesRpc`. |
 | `cdc_table_poller_skip_empty_apply` | true | tserver, runtime | 13 | Skip the output client for a response with nothing to write. |
 | GUC `yb_walsender_records_per_flush` | 1 | PGC_USERSET, 1–100000 | 14 | Records sent between flushes, for any walsender. |
+| GUC `yb_cdc_table_slot_stats_report_interval_ms` | 15000 | PGC_SIGHUP | — | How often a walsender reports its slot's statistics to its tserver ([Observability](#observability)). |
 
 Server counters: `cdc_table_poller_poll_failure_count` and `cdc_table_poller_apply_failure_count` (layer 1),
-`cdc_table_poller_local_get_changes` and `cdc_table_poller_skipped_applies` (layer 13).
+`cdc_table_poller_local_get_changes` and `cdc_table_poller_skipped_applies` (layer 13). The other metrics
+are in [Observability](#observability).
 
 Garbage collection (layer 9). The two invalidation flags are designed and not built:
 
@@ -1526,10 +1578,10 @@ fixed, fails where its comment says: the target refuses the DDL that creates the
    returns, and nothing cancels it **[inferred]**. After compaction the next poller fails every GetChanges
    with "Failed to get the beforeimage", and that tablet's safe time stops every slot of the database. The sys
    catalog's row is protected; user tablets aren't.
-4. **A stuck tablet is silent, and can expire.** A poller's errors reach only the log
-   (`CdcTablePoller::ReportReplicationError` is a no-op) and two server counters,
-   `cdc_table_poller_poll_failure_count` and `cdc_table_poller_apply_failure_count`; no metric names the
-   tablet. An unidentifiable record fails the whole apply, retried with back-off and no escape **[inferred]**.
+4. **A stuck tablet raises no error, and can expire.** A poller's errors reach the log, two server
+   counters, and the tserver's `/cdc-table` page, which names the tablet and its last error
+   ([Observability](#observability)); `CdcTablePoller::ReportReplicationError` is a no-op, so nothing
+   reaches the master. An unidentifiable record fails the whole apply, retried with back-off and no escape **[inferred]**.
    A tablet not polled for `cdc_intent_retention_ms` (8 h) expires for the stream, and expired tables aren't
    handled, a path to losing changes **[inferred]**.
 5. **New tables stall every slot.** The master adds 2 tables per second to the stream; until then, their
@@ -1669,7 +1721,8 @@ fixed, fails where its comment says: the target refuses the DDL that creates the
 Not checked yet: parity with PostgreSQL logical replication (protocol versions, streaming in-progress
 transactions, two-phase commit, `pg_logical_emit_message`, origins, a slot's initial snapshot; clients that
 compare LSNs across slots assume PostgreSQL's semantics); commit-time order and clock skew across regions;
-metrics for slot lag, poller lag, table size and safe-time stalls; how master memory, registry size and scope
+alerts on the metrics of slot lag, poller lag and safe-time stalls, and metrics of the table's size; how
+master memory, registry size and scope
 re-reads grow with databases, slots, tables and tablets; and procedures to turn the feature on for a database
 with data, turn it off, move from gRPC CDC, or drop a database with slots.
 

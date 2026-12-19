@@ -206,6 +206,10 @@ class CDCServiceImpl : public CDCServiceIf {
       const UpdateAndPersistLSNRequestPB* req, UpdateAndPersistLSNResponsePB* resp,
       rpc::RpcContext context) override;
 
+  void ReportCdcTableSlotStats(
+      const ReportCdcTableSlotStatsRequestPB* req, ReportCdcTableSlotStatsResponsePB* resp,
+      rpc::RpcContext context) override;
+
   void UpdatePublicationTableList(
     const UpdatePublicationTableListRequestPB* req,
     UpdatePublicationTableListResponsePB* resp, rpc::RpcContext context) override;
@@ -295,6 +299,15 @@ class CDCServiceImpl : public CDCServiceIf {
       const tablet::TabletPeer& tablet_peer, const xrepl::StreamId& stream_id,
       CreateMetricsEntityIfNotFound create = CreateMetricsEntityIfNotFound::kTrue,
       const std::optional<std::string>& slot_name = std::nullopt);
+  // For a tablet polled on the internal stream of a CDC table. Such a stream has these in place
+  // of the CDCSDK tablet metrics.
+  Result<std::shared_ptr<xrepl::CdcTableStreamTabletMetrics>> GetCdcTableStreamTabletMetrics(
+      const tablet::TabletPeer& tablet_peer, const xrepl::StreamId& stream_id,
+      CreateMetricsEntityIfNotFound create = CreateMetricsEntityIfNotFound::kTrue);
+  // The metrics this tserver publishes for a slot that streams from the CDC table, or null when
+  // it publishes none: only the tserver in the slot's cdc_state entry does.
+  std::shared_ptr<xrepl::CdcTableSlotMetrics> TEST_GetCdcTableSlotMetrics(
+      const xrepl::StreamId& stream_id) EXCLUDES(cdc_table_slot_metrics_mutex_);
 
   void RemoveXReplTabletMetrics(
       const xrepl::StreamId& stream_id, std::shared_ptr<tablet::TabletPeer> tablet_peer);
@@ -340,12 +353,18 @@ class CDCServiceImpl : public CDCServiceIf {
       const std::shared_ptr<tablet::TabletPeer>& tablet_peer, const OpId& op_id,
       const StreamMetadata& stream_metadata, int64_t last_readable_index,
       HaveMoreMessages have_more_messages,
-      const CDCThroughputMetrics& throughput_metrics);
+      const CDCThroughputMetrics& throughput_metrics, MonoTime start_time);
 
   void UpdateTabletXClusterMetrics(
       const GetChangesResponsePB& resp, const TabletStreamInfo& producer_tablet,
       const std::shared_ptr<tablet::TabletPeer>& tablet_peer, const OpId& op_id,
       int64_t last_readable_index, HaveMoreMessages have_more_messages);
+
+  void UpdateTabletCdcTableStreamMetrics(
+      const GetChangesResponsePB& resp, const TabletStreamInfo& producer_tablet,
+      const std::shared_ptr<tablet::TabletPeer>& tablet_peer, const OpId& op_id,
+      int64_t last_readable_index, const CDCThroughputMetrics& throughput_metrics,
+      MonoTime start_time);
 
   void UpdateTabletCDCSDKMetrics(
       const GetChangesResponsePB& resp, const TabletStreamInfo& producer_tablet,
@@ -494,7 +513,7 @@ class CDCServiceImpl : public CDCServiceIf {
   struct ChildrenTabletMeta {
     TabletStreamInfo parent_tablet_info;
     uint64_t last_replication_time;
-    std::shared_ptr<yb::xrepl::XClusterTabletMetrics> tablet_metric;
+    std::shared_ptr<yb::xrepl::GetChangesTabletMetrics> tablet_metric;
   };
   using EmptyChildrenTabletMap =
       std::unordered_map<TabletStreamInfo, ChildrenTabletMeta>;
@@ -509,6 +528,15 @@ class CDCServiceImpl : public CDCServiceIf {
   // Update metrics async_replication_sent_lag_micros and async_replication_committed_lag_micros.
   // Called periodically default 1s.
   void UpdateMetrics();
+
+  // The periodic update of the GetChangesTabletMetrics of a (stream, tablet) in cdc_state, for
+  // an xCluster stream and for the internal stream of a CDC table alike. A split child that has
+  // not been polled yet is added to empty_children_tablets instead.
+  void UpdateGetChangesTabletLagMetrics(
+      const CDCStateTableEntry& entry, const TabletStreamInfo& tablet_info,
+      const std::shared_ptr<tablet::TabletPeer>& tablet_peer, bool is_leader,
+      const std::shared_ptr<xrepl::GetChangesTabletMetrics>& tablet_metric,
+      EmptyChildrenTabletMap* empty_children_tablets);
 
   // This method runs following tasks when xCluster or CDCSDK is enabled.
   // 1.For every second, it invokes UpdateMetrics()
@@ -664,6 +692,19 @@ class CDCServiceImpl : public CDCServiceIf {
   MetricRegistry* metric_registry_;
 
   std::shared_ptr<xrepl::CDCServerMetrics> server_metrics_;
+
+  // Publishes the metrics of a slot that streams from the CDC table, from its cdc_state entry.
+  // The lags are measured to now: they grow while the slot has no walsender to move it.
+  Status PublishCdcTableSlotMetrics(const CDCStateTableEntry& slot_entry)
+      EXCLUDES(cdc_table_slot_metrics_mutex_);
+  // Publishes the metrics of the slots whose entries name this tserver, and stops publishing
+  // those of every other slot: its walsender moved to another tserver, or it was dropped.
+  void UpdateCdcTableSlotMetrics(const std::vector<CDCStateTableEntry>& slot_entries)
+      EXCLUDES(cdc_table_slot_metrics_mutex_);
+
+  std::mutex cdc_table_slot_metrics_mutex_;
+  std::unordered_map<xrepl::StreamId, std::shared_ptr<xrepl::CdcTableSlotMetrics>>
+      cdc_table_slot_metrics_ GUARDED_BY(cdc_table_slot_metrics_mutex_);
 
   // Prevents GetChanges "storms" by rejecting when all permits have been acquired.
   Semaphore get_changes_rpc_sem_;

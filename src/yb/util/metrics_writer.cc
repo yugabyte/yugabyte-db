@@ -194,14 +194,20 @@ Status PrometheusWriter::WriteSingleEntry(
       prometheus_metric_filter_->GetAggregationLevels(name, default_aggregation_levels);
 
   if (aggregation_levels & kStreamLevel) {
+    const bool is_cdc_table_stream = metric_entity_type == kCdcTableStreamMetricEntityName;
     DCHECK(metric_entity_type == kXClusterMetricEntityName ||
-           metric_entity_type == kCdcsdkMetricEntityName);
+           metric_entity_type == kCdcsdkMetricEntityName || is_cdc_table_stream);
     auto stream_id_it = attributes.find("stream_id");
     DCHECK(stream_id_it != attributes.end());
+    auto stream_table_id_it = attributes.find("table_id");
+    DCHECK(!is_cdc_table_stream || stream_table_id_it != attributes.end());
     AddScrapeTimeAggregatedEntry(
-        stream_id_it->second, type, description, attributes, name, value,
+        is_cdc_table_stream
+            ? CdcTableStreamAggregationId(stream_id_it->second, stream_table_id_it->second)
+            : stream_id_it->second,
+        type, description, attributes, name, value,
         aggregation_function, metric_entity_type, metric_prototype_holder);
-    // Metrics from xcluster or cdcsdk entity should only be exposed on stream level.
+    // Metrics from these entities should only be exposed on stream level.
     DCHECK(aggregation_levels == kStreamLevel);
   }
 

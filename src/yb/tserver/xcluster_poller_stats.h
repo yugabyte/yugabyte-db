@@ -15,14 +15,18 @@
 
 #include <shared_mutex>
 #include <string>
+#include <utility>
+#include <vector>
 #include <boost/circular_buffer.hpp>
 
 #include "yb/cdc/cdc_util.h"
 #include "yb/cdc/xcluster_types.h"
 #include "yb/common/entity_ids_types.h"
+#include "yb/common/hybrid_time.h"
+#include "yb/common/opid.h"
 #include "yb/gutil/thread_annotations.h"
 #include "yb/util/monotime.h"
-#include "yb/util/status_fwd.h"
+#include "yb/util/status.h"
 
 namespace yb {
 
@@ -55,6 +59,63 @@ struct XClusterPollerStats {
   void operator/=(size_t divisor);
 };
 
+// What a CDC table poller keeps for its statistics besides the poll history. Kept whether or not
+// enable_xcluster_stat_collection is set.
+struct CdcTablePollerProgress {
+  // Where the next GetChanges continues from. Invalid until the poller has read where to start
+  // from cdc_state.
+  OpId checkpoint = OpId::Invalid();
+  // Every change of the tablet that commits up to it has been written to the CDC table. Invalid
+  // while not known.
+  HybridTime safe_time;
+  // By the applies that succeeded. The bytes are the serialized size of the upserts.
+  uint64_t rows_written = 0;
+  uint64_t bytes_written = 0;
+  // Since the poller started. The consumer starts a new poller when the tablet's leader changes.
+  uint64_t poll_failures = 0;
+  uint64_t apply_failures = 0;
+  // Of the last failed poll or apply. Stays once the poller has recovered:
+  // XClusterPollerStats::status is the one that the next successful poll clears.
+  Status last_error;
+  // Uninitialized if there was none.
+  MonoTime last_error_time;
+};
+
+struct CdcTablePollerStats {
+  explicit CdcTablePollerStats(XClusterPollerStats&& poll_stats) : poll(std::move(poll_stats)) {}
+
+  // producer_tablet_id is the polled tablet and consumer_table_id the CDC table. The records and
+  // bytes received are those of the GetChanges responses, of which only the row changes of the
+  // polled tables are written.
+  XClusterPollerStats poll;
+  bool is_sys_catalog = false;
+  // The polled tables that the tablet holds. Empty for the sys catalog tablet, which is polled
+  // for the catalog tables of the stream.
+  std::vector<TableId> table_ids;
+  CdcTablePollerProgress progress;
+};
+
+// One internal stream, which is one database, as this tserver has it.
+struct CdcTableStreamStats {
+  std::string stream_id;
+  NamespaceId namespace_id;
+  TableId cdc_table_id;
+  // Every table polled for the stream, on any tserver.
+  std::vector<TableId> polled_table_ids;
+  // Those of polled_table_ids with a tablet that this tserver polls.
+  std::vector<TableId> locally_polled_table_ids;
+  // Invalid while this tserver has none.
+  HybridTime cdc_safe_time;
+  HybridTime catalog_safe_time;
+  // Those that this tserver runs.
+  std::vector<CdcTablePollerStats> pollers;
+};
+
+struct CdcTableStats {
+  uint64_t registry_version = 0;
+  std::vector<CdcTableStreamStats> streams;
+};
+
 class PollStatsHistory {
  public:
   void RecordBeginPoll();
@@ -62,7 +123,7 @@ class PollStatsHistory {
   void RecordBeginApplyChanges();
   void RecordEndApplyChanges();
   void RecordEndPoll(int num_records, int64_t received_index, size_t bytes_received);
-  void SetError(Status&& error);
+  void SetError(const Status& error);
   void PopulateStats(XClusterPollerStats* stats) const;
 
  private:

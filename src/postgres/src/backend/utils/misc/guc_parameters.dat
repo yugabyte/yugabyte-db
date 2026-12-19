@@ -3876,6 +3876,16 @@
   max => 'INT_MAX',
 },
 
+{ name => 'yb_cdc_table_slot_stats_report_interval_ms', type => 'int', context => 'PGC_SIGHUP', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Interval in milliseconds at which the walsender of a replication slot that streams from the CDC table reports the statistics of the slot to its tserver.',
+  long_desc => 'The tserver publishes the metrics of the slot from the reports, and keeps the totals with the slot.',
+  flags => 'GUC_UNIT_MS',
+  variable => 'yb_cdc_table_slot_stats_report_interval_ms',
+  boot_val => '15000',
+  min => '1',
+  max => 'INT_MAX',
+},
+
 { name => 'yb_cdcsdk_allow_dml_without_pk', type => 'bool', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',
   short_desc => 'When set to true, allows UPDATE/DELETE on tables under a publication with REPLICA IDENTITY DEFAULT or CHANGE that do not have a primary key.',
   flags => 'GUC_NOT_IN_SAMPLE',

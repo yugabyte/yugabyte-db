@@ -32,7 +32,10 @@
 
 #pragma once
 
+#include <map>
+#include <memory>
 #include <set>
+#include <unordered_map>
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/strand.hpp>
@@ -86,8 +89,13 @@ class XClusterSafeTimeService {
   Result<HybridTime> GetXClusterSafeTimeForNamespace(
       const NamespaceId& namespace_id, const XClusterSafeTimeFilter& filter) const;
 
+  // The xCluster safe time gauges of the namespace, or nullptr if it has none.
   xcluster::XClusterConsumerClusterMetrics* TEST_GetMetricsForNamespace(
-      const NamespaceId& namespace_id);
+      const NamespaceId& namespace_id) EXCLUDES(mutex_);
+
+  // The CDC safe time gauges of the namespace, or nullptr if it has none.
+  xcluster::XClusterConsumerClusterMetrics* TEST_GetCdcTableMetricsForNamespace(
+      const NamespaceId& namespace_id) EXCLUDES(mutex_);
 
   // Returns true if we need to run again.
   Result<bool> ComputeSafeTime(const int64_t leader_term, bool update_metrics = false)
@@ -100,6 +108,8 @@ class XClusterSafeTimeService {
   void ProcessTaskPeriodically();
 
   typedef std::map<xcluster::SafeTimeTablePK, HybridTime> ProducerTabletToSafeTimeMap;
+  using NamespaceMetricsMap =
+      std::unordered_map<NamespaceId, std::unique_ptr<xcluster::XClusterConsumerClusterMetrics>>;
 
   virtual Result<ProducerTabletToSafeTimeMap> GetSafeTimeFromTable() REQUIRES(mutex_);
 
@@ -133,6 +143,12 @@ class XClusterSafeTimeService {
       const ProducerTabletToSafeTimeMap& tablet_to_safe_time_map,
       const XClusterNamespaceToSafeTimeMap& current_safe_time_map) REQUIRES(mutex_);
 
+  // Sets the gauges of one kind for a namespace, which get their entity here if they are new.
+  void SetMetrics(
+      xcluster::SafeTimeMetricsKind kind, const NamespaceId& namespace_id,
+      const xcluster::SafeTimeLagAndSkew& lag_and_skew, NamespaceMetricsMap* metrics_per_namespace)
+      REQUIRES(mutex_);
+
   void EnterIdleMode(const std::string& reason);
 
   Result<XClusterNamespaceToSafeTimeMap> GetFilteredXClusterSafeTimeMap(
@@ -159,6 +175,9 @@ class XClusterSafeTimeService {
   // The namespaces of producer_tablet_namespace_map_ that are xCluster targets. The safe times of
   // the others are CDC safe times, and are persisted apart from the xCluster ones.
   std::set<NamespaceId> xcluster_namespace_ids_ GUARDED_BY(mutex_);
+  // The namespaces of producer_tablet_namespace_map_ that have tablets polled into their CDC
+  // table. One that is an xCluster target as well is in both sets.
+  std::set<NamespaceId> cdc_table_namespace_ids_ GUARDED_BY(mutex_);
   bool producer_tablet_keys_have_stream_id_ GUARDED_BY(mutex_) = false;
   std::map<xcluster::SafeTimeTablePK, NamespaceId> producer_tablet_namespace_map_
       GUARDED_BY(mutex_);
@@ -169,8 +188,8 @@ class XClusterSafeTimeService {
   XClusterNamespaceToSafeTimeMap safe_time_map_without_ddl_queue_ GUARDED_BY(mutex_);
 
   MetricRegistry* metric_registry_ GUARDED_BY(mutex_);
-  std::unordered_map<NamespaceId, std::unique_ptr<xcluster::XClusterConsumerClusterMetrics>>
-      cluster_metrics_per_namespace_ GUARDED_BY(mutex_);
+  NamespaceMetricsMap cluster_metrics_per_namespace_ GUARDED_BY(mutex_);
+  NamespaceMetricsMap cdc_table_metrics_per_namespace_ GUARDED_BY(mutex_);
 
   DISALLOW_COPY_AND_ASSIGN(XClusterSafeTimeService);
 };

@@ -73,6 +73,7 @@
 #include "yb/master/catalog_entity_info.pb.h"
 #include "yb/master/catalog_manager.h"
 #include "yb/master/catalog_manager_if.h"
+#include "yb/master/cdcsdk_manager.h"
 #include "yb/master/cluster_balance.h"
 #include "yb/master/encryption_manager.h"
 #include "yb/master/master.h"
@@ -172,6 +173,51 @@ std::optional<HostPortPB> GetRpcBindAddress(const ServerRegistrationPB& reg) {
 }
 
 std::string BoolToString(bool val) { return val ? "true" : "false"; }
+
+std::string HybridTimeToHumanReadable(HybridTime time) {
+  return Timestamp(time.GetPhysicalValueMicros()).ToHumanReadableTime(UseUTC::kTrue);
+}
+
+// 0 for a time that is ahead of now_micros, which the time of another server's clock can be.
+uint64_t LagMs(HybridTime time, uint64_t now_micros) {
+  const auto time_micros = time.GetPhysicalValueMicros();
+  return now_micros > time_micros
+      ? (now_micros - time_micros) / MonoTime::kMicrosecondsPerMillisecond : 0;
+}
+
+// For the /cdc-table page. A time that is not set, or is not a time yet, is shown as "none".
+std::string CdcTableTimeToHtml(
+    std::optional<HybridTime> time, std::optional<uint64_t> lag_from_micros = std::nullopt) {
+  if (!time || time->is_special()) {
+    return "none";
+  }
+  auto result = Format("$0 ($1)", time->ToUint64(), HybridTimeToHumanReadable(*time));
+  if (lag_from_micros) {
+    result += Format(", lag: $0 ms", LagMs(*time, *lag_from_micros));
+  }
+  return result;
+}
+
+// For /api/v1/cdc-table. A time that is not set, or is not a time yet, is null.
+void CdcTableTimeToJson(
+    JsonWriter& jw, const char* name, std::optional<HybridTime> time,
+    std::optional<uint64_t> lag_from_micros = std::nullopt) {
+  jw.String(name);
+  if (!time || time->is_special()) {
+    jw.Null();
+    return;
+  }
+  jw.StartObject();
+  jw.String("hybrid_time");
+  jw.Uint64(time->ToUint64());
+  jw.String("time");
+  jw.String(HybridTimeToHumanReadable(*time));
+  if (lag_from_micros) {
+    jw.String("lag_ms");
+    jw.Uint64(LagMs(*time, *lag_from_micros));
+  }
+  jw.EndObject();
+}
 
 std::optional<uint64_t> ToUnsignedOrNullopt(int64_t val) {
   if (val == std::numeric_limits<int64_t>::max()) {
@@ -3791,6 +3837,159 @@ void MasterPathHandlers::HandleXCluster(
   }
 }
 
+void MasterPathHandlers::HandleGetCdcTableJSON(
+    const Webserver::WebRequest& req, Webserver::WebResponse* resp) {
+  JsonWriter jw(&resp->output, JsonWriter::COMPACT);
+  master_->catalog_manager()->AssertLeaderLockAcquiredForReading();
+  const auto status = master_->catalog_manager_impl()->GetCdcsdkManagerImpl().GetCdcTableStatus();
+  const auto now_micros = master_->clock()->Now().GetPhysicalValueMicros();
+
+  jw.StartObject();
+  jw.String("enabled");
+  jw.Bool(status.enabled);
+  if (!status.enabled) {
+    jw.EndObject();
+    return;
+  }
+  jw.String("registry_computed");
+  jw.Bool(status.registry_computed);
+  jw.String("registry_version");
+  jw.Uint64(status.registry_version);
+  jw.String("sys_catalog_poller_ts_uuid");
+  jw.String(status.sys_catalog_poller_ts_uuid);
+  jw.String("databases");
+  jw.StartArray();
+  for (const auto& stream : status.streams) {
+    jw.StartObject();
+    jw.String("namespace_id");
+    jw.String(stream.namespace_id);
+    jw.String("namespace_name");
+    jw.String(stream.namespace_name);
+    jw.String("stream_id");
+    jw.String(stream.stream_id);
+    jw.String("in_registry");
+    jw.Bool(stream.in_registry);
+    jw.String("cdc_table_id");
+    jw.String(stream.cdc_table_id);
+    jw.String("num_polled_tablets");
+    jw.Uint64(stream.num_polled_tablets);
+    jw.String("poll_sys_catalog");
+    jw.Bool(stream.poll_sys_catalog);
+    CdcTableTimeToJson(jw, "cdc_safe_time", stream.cdc_safe_time, now_micros);
+    CdcTableTimeToJson(jw, "catalog_safe_time", stream.catalog_safe_time, now_micros);
+
+    jw.String("slots");
+    jw.StartArray();
+    for (const auto& slot : stream.slots) {
+      jw.StartObject();
+      jw.String("slot_id");
+      jw.String(slot.slot_id);
+      jw.String("slot_name");
+      jw.String(slot.slot_name);
+      jw.String("publication_name");
+      jw.String(slot.publication_name);
+      jw.String("takes_new_tables");
+      jw.Bool(slot.takes_new_tables);
+      CdcTableTimeToJson(jw, "start_time", slot.start_time);
+      jw.EndObject();
+    }
+    jw.EndArray();
+
+    jw.String("polled_tables");
+    jw.StartArray();
+    for (const auto& table : stream.polled_tables) {
+      jw.StartObject();
+      jw.String("table_id");
+      jw.String(table.table_id);
+      jw.String("table_name");
+      jw.String(table.table_name);
+      jw.String("num_tablets");
+      jw.Uint64(table.num_tablets);
+      CdcTableTimeToJson(jw, "start_time", table.start_time);
+      CdcTableTimeToJson(jw, "stop_time", table.stop_time);
+      jw.EndObject();
+    }
+    jw.EndArray();
+    jw.EndObject();
+  }
+  jw.EndArray();
+  jw.EndObject();
+}
+
+void MasterPathHandlers::HandleCdcTable(
+    const Webserver::WebRequest& req, Webserver::WebResponse* resp) {
+  std::stringstream& output = resp->output;
+  HtmlPrintHelper html_print_helper(output);
+
+  master_->catalog_manager()->AssertLeaderLockAcquiredForReading();
+  const auto status = master_->catalog_manager_impl()->GetCdcsdkManagerImpl().GetCdcTableStatus();
+  const auto now_micros = master_->clock()->Now().GetPhysicalValueMicros();
+
+  if (!status.enabled) {
+    output << "<h3>CDC table is not enabled</h3>\n";
+    return;
+  }
+  if (status.streams.empty()) {
+    output << "<h3>No database is polled into a CDC table</h3>\n";
+    return;
+  }
+  output << "<h1>CDC table state</h1>\n";
+
+  output << "<pre class=\"prettyprint\">";
+  if (status.registry_computed) {
+    // See CdcsdkManager::NextCdcTableRegistryVersion.
+    output << "registry_version: " << status.registry_version << " (leader term "
+           << (status.registry_version >> 32) << ", count "
+           << (status.registry_version & 0xffffffff) << ")"
+           << "\nsys_catalog_poller_ts_uuid: "
+           << EscapeForHtmlToString(status.sys_catalog_poller_ts_uuid);
+  } else {
+    output << "registry: not computed in this leader term yet";
+  }
+  output << "</pre>";
+
+  uint32 html_table_id = 0;
+  for (const auto& stream : status.streams) {
+    auto database_fs = html_print_helper.CreateFieldset(
+        Format("Database: $0", EscapeForHtmlToString(stream.namespace_name)));
+
+    output << "<pre class=\"prettyprint\">"
+           << "NamespaceId: " << stream.namespace_id
+           << "\ninternal_stream_id: " << stream.stream_id
+           << "\nin_registry: " << BoolToString(stream.in_registry)
+           << "\ncdc_table_id: " << stream.cdc_table_id
+           << "\npolled_tablets: " << stream.num_polled_tablets
+           << (stream.poll_sys_catalog ? " and the sys catalog tablet" : "")
+           << "\ncdc_safe_time: " << CdcTableTimeToHtml(stream.cdc_safe_time, now_micros)
+           << "\ncatalog_safe_time: " << CdcTableTimeToHtml(stream.catalog_safe_time, now_micros)
+           << "</pre>";
+
+    {
+      auto slots = html_print_helper.CreateTablePrinter(
+          "cdc_table_slots", html_table_id,
+          {"Slot name", "Slot Id", "Publication", "Takes new tables", "Start time"});
+      for (const auto& slot : stream.slots) {
+        slots.AddRow(
+            EscapeForHtmlToString(slot.slot_name), slot.slot_id,
+            EscapeForHtmlToString(slot.publication_name), BoolToString(slot.takes_new_tables),
+            CdcTableTimeToHtml(slot.start_time));
+      }
+      slots.Print();
+    }
+
+    auto polled_tables = html_print_helper.CreateTablePrinter(
+        "cdc_table_polled_tables", html_table_id,
+        {"Table name", "Table Id", "Polled tablets", "Polled from", "Polled until"});
+    for (const auto& table : stream.polled_tables) {
+      polled_tables.AddRow(
+          EscapeForHtmlToString(table.table_name), table.table_id, table.num_tablets,
+          CdcTableTimeToHtml(table.start_time), CdcTableTimeToHtml(table.stop_time));
+    }
+    polled_tables.Print();
+    ++html_table_id;
+  }
+}
+
 void MasterPathHandlers::HandleVersionInfoDump(
     const Webserver::WebRequest& req, Webserver::WebResponse* resp) {
   std::stringstream *output = &resp->output;
@@ -4005,6 +4204,9 @@ Status MasterPathHandlers::Register(Webserver* server) {
       server, "/xcluster", "xCluster", &MasterPathHandlers::HandleXCluster, is_styled);
 
   RegisterLeaderOrRedirect(
+      server, "/cdc-table", "CDC Table", &MasterPathHandlers::HandleCdcTable, is_styled);
+
+  RegisterLeaderOrRedirect(
       server, "/tasks", "Tasks", &MasterPathHandlers::HandleTasksPage, is_styled);
 
   RegisterLeaderOrRedirect(
@@ -4068,6 +4270,9 @@ Status MasterPathHandlers::Register(Webserver* server) {
 
   RegisterLeaderOrRedirect(
       server, "/api/v1/xcluster", "xCluster", &MasterPathHandlers::HandleGetXClusterJSON);
+
+  RegisterLeaderOrRedirect(
+      server, "/api/v1/cdc-table", "CDC Table", &MasterPathHandlers::HandleGetCdcTableJSON);
 
   server->RegisterPathHandler(
       "/api/v1/meta-cache", "MetaCache",
