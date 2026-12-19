@@ -55,10 +55,7 @@ var createReleaseCmd = &cobra.Command{
 			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
 
-		dateMsecs, err := cmd.Flags().GetInt64("date-msecs")
-		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
-		}
+		dateMsecs := releaseutil.DateMsecsFlag(cmd)
 
 		notes, err := cmd.Flags().GetString("notes")
 		if err != nil {
@@ -99,28 +96,27 @@ var createReleaseCmd = &cobra.Command{
 			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
 
-		artifact := ybaclient.Artifact{
+		artifact := util.UpdateReleaseArtifact{
 			Platform:      strings.ToUpper(platform),
 			Architecture:  strings.ToLower(architecture),
-			PackageFileId: fileID,
-			Sha256:        sha256,
-			PackageUrl:    url,
+			PackageFileID: fileID,
+			Sha256:        util.BlankToEmpty(sha256),
+			PackageURL:    url,
 		}
 
-		artifacts := []ybaclient.Artifact{artifact}
-		req := ybaclient.CreateRelease{
-			Version:          version,
-			ReleaseType:      strings.ToUpper(releaseType),
-			Artifacts:        artifacts,
-			YbType:           strings.ToUpper(ybType),
-			ReleaseDateMsecs: dateMsecs,
-			ReleaseNotes:     notes,
-			ReleaseTag:       tag,
-		}
+		req := releaseutil.CreateReleaseFieldsRequest(
+			version,
+			strings.ToUpper(releaseType),
+			strings.ToUpper(ybType),
+			notes,
+			tag,
+			artifact,
+			dateMsecs,
+		)
 
-		rCreate, response, err := authAPI.CreateNewRelease().Release(req).Execute()
+		rCreate, err := authAPI.CreateNewReleaseRest(req)
 		if err != nil {
-			util.FatalHTTPError(response, err, "Release", "Create")
+			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
 
 		resourceUUID := rCreate.GetResourceUUID()
@@ -196,7 +192,8 @@ func init() {
 	createReleaseCmd.MarkFlagsRequiredTogether("file-id", "sha256")
 
 	createReleaseCmd.Flags().Int64("date-msecs", 0,
-		"[Optional] Date in milliseconds since the epoch when the release was created.")
+		"[Optional] Date in milliseconds since the epoch when the release was created. "+
+			"Leave it out to create the version without a release date.")
 
 	createReleaseCmd.Flags().String("notes", "",
 		"[Optional] Release notes.")
