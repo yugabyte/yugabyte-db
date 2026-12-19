@@ -16,6 +16,7 @@
 
 #include "yb/util/atomic.h"
 #include "yb/util/status_fwd.h"
+#include "yb/util/striped64.h"
 #include "yb/util/strongly_typed_bool.h"
 
 namespace yb {
@@ -70,8 +71,8 @@ class AggregateStats {
   size_t DynamicMemoryUsage() const { return sizeof(*this); }
 
   Status SetUpPreAggregationForPrometheus(
-      std::shared_ptr<AtomicInt<int64_t>> aggregated_prometheus_total_sum_value,
-      std::shared_ptr<AtomicInt<int64_t>> aggregated_prometheus_total_count_value);
+      std::shared_ptr<Striped64> aggregated_prometheus_total_sum_value,
+      std::shared_ptr<Striped64> aggregated_prometheus_total_count_value);
 
   bool IsPreAggregatedForPrometheus() const;
 
@@ -82,8 +83,8 @@ class AggregateStats {
     Aggregator() = default;
 
     Status InitializeValueHolders(
-        std::shared_ptr<AtomicInt<int64_t>> aggregated_prometheus_sum_value_holder,
-        std::shared_ptr<AtomicInt<int64_t>> aggregated_prometheus_count_value_holder);
+        std::shared_ptr<Striped64> aggregated_prometheus_sum_value_holder,
+        std::shared_ptr<Striped64> aggregated_prometheus_count_value_holder);
 
     void SumIncrementBy(int64_t value) {
       if (sum_holder_ != nullptr) {
@@ -103,8 +104,8 @@ class AggregateStats {
 
    private:
     // Both sum_holder_ and count_holder_ must either be nullptrs or non-nullptrs.
-    std::shared_ptr<AtomicInt<int64_t>> sum_holder_;
-    std::shared_ptr<AtomicInt<int64_t>> count_holder_;
+    std::shared_ptr<Striped64> sum_holder_;
+    std::shared_ptr<Striped64> count_holder_;
   };
 
  private:
