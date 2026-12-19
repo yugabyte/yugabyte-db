@@ -2,6 +2,8 @@
 
 package com.yugabyte.yw.api.v2;
 
+import static com.yugabyte.yw.common.AssertHelper.assertBadRequest;
+import static com.yugabyte.yw.common.AssertHelper.assertPlatformException;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -49,6 +51,7 @@ import java.util.UUID;
 import org.junit.Before;
 import org.junit.Test;
 import play.libs.Json;
+import play.mvc.Result;
 
 public class CustomerTaskHandlerTest extends FakeDBApplication {
 
@@ -301,6 +304,22 @@ public class CustomerTaskHandlerTest extends FakeDBApplication {
 
     assertThrows(
         PlatformServiceException.class, () -> handler.pageListTasks(customer.getUuid(), spec));
+  }
+
+  @Test
+  public void pageListTasks_malformedFilterDate_returnsBadRequest() {
+    ObjectNode body = Json.newObject().put("offset", 0).put("limit", 10);
+    body.set("filter", Json.newObject().put("date_range_start", "not-a-date"));
+
+    Result result =
+        assertPlatformException(
+            () ->
+                doRequestWithAuthTokenAndBody(
+                    "POST",
+                    String.format("/api/v2/customers/%s/tasks/page", customer.getUuid()),
+                    user.createAuthToken(),
+                    body));
+    assertBadRequest(result, "Invalid value for 'filter.date_range_start'");
   }
 
   private static ObjectNode softwareUpgradeProgressDetails(UUID azUuid, UUID clusterUuid) {
