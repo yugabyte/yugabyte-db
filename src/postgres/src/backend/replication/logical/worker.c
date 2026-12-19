@@ -7356,13 +7356,11 @@ yb_batch_commit_fits(LogicalRepBeginData *begin_data)
 
 /*
  * YB: whether the remote transaction now beginning can join the open batch.
- * It cannot after a breaking catalog change (yb_batch_catalog_changed), or if
- * a term of yb_can_buffer_xact that can change while a batch is open is now
- * false.  table_states_not_ready is not checked here: the apply worker
- * refreshes it between batches (ProcessSyncingRelations), but with
- * retain_dead_tuples wait_for_local_flush's AllTablesyncsReady can refresh it
- * within one, and a transaction that joins after that has yb_apply_buffered
- * false while pggate buffering is still on.
+ * It cannot if it would not be buffered, or after a breaking catalog change
+ * (yb_batch_catalog_changed).  yb_can_buffer_xact is asked again rather than
+ * assumed to hold for the whole batch: with retain_dead_tuples,
+ * wait_for_local_flush's AllTablesyncsReady can refresh
+ * table_states_not_ready within one.
  *
  * Each Perform is stamped with the commit time current when it is sent, so a
  * write of one remote transaction can leave stamped with a later one's.  The
@@ -7371,8 +7369,7 @@ yb_batch_commit_fits(LogicalRepBeginData *begin_data)
 static bool
 yb_batch_takes_xact(LogicalRepBeginData *begin_data)
 {
-	return yb_subscription_apply_buffer_writes && MySubscriptionValid &&
-		XLogRecPtrIsInvalid(MySubscription->skiplsn) &&
+	return MySubscriptionValid && yb_can_buffer_xact() &&
 		!yb_batch_catalog_changed() && yb_batch_commit_fits(begin_data);
 }
 
