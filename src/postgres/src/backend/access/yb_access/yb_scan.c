@@ -1422,7 +1422,7 @@ YbShouldRecheckEquality(Oid column_typid, Oid value_typid)
 	return false;
 }
 
-static bool
+bool
 YbIsValueOutOfRange(Oid col_typid, Oid val_typid, Datum val)
 {
 	return (YbShouldRecheckEquality(col_typid, val_typid) &&
