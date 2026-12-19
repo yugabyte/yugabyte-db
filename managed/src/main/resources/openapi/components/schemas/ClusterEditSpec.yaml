@@ -28,9 +28,12 @@ properties:
   placement_spec:
     $ref: "./ClusterPlacementSpec.yaml"
   provider_specs:
+    description: 'Per-provider specs, which are merged into the cluster''s provider specs by provider: a listed provider''s spec is updated or added, and the specs of providers the request leaves out are kept. A cluster that doesn''t use them yet moves to them. Currently used for multicloud clusters. A single-provider cluster can still use provider_spec and node_spec, but all single-provider clusters will later be migrated to provider_specs.'
     type: array
     items:
       $ref: "./ClusterPerProviderSpec.yaml"
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
   partitions_spec:
     type: array
     items:

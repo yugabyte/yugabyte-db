@@ -2,7 +2,13 @@
 package api.v2.mappers;
 
 import api.v2.models.Universe;
+import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.common.inject.StaticInjectorHolder;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.forms.UniverseResp;
 import java.time.ZoneOffset;
+import play.libs.Json;
 
 public abstract class UniverseRespDecorator implements UniverseRespMapper {
   private final UniverseRespMapper delegate;
@@ -19,6 +25,19 @@ public abstract class UniverseRespDecorator implements UniverseRespMapper {
       return v2Universe;
     }
 
+    // v1UniverseResp shows provider specifications as v1 does, which hides the provider_specs of a
+    // single-provider cluster that uses them and depends on yb.multicloud.enabled. Both conversions
+    // only touch clusters with exactly one specification, so the copy is skipped without one: the
+    // UI polls this endpoint.
+    if (universe != null && hasSingleProviderSpecification(universe)) {
+      UniverseDefinitionTaskParams details =
+          Json.fromJson(
+              Json.toJson(universe.getUniverseDetails()), UniverseDefinitionTaskParams.class);
+      UniverseResp.copyClusterRegions(universe.getUniverseDetails(), details);
+      Util.convertSingleProviderSpecsToOldSchemaForV2(
+          StaticInjectorHolder.injector().instanceOf(RuntimeConfGetter.class), details);
+      v2Universe.setSpec(UniverseDefinitionTaskParamsMapper.INSTANCE.toV2UniverseSpec(details));
+    }
     // Fill out the rest of the universe info field using top-level properties from v1 UniverseResp.
     v2Universe.getSpec().setName(v1UniverseResp.name);
     delegate.fillV2UniverseInfoFromV1UniverseResp(v1UniverseResp, v2Universe.getInfo());
@@ -39,5 +58,13 @@ public abstract class UniverseRespDecorator implements UniverseRespMapper {
           .setCreationDate(universe.getCreationDate().toInstant().atOffset(ZoneOffset.UTC));
     }
     return v2Universe;
+  }
+
+  private static boolean hasSingleProviderSpecification(com.yugabyte.yw.models.Universe universe) {
+    return universe.getUniverseDetails().clusters.stream()
+        .anyMatch(
+            c ->
+                c.userIntent.providerSpecifications != null
+                    && c.userIntent.providerSpecifications.size() == 1);
   }
 }

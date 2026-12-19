@@ -376,6 +376,56 @@ public class UpgradeUniverseControllerTest extends PlatformGuiceApplicationBaseT
     assertAuditEntry(1, customer.getUuid());
   }
 
+  // An upgrade request deep-merges its clusters over the stored ones, so it may send a cluster's
+  // providerSpecifications only as they are stored.
+  private Result restartWithPrimaryProviderSpecs(boolean changed) {
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.RestartUniverse);
+    when(mockCommissioner.submit(any(), any())).thenReturn(fakeTaskUUID);
+    Universe universe =
+        Universe.saveDetails(
+            createUniverse(customer.getId()).getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams.UserIntent intent =
+                  u.getUniverseDetails().getPrimaryCluster().userIntent;
+              if (!intent.isMulticloudSupport()) {
+                Util.doConvertOldSchemaToProviderSpecification(intent);
+              }
+            });
+    UniverseDefinitionTaskParams.Cluster primary =
+        universe.getUniverseDetails().getPrimaryCluster();
+    UniverseDefinitionTaskParams.ProviderSpecification spec =
+        primary.userIntent.providerSpecifications.get(0);
+    if (changed) {
+      spec.setInstanceTags(Map.of("changed", "tag"));
+    }
+    ObjectNode clusterJson = Json.newObject().put("uuid", primary.uuid.toString());
+    clusterJson.set(
+        "userIntent", Json.newObject().set("providerSpecifications", Json.toJson(List.of(spec))));
+    ObjectNode bodyJson = Json.newObject().put("upgradeOption", "Rolling");
+    bodyJson.putArray("clusters").add(clusterJson);
+    String url =
+        "/api/customers/"
+            + customer.getUuid()
+            + "/universes/"
+            + universe.getUniverseUUID()
+            + "/upgrade/restart";
+    return doRequestWithAuthTokenAndBody("POST", url, authToken, bodyJson);
+  }
+
+  @Test
+  public void testUpgradeRejectsChangedProviderSpecifications() {
+    Result result = assertPlatformException(() -> restartWithPrimaryProviderSpecs(true));
+    assertBadRequest(result, "providerSpecifications can only be created or changed");
+    verifyNoActions();
+  }
+
+  @Test
+  public void testUpgradeAllowsUnchangedProviderSpecifications() {
+    Result result = restartWithPrimaryProviderSpecs(false);
+    assertOk(result);
+    verify(mockCommissioner, times(1)).submit(eq(TaskType.RestartUniverse), any());
+  }
+
   @Test
   public void testRestartUniverseRollingWithBatchSize() {
     UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.RestartUniverse);
