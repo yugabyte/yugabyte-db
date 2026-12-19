@@ -3145,7 +3145,8 @@ Status Tablet::RemoveIntentsImpl(
 
   rocksdb::WriteBatch intents_write_batch;
   // Removed transactions are no longer running, so the filter skips files holding only their
-  // intents. That is safe only if DoCleanupIntentFiles deletes those files.
+  // intents. That is safe only if those files get deleted. A flag or xCluster change between
+  // this removal and the file deletion still leaks the skipped intents.
   HybridTime file_filter_ht = CanDeleteIntentFiles()
       ? CHECK_NOTNULL(transaction_participant_)->MinRunningHybridTime() : HybridTime::kMin;
   for (const auto& id : ids) {

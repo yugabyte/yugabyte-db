@@ -1853,7 +1853,8 @@ class Tablet : public AbstractTablet,
   // Tries to find intent .SST files that could be deleted and remove them.
   void DoCleanupIntentFiles();
 
-  // Whether DoCleanupIntentFiles deletes intents SST files below the min running hybrid time.
+  // Whether intents SST files below the min running hybrid time get deleted: the checks of
+  // CleanupIntentFiles and DoCleanupIntentFiles.
   bool CanDeleteIntentFiles() const;
 
   // Flushes the regular DB on behalf of IntentsDbFlushFilter, which must not do it itself. Posts
