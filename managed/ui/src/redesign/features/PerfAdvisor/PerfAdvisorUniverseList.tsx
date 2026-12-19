@@ -17,16 +17,19 @@ interface PerfAdvisorUniverseListProps {
   isEmbeddedPAEnabled: boolean;
 }
 
+// OFF universes are registered automatically for Advanced Metrics, and the backend leaves them out.
+type ListedRegistrationMode = Exclude<PaRegistrationMode, PaRegistrationMode.OFF>;
+
 interface PaUniverseInfo {
   universeUuid: string;
   universeName: string | null;
   advancedObservability: boolean;
-  mode: PaRegistrationMode;
+  mode: ListedRegistrationMode;
   paEndpointUuid: string | null;
   paEndpointName: string | null;
 }
 
-const MODE_LABEL: Record<PaRegistrationMode, string> = {
+const MODE_LABEL: Record<ListedRegistrationMode, string> = {
   [PaRegistrationMode.BASIC]: 'Basic',
   [PaRegistrationMode.ADVANCED]: 'Advanced observability',
   [PaRegistrationMode.ONLINE]: 'Online'

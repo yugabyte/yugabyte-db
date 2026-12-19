@@ -63,6 +63,7 @@ interface MonitoringTabProps {
   timezone: string;
   showClassicMetrics: boolean;
   showQueries: boolean;
+  showAdvancedMetrics: boolean;
   showClusterLoad: boolean;
   showDatabases: boolean;
   registrationMode?: PaRegistrationMode;
@@ -76,6 +77,7 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
   timezone,
   showClassicMetrics,
   showQueries,
+  showAdvancedMetrics,
   showClusterLoad,
   showDatabases,
   registrationMode,
@@ -116,17 +118,25 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
 
   const settledPerfAdvisor = useRef<{
     universeUuid: string;
+    showAdvancedMetrics: boolean;
     showClusterLoad: boolean;
     showDatabases: boolean;
     registrationMode?: PaRegistrationMode;
   } | null>(null);
   if (!isPerfAdvisorPending) {
-    settledPerfAdvisor.current = { universeUuid, showClusterLoad, showDatabases, registrationMode };
+    settledPerfAdvisor.current = {
+      universeUuid,
+      showAdvancedMetrics,
+      showClusterLoad,
+      showDatabases,
+      registrationMode
+    };
   }
   const settled =
     settledPerfAdvisor.current?.universeUuid === universeUuid ? settledPerfAdvisor.current : null;
   const isPaPending = isPerfAdvisorPending && !settled;
   const useSettled = isPerfAdvisorPending && !!settled;
+  const showPaAdvancedMetrics = useSettled ? settled.showAdvancedMetrics : showAdvancedMetrics;
   const showPaClusterLoad = useSettled ? settled.showClusterLoad : showClusterLoad;
   const showPaDatabases =
     (useSettled ? settled.showDatabases : showDatabases) && !!showDatabasesView;
@@ -134,7 +144,7 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
 
   const metricsSubTabs: MetricsSubTab[] = [
     ...(showClassicMetrics ? [MetricsSubTab.CLASSIC] : []),
-    ...(showPaClusterLoad ? [MetricsSubTab.ADVANCED] : [])
+    ...(showPaAdvancedMetrics ? [MetricsSubTab.ADVANCED] : [])
   ];
   const items: MonitoringItem[] = [
     ...(metricsSubTabs.length ? [MonitoringItem.METRICS] : []),
@@ -256,7 +266,7 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
               endIcon={
                 !isNavCollapsed &&
                 (PERF_ADVISOR_ITEMS.includes(target) ||
-                  (target === MonitoringItem.METRICS && showPaClusterLoad))
+                  (target === MonitoringItem.METRICS && showPaAdvancedMetrics))
                   ? newTag
                   : undefined
               }
