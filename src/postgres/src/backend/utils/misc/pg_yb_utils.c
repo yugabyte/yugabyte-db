@@ -2376,6 +2376,34 @@ YbSystemDbOid()
 	return yb_system_db_oid_cache;
 }
 
+/*
+ * A Relation for a table in the yb_system database, which has no relcache
+ * entry in other databases.  Only the fields the YB DML helpers read are
+ * populated.  Allocated in CacheMemoryContext, for the caller to keep.
+ */
+Relation
+YbBuildYbSystemRelation(Oid reloid, Oid relfilenode, int natts,
+						Form_pg_attribute *atts)
+{
+	MemoryContext oldcxt = MemoryContextSwitchTo(CacheMemoryContext);
+	Form_pg_class rel_form = (Form_pg_class) palloc0(CLASS_TUPLE_SIZE);
+	Relation	rel = (Relation) palloc0(sizeof(RelationData));
+
+	rel_form->oid = reloid;
+	rel_form->relfilenode = relfilenode;
+	rel_form->relnamespace = PG_PUBLIC_NAMESPACE;
+	rel_form->relkind = RELKIND_RELATION;
+	rel_form->relnatts = natts;
+
+	rel->rd_rel = rel_form;
+	rel->rd_id = reloid;
+	rel->rd_att = CreateTupleDesc(natts, atts);
+	rel->belongs_to_yb_system_db = true;
+	MemoryContextSwitchTo(oldcxt);
+
+	return rel;
+}
+
 Oid
 YBCGetDatabaseOidFromShared(bool relisshared, bool belongs_to_yb_system_db)
 {

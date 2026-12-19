@@ -107,7 +107,7 @@ extern int	ybFetchSample(YbSample ybSample, HeapTuple *rows);
  * yb_origin_progress.c, which reads one row by primary key from a table in the
  * yb_system database.  That table has no relcache entry in the current
  * database, so neither a table AM scan nor systable_beginscan() can open it;
- * its Relation is built by hand, as async.c's pg_yb_notifications one is.
+ * its Relation comes from YbBuildYbSystemRelation().
  */
 extern bool YbFetchHeapTuple(Relation relation, Datum ybctid,
 							 HeapTuple *tuple);
