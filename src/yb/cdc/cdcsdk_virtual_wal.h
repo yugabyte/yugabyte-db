@@ -236,12 +236,27 @@ class CDCSDKVirtualWAL {
     kPublicationUpdated,
     // A relation created under a FOR ALL TABLES publication.
     kTableCreated,
+    // As above, for a table that kTableCreated left out, refreshed once its primary key is
+    // written. ADD PRIMARY KEY without a rewrite copies the rows into its new table before that.
+    kTableCreatedAtPrimaryKey,
     kTableRewritten,
     kTableDropped,
     kReplicationOriginChanged,
   };
 
   PubRefreshTrigger DeterminePubRefreshFromMasterRecord(const RecordInfo& record_info);
+
+  // If the record inserts the last pg_attribute row of a new relation (its ybctid), the relation's
+  // oid.
+  std::optional<uint32_t> GetLastAttributeInsertRelId(const CDCSDKProtoRecordPB& record) const;
+
+  // Whether the record sets relhasindex on a new table that isn't polled, i.e. one that
+  // kTableCreated left out for want of a primary key.
+  bool IsFirstIndexOfUnpolledTableBeingCreated(const CDCSDKProtoRecordPB& record);
+
+  // Whether the record makes a table that isn't polled take the relfilenode of its rewrite's
+  // transient relation.
+  bool IsSwapIntoTableNotPolled(const CDCSDKProtoRecordPB& record);
 
   bool IsCatalogTableEligibleForCDC(const TableId& table_id) const;
 
@@ -430,6 +445,14 @@ class CDCSDKVirtualWAL {
 
   // Indicates whether any of the publications being polled is an "ALL TABLES" publication.
   bool pub_all_tables_ = false;
+
+  // With transactional DDL, the oids of the tables created by the transaction being streamed that
+  // haven't got an index yet.
+  std::unordered_set<uint32_t> tables_being_created_;
+
+  // With transactional DDL, the relfilenodes of the transient relations of the table rewrites in
+  // the transaction being streamed, with the oid of the table each one rewrites.
+  std::unordered_map<uint32_t, uint32_t> transient_relfilenodes_;
 
   // The commit time of the last (latest) DDL record encountered by the virtual WAL.
   HybridTime last_seen_ddl_commit_time_ = HybridTime::kInvalid;
