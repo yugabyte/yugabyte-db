@@ -1134,7 +1134,7 @@ Result<bool> ClusterLoadBalancer::HandleAddIfOverMaxPlacement(
     // remove from the offending placement happens on the removal path once this add makes the
     // tablet over-replicated.
     for (const auto& to_ts : state_->sorted_load_) {
-      const auto to_placement = state_->GetValidPlacement(to_ts);
+      const auto& to_placement = state_->GetValidPlacement(to_ts);
       if (!to_placement || tablet_meta.over_max_placements.contains(*to_placement)) {
         continue;
       }
@@ -1157,7 +1157,7 @@ Result<bool> ClusterLoadBalancer::HandleAddIfOverMaxPlacement(
               !ts_meta_it->second.running_tablets.contains(tablet_id)) {
             continue;
           }
-          const auto placement = state_->GetValidPlacement(ts_uuid);
+          const auto& placement = state_->GetValidPlacement(ts_uuid);
           if (placement && tablet_meta.over_max_placements.contains(*placement)) {
             from_ts = ts_uuid;
             from_placement = *placement;
@@ -1486,8 +1486,8 @@ Result<std::optional<TabletId>> ClusterLoadBalancer::GetTabletToMove(
       // Note that we've assumed that for every TS there is a unique placement block to which it
       // can be mapped (see the validation rules in yb_admin-client). If there is no unique
       // placement block then it is simply the C.R.Z of the TS itself.
-      auto from_ts_block = state_->GetValidPlacement(from_ts);
-      auto to_ts_block = state_->GetValidPlacement(to_ts);
+      const auto& from_ts_block = state_->GetValidPlacement(from_ts);
+      const auto& to_ts_block = state_->GetValidPlacement(to_ts);
       bool same_placement = false;
       if (to_ts_block.has_value() && from_ts_block.has_value()) {
           same_placement = TSDescriptor::generate_placement_id(*from_ts_block) ==
