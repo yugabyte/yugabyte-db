@@ -487,8 +487,9 @@ and commits once per remote transaction. With it, a transaction's writes are buf
 consecutive received transactions are grouped into one local REPEATABLE READ transaction, whose
 commit writes the origin's progress once, at the batch's last `end_lsn`; and the rows that queued UPDATEs and DELETEs
 need are read in one round trip per run, bounded in rows and bytes. A row a lookup missed is
-locked before commit, so a row a local session committed after the batch's read point fails the
-batch instead of being skipped.
+reported as missing and the change skipped, as without batching; because a batch reads at its
+start, it can also miss a row a local session committed after that but before the lookup
+(limitation 15).
 
 A buffered failure is logged and the worker exits. Every worker applies its first transaction
 unbuffered, so a real conflict reports from its change, and its batches then grow 1, 2, 4, … up to
@@ -569,8 +570,7 @@ PUBLICATION` (`yb_virtual_wal_client.c`) **[inferred]**, which would leave the r
 safety net.
 
 Inside a batch, a replayed DDL is handled as a TRUNCATE (proposed; the old layer ran it in the
-middle of a batch). Before running it the worker locks or rechecks the rows its lookups missed and
-sends what is buffered, the rest of its transaction is applied unbuffered, and the batch closes at
+middle of a batch). Before running it the worker sends what is buffered, the rest of its transaction is applied unbuffered, and the batch closes at
 its commit. A `ddl_queue` INSERT also ends a batched-lookup run, so rows read before the DDL
 never serve a change after it, which a rewrite, TRUNCATE or dropped column would make stale.
 
@@ -631,13 +631,12 @@ another node's ALTER.
 row was found (rows affected), so `CT_UPDATE_MISSING` and `CT_DELETE_MISSING` are reported at
 upstream's level and counted.
 
-Unbatched apply also keeps upstream's race. A local session can commit a row after the apply
-transaction's lookup missed it, and nothing rechecks the miss at commit: REPEATABLE READ doesn't
-read-lock an absent key. So the change is reported as missing and skipped, as on PG. Batched apply
-is slightly stricter. It locks every missed key just before commit (`yb_lock_missed_row`), which
-catches a write committed after the lookup; that conflict restarts the batch, and the change is
-then applied. Locking missed keys in unbatched apply too would change how conflicts resolve, so it
-would be a layer of its own, not part of batching (limitation 15).
+Apply also keeps upstream's race, batched or not. A local session can commit a row after the
+apply transaction's lookup missed it, and nothing rechecks the miss at commit: REPEATABLE READ
+doesn't read-lock an absent key. So the change is reported as missing and skipped, as on PG. A
+batch widens the window, since its lookups read at the batch's start. Locking each missed key at
+commit would close it, but it turns a skipped change into a failed transaction, so it is left to
+a layer of its own rather than batching (limitation 15).
 
 ### G3. Exactly-once and commit order
 
@@ -738,7 +737,7 @@ origin advance, so 3.1 and 3.2 hold per batch and G3's argument is unchanged. Wh
 its transactions are pending, so `flush` stays at the last closed batch, and a keepalive is taken
 only between batches. Grouping does change some apply semantics; the most serious is that an
 UPDATE or DELETE can miss a row that a local session committed after the batch's read point, which
-the missing-row recheck turns into a batch failure. The full list is in
+is then reported as missing and skipped, as an unbatched miss is. The full list is in
 [apply-batching-semantics](yb-logical-replication-apply-batching-semantics.md).
 
 **Pull mode.** A peek always starts at the slot's confirmed position, so START_REPLICATION's
@@ -950,10 +949,11 @@ Known failing tests:
     restart or `pg_terminate_backend` can disable a subscription. The consistency tests' restart
     workload hits it about once in 120 kills, with batching off only. TODO: when a shutdown is
     pending, have the handler exit as for a FATAL instead.
-15. **Unbatched apply skips a row committed after its lookup missed it**, reporting
-    `update_missing` or `delete_missing` as upstream does; batched apply locks the missed key and
-    applies the change ([Invariant 2.2](#g2-a-change-is-applied-as-upstream-would-apply-it)).
-    Locking missed keys in unbatched apply would be a separate layer, if wanted.
+15. **Apply skips a row committed after its lookup missed it**, reporting `update_missing` or
+    `delete_missing` as upstream does ([Invariant 2.2](#g2-a-change-is-applied-as-upstream-would-apply-it)).
+    In a batch the lookup reads at the batch's start, so a row committed after that is also
+    missed. Locking missed keys at commit (`yb_lock_missed_row`) is kept for a separate PR, local
+    branch `09b-missed-row-lock`.
 
 ## Miscellaneous
 
@@ -1043,6 +1043,7 @@ runs on every layer above it.
 | 8 | Pull mode | [Pull mode](#pull-mode) | Draft #40902 | Blocked on P4; resent-transaction filter and H keepalive to rework onto `HYBRID_TIME` positions |
 | 9 | Transactional copy mode | [Table synchronization](#table-synchronization) | — | Design |
 | — | Drain benchmark | — | — | After layer 5 |
+| — | Lock a missed key at commit, so a late local row fails the transaction instead of being skipped | limitation 15 | — | Separate PR, on layer 6; code on local branch `09b-missed-row-lock` |
 | — | Fast tablesync copy (design only) | [fast-tablesync-copy](yb-logical-replication-fast-tablesync-copy.md) | Draft #40900 | Design |
 | P1 | VWAL safe time as the keepalive position | [Feedback](#feedback-and-an-idle-publisher) | #41020 against master, draft | Also the first commit of #41064; revised from the restart time to the safe time |
 | P2 | Skip the rows a table rewrite copies (#31636) | limitation 5 | — | Publisher, later |
