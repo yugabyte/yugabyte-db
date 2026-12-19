@@ -1,0 +1,356 @@
+Parsed test spec with 13 sessions
+
+starting permutation: a_bser_b02 a_join_b02 b_b_b02 b_tbsh_b02 a_c_b02 b_c_b02
+step a_bser_b02: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_join_b02: SELECT ta.k AS ak, tb.k AS bk FROM ta JOIN tb ON ta.k = tb.k WHERE ta.k = 1 FOR SHARE OF ta FOR UPDATE OF tb;
+ak|bk
+--+--
+ 1| 1
+(1 row)
+
+step b_b_b02: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_tbsh_b02: SELECT k FROM tb WHERE k = 1 FOR SHARE; <waiting ...>
+step a_c_b02: COMMIT;
+step b_tbsh_b02: <... completed>
+k
+-
+1
+(1 row)
+
+step b_c_b02: COMMIT;
+
+starting permutation: a_bser_b02 a_join_b02 b_b_b02 b_tash_b02 b_c_b02 a_c_b02
+step a_bser_b02: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_join_b02: SELECT ta.k AS ak, tb.k AS bk FROM ta JOIN tb ON ta.k = tb.k WHERE ta.k = 1 FOR SHARE OF ta FOR UPDATE OF tb;
+ak|bk
+--+--
+ 1| 1
+(1 row)
+
+step b_b_b02: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_tash_b02: SELECT k FROM ta WHERE k = 1 FOR SHARE;
+k
+-
+1
+(1 row)
+
+step b_c_b02: COMMIT;
+step a_c_b02: COMMIT;
+
+starting permutation: b_bser_b02 b_lk1_b02 a_b_b02 a_nw1_b02 a_c_b02 b_c_b02
+step b_bser_b02: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step b_lk1_b02: SELECT k FROM t WHERE k = 1 FOR UPDATE;
+k
+-
+1
+(1 row)
+
+step a_b_b02: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_nw1_b02: SELECT * FROM t WHERE k = 1 FOR UPDATE NOWAIT;
+ERROR:  could not obtain lock on row in relation "t"
+step a_c_b02: COMMIT;
+step b_c_b02: COMMIT;
+
+starting permutation: b_b_b02 b_updu_b02 a_b_b02 a_ksu_b02 b_c_b02 a_c_b02
+step b_b_b02: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_updu_b02: UPDATE tu SET u = u + 100 WHERE k = 1;
+step a_b_b02: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_ksu_b02: SELECT * FROM tu WHERE k = 1 FOR KEY SHARE; <waiting ...>
+step b_c_b02: COMMIT;
+step a_ksu_b02: <... completed>
+k|  u|  v
+-+---+---
+1|110|100
+(1 row)
+
+step a_c_b02: COMMIT;
+
+starting permutation: a_b_b03 a_upd1_b03 b_b_b03 b_upd1_b03 c_b_b03 c_upd1_b03 a_c_b03 b_c_b03 c_c_b03 a_show_b03
+step a_b_b03: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_upd1_b03: UPDATE t SET v = v * 2 WHERE k = 1;
+step b_b_b03: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1_b03: UPDATE t SET v = v + 1 WHERE k = 1; <waiting ...>
+step c_b_b03: BEGIN ISOLATION LEVEL READ COMMITTED;
+step c_upd1_b03: UPDATE t SET v = v + 100 WHERE k = 1; <waiting ...>
+step a_c_b03: COMMIT;
+step b_upd1_b03: <... completed>
+step b_c_b03: COMMIT;
+step c_upd1_b03: <... completed>
+step c_c_b03: COMMIT;
+step a_show_b03: SELECT * FROM t ORDER BY k;
+k|  v
+-+---
+1|121
+2| 20
+3| 30
+4| 40
+5| 50
+(5 rows)
+
+
+starting permutation: b_begin_c02 b_delu5_c02 a_rc_c02 a_dnu_c02 b_c_c02 a_c_c02 a_tu_c02
+step b_begin_c02: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_delu5_c02: DELETE FROM tu WHERE k = 5;
+step a_rc_c02: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_dnu_c02: INSERT INTO tu VALUES (6, 5, 1) ON CONFLICT DO NOTHING RETURNING k, u, v; <waiting ...>
+step b_c_c02: COMMIT;
+step a_dnu_c02: <... completed>
+k|u|v
+-+-+-
+6|5|1
+(1 row)
+
+step a_c_c02: COMMIT;
+step a_tu_c02: SELECT * FROM tu ORDER BY k;
+k|u|v
+-+-+-
+6|5|1
+(1 row)
+
+
+starting permutation: b_begin_c02 b_set1_c02 a_rc_c02 a_upw1_c02 b_c_c02 a_c_c02 a_tio_c02
+step b_begin_c02: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_set1_c02: UPDATE tio SET v = 1 WHERE k = 1;
+step a_rc_c02: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_upw1_c02: INSERT INTO tio VALUES (1, 0) ON CONFLICT (k) DO UPDATE SET v = 100 WHERE tio.v = 1 RETURNING k, v; <waiting ...>
+step b_c_c02: COMMIT;
+step a_upw1_c02: <... completed>
+k|  v
+-+---
+1|100
+(1 row)
+
+step a_c_c02: COMMIT;
+step a_tio_c02: SELECT * FROM tio ORDER BY k;
+k|  v
+-+---
+1|100
+2| 20
+3| 30
+4| 40
+6| 60
+(5 rows)
+
+
+starting permutation: b_begin_c04 b_lt_c04 a_rc_c04 a_ltnw_c04 b_c_c04 a_rb_c04
+step b_begin_c04: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_lt_c04: LOCK TABLE t IN ACCESS EXCLUSIVE MODE;
+step a_rc_c04: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_ltnw_c04: LOCK TABLE t IN ACCESS EXCLUSIVE MODE NOWAIT;
+ERROR:  could not obtain lock on relation "t"
+step b_c_c04: COMMIT;
+step a_rb_c04: ROLLBACK;
+
+starting permutation: a_rc_c04 a_x3_c04 a_fail_c04 b_begin_c04 b_x3_c04 a_rb_c04 b_c_c04
+step a_rc_c04: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_x3_c04: SELECT pg_advisory_xact_lock(3);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step a_fail_c04: SELECT 1 / 0;
+ERROR:  division by zero
+step b_begin_c04: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_x3_c04: SELECT pg_advisory_xact_lock(3);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step a_rb_c04: ROLLBACK;
+step b_c_c04: COMMIT;
+
+starting permutation: a_s10_c04 b_s11_c04 a_s11_c04 b_s10_c04 b_unall_c04 a_unall_c04
+step a_s10_c04: SELECT pg_advisory_lock(10);
+pg_advisory_lock
+----------------
+                
+(1 row)
+
+step b_s11_c04: SELECT pg_advisory_lock(11);
+pg_advisory_lock
+----------------
+                
+(1 row)
+
+step a_s11_c04: SELECT pg_advisory_lock(11); <waiting ...>
+step b_s10_c04: SELECT pg_advisory_lock(10);
+ERROR:  deadlock detected
+step b_unall_c04: SELECT pg_advisory_unlock_all();
+pg_advisory_unlock_all
+----------------------
+                      
+(1 row)
+
+step a_s11_c04: <... completed>
+pg_advisory_lock
+----------------
+                
+(1 row)
+
+step a_unall_c04: SELECT pg_advisory_unlock_all();
+pg_advisory_unlock_all
+----------------------
+                      
+(1 row)
+
+
+starting permutation: a_ser_c04 b_ser_c04 a_sp_c04 a_sum_c04 a_rbsp_c04 b_sp_c04 b_sum_c04 b_rbsp_c04 a_upd1_c04 b_upd2_c04 a_c_c04 b_c_c04 c_t_c04
+step a_ser_c04: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step b_ser_c04: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_sp_c04: SAVEPOINT s;
+step a_sum_c04: SELECT sum(v) FROM t;
+sum
+---
+  2
+(1 row)
+
+step a_rbsp_c04: ROLLBACK TO SAVEPOINT s;
+step b_sp_c04: SAVEPOINT s;
+step b_sum_c04: SELECT sum(v) FROM t;
+sum
+---
+  2
+(1 row)
+
+step b_rbsp_c04: ROLLBACK TO SAVEPOINT s;
+step a_upd1_c04: UPDATE t SET v = 0 WHERE k = 1;
+step b_upd2_c04: UPDATE t SET v = 0 WHERE k = 2;
+step a_c_c04: COMMIT;
+step b_c_c04: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step c_t_c04: SELECT * FROM t ORDER BY k;
+k|v
+-+-
+1|0
+2|1
+(2 rows)
+
+
+starting permutation: a_ser_c04 b_ser_c04 a_exc_c04 b_exc_c04 a_upd1_c04 b_upd2_c04 a_c_c04 b_c_c04 c_t_c04
+step a_ser_c04: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step b_ser_c04: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_exc_c04: DO $$ BEGIN BEGIN PERFORM sum(v) FROM t; RAISE EXCEPTION 'x'; EXCEPTION WHEN raise_exception THEN NULL; END; END $$;
+step b_exc_c04: DO $$ BEGIN BEGIN PERFORM sum(v) FROM t; RAISE EXCEPTION 'x'; EXCEPTION WHEN raise_exception THEN NULL; END; END $$;
+step a_upd1_c04: UPDATE t SET v = 0 WHERE k = 1;
+step b_upd2_c04: UPDATE t SET v = 0 WHERE k = 2;
+step a_c_c04: COMMIT;
+step b_c_c04: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step c_t_c04: SELECT * FROM t ORDER BY k;
+k|v
+-+-
+1|0
+2|1
+(2 rows)
+
+
+starting permutation: b_begin b_lock1 a_rc a_lt1 a_lock1 d_sleep3 b_c a_rb
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_lock1: SELECT * FROM t WHERE k = 1 FOR UPDATE;
+k|v
+-+-
+1|1
+(1 row)
+
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_lt1: SET LOCAL lock_timeout = '1s';
+step a_lock1: SELECT * FROM t WHERE k = 1 FOR UPDATE; <waiting ...>
+step d_sleep3: SELECT pg_sleep(3);
+pg_sleep
+--------
+        
+(1 row)
+
+step a_lock1: <... completed>
+ERROR:  canceling statement due to lock timeout
+step b_c: COMMIT;
+step a_rb: ROLLBACK;
+
+starting permutation: b_begin b_upd1 a_rc a_lt1 a_upd1 d_sleep3 b_rb a_rb
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 1 WHERE k = 1;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_lt1: SET LOCAL lock_timeout = '1s';
+step a_upd1: UPDATE t SET v = v + 10 WHERE k = 1; <waiting ...>
+step d_sleep3: SELECT pg_sleep(3);
+pg_sleep
+--------
+        
+(1 row)
+
+step a_upd1: <... completed>
+ERROR:  canceling statement due to lock timeout
+step b_rb: ROLLBACK;
+step a_rb: ROLLBACK;
+
+starting permutation: b_begin b_lt a_rc a_both a_ltas d_sleep5 b_c a_rb
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_lt: LOCK TABLE t IN ACCESS EXCLUSIVE MODE;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_both: SET LOCAL lock_timeout = '1s'; SET LOCAL statement_timeout = '3s';
+step a_ltas: LOCK TABLE t IN ACCESS SHARE MODE; <waiting ...>
+step d_sleep5: SELECT pg_sleep(5); <waiting ...>
+step a_ltas: <... completed>
+ERROR:  canceling statement due to lock timeout
+step b_c: COMMIT;
+step d_sleep5: <... completed>
+pg_sleep
+--------
+        
+(1 row)
+
+step a_rb: ROLLBACK;
+
+starting permutation: b_begin b_adv a_rc a_both a_adv d_sleep5 b_c a_rb a_unall
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_adv: SELECT pg_advisory_xact_lock(20);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_both: SET LOCAL lock_timeout = '1s'; SET LOCAL statement_timeout = '3s';
+step a_adv: SELECT pg_advisory_lock(20); <waiting ...>
+step d_sleep5: SELECT pg_sleep(5); <waiting ...>
+step a_adv: <... completed>
+ERROR:  canceling statement due to lock timeout
+step b_c: COMMIT;
+step d_sleep5: <... completed>
+pg_sleep
+--------
+        
+(1 row)
+
+step a_rb: ROLLBACK;
+step a_unall: SELECT pg_advisory_unlock_all();
+pg_advisory_unlock_all
+----------------------
+                      
+(1 row)
+
+
+starting permutation: b_begin b_lock1 a_rc a_both a_lock1 d_sleep5 b_c a_rb
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_lock1: SELECT * FROM t WHERE k = 1 FOR UPDATE;
+k|v
+-+-
+1|1
+(1 row)
+
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_both: SET LOCAL lock_timeout = '1s'; SET LOCAL statement_timeout = '3s';
+step a_lock1: SELECT * FROM t WHERE k = 1 FOR UPDATE; <waiting ...>
+step d_sleep5: SELECT pg_sleep(5); <waiting ...>
+step a_lock1: <... completed>
+ERROR:  canceling statement due to lock timeout
+step b_c: COMMIT;
+step d_sleep5: <... completed>
+pg_sleep
+--------
+        
+(1 row)
+
+step a_rb: ROLLBACK;

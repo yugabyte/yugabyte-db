@@ -1,0 +1,239 @@
+Parsed test spec with 4 sessions
+
+starting permutation: b_begin b_gate b_ins1 a_upsg b_c a_show
+count
+-----
+    1
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_gate: SELECT pg_advisory_xact_lock(1);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step b_ins1: INSERT INTO u VALUES (1, 1);
+step a_upsg: INSERT INTO u SELECT k, 100 FROM t WHERE k = 1 AND vgate_at(k, 1) ON CONFLICT (k) DO UPDATE SET v = u.v + 1000; <waiting ...>
+step b_c: COMMIT;
+step a_upsg: <... completed>
+step a_show: SELECT k, v FROM u ORDER BY k;
+k|   v
+-+----
+1|1001
+(1 row)
+
+
+starting permutation: b_begin b_gate b_ins5 a2_ups b_c a_show
+count
+-----
+    1
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_gate: SELECT pg_advisory_xact_lock(1);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step b_ins5: INSERT INTO u VALUES (5, 5);
+step a2_ups: INSERT INTO u SELECT g, 100 FROM generate_series(1, 8) g WHERE vgate_at(g, 3) ON CONFLICT (k) DO UPDATE SET v = u.v + 1000; <waiting ...>
+step b_c: COMMIT;
+step a2_ups: <... completed>
+step a_show: SELECT k, v FROM u ORDER BY k;
+k|   v
+-+----
+1| 100
+2| 100
+3| 100
+4| 100
+5|1005
+6| 100
+7| 100
+8| 100
+(8 rows)
+
+
+starting permutation: b_begin b_gate b_ins1 a_nothg b_c a_show
+count
+-----
+    1
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_gate: SELECT pg_advisory_xact_lock(1);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step b_ins1: INSERT INTO u VALUES (1, 1);
+step a_nothg: INSERT INTO u SELECT k, 100 FROM t WHERE k = 1 AND vgate_at(k, 1) ON CONFLICT (k) DO NOTHING; <waiting ...>
+step b_c: COMMIT;
+step a_nothg: <... completed>
+step a_show: SELECT k, v FROM u ORDER BY k;
+k|v
+-+-
+1|1
+(1 row)
+
+
+starting permutation: b_begin b_gate b_ins1 a0_upsg b_c a_show
+count
+-----
+    1
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_gate: SELECT pg_advisory_xact_lock(1);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step b_ins1: INSERT INTO u VALUES (1, 1);
+step a0_upsg: INSERT INTO u SELECT k, 100 FROM t WHERE k = 1 AND vgate_at(k, 1) ON CONFLICT (k) DO UPDATE SET v = u.v + 1000; <waiting ...>
+step b_c: COMMIT;
+step a0_upsg: <... completed>
+step a_show: SELECT k, v FROM u ORDER BY k;
+k|   v
+-+----
+1|1001
+(1 row)
+
+
+starting permutation: b_begin b_ins1 a_ups b_c a_show
+count
+-----
+    1
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_ins1: INSERT INTO u VALUES (1, 1);
+step a_ups: INSERT INTO u VALUES (1, 100) ON CONFLICT (k) DO UPDATE SET v = u.v + 1000; <waiting ...>
+step b_c: COMMIT;
+step a_ups: <... completed>
+step a_show: SELECT k, v FROM u ORDER BY k;
+k|   v
+-+----
+1|1001
+(1 row)
+
+
+starting permutation: a_rr a_sel b_ins1 a_ups a_c a_show
+count
+-----
+    1
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step b_ins1: INSERT INTO u VALUES (1, 1);
+step a_ups: INSERT INTO u VALUES (1, 100) ON CONFLICT (k) DO UPDATE SET v = u.v + 1000;
+ERROR:  Restart read required (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step a_c: COMMIT;
+step a_show: SELECT k, v FROM u ORDER BY k;
+k|v
+-+-
+1|1
+(1 row)
+
+
+starting permutation: a_rr a_sel a_sleep b_ins1 a_ups a_c a_show
+count
+-----
+    1
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step a_sleep: SELECT pg_sleep(0.7) IS NULL AS slept;
+slept
+-----
+f    
+(1 row)
+
+step b_ins1: INSERT INTO u VALUES (1, 1);
+step a_ups: INSERT INTO u VALUES (1, 100) ON CONFLICT (k) DO UPDATE SET v = u.v + 1000;
+ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step a_c: COMMIT;
+step a_show: SELECT k, v FROM u ORDER BY k;
+k|v
+-+-
+1|1
+(1 row)
+
+
+starting permutation: a_ser a_sel b_ins1 a_ups a_c a_show
+count
+-----
+    1
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+step a_ser: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step b_ins1: INSERT INTO u VALUES (1, 1);
+step a_ups: INSERT INTO u VALUES (1, 100) ON CONFLICT (k) DO UPDATE SET v = u.v + 1000;
+step a_c: COMMIT;
+step a_show: SELECT k, v FROM u ORDER BY k;
+k|   v
+-+----
+1|1001
+(1 row)
+

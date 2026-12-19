@@ -1,0 +1,15 @@
+Parsed test spec with 2 sessions
+
+starting permutation: b_begin b_tcins5 a_copy b_commit a_showtc
+step b_begin: BEGIN;
+step b_tcins5: INSERT INTO tc VALUES (5);
+step a_copy: COPY tc FROM PROGRAM 'seq 1 6'; <waiting ...>
+step b_commit: COMMIT;
+step a_copy: <... completed>
+ERROR:  duplicate key value violates unique constraint "tc_pkey"
+step a_showtc: SELECT k FROM tc ORDER BY k;
+k
+-
+5
+(1 row)
+

@@ -1,0 +1,419 @@
+Parsed test spec with 3 sessions
+
+starting permutation: b_b b_upd1 a_b a_lk1 b_c a_c
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 1 WHERE k = 1;
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_lk1: SELECT * FROM t WHERE k = 1 FOR UPDATE; <waiting ...>
+step b_c: COMMIT;
+step a_lk1: <... completed>
+k| v
+-+--
+1|11
+(1 row)
+
+step a_c: COMMIT;
+
+starting permutation: a_bs2 b_b b_upd5 a_b a_lkall b_c a_c
+step a_bs2: DO $$ BEGIN PERFORM set_config('yb_explicit_row_locking_batch_size', '2', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd5: UPDATE t SET v = v + 1 WHERE k = 5;
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_lkall: SELECT * FROM t ORDER BY k FOR UPDATE; <waiting ...>
+step b_c: COMMIT;
+step a_lkall: <... completed>
+k| v
+-+--
+1|10
+2|20
+3|30
+4|40
+5|51
+(5 rows)
+
+step a_c: COMMIT;
+
+starting permutation: a_boff b_b b_upd1 a_b a_lk1 b_c a_c
+step a_boff: DO $$ BEGIN PERFORM set_config('yb_explicit_row_locking_batch_size', '1', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 1 WHERE k = 1;
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_lk1: SELECT * FROM t WHERE k = 1 FOR UPDATE; <waiting ...>
+step b_c: COMMIT;
+step a_lk1: <... completed>
+k| v
+-+--
+1|11
+(1 row)
+
+step a_c: COMMIT;
+
+starting permutation: b_b b_lk2 a_b a_skip a_c b_c
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_lk2: SELECT k FROM t WHERE k = 2 FOR UPDATE;
+k
+-
+2
+(1 row)
+
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_skip: SELECT k FROM t WHERE k IN (1, 2, 3) ORDER BY k FOR UPDATE SKIP LOCKED;
+k
+-
+1
+3
+(2 rows)
+
+step a_c: COMMIT;
+step b_c: COMMIT;
+
+starting permutation: a_ra8 b_b b_lk2 a_b a_skiplim c_chk45 a_c b_c
+step a_ra8: DO $$ BEGIN PERFORM set_config('yb_explicit_row_lock_skip_locked_max_read_ahead', '8', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_lk2: SELECT k FROM t WHERE k = 2 FOR UPDATE;
+k
+-
+2
+(1 row)
+
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_skiplim: SELECT k FROM t ORDER BY k FOR UPDATE SKIP LOCKED LIMIT 2;
+k
+-
+1
+3
+(2 rows)
+
+step c_chk45: SELECT k FROM t WHERE k IN (4, 5) ORDER BY k FOR UPDATE NOWAIT;
+k
+-
+4
+5
+(2 rows)
+
+step a_c: COMMIT;
+step b_c: COMMIT;
+
+starting permutation: a_ra8 a_b a_cur a_fetch b_b b_skip1 b_c a_c
+step a_ra8: DO $$ BEGIN PERFORM set_config('yb_explicit_row_lock_skip_locked_max_read_ahead', '8', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_cur: DECLARE cur CURSOR FOR SELECT k FROM t ORDER BY k FOR UPDATE SKIP LOCKED;
+step a_fetch: FETCH 1 FROM cur;
+k
+-
+1
+(1 row)
+
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_skip1: SELECT k FROM t ORDER BY k FOR UPDATE SKIP LOCKED LIMIT 1;
+k
+-
+2
+(1 row)
+
+step b_c: COMMIT;
+step a_c: COMMIT;
+
+starting permutation: b_b b_lk1 a_b a_nowait a_c b_c
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_lk1: SELECT k FROM t WHERE k = 1 FOR UPDATE;
+k
+-
+1
+(1 row)
+
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_nowait: SELECT * FROM t WHERE k IN (1, 2) ORDER BY k FOR UPDATE NOWAIT;
+ERROR:  could not obtain lock on row in relation "t"
+step a_c: COMMIT;
+step b_c: COMMIT;
+
+starting permutation: b_b b_lktb1 a_b a_mix a_c b_c
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_lktb1: SELECT k FROM tb WHERE k = 1 FOR UPDATE;
+k
+-
+1
+(1 row)
+
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_mix: SELECT ta.k AS ak, tb.k AS bk FROM ta JOIN tb ON ta.k = tb.k WHERE ta.k = 1 FOR UPDATE OF ta FOR SHARE OF tb NOWAIT;
+ERROR:  could not obtain lock on row in relation "tb"
+step a_c: COMMIT;
+step b_c: COMMIT;
+
+starting permutation: b_b b_lkta1 a_b a_mix b_c a_c
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_lkta1: SELECT k FROM ta WHERE k = 1 FOR UPDATE;
+k
+-
+1
+(1 row)
+
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_mix: SELECT ta.k AS ak, tb.k AS bk FROM ta JOIN tb ON ta.k = tb.k WHERE ta.k = 1 FOR UPDATE OF ta FOR SHARE OF tb NOWAIT; <waiting ...>
+step b_c: COMMIT;
+step a_mix: <... completed>
+ak|bk
+--+--
+ 1| 1
+(1 row)
+
+step a_c: COMMIT;
+
+starting permutation: a_b a_fexc c_upd1 a_c a_show
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_fexc: SELECT k, fexc(k) FROM t WHERE k <= 3 FOR UPDATE;
+k|fexc
+-+----
+1|  -1
+2|  -2
+3|  -3
+(3 rows)
+
+step c_upd1: UPDATE t SET v = 0 WHERE k = 1; <waiting ...>
+step a_c: COMMIT;
+step c_upd1: <... completed>
+step a_show: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+1| 0
+2|20
+3|30
+4|40
+5|50
+(5 rows)
+
+
+starting permutation: a_b a_fexc c_upd2 a_c a_show
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_fexc: SELECT k, fexc(k) FROM t WHERE k <= 3 FOR UPDATE;
+k|fexc
+-+----
+1|  -1
+2|  -2
+3|  -3
+(3 rows)
+
+step c_upd2: UPDATE t SET v = 0 WHERE k = 2; <waiting ...>
+step a_c: COMMIT;
+step c_upd2: <... completed>
+step a_show: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+1|10
+2| 0
+3|30
+4|40
+5|50
+(5 rows)
+
+
+starting permutation: a_boff a_b a_fexc c_upd1 a_c a_show
+step a_boff: DO $$ BEGIN PERFORM set_config('yb_explicit_row_locking_batch_size', '1', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_fexc: SELECT k, fexc(k) FROM t WHERE k <= 3 FOR UPDATE;
+k|fexc
+-+----
+1|  -1
+2|  -2
+3|  -3
+(3 rows)
+
+step c_upd1: UPDATE t SET v = 0 WHERE k = 1; <waiting ...>
+step a_c: COMMIT;
+step c_upd1: <... completed>
+step a_show: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+1| 0
+2|20
+3|30
+4|40
+5|50
+(5 rows)
+
+
+starting permutation: b_b b_gate b_upd1 a_b a_glk1 b_c a_c
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_gate: SELECT pg_advisory_xact_lock(0);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step b_upd1: UPDATE t SET v = v + 1 WHERE k = 1;
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_glk1: SELECT * FROM t WHERE CASE WHEN gate(0) THEN k = 1 END FOR UPDATE; <waiting ...>
+step b_c: COMMIT;
+step a_glk1: <... completed>
+k| v
+-+--
+1|11
+(1 row)
+
+step a_c: COMMIT;
+
+starting permutation: b_b b_setv1 a_b a_lkv b_c a_c
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_setv1: UPDATE t SET v = 99 WHERE k = 1;
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_lkv: SELECT * FROM t WHERE v = 10 FOR UPDATE; <waiting ...>
+step b_c: COMMIT;
+step a_lkv: <... completed>
+k|v
+-+-
+(0 rows)
+
+step a_c: COMMIT;
+
+starting permutation: b_b b_del1 a_b a_lk1 b_c a_c
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_del1: DELETE FROM t WHERE k = 1;
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_lk1: SELECT * FROM t WHERE k = 1 FOR UPDATE; <waiting ...>
+step b_c: COMMIT;
+step a_lk1: <... completed>
+k|v
+-+-
+(0 rows)
+
+step a_c: COMMIT;
+
+starting permutation: b_b b_upd1 a_brr a_lk1 b_c a_c
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 1 WHERE k = 1;
+step a_brr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_lk1: SELECT * FROM t WHERE k = 1 FOR UPDATE; <waiting ...>
+step b_c: COMMIT;
+step a_lk1: <... completed>
+k| v
+-+--
+1|11
+(1 row)
+
+step a_c: COMMIT;
+
+starting permutation: a_brr a_rd2 b_b b_upd1 a_lk1 b_c a_c
+step a_brr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_rd2: SELECT v FROM t WHERE k = 2;
+ v
+--
+20
+(1 row)
+
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 1 WHERE k = 1;
+step a_lk1: SELECT * FROM t WHERE k = 1 FOR UPDATE; <waiting ...>
+step b_c: COMMIT;
+step a_lk1: <... completed>
+ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step a_c: COMMIT;
+
+starting permutation: a_pk b_b b_upd1 a_b a_lk1 b_c a_c
+step a_pk: DO $$ BEGIN PERFORM set_config('yb_lock_pk_single_rpc', 'on', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 1 WHERE k = 1;
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_lk1: SELECT * FROM t WHERE k = 1 FOR UPDATE; <waiting ...>
+step b_c: COMMIT;
+step a_lk1: <... completed>
+k| v
+-+--
+1|11
+(1 row)
+
+step a_c: COMMIT;
+
+starting permutation: a_pk b_b b_lk1 a_b a_lk1nw a_c b_c
+step a_pk: DO $$ BEGIN PERFORM set_config('yb_lock_pk_single_rpc', 'on', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_lk1: SELECT k FROM t WHERE k = 1 FOR UPDATE;
+k
+-
+1
+(1 row)
+
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_lk1nw: SELECT * FROM t WHERE k = 1 FOR UPDATE NOWAIT;
+ERROR:  could not obtain lock on row in relation "t"
+step a_c: COMMIT;
+step b_c: COMMIT;
+
+starting permutation: a_pk b_b b_lk1 a_b a_lk1sk a_c b_c
+step a_pk: DO $$ BEGIN PERFORM set_config('yb_lock_pk_single_rpc', 'on', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_lk1: SELECT k FROM t WHERE k = 1 FOR UPDATE;
+k
+-
+1
+(1 row)
+
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_lk1sk: SELECT * FROM t WHERE k = 1 FOR UPDATE SKIP LOCKED;
+k|v
+-+-
+(0 rows)
+
+step a_c: COMMIT;
+step b_c: COMMIT;
+
+starting permutation: a_pk a_brr a_rd2 b_b b_upd1 a_lk1 b_c a_c
+step a_pk: DO $$ BEGIN PERFORM set_config('yb_lock_pk_single_rpc', 'on', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step a_brr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_rd2: SELECT v FROM t WHERE k = 2;
+ v
+--
+20
+(1 row)
+
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 1 WHERE k = 1;
+step a_lk1: SELECT * FROM t WHERE k = 1 FOR UPDATE; <waiting ...>
+step b_c: COMMIT;
+step a_lk1: <... completed>
+ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step a_c: COMMIT;
+
+starting permutation: a_pk a_prep b_b b_lk1 a_bser a_exec b_c a_c
+step a_pk: DO $$ BEGIN PERFORM set_config('yb_lock_pk_single_rpc', 'on', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step a_prep: PREPARE plk AS SELECT * FROM t WHERE k = 1 FOR UPDATE NOWAIT;
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_lk1: SELECT k FROM t WHERE k = 1 FOR UPDATE;
+k
+-
+1
+(1 row)
+
+step a_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;
+a: WARNING:  NO WAIT clause is not supported yet for SERIALIZABLE isolation (GH issue #11761)
+step a_exec: EXECUTE plk; <waiting ...>
+step b_c: COMMIT;
+a: WARNING:  NO WAIT clause is not supported yet for SERIALIZABLE isolation (GH issue #11761)
+step a_exec: <... completed>
+k| v
+-+--
+1|10
+(1 row)
+
+step a_c: COMMIT;
+
+starting permutation: a_pk b_b b_gate b_del1 a_b a_gpk b_c a_c
+step a_pk: DO $$ BEGIN PERFORM set_config('yb_lock_pk_single_rpc', 'on', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_gate: SELECT pg_advisory_xact_lock(0);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step b_del1: DELETE FROM t WHERE k = 1;
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_gpk: SELECT * FROM t WHERE k = (SELECT CASE WHEN gate(0) THEN 1 END FROM one) FOR UPDATE; <waiting ...>
+step b_c: COMMIT;
+step a_gpk: <... completed>
+k|v
+-+-
+(0 rows)
+
+step a_c: COMMIT;
