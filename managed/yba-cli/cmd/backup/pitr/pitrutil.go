@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
+	ybav2client "github.com/yugabyte/platform-go-client/v2"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/universe/universeutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
@@ -29,7 +30,82 @@ func ListPITRUtil(cmd *cobra.Command, universeName string) {
 			formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 	}
 	universeUUID := universe.GetUniverseUUID()
+	if util.IsFeatureFlagEnabled(util.PREVIEW) {
+		listPITRPaged(cmd, authAPI, universeUUID, universeName)
+		return
+	}
 	ListPITRForUniverse(authAPI, universeUUID, universeName)
+}
+
+// listPITRPaged reads the PITR configs with the v2 paged API, or with the v1 call on a
+// YugabyteDB Anywhere that does not have it
+func listPITRPaged(
+	cmd *cobra.Command,
+	authAPI *ybaAuthClient.AuthAPIClient,
+	universeUUID, universeName string,
+) {
+	paged, version, err := authAPI.CheckValidYBAVersion(ybaAuthClient.YBAMinimumVersion{
+		Stable:  util.YBAAllowPagedListMinStableVersion,
+		Preview: util.YBAAllowPagedListMinPreviewVersion,
+	})
+	if err != nil {
+		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+	}
+	if !paged {
+		if err := util.CheckNoPagingFlags(cmd, version); err != nil {
+			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		}
+		ListPITRForUniverse(authAPI, universeUUID, universeName)
+		return
+	}
+
+	fetch := func(offset, limit int32) ([]ybaclient.PitrConfig, bool, error) {
+		spec := ybav2client.PitrConfigPagedQuerySpec{}
+		spec.SetOffset(offset)
+		spec.SetLimit(limit)
+		spec.SetDirection("ASC")
+		r, response, err := authAPI.PageListPITRConfigs(universeUUID).
+			PitrConfigPagedQuerySpec(spec).Execute()
+		if err != nil {
+			return nil, false, util.ErrorFromHTTPResponse(response, err, "PITR", "List")
+		}
+		configs := make([]ybaclient.PitrConfig, 0, len(r.GetEntities()))
+		for _, c := range r.GetEntities() {
+			configs = append(configs, toV1PITRConfig(c))
+		}
+		return configs, r.GetHasNext(), nil
+	}
+	configs := util.ListPages(cmd, "PITR configurations", false, fetch,
+		func(c ybaclient.PitrConfig) string { return c.GetUuid() })
+	writePITRConfigs(configs, universeUUID, universeName)
+}
+
+// toV1PITRConfig converts a v2 PITR config to the v1 shape, so that the output does not
+// depend on which API was used
+func toV1PITRConfig(c ybav2client.PitrConfig) ybaclient.PitrConfig {
+	spec := c.GetSpec()
+	info := c.GetInfo()
+	out := ybaclient.PitrConfig{
+		CreateTime:                         info.CreateTime,
+		CreatedForDr:                       info.CreatedForDr,
+		CustomerUUID:                       info.CustomerUuid,
+		DbName:                             spec.DbName,
+		Disabled:                           info.Disabled,
+		IntermittentMinRecoverTimeInMillis: spec.IntermittentMinRecoverTimeInMillis,
+		MaxRecoverTimeInMillis:             info.MaxRecoverTimeInMillis,
+		MinRecoverTimeInMillis:             info.MinRecoverTimeInMillis,
+		Name:                               spec.Name,
+		RetentionPeriod:                    spec.RetentionPeriod,
+		ScheduleInterval:                   spec.ScheduleInterval,
+		State:                              info.State,
+		UpdateTime:                         info.UpdateTime,
+		UsedForXCluster:                    info.UsedForXCluster,
+		Uuid:                               info.Uuid,
+	}
+	if spec.TableType != nil {
+		out.TableType = ybaclient.PtrString(string(*spec.TableType))
+	}
+	return out
 }
 
 // CreatePITRUtil executes the create pitr command
@@ -262,6 +338,10 @@ func ListPITRForUniverse(
 			"List")
 		logrus.Fatal(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
 	}
+	writePITRConfigs(r, universeUUID, universeName)
+}
+
+func writePITRConfigs(r []ybaclient.PitrConfig, universeUUID, universeName string) {
 	pitrCtx := formatter.Context{
 		Command: "list",
 		Output:  os.Stdout,

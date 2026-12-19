@@ -19,9 +19,12 @@ yba ear list
 ### Options
 
 ```
-  -n, --name string   [Optional] Name of the configuration.
-  -c, --code string   [Optional] Code of the configuration, defaults to list all configs. Allowed values: aws, gcp, azu, hashicorp.
-  -h, --help          help for list
+  -n, --name string       [Optional] Name of the configuration.
+  -c, --code string       [Optional] Code of the configuration, defaults to list all configs. Allowed values: aws, gcp, azu, hashicorp.
+      --offset int32      This is a preview flag (may change in future). [Optional] Number of configurations to skip from the start of the list. For example, --offset 200 --limit 100 lists configurations 201 to 300. Needs YugabyteDB Anywhere 2026.2.0.0 or later.
+      --limit int         This is a preview flag (may change in future). [Optional] Maximum number of configurations to list. The default, 0, lists all configurations. Needs YugabyteDB Anywhere 2026.2.0.0 or later.
+      --page-size int32   This is a preview flag (may change in future). [Optional] Number of configurations in one request to YugabyteDB Anywhere, from 1 to 500. Needs YugabyteDB Anywhere 2026.2.0.0 or later. (default 100)
+  -h, --help              help for list
 ```
 
 ### Options inherited from parent commands

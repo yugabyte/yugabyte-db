@@ -6,7 +6,15 @@ package client
 
 import (
 	ybaclient "github.com/yugabyte/platform-go-client"
+	ybav2client "github.com/yugabyte/platform-go-client/v2"
 )
+
+// PageListPITRConfigs fetches one page of the PITR configs of a universe with the v2 API
+func (a *AuthAPIClient) PageListPITRConfigs(
+	uUUID string,
+) ybav2client.PITRAPIPageListPitrConfigsRequest {
+	return a.APIv2Client.PITRAPI.PageListPitrConfigs(a.ctx, a.CustomerUUID, uUUID)
+}
 
 // ListPITRConfig for the listing of all pitr configs in the universe
 func (a *AuthAPIClient) ListPITRConfig(

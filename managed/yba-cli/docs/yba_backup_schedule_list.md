@@ -14,7 +14,10 @@ yba backup schedule list [flags]
 
 ```
       --universe-name string   [Required] Universe name whose backupSchedule schedules are to be listed.
-  -f, --force                  [Optional] Bypass the prompt for non-interactive usage.
+  -f, --force                  [Optional] Bypass the prompt for non-interactive usage. With paging, all pages are listed without a prompt, and this flag is ignored.
+      --offset int32           This is a preview flag (may change in future). [Optional] Number of backup schedules to skip from the start of the list. For example, --offset 200 --limit 100 lists backup schedules 201 to 300.
+      --limit int              This is a preview flag (may change in future). [Optional] Maximum number of backup schedules to list. The default, 0, lists all backup schedules.
+      --page-size int32        This is a preview flag (may change in future). [Optional] Number of backup schedules in one request to YugabyteDB Anywhere, from 1 to 500. (default 100)
   -h, --help                   help for list
 ```
 

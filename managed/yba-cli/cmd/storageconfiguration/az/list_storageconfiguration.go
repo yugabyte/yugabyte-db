@@ -28,4 +28,5 @@ var listAZStorageConfigurationCmd = &cobra.Command{
 
 func init() {
 	listAZStorageConfigurationCmd.Flags().SortFlags = false
+	storageconfigurationutil.AddListPagingFlags(listAZStorageConfigurationCmd)
 }

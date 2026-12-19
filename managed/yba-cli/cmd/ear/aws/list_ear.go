@@ -25,4 +25,5 @@ var listAWSEARCmd = &cobra.Command{
 
 func init() {
 	listAWSEARCmd.Flags().SortFlags = false
+	earutil.AddListPagingFlags(listAWSEARCmd)
 }

@@ -23,4 +23,5 @@ var listOCIEARCmd = &cobra.Command{
 
 func init() {
 	listOCIEARCmd.Flags().SortFlags = false
+	earutil.AddListPagingFlags(listOCIEARCmd)
 }

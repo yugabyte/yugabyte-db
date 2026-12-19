@@ -41,4 +41,5 @@ func init() {
 	listStorageConfigurationCmd.Flags().StringP("code", "c", "",
 		"[Optional] Code of the storage configuration, defaults to list all"+
 			" storage configurations. Allowed values: "+allowedCodes+".")
+	storageconfigurationutil.AddListPagingFlags(listStorageConfigurationCmd)
 }
