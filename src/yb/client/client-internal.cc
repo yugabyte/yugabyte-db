@@ -404,10 +404,9 @@ YBClient::Data::~Data() {
   rpcs_.Shutdown();
 }
 
-RemoteTabletServer* YBClient::Data::SelectTServer(RemoteTablet* rt,
-                                                  const ReplicaSelection selection,
-                                                  const set<string>& blacklist,
-                                                  vector<RemoteTabletServer*>* candidates) {
+RemoteTabletServer* YBClient::Data::SelectTServer(
+    RemoteTablet* rt, const ReplicaSelection selection, const set<string>& blacklist,
+    vector<RemoteTabletServer*>* candidates, const internal::LeaderBlacklist* leader_blacklist) {
   RemoteTabletServer* ret = nullptr;
   candidates->clear();
   if (PREDICT_FALSE(FLAGS_TEST_assert_local_tablet_server_selected ||
@@ -449,6 +448,17 @@ RemoteTabletServer* YBClient::Data::SelectTServer(RemoteTablet* rt,
           ret = filtered[0];
         }
       } else if (selection == CLOSEST_REPLICA) {
+        if (leader_blacklist) {
+          vector<RemoteTabletServer*> preferred;
+          for (auto* ts : filtered) {
+            if (!ts->MatchesLeaderBlacklist(*leader_blacklist)) {
+              preferred.push_back(ts);
+            }
+          }
+          if (!preferred.empty()) {
+            filtered.swap(preferred);
+          }
+        }
         // Choose the closest replica.
         LocalityLevel best_locality_level = LocalityLevel::kNone;
         for (RemoteTabletServer* rts : filtered) {

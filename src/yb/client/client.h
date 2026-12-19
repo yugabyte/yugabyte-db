@@ -1192,6 +1192,9 @@ class YBClient {
 
   void MarkTServersAsFollowers(const std::vector<std::string>& ts_uuids);
 
+  // Replaces the leader blacklist used for follower-read routing by the embedded client.
+  void SetLeaderBlacklist(std::vector<HostPort> hosts);
+
   // Uses the TabletConsensusInfo piggybacked from a response to
   // refresh a RemoteTablet in metacache. Returns true if the
   // RemoteTablet was indeed refreshed, false otherwise.

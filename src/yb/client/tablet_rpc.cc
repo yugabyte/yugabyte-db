@@ -71,6 +71,10 @@ DEFINE_RUNTIME_bool(abort_txn_on_unknown_pipelined_write_outcome, true,
 DEFINE_RUNTIME_bool(enable_metacache_partial_refresh, true,
     "If set, we will attempt to refresh the tablet metadata cache with a TabletConsensusInfoPB in "
     "the tablet invoker.");
+DEFINE_RUNTIME_bool(follower_reads_avoid_leader_blacklisted_tservers, true,
+    "Prefer tablet replicas outside the leader blacklist for follower reads, including retries. "
+    "If no such replica is available, use regular selection.");
+TAG_FLAG(follower_reads_avoid_leader_blacklisted_tservers, advanced);
 
 using namespace std::placeholders;
 
@@ -121,7 +125,8 @@ TabletInvoker::TabletInvoker(const bool local_tserver_only,
 
 TabletInvoker::~TabletInvoker() {}
 
-void TabletInvoker::SelectTabletServerWithConsistentPrefix() {
+void TabletInvoker::SelectTabletServerWithConsistentPrefix(
+    const LeaderBlacklist* leader_blacklist) {
   TRACE_TO(trace_, "SelectTabletServerWithConsistentPrefix()");
   if (FLAGS_TEST_assert_failed_replicas_less_than) {
     if (tablet_->GetNumFailedReplicas() >= FLAGS_TEST_assert_failed_replicas_less_than) {
@@ -130,9 +135,9 @@ void TabletInvoker::SelectTabletServerWithConsistentPrefix() {
   }
 
   std::vector<RemoteTabletServer*> candidates;
-  current_ts_ = client_->data_->SelectTServer(tablet_.get(),
-                                              YBClient::ReplicaSelection::CLOSEST_REPLICA, {},
-                                              &candidates);
+  current_ts_ = client_->data_->SelectTServer(
+      tablet_.get(), YBClient::ReplicaSelection::CLOSEST_REPLICA, {},
+      &candidates, leader_blacklist);
   VLOG(1) << "Using tserver: " << yb::ToString(current_ts_);
 }
 
@@ -143,7 +148,7 @@ void TabletInvoker::SelectLocalTabletServer() {
   VLOG(1) << "Using local tserver: " << current_ts_->ToString();
 }
 
-void TabletInvoker::SelectTabletServer()  {
+void TabletInvoker::SelectTabletServer(const LeaderBlacklist* leader_blacklist) {
   TRACE_TO(trace_, "SelectTabletServer()");
 
   assign_new_leader_ = false;
@@ -179,19 +184,24 @@ void TabletInvoker::SelectTabletServer()  {
         << current_ts_->ToString() << ". Replicas: " << tablet_->ReplicasAsString();
     current_ts_ = nullptr;
   }
+  if (current_ts_ && leader_blacklist && current_ts_->MatchesLeaderBlacklist(*leader_blacklist)) {
+    current_ts_ = nullptr;
+  }
   if (!current_ts_) {
     // Try to "guess" the next leader.
     vector<RemoteTabletServer*> replicas;
     tablet_->GetRemoteTabletServers(&replicas);
     for (RemoteTabletServer* ts : replicas) {
-      if (!followers_.count(ts)) {
+      if (!followers_.count(ts) &&
+          (!leader_blacklist || !ts->MatchesLeaderBlacklist(*leader_blacklist))) {
         current_ts_ = ts;
         break;
       }
     }
     if (current_ts_) {
-      assign_new_leader_ = true;
-    } else {
+      // A successful follower read sent around a blacklisted leader does not prove leadership.
+      assign_new_leader_ = !leader_blacklist;
+    } else if (!leader_blacklist) {
       YB_LOG_EVERY_N_SECS(INFO, 1)
           << "Unable to find the leader for " << tablet_id_ << ", replicas: " << AsString(replicas)
           << ", followers: " << AsString(followers_);
@@ -284,10 +294,19 @@ void TabletInvoker::Execute(TabletIdView tablet_id, bool leader_only) {
   // Sets current_ts_.
   if (local_tserver_only_) {
     SelectLocalTabletServer();
-  } else if (consistent_prefix_ && !leader_only) {
-    SelectTabletServerWithConsistentPrefix();
   } else {
-    SelectTabletServer();
+    auto leader_blacklist =
+        consistent_prefix_ && FLAGS_follower_reads_avoid_leader_blacklisted_tservers
+            ? client_->data_->meta_cache_->GetLeaderBlacklist() : nullptr;
+    if (consistent_prefix_ && !leader_only) {
+      SelectTabletServerWithConsistentPrefix(leader_blacklist.get());
+    } else {
+      SelectTabletServer(leader_blacklist.get());
+      if (!current_ts_ && leader_blacklist) {
+        // Preserve availability when the only usable leader candidate is blacklisted.
+        SelectTabletServer();
+      }
+    }
   }
 
   // If we've tried all replicas, force a lookup to the master to find the

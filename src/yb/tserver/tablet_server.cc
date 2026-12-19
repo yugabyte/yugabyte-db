@@ -574,6 +574,14 @@ MonoDelta TabletServer::default_client_timeout() {
 }
 
 void TabletServer::SetupAsyncClientInit(client::AsyncClientInitializer* async_client_init) {
+  // Install any pending config before exposing the client. Serialize the handoff with heartbeat
+  // updates, which can start while the client is still being initialized.
+  async_client_init->AddPostCreateHook([this](client::YBClient* client) {
+    std::lock_guard lock(cluster_config_.mutex);
+    client->SetLeaderBlacklist(std::move(cluster_config_.pending_leader_blacklist));
+    cluster_config_.client = client;
+  });
+
   // If enabled, creates a proxy to call this tablet server locally.
   if (FLAGS_enable_direct_local_tablet_server_call) {
     proxy_ = std::make_shared<TabletServerServiceProxy>(proxy_cache_.get(), HostPort());
@@ -2753,6 +2761,16 @@ Status TabletServer::ClusterConfigHandleMasterHeartbeatResponse(
     std::lock_guard l(cluster_config_.mutex);
     if (v > cluster_config_.version.load(std::memory_order_acquire)) {
       cluster_config_.replication_info = resp.cluster_replication_info();
+      std::vector<HostPort> leader_blacklist;
+      leader_blacklist.reserve(resp.leader_blacklist_size());
+      for (const auto& host : resp.leader_blacklist()) {
+        leader_blacklist.push_back(HostPortFromPB(host));
+      }
+      if (auto* client = cluster_config_.client) {
+        client->SetLeaderBlacklist(std::move(leader_blacklist));
+      } else {
+        cluster_config_.pending_leader_blacklist = std::move(leader_blacklist);
+      }
       cluster_config_.version.store(v, std::memory_order_release);
     }
   }

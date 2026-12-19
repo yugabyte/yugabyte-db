@@ -337,6 +337,19 @@ bool RemoteTabletServer::HasHostFrom(const std::unordered_set<std::string>& host
   return false;
 }
 
+bool RemoteTabletServer::MatchesLeaderBlacklist(const LeaderBlacklist& blacklist) const {
+  // Match both advertised address lists, just like the master, independent of which address
+  // this client would use to connect.
+  const auto matches = [&blacklist](const HostPortPB& address) {
+    return std::any_of(blacklist.begin(), blacklist.end(), [&address](const HostPort& host) {
+      return address.host() == host.host() && address.port() == host.port();
+    });
+  };
+  SharedLock lock(mutex_);
+  return std::any_of(private_rpc_hostports_.begin(), private_rpc_hostports_.end(), matches) ||
+         std::any_of(public_rpc_hostports_.begin(), public_rpc_hostports_.end(), matches);
+}
+
 bool RemoteTabletServer::IsLocalRegion() const {
   SharedLock lock(mutex_);
   return cloud_info_pb_.placement_cloud() == FLAGS_placement_cloud &&
@@ -2568,6 +2581,18 @@ void MetaCache::MarkTServersAsFollowers(const std::vector<std::string>& ts_uuids
       tablet.second->MarkTServerAsFollower(ts);
     }
   }
+}
+
+void MetaCache::SetLeaderBlacklist(LeaderBlacklist hosts) {
+  auto blacklist = hosts.empty() ? nullptr :
+      std::make_shared<const LeaderBlacklist>(std::move(hosts));
+  std::lock_guard lock(leader_blacklist_mutex_);
+  leader_blacklist_.swap(blacklist);
+}
+
+std::shared_ptr<const LeaderBlacklist> MetaCache::GetLeaderBlacklist() const {
+  SharedLock lock(leader_blacklist_mutex_);
+  return leader_blacklist_;
 }
 
 bool MetaCache::AcquireMasterLookupPermit() {

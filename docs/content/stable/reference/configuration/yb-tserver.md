@@ -1954,6 +1954,17 @@ Default: `true`
 
 Failed followers will be evicted from the Raft group and the data will be re-replicated.
 
+##### --follower_reads_avoid_leader_blacklisted_tservers
+
+{{% tags/wrap %}}
+
+Default: `true`
+{{% /tags/wrap %}}
+
+By default, YB-TServers route [follower reads](../../../explore/going-beyond-sql/follower-reads-ysql/) to replicas outside the leader blacklist (see [change_leader_blacklist](../../../admin/yb-admin/#change-leader-blacklist)). This applies once the YB-TServer issuing the read receives the updated cluster configuration. If no replica outside the list is available, it uses regular replica selection. A removed YB-TServer becomes eligible again when the issuer receives the updated list.
+
+To retain the previous behavior, set this flag to `false` on the YB-TServers issuing follower reads.
+
 ##### --leader_failure_max_missed_heartbeat_periods
 
 {{% tags/wrap %}}
