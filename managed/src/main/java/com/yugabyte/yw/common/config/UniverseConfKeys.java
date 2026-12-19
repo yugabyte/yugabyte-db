@@ -1311,6 +1311,16 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
               + " configurations use Automatic mode.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> xClusterAutomaticDdlGlobalObjectsCheckEnabled =
+      new ConfKeyInfo<>(
+          "yb.xcluster.db_scoped.automatic_ddl.global_objects_check.enabled",
+          ScopeType.UNIVERSE,
+          "Enable global objects check for xCluster DR Automatic Mode",
+          "If this flag is true on the source universe, setting up an xCluster DR configuration"
+              + " in Automatic mode fails unless every YSQL role and tablespace of the source"
+              + " universe also exists on the target universe",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Boolean> leaderlessTabletsCheckEnabled =
       new ConfKeyInfo<>(
           "yb.checks.leaderless_tablets.enabled",
