@@ -24,18 +24,28 @@ import static org.mockito.Mockito.when;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.KubernetesManagerFactory;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.PlacementInfoUtil;
+import com.yugabyte.yw.common.TestUtils;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.customer.config.CustomerConfigService;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.utils.Pair;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.YbcThrottleParameters;
+import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.InstanceType;
+import com.yugabyte.yw.models.InstanceType.InstanceTypeDetails;
 import com.yugabyte.yw.models.Provider;
+import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.PlacementInfo;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -204,6 +214,58 @@ public class YbcManagerTest extends FakeDBApplication {
     int hardwareConcurrency =
         spyYbcManager.getCoreCountForTserver(u, u.getTServersInPrimaryCluster().get(0));
     assertEquals(Math.ceil(cores), hardwareConcurrency, 0.00);
+  }
+
+  @Test
+  public void testGetNumCoresMulticloudVm() {
+    // Same instance type code in both providers with different core counts, so a lookup in the
+    // wrong provider returns the wrong count.
+    String instanceType = "c5.large";
+    Provider aws = ModelFactory.awsProvider(testCustomer);
+    Provider gcp = ModelFactory.gcpProvider(testCustomer);
+    InstanceType.upsert(aws.getUuid(), instanceType, 4, 8.0, new InstanceTypeDetails());
+    InstanceType.upsert(gcp.getUuid(), instanceType, 8, 16.0, new InstanceTypeDetails());
+    AvailabilityZone awsAz =
+        AvailabilityZone.createOrThrow(
+            Region.create(aws, "us-west-1", "US West 1", "yb-image"), "az-1", "AZ 1", "subnet-1");
+    AvailabilityZone gcpAz =
+        AvailabilityZone.createOrThrow(
+            Region.create(gcp, "us-west1", "US West 1", "yb-image"), "az-2", "AZ 2", "subnet-2");
+
+    Universe u =
+        Universe.saveDetails(
+            testUniverse.getUniverseUUID(),
+            universe -> {
+              UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+              Cluster cluster = details.getPrimaryCluster();
+              for (Provider p : List.of(aws, gcp)) {
+                TestUtils.specificationProviderInitializer(cluster.userIntent, p.getUuid())
+                    .setProviderType(p.getCloudCode())
+                    .setInstanceType(instanceType);
+              }
+              cluster.placementInfo = new PlacementInfo();
+              PlacementInfoUtil.addPlacementZone(awsAz.getUuid(), cluster.placementInfo);
+              PlacementInfoUtil.addPlacementZone(gcpAz.getUuid(), cluster.placementInfo);
+              details.nodeDetailsSet = new HashSet<>();
+              for (AvailabilityZone az : List.of(awsAz, gcpAz)) {
+                NodeDetails node = new NodeDetails();
+                node.nodeName = "node-" + az.getCode();
+                node.cloudInfo = new CloudSpecificInfo();
+                node.cloudInfo.instance_type = instanceType;
+                node.isTserver = true;
+                node.azUuid = az.getUuid();
+                node.placementUuid = cluster.uuid;
+                details.nodeDetailsSet.add(node);
+              }
+              universe.setUniverseDetails(details);
+            });
+    assertTrue(Util.isMulticloud(u));
+
+    Map<UUID, Integer> coresByAz =
+        u.getUniverseDetails().nodeDetailsSet.stream()
+            .collect(
+                Collectors.toMap(n -> n.azUuid, n -> spyYbcManager.getCoreCountForTserver(u, n)));
+    assertEquals(Map.of(awsAz.getUuid(), 4, gcpAz.getUuid(), 8), coresByAz);
   }
 
   @Test
