@@ -134,6 +134,53 @@ public class TestPgSubscriptionApplyBatchLookups extends BasePgSubscriptionApply
   }
 
   /**
+   * A trigger on one partition only, which the partitioned table's own triggers do not show,
+   * inserts a row that a later UPDATE in the same run of batched lookups has already read as
+   * absent.  The UPDATE must find the row the trigger stored, not the run's earlier read.
+   */
+  @Test
+  public void testPartitionTriggerWritesARowTheRunRead() throws Exception {
+    for (Connection conn : new Connection[] {pubConn, subConn}) {
+      exec(conn, "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)");
+      exec(conn, "CREATE INDEX t_v ON t (v)");
+      exec(conn, "ALTER TABLE t REPLICA IDENTITY DEFAULT");
+    }
+    exec(pubConn, "CREATE TABLE p (id INT PRIMARY KEY, ref INT)");
+    exec(pubConn, "ALTER TABLE p REPLICA IDENTITY DEFAULT");
+    exec(subConn, "CREATE TABLE p (id INT PRIMARY KEY, ref INT) PARTITION BY RANGE (id)");
+    exec(subConn, "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (1) TO (100)");
+    exec(subConn, "CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (100) TO (200)");
+    exec(subConn, "CREATE FUNCTION p1_insert_t() RETURNS trigger LANGUAGE plpgsql AS $$ "
+                  + "BEGIN INSERT INTO public.t VALUES (NEW.ref, 'from trigger'); "
+                  + "RETURN NULL; END $$");
+    exec(subConn, "CREATE TRIGGER p1_insert_t AFTER INSERT ON p1 "
+                  + "FOR EACH ROW EXECUTE FUNCTION p1_insert_t()");
+    exec(subConn, "ALTER TABLE p1 ENABLE ALWAYS TRIGGER p1_insert_t");
+    createGate();
+    createPubSub("t", "p", "gate");
+
+    execOnPublisher("INSERT INTO t VALUES (1, 'a'), (2, 'a')");
+    waitForRowCount("t", 2);
+    // So that the worker has opened p, which a run passes only then; p2 has no trigger.
+    execOnPublisher("INSERT INTO p VALUES (100, 0)");
+    waitForRowCount("p", 1);
+    // Row 2 is the publisher's only, until p1's trigger inserts it.
+    exec(subConn, "DELETE FROM t WHERE id = 2");
+    warmUp(4);
+
+    try (Connection lockConn = holdGate(1)) {
+      execOnPublisher("BEGIN; UPDATE t SET v = 'b' WHERE id = 1; "
+                      + "INSERT INTO p VALUES (1, 2); "
+                      + "UPDATE t SET v = 'remote' WHERE id = 2; COMMIT");
+      waitForGateHeld();
+    }
+    waitForRowCount("p", 2);
+    assertEquals("the UPDATE of the row p1's trigger inserted", "remote",
+                 scalar(subConn, "SELECT v FROM t WHERE id = 2"));
+    assertEquals("apply errors", 0L, applyErrorCount());
+  }
+
+  /**
    * With yb_subscription_apply_batch_defer_checks off, the default, a remote transaction that
    * leaves deferred trigger events ends its local transaction, so its checks run at its own
    * commit as upstream runs them.

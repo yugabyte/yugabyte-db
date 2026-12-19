@@ -575,3 +575,18 @@ yb_prefetch_take(Oid relid, Datum ybctid, HeapTuple *tuple)
 	entry->valid_until = 0;
 	return true;
 }
+
+void
+yb_prefetch_invalidate(void)
+{
+	HASH_SEQ_STATUS status;
+	YbPrefetchEntry *entry;
+
+	if (yb_cache == NULL)
+		return;
+
+	/* Memory stays, as for a taken row: a caller's slot may point into it. */
+	hash_seq_init(&status, yb_cache);
+	while ((entry = hash_seq_search(&status)) != NULL)
+		entry->valid_until = 0;
+}

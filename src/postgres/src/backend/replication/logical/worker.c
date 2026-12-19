@@ -781,6 +781,7 @@ static void yb_note_missed_lookup(Relation localrel, Oid idxoid,
 								  TupleTableSlot *remoteslot);
 static void yb_recheck_missed_lookups(void);
 static void yb_prefetch_note_rel(LogicalRepRelMapEntry *rel);
+static void yb_prefetch_note_partition(Relation partrel);
 static YbPrefetchRelInfo *yb_prefetch_lock_rel(LogicalRepRelId remoteid);
 static bool yb_prefetch_applies(Relation localrel);
 static void yb_prefetch_run(EState *estate, LogicalRepRelMapEntry *rel,
@@ -3776,6 +3777,7 @@ apply_handle_tuple_routing(ApplyExecutionData *edata,
 									remoteslot, estate);
 	Assert(partrelinfo != NULL);
 	partrel = partrelinfo->ri_RelationDesc;
+	yb_prefetch_note_partition(partrel);	/* YB */
 
 	/*
 	 * Check for supported relkind.  We need this since partitions might be of
@@ -3982,6 +3984,7 @@ apply_handle_tuple_routing(ApplyExecutionData *edata,
 					MemoryContextSwitchTo(oldctx);
 					Assert(partrelinfo_new != partrelinfo);
 					partrel_new = partrelinfo_new->ri_RelationDesc;
+					yb_prefetch_note_partition(partrel_new);	/* YB */
 
 					/* Check that new partition also has supported relkind. */
 					CheckSubscriptionTargetRel(RelationGetRelid(partrel_new),
@@ -7578,6 +7581,19 @@ yb_prefetch_note_rel(LogicalRepRelMapEntry *rel)
 }
 
 /*
+ * YB: a partition a change to a partitioned table is routed to.  A run checks
+ * the triggers of the partitioned table only (yb_prefetch_note_rel,
+ * yb_prefetch_lock_rel), but those of the partition fire, and may write rows
+ * the run has read, so none of them is used once one would fire.
+ */
+static void
+yb_prefetch_note_partition(Relation partrel)
+{
+	if (yb_apply_buffering_on && yb_rel_has_apply_triggers(partrel))
+		yb_prefetch_invalidate();
+}
+
+/*
  * YB: whether this lookup goes through the batched read.  Only in a buffered
  * transaction, as the rest of batching, and only for the table of the change
  * being applied, not a partition it routes to.
@@ -7750,7 +7766,8 @@ yb_prefetch_run_table_for(YbPrefetchRunTable *tables, int *ntables,
  * - a change to a key already in it, INSERT and the new key of an UPDATE
  *   included, since its row is written in between;
  * - a change to a table this worker has not opened yet, or with an apply
- *   trigger;
+ *   trigger (one on a partition it routes to drops the rows read instead, see
+ *   yb_prefetch_note_partition);
  * - any message but BEGIN, COMMIT, ORIGIN, INSERT, UPDATE and DELETE;
  * - a BEGIN that would not join the open batch;
  *

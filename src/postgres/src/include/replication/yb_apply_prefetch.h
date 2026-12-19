@@ -70,4 +70,7 @@ extern bool yb_prefetch_keyset_add(HTAB *set, Oid relid, Datum ybctid);
  */
 extern bool yb_prefetch_take(Oid relid, Datum ybctid, HeapTuple *tuple);
 
+/* Make every cached row unusable, for a change that may write any of them. */
+extern void yb_prefetch_invalidate(void);
+
 #endif							/* YB_APPLY_PREFETCH_H */
