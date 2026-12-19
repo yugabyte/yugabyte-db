@@ -81,7 +81,10 @@ YB_DEFINE_ENUM(TabletCounters,
   (kDocDBKeysFound)
   (kDocDBObsoleteKeysFound)
   (kDocDBObsoleteKeysFoundPastCutoff)
-  (kBackfillReadsRejectedBelowHistoryCutoff))
+  (kBackfillReadsRejectedBelowHistoryCutoff)
+  (kAnalyzeSampleBlocksByPositionAttempts)
+  (kAnalyzeSampleBlocksByPosition)
+  (kAnalyzeSampleBlocksByWalk))
 
 YB_DEFINE_ENUM(TabletGauges, (kActiveWriteQueryObjects))
 
