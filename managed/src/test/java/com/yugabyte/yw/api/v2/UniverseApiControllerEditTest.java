@@ -1180,11 +1180,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
     assertThat(primarySpec.getInstanceTags(), is(primarySpecBefore.getInstanceTags()));
     assertThat(primarySpec.getAwsInstanceProfile(), is(primaryArn));
     assertThat(
-        v1EditParams
-            .getPrimaryCluster()
-            .userIntent
-            .getBaseDeviceInfo(providerUuid)
-            .numVolumes,
+        v1EditParams.getPrimaryCluster().userIntent.getBaseDeviceInfo(providerUuid).numVolumes,
         is(primaryNumVolumes));
     assertTrue(primarySpec.isEnableLoadBalancer());
     assertThat(
