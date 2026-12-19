@@ -202,20 +202,9 @@ Status SetNoLimitForFetch(PGConn* conn) {
 class PgFKeyTestConcurrentModification : public PgFKeyTest,
                                          public testing::WithParamInterface<IsolationLevel> {
  protected:
-  struct PGConnWithTxnPriority {
-    PGConn conn;
-    const bool has_high_priority_txn;
-  };
-
   struct State {
-    State(
-        PGConnWithTxnPriority&& high_priority_txn_conn_,
-        PGConnWithTxnPriority&& low_priority_txn_conn_)
-        : high_priority_txn_conn(std::move(high_priority_txn_conn_)),
-          low_priority_txn_conn(std::move(low_priority_txn_conn_)) {}
-
-    PGConnWithTxnPriority high_priority_txn_conn;
-    PGConnWithTxnPriority low_priority_txn_conn;
+    PGConn ref_conn;
+    PGConn delete_conn;
   };
 
   void SetUp() override {
@@ -226,11 +215,10 @@ class PgFKeyTestConcurrentModification : public PgFKeyTest,
     auto aux_conn = ASSERT_RESULT(Connect());
     ASSERT_OK(CreateTables(&aux_conn));
     ASSERT_OK(AddFKConstraint(&aux_conn));
-    state_.emplace(ASSERT_RESULT(MakeConnWithPriority(true)),
-                   ASSERT_RESULT(MakeConnWithPriority(false)));
+    state_.emplace(ASSERT_RESULT(MakeConn()), ASSERT_RESULT(MakeConn()));
     const auto clear_tables_query = Format("DELETE FROM $0; DELETE FROM $1", kFKTable, kPKTable);
     // Warm up internal caches.
-    for (auto* conn : {&state_->high_priority_txn_conn.conn, &state_->low_priority_txn_conn.conn}) {
+    for (auto* conn : {&state_->ref_conn, &state_->delete_conn}) {
       ASSERT_OK(InsertItems(conn, kPKTable, 1, 2));
       ASSERT_OK(InsertItems(conn, kFKTable, 2, 2));
       ASSERT_OK(conn->Execute(kDeletePKQuery));
@@ -239,15 +227,11 @@ class PgFKeyTestConcurrentModification : public PgFKeyTest,
     ASSERT_OK(InsertItems(&aux_conn, kPKTable, 1, kItemsCount));
   }
 
-  void ReferencingBeforeDelete(
-      PGConnWithTxnPriority* conn_for_referencing, PGConnWithTxnPriority* conn_for_delete) {
-    ASSERT_NE(conn_for_referencing->has_high_priority_txn,
-              conn_for_delete->has_high_priority_txn);
-    auto& ref_conn = conn_for_referencing->conn;
-    SCOPED_TRACE(Format(
-        "referencing conn high priority: $0 delete conn high priority: $1 isolation level: $2",
-        conn_for_referencing->has_high_priority_txn, conn_for_delete->has_high_priority_txn,
-        GetParam()));
+  // The transaction that acts first wins: with Fail-on-Conflict, the incoming transaction fails
+  // because all transactions have the same priority.
+  void ReferencingBeforeDelete() {
+    auto& ref_conn = state_->ref_conn;
+    SCOPED_TRACE(Format("isolation level: $0", GetParam()));
 
     ASSERT_OK(ref_conn.StartTransaction(GetParam()));
     const auto rpc_count = ASSERT_RESULT(rpc_count_->Delta(
@@ -257,31 +241,16 @@ class PgFKeyTestConcurrentModification : public PgFKeyTest,
     ASSERT_EQ(rpc_count.write, num_batches);
     ASSERT_EQ(rpc_count.perform, rpc_count.read + rpc_count.write - 1);
 
-    const IsolationLevel effective_isolation = ASSERT_RESULT(EffectiveIsolationLevel(&ref_conn));
-
-    auto delete_res = conn_for_delete->conn.Execute(kDeletePKQuery);
+    auto delete_res = state_->delete_conn.Execute(kDeletePKQuery);
     auto ref_res = ref_conn.CommitTransaction();
 
-    // There is no concept of priorities in read committed isolation, all transactions used th same
-    // priority which is 1.0 from the high priority bucket.
-    if ((effective_isolation == IsolationLevel::READ_COMMITTED) ||
-         conn_for_referencing->has_high_priority_txn) {
-      ASSERT_OK(ref_res);
-      ASSERT_NOK(delete_res);
-    } else {
-      ASSERT_NOK(ref_res);
-      ASSERT_OK(delete_res);
-    }
+    ASSERT_OK(ref_res);
+    ASSERT_NOK(delete_res);
   }
 
-  void DeleteBeforeReferencing(
-      PGConnWithTxnPriority* conn_for_delete, PGConnWithTxnPriority* conn_for_referencing) {
-    ASSERT_NE(conn_for_referencing->has_high_priority_txn, conn_for_delete->has_high_priority_txn);
-    auto& delete_conn = conn_for_delete->conn;
-    SCOPED_TRACE(Format(
-        "referencing conn high priority: $0 delete conn high priority: $1 isolation level: $2",
-        conn_for_referencing->has_high_priority_txn, conn_for_delete->has_high_priority_txn,
-        GetParam()));
+  void DeleteBeforeReferencing() {
+    auto& delete_conn = state_->delete_conn;
+    SCOPED_TRACE(Format("isolation level: $0", GetParam()));
 
     ASSERT_OK(delete_conn.StartTransaction(GetParam()));
     const auto rpc_count = ASSERT_RESULT(rpc_count_->Delta(
@@ -290,29 +259,15 @@ class PgFKeyTestConcurrentModification : public PgFKeyTest,
     ASSERT_EQ(rpc_count.write, 1);
     ASSERT_EQ(rpc_count.perform, rpc_count.read + rpc_count.write);
 
-    const IsolationLevel effective_isolation = ASSERT_RESULT(EffectiveIsolationLevel(&delete_conn));
-
-    auto ref_res = InsertItems(&conn_for_referencing->conn, kFKTable, 1, kItemsCount);
+    auto ref_res = InsertItems(&state_->ref_conn, kFKTable, 1, kItemsCount);
     auto delete_res = delete_conn.CommitTransaction();
 
-    // There is no concept of priorities in read committed isolation, all transactions use the same
-    // priority which is 1.0 from the high priority bucket.
-    if (conn_for_referencing->has_high_priority_txn &&
-        (effective_isolation != IsolationLevel::READ_COMMITTED)) {
-      ASSERT_OK(ref_res);
-      ASSERT_NOK(delete_res);
-    } else {
-      ASSERT_NOK(ref_res);
-      ASSERT_OK(delete_res);
-    }
+    ASSERT_NOK(ref_res);
+    ASSERT_OK(delete_res);
   }
 
-  Result<PGConnWithTxnPriority> MakeConnWithPriority(bool high_priority_txn) {
-    return PGConnWithTxnPriority{
-        .conn = VERIFY_RESULT(SetDefaultTransactionIsolation(
-            (*(high_priority_txn ? &SetHighPriTxn : &SetLowPriTxn))(Connect()),
-            IsolationLevel::SNAPSHOT_ISOLATION)),
-        .has_high_priority_txn = high_priority_txn};
+  Result<PGConn> MakeConn() {
+    return SetDefaultTransactionIsolation(Connect(), IsolationLevel::SNAPSHOT_ISOLATION);
   }
 
   std::optional<State> state_;
@@ -610,29 +565,15 @@ TEST_F_EX(PgFKeyTest, AlteredDeferredConstraintReadAtTxnEnd, PgFKeyTestNoFKCache
 }
 
 // Test checks that batching of FK check doesn't break transaction conflict detection
-// in scenario when referenced rows get deleted (low priority txn)
-// after being referenced (high priority txn).
-TEST_P(PgFKeyTestConcurrentModification, HighPriorityReferencingBeforeLowPriorityDelete) {
-  ReferencingBeforeDelete(&state_->high_priority_txn_conn, &state_->low_priority_txn_conn);
+// in scenario when referenced rows get deleted after being referenced.
+TEST_P(PgFKeyTestConcurrentModification, ReferencingBeforeDelete) {
+  ReferencingBeforeDelete();
 }
 
 // Test checks that batching of FK check doesn't break transaction conflict detection
-// in scenario when referenced rows get deleted (high priority txn)
-// after being referenced (low priority txn).
-TEST_P(PgFKeyTestConcurrentModification, LowPriorityReferencingBeforeHighPriorityDelete) {
-  ReferencingBeforeDelete(&state_->low_priority_txn_conn, &state_->high_priority_txn_conn);
-}
-
-// Test checks that batching of FK check doesn't break transaction conflict detection
-// in scenario when rows get referenced (low priority txn) after being deleted (high priority txn).
-TEST_P(PgFKeyTestConcurrentModification, HighPriorityDeleteBeforeLowPriorityReferencing) {
-  DeleteBeforeReferencing(&state_->high_priority_txn_conn, &state_->low_priority_txn_conn);
-}
-
-// Test checks that batching of FK check doesn't break transaction conflict detection
-// in scenario when rows get referenced (high priority txn) after being deleted (low priority txn).
-TEST_P(PgFKeyTestConcurrentModification, LowPriorityDeleteBeforeHighPriorityReferencing) {
-  DeleteBeforeReferencing(&state_->low_priority_txn_conn, &state_->high_priority_txn_conn);
+// in scenario when rows get referenced after being deleted.
+TEST_P(PgFKeyTestConcurrentModification, DeleteBeforeReferencing) {
+  DeleteBeforeReferencing();
 }
 
 // Test checks that fk may reference on entry inserted in same statement

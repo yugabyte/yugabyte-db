@@ -84,9 +84,9 @@ template<IsolationLevel level>
 class PgExplicitLockTestTxnBase : public PgExplicitLockTest {
  protected:
   void TestRowLockInJoin() {
-    auto join_conn = ASSERT_RESULT(SetLowPriTxn(Connect()));
+    auto join_conn = ASSERT_RESULT(Connect());
     auto misc_conn = ASSERT_RESULT(Connect());
-    auto select_conn = ASSERT_RESULT(SetHighPriTxn(Connect()));
+    auto select_conn = ASSERT_RESULT(Connect());
 
     // Set up tables
     ASSERT_OK(misc_conn.Execute(
@@ -111,20 +111,17 @@ class PgExplicitLockTestTxnBase : public PgExplicitLockTest {
           "employees.email = physicians.email for update"));
     ASSERT_EQ(PQntuples(res.get()), 0);
 
-    // The below statement will have a higher priority than the above txn.
-    // Given this, the join txn will face following fate based on isolation level -
-    //   1. SERIALIZABLE level: aborted due to conflicting locks.
-    //   2. REPEATABLE READ level: not aborted since no locks taken.
-    res = ASSERT_RESULT(select_conn.Fetch("select * from employees for update"));
-    ASSERT_EQ(PQntuples(res.get()), 4);
+    // The below statement will face following fate based on isolation level of the join txn -
+    //   1. SERIALIZABLE level: fails due to conflicting locks.
+    //   2. REPEATABLE READ level: succeeds since no locks taken.
+    auto select_res = select_conn.Fetch("select * from employees for update");
     if (level == IsolationLevel::SERIALIZABLE_ISOLATION) {
-      ASSERT_NOK(join_conn.Execute("COMMIT"));
-      // The abort may surface before COMMIT ends the block (e.g. while closing the previous
-      // unnamed portal), which leaves the block in aborted state until ROLLBACK.
-      ASSERT_OK(join_conn.Execute("ROLLBACK"));
+      ASSERT_NOK(select_res);
     } else {
-      ASSERT_OK(join_conn.Execute("COMMIT"));
+      ASSERT_OK(select_res);
+      ASSERT_EQ(PQntuples(select_res->get()), 4);
     }
+    ASSERT_OK(join_conn.Execute("COMMIT"));
 
     // Test case 2: Join returns 2 rows (but differernt from those returned later a by singular
     // select statement).
@@ -139,20 +136,18 @@ class PgExplicitLockTestTxnBase : public PgExplicitLockTest {
           "employees.email = physicians.email for update;"));
     ASSERT_EQ(PQntuples(res.get()), 2);
 
-    // The below statement will have a higher priority than the above txn.
-    // Given this, the join txn will face following fate based on isolation level -
-    //   1. SERIALIZABLE level: aborted due to conflicting locks.
-    //   2. REPEATABLE READ level: not aborted since locks are on different sets of rows.
-    res = ASSERT_RESULT(select_conn.Fetch(
-        "select * from employees where employees.profession = 'sales' for update;"));
-    ASSERT_EQ(PQntuples(res.get()), 2);
+    // The below statement will face following fate based on isolation level of the join txn -
+    //   1. SERIALIZABLE level: fails due to conflicting locks.
+    //   2. REPEATABLE READ level: succeeds since locks are on different sets of rows.
+    select_res = select_conn.Fetch(
+        "select * from employees where employees.profession = 'sales' for update;");
     if (level == IsolationLevel::SERIALIZABLE_ISOLATION) {
-      ASSERT_NOK(join_conn.Execute("COMMIT"));
-      // Same as test case 1.
-      ASSERT_OK(join_conn.Execute("ROLLBACK"));
+      ASSERT_NOK(select_res);
     } else {
-      ASSERT_OK(join_conn.Execute("COMMIT"));
+      ASSERT_OK(select_res);
+      ASSERT_EQ(PQntuples(select_res->get()), 2);
     }
+    ASSERT_OK(join_conn.Execute("COMMIT"));
   }
 
   static Status StartTxn(PGConn* connection) {
@@ -301,9 +296,9 @@ TEST_F_EX(PgExplicitLockTest, BatchedSkipLockedBasic, PgSkipLockedOptimizationTe
 
 // The test checks absence of undesired row locks in case of SKIP LOCKED with LIMIT clause
 TEST_F_EX(PgExplicitLockTest, BatchedSkipLockedWithLimit, PgSkipLockedOptimizationTest) {
-  auto conn = ASSERT_RESULT(SetLowPriTxn(Connect()));
-  auto aux_conn = ASSERT_RESULT(SetHighPriTxn(Connect()));
-  auto extra_conn = ASSERT_RESULT(SetHighPriTxn(Connect()));
+  auto conn = ASSERT_RESULT(Connect());
+  auto aux_conn = ASSERT_RESULT(Connect());
+  auto extra_conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute("CREATE TABLE t(k INT, v INT, PRIMARY KEY(k ASC))"));
   constexpr size_t kCount = 10000;
   ASSERT_OK(conn.ExecuteFormat(
