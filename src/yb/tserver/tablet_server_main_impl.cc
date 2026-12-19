@@ -157,7 +157,8 @@ Result<std::unique_ptr<ysql_conn_mgr_wrapper::YsqlConnMgrSupervisor>> CreateYsql
   const auto conn_mgr_shmem_key =
       FLAGS_enable_ysql_conn_mgr_stats ? pg_supervisor.GetYsqlConnManagerStatsShmkey() : 0;
   auto ysql_conn_mgr_supervisor = std::make_unique<ysql_conn_mgr_wrapper::YsqlConnMgrSupervisor>(
-      ysql_conn_mgr_conf, conn_mgr_shmem_key, [pg_supervisor = &pg_supervisor](MonoDelta timeout) {
+      ysql_conn_mgr_conf, conn_mgr_shmem_key, pg_supervisor.GetYsqlConnManagerStatsShmid(),
+      [pg_supervisor = &pg_supervisor](MonoDelta timeout) {
         return pg_supervisor->WaitForProcessStartAfterLastRestart(timeout);
       });
   if (start_paused) {
@@ -420,6 +421,20 @@ Status StartServices(Services& services) {
 }
 
 Status ShutdownServicesImpl(Services& services) {
+  // Done first: whatever stops this process may kill it before the shutdown completes, as
+  // yugabyted does. Processes attached to the segment keep using it until they exit. Once it is
+  // removed its key may name the segment of another tserver on the host, so what looks it up by
+  // key on the tserver side is told first.
+  if (services.ysql_conn_mgr_supervisor) {
+    services.ysql_conn_mgr_supervisor->SetStatsShmRemoved();
+  }
+  if (services.tablet_server) {
+    services.tablet_server->SetYsqlConnMgrStatsShmemKey(0);
+  }
+  if (services.pg_supervisor) {
+    services.pg_supervisor->RemoveYsqlConnManagerStatsShm();
+  }
+
   services.llvm_profile_dumper.reset();
 
   if (services.io_service) {

@@ -743,7 +743,7 @@ class TabletServer : public DbServerBase, public TabletServerIf {
   std::weak_ptr<PgClientServiceHolder> pg_client_service_;
 
   // Key to shared memory for ysql connection manager stats
-  key_t ysql_conn_mgr_stats_shmem_key_ = 0;
+  std::atomic<key_t> ysql_conn_mgr_stats_shmem_key_{0};
 
  private:
   Status RestartPgUnlocked() const REQUIRES(pg_start_mutex_);
