@@ -43,7 +43,7 @@ See [Fault tolerance](../../architecture/docdb-replication/replication/#fault-to
 When deploying a cluster, keep in mind the following:
 
 - The default replication factor is 3.
-- The number of YB-Master servers running in a cluster should match RF. Run each server on a separate machine to prevent losing availability on failures. You need to specify the RF using the `--replication_factor` flag when bringing up the YB-Master servers.
+- The number of YB-Master servers running in a cluster should match RF. Run each server on a separate machine [to prevent losing availability on failures](../../architecture/yb-master/#high-availability). You need to specify the RF using the `--replication_factor` flag when bringing up the YB-Master servers.
 - The number of YB-TServer servers running in the cluster should not be less than the RF. Run each server on a separate machine to prevent losing availability on failures.
 - An even RF number offers the same fault tolerance as its preceding odd number. For example, both RF 4 and RF 3 can only tolerate the loss of 1 node. So to keep costs low, it's preferable to use an odd RF number.
 
