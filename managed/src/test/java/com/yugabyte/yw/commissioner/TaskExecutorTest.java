@@ -1147,4 +1147,75 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
     assertNotNull(taskInfo.getYbaVersion());
     assertEquals(Util.getYbaVersion(), taskInfo.getYbaVersion());
   }
+
+  /**
+   * Runs a parent task whose subtask fails with abortOnFailure, which aborts the parent. The parent
+   * then runs a cleanup subtask with setTaskQueueAndRun, passing the given error (or null), and
+   * rethrows the error. The cleanup subtask is rejected because the parent is aborted.
+   */
+  private TaskInfo runCleanupAfterAbortOnFailure(
+      boolean passOriginal, ITask cleanupSubTask, AtomicReference<Throwable> errorRef) {
+    ITask task = mockTaskCommon(false);
+    ITask failingSubTask = mockTaskCommon(false);
+    doThrow(new RuntimeException("Subtask failed")).when(failingSubTask).run();
+    // The task resolves its RunnableTask through the task executor.
+    doReturn(taskExecutor).when((AbstractTaskBase) task).getTaskExecutor();
+    AtomicReference<UUID> taskUUIDRef = new AtomicReference<>();
+    doAnswer(
+            inv -> {
+              RunnableTask runnable = taskExecutor.getRunnableTask(taskUUIDRef.get());
+              SubTaskGroup subTasksGroup = taskExecutor.createSubTaskGroup("failing");
+              subTasksGroup.addSubTask(failingSubTask);
+              runnable.addSubTaskGroup(subTasksGroup);
+              try {
+                // abortOnFailure aborts the parent task when the subtask fails.
+                runnable.runSubTasks(true);
+              } catch (Throwable t) {
+                errorRef.set(t);
+                ((AbstractTaskBase) task)
+                    .setTaskQueueAndRun(
+                        passOriginal ? t : null,
+                        () -> {
+                          SubTaskGroup cleanupGroup = taskExecutor.createSubTaskGroup("cleanup");
+                          cleanupGroup.addSubTask(cleanupSubTask);
+                          runnable.addSubTaskGroup(cleanupGroup);
+                        });
+                throw t;
+              }
+              return null;
+            })
+        .when(task)
+        .run();
+    RunnableTask taskRunner = taskExecutor.createRunnableTask(task, null);
+    taskUUIDRef.set(taskRunner.getTaskUUID());
+    UUID taskUUID = taskExecutor.submit(taskRunner, Executors.newFixedThreadPool(1));
+    return waitForTask(taskUUID);
+  }
+
+  @Test
+  public void testCleanupAfterAbortKeepsOriginalFailure() {
+    ITask cleanupSubTask = mockTaskCommon(false);
+    AtomicReference<Throwable> errorRef = new AtomicReference<>();
+    TaskInfo taskInfo = runCleanupAfterAbortOnFailure(true, cleanupSubTask, errorRef);
+    // The cleanup subtask is rejected because the parent task was aborted.
+    verify(cleanupSubTask, times(0)).run();
+    // The real failure is reported, not the abort caused by the rejected cleanup.
+    assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
+    Throwable error = errorRef.get();
+    assertNotNull(error);
+    assertTrue(
+        "Cleanup cancellation must be attached as suppressed",
+        Arrays.stream(error.getSuppressed()).anyMatch(s -> s instanceof CancellationException));
+  }
+
+  @Test
+  public void testCleanupAfterAbortWithoutOriginalReportsAborted() {
+    ITask cleanupSubTask = mockTaskCommon(false);
+    AtomicReference<Throwable> errorRef = new AtomicReference<>();
+    TaskInfo taskInfo = runCleanupAfterAbortOnFailure(false, cleanupSubTask, errorRef);
+    verify(cleanupSubTask, times(0)).run();
+    // Without the original error, the cleanup cancellation propagates and replaces the failure.
+    assertEquals(TaskInfo.State.Aborted, taskInfo.getTaskState());
+    assertEquals(0, errorRef.get().getSuppressed().length);
+  }
 }

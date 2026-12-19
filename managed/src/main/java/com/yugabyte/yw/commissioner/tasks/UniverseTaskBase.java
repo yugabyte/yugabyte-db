@@ -4599,6 +4599,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   }
 
   protected void handleFailedBackupAndRestore(
+      @Nullable Throwable t,
       List<Backup> backupList,
       List<Restore> restoreList,
       boolean isAbort,
@@ -4630,6 +4631,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     }
     if (isLoadBalancerAltered) {
       setTaskQueueAndRun(
+          t,
           () ->
               createLoadBalancerStateChangeTask(true)
                   .setSubTaskGroupType(UserTaskDetails.SubTaskGroupType.ConfigureUniverse));
