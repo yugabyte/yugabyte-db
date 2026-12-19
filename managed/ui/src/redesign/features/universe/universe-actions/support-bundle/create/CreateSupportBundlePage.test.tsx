@@ -119,6 +119,43 @@ describe('CreateSupportBundlePage', () => {
       timeout: 2000
     });
     expect(lastEstimateSpec().components).toContain('ApplicationLogs');
+    expect(lastEstimateSpec().components).toContain('GFlags');
+  });
+
+  it('only partly unchecks a recommended category that has required components', async () => {
+    renderPage();
+    await screen.findByText('\u2248 7.1 GB');
+    const platformLogs = screen.getByTestId('CreateSupportBundlePage-Category-platformLogs');
+    const checkbox = within(platformLogs).getByRole('checkbox');
+    expect(
+      within(platformLogs).getByText('YBA entity & configuration metadata (Required)')
+    ).toBeInTheDocument();
+
+    fireEvent.mouseEnter(within(platformLogs).getByText('Platform Logs'));
+    expect(
+      await screen.findByText(
+        'YBA entity & configuration metadata is required in every support bundle and cannot be excluded.'
+      )
+    ).toBeInTheDocument();
+
+    fireEvent.click(checkbox);
+
+    expect(checkbox).toHaveAttribute('data-indeterminate', 'true');
+    await waitFor(
+      () => {
+        const { components } = lastEstimateSpec();
+        expect(components).not.toContain('ApplicationLogs');
+        expect(components).toContain('YbaMetadata');
+      },
+      { timeout: 2000 }
+    );
+
+    fireEvent.click(checkbox);
+
+    expect(checkbox).toBeChecked();
+    await waitFor(() => expect(lastEstimateSpec().components).toContain('ApplicationLogs'), {
+      timeout: 2000
+    });
   });
 
   it('warns about bundles over 20 GB and opens the node picker to narrow them', async () => {
@@ -220,6 +257,8 @@ describe('CreateSupportBundlePage', () => {
     };
     const categoryCheckbox = (categoryId: string) =>
       within(screen.getByTestId(`CustomizeCategory-${categoryId}`)).getAllByRole('checkbox')[0];
+    const componentCheckbox = (component: string) =>
+      within(screen.getByTestId(`CustomizeComponent-${component}`)).getByRole('checkbox');
 
     it('adds PromQL custom queries from the Prometheus settings', async () => {
       await selectCustomize();
@@ -245,26 +284,68 @@ describe('CreateSupportBundlePage', () => {
     it('leaves out the categories and components the user unchecks', async () => {
       await selectCustomize();
 
-      fireEvent.click(categoryCheckbox('platformLogs'));
+      fireEvent.click(categoryCheckbox('internalMetadata'));
       fireEvent.click(screen.getByTestId('CustomizeCategory-clusterLogs-Expand'));
-      fireEvent.click(
-        within(screen.getByTestId('CustomizeComponent-GFlags')).getByRole('checkbox')
-      );
+      fireEvent.click(componentCheckbox('TabletReport'));
 
       await waitFor(
         () => {
           const { components } = lastEstimateSpec();
-          expect(components).not.toContain('ApplicationLogs');
-          expect(components).not.toContain('GFlags');
+          expect(components).not.toContain('ConsensusMeta');
+          expect(components).not.toContain('TabletReport');
           expect(components).toContain('UniverseLogs');
         },
         { timeout: 2000 }
       );
     });
 
+    it('always collects YBA metadata and GFlags, whatever the user unchecks', async () => {
+      await selectCustomize();
+      fireEvent.click(screen.getByTestId('CustomizeCategory-platformLogs-Expand'));
+
+      // Unchecking a collapsed group opens it, so the component that stays is on screen.
+      expect(screen.queryByTestId('CustomizeComponent-GFlags')).not.toBeInTheDocument();
+      fireEvent.click(categoryCheckbox('clusterLogs'));
+      expect(componentCheckbox('GFlags')).toBeChecked();
+      expect(componentCheckbox('UniverseLogs')).not.toBeChecked();
+      fireEvent.click(categoryCheckbox('clusterLogs'));
+
+      const platformLogs = screen.getByTestId('CustomizeCategory-platformLogs');
+      const clusterLogs = screen.getByTestId('CustomizeCategory-clusterLogs');
+      expect(within(platformLogs).getByText('Always included')).toBeInTheDocument();
+      expect(within(clusterLogs).getByText('Always included')).toBeInTheDocument();
+      ['YbaMetadata', 'GFlags'].forEach((component) => {
+        expect(componentCheckbox(component)).toBeChecked();
+        expect(componentCheckbox(component)).toBeDisabled();
+      });
+
+      // Unchecking a group only goes as far as partly checked: the always-included stay.
+      fireEvent.click(categoryCheckbox('platformLogs'));
+      fireEvent.click(categoryCheckbox('clusterLogs'));
+
+      expect(componentCheckbox('ApplicationLogs')).not.toBeChecked();
+      expect(componentCheckbox('YbaMetadata')).toBeChecked();
+      expect(categoryCheckbox('platformLogs')).toHaveAttribute('data-indeterminate', 'true');
+      await waitFor(
+        () => {
+          const { components } = lastEstimateSpec();
+          expect(components).not.toContain('ApplicationLogs');
+          expect(components).not.toContain('UniverseLogs');
+          expect(components).toEqual(expect.arrayContaining(['YbaMetadata', 'GFlags']));
+        },
+        { timeout: 2000 }
+      );
+
+      fireEvent.click(categoryCheckbox('platformLogs'));
+
+      expect(componentCheckbox('ApplicationLogs')).toBeChecked();
+      expect(categoryCheckbox('platformLogs')).toBeChecked();
+    });
+
     it('keeps customize selections while the recommended bundle is selected', async () => {
       await selectCustomize();
-      fireEvent.click(categoryCheckbox('platformLogs'));
+      fireEvent.click(screen.getByTestId('CustomizeCategory-platformLogs-Expand'));
+      fireEvent.click(componentCheckbox('ApplicationLogs'));
 
       fireEvent.click(screen.getByTestId('CreateSupportBundlePage-Recommended-Select'));
       await waitFor(() => expect(lastEstimateSpec().components).toContain('ApplicationLogs'), {
