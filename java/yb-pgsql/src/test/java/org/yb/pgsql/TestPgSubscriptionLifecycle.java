@@ -984,6 +984,61 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
   }
 
   /**
+   * The sync must not start its copy while a user's write into the table is
+   * still open, or a retry would remove that row with the copy's.  A writer
+   * into a partition locks only the partition, so the sync waits on each
+   * partition too.
+   */
+  @Test
+  public void testTableSyncWaitsForPartitionWriter() throws Exception {
+    try (Statement pub = pubConn.createStatement();
+         Statement sub = subConn.createStatement()) {
+      pub.execute("CREATE TABLE tp (id INT PRIMARY KEY, val TEXT)");
+      pub.execute("INSERT INTO tp SELECT g, 'v' || g "
+                  + "FROM generate_series(1, 100) g");
+      sub.execute("CREATE TABLE tp (id INT PRIMARY KEY, val TEXT) "
+                  + "PARTITION BY RANGE (id)");
+      sub.execute("CREATE TABLE tp1 PARTITION OF tp FOR VALUES FROM (1) TO (51)");
+      sub.execute("CREATE TABLE tp2 PARTITION OF tp "
+                  + "FOR VALUES FROM (51) TO (101)");
+    }
+    createPublication("tp");
+
+    try (Connection writer = getConnectionBuilder().withDatabase(SUB_DB).connect();
+         Statement w = writer.createStatement()) {
+      writer.setAutoCommit(false);
+      w.execute("INSERT INTO tp1 VALUES (1, 'local')");
+
+      createSubscription(true /* copyData */);
+      TestUtils.waitFor(() -> tablesyncWorkerCount(subConn, SUB_NAME) > 0,
+                        LIFECYCLE_TIMEOUT_MS, POLL_INTERVAL_MS);
+      // Ample for an unblocked sync of 100 rows to reach DATASYNC.
+      Thread.sleep(BuildTypeUtil.adjustTimeout(10000));
+      assertEquals("the sync must wait for the open write into tp1", "i",
+                   tableState("tp"));
+
+      long errorsBefore = syncErrorCount();
+      writer.commit();
+      // The committed row now makes the table non-empty, which the sync
+      // refuses.
+      TestUtils.waitFor(() -> syncErrorCount() > errorsBefore,
+                        LIFECYCLE_TIMEOUT_MS, POLL_INTERVAL_MS);
+    }
+    assertEquals("the sync must not have started its copy", "i",
+                 tableState("tp"));
+    assertEquals("only the user's row must be there", 1, rowCount("tp"));
+  }
+
+  private long syncErrorCount() throws Exception {
+    try (Statement stmt = subConn.createStatement();
+         ResultSet rs = stmt.executeQuery(
+             "SELECT sync_table_error_count FROM pg_stat_subscription_stats "
+             + "WHERE subname = '" + SUB_NAME + "'")) {
+      return rs.next() ? rs.getLong(1) : 0;
+    }
+  }
+
+  /**
    * Verifies that a subscription can be dropped and recreated successfully,
    * with a new apply worker and slot.  With copy_data=false no tablesync
    * worker runs.

@@ -1460,11 +1460,17 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 	 * YB: The copy commits in batches, and a retry removes whatever a failed
 	 * copy left (YbRemovePartialCopy).  That is only safe if DATASYNC means the
 	 * table held nothing of the user's when it started.  The ShareLock waits
-	 * for open writers and keeps new ones out until DATASYNC commits.
+	 * for open writers and keeps new ones out until DATASYNC commits.  It is
+	 * taken on every partition too, as a writer into a partition locks only
+	 * that partition.
 	 */
 	if (IsYugaByteEnabled() && relstate == SUBREL_STATE_INIT)
 	{
 		LockRelationOid(MyLogicalRepWorker->relid, ShareLock);
+		if (get_rel_relkind(MyLogicalRepWorker->relid) ==
+			RELKIND_PARTITIONED_TABLE)
+			(void) find_all_inheritors(MyLogicalRepWorker->relid, ShareLock,
+									   NULL);
 		yb_logicalrep_check_copy_target(MyLogicalRepWorker->relid,
 										MyLogicalRepWorker->subid, true);
 	}
