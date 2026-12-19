@@ -2580,6 +2580,49 @@ DropSubscription(DropSubscriptionStmt *stmt, bool isTopLevel)
 	 */
 	LockSharedObject(SubscriptionRelationId, subid, 0, AccessExclusiveLock);
 
+	/*
+	 * YB: re-read the row now that the lock is held.  An ALTER SUBSCRIPTION
+	 * that committed while this waited, such as an ENABLE that the enabled
+	 * check below must refuse, is missing from the row read before the lock,
+	 * and under object locking the delete below gets no write-write conflict
+	 * check to catch that.  Taking the lock applied the ALTER's
+	 * invalidations, so this lookup reads the committed row.
+	 */
+	if (IsYugaByteEnabled())
+	{
+		ReleaseSysCache(tup);
+		tup = SearchSysCache1(SUBSCRIPTIONOID, ObjectIdGetDatum(subid));
+		if (!HeapTupleIsValid(tup))
+		{
+			table_close(rel, NoLock);
+
+			if (!stmt->missing_ok)
+				ereport(ERROR,
+						(errcode(ERRCODE_UNDEFINED_OBJECT),
+						 errmsg("subscription \"%s\" does not exist",
+								stmt->subname)));
+			else
+				ereport(NOTICE,
+						(errmsg("subscription \"%s\" does not exist, skipping",
+								stmt->subname)));
+
+			return;
+		}
+
+		if (!object_ownercheck(SubscriptionRelationId, subid, GetUserId()))
+			aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_SUBSCRIPTION,
+						   stmt->subname);
+
+		datum = SysCacheGetAttr(SUBSCRIPTIONOID, tup,
+								Anum_pg_subscription_subconninfo, &isnull);
+		subconninfo = isnull ? NULL : TextDatumGetCString(datum);
+
+		form = (Form_pg_subscription) GETSTRUCT(tup);
+		subowner = form->subowner;
+		subserver = form->subserver;
+		must_use_password = !superuser_arg(subowner) && form->subpasswordrequired;
+	}
+
 	/* Get subname */
 	datum = SysCacheGetAttrNotNull(SUBSCRIPTIONOID, tup,
 								   Anum_pg_subscription_subname);

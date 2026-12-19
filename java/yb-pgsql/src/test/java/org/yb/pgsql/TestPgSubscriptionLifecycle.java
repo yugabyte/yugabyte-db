@@ -18,6 +18,7 @@ import static org.yb.AssertionWrappers.assertTrue;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -203,6 +204,49 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
       }
     }
     Thread.sleep(1000);
+  }
+
+  /**
+   * Runs DROP SUBSCRIPTION while another session's uncommitted ALTER
+   * SUBSCRIPTION ... action holds the subscription's lock, and commits the
+   * ALTER while DROP waits for that lock.  Returns DROP's error message, or
+   * null if it succeeded.
+   */
+  private String dropWhileAlterCommits(String action) throws Exception {
+    ExecutorService exec = Executors.newSingleThreadExecutor();
+    try (Connection holder =
+             getConnectionBuilder().withDatabase(SUB_DB).connect();
+         Connection dropper =
+             getConnectionBuilder().withDatabase(SUB_DB).connect();
+         Statement h = holder.createStatement();
+         Statement d = dropper.createStatement()) {
+      holder.setAutoCommit(false);
+      h.execute("ALTER SUBSCRIPTION " + SUB_NAME + " " + action);
+      Future<?> drop = exec.submit(() -> {
+        d.execute("DROP SUBSCRIPTION " + SUB_NAME);
+        return null;
+      });
+      TestUtils.waitFor(() -> {
+        try (Statement s = subConn.createStatement();
+             ResultSet rs = s.executeQuery(
+                 "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' "
+                 + "AND query LIKE 'DROP SUBSCRIPTION%'")) {
+          return rs.next() && rs.getInt(1) == 1;
+        }
+      }, LIFECYCLE_TIMEOUT_MS, POLL_INTERVAL_MS);
+      // Still running well after it started: it is waiting for the lock.
+      Thread.sleep(2000);
+      assertTrue("DROP should wait for the ALTER's lock", !drop.isDone());
+      holder.commit();
+      try {
+        drop.get(LIFECYCLE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        return null;
+      } catch (ExecutionException e) {
+        return e.getCause().getMessage();
+      }
+    } finally {
+      exec.shutdownNow();
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -405,6 +449,37 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
     waitForNoWorker(SUB_NAME);
     assertEquals("Replication slot should be removed after DROP SUBSCRIPTION",
                  0, getReplicationSlotCount());
+  }
+
+  /**
+   * DROP SUBSCRIPTION judges the subscription by the state committed when it
+   * gets the subscription's lock, not by the row it read before waiting.
+   */
+  @Test
+  public void testDropSeesEnableAndDisableCommittedWhileWaiting()
+      throws Exception {
+    createPublishedTable("t", stmt ->
+        stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT)"));
+    createPublication("t");
+    createSubscription(false);
+    waitForWorkerPid(SUB_NAME);
+    try (Statement stmt = subConn.createStatement()) {
+      stmt.execute("ALTER SUBSCRIPTION " + SUB_NAME + " DISABLE");
+    }
+    waitForNoWorker(SUB_NAME);
+
+    // Accepting this DROP would leave its slot drop waiting for the worker
+    // the ENABLE starts.
+    String err = dropWhileAlterCommits("ENABLE");
+    assertTrue("DROP must refuse a subscription enabled while it waited, got: "
+               + err, err != null && err.contains("while it is enabled"));
+    waitForWorkerPid(SUB_NAME);
+
+    err = dropWhileAlterCommits("DISABLE");
+    assertTrue("DROP must accept a subscription disabled while it waited, got: "
+               + err, err == null);
+    waitForNoWorker(SUB_NAME);
+    assertEquals("DROP should remove the slot", 0, getReplicationSlotCount());
   }
 
   /**
