@@ -262,6 +262,19 @@ class TabletServer : public DbServerBase, public TabletServerIf {
       EXCLUDES(live_tservers_mutex_);
   uint64_t tserver_list_version() const EXCLUDES(live_tservers_mutex_);
   std::vector<KnownTServer> GetKnownTServers() const EXCLUDES(live_tservers_mutex_);
+
+  // The master leader as of the last successful heartbeat and the outcome of the last attempt;
+  // the connectivity poller reports them.
+  struct MasterHeartbeatInfo {
+    std::string uuid;
+    HostPort host_port;
+    MonoTime time;
+    MonoDelta rtt;
+    Status last_failure;
+  };
+  void SetMasterHeartbeatInfo(MasterHeartbeatInfo info) EXCLUDES(live_tservers_mutex_);
+  void SetMasterHeartbeatFailure(Status status) EXCLUDES(live_tservers_mutex_);
+  MasterHeartbeatInfo GetMasterHeartbeatInfo() const EXCLUDES(live_tservers_mutex_);
   Result<YSQLLeaseInfo> GetYSQLLeaseInfo() const override;
 
   // Conditionally restart PG: while the persistence gate is enforced and this TServer holds no
@@ -641,9 +654,10 @@ class TabletServer : public DbServerBase, public TabletServerIf {
   int64_t master_config_index_;
 
   // Tservers the master knows, keyed by uuid, at tserver_list_version_. The heartbeater sends
-  // the version and applies the delta.
+  // the version and applies the delta; the connectivity poller reads the result.
   std::unordered_map<std::string, KnownTServer> known_tservers_ GUARDED_BY(live_tservers_mutex_);
   uint64_t tserver_list_version_ GUARDED_BY(live_tservers_mutex_) = 0;
+  MasterHeartbeatInfo master_heartbeat_info_ GUARDED_BY(live_tservers_mutex_);
 
   // Map of 'RemoteTablerServer' shared ptrs keyed by the corresponding tsever uuid. This is used
   // to obtain a proxy handle to the local/remote tserver. It holds the alive entries of
@@ -651,7 +665,7 @@ class TabletServer : public DbServerBase, public TabletServerIf {
   std::unordered_map<std::string, client::internal::RemoteTabletServerPtr>
       remote_tservers_ GUARDED_BY(live_tservers_mutex_);
 
-  // Protects known_tservers_, tserver_list_version_ and remote_tservers_.
+  // Protects known_tservers_, tserver_list_version_, master_heartbeat_info_ and remote_tservers_.
   mutable RWMutex live_tservers_mutex_{RWMutex::Priority::PREFER_WRITING};
 
   // Protects the members marked GUARDED_BY(lock_).
