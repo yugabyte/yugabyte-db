@@ -329,6 +329,11 @@ func (h *ConfigureCloudFederation) setup(ctx context.Context, ybHome string) err
 		return err
 	}
 
+	// A machine replaced by one on another cloud must not keep refreshing a token it no longer uses.
+	if err := h.dropStaleOciRefresher(ctx, h.removeOciRefresher); err != nil {
+		return err
+	}
+
 	var envCtx map[string]any
 	switch h.param.GetTargetCloud() {
 	case pb.ConfigureCloudFederationInput_GCP:

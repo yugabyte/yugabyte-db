@@ -185,6 +185,16 @@ func (h *ConfigureCloudFederation) installOciRefresher(
 	return module.ControlSystemdService(ctx, h.username, ociTokenTimerName, "restart", h.logOut)
 }
 
+// dropStaleOciRefresher runs remove unless the source is OCI, the only source that uses a
+// refresher.
+func (h *ConfigureCloudFederation) dropStaleOciRefresher(
+	ctx context.Context, remove func(context.Context) error) error {
+	if h.isOciSource() {
+		return nil
+	}
+	return remove(ctx)
+}
+
 // removeOciRefresher stops and removes the refresher, if installed. The units are deleted by the
 // DB user (with sudo at system level), so a root node-agent never unlinks through the user's
 // directories.
