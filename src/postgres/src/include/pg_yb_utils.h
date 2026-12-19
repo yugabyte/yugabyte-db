@@ -812,6 +812,17 @@ extern bool yb_is_non_atomic_commit_done;
  */
 extern bool yb_enable_retry_after_non_atomic_commit;
 
+/*
+ * Inside a transaction block, retry a statement in any isolation level only
+ * the way READ COMMITTED retries kConflict/kReadRestart: roll back to the
+ * per-statement internal savepoint and re-run it on the same YB transaction.
+ * kDeadlock/kAborted inside a block are then returned to the client in every
+ * isolation level, READ COMMITTED included. When off, REPEATABLE READ and
+ * SERIALIZABLE blocks, and READ COMMITTED kDeadlock/kAborted, fall back to
+ * the in-place transaction restart (YBCRestartWriteTransaction).
+ */
+extern bool yb_enable_savepoint_based_txn_retry;
+
 extern char *yb_extra_commands_to_retry_string;
 extern bool *yb_extra_commands_to_retry;
 

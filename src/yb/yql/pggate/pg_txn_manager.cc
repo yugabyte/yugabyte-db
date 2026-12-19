@@ -486,14 +486,12 @@ Status PgTxnManager::CalculateIsolation(
     has_writes_ = true;
   }
 
-  // Force use of a docdb distributed txn for YSQL read only transactions involving savepoints when
-  // the transaction takes object locks (only for isolation != read committed case).
-  //
-  // TODO(table-locks): Need to explicitly handle READ_COMMITTED case since YSQL internally bumps up
-  // subtxn id for every statement. Else, every RC read-only txn would burn a docdb txn.
-  if (UsingObjectLocksLocally() &&
-      active_sub_transaction_id_ > kMinSubTransactionId &&
-      pg_isolation_level_ != PgIsolationLevel::READ_COMMITTED) {
+  // Force use of a docdb distributed txn for YSQL read only transactions involving a user savepoint
+  // when the transaction takes object locks: releasing the locks of a rolled back savepoint needs
+  // a transaction to roll back. The internal per-statement savepoint (every isolation level)
+  // only bumps the subtxn id and must not burn a docdb txn for every read-only transaction, so the
+  // subtxn id is not what decides this.
+  if (UsingObjectLocksLocally() && pg_callbacks_.HasUserSavepoint()) {
     read_only_op = false;
   }
 
