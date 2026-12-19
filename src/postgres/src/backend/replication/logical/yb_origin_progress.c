@@ -23,7 +23,6 @@
 #include "access/htup_details.h"
 #include "access/xact.h"
 #include "access/yb_special_scans.h"
-#include "catalog/pg_class.h"
 #include "catalog/pg_namespace_d.h"
 #include "catalog/pg_type.h"
 #include "executor/executor.h"
@@ -31,7 +30,6 @@
 #include "miscadmin.h"
 #include "pg_yb_utils.h"
 #include "replication/yb_origin_progress.h"
-#include "utils/memutils.h"
 #include "utils/pg_lsn.h"
 #include "utils/rel.h"
 
@@ -77,8 +75,7 @@ static Relation yb_progress_rel = NULL;
  * subscriptions enabled here, a write without it is an ERROR: a worker that
  * cannot persist its progress would apply some transactions twice after a
  * restart.  It retries until the master has created the table, so a missing
- * table is not remembered.  Like ybNotificationsRel(), only the fields the YB
- * DML helpers read are populated.
+ * table is not remembered.
  *
  * Callers check yb_enable_pg_subscription, which is PGC_POSTMASTER and so
  * fixed for the process.  With subscriptions disabled, origin progress lives
@@ -92,8 +89,6 @@ yb_progress_relation(bool missing_ok)
 {
 	Oid			reloid = InvalidOid;
 	Oid			relfilenode = InvalidOid;
-	MemoryContext oldcxt;
-	Form_pg_class rel_form;
 
 	Assert(IsTransactionState());
 
@@ -116,21 +111,8 @@ yb_progress_relation(bool missing_ok)
 		return NULL;
 	}
 
-	oldcxt = MemoryContextSwitchTo(CacheMemoryContext);
-	rel_form = (Form_pg_class) palloc0(CLASS_TUPLE_SIZE);
-	rel_form->oid = reloid;
-	rel_form->relfilenode = relfilenode;
-	rel_form->relnamespace = PG_PUBLIC_NAMESPACE;
-	rel_form->relkind = RELKIND_RELATION;
-	rel_form->relnatts = YB_PROGRESS_NATTS;
-
-	yb_progress_rel = (Relation) palloc0(sizeof(RelationData));
-	yb_progress_rel->rd_rel = rel_form;
-	yb_progress_rel->rd_id = reloid;
-	yb_progress_rel->rd_att = CreateTupleDesc(YB_PROGRESS_NATTS, YbProgressAtts);
-	yb_progress_rel->belongs_to_yb_system_db = true;
-	MemoryContextSwitchTo(oldcxt);
-
+	yb_progress_rel = YbBuildYbSystemRelation(reloid, relfilenode,
+											  YB_PROGRESS_NATTS, YbProgressAtts);
 	return yb_progress_rel;
 }
 
