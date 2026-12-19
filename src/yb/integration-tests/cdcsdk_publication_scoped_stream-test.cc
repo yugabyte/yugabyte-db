@@ -35,7 +35,10 @@
 #include "yb/util/test_thread_holder.h"
 
 DECLARE_bool(TEST_cdcsdk_enable_publication_scoped_replication_slots);
+DECLARE_bool(TEST_cdcsdk_fail_publication_ddl_catalog_check);
 DECLARE_int32(TEST_cdcsdk_publication_ddl_delay_before_awaiting_commit_ms);
+DECLARE_uint32(cdcsdk_publication_dropped_tables_cleanup_interval_secs);
+DECLARE_uint32(cdcsdk_slot_active_time_update_interval_secs);
 DECLARE_bool(report_ysql_ddl_txn_status_to_master);
 DECLARE_int32(ysql_transaction_bg_task_wait_ms);
 
@@ -457,11 +460,11 @@ TEST_F(CDCSDKYsqlTest, TestAlterPublicationAddTableDuringMasterLeaderChange) {
     std::string evidence;
   };
   const std::vector<LeaderChangeCase> cases = {
-      {"AlterPublicationAddTables::BeforeAwaitingCommit", table2, false /* ddl_commits */,
+      {"AlterPublicationModifyTables::BeforeAwaitingCommit", table2, false /* ddl_commits */,
        true /* report_txn_status */, ""},
-      {"AlterPublicationAddTables::AfterAwaitingCommit", table3, true /* ddl_commits */,
+      {"AlterPublicationModifyTables::AfterAwaitingCommit", table3, true /* ddl_commits */,
        true /* report_txn_status */, ""},
-      {"AlterPublicationAddTables::BeforeAwaitingCommit", table4, false /* ddl_commits */,
+      {"AlterPublicationModifyTables::BeforeAwaitingCommit", table4, false /* ddl_commits */,
        false /* report_txn_status */, "aborted according to the catalog"}};
 
   std::unordered_set<TableId> expected_table_ids = {table1.table_id()};
@@ -612,8 +615,60 @@ TEST_F(CDCSDKYsqlTest, TestAlterPublicationAddTableTimedOut) {
       /* include_catalog_tables */ true);
 }
 
+// This tests the scenario where the AlterTable replies of an ALTER PUBLICATION ... ADD TABLE arrive
+// after PG gave up on the DDL and its rollback deleted the added table's cdc_state rows. The
+// replies must not write those rows again.
+TEST_F(CDCSDKYsqlTest, TestAlterPublicationAddTableLateAlterTableReply) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_ddl_rpc_timeout_sec) = 30 * kTimeMultiplier;
+  ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */, false));
+
+  auto table1 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
+
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub1"));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(
+      "rs1", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */,
+      test_namespace_name, "pgoutput", "pub1"));
+  const std::unordered_set<TabletId> slot_rows = {kCDCSDKSlotEntryTabletId};
+
+  // Hold test1's AlterTable replies until the rollback has deleted test1's cdc_state rows.
+  const auto test1_tablets = ListTabletIdsForTable(test_cluster(), table1.table_id());
+  std::atomic<bool> hold_replies{true};
+  SyncPoint::GetInstance()->SetCallBack("AsyncAlterTable::CDCSDKCreateStream", [&](void* arg) {
+    if (!test1_tablets.contains(*static_cast<TabletId*>(arg))) {
+      return;
+    }
+    while (hold_replies) {
+      SleepFor(MonoDelta::FromMilliseconds(100));
+    }
+  });
+  SyncPoint::GetInstance()->EnableProcessing();
+  auto release_replies = ScopeExit([&]() {
+    hold_replies = false;
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  ASSERT_NOK(conn.Execute("ALTER PUBLICATION pub1 ADD TABLE test1"));
+  CheckTabletsInCDCStateTable(
+      slot_rows, test_client(), stream_id, {}, "The rollback did not delete test1's cdc_state rows",
+      /* include_catalog_tables */ true);
+
+  hold_replies = false;
+  auto table1_info =
+      test_cluster()->mini_master()->catalog_manager_impl().GetTableInfo(table1.table_id());
+  ASSERT_OK(WaitFor(
+      [&]() { return !table1_info->HasTasks(server::MonitoredTaskType::kAlterTable); },
+      MonoDelta::FromSeconds(30 * kTimeMultiplier), "test1's AlterTable replies did not finish"));
+  CheckTabletsInCDCStateTable(
+      slot_rows, test_client(), stream_id, {},
+      "A late AlterTable reply wrote test1's cdc_state rows again",
+      /* include_catalog_tables */ true);
+}
+
 // With the tserver's commit report off, only the master's poll of the transaction can resolve the
-// DDL: it must find the commit, keep the added table and unlock the publication.
+// DDL: it must find the commit, keep the added table and unlock the publication. A failing catalog
+// check must not end the poll: it is retried until it succeeds.
 TEST_F(CDCSDKYsqlTest, TestAlterPublicationAddTableCommitFoundByPoller) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_bg_task_wait_ms) = 100;
@@ -629,14 +684,34 @@ TEST_F(CDCSDKYsqlTest, TestAlterPublicationAddTableCommitFoundByPoller) {
       "rs1", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */,
       test_namespace_name, "pgoutput", "pub1"));
 
-  // From here on only the poller can resolve a publication DDL, and only it logs this line.
+  // From here on only the poller can resolve a publication DDL, and only it logs this line. Its
+  // catalog check fails until the thread below lets it succeed.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_report_ysql_ddl_txn_status_to_master) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_fail_publication_ddl_catalog_check) = true;
+  StringWaiterLogSink check_failed("Catalog check of publication DDL");
   StringWaiterLogSink poller_found_commit("committed according to the catalog");
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([&check_failed] {
+    ASSERT_OK(check_failed.WaitFor(MonoDelta::FromSeconds(30 * kTimeMultiplier)));
+    // Let a few more checks fail.
+    SleepFor(MonoDelta::FromSeconds(3));
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_fail_publication_ddl_catalog_check) = false;
+  });
   ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 ADD TABLE test2"));
+  thread_holder.JoinAll();
   ASSERT_OK(poller_found_commit.WaitFor(MonoDelta::FromSeconds(30 * kTimeMultiplier)));
+
+  // A DDL that only drops a table is found committed by the table being gone from the publication.
+  StringWaiterLogSink poller_found_drop_commit("committed according to the catalog");
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 DROP TABLE test1"));
+  ASSERT_OK(poller_found_drop_commit.WaitFor(MonoDelta::FromSeconds(30 * kTimeMultiplier)));
+  ASSERT_TRUE(
+      ASSERT_RESULT(GetPendingCleanupTimeOfPublicationDroppedTable(stream_id, table1)).is_valid());
 
   // The poller's resolution deleted the record, so pub1 takes the next DDL.
   ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 ADD TABLE test3"));
+  // It saved the time test2 was added to pub1 before deleting the record.
+  ASSERT_TRUE(ASSERT_RESULT(GetTimeTableLastAddedToPublication(table2, "pub1")).is_valid());
 
   VerifyTablesInStreamMetadata(
       stream_id, {table1.table_id(), table2.table_id(), table3.table_id()},
@@ -793,6 +868,318 @@ TEST_F(CDCSDKYsqlTest, TestAlterPublicationAddTableInTransactionBlock) {
   CheckTabletsInCDCStateTable(
       stream1_tablets, test_client(), stream_id1, {},
       "cdc_state rows of the rolled back test5 are still there", /* include_catalog_tables */ true);
+
+  // A later DROP is refused too, although it adds no table.
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 ADD TABLE test5"));
+  status = conn.Execute("ALTER PUBLICATION pub1 DROP TABLE test5");
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "can be changed only once per transaction");
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+}
+
+// A committed ALTER PUBLICATION ... ADD TABLE saves on every table the time it was added to the
+// publication, and a committed ALTER PUBLICATION ... DROP TABLE saves a pending cleanup of the
+// table in the bound slot's stream. An aborted one, or one on a publication with no bound slot,
+// saves none.
+TEST_F(CDCSDKYsqlTest, TestAlterPublicationSavesTableAddAndDropTimes) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
+  ToggleDDLMode(/* use_legacy = */ false);
+  ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */, false));
+
+  auto table1 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
+  auto table2 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test2"));
+  auto table3 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test3"));
+
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub1 FOR TABLE test1"));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(
+      "rs1", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */,
+      test_namespace_name, "pgoutput", "pub1"));
+
+  auto* clock = test_cluster()->mini_master()->master()->clock();
+  // A table that was in the publication when the slot was created has no time saved.
+  ASSERT_FALSE(ASSERT_RESULT(GetTimeTableLastAddedToPublication(table1, "pub1")).is_valid());
+
+  const auto before_add = clock->Now();
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 ADD TABLE test2"));
+  const auto first_added_time = ASSERT_RESULT(GetTimeTableLastAddedToPublication(table2, "pub1"));
+  ASSERT_GT(first_added_time, before_add);
+  ASSERT_LT(first_added_time, clock->Now());
+
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 DROP TABLE test2"));
+  const auto drop_time =
+      ASSERT_RESULT(GetPendingCleanupTimeOfPublicationDroppedTable(stream_id, table2));
+  ASSERT_GT(drop_time, first_added_time);
+  ASSERT_LT(drop_time, clock->Now());
+
+  // Nothing cleans up test2 from the slot yet, so adding it back has nothing to set up, but it must
+  // still save a time later than the drop's.
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 ADD TABLE test2"));
+  VerifyTablesInStreamMetadata(
+      stream_id, {table1.table_id(), table2.table_id()},
+      "The stream does not hold exactly test1 and test2", std::nullopt,
+      /* include_catalog_tables */ true);
+  ASSERT_GT(ASSERT_RESULT(GetTimeTableLastAddedToPublication(table2, "pub1")), drop_time);
+
+  // No slot is bound to pub2, so adding a table to it saves no time.
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub2"));
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub2 ADD TABLE test3"));
+  ASSERT_FALSE(ASSERT_RESULT(GetTimeTableLastAddedToPublication(table3, "pub2")).is_valid());
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 ADD TABLE test3"));
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+  ASSERT_FALSE(ASSERT_RESULT(GetTimeTableLastAddedToPublication(table3, "pub1")).is_valid());
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 DROP TABLE test1"));
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+  ASSERT_FALSE(
+      ASSERT_RESULT(GetPendingCleanupTimeOfPublicationDroppedTable(stream_id, table1)).is_valid());
+
+  // SET TABLE adds test3 and drops test1 in one DDL.
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 SET TABLE test2, test3"));
+  ASSERT_TRUE(ASSERT_RESULT(GetTimeTableLastAddedToPublication(table3, "pub1")).is_valid());
+  ASSERT_TRUE(
+      ASSERT_RESULT(GetPendingCleanupTimeOfPublicationDroppedTable(stream_id, table1)).is_valid());
+}
+
+// A table dropped from the publication is cleaned up from the slot once the slot is past the drop,
+// unless it was added back since. A cleaned up table that is added back is set up again.
+TEST_F(CDCSDKYsqlTest, TestCleanupOfPublicationDroppedTables) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_publication_dropped_tables_cleanup_interval_secs) = 1;
+  ToggleDDLMode(/* use_legacy = */ false);
+  ASSERT_OK(SetUpWithParams(
+      1 /* replication_factor */, 1 /* num_masters */, false /* colocated */,
+      true /* cdc_populate_safepoint_record */));
+
+  auto table1 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
+  auto table2 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test2"));
+  auto table3 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test3"));
+
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub1 FOR TABLE test1, test2, test3"));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(
+      "rs1", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */,
+      test_namespace_name, "pgoutput", "pub1"));
+
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 DROP TABLE test2, test3"));
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 ADD TABLE test3"));
+
+  // The slot has not read past the drop yet, so test2 stays in it.
+  SleepFor(MonoDelta::FromSeconds(3 * kTimeMultiplier));
+  ASSERT_TRUE(
+      ASSERT_RESULT(GetPendingCleanupTimeOfPublicationDroppedTable(stream_id, table2)).is_valid());
+  VerifyTablesInStreamMetadata(
+      stream_id, {table1.table_id(), table2.table_id(), table3.table_id()},
+      "A table was cleaned up before the slot read past its drop", std::nullopt,
+      /* include_catalog_tables */ true);
+
+  // Acknowledging a row written after the drop moves the slot past it. Like a walsender, the
+  // virtual WAL starts with the publication as of the slot's restart time.
+  ASSERT_OK(conn.Execute("INSERT INTO test1 VALUES (1, 1)"));
+  auto change_resp = ASSERT_RESULT(GetAllPendingTxnsFromVirtualWAL(
+      stream_id, {table1.table_id(), table2.table_id(), table3.table_id()},
+      1 /* expected_dml_records */, true /* init_virtual_wal */, kVWALSessionId1,
+      false /* allow_sending_feedback */));
+  const auto restart_lsn = change_resp.records.back().row_message().pg_lsn() + 1;
+  ASSERT_OK(UpdateAndPersistLSN(stream_id, restart_lsn, restart_lsn));
+
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        return !VERIFY_RESULT(GetPendingCleanupTimeOfPublicationDroppedTable(stream_id, table2))
+                    .is_valid() &&
+               !VERIFY_RESULT(GetPendingCleanupTimeOfPublicationDroppedTable(stream_id, table3))
+                    .is_valid();
+      },
+      MonoDelta::FromSeconds(30 * kTimeMultiplier), "Waiting for the pending cleanups to go"));
+  // test3 was added back after its drop, so only test2 is cleaned up.
+  VerifyTablesInStreamMetadata(
+      stream_id, {table1.table_id(), table3.table_id()}, "Stream tables after the cleanup",
+      std::nullopt, /* include_catalog_tables */ true);
+  auto expected_tablets = ListTabletIdsForTable(test_cluster(), table1.table_id());
+  expected_tablets.merge(ListTabletIdsForTable(test_cluster(), table3.table_id()));
+  expected_tablets.insert(kCDCSDKSlotEntryTabletId);
+  CheckTabletsInCDCStateTable(
+      expected_tablets, test_client(), stream_id, {}, "cdc_state rows after the cleanup",
+      /* include_catalog_tables */ true);
+
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 ADD TABLE test2"));
+  VerifyTablesInStreamMetadata(
+      stream_id, {table1.table_id(), table2.table_id(), table3.table_id()},
+      "test2 is not set up again", std::nullopt, /* include_catalog_tables */ true);
+}
+
+// When a table is dropped from a publication, a bound slot stops reading it but keeps it, in case
+// the table is added back. This test checks that:
+// - while the slot is still read, the table doesn't expire after cdc_intent_retention_ms or after
+//   the not-of-interest timeout, and the slot can read the table again
+// - once the whole slot goes unread for cdc_intent_retention_ms, all its tables expire, catalog
+//   tables included, and leave both of its table lists, so the publication's DDLs don't wait on it
+// - adding a table to the publication doesn't count as reading the slot. The unread slot stays
+//   expired, so the new table leaves it well before cdc_intent_retention_ms.
+TEST_F(CDCSDKYsqlTest, TestUnreadTableOfBoundSlotIsKeptTillSlotIsRead) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_cdc_bg_task_wait_ms) = 100;
+  // The master's pass expires the catalog tables.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_update_min_cdc_indices_master_interval_secs) = 1;
+  const auto retention = MonoDelta::FromSeconds(15 * kTimeMultiplier);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_intent_retention_ms) = retention.ToMilliseconds();
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_tablet_not_of_interest_timeout_secs) =
+      5 * kTimeMultiplier;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_update_min_cdc_indices_interval_secs) = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_slot_active_time_update_interval_secs) = 1;
+  ToggleDDLMode(/* use_legacy = */ false);
+  ASSERT_OK(SetUpWithParams(
+      1 /* replication_factor */, 1 /* num_masters */, false /* colocated */,
+      true /* cdc_populate_safepoint_record */));
+
+  auto table1 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
+  auto table2 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test2"));
+
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub1 FOR TABLE test1, test2"));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(
+      "rs1", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */,
+      test_namespace_name, "pgoutput", "pub1"));
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("INSERT INTO test2 VALUES (1, 1), (2, 2)"));
+  ASSERT_OK(conn.Execute("COMMIT"));
+
+  // Read only test1, as if test2 was dropped from the publication. Do it for longer than both
+  // timeouts. test2 must stay in the slot.
+  ASSERT_OK(InitVirtualWAL(stream_id, {table1.table_id()}));
+  const auto deadline = CoarseMonoClock::Now() + retention * 2;
+  for (int key = 1; CoarseMonoClock::Now() < deadline; ++key) {
+    ASSERT_OK(conn.ExecuteFormat("INSERT INTO test1 VALUES ($0, $0)", key));
+    ASSERT_RESULT(GetConsistentChangesFromCDC(stream_id));
+    SleepFor(MonoDelta::FromMilliseconds(500));
+  }
+  VerifyTablesInStreamMetadata(
+      stream_id, {table1.table_id(), table2.table_id()},
+      "test2 expired from the slot while the slot was read", std::nullopt,
+      /* include_catalog_tables */ true);
+
+  // Read test2 again, as if it was added back to the publication. Its changes must arrive.
+  ASSERT_OK(DestroyVirtualWAL());
+  ASSERT_OK(InitVirtualWAL(stream_id, {table1.table_id(), table2.table_id()}));
+  int test2_inserts = 0;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        auto resp = VERIFY_RESULT(GetConsistentChangesFromCDC(stream_id));
+        for (const auto& record : resp.cdc_sdk_proto_records()) {
+          if (record.row_message().op() == RowMessage::INSERT &&
+              record.row_message().table() == "test2") {
+            ++test2_inserts;
+          }
+        }
+        return test2_inserts == 2;
+      },
+      MonoDelta::FromSeconds(60 * kTimeMultiplier), "Waiting for test2's rows"));
+
+  // Stop reading the slot. Once the whole slot goes unread for cdc_intent_retention_ms, all its
+  // tables expire, catalog tables included. They leave both of its table lists, and their
+  // cdc_state rows are deleted.
+  ASSERT_OK(DestroyVirtualWAL());
+  VerifyTablesInStreamMetadata(
+      stream_id, {}, "The tables of the unread slot are still in one of its table lists",
+      std::unordered_set<std::string>{} /* expected_unqualified_table_ids */);
+  CheckTabletsInCDCStateTable(
+      {kCDCSDKSlotEntryTabletId}, test_client(), stream_id, {},
+      "cdc_state rows of the unread slot's tables are still there");
+
+  // The unqualified list is empty, so the publication's DDLs don't get TryAgain.
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 DROP TABLE test2"));
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 ADD TABLE test2"));
+
+  // test2's new rows count as never read. So the slot stays expired, and test2 leaves it long
+  // before cdc_intent_retention_ms.
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        auto resp = VERIFY_RESULT(GetDBStreamInfo(stream_id));
+        return !resp.has_error() && resp.table_info_size() == 0;
+      },
+      retention / 2, "test2 kept the unread slot from expiring"));
+}
+
+// While a table is being removed from a bound slot, ALTER PUBLICATION on the slot's publication
+// gets TryAgain. Otherwise it could skip a table that the removal then takes out of the slot.
+TEST_F(CDCSDKYsqlTest, TestPublicationDdlWaitsForTableRemovalFromBoundSlot) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_cdc_bg_task_wait_ms) = 100;
+  ToggleDDLMode(/* use_legacy = */ false);
+  ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */, false));
+
+  auto table1 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
+  auto table2 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test2"));
+  auto table3 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test3"));
+
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub1 FOR TABLE test1, test2"));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(
+      "rs1", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */,
+      test_namespace_name, "pgoutput", "pub1"));
+
+  // Keep the removal of test2 pending.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_skip_processing_unqualified_tables) = true;
+  ASSERT_OK(RemoveUserTableFromCDCSDKStream(stream_id, table2.table_id()));
+  for (const auto* ddl :
+       {"ALTER PUBLICATION pub1 ADD TABLE test3", "ALTER PUBLICATION pub1 DROP TABLE test1"}) {
+    const auto status = conn.Execute(ddl);
+    ASSERT_NOK(status);
+    ASSERT_STR_CONTAINS(
+        status.ToString(),
+        "Tables are being removed from replication slot rs1 of publication pub1");
+  }
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_skip_processing_unqualified_tables) = false;
+  VerifyTablesInStreamMetadata(
+      stream_id, {table1.table_id()}, "test2 is not removed from the slot",
+      std::unordered_set<std::string>{} /* expected_unqualified_table_ids */,
+      /* include_catalog_tables */ true);
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 ADD TABLE test3"));
+  VerifyTablesInStreamMetadata(
+      stream_id, {table1.table_id(), table3.table_id()}, "test3 is not added to the slot",
+      std::nullopt, /* include_catalog_tables */ true);
+}
+
+// While a DDL on a bound slot's publication is in flight, a request to remove a table from the
+// slot gets TryAgain. Otherwise the removal could delete what the DDL just set up.
+TEST_F(CDCSDKYsqlTest, TestTableRemovalFromBoundSlotWaitsForPublicationDdl) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_cdc_bg_task_wait_ms) = 100;
+  ToggleDDLMode(/* use_legacy = */ false);
+  ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */, false));
+
+  auto table1 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
+  auto table2 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test2"));
+  auto table3 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test3"));
+
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub1 FOR TABLE test1, test2"));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(
+      "rs1", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */,
+      test_namespace_name, "pgoutput", "pub1"));
+
+  // The DDL's record stays until its transaction ends.
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 ADD TABLE test3"));
+  const auto status = RemoveUserTableFromCDCSDKStream(stream_id, table2.table_id());
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "A DDL on publication pub1 is still being applied");
+  ASSERT_OK(conn.Execute("COMMIT"));
+
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        return RemoveUserTableFromCDCSDKStream(stream_id, table2.table_id()).ok();
+      },
+      MonoDelta::FromSeconds(30 * kTimeMultiplier), "Waiting for the removal to be accepted"));
+  VerifyTablesInStreamMetadata(
+      stream_id, {table1.table_id(), table3.table_id()}, "test2 is not removed from the slot",
+      std::unordered_set<std::string>{} /* expected_unqualified_table_ids */,
+      /* include_catalog_tables */ true);
 }
 
 // A slot bound to a publication cannot be created while a DDL on that publication is in flight: it
