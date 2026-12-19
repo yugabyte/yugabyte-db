@@ -2132,6 +2132,9 @@ class NodeChecker():
                 "port with them, and backups then fail with NOT_FOUND.".format(len(processes)))
             for pid, cmdline in processes:
                 start = self._check_output("ps -o lstart= -p {}".format(pid)).strip()
+                if check_for_errors(start):
+                    # The process exited after the scan.
+                    start = "unknown"
                 try:
                     exe = os.readlink("/proc/{}/exe".format(pid))
                 except (IOError, OSError):
