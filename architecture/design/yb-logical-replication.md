@@ -631,6 +631,14 @@ another node's ALTER.
 row was found (rows affected), so `CT_UPDATE_MISSING` and `CT_DELETE_MISSING` are reported at
 upstream's level and counted.
 
+Unbatched apply also keeps upstream's race. A local session can commit a row after the apply
+transaction's lookup missed it, and nothing rechecks the miss at commit: REPEATABLE READ doesn't
+read-lock an absent key. So the change is reported as missing and skipped, as on PG. Batched apply
+is slightly stricter. It locks every missed key just before commit (`yb_lock_missed_row`), which
+catches a write committed after the lookup; that conflict restarts the batch, and the change is
+then applied. Locking missed keys in unbatched apply too would change how conflicts resolve, so it
+would be a layer of its own, not part of batching (limitation 15).
+
 ### G3. Exactly-once and commit order
 
 Let R be the durable progress of the worker's replication origin.
@@ -942,6 +950,10 @@ Known failing tests:
     restart or `pg_terminate_backend` can disable a subscription. The consistency tests' restart
     workload hits it about once in 120 kills, with batching off only. TODO: when a shutdown is
     pending, have the handler exit as for a FATAL instead.
+15. **Unbatched apply skips a row committed after its lookup missed it**, reporting
+    `update_missing` or `delete_missing` as upstream does; batched apply locks the missed key and
+    applies the change ([Invariant 2.2](#g2-a-change-is-applied-as-upstream-would-apply-it)).
+    Locking missed keys in unbatched apply would be a separate layer, if wanted.
 
 ## Miscellaneous
 
