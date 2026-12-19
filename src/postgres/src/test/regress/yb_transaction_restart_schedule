@@ -4,3 +4,4 @@
 # Test suite for validating transaction restarts (query-layer retries)
 ####################################################################################################
 test: yb.orig.transaction_restart_cleanup
+test: yb.orig.query_layer_retry_block
