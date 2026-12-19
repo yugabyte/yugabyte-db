@@ -487,9 +487,9 @@ and commits once per remote transaction. With it, a transaction's writes are buf
 consecutive received transactions are grouped into one local REPEATABLE READ transaction, whose
 commit writes the origin's progress once, at the batch's last `end_lsn`; and the rows that queued UPDATEs and DELETEs
 need are read in one round trip per run, bounded in rows and bytes. A row a lookup missed is
-reported as missing and the change skipped, as without batching; because a batch reads at its
-start, it can also miss a row a local session committed after that but before the lookup
-(limitation 15).
+reported as missing and the change skipped, as without batching, and the miss ends the batch.
+Because a batch reads at its start, that transaction can also miss a row a local session committed
+after that but before the lookup (limitation 15).
 
 A buffered failure is logged and the worker exits. Every worker applies its first transaction
 unbuffered, so a real conflict reports from its change, and its batches then grow 1, 2, 4, … up to
