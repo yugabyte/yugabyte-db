@@ -231,6 +231,8 @@ public class WireConn implements AutoCloseable {
     private boolean gssEncRequestFirst = false;
     private boolean declinedSslRequestFirst = false;
     private boolean ssl;
+    private String user = USER;
+    private String database = DATABASE;
 
     Builder(MiniYBCluster cluster) {
       this.cluster = cluster;
@@ -258,6 +260,16 @@ public class WireConn implements AutoCloseable {
     // Bypasses the connection manager when set to POSTGRES.
     public Builder endpoint(ConnectionEndpoint endpoint) {
       this.endpoint = endpoint;
+      return this;
+    }
+
+    public Builder user(String user) {
+      this.user = user;
+      return this;
+    }
+
+    public Builder database(String database) {
+      this.database = database;
       return this;
     }
 
@@ -351,9 +363,9 @@ public class WireConn implements AutoCloseable {
         if (ssl) {
           conn = conn.startTls();
         }
-        LOG.info("Sending startup as {}/{}", USER, DATABASE);
+        LOG.info("Sending startup as {}/{}", user, database);
         conn.sendRaw(PgWireProtocol.buildStartupMessage(
-            protocolVersion, USER, DATABASE, startupParams));
+            protocolVersion, user, database, startupParams));
         return conn;
       } catch (Exception e) {
         conn.closeAbruptly();
