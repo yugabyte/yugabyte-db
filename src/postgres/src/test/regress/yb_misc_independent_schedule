@@ -14,6 +14,7 @@ test: yb.orig.errors
 test: yb.orig.truncate
 test: yb.orig.local_tablets
 test: yb.orig.generated
+test: yb.orig.preload_catalog_pk
 test: yb.orig.tablet_metadata
 test: yb.orig.yb_get_tablet_for_key
 test: yb.orig.parameterized_query

@@ -2294,6 +2294,7 @@ typedef struct YbIndiciesHTABEntryData
 	List	   *result;
 	Oid			pkeyIndex;
 	Oid			candidateIndex;
+	bool		pkdeferrable;
 } YbIndiciesHTABEntryData;
 
 typedef struct YbIndiciesHTABEntry
@@ -2336,18 +2337,38 @@ YbProcessIndexTuple(HeapTuple htup, HTAB *indicies, bool sys_rel_update_required
 	data->result = lappend_oid(data->result, index->indexrelid);
 
 	/*
-	 * Invalid, non-unique, non-immediate or predicate indexes aren't
-	 * interesting for either oid indexes or replication identity indexes,
-	 * so don't check them.
+	 * Non-unique or predicate indexes aren't interesting for either oid
+	 * indexes or replication identity indexes, so don't check them.
+	 * Deferred ones are not useful for replication identity either; but
+	 * we do include them if they are PKs.
 	 */
-	if (!index->indisvalid || !index->indisunique ||
-		!index->indimmediate ||
+	if (!index->indisunique ||
 		!heap_attisnull(htup, Anum_pg_index_indpred, NULL))
 		return;
 
-	/* remember primary key index if any */
-	if (index->indisprimary)
+	/*
+	 * Remember primary key index, if any.  For regular tables we do this
+	 * only if the index is valid; but for partitioned tables, then we do
+	 * it even if it's invalid.
+	 *
+	 * The reason for returning invalid primary keys for partitioned
+	 * tables is that we need it to prevent drop of not-null constraints
+	 * that may underlie such a primary key, which is only a problem for
+	 * partitioned tables.
+	 */
+	if (index->indisprimary &&
+		(index->indisvalid ||
+		 data->relation->rd_rel->relkind == RELKIND_PARTITIONED_TABLE))
+	{
 		data->pkeyIndex = index->indexrelid;
+		data->pkdeferrable = !index->indimmediate;
+	}
+
+	if (!index->indimmediate)
+		return;
+
+	if (!index->indisvalid)
+		return;
 
 	/* remember explicitly chosen replica index */
 	if (index->indisreplident)
@@ -2369,6 +2390,7 @@ YbApplyIndex(const YbIndiciesHTABEntryData *data, bool indicies_are_oid_ordered)
 	Relation	relation = data->relation;
 	Oid			pkeyIndex = data->pkeyIndex;
 	Oid			candidateIndex = data->candidateIndex;
+	bool		pkdeferrable = data->pkdeferrable;
 	List	   *result = data->result;
 	char		replident = relation->rd_rel->relreplident;
 
@@ -2380,9 +2402,10 @@ YbApplyIndex(const YbIndiciesHTABEntryData *data, bool indicies_are_oid_ordered)
 
 	relation->rd_indexlist = list_copy(result);
 	relation->rd_pkindex = pkeyIndex;
+	relation->rd_ispkdeferrable = pkdeferrable;
 	/* YB: In replica identity CHANGE, we always get the primary key of the row. */
 	if ((replident == REPLICA_IDENTITY_DEFAULT ||
-		 replident == YB_REPLICA_IDENTITY_CHANGE) && OidIsValid(pkeyIndex))
+		 replident == YB_REPLICA_IDENTITY_CHANGE) && OidIsValid(pkeyIndex) && !pkdeferrable)
 		relation->rd_replidindex = pkeyIndex;
 	else if (replident == REPLICA_IDENTITY_INDEX && OidIsValid(candidateIndex))
 		relation->rd_replidindex = candidateIndex;
