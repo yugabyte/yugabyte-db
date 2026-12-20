@@ -137,13 +137,14 @@ public class BackupAndRestoreHandler {
 
   public YBATask createBackup(UUID cUUID, BackupCreateSpec spec) {
     Customer.getOrNotFound(cUUID);
-    if (spec.getBackupType() == BackupScheduleTableType.BackupScheduleTableTypeREDIS) {
-      throw new PlatformServiceException(BAD_REQUEST, "A backup of REDIS tables can't be taken");
+    if (spec.getUniverseUuid() == null
+        || spec.getStorageConfigUuid() == null
+        || spec.getBackupType() == null) {
+      throw new PlatformServiceException(
+          BAD_REQUEST, "universe_uuid, storage_config_uuid and backup_type are required");
     }
-    if (spec.getKeyspaces() != null
-        && spec.getKeyspaces().stream().anyMatch(k -> StringUtils.isEmpty(k.getKeyspace()))) {
-      throw new PlatformServiceException(BAD_REQUEST, "Every keyspaces entry needs its keyspace");
-    }
+    BackupScheduleHandler.checkNewBackupType(spec.getBackupType());
+    BackupScheduleHandler.checkKeyspaces(spec.getKeyspaces());
     Universe universe = Universe.getOrNotFound(spec.getUniverseUuid(), cUUID);
     StorageConfigHandler.getActiveOrThrow(cUUID, spec.getStorageConfigUuid());
     if ("false".equalsIgnoreCase(universe.getConfig().get(Universe.TAKE_BACKUPS))) {
@@ -348,6 +349,8 @@ public class BackupAndRestoreHandler {
         .flatMap(
             uuid ->
                 TaskInfo.findIncompleteDeleteBackupTasks(backup.getCustomerUUID(), uuid).stream())
+        // A subtask, such as a universe destroy's, has no CustomerTask that the task API knows.
+        .filter(task -> task.getParentUuid() == null)
         .findFirst();
   }
 

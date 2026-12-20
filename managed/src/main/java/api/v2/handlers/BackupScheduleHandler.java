@@ -486,16 +486,10 @@ public class BackupScheduleHandler {
       throw badRequest(
           "name, universe_uuid, storage_config_uuid, backup_type and frequency are required");
     }
-    if (!edit && spec.getBackupType() == BackupScheduleTableType.BackupScheduleTableTypeREDIS) {
-      throw badRequest("backup_type must be YSQL or YCQL");
+    if (!edit) {
+      checkNewBackupType(spec.getBackupType());
     }
-    if (spec.getKeyspaces() != null) {
-      for (BackupScheduleKeyspace keyspace : spec.getKeyspaces()) {
-        if (StringUtils.isBlank(keyspace.getKeyspace())) {
-          throw badRequest("Each keyspaces entry needs its keyspace");
-        }
-      }
-    }
+    checkKeyspaces(spec.getKeyspaces());
     if (spec.getFrequency() instanceof BackupScheduleIntervalFrequency interval) {
       checkDuration("frequency.interval", interval.getInterval());
     } else if (spec.getFrequency() instanceof BackupScheduleCronFrequency cron) {
@@ -508,6 +502,24 @@ public class BackupScheduleHandler {
     }
     if (spec.getRetention() != null) {
       checkDuration("retention", spec.getRetention());
+    }
+  }
+
+  /** A backup type a new backup or schedule can have: YSQL or YCQL, not REDIS. */
+  static void checkNewBackupType(BackupScheduleTableType type) {
+    if (type == BackupScheduleTableType.BackupScheduleTableTypeREDIS) {
+      throw badRequest("backup_type must be YSQL or YCQL");
+    }
+  }
+
+  /** The keyspaces of a backup or schedule spec: each names its keyspace. */
+  static void checkKeyspaces(@Nullable List<BackupScheduleKeyspace> keyspaces) {
+    if (keyspaces != null) {
+      for (BackupScheduleKeyspace keyspace : keyspaces) {
+        if (StringUtils.isBlank(keyspace.getKeyspace())) {
+          throw badRequest("Each keyspaces entry needs its keyspace");
+        }
+      }
     }
   }
 

@@ -6,6 +6,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -430,6 +431,8 @@ public class BackupApiTest extends FakeDBApplication {
                 createSpec().backupType(BackupScheduleTableType.BackupScheduleTableTypeREDIS), 400)
             .getCode());
     createError(createSpec().keyspaces(List.of(new BackupScheduleKeyspace())), 400);
+    createError(createSpec().keyspaces(List.of(new BackupScheduleKeyspace().keyspace(" "))), 400);
+    createError(createSpec().backupType(null), 400);
     createError(
         createSpec()
             .retention(new BackupScheduleDuration().amount(1L).unit(TimeUnitType.NANOSECONDS)),
@@ -703,6 +706,20 @@ public class BackupApiTest extends FakeDBApplication {
                 customer.getUuid(), overridden.getBackupUUID(), override.getConfigUUID(), null)
             .getTaskUuid());
     verify(mockBackupHelper, never()).submitDeleteBackupTask(any(), any(), anyBoolean(), any());
+
+    // Not a universe destroy's subtask, which the task API doesn't know: this delete submits its
+    // own task.
+    when(mockBackupHelper.submitDeleteBackupTask(any(), any(), anyBoolean(), any()))
+        .thenReturn(UUID.randomUUID());
+    com.yugabyte.yw.models.Backup destroying =
+        completed(fullBackup(customer, universe.getUniverseUUID(), now));
+    UUID subtask = deleteTaskOf(destroying, TaskType.DeleteBackupYb, null);
+    TaskInfo subtaskInfo = TaskInfo.getOrBadRequest(subtask);
+    subtaskInfo.setParentUuid(buildTaskInfo(null, TaskType.DestroyUniverse));
+    subtaskInfo.save();
+    assertNotEquals(
+        subtask,
+        api.deleteBackup(customer.getUuid(), destroying.getBackupUUID(), null, null).getTaskUuid());
 
     // Once a task has queued it, there is no task to return.
     com.yugabyte.yw.models.Backup queued =
