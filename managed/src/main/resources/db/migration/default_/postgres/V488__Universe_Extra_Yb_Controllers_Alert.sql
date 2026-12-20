@@ -20,4 +20,5 @@ select
   true
 from customer;
 
-select create_universe_alert_definitions('Extra YB-Controller processes are running in the universe');
+select create_universe_alert_definitions(
+  'Extra YB-Controller processes are running in the universe', 'VM');

@@ -2245,6 +2245,7 @@ templates:
 
   UNIVERSE_EXTRA_YB_CONTROLLERS_RUNNING:
     name: Extra YB-Controller processes are running in the universe
+    universeType: VM
     description: Found more than one yb-controller-server process running on a node
     queryTemplate: count by (universe_uuid) (last_over_time(yb_node_controller_process_count{universe_uuid="__universeUuid__"}[1m]) > 1)
       {{ query_condition }} {{ query_threshold }}

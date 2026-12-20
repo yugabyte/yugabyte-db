@@ -33,10 +33,11 @@ import org.junit.Test;
 public class V488__Universe_Extra_Yb_Controllers_AlertTest extends FakeDBApplication {
 
   @Test
-  public void testTemplateDefaultsWithDefinitionsOnAllUniverses() throws Exception {
+  public void testTemplateDefaultsWithDefinitionsOnVmUniversesOnly() throws Exception {
     Customer customer = ModelFactory.testCustomer();
     Universe vm = ModelFactory.createUniverse("vm", customer.getId());
-    Universe k8s = ModelFactory.createUniverse("k8s", customer.getId(), CloudType.kubernetes);
+    // The check doesn't run on Kubernetes, where YBC has its own container.
+    ModelFactory.createUniverse("k8s", customer.getId(), CloudType.kubernetes);
 
     runMigration();
 
@@ -77,8 +78,7 @@ public class V488__Universe_Extra_Yb_Controllers_AlertTest extends FakeDBApplica
             .stream()
             .map(d -> d.getLabelValue(KnownAlertLabels.UNIVERSE_UUID))
             .collect(Collectors.toSet());
-    assertEquals(
-        Set.of(vm.getUniverseUUID().toString(), k8s.getUniverseUUID().toString()), universes);
+    assertEquals(Set.of(vm.getUniverseUUID().toString()), universes);
   }
 
   private static void runMigration() throws Exception {
