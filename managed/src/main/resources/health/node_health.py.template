@@ -253,6 +253,9 @@ YB_NODE_CLOCK_SKEW_CHECK = MetricDefinition(
 YB_NODE_CONTROLLER_CHECK = MetricDefinition(
     "yb_node_controller_check",
     "YB-Controller server check")
+YB_NODE_CONTROLLER_PROCESS_COUNT = MetricDefinition(
+    "yb_node_controller_process_count",
+    "Number of yb-controller-server processes running on the node")
 YB_NODE_CLOCK_DRIFT_CHECK = MetricDefinition(
     "yb_node_clock_drift_check_ms",
     "Time Drift between nodes within limits",
@@ -621,6 +624,35 @@ def check_output(cmd, env, success_statuses=[0]):
 
 def wrap_command(command_str):
     return "timeout {} bash -c 'set -o pipefail; {}'".format(CMD_TIMEOUT_SEC, command_str)
+
+
+def list_yb_controller_processes(proc_root="/proc", uid=None):
+    """Returns (pid, command line) of this user's yb-controller-server processes, sorted by pid.
+
+    Matches on argv[0], so a controller started from any path counts, and skips the --only_bind
+    run of yb-bind_check, which exits on its own. Only this user's processes count: SO_REUSEPORT
+    lets only sockets of the same effective UID share a port, so another user's controller cannot
+    split this one's connections.
+    """
+    if uid is None:
+        uid = os.getuid()
+    processes = []
+    for entry in os.listdir(proc_root):
+        if not entry.isdigit():
+            continue
+        pid_dir = os.path.join(proc_root, entry)
+        try:
+            if os.stat(pid_dir).st_uid != uid:
+                continue
+            with open(os.path.join(pid_dir, "cmdline"), "rb") as f:
+                args = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+        except (IOError, OSError):
+            # The process exited during the scan.
+            continue
+        if not args or os.path.basename(args[0]) != YB_CONTROLLER or "--only_bind" in args:
+            continue
+        processes.append((int(entry), " ".join(args)))
+    return sorted(processes)
 
 
 def check_for_errors(str):
@@ -2081,6 +2113,34 @@ class NodeChecker():
         has_errors = len(errors) > 0
         metric.add_value(0 if has_errors else 1)
         return e.fill_and_return_entry(errors, has_error=has_errors, metrics=[metric])
+
+    def check_yb_controller_process_count(self):
+        # On a YBC without the exclusive port bind (PLAT-23736), two yb-controller-server processes
+        # share the YBC port and split connections between them: backup polls that reach the one
+        # without the task fail with NOT_FOUND, while the ping check above keeps passing.
+        e = self._new_entry("YB-Controller process count check")
+        metric = Metric.from_definition(YB_NODE_CONTROLLER_PROCESS_COUNT)
+        processes = list_yb_controller_processes()
+        metric.add_value(len(processes))
+        details = []
+        has_error = len(processes) > 1
+        if has_error:
+            details.append(
+                "{} yb-controller-server processes are running, expected one. The extra ones "
+                "run outside YBA's control, often an old binary left after a YBC upgrade (its exe "
+                "shows (deleted)). Stop them: a YBC without exclusive port binding shares its "
+                "port with them, and backups then fail with NOT_FOUND.".format(len(processes)))
+            for pid, cmdline in processes:
+                start = self._check_output("ps -o lstart= -p {}".format(pid)).strip()
+                if check_for_errors(start):
+                    # The process exited after the scan.
+                    start = "unknown"
+                try:
+                    exe = os.readlink("/proc/{}/exe".format(pid))
+                except (IOError, OSError):
+                    exe = "unknown"
+                details.append("pid {}, started {}, exe {}: {}".format(pid, start, exe, cmdline))
+        return e.fill_and_return_entry(details, has_error=has_error, metrics=[metric])
 
     def check_yb_node_clock_drift(self):
         e = self._new_entry("Node Clock Drift")
@@ -3742,6 +3802,13 @@ def main():
             coordinator.add_check(checker, "check_ysql_cgroup_memory_usage")
         if n.is_ybc_enabled:
             coordinator.add_check(checker, "check_yb_controller_availability", max_tries=3)
+            # HealthChecker stores this metric from every report, so the per-minute node_exporter
+            # collection must not publish it as well. Not on Kubernetes, where YBC runs in its own
+            # container, out of this /proc. A failed check is retried once, at least 30 s later,
+            # which outlasts a YBC's bind retry (PLAT-23736), so a duplicate about to exit is not
+            # reported.
+            if not args.metrics_only and not n.is_k8s:
+                coordinator.add_check(checker, "check_yb_controller_process_count")
             coordinator.add_check(checker, "check_process_stats", YB_CONTROLLER)
         coordinator.add_check(checker, "check_process_stats", POSTMASTER)
         coordinator.add_check(checker, "check_process_stats", TSERVER)
