@@ -30,6 +30,7 @@ import com.yugabyte.replication.LogSequenceNumber;
 import com.yugabyte.replication.PGReplicationConnection;
 import com.yugabyte.replication.PGReplicationStream;
 import com.yugabyte.util.PSQLException;
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
@@ -8758,6 +8759,125 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
 
     stream.close();
     conn.close();
+  }
+
+  /**
+   * cdcsdk_update_restart_time_when_nothing_to_stream is a runtime flag. Turned off on a live
+   * stream, the virtual WAL stops sending its safe time and stops dropping late records below it,
+   * so keepalives fall back to sentPtr - 1 at once and the walsender keeps streaming. Turned back
+   * on, keepalives follow the safe time again.
+   */
+  @Test
+  public void testHybridTimeKeepaliveWithSafeTimeFlagFlipped() throws Exception {
+    final String slotName = "keepalive_flip_ht_slot";
+    final String flag = "cdcsdk_update_restart_time_when_nothing_to_stream";
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t_keepalive_flip (a int PRIMARY KEY, b text)");
+      // pgoutput does not support YB's default replica identity, CHANGE.
+      stmt.execute("ALTER TABLE t_keepalive_flip REPLICA IDENTITY DEFAULT");
+      stmt.execute("CREATE PUBLICATION pub_keepalive_flip FOR TABLE t_keepalive_flip");
+      stmt.execute("SELECT pg_create_logical_replication_slot("
+          + "'" + slotName + "', 'pgoutput', false, false, false, 'HYBRID_TIME')");
+      stmt.execute("INSERT INTO t_keepalive_flip VALUES (1, 'on')");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    try (Statement stmt = conn.createStatement()) {
+      // The walsender pings every wal_sender_timeout / 2 without a reply from the client.
+      stmt.execute("SET wal_sender_timeout = 2000");
+    }
+    PGReplicationStream stream = conn.unwrap(PGConnection.class).getReplicationAPI()
+        .replicationStream()
+        .logical()
+        .withSlotName(slotName)
+        .withStartPosition(LogSequenceNumber.valueOf(0L))
+        .withSlotOption("proto_version", 1)
+        .withSlotOption("publication_names", "pub_keepalive_flip")
+        .withStatusInterval(60, TimeUnit.SECONDS)
+        .start();
+    try {
+      // BEGIN, RELATION, INSERT, COMMIT.
+      receiveMessage(stream, 4);
+      long safeTimePosition = waitForKeepalivePast(stream, publisherHybridTime());
+
+      for (HostAndPort tServer : miniCluster.getTabletServers().keySet()) {
+        setServerFlag(tServer, flag, "false");
+      }
+      // Nothing was sent after the first transaction, so sentPtr - 1 is below the safe time.
+      long deadline = System.currentTimeMillis() + 10_000L * kMultiplier;
+      while (lastKeepalivePosition(stream) >= safeTimePosition) {
+        assertTrue(String.format("keepalives still at %d, not below the safe time position %d, "
+                                 + "with %s off",
+                                 lastKeepalivePosition(stream), safeTimePosition, flag),
+                   System.currentTimeMillis() < deadline);
+        assertNull("nothing was written", stream.readPending());
+        Thread.sleep(100);
+      }
+      insertAndReadTransaction(stream, 2, "off");
+
+      for (HostAndPort tServer : miniCluster.getTabletServers().keySet()) {
+        setServerFlag(tServer, flag, "true");
+      }
+      long keepalive = waitForKeepalivePast(stream, publisherHybridTime());
+      long beginLsn = insertAndReadTransaction(stream, 3, "on again");
+      assertTrue(String.format("BEGIN at %d is not past the keepalive at %d",
+                               beginLsn, keepalive),
+                 beginLsn > keepalive);
+    } finally {
+      for (HostAndPort tServer : miniCluster.getTabletServers().keySet()) {
+        setServerFlag(tServer, flag, "true");
+      }
+      stream.close();
+      conn.close();
+    }
+  }
+
+  private long publisherHybridTime() throws Exception {
+    try (Statement stmt = connection.createStatement();
+         ResultSet rs = stmt.executeQuery("SELECT yb_get_current_hybrid_time_lsn()")) {
+      assertTrue(rs.next());
+      return rs.getLong(1);
+    }
+  }
+
+  // getLastReceiveLSN() never goes back, so it can't show a keepalive falling back; the driver
+  // keeps the last position the server sent only in a private field.
+  private static long lastKeepalivePosition(PGReplicationStream stream) throws Exception {
+    Field field = stream.getClass().getDeclaredField("lastServerLSN");
+    field.setAccessible(true);
+    return ((LogSequenceNumber) field.get(stream)).asLong();
+  }
+
+  // Waits, with nothing written, for a keepalive past the given position and returns it.
+  private static long waitForKeepalivePast(PGReplicationStream stream, long position)
+      throws Exception {
+    long deadline = System.currentTimeMillis() + 10_000L * kMultiplier;
+    while (true) {
+      assertNull("nothing was written", stream.readPending());
+      long keepalive = lastKeepalivePosition(stream);
+      if (keepalive > position) {
+        return keepalive;
+      }
+      assertTrue(String.format("keepalives did not pass %d: at %d", position, keepalive),
+                 System.currentTimeMillis() < deadline);
+      Thread.sleep(100);
+    }
+  }
+
+  // Inserts a row into t_keepalive_flip and reads its BEGIN, INSERT and COMMIT; returns the
+  // BEGIN's LSN.
+  private long insertAndReadTransaction(PGReplicationStream stream, int key, String value)
+      throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute(String.format("INSERT INTO t_keepalive_flip VALUES (%d, '%s')", key, value));
+    }
+    ByteBuffer begin = readReplying(stream);
+    assertEquals('B', (char) begin.array()[begin.arrayOffset()]);
+    long beginLsn = stream.getLastReceiveLSN().asLong();
+    readReplying(stream);
+    ByteBuffer commit = readReplying(stream);
+    assertEquals('C', (char) commit.array()[commit.arrayOffset()]);
+    return beginLsn;
   }
 
   // Reads the next message, replying while it waits: with the short wal_sender_timeout above,
