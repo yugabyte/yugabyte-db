@@ -1146,13 +1146,24 @@ GetAllPublicationRelations(Oid pubid, char relkind, bool pubviaroot)
 
 		if (IsYugaByteEnabled())
 		{
-			Relation	rel;
+			bool		publishable;
 
-			rel = table_open(relid, AccessShareLock);
-			if (yb_is_publishable_relation(rel) &&
-				!list_member_oid(exceptlist, relid))
+			publishable = (is_publishable_class(relid, relForm) &&
+						   !yb_is_internal_table_to_be_excluded_from_cdc(relid) &&
+						   !list_member_oid(exceptlist, relid));
+
+			if (publishable && !yb_cdcsdk_stream_tables_without_primary_key)
+			{
+				Relation	rel = try_table_open(relid, AccessShareLock);
+
+				/* NULL if a concurrent DROP TABLE deleted the table. */
+				publishable = (rel != NULL && YBRelationHasPrimaryKey(rel));
+				if (rel != NULL)
+					table_close(rel, AccessShareLock);
+			}
+
+			if (publishable)
 				result = lappend_oid(result, relid);
-			table_close(rel, AccessShareLock);
 
 			/* Skip the below is_publishable_class call. */
 			continue;
@@ -2053,6 +2064,9 @@ yb_log_unsupported_publication_relations(void)
 	TableScanDesc scan;
 	HeapTuple	tuple;
 
+	if (yb_cdcsdk_stream_tables_without_primary_key)
+		return;
+
 	classRel = table_open(RelationRelationId, AccessShareLock);
 
 	ScanKeyInit(&key[0],
@@ -2068,11 +2082,16 @@ yb_log_unsupported_publication_relations(void)
 		Oid			relid = relForm->oid;
 		Relation	rel;
 
-		rel = table_open(relid, AccessShareLock);
+		if (!is_publishable_class(relid, relForm) ||
+			yb_is_internal_table_to_be_excluded_from_cdc(relid))
+			continue;
 
-		if (is_publishable_class(RelationGetRelid(rel), relForm) &&
-			!yb_cdcsdk_stream_tables_without_primary_key &&
-			!YBRelationHasPrimaryKey(rel))
+		/* NULL if a concurrent DROP TABLE deleted this table. */
+		rel = try_table_open(relid, AccessShareLock);
+		if (rel == NULL)
+			continue;
+
+		if (!YBRelationHasPrimaryKey(rel))
 		{
 			ereport(NOTICE,
 					(errmsg("tables without primary key will be skipped")));
