@@ -7,7 +7,6 @@ import static play.mvc.Http.Status.CONFLICT;
 import static play.mvc.Http.Status.NOT_FOUND;
 
 import api.v2.mappers.BackupScheduleMapper;
-import api.v2.mappers.StorageConfigMapper;
 import api.v2.models.BackupSchedule;
 import api.v2.models.BackupScheduleApiFilter;
 import api.v2.models.BackupScheduleCronFrequency;
@@ -40,8 +39,6 @@ import com.yugabyte.yw.models.Schedule;
 import com.yugabyte.yw.models.ScheduleTask;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
-import com.yugabyte.yw.models.configs.CustomerConfig;
-import com.yugabyte.yw.models.configs.CustomerConfig.ConfigType;
 import com.yugabyte.yw.models.helpers.CommonUtils;
 import com.yugabyte.yw.models.helpers.TaskType;
 import io.ebean.DB;
@@ -131,23 +128,7 @@ public class BackupScheduleHandler {
     Customer customer = Customer.getOrNotFound(cUUID);
     checkSpec(spec, false);
     Universe universe = Universe.getOrNotFound(spec.getUniverseUuid(), cUUID);
-    CustomerConfig storageConfig = CustomerConfig.get(cUUID, spec.getStorageConfigUuid());
-    if (storageConfig == null || storageConfig.getType() != ConfigType.STORAGE) {
-      throw new PlatformServiceException(
-          NOT_FOUND, "No storage configuration with UUID " + spec.getStorageConfigUuid());
-    }
-    if (!storageConfig.isActive()) {
-      ObjectNode error = Json.newObject();
-      error.put("code", STORAGE_CONFIG_NOT_ACTIVE);
-      error.put(
-          "message",
-          String.format(
-              "Storage configuration %s is %s, not ACTIVE",
-              storageConfig.getConfigUUID(),
-              StorageConfigMapper.INSTANCE.toStorageConfigInfo(storageConfig).getState()));
-      error.put("storage_config_uuid", storageConfig.getConfigUUID().toString());
-      throw new PlatformServiceException(CONFLICT, error);
-    }
+    StorageConfigHandler.getActiveOrThrow(cUUID, spec.getStorageConfigUuid());
     BackupRequestParams params = BackupScheduleMapper.toBackupRequestParams(cUUID, spec);
     // Frequencies, cron, incremental and point-in-time rules; no I/O.
     params.validateScheduleParams(backupHelper, universe);

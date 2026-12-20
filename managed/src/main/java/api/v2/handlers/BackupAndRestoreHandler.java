@@ -50,7 +50,6 @@ import com.yugabyte.yw.models.RestoreKeyspace;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.configs.CustomerConfig;
-import com.yugabyte.yw.models.configs.CustomerConfig.ConfigType;
 import com.yugabyte.yw.models.filters.BackupFilter;
 import com.yugabyte.yw.models.filters.RestoreFilter;
 import com.yugabyte.yw.models.paging.BackupPagedApiResponse;
@@ -146,19 +145,7 @@ public class BackupAndRestoreHandler {
       throw new PlatformServiceException(BAD_REQUEST, "Every keyspaces entry needs its keyspace");
     }
     Universe universe = Universe.getOrNotFound(spec.getUniverseUuid(), cUUID);
-    CustomerConfig storageConfig = CustomerConfig.get(cUUID, spec.getStorageConfigUuid());
-    if (storageConfig == null || storageConfig.getType() != ConfigType.STORAGE) {
-      throw new PlatformServiceException(
-          NOT_FOUND, "No storage configuration with UUID " + spec.getStorageConfigUuid());
-    }
-    if (!storageConfig.isActive()) {
-      throw error(
-          CONFLICT,
-          STORAGE_CONFIG_NOT_ACTIVE,
-          "Storage configuration " + storageConfig.getConfigUUID() + " is not ACTIVE",
-          "storage_config_uuid",
-          storageConfig.getConfigUUID());
-    }
+    StorageConfigHandler.getActiveOrThrow(cUUID, spec.getStorageConfigUuid());
     if ("false".equalsIgnoreCase(universe.getConfig().get(Universe.TAKE_BACKUPS))) {
       throw error(
           UNPROCESSABLE_ENTITY,
@@ -331,22 +318,10 @@ public class BackupAndRestoreHandler {
     return new YBATask().taskUuid(taskUUID).resourceUuid(bUUID);
   }
 
-  /** As v1 edit backup checks the storage config it assigns. */
+  /** As v1 edit backup checks the storage config it assigns: existing, ACTIVE, of its type. */
   private static void checkStorageConfigOverride(
       UUID cUUID, Backup backup, UUID storageConfigUUID) {
-    CustomerConfig override = CustomerConfig.get(cUUID, storageConfigUUID);
-    if (override == null || override.getType() != ConfigType.STORAGE) {
-      throw new PlatformServiceException(
-          NOT_FOUND, "No storage configuration with UUID " + storageConfigUUID);
-    }
-    if (!override.isActive()) {
-      throw error(
-          CONFLICT,
-          STORAGE_CONFIG_NOT_ACTIVE,
-          "Storage configuration " + storageConfigUUID + " is not ACTIVE",
-          "storage_config_uuid",
-          storageConfigUUID);
-    }
+    CustomerConfig override = StorageConfigHandler.getActiveOrThrow(cUUID, storageConfigUUID);
     StorageConfigType backupType = backup.getBackupInfo().storageConfigType;
     if (backupType != null && !backupType.name().equals(override.getName())) {
       throw error(
