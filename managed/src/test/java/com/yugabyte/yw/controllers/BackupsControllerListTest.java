@@ -39,8 +39,8 @@ import play.mvc.Result;
 
 /**
  * The v1 response fields that {@code BackupUtil} computes: the chain and existence fields of the
- * paged backup list, the universe fields of the paged restore list, and storage location masking
- * in get and in a universe's backup list.
+ * paged backup list, the universe fields of the paged restore list, and storage location masking in
+ * get and in a universe's backup list.
  */
 public class BackupsControllerListTest extends FakeDBApplication {
 
