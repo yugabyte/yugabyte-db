@@ -190,7 +190,7 @@
       '202':
         $ref: "../components/responses/YBATaskResp.yaml"
       '400':
-        description: 'Invalid input, such as a REDIS backup_type or a keyspaces entry without its keyspace'
+        description: 'Invalid input, such as a REDIS backup_type, a keyspaces entry without its keyspace, or a retention that isn''t a whole number of milliseconds fitting in 64 bits'
       '401':
         description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no backup permission on the universe'
       '404':

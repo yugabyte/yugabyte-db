@@ -430,6 +430,15 @@ public class BackupApiTest extends FakeDBApplication {
                 createSpec().backupType(BackupScheduleTableType.BackupScheduleTableTypeREDIS), 400)
             .getCode());
     createError(createSpec().keyspaces(List.of(new BackupScheduleKeyspace())), 400);
+    createError(
+        createSpec()
+            .retention(new BackupScheduleDuration().amount(1L).unit(TimeUnitType.NANOSECONDS)),
+        400);
+    createError(
+        createSpec()
+            .retention(
+                new BackupScheduleDuration().amount(Long.MAX_VALUE).unit(TimeUnitType.YEARS)),
+        400);
     createError(createSpec().universeUuid(UUID.randomUUID()), 404);
     Customer other = ModelFactory.testCustomer("other-customer");
     Universe otherUniverse = ModelFactory.createUniverse("other-universe", other.getId());
@@ -674,14 +683,24 @@ public class BackupApiTest extends FakeDBApplication {
     assertEquals(BackupAndRestoreHandler.BACKUP_DELETING, error.get("code").asText());
     assertEquals(queueing.toString(), error.get("task_uuid").asText());
 
-    // The garbage collector's v1 delete task of an expired backup, with its override.
-    com.yugabyte.yw.models.Backup expired =
+    // v1 delete's task, which carries no override.
+    com.yugabyte.yw.models.Backup v1Deleting =
         completed(fullBackup(customer, universe.getUniverseUUID(), now));
-    UUID collecting = deleteTaskOf(expired, TaskType.DeleteBackup, override.getConfigUUID());
+    UUID v1Task = deleteTaskOf(v1Deleting, TaskType.DeleteBackup, null);
     assertEquals(
-        collecting,
+        v1Task,
+        api.deleteBackup(customer.getUuid(), v1Deleting.getBackupUUID(), null, null).getTaskUuid());
+    // v1 deleteYb writes its override into the backup and submits the task without it.
+    com.yugabyte.yw.models.Backup overridden =
+        completed(fullBackup(customer, universe.getUniverseUUID(), now));
+    BackupTableParams info = overridden.getBackupInfo();
+    info.storageConfigUUID = override.getConfigUUID();
+    overridden.updateBackupInfo(info);
+    UUID v1YbTask = deleteTaskOf(overridden, TaskType.DeleteBackupYb, null);
+    assertEquals(
+        v1YbTask,
         api.deleteBackup(
-                customer.getUuid(), expired.getBackupUUID(), override.getConfigUUID(), null)
+                customer.getUuid(), overridden.getBackupUUID(), override.getConfigUUID(), null)
             .getTaskUuid());
     verify(mockBackupHelper, never()).submitDeleteBackupTask(any(), any(), anyBoolean(), any());
 

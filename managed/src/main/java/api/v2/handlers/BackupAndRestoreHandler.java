@@ -205,6 +205,9 @@ public class BackupAndRestoreHandler {
     if (spec.getBaseBackupUuid() != null) {
       checkBaseBackup(cUUID, spec);
     }
+    if (spec.getRetention() != null) {
+      BackupScheduleHandler.checkDuration("retention", spec.getRetention());
+    }
     BackupRequestParams params = BackupMapper.toBackupRequestParams(cUUID, spec);
     // The task creates the backup with this UUID, so that the response can name it.
     params.newBackupUUID = UUID.randomUUID();
@@ -249,13 +252,18 @@ public class BackupAndRestoreHandler {
       checkStorageConfigOverride(cUUID, backup, storageConfigUUID);
     }
     // A repeated delete gets the task still queueing the backup for deletion, unless it asks for
-    // another storage config than that task deletes the files with.
+    // another storage config than that task deletes the files with: the task's override, or else
+    // the backup's own, into which v1 deleteYb writes its override before submitting the task.
     Optional<TaskInfo> queueing = incompleteDeleteTask(backup);
     if (queueing.isPresent()) {
       JsonNode queueingConfig = queueing.get().getTaskParams().get("storageConfigUUID");
-      String queueingOverride =
-          queueingConfig == null || queueingConfig.isNull() ? null : queueingConfig.asText();
-      if (!Objects.equals(queueingOverride, Objects.toString(storageConfigUUID, null))) {
+      UUID deletingWith =
+          queueingConfig == null || queueingConfig.isNull()
+              ? backup.getStorageConfigUUID()
+              : UUID.fromString(queueingConfig.asText());
+      UUID requested =
+          storageConfigUUID != null ? storageConfigUUID : backup.getStorageConfigUUID();
+      if (!Objects.equals(deletingWith, requested)) {
         throw error(
             CONFLICT,
             BACKUP_DELETING,

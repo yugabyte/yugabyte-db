@@ -530,7 +530,7 @@ public class BackupScheduleHandler {
     }
   }
 
-  private static void checkDuration(String field, BackupScheduleDuration duration) {
+  static void checkDuration(String field, BackupScheduleDuration duration) {
     if (duration == null || duration.getAmount() == null || duration.getUnit() == null) {
       throw badRequest(field + " needs an amount and a unit");
     }
