@@ -1104,6 +1104,12 @@ public class Backup extends Model {
    */
   public static List<Backup> fetchAllBackupsByBaseBackupUUID(
       UUID customerUUID, UUID baseBackupUUID, @Nullable BackupState state) {
+    return fetchAllBackupsByBaseBackupUUID(customerUUID, baseBackupUUID, state, 0 /* no limit */);
+  }
+
+  /** The newest {@code limit} backups of a chain, newest first; {@code limit} 0 for all of them. */
+  public static List<Backup> fetchAllBackupsByBaseBackupUUID(
+      UUID customerUUID, UUID baseBackupUUID, @Nullable BackupState state, int limit) {
     ExpressionList<Backup> query =
         find.query()
             .where()
@@ -1112,20 +1118,7 @@ public class Backup extends Model {
     if (state != null) {
       query.eq("state", state);
     }
-    return query.orderBy().desc("create_time").findList();
-  }
-
-  /** The newest {@code limit} backups of a chain, newest first. */
-  public static List<Backup> fetchLatestBackupsInChain(
-      UUID customerUUID, UUID baseBackupUUID, int limit) {
-    return find.query()
-        .where()
-        .eq("customer_uuid", customerUUID)
-        .eq("base_backup_uuid", baseBackupUUID)
-        .orderBy()
-        .desc("create_time")
-        .setMaxRows(limit)
-        .findList();
+    return query.orderBy().desc("create_time").setMaxRows(limit).findList();
   }
 
   /**

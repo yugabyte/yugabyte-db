@@ -364,7 +364,8 @@ public class BackupUtil {
     // The list endpoints map every row through here: read only the newest backup of the chain and
     // whether there is a second, not the whole chain.
     List<Backup> backupChain =
-        Backup.fetchLatestBackupsInChain(backup.getCustomerUUID(), backup.getBaseBackupUUID(), 2);
+        Backup.fetchAllBackupsByBaseBackupUUID(
+            backup.getCustomerUUID(), backup.getBaseBackupUUID(), null /* state */, 2);
     Date lastIncrementDate = null;
     boolean hasIncrements = false;
     BackupState lastBackupState = BackupState.Completed;
