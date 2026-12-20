@@ -280,6 +280,10 @@ paths:
         task hasn''t
 
         unhidden) isn''t returned, even though the list returns it with show_hidden.
+        Nor is a row an
+
+        older restore task left in the backup table, which isn''t a backup and no
+        v2 list returns.
 
         '
       tags:
@@ -292,8 +296,8 @@ paths:
             the caller's customer, or the caller's role has no read permission on
             the customer
         '404':
-          description: The customer has no backup with this UUID, or the backup is
-            hidden
+          description: The customer has no backup with this UUID, the backup is hidden,
+            or the UUID is of a row an older restore task left in the backup table
         '500':
           description: Server error
       security:

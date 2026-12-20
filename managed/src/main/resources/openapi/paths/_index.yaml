@@ -186,7 +186,8 @@
       Returns a full or incremental backup: what it backs up, where, and its state. A backup that
       is still running is returned too; its state shows when it finishes. info.task_uuid is the
       task that took the backup. A hidden backup (an xCluster bootstrap backup its task hasn't
-      unhidden) isn't returned, even though the list returns it with show_hidden.
+      unhidden) isn't returned, even though the list returns it with show_hidden. Nor is a row an
+      older restore task left in the backup table, which isn't a backup and no v2 list returns.
     tags:
       - Backup and Restore
     responses:
@@ -195,7 +196,7 @@
       '401':
         description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no read permission on the customer'
       '404':
-        description: 'The customer has no backup with this UUID, or the backup is hidden'
+        description: 'The customer has no backup with this UUID, the backup is hidden, or the UUID is of a row an older restore task left in the backup table'
       '500':
         description: Server error
     security:

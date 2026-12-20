@@ -18,6 +18,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.collect.BiMap;
 import com.google.common.collect.HashBiMap;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Iterables;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcBackupUtil;
@@ -59,6 +60,7 @@ import com.yugabyte.yw.models.helpers.KnownAlertLabels;
 import com.yugabyte.yw.models.helpers.PlatformMetrics;
 import com.yugabyte.yw.models.helpers.TaskType;
 import io.ebean.DB;
+import io.ebean.ExpressionList;
 import io.ebean.SqlRow;
 import io.swagger.annotations.ApiModelProperty;
 import java.time.Duration;
@@ -413,13 +415,10 @@ public class BackupUtil {
     if (configUUIDs.isEmpty()) {
       return Collections.emptySet();
     }
-    return new HashSet<>(
-        CustomerConfig.find
-            .query()
-            .where()
-            .eq("customer_uuid", customerUUID)
-            .idIn(configUUIDs)
-            .findIds());
+    ExpressionList<CustomerConfig> query =
+        CustomerConfig.find.query().where().eq("customer_uuid", customerUUID);
+    CommonUtils.appendInClause(query, "configUUID", configUUIDs);
+    return new HashSet<>(query.findIds());
   }
 
   /** Puts the newest backup of each chain of the backups, and the chain's size, by base UUID. */
@@ -430,34 +429,32 @@ public class BackupUtil {
       Map<UUID, Long> chainSizes) {
     Set<UUID> baseUUIDs =
         backups.stream().map(Backup::getBaseBackupUUID).collect(Collectors.toSet());
-    // The window counts the whole chain: it runs before DISTINCT ON keeps the newest row.
-    List<SqlRow> rows =
-        DB.sqlQuery(
-                "select distinct on (base_backup_uuid) base_backup_uuid, backup_uuid,"
-                    + " count(*) over (partition by base_backup_uuid) as chain_size"
-                    + " from backup where customer_uuid = :customerUUID"
-                    + " and base_backup_uuid in (:baseUUIDs)"
-                    + " order by base_backup_uuid, create_time desc")
-            .setParameter("customerUUID", customerUUID)
-            .setParameter("baseUUIDs", baseUUIDs)
-            .findList();
     Map<UUID, UUID> headUUIDs = new HashMap<>();
-    for (SqlRow row : rows) {
-      UUID baseUUID = row.getUUID("base_backup_uuid");
-      headUUIDs.put(row.getUUID("backup_uuid"), baseUUID);
-      chainSizes.put(baseUUID, row.getLong("chain_size"));
+    for (List<UUID> batch : Iterables.partition(baseUUIDs, CommonUtils.DB_MAX_IN_CLAUSE_ITEMS)) {
+      // The window counts the whole chain: it runs before DISTINCT ON keeps the newest row.
+      List<SqlRow> rows =
+          DB.sqlQuery(
+                  "select distinct on (base_backup_uuid) base_backup_uuid, backup_uuid,"
+                      + " count(*) over (partition by base_backup_uuid) as chain_size"
+                      + " from backup where customer_uuid = :customerUUID"
+                      + " and base_backup_uuid in (:baseUUIDs)"
+                      + " order by base_backup_uuid, create_time desc")
+              .setParameter("customerUUID", customerUUID)
+              .setParameter("baseUUIDs", batch)
+              .findList();
+      for (SqlRow row : rows) {
+        UUID baseUUID = row.getUUID("base_backup_uuid");
+        headUUIDs.put(row.getUUID("backup_uuid"), baseUUID);
+        chainSizes.put(baseUUID, row.getLong("chain_size"));
+      }
     }
     if (headUUIDs.isEmpty()) {
       return;
     }
     // Loaded through Ebean for the state, which the column stores by its @EnumValue name.
-    Backup.find
-        .query()
-        .select("state, createTime")
-        .where()
-        .idIn(headUUIDs.keySet())
-        .findList()
-        .forEach(head -> chainHeads.put(headUUIDs.get(head.getBackupUUID()), head));
+    ExpressionList<Backup> heads = Backup.find.query().select("state, createTime").where();
+    CommonUtils.appendInClause(heads, "backupUUID", headUUIDs.keySet());
+    heads.findList().forEach(head -> chainHeads.put(headUUIDs.get(head.getBackupUUID()), head));
   }
 
   private static BackupResp toBackupResp(
@@ -508,10 +505,7 @@ public class BackupUtil {
     if (custStorageLoc != null && custStorageLoc.asText().equals("hidden")) {
       return true;
     }
-    UserWithFeatures user = RequestContext.getIfPresent(TokenAuthenticator.USER);
-    if (user == null) {
-      return false;
-    }
+    UserWithFeatures user = RequestContext.get(TokenAuthenticator.USER);
     JsonNode userStorageLoc =
         CommonUtils.getNodeProperty(user.getFeatures(), STORAGE_LOCATION_FEATURE);
     return userStorageLoc != null && userStorageLoc.asText().equals("hidden");
