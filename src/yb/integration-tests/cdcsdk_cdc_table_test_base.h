@@ -54,6 +54,7 @@ DECLARE_int32(TEST_xcluster_simulated_lag_ms);
 DECLARE_string(TEST_xcluster_simulated_lag_tablet_filter);
 DECLARE_bool(yb_enable_cdc_consistent_snapshot_streams);
 DECLARE_bool(ysql_yb_enable_replication_slot_consumption);
+DECLARE_bool(ysql_yb_enable_replication_slot_exclusive_lock);
 
 namespace yb::cdc {
 
@@ -198,6 +199,9 @@ class CDCSDKCdcTableTest : public CDCSDKYsqlTest {
         true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_consumption) = true;
+    // A walsender holds the lock of the slot that it streams, which is what says that a slot
+    // streamed from the CDC table is active.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_exclusive_lock) = true;
     // The tests that split tablets do so themselves.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_automatic_tablet_splitting) = false;
     // The master creates the CDC table through the postgres of some tserver, and only one
@@ -384,16 +388,32 @@ class CDCSDKCdcTableTest : public CDCSDKYsqlTest {
 
   void ResumePollers() { ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_simulated_lag_ms) = 0; }
 
+  // The stream of the slot itself, which only its slot entry in cdc_state is of. Not what
+  // pg_replication_slots.yb_stream_id shows, which is the internal stream.
+  Result<xrepl::StreamId> StreamOfSlot(const std::string& slot_name) {
+    auto& catalog_manager = *VERIFY_RESULT(LeaderCatalogManager());
+    for (const auto& stream_id : catalog_manager.GetAllXReplStreamIds()) {
+      auto stream = catalog_manager.GetXReplStreamInfo(stream_id);
+      if (stream.ok() && (*stream)->GetCdcsdkYsqlReplicationSlotName().ToString() == slot_name) {
+        return stream_id;
+      }
+    }
+    return STATUS_FORMAT(NotFound, "No stream of slot $0", slot_name);
+  }
+
   // Creates a replication slot. Its scope is the tables of the publication, or every table if no
   // publication is given. Returns the slot's stream.
   Result<xrepl::StreamId> CreateSlot(
       const std::string& publication_name = "pub", const std::string& slot_name = "test_slot_1") {
-    slot_id_ = publication_name.empty()
-                   ? VERIFY_RESULT(CreateDBStreamWithReplicationSlot(slot_name))
-                   : VERIFY_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(
-                         slot_name, CDCSDKSnapshotOption::NOEXPORT_SNAPSHOT,
-                         false /* verify_snapshot_name */, test_namespace_name, "pgoutput",
-                         publication_name));
+    if (publication_name.empty()) {
+      RETURN_NOT_OK(CreateDBStreamWithReplicationSlot(slot_name));
+    } else {
+      RETURN_NOT_OK(CreateConsistentSnapshotStreamWithReplicationSlot(
+          slot_name, CDCSDKSnapshotOption::NOEXPORT_SNAPSHOT, false /* verify_snapshot_name */,
+          test_namespace_name, "pgoutput", publication_name));
+    }
+    // Not the stream that these return, which is from pg_replication_slots.
+    slot_id_ = VERIFY_RESULT(StreamOfSlot(slot_name));
     return slot_id_;
   }
 

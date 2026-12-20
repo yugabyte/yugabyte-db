@@ -712,6 +712,14 @@ typedef struct {
   bool allow_tables_without_primary_key;
   bool detect_publication_changes_implicitly;
   const char *bound_publication_name;
+  // The slot is streamed from the CDC table. Then `active` is false whatever the slot is, since
+  // only its advisory lock says whether it is streamed; cdc_table_internal_stream_id is the
+  // internal stream of the CDC table of its database, empty if it has none yet; and
+  // pg_stat_replication_slot is the slot's row of pg_stat_replication_slots as its walsender last
+  // reported it, empty if none has.
+  bool cdc_table_slot;
+  const char *cdc_table_internal_stream_id;
+  const char *pg_stat_replication_slot;
 } YbcReplicationSlotDescriptor;
 
 typedef struct {
@@ -722,6 +730,8 @@ typedef struct {
   uint64_t record_id_commit_time_ht;
   uint64_t last_pub_refresh_time;
   uint64_t active_pid;
+  // The slot is streamed from the CDC table.
+  bool cdc_table_slot;
 } YbcSlotEntryDescriptor;
 
 // YBCPgGetCDCConsistentChanges allocates this with YBCPAlloc in the cached_records_context; the

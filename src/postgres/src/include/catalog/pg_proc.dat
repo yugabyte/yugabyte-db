@@ -13200,4 +13200,10 @@
   descr => 'trigger function for online online schema change',
   proname => 'yb_online_schema_change_trigger', provolatile => 'v', prorettype => 'trigger',
   proargtypes => '', prosrc => 'yb_online_schema_change_trigger' },
+
+{ oid => '8130',
+  descr => 'CDC safe time of the current database: every change committed up to it is in its CDC table',
+  proname => 'yb_cdc_safe_time', provolatile => 'v', proparallel => 'r',
+  prorettype => 'timestamptz', proargtypes => '',
+  prosrc => 'yb_cdc_safe_time' },
 ]

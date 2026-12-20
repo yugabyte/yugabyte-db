@@ -2922,6 +2922,7 @@ YbcStatus YBCPgListSlotEntries(YbcSlotEntryDescriptor** slot_entries, size_t* nu
         .record_id_commit_time_ht = info.record_id_commit_time_ht(),
         .last_pub_refresh_time = info.last_pub_refresh_time(),
         .active_pid = info.active_pid(),
+        .cdc_table_slot = info.cdc_table_slot(),
     };
     ++dest;
   }
@@ -2982,6 +2983,10 @@ YbcStatus YBCPgListReplicationSlots(
           .allow_tables_without_primary_key = info.allow_tables_without_primary_key(),
           .detect_publication_changes_implicitly = info.detect_publication_changes_implicitly(),
           .bound_publication_name = YBCPAllocStdString(info.bound_publication_name()),
+          .cdc_table_slot = info.cdc_table_slot(),
+          .cdc_table_internal_stream_id =
+              YBCPAllocStdString(info.cdc_table_internal_stream_id()),
+          .pg_stat_replication_slot = YBCPAllocStdString(info.pg_stat_replication_slot()),
       };
       ++dest;
     }
@@ -3041,6 +3046,10 @@ YbcStatus YBCPgGetReplicationSlot(
       .allow_tables_without_primary_key = slot_info.allow_tables_without_primary_key(),
       .detect_publication_changes_implicitly = slot_info.detect_publication_changes_implicitly(),
       .bound_publication_name = YBCPAllocStdString(slot_info.bound_publication_name()),
+      .cdc_table_slot = slot_info.cdc_table_slot(),
+      .cdc_table_internal_stream_id =
+          YBCPAllocStdString(slot_info.cdc_table_internal_stream_id()),
+      .pg_stat_replication_slot = YBCPAllocStdString(slot_info.pg_stat_replication_slot()),
   };
 
   return YBCStatusOK();
@@ -3456,19 +3465,25 @@ YbcStatus YBCPgUpdateAndPersistLSN(
 
 YbcStatus YBCPgReportCdcTableSlotStats(
     const char* stream_id, uint64_t last_sent_time, bool has_totals, uint64_t* change_event_count,
-    uint64_t* traffic_sent, uint64_t active_pid, bool walsender_exiting) {
+    uint64_t* traffic_sent, uint64_t active_pid, bool walsender_exiting, const char* pg_stats,
+    char** stored_pg_stats) {
   std::optional<std::pair<uint64_t, uint64_t>> totals;
   if (has_totals) {
     totals.emplace(*change_event_count, *traffic_sent);
   }
   const auto result = pgapi->ReportCdcTableSlotStats(
-      std::string(stream_id), last_sent_time, totals, active_pid, walsender_exiting);
+      std::string(stream_id), last_sent_time, totals, active_pid, walsender_exiting,
+      pg_stats ? std::optional<std::string>(pg_stats) : std::nullopt);
   if (!result.ok()) {
     return ToYBCStatus(result.status());
   }
 
   *change_event_count = result->change_event_count();
   *traffic_sent = result->traffic_sent();
+  if (stored_pg_stats) {
+    *stored_pg_stats = result->has_pg_stat_replication_slot()
+        ? const_cast<char*>(YBCPAllocStdString(result->pg_stat_replication_slot())) : nullptr;
+  }
   return YBCStatusOK();
 }
 

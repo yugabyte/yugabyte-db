@@ -794,6 +794,8 @@ message PgSlotEntryInfoPB {
   uint64 record_id_commit_time_ht = 5;
   uint64 last_pub_refresh_time = 6;
   uint64 active_pid = 7;
+  // The slot is streamed from the CDC table: its walsender has reported for it.
+  bool cdc_table_slot = 8;
 }
 
 message PgListSlotEntriesResponsePB {
@@ -827,6 +829,14 @@ message PgReplicationSlotInfoPB {
   // Publication this slot is statically bound to (publication-scoped replication slots).
   // Empty for regular slots.
   string bound_publication_name = 17;
+  // The slot is streamed from the CDC table. replication_slot_status is INACTIVE whatever the
+  // slot is: whether it is streamed is known from its advisory lock, which postgres checks.
+  bool cdc_table_slot = 18;
+  // For such a slot, the internal stream of the CDC table of its database, if it has one yet.
+  bytes cdc_table_internal_stream_id = 19;
+  // For such a slot, its row of pg_stat_replication_slots as its walsender last reported it, in a
+  // format of postgres's own. Empty if none has.
+  string pg_stat_replication_slot = 20;
 }
 
 message PgListReplicationSlotsResponsePB {

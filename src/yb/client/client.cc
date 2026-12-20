@@ -1924,7 +1924,8 @@ void YBClient::GetCDCStream(
       std::move(xcluster_use_target_applied_filter), std::move(xcluster_bootstrap_tablet_ids));
 }
 
-Result<std::vector<CDCSDKStreamInfo>> YBClient::ListCDCSDKStreams() {
+Result<std::vector<CDCSDKStreamInfo>> YBClient::ListCDCSDKStreams(
+    std::unordered_map<uint32_t, std::string>* cdc_table_internal_streams) {
   ListCDCStreamsRequestPB req;
   ListCDCStreamsResponsePB resp;
 
@@ -1937,6 +1938,12 @@ Result<std::vector<CDCSDKStreamInfo>> YBClient::ListCDCSDKStreams() {
   for (const auto& stream : resp.streams()) {
     // Skip CDCSDK streams which do not have a replication slot.
     if (!stream.has_cdcsdk_ysql_replication_slot_name()) {
+        if (cdc_table_internal_streams &&
+            stream.cdcsdk_ysql_replication_slot_plugin_name() ==
+                kCdcTableInternalStreamPluginName) {
+          cdc_table_internal_streams->emplace(
+              VERIFY_RESULT(GetPgsqlDatabaseOid(stream.namespace_id())), stream.stream_id());
+        }
         VLOG(4) << "Skipping stream " << stream.stream_id()
                 << " since it does not have a cdcsdk_ysql_replication_slot_name";
         continue;

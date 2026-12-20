@@ -77,6 +77,7 @@ static const char* const kCdcTableSlotHostTserver = "slot_host_tserver";
 static const char* const kCdcTableSlotLastSentTime = "slot_last_sent_time";
 static const char* const kCdcTableSlotChangeEventCount = "slot_change_event_count";
 static const char* const kCdcTableSlotTrafficSent = "slot_traffic_sent";
+static const char* const kCdcTableSlotPgStats = "slot_pg_stats";
 
 namespace {
 const client::YBTableName kCdcStateYBTableName(
@@ -211,6 +212,10 @@ void SerializeEntry(
           get_map_value_pb(), kCdcTableSlotTrafficSent, AsString(*entry.slot_traffic_sent));
     }
 
+    if (entry.slot_pg_stats) {
+      client::AddMapEntryToColumn(get_map_value_pb(), kCdcTableSlotPgStats, *entry.slot_pg_stats);
+    }
+
     if (entry.pub_refresh_times) {
       client::AddMapEntryToColumn(
           get_map_value_pb(), kCDCSDKPubRefreshTimes, AsString(*entry.pub_refresh_times));
@@ -307,6 +312,11 @@ void SerializeEntry(
       client::UpdateMapUpsertKeyValue(
           req, cdc_table->ColumnId(kCdcData), kCdcTableSlotTrafficSent,
           AsString(*entry.slot_traffic_sent));
+    }
+
+    if (entry.slot_pg_stats) {
+      client::UpdateMapUpsertKeyValue(
+          req, cdc_table->ColumnId(kCdcData), kCdcTableSlotPgStats, *entry.slot_pg_stats);
     }
 
     if (entry.pub_refresh_times) {
@@ -412,6 +422,8 @@ Status DeserializeColumn(
     entry->vwal_instance_id = GetValueFromMap(map_value, kCDCSDKVWALInstanceId);
 
     entry->slot_host_tserver = GetValueFromMap(map_value, kCdcTableSlotHostTserver);
+
+    entry->slot_pg_stats = GetValueFromMap(map_value, kCdcTableSlotPgStats);
 
     for (const auto& [key, field] :
          {std::pair{kCdcTableSlotLastSentTime, &entry->slot_last_sent_time},
@@ -590,6 +602,10 @@ std::string CDCStateTableEntry::ToString() const {
 
   if (slot_traffic_sent) {
     result += Format(", SlotTrafficSent: $0", *slot_traffic_sent);
+  }
+
+  if (slot_pg_stats) {
+    result += Format(", SlotPgStats: $0", *slot_pg_stats);
   }
 
   return result;

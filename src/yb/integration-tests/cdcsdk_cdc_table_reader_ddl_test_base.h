@@ -54,8 +54,7 @@ class CDCSDKCdcTableReaderDdlTest : public CDCSDKCdcTableReaderPublicationTest {
  public:
   // The stream id of a replication slot, which its walsender acks with.
   Result<xrepl::StreamId> SlotStreamId(pgwrapper::PGConn& conn, const std::string& slot_name) {
-    return xrepl::StreamId::FromString(VERIFY_RESULT(conn.FetchRow<std::string>(Format(
-        "SELECT yb_stream_id FROM pg_replication_slots WHERE slot_name = '$0'", slot_name))));
+    return StreamOfSlot(slot_name);
   }
 
   // The restart time of the stream's slot entry in cdc_state.

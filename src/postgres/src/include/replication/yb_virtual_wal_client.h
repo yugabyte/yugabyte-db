@@ -56,5 +56,6 @@ extern const uint32_t *YBCGetAbortedSubtxnSet(const char *docdb_txn_id,
 extern void YBCDropAbortedSubtxnSets(uint64_t commit_time_ht);
 
 extern void YbVirtualWalAddTrafficSent(Size bytes);
+extern XLogRecPtr YbVirtualWalCaughtUpLsn(void);
 
 #endif

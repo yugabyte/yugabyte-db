@@ -4067,3 +4067,104 @@ YBCGetReplicaIdentityForRelation(Oid relid)
 	Assert(found);
 	return value->identity_type;
 }
+
+/*
+ * Whether a session holds the advisory lock of the named replication slot,
+ * which a walsender holds for as long as it streams the slot
+ * (yb_enable_replication_slot_exclusive_lock). The lock is the only thing
+ * that every node knows about a walsender on another node at once: it also
+ * goes when the walsender's node does.
+ *
+ * Tried in share mode, and let go of at once: two sessions that ask at the
+ * same time do not see each other. A walsender that tries to take the slot
+ * between the two calls fails as if the slot were being streamed, so callers
+ * ask only about a slot that they have reason to think is being streamed.
+ */
+bool
+YbIsReplicationSlotLockHeld(const char *slot_name)
+{
+	LOCKTAG		tag;
+	YbcStatus	status;
+
+	if (!yb_enable_replication_slot_exclusive_lock)
+		return false;
+
+	YbBuildReplicationSlotLockTag(slot_name, &tag);
+	status = YBCAcquireAdvisoryLock(GetYBAdvisoryLockId(tag),
+									YB_ADVISORY_LOCK_SHARED,
+									false /* wait */ ,
+									true /* session */ );
+	if (!HandleStatusIgnoreSkipLocking(status))
+		return true;
+
+	HandleYBStatus(YBCReleaseAdvisoryLock(GetYBAdvisoryLockId(tag),
+										  YB_ADVISORY_LOCK_SHARED));
+	return false;
+}
+
+/*
+ * The statistics of a slot streamed from the CDC table are kept with the
+ * slot, as its walsender reports them, since pg_stat_replication_slots is
+ * otherwise of one node: the statistics would start at 0 whenever the slot's
+ * walsender ran on another node, and a node the walsender is not on would
+ * show none. They are kept as a string that only the two functions below
+ * read: a version, then the counters, then the time of the last reset.
+ */
+#define YB_REPLSLOT_STATS_FORMAT \
+	"1 " INT64_FORMAT " " INT64_FORMAT " " INT64_FORMAT " " INT64_FORMAT " " \
+	INT64_FORMAT " " INT64_FORMAT " " INT64_FORMAT " " INT64_FORMAT " " \
+	INT64_FORMAT " " INT64_FORMAT
+
+char *
+YbFormatReplSlotStats(const PgStat_StatReplSlotEntry *stats)
+{
+	return psprintf(YB_REPLSLOT_STATS_FORMAT,
+					stats->spill_txns, stats->spill_count, stats->spill_bytes,
+					stats->stream_txns, stats->stream_count,
+					stats->stream_bytes, stats->mem_exceeded_count,
+					stats->total_txns, stats->total_bytes,
+					stats->stat_reset_timestamp);
+}
+
+/* False for what YbFormatReplSlotStats did not write, as of a later version. */
+bool
+YbParseReplSlotStats(const char *str, PgStat_StatReplSlotEntry *stats)
+{
+	memset(stats, 0, sizeof(*stats));
+	return str != NULL &&
+		sscanf(str, YB_REPLSLOT_STATS_FORMAT,
+			   &stats->spill_txns, &stats->spill_count, &stats->spill_bytes,
+			   &stats->stream_txns, &stats->stream_count,
+			   &stats->stream_bytes, &stats->mem_exceeded_count,
+			   &stats->total_txns, &stats->total_bytes,
+			   &stats->stat_reset_timestamp) == 10;
+}
+
+/*
+ * Gets the statistics kept with a slot streamed from the CDC table. False if
+ * the slot is not one, has none yet, or is being streamed from this node,
+ * whose own statistics are then the newer ones.
+ */
+bool
+YbGetStoredReplSlotStats(const char *slot_name, PgStat_StatReplSlotEntry *stats)
+{
+	ReplicationSlot *local_slot;
+	YbcReplicationSlotDescriptor *slot = NULL;
+	bool		streamed_here;
+
+	if (!yb_enable_replication_commands ||
+		!*YBCGetGFlags()->TEST_cdcsdk_enable_cdc_table)
+		return false;
+
+	LWLockAcquire(ReplicationSlotControlLock, LW_SHARED);
+	local_slot = SearchNamedReplicationSlot(slot_name, false);
+	streamed_here = local_slot != NULL &&
+		local_slot->active_proc != INVALID_PROC_NUMBER;
+	LWLockRelease(ReplicationSlotControlLock);
+	if (streamed_here)
+		return false;
+
+	return YBCGetReplicationSlot(slot_name, &slot, true /* if_exists */ ) &&
+		slot->cdc_table_slot &&
+		YbParseReplSlotStats(slot->pg_stat_replication_slot, stats);
+}

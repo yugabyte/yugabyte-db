@@ -52,9 +52,7 @@ class CDCSDKCdcTableSlotTest : public CDCSDKCdcTableScopeTest {
         "CREATE_REPLICATION_SLOT $0 LOGICAL pgoutput (SNAPSHOT 'nothing', yb_publication '$1', "
         "lsn_type 'HYBRID_TIME')",
         slot_name, publication_name));
-    slot_id_ = VERIFY_RESULT(xrepl::StreamId::FromString(VERIFY_RESULT(
-        repl_conn.FetchRow<std::string>(Format(
-            "SELECT yb_stream_id FROM pg_replication_slots WHERE slot_name = '$0'", slot_name)))));
+    slot_id_ = VERIFY_RESULT(StreamOfSlot(slot_name));
     return slot_id_;
   }
 

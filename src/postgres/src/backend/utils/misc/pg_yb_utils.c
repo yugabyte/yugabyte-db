@@ -6793,6 +6793,27 @@ yb_tablegroup_size(PG_FUNCTION_ARGS)
 }
 
 /*
+ * The CDC safe time of the current database: every change that committed at
+ * or before it is in the CDC table of the database. NULL while the database
+ * has none: no replication slot is streamed from its CDC table, or its tablets
+ * have not all been polled yet. As this node last got it from the master, so
+ * a few seconds old.
+ */
+Datum
+yb_cdc_safe_time(PG_FUNCTION_ARGS)
+{
+	/* The physical time, in microseconds, is above the 12 logical bits. */
+	const int	logical_bits = 12;
+	uint64_t	safe_time = 0;
+
+	HandleYBStatus(YBCPgGetCdcSafeTime(MyDatabaseId, &safe_time));
+	if (safe_time == 0)
+		PG_RETURN_NULL();
+
+	PG_RETURN_TIMESTAMPTZ(YbUnixEpochToPostgresEpoch(safe_time >> logical_bits));
+}
+
+/*
  * This function serves mostly as a helper for YSQL migration to introduce
  * pg_yb_catalog_version table without breaking version continuity.
  */

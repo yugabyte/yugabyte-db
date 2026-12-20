@@ -379,6 +379,7 @@ static void WalSndSegmentOpen(XLogReaderState *state, XLogSegNo nextSegNo,
 
 /* YB declarations */
 static bool YbWalSndSendMoreBeforeFlush(int records_sent);
+static void YbHybridTimeLsnLag(XLogRecPtr lsn, Datum *value, bool *isnull);
 
 /* Initialize walsender process before entering the main command loop */
 void
@@ -4175,6 +4176,19 @@ XLogSendLogical(void)
 	}
 
 	/*
+	 * YB: A walsender that reads the CDC table has nothing more to send below
+	 * the commit time that its reader reads from next, also when no change
+	 * commits. Say so to the client in a keepalive, so that the positions it
+	 * confirms, and the lags they give in pg_stat_replication, follow.
+	 */
+	if (IsYugaByteEnabled() && yb_record == NULL &&
+		YbVirtualWalCaughtUpLsn() > sentPtr)
+	{
+		sentPtr = YbVirtualWalCaughtUpLsn();
+		WalSndKeepalive(false, InvalidXLogRecPtr);
+	}
+
+	/*
 	 * If first time through in this session, initialize flushPtr.  Otherwise,
 	 * we only need to update flushPtr if EndRecPtr is past it.
 	 */
@@ -4917,6 +4931,20 @@ pg_stat_get_wal_senders(PG_FUNCTION_ARGS)
 					if (slot->active_pid != pid)
 						continue;
 
+					/*
+					 * The walsender of a slot streamed from the CDC table has
+					 * no virtual WAL for the lag to come from. Its LSNs are
+					 * commit times, so each lag is how far behind now the
+					 * client has got to.
+					 */
+					if (slot->cdc_table_slot)
+					{
+						YbHybridTimeLsnLag(write, &values[6], &nulls[6]);
+						YbHybridTimeLsnLag(flush, &values[7], &nulls[7]);
+						YbHybridTimeLsnLag(apply, &values[8], &nulls[8]);
+						break;
+					}
+
 					YBCGetLagMetrics(slot->stream_id, &lag_metric);
 					nulls[6] = true;
 					nulls[7] = true;
@@ -5257,4 +5285,24 @@ YbWalSndSendMoreBeforeFlush(int records_sent)
 		return false;
 
 	return YBCHasCachedRecord();
+}
+
+/*
+ * YB: How far behind now an LSN that is a commit hybrid time is, as the
+ * interval of a lag column of pg_stat_replication. Null without an LSN.
+ */
+static void
+YbHybridTimeLsnLag(XLogRecPtr lsn, Datum *value, bool *isnull)
+{
+	/* The physical time, in microseconds, is above the 12 logical bits. */
+	const int	logical_bits = 12;
+	int64		lag;
+
+	*isnull = !XLogRecPtrIsValid(lsn);
+	if (*isnull)
+		return;
+
+	lag = (int64) (YBCGetCurrentHybridTimeLsn() >> logical_bits) -
+		(int64) (lsn >> logical_bits);
+	*value = IntervalPGetDatum(offset_to_interval(Max(lag, 0)));
 }

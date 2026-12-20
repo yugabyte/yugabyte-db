@@ -181,6 +181,7 @@ DECLARE_bool(ysql_enable_auto_analyze);
 DECLARE_bool(ysql_enable_auto_analyze_infra);
 DECLARE_bool(ysql_yb_enable_advisory_locks);
 DECLARE_bool(enable_object_locking_for_table_locks);
+DECLARE_bool(TEST_cdcsdk_enable_cdc_table);
 
 namespace yb::tserver {
 namespace {
@@ -1932,10 +1933,6 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
       RSTATUS_DCHECK(
           entry.last_pub_refresh_time.has_value(), IllegalState,
           "Slot entry for stream $0 does not have last pub refresh time", entry.key.stream_id);
-      RSTATUS_DCHECK(
-          entry.active_pid.has_value(), IllegalState,
-          "Slot entry for stream $0 does not have active pid", entry.key.stream_id);
-
       auto slot_entry = resp->add_slot_entries();
       slot_entry->set_stream_id(entry.key.stream_id.ToString());
       slot_entry->set_confirmed_flush_lsn(entry.confirmed_flush_lsn.value());
@@ -1943,7 +1940,9 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
       slot_entry->set_xmin(entry.xmin.value());
       slot_entry->set_record_id_commit_time_ht(entry.record_id_commit_time.value());
       slot_entry->set_last_pub_refresh_time(entry.last_pub_refresh_time.value());
-      slot_entry->set_active_pid(entry.active_pid.value());
+      // Unset until a walsender has had the slot: only one writes it.
+      slot_entry->set_active_pid(entry.active_pid.value_or(0));
+      slot_entry->set_cdc_table_slot(entry.slot_host_tserver.has_value());
     }
 
     return Status::OK();
@@ -1952,7 +1951,12 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
   Status ListReplicationSlots(
       const PgListReplicationSlotsRequestPB& req, PgListReplicationSlotsResponsePB* resp,
       rpc::RpcContext* context) {
-    auto streams = VERIFY_RESULT(client().ListCDCSDKStreams());
+    // With the CDC table, every slot is streamed from it.
+    const bool cdc_table_slots = FLAGS_TEST_cdcsdk_enable_cdc_table;
+    std::unordered_map<uint32_t, std::string> cdc_table_internal_streams;
+    auto streams = VERIFY_RESULT(
+        client().ListCDCSDKStreams(cdc_table_slots ? &cdc_table_internal_streams : nullptr));
+    std::unordered_map<xrepl::StreamId, std::string> stream_to_pg_stats;
 
     // Determine latest active time of each stream if there are any.
     std::unordered_map<xrepl::StreamId, uint64_t> stream_to_latest_active_time;
@@ -2005,6 +2009,9 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
               std::make_pair(*entry.xmin, *entry.record_id_commit_time));
           stream_to_last_pub_refresh_time[stream_id] = *entry.last_pub_refresh_time;
           stream_to_active_pid[stream_id] = entry.active_pid.has_value() ? *entry.active_pid : 0;
+          if (entry.slot_pg_stats) {
+            stream_to_pg_stats[stream_id] = *entry.slot_pg_stats;
+          }
           continue;
         }
 
@@ -2063,6 +2070,22 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
       }
 
       auto is_stream_expired = idle_duration_micros > expiration_threshold_micros;
+      if (cdc_table_slots) {
+        // The slot has no tablets whose active time the above could come from, and is none the
+        // worse for not being streamed for cdc_intent_retention_ms.
+        // TODO(#38838): With garbage collection of the CDC table, a slot is lost once a change
+        // that it has not confirmed has been collected. The change that makes garbage collection
+        // able to pass a slot must set this from it.
+        is_stream_expired = false;
+        replication_slot->set_cdc_table_slot(true);
+        replication_slot->set_replication_slot_status(ReplicationSlotStatus::INACTIVE);
+        if (auto* internal_stream = FindOrNull(cdc_table_internal_streams, stream.database_oid)) {
+          replication_slot->set_cdc_table_internal_stream_id(*internal_stream);
+        }
+        if (auto* pg_stats = FindOrNull(stream_to_pg_stats, *stream_id)) {
+          replication_slot->set_pg_stat_replication_slot(*pg_stats);
+        }
+      }
       replication_slot->set_expired(is_stream_expired);
 
       if (stream_to_metadata.contains(*stream_id)) {
@@ -2146,6 +2169,14 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     slot_info->set_last_pub_refresh_time(last_pub_refresh_time);
     slot_info->set_active_pid(active_pid);
     slot_info->set_expired(is_stream_expired);
+    if (FLAGS_TEST_cdcsdk_enable_cdc_table) {
+      slot_info->set_cdc_table_slot(true);
+      const auto entry = VERIFY_RESULT(cdc_state_table_->TryFetchEntry(
+          {kCDCSDKSlotEntryTabletId, stream_id}, cdc::CDCStateTableEntrySelector().IncludeData()));
+      if (entry && entry->slot_pg_stats) {
+        slot_info->set_pg_stat_replication_slot(*entry->slot_pg_stats);
+      }
+    }
     return Status::OK();
   }
 

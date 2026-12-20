@@ -2004,7 +2004,7 @@ class PgClient::Impl : public BigDataFetcher {
   Result<cdc::ReportCdcTableSlotStatsResponsePB> ReportCdcTableSlotStats(
       const std::string& stream_id, uint64_t last_sent_time,
       const std::optional<std::pair<uint64_t, uint64_t>>& totals, uint64_t active_pid,
-      bool walsender_exiting) {
+      bool walsender_exiting, const std::optional<std::string>& pg_stats) {
     cdc::ReportCdcTableSlotStatsRequestPB req;
     req.set_stream_id(stream_id);
     req.set_last_sent_time(last_sent_time);
@@ -2015,6 +2015,9 @@ class PgClient::Impl : public BigDataFetcher {
     req.set_active_pid(active_pid);
     if (walsender_exiting) {
       req.set_walsender_exiting(true);
+    }
+    if (pg_stats) {
+      req.set_pg_stat_replication_slot(*pg_stats);
     }
 
     cdc::ReportCdcTableSlotStatsResponsePB resp;
@@ -2679,9 +2682,9 @@ Result<cdc::UpdateAndPersistLSNResponsePB> PgClient::UpdateAndPersistLSN(
 Result<cdc::ReportCdcTableSlotStatsResponsePB> PgClient::ReportCdcTableSlotStats(
     const std::string& stream_id, uint64_t last_sent_time,
     const std::optional<std::pair<uint64_t, uint64_t>>& totals, uint64_t active_pid,
-    bool walsender_exiting) {
+    bool walsender_exiting, const std::optional<std::string>& pg_stats) {
   return impl_->ReportCdcTableSlotStats(
-      stream_id, last_sent_time, totals, active_pid, walsender_exiting);
+      stream_id, last_sent_time, totals, active_pid, walsender_exiting, pg_stats);
 }
 
 Result<uint64_t> PgClient::GetCdcSafeTime(PgOid db_oid) {

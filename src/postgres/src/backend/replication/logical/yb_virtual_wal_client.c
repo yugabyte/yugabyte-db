@@ -33,6 +33,7 @@
 #include "commands/yb_cmds.h"
 #include "miscadmin.h"
 #include "pg_yb_utils.h"
+#include "pgstat.h"
 #include "replication/slot.h"
 #include "replication/walsender_private.h"
 #include "replication/yb_virtual_wal_client.h"
@@ -84,6 +85,14 @@ static uint64_t slot_stats_traffic_sent = 0;
 /* Commit time of the last record given to the decoder. */
 static XLogRecPtr slot_stats_last_sent_lsn = InvalidXLogRecPtr;
 static TimestampTz slot_stats_last_report_time = 0;
+static NameData slot_stats_slot_name;
+
+/*
+ * While the client has confirmed everything and there is nothing more to
+ * send, the commit time that the reader reads from next: the client is caught
+ * up to it. Invalid otherwise.
+ */
+static XLogRecPtr caught_up_lsn = InvalidXLogRecPtr;
 
 /*
  * Aborted subtransaction sets (YbcPgAbortedSubtxnSet) of the DocDB
@@ -751,6 +760,8 @@ InitVirtualWal(List *publication_names,
 		slot_stats_traffic_sent = 0;
 		slot_stats_last_sent_lsn = resume_commit_time - 1;
 		slot_stats_last_report_time = 0;
+		slot_stats_slot_name = MyReplicationSlot->data.name;
+		caught_up_lsn = InvalidXLogRecPtr;
 		ReportSlotStats(false /* exiting */ );
 	}
 	else
@@ -1020,6 +1031,7 @@ YBCReadRecord(List *publication_names)
 		{
 			slot_stats_change_event_count++;
 			slot_stats_last_sent_lsn = record->lsn;
+			caught_up_lsn = InvalidXLogRecPtr;
 		}
 	}
 
@@ -1642,6 +1654,44 @@ YbVirtualWalAddTrafficSent(Size bytes)
 		slot_stats_traffic_sent += bytes;
 }
 
+XLogRecPtr
+YbVirtualWalCaughtUpLsn(void)
+{
+	return use_table_reader ? caught_up_lsn : InvalidXLogRecPtr;
+}
+
+/*
+ * Raises the statistics that this node has of the slot to those kept with the
+ * slot, which are from its walsenders on any node. The node has what earlier
+ * walsenders of the slot counted on it, or nothing.
+ */
+static void
+SeedSlotPgStats(const char *stored)
+{
+	PgStat_StatReplSlotEntry stored_stats;
+	PgStat_StatReplSlotEntry delta = {0};
+	PgStat_StatReplSlotEntry *local;
+
+	if (MyReplicationSlot == NULL || !YbParseReplSlotStats(stored, &stored_stats))
+		return;
+
+	pgstat_clear_snapshot();
+	local = pgstat_fetch_replslot(slot_stats_slot_name);
+#define SEED(fld) \
+	delta.fld = Max(stored_stats.fld - (local ? local->fld : 0), 0)
+	SEED(spill_txns);
+	SEED(spill_count);
+	SEED(spill_bytes);
+	SEED(stream_txns);
+	SEED(stream_count);
+	SEED(stream_bytes);
+	SEED(mem_exceeded_count);
+	SEED(total_txns);
+	SEED(total_bytes);
+#undef SEED
+	pgstat_report_replslot(MyReplicationSlot, &delta);
+}
+
 /*
  * Moves the slot to the commit time that the reader reads from next, as if the
  * client had confirmed everything below it. Called only when that is so: the
@@ -1690,6 +1740,8 @@ ReportSlotStats(bool exiting)
 	uint64_t	change_event_count = slot_stats_change_event_count;
 	uint64_t	traffic_sent = slot_stats_traffic_sent;
 	YbcStatus	status;
+	char	   *pg_stats = NULL;
+	char	   *stored_pg_stats = NULL;
 
 	/* Nothing to report for a reader that never started. */
 	if (slot_stats_stream_id[0] == '\0')
@@ -1713,13 +1765,34 @@ ReportSlotStats(bool exiting)
 	{
 		last_sent_lsn = slot_stats_last_sent_lsn = YbTableReaderNextCommitTime() - 1;
 		if (unacked_transactions == NIL)
+		{
 			AdvanceCaughtUpSlot(last_sent_lsn + 1);
+			caught_up_lsn = last_sent_lsn + 1;
+		}
+	}
+
+	/*
+	 * The node's statistics of the slot, once they include what is kept with
+	 * the slot. Not from a walsender that fails before it has that: it would
+	 * replace it with less.
+	 */
+	if (slot_stats_have_totals)
+	{
+		PgStat_StatReplSlotEntry *local;
+
+		pgstat_clear_snapshot();
+		local = pgstat_fetch_replslot(slot_stats_slot_name);
+		if (local)
+			pg_stats = YbFormatReplSlotStats(local);
 	}
 
 	status = YBCPgReportCdcTableSlotStats(slot_stats_stream_id, last_sent_lsn,
 										  slot_stats_have_totals,
 										  &change_event_count, &traffic_sent,
-										  MyProcPid, exiting);
+										  MyProcPid, exiting, pg_stats,
+										  &stored_pg_stats);
+	if (pg_stats)
+		pfree(pg_stats);
 	if (status)
 	{
 		/* The metrics of the slot go stale until a report succeeds. */
@@ -1730,6 +1803,7 @@ ReportSlotStats(bool exiting)
 		slot_stats_change_event_count += change_event_count;
 		slot_stats_traffic_sent += traffic_sent;
 		slot_stats_have_totals = true;
+		SeedSlotPgStats(stored_pg_stats);
 	}
 
 	if (exiting)

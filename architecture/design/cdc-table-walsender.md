@@ -995,6 +995,20 @@ cdc_state entry with its own uuid, and publishes the metrics:
   lag, average GetChanges and apply latencies, rows and bytes written, poll and apply failure counts, and
   the last error with its time. A tserver doesn't know the publications, only the tables.
 
+**SQL.** What postgres shows of a slot streamed from the CDC table:
+
+| View | Column | From |
+|---|---|---|
+| `pg_replication_slots` | `active` | Whether a session holds the slot's advisory lock, which its walsender holds while it streams (`yb_enable_replication_slot_exclusive_lock`; without it, always false). Checked by trying the lock in share mode, and only for a slot with a reported pid: a walsender that starts while the lock is tried fails as if the slot were being streamed, and without a pid there is no walsender to tell from a dead one. The slot has no tablets whose last use could say so. |
+| | `active_pid` | The pid in the walsender's last report, which it clears when it exits, while the slot is active. |
+| | `wal_status` | Always `reserved`. The idle expiry of a virtual WAL slot (`cdc_intent_retention_ms`) doesn't apply. It must become `lost` once garbage collection can pass a slot, which the invalidation of [Garbage collection](#garbage-collection) is to bring. |
+| | `yb_stream_id` | The internal stream of the database, which is what is polled and retained for the slot. The slot's own stream has only its slot entry. |
+| `pg_stat_replication` | `write_lag`, `flush_lag`, `replay_lag` | Now minus the position, which is a commit time. A walsender whose client has confirmed everything sends a keepalive with the commit time its reader has read to, so the positions of a client that confirms keepalives, and with them the lags, follow while nothing commits. |
+| `pg_stat_replication_slots` | the counters | Kept with the slot, in its cdc_state entry, from the walsender's reports: postgres keeps them per node, in memory. A walsender starts from them, and a node that isn't streaming the slot shows them. `pg_stat_reset_replication_slot` resets them only on the node of the walsender. |
+
+`yb_cdc_safe_time()` returns the CDC safe time of the current database as this node has it, or NULL while
+the database has none.
+
 ## Correctness
 
 ### Failure model

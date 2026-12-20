@@ -39,6 +39,7 @@
 #include "commands/yb_cmds.h"
 #include "inttypes.h"
 #include "pg_yb_utils.h"
+#include "replication/slot.h"
 #include "utils/uuid.h"
 #include "yb/yql/pggate/ybc_pg_typedefs.h"
 #include "yb_internal_conn.h"
@@ -2450,6 +2451,8 @@ pg_stat_get_replication_slot(PG_FUNCTION_ARGS)
 	PgStat_StatReplSlotEntry *slotent;
 	PgStat_StatReplSlotEntry allzero;
 
+	PgStat_StatReplSlotEntry yb_stored_slotent;
+
 	/* Initialise attributes information in the tuple descriptor */
 	tupdesc = CreateTemplateTupleDesc(PG_STAT_GET_REPLICATION_SLOT_COLS);
 	TupleDescInitEntry(tupdesc, (AttrNumber) 1, "slot_name",
@@ -2483,6 +2486,15 @@ pg_stat_get_replication_slot(PG_FUNCTION_ARGS)
 
 	namestrcpy(&slotname, text_to_cstring(slotname_text));
 	slotent = pgstat_fetch_replslot(slotname);
+
+	/*
+	 * YB: The statistics of a slot streamed from the CDC table are those kept
+	 * with the slot, unless its walsender is on this node.
+	 */
+	if (IsYugaByteEnabled() &&
+		YbGetStoredReplSlotStats(NameStr(slotname), &yb_stored_slotent))
+		slotent = &yb_stored_slotent;
+
 	if (!slotent)
 	{
 		/*

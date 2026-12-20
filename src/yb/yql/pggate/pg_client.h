@@ -395,7 +395,7 @@ class PgClient {
   Result<cdc::ReportCdcTableSlotStatsResponsePB> ReportCdcTableSlotStats(
       const std::string& stream_id, uint64_t last_sent_time,
       const std::optional<std::pair<uint64_t, uint64_t>>& totals, uint64_t active_pid,
-      bool walsender_exiting);
+      bool walsender_exiting, const std::optional<std::string>& pg_stats);
 
   Result<uint64_t> GetCdcSafeTime(PgOid db_oid);
 

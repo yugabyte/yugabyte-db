@@ -286,6 +286,9 @@ message ReportCdcTableSlotStatsRequestPB {
   optional uint64 active_pid = 5;
   // The last report of the walsender, as it exits.
   optional bool walsender_exiting = 6;
+  // The slot's row of pg_stat_replication_slots on the walsender's node, in a format of
+  // postgres's own. Kept with the slot as it is.
+  optional string pg_stat_replication_slot = 7;
 }
 
 message ReportCdcTableSlotStatsResponsePB {
@@ -293,6 +296,8 @@ message ReportCdcTableSlotStatsResponsePB {
   // The totals of the slot after this report.
   optional uint64 change_event_count = 2;
   optional uint64 traffic_sent = 3;
+  // What was kept as pg_stat_replication_slot before this report, if anything.
+  optional string pg_stat_replication_slot = 4;
 }
 
 message UpdateAndPersistLSNResponsePB {

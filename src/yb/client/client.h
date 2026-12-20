@@ -766,7 +766,11 @@ class YBClient {
       std::shared_ptr<std::vector<TabletId>> xcluster_bootstrap_tablet_ids = nullptr);
 
   // List all the CDCSDK streams skipping the ones which do not have a replication slot name.
-  Result<std::vector<CDCSDKStreamInfo>> ListCDCSDKStreams();
+  // cdc_table_internal_streams, if given, gets the id of the internal stream of the CDC table of
+  // each database that has one, by database oid. Those streams have no slot, and are not in the
+  // result.
+  Result<std::vector<CDCSDKStreamInfo>> ListCDCSDKStreams(
+      std::unordered_map<uint32_t, std::string>* cdc_table_internal_streams = nullptr);
 
   void DeleteNotServingTablet(const TabletId& tablet_id, StdStatusCallback callback);
 

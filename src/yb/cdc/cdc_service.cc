@@ -6250,6 +6250,9 @@ void CDCServiceImpl::ReportCdcTableSlotStats(
       // Not that of a walsender that has taken the slot over on this tserver.
       entry.active_pid = 0;
     }
+    if (req->has_pg_stat_replication_slot()) {
+      entry.slot_pg_stats = req->pg_stat_replication_slot();
+    }
   }
   RPC_STATUS_RETURN_ERROR(
       cdc_state_table_->UpdateEntries({entry}), resp->mutable_error(), CDCErrorPB::INTERNAL_ERROR,
@@ -6267,6 +6270,9 @@ void CDCServiceImpl::ReportCdcTableSlotStats(
 
   resp->set_change_event_count(*entry.slot_change_event_count);
   resp->set_traffic_sent(*entry.slot_traffic_sent);
+  if (stored.slot_pg_stats) {
+    resp->set_pg_stat_replication_slot(*stored.slot_pg_stats);
+  }
   context.RespondSuccess();
 }
 

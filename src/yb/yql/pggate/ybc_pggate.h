@@ -1153,9 +1153,13 @@ YbcStatus YBCPgUpdateAndPersistLSN(
 // which the client has been sent the changes. change_event_count and traffic_sent are totals over
 // the life of the slot: with has_totals false, as in the walsender's first report, they are only
 // returned; otherwise they are what was returned then plus what the walsender has sent since.
+// pg_stats, if not NULL, is the slot's row of pg_stat_replication_slots on this node, in a format
+// of postgres's own, and is kept with the slot. stored_pg_stats, if not NULL, gets what was kept
+// before this report, allocated with YBCPAlloc, or NULL if nothing was.
 YbcStatus YBCPgReportCdcTableSlotStats(
     const char* stream_id, uint64_t last_sent_time, bool has_totals, uint64_t* change_event_count,
-    uint64_t* traffic_sent, uint64_t active_pid, bool walsender_exiting);
+    uint64_t* traffic_sent, uint64_t active_pid, bool walsender_exiting, const char* pg_stats,
+    char** stored_pg_stats);
 
 // The CDC safe time of a database, as a hybrid time comparable to pg_yb_cdc_changes.commit_time.
 // Every change that commits at or before it is in pg_yb_cdc_changes. 0 while the database has
