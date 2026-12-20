@@ -341,7 +341,10 @@ paths:
         (base) backup. Pass either the full backup UUID or any incremental backup
         UUID in the chain.
 
-        `pageListBackups` returns only full backups; use this API to retrieve incrementals.
+        `pageListBackups` returns only full backups, unless its filter has task_uuid_list;
+        use this
+
+        API to retrieve incrementals.
 
         Rows are ordered by create time. The order is descending by default.
 
@@ -6442,7 +6445,9 @@ components:
           type: string
           readOnly: true
         location:
-          description: Backup storage location path or URI.
+          description: Backup storage location path or URI. ********** when the customer's
+            or the user's features hide backup storage locations (universes.details.backups.storageLocation
+            is hidden).
           type: string
           readOnly: true
         host_base:
@@ -6496,7 +6501,9 @@ components:
           format: int64
           readOnly: true
         default_location:
-          description: Default storage location for this keyspace backup.
+          description: Default storage location for this keyspace backup. **********
+            when the customer's or the user's features hide backup storage locations
+            (universes.details.backups.storageLocation is hidden).
           type: string
           readOnly: true
         per_region_locations:

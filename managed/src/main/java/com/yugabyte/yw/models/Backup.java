@@ -1104,12 +1104,6 @@ public class Backup extends Model {
    */
   public static List<Backup> fetchAllBackupsByBaseBackupUUID(
       UUID customerUUID, UUID baseBackupUUID, @Nullable BackupState state) {
-    return fetchAllBackupsByBaseBackupUUID(customerUUID, baseBackupUUID, state, 0 /* no limit */);
-  }
-
-  /** The newest {@code limit} backups of a chain, newest first; {@code limit} 0 for all of them. */
-  public static List<Backup> fetchAllBackupsByBaseBackupUUID(
-      UUID customerUUID, UUID baseBackupUUID, @Nullable BackupState state, int limit) {
     ExpressionList<Backup> query =
         find.query()
             .where()
@@ -1118,7 +1112,7 @@ public class Backup extends Model {
     if (state != null) {
       query.eq("state", state);
     }
-    return query.orderBy().desc("create_time").setMaxRows(limit).findList();
+    return query.orderBy().desc("create_time").findList();
   }
 
   /**
@@ -1255,8 +1249,7 @@ public class Backup extends Model {
 
   public static BackupPagedApiResponse createResponse(BackupPagedResponse response) {
     List<Backup> backups = response.getEntities();
-    List<BackupResp> backupList =
-        backups.stream().map(BackupUtil::toBackupResp).collect(Collectors.toList());
+    List<BackupResp> backupList = BackupUtil.toBackupResps(backups);
     return response.setData(backupList, new BackupPagedApiResponse());
   }
 

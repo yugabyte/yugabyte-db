@@ -46,10 +46,8 @@ import com.yugabyte.yw.models.common.YbaApi;
 import com.yugabyte.yw.models.common.YbaApi.YbaApiVisibility;
 import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.configs.CustomerConfig.ConfigType;
-import com.yugabyte.yw.models.extended.UserWithFeatures;
 import com.yugabyte.yw.models.filters.BackupFilter;
 import com.yugabyte.yw.models.filters.RestoreFilter;
-import com.yugabyte.yw.models.helpers.CommonUtils;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.paging.BackupPagedApiResponse;
 import com.yugabyte.yw.models.paging.BackupPagedQuery;
@@ -138,7 +136,7 @@ public class BackupsController extends AuthenticatedController {
   })
   public Result list(UUID customerUUID, UUID universeUUID) {
     List<Backup> backups = Backup.fetchByUniverseUUID(customerUUID, universeUUID);
-    Boolean isStorageLocMasked = isStorageLocationMasked(customerUUID);
+    boolean isStorageLocMasked = BackupUtil.isStorageLocationMasked(customerUUID);
     // If either customer or user featureConfig has storageLocation hidden,
     // mask the string in each backup.
     if (isStorageLocMasked) {
@@ -146,7 +144,7 @@ public class BackupsController extends AuthenticatedController {
         BackupTableParams params = backup.getBackupInfo();
         String loc = params.storageLocation;
         if ((loc != null) && !loc.isEmpty()) {
-          params.storageLocation = "**********";
+          params.storageLocation = BackupUtil.MASKED_STORAGE_LOCATION;
         }
         backup.setBackupInfo(params);
       }
@@ -164,12 +162,12 @@ public class BackupsController extends AuthenticatedController {
   public Result get(UUID customerUUID, UUID backupUUID) {
     Customer.getOrBadRequest(customerUUID);
     Backup backup = Backup.getOrBadRequest(customerUUID, backupUUID);
-    Boolean isStorageLocMasked = isStorageLocationMasked(customerUUID);
+    boolean isStorageLocMasked = BackupUtil.isStorageLocationMasked(customerUUID);
     if (isStorageLocMasked) {
       BackupTableParams params = backup.getBackupInfo();
       String loc = params.storageLocation;
       if ((loc != null) && !loc.isEmpty()) {
-        params.storageLocation = "**********";
+        params.storageLocation = BackupUtil.MASKED_STORAGE_LOCATION;
       }
       backup.setBackupInfo(params);
     }
@@ -884,22 +882,6 @@ public class BackupsController extends AuthenticatedController {
             Objects.toString(backup.getBackupUUID(), null),
             Audit.ActionType.Edit);
     return PlatformResults.withData(backup);
-  }
-
-  private Boolean isStorageLocationMasked(UUID customerUUID) {
-    JsonNode custStorageLoc =
-        CommonUtils.getNodeProperty(
-            Customer.get(customerUUID).getFeatures(), "universes.details.backups.storageLocation");
-    boolean isStorageLocMasked = custStorageLoc != null && custStorageLoc.asText().equals("hidden");
-    if (!isStorageLocMasked) {
-      UserWithFeatures user = RequestContext.get(TokenAuthenticator.USER);
-      JsonNode userStorageLoc =
-          CommonUtils.getNodeProperty(
-              user.getFeatures(), "universes.details.backups.storageLocation");
-      isStorageLocMasked = userStorageLoc != null && userStorageLoc.asText().equals("hidden");
-    }
-
-    return isStorageLocMasked;
   }
 
   private void updateBackupStorageConfig(

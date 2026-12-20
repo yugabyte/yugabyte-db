@@ -24,6 +24,8 @@ import com.yugabyte.yw.common.backuprestore.ybc.YbcBackupUtil;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcBackupUtil.YbcBackupResponse;
 import com.yugabyte.yw.common.metrics.MetricService;
 import com.yugabyte.yw.common.utils.Pair;
+import com.yugabyte.yw.controllers.RequestContext;
+import com.yugabyte.yw.controllers.TokenAuthenticator;
 import com.yugabyte.yw.forms.BackupRequestParams;
 import com.yugabyte.yw.forms.BackupTableParams;
 import com.yugabyte.yw.forms.RestoreBackupParams;
@@ -40,6 +42,7 @@ import com.yugabyte.yw.models.BackupResp;
 import com.yugabyte.yw.models.BackupResp.BackupRespBuilder;
 import com.yugabyte.yw.models.CommonBackupInfo;
 import com.yugabyte.yw.models.CommonBackupInfo.CommonBackupInfoBuilder;
+import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.KmsConfig;
 import com.yugabyte.yw.models.Metric;
 import com.yugabyte.yw.models.PitrConfig;
@@ -49,10 +52,14 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageData;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageNFSData;
+import com.yugabyte.yw.models.extended.UserWithFeatures;
+import com.yugabyte.yw.models.helpers.CommonUtils;
 import com.yugabyte.yw.models.helpers.KeyspaceTablesList;
 import com.yugabyte.yw.models.helpers.KnownAlertLabels;
 import com.yugabyte.yw.models.helpers.PlatformMetrics;
 import com.yugabyte.yw.models.helpers.TaskType;
+import io.ebean.DB;
+import io.ebean.SqlRow;
 import io.swagger.annotations.ApiModelProperty;
 import java.time.Duration;
 import java.time.Instant;
@@ -106,6 +113,9 @@ public class BackupUtil {
   public static final long MIN_SCHEDULE_DURATION_IN_MILLIS = MIN_SCHEDULE_DURATION_IN_SECS * 1000L;
   public static final long MIN_INCREMENTAL_SCHEDULE_DURATION_IN_MILLIS = 1800000L;
   public static final String BACKUP_SIZE_FIELD = "backup_size_in_bytes";
+  public static final String MASKED_STORAGE_LOCATION = "**********";
+  private static final String STORAGE_LOCATION_FEATURE =
+      "universes.details.backups.storageLocation";
   public static final String YBC_BACKUP_IDENTIFIER = "ybc_backup";
   public static final String YB_CLOUD_COMMAND_TYPE = "table";
   public static final String K8S_CERT_PATH = "/opt/certs/yugabyte/";
@@ -358,21 +368,109 @@ public class BackupUtil {
   }
 
   public static BackupResp toBackupResp(Backup backup) {
+    return toBackupResps(Collections.singletonList(backup)).get(0);
+  }
 
-    Boolean isStorageConfigPresent = checkIfStorageConfigExists(backup);
-    Boolean isUniversePresent = checkIfUniverseExists(backup);
-    // The list endpoints map every row through here: read only the newest backup of the chain and
-    // whether there is a second, not the whole chain.
-    List<Backup> backupChain =
-        Backup.fetchAllBackupsByBaseBackupUUID(
-            backup.getCustomerUUID(), backup.getBaseBackupUUID(), null /* state */, 2);
+  /**
+   * The responses of a page of backups, in its order. The chains, storage configs and universes of
+   * the rows are read in a few queries for the whole page, not a few per row.
+   */
+  public static List<BackupResp> toBackupResps(List<Backup> backups) {
+    Set<UUID> universes =
+        Universe.getExistingUUIDs(
+            backups.stream()
+                .map(Backup::getUniverseUUID)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet()));
+    Set<UUID> storageConfigs = new HashSet<>();
+    Map<UUID, Backup> chainHeads = new HashMap<>();
+    Map<UUID, Long> chainSizes = new HashMap<>();
+    backups.stream()
+        .collect(Collectors.groupingBy(Backup::getCustomerUUID))
+        .forEach(
+            (customerUUID, customerBackups) -> {
+              storageConfigs.addAll(existingStorageConfigs(customerUUID, customerBackups));
+              readChains(customerUUID, customerBackups, chainHeads, chainSizes);
+            });
+    return backups.stream()
+        .map(
+            backup ->
+                toBackupResp(
+                    backup,
+                    storageConfigs.contains(backup.getStorageConfigUUID()),
+                    universes.contains(backup.getUniverseUUID()),
+                    chainHeads.get(backup.getBaseBackupUUID()),
+                    chainSizes.getOrDefault(backup.getBaseBackupUUID(), 0L)))
+        .collect(Collectors.toList());
+  }
+
+  private static Set<UUID> existingStorageConfigs(UUID customerUUID, List<Backup> backups) {
+    Set<UUID> configUUIDs =
+        backups.stream()
+            .map(Backup::getStorageConfigUUID)
+            .filter(Objects::nonNull)
+            .collect(Collectors.toSet());
+    if (configUUIDs.isEmpty()) {
+      return Collections.emptySet();
+    }
+    return new HashSet<>(
+        CustomerConfig.find
+            .query()
+            .where()
+            .eq("customer_uuid", customerUUID)
+            .idIn(configUUIDs)
+            .findIds());
+  }
+
+  /** Puts the newest backup of each chain of the backups, and the chain's size, by base UUID. */
+  private static void readChains(
+      UUID customerUUID,
+      List<Backup> backups,
+      Map<UUID, Backup> chainHeads,
+      Map<UUID, Long> chainSizes) {
+    Set<UUID> baseUUIDs =
+        backups.stream().map(Backup::getBaseBackupUUID).collect(Collectors.toSet());
+    // The window counts the whole chain: it runs before DISTINCT ON keeps the newest row.
+    List<SqlRow> rows =
+        DB.sqlQuery(
+                "select distinct on (base_backup_uuid) base_backup_uuid, backup_uuid,"
+                    + " count(*) over (partition by base_backup_uuid) as chain_size"
+                    + " from backup where customer_uuid = :customerUUID"
+                    + " and base_backup_uuid in (:baseUUIDs)"
+                    + " order by base_backup_uuid, create_time desc")
+            .setParameter("customerUUID", customerUUID)
+            .setParameter("baseUUIDs", baseUUIDs)
+            .findList();
+    Map<UUID, UUID> headUUIDs = new HashMap<>();
+    for (SqlRow row : rows) {
+      UUID baseUUID = row.getUUID("base_backup_uuid");
+      headUUIDs.put(row.getUUID("backup_uuid"), baseUUID);
+      chainSizes.put(baseUUID, row.getLong("chain_size"));
+    }
+    if (headUUIDs.isEmpty()) {
+      return;
+    }
+    // Loaded through Ebean for the state, which the column stores by its @EnumValue name.
+    Backup.find
+        .query()
+        .select("state, createTime")
+        .where()
+        .idIn(headUUIDs.keySet())
+        .findList()
+        .forEach(head -> chainHeads.put(headUUIDs.get(head.getBackupUUID()), head));
+  }
+
+  private static BackupResp toBackupResp(
+      Backup backup,
+      boolean isStorageConfigPresent,
+      boolean isUniversePresent,
+      @Nullable Backup chainHead,
+      long chainSize) {
     Date lastIncrementDate = null;
-    boolean hasIncrements = false;
     BackupState lastBackupState = BackupState.Completed;
-    if (CollectionUtils.isNotEmpty(backupChain)) {
-      lastIncrementDate = backupChain.get(0).getCreateTime();
-      lastBackupState = backupChain.get(0).getState();
-      hasIncrements = backupChain.size() > 1;
+    if (chainHead != null) {
+      lastIncrementDate = chainHead.getCreateTime();
+      lastBackupState = chainHead.getState();
     }
     Boolean onDemand = (backup.getScheduleUUID() == null);
     BackupRespBuilder builder =
@@ -392,7 +490,7 @@ public class BackupUtil {
             .storageConfigType(backup.getBackupInfo().storageConfigType)
             .fullChainSizeInBytes(backup.getBackupInfo().fullChainSizeInBytes)
             .commonBackupInfo(getCommonBackupInfo(backup))
-            .hasIncrementalBackups(hasIncrements)
+            .hasIncrementalBackups(chainSize > 1)
             .lastIncrementalBackupTime(lastIncrementDate)
             .lastBackupState(lastBackupState)
             .scheduleName(backup.getScheduleName())
@@ -400,6 +498,23 @@ public class BackupUtil {
             .useRoles(backup.getBackupInfo().getUseRoles());
 
     return builder.build();
+  }
+
+  /** Whether the customer's or the request user's features hide backup storage locations. */
+  public static boolean isStorageLocationMasked(UUID customerUUID) {
+    JsonNode custStorageLoc =
+        CommonUtils.getNodeProperty(
+            Customer.get(customerUUID).getFeatures(), STORAGE_LOCATION_FEATURE);
+    if (custStorageLoc != null && custStorageLoc.asText().equals("hidden")) {
+      return true;
+    }
+    UserWithFeatures user = RequestContext.getIfPresent(TokenAuthenticator.USER);
+    if (user == null) {
+      return false;
+    }
+    JsonNode userStorageLoc =
+        CommonUtils.getNodeProperty(user.getFeatures(), STORAGE_LOCATION_FEATURE);
+    return userStorageLoc != null && userStorageLoc.asText().equals("hidden");
   }
 
   public static CommonBackupInfo getCommonBackupInfo(Backup backup) {

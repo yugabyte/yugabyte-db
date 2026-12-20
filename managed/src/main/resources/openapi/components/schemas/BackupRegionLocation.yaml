@@ -7,7 +7,7 @@ properties:
     type: string
     readOnly: true
   location:
-    description: Backup storage location path or URI.
+    description: Backup storage location path or URI. ********** when the customer's or the user's features hide backup storage locations (universes.details.backups.storageLocation is hidden).
     type: string
     readOnly: true
   host_base:

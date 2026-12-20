@@ -16,10 +16,13 @@ import com.yugabyte.yba.v2.client.api.BackupAndRestoreApi;
 import com.yugabyte.yba.v2.client.models.Backup;
 import com.yugabyte.yba.v2.client.models.BackupApiFilter;
 import com.yugabyte.yba.v2.client.models.BackupInfo;
+import com.yugabyte.yba.v2.client.models.BackupKeyspaceTables;
 import com.yugabyte.yba.v2.client.models.BackupPagedQuerySpec;
 import com.yugabyte.yba.v2.client.models.BackupState;
+import com.yugabyte.yba.v2.client.models.IncrementalBackupPagedQuerySpec;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.backuprestore.BackupUtil;
 import com.yugabyte.yw.forms.BackupTableParams;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Universe;
@@ -27,10 +30,12 @@ import com.yugabyte.yw.models.Users;
 import com.yugabyte.yw.models.configs.CustomerConfig;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import org.junit.Before;
 import org.junit.Test;
+import play.libs.Json;
 
 public class BackupApiTest extends FakeDBApplication {
 
@@ -206,5 +211,102 @@ public class BackupApiTest extends FakeDBApplication {
     otherBackup.setTaskUUID(full.getTaskUUID());
     otherBackup.save();
     assertEquals(List.of(full.getBackupUUID()), listByTasks(full.getTaskUUID()));
+  }
+
+  @Test
+  public void listsMapEachRowsOwnChain() throws ApiException {
+    long now = System.currentTimeMillis();
+    com.yugabyte.yw.models.Backup chained = fullBackup(customer, universe.getUniverseUUID(), now);
+    incrementalBackup(chained, now + 1000);
+    com.yugabyte.yw.models.Backup newest = incrementalBackup(chained, now + 2000);
+    newest.transitionState(com.yugabyte.yw.models.Backup.BackupState.Failed);
+    com.yugabyte.yw.models.Backup alone = fullBackup(customer, universe.getUniverseUUID(), now);
+    com.yugabyte.yw.models.Backup orphan = fullBackup(customer, UUID.randomUUID(), now);
+
+    BackupPagedQuerySpec spec = new BackupPagedQuerySpec();
+    spec.offset(0).limit(10);
+    Map<UUID, BackupInfo> infos =
+        api.pageListBackups(customer.getUuid(), spec).getEntities().stream()
+            .collect(Collectors.toMap(b -> b.getInfo().getUuid(), Backup::getInfo));
+
+    BackupInfo chainedInfo = infos.get(chained.getBackupUUID());
+    assertTrue(chainedInfo.getHasIncrementalBackups());
+    assertEquals(BackupState.BackupFailed, chainedInfo.getLastBackupState());
+    assertEquals(now + 2000, chainedInfo.getLastIncrementalBackupTime().toInstant().toEpochMilli());
+    BackupInfo aloneInfo = infos.get(alone.getBackupUUID());
+    assertFalse(aloneInfo.getHasIncrementalBackups());
+    assertEquals(BackupState.BackupInProgress, aloneInfo.getLastBackupState());
+    assertTrue(aloneInfo.getIsUniversePresent());
+    assertFalse(infos.get(orphan.getBackupUUID()).getIsUniversePresent());
+
+    // Every row of the incremental list belongs to the one chain.
+    IncrementalBackupPagedQuerySpec chainSpec = new IncrementalBackupPagedQuerySpec();
+    chainSpec.offset(0).limit(10);
+    List<BackupInfo> chain =
+        api
+            .pageListIncrementalBackups(customer.getUuid(), chained.getBackupUUID(), chainSpec)
+            .getEntities()
+            .stream()
+            .map(Backup::getInfo)
+            .collect(Collectors.toList());
+    assertEquals(3, chain.size());
+    for (BackupInfo info : chain) {
+      assertTrue(info.getHasIncrementalBackups());
+      assertEquals(BackupState.BackupFailed, info.getLastBackupState());
+    }
+  }
+
+  @Test
+  public void masksStorageLocationsWhenFeaturesHideThem() throws ApiException {
+    long now = System.currentTimeMillis();
+    com.yugabyte.yw.models.Backup full = fullBackup(customer, universe.getUniverseUUID(), now);
+    BackupUtil.RegionLocations region = new BackupUtil.RegionLocations();
+    region.REGION = "region-1";
+    region.LOCATION = "s3://bucket/region-1";
+    BackupTableParams params = full.getBackupInfo();
+    params.regionLocations = List.of(region);
+    full.setBackupInfo(params);
+    full.save();
+    incrementalBackup(full, now + 1000);
+
+    BackupKeyspaceTables tables =
+        api.getBackup(customer.getUuid(), full.getBackupUUID())
+            .getSpec()
+            .getKeyspaceTables()
+            .get(0);
+    assertEquals(full.getBackupInfo().storageLocation, tables.getDefaultLocation());
+    assertEquals("s3://bucket/region-1", tables.getPerRegionLocations().get(0).getLocation());
+
+    customer.upsertFeatures(
+        Json.parse("{\"universes\":{\"details\":{\"backups\":{\"storageLocation\":\"hidden\"}}}}"));
+
+    tables =
+        api.getBackup(customer.getUuid(), full.getBackupUUID())
+            .getSpec()
+            .getKeyspaceTables()
+            .get(0);
+    assertEquals(BackupUtil.MASKED_STORAGE_LOCATION, tables.getDefaultLocation());
+    assertEquals(
+        BackupUtil.MASKED_STORAGE_LOCATION, tables.getPerRegionLocations().get(0).getLocation());
+    assertEquals("region-1", tables.getPerRegionLocations().get(0).getRegion());
+
+    BackupPagedQuerySpec spec = new BackupPagedQuerySpec();
+    spec.offset(0).limit(10);
+    for (Backup listed : api.pageListBackups(customer.getUuid(), spec).getEntities()) {
+      assertEquals(
+          BackupUtil.MASKED_STORAGE_LOCATION,
+          listed.getSpec().getKeyspaceTables().get(0).getDefaultLocation());
+    }
+    IncrementalBackupPagedQuerySpec chainSpec = new IncrementalBackupPagedQuerySpec();
+    chainSpec.offset(0).limit(10);
+    List<Backup> chain =
+        api.pageListIncrementalBackups(customer.getUuid(), full.getBackupUUID(), chainSpec)
+            .getEntities();
+    assertEquals(2, chain.size());
+    for (Backup listed : chain) {
+      assertEquals(
+          BackupUtil.MASKED_STORAGE_LOCATION,
+          listed.getSpec().getKeyspaceTables().get(0).getDefaultLocation());
+    }
   }
 }
