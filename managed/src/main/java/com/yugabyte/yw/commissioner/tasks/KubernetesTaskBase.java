@@ -1637,9 +1637,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     boolean stepDownMasterLeader =
         serverType == ServerType.MASTER
             && !isReadOnlyCluster
-            && (edit ? currPlacement : newPlacement)
-                    .masters.values().stream().mapToInt(Integer::intValue).sum()
-                > 1
+            && newPlacement.masters.values().stream().mapToInt(Integer::intValue).sum() > 1
             && confGetter.getConfForScope(
                 getUniverse(), UniverseConfKeys.ybUpgradeStepDownMasterLeader);
 
