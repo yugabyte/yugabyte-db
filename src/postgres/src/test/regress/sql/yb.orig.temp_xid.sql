@@ -88,6 +88,36 @@ WITH d AS (DELETE FROM tmp_cte WHERE k = 3 RETURNING *) SELECT * FROM d;
 COMMIT;
 SELECT * FROM tmp_cte ORDER BY k;
 
+-- Same, for a temp child written through a YB inheritance parent (#40428).
+CREATE TABLE yb_parent (k int, v int);
+CREATE TEMP TABLE tmp_child () INHERITS (yb_parent);
+INSERT INTO yb_parent VALUES (1, 1);
+INSERT INTO tmp_child VALUES (2, 2);
+UPDATE yb_parent SET v = v + 10;
+SELECT tableoid::regclass, * FROM yb_parent ORDER BY k;
+DELETE FROM yb_parent WHERE k = 2;
+SELECT tableoid::regclass, * FROM yb_parent ORDER BY k;
+DROP TABLE yb_parent CASCADE;
+
+-- Same, for a cached plan first built for a YB table and then re-bound to a
+-- temp table that shadows it (#38698).
+CREATE TABLE public.shadowed (k int);
+PREPARE ins_shadowed(int) AS INSERT INTO shadowed VALUES ($1);
+CREATE FUNCTION ins_shadowed_fn(i int) RETURNS void LANGUAGE plpgsql
+	AS $$ BEGIN INSERT INTO shadowed VALUES (i); END $$;
+EXECUTE ins_shadowed(0);
+SELECT ins_shadowed_fn(100);
+CREATE TEMP TABLE shadowed (k int);
+EXECUTE ins_shadowed(1);
+EXECUTE ins_shadowed(2);
+SELECT ins_shadowed_fn(101);
+SELECT ins_shadowed_fn(102);
+SELECT * FROM pg_temp.shadowed ORDER BY k;
+SELECT * FROM public.shadowed ORDER BY k;
+DEALLOCATE ins_shadowed;
+DROP FUNCTION ins_shadowed_fn;
+DROP TABLE pg_temp.shadowed, public.shadowed;
+
 -- An explicitly assigned xid is committed or aborted with its transaction
 -- (#33128, #36986).
 SELECT txid_current() IS NOT NULL AS assigned;
