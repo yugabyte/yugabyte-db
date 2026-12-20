@@ -349,6 +349,16 @@ class ManualCallbackCoordinatorContext : public StubSnapshotCoordinatorContext {
       return;
     }
     shutdown_ = true;
+    // Abort unapplied writes as Raft does on shutdown: the submitted WriteQuery is owned by the
+    // operation's completion callback and leaks if the operation is dropped uncompleted.
+    std::deque<DeferredWrite> deferred_writes;
+    {
+      std::lock_guard l(mu_);
+      deferred_writes.swap(deferred_writes_);
+    }
+    for (auto& write : deferred_writes) {
+      write.op->CompleteWithStatus(STATUS(Aborted, "Coordinator context shutting down"));
+    }
     scheduler_.Shutdown();
     io_thread_pool_.Shutdown();
     io_thread_pool_.Join();
