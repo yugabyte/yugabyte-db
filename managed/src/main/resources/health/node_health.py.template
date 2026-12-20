@@ -3802,10 +3802,12 @@ def main():
             coordinator.add_check(checker, "check_ysql_cgroup_memory_usage")
         if n.is_ybc_enabled:
             coordinator.add_check(checker, "check_yb_controller_availability", max_tries=3)
-            if not args.metrics_only:
-                # HealthChecker stores this metric from every report, so the per-minute
-                # node_exporter collection must not publish it as well.
-                coordinator.add_check(checker, "check_yb_controller_process_count")
+            # HealthChecker stores this metric from every report, so the per-minute node_exporter
+            # collection must not publish it as well. Not on Kubernetes, where YBC runs in its own
+            # container, out of this /proc. The retries, 30 s apart, outlast a YBC's bind retry
+            # (PLAT-23736), so a duplicate that is about to exit is not reported.
+            if not args.metrics_only and not n.is_k8s:
+                coordinator.add_check(checker, "check_yb_controller_process_count", max_tries=3)
             coordinator.add_check(checker, "check_process_stats", YB_CONTROLLER)
         coordinator.add_check(checker, "check_process_stats", POSTMASTER)
         coordinator.add_check(checker, "check_process_stats", TSERVER)
