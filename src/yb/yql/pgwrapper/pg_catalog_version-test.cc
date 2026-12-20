@@ -3585,7 +3585,7 @@ TEST_F(PgCatalogVersionTest, InvalMessageDeltaTableLoad) {
       return result;
     };
     auto open_table_count_before = CHECK_RESULT(open_table_count());
-    auto get_schema_count_before = CHECK_RESULT(open_table_count());
+    auto get_schema_count_before = CHECK_RESULT(get_schema_count());
     for (int col = 0; col < 100; col++) {
       ASSERT_OK(conn1.ExecuteFormat("alter table test_table$0 add column c$1 int", i, col));
       auto res = CHECK_RESULT(conn2.FetchFormat("select * from test_table$0", i));
@@ -3599,10 +3599,10 @@ TEST_F(PgCatalogVersionTest, InvalMessageDeltaTableLoad) {
               << ", get_schema_count_after: " << get_schema_count_after;
     if (i == 0) {
       ASSERT_EQ(open_table_count_after - open_table_count_before, 143);
-      ASSERT_EQ(get_schema_count_after - get_schema_count_before, 655);
+      ASSERT_EQ(get_schema_count_after - get_schema_count_before, 708);
     } else {
       ASSERT_EQ(open_table_count_after - open_table_count_before, 638);
-      ASSERT_EQ(get_schema_count_after - get_schema_count_before, 755);
+      ASSERT_EQ(get_schema_count_after - get_schema_count_before, 808);
     }
   }
 }
