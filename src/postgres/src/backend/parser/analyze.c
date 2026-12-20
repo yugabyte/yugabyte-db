@@ -60,6 +60,7 @@
 #include "commands/dbcommands.h"
 #include "pg_yb_utils.h"
 
+
 /* Passthrough data for transformPLAssignStmtTarget */
 typedef struct SelectStmtPassthrough
 {
