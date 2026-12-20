@@ -222,6 +222,10 @@ DEFINE_test_flag(bool, pause_before_replicate_batch, false,
 DEFINE_test_flag(bool, request_vote_respond_leader_still_alive, false,
                  "Fake rejection to vote due to leader still alive");
 
+DEFINE_test_flag(int32, delay_vote_ms, 0,
+                 "Delay handling each vote request, and starting the real election after a won "
+                 "pre-election, by this many milliseconds.");
+
 METRIC_DEFINE_counter(tablet, follower_memory_pressure_rejections,
     "Follower Memory Pressure Rejections (deprecated)",
     yb::MetricUnit::kRequests,
@@ -2661,6 +2665,9 @@ Status RaftConsensus::RequestVote(const VoteRequestPB* request, VoteResponsePB* 
                "peer", peer_uuid(),
                "tablet", tablet_id());
   bool preelection = request->preelection();
+  if (FLAGS_TEST_delay_vote_ms > 0) {
+    std::this_thread::sleep_for(1ms * FLAGS_TEST_delay_vote_ms);
+  }
 
   response->set_responder_uuid(state_->GetPeerUuid());
   response->set_preelection(preelection);
@@ -3939,6 +3946,9 @@ void RaftConsensus::DoElectionCallback(const LeaderElectionData& data,
   if (result.preelection) {
     LOG_WITH_PREFIX(INFO) << "Leader pre-election won for term " << result.election_term;
     lock.unlock();
+    if (FLAGS_TEST_delay_vote_ms > 0) {
+      std::this_thread::sleep_for(1ms * FLAGS_TEST_delay_vote_ms);
+    }
     WARN_NOT_OK(DoStartElection(data, PreElected::kTrue), "Start election failed: ");
     return;
   }
