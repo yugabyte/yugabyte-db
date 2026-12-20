@@ -121,7 +121,10 @@ public class BackupAndRestoreHandler {
         b -> toV2Backup(respsByUUID.get(b.getBackupUUID()), maskLocations));
   }
 
-  /** Masks the storage locations as v1 does when the customer's or user's features hide them. */
+  /**
+   * Masks the storage locations when the customer's or the user's features hide them, as v1 get
+   * masks backupInfo.storageLocation.
+   */
   private static api.v2.models.Backup toV2Backup(BackupResp resp, boolean maskLocations) {
     api.v2.models.Backup backup = BackupMapper.INSTANCE.toBackup(resp);
     if (maskLocations) {
