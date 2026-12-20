@@ -276,7 +276,10 @@ paths:
         is still running is returned too; its state shows when it finishes. info.task_uuid
         is the
 
-        task that took the backup.
+        task that took the backup. A hidden backup (an xCluster bootstrap backup its
+        task hasn''t
+
+        unhidden) isn''t returned, even though the list returns it with show_hidden.
 
         '
       tags:
@@ -289,7 +292,8 @@ paths:
             the caller's customer, or the caller's role has no read permission on
             the customer
         '404':
-          description: The customer has no backup with this UUID
+          description: The customer has no backup with this UUID, or the backup is
+            hidden
         '500':
           description: Server error
       security:
