@@ -42,7 +42,7 @@ The stack also replaces the earlier drafts built on that prototype, which are st
 | Area | State | Left before release |
 |---|---|---|
 | Capture: write path, scope, CDC safe time (layers 1, 2, 3, 15) | Built and tested | A table that joins a polled colocated tablet, a superseded poller, and stuck tablets ([limitations](#limitations-and-future-work) 2–4) |
-| Slots and walsender (6, 7, 8, 14) | Built and tested | Read the table as an internal role ([Access control](#access-control)); show the walsender in `pg_replication_slots` (limitation 18) |
+| Slots and walsender (6, 7, 8, 14) | Built and tested | Read the table as an internal role ([Access control](#access-control)); show the walsender in `pg_replication_slots` without the slot lock (limitation 18) |
 | Garbage collection (9) | Built and tested | Check the table in `SetCdcTableGcBound` (guardrail 3); an AutoFlag for the bound; the DocDB owners' review |
 | Slot invalidation (17) | Built and tested | Decision 3 below |
 | Isolation between databases (16) | Built and tested | — |
@@ -1194,6 +1194,20 @@ cdc_state entry with its own uuid, and publishes the metrics:
   lag, average GetChanges and apply latencies, rows and bytes written, poll and apply failure counts, and
   the last error with its time. A tserver doesn't know the publications, only the tables.
 
+**SQL.** What postgres shows of a slot streamed from the CDC table:
+
+| View | Column | From |
+|---|---|---|
+| `pg_replication_slots` | `active` | Whether a session holds the slot's advisory lock, which its walsender holds while it streams (`yb_enable_replication_slot_exclusive_lock`; without it, always false). Checked by trying the lock in share mode, and only for a slot with a reported pid: a walsender that starts while the lock is tried fails as if the slot were being streamed, and without a pid there is no walsender to tell from a dead one. The slot has no tablets whose last use could say so. |
+| | `active_pid` | The pid in the walsender's last report, which it clears when it exits, while the slot is active. |
+| | `wal_status` | `lost` once the slot is invalidated ([Garbage collection](#garbage-collection)), `reserved` until then. The idle expiry of a virtual WAL slot (`cdc_intent_retention_ms`) doesn't apply. |
+| | `yb_stream_id` | The internal stream of the database, which is what is polled and retained for the slot. The slot's own stream has only its slot entry. |
+| `pg_stat_replication` | `write_lag`, `flush_lag`, `replay_lag` | Now minus the position, which is a commit time. A walsender whose client has confirmed everything sends a keepalive with the commit time its reader has read to, so the positions of a client that confirms keepalives, and with them the lags, follow while nothing commits. |
+| `pg_stat_replication_slots` | the counters | Kept with the slot, in its cdc_state entry, from the walsender's reports: postgres keeps them per node, in memory. A walsender starts from them, and a node that isn't streaming the slot shows them. `pg_stat_reset_replication_slot` resets them only on the node of the walsender. |
+
+`yb_cdc_safe_time()` returns the CDC safe time of the current database as this node has it, or NULL while
+the database has none.
+
 ## Correctness
 
 ### Failure model
@@ -1914,9 +1928,9 @@ fixed, fails where its comment says: the target refuses the DDL that creates the
     [Admin recovery](#admin-recovery).
 17. **xCluster isn't isolated.** The pollers share xCluster's consumer and poller code, and several changes
     reach xCluster with the flag off. See [xCluster isolation](#xcluster-isolation).
-18. **`pg_replication_slots` doesn't show the walsender.** For a slot streamed from the CDC table `active_pid` is
-    null and `active` is false **[inferred]**: only a virtual WAL writes the first, and the ack doesn't update the
-    active time that the second comes from. `pg_stat_replication` shows the walsender.
+18. **`pg_replication_slots` shows the walsender only with `yb_enable_replication_slot_exclusive_lock`.** Without
+    it `active` is false and `active_pid` is null for a slot streamed from the CDC table
+    ([Observability](#observability)). `pg_stat_replication` shows the walsender either way.
 
 ## Open questions
 

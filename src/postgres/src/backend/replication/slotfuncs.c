@@ -415,7 +415,32 @@ pg_get_replication_slots(PG_FUNCTION_ARGS)
 	 * on the function/view always working. See #23096 for more.
 	 */
 	if (IsYugaByteEnabled() && yb_enable_replication_commands)
+	{
 		YBCListReplicationSlots(&yb_replication_slots, &yb_numreplicationslots);
+
+		/*
+		 * A slot streamed from the CDC table is active while a walsender
+		 * holds its lock. It has no tablets of its own, whose last use is
+		 * what says so for a slot of the virtual WAL. Its pid is that of the
+		 * walsender that last had it, on whichever node, which the walsender
+		 * sets when it has the lock and clears when it exits. So the lock
+		 * only needs to be looked at for a slot with a pid, to tell a
+		 * walsender that streams from one that went without clearing it.
+		 * Looking at the lock of every slot would make a walsender that
+		 * starts at that moment fail, see YbIsReplicationSlotLockHeld.
+		 */
+		for (slotno = 0; slotno < (int) yb_numreplicationslots; slotno++)
+		{
+			YbcReplicationSlotDescriptor *slot = &yb_replication_slots[slotno];
+
+			if (!slot->cdc_table_slot)
+				continue;
+			slot->active = slot->active_pid != 0 &&
+				YbIsReplicationSlotLockHeld(slot->slot_name);
+			if (!slot->active)
+				slot->active_pid = 0;
+		}
+	}
 
 	yb_totalslots =
 		IsYugaByteEnabled() ? yb_numreplicationslots :
@@ -459,6 +484,16 @@ pg_get_replication_slots(PG_FUNCTION_ARGS)
 			namestrcpy(&slot_contents.data.name, slot->slot_name);
 			namestrcpy(&slot_contents.data.plugin, slot->output_plugin);
 			yb_stream_id = slot->stream_id;
+
+			/*
+			 * The stream of a slot streamed from the CDC table has only the
+			 * slot's position. What is polled and retained for the slot is
+			 * of the internal stream of the CDC table of its database.
+			 */
+			if (slot->cdc_table_slot &&
+				slot->cdc_table_internal_stream_id &&
+				slot->cdc_table_internal_stream_id[0] != '\0')
+				yb_stream_id = slot->cdc_table_internal_stream_id;
 			yb_stream_active = slot->active;
 			yb_lsn_type = slot->yb_lsn_type;
 			yb_stream_expired = slot->expired;

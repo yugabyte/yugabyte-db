@@ -115,6 +115,10 @@ struct CDCStateTableEntry {
   // Totals over the life of the slot, so that they don't restart with each walsender.
   std::optional<uint64_t> slot_change_event_count;
   std::optional<uint64_t> slot_traffic_sent;
+  // The slot's row of pg_stat_replication_slots as its walsender last had it, in a format that
+  // only postgres reads. Kept here so that the statistics are those of the slot, on whichever
+  // node its walsender runs or is asked about.
+  std::optional<std::string> slot_pg_stats;
 
   std::string ToString() const;
 };

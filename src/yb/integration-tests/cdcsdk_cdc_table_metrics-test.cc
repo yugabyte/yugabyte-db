@@ -58,18 +58,6 @@ class CDCSDKCdcTableMetricsTest : public CDCSDKCdcTableSystemTest {
 
   Result<xrepl::StreamId> InternalStreamId() { return VERIFY_RESULT(InternalStream())->StreamId(); }
 
-  // The stream of the slot itself, which only its slot entry in cdc_state is of.
-  Result<xrepl::StreamId> SlotStreamId(const std::string& slot_name) {
-    auto& catalog_manager = *VERIFY_RESULT(LeaderCatalogManager());
-    for (const auto& stream_id : catalog_manager.GetAllXReplStreamIds()) {
-      auto stream = catalog_manager.GetXReplStreamInfo(stream_id);
-      if (stream.ok() && (*stream)->GetCdcsdkYsqlReplicationSlotName().ToString() == slot_name) {
-        return stream_id;
-      }
-    }
-    return STATUS_FORMAT(NotFound, "No stream of slot $0", slot_name);
-  }
-
   // The metrics of the tablet on the internal stream, on the tserver that leads the tablet, where
   // its poller runs.
   Result<std::shared_ptr<xrepl::CdcTableStreamTabletMetrics>> InternalStreamTabletMetrics(
@@ -443,7 +431,7 @@ TEST_F(CDCSDKCdcTableMetricsTest, InternalStreamMetricsAcrossMasterRestart) {
 // client has confirmed.
 TEST_F(CDCSDKCdcTableMetricsTest, SlotMetricsFromWalsender) {
   auto conn = ASSERT_RESULT(SetUpStreamedTable());
-  const auto slot_stream_id = ASSERT_RESULT(SlotStreamId("slot1"));
+  const auto slot_stream_id = ASSERT_RESULT(StreamOfSlot("slot1"));
   const auto pg_ts = test_cluster_.pg_ts_idx_;
 
   Client client{"slot1"};
@@ -508,7 +496,7 @@ TEST_F(CDCSDKCdcTableMetricsTest, SlotMetricsFromWalsender) {
 // moves, so that it does not hold back what is kept for it. Nothing is lost or sent twice for it.
 TEST_F(CDCSDKCdcTableMetricsTest, IdleSlotFollowsTheSafeTime) {
   auto conn = ASSERT_RESULT(SetUpStreamedTable());
-  const auto slot_stream_id = ASSERT_RESULT(SlotStreamId("slot1"));
+  const auto slot_stream_id = ASSERT_RESULT(StreamOfSlot("slot1"));
   const auto pg_ts = test_cluster_.pg_ts_idx_;
 
   Client client{"slot1"};
@@ -556,7 +544,7 @@ TEST_F(CDCSDKCdcTableMetricsTest, IdleSlotFollowsTheSafeTime) {
 // new walsender carries the counters on rather than start them at 0.
 TEST_F(CDCSDKCdcTableMetricsTest, SlotMetricsWithoutWalsender) {
   auto conn = ASSERT_RESULT(SetUpStreamedTable());
-  const auto slot_stream_id = ASSERT_RESULT(SlotStreamId("slot1"));
+  const auto slot_stream_id = ASSERT_RESULT(StreamOfSlot("slot1"));
   const auto pg_ts = test_cluster_.pg_ts_idx_;
 
   Client client{"slot1"};
@@ -605,7 +593,7 @@ TEST_F(CDCSDKCdcTableMetricsTest, SlotMetricsWithoutWalsender) {
 // is kept with the slot, before any walsender is back, and the counters go on from there.
 TEST_F(CDCSDKCdcTableMetricsTest, SlotMetricsAcrossTserverRestart) {
   auto conn = ASSERT_RESULT(SetUpStreamedTable());
-  const auto slot_stream_id = ASSERT_RESULT(SlotStreamId("slot1"));
+  const auto slot_stream_id = ASSERT_RESULT(StreamOfSlot("slot1"));
   const auto pg_ts = test_cluster_.pg_ts_idx_;
 
   Client client{"slot1"};
@@ -653,7 +641,7 @@ TEST_F(CDCSDKCdcTableMetricsTest, SlotMetricsAcrossTserverRestart) {
 // streaming and reporting, and the tserver goes on publishing.
 TEST_F(CDCSDKCdcTableMetricsTest, SlotMetricsAcrossMasterRestart) {
   auto conn = ASSERT_RESULT(SetUpStreamedTable());
-  const auto slot_stream_id = ASSERT_RESULT(SlotStreamId("slot1"));
+  const auto slot_stream_id = ASSERT_RESULT(StreamOfSlot("slot1"));
   const auto pg_ts = test_cluster_.pg_ts_idx_;
 
   Client client{"slot1"};
@@ -693,7 +681,7 @@ TEST_F(CDCSDKCdcTableMetricsTest, SlotMetricsAcrossMasterRestart) {
 // old walsender reports once more after the new one.
 TEST_F(CDCSDKCdcTableMetricsTest, SlotMetricsMoveWithWalsender) {
   auto conn = ASSERT_RESULT(SetUpStreamedTable());
-  const auto slot_stream_id = ASSERT_RESULT(SlotStreamId("slot1"));
+  const auto slot_stream_id = ASSERT_RESULT(StreamOfSlot("slot1"));
   constexpr size_t kOldTserver = 0;
   constexpr size_t kNewTserver = 1;
   const auto uuid_of = [&](size_t tserver_index) {
@@ -720,7 +708,8 @@ TEST_F(CDCSDKCdcTableMetricsTest, SlotMetricsMoveWithWalsender) {
   ASSERT_EQ(SlotMetrics(kNewTserver, slot_stream_id), nullptr);
 
   // The walsender on the new tserver starts from the totals of the old one.
-  const auto carried_over = ASSERT_RESULT(ReportSlotStats(kNewTserver, slot_stream_id, ClusterNow()));
+  const auto carried_over =
+      ASSERT_RESULT(ReportSlotStats(kNewTserver, slot_stream_id, ClusterNow()));
   ASSERT_EQ(carried_over, (std::pair<uint64_t, uint64_t>{100, 5000}));
   ASSERT_EQ(
       ASSERT_RESULT(

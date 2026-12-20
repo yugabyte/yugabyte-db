@@ -34,6 +34,7 @@ DECLARE_uint64(cdc_table_gc_retention_ms);
 DECLARE_uint64(cdc_table_max_slot_retention_secs);
 DECLARE_uint32(cdc_table_slot_invalidation_fence_ms);
 DECLARE_uint32(cdc_table_unread_scan_interval_ms);
+DECLARE_uint32(ysql_yb_cdc_table_slot_stats_report_interval_ms);
 
 namespace yb::cdc {
 
@@ -155,6 +156,9 @@ TEST_F(CDCSDKCdcTableSlotInvalidationTest, SlotInvalidatedWhenBehind) {
 TEST_F(CDCSDKCdcTableSlotInvalidationTest, IdleSlotNotInvalidated) {
   // More than the 10 seconds between the acks of the changes that no table of the slot has.
   constexpr int kRetentionSecs = 25;
+  // A walsender moves the slot of a client that has confirmed everything when it reports the
+  // slot's statistics, and a slot that moves is not idle.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_cdc_table_slot_stats_report_interval_ms) = 3600 * 1000;
   auto conn = ASSERT_RESULT(SetUpStreamedTable());
   const auto out_file = GetTestPath("slot1.out");
   auto client = ASSERT_RESULT(StartRecvlogical("slot1", out_file, kAckOften));
@@ -226,8 +230,7 @@ TEST_F(CDCSDKCdcTableSlotInvalidationTest, QuietSlotOfBusyDatabaseKeepsUp) {
 // having sent a prefix of the changes without a gap.
 TEST_F(CDCSDKCdcTableSlotInvalidationTest, StreamingSlotStopsBeforeGc) {
   auto conn = ASSERT_RESULT(SetUpStreamedTable());
-  const auto slot = ASSERT_RESULT(xrepl::StreamId::FromString(
-      ASSERT_RESULT(conn.FetchRow<std::string>("SELECT yb_stream_id FROM pg_replication_slots"))));
+  const auto slot = ASSERT_RESULT(StreamOfSlot("slot1"));
   const auto internal_stream = stream_id_;
   const auto out_file = GetTestPath("slot1.out");
   auto args = kTestDecodingArgs;
@@ -313,8 +316,7 @@ TEST_F(CDCSDKCdcTableSlotInvalidationTest, ReadsStopWithoutHeartbeats) {
 
 TEST_F(CDCSDKCdcTableSlotInvalidationTest, InvalidatedSlotCanOnlyBeDropped) {
   auto conn = ASSERT_RESULT(SetUpStreamedTable());
-  const auto slot = ASSERT_RESULT(xrepl::StreamId::FromString(
-      ASSERT_RESULT(conn.FetchRow<std::string>("SELECT yb_stream_id FROM pg_replication_slots"))));
+  const auto slot = ASSERT_RESULT(StreamOfSlot("slot1"));
   ASSERT_OK(InsertRows(conn, "t1", 1, 10));
   const auto position = ASSERT_RESULT(Position(slot));
   ASSERT_OK(InvalidateSlots(slot, "for the test"));
