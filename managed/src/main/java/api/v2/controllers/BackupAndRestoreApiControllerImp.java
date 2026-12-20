@@ -3,6 +3,7 @@
 package api.v2.controllers;
 
 import api.v2.handlers.BackupAndRestoreHandler;
+import api.v2.models.Backup;
 import api.v2.models.BackupPagedQuerySpec;
 import api.v2.models.BackupPagedResp;
 import api.v2.models.GflagMetadata;
@@ -44,6 +45,11 @@ public class BackupAndRestoreApiControllerImp extends BackupAndRestoreApiControl
       Http.Request request, UUID cUUID, BackupPagedQuerySpec backupPagedQuerySpec)
       throws Exception {
     return handler.pageListBackups(cUUID, backupPagedQuerySpec);
+  }
+
+  @Override
+  public Backup getBackup(Http.Request request, UUID cUUID, UUID bUUID) throws Exception {
+    return handler.getBackup(cUUID, bUUID);
   }
 
   @Override

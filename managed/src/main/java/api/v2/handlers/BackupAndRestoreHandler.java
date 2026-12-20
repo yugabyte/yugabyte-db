@@ -24,6 +24,7 @@ import api.v2.utils.NormalizedPaginationSpec;
 import com.google.inject.Singleton;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.backuprestore.BackupUtil;
+import com.yugabyte.yw.forms.BackupTableParams.ActionType;
 import com.yugabyte.yw.forms.ybc.YbcGflags;
 import com.yugabyte.yw.models.Backup;
 import com.yugabyte.yw.models.Backup.BackupState;
@@ -60,6 +61,22 @@ public class BackupAndRestoreHandler {
     BackupPagedApiResponse response = Backup.pagedList(toPagedQuery(cUUID, spec));
     return HandlerPagingSupport.pagedResponse(
         new BackupPagedResp(), response, BackupMapper.INSTANCE::toBackup);
+  }
+
+  public api.v2.models.Backup getBackup(UUID cUUID, UUID bUUID) {
+    Customer.getOrNotFound(cUUID);
+    Backup backup =
+        Backup.maybeGet(cUUID, bUUID)
+            // The backup table also holds the rows of older restore tasks, which the list hides.
+            .filter(
+                b ->
+                    b.getBackupInfo().actionType == null
+                        || b.getBackupInfo().actionType == ActionType.CREATE)
+            .orElseThrow(
+                () ->
+                    new PlatformServiceException(
+                        NOT_FOUND, "Cannot find backup " + bUUID + " for customer " + cUUID));
+    return BackupMapper.INSTANCE.toBackup(BackupUtil.toBackupResp(backup));
   }
 
   public IncrementalBackupPagedResp pageListIncrementalBackups(
@@ -190,9 +207,14 @@ public class BackupAndRestoreHandler {
 
   private static BackupPagedQuery toPagedQuery(UUID cUUID, BackupPagedQuerySpec spec) {
     com.yugabyte.yw.forms.filters.BackupApiFilter apiFilter = toFormsFilter(spec.getFilter());
-    BackupFilter filter = apiFilter.toFilter().toBuilder().customerUUID(cUUID).build();
+    BackupFilter.BackupFilterBuilder filter = apiFilter.toFilter().toBuilder().customerUUID(cUUID);
+    // Not in the forms filter, which is also v1's request body.
+    if (spec.getFilter() != null
+        && CollectionUtils.isNotEmpty(spec.getFilter().getTaskUuidList())) {
+      filter.taskUUIDList(Set.copyOf(spec.getFilter().getTaskUuidList()));
+    }
     return HandlerPagingSupport.toPagedQuery(
-        spec, new BackupPagedQuery(), Backup.SortBy.createTime, filter);
+        spec, new BackupPagedQuery(), Backup.SortBy.createTime, filter.build());
   }
 
   private static com.yugabyte.yw.forms.filters.BackupApiFilter toFormsFilter(

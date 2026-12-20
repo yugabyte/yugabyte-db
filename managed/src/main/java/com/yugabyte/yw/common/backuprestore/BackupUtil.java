@@ -60,6 +60,7 @@ import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
@@ -360,9 +361,10 @@ public class BackupUtil {
 
     Boolean isStorageConfigPresent = checkIfStorageConfigExists(backup);
     Boolean isUniversePresent = checkIfUniverseExists(backup);
+    // The list endpoints map every row through here: read only the newest backup of the chain and
+    // whether there is a second, not the whole chain.
     List<Backup> backupChain =
-        Backup.fetchAllBackupsByBaseBackupUUID(
-            backup.getCustomerUUID(), backup.getBaseBackupUUID(), null /* state */);
+        Backup.fetchLatestBackupsInChain(backup.getCustomerUUID(), backup.getBaseBackupUUID(), 2);
     Date lastIncrementDate = null;
     boolean hasIncrements = false;
     BackupState lastBackupState = BackupState.Completed;
@@ -734,11 +736,14 @@ public class BackupUtil {
   }
 
   public static boolean checkIfUniverseExists(Backup backup) {
-    return Universe.maybeGet(backup.getUniverseUUID()).isPresent();
+    return checkIfUniverseExists(backup.getUniverseUUID());
   }
 
   public static boolean checkIfUniverseExists(UUID universeUUID) {
-    return Universe.maybeGet(universeUUID).isPresent();
+    // Reads only the ID: the backup and restore lists call this for every row, and loading the
+    // universe would parse its details.
+    return universeUUID != null
+        && !Universe.getExistingUUIDs(Collections.singleton(universeUUID)).isEmpty();
   }
 
   // The source universe's directory in a backup location: univ-<name>-<uuid>, or univ-<uuid>.

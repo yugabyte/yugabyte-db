@@ -14,8 +14,8 @@
     summary: List universe backups.
     description: |
       Returns universe backups for the specified customer with pagination and optional filters.
-      Only full (base) backups are returned. Use `pageListIncrementalBackups` to list incrementals
-      in a backup chain.
+      Only full (base) backups are returned, unless the filter has task_uuid_list. Use
+      `pageListIncrementalBackups` to list incrementals in a backup chain.
       WARNING: This is a preview API that could change.
     tags:
       - Backup and Restore
@@ -30,6 +30,59 @@
         description: Server error
     security:
       - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/backups/{bUUID}':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: bUUID
+      in: path
+      description: 'Backup UUID, of a full or an incremental backup'
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  get:
+    operationId: getBackup
+    summary: Get a backup
+    description: |
+      Returns a full or incremental backup: what it backs up, where, and its state. A backup that
+      is still running is returned too; its state shows when it finishes. info.task_uuid is the
+      task that took the backup.
+    tags:
+      - Backup and Restore
+    responses:
+      '200':
+        $ref: "../components/responses/BackupResp.yaml"
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no read permission on the customer'
+      '404':
+        description: The customer has no backup with this UUID
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
     x-yba-api-audit:
       noAudit: true
     x-yba-api-authz:
