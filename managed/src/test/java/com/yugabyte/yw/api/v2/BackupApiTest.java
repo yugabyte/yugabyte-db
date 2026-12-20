@@ -172,6 +172,13 @@ public class BackupApiTest extends FakeDBApplication {
         ModelFactory.restoreBackup(
             customer.getUuid(), universe.getUniverseUUID(), storageConfig.getConfigUUID());
     assertEquals(404, getError(restoreRow.getBackupUUID()));
+
+    // Nor an xCluster bootstrap backup that is still hidden.
+    com.yugabyte.yw.models.Backup hidden =
+        fullBackup(customer, universe.getUniverseUUID(), System.currentTimeMillis());
+    hidden.setHidden(true);
+    hidden.save();
+    assertEquals(404, getError(hidden.getBackupUUID()));
   }
 
   @Test

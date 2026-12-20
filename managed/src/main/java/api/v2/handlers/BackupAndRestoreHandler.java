@@ -67,11 +67,13 @@ public class BackupAndRestoreHandler {
     Customer.getOrNotFound(cUUID);
     Backup backup =
         Backup.maybeGet(cUUID, bUUID)
-            // The backup table also holds the rows of older restore tasks, which the list hides.
+            // Hide what the list hides: the rows of older restore tasks, and xCluster bootstrap
+            // backups, which stay hidden when their task fails before it unhides them.
             .filter(
                 b ->
-                    b.getBackupInfo().actionType == null
-                        || b.getBackupInfo().actionType == ActionType.CREATE)
+                    !b.isHidden()
+                        && (b.getBackupInfo().actionType == null
+                            || b.getBackupInfo().actionType == ActionType.CREATE))
             .orElseThrow(
                 () ->
                     new PlatformServiceException(
