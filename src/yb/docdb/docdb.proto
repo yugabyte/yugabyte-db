@@ -127,6 +127,12 @@ message KeyValueWriteBatchPB {
   // id of the batch, so the apply skips it when the subtransaction is rolled back. Set by the
   // leader, like delete_vector_ids_after_rows.
   optional bool delete_vector_ids_with_subtransaction = 21;
+
+  // When set, the read part of the intents of read_pairs is written with the top-level
+  // subtransaction instead of the batch's subtransaction. The leader sets it for SERIALIZABLE
+  // transactions. The rows a read returned outlive a rollback to savepoint, so its read lock must
+  // too (#37017).
+  optional bool read_intents_in_top_level_subtransaction = 22;
 }
 
 message PerDbFilterPB {

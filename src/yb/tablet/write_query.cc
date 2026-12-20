@@ -91,6 +91,22 @@ DEFINE_RUNTIME_bool(skip_prefix_locks_suppress_warning_for_serializable_op, fals
     "transactions.");
 TAG_FLAG(skip_prefix_locks_suppress_warning_for_serializable_op, advanced);
 
+// The leader's choice travels in the write batch, and every replica must store the same intents
+// for it. An older binary ignores the field and writes the read intents with the batch's
+// subtransaction. So the infra AutoFlag keeps the choice off until every tserver runs the new
+// binary.
+DEFINE_RUNTIME_AUTO_bool(enable_keep_serializable_read_locks_on_savepoint_rollback_infra,
+    kLocalPersisted, false, true,
+    "Enable the infrastructure that keeps the read intents of a SERIALIZABLE transaction in its "
+    "top-level subtransaction. The behavior is on only if both this flag and "
+    "ysql_keep_serializable_read_locks_on_savepoint_rollback are true. To turn it off, set "
+    "ysql_keep_serializable_read_locks_on_savepoint_rollback to false.");
+
+DEFINE_RUNTIME_bool(ysql_keep_serializable_read_locks_on_savepoint_rollback, true,
+    "Keep the read locks a SERIALIZABLE transaction takes after a savepoint when it rolls back to "
+    "that savepoint. Write locks are still released. Takes effect only after "
+    "enable_keep_serializable_read_locks_on_savepoint_rollback_infra is promoted.");
+
 DEFINE_test_flag(bool, writequery_stuck_from_callback_leak, false,
     "Simulate WriteQuery stuck because of the update index flushed rpc call back leak");
 
@@ -931,6 +947,16 @@ Status WriteQuery::DoExecute() {
                    << "access/ modify the same test. To suppress this warning, set the gflag "
                    << "skip_prefix_locks_suppress_warning_for_serializable_op to true. "
                    << "transaction id:" << transaction_id;
+    }
+
+    // A read's intents are written through here too, so this one place covers plain reads, row
+    // locks and the reads of INSERT, UPDATE and DELETE. The catalog is left out by the condition
+    // above. A DDL that is rolled back to a savepoint must release the read intents its catalog
+    // writes took, or a later DDL on the same object would conflict with it.
+    if (isolation_level_ == IsolationLevel::SERIALIZABLE_ISOLATION &&
+        FLAGS_enable_keep_serializable_read_locks_on_savepoint_rollback_infra &&
+        FLAGS_ysql_keep_serializable_read_locks_on_savepoint_rollback) {
+      write_batch.set_read_intents_in_top_level_subtransaction(true);
     }
   }
 
