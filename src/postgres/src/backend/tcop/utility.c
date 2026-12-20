@@ -1636,9 +1636,12 @@ ProcessUtilitySlow(ParseState *pstate,
 					 * important that we take the strongest lock that will
 					 * eventually be needed here, so the lockmode calculation
 					 * needs to match what DefineIndex() does.
+					 *
+					 * YB: DefineIndex() takes ShareRowExclusiveLock for a
+					 * nonconcurrent build, so take it here too.
 					 */
 					lockmode = (stmt->concurrent != YB_CONCURRENCY_DISABLED) ? ShareUpdateExclusiveLock
-						: ShareLock;
+						: (IsYugaByteEnabled() ? ShareRowExclusiveLock : ShareLock);
 					relid =
 						RangeVarGetRelidExtended(stmt->relation, lockmode,
 												 0,

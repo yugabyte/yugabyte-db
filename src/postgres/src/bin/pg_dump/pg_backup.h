@@ -383,4 +383,12 @@ extern int	archprintf(Archive *AH, const char *fmt,...) pg_attribute_printf(2, 3
 #define appendStringLiteralAH(buf,str,AH) \
 	appendStringLiteral(buf, str, (AH)->encoding, (AH)->std_strings)
 
+/*
+ * YB: description of the TOC entry in which ysql_dump --include-yb-metadata
+ * records the options that the archiver applies while printing entries
+ * (owner role checks, owner renaming).  Its text is SQL comments only, so a
+ * pg_restore that does not know it executes nothing.
+ */
+#define YB_RESTORE_OPTIONS_DESC "YB RESTORE OPTIONS"
+
 #endif							/* PG_BACKUP_H */

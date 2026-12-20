@@ -29,6 +29,9 @@
 static void _check_database_version(ArchiveHandle *AH);
 static void notice_processor(void *arg, const char *message);
 
+/* YB declarations */
+static bool ybScanDollarQuote(ArchiveHandle *AH, char ch);
+
 static void
 _check_database_version(ArchiveHandle *AH)
 {
@@ -372,6 +375,10 @@ ExecuteSqlCommand(ArchiveHandle *AH, const char *qry, const char *desc)
  * We assume that INSERT data will not contain SQL comments, E'' literals,
  * or dollar-quoted strings, so this is much simpler than a full SQL lexer.
  *
+ * YB: YB also sends the statements of some schema entries through here one
+ * at a time (see _printTocEntry), and --include-yb-metadata output puts
+ * dollar-quoted DO blocks in them, so dollar quotes are recognized too.
+ *
  * Note: when restoring from a pre-9.0 dump file, this code is also used to
  * process BLOB COMMENTS data, which has the same problem of containing
  * multiple SQL commands that might be split across bufferloads.  Fortunately,
@@ -394,6 +401,10 @@ ExecuteSimpleCommands(ArchiveHandle *AH, const char *buf, size_t bufLen)
 		/* For neatness, we skip any newlines between commands */
 		if (!(ch == '\n' && AH->sqlparse.curCmd->len == 0))
 			appendPQExpBufferChar(AH->sqlparse.curCmd, ch);
+
+		/* YB: a dollar-quote character, or a $tag that turned out not to be one */
+		if (ybScanDollarQuote(AH, ch))
+			continue;
 
 		switch (AH->sqlparse.state)
 		{
@@ -433,6 +444,11 @@ ExecuteSimpleCommands(ArchiveHandle *AH, const char *buf, size_t bufLen)
 				/* We needn't handle "" specially */
 				if (ch == '"')
 					AH->sqlparse.state = SQL_SCAN;
+				break;
+
+			case SQL_YB_IN_DOLLAR_TAG:
+			case SQL_YB_IN_DOLLAR_QUOTE:
+				/* handled by ybScanDollarQuote */
 				break;
 		}
 	}
@@ -566,5 +582,68 @@ DropBlobIfExists(ArchiveHandle *AH, Oid oid)
 				 "SELECT 1 FROM pg_catalog.pg_largeobject WHERE loid = '%u'"
 				 ") THEN pg_catalog.lo_unlink('%u') END;\n",
 				 oid, oid);
+	}
+}
+
+/*
+ * YB: dollar-quote handling for ExecuteSimpleCommands.  ch has already been
+ * appended to curCmd.  Returns true if ch was consumed here; false if the
+ * caller should handle ch in the current state (which may have just been
+ * reset to SQL_SCAN, for a '$' that did not start a dollar quote, such as $1).
+ * Same tag rules as the backend lexer: $[A-Za-z_][A-Za-z0-9_]*$ or $$, and a
+ * '$' that continues an identifier does not start one.
+ */
+static bool
+ybScanDollarQuote(ArchiveHandle *AH, char ch)
+{
+	sqlparseInfo *sp = &AH->sqlparse;
+	PQExpBuffer cmd = sp->curCmd;
+
+	switch (sp->state)
+	{
+		case SQL_SCAN:
+			if (ch != '$')
+				return false;
+			if (cmd->len >= 2)
+			{
+				unsigned char prev = (unsigned char) cmd->data[cmd->len - 2];
+
+				if (isalnum(prev) || prev == '_' || prev == '$' || prev >= 0x80)
+					return true;	/* part of an identifier */
+			}
+			sp->state = SQL_YB_IN_DOLLAR_TAG;
+			sp->yb_tag_start = cmd->len - 1;
+			return true;
+
+		case SQL_YB_IN_DOLLAR_TAG:
+			if (ch == '$')
+			{
+				if (sp->yb_tag == NULL)
+					sp->yb_tag = createPQExpBuffer();
+				resetPQExpBuffer(sp->yb_tag);
+				appendBinaryPQExpBuffer(sp->yb_tag, cmd->data + sp->yb_tag_start,
+										cmd->len - sp->yb_tag_start);
+				sp->yb_body_start = cmd->len;
+				sp->state = SQL_YB_IN_DOLLAR_QUOTE;
+				return true;
+			}
+			if (isalpha((unsigned char) ch) || ch == '_' ||
+				(unsigned char) ch >= 0x80 ||
+				(isdigit((unsigned char) ch) && cmd->len - sp->yb_tag_start > 2))
+				return true;
+			/* Not a dollar quote (for example $1); rescan ch normally. */
+			sp->state = SQL_SCAN;
+			return false;
+
+		case SQL_YB_IN_DOLLAR_QUOTE:
+			if (ch == '$' &&
+				cmd->len - sp->yb_body_start >= sp->yb_tag->len &&
+				memcmp(cmd->data + cmd->len - sp->yb_tag->len,
+					   sp->yb_tag->data, sp->yb_tag->len) == 0)
+				sp->state = SQL_SCAN;
+			return true;
+
+		default:
+			return false;
 	}
 }

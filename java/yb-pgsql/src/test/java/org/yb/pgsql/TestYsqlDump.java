@@ -669,34 +669,82 @@ public class TestYsqlDump extends BasePgSQLTest {
   }
 
   /**
-   * The guards emitted under --include-yb-metadata are psql meta-commands, and
-   * several are built into a TOC entry rather than written to the script. A
-   * non-plain archive would store those as text that pg_restore replays inside
-   * the restricted-mode region it brackets the script with, where psql rejects
-   * them -- so ysql_dump must refuse the combination.
+   * pg_restore sends each TOC entry to the server and cannot run psql
+   * meta-commands, so the --include-yb-metadata guards (owners, grants,
+   * policies, role checks) must be plain SQL in an archive.  The script that
+   * pg_restore renders from the archive may only contain the meta-commands
+   * pg_restore itself adds.
    */
   @Test
-  public void ysqlDumpYbMetadataRequiresPlainFormat() throws Exception {
-    for (String format : Arrays.asList("c", "d", "t")) {
-      String metaStderr = runYsqlDumpExpectingFailure(Arrays.asList(
-          "--include-yb-metadata",
-          "-F", format,
-          "-d", DEFAULT_PG_DATABASE));
-      assertTrue("Expected --include-yb-metadata to require --format=plain for -F" + format
-                 + ". Got: " + metaStderr,
-          metaStderr.contains("--include-yb-metadata can only be used with --format=plain"));
-
-      // --dump-role-checks requires --include-yb-metadata, so the same check
-      // catches it; the message names --include-yb-metadata either way.
-      String rolesStderr = runYsqlDumpExpectingFailure(Arrays.asList(
-          "--include-yb-metadata",
-          "--dump-role-checks",
-          "-F", format,
-          "-d", DEFAULT_PG_DATABASE));
-      assertTrue("Expected --dump-role-checks to require --format=plain for -F" + format
-                 + ". Got: " + rolesStderr,
-          rolesStderr.contains("--include-yb-metadata can only be used with --format=plain"));
+  public void ysqlDumpYbMetadataArchiveHasNoMetaCommands() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE ROLE archive_owner");
+      stmt.execute("CREATE ROLE archive_reader");
+      stmt.execute("CREATE TABLE archive_t (id int PRIMARY KEY)");
+      stmt.execute("ALTER TABLE archive_t OWNER TO archive_owner");
+      stmt.execute("GRANT SELECT ON archive_t TO archive_reader");
+      stmt.execute("CREATE POLICY archive_p ON archive_t TO archive_reader USING (true)");
     }
+    File pgBin = PgRegressBuilder.getPgBinDir();
+    for (String format : Arrays.asList("c", "d")) {
+      for (boolean roleChecks : Arrays.asList(false, true)) {
+        File archive = new File(TestUtils.getBaseTmpDir(),
+                                "yb_metadata_archive_" + format + (roleChecks ? "_rc" : ""));
+        FileUtils.deleteQuietly(archive);
+        List<String> dumpArgs = new ArrayList<>(Arrays.asList(
+            new File(pgBin, "ysql_dump").toString(),
+            "-h", getPgHost(0), "-p", Integer.toString(getPgPort(0)), "-U", DEFAULT_PG_USER,
+            "--include-yb-metadata", "--schema-only", "-F", format, "-f", archive.toString(),
+            "-d", DEFAULT_PG_DATABASE));
+        if (roleChecks) {
+          dumpArgs.add("--dump-role-checks");
+        }
+        runProcessExpectingSuccess(dumpArgs);
+
+        String script = runProcessExpectingSuccess(Arrays.asList(
+            new File(pgBin, "pg_restore").toString(), "-f", "-", archive.toString()));
+        // Allowed: what pg_restore itself adds to a script, including the header
+        // that copies the psql variables use_roles/use_tablespaces into settings.
+        for (String line : script.split("\n")) {
+          if (line.startsWith("\\")) {
+            assertTrue("Unexpected psql meta-command in archive for -F" + format +
+                       (roleChecks ? " --dump-role-checks" : "") + ": " + line,
+                       line.matches("\\\\(connect|restrict|unrestrict) .*") ||
+                       line.matches("\\\\if :\\{\\?use_(roles|tablespaces)\\}") ||
+                       line.equals("\\endif"));
+          }
+        }
+        assertTrue("Expected a guarded GRANT for -F" + format,
+                   script.contains("yb_restore.use_roles") &&
+                   script.contains("GRANT SELECT ON TABLE public.archive_t TO archive_reader;"));
+        assertTrue("Expected a guarded policy for -F" + format,
+                   script.contains("CREATE POLICY archive_p ON public.archive_t"));
+        if (roleChecks) {
+          assertTrue("Expected a server-side role check for -F" + format,
+                     script.contains("EXISTS (SELECT 1 FROM pg_roles WHERE rolname = " +
+                                     "'archive_reader')"));
+        }
+      }
+    }
+  }
+
+  /** Run a program expecting success; return its stdout and stderr merged. */
+  private String runProcessExpectingSuccess(List<String> args) throws Exception {
+    ProcessBuilder pb = new ProcessBuilder(args);
+    pb.redirectErrorStream(true);
+    Process process = pb.start();
+
+    StringBuilder output = new StringBuilder();
+    try (BufferedReader reader = new BufferedReader(
+             new InputStreamReader(process.getInputStream()))) {
+      String line;
+      while ((line = reader.readLine()) != null) {
+        output.append(line).append("\n");
+      }
+    }
+    assertTrue("Timed out: " + args, process.waitFor(60, TimeUnit.SECONDS));
+    assertEquals("Failed: " + args + "\nOutput: " + output, 0, process.exitValue());
+    return output.toString();
   }
 
   /** Run ysql_dump expecting failure; return merged stdout+stderr. */

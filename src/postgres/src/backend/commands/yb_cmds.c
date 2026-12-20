@@ -811,6 +811,8 @@ YBCCreateTable(CreateStmt *stmt, char *tableName, char relkind, TupleDesc desc,
 			 * before falling back to the restore name.
 			 */
 			tablegroup_name = get_tablegroup_name(preserved_tablegroup_oid);
+			if (tablegroup_name == NULL && YbLockPreservedTablegroupCreation())
+				tablegroup_name = get_tablegroup_name(preserved_tablegroup_oid);
 			if (tablegroup_name != NULL)
 			{
 				tablegroupId = preserved_tablegroup_oid;

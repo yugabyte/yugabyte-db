@@ -172,7 +172,10 @@ typedef enum
 {
 	SQL_SCAN = 0,				/* normal */
 	SQL_IN_SINGLE_QUOTE,		/* '...' literal */
-	SQL_IN_DOUBLE_QUOTE			/* "..." identifier */
+	SQL_IN_DOUBLE_QUOTE,		/* "..." identifier */
+	/* YB states */
+	SQL_YB_IN_DOLLAR_TAG,		/* $tag of an opening dollar quote */
+	SQL_YB_IN_DOLLAR_QUOTE		/* $tag$...$tag$ literal */
 } sqlparseState;
 
 typedef struct
@@ -180,6 +183,11 @@ typedef struct
 	sqlparseState state;		/* see above */
 	bool		backSlash;		/* next char is backslash quoted? */
 	PQExpBuffer curCmd;			/* incomplete line (NULL if not created) */
+
+	/* YB fields */
+	size_t		yb_tag_start;	/* offset in curCmd of the opening tag */
+	size_t		yb_body_start;	/* offset in curCmd after the opening tag */
+	PQExpBuffer yb_tag;			/* opening tag, both $ included */
 } sqlparseInfo;
 
 typedef enum
@@ -406,6 +414,9 @@ struct _tocEntry
 	int			nRevDeps;		/* number of such dependencies */
 	DumpId	   *lockDeps;		/* dumpIds of objects this one needs lock on */
 	int			nLockDeps;		/* number of such dependencies */
+
+	/* YB fields */
+	bool		yb_deferred_pre_data;	/* pre-data item run by a worker */
 };
 
 extern int	parallel_restore(ArchiveHandle *AH, TocEntry *te);
