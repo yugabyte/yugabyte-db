@@ -1114,6 +1114,8 @@ YbcStatus YBCPgAlterPublicationModifyTables(
 
 YbcStatus YBCPgDropPublication(const YbcPgOid database_oid, const char *publication_name);
 
+YbcStatus YBCPgRenamePublication(const YbcPgOid database_oid, const char *publication_name);
+
 YbcStatus YBCPgDestroyVirtualWalForCDC();
 
 YbcStatus YBCPgGetCDCConsistentChanges(const char *stream_id,

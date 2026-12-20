@@ -72,6 +72,7 @@ struct DdlMode {
     (AlterDatabase)(AlterPublicationModifyTables)(AlterTable) \
     (CreateDatabase)(CreateTable)(CreateTablegroup) \
     (DropDatabase)(DropPublication)(DropReplicationSlot)(DropTablegroup)(TruncateTable) \
+    (RenamePublication) \
     (AcquireAdvisoryLock)(ReleaseAdvisoryLock) \
     (ReleaseSessionObjectLock) \
     (WaitForLockersMultiple)

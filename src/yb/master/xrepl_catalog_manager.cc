@@ -2473,10 +2473,31 @@ Status CatalogManager::DropPublication(
   SCHECK(req->has_namespace_id(), InvalidArgument, "Namespace id is required");
   SCHECK(req->has_publication_name(), InvalidArgument, "Publication name is required");
   SCHECK(req->has_transaction(), InvalidArgument, "The DDL's transaction is required");
+  return AddDropOrRenamePublicationRecord(
+      req->namespace_id(), req->publication_name(), req->transaction(),
+      SysCdcsdkPublicationDdlStateEntryPB::DROP_PUBLICATION, epoch);
+}
 
-  const auto& namespace_id = req->namespace_id();
-  const auto& publication_name = req->publication_name();
-  const auto transaction = VERIFY_RESULT(TransactionMetadata::FromPB(req->transaction()));
+Status CatalogManager::RenamePublication(
+    const RenamePublicationRequestPB* req, RenamePublicationResponsePB* resp,
+    rpc::RpcContext* rpc, const LeaderEpoch& epoch) {
+  if (!FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) {
+    return Status::OK();
+  }
+
+  SCHECK(req->has_namespace_id(), InvalidArgument, "Namespace id is required");
+  SCHECK(req->has_publication_name(), InvalidArgument, "Publication name is required");
+  SCHECK(req->has_transaction(), InvalidArgument, "The DDL's transaction is required");
+  return AddDropOrRenamePublicationRecord(
+      req->namespace_id(), req->publication_name(), req->transaction(),
+      SysCdcsdkPublicationDdlStateEntryPB::RENAME_PUBLICATION, epoch);
+}
+
+Status CatalogManager::AddDropOrRenamePublicationRecord(
+    const NamespaceId& namespace_id, const std::string& publication_name,
+    const TransactionMetadataPB& transaction_pb,
+    SysCdcsdkPublicationDdlStateEntryPB::RecordType record_type, const LeaderEpoch& epoch) {
+  const auto transaction = VERIFY_RESULT(TransactionMetadata::FromPB(transaction_pb));
   const auto publication_id = CdcsdkPublicationDdlStateInfo::MakeId(namespace_id, publication_name);
 
   std::shared_ptr<CdcsdkPublicationDdlStateInfo> ddl_state;
@@ -2506,7 +2527,7 @@ Status CatalogManager::DropPublication(
         !cdcsdk_publications_with_slot_creation_.contains(publication_id), TryAgain,
         "A replication slot bound to publication $0 is being created", publication_name);
 
-    // A slot being dropped is no longer ACTIVE, so it does not block the DROP.
+    // A slot being dropped is no longer ACTIVE, so it does not block the DDL.
     for (const auto& [_, stream_info] : cdc_stream_map_) {
       auto l = stream_info->LockForRead();
       if (l->namespace_id() == namespace_id && l->pb.state() == SysCDCStreamEntryPB::ACTIVE &&
@@ -2536,13 +2557,12 @@ Status CatalogManager::DropPublication(
           "A DDL on publication $0 from another transaction is still being applied",
           publication_name);
       return CheckIfPublicationDdlRequestIsResendOfCompletedDdl(
-          *existing, SysCdcsdkPublicationDdlStateEntryPB::DROP_PUBLICATION,
-          /* tables_to_add= */ {}, /* tables_to_drop= */ {}, publication_name);
+          *existing, record_type, /* tables_to_add= */ {}, /* tables_to_drop= */ {},
+          publication_name);
     }
 
     ddl_state = std::make_shared<CdcsdkPublicationDdlStateInfo>(
-        publication_id, transaction.transaction_id,
-        SysCdcsdkPublicationDdlStateEntryPB::DROP_PUBLICATION, tasks_tracker_);
+        publication_id, transaction.transaction_id, record_type, tasks_tracker_);
     LockGuard ddl_lock(ddl_txn_verifier_mutex_);
     cdcsdk_publication_ddl_state_map_[publication_id] = ddl_state;
   }
@@ -2560,9 +2580,9 @@ Status CatalogManager::DropPublication(
     pb.set_namespace_id(namespace_id);
     pb.set_publication_name(publication_name);
     pb.set_record_type(ddl_state->record_type());
-    // The DROP changes no stream, so the record only waits for the DROP's transaction to end.
+    // DROP and RENAME change no stream, so the record only waits for the DDL's transaction to end.
     pb.set_state(SysCdcsdkPublicationDdlStateEntryPB::AWAITING_COMMIT);
-    *pb.mutable_transaction() = req->transaction();
+    *pb.mutable_transaction() = transaction_pb;
     RETURN_NOT_OK(sys_catalog_->Upsert(epoch, ddl_state));
     l.Commit();
   }

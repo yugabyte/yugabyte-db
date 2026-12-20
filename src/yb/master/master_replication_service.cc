@@ -58,6 +58,7 @@ class MasterReplicationServiceImpl : public MasterServiceBase, public MasterRepl
     (ReleaseReplicationSlot)
     (AlterPublicationModifyTables)
     (DropPublication)
+    (RenamePublication)
   )
 
   MASTER_SERVICE_IMPL_ON_LEADER_WITH_LOCK(

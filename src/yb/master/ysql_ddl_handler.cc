@@ -1642,11 +1642,12 @@ Status CatalogManager::HandlePublicationDdlTxnCompletion(
 Status CatalogManager::ResolvePublicationDdlState(
     const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, bool committed,
     const LeaderEpoch& epoch) {
-  // DROP PUBLICATION is refused while a slot is bound to the publication, so it changes no stream.
-  // Whether it committed or aborted, only its record is deleted.
-  if (state->record_type() == SysCdcsdkPublicationDdlStateEntryPB::DROP_PUBLICATION) {
-    LOG_WITH_FUNC(INFO) << "DROP PUBLICATION " << state->id() << " "
-                        << (committed ? "committed" : "aborted");
+  // DROP and RENAME PUBLICATION are refused while a slot is bound to the publication, so they
+  // change no stream. Whether the DDL committed or aborted, only its record is deleted.
+  if (state->is_drop_or_rename_publication_record()) {
+    LOG_WITH_FUNC(INFO) << SysCdcsdkPublicationDdlStateEntryPB::RecordType_Name(
+                               state->record_type())
+                        << " " << state->id() << " " << (committed ? "committed" : "aborted");
     return DeletePublicationDdlState(state, epoch);
   }
 

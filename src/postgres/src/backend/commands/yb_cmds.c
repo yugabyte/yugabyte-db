@@ -2575,6 +2575,14 @@ YBCDropPublication(const char *publication_name)
 }
 
 void
+YBCRenamePublication(const char *publication_name)
+{
+	Assert(MyDatabaseId);
+
+	HandleYBStatus(YBCPgRenamePublication(MyDatabaseId, publication_name));
+}
+
+void
 YBCDestroyVirtualWalForCDC()
 {
 	/*

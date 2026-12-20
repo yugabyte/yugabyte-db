@@ -42,5 +42,6 @@ extern void InvalidatePubRelSyncCache(Oid pubid, bool puballtables);
 
 /* YB declarations */
 extern bool YbIsSimpleRowFilterExpr(Node *node);
+extern bool YbPublicationDDLSendsMasterRPC(void);
 
 #endif							/* PUBLICATIONCMDS_H */

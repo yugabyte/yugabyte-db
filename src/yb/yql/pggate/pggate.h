@@ -901,6 +901,10 @@ class PgApiImpl {
   // publication.
   Status DropPublication(PgOid database_oid, const std::string& publication_name);
 
+  // Sent by ALTER PUBLICATION ... RENAME TO, with the name before the rename. The master refuses
+  // it while a replication slot is bound to the publication.
+  Status RenamePublication(PgOid database_oid, const std::string& publication_name);
+
   Result<cdc::UpdatePublicationTableListResponsePB> UpdatePublicationTableList(
       const std::string& stream_id, const std::vector<PgObjectId>& table_ids,
       const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode);

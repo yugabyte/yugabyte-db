@@ -63,6 +63,7 @@ class TserverXClusterContextIf;
     (CreateTablegroup) \
     (DropDatabase) \
     (DropPublication) \
+    (RenamePublication) \
     (DropReplicationSlot) \
     (DropTable) \
     (DropTablegroup) \

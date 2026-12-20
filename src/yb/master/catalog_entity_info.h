@@ -1289,6 +1289,11 @@ class CdcsdkPublicationDdlStateInfo
     return record_type_ == SysCdcsdkPublicationDdlStateEntryPB::PUBLICATION_TABLE_CLEANUP;
   }
 
+  bool is_drop_or_rename_publication_record() const {
+    return record_type_ == SysCdcsdkPublicationDdlStateEntryPB::DROP_PUBLICATION ||
+           record_type_ == SysCdcsdkPublicationDdlStateEntryPB::RENAME_PUBLICATION;
+  }
+
   // Set when PG aborts the DDL while its AlterPublicationModifyTables RPC is still running, e.g.
   // after PG timed out waiting for the RPC. Before writing AWAITING_COMMIT, the RPC checks this
   // flag and fails if it is set.

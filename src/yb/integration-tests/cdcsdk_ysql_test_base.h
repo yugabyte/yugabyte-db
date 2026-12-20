@@ -1005,6 +1005,10 @@ class CDCSDKYsqlTest : public CDCSDKTestBase {
   void TestPublicationsBoundStreamsAcrossMasterRestart(
       bool bind_to_all_tables_pub, const std::string& output_plugin_name);
 
+  void TestDropOrRenamePublicationRefusedWhileSlotBound(bool is_rename);
+
+  void TestSlotCreationWaitsForDropOrRenamePublication(bool is_rename);
+
   void TestMetricObjectRemovalAfterStreamDeletion(bool use_logical_replication);
 
   Status CreateTables(

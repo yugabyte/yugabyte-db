@@ -799,6 +799,10 @@ class YBClient {
       const NamespaceId& namespace_id, const std::string& publication_name,
       const TransactionMetadata& txn, CoarseTimePoint deadline);
 
+  Status RenamePublication(
+      const NamespaceId& namespace_id, const std::string& publication_name,
+      const TransactionMetadata& txn, CoarseTimePoint deadline);
+
   Result<bool> IsObjectPartOfXRepl(const TableId& table_id);
 
   Result<bool> IsNamespacePartOfCDCSDK(const NamespaceId& namespace_id);

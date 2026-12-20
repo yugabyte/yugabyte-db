@@ -65,6 +65,7 @@ class PgSessionGuard;
     (CreateTablegroup) \
     (DropDatabase) \
     (DropPublication) \
+    (RenamePublication) \
     (DropReplicationSlot) \
     (DropTable) \
     (DropTablegroup) \

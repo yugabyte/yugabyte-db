@@ -584,8 +584,9 @@ message SysHistoryRetentionPinEntryPB {
 //   creating cdc_state table entries for them), so it is this record, not the DDL, that says what
 //   to take back if the transaction aborts. For the dropped tables it acts only once the DDL
 //   commits.
-// - DROP PUBLICATION: the master changes nothing, and the record only makes slot creation on the
-//   publication wait until the DROP's transaction ends.
+// - DROP PUBLICATION, and ALTER PUBLICATION ... RENAME TO (the record is under the name before the
+//   rename): the master changes nothing, and the record only makes slot creation on the
+//   publication wait until the DDL's transaction ends.
 // - Cleanup of tables from the publication's slots: The record is kept only in memory and never
 //   saved. It has no transaction.
 // It is to be noted that with current implementation it is enforced that there is one record per
@@ -613,6 +614,7 @@ message SysCdcsdkPublicationDdlStateEntryPB {
     ALTER_PUBLICATION_MODIFY_TABLES = 1;
     DROP_PUBLICATION = 2;
     PUBLICATION_TABLE_CLEANUP = 3;
+    RENAME_PUBLICATION = 4;
   }
 
   optional string namespace_id = 1;

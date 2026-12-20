@@ -85,7 +85,6 @@ static char defGetGeneratedColsOption(DefElem *def);
 
 static void YbAlterPublicationModifyTables(const char *pubname, Oid pubid,
 										   List *old_relids);
-static bool YbPublicationDDLSendsMasterRPC(void);
 
 static void
 parse_publication_options(ParseState *pstate,
@@ -1761,6 +1760,7 @@ AlterPublication(ParseState *pstate, AlterPublicationStmt *stmt)
 	else
 	{
 		List	   *yb_old_relids = NIL;
+		Form_pg_publication yb_pubform = (Form_pg_publication) GETSTRUCT(tup);
 
 		CheckAlterPublication(stmt, tup, relations, schemaidlist);
 
@@ -1777,9 +1777,13 @@ AlterPublication(ParseState *pstate, AlterPublicationStmt *stmt)
 
 		/*
 		 * YB: Tell the master which tables this DDL adds to and drops from
-		 * the publication, for the replication slots bound to it.
+		 * the publication, for the replication slots bound to it.  Send the
+		 * name from the row read after the lock, not the one typed in the
+		 * statement: a rename that committed while this DDL waited for the
+		 * lock has changed it.
 		 */
-		YbAlterPublicationModifyTables(stmt->pubname, pubid, yb_old_relids);
+		YbAlterPublicationModifyTables(NameStr(yb_pubform->pubname), pubid,
+									   yb_old_relids);
 		list_free(yb_old_relids);
 	}
 
@@ -2469,13 +2473,14 @@ YbAlterPublicationModifyTables(const char *pubname, Oid pubid,
 /*
  * YbPublicationDDLSendsMasterRPC
  *		Whether a publication DDL is sent to the master: ALTER PUBLICATION
- *		that adds or drops tables, and DROP PUBLICATION.
+ *		that adds or drops tables, DROP PUBLICATION, and ALTER PUBLICATION
+ *		... RENAME TO.
  *
  * Not during a major upgrade's catalog restore: it re-adds every table of
  * every publication, and the streams of the slots bound to them already
  * have those tables.
  */
-static bool
+bool
 YbPublicationDDLSendsMasterRPC(void)
 {
 	return IsYugaByteEnabled() && !IsBinaryUpgrade &&

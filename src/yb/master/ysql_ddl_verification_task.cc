@@ -1010,19 +1010,21 @@ Status PublicationVerificationTask::ValidateRunnable() {
 }
 
 void PublicationVerificationTask::FinishPollTransaction(bool /*aborted*/) {
-  if (ddl_state_->record_type() == SysCdcsdkPublicationDdlStateEntryPB::DROP_PUBLICATION) {
+  if (ddl_state_->is_drop_or_rename_publication_record()) {
     ScheduleNextStep(
-        std::bind(&PublicationVerificationTask::HandleFinishedDropPublicationTransaction, this),
-        "HandleFinishedDropPublicationTransaction");
+        std::bind(
+            &PublicationVerificationTask::HandleFinishedDropOrRenamePublicationTransaction, this),
+        "HandleFinishedDropOrRenamePublicationTransaction");
     return;
   }
   ScheduleNextStep(
       std::bind(&PublicationVerificationTask::CheckPublication, this), "CheckPublication");
 }
 
-Status PublicationVerificationTask::HandleFinishedDropPublicationTransaction() {
-  LOG(INFO) << "The transaction of publication DDL " << ddl_state_->id()
-            << " (DROP PUBLICATION) has finished";
+Status PublicationVerificationTask::HandleFinishedDropOrRenamePublicationTransaction() {
+  LOG(INFO) << "The transaction of publication DDL " << ddl_state_->id() << " ("
+            << SysCdcsdkPublicationDdlStateEntryPB::RecordType_Name(ddl_state_->record_type())
+            << ") has finished";
   outcome_ = PublicationDdlOutcome::kTransactionFinished;
   Complete();
   return Status::OK();

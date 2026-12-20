@@ -285,6 +285,7 @@ YB_DEFINE_TYPED_ENUM(PggateRPC, uint16_t,
   (kDropReplicationSlot)
   (kDropDatabase)
   (kDropPublication)
+  (kRenamePublication)
   (kDropTable)
   (kDropTablegroup)
   (kFinishTransaction)

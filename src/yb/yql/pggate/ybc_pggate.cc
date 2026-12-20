@@ -3070,6 +3070,10 @@ YbcStatus YBCPgDropPublication(const YbcPgOid database_oid, const char* publicat
   return ToYBCStatus(pgapi->DropPublication(database_oid, std::string(publication_name)));
 }
 
+YbcStatus YBCPgRenamePublication(const YbcPgOid database_oid, const char* publication_name) {
+  return ToYBCStatus(pgapi->RenamePublication(database_oid, std::string(publication_name)));
+}
+
 YbcStatus YBCPgDestroyVirtualWalForCDC() {
   const auto result = pgapi->DestroyVirtualWALForCDC();
   if (!result.ok()) {

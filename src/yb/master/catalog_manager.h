@@ -1754,6 +1754,13 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const DropPublicationRequestPB* req, DropPublicationResponsePB* resp, rpc::RpcContext* rpc,
       const LeaderEpoch& epoch);
 
+  // Issued by a PG backend running ALTER PUBLICATION ... RENAME TO, before it renames the
+  // publication, with the name before the rename. Same checks as DropPublication, and a publication
+  // DDL record of type RENAME_PUBLICATION under that name. A non-OK return aborts the rename.
+  Status RenamePublication(
+      const RenamePublicationRequestPB* req, RenamePublicationResponsePB* resp,
+      rpc::RpcContext* rpc, const LeaderEpoch& epoch);
+
   // Query if Bootstrapping is required for a CDC stream (e.g. Are we missing logs).
   Status IsBootstrapRequired(
       const IsBootstrapRequiredRequestPB* req,
@@ -3487,6 +3494,13 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // instead.
   Status MarkPublicationDdlStateAwaitingCommit(
       const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, const LeaderEpoch& epoch);
+
+  // The work of the DropPublication and RenamePublication RPCs: refuses while a replication slot
+  // is bound to the publication, and otherwise saves a record of 'record_type' for it.
+  Status AddDropOrRenamePublicationRecord(
+      const NamespaceId& namespace_id, const std::string& publication_name,
+      const TransactionMetadataPB& transaction_pb,
+      SysCdcsdkPublicationDdlStateEntryPB::RecordType record_type, const LeaderEpoch& epoch);
 
   // Checks whether a publication DDL request from the transaction that owns 'existing_ddl_record'
   // is a resend of a call that already finished its work. Returns OK if so, and an error otherwise.

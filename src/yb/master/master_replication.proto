@@ -1060,6 +1060,17 @@ message DropPublicationResponsePB {
   optional MasterErrorPB error = 1;
 }
 
+message RenamePublicationRequestPB {
+  optional string namespace_id = 1;
+  // The publication's name before the rename.
+  optional string publication_name = 2;
+  optional TransactionMetadataPB transaction = 3;
+}
+
+message RenamePublicationResponsePB {
+  optional MasterErrorPB error = 1;
+}
+
 message XClusterFailoverRequestPB {
   optional string replication_group_id = 1;
 }
@@ -1238,6 +1249,8 @@ service MasterReplication {
       returns (AlterPublicationModifyTablesResponsePB);
 
   rpc DropPublication(DropPublicationRequestPB) returns (DropPublicationResponsePB);
+
+  rpc RenamePublication(RenamePublicationRequestPB) returns (RenamePublicationResponsePB);
 
   rpc XClusterFailover(XClusterFailoverRequestPB)
       returns (XClusterFailoverResponsePB);
