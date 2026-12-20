@@ -179,6 +179,9 @@ public class Util {
   public static final String TASK_PARAMS_UNIVERSE_UUID = "taskParams.universeUUID";
   // The universe of a backup, in the backup row (V2 backup delete authz; V1 stop spells it out).
   public static final String BACKUP_INFO_UNIVERSE_UUID = "backupInfo.universeUUID";
+  // The universe in a v2 request body, which spells properties in snake_case; UNIVERSE_UUID only
+  // matches v1 bodies.
+  public static final String V2_UNIVERSE_UUID = "universe_uuid";
 
   public static final String AVAILABLE_MEMORY = "MemAvailable";
 

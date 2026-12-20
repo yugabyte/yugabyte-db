@@ -236,7 +236,8 @@ x-yba-no-request-body: true
 14. x-yba-api-accepted
 Optional, boolean, on an operation. When true, the generated controller answers 202 Accepted
 instead of 200 OK, for an operation that returns a task it has started rather than its result.
-openapi_process_vendor_ext.py checks that the operation declares a 202 response and no 200. An
+openapi_process_vendor_ext.py checks that the operation declares a 202 response with a JSON body,
+and no 200: without a body, or with a file, the controller still answers 200. An
 operation that declares 202 without it still answers 200, so set it on new operations only: on an
 existing one it changes the status clients see.
 

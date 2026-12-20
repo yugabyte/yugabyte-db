@@ -334,7 +334,7 @@ paths:
           resourceType: universe
           action: backup_restore
         resourceLocation:
-          path: universe_uuid
+          path: v2_universe_uuid
           sourceType: request_body
       x-yba-api-idempotent: true
       x-yba-api-since: 2026.2.0.0
@@ -444,10 +444,14 @@ paths:
         reaches its files; the task records it in the backups it queues, and only
         if it queues them.
 
-        Deleting a backup that a delete task is still queueing returns that task.
-        Retry with the same
+        Deleting a backup that a delete task is still queueing, from this API, v1
+        or YBA''s expiry of
 
-        Idempotency-Key to get the task of a request whose response was lost.
+        backups, returns that task, if it deletes the files with the same storage
+        configuration.
+
+        Retry with the same Idempotency-Key to get the task of a request whose response
+        was lost.
 
         '
       tags:
@@ -474,17 +478,22 @@ paths:
             or no storage configuration with storage_config_uuid
         '409':
           description: error.code is BACKUP_IN_PROGRESS while the backup, or for a
-            full backup an incremental backup of its chain, is being taken (error.backup_uuid),
-            and BACKUP_DELETING when the backup is already queued for deletion or
-            being deleted, with no delete task still queueing it to return (error.backup_state).
+            full backup an incremental backup of its chain, is being taken (error.backup_uuid);
+            BACKUP_DELETING when the backup is already queued for deletion or being
+            deleted with no delete task still queueing it to return (error.backup_state),
+            or when the task still queueing it deletes the files with another storage
+            configuration than storage_config_uuid (error.task_uuid); and STORAGE_CONFIG_NOT_ACTIVE
+            when storage_config_uuid is being validated or deleted (error.storage_config_uuid).
             Also returned while a request with the same Idempotency-Key is still in
             progress.
         '422':
           description: error.code is INCREMENTAL_BACKUP_NOT_DELETABLE for a completed
             incremental backup (error.base_backup_uuid is the full backup to delete),
-            and STORAGE_CONFIG_NOT_FOUND when the backup's storage configuration no
-            longer exists and storage_config_uuid isn't given. The Idempotency-Key
-            was already used for a different request
+            STORAGE_CONFIG_NOT_FOUND when the backup's storage configuration no longer
+            exists and storage_config_uuid isn't given, and STORAGE_CONFIG_TYPE_MISMATCH
+            when storage_config_uuid is of another storage type than the backup's
+            (error.storage_config_uuid). The Idempotency-Key was already used for
+            a different request
         '500':
           description: Server error
       security:

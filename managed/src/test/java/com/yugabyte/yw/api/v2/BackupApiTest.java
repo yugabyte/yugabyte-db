@@ -21,6 +21,7 @@ import static org.mockito.Mockito.when;
 
 import api.v2.handlers.BackupAndRestoreHandler;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yugabyte.yba.v2.client.ApiClient;
 import com.yugabyte.yba.v2.client.ApiException;
 import com.yugabyte.yba.v2.client.ApiResponse;
@@ -43,17 +44,26 @@ import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.backuprestore.BackupUtil;
+import com.yugabyte.yw.common.rbac.Permission;
+import com.yugabyte.yw.common.rbac.PermissionInfo.Action;
+import com.yugabyte.yw.common.rbac.PermissionInfo.ResourceType;
 import com.yugabyte.yw.forms.BackupRequestParams;
 import com.yugabyte.yw.forms.BackupTableParams;
 import com.yugabyte.yw.models.Customer;
-import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
 import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.helpers.TimeUnit;
+import com.yugabyte.yw.models.rbac.ResourceGroup;
+import com.yugabyte.yw.models.rbac.ResourceGroup.ResourceDefinition;
+import com.yugabyte.yw.models.rbac.Role;
+import com.yugabyte.yw.models.rbac.Role.RoleType;
+import com.yugabyte.yw.models.rbac.RoleBinding;
+import com.yugabyte.yw.models.rbac.RoleBinding.RoleBindingType;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -625,23 +635,20 @@ public class BackupApiTest extends FakeDBApplication {
     verify(mockBackupHelper, never()).submitDeleteBackupTask(any(), any(), anyBoolean(), any());
   }
 
-  private UUID deleteTaskOf(com.yugabyte.yw.models.Backup backup, TaskInfo.State state) {
-    UUID taskUUID = buildTaskInfo(null, TaskType.DeleteBackupYb);
+  private UUID deleteTaskOf(
+      com.yugabyte.yw.models.Backup backup, TaskType type, UUID storageConfigUUID) {
+    UUID taskUUID = buildTaskInfo(null, type);
     TaskInfo taskInfo = TaskInfo.getOrBadRequest(taskUUID);
-    taskInfo.setTaskParams(Json.newObject().put("backupUUID", backup.getBackupUUID().toString()));
-    taskInfo.setTaskState(state);
-    taskInfo.save();
-    CustomerTask customerTask =
-        CustomerTask.create(
-            customer,
-            backup.getUniverseUUID(),
-            taskUUID,
-            CustomerTask.TargetType.Backup,
-            CustomerTask.TaskType.Delete,
-            "universe");
-    if (state == TaskInfo.State.Success) {
-      customerTask.markAsCompleted();
+    ObjectNode params =
+        Json.newObject()
+            .put("customerUUID", customer.getUuid().toString())
+            .put("backupUUID", backup.getBackupUUID().toString());
+    if (storageConfigUUID != null) {
+      params.put("storageConfigUUID", storageConfigUUID.toString());
     }
+    taskInfo.setTaskParams(params);
+    taskInfo.setTaskState(TaskInfo.State.Running);
+    taskInfo.save();
     return taskUUID;
   }
 
@@ -652,7 +659,7 @@ public class BackupApiTest extends FakeDBApplication {
         completed(fullBackup(customer, universe.getUniverseUUID(), now));
     com.yugabyte.yw.models.Backup failed = incrementalBackup(full, now + 1000);
     failed.transitionState(com.yugabyte.yw.models.Backup.BackupState.Failed);
-    UUID queueing = deleteTaskOf(full, TaskInfo.State.Running);
+    UUID queueing = deleteTaskOf(full, TaskType.DeleteBackupYb, null);
 
     YBATask repeat = api.deleteBackup(customer.getUuid(), full.getBackupUUID(), null, null);
     assertEquals(queueing, repeat.getTaskUuid());
@@ -661,12 +668,26 @@ public class BackupApiTest extends FakeDBApplication {
     YBATask ofIncremental =
         api.deleteBackup(customer.getUuid(), failed.getBackupUUID(), null, null);
     assertEquals(queueing, ofIncremental.getTaskUuid());
+    // Not with another storage configuration than the task deletes the files with.
+    CustomerConfig override = ModelFactory.createS3StorageConfig(customer, "override");
+    JsonNode error = error(deleteError(full.getBackupUUID(), override.getConfigUUID(), 409));
+    assertEquals(BackupAndRestoreHandler.BACKUP_DELETING, error.get("code").asText());
+    assertEquals(queueing.toString(), error.get("task_uuid").asText());
+
+    // The garbage collector's v1 delete task of an expired backup, with its override.
+    com.yugabyte.yw.models.Backup expired =
+        completed(fullBackup(customer, universe.getUniverseUUID(), now));
+    UUID collecting = deleteTaskOf(expired, TaskType.DeleteBackup, override.getConfigUUID());
+    assertEquals(
+        collecting,
+        api.deleteBackup(
+                customer.getUuid(), expired.getBackupUUID(), override.getConfigUUID(), null)
+            .getTaskUuid());
     verify(mockBackupHelper, never()).submitDeleteBackupTask(any(), any(), anyBoolean(), any());
 
-    // Once the task has queued it, there is no task to return.
+    // Once a task has queued it, there is no task to return.
     com.yugabyte.yw.models.Backup queued =
         completed(fullBackup(customer, universe.getUniverseUUID(), now));
-    deleteTaskOf(queued, TaskInfo.State.Success);
     queued.transitionState(com.yugabyte.yw.models.Backup.BackupState.QueuedForDeletion);
     assertDeleteError(
         queued.getBackupUUID(),
@@ -674,5 +695,97 @@ public class BackupApiTest extends FakeDBApplication {
         BackupAndRestoreHandler.BACKUP_DELETING,
         "backup_state",
         com.yugabyte.yw.models.Backup.BackupState.QueuedForDeletion);
+  }
+
+  @Test
+  public void deleteChecksTheStorageConfigOverride() {
+    com.yugabyte.yw.models.Backup backup =
+        completed(fullBackup(customer, universe.getUniverseUUID(), System.currentTimeMillis()));
+    BackupTableParams info = backup.getBackupInfo();
+    info.storageConfigType = com.yugabyte.yw.models.Backup.StorageConfigType.S3;
+    backup.setBackupInfo(info);
+    backup.save();
+
+    CustomerConfig inactive = ModelFactory.createS3StorageConfig(customer, "inactive");
+    inactive.setState(CustomerConfig.ConfigState.QueuedForDeletion);
+    inactive.save();
+    JsonNode error = error(deleteError(backup.getBackupUUID(), inactive.getConfigUUID(), 409));
+    assertEquals(BackupAndRestoreHandler.STORAGE_CONFIG_NOT_ACTIVE, error.get("code").asText());
+
+    CustomerConfig gcs = ModelFactory.createGcsStorageConfig(customer, "gcs");
+    error = error(deleteError(backup.getBackupUUID(), gcs.getConfigUUID(), 422));
+    assertEquals(BackupAndRestoreHandler.STORAGE_CONFIG_TYPE_MISMATCH, error.get("code").asText());
+    verify(mockBackupHelper, never()).submitDeleteBackupTask(any(), any(), anyBoolean(), any());
+  }
+
+  @Test
+  public void aRoleScopedToTheUniverseCanCreateAndDelete() throws ApiException {
+    mutableConfigFactory.globalRuntimeConf().setValue("yb.rbac.use_new_authz", "true");
+    try {
+      Users scoped = ModelFactory.testUser(customer, "scoped@customer.com", Users.Role.ConnectOnly);
+      Role role =
+          Role.create(
+              customer.getUuid(),
+              "backup-universe",
+              "Backs up one universe",
+              RoleType.Custom,
+              new HashSet<>(
+                  List.of(
+                      new Permission(ResourceType.UNIVERSE, Action.BACKUP_RESTORE),
+                      new Permission(ResourceType.OTHER, Action.DELETE))));
+      ResourceDefinition universes =
+          ResourceDefinition.builder()
+              .resourceType(ResourceType.UNIVERSE)
+              .resourceUUIDSet(new HashSet<>(List.of(universe.getUniverseUUID())))
+              .build();
+      ResourceDefinition customers =
+          ResourceDefinition.builder()
+              .resourceType(ResourceType.OTHER)
+              .resourceUUIDSet(new HashSet<>(List.of(customer.getUuid())))
+              .build();
+      RoleBinding.create(
+          scoped,
+          RoleBindingType.Custom,
+          role,
+          new ResourceGroup(new HashSet<>(List.of(universes, customers))));
+      ApiClient client =
+          new ApiClient()
+              .setBasePath(String.format("http://localhost:%d/api/v2", port))
+              .addDefaultHeader("X-AUTH-TOKEN", scoped.createAuthToken());
+      BackupAndRestoreApi scopedApi = new BackupAndRestoreApi(client);
+      when(mockBackupHelper.createBackupTask(eq(customer.getUuid()), any()))
+          .thenReturn(UUID.randomUUID());
+      when(mockBackupHelper.submitDeleteBackupTask(any(), any(), anyBoolean(), any()))
+          .thenReturn(UUID.randomUUID());
+      long now = System.currentTimeMillis();
+      Universe outside = ModelFactory.createUniverse("outside", customer.getId());
+
+      // The universe of the request body, which v2 spells universe_uuid.
+      scopedApi.createBackup(customer.getUuid(), createSpec(), null);
+      ApiException denied =
+          assertThrows(
+              ApiException.class,
+              () ->
+                  scopedApi.createBackup(
+                      customer.getUuid(),
+                      createSpec().universeUuid(outside.getUniverseUUID()),
+                      null));
+      assertEquals(401, denied.getCode());
+
+      // The universe of the backup row.
+      com.yugabyte.yw.models.Backup mine =
+          completed(fullBackup(customer, universe.getUniverseUUID(), now));
+      scopedApi.deleteBackup(customer.getUuid(), mine.getBackupUUID(), null, null);
+      com.yugabyte.yw.models.Backup notMine =
+          completed(fullBackup(customer, outside.getUniverseUUID(), now));
+      denied =
+          assertThrows(
+              ApiException.class,
+              () ->
+                  scopedApi.deleteBackup(customer.getUuid(), notMine.getBackupUUID(), null, null));
+      assertEquals(401, denied.getCode());
+    } finally {
+      mutableConfigFactory.globalRuntimeConf().setValue("yb.rbac.use_new_authz", "false");
+    }
   }
 }

@@ -379,6 +379,11 @@ def process_accepted_in_paths():
             elif accepted and ("202" not in responses or "200" in responses):
                 errMsgs.append(X_YBA_API_ACCEPTED + " is set in " + location +
                                ", which must have a 202 response and no 200")
+            elif accepted and not has_json_body(responses["202"]):
+                # The template answers 202 only for a JSON body: with none, or a file, it
+                # answers 200 whatever the spec says.
+                errMsgs.append(X_YBA_API_ACCEPTED + " is set in " + location +
+                               ", whose 202 response must have a JSON body")
     if errMsgs:
         raise Exception(", ".join(errMsgs))
 
@@ -455,6 +460,13 @@ def resolve_ref(obj):
     for part in ref.lstrip("#/").split("/"):
         node = node[part]
     return resolve_ref(node)
+
+
+# checks that a response has a JSON body that isn't a binary payload
+def has_json_body(response):
+    json_content = resolve_ref(response).get("content", {}).get("application/json")
+    return (isinstance(json_content, dict) and
+            resolve_ref(json_content.get("schema", {})).get("format") != "binary")
 
 
 # checks if any success response of this operation returns a binary payload
