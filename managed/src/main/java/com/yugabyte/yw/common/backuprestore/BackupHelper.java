@@ -484,28 +484,46 @@ public class BackupHelper {
           BackupTableParams params = backup.getBackupInfo();
           params.storageConfigUUID = storageConfigUUID;
           backup.updateBackupInfo(params);
-          DeleteBackupYb.Params taskParams = new DeleteBackupYb.Params();
-          taskParams.customerUUID = customerUUID;
-          taskParams.backupUUID = backupUUID;
-          taskParams.deleteForcefully = deleteBackupParams.deleteForcefully;
-          UUID taskUUID = commissioner.submit(TaskType.DeleteBackupYb, taskParams);
-          log.info("Saved task uuid {} in customer tasks for backup {}.", taskUUID, backupUUID);
-          String target =
-              !StringUtils.isEmpty(backup.getUniverseName())
-                  ? backup.getUniverseName()
-                  : String.format("univ-%s", backup.getUniverseUUID().toString());
-          CustomerTask.create(
-              customer,
-              backup.getUniverseUUID(),
-              taskUUID,
-              CustomerTask.TargetType.Backup,
-              CustomerTask.TaskType.Delete,
-              target);
-          taskList.add(new YBPTask(taskUUID, taskParams.backupUUID));
+          UUID taskUUID =
+              submitDeleteBackupTask(
+                  customer, backup, deleteBackupParams.deleteForcefully, null /* storageConfig */);
+          taskList.add(new YBPTask(taskUUID, backupUUID));
         }
       }
     }
     return taskList;
+  }
+
+  /**
+   * Submits the task that queues a backup, and for a full backup its chain, for deletion. With
+   * {@code storageConfigUUID} the task deletes the files with that storage config, and records it
+   * in the backups it queues.
+   */
+  public UUID submitDeleteBackupTask(
+      Customer customer,
+      Backup backup,
+      boolean deleteForcefully,
+      @Nullable UUID storageConfigUUID) {
+    DeleteBackupYb.Params taskParams = new DeleteBackupYb.Params();
+    taskParams.customerUUID = customer.getUuid();
+    taskParams.backupUUID = backup.getBackupUUID();
+    taskParams.deleteForcefully = deleteForcefully;
+    taskParams.storageConfigUUID = storageConfigUUID;
+    UUID taskUUID = commissioner.submit(TaskType.DeleteBackupYb, taskParams);
+    log.info(
+        "Saved task uuid {} in customer tasks for backup {}.", taskUUID, backup.getBackupUUID());
+    String target =
+        !StringUtils.isEmpty(backup.getUniverseName())
+            ? backup.getUniverseName()
+            : String.format("univ-%s", backup.getUniverseUUID().toString());
+    CustomerTask.create(
+        customer,
+        backup.getUniverseUUID(),
+        taskUUID,
+        CustomerTask.TargetType.Backup,
+        CustomerTask.TaskType.Delete,
+        target);
+    return taskUUID;
   }
 
   public boolean stopBackup(UUID customerUUID, UUID backupUUID) {

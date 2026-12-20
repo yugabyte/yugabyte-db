@@ -69,7 +69,13 @@ return stage.thenApply(obj -> {
 {{/supportAsync}}
 {{^isResponseFile}}
 {{#supportAsync}}    {{/supportAsync}}    JsonNode result = mapper.valueToTree(obj);
+{{! Yugabyte modification: x-yba-api-accepted answers 202 }}
+{{#vendorExtensions.x-yba-api-accepted}}
+{{#supportAsync}}    {{/supportAsync}}    return play.mvc.Results.status(play.mvc.Http.Status.ACCEPTED, result);
+{{/vendorExtensions.x-yba-api-accepted}}
+{{^vendorExtensions.x-yba-api-accepted}}
 {{#supportAsync}}    {{/supportAsync}}    return ok(result);
+{{/vendorExtensions.x-yba-api-accepted}}
 {{/isResponseFile}}
 {{#isResponseFile}}
 {{#supportAsync}}    {{/supportAsync}}return ok(obj);

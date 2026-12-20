@@ -653,4 +653,44 @@ public class CreateBackupTest extends CommissionerBaseTest {
     verify(mockBackupHelper, never())
         .validateStorageConfigForBackupOnUniverse(any(CustomerConfig.class), any(Universe.class));
   }
+
+  @Test
+  public void testUnusedNewBackupUUID() {
+    BackupRequestParams params = new BackupRequestParams();
+    assertNull(UniverseTaskBase.unusedNewBackupUUID(params));
+    params.newBackupUUID = UUID.randomUUID();
+    assertEquals(params.newBackupUUID, UniverseTaskBase.unusedNewBackupUUID(params));
+    // Params copied from a schedule can carry the UUID an earlier backup took.
+    Backup earlier =
+        ModelFactory.createBackup(
+            defaultCustomer.getUuid(),
+            defaultUniverse.getUniverseUUID(),
+            storageConfig.getConfigUUID());
+    params.newBackupUUID = earlier.getBackupUUID();
+    assertNull(UniverseTaskBase.unusedNewBackupUUID(params));
+  }
+
+  @Test
+  public void testBackupTakesTheNewBackupUUID() {
+    Map<String, String> config = new HashMap<>();
+    config.put(Universe.TAKE_BACKUPS, "true");
+    defaultUniverse.updateConfig(config);
+    defaultUniverse.save();
+    ShellResponse shellResponse = new ShellResponse();
+    shellResponse.message = "{\"snapshot_url\": \"/tmp/backup\", \"backup_size_in_bytes\": 340}";
+    shellResponse.code = 0;
+    when(mockTableManagerYb.createBackup(any())).thenReturn(shellResponse);
+
+    BackupRequestParams params = new BackupRequestParams();
+    params.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    params.customerUUID = defaultCustomer.getUuid();
+    params.backupType = TableType.YQL_TABLE_TYPE;
+    params.storageConfigUUID = storageConfig.getConfigUUID();
+    params.newBackupUUID = UUID.randomUUID();
+    TaskInfo taskInfo = submitTask(params);
+
+    assertEquals(Success, taskInfo.getTaskState());
+    Backup backup = Backup.maybeGet(params.newBackupUUID).orElseThrow();
+    assertEquals(taskInfo.getUuid(), backup.getTaskUUID());
+  }
 }

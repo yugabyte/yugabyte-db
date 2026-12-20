@@ -4,8 +4,10 @@ import com.yugabyte.yw.commissioner.AbstractTaskBase;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.common.backuprestore.BackupUtil;
 import com.yugabyte.yw.forms.AbstractTaskParams;
+import com.yugabyte.yw.forms.BackupTableParams;
 import com.yugabyte.yw.models.Backup;
 import com.yugabyte.yw.models.Backup.BackupState;
+import com.yugabyte.yw.models.configs.CustomerConfig;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
@@ -26,6 +28,9 @@ public class DeleteBackupYb extends AbstractTaskBase {
     public boolean deleteForcefully;
     // Do not fail the subtask if the backup does not exist or cannot be queued for deletion.
     public boolean ignoreErrors;
+    // Deletes the files with this storage config instead of the backup's. The task records it in
+    // the backups it queues, and only then (v2 delete); v1 writes it before submitting the task.
+    public UUID storageConfigUUID;
   }
 
   public Params params() {
@@ -53,7 +58,16 @@ public class DeleteBackupYb extends AbstractTaskBase {
     }
     boolean updateState = true;
     try {
-      backupHelper.validateStorageConfigOnBackup(backup);
+      CustomerConfig override = null;
+      if (params().storageConfigUUID != null) {
+        override = CustomerConfig.get(params().customerUUID, params().storageConfigUUID);
+        if (override == null) {
+          throw new RuntimeException("No storage config " + params().storageConfigUUID);
+        }
+        backupHelper.validateStorageConfigOnBackup(override, backup);
+      } else {
+        backupHelper.validateStorageConfigOnBackup(backup);
+      }
       Set<Backup> backupsToDelete = new HashSet<>();
       if (backup.isParentBackup()) {
         if (BackupUtil.checkInProgressIncrementalBackup(backup)) {
@@ -68,6 +82,13 @@ public class DeleteBackupYb extends AbstractTaskBase {
                 backup.getCustomerUUID(), backup.getBackupUUID(), null /* state */));
       }
       backupsToDelete.add(backup);
+      if (override != null) {
+        for (Backup backupToBeDeleted : backupsToDelete) {
+          BackupTableParams info = backupToBeDeleted.getBackupInfo();
+          info.storageConfigUUID = override.getConfigUUID();
+          backupToBeDeleted.updateBackupInfo(info);
+        }
+      }
       backupsToDelete.forEach(
           (backupToBeDeleted) -> backupToBeDeleted.transitionState(BackupState.QueuedForDeletion));
       if (params().deleteForcefully) {

@@ -205,7 +205,8 @@ x-yba-api-idempotent: true
 
 openapi_process_vendor_ext.py expands it in the bundled openapi.yaml: it adds the Idempotency-Key
 header parameter (components/parameters/IdempotencyKey.yaml), so that generated clients can send
-the key, and documents the 409 and 422 responses. Don't declare the parameter on the operation
+the key, and documents the 409 and 422 responses, after the operation's own descriptions of those
+codes if it declares them. Don't declare the parameter on the operation
 yourself; the script rejects that. The parameter carries "x-yba-api-idempotency-key: true", which
 keeps it out of the generated server method signatures: the controller implementation never sees
 it.
@@ -231,3 +232,14 @@ openapi_public.yaml as is.
 Example:
 
 x-yba-no-request-body: true
+
+14. x-yba-api-accepted
+Optional, boolean, on an operation. When true, the generated controller answers 202 Accepted
+instead of 200 OK, for an operation that returns a task it has started rather than its result.
+openapi_process_vendor_ext.py checks that the operation declares a 202 response and no 200. An
+operation that declares 202 without it still answers 200, so set it on new operations only: on an
+existing one it changes the status clients see.
+
+Example:
+
+x-yba-api-accepted: true

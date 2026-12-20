@@ -5,7 +5,9 @@ package com.yugabyte.yw.commissioner.tasks.subtasks;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.verify;
 
 import com.yugabyte.yw.commissioner.AbstractTaskBase;
 import com.yugabyte.yw.common.FakeDBApplication;
@@ -157,5 +159,50 @@ public class DeleteBackupYbTest extends FakeDBApplication {
     assertEquals(BackupState.QueuedForDeletion, incrementalBackup1.getState());
     incrementalBackup2.refresh();
     assertEquals(BackupState.QueuedForDeletion, incrementalBackup2.getState());
+  }
+
+  @Test
+  public void testOverrideStorageConfigIsRecordedOnTheQueuedChain() {
+    CustomerConfig override = ModelFactory.createS3StorageConfig(defaultCustomer, "TEST2");
+    backup.transitionState(BackupState.Completed);
+    Backup incremental =
+        ModelFactory.createBackup(
+            defaultCustomer.getUuid(), UUID.randomUUID(), s3StorageConfig.getConfigUUID());
+    incremental.transitionState(BackupState.Completed);
+    incremental.setBaseBackupUUID(backup.getBackupUUID());
+    incremental.save();
+    DeleteBackupYb.Params params = new DeleteBackupYb.Params();
+    params.backupUUID = backup.getBackupUUID();
+    params.customerUUID = defaultCustomer.getUuid();
+    params.storageConfigUUID = override.getConfigUUID();
+    DeleteBackupYb deleteBackupTask = AbstractTaskBase.createTask(DeleteBackupYb.class);
+    deleteBackupTask.initialize(params);
+    deleteBackupTask.run();
+
+    verify(mockBackupHelper)
+        .validateStorageConfigOnBackup(
+            argThat(config -> config.getConfigUUID().equals(override.getConfigUUID())),
+            any(Backup.class));
+    for (Backup queued : new Backup[] {backup, incremental}) {
+      queued.refresh();
+      assertEquals(BackupState.QueuedForDeletion, queued.getState());
+      assertEquals(override.getConfigUUID(), queued.getStorageConfigUUID());
+      assertEquals(override.getConfigUUID(), queued.getBackupInfo().storageConfigUUID);
+    }
+  }
+
+  @Test
+  public void testMissingOverrideStorageConfigLeavesTheBackupsConfig() {
+    backup.transitionState(BackupState.Completed);
+    DeleteBackupYb.Params params = new DeleteBackupYb.Params();
+    params.backupUUID = backup.getBackupUUID();
+    params.customerUUID = defaultCustomer.getUuid();
+    params.storageConfigUUID = UUID.randomUUID();
+    DeleteBackupYb deleteBackupTask = AbstractTaskBase.createTask(DeleteBackupYb.class);
+    deleteBackupTask.initialize(params);
+    assertThrows(RuntimeException.class, deleteBackupTask::run);
+    backup.refresh();
+    assertEquals(BackupState.FailedToDelete, backup.getState());
+    assertEquals(s3StorageConfig.getConfigUUID(), backup.getStorageConfigUUID());
   }
 }

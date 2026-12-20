@@ -1,0 +1,56 @@
+title: BackupCreateSpec
+description: |
+  BackupCreateSpec
+
+  A backup to take: of what, where, and for how long it is kept. With base_backup_uuid the backup
+  is an incremental backup in that full backup's chain; otherwise it is a full backup. retention
+  is how long YBA keeps the backup before it deletes it; without it the backup is kept until
+  deleted. Part of createBackup.
+type: object
+required:
+  - universe_uuid
+  - storage_config_uuid
+  - backup_type
+properties:
+  universe_uuid:
+    description: UUID of the universe to back up
+    type: string
+    format: uuid
+  storage_config_uuid:
+    description: UUID of the storage configuration the backup is stored with
+    type: string
+    format: uuid
+  backup_type:
+    $ref: "./BackupScheduleTableType.yaml"
+  keyspaces:
+    description: 'Keyspaces (YCQL) or databases (YSQL) to back up, optionally limited to some tables. Empty or omitted: every keyspace or database of backup_type.'
+    type: array
+    items:
+      $ref: "./BackupScheduleKeyspace.yaml"
+  base_backup_uuid:
+    description: 'UUID of the full backup whose chain an incremental backup extends. It must be of the same universe and storage configuration, and its chain must have a completed backup. Omit for a full backup.'
+    type: string
+    format: uuid
+  retention:
+    $ref: "./BackupScheduleDuration.yaml"
+  kms_config_uuid:
+    description: 'UUID of the KMS configuration that encrypts the backup, for a universe with encryption at rest'
+    type: string
+    format: uuid
+  sse:
+    description: Whether S3 server-side encryption is requested for the backup files
+    type: boolean
+  table_by_table_backup:
+    description: Whether tables are backed up one at a time instead of together (YCQL)
+    type: boolean
+  point_in_time_restore:
+    description: Whether the backup can be restored to a point in time within its restore window
+    type: boolean
+  use_tablespaces:
+    description: Whether the backup includes tablespace information (YSQL)
+    type: boolean
+  use_roles:
+    description: Whether the backup includes the global YSQL roles (YSQL)
+    type: boolean
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview

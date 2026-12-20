@@ -192,6 +192,11 @@ public class BackupRequestParams extends UniverseTaskParams {
   // Intermediate states to resume ybc backups
   public UUID backupUUID;
 
+  // The UUID the v2 create gave the backup before the task runs, which the task's Backup.create
+  // uses unless a backup already has it (see UniverseTaskBase.unusedNewBackupUUID).
+  @ApiModelProperty(hidden = true)
+  public UUID newBackupUUID;
+
   // This param precedes in value even if YBC is installed and enabled on the universe.
   // If null, proceeds with usual behaviour.
   @ApiModelProperty(value = "Overrides whether you want to use YBC based or script based backup.")

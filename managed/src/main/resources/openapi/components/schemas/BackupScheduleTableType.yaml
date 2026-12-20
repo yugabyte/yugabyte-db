@@ -2,8 +2,9 @@ title: BackupScheduleTableType
 description: |
   BackupScheduleTableType
 
-  API whose tables a backup schedule backs up: YSQL or YCQL. REDIS appears only on schedules an
-  older YBA created for YEDIS tables; a new schedule can't use it. Part of BackupScheduleSpec.
+  API whose tables a backup or backup schedule backs up: YSQL or YCQL. REDIS appears only on
+  schedules an older YBA created for YEDIS tables; a new schedule or backup can't use it. Part of
+  BackupScheduleSpec and BackupCreateSpec.
 type: string
 enum:
   - YSQL

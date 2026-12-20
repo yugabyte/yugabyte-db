@@ -246,6 +246,102 @@ paths:
         checkOnlyPermission: true
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
+  /customers/{cUUID}/backups:
+    parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    post:
+      operationId: createBackup
+      summary: Take a backup
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Takes a full backup, or with
+        base_backup_uuid an incremental backup, and returns the task
+
+        that takes it (resource_uuid is the new backup''s UUID). The request checks
+        the spec, that the
+
+        universe and the storage configuration exist, that the configuration is ACTIVE
+        and that the
+
+        universe can take this backup. The task locks the universe, checks that the
+        storage can be
+
+        used, then creates the backup (InProgress) and takes it; until it creates
+        the backup,
+
+        getBackup answers 404 for resource_uuid, so follow the task. If the task fails
+        before it
+
+        creates the backup, no backup is left; if it fails later, the backup is left
+        Failed. Retry
+
+        with the same Idempotency-Key to get the task of a request whose response
+        was lost.
+
+        '
+      tags:
+      - Backup and Restore
+      requestBody:
+        $ref: '#/components/requestBodies/BackupCreateReq'
+      responses:
+        '202':
+          $ref: '#/components/responses/YBATaskResp'
+        '400':
+          description: Invalid input, such as a REDIS backup_type or a keyspaces entry
+            without its keyspace
+        '401':
+          description: The request has no valid API or session token, cUUID is not
+            the caller's customer, or the caller's role has no backup permission on
+            the universe
+        '404':
+          description: The customer has no universe with universe_uuid, no storage
+            configuration with storage_config_uuid, or no full backup with base_backup_uuid
+        '409':
+          description: error.code is UNIVERSE_LOCKED while a task holds the universe
+            (error.universe_uuid), and STORAGE_CONFIG_NOT_ACTIVE when the storage
+            configuration is being validated or deleted (error.storage_config_uuid).
+            Also returned while a request with the same Idempotency-Key is still in
+            progress.
+        '422':
+          description: error.code is BACKUPS_DISABLED when the universe is set to
+            take no backups, BACKUP_TYPE_DISABLED when the universe has the YSQL or
+            YCQL API of backup_type turned off, YBC_REQUIRED for an incremental or
+            point_in_time_restore backup of a universe without YB-Controller, BASE_BACKUP_MISMATCH
+            when base_backup_uuid is an incremental backup or a backup of another
+            universe or storage configuration, and NO_COMPLETED_BACKUP_IN_CHAIN when
+            the chain of base_backup_uuid has no completed backup to build on. The
+            Idempotency-Key was already used for a different request
+        '500':
+          description: Server error
+      security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+      x-yba-api-accepted: true
+      x-yba-api-audit:
+        auditTargetType: Backup
+        auditTargetId: obj.getResourceUuid().toString()
+        auditActionType: Create
+        taskUuid: obj.getTaskUuid()
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: backup_restore
+        resourceLocation:
+          path: universe_uuid
+          sourceType: request_body
+      x-yba-api-idempotent: true
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+      parameters:
+      - &id001
+        $ref: '#/components/parameters/IdempotencyKey'
   /customers/{cUUID}/backups/{bUUID}:
     parameters:
     - name: cUUID
@@ -315,6 +411,108 @@ paths:
           path: customers
           sourceType: endpoint
         checkOnlyPermission: true
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    delete:
+      operationId: deleteBackup
+      summary: Delete a backup
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Deletes a backup and returns
+        the task that does it (resource_uuid is the backup''s UUID).
+
+        Deleting a full backup also deletes every incremental backup of its chain.
+        A completed
+
+        incremental backup can''t be deleted on its own, only with its full backup;
+        a failed or stopped
+
+        one can. The task checks that the storage can be used and queues the backups
+        for deletion
+
+        (QueuedForDeletion); YBA then deletes their files and the backups, after which
+        getBackup
+
+        answers 404, so the task''s success means queued, not gone. If the task can''t
+        queue them, the
+
+        backup is left FailedToDelete; delete it again. storage_config_uuid deletes
+        the files with
+
+        another storage configuration, for a backup whose configuration was deleted
+        or no longer
+
+        reaches its files; the task records it in the backups it queues, and only
+        if it queues them.
+
+        Deleting a backup that a delete task is still queueing returns that task.
+        Retry with the same
+
+        Idempotency-Key to get the task of a request whose response was lost.
+
+        '
+      tags:
+      - Backup and Restore
+      parameters:
+      - name: storage_config_uuid
+        in: query
+        description: UUID of the storage configuration to delete the files with, instead
+          of the backup's own
+        schema:
+          type: string
+          format: uuid
+        required: false
+      - *id001
+      responses:
+        '202':
+          $ref: '#/components/responses/YBATaskResp'
+        '401':
+          description: The request has no valid API or session token, cUUID is not
+            the caller's customer, or the caller's role has no backup permission on
+            the backup's universe or no delete permission on the customer
+        '404':
+          description: The customer has no backup with this UUID (as for getBackup),
+            or no storage configuration with storage_config_uuid
+        '409':
+          description: error.code is BACKUP_IN_PROGRESS while the backup, or for a
+            full backup an incremental backup of its chain, is being taken (error.backup_uuid),
+            and BACKUP_DELETING when the backup is already queued for deletion or
+            being deleted, with no delete task still queueing it to return (error.backup_state).
+            Also returned while a request with the same Idempotency-Key is still in
+            progress.
+        '422':
+          description: error.code is INCREMENTAL_BACKUP_NOT_DELETABLE for a completed
+            incremental backup (error.base_backup_uuid is the full backup to delete),
+            and STORAGE_CONFIG_NOT_FOUND when the backup's storage configuration no
+            longer exists and storage_config_uuid isn't given. The Idempotency-Key
+            was already used for a different request
+        '500':
+          description: Server error
+      security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+      x-yba-api-accepted: true
+      x-yba-api-audit:
+        auditTargetType: Backup
+        auditTargetId: obj.getResourceUuid().toString()
+        auditActionType: Delete
+        taskUuid: obj.getTaskUuid()
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: backup_restore
+        resourceLocation:
+          path: backup_info_universe_uuid
+          sourceType: db
+          dbClass: com.yugabyte.yw.models.Backup.class
+          identifier: backups
+          columnName: backup_uuid
+      - requiredPermission:
+          resourceType: other
+          action: delete
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+      x-yba-api-idempotent: true
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
   /customers/{cUUID}/backups/{bUUID}/increments/page:
@@ -498,8 +696,7 @@ paths:
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
       parameters:
-      - &id001
-        $ref: '#/components/parameters/IdempotencyKey'
+      - *id001
   /customers/{cUUID}/backup-schedules/page:
     parameters:
     - name: cUUID
@@ -6711,42 +6908,19 @@ components:
           items:
             $ref: '#/components/schemas/Backup'
           description: Universe backups for this page.
-    IncrementalBackupPagedQuerySpec:
-      title: IncrementalBackupPagedQuerySpec
-      description: 'Paged list of backups in an incremental backup chain.
-
-        Rows are ordered by create time. The order is descending by default.
-
-        '
-      type: object
-      allOf:
-      - $ref: '#/components/schemas/PaginationSpec'
-    IncrementalBackupPagedResp:
-      title: IncrementalBackupPagedResp
-      description: Paged list response for backups in an incremental backup chain.
-      type: object
-      x-data-container: PaginationResp
-      x-data-item: Backup
-      x-data-entities-description: Backups in the incremental chain for this page.
-      allOf:
-      - $ref: '#/components/schemas/PaginationResp'
-      properties:
-        entities:
-          type: array
-          items:
-            $ref: '#/components/schemas/Backup'
-          description: Backups in the incremental chain for this page.
     BackupScheduleTableType:
       title: BackupScheduleTableType
       description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
         version 2026.2.0.0 that could change.</b></p>BackupScheduleTableType
 
 
-        API whose tables a backup schedule backs up: YSQL or YCQL. REDIS appears only
-        on schedules an
+        API whose tables a backup or backup schedule backs up: YSQL or YCQL. REDIS
+        appears only on
 
-        older YBA created for YEDIS tables; a new schedule can''t use it. Part of
-        BackupScheduleSpec.
+        schedules an older YBA created for YEDIS tables; a new schedule or backup
+        can''t use it. Part of
+
+        BackupScheduleSpec and BackupCreateSpec.
 
         '
       type: string
@@ -6766,7 +6940,10 @@ components:
         version 2026.2.0.0 that could change.</b></p>BackupScheduleKeyspace
 
 
-        A keyspace (YCQL) or database (YSQL) a backup schedule backs up. Part of BackupScheduleSpec.
+        A keyspace (YCQL) or database (YSQL) a backup or backup schedule backs up.
+        Part of
+
+        BackupScheduleSpec and BackupCreateSpec.
 
         '
       type: object
@@ -6784,27 +6961,6 @@ components:
           items:
             type: string
             format: uuid
-      x-yba-api-since: 2026.2.0.0
-      x-yba-api-visibility: preview
-    BackupScheduleFrequencyType:
-      title: BackupScheduleFrequencyType
-      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
-        version 2026.2.0.0 that could change.</b></p>BackupScheduleFrequencyType
-
-
-        How a backup schedule''s full backups are timed: at a fixed interval, or on
-        a cron expression.
-
-        Part of BackupScheduleIntervalFrequency and BackupScheduleCronFrequency.
-
-        '
-      type: string
-      enum:
-      - INTERVAL
-      - CRON
-      x-enum-varnames:
-      - BackupScheduleFrequencyInterval
-      - BackupScheduleFrequencyCron
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
     TimeUnitType:
@@ -6835,7 +6991,7 @@ components:
         A length of time, as an amount of a time unit. A month is 30 days and a year
         365 days. Part of
 
-        BackupScheduleSpec and BackupScheduleIntervalFrequency.
+        BackupScheduleSpec, BackupScheduleIntervalFrequency and BackupCreateSpec.
 
         '
       type: object
@@ -6850,6 +7006,151 @@ components:
           minimum: 1
         unit:
           $ref: '#/components/schemas/TimeUnitType'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    BackupCreateSpec:
+      title: BackupCreateSpec
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>BackupCreateSpec
+
+
+        A backup to take: of what, where, and for how long it is kept. With base_backup_uuid
+        the backup
+
+        is an incremental backup in that full backup''s chain; otherwise it is a full
+        backup. retention
+
+        is how long YBA keeps the backup before it deletes it; without it the backup
+        is kept until
+
+        deleted. Part of createBackup.
+
+        '
+      type: object
+      required:
+      - universe_uuid
+      - storage_config_uuid
+      - backup_type
+      properties:
+        universe_uuid:
+          description: UUID of the universe to back up
+          type: string
+          format: uuid
+        storage_config_uuid:
+          description: UUID of the storage configuration the backup is stored with
+          type: string
+          format: uuid
+        backup_type:
+          $ref: '#/components/schemas/BackupScheduleTableType'
+        keyspaces:
+          description: 'Keyspaces (YCQL) or databases (YSQL) to back up, optionally
+            limited to some tables. Empty or omitted: every keyspace or database of
+            backup_type.'
+          type: array
+          items:
+            $ref: '#/components/schemas/BackupScheduleKeyspace'
+        base_backup_uuid:
+          description: UUID of the full backup whose chain an incremental backup extends.
+            It must be of the same universe and storage configuration, and its chain
+            must have a completed backup. Omit for a full backup.
+          type: string
+          format: uuid
+        retention:
+          $ref: '#/components/schemas/BackupScheduleDuration'
+        kms_config_uuid:
+          description: UUID of the KMS configuration that encrypts the backup, for
+            a universe with encryption at rest
+          type: string
+          format: uuid
+        sse:
+          description: Whether S3 server-side encryption is requested for the backup
+            files
+          type: boolean
+        table_by_table_backup:
+          description: Whether tables are backed up one at a time instead of together
+            (YCQL)
+          type: boolean
+        point_in_time_restore:
+          description: Whether the backup can be restored to a point in time within
+            its restore window
+          type: boolean
+        use_tablespaces:
+          description: Whether the backup includes tablespace information (YSQL)
+          type: boolean
+        use_roles:
+          description: Whether the backup includes the global YSQL roles (YSQL)
+          type: boolean
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    YBATask:
+      title: YBATask
+      description: 'YBATask
+
+
+        YugabyteDB Anywhere Task object is used to represent a task that is being
+        executed on a resource. This Task object can be polled for progress and status
+        of the task. This object is returned as a response to most of the YugabyteDB
+        Anywhere API calls.
+
+        '
+      type: object
+      properties:
+        resource_uuid:
+          description: UUID of the resource being modified by the task
+          type: string
+          format: uuid
+          example: f33e3c9b-75ab-4c30-80ad-cba85646ea39
+          readOnly: true
+        task_uuid:
+          description: Task UUID
+          type: string
+          format: uuid
+          example: 89a46d52-4edd-4736-922a-35177a0b990c
+          readOnly: true
+    IncrementalBackupPagedQuerySpec:
+      title: IncrementalBackupPagedQuerySpec
+      description: 'Paged list of backups in an incremental backup chain.
+
+        Rows are ordered by create time. The order is descending by default.
+
+        '
+      type: object
+      allOf:
+      - $ref: '#/components/schemas/PaginationSpec'
+    IncrementalBackupPagedResp:
+      title: IncrementalBackupPagedResp
+      description: Paged list response for backups in an incremental backup chain.
+      type: object
+      x-data-container: PaginationResp
+      x-data-item: Backup
+      x-data-entities-description: Backups in the incremental chain for this page.
+      allOf:
+      - $ref: '#/components/schemas/PaginationResp'
+      properties:
+        entities:
+          type: array
+          items:
+            $ref: '#/components/schemas/Backup'
+          description: Backups in the incremental chain for this page.
+    BackupScheduleFrequencyType:
+      title: BackupScheduleFrequencyType
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>BackupScheduleFrequencyType
+
+
+        How a backup schedule''s full backups are timed: at a fixed interval, or on
+        a cron expression.
+
+        Part of BackupScheduleIntervalFrequency and BackupScheduleCronFrequency.
+
+        '
+      type: string
+      enum:
+      - INTERVAL
+      - CRON
+      x-enum-varnames:
+      - BackupScheduleFrequencyInterval
+      - BackupScheduleFrequencyCron
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
     BackupScheduleIntervalFrequency:
@@ -7011,31 +7312,6 @@ components:
           type: boolean
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
-    YBATask:
-      title: YBATask
-      description: 'YBATask
-
-
-        YugabyteDB Anywhere Task object is used to represent a task that is being
-        executed on a resource. This Task object can be polled for progress and status
-        of the task. This object is returned as a response to most of the YugabyteDB
-        Anywhere API calls.
-
-        '
-      type: object
-      properties:
-        resource_uuid:
-          description: UUID of the resource being modified by the task
-          type: string
-          format: uuid
-          example: f33e3c9b-75ab-4c30-80ad-cba85646ea39
-          readOnly: true
-        task_uuid:
-          description: Task UUID
-          type: string
-          format: uuid
-          example: 89a46d52-4edd-4736-922a-35177a0b990c
-          readOnly: true
     BackupScheduleState:
       title: BackupScheduleState
       description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
@@ -16131,6 +16407,12 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/BackupPagedResp'
+    YBATaskResp:
+      description: task accepted
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/YBATask'
     BackupResp:
       description: The backup
       content:
@@ -16145,12 +16427,6 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/IncrementalBackupPagedResp'
-    YBATaskResp:
-      description: task accepted
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/YBATask'
     BackupSchedulePagedResp:
       description: A page of backup schedules
       content:
@@ -16460,6 +16736,14 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/BackupPagedQuerySpec'
+    BackupCreateReq:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/BackupCreateSpec'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
     IncrementalBackupPagedReq:
       required: true
       content:

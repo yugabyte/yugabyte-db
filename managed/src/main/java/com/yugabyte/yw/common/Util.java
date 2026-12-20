@@ -177,6 +177,8 @@ public class Util {
   // Nested path into TaskInfo.taskParams used by the V2 task rollback authz to resolve the
   // universe from a failed task (mirrors the V1 rollback @Resource path).
   public static final String TASK_PARAMS_UNIVERSE_UUID = "taskParams.universeUUID";
+  // The universe of a backup, in the backup row (V2 backup delete authz; V1 stop spells it out).
+  public static final String BACKUP_INFO_UNIVERSE_UUID = "backupInfo.universeUUID";
 
   public static final String AVAILABLE_MEMORY = "MemAvailable";
 

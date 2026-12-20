@@ -6,28 +6,53 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
+import api.v2.handlers.BackupAndRestoreHandler;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.yugabyte.yba.v2.client.ApiClient;
 import com.yugabyte.yba.v2.client.ApiException;
+import com.yugabyte.yba.v2.client.ApiResponse;
 import com.yugabyte.yba.v2.client.Configuration;
 import com.yugabyte.yba.v2.client.api.BackupAndRestoreApi;
 import com.yugabyte.yba.v2.client.models.Backup;
 import com.yugabyte.yba.v2.client.models.BackupApiFilter;
+import com.yugabyte.yba.v2.client.models.BackupCreateSpec;
 import com.yugabyte.yba.v2.client.models.BackupInfo;
 import com.yugabyte.yba.v2.client.models.BackupKeyspaceTables;
 import com.yugabyte.yba.v2.client.models.BackupPagedQuerySpec;
+import com.yugabyte.yba.v2.client.models.BackupScheduleDuration;
+import com.yugabyte.yba.v2.client.models.BackupScheduleKeyspace;
+import com.yugabyte.yba.v2.client.models.BackupScheduleTableType;
 import com.yugabyte.yba.v2.client.models.BackupState;
 import com.yugabyte.yba.v2.client.models.IncrementalBackupPagedQuerySpec;
+import com.yugabyte.yba.v2.client.models.TimeUnitType;
+import com.yugabyte.yba.v2.client.models.YBATask;
+import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.backuprestore.BackupUtil;
+import com.yugabyte.yw.forms.BackupRequestParams;
 import com.yugabyte.yw.forms.BackupTableParams;
 import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.CustomerTask;
+import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
 import com.yugabyte.yw.models.configs.CustomerConfig;
+import com.yugabyte.yw.models.helpers.TaskType;
+import com.yugabyte.yw.models.helpers.TimeUnit;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
@@ -35,6 +60,8 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
+import org.yb.CommonTypes.TableType;
 import play.libs.Json;
 
 public class BackupApiTest extends FakeDBApplication {
@@ -308,5 +335,344 @@ public class BackupApiTest extends FakeDBApplication {
           BackupUtil.MASKED_STORAGE_LOCATION,
           listed.getSpec().getKeyspaceTables().get(0).getDefaultLocation());
     }
+  }
+
+  private BackupCreateSpec createSpec() {
+    return new BackupCreateSpec()
+        .universeUuid(universe.getUniverseUUID())
+        .storageConfigUuid(storageConfig.getConfigUUID())
+        .backupType(BackupScheduleTableType.BackupScheduleTableTypeYSQL);
+  }
+
+  private static JsonNode error(ApiException e) {
+    return Json.parse(e.getResponseBody()).get("error");
+  }
+
+  private ApiException createError(BackupCreateSpec spec, int status) {
+    ApiException e =
+        assertThrows(ApiException.class, () -> api.createBackup(customer.getUuid(), spec, null));
+    assertEquals(status, e.getCode());
+    return e;
+  }
+
+  private void assertCreateError(BackupCreateSpec spec, int status, String code) {
+    assertEquals(code, error(createError(spec, status)).get("code").asText());
+  }
+
+  private BackupRequestParams submittedCreate(int times) {
+    ArgumentCaptor<BackupRequestParams> params = ArgumentCaptor.forClass(BackupRequestParams.class);
+    verify(mockBackupHelper, times(times))
+        .createBackupTask(eq(customer.getUuid()), params.capture());
+    return params.getValue();
+  }
+
+  private Universe ybcUniverse() {
+    return ModelFactory.createUniverse(
+        "ybc-" + UUID.randomUUID(),
+        UUID.randomUUID(),
+        customer.getId(),
+        CloudType.aws,
+        null,
+        null,
+        true);
+  }
+
+  @Test
+  public void createSubmitsTheTaskWithTheNewBackupUuid() throws ApiException {
+    UUID taskUUID = UUID.randomUUID();
+    when(mockBackupHelper.createBackupTask(eq(customer.getUuid()), any())).thenReturn(taskUUID);
+    UUID tableUUID = UUID.randomUUID();
+    BackupCreateSpec spec =
+        createSpec()
+            .backupType(BackupScheduleTableType.BackupScheduleTableTypeYCQL)
+            .keyspaces(
+                List.of(new BackupScheduleKeyspace().keyspace("ks").tableUuids(List.of(tableUUID))))
+            .retention(new BackupScheduleDuration().amount(2L).unit(TimeUnitType.DAYS))
+            .sse(true)
+            .useTablespaces(true);
+
+    ApiResponse<YBATask> response = api.createBackupWithHttpInfo(customer.getUuid(), spec, null);
+
+    assertEquals(202, response.getStatusCode());
+    YBATask task = response.getData();
+    assertEquals(taskUUID, task.getTaskUuid());
+    BackupRequestParams params = submittedCreate(1);
+    assertEquals(task.getResourceUuid(), params.newBackupUUID);
+    assertEquals(universe.getUniverseUUID(), params.getUniverseUUID());
+    assertEquals(storageConfig.getConfigUUID(), params.storageConfigUUID);
+    assertEquals(TableType.YQL_TABLE_TYPE, params.backupType);
+    assertEquals("ks", params.keyspaceTableList.get(0).keyspace);
+    assertEquals(List.of(tableUUID), params.keyspaceTableList.get(0).tableUUIDList);
+    assertEquals(2 * 24 * 3600_000L, params.timeBeforeDelete);
+    assertEquals(TimeUnit.DAYS, params.expiryTimeUnit);
+    assertTrue(params.sse);
+    assertTrue(params.useTablespaces);
+    assertNull(params.baseBackupUUID);
+    // The task creates the backup; until then there is none.
+    assertEquals(404, getError(task.getResourceUuid()));
+  }
+
+  @Test
+  public void createChecksTheRequest() {
+    assertEquals(
+        400,
+        createError(
+                createSpec().backupType(BackupScheduleTableType.BackupScheduleTableTypeREDIS), 400)
+            .getCode());
+    createError(createSpec().keyspaces(List.of(new BackupScheduleKeyspace())), 400);
+    createError(createSpec().universeUuid(UUID.randomUUID()), 404);
+    Customer other = ModelFactory.testCustomer("other-customer");
+    Universe otherUniverse = ModelFactory.createUniverse("other-universe", other.getId());
+    createError(createSpec().universeUuid(otherUniverse.getUniverseUUID()), 404);
+    createError(createSpec().storageConfigUuid(UUID.randomUUID()), 404);
+    createError(
+        createSpec()
+            .baseBackupUuid(UUID.randomUUID())
+            .universeUuid(ybcUniverse().getUniverseUUID()),
+        404);
+
+    storageConfig.setState(CustomerConfig.ConfigState.QueuedForDeletion);
+    storageConfig.save();
+    assertCreateError(createSpec(), 409, BackupAndRestoreHandler.STORAGE_CONFIG_NOT_ACTIVE);
+    storageConfig.setState(CustomerConfig.ConfigState.Active);
+    storageConfig.save();
+
+    Universe.saveDetails(
+        universe.getUniverseUUID(), u -> u.getUniverseDetails().updateInProgress = true);
+    assertCreateError(createSpec(), 409, BackupAndRestoreHandler.UNIVERSE_LOCKED);
+    verify(mockBackupHelper, never()).createBackupTask(any(), any());
+  }
+
+  @Test
+  public void createRefusesWhatTheUniverseCantTake() {
+    // Without YB-Controller: no incremental or point-in-time-restore backup.
+    assertCreateError(
+        createSpec().pointInTimeRestore(true), 422, BackupAndRestoreHandler.YBC_REQUIRED);
+    com.yugabyte.yw.models.Backup full =
+        fullBackup(customer, universe.getUniverseUUID(), System.currentTimeMillis());
+    assertCreateError(
+        createSpec().baseBackupUuid(full.getBackupUUID()),
+        422,
+        BackupAndRestoreHandler.YBC_REQUIRED);
+
+    Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> u.getUniverseDetails().getPrimaryCluster().userIntent.enableYCQL = false);
+    assertCreateError(
+        createSpec().backupType(BackupScheduleTableType.BackupScheduleTableTypeYCQL),
+        422,
+        BackupAndRestoreHandler.BACKUP_TYPE_DISABLED);
+
+    universe = Universe.getOrBadRequest(universe.getUniverseUUID());
+    universe.updateConfig(Map.of(Universe.TAKE_BACKUPS, "false"));
+    universe.save();
+    assertCreateError(createSpec(), 422, BackupAndRestoreHandler.BACKUPS_DISABLED);
+    verify(mockBackupHelper, never()).createBackupTask(any(), any());
+  }
+
+  @Test
+  public void createAnIncrementalBackup() throws ApiException {
+    when(mockBackupHelper.createBackupTask(eq(customer.getUuid()), any()))
+        .thenReturn(UUID.randomUUID());
+    Universe ybc = ybcUniverse();
+    long now = System.currentTimeMillis();
+    com.yugabyte.yw.models.Backup base = fullBackup(customer, ybc.getUniverseUUID(), now);
+    BackupCreateSpec spec =
+        createSpec().universeUuid(ybc.getUniverseUUID()).baseBackupUuid(base.getBackupUUID());
+
+    // Not before the chain has a completed backup.
+    assertCreateError(spec, 422, BackupAndRestoreHandler.NO_COMPLETED_BACKUP_IN_CHAIN);
+    base.transitionState(com.yugabyte.yw.models.Backup.BackupState.Completed);
+
+    // Only a full backup of the same universe and storage configuration.
+    com.yugabyte.yw.models.Backup incremental = incrementalBackup(base, now + 1000);
+    assertCreateError(
+        spec.baseBackupUuid(incremental.getBackupUUID()),
+        422,
+        BackupAndRestoreHandler.BASE_BACKUP_MISMATCH);
+    com.yugabyte.yw.models.Backup ofAnother =
+        fullBackup(customer, ybcUniverse().getUniverseUUID(), now);
+    ofAnother.transitionState(com.yugabyte.yw.models.Backup.BackupState.Completed);
+    assertCreateError(
+        spec.baseBackupUuid(ofAnother.getBackupUUID()),
+        422,
+        BackupAndRestoreHandler.BASE_BACKUP_MISMATCH);
+    CustomerConfig otherConfig = ModelFactory.createS3StorageConfig(customer, "other-config");
+    assertCreateError(
+        spec.baseBackupUuid(base.getBackupUUID()).storageConfigUuid(otherConfig.getConfigUUID()),
+        422,
+        BackupAndRestoreHandler.BASE_BACKUP_MISMATCH);
+
+    YBATask task =
+        api.createBackup(
+            customer.getUuid(), spec.storageConfigUuid(storageConfig.getConfigUUID()), null);
+    BackupRequestParams params = submittedCreate(1);
+    assertEquals(base.getBackupUUID(), params.baseBackupUUID);
+    assertEquals(task.getResourceUuid(), params.newBackupUUID);
+  }
+
+  private ApiException deleteError(UUID bUUID, UUID storageConfigUUID, int status) {
+    ApiException e =
+        assertThrows(
+            ApiException.class,
+            () -> api.deleteBackup(customer.getUuid(), bUUID, storageConfigUUID, null));
+    assertEquals(status, e.getCode());
+    return e;
+  }
+
+  private void assertDeleteError(UUID bUUID, int status, String code, String field, Object value) {
+    JsonNode error = error(deleteError(bUUID, null, status));
+    assertEquals(code, error.get("code").asText());
+    assertEquals(String.valueOf(value), error.get(field).asText());
+  }
+
+  private com.yugabyte.yw.models.Backup completed(com.yugabyte.yw.models.Backup backup) {
+    backup.transitionState(com.yugabyte.yw.models.Backup.BackupState.Completed);
+    return backup;
+  }
+
+  @Test
+  public void deleteSubmitsTheTask() throws ApiException {
+    UUID taskUUID = UUID.randomUUID();
+    when(mockBackupHelper.submitDeleteBackupTask(any(), any(), anyBoolean(), any()))
+        .thenReturn(taskUUID);
+    com.yugabyte.yw.models.Backup backup =
+        completed(fullBackup(customer, universe.getUniverseUUID(), System.currentTimeMillis()));
+
+    ApiResponse<YBATask> response =
+        api.deleteBackupWithHttpInfo(customer.getUuid(), backup.getBackupUUID(), null, null);
+
+    assertEquals(202, response.getStatusCode());
+    assertEquals(taskUUID, response.getData().getTaskUuid());
+    assertEquals(backup.getBackupUUID(), response.getData().getResourceUuid());
+    verify(mockBackupHelper)
+        .submitDeleteBackupTask(
+            argThat(c -> c.getUuid().equals(customer.getUuid())),
+            argThat(b -> b.getBackupUUID().equals(backup.getBackupUUID())),
+            eq(false),
+            isNull());
+
+    // An override goes to the task, which records it; the request doesn't.
+    CustomerConfig override = ModelFactory.createS3StorageConfig(customer, "override");
+    api.deleteBackup(customer.getUuid(), backup.getBackupUUID(), override.getConfigUUID(), null);
+    verify(mockBackupHelper)
+        .submitDeleteBackupTask(any(), any(), eq(false), eq(override.getConfigUUID()));
+    backup.refresh();
+    assertEquals(storageConfig.getConfigUUID(), backup.getStorageConfigUUID());
+  }
+
+  @Test
+  public void deleteRefuses() {
+    long now = System.currentTimeMillis();
+    deleteError(UUID.randomUUID(), null, 404);
+    Customer other = ModelFactory.testCustomer("other-customer");
+    Universe otherUniverse = ModelFactory.createUniverse("other-universe", other.getId());
+    deleteError(fullBackup(other, otherUniverse.getUniverseUUID(), now).getBackupUUID(), null, 404);
+    com.yugabyte.yw.models.Backup hidden =
+        completed(fullBackup(customer, universe.getUniverseUUID(), now));
+    hidden.setHidden(true);
+    hidden.save();
+    deleteError(hidden.getBackupUUID(), null, 404);
+
+    com.yugabyte.yw.models.Backup running = fullBackup(customer, universe.getUniverseUUID(), now);
+    assertDeleteError(
+        running.getBackupUUID(),
+        409,
+        BackupAndRestoreHandler.BACKUP_IN_PROGRESS,
+        "backup_uuid",
+        running.getBackupUUID());
+
+    // A full backup whose incremental backup is being taken.
+    com.yugabyte.yw.models.Backup full =
+        completed(fullBackup(customer, universe.getUniverseUUID(), now));
+    com.yugabyte.yw.models.Backup taking = incrementalBackup(full, now + 1000);
+    assertDeleteError(
+        full.getBackupUUID(),
+        409,
+        BackupAndRestoreHandler.BACKUP_IN_PROGRESS,
+        "backup_uuid",
+        taking.getBackupUUID());
+    taking.transitionState(com.yugabyte.yw.models.Backup.BackupState.Completed);
+    assertDeleteError(
+        taking.getBackupUUID(),
+        422,
+        BackupAndRestoreHandler.INCREMENTAL_BACKUP_NOT_DELETABLE,
+        "base_backup_uuid",
+        full.getBackupUUID());
+
+    com.yugabyte.yw.models.Backup queued =
+        completed(fullBackup(customer, universe.getUniverseUUID(), now));
+    queued.transitionState(com.yugabyte.yw.models.Backup.BackupState.QueuedForDeletion);
+    assertDeleteError(
+        queued.getBackupUUID(),
+        409,
+        BackupAndRestoreHandler.BACKUP_DELETING,
+        "backup_state",
+        com.yugabyte.yw.models.Backup.BackupState.QueuedForDeletion);
+
+    com.yugabyte.yw.models.Backup noConfig =
+        completed(fullBackup(customer, universe.getUniverseUUID(), now));
+    UUID goneConfig = UUID.randomUUID();
+    noConfig.setStorageConfigUUID(goneConfig);
+    noConfig.save();
+    assertDeleteError(
+        noConfig.getBackupUUID(),
+        422,
+        BackupAndRestoreHandler.STORAGE_CONFIG_NOT_FOUND,
+        "storage_config_uuid",
+        goneConfig);
+    deleteError(noConfig.getBackupUUID(), UUID.randomUUID(), 404);
+    verify(mockBackupHelper, never()).submitDeleteBackupTask(any(), any(), anyBoolean(), any());
+  }
+
+  private UUID deleteTaskOf(com.yugabyte.yw.models.Backup backup, TaskInfo.State state) {
+    UUID taskUUID = buildTaskInfo(null, TaskType.DeleteBackupYb);
+    TaskInfo taskInfo = TaskInfo.getOrBadRequest(taskUUID);
+    taskInfo.setTaskParams(Json.newObject().put("backupUUID", backup.getBackupUUID().toString()));
+    taskInfo.setTaskState(state);
+    taskInfo.save();
+    CustomerTask customerTask =
+        CustomerTask.create(
+            customer,
+            backup.getUniverseUUID(),
+            taskUUID,
+            CustomerTask.TargetType.Backup,
+            CustomerTask.TaskType.Delete,
+            "universe");
+    if (state == TaskInfo.State.Success) {
+      customerTask.markAsCompleted();
+    }
+    return taskUUID;
+  }
+
+  @Test
+  public void aRepeatDeleteGetsTheTaskStillQueueingIt() throws ApiException {
+    long now = System.currentTimeMillis();
+    com.yugabyte.yw.models.Backup full =
+        completed(fullBackup(customer, universe.getUniverseUUID(), now));
+    com.yugabyte.yw.models.Backup failed = incrementalBackup(full, now + 1000);
+    failed.transitionState(com.yugabyte.yw.models.Backup.BackupState.Failed);
+    UUID queueing = deleteTaskOf(full, TaskInfo.State.Running);
+
+    YBATask repeat = api.deleteBackup(customer.getUuid(), full.getBackupUUID(), null, null);
+    assertEquals(queueing, repeat.getTaskUuid());
+    assertEquals(full.getBackupUUID(), repeat.getResourceUuid());
+    // The full backup's delete also deletes its incremental backups.
+    YBATask ofIncremental =
+        api.deleteBackup(customer.getUuid(), failed.getBackupUUID(), null, null);
+    assertEquals(queueing, ofIncremental.getTaskUuid());
+    verify(mockBackupHelper, never()).submitDeleteBackupTask(any(), any(), anyBoolean(), any());
+
+    // Once the task has queued it, there is no task to return.
+    com.yugabyte.yw.models.Backup queued =
+        completed(fullBackup(customer, universe.getUniverseUUID(), now));
+    deleteTaskOf(queued, TaskInfo.State.Success);
+    queued.transitionState(com.yugabyte.yw.models.Backup.BackupState.QueuedForDeletion);
+    assertDeleteError(
+        queued.getBackupUUID(),
+        409,
+        BackupAndRestoreHandler.BACKUP_DELETING,
+        "backup_state",
+        com.yugabyte.yw.models.Backup.BackupState.QueuedForDeletion);
   }
 }
