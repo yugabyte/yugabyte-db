@@ -3766,16 +3766,17 @@ TEST_P(VectorLSMTest, ConcurrentSearchWhileInsertingAcrossSegments) {
   constexpr size_t kDimensions = 8;
   constexpr size_t kNumEntries = 16384;
   constexpr size_t kBatchSize = 64;
-  constexpr size_t kNumSearchers = 2;
+  // Searches overlapping in the insert registry must not stall the completion of insert tasks.
+  constexpr size_t kNumSearchers = 4;
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
 
   FloatVectorLSM lsm;
   ASSERT_OK(OpenVectorLSM(lsm, kDimensions, /* vectors_per_chunk = */ kNumEntries));
 
-  std::atomic<bool> stop{false};
   std::atomic<size_t> num_searches{0};
   ThreadHolder threads;
+  auto& stop = threads.stop_flag();
   for (size_t i = 0; i != kNumSearchers; ++i) {
     threads.AddThreadFunctor([&lsm, &stop, &num_searches] {
       std::uniform_real_distribution<> distribution;
@@ -3789,8 +3790,7 @@ TEST_P(VectorLSMTest, ConcurrentSearchWhileInsertingAcrossSegments) {
 
   ASSERT_OK(InsertRandom(lsm, kDimensions, kNumEntries, kBatchSize));
   ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
-  stop = true;
-  threads.JoinAll();
+  threads.Stop();
   LOG(INFO) << num_searches.load() << " searches ran concurrently with the inserts";
   ASSERT_GT(num_searches.load(), 0);
 
