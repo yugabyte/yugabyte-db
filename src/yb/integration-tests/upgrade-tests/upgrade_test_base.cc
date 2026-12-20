@@ -739,9 +739,12 @@ Status UpgradeTestBase::FinalizeUpgrade() {
 
   // The promoted AutoFlags start the LISTEN/NOTIFY bootstrap. Its catalog version bumps make a
   // concurrent CREATE DATABASE in the test fail with a serialization error.
+  // On an upgraded universe the bootstrap also runs CREATE DATABASE yb_system, overlapping the
+  // previous major catalog cleanup, so it needs more than the default timeout.
   if (cluster_->opts_.enable_ysql && wait_for_listen_notify_bootstrap_) {
     RETURN_NOT_OK(pgwrapper::WaitForListenNotifyBootstrap(
-        [this] { return cluster_->ConnectToDB(master::kYbSystemDbName); }));
+        [this] { return cluster_->ConnectToDB(master::kYbSystemDbName); },
+        MonoDelta::FromSeconds(180 * kTimeMultiplier)));
   }
 
   RETURN_NOT_OK_PREPEND(PerformYsqlUpgrade(), "Failed to perform ysql upgrade");
