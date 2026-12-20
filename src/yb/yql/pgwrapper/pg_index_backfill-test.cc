@@ -49,7 +49,14 @@
 #include "yb/master/mini_master.h"
 #include "yb/master/sys_catalog_constants.h"
 
+#include "yb/rocksdb/db.h"
+
 #include "yb/rpc/messenger.h"
+
+#include "yb/tablet/tablet.h"
+#include "yb/tablet/tablet_metadata.h"
+#include "yb/tablet/tablet_peer.h"
+#include "yb/tablet/transaction_participant.h"
 
 #include "yb/tserver/mini_tablet_server.h"
 #include "yb/tserver/tablet_server.h"
@@ -80,7 +87,9 @@ DECLARE_bool(TEST_block_do_backfill);
 DECLARE_bool(ysql_disable_index_backfill);
 DECLARE_bool(ysql_enable_auto_analyze);
 DECLARE_bool(ysql_yb_disable_wait_for_backends_catalog_version);
+DECLARE_int32(rocksdb_level0_file_num_compaction_trigger);
 DECLARE_int32(rpc_workers_limit);
+DECLARE_int32(timestamp_history_retention_interval_sec);
 DECLARE_string(ysql_yb_test_block_index_phase);
 
 METRIC_DECLARE_entity(cluster);
@@ -5284,6 +5293,123 @@ class PgIndexBackfillRPCWorkersUsageTest : public PgMiniTestBase {
 //       well by other basic backfill tests.
 TEST_F(PgIndexBackfillRPCWorkersUsageTest, YB_DISABLE_TEST_IN_SANITIZERS(RPCWorkersUsage)) {
   RunTest();
+}
+
+// A compaction drops a delete marker when nothing outside its input files can be older than the
+// marker. It takes the oldest time in each file it leaves out from that file's frontier. A backfill
+// write stores the backfill read time in its index key, but its frontier holds the hybrid time at
+// which the index tablet applied it. A file of backfilled entries can therefore hold keys older
+// than a delete marker while its frontier says it is newer.
+//
+// Sequence:
+//   1. The backfill picks read time T_r and is blocked before it writes.
+//   2. A DELETE at T_d > T_r writes a delete marker for the row's index entry. A flush puts it in
+//      file F1.
+//   3. The backfill writes the entry at T_r. Its frontier holds the apply time (> T_d). A flush
+//      puts it in file F2.
+//   4. Index reads see marker@T_d over entry@T_r, so the deleted row is not in the index.
+//   5. After the backfill, a compaction of F1 alone reads F2's frontier (> T_d), drops the marker,
+//      and the entry for the deleted row is visible again.
+class PgIndexBackfillDeleteMarkerTest : public PgMiniTestBase {
+ protected:
+  void OverrideMiniClusterOptions(MiniClusterOptions* options) override {
+    PgMiniTestBase::OverrideMiniClusterOptions(options);
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_auto_analyze) = false;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_disable_index_backfill) = false;
+    // CompactFiles fails if a background compaction holds one of its input files.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_level0_file_num_compaction_trigger) = -1;
+  }
+
+  size_t NumTabletServers() override {
+    return 1;
+  }
+};
+
+TEST_F(PgIndexBackfillDeleteMarkerTest, DeletedRowStaysOutOfIndexAfterPartialCompaction) {
+  // GetTableIdByTableName below looks in kDatabaseName, which is not the default database here.
+  auto conn = ASSERT_RESULT(ConnectToDB(kDatabaseName));
+  ASSERT_OK(conn.ExecuteFormat(
+      "CREATE TABLE $0 (i INT PRIMARY KEY, j INT) SPLIT INTO 1 TABLETS", kTableName));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (1, 10), (2, 20)", kTableName));
+
+  // Declared before the unblocker, so that a failed assertion unblocks the backfill before the
+  // holder joins the CREATE INDEX thread.
+  TestThreadHolder thread_holder;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_block_do_backfill) = true;
+  auto unblock_backfill = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_block_do_backfill) = false;
+  });
+  thread_holder.AddThreadFunctor([this] {
+    auto create_conn = ASSERT_RESULT(ConnectToDB(kDatabaseName));
+    ASSERT_OK(create_conn.ExecuteFormat(
+        "CREATE INDEX $0 ON $1 (j ASC)", kIndexName, kTableName));
+  });
+
+  // On this cluster, a backfill job lookup by table name never finds the job; one by id does.
+  auto client = ASSERT_RESULT(cluster_->CreateClient());
+  const auto table_id =
+      ASSERT_RESULT(GetTableIdByTableName(client.get(), kDatabaseName, kTableName));
+  auto master_proxy = ASSERT_RESULT(cluster_->GetLeaderMasterProxy<master::MasterDdlProxy>());
+  ASSERT_OK(WaitForBackfillSafeTimeOn(master_proxy, table_id));
+
+  ASSERT_OK(conn.ExecuteFormat("DELETE FROM $0 WHERE i = 1", kTableName));
+
+  auto index_peers = ASSERT_RESULT(
+      ListTabletPeersForTableName(cluster_.get(), kIndexName, ListPeersFilter::kLeaders));
+  ASSERT_EQ(index_peers.size(), 1);
+  auto index_tablet = ASSERT_RESULT(index_peers.front()->shared_tablet());
+  // The delete marker reaches the regular DB when the DELETE's transaction is applied. It must be
+  // there before the flush, so that it lands in the older file.
+  ASSERT_OK(WaitFor(
+      [&index_tablet] {
+        auto* participant = index_tablet->transaction_participant();
+        return !participant || participant->MinRunningHybridTime() == HybridTime::kMax;
+      },
+      30s * kTimeMultiplier, "DELETE applied on the index tablet"));
+  ASSERT_OK(index_tablet->Flush(
+      tablet::FlushMode::kSync, tablet::FlushFlags::kRegular, rocksdb::FlushReason::kTestOnly));
+  const auto marker_dump = index_tablet->TEST_DocDBDumpStr(docdb::IncludeIntents::kFalse);
+  LOG(INFO) << "Index DocDB before backfill:\n" << marker_dump;
+  ASSERT_STR_CONTAINS(marker_dump, "DEL");
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_block_do_backfill) = false;
+  thread_holder.JoinAll();
+
+  // The index tablet keeps every delete marker until it learns that the backfill is done.
+  ASSERT_OK(WaitFor(
+      [&index_tablet] {
+        return !index_tablet->metadata()->schema()->table_properties().retain_delete_markers();
+      },
+      30s * kTimeMultiplier, "Index tablet stops retaining delete markers"));
+  ASSERT_OK(index_tablet->Flush(
+      tablet::FlushMode::kSync, tablet::FlushFlags::kRegular, rocksdb::FlushReason::kTestOnly));
+  // The backfill read the indexed table at T_r, so history was kept until it finished. From here
+  // on the history cutoff is the current time, which is past T_d.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) = 0;
+
+  ASSERT_OK(conn.Execute("SET enable_seqscan = off"));
+  ASSERT_OK(conn.Execute("SET enable_indexscan = off"));
+  ASSERT_OK(conn.Execute("SET enable_bitmapscan = off"));
+  const auto query = Format("SELECT COUNT(*) FROM $0 WHERE j = 10", kTableName);
+  ASSERT_STR_CONTAINS(
+      ASSERT_RESULT(conn.FetchAllAsString("EXPLAIN (COSTS OFF) " + query)), "Index Only Scan");
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>(query)), 0)
+      << "Test setup invalid: the delete marker must hide the backfilled entry";
+
+  auto* db = index_tablet->doc_db().regular;
+  auto files = db->GetLiveFilesMetaData();
+  std::ranges::sort(files, {}, [](const auto& file) { return file.smallest.seqno; });
+  for (const auto& file : files) {
+    LOG(INFO) << "Index SST file before compaction: " << file.ToString();
+  }
+  ASSERT_GE(files.size(), 2);
+  ASSERT_OK(db->CompactFiles(
+      rocksdb::CompactionOptions(), {files[0].Name()}, /* output_level= */ 0));
+  LOG(INFO) << "Index DocDB after compaction:\n"
+            << index_tablet->TEST_DocDBDumpStr(docdb::IncludeIntents::kFalse);
+
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>(query)), 0)
+      << "The index has an entry for the deleted row again";
 }
 
 } // namespace yb::pgwrapper

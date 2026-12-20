@@ -293,6 +293,18 @@ inline std::ostream &operator <<(std::ostream &o, const HybridTime &hybridTime) 
   return o << hybridTime.ToString();
 }
 
+// Invalid hybrid times are skipped, so min and max stay invalid until a valid one is added.
+struct HybridTimeRange {
+  HybridTime min;
+  HybridTime max;
+
+  HybridTimeRange& Extend(HybridTime ht) {
+    min.MakeAtMost(ht);
+    max.MakeAtLeast(ht);
+    return *this;
+  }
+};
+
 namespace hybrid_time_literals {
 
 constexpr HybridTime operator""_usec_ht(unsigned long long microseconds) { // NOLINT

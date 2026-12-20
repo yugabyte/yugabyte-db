@@ -61,7 +61,7 @@ struct ReadHybridTime {
   }
 
   static constexpr ReadHybridTime FromHybridTimeRange(const HybridTimeRange& range) {
-    return {range.first, range.second, range.second, HybridTime::kMax, 0};
+    return {range.min, range.max, range.max, HybridTime::kMax, 0};
   }
 
   template <class PB>

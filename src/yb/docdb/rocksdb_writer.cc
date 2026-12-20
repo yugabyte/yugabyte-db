@@ -309,6 +309,19 @@ Status TombstoneVectorReverseMappingIds(
 
 }  // namespace
 
+HybridTimeRange GetExternalHybridTimeRange(const LWKeyValueWriteBatchPB& put_batch) {
+  HybridTimeRange result;
+  for (const auto& kv_pair : put_batch.write_pairs()) {
+    if (kv_pair.has_external_hybrid_time()) {
+      result.Extend(HybridTime(kv_pair.external_hybrid_time()));
+    }
+  }
+  for (const auto& apply : put_batch.apply_external_transactions()) {
+    result.Extend(HybridTime(apply.commit_hybrid_time()));
+  }
+  return result;
+}
+
 NonTransactionalWriter::NonTransactionalWriter(
     std::reference_wrapper<const docdb::LWKeyValueWriteBatchPB> put_batch, HybridTime hybrid_time)
     : put_batch_(put_batch), hybrid_time_(hybrid_time) {}

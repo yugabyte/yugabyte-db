@@ -442,6 +442,11 @@ class RemoveIntentsContext : public IntentsWriterContext {
   uint8_t reason_;
 };
 
+// The range of hybrid times, other than the batch hybrid time, that the records of put_batch are
+// written at: per write pair external hybrid times and commit times of applied external
+// transactions.
+HybridTimeRange GetExternalHybridTimeRange(const LWKeyValueWriteBatchPB& put_batch);
+
 // Usually put_batch contains only records that should be applied to regular DB.
 // So apply_external_transactions will be empty and regular_entry will be true.
 //

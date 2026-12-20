@@ -171,7 +171,7 @@ HybridTimeRange HybridClock::NowRange() {
   NowWithError(&now, &error);
   auto max_global_now = HybridTime::FromMicros(
       clock_->MaxGlobalTime({now.GetPhysicalValueMicros(), error}));
-  return std::make_pair(now, max_global_now);
+  return {now, max_global_now};
 }
 
 void HybridClock::NowWithError(HybridTime *hybrid_time, uint64_t *max_error_usec) {

@@ -226,6 +226,11 @@ inline void set_hybrid_time(HybridTime hybrid_time, ConsensusFrontiers* frontier
   frontiers->Largest().set_hybrid_time(hybrid_time);
 }
 
+inline void SetHybridTimeRange(const HybridTimeRange& range, ConsensusFrontiers& frontiers) {
+  frontiers.Smallest().set_hybrid_time(range.min);
+  frontiers.Largest().set_hybrid_time(range.max);
+}
+
 template <class PB>
 void AddTableSchemaVersion(
     const Uuid& table_id, SchemaVersion schema_version, PB* pb) {

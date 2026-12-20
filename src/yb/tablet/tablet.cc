@@ -2336,11 +2336,14 @@ Status Tablet::ApplyOperation(
   auto batch_hybrid_time = operation.hybrid_time();
 
   docdb::ConsensusFrontiers frontiers;
-  // Even if we have an external hybrid time, use the local commit hybrid time in the consensus
-  // frontier.
-  InitFrontiers(
-    skip_opid_update ? OpId() : operation.op_id(), batch_hybrid_time,
-      /* commit_ht= */ HybridTime::kInvalid, frontiers);
+  set_op_id(skip_opid_update ? OpId() : operation.op_id(), &frontiers);
+  // Index backfill and xCluster write records at hybrid times other than the Raft hybrid time.
+  // Compactions use the frontiers as bounds of record times, so they must cover them.
+  SetHybridTimeRange(
+      docdb::GetExternalHybridTimeRange(write_batch)
+          .Extend(write_hybrid_time)
+          .Extend(batch_hybrid_time),
+      frontiers);
   auto ttl = write_batch.has_ttl() ? MonoDelta::FromNanoseconds(write_batch.ttl())
                                    : dockv::ValueControlFields::kMaxTtl;
   frontiers.Largest().set_max_value_level_ttl_expiration_time(

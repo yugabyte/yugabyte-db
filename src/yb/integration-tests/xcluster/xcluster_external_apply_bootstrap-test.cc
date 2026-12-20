@@ -18,11 +18,14 @@
 
 #include "yb/client/client.h"
 #include "yb/client/schema.h"
+#include "yb/client/session.h"
 #include "yb/client/table.h"
 #include "yb/client/table_handle.h"
+#include "yb/client/yb_op.h"
 #include "yb/client/yb_table_name.h"
 
 #include "yb/common/hybrid_time.h"
+#include "yb/common/ql_protocol_util.h"
 #include "yb/common/ql_value.h"
 #include "yb/common/schema.h"
 #include "yb/common/transaction.h"
@@ -30,6 +33,7 @@
 
 #include "yb/consensus/consensus.h"
 
+#include "yb/docdb/consensus_frontier.h"
 #include "yb/docdb/doc_read_context.h"
 #include "yb/docdb/intent_format.h"
 
@@ -43,7 +47,11 @@
 #include "yb/integration-tests/mini_cluster.h"
 #include "yb/integration-tests/yb_mini_cluster_test_base.h"
 
+#include "yb/rocksdb/db.h"
+
 #include "yb/rpc/rpc_controller.h"
+
+#include "yb/server/clock.h"
 
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_bootstrap_if.h"
@@ -77,6 +85,7 @@ DECLARE_bool(enable_ysql);
 DECLARE_bool(ycql_enable_packed_row);
 DECLARE_bool(advance_intents_flushed_op_id_to_match_regular);
 DECLARE_int32(timestamp_history_retention_interval_sec);
+DECLARE_uint64(max_clock_skew_usec);
 DECLARE_bool(enable_load_balancing);
 DECLARE_bool(flush_rocksdb_on_shutdown);
 
@@ -651,6 +660,156 @@ TEST_F(XClusterExternalApplyBootstrapTest, ExternalIntentsSurviveWithoutFrontier
 TEST_F(XClusterExternalApplyBootstrapTest, ExternalIntentsSurviveFrontierAdvanceWithIntentsFlush) {
   RunFrontierAdvanceCrashScenario(
       /* advance_frontier = */ true, /* flush_intents_before_crash = */ true);
+}
+
+// ================================================================================================
+// A compaction drops a delete marker when nothing outside its input files can be older than the
+// marker. It takes the oldest time in each file it leaves out from that file's frontier. An
+// external write stores the source hybrid time in its keys, but its frontier holds the hybrid time
+// at which this tablet applied it. A file of external writes can therefore hold keys older than a
+// delete marker while its frontier says it is newer.
+//
+// Sequence (bidirectional replication; the target applies the source write late):
+//   1. The source writes row1 at source_ht.
+//   2. This tablet deletes row1 locally at T_d > source_ht. A flush puts the marker in file F1.
+//   3. The source write arrives. Its key carries source_ht, its frontier the apply time (> T_d).
+//      A flush puts it in file F2.
+//   4. Reads see marker@T_d over row1@source_ht, so row1 stays deleted.
+//   5. A compaction of F1 alone reads F2's frontier (> T_d), drops the marker, and row1@source_ht
+//      is visible again.
+// ================================================================================================
+class XClusterExternalWriteDeleteMarkerTest : public XClusterExternalApplyBootstrapTest {
+ protected:
+  void TestOlderExternalWriteStaysDeleted(bool transactional);
+  void TestFutureSourceTimeWithinFrontier(bool transactional);
+
+  // An external write of row1 at source_ht, as xCluster sends it.
+  Result<tserver::WriteRequestPB> ExternalRow1Write(
+      tablet::Tablet* tablet, HybridTime source_ht, bool transactional);
+};
+
+Result<tserver::WriteRequestPB> XClusterExternalWriteDeleteMarkerTest::ExternalRow1Write(
+    tablet::Tablet* tablet, HybridTime source_ht, bool transactional) {
+  // The local delete goes through the client, which hashes the key. The injected write must use
+  // the same hash to address the same row.
+  QLWriteRequestPB hash_request;
+  QLAddStringHashValue(&hash_request, "row1");
+  QLSetHashCode(&hash_request);
+  const DocKey doc_key(
+      static_cast<dockv::DocKeyHash>(hash_request.hash_code()), MakeKeyEntryValues("row1"));
+  const auto encoded_doc_key = doc_key.Encode();
+
+  QLValuePB source_value;
+  source_value.set_string_value("SRC");
+  const auto packed_row = VERIFY_RESULT(EncodePackedRowValue(tablet, source_value));
+
+  tserver::WriteRequestPB request;
+  request.set_tablet_id(tablet->tablet_id());
+  request.set_external_hybrid_time(source_ht.ToUint64());
+  // XClusterPoller and XClusterOutputClient propagate a clock at least this high.
+  request.set_propagated_hybrid_time(source_ht.ToUint64());
+  auto* write_batch = request.mutable_write_batch();
+  auto* write_pair = write_batch->add_write_pairs();
+  if (transactional) {
+    const auto txn_id = VERIFY_RESULT(FullyDecodeTransactionId(kTxnId));
+    const auto involved_tablet = VERIFY_RESULT(Uuid::FromString(kInvolvedTablet));
+    auto [intent_key, intent_value] = EncodeExternalIntent(
+        txn_id, kMinSubTransactionId, encoded_doc_key, packed_row, involved_tablet);
+    write_pair->set_key(intent_key);
+    write_pair->set_value(intent_value);
+    auto* apply = write_batch->add_apply_external_transactions();
+    apply->set_transaction_id(txn_id.AsSlice().cdata(), txn_id.AsSlice().size());
+    apply->set_commit_hybrid_time(source_ht.ToUint64());
+    apply->set_filter_range_encoded(true);  // Empty start/end keys -> apply everything.
+  } else {
+    write_pair->set_key(encoded_doc_key.AsSlice().cdata(), encoded_doc_key.AsSlice().size());
+    write_pair->set_value(packed_row);
+    write_pair->set_external_hybrid_time(source_ht.ToUint64());
+  }
+  return request;
+}
+
+void XClusterExternalWriteDeleteMarkerTest::TestOlderExternalWriteStaysDeleted(
+    bool transactional) {
+  auto peer = ASSERT_RESULT(FindLeaderPeer());
+  auto tablet = ASSERT_RESULT(peer->shared_tablet());
+
+  const auto source_ht = cluster_->mini_tablet_server(0)->server()->Clock()->Now();
+
+  {
+    auto session = client_->NewSession(60s);
+    auto delete_op = table_.NewDeleteOp(session->arena());
+    QLAddStringHashValue(delete_op->mutable_request(), "row1");
+    ASSERT_OK(session->TEST_ApplyAndFlush(delete_op));
+  }
+  ASSERT_OK(tablet->Flush(
+      tablet::FlushMode::kSync, tablet::FlushFlags::kRegular, rocksdb::FlushReason::kTestOnly));
+
+  const auto request = ASSERT_RESULT(ExternalRow1Write(tablet.get(), source_ht, transactional));
+  ASSERT_OK(SendExternalWrite(request));
+  ASSERT_OK(tablet->Flush(
+      tablet::FlushMode::kSync, tablet::FlushFlags::kRegular, rocksdb::FlushReason::kTestOnly));
+
+  LOG(INFO) << "DocDB before compaction:\n"
+            << tablet->TEST_DocDBDumpStr(docdb::IncludeIntents::kFalse);
+  ASSERT_FALSE(ASSERT_RESULT(ReadRowValue("row1")).has_value())
+      << "Test setup invalid: the local delete must hide the older source write";
+
+  auto* db = tablet->doc_db().regular;
+  auto files = db->GetLiveFilesMetaData();
+  ASSERT_EQ(files.size(), 2);
+  std::ranges::sort(files, {}, [](const auto& file) { return file.smallest.seqno; });
+  for (const auto& file : files) {
+    LOG(INFO) << "SST file before compaction: " << file.ToString();
+  }
+  ASSERT_OK(db->CompactFiles(
+      rocksdb::CompactionOptions(), {files[0].Name()}, /* output_level= */ 0));
+
+  LOG(INFO) << "DocDB after compaction:\n"
+            << tablet->TEST_DocDBDumpStr(docdb::IncludeIntents::kFalse);
+  const auto row_value = ASSERT_RESULT(ReadRowValue("row1"));
+  ASSERT_FALSE(row_value.has_value())
+      << "Deleted row is visible again with value " << row_value->ToString();
+}
+
+TEST_F(XClusterExternalWriteDeleteMarkerTest, OlderNonTransactionalWriteStaysDeleted) {
+  TestOlderExternalWriteStaysDeleted(/* transactional = */ false);
+}
+
+TEST_F(XClusterExternalWriteDeleteMarkerTest, OlderTransactionalWriteStaysDeleted) {
+  TestOlderExternalWriteStaysDeleted(/* transactional = */ true);
+}
+
+// The source clock can be ahead of this tablet's clock, within the allowed clock skew. The
+// frontiers of the file holding a source write must still cover its source hybrid time.
+void XClusterExternalWriteDeleteMarkerTest::TestFutureSourceTimeWithinFrontier(
+    bool transactional) {
+  auto peer = ASSERT_RESULT(FindLeaderPeer());
+  auto tablet = ASSERT_RESULT(peer->shared_tablet());
+
+  const auto source_ht = cluster_->mini_tablet_server(0)->server()->Clock()->Now().AddMicroseconds(
+      ANNOTATE_UNPROTECTED_READ(FLAGS_max_clock_skew_usec) * 4 / 5);
+  const auto request = ASSERT_RESULT(ExternalRow1Write(tablet.get(), source_ht, transactional));
+  ASSERT_OK(SendExternalWrite(request));
+  ASSERT_OK(tablet->Flush(
+      tablet::FlushMode::kSync, tablet::FlushFlags::kRegular, rocksdb::FlushReason::kTestOnly));
+
+  auto files = tablet->doc_db().regular->GetLiveFilesMetaData();
+  ASSERT_EQ(files.size(), 1);
+  const auto& file = files.front();
+  LOG(INFO) << "SST file: " << file.ToString();
+  ASSERT_LE(
+      down_cast<docdb::ConsensusFrontier&>(*file.smallest.user_frontier).hybrid_time(), source_ht);
+  ASSERT_GE(
+      down_cast<docdb::ConsensusFrontier&>(*file.largest.user_frontier).hybrid_time(), source_ht);
+}
+
+TEST_F(XClusterExternalWriteDeleteMarkerTest, FutureNonTransactionalWriteWithinFrontier) {
+  TestFutureSourceTimeWithinFrontier(/* transactional = */ false);
+}
+
+TEST_F(XClusterExternalWriteDeleteMarkerTest, FutureTransactionalWriteWithinFrontier) {
+  TestFutureSourceTimeWithinFrontier(/* transactional = */ true);
 }
 
 }  // namespace yb
