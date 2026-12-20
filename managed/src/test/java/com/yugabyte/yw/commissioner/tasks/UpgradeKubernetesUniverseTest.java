@@ -561,14 +561,21 @@ public class UpgradeKubernetesUniverseTest extends CommissionerBaseTest {
         taskType == UpgradeTaskParams.UpgradeTaskType.Software
             ? KUBERNETES_UPGRADE_SOFTWARE_TASKS
             : KUBERNETES_UPGRADE_GFLAG_TASKS;
+    List<JsonNode> expectedResultsList =
+        taskType == UpgradeTaskParams.UpgradeTaskType.Software
+            ? createUpgradeSoftwareResult(isSingleAZ)
+            : createUpdateGflagsResult(isSingleAZ);
+    if (!isSingleAZ) {
+      assertMultiAzMasterStepdowns(
+          subTasksByPosition.values().stream().flatMap(List::stream).collect(Collectors.toList()));
+      subTasksByPosition = withoutMasterLeaderStepdowns(subTasksByPosition);
+      expectedResultsList = withoutMasterLeaderStepdowns(taskList, expectedResultsList);
+      taskList = withoutMasterLeaderStepdowns(taskList, taskList);
+    }
     for (TaskType task : taskList) {
       List<TaskInfo> tasks = subTasksByPosition.get(position);
       assertEquals(1, tasks.size());
       assertEquals("At position " + position, task, tasks.get(0).getTaskType());
-      List<JsonNode> expectedResultsList =
-          taskType == UpgradeTaskParams.UpgradeTaskType.Software
-              ? createUpgradeSoftwareResult(isSingleAZ)
-              : createUpdateGflagsResult(isSingleAZ);
       JsonNode expectedResults = expectedResultsList.get(position);
       List<JsonNode> taskDetails =
           tasks.stream().map(TaskInfo::getTaskParams).collect(Collectors.toList());

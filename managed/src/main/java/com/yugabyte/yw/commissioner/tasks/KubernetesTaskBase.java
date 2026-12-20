@@ -2,6 +2,7 @@
 
 package com.yugabyte.yw.commissioner.tasks;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
@@ -1571,6 +1572,44 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
         useNewTserverDeviceInfo);
   }
 
+  /**
+   * Whether the AZ holds the only master in the zone the DB prefers most for master leadership. The
+   * DB's sys catalog affinity pass hands leadership back to such a master within seconds, so a
+   * stepdown off it never sticks. Scores zones the way YBA configures them: by leaderPreference
+   * rank when any zone has one, otherwise preferred (isAffinitized) ahead of the rest.
+   */
+  @VisibleForTesting
+  static boolean isOnlyMasterInBestLeaderZone(
+      PlacementInfo placementInfo, Map<UUID, Integer> masters, UUID azUUID) {
+    if (masters.getOrDefault(azUUID, 0) != 1) {
+      return false;
+    }
+    List<Integer> ranks =
+        placementInfo.hasRankOrdering()
+            ? placementInfo
+                .azStream()
+                .map(az -> az.leaderPreference)
+                .filter(rank -> rank > 0)
+                .distinct()
+                .sorted()
+                .collect(Collectors.toList())
+            : null;
+    int score = leaderZoneScore(placementInfo.findByAZUUID(azUUID), ranks);
+    return masters.entrySet().stream()
+        .filter(e -> !e.getKey().equals(azUUID) && e.getValue() > 0)
+        .allMatch(e -> score < leaderZoneScore(placementInfo.findByAZUUID(e.getKey()), ranks));
+  }
+
+  /** Lower is preferred, as in the DB's GetMoreEligibleSysCatalogLeaders. */
+  private static int leaderZoneScore(@Nullable PlacementAZ az, @Nullable List<Integer> ranks) {
+    if (ranks != null) {
+      return az != null && az.leaderPreference > 0
+          ? ranks.indexOf(az.leaderPreference)
+          : ranks.size();
+    }
+    return az != null && az.isAffinitized ? 0 : 1;
+  }
+
   public void upgradePodsTask(
       String universeName,
       KubernetesPlacement newPlacement,
@@ -1651,6 +1690,14 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
         continue;
       }
 
+      boolean stepDownInAz =
+          stepDownMasterLeader
+              && !isOnlyMasterInBestLeaderZone(
+                  newPlacement.placementInfo, newPlacement.masters, azUUID);
+      if (stepDownMasterLeader && !stepDownInAz) {
+        log.info("Skipping master leader stepdown in AZ {}: leadership would return", azUUID);
+      }
+
       PlacementInfo tempPI = new PlacementInfo();
       PlacementInfoUtil.addPlacementZone(azUUID, tempPI);
 
@@ -1721,7 +1768,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
                 node, serverTypes, SubTaskGroupType.ConfigureUniverse, true, softwareVersion);
           }
         }
-        if (stepDownMasterLeader) {
+        if (stepDownInAz) {
           // Not a check, so it runs even when prechecks are skipped. Without it the pod restart
           // takes the leader down and the other masters wait out failure detection to elect one.
           for (NodeDetails node : nodeList) {

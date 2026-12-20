@@ -487,7 +487,11 @@ public class GFlagsKubernetesUpgradeTest extends KubernetesUpgradeTaskTest {
     List<TaskInfo> subTasks = taskInfo.getSubTasks();
     Map<Integer, List<TaskInfo>> subTasksByPosition =
         subTasks.stream().collect(Collectors.groupingBy(TaskInfo::getPosition));
-    assertTaskSequence(subTasksByPosition, UPGRADE_TASK_SEQUENCE, createUpgradeResult(false));
+    assertTaskSequence(
+        withoutMasterLeaderStepdowns(subTasksByPosition),
+        withoutMasterLeaderStepdowns(UPGRADE_TASK_SEQUENCE, UPGRADE_TASK_SEQUENCE),
+        withoutMasterLeaderStepdowns(UPGRADE_TASK_SEQUENCE, createUpgradeResult(false)));
+    assertMultiAzMasterStepdowns(subTasks);
     assertEquals(Success, taskInfo.getTaskState());
   }
 

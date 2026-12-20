@@ -1101,6 +1101,45 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
   }
 
   /**
+   * The multi-AZ Kubernetes test universes prefer only az-2, which holds one master, so a master
+   * roll steps the leader down before the az-1 and az-3 masters only. Masters roll in no fixed AZ
+   * order, so sequence checks drop the stepdowns (see the overloads below) and this checks them.
+   */
+  protected static void assertMultiAzMasterStepdowns(Collection<TaskInfo> subTasks) {
+    assertEquals(
+        Set.of("yb-master-0_az-1", "yb-master-0_az-3"),
+        subTasks.stream()
+            .filter(t -> t.getTaskType() == TaskType.MasterLeaderStepdown)
+            .map(t -> t.getTaskParams().path("nodeName").asText())
+            .collect(Collectors.toSet()));
+  }
+
+  /** Subtasks by position, renumbered without the MasterLeaderStepdown positions. */
+  protected static Map<Integer, List<TaskInfo>> withoutMasterLeaderStepdowns(
+      Map<Integer, List<TaskInfo>> subTasksByPosition) {
+    Map<Integer, List<TaskInfo>> result = new TreeMap<>();
+    new TreeMap<>(subTasksByPosition)
+        .values().stream()
+            .filter(
+                tasks ->
+                    tasks.stream().noneMatch(t -> t.getTaskType() == TaskType.MasterLeaderStepdown))
+            .forEach(tasks -> result.put(result.size(), tasks));
+    return result;
+  }
+
+  /** A list aligned by position with sequence, without the MasterLeaderStepdown positions. */
+  protected static <T> List<T> withoutMasterLeaderStepdowns(
+      List<TaskType> sequence, List<T> aligned) {
+    List<T> result = new ArrayList<>();
+    for (int i = 0; i < aligned.size(); i++) {
+      if (i >= sequence.size() || sequence.get(i) != TaskType.MasterLeaderStepdown) {
+        result.add(aligned.get(i));
+      }
+    }
+    return result;
+  }
+
+  /**
    * Mocks the master leader of a Kubernetes test universe as {@code leader}, a yb-master-0 pod
    * address. A master leader stepdown moves leadership to another master pod and back again, so a
    * stepdown in a master roll completes.
