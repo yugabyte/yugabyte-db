@@ -92,6 +92,10 @@ type Config struct {
 	MasterHTTPAddresses []string
 
 	DB DBConfig
+
+	// TestPodsFile, when set, reads pods from this JSON file instead of the Kubernetes API.
+	// Only a binary built with -tags testpods (make test-build) has the flag that sets it.
+	TestPodsFile string
 }
 
 // DBConfig holds the YSQL connection settings for the lock table.
@@ -180,6 +184,7 @@ func (f *Flags) bindServerFlags(fs *pflag.FlagSet, getenv func(string) string) {
 		env(getenv, "TLS_KEY", "/opt/certs/tls.key"),
 		"Webhook server TLS key",
 	)
+	f.bindTestFlags(fs, getenv)
 }
 
 func (f *Flags) bindDBLockFlags(fs *pflag.FlagSet, getenv func(string) string) {
@@ -406,6 +411,13 @@ func (f *Flags) Config() (*Config, error) {
 		}
 	}
 	errs = append(errs, validateDBAuth(cfg.DB)...)
+	// TestPodsFile replaces the Kubernetes client, which DBAuthLocal needs to exec into pods.
+	// It is always empty in a release build.
+	if cfg.TestPodsFile != "" && cfg.DB.AuthMethod == DBAuthLocal {
+		errs = append(errs, errors.New(
+			"--test-pods-file cannot be used with --db-auth=local, which execs into pods"+
+				" through the Kubernetes API"))
+	}
 	for name, v := range required {
 		if strings.TrimSpace(v) == "" {
 			errs = append(errs, fmt.Errorf("--%s is required", name))
