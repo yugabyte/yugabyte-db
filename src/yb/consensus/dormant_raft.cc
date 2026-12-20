@@ -50,8 +50,8 @@ CoarseDuration LeaseDuration() {
 } // namespace
 
 CoarseDuration DormantFailureHorizon() {
-  // The quarter keeps the per-tablet heartbeats ahead of the follower's vote window, which is
-  // MaxNodeHeartbeatSkew shorter than the election timeout.
+  // Three quarters of the election timeout keep the per-tablet heartbeats after a wake well ahead
+  // of the followers' election timers.
   return std::min<CoarseDuration>(
       LeaseDuration(), RaftConsensus::MinimumElectionTimeout().ToSteadyDuration() * 3 / 4);
 }
@@ -59,12 +59,6 @@ CoarseDuration DormantFailureHorizon() {
 CoarseDuration NodeHeartbeatPeriod() {
   return std::min<CoarseDuration>(
       FLAGS_raft_heartbeat_interval_ms * 1ms, DormantFailureHorizon() / 4);
-}
-
-CoarseDuration MaxNodeHeartbeatSkew() {
-  // A tick sends to every follower, ticks are a period apart, and a call ends within its timeout,
-  // before the next tick.
-  return NodeHeartbeatPeriod();
 }
 
 CoarseDuration MaxDormantEntryRoundTrip() {

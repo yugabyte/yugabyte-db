@@ -38,9 +38,6 @@ CoarseDuration DormantFailureHorizon();
 // The node heartbeat period: the Raft heartbeat interval, at most a quarter of the horizon.
 CoarseDuration NodeHeartbeatPeriod();
 
-// How far apart the last node heartbeats of a leader to two healthy followers can be.
-CoarseDuration MaxNodeHeartbeatSkew();
-
 // A tablet does not enter dormancy toward a follower whose UpdateConsensus round trip is longer:
 // node heartbeats to it would time out.
 CoarseDuration MaxDormantEntryRoundTrip();

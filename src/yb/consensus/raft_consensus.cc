@@ -2605,13 +2605,7 @@ MonoDelta RaftConsensus::DormantLeaderAliveFor(MonoDelta timeout) const {
 MonoTime RaftConsensus::WithholdVotesUntilUnlocked() const {
   auto result = withhold_votes_until_.load(std::memory_order_acquire);
   auto grant = dormant_tablet_ ? dormant_tablet_->Grant() : std::nullopt;
-  // Node heartbeats reach the followers up to the skew apart: without it, a follower with a newer
-  // grant would refuse the candidate whose timer ran out on an older one, which then backs off a
-  // whole election timeout.
-  return grant ? std::max(
-                     result, grant->received_at + MinimumElectionTimeout() -
-                                 MonoDelta(MaxNodeHeartbeatSkew()))
-               : result;
+  return grant ? std::max(result, grant->received_at + MinimumElectionTimeout()) : result;
 }
 
 void RaftConsensus::AcceptLeaderMessageUnlocked(

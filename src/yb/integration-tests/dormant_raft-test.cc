@@ -432,7 +432,9 @@ void DormantRaftTest::TestLeaderShutdown(RestartLeader restart) {
   }
   auto elapsed = MonoDelta(CoarseMonoClock::Now() - start);
   LOG(INFO) << "Failover took " << elapsed;
-  ASSERT_LE(elapsed, max_election_timeout + election_slack);
+  // A server that moved its leaders here may refuse the other follower's pre-vote, which then backs
+  // off an election timeout, as without dormancy (#41362).
+  ASSERT_LE(elapsed, max_election_timeout * 2 + election_slack);
 
   ASSERT_OK(WriteKeys(1));
   ASSERT_OK(CheckKeys(1));
