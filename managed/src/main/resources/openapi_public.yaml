@@ -279,11 +279,13 @@ paths:
         task that took the backup. A hidden backup (an xCluster bootstrap backup its
         task hasn''t
 
-        unhidden) isn''t returned, even though the list returns it with show_hidden.
-        Nor is a row an
+        unhidden) isn''t returned, even though pageListBackups returns it with show_hidden.
+        Nor is a
 
-        older restore task left in the backup table, which isn''t a backup and no
-        v2 list returns.
+        row an older restore task left in the backup table, which isn''t a backup
+        and pageListBackups
+
+        never returns.
 
         '
       tags:

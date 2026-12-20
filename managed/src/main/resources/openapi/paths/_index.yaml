@@ -186,8 +186,9 @@
       Returns a full or incremental backup: what it backs up, where, and its state. A backup that
       is still running is returned too; its state shows when it finishes. info.task_uuid is the
       task that took the backup. A hidden backup (an xCluster bootstrap backup its task hasn't
-      unhidden) isn't returned, even though the list returns it with show_hidden. Nor is a row an
-      older restore task left in the backup table, which isn't a backup and no v2 list returns.
+      unhidden) isn't returned, even though pageListBackups returns it with show_hidden. Nor is a
+      row an older restore task left in the backup table, which isn't a backup and pageListBackups
+      never returns.
     tags:
       - Backup and Restore
     responses:

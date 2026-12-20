@@ -74,8 +74,8 @@ public class BackupAndRestoreHandler {
     Customer.getOrNotFound(cUUID);
     Backup backup =
         Backup.maybeGet(cUUID, bUUID)
-            // Not the rows older restore tasks left in the backup table, which the list never
-            // returns, nor hidden xCluster bootstrap backups, which it returns only with
+            // Not the rows older restore tasks left in the backup table, which pageListBackups
+            // never returns, nor hidden xCluster bootstrap backups, which it returns only with
             // show_hidden; the operation's description says so.
             .filter(
                 b ->

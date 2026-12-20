@@ -841,17 +841,9 @@ public class BackupUtil {
             backup.getCustomerUUID(), backup.getBackupUUID(), BackupState.InProgress));
   }
 
-  public static boolean checkIfStorageConfigExists(Backup backup) {
-    return CustomerConfig.get(backup.getCustomerUUID(), backup.getStorageConfigUUID()) != null;
-  }
-
-  public static boolean checkIfUniverseExists(Backup backup) {
-    return checkIfUniverseExists(backup.getUniverseUUID());
-  }
-
   public static boolean checkIfUniverseExists(UUID universeUUID) {
-    // Reads only the ID: the backup and restore lists call this for every row, and loading the
-    // universe would parse its details.
+    // Reads only the ID: the restore list calls this for every row, and loading the universe
+    // would parse its details.
     return universeUUID != null
         && !Universe.getExistingUUIDs(Collections.singleton(universeUUID)).isEmpty();
   }
