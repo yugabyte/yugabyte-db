@@ -110,9 +110,21 @@ TAG_FLAG(leader_failure_max_missed_heartbeat_periods, advanced);
 DEFINE_RUNTIME_double(leader_failure_detection_max_jitter_fraction, 0.25,
     "Maximum random delay a follower adds to the leader failure timeout, as a fraction of "
     "raft_heartbeat_interval_ms. Spreads out the followers' elections after the leader fails, so "
-    "that their votes don't split. 0 disables the jitter.");
+    "that their votes don't split. Votes can still split when two followers time out within one "
+    "network delay of each other, so clusters with high latency between replicas, such as "
+    "multi-region ones, should raise this, up to about 1. Each failover then takes on average half "
+    "the maximum delay longer. While leader_election_fast_retry_after_concurrent_election is on, "
+    "also the minimum delay before a candidate retries an election it lost to a concurrent "
+    "candidate. 0 disables the jitter on the failure timeout.");
 TAG_FLAG(leader_failure_detection_max_jitter_fraction, advanced);
 DEFINE_validator(leader_failure_detection_max_jitter_fraction, FLAG_GE_VALUE_VALIDATOR(0.0));
+
+DEFINE_RUNTIME_bool(leader_election_fast_retry_after_concurrent_election, true,
+    "Whether a candidate that lost an election only because the other voters had already voted "
+    "for a concurrent candidate in the same term retries within about a heartbeat interval. If "
+    "false, it waits the regular election backoff, which is at least the minimum election "
+    "timeout.");
+TAG_FLAG(leader_election_fast_retry_after_concurrent_election, advanced);
 
 DEFINE_UNKNOWN_int32(leader_failure_exp_backoff_max_delta_ms, 20 * 1000,
              "Maximum time to sleep in between leader election retries, in addition to the "
@@ -202,6 +214,7 @@ DEFINE_UNKNOWN_int32(after_stepdown_delay_election_multiplier, 5,
 TAG_FLAG(after_stepdown_delay_election_multiplier, advanced);
 TAG_FLAG(after_stepdown_delay_election_multiplier, hidden);
 
+DECLARE_bool(enable_quiescent_tablets);
 DECLARE_int32(memory_limit_warn_threshold_percentage);
 
 DEFINE_test_flag(int32, inject_delay_leader_change_role_append_secs, 0,
@@ -221,6 +234,13 @@ METRIC_DEFINE_counter(tablet, follower_memory_pressure_rejections,
     yb::MetricUnit::kRequests,
     "Once was number of RPC requests rejected due to "
     "memory pressure while FOLLOWER, now always zero.");
+
+METRIC_DEFINE_counter(server, raft_concurrent_election_losses,
+    "Raft Elections Lost To Concurrent Candidates",
+    yb::MetricUnit::kUnits,
+    "Number of leader elections replicas on this server ran and lost only because the other "
+    "voters had already voted for a concurrent candidate in the same term, whether the votes "
+    "split or that candidate won.");
 
 METRIC_DEFINE_gauge_int64(tablet, raft_term,
                           "Current Raft Consensus Term",
@@ -320,17 +340,14 @@ DEFINE_test_flag(bool, pause_replica_start_before_triggering_pending_operations,
                  "Whether to pause before triggering pending operations in RaftConsensus::Start");
 
 DEFINE_RUNTIME_bool(enable_wal_sync_on_consensus_update, true,
-    "Whether every UpdateConsensus RPC a replica receives, including a heartbeat carrying no "
-    "operations, re-checks this tablet's WAL against --interval_durable_wal_write_ms and starts "
-    "a background fsync if the oldest unsynced entry is older than that. Without it the interval "
-    "is only ever evaluated when the next append arrives, so a tablet that takes one write and "
-    "then goes quiet can leave that write in the page cache indefinitely. The fsync always runs "
-    "in the background, never on the RPC thread. Scope: UpdateConsensus is received by "
-    "followers, not sent by the leader, so this bounds follower WALs only, and it stops firing "
-    "exactly when heartbeats stop arriving. It does not by itself make an acknowledged write "
-    "majority-durable: at RF=3 a commit needs 2 of 3 acks and the leader is normally one of "
-    "them, so a committed entry can have exactly one bounded copy while the leader's stays "
-    "unsynced. The leader's own WAL, RF=1, and a partitioned node get no bound from this flag.");
+    "Whether every UpdateConsensus RPC a follower receives, and every request a leader prepares "
+    "for a peer, including heartbeats carrying no operations, re-checks this tablet's WAL "
+    "against --interval_durable_wal_write_ms and starts a background fsync if the oldest "
+    "unsynced entry is older than that. Without it the interval is only ever evaluated when the "
+    "next append arrives, so a tablet that takes one write and then goes quiet can leave that "
+    "write in the page cache indefinitely. The fsync always runs in the background, never on the "
+    "RPC thread. It stops firing when heartbeats stop, so RF=1 and a partitioned node get no "
+    "bound from this flag.");
 
 namespace yb::consensus {
 
@@ -386,6 +403,13 @@ class NonTrackedRoundCallback : public ConsensusRoundCallback {
   ConsensusRound* round_;
   StdStatusCallback callback_;
 };
+
+// The messenger carries the server's metric entity. A messenger built without one gets no
+// counter.
+scoped_refptr<Counter> ServerCounter(rpc::Messenger* messenger, const CounterPrototype& prototype) {
+  auto entity = messenger->metric_entity();
+  return entity ? prototype.Instantiate(entity) : nullptr;
+}
 
 } // namespace
 
@@ -512,6 +536,8 @@ RaftConsensus::RaftConsensus(
               &METRIC_follower_memory_pressure_rejections)),
       term_metric_(tablet_metric_entity->FindOrCreateMetric<AtomicGauge<int64_t>>(
           &METRIC_raft_term, cmeta->current_term())),
+      concurrent_election_losses_metric_(
+          ServerCounter(peer_proxy_factory_->messenger(), METRIC_raft_concurrent_election_losses)),
       follower_last_update_time_ms_metric_(
           tablet_metric_entity->FindOrCreateMetric<AtomicMillisLag>(&METRIC_follower_lag_ms)),
       is_raft_leader_metric_(tablet_metric_entity->FindOrCreateMetric<AtomicGauge<int64_t>>(
@@ -674,8 +700,7 @@ Status RaftConsensus::DoStartElection(const LeaderElectionData& data, PreElected
   // If pre-elections disabled or we already won pre-election then start regular election,
   // otherwise pre-election is started.
   // Pre-elections could be disable via flag, or temporarily if some nodes do not support them.
-  auto preelection = ANNOTATE_UNPROTECTED_READ(FLAGS_use_preelection) && !preelected &&
-                     disable_pre_elections_until_ < CoarseMonoClock::now();
+  auto preelection = !preelected && PreElectionsEnabled();
   const char* election_name = preelection ? "pre-election" : "election";
 
   LeaderElectionPtr election;
@@ -707,6 +732,16 @@ Status RaftConsensus::DoStartElection(const LeaderElectionData& data, PreElected
           IllegalState,
           "Not starting $0: Node is currently a non-participant in the raft config: $1",
           election_name, state_->GetActiveConfigUnlocked());
+    }
+    // Checked for the real election after a won pre-election too: the vote may have been granted
+    // while the pre-election ran.
+    if (data.failure_detected && MonoTime::Now() < withhold_election_after_vote_until_ &&
+        state_->HasVotedCurrentTermUnlocked() &&
+        state_->GetVotedForCurrentTermUnlocked() != state_->GetPeerUuid()) {
+      LOG_WITH_PREFIX(INFO) << "Not starting " << election_name << " -- voted for "
+                            << state_->GetVotedForCurrentTermUnlocked() << " in term "
+                            << state_->GetCurrentTermUnlocked();
+      return Status::OK();
     }
 
     if (state_->context()->ShouldRelinquishLeadership()) {
@@ -1191,7 +1226,8 @@ void RaftConsensus::ReportFailureDetectedTask() {
   // Start an election.
   LOG_WITH_PREFIX(INFO) << "ReportFailDetected: Starting NORMAL_ELECTION...";
   Status s = StartElection(LeaderElectionData{
-      .mode = ElectionMode::NORMAL_ELECTION, .must_be_committed_opid = OpId()});
+      .mode = ElectionMode::NORMAL_ELECTION, .must_be_committed_opid = OpId(),
+      .failure_detected = true});
   if (PREDICT_FALSE(!s.ok())) {
     LOG_WITH_PREFIX(WARNING) << "Failed to trigger leader election: " << s.ToString();
   }
@@ -1199,10 +1235,10 @@ void RaftConsensus::ReportFailureDetectedTask() {
 
 void RaftConsensus::ReportFailureDetected() {
   // A dormant tablet's leader heartbeats it through NodeHeartbeat, which does not snooze the
-  // failure detector.
+  // failure detector. alive_for may be shorter than the timer's minimum period.
   if (auto alive_for = DormantLeaderAliveFor(RandomizedElectionTimeout());
       alive_for > MonoDelta::kZero) {
-    SnoozeFailureDetector(DO_NOT_LOG, alive_for);
+    RescheduleFailureDetector(DO_NOT_LOG, alive_for);
     return;
   }
   if (FLAGS_raft_disallow_concurrent_outstanding_report_failure_tasks &&
@@ -1646,7 +1682,7 @@ void RaftConsensus::UpdateMajorityReplicated(
 
   majority_num_sst_files_.store(majority_replicated_data.num_sst_files, std::memory_order_release);
 
-  if (has_stale_dormant_peers_ && majority_replicated_data.all_replicated_op_id.index >=
+  if (has_stale_dormant_peers_ && majority_replicated_data.all_durable_op_id.index >=
                                       state_->GetLastReceivedOpIdUnlocked().index) {
     WakeDormantPeersUnlocked();
   }
@@ -2360,9 +2396,8 @@ Result<RaftConsensus::UpdateReplicaResult> RaftConsensus::UpdateReplica(
   // 4 - Mark operations as committed
   RETURN_NOT_OK(MarkOperationsAsCommittedUnlocked(request, deduped_req, last_from_leader));
 
-  if (request.has_all_replicated_op_id()) {
-    all_replicated_index_from_leader_.store(
-        request.all_replicated_op_id().index(), std::memory_order_release);
+  if (request.has_all_durable_op_id()) {
+    queue_->SetAllDurableOpIdFromLeader(OpId::FromPB(request.all_durable_op_id()));
   }
 
   // Fill the response with the current state. We will not mutate anymore state until
@@ -2435,7 +2470,7 @@ void RaftConsensus::WakeDormantPeersUnlocked() {
 
 void RaftConsensus::TryEnterDormant(
     const TabletServerId& follower_uuid, const OpId& follower_last_received,
-    const OpId& sent_all_replicated_op_id) {
+    const OpId& sent_all_durable_op_id) {
   if (FLAGS_TEST_dormant_raft_delay_entry_ms > 0) {
     SleepFor(MonoDelta::FromMilliseconds(FLAGS_TEST_dormant_raft_delay_entry_ms));
   }
@@ -2453,11 +2488,11 @@ void RaftConsensus::TryEnterDormant(
       state_->IsConfigChangePendingUnlocked() || delayed_step_down_.term == term) {
     return;
   }
-  // A dormant follower keeps the all-replicated op id it got last, which its quiescent marker needs
+  // A dormant follower keeps the all-durable op id it got last, which its quiescent marker needs
   // to cover its last op. A stale one is refreshed by waking the peer once the queue's covers that
   // op, in UpdateMajorityReplicated. If the queue's already does, the next heartbeat brings it.
-  const bool stale = sent_all_replicated_op_id.index < last_received.index;
-  if (stale && queue_->GetAllReplicatedOpId().index >= last_received.index) {
+  const bool stale = sent_all_durable_op_id.index < last_received.index;
+  if (stale && queue_->GetAllDurableOpId().index >= last_received.index) {
     return;
   }
   // Node heartbeats wake a tablet without a lease, since it holds back the safe time of the others.
@@ -2846,6 +2881,17 @@ void RaftConsensus::FillConsensusResponseOKUnlocked(LWConsensusResponsePB* respo
       response->mutable_status()->mutable_last_received_current_leader());
   response->mutable_status()->set_last_committed_idx(state_->GetCommittedOpIdUnlocked().index);
   state_->GetLastAppliedOpIdUnlocked().ToPB(response->mutable_status()->mutable_last_applied());
+  // The leader lets a peer enter dormancy only once it reports the last op durable.
+  const bool dormant_enabled = peer_manager_->dormant_manager().Enabled();
+  if (FLAGS_enable_quiescent_tablets || dormant_enabled) {
+    const auto last_durable = log_->GetLatestDurableOpId();
+    const auto& last_received = state_->GetLastReceivedOpIdUnlocked();
+    if (dormant_enabled && last_durable < last_received) {
+      // An idle log is synced only on request, e.g. after bootstrap replayed it.
+      log_->WalState(last_received);
+    }
+    last_durable.ToPB(response->mutable_status()->mutable_last_durable());
+  }
 }
 
 void RaftConsensus::FillConsensusResponseError(LWConsensusResponsePB* response,
@@ -3757,6 +3803,7 @@ Status RaftConsensus::RequestVoteRespondVoteGranted(const VoteRequestPB* request
   // Give peer time to become leader. Snooze one more time after persisting our
   // vote. When disk latency is high, this should help reduce churn.
   SnoozeFailureDetector(DO_NOT_LOG, additional_backoff);
+  withhold_election_after_vote_until_ = MonoTime::Now() + additional_backoff;
 
   LOG(INFO) << Format("$0: Granting yes vote for candidate $1 in term $2.",
                       GetRequestVoteLogPrefix(*request),
@@ -3932,6 +3979,14 @@ ConsensusStatePB RaftConsensus::GetConsensusStateFromCache() const {
   return state_->GetConsensusStateFromCache();
 }
 
+int64_t RaftConsensus::GetCachedCommittedConfigOpIndex() const {
+  return state_->GetCachedCommittedConfigOpIndex();
+}
+
+std::pair<PeerRole, int64_t> RaftConsensus::GetRoleAndTerm() const {
+  return state_->GetRoleAndTerm();
+}
+
 RaftConfigPB RaftConsensus::CommittedConfig() const {
   auto lock = state_->LockForRead();
   return state_->GetCommittedConfigUnlocked();
@@ -4053,6 +4108,14 @@ void RaftConsensus::DoElectionCallback(const LeaderElectionData& data,
   // Snooze to avoid the election timer firing again as much as possible.
   {
     auto lock = state_->LockForRead();
+    if (!result.preelections_not_supported_by_uuid.empty()) {
+      disable_pre_elections_until_ =
+          CoarseMonoClock::now() + FLAGS_temporary_disable_preelections_timeout_ms * 1ms;
+      LOG_WITH_PREFIX(WARNING)
+          << "Disable pre-elections until " << ToString(disable_pre_elections_until_)
+          << ", because " << result.preelections_not_supported_by_uuid << " does not support them.";
+    }
+
     // We need to snooze when we win and when we lose:
     // - When we win because we're about to disable the timer and become leader.
     // - When we loose or otherwise we can fall into a cycle, where everyone keeps
@@ -4060,14 +4123,22 @@ void RaftConsensus::DoElectionCallback(const LeaderElectionData& data,
     //   finish another one is triggered already.
     // We ignore the status as we don't want to fail if we the timer is
     // disabled.
-    SnoozeFailureDetector(ALLOW_LOGGING, LeaderElectionExpBackoffDeltaUnlocked());
-
-    if (!result.preelections_not_supported_by_uuid.empty()) {
-      disable_pre_elections_until_ =
-          CoarseMonoClock::now() + FLAGS_temporary_disable_preelections_timeout_ms * 1ms;
-      LOG_WITH_PREFIX(WARNING)
-          << "Disable pre-elections until " << ToString(disable_pre_elections_until_)
-          << ", because " << result.preelections_not_supported_by_uuid << " does not support them.";
+    const bool lost_concurrent_election =
+        result.decision == ElectionVote::kDenied && result.concurrent_election;
+    if (lost_concurrent_election && concurrent_election_losses_metric_) {
+      concurrent_election_losses_metric_->Increment();
+    }
+    // Retry fast only while nobody has won this term. The concurrent candidate may have won, with
+    // its first update not here yet; the retry is then a pre-election that voters deny once they
+    // hear from the winner. Without pre-elections, the retry would raise this replica's term and
+    // depose that winner.
+    if (lost_concurrent_election && FLAGS_leader_election_fast_retry_after_concurrent_election &&
+        !state_->HasLeaderUnlocked() &&
+        state_->GetCurrentTermUnlocked() == result.election_term &&
+        PreElectionsEnabled()) {
+      RescheduleFailureDetector(ALLOW_LOGGING, ConcurrentElectionRetryDelay());
+    } else {
+      SnoozeFailureDetector(ALLOW_LOGGING, LeaderElectionExpBackoffDeltaUnlocked());
     }
   }
   if (result.decision == ElectionVote::kDenied) {
@@ -4187,10 +4258,8 @@ OpId RaftConsensus::GetAllAppliedOpId() {
   return queue_->GetAllAppliedOpId();
 }
 
-int64_t RaftConsensus::GetAllReplicatedIndex() const {
-  return std::max(
-      queue_->GetAllReplicatedOpId().index,
-      all_replicated_index_from_leader_.load(std::memory_order_acquire));
+OpId RaftConsensus::GetAllDurableOpId() const {
+  return queue_->GetAllDurableOpId();
 }
 
 Status RaftConsensus::CheckReadyAsRbsSource() {
@@ -4282,6 +4351,15 @@ void RaftConsensus::SnoozeFailureDetector(AllowLogging allow_logging, MonoDelta 
   }
 }
 
+void RaftConsensus::RescheduleFailureDetector(AllowLogging allow_logging, MonoDelta delta) {
+  if (PREDICT_TRUE(FLAGS_enable_leader_failure_detection)) {
+    if (allow_logging == ALLOW_LOGGING) {
+      LOG_WITH_PREFIX(INFO) << "Rescheduling leader timeout detection in " << delta;
+    }
+    failure_detector_->Reschedule(delta);
+  }
+}
+
 MonoDelta RaftConsensus::MinimumElectionTimeout() {
   int32_t failure_timeout = FLAGS_leader_failure_max_missed_heartbeat_periods *
       FLAGS_raft_heartbeat_interval_ms;
@@ -4298,6 +4376,27 @@ MonoDelta RaftConsensus::RandomizedElectionTimeout() const {
       FLAGS_leader_failure_detection_max_jitter_fraction * FLAGS_raft_heartbeat_interval_ms;
   const auto jitter_ms = RandomUniformReal(0.0, max_jitter_ms);
   return MinimumElectionTimeout() + MonoDelta::FromMilliseconds(jitter_ms);
+}
+
+bool RaftConsensus::PreElectionsEnabled() const {
+  return ANNOTATE_UNPROTECTED_READ(FLAGS_use_preelection) &&
+         disable_pre_elections_until_ < CoarseMonoClock::now();
+}
+
+MonoDelta RaftConsensus::ConcurrentElectionRetryDelay() const {
+  // Vote withholding doesn't apply here: the leader has been silent for at least
+  // MinimumElectionTimeout(), so a retry needs no more than the time for the competing candidates
+  // to finish their own elections. The candidates lost at about the same moment, so the window
+  // widens by a heartbeat interval per failed election to keep their retries apart.
+  const double heartbeat_ms = FLAGS_raft_heartbeat_interval_ms;
+  const double min_ms = FLAGS_leader_failure_detection_max_jitter_fraction * heartbeat_ms;
+  const auto failed_elections =
+      failed_elections_since_stable_leader_.load(std::memory_order_acquire) + 1;
+  const double max_ms = std::max(
+      min_ms,
+      std::min<double>(min_ms + heartbeat_ms * failed_elections,
+                       MinimumElectionTimeout().ToMilliseconds()));
+  return MonoDelta::FromMilliseconds(RandomUniformReal(min_ms, max_ms));
 }
 
 MonoDelta RaftConsensus::LeaderElectionExpBackoffDeltaUnlocked() {

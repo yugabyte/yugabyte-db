@@ -815,6 +815,61 @@ TEST_F(DormantRaftTest, WritesRacingWithEntering) {
   ASSERT_OK(WaitAllDormant());
 }
 
+// The link between the leaders' tserver and one follower is cut and healed every 1-2 s under
+// writes. Each cut is shorter than the election timeout, so no tablet changes leader.
+TEST_F(DormantRaftTest, FlappingLink) {
+  constexpr auto kFlapTime = 60s;
+  ASSERT_OK(TransferAllLeadersTo(0));
+  ASSERT_OK(WaitAllDormant());
+  auto leaders = ASSERT_RESULT(GetLeaders());
+  auto followers = ListTableTabletPeers(cluster_.get(), table_->id(), ListPeersFilter::kNonLeaders);
+  ASSERT_EQ(followers.size(), NumPairs());
+
+  std::map<int32_t, int32_t> written;
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([this, &written, &stop = thread_holder.stop_flag()] {
+    auto session = NewSession();
+    int32_t value = 0;
+    while (!stop.load(std::memory_order_acquire)) {
+      auto key = RandomUniformInt(0, kNumKeys - 1);
+      ASSERT_OK(WriteRow(session, key, ++value));
+      written[key] = value;
+      // Gaps long enough for tablets to go dormant between writes.
+      std::this_thread::sleep_for(RandomUniformInt(0, 1500) * 1ms);
+    }
+  });
+  thread_holder.AddThreadFunctor([&followers, &stop = thread_holder.stop_flag()] {
+    std::vector<HybridTime> last(followers.size(), HybridTime::kMin);
+    while (!stop.load(std::memory_order_acquire)) {
+      for (size_t i = 0; i != followers.size(); ++i) {
+        auto safe_time = ASSERT_RESULT(FollowerSafeTime(followers[i]));
+        ASSERT_GE(safe_time, last[i]);
+        last[i] = safe_time;
+      }
+      std::this_thread::sleep_for(1ms);
+    }
+  });
+  thread_holder.AddThreadFunctor([this, &stop = thread_holder.stop_flag()] {
+    size_t cuts = 0;
+    while (!stop.load(std::memory_order_acquire)) {
+      ASSERT_OK(BreakConnectivity(cluster_.get(), 0, 2));
+      std::this_thread::sleep_for(RandomUniformInt(1000, 2000) * 1ms);
+      ASSERT_OK(SetupConnectivity(cluster_.get(), 0, 2, Connectivity::kOn));
+      ++cuts;
+      std::this_thread::sleep_for(RandomUniformInt(1000, 2000) * 1ms);
+    }
+    LOG(INFO) << "Link cut " << cuts << " times";
+  });
+  thread_holder.WaitAndStop(kFlapTime);
+
+  ASSERT_EQ(ASSERT_RESULT(GetLeaders()), leaders);
+  ASSERT_OK(CheckLeases());
+  auto rows = ASSERT_RESULT(SelectAllRows(NewSession()));
+  for (const auto& [key, value] : written) {
+    ASSERT_EQ(rows[key], value) << "Key: " << key;
+  }
+}
+
 TEST_F(DormantRaftTest, RemoveFollower) {
   ASSERT_OK(TransferAllLeadersTo(0));
   ASSERT_OK(WaitAllDormant());

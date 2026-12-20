@@ -184,6 +184,7 @@ ADD_YB_TEST(cdcsdk_gflag-test)
 ADD_YB_TEST(stateful_services/stateful_service-itest)
 ADD_YB_TEST(master_heartbeat-itest)
 ADD_YB_TEST(tier_migration-itest)
+ADD_YB_TEST(connectivity_poller-itest)
 
 # Tests which fail on purpose for checking Jenkins test failures reporting, disabled
 # (commented out) by default:
@@ -314,6 +315,7 @@ ADD_YB_TEST(upgrade-tests/auto_flag_upgrade-test)
 ADD_YB_TEST(upgrade-tests/backup_upgrade-test)
 ADD_YB_TEST(upgrade-tests/basic_upgrade-test)
 ADD_YB_TEST(upgrade-tests/encryption_upgrade-test)
+ADD_YB_TEST(upgrade-tests/hash_column_lists_upgrade-test)
 ADD_YB_TEST(upgrade-tests/object_locking_promotion_upgrade-test)
 ADD_YB_TEST(upgrade-tests/pg_advisory_locks_upgrade-test)
 ADD_YB_TEST(upgrade-tests/skip_prefix_locks_upgrade-itest)

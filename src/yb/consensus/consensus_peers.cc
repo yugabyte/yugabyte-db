@@ -389,11 +389,11 @@ void Peer::SendNextRequest(RequestTriggerMode trigger_mode) {
   if (req_is_heartbeat && consensus_ && dormant_manager_.Enabled()) {
     // The value this request carries, not the queue's, which may have advanced since: a dormant
     // follower keeps it. TryEnterDormant tracks one below the last op.
-    auto all_replicated_op_id = update_request_->has_all_replicated_op_id()
-        ? std::optional(OpId::FromPB(update_request_->all_replicated_op_id()))
+    auto all_durable_op_id = update_request_->has_all_durable_op_id()
+        ? std::optional(OpId::FromPB(update_request_->all_durable_op_id()))
         : std::nullopt;
     if (queue_->CanPeerBeDormant(
-            peer_pb_.permanent_uuid(), all_replicated_op_id,
+            peer_pb_.permanent_uuid(), all_durable_op_id,
             dormant_manager_.SstFilesSoftLimit())) {
       update_request_->set_dormant(true);
     }
@@ -569,7 +569,7 @@ void Peer::ProcessResponse(TracePtr trace) {
       CoarseMonoClock::now() - rpc_start_time <= MaxDormantEntryRoundTrip()) {
     auto last_received = OpId::FromPB(update_response_->status().last_received());
     // CanPeerBeDormant required it.
-    auto all_replicated_op_id = OpId::FromPB(update_request_->all_replicated_op_id());
+    auto all_durable_op_id = OpId::FromPB(update_request_->all_durable_op_id());
     // On raft_pool_token_, as SendNextRequest runs: nothing keeps consensus_ alive on this RPC
     // thread, while RaftConsensus shuts the token down before it goes away. Counted under
     // processing_lock, so that Close waits for the submission. The task takes the replica state
@@ -578,9 +578,9 @@ void Peer::ProcessResponse(TracePtr trace) {
     processing_lock.unlock();
     performing_update_lock.unlock();
     auto submit_status = raft_pool_token_->SubmitFunc(
-        [peer = shared_from_this(), last_received, all_replicated_op_id] {
+        [peer = shared_from_this(), last_received, all_durable_op_id] {
       peer->consensus_->TryEnterDormant(
-          peer->peer_pb_.permanent_uuid(), last_received, all_replicated_op_id);
+          peer->peer_pb_.permanent_uuid(), last_received, all_durable_op_id);
     });
     using_thread_pool_.fetch_sub(1, std::memory_order_acq_rel);
     WARN_NOT_OK(submit_status, LogPrefix() + "Failed to submit entering dormancy");

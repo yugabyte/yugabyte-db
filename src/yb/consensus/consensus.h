@@ -132,6 +132,9 @@ struct LeaderElectionData {
 
   bool initial_election = false;
 
+  // The election was started because the leader failure detector fired.
+  bool failure_detected = false;
+
   std::string ToString() const;
 };
 
@@ -260,7 +263,7 @@ class Consensus {
   // Called by the leader's Peer after the follower accepted a dormant request.
   virtual void TryEnterDormant(
       const TabletServerId& follower_uuid, const OpId& follower_last_received,
-      const OpId& sent_all_replicated_op_id) {}
+      const OpId& sent_all_durable_op_id) {}
 
   // Returns the current Raft role of this instance.
   virtual PeerRole role() const = 0;

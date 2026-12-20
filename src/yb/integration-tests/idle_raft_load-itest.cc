@@ -11,6 +11,8 @@
 // under the License.
 //
 
+#include <sys/wait.h>
+
 #include <algorithm>
 #include <atomic>
 #include <limits>
@@ -24,7 +26,6 @@
 #include "yb/client/table_creator.h"
 #include "yb/client/yb_table_name.h"
 
-
 #include "yb/integration-tests/external_mini_cluster-itest-base.h"
 #include "yb/integration-tests/external_mini_cluster.h"
 
@@ -37,6 +38,7 @@
 #include "yb/util/format.h"
 #include "yb/util/monotime.h"
 #include "yb/util/size_literals.h"
+#include "yb/util/status_format.h"
 #include "yb/util/subprocess.h"
 #include "yb/util/test_thread_holder.h"
 
@@ -58,8 +60,9 @@ DEFINE_NON_RUNTIME_int64(idle_raft_test_tserver_memory_limit_bytes, 32_GB,
 DEFINE_NON_RUNTIME_string(idle_raft_test_tserver_flags, "",
     "Comma-separated extra tserver flags, e.g. --enable_multi_raft_heartbeat_batcher=true.");
 DEFINE_NON_RUNTIME_string(idle_raft_test_perf_dir, "",
-    "If set, record a perf profile of the first idle_raft_test_perf_tservers tservers during the "
-    "loaded idle window to ts<N>.perf.data in this directory. Linux only.");
+    "If set, record a perf profile of the first idle_raft_test_perf_tservers tservers to "
+    "ts<N>.perf.data in this directory, in an extra idle window after the measured ones. Linux "
+    "only.");
 DEFINE_NON_RUNTIME_int32(idle_raft_test_perf_tservers, 1,
     "Number of tservers to profile. The perf processes share the per-user "
     "perf_event_mlock_kb budget, so profiling all of them can fail to map buffers.");
@@ -227,29 +230,48 @@ class IdleRaftLoadTest : public ExternalMiniClusterITestBase {
     return result;
   }
 
+  // Stops and waits for every perf process, then returns the first error. SIGINT lets perf finish
+  // its output file.
   Status StopPerf(std::vector<std::unique_ptr<Subprocess>>* perfs) {
+    Status result;
     for (auto& perf : *perfs) {
-      RETURN_NOT_OK(perf->Kill(SIGINT));
+      auto status = perf->Kill(SIGINT);
+      if (result.ok()) {
+        result = status;
+      }
     }
     for (auto& perf : *perfs) {
-      int exit_code = 0;
-      RETURN_NOT_OK(perf->Wait(&exit_code));
+      int wait_status = 0;
+      auto status = perf->Wait(&wait_status);
+      // perf re-raises the SIGINT once its output is written. Anything else means it exited early.
+      if (status.ok() && !(WIFSIGNALED(wait_status) && WTERMSIG(wait_status) == SIGINT) &&
+          !(WIFEXITED(wait_status) && WEXITSTATUS(wait_status) == 0)) {
+        status = STATUS_FORMAT(RuntimeError, "perf failed, wait status $0", wait_status);
+      }
+      if (result.ok()) {
+        result = status;
+      }
     }
     perfs->clear();
-    return Status::OK();
+    return result;
   }
 
-  Result<WindowResult> MeasureIdleWindow(bool record_perf) {
-    std::vector<std::unique_ptr<Subprocess>> perfs;
-    if (record_perf) {
-      perfs = VERIFY_RESULT(StartPerf());
+  // In a window of its own: perf's sampling is charged to the tservers' CPU.
+  Status RecordPerf() {
+    auto perfs = VERIFY_RESULT(StartPerf());
+    if (perfs.empty()) {
+      return Status::OK();
     }
+    SleepFor(FLAGS_idle_raft_test_idle_secs * 1s);
+    return StopPerf(&perfs);
+  }
+
+  Result<WindowResult> MeasureIdleWindow() {
     auto before = VERIFY_RESULT(ReadAllCounters());
     auto start = MonoTime::Now();
     SleepFor(FLAGS_idle_raft_test_idle_secs * 1s);
     auto after = VERIFY_RESULT(ReadAllCounters());
     WindowResult result { .duration = MonoTime::Now() - start, .deltas = {} };
-    RETURN_NOT_OK(StopPerf(&perfs));
     for (size_t i = 0; i != after.size(); ++i) {
       result.deltas.push_back(after[i] - before[i]);
     }
@@ -295,7 +317,7 @@ TEST_F(IdleRaftLoadTest, Measure) {
   ASSERT_OK(StartCluster(ExternalMiniClusterOptions()));
   client_->TEST_set_admin_operation_timeout(Timeout());
 
-  auto base = ASSERT_RESULT(MeasureIdleWindow(/* record_perf= */ false));
+  auto base = ASSERT_RESULT(MeasureIdleWindow());
   LogWindow("BASE", base, {});
 
   const std::string kNamespace = "idle_raft_test";
@@ -353,8 +375,9 @@ TEST_F(IdleRaftLoadTest, Measure) {
     total_replicas += replicas[i].replicas;
   }
 
-  auto loaded = ASSERT_RESULT(MeasureIdleWindow(/* record_perf= */ true));
+  auto loaded = ASSERT_RESULT(MeasureIdleWindow());
   LogWindow("LOADED", loaded, replicas);
+  ASSERT_OK(RecordPerf());
 
   constexpr int kReplicasPerReport = 1000;
   const auto extra_cores = loaded.TotalCores() - base.TotalCores();
@@ -363,6 +386,17 @@ TEST_F(IdleRaftLoadTest, Measure) {
             << FixedPoint(loaded.TotalCores(), 3) << " cores, "
             << FixedPoint(extra_cores * kReplicasPerReport / total_replicas, 3)
             << " cores per " << kReplicasPerReport << " idle replicas";
+
+  // Drains ts0's leaders, as a rolling restart does: dormant tablets have to wake before they can
+  // hand over leadership.
+  auto drain_start = MonoTime::Now();
+  ASSERT_OK(cluster_->AddTServerToLeaderBlacklist(
+      cluster_->GetLeaderMaster(), cluster_->tablet_server(0)));
+  ASSERT_OK(WaitFor([this]() -> Result<bool> {
+    return VERIFY_RESULT(CountReplicas(0)).leaders == 0;
+  }, Timeout(), "ts0 leads no tablet"));
+  LOG(INFO) << "DRAIN: " << replicas[0].leaders << " leaders moved off ts0 in "
+            << (MonoTime::Now() - drain_start);
 }
 
 }  // namespace yb

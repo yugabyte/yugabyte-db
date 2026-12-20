@@ -32,6 +32,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <iosfwd>
 #include <string>
 #include <unordered_map>
@@ -181,6 +182,9 @@ class PeerMessageQueue {
 
     // The ID of the operation last applied by this peer.
     OpId last_applied;
+
+    // The last operation that the peer fsynced, if it is in the leader's log.
+    OpId last_durable;
 
     // Whether the last exchange with this peer was successful.
     bool is_last_exchange_successful = false;
@@ -377,8 +381,11 @@ class PeerMessageQueue {
 
   OpId TEST_GetCommittedIndex() const;
 
-  // Returns the last op replicated to all tracked peers, or OpId::Min() if not in leader mode.
-  OpId GetAllReplicatedOpId() const;
+  // Returns the last operation that all peers, the leader included, fsynced. Outside of leader
+  // mode returns the value most recently sent by a leader.
+  OpId GetAllDurableOpId() const;
+
+  void SetAllDurableOpIdFromLeader(const OpId& op_id);
 
   OpId GetAllAppliedOpId() const;
 
@@ -395,12 +402,14 @@ class PeerMessageQueue {
   // The expiration of the leader lease the peer acked last, if it acked one.
   std::optional<CoarseTimePoint> PeerLeaderLeaseExpiration(const std::string& uuid) const;
 
-  // Whether the peer is a voter with every op, all ops are committed, the request carries an
-  // all-replicated op id, and nothing was appended for raft_dormant_idle_ms. NodeHeartbeat does not
-  // carry the SST file count and post-split compaction state, so a peer must not be dormant with
-  // an SST count that throttles writes or with a compaction pending.
+  // Whether the peer is a voter with every op, all ops are committed and fsynced by the leader and
+  // the peer, the request carries an all-durable op id, and nothing was appended for
+  // raft_dormant_idle_ms. NodeHeartbeat does not carry the SST file count, post-split compaction
+  // state and last durable op, so a peer must not be dormant with an SST count that throttles
+  // writes, with a compaction pending, or with a last durable op that holds back the all-durable
+  // op id.
   bool CanPeerBeDormant(
-      const TabletServerId& uuid, const std::optional<OpId>& sent_all_replicated_op_id,
+      const TabletServerId& uuid, const std::optional<OpId>& sent_all_durable_op_id,
       uint64_t sst_files_soft_limit) const;
 
   // The lease watermarks, or nullopt if this queue does not lead the given term, or any term if
@@ -646,6 +655,8 @@ class PeerMessageQueue {
   // Updates op id replicated on each node.
   void UpdateAllReplicatedOpId(OpId* result) REQUIRES(queue_lock_);
 
+  OpId CalcAllDurableOpIdOnLeaderUnlocked() const REQUIRES(queue_lock_);
+
   // Updates op ID applied on each node.
   void UpdateAllAppliedOpId(OpId* result) REQUIRES(queue_lock_);
 
@@ -717,6 +728,11 @@ class PeerMessageQueue {
   // adds some extra assurance that this implementation property doesn't change.
   DFAKE_MUTEX(append_fake_lock_);
 
+  const scoped_refptr<log::Log> log_;
+
+  // A value from an earlier leader stays true: an op that every peer fsynced is never overwritten.
+  std::atomic<OpId> all_durable_op_id_from_leader_{OpId()};
+
   LogCache log_cache_;
 
   std::shared_ptr<MemTracker> operations_mem_tracker_;
@@ -753,7 +769,7 @@ struct MajorityReplicatedData {
   CoarseTimePoint leader_lease_expiration;
   MicrosTime ht_lease_expiration;
   uint64_t num_sst_files;
-  OpId all_replicated_op_id{};
+  OpId all_durable_op_id{};
 
   std::string ToString() const;
 };

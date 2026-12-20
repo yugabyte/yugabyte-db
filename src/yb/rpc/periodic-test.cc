@@ -39,8 +39,6 @@
 using std::atomic;
 using std::shared_ptr;
 
-using namespace std::literals;
-
 namespace yb {
 namespace rpc {
 
@@ -175,6 +173,24 @@ TEST_P(JitteredPeriodicTimerTest, TestStartWithDelta) {
   });
 }
 
+TEST_F(PeriodicTimerTest, TestRescheduleEarlier) {
+  // With a long period, the pending callback runs seconds away, so only a new callback loop can run
+  // the task in time.
+  std::atomic<int64_t> counter{0};
+  auto timer = PeriodicTimer::Create(
+      messenger_.get(), [&counter] { counter++; }, MonoDelta::FromSeconds(10));
+  timer->Start();
+
+  const auto start = MonoTime::Now();
+  timer->Reschedule(MonoDelta::FromMilliseconds(period_ms_ / 4));
+  ASSERT_OK(WaitFor([&counter] { return counter > 0; }, MonoDelta::FromSeconds(5), "Task ran"));
+  ASSERT_LT(MonoTime::Now() - start, MonoDelta::FromSeconds(2));
+
+  timer->Stop();
+  // Quiesce the reactors before 'counter' goes away.
+  messenger_->Shutdown();
+}
+
 TEST_F(PeriodicTimerTest, TestCallbackRestartsTimer) {
   const int64_t kPeriods = 10;
 
@@ -201,31 +217,6 @@ TEST_F(PeriodicTimerTest, TestCallbackRestartsTimer) {
   // one to start scheduling the callback loop, one when it fires, and one more
   // after it has been replaced by a new callback loop.
   ASSERT_LE(timer->NumCallbacksForTests(), kPeriods * 3);
-}
-
-// A task that snoozes its timer for less than the minimum period runs again on time.
-TEST_F(PeriodicTimerTest, TaskSnoozesShort) {
-  const auto kPeriod = 2s;
-  const auto kSnooze = 100ms;
-  std::atomic<int> runs{0};
-  std::atomic<CoarseTimePoint> second_run_at{CoarseTimePoint()};
-  CoarseTimePoint first_run_at;
-  std::shared_ptr<PeriodicTimer> timer;
-  timer = PeriodicTimer::Create(
-      messenger_.get(),
-      [&] {
-        if (++runs == 1) {
-          first_run_at = CoarseMonoClock::Now();
-          timer->Snooze(MonoDelta(kSnooze));
-        } else {
-          second_run_at.store(CoarseMonoClock::Now());
-        }
-      },
-      MonoDelta(kPeriod));
-  timer->Start(MonoDelta(1ms));
-  ASSERT_OK(WaitFor([&] { return runs >= 2; }, kPeriod * 2, "Second run"));
-  timer->Stop();
-  ASSERT_LT(second_run_at.load() - first_run_at, kSnooze + 500ms * kTimeMultiplier);
 }
 
 class JitteredOneShotPeriodicTimerTest : public JitteredPeriodicTimerTest {
