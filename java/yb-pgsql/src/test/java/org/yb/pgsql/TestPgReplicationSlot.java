@@ -55,6 +55,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.StringUtils;
+import org.junit.Before;
 import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -112,6 +113,21 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     Map<String, String> flagMap = super.getMasterFlags();
     PgReplicationSlotTestUtil.addCommonMasterFlags(flagMap);
     return flagMap;
+  }
+
+  // A fresh cluster's LISTEN/NOTIFY bootstrap DDL in yb_system must commit before a slot's
+  // consistent snapshot; otherwise its empty catalog transaction takes an xid and two LSNs in the
+  // stream and shifts every expected LSN and xid.
+  @Before
+  public void waitForListenNotifyBootstrapBeforeTest() throws Exception {
+    waitForListenNotifyBootstrap();
+  }
+
+  @Override
+  public void restartClusterWithFlags(Map<String, String> additionalMasterFlags,
+      Map<String, String> additionalTserverFlags) throws Exception {
+    super.restartClusterWithFlags(additionalMasterFlags, additionalTserverFlags);
+    waitForListenNotifyBootstrap();
   }
 
   private static final String PUBLICATION_SCOPED_SLOTS_FLAG =
