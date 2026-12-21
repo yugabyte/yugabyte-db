@@ -180,6 +180,13 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
     createCheckNodeCommandExecutionTasks(liveNodes);
   }
 
+  /** YBA pushes the universe key to each master the edit starts, so check it first. */
+  protected void createCheckUniverseKeyForAddedMasters(Universe universe) {
+    if (!getAddedMasters().isEmpty() && checksUniverseKeyOnThisTry(universe)) {
+      createCheckUniverseKeyInKmsTask(universe);
+    }
+  }
+
   protected Set<NodeDetails> getAddedMasters() {
     return taskParams().nodeDetailsSet.stream()
         .filter(n -> n.masterState == MasterState.ToStart)

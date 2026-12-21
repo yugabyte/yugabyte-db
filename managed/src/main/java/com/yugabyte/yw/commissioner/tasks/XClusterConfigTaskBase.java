@@ -305,6 +305,20 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
     return xClusterConfig;
   }
 
+  /**
+   * Checks the KMS keys of both universes when the source is locked, which happens first, so a
+   * target KMS failure does not leave the source frozen.
+   */
+  protected void createCheckXClusterUniverseKeysInKms(Universe universe) {
+    XClusterConfig xClusterConfig = getXClusterConfigFromTaskParams();
+    if (!universe.getUniverseUUID().equals(xClusterConfig.getSourceUniverseUUID())) {
+      return;
+    }
+    createCheckUniverseKeyInKmsTask(universe);
+    createCheckUniverseKeyInKmsTask(
+        Universe.getOrBadRequest(xClusterConfig.getTargetUniverseUUID()));
+  }
+
   protected Optional<XClusterConfig> maybeGetXClusterConfig() {
     if (Objects.isNull(taskParams().getXClusterConfig())) {
       return Optional.empty();
