@@ -193,7 +193,8 @@ public class BackupRequestParams extends UniverseTaskParams {
   public UUID backupUUID;
 
   // The UUID the v2 create gave the backup before the task runs, which the task's Backup.create
-  // uses unless a backup already has it (see UniverseTaskBase.unusedNewBackupUUID).
+  // uses unless a backup already has it (see UniverseTaskBase.unusedNewBackupUUID). Never taken
+  // from a v1 request body: the v1 binders call clearV2CreateParams.
   @ApiModelProperty(hidden = true)
   public UUID newBackupUUID;
 
@@ -212,6 +213,11 @@ public class BackupRequestParams extends UniverseTaskParams {
   @Getter
   @Setter
   private KubernetesResourceDetails kubernetesResourceDetails;
+
+  /** Clears what only the v2 create sets, which a v1 request body must not. */
+  public void clearV2CreateParams() {
+    newBackupUUID = null;
+  }
 
   public BackupRequestParams(BackupRequestParams backupRequestParams) {
     this.storageConfigUUID = backupRequestParams.storageConfigUUID;

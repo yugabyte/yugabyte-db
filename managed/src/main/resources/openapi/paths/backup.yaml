@@ -77,7 +77,7 @@
       '401':
         description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no backup permission on the universe'
       '404':
-        description: 'The customer has no universe with universe_uuid, no storage configuration with storage_config_uuid, or no full backup with base_backup_uuid'
+        description: 'The customer has no universe with universe_uuid, no storage configuration with storage_config_uuid, or no backup with base_backup_uuid'
       '409':
         description: 'error.code is UNIVERSE_LOCKED while a task holds the universe (error.universe_uuid), and STORAGE_CONFIG_NOT_ACTIVE when the storage configuration is being validated or deleted (error.storage_config_uuid)'
       '422':
@@ -191,7 +191,7 @@
       '401':
         description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no backup permission on the backup''s universe or no delete permission on the customer'
       '404':
-        description: 'The customer has no backup with this UUID (as for getBackup), or no storage configuration with storage_config_uuid'
+        description: 'The customer has no backup with this UUID (as for getBackup), the backup is Deleted, or the customer has no storage configuration with storage_config_uuid'
       '409':
         description: 'error.code is BACKUP_IN_PROGRESS while the backup, or for a full backup an incremental backup of its chain, is being taken (error.backup_uuid); BACKUP_DELETING when the backup is already queued for deletion or being deleted with no delete task still queueing it to return (error.backup_state), or when the task still queueing it deletes the files with another storage configuration than storage_config_uuid (error.task_uuid); and STORAGE_CONFIG_NOT_ACTIVE when storage_config_uuid is being validated or deleted (error.storage_config_uuid)'
       '422':

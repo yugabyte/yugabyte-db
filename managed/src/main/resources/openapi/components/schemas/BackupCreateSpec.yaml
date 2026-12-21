@@ -5,7 +5,7 @@ description: |
   A backup to take: of what, where, and for how long it is kept. With base_backup_uuid the backup
   is an incremental backup in that full backup's chain; otherwise it is a full backup. retention
   is how long YBA keeps the backup before it deletes it; without it the backup is kept until
-  deleted. Part of createBackup.
+  deleted. Part of BackupCreateReq.
 type: object
 required:
   - universe_uuid
@@ -33,10 +33,6 @@ properties:
     format: uuid
   retention:
     $ref: "./BackupScheduleDuration.yaml"
-  kms_config_uuid:
-    description: 'UUID of the KMS configuration that encrypts the backup, for a universe with encryption at rest'
-    type: string
-    format: uuid
   sse:
     description: Whether S3 server-side encryption is requested for the backup files
     type: boolean

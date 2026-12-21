@@ -303,7 +303,7 @@ paths:
             the universe
         '404':
           description: The customer has no universe with universe_uuid, no storage
-            configuration with storage_config_uuid, or no full backup with base_backup_uuid
+            configuration with storage_config_uuid, or no backup with base_backup_uuid
         '409':
           description: error.code is UNIVERSE_LOCKED while a task holds the universe
             (error.universe_uuid), and STORAGE_CONFIG_NOT_ACTIVE when the storage
@@ -476,7 +476,8 @@ paths:
             the backup's universe or no delete permission on the customer
         '404':
           description: The customer has no backup with this UUID (as for getBackup),
-            or no storage configuration with storage_config_uuid
+            the backup is Deleted, or the customer has no storage configuration with
+            storage_config_uuid
         '409':
           description: error.code is BACKUP_IN_PROGRESS while the backup, or for a
             full backup an incremental backup of its chain, is being taken (error.backup_uuid);
@@ -7033,7 +7034,7 @@ components:
         is how long YBA keeps the backup before it deletes it; without it the backup
         is kept until
 
-        deleted. Part of createBackup.
+        deleted. Part of BackupCreateReq.
 
         '
       type: object
@@ -7067,11 +7068,6 @@ components:
           format: uuid
         retention:
           $ref: '#/components/schemas/BackupScheduleDuration'
-        kms_config_uuid:
-          description: UUID of the KMS configuration that encrypts the backup, for
-            a universe with encryption at rest
-          type: string
-          format: uuid
         sse:
           description: Whether S3 server-side encryption is requested for the backup
             files

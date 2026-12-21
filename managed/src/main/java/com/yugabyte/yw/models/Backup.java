@@ -845,6 +845,11 @@ public class Backup extends Model {
     return expiredBackupsByCustomerUUID;
   }
 
+  /** Whether transitionState would move the backup from its current state to newState. */
+  public boolean canTransitionTo(BackupState newState) {
+    return ALLOWED_TRANSITIONS.containsEntry(getState(), newState);
+  }
+
   public synchronized void transitionState(BackupState newState) {
     // Need updated backup state as multiple threads can access backup object.
     this.refresh();

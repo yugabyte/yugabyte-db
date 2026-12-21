@@ -52,9 +52,10 @@ shapes, so treat every change as a contract change.
   `x-yba-api-since: <next YBA version>`. YBM-only ones are `internal`, which keeps them out of
   `openapi_public.yaml`.
 - Mark every operation that creates a resource or submits a task with `x-yba-api-idempotent:
-  true`, whatever its HTTP method. The build adds the `Idempotency-Key` header and the 409/422
-  responses; don't declare them yourself. Leave it off operations whose response carries a
-  secret, since the response is stored for replay.
+  true`, whatever its HTTP method. The build adds the `Idempotency-Key` header, which you don't
+  declare, and documents its 409 and 422, after the operation's own descriptions of those codes
+  if it has them. Leave it off operations whose response carries a secret, since the response is
+  stored for replay.
 - Paged lists are `POST <collection>/page` with a `<Type>PagedQuerySpec` body and a
   `<Type>PagedResp` response.
 - Property names are snake_case and path segments are hyphen-case. The style validator

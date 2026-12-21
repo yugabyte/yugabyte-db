@@ -329,6 +329,7 @@ public class BackupsControllerTest extends FakeDBApplication {
     // Only the v2 create may set these.
     bodyJson.put("newScheduleUUID", UUID.randomUUID().toString());
     bodyJson.put("validateStorageConfigInTask", true);
+    bodyJson.put("newBackupUUID", UUID.randomUUID().toString());
     ArgumentCaptor<BackupScheduleTaskParams> taskParams =
         ArgumentCaptor.forClass(BackupScheduleTaskParams.class);
     Result r = createBackupScheduleAsync(bodyJson, null);
@@ -336,6 +337,40 @@ public class BackupsControllerTest extends FakeDBApplication {
     verify(mockCommissioner).submit(any(), taskParams.capture());
     assertNull(taskParams.getValue().newScheduleUUID);
     assertFalse(taskParams.getValue().validateStorageConfigInTask);
+    assertNull(taskParams.getValue().getScheduleParams().newBackupUUID);
+  }
+
+  @Test
+  public void testCreateBackupYbIgnoresV2CreateParams() {
+    when(mockBackupHelper.createBackupTask(any(), any())).thenReturn(fakeTaskUUID);
+    ObjectNode bodyJson = Json.newObject();
+    bodyJson.put("universeUUID", defaultUniverse.getUniverseUUID().toString());
+    bodyJson.put("backupType", "PGSQL_TABLE_TYPE");
+    bodyJson.put("storageConfigUUID", customerConfig.getConfigUUID().toString());
+    // Only the v2 create may name the backup.
+    bodyJson.put("newBackupUUID", UUID.randomUUID().toString());
+    Result r = createBackupYb(bodyJson, null);
+    assertEquals(OK, r.status());
+    ArgumentCaptor<BackupRequestParams> params = ArgumentCaptor.forClass(BackupRequestParams.class);
+    verify(mockBackupHelper).createBackupTask(any(), params.capture());
+    assertNull(params.getValue().newBackupUUID);
+  }
+
+  @Test
+  public void testCreateScheduledBackupIgnoresV2CreateParams() {
+    ObjectNode bodyJson = Json.newObject();
+    bodyJson.put("universeUUID", defaultUniverse.getUniverseUUID().toString());
+    bodyJson.put("storageConfigUUID", customerConfig.getConfigUUID().toString());
+    bodyJson.put("cronExpression", "0 */2 * * *");
+    bodyJson.put("scheduleName", "schedule-v1-sync");
+    bodyJson.put("backupType", "PGSQL_TABLE_TYPE");
+    bodyJson.put("newBackupUUID", UUID.randomUUID().toString());
+    Result r = createBackupSchedule(bodyJson, null);
+    assertEquals(OK, r.status());
+    Schedule schedule =
+        Schedule.getScheduleByUniverseWithName(
+            "schedule-v1-sync", defaultUniverse.getUniverseUUID(), defaultCustomer.getUuid());
+    assertNull(Json.fromJson(schedule.getTaskParams(), BackupRequestParams.class).newBackupUUID);
   }
 
   @Test

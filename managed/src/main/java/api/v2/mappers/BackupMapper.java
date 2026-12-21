@@ -85,7 +85,6 @@ public interface BackupMapper {
       params.timeBeforeDelete = BackupScheduleMapper.toMillis(spec.getRetention());
       params.expiryTimeUnit = BackupScheduleMapper.toV1TimeUnit(spec.getRetention());
     }
-    params.kmsConfigUUID = spec.getKmsConfigUuid();
     params.sse = Boolean.TRUE.equals(spec.getSse());
     params.tableByTableBackup = Boolean.TRUE.equals(spec.getTableByTableBackup());
     params.enablePointInTimeRestore = Boolean.TRUE.equals(spec.getPointInTimeRestore());

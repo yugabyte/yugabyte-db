@@ -83,10 +83,14 @@ public class DeleteBackupYb extends AbstractTaskBase {
       }
       backupsToDelete.add(backup);
       if (override != null) {
+        // Only in the backups this task queues, and before it queues them, so that the garbage
+        // collector never deletes their files with the old config.
         for (Backup backupToBeDeleted : backupsToDelete) {
-          BackupTableParams info = backupToBeDeleted.getBackupInfo();
-          info.storageConfigUUID = override.getConfigUUID();
-          backupToBeDeleted.updateBackupInfo(info);
+          if (backupToBeDeleted.canTransitionTo(BackupState.QueuedForDeletion)) {
+            BackupTableParams info = backupToBeDeleted.getBackupInfo();
+            info.storageConfigUUID = override.getConfigUUID();
+            backupToBeDeleted.updateBackupInfo(info);
+          }
         }
       }
       backupsToDelete.forEach(

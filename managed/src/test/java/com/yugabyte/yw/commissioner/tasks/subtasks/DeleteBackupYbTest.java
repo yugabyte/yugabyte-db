@@ -205,4 +205,30 @@ public class DeleteBackupYbTest extends FakeDBApplication {
     assertEquals(BackupState.FailedToDelete, backup.getState());
     assertEquals(s3StorageConfig.getConfigUUID(), backup.getStorageConfigUUID());
   }
+
+  @Test
+  public void testOverrideIsNotRecordedInABackupTheTaskDoesNotQueue() {
+    CustomerConfig override = ModelFactory.createS3StorageConfig(defaultCustomer, "TEST3");
+    backup.transitionState(BackupState.Completed);
+    // Already queued for forced deletion, which has no transition to QueuedForDeletion.
+    Backup forced =
+        ModelFactory.createBackup(
+            defaultCustomer.getUuid(), UUID.randomUUID(), s3StorageConfig.getConfigUUID());
+    forced.setBaseBackupUUID(backup.getBackupUUID());
+    forced.setState(BackupState.QueuedForForcedDeletion);
+    forced.save();
+    DeleteBackupYb.Params params = new DeleteBackupYb.Params();
+    params.backupUUID = backup.getBackupUUID();
+    params.customerUUID = defaultCustomer.getUuid();
+    params.storageConfigUUID = override.getConfigUUID();
+    DeleteBackupYb deleteBackupTask = AbstractTaskBase.createTask(DeleteBackupYb.class);
+    deleteBackupTask.initialize(params);
+    deleteBackupTask.run();
+
+    backup.refresh();
+    assertEquals(override.getConfigUUID(), backup.getStorageConfigUUID());
+    forced.refresh();
+    assertEquals(BackupState.QueuedForForcedDeletion, forced.getState());
+    assertEquals(s3StorageConfig.getConfigUUID(), forced.getStorageConfigUUID());
+  }
 }
