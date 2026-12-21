@@ -602,6 +602,25 @@ TEST_F(PgAutoAnalyzeTest, TriggerAnalyzeSingleTable) {
   ASSERT_OK(WaitForTableReltuples(conn, table_name, 102));
 }
 
+TEST_F(PgAutoAnalyzeTest, TriggerAnalyzeQuotedIdentifiers) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_auto_analyze_threshold) = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_auto_analyze_scale_factor) = 0.01;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_auto_analyze_cooldown_per_table_scale_factor) = 1;
+  auto conn = ASSERT_RESULT(Connect());
+
+  const std::string schema_name = "s\"chema";
+  const std::string table_name = "t\"bl";
+  const auto qualified_table_name =
+      PqEscapeIdentifier(schema_name) + "." + PqEscapeIdentifier(table_name);
+
+  ASSERT_OK(conn.ExecuteFormat("CREATE SCHEMA $0", PqEscapeIdentifier(schema_name)));
+  ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0 (i INT)", qualified_table_name));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 SELECT generate_series(1, 10)",
+                               qualified_table_name));
+
+  ASSERT_OK(WaitForTableReltuples(conn, table_name, 10));
+}
+
 TEST_F(PgAutoAnalyzeTest, MutationCountHelperResetAndSaturatingSubtract) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_auto_analyze_threshold) = 100000;
   auto conn = ASSERT_RESULT(Connect());
@@ -1460,7 +1479,8 @@ TEST_F(PgAutoAnalyzeTest, AutoAnalyzeForMappedRelations) {
 }
 
 // Test the default cooldown scale factor.
-// This test is disabled in ASAN/TSAN builds because the timing becomes difficult to predict.
+// The timing checks are skipped in ASAN/TSAN builds because the timing becomes difficult to
+// predict.
 TEST_F(PgAutoAnalyzeTest, PerTableCooldown) {
   auto conn = ASSERT_RESULT(Connect());
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_auto_analyze_threshold) = 1;
@@ -1482,7 +1502,25 @@ TEST_F(PgAutoAnalyzeTest, PerTableCooldown) {
         "test_tbl_" + std::to_string(static_cast<int>(scale_factor * 10));
     const std::string table_creation_stmt =
         "CREATE TABLE $0 AS SELECT s AS h1, s AS v1 FROM generate_series(1, 1000) AS s";
-    ASSERT_OK(conn.ExecuteFormat(table_creation_stmt, table_name));
+    // In legacy DDL mode (non-NDEBUG builds), an auto-ANALYZE that commits a catalog version bump
+    // while this DDL runs makes it fail with a read restart that the query layer never retries
+    // for DDLs (see https://github.com/yugabyte/yugabyte-db/issues/28391).
+    Status last_retryable_error;
+    auto create_status = WaitFor([&]() -> Result<bool> {
+      auto s = conn.ExecuteFormat(table_creation_stmt, table_name);
+      if (s.ok()) {
+        return true;
+      }
+      if (!IsRetryable(s)) {
+        return s;
+      }
+      LOG(WARNING) << "Retrying CREATE TABLE AS: " << s;
+      last_retryable_error = std::move(s);
+      return false;
+    }, 30s, "Create table");
+    ASSERT_TRUE(create_status.ok())
+        << create_status.ToString() << "; last retryable error: "
+        << last_retryable_error.ToString();
     auto start_time = std::chrono::system_clock::now();
 
     while (std::chrono::system_clock::now() - start_time < test_duration) {
@@ -2052,8 +2090,10 @@ TEST_F(PgConcurrentCreateIndexTest, ConcurrentCreateIndex) {
     auto* ts1 = cluster_->tserver_daemons()[0];
     auto* ts2 = cluster_->tserver_daemons()[1];
     // Set the read buffer memory limit so that we can successfully establish a connection, but
-    // fail ANALYZEing a table with large primary keys.
-    ts2->AddExtraFlag("read_buffer_memory_limit", "4000000");
+    // fail ANALYZEing a table with large primary keys. The value must sit between the largest
+    // single message needed to open a connection (the relcache preload, ~4.5MB) and the ~7.2MB
+    // ANALYZE payload below; a connection cannot be established at all if it is under the former.
+    ts2->AddExtraFlag("read_buffer_memory_limit", "5000000");
     // Shutdown() is needed before calling Restart().
     ts2->Shutdown();
     ASSERT_OK(ts2->Restart());
@@ -2153,9 +2193,14 @@ class PgAnalyzeReadBufferLimitTest : public LibPqTestBase {
  protected:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
     options->extra_tserver_flags.push_back("--ysql_enable_auto_analyze=false");
-    // Set the read buffer memory limit low (around 4MB), but still high enough
-    // to successfully establish a connection.
-    options->extra_tserver_flags.push_back("--read_buffer_memory_limit=4000000");
+    // Set the read buffer memory limit low, but still high enough to successfully establish a
+    // connection. The value must sit between the largest single message needed to open a
+    // connection (the relcache preload, ~4.5MB) and the ~7.2MB ANALYZE payload each test below
+    // generates; a connection cannot be established at all if it is under the former.
+    options->extra_tserver_flags.push_back("--read_buffer_memory_limit=5000000");
+    // The LISTEN/NOTIFY bootstrap's yb_system relcache preload (~4.4MB) can run concurrently with
+    // the test's connect or ANALYZE, and together they exceed the limit, so one call is dropped.
+    options->extra_master_flags.push_back("--ysql_yb_enable_listen_notify=false");
   }
 };
 
@@ -2168,9 +2213,9 @@ TEST_F(PgAnalyzeReadBufferLimitTest, AnalyzeWithBigResponse) {
       .port = ts1->ysql_port(),
     }).Connect());
     ASSERT_OK(conn1.Execute("CREATE TABLE test (k INT PRIMARY KEY, v TEXT)"));
-    // With the default batch size the setup INSERT sends ~2.5MB write requests, which the 4MB read
-    // buffer limit can reject. A rejected call gets no response, so the backend would block on it
-    // until the RPC timeout.
+    // With the default batch size the setup INSERT sends ~2.5MB write requests; two in flight
+    // exceed the 5MB read buffer limit. A rejected call gets no response, so the backend would
+    // block on it until the RPC timeout.
     ASSERT_OK(conn1.Execute("SET ysql_session_max_batch_size = 512"));
     ASSERT_OK(conn1.Execute("INSERT INTO test SELECT s, repeat('abcdefg', 100) || '-' || s::TEXT "
                             "FROM generate_series(1, 10000) AS s"));
@@ -2187,8 +2232,11 @@ TEST_F(PgAnalyzeReadBufferLimitTest, AnalyzeWithBigRequest) {
       .port = ts1->ysql_port(),
     }).Connect());
     ASSERT_OK(conn1.Execute("CREATE TABLE test (k TEXT PRIMARY KEY)"));
+    // Two default-sized ~2.5MB write batches in flight exceed the 5MB read buffer limit.
+    ASSERT_OK(conn1.Execute("SET ysql_session_max_batch_size = 512"));
     ASSERT_OK(conn1.Execute("INSERT INTO test SELECT repeat('abcdefg', 100) || '-' || s::TEXT "
                             "FROM generate_series(1, 10000) AS s"));
+    ASSERT_OK(conn1.Execute("RESET ysql_session_max_batch_size"));
     ASSERT_OK(conn1.Execute("ANALYZE test"));
 }
 

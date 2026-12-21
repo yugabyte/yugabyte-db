@@ -32,6 +32,8 @@ import org.yb.client.YBClient;
 import org.yb.client.YBTable;
 import org.yb.master.MasterDdlOuterClass;
 import org.yb.minicluster.MiniYBClusterBuilder;
+import org.yb.util.BuildTypeUtil;
+import org.yb.util.ThrowingRunnable;
 
 import static org.yb.AssertionWrappers.*;
 
@@ -308,14 +310,27 @@ public abstract class BaseTablespaceTest extends BasePgSQLTest {
    * refreshes its tablespace info and sees the new placement.
    */
   void waitForTablePlacement(final String table, Tablespace tablespace) throws Exception {
-    TestUtils.waitFor(() -> {
+    waitForAssertion(() -> verifyTablePlacement(table, tablespace));
+  }
+
+  /**
+   * Retries check while it throws AssertionError. On timeout, rethrows the last AssertionError
+   * so that the mismatch is reported. Other exceptions propagate immediately.
+   */
+  void waitForAssertion(ThrowingRunnable check) throws Exception {
+    final long deadlineMs = System.currentTimeMillis() +
+        BuildTypeUtil.adjustTimeout(MASTER_LOAD_BALANCER_WAIT_TIME_MS);
+    while (true) {
       try {
-        verifyTablePlacement(table, tablespace);
-        return true;
+        check.run();
+        return;
       } catch (AssertionError e) {
-        return false;
+        if (System.currentTimeMillis() >= deadlineMs) {
+          throw e;
+        }
       }
-    }, MASTER_LOAD_BALANCER_WAIT_TIME_MS);
+      Thread.sleep(1000);
+    }
   }
 
   private void verifyTabletPlacement(LocatedTablet tablet, Tablespace tablespace) {

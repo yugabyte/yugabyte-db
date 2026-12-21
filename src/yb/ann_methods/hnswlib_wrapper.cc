@@ -15,7 +15,6 @@
 
 #include <cmath>
 #include <memory>
-#include <mutex>
 #include <queue>
 #include <tuple>
 #include <utility>
@@ -41,16 +40,16 @@
 #include "yb/ann_methods/index_memory_consumption.h"
 
 #include "yb/vector_index/distance.h"
+#include "yb/vector_index/float_distance.h"
 #include "yb/vector_index/index_wrapper_base.h"
+#include "yb/vector_index/hnswlib_float_distance_space.h"
 #include "yb/vector_index/hnswlib_include.h"
-#include "yb/vector_index/usearch_include_wrapper_internal.h"
 #include "yb/vector_index/vector_index_if.h"
 #include "yb/vector_index/vector_payload_map.h"
 
 namespace yb::ann_methods {
 
 using hnswlib::Stats;
-using vector_index::CoordinateTypeTraits;
 using vector_index::DistanceKind;
 using vector_index::HNSWOptions;
 using vector_index::IndexWrapperBase;
@@ -86,99 +85,9 @@ class HnswlibVectorFilter : public hnswlib::BaseFilterFunctor<VectorId> {
   vector_index::VectorIdFilterAdapter adapter_;
 };
 
-template <vector_index::CoordinateScalarType CoordinateType, ValidDistanceResultType DistanceResult,
-          unum::usearch::metric_kind_t kMetricKind>
-class YbSpace : public hnswlib::SpaceInterface<DistanceResult> {
- public:
-  explicit YbSpace(size_t dim)
-      : metric_(dim, kMetricKind, unum::usearch::scalar_kind<CoordinateType>()),
-        data_size_(dim * sizeof(CoordinateType)) {
-  }
-
-  size_t get_data_size() override {
-    return data_size_;
-  }
-
-  hnswlib::DISTFUNC<DistanceResult> get_dist_func() override {
-    return &DistFunc;
-  }
-
-  void* get_dist_func_param() override {
-    return &metric_;
-  }
-
- private:
-  static DistanceResult DistFunc(const void* lhs, const void* rhs, const void* arg) {
-    auto& metric = *static_cast<const unum::usearch::metric_punned_t*>(arg);
-    return metric(pointer_cast<const unum::usearch::byte_t*>(lhs),
-                  pointer_cast<const unum::usearch::byte_t*>(rhs));
-  }
-
-  unum::usearch::metric_punned_t metric_;
-  size_t data_size_;
-};
-
-template <vector_index::CoordinateScalarType CoordinateType, ValidDistanceResultType DistanceResult>
-Result<std::shared_ptr<hnswlib::SpaceInterface<DistanceResult>>> CreateSpace(
-    const HNSWOptions& options) {
-  switch (options.distance_kind) {
-    case DistanceKind::kL2Squared: {
-      if constexpr (std::is_same<CoordinateType, float>::value) {
-        return std::make_shared<hnswlib::L2Space>(options.dimensions);
-      } else if constexpr (std::is_same<CoordinateType, uint8_t>::value) {
-        return std::make_shared<hnswlib::L2SpaceI>(options.dimensions);
-      } else {
-        // Actually underlying code does not compile, because CoordinateTypeTraits does not have
-        // Kind. So when we instantiate CreateSpace with unsupported coordiate type build will fail.
-        return STATUS_FORMAT(
-            InvalidArgument,
-            "Unsupported combination of distance type and vector type: $0 and $1",
-            options.distance_kind, CoordinateTypeTraits<CoordinateType>::Kind());
-      }
-    }
-    case DistanceKind::kInnerProduct:
-      if constexpr (std::is_same<CoordinateType, float>::value) {
-        return std::make_shared<hnswlib::InnerProductSpace>(options.dimensions);
-      } else {
-        return std::make_shared<YbSpace<
-            CoordinateType, DistanceResult, unum::usearch::metric_kind_t::ip_k>>(
-                options.dimensions);
-      }
-    case DistanceKind::kCosine:
-      return std::make_shared<YbSpace<
-          CoordinateType, DistanceResult, unum::usearch::metric_kind_t::cos_k>>(options.dimensions);
-  }
-
-  return STATUS_FORMAT(
-      InvalidArgument, "Unsupported distance type for Hnswlib: $0", options.distance_kind);
+vector_index::FloatDistance MakeFloatDistance(const HNSWOptions& options) {
+  return vector_index::FloatDistance(options.distance_kind, options.dimensions);
 }
-
-namespace {
-
-void LogDistFunction(hnswlib::DISTFUNC<float> ptr) {
-#define CHECK_LOG_AND_RETURN(fname) \
-  if (ptr == hnswlib::fname) { \
-    LOG(INFO) << "Hnswlib distance function: " << BOOST_PP_STRINGIZE(fname); \
-    return; \
-  }
-  CHECK_LOG_AND_RETURN(L2Sqr);
-  CHECK_LOG_AND_RETURN(InnerProductDistance);
-  #if defined(__x86_64__) || defined(_M_X64)
-  CHECK_LOG_AND_RETURN(L2SqrSIMD16ExtAVX512);
-  CHECK_LOG_AND_RETURN(L2SqrSIMD16ExtAVX);
-  CHECK_LOG_AND_RETURN(L2SqrSIMD4Ext);
-  CHECK_LOG_AND_RETURN(L2SqrSIMD16ExtResiduals);
-  CHECK_LOG_AND_RETURN(L2SqrSIMD4ExtResiduals);
-  CHECK_LOG_AND_RETURN(InnerProductDistanceSIMD16ExtAVX512);
-  CHECK_LOG_AND_RETURN(InnerProductDistanceSIMD16ExtAVX);
-  CHECK_LOG_AND_RETURN(InnerProductDistanceSIMD4ExtAVX);
-  CHECK_LOG_AND_RETURN(InnerProductDistanceSIMD16ExtResiduals);
-  CHECK_LOG_AND_RETURN(InnerProductDistanceSIMD4ExtResiduals);
-  #endif
-  LOG(INFO) << "Unknown hnswlib distance function: " << reinterpret_cast<void*>(ptr);
-}
-
-} // namespace
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 class HnswlibIndex :
@@ -197,16 +106,12 @@ class HnswlibIndex :
       std::shared_ptr<hnswlib::SpaceInterface<DistanceResult>> space,
       vector_index::StoreVectorPayload store_vector_payload,
       vector_index::VectorTenantExtractor tenant_extractor)
-      : Base(store_vector_payload),
+      : Base(store_vector_payload, mem_tracker),
         block_cache_(block_cache),
         options_(options),
         space_(std::move(space)),
         tenant_extractor_(std::move(tenant_extractor)) {
     consumption_.Init(mem_tracker);
-    static std::once_flag once_flag;
-    std::call_once(once_flag, [func = space_->get_dist_func()]() {
-      LogDistFunction(func);
-    });
   }
 
   std::unique_ptr<vector_index::VectorIndexIterator<Vector>> CreateIterator() const override {
@@ -319,9 +224,10 @@ class HnswlibIndex :
         options_.dimensions * sizeof(Scalar));
   }
 
-  Result<VectorIndexIfPtr<Vector, DistanceResult>> DoSaveIndex(const std::string& path) {
+  Result<VectorIndexIfPtr<Vector, DistanceResult>> DoSaveIndex(
+      const std::string& path, std::span<const vector_index::VectorLSMDeletion> deletions) {
     return ImportYbHnsw<Vector, DistanceResult>(
-        *hnsw_, path, block_cache_, options_, this->payloads());
+        *hnsw_, path, block_cache_, MakeFloatDistance(options_), this->payloads(), deletions);
   }
 
   Status DoLoadIndex(const std::string& path, size_t) {
@@ -337,13 +243,22 @@ class HnswlibIndex :
       const Vector& query_vector, const SearchOptions& options) const {
     SCHECK(tenant_extractor_ || options.tenant.empty(), InvalidArgument,
            "Tenant search of a vector index without tenants");
+    SCHECK(!tenant_extractor_ || !options.tenant.empty(), InvalidArgument,
+           "Search of a vector index with tenants without a tenant");
     std::vector<VectorWithDistance<DistanceResult>> result;
-    HnswlibVectorFilter filter(options.filter, this->payloads());
+    // Without a filter hnswlib neither reads payloads nor checks candidates.
+    std::optional<HnswlibVectorFilter> filter;
+    if (options.filter) {
+      filter.emplace(options.filter, this->payloads());
+    }
+    auto* filter_ptr = filter ? &*filter : nullptr;
     auto tmp_result = tenant_extractor_
-        ? SearchTenants(query_vector, options, &filter)
+        ? SearchTenant(query_vector, options, filter_ptr)
         : hnsw_->searchKnnCloserFirst(
-              query_vector.data(), options.max_num_results, &filter, options.ef);
-    RETURN_NOT_OK(filter.status());
+              query_vector.data(), options.max_num_results, filter_ptr, options.ef);
+    if (filter) {
+      RETURN_NOT_OK(filter->status());
+    }
     result.reserve(tmp_result.size());
     const auto* payloads = this->payloads();
     for (const auto& [distance, vector_id, internal_id] : tmp_result) {
@@ -362,31 +277,14 @@ class HnswlibIndex :
         NotSupported, "Hnswlib wrapper currently does not allow retriving vectors by id");
   }
 
-  // Tenants are separate graph clusters, so a search without a tenant searches every cluster.
-  // TODO(#36087): DocDB passes no tenant yet, so a search of an index with tenants searches every
-  // tenant cluster, one at a time.
   // Returns results closer first.
-  std::vector<std::tuple<DistanceResult, VectorId, hnswlib::tableint>> SearchTenants(
+  std::vector<std::tuple<DistanceResult, VectorId, hnswlib::tableint>> SearchTenant(
       const Vector& query_vector, const SearchOptions& options,
       HnswlibVectorFilter* filter) const {
     // Further first.
-    std::priority_queue<std::tuple<DistanceResult, VectorId, hnswlib::tableint>> top;
-    if (!options.tenant.empty()) {
-      top = hnsw_->searchTenantKnn(
-          query_vector.data(), options.max_num_results, options.tenant.AsStringView(), filter,
-          options.ef);
-    } else {
-      for (auto entry : hnsw_->getTenantEntries()) {
-        auto tenant_top = hnsw_->searchKnnFrom(
-            query_vector.data(), options.max_num_results, filter, options.ef, entry);
-        for (; !tenant_top.empty(); tenant_top.pop()) {
-          top.push(tenant_top.top());
-          if (top.size() > options.max_num_results) {
-            top.pop();
-          }
-        }
-      }
-    }
+    auto top = hnsw_->searchTenantKnn(
+        query_vector.data(), options.max_num_results, options.tenant.AsStringView(), filter,
+        options.ef);
     std::vector<std::tuple<DistanceResult, VectorId, hnswlib::tableint>> result(top.size());
     for (auto it = result.rbegin(); it != result.rend(); ++it, top.pop()) {
       *it = top.top();
@@ -512,11 +410,14 @@ class HnswlibIndexTraits :
   using Scalar = typename Vector::value_type;
   using HNSWImpl = typename HnswlibIndex<Vector, DistanceResult>::HNSWImpl;
 
+  // HnswlibFloatDistanceSpace supports only float.
+  static_assert(std::is_same_v<Scalar, float> && std::is_same_v<DistanceResult, float>);
+
   vector_index::VectorIndexIfPtr<Vector, DistanceResult> Create(
       vector_index::FactoryMode mode,
       vector_index::StoreVectorPayload store_vector_payload) const override {
     if (mode == vector_index::FactoryMode::kLoad) {
-      return CreateYbHnsw<Vector, DistanceResult>(block_cache_, options_);
+      return CreateYbHnsw<Vector, DistanceResult>(block_cache_, MakeFloatDistance(options_));
     }
     return std::make_shared<HnswlibIndex<Vector, DistanceResult>>(
         block_cache_, options_, mem_tracker_, space_, store_vector_payload, tenant_extractor_);
@@ -532,6 +433,10 @@ class HnswlibIndexTraits :
         options_.dimensions * sizeof(Scalar));
   }
 
+  const vector_index::VectorTenantExtractor& tenant_extractor() const override {
+    return tenant_extractor_;
+  }
+
  private:
   // Only CreateHnswlibIndexTraits is allowed to instantiate this class, since Init must be
   // called after construction.
@@ -543,7 +448,8 @@ class HnswlibIndexTraits :
   }
 
   Status Init() {
-    space_ = VERIFY_RESULT((CreateSpace<Scalar, DistanceResult>(options_)));
+    space_ = std::make_shared<vector_index::HnswlibFloatDistanceSpace>(
+        options_.distance_kind, options_.dimensions);
     return Status::OK();
   }
 

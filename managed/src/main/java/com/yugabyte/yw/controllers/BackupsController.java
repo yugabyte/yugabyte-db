@@ -45,7 +45,6 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.common.YbaApi;
 import com.yugabyte.yw.models.common.YbaApi.YbaApiVisibility;
 import com.yugabyte.yw.models.configs.CustomerConfig;
-import com.yugabyte.yw.models.configs.CustomerConfig.ConfigState;
 import com.yugabyte.yw.models.configs.CustomerConfig.ConfigType;
 import com.yugabyte.yw.models.extended.UserWithFeatures;
 import com.yugabyte.yw.models.filters.BackupFilter;
@@ -364,6 +363,8 @@ public class BackupsController extends AuthenticatedController {
     BackupScheduleTaskParams taskParams =
         UniverseControllerRequestBinder.bindFormDataToUpgradeTaskParams(
             request, BackupScheduleTaskParams.class, universe.getUniverseUUID(), runtimeConfGetter);
+    // Only the v2 create sets these; a v1 body must not.
+    taskParams.clearV2CreateParams();
     taskParams.setCustomerUUID(customer.getUuid());
     // Later steps of the task read the customer from the schedule params; take it from the URL.
     requestParams.customerUUID = customer.getUuid();
@@ -456,7 +457,7 @@ public class BackupsController extends AuthenticatedController {
 
     CustomerConfig customerConfig =
         customerConfigService.getOrBadRequest(customerUUID, taskParams.storageConfigUUID);
-    if (!customerConfig.getState().equals(ConfigState.Active)) {
+    if (!customerConfig.isActive()) {
       throw new PlatformServiceException(
           BAD_REQUEST, "Cannot create backup as config is queued for deletion.");
     }
@@ -905,7 +906,7 @@ public class BackupsController extends AuthenticatedController {
       UUID customerUUID, UUID backupUUID, EditBackupParams taskParams) {
     Backup backup = Backup.getOrBadRequest(customerUUID, backupUUID);
     CustomerConfig existingConfig = CustomerConfig.get(customerUUID, backup.getStorageConfigUUID());
-    if (existingConfig != null && existingConfig.getState().equals(ConfigState.Active)) {
+    if (existingConfig != null && existingConfig.isActive()) {
       throw new PlatformServiceException(
           BAD_REQUEST, "Active storage config is already assigned to the backup");
     }
@@ -917,7 +918,7 @@ public class BackupsController extends AuthenticatedController {
           "Cannot assign " + newConfig.getType() + " type config in place of Storage Config");
     }
 
-    if (!newConfig.getState().equals(ConfigState.Active)) {
+    if (!newConfig.isActive()) {
       throw new PlatformServiceException(
           BAD_REQUEST, "Cannot assign storage config which is not in Active state");
     }

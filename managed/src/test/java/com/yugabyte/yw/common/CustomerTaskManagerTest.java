@@ -40,12 +40,14 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.PrevYBSoftwareConfig;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.SoftwareUpgradeState;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeOption;
+import com.yugabyte.yw.models.ContinuousBackupConfig;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.ScheduleTask;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.XClusterConfig;
+import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.helpers.StateTransitionDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.helpers.YBAError;
@@ -58,6 +60,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashSet;
@@ -579,6 +582,50 @@ public class CustomerTaskManagerTest extends FakeDBApplication {
   }
 
   @Test
+  public void testDeletesStorageConfigsBeingValidated() {
+    // Created through v2: their ValidateStorageConfig task didn't survive the restart.
+    CustomerConfig validating = ModelFactory.createNfsStorageConfig(customer, "validating");
+    validating.setState(CustomerConfig.ConfigState.Validating);
+    validating.update();
+    Customer other = ModelFactory.testCustomer("other-customer");
+    CustomerConfig otherValidating = ModelFactory.createNfsStorageConfig(other, "validating");
+    otherValidating.setState(CustomerConfig.ConfigState.Validating);
+    otherValidating.update();
+    CustomerConfig active = ModelFactory.createNfsStorageConfig(customer, "active");
+    CustomerConfig queued = ModelFactory.createNfsStorageConfig(customer, "queued");
+    queued.setState(CustomerConfig.ConfigState.QueuedForDeletion);
+    queued.update();
+
+    taskManager.handleAllPendingTasks();
+
+    assertNull(CustomerConfig.get(customer.getUuid(), validating.getConfigUUID()));
+    assertNull(CustomerConfig.get(other.getUuid(), otherValidating.getConfigUUID()));
+    assertNotNull(CustomerConfig.get(customer.getUuid(), active.getConfigUUID()));
+    assertEquals(
+        CustomerConfig.ConfigState.QueuedForDeletion,
+        CustomerConfig.get(customer.getUuid(), queued.getConfigUUID()).getState());
+  }
+
+  @Test
+  public void testConfigThatFailsToDeleteKeepsTheOthers() {
+    // Created before continuous backup refused configs being validated: its foreign key keeps
+    // the config from being deleted.
+    CustomerConfig referenced = ModelFactory.createNfsStorageConfig(customer, "referenced");
+    referenced.setState(CustomerConfig.ConfigState.Validating);
+    referenced.update();
+    ContinuousBackupConfig.create(
+        referenced.getConfigUUID(), 1, com.yugabyte.yw.models.helpers.TimeUnit.HOURS, 1, "dir");
+    CustomerConfig other = ModelFactory.createNfsStorageConfig(customer, "other");
+    other.setState(CustomerConfig.ConfigState.Validating);
+    other.update();
+
+    taskManager.handleAllPendingTasks();
+
+    assertNotNull(CustomerConfig.get(customer.getUuid(), referenced.getConfigUUID()));
+    assertNull(CustomerConfig.get(customer.getUuid(), other.getConfigUUID()));
+  }
+
+  @Test
   public void testIncompleteYbaBackupTaskFailsOnRestartWithoutRestore() {
     // Without a preceding restore, an incomplete backup task is a genuine crash and must
     // keep the "Platform restarted" failure.
@@ -1089,6 +1136,36 @@ public class CustomerTaskManagerTest extends FakeDBApplication {
   }
 
   @Test
+  public void testIsXClusterTaskRetryableWithDestroyedUniverse() {
+    // A destroyed universe leaves a null source/target reference on the xCluster config. The
+    // retryability check runs for every failed xCluster task in the task list, so it must not
+    // throw for such a config.
+    UUID taskUuid = UUID.randomUUID();
+    universe =
+        Universe.saveDetails(
+            ModelFactory.createUniverse(customer.getId()).getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              details.updatingTaskUUID = taskUuid;
+              u.setUniverseDetails(details);
+            });
+
+    XClusterConfig sourceDestroyed = new XClusterConfig();
+    sourceDestroyed.setSourceUniverseUUID(null);
+    sourceDestroyed.setTargetUniverseUUID(universe.getUniverseUUID());
+    assertTrue(CustomerTaskManager.isXClusterTaskRetryable(taskUuid, sourceDestroyed));
+    assertFalse(CustomerTaskManager.isXClusterTaskRetryable(UUID.randomUUID(), sourceDestroyed));
+
+    XClusterConfig targetDestroyed = new XClusterConfig();
+    targetDestroyed.setSourceUniverseUUID(universe.getUniverseUUID());
+    targetDestroyed.setTargetUniverseUUID(null);
+    assertTrue(CustomerTaskManager.isXClusterTaskRetryable(taskUuid, targetDestroyed));
+
+    XClusterConfig bothDestroyed = new XClusterConfig();
+    assertFalse(CustomerTaskManager.isXClusterTaskRetryable(taskUuid, bothDestroyed));
+  }
+
+  @Test
   public void testRollbackAddNodeCarriesRootOriginalTaskUUID() {
     mutableConfigFactory.globalRuntimeConf().setValue("yb.task.allow_add_node_rollback", "true");
     universe =
@@ -1162,6 +1239,24 @@ public class CustomerTaskManagerTest extends FakeDBApplication {
     assertNotNull(computers.get(TaskType.EditKubernetesUniverse));
     assertNotNull(computers.get(TaskType.AddNodeToUniverse));
     assertNull(computers.get(TaskType.CreateUniverse));
+  }
+
+  @Test
+  public void testEveryRollbackableTaskTypeHasRollbackComputer() {
+    // @CanRollback is inherited from superclasses, so a subclass of a rollbackable task is also
+    // rollbackable unless it opts out. Without a computer, listing shows Rollback and submit
+    // returns 500 (PLAT-23944).
+    Injector guiceInjector = app.injector().instanceOf(Injector.class);
+    Map<TaskType, TaskRollbackComputer> computers =
+        guiceInjector.getInstance(
+            Key.get(new TypeLiteral<Map<TaskType, TaskRollbackComputer>>() {}));
+    List<TaskType> missing =
+        Arrays.stream(TaskType.values())
+            .filter(t -> t.getTaskClass() != null)
+            .filter(Commissioner::canTaskTypeRollback)
+            .filter(t -> !computers.containsKey(t))
+            .collect(Collectors.toList());
+    assertEquals(Collections.emptyList(), missing);
   }
 
   @Test

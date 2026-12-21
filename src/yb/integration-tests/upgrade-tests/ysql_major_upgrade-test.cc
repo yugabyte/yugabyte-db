@@ -38,6 +38,7 @@ class YsqlMajorUpgradeTest : public YsqlMajorUpgradeTestBase {
   constexpr static auto kYugabyte = "yugabyte";
   constexpr static auto kPostgres = "postgres";
   constexpr static auto kSystemPlatform = "system_platform";
+  constexpr static auto kYbSystem = "yb_system";
 
   // Stops the tserver running on the yb-master leader node.
   // The tserver must be restarted before the test completes for it to succeed the shutdown in the
@@ -106,8 +107,12 @@ class YsqlMajorUpgradeTest : public YsqlMajorUpgradeTestBase {
   }
 };
 
-TEST_F(YsqlMajorUpgradeTest, CheckVersion) {
+INSTANTIATE_YSQL_MAJOR_UPGRADE_TEST_SUITE(YsqlMajorUpgradeTest);
+
+TEST_P(YsqlMajorUpgradeTest, CheckVersion) {
   const auto kSelectVersion = "SELECT version()";
+  const auto kOldCatalogVersion = "catalog_version: 15";
+  const auto kNewCatalogVersion = "catalog_version: 19";
   {
     auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
     auto version = ASSERT_RESULT(conn.FetchRowAsString(kSelectVersion));
@@ -115,7 +120,7 @@ TEST_F(YsqlMajorUpgradeTest, CheckVersion) {
   }
 
   auto ysql_catalog_config = ASSERT_RESULT(DumpYsqlCatalogConfig());
-  ASSERT_STR_NOT_CONTAINS(ysql_catalog_config, "catalog_version");
+  ASSERT_STR_CONTAINS(ysql_catalog_config, kOldCatalogVersion);
 
   ASSERT_OK(UpgradeClusterToMixedMode());
 
@@ -130,7 +135,7 @@ TEST_F(YsqlMajorUpgradeTest, CheckVersion) {
     ASSERT_STR_CONTAINS(version, old_version_info().version);
   }
   ysql_catalog_config = ASSERT_RESULT(DumpYsqlCatalogConfig());
-  ASSERT_STR_NOT_CONTAINS(ysql_catalog_config, "catalog_version");
+  ASSERT_STR_CONTAINS(ysql_catalog_config, kOldCatalogVersion);
 
   // We should not be allowed to finalize before upgrading all tservers.
   ASSERT_NOK_STR_CONTAINS(
@@ -156,12 +161,12 @@ TEST_F(YsqlMajorUpgradeTest, CheckVersion) {
   }
 
   ysql_catalog_config = ASSERT_RESULT(DumpYsqlCatalogConfig());
-  ASSERT_STR_CONTAINS(ysql_catalog_config, "catalog_version: 15");
+  ASSERT_STR_CONTAINS(ysql_catalog_config, kNewCatalogVersion);
 }
 
-TEST_F(YsqlMajorUpgradeTest, SimpleTableUpgrade) { ASSERT_OK(TestUpgradeWithSimpleTable()); }
+TEST_P(YsqlMajorUpgradeTest, SimpleTableUpgrade) { ASSERT_OK(TestUpgradeWithSimpleTable()); }
 
-TEST_F(YsqlMajorUpgradeTest, SimpleTableRollback) {
+TEST_P(YsqlMajorUpgradeTest, SimpleTableRollback) {
   ASSERT_OK(TestRollbackWithSimpleTable());
 
 // Disabled the re-upgrade step on debug builds because it times out.
@@ -172,7 +177,28 @@ TEST_F(YsqlMajorUpgradeTest, SimpleTableRollback) {
 #endif
 }
 
-TEST_F(YsqlMajorUpgradeTest, BackslashD) {
+// The catalog upgrade connects as yugabyte and replays each role's stored, pre-hashed password:
+// yugabyte's is its own change, app_user's is not. Binary upgrade must load both even when the
+// masters give that session a password reuse window, and both are recorded in the history.
+TEST_P(YsqlMajorUpgradeTest, PrehashedPasswordWithReuseWindow) {
+  ASSERT_OK(ExecuteStatements(
+      {"ALTER ROLE yugabyte PASSWORD 'yb_pw_one'",
+       "CREATE ROLE app_user LOGIN PASSWORD 'app_pw_one'"}));
+  for (auto* master : cluster_->master_daemons()) {
+    master->AddExtraFlag("ysql_pg_conf_csv", "yb_password_reuse_history=3");
+  }
+
+  ASSERT_OK(UpgradeClusterToMixedMode());
+  ASSERT_OK(FinalizeUpgradeFromMixedMode());
+
+  auto conn = ASSERT_RESULT(CreateConnToTs(kAnyTserver));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRows<std::string>(
+                "SELECT pwdhstrole::regrole::text FROM pg_yb_password_history "
+                "WHERE pwdhstrole IN ('yugabyte'::regrole, 'app_user'::regrole) ORDER BY 1")),
+            (std::vector<std::string>{"app_user", "yugabyte"}));
+}
+
+TEST_P(YsqlMajorUpgradeTest, BackslashD) {
   ASSERT_OK(ExecuteStatement("CREATE TABLE t (a INT)"));
   static const auto kBackslashD = "\\d";
   static const auto kExpectedResult =
@@ -199,7 +225,7 @@ TEST_F(YsqlMajorUpgradeTest, BackslashD) {
   ASSERT_EQ(result, kExpectedResult);
 }
 
-TEST_F(YsqlMajorUpgradeTest, CreateTableOf) {
+TEST_P(YsqlMajorUpgradeTest, CreateTableOf) {
   static const auto t1 = "t1_pg11";
   static const auto t2 = "t2_pg11";
   static const auto t3 = "t3_pg15";
@@ -255,7 +281,7 @@ TEST_F(YsqlMajorUpgradeTest, CreateTableOf) {
   ASSERT_NO_FATALS(check_tables(kAnyTserver));
 }
 
-TEST_F(YsqlMajorUpgradeTest, Comments) {
+TEST_P(YsqlMajorUpgradeTest, Comments) {
   const auto kPg11DatabaseComment = "PG11: [db] I came first!";
   const auto kPg11TableComment = "PG11: [table] I came first!";
   ASSERT_OK(ExecuteStatements(
@@ -313,7 +339,7 @@ TEST_F(YsqlMajorUpgradeTest, Comments) {
   }
 }
 
-TEST_F(YsqlMajorUpgradeTest, Schemas) {
+TEST_P(YsqlMajorUpgradeTest, Schemas) {
   const auto kSchemaA = "schema_a";
   const auto kSchemaB = "schema_b";
   const auto kPublic = "public";
@@ -406,7 +432,7 @@ TEST_F(YsqlMajorUpgradeTest, Schemas) {
   }
 }
 
-TEST_F(YsqlMajorUpgradeTest, YB_RELEASE_ONLY_TEST(MultipleDatabases)) {
+TEST_P(YsqlMajorUpgradeTest, YB_RELEASE_ONLY_TEST(MultipleDatabases)) {
   /* Cases:
    * - We support creating / altering databases to disallow connections - but neither YB nor PG
    *   support upgrading those databases. That is tested by DatabaseWithDisallowedConnections below.
@@ -515,7 +541,7 @@ TEST_F(YsqlMajorUpgradeTest, YB_RELEASE_ONLY_TEST(MultipleDatabases)) {
                                    const std::optional<size_t> ts_id, const int count) {
     int db_number = 0;
     for (const auto& [db_name, db_info] : dbs) {
-      if (db_name.starts_with("template"))
+      if (db_name.starts_with("template") || db_name == kYbSystem)
         continue;
 
       auto conn = ASSERT_RESULT(cluster_->ConnectToDB(db_name, ts_id));
@@ -584,12 +610,15 @@ TEST_F(YsqlMajorUpgradeTest, YB_RELEASE_ONLY_TEST(MultipleDatabases)) {
 
   ASSERT_OK(FinalizeUpgradeFromMixedMode());
 
+  // The bootstrap is suppressed during the upgrade, so yb_system appears only at finalize.
+  db_map[kYbSystem] = DbInfo();
+
   ASSERT_NO_FATALS(check_dbs(kAnyTserver));
 
   ASSERT_NO_FATALS(add_row_check_rows(db_map, kAnyTserver, ++inserted_row_count));
 }
 
-TEST_F(YsqlMajorUpgradeTest, DatabaseWithDisallowedConnections) {
+TEST_P(YsqlMajorUpgradeTest, DatabaseWithDisallowedConnections) {
   static const auto kDatabaseDisallowedConnections = "db_with_disallowed_connections";
 
   ASSERT_OK(ExecuteStatement(Format("CREATE DATABASE $0 WITH ALLOW_CONNECTIONS = FALSE",
@@ -608,7 +637,7 @@ TEST_F(YsqlMajorUpgradeTest, DatabaseWithDisallowedConnections) {
                           "pg_upgrade' terminated with non-zero exit status");
 }
 
-TEST_F(YsqlMajorUpgradeTest, Template1) {
+TEST_P(YsqlMajorUpgradeTest, Template1) {
   /*
    * The following statements are extracted from gram.y as CREATE statements that are allowed to run
    * in template1. They are broken into multiple lists:
@@ -797,7 +826,7 @@ TEST_F(YsqlMajorUpgradeTest, Template1) {
   }
 }
 
-TEST_F(YsqlMajorUpgradeTest, FunctionWithSemicolons) {
+TEST_P(YsqlMajorUpgradeTest, FunctionWithSemicolons) {
   {
     auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
     ASSERT_OK(conn.Execute(R"(CREATE FUNCTION pg11_function() RETURNS text AS $$
@@ -825,7 +854,7 @@ TEST_F(YsqlMajorUpgradeTest, FunctionWithSemicolons) {
   }
 }
 
-TEST_F(YsqlMajorUpgradeTest, Matviews) {
+TEST_P(YsqlMajorUpgradeTest, Matviews) {
   ASSERT_OK(ExecuteStatements(
     {"CREATE TABLE t (v INT)",
       "INSERT INTO t VALUES (1),(2),(3)",
@@ -852,7 +881,7 @@ TEST_F(YsqlMajorUpgradeTest, Matviews) {
   ASSERT_VECTORS_EQ(result, (decltype(result){1, 2, 3, 4, 5, 6, 7}));
 }
 
-TEST_F(YsqlMajorUpgradeTest, PartitionedTables) {
+TEST_P(YsqlMajorUpgradeTest, PartitionedTables) {
   // Set up partitioned tables
   ASSERT_OK(ExecuteStatements({
     "CREATE TABLE t_r (v INT, z TEXT, PRIMARY KEY(v ASC)) PARTITION BY RANGE (v)",
@@ -1029,7 +1058,7 @@ TEST_F(YsqlMajorUpgradeTest, PartitionedTables) {
   }
 }
 
-TEST_F(YsqlMajorUpgradeTest, ColocatedTables) {
+TEST_P(YsqlMajorUpgradeTest, ColocatedTables) {
   ASSERT_OK(ExecuteStatement("CREATE DATABASE colo WITH COLOCATION = true"));
   {
     auto conn = ASSERT_RESULT(cluster_->ConnectToDB("colo"));
@@ -1076,7 +1105,7 @@ TEST_F(YsqlMajorUpgradeTest, ColocatedTables) {
   }
 }
 
-TEST_F(YsqlMajorUpgradeTest, Tablegroup) {
+TEST_P(YsqlMajorUpgradeTest, Tablegroup) {
   ASSERT_OK(ExecuteStatements({
     "CREATE USER user_1",
     "GRANT CREATE ON SCHEMA public TO user_1",
@@ -1093,12 +1122,192 @@ TEST_F(YsqlMajorUpgradeTest, Tablegroup) {
   {
     auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
     ASSERT_OK(conn.Execute("CREATE USER user_2"));  // While user is yugabyte
+    ASSERT_OK(conn.Execute("GRANT CREATE ON SCHEMA public TO user_2"));
     ASSERT_OK(conn.Execute("SET ROLE user_1"));
     ASSERT_OK(conn.Execute("CREATE TABLE e2(i text) TABLEGROUP test_grant"));
     ASSERT_OK(conn.Execute("SET ROLE user_2"));
     ASSERT_NOK_STR_CONTAINS(
         conn.Execute("CREATE TABLE e3(i text) TABLEGROUP test_grant"),
         "permission denied for tablegroup test_grant");
+  }
+}
+
+namespace {
+
+Result<std::string> TablegroupNameForRel(pgwrapper::PGConn& conn, const std::string& relname) {
+  return conn.FetchRow<std::string>(Format(
+      "SELECT grpname FROM pg_yb_tablegroup WHERE oid = "
+      "(SELECT tablegroup_oid FROM yb_table_properties('$0'::regclass))",
+      relname));
+}
+
+Result<PgOid> TablegroupOidForRel(pgwrapper::PGConn& conn, const std::string& relname) {
+  return conn.FetchRow<pgwrapper::PGOid>(
+      Format("SELECT tablegroup_oid FROM yb_table_properties('$0'::regclass)", relname));
+}
+
+}  // namespace
+
+// Colocated tables-with-tablespaces (and restore naming) need the feature on old and new binaries.
+class YsqlMajorUpgradeColocatedTablespacesTest : public YsqlMajorUpgradeTest {
+ public:
+  void SetUpOptions(ExternalMiniClusterOptions& opts) override {
+    // Old name on 2024.2; undef-ok across versions.
+    AddUnDefOkAndSetFlag(
+        opts.extra_master_flags, "ysql_enable_colocated_tables_with_tablespaces", "true");
+    AddUnDefOkAndSetFlag(
+        opts.extra_master_flags, "ysql_yb_enable_colocated_tables_with_tablespaces", "true");
+
+    // Old name on 2024.2; undef-ok across versions.
+    AddUnDefOkAndSetFlag(
+        opts.extra_tserver_flags, "ysql_enable_colocated_tables_with_tablespaces", "true");
+    AddUnDefOkAndSetFlag(
+        opts.extra_tserver_flags, "ysql_yb_enable_colocated_tables_with_tablespaces", "true");
+    YsqlMajorUpgradeTest::SetUpOptions(opts);
+  }
+};
+
+INSTANTIATE_YSQL_MAJOR_UPGRADE_TEST_SUITE(YsqlMajorUpgradeColocatedTablespacesTest);
+
+// Colocated DB whose tables live in colocation_restore_* (as after restore without tablespaces)
+// must keep those tablegroups and OIDs across YSQL major upgrade.
+TEST_P(YsqlMajorUpgradeColocatedTablespacesTest, ColocatedRestoreTablegroups) {
+  constexpr auto kDbName = "restore_colocated_db";
+  // OIDs above FirstNormalObjectId; distinct from whatever default already has.
+  constexpr uint32_t kTgOid1 = 21001;
+  constexpr uint32_t kTgOid2 = 21002;
+  constexpr uint32_t kDefaultTgOid = 21003;
+
+  ASSERT_OK(ExecuteStatement(Format("CREATE DATABASE $0 WITH COLOCATION = true", kDbName)));
+  {
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
+    // Emulate restore-without-tablespaces: only that path creates colocation_restore_* groups
+    // (via set_next below). The upgrade under test then must keep them.
+    ASSERT_OK(conn.Execute("SET yb_binary_restore = true"));
+
+    // Under yb_binary_restore, CREATE TABLE needs next pg_type + array OIDs.
+    uint32_t next_type_oid = 23000;
+    auto set_next_table_type_oids = [&]() -> Status {
+      RETURN_NOT_OK(conn.FetchFormat(
+          "SELECT binary_upgrade_set_next_pg_type_oid($0)", next_type_oid++));
+      RETURN_NOT_OK(conn.FetchFormat(
+          "SELECT binary_upgrade_set_next_array_pg_type_oid($0)", next_type_oid++));
+      return Status::OK();
+    };
+
+    // Non-default restore group + secondary index pinned to the same OID.
+    ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kTgOid1));
+    ASSERT_OK(set_next_table_type_oids());
+    ASSERT_OK(conn.Execute("CREATE TABLE t1 (k int PRIMARY KEY, v int)"));
+    ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kTgOid1));
+    ASSERT_OK(conn.Execute("CREATE INDEX t1_v_idx ON t1 (v)"));
+
+    // Second restore group.
+    ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kTgOid2));
+    ASSERT_OK(set_next_table_type_oids());
+    ASSERT_OK(conn.Execute("CREATE TABLE t2 (k int PRIMARY KEY, v int)"));
+
+    // Default with preserved OID.
+    ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kDefaultTgOid));
+    ASSERT_OK(conn.Fetch("SELECT binary_upgrade_set_next_tablegroup_default(true)"));
+    ASSERT_OK(set_next_table_type_oids());
+    ASSERT_OK(conn.Execute("CREATE TABLE t_def (k int PRIMARY KEY, v int)"));
+
+    ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 10), (2, 20)"));
+  }
+
+  ASSERT_OK(UpgradeClusterToCurrentVersion(kNoDelayBetweenNodes));
+
+  {
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
+
+    // Catalog still has default + colocation_restore_* with the same OIDs.
+    auto groups = ASSERT_RESULT(conn.FetchAllAsString(
+        "SELECT oid, grpname FROM pg_yb_tablegroup ORDER BY oid"));
+    ASSERT_STR_CONTAINS(groups, Format("$0, colocation_restore_$0", kTgOid1));
+    ASSERT_STR_CONTAINS(groups, Format("$0, colocation_restore_$0", kTgOid2));
+    ASSERT_STR_CONTAINS(groups, Format("$0, default", kDefaultTgOid));
+
+    // Relation -> OID mapping: default pin and secondary index.
+    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t1")), kTgOid1);
+    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t2")), kTgOid2);
+    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t_def")), kDefaultTgOid);
+    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t1_v_idx")), kTgOid1);
+
+    // Read/write on colocation_restore_* tables after Finalize.
+    ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (3, 30)"));
+    auto rows = ASSERT_RESULT(conn.FetchRows<int>("SELECT k FROM t1 ORDER BY k"));
+    ASSERT_VECTORS_EQ(rows, (decltype(rows){1, 2, 3}));
+  }
+
+  // Subsequent ysql_dump --include-yb-metadata must resolve tablegroup OIDs.
+  {
+    const auto hostport = cluster_->ysql_hostport(0);
+    const auto dump_file = GetTestDataDirectory() + "/restore_colocated_db_post_upgrade.sql";
+    const auto cmd = Format(
+        "$0 --include-yb-metadata --schema-only --dbname=$1 --file=$2 -h $3 -p $4",
+        GetPgToolPath("ysql_dump"), kDbName, dump_file, hostport.host(), hostport.port());
+    LOG(INFO) << "Running post-upgrade dump: " << cmd;
+    // Expect ysql_dump to succeed (the post-upgrade backup failure mode).
+    ASSERT_EQ(system(cmd.c_str()), 0);
+  }
+}
+
+// Colocated DB that keeps tablespaces (never restored without them) retains colocation_<ts>
+// tablegroups across major upgrade (opposite of ColocatedRestoreTablegroups).
+// Also covers partition UNIQUE without index tablespace: source puts the index in default
+// while the partition is in colocation_<ts>; upgrade must keep that split.
+TEST_P(YsqlMajorUpgradeColocatedTablespacesTest, ColocatedTablespacesSurviveUpgrade) {
+  constexpr auto kDbName = "colocated_tablespaces_db";
+  constexpr auto kPartUniqIdx = "parent_p1_b_key";
+  ASSERT_OK(ExecuteStatements({
+      "CREATE TABLESPACE tsp_colocated LOCATION '/invalid_colocated_tablespaces'",
+      Format("CREATE DATABASE $0 WITH COLOCATION = true", kDbName)}));
+  std::string ts_grp;
+  PgOid ts_grp_oid = 0;
+  PgOid idx_tg_oid = 0;
+  PgOid idx_colo_id = 0;
+  {
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
+    ASSERT_OK(conn.Execute(
+        "CREATE TABLE t_tablespace (k int PRIMARY KEY, v int) TABLESPACE tsp_colocated"));
+    ASSERT_OK(conn.Execute("INSERT INTO t_tablespace VALUES (1, 10)"));
+    ts_grp = ASSERT_RESULT(TablegroupNameForRel(conn, "t_tablespace"));
+    ts_grp_oid = ASSERT_RESULT(TablegroupOidForRel(conn, "t_tablespace"));
+
+    ASSERT_OK(conn.Execute(
+        "CREATE TABLE parent (a int, b int) PARTITION BY RANGE (a)"));
+    ASSERT_OK(conn.Execute(
+        "CREATE TABLE parent_p1 PARTITION OF parent FOR VALUES FROM (0) TO (100) "
+        "TABLESPACE tsp_colocated"));
+    ASSERT_OK(conn.Execute(
+        "ALTER TABLE ONLY parent_p1 ADD CONSTRAINT parent_p1_b_key UNIQUE (b)"));
+    ASSERT_EQ(ASSERT_RESULT(TablegroupNameForRel(conn, "parent_p1")), ts_grp);
+    ASSERT_EQ(ASSERT_RESULT(TablegroupNameForRel(conn, kPartUniqIdx)), "default");
+    idx_tg_oid = ASSERT_RESULT(TablegroupOidForRel(conn, kPartUniqIdx));
+    idx_colo_id = ASSERT_RESULT(conn.FetchRow<pgwrapper::PGOid>(Format(
+        "SELECT colocation_id FROM yb_table_properties('$0'::regclass)", kPartUniqIdx)));
+    ASSERT_NE(idx_tg_oid, ts_grp_oid);
+  }
+
+  ASSERT_OK(UpgradeClusterToCurrentVersion(kNoDelayBetweenNodes));
+
+  {
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
+    ASSERT_EQ(ASSERT_RESULT(TablegroupNameForRel(conn, "t_tablespace")), ts_grp);
+    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t_tablespace")), ts_grp_oid);
+
+    ASSERT_OK(conn.Execute("INSERT INTO t_tablespace VALUES (2, 20)"));
+    auto rows = ASSERT_RESULT(conn.FetchRows<int>("SELECT k FROM t_tablespace ORDER BY k"));
+    ASSERT_VECTORS_EQ(rows, (decltype(rows){1, 2}));
+
+    ASSERT_EQ(ASSERT_RESULT(TablegroupNameForRel(conn, "parent_p1")), ts_grp);
+    ASSERT_EQ(ASSERT_RESULT(TablegroupNameForRel(conn, kPartUniqIdx)), "default");
+    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, kPartUniqIdx)), idx_tg_oid);
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<pgwrapper::PGOid>(Format(
+                  "SELECT colocation_id FROM yb_table_properties('$0'::regclass)",
+                  kPartUniqIdx))),
+              idx_colo_id);
   }
 }
 
@@ -1117,8 +1326,10 @@ class YsqlMajorUpgradeTestWithAuth : public YsqlMajorUpgradeTest {
   }
 };
 
+INSTANTIATE_YSQL_MAJOR_UPGRADE_TEST_SUITE(YsqlMajorUpgradeTestWithAuth);
+
 // Make sure upgrade succeeds in non auth universes even if there is no tserver on the master node.
-TEST_F(YsqlMajorUpgradeTest, NoTserverOnMasterNode) {
+TEST_P(YsqlMajorUpgradeTest, NoTserverOnMasterNode) {
   ASSERT_OK(RestartAllMastersInCurrentVersion(kNoDelayBetweenNodes));
 
   auto master_tserver = ASSERT_RESULT(StopMasterLeaderTServer());
@@ -1133,7 +1344,7 @@ TEST_F(YsqlMajorUpgradeTest, NoTserverOnMasterNode) {
 
 // If there is no tserver on the master node make sure the upgrade fails unless the yugabyte_upgrade
 // user is created.
-TEST_F(YsqlMajorUpgradeTestWithAuth, NoTserverOnMasterNode) {
+TEST_P(YsqlMajorUpgradeTestWithAuth, NoTserverOnMasterNode) {
 // Disabled the rollback step on debug builds because it times out.
 #if defined(NDEBUG)
   ASSERT_OK(RestartAllMastersInCurrentVersion(kNoDelayBetweenNodes));
@@ -1170,85 +1381,91 @@ TEST_F(YsqlMajorUpgradeTestWithAuth, NoTserverOnMasterNode) {
   ASSERT_OK(FinalizeUpgrade());
 }
 
-TEST_F(YsqlMajorUpgradeTestWithAuth, UpgradeAuthEnabledUniverse) {
+TEST_P(YsqlMajorUpgradeTestWithAuth, UpgradeAuthEnabledUniverse) {
   ASSERT_OK(TestUpgradeWithSimpleTable());
 }
 
-TEST_F(YsqlMajorUpgradeTestWithAuth, NoYugabyteUserPassword) {
+TEST_P(YsqlMajorUpgradeTestWithAuth, NoYugabyteUserPassword) {
   ASSERT_OK(ExecuteStatement("ALTER USER yugabyte WITH PASSWORD NULL"));
   ASSERT_NOK_STR_CONTAINS(cluster_->ConnectToDB(), "password authentication failed");
+  wait_for_listen_notify_bootstrap_ = false;
 
   // We should still be able to upgrade the cluster.
   ASSERT_OK(UpgradeClusterToCurrentVersion(kNoDelayBetweenNodes));
 }
 
-// Test scenario 2: MD5->SCRAM version upgrade with no HBA modification
-// This tests that during a major version upgrade, existing MD5 passwords continue to work
-// while new passwords use the upgraded version's default (SCRAM-SHA-256)
-TEST_F(YsqlMajorUpgradeTestWithAuth, MD5ToSCRAMVersionUpgrade) {
-  // Set password_encryption to md5 to simulate older version behavior
-  ASSERT_OK(ExecuteStatement("SET password_encryption = 'md5'"));
+// Make sure the yugabyte user keeps its changed password, the table it owns and the role grants
+// made by it or by a role it gave ADMIN OPTION to.
+TEST_P(YsqlMajorUpgradeTestWithAuth, YugabyteUserPasswordOwnershipAndGrants) {
+  // Quotes in the password make sure they survive the upgrade. The connection string takes the
+  // password unquoted, so it must not contain spaces or backslashes or start with a quote.
+  const auto kNewPassword = "yb_\"secure\"\"_'pass''";
+  const auto kPasswordQuery = "SELECT rolpassword FROM pg_authid WHERE rolname = 'yugabyte'";
+  const auto kGrantsQuery =
+      "SELECT member::regrole::text, grantor::regrole::text, admin_option FROM pg_auth_members "
+      "WHERE roleid = 'granted_role'::regrole ORDER BY member::regrole::text";
+  using Grants = std::vector<std::tuple<std::string, std::string, bool>>;
 
-  // Create test users with MD5 passwords (simulating pre-upgrade state)
-  ASSERT_OK(ExecuteStatements({
-    "CREATE USER md5_test_user WITH PASSWORD 'md5_password'",
-    "CREATE USER pre_upgrade_user WITH PASSWORD 'pre_upgrade_pass'"
-  }));
-
-  {
-    auto conn = ASSERT_RESULT(CreateConnToTs(kAnyTserver));
-    auto md5_password_result = conn.FetchRow<std::string>(
-        "SELECT LEFT(rolpassword, 3) FROM pg_authid WHERE rolname='md5_test_user'");
-    auto md5_password = ASSERT_RESULT(std::move(md5_password_result));
-    ASSERT_EQ("md5", md5_password);
-  }
-
-  auto test_auth = [this](const std::string& username, const std::string& password) {
-    auto conn_settings = pgwrapper::PGConnSettings{
-        .host = cluster_->tablet_server(0)->bind_host(),
-        .port = cluster_->tablet_server(0)->ysql_port(),
+  auto connect_as_yugabyte = [this](const std::string& password) {
+    auto* ts = cluster_->tablet_server(0);
+    return pgwrapper::PGConnBuilder(pgwrapper::PGConnSettings{
+        .host = ts->bind_host(),
+        .port = ts->ysql_port(),
         .dbname = "yugabyte",
-        .user = username,
-        .password = password};
-    return pgwrapper::PGConnBuilder(conn_settings).Connect();
+        .user = "yugabyte",
+        .password = password}).Connect();
   };
 
-  ASSERT_OK(test_auth("md5_test_user", "md5_password"));
-  ASSERT_OK(test_auth("pre_upgrade_user", "pre_upgrade_pass"));
+  ASSERT_OK(ExecuteStatements({
+      "CREATE TABLE yugabyte_owned (a int)",
+      "CREATE ROLE granted_role",
+      "CREATE ROLE admin_role",
+      "CREATE ROLE member_by_yugabyte",
+      "CREATE ROLE member_by_admin",
+      "GRANT granted_role TO admin_role WITH ADMIN OPTION",
+      "GRANT granted_role TO member_by_yugabyte",
+      "SET ROLE admin_role",
+      "GRANT granted_role TO member_by_admin",
+      "RESET ROLE",
+      Format("ALTER USER yugabyte PASSWORD $0", pgwrapper::PqEscapeLiteral(kNewPassword))}));
+  wait_for_listen_notify_bootstrap_ = false;
+
+  std::string password_before;
+  {
+    auto conn = ASSERT_RESULT(connect_as_yugabyte(kNewPassword));
+    password_before = ASSERT_RESULT(conn.FetchRow<std::string>(kPasswordQuery));
+    auto grants = ASSERT_RESULT((conn.FetchRows<std::string, std::string, bool>(kGrantsQuery)));
+    ASSERT_VECTORS_EQ(
+        (Grants{
+            {"admin_role", "yugabyte", true},
+            {"member_by_admin", "admin_role", false},
+            {"member_by_yugabyte", "yugabyte", false}}),
+        grants);
+  }
 
   ASSERT_OK(UpgradeClusterToCurrentVersion(kNoDelayBetweenNodes));
 
-  // Verify password_encryption default is now SCRAM-SHA-256 after upgrade
-  {
-    auto conn = ASSERT_RESULT(CreateConnToTs(kAnyTserver));
-    auto password_encryption_result = conn.FetchRow<std::string>(
-        "SELECT boot_val FROM pg_settings WHERE name='password_encryption'");
-    auto password_encryption = ASSERT_RESULT(std::move(password_encryption_result));
-    ASSERT_EQ("scram-sha-256", password_encryption);
-  }
+  ASSERT_NOK_STR_CONTAINS(connect_as_yugabyte("yugabyte"), "password authentication failed");
+  auto conn = ASSERT_RESULT(connect_as_yugabyte(kNewPassword));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(kPasswordQuery)), password_before);
 
-  // Verify existing MD5 passwords still work after upgrade
-  ASSERT_OK(test_auth("md5_test_user", "md5_password"));
-  ASSERT_OK(test_auth("pre_upgrade_user", "pre_upgrade_pass"));
+  ASSERT_EQ(
+      ASSERT_RESULT(conn.FetchRow<std::string>(
+          "SELECT tableowner::text FROM pg_tables WHERE tablename = 'yugabyte_owned'")),
+      "yugabyte");
 
-  // Create new user and verify it uses SCRAM-SHA-256 by default
-  ASSERT_OK(ExecuteStatement("CREATE USER post_upgrade_user WITH PASSWORD 'post_upgrade_pass'"));
-  {
-    auto conn = ASSERT_RESULT(CreateConnToTs(kAnyTserver));
-    auto scram_password_result = conn.FetchRow<std::string>(
-        "SELECT LEFT(rolpassword, 13) FROM pg_authid WHERE rolname='post_upgrade_user'");
-    auto scram_password = ASSERT_RESULT(std::move(scram_password_result));
-    ASSERT_EQ("SCRAM-SHA-256", scram_password);
-  }
+  // The dump has no grantors for versions before PG 16, so every grant is recorded under postgres.
+  auto grants = ASSERT_RESULT((conn.FetchRows<std::string, std::string, bool>(kGrantsQuery)));
+  ASSERT_VECTORS_EQ(
+      (Grants{
+          {"admin_role", "postgres", true},
+          {"member_by_admin", "postgres", false},
+          {"member_by_yugabyte", "postgres", false}}),
+      grants);
 
-  // Verify new SCRAM user authentication works
-  ASSERT_OK(test_auth("post_upgrade_user", "post_upgrade_pass"));
-
-  ASSERT_OK(ExecuteStatements({
-      "DROP USER md5_test_user",
-    "DROP USER pre_upgrade_user",
-    "DROP USER post_upgrade_user"
-  }));
+  ASSERT_OK(conn.Execute("REVOKE granted_role FROM member_by_admin, member_by_yugabyte"));
+  grants = ASSERT_RESULT((conn.FetchRows<std::string, std::string, bool>(kGrantsQuery)));
+  ASSERT_VECTORS_EQ((Grants{{"admin_role", "postgres", true}}), grants);
 }
 
 // Test class for MD5 password encryption configuration scenario
@@ -1288,8 +1505,10 @@ class YsqlMajorUpgradeTestWithMD5 : public YsqlMajorUpgradeTest {
   }
 };
 
+INSTANTIATE_YSQL_MAJOR_UPGRADE_TEST_SUITE(YsqlMajorUpgradeTestWithMD5);
+
 // Test scenario: MD5 password encryption configuration effects during upgrade
-TEST_F(YsqlMajorUpgradeTestWithMD5, PasswordEncryptionWithMD5) {
+TEST_P(YsqlMajorUpgradeTestWithMD5, PasswordEncryptionWithMD5) {
   // Verify current password_encryption setting
   // password_encryption should be md5 due to ysql_pg_conf_csv configuration
   {
@@ -1396,8 +1615,10 @@ class YsqlMajorUpgradeTestMD5ToSCRAM : public YsqlMajorUpgradeTest {
   }
 };
 
+INSTANTIATE_YSQL_MAJOR_UPGRADE_TEST_SUITE(YsqlMajorUpgradeTestMD5ToSCRAM);
+
 // Test scenario: Complete MD5->SCRAM migration with dynamic configuration updates
-TEST_F(YsqlMajorUpgradeTestMD5ToSCRAM, CompleteMigrationScenario) {
+TEST_P(YsqlMajorUpgradeTestMD5ToSCRAM, CompleteMigrationScenario) {
   // Verify pre-upgrade state - should be MD5 due to explicit gflag
   {
     auto conn = ASSERT_RESULT(CreateConnToTs(kAnyTserver));
@@ -1521,8 +1742,10 @@ class YsqlMajorUpgradeTestWithSCRAM : public YsqlMajorUpgradeTest {
   }
 };
 
+INSTANTIATE_YSQL_MAJOR_UPGRADE_TEST_SUITE(YsqlMajorUpgradeTestWithSCRAM);
+
 // Test scenario: Explicit SCRAM password encryption configuration effects during upgrade
-TEST_F(YsqlMajorUpgradeTestWithSCRAM, PasswordEncryptionWithSCRAM) {
+TEST_P(YsqlMajorUpgradeTestWithSCRAM, PasswordEncryptionWithSCRAM) {
   // Verify current password_encryption setting
   // password_encryption should be scram-sha-256 due to ysql_pg_conf_csv configuration
   {
@@ -1598,14 +1821,14 @@ TEST_F(YsqlMajorUpgradeTestWithSCRAM, PasswordEncryptionWithSCRAM) {
   }));
 }
 
-TEST_F(YsqlMajorUpgradeTest, GlobalBreakingDDL) {
+TEST_P(YsqlMajorUpgradeTest, GlobalBreakingDDL) {
   ASSERT_OK(ExecuteStatements(
     {"CREATE USER test",
      "DROP USER test"}));
   ASSERT_OK(UpgradeClusterToCurrentVersion(kNoDelayBetweenNodes));
 }
 
-TEST_F(YsqlMajorUpgradeTest, Indexes) {
+TEST_P(YsqlMajorUpgradeTest, Indexes) {
   ASSERT_OK(ExecuteStatements(
     {"CREATE TABLE t1 (a int)",
      "INSERT INTO t1 VALUES (1),(2),(3),(4),(5)",
@@ -1676,7 +1899,7 @@ TEST_F(YsqlMajorUpgradeTest, Indexes) {
   }
 }
 
-TEST_F(YsqlMajorUpgradeTest, ForeignKeyTest) {
+TEST_P(YsqlMajorUpgradeTest, ForeignKeyTest) {
   int a = 0;
   int b = 100;
   int c = 10000;
@@ -1798,7 +2021,9 @@ class Pg15UpgradeSequenceTest : public YsqlMajorUpgradeTest {
   int seq_val_pg15_ = 1;
 };
 
-TEST_F(YsqlMajorUpgradeTest, YbGinIndex) {
+INSTANTIATE_YSQL_MAJOR_UPGRADE_TEST_SUITE(Pg15UpgradeSequenceTest);
+
+TEST_P(YsqlMajorUpgradeTest, YbGinIndex) {
   const auto kGinTableName = "expression";
   const auto kGinIndex1 = "gin_idx_1";
   const auto kGinIndex2 = "gin_idx_2";
@@ -1905,7 +2130,7 @@ TEST_F(YsqlMajorUpgradeTest, YbGinIndex) {
   }
 }
 
-TEST_F(Pg15UpgradeSequenceTest, Sequences) {
+TEST_P(Pg15UpgradeSequenceTest, Sequences) {
   ASSERT_OK(ExecuteStatement(Format("CREATE SEQUENCE $0", kSequencePg11)));
 
   {
@@ -1943,7 +2168,7 @@ TEST_F(Pg15UpgradeSequenceTest, Sequences) {
 }
 
 
-TEST_F(Pg15UpgradeSequenceTest, IdentityColumn) {
+TEST_P(Pg15UpgradeSequenceTest, IdentityColumn) {
   ASSERT_OK(ExecuteStatement("CREATE TABLE t_identity (col INT GENERATED ALWAYS AS IDENTITY)"));
 
   {
@@ -1971,7 +2196,7 @@ TEST_F(Pg15UpgradeSequenceTest, IdentityColumn) {
   }
 }
 
-TEST_F(YsqlMajorUpgradeTest, Tablespaces) {
+TEST_P(YsqlMajorUpgradeTest, Tablespaces) {
   const auto simple_spc = "ts_invalid";
   const auto pg11_spc = "ts11";
   const auto pg15_spc = "ts15";
@@ -2049,7 +2274,7 @@ TEST_F(YsqlMajorUpgradeTest, Tablespaces) {
   ASSERT_OK(check_tablespace());
 }
 
-TEST_F(YsqlMajorUpgradeTest, DroppedColumnTest) {
+TEST_P(YsqlMajorUpgradeTest, DroppedColumnTest) {
   const auto insert_stmt = "INSERT INTO t VALUES ($0)";
   const auto kT1SelectStmt = "SELECT * FROM t ORDER BY a";
   const auto kT2SelectStmt = "SELECT * FROM t2 ORDER BY a2";
@@ -2120,14 +2345,62 @@ TEST_F(YsqlMajorUpgradeTest, DroppedColumnTest) {
   ASSERT_OK(run_validations());
 }
 
-TEST_F(YsqlMajorUpgradeTest, YbSuperuserRole) {
+TEST_P(YsqlMajorUpgradeTest, YbSuperuserRole) {
   ASSERT_OK(ExecuteStatements(
       {"CREATE ROLE \"yb_superuser\" INHERIT CREATEROLE CREATEDB BYPASSRLS",
        "GRANT \"pg_read_all_stats\" TO \"yb_superuser\""}));
+  // Built-in yb_* roles already exist, so the upgrade must replay ALTER rather than CREATE.
+  ASSERT_OK(ExecuteStatement(
+      "ALTER ROLE yb_db_admin INHERIT CONNECTION LIMIT 5 VALID UNTIL '2030-01-01'"));
+  ASSERT_OK(ExecuteStatement("COMMENT ON ROLE yb_db_admin IS 'hardened by DBA'"));
+  ASSERT_OK(ExecuteStatement("ALTER ROLE yb_extension NOINHERIT"));
+  ASSERT_OK(ExecuteStatement("ALTER ROLE yb_fdw LOGIN PASSWORD 'dummy_password'"));
   ASSERT_OK(UpgradeClusterToCurrentVersion(kNoDelayBetweenNodes));
+
+  auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
+  auto roles = ASSERT_RESULT(conn.FetchRows<std::string>(
+      "SELECT format("
+      "'%s super=%s inherit=%s createrole=%s createdb=%s login=%s replication=%s "
+      "bypassrls=%s connlimit=%s validuntil=%s password=%s comment=%s', "
+      "rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, "
+      "rolreplication, rolbypassrls, rolconnlimit, rolvaliduntil IS NOT NULL, "
+      "rolpassword IS NOT NULL, "
+      "COALESCE(pg_catalog.shobj_description(oid, 'pg_authid'), '')) "
+      "FROM pg_authid "
+      "WHERE rolname IN ('yb_db_admin', 'yb_extension', 'yb_fdw', 'yb_superuser') "
+      "ORDER BY rolname"));
+  const std::vector<std::string> kExpectedRoles = {
+      "yb_db_admin super=f inherit=t createrole=f createdb=f login=f replication=f "
+      "bypassrls=f connlimit=5 validuntil=t password=f comment=hardened by DBA",
+      "yb_extension super=f inherit=f createrole=f createdb=f login=f replication=f "
+      "bypassrls=f connlimit=-1 validuntil=f password=f comment=",
+      "yb_fdw super=f inherit=t createrole=f createdb=f login=t replication=f "
+      "bypassrls=f connlimit=-1 validuntil=f password=t comment=",
+      "yb_superuser super=f inherit=t createrole=t createdb=t login=f replication=f "
+      "bypassrls=t connlimit=-1 validuntil=f password=f comment="};
+  ASSERT_VECTORS_EQ(kExpectedRoles, roles);
+
+  auto granted = ASSERT_RESULT(conn.FetchRow<std::string>(
+      "SELECT r.rolname FROM pg_auth_members m "
+      "JOIN pg_authid r ON r.oid = m.roleid "
+      "JOIN pg_authid u ON u.oid = m.member "
+      "WHERE u.rolname = 'yb_superuser'"));
+  ASSERT_EQ(granted, "pg_read_all_stats");
 }
 
-TEST_F(YsqlMajorUpgradeTest, Analyze) {
+TEST_P(YsqlMajorUpgradeTest, YbSuperuserExtraRole) {
+  // User roles. yb_role is a plain yb_ name. yb_superuser_extra starts with
+  // yb_superuser but is not that role. The upgrade precheck rejects both.
+  ASSERT_OK(ExecuteStatement("CREATE ROLE \"yb_role\" NOINHERIT"));
+  ASSERT_OK(ExecuteStatement(
+      "CREATE ROLE \"yb_superuser_extra\" NOINHERIT CREATEROLE CONNECTION LIMIT 9"));
+  ASSERT_OK(ValidateUpgradeCompatibilityFailure(std::vector<std::string>{
+      "yb_role",
+      "yb_superuser_extra",
+      "Your installation contains roles starting with \"yb_\"."}));
+}
+
+TEST_P(YsqlMajorUpgradeTest, Analyze) {
   constexpr std::string_view kStatsUpdateError =
       "YSQL DDLs, and catalog modifications are not allowed during a major YSQL upgrade";
   constexpr std::string_view kNoRandStateError = "Invalid sampling state, random state is missing";
@@ -2164,7 +2437,7 @@ TEST_F(YsqlMajorUpgradeTest, Analyze) {
   check_analyze(kAnyTserver, std::nullopt);
 }
 
-TEST_F(YsqlMajorUpgradeTest, EnumTypes) {
+TEST_P(YsqlMajorUpgradeTest, EnumTypes) {
   ASSERT_OK(ExecuteStatements({
     "CREATE TYPE color AS ENUM ('red', 'green', 'blue', 'yellow')",
     "CREATE TABLE paint_log (id serial, shade color) PARTITION BY HASH (shade)",
@@ -2199,7 +2472,7 @@ TEST_F(YsqlMajorUpgradeTest, EnumTypes) {
   ASSERT_VECTORS_EQ(ASSERT_RESULT(fetch_enum_data()), enum_oids);
 }
 
-TEST_F(YsqlMajorUpgradeTest, IndexWithRenamedColumn) {
+TEST_P(YsqlMajorUpgradeTest, IndexWithRenamedColumn) {
   ASSERT_OK(ExecuteStatements(
       {"CREATE TABLE t (a int, b int, c int)",
        "INSERT INTO t VALUES (1, 1, 1), (2, 2, 2)",
@@ -2329,7 +2602,7 @@ TEST_F(YsqlMajorUpgradeTest, IndexWithRenamedColumn) {
     "Number of partitions: 1 (Use \\d+ to list them.)\n\n");
 }
 
-TEST_F(YsqlMajorUpgradeTest, NamespaceMapConsistencyAfterFailedUpgrade) {
+TEST_P(YsqlMajorUpgradeTest, NamespaceMapConsistencyAfterFailedUpgrade) {
   ASSERT_OK(RestartAllMastersInCurrentVersion(kNoDelayBetweenNodes));
 
   // Enable failure injection for second yugabyte creation attempt
@@ -2358,7 +2631,7 @@ TEST_F(YsqlMajorUpgradeTest, NamespaceMapConsistencyAfterFailedUpgrade) {
   ASSERT_OK(conn.Fetch("SELECT 1"));
 }
 
-TEST_F(YsqlMajorUpgradeTest, TestQuotationIndex) {
+TEST_P(YsqlMajorUpgradeTest, TestQuotationIndex) {
   auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
 
   ASSERT_OK(conn.Execute("CREATE TABLE t1(col int);"));
@@ -2383,8 +2656,10 @@ class YsqlMajorUpgradeWorkingDirTest : public YsqlMajorUpgradeTest {
   std::string custom_working_dir_;
 };
 
+INSTANTIATE_YSQL_MAJOR_UPGRADE_TEST_SUITE(YsqlMajorUpgradeWorkingDirTest);
+
 // Verify pg_upgrade's working directory is set to our custom directory.
-TEST_F(YsqlMajorUpgradeWorkingDirTest, PgUpgradeSetWorkingDirectory) {
+TEST_P(YsqlMajorUpgradeWorkingDirTest, PgUpgradeSetWorkingDirectory) {
   ASSERT_OK(RestartAllMastersInCurrentVersion(kNoDelayBetweenNodes));
 
   auto log_waiter = cluster_->GetMasterLogWaiter(
@@ -2406,7 +2681,7 @@ TEST_F(YsqlMajorUpgradeWorkingDirTest, PgUpgradeSetWorkingDirectory) {
 
 // Verify that when pg_upgrade fails, the temporary socket directory is cleaned up
 // and not left behind as a stale artifact.
-TEST_F(YsqlMajorUpgradeTest, SocketDirCleanedUpAfterFailedUpgrade) {
+TEST_P(YsqlMajorUpgradeTest, SocketDirCleanedUpAfterFailedUpgrade) {
   ASSERT_OK(RestartAllMastersInCurrentVersion(kNoDelayBetweenNodes));
 
   constexpr int kNonDefaultUpgradePort = 15000;
@@ -2436,7 +2711,7 @@ TEST_F(YsqlMajorUpgradeTest, SocketDirCleanedUpAfterFailedUpgrade) {
 
 // Verify that when the yb-master is killed during pg_upgrade, the yb-master that comes back on that
 // node cleans up the temporary socket directory the killed one left behind.
-TEST_F(YsqlMajorUpgradeTest, SocketDirCleanedUpAfterMasterKilledDuringUpgrade) {
+TEST_P(YsqlMajorUpgradeTest, SocketDirCleanedUpAfterMasterKilledDuringUpgrade) {
   ASSERT_OK(RestartAllMastersInCurrentVersion(kNoDelayBetweenNodes));
 
   auto* leader = cluster_->GetLeaderMaster();
@@ -2447,6 +2722,11 @@ TEST_F(YsqlMajorUpgradeTest, SocketDirCleanedUpAfterMasterKilledDuringUpgrade) {
   // Kill the leader right before the pg_upgrade binary runs, with the new version postgres up.
   ASSERT_OK(cluster_->SetFlagOnMasters("TEST_kill_master_before_ysql_pg_upgrade", "true"));
   ASSERT_NOK(PerformYsqlMajorCatalogUpgrade());
+  // The upgrade RPC can fail once the killed master's sockets close, before the process has
+  // exited; Restart() requires it to be gone.
+  ASSERT_OK(WaitFor(
+      [leader]() -> Result<bool> { return !leader->IsProcessAlive(); }, 30s,
+      "yb-master to be killed before pg_upgrade"));
   ASSERT_TRUE(Env::Default()->DirExists(socket_dir))
       << "Killed master did not leave its socket directory behind: " << socket_dir;
 
@@ -2462,7 +2742,7 @@ TEST_F(YsqlMajorUpgradeTest, SocketDirCleanedUpAfterMasterKilledDuringUpgrade) {
 
 // Verify that when the yb-master is killed while pg_upgrade runs a ysql_dump, both pg_upgrade and
 // the ysql_dump end instead of running on as orphans.
-TEST_F(
+TEST_P(
     YsqlMajorUpgradeTest,
     YB_DISABLE_TEST_ON_MACOS(MasterKilledDuringUpgradeKillsPgUpgradeAndYsqlDump)) {
   ASSERT_OK(RestartAllMastersInCurrentVersion(kNoDelayBetweenNodes));

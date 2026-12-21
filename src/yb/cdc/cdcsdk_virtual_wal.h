@@ -73,7 +73,10 @@ class CDCSDKVirtualWAL {
       const std::unordered_map<uint32_t, uint32_t>& new_oid_to_relfilenode, const HostPort hostport,
       const CoarseTimePoint deadline);
 
-  xrepl::StreamId GetStreamId();
+  xrepl::StreamId GetStreamId() const;
+
+  // Identifies this instance among all the VirtualWALs ever created for the stream, on any tserver.
+  const std::string& GetInstanceId() const;
 
   std::vector<TabletId> GetTabletIdsFromVirtualWAL();
 
@@ -175,6 +178,8 @@ class CDCSDKVirtualWAL {
 
   Status AddEntryForBeginRecord(const RecordInfo& record_id_to_record);
 
+  void MoveAbortedSubtxnsToResponse(RowMessage* row_message, GetConsistentChangesResponsePB* resp);
+
   Status TruncateMetaMap(const uint64_t restart_lsn);
 
   Status UpdateSlotEntryInCDCState(
@@ -271,6 +276,8 @@ class CDCSDKVirtualWAL {
   xrepl::StreamId stream_id_;
 
   uint64_t vwal_session_id_;
+
+  const std::string instance_id_;
 
   std::string log_prefix_;
 
@@ -394,8 +401,12 @@ class CDCSDKVirtualWAL {
   TableId pg_class_table_id_;
 
   // The table ID of pg_attribute catalog table for the database on which virtual WAL is polling.
-  // Only populated when TEST_ysql_yb_enable_replication_slot_transactional_ddl is enabled.
+  // Only populated when ysql_yb_enable_replication_slot_transactional_ddl is enabled.
   TableId pg_attribute_table_id_;
+
+  // The table ID of pg_namespace catalog table for the database on which virtual WAL is polling.
+  // Only populated when ysql_yb_enable_replication_slot_transactional_ddl is enabled.
+  TableId pg_namespace_table_id_;
 
   // The table ID of pg_publication_rel catalog table for the database on which virtual WAL is
   // polling.
@@ -433,6 +444,11 @@ class CDCSDKVirtualWAL {
   // This decides whether to use pub refresh mechanism or to the mechanism to poll the sys catalog
   // tablet for determining changes to the publication.
   bool detect_publication_changes_implicitly_ = false;
+
+  // Set on a pub-refresh slot that is being prepared for conversion to an implicit slot. No change
+  // committed after it is shipped, since it would be shipped again after the conversion with an
+  // LSN computed for an implicit slot.
+  HybridTime implicit_conversion_stop_time_ = HybridTime::kInvalid;
 };
 
 }  // namespace cdc

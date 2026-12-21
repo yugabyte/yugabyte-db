@@ -82,7 +82,9 @@ struct CollectedVector {
 // invisible, which is also what the search path does with it.
 // Compaction cannot drop a vector referenced at the read time: VectorMergeFilter drops a vector
 // only when its reverse mapping entry is gone, not just tombstoned, and regular compaction removes
-// a tombstone only below the history cutoff, which the read time is registered at or above.
+// a tombstone only below the history cutoff, which the read time is registered at or above. An
+// index without the reverse mapping drops vectors by their deletions at or below its deletions
+// cutoff, which is at or below that history cutoff too.
 class VectorIndexChecker {
  public:
   VectorIndexChecker(
@@ -102,12 +104,7 @@ class VectorIndexChecker {
     SCHECK(VERIFY_RESULT(vector_index_.BackfillDone()), TryAgain,
            "Vector index backfill is in progress");
 
-    auto read_ht = VERIFY_RESULT(tablet_.SafeTime(RequireLease::kFalse));
-    if (auto* participant = tablet_.transaction_participant()) {
-      auto min_running_ht = participant->MinRunningHybridTime();
-      SCHECK_NE(min_running_ht, HybridTime::kInvalid, TryAgain, "Transactions are not loaded yet");
-      read_ht = std::min(read_ht, min_running_ht.Decremented());
-    }
+    auto read_ht = VERIFY_RESULT(tablet_.SafeTimeBelowRunningTransactions());
     // Keeps the history at read_ht from being compacted away during the check.
     auto read_operation = ScopedReadOperation::Create(
         &tablet_, RequireLease::kFalse, ReadHybridTime::SingleTime(read_ht));
@@ -190,6 +187,14 @@ class VectorIndexChecker {
     return false;
   }
 
+  // Whether the vector of the fetched row is eligible for the index, see
+  // DocVectorIndex::IsEligibleVector. A row vector that fails to decode counts as eligible, so
+  // CheckVector reports it as a mismatch and the bucket sums stay in step.
+  bool IsRowVectorEligible() const {
+    auto eligible = vector_index_.IsEligibleVector(row_vector_);
+    return !eligible.ok() || *eligible;
+  }
+
   Result<vector_index::VectorId> RowVectorId() const {
     return dockv::EncodedDocVectorValue::FromSlice(row_vector_).DecodeId();
   }
@@ -238,22 +243,34 @@ class VectorIndexChecker {
               : Format("row references vector $0", row_value.id.ToDebugHexString()));
       return Status::OK();
     }
+    // E.g. a zero vector inserted into a cosine index before GH#37194. Counted instead of reported,
+    // so such vectors don't push real inconsistencies over max_inconsistencies. Left out of the
+    // bucket sums as CheckRows leaves out its row, so a copy of it is not a DUPLICATE_VECTOR.
+    // A row vector that fails to decode is a mismatch of that row, not a failure of the check.
+    auto matches = vector_index_.VectorMatches(row_value.data, entry.vector);
+    if (matches.ok() && *matches && !IsRowVectorEligible()) {
+      result_.set_num_ineligible_vectors(result_.num_ineligible_vectors() + 1);
+      return Status::OK();
+    }
     buckets_[BucketIndex(entry.vector_id)].live_vectors_sum += ToInt(entry.vector_id);
-    if (row_value.data != entry.vector) {
-      Add(VectorIndexInconsistencyKind::VECTOR_MISMATCH, entry.vector_id, ybctid, ybctid, "");
+    if (!matches.ok() || !*matches) {
+      Add(VectorIndexInconsistencyKind::VECTOR_MISMATCH, entry.vector_id, ybctid, ybctid,
+          matches.ok() ? std::string() : matches.status().ToString());
     }
     return Status::OK();
   }
 
-  // Adds the vector id of every row with a vector to its bucket, see FindMissingVectors. When the
-  // table writes the reverse mapping, also checks that the vector has a live entry pointing back
-  // to the row.
+  // Adds the vector id of every row with an eligible vector to its bucket, see
+  // FindMissingVectors. When the table writes the reverse mapping, also checks that the vector has
+  // a live entry pointing back to the row.
   Status CheckRows() {
     SeekRow(Slice());
     while (VERIFY_RESULT(FetchNextRowWithVector())) {
       result_.set_num_rows(result_.num_rows() + 1);
       auto vector_id = VERIFY_RESULT(RowVectorId());
-      buckets_[BucketIndex(vector_id)].rows_sum += ToInt(vector_id);
+      if (IsRowVectorEligible()) {
+        buckets_[BucketIndex(vector_id)].rows_sum += ToInt(vector_id);
+      }
       if (!has_reverse_mapping_) {
         continue;
       }
@@ -295,7 +312,7 @@ class VectorIndexChecker {
     SeekRow(Slice());
     while (VERIFY_RESULT(FetchNextRowWithVector())) {
       auto vector_id = VERIFY_RESULT(RowVectorId());
-      if (BucketIndex(vector_id) != bucket) {
+      if (BucketIndex(vector_id) != bucket || !IsRowVectorEligible()) {
         continue;
       }
       auto ybctid = row_iter_->GetTupleId();

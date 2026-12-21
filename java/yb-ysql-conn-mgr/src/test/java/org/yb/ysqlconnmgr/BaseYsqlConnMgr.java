@@ -38,6 +38,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Scanner;
+import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.slf4j.Logger;
@@ -64,10 +65,17 @@ public class BaseYsqlConnMgr extends BaseMiniClusterTest {
   private static final String DEFAULT_PG_USER = "yugabyte";
   protected static final int STATS_UPDATE_INTERVAL = 2;
   protected static final int TSERVER_IDX = 0;
+  private static final long QUEUED_CLIENT_BLOCKED_MS = 2000;
+  private static final long QUEUED_CLIENT_SERVED_TIMEOUT_MS = 30000;
+  protected static final String EXCLUSIONS_FLAG =
+      "ysql_yb_conn_mgr_reversible_stickiness_exclusions";
+  private static final String[] STICKY_SOURCES =
+      {"replication_origin", "prepare", "listen", "cursor", "advisory_lock"};
   private static final long WAIT_FOR_PG_AFTER_CLUSTER_START_TIMEOUT_MS =
       30000 * BuildTypeUtil.nonSanitizerVsSanitizer(1, 3);
   private boolean warmup_random_mode = true;
-  private boolean ysql_conn_mgr_superuser_sticky = false;
+  private static final boolean SUPERUSER_STICKY_DEFAULT = false;
+  private static boolean ysql_conn_mgr_superuser_sticky = SUPERUSER_STICKY_DEFAULT;
 
   protected static final String DISABLE_TEST_WITH_ASAN =
         "Test is not working correctly with asan build";
@@ -127,6 +135,44 @@ public class BaseYsqlConnMgr extends BaseMiniClusterTest {
     return new ConnectionBuilder(miniCluster).withUser(DEFAULT_PG_USER);
   }
 
+  /**
+   * Waits until the master's LISTEN/NOTIFY bootstrap has created its publication in yb_system and
+   * no tserver's /rpcz lists a backend on yb_system (the bootstrap's or this poll's). A backend
+   * leaves /rpcz in its exit path shortly before it frees its postgres connection slot. Polls via
+   * the postgres endpoint to avoid creating a connection manager pool.
+   */
+  protected void waitForListenNotifyBootstrap() throws Exception {
+    TestUtils.waitFor(() -> {
+      // A failed connect or query means yb_system is not up yet.
+      try (Connection c = getConnectionBuilder().withDatabase("yb_system")
+              .withConnectionEndpoint(ConnectionEndpoint.POSTGRES).connect();
+          Statement s = c.createStatement()) {
+        return s.executeQuery("SELECT 1 FROM pg_publication"
+            + " WHERE pubname = 'pg_yb_notifications_publication'").next();
+      } catch (Exception e) {
+        return false;
+      }
+    }, 60000);
+    // Reading /rpcz opens no backend.
+    TestUtils.waitFor(() -> !hasYbSystemBackends(), 60000);
+  }
+
+  private boolean hasYbSystemBackends() throws Exception {
+    for (MiniYBDaemon ts : miniCluster.getTabletServers().values()) {
+      URL url = new URL(String.format("http://%s:%d/rpcz", ts.getLocalhostIP(),
+                                      ts.getPgsqlWebPort()));
+      try (Scanner scanner = new Scanner(url.openConnection().getInputStream())) {
+        for (JsonElement e : JsonParser.parseString(scanner.useDelimiter("\\A").next())
+                 .getAsJsonObject().getAsJsonArray("connections")) {
+          JsonElement db = e.getAsJsonObject().get("db_name");
+          if (db != null && "yb_system".equals(db.getAsString()))
+            return true;
+        }
+      }
+    }
+    return false;
+  }
+
   protected WireConn.Builder rawConnBuilder() {
     return WireConn.builder(miniCluster);
   }
@@ -159,6 +205,7 @@ public class BaseYsqlConnMgr extends BaseMiniClusterTest {
   protected void restartClusterWithAdditionalFlags(
       Map<String, String> additionalMasterFlags,
       Map<String, String> additionalTserverFlags) throws Exception {
+    markClusterNeedsRecreation();
     destroyMiniCluster();
     waitForProperShutdown();
     createMiniCluster(-1, -1, builder -> {
@@ -211,10 +258,21 @@ public class BaseYsqlConnMgr extends BaseMiniClusterTest {
 
   protected void disableWarmupModeAndRestartCluster() throws Exception {
     warmup_random_mode = false;
+    markClusterNeedsRecreation();
     destroyMiniCluster();
     waitForProperShutdown();
     createMiniCluster();
     waitForDatabaseToStart();
+  }
+
+  /*
+   * The restart helpers customize the cluster that the base class otherwise reuses across test
+   * methods, partly through this static. Reset it so the next method's recreated cluster gets
+   * the default; otherwise its results depend on which method ran before it.
+   */
+  @After
+  public void resetClusterCustomizations() {
+    ysql_conn_mgr_superuser_sticky = SUPERUSER_STICKY_DEFAULT;
   }
 
   protected JsonObject getConnectionStats() throws IOException {
@@ -730,9 +788,116 @@ public class BaseYsqlConnMgr extends BaseMiniClusterTest {
     }, 30000);
   }
 
+  // A client that connects through the connection manager and runs one query in the background.
+  protected class QueuedClient {
+    private final Thread thread;
+    private volatile Exception error;
+
+    private QueuedClient(ConnectionBuilder builder) {
+      thread = new Thread(() -> {
+        try (Connection conn = builder.connect();
+             Statement stmt = conn.createStatement()) {
+          stmt.execute("SELECT 1");
+        } catch (Exception e) {
+          error = e;
+        }
+      });
+      thread.setDaemon(true);
+      thread.start();
+    }
+
+    public void assertBlocked() throws Exception {
+      thread.join(BuildTypeUtil.adjustTimeout(QUEUED_CLIENT_BLOCKED_MS));
+      assertTrue("Queued client was served", thread.isAlive());
+    }
+
+    public void assertServed() throws Exception {
+      thread.join(BuildTypeUtil.adjustTimeout(QUEUED_CLIENT_SERVED_TIMEOUT_MS));
+      assertFalse("Queued client was not served", thread.isAlive());
+      if (error != null) {
+        throw error;
+      }
+    }
+  }
+
+  protected QueuedClient startQueuedClient() {
+    return startQueuedClient(getConnectionBuilder()
+        .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR));
+  }
+
+  protected QueuedClient startQueuedClient(ConnectionBuilder builder) {
+    return new QueuedClient(builder);
+  }
+
+  protected void assertQueuedClientServed() throws Exception {
+    startQueuedClient().assertServed();
+  }
+
+  protected Connection connectToConnMgr() throws Exception {
+    return getConnectionBuilder()
+        .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+        .connect();
+  }
+
+  protected Connection connectToPostgres() throws Exception {
+    return getConnectionBuilder()
+        .withConnectionEndpoint(ConnectionEndpoint.POSTGRES)
+        .connect();
+  }
+
+  protected int queryInt(Statement stmt, String query) throws Exception {
+    try (ResultSet rs = stmt.executeQuery(query)) {
+      assertTrue(rs.next());
+      return rs.getInt(1);
+    }
+  }
+
+  protected void setServerFlagOnAll(String flag, String value) throws Exception {
+    for (HostAndPort tserver : miniCluster.getTabletServers().keySet()) {
+      setServerFlag(tserver, flag, value);
+    }
+  }
+
+  protected void setReversibleStickinessExclusions(Statement stmt, String exclusions)
+      throws Exception {
+    setServerFlagOnAll(EXCLUSIONS_FLAG, exclusions);
+    List<String> listed = new ArrayList<>();
+    for (String token : exclusions.split(",")) {
+      listed.add(token.trim().toLowerCase());
+    }
+    TestUtils.waitFor(() -> {
+      for (String source : STICKY_SOURCES) {
+        String expected = listed.contains(source) ? "on" : "off";
+        if (!verifySessionParameterValue(
+                stmt, "yb_conn_mgr_" + source + "_permanent_sticky", expected)) {
+          return false;
+        }
+      }
+      return true;
+    }, 30000);
+  }
+
+  protected static String otherStickySources(String source) {
+    List<String> others = new ArrayList<>();
+    for (String s : STICKY_SOURCES) {
+      if (!s.equals(source)) {
+        others.add(s);
+      }
+    }
+    return String.join(",", others);
+  }
+
+  protected void clearReversibleStickinessExclusions() throws Exception {
+    try (Connection conn = connectToPostgres();
+         Statement stmt = conn.createStatement()) {
+      setReversibleStickinessExclusions(stmt, "");
+    }
+  }
+
   protected void restartClusterWithFlags(
       Map<String, String> additionalMasterFlags,
       Map<String, String> additionalTserverFlags) throws Exception {
+    markClusterNeedsRecreation();
     destroyMiniCluster();
     waitForProperShutdown();
 

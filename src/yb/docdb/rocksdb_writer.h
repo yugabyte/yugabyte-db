@@ -33,6 +33,7 @@
 #include "yb/rocksdb/write_batch.h"
 
 #include "yb/vector_index/vector_index_fwd.h"
+#include "yb/vector_index/vector_lsm_deletions.h"
 
 namespace yb {
 namespace docdb {
@@ -101,7 +102,7 @@ class TransactionalWriter : public rocksdb::DirectWriter {
   Status Finish();
   Status AddWeakIntent(
       const std::pair<KeyBuffer, dockv::IntentTypeSet>& intent_and_types,
-      const std::array<Slice, 4>& value,
+      const std::array<Slice, 3>& value,
       DocHybridTimeBuffer* doc_ht_buffer);
 
   const LWKeyValueWriteBatchPB& put_batch_;
@@ -170,7 +171,13 @@ class IntentsWriterContext {
       const Slice& key, const Slice& value, bool metadata,
       rocksdb::DirectWriteHandler& handler) = 0;
 
-  virtual Status DeleteVectorIds(Slice key, Slice ids, rocksdb::DirectWriteHandler& handler) = 0;
+  // ids are the vector ids deleted by a batch of subtransaction_id. A
+  // ValueEntryType::kDeleteVectorIds record has no subtransaction id and passes
+  // kMinSubTransactionId, so it is applied even when the subtransaction of its batch was rolled
+  // back.
+  virtual Status DeleteVectorIds(
+      Slice key, SubTransactionId subtransaction_id, Slice ids,
+      rocksdb::DirectWriteHandler& handler) = 0;
 
   virtual Status Complete(rocksdb::DirectWriteHandler& handler, bool transaction_finished) = 0;
 
@@ -293,6 +300,14 @@ class VectorIndexesUpdater {
   // at the same time, and the vector index feed is gated by it.
   Status Feed(
       rocksdb::DirectWriteHandler& handler, Slice key, Slice value, DocHybridTime write_time);
+
+  // Adds the deletions of ids, vector ids one after another, to the indexes without the reverse
+  // mapping: compaction has nothing else to drop their deleted vectors by. write_ht is the time of
+  // the reverse mapping tombstones, and gates the indexes as it does the rows, see
+  // IntentApplyShouldUpdateVectorIndex. On an xCluster target it is a source time. deletion_ht is
+  // the local time of the deletions, see VectorLSMOptions::deletions_cutoff.
+  Status DeleteVectors(Slice ids, HybridTime write_ht, HybridTime deletion_ht);
+
   Status Complete();
 
   // Whether an index this update applies to takes the row with the specified key, written at
@@ -326,6 +341,9 @@ class VectorIndexesUpdater {
   // table creation, so it does not depend on the schema version the row is packed with.
   Result<bool> TableWritesVectorReverseMapping(Slice table_key_prefix);
 
+  // Returns the batch of the index with the specified position, creating it on first use.
+  DocVectorIndexInsertBatch& Batch(size_t index);
+
   DocVectorIndexesPtr indexes_;
   SchemaPackingProvider& schema_packing_provider_;
   ConsensusFrontiers& frontiers_;
@@ -336,10 +354,9 @@ class VectorIndexesUpdater {
   DocHybridTime write_time_;
 
   struct IndexBatch {
-    // TODO(#30819 vector_index) Optimize memory management
-    DocVectorIndexInsertEntries entries;
-    // Got a row to apply to the index, possibly with a NULL vector, see Complete.
-    bool should_apply = false;
+    // Created when the index gets a row, possibly with a NULL vector, or a deletion, see Complete.
+    DocVectorIndexInsertBatchPtr insert_batch;
+    vector_index::VectorLSMDeletionList deletions;
   };
 
   std::vector<IndexBatch> batches_;
@@ -375,7 +392,9 @@ class ApplyIntentsContext : public IntentsWriterContextBase,
 
   Status Complete(rocksdb::DirectWriteHandler& handler, bool finished) override;
 
-  Status DeleteVectorIds(Slice key, Slice ids, rocksdb::DirectWriteHandler& handler) override;
+  Status DeleteVectorIds(
+      Slice key, SubTransactionId subtransaction_id, Slice ids,
+      rocksdb::DirectWriteHandler& handler) override;
 
   // Releases the holds on the vector index chunks the applied intents were inserted into.
   void WriteApplied() override;
@@ -415,7 +434,9 @@ class RemoveIntentsContext : public IntentsWriterContext {
 
   Status Complete(rocksdb::DirectWriteHandler& handler, bool finished) override;
 
-  Status DeleteVectorIds(Slice key, Slice ids, rocksdb::DirectWriteHandler& handler) override;
+  Status DeleteVectorIds(
+      Slice key, SubTransactionId subtransaction_id, Slice ids,
+      rocksdb::DirectWriteHandler& handler) override;
 
  private:
   uint8_t reason_;
@@ -513,6 +534,9 @@ class NonTransactionalBatchWriter : public rocksdb::DirectWriter,
 
   // Released by WriteApplied, at the latest on destruction.
   vector_index::VectorLSMChunkHolds chunk_holds_;
+
+  // Shared by all records the op applies, see Apply.
+  std::optional<VectorIndexesUpdater> vector_indexes_updater_;
 };
 
 // Context class for dumping intents records for a transaction.
@@ -529,7 +553,9 @@ class DumpIntentsContext : public IntentsWriterContextBase {
       const Slice& reverse_index_key, const Slice& reverse_index_value, bool metadata,
       rocksdb::DirectWriteHandler& handler) override;
 
-  Status DeleteVectorIds(Slice key, Slice ids, rocksdb::DirectWriteHandler& handler) override;
+  Status DeleteVectorIds(
+      Slice key, SubTransactionId subtransaction_id, Slice ids,
+      rocksdb::DirectWriteHandler& handler) override;
 
   Status Complete(rocksdb::DirectWriteHandler& handler, bool transaction_finished) override;
 

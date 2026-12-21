@@ -22,6 +22,7 @@
 #include "yb/util/flags.h"
 #include "yb/util/metrics.h"
 #include "yb/util/size_literals.h"
+#include "yb/util/status_format.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/unique_lock.h"
 
@@ -91,6 +92,19 @@ void ConvertField(const Value& value, Writer& writer) {
 template <class Converter, class Type>
 using RefForConverter = std::conditional_t<HasRead<uint64_t, Converter>, Type, const Type>&;
 
+template <class Writer>
+requires(HasAppend<uint64_t, uint64_t, Writer>)
+void Convert(size_t flags, const std::string& value, Writer& writer) {
+  writer.template Append<uint64_t>(value.size());
+  writer.AppendBytes(value);
+}
+
+template <class Reader>
+requires(HasRead<uint64_t, Reader>)
+void Convert(size_t flags, std::string& value, Reader& reader) {
+  value = reader.ReadBytes(reader.template Read<uint64_t>()).ToBuffer();
+}
+
 template <class Converter>
 void Convert(size_t flags, RefForConverter<Converter, LayerInfo> entry, Converter& serializer) {
   ConvertField<uint64_t>(entry.size, serializer);
@@ -130,6 +144,28 @@ void Convert(size_t flags, RefForConverter<Converter, Config> config, Converter&
   ConvertField<uint64_t>(config.connectivity_base, serializer);
 }
 
+// The first byte of the footer is a set of flags for the fields it holds:
+//   0x01, always set: the fields of every release.
+//   0x02: every block ends with a CRC32C trailer, see kBlockTrailerSize.
+//   0x04: the tenant directory, see Header::tenant_directory_block.
+//   0x08: vector deletions, see Header::deletion_block.
+// A chunk without trailers, tenants and deletions holds 0x01 alone, which older releases read as
+// their version 1. They also read 0x03 like version 1: they find data inside a block by offsets
+// from other blocks and never read past them, so they ignore the trailers, keeping rollback
+// possible.
+constexpr uint8_t kFooterBase = 0x01;
+constexpr uint8_t kFooterBlockTrailers = 0x02;
+constexpr uint8_t kFooterTenantDirectory = 0x04;
+constexpr uint8_t kFooterDeletions = 0x08;
+constexpr uint8_t kFooterKnownFlags =
+    kFooterBase | kFooterBlockTrailers | kFooterTenantDirectory | kFooterDeletions;
+
+uint8_t FooterFlags(const Header& header, HasBlockTrailers has_block_trailers) {
+  return kFooterBase | (has_block_trailers ? kFooterBlockTrailers : 0) |
+         (header.num_tenant_directory_blocks ? kFooterTenantDirectory : 0) |
+         (header.num_deletions ? kFooterDeletions : 0);
+}
+
 template <class Converter>
 void Convert(size_t flags, RefForConverter<Converter, Header> header, Converter& serializer) {
   ConvertField<uint64_t>(header.dimensions, serializer);
@@ -142,6 +178,19 @@ void Convert(size_t flags, RefForConverter<Converter, Header> header, Converter&
   ConvertField<uint64_t>(header.vector_data_block, serializer);
   ConvertField<uint64_t>(header.vector_data_amount_per_block, serializer);
   ConvertVector(flags, header.layers, serializer);
+  if (flags & kFooterTenantDirectory) {
+    ConvertField<uint64_t>(header.tenant_directory_block, serializer);
+    ConvertField<uint64_t>(header.num_tenant_directory_blocks, serializer);
+    ConvertVector(flags, header.tenant_directory_boundaries, serializer);
+  }
+  if (flags & kFooterDeletions) {
+    ConvertField<uint64_t>(header.num_deletions, serializer);
+    ConvertField<uint64_t>(header.deletion_bits, serializer);
+    ConvertField<uint64_t>(header.deletion_block, serializer);
+    ConvertField<uint64_t>(header.deletion_filter_bits, serializer);
+    ConvertField<uint64_t>(header.deletion_filter_block, serializer);
+    ConvertField<uint64_t>(header.deletion_filter_size, serializer);
+  }
 }
 
 class WriteCounter {
@@ -155,34 +204,17 @@ class WriteCounter {
     value_ += sizeof(Value);
   }
 
+  void AppendBytes(const std::string& value) {
+    value_ += value.size();
+  }
+
  private:
   size_t value_ = 0;
 };
 
-// The first byte of the footer is a set of flags for the fields it holds:
-//   0x01, always set: the fields of every release.
-//   0x02: every block ends with a CRC32C trailer, see kBlockTrailerSize. 0x04 is left for the
-//   tenant directory of #36086.
-// A chunk without trailers holds 0x01 alone, which older releases read as their version 1. They
-// also read 0x03 like version 1: they find data inside a block by offsets from other blocks and
-// never read past them, so they ignore the trailers, keeping rollback possible.
-constexpr uint8_t kFooterBase = 0x01;
-constexpr uint8_t kFooterBlockTrailers = 0x02;
-constexpr uint8_t kFooterKnownFlags = kFooterBase | kFooterBlockTrailers;
-
-// TODO(vector_index): #36086 computes the flags from the header alone, FooterFlags(header). When
-// merging, take both, FooterFlags(header, has_block_trailers), since the trailer decision is the
-// builder's, fixed once per file.
-uint8_t FooterFlags(HasBlockTrailers has_block_trailers) {
-  return kFooterBase | (has_block_trailers ? kFooterBlockTrailers : 0);
-}
-
-size_t SerializedSize(const Header& header) {
+size_t SerializedSize(const Header& header, size_t flags) {
   WriteCounter counter;
-  // No footer field depends on kFooterBlockTrailers.
-  // TODO(vector_index): the tenant directory fields of #36086 depend on its flag, so when merging
-  // pass the flags of the header here instead of kFooterBase, as #36086 does.
-  Convert(kFooterBase, header, counter);
+  Convert(flags, header, counter);
   return counter.value();
 }
 
@@ -199,6 +231,12 @@ class SliceReader {
     Value result;
     memcpy(&result, input_.data(), sizeof(result));
     input_.RemovePrefix(sizeof(Value));
+    return result;
+  }
+
+  Slice ReadBytes(size_t size) {
+    auto result = input_.Prefix(size);
+    input_.RemovePrefix(size);
     return result;
   }
  private:
@@ -270,8 +308,12 @@ struct CachedBlock {
 
   void Init(BlockCache& cache_, DataBlock&& context_data, size_t block_end) {
     Init(cache_, context_data.size, block_end);
+    // An empty deletion block without a trailer is never taken, and the cache rejects an entry that
+    // takes no space.
+    if (!size) {
+      return;
+    }
 
-    DCHECK_GT(context_data.size, 0);
     bool has_data;
     {
       std::lock_guard lock(mutex);
@@ -285,6 +327,7 @@ struct CachedBlock {
 
   // The caller should call Release only if this succeeds.
   Result<const std::byte*> Take(RandomAccessFile& file, HasBlockTrailers has_trailer) {
+    DCHECK_GT(size, 0);
     cache->metrics().query->Increment();
 
     UniqueLock lock(mutex);
@@ -407,13 +450,13 @@ FileBlockCacheBuilder::FileBlockCacheBuilder()
 }
 
 DataBlock FileBlockCacheBuilder::MakeFooter(const Header& header) const {
+  const auto flags = FooterFlags(header, has_block_trailers_);
   DataBlock buffer(
     sizeof(uint8_t) +
-    SerializedSize(header) + sizeof(uint64_t) * blocks_.size() +
+    SerializedSize(header, flags) + sizeof(uint64_t) * blocks_.size() +
     sizeof(uint32_t) + // CRC32
     sizeof(uint64_t)); // Size
   BlockWriter writer(buffer);
-  const auto flags = FooterFlags(has_block_trailers_);
   writer.Append<uint8_t>(flags);
   Convert(flags, header, writer);
   uint64_t sum = 0;
@@ -436,6 +479,7 @@ FileBlockCache::FileBlockCache(
   }
   has_block_trailers_ = HasBlockTrailers(
       builder->has_block_trailers() && !FLAGS_TEST_yb_hnsw_ignore_block_trailers);
+  block_trailer_size_ = builder->has_block_trailers() ? kBlockTrailerSize : 0;
   auto& blocks = builder->blocks();
   size_t total_size = 0;
   size_t index = 0;
@@ -474,7 +518,8 @@ Result<Header> FileBlockCache::Load() {
   // SliceReader does not check bounds, so require the flags and the header without layers.
   SCHECK_GE(
       footer_size,
-      sizeof(uint8_t) + SerializedSize(Header()) + sizeof(uint32_t) + sizeof(FooterSizeType),
+      sizeof(uint8_t) + SerializedSize(Header(), kFooterBase) + sizeof(uint32_t) +
+          sizeof(FooterSizeType),
       Corruption, "Footer size too small");
   if (footer_size > buffer.size()) {
     buffer.resize(footer_size);
@@ -493,8 +538,12 @@ Result<Header> FileBlockCache::Load() {
   SCHECK(
       (flags & kFooterBase) && !(flags & ~kFooterKnownFlags), Corruption,
       Format("Unsupported vector index file flags: $0", flags));
+  // The size check above covers only the fields of every release.
+  SCHECK_GE(
+      reader.Left(), SerializedSize(Header(), flags), Corruption, "Footer size too small");
   has_block_trailers_ = HasBlockTrailers(
       (flags & kFooterBlockTrailers) && !FLAGS_TEST_yb_hnsw_ignore_block_trailers);
+  block_trailer_size_ = (flags & kFooterBlockTrailers) ? kBlockTrailerSize : 0;
   Deserialize(flags, header, reader);
   AllocateBlocks(reader.Left() / sizeof(uint64_t));
   size_t prev_end = 0;
@@ -512,6 +561,10 @@ Result<const std::byte*> FileBlockCache::Take(size_t index) {
 
 void FileBlockCache::Release(size_t index) {
   blocks_[index].Release();
+}
+
+size_t FileBlockCache::BlockContentsSize(size_t index) const {
+  return blocks_[index].size - block_trailer_size_;
 }
 
 BlockCache::BlockCache(

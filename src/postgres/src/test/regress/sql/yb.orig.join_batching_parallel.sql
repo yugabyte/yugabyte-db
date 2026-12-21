@@ -40,12 +40,10 @@ analyze r, s, t, u;
 set yb_enable_cbo = on;
 set yb_prefer_bnl = off; -- disable pre-BNL-hint compatibility mode
 
--- Force BNL by default
+-- Hash and merge joins are off, and each query names its joins and scans
+-- with hints.
 SET enable_hashjoin = off;
 SET enable_mergejoin = off;
-SET enable_seqscan = off;
-SET enable_material = off;
-SET enable_nestloop = off;
 
 SET yb_bnl_batch_size = 3;
 
@@ -56,16 +54,19 @@ SET yb_bnl_batch_size = 3;
 -- bnl_serial and bnl_unbatched so a caller can assert more than the counts;
 -- the next call replaces them.
 --
--- `query` carries its own hint comment.  pg_hint_plan prefers a nested
--- statement's own hints to the caller's, and everything built in front of the
--- comment here -- EXPLAIN options, a table name -- stays within the characters
--- it allows to precede a hint.  The settings are local, so the caller's session
--- is unchanged on return.
+-- `query` carries its own hint comment, with YbBatchedNL on each join it
+-- batches.  The unbatched run replaces those hints with NestLoop and sets the
+-- batch size to 1, so none of its joins batches.  pg_hint_plan prefers a
+-- nested statement's own hints to the caller's, and everything built in front
+-- of the comment here -- EXPLAIN options, a table name -- stays within the
+-- characters it allows to precede a hint.  The settings are local, so the
+-- caller's session is unchanged on return.
 create function bnl_variants(query text) returns setof text
 language plpgsql as $$
 declare
   regimes  text[] := array['parallel', 'serial', 'unbatched'];
   regime   text;
+  rquery   text;
   line     text;
   n        bigint;
   counts   text := '';
@@ -86,20 +87,20 @@ begin
                        case regime when 'parallel' then '2' else '0' end, true);
     perform set_config('yb_bnl_batch_size',
                        case regime when 'unbatched' then '1' else '3' end, true);
-    -- Batching is the only join method the settings above leave enabled, so
-    -- plain nested loops have to come back for the run that takes it away.
-    perform set_config('enable_nestloop',
-                       case regime when 'unbatched' then 'on' else 'off' end,
-                       true);
+    rquery := case regime
+                when 'unbatched' then regexp_replace(query, '\mYbBatchedNL\(',
+                                                     'NestLoop(', 'g')
+                else query
+              end;
 
     return next '-- ' || regime;
     begin
-      for line in execute 'explain (costs off) ' || query
+      for line in execute 'explain (costs off) ' || rquery
       loop
         return next line;
       end loop;
 
-      execute 'create temporary table bnl_' || regime || ' as ' || query;
+      execute 'create temporary table bnl_' || regime || ' as ' || rquery;
     exception when others then
       -- One regime failing must not take the others down with it, or a planner
       -- error in any of them hides every result this reports.  Parenthesized
@@ -153,12 +154,6 @@ end $$;
 -- https://github.com/yugabyte/yugabyte-db/issues/28847
 --
 
--- The explicit joins and the collapse limit keep the planner on the join tree
--- the Leading hint names, which keeps the Leading hint pruning from meeting a
--- Gather it does not tolerate yet.
--- Workaround for https://github.com/yugabyte/yugabyte-db/issues/28510
-set join_collapse_limit = 1;
-
 select bnl_variants($q$
 /*+
   Leading(((r t) (s u)))
@@ -184,8 +179,6 @@ select count(*) nrows,
     count(c) c_cnt, count(distinct c) c_ndv, min(c) c_min, max(c) c_max
   from bnl_parallel;
 
-reset join_collapse_limit;
-
 --
 -- #34069: a batched index condition whose outer expression spans two relations
 -- batched by two different joins.  t2b is probed on its first key column with
@@ -193,15 +186,11 @@ reset join_collapse_limit;
 -- and the probe list is built with one index into both batches, so it holds
 -- their diagonal instead of their cross product and rows go missing.
 --
--- No Leading hint: that hint is what enables the join pruning that rejects a
--- Gather at an intermediate join (#28510), and without it that pruning never
--- runs.  The explicit joins and the collapse limit fix the join tree instead,
--- and the data fixes each join's direction: t1a and t1b are small, t2 is not,
--- so each join is cheapest with the t1 side, or the filtered t2b, as its
--- batched outer.
 -- Expected: the top join cannot batch t1b without splitting the expression
 -- across two joins, so it stays a plain nested loop despite its YbBatchedNL
--- hint, and all three runs return the same rows.
+-- hint, and all three runs return the same rows.  With the hinted join
+-- refused, the serial run does not keep t1b on the outer side that the
+-- Leading hint names.
 --
 
 create table t1 (a int, b int, primary key (a asc));
@@ -211,10 +200,10 @@ insert into t2
   select a, b from generate_series(1, 100) a, generate_series(1, 10) b;
 analyze t1, t2;
 
-set join_collapse_limit = 1;
-
 select bnl_variants($q$
 /*+
+  Leading((t1b (t1a (t2b t2a))))
+  SeqScan(t1b)
   IndexScan(t1a)
   IndexScan(t2a)
   IndexScan(t2b)
@@ -230,5 +219,3 @@ from
     on t2a.b = t1b.b + t1a.b
 where t2b.b <= 3
 $q$);
-
-reset join_collapse_limit;
