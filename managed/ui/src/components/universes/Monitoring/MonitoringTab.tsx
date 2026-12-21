@@ -64,6 +64,7 @@ interface MonitoringTabProps {
   showClassicMetrics: boolean;
   showQueries: boolean;
   showAdvancedMetrics: boolean;
+  preferAdvancedMetrics: boolean;
   showClusterLoad: boolean;
   showDatabases: boolean;
   registrationMode?: PaRegistrationMode;
@@ -78,6 +79,7 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
   showClassicMetrics,
   showQueries,
   showAdvancedMetrics,
+  preferAdvancedMetrics,
   showClusterLoad,
   showDatabases,
   registrationMode,
@@ -142,12 +144,17 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
     (useSettled ? settled.showDatabases : showDatabases) && !!showDatabasesView;
   const paRegistrationMode = useSettled ? settled.registrationMode : registrationMode;
 
+  // Advanced Metrics replaces Classic when preferred. Classic stays as the fallback for a universe
+  // Advanced Metrics can't show, but isn't offered while that is still loading.
+  const hideClassicMetrics = preferAdvancedMetrics && (showPaAdvancedMetrics || isPaPending);
   const metricsSubTabs: MetricsSubTab[] = [
-    ...(showClassicMetrics ? [MetricsSubTab.CLASSIC] : []),
+    ...(showClassicMetrics && !hideClassicMetrics ? [MetricsSubTab.CLASSIC] : []),
     ...(showPaAdvancedMetrics ? [MetricsSubTab.ADVANCED] : [])
   ];
   const items: MonitoringItem[] = [
-    ...(metricsSubTabs.length ? [MonitoringItem.METRICS] : []),
+    ...(metricsSubTabs.length || (showClassicMetrics && isPaPending)
+      ? [MonitoringItem.METRICS]
+      : []),
     ...(showQueries ? [MonitoringItem.QUERIES] : []),
     ...(showPaClusterLoad ? [MonitoringItem.CLUSTER_LOAD] : []),
     ...(showPaDatabases ? [MonitoringItem.DATABASES] : [])

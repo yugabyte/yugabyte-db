@@ -988,6 +988,10 @@ class UniverseDetail extends Component {
               showClassicMetrics={showClassicMetrics}
               showQueries={showQueries}
               showAdvancedMetrics={showAdvancedMetrics}
+              preferAdvancedMetrics={runtimeConfigEnabled(
+                runtimeConfigs,
+                RuntimeConfigKey.PA_ADVANCED_METRICS
+              )}
               showClusterLoad={showClusterLoad}
               showDatabases={showPerfAdvisor}
               registrationMode={universePaRegistrationStatus?.data?.mode}
