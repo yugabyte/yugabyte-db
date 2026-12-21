@@ -1024,7 +1024,7 @@ LWLockQueueSelf(LWLock *lock, LWLockMode mode)
 	 * caller can fall back to restarting all backends.
 	 */
 	if (MyProc == NULL && !IsUnderPostmaster)
-		elog(ERROR, "postmaster cannot wait for an LWLock");
+		elog(ERROR, "postmaster cannot wait for an LWLock (%s)", T_NAME(lock));
 
 	/*
 	 * If we don't have a PGPROC structure, there's no way to wait. This
