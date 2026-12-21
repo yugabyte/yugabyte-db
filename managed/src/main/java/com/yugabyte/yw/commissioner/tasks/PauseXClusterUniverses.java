@@ -22,6 +22,7 @@ public class PauseXClusterUniverses extends XClusterConfigTaskBase {
   @Override
   protected void createPrecheckTasks(Universe universe) {
     super.createPrecheckTasks(universe);
+    createCheckXClusterUniverseKeysInKms(universe);
     XClusterConfig xClusterConfig = getXClusterConfigFromTaskParams();
     // The source is frozen before the target's prechecks run, so check both while locking the
     // source.
