@@ -403,9 +403,12 @@ public class AeonIntegrationService {
 
   /**
    * Finishes deleting an integration, whose keys {@link #delete} already revoked: removes it from
-   * every collector of the customer, then deletes the row. A collector that cannot be reached is
-   * skipped: the integration's keys are revoked, and the sync loop removes the export config the
-   * collector still holds once it can reach it. Any other refusal leaves the integration in place.
+   * every collector of the customer, then deletes the row. The row stays, in DELETING, until every
+   * collector has let go of the integration: once it is gone, nothing else would remove the export
+   * config a collector still holds. A collector that is gone for good stops holding the delete up
+   * once it is removed from YBA.
+   *
+   * @throws PlatformServiceException naming the collectors that could not be reached or refused
    */
   public void finishDelete(AeonIntegration integration, List<PACollector> collectors) {
     List<Universe> inUse = universesUsing(integration);
@@ -417,21 +420,29 @@ public class AeonIntegrationService {
               + " were registered against the integration while it was being deleted. Unregister"
               + " them to finish deleting it");
     }
+    // Every collector is tried each time, so one that is down does not keep the others waiting.
+    List<String> failures = new ArrayList<>();
     for (PACollector collector : collectors) {
       try {
         paClient.deleteExportConfig(collector, integration.getUuid());
       } catch (PlatformServiceException e) {
-        if (e.getHttpStatus() == BAD_GATEWAY) {
+        if (e.getHttpStatus() != NOT_FOUND) {
           log.warn(
-              "Could not reach collector {} to remove Aeon integration {}; it is removed once the"
-                  + " collector is back",
-              collector.getUuid(),
+              "Could not remove Aeon integration {} from collector {}",
               integration.getUuid(),
+              collector.getUuid(),
               e);
-        } else if (e.getHttpStatus() != NOT_FOUND) {
-          throw e;
+          failures.add(collector.getPaUrl() + ": " + e.getMessage());
         }
       }
+    }
+    if (!failures.isEmpty()) {
+      throw new PlatformServiceException(
+          BAD_GATEWAY,
+          "The integration is deleted once every Perf Advisor Collector has removed it. Could not"
+              + " remove it from "
+              + String.join("; ", failures)
+              + ". Remove a collector that is gone for good from YugabyteDB Anywhere");
     }
     locked(
         integration.getUuid(),

@@ -13,6 +13,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.endsWith;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -86,7 +87,7 @@ public class PACollectorSyncTest extends FakeDBApplication {
     ApiHelper.HttpResponse registered = mock(ApiHelper.HttpResponse.class);
     when(registered.getStatus()).thenReturn(200);
     when(registered.getBody()).thenReturn(Json.newObject());
-    when(mockApiHelper.putHttpRequest(contains("/external-clusters/"), any(), anyMap()))
+    when(mockApiHelper.putHttpRequest(contains("/external-clusters/"), any(), anyMap(), any()))
         .thenReturn(registered);
   }
 
@@ -141,7 +142,10 @@ public class PACollectorSyncTest extends FakeDBApplication {
       // The universe is registered with YBM too, with the integration's service key.
       verify(mockApiHelper)
           .putHttpRequest(
-              endsWith("/external-clusters/" + universe.getUniverseUUID()), any(), anyMap());
+              endsWith("/external-clusters/" + universe.getUniverseUUID()),
+              any(),
+              anyMap(),
+              eq(Duration.ofSeconds(30)));
       RecordedRequest push = server.takeRequest();
       assertThat(push.getMethod(), equalTo("PUT"));
       assertThat(push.getPath(), containsString("/api/v2/export-configs/" + integration.getUuid()));
@@ -258,7 +262,7 @@ public class PACollectorSyncTest extends FakeDBApplication {
       when(refused.getStatus()).thenReturn(400);
       when(refused.getBody())
           .thenReturn(Json.parse("{\"error\":{\"detail\":\"Malformed universe\"}}"));
-      when(mockApiHelper.putHttpRequest(contains("/external-clusters/"), any(), anyMap()))
+      when(mockApiHelper.putHttpRequest(contains("/external-clusters/"), any(), anyMap(), any()))
           .thenReturn(refused);
 
       server.enqueue(new MockResponse().setBody("{}"));

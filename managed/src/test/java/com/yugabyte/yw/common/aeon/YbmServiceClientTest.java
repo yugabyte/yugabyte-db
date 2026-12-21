@@ -9,6 +9,7 @@ import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -151,14 +152,20 @@ public class YbmServiceClientTest {
   public void testRegisterPutsTheUniverseWithTheServiceKey() {
     UUID universeUuid = UUID.randomUUID();
     ApiHelper.HttpResponse ok = response(200, "{\"data\":{}}");
-    when(apiHelper.putHttpRequest(eq(clusterUrl(universeUuid)), any(), anyMap())).thenReturn(ok);
+    when(apiHelper.putHttpRequest(
+            eq(clusterUrl(universeUuid)), any(), anyMap(), eq(YbmServiceClient.TIMEOUT)))
+        .thenReturn(ok);
     JsonNode registration = Json.parse("{\"services\":[\"PA_ONLINE\"]}");
 
     client.register(YBM, "service-key", claims, universeUuid, registration);
 
     ArgumentCaptor<Map<String, String>> headers = ArgumentCaptor.forClass(Map.class);
     verify(apiHelper)
-        .putHttpRequest(eq(clusterUrl(universeUuid)), eq(registration), headers.capture());
+        .putHttpRequest(
+            eq(clusterUrl(universeUuid)),
+            eq(registration),
+            headers.capture(),
+            eq(YbmServiceClient.TIMEOUT));
     assertThat(headers.getValue().get("Authorization"), equalTo("Bearer service-key"));
   }
 
@@ -170,7 +177,9 @@ public class YbmServiceClientTest {
             200,
             "{\"data\":{\"state\":\"ACTIVE\",\"perf_advisor\":{\"wanted\":true,"
                 + "\"registered\":false,\"error\":\"no metrics\"}}}");
-    when(apiHelper.putHttpRequest(eq(clusterUrl(universeUuid)), any(), anyMap())).thenReturn(ok);
+    when(apiHelper.putHttpRequest(
+            eq(clusterUrl(universeUuid)), any(), anyMap(), eq(YbmServiceClient.TIMEOUT)))
+        .thenReturn(ok);
 
     PerfAdvisorStatus status =
         client.register(YBM, "service-key", claims, universeUuid, Json.newObject());
@@ -183,7 +192,8 @@ public class YbmServiceClientTest {
     UUID universeUuid = UUID.randomUUID();
     ApiHelper.HttpResponse refused =
         response(400, "{\"error\":{\"detail\":\"Malformed universe\"}}");
-    when(apiHelper.putHttpRequest(eq(clusterUrl(universeUuid)), any(), anyMap()))
+    when(apiHelper.putHttpRequest(
+            eq(clusterUrl(universeUuid)), any(), anyMap(), eq(YbmServiceClient.TIMEOUT)))
         .thenReturn(refused);
 
     YbmException e =
@@ -202,7 +212,8 @@ public class YbmServiceClientTest {
     ApiHelper.HttpResponse notFound = response(404, "{}");
     ApiHelper.HttpResponse deleted = response(204, "{}");
     ApiHelper.HttpResponse failed = response(500, "{}");
-    when(apiHelper.deleteHttpRequest(eq(clusterUrl(universeUuid)), anyMap()))
+    when(apiHelper.deleteHttpRequest(
+            eq(clusterUrl(universeUuid)), anyMap(), isNull(), eq(YbmServiceClient.TIMEOUT)))
         .thenReturn(notFound, deleted, failed);
 
     client.deregister(YBM, "service-key", claims, universeUuid);

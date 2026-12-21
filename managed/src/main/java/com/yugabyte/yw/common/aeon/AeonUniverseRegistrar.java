@@ -5,6 +5,7 @@ package com.yugabyte.yw.common.aeon;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.Striped;
 import com.yugabyte.yw.common.aeon.YbmServiceClient.PerfAdvisorStatus;
+import com.yugabyte.yw.common.aeon.YbmServiceClient.YbmException;
 import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.AeonRegisteredUniverse;
 import com.yugabyte.yw.models.CustomerTask;
@@ -15,9 +16,11 @@ import java.time.Instant;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.Lock;
@@ -66,7 +69,29 @@ public class AeonUniverseRegistrar {
    * Perf Advisor could not take the universe, if it could not.
    */
   private record Pushed(
-      UUID integrationUuid, int version, Object tasks, Instant at, String perfAdvisorError) {}
+      UUID integrationUuid, int version, TaskState tasks, Instant at, String perfAdvisorError) {}
+
+  /**
+   * What changes when the universe's tasks do: the ones running, and the latest one to finish. The
+   * push itself carries more of them; this only tells when to push.
+   */
+  record TaskState(List<UUID> running, UUID lastFinished) {
+    static TaskState of(List<CustomerTask> tasks) {
+      List<UUID> running =
+          tasks.stream()
+              .filter(task -> task.getCompletionTime() == null)
+              .map(CustomerTask::getTaskUUID)
+              .sorted(Comparator.naturalOrder())
+              .toList();
+      UUID lastFinished =
+          tasks.stream()
+              .filter(task -> task.getCompletionTime() != null)
+              .max(Comparator.comparing(CustomerTask::getCompletionTime))
+              .map(CustomerTask::getTaskUUID)
+              .orElse(null);
+      return new TaskState(running, lastFinished);
+    }
+  }
 
   @Inject
   public AeonUniverseRegistrar(YbmServiceClient ybm, AeonUniverseExport export) {
@@ -136,7 +161,7 @@ public class AeonUniverseRegistrar {
           integration.getUuid());
     }
     Instant now = clock.instant();
-    Object tasks = taskState(universeUuid);
+    TaskState tasks = taskState(universeUuid);
     PerfAdvisorStatus status;
     try {
       status = push(integration, universe);
@@ -180,23 +205,43 @@ public class AeonUniverseRegistrar {
     Map<UUID, Universe> universesByUuid =
         universes.stream()
             .collect(Collectors.toMap(Universe::getUniverseUUID, Function.identity(), (a, b) -> a));
+    Map<UUID, AeonIntegration> integrationsByUuid =
+        integrations.stream()
+            .collect(Collectors.toMap(AeonIntegration::getUuid, Function.identity(), (a, b) -> a));
+    // Integrations whose YBM could not be reached this tick: each further call would only wait out
+    // its timeout too, so the rest of their universes wait for the next tick.
+    Set<UUID> unreachable = new HashSet<>();
     for (AeonIntegration integration : integrations) {
-      deregisterUnused(integration, universesByUuid, errors);
+      deregisterUnused(integration, universesByUuid, errors, unreachable);
     }
     for (AeonIntegration integration : integrations) {
       if (integration.isDeleting()) {
         continue;
       }
       for (Universe universe : universes) {
+        if (unreachable.contains(integration.getUuid())) {
+          break;
+        }
         if (integration.getUuid().equals(universe.getUniverseDetails().getAeonIntegrationUuid())) {
-          registerIfDue(integration, universe, errors);
+          registerIfDue(integration, universe, integrationsByUuid, errors, unreachable);
         }
       }
     }
   }
 
+  /**
+   * Whether a failed call means YBM could not be reached at all, rather than that it answered and
+   * refused.
+   */
+  private static boolean isUnreachable(Exception e) {
+    return !(e instanceof YbmException);
+  }
+
   private void deregisterUnused(
-      AeonIntegration integration, Map<UUID, Universe> universes, Map<UUID, String> errors) {
+      AeonIntegration integration,
+      Map<UUID, Universe> universes,
+      Map<UUID, String> errors,
+      Set<UUID> unreachable) {
     for (AeonRegisteredUniverse registered :
         AeonRegisteredUniverse.listFor(integration.getUuid())) {
       UUID universeUuid = registered.getUniverseUuid();
@@ -217,6 +262,15 @@ public class AeonUniverseRegistrar {
         // registerNow. Whether it ends up using the integration is known once the task is done.
         continue;
       }
+      if (unreachable.contains(integration.getUuid())) {
+        if (!integration.isDeleting()) {
+          continue;
+        }
+        // Deleting the integration does not wait on YBM; see below.
+        registered.delete();
+        pushed.remove(universeUuid);
+        continue;
+      }
       try {
         ybm.deregister(
             integration.getYbmUrl(),
@@ -228,6 +282,9 @@ public class AeonUniverseRegistrar {
             universeUuid,
             integration.getUuid());
       } catch (Exception e) {
+        if (isUnreachable(e)) {
+          unreachable.add(integration.getUuid());
+        }
         if (!integration.isDeleting()) {
           log.warn(
               "Failed to deregister universe {} from Aeon integration {}",
@@ -257,26 +314,46 @@ public class AeonUniverseRegistrar {
   }
 
   private void registerIfDue(
-      AeonIntegration integration, Universe universe, Map<UUID, String> errors) {
+      AeonIntegration integration,
+      Universe universe,
+      Map<UUID, AeonIntegration> integrations,
+      Map<UUID, String> errors,
+      Set<UUID> unreachable) {
     Lock lock = universeLocks.get(universe.getUniverseUUID());
     lock.lock();
     try {
-      doRegisterIfDue(integration, universe, errors);
+      doRegisterIfDue(integration, universe, integrations, errors, unreachable);
     } finally {
       lock.unlock();
     }
   }
 
   private void doRegisterIfDue(
-      AeonIntegration integration, Universe universe, Map<UUID, String> errors) {
+      AeonIntegration integration,
+      Universe universe,
+      Map<UUID, AeonIntegration> integrations,
+      Map<UUID, String> errors,
+      Set<UUID> unreachable) {
     UUID universeUuid = universe.getUniverseUUID();
     AeonRegisteredUniverse registered = AeonRegisteredUniverse.get(universeUuid);
     if (registered != null && !registered.getIntegrationUuid().equals(integration.getUuid())) {
       // Still registered through the integration it used before; it moves once that is undone.
+      // Said here as well, or this integration would look fine while YBM does not have the
+      // universe through it.
+      AeonIntegration previous = integrations.get(registered.getIntegrationUuid());
+      errors.putIfAbsent(
+          integration.getUuid(),
+          "Universe "
+              + universe.getName()
+              + " is waiting to be deregistered from Aeon integration "
+              + (previous == null
+                  ? registered.getIntegrationUuid()
+                  : "'" + previous.getName() + "'")
+              + " before it can register through this one");
       return;
     }
     Instant now = clock.instant();
-    Object tasks = taskState(universeUuid);
+    TaskState tasks = taskState(universeUuid);
     Pushed last = pushed.get(universeUuid);
     if (registered != null
         && last != null
@@ -292,6 +369,9 @@ public class AeonUniverseRegistrar {
     try {
       status = push(integration, universe);
     } catch (Exception e) {
+      if (isUnreachable(e)) {
+        unreachable.add(integration.getUuid());
+      }
       log.warn(
           "Failed to register universe {} through Aeon integration {}",
           universeUuid,
@@ -323,7 +403,7 @@ public class AeonUniverseRegistrar {
       AeonIntegration integration,
       Universe universe,
       AeonRegisteredUniverse registered,
-      Object tasks,
+      TaskState tasks,
       Instant now,
       String perfAdvisorError) {
     UUID universeUuid = universe.getUniverseUUID();
@@ -376,26 +456,7 @@ public class AeonUniverseRegistrar {
     }
   }
 
-  /**
-   * What changes when the universe's tasks do: the ones running, and the latest one to finish. The
-   * push itself carries more of them; this only tells when to push.
-   */
-  private static Object taskState(UUID universeUuid) {
-    List<UUID> running =
-        CustomerTask.findIncompleteByTargetUUID(universeUuid).stream()
-            .map(CustomerTask::getTaskUUID)
-            .sorted(Comparator.naturalOrder())
-            .toList();
-    CustomerTask lastFinished =
-        CustomerTask.find
-            .query()
-            .where()
-            .eq("targetUUID", universeUuid)
-            .isNotNull("completionTime")
-            .orderBy()
-            .desc("completionTime")
-            .setMaxRows(1)
-            .findOne();
-    return List.of(running, lastFinished == null ? "" : lastFinished.getTaskUUID());
+  private static TaskState taskState(UUID universeUuid) {
+    return TaskState.of(AeonUniverseExport.recentTasks(universeUuid));
   }
 }

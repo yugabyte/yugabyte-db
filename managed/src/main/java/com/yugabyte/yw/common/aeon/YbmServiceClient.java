@@ -32,7 +32,7 @@ public class YbmServiceClient {
 
   static final String SCOPE = "pa-ingest";
 
-  private static final Duration TIMEOUT = Duration.ofSeconds(30);
+  static final Duration TIMEOUT = Duration.ofSeconds(30);
 
   private final ApiHelper apiHelper;
 
@@ -166,7 +166,8 @@ public class YbmServiceClient {
             apiHelper.putHttpRequest(
                 clustersUrl(ybmUrl, claims) + "/" + universeUuid,
                 registration,
-                headers(serviceKey)),
+                headers(serviceKey),
+                TIMEOUT),
             "register universe " + universeUuid,
             ClusterStatusResponse.class);
     return response == null || response.data() == null ? null : response.data().perfAdvisor();
@@ -177,7 +178,10 @@ public class YbmServiceClient {
       String ybmUrl, String serviceKey, AeonServiceKey claims, UUID universeUuid) {
     ApiHelper.HttpResponse response =
         apiHelper.deleteHttpRequest(
-            clustersUrl(ybmUrl, claims) + "/" + universeUuid, headers(serviceKey));
+            clustersUrl(ybmUrl, claims) + "/" + universeUuid,
+            headers(serviceKey),
+            null /* params */,
+            TIMEOUT);
     if (response.getStatus() == NOT_FOUND) {
       return;
     }

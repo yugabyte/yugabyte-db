@@ -19,9 +19,11 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.aeon.AeonUniverseRegistrar.AeonRegistrationException;
 import com.yugabyte.yw.common.aeon.YbmServiceClient.PerfAdvisorStatus;
 import com.yugabyte.yw.common.aeon.YbmServiceClient.YbmException;
@@ -383,5 +385,57 @@ public class AeonUniverseRegistrarTest extends FakeDBApplication {
     errors.clear();
     tick(integration);
     assertThat(errors.isEmpty(), equalTo(true));
+  }
+
+  /** An unreachable YBM is not called again for the integration's other universes that tick. */
+  @Test
+  public void testAnUnreachableYbmIsNotCalledAgainInTheSameTick() {
+    Universe second = use(ModelFactory.createUniverse("u2", customer.getId()), integration);
+    doThrow(new PlatformServiceException(INTERNAL_SERVER_ERROR, "connection timed out"))
+        .when(ybm)
+        .register(any(), any(), any(), any(), any());
+
+    tick(integration);
+
+    verify(ybm, times(1)).register(any(), any(), any(), any(), any());
+    assertThat(errors.get(integration.getUuid()), containsString("connection timed out"));
+
+    reset(ybm);
+    errors.clear();
+    tick(integration);
+    verify(ybm, times(2)).register(any(), any(), any(), any(), any());
+    assertThat(AeonRegisteredUniverse.get(second.getUniverseUUID()), notNullValue());
+  }
+
+  /** A refusal is about one universe; the others are still pushed. */
+  @Test
+  public void testARefusalDoesNotStopTheOtherUniverses() {
+    use(ModelFactory.createUniverse("u2", customer.getId()), integration);
+    doThrow(new YbmException(400, "bad universe"))
+        .when(ybm)
+        .register(any(), any(), any(), any(), any());
+
+    tick(integration);
+
+    verify(ybm, times(2)).register(any(), any(), any(), any(), any());
+  }
+
+  /** While the old integration will not let a universe go, the new one says why it lacks it. */
+  @Test
+  public void testAMoveWaitingOnADeregistrationIsReportedOnTheNewIntegration() {
+    AeonIntegration other = integration("aeon-other");
+    tick(integration, other);
+    use(universe, other);
+    doThrow(new YbmException(401, "unauthorized")).when(ybm).deregister(any(), any(), any(), any());
+    errors.clear();
+
+    tick(integration, other);
+
+    assertThat(
+        errors.get(other.getUuid()),
+        containsString(
+            "Universe u1 is waiting to be deregistered from Aeon integration 'aeon-prod'"));
+    verify(ybm, never())
+        .register(any(), eq(other.getServiceKey()), any(), eq(universe.getUniverseUUID()), any());
   }
 }

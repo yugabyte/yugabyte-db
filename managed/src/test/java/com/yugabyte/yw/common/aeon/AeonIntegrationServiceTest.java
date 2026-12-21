@@ -100,9 +100,7 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
     customer = ModelFactory.testCustomer();
     ybm = mock(YbmServiceClient.class);
     paClient = mock(PerfAdvisorClient.class);
-    collector = new PACollector();
-    collector.setUuid(UUID.randomUUID());
-    collector.setCustomerUUID(customer.getUuid());
+    collector = newCollector("http://collector-1:8080");
     clock = new MutableClock();
     service =
         new AeonIntegrationService(
@@ -637,20 +635,43 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
     verifyNoInteractions(ybm);
   }
 
+  private PACollector newCollector(String url) {
+    PACollector result = new PACollector();
+    result.setUuid(UUID.randomUUID());
+    result.setCustomerUUID(customer.getUuid());
+    result.setPaUrl(url);
+    return result;
+  }
+
+  private PACollector otherCollector() {
+    return newCollector("http://collector-2:8080");
+  }
+
   /**
-   * A collector that can't be reached doesn't hold up the delete: the keys are revoked, and the
-   * sync loop removes the export config it still holds once it is back.
+   * A collector that can't be reached keeps the integration until it is back: nothing would remove
+   * the export config it holds once the row is gone. The other collectors are still tried.
    */
   @Test
-  public void testADeleteSkipsACollectorItCannotReach() {
+  public void testADeleteWaitsForACollectorItCannotReach() {
     AeonIntegration integration = create(key("key-1"));
     service.delete(customer.getUuid(), integration.getUuid(), false);
+    PACollector other = otherCollector();
     doThrow(new PlatformServiceException(BAD_GATEWAY, "collector down"))
         .when(paClient)
-        .deleteExportConfig(any(), any());
+        .deleteExportConfig(eq(collector), any());
 
-    service.finishDelete(reload(integration), List.of(collector));
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class,
+            () -> service.finishDelete(reload(integration), List.of(collector, other)));
 
+    assertThat(e.getMessage(), containsString(collector.getPaUrl() + ": collector down"));
+    assertThat(reload(integration).getState(), equalTo(AeonIntegration.State.DELETING));
+    verify(paClient).deleteExportConfig(other, integration.getUuid());
+
+    // Back: the next tick finishes the delete.
+    reset(paClient);
+    service.finishDelete(reload(integration), List.of(collector, other));
     assertThat(reload(integration), nullValue());
   }
 
@@ -668,7 +689,7 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
             PlatformServiceException.class,
             () -> service.finishDelete(reload(integration), List.of(collector)));
 
-    assertThat(e.getHttpStatus(), equalTo(CONFLICT));
+    assertThat(e.getMessage(), containsString("still in use"));
     assertThat(reload(integration), notNullValue());
   }
 

@@ -506,7 +506,17 @@ public class PACollectorSync {
     // Kept apart from the collectors' errors: YBM refusing a universe has no bearing on whether the
     // collectors hold the current key, which is what revoking the old ones waits on.
     Map<UUID, String> registrationErrors = new HashMap<>();
-    aeonUniverseRegistrar.sync(integrations, universes, registrationErrors);
+    try {
+      aeonUniverseRegistrar.sync(integrations, universes, registrationErrors);
+    } catch (Exception e) {
+      // Nor on revoking retired keys or finishing deletes below.
+      log.warn("Failed to sync the universes registered through Aeon integrations", e);
+      for (AeonIntegration integration : integrations) {
+        registrationErrors.putIfAbsent(
+            integration.getUuid(),
+            "Could not sync its universes with YugabyteDB Aeon: " + e.getMessage());
+      }
+    }
 
     for (AeonIntegration integration : integrations) {
       UUID uuid = integration.getUuid();

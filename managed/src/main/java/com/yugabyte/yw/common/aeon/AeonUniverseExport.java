@@ -83,21 +83,8 @@ public class AeonUniverseExport {
    * the cluster's state from them.
    */
   static ArrayNode tasks(UUID universeUuid) {
-    Map<UUID, CustomerTask> tasks = new LinkedHashMap<>();
-    CustomerTask.findIncompleteByTargetUUID(universeUuid)
-        .forEach(task -> tasks.put(task.getTaskUUID(), task));
-    CustomerTask.find
-        .query()
-        .where()
-        .eq("targetUUID", universeUuid)
-        .isNotNull("completionTime")
-        .orderBy()
-        .desc("completionTime")
-        .setMaxRows(RECENT_TASKS)
-        .findList()
-        .forEach(task -> tasks.putIfAbsent(task.getTaskUUID(), task));
     ArrayNode result = Json.newArray();
-    for (CustomerTask task : tasks.values()) {
+    for (CustomerTask task : recentTasks(universeUuid)) {
       ObjectNode node = result.addObject();
       node.put("uuid", task.getTaskUUID().toString());
       node.put("target_uuid", task.getTargetUUID().toString());
@@ -111,6 +98,27 @@ public class AeonUniverseExport {
       putTime(node, "completion_time", task.getCompletionTime());
     }
     return result;
+  }
+
+  /**
+   * The universe's tasks a push carries: the ones still running, then the latest {@value
+   * #RECENT_TASKS} to finish, most recent first.
+   */
+  static List<CustomerTask> recentTasks(UUID universeUuid) {
+    Map<UUID, CustomerTask> tasks = new LinkedHashMap<>();
+    CustomerTask.findIncompleteByTargetUUID(universeUuid)
+        .forEach(task -> tasks.put(task.getTaskUUID(), task));
+    CustomerTask.find
+        .query()
+        .where()
+        .eq("targetUUID", universeUuid)
+        .isNotNull("completionTime")
+        .orderBy()
+        .desc("completionTime")
+        .setMaxRows(RECENT_TASKS)
+        .findList()
+        .forEach(task -> tasks.putIfAbsent(task.getTaskUUID(), task));
+    return new ArrayList<>(tasks.values());
   }
 
   private static void putTime(ObjectNode node, String field, Date time) {
