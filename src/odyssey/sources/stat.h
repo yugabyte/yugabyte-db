@@ -21,11 +21,11 @@ struct od_stat_state {
 struct od_stat {
 	bool enable_quantiles;
 	/*
-	 * YB: The cron thread advances this in od_route_pool_stat while workers
-	 * read it in od_stat_query_end without the route lock. Access it only
-	 * through yb_od_stat_tdigest and yb_od_stat_set_tdigest.
+	 * YB: _Atomic because the cron thread advances this in
+	 * od_route_pool_stat while workers read it in od_stat_query_end without
+	 * the route lock.
 	 */
-	uint8_t current_tdigest;
+	_Atomic uint8_t current_tdigest;
 
 	od_atomic_u64_t count_query;
 	/*
@@ -70,21 +70,6 @@ static inline void od_stat_free(od_stat_t *stat)
 	}
 }
 
-/*
- * YB: Release/acquire, so that a worker that sees the new index also sees the
- * cron thread's td_reset of that histogram and does not add to it before the
- * reset.
- */
-static inline uint8_t yb_od_stat_tdigest(od_stat_t *stat)
-{
-	return __atomic_load_n(&stat->current_tdigest, __ATOMIC_ACQUIRE);
-}
-
-static inline void yb_od_stat_set_tdigest(od_stat_t *stat, uint8_t tdigest)
-{
-	__atomic_store_n(&stat->current_tdigest, tdigest, __ATOMIC_RELEASE);
-}
-
 static inline void od_stat_query_start(od_stat_state_t *state)
 {
 	if (!state->query_time_start)
@@ -115,8 +100,8 @@ static inline void od_stat_query_end(od_stat_t *stat, od_stat_state_t *state,
 			od_atomic_u64_add(&stat->query_time, diff);
 			od_atomic_u64_inc(&stat->count_query);
 			if (stat->enable_quantiles) {
-				uint8_t tdigest = yb_od_stat_tdigest(stat);
-				td_add(stat->query_hgram[tdigest], diff, 1);
+				td_add(stat->query_hgram[stat->current_tdigest],
+				       diff, 1);
 			}
 		}
 		state->query_time_start = 0;
@@ -131,9 +116,9 @@ static inline void od_stat_query_end(od_stat_t *stat, od_stat_state_t *state,
 			od_atomic_u64_add(&stat->tx_time, diff);
 			od_atomic_u64_inc(&stat->count_tx);
 			if (stat->enable_quantiles) {
-				uint8_t tdigest = yb_od_stat_tdigest(stat);
-				td_add(stat->transaction_hgram[tdigest], diff,
-				       1);
+				td_add(stat->transaction_hgram
+					       [stat->current_tdigest],
+				       diff, 1);
 			}
 		}
 		state->tx_time_start = 0;

@@ -165,12 +165,11 @@ static inline void od_route_pool_stat(od_route_pool_t *pool,
 		od_stat_t avg;
 		od_stat_init(&avg);
 		if (route->stats.enable_quantiles) {
-			uint8_t current_tdigest =
-				yb_od_stat_tdigest(&route->stats);
+			uint8_t current_tdigest = route->stats.current_tdigest;
 			next_tdigest = (current_tdigest + 1) % QUANTILES_WINDOW;
 			td_reset(route->stats.transaction_hgram[next_tdigest]);
 			td_reset(route->stats.query_hgram[next_tdigest]);
-			yb_od_stat_set_tdigest(&route->stats, next_tdigest);
+			route->stats.current_tdigest = next_tdigest;
 		}
 
 		od_stat_average(&avg, &current, &route->stats_prev,
