@@ -1258,19 +1258,23 @@ class PgCatalogVersionConnMgrAuthPassthroughTest
         "--ysql_enable_read_request_cache_for_connection_auth=false");
     // See PgCatalogVersionConnManagerTest.
     options->extra_tserver_flags.push_back("--ysql_conn_mgr_reserve_internal_conns=5");
-    // ALTER ROLE ... PASSWORD then increments the catalog version only because connection manager
-    // is on, whether or not the DDL runs through it, as with the 2025.2 defaults. Negative
-    // catcache entries stay off as in 2025.2: they are only supported when every DDL increments
-    // the catalog version.
+    // The 2025.2 defaults, under which ALTER ROLE ... PASSWORD does not increment the catalog
+    // version by itself; it then does only because connection manager auth may be stale. Negative
+    // catcache entries are off there too: they are only supported when every DDL increments the
+    // catalog version.
     options->extra_tserver_flags.push_back(
         "--ysql_yb_test_make_all_ddl_statements_incrementing=false");
     options->extra_tserver_flags.push_back(
         "--ysql_pg_conf_csv=" + MaxQueryLayerRetriesConf(2) +
         ",yb_always_increment_catalog_version_on_ddl=false"
         ",yb_enable_negative_catcache_entries=false");
+    // Object locking and transactional DDL are off there too. With object locking, releasing the
+    // DDL's locks hands the new catalog version to every tserver; without it, the other nodes hear
+    // of it only at their next heartbeat.
+    ToggleDDLMode(options->extra_tserver_flags, /* use_legacy = */ true);
+    ToggleDDLMode(options->extra_master_flags, /* use_legacy = */ true);
     // Widens the window in which another node has not yet heard of the new catalog version, so
-    // that a login right after a DDL run through connection manager lands in it unless the DDL
-    // waited it out.
+    // that a login right after the DDL lands in it unless the DDL waited it out.
     options->extra_tserver_flags.push_back(
         Format("--heartbeat_interval_ms=$0", kHeartbeatIntervalMs));
   }
@@ -1279,8 +1283,8 @@ class PgCatalogVersionConnMgrAuthPassthroughTest
 INSTANTIATE_TEST_CASE_P(DdlThroughConnMgr, PgCatalogVersionConnMgrAuthPassthroughTest,
                         ::testing::Bool());
 
-// A password change must reach the control backends of every node: before the DDL returns when it
-// runs through connection manager, otherwise once the other nodes heartbeat, as for any DDL.
+// A password change must reach the control backends of every node before the DDL returns, whether
+// or not it runs through connection manager.
 TEST_P(PgCatalogVersionConnMgrAuthPassthroughTest,
        YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(ChangeUserPassword)) {
   const bool ddl_through_conn_mgr = GetParam();
@@ -1320,14 +1324,6 @@ TEST_P(PgCatalogVersionConnMgrAuthPassthroughTest,
       "ALTER USER $0 PASSWORD '$1'", kTestUser, kNewPassword));
   ASSERT_GT(ASSERT_RESULT(GetCatalogVersion(&conn_yugabyte)), version_before);
 
-  // Through connection manager, the DDL itself has to wait for the propagation.
-  if (!ddl_through_conn_mgr) {
-    ASSERT_OK(WaitFor(
-        [&]() -> Result<bool> {
-          return connect(login_ts, login_ts->ysql_port(), kTestUser, kNewPassword).ok();
-        },
-        30s * kTimeMultiplier, "login_ts to accept the new password"));
-  }
   for (int i = 0; i < kNumLogins; ++i) {
     auto status = ResultToStatus(
         connect(login_ts, login_ts->ysql_port(), kTestUser, kOldPassword));

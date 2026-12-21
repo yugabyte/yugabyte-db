@@ -3656,6 +3656,24 @@ YbConnMgrAuthMayBeStale()
 		 YbCheckTserverResponseCacheForAuthGflags());
 }
 
+/*
+ * Gives every tserver two heartbeats to hear of the new catalog version.
+ *
+ * TODO(#33073): replace this sleep with an equivalent of
+ * WaitForYsqlBackendsCatalogVersions.
+ */
+static void
+YbSleepForCatalogVersionPropagation()
+{
+	int32_t		sleep = 1000 * 2 * YBGetHeartbeatIntervalMs();
+
+	elog(LOG_SERVER_ONLY,
+		 "connection manager: adding sleep of %d microseconds "
+		 "after global impact DDL commit",
+		 sleep);
+	pg_usleep(sleep);
+}
+
 void
 YBCommitTransactionContainingDDL()
 {
@@ -3946,55 +3964,42 @@ YBCommitTransactionContainingDDL()
 			YbGetCatalogCacheVersion() == prev_local_catalog_version + 1)
 			--function_cache_generation;
 
-		if (YbIsClientYsqlConnMgr() ||
-			(YbIsYsqlConnMgrEnabled() &&
-			 YbCheckTserverResponseCacheForAuthGflags()))
+		/*
+		 * These waits are for conn mgr only: #32063 left regular backends that
+		 * use the tserver response cache for auth without one.
+		 */
+		if (YbIsYsqlConnMgrEnabled())
 		{
-			/*
-			 * A conn mgr logical connection may run its next statement on a
-			 * different physical backend, so we want to make sure that the new
-			 * catalog version is available in local shared mem, so that the next
-			 * physical backend is aware of this DDL.
-			 *
-			 * If a ROLE DDL was run against a direct PG conn while auth uses the
-			 * tserver response cache, we also want to try and ensure that the conn
-			 * mgr auth backends see it across all nodes. That is why we also check
-			 * for conn mgr being enabled, not just a conn mgr client active. In
-			 * auth passthrough mode, the control backends on other nodes see such
-			 * a DDL at their next heartbeat, like any other backend there.
-			 */
-			uint64_t	target_version = YbGetNewCatalogVersion();
-
-			if (!(is_global_ddl && YbConnMgrAuthMayBeStale()) &&
-				target_version != YB_CATCACHE_VERSION_UNINITIALIZED)
-			{
-				YbWaitForSharedCatalogVersionToCatchup(target_version);
-			}
-			else
+			if (is_global_ddl && YbConnMgrAuthMayBeStale())
 			{
 				/*
-				 * For a ROLE DDL like DROP ROLE, regular YSQL
-				 * usually guarantees that a new physical backend will fail to connect
-				 * to this role. In conn mgr case, this may not be guaranteed in two
-				 * cases
-				 * 1. Auth passthrough, where auth is performed against a pool of
-				 * control backends (only for a DDL run through conn mgr)
-				 * 2. The tserver response cache for auth. Regular backends use it
-				 * too, but this wait covers it only when Conn Mgr is enabled.
-				 * In these, cases, given we are using cached auth, maintaining this
-				 * guarantee requires that we ensure this catalog version is propagated
-				 * to all other nodes.
-				 *
-				 * TODO(#33073): Note: The sleep below is a hack that ideally needs to
-				 * be replaced with an equivalent of WaitForYsqlBackendsCatalogVersions check.
+				 * This wait is only done in auth passthrough mode, or in auth
+				 * backend mode with the tserver response cache for auth:
+				 * there conn mgr authenticates against cached copies of the
+				 * auth catalogs (see YbConnMgrAuthMayBeStale). A global DDL,
+				 * such as a role DDL, must then reach the other nodes before
+				 * it returns, whether or not it ran through conn mgr, or a
+				 * login there could still pass with a dropped role or an old
+				 * password.
 				 */
-				int32_t		sleep = 1000 * 2 * YBGetHeartbeatIntervalMs();
+				YbSleepForCatalogVersionPropagation();
+			}
+			else if (YbIsClientYsqlConnMgr() ||
+					 YbCheckTserverResponseCacheForAuthGflags())
+			{
+				/*
+				 * A conn mgr logical connection may run its next statement on
+				 * another physical backend, and conn mgr logins on this node
+				 * may read auth from the tserver response cache, which is
+				 * keyed by catalog version: this node's shared memory must
+				 * have the new version before the DDL returns.
+				 */
+				uint64_t	target_version = YbGetNewCatalogVersion();
 
-				elog(LOG_SERVER_ONLY,
-					 "connection manager: adding sleep of %d microseconds "
-					 "after global impact DDL commit",
-					 sleep);
-				pg_usleep(sleep);
+				if (target_version != YB_CATCACHE_VERSION_UNINITIALIZED)
+					YbWaitForSharedCatalogVersionToCatchup(target_version);
+				else
+					YbSleepForCatalogVersionPropagation();
 			}
 		}
 	}
