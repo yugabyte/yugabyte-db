@@ -96,7 +96,20 @@ public class ApiControllerUtils {
    * included.
    */
   public JsonNode toRedactedJson(Object response) {
-    return RedactingService.filterSecretFields(mapper.valueToTree(response), RedactionTarget.APIS);
+    return toRedactedJson(response, RedactingService.isGFlagsSensitiveDataApiRedactionEnabled());
+  }
+
+  /**
+   * @param redactGFlags whether sensitive gflag values and Kubernetes overrides are redacted too,
+   *     as API responses are unless yb.api.enable_gflags_sensitive_data_redaction is off
+   */
+  public JsonNode toRedactedJson(Object response, boolean redactGFlags) {
+    return RedactingService.filterSecretFields(
+        mapper.valueToTree(response),
+        RedactionTarget.APIS,
+        /* ybSoftwareVersion */ null,
+        /* gFlagsValidation */ null,
+        redactGFlags);
   }
 
   /** Pretty print a json serializable object for logging, with secrets redacted. */

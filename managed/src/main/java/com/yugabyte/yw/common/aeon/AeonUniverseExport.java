@@ -31,10 +31,11 @@ import play.libs.Json;
  * What YBA tells YBM about a universe it registers through an Aeon integration: the body of YBM's
  * external-cluster registration.
  *
- * <p>The universe is exactly what YBA's v2 GET universe API returns, with the same redaction: no
- * admin passwords, no secrets, and no sensitive gflag values or Kubernetes overrides. It is what
- * YBM already reads from that API for BYOC universes. The providers, instance types and tasks next
- * to it are built here, from the few fields YBM needs.
+ * <p>The universe is what YBA's v2 GET universe API returns, with the same redaction: no admin
+ * passwords, no secrets, and no sensitive gflag values or Kubernetes overrides - the last two even
+ * where yb.api.enable_gflags_sensitive_data_redaction turns them off for the API. It is what YBM
+ * already reads from that API for BYOC universes. The providers, instance types and tasks next to
+ * it are built here, from the few fields YBM needs.
  */
 @Singleton
 public class AeonUniverseExport {
@@ -64,7 +65,9 @@ public class AeonUniverseExport {
       throw new IllegalStateException("Could not describe universe " + universe.getName(), e);
     }
     UniverseManagementHandler.omitAdminPasswords(v2);
-    JsonNode described = handler.toRedactedJson(v2);
+    // Gflag values and Kubernetes overrides are redacted whatever the API does with them: YBM never
+    // needs them, and they can hold credentials.
+    JsonNode described = handler.toRedactedJson(v2, true /* redactGFlags */);
 
     ObjectNode registration = Json.newObject();
     registration.set("services", Json.toJson(SERVICES));

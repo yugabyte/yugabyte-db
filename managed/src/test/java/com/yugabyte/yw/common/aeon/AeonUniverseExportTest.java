@@ -13,6 +13,9 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.RedactingService;
+import com.yugabyte.yw.common.config.GlobalConfKeys;
+import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.Customer;
@@ -116,6 +119,21 @@ public class AeonUniverseExportTest extends FakeDBApplication {
     assertThat(gflags.get("ycql_ldap_bind_passwd").asText(), equalTo("REDACTED"));
     assertThat(registration.at("/universe/spec/ysql/password").isMissingNode(), equalTo(true));
     assertThat(registration.at("/universe/spec/ycql/password").isMissingNode(), equalTo(true));
+  }
+
+  /** The push redacts gflags even where an operator turned that off for API responses. */
+  @Test
+  public void testRedactsGFlagsEvenWithApiRedactionOff() {
+    app.injector()
+        .instanceOf(SettableRuntimeConfigFactory.class)
+        .globalRuntimeConf()
+        .setValue(GlobalConfKeys.enableGFlagsSensitiveDataApiRedaction.getKey(), "false");
+    assertThat(RedactingService.isGFlagsSensitiveDataApiRedactionEnabled(), equalTo(false));
+
+    String sent = Json.stringify(export.registration(universe));
+
+    assertThat(sent, not(containsString(SECRET)));
+    assertThat(sent, containsString("ldapbindpasswd=REDACTED"));
   }
 
   @Test
