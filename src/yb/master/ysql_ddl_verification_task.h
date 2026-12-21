@@ -34,6 +34,7 @@
 #include "yb/server/server_fwd.h"
 
 #include "yb/util/async_util.h"
+#include "yb/util/enums.h"
 #include "yb/util/status_fwd.h"
 #include "yb/util/threadpool.h"
 
@@ -212,16 +213,25 @@ class TableSchemaVerificationTask : public MultiStepTableTaskBase,
   std::optional<bool> is_committed_{std::nullopt};
 };
 
+// kTransactionFinished: the DDL's transaction has ended, and whether it committed or aborted is not
+// known. It is used when that doesn't matter, because the steps after the DDL are the same either
+// way: a DROP PUBLICATION record is deleted on commit and on abort alike.
+YB_DEFINE_ENUM(PublicationDdlOutcome,
+               (kCommitted)(kAborted)(kDatabaseDropped)(kTransactionFinished));
+
 // Polls the transaction of a publication DDL whose master RPC has answered OK, or was lost with an
 // earlier leader, and once the transaction has finished, reads pg_publication / pg_publication_rel
-// to tell whether it committed. Usually the tserver's commit/abort report resolves the record
-// first, and the task then stops.
+// to tell whether it committed. If that read fails because the DDL's database is dropped, the
+// outcome is kDatabaseDropped. For a DROP PUBLICATION record it skips the read, and the outcome is
+// kTransactionFinished. Usually the tserver's commit/abort report resolves the record first, and
+// the task then stops.
 class PublicationVerificationTask : public MultiStepCatalogEntityTask,
                                     public PollTransactionStatusBase {
  public:
   static void CreateAndStartTask(
       CatalogManager& catalog_manager, std::shared_ptr<CdcsdkPublicationDdlStateInfo> ddl_state,
-      const TransactionMetadata& transaction, std::function<void(Result<bool>)> complete_callback,
+      const TransactionMetadata& transaction,
+      std::function<void(Result<PublicationDdlOutcome>)> complete_callback,
       SysCatalogTable* sys_catalog, std::shared_future<client::YBClient*> client_future,
       rpc::Messenger& messenger, const LeaderEpoch& epoch);
 
@@ -239,7 +249,8 @@ class PublicationVerificationTask : public MultiStepCatalogEntityTask,
 
   PublicationVerificationTask(
       CatalogManager& catalog_manager, std::shared_ptr<CdcsdkPublicationDdlStateInfo> ddl_state,
-      const TransactionMetadata& transaction, std::function<void(Result<bool>)> complete_callback,
+      const TransactionMetadata& transaction,
+      std::function<void(Result<PublicationDdlOutcome>)> complete_callback,
       SysCatalogTable* sys_catalog, std::shared_future<client::YBClient*> client_future,
       rpc::Messenger& messenger, const LeaderEpoch& epoch);
 
@@ -248,14 +259,19 @@ class PublicationVerificationTask : public MultiStepCatalogEntityTask,
   void TransactionPending() override;
   Status ValidateRunnable() override;
   void FinishPollTransaction(bool aborted) override;
+  Status HandleFinishedDropPublicationTransaction();
   Status CheckPublication();
+  // kCommitted or kAborted, judged from the catalog after the DDL's transaction has finished.
+  Result<PublicationDdlOutcome> ReadOutcomeFromCatalog();
+  bool IsDatabaseDropped() const;
   void TaskCompleted(const Status& status) override;
   void PerformAbort() override;
 
   CatalogManager& catalog_manager_;
   const std::shared_ptr<CdcsdkPublicationDdlStateInfo> ddl_state_;
   SysCatalogTable& sys_catalog_;
-  bool committed_ = false;
+  // Set just before Complete(). Completing without it fails the task.
+  std::optional<PublicationDdlOutcome> outcome_;
 };
 
 // Periodically polls a DDL backend's transaction and calls BackgroundDdlCallbacks::abort
