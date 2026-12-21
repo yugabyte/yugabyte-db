@@ -67,6 +67,7 @@
 #include "utils/syscache.h"
 
 /* YB includes */
+#include "commands/yb_cmds.h"
 #include "commands/yb_tablegroup.h"
 #include "pg_yb_utils.h"
 
@@ -320,6 +321,13 @@ AlterObjectRename_internal(Relation rel, Oid objectId, const char *new_name)
 				report_name_conflict(classId, new_name);
 		}
 	}
+
+	/*
+	 * YB: The master refuses the rename while a replication slot is bound to
+	 * the publication.
+	 */
+	if (classId == PublicationRelationId && YbPublicationDDLSendsMasterRPC())
+		YBCRenamePublication(old_name);
 
 	/* Build modified tuple */
 	values = palloc0(RelationGetNumberOfAttributes(rel) * sizeof(Datum));

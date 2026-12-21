@@ -56,7 +56,9 @@ class MasterReplicationServiceImpl : public MasterServiceBase, public MasterRepl
     (SetReplicationSlotCatalogBarrier)
     (PauseReplicationSlot)
     (ReleaseReplicationSlot)
-    (AlterPublicationAddTables)
+    (AlterPublicationModifyTables)
+    (DropPublication)
+    (RenamePublication)
   )
 
   MASTER_SERVICE_IMPL_ON_LEADER_WITH_LOCK(

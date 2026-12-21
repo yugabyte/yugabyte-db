@@ -1036,16 +1036,39 @@ message RemoveTablesFromCDCSDKStreamResponsePB {
   optional MasterErrorPB error = 1;
 }
 
-message AlterPublicationAddTablesRequestPB {
+message AlterPublicationModifyTablesRequestPB {
   optional string namespace_id = 1;
   optional string publication_name = 2;
   repeated string added_table_ids = 3;
   optional TransactionMetadataPB transaction = 4;
+  repeated string dropped_table_ids = 5;
+  optional fixed64 propagated_hybrid_time = 6;
 }
 
-message AlterPublicationAddTablesResponsePB {
+message AlterPublicationModifyTablesResponsePB {
   optional MasterErrorPB error = 1;
   optional fixed64 propagated_hybrid_time = 2;
+}
+
+message DropPublicationRequestPB {
+  optional string namespace_id = 1;
+  optional string publication_name = 2;
+  optional TransactionMetadataPB transaction = 3;
+}
+
+message DropPublicationResponsePB {
+  optional MasterErrorPB error = 1;
+}
+
+message RenamePublicationRequestPB {
+  optional string namespace_id = 1;
+  // The publication's name before the rename.
+  optional string publication_name = 2;
+  optional TransactionMetadataPB transaction = 3;
+}
+
+message RenamePublicationResponsePB {
+  optional MasterErrorPB error = 1;
 }
 
 message XClusterFailoverRequestPB {
@@ -1222,8 +1245,12 @@ service MasterReplication {
   rpc RemoveTablesFromCDCSDKStream (RemoveTablesFromCDCSDKStreamRequestPB)
       returns (RemoveTablesFromCDCSDKStreamResponsePB);
 
-  rpc AlterPublicationAddTables(AlterPublicationAddTablesRequestPB)
-      returns (AlterPublicationAddTablesResponsePB);
+  rpc AlterPublicationModifyTables(AlterPublicationModifyTablesRequestPB)
+      returns (AlterPublicationModifyTablesResponsePB);
+
+  rpc DropPublication(DropPublicationRequestPB) returns (DropPublicationResponsePB);
+
+  rpc RenamePublication(RenamePublicationRequestPB) returns (RenamePublicationResponsePB);
 
   rpc XClusterFailover(XClusterFailoverRequestPB)
       returns (XClusterFailoverResponsePB);

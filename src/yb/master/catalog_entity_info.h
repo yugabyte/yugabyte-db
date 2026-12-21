@@ -548,6 +548,10 @@ struct PersistentTableInfo : public Persistent<SysTablesEntryPB> {
     return HybridTime::FromPB(pb.hide_hybrid_time());
   }
 
+  // The time this table was last added to the publication while a replication slot was bound to
+  // it, or kInvalid if none is saved.
+  HybridTime last_added_to_publication_hybrid_time(const std::string& publication_name) const;
+
   // Return the table's namespace id.
   const NamespaceId& namespace_id() const { return pb.namespace_id(); }
   // Return the table's namespace name.
@@ -1240,10 +1244,16 @@ class CdcsdkPublicationDdlStateInfo
  public:
   CdcsdkPublicationDdlStateInfo(
       CdcsdkPublicationId publication_id, const TransactionId& transaction_id,
+      SysCdcsdkPublicationDdlStateEntryPB::RecordType record_type,
       scoped_refptr<TasksTracker> tasks_tracker)
       : CatalogEntityWithTasks(std::move(tasks_tracker)),
         publication_id_(std::move(publication_id)),
-        transaction_id_(transaction_id) {}
+        transaction_id_(transaction_id),
+        record_type_(record_type) {
+    DCHECK_EQ(
+        record_type_ == SysCdcsdkPublicationDdlStateEntryPB::PUBLICATION_TABLE_CLEANUP,
+        transaction_id_.IsNil());
+  }
   ~CdcsdkPublicationDdlStateInfo() = default;
 
   const std::string& id() const override { return publication_id_.ToString(); }
@@ -1256,15 +1266,43 @@ class CdcsdkPublicationDdlStateInfo
 
   const TransactionId& transaction_id() const { return transaction_id_; }
 
-  // Set when PG aborts the DDL while the AlterPublicationAddTables RPC is still adding tables,
-  // e.g. after PG timed out waiting for the RPC. Before writing AWAITING_COMMIT, the RPC checks
-  // this flag and fails if it is set.
+  // record_type_ has the right type from the moment the record is built in mem. The saved proto
+  // gets the type only later, when the RPC persist the record. So read the type from in-mem
+  // record_type_ (not from the proto).
+  SysCdcsdkPublicationDdlStateEntryPB::RecordType record_type() const { return record_type_; }
+
+  // Whether the record is for a publication of 'namespace_id'. Read from the id, since the
+  // metadata of a record that its RPC hasn't saved yet is empty. The prefix is exact: YSQL
+  // namespace ids all have the same length.
+  bool IsOfNamespace(const NamespaceId& namespace_id) const {
+    return publication_id_.ToString().starts_with(namespace_id);
+  }
+
+  // Checks if this is an in-memory record that locks the publication while tables are removed from
+  // its slots. Two places add one:
+  // - the cleanup of tables dropped from the publication (see
+  // CatalogManager::CleanUpPublicationDroppedTables),
+  // - a request to remove a table from one of its slots, sent for an expired table or by the
+  // yb-admin command remove_user_table_from_change_data_stream (see
+  // CatalogManager::AddTableForRemovalFromCDCSDKStream).
+  bool is_publication_table_cleanup_record() const {
+    return record_type_ == SysCdcsdkPublicationDdlStateEntryPB::PUBLICATION_TABLE_CLEANUP;
+  }
+
+  bool is_drop_or_rename_publication_record() const {
+    return record_type_ == SysCdcsdkPublicationDdlStateEntryPB::DROP_PUBLICATION ||
+           record_type_ == SysCdcsdkPublicationDdlStateEntryPB::RENAME_PUBLICATION;
+  }
+
+  // Set when PG aborts the DDL while its AlterPublicationModifyTables RPC is still running, e.g.
+  // after PG timed out waiting for the RPC. Before writing AWAITING_COMMIT, the RPC checks this
+  // flag and fails if it is set.
   void SetTxnAbortedWhileInProgress() { txn_aborted_while_in_progress_ = true; }
   bool txn_aborted_while_in_progress() const { return txn_aborted_while_in_progress_; }
 
-  // Set by the loader on an IN_PROGRESS record. Its AlterPublicationAddTables RPC ran on an earlier
-  // leader, so no RPC here will mark it ABORTED, and the commit/abort report or the verification
-  // task has to do so.
+  // Set by the loader on an IN_PROGRESS record. Its AlterPublicationModifyTables RPC ran on an
+  // earlier leader, so no RPC here will mark it ABORTED, and the commit/abort report or the
+  // verification task has to do so.
   void SetRpcLost() { rpc_lost_ = true; }
   bool rpc_lost() const { return rpc_lost_; }
 
@@ -1274,13 +1312,23 @@ class CdcsdkPublicationDdlStateInfo
   void SetDeleted() { deleted_ = true; }
   bool deleted() const { return deleted_; }
 
+  // Used only when the ALTER PUBLICATION drops tables from the publication, such as with DROP TABLE
+  // or with a SET TABLE that leaves some tables out. It is the drop time saved in each dropped
+  // table's pending cleanup. After the ALTER PUBLICATION commits, both the commit report and the
+  // verification task handle the commit: the first one picks this time and the other one reuses it.
+  // Set and read only while holding the record's write lock.
+  void set_drop_time(HybridTime drop_time) { drop_time_ = drop_time; }
+  HybridTime drop_time() const { return drop_time_; }
+
  private:
   // namespace_id + publication name, built by MakeId.
   const CdcsdkPublicationId publication_id_;
   const TransactionId transaction_id_;
+  const SysCdcsdkPublicationDdlStateEntryPB::RecordType record_type_;
   std::atomic<bool> txn_aborted_while_in_progress_{false};
   std::atomic<bool> rpc_lost_{false};
   std::atomic<bool> deleted_{false};
+  HybridTime drop_time_;
 
   DISALLOW_COPY_AND_ASSIGN(CdcsdkPublicationDdlStateInfo);
 };

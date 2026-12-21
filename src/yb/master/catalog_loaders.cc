@@ -644,7 +644,8 @@ Status CdcsdkPublicationDdlStateLoader::Visit(
     const std::string& id, const SysCdcsdkPublicationDdlStateEntryPB& pb) {
   const auto transaction = VERIFY_RESULT(TransactionMetadata::FromPB(pb.transaction()));
   auto info = std::make_shared<CdcsdkPublicationDdlStateInfo>(
-      CdcsdkPublicationId(id), transaction.transaction_id, catalog_manager_->GetTasksTracker());
+      CdcsdkPublicationId(id), transaction.transaction_id, pb.record_type(),
+      catalog_manager_->GetTasksTracker());
   info->Load(pb);
 
   // The verification task of the leader that served the RPC died with it, so restart it for any
