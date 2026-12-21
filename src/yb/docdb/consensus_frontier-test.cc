@@ -235,7 +235,7 @@ TEST_F(ConsensusFrontierTest, SplitGenerationAndMinChunkSerialNo) {
 }
 
 // A vector index merges the records of a chunk in insert order. A merge that sees the first record
-// and the tombstone of a transaction erases it, otherwise the tombstone stays.
+// and the end record of a transaction erases it, otherwise the end record stays.
 TEST_F(ConsensusFrontierTest, LargeApplyMerge) {
   const auto txn_id = TransactionId::GenerateRandom();
   const OpId apply_op_id(1, 10);
@@ -264,12 +264,12 @@ TEST_F(ConsensusFrontierTest, LargeApplyMerge) {
   };
   const auto first = record(LARGE_APPLY_START, "b", 3);
   const auto middle = record(LARGE_APPLY_MIDDLE, "d", 7);
-  const auto tombstone = record(LARGE_APPLY_END, "", 0);
+  const auto last = record(LARGE_APPLY_END, "", 0);
 
   // All records in one chunk.
-  ASSERT_TRUE(merge({&first, &middle, &tombstone}).large_applies().empty());
+  ASSERT_TRUE(merge({&first, &middle, &last}).large_applies().empty());
 
-  // The first records in a chunk, the tombstone in a later one.
+  // The first records in a chunk, the end record in a later one.
   const auto earlier = merge({&first, &middle});
   ASSERT_EQ(earlier.large_applies().size(), 1);
   const auto& progress = earlier.large_applies().at(txn_id);
@@ -277,7 +277,7 @@ TEST_F(ConsensusFrontierTest, LargeApplyMerge) {
   ASSERT_EQ(progress.state.state.key, "d");
   ASSERT_EQ(progress.state.state.write_id, 7);
   ASSERT_EQ(progress.state.commit_ht, 900_usec_ht);
-  const auto later = merge({&tombstone});
+  const auto later = merge({&last});
   ASSERT_EQ(later.large_applies().size(), 1);
   ASSERT_EQ(later.large_applies().at(txn_id).part, LARGE_APPLY_END);
 
@@ -285,9 +285,9 @@ TEST_F(ConsensusFrontierTest, LargeApplyMerge) {
   ASSERT_TRUE(merge({&earlier, &later}).large_applies().empty());
   ASSERT_TRUE(merge({&later, &earlier}).large_applies().empty());
 
-  // Without the first record, e.g. in a chunk of an apply resumed after a restart, the tombstone
+  // Without the first record, e.g. in a chunk of an apply resumed after a restart, the end record
   // stays.
-  const auto resumed = merge({&middle, &tombstone});
+  const auto resumed = merge({&middle, &last});
   ASSERT_TRUE(resumed.Equals(later));
 
   // Both kinds of entries survive serialization.

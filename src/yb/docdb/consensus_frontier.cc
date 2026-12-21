@@ -507,7 +507,7 @@ void ConsensusFrontier::UpdateLargeApply(
     if (entry.part == LARGE_APPLY_START || progress.part == LARGE_APPLY_START) {
       large_applies_.erase(it);
     } else if (entry.part != LARGE_APPLY_END) {
-      // The tombstone keeps its own state, so the result does not depend on how chunks merged in
+      // The end record keeps its own state, so the result does not depend on how chunks merged in
       // insert order are grouped.
       entry = progress;
     }

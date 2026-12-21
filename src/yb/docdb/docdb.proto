@@ -200,7 +200,7 @@ enum LargeApplyPartPB {
   LARGE_APPLY_START = 1;
   // Neither the first record nor the last one, e.g. of an apply resumed after a restart.
   LARGE_APPLY_MIDDLE = 2;
-  // The last record, and not the first one: a tombstone.
+  // The last record, and not the first one.
   LARGE_APPLY_END = 3;
 }
 

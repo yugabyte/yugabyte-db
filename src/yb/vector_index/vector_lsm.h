@@ -123,7 +123,6 @@ struct VectorLSMOptions {
   using FrontierDurabilityWaiter = std::function<void(const storage::UserFrontier&)>;
   using DeletionsCutoffProvider = std::function<Result<HybridTime>()>;
   using CompactionFrontierFactory = std::function<storage::UserFrontierPtr(HybridTime)>;
-  using FrontiersModifier = std::function<void(storage::UserFrontiers&)>;
 
   std::string log_prefix;
   std::string storage_dir;
@@ -225,7 +224,7 @@ class VectorLSM {
   // new manifest file. Unlike adding a chunk, this can move the flushed frontier backwards. Fails
   // when anything is unflushed. The caller keeps compactions off, so no compaction output can
   // bring back frontiers computed before the change.
-  Status ModifyChunkFrontiers(const std::function<void(storage::UserFrontiers&)>& modify);
+  Status ModifyChunkFrontiers(const FrontiersModifier& modify);
 
   // Returns an estimate, derived from the underlying vector index implementation, of the number
   // of vectors that fit into the specified byte budget.

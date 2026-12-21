@@ -102,7 +102,8 @@ TEST_F(DocVectorIndexTest, DeprecatedBackendNotSupported) {
 }
 
 // A forced stamp flushes the index first, as Tablet::ModifyFlushedFrontier does, so the frontiers
-// of an earlier empty insert cannot raise the flushed OpId above the forced one.
+// of an earlier empty insert cannot raise the flushed OpId above the forced one. It also drops the
+// large apply progress.
 TEST_F(DocVectorIndexTest, ForcedStampFlushesFrontiersOfEmptyInserts) {
   rpc::ThreadPool thread_pool(rpc::ThreadPoolOptions {
     .name = "Vector index",
@@ -121,6 +122,9 @@ TEST_F(DocVectorIndexTest, ForcedStampFlushesFrontiersOfEmptyInserts) {
 
   ConsensusFrontiers frontiers;
   frontiers.Largest().set_op_id(OpId(1, 10));
+  frontiers.Largest().UpdateLargeApply(
+      TransactionId::GenerateRandom(),
+      LargeApplyProgress { .part = LARGE_APPLY_START, .state = {} });
   auto batch = index->CreateInsertBatch();
   ASSERT_OK(index->Insert(std::move(*batch), InsertOptions { .frontiers = &frontiers }));
 
@@ -131,6 +135,7 @@ TEST_F(DocVectorIndexTest, ForcedStampFlushesFrontiersOfEmptyInserts) {
   auto flushed = index->GetFlushedFrontier();
   ASSERT_TRUE(flushed);
   ASSERT_EQ(flushed->op_id(), kForcedOpId);
+  ASSERT_TRUE(flushed->large_applies().empty());
 
   index->StartShutdown();
   index->CompleteShutdown();

@@ -2808,8 +2808,7 @@ Status VectorLSM<Vector, DistanceResult>::Flush(bool wait) {
 }
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
-Status VectorLSM<Vector, DistanceResult>::ModifyChunkFrontiers(
-    const std::function<void(storage::UserFrontiers&)>& modify) {
+Status VectorLSM<Vector, DistanceResult>::ModifyChunkFrontiers(const FrontiersModifier& modify) {
   RETURN_NOT_OK(RUNNING_STATUS());
 
   RETURN_NOT_OK(AcquireManifest());

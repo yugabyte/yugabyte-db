@@ -183,12 +183,15 @@ class ConsensusFrontier : public storage::UserFrontier {
     return split_min_chunk_serial_no_;
   }
 
-  // Maintained in the largest frontier only. A tombstone absorbs any record, and otherwise the
+  // Maintained in the largest frontier only. An end record absorbs any record, and otherwise the
   // larger key wins. Merging LARGE_APPLY_START and LARGE_APPLY_END erases the transaction: every
-  // record of it is merged. A vector index applies the records of a chunk in insert order, so no
-  // record of it follows.
+  // record of it is merged. So the records must be merged in insert order, as a vector index does
+  // within a chunk and across chunks by order_no: START, END and then MIDDLE would bring the
+  // transaction back.
   void UpdateLargeApply(const TransactionId& transaction_id, const LargeApplyProgress& progress);
 
+  // Meaningful in the flushed frontier only: the in-memory frontiers of a vector index merge the
+  // records of an unflushed chunk twice.
   const LargeApplyProgressMap& large_applies() const {
     return large_applies_;
   }
