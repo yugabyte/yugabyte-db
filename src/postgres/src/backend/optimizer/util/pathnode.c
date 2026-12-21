@@ -3206,25 +3206,23 @@ create_nestloop_path(PlannerInfo *root,
 			= ybFindHintedJoin(root, outer_path->parent->relids, inner_path->parent->relids,
 							   false /* do not swap */ );
 
-		if (pathnode->jpath.path.ybIsHinted)
+		/*
+		 * A join method hint names a set of relations, not an order, so a
+		 * prohibited method is prohibited in either orientation, whether or
+		 * not a Leading hint names this one (e.g. 'Leading((t1 t2))
+		 * NoNestLoop(t1 t2)' prohibits the nested loops of t2-t1 too).  Mark
+		 * the path as not hinted, so costing code does not prefer it.
+		 * NoNestLoop covers the batched form only under yb_prefer_bnl, as in
+		 * pg_hint_plan's set_join_config_options().
+		 */
+		if (yb_is_nestloop_batched(pathnode) ?
+			(ybFindProhibitedJoin(root, T_YbBatchedNestLoop, joinrel->relids) ||
+			 (yb_prefer_bnl &&
+			  ybFindProhibitedJoin(root, T_NestLoop, joinrel->relids))) :
+			ybFindProhibitedJoin(root, T_NestLoop, joinrel->relids))
 		{
-			if (ybFindProhibitedJoin(root, T_NestLoop, joinrel->relids))
-			{
-				/*
-				 * This is a prohibited NestLoop join (e.g., hinted with 'Leading(((t1 t2) t3)) noNestLoop(t1 t2)' so mark the path
-				 * as not a hinted join path (so costing code does not prefer it).
-				 */
-				pathnode->jpath.path.ybIsHinted = false;
-				pathnode->jpath.path.ybHasProhibitedJoin = true;
-			}
-			else if (yb_is_nestloop_batched(pathnode) && ybFindProhibitedJoin(root, T_YbBatchedNestLoop, joinrel->relids))
-			{
-				/*
-				 * Ditto for a prohibited YbBatchedNestLoop join.
-				 */
-				pathnode->jpath.path.ybIsHinted = false;
-				pathnode->jpath.path.ybHasProhibitedJoin = true;
-			}
+			pathnode->jpath.path.ybIsHinted = false;
+			pathnode->jpath.path.ybHasProhibitedJoin = true;
 		}
 	}
 
@@ -3309,17 +3307,11 @@ create_mergejoin_path(PlannerInfo *root,
 			= ybFindHintedJoin(root, outer_path->parent->relids, inner_path->parent->relids,
 							   false /* do not swap */ );
 
-		if (pathnode->jpath.path.ybIsHinted)
+		/* In either orientation, as in create_nestloop_path(). */
+		if (ybFindProhibitedJoin(root, T_MergeJoin, joinrel->relids))
 		{
-			if (ybFindProhibitedJoin(root, T_MergeJoin, joinrel->relids))
-			{
-				/*
-				 * This is a prohibited MergeJoin join so mark the path as not a hinted join path
-				 * (so costing code does not prefer it).
-				 */
-				pathnode->jpath.path.ybIsHinted = false;
-				pathnode->jpath.path.ybHasProhibitedJoin = true;
-			}
+			pathnode->jpath.path.ybIsHinted = false;
+			pathnode->jpath.path.ybHasProhibitedJoin = true;
 		}
 	}
 
@@ -3425,17 +3417,11 @@ create_hashjoin_path(PlannerInfo *root,
 
 		pathnode->jpath.path.ybIsHinted
 			= ybFindHintedJoin(root, outer_path->parent->relids, inner_path->parent->relids, false /* do not swap */ );
-		if (pathnode->jpath.path.ybIsHinted)
+		/* In either orientation, as in create_nestloop_path(). */
+		if (ybFindProhibitedJoin(root, T_HashJoin, joinrel->relids))
 		{
-			if (ybFindProhibitedJoin(root, T_HashJoin, joinrel->relids))
-			{
-				/*
-				 * This is a prohibited HashJoin join so mark the path as not a hinted join path
-				 * (so costing code does not prefer it).
-				 */
-				pathnode->jpath.path.ybIsHinted = false;
-				pathnode->jpath.path.ybHasProhibitedJoin = true;
-			}
+			pathnode->jpath.path.ybIsHinted = false;
+			pathnode->jpath.path.ybHasProhibitedJoin = true;
 		}
 	}
 

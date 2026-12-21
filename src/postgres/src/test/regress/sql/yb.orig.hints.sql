@@ -566,21 +566,21 @@ set yb_prefer_bnl to off;
 -- loop and the scans of t2 and t3.  It beats ((t3 t1) t2), a batched plan
 -- that is cheaper and has two (the scan of t3 and the top join, which the
 -- Leading hint disables), because only the hinted plan follows the hint.
+-- The warning names t2 and not t3 because the check for disabled nodes
+-- reports only the first one it finds, searching the outer side first.
 set enable_seqscan to off;
 set enable_nestloop to off;
 /*+ Leading((t2 (t3 t1))) */ explain (costs off) select * from t1, t2, t3 where a1 = a3 and a2 = a3;
 reset enable_seqscan;
 reset enable_nestloop;
 
--- Key 2, prohibited join.  NoNestLoop prohibits every nested loop in the
--- hinted order, batched or not, and nothing else is enabled, so no plan
--- follows the hints.  The batched nested loop in the hinted order has no
--- disabled node, while every plan in the reverse order has one (the Leading
--- hint disables that order), but it uses a prohibited join, so it ranks
--- below them all.  The plan joins in the reverse order and still uses a
--- nested loop: the prohibited mark applies only to the order that the
--- Leading hint names.
-/*+ Leading((t1 t2)) NoNestLoop(t1 t2) */ explain (costs off) select * from t1 join t2 on a1 = a2;
+-- Key 2, prohibited join.  NoNestLoop prohibits the nested loops of t1 and
+-- t2 in either order, batched ones too because the hint turns yb_prefer_bnl
+-- on, so every plan that joins t1 and t2 first uses a prohibited join.  The
+-- hinted plan, ((t1 t2) t3), has one disabled node: the nested loop of t1
+-- and t2.  It loses to ((t3 t1) t2), which has two (both joins, which the
+-- Leading hint disables) but no prohibited join.
+/*+ Leading(((t1 t2) t3)) NoNestLoop(t1 t2) Set(yb_prefer_bnl on) */ explain (costs off) select * from t1, t2, t3 where a1 = a3 and a2 = a3;
 
 reset yb_enable_cbo;
 reset enable_hashjoin;

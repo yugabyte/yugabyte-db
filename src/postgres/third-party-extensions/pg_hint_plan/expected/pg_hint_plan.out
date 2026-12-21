@@ -676,6 +676,9 @@ error hint:
          Index Cond: (val = ANY (ARRAY[t3.val, $1, $2, ..., $1023]))
 (5 rows)
 
+-- YB: YB plans these joins as batched nested loops.  Where the hints leave
+-- the join order open, the order is the one the YB cost model rates
+-- cheapest, which differs from upstream's.
 /*+MergeJoin(t4 t1 t2 t3)*/
 EXPLAIN (COSTS false) SELECT * FROM t1, t2, t3, t4 WHERE t1.id = t2.id AND t1.id = t3.id AND t1.id = t4.id;
 LOG:  pg_hint_plan:
@@ -784,6 +787,9 @@ error hint:
                      Index Cond: (id = ANY (ARRAY[t2.id, $1025, $1026, ..., $2047]))
 (13 rows)
 
+-- YB: YB plans these joins as batched nested loops.  Where the hints leave
+-- the join order open, the order is the one the YB cost model rates
+-- cheapest, which differs from upstream's.
 /*+Leading( */
 EXPLAIN (COSTS false) SELECT * FROM t1, t2, t3, t4 WHERE t1.id = t2.id AND t1.id = t3.id AND t1.id = t4.id;
 INFO:  pg_hint_plan: hint syntax error at or near ""
@@ -995,6 +1001,8 @@ Leading(t3 t4 t4)
          Index Cond: (id = ANY (ARRAY[t2.id, $2049, $2050, ..., $3071]))
 (13 rows)
 
+-- YB: the batched nested loop rechecks the join clause as a Join Filter,
+-- which upstream's parameterized nested loop does not print.
 EXPLAIN (COSTS false) SELECT * FROM t1, (VALUES(1,1),(2,2),(3,3)) AS t2(id,val) WHERE t1.id = t2.id;
                                    QUERY PLAN                                   
 --------------------------------------------------------------------------------
@@ -1623,6 +1631,8 @@ CREATE TABLE ischk_d1 PARTITION OF ischk FOR VALUES IN (0);
 CREATE TABLE ischk_d2 PARTITION OF ischk FOR VALUES IN (1);
 CREATE INDEX ischk_idx ON ischk USING gin (b);
 LOG:  substituting access method "ybgin" for "gin" in YugabyteDB
+-- YB: as upstream, ischk_idx cannot serve b = 'x', so the hint leaves only
+-- disabled seq scans.  YB pushes their filter down as a Storage Filter.
 /*+ IndexScan(ischk ischk_idx) */
 EXPLAIN (COSTS false) SELECT * FROM ischk WHERE b = 'x';
 LOG:  available indexes for IndexScan(ischk_d1): ischk_d1_b_idx
@@ -1732,6 +1742,9 @@ error hint:
 (10 rows)
 
 -- sub query Leading hint test
+-- YB: YB plans these joins as batched nested loops.  Where the hints leave
+-- the join order open, the order is the one the YB cost model rates
+-- cheapest, which differs from upstream's.
 SET from_collapse_limit TO 100;
 SET geqo_threshold TO 100;
 EXPLAIN (COSTS false)
@@ -2565,6 +2578,9 @@ Leading(t1 t2 t1)
 (9 rows)
 
 -- identifier length test
+-- YB: YB plans these joins as batched nested loops.  Where the hints leave
+-- the join order open, the order is the one the YB cost model rates
+-- cheapest, which differs from upstream's.
 EXPLAIN (COSTS false) SELECT * FROM t1 "123456789012345678901234567890123456789012345678901234567890123" JOIN t2 ON ("123456789012345678901234567890123456789012345678901234567890123".id = t2.id) JOIN t3 ON (t2.id = t3.id);
                                                QUERY PLAN                                               
 --------------------------------------------------------------------------------------------------------
