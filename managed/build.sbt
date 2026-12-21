@@ -1083,6 +1083,10 @@ Universal / javaOptions += "-Debean.registerShutdownHook=false"
 // Java code, with the same results.
 Universal / javaOptions += "-J-XX:-UseBASE64Intrinsics"
 
+// Keep BouncyCastle off its native random source: its RDSEED reads fail on hosts where RDSEED is
+// exhausted. It then seeds from getInstanceStrong(); EntropySourceConfig picks that source.
+Universal / javaOptions += "-Dorg.bouncycastle.native.cpu_variant=java"
+
 Universal / mappings ++= {
   compileYbaCliBinary.value.flatMap { folderPath =>
     val folder = file(folderPath)
