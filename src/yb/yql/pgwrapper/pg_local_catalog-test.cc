@@ -31,12 +31,16 @@
 
 #include "yb/fs/fs_manager.h"
 
+#include "yb/common/entity_ids.h"
+
+#include "yb/integration-tests/external_mini_cluster.h"
 #include "yb/integration-tests/mini_cluster.h"
 
 #include "yb/master/catalog_manager.h"
 #include "yb/master/master.h"
 #include "yb/master/master_cluster.proxy.h"
 #include "yb/master/mini_master.h"
+#include "yb/master/object_lock_info_manager.h"
 #include "yb/master/sys_catalog.h"
 #include "yb/master/sys_catalog_pusher.h"
 #include "yb/master/ts_descriptor.h"
@@ -58,6 +62,7 @@
 #include "yb/tserver/local_catalog_service.h"
 #include "yb/tserver/mini_tablet_server.h"
 #include "yb/tserver/tablet_server.h"
+#include "yb/tserver/ts_local_lock_manager.h"
 #include "yb/tserver/ts_tablet_manager.h"
 #include "yb/tserver/tserver_service.proxy.h"
 
@@ -73,6 +78,7 @@
 #include "yb/util/test_macros.h"
 #include "yb/util/test_thread_holder.h"
 
+#include "yb/yql/pgwrapper/libpq_test_base.h"
 #include "yb/yql/pgwrapper/pg_mini_test_base.h"
 
 using namespace std::literals;
@@ -83,13 +89,16 @@ DECLARE_bool(TEST_local_catalog_answer_gap_behind);
 DECLARE_bool(TEST_local_catalog_fail_pushes);
 DECLARE_bool(TEST_local_catalog_inject_apply_error);
 DECLARE_bool(TEST_local_catalog_pause_apply);
+DECLARE_bool(TEST_local_catalog_pause_applier);
 DECLARE_bool(TEST_local_catalog_pause_before_download);
 DECLARE_bool(TEST_local_catalog_pause_before_leader);
 DECLARE_bool(TEST_local_catalog_push_fail_batch_build);
 DECLARE_bool(TEST_local_catalog_record_pushes);
+DECLARE_bool(TEST_local_catalog_record_queued_release_pages);
 DECLARE_bool(TEST_local_catalog_skip_copy);
 DECLARE_bool(TEST_pause_update_majority_replicated);
 DECLARE_bool(rocksdb_disable_compactions);
+DECLARE_bool(enable_heartbeat_pg_catalog_versions_cache);
 DECLARE_bool(enable_local_tserver_catalog);
 DECLARE_bool(enable_ysql_operation_lease);
 DECLARE_bool(ysql_enable_auto_analyze);
@@ -108,6 +117,9 @@ DECLARE_int32(master_ts_rpc_timeout_ms);
 DECLARE_int32(retryable_request_timeout_secs);
 DECLARE_uint32(local_catalog_apply_write_timeout_ms);
 DECLARE_uint32(local_catalog_bootstrap_retry_max_backoff_ms);
+DECLARE_uint32(local_catalog_push_page_bytes);
+DECLARE_uint32(local_catalog_release_apply_wait_ms);
+DECLARE_uint32(local_catalog_release_inline_max_bytes);
 DECLARE_uint64(consensus_max_batch_size_bytes);
 
 DECLARE_uint64(rpc_max_message_size);
@@ -136,6 +148,9 @@ METRIC_DECLARE_gauge_uint64(local_catalog_push_targets);
 METRIC_DECLARE_gauge_uint64(local_catalog_push_targets_bootstrapping);
 METRIC_DECLARE_gauge_uint64(local_catalog_push_targets_caught_up);
 METRIC_DECLARE_gauge_uint64(local_catalog_push_targets_without_copy);
+METRIC_DECLARE_counter(local_catalog_release_behind);
+METRIC_DECLARE_counter(local_catalog_release_certifications);
+METRIC_DECLARE_counter(local_catalog_release_ungated);
 
 namespace yb::pgwrapper {
 
@@ -289,6 +304,9 @@ class PgLocalCatalogPushTest : public PgLocalCatalogTest {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_record_pushes) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_check_broadcast_address) = false;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_auto_analyze) = false;
+    // The catalog versions cache requests a cycle when a DDL bumps a version, and these tests run
+    // every cycle themselves.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_heartbeat_pg_catalog_versions_cache) = false;
     PgLocalCatalogTest::SetUp();
     ASSERT_NE(LeaderMaster().catalog_manager_impl().sys_catalog_pusher(), nullptr);
   }
@@ -335,6 +353,16 @@ class PgLocalCatalogPushTest : public PgLocalCatalogTest {
     return WaitFor(
         [this] { return PushMemTracker()->consumption() == 0; }, 30s * kTimeMultiplier,
         "Batch memory released");
+  }
+
+  // A DDL release whose certification failed keeps its locks held on the master until a later
+  // retry completes it. A lock acquire waiting behind it blocks master shutdown.
+  Status WaitForMasterLocksReleased() {
+    auto lock_manager = LeaderMaster().catalog_manager_impl().object_lock_info_manager()
+        ->TEST_ts_local_lock_manager();
+    return WaitFor(
+        [&lock_manager] { return lock_manager->TEST_GrantedLocksSize() == 0; },
+        60s * kTimeMultiplier, "Master object locks released");
   }
 
   std::string TsUuid(size_t ts_idx) {
@@ -398,6 +426,7 @@ class PgLocalCatalogPushTest : public PgLocalCatalogTest {
       RETURN_NOT_OK(conn.ExecuteFormat("CREATE TABLE local_catalog_t$0 (k INT PRIMARY KEY)", i));
     }
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_consensus_max_batch_size_bytes) = 1;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_local_catalog_push_page_bytes) = 1;
     return position;
   }
 
@@ -717,6 +746,7 @@ TEST_F(PgLocalCatalogPushTest, CycleWaitsForCommittedDdlApply) {
       PushMetric<EventStats>(METRIC_local_catalog_push_resolve_intents_wait).MaxValue(),
       ToMicroseconds(1s));
   thread_holder.JoinAll();
+  ASSERT_OK(WaitForMasterLocksReleased());
 }
 
 // A cycle whose deadline passes while a committed DDL's apply record is missing fails.
@@ -749,6 +779,10 @@ TEST_F(PgLocalCatalogPushTest, CycleFailsWithoutDdlApply) {
       60s * kTimeMultiplier, "A cycle times out"));
   ASSERT_GT(PushCounter(METRIC_local_catalog_push_cycle_failures), failures);
   ASSERT_GT(Pusher().TEST_NumResolveIntentsTimeouts(), timeouts);
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_transaction_ignore_applying_probability) = 0;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_master_ts_rpc_timeout_ms) = saved_timeout;
+  ASSERT_OK(WaitForMasterLocksReleased());
 }
 
 // A copy whose answers keep changing without progress is left for the next cycle after its fourth
@@ -980,6 +1014,23 @@ TEST_F(PgLocalCatalogPushTest, CopyBehindCatalogRestoreIsReseeded) {
   if (state && state->safe_time.is_valid()) {
     ASSERT_LT(state->safe_time, restore_time);
   }
+}
+
+// With invalidation messages off no cycle pushes, so a release that carries catalog versions is
+// sent without a gate. A flag validator refuses invalidation messages off with object locking on,
+// so this runs in process, where the master's flag is set directly.
+TEST_F(PgLocalCatalogPushTest, UngatedWhenInvalidationMessagesOff) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE local_catalog_t (k INT PRIMARY KEY)"));
+  const auto ungated = PushCounter(METRIC_local_catalog_release_ungated);
+  const auto certifications = PushCounter(METRIC_local_catalog_release_certifications);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_invalidation_messages) = false;
+  auto restore = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_invalidation_messages) = true;
+  });
+  ASSERT_OK(conn.Execute("ALTER TABLE local_catalog_t ADD COLUMN c2 INT"));
+  ASSERT_GT(PushCounter(METRIC_local_catalog_release_ungated), ungated);
+  ASSERT_EQ(PushCounter(METRIC_local_catalog_release_certifications), certifications);
 }
 
 
@@ -1537,8 +1588,8 @@ TEST_F(PgLocalCatalogPushFailoverLogGcTest, ReturningLeaderDoesNotReseedFromOldP
                                    [](const auto& push) { return push.reseed_required(); }));
 }
 
-// A pusher that shuts down with a push in flight stops without waiting for the answer, and then
-// reports no targets and no lag. The next leader catches the copy up.
+// A leader master that shuts down with a push in flight stops without waiting for the answer. The
+// next leader catches the copy up and completes the releases of later DDLs.
 TEST_F(PgLocalCatalogPushFailoverTest, ShutdownWithPushInFlight) {
   ASSERT_OK(SeedCopies());
   auto* old_leader = &LeaderMaster();
@@ -1549,32 +1600,40 @@ TEST_F(PgLocalCatalogPushFailoverTest, ShutdownWithPushInFlight) {
   const auto rpcs = PushCounter(METRIC_local_catalog_push_rpcs, old_leader);
   const auto answered = LocalCatalogService().TEST_NumAnswered();
 
-  auto pusher = old_leader->catalog_manager_impl().sys_catalog_pusher();
+  // The tracker belongs to the old leader's master, which the shutdown below destroys.
+  const auto mem_tracker = PushMemTracker();
+  const auto old_leader_uuid = old_leader->permanent_uuid();
   auto cycle = RunCycleAsync(old_leader);
   ASSERT_OK(WaitFor(
       [&] { return PushCounter(METRIC_local_catalog_push_rpcs, old_leader) > rpcs; },
       30s * kTimeMultiplier, "Push in flight"));
+  // The pusher shuts down only when its master does.
   const auto start = CoarseMonoClock::Now();
-  pusher->CompleteShutdown();
+  old_leader->Shutdown();
   ASSERT_LT(CoarseMonoClock::Now() - start, delay_ms * 1ms);
   const auto result = cycle.get();
   ASSERT_NOK(result);
   ASSERT_TRUE(result.status().IsShutdownInProgress()) << result.status();
-  ASSERT_EQ(PushMemTracker()->consumption(), 0);
-  ASSERT_EQ(PushGauge(METRIC_local_catalog_push_targets, old_leader), 0);
-  ASSERT_EQ(
-      PushGauge<FunctionGauge>(METRIC_local_catalog_push_safe_time_lag_ms, old_leader), 0);
+  ASSERT_EQ(mem_tracker->consumption(), 0);
 
-  // The answer arrives after the pusher has shut down.
+  // The answer arrives after the master has shut down.
   ASSERT_OK(WaitFor(
       [this, answered] { return LocalCatalogService().TEST_NumAnswered() > answered; },
       delay_ms * 2ms, "Push answered"));
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_push_answer_delay_ms) = 0;
-  pusher.reset();
-  ASSERT_OK(StepDownLeader(old_leader));
+  ASSERT_OK(WaitFor(
+      [this, &old_leader_uuid]() -> Result<bool> {
+        auto leader = cluster_->GetLeaderMiniMaster();
+        return leader.ok() && (*leader)->permanent_uuid() != old_leader_uuid;
+      },
+      30s * kTimeMultiplier, "New master leader"));
   ASSERT_RESULT(RunCycleUntilCaughtUp());
   ASSERT_TRUE(FindCommit(RecordsOf(LocalCatalogService().TEST_TakeRecordedPushes()),
                          "local_catalog_t"));
+
+  // The new leader completes the releases: the second DDL takes the lock the first released.
+  ASSERT_OK(conn.Execute("ALTER TABLE local_catalog_t ADD COLUMN c2 INT"));
+  ASSERT_OK(conn.Execute("ALTER TABLE local_catalog_t ADD COLUMN c3 INT"));
 }
 
 // Push cycles run on the timer.
@@ -2197,12 +2256,15 @@ class PgLocalCatalogApplyTest : public PgLocalCatalogCopyTest {
   // Sends a push directly to the copy tserver.
   Result<PushResponsePB> PushToCopy(
       const OpId& from_op_id, const OpId& to_op_id, bool reseed_required = false,
-      int64_t leader_term = -1) {
-    auto proxy =
-        cluster_->GetTServerProxy<tserver::LocalCatalogServiceProxy>(kCopyTsIndex);
+      int64_t leader_term = -1, size_t ts_idx = kCopyTsIndex,
+      HybridTime safe_time = HybridTime::kInvalid) {
+    auto proxy = cluster_->GetTServerProxy<tserver::LocalCatalogServiceProxy>(ts_idx);
     tserver::PushCatalogChangesRequestPB req;
     from_op_id.ToPB(req.mutable_from_op_id());
     to_op_id.ToPB(req.mutable_to_op_id());
+    if (safe_time.is_valid()) {
+      req.set_safe_time(safe_time.ToUint64());
+    }
     if (reseed_required) {
       req.set_reseed_required(true);
     }
@@ -2354,6 +2416,50 @@ TEST_F(PgLocalCatalogApplyTest, GapReturnedWhenFromMismatch) {
       ASSERT_RESULT(PushToCopy(OpId(p.term, p.index + 5), OpId(p.term, p.index + 10)));
   ASSERT_EQ(resp.code(), PushResponsePB::GAP);
   ASSERT_EQ(OpId::FromPB(resp.applied_op_id()), p);
+}
+
+// A batch from behind the copy's position that ends at it, as two releases built from the same
+// position send, is answered GAP, and its later safe time holds for the copy.
+TEST_F(PgLocalCatalogApplyTest, BatchEndingAtPositionAdvancesSafeTime) {
+  const auto p = ASSERT_RESULT(CatchUp());
+  ASSERT_GT(p.index, 0);
+  const auto safe_time = Copy().safe_time();
+  ASSERT_TRUE(safe_time.is_valid());
+  const auto later = safe_time.AddSeconds(1);
+  const auto resp = ASSERT_RESULT(PushToCopy(
+      OpId(p.term, p.index - 1), p, /* reseed_required= */ false, /* leader_term= */ -1,
+      kCopyTsIndex, later));
+  ASSERT_EQ(resp.code(), PushResponsePB::GAP) << resp.ShortDebugString();
+  ASSERT_EQ(OpId::FromPB(resp.applied_op_id()), p);
+  ASSERT_EQ(Copy().applied_op_id(), p);
+  ASSERT_EQ(Copy().safe_time(), later);
+}
+
+// Release pages carry the term of the leader that built them, so a reseed from an older leader does
+// not discard a copy that those pages reached.
+TEST_F(PgLocalCatalogApplyTest, ReleasePagesRaiseLeaderTerm) {
+  const auto p = ASSERT_RESULT(CatchUp());
+  const auto safe_time = Copy().safe_time();
+  ASSERT_TRUE(safe_time.is_valid());
+  // Far above the term of any push the copy has seen.
+  const int64_t new_term = p.term + 1000;
+  const auto later = safe_time.AddSeconds(1);
+  tserver::LocalCatalogChangesPB changes;
+  auto* page = changes.add_pages();
+  p.ToPB(page->mutable_from_op_id());
+  p.ToPB(page->mutable_to_op_id());
+  page->set_leader_term(new_term);
+  page->set_safe_time(later.ToUint64());
+  ASSERT_EQ(
+      Copy().GateRelease(
+          later, changes.SerializeAsString(), CoarseMonoClock::Now() + 30s * kTimeMultiplier),
+      tserver::LocalCatalogGateResult::kPass);
+
+  const auto resp = ASSERT_RESULT(PushToCopy(
+      OpId::Min(), OpId::Min(), /* reseed_required= */ true, /* leader_term= */ new_term - 1));
+  ASSERT_EQ(resp.code(), PushResponsePB::OK) << resp.ShortDebugString();
+  ASSERT_EQ(Copy().state(), tserver::LocalCatalogCopyState::kOpen);
+  ASSERT_EQ(Copy().applied_op_id(), p);
 }
 
 TEST_F(PgLocalCatalogApplyTest, ReseedTriggersRebootstrap) {
@@ -2527,58 +2633,629 @@ TEST_F(PgLocalCatalogApplyTest, ChangeMetadataRecordIsApplied) {
   ASSERT_EQ(copy_base, master_base);
 }
 
-// Two HandlePush calls that both pass the from==P position check while the mutex is released can
-// race to apply the same batch. The snapshot re-verify (applied_op_id_ != snapshot_applied) after
-// re-locking ensures only one advances P and the other is rejected without corrupting state.
+// A push equal to one still queued is not queued again: it waits for the first, which advances P,
+// and is answered GAP, since it no longer starts at P.
 TEST_F(PgLocalCatalogApplyTest, OverlappingPushesAreIdempotent) {
   const auto p = ASSERT_RESULT(CatchUp());
   ASSERT_TRUE(p.valid());
   // next need not exist on the master; with no records in the push the apply is a no-op.
   const auto next = OpId(p.term, p.index + 1);
 
-  // Pause both pushes inside ApplyBatch (after the mutex is released) until both are there.
   MatchingLogSink paused("Pausing at in apply");
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_apply) = true;
   auto unpause = ScopeExit([] {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_apply) = false;
   });
 
-  // Thread 1: push with from=P, to=next. Passes the position check then pauses.
-  Status result1, result2;
+  Result<PushResponsePB> result1 = STATUS(Uninitialized, "");
+  Result<PushResponsePB> result2 = STATUS(Uninitialized, "");
   TestThreadHolder thread_holder;
-  thread_holder.AddThreadFunctor([this, p, next, &result1] {
-    auto resp = PushToCopy(p, next);
-    result1 = resp.ok() ? Status::OK() : resp.status();
-  });
+  thread_holder.AddThreadFunctor([this, p, next, &result1] { result1 = PushToCopy(p, next); });
   ASSERT_OK(WaitFor(
       [&paused] { return paused.size() >= 1; },
       30s * kTimeMultiplier, "First push paused in apply"));
+  thread_holder.AddThreadFunctor([this, p, next, &result2] { result2 = PushToCopy(p, next); });
+  // The second push waits behind the first; it never reaches the apply while the first holds it.
+  SleepFor(1s * kTimeMultiplier);
+  ASSERT_EQ(paused.size(), 1);
 
-  // Thread 2: same batch, still passes from==P (P unchanged), also pauses.
-  TestThreadHolder thread_holder2;
-  thread_holder2.AddThreadFunctor([this, p, next, &result2] {
-    auto resp = PushToCopy(p, next);
-    result2 = resp.ok() ? Status::OK() : resp.status();
-  });
-  ASSERT_OK(WaitFor(
-      [&paused] { return paused.size() >= 2; },
-      30s * kTimeMultiplier, "Both pushes paused in apply"));
-
-  // Both are mid-apply with the mutex released and the same snapshot (p).
-  // Clear the pause: both proceed, re-acquire the mutex, and race to advance P.
-  // One succeeds; the other finds applied_op_id_ != snapshot and returns ServiceUnavailable.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_apply) = false;
   thread_holder.JoinAll();
-  thread_holder2.JoinAll();
 
-  ASSERT_NE(result1.ok(), result2.ok())
-      << "Expected exactly one push to succeed; result1=" << result1 << " result2=" << result2;
-  const Status& bad = result1.ok() ? result2 : result1;
-  // The losing push is answered with ServiceUnavailable, which reaches the client as a remote
-  // error.
-  ASSERT_TRUE(bad.IsRemoteError()) << bad;
-  ASSERT_STR_CONTAINS(bad.ToString(), "Service unavailable");
+  ASSERT_OK(result1);
+  ASSERT_OK(result2);
+  ASSERT_EQ(result1->code(), PushResponsePB::OK) << result1->ShortDebugString();
+  ASSERT_EQ(OpId::FromPB(result1->applied_op_id()), next);
+  ASSERT_EQ(result2->code(), PushResponsePB::GAP) << result2->ShortDebugString();
+  ASSERT_EQ(OpId::FromPB(result2->applied_op_id()), next);
+  ASSERT_EQ(paused.size(), 1);
   ASSERT_EQ(Copy().applied_op_id(), next);
+}
+
+// A release carries as many whole pages as fit its budget. The copy answers BEHIND until the rest
+// reaches it through the retries of the release and the cycle they request.
+TEST_F(PgLocalCatalogApplyTest, ReleaseCarriesPagesWithinBudget) {
+  constexpr uint32_t kInlineMaxBytes = 16_KB;
+  // The budget of each release's pages; room is left for the rest of the request.
+  constexpr size_t kBudget = kInlineMaxBytes - 1_KB;
+  // Long enough for the pages of a release to be applied, so that the copy answers BEHIND only
+  // when they do not reach the release's safe time.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_local_catalog_release_apply_wait_ms) = 5000 * kTimeMultiplier;
+  // Set before any DDL below, so that every release the test records was built with this budget.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_local_catalog_release_inline_max_bytes) = kInlineMaxBytes;
+  ASSERT_RESULT(CatchUp());
+  auto conn = ASSERT_RESULT(Connect());
+  const auto db_oid = ASSERT_RESULT(
+      conn.FetchRow<PGOid>("SELECT oid FROM pg_database WHERE datname = current_database()"));
+  const auto behind = CopyCounter(METRIC_local_catalog_release_behind);
+  const auto certifications = PushCounter(METRIC_local_catalog_release_certifications);
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  for (int i = 0; i != 10; ++i) {
+    ASSERT_OK(conn.ExecuteFormat(
+        "CREATE TABLE lc_paged_t$0 (k INT PRIMARY KEY, v1 INT, v2 INT, v3 INT, v4 INT)", i));
+  }
+  // Its columns are written in one log entry, a page over the budget that no release carries.
+  std::string wide_columns;
+  for (int i = 0; i != 300; ++i) {
+    wide_columns += Format(", lc_wide_column_$0 INT", i);
+  }
+  ASSERT_OK(conn.ExecuteFormat("CREATE TABLE lc_paged_wide (k INT PRIMARY KEY$0)", wide_columns));
+  // Each read takes one log entry and seals a page; a release has room for a few of them.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_consensus_max_batch_size_bytes) = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_local_catalog_push_page_bytes) = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_record_queued_release_pages) = true;
+  ASSERT_OK(conn.Execute("COMMIT"));
+
+  const auto pg_class_id = GetPgsqlTableId(db_oid, kPgClassTableOid);
+  ASSERT_OK(WaitFor(
+      [this, &pg_class_id]() -> Result<bool> {
+        const auto rows = VERIFY_RESULT(Copy().TEST_ReadCopyRows(pg_class_id)).first;
+        return std::ranges::any_of(rows, [](const auto& row) {
+          return row.find("lc_paged_wide") != std::string::npos;
+        });
+      },
+      60s * kTimeMultiplier, "Copy holds the DDL"));
+
+  ASSERT_GT(PushCounter(METRIC_local_catalog_release_certifications), certifications);
+  ASSERT_GT(CopyCounter(METRIC_local_catalog_release_behind), behind);
+  const auto queued = Copy().TEST_queued_release_pages();
+  ASSERT_TRUE(std::ranges::any_of(queued, [](const auto& entry) { return entry.first > 1; }))
+      << AsString(queued);
+  for (const auto& [pages, bytes] : queued) {
+    ASSERT_LE(bytes, kBudget) << AsString(queued);
+  }
+}
+
+// A push the applier has not applied in time to answer by the RPC deadline is answered GAP at the
+// copy's position. It stays queued, and is applied once the applier resumes.
+TEST_F(PgLocalCatalogApplyTest, PushNotAppliedByDeadlineAnswersGap) {
+  const auto p = ASSERT_RESULT(CatchUp());
+  // With no records the apply is a no-op, so next need not exist on the master.
+  const auto next = OpId(p.term, p.index + 1);
+
+  MatchingLogSink paused("Pausing at in apply");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_apply) = true;
+  auto unpause = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_apply) = false;
+  });
+
+  auto proxy = cluster_->GetTServerProxy<tserver::LocalCatalogServiceProxy>(kCopyTsIndex);
+  tserver::PushCatalogChangesRequestPB req;
+  p.ToPB(req.mutable_from_op_id());
+  next.ToPB(req.mutable_to_op_id());
+  PushResponsePB resp;
+  rpc::RpcController controller;
+  controller.set_timeout(3s * kTimeMultiplier);
+  ASSERT_OK(proxy.PushCatalogChanges(req, &resp, &controller));
+  ASSERT_EQ(resp.code(), PushResponsePB::GAP) << resp.ShortDebugString();
+  ASSERT_EQ(OpId::FromPB(resp.applied_op_id()), p);
+  ASSERT_EQ(paused.size(), 1);
+  ASSERT_EQ(Copy().applied_op_id(), p);
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_apply) = false;
+  ASSERT_OK(WaitFor(
+      [this, &next] { return Copy().applied_op_id() == next; }, 30s * kTimeMultiplier,
+      "Queued push applied"));
+}
+
+// Pages of a release from a position where queued pages reach at least as far are not queued
+// again. Pages from it that reach further replace the queued ones, which are then not applied.
+TEST_F(PgLocalCatalogApplyTest, ReleasePagesReachingFurtherReplaceQueuedOnes) {
+  const auto p = ASSERT_RESULT(CatchUp());
+  // With no records the applies are no-ops, so these positions need not exist on the master.
+  const auto near = OpId(p.term, p.index + 1);
+  const auto far = OpId(p.term, p.index + 2);
+  auto pages_to = [&p](const OpId& to) {
+    tserver::LocalCatalogChangesPB changes;
+    auto* page = changes.add_pages();
+    p.ToPB(page->mutable_from_op_id());
+    to.ToPB(page->mutable_to_op_id());
+    return changes.SerializeAsString();
+  };
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_record_queued_release_pages) = true;
+  MatchingLogSink paused("Pausing at applier");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_applier) = true;
+  auto unpause = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_applier) = false;
+  });
+
+  // The copy cannot reach this safe time, so each gate queues its pages and answers BEHIND.
+  const auto deadline = CoarseMonoClock::Now() + 30s * kTimeMultiplier;
+  ASSERT_EQ(
+      Copy().GateRelease(HybridTime::kMax, pages_to(near), deadline),
+      tserver::LocalCatalogGateResult::kBehind);
+  ASSERT_OK(WaitFor(
+      [&paused] { return paused.size() > 0; }, 30s * kTimeMultiplier, "Applier paused"));
+  ASSERT_EQ(
+      Copy().GateRelease(HybridTime::kMax, pages_to(near), deadline),
+      tserver::LocalCatalogGateResult::kBehind);
+  ASSERT_EQ(
+      Copy().GateRelease(HybridTime::kMax, pages_to(far), deadline),
+      tserver::LocalCatalogGateResult::kBehind);
+  const auto queued = Copy().TEST_queued_release_pages();
+  ASSERT_EQ(queued.size(), 2) << AsString(queued);
+
+  // Had the first pages been applied, the copy would be at near, where the further pages, which
+  // start at p, answer GAP.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_applier) = false;
+  ASSERT_OK(WaitFor(
+      [this, &far] { return Copy().applied_op_id() == far; }, 30s * kTimeMultiplier,
+      "Further pages applied"));
+}
+
+// Lock releases gated on the tserver copies of the catalog, on an external cluster of two tservers,
+// so that each tserver runs its own postgres.
+class PgLocalCatalogReleaseTest : public LibPqTestBase {
+ protected:
+  static constexpr size_t kDdlTs = 0;
+  static constexpr size_t kOtherTs = 1;
+  static constexpr uint32_t kPgClassOid = 1259;
+  static constexpr uint32_t kPgAttributeOid = 1249;
+  static constexpr uint32_t kPgAuthIdOid = 1260;
+
+  int GetNumTabletServers() const override { return 2; }
+
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    for (auto* flags : {&options->extra_master_flags, &options->extra_tserver_flags}) {
+      flags->push_back("--enable_local_tserver_catalog=true");
+      AppendFlagToAllowedPreviewFlagsCsv(*flags, "enable_local_tserver_catalog");
+      flags->push_back("--enable_object_locking_for_table_locks=true");
+      flags->push_back("--ysql_yb_ddl_transaction_block_enabled=true");
+      flags->push_back("--enable_ysql_operation_lease=true");
+      flags->push_back("--ysql_yb_enable_invalidation_messages=true");
+      flags->push_back("--ysql_enable_auto_analyze=false");
+      flags->push_back("--local_catalog_bootstrap_retry_max_backoff_ms=1000");
+    }
+    // No timer cycles: the copies move only through releases and the cycles they request.
+    options->extra_master_flags.push_back("--local_catalog_push_interval_ms=3600000");
+    // The catalog versions cache requests a cycle when a DDL bumps a version, which would bring the
+    // copies the DDL without the gate.
+    options->extra_master_flags.push_back("--enable_heartbeat_pg_catalog_versions_cache=false");
+    options->extra_tserver_flags.push_back("--TEST_enable_local_catalog_read_copy_rows=true");
+  }
+
+  void SetUp() override {
+    LibPqTestBase::SetUp();
+    for (size_t i = 0; i != cluster_->num_tablet_servers(); ++i) {
+      ASSERT_OK(WaitFor(
+          [this, i]() -> Result<bool> {
+            auto state = TsMetric(i, "local_catalog_copy_state");
+            return state.ok() && *state == 2;
+          },
+          120s * kTimeMultiplier, Format("Copy on tserver $0 open", i)));
+    }
+    // A first gated release brings every copy to a safe time.
+    auto conn = ASSERT_RESULT(ConnectTo(kDdlTs));
+    ASSERT_OK(conn.Execute("CREATE TABLE lc_warmup (k INT PRIMARY KEY)"));
+    for (size_t i = 0; i != cluster_->num_tablet_servers(); ++i) {
+      ASSERT_OK(WaitFor(
+          [this, i]() -> Result<bool> {
+            return VERIFY_RESULT(TsMetric(i, "local_catalog_safe_time_micros")) > 0;
+          },
+          60s * kTimeMultiplier, Format("Copy on tserver $0 has a safe time", i)));
+    }
+  }
+
+  ExternalTabletServer& TServer(size_t idx) { return *cluster_->tablet_server(idx); }
+
+  Result<PGConn> ConnectTo(size_t idx) { return ConnectToTs(TServer(idx)); }
+
+  Result<int64_t> TsMetric(size_t idx, const char* name) {
+    return TServer(idx).GetMetric<int64_t>("server", nullptr, name, "value");
+  }
+
+  Result<int64_t> MasterMetric(const char* name, ExternalMaster* master = nullptr) {
+    return (master ? master : cluster_->GetLeaderMaster())
+        ->GetMetric<int64_t>("cluster", nullptr, name, "value");
+  }
+
+  Result<uint32_t> DatabaseOid(PGConn* conn) {
+    return conn->FetchRow<PGOid>(
+        "SELECT oid FROM pg_database WHERE datname = current_database()");
+  }
+
+  // The rows of a catalog table in the copy on tserver idx, read at the copy's safe time.
+  Result<std::vector<std::string>> CopyRows(size_t idx, uint32_t db_oid, uint32_t table_oid) {
+    auto proxy = cluster_->GetTServerProxy<tserver::LocalCatalogServiceProxy>(idx);
+    tserver::TEST_ReadCopyRowsRequestPB req;
+    req.set_table_id(GetPgsqlTableId(db_oid, table_oid));
+    tserver::TEST_ReadCopyRowsResponsePB resp;
+    rpc::RpcController controller;
+    controller.set_timeout(30s * kTimeMultiplier);
+    RETURN_NOT_OK(proxy.TEST_ReadCopyRows(req, &resp, &controller));
+    return std::vector<std::string>(resp.rows().begin(), resp.rows().end());
+  }
+
+  // Whether a row of the table in the copy on tserver idx contains every one of the texts.
+  Result<bool> CopyHasRow(
+      size_t idx, uint32_t db_oid, uint32_t table_oid, const std::vector<std::string>& texts) {
+    for (const auto& row : VERIFY_RESULT(CopyRows(idx, db_oid, table_oid))) {
+      if (std::all_of(texts.begin(), texts.end(), [&row](const auto& text) {
+            return row.find(text) != std::string::npos;
+          })) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  Status SetOnTServers(const std::string& flag, const std::string& value) {
+    for (size_t i = 0; i != cluster_->num_tablet_servers(); ++i) {
+      RETURN_NOT_OK(cluster_->SetFlag(&TServer(i), flag, value));
+    }
+    return Status::OK();
+  }
+};
+
+// The DDL's catalog change is in the other tserver's copy once the DDL returns.
+TEST_F(PgLocalCatalogReleaseTest, CrossTserverDdlVisibleImmediately) {
+  auto conn = ASSERT_RESULT(ConnectTo(kDdlTs));
+  const auto db_oid = ASSERT_RESULT(DatabaseOid(&conn));
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY)"));
+  const auto behind = ASSERT_RESULT(TsMetric(kOtherTs, "local_catalog_release_behind"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t ADD COLUMN lc_c2 INT"));
+  ASSERT_TRUE(ASSERT_RESULT(CopyHasRow(kOtherTs, db_oid, kPgAttributeOid, {"lc_c2"})));
+  // The release's own pages brought the change: a BEHIND answer would have requested a cycle.
+  ASSERT_EQ(ASSERT_RESULT(TsMetric(kOtherTs, "local_catalog_release_behind")), behind);
+
+  auto other = ASSERT_RESULT(ConnectTo(kOtherTs));
+  ASSERT_OK(other.Execute("INSERT INTO t (k, lc_c2) VALUES (1, 1)"));
+}
+
+// With the DDL's own release dropped, master's DDL verifier releases the locks, and that release
+// is gated too: once DML on the table gets its lock on the other tserver, the copy there holds the
+// DDL.
+TEST_F(PgLocalCatalogReleaseTest, VerifierOnlyReleaseIsGated) {
+  auto conn = ASSERT_RESULT(ConnectTo(kDdlTs));
+  const auto db_oid = ASSERT_RESULT(DatabaseOid(&conn));
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY)"));
+  ASSERT_OK(cluster_->SetFlag(&TServer(kDdlTs), "TEST_drop_pg_object_lock_release", "true"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t ADD COLUMN lc_c2 INT"));
+
+  auto other = ASSERT_RESULT(ConnectTo(kOtherTs));
+  ASSERT_OK(other.Execute("INSERT INTO t (k, lc_c2) VALUES (1, 1)"));
+  ASSERT_TRUE(ASSERT_RESULT(CopyHasRow(kOtherTs, db_oid, kPgAttributeOid, {"lc_c2"})));
+}
+
+// A DDL in an explicit transaction block is in the other tserver's copy once COMMIT returns.
+TEST_F(PgLocalCatalogReleaseTest, ExplicitBlockDdlVisibleImmediately) {
+  auto conn = ASSERT_RESULT(ConnectTo(kDdlTs));
+  const auto db_oid = ASSERT_RESULT(DatabaseOid(&conn));
+  const auto behind = ASSERT_RESULT(TsMetric(kOtherTs, "local_catalog_release_behind"));
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("CREATE TABLE lc_block_t (k INT PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_TRUE(ASSERT_RESULT(CopyHasRow(kOtherTs, db_oid, kPgClassOid, {"lc_block_t"})));
+  ASSERT_EQ(ASSERT_RESULT(TsMetric(kOtherTs, "local_catalog_release_behind")), behind);
+}
+
+class PgLocalCatalogReleaseNoIncrementTest : public PgLocalCatalogReleaseTest {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgLocalCatalogReleaseTest::UpdateMiniClusterOptions(options);
+    options->extra_tserver_flags.push_back(
+        "--ysql_pg_conf_csv=yb_test_make_all_ddl_statements_incrementing=false,"
+        "yb_always_increment_catalog_version_on_ddl=false");
+  }
+};
+
+// A DDL that does not increment the catalog version is gated as well.
+TEST_F(PgLocalCatalogReleaseNoIncrementTest, NonIncrementingDdlIsGated) {
+  auto conn = ASSERT_RESULT(ConnectTo(kDdlTs));
+  const auto db_oid = ASSERT_RESULT(DatabaseOid(&conn));
+  const auto version_query =
+      "SELECT current_version FROM pg_yb_catalog_version WHERE db_oid = "
+      "(SELECT oid FROM pg_database WHERE datname = current_database())";
+  const auto version_before = ASSERT_RESULT(conn.FetchRow<PGUint64>(version_query));
+  ASSERT_OK(conn.Execute("CREATE TABLE lc_no_increment_t (k INT PRIMARY KEY)"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>(version_query)), version_before);
+  ASSERT_TRUE(ASSERT_RESULT(CopyHasRow(kOtherTs, db_oid, kPgClassOid, {"lc_no_increment_t"})));
+}
+
+// While the other tserver's applier is paused, its copy cannot reach the release's safe time: the
+// release there answers that the copy is behind and keeps the locks, so DML on the table waits.
+// Once the applier runs again, the DDL and the DML both finish.
+TEST_F(PgLocalCatalogReleaseTest, GateHoldsDdlWhileApplierIsPaused) {
+  auto conn = ASSERT_RESULT(ConnectTo(kDdlTs));
+  auto other = ASSERT_RESULT(ConnectTo(kOtherTs));
+  auto observer = ASSERT_RESULT(ConnectTo(kOtherTs));
+  ASSERT_OK(observer.Execute("SET yb_locks_min_txn_age = '0s'"));
+  const auto db_oid = ASSERT_RESULT(DatabaseOid(&conn));
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY)"));
+  const auto behind_before = ASSERT_RESULT(TsMetric(kOtherTs, "local_catalog_release_behind"));
+
+  // Declared before the threads, so that they outlive them, and the applier is resumed before the
+  // threads are joined.
+  std::atomic<bool> ddl_done{false};
+  std::atomic<bool> dml_done{false};
+  Status ddl_status;
+  Status dml_status;
+  TestThreadHolder threads;
+  ASSERT_OK(cluster_->SetFlag(&TServer(kOtherTs), "TEST_local_catalog_pause_applier", "true"));
+  CancelableScopeExit resume_applier([this] {
+    WARN_NOT_OK(
+        cluster_->SetFlag(&TServer(kOtherTs), "TEST_local_catalog_pause_applier", "false"),
+        "Cannot resume the applier");
+  });
+
+  threads.AddThreadFunctor([&conn, &ddl_done, &ddl_status] {
+    ddl_status = conn.Execute("ALTER TABLE t ADD COLUMN lc_c2 INT");
+    ddl_done = true;
+  });
+  ASSERT_OK(WaitFor(
+      [this, behind_before]() -> Result<bool> {
+        return VERIFY_RESULT(TsMetric(kOtherTs, "local_catalog_release_behind")) > behind_before;
+      },
+      60s * kTimeMultiplier, "Release answered behind"));
+
+  threads.AddThreadFunctor([&other, &dml_done, &dml_status] {
+    dml_status = other.Execute("INSERT INTO t VALUES (1)");
+    dml_done = true;
+  });
+  ASSERT_OK(WaitFor(
+      [&observer]() -> Result<bool> {
+        // pg_locks asks every transaction status tablet, and can fail while a leader moves.
+        auto waiting = observer.FetchRow<int64_t>(
+            "SELECT COUNT(*) FROM pg_locks WHERE relation = 't'::regclass AND NOT granted");
+        return waiting.ok() && *waiting > 0;
+      },
+      60s * kTimeMultiplier, "INSERT waits for its lock"));
+  ASSERT_FALSE(ddl_done.load());
+  ASSERT_FALSE(dml_done.load());
+  ASSERT_FALSE(ASSERT_RESULT(CopyHasRow(kOtherTs, db_oid, kPgAttributeOid, {"lc_c2"})));
+
+  ASSERT_OK(cluster_->SetFlag(&TServer(kOtherTs), "TEST_local_catalog_pause_applier", "false"));
+  resume_applier.Cancel();
+  threads.JoinAll();
+  ASSERT_OK(ddl_status);
+  ASSERT_OK(dml_status);
+  ASSERT_TRUE(ASSERT_RESULT(CopyHasRow(kOtherTs, db_oid, kPgAttributeOid, {"lc_c2"})));
+}
+
+// A failed certification sends the release to no tserver, so every tserver keeps the locks, and the
+// DDL returns without waiting for its deadline. Once certifications succeed again, the cleanup
+// poller relaunches the release, gated.
+TEST_F(PgLocalCatalogReleaseTest, CertificationFailureSendsNothing) {
+  auto conn = ASSERT_RESULT(ConnectTo(kDdlTs));
+  const auto db_oid = ASSERT_RESULT(DatabaseOid(&conn));
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY)"));
+  auto* master = cluster_->GetLeaderMaster();
+  const auto failures_before =
+      ASSERT_RESULT(MasterMetric("local_catalog_release_certify_failures"));
+  ASSERT_OK(cluster_->SetFlag(master, "TEST_local_catalog_fail_release_certify", "true"));
+
+  const auto start = MonoTime::Now();
+  ASSERT_OK(conn.Execute("ALTER TABLE t ADD COLUMN lc_c2 INT"));
+  ASSERT_LT(MonoTime::Now() - start, MonoDelta::FromSeconds(30));
+  ASSERT_GT(ASSERT_RESULT(MasterMetric("local_catalog_release_certify_failures")), failures_before);
+
+  // Declared before the threads, so that they outlive them, and certifications are restored before
+  // the threads are joined.
+  std::atomic<bool> dml_done{false};
+  Status dml_status;
+  auto other = ASSERT_RESULT(ConnectTo(kOtherTs));
+  TestThreadHolder threads;
+  CancelableScopeExit restore_certify([this, master] {
+    WARN_NOT_OK(
+        cluster_->SetFlag(master, "TEST_local_catalog_fail_release_certify", "false"),
+        "Cannot restore release certification");
+  });
+  threads.AddThreadFunctor([&other, &dml_done, &dml_status] {
+    dml_status = other.Execute("INSERT INTO t VALUES (1)");
+    dml_done = true;
+  });
+  auto own = ASSERT_RESULT(ConnectTo(kDdlTs));
+  ASSERT_OK(own.Execute("SET statement_timeout = '2s'"));
+  ASSERT_NOK(own.Execute("INSERT INTO t VALUES (2)"));
+  ASSERT_FALSE(dml_done.load());
+
+  const auto certifications_before =
+      ASSERT_RESULT(MasterMetric("local_catalog_release_certifications"));
+  ASSERT_OK(cluster_->SetFlag(master, "TEST_local_catalog_fail_release_certify", "false"));
+  restore_certify.Cancel();
+  threads.JoinAll();
+  ASSERT_OK(dml_status);
+  ASSERT_GT(
+      ASSERT_RESULT(MasterMetric("local_catalog_release_certifications")), certifications_before);
+  ASSERT_TRUE(ASSERT_RESULT(CopyHasRow(kOtherTs, db_oid, kPgAttributeOid, {"lc_c2"})));
+}
+
+class PgLocalCatalogReleaseFailoverTest : public PgLocalCatalogReleaseTest {
+ protected:
+  int GetNumMasters() const override { return 3; }
+};
+
+// A leader stepping down while it certifies a release sends nothing; the new leader relaunches the
+// persisted release, gated.
+TEST_F(PgLocalCatalogReleaseFailoverTest, LeaderChangeMidRelease) {
+  auto conn = ASSERT_RESULT(ConnectTo(kDdlTs));
+  const auto db_oid = ASSERT_RESULT(DatabaseOid(&conn));
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY)"));
+  auto* old_leader = cluster_->GetLeaderMaster();
+  const auto certifications_before =
+      ASSERT_RESULT(MasterMetric("local_catalog_release_certifications", old_leader));
+  const auto failures_before =
+      ASSERT_RESULT(MasterMetric("local_catalog_release_certify_failures", old_leader));
+  // The old leader checks its term after the step down below.
+  ASSERT_OK(cluster_->SetFlag(
+      old_leader, "TEST_local_catalog_push_delay_before_term_check_ms",
+      std::to_string(5000 * kTimeMultiplier)));
+
+  Status ddl_status;
+  TestThreadHolder threads;
+  threads.AddThreadFunctor([&conn, &ddl_status] {
+    ddl_status = conn.Execute("ALTER TABLE t ADD COLUMN lc_c2 INT");
+  });
+  ASSERT_OK(WaitFor(
+      [this, old_leader, certifications_before]() -> Result<bool> {
+        return VERIFY_RESULT(MasterMetric("local_catalog_release_certifications", old_leader)) >
+               certifications_before;
+      },
+      60s * kTimeMultiplier, "Old leader certifying the release"));
+  ASSERT_OK(cluster_->StepDownMasterLeaderAndWaitForNewLeader());
+  ASSERT_OK(WaitFor(
+      [this, old_leader, failures_before]() -> Result<bool> {
+        return VERIFY_RESULT(MasterMetric("local_catalog_release_certify_failures", old_leader)) >
+               failures_before;
+      },
+      60s * kTimeMultiplier, "Old leader's certification failed"));
+  ASSERT_OK(cluster_->SetFlag(
+      old_leader, "TEST_local_catalog_push_delay_before_term_check_ms", "0"));
+  threads.JoinAll();
+  ASSERT_OK(ddl_status);
+
+  auto* new_leader = cluster_->GetLeaderMaster();
+  ASSERT_NE(new_leader, old_leader);
+  auto other = ASSERT_RESULT(ConnectTo(kOtherTs));
+  ASSERT_OK(other.Execute("INSERT INTO t (k, lc_c2) VALUES (1, 1)"));
+  ASSERT_GT(ASSERT_RESULT(MasterMetric("local_catalog_release_certifications", new_leader)), 0);
+  ASSERT_TRUE(ASSERT_RESULT(CopyHasRow(kOtherTs, db_oid, kPgAttributeOid, {"lc_c2"})));
+}
+
+class PgLocalCatalogReleaseSkewedMasterTest : public PgLocalCatalogReleaseTest {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgLocalCatalogReleaseTest::UpdateMiniClusterOptions(options);
+    options->extra_master_flags.push_back("--time_source=skewed,-250");
+  }
+};
+
+// With master's clock behind the tservers', the DDL is still in the other copy on return.
+TEST_F(PgLocalCatalogReleaseSkewedMasterTest, MasterClockBehindCommit) {
+  auto conn = ASSERT_RESULT(ConnectTo(kDdlTs));
+  const auto db_oid = ASSERT_RESULT(DatabaseOid(&conn));
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY)"));
+  for (int i = 0; i != 5; ++i) {
+    const auto column = Format("lc_c$0", i);
+    ASSERT_OK(conn.ExecuteFormat("ALTER TABLE t ADD COLUMN $0 INT", column));
+    ASSERT_TRUE(ASSERT_RESULT(CopyHasRow(kOtherTs, db_oid, kPgAttributeOid, {column})))
+        << column;
+  }
+}
+
+// DDLs from both tservers at once are each in both copies when they return, and the copies end
+// with the tables master has.
+TEST_F(PgLocalCatalogReleaseTest, ConcurrentDdlsFromTwoTserversConverge) {
+  constexpr int kIterations = 5;
+  auto conn0 = ASSERT_RESULT(ConnectTo(0));
+  auto conn1 = ASSERT_RESULT(ConnectTo(1));
+  const auto db_oid = ASSERT_RESULT(DatabaseOid(&conn0));
+  for (int i = 0; i != kIterations; ++i) {
+    Status status0, status1;
+    {
+      TestThreadHolder threads;
+      threads.AddThreadFunctor([&conn0, &status0, i] {
+        status0 = conn0.ExecuteFormat("CREATE TABLE lc_p_$0 (k INT PRIMARY KEY)", i);
+      });
+      threads.AddThreadFunctor([&conn1, &status1, i] {
+        status1 = conn1.ExecuteFormat("CREATE TABLE lc_q_$0 (k INT PRIMARY KEY)", i);
+      });
+      threads.JoinAll();
+    }
+    ASSERT_OK(status0);
+    ASSERT_OK(status1);
+    for (size_t ts = 0; ts != cluster_->num_tablet_servers(); ++ts) {
+      for (const auto& name : {Format("lc_p_$0", i), Format("lc_q_$0", i)}) {
+        ASSERT_TRUE(ASSERT_RESULT(CopyHasRow(ts, db_oid, kPgClassOid, {"\"" + name})))
+            << "tserver " << ts << ": " << name;
+      }
+    }
+  }
+
+  auto master_names = ASSERT_RESULT(conn0.FetchRows<std::string>(
+      "SELECT relname::text FROM pg_class WHERE relname ~ '^lc_[pq]_' AND relkind = 'r' "
+      "ORDER BY 1"));
+  ASSERT_EQ(master_names.size(), 2 * kIterations);
+  for (size_t ts = 0; ts != cluster_->num_tablet_servers(); ++ts) {
+    size_t found = 0;
+    for (const auto& row : ASSERT_RESULT(CopyRows(ts, db_oid, kPgClassOid))) {
+      for (const auto& name : master_names) {
+        if (row.find("\"" + name + "\\000") != std::string::npos ||
+            row.find("\"" + name + "\"") != std::string::npos) {
+          ++found;
+        }
+      }
+    }
+    ASSERT_EQ(found, master_names.size()) << "tserver " << ts;
+  }
+}
+
+// After ALTER ROLE ... NOLOGIN returns, every copy holds rolcanlogin false, and the role cannot log
+// in on any tserver.
+TEST_F(PgLocalCatalogReleaseTest, LoginAfterNoLoginFailsEverywhere) {
+  auto conn = ASSERT_RESULT(ConnectTo(kDdlTs));
+  ASSERT_OK(conn.Execute("CREATE ROLE lc_role LOGIN"));
+  for (size_t ts = 0; ts != cluster_->num_tablet_servers(); ++ts) {
+    ASSERT_OK(ConnectToTsAsUser(TServer(ts), "lc_role"));
+  }
+  ASSERT_OK(conn.Execute("ALTER ROLE lc_role NOLOGIN"));
+  for (size_t ts = 0; ts != cluster_->num_tablet_servers(); ++ts) {
+    ASSERT_TRUE(ASSERT_RESULT(CopyHasRow(
+        ts, kTemplate1Oid, kPgAuthIdOid, {"lc_role", "rolcanlogin=bool_value: false"})))
+        << "tserver " << ts;
+  }
+  for (size_t ts = 0; ts != cluster_->num_tablet_servers(); ++ts) {
+    // A short timeout, since a refused login is retried until the timeout.
+    ASSERT_NOK(PGConnBuilder({
+      .host = TServer(ts).bind_host(),
+      .port = TServer(ts).ysql_port(),
+      .user = "lc_role",
+      .connect_timeout = 5,
+    }).Connect(/* simple_query_protocol= */ true)) << "tserver " << ts;
+  }
+}
+
+// With global object locks and the copy on, the DDL's backend leaves the new catalog version to the
+// release, and sends no SetTserverCatalogMessageList. Without global object locks it still does.
+TEST_F(PgLocalCatalogReleaseTest, SharedVersionOptimizationFollowsGlobalLocks) {
+  constexpr auto kMetric =
+      "handler_latency_yb_tserver_PgClientService_SetTserverCatalogMessageList";
+  auto message_list_rpcs = [this]() -> Result<int64_t> {
+    return TServer(kDdlTs).GetMetric<int64_t>("server", nullptr, kMetric, "total_count");
+  };
+  {
+    auto conn = ASSERT_RESULT(ConnectTo(kDdlTs));
+    ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY)"));
+    const auto before = ASSERT_RESULT(message_list_rpcs());
+    ASSERT_OK(conn.Execute("ALTER TABLE t ADD COLUMN lc_c2 INT"));
+    ASSERT_EQ(ASSERT_RESULT(message_list_rpcs()), before);
+  }
+
+  auto& ts = TServer(kDdlTs);
+  ts.Shutdown();
+  ts.mutable_flags()->push_back("--disable_global_object_locks=true");
+  ASSERT_OK(ts.Restart());
+  ASSERT_OK(WaitFor(
+      [this]() -> Result<bool> {
+        auto conn = ConnectTo(kDdlTs);
+        return conn.ok();
+      },
+      120s * kTimeMultiplier, "Postgres on the restarted tserver"));
+  auto conn = ASSERT_RESULT(ConnectTo(kDdlTs));
+  const auto before = ASSERT_RESULT(message_list_rpcs());
+  ASSERT_OK(conn.Execute("ALTER TABLE t ADD COLUMN lc_c3 INT"));
+  ASSERT_GT(ASSERT_RESULT(message_list_rpcs()), before);
 }
 
 }  // namespace yb::pgwrapper

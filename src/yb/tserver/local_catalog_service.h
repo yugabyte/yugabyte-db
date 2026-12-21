@@ -42,6 +42,10 @@ class LocalCatalogServiceImpl : public LocalCatalogServiceIf {
       const PushCatalogChangesRequestPB* req, PushCatalogChangesResponsePB* resp,
       rpc::RpcContext context) override;
 
+  void TEST_ReadCopyRows(
+      const TEST_ReadCopyRowsRequestPB* req, TEST_ReadCopyRowsResponsePB* resp,
+      rpc::RpcContext context) override;
+
   // Sets the test receiver's position, as if its copy had been bootstrapped there, and clears its
   // safe time.
   void TEST_SetPosition(const OpId& position);

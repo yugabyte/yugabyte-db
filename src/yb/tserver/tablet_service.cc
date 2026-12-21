@@ -102,6 +102,7 @@
 #include "yb/tablet/write_query.h"
 
 #include "yb/tserver/heartbeater.h"
+#include "yb/tserver/local_catalog_copy.h"
 #include "yb/tserver/pg_txn_snapshot_manager.h"
 #include "yb/tserver/read_query.h"
 #include "yb/tserver/service_util.h"
@@ -4301,7 +4302,7 @@ void TabletServiceImpl::ReleaseObjectLocks(
     const ReleaseObjectLockRequestPB* req, ReleaseObjectLockResponsePB* resp,
     rpc::RpcContext context) {
   TRACE("Start ReleaseObjectLocks");
-  VLOG(2) << "Received ReleaseObjectLocks RPC: " << req->DebugString();
+  VLOG(2) << "Received ReleaseObjectLocks RPC: " << ReleaseObjectLockRequestForLog(*req);
   if (!FLAGS_enable_object_locking_for_table_locks) {
     LOG_WITH_FUNC(INFO)
         << "Flag enable_object_locking_for_table_locks disabled. Ignoring release request.";
@@ -4329,6 +4330,16 @@ void TabletServiceImpl::ReleaseObjectLocks(
   }
   auto res = ts_local_lock_manager->ReleaseObjectLocks(*req, context.GetClientDeadline());
   resp->set_propagated_hybrid_time(server_->Clock()->Now().ToUint64());
+  if (req->has_local_catalog_min_safe_time()) {
+    if (auto* copy = server_->local_catalog_copy()) {
+      if (auto position = copy->OpenPosition()) {
+        position->first.ToPB(resp->mutable_local_catalog_applied_op_id());
+        if (position->second.is_valid()) {
+          resp->set_local_catalog_safe_time(position->second.ToUint64());
+        }
+      }
+    }
+  }
   if (!res.ok()) {
     SetupErrorAndRespond(resp->mutable_error(), res.status(), &context);
   } else {

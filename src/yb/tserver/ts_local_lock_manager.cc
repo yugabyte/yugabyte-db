@@ -29,7 +29,9 @@
 
 #include "yb/server/server_base.h"
 
+#include "yb/tserver/local_catalog_copy.h"
 #include "yb/tserver/service_util.h"
+#include "yb/tserver/tserver_error.h"
 #include "yb/tserver/tserver_service.pb.h"
 
 #include "yb/util/backoff_waiter.h"
@@ -560,7 +562,7 @@ class TSLocalLockManager::Impl {
     auto txn = VERIFY_RESULT(FullyDecodeTransactionId(req.txn_id()));
     VLOG(3) << "Releasing locks for txn: " << txn.ToString()
             << " and subtxn: " << req.subtxn_id()
-            << " with incoming rpc request: " << req.ShortDebugString();
+            << " with incoming rpc request: " << ReleaseObjectLockRequestForLog(req);
 
     auto ignore_lease_epochs_before =
         std::max(req.ignore_lease_epochs_before(), req.lease_epoch());
@@ -568,6 +570,19 @@ class TSLocalLockManager::Impl {
     RETURN_NOT_OK(WaitToApplyIfNecessary(req, deadline));
     ScopedAddToInProgressTxns add_to_in_progress{this, ToString(txn), deadline};
     RETURN_NOT_OK(add_to_in_progress.status());
+    // Neither publish the versions nor unlock until this tserver's copy of the system catalog holds
+    // the DDL. The wait is bounded, since it holds the release among the in-progress txns.
+    if (req.has_local_catalog_min_safe_time()) {
+      if (auto* copy = server_->local_catalog_copy()) {
+        const HybridTime min_safe_time(req.local_catalog_min_safe_time());
+        if (copy->GateRelease(min_safe_time, req.local_catalog_changes(), deadline) ==
+                LocalCatalogGateResult::kBehind) {
+          return STATUS_FORMAT(
+              TryAgain, "Local catalog copy has not reached $0", min_safe_time)
+              .CloneAndAddErrorCode(TabletServerError(TabletServerErrorPB::LOCAL_CATALOG_BEHIND));
+        }
+      }
+    }
     // In case of exclusive locks, invalidate the db table cache before releasing them.
     if (req.has_db_catalog_version_data()) {
       if (FLAGS_ysql_yb_enable_invalidation_messages && req.has_db_catalog_inval_messages_data()) {
@@ -1041,4 +1056,16 @@ void AcquireObjectLockLocallyWithRetries(
   }
   shared_lock_manager->AcquireObjectLocksAsync(req, deadline, std::move(retry_cb));
 }
+
+std::string ReleaseObjectLockRequestForLog(const ReleaseObjectLockRequestPB& req) {
+  if (!req.has_local_catalog_changes()) {
+    return req.ShortDebugString();
+  }
+  auto copy = req;
+  copy.clear_local_catalog_changes();
+  return Format(
+      "$0 local_catalog_changes: <$1 bytes>", copy.ShortDebugString(),
+      req.local_catalog_changes().size());
+}
+
 }  // namespace yb::tserver

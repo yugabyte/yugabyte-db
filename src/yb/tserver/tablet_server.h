@@ -511,6 +511,8 @@ class TabletServer : public DbServerBase, public TabletServerIf {
 
   LocalCatalogCopy* TEST_GetLocalCatalogCopy() { return local_catalog_copy_.get(); }
 
+  LocalCatalogCopy* local_catalog_copy() const override { return local_catalog_copy_.get(); }
+
   std::optional<uint64_t> GetCatalogVersionsFingerprint() const {
     return catalog_versions_fingerprint_.load(std::memory_order_acquire);
   }

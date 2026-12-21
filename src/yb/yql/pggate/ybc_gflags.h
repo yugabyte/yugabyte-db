@@ -90,6 +90,7 @@ typedef struct {
   const bool*     ysql_enable_startup_client_connection_check;
   const bool*     ysql_yb_pg_partman_use_native_txn_ddl_and_locks;
   const uint32_t* pg_cache_response_trust_auth_lifetime_limit_ms;
+  const bool*     enable_local_tserver_catalog;
 } YbcPgGFlagsAccessor;
 
 const YbcPgGFlagsAccessor* YBCGetGFlags();

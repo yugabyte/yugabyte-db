@@ -3859,6 +3859,18 @@ YBCommitTransactionContainingDDL()
 	ddl_txn_block_commit_in_progress = use_regular_txn_block;
 	YBClearDdlTransactionState();
 
+	/*
+	 * With global object locks, a DDL in a regular transaction block commits
+	 * with a lock release, which publishes the new catalog versions on every
+	 * tserver once that tserver's copy of the system catalog holds the DDL.
+	 * Publishing them on this node first would let its backends move to the
+	 * new version before its copy holds the DDL.
+	 */
+	const bool	release_publishes_versions =
+		use_regular_txn_block &&
+		YBCUsingObjectLocksGloballyForCurrentTxn() &&
+		*YBCGetGFlags()->enable_local_tserver_catalog;
+
 	if (use_regular_txn_block)
 	{
 		yb_maybe_test_fail_ddl(true /* before_commit_rpc */ );
@@ -3906,7 +3918,7 @@ YBCommitTransactionContainingDDL()
 			 */
 			if (is_global_ddl && is_breaking_change)
 				YbWaitForSharedCatalogVersionToCatchup(YbGetNewCatalogVersion());
-			else
+			else if (!release_publishes_versions)
 				YbCheckNewSharedCatalogVersionOptimization(is_breaking_change,
 														   currentInvalMessages,
 														   nmsgs);
