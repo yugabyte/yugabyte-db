@@ -5218,12 +5218,14 @@ BootStrapXLOG(uint32 data_checksum_version)
 	checkPoint.oldestActiveXid = InvalidTransactionId;
 
 	/*
-	 * YB: xids 0, 1 and 2 are reserved (InvalidTransactionId,
-	 * BootstrapTransactionId and FrozenTransactionId), so 3,
-	 * FirstNormalTransactionId, is the first xid a transaction can be
-	 * assigned.  Upstream initdb assigns normal xids before the cluster first
-	 * starts; YB's local initdb assigns none.  StartupXLOG sets
-	 * latestCompletedXid to nextXid - 1, and the snapshot horizons and
+	 * YB: xids 0, 1 and 2 are reserved in Postgres:
+	 * - 0: InvalidTransactionId
+	 * - 1: BootstrapTransactionId
+	 * - 2: FrozenTransactionId
+	 * So 3 (FirstNormalTransactionId), is the first xid a transaction can be
+	 * assigned. Upstream initdb assigns normal xids before the cluster first
+	 * starts while YB's local initdb does not. Postmaster startup (StartupXLOG)
+	 * sets latestCompletedXid to `nextXid - 1`. Snapshot horizons and
 	 * GetRunningTransactionData need that to be a normal xid, so start nextXid
 	 * at 4 rather than 3.
 	 */

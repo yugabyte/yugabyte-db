@@ -1477,15 +1477,16 @@ RecordTransactionCommit(void)
 	ndroppedstats = pgstat_get_transactional_drops(true, &droppedstats);
 
 	/*
-	 * YB: A PG transaction can commit in the middle of a DDL that runs in its
-	 * own DocDB transaction. An example of this is multi-table ANALYZE.
-	 * The pending invalidation messages still belong to the top level DDL, so
-	 * collecting them here would fail the top-of-stack check in
-	 * xactGetCommittedInvalidationMessages. These invalidation messages are
-	 * only needed for WAL replay on standbys, which YB does not do.
+	 * YB: The invalidation messages are written to the local WAL for hot
+	 * standbys and logical decoding. YB does not use either as replication goes
+	 * through DocDB.
+	 *
+	 * Collecting them would also be wrong in the following case:
+	 * With transactional DDL off, some DDLs, such as a multi-table ANALYZE,
+	 * commit the PG transaction once per table while the DDL is still running.
+	 * xactGetCommittedInvalidationMessages asserts that no DDL is running.
 	 */
-
-	if (XLogStandbyInfoActive() && YBGetDdlNestingLevel() == 0)
+	if (XLogStandbyInfoActive() && !IsYugaByteEnabled())
 		nmsgs = xactGetCommittedInvalidationMessages(&invalMessages,
 													 &RelcacheInitFileInval);
 	wrote_xlog = (XactLastRecEnd != 0);
@@ -1510,10 +1511,15 @@ RecordTransactionCommit(void)
 		 * YB: Dropping a table (YB or temp) drops its local stats entry, but
 		 * the transaction may not have a PG XID, so the premise above does not
 		 * hold. The stats are dropped regardless.
-		 * YB relations do not register pending relfile deletes, so the nrels
-		 * check still applies.
+		 *
+		 * YB: nrels counts the files of non-temp relations waiting to be
+		 * deleted. In YB only temp relations have local files, so nrels is
+		 * always 0. Assert that instead of raising an ERROR: this runs after
+		 * the DocDB transaction has committed, so an ERROR would report a
+		 * committed transaction as failed.
 		 */
-		if (nrels != 0 || (ndroppedstats != 0 && !IsYugaByteEnabled()))
+		Assert(!IsYugaByteEnabled() || nrels == 0);
+		if (!IsYugaByteEnabled() && (nrels != 0 || ndroppedstats != 0))
 			elog(ERROR, "cannot commit a transaction that deleted files but has no xid");
 
 		/* Can't have child XIDs either; AssignTransactionId enforces this */

@@ -151,6 +151,33 @@ SELECT pg_xact_status(:'committed_xid'::xid8) AS committed,
        pg_xact_status(:'aborted_xid'::xid8) AS aborted,
        pg_xact_status(:'savepoint_xid'::xid8) AS with_savepoint;
 
+-- A transactional logical message writes WAL before the commit record, so
+-- its commit flushes the WAL first (#33188).
+BEGIN;
+SELECT pg_logical_emit_message(true, 'yb', 'x') IS NOT NULL AS emitted;
+SELECT pg_current_xact_id()::text AS message_xid \gset
+COMMIT;
+SELECT pg_xact_status(:'message_xid'::xid8) AS message_committed;
+
+-- A subtransaction's xid is aborted when its savepoint is rolled back, and
+-- committed with the transaction when the savepoint is released.  A row's
+-- xmin is the xid of the subtransaction that wrote it.
+CREATE TEMP TABLE sub_xid (k int);
+BEGIN;
+SAVEPOINT a;
+INSERT INTO sub_xid VALUES (1);
+SELECT xmin::text AS rolled_back_xid FROM sub_xid WHERE k = 1 \gset
+ROLLBACK TO a;
+SAVEPOINT b;
+INSERT INTO sub_xid VALUES (2);
+SELECT xmin::text AS released_xid FROM sub_xid WHERE k = 2 \gset
+RELEASE b;
+COMMIT;
+SELECT * FROM sub_xid ORDER BY k;
+SELECT pg_xact_status(:'rolled_back_xid'::xid8) AS rolled_back,
+       pg_xact_status(:'released_xid'::xid8) AS released;
+DROP TABLE sub_xid;
+
 -- YB: temp DDL that writes no tuples assigns no xid.  PostgreSQL assigns one,
 -- because its catalog rows are heap tuples; YB's go to DocDB.  The first tuple
 -- written to a temp table assigns one as usual.
