@@ -845,7 +845,10 @@ public class Backup extends Model {
     return expiredBackupsByCustomerUUID;
   }
 
-  /** Whether transitionState would move the backup from its current state to newState. */
+  /**
+   * Whether transitionState allows moving the backup from the state this object last loaded to
+   * newState; transitionState itself reloads the state first.
+   */
   public boolean canTransitionTo(BackupState newState) {
     return ALLOWED_TRANSITIONS.containsEntry(getState(), newState);
   }

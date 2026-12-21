@@ -285,12 +285,16 @@
       incremental backup can't be deleted on its own, only with its full backup; a failed or stopped
       one can. The task checks that the storage can be used and queues the backups for deletion
       (QueuedForDeletion); YBA then deletes their files and the backups, after which getBackup
-      answers 404, so the task's success means queued, not gone. If the task can't queue them, the
-      backup is left FailedToDelete; delete it again. storage_config_uuid deletes the files with
-      another storage configuration, for a backup whose configuration was deleted or no longer
-      reaches its files; the task records it in the backups it queues, and only if it queues them.
-      Deleting a backup that a delete task is still queueing, from this API, v1 or YBA's expiry of
-      backups, returns that task, if it deletes the files with the same storage configuration.
+      answers 404, so the task's success means queued, not gone. If the storage can't be used, the
+      task fails and leaves the backup FailedToDelete; delete it again. The request's checks for a
+      backup being taken hold no lock: if a backup of the chain is being taken when the task runs,
+      the task fails and leaves the backups as they were, and if the backup itself is being taken
+      or deleted by then, the task succeeds without queuing it. storage_config_uuid deletes the
+      files with another storage configuration, for a backup whose configuration was deleted or no
+      longer reaches its files; the task records it in the backups it leaves queued, and only
+      then. Deleting a backup that a delete task is still queueing, from this API, v1 or YBA's
+      expiry of backups, returns that task, if it deletes the files with the same storage
+      configuration.
       Retry with the same Idempotency-Key to get the task of a request whose response was lost.
     tags:
       - Backup and Restore
