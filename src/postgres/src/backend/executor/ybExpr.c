@@ -46,6 +46,7 @@
 #include "utils/rel.h"
 #include "utils/relcache.h"
 #include "utils/syscache.h"
+#include "ybgate/ybgate_api.h"
 
 static Node *yb_expr_instantiate_exprs_mutator(Node *node, EState *estate);
 static bool yb_pushdown_walker(Node *node, List **colrefs);
@@ -852,6 +853,22 @@ YBCNewEvalExprCall(YbcPgStatement ybc_stmt, Expr *pg_expr)
 
 	HandleYBStatus(YBCPgOperatorAppendArg(ybc_expr, expr));
 	return ybc_expr;
+}
+
+/*
+ * YbGetExpressionSerializationVersion
+ *
+ *	  The format version YBCNewEvalExprCall writes expressions in: the old major
+ *	  version while yb_major_version_upgrade_compatibility holds it, else this
+ *	  one. Every request that carries a serialized expression must name it, so
+ *	  that DocDB of either version reads the expression in the format it was
+ *	  written in.
+ */
+uint32_t
+YbGetExpressionSerializationVersion(void)
+{
+	return yb_major_version_upgrade_compatibility > 0
+		? yb_major_version_upgrade_compatibility : YbgGetPgVersion();
 }
 
 /* ------------------------------------------------------------------------- */

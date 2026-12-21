@@ -828,4 +828,21 @@ public class TestPushdownCompatibilityMode extends BasePgSQLTest {
     TestPushdowns(String.format("EXPLAIN %s SELECT * FROM %s WHERE", kExplainArgs, kTimeTable),
                           exprs);
   }
+  // A pushed-down SET expression is a write, which DocDB must read in the format it was written
+  // in: at 15, PG15's, also when the tablet is on a PG19 yb-tserver.
+  @Test
+  public void TestUpdateSetExpression() throws Exception {
+    final String table = "update_set_table";
+    try (Statement statement = connection.createStatement()) {
+      statement.execute(String.format("CREATE TABLE %s (k INT PRIMARY KEY, v INT)", table));
+      statement.execute(String.format("INSERT INTO %s VALUES (1, 0)", table));
+      int expected = 0;
+      for (String compatibility : Arrays.asList("0", "15", "19")) {
+        SetCompatibilityMode(compatibility);
+        statement.execute(String.format("UPDATE %s SET v = v + 1 WHERE k = 1", table));
+        expected++;
+        assertOneRow(statement, String.format("SELECT v FROM %s WHERE k = 1", table), expected);
+      }
+    }
+  }
 }

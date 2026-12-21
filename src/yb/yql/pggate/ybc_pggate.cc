@@ -1589,6 +1589,11 @@ YbcStatus YBCPgDmlAssignColumn(YbcPgStatement handle,
   return ToYBCStatus(pgapi->DmlAssignColumn(handle, attr_num, attr_value));
 }
 
+YbcStatus YbPgDmlAssignColumnExpr(
+    YbcPgStatement handle, int attr_num, YbcPgExpr expr, uint32_t serialization_version) {
+  return ToYBCStatus(pgapi->DmlAssignColumnExpr(handle, attr_num, expr, serialization_version));
+}
+
 YbcStatus YBCPgDmlANNBindVector(YbcPgStatement handle, YbcPgExpr vector) {
   return ToYBCStatus(pgapi->DmlANNBindVector(handle, vector));
 }

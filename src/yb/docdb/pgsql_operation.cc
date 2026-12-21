@@ -829,10 +829,14 @@ class ExpressionHelper {
   Status Init(
       const Schema& schema, const dockv::ReaderProjection& projection,
       const PgsqlWriteRequestMsg& request, const dockv::PgTableRow& table_row) {
+    const auto version = request.has_expression_serialization_version()
+        ? std::optional<int>(request.expression_serialization_version())
+        : std::nullopt;
+
     DocPgExprExecutorBuilder builder(schema, projection);
     for (const auto& column_value : request.column_new_values()) {
       if (IsExpression(column_value)) {
-        RETURN_NOT_OK(builder.AddTarget(column_value.expr(), std::nullopt /* version */));
+        RETURN_NOT_OK(builder.AddTarget(column_value.expr(), version));
       }
     }
     auto executor = VERIFY_RESULT(builder.Build(request.col_refs()));

@@ -820,4 +820,34 @@ TEST_P(YsqlMajorUpgradeExpressionPushdownTest, Pushdowns) {
   }));
 }
 
+// A pushed-down SET expression is a write. In mixed mode, both yb-tservers update rows whose
+// tablets are on both yb-tservers, so the new yb-tserver's expressions, written in the old
+// version's format, are read by DocDB of both versions.
+TEST_P(YsqlMajorUpgradeExpressionPushdownTest, UpdateSetExpression) {
+  constexpr auto kTable = "update_set_table";
+  constexpr int kRows = 30;
+  {
+    auto conn = ASSERT_RESULT(CreateConnToTs(kAnyTserver));
+    ASSERT_OK(conn.ExecuteFormat(
+        "CREATE TABLE $0 (k INT PRIMARY KEY, v INT) SPLIT INTO 6 TABLETS", kTable));
+    ASSERT_OK(conn.ExecuteFormat(
+        "INSERT INTO $0 SELECT k, 0 FROM generate_series(1, $1) k", kTable, kRows));
+  }
+
+  ASSERT_OK(UpgradeClusterToMixedMode());
+  for (auto ts_id : {kMixedModeTserverOld, kMixedModeTserverNew}) {
+    auto conn = ASSERT_RESULT(CreateConnToTs(ts_id));
+    for (int k = 1; k <= kRows; ++k) {
+      ASSERT_OK(conn.ExecuteFormat("UPDATE $0 SET v = v + 1 WHERE k = $1", kTable, k));
+    }
+  }
+  auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverNew));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+                Format("SELECT count(*) FROM $0 WHERE v = 2", kTable))),
+            kRows);
+
+  ASSERT_OK(UpgradeAllTserversFromMixedMode());
+  ASSERT_OK(FinalizeUpgrade());
+}
+
 }  // namespace yb

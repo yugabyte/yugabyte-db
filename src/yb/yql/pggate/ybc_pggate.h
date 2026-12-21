@@ -626,6 +626,11 @@ YbcStatus YBCPgDmlAssignColumn(YbcPgStatement handle,
                                int attr_num,
                                YbcPgExpr attr_value);
 
+// SET clause with a serialized Postgres expression, which DocDB evaluates on the row.
+// serialization_version is the format the expression is written in.
+YbcStatus YbPgDmlAssignColumnExpr(
+    YbcPgStatement handle, int attr_num, YbcPgExpr expr, uint32_t serialization_version);
+
 YbcStatus YBCPgDmlANNBindVector(YbcPgStatement handle, YbcPgExpr vector);
 
 YbcStatus YBCPgDmlANNSetPrefetchSize(YbcPgStatement handle, int prefetch_size);
