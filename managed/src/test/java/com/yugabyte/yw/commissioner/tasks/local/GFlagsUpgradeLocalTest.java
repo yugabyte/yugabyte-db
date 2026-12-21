@@ -670,18 +670,14 @@ public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
                         + "/"
                         + t.getTaskParams().path("properties").path("processType").asText())
             .collect(Collectors.toSet());
-    // The failed node's tserver is rewritten too, since node state is per node. The untouched
-    // master is not asserted on: it was started before its server.conf got its final undefok, so
-    // the in-memory check finds it differs and restarts it.
-    String failedNode = startedMasters.get(1);
+    // The upgrade failed before any tserver, so none is rewritten, the failed node's included.
+    // The untouched master is not asserted on: it was started before its server.conf got its final
+    // undefok, so the in-memory check finds it differs and restarts it.
     for (String master : startedMasters) {
       assertTrue(rewritten.toString(), rewritten.contains(master + "/MASTER"));
     }
-    assertTrue(rewritten.toString(), rewritten.contains(failedNode + "/TSERVER"));
     for (NodeDetails node : Universe.getOrBadRequest(universe.getUniverseUUID()).getNodes()) {
-      if (!node.getNodeName().equals(failedNode)) {
-        assertFalse(rewritten.toString(), rewritten.contains(node.getNodeName() + "/TSERVER"));
-      }
+      assertFalse(rewritten.toString(), rewritten.contains(node.getNodeName() + "/TSERVER"));
     }
 
     universe = Universe.getOrBadRequest(universe.getUniverseUUID());

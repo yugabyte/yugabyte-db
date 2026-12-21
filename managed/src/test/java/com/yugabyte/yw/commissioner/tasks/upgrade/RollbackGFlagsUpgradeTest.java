@@ -8,6 +8,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
@@ -272,13 +273,19 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     assertThat(e.getMessage(), containsString("YSQL major upgrade is in progress"));
   }
 
+  /**
+   * NON_ROLLING, as a rolling rollback still runs the per-node availability checks, which need a
+   * leader.
+   */
   @Test
   public void testRollbackSkipsConsistencyCheckWhenMastersHaveNoLeader() throws Exception {
     setPrimaryFlags(BEFORE_FLAGS);
-    TaskInfo failed = failUpgrade(paramsWithPrimaryFlags(TARGET_FLAGS), 2);
+    GFlagsUpgradeParams params = paramsWithPrimaryFlags(TARGET_FLAGS);
+    params.upgradeOption = UpgradeOption.NON_ROLLING_UPGRADE;
+    TaskInfo failed = failUpgrade(params, 2);
     RollbackSubmission submission = compute(failed);
     enableClusterConsistencyCheck();
-    when(mockClient.getLeaderMasterHostAndPort()).thenReturn(null).thenReturn(MASTER_LEADER);
+    when(mockClient.getLeaderMasterHostAndPort()).thenReturn(null);
     TaskInfo rollback = submitRollback(submission);
     assertEquals(Success, rollback.getTaskState());
     assertEquals(0, countSubTasks(rollback, TaskType.CheckForClusterServers));
@@ -344,6 +351,38 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     assertEquals(
         replicaBefore,
         universe.getUniverseDetails().getClusterByUuid(readReplica).userIntent.specificGFlags);
+    assertEquals(BEFORE_FLAGS, primaryIntent().specificGFlags);
+    assertRolledBack();
+  }
+
+  /**
+   * A node left in UpdateGFlags whose processes already hold "before" is set Live, not restarted. A
+   * read replica node with its own, unchanged flags stands in for one, since the mocked servers
+   * never match their target.
+   */
+  @Test
+  public void testRollbackSetsNodeLeftMidUpdateLiveWithoutRestart() {
+    setPrimaryFlags(BEFORE_FLAGS);
+    UUID readReplica = addReadReplica();
+    SpecificGFlags replicaFlags =
+        SpecificGFlags.construct(Map.of("master-flag", "m0"), Map.of("tserver-flag", "rr0"));
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        u ->
+            u.getUniverseDetails().getClusterByUuid(readReplica).userIntent.specificGFlags =
+                replicaFlags);
+    TaskInfo failed = failUpgrade(paramsWithPrimaryFlags(TARGET_FLAGS), 2);
+    String leftMidUpdate =
+        universe().getUniverseDetails().getNodesInCluster(readReplica).iterator().next().nodeName;
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        u -> u.getNode(leftMidUpdate).state = NodeDetails.NodeState.UpdateGFlags);
+
+    TaskInfo rollback = submitRollback(compute(failed));
+    assertEquals(Success, rollback.getTaskState());
+    for (TaskInfo conf : gflagConfSubtasks(rollback)) {
+      assertNotEquals(leftMidUpdate, conf.getTaskParams().get("nodeName").asText());
+    }
     assertEquals(BEFORE_FLAGS, primaryIntent().specificGFlags);
     assertRolledBack();
   }

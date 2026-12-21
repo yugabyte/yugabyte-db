@@ -34,9 +34,10 @@ import org.yb.client.YBClientApi;
  * flags set back to {@code before}.
  *
  * <p>Nodes are chosen against the failed task's target, not the universe's intent, which the
- * forward task persists only at the end and so still holds {@code before}. A node whose server.conf
- * and in-memory flags already hold {@code before} is skipped, so a retry makes progress. A node the
- * failed run left mid-update is always included: its processes may be stopped.
+ * forward task persists cluster by cluster only after every node is upgraded. A process whose
+ * server.conf and in-memory flags already hold {@code before} is skipped, so a retry makes
+ * progress. A process the failed run left stopped is restarted, since its in-memory flags can't be
+ * read.
  */
 @Slf4j
 @Abortable
@@ -76,10 +77,11 @@ public class RollbackGFlagsUpgrade extends GFlagsUpgrade {
   }
 
   /**
-   * Not the forward prechecks: CheckNodesAreSafeToTakeDown and the flag validation expect a healthy
-   * universe, and the failed flags are what this rollback has to remove. The cluster consistency
-   * check needs a master leader, which a bad flag may have left the masters without, so it is
-   * skipped then; this rollback is what restarts them.
+   * Not the forward prechecks: the upfront CheckNodesAreSafeToTakeDown and the flag validation
+   * expect a healthy universe, and the failed flags are what this rollback has to remove. The
+   * cluster consistency check needs a master leader, which a bad flag may have left the masters
+   * without, so it is skipped then; this rollback is what restarts them. That helps a NON_ROLLING
+   * rollback only: a rolling one still runs the per-node availability checks, which need a leader.
    */
   @Override
   protected void createPrecheckTasks(Universe universe) {
@@ -109,24 +111,6 @@ public class RollbackGFlagsUpgrade extends GFlagsUpgrade {
     return true;
   }
 
-  @Override
-  protected MastersAndTservers calculateNodesToBeRestarted() {
-    MastersAndTservers selected = super.calculateNodesToBeRestarted();
-    return new MastersAndTservers(
-        withNodesLeftMidUpdate(selected.mastersList, fetchMasterNodes(taskParams().upgradeOption)),
-        withNodesLeftMidUpdate(
-            selected.tserversList, fetchTServerNodes(taskParams().upgradeOption)));
-  }
-
-  private List<NodeDetails> withNodesLeftMidUpdate(
-      List<NodeDetails> selected, List<NodeDetails> all) {
-    Set<String> selectedNames =
-        selected.stream().map(NodeDetails::getNodeName).collect(Collectors.toSet());
-    return all.stream()
-        .filter(n -> selectedNames.contains(n.nodeName) || n.state == getNodeState())
-        .collect(Collectors.toList());
-  }
-
   /** The failed run may have stopped a node it left mid-update. */
   @Override
   protected boolean isIgnoreStopError(UpgradeContext upgradeContext, NodeDetails nodeDetails) {
@@ -153,6 +137,20 @@ public class RollbackGFlagsUpgrade extends GFlagsUpgrade {
               }
             })
         .setSubTaskGroupType(getTaskSubGroupType());
+    // A process the failed run left stopped is restarted, since its in-memory flags can't be read.
+    // A node it left mid-update with every process already on "before" only needs its state back.
+    Set<String> restarted =
+        getNodesToBeRestarted().getAllNodes().stream()
+            .map(NodeDetails::getNodeName)
+            .collect(Collectors.toSet());
+    List<NodeDetails> leftMidUpdate =
+        universe.getNodes().stream()
+            .filter(n -> n.state == getNodeState() && !restarted.contains(n.nodeName))
+            .collect(Collectors.toList());
+    if (!leftMidUpdate.isEmpty()) {
+      createSetNodeStateTasks(leftMidUpdate, NodeDetails.NodeState.Live)
+          .setSubTaskGroupType(getTaskSubGroupType());
+    }
   }
 
   private static StateTransitionDetails requireRollbackableCheckpoint(Universe universe) {
