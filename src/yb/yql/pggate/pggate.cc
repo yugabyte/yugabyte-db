@@ -2506,9 +2506,10 @@ Status PgApiImpl::FlushExplicitRowLockIntents(YbcPgExplicitRowLockErrorInfo& err
 
 // INSERT ... ON CONFLICT batching -----------------------------------------------------------------
 Status PgApiImpl::AddInsertOnConflictKey(
-    PgOid table_id, const Slice& ybctid, void* state, const YbcPgInsertOnConflictKeyInfo& info) {
+    PgOid table_id, const Slice& ybctid, void* state, const YbcPgInsertOnConflictKeyInfo& info,
+    const Slice& row_ybctid) {
   return pg_session_->GetInsertOnConflictBuffer(state).AddIndexKey(
-      LightweightTableYbctid(table_id, ybctid), info);
+      LightweightTableYbctid(table_id, ybctid), info, row_ybctid);
 }
 
 YbcPgInsertOnConflictKeyState PgApiImpl::InsertOnConflictKeyExists(
@@ -2521,10 +2522,14 @@ uint64_t PgApiImpl::GetInsertOnConflictKeyCount(void* state) {
   return pg_session_->GetInsertOnConflictBuffer(state).GetNumIndexKeys();
 }
 
-Result<YbcPgInsertOnConflictKeyInfo> PgApiImpl::DeleteInsertOnConflictKey(
+Result<YbcPgInsertOnConflictKeyInfo> PgApiImpl::GetInsertOnConflictKey(
     PgOid table_id, const Slice& ybctid, void* state) {
-  return pg_session_->GetInsertOnConflictBuffer(state).DeleteIndexKey(
+  return pg_session_->GetInsertOnConflictBuffer(state).GetIndexKey(
       LightweightTableYbctid(table_id, ybctid));
+}
+
+void PgApiImpl::RetireInsertOnConflictRow(void* state, const Slice& row_ybctid) {
+  pg_session_->GetInsertOnConflictBuffer(state).RetireRow(row_ybctid);
 }
 
 Result<YbcPgInsertOnConflictKeyInfo> PgApiImpl::DeleteNextInsertOnConflictKey(void* state) {
