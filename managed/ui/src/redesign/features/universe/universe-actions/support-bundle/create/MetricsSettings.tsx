@@ -14,7 +14,9 @@ import {
   PrometheusMetricsFormat,
   PrometheusMetricsType
 } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
+import AddIcon from '@app/redesign/assets/approved/add.svg';
 import CardTriangleControlIcon from '@app/redesign/assets/approved/card-triangle-control.svg';
+import EditIcon from '@app/redesign/assets/approved/edit.svg';
 
 import { EditCustomPrometheusQueriesModal } from '../EditCustomPrometheusQueriesModal';
 import { MetricsSettings as MetricsSettingsValue } from '../model/formState';
@@ -116,6 +118,34 @@ export const PrometheusSettings = ({ value, onChange, isK8sUniverse }: Prometheu
           )}
         </Box>
       </Box>
+      {!isRemoteRead &&
+        (customQueries.length === 0 ? (
+          <YBButton
+            variant="ghost"
+            size="medium"
+            startIcon={<AddIcon />}
+            onClick={() => setIsQueriesModalOpen(true)}
+            dataTestId="PrometheusSettings-AddQueries"
+            sx={{ alignSelf: 'flex-start' }}
+          >
+            {t('addQueries')}
+          </YBButton>
+        ) : (
+          <Box display="flex" alignItems="center" gap={2}>
+            <Typography variant="body2" color="grey.700">
+              {t('customQueryCount', { count: customQueries.length })}
+            </Typography>
+            <YBButton
+              variant="ghost"
+              size="medium"
+              startIcon={<EditIcon />}
+              onClick={() => setIsQueriesModalOpen(true)}
+              dataTestId="PrometheusSettings-EditQueries"
+            >
+              {t('editQueries')}
+            </YBButton>
+          </Box>
+        ))}
       <ButtonBase
         onClick={() => setShowAdvanced(!showAdvanced)}
         aria-expanded={showAdvanced}
@@ -199,21 +229,6 @@ export const PrometheusSettings = ({ value, onChange, isK8sUniverse }: Prometheu
                 fullWidth
                 dataTestId="PrometheusSettings-Batch"
               />
-            </Box>
-          )}
-          {!isRemoteRead && (
-            <Box display="flex" alignItems="center" gap={2}>
-              <Typography variant="body2" color="grey.700">
-                {t('customQueryCount', { count: customQueries.length })}
-              </Typography>
-              <YBButton
-                variant="secondary"
-                size="small"
-                onClick={() => setIsQueriesModalOpen(true)}
-                dataTestId="PrometheusSettings-EditQueries"
-              >
-                {t('editQueries')}
-              </YBButton>
             </Box>
           )}
         </Box>

@@ -1,11 +1,11 @@
 import { forwardRef, useContext } from 'react';
+import { useRuntimeConfigValues } from '../../helpers/utils';
 import {
   CreateUniverseContext,
   CreateUniverseContextMethods,
   StepsRef
 } from '../../CreateUniverseContext';
 import {
-  ENABLE_MULTI_PROVIDER_CREATE,
   isMultiProvider
 } from '../../helpers/providerConfigurations';
 import { InstanceSettingsForm, InstanceSettingsProps } from './InstanceSettings';
@@ -17,10 +17,12 @@ export const InstanceSettingsStep = forwardRef<StepsRef, InstanceSettingsProps>(
     CreateUniverseContext
   ) as unknown as CreateUniverseContextMethods;
 
+  const { enableMultiProviderUi } = useRuntimeConfigValues();
+
   if (
     !props.embedded &&
     !props.editMode &&
-    ENABLE_MULTI_PROVIDER_CREATE &&
+    enableMultiProviderUi &&
     isMultiProvider(generalSettings)
   ) {
     return <MultiProviderInstanceSettings ref={ref} />;

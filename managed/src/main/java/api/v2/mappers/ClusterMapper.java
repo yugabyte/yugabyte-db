@@ -13,6 +13,7 @@ import api.v2.models.ClusterSpec;
 import api.v2.models.PlacementAZ;
 import api.v2.models.UniverseResizeNodesCluster;
 import api.v2.models.UniverseUpdateProxyConfigClustersInner;
+import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
@@ -25,6 +26,7 @@ import org.mapstruct.InheritInverseConfiguration;
 import org.mapstruct.Mapper;
 import org.mapstruct.Mapping;
 import org.mapstruct.MappingTarget;
+import org.mapstruct.Named;
 import org.mapstruct.NullValueCheckStrategy;
 import org.mapstruct.ValueMapping;
 import org.mapstruct.ValueMappings;
@@ -147,11 +149,6 @@ public interface ClusterMapper {
   Cluster overwriteClusterAddSpec(
       ClusterAddSpec clusterAddSpec, @MappingTarget Cluster newReadReplica);
 
-  // null check is required here to avoid overwriting the auto generated uuid with null
-  @Mapping(target = "uuid", nullValueCheckStrategy = NullValueCheckStrategy.ALWAYS)
-  UniverseDefinitionTaskParams.PartitionInfo toV1PartitionInfo(
-      ClusterPartitionSpec clusterPartitionSpec);
-
   // used implicitly in above mapping
   @Mapping(target = "numNodesInAZ", source = "numNodesInAz")
   @Mapping(target = "isAffinitized", source = "leaderAffinity")
@@ -161,6 +158,33 @@ public interface ClusterMapper {
   PlacementAZ toV2PlacementAZ(PlacementInfo.PlacementAZ placementAZ);
 
   PlacementInfo toV1PlacementInfo(ClusterPlacementSpec clusterPlacementSpec);
+
+  ClusterPlacementSpec toV2PlacementSpec(PlacementInfo placementInfo);
+
+  @Mapping(target = "uuid", nullValueCheckStrategy = NullValueCheckStrategy.ALWAYS)
+  @Mapping(target = "placement", qualifiedByName = "toV1PartitionPlacement")
+  UniverseDefinitionTaskParams.PartitionInfo toV1PartitionInfo(ClusterPartitionSpec partitionSpec);
+
+  @Mapping(target = "placement", qualifiedByName = "toV2PartitionPlacement")
+  ClusterPartitionSpec toV2PartitionSpec(UniverseDefinitionTaskParams.PartitionInfo partitionInfo);
+
+  @Named("toV1PartitionPlacement")
+  default PlacementInfo toV1PartitionPlacement(ClusterPlacementSpec placementSpec) {
+    PlacementInfo placementInfo = toV1PlacementInfo(placementSpec);
+    // Clearing default regions because default region is old geo-partitioning approach,
+    // and it is meaningless inside a partition placement.
+    PlacementInfoUtil.clearDefaultRegion(placementInfo);
+    return placementInfo;
+  }
+
+  @Named("toV2PartitionPlacement")
+  default ClusterPlacementSpec toV2PartitionPlacement(PlacementInfo placementInfo) {
+    ClusterPlacementSpec placementSpec = toV2PlacementSpec(placementInfo);
+    if (placementSpec != null && placementSpec.getCloudList() != null) {
+      placementSpec.getCloudList().forEach(cloud -> cloud.setDefaultRegion(null));
+    }
+    return placementSpec;
+  }
 
   @ValueMappings(@ValueMapping(target = "ASYNC", source = "READ_REPLICA"))
   UniverseDefinitionTaskParams.ClusterType toV1ClusterType(

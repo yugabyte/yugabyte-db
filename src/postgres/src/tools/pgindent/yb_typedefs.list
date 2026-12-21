@@ -162,6 +162,7 @@ YbOscReplayState
 YbOscTargetOrder
 YbOscTransform
 YbOscTriggerSpec
+YbOtherRelVarsContext
 YbPFetchTable
 YbPFetchTableInfo
 YbPFetchTableState
@@ -188,6 +189,7 @@ YbPlanStatePtr
 YbPrefetcherStarterFunctor
 YbPrefetcherStarterNoCache
 YbPrefetcherStarterWithCache
+YbProcState
 YbPushdownExprs
 YbQdPgssStoreKind
 YbQpmConfiguration
@@ -208,11 +210,11 @@ YbQueryDiagnosticsPgss
 YbQueryDiagnosticsStatusType
 YbQueryState
 YbRange
-YbReCacheInfo
 YbRegisterOuterMatchFn_t
 YbRelationAttrsProcessingState
 YbRemovedAclKind
 YbResetBatchFn_t
+YbRetryKind
 YbRowBounds
 YbRunWithPrefetcherContext
 YbSample
@@ -265,6 +267,8 @@ YbTupleCacheEntry
 YbTupleCacheIterator
 YbTupleCacheKeyExtractor
 YbTxnError
+YbTxnRestartCallback
+YbTxnRestartCallbackItem
 YbUpdateAffectedEntities
 YbUpdateRelationCacheState
 YbUserIdAndSecContext
@@ -369,7 +373,6 @@ YbcPgSysTablePrefetcherCacheMode
 YbcPgTableDesc
 YbcPgTableLocalityInfo
 YbcPgTabletsDescriptor
-YbcPgThreadLocalRegexpCache
 YbcPgThreadLocalRegexpCacheCleanup
 YbcPgTransactionSetting
 YbcPgTxnSnapshot
@@ -441,4 +444,3 @@ yb_bind_for_write_function
 yb_hdr_iter
 yb_keylen_t
 yb_relopt_oid
-yb_replace_varnos_context

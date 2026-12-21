@@ -656,19 +656,10 @@ od_router_status_t od_router_route(od_router_t *router, od_client_t *client)
 	/* force settings required by route */
 	od_route_id_t id = { .yb_db_oid = client->yb_db_oid,
 			     .yb_user_oid = client->yb_user_oid,
-			     .physical_rep = false,
-			     .logical_rep = false,
+			     .physical_rep = client->physical_rep,
+			     .logical_rep = client->logical_rep,
 			     .yb_stats_index = -1 };
 
-	if (startup->replication.value_len != 0) {
-		if (strcmp(startup->replication.value, "database") == 0)
-			id.logical_rep = true;
-		else if (!parse_bool(startup->replication.value,
-				     &id.physical_rep)) {
-			od_router_unlock(router);
-			return OD_ROUTER_ERROR_REPLICATION;
-		}
-	}
 #ifdef LDAP_FOUND
 	if (rule->ldap_storage_credentials_attr) {
 		od_ldap_server_t *ldap_server = NULL;
@@ -808,8 +799,12 @@ od_router_status_t od_router_route(od_router_t *router, od_client_t *client)
 		}
 	}
 
-	/* YB: The route now holds the entries the client's limits belong to. */
-	yb_update_conn_limits(router, &client->yb_role_conn_limit,
+	/*
+	 * YB: The client was routed by its OIDs, so the route holds the entries
+	 * its limits belong to and they are written through without a search.
+	 */
+	yb_update_conn_limits(router, route->yb_role_conn_limit,
+			      route->yb_db_conn_limit, &client->yb_role_conn_limit,
 			      &client->yb_db_conn_limit);
 
 	od_rules_ref(rule);
@@ -898,18 +893,24 @@ typedef struct {
 
 static inline bool yb_route_is_superuser(od_route_t *route)
 {
-	yb_conn_limit_entry_t *role = route->yb_role_conn_limit;
-	return role != NULL &&
-	       __atomic_load_n(&role->superuser, __ATOMIC_SEQ_CST);
+	int connlimit;
+	bool superuser;
+
+	if (route->yb_role_conn_limit == NULL)
+		return false;
+	yb_conn_limit_entry_load(route->yb_role_conn_limit, &connlimit,
+				 &superuser);
+	return superuser;
 }
 
 static inline int yb_conn_limit_load(yb_conn_limit_entry_t *entry)
 {
 	int limit;
+	bool superuser;
 
 	if (entry == NULL)
 		return -1;
-	limit = __atomic_load_n(&entry->connlimit, __ATOMIC_SEQ_CST);
+	yb_conn_limit_entry_load(entry, &limit, &superuser);
 	return limit > 0 ? limit : -1;
 }
 

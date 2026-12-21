@@ -75,6 +75,11 @@ class ConsensusStateCache {
   void set_config(const RaftConfigPB& config) {
     std::lock_guard lock(mutex_);
     config_ = config;
+    config_committed_op_index_.store(config.committed_op_index(), std::memory_order_release);
+  }
+
+  int64_t config_committed_op_index() const {
+    return config_committed_op_index_.load(std::memory_order_acquire);
   }
 
   std::string leader_uuid() const {
@@ -104,6 +109,9 @@ class ConsensusStateCache {
   RaftConfigPB config_;
   std::string leader_uuid_;
   int64_t current_term_;
+
+  // config_.committed_op_index(), readable without mutex_.
+  std::atomic<int64_t> config_committed_op_index_{0};
 };
 
 // Provides methods to read, write, and persist consensus-related metadata.
@@ -168,6 +176,7 @@ class ConsensusMetadata {
 
   // Accessors for committed configuration.
   const RaftConfigPB& committed_config() const;
+  // Once this object is shared, the caller must hold ReplicaState::update_lock_.
   void set_committed_config(const RaftConfigPB& config);
 
   // Returns whether a pending configuration is set.
@@ -223,6 +232,11 @@ class ConsensusMetadata {
   // It is possible for the current leader to not be a member of the committed configuration;
   // in such case the leader_uuid of the returned ConsensusStatePB is cleared. This is thread safe.
   ConsensusStatePB GetConsensusStateFromCache() const;
+
+  // committed_op_index of the cached committed config. Thread safe and lock free.
+  int64_t GetCachedCommittedConfigOpIndex() const {
+    return committed_consensus_state_cache_.config_committed_op_index();
+  }
 
   // Merge the committed consensus state from the source node during remote
   // bootstrap.
@@ -306,8 +320,9 @@ class ConsensusMetadata {
   // The on-disk size of the consensus metadata, as of the last call to Load() or Flush().
   std::atomic<uint64_t> on_disk_size_;
 
-  // Active role and term. Stored as a separate atomic field for fast read-only access. This is
-  // still only modified under the lock.
+  // Active role and term, packed into one atomic for lock-free reads. Written only by this class's
+  // setters. Once the object is shared, those are called only by ReplicaState with its update_lock_
+  // held; before that, by construction, Load, and bootstrap code.
   std::atomic<PackedRoleAndTerm> role_and_term_cache_;
 
   DISALLOW_COPY_AND_ASSIGN(ConsensusMetadata);

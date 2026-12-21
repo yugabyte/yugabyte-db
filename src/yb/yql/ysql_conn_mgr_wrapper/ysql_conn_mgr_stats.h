@@ -58,8 +58,8 @@ struct YsqlConnMgrConnLimitStats {
   bool superuser;
 };
 
-// Only routes hold entries, each those of its role and its database, so twice the number of
-// pools. Rows past the cap are left out of the stats and logged.
+// Only routes hold entries, each those of its role and its database, and there are at most
+// max_pools routes, so there are never more entries than this.
 #define YSQL_CONN_MGR_MAX_CONN_LIMIT_STATS(max_pools) (2 * (max_pools))
 
 #define YSQL_CONN_MGR_CONN_LIMIT_STATS(pool_stats, max_pools) \

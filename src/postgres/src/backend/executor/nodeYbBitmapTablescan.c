@@ -51,6 +51,7 @@ YbBitmapTableNext(YbBitmapTableScanState *node)
 	YbTBMIterateResult *ybtbmres;
 	ExprContext *econtext;
 	TableScanDesc tsdesc;
+	MemoryContext oldcontext;
 
 	/*
 	 * extract necessary information from index scan node
@@ -94,7 +95,7 @@ YbBitmapTableNext(YbBitmapTableScanState *node)
 			TupleDesc	tupdesc = CreateTemplateTupleDesc(list_length(node->aggrefs));
 
 			ExecInitScanTupleSlot(node->ss.ps.state, &node->ss, tupdesc,
-								  &TTSOpsVirtual);
+								  &TTSOpsVirtual, 0 /* flags */ );
 
 			/* Refresh the local pointer. */
 			slot = node->ss.ss_ScanTupleSlot;
@@ -152,8 +153,16 @@ YbBitmapTableNext(YbBitmapTableScanState *node)
 		/* We have yb_fetch_row_limit rows fetched, get them one by one */
 		while (true)
 		{
+			/*
+			 * Capture all fetch allocations in the short-lived context.
+			 * ExecScan resets it before the next call, so the returned tuple
+			 * stays valid until then.  Rechecks below must not reset it on
+			 * success, or they would free the tuple about to be returned.
+			 */
+			oldcontext = MemoryContextSwitchTo(econtext->ecxt_per_tuple_memory);
 			yb_scan_desc_fetch_next(tsdesc, slot,
 									RelationGetRelid(node->ss.ss_currentRelation));
+			MemoryContextSwitchTo(oldcontext);
 
 			if (ybtbmres)
 				++ybtbmres->index;
@@ -174,22 +183,24 @@ YbBitmapTableNext(YbBitmapTableScanState *node)
 			if (node->work_mem_exceeded)
 			{
 				econtext->ecxt_scantuple = slot;
-				if (!ExecQualAndReset(node->fallback_local_quals, econtext))
+				if (!ExecQual(node->fallback_local_quals, econtext))
 				{
 					/* Fails filter, so drop it and loop back for another */
 					InstrCountFiltered1(node, 1);
 					ExecClearTuple(slot);
+					ResetExprContext(econtext);
 					continue;
 				}
 			}
 			else if (node->recheck_required)
 			{
 				econtext->ecxt_scantuple = slot;
-				if (!ExecQualAndReset(node->recheck_local_quals, econtext))
+				if (!ExecQual(node->recheck_local_quals, econtext))
 				{
 					/* Fails recheck, so drop it and loop back for another */
 					InstrCountFiltered2(node, 1);
 					ExecClearTuple(slot);
+					ResetExprContext(econtext);
 					continue;
 				}
 			}
@@ -276,10 +287,17 @@ CreateYbBitmapTableScanDesc(YbBitmapTableScanState *scanstate)
 			.rowmark = YBC_NO_ROW_MARK,
 		};
 
+		/*
+		 * No user flags apply to YB relations: SO_HINT_REL_READ_ONLY only
+		 * drives heap page pruning, and SO_SCAN_INSTRUMENT collects
+		 * ReadStream I/O stats that YB scans don't produce and EXPLAIN (IO)
+		 * doesn't show for YB scan nodes.
+		 */
 		tsdesc = table_beginscan_bm_yb(scanstate->ss.ss_currentRelation,
 									   scanstate->ss.ps.state->es_snapshot,
 									   0,	/* nkeys */
 									   NULL,	/* keys */
+									   SO_NONE,
 									   &yb_options);
 	}
 
@@ -394,18 +412,6 @@ ExecEndYbBitmapTableScan(YbBitmapTableScanState *node)
 	tsdesc = node->ss.ss_currentScanDesc;
 
 	/*
-	 * Free the exprcontext
-	 */
-	ExecFreeExprContext(&node->ss.ps);
-
-	/*
-	 * clear out tuple table slots
-	 */
-	if (node->ss.ps.ps_ResultTupleSlot)
-		ExecClearTuple(node->ss.ps.ps_ResultTupleSlot);
-	ExecClearTuple(node->ss.ss_ScanTupleSlot);
-
-	/*
 	 * close down subplans
 	 */
 	ExecEndNode(outerPlanState(node));
@@ -491,7 +497,7 @@ ExecInitYbBitmapTableScan(YbBitmapTableScan *node, EState *estate, int eflags)
 	 */
 	ExecInitScanTupleSlot(estate, &scanstate->ss,
 						  RelationGetDescr(currentRelation),
-						  &TTSOpsVirtual);
+						  &TTSOpsVirtual, 0 /* flags */ );
 
 	/*
 	 * Initialize result type and projection.

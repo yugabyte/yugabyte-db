@@ -541,7 +541,7 @@ static inline int od_auth_frontend_scram_sha_256(od_client_t *client)
 
 	char *final_nonce;
 	size_t final_nonce_size;
-	char *client_proof;
+	uint8_t *client_proof;
 	rc = od_scram_read_client_final_message(&scram_state, auth_data,
 						auth_data_size, &final_nonce,
 						&final_nonce_size,
@@ -676,7 +676,7 @@ int od_auth_frontend(od_client_t *client)
 		 * A refused client is never routed, but the limit that refused
 		 * it still updates the entries other routes hold.
 		 */
-		yb_update_conn_limits(client->global->router,
+		yb_update_conn_limits(client->global->router, NULL, NULL,
 				      &client->yb_role_conn_limit,
 				      &client->yb_db_conn_limit);
 		return -1;

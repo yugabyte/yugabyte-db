@@ -272,6 +272,20 @@ create table sn.rpC (like sn.rp including constraints including indexes includin
 insert into sn.rpC select * from sn.rp;
 analyze sn.rpC;
 
+-- Composite primary key of two columns that are not unique by themselves:
+-- every (g, h) is distinct, and g repeats every value twice.  For a DISTINCT
+-- on both columns, the Unique's estimated rows are a little below the scan's.
+create table sn.rgh (
+    g int,
+    h int,
+    v int,
+    primary key (g asc, h asc)
+) with (colocation = off);
+
+insert into sn.rgh select (i - 1) / 2 + 1, (i - 1) % 2, i from generate_series(1, 12345) i;
+
+analyze sn.rgh;
+
 
 drop table if exists queries cascade;
 create table queries (qid int, query text, primary key (qid asc));

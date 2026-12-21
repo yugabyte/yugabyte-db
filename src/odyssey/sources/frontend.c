@@ -166,72 +166,222 @@ yb_frontend_error_is_role_does_not_exist(od_client_t *client)
 	return strcmp(error.code, KIWI_INVALID_AUTHORIZATION_SPECIFICATION) == 0;
 }
 
+static void reject_unsupported_proto_version(od_client_t *client)
+{
+	od_frontend_fatal(
+		client, KIWI_FEATURE_NOT_SUPPORTED,
+		"unsupported frontend protocol %u.%u: server supports %u.0 to %u.%u",
+		PG_PROTOCOL_MAJOR(client->startup.proto_version),
+		PG_PROTOCOL_MINOR(client->startup.proto_version),
+		PG_PROTOCOL_MAJOR(PG_PROTOCOL_EARLIEST),
+		PG_PROTOCOL_MAJOR(PG_PROTOCOL_LATEST),
+		PG_PROTOCOL_MINOR(PG_PROTOCOL_LATEST));
+}
+
+static inline int yb_is_protocol_option(kiwi_var_t *var)
+{
+	return strncmp(var->name, "_pq_.", sizeof("_pq_.") - 1) == 0;
+}
+
+static int has_unsupported_features(od_client_t *client)
+{
+	kiwi_vars_t *vars = &client->yb_startup_settings;
+
+	for (int i = 0; i < vars->size; i++) {
+		if (yb_is_protocol_option(&vars->vars[i]))
+			return 1;
+	}
+	return 0;
+}
+
+/*
+ * YB: Upstream lists only "_pq_.test_protocol_negotiation" in its reply and
+ * silently drops every other "_pq_." option, so the client treats those as
+ * accepted. Here every "_pq_." option is listed, so none is taken as accepted,
+ * and then dropped so it never reaches the backend, which would answer it with
+ * a NegotiateProtocolVersion of its own. A parameter whose name or value is too
+ * long for KIWI_MAX_NAME_SIZE or KIWI_MAX_VAR_SIZE is discarded on arrival,
+ * like any other startup parameter, so it is neither listed nor forwarded.
+ */
+static int send_negotiate(od_client_t *client)
+{
+	kiwi_vars_t *vars = &client->yb_startup_settings;
+
+	/* + 1 so malloc is never called with 0 when there are no options */
+	const char **unsupported =
+		malloc((vars->size + 1) * sizeof(*unsupported));
+	if (unsupported == NULL)
+		return -1;
+	size_t nunsupported = 0;
+
+	for (int i = 0; i < vars->size; i++) {
+		if (yb_is_protocol_option(&vars->vars[i]))
+			unsupported[nunsupported++] = vars->vars[i].name;
+	}
+
+	machine_msg_t *msg = kiwi_be_write_protocol_negotiation(
+		NULL, PG_PROTOCOL_LATEST, unsupported, nunsupported);
+	free(unsupported);
+	if (msg == NULL)
+		return -1;
+
+	/* the names have been copied into msg */
+	for (int i = 0; i < vars->size;) {
+		kiwi_var_t *var = &vars->vars[i];
+
+		if (yb_is_protocol_option(var))
+			yb_kiwi_vars_remove_if_exists(vars, var->name,
+						      var->name_len);
+		else
+			i++;
+	}
+
+	return od_write(&client->io, &msg);
+}
+
+/*
+ * YB: How a client's StartupMessage is answered:
+ *
+ *   3.0, no "_pq_." options:  no reply here; authentication follows.
+ *   3.1+ or "_pq_." options:  NegotiateProtocolVersion(3.0, the "_pq_." names),
+ *                             then authentication. The client continues at
+ *                             3.0, and the options are not forwarded to the
+ *                             backend.
+ *   any other major version:  FATAL, sent while parsing, before this point.
+ *
+ * As upstream, this check runs once, after the startup loop, by which point
+ * od_tls_frontend_accept has had the chance to reject the client (e.g. "SSL
+ * is required").
+ */
+static int yb_frontend_negotiate_protocol(od_client_t *client)
+{
+	od_instance_t *instance = client->global->instance;
+
+	if (PG_PROTOCOL_MINOR(client->startup.proto_version) >
+		    PG_PROTOCOL_MINOR(PG_PROTOCOL_LATEST) ||
+	    has_unsupported_features(client)) {
+		int rc = send_negotiate(client);
+		if (rc != 0) {
+			od_error(&instance->logger, "startup", client, NULL,
+				 "negotiation sending failed: %s",
+				 od_io_error(&client->io));
+			return -1;
+		}
+	}
+	return 0;
+}
+
+/*
+ * YB: Answer a GSSENCRequest with 'N': connection manager does not support
+ * GSSAPI encryption.
+ */
+static int yb_frontend_decline_gssenc(od_client_t *client)
+{
+	od_instance_t *instance = client->global->instance;
+
+	machine_msg_t *msg = machine_msg_create(sizeof(uint8_t));
+	if (msg == NULL)
+		return -1;
+	uint8_t *type = machine_msg_data(msg);
+	*type = 'N';
+	if (od_write(&client->io, &msg) == -1) {
+		od_error(&instance->logger, "unsupported protocol (gssapi)",
+			 client, NULL, "write error: %s",
+			 od_io_error(&client->io));
+		return -1;
+	}
+	od_debug(&instance->logger, "unsupported protocol (gssapi)", client,
+		 NULL, "ignoring");
+	return 0;
+}
+
 static int od_frontend_startup(od_client_t *client)
 {
 	od_instance_t *instance = client->global->instance;
 	machine_msg_t *msg;
+	int rc;
 
-	for (uint32_t startup_attempt = 0;
-	     startup_attempt < MAX_STARTUP_ATTEMPTS; startup_attempt++) {
+	/*
+	 * YB: The same rules as PostgreSQL's ProcessStartupPacket. Before its
+	 * StartupMessage or CancelRequest, a client may send one SSLRequest and
+	 * one GSSENCRequest, in either order, and no GSSENCRequest once TLS is
+	 * established. Any other SSLRequest or GSSENCRequest gets PostgreSQL's
+	 * FATAL "unsupported frontend protocol 1234.5679" (or 1234.5680), so the
+	 * loop only ends on a StartupMessage or a CancelRequest.
+	 *
+	 * The loop is upstream odyssey's except where those rules differ:
+	 * upstream closes the connection on a repeated request without the
+	 * FATAL, and answers a GSSENCRequest inside TLS with 'N' instead of
+	 * rejecting it.
+	 */
+	bool ssl_done = false;
+	bool gss_done = false;
+
+	for (;;) {
 		/* YB */
 		msg = od_read_startup(&client->io,
 				      yb_od_client_login_time_left_ms(client));
 		if (msg == NULL)
 			goto error;
 
-		int rc = kiwi_be_read_startup(
-			machine_msg_data(msg), machine_msg_size(msg),
+		rc = kiwi_be_read_startup(
+			machine_msg_data(msg),
+			machine_msg_size(msg) - 1 /* extra 0-terminator */,
 			&client->startup, &client->yb_startup_settings);
 		machine_msg_free(msg);
+		if (rc != KIWI_STARTUP_READ_OK) {
+			if (rc == KIWI_STARTUP_INVALID_MAJOR_ERROR)
+				reject_unsupported_proto_version(client);
+			goto error;
+		}
+
+		if (client->startup.is_ssl_request && !ssl_done) {
+			/* client ssl request */
+			rc = od_tls_frontend_accept(client, &instance->logger,
+						    client->config_listen,
+						    client->tls);
+			if (rc == -1)
+				goto error;
+			/* Cleared so that the next packet's kind can be told. */
+			client->startup.is_ssl_request = 0;
+			ssl_done = true;
+			if (client->startup.yb_ssl_established)
+				gss_done = true;
+			continue;
+		}
+
+		if (client->startup.unsupported_request && !gss_done) {
+			/* not supported 'N' */
+			if (yb_frontend_decline_gssenc(client) == -1)
+				return -1;
+			gss_done = true;
+			continue;
+		}
+
+		if (client->startup.is_ssl_request ||
+		    client->startup.unsupported_request) {
+			client->startup.proto_version =
+				client->startup.is_ssl_request ?
+					NEGOTIATE_SSL_CODE :
+					NEGOTIATE_GSS_CODE;
+			reject_unsupported_proto_version(client);
+			goto error;
+		}
+
+		/* StartupMessage or CancelRequest */
+		break;
+	}
+
+	if (!ssl_done) {
+		/* No SSLRequest: reject the client if SSL is required. */
+		rc = od_tls_frontend_accept(client, &instance->logger,
+					    client->config_listen, client->tls);
 		if (rc == -1)
 			goto error;
-
-		if (!client->startup.unsupported_request)
-			break;
-		/* not supported 'N' */
-		msg = machine_msg_create(sizeof(uint8_t));
-		if (msg == NULL)
-			return -1;
-		uint8_t *type = machine_msg_data(msg);
-		*type = 'N';
-		rc = od_write(&client->io, &msg);
-		if (rc == -1) {
-			od_error(&instance->logger,
-				 "unsupported protocol (gssapi)", client, NULL,
-				 "write error: %s", od_io_error(&client->io));
-			return -1;
-		}
-		od_debug(&instance->logger, "unsupported protocol (gssapi)",
-			 client, NULL, "ignoring");
 	}
+	client->startup.is_ssl_request = ssl_done;
 
-	/* client ssl request */
-	int rc = od_tls_frontend_accept(client, &instance->logger,
-					client->config_listen, client->tls);
-	if (rc == -1)
-		goto error;
-
-	if (!client->startup.is_ssl_request) {
-		rc = od_compression_frontend_setup(
-			client, client->config_listen, &instance->logger);
-		if (rc == -1)
-			return -1;
-		return 0;
-	}
-
-	/* read startup-cancel message followed after ssl
-	 * negotiation */
-	assert(client->startup.is_ssl_request);
-	/* YB */
-	msg = od_read_startup(&client->io,
-			      yb_od_client_login_time_left_ms(client));
-	if (msg == NULL)
-		return -1;
-	rc = kiwi_be_read_startup(machine_msg_data(msg), machine_msg_size(msg),
-				  &client->startup,
-				  &client->yb_startup_settings);
-	machine_msg_free(msg);
-	if (rc == -1)
+	if (yb_frontend_negotiate_protocol(client) == -1)
 		goto error;
 
 	rc = od_compression_frontend_setup(client, client->config_listen,
@@ -248,6 +398,40 @@ error:
 	od_cron_t *cron = client->global->cron;
 	od_atomic_u64_inc(&cron->startup_errors);
 	return -1;
+}
+
+/*
+ * YB: Poll the socket of the server just attached to the client. If its
+ * backend is gone, close the server and return true: the caller must then
+ * attach again. Does nothing for a server that is not connected yet, or when
+ * the pool has pool_attach_check disabled.
+ */
+bool yb_od_frontend_close_disconnected_server(od_client_t *client,
+					      char *context)
+{
+	od_instance_t *instance = client->global->instance;
+	od_router_t *router = client->global->router;
+	od_server_t *server = client->server;
+
+	if (server->io.io == NULL ||
+	    !((od_route_t *)server->route)->rule->pool->attach_check)
+		return false;
+
+	int rc = od_io_poll(&server->io);
+	if (rc != 0) {
+		od_error(&instance->logger, context, client, server,
+			 "server fd poll failed, errno=%d (%s)",
+			 machine_errno(), strerror(machine_errno()));
+	}
+
+	if (machine_connected(server->io.io))
+		return false;
+
+	od_log(&instance->logger, context, client, server,
+	       "server disconnected (%s), close connection and retry attach",
+	       od_io_error(&server->io));
+	od_router_close(router, client);
+	return true;
 }
 
 static inline od_frontend_status_t
@@ -272,27 +456,10 @@ od_frontend_attach(od_client_t *client, char *context,
 			return OD_EATTACH;
 		}
 
-		od_server_t *server = client->server;
-		if (server->io.io &&
-		    ((od_route_t *)server->route)->rule->pool->attach_check) {
-			int rc = od_io_poll(&server->io);
-			if (rc != 0) {
-				od_error(&instance->logger, context, client,
-					 server,
-					 "server fd poll failed, errno=%d (%s)",
-					 machine_errno(),
-					 strerror(machine_errno()));
-			}
+		if (yb_od_frontend_close_disconnected_server(client, context))
+			continue;
 
-			if (!machine_connected(server->io.io)) {
-				od_log(&instance->logger, context, client,
-				       server,
-				       "server disconnected (%s), close connection and retry attach",
-				       od_io_error(&server->io));
-				od_router_close(router, client);
-				continue;
-			}
-		}
+		od_server_t *server = client->server;
 		od_debug(&instance->logger, context, client, server,
 			 "client %s%.*s attached to %s%.*s",
 			 client->id.id_prefix,
@@ -2337,6 +2504,46 @@ od_frontend_remote_process_server(od_server_t *server, od_client_t *client)
 	return OD_OK;
 }
 
+/*
+ * YB: A client paused after a Sync is read at most until its readahead is
+ * full, so its EOF can sit unread behind the bytes it pipelined. Poll it for
+ * a disconnect instead, about once a second, as Postgres does with
+ * client_connection_check_interval. A half-closed client counts as
+ * disconnected.
+ *
+ * The disconnect is seen before the bytes queued ahead of the FIN are read, so
+ * batches the client pipelined after this Sync are dropped, not run. Postgres
+ * does the same once client_connection_check_interval fires; with its default
+ * of 0 it runs them.
+ *
+ * Poll only once the whole batch is on the server: on exit we flush the rest
+ * after we stop reading the server, which blocks forever if the server is
+ * blocked writing results.
+ */
+#define YB_PAUSED_CLIENT_POLL_MS 1000
+
+static bool yb_paused_client_disconnected(od_client_t *client,
+					  uint64_t *last_poll_ms)
+{
+	od_relay_t *relay = &client->relay;
+
+	if (!yb_is_relay_paused(relay) || machine_iov_pending(relay->iov))
+		return false;
+	if (machine_time_ms() - *last_poll_ms < YB_PAUSED_CLIENT_POLL_MS)
+		return false;
+	*last_poll_ms = machine_time_ms();
+
+	od_io_poll(relay->src);
+	if (machine_connected(relay->src->io))
+		return false;
+	/* Name the cause in the cleanup log instead of a stale errno string. */
+	snprintf(relay->src->yb_error, sizeof(relay->src->yb_error),
+		 "seen by poll while paused after Sync");
+	/* Level-triggered epoll would keep reporting it during the cleanup. */
+	od_io_read_stop(relay->src);
+	return true;
+}
+
 static od_frontend_status_t od_frontend_remote(od_client_t *client)
 {
 	od_route_t *route = client->route;
@@ -2370,6 +2577,8 @@ static od_frontend_status_t od_frontend_remote(od_client_t *client)
 
 	od_server_t *server = NULL;
 	od_instance_t *instance = client->global->instance;
+	/* YB */
+	uint64_t yb_last_poll_ms = 0;
 
 	for (;;) {
 		for (;;) {
@@ -2377,6 +2586,15 @@ static od_frontend_status_t od_frontend_remote(od_client_t *client)
 				/* Odyssey is going to shut down or client conn is dropped
 				* due some idle timeout, we drop the connection  */
 				/* a sort of EAGAIN */
+				status = OD_ECLIENT_READ;
+				break;
+			}
+
+			/* YB */
+			if (yb_paused_client_disconnected(client,
+							  &yb_last_poll_ms)) {
+				od_debug(&instance->logger, "wait sync", client, server,
+					 "client disconnected while paused after Sync");
 				status = OD_ECLIENT_READ;
 				break;
 			}
@@ -2395,7 +2613,11 @@ static od_frontend_status_t od_frontend_remote(od_client_t *client)
 #endif
 #endif
 			/* one minute */
-			if (machine_cond_wait(client->cond, 60000) == 0) {
+			/* YB: Or the disconnect poll interval while paused */
+			if (machine_cond_wait(client->cond,
+					      yb_is_relay_paused(&client->relay) ?
+						      YB_PAUSED_CLIENT_POLL_MS :
+						      60000) == 0) {
 				client->time_last_active = machine_time_us();
 #ifndef YB_SUPPORT_FOUND
 				od_dbg_printf_on_dvl_lvl(
@@ -2973,6 +3195,51 @@ void od_frontend(void *arg)
 		return;
 	}
 
+	/*
+	 * YB: Parse repl options once, into the client, as upstream Odyssey does
+	 * in od_frontend_startup. The router builds the route id from these
+	 * fields, and the control connections copy them.
+	 */
+	if (client->startup.replication.value_len != 0) {
+		if (strcmp(client->startup.replication.value, "database") ==
+		    0) {
+			client->logical_rep = true;
+		} else if (!parse_bool(client->startup.replication.value,
+				       &client->physical_rep)) {
+			char peer[128];
+			od_getpeername(client->io.io, peer, sizeof(peer), 1, 1);
+			od_error(
+				&instance->logger, "startup", client, NULL,
+				"invalid value for parameter \"replication\" for client '%s'",
+				peer);
+			od_frontend_error(
+				client, KIWI_CONNECTION_FAILURE,
+				"invalid value for parameter \"replication\"");
+			od_frontend_close(client);
+			od_atomic_u32_dec(&router->clients_routing);
+			return;
+		}
+	}
+
+	/*
+	 * YB: YugabyteDB does not support physical replication, so reject a
+	 * replication=true client here, before authentication. Routing does not
+	 * tell physical replication pools apart from regular ones (see
+	 * od_route_id_compare), and authentication already routes a control
+	 * connection with the client's replication parameter. Letting the client
+	 * in would make the regular pool of its user and database start physical
+	 * walsender backends, which fail every regular client of that pool.
+	 */
+	if (client->physical_rep) {
+		od_error(&instance->logger, "startup", client, NULL,
+			 "rejecting physical replication connection");
+		od_frontend_error(client, KIWI_FEATURE_NOT_SUPPORTED,
+				  "physical replication is not supported");
+		od_frontend_close(client);
+		od_atomic_u32_dec(&router->clients_routing);
+		return;
+	}
+
 	/* Use client id as backend key for the client.
 	 *
 	 * This key will be used to identify a server by
@@ -3258,6 +3525,8 @@ int yb_execute_on_control_connection(od_client_t *client,
 			client->startup.replication.value,
 			client->startup.replication.value_len);
 	}
+	control_conn_client->physical_rep = client->physical_rep;
+	control_conn_client->logical_rep = client->logical_rep;
 
 	/* set control connection route user and database */
 #ifndef YB_GUC_SUPPORT_VIA_SHMEM
@@ -3286,17 +3555,29 @@ int yb_execute_on_control_connection(od_client_t *client,
 		goto failed_to_acquire_control_connection;
 	}
 
-	/* attach */
-	status = od_router_attach(router, control_conn_client, false, client);
-	if (status != OD_ROUTER_OK) {
-		od_debug(
-			&instance->logger, "control connection",
-			control_conn_client, NULL,
-			"failed to attach internal client for control connection to route: %s",
-			od_router_status_to_str(status));
-		od_router_unroute(router, control_conn_client);
-		od_client_free_extended(control_conn_client);
-		goto failed_to_acquire_control_connection;
+	/*
+	 * attach
+	 *
+	 * YB: A pooled control connection whose backend has died (for example
+	 * after a PostgreSQL restart) is closed here, and the attach is
+	 * retried, instead of failing the client's login on it.
+	 */
+	for (;;) {
+		status = od_router_attach(router, control_conn_client, false,
+					  client);
+		if (status != OD_ROUTER_OK) {
+			od_debug(
+				&instance->logger, "control connection",
+				control_conn_client, NULL,
+				"failed to attach internal client for control connection to route: %s",
+				od_router_status_to_str(status));
+			od_router_unroute(router, control_conn_client);
+			od_client_free_extended(control_conn_client);
+			goto failed_to_acquire_control_connection;
+		}
+		if (!yb_od_frontend_close_disconnected_server(
+			    control_conn_client, "control connection"))
+			break;
 	}
 
 	od_server_t *server;
@@ -3420,6 +3701,8 @@ int yb_auth_via_auth_backend(od_client_t *client)
 			client->startup.replication.value,
 			client->startup.replication.value_len);
 	}
+	control_conn_client->physical_rep = client->physical_rep;
+	control_conn_client->logical_rep = client->logical_rep;
 
 	/*
 	 * Set control connection route user and database. The auth-backend is
