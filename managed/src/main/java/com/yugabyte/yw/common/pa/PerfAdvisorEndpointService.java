@@ -147,6 +147,13 @@ public class PerfAdvisorEndpointService {
     endpoint.delete();
   }
 
+  /** The customer's universes registered in online mode, by the endpoint each sends to. */
+  public Map<UUID, List<Universe>> universesByEndpoint(UUID customerUuid) {
+    return Universe.getAllWithoutResources(Customer.get(customerUuid)).stream()
+        .filter(u -> u.getUniverseDetails().getPaEndpointUuid() != null)
+        .collect(Collectors.groupingBy(u -> u.getUniverseDetails().getPaEndpointUuid()));
+  }
+
   /** The universes registered in online mode against this endpoint. */
   public List<Universe> universesUsing(PerfAdvisorEndpoint endpoint) {
     return Universe.getAllWithoutResources(Customer.get(endpoint.getCustomerUUID())).stream()
@@ -284,8 +291,10 @@ public class PerfAdvisorEndpointService {
     // Collectors hold endpoints and Aeon integrations side by side, and Perf Advisor wants export
     // config names unique.
     boolean integrationNamed =
-        AeonIntegration.list(endpoint.getCustomerUUID()).stream()
-            .anyMatch(integration -> integration.getName().equals(endpoint.getName()));
+        AeonIntegration.createQuery()
+            .eq("customerUUID", endpoint.getCustomerUUID())
+            .eq("name", endpoint.getName())
+            .exists();
     if (integrationNamed) {
       beanValidator
           .error()

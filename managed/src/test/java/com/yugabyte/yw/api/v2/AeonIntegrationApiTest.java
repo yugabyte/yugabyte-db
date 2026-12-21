@@ -13,7 +13,9 @@ import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.endsWith;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.yugabyte.yba.v2.client.ApiClient;
@@ -36,6 +38,7 @@ import java.util.List;
 import java.util.UUID;
 import org.junit.Before;
 import org.junit.Test;
+import org.junit.function.ThrowingRunnable;
 import play.libs.Json;
 
 public class AeonIntegrationApiTest extends FakeDBApplication {
@@ -204,12 +207,23 @@ public class AeonIntegrationApiTest extends FakeDBApplication {
   }
 
   @Test
-  public void testEverythingIsRefusedWhileOnlineModeIsOff() {
+  public void testEverythingIsRefusedWhileOnlineModeIsOff() throws ApiException {
+    ybmMints(UUID.randomUUID(), "token-1");
+    AeonIntegration created =
+        api.createAeonIntegration(customer.getUuid(), spec("aeon-prod"), null);
     setOnlineMode(false);
+    reset(mockApiHelper);
 
-    ApiException e =
-        assertThrows(ApiException.class, () -> api.listAeonIntegrations(customer.getUuid()));
-
-    assertThat(e.getCode(), equalTo(400));
+    List<ThrowingRunnable> calls =
+        List.of(
+            () -> api.listAeonIntegrations(customer.getUuid()),
+            () -> api.createAeonIntegration(customer.getUuid(), spec("aeon-other"), null),
+            () -> api.rotateAeonIntegrationKey(customer.getUuid(), created.getInfo().getUuid()));
+    for (ThrowingRunnable call : calls) {
+      ApiException e = assertThrows(ApiException.class, call);
+      assertThat(e.getCode(), equalTo(400));
+    }
+    // Refused before YBM is asked for anything.
+    verifyNoInteractions(mockApiHelper);
   }
 }

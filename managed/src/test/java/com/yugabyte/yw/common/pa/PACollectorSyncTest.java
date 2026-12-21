@@ -28,8 +28,10 @@ import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
 import com.yugabyte.yw.common.pa.PerfAdvisorClient.ExportMetricsType;
 import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.HighAvailabilityConfig;
 import com.yugabyte.yw.models.PACollector;
 import com.yugabyte.yw.models.PerfAdvisorEndpoint;
+import com.yugabyte.yw.models.PlatformInstance;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
 import com.yugabyte.yw.models.helpers.paendpoint.PaEndpointAuth;
@@ -43,6 +45,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import okhttp3.HttpUrl;
 import okhttp3.mockwebserver.Dispatcher;
 import okhttp3.mockwebserver.MockResponse;
@@ -184,7 +187,18 @@ public class PACollectorSyncTest extends FakeDBApplication {
       registerUniverse(collector, integration);
       UUID newKey = UUID.randomUUID();
       ybmMints(newKey, "integration-key-2");
-      ybmRevokes();
+      int baseline = server.getRequestCount();
+      // What the collector had been sent when the revoke went out.
+      AtomicInteger collectorRequestsAtRevoke = new AtomicInteger(-1);
+      ApiHelper.HttpResponse revoked = mock(ApiHelper.HttpResponse.class);
+      when(revoked.getStatus()).thenReturn(200);
+      when(revoked.getBody()).thenReturn(Json.newObject());
+      when(mockApiHelper.postHttpRequest(contains("/revoke"), any(), anyMap(), any()))
+          .thenAnswer(
+              invocation -> {
+                collectorRequestsAtRevoke.set(server.getRequestCount() - baseline);
+                return revoked;
+              });
 
       server.enqueue(new MockResponse().setBody("{}"));
       server.enqueue(new MockResponse().setBody(EMPTY_LIST));
@@ -195,11 +209,47 @@ public class PACollectorSyncTest extends FakeDBApplication {
       JsonNode spec = Json.parse(push.getBody().readUtf8());
       assertThat(spec.at("/collection/credentials/token").asText(), equalTo("integration-key-2"));
       verify(mockApiHelper).postHttpRequest(contains(oldKey + "/revoke"), any(), anyMap(), any());
+      // The push, the first request the collector got, had been made when the revoke went out.
+      assertThat(collectorRequestsAtRevoke.get() >= 1, equalTo(true));
 
       AeonIntegration stored = AeonIntegration.get(customer.getUuid(), integration.getUuid()).get();
       assertThat(stored.getIngestKeys().size(), equalTo(1));
       assertThat(stored.currentKey().get().getId(), equalTo(newKey));
       assertThat(stored.getLastError(), nullValue());
+    }
+  }
+
+  /**
+   * An HA follower's tick leaves integrations alone: the leader rotates the keys and gives them to
+   * the collectors, and a follower minting or revoking too would race it over YBM's two-key limit.
+   */
+  @Test
+  public void testAnHaFollowerMakesNoYbmOrCollectorCalls() throws Exception {
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      PACollector collector = registerCollector(server);
+      int baseline = server.getRequestCount();
+      AeonIntegration integration = createIntegration("aeon-prod");
+      // Past half its lifetime, so a leader would rotate it.
+      integration
+          .getIngestKeys()
+          .get(0)
+          .setCreateTime(Date.from(Instant.now().minus(Duration.ofDays(20))))
+          .setExpiryTime(Date.from(Instant.now().plus(Duration.ofDays(10))));
+      integration.update();
+      registerUniverse(collector, integration);
+      HighAvailabilityConfig haConfig = HighAvailabilityConfig.create("test-cluster-key");
+      PlatformInstance.create(haConfig, "http://local.yba.example.com", false, true);
+
+      sync.initialize(customer);
+
+      verify(mockApiHelper, never())
+          .postHttpRequest(contains("/integration-keys"), any(), anyMap(), any());
+      verify(mockApiHelper, never())
+          .getHttpRequest(contains("/integration-keys"), anyMap(), any(), any());
+      assertThat(server.getRequestCount() - baseline, equalTo(0));
+      AeonIntegration stored = AeonIntegration.get(customer.getUuid(), integration.getUuid()).get();
+      assertThat(stored.getIngestKeys().size(), equalTo(1));
     }
   }
 
@@ -228,7 +278,7 @@ public class PACollectorSyncTest extends FakeDBApplication {
 
       AeonIntegration stored = AeonIntegration.get(customer.getUuid(), integration.getUuid()).get();
       assertThat(stored.getIngestKeys().size(), equalTo(2));
-      assertThat(stored.getLastError(), containsString("Could not give the integration"));
+      assertThat(stored.getLastError(), containsString("Could not give the Aeon integration"));
       verify(mockApiHelper, never()).postHttpRequest(contains("/revoke"), any(), anyMap(), any());
 
       // The collector is back: the next tick pushes again and finishes the rotation, without

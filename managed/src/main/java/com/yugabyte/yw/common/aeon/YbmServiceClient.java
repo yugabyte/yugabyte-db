@@ -2,11 +2,11 @@
 
 package com.yugabyte.yw.common.aeon;
 
+import static play.mvc.Http.Status.NOT_FOUND;
+
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.google.inject.Inject;
-import com.google.inject.Singleton;
 import com.yugabyte.yw.common.ApiHelper;
 import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
 import java.time.Duration;
@@ -14,6 +14,8 @@ import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import javax.inject.Inject;
+import javax.inject.Singleton;
 import lombok.Getter;
 import org.apache.commons.lang3.StringUtils;
 import play.libs.Json;
@@ -50,9 +52,16 @@ public class YbmServiceClient {
     }
   }
 
+  /** The status YBM lists a key in while it is accepted. */
+  static final String ACTIVE = "ACTIVE";
+
   /** An integration key as YBM lists it. Its token is shown only when it is created. */
   @JsonIgnoreProperties(ignoreUnknown = true)
-  public record ListedKey(UUID id, String audience, String status) {}
+  public record ListedKey(UUID id, String audience, String status) {
+    public boolean isActive() {
+      return ACTIVE.equals(status);
+    }
+  }
 
   record CreateKeyRequest(
       String audience,
@@ -98,7 +107,10 @@ public class YbmServiceClient {
         .setExpiryTime(response.data().expiryTime());
   }
 
-  /** Revokes a key. A key YBM no longer has, or no longer counts as active, is already gone. */
+  /**
+   * Revokes a key. YBM answers a key it has already revoked, or that has expired, as it does a key
+   * it revokes now; a key it does not have is already gone.
+   */
   public void revoke(String ybmUrl, String serviceKey, AeonServiceKey claims, UUID keyId) {
     ApiHelper.HttpResponse response =
         apiHelper.postHttpRequest(
@@ -106,7 +118,7 @@ public class YbmServiceClient {
             Json.newObject(),
             headers(serviceKey),
             TIMEOUT);
-    if (response.getStatus() == 404 || response.getStatus() == 400) {
+    if (response.getStatus() == NOT_FOUND) {
       return;
     }
     check(response, "revoke integration key " + keyId, null);

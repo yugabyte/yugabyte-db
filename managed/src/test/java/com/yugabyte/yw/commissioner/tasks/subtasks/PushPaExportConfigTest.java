@@ -5,6 +5,7 @@ package com.yugabyte.yw.commissioner.tasks.subtasks;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.nullValue;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.Mockito.mock;
 
@@ -29,7 +30,9 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import okhttp3.HttpUrl;
+import okhttp3.mockwebserver.Dispatcher;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
@@ -141,6 +144,53 @@ public class PushPaExportConfigTest extends FakeDBApplication {
       assertThat(body, containsString("\"aeon-prod\""));
       assertThat(body, containsString("https://ingest.cloud.example.com"));
       assertThat(body, containsString("integration-key"));
+    }
+  }
+
+  /**
+   * The sync loop rotates the key while the push is on its way: the push is made again with the new
+   * key, so the collector is not left holding the one the sync loop is about to revoke.
+   */
+  @Test
+  public void testAKeyRotatedDuringThePushIsPushedToo() throws Exception {
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      PACollector collector = registerCollector(server);
+      AeonIntegration integration = createIntegration();
+      Universe universe = ModelFactory.createUniverse(customer.getId());
+      server.setDispatcher(
+          new Dispatcher() {
+            private boolean rotated;
+
+            @Override
+            public MockResponse dispatch(RecordedRequest request) {
+              if (!rotated) {
+                rotated = true;
+                AeonIntegration stored =
+                    AeonIntegration.get(customer.getUuid(), integration.getUuid()).get();
+                stored
+                    .getIngestKeys()
+                    .add(
+                        new AeonIngestKey()
+                            .setId(UUID.randomUUID())
+                            .setToken("integration-key-2")
+                            .setCreateTime(new Date())
+                            .setExpiryTime(new Date(System.currentTimeMillis() + 86_400_000L)));
+                stored.update();
+              }
+              return new MockResponse().setBody("{}");
+            }
+          });
+
+      PushPaExportConfig task = subtask(universe, collector.getUuid(), null);
+      task.taskParams().aeonIntegrationUuid = integration.getUuid();
+      task.run();
+
+      assertThat(server.takeRequest().getBody().readUtf8(), containsString("\"integration-key\""));
+      assertThat(
+          server.takeRequest().getBody().readUtf8(), containsString("\"integration-key-2\""));
+      // The key read after the second push is the one it pushed: no third push.
+      assertThat(server.takeRequest(100, TimeUnit.MILLISECONDS), nullValue());
     }
   }
 

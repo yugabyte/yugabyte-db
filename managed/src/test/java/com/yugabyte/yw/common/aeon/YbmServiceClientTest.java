@@ -94,17 +94,35 @@ public class YbmServiceClientTest {
     assertThat(e.getMessage(), containsString("already has 2 active keys"));
   }
 
-  /** A key YBM no longer counts as active is as good as revoked. */
+  /**
+   * YBM answers a revoke of an already revoked or expired key with 200 and the key as it is, and
+   * 404 for a key it does not have: both are as good as revoked.
+   */
   @Test
   public void testRevokingAKeyThatIsAlreadyGoneSucceeds() {
     UUID id = UUID.randomUUID();
-    ApiHelper.HttpResponse notActive = response(400, "{}");
+    ApiHelper.HttpResponse alreadyRevoked =
+        response(200, "{\"data\":{\"id\":\"" + id + "\",\"status\":\"REVOKED\"}}");
     ApiHelper.HttpResponse notFound = response(404, "{}");
     when(apiHelper.postHttpRequest(eq(keysUrl() + "/" + id + "/revoke"), any(), anyMap(), any()))
-        .thenReturn(notActive, notFound);
+        .thenReturn(alreadyRevoked, notFound);
 
     client.revoke(YBM, "service-key", claims, id);
     client.revoke(YBM, "service-key", claims, id);
+  }
+
+  /** Any other refusal is an error, so a revoke that did not happen is never taken as done. */
+  @Test
+  public void testARevokeYbmRefusesThrows() {
+    UUID id = UUID.randomUUID();
+    ApiHelper.HttpResponse refused = response(400, "{\"error\":{\"detail\":\"bad request\"}}");
+    when(apiHelper.postHttpRequest(eq(keysUrl() + "/" + id + "/revoke"), any(), anyMap(), any()))
+        .thenReturn(refused);
+
+    YbmException e =
+        assertThrows(YbmException.class, () -> client.revoke(YBM, "service-key", claims, id));
+
+    assertThat(e.getStatus(), equalTo(400));
   }
 
   @Test

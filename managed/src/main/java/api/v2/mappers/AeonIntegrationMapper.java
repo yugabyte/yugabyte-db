@@ -8,28 +8,27 @@ import api.v2.models.AeonIntegrationSpec;
 import com.yugabyte.yw.common.aeon.AeonIntegrationService;
 import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
-import java.time.Instant;
 import java.time.OffsetDateTime;
-import java.time.ZoneOffset;
 import java.util.Date;
 import java.util.List;
 import java.util.UUID;
-import org.mapstruct.Mapper;
-import org.mapstruct.factory.Mappers;
 
-@Mapper(config = CentralConfig.class)
-public interface AeonIntegrationMapper {
+/** Written by hand: the spec is a record and the info is assembled from several sources. */
+public final class AeonIntegrationMapper {
 
-  AeonIntegrationMapper INSTANCE = Mappers.getMapper(AeonIntegrationMapper.class);
+  public static final AeonIntegrationMapper INSTANCE = new AeonIntegrationMapper();
 
-  default AeonIntegrationService.Spec toSpec(AeonIntegrationSpec spec) {
+  private static final DateTimeMapper DATES = new DateTimeMapper();
+
+  private AeonIntegrationMapper() {}
+
+  public AeonIntegrationService.Spec toSpec(AeonIntegrationSpec spec) {
     return new AeonIntegrationService.Spec(
         spec.getName(), spec.getYbmUrl(), spec.getIngestUrl(), spec.getServiceKey());
   }
 
   /** The integration as v2 returns it. The service key and the keys' tokens are never included. */
-  default api.v2.models.AeonIntegration toV2(
-      AeonIntegration integration, List<UUID> universeUuids) {
+  public api.v2.models.AeonIntegration toV2(AeonIntegration integration, List<UUID> universeUuids) {
     AeonIntegrationSpec spec = new AeonIntegrationSpec();
     spec.setName(integration.getName());
     spec.setYbmUrl(integration.getYbmUrl());
@@ -68,6 +67,6 @@ public interface AeonIntegrationMapper {
   }
 
   private static OffsetDateTime toOffsetDateTime(Date date) {
-    return date == null ? null : Instant.ofEpochMilli(date.getTime()).atOffset(ZoneOffset.UTC);
+    return DATES.toOffsetDateTime(date);
   }
 }

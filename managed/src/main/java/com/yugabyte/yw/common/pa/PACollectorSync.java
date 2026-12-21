@@ -65,7 +65,7 @@ public class PACollectorSync {
    * on every tick is not an option either. An empty map after a restart is what produces the one
    * full pass on boot.
    */
-  private final Map<CollectorEndpoint, Date> lastSynced = new ConcurrentHashMap<>();
+  private final Map<CollectorDestination, Date> lastSynced = new ConcurrentHashMap<>();
 
   /**
    * Collectors whose export configs have been reconciled since this process started. The boot pass
@@ -74,7 +74,7 @@ public class PACollectorSync {
    */
   private final Set<UUID> reconciledCollectors = ConcurrentHashMap.newKeySet();
 
-  private record CollectorEndpoint(UUID collectorUuid, UUID endpointUuid) {}
+  private record CollectorDestination(UUID collectorUuid, UUID destinationUuid) {}
 
   /**
    * Something a universe registered in online mode sends its data to, as a collector holds it: a
@@ -394,16 +394,15 @@ public class PACollectorSync {
             PACollectorFilter.builder().customerUuid(customer.getUuid()).build());
 
     // Aeon integrations' keys first, so a key minted now goes out with this tick's pushes. What
-    // goes
-    // wrong for an integration is collected here and reported once per tick.
-    Map<UUID, String> integrationErrors = new HashMap<>();
+    // goes wrong for a destination is collected here; an integration's is reported once per tick.
+    Map<UUID, String> destinationErrors = new HashMap<>();
     List<AeonIntegration> integrations = new ArrayList<>();
     for (AeonIntegration integration : aeonIntegrationService.list(customer.getUuid())) {
       try {
         integrations.add(aeonIntegrationService.rotateIfDue(integration));
       } catch (Exception e) {
         log.warn("Failed to mint an ingest key for Aeon integration {}", integration.getUuid(), e);
-        integrationErrors.put(
+        destinationErrors.put(
             integration.getUuid(), AeonIntegrationService.describe(e, integration));
         integrations.add(integration);
       }
@@ -457,7 +456,7 @@ public class PACollectorSync {
               destinationUuid);
           continue;
         }
-        CollectorEndpoint key = new CollectorEndpoint(collector.getUuid(), destinationUuid);
+        CollectorDestination key = new CollectorDestination(collector.getUuid(), destinationUuid);
         Date synced = lastSynced.get(key);
         if (synced != null && !destination.updateTime().after(synced)) {
           continue;
@@ -478,9 +477,11 @@ public class PACollectorSync {
               destinationUuid,
               collector.getUuid(),
               e);
-          integrationErrors.putIfAbsent(
+          destinationErrors.putIfAbsent(
               destinationUuid,
-              "Could not give the integration to Perf Advisor Collector "
+              "Could not give the "
+                  + destination.kind()
+                  + " to Perf Advisor Collector "
                   + collector.getPaUrl()
                   + ": "
                   + e.getMessage());
@@ -503,19 +504,19 @@ public class PACollectorSync {
       try {
         if (integration.isDeleting()) {
           aeonIntegrationService.finishDelete(integration, collectors);
-          lastSynced.keySet().removeIf(key -> key.endpointUuid().equals(uuid));
+          lastSynced.keySet().removeIf(key -> key.destinationUuid().equals(uuid));
           continue;
         }
         // No failed push this tick means every collector using the integration has its current
         // key, so the older ones can go.
-        if (!integrationErrors.containsKey(uuid)) {
+        if (!destinationErrors.containsKey(uuid)) {
           aeonIntegrationService.revokeRetiredKeys(integration);
         }
       } catch (Exception e) {
         log.warn("Failed to bring Aeon integration {} up to date", uuid, e);
-        integrationErrors.putIfAbsent(uuid, AeonIntegrationService.describe(e, integration));
+        destinationErrors.putIfAbsent(uuid, AeonIntegrationService.describe(e, integration));
       }
-      aeonIntegrationService.reportStatus(integration, integrationErrors.get(uuid));
+      aeonIntegrationService.reportStatus(integration, destinationErrors.get(uuid));
     }
   }
 
@@ -536,7 +537,7 @@ public class PACollectorSync {
               log.info(
                   "Removing unused export config {} from collector {}", id, collector.getUuid());
               knownDestinations.get(id).removeIfUnused().accept(collector);
-              lastSynced.remove(new CollectorEndpoint(collector.getUuid(), id));
+              lastSynced.remove(new CollectorDestination(collector.getUuid(), id));
             });
   }
 }

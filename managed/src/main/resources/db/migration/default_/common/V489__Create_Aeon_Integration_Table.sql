@@ -23,6 +23,9 @@ CREATE TABLE IF NOT EXISTS aeon_integration (
     CONSTRAINT pk_aeon_integration PRIMARY KEY (uuid),
     CONSTRAINT fk_aeon_integration_customer_uuid FOREIGN KEY (customer_uuid)
         REFERENCES customer (uuid) ON DELETE CASCADE,
-    CONSTRAINT uq_aeon_integration_name UNIQUE (customer_uuid, name)
+    CONSTRAINT uq_aeon_integration_name UNIQUE (customer_uuid, name),
+    -- One row per YBM integration: a row revokes the integration's keys it does not hold, so two
+    -- rows sharing one would revoke each other's.
+    CONSTRAINT uq_aeon_integration_ybm_integration_id UNIQUE (ybm_integration_id)
 );
 

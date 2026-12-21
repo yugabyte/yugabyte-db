@@ -10,6 +10,7 @@ import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Universe;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 public class AeonIntegrationHandler {
@@ -18,7 +19,10 @@ public class AeonIntegrationHandler {
 
   public List<api.v2.models.AeonIntegration> list(UUID cUUID) {
     prepare(cUUID);
-    return service.list(cUUID).stream().map(this::toV2).toList();
+    Map<UUID, List<Universe>> universes = service.universesByIntegration(cUUID);
+    return service.list(cUUID).stream()
+        .map(i -> toV2(i, universes.getOrDefault(i.getUuid(), List.of())))
+        .toList();
   }
 
   public api.v2.models.AeonIntegration get(UUID cUUID, UUID aiUUID) {
@@ -52,8 +56,12 @@ public class AeonIntegrationHandler {
   }
 
   private api.v2.models.AeonIntegration toV2(AeonIntegration integration) {
+    return toV2(integration, service.universesUsing(integration));
+  }
+
+  private static api.v2.models.AeonIntegration toV2(
+      AeonIntegration integration, List<Universe> universesUsing) {
     return AeonIntegrationMapper.INSTANCE.toV2(
-        integration,
-        service.universesUsing(integration).stream().map(Universe::getUniverseUUID).toList());
+        integration, universesUsing.stream().map(Universe::getUniverseUUID).toList());
   }
 }

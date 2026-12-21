@@ -14,25 +14,38 @@ package com.yugabyte.yw.controllers;
 import static com.yugabyte.yw.common.AssertHelper.assertPlatformException;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static play.mvc.Http.Status.BAD_REQUEST;
 import static play.mvc.Http.Status.OK;
 import static play.test.Helpers.contentAsString;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.collect.ImmutableList;
+import com.yugabyte.yw.commissioner.tasks.RegisterUniverseWithPACollector;
+import com.yugabyte.yw.commissioner.tasks.UnregisterUniverseFromPACollector;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
+import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
+import com.yugabyte.yw.common.pa.PaRegistrationMode;
 import com.yugabyte.yw.common.pa.PerfAdvisorService;
 import com.yugabyte.yw.common.pa.PerfAdvisorServiceTest;
 import com.yugabyte.yw.forms.PACollectorExt;
+import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.PACollector;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
+import com.yugabyte.yw.models.helpers.TaskType;
+import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Date;
 import java.util.List;
 import java.util.UUID;
 import okhttp3.HttpUrl;
@@ -40,6 +53,7 @@ import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import play.libs.Json;
 import play.mvc.Result;
@@ -198,6 +212,84 @@ public class PACollectorControllerTest extends FakeDBApplication {
     }
   }
 
+  /**
+   * A universe registers in online mode through an Aeon integration, and unregisters again: each a
+   * task, the register one carrying the integration.
+   */
+  @Test
+  public void testRegisterAndUnregisterThroughAnAeonIntegration() throws IOException {
+    SettableRuntimeConfigFactory configFactory =
+        app.injector().instanceOf(SettableRuntimeConfigFactory.class);
+    configFactory
+        .forCustomer(customer)
+        .setValue(CustomerConfKeys.enablePaOnlineMode.getKey(), "true");
+    // The memory precheck reads the host's free memory, which a test cannot rely on.
+    configFactory
+        .globalRuntimeConf()
+        .setValue(GlobalConfKeys.skipPaMemoryValidation.getKey(), "true");
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      PACollector collector = registerCollector(server);
+      Universe universe = ModelFactory.createUniverse(customer.getId());
+      AeonIntegration integration = createIntegration();
+      UUID registerTask = buildTaskInfo(null, TaskType.RegisterUniverseWithPACollector);
+      when(mockCommissioner.submit(eq(TaskType.RegisterUniverseWithPACollector), any()))
+          .thenReturn(registerTask);
+
+      Result registered =
+          doRequestWithAuthToken(
+              "PUT",
+              registerUrl(universe, collector)
+                  + "?mode=ONLINE&aeonIntegrationUUID="
+                  + integration.getUuid(),
+              authToken);
+
+      assertThat(registered.status(), equalTo(OK));
+      assertThat(
+          Json.parse(contentAsString(registered)).get("taskUUID").asText(),
+          equalTo(registerTask.toString()));
+      ArgumentCaptor<RegisterUniverseWithPACollector.Params> params =
+          ArgumentCaptor.forClass(RegisterUniverseWithPACollector.Params.class);
+      verify(mockCommissioner)
+          .submit(eq(TaskType.RegisterUniverseWithPACollector), params.capture());
+      assertThat(params.getValue().mode, equalTo(PaRegistrationMode.ONLINE));
+      assertThat(params.getValue().aeonIntegrationUuid, equalTo(integration.getUuid()));
+      assertThat(params.getValue().paEndpointUuid, nullValue());
+      assertThat(params.getValue().paCollectorUuid, equalTo(collector.getUuid()));
+
+      // What the register task leaves behind.
+      Universe.saveDetails(
+          universe.getUniverseUUID(),
+          u -> {
+            u.getUniverseDetails().setPaCollectorUuid(collector.getUuid());
+            u.getUniverseDetails().setAeonIntegrationUuid(integration.getUuid());
+          });
+      UUID unregisterTask = buildTaskInfo(null, TaskType.UnregisterUniverseFromPACollector);
+      when(mockCommissioner.submit(eq(TaskType.UnregisterUniverseFromPACollector), any()))
+          .thenReturn(unregisterTask);
+
+      Result unregistered =
+          doRequestWithAuthToken(
+              "DELETE",
+              "/api/customers/"
+                  + customer.getUuid()
+                  + "/universes/"
+                  + universe.getUniverseUUID()
+                  + "/pa_collector",
+              authToken);
+
+      assertThat(unregistered.status(), equalTo(OK));
+      assertThat(
+          Json.parse(contentAsString(unregistered)).get("taskUUID").asText(),
+          equalTo(unregisterTask.toString()));
+      ArgumentCaptor<UnregisterUniverseFromPACollector.Params> unregisterParams =
+          ArgumentCaptor.forClass(UnregisterUniverseFromPACollector.Params.class);
+      verify(mockCommissioner)
+          .submit(eq(TaskType.UnregisterUniverseFromPACollector), unregisterParams.capture());
+      assertThat(unregisterParams.getValue().paCollectorUuid, equalTo(collector.getUuid()));
+    }
+  }
+
   @Test
   public void testRegisterUniverseRejectsUnknownMode() throws IOException {
     try (MockWebServer server = new MockWebServer()) {
@@ -223,6 +315,33 @@ public class PACollectorControllerTest extends FakeDBApplication {
     server.enqueue(
         new MockResponse().setBody(PerfAdvisorServiceTest.convertToCustomerMetadata(collector)));
     return perfAdvisorService.save(collector, false);
+  }
+
+  /** Stored directly: creating one through the service mints a key with YBM. */
+  private AeonIntegration createIntegration() {
+    Date now = new Date();
+    AeonIntegration integration = new AeonIntegration();
+    integration.setUuid(UUID.randomUUID());
+    integration.setCustomerUUID(customer.getUuid());
+    integration.setName("aeon-prod");
+    integration.setYbmUrl("https://cloud.example.com");
+    integration.setIngestUrl("https://ingest.cloud.example.com");
+    integration.setServiceKey("service-key");
+    integration.setYbmAccountId(UUID.randomUUID());
+    integration.setYbmProjectId(UUID.randomUUID());
+    integration.setYbmIntegrationId(UUID.randomUUID());
+    integration.setIngestKeys(
+        new ArrayList<>(
+            List.of(
+                new AeonIngestKey()
+                    .setId(UUID.randomUUID())
+                    .setToken("integration-key")
+                    .setCreateTime(now)
+                    .setExpiryTime(new Date(now.getTime() + 86_400_000L)))));
+    integration.setCreateTime(now);
+    integration.setUpdateTime(now);
+    integration.save();
+    return integration;
   }
 
   private String registerUrl(Universe universe, PACollector collector) {
