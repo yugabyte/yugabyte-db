@@ -812,6 +812,7 @@ public class StopNodeInUniverseTest extends CommissionerBaseTest {
             u -> {
               u.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion =
                   "2.16.7.0-b1";
+              u.getUniverseDetails().getPrimaryCluster().userIntent.dedicatedNodes = true;
               NodeDetails node =
                   u.getUniverseDetails().nodeDetailsSet.stream()
                       .filter(n -> n.isMaster)

@@ -883,14 +883,15 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
    */
   public String findReplacementMaster(
       Universe universe, NodeDetails currentNode, boolean pickNewNode) {
+    UniverseDefinitionTaskParams details = universe.getUniverseDetails();
     if ((currentNode.isMaster || currentNode.masterState == MasterState.ToStop)
-        && currentNode.dedicatedTo == null) {
+        && details.getDedicatedTo(currentNode) == null) {
       List<NodeDetails> candidates =
           universe.getNodes().stream()
               .filter(n -> !n.autoSyncMasterAddrs)
               .filter(
                   n ->
-                      (n.dedicatedTo == null || n.dedicatedTo != ServerType.TSERVER)
+                      details.getDedicatedTo(n) != ServerType.TSERVER
                           && Objects.equals(n.placementUuid, currentNode.placementUuid)
                           && !n.getNodeName().equals(currentNode.getNodeName())
                           && n.getRegion().equals(currentNode.getRegion())

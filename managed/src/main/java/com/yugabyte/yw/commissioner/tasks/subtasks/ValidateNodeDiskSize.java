@@ -317,7 +317,7 @@ public class ValidateNodeDiskSize extends UniverseDefinitionTaskBase {
   @Override
   public void run() {
     Cluster cluster = taskParams().getClusterByUuid(taskParams().clusterUuid);
-    boolean isDedicated = cluster.userIntent.dedicatedNodes;
+    boolean isDedicated = cluster.hasDedicatedNodes();
     if (Util.isKubernetesBased(cluster) || isDedicated) {
       if (taskParams().mastersChanged) {
         validateNodeDiskSize(cluster, ServerType.MASTER);

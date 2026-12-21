@@ -1207,6 +1207,20 @@ public class PlacementInfoUtil {
             : universe.getUniverseDetails().nodePrefix;
   }
 
+  /**
+   * True on the first configure of an edit that turns a colocated primary dedicated. Nodes without
+   * dedicatedTo alone are not enough: in a universe stored as dedicated they are bad data that
+   * dedicateNodes() repairs, and treating them as a switch would stop every master and select new
+   * dedicated ones. Later configure calls of the same edit see the dedicatedTo the first one set.
+   */
+  private static boolean isSwitchingToDedicated(
+      Universe universe, Cluster cluster, Set<NodeDetails> clusterNodes) {
+    Cluster storedCluster = universe.getUniverseDetails().getClusterByUuid(cluster.uuid);
+    return storedCluster != null
+        && !storedCluster.userIntent.dedicatedNodes
+        && isDedicatedModeChanged(cluster, clusterNodes);
+  }
+
   private static boolean isDedicatedModeChanged(Cluster cluster, Set<NodeDetails> nodeDetailsSet) {
     boolean dedicatedInNodes =
         nodeDetailsSet.stream()
@@ -2195,6 +2209,52 @@ public class PlacementInfoUtil {
     return result;
   }
 
+  /** Only the primary cluster runs masters. */
+  private static void checkNoMastersOutsidePrimary(Cluster cluster, Collection<NodeDetails> nodes) {
+    if (cluster.clusterType == PRIMARY) {
+      return;
+    }
+    List<String> masters =
+        nodes.stream()
+            .filter(
+                n ->
+                    n.isMaster
+                        || n.masterState == NodeDetails.MasterState.ToStart
+                        || n.masterState == NodeDetails.MasterState.Configured)
+            .map(n -> n.nodeName != null ? n.nodeName : "nodeIdx " + n.nodeIdx)
+            .sorted()
+            .collect(Collectors.toList());
+    if (!masters.isEmpty()) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          "Only primary cluster nodes can run a master, found masters in "
+              + cluster.clusterType
+              + " cluster: "
+              + masters);
+    }
+  }
+
+  /**
+   * In dedicated mode a node's processes, instance type and device info are resolved from its
+   * dedicatedTo, and a node without one is silently handled as a tserver.
+   */
+  public static void checkDedicatedToIsSet(Cluster cluster, Collection<NodeDetails> nodes) {
+    if (!cluster.hasDedicatedNodes()) {
+      return;
+    }
+    List<String> missing =
+        nodes.stream()
+            .filter(n -> n.dedicatedTo == null && n.state != NodeState.ToBeRemoved)
+            .map(n -> n.nodeName != null ? n.nodeName : "nodeIdx " + n.nodeIdx)
+            .sorted()
+            .collect(Collectors.toList());
+    if (!missing.isEmpty()) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          "dedicatedTo must be set for every node of a dedicated cluster, missing for " + missing);
+    }
+  }
+
   /**
    * Check to confirm the following after each configure call: - node AZs and placement AZs match. -
    * instance type of all nodes matches. - each node has a unique name. Replicas are placed
@@ -2204,6 +2264,8 @@ public class PlacementInfoUtil {
    * @param nodes The nodes in this cluster.
    */
   public static void finalSanityCheckConfigure(Cluster cluster, Collection<NodeDetails> nodes) {
+    checkDedicatedToIsSet(cluster, nodes);
+    checkNoMastersOutsidePrimary(cluster, nodes);
     PlacementInfo placementInfo = cluster.getOverallPlacement();
     Map<UUID, Integer> placementAZToNodeMap = getAzUuidToNumNodes(placementInfo);
     Map<UUID, Integer> nodesAZToNodeMap = getAzUuidToNumNodes(nodes, true);
@@ -2294,7 +2356,7 @@ public class PlacementInfoUtil {
             .filter(n -> n.placementUuid.equals(cluster.uuid))
             .collect(Collectors.toSet());
     if (cluster.userIntent.dedicatedNodes) {
-      if (universe != null && isDedicatedModeChanged(cluster, clusterNodes)) {
+      if (universe != null && isSwitchingToDedicated(universe, cluster, clusterNodes)) {
         // Mark current masters to ToStop.
         for (NodeDetails clusterNode : clusterNodes) {
           if (clusterNode.isMaster) {
@@ -2476,10 +2538,11 @@ public class PlacementInfoUtil {
         throw new IllegalStateException(
             "Cluster for " + templateNode.nodeName + " node is not found");
       }
-      if (templateNode.dedicatedTo != null && cluster.userIntent.dedicatedNodes) {
-        if (templateNode.dedicatedTo == ServerType.TSERVER) {
+      ServerType dedicatedTo = cluster.getDedicatedTo(templateNode);
+      if (dedicatedTo != null) {
+        if (dedicatedTo == ServerType.TSERVER) {
           newNode.isTserver = true;
-        } else if (templateNode.dedicatedTo == ServerType.MASTER) {
+        } else if (dedicatedTo == ServerType.MASTER) {
           newNode.isMaster = true;
         }
       } else {

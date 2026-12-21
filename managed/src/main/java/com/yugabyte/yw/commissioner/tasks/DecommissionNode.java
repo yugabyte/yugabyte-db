@@ -54,11 +54,11 @@ public class DecommissionNode extends EditUniverseTaskBase {
       currentNode.validateActionOnState(NodeActionType.DECOMMISSION);
       Cluster nodeCluster =
           universe.getUniverseDetails().getClusterByUuid(currentNode.placementUuid);
+      ServerType dedicatedTo = nodeCluster.getDedicatedTo(currentNode);
       long numNodesToCheck =
           universe.getNodes().stream()
-              .filter(n -> nodeCluster.uuid.equals(currentNode.placementUuid))
-              .filter(
-                  n -> currentNode.dedicatedTo == null || n.dedicatedTo == currentNode.dedicatedTo)
+              .filter(n -> nodeCluster.uuid.equals(n.placementUuid))
+              .filter(n -> dedicatedTo == null || nodeCluster.getDedicatedTo(n) == dedicatedTo)
               .count();
       if (numNodesToCheck <= nodeCluster.userIntent.replicationFactor) {
         throw new PlatformServiceException(

@@ -6,6 +6,7 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.yugabyte.yw.cloud.PublicCloudConstants;
 import com.yugabyte.yw.commissioner.Common;
+import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
@@ -121,10 +122,12 @@ public class ResizeNodeParams extends UpgradeWithGFlags {
       UserIntent newUserIntent = cluster.userIntent;
       Util.validateSpecificationsIfPresent(
           newUserIntent.dedicatedNodes, newUserIntent.providerSpecifications, true);
-      UserIntent currentUserIntent =
-          universe.getUniverseDetails().getClusterByUuid(cluster.uuid).userIntent;
+      Cluster currentCluster = universe.getUniverseDetails().getClusterByUuid(cluster.uuid);
+      UserIntent currentUserIntent = currentCluster.userIntent;
+      // Resize picks each node's instance type and disk from its dedicatedTo.
+      PlacementInfoUtil.checkDedicatedToIsSet(currentCluster, nodesInCluster);
       String masterDeviceInfoError =
-          getDedicatedMasterDeviceInfoErasedError(currentUserIntent, newUserIntent);
+          getDedicatedMasterDeviceInfoErasedError(currentCluster, newUserIntent);
       if (masterDeviceInfoError != null) {
         throw new PlatformServiceException(Status.BAD_REQUEST, masterDeviceInfoError);
       }
@@ -151,11 +154,11 @@ public class ResizeNodeParams extends UpgradeWithGFlags {
 
   /** Dedicated universes must keep masterDeviceInfo once set. */
   private static String getDedicatedMasterDeviceInfoErasedError(
-      UserIntent currentUserIntent, UserIntent newUserIntent) {
+      Cluster currentCluster, UserIntent newUserIntent) {
 
-    if (currentUserIntent != null
-        && currentUserIntent.dedicatedNodes
-        && currentUserIntent.masterDeviceInfo != null
+    if (currentCluster != null
+        && currentCluster.hasDedicatedNodes()
+        && currentCluster.userIntent.masterDeviceInfo != null
         && (newUserIntent != null && newUserIntent.masterDeviceInfo == null)) {
       return "Cannot clear masterDeviceInfo for a dedicated nodes universe";
     }
@@ -232,11 +235,14 @@ public class ResizeNodeParams extends UpgradeWithGFlags {
     if (currentUserIntent == null || newUserIntent == null) {
       return "Should have both intents, but got: " + currentUserIntent + ", " + newUserIntent;
     }
-    if (currentUserIntent.dedicatedNodes != newUserIntent.dedicatedNodes) {
+    Cluster currentCluster = universe.getUniverseDetails().getClusterByUuid(clusterUUID);
+    // Read replicas ignore dedicatedNodes, so flipping it there changes nothing.
+    boolean isPrimary = currentCluster != null && currentCluster.clusterType == ClusterType.PRIMARY;
+    if (isPrimary && currentUserIntent.dedicatedNodes != newUserIntent.dedicatedNodes) {
       return "Smart resize is not possible if is dedicated mode changed";
     }
     String masterDeviceInfoError =
-        getDedicatedMasterDeviceInfoErasedError(currentUserIntent, newUserIntent);
+        getDedicatedMasterDeviceInfoErasedError(currentCluster, newUserIntent);
     if (masterDeviceInfoError != null) {
       return masterDeviceInfoError;
     }

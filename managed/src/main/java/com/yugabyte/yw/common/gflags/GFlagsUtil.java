@@ -380,7 +380,11 @@ public class GFlagsUtil {
 
     boolean useSecondaryIp = isUseSecondaryIP(universe, node, cloudEnabled);
 
-    if (node.dedicatedTo != null) {
+    // A read replica node only ever runs a tserver, so it counts as dedicated.
+    Cluster nodeCluster = universe.getCluster(node.placementUuid);
+    if (nodeCluster != null
+        && (nodeCluster.clusterType != UniverseDefinitionTaskParams.ClusterType.PRIMARY
+            || nodeCluster.getDedicatedTo(node) != null)) {
       extra_gflags.put(
           DEFAULT_MEMORY_LIMIT_TO_RAM_RATIO, DEFAULT_MAX_MEMORY_USAGE_RATIO_FOR_DEDICATED);
     }

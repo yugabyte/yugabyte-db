@@ -484,6 +484,25 @@ public class ResizeNodeTest extends UpgradeTaskTest {
   }
 
   @Test
+  public void testResizeDedicatedNodesWithoutDedicatedToFails() {
+    Universe universe =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              u.getUniverseDetails().getPrimaryCluster().userIntent.dedicatedNodes = true;
+              u.getUniverseDetails().nodeDetailsSet.forEach(n -> n.dedicatedTo = null);
+            });
+    ResizeNodeParams taskParams = createResizeParams();
+    taskParams.clusters = universe.getUniverseDetails().clusters;
+    PlatformServiceException thrown =
+        assertThrows(
+            PlatformServiceException.class, () -> taskParams.verifyParams(universe, true));
+    assertTrue(
+        thrown.getMessage(),
+        thrown.getMessage().contains("dedicatedTo must be set for every node"));
+  }
+
+  @Test
   public void testOciInstanceTypeChangeRequiresSingleDataVolume() {
     Provider oci = ociProvider();
     String currentType = "VM.Standard.E2.2";
