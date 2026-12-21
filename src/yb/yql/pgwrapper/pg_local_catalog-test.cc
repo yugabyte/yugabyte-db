@@ -2256,12 +2256,15 @@ class PgLocalCatalogApplyTest : public PgLocalCatalogCopyTest {
   // Sends a push directly to the copy tserver.
   Result<PushResponsePB> PushToCopy(
       const OpId& from_op_id, const OpId& to_op_id, bool reseed_required = false,
-      int64_t leader_term = -1) {
-    auto proxy =
-        cluster_->GetTServerProxy<tserver::LocalCatalogServiceProxy>(kCopyTsIndex);
+      int64_t leader_term = -1, size_t ts_idx = kCopyTsIndex,
+      HybridTime safe_time = HybridTime::kInvalid) {
+    auto proxy = cluster_->GetTServerProxy<tserver::LocalCatalogServiceProxy>(ts_idx);
     tserver::PushCatalogChangesRequestPB req;
     from_op_id.ToPB(req.mutable_from_op_id());
     to_op_id.ToPB(req.mutable_to_op_id());
+    if (safe_time.is_valid()) {
+      req.set_safe_time(safe_time.ToUint64());
+    }
     if (reseed_required) {
       req.set_reseed_required(true);
     }
@@ -2413,6 +2416,23 @@ TEST_F(PgLocalCatalogApplyTest, GapReturnedWhenFromMismatch) {
       ASSERT_RESULT(PushToCopy(OpId(p.term, p.index + 5), OpId(p.term, p.index + 10)));
   ASSERT_EQ(resp.code(), PushResponsePB::GAP);
   ASSERT_EQ(OpId::FromPB(resp.applied_op_id()), p);
+}
+
+// A batch from behind the copy's position that ends at it, as two releases built from the same
+// position send, is answered GAP, and its later safe time holds for the copy.
+TEST_F(PgLocalCatalogApplyTest, BatchEndingAtPositionAdvancesSafeTime) {
+  const auto p = ASSERT_RESULT(CatchUp());
+  ASSERT_GT(p.index, 0);
+  const auto safe_time = Copy().safe_time();
+  ASSERT_TRUE(safe_time.is_valid());
+  const auto later = safe_time.AddSeconds(1);
+  const auto resp = ASSERT_RESULT(PushToCopy(
+      OpId(p.term, p.index - 1), p, /* reseed_required= */ false, /* leader_term= */ -1,
+      kCopyTsIndex, later));
+  ASSERT_EQ(resp.code(), PushResponsePB::GAP) << resp.ShortDebugString();
+  ASSERT_EQ(OpId::FromPB(resp.applied_op_id()), p);
+  ASSERT_EQ(Copy().applied_op_id(), p);
+  ASSERT_EQ(Copy().safe_time(), later);
 }
 
 TEST_F(PgLocalCatalogApplyTest, ReseedTriggersRebootstrap) {

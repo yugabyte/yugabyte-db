@@ -500,7 +500,21 @@ Status LocalCatalogCopy::ApplyPushOnApplier(
   // Batches are applied one at a time, so one that does not start at the position was overtaken,
   // or was built from a position the copy has not reached.
   if (from_op_id != applied_op_id_) {
+    // A batch that ends at the position carries only entries the copy holds, so its safe time
+    // holds for the copy.
+    bool advanced = false;
+    if (to_op_id == applied_op_id_ && req.has_safe_time()) {
+      const auto batch_safe_time = HybridTime(req.safe_time());
+      if (!safe_time_.is_valid() || batch_safe_time > safe_time_) {
+        SetSafeTime(batch_safe_time);
+        advanced = true;
+      }
+    }
     FillAnswer(PushCatalogChangesResponsePB::GAP, resp);
+    if (advanced) {
+      lock.unlock();
+      safe_time_cv_.notify_all();
+    }
     return Status::OK();
   }
 
