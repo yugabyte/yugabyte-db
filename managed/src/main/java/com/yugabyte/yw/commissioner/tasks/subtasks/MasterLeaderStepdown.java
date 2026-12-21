@@ -22,6 +22,7 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
@@ -58,68 +59,84 @@ public class MasterLeaderStepdown extends UniverseTaskBase {
 
   @Override
   public void run() {
-    // Get the master addresses.
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
     String nodeName = taskParams().nodeName;
+    String targetIp = null;
+    if (nodeName != null) {
+      NodeDetails node = universe.getNode(nodeName);
+      if (node == null) {
+        // A master pod added by the same edit has no node yet, so it is not the leader.
+        log.info("Node {} is not in the universe, no stepdown needed", nodeName);
+        return;
+      }
+      targetIp = node.cloudInfo == null ? null : node.cloudInfo.private_ip;
+      if (targetIp == null) {
+        throw new IllegalStateException("Node " + nodeName + " has no private IP");
+      }
+    }
 
     try (YBClientApi client = ybService.getUniverseClient(universe)) {
-      String nodeIp = null;
-      if (nodeName != null) {
-        NodeDetails node = universe.getNode(nodeName);
-        if (node == null) {
-          // A master pod added by the same edit has no node yet, so it is not the leader.
-          log.info("Node {} is not in the universe, no stepdown needed", nodeName);
-          return;
-        }
-        nodeIp = node.cloudInfo == null ? null : node.cloudInfo.private_ip;
-        if (nodeIp == null) {
-          throw new IllegalStateException("Node " + nodeName + " has no private IP");
-        }
-      }
-      final String targetIp = nodeIp;
-      String masterLeaderUUID = targetIp == null ? client.getLeaderMasterUUID() : null;
-      boolean result =
-          doWithConstTimeout(
-              DELAY_BETWEEN_RETRIES,
-              WAIT_FOR_LEADER_STEPDOWN_TIMEOUT_MS,
-              () -> {
-                try {
-                  if (targetIp != null) {
-                    // An unknown leader may still be the node's master, so wait for one.
-                    HostAndPort leader = client.getLeaderMasterHostAndPort();
-                    if (leader == null) {
-                      log.warn("No master leader found, retrying");
-                      return false;
-                    }
-                    // A retry may find that leadership has already moved off the node.
-                    if (!leader.getHost().equals(targetIp)) {
-                      log.info("Master on {} is not the leader, no stepdown needed", nodeName);
-                      return true;
-                    }
-                  }
-                  LeaderStepDownResponse leaderStepDown = client.masterLeaderStepDown();
-                  if (leaderStepDown.hasError()) {
-                    log.error(
-                        "Received {} message for leader stepdown", leaderStepDown.errorMessage());
-                    return false;
-                  }
-                  client.waitForMasterLeader(WAIT_FOR_MASTER_LEADER_TIMEOUT_MS);
-                  if (targetIp != null) {
-                    HostAndPort leader = client.getLeaderMasterHostAndPort();
-                    return leader != null && !leader.getHost().equals(targetIp);
-                  }
-                  String newLeaderUUID = client.getLeaderMasterUUID();
-                  return !Objects.equals(newLeaderUUID, masterLeaderUUID);
-                } catch (Exception e) {
-                  log.error("Received exception during stepdown", e);
-                  return false;
-                }
-              });
-      if (!result) {
+      Supplier<Boolean> attempt =
+          targetIp == null ? stepDownLeader(client) : stepDownLeaderOn(client, nodeName, targetIp);
+      if (!doWithConstTimeout(
+          DELAY_BETWEEN_RETRIES, WAIT_FOR_LEADER_STEPDOWN_TIMEOUT_MS, attempt)) {
         throw new PlatformServiceException(INTERNAL_SERVER_ERROR, "Failed to do leader stepdown");
       }
     } catch (Exception e) {
       Throwables.propagate(e);
     }
+  }
+
+  /** Steps down whichever master leads, until the leader changes. */
+  private Supplier<Boolean> stepDownLeader(YBClientApi client) throws Exception {
+    String masterLeaderUUID = client.getLeaderMasterUUID();
+    return () -> {
+      try {
+        if (!stepDown(client)) {
+          return false;
+        }
+        return !Objects.equals(client.getLeaderMasterUUID(), masterLeaderUUID);
+      } catch (Exception e) {
+        log.error("Received exception during stepdown", e);
+        return false;
+      }
+    };
+  }
+
+  /** Steps down while the master at targetIp leads, until a leader is seen elsewhere. */
+  private Supplier<Boolean> stepDownLeaderOn(YBClientApi client, String nodeName, String targetIp) {
+    return () -> {
+      try {
+        HostAndPort leader = client.getLeaderMasterHostAndPort();
+        if (leader == null) {
+          // An unknown leader may still be the node's master, so wait for one.
+          log.warn("No master leader found, retrying");
+          return false;
+        }
+        // A retry may find that leadership has already moved off the node.
+        if (!leader.getHost().equals(targetIp)) {
+          log.info("Master on {} is not the leader, no stepdown needed", nodeName);
+          return true;
+        }
+        if (!stepDown(client)) {
+          return false;
+        }
+        leader = client.getLeaderMasterHostAndPort();
+        return leader != null && !leader.getHost().equals(targetIp);
+      } catch (Exception e) {
+        log.error("Received exception during stepdown", e);
+        return false;
+      }
+    };
+  }
+
+  private boolean stepDown(YBClientApi client) throws Exception {
+    LeaderStepDownResponse leaderStepDown = client.masterLeaderStepDown();
+    if (leaderStepDown.hasError()) {
+      log.error("Received {} message for leader stepdown", leaderStepDown.errorMessage());
+      return false;
+    }
+    client.waitForMasterLeader(WAIT_FOR_MASTER_LEADER_TIMEOUT_MS);
+    return true;
   }
 }
