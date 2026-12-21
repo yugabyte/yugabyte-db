@@ -17,7 +17,6 @@ extern "C" {
 
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "yb/server/clockbound_clock.h"
@@ -219,16 +218,7 @@ class ClockboundClock : public PhysicalClock {
     // 1. clockbound_ctx is not thread safe.
     // 2. Return value of clockbound_now is not thread safe.
     auto num_ctxs = ctxs_.size();
-#if defined(__APPLE__)
-    int ctx_index = static_cast<int>(
-        std::hash<std::thread::id>()(std::this_thread::get_id()) % num_ctxs);
-#else
-    int ctx_index = sched_getcpu();
-    if (ctx_index < 0) {
-      ctx_index = static_cast<int>(
-          std::hash<std::thread::id>()(std::this_thread::get_id()) % num_ctxs);
-    }
-#endif
+    auto ctx_index = base::CurrentCpuShardIndex(num_ctxs);
     for (size_t i = 0;; i++) {
       auto &padded_ctx = ctxs_[(ctx_index + i) % num_ctxs];
       std::unique_lock<std::mutex> lock(padded_ctx.mutex, std::defer_lock);

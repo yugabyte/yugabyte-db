@@ -253,7 +253,7 @@ TEST_F(VectorLSMDeletionMapTest, SortedDeletionsOfChunks) {
     });
     auto reader = std::make_shared<SortedDeletionsReader>(std::move(deletions));
     ASSERT_OK(AppendDeletions(*reader, all_deletions));
-    lookup.Add(std::move(reader));
+    lookup.Add(std::move(reader), HybridTime::kInvalid);
   }
   SortDeletions(all_deletions);
   ASSERT_EQ(AsString(all_deletions), AsString(ToList(expected)));

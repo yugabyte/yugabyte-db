@@ -38,6 +38,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Scanner;
+import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.slf4j.Logger;
@@ -73,7 +74,8 @@ public class BaseYsqlConnMgr extends BaseMiniClusterTest {
   private static final long WAIT_FOR_PG_AFTER_CLUSTER_START_TIMEOUT_MS =
       30000 * BuildTypeUtil.nonSanitizerVsSanitizer(1, 3);
   private boolean warmup_random_mode = true;
-  private boolean ysql_conn_mgr_superuser_sticky = false;
+  private static final boolean SUPERUSER_STICKY_DEFAULT = false;
+  private static boolean ysql_conn_mgr_superuser_sticky = SUPERUSER_STICKY_DEFAULT;
 
   protected static final String DISABLE_TEST_WITH_ASAN =
         "Test is not working correctly with asan build";
@@ -131,6 +133,44 @@ public class BaseYsqlConnMgr extends BaseMiniClusterTest {
 
   protected ConnectionBuilder getConnectionBuilder() {
     return new ConnectionBuilder(miniCluster).withUser(DEFAULT_PG_USER);
+  }
+
+  /**
+   * Waits until the master's LISTEN/NOTIFY bootstrap has created its publication in yb_system and
+   * no tserver's /rpcz lists a backend on yb_system (the bootstrap's or this poll's). A backend
+   * leaves /rpcz in its exit path shortly before it frees its postgres connection slot. Polls via
+   * the postgres endpoint to avoid creating a connection manager pool.
+   */
+  protected void waitForListenNotifyBootstrap() throws Exception {
+    TestUtils.waitFor(() -> {
+      // A failed connect or query means yb_system is not up yet.
+      try (Connection c = getConnectionBuilder().withDatabase("yb_system")
+              .withConnectionEndpoint(ConnectionEndpoint.POSTGRES).connect();
+          Statement s = c.createStatement()) {
+        return s.executeQuery("SELECT 1 FROM pg_publication"
+            + " WHERE pubname = 'pg_yb_notifications_publication'").next();
+      } catch (Exception e) {
+        return false;
+      }
+    }, 60000);
+    // Reading /rpcz opens no backend.
+    TestUtils.waitFor(() -> !hasYbSystemBackends(), 60000);
+  }
+
+  private boolean hasYbSystemBackends() throws Exception {
+    for (MiniYBDaemon ts : miniCluster.getTabletServers().values()) {
+      URL url = new URL(String.format("http://%s:%d/rpcz", ts.getLocalhostIP(),
+                                      ts.getPgsqlWebPort()));
+      try (Scanner scanner = new Scanner(url.openConnection().getInputStream())) {
+        for (JsonElement e : JsonParser.parseString(scanner.useDelimiter("\\A").next())
+                 .getAsJsonObject().getAsJsonArray("connections")) {
+          JsonElement db = e.getAsJsonObject().get("db_name");
+          if (db != null && "yb_system".equals(db.getAsString()))
+            return true;
+        }
+      }
+    }
+    return false;
   }
 
   protected WireConn.Builder rawConnBuilder() {
@@ -223,6 +263,16 @@ public class BaseYsqlConnMgr extends BaseMiniClusterTest {
     waitForProperShutdown();
     createMiniCluster();
     waitForDatabaseToStart();
+  }
+
+  /*
+   * The restart helpers customize the cluster that the base class otherwise reuses across test
+   * methods, partly through this static. Reset it so the next method's recreated cluster gets
+   * the default; otherwise its results depend on which method ran before it.
+   */
+  @After
+  public void resetClusterCustomizations() {
+    ysql_conn_mgr_superuser_sticky = SUPERUSER_STICKY_DEFAULT;
   }
 
   protected JsonObject getConnectionStats() throws IOException {

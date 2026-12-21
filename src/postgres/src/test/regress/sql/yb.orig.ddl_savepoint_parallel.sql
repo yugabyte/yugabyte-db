@@ -7,9 +7,10 @@
 -- whose schedule turns DDL savepoint support off (#33497).
 --
 SET yb_enable_cbo = on;
-SET force_parallel_mode = on;
+SET debug_parallel_query = on;
 SET parallel_setup_cost = 0;
 SET parallel_tuple_cost = 0;
+SET yb_parallel_setup_cost_per_relation = 0;
 SET min_parallel_table_scan_size = 0;
 SET yb_parallel_range_rows = 1;
 
@@ -48,4 +49,4 @@ SELECT COUNT(*) FROM ddl_sp_par WHERE c = 'g';
 ROLLBACK;
 
 DROP TABLE ddl_sp_par;
-RESET force_parallel_mode;
+RESET debug_parallel_query;

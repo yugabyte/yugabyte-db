@@ -1,0 +1,581 @@
+{
+  "Hyperdisk_Balanced": {
+    "by_name": {
+      "a3-edgegpu-8g": {"iops": 160000, "throughput": 4800, "unit": "MiB/s"},
+      "a3-highgpu-1g": {"iops": 120000, "throughput": 1800, "unit": "MiB/s"},
+      "a3-highgpu-2g": {"iops": 160000, "throughput": 2400, "unit": "MiB/s"},
+      "a3-highgpu-4g": {"iops": 160000, "throughput": 4800, "unit": "MiB/s"},
+      "a3-highgpu-8g": {"iops": 160000, "throughput": 4800, "unit": "MiB/s"},
+      "a3-megagpu-8g": {"iops": 160000, "throughput": 4800, "unit": "MiB/s"},
+      "a3-ultragpu-8g": {"iops": 320000, "throughput": 10000, "unit": "MiB/s"},
+      "a4-highgpu-8g": {"iops": 320000, "throughput": 10000, "unit": "MiB/s"},
+      "a4x-highgpu-4g": {"iops": 320000, "throughput": 10000, "unit": "MiB/s"},
+      "a4x-maxgpu-4g-metal": {"iops": 320000, "throughput": 12500, "unit": "MiB/s"},
+      "a5x-highgpu-4g-metal": {"iops": 640000, "throughput": 16000, "unit": "MiB/s"},
+      "ct6e-standard-1t": {"iops": 75000, "throughput": 1200, "unit": "MiB/s"},
+      "ct6e-standard-4t": {"iops": 160000, "throughput": 2400, "unit": "MiB/s"},
+      "ct6e-standard-8t": {"iops": 160000, "throughput": 2400, "unit": "MiB/s"},
+      "g4-standard-12": {"iops": 50000, "throughput": 800, "unit": "MiB/s"},
+      "g4-standard-192": {"iops": 240000, "throughput": 4800, "unit": "MiB/s"},
+      "g4-standard-24": {"iops": 75000, "throughput": 1200, "unit": "MiB/s"},
+      "g4-standard-384": {"iops": 320000, "throughput": 10000, "unit": "MiB/s"},
+      "g4-standard-48": {"iops": 75000, "throughput": 1600, "unit": "MiB/s"},
+      "g4-standard-6": {"iops": 50000, "throughput": 400, "unit": "MiB/s"},
+      "g4-standard-96": {"iops": 160000, "throughput": 2800, "unit": "MiB/s"},
+      "h3-standard-88": {"iops": 15000, "throughput": 240, "unit": "MiB/s"},
+      "m1-megamem-96": {"iops": 100000, "throughput": 4000, "unit": "MiB/s"},
+      "m1-ultramem-160": {"iops": 100000, "throughput": 4000, "unit": "MiB/s"},
+      "m1-ultramem-40": {"iops": 60000, "throughput": 1200, "unit": "MiB/s"},
+      "m1-ultramem-80": {"iops": 100000, "throughput": 2400, "unit": "MiB/s"},
+      "tpu7x-standard-4t": {"iops": 320000, "throughput": 6000, "unit": "MiB/s"},
+      "x4-1440-24t-metal": {"iops": 160000, "throughput": 4800, "unit": "MiB/s"},
+      "x4-1920-32t-metal": {"iops": 160000, "throughput": 4800, "unit": "MiB/s"}
+    },
+    "cluster_director": {
+      "by_name": {},
+      "metal": {
+        "z4m": [
+          {
+            "min_vcpus": 192,
+            "max_vcpus": 192,
+            "iops": 320000,
+            "throughput": 12500,
+            "unit": "MiB/s"
+          }
+        ]
+      },
+      "vcpu": {
+        "z4m": [
+          {
+            "min_vcpus": 192,
+            "max_vcpus": 192,
+            "iops": 320000,
+            "throughput": 12500,
+            "unit": "MiB/s"
+          }
+        ]
+      }
+    },
+    "metal": {
+      "c3": [
+        {"min_vcpus": 192, "max_vcpus": 192, "iops": 160000, "throughput": 10000, "unit": "MiB/s"}
+      ],
+      "c4": [
+        {"min_vcpus": 288, "max_vcpus": 288, "iops": 320000, "throughput": 12500, "unit": "MiB/s"}
+      ],
+      "c4a": [
+        {"min_vcpus": 96, "max_vcpus": 96, "iops": 240000, "throughput": 5000, "unit": "MiB/s"}
+      ],
+      "c4d": [
+        {"min_vcpus": 384, "max_vcpus": 384, "iops": 320000, "throughput": 10000, "unit": "MiB/s"}
+      ],
+      "x4": [
+        {"min_vcpus": 480, "max_vcpus": 480, "iops": 160000, "throughput": 4800, "unit": "MiB/s"},
+        {"min_vcpus": 960, "max_vcpus": 960, "iops": 160000, "throughput": 4800, "unit": "MiB/s"}
+      ],
+      "x5": [
+        {"min_vcpus": 688, "max_vcpus": 688, "iops": 640000, "throughput": 20000, "unit": "MiB/s"},
+        {
+          "min_vcpus": 1376,
+          "max_vcpus": 1376,
+          "iops": 640000,
+          "throughput": 20000,
+          "unit": "MiB/s"
+        },
+        {
+          "min_vcpus": 2064,
+          "max_vcpus": 2064,
+          "iops": 640000,
+          "throughput": 20000,
+          "unit": "MiB/s"
+        }
+      ],
+      "z3": [
+        {"min_vcpus": 192, "max_vcpus": 192, "iops": 160000, "throughput": 4800, "unit": "MiB/s"}
+      ],
+      "z4d": [
+        {"min_vcpus": 384, "max_vcpus": 384, "iops": 640000, "throughput": 25000, "unit": "MiB/s"}
+      ],
+      "z4m": [
+        {"min_vcpus": 192, "max_vcpus": 192, "iops": 320000, "throughput": 12500, "unit": "MiB/s"}
+      ]
+    },
+    "vcpu": {
+      "c3": [
+        {"min_vcpus": 4, "max_vcpus": 4, "iops": 25000, "throughput": 400, "unit": "MiB/s"},
+        {"min_vcpus": 8, "max_vcpus": 8, "iops": 50000, "throughput": 800, "unit": "MiB/s"},
+        {"min_vcpus": 22, "max_vcpus": 22, "iops": 120000, "throughput": 1800, "unit": "MiB/s"},
+        {"min_vcpus": 44, "max_vcpus": 44, "iops": 160000, "throughput": 2400, "unit": "MiB/s"},
+        {"min_vcpus": 88, "max_vcpus": 88, "iops": 160000, "throughput": 4800, "unit": "MiB/s"},
+        {"min_vcpus": 176, "max_vcpus": 176, "iops": 160000, "throughput": 10000, "unit": "MiB/s"}
+      ],
+      "c3d": [
+        {"min_vcpus": 4, "max_vcpus": 4, "iops": 25000, "throughput": 400, "unit": "MiB/s"},
+        {"min_vcpus": 8, "max_vcpus": 8, "iops": 50000, "throughput": 800, "unit": "MiB/s"},
+        {"min_vcpus": 16, "max_vcpus": 16, "iops": 75000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 30, "max_vcpus": 30, "iops": 75000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 60, "max_vcpus": 60, "iops": 160000, "throughput": 2400, "unit": "MiB/s"},
+        {"min_vcpus": 90, "max_vcpus": 90, "iops": 160000, "throughput": 2400, "unit": "MiB/s"},
+        {"min_vcpus": 180, "max_vcpus": 180, "iops": 160000, "throughput": 2400, "unit": "MiB/s"},
+        {"min_vcpus": 360, "max_vcpus": 360, "iops": 160000, "throughput": 2400, "unit": "MiB/s"}
+      ],
+      "c4": [
+        {"min_vcpus": 2, "max_vcpus": 2, "iops": 50000, "throughput": 400, "unit": "MiB/s"},
+        {"min_vcpus": 4, "max_vcpus": 4, "iops": 50000, "throughput": 400, "unit": "MiB/s"},
+        {"min_vcpus": 8, "max_vcpus": 8, "iops": 50000, "throughput": 800, "unit": "MiB/s"},
+        {"min_vcpus": 16, "max_vcpus": 16, "iops": 100000, "throughput": 1600, "unit": "MiB/s"},
+        {"min_vcpus": 24, "max_vcpus": 24, "iops": 100000, "throughput": 1600, "unit": "MiB/s"},
+        {"min_vcpus": 32, "max_vcpus": 32, "iops": 100000, "throughput": 1600, "unit": "MiB/s"},
+        {"min_vcpus": 48, "max_vcpus": 48, "iops": 160000, "throughput": 2400, "unit": "MiB/s"},
+        {"min_vcpus": 96, "max_vcpus": 96, "iops": 240000, "throughput": 4800, "unit": "MiB/s"},
+        {"min_vcpus": 144, "max_vcpus": 144, "iops": 240000, "throughput": 6250, "unit": "MiB/s"},
+        {"min_vcpus": 192, "max_vcpus": 192, "iops": 320000, "throughput": 10000, "unit": "MiB/s"},
+        {"min_vcpus": 288, "max_vcpus": 288, "iops": 320000, "throughput": 12500, "unit": "MiB/s"}
+      ],
+      "c4a": [
+        {"min_vcpus": 1, "max_vcpus": 1, "iops": 25000, "throughput": 400, "unit": "MiB/s"},
+        {"min_vcpus": 2, "max_vcpus": 2, "iops": 50000, "throughput": 800, "unit": "MiB/s"},
+        {"min_vcpus": 4, "max_vcpus": 4, "iops": 50000, "throughput": 800, "unit": "MiB/s"},
+        {"min_vcpus": 8, "max_vcpus": 8, "iops": 50000, "throughput": 1000, "unit": "MiB/s"},
+        {"min_vcpus": 16, "max_vcpus": 16, "iops": 80000, "throughput": 1600, "unit": "MiB/s"},
+        {"min_vcpus": 32, "max_vcpus": 32, "iops": 120000, "throughput": 2400, "unit": "MiB/s"},
+        {"min_vcpus": 48, "max_vcpus": 48, "iops": 160000, "throughput": 3300, "unit": "MiB/s"},
+        {"min_vcpus": 64, "max_vcpus": 64, "iops": 240000, "throughput": 4400, "unit": "MiB/s"},
+        {"min_vcpus": 72, "max_vcpus": 72, "iops": 240000, "throughput": 5000, "unit": "MiB/s"}
+      ],
+      "c4d": [
+        {"min_vcpus": 2, "max_vcpus": 2, "iops": 22500, "throughput": 400, "unit": "MiB/s"},
+        {"min_vcpus": 4, "max_vcpus": 4, "iops": 50000, "throughput": 400, "unit": "MiB/s"},
+        {"min_vcpus": 8, "max_vcpus": 8, "iops": 50000, "throughput": 800, "unit": "MiB/s"},
+        {"min_vcpus": 16, "max_vcpus": 16, "iops": 75000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 32, "max_vcpus": 32, "iops": 75000, "throughput": 1600, "unit": "MiB/s"},
+        {"min_vcpus": 48, "max_vcpus": 48, "iops": 75000, "throughput": 1600, "unit": "MiB/s"},
+        {"min_vcpus": 64, "max_vcpus": 64, "iops": 160000, "throughput": 2400, "unit": "MiB/s"},
+        {"min_vcpus": 96, "max_vcpus": 96, "iops": 160000, "throughput": 3125, "unit": "MiB/s"},
+        {"min_vcpus": 192, "max_vcpus": 192, "iops": 240000, "throughput": 4800, "unit": "MiB/s"},
+        {"min_vcpus": 384, "max_vcpus": 384, "iops": 320000, "throughput": 10000, "unit": "MiB/s"}
+      ],
+      "c4n": [
+        {"min_vcpus": 2, "max_vcpus": 2, "iops": 50000, "throughput": 800, "unit": "MiB/s"},
+        {"min_vcpus": 4, "max_vcpus": 4, "iops": 50000, "throughput": 800, "unit": "MiB/s"},
+        {"min_vcpus": 8, "max_vcpus": 8, "iops": 100000, "throughput": 1600, "unit": "MiB/s"},
+        {"min_vcpus": 16, "max_vcpus": 16, "iops": 150000, "throughput": 2800, "unit": "MiB/s"},
+        {"min_vcpus": 24, "max_vcpus": 24, "iops": 180000, "throughput": 3200, "unit": "MiB/s"},
+        {"min_vcpus": 48, "max_vcpus": 48, "iops": 280000, "throughput": 6250, "unit": "MiB/s"},
+        {"min_vcpus": 96, "max_vcpus": 96, "iops": 320000, "throughput": 10000, "unit": "MiB/s"},
+        {"min_vcpus": 192, "max_vcpus": 192, "iops": 640000, "throughput": 20000, "unit": "MiB/s"}
+      ],
+      "h4d": [
+        {"min_vcpus": 192, "max_vcpus": 192, "iops": 15000, "throughput": 240, "unit": "MiB/s"}
+      ],
+      "m2": [
+        {"min_vcpus": 208, "max_vcpus": 208, "iops": 100000, "throughput": 2400, "unit": "MiB/s"},
+        {"min_vcpus": 416, "max_vcpus": 416, "iops": 100000, "throughput": 4000, "unit": "MiB/s"}
+      ],
+      "m3": [
+        {"min_vcpus": 32, "max_vcpus": 32, "iops": 160000, "throughput": 2400, "unit": "MiB/s"},
+        {"min_vcpus": 64, "max_vcpus": 64, "iops": 160000, "throughput": 4800, "unit": "MiB/s"},
+        {"min_vcpus": 128, "max_vcpus": 128, "iops": 160000, "throughput": 4800, "unit": "MiB/s"}
+      ],
+      "m4": [
+        {"min_vcpus": 2, "max_vcpus": 2, "iops": 25000, "throughput": 200, "unit": "MiB/s"},
+        {"min_vcpus": 4, "max_vcpus": 4, "iops": 40000, "throughput": 400, "unit": "MiB/s"},
+        {"min_vcpus": 8, "max_vcpus": 8, "iops": 80000, "throughput": 800, "unit": "MiB/s"},
+        {"min_vcpus": 16, "max_vcpus": 16, "iops": 100000, "throughput": 1600, "unit": "MiB/s"},
+        {"min_vcpus": 28, "max_vcpus": 28, "iops": 100000, "throughput": 1600, "unit": "MiB/s"},
+        {"min_vcpus": 32, "max_vcpus": 32, "iops": 120000, "throughput": 1800, "unit": "MiB/s"},
+        {"min_vcpus": 56, "max_vcpus": 56, "iops": 160000, "throughput": 3125, "unit": "MiB/s"},
+        {"min_vcpus": 64, "max_vcpus": 64, "iops": 180000, "throughput": 3600, "unit": "MiB/s"},
+        {"min_vcpus": 112, "max_vcpus": 112, "iops": 240000, "throughput": 5000, "unit": "MiB/s"},
+        {"min_vcpus": 224, "max_vcpus": 224, "iops": 320000, "throughput": 10000, "unit": "MiB/s"}
+      ],
+      "m4n": [
+        {"min_vcpus": 2, "max_vcpus": 2, "iops": 50000, "throughput": 800, "unit": "MiB/s"},
+        {"min_vcpus": 4, "max_vcpus": 4, "iops": 50000, "throughput": 800, "unit": "MiB/s"},
+        {"min_vcpus": 8, "max_vcpus": 8, "iops": 100000, "throughput": 900, "unit": "MiB/s"},
+        {"min_vcpus": 16, "max_vcpus": 16, "iops": 120000, "throughput": 1800, "unit": "MiB/s"},
+        {"min_vcpus": 28, "max_vcpus": 28, "iops": 125000, "throughput": 3125, "unit": "MiB/s"},
+        {"min_vcpus": 32, "max_vcpus": 32, "iops": 144000, "throughput": 3600, "unit": "MiB/s"},
+        {"min_vcpus": 56, "max_vcpus": 56, "iops": 200000, "throughput": 6250, "unit": "MiB/s"},
+        {"min_vcpus": 64, "max_vcpus": 64, "iops": 280000, "throughput": 7200, "unit": "MiB/s"},
+        {"min_vcpus": 112, "max_vcpus": 112, "iops": 320000, "throughput": 10000, "unit": "MiB/s"},
+        {"min_vcpus": 224, "max_vcpus": 224, "iops": 640000, "throughput": 20000, "unit": "MiB/s"}
+      ],
+      "n4": [
+        {"min_vcpus": 2, "max_vcpus": 2, "iops": 30000, "throughput": 240, "unit": "MiB/s"},
+        {"min_vcpus": 4, "max_vcpus": 4, "iops": 30000, "throughput": 240, "unit": "MiB/s"},
+        {"min_vcpus": 6, "max_vcpus": 6, "iops": 30000, "throughput": 240, "unit": "MiB/s"},
+        {"min_vcpus": 8, "max_vcpus": 8, "iops": 30000, "throughput": 480, "unit": "MiB/s"},
+        {"min_vcpus": 10, "max_vcpus": 14, "iops": 30000, "throughput": 480, "unit": "MiB/s"},
+        {"min_vcpus": 16, "max_vcpus": 16, "iops": 80000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 18, "max_vcpus": 30, "iops": 80000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 32, "max_vcpus": 32, "iops": 100000, "throughput": 1600, "unit": "MiB/s"},
+        {"min_vcpus": 34, "max_vcpus": 46, "iops": 100000, "throughput": 1600, "unit": "MiB/s"},
+        {"min_vcpus": 48, "max_vcpus": 48, "iops": 160000, "throughput": 2400, "unit": "MiB/s"},
+        {"min_vcpus": 50, "max_vcpus": 62, "iops": 160000, "throughput": 2400, "unit": "MiB/s"},
+        {"min_vcpus": 64, "max_vcpus": 64, "iops": 160000, "throughput": 2400, "unit": "MiB/s"},
+        {"min_vcpus": 66, "max_vcpus": 78, "iops": 160000, "throughput": 2400, "unit": "MiB/s"},
+        {"min_vcpus": 80, "max_vcpus": 80, "iops": 160000, "throughput": 2400, "unit": "MiB/s"}
+      ],
+      "n4a": [
+        {"min_vcpus": 1, "max_vcpus": 1, "iops": 15000, "throughput": 240, "unit": "MiB/s"},
+        {"min_vcpus": 2, "max_vcpus": 2, "iops": 30000, "throughput": 240, "unit": "MiB/s"},
+        {"min_vcpus": 3, "max_vcpus": 3, "iops": 30000, "throughput": 240, "unit": "MiB/s"},
+        {"min_vcpus": 4, "max_vcpus": 4, "iops": 30000, "throughput": 240, "unit": "MiB/s"},
+        {"min_vcpus": 5, "max_vcpus": 7, "iops": 30000, "throughput": 240, "unit": "MiB/s"},
+        {"min_vcpus": 8, "max_vcpus": 8, "iops": 30000, "throughput": 480, "unit": "MiB/s"},
+        {"min_vcpus": 9, "max_vcpus": 15, "iops": 30000, "throughput": 480, "unit": "MiB/s"},
+        {"min_vcpus": 16, "max_vcpus": 16, "iops": 80000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 17, "max_vcpus": 31, "iops": 80000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 32, "max_vcpus": 32, "iops": 100000, "throughput": 1600, "unit": "MiB/s"},
+        {"min_vcpus": 33, "max_vcpus": 47, "iops": 100000, "throughput": 1600, "unit": "MiB/s"},
+        {"min_vcpus": 48, "max_vcpus": 48, "iops": 160000, "throughput": 2400, "unit": "MiB/s"},
+        {"min_vcpus": 49, "max_vcpus": 63, "iops": 160000, "throughput": 2400, "unit": "MiB/s"},
+        {"min_vcpus": 64, "max_vcpus": 64, "iops": 160000, "throughput": 2400, "unit": "MiB/s"}
+      ],
+      "n4d": [
+        {"min_vcpus": 2, "max_vcpus": 2, "iops": 30000, "throughput": 240, "unit": "MiB/s"},
+        {"min_vcpus": 4, "max_vcpus": 4, "iops": 30000, "throughput": 240, "unit": "MiB/s"},
+        {"min_vcpus": 8, "max_vcpus": 8, "iops": 30000, "throughput": 480, "unit": "MiB/s"},
+        {"min_vcpus": 16, "max_vcpus": 16, "iops": 80000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 32, "max_vcpus": 32, "iops": 100000, "throughput": 1600, "unit": "MiB/s"},
+        {"min_vcpus": 48, "max_vcpus": 48, "iops": 160000, "throughput": 2400, "unit": "MiB/s"},
+        {"min_vcpus": 64, "max_vcpus": 64, "iops": 160000, "throughput": 2400, "unit": "MiB/s"},
+        {"min_vcpus": 80, "max_vcpus": 80, "iops": 160000, "throughput": 2400, "unit": "MiB/s"},
+        {"min_vcpus": 96, "max_vcpus": 96, "iops": 160000, "throughput": 2400, "unit": "MiB/s"}
+      ],
+      "z3": [
+        {"min_vcpus": 8, "max_vcpus": 8, "iops": 50000, "throughput": 800, "unit": "MiB/s"},
+        {"min_vcpus": 14, "max_vcpus": 14, "iops": 100000, "throughput": 1600, "unit": "MiB/s"},
+        {"min_vcpus": 16, "max_vcpus": 16, "iops": 100000, "throughput": 1600, "unit": "MiB/s"},
+        {"min_vcpus": 22, "max_vcpus": 22, "iops": 120000, "throughput": 1800, "unit": "MiB/s"},
+        {"min_vcpus": 32, "max_vcpus": 32, "iops": 160000, "throughput": 2400, "unit": "MiB/s"},
+        {"min_vcpus": 44, "max_vcpus": 44, "iops": 160000, "throughput": 2400, "unit": "MiB/s"},
+        {"min_vcpus": 88, "max_vcpus": 88, "iops": 160000, "throughput": 4800, "unit": "MiB/s"},
+        {"min_vcpus": 176, "max_vcpus": 176, "iops": 160000, "throughput": 4800, "unit": "MiB/s"}
+      ],
+      "z4d": [
+        {"min_vcpus": 8, "max_vcpus": 8, "iops": 50000, "throughput": 800, "unit": "MiB/s"},
+        {"min_vcpus": 16, "max_vcpus": 16, "iops": 75000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 32, "max_vcpus": 32, "iops": 100000, "throughput": 2100, "unit": "MiB/s"},
+        {"min_vcpus": 48, "max_vcpus": 48, "iops": 125000, "throughput": 3200, "unit": "MiB/s"},
+        {"min_vcpus": 64, "max_vcpus": 64, "iops": 160000, "throughput": 4200, "unit": "MiB/s"},
+        {"min_vcpus": 96, "max_vcpus": 96, "iops": 160000, "throughput": 6250, "unit": "MiB/s"},
+        {"min_vcpus": 192, "max_vcpus": 192, "iops": 320000, "throughput": 12500, "unit": "MiB/s"},
+        {"min_vcpus": 384, "max_vcpus": 384, "iops": 640000, "throughput": 25000, "unit": "MiB/s"}
+      ],
+      "z4m": [
+        {"min_vcpus": 16, "max_vcpus": 16, "iops": 75000, "throughput": 1600, "unit": "MiB/s"},
+        {"min_vcpus": 32, "max_vcpus": 32, "iops": 100000, "throughput": 2100, "unit": "MiB/s"},
+        {"min_vcpus": 48, "max_vcpus": 48, "iops": 125000, "throughput": 3125, "unit": "MiB/s"},
+        {"min_vcpus": 192, "max_vcpus": 192, "iops": 320000, "throughput": 12500, "unit": "MiB/s"}
+      ]
+    }
+  },
+  "Hyperdisk_Extreme": {
+    "by_name": {
+      "a3-edgegpu-8g": {"iops": 400000, "throughput": 8000, "unit": "MiB/s"},
+      "a3-highgpu-4g": {"iops": 350000, "throughput": 5000, "unit": "MiB/s"},
+      "a3-highgpu-8g": {"iops": 400000, "throughput": 8000, "unit": "MiB/s"},
+      "a3-megagpu-8g": {"iops": 400000, "throughput": 8000, "unit": "MiB/s"},
+      "a3-ultragpu-8g": {"iops": 500000, "throughput": 10000, "unit": "MiB/s"},
+      "a4-highgpu-8g": {"iops": 500000, "throughput": 10000, "unit": "MiB/s"},
+      "a4x-highgpu-4g": {"iops": 500000, "throughput": 12500, "unit": "MiB/s"},
+      "a4x-maxgpu-4g-metal": {"iops": 500000, "throughput": 12500, "unit": "MiB/s"},
+      "a5x-highgpu-4g-metal": {"iops": 2000000, "throughput": 16000, "unit": "MiB/s"},
+      "g4-standard-192": {"iops": 350000, "throughput": 5000, "unit": "MiB/s"},
+      "g4-standard-384": {"iops": 500000, "throughput": 10000, "unit": "MiB/s"},
+      "g4-standard-96": {"iops": 350000, "throughput": 5000, "unit": "MiB/s"},
+      "x4-1440-24t-metal": {"iops": 400000, "throughput": 10000, "unit": "MiB/s"},
+      "x4-1920-32t-metal": {"iops": 400000, "throughput": 10000, "unit": "MiB/s"}
+    },
+    "cluster_director": {
+      "by_name": {},
+      "metal": {
+        "z4m": [
+          {
+            "min_vcpus": 192,
+            "max_vcpus": 192,
+            "iops": 500000,
+            "throughput": 12500,
+            "unit": "MiB/s"
+          }
+        ]
+      },
+      "vcpu": {
+        "z4m": [
+          {
+            "min_vcpus": 192,
+            "max_vcpus": 192,
+            "iops": 500000,
+            "throughput": 12500,
+            "unit": "MiB/s"
+          }
+        ]
+      }
+    },
+    "metal": {
+      "c3": [
+        {"min_vcpus": 192, "max_vcpus": 192, "iops": 500000, "throughput": 10000, "unit": "MiB/s"}
+      ],
+      "c4": [
+        {"min_vcpus": 288, "max_vcpus": 288, "iops": 500000, "throughput": 10000, "unit": "MiB/s"}
+      ],
+      "c4a": [
+        {"min_vcpus": 96, "max_vcpus": 96, "iops": 350000, "throughput": 5000, "unit": "MiB/s"}
+      ],
+      "c4d": [
+        {"min_vcpus": 384, "max_vcpus": 384, "iops": 500000, "throughput": 10000, "unit": "MiB/s"}
+      ],
+      "x4": [
+        {"min_vcpus": 480, "max_vcpus": 480, "iops": 400000, "throughput": 10000, "unit": "MiB/s"},
+        {"min_vcpus": 960, "max_vcpus": 960, "iops": 400000, "throughput": 10000, "unit": "MiB/s"}
+      ],
+      "x5": [
+        {"min_vcpus": 688, "max_vcpus": 688, "iops": 1000000, "throughput": 25000, "unit": "MiB/s"},
+        {
+          "min_vcpus": 1376,
+          "max_vcpus": 1376,
+          "iops": 1000000,
+          "throughput": 25000,
+          "unit": "MiB/s"
+        },
+        {
+          "min_vcpus": 2064,
+          "max_vcpus": 2064,
+          "iops": 1000000,
+          "throughput": 25000,
+          "unit": "MiB/s"
+        }
+      ],
+      "z3": [
+        {"min_vcpus": 192, "max_vcpus": 192, "iops": 500000, "throughput": 10000, "unit": "MiB/s"}
+      ],
+      "z4d": [
+        {"min_vcpus": 384, "max_vcpus": 384, "iops": 1000000, "throughput": 25000, "unit": "MiB/s"}
+      ],
+      "z4m": [
+        {"min_vcpus": 192, "max_vcpus": 192, "iops": 500000, "throughput": 12500, "unit": "MiB/s"}
+      ]
+    },
+    "vcpu": {
+      "c3": [
+        {"min_vcpus": 88, "max_vcpus": 88, "iops": 350000, "throughput": 5000, "unit": "MiB/s"},
+        {"min_vcpus": 176, "max_vcpus": 176, "iops": 500000, "throughput": 10000, "unit": "MiB/s"}
+      ],
+      "c3d": [
+        {"min_vcpus": 60, "max_vcpus": 60, "iops": 350000, "throughput": 5000, "unit": "MiB/s"},
+        {"min_vcpus": 90, "max_vcpus": 90, "iops": 350000, "throughput": 5000, "unit": "MiB/s"},
+        {"min_vcpus": 180, "max_vcpus": 180, "iops": 350000, "throughput": 5000, "unit": "MiB/s"},
+        {"min_vcpus": 360, "max_vcpus": 360, "iops": 350000, "throughput": 5000, "unit": "MiB/s"}
+      ],
+      "c4": [
+        {"min_vcpus": 96, "max_vcpus": 96, "iops": 350000, "throughput": 5000, "unit": "MiB/s"},
+        {"min_vcpus": 144, "max_vcpus": 144, "iops": 350000, "throughput": 5000, "unit": "MiB/s"},
+        {"min_vcpus": 192, "max_vcpus": 192, "iops": 500000, "throughput": 10000, "unit": "MiB/s"},
+        {"min_vcpus": 288, "max_vcpus": 288, "iops": 500000, "throughput": 10000, "unit": "MiB/s"}
+      ],
+      "c4a": [
+        {"min_vcpus": 64, "max_vcpus": 64, "iops": 350000, "throughput": 5000, "unit": "MiB/s"},
+        {"min_vcpus": 72, "max_vcpus": 72, "iops": 350000, "throughput": 5000, "unit": "MiB/s"}
+      ],
+      "c4d": [
+        {"min_vcpus": 64, "max_vcpus": 64, "iops": 350000, "throughput": 5000, "unit": "MiB/s"},
+        {"min_vcpus": 96, "max_vcpus": 96, "iops": 350000, "throughput": 5000, "unit": "MiB/s"},
+        {"min_vcpus": 192, "max_vcpus": 192, "iops": 350000, "throughput": 5000, "unit": "MiB/s"},
+        {"min_vcpus": 384, "max_vcpus": 384, "iops": 500000, "throughput": 10000, "unit": "MiB/s"}
+      ],
+      "c4n": [
+        {"min_vcpus": 2, "max_vcpus": 2, "iops": 80000, "throughput": 1000, "unit": "MiB/s"},
+        {"min_vcpus": 4, "max_vcpus": 4, "iops": 100000, "throughput": 1000, "unit": "MiB/s"},
+        {"min_vcpus": 8, "max_vcpus": 8, "iops": 120000, "throughput": 1800, "unit": "MiB/s"},
+        {"min_vcpus": 16, "max_vcpus": 16, "iops": 160000, "throughput": 3000, "unit": "MiB/s"},
+        {"min_vcpus": 24, "max_vcpus": 24, "iops": 240000, "throughput": 4000, "unit": "MiB/s"},
+        {"min_vcpus": 48, "max_vcpus": 48, "iops": 380000, "throughput": 8000, "unit": "MiB/s"},
+        {"min_vcpus": 96, "max_vcpus": 96, "iops": 500000, "throughput": 12500, "unit": "MiB/s"},
+        {"min_vcpus": 192, "max_vcpus": 192, "iops": 1000000, "throughput": 25000, "unit": "MiB/s"}
+      ],
+      "m2": [
+        {"min_vcpus": 208, "max_vcpus": 208, "iops": 100000, "throughput": 3815, "unit": "MiB/s"},
+        {"min_vcpus": 416, "max_vcpus": 416, "iops": 100000, "throughput": 3815, "unit": "MiB/s"}
+      ],
+      "m3": [
+        {"min_vcpus": 64, "max_vcpus": 64, "iops": 350000, "throughput": 5000, "unit": "MiB/s"},
+        {"min_vcpus": 128, "max_vcpus": 128, "iops": 450000, "throughput": 6870, "unit": "MiB/s"}
+      ],
+      "m4": [
+        {"min_vcpus": 64, "max_vcpus": 64, "iops": 200000, "throughput": 3600, "unit": "MiB/s"},
+        {"min_vcpus": 112, "max_vcpus": 112, "iops": 350000, "throughput": 5000, "unit": "MiB/s"},
+        {"min_vcpus": 224, "max_vcpus": 224, "iops": 500000, "throughput": 10000, "unit": "MiB/s"}
+      ],
+      "m4n": [
+        {"min_vcpus": 2, "max_vcpus": 2, "iops": 80000, "throughput": 1000, "unit": "MiB/s"},
+        {"min_vcpus": 4, "max_vcpus": 4, "iops": 100000, "throughput": 1000, "unit": "MiB/s"},
+        {"min_vcpus": 8, "max_vcpus": 8, "iops": 120000, "throughput": 1600, "unit": "MiB/s"},
+        {"min_vcpus": 16, "max_vcpus": 16, "iops": 160000, "throughput": 3000, "unit": "MiB/s"},
+        {"min_vcpus": 28, "max_vcpus": 28, "iops": 280000, "throughput": 5000, "unit": "MiB/s"},
+        {"min_vcpus": 32, "max_vcpus": 32, "iops": 320000, "throughput": 6000, "unit": "MiB/s"},
+        {"min_vcpus": 56, "max_vcpus": 56, "iops": 400000, "throughput": 10000, "unit": "MiB/s"},
+        {"min_vcpus": 64, "max_vcpus": 64, "iops": 420000, "throughput": 11500, "unit": "MiB/s"},
+        {"min_vcpus": 112, "max_vcpus": 112, "iops": 500000, "throughput": 12500, "unit": "MiB/s"},
+        {"min_vcpus": 224, "max_vcpus": 224, "iops": 1000000, "throughput": 25000, "unit": "MiB/s"}
+      ],
+      "n2": [
+        {"min_vcpus": 80, "max_vcpus": 80, "iops": 160000, "throughput": 5000, "unit": "MiB/s"},
+        {"min_vcpus": 96, "max_vcpus": 96, "iops": 160000, "throughput": 5000, "unit": "MiB/s"},
+        {"min_vcpus": 128, "max_vcpus": 128, "iops": 160000, "throughput": 5000, "unit": "MiB/s"}
+      ],
+      "z3": [
+        {"min_vcpus": 88, "max_vcpus": 88, "iops": 350000, "throughput": 5000, "unit": "MiB/s"},
+        {"min_vcpus": 176, "max_vcpus": 176, "iops": 350000, "throughput": 5000, "unit": "MiB/s"}
+      ],
+      "z4d": [
+        {"min_vcpus": 64, "max_vcpus": 64, "iops": 200000, "throughput": 5000, "unit": "MiB/s"},
+        {"min_vcpus": 96, "max_vcpus": 96, "iops": 250000, "throughput": 6250, "unit": "MiB/s"},
+        {"min_vcpus": 192, "max_vcpus": 192, "iops": 500000, "throughput": 12500, "unit": "MiB/s"},
+        {"min_vcpus": 384, "max_vcpus": 384, "iops": 1000000, "throughput": 25000, "unit": "MiB/s"}
+      ],
+      "z4m": [
+        {"min_vcpus": 48, "max_vcpus": 48, "iops": 125000, "throughput": 3125, "unit": "MiB/s"},
+        {"min_vcpus": 192, "max_vcpus": 192, "iops": 500000, "throughput": 12500, "unit": "MiB/s"}
+      ]
+    }
+  },
+  "Persistent": {
+    "by_name": {
+      "a2-highgpu-1g": {"iops": 15000, "throughput": 800, "unit": "MiB/s"},
+      "a2-highgpu-2g": {"iops": 25000, "throughput": 1200, "unit": "MiB/s"},
+      "a2-highgpu-4g": {"iops": 60000, "throughput": 1200, "unit": "MiB/s"},
+      "a2-highgpu-8g": {"iops": 100000, "throughput": 1200, "unit": "MiB/s"},
+      "a2-megagpu-16g": {"iops": 100000, "throughput": 1200, "unit": "MiB/s"},
+      "a2-ultragpu-1g": {"iops": 15000, "throughput": 800, "unit": "MiB/s"},
+      "a2-ultragpu-2g": {"iops": 25000, "throughput": 1200, "unit": "MiB/s"},
+      "a2-ultragpu-4g": {"iops": 60000, "throughput": 1200, "unit": "MiB/s"},
+      "a2-ultragpu-8g": {"iops": 100000, "throughput": 1200, "unit": "MiB/s"},
+      "a3-edgegpu-8g": {"iops": 80000, "throughput": 1200, "unit": "MB/s"},
+      "a3-highgpu-1g": {"iops": 15000, "throughput": 1200, "unit": "MB/s"},
+      "a3-highgpu-2g": {"iops": 30000, "throughput": 1200, "unit": "MB/s"},
+      "a3-highgpu-4g": {"iops": 60000, "throughput": 1200, "unit": "MB/s"},
+      "a3-highgpu-8g": {"iops": 80000, "throughput": 1200, "unit": "MB/s"},
+      "a3-megagpu-8g": {"iops": 80000, "throughput": 1200, "unit": "MB/s"},
+      "e2-medium": {"iops": 10000, "throughput": 200, "unit": "MiB/s"},
+      "g2-standard-12": {"iops": 15000, "throughput": 800, "unit": "MiB/s"},
+      "g2-standard-16": {"iops": 25000, "throughput": 1200, "unit": "MiB/s"},
+      "g2-standard-24": {"iops": 25000, "throughput": 1200, "unit": "MiB/s"},
+      "g2-standard-32": {"iops": 60000, "throughput": 1200, "unit": "MiB/s"},
+      "g2-standard-4": {"iops": 15000, "throughput": 240, "unit": "MiB/s"},
+      "g2-standard-48": {"iops": 60000, "throughput": 1200, "unit": "MiB/s"},
+      "g2-standard-8": {"iops": 15000, "throughput": 800, "unit": "MiB/s"},
+      "g2-standard-96": {"iops": 100000, "throughput": 1200, "unit": "MiB/s"},
+      "m1-megamem-96": {"iops": 100000, "throughput": 1200, "unit": "MiB/s"},
+      "m1-ultramem-160": {"iops": 70000, "throughput": 1200, "unit": "MiB/s"},
+      "m1-ultramem-40": {"iops": 60000, "throughput": 1200, "unit": "MiB/s"},
+      "m1-ultramem-80": {"iops": 70000, "throughput": 1200, "unit": "MiB/s"},
+      "m2-hypermem-416": {"iops": 40000, "throughput": 1200, "unit": "MiB/s"},
+      "m2-megamem-416": {"iops": 40000, "throughput": 1200, "unit": "MiB/s"},
+      "m2-ultramem-208": {"iops": 40000, "throughput": 1200, "unit": "MiB/s"},
+      "m2-ultramem-416": {"iops": 40000, "throughput": 1200, "unit": "MiB/s"},
+      "m3-megamem-128": {"iops": 80000, "throughput": 1200, "unit": "MiB/s"},
+      "m3-megamem-64": {"iops": 40000, "throughput": 1200, "unit": "MiB/s"},
+      "m3-ultramem-128": {"iops": 80000, "throughput": 1200, "unit": "MiB/s"},
+      "m3-ultramem-32": {"iops": 40000, "throughput": 1200, "unit": "MiB/s"},
+      "m3-ultramem-64": {"iops": 40000, "throughput": 1200, "unit": "MiB/s"}
+    },
+    "cluster_director": {
+      "by_name": {},
+      "metal": {},
+      "vcpu": {}
+    },
+    "metal": {},
+    "vcpu": {
+      "c2": [
+        {"min_vcpus": 4, "max_vcpus": 4, "iops": 4000, "throughput": 240, "unit": "MiB/s"},
+        {"min_vcpus": 8, "max_vcpus": 8, "iops": 4000, "throughput": 240, "unit": "MiB/s"},
+        {"min_vcpus": 16, "max_vcpus": 16, "iops": 4000, "throughput": 480, "unit": "MiB/s"},
+        {"min_vcpus": 30, "max_vcpus": 30, "iops": 8000, "throughput": 480, "unit": "MiB/s"},
+        {"min_vcpus": 60, "max_vcpus": 60, "iops": 15000, "throughput": 800, "unit": "MiB/s"}
+      ],
+      "c2d": [
+        {"min_vcpus": 2, "max_vcpus": 2, "iops": 4080, "throughput": 245, "unit": "MiB/s"},
+        {"min_vcpus": 4, "max_vcpus": 4, "iops": 4080, "throughput": 245, "unit": "MiB/s"},
+        {"min_vcpus": 8, "max_vcpus": 8, "iops": 4080, "throughput": 245, "unit": "MiB/s"},
+        {"min_vcpus": 16, "max_vcpus": 16, "iops": 4590, "throughput": 245, "unit": "MiB/s"},
+        {"min_vcpus": 32, "max_vcpus": 32, "iops": 8160, "throughput": 245, "unit": "MiB/s"},
+        {"min_vcpus": 56, "max_vcpus": 56, "iops": 8160, "throughput": 245, "unit": "MiB/s"},
+        {"min_vcpus": 112, "max_vcpus": 112, "iops": 15300, "throughput": 408, "unit": "MiB/s"}
+      ],
+      "c3": [
+        {"min_vcpus": 4, "max_vcpus": 4, "iops": 15000, "throughput": 240, "unit": "MiB/s"},
+        {"min_vcpus": 8, "max_vcpus": 8, "iops": 15000, "throughput": 240, "unit": "MiB/s"},
+        {"min_vcpus": 22, "max_vcpus": 22, "iops": 25000, "throughput": 800, "unit": "MiB/s"},
+        {"min_vcpus": 44, "max_vcpus": 44, "iops": 60000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 88, "max_vcpus": 88, "iops": 80000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 176, "max_vcpus": 176, "iops": 80000, "throughput": 1200, "unit": "MiB/s"}
+      ],
+      "c3d": [
+        {"min_vcpus": 4, "max_vcpus": 4, "iops": 15000, "throughput": 240, "unit": "MiB/s"},
+        {"min_vcpus": 8, "max_vcpus": 8, "iops": 15000, "throughput": 800, "unit": "MiB/s"},
+        {"min_vcpus": 16, "max_vcpus": 16, "iops": 25000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 30, "max_vcpus": 30, "iops": 60000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 60, "max_vcpus": 60, "iops": 80000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 90, "max_vcpus": 90, "iops": 80000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 180, "max_vcpus": 180, "iops": 80000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 360, "max_vcpus": 360, "iops": 80000, "throughput": 1200, "unit": "MiB/s"}
+      ],
+      "e2": [
+        {"min_vcpus": 2, "max_vcpus": 7, "iops": 15000, "throughput": 240, "unit": "MiB/s"},
+        {"min_vcpus": 8, "max_vcpus": 15, "iops": 15000, "throughput": 800, "unit": "MiB/s"},
+        {"min_vcpus": 16, "max_vcpus": 31, "iops": 25000, "throughput": 1000, "unit": "MiB/s"},
+        {"min_vcpus": 32, "max_vcpus": null, "iops": 60000, "throughput": 1000, "unit": "MiB/s"}
+      ],
+      "n1": [
+        {"min_vcpus": 1, "max_vcpus": 1, "iops": 15000, "throughput": 204, "unit": "MiB/s"},
+        {"min_vcpus": 2, "max_vcpus": 7, "iops": 15000, "throughput": 240, "unit": "MiB/s"},
+        {"min_vcpus": 8, "max_vcpus": 15, "iops": 15000, "throughput": 800, "unit": "MiB/s"},
+        {"min_vcpus": 16, "max_vcpus": 31, "iops": 25000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 32, "max_vcpus": 63, "iops": 60000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 64, "max_vcpus": null, "iops": 100000, "throughput": 1200, "unit": "MiB/s"}
+      ],
+      "n2": [
+        {"min_vcpus": 2, "max_vcpus": 7, "iops": 15000, "throughput": 240, "unit": "MiB/s"},
+        {"min_vcpus": 8, "max_vcpus": 15, "iops": 15000, "throughput": 800, "unit": "MiB/s"},
+        {"min_vcpus": 16, "max_vcpus": 31, "iops": 25000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 32, "max_vcpus": 63, "iops": 60000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 64, "max_vcpus": null, "iops": 100000, "throughput": 1200, "unit": "MiB/s"}
+      ],
+      "n2d": [
+        {"min_vcpus": 2, "max_vcpus": 7, "iops": 15000, "throughput": 240, "unit": "MiB/s"},
+        {"min_vcpus": 8, "max_vcpus": 15, "iops": 15000, "throughput": 800, "unit": "MiB/s"},
+        {"min_vcpus": 16, "max_vcpus": 31, "iops": 25000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 32, "max_vcpus": 63, "iops": 60000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 64, "max_vcpus": null, "iops": 100000, "throughput": 1200, "unit": "MiB/s"}
+      ],
+      "t2a": [
+        {"min_vcpus": 1, "max_vcpus": 1, "iops": 20000, "throughput": 204, "unit": "MiB/s"},
+        {"min_vcpus": 2, "max_vcpus": 7, "iops": 20000, "throughput": 240, "unit": "MiB/s"},
+        {"min_vcpus": 8, "max_vcpus": 15, "iops": 25000, "throughput": 800, "unit": "MiB/s"},
+        {"min_vcpus": 16, "max_vcpus": 31, "iops": 25000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 32, "max_vcpus": 47, "iops": 60000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 48, "max_vcpus": 48, "iops": 80000, "throughput": 1800, "unit": "MiB/s"}
+      ],
+      "t2d": [
+        {"min_vcpus": 1, "max_vcpus": 1, "iops": 15000, "throughput": 204, "unit": "MiB/s"},
+        {"min_vcpus": 2, "max_vcpus": 7, "iops": 15000, "throughput": 240, "unit": "MiB/s"},
+        {"min_vcpus": 8, "max_vcpus": 15, "iops": 15000, "throughput": 800, "unit": "MiB/s"},
+        {"min_vcpus": 16, "max_vcpus": 31, "iops": 25000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 32, "max_vcpus": 60, "iops": 60000, "throughput": 1200, "unit": "MiB/s"}
+      ],
+      "z3": [
+        {"min_vcpus": 8, "max_vcpus": 14, "iops": 15000, "throughput": 240, "unit": "MiB/s"},
+        {"min_vcpus": 22, "max_vcpus": 32, "iops": 25000, "throughput": 800, "unit": "MiB/s"},
+        {"min_vcpus": 44, "max_vcpus": 44, "iops": 60000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 88, "max_vcpus": 88, "iops": 80000, "throughput": 1200, "unit": "MiB/s"},
+        {"min_vcpus": 176, "max_vcpus": 176, "iops": 80000, "throughput": 1200, "unit": "MiB/s"}
+      ]
+    }
+  },
+  "sources": {
+    "hyperdisk": "https://cloud.google.com/compute/docs/disks/hyperdisk-perf-limits",
+    "persistent": "https://cloud.google.com/compute/docs/disks/performance"
+  }
+}

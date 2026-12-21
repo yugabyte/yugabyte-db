@@ -64,6 +64,7 @@ DECLARE_bool(ysql_enable_cdr_metadata);
 DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
 DECLARE_bool(yb_enable_read_committed_isolation);
 DECLARE_bool(TEST_vector_index_exact);
+DECLARE_bool(TEST_vector_index_insert_ineligible_vectors);
 DECLARE_double(TEST_transaction_ignore_applying_probability);
 DECLARE_int32(priority_thread_pool_size);
 DECLARE_int32(ysql_client_read_write_timeout_ms);
@@ -1096,6 +1097,70 @@ TEST_P(PgVectorIndexTest, CosineTinyVector) {
 
 TEST_P(PgVectorIndexTest, CosineHugeVector) {
   TestCosineExtremeVector(1e20);
+}
+
+// Cosine distance is not defined for a zero vector, the <=> operator returns NaN for it, which
+// sorts after any other distance. The index must not return such rows ahead of closer ones
+// (GH#37194).
+TEST_P(PgVectorIndexTest, CosineZeroVectors) {
+  distance_kind_ = vector_index::DistanceKind::kCosine;
+  auto conn = ASSERT_RESULT(MakeTable());
+  // Rows 1-3 are added to the index by backfill, rows 4-6 by the write path. Distances to the
+  // query vector: 0 for row 1, 0.29 for row 5, 0.55 for row 3 and 2 for row 6.
+  ASSERT_OK(conn.Execute(
+      "INSERT INTO test VALUES (1, '[1, 0, 0]'), (2, '[0, 0, 0]'), (3, '[1, 2, 0]')"));
+  ASSERT_OK(CreateIndex(conn));
+  // CREATE INDEX waits for the leaders only, while the checks below cover every replica.
+  ASSERT_OK(WaitAllReplicasAppliedLeaderCommitted(cluster_.get(), 30s * kTimeMultiplier));
+  ASSERT_OK(WaitForVectorIndexBackfills(
+      ListVectorIndexes(cluster_.get()).size(), "Replica backfills"));
+  ASSERT_OK(conn.Execute(
+      "INSERT INTO test VALUES (4, '[0, 0, 0]'), (5, '[1, 1, 0]'), (6, '[-1, 0, 0]')"));
+
+  auto query = [this, &conn](size_t limit) {
+    return conn.FetchAllAsString("SELECT id FROM test" + IndexQuerySuffix("[1, 0, 0]", limit));
+  };
+  ASSERT_EQ(ASSERT_RESULT(query(4)), "1; 5; 3; 6");
+  ASSERT_EQ(ASSERT_RESULT(query(10)), "1; 5; 3; 6");
+
+  // Rows with intents are read from the table, not from the index.
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("INSERT INTO test VALUES (7, '[0, 0, 0]')"));
+  ASSERT_EQ(ASSERT_RESULT(query(10)), "1; 5; 3; 6");
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+
+  ASSERT_OK(conn.Execute("UPDATE test SET embedding = '[0, 0, 0]' WHERE id = 1"));
+  ASSERT_OK(conn.Execute("UPDATE test SET embedding = '[1, 0, 0]' WHERE id = 2"));
+  ASSERT_OK(conn.Execute("DELETE FROM test WHERE id = 4"));
+  ASSERT_EQ(ASSERT_RESULT(query(10)), "2; 5; 3; 6");
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_EQ(ASSERT_RESULT(VectorIndexInconsistencies()), "");
+
+  // Indexes created before GH#37194 could get ineligible zero vectors, the check counts them.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_vector_index_insert_ineligible_vectors) = true;
+  ASSERT_OK(conn.Execute("INSERT INTO test VALUES (8, '[0, 0, 0]')"));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  // Followers should apply the row while the flag is still set.
+  ASSERT_OK(WaitAllReplicasAppliedLeaderCommitted(cluster_.get(), 30s * kTimeMultiplier));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_vector_index_insert_ineligible_vectors) = false;
+  size_t num_ineligible_vectors = 0;
+  for (const auto& check : ASSERT_RESULT(VerifyVectorIndexes())) {
+    ASSERT_EQ(check.result().inconsistencies_size(), 0) << check.ShortDebugString();
+    num_ineligible_vectors += check.result().num_ineligible_vectors();
+  }
+  // Every replica holds the vector.
+  ASSERT_EQ(num_ineligible_vectors, NumTabletServers());
+}
+
+// Unlike cosine, L2 distance is defined for a zero vector, so it is eligible for the index.
+TEST_P(PgVectorIndexTest, L2ZeroVectors) {
+  distance_kind_ = vector_index::DistanceKind::kL2Squared;
+  auto conn = ASSERT_RESULT(MakeIndex());
+  ASSERT_OK(conn.Execute(
+      "INSERT INTO test VALUES (1, '[1, 0, 0]'), (2, '[0, 0, 0]'), (3, '[0, 2, 0]')"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchAllAsString(
+      "SELECT id FROM test" + IndexQuerySuffix("[0.1, 0, 0]", 5))), "2; 1; 3");
+  ASSERT_EQ(ASSERT_RESULT(VectorIndexInconsistencies()), "");
 }
 
 TEST_P(PgVectorIndexTest, EfSearch) {

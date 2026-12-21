@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <type_traits>
@@ -86,6 +87,16 @@ YB_OVERRIDE_DISTANCE_RESULT_TYPE(int8_t, DistanceKind::kInnerProduct, int32_t);
 
 namespace distance {
 
+// 1 - cosine similarity from the sums of a*b, a*a and b*b: 0 for two zero vectors, 1 for one. The
+// norms are taken separately, since a2 * b2 overflows or underflows for huge or tiny vectors.
+template <class T>
+inline T CosineFromSums(T ab, T a2, T b2) {
+  if (a2 == 0 || b2 == 0) {
+    return a2 == b2 ? 0 : 1;
+  }
+  return 1 - ab / (std::sqrt(a2) * std::sqrt(b2));
+}
+
 // Reference implementations of distance functions. These are NOT optimized for performance.
 
 template<IndexableVectorType Vector>
@@ -131,19 +142,18 @@ inline auto DistanceCosine(
     a2 += ai * ai;
     b2 += bi * bi;
   }
-
-  DistanceResult result_if_zero[2][2];
-  result_if_zero[0][0] = 1 - ab / (std::sqrt(a2) * std::sqrt(b2));
-  result_if_zero[0][1] = result_if_zero[1][0] = 1;
-  result_if_zero[1][1] = 0;
-
-  return result_if_zero[a2 == 0][b2 == 0];
+  return CosineFromSums(ab, a2, b2);
 }
 
 }  // namespace distance
 
+template<IndexableVectorType Vector>
+bool IsZeroVector(const Vector& vector) {
+  return std::ranges::all_of(vector, [](auto coordinate) { return coordinate == 0; });
+}
+
 // Sums the squares in double, which holds the square of any float.
-template<class Vector>
+template<IndexableVectorType Vector>
 requires std::is_floating_point_v<typename Vector::value_type>
 double SquaredLength(const Vector& vector) {
   double result = 0;
