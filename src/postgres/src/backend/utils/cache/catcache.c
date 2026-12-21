@@ -2111,6 +2111,12 @@ YbSetAdditionalNegCacheIds(List *neg_cache_ids)
  *       (see `YbGetDdlMode` in pg_yb_utils.c).
  * Adding a new catalog here without verifying this is a correctness bug.
  *
+ * Never allowed (returns false regardless of the flags and lists below):
+ *   - pg_extension (EXTENSIONOID, EXTENSIONNAME):
+ *       binary_upgrade_create_empty_extension() inserts rows in a non-DDL
+ *       transaction that does not increment the catalog version, so a
+ *       negative entry in another backend would never be invalidated.
+ *
  * Always allowed (returns true):
  *   - pg_amop (AMOPOPID, AMOPSTRATEGY) and pg_amproc (AMPROCNUM):
  *       mutated only by CREATE/ALTER/DROP OPERATOR CLASS / FAMILY, all of
@@ -2155,11 +2161,15 @@ YbAllowNegativeCacheEntries(int cache_id,
 							Oid namespace_id,
 							bool implicit_prefetch_entries)
 {
+	/* See "Never allowed" above. */
+	if (cache_id == EXTENSIONOID || cache_id == EXTENSIONNAME)
+		return false;
+
 	/*
 	 * If yb_test_make_all_ddl_statements_incrementing or
 	 * yb_enable_negative_catcache_entries is true, negative cache entries
-	 * are always okay, because if a negative entry needs to be invalidated, the
-	 * catalog version will be incremented.
+	 * are okay for every other cache, because if a negative entry needs to be
+	 * invalidated, the catalog version will be incremented.
 	 */
 	if (yb_test_make_all_ddl_statements_incrementing ||
 		yb_enable_negative_catcache_entries)
