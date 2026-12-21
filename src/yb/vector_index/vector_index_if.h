@@ -117,7 +117,8 @@ using VectorTenantExtractor = std::function<Result<Slice>(Slice payload)>;
 struct SearchOptions {
   size_t max_num_results;
   size_t ef;
-  VectorFilter filter = [](const auto&, const auto&) { return true; };
+  // Null accepts every vector, and lets indexes skip reading the ids and payloads of candidates.
+  VectorFilter filter = nullptr;
   // Restricts the search to vectors of the tenant, see VectorTenantExtractor. Required by indexes
   // whose vectors belong to tenants, rejected by others.
   Slice tenant = Slice();
@@ -180,6 +181,12 @@ class VectorIndexWriterIf {
   // VectorDeletionsReaderIf. Only the indexes of mutable chunks take deletions.
   virtual void InsertDeletions(std::span<const VectorLSMDeletion> deletions) {
     LOG(DFATAL) << "Vector deletions are not supported";
+  }
+
+  // Takes deletions sorted by vector id, such as the ones a compaction keeps, without the hash map
+  // of InsertDeletions. The index must have no deletions yet, and must not be searched before.
+  virtual Status SetSortedDeletions(VectorLSMDeletionList deletions) {
+    return STATUS(NotSupported, "Vector deletions are not supported");
   }
 };
 

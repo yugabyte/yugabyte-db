@@ -44,6 +44,7 @@
 #include "yb/master/master_admin.proxy.h"
 #include "yb/master/master_admin.pb.h"
 #include "yb/master/master_client.pb.h"
+#include "yb/master/master_defaults.h"
 #include "yb/master/master_error.h"
 #include "yb/master/mini_master.h"
 #include "yb/master/sys_catalog_constants.h"
@@ -123,6 +124,8 @@ class PgIndexBackfillTest : public LibPqTestBase, public ::testing::WithParamInt
  public:
   void SetUp() override {
     LibPqTestBase::SetUp();
+    // pg_stat_progress_create_index is node-wide and the tests expect exactly their own rows.
+    ASSERT_OK(WaitForListenNotifyBootstrap());
     conn_ = std::make_unique<PGConn>(ASSERT_RESULT(ConnectToDB(kDatabaseName)));
   }
 
@@ -537,7 +540,6 @@ TEST_P(PgIndexBackfillTest, WaitForSplitsToComplete) {
   // backfill terminally.  Restore the production retention interval so the backfill read time
   // survives the compaction.
   ASSERT_OK(cluster_->SetFlagOnTServers("timestamp_history_retention_interval_sec", "900"));
-  constexpr int kTimeoutSec = 3;
   constexpr int kNumRows = 1000;
   // Use 1 tablet so we guarantee we have a middle key to split by.
   ASSERT_OK(conn_->ExecuteFormat("CREATE TABLE $0 (i int) SPLIT INTO 1 TABLETS", kTableName));
@@ -548,7 +550,10 @@ TEST_P(PgIndexBackfillTest, WaitForSplitsToComplete) {
   // Flush the data to generate SST files that can be split.
   const std::string table_id = ASSERT_RESULT(GetTableIdByTableName(
       client.get(), kDatabaseName, kTableName));
-  ASSERT_OK(client->FlushTables({table_id}, MonoDelta::FromSeconds(kTimeoutSec)));
+  // A replica whose apply lands in the regular DB after the admin flush switched its memtable
+  // defers the intents flush by intents_flush_max_delay_ms (2s), then forces a regular DB flush.
+  // The rest is headroom for that flush, which has stalled for an unexplained ~3s on that replica.
+  ASSERT_OK(client->FlushTables({table_id}, 10s * kTimeMultiplier));
 
   // Create a split that will not complete until we set the test flag to true.
   ASSERT_OK(cluster_->SetFlagOnTServers("TEST_pause_tserver_get_split_key", "true"));
@@ -1342,13 +1347,17 @@ class PgIndexBackfillAuth : public PgIndexBackfillTest {
  public:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
     PgIndexBackfillTest::UpdateMiniClusterOptions(options);
+    // SetUp waits for LISTEN/NOTIFY bootstrap by connecting to yb_system as postgres, so allow
+    // that connection. This test does not exercise the yb_system rule.
     options->extra_tserver_flags.push_back(Format(
         "--ysql_hba_conf="
         "host $0 all all md5,"
         "host $1 postgres all trust,"
-        "host $1 yugabyte all trust",
+        "host $1 yugabyte all trust,"
+        "host $2 postgres all trust",
         kAuthDbName,
-        kDatabaseName));
+        kDatabaseName,
+        master::kYbSystemDbName));
   }
 
   const std::string kAuthDbName = "authdb";
@@ -1382,11 +1391,14 @@ class PgIndexBackfillLocalTrust : public PgIndexBackfillTest {
  public:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
     PgIndexBackfillTest::UpdateMiniClusterOptions(options);
+    // The yb_system rule is not under test; see PgIndexBackfillAuth.
     options->extra_tserver_flags.push_back(Format(
         "--ysql_hba_conf="
         "host $0 all all trust,"
-        "local $0 all trust",
-        kDatabaseName));
+        "local $0 all trust,"
+        "host $1 postgres all trust",
+        kDatabaseName,
+        master::kYbSystemDbName));
   }
 };
 

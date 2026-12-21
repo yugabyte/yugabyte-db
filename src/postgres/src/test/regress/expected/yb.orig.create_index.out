@@ -342,7 +342,7 @@ EXPLAIN (COSTS OFF) SELECT t1.h, t1.r, t1.v1, t2.v1 FROM t1, t2 WHERE t1.h = t2.
                                                        QUERY PLAN                                                       
 ------------------------------------------------------------------------------------------------------------------------
  YB Batched Nested Loop Join
-   Join Filter: ((t1.h = t2.h) AND (t1.r = t2.r))
+   Join Filter: ((t2.h = t1.h) AND (t2.r = t1.r))
    ->  Seq Scan on t1
    ->  Index Scan using t2_pkey on t2
          Index Cond: (ROW(h, r) = ANY (ARRAY[ROW(t1.h, t1.r), ROW($1, $1025), ROW($2, $1026), ..., ROW($1023, $2047)]))
@@ -1799,3 +1799,102 @@ Index "public.Test_"_index_WITH_""_different'_'quotes' and spaces"
  col2   | integer | yes  | col2
 lsm, for table "public.Test Table"
 
+-- Index builds with a whole-row reference in the predicate or expressions
+-- (#35808). The dropped column must not be read.
+CREATE TABLE wholerow_tbl (k int PRIMARY KEY, v text, d int);
+ALTER TABLE wholerow_tbl DROP COLUMN d;
+INSERT INTO wholerow_tbl VALUES (1, 'a'), (2, NULL);
+CREATE INDEX wholerow_pred_idx ON wholerow_tbl (k) WHERE wholerow_tbl IS NOT NULL;
+CREATE INDEX wholerow_expr_idx ON wholerow_tbl ((wholerow_tbl IS NOT NULL));
+CREATE INDEX NONCONCURRENTLY wholerow_pred_nc_idx ON wholerow_tbl (v)
+    WHERE wholerow_tbl IS NOT NULL;
+-- The build pushes k > 0 down to DocDB as a scan filter and evaluates the
+-- whole predicate in the backend, which has to leave out k = 2.
+CREATE INDEX wholerow_mixed_idx ON wholerow_tbl (k)
+    WHERE k > 0 AND wholerow_tbl IS NOT NULL;
+SELECT indexrelid::regclass, indisvalid FROM pg_index
+    WHERE indrelid = 'wholerow_tbl'::regclass ORDER BY 1;
+      indexrelid      | indisvalid 
+----------------------+------------
+ wholerow_tbl_pkey    | t
+ wholerow_pred_idx    | t
+ wholerow_expr_idx    | t
+ wholerow_pred_nc_idx | t
+ wholerow_mixed_idx   | t
+(5 rows)
+
+-- Rows inserted after the build.
+INSERT INTO wholerow_tbl VALUES (3, 'c'), (4, NULL);
+SELECT yb_index_check('wholerow_pred_idx'::regclass);
+ yb_index_check 
+----------------
+(0 rows)
+
+SELECT yb_index_check('wholerow_expr_idx'::regclass);
+ yb_index_check 
+----------------
+(0 rows)
+
+SELECT yb_index_check('wholerow_pred_nc_idx'::regclass);
+ yb_index_check 
+----------------
+(0 rows)
+
+SELECT yb_index_check('wholerow_mixed_idx'::regclass);
+ yb_index_check 
+----------------
+(0 rows)
+
+EXPLAIN (COSTS OFF) /*+ IndexScan(wholerow_tbl wholerow_pred_idx) */
+SELECT k FROM wholerow_tbl WHERE wholerow_tbl IS NOT NULL ORDER BY k;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Sort
+   Sort Key: k
+   ->  Index Scan using wholerow_pred_idx on wholerow_tbl
+(3 rows)
+
+/*+ IndexScan(wholerow_tbl wholerow_pred_idx) */
+SELECT k FROM wholerow_tbl WHERE wholerow_tbl IS NOT NULL ORDER BY k;
+ k 
+---
+ 1
+ 3
+(2 rows)
+
+EXPLAIN (COSTS OFF) /*+ IndexScan(wholerow_tbl wholerow_expr_idx) */
+SELECT k FROM wholerow_tbl WHERE (wholerow_tbl IS NOT NULL) = false ORDER BY k;
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Sort
+   Sort Key: k
+   ->  Index Scan using wholerow_expr_idx on wholerow_tbl
+         Index Cond: ((wholerow_tbl.* IS NOT NULL) = false)
+(4 rows)
+
+/*+ IndexScan(wholerow_tbl wholerow_expr_idx) */
+SELECT k FROM wholerow_tbl WHERE (wholerow_tbl IS NOT NULL) = false ORDER BY k;
+ k 
+---
+ 2
+ 4
+(2 rows)
+
+EXPLAIN (COSTS OFF) /*+ IndexScan(wholerow_tbl wholerow_pred_nc_idx) */
+SELECT k, v FROM wholerow_tbl WHERE wholerow_tbl IS NOT NULL ORDER BY v;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ Sort
+   Sort Key: v
+   ->  Index Scan using wholerow_pred_nc_idx on wholerow_tbl
+(3 rows)
+
+/*+ IndexScan(wholerow_tbl wholerow_pred_nc_idx) */
+SELECT k, v FROM wholerow_tbl WHERE wholerow_tbl IS NOT NULL ORDER BY v;
+ k | v 
+---+---
+ 1 | a
+ 3 | c
+(2 rows)
+
+DROP TABLE wholerow_tbl;

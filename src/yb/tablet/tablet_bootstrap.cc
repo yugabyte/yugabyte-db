@@ -1860,7 +1860,9 @@ class TabletBootstrap {
     for (auto& vector_index : persistent_state.vector_indexes) {
       vector_index.op_id = std::max(vector_index.op_id, marker_op_id);
     }
-    replay_state_->UpdateCommittedOpId(marker_op_id);
+    // Not raising the committed op id: kept segments may hold uncommitted ops of an older term
+    // above the marker index, which compare below the marker. Replay must overwrite them first,
+    // then UpdateCommittedFromStored raises it.
     const HybridTime hybrid_time(marker.hybrid_time());
     replay_state_->max_committed_hybrid_time.MakeAtLeast(hybrid_time);
     UpdateClock(hybrid_time.ToUint64());

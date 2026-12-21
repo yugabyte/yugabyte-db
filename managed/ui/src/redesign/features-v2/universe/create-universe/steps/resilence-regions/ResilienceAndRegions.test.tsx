@@ -41,10 +41,9 @@ vi.mock('react-i18next', () => ({
   Trans: ({ children }: { children?: React.ReactNode }) => children ?? null
 }));
 
-// The flag is off in source; the multi-provider tests below need it on.
-vi.mock('../../helpers/providerConfigurations', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../helpers/providerConfigurations')>()),
-  ENABLE_MULTI_PROVIDER_CREATE: true
+// The multi-provider flag is a runtime config; the multi-provider tests below need it on.
+vi.mock('../../helpers/utils', () => ({
+  useRuntimeConfigValues: () => ({ enableMultiProviderUi: true, enablePrimaryRf9: false })
 }));
 
 vi.mock('@app/redesign/assets/map.svg', () => ({ default: () => null }));

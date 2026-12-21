@@ -11,6 +11,7 @@
 package com.yugabyte.yw.forms;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.typesafe.config.Config;
 import com.yugabyte.yw.cloud.UniverseResourceDetails;
 import com.yugabyte.yw.cloud.UniverseResourceDetails.Context;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase;
@@ -89,7 +90,8 @@ public class UniverseResp {
         rollMaxBatchSize,
         ybaSoftwareVersion,
         localInstanceAddress,
-        confGetter);
+        confGetter,
+        isPostgresPssCollected(confGetter.getUniverseConf(universe)));
   }
 
   public static List<UniverseResp> create(
@@ -102,11 +104,15 @@ public class UniverseResp {
     // Universe UUID to AllowedTasks object map.
     Map<UUID, AllowedTasks> allowedTasks = getAllowedTasksOnFailure(universeList);
     Map<UUID, RollMaxBatchSize> suggests = new HashMap<>();
+    Map<UUID, Boolean> pssCollected = new HashMap<>();
     universeList.forEach(
         u -> {
-          if (confGetter.getConfForScope(u, UniverseConfKeys.upgradeBatchRollEnabled)) {
+          // Each universe conf lookup queries the customer, so read every key from one lookup.
+          Config universeConf = confGetter.getUniverseConf(u);
+          if (universeConf.getBoolean(UniverseConfKeys.upgradeBatchRollEnabled.getKey())) {
             suggests.put(u.getUniverseUUID(), UpgradeTaskBase.getMaxNodesToRoll(u));
           }
+          pssCollected.put(u.getUniverseUUID(), isPostgresPssCollected(universeConf));
         });
 
     String ybaSoftwareVersion = currentYbaSoftwareVersion();
@@ -134,9 +140,16 @@ public class UniverseResp {
                   suggests.get(universe.getUniverseUUID()),
                   ybaSoftwareVersion,
                   localInstanceAddress,
-                  confGetter);
+                  confGetter,
+                  pssCollected.get(universe.getUniverseUUID()));
             })
         .collect(Collectors.toList());
+  }
+
+  // A negative interval disables PSS collection.
+  private static boolean isPostgresPssCollected(Config universeConf) {
+    return universeConf.getInt(UniverseConfKeys.healthPostgresPssCollectionIntervalSecs.getKey())
+        >= 0;
   }
 
   private static Map<UUID, UniverseResourceDetails> getPerProviderDetails(
@@ -311,6 +324,13 @@ public class UniverseResp {
   @YbaApi(visibility = YbaApi.YbaApiVisibility.PREVIEW, sinceYBAVersion = "2026.2.0.0")
   public final Map<UUID, UniverseResourceDetails> resourcesPerProvider;
 
+  @ApiModelProperty(
+      value =
+          "YbaApi Internal. Whether the health check collects PSS for the postgres processes of"
+              + " this universe")
+  @YbaApi(visibility = YbaApi.YbaApiVisibility.INTERNAL, sinceYBAVersion = "2026.2.0.0")
+  public final boolean postgresPssCollected;
+
   public UniverseResp(Universe entity) {
     this(
         entity,
@@ -338,6 +358,35 @@ public class UniverseResp {
       String platformVersion,
       String localInstanceAddress,
       RuntimeConfGetter confGetter) {
+    this(
+        entity,
+        customer,
+        taskUUID,
+        defaultProvider,
+        totalResources,
+        resourcesPerProvider,
+        allowedTasks,
+        rollMaxBatchSize,
+        platformVersion,
+        localInstanceAddress,
+        confGetter,
+        // Without a conf getter, keep the panels.
+        confGetter == null || isPostgresPssCollected(confGetter.getUniverseConf(entity)));
+  }
+
+  public UniverseResp(
+      Universe entity,
+      Customer customer,
+      UUID taskUUID,
+      Provider defaultProvider,
+      UniverseResourceDetails totalResources,
+      Map<UUID, UniverseResourceDetails> resourcesPerProvider,
+      AllowedTasks allowedTasks,
+      RollMaxBatchSize rollMaxBatchSize,
+      String platformVersion,
+      String localInstanceAddress,
+      RuntimeConfGetter confGetter,
+      boolean postgresPssCollected) {
     universeUUID = entity.getUniverseUUID();
     name = entity.getName();
     creationDate = entity.getCreationDate().toString();
@@ -373,6 +422,7 @@ public class UniverseResp {
     this.nodeExporterSidecarScraped =
         confGetter != null && KubernetesUtil.isNodeExporterSidecarEnabled(entity, confGetter);
     this.resourcesPerProvider = resourcesPerProvider;
+    this.postgresPssCollected = postgresPssCollected;
   }
 
   // TODO(UI folks): Remove this. This is redundant as it is already available in resources
