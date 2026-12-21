@@ -1502,6 +1502,31 @@ public class BackupHelperTest extends FakeDBApplication {
     assertEquals(GCS_AUDIENCE, gcpTargetOfferedToYba(aws).audience);
   }
 
+  /** An OCI provider's aws entry carries no audience YBA's own host identity can present. */
+  @Test
+  public void testYbaIgnoresTheAwsEntryOfAnOciProvider() {
+    Provider oci = ModelFactory.ociProvider(testCustomer);
+    OCICloudInfo info = CloudInfoInterface.get(oci);
+    info.enableFederatedIam = true;
+    info.ociIdentityDomainUrl = "https://idcs-abc123.identity.oraclecloud.com";
+    info.crossCloudFederationTargets =
+        List.of(
+            CrossCloudFederationTarget.of(
+                CloudType.aws, "oci-aud", "arn:aws:iam::123456789012:role/r"));
+    oci.save();
+    Universe.saveDetails(
+        testUniverse.getUniverseUUID(),
+        u -> {
+          UniverseDefinitionTaskParams.UserIntent intent =
+              u.getUniverseDetails().getPrimaryCluster().userIntent;
+          intent.provider = oci.getUuid().toString();
+          intent.setFederationConfigured(true);
+        });
+    assertNull(
+        spyBackupHelper.resolveCrossCloudFederationTarget(
+            Universe.getOrBadRequest(testUniverse.getUniverseUUID()), CloudType.aws));
+  }
+
   private CrossCloudFederationTarget gcpTargetOfferedToYba(Provider provider) {
     Universe.saveDetails(
         testUniverse.getUniverseUUID(),
