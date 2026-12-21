@@ -5,12 +5,9 @@
 # failed with "could not open relation with OID" once the drop committed.
 #
 # With yb_cdcsdk_stream_tables_without_primary_key on (the default), no table
-# is opened, so CREATE PUBLICATION does not wait. With it off, each table is
-# opened to check for a primary key: CREATE PUBLICATION waits for the drop,
-# then skips the dropped table.
-#
-# Listing the tables waits for the drop in both cases, as in upstream, because
-# pg_get_publication_tables() opens each table it returns.
+# is opened, so neither waits, and the listing still shows the table being
+# dropped. With it off, each table is opened to check for a primary key: both
+# wait for the drop, then skip the dropped table.
 
 setup
 {
