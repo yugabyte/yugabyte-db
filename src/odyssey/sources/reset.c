@@ -85,7 +85,7 @@ int yb_send_reset_backend_default_query(od_server_t *server)
 	machine_msg_t *msg;
 	int rc;
 
-	msg = yb_kiwi_fe_write_guc_defaults(
+	msg = yb_kiwi_fe_write_guc_packet(
 		NULL, NULL, 0, KIWI_FE_RESET_ALL_AND_RESET_GUC_DEFAULTS);
 	if (msg == NULL) {
 		od_error(&instance->logger, "reset all backend default",

@@ -122,6 +122,32 @@ public abstract class KubernetesManager {
       String namespace,
       String overridesFile,
       @Nullable String postRendererPath) {
+    helmInstall(
+        universeUUID,
+        ybSoftwareVersion,
+        config,
+        providerUUID,
+        helmReleaseName,
+        namespace,
+        overridesFile,
+        postRendererPath,
+        true /* waitForReady */);
+  }
+
+  /**
+   * Installs the release. With waitForReady false, helm returns once the resources are created
+   * instead of waiting for every pod to become Ready; the caller then owns the readiness wait.
+   */
+  public void helmInstall(
+      UUID universeUUID,
+      String ybSoftwareVersion,
+      Map<String, String> config,
+      UUID providerUUID,
+      String helmReleaseName,
+      String namespace,
+      String overridesFile,
+      @Nullable String postRendererPath,
+      boolean waitForReady) {
 
     String helmPackagePath = this.getHelmPackagePath(ybSoftwareVersion);
 
@@ -144,7 +170,8 @@ public abstract class KubernetesManager {
           helmReleaseName,
           namespace,
           overridesFile,
-          postRendererPath);
+          postRendererPath,
+          waitForReady);
       return;
     }
 
@@ -213,7 +240,10 @@ public abstract class KubernetesManager {
     if (StringUtils.isNotBlank(postRendererPath)) {
       commandBuilder.add("--post-renderer", postRendererPath);
     }
-    commandBuilder.add("--timeout", getTimeout(universeUUID), "--wait");
+    commandBuilder.add("--timeout", getTimeout(universeUUID));
+    if (waitForReady) {
+      commandBuilder.add("--wait");
+    }
     List<String> commandList = commandBuilder.build();
     ShellResponse response = execCommand(config, commandList);
     processHelmResponse(config, helmReleaseName, namespace, response);
@@ -354,6 +384,26 @@ public abstract class KubernetesManager {
       String namespace,
       String overridesFile,
       @Nullable String postRendererPath) {
+    helmUpgrade(
+        universeUuid,
+        ybSoftwareVersion,
+        config,
+        helmReleaseName,
+        namespace,
+        overridesFile,
+        postRendererPath,
+        true /* waitForReady */);
+  }
+
+  public void helmUpgrade(
+      UUID universeUuid,
+      String ybSoftwareVersion,
+      Map<String, String> config,
+      String helmReleaseName,
+      String namespace,
+      String overridesFile,
+      @Nullable String postRendererPath,
+      boolean waitForReady) {
     String helmPackagePath = this.getHelmPackagePath(ybSoftwareVersion);
 
     // Capture the diff what is going to be upgraded.
@@ -384,7 +434,10 @@ public abstract class KubernetesManager {
     if (StringUtils.isNotBlank(postRendererPath)) {
       commandBuilder.add("--post-renderer", postRendererPath);
     }
-    commandBuilder.add("--timeout", getTimeout(universeUuid), "--wait");
+    commandBuilder.add("--timeout", getTimeout(universeUuid));
+    if (waitForReady) {
+      commandBuilder.add("--wait");
+    }
     List<String> commandList = commandBuilder.build();
     ShellResponse response = execCommand(config, commandList);
     processHelmResponse(config, helmReleaseName, namespace, response);
@@ -672,7 +725,7 @@ public abstract class KubernetesManager {
     }
 
     HelmUtils.mergeYaml(universeOverridesCopy, azOverridesCopy);
-    String mergedOverrides = createTempFile(universeOverridesCopy);
+    String mergedOverrides = writeTempYaml(List.of(universeOverridesCopy), "values");
 
     List<String> commandList =
         ImmutableList.of(
@@ -715,7 +768,6 @@ public abstract class KubernetesManager {
    * @param overridesFile Path to the helm overrides YAML file
    * @return Formatted labels string (key1=value1,key2=value2) or null if no labels found
    */
-  @SuppressWarnings("unchecked")
   private String extractAndFormatCommonLabels(String overridesFile) {
     if (overridesFile == null || overridesFile.isEmpty()) {
       return null;
@@ -723,25 +775,13 @@ public abstract class KubernetesManager {
     try {
       String yamlContent = Files.readString(Path.of(overridesFile));
       Map<String, Object> overrides = new Yaml().load(yamlContent);
-      if (overrides == null || !overrides.containsKey("commonLabels")) {
-        return null;
-      }
-      Object commonLabelsObj = overrides.get("commonLabels");
-      if (!(commonLabelsObj instanceof Map)) {
-        return null;
-      }
-      Map<String, Object> commonLabels = (Map<String, Object>) commonLabelsObj;
+      Map<String, String> commonLabels = KubernetesUtil.getCommonLabels(overrides);
       if (commonLabels.isEmpty()) {
         return null;
       }
       // Format as key1=value1,key2=value2
-      // Convert values to strings to handle non-string types (numbers, booleans, etc.)
       return commonLabels.entrySet().stream()
-          .map(
-              entry ->
-                  entry.getKey()
-                      + "="
-                      + (entry.getValue() != null ? entry.getValue().toString() : ""))
+          .map(entry -> entry.getKey() + "=" + entry.getValue())
           .collect(Collectors.joining(","));
     } catch (Exception e) {
       LOG.warn(
@@ -752,17 +792,17 @@ public abstract class KubernetesManager {
     }
   }
 
-  private String createTempFile(Map<String, Object> valuesMap) {
-    Path tempFile;
+  /** Writes the YAML documents to a new temp file and returns its path. */
+  protected String writeTempYaml(List<?> docs, String namePrefix) {
     try {
-      tempFile = fileHelperService.createTempFile("values", ".yml");
-      try (BufferedWriter bw = new BufferedWriter(new FileWriter(tempFile.toFile())); ) {
-        new Yaml().dump(valuesMap, bw);
-        return tempFile.toAbsolutePath().toString();
+      Path tempFile = fileHelperService.createTempFile(namePrefix, ".yml");
+      try (BufferedWriter bw = new BufferedWriter(new FileWriter(tempFile.toFile()))) {
+        new Yaml().dumpAll(docs.iterator(), bw);
       }
+      return tempFile.toAbsolutePath().toString();
     } catch (IOException e) {
       LOG.error(e.getMessage());
-      throw new RuntimeException("Error writing values map to temp file!");
+      throw new RuntimeException("Error writing " + namePrefix + " YAML file.", e);
     }
   }
 
@@ -1024,9 +1064,11 @@ public abstract class KubernetesManager {
 
   /* kubernetes interface */
 
-  public abstract void createNamespace(Map<String, String> config, String universePrefix);
+  public abstract void createNamespace(
+      Map<String, String> config, String namespace, Map<String, String> labels);
 
-  public abstract void applySecret(Map<String, String> config, String namespace, String pullSecret);
+  public abstract void applySecret(
+      Map<String, String> config, String namespace, String pullSecret, Map<String, String> labels);
 
   public abstract Pod getPodObject(Map<String, String> config, String namespace, String podName);
 
@@ -1048,7 +1090,8 @@ public abstract class KubernetesManager {
     return namespaceNames.contains(namespace);
   }
 
-  public abstract boolean dbNamespaceExists(Map<String, String> config, String namespace);
+  public abstract boolean dbNamespaceExists(
+      Map<String, String> config, String namespace, Map<String, String> labels);
 
   public abstract PodStatus getPodStatus(
       Map<String, String> config, String namespace, String podName);

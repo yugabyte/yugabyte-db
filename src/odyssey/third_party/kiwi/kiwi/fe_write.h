@@ -434,11 +434,11 @@ kiwi_fe_write_set_client_id(machine_msg_t *msg, int arg)
 }
 
 /*
- * Write a packet to set or reset custom GUC defaults
+ * YB: Write a GUC state ('G') or reset GUC defaults ('g') packet
  */
 KIWI_API static inline machine_msg_t *
-yb_kiwi_fe_write_guc_defaults(machine_msg_t *msg, char *data, int data_len,
-			      kiwi_fe_type_t type)
+yb_kiwi_fe_write_guc_packet(machine_msg_t *msg, char *data, int data_len,
+			    kiwi_fe_type_t type)
 {
 	int size = sizeof(kiwi_header_t) + data_len;
 	int offset = 0;

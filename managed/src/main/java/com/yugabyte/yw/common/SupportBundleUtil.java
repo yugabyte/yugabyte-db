@@ -13,6 +13,7 @@ package com.yugabyte.yw.common;
 import static com.yugabyte.yw.common.Util.getDataDirectoryPath;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.typesafe.config.Config;
@@ -627,7 +628,7 @@ public class SupportBundleUtil {
     } catch (RuntimeException e) {
       log.error(
           "Failed to redact the output for {}; leaving it out of the bundle.", localFilePath, e);
-      write("Output withheld: redaction failed, see the YBA log.\n", localFilePath, false);
+      withholdFile(Paths.get(localFilePath));
       return false;
     }
     return write(redacted, localFilePath, false);
@@ -1159,7 +1160,8 @@ public class SupportBundleUtil {
    * @param bundlePath The path to the support bundle directory
    * @param universe The universe object for which support bundle is created
    */
-  private void redactSensitiveFilesInBundle(String bundlePath, Universe universe) {
+  @VisibleForTesting
+  void redactSensitiveFilesInBundle(String bundlePath, Universe universe) {
     try {
       Path bundleDir = Paths.get(bundlePath);
       if (!Files.exists(bundleDir)) {
@@ -1177,7 +1179,7 @@ public class SupportBundleUtil {
             .forEach(path -> redactSensitiveFile(path, universe));
       }
     } catch (Exception e) {
-      log.warn("Error while redacting sensitive files in bundle: ", e);
+      log.error("Failed to redact the server.conf files in {}", bundlePath, e);
     }
   }
 
@@ -1203,7 +1205,25 @@ public class SupportBundleUtil {
               ? "PostgreSQL log"
               : "server.conf");
     } catch (Exception e) {
-      log.warn("Error while redacting file {}: ", filePath, e);
+      log.error("Failed to redact {}; leaving its contents out of the bundle.", filePath, e);
+      withholdFile(filePath);
+    }
+  }
+
+  /** Replaces a file that could not be redacted, or deletes it if that fails too. */
+  private static void withholdFile(Path filePath) {
+    try {
+      FileUtils.writeStringToFile(
+          filePath.toFile(),
+          "Contents withheld: redaction failed, see the YBA log.\n",
+          StandardCharsets.UTF_8);
+    } catch (Exception e) {
+      log.error("Failed to withhold {}; deleting it.", filePath, e);
+      try {
+        Files.deleteIfExists(filePath);
+      } catch (Exception e2) {
+        log.error("Failed to delete unredacted file {}", filePath, e2);
+      }
     }
   }
 }

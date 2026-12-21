@@ -232,8 +232,11 @@ Status RemoteBootstrapFileDownloader::DownloadFile(
             status = UnwindRemoteError(status, controller);
             // When fetching WAL segments, we keep try to fetch segments in ascending order of
             // sequence numbers until the server responds with a NOT_FOUND (i.e the last active
-            // segment was already sent). Hence retry all other errors.
-            if (!status.IsNotFound()) {
+            // segment was already sent). IllegalState is terminal for the session (e.g. a WAL
+            // segment below the source's active one is gone, including after the source tablet
+            // was deleted), so fail the bootstrap instead of retrying until the session idle
+            // timeout. Retry other errors.
+            if (!status.IsNotFound() && !status.IsIllegalState()) {
               LOG_AND_RETURN(
                   INFO,
                   status.CloneAndPrepend("Unable to fetch data from remote, will retry"));

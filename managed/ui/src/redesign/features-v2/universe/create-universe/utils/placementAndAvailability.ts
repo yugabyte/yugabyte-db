@@ -652,7 +652,9 @@ export const getPlacementRegions = (
    * leader_affinity true, leader_preference = the Preferred rank (omitted when 0).
    * Omitted in create flows, which keep their existing behavior.
    */
-  existingAzs?: Map<string, ExistingAz>
+  existingAzs?: Map<string, ExistingAz>,
+  /** Edit flows: an AZ outside the edited placement (another geo partition) is excluded. The backend decides on the merged placement. */
+  excludedAzOutsideEdit = false
 ) => {
   const { resilienceType, resilienceFormMode } = resilienceAndRegionsSettings;
 
@@ -737,6 +739,12 @@ export const getPlacementRegions = (
         return existing ? existing.rank !== az.preffered : az.preffered > AZ_NOT_PREFERRED;
       });
 
+  // An AZ with no stored values must not change the preferred set. Once the stored placement
+  // excludes any AZ, the affinitized ones are the preferred set, so the new AZ is excluded too;
+  // this includes an excluded AZ removed in this edit, whose removal must not promote the rest.
+  const newAzAffinity =
+    !excludedAzOutsideEdit && ![...(existingAzs?.values() ?? [])].some((az) => !az.leader_affinity);
+
   let flatIndex = 0;
   const regionList: PlacementRegion[] = keys(azsWithNodes).map((regionuuid) => {
     const region = find(resilienceAndRegionsSettings.regions, { code: regionuuid });
@@ -763,7 +771,7 @@ export const getPlacementRegions = (
           name: azFromRegion!.name,
           num_nodes_in_az: az.nodeCount,
           subnet: azFromRegion!.subnet,
-          leader_affinity: keepStoredLeaderFields ? stored?.leader_affinity ?? true : true,
+          leader_affinity: keepStoredLeaderFields ? stored?.leader_affinity ?? newAzAffinity : true,
           replication_factor: azReplicationFactor,
           // Edit flows leave rank 0 unsent; create keeps sending it.
           ...(leaderPreference !== undefined && (!existingAzs || leaderPreference > AZ_NOT_PREFERRED)
