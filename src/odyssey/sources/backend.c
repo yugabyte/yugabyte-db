@@ -1211,6 +1211,20 @@ static inline int od_backend_startup(od_server_t *server,
 			if (yb_is_route_invalid(route))
 				return -1;
 			break;
+		case YB_BE_CLIENT_CONTEXT:
+			/* Postgres sends it only when it authenticates a client. */
+			rc = is_authenticating ?
+				     yb_handle_client_context_pkt(
+					     client->yb_external_client, msg) :
+				     -1;
+			machine_msg_free(msg);
+			if (rc == -1) {
+				od_error(&instance->logger, "startup", NULL,
+					 server,
+					 "unexpected or malformed client context packet");
+				return -1;
+			}
+			break;
 		case YB_KIWI_BE_OBJECT_DROPPED:
 			rc = yb_handle_object_dropped_pkt(server,
 							  machine_msg_data(msg),

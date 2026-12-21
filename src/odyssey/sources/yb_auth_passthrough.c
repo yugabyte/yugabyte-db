@@ -719,6 +719,16 @@ int yb_auth_frontend_passthrough(od_client_t *client, od_server_t *server)
 			machine_msg_free(msg);
 			continue;
 
+		case YB_BE_CLIENT_CONTEXT:
+			if (yb_handle_client_context_pkt(client, msg) == -1) {
+				od_error(&instance->logger,
+					 CONTEXT_AUTH_PASSTHROUGH, client, server,
+					 "malformed client context packet");
+				rc_auth = -1;
+			}
+			machine_msg_free(msg);
+			continue;
+
 		case KIWI_BE_PARAMETER_STATUS:
 			od_error(
 				&instance->logger, CONTEXT_AUTH_PASSTHROUGH,

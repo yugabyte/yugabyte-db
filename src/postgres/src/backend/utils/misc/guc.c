@@ -10988,6 +10988,14 @@ BeginReportingGUCOptions(void)
 			ReportGUCOption(conf);
 	}
 
+	/*
+	 * YB: The GUCs that carry a logical client's details are not reported to
+	 * Ysql Connection Manager. The backend that authenticates the client
+	 * sends their values together, as the client context.
+	 */
+	if (YbIsPerformingConnMgrAuth())
+		YbSendConnMgrClientContext();
+
 	report_needed = false;
 }
 

@@ -15,7 +15,8 @@
  * Store the client context that Postgres built for this client. Returns -1 if
  * the context is empty or larger than the buffer.
  */
-int yb_client_set_context(od_client_t *client, const char *data, size_t len)
+static int yb_client_set_context(od_client_t *client, const char *data,
+				 size_t len)
 {
 	if (len == 0 || len > sizeof(client->yb_client_context))
 		return -1;
@@ -23,6 +24,23 @@ int yb_client_set_context(od_client_t *client, const char *data, size_t len)
 	memcpy(client->yb_client_context, data, len);
 	client->yb_client_context_len = (uint16_t)len;
 	return 0;
+}
+
+/*
+ * Read the packet in which Postgres returns the context of the client it has
+ * just authenticated, and store that context on the client. Everything after
+ * the packet header is the context. Returns -1 on a malformed packet.
+ */
+int yb_handle_client_context_pkt(od_client_t *client, machine_msg_t *msg)
+{
+	char *pos = (char *)machine_msg_data(msg) + 1;
+	uint32_t pos_size = machine_msg_size(msg) - 1;
+	uint32_t size;
+
+	if (kiwi_unlikely(kiwi_read32(&size, &pos, &pos_size) == -1))
+		return -1;
+
+	return yb_client_set_context(client, pos, pos_size);
 }
 
 /*

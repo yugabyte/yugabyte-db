@@ -151,6 +151,12 @@ extern YbYcmInternalClientContext yb_ycm_internal_client_context;
 extern void YbApplyConnMgrClientContext(const char *data, int len);
 
 /*
+ * Send the client context of the logical client this backend has just
+ * authenticated to Ysql Connection Manager.
+ */
+extern void YbSendConnMgrClientContext(void);
+
+/*
  * Check whether the connection is made from Ysql Connection Manager.
  */
 extern bool YbIsClientYsqlConnMgr();

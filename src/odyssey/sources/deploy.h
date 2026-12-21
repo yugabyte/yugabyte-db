@@ -11,7 +11,7 @@
 
 int od_deploy(od_client_t *, char *);
 
-/* YB: Store the client context that Postgres built for this client. */
-int yb_client_set_context(od_client_t *client, const char *data, size_t len);
+/* YB: Store the client context that Postgres returned for this client. */
+int yb_handle_client_context_pkt(od_client_t *client, machine_msg_t *msg);
 
 #endif /* ODYSSEY_DEPLOY_H */

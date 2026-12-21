@@ -1220,3 +1220,22 @@ YbApplyConnMgrClientContext(const char *data, int len)
 	yb_pgstat_set_ycm_client_info(ctx.client_addr, &ctx.client_port,
 								  ctx.client_hostname);
 }
+
+/*
+ * Send the client context to Ysql Connection Manager, in a message of its own
+ * type, '9'. The connection manager keeps the bytes for the logical client and
+ * sends them back in the 'C' subtype of the 'G' packet when that client
+ * attaches to a backend.
+ */
+void
+YbSendConnMgrClientContext(void)
+{
+	StringInfoData buf;
+
+	Assert(YbIsClientYsqlConnMgr());
+
+	pq_beginmessage(&buf, '9');
+	pq_sendbytes(&buf, (const char *) &yb_ycm_internal_client_context,
+				 sizeof(yb_ycm_internal_client_context));
+	pq_endmessage(&buf);
+}
