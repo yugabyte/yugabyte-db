@@ -299,7 +299,7 @@ Keep the following in mind:
 
 FIPS compliance depends on both YugabyteDB Anywhere and the systems it runs on.
 
-In FIPS mode, YugabyteDB Anywhere, YugabyteDB, and the components that YugabyteDB Anywhere bundles (node agent, node_exporter, the OpenTelemetry Collector, and Perf Advisor) use only the following FIPS 140-3 validated cryptographic modules:
+In FIPS mode, YugabyteDB Anywhere, YugabyteDB, and the components that YugabyteDB Anywhere bundles (node agent, node_exporter, the OpenTelemetry Collector, and Perf Advisor) use the following FIPS 140-3 validated cryptographic modules:
 
 - OpenSSL 3.5 with the OpenSSL FIPS provider (CMVP certificate #4985)
 - BouncyCastle FIPS (CMVP certificate #4943)
