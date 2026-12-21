@@ -150,7 +150,8 @@ bool CatalogManager::CreateOrUpdateDdlTxnVerificationState(
       YsqlDdlTransactionState{TxnState::kUnknown,
                               txn.status_tablet,
                               YsqlDdlVerificationState::kDdlInProgress,
-                              {table}, {} /* processed_tables */, {} /* nochange_tables */});
+                              {table}, {} /* processed_tables */, {} /* nochange_tables */,
+                              ysql_ddl_txns_release_all_deferred_.erase(txn.transaction_id) > 0});
   return true;
 }
 
@@ -416,6 +417,12 @@ Status CatalogManager::ReportYsqlDdlTxnStatus(
   if (req->has_propagated_hybrid_time()) {
     master_->clock()->Update(HybridTime(req->propagated_hybrid_time()));
   }
+  // Ahead of the table verifier so that its failures cannot skip this. The publication DDL poller
+  // covers if this call fails.
+  WARN_NOT_OK(
+      HandlePublicationDdlTxnCompletion(
+          VERIFY_RESULT(FullyDecodeTransactionId(req_txn)), req->is_committed(), epoch),
+      "Failed to apply the transaction outcome to publication DDL records");
   // When req->is_committed() is known (i.e., not kNoChange), the first argument table is not
   // needed.
   RETURN_NOT_OK(YsqlDdlTxnCompleteCallback(
@@ -852,7 +859,9 @@ Status CatalogManager::IsYsqlDdlVerificationDone(
   bool is_done = false;
   {
     LockGuard lock(ddl_txn_verifier_mutex_);
-    is_done = !ysql_ddl_txn_verfication_state_map_.contains(req_txn);
+    // A publication DDL is done once its record is gone: deleted on commit, or after its undo.
+    is_done = !ysql_ddl_txn_verfication_state_map_.contains(req_txn) &&
+              !HasPublicationDdlState(req_txn);
   }
   resp->set_done(is_done);
   VLOG(1) << "Received IsYsqlDdlVerificationDone request for transaction " << req_txn
@@ -952,12 +961,8 @@ void CatalogManager::RemoveDdlTransactionStateUnlocked(
       // 1. Either the alter waits inline successfully before issuing the commit,
       // 2. or when the above times out, this branch is involed by the multi step
       //    TableSchemaVerificationTask's callback post the schema changes have been applied.
-      if (release_locks && !FLAGS_TEST_disable_release_object_locks_on_ddl_verification) {
-        WARN_NOT_OK(
-            background_tasks_thread_pool_->SubmitFunc([this, txn_id]() {
-              DoReleaseObjectLocksIfNecessary(txn_id);
-            }),
-            Format("Failed to submit task for releasing exclusive object locks of txn $0", txn_id));
+      if (release_locks) {
+        ScheduleReleaseObjectLocks(txn_id);
       }
     } else {
       VLOG(1) << "DDL Verification state for " << txn_id << " has "
@@ -1184,6 +1189,32 @@ void CatalogManager::ScheduleTriggerDdlVerificationIfNeeded(
 void CatalogManager::DoReleaseObjectLocksIfNecessary(const TransactionId& txn_id) {
   DEBUG_ONLY_TEST_SYNC_POINT("DoReleaseObjectLocksIfNecessary");
   object_lock_info_manager_->ReleaseLocksForTxn(txn_id);
+}
+
+void CatalogManager::ScheduleReleaseObjectLocks(const TransactionId& txn_id) {
+  if (FLAGS_TEST_disable_release_object_locks_on_ddl_verification) {
+    return;
+  }
+  WARN_NOT_OK(
+      background_tasks_thread_pool_->SubmitFunc(
+          [this, txn_id]() { DoReleaseObjectLocksIfNecessary(txn_id); }),
+      Format("Failed to submit task for releasing object locks of txn $0", txn_id));
+}
+
+void CatalogManager::ReleaseObjectLocksOfDeferredTxnsPostLoad() {
+  std::unordered_set<TransactionId> txns;
+  {
+    LockGuard lock(ddl_txn_verifier_mutex_);
+    txns.swap(ysql_ddl_txns_release_all_deferred_);
+  }
+  if (FLAGS_TEST_disable_release_object_locks_on_ddl_verification) {
+    return;
+  }
+  for (const auto& txn_id : txns) {
+    LOG(INFO) << "No DDL verification state for " << txn_id
+              << " after sys catalog reload, releasing its deferred object locks";
+    DoReleaseObjectLocksIfNecessary(txn_id);
+  }
 }
 
 Status CatalogManager::RollbackDocdbSchemaToSubtxn(
@@ -1580,6 +1611,95 @@ bool CatalogManager::IsTableDeletionDueToRollbackToSubTxn(
     const TableInfo* table, TransactionId& txn_id) {
   auto l = table->LockForRead();
   return IsTableDeletionDueToRollbackToSubTxnWithLock(table, l, txn_id);
+}
+
+bool CatalogManager::HasPublicationDdlState(const TransactionId& txn_id) const {
+  return std::any_of(
+      cdcsdk_publication_ddl_state_map_.begin(), cdcsdk_publication_ddl_state_map_.end(),
+      [&txn_id](const auto& id_and_state) {
+        return id_and_state.second->transaction_id() == txn_id;
+      });
+}
+
+Status CatalogManager::HandlePublicationDdlTxnCompletion(
+    const TransactionId& txn_id, bool committed, const LeaderEpoch& epoch) {
+  std::vector<std::shared_ptr<CdcsdkPublicationDdlStateInfo>> states;
+  {
+    LockGuard lock(ddl_txn_verifier_mutex_);
+    for (const auto& [_, state] : cdcsdk_publication_ddl_state_map_) {
+      if (state->transaction_id() == txn_id) {
+        states.push_back(state);
+      }
+    }
+  }
+
+  for (const auto& state : states) {
+    RETURN_NOT_OK(ResolvePublicationDdlState(state, committed, epoch));
+  }
+  return Status::OK();
+}
+
+Status CatalogManager::ResolvePublicationDdlState(
+    const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, bool committed,
+    const LeaderEpoch& epoch) {
+  {
+    auto l = state->LockForWrite();
+    if (state->deleted()) {
+      return Status::OK();
+    }
+    switch (l->pb.state()) {
+      case SysCdcsdkPublicationDdlStateEntryPB::IN_PROGRESS:
+        if (state->rpc_lost()) {
+          committed = false;
+          break;
+        }
+        // PG aborted the DDL while the RPC is still running, e.g. on a timeout. Only set the abort
+        // mark. The RPC checks it before finishing, fails, and marks the record ABORTED itself.
+        if (!committed) {
+          state->SetTxnAbortedWhileInProgress();
+        }
+        return Status::OK();
+      case SysCdcsdkPublicationDdlStateEntryPB::AWAITING_COMMIT:
+        break;
+      case SysCdcsdkPublicationDdlStateEntryPB::ABORTED:
+      case SysCdcsdkPublicationDdlStateEntryPB::UNKNOWN:
+        return Status::OK();
+    }
+  }
+
+  if (!committed) {
+    return MarkPublicationDdlStateAborted(state, epoch);
+  }
+  // The RPC did all the work before PG committed, so only the record is left to delete, which
+  // unlocks the publication.
+  LOG_WITH_FUNC(INFO) << "Publication DDL " << state->id() << " committed";
+  return DeletePublicationDdlState(state, epoch);
+}
+
+void CatalogManager::ScheduleVerifyPublicationDdl(
+    std::shared_ptr<CdcsdkPublicationDdlStateInfo> state, const LeaderEpoch& epoch) {
+  auto transaction = TransactionMetadata::FromPB(state->LockForRead()->pb.transaction());
+  if (!transaction.ok()) {
+    LOG_WITH_FUNC(DFATAL) << "Publication DDL " << state->id()
+                          << " has no usable transaction: " << transaction.status();
+    return;
+  }
+  auto when_done = [this, state, epoch](Result<bool> committed) {
+    if (!committed.ok()) {
+      // Usually the commit/abort report resolved the record first and the task stopped.
+      VLOG(1) << "Verification of publication DDL " << state->id()
+              << " ended without an outcome: " << committed.status();
+      return;
+    }
+    const auto s = ResolvePublicationDdlState(state, *committed, epoch);
+    if (!s.ok()) {
+      LOG(WARNING) << "Failed to resolve publication DDL " << state->id() << ", retrying: " << s;
+      ScheduleVerifyPublicationDdl(state, epoch);
+    }
+  };
+  PublicationVerificationTask::CreateAndStartTask(
+      *this, std::move(state), *transaction, std::move(when_done), sys_catalog_,
+      master_->client_future(), *master_->messenger(), epoch);
 }
 
 } // namespace yb::master

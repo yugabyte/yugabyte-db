@@ -2693,6 +2693,35 @@ TEST_F(LogTest, QuiescentMarkerLeftoverSegments) {
   ASSERT_OK(log_->Close());
 }
 
+// A lookup of the marker op that started before the marker was written still finds it after the
+// covered segments are deleted.
+TEST_F(LogTest, YB_DEBUG_ONLY_TEST(LookupOpIdRacesQuiescentMarker)) {
+  BuildLog();
+  auto op_id = MakeOpId(1, 1);
+  ASSERT_OK(AppendNoOps(&op_id, 5));
+  const OpId last_op_id(1, 5);
+  QuiescentMarkerPB marker;
+  ASSERT_OK(log_->CloseActiveSegment(last_op_id, &marker));
+
+  auto* sync_point = SyncPoint::GetInstance();
+  bool marker_written = false;
+  sync_point->SetCallBack("Log::LookupOpId:AfterMarkerCheck", [&](void*) {
+    if (std::exchange(marker_written, true)) {
+      return;
+    }
+    ASSERT_OK(log_->WriteQuiescentMarker(marker));
+    ASSERT_EQ(ASSERT_RESULT(log_->DeleteSegmentsCoveredByQuiescentMarker()), 1);
+  });
+  sync_point->EnableProcessing();
+  auto result = log_->LookupOpId(last_op_id.index);
+  sync_point->DisableProcessing();
+  sync_point->ClearAllCallBacks();
+
+  ASSERT_TRUE(marker_written);
+  ASSERT_EQ(ASSERT_RESULT(std::move(result)), last_op_id);
+  ASSERT_OK(log_->Close());
+}
+
 // Closing the active segment drops a segment allocated in advance.
 TEST_F(LogTest, CloseActiveSegmentDropsAllocatedSegment) {
   options_.async_preallocate_segments = true;

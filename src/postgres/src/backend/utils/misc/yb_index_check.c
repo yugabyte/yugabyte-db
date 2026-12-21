@@ -233,7 +233,7 @@ static List *get_partial_index_predicate(Relation baserel, Relation indexrel,
 /* Log-table and error reporting */
 static const char *index_inconsistency_error_category_string(YbIndexCorruptionErrors err);
 static YbIndexCorruptionErrors index_inconsistency_error_category_from_string(const char *str);
-static void col_to_jsonb_repr(JsonbParseState **pstate, TupleTableSlot *outslot,
+static void col_to_jsonb_repr(JsonbInState *pstate, TupleTableSlot *outslot,
 							  int slot_attno, Form_pg_attribute attr);
 static Datum populate_table_cols_data(TupleTableSlot *outslot, Relation indexrel);
 static Datum populate_index_cols_data(TupleTableSlot *outslot, Relation indexrel);
@@ -380,7 +380,6 @@ yb_index_check(PG_FUNCTION_ARGS)
 	rsinfo->setResult = log_store.tupstore;
 	rsinfo->setDesc = log_store.tupdesc;
 
-	tuplestore_donestoring(log_store.tupstore);
 	return (Datum) 0;
 }
 
@@ -1414,6 +1413,10 @@ detect_index_issues(Relation baserel, Relation indexrel,
 			time(&batch_start_time);
 		}
 
+		/* Index and IndexOnlyScan nodes require estate->es_snapshot to be populated. */
+		Assert(ActiveSnapshotSet());
+		estate->es_snapshot = RegisterSnapshot(GetActiveSnapshot());
+
 		while (!batch_complete && (outslot = ExecProcNode(planstate)))
 		{
 			issue_detection_check(outslot, baserel, indexrel, equality_opcodes, log_store);
@@ -1466,6 +1469,7 @@ detect_index_issues(Relation baserel, Relation indexrel,
 
 		execution_complete = execution_complete || !outslot;
 		ExecEndNode(planstate);
+		UnregisterSnapshot(estate->es_snapshot);
 		MemoryContextSwitchTo(oldctxt);
 		cleanup_estate(estate);
 		++batchcount;
@@ -1518,7 +1522,21 @@ init_estate(EState *estate, Relation baserel)
 	rte->rtekind = RTE_RELATION;
 	rte->relid = RelationGetRelid(baserel);
 	rte->relkind = RELKIND_RELATION;
-	ExecInitRangeTable(estate, list_make1(rte));
+	/*
+	 * The single range-table entry (RT index 1) is the relation scanned by the
+	 * plan; mark it unpruned so ExecGetRangeTableRelation will open it.
+	 */
+	ExecInitRangeTable(estate, list_make1(rte),
+					   NIL,	/* permInfos */
+					   bms_make_singleton(1) /* unpruned_relids */ );
+
+	/*
+	 * The PlannedStmt is required to be populated in order to pass down a hint
+	 * to the storage access methods on whether the relation being scanned is
+	 * read-only (see ScanRelIsReadOnly()). A stub PlannedStmt implies read-only
+	 * which matches yb_index_check's scan-only plans.
+	 */
+	estate->es_plannedstmt = makeNode(PlannedStmt);
 
 	estate->es_param_exec_vals =
 		(ParamExecData *) palloc0(yb_bnl_batch_size * sizeof(ParamExecData));
@@ -1811,7 +1829,7 @@ yb_compute_row_ybctid(PG_FUNCTION_ARGS)
 	Oid			relid = PG_GETARG_OID(0);
 	Relation	rel = RelationIdGetRelation(relid);
 	TupleTableSlot *slot = MakeTupleTableSlot(RelationGetDescr(rel),
-											  &TTSOpsVirtual);
+											  &TTSOpsVirtual, 0);
 	Form_pg_index index = rel->rd_index;
 
 	ExecStoreHeapTupleDatum(PG_GETARG_DATUM(1), slot);
@@ -1870,7 +1888,7 @@ index_inconsistency_error_category_from_string(const char *str)
  * the column.
  */
 static void
-col_to_jsonb_repr(JsonbParseState **pstate, TupleTableSlot *outslot,
+col_to_jsonb_repr(JsonbInState *pstate, TupleTableSlot *outslot,
 				  int slot_attno, Form_pg_attribute attr)
 {
 	Assert(slot_attno >= 1 && slot_attno <= outslot->tts_tupleDescriptor->natts);
@@ -1934,8 +1952,7 @@ col_to_jsonb_repr(JsonbParseState **pstate, TupleTableSlot *outslot,
 static Datum
 populate_table_cols_data(TupleTableSlot *outslot, Relation indexrel)
 {
-	JsonbParseState *pstate = NULL;
-	JsonbValue *res;
+	JsonbInState pstate = {0};
 	int			indnatts = indexrel->rd_index->indnatts;
 	TupleDesc	indexdesc = RelationGetDescr(indexrel);
 
@@ -1955,8 +1972,8 @@ populate_table_cols_data(TupleTableSlot *outslot, Relation indexrel)
 	for (int i = 0; i < indnatts; i++)
 		col_to_jsonb_repr(&pstate, outslot, 4 + 2 * i, TupleDescAttr(indexdesc, i));
 
-	res = pushJsonbValue(&pstate, WJB_END_OBJECT, NULL);
-	return JsonbPGetDatum(JsonbValueToJsonb(res));
+	pushJsonbValue(&pstate, WJB_END_OBJECT, NULL);
+	return JsonbPGetDatum(JsonbValueToJsonb(pstate.result));
 }
 
 /*
@@ -1965,8 +1982,7 @@ populate_table_cols_data(TupleTableSlot *outslot, Relation indexrel)
 static Datum
 populate_index_cols_data(TupleTableSlot *outslot, Relation indexrel)
 {
-	JsonbParseState *pstate = NULL;
-	JsonbValue *res;
+	JsonbInState pstate = {0};
 	int			indnatts = indexrel->rd_index->indnatts;
 	TupleDesc	indexdesc = RelationGetDescr(indexrel);
 
@@ -1986,8 +2002,8 @@ populate_index_cols_data(TupleTableSlot *outslot, Relation indexrel)
 	for (int i = 0; i < indnatts; i++)
 		col_to_jsonb_repr(&pstate, outslot, 3 + 2 * i, TupleDescAttr(indexdesc, i));
 
-	res = pushJsonbValue(&pstate, WJB_END_OBJECT, NULL);
-	return JsonbPGetDatum(JsonbValueToJsonb(res));
+	pushJsonbValue(&pstate, WJB_END_OBJECT, NULL);
+	return JsonbPGetDatum(JsonbValueToJsonb(pstate.result));
 }
 
 static void

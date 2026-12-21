@@ -141,12 +141,12 @@ public class TestPgPasswordRedaction extends BasePgSQLTest {
                         "_do_syntax'' VALID UNTILL ''infinity'''; END $$");
 
       // The division by zero fails inside a parallel worker, which logs its own STATEMENT line.
-      stmt.execute("SET force_parallel_mode = on");
+      stmt.execute("SET debug_parallel_query = on");
       stmt.execute("SET parallel_setup_cost = 0");
       stmt.execute("SET parallel_tuple_cost = 0");
       expectError(stmt, "SELECT 1 / a FROM redact_par; ALTER ROLE " + ROLE + " PASSWORD '" +
                         MARKER + "_parallel'");
-      stmt.execute("RESET force_parallel_mode");
+      stmt.execute("RESET debug_parallel_query");
     }
 
     try (Connection conn = getConnectionBuilder().withPreferQueryMode("extended").connect()) {

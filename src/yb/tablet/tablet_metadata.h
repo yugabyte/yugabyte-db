@@ -32,6 +32,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -485,8 +486,9 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
   // Storage dirs of the vector indexes this tablet lists.
   std::vector<std::string> vector_index_dirs() const;
   // Deletes the storage dir of each "vi-*" name in storage_names, see
-  // docdb::GetVectorIndexStorageName, whose index this tablet does not list. Ignores other names.
-  // DeleteTabletData destroys only the storages of listed indexes. Best effort.
+  // docdb::GetVectorIndexStorageName, whose index this tablet does not list, with its removal mark.
+  // Ignores other names. DeleteTabletData destroys only the storages of listed indexes.
+  // Best effort.
   void DeleteUnlistedVectorIndexStorages(const std::vector<std::string>& storage_names) const;
 
   const std::string& lower_bound_key() const { return kv_store_.lower_bound_key; }
@@ -1003,7 +1005,8 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
   std::string wal_dir_ GUARDED_BY(data_mutex_);
 
   // The current state of remote bootstrap for the tablet.
-  TabletDataState tablet_data_state_ GUARDED_BY(data_mutex_) = TABLET_DATA_UNKNOWN;
+  // Written under data_mutex_, read without it.
+  std::atomic<TabletDataState> tablet_data_state_{TABLET_DATA_UNKNOWN};
 
   // Record of the last opid logged by the tablet before it was last tombstoned. Has no meaning for
   // non-tombstoned tablets.
@@ -1025,7 +1028,8 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
 
   bool is_under_cdc_sdk_replication_ GUARDED_BY(data_mutex_) = false;
 
-  bool hidden_ GUARDED_BY(data_mutex_) = false;
+  // Written under data_mutex_, read without it.
+  std::atomic<bool> hidden_{false};
 
   HybridTime restoration_hybrid_time_ GUARDED_BY(data_mutex_) = HybridTime::kMin;
 

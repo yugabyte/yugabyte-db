@@ -122,6 +122,9 @@ RUN set -x; \
     && python3 -m pip install --upgrade s3cmd \
     && python3 -m pip install --upgrade psutil \
     && python3 -m pip install --upgrade watchdog \
+    # Nothing uses pip after this point. The upgraded copy lands in /usr/local, where removing
+    # the pip package below would leave it behind.
+    && python3 -m pip uninstall -y pip \
     && if [[ "$BASE_IMAGE" == *"$RF_HARDENED_BASE_PATTERN"* ]]; then \
          yum remove --disableplugin=subscription-manager -y python3-pip; \
        else \
@@ -232,6 +235,9 @@ ENV container=yugabyte-db
 ENV YB_HOME=/home/yugabyte
 ENV YB_MANAGED_DEVOPS_USE_PYTHON3=1
 ENV YB_DEVOPS_USE_PYTHON3=1
+# libpq reads client TLS certs from ~/.yugabytedb, which the Helm chart mounts under /home/yugabyte.
+# Without this, root gets /root and a UID with no passwd entry (such as OpenShift's) gets /.
+ENV HOME=/home/yugabyte
 WORKDIR $YB_HOME
 
 COPY --from=stage2 / /

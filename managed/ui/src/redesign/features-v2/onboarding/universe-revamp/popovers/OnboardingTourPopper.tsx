@@ -44,7 +44,7 @@ export const OnboardingTourPopper: FC<OnboardingTourPopperProps> = ({
 }) => {
   const handleClickAway = (event: MouseEvent | TouchEvent) => {
     const el = event.target as Element | null;
-    // Clicks inside modals (e.g. BeforeProceed) must not dismiss the tip.
+    // Clicks inside modals (e.g. SameFeaturesNewHome) must not dismiss the tip.
     if (el?.closest?.('.MuiModal-root, [role="dialog"]')) return;
     onClickAway?.();
   };

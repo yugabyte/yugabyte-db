@@ -707,18 +707,28 @@ public class CloudProviderHelper {
 
   // Fetches the secret secretName from the given namespace, removes
   // Extra metadata and returns the secret object.
-  // Returns null if the secret is not present.
+  // Returns null if no secret name is configured or the secret is not present.
   public Secret getKubernetesPullSecret(String secretName, String namespace) {
+    if (StringUtils.isBlank(secretName)) {
+      return null;
+    }
     Secret pullSecret;
     try {
       pullSecret = kubernetesManagerFactory.getManager().getSecret(null, secretName, namespace);
     } catch (RuntimeException e) {
+      // kubectl reports a missing secret as an error.
       if (e.getMessage().contains("Error from server (NotFound): secrets")) {
         log.debug(
             "The pull secret " + secretName + " is not present, provider won't have this field.");
         return null;
       }
       throw new PlatformServiceException(INTERNAL_SERVER_ERROR, "Unable to fetch the pull secret.");
+    }
+    // The fabric8 client returns null for a missing secret.
+    if (pullSecret == null) {
+      log.debug(
+          "The pull secret " + secretName + " is not present, provider won't have this field.");
+      return null;
     }
     if (pullSecret.getMetadata() == null) {
       log.error(
@@ -1244,22 +1254,26 @@ public class CloudProviderHelper {
   }
 
   /**
-   * The federation settings a node is configured from: the audience, and the role ARN for S3. A
-   * node never federates to the cloud it runs on, so on an AWS or GCP provider the target for its
-   * own cloud is not read by any node.
+   * The federation settings a node is configured from: the audience, the role ARN for S3, and on
+   * OCI the identity domain URL. A node never federates to the cloud it runs on, so on an AWS or
+   * GCP provider the target for its own cloud is not read by any node.
    *
    * <p>Returns one entry per target, each {@code [targetCloud (CloudType), audience (String),
-   * roleArn (String, or null)]}. roleArn is kept only for an S3 ({@code aws}) target and is null
-   * for any other, since no node reads it there.
+   * roleArn (String, or null), ociIdentityDomainUrl (String, or null)]}. roleArn is kept only for
+   * an S3 ({@code aws}) target and is null for any other, since no node reads it there.
    */
   private static Set<List<Object>> federationSettingsNodesUse(Provider provider) {
     CloudType providerCloud = provider.getCloudCode();
+    String ociIdentityDomainUrl = CloudInfoInterface.getOciIdentityDomainUrl(provider);
     return CloudInfoInterface.getCrossCloudFederationTargets(provider).stream()
         .filter(t -> providerCloud == CloudType.onprem || t.targetCloud != providerCloud)
         .map(
             t ->
                 Arrays.<Object>asList(
-                    t.targetCloud, t.audience, t.targetCloud == CloudType.aws ? t.roleArn : null))
+                    t.targetCloud,
+                    t.audience,
+                    t.targetCloud == CloudType.aws ? t.roleArn : null,
+                    ociIdentityDomainUrl))
         .collect(Collectors.toSet());
   }
 

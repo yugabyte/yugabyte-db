@@ -83,12 +83,41 @@ public class CrossCloudFederationTarget {
 
   private static final Pattern AUDIENCE_PATTERN = Pattern.compile("^[A-Za-z0-9._:/-]{1,512}$");
 
+  /**
+   * An OCI identity domain URL: https and a bare host, optionally with {@code :443}. Keep in step
+   * with node-agent's ocitoken.go.
+   */
+  private static final Pattern OCI_IDENTITY_DOMAIN_URL_PATTERN =
+      Pattern.compile(
+          "^https://[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+              + "(\\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+(:443)?$");
+
+  public static boolean isValidOciIdentityDomainUrl(String url) {
+    return StringUtils.isNotBlank(url)
+        && url.length() <= 300
+        && OCI_IDENTITY_DOMAIN_URL_PATTERN.matcher(url).matches();
+  }
+
   public static boolean isValidRoleArn(String roleArn) {
     return StringUtils.isNotBlank(roleArn) && ROLE_ARN_PATTERN.matcher(roleArn).matches();
   }
 
+  /**
+   * A gcp entry's audience: the workload identity pool provider, the only resource Google STS takes
+   * as the audience of the token exchange. A principalSet path, which the bucket's grant names,
+   * passes the charset check but is refused, and only when a backup first runs.
+   */
+  private static final Pattern GCP_AUDIENCE_PATTERN =
+      Pattern.compile(
+          "^//iam\\.googleapis\\.com/projects/[0-9]+/locations/global/workloadIdentityPools/"
+              + "[a-z0-9-]+/providers/[a-z0-9-]+$");
+
   public static boolean isValidAudience(String audience) {
     return StringUtils.isNotBlank(audience) && AUDIENCE_PATTERN.matcher(audience).matches();
+  }
+
+  public static boolean isValidGcpAudience(String audience) {
+    return StringUtils.isNotBlank(audience) && GCP_AUDIENCE_PATTERN.matcher(audience).matches();
   }
 
   /**

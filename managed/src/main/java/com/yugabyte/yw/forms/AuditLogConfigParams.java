@@ -5,6 +5,8 @@ import static play.mvc.Http.Status.BAD_REQUEST;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.exporters.audit.AuditLogConfig;
 import org.apache.commons.collections4.CollectionUtils;
@@ -24,6 +26,12 @@ public class AuditLogConfigParams extends UpgradeTaskParams {
   @Override
   public void verifyParams(Universe universe, boolean isFirstTry) {
     super.verifyParams(universe, isFirstTry);
+    // Here as well as in ExportTelemetryConfigParams: the v1 handler writes this config into the
+    // universe before the telemetry params are verified.
+    AuditLogConfig.checkLogRetentionSupported(
+        auditLogConfig,
+        OtelCollectorUtil.getCurrentTelemetryConfig(universe).getAuditLogConfig(),
+        Util.isKubernetesBasedUniverse(universe));
     boolean exportEnabled =
         auditLogConfig.isExportActive()
             && CollectionUtils.isNotEmpty(auditLogConfig.getUniverseLogsExporterConfig());

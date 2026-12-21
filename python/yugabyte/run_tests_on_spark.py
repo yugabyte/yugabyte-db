@@ -51,6 +51,7 @@ Run Java tests satisfying a particular regex:
 
 import argparse
 import contextlib
+import email.utils
 import errno
 import functools
 import getpass
@@ -74,6 +75,7 @@ import threading
 import time
 import traceback
 
+from dataclasses import asdict as dataclasses_asdict
 from datetime import datetime
 
 from collections import defaultdict
@@ -131,6 +133,7 @@ from yugabyte.common_util import (  # noqa
     is_macos,
 )
 from yugabyte import artifact_upload  # noqa
+from yugabyte import worker_shape  # noqa
 
 REPEAT_FAILURE_LIMIT = 50
 
@@ -234,15 +237,20 @@ THREAD_JOIN_TIMEOUT_SEC = 10
 
 ARCHIVE_SHA_FILE_NAME = 'extracted_from_archive.sha256'
 
-# An archive already in GCS is reused only while younger than this. The bucket has to keep an
-# object for longer than this plus the longest run: a worker downloads the archive at its first
-# task on that tree, for the baseline tree hours into the run, and fails its tasks if a lifecycle
-# rule has deleted the object by then.
-ARCHIVE_GCS_MAX_REUSE_AGE_SEC = 24 * 3600
+# An archive already in object storage (GCS or S3) is reused only while younger than this. The
+# bucket has to keep an object for longer than this plus the longest run: a worker downloads the
+# archive at its first task on that tree, for the baseline tree hours into the run, and fails its
+# tasks if a lifecycle rule has deleted the object by then.
+ARCHIVE_STORAGE_MAX_REUSE_AGE_SEC = 24 * 3600
 GCP_METADATA_TOKEN_URL = (
     'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token')
-GCS_DOWNLOAD_ATTEMPTS = 3
-GCS_DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024
+ARCHIVE_DOWNLOAD_ATTEMPTS = 3
+ARCHIVE_DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024
+# How long one attempt of the aws CLI to copy the archive from S3 may take. All the attempts
+# together stay inside ARCHIVE_LOCK_WAIT_SEC, which is how long the other tasks of a worker wait
+# for the one that downloads, with a few minutes to spare for the extraction that follows under
+# the same hold of the lock.
+S3_DOWNLOAD_TIMEOUT_SEC = 5 * 60
 
 # The untar script's first command: it waits for the lock on fd 200, which the script opens on the
 # lock file. A caller that already holds that lock (hold_archive_lock) puts the no-op in its place.
@@ -252,12 +260,18 @@ UNTAR_SCRIPT_LOCK_HELD_CMD = ': # the caller holds the lock'
 # untar script's own wait only has an extraction to sit out.
 ARCHIVE_LOCK_WAIT_SEC = 20 * 60
 ARCHIVE_LOCK_POLL_SEC = 0.2
+# Files the untar script leaves next to itself for its caller (initialize_remote_task), named by
+# these suffixes on the script's path: the first one's modification time is when the script held
+# the lock, and the second exists if the script extracted the archive.
+UNTAR_SCRIPT_LOCK_HELD_SUFFIX = '.lock_held'
+UNTAR_SCRIPT_EXTRACTED_SUFFIX = '.extracted'
 
 UNTAR_SCRIPT_TEMPLATE = """#!{bash_shebang}
 set -euo pipefail
 (
     PATH=/usr/local/bin:$PATH
     {take_lock}
+    : >'{untar_script_path}{lock_held_suffix}'
     # Check existing workspace.
     if [[ -d '{remote_yb_src_root}' ]]; then
         previous_sha256_file_path='{remote_yb_src_root}/{archive_sha_file_name}'
@@ -278,6 +292,7 @@ set -euo pipefail
         fi
     fi
     if [[ ! -d '{remote_yb_src_root}' ]]; then
+        : >'{untar_script_path}{extracted_suffix}'
         if [[ ! -f '{untar_script_path_for_reference}' ]]; then
             cp '{untar_script_path}' '{untar_script_path_for_reference}'
         fi
@@ -437,120 +452,186 @@ def remember_archive_for_workers(archive_path: str) -> None:
 
 
 # Whether conf's archive reaches the workers through Spark's addFile. An archive the driver
-# published to GCS is not: Spark copies every added file to every executor before its first task,
-# needed or not, so adding it as well would bring back the transfer the GCS path avoids.
+# published to object storage is not: Spark copies every added file to every executor before its
+# first task, needed or not, so adding it as well would bring back the transfer that path avoids.
 def archive_sent_through_spark(conf: yb_dist_tests.TestConfig) -> bool:
-    return conf.archive_for_workers is not None and conf.archive_gcs_url is None
+    return conf.archive_for_workers is not None and conf.archive_storage_url is None
 
 
-def gcs_object_age_sec(gcs_url: str) -> Optional[float]:
-    """Age of the GCS object in seconds, or None if it does not exist or cannot be described."""
+def parse_storage_url(url: str) -> Tuple[str, str, str]:
+    """The scheme ('gs' or 's3'), bucket and object name of an object storage URL."""
+    scheme, separator, rest = url.partition('://')
+    if not separator or scheme not in ('gs', 's3'):
+        raise ValueError("Not a gs:// or s3:// URL: %s" % url)
+    bucket, _, object_name = rest.partition('/')
+    if not bucket or not object_name:
+        raise ValueError("No bucket or object name in %s" % url)
+    return scheme, bucket, object_name
+
+
+def storage_object_age_sec(url: str) -> Optional[float]:
+    """Age of the GCS or S3 object in seconds, or None if it is not there or cannot be described."""
+    scheme, bucket, object_name = parse_storage_url(url)
+    if scheme == 'gs':
+        describe_cmd = ['gcloud', 'storage', 'objects', 'describe', url,
+                        '--format=value(creation_time)']
+    else:
+        describe_cmd = ['aws', 's3api', 'head-object', '--bucket', bucket, '--key', object_name,
+                        '--query', 'LastModified', '--output', 'text']
     result = subprocess.run(
-        ['gcloud', 'storage', 'objects', 'describe', gcs_url,
-         '--format=value(creation_time)'],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        describe_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     created = result.stdout.strip()
     if result.returncode != 0 or not created:
         return None
     try:
         created_at = datetime.fromisoformat(created.replace('Z', '+00:00'))
     except ValueError:
-        return None
+        try:
+            # Version 1 of the aws CLI prints S3's own format: "Tue, 01 Dec 2026 17:46:34 GMT".
+            created_at = email.utils.parsedate_to_datetime(created)
+        except (TypeError, ValueError):
+            return None
     return time.time() - created_at.timestamp()
 
 
-# TODO(DEVOPS-4059): the archive reaches the workers in two ways, from GCS on a GCP cluster and
-# through Spark's file server everywhere else. Make object storage the one way on AWS clusters too:
-# an S3 prefix, with the upload, the reuse check and the download handling s3:// as they do gs://.
-def publish_archive_to_gcs(conf: yb_dist_tests.TestConfig, prefix: Optional[str]) -> None:
+def storage_copy_cmd(source: str, destination: str) -> List[str]:
+    """The cloud CLI command that copies between a local file and a gs:// or s3:// URL."""
+    if source.startswith('gs://') or destination.startswith('gs://'):
+        return ['gcloud', 'storage', 'cp', source, destination]
+    return ['aws', 's3', 'cp', '--only-show-errors', source, destination]
+
+
+def publish_archive_to_storage(conf: yb_dist_tests.TestConfig, prefix: Optional[str]) -> None:
     """
-    Uploads conf's worker archive under the gs:// prefix (--archive_gcs_prefix), named by its
-    checksum, and records its URL in conf.archive_gcs_url, so that the workers download it from GCS
-    instead of all fetching it from the driver through Spark's file server, where the driver's
-    network link is the limit. Best-effort: without the prefix, on macOS, or if the upload fails,
-    the URL stays unset and the archive goes through Spark as before. The caller passes a prefix
-    only for a Spark cluster on GCP: the workers get their GCS credentials from the GCP metadata
-    server, and nothing on a worker falls back to Spark.
+    Uploads conf's worker archive under the gs:// or s3:// prefix (--archive_storage_prefix), named
+    by its checksum, and records its URL in conf.archive_storage_url, so that the workers download
+    it from object storage instead of all fetching it from the driver through Spark's file server,
+    where the driver's network link is the limit. Best-effort: without the prefix, on macOS, or if
+    the upload fails, the URL stays unset and the archive goes through Spark as before. The caller
+    passes a prefix in the cloud the Spark cluster runs in, GCS on GCP and S3 on AWS: a worker reads
+    the object with its own VM's credentials, and nothing on a worker falls back to Spark.
     """
     prefix = (prefix or '').strip()
     if not prefix or is_macos() or not conf.archive_for_workers or not conf.archive_sha256sum:
         return
-    if not prefix.startswith('gs://'):
-        logging.warning("--archive_gcs_prefix %s is not a gs:// URL, sending the archive through "
-                        "Spark", prefix)
+    if not prefix.startswith(('gs://', 's3://')):
+        logging.warning("--archive_storage_prefix %s is not a gs:// or s3:// URL, sending the "
+                        "archive through Spark", prefix)
         return
-    gcs_url = '%s/%s.tar.gz' % (prefix.rstrip('/'), conf.archive_sha256sum)
+    url = '%s/%s.tar.gz' % (prefix.rstrip('/'), conf.archive_sha256sum)
     start_time_sec = time.time()
     try:
-        age_sec = gcs_object_age_sec(gcs_url)
-        reused = age_sec is not None and age_sec < ARCHIVE_GCS_MAX_REUSE_AGE_SEC
+        age_sec = storage_object_age_sec(url)
+        reused = age_sec is not None and age_sec < ARCHIVE_STORAGE_MAX_REUSE_AGE_SEC
         if not reused:
-            subprocess.check_call(['gcloud', 'storage', 'cp', conf.archive_for_workers, gcs_url])
-    except (OSError, subprocess.CalledProcessError) as error:
+            subprocess.check_call(storage_copy_cmd(conf.archive_for_workers, url))
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         logging.warning("Could not upload %s to %s, sending it through Spark instead: %s",
-                        conf.archive_for_workers, gcs_url, error)
+                        conf.archive_for_workers, url, error)
         return
-    conf.archive_gcs_url = gcs_url
-    logging.info("Workers will download the archive from %s (%s, %.1f sec)", gcs_url,
+    conf.archive_storage_url = url
+    logging.info("Workers will download the archive from %s (%s, %.1f sec)", url,
                  'already there' if reused else 'uploaded', time.time() - start_time_sec)
 
 
-def parse_gcs_url(gcs_url: str) -> Tuple[str, str]:
-    if not gcs_url.startswith('gs://'):
-        raise ValueError("Not a gs:// URL: %s" % gcs_url)
-    bucket, _, object_name = gcs_url[len('gs://'):].partition('/')
-    if not bucket or not object_name:
-        raise ValueError("No bucket or object name in %s" % gcs_url)
-    return bucket, object_name
-
-
-# Runs on a Spark worker. Streams the object to dest_path with the worker VM's own service account
-# (from the GCP metadata server, so the worker needs no key file), hashing it on the way, and moves
-# it into place only if the checksum matches. Retries a few times before giving up.
-def download_archive_from_gcs(gcs_url: str, dest_path: str, expected_sha256sum: str) -> None:
+# Writes everything stream has to path and returns the SHA256 sum of it.
+def write_stream_and_hash(stream: Any, path: str) -> str:
     import hashlib
+
+    sha256 = hashlib.sha256()
+    with open(path, 'wb') as output_file:
+        while True:
+            chunk = stream.read(ARCHIVE_DOWNLOAD_CHUNK_BYTES)
+            if not chunk:
+                break
+            sha256.update(chunk)
+            output_file.write(chunk)
+    return sha256.hexdigest()
+
+
+# Runs on a Spark worker on GCP. Streams the object to tmp_path with the worker VM's own service
+# account (from the GCP metadata server, so the worker needs no key file), hashing it on the way.
+# Returns the SHA256 sum of what it wrote.
+def fetch_gcs_object(gcs_url: str, tmp_path: str) -> str:
     import urllib.parse
     import urllib.request
 
-    bucket, object_name = parse_gcs_url(gcs_url)
+    _, bucket, object_name = parse_storage_url(gcs_url)
     media_url = 'https://storage.googleapis.com/storage/v1/b/%s/o/%s?alt=media' % (
         urllib.parse.quote(bucket, safe=''), urllib.parse.quote(object_name, safe=''))
+    token_request = urllib.request.Request(
+        GCP_METADATA_TOKEN_URL, headers={'Metadata-Flavor': 'Google'})
+    with urllib.request.urlopen(token_request, timeout=30) as token_response:
+        access_token = json.load(token_response)['access_token']
+    media_request = urllib.request.Request(
+        media_url, headers={'Authorization': 'Bearer ' + access_token})
+    with urllib.request.urlopen(media_request, timeout=300) as response:
+        return write_stream_and_hash(response, tmp_path)
+
+
+# Runs on a Spark worker on AWS. Has the aws CLI write the object to its standard output and copies
+# that to tmp_path, hashing it on the way. The CLI signs the request with the credentials of the
+# worker's instance role, so the worker needs no key file. Reading the CLI's output, instead of
+# letting it write the file, leaves tmp_path as the only file on disk: the CLI downloads a file
+# under a temporary name of its own, which a killed CLI leaves behind, and a CLI whose reader is
+# gone stops instead of finishing a download nobody removes. A failure carries the CLI's own
+# message, which says why (no such key, access denied): on the driver it is the only trace of what
+# the worker saw. Returns the SHA256 sum of what it wrote.
+def fetch_s3_object(s3_url: str, tmp_path: str) -> str:
+    import tempfile
+
+    timed_out = threading.Event()
+    with tempfile.TemporaryFile() as stderr_file:
+        with subprocess.Popen(storage_copy_cmd(s3_url, '-'), stdout=subprocess.PIPE,
+                              stderr=stderr_file) as process:
+            def kill_on_timeout() -> None:
+                timed_out.set()
+                process.kill()
+
+            timer = threading.Timer(S3_DOWNLOAD_TIMEOUT_SEC, kill_on_timeout)
+            timer.start()
+            try:
+                sha256sum = write_stream_and_hash(process.stdout, tmp_path)
+                return_code = process.wait()
+            finally:
+                timer.cancel()
+                # Only still running if the copy above failed. Does nothing after the wait.
+                process.kill()
+        # A CLI that exited with 0 finished its copy, even if the timer fired just after.
+        if return_code != 0 and timed_out.is_set():
+            raise IOError("aws s3 cp did not finish in %s sec" % S3_DOWNLOAD_TIMEOUT_SEC)
+        if return_code != 0:
+            stderr_file.seek(0)
+            raise IOError("aws s3 cp exited with code %d: %s" % (
+                return_code, stderr_file.read().decode('utf-8', 'replace').strip()[-500:]))
+    return sha256sum
+
+
+# Runs on a Spark worker. Downloads the GCS or S3 object next to dest_path and moves it into place
+# only if its checksum matches. Retries a few times before giving up.
+def download_archive_from_storage(url: str, dest_path: str, expected_sha256sum: str) -> None:
+    fetch_object = fetch_gcs_object if parse_storage_url(url)[0] == 'gs' else fetch_s3_object
     last_error: Optional[Exception] = None
-    for attempt in range(1, GCS_DOWNLOAD_ATTEMPTS + 1):
+    for attempt in range(1, ARCHIVE_DOWNLOAD_ATTEMPTS + 1):
         tmp_path = '%s.download.%d' % (dest_path, random.randint(0, 2**32))
         start_time_sec = time.time()
         try:
-            token_request = urllib.request.Request(
-                GCP_METADATA_TOKEN_URL, headers={'Metadata-Flavor': 'Google'})
-            with urllib.request.urlopen(token_request, timeout=30) as token_response:
-                access_token = json.load(token_response)['access_token']
-            media_request = urllib.request.Request(
-                media_url, headers={'Authorization': 'Bearer ' + access_token})
-            sha256 = hashlib.sha256()
-            with urllib.request.urlopen(media_request, timeout=300) as response, \
-                    open(tmp_path, 'wb') as output_file:
-                while True:
-                    chunk = response.read(GCS_DOWNLOAD_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    sha256.update(chunk)
-                    output_file.write(chunk)
-            actual_sha256sum = sha256.hexdigest()
+            actual_sha256sum = fetch_object(url, tmp_path)
             if actual_sha256sum != expected_sha256sum:
                 raise IOError("SHA256 sum of %s is %s, expected %s" % (
-                    gcs_url, actual_sha256sum, expected_sha256sum))
+                    url, actual_sha256sum, expected_sha256sum))
             os.replace(tmp_path, dest_path)
-            logging.info("Downloaded %s in %.1f sec", gcs_url, time.time() - start_time_sec)
+            logging.info("Downloaded %s in %.1f sec", url, time.time() - start_time_sec)
             return
         except Exception as error:
             last_error = error
             logging.warning("Attempt %d of %d to download %s failed: %s",
-                            attempt, GCS_DOWNLOAD_ATTEMPTS, gcs_url, error)
+                            attempt, ARCHIVE_DOWNLOAD_ATTEMPTS, url, error)
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
-            if attempt < GCS_DOWNLOAD_ATTEMPTS:
+            if attempt < ARCHIVE_DOWNLOAD_ATTEMPTS:
                 time.sleep(5 * attempt)
-    raise IOError("Could not download %s: %s" % (gcs_url, last_error))
+    raise IOError("Could not download %s: %s" % (url, last_error))
 
 
 # Runs on a Spark worker. Holds the untar script's lock (flock on the same file), waiting up to
@@ -579,18 +660,21 @@ def hold_archive_lock(lock_path: str) -> Iterator[int]:
 
 # Runs on a Spark worker, before the untar script and under the same hold of its lock (the caller's
 # hold_archive_lock), so no other task can change the tree or download in between. Downloads conf's
-# archive from GCS to archive_path, unless the tree extracted from it is already in place (the
-# untar script then skips extraction and never reads the archive) or the archive is already there.
-def fetch_archive_from_gcs_if_needed(conf: yb_dist_tests.TestConfig, archive_path: str) -> None:
-    assert conf.archive_gcs_url is not None and conf.archive_sha256sum is not None
+# archive from object storage to archive_path, unless the tree extracted from it is already in
+# place (the untar script then skips extraction and never reads the archive) or the archive is
+# already there. Returns whether it downloaded.
+def fetch_archive_from_storage_if_needed(
+        conf: yb_dist_tests.TestConfig, archive_path: str) -> bool:
+    assert conf.archive_storage_url is not None and conf.archive_sha256sum is not None
     sha_file_path = os.path.join(conf.yb_src_root, ARCHIVE_SHA_FILE_NAME)
     if os.path.isfile(sha_file_path):
         with open(sha_file_path) as sha_file:
             if sha_file.read().strip() == conf.archive_sha256sum:
-                return
+                return False
     if os.path.exists(archive_path):
-        return
-    download_archive_from_gcs(conf.archive_gcs_url, archive_path, conf.archive_sha256sum)
+        return False
+    download_archive_from_storage(conf.archive_storage_url, archive_path, conf.archive_sha256sum)
+    return True
 
 
 # Distributes every remembered archive to the current context. Called on each context creation, so a
@@ -751,8 +835,9 @@ def parallel_run_test(test_descriptor_str: str, fail_count: Any, test_results: A
     task's own copy rather than module state a previous task on this worker happened to leave
     behind. env_vars carries the same job's CSI launch (see run_tests_job).
     """
+    worker_uptime_sec = read_uptime_sec()
     try:
-        initialize_remote_task(conf, env_vars)
+        setup_times = initialize_remote_task(conf, env_vars)
     except Exception as e:
         build_host = os.environ.get('YB_BUILD_HOST', None)
         if build_host:
@@ -777,6 +862,8 @@ def parallel_run_test(test_descriptor_str: str, fail_count: Any, test_results: A
     os.environ['build_type'] = conf.build_type
     os.environ['YB_RUNNING_TEST_ON_SPARK'] = '1'
     os.environ['BUILD_ROOT'] = conf.build_root
+    # run-test.sh prints it in the test's log, under the line that names this host.
+    os.environ['YB_TEST_WORKER_SHAPE'] = worker_shape.get_worker_shape()
 
     test_started_running_flag_file = yb_dist_tests.get_tmp_filename(
             prefix='yb_test_started_running_flag_file')
@@ -943,7 +1030,11 @@ def parallel_run_test(test_descriptor_str: str, fail_count: Any, test_results: A
             artifact_copy_result=artifact_copy_result,
             spark_error_copy_result=spark_error_copy_result,
             skipped=csi_result == 'skipped',
-            failed_in_earlier_task_attempt=failed_in_earlier_task_attempt))
+            failed_in_earlier_task_attempt=failed_in_earlier_task_attempt,
+            worker_host=socket.gethostname(),
+            start_time_sec=start_time_sec,
+            worker_uptime_sec=worker_uptime_sec,
+            setup_times=setup_times))
         return None
     finally:
         delete_if_exists_log_errors(test_tmp_dir)
@@ -982,17 +1073,35 @@ def get_bash_shebang() -> str:
     return '/usr/bin/env bash'
 
 
-# This is executed on a Spark executor as part of running a task.
+# How long this host has been up, or None if that cannot be read.
+def read_uptime_sec() -> Optional[float]:
+    try:
+        if is_macos():
+            # "{ sec = 1796160000, usec = 123456 } Tue Dec  1 12:00:00 2026"
+            boot_time = subprocess.check_output(
+                ['sysctl', '-n', 'kern.boottime'], text=True, timeout=10)
+            boot_time_sec = re.search(r'\bsec = (\d+)', boot_time)
+            if boot_time_sec is None:
+                return None
+            return time.time() - int(boot_time_sec.group(1))
+        with open('/proc/uptime') as uptime_file:
+            return float(uptime_file.read().split()[0])
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+
+
+# This is executed on a Spark executor as part of running a task. Returns what it spent time on.
 def initialize_remote_task(conf: yb_dist_tests.TestConfig,
-                           env_vars: Dict[str, str]) -> None:
+                           env_vars: Dict[str, str]) -> yb_dist_tests.WorkerSetupTimes:
     configure_logging()
+    setup_times = yb_dist_tests.WorkerSetupTimes()
 
     # Re-applied on every task, not once per process: Spark reuses python workers
     # (spark.python.worker.reuse), so this process may have just run a task of the other job and
     # still carry its conf and env. Setting both here is what makes that reuse safe.
     conf.set_env_on_spark_worker(env_vars)
     if not conf.archive_for_workers:
-        return
+        return setup_times
 
     from pyspark import SparkFiles  # type: ignore
     archive_name = os.path.basename(SparkFiles.get(conf.archive_for_workers))
@@ -1003,7 +1112,7 @@ def initialize_remote_task(conf: yb_dist_tests.TestConfig,
     archive_path = os.path.join(worker_tmp_dir, archive_name)
     lock_path = '/tmp/yb_dist_tests_update_archive%s.lock' % (
             conf.yb_src_root.replace('/', '__'))
-    if not conf.archive_gcs_url and not os.path.exists(archive_path):
+    if not conf.archive_storage_url and not os.path.exists(archive_path):
         raise IOError("Archive not found: %s" % archive_path)
     # We install the code into the same path where it was installed on the main build node (Jenkins
     # worker or dev server), but put it in as separate variable to have flexibility to change it
@@ -1011,14 +1120,14 @@ def initialize_remote_task(conf: yb_dist_tests.TestConfig,
     remote_yb_src_root = conf.yb_src_root
     remote_yb_src_job_dir = os.path.dirname(remote_yb_src_root)
 
+    untar_script_path = os.path.join(
+            worker_tmp_dir, 'untar_archive_once_%d.sh' % random.randint(0, 2**64))
     try:
         subprocess.check_call([
             'mkdir',
             '-p',
             remote_yb_src_job_dir])
 
-        untar_script_path = os.path.join(
-                worker_tmp_dir, 'untar_archive_once_%d.sh' % random.randint(0, 2**64))
         # We also copy the temporary script here for later reference.
         untar_script_path_for_reference = os.path.join(
                 worker_tmp_dir, 'untar_archive_once.sh')
@@ -1032,24 +1141,41 @@ def initialize_remote_task(conf: yb_dist_tests.TestConfig,
                 archive_sha_file_name=ARCHIVE_SHA_FILE_NAME,
                 bash_shebang=bash_shebang,
                 expected_archive_sha256sum=expected_archive_sha256sum,
+                extracted_suffix=UNTAR_SCRIPT_EXTRACTED_SUFFIX,
+                lock_held_suffix=UNTAR_SCRIPT_LOCK_HELD_SUFFIX,
                 lock_path=lock_path,
                 remote_yb_src_job_dir=remote_yb_src_job_dir,
                 remote_yb_src_root=remote_yb_src_root,
-                take_lock=(UNTAR_SCRIPT_LOCK_HELD_CMD if conf.archive_gcs_url
+                take_lock=(UNTAR_SCRIPT_LOCK_HELD_CMD if conf.archive_storage_url
                            else UNTAR_SCRIPT_TAKE_LOCK_CMD),
                 untar_script_path=untar_script_path,
                 untar_script_path_for_reference=untar_script_path_for_reference))
         os.chmod(untar_script_path, 0o755)
-        if conf.archive_gcs_url:
+        if conf.archive_storage_url:
             # Not sent through Spark. One hold of the lock covers the download and the untar
             # script: released in between, another task could replace the tree after it was found
             # in place (the script would then look for an archive that was never downloaded), or
             # start a second download of an archive that is about to be extracted.
+            lock_wait_start_sec = time.time()
             with hold_archive_lock(lock_path) as lock_fd:
-                fetch_archive_from_gcs_if_needed(conf, archive_path)
+                download_start_sec = time.time()
+                setup_times.lock_wait_sec = download_start_sec - lock_wait_start_sec
+                setup_times.downloaded = fetch_archive_from_storage_if_needed(conf, archive_path)
+                extract_start_sec = time.time()
+                setup_times.download_sec = extract_start_sec - download_start_sec
                 subprocess.check_call(untar_script_path, pass_fds=(lock_fd,))
+                setup_times.extract_sec = time.time() - extract_start_sec
         else:
+            # The script waits for the lock itself, behind another task's extraction if one is
+            # running, and says when it got it.
+            script_start_sec = time.time()
             subprocess.check_call(untar_script_path)
+            script_end_sec = time.time()
+            lock_held_sec = min(script_end_sec, max(script_start_sec, os.path.getmtime(
+                untar_script_path + UNTAR_SCRIPT_LOCK_HELD_SUFFIX)))
+            setup_times.lock_wait_sec = lock_held_sec - script_start_sec
+            setup_times.extract_sec = script_end_sec - lock_held_sec
+        setup_times.extracted = os.path.exists(untar_script_path + UNTAR_SCRIPT_EXTRACTED_SUFFIX)
 
     except subprocess.CalledProcessError as e:
         logging.exception(f"Error initializing the remote task:\n"
@@ -1058,8 +1184,12 @@ def initialize_remote_task(conf: yb_dist_tests.TestConfig,
         raise e
 
     finally:
-        if os.path.exists(untar_script_path):
-            os.remove(untar_script_path)
+        for left_over_path in (untar_script_path,
+                               untar_script_path + UNTAR_SCRIPT_LOCK_HELD_SUFFIX,
+                               untar_script_path + UNTAR_SCRIPT_EXTRACTED_SUFFIX):
+            if os.path.exists(left_over_path):
+                os.remove(left_over_path)
+    return setup_times
 
 
 def list_test_descriptors(conf: yb_dist_tests.TestConfig,
@@ -1210,6 +1340,78 @@ def save_json_to_paths(
                 output_file_gzip.write(json_data_str)
 
 
+def covered_sec(intervals: List[Tuple[float, float]]) -> float:
+    """The length of time the (start, end) intervals cover, an overlap counted once."""
+    total_sec = 0.0
+    covered_until_sec = float('-inf')
+    for start_sec, end_sec in sorted(intervals):
+        if end_sec > covered_until_sec:
+            total_sec += end_sec - max(start_sec, covered_until_sec)
+            covered_until_sec = end_sec
+    return total_sec
+
+
+def summarize_worker_time(results: List[yb_dist_tests.TestResult]) -> Dict[str, Any]:
+    """
+    What a job's workers spent their time on, from the results of its tests. Leaves out results
+    that carry no worker (a result not built by a task).
+
+    - workers, tests: how many workers ran the tests, and how many tests.
+    - setups: how many times a task downloaded or extracted the archive.
+    - lock_wait_sec, download_sec, extract_sec, test_sec: each phase summed over the tests. Tasks
+      that run at the same time on one worker each add their own, so a sum can exceed the span.
+    - worker_span_sec: each worker's time from the start of its first setup to the end of its last
+      test, summed.
+    - worker_busy_sec: the part of that in which a setup or a test of the job was running on the
+      worker, counted once where several ran at the same time. The rest of the span is what the
+      tasks did after their tests (copying logs and artifacts, closing the test in CSI), the
+      worker's waits for its next task, and other jobs' tasks.
+    - median_worker_uptime_at_first_task_sec: how long the workers had been up when the job's
+      first task reached them.
+    """
+    by_host: Dict[str, List[yb_dist_tests.TestResult]] = defaultdict(list)
+    for result in results:
+        if result.worker_host is not None and result.start_time_sec is not None:
+            by_host[result.worker_host].append(result)
+    timed = [result for host_results in by_host.values() for result in host_results]
+
+    def setup_of(result: yb_dist_tests.TestResult) -> yb_dist_tests.WorkerSetupTimes:
+        return result.setup_times or yb_dist_tests.WorkerSetupTimes()
+
+    def setup_and_test(result: yb_dist_tests.TestResult) -> Tuple[float, float]:
+        times = setup_of(result)
+        start_sec = cast(float, result.start_time_sec)
+        return (start_sec - times.lock_wait_sec - times.download_sec - times.extract_sec,
+                start_sec + result.elapsed_time_sec)
+
+    span_sec = 0.0
+    busy_sec = 0.0
+    first_task_uptimes_sec = []
+    for host_results in by_host.values():
+        intervals = [setup_and_test(result) for result in host_results]
+        span_sec += max(end_sec for _, end_sec in intervals) - min(
+            start_sec for start_sec, _ in intervals)
+        busy_sec += covered_sec(intervals)
+        first = min(host_results, key=lambda result: cast(float, result.start_time_sec))
+        if first.worker_uptime_sec is not None:
+            first_task_uptimes_sec.append(first.worker_uptime_sec)
+    first_task_uptimes_sec.sort()
+    return dict(
+        workers=len(by_host),
+        tests=len(timed),
+        setups=sum(1 for result in timed
+                   if setup_of(result).downloaded or setup_of(result).extracted),
+        lock_wait_sec=round(sum(setup_of(result).lock_wait_sec for result in timed), 1),
+        download_sec=round(sum(setup_of(result).download_sec for result in timed), 1),
+        extract_sec=round(sum(setup_of(result).extract_sec for result in timed), 1),
+        test_sec=round(sum(result.elapsed_time_sec for result in timed), 1),
+        worker_span_sec=round(span_sec, 1),
+        worker_busy_sec=round(busy_sec, 1),
+        median_worker_uptime_at_first_task_sec=(
+            round(first_task_uptimes_sec[len(first_task_uptimes_sec) // 2], 1)
+            if first_task_uptimes_sec else None))
+
+
 def save_report(
         conf: yb_dist_tests.TestConfig,
         report_base_dir: str,
@@ -1253,7 +1455,12 @@ def save_report(
             elapsed_time_sec=result.elapsed_time_sec,
             exit_code=result.exit_code,
             language=test_descriptor.language,
-            artifact_paths=result.artifact_paths
+            artifact_paths=result.artifact_paths,
+            worker_host=result.worker_host,
+            start_time_sec=result.start_time_sec,
+            worker_uptime_sec=result.worker_uptime_sec,
+            setup_times=(dataclasses_asdict(result.setup_times)
+                         if result.setup_times is not None else None)
         )
         test_reports_by_descriptor[test_descriptor.descriptor_str] = test_report_dict
         error_output_path = test_descriptor.rel_error_output_path
@@ -1273,6 +1480,7 @@ def save_report(
         conf=vars(conf),
         total_elapsed_time_sec=total_elapsed_time_sec,
         jenkins_env_vars=jenkins_env_var_values,
+        worker_time=summarize_worker_time(results),
         tests=test_reports_by_descriptor)
 
     full_report_paths = []
@@ -1905,6 +2113,8 @@ def run_tests_job(test_descriptors: List[yb_dist_tests.TestDescriptor], rerun: b
     results = []
     for rlist in test_results.value:
         results.extend(rlist)
+    logging.info("Job %s: worker time %s", job_group,
+                 json.dumps(summarize_worker_time(results), sort_keys=True))
     return results
 
 
@@ -2069,7 +2279,7 @@ def filter_already_run_on_baseline(
 # context while tar runs.
 def prepare_baseline_conf_and_archive(
         baseline_build_root: str, send_archive_to_workers: bool,
-        archive_gcs_prefix: Optional[str] = None) -> yb_dist_tests.TestConfig:
+        archive_storage_prefix: Optional[str] = None) -> yb_dist_tests.TestConfig:
     conf = yb_dist_tests.make_conf_for_build_root(
         baseline_build_root, send_archive_to_workers,
         yb_dist_tests.BASELINE_ARCHIVE_FOR_WORKERS_NAME)
@@ -2077,7 +2287,7 @@ def prepare_baseline_conf_and_archive(
     if send_archive_to_workers:
         # Include the baseline tree's own Maven repo, as its build recorded it.
         create_archive_and_record_checksum(conf, get_mvn_local_repo(conf.build_root))
-        publish_archive_to_gcs(conf, archive_gcs_prefix)
+        publish_archive_to_storage(conf, archive_storage_prefix)
 
     return conf
 
@@ -2685,12 +2895,12 @@ def main() -> None:
                         help='When --send_archive_to_workers is specified, use this option to '
                              're-create the archive that we would send to workers even if it '
                              'already exists.')
-    parser.add_argument('--archive_gcs_prefix',
-                        help='A gs:// prefix. With --send_archive_to_workers, upload the archive '
-                             'there and have the workers download it from GCS instead of '
-                             'receiving it through Spark from this host. Only for a Spark cluster '
-                             'on GCP. Ignored on macOS; if the upload fails, the archive goes '
-                             'through Spark.')
+    parser.add_argument('--archive_storage_prefix',
+                        help='A gs:// or s3:// prefix. With --send_archive_to_workers, upload the '
+                             'archive there and have the workers download it from object storage '
+                             'instead of receiving it through Spark from this host. gs:// only '
+                             'for a Spark cluster on GCP, s3:// only for one on AWS. Ignored on '
+                             'macOS; if the upload fails, the archive goes through Spark.')
     parser.add_argument('--max-num-test_failures', type=int, dest='max_num_test_failures',
                         default=None,
                         help='Maximum number of test failures before aborting the Spark test job.'
@@ -2898,7 +3108,7 @@ def main() -> None:
             create_archive_and_record_checksum(conf, mvn_local_repo)
         else:
             yb_dist_tests.compute_archive_sha256sum(conf)
-        publish_archive_to_gcs(conf, args.archive_gcs_prefix)
+        publish_archive_to_storage(conf, args.archive_storage_prefix)
 
     # Same for the baseline tree, if the failed tests are going to run on it. Best-effort like the
     # rest of the baseline work: anything wrong with that tree (an out-of-tree Maven repo, a partial
@@ -2907,7 +3117,8 @@ def main() -> None:
     if args.baseline_build_root:
         try:
             baseline_conf = prepare_baseline_conf_and_archive(
-                args.baseline_build_root, args.send_archive_to_workers, args.archive_gcs_prefix)
+                args.baseline_build_root, args.send_archive_to_workers,
+                args.archive_storage_prefix)
         except Exception:
             logging.exception("Could not prepare the baseline build at %s for the workers; "
                               "not running the failed tests on it", args.baseline_build_root)
@@ -2976,10 +3187,10 @@ def main() -> None:
         app_name_details += ['{} repetitions of {} tests'.format(num_repetitions, spark_test_cnt)]
     init_spark_context(conf, app_name_details)
 
-    if baseline_conf is not None and baseline_conf.archive_gcs_url is not None:
+    if baseline_conf is not None and baseline_conf.archive_storage_url is not None:
         # Only the workers that run a task on the baseline tree download it, when they get one.
         logging.info("Baseline test run: enabled; workers download the baseline archive from %s",
-                     baseline_conf.archive_gcs_url)
+                     baseline_conf.archive_storage_url)
     elif baseline_conf is not None and baseline_conf.archive_for_workers is not None:
         # Send the baseline build's worker archive along with the diff's. Workers rebuild the
         # baseline tree at its own yb_src_root - a distinct path from the diff tree

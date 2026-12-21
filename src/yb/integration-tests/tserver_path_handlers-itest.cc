@@ -205,8 +205,19 @@ TEST_F(TServerPathHandlersItest, TestSnapshotsEndpoint) {
   auto schedule_id = ASSERT_RESULT(snapshot_util.CreateSchedule(
       table, YQL_DATABASE_CQL, kTableName.namespace_name(), client::WaitSnapshot::kTrue));
 
-  auto rows = ASSERT_RESULT(path_handlers_util::GetHtmlTableRows(
-      tserver_http_url_ + "/snapshots", "snapshots_" + kTableName.namespace_name()));
+  // Only the tablet leader is sure to have a complete snapshot; this tserver may be a follower.
+  // While it creates the snapshot, the page lists the checkpoint staging dir without a schedule.
+  std::vector<std::vector<std::string>> rows;
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    auto result = path_handlers_util::GetHtmlTableRows(
+        tserver_http_url_ + "/snapshots", "snapshots_" + kTableName.namespace_name());
+    // The page has no table if a snapshot dir was renamed while the page was listing it.
+    if (!result.ok() && result.status().IsNotFound()) {
+      return false;
+    }
+    rows = VERIFY_RESULT(std::move(result));
+    return rows.size() >= 2 && rows[1][4] == schedule_id.ToString();
+  }, 30s * kTimeMultiplier, "Wait for scheduled snapshot on tserver"));
   ASSERT_GE(rows.size(), 2);
 
   ASSERT_EQ(rows[0][0], "Active RocksDB");

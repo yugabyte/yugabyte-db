@@ -2,6 +2,9 @@
 
 package com.yugabyte.yw.forms;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.yugabyte.yw.models.common.YbaApi;
+import com.yugabyte.yw.models.common.YbaApi.YbaApiVisibility;
 import io.swagger.annotations.ApiModel;
 import io.swagger.annotations.ApiModelProperty;
 import java.util.Map;
@@ -29,6 +32,8 @@ public class AdditionalServicesStateData {
     @ApiModelProperty private Integer reportInterval;
 
     @ApiModelProperty private String preferPattern;
+
+    @ApiModelProperty private Boolean sigkillOnly;
   }
 
   @Data
@@ -45,8 +50,30 @@ public class AdditionalServicesStateData {
 
   @ApiModelProperty private boolean earlyoomEnabled;
 
+  // Jackson sets this through setEarlyoomEnabled only when a request includes earlyoomEnabled. A
+  // request that omits it deserializes earlyoomEnabled as false, which is not a user opt-out. An
+  // explicit "earlyoomEnabled": null also calls the setter (with false), so it counts as an
+  // explicit false, i.e. an opt-out.
+  @JsonIgnore
+  @ApiModelProperty(hidden = true)
+  private transient boolean earlyoomEnabledSet;
+
+  // Set by YBA, never taken from a request. Tells a user opt-out apart from a universe created
+  // while enable_earlyoom_by_default was off: both store earlyoomEnabled = false, but only the
+  // latter may get earlyoom on OS upgrade.
+  @ApiModelProperty(
+      value = "YbaApi Internal. Earlyoom was disabled by the user",
+      accessMode = ApiModelProperty.AccessMode.READ_ONLY)
+  @YbaApi(visibility = YbaApiVisibility.INTERNAL, sinceYBAVersion = "2026.2.0.0")
+  private boolean earlyoomDisabledByUser;
+
   @ApiModelProperty("Configuration per provider")
   private Map<UUID, PerProviderState> perProviderConfig;
+
+  public void setEarlyoomEnabled(boolean earlyoomEnabled) {
+    this.earlyoomEnabled = earlyoomEnabled;
+    this.earlyoomEnabledSet = true;
+  }
 
   /**
    * Parse earlyoom config from command line args used for configuration.
@@ -93,6 +120,8 @@ public class AdditionalServicesStateData {
           }
         } else if (key.equals("-r")) {
           parseInt("report interval", value, result::setReportInterval, ignoreErrors);
+        } else if (key.equals("-K")) {
+          result.setSigkillOnly(true);
         }
       }
     }
@@ -109,6 +138,9 @@ public class AdditionalServicesStateData {
     }
     if (config.getReportInterval() != null && config.getReportInterval() > 0) {
       sb.append(" -r ").append(config.getReportInterval());
+    }
+    if (config.getSigkillOnly() != null && config.getSigkillOnly().booleanValue()) {
+      sb.append(" -K");
     }
     return sb.toString().trim();
   }

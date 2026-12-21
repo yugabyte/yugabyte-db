@@ -53,6 +53,9 @@ class CatalogManagerCdcBgTasks final {
   Status Init();
   void Shutdown();
 
+  // Runs the next pass now rather than after catalog_manager_cdc_bg_task_wait_ms.
+  void Wake();
+
  private:
   void Run();
   void RunOnceAsLeader(const LeaderEpoch& epoch);
