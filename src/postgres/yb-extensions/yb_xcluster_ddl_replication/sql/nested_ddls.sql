@@ -58,3 +58,52 @@ DROP EXTENSION pgcrypto;
 
 SELECT yb_data FROM public.TEST_filtered_ddl_queue() ORDER BY ddl_end_time;
 select * from TEST_verify_replicated_ddls();
+
+CALL TEST_reset();
+
+-- A user ddl_command_start trigger whose name sorts before ours fires before
+-- the DDL is processed.  The statements it runs must not replace the captured
+-- text of the DDL.
+CREATE FUNCTION set_lock_timeout() RETURNS event_trigger LANGUAGE plpgsql AS $$
+BEGIN
+  SET LOCAL lock_timeout = '10s';
+END $$;
+CREATE EVENT TRIGGER aaa_guard ON ddl_command_start
+  EXECUTE FUNCTION set_lock_timeout();
+CREATE TABLE guarded_tbl (id INT);
+CREATE EXTENSION "uuid-ossp";
+ALTER EXTENSION "uuid-ossp" UPDATE;
+DROP EXTENSION "uuid-ossp";
+REFRESH MATERIALIZED VIEW CONCURRENTLY mv;
+DROP EVENT TRIGGER aaa_guard;
+
+-- Same with a ddl_command_start trigger that fires after ours, and with a
+-- ddl_command_end trigger.
+CREATE EVENT TRIGGER zzz_guard ON ddl_command_start
+  EXECUTE FUNCTION set_lock_timeout();
+CREATE EVENT TRIGGER end_guard ON ddl_command_end
+  EXECUTE FUNCTION set_lock_timeout();
+CREATE TABLE guarded_tbl2 (id INT);
+CREATE EXTENSION "uuid-ossp";
+DROP EXTENSION "uuid-ossp";
+DROP EVENT TRIGGER zzz_guard;
+DROP EVENT TRIGGER end_guard;
+
+SELECT yb_data FROM public.TEST_filtered_ddl_queue() ORDER BY ddl_end_time;
+select * from TEST_verify_replicated_ddls();
+
+CALL TEST_reset();
+
+-- A DDL run by a trigger that fires before ours is processed as a statement of
+-- its own, and both DDLs are captured with their own text.
+CREATE FUNCTION create_audit_seq() RETURNS event_trigger LANGUAGE plpgsql AS $$
+BEGIN
+  CREATE SEQUENCE IF NOT EXISTS audit_seq;
+END $$;
+CREATE EVENT TRIGGER aaa_audit ON ddl_command_start
+  WHEN TAG IN ('CREATE TABLE') EXECUTE FUNCTION create_audit_seq();
+CREATE TABLE audited_tbl (id INT);
+DROP EVENT TRIGGER aaa_audit;
+
+SELECT yb_data FROM public.TEST_filtered_ddl_queue() ORDER BY ddl_end_time;
+select * from TEST_verify_replicated_ddls();

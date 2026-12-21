@@ -155,7 +155,7 @@ global variables in `yb_xcluster_ddl_replication.c`:
 |---|---|---|
 | Fires on | Every utility statement, DDL or not, including ones event triggers cannot see (e.g., `CREATE DATABASE`) | Event-trigger-capable DDLs only |
 | Information available | The raw parse tree and the exact statement text | The resolved effects: created/dropped/rewritten objects and their OIDs |
-| Role | Save the statement text into globals; track which node is being processed; set the target-bypass default; clean all of it up when the statement ends | Decide whether and how to replicate; build the JSON payload; write to `ddl_queue` / `replicated_ddls` |
+| Role | Save the statement text into globals; track which node is being processed; set the target-bypass default; restore the enclosing statement's state when the statement ends | Decide whether and how to replicate; build the JSON payload; write to `ddl_queue` / `replicated_ddls` |
 
 ### The processing rule
 
@@ -169,8 +169,7 @@ makes one binary choice:
   the node itself is nothing to replicate, but a DDL nested inside it is.
 - **Process this node** and then **ignore the rest of its subtree**.  Replaying
   the processed statement on the target reproduces everything beneath it, so
-  the subtree must not be captured (it would double-execute) or clobber the
-  captured text.
+  the subtree must not be replicated (it would double-execute).
   - Note that "Process" doesn't necessarily mean we will replicate the
     statement.  We may choose to not replicate (temp table), in which case we
     still choose to ignore all its children.
@@ -180,33 +179,39 @@ makes one binary choice:
 Note that the hook is installed by `_PG_init` when the library is loaded, and
 the library is in YugabyteDB's default `shared_preload_libraries`.  So the hook
 runs in every backend of every database, even ones where the extension has not
-been created; there it just captures and clears statement state without any
+been created; there it just captures and restores statement state without any
 event triggers ever firing, and nothing is replicated.
 
 The hook brackets every utility statement:
 
 ```
 XClusterProcessUtility
-  HandleQueryStart            -> set target-bypass default; save statement
-  |                              text + parse tree into globals (unless inside
-  |                              a processed node's subtree)
+  (save the enclosing statement's capture in a local)
+  HandleQueryStart            -> set target-bypass default; capture this
+  |                              statement's text and command tag
   standard_ProcessUtility     -> the DDL itself runs here;
   |                              event triggers also fire at this point
   PG_FINALLY:
-    HandleQueryEnd            -> clear the captured state
+    HandleQueryEnd            -> reset the processed-node depths
+    (restore the enclosing statement's capture)
 ```
 
-`HandleQueryStart` saves the statement's text bounds (`query_string`,
-`query_location`, `query_len`) and parse tree into global variables, unless a
-node is already being processed (in that case this statement is part of its
-subtree and must not overwrite the captured text).  `HandleQueryStart` also
-sets `yb_xcluster_target_ddl_bypass` on the target side to handle replicated
-DDLs there, and verifies statements run by extension scripts (see
-[Extension DDLs](#extension-ddls)).
+`captured_stmt` holds the text bounds and command tag of the complete statement
+currently running.  Every complete statement captures itself on entry and
+restores its enclosing statement's capture on exit, so the C stack of nested
+hook calls is the statement stack.  Event triggers fire from inside their own
+statement's `standard_ProcessUtility`, after every statement nested under it
+has returned, so a trigger always reads its own statement's text.  That holds
+whatever ran before it: user event triggers that sort earlier (they fire
+before `handle_ddl_start`), SPI statements, or functions.  The triggers take
+the parse tree from `EventTriggerData`.  `handle_ddl_start` and
+`handle_ddl_end` raise an error if the capture is missing or its command tag
+differs from the trigger's, so a capture bug fails the DDL on the source
+instead of queueing text the target cannot replay.
 
-`HandleQueryEnd` clears all the state once the DDL finishes executing.  Because
-the teardown is in `PG_FINALLY`, a failing DDL cannot leak captured state into
-the next statement.
+`HandleQueryStart` also sets `yb_xcluster_target_ddl_bypass` on the target side
+to handle replicated DDLs there.  Because the restore is in `PG_FINALLY`, a
+failing DDL cannot leak captured state into the next statement.
 
 Statements run as subcommands are ignored entirely (no capture, no teardown).
 We already capture and replicate the outer statement, which will run all of
@@ -236,7 +241,7 @@ this extension:
   be replicated, writes to the extension tables.
 
 Every entry point does nothing when the extension should not act on the
-command (this check is done by `IsDisabled`):
+command:
 
 - When the database is not in xCluster automatic mode (the replication role is
   neither `AUTOMATIC_SOURCE` nor `AUTOMATIC_TARGET`).
@@ -251,7 +256,7 @@ For a DDL on the source (replication role `AUTOMATIC_SOURCE`):
 
 ```
 XClusterProcessUtility
-  HandleQueryStart      -> capture query_string / parsetree
+  HandleQueryStart      -> capture the statement text and tag
   standard_ProcessUtility
     ddl_command_start   -> HandleSourceDDLStart
                             reset yb_should_replicate_ddl, clear rewrite list
@@ -262,7 +267,8 @@ XClusterProcessUtility
     ddl_command_end     -> HandleSourceDDLEnd
                              decide replication; if replicating, build JSON
                              and INSERT into ddl_queue + replicated_ddls
-  HandleQueryEnd        -> tear down captured state
+  HandleQueryEnd        -> reset the processed-node depths
+  (restore the enclosing capture)
 ```
 
 The decision of whether to replicate is made at `ddl_command_end`.  For each
@@ -346,16 +352,15 @@ would never reach the source-capture path.
 `REFRESH MATERIALIZED VIEW CONCURRENTLY` runs nested utility statements: while
 it executes, it builds SQL strings like `CREATE TEMP TABLE ...`,
 `DROP TABLE ...` and runs them through SPI.  Each of those statements re-enters
-the parser and `XClusterProcessUtility` like any client statement.  Without
-special handling, each nested statement would overwrite and then clear the
-captured query string before the outer `REFRESH`'s `ddl_command_end` fires
-(recording an empty query) and would also fire its own event triggers,
-incorrectly trying to replicate the internal temp-table DDLs.
+the parser and `XClusterProcessUtility` like any client statement, and fires
+its own event triggers.  Without special handling, the extension would try to
+replicate the internal temp-table DDLs.
 
-This is handled entirely by [the processing rule](#the-processing-rule): the
-`REFRESH` is processed at its `ddl_command_start`, so its nested statements
-are part of its subtree and are ignored: they neither capture query text nor
-fire the extension's trigger logic.  The `REFRESH`'s own `ddl_command_end`
+This is handled by [the processing rule](#the-processing-rule): the `REFRESH`
+is processed at its `ddl_command_start`, so its nested statements are part of
+its subtree and the extension's trigger logic ignores them.  Their captures
+are restored on exit, so the `REFRESH`'s text is intact at its
+`ddl_command_end`.  The `REFRESH`'s own `ddl_command_end`
 still replicates the statement normally.  This also covers the edge case of a
 `REFRESH` nested inside another `REFRESH` (e.g., run from a function in the
 matview query): the inner one is part of the outer's subtree, so it is ignored.

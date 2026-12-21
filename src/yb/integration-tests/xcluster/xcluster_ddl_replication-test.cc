@@ -725,6 +725,35 @@ TEST_F(XClusterDDLReplicationTest, CreateExtensionWithPreexistingEndOfStatementT
       "CREATE TABLE t (key int PRIMARY KEY)");
 }
 
+// Ensure replication handles a user ddl_command_start trigger that fires before ours (aaa_guard
+// sorts first), and that the statement it runs doesn't change the DDL's captured text.
+TEST_F(XClusterDDLReplicationTest, DdlWithEarlierEventTriggerRunningStatement) {
+  ASSERT_OK(SetUpClustersAndReplication());
+
+  ASSERT_OK(producer_conn_->Execute(
+      "SET yb_xcluster_ddl_replication.enable_manual_ddl_replication = 1"));
+  ASSERT_OK(producer_conn_->Execute(
+      "CREATE FUNCTION set_lock_timeout() RETURNS event_trigger LANGUAGE plpgsql AS $$ "
+      "BEGIN SET LOCAL lock_timeout = '10s'; END $$"));
+  ASSERT_OK(producer_conn_->Execute(
+      "CREATE EVENT TRIGGER aaa_guard ON ddl_command_start EXECUTE FUNCTION set_lock_timeout()"));
+  ASSERT_OK(producer_conn_->Execute(
+      "SET yb_xcluster_ddl_replication.enable_manual_ddl_replication = 0"));
+
+  // Run some DDLs, each of which fires aaa_guard before our trigger.
+  ASSERT_OK(producer_conn_->Execute("CREATE TABLE guarded_tbl (key int PRIMARY KEY)"));
+  ASSERT_OK(producer_conn_->Execute("INSERT INTO guarded_tbl SELECT generate_series(1, 10)"));
+  ASSERT_OK(producer_conn_->Execute("CREATE EXTENSION \"uuid-ossp\""));
+
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  ASSERT_EQ(
+      ASSERT_RESULT(consumer_conn_->FetchRow<int64_t>("SELECT count(*) FROM guarded_tbl")), 10);
+  ASSERT_EQ(
+      ASSERT_RESULT(consumer_conn_->FetchRow<int64_t>(
+          "SELECT count(*) FROM pg_extension WHERE extname = 'uuid-ossp'")),
+      1);
+}
+
 // TODO(Julien): As part of #24888, undisable this or make this a test that this correctly fails
 // with an error.
 TEST_F(XClusterDDLReplicationTest, YB_DISABLE_TEST(BootstrappingWithNoTables)) {
