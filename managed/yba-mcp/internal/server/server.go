@@ -586,7 +586,7 @@ func (s *Server) execWarn(ctx context.Context, tg targets.Target,
 		}
 		return "no output; the CLI said:\n" + msg, "", nil
 	}
-	return res.Stdout, strings.TrimSpace(res.Stderr), nil
+	return maskSecrets(res.Stdout), strings.TrimSpace(res.Stderr), nil
 }
 
 // NewHelpHome makes the empty HOME for help calls, so they never read a user config.
