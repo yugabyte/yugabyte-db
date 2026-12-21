@@ -213,8 +213,8 @@ public class PACollectorControllerTest extends FakeDBApplication {
   }
 
   /**
-   * A universe registers in online mode through an Aeon integration, and unregisters again: each a
-   * task, the register one carrying the integration.
+   * A universe registers in connected mode through an Aeon integration, and unregisters again: each
+   * a task, the register one carrying the integration.
    */
   @Test
   public void testRegisterAndUnregisterThroughAnAeonIntegration() throws IOException {

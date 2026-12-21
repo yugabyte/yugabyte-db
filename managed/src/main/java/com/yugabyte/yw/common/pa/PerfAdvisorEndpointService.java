@@ -30,8 +30,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 
 /**
- * Perf Advisor Endpoints: the destinations a universe registered in online mode sends its collected
- * data to.
+ * Perf Advisor Endpoints: the destinations a universe registered in connected mode sends its
+ * collected data to.
  *
  * <p>YBA stores these; a collector only learns about one when a universe registered to it needs it.
  * The push is keyed by the endpoint's own uuid, which the collector treats as its export config id.
@@ -58,15 +58,15 @@ public class PerfAdvisorEndpointService {
   }
 
   /**
-   * Online mode is off by default, and the flag gates this entity as well as the registration mode
-   * - a configuration surface for a disabled feature would be a feature that is only half off.
+   * Connected mode is off by default, and the flag gates this entity as well as the registration
+   * mode - a configuration surface for a disabled feature would be a feature that is only half off.
    */
   public void checkEnabled(UUID customerUuid) {
     Customer customer = Customer.getOrBadRequest(customerUuid);
     if (!confGetter.getConfForScope(customer, CustomerConfKeys.enablePaOnlineMode)) {
       throw new PlatformServiceException(
           BAD_REQUEST,
-          "Perf Advisor online mode is not enabled. Set "
+          "Perf Advisor connected mode is not enabled. Set "
               + CustomerConfKeys.enablePaOnlineMode.getKey()
               + " to true to configure Perf Advisor Endpoints.");
     }
@@ -147,14 +147,14 @@ public class PerfAdvisorEndpointService {
     endpoint.delete();
   }
 
-  /** The customer's universes registered in online mode, by the endpoint each sends to. */
+  /** The customer's universes registered in connected mode, by the endpoint each sends to. */
   public Map<UUID, List<Universe>> universesByEndpoint(UUID customerUuid) {
     return Universe.getAllWithoutResources(Customer.get(customerUuid)).stream()
         .filter(u -> u.getUniverseDetails().getPaEndpointUuid() != null)
         .collect(Collectors.groupingBy(u -> u.getUniverseDetails().getPaEndpointUuid()));
   }
 
-  /** The universes registered in online mode against this endpoint. */
+  /** The universes registered in connected mode against this endpoint. */
   public List<Universe> universesUsing(PerfAdvisorEndpoint endpoint) {
     return Universe.getAllWithoutResources(Customer.get(endpoint.getCustomerUUID())).stream()
         .filter(u -> endpoint.getUuid().equals(u.getUniverseDetails().getPaEndpointUuid()))

@@ -34,7 +34,7 @@ properties:
     readOnly: true
   universe_uuids:
     description: |
-      Universes registered in online mode against this integration, which send their Perf Advisor
+      Universes registered in connected mode against this integration, which send their Perf Advisor
       data to YugabyteDB Aeon through it.
     type: array
     items:

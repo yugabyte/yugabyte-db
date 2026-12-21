@@ -114,7 +114,7 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
             clock);
   }
 
-  /** A universe registered in online mode against the integration, on the collector. */
+  /** A universe registered in connected mode against the integration, on the collector. */
   private Universe sendingThrough(AeonIntegration integration) {
     Universe universe = ModelFactory.createUniverse(customer.getId());
     return Universe.saveDetails(

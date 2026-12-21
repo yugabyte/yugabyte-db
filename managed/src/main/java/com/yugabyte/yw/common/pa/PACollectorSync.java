@@ -79,7 +79,7 @@ public class PACollectorSync {
   private record CollectorDestination(UUID collectorUuid, UUID destinationUuid) {}
 
   /**
-   * Something a universe registered in online mode sends its data to, as a collector holds it: a
+   * Something a universe registered in connected mode sends its data to, as a collector holds it: a
    * Perf Advisor Endpoint or an Aeon integration, each pushed as an export config keyed by its
    * uuid.
    */

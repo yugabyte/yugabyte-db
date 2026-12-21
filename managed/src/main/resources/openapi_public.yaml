@@ -121,7 +121,7 @@ paths:
         version 2026.2.0.0 that could change.</b></p>Connect to a YugabyteDB Anywhere
         integration in YugabyteDB Aeon with its service key, and
 
-        mint the first integration key with it. Register a universe in online mode
+        mint the first integration key with it. Register a universe in connected mode
         against the
 
         integration to send its Perf Advisor data there.
@@ -265,7 +265,7 @@ paths:
       summary: Delete an Aeon integration
       description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
         version 2026.2.0.0 that could change.</b></p>Disconnect an Aeon integration.
-        Refused with 409 while any universe is registered in online
+        Refused with 409 while any universe is registered in connected
 
         mode against it, and the universes are named in the error. Otherwise its integration
         keys
@@ -6562,7 +6562,7 @@ components:
           format: uuid
           readOnly: true
         universe_uuids:
-          description: 'Universes registered in online mode against this integration,
+          description: 'Universes registered in connected mode against this integration,
             which send their Perf Advisor
 
             data to YugabyteDB Aeon through it.
@@ -9696,7 +9696,7 @@ components:
           format: uuid
           readOnly: true
         universe_uuids:
-          description: Universes currently registered in online mode against this
+          description: Universes currently registered in connected mode against this
             endpoint.
           type: array
           items:
@@ -9790,7 +9790,7 @@ components:
         User specification for a Perf Advisor Endpoint - an external Perf Advisor
         that a universe
 
-        registered in online mode forwards its collected data to. All these properties
+        registered in connected mode forwards its collected data to. All these properties
         can be edited.
 
         '
@@ -9845,7 +9845,7 @@ components:
       description: 'PerfAdvisorEndpoint
 
 
-        An external Perf Advisor that a universe registered in online mode forwards
+        An external Perf Advisor that a universe registered in connected mode forwards
         its collected data to.
 
         '

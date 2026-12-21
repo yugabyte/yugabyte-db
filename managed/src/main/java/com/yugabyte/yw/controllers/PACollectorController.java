@@ -299,7 +299,8 @@ public class PACollectorController extends AuthenticatedController {
     PaRegistrationMode targetRegistrationMode =
         resolveRegistrationMode(mode, advancedObservability, paEndpointUUID, aeonIntegrationUUID);
     if (targetRegistrationMode.requiresExportConfig()) {
-      // Gated here rather than inside the task: online mode is off by default, and a task that can
+      // Gated here rather than inside the task: connected mode is off by default, and a task that
+      // can
       // only fail is a worse answer than a rejected request. Resolving the destination now also
       // turns an unknown uuid into a bad request instead of a failed subtask.
       perfAdvisorEndpointService.checkEnabled(customerUUID);
@@ -441,8 +442,8 @@ public class PACollectorController extends AuthenticatedController {
   }
 
   /**
-   * The mode query parameter supersedes {@code advancedObservability}, which predates online mode
-   * and stays accepted so existing callers keep working.
+   * The mode query parameter supersedes {@code advancedObservability}, which predates connected
+   * mode and stays accepted so existing callers keep working.
    */
   private PaRegistrationMode resolveRegistrationMode(
       String mode, Boolean advancedObservability, UUID paEndpointUUID, UUID aeonIntegrationUUID) {
@@ -491,7 +492,7 @@ public class PACollectorController extends AuthenticatedController {
     return switch (mode) {
       case ADVANCED -> "Enable Advanced Observability For";
       case BASIC -> "Disable Advanced Observability For";
-      case ONLINE -> "Enable Online Perf Advisor Collection For";
+      case ONLINE -> "Enable Connected Perf Advisor Collection For";
     };
   }
 }

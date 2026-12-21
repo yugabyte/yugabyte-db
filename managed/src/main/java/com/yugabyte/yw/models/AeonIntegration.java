@@ -28,7 +28,7 @@ import lombok.ToString;
  *
  * <p>The customer creates the integration in YBM and pastes its service key and YBM's URL here. YBA
  * uses the service key to mint the integration keys its collectors push data to YBM with, and
- * rotates them. A universe registered in online mode names the integration as its destination.
+ * rotates them. A universe registered in connected mode names the integration as its destination.
  *
  * <p>The API calls YBM directly; what involves collectors - pushing the integration, revoking a key
  * once every collector has its replacement, removing a deleted integration - is done by {@code

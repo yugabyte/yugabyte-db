@@ -185,7 +185,7 @@ const isEmbeddedPerfAdvisorUiEnabled = (runtimeConfigs) =>
   runtimeConfigEnabled(runtimeConfigs, RuntimeConfigKey.ENABLE_PA_COLLECTOR) &&
   runtimeConfigEnabled(runtimeConfigs, RuntimeConfigKey.ENABLE_NEW_PERF_ADVISOR_UI);
 
-// Basic and advanced both store data locally. Online forwards everything elsewhere, so it has no
+// Basic and advanced both store data locally. Connected forwards everything elsewhere, so it has no
 // local data behind Monitoring's Perf Advisor views.
 const isPerformanceTabEnabled = (runtimeConfigs, paStatus) =>
   isEmbeddedPerfAdvisorUiEnabled(runtimeConfigs) &&
@@ -634,7 +634,7 @@ class UniverseDetail extends Component {
 
     const isEmbeddedPAEnabled = isEmbeddedPerfAdvisorUiEnabled(runtimeConfigs);
 
-    // Online mode is gated by its own flag, separate from enable_new_perf_advisor_ui.
+    // Connected mode is gated by its own flag, separate from enable_new_perf_advisor_ui.
     const isPaOnlineModeEnabled =
       isPACollectorEnabled &&
       runtimeConfigEnabled(runtimeConfigs, RuntimeConfigKey.ENABLE_PA_ONLINE_MODE);

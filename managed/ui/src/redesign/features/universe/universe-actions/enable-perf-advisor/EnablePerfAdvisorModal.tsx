@@ -60,7 +60,7 @@ export const EnablePerfAdvisorModal = ({
   // The selected destination as "<kind>:<uuid>", so one select can offer both kinds.
   const [destinationKey, setDestinationKey] = useState<string>('');
 
-  // Online mode needs a destination to pick: an Aeon integration, or a Perf Advisor endpoint for
+  // Connected mode needs a destination to pick: an Aeon integration, or a Perf Advisor endpoint for
   // BYOC. There is nothing to offer until one is configured under Integrations -> Perf Advisor.
   const destinationQuery = {
     query: { enabled: isPaOnlineModeEnabled && open && !isUniverseRegisteredToPA }
@@ -117,7 +117,7 @@ export const EnablePerfAdvisorModal = ({
         handleTaskSuccess(resp);
       },
       onError: (e: any) => {
-        // Registering in online mode fails here when the universe has not been registered on the
+        // Registering in connected mode fails here when the universe has not been registered on the
         // destination Perf Advisor yet - that message explains exactly what is missing.
         toast.error(
           createErrorMessage(e) ?? t('universeActions.paUniverseStatus.enablePaUniverseFailure')
@@ -280,7 +280,7 @@ export const EnablePerfAdvisorModal = ({
     </>
   );
 
-  // Online mode without a destination is rejected by the API, so don't let it be submitted.
+  // Connected mode without a destination is rejected by the API, so don't let it be submitted.
   const isSubmitDisabled =
     !isUniverseRegisteredToPA && mode === PaRegistrationMode.ONLINE && !selectedDestination;
 

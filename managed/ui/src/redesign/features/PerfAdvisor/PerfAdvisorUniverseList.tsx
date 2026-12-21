@@ -31,7 +31,7 @@ interface PaUniverseInfo {
 const MODE_LABEL: Record<PaRegistrationMode, string> = {
   [PaRegistrationMode.BASIC]: 'Basic',
   [PaRegistrationMode.ADVANCED]: 'Advanced observability',
-  [PaRegistrationMode.ONLINE]: 'Online'
+  [PaRegistrationMode.ONLINE]: 'Connected'
 };
 
 interface PagedResponse {
@@ -126,8 +126,8 @@ export const PerfAdvisorUniverseList = ({
     if (!row.universeName) {
       return displayName;
     }
-    // Online-mode universes have no local data behind the Perf Advisor views, so they link to the
-    // universe itself.
+    // Connected-mode universes have no local data behind the Perf Advisor views, so they link to
+    // the universe itself.
     const path =
       isEmbeddedPAEnabled && row.mode !== PaRegistrationMode.ONLINE
         ? getMonitoringItemPath(row.universeUuid, getPerfAdvisorDefaultItem(row.mode))

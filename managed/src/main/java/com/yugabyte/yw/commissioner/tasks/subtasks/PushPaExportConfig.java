@@ -30,7 +30,7 @@ import lombok.extern.slf4j.Slf4j;
 /**
  * Puts the universe's destination - a Perf Advisor Endpoint or an Aeon integration - on the
  * collector as its export config, before the universe that needs it is registered - the collector
- * rejects an online registration that names a destination it has never heard of.
+ * rejects a connected-mode registration that names a destination it has never heard of.
  *
  * <p>Separate from the registration subtask because its failures are a different kind: an
  * unreachable destination, a name a Perf Advisor operator already used, a rejected credential. The

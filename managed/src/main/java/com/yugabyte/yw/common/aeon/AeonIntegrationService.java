@@ -60,7 +60,7 @@ import org.apache.commons.lang3.StringUtils;
  * Aeon integrations: YBA's side of a YugabyteDB Anywhere integration in YBM.
  *
  * <p>YBA holds the integration's service key and uses it to mint the integration keys its
- * collectors push Perf Advisor data to YBM with. A universe registered in online mode names the
+ * collectors push Perf Advisor data to YBM with. A universe registered in connected mode names the
  * integration as its destination ({@code aeonIntegrationUuid}), and the collectors it is registered
  * to hold the integration as an export config keyed by the integration's uuid. This is separate
  * from Perf Advisor Endpoints, which serve BYOC until it moves to integrations too.
@@ -124,13 +124,13 @@ public class AeonIntegrationService {
   /** What a user sets on an integration. A null service key on an edit keeps the stored one. */
   public record Spec(String name, String ybmUrl, String ingestUrl, String serviceKey) {}
 
-  /** Aeon integrations are part of online mode, and share its flag. */
+  /** Aeon integrations are part of connected mode, and share its flag. */
   public void checkEnabled(UUID customerUuid) {
     Customer customer = Customer.getOrBadRequest(customerUuid);
     if (!confGetter.getConfForScope(customer, CustomerConfKeys.enablePaOnlineMode)) {
       throw new PlatformServiceException(
           BAD_REQUEST,
-          "Perf Advisor online mode is not enabled. Set "
+          "Perf Advisor connected mode is not enabled. Set "
               + CustomerConfKeys.enablePaOnlineMode.getKey()
               + " to true to configure Aeon integrations.");
     }
@@ -546,14 +546,14 @@ public class AeonIntegrationService {
     return ybm.create(integration.getYbmUrl(), integration.getServiceKey(), claims, lifetime);
   }
 
-  /** The customer's universes registered in online mode, by the integration each sends to. */
+  /** The customer's universes registered in connected mode, by the integration each sends to. */
   public Map<UUID, List<Universe>> universesByIntegration(UUID customerUuid) {
     return Universe.getAllWithoutResources(Customer.get(customerUuid)).stream()
         .filter(u -> u.getUniverseDetails().getAeonIntegrationUuid() != null)
         .collect(Collectors.groupingBy(u -> u.getUniverseDetails().getAeonIntegrationUuid()));
   }
 
-  /** The universes registered in online mode against this integration. */
+  /** The universes registered in connected mode against this integration. */
   public List<Universe> universesUsing(AeonIntegration integration) {
     return Universe.getAllWithoutResources(Customer.get(integration.getCustomerUUID())).stream()
         .filter(u -> integration.getUuid().equals(u.getUniverseDetails().getAeonIntegrationUuid()))

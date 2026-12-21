@@ -40,7 +40,7 @@
     summary: Create an Aeon integration
     description: |
       Connect to a YugabyteDB Anywhere integration in YugabyteDB Aeon with its service key, and
-      mint the first integration key with it. Register a universe in online mode against the
+      mint the first integration key with it. Register a universe in connected mode against the
       integration to send its Perf Advisor data there.
     tags:
       - Aeon Integration
@@ -163,7 +163,7 @@
     operationId: deleteAeonIntegration
     summary: Delete an Aeon integration
     description: |
-      Disconnect an Aeon integration. Refused with 409 while any universe is registered in online
+      Disconnect an Aeon integration. Refused with 409 while any universe is registered in connected
       mode against it, and the universes are named in the error. Otherwise its integration keys
       are revoked in YugabyteDB Aeon and it is marked DELETING; YugabyteDB Anywhere removes it from
       the collectors and deletes it in the background. When YugabyteDB Aeon refuses to revoke the

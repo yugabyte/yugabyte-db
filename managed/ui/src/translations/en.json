@@ -666,11 +666,11 @@
         "modeLabel": "Collection mode",
         "modeBasic": "Basic - shows Databases in the Monitoring tab and exports performance data with Support Bundle",
         "modeAdvanced": "Advanced observability - adds Cluster Load and Advanced Metrics to the Monitoring tab",
-        "modeOnline": "Online - collect here and send everything to an external Perf Advisor",
+        "modeOnline": "Connected - collect here and send everything to an external Perf Advisor",
         "onlineDestinationLabel": "Destination",
         "destinationAeon": "{{name}} (YugabyteDB Aeon integration)",
         "destinationEndpoint": "{{name}} (Perf Advisor endpoint)",
-        "onlinePrerequisite": "The universe must already be registered on the destination Perf Advisor before online mode can be enabled.",
+        "onlinePrerequisite": "The universe must already be registered on the destination Perf Advisor before connected mode can be enabled.",
         "advancedObservabilityLicenseNotice": "<strong>Advanced Observability is a licensed feature.</strong> Please confirm your organization has an Advanced Observability license. If not, contact your Yugabyte account team."
       },
       "crossCloudFederation": {
@@ -1385,7 +1385,7 @@
         }
       },
       "troubleshoot": {
-        "onlineModeTitle": "This universe is collected in online mode",
+        "onlineModeTitle": "This universe is collected in connected mode",
         "onlineModeSubText": "Performance data for this universe is collected here and sent to an external Perf Advisor. Open that Perf Advisor to analyze it.",
         "Troubleshoot": "Troubleshoot",
         "resolved": "Resolved",
@@ -2398,7 +2398,7 @@
       },
       "perfAdvisorEndpoint": {
         "tabTitle": "Endpoints",
-        "listSubText": "External Perf Advisors that universes registered in online mode send their collected data to.",
+        "listSubText": "External Perf Advisors that universes registered in connected mode send their collected data to.",
         "addButton": "Add Endpoint",
         "addTitle": "Add Perf Advisor Endpoint",
         "editTitle": "Edit Perf Advisor Endpoint",
@@ -2431,7 +2431,7 @@
         "deleteFailed": "Failed to delete the Perf Advisor endpoint",
         "deleteTitle": "Delete Perf Advisor Endpoint",
         "deleteConfirm": "Delete endpoint \"{{name}}\"? Nothing is sending to it.",
-        "deleteBlocked": "Endpoint \"{{name}}\" is used by {{count}} universe(s). Disable Perf Advisor online mode on those universes first.",
+        "deleteBlocked": "Endpoint \"{{name}}\" is used by {{count}} universe(s). Disable Perf Advisor connected mode on those universes first.",
         "heading": "Perf Advisor Endpoints",
         "inUse": "In use",
         "notInUse": "Not in use",
@@ -2442,7 +2442,7 @@
       "aeonIntegration": {
         "tabTitle": "Aeon Integrations",
         "heading": "YugabyteDB Aeon Integrations",
-        "listSubText": "Send Perf Advisor data to YugabyteDB Aeon. Register a universe in online mode against an integration to send its data there; the integration replaces its integration keys before they expire.",
+        "listSubText": "Send Perf Advisor data to YugabyteDB Aeon. Register a universe in connected mode against an integration to send its data there; the integration replaces its integration keys before they expire.",
         "addButton": "Add Aeon Integration",
         "addTitle": "Add YugabyteDB Aeon Integration",
         "editTitle": "Edit YugabyteDB Aeon Integration",
@@ -2478,7 +2478,7 @@
         "deleteIntegration": "Delete Integration",
         "deleteTitle": "Delete YugabyteDB Aeon Integration",
         "deleteConfirm": "Delete integration \"{{name}}\"? Its integration keys are revoked, and it is removed from the Perf Advisor collectors.",
-        "deleteBlocked": "Integration \"{{name}}\" is used by {{count}} universe(s). Disable Perf Advisor online mode on those universes first."
+        "deleteBlocked": "Integration \"{{name}}\" is used by {{count}} universe(s). Disable Perf Advisor connected mode on those universes first."
       }
     },
     "cdc": {
