@@ -8,8 +8,10 @@ import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.PushPaExportConfig;
 import com.yugabyte.yw.commissioner.tasks.subtasks.RegisterUniverseWithAeon;
 import com.yugabyte.yw.commissioner.tasks.subtasks.RegisterUniverseWithPaCollector;
+import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
 import com.yugabyte.yw.common.pa.PaRegistrationMode;
 import com.yugabyte.yw.forms.UniverseTaskParams;
+import com.yugabyte.yw.models.Universe;
 import java.util.UUID;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
@@ -92,6 +94,19 @@ public class RegisterUniverseWithPACollector extends UniverseTaskBase {
       task.setUserTaskUUID(getUserTaskUUID());
       subTaskGroup.addSubTask(task);
       getRunnableTask().addSubTaskGroup(subTaskGroup);
+
+      // The nodes' collectors follow the registration: they gain the Aeon pipeline, lose it, or
+      // move it to another integration.
+      Universe universe = getUniverse();
+      OtelCollectorConfigGenerator generator = getInstanceOf(OtelCollectorConfigGenerator.class);
+      boolean sending =
+          taskParams().mode != null
+              && taskParams().mode.requiresExportConfig()
+              && taskParams().aeonIntegrationUuid != null
+              && generator.aeonPipelineAllowed(universe);
+      if (sending || generator.runsAeonPipeline(universe)) {
+        createAeonPipelineTasks(universe, sending);
+      }
 
       createMarkUniverseUpdateSuccessTasks()
           .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);

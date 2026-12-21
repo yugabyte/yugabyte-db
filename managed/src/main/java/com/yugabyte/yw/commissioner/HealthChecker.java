@@ -33,6 +33,7 @@ import com.yugabyte.yw.common.*;
 import com.yugabyte.yw.common.ConfigHelper;
 import com.yugabyte.yw.common.alerts.MaintenanceService;
 import com.yugabyte.yw.common.alerts.SmtpData;
+import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
@@ -1043,14 +1044,17 @@ public class HealthChecker {
                               confGetter, nodeDetails, params.universe))
                       : nodeInfo.getYbHomeDir());
         }
-        // Check if any export is currently enabled in the universe.
+        // Check if any export is currently enabled in the universe, or the Aeon pipeline, which
+        // only VM collectors run so far.
         if (params.universe.getUniverseDetails().otelCollectorEnabled) {
           AuditLogConfig auditLogConfig = cluster.userIntent.auditLogConfig;
           QueryLogConfig queryLogConfig = cluster.userIntent.queryLogConfig;
           MetricsExportConfig metricsExportConfig = cluster.userIntent.metricsExportConfig;
           if (OtelCollectorUtil.isAuditLogExportEnabledInUniverse(auditLogConfig)
               || OtelCollectorUtil.isQueryLogExportEnabledInUniverse(queryLogConfig)
-              || OtelCollectorUtil.isMetricsExportEnabledInUniverse(metricsExportConfig)) {
+              || OtelCollectorUtil.isMetricsExportEnabledInUniverse(metricsExportConfig)
+              || (!nodeInfo.isK8s()
+                  && OtelCollectorConfigGenerator.runsAeonPipeline(confGetter, params.universe))) {
             nodeInfo.setOtelCollectorEnabled(true);
             nodeInfo.setOtelCollectorInstalled(
                 nodeInfo.isK8s()

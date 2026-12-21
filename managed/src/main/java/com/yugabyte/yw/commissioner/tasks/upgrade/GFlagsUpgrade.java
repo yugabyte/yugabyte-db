@@ -18,6 +18,7 @@ import com.yugabyte.yw.common.RedactingService;
 import com.yugabyte.yw.common.RedactingService.RedactionTarget;
 import com.yugabyte.yw.common.XClusterUniverseService;
 import com.yugabyte.yw.common.audit.AuditService;
+import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
@@ -515,10 +516,12 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
         userIntent, nodes, processTypes, curCluster, curClusters, newCluster, newClusters);
 
     // In case audit or query log or metrics export is set up - need to re-configure otel collector.
+    // With the Aeon pipeline alone too: a rewrite that left it out would stop the collector.
     if (universe.getUniverseDetails().otelCollectorEnabled) {
       if (curCluster.userIntent.auditLogConfig != null
           || curCluster.userIntent.queryLogConfig != null
-          || curCluster.userIntent.metricsExportConfig != null) {
+          || curCluster.userIntent.metricsExportConfig != null
+          || getInstanceOf(OtelCollectorConfigGenerator.class).runsAeonPipeline(universe)) {
         createManageOtelCollectorTasks(
             userIntent,
             nodes,
