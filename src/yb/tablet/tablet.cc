@@ -1670,7 +1670,7 @@ void Tablet::SetCleanupPool(ThreadPool* snapshot_cleanup_pool, rpc::Scheduler* s
 
 void Tablet::CleanupIntentFiles() {
   auto scoped_read_operation = CreateScopedRWOperationNotBlockingRocksDbShutdownStart();
-  if (!scoped_read_operation.ok() || state_ != State::kOpen || !FLAGS_delete_intents_sst_files ||
+  if (!scoped_read_operation.ok() || state_ != State::kOpen || !CanDeleteIntentFiles() ||
       !cleanup_intent_files_token_) {
     VLOG_WITH_PREFIX_AND_FUNC(4) << "Skip";
     return;
@@ -1800,11 +1800,6 @@ bool Tablet::CanDeleteIntentFiles() const {
 }
 
 void Tablet::DoCleanupIntentFiles() {
-  if (metadata_->IsUnderXClusterReplication()) {
-    VLOG_WITH_PREFIX_AND_FUNC(4) << "Exit because of xCluster replication";
-    return;
-  }
-
   HybridTime best_file_max_ht = HybridTime::kMax;
   OpId best_file_op_id = OpId::Max();
   std::vector<rocksdb::LiveFileMetaData> files;
@@ -1814,7 +1809,7 @@ void Tablet::DoCleanupIntentFiles() {
   // transactions to have time larger than best_file_max_ht by calling
   // transaction_participant_->WaitMinRunningHybridTime outside of ScopedReadOperation.
   bool has_deletions_blocked_by_running_transations = false;
-  while (FLAGS_cleanup_intents_sst_files) {
+  while (CanDeleteIntentFiles()) {
     auto scoped_read_operation = CreateScopedRWOperationNotBlockingRocksDbShutdownStart();
     if (!scoped_read_operation.ok()) {
       VLOG_WITH_PREFIX_AND_FUNC(4) << "Failed to acquire scoped read operation";
