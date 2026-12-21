@@ -49,10 +49,11 @@ import org.apache.commons.collections4.CollectionUtils;
  * the blacklist, recorded or not, since later edits reuse the pod names. Like the edit's own
  * removal path, the drain needs the cluster's surviving tservers to be up, so the rollback first
  * waits for them with the usual bounded timeout. If one is down, the rollback fails there, before
- * that cluster's tservers are blacklisted, and can be retried once it is back. Clusters are rolled
- * back one after the other, so a failure in the read replica comes after the primary was already
- * rolled back. If the rollback fails after the blacklist was set (for example in the data move or
- * the safe-to-delete check), the entries stay until a retry, which sets and clears them again. This
+ * it drains that cluster's tservers, and can be retried once it is back. Any blacklist entries the
+ * edit set for the added tservers stay until a retry clears them. Clusters are rolled back one
+ * after the other, so a failure in the read replica comes after the primary was already rolled
+ * back. If the rollback fails after the blacklist was set (for example in the data move or the
+ * safe-to-delete check), the entries stay until a retry, which sets and clears them again. This
  * task is a placement modification task, so its failed run stays the universe's {@code
  * placementModificationTaskUuid} (unlock only clears it on success). Until a retry succeeds, only
  * that retry and the {@code SAFE_TO_RUN_IF_UNIVERSE_BROKEN} tasks can run, and none of them create
@@ -257,7 +258,7 @@ public class RollbackEditKubernetesUniverse extends KubernetesTaskBase {
             .collect(Collectors.toSet());
     if (!addedTservers.isEmpty()) {
       // The data move needs the surviving tservers. If one is down it may never finish, so fail
-      // here, with a bounded wait and before this cluster's tservers are blacklisted, rather than
+      // here, with a bounded wait and before this cluster's tservers are drained, rather than
       // hang in WaitForDataMove. The rollback can be retried once they are back.
       Set<NodeDetails> survivingTservers =
           universe.getNodesInCluster(targetCluster.uuid).stream()
