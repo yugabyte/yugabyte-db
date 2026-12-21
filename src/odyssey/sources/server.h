@@ -114,6 +114,15 @@ struct od_server {
 	od_id_t yb_unnamed_prep_stmt_client_id;
 
 	/*
+	 * YB: The client context last sent to this backend, which is the one
+	 * the backend holds. The length is 0 until one is sent. A client's
+	 * context is sent on attach only when it differs from this.
+	 */
+	uint16_t yb_ycm_internal_client_context_len;
+	char yb_ycm_internal_client_context
+		[YB_YCM_INTERNAL_CLIENT_CONTEXT_MAX_SIZE];
+
+	/*
 	 * YB: If this is true, it means that some packets have been sent to the
 	 * server after the last Sync packet. This means that we can't detach from
 	 * the server.
@@ -183,6 +192,7 @@ static inline void od_server_init(od_server_t *server, int reserve_prep_stmts)
 	memset(&server->id, 0, sizeof(server->id));
 	memset(&server->yb_unnamed_prep_stmt_client_id, 0,
 	       sizeof(server->yb_unnamed_prep_stmt_client_id));
+	server->yb_ycm_internal_client_context_len = 0;
 
 	od_list_init(&server->yb_prep_stmt_lru);
 	server->yb_prep_stmt_count = 0;
