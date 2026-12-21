@@ -98,6 +98,21 @@ public class RestoreBackupParams extends UniverseTaskParams {
   @ApiModelProperty(value = "Restore timestamp in millis")
   public long restoreToPointInTimeMillis;
 
+  // v2 create only, never taken from a v1 request body (see clearV2CreateParams): the backup it
+  // restores, recorded in the restore, and whether the preflight subtask, not the request, checks
+  // that YBA can read the backup's locations.
+  @ApiModelProperty(hidden = true)
+  public UUID sourceBackupUUID;
+
+  @ApiModelProperty(hidden = true)
+  public boolean validateStorageConfigInTask;
+
+  /** Clears what only the v2 create sets, which a v1 request body must not. */
+  public void clearV2CreateParams() {
+    sourceBackupUUID = null;
+    validateStorageConfigInTask = false;
+  }
+
   @ApiModel(description = "Backup Storage Info for doing restore operation")
   public static class BackupStorageInfo {
 

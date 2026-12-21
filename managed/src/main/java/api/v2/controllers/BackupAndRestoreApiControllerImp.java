@@ -10,6 +10,8 @@ import api.v2.models.BackupPagedResp;
 import api.v2.models.GflagMetadata;
 import api.v2.models.IncrementalBackupPagedQuerySpec;
 import api.v2.models.IncrementalBackupPagedResp;
+import api.v2.models.Restore;
+import api.v2.models.RestoreCreateSpec;
 import api.v2.models.RestoreKeyspacePagedQuerySpec;
 import api.v2.models.RestoreKeyspacePagedResp;
 import api.v2.models.RestorePagedQuerySpec;
@@ -74,6 +76,17 @@ public class BackupAndRestoreApiControllerImp extends BackupAndRestoreApiControl
       IncrementalBackupPagedQuerySpec incrementalBackupPagedQuerySpec)
       throws Exception {
     return handler.pageListIncrementalBackups(cUUID, bUUID, incrementalBackupPagedQuerySpec);
+  }
+
+  @Override
+  public YBATask createRestore(
+      Http.Request request, UUID cUUID, RestoreCreateSpec restoreCreateSpec) throws Exception {
+    return handler.createRestore(cUUID, restoreCreateSpec);
+  }
+
+  @Override
+  public Restore getRestore(Http.Request request, UUID cUUID, UUID rUUID) throws Exception {
+    return handler.getRestore(cUUID, rUUID);
   }
 
   @Override

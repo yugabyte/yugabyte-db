@@ -546,6 +546,7 @@ public class BackupsController extends AuthenticatedController {
   public Result restoreBackup(UUID customerUUID, Http.Request request) {
 
     RestoreBackupParams taskParams = parseJsonAndValidate(request, RestoreBackupParams.class);
+    taskParams.clearV2CreateParams();
     UUID taskUuid = backupHelper.createRestoreTask(customerUUID, taskParams);
     UUID universeUUID = taskParams.getUniverseUUID();
     auditService()

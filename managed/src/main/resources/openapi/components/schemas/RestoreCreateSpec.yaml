@@ -1,0 +1,46 @@
+title: RestoreCreateSpec
+description: |
+  RestoreCreateSpec
+
+  A restore of a backup into a universe. The restore reads the backup's storage locations, storage
+  configuration and backup type from the backup; items chooses and renames its keyspaces, and
+  without items every keyspace is restored under its own name. Part of RestoreCreateReq.
+type: object
+required:
+  - backup_uuid
+  - universe_uuid
+properties:
+  backup_uuid:
+    description: UUID of the full or incremental backup to restore
+    type: string
+    format: uuid
+  universe_uuid:
+    description: UUID of the universe to restore into
+    type: string
+    format: uuid
+  items:
+    description: 'Keyspaces (YCQL) or databases (YSQL) of the backup to restore, each at most once. Empty or omitted: every keyspace of the backup, under its own name.'
+    type: array
+    items:
+      $ref: "./RestoreItemSpec.yaml"
+  storage_config_uuid:
+    description: 'UUID of the storage configuration to read the backup with, of the backup''s storage type. Omitted: the backup''s own.'
+    type: string
+    format: uuid
+  kms_config_uuid:
+    description: UUID of the KMS configuration to decrypt the universe keys of a backup of a universe with encryption at rest
+    type: string
+    format: uuid
+  restore_to_point_in_time_millis:
+    description: 'Restore to this time, in milliseconds since the epoch, within the restore window of a backup taken with point_in_time_restore. Omitted: the time of the backup.'
+    type: integer
+    format: int64
+    minimum: 1
+  use_tablespaces:
+    description: Whether to restore the tablespaces the backup includes (YSQL)
+    type: boolean
+  use_roles:
+    description: Whether to restore the global YSQL roles the backup includes (YSQL)
+    type: boolean
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview

@@ -2908,6 +2908,181 @@ paths:
         checkOnlyPermission: true
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
+  /customers/{cUUID}/restores:
+    parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    post:
+      operationId: createRestore
+      summary: Restore a backup
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Restores a backup into a universe
+        and returns the task that does it (resource_uuid is the
+
+        new restore''s UUID). The restore takes the backup''s storage locations, storage
+        configuration
+
+        and backup type from the backup, which v1 restore takes from the request.
+        The request checks
+
+        the spec, that the backup, the universe and the storage configuration exist,
+        that the
+
+        configuration is ACTIVE and that the universe can take the restore; it doesn''t
+        read the
+
+        storage. The task locks the universe and creates the restore (until then getRestore
+        answers
+
+        404 for resource_uuid), then checks that YBA and the universe can read the
+        backup''s files,
+
+        and restores; if a check fails, the restore is left Failed. As v1 restore,
+        the task fails
+
+        if the restore would overwrite what the universe has: restore a keyspace under
+        another name
+
+        with target_keyspace. Retry with the same Idempotency-Key to get the task
+        of a request whose
+
+        response was lost.
+
+        '
+      tags:
+      - Backup and Restore
+      requestBody:
+        $ref: '#/components/requestBodies/RestoreCreateReq'
+      responses:
+        '202':
+          $ref: '#/components/responses/YBATaskResp'
+        '400':
+          description: Invalid input, such as an items entry without its source_keyspace,
+            a keyspace restored twice, or a new_owner that isn't a valid role name
+        '401':
+          description: The request has no valid API or session token, cUUID is not
+            the caller's customer, or the caller's role has no backup permission on
+            the universe or no read permission on the customer
+        '404':
+          description: The customer has no backup with backup_uuid (as for getBackup),
+            no universe with universe_uuid, or no storage configuration with storage_config_uuid
+        '409':
+          description: error.code is UNIVERSE_LOCKED while a task holds the universe,
+            and UPGRADE_IN_PROGRESS while its software upgrade isn't finished (error.universe_uuid);
+            STORAGE_CONFIG_NOT_ACTIVE when the storage configuration is being validated
+            or deleted (error.storage_config_uuid). Also returned while a request
+            with the same Idempotency-Key is still in progress.
+        '422':
+          description: error.code is BACKUP_NOT_COMPLETED for a backup that isn't
+            Completed (error.backup_state), BACKUP_TYPE_DISABLED when the universe
+            has the YSQL or YCQL API of the backup off, YBC_REQUIRED for a YB-Controller
+            backup and a universe without it, KEYSPACE_NOT_IN_BACKUP for an items
+            entry the backup doesn't have (error.keyspace), POINT_IN_TIME_NOT_ENABLED
+            for restore_to_point_in_time_millis and a backup taken without point_in_time_restore,
+            STORAGE_CONFIG_NOT_FOUND when the backup's storage configuration no longer
+            exists and storage_config_uuid isn't given, and STORAGE_CONFIG_TYPE_MISMATCH
+            when storage_config_uuid is of another storage type than the backup's
+            (error.storage_config_uuid). The Idempotency-Key was already used for
+            a different request
+        '500':
+          description: Server error
+      security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+      x-yba-api-accepted: true
+      x-yba-api-audit:
+        auditTargetType: Universe
+        auditTargetId: restoreCreateSpec.getUniverseUuid().toString()
+        auditActionType: RestoreBackup
+        taskUuid: obj.getTaskUuid()
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: backup_restore
+        resourceLocation:
+          path: v2_universe_uuid
+          sourceType: request_body
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+      x-yba-api-idempotent: true
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+      parameters:
+      - *id001
+  /customers/{cUUID}/restores/{rUUID}:
+    parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: rUUID
+      in: path
+      description: Restore UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    get:
+      operationId: getRestore
+      summary: Get a restore
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Returns a restore: the universe
+        it restores into, the backup, and its state. A hidden restore
+
+        (an xCluster bootstrap restore) isn''t returned, even though pageListRestores
+        returns it with
+
+        show_hidden.
+
+        '
+      tags:
+      - Backup and Restore
+      responses:
+        '200':
+          $ref: '#/components/responses/RestoreResp'
+        '401':
+          description: The request has no valid API or session token, cUUID is not
+            the caller's customer, or the caller's role has no read permission on
+            the customer
+        '404':
+          description: The customer has no restore with this UUID, or the restore
+            is hidden
+        '500':
+          description: Server error
+      security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+      x-yba-api-audit:
+        noAudit: true
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
   /customers/{cUUID}/restores/{rUUID}/keyspaces/page:
     parameters:
     - name: cUUID
@@ -9981,6 +10156,21 @@ components:
           items:
             type: string
             format: uuid
+        task_uuid_list:
+          description: Include the restores these tasks run.
+          type: array
+          items:
+            type: string
+            format: uuid
+          x-yba-api-since: 2026.2.0.0
+        backup_uuid_list:
+          description: Include the restores of these backups, created through this
+            API.
+          type: array
+          items:
+            type: string
+            format: uuid
+          x-yba-api-since: 2026.2.0.0
         only_show_deleted_source_universes:
           description: When true, include restores whose source universe has been
             deleted.
@@ -10066,6 +10256,19 @@ components:
           description: Whether the source universe still exists.
           type: boolean
           readOnly: true
+        task_uuid:
+          description: UUID of the task that runs the restore.
+          type: string
+          format: uuid
+          readOnly: true
+          x-yba-api-since: 2026.2.0.0
+        backup_uuid:
+          description: UUID of the backup restored, for a restore created through
+            this API; absent for one created with the storage locations of a backup.
+          type: string
+          format: uuid
+          readOnly: true
+          x-yba-api-since: 2026.2.0.0
     Restore:
       title: Restore
       description: Universe restore resource.
@@ -10088,6 +10291,105 @@ components:
           items:
             $ref: '#/components/schemas/Restore'
           description: Universe restores for this page.
+    RestoreItemSpec:
+      title: RestoreItemSpec
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>RestoreItemSpec
+
+
+        A keyspace (YCQL) or database (YSQL) of the backup to restore, optionally
+        under another name, for
+
+        some of its tables, or with another owner. Part of RestoreCreateSpec.
+
+        '
+      type: object
+      required:
+      - source_keyspace
+      properties:
+        source_keyspace:
+          description: Name of the keyspace or database in the backup
+          type: string
+          minLength: 1
+        target_keyspace:
+          description: 'Name to restore it under. Omitted: source_keyspace.'
+          type: string
+          minLength: 1
+        tables:
+          description: 'Names of the tables to restore (YCQL). Empty or omitted: every
+            table of the keyspace.'
+          type: array
+          items:
+            type: string
+            minLength: 1
+        new_owner:
+          description: Role to own the restored database's objects instead of the
+            backup's owner (YSQL)
+          type: string
+          minLength: 1
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    RestoreCreateSpec:
+      title: RestoreCreateSpec
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>RestoreCreateSpec
+
+
+        A restore of a backup into a universe. The restore reads the backup''s storage
+        locations, storage
+
+        configuration and backup type from the backup; items chooses and renames its
+        keyspaces, and
+
+        without items every keyspace is restored under its own name. Part of RestoreCreateReq.
+
+        '
+      type: object
+      required:
+      - backup_uuid
+      - universe_uuid
+      properties:
+        backup_uuid:
+          description: UUID of the full or incremental backup to restore
+          type: string
+          format: uuid
+        universe_uuid:
+          description: UUID of the universe to restore into
+          type: string
+          format: uuid
+        items:
+          description: 'Keyspaces (YCQL) or databases (YSQL) of the backup to restore,
+            each at most once. Empty or omitted: every keyspace of the backup, under
+            its own name.'
+          type: array
+          items:
+            $ref: '#/components/schemas/RestoreItemSpec'
+        storage_config_uuid:
+          description: 'UUID of the storage configuration to read the backup with,
+            of the backup''s storage type. Omitted: the backup''s own.'
+          type: string
+          format: uuid
+        kms_config_uuid:
+          description: UUID of the KMS configuration to decrypt the universe keys
+            of a backup of a universe with encryption at rest
+          type: string
+          format: uuid
+        restore_to_point_in_time_millis:
+          description: 'Restore to this time, in milliseconds since the epoch, within
+            the restore window of a backup taken with point_in_time_restore. Omitted:
+            the time of the backup.'
+          type: integer
+          format: int64
+          minimum: 1
+        use_tablespaces:
+          description: Whether to restore the tablespaces the backup includes (YSQL)
+          type: boolean
+        use_roles:
+          description: Whether to restore the global YSQL roles the backup includes
+            (YSQL)
+          type: boolean
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
     RestoreKeyspacePagedQuerySpec:
       title: RestoreKeyspacePagedQuerySpec
       description: 'Paged list of keyspaces for a universe restore.
@@ -16615,6 +16917,14 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/RestorePagedResp'
+    RestoreResp:
+      description: The restore
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Restore'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
     RestoreKeyspacePagedResp:
       description: successful operation
       content:
@@ -16925,6 +17235,14 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/RestorePagedQuerySpec'
+    RestoreCreateReq:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/RestoreCreateSpec'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
     RestoreKeyspacePagedReq:
       required: true
       content:

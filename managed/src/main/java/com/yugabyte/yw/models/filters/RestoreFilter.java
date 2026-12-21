@@ -20,6 +20,8 @@ public class RestoreFilter {
   Set<UUID> storageConfigUUIDList;
   Set<UUID> universeUUIDList;
   Set<UUID> restoreUUIDList;
+  Set<UUID> taskUUIDList;
+  Set<UUID> backupUUIDList;
   UUID customerUUID;
   boolean onlyShowDeletedSourceUniverses;
   boolean showHidden;

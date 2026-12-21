@@ -23,6 +23,8 @@ import api.v2.models.IncrementalBackupPagedQuerySpec;
 import api.v2.models.IncrementalBackupPagedResp;
 import api.v2.models.PaginationSpec;
 import api.v2.models.RestoreApiFilter;
+import api.v2.models.RestoreCreateSpec;
+import api.v2.models.RestoreItemSpec;
 import api.v2.models.RestoreKeyspacePagedQuerySpec;
 import api.v2.models.RestoreKeyspacePagedResp;
 import api.v2.models.RestorePagedQuerySpec;
@@ -37,10 +39,15 @@ import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.backuprestore.BackupHelper;
 import com.yugabyte.yw.common.backuprestore.BackupUtil;
 import com.yugabyte.yw.forms.BackupRequestParams;
+import com.yugabyte.yw.forms.BackupTableParams;
 import com.yugabyte.yw.forms.BackupTableParams.ActionType;
+import com.yugabyte.yw.forms.RestoreBackupParams;
+import com.yugabyte.yw.forms.RestoreBackupParams.BackupStorageInfo;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.SoftwareUpgradeState;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.ybc.YbcGflags;
 import com.yugabyte.yw.models.Backup;
+import com.yugabyte.yw.models.Backup.BackupCategory;
 import com.yugabyte.yw.models.Backup.BackupState;
 import com.yugabyte.yw.models.Backup.StorageConfigType;
 import com.yugabyte.yw.models.BackupResp;
@@ -62,19 +69,23 @@ import io.ebean.ExpressionList;
 import io.ebean.PagedList;
 import io.ebean.Query;
 import java.time.OffsetDateTime;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import javax.annotation.Nullable;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
+import org.yb.CommonTypes.TableType;
 import play.libs.Json;
 
 @Singleton
@@ -92,6 +103,10 @@ public class BackupAndRestoreHandler {
   public static final String INCREMENTAL_BACKUP_NOT_DELETABLE = "INCREMENTAL_BACKUP_NOT_DELETABLE";
   public static final String STORAGE_CONFIG_NOT_FOUND = "STORAGE_CONFIG_NOT_FOUND";
   public static final String STORAGE_CONFIG_TYPE_MISMATCH = "STORAGE_CONFIG_TYPE_MISMATCH";
+  public static final String UPGRADE_IN_PROGRESS = "UPGRADE_IN_PROGRESS";
+  public static final String BACKUP_NOT_COMPLETED = "BACKUP_NOT_COMPLETED";
+  public static final String KEYSPACE_NOT_IN_BACKUP = "KEYSPACE_NOT_IN_BACKUP";
+  public static final String POINT_IN_TIME_NOT_ENABLED = "POINT_IN_TIME_NOT_ENABLED";
 
   private final BackupHelper backupHelper;
 
@@ -447,6 +462,197 @@ public class BackupAndRestoreHandler {
     return backup;
   }
 
+  public api.v2.models.Restore getRestore(UUID cUUID, UUID rUUID) {
+    Customer.getOrNotFound(cUUID);
+    // Not a hidden (xCluster bootstrap) restore, which pageListRestores returns only with
+    // show_hidden; the operation's description says so.
+    Restore restore =
+        Restore.maybeGet(rUUID)
+            .filter(r -> cUUID.equals(r.getCustomerUUID()) && !r.isHidden())
+            .orElseThrow(
+                () ->
+                    new PlatformServiceException(
+                        NOT_FOUND, "Cannot find restore " + rUUID + " for customer " + cUUID));
+    return RestoreMapper.INSTANCE.toRestore(restore);
+  }
+
+  public YBATask createRestore(UUID cUUID, RestoreCreateSpec spec) {
+    Customer.getOrNotFound(cUUID);
+    if (spec.getBackupUuid() == null || spec.getUniverseUuid() == null) {
+      throw new PlatformServiceException(BAD_REQUEST, "backup_uuid and universe_uuid are required");
+    }
+    Map<String, RestoreItemSpec> items = checkRestoreItems(spec.getItems());
+    Backup backup = getListedOrNotFound(cUUID, spec.getBackupUuid());
+    Universe universe = Universe.getOrNotFound(spec.getUniverseUuid(), cUUID);
+    UUID storageConfigUUID = spec.getStorageConfigUuid();
+    if (storageConfigUUID != null) {
+      checkStorageConfigOverride(cUUID, backup, storageConfigUUID);
+    } else {
+      storageConfigUUID = backup.getStorageConfigUUID();
+      if (CustomerConfig.get(cUUID, storageConfigUUID) == null) {
+        throw error(
+            UNPROCESSABLE_ENTITY,
+            STORAGE_CONFIG_NOT_FOUND,
+            "The storage configuration of backup "
+                + backup.getBackupUUID()
+                + " no longer exists; pass storage_config_uuid",
+            "storage_config_uuid",
+            storageConfigUUID);
+      }
+      StorageConfigHandler.getActiveOrThrow(cUUID, storageConfigUUID);
+    }
+    if (backup.getState() != BackupState.Completed) {
+      throw error(
+          UNPROCESSABLE_ENTITY,
+          BACKUP_NOT_COMPLETED,
+          "Backup " + backup.getBackupUUID() + " is " + backup.getState() + ", not Completed",
+          "backup_state",
+          backup.getState());
+    }
+    checkUniverseCanRestore(universe, backup, spec);
+
+    BackupTableParams backupInfo = backup.getBackupInfo();
+    List<BackupStorageInfo> storageInfos = new ArrayList<>();
+    Set<String> backupKeyspaces = new HashSet<>();
+    for (BackupTableParams piece : backup.getBackupParamsCollection()) {
+      backupKeyspaces.add(piece.getKeyspace());
+      RestoreItemSpec item = items.get(piece.getKeyspace());
+      if (!items.isEmpty() && item == null) {
+        continue;
+      }
+      BackupStorageInfo storageInfo = new BackupStorageInfo();
+      storageInfo.backupType = backupInfo.backupType;
+      storageInfo.storageLocation = piece.storageLocation;
+      storageInfo.sse = backupInfo.sse;
+      storageInfo.keyspace =
+          item != null && item.getTargetKeyspace() != null
+              ? item.getTargetKeyspace()
+              : piece.getKeyspace();
+      if (item != null && CollectionUtils.isNotEmpty(item.getTables())) {
+        storageInfo.tableNameList = new ArrayList<>(item.getTables());
+        storageInfo.selectiveTableRestore = true;
+      }
+      if (item != null && item.getNewOwner() != null) {
+        storageInfo.newOwner = item.getNewOwner();
+      }
+      storageInfo.setUseTablespaces(Boolean.TRUE.equals(spec.getUseTablespaces()));
+      storageInfo.setUseRoles(Boolean.TRUE.equals(spec.getUseRoles()));
+      storageInfos.add(storageInfo);
+    }
+    for (String keyspace : items.keySet()) {
+      if (!backupKeyspaces.contains(keyspace)) {
+        throw error(
+            UNPROCESSABLE_ENTITY,
+            KEYSPACE_NOT_IN_BACKUP,
+            "Backup " + backup.getBackupUUID() + " has no keyspace " + keyspace,
+            "keyspace",
+            keyspace);
+      }
+    }
+
+    RestoreBackupParams params = new RestoreBackupParams();
+    params.customerUUID = cUUID;
+    params.setUniverseUUID(universe.getUniverseUUID());
+    params.storageConfigUUID = storageConfigUUID;
+    params.category = backup.getCategory();
+    params.kmsConfigUUID = spec.getKmsConfigUuid();
+    params.useTablespaces = Boolean.TRUE.equals(spec.getUseTablespaces());
+    params.backupStorageInfoList = storageInfos;
+    if (spec.getRestoreToPointInTimeMillis() != null) {
+      params.restoreToPointInTimeMillis = spec.getRestoreToPointInTimeMillis();
+    }
+    params.sourceBackupUUID = backup.getBackupUUID();
+    // The preflight subtask, not this request, reads the storage.
+    params.validateStorageConfigInTask = true;
+    // Picks the restore's UUID, prefixUUID, which the task creates the restore with.
+    UUID taskUUID = backupHelper.createRestoreTask(cUUID, params);
+    return new YBATask().taskUuid(taskUUID).resourceUuid(params.prefixUUID);
+  }
+
+  /** The items by source keyspace; each names its source once, and a target once. */
+  private static Map<String, RestoreItemSpec> checkRestoreItems(
+      @Nullable List<RestoreItemSpec> items) {
+    Map<String, RestoreItemSpec> bySource = new HashMap<>();
+    Set<String> targets = new HashSet<>();
+    if (items == null) {
+      return bySource;
+    }
+    for (RestoreItemSpec item : items) {
+      String source = item.getSourceKeyspace();
+      if (StringUtils.isBlank(source)) {
+        throw new PlatformServiceException(
+            BAD_REQUEST, "Each items entry needs its source_keyspace");
+      }
+      if (bySource.put(source, item) != null) {
+        throw new PlatformServiceException(BAD_REQUEST, "Keyspace " + source + " is listed twice");
+      }
+      String target = item.getTargetKeyspace() != null ? item.getTargetKeyspace() : source;
+      if (StringUtils.isBlank(target) || !targets.add(target)) {
+        throw new PlatformServiceException(
+            BAD_REQUEST, "Two items entries restore to keyspace " + target);
+      }
+      if (item.getNewOwner() != null
+          && !Pattern.matches(BackupHelper.VALID_OWNER_REGEX, item.getNewOwner())) {
+        throw new PlatformServiceException(
+            BAD_REQUEST, "new_owner " + item.getNewOwner() + " isn't a valid role name");
+      }
+    }
+    return bySource;
+  }
+
+  private static void checkUniverseCanRestore(
+      Universe universe, Backup backup, RestoreCreateSpec spec) {
+    UUID universeUUID = universe.getUniverseUUID();
+    if (universe.getUniverseDetails().updateInProgress) {
+      throw error(
+          CONFLICT,
+          UNIVERSE_LOCKED,
+          "A task holds universe " + universeUUID,
+          "universe_uuid",
+          universeUUID);
+    }
+    if (!SoftwareUpgradeState.Ready.equals(universe.getUniverseDetails().softwareUpgradeState)) {
+      throw error(
+          CONFLICT,
+          UPGRADE_IN_PROGRESS,
+          "The software upgrade of universe " + universeUUID + " isn't finished",
+          "universe_uuid",
+          universeUUID);
+    }
+    TableType backupType = backup.getBackupInfo().backupType;
+    UserIntent intent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
+    if ((backupType == TableType.PGSQL_TABLE_TYPE && !intent.enableYSQL)
+        || (backupType == TableType.YQL_TABLE_TYPE && !intent.enableYCQL)) {
+      throw error(
+          UNPROCESSABLE_ENTITY,
+          BACKUP_TYPE_DISABLED,
+          "Universe " + universeUUID + " has the API of backup type " + backupType + " off",
+          "universe_uuid",
+          universeUUID);
+    }
+    if (backup.getCategory() == BackupCategory.YB_CONTROLLER && !universe.isYbcEnabled()) {
+      throw error(
+          UNPROCESSABLE_ENTITY,
+          YBC_REQUIRED,
+          "Backup "
+              + backup.getBackupUUID()
+              + " needs YB-Controller, which universe "
+              + universeUUID
+              + " doesn't have",
+          "universe_uuid",
+          universeUUID);
+    }
+    if (spec.getRestoreToPointInTimeMillis() != null
+        && !backup.getBackupInfo().isPointInTimeRestoreEnabled()) {
+      throw error(
+          UNPROCESSABLE_ENTITY,
+          POINT_IN_TIME_NOT_ENABLED,
+          "Backup " + backup.getBackupUUID() + " wasn't taken with point_in_time_restore",
+          "backup_uuid",
+          backup.getBackupUUID());
+    }
+  }
+
   public RestorePagedResp pageListRestores(UUID cUUID, RestorePagedQuerySpec spec) {
     Customer.getOrNotFound(cUUID);
     RestorePagedResponse response = pagedListRestores(toPagedQuery(cUUID, spec));
@@ -487,9 +693,18 @@ public class BackupAndRestoreHandler {
 
   private static RestorePagedQuery toPagedQuery(UUID cUUID, RestorePagedQuerySpec spec) {
     com.yugabyte.yw.forms.filters.RestoreApiFilter apiFilter = toFormsFilter(spec.getFilter());
-    RestoreFilter filter = apiFilter.toFilter().toBuilder().customerUUID(cUUID).build();
+    RestoreFilter.RestoreFilterBuilder filter =
+        apiFilter.toFilter().toBuilder().customerUUID(cUUID);
+    // Not in the forms filter, which is also v1's request body.
+    RestoreApiFilter v2Filter = spec.getFilter();
+    if (v2Filter != null && CollectionUtils.isNotEmpty(v2Filter.getTaskUuidList())) {
+      filter.taskUUIDList(Set.copyOf(v2Filter.getTaskUuidList()));
+    }
+    if (v2Filter != null && CollectionUtils.isNotEmpty(v2Filter.getBackupUuidList())) {
+      filter.backupUUIDList(Set.copyOf(v2Filter.getBackupUuidList()));
+    }
     return HandlerPagingSupport.toPagedQuery(
-        spec, new RestorePagedQuery(), Restore.SortBy.createTime, filter);
+        spec, new RestorePagedQuery(), Restore.SortBy.createTime, filter.build());
   }
 
   private static com.yugabyte.yw.forms.filters.RestoreApiFilter toFormsFilter(

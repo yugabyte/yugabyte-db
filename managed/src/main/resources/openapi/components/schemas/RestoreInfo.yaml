@@ -62,3 +62,15 @@ properties:
     description: Whether the source universe still exists.
     type: boolean
     readOnly: true
+  task_uuid:
+    description: UUID of the task that runs the restore.
+    type: string
+    format: uuid
+    readOnly: true
+    x-yba-api-since: 2026.2.0.0
+  backup_uuid:
+    description: 'UUID of the backup restored, for a restore created through this API; absent for one created with the storage locations of a backup.'
+    type: string
+    format: uuid
+    readOnly: true
+    x-yba-api-since: 2026.2.0.0

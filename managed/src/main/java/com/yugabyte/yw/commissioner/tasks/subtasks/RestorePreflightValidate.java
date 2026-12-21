@@ -15,6 +15,7 @@ import com.yugabyte.yw.forms.backuprestore.AdvancedRestorePreflightParams;
 import com.yugabyte.yw.models.Backup.BackupCategory;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.configs.CustomerConfig;
+import com.yugabyte.yw.models.configs.data.CustomerConfigStorageData;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -46,6 +47,22 @@ public class RestorePreflightValidate extends AbstractTaskBase {
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
     CustomerConfig storageConfig =
         configService.getOrBadRequest(taskParams().customerUUID, taskParams().storageConfigUUID);
+
+    // The check v1 restore makes in the request, from YBA, which a v2 restore leaves to the task.
+    if (taskParams().validateStorageConfigInTask
+        && !backupHelper.isSkipConfigBasedPreflightValidation(universe)) {
+      CustomerConfigStorageData configData =
+          (CustomerConfigStorageData) storageConfig.getDataObject();
+      backupHelper.applyCrossCloudFederationAudience(configData, universe);
+      storageUtilFactory
+          .getStorageUtil(storageConfig.getName())
+          .validateStorageConfigOnDefaultLocationsList(
+              configData,
+              taskParams().backupStorageInfoList.stream()
+                  .map(bSI -> bSI.storageLocation)
+                  .collect(Collectors.toSet()),
+              false);
+    }
 
     if (taskParams().category.equals(BackupCategory.YB_CONTROLLER)) {
       Set<String> backupLocations =
