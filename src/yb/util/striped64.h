@@ -32,55 +32,18 @@
 
 #pragma once
 
+#include <atomic>
+#include <type_traits>
+
 #include "yb/gutil/port.h"
-#include "yb/util/atomic.h"
-#include "yb/util/threadlocal.h"
 
 namespace yb {
-
-class Striped64;
-
-namespace striped64 {
-namespace internal {
-
-struct HashCode {
- public:
-  HashCode();
-  uint64_t code_;
-};
-
-#define ATOMIC_INT_SIZE sizeof(AtomicInt<int64_t>)
-// Padded POD container for AtomicInt. This prevents false sharing of cache lines.
-class Cell {
- public:
-  Cell();
-
-  Cell(const Cell&) = delete;
-  void operator=(const Cell&) = delete;
-
-  inline bool CompareAndSet(int64_t cmp, int64_t value) {
-    return value_.CompareAndSet(cmp, value);
-  }
-
-  // Padding advice from Herb Sutter:
-  // http://www.drdobbs.com/parallel/eliminate-false-sharing/217500206?pgno=4
-  AtomicInt<int64_t> value_;
-  char pad[CACHELINE_SIZE > ATOMIC_INT_SIZE ?
-           CACHELINE_SIZE - ATOMIC_INT_SIZE : 1];
-} CACHELINE_ALIGNED;
-#undef ATOMIC_INT_SIZE
-
-} // namespace internal
-} // namespace striped64
 
 // This set of classes is heavily derived from JSR166e, released into the public domain
 // by Doug Lea and the other authors.
 //
 // See: http://gee.cs.oswego.edu/cgi-bin/viewcvs.cgi/jsr166/src/jsr166e/Striped64.java?view=co
 // See: http://gee.cs.oswego.edu/cgi-bin/viewcvs.cgi/jsr166/src/jsr166e/LongAdder.java?view=co
-//
-// The Striped64 and LongAdder implementations here are simplified versions of what's present in
-// JSR166e. However, the core ideas remain the same.
 //
 // Updating a single AtomicInteger in a multi-threaded environment can be quite slow:
 //
@@ -90,7 +53,7 @@ class Cell {
 // These two problems are addressed by Striped64. When there is no contention, it uses CAS on a
 // single base counter to store updates. However, when Striped64 detects contention
 // (via a failed CAS operation), it will allocate a small, fixed size hashtable of Cells.
-// A Cell is a simple POD that pads out an AtomicInt to 64 bytes to prevent
+// A Cell is a simple POD that pads out an std::atomic<int64_t> to 64 bytes to prevent
 // sharing a cache line.
 //
 // Reading the value of a Striped64 requires traversing the hashtable to calculate the true sum.
@@ -113,52 +76,9 @@ class Cell {
 // will also be slower. Some of the micro-optimizations were also elided for readability.
 class Striped64 {
  public:
-  Striped64();
-  virtual ~Striped64();
+  explicit Striped64(int64_t initial_value = 0) : base_{initial_value} {}
+  ~Striped64();
 
- protected:
-
-  enum Rehash {
-    kRehash,
-    kNoRehash
-  };
-
-  // CAS the base field.
-  bool CasBase(int64_t cmp, int64_t val) { return base_.CompareAndSet(cmp, val); }
-
-  // CAS the busy field from 0 to 1 to acquire the lock.
-  bool CasBusy() { return busy_.CompareAndSet(0, 1); }
-
-  // Computes the function of the current and new value. Used in RetryUpdate.
-  virtual int64_t Fn(int64_t current_value, int64_t new_value) = 0;
-
-  // Handles cases of updates involving initialization, resizing, creating new Cells, and/or
-  // contention. See above for further explanation.
-  void RetryUpdate(int64_t x, Rehash to_rehash);
-
-  // Sets base and all cells to the given value.
-  void InternalReset(int64_t initialValue);
-
-  // Base value, used mainly when there is no contention, but also as a fallback during
-  // table initialization races. Updated via CAS.
-  striped64::internal::Cell base_;
-
-  // CAS lock used when resizing and/or creating cells.
-  AtomicBool busy_;
-
-  // Backing buffer for cells_, used for alignment.
-  void* cell_buffer_;
-
-  // Table of cells. When non-null, size is the nearest power of 2 >= NCPU.
-  striped64::internal::Cell* cells_;
-  int32_t num_cells_;
-};
-
-// A 64-bit number optimized for high-volume concurrent updates.
-// See Striped64 for a longer explanation of the inner workings.
-class LongAdder : Striped64 {
- public:
-  LongAdder() {}
   void IncrementBy(int64_t x);
   void Increment() { IncrementBy(1); }
   void Decrement() { IncrementBy(-1); }
@@ -167,15 +87,29 @@ class LongAdder : Striped64 {
   // Note this is not an atomic snapshot in the presence of concurrent updates.
   int64_t Value() const;
 
-  // Resets the counter state to zero.
-  void Reset() { InternalReset(0); }
+  // Resets the counter state to given value. This is not an atomic operation.
+  void Reset(int64_t value = 0);
 
  private:
-  int64_t Fn(int64_t current_value, int64_t new_value) override {
-    return current_value + new_value;
-  }
+  enum class Rehash {
+    kRehash,
+    kNoRehash
+  };
 
-  DISALLOW_COPY_AND_ASSIGN(LongAdder);
+  // Padded POD container for atomic integer. This prevents false sharing of cache lines.
+  struct Cell {
+    alignas(CACHELINE_SIZE) std::atomic<int64_t> value_{0};
+  };
+  static_assert(std::is_trivially_destructible_v<Cell>);
+
+  static Cell* const kCellsLocked;
+
+  void RetryUpdate(int64_t x, Rehash to_rehash);
+
+  // This is not cacheline aligned, but contention on it will cause cells_ to be allocated and used
+  // instead.
+  std::atomic<int64_t> base_;
+  std::atomic<Cell*> cells_{nullptr};
 };
 
 } // namespace yb

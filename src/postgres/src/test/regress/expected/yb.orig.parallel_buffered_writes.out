@@ -30,12 +30,12 @@ $$ LANGUAGE plpgsql;
 -- Populate catalog cache.
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
   SELECT * FROM pbw_test WHERE k > 1000;
-                         QUERY PLAN                          
--------------------------------------------------------------
- Gather (actual rows=0 loops=1)
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Gather (actual rows=0.00 loops=1)
    Workers Planned: 2
    Workers Launched: 2
-   ->  Parallel Seq Scan on pbw_test (actual rows=0 loops=2)
+   ->  Parallel Seq Scan on pbw_test (actual rows=0.00 loops=2)
          Storage Filter: (k > 1000)
 (5 rows)
 

@@ -527,13 +527,15 @@ public class TestPgSelect extends BasePgSQLTest {
       statement.execute("insert into t1 values (4,null), (5,null)");
       statement.execute(String.format(createIndex, "t1", colOrder));
 
-      // Test IS NULL on pkey column.
+      // Test IS NULL on pkey column. A primary key column is NOT NULL, so the
+      // planner proves the qual constant-false and drops the scan altogether
+      // rather than pushing the condition down -- strictly better than a scan.
       query = "select * from t1 where a IS NULL";
       assertNoRows(statement, query);
 
       explainOutput = getExplainAnalyzeOutput(statement, query);
-      assertTrue("Expect pushdown for IS NULL",
-                 explainOutput.contains("Index Cond: (a IS NULL)"));
+      assertTrue("Expect the scan to be dropped for a NOT NULL column",
+                 explainOutput.contains("One-Time Filter: false"));
       assertFalse("Expect DocDB to filter fully",
                   explainOutput.contains("Rows Removed by"));
 
@@ -1609,6 +1611,9 @@ public class TestPgSelect extends BasePgSQLTest {
   @Test
   public void testInequalitiesRangePartitioned() throws Exception {
       setConnMgrWarmupModeAndRestartCluster(ConnectionManagerWarmupMode.ROUND_ROBIN);
+      // getNumDocdbRequests() is cluster-wide, so the bootstrap must finish first. It runs again
+      // when the line above recreates the cluster.
+      waitForListenNotifyBootstrap();
       String query = "CREATE TABLE sample (key int, val int, primary key(key asc) ) " +
                      "SPLIT AT VALUES ((65535), (2000000000), (2100000000) )";
       try (Statement statement = connection.createStatement()) {
@@ -1668,6 +1673,9 @@ public class TestPgSelect extends BasePgSQLTest {
   @Test
   public void testINQueriesRangePartitioned() throws Exception {
       setConnMgrWarmupModeAndRestartCluster(ConnectionManagerWarmupMode.ROUND_ROBIN);
+      // getNumDocdbRequests() is cluster-wide, so the bootstrap must finish first. It runs again
+      // when the line above recreates the cluster.
+      waitForListenNotifyBootstrap();
 
       // Creating a table with the same schema that is created for the previous test
       // testInequalitiesRangePartitioned.
