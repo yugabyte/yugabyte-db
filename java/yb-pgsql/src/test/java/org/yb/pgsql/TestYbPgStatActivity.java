@@ -130,8 +130,8 @@ public class TestYbPgStatActivity extends BasePgSQLTest {
       Row yb_heap_stats = getSingleRow(stmt, "SELECT * FROM yb_heap_stats()");
       for (int i = 0; i < N_YB_HEAP_STATS_COLUMNS; i++)
       {
-        // yb_tcmalloc_release_after_statement returns free memory to the OS after every
-        // statement, so cached_free_memory can legitimately be 0.
+        // With yb_tcmalloc_release_after_statement on, free memory goes back to the OS after
+        // every statement, so cached_free_memory can legitimately be 0.
         if (shouldBeValid && yb_heap_stats.getColumnName(i).equals("cached_free_memory"))
           assertGreaterThanOrEqualTo(String.format("Field %s of yb_heap_stats %s",
                                                    yb_heap_stats.getColumnName(i),
