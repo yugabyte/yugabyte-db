@@ -295,6 +295,32 @@ Keep the following in mind:
 - FIPS-compliant universes are supported on AWS, GCP, Azure, OCI, on-premises, and Kubernetes providers, and must run YugabyteDB v2025.2.0.0 or later.
 - A FIPS-enabled YugabyteDB Anywhere always creates FIPS-enabled universes. You can't convert an existing YugabyteDB Anywhere installation or universe to FIPS mode.
 
+#### FIPS responsibilities
+
+FIPS compliance depends on both YugabyteDB Anywhere and the systems it runs on.
+
+In FIPS mode, YugabyteDB Anywhere, YugabyteDB, and the components that YugabyteDB Anywhere bundles (node agent, node_exporter, the OpenTelemetry Collector, and Perf Advisor) use only the following FIPS 140-3 validated cryptographic modules:
+
+- OpenSSL 3.5 with the OpenSSL FIPS provider (CMVP certificate #4985)
+- BouncyCastle FIPS (CMVP certificate #4943)
+- Go Cryptographic Module v1.0.0 (CMVP certificate #5247)
+
+YugabyteDB Anywhere also does the following:
+
+- Rejects settings that FIPS doesn't allow, such as weak certificate keys, certificates signed with SHA-1 or MD5, and passwords shorter than 14 characters.
+- Turns on OS FIPS mode on the database nodes that it provisions. On Red Hat Enterprise Linux and compatible operating systems, provisioning runs `fips-mode-setup --enable`, installing the `crypto-policies-scripts` package first if it's missing, and YugabyteDB Anywhere then reboots the node. In air-gapped installations, provisioning can't install the package, so include `crypto-policies-scripts` in the node image or turn on FIPS mode in the image yourself.
+- Checks OS FIPS mode before it adds a node to a universe. If you provision on-premises nodes manually, the provisioning script turns on FIPS mode the same way, and you must reboot each node before you add it to YugabyteDB Anywhere. The preflight check fails on a node that isn't running in FIPS mode.
+
+Provisioning can't turn on FIPS mode on other operating systems, such as Ubuntu. For those, use a node image that already has FIPS mode turned on. In all cases, the node's kernel must support FIPS mode.
+
+You are responsible for the following:
+
+- Turning on OS FIPS mode on the YugabyteDB Anywhere host. YBA Installer doesn't change it.
+- Hardening the OS image, for example to a CIS benchmark or a DISA STIG.
+- Using an OS release that is covered by the OS vendor's FIPS-validated cryptographic module.
+- Supplying FIPS-compliant certificates.
+- Making sure that external endpoints, such as key management services and backup storage, work with FIPS clients.
+
 ## Manage a YBA installation
 
 ### Reconfigure

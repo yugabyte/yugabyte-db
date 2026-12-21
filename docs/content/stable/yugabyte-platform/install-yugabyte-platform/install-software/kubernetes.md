@@ -541,6 +541,8 @@ Keep the following limitations in mind:
 - A FIPS-enabled YugabyteDB Anywhere always creates FIPS-enabled universes. You can't create a non-FIPS universe from a FIPS-enabled YugabyteDB Anywhere.
 - You can't upgrade an existing YugabyteDB Anywhere installation or an existing universe to become FIPS-compliant. Only greenfield deployments are supported.
 
+YugabyteDB Anywhere doesn't provision Kubernetes nodes, so turning on OS FIPS mode on the nodes that run YugabyteDB Anywhere and your universes is your responsibility. For the validated modules that YugabyteDB Anywhere uses and the other tasks that you handle, such as hardening the OS image and supplying FIPS-compliant certificates, see [FIPS responsibilities](../installer/#fips-responsibilities).
+
 ## Enable GKE service account-based IAM
 
 If you are using Google Cloud Storage (GCS) for backups, you can enable GKE service account-based IAM (GCP IAM) so that Kubernetes universes can access GCS.
