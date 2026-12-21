@@ -816,11 +816,12 @@ TEST_F_EX(PgTxnTest, ApplyLargeTransactionPartialFlush, PgTxnRF1Test) {
 
   // Block the apply task right before it applies the second batch. By the time the task loop is
   // reached, the first batch has already been applied synchronously to the regular DB memtable.
-  SyncPoint::GetInstance()->SetCallBack(
+  SyncPointScope sync_point;
+  sync_point->SetCallBack(
       "ApplyIntentsTask::Run:Loop", [this](void*) {
     ASSERT_OK(cluster_->FlushTablets(tablet::FlushMode::kSync, tablet::FlushFlags::kRegular));
   });
-  SyncPoint::GetInstance()->EnableProcessing();
+  sync_point->EnableProcessing();
 
   ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
   ASSERT_OK(conn.ExecuteFormat("INSERT INTO test SELECT generate_series(1, $0), 0", kNumRows));
@@ -870,11 +871,7 @@ TEST_F(PgTxnTest, FlushLargeTransaction) {
   // write both memtables into one SST file.
   {
     auto peers = ASSERT_RESULT(ListTabletsForTableName(cluster_.get(), "test"));
-    auto sync_point = SyncPoint::GetInstance();
-    auto clear_sync_point = ScopeExit([sync_point] {
-      sync_point->DisableProcessing();
-      sync_point->ClearAllCallBacks();
-    });
+    SyncPointScope sync_point;
     sync_point->SetCallBack("ApplyIntentsTask::Run:Loop", [peers](void*) {
       for (const auto& peer : peers) {
         auto frontier = peer->regular_db()->GetMutableMemTableFrontier(
