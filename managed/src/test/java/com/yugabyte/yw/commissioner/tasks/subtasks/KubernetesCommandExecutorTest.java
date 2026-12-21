@@ -50,6 +50,7 @@ import com.yugabyte.yw.common.ShellKubernetesManager;
 import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.alerts.AlertConfigurationWriter;
+import com.yugabyte.yw.common.certmgmt.CertConfigType;
 import com.yugabyte.yw.common.certmgmt.CertificateHelper;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
@@ -81,6 +82,7 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.Charset;
+import java.util.Date;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
@@ -2000,6 +2002,59 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
       overrides = new Yaml().loadAs(is, Map.class);
     }
     return (Map<String, Object>) ((Map<String, Object>) overrides.get("gflags")).get("ybc");
+  }
+
+  private Map<String, Object> getCertManagerValues(boolean clientCerts) throws Exception {
+    UUID certManagerCA = UUID.randomUUID();
+    CertificateInfo.create(
+        certManagerCA,
+        defaultProvider.getCustomerUUID(),
+        "cert-manager-ca",
+        new Date(),
+        new Date(),
+        "",
+        defaultCert.getCertificate(),
+        CertConfigType.K8SCertManager);
+    defaultUniverse = updateUniverseDetails("dev");
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              details.getPrimaryCluster().userIntent.enableNodeToNodeEncrypt = true;
+              details.getPrimaryCluster().userIntent.enableClientToNodeEncrypt = true;
+              details.getPrimaryCluster().userIntent.useNodeToNodeClientCerts = clientCerts;
+              details.rootCA = certManagerCA;
+              u.setUniverseDetails(details);
+            });
+    KubernetesCommandExecutor kubernetesCommandExecutor =
+        createExecutor(
+            KubernetesCommandExecutor.CommandType.HELM_UPGRADE,
+            defaultUniverse.getUniverseDetails().getPrimaryCluster().placementInfo);
+    kubernetesCommandExecutor.taskParams().namespace = namespace;
+    kubernetesCommandExecutor.run();
+
+    ArgumentCaptor<String> overrideFile = ArgumentCaptor.forClass(String.class);
+    verify(kubernetesManager, times(1))
+        .helmUpgrade(any(), any(), any(), any(), any(), overrideFile.capture(), isNull(), eq(true));
+    Map<String, Object> overrides;
+    try (InputStream is = new FileInputStream(overrideFile.getValue())) {
+      overrides = new Yaml().loadAs(is, Map.class);
+    }
+    Map<String, Object> tls = (Map<String, Object>) overrides.get("tls");
+    // YBA generates a clientCert only for a Vault CA; cert-manager universes never get one.
+    assertFalse(tls.containsKey("clientCert"));
+    return (Map<String, Object>) tls.get("certManager");
+  }
+
+  @Test
+  public void testCertManagerIssuesRpcClientCertForClientCerts() throws Exception {
+    assertEquals(true, getCertManagerValues(true).get("rpcClientCert"));
+  }
+
+  @Test
+  public void testCertManagerNoRpcClientCertWithoutClientCerts() throws Exception {
+    assertFalse(getCertManagerValues(false).containsKey("rpcClientCert"));
   }
 
   @Test

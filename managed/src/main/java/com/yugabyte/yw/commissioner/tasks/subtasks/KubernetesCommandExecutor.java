@@ -1354,7 +1354,9 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
               "key", Base64.getEncoder().encodeToString(nodeCertDetails.getKey().getBytes()));
           tlsInfo.put("nodeCert", nodeCert);
 
-          // Generate client cert from cert provider and set clientCert value
+          // Generate client cert from cert provider and set clientCert value. Charts since
+          // PLAT-24440 ignore it, since pods hold no client cert. Older charts still mount it, and
+          // libpq fails on the empty file they would get without it.
           CertificateDetails clientCertDetails =
               certProvider.createCertificate(null, "yugabyte", null, null, null, null, null);
           Map<String, Object> clientCert = new HashMap<>();
@@ -2495,6 +2497,11 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     certManager.put("bootstrapSelfsigned", false);
     if (taskParams().useExistingServerCert) {
       certManager.put("useExistingServerCertificate", true);
+    }
+    // Charts since PLAT-24440 have cert-manager issue the client cert CertManagerClientCert reads
+    // only when asked. Older charts always issue it and ignore the value.
+    if (RpcClientCert.isClientCertRequired(universe)) {
+      certManager.put("rpcClientCert", true);
     }
 
     if (!StringUtils.isEmpty(certManagerIssuerKind)
