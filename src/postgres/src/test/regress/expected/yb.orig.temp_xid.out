@@ -5,6 +5,25 @@
 -- whether or not an xid was assigned, and temp storage must be removed on
 -- both paths.
 --
+-- Keep this case first: it needs a node that has not assigned an xid yet.
+-- The snapshot is taken before the first xid, and reading a temp table page
+-- that an earlier statement inserted, updated or deleted on checks the
+-- snapshot's xid horizons.
+CREATE TEMP TABLE first_xid (k int PRIMARY KEY, v int);
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+INSERT INTO first_xid VALUES (1, 1), (2, 2), (3, 3);
+INSERT INTO first_xid VALUES (1, 10) ON CONFLICT (k) DO UPDATE SET v = 10;
+UPDATE first_xid SET v = 20 WHERE k = 2;
+DELETE FROM first_xid WHERE k = 3;
+SELECT * FROM first_xid ORDER BY k;
+ k | v  
+---+----
+ 1 | 10
+ 2 | 20
+(2 rows)
+
+COMMIT;
+DROP TABLE first_xid;
 -- A plan cached during CREATE TEMP TABLE must not make a later DDL fail with
 -- "cannot commit a transaction that deleted files but has no xid" (#35117).
 CREATE FUNCTION evt_fn() RETURNS event_trigger LANGUAGE plpgsql AS $$

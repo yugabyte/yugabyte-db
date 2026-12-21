@@ -112,6 +112,9 @@
 #include "utils/memutils.h"
 #endif
 
+/* YB includes */
+#include "common/pg_yb_common.h"
+
 /* timeline ID to be used when bootstrapping */
 #define BootstrapTimeLineID		1
 
@@ -5213,6 +5216,20 @@ BootStrapXLOG(uint32 data_checksum_version)
 	checkPoint.newestCommitTsXid = InvalidTransactionId;
 	checkPoint.time = (pg_time_t) time(NULL);
 	checkPoint.oldestActiveXid = InvalidTransactionId;
+
+	/*
+	 * YB: xids 0, 1 and 2 are reserved (InvalidTransactionId,
+	 * BootstrapTransactionId and FrozenTransactionId), so 3,
+	 * FirstNormalTransactionId, is the first xid a transaction can be
+	 * assigned.  Upstream initdb assigns normal xids before the cluster first
+	 * starts; YB's local initdb assigns none.  StartupXLOG sets
+	 * latestCompletedXid to nextXid - 1, and the snapshot horizons and
+	 * GetRunningTransactionData need that to be a normal xid, so start nextXid
+	 * at 4 rather than 3.
+	 */
+	if (YBIsLocalInitdbEnvVar())
+		checkPoint.nextXid =
+			FullTransactionIdFromEpochAndXid(0, FirstNormalTransactionId + 1);
 
 	TransamVariables->nextXid = checkPoint.nextXid;
 	TransamVariables->nextOid = checkPoint.nextOid;
