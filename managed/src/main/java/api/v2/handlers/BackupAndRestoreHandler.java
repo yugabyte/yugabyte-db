@@ -538,6 +538,11 @@ public class BackupAndRestoreHandler {
       if (item != null && CollectionUtils.isNotEmpty(item.getTables())) {
         storageInfo.tableNameList = new ArrayList<>(item.getTables());
         storageInfo.selectiveTableRestore = true;
+      } else if (backupInfo.backupType == TableType.YQL_TABLE_TYPE
+          && CollectionUtils.isNotEmpty(piece.getTableNameList())) {
+        // A whole YCQL keyspace with its tables, as the UI sends it: the task's overwrite check of
+        // a YCQL keyspace reads them.
+        storageInfo.tableNameList = new ArrayList<>(piece.getTableNameList());
       }
       if (item != null && item.getNewOwner() != null) {
         storageInfo.newOwner = item.getNewOwner();

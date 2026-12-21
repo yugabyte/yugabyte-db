@@ -3,6 +3,7 @@
 package com.yugabyte.yw.api.v2;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -173,6 +174,23 @@ public class RestoreApiTest extends FakeDBApplication {
     assertEquals("s3://bucket/univ/db2", infos.get(0).storageLocation);
     assertEquals("alice", infos.get(0).newOwner);
     assertTrue(infos.get(0).getUseRoles());
+  }
+
+  @Test
+  public void createSendsTheTablesOfAWholeYcqlKeyspace() throws ApiException {
+    Backup backup = backupOf("ks");
+    BackupTableParams info = backup.getBackupInfo();
+    info.backupType = TableType.YQL_TABLE_TYPE;
+    info.backupList.get(0).tableNameList = new ArrayList<>(List.of("t1", "t2"));
+    backup.setBackupInfo(info);
+    backup.save();
+
+    api.createRestore(customer.getUuid(), spec(backup), null);
+
+    // The task's overwrite check of a YCQL keyspace reads its tables; it's still not selective.
+    BackupStorageInfo storageInfo = submitted().backupStorageInfoList.get(0);
+    assertEquals(List.of("t1", "t2"), storageInfo.tableNameList);
+    assertFalse(storageInfo.selectiveTableRestore);
   }
 
   @Test
