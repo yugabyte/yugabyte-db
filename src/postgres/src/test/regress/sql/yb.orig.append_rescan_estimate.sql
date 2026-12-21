@@ -85,6 +85,19 @@ create table ar.r_subv_2_2 partition of ar.r_subv_2 for values with (modulus 2, 
 create table ar.r_subv_3 partition of ar.r_subv for values from (2001) to (3001);
 create table ar.r_subv_4 partition of ar.r_subv for values from (3001) to (4001);
 
+-- Partitioned by list on g as ar.r_list, with the partition of g = 2 and 3
+-- partitioned again by hash on k.
+create table ar.r_gsub (g int, k int, v int, primary key (g asc, k asc))
+    partition by list (g);
+create table ar.r_gsub_1 partition of ar.r_gsub for values in (0, 1);
+create table ar.r_gsub_2 partition of ar.r_gsub for values in (2, 3)
+    partition by hash (k);
+select format('create table ar.r_gsub_2_%s partition of ar.r_gsub_2 for values with (modulus 4, remainder %s)',
+              i + 1, i)
+from generate_series(0, 3) i \gexec
+create table ar.r_gsub_3 partition of ar.r_gsub for values in (4, 5);
+create table ar.r_gsub_4 partition of ar.r_gsub for values in (6, 7);
+
 insert into ar.r_range select k, k from generate_series(1, 4000) k;
 insert into ar.r_hash select * from ar.r_range;
 insert into ar.r_list select (k / 50) % 8, k, v from ar.r_range;
@@ -92,8 +105,9 @@ insert into ar.r_hash2 select (k - 1) / 100 + 1, (k - 1) % 100 + 1, v from ar.r_
 insert into ar.r_range2 select (k - 1) / 100 + 1, k, v from ar.r_range;
 insert into ar.r_sub select * from ar.r_range;
 insert into ar.r_subv select * from ar.r_range;
+insert into ar.r_gsub select * from ar.r_list;
 analyze ar.r_range, ar.r_hash, ar.r_list, ar.r_hash2, ar.r_range2, ar.r_sub,
-        ar.r_subv;
+        ar.r_subv, ar.r_gsub;
 
 -- Partitions of unequal sizes: 3000 rows with one value of g in the first and
 -- 1000 rows with ten values of g in the second.  Three of the four outer rows
@@ -244,7 +258,11 @@ insert into ar.queries values
     (67, 'batched, range, a prefix operator on the inner table', '',
      'select * from ar.s s join ar.r_range r on r.k = s.id where ?- lseg(point(0, 0), point(1, r.k / 50 % 2)) and s.id in (50, 2100)', true),
     (68, 'batched, list, key in a list, join on another column', '',
-     'select * from ar.s s join ar.r_list r on r.k = s.id where r.g in (0, 1, 2, 3, 4, 5) and s.id in (50, 2100)', true);
+     'select * from ar.s s join ar.r_list r on r.k = s.id where r.g in (0, 1, 2, 3, 4, 5) and s.id in (50, 2100)', true),
+    (69, 'batched, list, one partition left, partitioned again', '',
+     'select * from ar.s s join ar.r_gsub r on r.k = s.id where r.g in (2, 3) and s.id in (100, 500)', true),
+    (70, 'batched, partitioned again, a constant for its key', '',
+     'select * from ar.s s join ar.r_subv r on r.k = s.id where r.v = 2100 and s.id in (50, 2100)', true);
 
 -- Every query runs as a nested loop over an Append.  should return no rows.
 select qid, descr, node_type from ar.check_append_rescan_estimates
@@ -295,6 +313,10 @@ order by qid;
 -- 68: the join key is not the partition key, so the three partitions that
 -- the list leaves run for every batch, and the Append is costed so.  Its row
 -- estimate is too high as for 65.
+-- 70: the constant leaves one of the two partitions of ar.r_subv_2, which
+-- holds half of ar.r_subv_2's rows but runs for every key of the batch in
+-- ar.r_subv_2's range.  The rows of the subplans do not give that share, so
+-- the Append is costed as all four subplans and their rows.
 select qid, descr, rescans, act_partitions, cost_ratio, est_rows, act_rows,
        "Cost Estimates", "Row Estimates"
 from ar.check_append_rescan_estimates

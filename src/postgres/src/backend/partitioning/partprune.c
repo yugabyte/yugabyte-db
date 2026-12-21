@@ -229,7 +229,6 @@ static bool yb_supports_run_time_pruning(PlannerInfo *root,
 										 RelOptInfo *parentrel);
 static int	yb_step_num_key_values(GeneratePruningStepsContext *context,
 								   int step_id, int batch_paramid);
-static bool yb_contains_param_walker(Node *node, int *paramid);
 
 /*
  * make_partition_pruneinfo
@@ -4190,7 +4189,8 @@ yb_step_num_key_values(GeneratePruningStepsContext *context, int step_id,
 		PartitionScheme part_scheme = context->rel->part_scheme;
 
 		if (batch_paramid >= 0 &&
-			!yb_contains_param_walker((Node *) opstep->exprs, &batch_paramid))
+			!bms_is_member(batch_paramid,
+						   pull_exec_paramids((Expr *) opstep->exprs)))
 			return 0;
 
 		/*
@@ -4233,7 +4233,8 @@ yb_step_num_key_values(GeneratePruningStepsContext *context, int step_id,
  * yb_exec_pruning_num_key_values
  *	  The number of partition key values that pruning in the executor looks
  *	  up for each scan of an Append of 'subpaths', each of which leaves at
- *	  most one of them.  0 when pruning may leave any number of them.
+ *	  most one of them.  0 when pruning may leave any number of them, or
+ *	  when no lookup counts.
  *
  * The arguments are those of make_partition_pruneinfo(), except that
  * 'prunequal' has not been through replace_nestloop_params(): the planner
@@ -4245,13 +4246,20 @@ yb_step_num_key_values(GeneratePruningStepsContext *context, int step_id,
  * With 'batched', only the values of the batch count.  A step that looks up
  * a constant, or a value of an outer row that is not batched, leaves the
  * same partitions for every batch, so those partitions run for each batch
- * whatever its values.
+ * whatever its values.  A partitioned table that the planner's own pruning
+ * has cut to one partition does not count either, when the tables above it
+ * are cut so too: every subpath is then under that partition, which each
+ * value of the batch reaches.  Below a table that pruning leaves several
+ * partitions of, such a table counts, and without a lookup of the batch it
+ * makes the Append keep the sum: the partition left has only a part of the
+ * tuples of the partitions that the batch reaches there, so the tuples of
+ * the subpaths would not weigh them (yb_cost_append_for_exec_pruning).
  *
  * As in make_partition_pruneinfo(), the partitioned tables between a subpath
  * and 'parentrel' each prune their own partitions, by the steps that
  * make_partitionedrel_pruneinfo() generates for per-scan pruning.  The result
  * is the largest number among those tables, 'parentrel' included, and 0 when
- * it is 0 for one of them.
+ * it is 0 for one of them that counts.
  */
 int
 yb_exec_pruning_num_key_values(PlannerInfo *root, RelOptInfo *parentrel,
@@ -4294,6 +4302,18 @@ yb_exec_pruning_num_key_values(PlannerInfo *root, RelOptInfo *parentrel,
 				return 0;
 			if (bms_is_member(prel->relid, checked_relids))
 				continue;
+			checked_relids = bms_add_member(checked_relids, prel->relid);
+			if (batched)
+			{
+				RelOptInfo *level = prel;
+
+				while (level != parentrel &&
+					   bms_membership(level->live_parts) == BMS_SINGLETON)
+					level = find_base_rel(root,
+										  root->append_rel_array[level->relid]->parent_relid);
+				if (bms_membership(level->live_parts) == BMS_SINGLETON)
+					continue;
+			}
 
 			if (prel != parentrel)
 				partprunequal = (List *)
@@ -4315,25 +4335,8 @@ yb_exec_pruning_num_key_values(PlannerInfo *root, RelOptInfo *parentrel,
 				return 0;
 
 			result = Max(result, nvalues);
-			checked_relids = bms_add_member(checked_relids, prel->relid);
 		} while (prel != parentrel);
 	}
 
 	return result;
-}
-
-/*
- * yb_contains_param_walker
- *	  Whether 'node' contains a PARAM_EXEC Param of id *paramid.
- */
-static bool
-yb_contains_param_walker(Node *node, int *paramid)
-{
-	if (node == NULL)
-		return false;
-	if (IsA(node, Param))
-		return ((Param *) node)->paramkind == PARAM_EXEC &&
-			((Param *) node)->paramid == *paramid;
-	return expression_tree_walker(node, yb_contains_param_walker,
-								  (void *) paramid);
 }

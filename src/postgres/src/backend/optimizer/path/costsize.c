@@ -12749,7 +12749,8 @@ yb_run_cost_for_rows(Cost run_cost, Cost even_run_cost, double path_rows,
  * the path's parameterization equate the whole partition key with values of
  * the outer row, so summing the subpaths charges a nested loop every
  * partition of its inner table for each outer row, or for each batch of outer
- * rows.
+ * rows.  For a batched rescan, the top levels of partitioning that the
+ * planner's own pruning has cut to one partition need no such clause.
  *
  * Which subpath a value selects depends on the value, so each subpath is
  * weighted by the tuples of its partition: the values are assumed to reach
@@ -12765,9 +12766,12 @@ yb_run_cost_for_rows(Cost run_cost, Cost even_run_cost, double path_rows,
  *
  * Each subpath is costed as if every value of the batch matched in its
  * partition.  A subpath that runs keeps that cost, because its scan looks up
- * every value.  Its rows are scaled down to the values that are expected to
- * reach its partition, so that the Append's rows take each value to match in
- * one partition.
+ * every value.  The cost still includes fetching the rows of the values that
+ * match in other partitions, which is too high where a value has many rows;
+ * the sum of cost_append() has that excess for every partition.  The
+ * subpath's rows are scaled down to the values that are expected to reach its
+ * partition, so that the Append's rows take each value to match in one
+ * partition.
  */
 void
 yb_cost_append_for_exec_pruning(PlannerInfo *root, AppendPath *apath)
