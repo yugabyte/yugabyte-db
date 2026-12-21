@@ -92,6 +92,12 @@ public class DeleteBackupYb extends AbstractTaskBase {
               || backupToBeDeleted.canTransitionTo(BackupState.QueuedForDeletion)) {
             BackupTableParams info = backupToBeDeleted.getBackupInfo();
             info.storageConfigUUID = override.getConfigUUID();
+            // Script-based NFS deletes resolve the config of each keyspace's entry.
+            if (info.backupList != null) {
+              for (BackupTableParams entry : info.backupList) {
+                entry.storageConfigUUID = override.getConfigUUID();
+              }
+            }
             backupToBeDeleted.updateBackupInfo(info);
           }
         }

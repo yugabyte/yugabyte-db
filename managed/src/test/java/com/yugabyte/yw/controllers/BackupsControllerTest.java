@@ -1267,7 +1267,7 @@ public class BackupsControllerTest extends FakeDBApplication {
     BackupTableParams bp = new BackupTableParams();
     ReflectionTestUtils.setField(mockBackupHelper, "commissioner", mockCommissioner);
     when(mockBackupHelper.createDeleteBackupTasks(any(), any())).thenCallRealMethod();
-    when(mockBackupHelper.submitDeleteBackupTask(any(), any(), anyBoolean(), any()))
+    when(mockBackupHelper.submitDeleteBackupTask(any(), any(), anyBoolean(), any(), any(), any()))
         .thenCallRealMethod();
     bp.storageConfigUUID = customerConfig.getConfigUUID();
     bp.setUniverseUUID(UUID.randomUUID());
@@ -1298,7 +1298,7 @@ public class BackupsControllerTest extends FakeDBApplication {
     CustomerConfig customerConfig = ModelFactory.createS3StorageConfig(defaultCustomer, "TEST6");
     BackupTableParams bp = new BackupTableParams();
     when(mockBackupHelper.createDeleteBackupTasks(any(), any())).thenCallRealMethod();
-    when(mockBackupHelper.submitDeleteBackupTask(any(), any(), anyBoolean(), any()))
+    when(mockBackupHelper.submitDeleteBackupTask(any(), any(), anyBoolean(), any(), any(), any()))
         .thenCallRealMethod();
     bp.storageConfigUUID = customerConfig.getConfigUUID();
     bp.setUniverseUUID(UUID.randomUUID());
@@ -1326,7 +1326,7 @@ public class BackupsControllerTest extends FakeDBApplication {
     bp.storageConfigUUID = invalidStorageConfigUUID;
     ReflectionTestUtils.setField(mockBackupHelper, "commissioner", mockCommissioner);
     when(mockBackupHelper.createDeleteBackupTasks(any(), any())).thenCallRealMethod();
-    when(mockBackupHelper.submitDeleteBackupTask(any(), any(), anyBoolean(), any()))
+    when(mockBackupHelper.submitDeleteBackupTask(any(), any(), anyBoolean(), any(), any(), any()))
         .thenCallRealMethod();
     bp.setUniverseUUID(UUID.randomUUID());
     Backup backup = Backup.create(defaultCustomer.getUuid(), bp);
@@ -1362,7 +1362,7 @@ public class BackupsControllerTest extends FakeDBApplication {
     Backup backup = Backup.create(defaultCustomer.getUuid(), bp);
     backup.transitionState(BackupState.Completed);
     when(mockBackupHelper.createDeleteBackupTasks(any(), any())).thenCallRealMethod();
-    when(mockBackupHelper.submitDeleteBackupTask(any(), any(), anyBoolean(), any()))
+    when(mockBackupHelper.submitDeleteBackupTask(any(), any(), anyBoolean(), any(), any(), any()))
         .thenCallRealMethod();
 
     List<String> backupUUIDList = new ArrayList<>();
@@ -1918,7 +1918,7 @@ public class BackupsControllerTest extends FakeDBApplication {
     backupUUIDList.add(backup.getBackupUUID().toString());
     ReflectionTestUtils.setField(mockBackupHelper, "commissioner", mockCommissioner);
     when(mockBackupHelper.createDeleteBackupTasks(any(), any())).thenCallRealMethod();
-    when(mockBackupHelper.submitDeleteBackupTask(any(), any(), anyBoolean(), any()))
+    when(mockBackupHelper.submitDeleteBackupTask(any(), any(), anyBoolean(), any(), any(), any()))
         .thenCallRealMethod();
     ObjectNode resultNode = Json.newObject();
     ArrayNode arrayNode = resultNode.putArray("backups");

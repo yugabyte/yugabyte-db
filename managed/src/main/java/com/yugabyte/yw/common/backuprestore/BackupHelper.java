@@ -486,7 +486,12 @@ public class BackupHelper {
           backup.updateBackupInfo(params);
           UUID taskUUID =
               submitDeleteBackupTask(
-                  customer, backup, deleteBackupParams.deleteForcefully, null /* storageConfig */);
+                  customer,
+                  backup,
+                  deleteBackupParams.deleteForcefully,
+                  null /* storageConfigUUID */,
+                  backup.getUniverseUUID(),
+                  null /* taskUserEmail */);
           taskList.add(new YBPTask(taskUUID, backupUUID));
         }
       }
@@ -497,13 +502,17 @@ public class BackupHelper {
   /**
    * Submits the task that queues a backup, and for a full backup its chain, for deletion. With
    * {@code storageConfigUUID} the task deletes the files with that storage config, and records it
-   * in the backups it queues.
+   * in the backups it queues. The task's CustomerTask has {@code customerTaskTarget} as its target
+   * (the universe for a user's delete, the backup for the garbage collector's) and {@code
+   * taskUserEmail} as its user, null for the request's.
    */
   public UUID submitDeleteBackupTask(
       Customer customer,
       Backup backup,
       boolean deleteForcefully,
-      @Nullable UUID storageConfigUUID) {
+      @Nullable UUID storageConfigUUID,
+      UUID customerTaskTarget,
+      @Nullable String taskUserEmail) {
     DeleteBackupYb.Params taskParams = new DeleteBackupYb.Params();
     taskParams.customerUUID = customer.getUuid();
     taskParams.backupUUID = backup.getBackupUUID();
@@ -518,11 +527,13 @@ public class BackupHelper {
             : String.format("univ-%s", backup.getUniverseUUID().toString());
     CustomerTask.create(
         customer,
-        backup.getUniverseUUID(),
+        customerTaskTarget,
         taskUUID,
         CustomerTask.TargetType.Backup,
         CustomerTask.TaskType.Delete,
-        target);
+        target,
+        null /* customTypeName */,
+        taskUserEmail);
     return taskUUID;
   }
 

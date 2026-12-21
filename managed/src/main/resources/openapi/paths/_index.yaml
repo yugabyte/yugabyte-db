@@ -294,7 +294,7 @@
       longer reaches its files; the task records it in the backups it leaves queued, and only
       then. Deleting a backup that a delete task is still queueing, from this API, v1 or YBA's
       expiry of backups, returns that task, if it deletes the files with the same storage
-      configuration.
+      configuration; while v1's older delete deletes it, the request answers 409.
       Retry with the same Idempotency-Key to get the task of a request whose response was lost.
     tags:
       - Backup and Restore
@@ -314,7 +314,7 @@
       '404':
         description: 'The customer has no backup with this UUID (as for getBackup), the backup is Deleted, or the customer has no storage configuration with storage_config_uuid'
       '409':
-        description: 'error.code is BACKUP_IN_PROGRESS while the backup, or for a full backup an incremental backup of its chain, is being taken (error.backup_uuid); BACKUP_DELETING when the backup is already queued for deletion or being deleted with no delete task still queueing it to return (error.backup_state), or when the task still queueing it deletes the files with another storage configuration than storage_config_uuid (error.task_uuid); and STORAGE_CONFIG_NOT_ACTIVE when storage_config_uuid is being validated or deleted (error.storage_config_uuid)'
+        description: 'error.code is BACKUP_IN_PROGRESS while the backup, or for a full backup an incremental backup of its chain, is being taken (error.backup_uuid); BACKUP_DELETING when the backup is already queued for deletion or being deleted with no delete task still queueing it to return (error.backup_state), or when the task still queueing it deletes the files with another storage configuration than storage_config_uuid, or while v1''s older delete deletes it (error.task_uuid); and STORAGE_CONFIG_NOT_ACTIVE when storage_config_uuid is being validated or deleted (error.storage_config_uuid)'
       '422':
         description: 'error.code is INCREMENTAL_BACKUP_NOT_DELETABLE for a completed incremental backup (error.base_backup_uuid is the full backup to delete), STORAGE_CONFIG_NOT_FOUND when the backup''s storage configuration no longer exists and storage_config_uuid isn''t given, and STORAGE_CONFIG_TYPE_MISMATCH when storage_config_uuid is of another storage type than the backup''s (error.storage_config_uuid)'
       '500':

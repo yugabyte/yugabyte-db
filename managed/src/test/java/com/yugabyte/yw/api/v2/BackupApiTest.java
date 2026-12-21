@@ -556,7 +556,7 @@ public class BackupApiTest extends FakeDBApplication {
   @Test
   public void deleteSubmitsTheTask() throws ApiException {
     UUID taskUUID = UUID.randomUUID();
-    when(mockBackupHelper.submitDeleteBackupTask(any(), any(), anyBoolean(), any()))
+    when(mockBackupHelper.submitDeleteBackupTask(any(), any(), anyBoolean(), any(), any(), any()))
         .thenReturn(taskUUID);
     com.yugabyte.yw.models.Backup backup =
         completed(fullBackup(customer, universe.getUniverseUUID(), System.currentTimeMillis()));
@@ -572,13 +572,16 @@ public class BackupApiTest extends FakeDBApplication {
             argThat(c -> c.getUuid().equals(customer.getUuid())),
             argThat(b -> b.getBackupUUID().equals(backup.getBackupUUID())),
             eq(false),
+            isNull(),
+            eq(universe.getUniverseUUID()),
             isNull());
 
     // An override goes to the task, which records it; the request doesn't.
     CustomerConfig override = ModelFactory.createS3StorageConfig(customer, "override");
     api.deleteBackup(customer.getUuid(), backup.getBackupUUID(), override.getConfigUUID(), null);
     verify(mockBackupHelper)
-        .submitDeleteBackupTask(any(), any(), eq(false), eq(override.getConfigUUID()));
+        .submitDeleteBackupTask(
+            any(), any(), eq(false), eq(override.getConfigUUID()), any(), any());
     backup.refresh();
     assertEquals(storageConfig.getConfigUUID(), backup.getStorageConfigUUID());
   }
@@ -644,7 +647,8 @@ public class BackupApiTest extends FakeDBApplication {
         "storage_config_uuid",
         goneConfig);
     deleteError(noConfig.getBackupUUID(), UUID.randomUUID(), 404);
-    verify(mockBackupHelper, never()).submitDeleteBackupTask(any(), any(), anyBoolean(), any());
+    verify(mockBackupHelper, never())
+        .submitDeleteBackupTask(any(), any(), anyBoolean(), any(), any(), any());
   }
 
   private UUID deleteTaskOf(
@@ -686,13 +690,13 @@ public class BackupApiTest extends FakeDBApplication {
     assertEquals(BackupAndRestoreHandler.BACKUP_DELETING, error.get("code").asText());
     assertEquals(queueing.toString(), error.get("task_uuid").asText());
 
-    // v1 delete's task, which carries no override.
+    // v1's older delete deletes the backup itself, queuing nothing: not a task to return.
     com.yugabyte.yw.models.Backup v1Deleting =
         completed(fullBackup(customer, universe.getUniverseUUID(), now));
     UUID v1Task = deleteTaskOf(v1Deleting, TaskType.DeleteBackup, null);
-    assertEquals(
-        v1Task,
-        api.deleteBackup(customer.getUuid(), v1Deleting.getBackupUUID(), null, null).getTaskUuid());
+    error = error(deleteError(v1Deleting.getBackupUUID(), null, 409));
+    assertEquals(BackupAndRestoreHandler.BACKUP_DELETING, error.get("code").asText());
+    assertEquals(v1Task.toString(), error.get("task_uuid").asText());
     // v1 deleteYb writes its override into the backup and submits the task without it.
     com.yugabyte.yw.models.Backup overridden =
         completed(fullBackup(customer, universe.getUniverseUUID(), now));
@@ -705,11 +709,12 @@ public class BackupApiTest extends FakeDBApplication {
         api.deleteBackup(
                 customer.getUuid(), overridden.getBackupUUID(), override.getConfigUUID(), null)
             .getTaskUuid());
-    verify(mockBackupHelper, never()).submitDeleteBackupTask(any(), any(), anyBoolean(), any());
+    verify(mockBackupHelper, never())
+        .submitDeleteBackupTask(any(), any(), anyBoolean(), any(), any(), any());
 
     // Not a universe destroy's subtask, which the task API doesn't know: this delete submits its
     // own task.
-    when(mockBackupHelper.submitDeleteBackupTask(any(), any(), anyBoolean(), any()))
+    when(mockBackupHelper.submitDeleteBackupTask(any(), any(), anyBoolean(), any(), any(), any()))
         .thenReturn(UUID.randomUUID());
     com.yugabyte.yw.models.Backup destroying =
         completed(fullBackup(customer, universe.getUniverseUUID(), now));
@@ -751,7 +756,8 @@ public class BackupApiTest extends FakeDBApplication {
     CustomerConfig gcs = ModelFactory.createGcsStorageConfig(customer, "gcs");
     error = error(deleteError(backup.getBackupUUID(), gcs.getConfigUUID(), 422));
     assertEquals(BackupAndRestoreHandler.STORAGE_CONFIG_TYPE_MISMATCH, error.get("code").asText());
-    verify(mockBackupHelper, never()).submitDeleteBackupTask(any(), any(), anyBoolean(), any());
+    verify(mockBackupHelper, never())
+        .submitDeleteBackupTask(any(), any(), anyBoolean(), any(), any(), any());
   }
 
   @Test
@@ -791,7 +797,7 @@ public class BackupApiTest extends FakeDBApplication {
       BackupAndRestoreApi scopedApi = new BackupAndRestoreApi(client);
       when(mockBackupHelper.createBackupTask(eq(customer.getUuid()), any()))
           .thenReturn(UUID.randomUUID());
-      when(mockBackupHelper.submitDeleteBackupTask(any(), any(), anyBoolean(), any()))
+      when(mockBackupHelper.submitDeleteBackupTask(any(), any(), anyBoolean(), any(), any(), any()))
           .thenReturn(UUID.randomUUID());
       long now = System.currentTimeMillis();
       Universe outside = ModelFactory.createUniverse("outside", customer.getId());

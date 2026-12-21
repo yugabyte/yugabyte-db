@@ -52,6 +52,7 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.filters.BackupFilter;
 import com.yugabyte.yw.models.filters.RestoreFilter;
+import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.paging.BackupPagedApiResponse;
 import com.yugabyte.yw.models.paging.BackupPagedQuery;
 import com.yugabyte.yw.models.paging.PagedQuery.SortDirection;
@@ -242,7 +243,9 @@ public class BackupAndRestoreHandler {
     // A repeated delete gets the task still queueing the backup for deletion, unless it asks for
     // another storage config than that task deletes the files with: the task's override, or else
     // the backup's own, into which v1 deleteYb writes its override before submitting the task.
-    Optional<TaskInfo> queueing = incompleteDeleteTask(backup);
+    List<TaskInfo> deleting = incompleteDeleteTasks(backup);
+    Optional<TaskInfo> queueing =
+        deleting.stream().filter(task -> task.getTaskType() == TaskType.DeleteBackupYb).findFirst();
     if (queueing.isPresent()) {
       JsonNode queueingConfig = queueing.get().getTaskParams().get("storageConfigUUID");
       UUID deletingWith =
@@ -264,6 +267,25 @@ public class BackupAndRestoreHandler {
             queueing.get().getUuid());
       }
       return new YBATask().taskUuid(queueing.get().getUuid()).resourceUuid(bUUID);
+    }
+    // v1's older delete deletes the one backup itself, without queuing it or its chain, so it
+    // isn't a task this request can return.
+    Optional<TaskInfo> legacy =
+        deleting.stream()
+            .filter(
+                task ->
+                    task.getTaskType() == TaskType.DeleteBackup
+                        && bUUID
+                            .toString()
+                            .equals(task.getTaskParams().path("backupUUID").asText()))
+            .findFirst();
+    if (legacy.isPresent()) {
+      throw error(
+          CONFLICT,
+          BACKUP_DELETING,
+          "Task " + legacy.get().getUuid() + " is deleting backup " + bUUID,
+          "task_uuid",
+          legacy.get().getUuid());
     }
     if (Backup.DELETION_STATES.contains(backup.getState())) {
       throw error(
@@ -315,7 +337,12 @@ public class BackupAndRestoreHandler {
     }
     UUID taskUUID =
         backupHelper.submitDeleteBackupTask(
-            customer, backup, false /* deleteForcefully */, storageConfigUUID);
+            customer,
+            backup,
+            false /* deleteForcefully */,
+            storageConfigUUID,
+            backup.getUniverseUUID(),
+            null /* taskUserEmail */);
     return new YBATask().taskUuid(taskUUID).resourceUuid(bUUID);
   }
 
@@ -340,10 +367,11 @@ public class BackupAndRestoreHandler {
   }
 
   /**
-   * The incomplete task queueing this backup, or the full backup of its chain, for deletion: one
-   * from v1, v2 or the backup garbage collector.
+   * The incomplete top-level delete tasks of this backup and of the full backup of its chain, from
+   * v1, v2 or the backup garbage collector. A DeleteBackupYb task of the full backup queues its
+   * chain too; v1's older DeleteBackup deletes only its own backup.
    */
-  private static Optional<TaskInfo> incompleteDeleteTask(Backup backup) {
+  private static List<TaskInfo> incompleteDeleteTasks(Backup backup) {
     return Stream.of(backup.getBackupUUID(), backup.getBaseBackupUUID())
         .distinct()
         .flatMap(
@@ -351,7 +379,7 @@ public class BackupAndRestoreHandler {
                 TaskInfo.findIncompleteDeleteBackupTasks(backup.getCustomerUUID(), uuid).stream())
         // A subtask, such as a universe destroy's, has no CustomerTask that the task API knows.
         .filter(task -> task.getParentUuid() == null)
-        .findFirst();
+        .collect(Collectors.toList());
   }
 
   private static PlatformServiceException error(

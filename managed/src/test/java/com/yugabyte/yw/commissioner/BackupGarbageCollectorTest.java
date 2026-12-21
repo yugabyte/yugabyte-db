@@ -5,6 +5,7 @@ package com.yugabyte.yw.commissioner;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
@@ -49,6 +50,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnitRunner;
+import org.springframework.test.util.ReflectionTestUtils;
 
 @RunWith(MockitoJUnitRunner.class)
 public class BackupGarbageCollectorTest extends FakeDBApplication {
@@ -90,6 +92,10 @@ public class BackupGarbageCollectorTest extends FakeDBApplication {
             mockCommissioner,
             mockStorageUtilFactory,
             platformExecutorFactory);
+    // The collector submits its delete tasks through the helper, which submits to the commissioner.
+    ReflectionTestUtils.setField(mockBackupHelper, "commissioner", mockCommissioner);
+    when(mockBackupHelper.submitDeleteBackupTask(any(), any(), anyBoolean(), any(), any(), any()))
+        .thenCallRealMethod();
     when(mockConfGetter.getGlobalConf(eq(GlobalConfKeys.deleteExpiredBackupMaxGCSize)))
         .thenReturn(10);
     when(mockConfGetter.getConfForScope(defaultCustomer, CustomerConfKeys.backupGcNumberOfRetries))

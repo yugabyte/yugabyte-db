@@ -460,7 +460,7 @@ paths:
         expiry of backups, returns that task, if it deletes the files with the same
         storage
 
-        configuration.
+        configuration; while v1''s older delete deletes it, the request answers 409.
 
         Retry with the same Idempotency-Key to get the task of a request whose response
         was lost.
@@ -495,10 +495,10 @@ paths:
             BACKUP_DELETING when the backup is already queued for deletion or being
             deleted with no delete task still queueing it to return (error.backup_state),
             or when the task still queueing it deletes the files with another storage
-            configuration than storage_config_uuid (error.task_uuid); and STORAGE_CONFIG_NOT_ACTIVE
-            when storage_config_uuid is being validated or deleted (error.storage_config_uuid).
-            Also returned while a request with the same Idempotency-Key is still in
-            progress.
+            configuration than storage_config_uuid, or while v1's older delete deletes
+            it (error.task_uuid); and STORAGE_CONFIG_NOT_ACTIVE when storage_config_uuid
+            is being validated or deleted (error.storage_config_uuid). Also returned
+            while a request with the same Idempotency-Key is still in progress.
         '422':
           description: error.code is INCREMENTAL_BACKUP_NOT_DELETABLE for a completed
             incremental backup (error.base_backup_uuid is the full backup to delete),
