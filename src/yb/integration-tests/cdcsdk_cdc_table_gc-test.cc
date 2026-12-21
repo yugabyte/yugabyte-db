@@ -191,6 +191,9 @@ TEST_F(CDCSDKCdcTableGcTest, GcBoundSurvivesRestart) {
   ASSERT_OK(test_cluster()->WaitForAllTabletServers());
   ASSERT_OK(WaitForReplicaBoundsAtLeast(bound));
   conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  // The pollers start again from their positions in cdc_state, which can be from before the rows,
+  // and write the rows again, those below the bound too. Compact once they are past them.
+  ASSERT_RESULT(WaitForCdcSafeTime(0, ASSERT_RESULT(DatabaseOid(conn)), Now()));
   ASSERT_OK(FlushAndCompact());
   ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, Below(bound))), 0);
   ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t1_filter_)), 100);

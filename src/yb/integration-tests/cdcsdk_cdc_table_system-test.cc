@@ -516,9 +516,26 @@ TEST_F(CDCSDKCdcTableWalsenderTest, WalsenderExactlyOnceAcrossTserverAddAndRemov
     ASSERT_OK(test_cluster()->AddTabletServer());
     ASSERT_OK(test_cluster()->WaitForAllTabletServers());
     const auto added_index = test_cluster()->num_tablet_servers() - 1;
+    const auto added_uuid =
+        test_cluster()->mini_tablet_server(added_index)->server()->permanent_uuid();
+    // A poller runs on the leader of its tablet. The load balancer gives the new tserver replicas
+    // of the polled tablets, but need not make it the leader of one, so the test does.
+    bool leader_moved = false;
     ASSERT_OK(LoggedWaitFor(
-        [&] { return PolledTabletsByTserver().contains(added_index); }, 120s * kTimeMultiplier,
-        "Wait for the load balancer to move a polled tablet's leader to the new tserver"));
+        [&] {
+          if (PolledTabletsByTserver().contains(added_index)) {
+            return true;
+          }
+          // Fails until the new tserver is a voter of the tablet.
+          for (const auto& tablet_id : PolledTablets()) {
+            if (!leader_moved) {
+              leader_moved =
+                  yb_admin_client_->LeaderStepDownWithNewLeader(tablet_id, added_uuid).ok();
+            }
+          }
+          return false;
+        },
+        120s * kTimeMultiplier, "Wait for a polled tablet's leader to move to the new tserver"));
     ASSERT_OK(EnsureClientRunning(client));
     SleepFor(3s * kTimeMultiplier);
 
@@ -878,7 +895,7 @@ TEST_F(CDCSDKCdcTableWalsenderTest, IdleTablesDoNotHoldTheSafeTime) {
       kTimeout, "Wait for the first row of t2"));
 
   // t2 idle while t1 is written.
-  MonoDelta max_lag;
+  auto max_lag = MonoDelta::kZero;
   for (int i = 1; i <= 40; ++i) {
     ASSERT_OK(conn.ExecuteFormat("INSERT INTO t1 VALUES ($0, 'a')", i));
     SleepFor(500ms);

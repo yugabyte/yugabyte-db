@@ -2014,6 +2014,9 @@ TEST_F(CDCSDKCdcTableScopeTest, TableCreatedAndDroppedAcrossMasterRestart) {
   ResumePollers();
   ASSERT_OK(WaitForChanges(conn, 30, t3.filter));
   ASSERT_OK(WaitForPolling(t3, false /* polled */));
+  // The master keeps the tablets of a dropped table for as long as the CDC bg task has not decided
+  // which streams take the table.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_skip_processing_dynamic_table_addition) = false;
   ASSERT_OK(WaitForTabletsDeleted(t3.tablet_ids));
   ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
 

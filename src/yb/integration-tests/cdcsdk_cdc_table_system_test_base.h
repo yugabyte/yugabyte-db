@@ -39,6 +39,8 @@ class CDCSDKCdcTableSystemTest : public CDCSDKCdcTableReaderDdlTest {
   // changes of the CDC table, as "op before after", and what the walsender streams.
   void TestUpdatesOfPackedRow(
       const std::string& expected_changes, const std::string& expected_output) {
+    // Off by default in debug builds, where every row is then written column by column.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_packed_row) = true;
     ASSERT_OK(SetUpCluster());
     auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
     ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT PRIMARY KEY, a INT, b INT)"));

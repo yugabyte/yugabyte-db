@@ -106,7 +106,6 @@ TEST_F(CDCSDKCdcTableSlotTest, SysCatalogRetainedAcrossPollerRestart) {
                sys_catalog->cdc_sdk_min_checkpoint_op_id() != OpId::Max();
       },
       kTimeout, "Wait for the master to set the sys catalog barriers"));
-  const auto before_ddl = ASSERT_RESULT(sys_catalog->GetRaftConsensus())->GetLastCommittedOpId();
   const auto ddl_start = ClusterNow();
   ASSERT_OK(conn.Execute("ALTER TABLE t1 ADD COLUMN c INT"));
   const auto after_ddl = ASSERT_RESULT(sys_catalog->GetRaftConsensus())->GetLastCommittedOpId();
@@ -117,15 +116,18 @@ TEST_F(CDCSDKCdcTableSlotTest, SysCatalogRetainedAcrossPollerRestart) {
   // The poller that starts, on whichever tserver the master names now, retains all it polls until
   // its first read of the slot's restart time is done, and reads it again every interval. A poll
   // two intervals on has the restart time it read.
+  // Below after_ddl, and not at most before_ddl: a poll that ends between the first op of the DDL
+  // and its commit brings no change, so the checkpoint moves over the ops it read. It stays below
+  // the op that applies the DDL, which is what holds the intents.
   const auto restarted = ClusterNow();
-  ASSERT_LE(
+  ASSERT_LT(
       ASSERT_RESULT(WaitForSysCatalogRowPast(
           internal_stream,
           restarted.AddMilliseconds(
               2 * FLAGS_cdc_table_poller_slot_restart_time_read_interval_ms))),
-      before_ddl);
+      after_ddl);
   ASSERT_OK(WaitForMasterPasses(2 /* restart_time_passes */, 2 /* barrier_passes */));
-  ASSERT_LE(sys_catalog->cdc_sdk_min_checkpoint_op_id(), before_ddl);
+  ASSERT_LT(sys_catalog->cdc_sdk_min_checkpoint_op_id(), after_ddl);
   ASSERT_LE(sys_catalog->get_cdc_sdk_safe_time(), ddl_start);
   ASSERT_EQ(ASSERT_RESULT(Position(slot)), position);
 

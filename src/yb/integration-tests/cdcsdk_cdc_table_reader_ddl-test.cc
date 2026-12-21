@@ -15,6 +15,8 @@
 
 #include "yb/integration-tests/cdcsdk_cdc_table_reader_ddl_test_base.h"
 
+DECLARE_bool(ysql_yb_enable_ddl_savepoint_support);
+
 namespace yb::cdc {
 
 // For the tests that stream the CDC table through a walsender.
@@ -932,6 +934,8 @@ TEST_F(CDCSDKCdcTableTransactionalDdlTest, CreateTableInTransaction) {
 // A DDL rolled back to a savepoint is not seen by the changes after the rollback, and the insert
 // made under it is not streamed.
 TEST_F(CDCSDKCdcTableTransactionalDdlTest, DdlRolledBackToSavepoint) {
+  // Off by default in debug builds, where a DDL under a savepoint is then an error.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_ddl_savepoint_support) = true;
   // So that a sys catalog barrier that is not held moves within the test's wait.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_update_min_cdc_indices_master_interval_secs) = 1;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_retention_barrier_no_revision_interval_secs) = 0;
