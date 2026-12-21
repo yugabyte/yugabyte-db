@@ -61,23 +61,10 @@ public class MasterLeaderStepdown extends UniverseTaskBase {
   public void run() {
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
     String nodeName = taskParams().nodeName;
-    String targetIp = null;
-    if (nodeName != null) {
-      NodeDetails node = universe.getNode(nodeName);
-      if (node == null) {
-        // A master pod added by the same edit has no node yet, so it is not the leader.
-        log.info("Node {} is not in the universe, no stepdown needed", nodeName);
-        return;
-      }
-      targetIp = node.cloudInfo == null ? null : node.cloudInfo.private_ip;
-      if (targetIp == null) {
-        throw new IllegalStateException("Node " + nodeName + " has no private IP");
-      }
-    }
 
     try (YBClientApi client = ybService.getUniverseClient(universe)) {
       Supplier<Boolean> attempt =
-          targetIp == null ? stepDownLeader(client) : stepDownLeaderOn(client, nodeName, targetIp);
+          nodeName == null ? stepDownLeader(client) : stepDownLeaderOn(client, universe, nodeName);
       if (!doWithConstTimeout(
           DELAY_BETWEEN_RETRIES, WAIT_FOR_LEADER_STEPDOWN_TIMEOUT_MS, attempt)) {
         throw new PlatformServiceException(INTERNAL_SERVER_ERROR, "Failed to do leader stepdown");
@@ -103,8 +90,18 @@ public class MasterLeaderStepdown extends UniverseTaskBase {
     };
   }
 
-  /** Steps down while the master at targetIp leads, until a leader is seen elsewhere. */
-  private Supplier<Boolean> stepDownLeaderOn(YBClientApi client, String nodeName, String targetIp) {
+  /** Steps down while the master on the node leads, until a leader is seen elsewhere. */
+  private Supplier<Boolean> stepDownLeaderOn(
+      YBClientApi client, Universe universe, String nodeName) {
+    NodeDetails node = universe.getNode(nodeName);
+    if (node == null) {
+      // A master pod added by the same edit has no node yet, so it is not the leader.
+      log.info("Node {} is not in the universe, no stepdown needed", nodeName);
+      return () -> true;
+    }
+    // A null IP would match no leader and silently skip the stepdown.
+    String targetIp =
+        Objects.requireNonNull(node.cloudInfo.private_ip, "No private IP for node " + nodeName);
     return () -> {
       try {
         HostAndPort leader = client.getLeaderMasterHostAndPort();
