@@ -1821,7 +1821,6 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // Find all CDCSDK streams which do not have metadata for the newly added tables.
   Status FindCDCSDKStreamsForAddedTables(TableStreamIdsMap* table_to_unprocessed_streams_map);
 
-  // Background task that rolls back every ABORTED publication DDL record, then deletes it.
   Status CleanUpAbortedPublicationDdlStates(const LeaderEpoch& epoch)
       EXCLUDES(ddl_txn_verifier_mutex_);
 

@@ -3805,11 +3805,11 @@ Status CatalogManager::CleanUpAbortedPublicationDdlStates(const LeaderEpoch& epo
     }
   }
 
-  // A record whose rollback fails stays ABORTED and is retried in the next cycle. It must not hold
-  // up the rollback of the other records.
   Status first_error;
   for (const auto& state : aborted_states) {
     auto status = RollbackForAbortedPublicationDdlState(state, epoch);
+    // A record whose rollback fails stays ABORTED and is retried in the next cycle. It must not
+    // hold up the rollback of the other records.
     if (!status.ok() && first_error.ok()) {
       first_error = std::move(status);
     }
