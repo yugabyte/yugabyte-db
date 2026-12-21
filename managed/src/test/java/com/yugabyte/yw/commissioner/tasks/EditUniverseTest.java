@@ -620,6 +620,52 @@ public class EditUniverseTest extends UniverseModifyBaseTest {
             Arrays.asList("host-n4", "host-n5")));
   }
 
+  private UniverseDefinitionTaskParams ociExpandWithReservation(Set<String> reservableTypes) {
+    factory
+        .globalRuntimeConf()
+        .setValue(ProviderConfKeys.enableCapacityReservationOci.getKey(), "true");
+    Provider ociProvider = ModelFactory.ociProvider(defaultCustomer);
+    Region.create(ociProvider, "region-2", "region-2", "yb-image");
+    Universe universe = createUniverseForProvider("universe-test", ociProvider);
+    factory
+        .forUniverse(universe)
+        .setValue(UniverseConfKeys.enableComprehensivePrechecks.getKey(), "false");
+    factory.globalRuntimeConf().setValue("yb.checks.change_master_config.enabled", "false");
+    when(cloudAPI.getCapacityReservationSupportedInstanceTypes(any(), any(), any()))
+        .thenReturn(reservableTypes);
+    return performExpand(universe, false /* move master */);
+  }
+
+  @Test
+  public void testExpandWithCapacityReservationOciSuccess() {
+    UniverseDefinitionTaskParams taskParams =
+        ociExpandWithReservation(Set.of(ApiUtils.UTIL_INST_TYPE));
+
+    TaskInfo taskInfo = submitTask(taskParams);
+
+    assertEquals(Success, taskInfo.getTaskState());
+    verify(cloudAPI)
+        .createCapacityReservation(
+            any(),
+            anyString(),
+            anyString(),
+            anyString(),
+            eq(ApiUtils.UTIL_INST_TYPE),
+            eq(2),
+            any());
+  }
+
+  @Test
+  public void testExpandWithCapacityReservationOciFailsForUnreservableType() {
+    UniverseDefinitionTaskParams taskParams = ociExpandWithReservation(Set.of("VM.Other"));
+
+    TaskInfo taskInfo = submitTask(taskParams);
+
+    assertEquals(Failure, taskInfo.getTaskState());
+    verify(cloudAPI, never())
+        .createCapacityReservation(any(), any(), any(), any(), any(), any(Integer.class), any());
+  }
+
   @Test
   public void testExpandWithCapacityReservationGcpSuccess() throws Exception {
     factory

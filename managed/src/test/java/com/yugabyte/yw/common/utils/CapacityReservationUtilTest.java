@@ -108,4 +108,52 @@ public class CapacityReservationUtilTest {
     assertNull(
         CapacityReservationUtil.getReservationIfPresent(taskCache, provider, "yb-node-unknown"));
   }
+
+  @Test
+  public void testGetReservationIfPresentOciSkipsUncreatedReservations() {
+    UUID providerUuid = UUID.randomUUID();
+    Provider provider = mock(Provider.class);
+    when(provider.getCloudCode()).thenReturn(Common.CloudType.oci);
+    when(provider.getUuid()).thenReturn(providerUuid);
+
+    UniverseDefinitionTaskParams.CapacityReservationState state =
+        new UniverseDefinitionTaskParams.CapacityReservationState();
+    CapacityReservationUtil.initReservationForProvider(state, provider);
+    UniverseDefinitionTaskParams.OciZoneReservation zoneReservation =
+        new UniverseDefinitionTaskParams.OciZoneReservation();
+    zoneReservation
+        .getReservationsByType()
+        .put("VM.Standard2.4", new UniverseDefinitionTaskParams.PerInstanceTypeReservation());
+    UniverseDefinitionTaskParams.PerInstanceTypeReservation perInstanceType =
+        zoneReservation.getReservationsByType().get("VM.Standard2.4");
+    // Created: yb-node-1. Not yet created (no ID): yb-node-2.
+    UniverseDefinitionTaskParams.ZonedReservation created =
+        new UniverseDefinitionTaskParams.ZonedReservation();
+    created.setReservationName("ocid1.capacityreservation.oc1..res1");
+    created.getVmNames().add("yb-node-1");
+    perInstanceType.getZonedReservation().put("ad-1", created);
+    UniverseDefinitionTaskParams.ZonedReservation pending =
+        new UniverseDefinitionTaskParams.ZonedReservation();
+    pending.getVmNames().add("yb-node-2");
+    perInstanceType.getZonedReservation().put("ad-2", pending);
+    state
+        .getOciReservationInfos()
+        .get(providerUuid)
+        .getReservationsByZoneMap()
+        .put("ad-1", zoneReservation);
+
+    TaskExecutor.TaskCache taskCache = mock(TaskExecutor.TaskCache.class);
+    when(taskCache.get(CapacityReservationUtil.CAPACITY_RESERVATION_KEY))
+        .thenReturn(Json.toJson(state));
+    when(taskCache.get(
+            CapacityReservationUtil.CAPACITY_RESERVATION_KEY,
+            UniverseDefinitionTaskParams.CapacityReservationState.class))
+        .thenReturn(state);
+
+    assertEquals(
+        "ocid1.capacityreservation.oc1..res1",
+        CapacityReservationUtil.getReservationIfPresent(taskCache, provider, "yb-node-1"));
+    assertNull(CapacityReservationUtil.getReservationIfPresent(taskCache, provider, "yb-node-2"));
+    assertTrue(state.getOciReservationInfos().containsKey(providerUuid));
+  }
 }

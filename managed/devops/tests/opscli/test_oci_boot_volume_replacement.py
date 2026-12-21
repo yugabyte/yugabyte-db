@@ -22,6 +22,7 @@ from ybops.common.exceptions import YBOpsRuntimeError
 
 INSTANCE_ID = "ocid1.instance.oc1..node"
 IMAGE_ID = "ocid1.image.oc1..target"
+RESERVATION_ID = "ocid1.capacityreservation.oc1..res1"
 NODE_TAGS = {"universe-uuid": "universe-1", "node-uuid": "node-1"}
 
 
@@ -498,5 +499,27 @@ class TestOciReplaceRootVolumeMethod(TestCase):
                 call.stop_instance(host_info),
                 call.replace_boot_volume(host_info, IMAGE_ID, force=True),
                 call.start_instance(host_info, [22], None),
+            ],
+            method.cloud.mock_calls)
+
+    def test_holds_capacity_reservation_across_boot_volume_replacement(self):
+        method = object.__new__(OciReplaceRootVolumeMethod)
+        method.cloud = MagicMock()
+        method.cloud.name = "oci"
+        method.get_server_ports_to_check = MagicMock(return_value=[22])
+        host_info = {"id": INSTANCE_ID, "name": "yb-n1", "private_ip": "10.0.0.1"}
+        args = SimpleNamespace(
+            search_pattern="yb-n1", replacement_disk=IMAGE_ID, boot_script=None,
+            capacity_reservation=RESERVATION_ID, force_replacement=True)
+
+        method._replace_root_volume(
+            args, *method._host_info_with_current_root_volume(args, host_info))
+
+        self.assertEqual(
+            [
+                call.stop_instance(host_info),
+                call.set_capacity_reservation(host_info, RESERVATION_ID),
+                call.replace_boot_volume(host_info, IMAGE_ID, force=True),
+                call.start_instance(host_info, [22], RESERVATION_ID),
             ],
             method.cloud.mock_calls)

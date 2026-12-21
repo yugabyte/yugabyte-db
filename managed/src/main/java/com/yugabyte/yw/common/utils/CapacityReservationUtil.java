@@ -2,6 +2,7 @@
 
 package com.yugabyte.yw.common.utils;
 
+import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.TaskExecutor;
 import com.yugabyte.yw.common.config.ConfKeyInfo;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
@@ -9,9 +10,11 @@ import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.models.Provider;
+import com.yugabyte.yw.models.Universe;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
 import play.libs.Json;
 
@@ -170,6 +173,15 @@ public class CapacityReservationUtil {
               }
             }
           }
+        } else if (reservationInfo
+            instanceof UniverseDefinitionTaskParams.OciReservationInfo ociReservationInfo) {
+          return ociReservationInfo.getReservationsByZoneMap().values().stream()
+              .flatMap(zone -> zone.getReservationsByType().values().stream())
+              .flatMap(perType -> perType.getZonedReservation().values().stream())
+              .filter(r -> r.getReservationName() != null && r.getVmNames().contains(nodeName))
+              .map(UniverseDefinitionTaskParams.ZonedReservation::getReservationName)
+              .findFirst()
+              .orElse(null);
         }
       } catch (Exception e) {
         log.error("Failed to deserialize reservation", e);
@@ -196,6 +208,8 @@ public class CapacityReservationUtil {
         return (T) state.getAwsReservationInfos().get(provider.getUuid());
       case gcp:
         return (T) state.getGcpReservationInfos().get(provider.getUuid());
+      case oci:
+        return (T) state.getOciReservationInfos().get(provider.getUuid());
     }
     return null;
   }
@@ -219,6 +233,11 @@ public class CapacityReservationUtil {
             .getGcpReservationInfos()
             .putIfAbsent(provider.getUuid(), new UniverseDefinitionTaskParams.GcpReservationInfo());
         break;
+      case oci:
+        state
+            .getOciReservationInfos()
+            .putIfAbsent(provider.getUuid(), new UniverseDefinitionTaskParams.OciReservationInfo());
+        break;
     }
   }
 
@@ -237,6 +256,9 @@ public class CapacityReservationUtil {
         break;
       case gcp:
         operationsList = GlobalConfKeys.capacityReservationOperationsGcp;
+        break;
+      case oci:
+        operationsList = GlobalConfKeys.capacityReservationOperationsOci;
         break;
     }
 
@@ -258,10 +280,25 @@ public class CapacityReservationUtil {
         break;
       case gcp:
         enabledFlag = ProviderConfKeys.enableCapacityReservationGcp;
+        break;
+      case oci:
+        enabledFlag = ProviderConfKeys.enableCapacityReservationOci;
+        break;
     }
     if (enabledFlag == null) {
       return false;
     }
     return confGetter.getConfForScope(provider, enabledFlag);
+  }
+
+  /** OCI providers of the universe's clusters that have capacity reservation enabled. */
+  public static List<Provider> getOciProvidersWithReservationEnabled(
+      RuntimeConfGetter confGetter, Universe universe) {
+    return universe.getUniverseDetails().clusters.stream()
+        .flatMap(c -> c.userIntent.getAllProviderUUIDs().stream())
+        .distinct()
+        .map(Provider::getOrBadRequest)
+        .filter(p -> p.getCloudCode() == CloudType.oci && isReservationEnabled(confGetter, p))
+        .collect(Collectors.toList());
   }
 }

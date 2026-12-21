@@ -15,9 +15,12 @@ import com.yugabyte.yw.common.utils.CapacityReservationUtil;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.metrics.CapacityReservationMetrics;
 import com.yugabyte.yw.models.Provider;
+import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.Universe;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -49,6 +52,8 @@ public class DeleteCapacityReservation extends ServerSubTaskBase {
     // If true, GCP reservations are deleted only when inUseCount == count.
     // Set to false on error-path cleanup to force-delete orphaned reservations.
     public boolean deleteOnlyIfFullyUtilized = true;
+    // Set on force delete of the universe.
+    public boolean ignoreErrors;
   }
 
   @Override
@@ -58,11 +63,23 @@ public class DeleteCapacityReservation extends ServerSubTaskBase {
 
   @Override
   public void run() {
+    try {
+      deleteReservations();
+    } catch (RuntimeException e) {
+      if (!taskParams().ignoreErrors) {
+        throw e;
+      }
+      log.warn("Ignoring error deleting capacity reservations", e);
+    }
+  }
+
+  private void deleteReservations() {
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
     UniverseDefinitionTaskParams.CapacityReservationState capacityReservationState =
         universe.getUniverseDetails().getCapacityReservationState();
     if (capacityReservationState == null) {
-      log.warn("No capacity reservation found");
+      log.debug("No capacity reservation recorded");
+      deleteUntrackedOciReservations(universe);
       return;
     }
     Set<UUID> providers =
@@ -144,39 +161,8 @@ public class DeleteCapacityReservation extends ServerSubTaskBase {
           capacityReservationState.getAzureReservationInfos().remove(providerUUID);
         } else if (reservationForProviderType
             instanceof UniverseDefinitionTaskParams.AwsReservationInfo awsReservationInfo) {
-          CloudAPI cloudAPI = cloudAPIFactory.get(provider.getCloudCode().name());
-          for (UniverseDefinitionTaskParams.AwsZoneReservation zoneReservation :
-              new ArrayList<>(awsReservationInfo.getReservationsByZoneMap().values())) {
-            zoneReservation
-                .getReservationsByType()
-                .forEach(
-                    (instanceType, perInstanceType) -> {
-                      perInstanceType
-                          .getZonedReservation()
-                          .forEach(
-                              (zoneId, reservation) -> {
-                                if (reservation.getReservationName() != null) {
-                                  log.debug(
-                                      "Deleting reservation {} with {} vms",
-                                      reservation.getReservationName(),
-                                      reservation.getVmNames());
-                                  reservationMetrics.wrapWithMetrics(
-                                      universe.getUniverseUUID(),
-                                      reservation.getVmNames().size(),
-                                      Common.CloudType.aws,
-                                      CapacityReservationUtil.ReservationAction.RELEASE,
-                                      () -> {
-                                        cloudAPI.deleteCapacityReservation(
-                                            provider,
-                                            zoneReservation.getRegion(),
-                                            reservation.getReservationName());
-                                        return null;
-                                      });
-                                }
-                              });
-                    });
-            awsReservationInfo.getReservationsByZoneMap().remove(zoneReservation.getZone());
-          }
+          releaseCloudApiReservations(
+              universe, provider, awsReservationInfo.getReservationsByZoneMap());
           capacityReservationState.getAwsReservationInfos().remove(providerUUID);
         } else if (reservationForProviderType
             instanceof UniverseDefinitionTaskParams.GcpReservationInfo gcpReservationInfo) {
@@ -211,8 +197,14 @@ public class DeleteCapacityReservation extends ServerSubTaskBase {
             gcpReservationInfo.getReservationsByZoneMap().remove(zoneReservation.getZone());
           }
           capacityReservationState.getGcpReservationInfos().remove(providerUUID);
+        } else if (reservationForProviderType
+            instanceof UniverseDefinitionTaskParams.OciReservationInfo ociReservationInfo) {
+          releaseCloudApiReservations(
+              universe, provider, ociReservationInfo.getReservationsByZoneMap());
+          capacityReservationState.getOciReservationInfos().remove(providerUUID);
         }
       }
+      deleteUntrackedOciReservations(universe);
       succeeded = true;
     } finally {
       getTaskCache().delete(CapacityReservationUtil.CAPACITY_RESERVATION_KEY);
@@ -221,6 +213,59 @@ public class DeleteCapacityReservation extends ServerSubTaskBase {
       Universe.saveDetails(
           taskParams().getUniverseUUID(),
           u -> u.getUniverseDetails().setCapacityReservationState(toSave));
+    }
+  }
+
+  /** Releases reservations made through {@link CloudAPI}, removing each zone once released. */
+  private void releaseCloudApiReservations(
+      Universe universe,
+      Provider provider,
+      Map<String, ? extends UniverseDefinitionTaskParams.ZoneReservation> reservationsByZone) {
+    CloudAPI cloudAPI = cloudAPIFactory.get(provider.getCloudCode().name());
+    for (UniverseDefinitionTaskParams.ZoneReservation zoneReservation :
+        new ArrayList<>(reservationsByZone.values())) {
+      for (UniverseDefinitionTaskParams.PerInstanceTypeReservation perInstanceType :
+          zoneReservation.getReservationsByType().values()) {
+        for (UniverseDefinitionTaskParams.ZonedReservation reservation :
+            perInstanceType.getZonedReservation().values()) {
+          if (reservation.getReservationName() == null) {
+            continue;
+          }
+          log.debug(
+              "Deleting reservation {} with {} vms",
+              reservation.getReservationName(),
+              reservation.getVmNames());
+          reservationMetrics.wrapWithMetrics(
+              universe.getUniverseUUID(),
+              reservation.getVmNames().size(),
+              provider.getCloudCode(),
+              CapacityReservationUtil.ReservationAction.RELEASE,
+              () -> {
+                cloudAPI.deleteCapacityReservation(
+                    provider, zoneReservation.getRegion(), reservation.getReservationName());
+                return null;
+              });
+        }
+      }
+      reservationsByZone.remove(zoneReservation.getZone());
+    }
+  }
+
+  // An OCI reservation ID is recorded only after the reservation becomes Active, so one created
+  // before a YBA restart is found only by its universe-uuid tag. OCI reservations never expire.
+  private void deleteUntrackedOciReservations(Universe universe) {
+    for (Provider provider :
+        CapacityReservationUtil.getOciProvidersWithReservationEnabled(confGetter, universe)) {
+      CloudAPI cloudAPI = cloudAPIFactory.get(provider.getCloudCode().name());
+      for (Region region : provider.getRegions()) {
+        List<String> deleted =
+            cloudAPI.deleteUniverseCapacityReservations(
+                provider, region.getCode(), universe.getUniverseUUID());
+        if (!deleted.isEmpty()) {
+          log.info(
+              "Deleted untracked capacity reservations {} in region {}", deleted, region.getCode());
+        }
+      }
     }
   }
 }

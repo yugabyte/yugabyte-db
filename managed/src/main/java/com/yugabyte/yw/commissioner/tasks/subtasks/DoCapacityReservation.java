@@ -24,6 +24,7 @@ import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.io.IOException;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -33,6 +34,7 @@ import java.util.SortedSet;
 import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import lombok.extern.slf4j.Slf4j;
@@ -110,11 +112,31 @@ public class DoCapacityReservation extends ServerSubTaskBase {
       } else if (provider.getCloudCode() == Common.CloudType.aws) {
         UniverseDefinitionTaskParams.AwsReservationInfo awsReservationInfo =
             fillAwsReservationInfo(capacityReservationState, provider, providerStr);
-        doAwsReservation(universe, awsReservationInfo, provider, retries, sleepMs);
+        doCloudApiReservation(
+            universe,
+            awsReservationInfo.getReservationsByZoneMap().values(),
+            provider,
+            retries,
+            sleepMs);
       } else if (provider.getCloudCode() == Common.CloudType.gcp) {
         UniverseDefinitionTaskParams.GcpReservationInfo gcpReservationInfo =
-            fillGcpReservationInfo(capacityReservationState, provider);
+            CapacityReservationUtil.getReservationForProvider(capacityReservationState, provider);
+        fillZoneReservations(
+            gcpReservationInfo.getReservationsByZoneMap(),
+            UniverseDefinitionTaskParams.GcpZoneReservation::new);
         doGcpReservation(universe, gcpReservationInfo, provider, retries, sleepMs);
+      } else if (provider.getCloudCode() == Common.CloudType.oci) {
+        UniverseDefinitionTaskParams.OciReservationInfo ociReservationInfo =
+            CapacityReservationUtil.getReservationForProvider(capacityReservationState, provider);
+        fillZoneReservations(
+            ociReservationInfo.getReservationsByZoneMap(),
+            UniverseDefinitionTaskParams.OciZoneReservation::new);
+        doCloudApiReservation(
+            universe,
+            ociReservationInfo.getReservationsByZoneMap().values(),
+            provider,
+            retries,
+            sleepMs);
       } else {
         throw new UnsupportedOperationException("Not supported for " + provider.getCloudCode());
       }
@@ -312,49 +334,38 @@ public class DoCapacityReservation extends ServerSubTaskBase {
     return awsReservationInfo;
   }
 
-  private UniverseDefinitionTaskParams.GcpReservationInfo fillGcpReservationInfo(
-      UniverseDefinitionTaskParams.CapacityReservationState capacityReservationState,
-      Provider provider) {
-    UniverseDefinitionTaskParams.GcpReservationInfo gcpReservationInfo =
-        CapacityReservationUtil.getReservationForProvider(capacityReservationState, provider);
+  private <T extends UniverseDefinitionTaskParams.ZoneReservation> void fillZoneReservations(
+      Map<String, T> reservationsByZone, Supplier<T> newZoneReservation) {
     Map<UUID, AvailabilityZone> zones = new HashMap<>();
     for (NodeDetails node : taskParams().nodes) {
-      AvailabilityZone zone =
-          zones.computeIfAbsent(node.azUuid, uuid -> AvailabilityZone.getOrBadRequest(node.azUuid));
-
-      String instanceType = taskParams().nodeToInstanceType.get(node.nodeName);
-      UniverseDefinitionTaskParams.GcpZoneReservation zoneReservation =
-          gcpReservationInfo
-              .getReservationsByZoneMap()
-              .computeIfAbsent(
-                  zone.getCode(),
-                  code -> {
-                    UniverseDefinitionTaskParams.GcpZoneReservation r =
-                        new UniverseDefinitionTaskParams.GcpZoneReservation();
-                    r.setRegion(zone.getRegion().getCode());
-                    r.setZone(code);
-                    return r;
-                  });
-      UniverseDefinitionTaskParams.PerInstanceTypeReservation perType =
-          zoneReservation.getReservationsByType().get(instanceType);
-      if (perType == null) {
-        perType = new UniverseDefinitionTaskParams.PerInstanceTypeReservation();
-        zoneReservation.getReservationsByType().put(instanceType, perType);
-      }
-      String zoneCode = zone.getCode();
+      AvailabilityZone zone = zones.computeIfAbsent(node.azUuid, AvailabilityZone::getOrBadRequest);
+      T zoneReservation =
+          reservationsByZone.computeIfAbsent(
+              zone.getCode(),
+              code -> {
+                T r = newZoneReservation.get();
+                r.setRegion(zone.getRegion().getCode());
+                r.setZone(code);
+                return r;
+              });
       UniverseDefinitionTaskParams.ZonedReservation zonedReservation =
-          perType
+          zoneReservation
+              .getReservationsByType()
+              .computeIfAbsent(
+                  taskParams().nodeToInstanceType.get(node.nodeName),
+                  t -> new UniverseDefinitionTaskParams.PerInstanceTypeReservation())
               .getZonedReservation()
-              .computeIfAbsent(zoneCode, x -> new UniverseDefinitionTaskParams.ZonedReservation());
-      zonedReservation.setZone(zoneCode);
+              .computeIfAbsent(
+                  zone.getCode(), x -> new UniverseDefinitionTaskParams.ZonedReservation());
+      zonedReservation.setZone(zone.getCode());
       zonedReservation.getVmNames().add(node.nodeName);
     }
-    return gcpReservationInfo;
   }
 
-  private void doAwsReservation(
+  /** Reserves through {@link CloudAPI}, one reservation per zone and instance type. */
+  private void doCloudApiReservation(
       Universe universe,
-      UniverseDefinitionTaskParams.AwsReservationInfo awsReservationInfo,
+      Collection<? extends UniverseDefinitionTaskParams.ZoneReservation> zoneReservations,
       Provider provider,
       int retries,
       long sleepBetweenRetriesMs) {
@@ -366,8 +377,7 @@ public class DoCapacityReservation extends ServerSubTaskBase {
         sleepBetweenRetriesMs,
         sleepBetweenRetriesMs * retries,
         () -> {
-          for (UniverseDefinitionTaskParams.AwsZoneReservation zoneReservation :
-              awsReservationInfo.getReservationsByZoneMap().values()) {
+          for (UniverseDefinitionTaskParams.ZoneReservation zoneReservation : zoneReservations) {
 
             for (Map.Entry<String, UniverseDefinitionTaskParams.PerInstanceTypeReservation> entry :
                 zoneReservation.getReservationsByType().entrySet()) {
@@ -393,7 +403,7 @@ public class DoCapacityReservation extends ServerSubTaskBase {
                             reservationMetrics.wrapWithMetrics(
                                 universe.getUniverseUUID(),
                                 count,
-                                Common.CloudType.aws,
+                                provider.getCloudCode(),
                                 CapacityReservationUtil.ReservationAction.RESERVE,
                                 () ->
                                     cloudAPI.createCapacityReservation(

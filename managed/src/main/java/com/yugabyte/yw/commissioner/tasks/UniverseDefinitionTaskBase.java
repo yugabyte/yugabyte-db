@@ -13,6 +13,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
+import com.yugabyte.yw.cloud.CloudAPI;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.Common.CloudType;
@@ -122,6 +123,7 @@ import com.yugabyte.yw.forms.UpgradeTaskParams;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeTaskSubType;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeTaskType;
 import com.yugabyte.yw.forms.VMImageUpgradeParams.VmUpgradeTaskType;
+import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.CertificateInfo;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.HookScope.TriggerType;
@@ -164,6 +166,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
@@ -4724,6 +4727,67 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
     return result.get();
   }
 
+  /**
+   * Fails if capacity reservation is enabled for an OCI provider and a target instance type of the
+   * nodes cannot be reserved in the node's availability domain. Listing failures are only logged
+   * because the reservation step surfaces them anyway.
+   */
+  protected void validateOciCapacityReservationInstanceTypes(
+      Universe universe,
+      Collection<NodeDetails> nodes,
+      CapacityReservationUtil.OperationType operationType) {
+    Map<UUID, Map<UUID, Set<String>>> typesByZoneByProvider = new HashMap<>();
+    for (NodeDetails node : nodes) {
+      Cluster cluster = taskParams().getClusterByUuid(node.placementUuid);
+      if (cluster == null) {
+        cluster = universe.getCluster(node.placementUuid);
+      }
+      typesByZoneByProvider
+          .computeIfAbsent(cluster.getProviderUUIDForNode(node), k -> new HashMap<>())
+          .computeIfAbsent(node.azUuid, k -> new TreeSet<>())
+          .add(cluster.userIntent.getInstanceTypeForNode(node));
+    }
+    List<String> errors = new ArrayList<>();
+    typesByZoneByProvider.forEach(
+        (providerUUID, typesByZone) -> {
+          Provider provider = Provider.getOrBadRequest(providerUUID);
+          if (provider.getCloudCode() != CloudType.oci
+              || !CapacityReservationUtil.isReservationSupported(
+                  confGetter, provider, operationType)) {
+            return;
+          }
+          CloudAPI cloudAPI =
+              getInstanceOf(CloudAPI.Factory.class).get(provider.getCloudCode().name());
+          typesByZone.forEach(
+              (azUuid, instanceTypes) -> {
+                AvailabilityZone zone = AvailabilityZone.getOrBadRequest(azUuid);
+                Set<String> supported;
+                try {
+                  supported =
+                      cloudAPI.getCapacityReservationSupportedInstanceTypes(
+                          provider, zone.getRegion().getCode(), zone.getCode());
+                } catch (RuntimeException e) {
+                  log.warn(
+                      "Skipping capacity reservation instance type check for zone {}",
+                      zone.getCode(),
+                      e);
+                  return;
+                }
+                for (String instanceType : instanceTypes) {
+                  if (!supported.contains(instanceType)) {
+                    errors.add(String.format("%s in zone %s", instanceType, zone.getCode()));
+                  }
+                }
+              });
+        });
+    if (!errors.isEmpty()) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          "Capacity reservation is enabled but these instance types cannot be reserved: "
+              + String.join(", ", errors));
+    }
+  }
+
   protected void createCapacityReservationTask(
       UUID providerUUID,
       Map<String, String> nodeToInstanceType,
@@ -4748,10 +4812,16 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
   }
 
   protected void createDeleteCapacityReservationTask(boolean deleteOnlyIfFullyUtilized) {
+    createDeleteCapacityReservationTask(deleteOnlyIfFullyUtilized, false /* ignoreErrors */);
+  }
+
+  protected void createDeleteCapacityReservationTask(
+      boolean deleteOnlyIfFullyUtilized, boolean ignoreErrors) {
     TaskExecutor.SubTaskGroup subTaskGroup = createSubTaskGroup("ReleaseCapacityReservation");
     DeleteCapacityReservation.Params params = new DeleteCapacityReservation.Params();
     params.setUniverseUUID(taskParams().getUniverseUUID());
     params.deleteOnlyIfFullyUtilized = deleteOnlyIfFullyUtilized;
+    params.ignoreErrors = ignoreErrors;
     // Create the task.
     DeleteCapacityReservation task = createTask(DeleteCapacityReservation.class);
     task.initialize(params);
