@@ -260,7 +260,8 @@ public class OtelCollectorConfigGenerator {
       TelemetryConfig telemetryConfig,
       String logLinePrefix,
       int otelColMetricsPort,
-      NodeAgent nodeAgent) {
+      NodeAgent nodeAgent,
+      boolean withAeonPipeline) {
     Path path =
         fileHelperService.createTempFile(
             "otel_collector_config_" + nodeParams.getUniverseUUID() + "_" + nodeParams.nodeUuid,
@@ -273,7 +274,8 @@ public class OtelCollectorConfigGenerator {
         logLinePrefix,
         path,
         otelColMetricsPort,
-        nodeAgent);
+        nodeAgent,
+        withAeonPipeline);
     return path;
   }
 
@@ -285,7 +287,8 @@ public class OtelCollectorConfigGenerator {
       String logLinePrefix,
       Path path,
       int otelColMetricsPort,
-      NodeAgent nodeAgent) {
+      NodeAgent nodeAgent,
+      boolean withAeonPipeline) {
     try (BufferedWriter writer = new BufferedWriter(new FileWriter(path.toFile()))) {
       Yaml yaml = collectorConfigYaml();
       OtelCollectorConfigFormat collectorConfigFormat = new OtelCollectorConfigFormat();
@@ -322,7 +325,8 @@ public class OtelCollectorConfigGenerator {
             nodeAgent);
       }
       Universe universe = Universe.getOrBadRequest(nodeParams.getUniverseUUID());
-      Optional<AeonIntegration> aeon = aeonMetricsIntegration(universe);
+      Optional<AeonIntegration> aeon =
+          withAeonPipeline ? aeonMetricsIntegration(universe) : Optional.empty();
       if (aeon.isPresent()) {
         addAeonMetricsPipeline(
             collectorConfigFormat,
@@ -1357,16 +1361,38 @@ public class OtelCollectorConfigGenerator {
     appendSecretEnv(tp, secretEnv, secretEnvProviderUuids);
   }
 
+  /** Whether the universe's DB-node collectors run the Aeon pipeline. */
+  public boolean runsAeonPipeline(Universe universe) {
+    return runsAeonPipeline(confGetter, universe);
+  }
+
+  /** {@link #runsAeonPipeline(Universe)}, for callers without the generator. */
+  public static boolean runsAeonPipeline(RuntimeConfGetter confGetter, Universe universe) {
+    return aeonMetricsIntegration(confGetter, universe).isPresent();
+  }
+
+  /**
+   * Whether the universe's DB-node collectors have anything to do: an active export, or the Aeon
+   * pipeline. With neither, a collector is stopped.
+   */
+  public boolean needsCollector(Universe universe, TelemetryConfig telemetryConfig) {
+    return OtelCollectorUtil.isAnyExportEnabledInUniverse(telemetryConfig)
+        || runsAeonPipeline(universe);
+  }
+
   /**
    * The Aeon integration a universe's DB nodes send their metrics to: the one it is registered
    * with, unless the integration is being deleted or YBA itself collects no metrics from the
    * universe.
    */
-  Optional<AeonIntegration> aeonMetricsIntegration(Universe universe) {
+  public Optional<AeonIntegration> aeonMetricsIntegration(Universe universe) {
+    return aeonMetricsIntegration(confGetter, universe);
+  }
+
+  private static Optional<AeonIntegration> aeonMetricsIntegration(
+      RuntimeConfGetter confGetter, Universe universe) {
     UUID integrationUuid = universe.getUniverseDetails().getAeonIntegrationUuid();
-    if (integrationUuid == null
-        || !confGetter.getGlobalConf(GlobalConfKeys.aeonDbNodeMetricsExport)
-        || aeonCollectionLevel(universe).isDisableCollection()) {
+    if (integrationUuid == null || !aeonPipelineAllowed(confGetter, universe)) {
       return Optional.empty();
     }
     Customer customer = Customer.get(universe.getCustomerId());
@@ -1374,8 +1400,22 @@ public class OtelCollectorConfigGenerator {
         .filter(integration -> !integration.isDeleting());
   }
 
+  /**
+   * Whether the universe's nodes may run the Aeon pipeline once registered with an integration: the
+   * export is switched on, and YBA collects the universe's metrics at all.
+   */
+  public boolean aeonPipelineAllowed(Universe universe) {
+    return aeonPipelineAllowed(confGetter, universe);
+  }
+
+  private static boolean aeonPipelineAllowed(RuntimeConfGetter confGetter, Universe universe) {
+    return confGetter.getGlobalConf(GlobalConfKeys.aeonDbNodeMetricsExport)
+        && !aeonCollectionLevel(confGetter, universe).isDisableCollection();
+  }
+
   /** The level YBA's own Prometheus scrapes the universe at, so Aeon gets what YBA has. */
-  private MetricCollectionLevel aeonCollectionLevel(Universe universe) {
+  private static MetricCollectionLevel aeonCollectionLevel(
+      RuntimeConfGetter confGetter, Universe universe) {
     return MetricCollectionLevel.fromString(
         confGetter.getConfForScope(universe, UniverseConfKeys.metricsCollectionLevel));
   }
@@ -1386,7 +1426,7 @@ public class OtelCollectorConfigGenerator {
     MetricsExportConfig config = new MetricsExportConfig();
     config.setScrapeIntervalSeconds(interval);
     config.setScrapeTimeoutSeconds(Math.min(interval, AEON_MAX_SCRAPE_TIMEOUT_SEC));
-    config.setCollectionLevel(aeonCollectionLevel(universe));
+    config.setCollectionLevel(aeonCollectionLevel(confGetter, universe));
     config.setScrapeConfigTargets(EnumSet.copyOf(AEON_SCRAPE_TARGETS));
     config.setUniverseMetricsExporterConfig(Collections.emptyList());
     return config;

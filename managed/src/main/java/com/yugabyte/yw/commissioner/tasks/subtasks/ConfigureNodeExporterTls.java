@@ -8,6 +8,7 @@ import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.commissioner.tasks.payload.NodeAgentRpcPayload;
 import com.yugabyte.yw.common.NodeAgentClient;
 import com.yugabyte.yw.common.SwamperHelper;
+import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
@@ -167,8 +168,9 @@ public class ConfigureNodeExporterTls extends UniverseTaskBase {
       return;
     }
     List<Cluster> clusters = universe.getUniverseDetails().clusters;
+    boolean aeon = getInstanceOf(OtelCollectorConfigGenerator.class).runsAeonPipeline(universe);
     for (Cluster cluster : clusters) {
-      if (cluster.userIntent.metricsExportConfig == null) {
+      if (cluster.userIntent.metricsExportConfig == null && !aeon) {
         continue;
       }
       List<NodeDetails> nodes =

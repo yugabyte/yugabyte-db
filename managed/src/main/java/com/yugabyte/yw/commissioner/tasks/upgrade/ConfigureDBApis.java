@@ -11,6 +11,7 @@ import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleConfigureServers;
 import com.yugabyte.yw.commissioner.tasks.subtasks.ManageLoadBalancerGroup;
+import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.export.TelemetryConfig;
@@ -334,8 +335,10 @@ public class ConfigureDBApis extends UpgradeTaskBase {
               TelemetryConfig telemetryConfig =
                   OtelCollectorUtil.getCurrentTelemetryConfig(universe);
               if (universe.getUniverseDetails().otelCollectorEnabled
-                  && OtelCollectorUtil.isMetricsExportEnabledInUniverse(
-                      telemetryConfig.getMetricsExportConfig())) {
+                  && (OtelCollectorUtil.isMetricsExportEnabledInUniverse(
+                          telemetryConfig.getMetricsExportConfig())
+                      || getInstanceOf(OtelCollectorConfigGenerator.class)
+                          .runsAeonPipeline(universe))) {
                 createManageOtelCollectorTasks(
                     userIntent,
                     nodes,

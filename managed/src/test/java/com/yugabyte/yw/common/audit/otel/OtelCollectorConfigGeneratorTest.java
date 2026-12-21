@@ -317,7 +317,8 @@ public class OtelCollectorConfigGeneratorTest extends FakeDBApplication {
         "%t | %u%d : ",
         file.toPath(),
         NodeManager.getOtelColMetricsPort(nodeTaskParams),
-        null);
+        null,
+        true);
 
     // The generator dumps typed beans, so SnakeYAML emits "!!<ClassName>" tags. Strip them to
     // parse the structure as a plain map (a default Yaml().load rejects global tags).
@@ -423,7 +424,8 @@ public class OtelCollectorConfigGeneratorTest extends FakeDBApplication {
         "%t | %u%d : ",
         file.toPath(),
         NodeManager.getOtelColMetricsPort(nodeTaskParams),
-        null);
+        null,
+        true);
     String contents =
         FileUtils.readFileToString(file, Charset.defaultCharset()).replaceAll("!!\\S+", "");
     Map<String, Object> root = new Yaml().load(contents);
@@ -457,7 +459,8 @@ public class OtelCollectorConfigGeneratorTest extends FakeDBApplication {
         "%t | %u%d : ",
         file.toPath(),
         NodeManager.getOtelColMetricsPort(nodeTaskParams),
-        null);
+        null,
+        true);
     String contents =
         FileUtils.readFileToString(file, Charset.defaultCharset()).replaceAll("!!\\S+", "");
     Map<String, Object> root = new Yaml().load(contents);
@@ -494,7 +497,8 @@ public class OtelCollectorConfigGeneratorTest extends FakeDBApplication {
         "%t | %u%d : ",
         file.toPath(),
         NodeManager.getOtelColMetricsPort(nodeTaskParams),
-        null);
+        null,
+        true);
 
     String contents =
         FileUtils.readFileToString(file, Charset.defaultCharset()).replaceAll("!!\\S+", "");
@@ -802,7 +806,8 @@ public class OtelCollectorConfigGeneratorTest extends FakeDBApplication {
           "%t | %u%d : ",
           file.toPath(),
           NodeManager.getOtelColMetricsPort(nodeTaskParams),
-          null);
+          null,
+          true);
       return FileUtils.readFileToString(file, Charset.defaultCharset());
     } catch (IOException e) {
       throw new RuntimeException(e);
@@ -825,7 +830,8 @@ public class OtelCollectorConfigGeneratorTest extends FakeDBApplication {
           "%t | %u%d : ",
           file.toPath(),
           NodeManager.getOtelColMetricsPort(nodeTaskParams),
-          null);
+          null,
+          true);
 
       String result = FileUtils.readFileToString(file, Charset.defaultCharset());
       String expected = TestUtils.readResource(expectedResource);
@@ -849,7 +855,8 @@ public class OtelCollectorConfigGeneratorTest extends FakeDBApplication {
           "%t | %u%d : ",
           file.toPath(),
           NodeManager.getOtelColMetricsPort(nodeTaskParams),
-          null);
+          null,
+          true);
 
       String result = FileUtils.readFileToString(file, Charset.defaultCharset());
       String expected = TestUtils.readResource(expectedResource);

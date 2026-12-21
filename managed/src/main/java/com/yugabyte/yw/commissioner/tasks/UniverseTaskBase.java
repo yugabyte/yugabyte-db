@@ -39,6 +39,7 @@ import com.yugabyte.yw.commissioner.tasks.UniverseDefinitionTaskBase.PortType;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.commissioner.tasks.params.ServerSubTaskParams;
 import com.yugabyte.yw.commissioner.tasks.subtasks.*;
+import com.yugabyte.yw.commissioner.tasks.subtasks.ManageOtelCollector;
 import com.yugabyte.yw.commissioner.tasks.subtasks.check.CheckCpuCgroup;
 import com.yugabyte.yw.commissioner.tasks.subtasks.check.CheckGlibc;
 import com.yugabyte.yw.commissioner.tasks.subtasks.check.CheckLocale;
@@ -86,6 +87,7 @@ import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.UniverseInProgressException;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.XClusterUniverseService;
+import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
 import com.yugabyte.yw.common.backuprestore.BackupUtil;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcBackupNodeRetriever;
@@ -97,6 +99,7 @@ import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
+import com.yugabyte.yw.common.export.TelemetryConfig;
 import com.yugabyte.yw.common.gflags.AutoFlagUtil;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
@@ -131,6 +134,7 @@ import com.yugabyte.yw.forms.XClusterConfigTaskParams;
 import com.yugabyte.yw.forms.YbcThrottleParameters;
 import com.yugabyte.yw.forms.backuprestore.BackupScheduleTaskParams;
 import com.yugabyte.yw.metrics.MetricQueryHelper;
+import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Backup;
 import com.yugabyte.yw.models.Backup.BackupCategory;
@@ -3838,6 +3842,65 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
    *
    * @param removeFile, flag to state if we want to remove the swamper or not
    */
+  /**
+   * Brings the collectors of the universe's VM nodes in line with the Aeon pipeline the universe
+   * has just gained or lost: rewrites their config, installing the collector where the universe
+   * gains the pipeline and stopping it where nothing else needs it, then records the scrape
+   * interval the nodes run with. Runs after the subtask that sets or clears the universe's Aeon
+   * integration, as the config is generated from the universe as it is then. Kubernetes nodes are
+   * not touched: a sidecar's config changes only with its pod.
+   */
+  protected void createAeonPipelineTasks(Universe universe, boolean sending) {
+    if (!sending && !universe.getUniverseDetails().otelCollectorEnabled) {
+      return;
+    }
+    List<NodeDetails> nodes =
+        universe.getNodes().stream()
+            .filter(n -> n.state == NodeState.Live && (n.isMaster || n.isTserver))
+            .filter(
+                n ->
+                    universe.getCluster(n.placementUuid).getProviderCloudType(n)
+                        != CloudType.kubernetes)
+            .collect(Collectors.toList());
+    if (nodes.isEmpty()) {
+      return;
+    }
+    if (sending) {
+      createUpdateUniverseFieldsTask(u -> u.getUniverseDetails().otelCollectorEnabled = true);
+    }
+    SubTaskGroup group =
+        createSubTaskGroup("ManageOtelCollector", SubTaskGroupType.ManageOtelCollector);
+    TelemetryConfig telemetryConfig = OtelCollectorUtil.getCurrentTelemetryConfig(universe);
+    List<Cluster> clusters = universe.getUniverseDetails().clusters;
+    for (NodeDetails node : nodes) {
+      Cluster cluster = universe.getCluster(node.placementUuid);
+      ManageOtelCollector.Params params = new ManageOtelCollector.Params();
+      params.nodeName = node.nodeName;
+      params.setUniverseUUID(universe.getUniverseUUID());
+      params.azUuid = node.azUuid;
+      params.installOtelCollector = sending;
+      params.otelCollectorEnabled = true;
+      params.telemetryConfig = telemetryConfig;
+      params.deviceInfo = cluster.userIntent.evaluateDeviceInfoForNode(node);
+      params.gflags = GFlagsUtil.getGFlagsForNode(node, ServerType.TSERVER, cluster, clusters);
+      ManageOtelCollector task = createTask(ManageOtelCollector.class);
+      task.initialize(params);
+      task.setUserTaskUUID(getUserTaskUUID());
+      group.addSubTask(task);
+    }
+    getRunnableTask().addSubTaskGroup(group);
+    OtelCollectorConfigGenerator generator = getInstanceOf(OtelCollectorConfigGenerator.class);
+    createUpdateUniverseFieldsTask(
+        u ->
+            u.getUniverseDetails()
+                .setPaMetricsScrapeIntervalSec(
+                    generator
+                        .aeonMetricsIntegration(u)
+                        .map(AeonIntegration::getMetricsScrapeIntervalSec)
+                        .orElse(null)));
+    createSwamperTargetUpdateTask(false);
+  }
+
   public void createSwamperTargetUpdateTask(boolean removeFile) {
     if (!config.getBoolean(MetricQueryHelper.PROMETHEUS_MANAGEMENT_ENABLED)) {
       return;
