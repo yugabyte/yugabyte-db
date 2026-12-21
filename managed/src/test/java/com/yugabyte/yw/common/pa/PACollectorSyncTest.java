@@ -352,6 +352,47 @@ public class PACollectorSyncTest extends FakeDBApplication {
     }
   }
 
+  /** The old key also stays while a universe's own collectors still send with it. */
+  @Test
+  public void testTheOldKeyStaysWhileAUniversesNodesHoldIt() throws Exception {
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      PACollector collector = registerCollector(server);
+      AeonIntegration integration = createIntegration("aeon-prod");
+      UUID oldKey = integration.currentKey().get().getId();
+      // Created 20 days ago with a 30-day lifetime: past half, so the tick replaces it.
+      integration
+          .getIngestKeys()
+          .get(0)
+          .setCreateTime(Date.from(Instant.now().minus(Duration.ofDays(20))))
+          .setExpiryTime(Date.from(Instant.now().plus(Duration.ofDays(10))));
+      integration.update();
+      Universe universe = registerUniverse(collector, integration);
+      Universe.saveDetails(
+          universe.getUniverseUUID(), u -> u.getUniverseDetails().setAeonIngestKeyId(oldKey));
+      UUID newKey = UUID.randomUUID();
+      ybmMints(newKey, "integration-key-2");
+      ybmRevokes();
+
+      server.enqueue(new MockResponse().setBody("{}"));
+      server.enqueue(new MockResponse().setBody(EMPTY_LIST));
+      sync.initialize(customer);
+
+      AeonIntegration stored = AeonIntegration.get(customer.getUuid(), integration.getUuid()).get();
+      assertThat(stored.getIngestKeys().size(), equalTo(2));
+      verify(mockApiHelper, never()).postHttpRequest(contains("/revoke"), any(), anyMap(), any());
+
+      // Its nodes have the new key now: the next tick revokes the old one.
+      Universe.saveDetails(
+          universe.getUniverseUUID(), u -> u.getUniverseDetails().setAeonIngestKeyId(newKey));
+      sync.initialize(customer);
+
+      verify(mockApiHelper).postHttpRequest(contains(oldKey + "/revoke"), any(), anyMap(), any());
+      stored = AeonIntegration.get(customer.getUuid(), integration.getUuid()).get();
+      assertThat(stored.getIngestKeys().size(), equalTo(1));
+    }
+  }
+
   /** A delete is finished by the tick: off the collectors, then gone. */
   @Test
   public void testADeletedIntegrationIsCleanedUpAndRemoved() throws Exception {

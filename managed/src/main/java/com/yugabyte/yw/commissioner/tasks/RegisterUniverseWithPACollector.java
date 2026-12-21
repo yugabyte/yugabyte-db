@@ -11,6 +11,8 @@ import com.yugabyte.yw.commissioner.tasks.subtasks.RegisterUniverseWithPaCollect
 import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
 import com.yugabyte.yw.common.pa.PaRegistrationMode;
 import com.yugabyte.yw.forms.UniverseTaskParams;
+import com.yugabyte.yw.models.AeonIntegration;
+import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Universe;
 import java.util.UUID;
 import javax.inject.Inject;
@@ -99,13 +101,19 @@ public class RegisterUniverseWithPACollector extends UniverseTaskBase {
       // move it to another integration.
       Universe universe = getUniverse();
       OtelCollectorConfigGenerator generator = getInstanceOf(OtelCollectorConfigGenerator.class);
-      boolean sending =
+      AeonIntegration sendingTo =
           taskParams().mode != null
-              && taskParams().mode.requiresExportConfig()
-              && taskParams().aeonIntegrationUuid != null
-              && generator.aeonPipelineAllowed(universe);
-      if (sending || generator.runsAeonPipeline(universe)) {
-        createAeonPipelineTasks(universe, sending);
+                  && taskParams().mode.requiresExportConfig()
+                  && taskParams().aeonIntegrationUuid != null
+                  && generator.aeonPipelineAllowed(universe)
+              ? AeonIntegration.get(
+                      Customer.get(universe.getCustomerId()).getUuid(),
+                      taskParams().aeonIntegrationUuid)
+                  .filter(i -> i.currentKey().isPresent())
+                  .orElse(null)
+              : null;
+      if (sendingTo != null || generator.runsAeonPipeline(universe)) {
+        createAeonPipelineTasks(universe, sendingTo);
       }
 
       createMarkUniverseUpdateSuccessTasks()

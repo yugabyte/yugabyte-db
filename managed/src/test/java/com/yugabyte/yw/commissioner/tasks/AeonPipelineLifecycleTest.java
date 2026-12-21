@@ -19,6 +19,7 @@ import static play.inject.Bindings.bind;
 import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
 import com.yugabyte.yw.commissioner.tasks.upgrade.UpgradeTaskTest;
 import com.yugabyte.yw.common.aeon.AeonIntegrationService;
+import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.pa.PaRegistrationMode;
 import com.yugabyte.yw.common.pa.PerfAdvisorService;
@@ -28,7 +29,9 @@ import com.yugabyte.yw.models.RuntimeConfigEntry;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.TaskType;
+import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
 import com.yugabyte.yw.nodeagent.InstallOtelCollectorInput;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.UUID;
@@ -88,6 +91,14 @@ public class AeonPipelineLifecycleTest extends UpgradeTaskTest {
     integration.setYbmIntegrationId(UUID.randomUUID());
     integration.setCreateTime(now);
     integration.setUpdateTime(now);
+    integration.setIngestKeys(
+        new ArrayList<>(
+            List.of(
+                new AeonIngestKey()
+                    .setId(UUID.randomUUID())
+                    .setToken("ingest-token")
+                    .setCreateTime(now)
+                    .setExpiryTime(new Date(now.getTime() + 86_400_000L)))));
     integration.save();
     when(aeonIntegrationService.getForRegistration(any(), any())).thenReturn(integration);
   }
@@ -141,9 +152,15 @@ public class AeonPipelineLifecycleTest extends UpgradeTaskTest {
       assertFalse(input.getDisableCollector());
       assertFalse(input.getRefreshScriptOnly());
       assertFalse(input.getOtelColConfigFile().isEmpty());
+      // The collector reads its ingest key from the secret env node agent writes.
+      assertEquals(
+          "ingest-token",
+          input.getOtelColSecretEnvMap().get(OtelCollectorConfigGenerator.AEON_INGEST_TOKEN_ENV));
     }
     Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
     assertTrue(universe.getUniverseDetails().otelCollectorEnabled);
+    assertEquals(
+        integration.currentKey().get().getId(), universe.getUniverseDetails().getAeonIngestKeyId());
     assertEquals(integration.getUuid(), universe.getUniverseDetails().getAeonIntegrationUuid());
     assertEquals(
         Integer.valueOf(15), universe.getUniverseDetails().getPaMetricsScrapeIntervalSec());
@@ -190,6 +207,7 @@ public class AeonPipelineLifecycleTest extends UpgradeTaskTest {
     Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
     assertNull(universe.getUniverseDetails().getAeonIntegrationUuid());
     assertNull(universe.getUniverseDetails().getPaMetricsScrapeIntervalSec());
+    assertNull(universe.getUniverseDetails().getAeonIngestKeyId());
   }
 
   @Test

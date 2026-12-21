@@ -527,8 +527,9 @@ public class PACollectorSync {
           continue;
         }
         // No failed push this tick means every collector using the integration has its current
-        // key, so the older ones can go.
-        if (!destinationErrors.containsKey(uuid)) {
+        // key. Once the universes' own collectors have it too, the older ones can go.
+        if (!destinationErrors.containsKey(uuid)
+            && aeonIntegrationService.universesBehindOnKey(integration).isEmpty()) {
           aeonIntegrationService.revokeRetiredKeys(integration);
         }
       } catch (Exception e) {
