@@ -28,8 +28,9 @@ public class DeleteBackupYb extends AbstractTaskBase {
     public boolean deleteForcefully;
     // Do not fail the subtask if the backup does not exist or cannot be queued for deletion.
     public boolean ignoreErrors;
-    // Deletes the files with this storage config instead of the backup's. The task records it in
-    // the backups it queues, and only then (v2 delete); v1 writes it before submitting the task.
+    // Deletes the files with this storage config instead of the backup's, and the task records it
+    // in the backups it leaves queued (v1 deleteYb also writes it into the named backup before
+    // submitting the task).
     public UUID storageConfigUUID;
   }
 
@@ -84,8 +85,8 @@ public class DeleteBackupYb extends AbstractTaskBase {
       backupsToDelete.add(backup);
       for (Backup backupToBeDeleted : backupsToDelete) {
         // The override goes into every backup this task leaves queued, including one an earlier
-        // delete queued, and before queuing it, so that the garbage collector never deletes its
-        // files with the old config.
+        // delete queued, and before queuing it, so that the garbage collector deletes its files
+        // with the new config, unless a collector pass already picked up a backup queued earlier.
         if (override != null) {
           backupToBeDeleted.refresh();
           if (backupToBeDeleted.getState() == BackupState.QueuedForDeletion

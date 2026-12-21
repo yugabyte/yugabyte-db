@@ -242,7 +242,8 @@ public class BackupAndRestoreHandler {
     }
     // A repeated delete gets the task still queueing the backup for deletion, unless it asks for
     // another storage config than that task deletes the files with: the task's override, or else
-    // the backup's own, into which v1 deleteYb writes its override before submitting the task.
+    // the backup's own, which holds the override of a v1 deleteYb task that carries none (one
+    // submitted before v1 passed its override to the task).
     List<TaskInfo> deleting = incompleteDeleteTasks(backup);
     Optional<TaskInfo> queueing =
         deleting.stream().filter(task -> task.getTaskType() == TaskType.DeleteBackupYb).findFirst();
