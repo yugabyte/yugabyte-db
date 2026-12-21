@@ -71,6 +71,7 @@ import io.ebean.PagedList;
 import io.ebean.Query;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -108,6 +109,7 @@ public class BackupAndRestoreHandler {
   public static final String BACKUP_NOT_COMPLETED = "BACKUP_NOT_COMPLETED";
   public static final String KEYSPACE_NOT_IN_BACKUP = "KEYSPACE_NOT_IN_BACKUP";
   public static final String POINT_IN_TIME_NOT_ENABLED = "POINT_IN_TIME_NOT_ENABLED";
+  public static final String SELECTIVE_RESTORE_UNSUPPORTED = "SELECTIVE_RESTORE_UNSUPPORTED";
 
   private final BackupHelper backupHelper;
 
@@ -536,6 +538,19 @@ public class BackupAndRestoreHandler {
               ? item.getTargetKeyspace()
               : piece.getKeyspace();
       if (item != null && CollectionUtils.isNotEmpty(item.getTables())) {
+        // Only YB-Controller restores YCQL tables selectively; the task's preflight would fail.
+        if (backupInfo.backupType != TableType.YQL_TABLE_TYPE
+            || backup.getCategory() != BackupCategory.YB_CONTROLLER) {
+          throw error(
+              UNPROCESSABLE_ENTITY,
+              SELECTIVE_RESTORE_UNSUPPORTED,
+              "Backup "
+                  + backup.getBackupUUID()
+                  + " can't be restored for some tables: only a YCQL backup taken with"
+                  + " YB-Controller can",
+              "keyspace",
+              piece.getKeyspace());
+        }
         storageInfo.tableNameList = new ArrayList<>(item.getTables());
         storageInfo.selectiveTableRestore = true;
       } else if (backupInfo.backupType == TableType.YQL_TABLE_TYPE
@@ -546,6 +561,9 @@ public class BackupAndRestoreHandler {
       }
       if (item != null && item.getNewOwner() != null) {
         storageInfo.newOwner = item.getNewOwner();
+      }
+      if (item != null && item.getOldOwner() != null) {
+        storageInfo.oldOwner = item.getOldOwner();
       }
       storageInfo.setUseTablespaces(Boolean.TRUE.equals(spec.getUseTablespaces()));
       storageInfo.setUseRoles(Boolean.TRUE.equals(spec.getUseRoles()));
@@ -603,10 +621,12 @@ public class BackupAndRestoreHandler {
         throw new PlatformServiceException(
             BAD_REQUEST, "Two items entries restore to keyspace " + target);
       }
-      if (item.getNewOwner() != null
-          && !Pattern.matches(BackupHelper.VALID_OWNER_REGEX, item.getNewOwner())) {
-        throw new PlatformServiceException(
-            BAD_REQUEST, "new_owner " + item.getNewOwner() + " isn't a valid role name");
+      // Both go into the regular expression that rewrites the owners in the dump.
+      for (String owner : Arrays.asList(item.getNewOwner(), item.getOldOwner())) {
+        if (owner != null && !Pattern.matches(BackupHelper.VALID_OWNER_REGEX, owner)) {
+          throw new PlatformServiceException(
+              BAD_REQUEST, "Owner " + owner + " isn't a valid role name");
+        }
       }
     }
     return bySource;

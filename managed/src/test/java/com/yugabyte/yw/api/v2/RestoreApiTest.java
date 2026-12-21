@@ -163,7 +163,8 @@ public class RestoreApiTest extends FakeDBApplication {
                     new RestoreItemSpec()
                         .sourceKeyspace("db2")
                         .targetKeyspace("db2_copy")
-                        .newOwner("alice")))
+                        .newOwner("alice")
+                        .oldOwner("app_owner")))
             .useRoles(true)
             .restoreToPointInTimeMillis(null),
         null);
@@ -173,6 +174,7 @@ public class RestoreApiTest extends FakeDBApplication {
     assertEquals("db2_copy", infos.get(0).keyspace);
     assertEquals("s3://bucket/univ/db2", infos.get(0).storageLocation);
     assertEquals("alice", infos.get(0).newOwner);
+    assertEquals("app_owner", infos.get(0).oldOwner);
     assertTrue(infos.get(0).getUseRoles());
   }
 
@@ -215,6 +217,11 @@ public class RestoreApiTest extends FakeDBApplication {
     createError(
         spec(backup).items(List.of(new RestoreItemSpec().sourceKeyspace("db1").newOwner("1x"))),
         400);
+    createError(
+        spec(backup)
+            .items(
+                List.of(new RestoreItemSpec().sourceKeyspace("db1").oldOwner("x|y").newOwner("a"))),
+        400);
     // Not found.
     createError(spec(backup).backupUuid(UUID.randomUUID()), 404);
     createError(spec(backup).universeUuid(UUID.randomUUID()), 404);
@@ -236,6 +243,12 @@ public class RestoreApiTest extends FakeDBApplication {
         spec(backup).items(List.of(new RestoreItemSpec().sourceKeyspace("missing"))),
         422,
         BackupAndRestoreHandler.KEYSPACE_NOT_IN_BACKUP);
+    // Only a YCQL backup taken with YB-Controller restores some tables.
+    assertCreateError(
+        spec(backup)
+            .items(List.of(new RestoreItemSpec().sourceKeyspace("db1").tables(List.of("t")))),
+        422,
+        BackupAndRestoreHandler.SELECTIVE_RESTORE_UNSUPPORTED);
     assertCreateError(
         spec(backup).restoreToPointInTimeMillis(System.currentTimeMillis()),
         422,
@@ -380,11 +393,22 @@ public class RestoreApiTest extends FakeDBApplication {
             null,
             null,
             true);
-    Backup ybc = backupOf("db1");
+    Backup ybc = backupOf("ks");
     ybc.setCategory(BackupCategory.YB_CONTROLLER);
+    BackupTableParams info = ybc.getBackupInfo();
+    info.backupType = TableType.YQL_TABLE_TYPE;
+    ybc.setBackupInfo(info);
     ybc.save();
     api.createRestore(
-        customer.getUuid(), spec(ybc).universeUuid(ybcUniverse.getUniverseUUID()), null);
-    assertEquals(BackupCategory.YB_CONTROLLER, submitted().category);
+        customer.getUuid(),
+        spec(ybc)
+            .universeUuid(ybcUniverse.getUniverseUUID())
+            .items(List.of(new RestoreItemSpec().sourceKeyspace("ks").tables(List.of("t1")))),
+        null);
+    RestoreBackupParams params = submitted();
+    assertEquals(BackupCategory.YB_CONTROLLER, params.category);
+    // A YCQL backup taken with YB-Controller restores some of its tables.
+    assertTrue(params.backupStorageInfoList.get(0).selectiveTableRestore);
+    assertEquals(List.of("t1"), params.backupStorageInfoList.get(0).tableNameList);
   }
 }
