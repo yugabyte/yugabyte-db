@@ -4638,8 +4638,9 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
 
   /**
    * The UUID the v2 create gave the backup this task creates, so that it can return it before the
-   * task runs. Null when the params have none, or when a backup already has it: params copied from
-   * elsewhere, such as a schedule's, can carry a UUID an earlier backup took.
+   * task runs. Null when the params have none, or when a backup already has it, which only an
+   * earlier attempt of this task can have created if it then failed to record the backup's UUID
+   * in the task's params (the TaskInfo update in createAllBackupSubtasks).
    */
   @Nullable
   static UUID unusedNewBackupUUID(BackupRequestParams params) {

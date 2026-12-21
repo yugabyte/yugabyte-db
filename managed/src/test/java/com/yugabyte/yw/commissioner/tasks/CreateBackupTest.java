@@ -660,7 +660,7 @@ public class CreateBackupTest extends CommissionerBaseTest {
     assertNull(UniverseTaskBase.unusedNewBackupUUID(params));
     params.newBackupUUID = UUID.randomUUID();
     assertEquals(params.newBackupUUID, UniverseTaskBase.unusedNewBackupUUID(params));
-    // Params copied from a schedule can carry the UUID an earlier backup took.
+    // A backup that has it already: an earlier attempt that didn't record it in the params.
     Backup earlier =
         ModelFactory.createBackup(
             defaultCustomer.getUuid(),
