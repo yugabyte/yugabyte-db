@@ -106,8 +106,8 @@ static int yb_send_guc_state(od_client_t *client, od_server_t *server,
 		return 0; /* No ReadyForQuery packet is expected */
 	}
 
-	msg = yb_kiwi_fe_write_guc_defaults(NULL, data, pos,
-					    KIWI_FE_SET_GUC_DEFAULTS);
+	msg = yb_kiwi_fe_write_guc_packet(NULL, data, pos,
+					  KIWI_FE_GUC_STATE);
 	free(data);
 
 	if (msg == NULL) {
