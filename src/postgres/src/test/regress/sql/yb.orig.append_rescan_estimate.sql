@@ -13,10 +13,11 @@ set client_min_messages to 'warning';
 -- of the batch select, and the Append is costed as each partition by the
 -- probability that a key of the batch selects it (#35742).  For the Append
 -- under the nested loop of each query, this test compares
---   the Append's cost, less its own cost for each row, with the cost of the
---     subplans that ran for each rescan, each at its own estimate;
+--   the loops of the partition scans that the Append is costed for in each
+--     rescan with the loops that the scans ran in each rescan, each scan's
+--     loops weighted by its cost;
 --   the Append's estimated rows with its actual rows for each rescan.
--- act_partitions is the number of subplans that ran for each rescan.
+-- act_scan_loops is the number of partition scans that ran for each rescan.
 
 create schema ar;
 
@@ -159,19 +160,24 @@ $$
                 then 'failed' else 'passed' end;
 $$;
 
--- The Append adds half of cpu_tuple_cost for each of its rows to the cost of
--- its subplans (cost_append).  cost_ratio is the Append's cost without that
--- over the cost of the subplans that ran, and is null when none ran.
+-- EXPLAIN shows no estimate of the loops of each partition scan.  The
+-- Append's cost is the expected loops of each scan for each rescan times the
+-- scan's cost, summed, plus half of cpu_tuple_cost for each of the Append's
+-- rows (cost_append).  est_weighted_loops is the Append's cost without the
+-- cpu_tuple_cost term, and act_weighted_loops is the loops that each scan ran
+-- for each rescan times the scan's cost, summed.  scan_loops_ratio is
+-- est_weighted_loops over act_weighted_loops, and is null when no scan ran.
 create view ar.check_append_rescan_estimates as
 select
     qid,
     descr,
     node_type,
     rescans,
-    act_partitions,
-    round((est_cost / nullif(act_cost, 0))::numeric, 2) cost_ratio,
+    act_scan_loops,
+    round((est_weighted_loops / nullif(act_weighted_loops, 0))::numeric, 2)
+        scan_loops_ratio,
     est_rows, act_rows,
-    ar.verdict(est_cost, act_cost) "Cost Estimates",
+    ar.verdict(est_weighted_loops, act_weighted_loops) "Scan Loop Estimates",
     ar.verdict(est_rows, act_rows) "Row Estimates",
     startup_cost <= max_subplan_startup_cost startup_within_subplans
 from (
@@ -181,11 +187,11 @@ from (
         n->>'Node Type'                                          node_type,
         (n->>'Actual Loops')::float8                             rescans,
         round((p.loops / (n->>'Actual Loops')::float8)::numeric, 2)::float8
-                                                                 act_partitions,
+                                                                 act_scan_loops,
         (n->>'Total Cost')::float8
             - current_setting('cpu_tuple_cost')::float8 * 0.5
-              * (n->>'Plan Rows')::float8                        est_cost,
-        p.ran_cost / (n->>'Actual Loops')::float8                act_cost,
+              * (n->>'Plan Rows')::float8                        est_weighted_loops,
+        p.weighted_loops / (n->>'Actual Loops')::float8          act_weighted_loops,
         (n->>'Plan Rows')::float8                                est_rows,
         (n->>'Actual Rows')::float8                              act_rows,
         (n->>'Startup Cost')::float8                             startup_cost,
@@ -196,7 +202,7 @@ from (
         lateral (
             select sum((c->>'Actual Loops')::float8) loops,
                    sum((c->>'Total Cost')::float8
-                       * (c->>'Actual Loops')::float8) ran_cost,
+                       * (c->>'Actual Loops')::float8) weighted_loops,
                    max((c->>'Startup Cost')::float8) max_startup_cost
             from jsonb_array_elements(n->'Plans') c
         ) p
@@ -317,8 +323,8 @@ order by qid;
 -- holds half of ar.r_subv_2's rows but runs for every key of the batch in
 -- ar.r_subv_2's range.  The rows of the subplans do not give that share, so
 -- the Append is costed as all four subplans and their rows.
-select qid, descr, rescans, act_partitions, cost_ratio, est_rows, act_rows,
-       "Cost Estimates", "Row Estimates"
+select qid, descr, rescans, act_scan_loops, scan_loops_ratio, est_rows,
+       act_rows, "Scan Loop Estimates", "Row Estimates"
 from ar.check_append_rescan_estimates
 order by qid;
 
