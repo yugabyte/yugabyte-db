@@ -64,7 +64,7 @@ A new cluster has one read-write endpoint on the `main` branch. Clients can conn
 
 Connect to your cluster's endpoint using psql:
 
-1. Under the main branch **Compute Endpoints**, click **Connect**.
+1. On the **Branches** tab, under **Compute Endpoints** for the `main` branch, click **Connect**.
 
 1. If the dialog offers **Download CA Cert**, click it and save the certificate.
 

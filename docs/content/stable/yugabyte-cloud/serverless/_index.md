@@ -47,12 +47,35 @@ To use larger sizes or more clusters, create a [billing profile](../cloud-admin/
     icon="fa-thin fa-sliders">}}
 
   {{<index/item
+    title="Monitor a cluster"
+    body="View the cluster summary and performance metrics."
+    href="monitor/"
+    icon="fa-thin fa-chart-line">}}
+
+  {{<index/item
+    title="Back up and restore"
+    body="Take and schedule snapshots, and restore to a new cluster."
+    href="backups/"
+    icon="fa-thin fa-clock-rotate-left">}}
+
+  {{<index/item
     title="AMP MCP Server"
     body="Manage clusters from an AI client such as Claude Code."
     href="mcp-server-amp/"
     icon="fa-thin fa-robot">}}
 
 {{</index/block>}}
+
+## Clusters
+
+To open a cluster, click **Clusters** in the left navigation and select the cluster. The cluster page has the following tabs:
+
+| Tab | Description |
+| :--- | :--- |
+| Overview | A summary of the cluster, and key metrics. See [Monitor a cluster](monitor/#overview). |
+| Branches | The cluster's branches, and the compute endpoints on each branch. See [Manage a cluster](manage/). |
+| Monitoring | Performance metrics. See [Monitor a cluster](monitor/#monitoring). |
+| Backups | Snapshots and point-in-time recovery. See [Back up and restore](backups/). |
 
 ## Tasks
 

@@ -93,9 +93,9 @@ Connect to your serverless cluster using [psql](https://www.postgresql.org/docs/
 
 To connect to an endpoint, do the following:
 
-1. On the **Clusters** page, open the serverless cluster.
+1. On the **Clusters** page, open the serverless cluster, and select the **Branches** tab.
 
-1. Select the endpoint you want to connect to and click **Connect**.
+1. Find the endpoint you want to connect to, and click **Connect**.
 
 1. If the dialog offers **Download CA Cert**, click it and save the certificate.
 

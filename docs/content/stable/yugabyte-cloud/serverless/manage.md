@@ -12,7 +12,9 @@ menu:
 type: docs
 ---
 
-To manage a cluster, click **Clusters** in the left navigation and open the cluster. The **Cluster Branches** section lists the cluster's branches, and the compute endpoints on each branch.
+To manage a cluster, click **Clusters** in the left navigation, open the cluster, and select the **Branches** tab, which lists the cluster's branches and the compute endpoints on each branch.
+
+To connect to an endpoint, see [Connect](../create-connect/#connect). To monitor the cluster, see [Monitor a cluster](../monitor/). For snapshots and point-in-time recovery, see [Back up and restore](../backups/).
 
 ## Add a branch
 
