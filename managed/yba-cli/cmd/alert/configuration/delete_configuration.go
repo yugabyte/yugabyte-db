@@ -6,12 +6,10 @@ package configuration
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
-	ybaclient "github.com/yugabyte/platform-go-client"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
@@ -52,70 +50,8 @@ var deleteConfigurationAlertCmd = &cobra.Command{
 			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
 
-		alertConfigurationAPIFilter := ybaclient.AlertConfigurationApiFilter{
-			Name: util.GetStringPointer(alertName),
-		}
-
-		direction := util.DescSortDirection
-		var limit int32 = 10
-		var offset int32 = 0
-		sort := "createTime"
-
-		alertAPIQuery := ybaclient.AlertConfigurationPagedApiQuery{
-			Filter:    alertConfigurationAPIFilter,
-			Direction: direction,
-			Limit:     limit,
-			Offset:    offset,
-			SortBy:    sort,
-		}
-
-		alertListRequest := authAPI.PageAlertConfigurations().PageAlertConfigurationsRequest(
-			alertAPIQuery,
-		)
-		alerts := make([]ybaclient.AlertConfiguration, 0)
-
-		for {
-			// Execute alert list request
-			r, response, err := alertListRequest.Execute()
-			if err != nil {
-				util.FatalHTTPError(
-					response,
-					err,
-					"Alert Policy",
-					"Delete - List Alert Configurations",
-				)
-			}
-
-			if len(r.GetEntities()) < 1 {
-				break
-			}
-
-			for _, e := range r.GetEntities() {
-				if strings.Compare(e.GetName(), alertName) == 0 {
-					alerts = append(alerts, e)
-				}
-			}
-
-			hasNext := r.GetHasNext()
-			if !hasNext {
-				break
-			}
-
-			offset += int32(len(r.GetEntities()))
-
-			// Prepare next page request
-			alertAPIQuery.Offset = offset
-		}
-
-		if len(alerts) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No alert policies with name: %s found\n", alertName),
-					formatter.RedColor),
-			)
-		}
-
-		alertUUID := alerts[0].GetUuid()
+		alert := findAlertConfigurationByName(authAPI, alertName, "Delete")
+		alertUUID := alert.GetUuid()
 
 		alertRequest := authAPI.DeleteAlertConfiguration(alertUUID)
 
@@ -129,7 +65,7 @@ var deleteConfigurationAlertCmd = &cobra.Command{
 				formatter.Colorize(alertName, formatter.GreenColor), alertUUID))
 
 		} else {
-			logrus.Errorf(
+			logrus.Fatalf(
 				formatter.Colorize(
 					fmt.Sprintf(
 						"An error occurred while deleting alert policy %s (%s)\n",

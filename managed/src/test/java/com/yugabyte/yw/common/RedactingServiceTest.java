@@ -593,6 +593,40 @@ public class RedactingServiceTest {
   }
 
   @Test
+  public void testSensitiveFlagRejectionValueRedacted() {
+    // yb-tserver --version output: gflags prints the raw value of a flag it rejects.
+    String output =
+        "E1215 11:25:45.414842 11482 common_flags.cc:249] Invalid value '11' for flag"
+            + " 'rpc_throttle_threshold_bytes': Must be at least 16\n"
+            + "ERROR: failed validation of new value 's3cr'et' for flag 'ycql_ldap_bind_passwd'\n"
+            + "ERROR: illegal value 'p4ss' specified for string flag 'ycql-ldap-bind-passwd'\n"
+            + "ERROR: failed validation of new value '11' for flag"
+            + " 'rpc_throttle_threshold_bytes'\n";
+    String redacted = RedactingService.redactSensitiveInfoInString(output);
+    assertEquals(
+        "E1215 11:25:45.414842 11482 common_flags.cc:249] Invalid value '11' for flag"
+            + " 'rpc_throttle_threshold_bytes': Must be at least 16\n"
+            + "ERROR: failed validation of new value 'REDACTED' for flag 'ycql_ldap_bind_passwd'\n"
+            + "ERROR: illegal value 'REDACTED' specified for string flag 'ycql-ldap-bind-passwd'\n"
+            + "ERROR: failed validation of new value '11' for flag"
+            + " 'rpc_throttle_threshold_bytes'\n",
+        redacted);
+  }
+
+  @Test
+  public void testFlagRejectionRedactionCoversTextBeforeSensitiveRejection() {
+    // Summarized output joins lines, so a non-sensitive rejection can precede the sensitive one.
+    String summary =
+        "ERROR: failed validation of new value '11' for flag 'rpc_throttle_threshold_bytes'"
+            + " ERROR: failed validation of new value 'secret' for flag 'ycql_ldap_bind_passwd'";
+    String redacted = RedactingService.redactSensitiveInfoInString(summary);
+    assertFalse(redacted.contains("secret"));
+    assertEquals(
+        "ERROR: failed validation of new value 'REDACTED' for flag 'ycql_ldap_bind_passwd'",
+        redacted);
+  }
+
+  @Test
   public void testYcqlLdapBindPasswdWithEmbeddedQuotesInConfFormat() {
     // Password with embedded " chars in conf-file format (as seen in server logs).
     String confLine =

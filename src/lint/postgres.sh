@@ -178,6 +178,7 @@ else
       | grep -Eo '^[0-9]+(,[0-9]+)?' \
       | while read -r line_ranges; do
           hit_yb_includes_block=false
+          skipped_leading_blank=false
           expect_newline=false
           hit_last_line=false
           prev_line=
@@ -244,6 +245,14 @@ else
                 fi
                 expect_newline=false
                 continue
+              elif [ -z "$line" ] && ! "$skipped_leading_blank"; then
+                # When the YB includes block is surrounded by blank lines,
+                # diff may report the blank line before the block as YB-added,
+                # rather than the one after it. Ignore one blank line before
+                # the block for that reason. A second one falls through to the
+                # error below.
+                skipped_leading_blank=true
+                continue
               elif [[ "$line" != '/* YB includes */' ]]; then
                 echo 'error:include_not_in_yb_includes_block:'\
 'YB-added includes should be put in a YB includes block'\
@@ -276,6 +285,64 @@ else
             prev_line=$line
           done < <(grep -n '' "$1" | sed -n "$line_ranges"p)
         done
+
+    # A YB includes block should come with a blank line that YB adds, on top of
+    # the blank lines upstream already has around it, as other YB includes
+    # blocks do. Without one, the block sits directly between upstream lines.
+    # diff may put that blank line in a different hunk from the block:
+    #
+    #   diff output                  YB file
+    #   29,30d28                     29 /* YB includes */          YB-added
+    #   < /* YB includes */          30 #include "pg_yb_utils.h"   YB-added
+    #   < #include "pg_yb_utils.h"   31                            upstream
+    #   32d29                        32                            YB-added
+    #   <                            33 static bool ...            upstream
+    #
+    # So split the file into runs of consecutive lines that are YB-added or
+    # blank (29-32 above), and require a YB-added blank line in every run that
+    # has a block.
+    awk '
+      # Input 1, the diff: record which lines of the YB file are YB-added.
+      # A hunk header such as "33,35d32" or "40c38,39" starts with that range.
+      NR == FNR {
+        if (/^[0-9,]+[cd]/) {
+          sub(/[cd].*/, "")
+          n = split($0, range, ",")
+          for (lineno = range[1]; lineno <= range[n]; lineno++)
+            yb_added[lineno] = 1
+        }
+        next
+      }
+
+      # Input 2, the YB file.
+      {
+        if (!yb_added[FNR] && $0 != "")
+          end_run()                 # non-blank upstream line
+        else if (yb_added[FNR] && $0 == "/* YB includes */")
+          block_lineno = FNR
+        else if (yb_added[FNR] && $0 == "")
+          run_has_yb_blank = 1
+      }
+      END { end_run() }
+
+      function end_run() {
+        if (block_lineno && !run_has_yb_blank)
+          print "error:yb_includes_block_without_yb_blank_line:" \
+                "YB includes block should have a YB-added blank line before" \
+                " or after it:" block_lineno ":/* YB includes */"
+        block_lineno = run_has_yb_blank = 0
+      }' - "$1" <<<"$diff_result"
+
+    # The YB-added blank line goes after the block, not before it, so a block
+    # never has two blank lines right above it.
+    awk '
+      FNR >= 3 && $0 == "/* YB includes */" && prev1 == "" && prev2 == "" {
+        print "error:blank_lines_before_yb_includes_block:" \
+              "YB includes block should have at most one blank line right" \
+              " before it; put the YB-added blank line after the block:" \
+              FNR ":" $0
+      }
+      { prev2 = prev1; prev1 = $0 }' "$1"
 
     # For kwlist.h, new keywords by YB should have "_YB_" prefix.
     #
