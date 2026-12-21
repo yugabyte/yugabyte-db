@@ -31,6 +31,9 @@
 #include "utils/memutils.h"
 #include "utils/pg_lsn.h"
 
+/* YB includes */
+#include "pg_yb_utils.h"
+
 
 #define CHECK_IS_BINARY_UPGRADE									\
 do {															\
@@ -260,6 +263,10 @@ binary_upgrade_create_empty_extension(PG_FUNCTION_ARGS)
 	Datum		extCondition;
 	List	   *requiredExtensions;
 
+	bool		yb_use_regular_txn_block = YBIsDdlTransactionBlockEnabled();
+	bool		yb_bump_catalog_version = (IsYugaByteEnabled() &&
+										   !IsBinaryUpgrade);
+
 	CHECK_IS_BINARY_UPGRADE;
 
 	/* We must check these things before dereferencing the arguments */
@@ -302,6 +309,20 @@ binary_upgrade_create_empty_extension(PG_FUNCTION_ARGS)
 		}
 	}
 
+	/*
+	 * YB: Insert the pg_extension row in a DDL that increments the catalog
+	 * version, so that other backends drop stale (e.g. negative) cache entries
+	 * for the extension.  A major upgrade keeps the catalog version constant
+	 * (see YbGetDdlMode).
+	 */
+	if (yb_bump_catalog_version)
+	{
+		if (yb_use_regular_txn_block)
+			YBAddDdlTxnState(YB_DDL_MODE_VERSION_INCREMENT);
+		else
+			YBIncrementDdlNestingLevel(YB_DDL_MODE_VERSION_INCREMENT);
+	}
+
 	InsertExtensionTuple(text_to_cstring(extName),
 						 GetUserId(),
 						 get_namespace_oid(text_to_cstring(schemaName), false),
@@ -310,6 +331,14 @@ binary_upgrade_create_empty_extension(PG_FUNCTION_ARGS)
 						 extConfig,
 						 extCondition,
 						 requiredExtensions);
+
+	if (yb_bump_catalog_version)
+	{
+		if (yb_use_regular_txn_block)
+			YBMergeDdlTxnState();
+		else
+			YBDecrementDdlNestingLevel();
+	}
 
 	PG_RETURN_VOID();
 }
