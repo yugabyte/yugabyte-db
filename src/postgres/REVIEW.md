@@ -16,7 +16,7 @@ A GUC's hooks run on far more paths than `SET`. The check hook runs whenever `se
 
 Check hook:
 
-- **Judge only the new value.** Not other GUCs, not session state, not the order GUCs are set in. Connection Manager replay, parallel-worker startup, config reloads and login-time `ALTER ROLE` / `ALTER DATABASE` settings set many GUCs in turn, in an order the hook doesn't control, so a check against another GUC's current value rejects valid final pairs. Example: `check_transaction_priority_lower_bound` / `_upper_bound` comparing against the other bound. The exception is a hook that refuses a change only inside a live transaction, based on that transaction's own state, as upstream `check_XactIsoLevel` and `check_transaction_read_only` do. Those refuse only a change away from the current value.
+- **Judge only the new value.** Not other GUCs, not session state, not the order GUCs are set in. Connection Manager replay, parallel-worker startup, config reloads and login-time `ALTER ROLE` / `ALTER DATABASE` settings set many GUCs in turn, in an order the hook doesn't control, so a check against another GUC's current value rejects valid final pairs. Example: `check_transaction_priority_lower_bound` / `_upper_bound` comparing against the other bound. The exception is a hook that refuses a change only inside a live transaction, based on that transaction's own state, as upstream `check_transaction_isolation` and `check_transaction_read_only` do. Those refuse only a change away from the current value.
 - **No side effects.** An assign may never follow: `ALTER ROLE ... SET` and function `SET` clauses only validate the value. Example: `pg_hint_plan.enable_hint_table`'s check hook enabling query IDs for the rest of the session.
 
 Assign hook:
