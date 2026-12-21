@@ -12,7 +12,6 @@ import static play.mvc.Http.Status.PRECONDITION_FAILED;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.collect.Lists;
-import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.yugabyte.yw.commissioner.Commissioner;
@@ -32,6 +31,7 @@ import com.yugabyte.yw.common.SoftwareUpgradeHelper;
 import com.yugabyte.yw.common.StorageUtil;
 import com.yugabyte.yw.common.StorageUtilFactory;
 import com.yugabyte.yw.common.TableSpaceStructures.TableSpaceQueryResponse;
+import com.yugabyte.yw.common.TimedCallRunner;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.backuprestore.BackupUtil.PerBackupLocationKeyspaceTables;
 import com.yugabyte.yw.common.backuprestore.BackupUtil.PerLocationBackupInfo;
@@ -96,8 +96,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutorService;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -108,7 +106,6 @@ import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.collections4.Predicate;
 import org.apache.commons.lang3.EnumUtils;
 import org.apache.commons.lang3.StringUtils;
-import org.apache.pekko.Done;
 import org.apache.pekko.actor.CoordinatedShutdown;
 import org.slf4j.MDC;
 import org.yb.CommonTypes.TableType;
@@ -149,7 +146,7 @@ public class BackupHelper {
   // The cloud YBA runs on: YBA needs no federation to reach a bucket there.
   private final HostCloudDetector hostCloudDetector;
   // Runs the check of the host's AWS credentials off request threads, a few at a time.
-  private final ExecutorService iamCredentialsCheckExecutor;
+  private final TimedCallRunner iamCredentialsCheckRunner;
   private Commissioner commissioner;
 
   @Inject
@@ -182,20 +179,13 @@ public class BackupHelper {
     this.softwareUpgradeHelper = softwareUpgradeHelper;
     this.commissioner = commissioner;
     this.hostCloudDetector = hostCloudDetector;
-    this.iamCredentialsCheckExecutor =
-        executorFactory.createNonBlockingExecutor(
+    this.iamCredentialsCheckRunner =
+        TimedCallRunner.create(
+            executorFactory,
+            coordinatedShutdown,
             IAM_CREDENTIALS_CHECK_POOL,
-            new ThreadFactoryBuilder()
-                .setNameFormat("iam-credentials-check-%d")
-                .setDaemon(true)
-                .build());
-    coordinatedShutdown.addTask(
-        CoordinatedShutdown.PhaseServiceStop(),
-        "iam-credentials-check-shutdown",
-        () -> {
-          iamCredentialsCheckExecutor.shutdown();
-          return CompletableFuture.completedFuture(Done.done());
-        });
+            "iam-credentials-check",
+            0 /* maxAbandonedCallsPerKey */);
   }
 
   public String getValidOwnerRegex() {
@@ -928,7 +918,7 @@ public class BackupHelper {
       return false;
     }
     return new IAMTemporaryCredentialsProvider(confGetter)
-        .hasCredentialsOffAws(s3, iamCredentialsCheckExecutor);
+        .hasCredentialsOffAws(s3, iamCredentialsCheckRunner);
   }
 
   /** Puts a provider's federation entry on the in-memory config; no-op when there is none. */

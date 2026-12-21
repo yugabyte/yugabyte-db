@@ -2,52 +2,38 @@
 
 package com.yugabyte.yw.common.customer.config;
 
-import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.yugabyte.yw.common.PlatformExecutorFactory;
+import com.yugabyte.yw.common.TimedCallRunner;
 import java.time.Duration;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Future;
+import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import javax.inject.Inject;
 import javax.inject.Singleton;
-import org.apache.pekko.Done;
 import org.apache.pekko.actor.CoordinatedShutdown;
 
 /**
  * Runs the storage checks of the ValidateStorageConfig task with a deadline. They block on cloud
- * SDK calls that have no overall deadline of their own, and can't be interrupted reliably: a check
- * that timed out keeps its thread until the SDK call returns. The pool
- * (yb.storage_config_validation) has no queue, so that checks don't time out waiting behind hung
- * ones; when every thread is busy, the check is rejected.
+ * SDK calls that have no overall deadline of their own. When every thread of the pool
+ * (yb.storage_config_validation) is busy, the check is rejected.
  */
 @Singleton
 public class StorageCheckRunner {
 
   public static final String POOL_NAME = "storage_config_validation";
 
-  private final ExecutorService executor;
+  private final TimedCallRunner runner;
 
   @Inject
   public StorageCheckRunner(
       PlatformExecutorFactory executorFactory, CoordinatedShutdown coordinatedShutdown) {
-    this.executor =
-        executorFactory.createNonBlockingExecutor(
+    this.runner =
+        TimedCallRunner.create(
+            executorFactory,
+            coordinatedShutdown,
             POOL_NAME,
-            new ThreadFactoryBuilder()
-                .setNameFormat("storage-config-validation-%d")
-                .setDaemon(true)
-                .build());
-    coordinatedShutdown.addTask(
-        CoordinatedShutdown.PhaseServiceStop(),
-        "storage-config-validation-shutdown",
-        () -> {
-          executor.shutdown();
-          return CompletableFuture.completedFuture(Done.done());
-        });
+            "storage-config-validation",
+            0 /* maxAbandonedCallsPerKey */);
   }
 
   /**
@@ -58,21 +44,6 @@ public class StorageCheckRunner {
    * @throws InterruptedException when the waiting thread was interrupted
    */
   public void run(Runnable check, Duration timeout) throws TimeoutException, InterruptedException {
-    Future<?> future = executor.submit(check);
-    try {
-      future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
-    } catch (TimeoutException | InterruptedException e) {
-      future.cancel(true);
-      throw e;
-    } catch (ExecutionException e) {
-      Throwable cause = e.getCause();
-      if (cause instanceof RuntimeException) {
-        throw (RuntimeException) cause;
-      }
-      if (cause instanceof Error) {
-        throw (Error) cause;
-      }
-      throw new RuntimeException(cause);
-    }
+    runner.callUnchecked(Executors.callable(check), timeout);
   }
 }
