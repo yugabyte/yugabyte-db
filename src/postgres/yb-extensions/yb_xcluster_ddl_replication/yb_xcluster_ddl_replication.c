@@ -26,6 +26,7 @@
 #include "executor/spi.h"
 #include "extension_util.h"
 #include "json_util.h"
+#include "parser/parser.h"
 #include "pg_yb_utils.h"
 #include "source_ddl_end_handler.h"
 #include "utils/builtins.h"
@@ -142,6 +143,8 @@ IsProcessedDdl()
  * Util functions.
  */
 static void RecordTempRelationDDL();
+static bool CapturedStatementIsPrepare();
+static void CheckSourceCreateTableAs(EventTriggerData *trig_data);
 static void XClusterAnalyzeRelEnd(Oid relid);
 static void XClusterProcessUtility(PlannedStmt *pstmt,
 								   const char *queryString,
@@ -626,7 +629,65 @@ HandleSourceDDLStart(EventTriggerData *trig_data)
 		return;
 	}
 
+	if (trig_data->parsetree != NULL &&
+		IsA(trig_data->parsetree, CreateTableAsStmt))
+		CheckSourceCreateTableAs(trig_data);
+
 	ClearRewrittenTableOidList();
+}
+
+/*
+ * Reject a CREATE TABLE AS / SELECT INTO whose captured text the target can't
+ * replay as it ran on the source.  Temporary tables are not replicated.
+ */
+static void
+CheckSourceCreateTableAs(EventTriggerData *trig_data)
+{
+	CreateTableAsStmt *ctas = castNode(CreateTableAsStmt, trig_data->parsetree);
+	const char *tag = GetCommandTagName(trig_data->tag);
+
+	if (CreateTableAsUsesParams(ctas) && !CreateTableAsIntoTemp(ctas))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("%s with bound parameters is not supported", tag),
+				 errdetail("This database is being replicated using xCluster "
+						   "automatic mode, which does not support %s "
+						   "statements that reference variables or "
+						   "parameters.", tag),
+				 errhint("Put the values in the statement text as literals, or "
+						 "use EXECUTE format().")));
+
+	/*
+	 * PREPARE accepts SELECT INTO but not CREATE TABLE AS, so only check the
+	 * captured text of a SELECT INTO.
+	 */
+	if ((CreateTableAsExecutesPrepared(ctas) ||
+		 (ctas->is_select_into && CapturedStatementIsPrepare())) &&
+		!CreateTableAsIntoTemp(ctas))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("%s with a prepared statement is not supported", tag),
+				 errdetail("This database is being replicated using xCluster "
+						   "automatic mode, which does not support %s "
+						   "statements run through PREPARE and EXECUTE.", tag),
+				 errhint("Run the statement directly.")));
+}
+
+/*
+ * Whether the captured statement is a PREPARE.  An EXECUTE of a prepared
+ * SELECT INTO runs it with the whole PREPARE statement as its query string.
+ */
+static bool
+CapturedStatementIsPrepare()
+{
+	List	   *raw;
+
+	if (query_string == NULL || query_len <= 0)
+		return false;
+
+	raw = raw_parser(pnstrdup(query_string, query_len), RAW_PARSE_DEFAULT);
+	return list_length(raw) == 1 &&
+		IsA(linitial_node(RawStmt, raw)->stmt, PrepareStmt);
 }
 
 /*
