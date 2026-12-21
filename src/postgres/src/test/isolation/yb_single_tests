@@ -1,0 +1,17 @@
+# src/test/isolation/yb_single_tests
+#
+# Upstream tests in this directory that YB runs unmodified, each by itself on a fresh cluster, by
+# org.yb.pgsql.TestPgRegressSingle.  A test listed here needs no place in a yb_*schedule.  Each line
+# is "<test> [<setup test>,...]"; setup tests, from this directory, run first in the same call, for
+# a test that reads objects other tests create, and only for those objects: their own output is not
+# checked.  src/lint/regress_single_tests.sh checks this file.
+ddl-dependency-locking
+drop-owned-grant
+eval-plan-qual-partition-prune
+fk-crosstype-recheck
+fk-fastpath-null-key
+insert-conflict-do-update-4
+lock-nowait
+lock-update-delete
+serializable-parallel-2
+serializable-parallel-3

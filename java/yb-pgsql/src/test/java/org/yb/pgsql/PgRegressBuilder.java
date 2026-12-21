@@ -173,6 +173,29 @@ public class PgRegressBuilder {
     return this;
   }
 
+  /**
+   * Run the given tests, in order, instead of a schedule file from inputDir.  They are written to a
+   * schedule named scheduleName in outputDir.
+   */
+  public PgRegressBuilder setTests(String scheduleName, List<String> tests) {
+    if (outputDir == null) {
+      throw new RuntimeException("outputDir should not be null");
+    }
+
+    File scheduleOutputFile = new File(outputDir, scheduleName);
+    try (PrintWriter scheduleWriter = new PrintWriter(new FileWriter(scheduleOutputFile))) {
+      for (String test : tests) {
+        LOG.info("Schedule output line: test: " + test);
+        scheduleWriter.println("test: " + test);
+      }
+    } catch (IOException ex) {
+      LOG.error("Failed to write schedule to " + outputDir);
+      throw new RuntimeException(ex);
+    }
+    args.add("--schedule=" + scheduleOutputFile);
+    return this;
+  }
+
   public PgRegressBuilder setYbHostPortList(String yb_host_list) {
     args.add("--yb-host-port-list=" + yb_host_list);
     return this;

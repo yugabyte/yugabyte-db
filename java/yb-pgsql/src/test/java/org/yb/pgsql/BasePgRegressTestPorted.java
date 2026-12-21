@@ -25,12 +25,17 @@ public class BasePgRegressTestPorted extends BasePgRegressTest {
   @Override
   protected Map<String, String> getTServerFlags() {
     Map<String, String> flagMap = super.getTServerFlags();
+    addPortedTServerFlags(flagMap);
+    return flagMap;
+  }
+
+  /** The tserver flags for ported tests, for runners that pick them per test. */
+  static void addPortedTServerFlags(Map<String, String> flagMap) {
     flagMap.put("TEST_generate_ybrowid_sequentially", "true");
     flagMap.put("yb_enable_read_committed_isolation", "true");
     appendToYsqlPgConf(flagMap, "yb_use_hash_splitting_by_default=false");
     // Turn non-deterministic field hiding back off because ported tests have tricks to hide
     // non-deterministic portions (like memory usage) using functions that censor the explain text.
     appendToYsqlPgConf(flagMap, "yb_explain_hide_non_deterministic_fields=off");
-    return flagMap;
   }
 }
