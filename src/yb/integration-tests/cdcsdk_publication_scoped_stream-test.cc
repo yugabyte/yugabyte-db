@@ -37,6 +37,7 @@
 DECLARE_bool(TEST_cdcsdk_enable_publication_scoped_replication_slots);
 DECLARE_bool(TEST_cdcsdk_fail_publication_ddl_catalog_check);
 DECLARE_int32(TEST_cdcsdk_publication_ddl_delay_before_awaiting_commit_ms);
+DECLARE_int32(cdcsdk_publication_ddl_catalog_check_retry_interval_ms);
 DECLARE_bool(report_ysql_ddl_txn_status_to_master);
 DECLARE_int32(ysql_transaction_bg_task_wait_ms);
 
@@ -619,6 +620,7 @@ TEST_F(CDCSDKYsqlTest, TestAlterPublicationAddTableTimedOut) {
 TEST_F(CDCSDKYsqlTest, TestAlterPublicationAddTableCommitFoundByPoller) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_bg_task_wait_ms) = 100;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_publication_ddl_catalog_check_retry_interval_ms) = 500;
   ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */, false));
 
   auto table1 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));

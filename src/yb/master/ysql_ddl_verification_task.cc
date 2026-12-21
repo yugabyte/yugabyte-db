@@ -70,7 +70,7 @@ DEFINE_RUNTIME_int32(ddl_requester_liveness_check_interval_secs, 10,
     "Interval in seconds between liveness checks for a background DDL operation's initiating "
     "transaction. If the transaction is detected as aborted, the background operation is stopped.");
 
-DEFINE_RUNTIME_int32(cdcsdk_publication_ddl_catalog_check_retry_interval_ms, 1000,
+DEFINE_RUNTIME_int32(cdcsdk_publication_ddl_catalog_check_retry_interval_ms, 10000,
     "Interval in milliseconds between retries of a failed catalog check by the publication DDL "
     "poller. The poller reads the catalog to find whether a publication DDL committed.");
 DEFINE_validator(cdcsdk_publication_ddl_catalog_check_retry_interval_ms,
