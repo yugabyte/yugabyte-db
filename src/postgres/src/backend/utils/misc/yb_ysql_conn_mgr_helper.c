@@ -95,7 +95,7 @@ bool
 YbHasConnMgrLogicalClientAddr(void)
 {
 	return YbIsClientYsqlConnMgr() &&
-		yb_conn_mgr_client_context.client_addr[0] != '\0';
+		yb_ycm_internal_client_context.client_addr[0] != '\0';
 }
 
 bool		yb_conn_mgr_is_auth_passthrough_backend = false;
@@ -1176,11 +1176,11 @@ YbIsConnMgrReservedStartupParameter(const char *name)
 		pg_strcasecmp(name, "yb_use_tserver_key_auth") == 0;
 }
 
-YbConnMgrClientContext yb_conn_mgr_client_context = {
+YbYcmInternalClientContext yb_ycm_internal_client_context = {
 	.client_port = -1,
 };
 
-StaticAssertDecl(sizeof(YbConnMgrClientContext) <= YB_CONN_MGR_CLIENT_CONTEXT_MAX_SIZE,
+StaticAssertDecl(sizeof(YbYcmInternalClientContext) <= YB_CONN_MGR_CLIENT_CONTEXT_MAX_SIZE,
 				 "client context does not fit in the connection manager's buffer");
 
 /*
@@ -1197,7 +1197,7 @@ StaticAssertDecl(sizeof(YbConnMgrClientContext) <= YB_CONN_MGR_CLIENT_CONTEXT_MA
 void
 YbApplyConnMgrClientContext(const char *data, int len)
 {
-	YbConnMgrClientContext ctx;
+	YbYcmInternalClientContext ctx;
 
 	Assert(YbIsClientYsqlConnMgr());
 
@@ -1216,7 +1216,7 @@ YbApplyConnMgrClientContext(const char *data, int len)
 				(errcode(ERRCODE_PROTOCOL_VIOLATION),
 				 errmsg("unterminated string in ConnMgr client context")));
 
-	yb_conn_mgr_client_context = ctx;
+	yb_ycm_internal_client_context = ctx;
 	yb_pgstat_set_ycm_client_info(ctx.client_addr, &ctx.client_port,
 								  ctx.client_hostname);
 }

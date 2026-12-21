@@ -185,7 +185,7 @@ bool		yb_conn_mgr_sighup_had_backend_guc_change = false;
 
 /*
  * YB: GUC storage variables for CM logical-client metadata. Nothing reads
- * them: the assign hooks copy each value into yb_conn_mgr_client_context,
+ * them: the assign hooks copy each value into yb_ycm_internal_client_context,
  * which Ysql Connection Manager also overwrites directly on attach.
  */
 static char *yb_ycm_internal_client_addr;
@@ -17620,8 +17620,8 @@ assign_yb_conn_mgr_client_addr(const char *newval, void *extra)
 	 * Readers use the client context, not this GUC's storage, so every value
 	 * that arrives through the GUC goes there too.
 	 */
-	strlcpy(yb_conn_mgr_client_context.client_addr, newval,
-			sizeof(yb_conn_mgr_client_context.client_addr));
+	strlcpy(yb_ycm_internal_client_context.client_addr, newval,
+			sizeof(yb_ycm_internal_client_context.client_addr));
 
 	/* See comment in check_yb_conn_mgr_client_addr() about parallel workers. */
 	if (!YbIsClientYsqlConnMgr() || yb_is_parallel_worker)
@@ -17699,8 +17699,8 @@ static void
 assign_yb_conn_mgr_client_hostname(const char *newval, void *extra)
 {
 	/* See assign_yb_conn_mgr_client_addr(). */
-	strlcpy(yb_conn_mgr_client_context.client_hostname, newval,
-			sizeof(yb_conn_mgr_client_context.client_hostname));
+	strlcpy(yb_ycm_internal_client_context.client_hostname, newval,
+			sizeof(yb_ycm_internal_client_context.client_hostname));
 
 	/* See comment in check_yb_conn_mgr_client_hostname() about parallel workers. */
 	if (!YbIsClientYsqlConnMgr() || yb_is_parallel_worker)
@@ -17736,7 +17736,7 @@ static void
 assign_yb_conn_mgr_client_port(int newval, void *extra)
 {
 	/* See assign_yb_conn_mgr_client_addr(). */
-	yb_conn_mgr_client_context.client_port = newval;
+	yb_ycm_internal_client_context.client_port = newval;
 
 	/* See comment in check_yb_conn_mgr_client_port() about parallel workers. */
 	if (!YbIsClientYsqlConnMgr() || yb_is_parallel_worker)
@@ -17752,13 +17752,13 @@ assign_yb_conn_mgr_client_port(int newval, void *extra)
 static const char *
 show_yb_conn_mgr_client_addr(void)
 {
-	return yb_conn_mgr_client_context.client_addr;
+	return yb_ycm_internal_client_context.client_addr;
 }
 
 static const char *
 show_yb_conn_mgr_client_hostname(void)
 {
-	return yb_conn_mgr_client_context.client_hostname;
+	return yb_ycm_internal_client_context.client_hostname;
 }
 
 static const char *
@@ -17766,7 +17766,8 @@ show_yb_conn_mgr_client_port(void)
 {
 	static char buf[12];
 
-	snprintf(buf, sizeof(buf), "%d", yb_conn_mgr_client_context.client_port);
+	snprintf(buf, sizeof(buf), "%d",
+			 yb_ycm_internal_client_context.client_port);
 	return buf;
 }
 

@@ -129,12 +129,12 @@ extern bool yb_conn_mgr_sighup_had_backend_guc_change;
  * Connection Manager handles a context as opaque bytes, so only Postgres knows
  * the layout. Both ship together, so the layout carries no version.
  */
-typedef struct YbConnMgrClientContext
+typedef struct YbYcmInternalClientContext
 {
 	int32		client_port;	/* -1 when unknown */
 	char		client_addr[64];	/* "" when unknown */
 	char		client_hostname[NAMEDATALEN];	/* "" when not resolved */
-} YbConnMgrClientContext;
+} YbYcmInternalClientContext;
 
 /*
  * Details of the logical client currently attached to this backend. This, and
@@ -142,7 +142,7 @@ typedef struct YbConnMgrClientContext
  * is what readers use: Ysql Connection Manager overwrites it on attach without
  * going through those GUCs.
  */
-extern YbConnMgrClientContext yb_conn_mgr_client_context;
+extern YbYcmInternalClientContext yb_ycm_internal_client_context;
 
 /*
  * Apply a client context received from Ysql Connection Manager. Raises FATAL
@@ -157,7 +157,7 @@ extern bool YbIsClientYsqlConnMgr();
 
 /*
  * Check whether Ysql Connection Manager has forwarded the logical client's
- * address, i.e. whether yb_conn_mgr_client_context replaces MyProcPort.
+ * address, i.e. whether yb_ycm_internal_client_context replaces MyProcPort.
  */
 extern bool YbHasConnMgrLogicalClientAddr(void);
 

@@ -37,7 +37,7 @@
 #define YB_LOGICAL_CLIENT_VERSION_STR "yb_logical_client_version"
 
 /*
- * Upper bound on the size of a client context (YbConnMgrClientContext).
+ * Upper bound on the size of a client context (YbYcmInternalClientContext).
  * Connection Manager keeps a context as opaque bytes, so it sizes its
  * per-client buffer from this and not from the struct.
  */

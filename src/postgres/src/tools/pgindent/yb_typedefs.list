@@ -72,7 +72,6 @@ YbColFoldState
 YbColFoldType
 YbCommandInfo
 YbConcurrencyContext
-YbConnMgrClientContext
 YbCostModel
 YbCounters
 YbCreateProfileStmt
@@ -270,6 +269,7 @@ YbUpdateRelationCacheState
 YbUserIdAndSecContext
 YbValidateOkeysState
 YbVirtualWalRecord
+YbYcmInternalClientContext
 YbcAdvisoryLockId
 YbcAdvisoryLockMode
 YbcAshAcquireBufferLock
