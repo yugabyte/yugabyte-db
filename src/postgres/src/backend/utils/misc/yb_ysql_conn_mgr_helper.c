@@ -1223,6 +1223,21 @@ YbApplyYcmInternalClientContext(const char *data, int len)
 }
 
 /*
+ * Put the client context back to its initial value. A control backend calls
+ * this before it authenticates each logical client, so that the context it
+ * returns holds nothing of the previous client. The assign hooks leave the
+ * bytes after a string's terminator as they were, and Ysql Connection Manager
+ * compares whole contexts, so leftovers would make equal contexts differ.
+ */
+void
+YbResetYcmInternalClientContext(void)
+{
+	memset(&yb_ycm_internal_client_context, 0,
+		   sizeof(yb_ycm_internal_client_context));
+	yb_ycm_internal_client_context.client_port = -1;
+}
+
+/*
  * Send the client context to Ysql Connection Manager, in a message of its own
  * type, '9'. The connection manager keeps the bytes for the logical client and
  * sends them back in the 'C' subtype of the 'G' packet when that client

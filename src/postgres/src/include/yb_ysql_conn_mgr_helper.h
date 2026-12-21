@@ -150,6 +150,9 @@ extern YbYcmInternalClientContext yb_ycm_internal_client_context;
  */
 extern void YbApplyYcmInternalClientContext(const char *data, int len);
 
+/* Put the client context back to its initial value. */
+extern void YbResetYcmInternalClientContext(void);
+
 /*
  * Send the client context of the logical client this backend has just
  * authenticated to Ysql Connection Manager.

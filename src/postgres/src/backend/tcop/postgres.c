@@ -8068,6 +8068,7 @@ PostgresMain(const char *dbname, const char *username)
 					MyProcPort->yb_has_auth_passthrough_finished = false;
 					MyProcPort->yb_forwarded_cert_parse_failed = false;
 					MyProcPort->yb_logical_conn_server_cert_hash_len = 0;
+					YbResetYcmInternalClientContext();
 
 					uint64_t	shared_catalog_version;
 
