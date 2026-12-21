@@ -864,9 +864,32 @@ TEST_F(PgTxnTest, FlushLargeTransaction) {
   auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute(
       "CREATE TABLE test (id INT PRIMARY KEY, value TEXT) SPLIT INTO 1 TABLETS"));
-  ASSERT_OK(conn.ExecuteFormat(
-      "INSERT INTO test SELECT generate_series(1, $0), $1", kTxnRows, random_string_expr));
-  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+
+  // The memtable holding the first apply batch is flushed only once its op is durable in the WAL.
+  // Make it durable before the next batch switches the memtable, otherwise a later flush could
+  // write both memtables into one SST file.
+  {
+    auto peers = ASSERT_RESULT(ListTabletsForTableName(cluster_.get(), "test"));
+    auto sync_point = SyncPoint::GetInstance();
+    auto clear_sync_point = ScopeExit([sync_point] {
+      sync_point->DisableProcessing();
+      sync_point->ClearAllCallBacks();
+    });
+    sync_point->SetCallBack("ApplyIntentsTask::Run:Loop", [peers](void*) {
+      for (const auto& peer : peers) {
+        auto frontier = peer->regular_db()->GetMutableMemTableFrontier(
+            storage::UpdateUserValueType::kLargest, rocksdb::IncludeMemTableWithoutEntries::kFalse);
+        if (frontier) {
+          peer->WaitWalDurable(down_cast<docdb::ConsensusFrontier&>(*frontier).op_id());
+        }
+      }
+    });
+    sync_point->EnableProcessing();
+
+    ASSERT_OK(conn.ExecuteFormat(
+        "INSERT INTO test SELECT generate_series(1, $0), $1", kTxnRows, random_string_expr));
+    ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  }
   // At this point we should have single SST file with primary_schema_version 0
   // (before fix for GHI #25106 primary_schema_version was empty).
 
