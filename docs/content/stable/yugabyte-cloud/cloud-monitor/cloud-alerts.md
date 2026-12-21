@@ -16,7 +16,7 @@ Use alerts to notify you and your team members when cluster and database resourc
 
 You configure alerts and notifications on the **Alerts** page.
 
-To monitor clusters in real time, use the performance metrics on the cluster [Performance Metrics](../monitor-metrics/) tab.
+To monitor clusters in real time, use the performance metrics on the cluster [Metrics](../monitor-metrics/) tab.
 
 ## Features
 
@@ -88,7 +88,7 @@ When you receive a cluster alert, the first step is to review the chart for the 
 | [CPU Utilization](#fix-cpu-alerts) | CPU Usage metric |
 | [Autoscaling](#fix-autoscaling-alerts) | Go to the cluster [Autoscaling](../../cloud-clusters/autoscaling/#monitor-autoscaling) settings |
 
-You can view metrics on the cluster **Performance** tab. Refer to [Performance Metrics](../monitor-metrics/).
+You can view metrics on the cluster **Monitoring** tab. Refer to [Metrics](../monitor-metrics/).
 
 {{< note title="Note" >}}
 

@@ -15,6 +15,8 @@
 
 #include <functional>
 
+#include "yb/common/hybrid_time.h"
+
 #include "yb/storage/storage_fwd.h"
 
 #include "yb/util/env.h"
@@ -66,5 +68,13 @@ Result<bool> VectorLSMMetadataModifyChunkFrontiers(
     const std::function<storage::UserFrontiersPtr()>& frontiers_factory,
     const std::function<void(storage::UserFrontiers&)>& modify,
     const storage::UserFrontiers& added_chunk_frontiers);
+
+// Sets VectorLSMChunkPB::hybrid_time_filter of every chunk with a file of the vector LSM stored in
+// dir, which is not open, unless it is lower already: for a snapshot, or a restore to a time, whose
+// storage is from a later point. Like VectorLSMMetadataModifyChunkFrontiers it writes a new
+// manifest file and leaves the chunk files, which can be hard links, as they are, does nothing if
+// dir does not exist, and returns false, after logging why, if the manifest could not be loaded.
+Result<bool> VectorLSMSetHybridTimeFilter(
+    Env* env, const std::string& dir, HybridTime hybrid_time_filter);
 
 }  // namespace yb::vector_index

@@ -28,6 +28,7 @@
 #include "yb/util/debug-util.h"
 #include "yb/util/env_util.h"
 #include "yb/util/logging.h"
+#include "yb/util/path_util.h"
 #include "yb/util/status_format.h"
 
 namespace yb::tablet {
@@ -64,6 +65,7 @@ TabletBootstrapStateManager::TabletBootstrapStateManager(
 
 Status TabletBootstrapStateManager::Init() {
   CHECK(!dir_.empty());
+  std::lock_guard lock(file_mutex_);
   if (!fs_manager_->Exists(dir_)) {
     LOG_WITH_PREFIX(INFO)
         << "Wal dir is not created, skip initializing TabletBootstrapStateManager";
@@ -116,13 +118,17 @@ Status TabletBootstrapStateManager::SaveToDisk(
                             env, path, pb,
                             pb_util::OVERWRITE, pb_util::SYNC),
                             "Failed to write bootstrap state to disk");
-  // Delete the current file and rename new file to current file.
-  if (has_file_on_disk_) {
-    RETURN_NOT_OK(env->DeleteFile(CurrentFilePath()));
+  {
+    std::lock_guard lock(file_mutex_);
+    // Delete the current file and rename new file to current file.
+    if (has_file_on_disk_) {
+      RETURN_NOT_OK(env->DeleteFile(CurrentFilePath()));
+    }
+    LOG_WITH_PREFIX(DETAIL) << "Renaming " << NewFileName() << " to " << FileName();
+    RETURN_NOT_OK(env->RenameFile(NewFilePath(), CurrentFilePath()));
+    has_file_on_disk_ = true;
+    file_op_id_ = max_replicated_op_id;
   }
-  LOG_WITH_PREFIX(DETAIL) << "Renaming " << NewFileName() << " to " << FileName();
-  RETURN_NOT_OK(env->RenameFile(NewFilePath(), CurrentFilePath()));
-  has_file_on_disk_ = true;
   RETURN_NOT_OK(env->SyncDir(dir_));
 
   RETURN_NOT_OK(raft_consensus.SetLastFlushedOpIdInRetryableRequests(max_replicated_op_id));
@@ -138,6 +144,7 @@ Status TabletBootstrapStateManager::SaveToDisk(
 }
 
 Result<consensus::TabletBootstrapStatePB> TabletBootstrapStateManager::LoadFromDisk() {
+  std::lock_guard lock(file_mutex_);
   if (!has_file_on_disk_) {
     return STATUS(NotFound, "Bootstrap state has not been flushed");
   }
@@ -147,28 +154,34 @@ Result<consensus::TabletBootstrapStatePB> TabletBootstrapStateManager::LoadFromD
       pb_util::ReadPBContainerFromPath(fs_manager()->env(), path, &pb),
       Format("Could not load bootstrap state from $0", path));
   bootstrap_state_.FromPB(pb);
+  file_op_id_ = OpId::FromPB(pb.last_op_id());
   LOG_WITH_PREFIX(INFO) << Format("Loaded tablet ($0) bootstrap state "
                       "(max_replicated_op_id_=$1) from $2",
                       tablet_id_, pb.last_op_id(), path);
   return pb;
 }
 
-Status TabletBootstrapStateManager::CopyTo(const std::string& dest_path) {
-  if (!has_file_on_disk_) {
-    return STATUS_FORMAT(NotFound, "Bootstrap state has not been flushed");
-  }
+Result<OpId> TabletBootstrapStateManager::CopyTo(const std::string& dest_path) {
   auto* env = fs_manager()->env();
-  auto path = CurrentFilePath();
   auto dest_path_tmp = pb_util::MakeTempPath(dest_path);
-  LOG_WITH_PREFIX(INFO) << "Copying bootstrap state from " << path << " to " << dest_path;
-  DCHECK(fs_manager()->Exists(path));
+  OpId op_id;
+  {
+    std::lock_guard lock(file_mutex_);
+    if (!has_file_on_disk_) {
+      return STATUS_FORMAT(NotFound, "Bootstrap state has not been flushed");
+    }
+    auto path = CurrentFilePath();
+    LOG_WITH_PREFIX(INFO) << "Copying bootstrap state from " << path << " to " << dest_path;
+    DCHECK(fs_manager()->Exists(path));
 
-  WritableFileOptions options;
-  options.sync_on_close = true;
-  RETURN_NOT_OK(env_util::CopyFile(
-      fs_manager()->env(), path, dest_path_tmp, options));
+    WritableFileOptions options;
+    options.sync_on_close = true;
+    RETURN_NOT_OK(env_util::CopyFile(env, path, dest_path_tmp, options));
+    op_id = file_op_id_;
+  }
   RETURN_NOT_OK(env->RenameFile(dest_path_tmp, dest_path));
-  return env->SyncDir(dir_);
+  RETURN_NOT_OK(env->SyncDir(DirName(dest_path)));
+  return op_id;
 }
 
 Status TabletBootstrapStateManager::DoInit() {

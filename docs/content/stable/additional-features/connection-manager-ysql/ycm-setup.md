@@ -119,7 +119,7 @@ The following table describes YB-TServer flags related to YSQL Connection Manage
 | ysql_conn_mgr_use_auth_backend | When set to false (the default), Connection Manager uses an authentication passthrough mechanism, where backends from a pool of "control backends" are reused for all authentication requests, which reduces new connection acquisition latency. When set to true ("auth backend mode"), each incoming authentication request is handled by a freshly spawned postgres backend. Contact {{% support-general %}} before attempting to change this flag. The default is the same for all deployment types, including YugabyteDB Anywhere and YugabyteDB Aeon, unless an administrator sets it explicitly.<br>Default: false |
 | ysql_enable_read_request_cache_for_connection_auth | Uses the YB-TServer response cache during connection authentication to prefetch authorization catalog metadata (for example, role and database ACL information), reducing YB-Master RPC overhead and improving connection acquisition latency when YSQL Connection Manager is enabled. Requires [ysql_enable_read_request_caching](../../../reference/configuration/yb-tserver/#ysql-enable-read-request-caching) which is enabled by default. Not supported when login profiles are enabled ([ysql_enable_profile](../../../reference/configuration/yb-tserver/#ysql-enable-profile)). Auth cache entries are refreshed according to `pg_cache_response_trust_auth_lifetime_limit_ms` (default is 60000 ms) and when the catalog version increments.<br>Default: false. |
 | pg_cache_response_trust_auth_lifetime_limit_ms | Maximum age (in milliseconds) for reusing auth cache entries when ysql_enable_read_request_cache_for_connection_auth is enabled. After this limit, the next authentication request refreshes the cache instead of serving stale data. Auth changes usually take effect sooner via catalog invalidation.<br>Default: 60000. |
-| ysql_conn_mgr_auth_msg_timeout | Maximum time (in milliseconds) to wait for each startup and authentication message from a client. Applied individually to the TLS handshake, startup packet, and each auth packet; the connection is closed if exceeded.<br>Default: 15000. |
+| ysql_conn_mgr_auth_msg_timeout | Maximum time (in milliseconds) a client has to log in, counted from when YSQL Connection Manager accepts its connection. The client's TLS handshake, startup packet, and authentication messages must all arrive within this time, or the connection is closed. Similar to the PostgreSQL `authentication_timeout` parameter.<br>Default: 60000. |
 | ysql_conn_mgr_readahead_buffer_size | Size of the per-connection buffer (in bytes) used for IO read-ahead operations in YSQL Connection Manager.<br>Default: 8192 |
 | ysql_conn_mgr_tcp_keepalive | TCP keepalive time (in seconds) in YSQL Connection Manager. Set to zero to disable keepalive.<br>Default: 15 |
 | ysql_conn_mgr_tcp_keepalive_keep_interval | TCP keepalive interval (in seconds) in YSQL Connection Manager. Only applicable if 'ysql_conn_mgr_tcp_keepalive' is enabled.<br>Default: 75 |
@@ -257,16 +257,20 @@ When using YSQL Connection Manager, sticky connections can form in the following
 - Creating TEMP tables.
 - Declaring a CURSOR using the WITH HOLD attribute.
 - Using a PREPARE query (not to be confused with protocol-level preparation of statements).
+- Running [LISTEN](../../../api/ysql/the-sql-language/statements/cmd_listen_notify/).
+- Calling the `hll_set_max_sparse()` function of the `hll` extension.
+- Calling the `hll_set_defaults()` function of the `hll` extension (v2026.1.4.0 and later).
 - Superuser connections; if you want superuser connections to not be sticky, set the `ysql_conn_mgr_superuser_sticky` flag to false.
 - Using a SEQUENCE with `ysql_conn_mgr_sequence_support_mode` set to `session`. (Other values for this flag provide lesser support without stickiness.)
 - Replication connections.
-- Setting the following configuration parameters during the session:
+- Setting the following configuration parameters during the session or in the connection's startup parameters:
   - `session_authorization`
   - `role`
   - `default_tablespace`
   - `temp_tablespaces`
   - Any string-type variables of extensions
   - `yb_read_after_commit_visibility`
+  - `default_table_access_method` and `default_text_search_config` (v2026.1.4.0 and later)
 
 ## ALTER ROLE SET and ALTER DATABASE SET commands
 
@@ -304,7 +308,7 @@ Independent of the adoption strategy, the `ysql_conn_mgr_alter_guc_stale_backend
 - With `ysql_conn_mgr_sequence_support_mode` set to `pooled_with_curval_lastval`, after your queries move to a different backend, `currval` and `lastval` fail with a "not yet defined in this session" error, even if you called `nextval` earlier in the session. {{<issue 36294>}}
 - If `ysql_conn_mgr_sequence_support_mode` is set to `pooled_with_currval_lastval` (the spelling used in some release notes), YSQL Connection Manager behaves as with `pooled_with_curval_lastval`, except that on a backend that hasn't called `nextval`, `currval` returns the sequence's start value and `lastval` returns 0 instead of failing. {{<issue 36297>}}
 - With `ysql_conn_mgr_sequence_support_mode` set to `pooled_without_curval_lastval` or `pooled_with_curval_lastval` and `ysql_sequence_cache_method` set to `connection`, `nextval` can return values from a range that a backend cached before the sequence was reset by `setval`, ALTER SEQUENCE ... RESTART, or TRUNCATE ... RESTART IDENTITY, even in the session that made the change. {{<issue 36296>}}
-- With `ysql_conn_mgr_sequence_support_mode` set to `session`, the connection doesn't become sticky when `nextval` is called in a transaction that rolls back, or, with `ysql_sequence_cache_method` set to `connection`, when `nextval` returns a value from a range that the backend cached for an earlier session. A later `currval` or `lastval` in the same session can then run on a different backend and fail with a "not yet defined in this session" error, and the session's `nextval` values can go backwards. {{<issue 36295>}}
+- Before v2026.1.4.0, with `ysql_conn_mgr_sequence_support_mode` set to `session`, the connection doesn't become sticky when `nextval` is called in a transaction that rolls back, or, with `ysql_sequence_cache_method` set to `connection`, when `nextval` returns a value from a range that the backend cached for an earlier session. A later `currval` or `lastval` in the same session can then run on a different backend and fail with a "not yet defined in this session" error, and the session's `nextval` values can go backwards. {{<issue 36295>}}
 - YSQL Connection Manager does not yet support IPv6 connections. {{<issue 24765>}}
 - Currently, [auth-method](../../../secure/authentication/host-based-authentication/#auth-method) `cert` is not supported for host-based authentication. {{<issue 20658>}}
 - For clients connected through YSQL Connection Manager, `pg_stat_ssl` shows `ssl` as `false` and `version`, `cipher`, `bits`, `client_dn`, `client_serial`, and `issuer_dn` as `NULL`, even when the client connects using TLS. {{<issue 32704>}}

@@ -458,6 +458,7 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
       }
       other->metadata_.pg_txn_start_us = metadata_.pg_txn_start_us;
       other->SetOriginationInfo(origination_info_);
+      other->SetYsqlLeaseEpoch(ysql_lease_epoch_);
       state_.store(TransactionState::kAborted, std::memory_order_release);
     }
     DoAbort(TransactionRpcDeadline(), transaction);
@@ -1551,6 +1552,11 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     return origination_info_;
   }
 
+  void SetYsqlLeaseEpoch(uint64_t ysql_lease_epoch) EXCLUDES(mutex_) {
+    std::lock_guard lock(mutex_);
+    ysql_lease_epoch_ = ysql_lease_epoch;
+  }
+
   void RemoteAbortCallback(std::function<void(void)> callback) {
     std::lock_guard lock(mutex_);
     remote_abort_callback_ = std::move(callback);
@@ -1744,6 +1750,11 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     }
     if (origination_info_.IsSet()) {
       origination_info_.ToPB(state.mutable_origination_info());
+    }
+    if (ysql_lease_epoch_ && !seal_only) {
+      auto& stamp = *state.mutable_ysql_lease_stamp();
+      stamp.set_host_uuid(manager_->client()->proxy_uuid());
+      stamp.set_lease_epoch(ysql_lease_epoch_);
     }
     for (const auto& tablet : tablets_) {
       // If tablet does not have metadata it should not participate in commit.
@@ -2690,7 +2701,8 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
         manager_->client(),
         &request,
         [this, transaction = std::move(transaction), id, tablet_id, participant_tablet,
-         request_template](const Status& status, auto&&...) mutable {
+         request_template](const Status& status, const auto& req, const auto& resp) mutable {
+          UpdateClock(resp, manager_);
           UpdateTransactionPromotingDone(
               std::move(transaction), id, tablet_id, participant_tablet, status);
         });
@@ -2973,6 +2985,9 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
   uint32_t origin_id_ GUARDED_BY(mutex_) = 0;
 
   OriginationInfo origination_info_ GUARDED_BY(mutex_);
+  // YSQL lease epoch of the PG client session that owns this transaction, 0 if none.  Stamped on
+  // the commit (see YsqlLeaseStampPB).
+  uint64_t ysql_lease_epoch_ GUARDED_BY(mutex_) = 0;
 
   std::function<void(void)> remote_abort_callback_ GUARDED_BY(mutex_);
   std::function<void(TabletId)> promotion_callback_ GUARDED_BY(mutex_);
@@ -3188,6 +3203,10 @@ void YBTransaction::SetOriginationInfo(const OriginationInfo& origination_info) 
 
 OriginationInfo YBTransaction::GetOriginationInfo() const {
   return impl_->GetOriginationInfo();
+}
+
+void YBTransaction::SetYsqlLeaseEpoch(uint64_t ysql_lease_epoch) {
+  impl_->SetYsqlLeaseEpoch(ysql_lease_epoch);
 }
 
 void YBTransaction::IncreaseMutationCounts(

@@ -56,6 +56,7 @@ DECLARE_bool(vector_index_no_deletions_skip_filter_check);
 DECLARE_bool(vector_index_store_payload);
 DECLARE_bool(TEST_simulate_abrupt_server_restart);
 DECLARE_int32(bytes_durable_wal_write_mb);
+DECLARE_int32(db_block_cache_num_shard_bits);
 DECLARE_int32(heartbeat_interval_ms);
 DECLARE_int32(interval_durable_wal_write_ms);
 DECLARE_int32(max_nexts_to_avoid_seek);
@@ -323,11 +324,11 @@ TEST_P(PgVectorIndexSingleServerTest, SnapshotReadWithConcurrentDelete) {
   ASSERT_OK(read_conn.CommitTransaction());
 }
 
-// Reproduces the "Vector not found" flake from PgVectorIndexTest.SnapshotSchedule by interleaving a
-// committed DELETE's reverse-mapping apply with a vector search: sync points gate the apply to run
-// after the filter reads the live mapping (HandleApplying waits for Search:AfterFilter) and let the
-// query resolve only after it commits (Search:BeforeResolve waits for ApplyIntentsDone). A single
-// tablet server keeps each sync point mapped to one tablet.
+// Reproduces the "Vector not found" flake from PgVectorIndexSnapshotTest.SnapshotSchedule by
+// interleaving a committed DELETE's reverse-mapping apply with a vector search: sync points gate
+// the apply to run after the filter reads the live mapping (HandleApplying waits for
+// Search:AfterFilter) and let the query resolve only after it commits (Search:BeforeResolve waits
+// for ApplyIntentsDone). A single tablet server keeps each sync point mapped to one tablet.
 TEST_P(PgVectorIndexSingleServerTest, ConcurrentDeleteApplyDuringSearch) {
   constexpr size_t kNumRows = 64;
   constexpr size_t kQueryLimit = 10;
@@ -1294,6 +1295,9 @@ class PgVectorIndexSmallBlockCacheTest
     // db_block_cache_size_bytes is read once when the shared block cache is built during cluster
     // startup, so unlike the other flags this test tweaks it cannot be set from the test body.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_block_cache_size_bytes) = kBlockCacheBytes;
+    // On a machine with many CPUs the cache has hundreds of shards; each holds only a few blocks
+    // and does not fill.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_block_cache_num_shard_bits) = 4;
     Base::SetUp();
   }
 };

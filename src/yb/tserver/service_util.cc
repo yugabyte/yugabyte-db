@@ -14,6 +14,7 @@
 #include "yb/tserver/service_util.h"
 #include <utility>
 
+#include "yb/common/common.messages.h"
 #include "yb/common/wire_protocol.h"
 
 #include "yb/consensus/consensus.h"
@@ -26,6 +27,7 @@
 #include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_metrics.h"
 #include "yb/tserver/tablet_server_interface.h"
+#include "yb/tserver/ts_local_lock_manager.h"
 #include "yb/tserver/tserver_error.h"
 #include "yb/tserver/tserver_types.messages.h"
 
@@ -65,6 +67,13 @@ DEFINE_RUNTIME_uint64(min_rejection_delay_ms, 100,
 
 DEFINE_RUNTIME_uint64(max_rejection_delay_ms, 5000,
     "Maximal delay for rejected write to be retried in milliseconds.");
+
+DEFINE_RUNTIME_bool(ysql_lease_reject_stale_ops, true,
+    "Whether a TServer refuses a YSQL read, write or commit issued by a PG session whose YSQL "
+    "lease epoch master has since revoked, or while the TServer's own YSQL lease is not live. "
+    "Applies to the TServer hosting the PG session, before it sends the op, and to the TServer "
+    "serving it.");
+TAG_FLAG(ysql_lease_reject_stale_ops, advanced);
 
 DECLARE_int32(memory_limit_warn_threshold_percentage);
 
@@ -145,13 +154,17 @@ Result<int64_t> LeaderTerm(const tablet::TabletPeer& tablet_peer) {
     }
     return STATUS(Aborted, "Tablet peer was closed");
   }
-  auto& consensus = consensus_result.get();
-  auto leader_state = consensus->GetLeaderState();
+  return LeaderTerm(tablet_peer, **consensus_result);
+}
+
+Result<int64_t> LeaderTerm(
+    const tablet::TabletPeer& tablet_peer, const consensus::Consensus& consensus) {
+  auto leader_state = consensus.GetLeaderState();
 
   VLOG(1) << Format(
       "Check for tablet $0 peer $1. Peer role is $2. Leader status is $3.",
       tablet_peer.tablet_id(), tablet_peer.permanent_uuid(),
-      consensus->role(), std::to_underlying(leader_state.status));
+      consensus.role(), std::to_underlying(leader_state.status));
 
   if (!leader_state.ok()) {
     typedef consensus::LeaderStatus LeaderStatus;
@@ -217,14 +230,23 @@ Status LeaderTabletPeer::FillTerm() {
   return Status::OK();
 }
 
-Status CheckPeerIsReady(
-    const tablet::TabletPeer& tablet_peer, AllowSplitTablet allow_split_tablet) {
+namespace {
+
+Result<consensus::ConsensusPtr> GetConsensusIfRunning(
+    const tablet::TabletPeer& tablet_peer) {
   auto consensus_result = tablet_peer.GetConsensus();
   if (!consensus_result) {
     return consensus_result.status().CloneAndAddErrorCode(
         TabletServerError(TabletServerErrorPB::TABLET_NOT_RUNNING));
   }
+  return std::move(*consensus_result);
+}
 
+// Checks if the peer, whose consensus the caller has already fetched, is ready for servicing IOs.
+// allow_split_tablet specifies whether to reject requests to tablets which have been already
+// split.
+Status CheckPeerIsReady(
+    const tablet::TabletPeer& tablet_peer, AllowSplitTablet allow_split_tablet) {
   Status s = tablet_peer.CheckRunning();
   if (!s.ok()) {
     return s.CloneAndAddErrorCode(TabletServerError(TabletServerErrorPB::TABLET_NOT_RUNNING));
@@ -251,27 +273,11 @@ Status CheckPeerIsReady(
   return Status::OK();
 }
 
-
-Status CheckPeerIsLeader(const tablet::TabletPeer& tablet_peer) {
-  return ResultToStatus(LeaderTerm(tablet_peer));
-}
+} // namespace
 
 bool IsErrorCodeNotTheLeader(const Status& status) {
   auto code = TabletServerError::FromStatus(status);
   return code && code.value() == TabletServerErrorPB::NOT_THE_LEADER;
-}
-
-std::shared_ptr<TabletConsensusInfoPB> GetTabletConsensusInfoFromTabletPeer(
-    const tablet::TabletPeerPtr& peer) {
-  if (auto consensus = peer->GetRaftConsensus()) {
-    std::shared_ptr<TabletConsensusInfoPB> tablet_consensus_info =
-        std::make_shared<TabletConsensusInfoPB>();
-    tablet_consensus_info->set_tablet_id(peer->tablet_id());
-    *(tablet_consensus_info->mutable_consensus_state()) =
-        consensus.get()->GetConsensusStateFromCache();
-    return tablet_consensus_info;
-  }
-  return nullptr;
 }
 
 Result<TabletPeerTablet> LookupTabletPeer(
@@ -319,6 +325,8 @@ Result<std::shared_ptr<tablet::AbstractTablet>> GetTablet(
     tablet_peer = std::move(tablet_peer_result.tablet_peer);
     tablet_ptr = std::move(tablet_peer_result.tablet);
   }
+  // Fetched once for both checks: each fetch updates the consensus refcount shared by all reads.
+  auto consensus = VERIFY_RESULT(GetConsensusIfRunning(*tablet_peer));
   RETURN_NOT_OK(CheckPeerIsReady(*tablet_peer, allow_split_tablet));
 
   // Check for leader only in strong consistency level.
@@ -327,7 +335,7 @@ Result<std::shared_ptr<tablet::AbstractTablet>> GetTablet(
       LOG(FATAL) << "--TEST_assert_reads_from_follower_rejected_because_of_staleness is true but "
                     "consistency level is invalid: YBConsistencyLevel::STRONG";
     }
-    auto status = CheckPeerIsLeader(*tablet_peer);
+    auto status = ResultToStatus(LeaderTerm(*tablet_peer, *consensus));
     if (!status.ok()) {
       if (IsErrorCodeNotTheLeader(status)) {
         FillTabletConsensusInfo(resp, tablet_id, tablet_peer);
@@ -335,7 +343,7 @@ Result<std::shared_ptr<tablet::AbstractTablet>> GetTablet(
       return status;
     }
   } else {
-    auto s = CheckPeerIsLeader(*tablet_peer.get());
+    auto s = ResultToStatus(LeaderTerm(*tablet_peer, *consensus));
     // Peer is not the leader, so check that the time since it last heard from the leader is less
     // than FLAGS_max_stale_read_bound_time_ms.
     if (PREDICT_FALSE(!s.ok())) {
@@ -399,6 +407,54 @@ Status RejectWrite(
   YB_LOG_EVERY_N_SECS(WARNING, 1)
       << "T " << tablet_peer->tablet_id() << " P " << tablet_peer->permanent_uuid()
       << ": Rejecting Write request, " << status;
+  return status;
+}
+
+Status CheckYsqlLeaseStamp(const TabletServerIf& server, const LWYsqlLeaseStampPB& stamp) {
+  if (!FLAGS_ysql_lease_reject_stale_ops || stamp.host_uuid().empty()) {
+    return Status::OK();
+  }
+  // Lease epoch floors only exist with object locking, which gives the TServer a lock manager.
+  // Without it there is nothing to fence, and ops are served as before, whatever the lease state.
+  auto lock_manager = server.ts_local_lock_manager();
+  if (!lock_manager) {
+    return Status::OK();
+  }
+  // Fails only when this server has no YSQL lease at all: always on master, and on a TServer with
+  // the lease disabled.
+  auto lease_info = server.GetYSQLLeaseInfo();
+  if (!lease_info.ok()) {
+    return Status::OK();
+  }
+  // The first two refusals are retryable: the client retries ServiceUnavailable as if this TServer
+  // were no longer the leader, so the op succeeds once this TServer can judge it again.  Nothing
+  // moves leadership off a TServer without a live lease yet (#34671), so until then its tablets
+  // refuse YSQL ops until it regains its lease.
+  Status status;
+  if (!lease_info->IsLiveNow()) {
+    status = STATUS_EC_FORMAT(
+        ServiceUnavailable, TabletServerError(TabletServerErrorPB::INVALID_YSQL_LEASE),
+        "Tablet server $0 does not have a live YSQL lease", server.permanent_uuid());
+  } else if (lock_manager->IsShutdownInProgress() || !lock_manager->IsBootstrapped()) {
+    // A new lease is marked live in the same step that starts shutting down the old lock manager,
+    // but the replacement only gets the lease epoch floors once it is bootstrapped.  Until then the
+    // floors are stale (the old manager missed those sent while this TServer had no lease) or
+    // missing (the new one), so they cannot be trusted.
+    status = STATUS_EC_FORMAT(
+        ServiceUnavailable, TabletServerError(TabletServerErrorPB::INVALID_YSQL_LEASE),
+        "Tablet server $0 has not bootstrapped its object locks for its YSQL lease yet",
+        server.permanent_uuid());
+  } else {
+    // Not retryable: the issuing session's lease epoch was revoked, so retrying cannot succeed.
+    status = lock_manager->CheckRequestorLeaseEpoch(
+        stamp.host_uuid().ToBuffer(), stamp.lease_epoch());
+    if (!status.ok()) {
+      status = status.CloneAndAddErrorCode(
+          TabletServerError(TabletServerErrorPB::INVALID_YSQL_LEASE));
+    }
+  }
+  VLOG_IF(1, !status.ok()) << "Refusing YSQL op from " << stamp.host_uuid().ToBuffer()
+                           << " with lease epoch " << stamp.lease_epoch() << ": " << status;
   return status;
 }
 

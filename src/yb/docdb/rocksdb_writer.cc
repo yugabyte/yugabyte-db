@@ -270,24 +270,32 @@ void HandleRegularRecord(
   ++(*write_id);
 }
 
+// Calls f with each id of ids, the deleted vector ids of a batch one after another.
+template <class F>
+Status ForEachDeletedVectorId(Slice ids, const F& f) {
+  const auto id_size = vector_index::VectorId::StaticSize();
+  RSTATUS_DCHECK_EQ(
+      ids.size() % id_size, 0, Corruption,
+      Format("Wrong size of deleted vector ids: $0", ids.ToDebugHexString()));
+  for (; !ids.empty(); ids.RemovePrefix(id_size)) {
+    RETURN_NOT_OK(f(ids.Prefix(id_size)));
+  }
+  return Status::OK();
+}
+
 Status TombstoneVectorReverseMappingIds(
     rocksdb::DirectWriteHandler& handler, Slice ids, DocHybridTime write_ht) {
   if (FLAGS_TEST_vector_index_skip_reverse_mapping_write) {
     return Status::OK();
   }
-  RSTATUS_DCHECK_EQ(
-      ids.size() % vector_index::VectorId::StaticSize(), 0, Corruption,
-      Format("Wrong size of deleted vector ids: $0", ids.ToDebugHexString()));
   DocHybridTimeBuffer ht_buf;
   auto encoded_write_time = ht_buf.EncodeWithValueType(write_ht);
   char tombstone = dockv::ValueEntryTypeAsChar::kTombstone;
   Slice tombstone_value(&tombstone, 1);
-  while (!ids.empty()) {
-    auto id = ids.Prefix(vector_index::VectorId::StaticSize());
+  return ForEachDeletedVectorId(ids, [&](Slice id) -> Status {
     handler.Put(dockv::DocVectorKeyAsParts(id, encoded_write_time), {&tombstone_value, 1});
-    ids.RemovePrefix(vector_index::VectorId::StaticSize());
-  }
-  return Status::OK();
+    return Status::OK();
+  });
 }
 
 [[nodiscard]] dockv::ReadIntentTypeSets GetIntentTypesForRead(
@@ -1025,6 +1033,9 @@ Status ApplyIntentsContext::DeleteVectorIds(
     RETURN_NOT_OK(TombstoneVectorReverseMappingIds(
         handler, ids, DocHybridTime(commit_ht_, write_id_)));
   }
+  if (vector_indexes_updater_) {
+    RETURN_NOT_OK(vector_indexes_updater_->DeleteVectors(ids, commit_ht_, commit_ht_));
+  }
   frontiers_.Largest().SetHasVectorDeletion();
   return Status::OK();
 }
@@ -1359,6 +1370,12 @@ Result<bool> NonTransactionalBatchWriter::PrepareApplyExternalIntentsBatch(
           regular_write_handler, input_value,
           DocHybridTime(apply_data.commit_ht, apply_data.write_id)));
     }
+    if (vector_indexes_updater_) {
+      // apply_data.commit_ht is the commit time at the source, which can be below the deletions
+      // cutoff of a compaction done already, see VectorLSMOptions::deletions_cutoff.
+      RETURN_NOT_OK(vector_indexes_updater_->DeleteVectors(
+          input_value, apply_data.commit_ht, batch_hybrid_time_));
+    }
     frontiers_.Largest().SetHasVectorDeletion();
   }
 
@@ -1522,10 +1539,11 @@ Status NonTransactionalBatchWriter::Apply(rocksdb::DirectWriteHandler& handler) 
   // See ApplyIntentsContext::Complete.
   FlushSchemaVersion();
   if (vector_indexes_updater_) {
+    // On an xCluster target write_hybrid_time_ is the time of the source, like the external
+    // intents commit time above.
+    RETURN_NOT_OK(vector_indexes_updater_->DeleteVectors(
+        Slice(put_batch_.delete_vector_ids()), write_hybrid_time_, batch_hybrid_time_));
     RETURN_NOT_OK(vector_indexes_updater_->Complete());
-    // The indexes copied the vectors, so do not keep them while the op waits for its intents DB
-    // write.
-    vector_indexes_updater_.reset();
   }
 
   if (put_batch_.has_delete_vector_ids()) {
@@ -1707,7 +1725,7 @@ Status VectorIndexesUpdater::Feed(
         column_id = VERIFY_RESULT(ColumnId::Decode(&column_id_slice));
         auto ybctid = key.Prefix(sizes.doc_key_size).WithoutPrefix(sizes.prefix_size);
         DocVectorIndex::ApplyReverseEntry(
-            handler, ybctid, value, write_time_,
+            handler, ybctid, dockv::EncodedDocVectorValue::FromSlice(value).id, write_time_,
             column_id, key.Prefix(sizes.prefix_size));
         need_reverse_entry = false; // Apply only once, not during vector index processing.
       }
@@ -1728,17 +1746,12 @@ Status VectorIndexesUpdater::Feed(
             auto ybctid = key.Prefix(sizes.doc_key_size).WithoutPrefix(
                 vector_index.indexed_table_key_prefix().size());
             if (ApplyToVectorIndex(i)) {
-              auto& batch = batches_[i];
-              batch.should_apply = true;
-              batch.entries.push_back(DocVectorIndexInsertEntry {
-                .value = ValueBuffer(value.WithoutPrefix(1)),
-                .ybctid = KeyBuffer(ybctid),
-              });
+              RETURN_NOT_OK(Batch(i).Add(value.WithoutPrefix(1), ybctid, write_time_));
             }
             if (need_reverse_entry &&
                 VERIFY_RESULT(TableWritesVectorReverseMapping(key.Prefix(sizes.prefix_size)))) {
               DocVectorIndex::ApplyReverseEntry(
-                  handler, ybctid, value, write_time_);
+                  handler, ybctid, dockv::EncodedDocVectorValue::FromSlice(value).id, write_time_);
               need_reverse_entry = false; // Apply only once, not for every vector index.
             }
           }
@@ -1837,7 +1850,7 @@ Status VectorIndexesUpdater::FeedPackedRowTableOwnedReverseMapping(
     if (!is_null && apply_to_storages_.TestRegularDB() &&
         VERIFY_RESULT(TableWritesVectorReverseMapping(table_key_prefix))) {
       DocVectorIndex::ApplyReverseEntry(
-          handler, ybctid, *column_value, write_time_,
+          handler, ybctid, dockv::EncodedDocVectorValue::FromSlice(*column_value).id, write_time_,
           column_id, table_key_prefix);
     }
 
@@ -1851,13 +1864,10 @@ Status VectorIndexesUpdater::FeedPackedRowTableOwnedReverseMapping(
           table_key_prefix == vector_index.indexed_table_key_prefix() &&
           IntentApplyShouldUpdateVectorIndex(vector_index, write_time_.hybrid_time()) &&
           ApplyToVectorIndex(index_idx)) {
-        auto& batch = batches_[index_idx];
-        batch.should_apply = true;
+        auto& batch = Batch(index_idx);
         if (!is_null) {
-          batch.entries.push_back(DocVectorIndexInsertEntry {
-            .value = ValueBuffer(column_value->WithoutPrefix(kValuePrefixToStrip)),
-            .ybctid = KeyBuffer(ybctid),
-          });
+          RETURN_NOT_OK(batch.Add(
+              column_value->WithoutPrefix(kValuePrefixToStrip), ybctid, write_time_));
         }
       }
     }
@@ -1889,19 +1899,15 @@ Status VectorIndexesUpdater::FeedPackedRowLegacyVectorIndexes(
       prev_index_column_id = vector_index.column_id();
       column_value = decoder.FetchValue(prev_index_column_id);
     }
-    if (ApplyToVectorIndex(i)) {
-      batches_[i].should_apply = true;
-    }
+    auto* batch = ApplyToVectorIndex(i) ? &Batch(i) : nullptr;
     if (column_value.IsNull()) {
       VLOG_WITH_FUNC(3) << "Ignoring null vector value, key: '" << key.ToDebugHexString() << "'";
       continue;
     }
 
-    if (ApplyToVectorIndex(i)) {
-      batches_[i].entries.push_back(DocVectorIndexInsertEntry {
-        .value = ValueBuffer(column_value->WithoutPrefix(kValuePrefixToStrip)),
-        .ybctid = KeyBuffer(ybctid),
-      });
+    if (batch) {
+      RETURN_NOT_OK(batch->Add(
+          column_value->WithoutPrefix(kValuePrefixToStrip), ybctid, write_time_));
     }
 
     if (apply_to_storages_.TestRegularDB() &&
@@ -1911,11 +1917,36 @@ Status VectorIndexesUpdater::FeedPackedRowLegacyVectorIndexes(
           std::max(columns_added_to_vector_index.size(), column_index + 1));
       if (!columns_added_to_vector_index.test_set(column_index)) {
         DocVectorIndex::ApplyReverseEntry(
-            handler, ybctid, *column_value, write_time_);
+            handler, ybctid, dockv::EncodedDocVectorValue::FromSlice(*column_value).id,
+            write_time_);
       }
     }
   }
 
+  return Status::OK();
+}
+
+Status VectorIndexesUpdater::DeleteVectors(
+    Slice ids, HybridTime write_ht, HybridTime deletion_ht) {
+  if (!indexes_ || ids.empty()) {
+    return Status::OK();
+  }
+  for (size_t i = 0; i != indexes_->size(); ++i) {
+    const auto& vector_index = *(*indexes_)[i];
+    if (vector_index.HasReverseMapping() || !ApplyToVectorIndex(i) ||
+        !IntentApplyShouldUpdateVectorIndex(vector_index, write_ht)) {
+      continue;
+    }
+    Batch(i);
+    auto& deletions = batches_[i].deletions;
+    RETURN_NOT_OK(ForEachDeletedVectorId(ids, [&deletions, deletion_ht](Slice id) -> Status {
+      deletions.push_back(vector_index::VectorLSMDeletion {
+        .vector_id = VERIFY_RESULT(vector_index::FullyDecodeVectorId(id)),
+        .hybrid_time = deletion_ht,
+      });
+      return Status::OK();
+    }));
+  }
   return Status::OK();
 }
 
@@ -1941,17 +1972,28 @@ Status VectorIndexesUpdater::Complete() {
     // Bootstrap replays an op into the index until the index flushes it, and decodes its rows with
     // their schema packings. So insert even when all vectors are NULL: the frontiers keep the
     // schema versions, and so the packings.
-    const auto& batch = batches_[i];
-    if (batch.should_apply) {
+    auto& batch = batches_[i];
+    if (batch.insert_batch) {
       InsertOptions options = {
         .frontiers = &frontiers_,
         .reservation_mode = rocksdb::Cache::ReservationMode::kAlways,
         .chunk_holds = &chunk_holds_,
+        .deletions = batch.deletions,
+        .source_write_times = xcluster_target_,
       };
-      RETURN_NOT_OK((*indexes_)[i]->Insert(batch.entries, options));
+      RETURN_NOT_OK((*indexes_)[i]->Insert(std::move(*batch.insert_batch), options));
+      batch = IndexBatch();
     }
   }
   return Status::OK();
+}
+
+DocVectorIndexInsertBatch& VectorIndexesUpdater::Batch(size_t index) {
+  auto& batch = batches_[index].insert_batch;
+  if (!batch) {
+    batch = (*indexes_)[index]->CreateInsertBatch();
+  }
+  return *batch;
 }
 
 } // namespace yb::docdb
