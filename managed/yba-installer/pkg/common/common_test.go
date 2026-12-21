@@ -144,3 +144,43 @@ func TestEnsureGeneratedPasswordKeepsAnExistingValue(t *testing.T) {
 		t.Fatalf("got %q, want the stored value", got)
 	}
 }
+
+// Upgrade records its version this way, so an older YBA cannot later start on the migrated data.
+func TestCheckOrCreateDataVersionFile(t *testing.T) {
+	viper.Set("installRoot", t.TempDir())
+	t.Cleanup(func() { viper.Set("installRoot", "") })
+	if err := os.MkdirAll(GetDataRoot(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	read := func() string {
+		buf, err := os.ReadFile(DataVersionFile())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(buf)
+	}
+
+	Version = "2.17.1.0-b9"
+	if err := CheckOrCreateDataVersionFile(); err != nil {
+		t.Fatalf("missing file: %s", err)
+	}
+	if got := read(); got != "2.17.1.0-b9" {
+		t.Fatalf("missing file: got %q, want the running version", got)
+	}
+
+	Version = "2.17.1.0-b100"
+	if err := CheckOrCreateDataVersionFile(); err != nil {
+		t.Fatalf("newer version: %s", err)
+	}
+	if got := read(); got != "2.17.1.0-b100" {
+		t.Fatalf("newer version: got %q, want it recorded", got)
+	}
+
+	Version = "2.17.1.0-b9"
+	if err := CheckOrCreateDataVersionFile(); err == nil {
+		t.Fatal("older version: got no error, want a refusal")
+	}
+	if got := read(); got != "2.17.1.0-b100" {
+		t.Fatalf("older version: got %q, want the file unchanged", got)
+	}
+}

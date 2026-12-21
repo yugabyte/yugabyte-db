@@ -355,6 +355,13 @@ func upgradeCmd() *cobra.Command {
 			// The upgrade can no longer roll back, so the previous version's packages are not needed.
 			common.PruneNodeAgentPackages(nodeAgentReleasesDir(), state.Version)
 			common.PostUpgrade()
+			// The new version has migrated the data, so record it. A later install --without-data of an
+			// older version on this data then fails at start instead of running against it.
+			if err := common.CheckOrCreateDataVersionFile(); err != nil {
+				log.Fatal(fmt.Sprintf("Upgrade completed, but recording version %s in %s failed: %s. "+
+					"Write %s to that file, or an older YBA can start on this data.",
+					ybactl.Version, common.DataVersionFile(), err.Error(), ybactl.Version))
+			}
 		},
 	}
 
