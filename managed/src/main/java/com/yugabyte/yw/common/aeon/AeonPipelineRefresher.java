@@ -1,0 +1,143 @@
+// Copyright (c) YugabyteDB, Inc.
+
+package com.yugabyte.yw.common.aeon;
+
+import com.google.common.annotations.VisibleForTesting;
+import com.yugabyte.yw.commissioner.Commissioner;
+import com.yugabyte.yw.commissioner.Common.CloudType;
+import com.yugabyte.yw.commissioner.tasks.RegisterUniverseWithPACollector;
+import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
+import com.yugabyte.yw.common.pa.PaRegistrationMode;
+import com.yugabyte.yw.models.AeonIntegration;
+import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.CustomerTask;
+import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
+import com.yugabyte.yw.models.helpers.TaskType;
+import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import javax.inject.Inject;
+import javax.inject.Singleton;
+import lombok.extern.slf4j.Slf4j;
+
+/**
+ * Brings the universes' own collectors up to date with their Aeon integration: once its key is
+ * rotated or its scrape interval edited, a universe whose VM collectors run the Aeon pipeline with
+ * the old ones is registered again, which writes them anew. The PA sync loop calls it once a tick
+ * for every integration, on the HA leader.
+ */
+@Singleton
+@Slf4j
+public class AeonPipelineRefresher {
+
+  /** How long a universe's refresh is left to finish, or fail, before another is submitted. */
+  static final Duration RETRY_AFTER = Duration.ofMinutes(15);
+
+  private final Commissioner commissioner;
+  private final OtelCollectorConfigGenerator generator;
+  private final AeonIntegrationService aeonIntegrationService;
+  private final Clock clock;
+
+  private final Map<UUID, Instant> lastSubmitted = new ConcurrentHashMap<>();
+
+  @Inject
+  public AeonPipelineRefresher(
+      Commissioner commissioner,
+      OtelCollectorConfigGenerator generator,
+      AeonIntegrationService aeonIntegrationService) {
+    this(commissioner, generator, aeonIntegrationService, Clock.systemUTC());
+  }
+
+  @VisibleForTesting
+  AeonPipelineRefresher(
+      Commissioner commissioner,
+      OtelCollectorConfigGenerator generator,
+      AeonIntegrationService aeonIntegrationService,
+      Clock clock) {
+    this.commissioner = commissioner;
+    this.generator = generator;
+    this.aeonIntegrationService = aeonIntegrationService;
+    this.clock = clock;
+  }
+
+  /** Submits a refresh for each universe using the integration whose collectors are behind it. */
+  public void refresh(AeonIntegration integration) {
+    for (Universe universe : aeonIntegrationService.universesUsing(integration)) {
+      if (!isBehind(universe, integration) || universe.universeIsLocked()) {
+        continue;
+      }
+      Instant now = clock.instant();
+      Instant last = lastSubmitted.get(universe.getUniverseUUID());
+      if (last != null && now.isBefore(last.plus(RETRY_AFTER))) {
+        continue;
+      }
+      try {
+        submit(universe, integration, now);
+      } catch (RuntimeException e) {
+        // Locked by a task that started since the check. The next tick tries again.
+        log.warn(
+            "Could not refresh the Aeon pipeline of universe {}", universe.getUniverseUUID(), e);
+      }
+    }
+  }
+
+  /**
+   * Whether the universe's VM collectors run the pipeline with a key or interval the integration
+   * has since replaced. Without live VM nodes there is nothing to write: Kubernetes collectors
+   * change only with their pods, and a paused universe's nodes get the current ones when they
+   * resume.
+   */
+  boolean isBehind(Universe universe, AeonIntegration integration) {
+    if (!generator.runsAeonPipeline(universe) || !hasLiveVmServers(universe)) {
+      return false;
+    }
+    UUID currentKey = integration.currentKey().map(AeonIngestKey::getId).orElse(null);
+    return !Objects.equals(currentKey, universe.getUniverseDetails().getAeonIngestKeyId())
+        || !Objects.equals(
+            integration.getMetricsScrapeIntervalSec(),
+            universe.getUniverseDetails().getPaMetricsScrapeIntervalSec());
+  }
+
+  private static boolean hasLiveVmServers(Universe universe) {
+    return universe.getNodes().stream()
+        .anyMatch(
+            n ->
+                n.state == NodeState.Live
+                    && (n.isMaster || n.isTserver)
+                    && universe.getCluster(n.placementUuid).getProviderCloudType(n)
+                        != CloudType.kubernetes);
+  }
+
+  private void submit(Universe universe, AeonIntegration integration, Instant now) {
+    Customer customer = Customer.get(universe.getCustomerId());
+    RegisterUniverseWithPACollector.Params params = new RegisterUniverseWithPACollector.Params();
+    params.setUniverseUUID(universe.getUniverseUUID());
+    params.customerUuid = customer.getUuid();
+    params.paCollectorUuid = universe.getUniverseDetails().getPaCollectorUuid();
+    params.mode = PaRegistrationMode.ONLINE;
+    params.aeonIntegrationUuid = integration.getUuid();
+    UUID taskUuid = commissioner.submit(TaskType.RegisterUniverseWithPACollector, params);
+    // The task runs from here on, whatever happens below.
+    lastSubmitted.put(universe.getUniverseUUID(), now);
+    CustomerTask.create(
+        customer,
+        universe.getUniverseUUID(),
+        taskUuid,
+        CustomerTask.TargetType.Universe,
+        CustomerTask.TaskType.RegisterWithPACollector,
+        universe.getName(),
+        "Update Aeon Metrics Export For");
+    log.info(
+        "Submitted task {} to bring the Aeon pipeline of universe {} up to date with integration"
+            + " {}",
+        taskUuid,
+        universe.getUniverseUUID(),
+        integration.getUuid());
+  }
+}

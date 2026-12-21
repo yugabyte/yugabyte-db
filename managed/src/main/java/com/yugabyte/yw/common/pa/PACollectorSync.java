@@ -7,6 +7,7 @@ import com.yugabyte.yw.common.PlatformScheduler;
 import com.yugabyte.yw.common.SwamperHelper;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.aeon.AeonIntegrationService;
+import com.yugabyte.yw.common.aeon.AeonPipelineRefresher;
 import com.yugabyte.yw.common.aeon.AeonUniverseRegistrar;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
@@ -58,6 +59,7 @@ public class PACollectorSync {
   private final PerfAdvisorEndpointService endpointService;
   private final AeonIntegrationService aeonIntegrationService;
   private final AeonUniverseRegistrar aeonUniverseRegistrar;
+  private final AeonPipelineRefresher aeonPipelineRefresher;
   private final RuntimeConfGetter confGetter;
 
   /**
@@ -124,6 +126,7 @@ public class PACollectorSync {
       PerfAdvisorEndpointService endpointService,
       AeonIntegrationService aeonIntegrationService,
       AeonUniverseRegistrar aeonUniverseRegistrar,
+      AeonPipelineRefresher aeonPipelineRefresher,
       RuntimeConfGetter confGetter) {
     this.configFactory = configFactory;
     this.perfAdvisorService = perfAdvisorService;
@@ -135,6 +138,7 @@ public class PACollectorSync {
     this.endpointService = endpointService;
     this.aeonIntegrationService = aeonIntegrationService;
     this.aeonUniverseRegistrar = aeonUniverseRegistrar;
+    this.aeonPipelineRefresher = aeonPipelineRefresher;
     this.confGetter = confGetter;
   }
 
@@ -526,6 +530,9 @@ public class PACollectorSync {
           lastSynced.keySet().removeIf(key -> key.destinationUuid().equals(uuid));
           continue;
         }
+        // The universes' own collectors get the current key and interval through a task, which
+        // later ticks see finished.
+        aeonPipelineRefresher.refresh(integration);
         // No failed push this tick means every collector using the integration has its current
         // key. Once the universes' own collectors have it too, the older ones can go.
         if (!destinationErrors.containsKey(uuid)
