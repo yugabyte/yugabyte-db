@@ -44,7 +44,7 @@ properties:
       type: string
       format: uuid
   task_uuid_list:
-    description: Include the restores these tasks run.
+    description: Include the restores whose latest task is one of these. The resource_uuid createRestore returns finds a restore whatever task ran it.
     type: array
     items:
       type: string

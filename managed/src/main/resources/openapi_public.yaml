@@ -2974,9 +2974,12 @@ paths:
             the caller's customer, or the caller's role has no backup permission on
             the universe or no read permission on the customer
         '404':
-          description: The customer has no backup with backup_uuid (as for getBackup),
-            no universe with universe_uuid, no storage configuration with storage_config_uuid,
-            or no KMS configuration with kms_config_uuid
+          description: error.code is BACKUP_NOT_FOUND when the customer has no backup
+            with backup_uuid (as for getBackup), UNIVERSE_NOT_FOUND with no universe
+            with universe_uuid, STORAGE_CONFIG_NOT_FOUND with no storage configuration
+            with storage_config_uuid, and KMS_CONFIG_NOT_FOUND with no KMS configuration
+            with kms_config_uuid; error.backup_uuid, error.universe_uuid, error.storage_config_uuid
+            or error.kms_config_uuid names it
         '409':
           description: error.code is UNIVERSE_LOCKED while a task holds the universe,
             and UPGRADE_IN_PROGRESS while its software upgrade isn't finished (error.universe_uuid);
@@ -10162,7 +10165,9 @@ components:
             type: string
             format: uuid
         task_uuid_list:
-          description: Include the restores these tasks run.
+          description: Include the restores whose latest task is one of these. The
+            resource_uuid createRestore returns finds a restore whatever task ran
+            it.
           type: array
           items:
             type: string
@@ -10262,7 +10267,8 @@ components:
           type: boolean
           readOnly: true
         task_uuid:
-          description: UUID of the task that runs the restore.
+          description: 'UUID of the latest task that ran the restore: a retry of a
+            failed restore runs it again under another task.'
           type: string
           format: uuid
           readOnly: true

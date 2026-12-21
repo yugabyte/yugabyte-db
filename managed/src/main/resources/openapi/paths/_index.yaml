@@ -2432,7 +2432,7 @@
       '401':
         description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no backup permission on the universe or no read permission on the customer'
       '404':
-        description: 'The customer has no backup with backup_uuid (as for getBackup), no universe with universe_uuid, no storage configuration with storage_config_uuid, or no KMS configuration with kms_config_uuid'
+        description: 'error.code is BACKUP_NOT_FOUND when the customer has no backup with backup_uuid (as for getBackup), UNIVERSE_NOT_FOUND with no universe with universe_uuid, STORAGE_CONFIG_NOT_FOUND with no storage configuration with storage_config_uuid, and KMS_CONFIG_NOT_FOUND with no KMS configuration with kms_config_uuid; error.backup_uuid, error.universe_uuid, error.storage_config_uuid or error.kms_config_uuid names it'
       '409':
         description: 'error.code is UNIVERSE_LOCKED while a task holds the universe, and UPGRADE_IN_PROGRESS while its software upgrade isn''t finished (error.universe_uuid); STORAGE_CONFIG_NOT_ACTIVE when the storage configuration is being validated or deleted (error.storage_config_uuid)'
       '422':

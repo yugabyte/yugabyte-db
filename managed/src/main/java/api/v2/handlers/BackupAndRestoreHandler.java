@@ -58,6 +58,7 @@ import com.yugabyte.yw.models.RestoreKeyspace;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.configs.CustomerConfig;
+import com.yugabyte.yw.models.configs.CustomerConfig.ConfigType;
 import com.yugabyte.yw.models.filters.BackupFilter;
 import com.yugabyte.yw.models.filters.RestoreFilter;
 import com.yugabyte.yw.models.helpers.TaskType;
@@ -110,6 +111,9 @@ public class BackupAndRestoreHandler {
   public static final String KEYSPACE_NOT_IN_BACKUP = "KEYSPACE_NOT_IN_BACKUP";
   public static final String POINT_IN_TIME_NOT_ENABLED = "POINT_IN_TIME_NOT_ENABLED";
   public static final String SELECTIVE_RESTORE_UNSUPPORTED = "SELECTIVE_RESTORE_UNSUPPORTED";
+  public static final String BACKUP_NOT_FOUND = "BACKUP_NOT_FOUND";
+  public static final String UNIVERSE_NOT_FOUND = "UNIVERSE_NOT_FOUND";
+  public static final String KMS_CONFIG_NOT_FOUND = "KMS_CONFIG_NOT_FOUND";
 
   private final BackupHelper backupHelper;
 
@@ -141,13 +145,17 @@ public class BackupAndRestoreHandler {
    * backup table, which pageListBackups never returns, nor hidden xCluster bootstrap backups, which
    * it returns only with show_hidden; the operations' descriptions say so.
    */
-  private static Backup getListedOrNotFound(UUID cUUID, UUID bUUID) {
+  private static Optional<Backup> maybeGetListed(UUID cUUID, UUID bUUID) {
     return Backup.maybeGet(cUUID, bUUID)
         .filter(
             b ->
                 !b.isHidden()
                     && (b.getBackupInfo().actionType == null
-                        || b.getBackupInfo().actionType == ActionType.CREATE))
+                        || b.getBackupInfo().actionType == ActionType.CREATE));
+  }
+
+  private static Backup getListedOrNotFound(UUID cUUID, UUID bUUID) {
+    return maybeGetListed(cUUID, bUUID)
         .orElseThrow(
             () ->
                 new PlatformServiceException(
@@ -480,15 +488,44 @@ public class BackupAndRestoreHandler {
   }
 
   public YBATask createRestore(UUID cUUID, RestoreCreateSpec spec) {
-    Customer.getOrNotFound(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     if (spec.getBackupUuid() == null || spec.getUniverseUuid() == null) {
       throw new PlatformServiceException(BAD_REQUEST, "backup_uuid and universe_uuid are required");
     }
     Map<String, RestoreItemSpec> items = checkRestoreItems(spec.getItems());
-    Backup backup = getListedOrNotFound(cUUID, spec.getBackupUuid());
-    Universe universe = Universe.getOrNotFound(spec.getUniverseUuid(), cUUID);
+    // Each missing reference has its own code, so that clients don't parse the message.
+    Backup backup =
+        maybeGetListed(cUUID, spec.getBackupUuid())
+            .orElseThrow(
+                () ->
+                    error(
+                        NOT_FOUND,
+                        BACKUP_NOT_FOUND,
+                        "No backup with UUID " + spec.getBackupUuid(),
+                        "backup_uuid",
+                        spec.getBackupUuid()));
+    Universe universe =
+        Universe.maybeGet(spec.getUniverseUuid())
+            .filter(u -> u.getCustomerId().equals(customer.getId()))
+            .orElseThrow(
+                () ->
+                    error(
+                        NOT_FOUND,
+                        UNIVERSE_NOT_FOUND,
+                        "No universe with UUID " + spec.getUniverseUuid(),
+                        "universe_uuid",
+                        spec.getUniverseUuid()));
     UUID storageConfigUUID = spec.getStorageConfigUuid();
     if (storageConfigUUID != null) {
+      CustomerConfig named = CustomerConfig.get(cUUID, storageConfigUUID);
+      if (named == null || named.getType() != ConfigType.STORAGE) {
+        throw error(
+            NOT_FOUND,
+            STORAGE_CONFIG_NOT_FOUND,
+            "No storage configuration with UUID " + storageConfigUUID,
+            "storage_config_uuid",
+            storageConfigUUID);
+      }
       checkStorageConfigOverride(cUUID, backup, storageConfigUUID);
     } else {
       storageConfigUUID = backup.getStorageConfigUUID();
@@ -507,8 +544,12 @@ public class BackupAndRestoreHandler {
     // The task looks the KMS config up by UUID alone, and skips the universe keys without one.
     if (spec.getKmsConfigUuid() != null
         && KmsConfig.maybeGet(cUUID, spec.getKmsConfigUuid()).isEmpty()) {
-      throw new PlatformServiceException(
-          NOT_FOUND, "No KMS configuration with UUID " + spec.getKmsConfigUuid());
+      throw error(
+          NOT_FOUND,
+          KMS_CONFIG_NOT_FOUND,
+          "No KMS configuration with UUID " + spec.getKmsConfigUuid(),
+          "kms_config_uuid",
+          spec.getKmsConfigUuid());
     }
     if (backup.getState() != BackupState.Completed) {
       throw error(

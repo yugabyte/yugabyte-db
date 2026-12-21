@@ -63,7 +63,7 @@ properties:
     type: boolean
     readOnly: true
   task_uuid:
-    description: UUID of the task that runs the restore.
+    description: 'UUID of the latest task that ran the restore: a retry of a failed restore runs it again under another task.'
     type: string
     format: uuid
     readOnly: true

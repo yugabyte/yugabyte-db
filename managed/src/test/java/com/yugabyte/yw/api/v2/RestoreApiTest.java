@@ -223,13 +223,26 @@ public class RestoreApiTest extends FakeDBApplication {
                 List.of(new RestoreItemSpec().sourceKeyspace("db1").oldOwner("x|y").newOwner("a"))),
         400);
     // Not found.
-    createError(spec(backup).backupUuid(UUID.randomUUID()), 404);
-    createError(spec(backup).universeUuid(UUID.randomUUID()), 404);
-    createError(spec(backup).storageConfigUuid(UUID.randomUUID()), 404);
+    assertCreateError(
+        spec(backup).backupUuid(UUID.randomUUID()), 404, BackupAndRestoreHandler.BACKUP_NOT_FOUND);
+    assertCreateError(
+        spec(backup).universeUuid(UUID.randomUUID()),
+        404,
+        BackupAndRestoreHandler.UNIVERSE_NOT_FOUND);
+    assertCreateError(
+        spec(backup).storageConfigUuid(UUID.randomUUID()),
+        404,
+        BackupAndRestoreHandler.STORAGE_CONFIG_NOT_FOUND);
     Customer other = ModelFactory.testCustomer("other-customer");
     Universe otherUniverse = ModelFactory.createUniverse("other-universe", other.getId());
-    createError(spec(backup).universeUuid(otherUniverse.getUniverseUUID()), 404);
-    createError(spec(backup).kmsConfigUuid(UUID.randomUUID()), 404);
+    assertCreateError(
+        spec(backup).universeUuid(otherUniverse.getUniverseUUID()),
+        404,
+        BackupAndRestoreHandler.UNIVERSE_NOT_FOUND);
+    assertCreateError(
+        spec(backup).kmsConfigUuid(UUID.randomUUID()),
+        404,
+        BackupAndRestoreHandler.KMS_CONFIG_NOT_FOUND);
     KmsConfig othersKms =
         ModelFactory.createKMSConfig(other.getUuid(), "SMARTKEY", Json.newObject(), "others");
     createError(spec(backup).kmsConfigUuid(othersKms.getConfigUUID()), 404);
