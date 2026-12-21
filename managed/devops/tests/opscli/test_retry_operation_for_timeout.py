@@ -52,3 +52,19 @@ class TestRetryOperationForTimeout(TestCase):
 
         operation.assert_not_called()
         self.assertEqual(sleep.call_count, MAX_RETRIES)
+
+    def test_returns_when_done_during_the_last_wait(self, sleep):
+        operation = MagicMock()
+        postcondition = MagicMock(return_value=False)
+
+        def last_wait(seconds):
+            if sleep.call_count == MAX_RETRIES:
+                postcondition.return_value = True
+        sleep.side_effect = last_wait
+
+        retry_operation_for_timeout(
+            operation, operation_name="op",
+            precondition_check=lambda: True, postcondition_check=postcondition)
+
+        operation.assert_not_called()
+        self.assertEqual(sleep.call_count, MAX_RETRIES)

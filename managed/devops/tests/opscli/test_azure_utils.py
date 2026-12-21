@@ -202,6 +202,27 @@ class TestAzureCloudAdmin(TestCase):
         admin.compute_client.disks.begin_delete.assert_not_called()
 
     @patch("ybops.cloud.azure.utils.RESOURCE_GROUP", "rg")
+    def test_clone_disk_gives_the_copies_the_source_disk_tags(self):
+        admin = object.__new__(AzureCloudAdmin)
+        admin.compute_client = MagicMock()
+        tags = {"universe-uuid": "u1", "node-uuid": "n1"}
+        admin.compute_client.disks.get.return_value = SimpleNamespace(tags=tags)
+        snapshot_poller = admin.compute_client.snapshots.begin_create_or_update.return_value
+        snapshot_poller.result.return_value = SimpleNamespace(
+            id="/subscriptions/sub/resourceGroups/rg/snapshots/vm1-Snapshot")
+        disk_poller = admin.compute_client.disks.begin_create_or_update.return_value
+        disk_poller.result.return_value = SimpleNamespace(id="disk-id")
+
+        admin.clone_disk("vm1", "westus2", "1",
+                         "/subscriptions/sub/resourceGroups/rg/disks/vm1-root", 2)
+
+        admin.compute_client.disks.get.assert_called_once_with("rg", "vm1-root")
+        calls = admin.compute_client.disks.begin_create_or_update.call_args_list
+        self.assertEqual([c.args[1] for c in calls], ["vm1-Disk-0", "vm1-Disk-1"])
+        for c in calls:
+            self.assertEqual(c.args[2]["tags"], tags)
+
+    @patch("ybops.cloud.azure.utils.RESOURCE_GROUP", "rg")
     def test_update_os_disk_points_the_vm_at_the_new_disk(self):
         admin = self._admin_for_os_disk_swap()
         disk = "/subscriptions/sub/resourceGroups/rg/disks/vm1-new"

@@ -116,6 +116,81 @@ class TestReplaceRootVolume(TestCase):
         self.assertEqual(cloud.mount_disk.call_count, 2)
         cloud.start_instance.assert_not_called()
 
+    def _aws_cloud_with_volume_states(self, state, unmount_disk):
+        """state maps each volume to attached, detaching or available on instance i-1."""
+        cloud = MagicMock()
+        cloud.name = "aws"
+
+        def get_disk(host_info, volume, args):
+            if state[volume] == "available":
+                return {"State": "available", "Attachments": []}
+            return {"State": "in-use",
+                    "Attachments": [{"InstanceId": "i-1", "State": state[volume]}]}
+
+        def mount_disk(host_info, volume, label):
+            state[volume] = "attached"
+        cloud.get_disk.side_effect = get_disk
+        cloud.mount_disk.side_effect = mount_disk
+        cloud.unmount_disk.side_effect = unmount_disk
+        return cloud
+
+    def _swap_args(self):
+        return SimpleNamespace(search_pattern="yb-n1", replacement_disk="vol-new",
+                               root_device_name="/dev/sda1", boot_script=None)
+
+    @patch.object(AwsReplaceRootVolumeMethod, "get_server_ports_to_check", return_value=[22])
+    def test_aws_failed_detach_that_detached_the_root_reattaches_it(self, _):
+        # The detach went through, then waiting for it failed.
+        state = {"vol-old": "attached", "vol-new": "available"}
+
+        def unmount_disk(host_info, volume):
+            state[volume] = "available"
+            raise RuntimeError("detach waiter failed")
+        cloud = self._aws_cloud_with_volume_states(state, unmount_disk)
+        host_info = {"id": "i-1"}
+
+        with self.assertRaisesRegex(RuntimeError, "detach waiter failed"):
+            self._aws_method(cloud)._replace_root_volume(self._swap_args(), host_info, "vol-old")
+
+        cloud.mount_disk.assert_called_once_with(host_info, "vol-old", "/dev/sda1")
+        self.assertEqual(state, {"vol-old": "attached", "vol-new": "available"})
+        cloud.start_instance.assert_called_once()
+
+    @patch("ybops.cloud.common.method.time.sleep")
+    @patch.object(AwsReplaceRootVolumeMethod, "get_server_ports_to_check", return_value=[22])
+    def test_aws_failed_detach_still_in_flight_waits_then_reattaches_the_root(self, _, sleep):
+        state = {"vol-old": "attached", "vol-new": "available"}
+
+        def unmount_disk(host_info, volume):
+            state[volume] = "detaching"
+            raise RuntimeError("detach failed")
+
+        def finish_detach(seconds):
+            state["vol-old"] = "available"
+        sleep.side_effect = finish_detach
+        cloud = self._aws_cloud_with_volume_states(state, unmount_disk)
+        host_info = {"id": "i-1"}
+
+        with self.assertRaisesRegex(RuntimeError, "detach failed"):
+            self._aws_method(cloud)._replace_root_volume(self._swap_args(), host_info, "vol-old")
+
+        sleep.assert_called_once()
+        cloud.mount_disk.assert_called_once_with(host_info, "vol-old", "/dev/sda1")
+        cloud.start_instance.assert_called_once()
+
+    @patch.object(AwsReplaceRootVolumeMethod, "get_server_ports_to_check", return_value=[22])
+    def test_aws_rejected_detach_starts_the_instance_on_its_root(self, _):
+        state = {"vol-old": "attached", "vol-new": "available"}
+        cloud = self._aws_cloud_with_volume_states(
+            state, RuntimeError("detach rejected"))
+        host_info = {"id": "i-1"}
+
+        with self.assertRaisesRegex(RuntimeError, "detach rejected"):
+            self._aws_method(cloud)._replace_root_volume(self._swap_args(), host_info, "vol-old")
+
+        cloud.mount_disk.assert_not_called()
+        cloud.start_instance.assert_called_once()
+
     @patch.object(AzureReplaceRootVolumeMethod, "get_server_ports_to_check", return_value=[22])
     def test_azure_swap_attaches_the_new_disk_without_detaching(self, _):
         cloud = MagicMock()

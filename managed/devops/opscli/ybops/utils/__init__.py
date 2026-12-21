@@ -495,5 +495,9 @@ def retry_operation_for_timeout(operation, *args, operation_name="", **kwargs):
             else:
                 logging.error(f"Failed to complete {operation_name} after {MAX_RETRIES} attempts")
                 raise  # Raise the last exception
-    # Every attempt found it still in progress. Returning would report it done.
+    # Every attempt found it still in progress, and it may have finished during the last wait.
+    if postcondition_check and postcondition_check():
+        logging.info(f"{operation_name} is complete... Returning")
+        return
+    # Returning would report it done.
     raise TimeoutError(f"{operation_name} was still in progress after {MAX_RETRIES} attempts")

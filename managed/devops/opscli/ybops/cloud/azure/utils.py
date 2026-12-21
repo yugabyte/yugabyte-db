@@ -524,6 +524,9 @@ class AzureCloudAdmin():
             logging.info("[app] Successfully changed disk size for {}".format(disk.name))
 
     def clone_disk(self, vm_name, location, zone, source_disk, num_disks):
+        # A copy does not inherit the source's tags. DeleteRootVolumes finds the disks a failed
+        # swap left behind by their universe and node tags, so the copies get the source's.
+        tags = self.compute_client.disks.get(RESOURCE_GROUP, os.path.basename(source_disk)).tags
         snapshot = self.compute_client.snapshots.begin_create_or_update(
             RESOURCE_GROUP,
             "{}-Snapshot".format(vm_name),
@@ -546,8 +549,8 @@ class AzureCloudAdmin():
                         'create_option': 'Copy',
                         'source_resource_id': snapshot
                     },
-                    'zones': [zone]
-
+                    'zones': [zone],
+                    'tags': tags or {}
                 })
                 disk.wait()
                 res.append(disk.result().id)

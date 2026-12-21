@@ -39,6 +39,8 @@ REBOOT_ID_WAIT_TIMEOUT_SEC = 300
 
 # Time to wait for a node to go into stopped state after reboot command is issued.
 REBOOT_SLEEP_TIME_SEC = 10
+DETACH_SETTLE_POLLS = 60
+DETACH_SETTLE_POLL_SECONDS = 5
 
 
 class ConsoleLoggingErrorHandler(object):
@@ -462,6 +464,18 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
         """Detaches the replacement if a failed attach still left it on the instance."""
         pass
 
+    def _root_left_after_failed_detach(self, host_info, volume, args):
+        """Whether a root whose detach failed left the instance anyway. The detach request may
+        have gone through before the error, so this waits for one still in flight."""
+        for _ in range(DETACH_SETTLE_POLLS):
+            if not self._is_disk_unmounting(host_info, volume, args):
+                break
+            time.sleep(DETACH_SETTLE_POLL_SECONDS)
+        if self.cloud.get_disk(host_info, volume, args) is None:
+            # Unknown, so assume it is still attached, as before the detach.
+            return False
+        return not self._is_disk_mounted(host_info, volume, args)
+
     def _mount_with_checks(self, host_info, volume, args, operation_name):
         if self.cloud.name == "azu":
             # One API call swaps the disk, and there is nothing to poll.
@@ -484,6 +498,8 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
             self.cloud.stop_instance(host_info)
             # Azure does not require unmounting because replacement is done in one API call.
             if current_root_volume and self.cloud.name != "azu":
+                # From the detach request on, the old root may be gone.
+                has_root = False
                 retry_operation_for_timeout(
                     self.cloud.unmount_disk, host_info, current_root_volume,
                     operation_name=f"unmounting disk {current_root_volume}",
@@ -493,7 +509,6 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
                         host_info, current_root_volume, args)
                 )
                 unmounted = True
-                has_root = False
                 logging.info("==> Root volume {} unmounted from {}".format(
                     current_root_volume, id))
             logging.info("==> Mounting {} as the new root volume on {}".format(
@@ -503,6 +518,14 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
             has_root = True
         except Exception as e:
             logging.exception(e)
+            if not unmounted and not has_root:
+                try:
+                    unmounted = self._root_left_after_failed_detach(
+                        host_info, current_root_volume, args)
+                except Exception as check_error:
+                    # Unknown, so assume it is still attached, as before the detach.
+                    logging.exception(check_error)
+                has_root = not unmounted
             if not unmounted:
                 raise
             old_disk_url = self._original_root_volume(args, current_root_volume)
@@ -515,9 +538,9 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
             except Exception as reattach_error:
                 logging.exception(reattach_error)
                 raise YBOpsRuntimeError(
-                    "Attaching {} as the root volume of {} failed ({}), and re-attaching the"
+                    "Swapping the root volume of {} to {} failed ({}), and re-attaching the"
                     " original root {} also failed ({}). The instance is left stopped."
-                    .format(args.replacement_disk, id, e, old_disk_url, reattach_error)) from e
+                    .format(id, args.replacement_disk, e, old_disk_url, reattach_error)) from e
             has_root = True
             logging.warning("Mounted the original volume {} on {} before failing".format(
                             old_disk_url, id))
