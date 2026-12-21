@@ -6849,6 +6849,8 @@ static struct config_int ConfigureNamesInt[] =
 			gettext_noop("TCP port of the logical client connected through "
 						 "YSQL Connection Manager."),
 			NULL,
+			/* YB: ConnMgr gets this in the client context, not as a report. */
+			GUC_YB_NO_CONN_MGR_REPORT |
 			GUC_NOT_IN_SAMPLE | GUC_NO_SHOW_ALL
 		},
 		&yb_ycm_internal_client_port,
@@ -8080,6 +8082,8 @@ static struct config_string ConfigureNamesString[] =
 			gettext_noop("IP address of the logical client connected through "
 						 "YSQL Connection Manager."),
 			NULL,
+			/* YB: ConnMgr gets this in the client context, not as a report. */
+			GUC_YB_NO_CONN_MGR_REPORT |
 			GUC_NOT_IN_SAMPLE | GUC_NO_SHOW_ALL
 		},
 		&yb_ycm_internal_client_addr,
@@ -8098,6 +8102,8 @@ static struct config_string ConfigureNamesString[] =
 			gettext_noop("Hostname of the logical client connected through "
 						 "YSQL Connection Manager."),
 			NULL,
+			/* YB: ConnMgr gets this in the client context, not as a report. */
+			GUC_YB_NO_CONN_MGR_REPORT |
 			GUC_NOT_IN_SAMPLE | GUC_NO_SHOW_ALL
 		},
 		&yb_conn_mgr_client_hostname,

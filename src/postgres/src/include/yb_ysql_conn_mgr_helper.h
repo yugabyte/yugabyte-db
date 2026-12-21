@@ -26,7 +26,6 @@
 #include <ctype.h>
 #include <float.h>
 
-#include "common/pg_yb_conn_mgr_protocol.h"
 #include "miscadmin.h"
 
 #pragma once
@@ -124,6 +123,18 @@ extern bool yb_conn_mgr_sighup_had_backend_guc_change;
  * backend. Thus this flag is never unset, once set.
  */
  extern bool yb_conn_mgr_is_auth_passthrough_backend;
+
+/*
+ * Details of a logical client that stay fixed for its whole session. Ysql
+ * Connection Manager handles a context as opaque bytes, so only Postgres knows
+ * the layout. Both ship together, so the layout carries no version.
+ */
+typedef struct YbConnMgrClientContext
+{
+	int32		client_port;	/* -1 when unknown */
+	char		client_addr[64];	/* "" when unknown */
+	char		client_hostname[NAMEDATALEN];	/* "" when not resolved */
+} YbConnMgrClientContext;
 
 /*
  * Details of the logical client currently attached to this backend. This, and

@@ -1182,8 +1182,6 @@ YbConnMgrClientContext yb_conn_mgr_client_context = {
 
 StaticAssertDecl(sizeof(YbConnMgrClientContext) <= YB_CONN_MGR_CLIENT_CONTEXT_MAX_SIZE,
 				 "client context does not fit in the connection manager's buffer");
-StaticAssertDecl(YB_CONN_MGR_CLIENT_HOSTNAME_LEN == NAMEDATALEN,
-				 "client hostname must be as long as its PgBackendStatus field");
 
 /*
  * Apply the client context that Ysql Connection Manager sends when it
