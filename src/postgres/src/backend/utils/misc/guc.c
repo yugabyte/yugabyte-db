@@ -3740,7 +3740,7 @@ static struct config_bool ConfigureNamesBool[] =
 			GUC_NOT_IN_SAMPLE
 		},
 		&yb_tcmalloc_release_after_statement,
-		true,
+		false,
 		NULL, NULL, NULL
 	},
 

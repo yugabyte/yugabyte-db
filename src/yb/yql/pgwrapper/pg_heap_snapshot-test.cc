@@ -116,7 +116,7 @@ TEST_F(PgHeapSnapshotTest, YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(TCMallocReleaseA
   const auto free_without_release = ASSERT_RESULT(page_heap_free_after_sort());
 
   // The lookbacks keep the free pages of partially used hugepages.
-  ASSERT_OK(conn.Execute("RESET yb_tcmalloc_release_after_statement"));
+  ASSERT_OK(conn.Execute("SET yb_tcmalloc_release_after_statement = on"));
   const auto free_with_lookback = ASSERT_RESULT(page_heap_free_after_sort());
 
   ASSERT_OK(conn.Execute("RESET yb_tcmalloc_skip_subrelease_short_interval"));
