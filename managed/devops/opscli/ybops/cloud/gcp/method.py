@@ -45,6 +45,21 @@ class GcpReplaceRootVolumeMethod(ReplaceRootVolumeMethod):
         return os.path.join(
             args.replacement_disk[:args.replacement_disk.rfind('/')], args.search_pattern)
 
+    def _detach_failed_replacement(self, args, host_info):
+        # GCP takes one boot disk, so the original root can't go back while the replacement is
+        # there. Disk URLs come both full and as a path from "projects/".
+        instance = self.cloud.get_admin().get_instances(
+            args.zone, args.search_pattern, node_uuid=getattr(args, "node_uuid", None))
+        root = instance.get("root_volume") if instance else None
+        if root and _disk_path(root) == _disk_path(args.replacement_disk):
+            logging.warning("Detaching {} from {}: the failed attach left it there".format(
+                args.replacement_disk, args.search_pattern))
+            self.cloud.unmount_disk(host_info, instance["root_volume_device_name"])
+
+
+def _disk_path(url):
+    return url[url.find("projects/"):]
+
 
 class GcpCreateInstancesMethod(CreateInstancesMethod):
     """Subclass for creating instances in GCP. This is responsible for taking in the GCP specific

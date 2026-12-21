@@ -207,6 +207,59 @@ class TestReplaceRootVolume(TestCase):
         cloud.mount_disk.assert_called_once_with(host_info, "disk-new")
         cloud.start_instance.assert_called_once()
 
+    def _gcp_swap(self, fail_after_attach):
+        """Swaps yb-n1's boot disk to yb-n1-new on a fake instance with one boot slot."""
+        url = "https://www.googleapis.com/compute/v1/projects/p/zones/z/disks/{}"
+        cloud = MagicMock()
+        cloud.name = "gcp"
+        cloud.get_disk.return_value = None
+        boot = {"disk": url.format("yb-n1")}
+
+        def get_instances(zone, name, node_uuid=None):
+            return {"root_volume": boot["disk"], "root_volume_device_name": "persistent-disk-0"}
+
+        def unmount_disk(host_info, device_name):
+            boot["disk"] = None
+
+        def mount_disk(host_info, body):
+            if boot["disk"] is not None:
+                raise RuntimeError("Instance already has a boot disk")
+            name = body["source"].split("/")[-1]
+            if name == "yb-n1-new" and not fail_after_attach:
+                raise RuntimeError("attach failed")
+            boot["disk"] = url.format(name)
+            if name == "yb-n1-new":
+                raise RuntimeError("injected failure after the attach")
+        cloud.get_admin.return_value.get_instances.side_effect = get_instances
+        cloud.unmount_disk.side_effect = unmount_disk
+        cloud.mount_disk.side_effect = mount_disk
+        method = object.__new__(GcpReplaceRootVolumeMethod)
+        method.cloud = cloud
+        args = SimpleNamespace(search_pattern="yb-n1", zone="z", node_uuid=None,
+                               replacement_disk="projects/p/zones/z/disks/yb-n1-new",
+                               boot_script=None)
+        with patch.object(GcpReplaceRootVolumeMethod, "get_server_ports_to_check",
+                          return_value=[22]):
+            with self.assertRaises(RuntimeError) as raised:
+                method._replace_root_volume(args, vars(args), "persistent-disk-0")
+        return cloud, boot["disk"], raised.exception
+
+    def test_gcp_failed_attach_that_left_the_replacement_on_the_boot_slot_detaches_it(self):
+        cloud, boot, error = self._gcp_swap(fail_after_attach=True)
+
+        self.assertIn("injected failure", str(error))
+        self.assertEqual(cloud.unmount_disk.call_count, 2)
+        self.assertTrue(boot.endswith("/projects/p/zones/z/disks/yb-n1"))
+        cloud.start_instance.assert_called_once()
+
+    def test_gcp_failed_attach_reattaches_the_original_root(self):
+        cloud, boot, error = self._gcp_swap(fail_after_attach=False)
+
+        self.assertIn("attach failed", str(error))
+        cloud.unmount_disk.assert_called_once()
+        self.assertTrue(boot.endswith("/projects/p/zones/z/disks/yb-n1"))
+        cloud.start_instance.assert_called_once()
+
     def test_gcp_original_root_is_the_disk_named_after_the_instance(self):
         method = object.__new__(GcpReplaceRootVolumeMethod)
         args = SimpleNamespace(
