@@ -48,7 +48,7 @@ int			yb_log_heap_snapshot_on_exit_threshold = -1;
 int			yb_startup_free_memory_release_threshold = 0;
 int			yb_tcmalloc_skip_subrelease_short_interval = 0;
 int			yb_tcmalloc_skip_subrelease_long_interval = 0;
-bool		yb_tcmalloc_release_after_statement = true;
+bool		yb_tcmalloc_release_after_statement = false;
 bool		yb_tcmalloc_drain_cpu_caches_after_statement = false;
 
 static void YbLogHeapSnapshotProcExit(int status, Datum arg);
