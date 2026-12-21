@@ -188,7 +188,7 @@ SortingType RangeSortingType(const Schema& schema, ColumnId column_id) {
 
 // The QLValuePB comparisons do not order NULL, so NULL is placed by the sorting type of the column.
 template <class Value>
-int CompareWithNull(const Value& lhs, const Value& rhs, SortingType sorting_type) {
+int CompareNullAware(const Value& lhs, const Value& rhs, SortingType sorting_type) {
   const auto lhs_null = IsNull(lhs);
   const auto rhs_null = IsNull(rhs);
   if (lhs_null || rhs_null) {
@@ -207,7 +207,7 @@ bool DoEndsWithNull(const SeqValuePB& in_list) {
       elems | std::views::reverse | std::views::drop(1),
       [](const auto& elem) { return IsNull(elem); }))
       << "The executor must send NULL as the last element of a scalar IN list";
-  return !elems.empty() && IsNull(*--elems.end());
+  return !elems.empty() && IsNull(*elems.rbegin());
 }
 
 } // namespace
@@ -379,74 +379,57 @@ void QLScanRange::Init(const Schema& schema, const Cond& condition) {
           if (in_size > 0) {
             if (column_value.column_ids.empty()) {
               auto& range = ranges_[column_value.column_id];
-              const auto& in_list = column_value.value->list_value();
-              auto min_it = in_list.elems().begin();
-              auto max_it = --in_list.elems().end();
+              const auto& elems = column_value.value->list_value().elems();
+              auto min_it = elems.begin();
+              auto max_it = --elems.end();
               // Where NULL is the lowest value, it is the min and the value before it is the max.
-              if (DoEndsWithNull(in_list) &&
+              if (in_size > 1 && IsNull(*max_it) &&
                   !IsNullGreatestValue(RangeSortingType(schema, column_value.column_id))) {
                 min_it = max_it;
-                if (in_size > 1) {
-                  --max_it;
-                }
+                --max_it;
               }
               range.min_bound = QLLowerBound(*min_it, true);
               range.max_bound = QLUpperBound(*max_it, true);
             } else {
-              std::vector<ColumnId> col_ids = column_value.column_ids;
+              const auto& col_ids = column_value.column_ids;
               const auto& options = column_value.value->list_value().elems();
-              size_t num_cols = col_ids.size();
-              auto options_itr = options.begin();
 
-              std::vector<SortingType> sorting_types;
-              sorting_types.reserve(num_cols);
+              using ValuePtr = decltype(&*options.begin());
+              struct ColumnBounds {
+                SortingType sorting_type;
+                ValuePtr lower = nullptr;
+                ValuePtr upper = nullptr;
+              };
+              std::vector<ColumnBounds> bounds;
+              bounds.reserve(col_ids.size());
               for (const auto& col_id : col_ids) {
-                sorting_types.push_back(RangeSortingType(schema, col_id));
+                bounds.push_back({.sorting_type = RangeSortingType(schema, col_id)});
               }
 
-              std::vector<decltype(&*options.begin())> lower;
-              std::vector<decltype(&*options.begin())> upper;
-              // We are just setting default values for the upper and lower
-              // bounds on the first iteration to populate the lower and upper
-              // vectors.
-              bool is_init_iteration = true;
-
-              while(options_itr != options.end()) {
-                DCHECK(options_itr->has_tuple_value());
-                DCHECK_EQ(num_cols, options_itr->tuple_value().elems().size());
-                auto tuple_itr = options_itr->tuple_value().elems().begin();
-                auto l_itr = lower.begin();
-                auto u_itr = upper.begin();
-                auto sorting_itr = sorting_types.begin();
-                while(tuple_itr != options_itr->tuple_value().elems().end()) {
-                  if (PREDICT_FALSE(is_init_iteration)) {
-                    lower.push_back(&*tuple_itr);
-                    upper.push_back(&*tuple_itr);
-                    ++tuple_itr;
-                    continue;
+              for (const auto& option : options) {
+                DCHECK(option.has_tuple_value());
+                const auto& tuple_elems = option.tuple_value().elems();
+                DCHECK_EQ(bounds.size(), tuple_elems.size());
+                auto bound_it = bounds.begin();
+                for (const auto& elem : tuple_elems) {
+                  auto& bound = *bound_it++;
+                  if (!bound.lower ||
+                      CompareNullAware(elem, *bound.lower, bound.sorting_type) < 0) {
+                    bound.lower = &elem;
                   }
-
-                  if (CompareWithNull(*tuple_itr, **l_itr, *sorting_itr) < 0) {
-                    *l_itr = &*tuple_itr;
+                  if (!bound.upper ||
+                      CompareNullAware(*bound.upper, elem, bound.sorting_type) < 0) {
+                    bound.upper = &elem;
                   }
-                  if (CompareWithNull(**u_itr, *tuple_itr, *sorting_itr) < 0) {
-                    *u_itr = &*tuple_itr;
-                  }
-                  ++tuple_itr;
-                  ++l_itr;
-                  ++u_itr;
-                  ++sorting_itr;
                 }
-                is_init_iteration = false;
-                ++options_itr;
               }
 
-              auto l_itr = lower.begin();
-              auto u_itr = upper.begin();
-              for (size_t i = 0; i < col_ids.size(); ++i, ++l_itr, ++u_itr) {
-                auto& range = ranges_[col_ids[i]];
-                range.min_bound = QLLowerBound(**l_itr, true);
-                range.max_bound = QLUpperBound(**u_itr, true);
+              auto bound_it = bounds.begin();
+              for (const auto& col_id : col_ids) {
+                auto& range = ranges_[col_id];
+                range.min_bound = QLLowerBound(*bound_it->lower, true);
+                range.max_bound = QLUpperBound(*bound_it->upper, true);
+                ++bound_it;
               }
             }
           }
@@ -727,8 +710,8 @@ auto DoGetTuplesSortedByOrdering(
         auto li = tuple1.elems().begin();
         auto ri = tuple2.elems().begin();
         for (decltype(tuple1.elems().size()) i = 0; i < tuple1.elems().size(); ++i, ++li, ++ri) {
-          auto sorting_type = GetSortingType(schema, col_idxs[i]);
-          const auto cmp = CompareWithNull(*li, *ri, sorting_type);
+          const auto sorting_type = GetSortingType(schema, col_idxs[i]);
+          const auto cmp = CompareNullAware(*li, *ri, sorting_type);
           if (cmp == 0) {
             continue;
           }

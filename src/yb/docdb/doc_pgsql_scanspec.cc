@@ -240,16 +240,13 @@ void DocPgsqlScanSpec::InitOptions(const ConditionPB& condition) {
 
           // IN arguments should have been de-duplicated and ordered ascendingly by the executor.
           const auto& elems = options.elems();
-          const bool is_reverse_order = get_scan_direction(col_idx);
-          const bool has_null = qlexpr::EndsWithNull(options);
-          auto values_end = elems.end();
-          if (has_null) {
-            --values_end;
-          }
+          const auto is_reverse_order = get_scan_direction(col_idx);
+          const auto has_null = qlexpr::EndsWithNull(options);
+          const auto values_end = has_null ? std::prev(elems.end()) : elems.end();
           // NULL goes to the end of the options where the key order of the column places it.
-          const bool null_first =
+          const auto null_first =
               has_null && qlexpr::IsNullGreatestValue(sorting_type) == is_reverse_order;
-          auto add_option = [&](const auto& elem) {
+          auto add_option = [this, key_idx, sorting_type](const auto& elem) {
             (*options_)[key_idx].push_back(dockv::EncodedKeyEntryValue(
                 arena(), elem, sorting_type));
           };
