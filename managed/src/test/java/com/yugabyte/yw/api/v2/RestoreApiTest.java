@@ -37,6 +37,7 @@ import com.yugabyte.yw.models.Backup;
 import com.yugabyte.yw.models.Backup.BackupCategory;
 import com.yugabyte.yw.models.Backup.BackupState;
 import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.KmsConfig;
 import com.yugabyte.yw.models.Restore;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
@@ -203,6 +204,10 @@ public class RestoreApiTest extends FakeDBApplication {
     Customer other = ModelFactory.testCustomer("other-customer");
     Universe otherUniverse = ModelFactory.createUniverse("other-universe", other.getId());
     createError(spec(backup).universeUuid(otherUniverse.getUniverseUUID()), 404);
+    createError(spec(backup).kmsConfigUuid(UUID.randomUUID()), 404);
+    KmsConfig othersKms =
+        ModelFactory.createKMSConfig(other.getUuid(), "SMARTKEY", Json.newObject(), "others");
+    createError(spec(backup).kmsConfigUuid(othersKms.getConfigUUID()), 404);
     verify(mockBackupHelper, never()).createRestoreTask(any(), any());
   }
 

@@ -60,12 +60,13 @@
       and backup type from the backup, which v1 restore takes from the request. The request checks
       the spec, that the backup, the universe and the storage configuration exist, that the
       configuration is ACTIVE and that the universe can take the restore; it doesn't read the
-      storage. The task locks the universe and creates the restore (until then getRestore answers
-      404 for resource_uuid), then checks that YBA and the universe can read the backup's files,
-      and restores; if a check fails, the restore is left Failed. As v1 restore, the task fails
-      if the restore would overwrite what the universe has: restore a keyspace under another name
-      with target_keyspace. Retry with the same Idempotency-Key to get the task of a request whose
-      response was lost.
+      storage. The task locks the universe, checks that the restore wouldn't overwrite what the
+      universe has (as v1 restore; restore a keyspace under another name with target_keyspace)
+      and finds the backup's files, then creates the restore; until then getRestore answers 404
+      for resource_uuid. It then checks that YBA and the universe can read the files, and
+      restores. If the task fails before it creates the restore, none is left and the task's
+      state is the outcome; if it fails later, the restore is left Failed. Retry with the same
+      Idempotency-Key to get the task of a request whose response was lost.
     tags:
       - Backup and Restore
     requestBody:
@@ -78,7 +79,7 @@
       '401':
         description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no backup permission on the universe or no read permission on the customer'
       '404':
-        description: 'The customer has no backup with backup_uuid (as for getBackup), no universe with universe_uuid, or no storage configuration with storage_config_uuid'
+        description: 'The customer has no backup with backup_uuid (as for getBackup), no universe with universe_uuid, no storage configuration with storage_config_uuid, or no KMS configuration with kms_config_uuid'
       '409':
         description: 'error.code is UNIVERSE_LOCKED while a task holds the universe, and UPGRADE_IN_PROGRESS while its software upgrade isn''t finished (error.universe_uuid); STORAGE_CONFIG_NOT_ACTIVE when the storage configuration is being validated or deleted (error.storage_config_uuid)'
       '422':

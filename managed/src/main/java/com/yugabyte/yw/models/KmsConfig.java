@@ -33,6 +33,7 @@ import jakarta.persistence.Id;
 import jakarta.persistence.Table;
 import jakarta.persistence.UniqueConstraint;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import lombok.Getter;
 import lombok.Setter;
@@ -112,6 +113,10 @@ public class KmsConfig extends Model {
       throw new PlatformServiceException(BAD_REQUEST, "KMS config not found: " + kmsConfig);
     }
     return kmsConfig;
+  }
+
+  public static Optional<KmsConfig> maybeGet(UUID customerUUID, UUID configUUID) {
+    return find.query().where().idEq(configUUID).eq("customer_uuid", customerUUID).findOneOrEmpty();
   }
 
   public static KmsConfig getOrBadRequest(UUID customerUUID, UUID configUUID) {

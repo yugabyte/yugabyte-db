@@ -52,6 +52,7 @@ import com.yugabyte.yw.models.Backup.BackupState;
 import com.yugabyte.yw.models.Backup.StorageConfigType;
 import com.yugabyte.yw.models.BackupResp;
 import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.KmsConfig;
 import com.yugabyte.yw.models.Restore;
 import com.yugabyte.yw.models.RestoreKeyspace;
 import com.yugabyte.yw.models.TaskInfo;
@@ -500,6 +501,12 @@ public class BackupAndRestoreHandler {
             storageConfigUUID);
       }
       StorageConfigHandler.getActiveOrThrow(cUUID, storageConfigUUID);
+    }
+    // The task looks the KMS config up by UUID alone, and skips the universe keys without one.
+    if (spec.getKmsConfigUuid() != null
+        && KmsConfig.maybeGet(cUUID, spec.getKmsConfigUuid()).isEmpty()) {
+      throw new PlatformServiceException(
+          NOT_FOUND, "No KMS configuration with UUID " + spec.getKmsConfigUuid());
     }
     if (backup.getState() != BackupState.Completed) {
       throw error(
