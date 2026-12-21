@@ -1,6 +1,6 @@
 import { Box, MenuItem, Typography } from '@material-ui/core';
 import { useMutation, useQueryClient } from 'react-query';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useDispatch } from 'react-redux';
 import { Trans, useTranslation } from 'react-i18next';
 import { toast } from 'react-toastify';
@@ -26,7 +26,13 @@ type PerfAdvisorModalIntentionType =
 interface EnablePerfAdvisorModalProps {
   universeData: Universe;
   perfAdvisorStatus: {
-    data: { success?: boolean; advancedObservability?: boolean; mode?: PaRegistrationMode };
+    data: {
+      success?: boolean;
+      advancedObservability?: boolean;
+      mode?: PaRegistrationMode;
+      paEndpointUuid?: string;
+      aeonIntegrationUuid?: string;
+    };
   };
   open: boolean;
   paUuid: string;
@@ -51,19 +57,39 @@ export const EnablePerfAdvisorModal = ({
   const dispatch = useDispatch();
   const isNewTaskUIEnabled = useIsTaskNewUIEnabled();
   const isUniverseRegisteredToPA = perfAdvisorStatus?.data?.success;
-  const enableAdvancedObservabilityOnly =
-    paModalIntention === PerfAdvisorModalIntention.ENABLE_ADVANCED_OBSERVABILITY_ONLY;
-  const disableAdvancedObservabilityOnly =
-    paModalIntention === PerfAdvisorModalIntention.DISABLE_ADVANCED_OBSERVABILITY_ONLY;
+  const isEdit =
+    isUniverseRegisteredToPA && paModalIntention === PerfAdvisorModalIntention.EDIT_PA_COLLECTOR;
+  // Registrations made before the mode existed report only advancedObservability.
+  const currentMode =
+    perfAdvisorStatus?.data?.mode ??
+    (perfAdvisorStatus?.data?.advancedObservability
+      ? PaRegistrationMode.ADVANCED
+      : PaRegistrationMode.BASIC);
+  // The destination as "<kind>:<uuid>", so one select can offer both kinds.
+  const currentDestinationKey = perfAdvisorStatus?.data?.aeonIntegrationUuid
+    ? `aeon:${perfAdvisorStatus.data.aeonIntegrationUuid}`
+    : perfAdvisorStatus?.data?.paEndpointUuid
+      ? `endpoint:${perfAdvisorStatus.data.paEndpointUuid}`
+      : '';
+  const choosesMode = !isUniverseRegisteredToPA || isEdit;
 
   const [mode, setMode] = useState<PaRegistrationMode>(PaRegistrationMode.BASIC);
-  // The selected destination as "<kind>:<uuid>", so one select can offer both kinds.
   const [destinationKey, setDestinationKey] = useState<string>('');
+
+  // The modal stays mounted between openings, so start each one from the universe's current
+  // registration: an edit shows what is in effect now, an enable starts from Basic.
+  useEffect(() => {
+    if (open) {
+      setMode(isEdit ? currentMode : PaRegistrationMode.BASIC);
+      setDestinationKey(isEdit ? currentDestinationKey : '');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
 
   // Connected mode needs a destination to pick: an Aeon integration, or a Perf Advisor endpoint for
   // BYOC. There is nothing to offer until one is configured under Integrations -> Perf Advisor.
   const destinationQuery = {
-    query: { enabled: isPaOnlineModeEnabled && open && !isUniverseRegisteredToPA }
+    query: { enabled: isPaOnlineModeEnabled && open && choosesMode }
   };
   const { data: integrations = [] } = useListAeonIntegrations(undefined, destinationQuery);
   const { data: endpoints = [] } = useListPerfAdvisorEndpoints(undefined, destinationQuery);
@@ -86,7 +112,9 @@ export const EnablePerfAdvisorModal = ({
   const selectedDestination = destinations.find(
     (destination) => `${destination.kind}:${destination.uuid}` === destinationKey
   );
-  const canSelectOnline = isPaOnlineModeEnabled && destinations.length > 0;
+  const canSelectOnline =
+    (isPaOnlineModeEnabled && destinations.length > 0) ||
+    (isEdit && currentMode === PaRegistrationMode.ONLINE);
 
   const handleTaskSuccess = (resp: any) => {
     setTimeout(() => {
@@ -141,11 +169,7 @@ export const EnablePerfAdvisorModal = ({
   );
 
   const onSubmit = async () => {
-    if (enableAdvancedObservabilityOnly) {
-      await registerUniverse.mutateAsync({ mode: PaRegistrationMode.ADVANCED });
-    } else if (disableAdvancedObservabilityOnly) {
-      await registerUniverse.mutateAsync({ mode: PaRegistrationMode.BASIC });
-    } else if (isUniverseRegisteredToPA) {
+    if (isUniverseRegisteredToPA && !isEdit) {
       await disablePerfAdvisorToUniverse.mutateAsync();
     } else {
       await registerUniverse.mutateAsync({
@@ -156,14 +180,11 @@ export const EnablePerfAdvisorModal = ({
     onClose();
   };
 
-  const title =
-    paModalIntention === PerfAdvisorModalIntention.ENABLE_ADVANCED_OBSERVABILITY_ONLY
-      ? t('universeActions.paUniverseStatus.enableAdvancedObservability')
-      : paModalIntention === PerfAdvisorModalIntention.DISABLE_ADVANCED_OBSERVABILITY_ONLY
-        ? t('universeActions.paUniverseStatus.disableAdvancedObservabilityTitle')
-        : isUniverseRegisteredToPA
-          ? t('universeActions.paUniverseStatus.disableTitle')
-          : t('universeActions.paUniverseStatus.enableTitle');
+  const title = isEdit
+    ? t('universeActions.paUniverseStatus.editTitle')
+    : isUniverseRegisteredToPA
+      ? t('universeActions.paUniverseStatus.disableTitle')
+      : t('universeActions.paUniverseStatus.enableTitle');
 
   const modeOptions = [
     {
@@ -171,7 +192,7 @@ export const EnablePerfAdvisorModal = ({
       label: t('universeActions.paUniverseStatus.modeBasic'),
       'data-testid': 'EnablePerfAdvisorModal-ModeBasic'
     },
-    ...(isEmbeddedPAEnabled
+    ...(isEmbeddedPAEnabled || (isEdit && currentMode === PaRegistrationMode.ADVANCED)
       ? [
           {
             value: PaRegistrationMode.ADVANCED,
@@ -191,9 +212,11 @@ export const EnablePerfAdvisorModal = ({
       : [])
   ];
 
+  // Only when Advanced is being turned on, not when an edit leaves it as it is.
   const showLicenseNotice =
-    enableAdvancedObservabilityOnly ||
-    (!isUniverseRegisteredToPA && mode === PaRegistrationMode.ADVANCED);
+    choosesMode &&
+    mode === PaRegistrationMode.ADVANCED &&
+    !(isEdit && currentMode === PaRegistrationMode.ADVANCED);
 
   const licenseNotice = (
     <Box mt={2}>
@@ -211,37 +234,26 @@ export const EnablePerfAdvisorModal = ({
     </Box>
   );
 
-  const bodyContent = enableAdvancedObservabilityOnly ? (
-    <>
-      <Box component="span" display="block">
-        <Trans
-          i18nKey="universeActions.paUniverseStatus.enableAdvancedObservabilitySubText"
-          values={{ universeName: universeData.name }}
-          components={{ strong: <strong /> }}
-        />
-      </Box>
-      {licenseNotice}
-    </>
-  ) : disableAdvancedObservabilityOnly ? (
-    <Box component="span" display="block">
-      <Trans
-        i18nKey="universeActions.paUniverseStatus.disableAdvancedObservabilitySubText"
-        values={{ universeName: universeData.name }}
-        components={{ strong: <strong /> }}
-      />
-    </Box>
-  ) : (
+  const bodyContent = (
     <>
       <span>
-        <Trans
-          i18nKey={'universeActions.paUniverseStatus.subText'}
-          values={{
-            universeName: universeData.name,
-            action: isUniverseRegisteredToPA ? 'disable' : 'enable'
-          }}
-        />
+        {isEdit ? (
+          <Trans
+            i18nKey="universeActions.paUniverseStatus.editSubText"
+            values={{ universeName: universeData.name }}
+            components={{ strong: <strong /> }}
+          />
+        ) : (
+          <Trans
+            i18nKey={'universeActions.paUniverseStatus.subText'}
+            values={{
+              universeName: universeData.name,
+              action: isUniverseRegisteredToPA ? 'disable' : 'enable'
+            }}
+          />
+        )}
       </span>
-      {!isUniverseRegisteredToPA && modeOptions.length > 1 && (
+      {choosesMode && modeOptions.length > 1 && (
         <Box mt={2}>
           <YBRadioGroup
             label={t('universeActions.paUniverseStatus.modeLabel')}
@@ -252,7 +264,7 @@ export const EnablePerfAdvisorModal = ({
         </Box>
       )}
       {showLicenseNotice && licenseNotice}
-      {!isUniverseRegisteredToPA && mode === PaRegistrationMode.ONLINE && (
+      {choosesMode && mode === PaRegistrationMode.ONLINE && (
         <Box mt={2} display="flex" flexDirection="column" gridGap={8}>
           <Typography variant="body2">
             {t('universeActions.paUniverseStatus.onlineDestinationLabel')}
@@ -272,17 +284,25 @@ export const EnablePerfAdvisorModal = ({
               </MenuItem>
             ))}
           </YBSelect>
-          <Typography variant="body2" color="textSecondary">
-            {t('universeActions.paUniverseStatus.onlinePrerequisite')}
-          </Typography>
+          {/* YBA registers the universe with YBM itself; a Perf Advisor endpoint has to know it. */}
+          {selectedDestination?.kind === 'endpoint' && (
+            <Typography variant="body2" color="textSecondary">
+              {t('universeActions.paUniverseStatus.onlinePrerequisite')}
+            </Typography>
+          )}
         </Box>
       )}
     </>
   );
 
-  // Connected mode without a destination is rejected by the API, so don't let it be submitted.
+  // Connected mode without a destination is rejected by the API, so don't let it be submitted. An
+  // edit that changes nothing would only re-run the registration.
+  const isUnchanged =
+    isEdit &&
+    mode === currentMode &&
+    (mode !== PaRegistrationMode.ONLINE || destinationKey === currentDestinationKey);
   const isSubmitDisabled =
-    !isUniverseRegisteredToPA && mode === PaRegistrationMode.ONLINE && !selectedDestination;
+    (choosesMode && mode === PaRegistrationMode.ONLINE && !selectedDestination) || isUnchanged;
 
   return (
     <YBModal
