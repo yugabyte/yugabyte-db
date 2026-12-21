@@ -138,6 +138,7 @@ import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
 import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
+import org.junit.After;
 import org.junit.AssumptionViolatedException;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -278,6 +279,10 @@ public abstract class LocalProviderUniverseTestBase extends CommissionerBaseTest
 
   protected static String ybVersion;
   protected static String ybBinPath;
+  // The class's DB version and bin path from setUpEnv. useDBVersion changes ybVersion and ybBinPath
+  // for one test, and restoreDBVersion puts these back after every test.
+  private static String defaultYbVersion;
+  private static String defaultYbBinPath;
   protected static String ybcBinPath;
   protected static String baseDir;
   // Shared cache directory for downloaded/extracted YB and YBC binaries (see BINARIES_DIR_ENV_KEY).
@@ -326,6 +331,8 @@ public abstract class LocalProviderUniverseTestBase extends CommissionerBaseTest
     waitForClusterToStabilize = System.getenv(SKIP_WAIT_FOR_CLUSTER_ENV_KEY) == null;
     registerForkLogCleanup();
     setUpYBSoftware(os, arch);
+    defaultYbVersion = ybVersion;
+    defaultYbBinPath = ybBinPath;
     ybcBinPath = System.getenv(YBC_BIN_ENV_KEY);
     setUpYBCSoftware(os, arch);
     subDir = DATE_FORMAT.format(new Date()) + "_" + ProcessHandle.current().pid();
@@ -426,6 +433,49 @@ public abstract class LocalProviderUniverseTestBase extends CommissionerBaseTest
       }
     }
     return null;
+  }
+
+  /**
+   * Downloads dbVersion if it is not cached yet and registers it as a release, so a universe can be
+   * created on it or upgraded to it.
+   *
+   * @param downloadUrlFormat the tarball URL; %s placeholders are filled with os and arch
+   */
+  protected void addDBRelease(String dbVersion, String downloadUrlFormat) {
+    downloadAndSetUpYBSoftware(os, arch, String.format(downloadUrlFormat, os, arch), dbVersion);
+    ObjectNode releases =
+        (ObjectNode) YugawareProperty.get(ReleaseManager.CONFIG_TYPE.name()).getValue();
+    releases.set(dbVersion, getMetadataJson(dbVersion, false).get(dbVersion));
+    YugawareProperty.addConfigProperty(ReleaseManager.CONFIG_TYPE.name(), releases, "release");
+  }
+
+  /**
+   * Creates the universes of the current test on dbVersion, which addDBRelease has set up: sets
+   * ybVersion and ybBinPath and points the provider at its binaries. restoreDBVersion puts the
+   * class's version back after the test.
+   */
+  protected void useDBVersion(String dbVersion) {
+    ybVersion = dbVersion;
+    ybBinPath = deriveYBBinPath(dbVersion);
+    // Only the bin dir changes, so other provider settings a test made, such as a DNS zone, stay.
+    provider.getDetails().getCloudInfo().getLocal().setYugabyteBinDir(ybBinPath);
+    provider.update();
+  }
+
+  /** addDBRelease, then useDBVersion. */
+  protected void useDBVersion(String dbVersion, String downloadUrlFormat) {
+    addDBRelease(dbVersion, downloadUrlFormat);
+    useDBVersion(dbVersion);
+  }
+
+  /**
+   * ybVersion and ybBinPath are static, so a version a test switched to would otherwise carry over
+   * to the next test in the class.
+   */
+  @After
+  public void restoreDBVersion() {
+    ybVersion = defaultYbVersion;
+    ybBinPath = defaultYbBinPath;
   }
 
   public static String deriveYBBinPath(String version) {

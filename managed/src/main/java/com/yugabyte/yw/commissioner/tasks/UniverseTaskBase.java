@@ -1482,26 +1482,37 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   /**
    * Captures the delta between the clean pre-task universe definition and the intended target
    * definition. Invoked from the freeze callback wrapper in {@link #createFreezeUniverseTask} after
-   * the freeze callback, using the pre-lock snapshot as {@code beforeUDTP}. A rerun of an attempt
-   * that left the rollback-safe window keeps that attempt's pre-edit state as "before" instead, and
-   * stays not rollbackable.
+   * the freeze callback, using the pre-lock snapshot as {@code beforeUDTP}. A rerun keeps the
+   * failed attempt's "before", rollbackSafe and rollbackSupported, and diffs that "before" against
+   * its own target.
    */
   protected void captureStateTransitionDelta(
       Universe universe,
       UniverseDefinitionTaskParams beforeUDTP,
       UniverseDefinitionTaskParams targetUDTP) {
-    // A checkpoint is still here only if an earlier attempt failed and this rerun took over its
-    // placement lock. If that attempt crossed its rollback checkpoint (left the rollback-safe
-    // window), the current universe is no longer the real pre-edit state. Keep the earlier
-    // checkpoint's "before", which still is, and stay non-rollbackable.
+    // A checkpoint is still here only if this task took over the placement lock of a failed task.
+    // A rerun (same task type) keeps it whole: the failed attempt may have changed nodes inside the
+    // rollback-safe window (a VM image upgrade records each finished node's image), so the current
+    // universe is no longer the pre-task state. Another task type taking over the lock, such as
+    // the ReadOnlyClusterDelete that rolls back a failed ReadOnlyClusterCreate, gets its own
+    // checkpoint, unless the failed task already left its safe window: then the current universe
+    // isn't the pre-task state either, so it keeps that "before" and stays not rollbackable.
     StateTransitionDetails existing = universe.getStateTransitionDetails();
-    boolean rollbackSafe = existing == null || existing.isRollbackSafe();
+    boolean rerun =
+        existing != null
+            && isPlacementLockHeldBy(beforeUDTP, getTaskExecutor().getTaskType(getClass()));
+    boolean keepBefore = existing != null && (rerun || !existing.isRollbackSafe());
+    boolean rollbackSafe = !keepBefore || existing.isRollbackSafe();
+    // Boxed: checkpoints from older builds have no marker, and a rerun keeps that.
+    Boolean rollbackSupported =
+        rerun ? existing.getRollbackSupported() : Boolean.valueOf(isRollbackSupported());
     UniverseDefinitionTaskParams before = beforeUDTP;
-    if (!rollbackSafe) {
+    if (keepBefore) {
       log.info(
-          "Universe {} keeps the pre-edit state and rollbackSafe=false of an earlier failed"
-              + " attempt",
-          universe.getUniverseUUID());
+          "Universe {} keeps the pre-task state of the failed task (rerun={}, rollbackSafe={})",
+          universe.getUniverseUUID(),
+          rerun,
+          rollbackSafe);
       before = existing.getBeforeUniverseDetails();
     }
     // state_transition_details is saved without the redaction universe_details_json gets, so
@@ -1512,8 +1523,20 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
             RedactingService.filterSecretFieldsForStorage(Json.toJson(before)),
             RedactingService.filterSecretFieldsForStorage(Json.toJson(targetUDTP)),
             new NodeDetailsArrayComparator());
-    universe.setStateTransitionDetails(new StateTransitionDetails(rollbackSafe, delta));
+    universe.setStateTransitionDetails(
+        new StateTransitionDetails(rollbackSafe, delta, rollbackSupported));
     auditService.updateTaskDiff(getTaskUUID(), DeltaEvaluator.generateOnlyDelta(delta));
+  }
+
+  /**
+   * Whether this build's rollback of this task type restores its checkpoint, recorded in the
+   * checkpoint as {@code rollbackSupported}. Not {@code @CanRollback} or the rollback task map:
+   * those also cover tasks such as SoftwareUpgradeYB and ReadOnlyClusterCreate, whose rollback is a
+   * separate task that ignores the checkpoint, and which never mark it unsafe.
+   */
+  protected boolean isRollbackSupported() {
+    return getCommissioner()
+        .rollbackRequiresStateTransitionDetails(getTaskExecutor().getTaskType(getClass()));
   }
 
   /**
@@ -1546,7 +1569,16 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
 
   /** Whether the universe's placement lock is held by a task of the given type. */
   protected static boolean isPlacementLockHeldBy(Universe universe, TaskType taskType) {
-    UUID taskUuid = universe.getUniverseDetails().placementModificationTaskUuid;
+    return isPlacementLockHeldBy(universe.getUniverseDetails(), taskType);
+  }
+
+  /**
+   * As {@link #isPlacementLockHeldBy(Universe, TaskType)}, for a snapshot of the universe details,
+   * such as the one taken before this task's freeze took the lock.
+   */
+  private static boolean isPlacementLockHeldBy(
+      UniverseDefinitionTaskParams universeDetails, TaskType taskType) {
+    UUID taskUuid = universeDetails.placementModificationTaskUuid;
     return taskUuid != null
         && TaskInfo.maybeGet(taskUuid).map(t -> t.getTaskType() == taskType).orElse(false);
   }
