@@ -114,14 +114,6 @@ struct od_server {
 	od_id_t yb_unnamed_prep_stmt_client_id;
 
 	/*
-	 * YB: The id of the logical client whose client context the backend
-	 * last applied, all zero when it has applied none. Unlike the id above
-	 * it survives a detach: the backend keeps the context until another
-	 * client's replaces it.
-	 */
-	od_id_t yb_client_context_client_id;
-
-	/*
 	 * YB: If this is true, it means that some packets have been sent to the
 	 * server after the last Sync packet. This means that we can't detach from
 	 * the server.
@@ -191,8 +183,6 @@ static inline void od_server_init(od_server_t *server, int reserve_prep_stmts)
 	memset(&server->id, 0, sizeof(server->id));
 	memset(&server->yb_unnamed_prep_stmt_client_id, 0,
 	       sizeof(server->yb_unnamed_prep_stmt_client_id));
-	memset(&server->yb_client_context_client_id, 0,
-	       sizeof(server->yb_client_context_client_id));
 
 	od_list_init(&server->yb_prep_stmt_lru);
 	server->yb_prep_stmt_count = 0;

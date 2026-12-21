@@ -146,9 +146,8 @@ static int yb_send_guc_state(od_client_t *client, od_server_t *server,
 }
 
 /*
- * Send the client's context as a 'G' packet of subtype 'C', unless the backend
- * last applied this same client's. Postgres sends no reply to it, so it adds
- * no packet to ignore. Returns 0, or -1 on error.
+ * Send the client's context as a 'G' packet of subtype 'C'. Postgres sends no
+ * reply to it, so it adds no packet to ignore. Returns 0, or -1 on error.
  */
 static int yb_send_client_context(od_client_t *client, od_server_t *server)
 {
@@ -157,12 +156,8 @@ static int yb_send_client_context(od_client_t *client, od_server_t *server)
 	char data[1 + YB_CONN_MGR_CLIENT_CONTEXT_MAX_SIZE];
 	int rc;
 
-	/*
-	 * Nothing to send when the client has no context, or the backend
-	 * already holds it (od_id_cmp() returns 1 for equal ids).
-	 */
-	if (client->yb_client_context_len == 0 ||
-	    od_id_cmp(&server->yb_client_context_client_id, &client->id))
+	/* Nothing to send when the client has no context. */
+	if (client->yb_client_context_len == 0)
 		return 0;
 
 	data[0] = 'C';
@@ -184,8 +179,6 @@ static int yb_send_client_context(od_client_t *client, od_server_t *server)
 			 "failed to send client context packet");
 		return -1;
 	}
-
-	server->yb_client_context_client_id = client->id;
 
 	od_debug(&instance->logger, "deploy", client, server,
 		 "sent client context packet of %d bytes",

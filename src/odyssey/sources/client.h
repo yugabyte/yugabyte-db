@@ -139,9 +139,7 @@ struct od_client {
 	/*
 	 * YB: The client context that Postgres built for this client at
 	 * authentication, kept as opaque bytes to replay on a backend at
-	 * attach. The length is 0 until a context is stored. A context never
-	 * changes once stored, so the client's id also identifies its context:
-	 * a backend that last applied this id already holds these bytes.
+	 * attach. The length is 0 until a context is stored.
 	 */
 	uint16_t yb_client_context_len;
 	char yb_client_context[YB_CONN_MGR_CLIENT_CONTEXT_MAX_SIZE];
