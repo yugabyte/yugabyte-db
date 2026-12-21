@@ -2988,17 +2988,18 @@ paths:
             with the same Idempotency-Key is still in progress.
         '422':
           description: error.code is BACKUP_NOT_COMPLETED for a backup that isn't
-            Completed (error.backup_state), BACKUP_TYPE_DISABLED when the universe
-            has the YSQL or YCQL API of the backup off, YBC_REQUIRED for a YB-Controller
-            backup and a universe without it, KEYSPACE_NOT_IN_BACKUP for an items
-            entry the backup doesn't have and SELECTIVE_RESTORE_UNSUPPORTED for tables
-            of a backup that isn't a YCQL backup taken with YB-Controller (error.keyspace),
-            POINT_IN_TIME_NOT_ENABLED for restore_to_point_in_time_millis and a backup
-            taken without point_in_time_restore, STORAGE_CONFIG_NOT_FOUND when the
-            backup's storage configuration no longer exists and storage_config_uuid
-            isn't given, and STORAGE_CONFIG_TYPE_MISMATCH when storage_config_uuid
-            is of another storage type than the backup's (error.storage_config_uuid).
-            The Idempotency-Key was already used for a different request
+            Completed (error.backup_state); BACKUP_TYPE_DISABLED when the universe
+            has the YSQL or YCQL API of the backup off (error.universe_uuid); YBC_REQUIRED
+            for a YB-Controller backup and a universe without it (error.universe_uuid);
+            KEYSPACE_NOT_IN_BACKUP for an items entry the backup doesn't have (error.keyspace);
+            SELECTIVE_RESTORE_UNSUPPORTED for tables of a backup that isn't a YCQL
+            backup taken with YB-Controller (error.keyspace); POINT_IN_TIME_NOT_ENABLED
+            for restore_to_point_in_time_millis and a backup taken without point_in_time_restore
+            (error.backup_uuid); STORAGE_CONFIG_NOT_FOUND when the backup's storage
+            configuration no longer exists and storage_config_uuid isn't given (error.storage_config_uuid);
+            and STORAGE_CONFIG_TYPE_MISMATCH when storage_config_uuid is of another
+            storage type than the backup's (error.storage_config_uuid). The Idempotency-Key
+            was already used for a different request
         '500':
           description: Server error
       security:
