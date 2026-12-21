@@ -56,6 +56,7 @@
 #include "storage/pg_shmem.h"
 #include <sys/stat.h>
 
+
 static void CheckerModeMain(void);
 static void bootstrap_signals(void);
 static Form_pg_attribute AllocateAttribute(void);

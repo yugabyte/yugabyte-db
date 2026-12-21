@@ -249,7 +249,6 @@ class PublicationVerificationTask : public MultiStepCatalogEntityTask,
   Status ValidateRunnable() override;
   void FinishPollTransaction(bool aborted) override;
   Status CheckPublication();
-  // Whether the DDL committed, judged from the catalog after its transaction has finished.
   Result<bool> ReadOutcomeFromCatalog();
   void TaskCompleted(const Status& status) override;
   void PerformAbort() override;
