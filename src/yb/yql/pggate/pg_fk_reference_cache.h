@@ -44,6 +44,10 @@ class PgFKReferenceCache {
   void AddReference(const LightweightTableYbctid& key);
   Result<bool> IsReferenceExists(
       PgOid database_id, const LightweightTableYbctid& key, YbcPgTableLocalityInfo locality_info);
+  // Same as IsReferenceExists, but for a key no intent was added for: the key is read (and locked)
+  // unless it is already known to exist.
+  Result<bool> LockReference(
+      PgOid database_id, const LightweightTableYbctid& key, YbcPgTableLocalityInfo locality_info);
   Status AddIntent(
       PgOid database_id, const LightweightTableYbctid& key, const IntentOptions& options);
   void OnDeferredTriggersProcessingStarted();

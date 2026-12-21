@@ -1,0 +1,321 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_rc s2_rc s1_ins s2_upd_u s1_commit s2_commit s1_orphans
+step s1_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s1_ins: INSERT INTO c VALUES (1, 500);
+step s2_upd_u: UPDATE p SET u = 100500 WHERE id = 500; <waiting ...>
+step s1_commit: COMMIT;
+step s2_upd_u: <... completed>
+ERROR:  update or delete on table "p" violates foreign key constraint "c_pu_fkey" on table "c"
+step s2_commit: COMMIT;
+step s1_orphans: 
+  SELECT 'c' AS tbl, count(*) FROM c WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = c.pu)
+  UNION ALL
+  SELECT 'c_deferred', count(*) FROM c_deferred d WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = d.pu)
+  ORDER BY 1;
+
+tbl       |count
+----------+-----
+c         |    0
+c_deferred|    0
+(2 rows)
+
+
+starting permutation: s1_rr s2_rr s1_ins s2_upd_u s1_commit s2_commit s1_orphans
+step s1_rr: BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+step s2_rr: BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+step s1_ins: INSERT INTO c VALUES (1, 500);
+step s2_upd_u: UPDATE p SET u = 100500 WHERE id = 500; <waiting ...>
+step s1_commit: COMMIT;
+step s2_upd_u: <... completed>
+ERROR:  update or delete on table "p" violates foreign key constraint "c_pu_fkey" on table "c"
+step s2_commit: COMMIT;
+step s1_orphans: 
+  SELECT 'c' AS tbl, count(*) FROM c WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = c.pu)
+  UNION ALL
+  SELECT 'c_deferred', count(*) FROM c_deferred d WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = d.pu)
+  ORDER BY 1;
+
+tbl       |count
+----------+-----
+c         |    0
+c_deferred|    0
+(2 rows)
+
+
+starting permutation: s1_sr s2_sr s1_ins s2_upd_u s1_commit s2_commit s1_orphans
+step s1_sr: BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+step s2_sr: BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+step s1_ins: INSERT INTO c VALUES (1, 500);
+step s2_upd_u: UPDATE p SET u = 100500 WHERE id = 500; <waiting ...>
+step s1_commit: COMMIT;
+step s2_upd_u: <... completed>
+ERROR:  update or delete on table "p" violates foreign key constraint "c_pu_fkey" on table "c"
+step s2_commit: COMMIT;
+step s1_orphans: 
+  SELECT 'c' AS tbl, count(*) FROM c WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = c.pu)
+  UNION ALL
+  SELECT 'c_deferred', count(*) FROM c_deferred d WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = d.pu)
+  ORDER BY 1;
+
+tbl       |count
+----------+-----
+c         |    0
+c_deferred|    0
+(2 rows)
+
+
+starting permutation: s1_rc s2_rc s2_upd_u s1_ins s2_commit s1_commit s1_orphans
+step s1_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_upd_u: UPDATE p SET u = 100500 WHERE id = 500;
+step s1_ins: INSERT INTO c VALUES (1, 500); <waiting ...>
+step s2_commit: COMMIT;
+step s1_ins: <... completed>
+ERROR:  could not serialize access due to concurrent update (yb_max_query_layer_retries set to 0 are exhausted)
+step s1_commit: COMMIT;
+step s1_orphans: 
+  SELECT 'c' AS tbl, count(*) FROM c WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = c.pu)
+  UNION ALL
+  SELECT 'c_deferred', count(*) FROM c_deferred d WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = d.pu)
+  ORDER BY 1;
+
+tbl       |count
+----------+-----
+c         |    0
+c_deferred|    0
+(2 rows)
+
+
+starting permutation: s1_rr s2_rr s2_upd_u s1_ins s2_commit s1_commit s1_orphans
+step s1_rr: BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+step s2_rr: BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+step s2_upd_u: UPDATE p SET u = 100500 WHERE id = 500;
+step s1_ins: INSERT INTO c VALUES (1, 500); <waiting ...>
+step s2_commit: COMMIT;
+step s1_ins: <... completed>
+ERROR:  could not serialize access due to concurrent update (yb_max_query_layer_retries set to 0 are exhausted)
+step s1_commit: COMMIT;
+step s1_orphans: 
+  SELECT 'c' AS tbl, count(*) FROM c WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = c.pu)
+  UNION ALL
+  SELECT 'c_deferred', count(*) FROM c_deferred d WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = d.pu)
+  ORDER BY 1;
+
+tbl       |count
+----------+-----
+c         |    0
+c_deferred|    0
+(2 rows)
+
+
+starting permutation: s1_sr s2_sr s2_upd_u s1_ins s2_commit s1_commit s1_orphans
+step s1_sr: BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+step s2_sr: BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+step s2_upd_u: UPDATE p SET u = 100500 WHERE id = 500;
+step s1_ins: INSERT INTO c VALUES (1, 500); <waiting ...>
+step s2_commit: COMMIT;
+step s1_ins: <... completed>
+ERROR:  insert or update on table "c" violates foreign key constraint "c_pu_fkey"
+step s1_commit: COMMIT;
+step s1_orphans: 
+  SELECT 'c' AS tbl, count(*) FROM c WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = c.pu)
+  UNION ALL
+  SELECT 'c_deferred', count(*) FROM c_deferred d WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = d.pu)
+  ORDER BY 1;
+
+tbl       |count
+----------+-----
+c         |    0
+c_deferred|    0
+(2 rows)
+
+
+starting permutation: s1_rc s2_rc s1_ins s2_del s1_commit s2_commit s1_orphans
+step s1_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s1_ins: INSERT INTO c VALUES (1, 500);
+step s2_del: DELETE FROM p WHERE id = 500; <waiting ...>
+step s1_commit: COMMIT;
+step s2_del: <... completed>
+ERROR:  update or delete on table "p" violates foreign key constraint "c_pu_fkey" on table "c"
+step s2_commit: COMMIT;
+step s1_orphans: 
+  SELECT 'c' AS tbl, count(*) FROM c WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = c.pu)
+  UNION ALL
+  SELECT 'c_deferred', count(*) FROM c_deferred d WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = d.pu)
+  ORDER BY 1;
+
+tbl       |count
+----------+-----
+c         |    0
+c_deferred|    0
+(2 rows)
+
+
+starting permutation: s1_rc s2_rc s2_del s1_ins s2_commit s1_commit s1_orphans
+step s1_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_del: DELETE FROM p WHERE id = 500;
+step s1_ins: INSERT INTO c VALUES (1, 500); <waiting ...>
+step s2_commit: COMMIT;
+step s1_ins: <... completed>
+ERROR:  could not serialize access due to concurrent update (yb_max_query_layer_retries set to 0 are exhausted)
+step s1_commit: COMMIT;
+step s1_orphans: 
+  SELECT 'c' AS tbl, count(*) FROM c WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = c.pu)
+  UNION ALL
+  SELECT 'c_deferred', count(*) FROM c_deferred d WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = d.pu)
+  ORDER BY 1;
+
+tbl       |count
+----------+-----
+c         |    0
+c_deferred|    0
+(2 rows)
+
+
+starting permutation: s1_rc s2_rc s1_ins s2_upd_v s1_commit s2_commit s1_orphans
+step s1_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s1_ins: INSERT INTO c VALUES (1, 500);
+step s2_upd_v: UPDATE p SET v = 1 WHERE id = 500;
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+step s1_orphans: 
+  SELECT 'c' AS tbl, count(*) FROM c WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = c.pu)
+  UNION ALL
+  SELECT 'c_deferred', count(*) FROM c_deferred d WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = d.pu)
+  ORDER BY 1;
+
+tbl       |count
+----------+-----
+c         |    0
+c_deferred|    0
+(2 rows)
+
+
+starting permutation: s1_rc s2_rc s1_ins s2_upd_id s1_commit s2_commit s1_orphans
+step s1_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s1_ins: INSERT INTO c VALUES (1, 500);
+step s2_upd_id: UPDATE p SET id = 100500 WHERE id = 500;
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+step s1_orphans: 
+  SELECT 'c' AS tbl, count(*) FROM c WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = c.pu)
+  UNION ALL
+  SELECT 'c_deferred', count(*) FROM c_deferred d WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = d.pu)
+  ORDER BY 1;
+
+tbl       |count
+----------+-----
+c         |    0
+c_deferred|    0
+(2 rows)
+
+
+starting permutation: s1_rc s2_rc s2_upd_id s1_ins s2_commit s1_commit s1_orphans
+step s1_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_upd_id: UPDATE p SET id = 100500 WHERE id = 500;
+step s1_ins: INSERT INTO c VALUES (1, 500);
+step s2_commit: COMMIT;
+step s1_commit: COMMIT;
+step s1_orphans: 
+  SELECT 'c' AS tbl, count(*) FROM c WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = c.pu)
+  UNION ALL
+  SELECT 'c_deferred', count(*) FROM c_deferred d WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = d.pu)
+  ORDER BY 1;
+
+tbl       |count
+----------+-----
+c         |    0
+c_deferred|    0
+(2 rows)
+
+
+starting permutation: s1_rc s2_rc s1_ins s2_ins s1_commit s2_commit s1_orphans
+step s1_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s1_ins: INSERT INTO c VALUES (1, 500);
+step s2_ins: INSERT INTO c VALUES (2, 500);
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+step s1_orphans: 
+  SELECT 'c' AS tbl, count(*) FROM c WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = c.pu)
+  UNION ALL
+  SELECT 'c_deferred', count(*) FROM c_deferred d WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = d.pu)
+  ORDER BY 1;
+
+tbl       |count
+----------+-----
+c         |    0
+c_deferred|    0
+(2 rows)
+
+
+starting permutation: s1_rc s2_rc s1_ins_deferred s2_upd_u s2_commit s1_commit s1_orphans
+step s1_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s1_ins_deferred: INSERT INTO c_deferred VALUES (1, 500);
+step s2_upd_u: UPDATE p SET u = 100500 WHERE id = 500;
+step s2_commit: COMMIT;
+step s1_commit: COMMIT;
+ERROR:  insert or update on table "c_deferred" violates foreign key constraint "c_deferred_pu_fkey"
+step s1_orphans: 
+  SELECT 'c' AS tbl, count(*) FROM c WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = c.pu)
+  UNION ALL
+  SELECT 'c_deferred', count(*) FROM c_deferred d WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = d.pu)
+  ORDER BY 1;
+
+tbl       |count
+----------+-----
+c         |    0
+c_deferred|    0
+(2 rows)
+
+
+starting permutation: s1_rc s2_rc s2_upd_u s1_ins_deferred s1_commit s2_commit s1_orphans
+step s1_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_upd_u: UPDATE p SET u = 100500 WHERE id = 500;
+step s1_ins_deferred: INSERT INTO c_deferred VALUES (1, 500);
+step s1_commit: COMMIT; <waiting ...>
+step s2_commit: COMMIT;
+step s1_commit: <... completed>
+ERROR:  insert or update on table "c_deferred" violates foreign key constraint "c_deferred_pu_fkey"
+step s1_orphans: 
+  SELECT 'c' AS tbl, count(*) FROM c WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = c.pu)
+  UNION ALL
+  SELECT 'c_deferred', count(*) FROM c_deferred d WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = d.pu)
+  ORDER BY 1;
+
+tbl       |count
+----------+-----
+c         |    0
+c_deferred|    0
+(2 rows)
+
+
+starting permutation: s1_lock_off s1_rc s2_rc s1_ins s2_upd_u s1_commit s2_commit s1_orphans
+step s1_lock_off: SET yb_fkey_check_lock_unique_index_entry = off;
+step s1_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s2_rc: BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED;
+step s1_ins: INSERT INTO c VALUES (1, 500);
+step s2_upd_u: UPDATE p SET u = 100500 WHERE id = 500;
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+step s1_orphans: 
+  SELECT 'c' AS tbl, count(*) FROM c WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = c.pu)
+  UNION ALL
+  SELECT 'c_deferred', count(*) FROM c_deferred d WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.u = d.pu)
+  ORDER BY 1;
+
+tbl       |count
+----------+-----
+c         |    1
+c_deferred|    0
+(2 rows)
+
