@@ -13,7 +13,7 @@ aliases:
 type: docs
 ---
 
-[DbSchema](https://dbschema.com/) is a visual database tool that supports over 40 databases from a single interface, and can be used to reverse-engineer schemas, edit entity-relationship (ER) diagrams, browse data, visually build queries, and synchronize schemas. This document describes how to connect DbSchema to YugabyteDB databases.
+[DbSchema](https://dbschema.com/) is a visual database tool that supports over 100 SQL and NoSQL databases from a single interface, and can be used to reverse-engineer schemas, edit entity-relationship (ER) diagrams, browse data, visually build queries, and synchronize schemas. This document describes how to connect DbSchema to YugabyteDB databases.
 
 ![DbSchema application](/images/develop/tools/dbschema/dbschema-application.png)
 
