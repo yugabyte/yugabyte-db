@@ -10,8 +10,10 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -347,5 +349,38 @@ public class MasterFailoverTaskTest extends CommissionerBaseTest {
         TaskType.MasterFailover,
         taskParams);
     checkUniverseNodesStates(taskParams.getUniverseUUID());
+  }
+
+  // With an empty key cache, the key push after the master start calls KMS, so fail first.
+  @Test
+  public void testFailoverWithEmptyKeyCacheFailsKmsCheckBeforeMasterStart()
+      throws InterruptedException {
+    TaskInfo taskInfo = submitFailoverWithKmsDown(false /* keyCached */);
+    assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
+    assertKmsCheckFailed(taskInfo);
+    verify(mockNodeManager, never()).nodeCommand(eq(NodeManager.NodeCommandType.Control), any());
+  }
+
+  // With the key cached, the key push needs no KMS call, so the failover runs without the check.
+  @Test
+  public void testFailoverWithCachedKeySkipsKmsCheck() throws InterruptedException {
+    TaskInfo taskInfo = submitFailoverWithKmsDown(true /* keyCached */);
+    assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
+    assertNoKmsCheck(taskInfo);
+  }
+
+  private TaskInfo submitFailoverWithKmsDown(boolean keyCached) throws InterruptedException {
+    setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), false /* kmsWorks */);
+    if (keyCached) {
+      cacheUniverseKey(defaultUniverse.getUniverseUUID());
+    }
+    NodeTaskParams taskParams =
+        UniverseControllerRequestBinder.deepCopy(
+            defaultUniverse.getUniverseDetails(), NodeTaskParams.class);
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    taskParams.nodeName = "host-n1";
+    taskParams.azUuid = UUID.randomUUID();
+    taskParams.expectedUniverseVersion = -1;
+    return waitForTask(commissioner.submit(TaskType.MasterFailover, taskParams));
   }
 }
