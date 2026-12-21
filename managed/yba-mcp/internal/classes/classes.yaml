@@ -326,8 +326,8 @@ commands:
   telemetry-provider s3 list: read
   telemetry-provider splunk create: write
   telemetry-provider splunk delete: write
-  telemetry-provider splunk describe: read
-  telemetry-provider splunk list: read
+  telemetry-provider splunk describe: denied  # Splunk token prints unmasked on YBA before 2.29
+  telemetry-provider splunk list: denied  # Splunk token prints unmasked on YBA before 2.29
   telemetry-provider types: read
   universe attach: write
   universe create: write
