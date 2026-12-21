@@ -1094,18 +1094,18 @@ TEST_F(CDCSDKYsqlTest, TestPublicationDdlWaitsForCleanupOfPublicationDroppedTabl
       std::nullopt, /* include_catalog_tables */ true);
 }
 
-// The commit report and the verification task can both resolve a committed ALTER PUBLICATION ...
-// DROP TABLE, and both must save the same drop time. A later time saved by the slower one could be
-// after the time the table was added back meanwhile, and the cleanup would then take the table out
-// of the slot although it is in the publication again.
-TEST_F(CDCSDKYsqlTest, TestPublicationDropResolvedTwiceSavesOneDropTime) {
+// The commit report and the verification task can both apply the outcome of a publication DDL.
+// The one that gets there first applies it, and the other does nothing. Otherwise the other one
+// could act after the publication DDL record is deleted, e.g. delete the publication DDL record of
+// the next DDL on the publication, which has the same id.
+TEST_F(CDCSDKYsqlTest, TestPublicationDdlOutcomeAppliedOnce) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
-  // No cleanup until the end of the test.
+  // Keeps the pending cleanup of test2 until the test checks it.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_publication_dropped_tables_cleanup_interval_secs) = 3600;
   ToggleDDLMode(/* use_legacy = */ false);
   ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */, false));
 
-  auto table1 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
+  ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
   auto table2 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test2"));
 
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
@@ -1114,14 +1114,18 @@ TEST_F(CDCSDKYsqlTest, TestPublicationDropResolvedTwiceSavesOneDropTime) {
       "rs1", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */,
       test_namespace_name, "pgoutput", "pub1"));
 
-  // Make both the poller and the commit report do the post-commit work of the DROP, the poller
-  // first. The poller picks the drop time and is paused before it saves anything. The commit report
-  // is held until the poller is paused. Then the commit report saves the pending cleanup of test2
-  // and deletes the DROP's record, and the DROP statement returns. The poller is resumed after
-  // test2 is added back.
+  // After the commit, PG waits for the publication DDL record to be deleted, so the DROP below runs
+  // on its own thread. Declared before se_sync_point, which resumes the poller, so that the thread
+  // is joined only after that.
+  std::atomic<bool> drop_done{false};
+  TestThreadHolder thread_holder;
+
+  // The poller gets to the DROP's outcome first and is paused before it changes anything. The
+  // commit report is held until then, so it comes second and must give up.
   std::atomic<bool> poller_paused{false};
   std::atomic<bool> resume_poller{false};
   std::atomic<bool> report_held{false};
+  std::atomic<bool> report_gave_up{false};
   SyncPoint::GetInstance()->SetCallBack(
       "ResolvePublicationDdlState::AfterOutcomeCheck", [&](void*) {
         if (poller_paused.exchange(true)) {
@@ -1131,6 +1135,8 @@ TEST_F(CDCSDKYsqlTest, TestPublicationDropResolvedTwiceSavesOneDropTime) {
           SleepFor(MonoDelta::FromMilliseconds(10));
         }
       });
+  SyncPoint::GetInstance()->SetCallBack(
+      "ResolvePublicationDdlState::OutcomeBeingApplied", [&](void*) { report_gave_up = true; });
   SyncPoint::GetInstance()->SetCallBack(
       "PgClientSession::DdlAtomicityFinishTransaction:BeforeReportYsqlDdlTxnStatus", [&](void*) {
         if (report_held.exchange(true)) {
@@ -1151,32 +1157,26 @@ TEST_F(CDCSDKYsqlTest, TestPublicationDropResolvedTwiceSavesOneDropTime) {
     SyncPoint::GetInstance()->ClearAllCallBacks();
   });
 
-  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 DROP TABLE test2"));
-  ASSERT_TRUE(poller_paused);
-  const auto drop_time =
-      ASSERT_RESULT(GetPendingCleanupTimeOfPublicationDroppedTable(stream_id, table2));
-  ASSERT_TRUE(drop_time.is_valid());
-
-  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 ADD TABLE test2"));
-  ASSERT_GT(ASSERT_RESULT(GetTimeTableLastAddedToPublication(table2, "pub1")), drop_time);
+  thread_holder.AddThreadFunctor([&conn, &drop_done] {
+    ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 DROP TABLE test2"));
+    drop_done = true;
+  });
+  ASSERT_OK(WaitFor(
+      [&report_gave_up] { return report_gave_up.load(); },
+      MonoDelta::FromSeconds(30 * kTimeMultiplier), "The commit report did not give up"));
+  // The report has given up. It must not have saved the pending cleanup of test2 or deleted the
+  // publication DDL record. PG learns that the record is deleted by polling the master, so give the
+  // DROP time to return if it was.
+  SleepFor(MonoDelta::FromSeconds(2 * kTimeMultiplier));
+  ASSERT_FALSE(drop_done);
+  ASSERT_FALSE(
+      ASSERT_RESULT(GetPendingCleanupTimeOfPublicationDroppedTable(stream_id, table2)).is_valid());
 
   resume_poller = true;
-  // Nothing signals when the poller is done, so give it time to save the drop time.
-  SleepFor(MonoDelta::FromSeconds(2 * kTimeMultiplier));
-  ASSERT_EQ(
-      ASSERT_RESULT(GetPendingCleanupTimeOfPublicationDroppedTable(stream_id, table2)), drop_time);
-
-  // test2 was added back after its drop, so the cleanup drops its pending cleanup and keeps it.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_publication_dropped_tables_cleanup_interval_secs) = 1;
-  ASSERT_OK(WaitFor(
-      [&]() -> Result<bool> {
-        return !VERIFY_RESULT(GetPendingCleanupTimeOfPublicationDroppedTable(stream_id, table2))
-                    .is_valid();
-      },
-      MonoDelta::FromSeconds(30 * kTimeMultiplier), "Waiting for the pending cleanup of test2"));
-  VerifyTablesInStreamMetadata(
-      stream_id, {table1.table_id(), table2.table_id()}, "test2 is not kept in the slot",
-      std::nullopt, /* include_catalog_tables */ true);
+  thread_holder.JoinAll();
+  ASSERT_TRUE(drop_done);
+  ASSERT_TRUE(
+      ASSERT_RESULT(GetPendingCleanupTimeOfPublicationDroppedTable(stream_id, table2)).is_valid());
 }
 
 // A table that ALTER PUBLICATION added to a bound stream is one of the stream's own tables: it

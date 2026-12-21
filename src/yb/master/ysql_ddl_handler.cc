@@ -27,6 +27,7 @@
 #include "yb/rpc/scheduler.h"
 
 #include "yb/util/format.h"
+#include "yb/util/scope_exit.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 #include "yb/util/string_util.h"
@@ -1633,16 +1634,19 @@ Status CatalogManager::HandlePublicationDdlTxnCompletion(
     }
   }
 
+  Status first_error;
   for (const auto& state : states) {
-    RETURN_NOT_OK(ResolvePublicationDdlState(state, committed, epoch));
+    auto s = ResolvePublicationDdlState(state, committed, epoch);
+    if (!s.ok() && first_error.ok()) {
+      first_error = std::move(s);
+    }
   }
-  return Status::OK();
+  return first_error;
 }
 
 Status CatalogManager::ResolvePublicationDdlState(
     const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, bool committed,
     const LeaderEpoch& epoch) {
-  HybridTime drop_time;
   {
     auto l = state->LockForWrite();
     if (state->deleted()) {
@@ -1666,29 +1670,30 @@ Status CatalogManager::ResolvePublicationDdlState(
       case SysCdcsdkPublicationDdlStateEntryPB::UNKNOWN:
         return Status::OK();
     }
-    if (committed) {
-      // The drop time must not be before the commit. The slot still streams the changes made to the
-      // dropped tables before the commit, and the cleanup takes a table out of the slot once the
-      // slot is past the drop time. The commit report and the verification task both move the
-      // clock past the commit before they get here, so Now() is not before the commit.
-      if (!state->drop_time().is_valid()) {
-        state->set_drop_time(master_->clock()->Now());
-      }
-      drop_time = state->drop_time();
+    if (!state->TryStartResolvingTxnOutcome()) {
+      TEST_SYNC_POINT("ResolvePublicationDdlState::OutcomeBeingApplied");
+      return STATUS_FORMAT(
+          TryAgain, "The outcome of publication DDL $0 is already being applied", state->id());
     }
   }
+  // Cleared only on failure (see TryStartResolvingTxnOutcome).
+  auto se_stop_resolving = CancelableScopeExit([&state] { state->StopResolvingTxnOutcome(); });
   TEST_SYNC_POINT("ResolvePublicationDdlState::AfterOutcomeCheck");
 
   if (!committed) {
-    return MarkPublicationDdlStateAborted(state, epoch);
+    RETURN_NOT_OK(MarkPublicationDdlStateAborted(state, epoch));
+    se_stop_resolving.Cancel();
+    return Status::OK();
   }
   // The RPC set up the added tables before PG committed. Now save the time they were added to the
   // publication, and the pending cleanups of the dropped tables, then delete the record, which
   // unlocks the publication.
   LOG_WITH_FUNC(INFO) << "Publication DDL " << state->id() << " committed";
   RETURN_NOT_OK(SetTimeTablesLastAddedToPublication(*state, epoch));
-  RETURN_NOT_OK(ScheduleCleanupOfPublicationDroppedTables(*state, drop_time, epoch));
-  return DeletePublicationDdlState(state, epoch);
+  RETURN_NOT_OK(ScheduleCleanupOfPublicationDroppedTables(*state, epoch));
+  RETURN_NOT_OK(DeletePublicationDdlState(state, epoch));
+  se_stop_resolving.Cancel();
+  return Status::OK();
 }
 
 void CatalogManager::ScheduleVerifyPublicationDdl(

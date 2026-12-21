@@ -3948,9 +3948,9 @@ Status CatalogManager::DeletePublicationDdlState(
   {
     auto l = state->LockForWrite();
     RETURN_NOT_OK(sys_catalog_->Delete(epoch, state));
+    state->SetDeleted();
     l.Commit();
   }
-  state->SetDeleted();
   LockGuard lock(ddl_txn_verifier_mutex_);
   if (const auto it = cdcsdk_publication_ddl_state_map_.find(state->publication_id());
       it != cdcsdk_publication_ddl_state_map_.end() && it->second == state) {
@@ -4033,7 +4033,7 @@ Status CatalogManager::SetTimeTablesLastAddedToPublication(
 }
 
 Status CatalogManager::ScheduleCleanupOfPublicationDroppedTables(
-    const CdcsdkPublicationDdlStateInfo& state, HybridTime drop_time, const LeaderEpoch& epoch) {
+    const CdcsdkPublicationDdlStateInfo& state, const LeaderEpoch& epoch) {
   NamespaceId namespace_id;
   std::string publication_name;
   std::vector<TableId> table_ids;
@@ -4047,7 +4047,11 @@ Status CatalogManager::ScheduleCleanupOfPublicationDroppedTables(
     return Status::OK();
   }
 
-  SCHECK(drop_time.is_valid(), InvalidArgument, "No drop time provided for the dropped tables");
+  // A slot reads the dropped tables up to the DDL's commit, so it must not lose them before it is
+  // past the commit. The commit report and the verification task both move the clock past the
+  // commit before the outcome is applied, so now is at or after it. A retry picks a later time,
+  // which only delays the cleanup.
+  const auto drop_time = master_->clock()->Now();
 
   std::vector<CDCStreamInfoPtr> streams;
   {
