@@ -19,6 +19,8 @@
 #include <map>
 #include <utility>
 
+#include <google/protobuf/io/coded_stream.h>
+
 #include "yb/cdc/cdc_error.h"
 #include "yb/cdc/cdc_producer.h"
 #include "yb/cdc/xrepl_stream_metadata.h"
@@ -55,11 +57,13 @@
 #include "yb/util/metrics.h"
 #include "yb/util/monotime.h"
 #include "yb/util/scope_exit.h"
+#include "yb/util/size_literals.h"
 #include "yb/util/status_format.h"
 #include "yb/util/thread.h"
 #include "yb/util/unique_lock.h"
 
 using namespace std::literals;
+using namespace yb::size_literals;
 
 DEFINE_RUNTIME_int32(local_catalog_push_interval_ms, 60000,
     "How often the master leader pushes the system catalog changes to the tserver copies of the "
@@ -81,6 +85,19 @@ DEFINE_test_flag(int32, local_catalog_push_delay_before_send_ms, 0,
     "term and before it sends to the tservers.");
 DEFINE_test_flag(bool, local_catalog_push_fail_batch_build, false,
     "Have every build of a system catalog push batch fail.");
+
+DEFINE_RUNTIME_uint32(local_catalog_push_page_bytes, 1024 * 1024,
+    "Size of the change records at which the master seals a page of system catalog changes for "
+    "the tserver copies of the catalog.");
+DEFINE_validator(local_catalog_push_page_bytes, FLAG_GT_VALUE_VALIDATOR(0));
+
+DEFINE_RUNTIME_uint32(local_catalog_release_inline_max_bytes, 4 * 1024 * 1024,
+    "The most change pages, in bytes, that an object lock release carries to one tserver's copy "
+    "of the system catalog. A copy that needs more answers the release that it is behind and is "
+    "caught up by a push cycle.");
+
+DEFINE_test_flag(bool, local_catalog_fail_release_certify, false,
+    "Fail every certification of a safe time for object lock releases.");
 
 DECLARE_uint64(rpc_max_message_size);
 
@@ -136,6 +153,19 @@ METRIC_DEFINE_counter(cluster, local_catalog_push_bytes,
 METRIC_DEFINE_counter(cluster, local_catalog_push_records,
     "Local catalog push records", yb::MetricUnit::kEntries,
     "Change records sent to the tserver copies of the catalog.");
+
+METRIC_DEFINE_counter(cluster, local_catalog_release_certifications,
+    "Local catalog release certifications", yb::MetricUnit::kOperations,
+    "Certifications of a safe time that object lock releases are gated on. Releases that arrive "
+    "while one runs share the next.");
+METRIC_DEFINE_counter(cluster, local_catalog_release_ungated,
+    "Local catalog ungated releases", yb::MetricUnit::kRequests,
+    "Object lock releases with catalog versions sent without a gate on the tserver copies of the "
+    "catalog, because the YSQL lease or invalidation messages are off.");
+METRIC_DEFINE_counter(cluster, local_catalog_release_certify_failures,
+    "Local catalog release certify failures", yb::MetricUnit::kOperations,
+    "Certifications for object lock releases that failed. Their releases send nothing and are "
+    "retried.");
 
 METRIC_DEFINE_event_stats(cluster, local_catalog_push_cycle_duration,
     "Local catalog push cycle duration", yb::MetricUnit::kMicroseconds,
@@ -204,6 +234,12 @@ Status LeaseLapsedStatus() {
   return STATUS(TryAgain, "System catalog leader has no leader lease");
 }
 
+// The bytes a page takes in a LocalCatalogChangesPB: its tag and length, then its body.
+size_t EncodedPageBytes(const tserver::PushCatalogChangesRequestPB& page) {
+  const auto bytes = page.ByteSizeLong();
+  return 1 + google::protobuf::io::CodedOutputStream::VarintSize64(bytes) + bytes;
+}
+
 tserver::PushCatalogChangesRequestPB NewBatch(const OpId& from, int64_t leader_term) {
   tserver::PushCatalogChangesRequestPB batch;
   from.ToPB(batch.mutable_from_op_id());
@@ -235,6 +271,10 @@ class SysCatalogPusherMetrics {
         stalls(METRIC_local_catalog_push_stalls.Instantiate(entity)),
         bytes(METRIC_local_catalog_push_bytes.Instantiate(entity)),
         records(METRIC_local_catalog_push_records.Instantiate(entity)),
+        release_certifications(METRIC_local_catalog_release_certifications.Instantiate(entity)),
+        release_ungated(METRIC_local_catalog_release_ungated.Instantiate(entity)),
+        release_certify_failures(
+            METRIC_local_catalog_release_certify_failures.Instantiate(entity)),
         cycle_duration(METRIC_local_catalog_push_cycle_duration.Instantiate(entity)),
         resolve_intents_wait(METRIC_local_catalog_push_resolve_intents_wait.Instantiate(entity)),
         batch_bytes(METRIC_local_catalog_push_batch_bytes.Instantiate(entity)),
@@ -283,6 +323,9 @@ class SysCatalogPusherMetrics {
   const CounterPtr stalls;
   const CounterPtr bytes;
   const CounterPtr records;
+  const CounterPtr release_certifications;
+  const CounterPtr release_ungated;
+  const CounterPtr release_certify_failures;
   const EventStatsPtr cycle_duration;
   const EventStatsPtr resolve_intents_wait;
   const EventStatsPtr batch_bytes;
@@ -368,6 +411,16 @@ struct SysCatalogPusher::Batch {
   ScopedTrackedConsumption consumption;
 };
 
+struct SysCatalogPusher::CertifyRequest {
+  HybridTime min_safe_time;
+  ReleaseCertificateCallback callback;
+};
+
+struct SysCatalogPusher::BuiltPages {
+  std::vector<tserver::PushCatalogChangesRequestPB> pages;
+  bool reseed = false;
+};
+
 struct SysCatalogPusher::CycleState {
   SysCatalogPusherMetrics* metrics;
   int64_t term;
@@ -423,12 +476,11 @@ struct SysCatalogPusher::CycleState {
   }
 };
 
-// Runs the pusher thread. Throws the Status of a failure to create the thread.
+// Runs a pusher thread. Throws the Status of a failure to create the thread.
 class SysCatalogPusher::RunThread {
  public:
-  explicit RunThread(SysCatalogPusher* pusher) {
-    auto status = Thread::Create(
-        "catalog manager", "sys_catalog_pusher", &SysCatalogPusher::Run, pusher, &thread_);
+  RunThread(SysCatalogPusher* pusher, const char* name, void (SysCatalogPusher::*run)()) {
+    auto status = Thread::Create("catalog manager", name, run, pusher, &thread_);
     if (!status.ok()) {
       throw status;
     }
@@ -465,7 +517,9 @@ SysCatalogPusher::~SysCatalogPusher() {
 Status SysCatalogPusher::Start() {
   DCHECK(!thread_);
   try {
-    thread_ = std::make_unique<RunThread>(this);
+    thread_ = std::make_unique<RunThread>(this, "sys_catalog_pusher", &SysCatalogPusher::Run);
+    certifier_thread_ = std::make_unique<RunThread>(
+        this, "sys_catalog_certifier", &SysCatalogPusher::RunCertifier);
   } catch (const Status& status) {
     return status;
   }
@@ -485,6 +539,9 @@ void SysCatalogPusher::CompleteShutdown() {
   StartShutdown();
   if (thread_) {
     thread_->Stop();
+  }
+  if (certifier_thread_) {
+    certifier_thread_->Stop();
   }
   // Waits for a cycle that another caller of TEST_RunCycle is running.
   std::lock_guard lock(cycle_mutex_);
@@ -589,6 +646,8 @@ void SysCatalogPusher::NoteLeaderTerm(int64_t term) {
       target.state = TargetState();
     }
     last_cycle_caught_up_all_ = false;
+    std::lock_guard lock(positions_mutex_);
+    positions_.clear();
   }
   const bool was_leader = leader_term_ != OpId::kUnknownTerm;
   const bool is_leader = term != OpId::kUnknownTerm;
@@ -702,13 +761,35 @@ Status SysCatalogPusher::RetryInSlices(
 
 Result<std::optional<SysCatalogPusher::Certificate>> SysCatalogPusher::Certify(
     const CycleLeader& leader) {
-  const auto deadline = leader.deadline;
+  int64_t current_term = OpId::kUnknownTerm;
+  bool lease_lapsed = false;
+  auto certificate = VERIFY_RESULT(CertifyAt(
+      leader.tablet_peer, *leader.consensus, leader.term, HybridTime::kMin, leader.deadline,
+      &current_term, &lease_lapsed));
+  if (certificate) {
+    return certificate;
+  }
+  NoteLeaderTerm(lease_lapsed ? leader_term_ : current_term);
+  if (lease_lapsed) {
+    return LeaseLapsedStatus();
+  }
+  return std::nullopt;
+}
+
+Result<std::optional<SysCatalogPusher::Certificate>> SysCatalogPusher::CertifyAt(
+    const std::shared_ptr<tablet::TabletPeer>& tablet_peer, consensus::RaftConsensus& consensus,
+    int64_t term, HybridTime min_allowed, CoarseTimePoint deadline, int64_t* changed_term,
+    bool* lease_lapsed) {
+  auto tablet = VERIFY_RESULT(tablet_peer->shared_tablet());
+  auto* participant = tablet->transaction_participant();
+  if (!participant) {
+    return STATUS(IllegalState, "System catalog tablet has no transaction participant");
+  }
   HybridTime safe_time;
   RETURN_NOT_OK(RetryInSlices(
       deadline, "No leader safe time for the system catalog",
-      [&leader, &safe_time](CoarseTimePoint slice_deadline) -> Result<bool> {
-        auto result =
-            leader.tablet->SafeTime(tablet::RequireLease::kTrue, HybridTime::kMin, slice_deadline);
+      [&tablet, min_allowed, &safe_time](CoarseTimePoint slice_deadline) -> Result<bool> {
+        auto result = tablet->SafeTime(tablet::RequireLease::kTrue, min_allowed, slice_deadline);
         if (!result.ok()) {
           if (result.status().IsTimedOut()) {
             return false;
@@ -726,8 +807,8 @@ Result<std::optional<SysCatalogPusher::Certificate>> SysCatalogPusher::Certify(
   const auto resolve_start = MonoTime::Now();
   RETURN_NOT_OK(RetryInSlices(
       deadline, "System catalog intents did not resolve",
-      [this, &leader, safe_time](CoarseTimePoint slice_deadline) -> Result<bool> {
-        auto status = leader.participant->ResolveIntents(
+      [this, participant, safe_time](CoarseTimePoint slice_deadline) -> Result<bool> {
+        auto status = participant->ResolveIntents(
             safe_time, slice_deadline, tablet::WaitForApply::kFalse);
         if (status.IsTimedOut()) {
           ++TEST_resolve_intents_timeouts_;
@@ -741,14 +822,16 @@ Result<std::optional<SysCatalogPusher::Certificate>> SysCatalogPusher::Certify(
 
   // Every entry at or before safe_time is committed: SafeTime advances past an op only once it is
   // committed and applied, and ResolveIntents above waits for APPLYING records to be replicated.
-  const auto end_index = leader.consensus->GetLastCommittedOpId().index;
+  const auto end_index = consensus.GetLastCommittedOpId().index;
   if (FLAGS_TEST_local_catalog_push_delay_before_term_check_ms > 0) {
     SleepFor(MonoDelta::FromMilliseconds(FLAGS_TEST_local_catalog_push_delay_before_term_check_ms));
   }
-  if (const auto observed = ObserveLeader(*leader.consensus); observed.term != leader.term) {
-    NoteLeaderTerm(observed.TermToRecord(leader_term_));
-    if (observed.lease_lapsed) {
-      return LeaseLapsedStatus();
+  if (const auto observed = ObserveLeader(consensus); observed.term != term) {
+    if (changed_term) {
+      *changed_term = observed.term;
+    }
+    if (lease_lapsed) {
+      *lease_lapsed = observed.lease_lapsed;
     }
     return std::nullopt;
   }
@@ -756,6 +839,204 @@ Result<std::optional<SysCatalogPusher::Certificate>> SysCatalogPusher::Certify(
     .safe_time = safe_time,
     .end_index = end_index,
   };
+}
+
+bool SysCatalogPusher::GatesReleases() const {
+  return IsYsqlLeaseEnabled() && FLAGS_ysql_yb_enable_invalidation_messages;
+}
+
+void SysCatalogPusher::NoteUngatedRelease() {
+  IncrementCounter(metrics_->release_ungated);
+}
+
+void SysCatalogPusher::CertifyForRelease(
+    HybridTime min_safe_time, ReleaseCertificateCallback callback) {
+  {
+    std::lock_guard lock(wake_mutex_);
+    if (!closing_) {
+      certify_requests_.push_back(CertifyRequest {
+        .min_safe_time = min_safe_time,
+        .callback = std::move(callback),
+      });
+      callback = nullptr;
+    }
+  }
+  if (callback) {
+    callback(ShutdownStatus());
+    return;
+  }
+  wake_cv_.notify_all();
+}
+
+void SysCatalogPusher::RunCertifier() {
+  for (;;) {
+    std::vector<CertifyRequest> requests;
+    bool closing;
+    {
+      UniqueLock lock(wake_mutex_);
+      wake_cv_.wait(GetLockForCondition(lock), [this]() REQUIRES(wake_mutex_) {
+        return closing_ || !certify_requests_.empty();
+      });
+      closing = closing_;
+      requests.swap(certify_requests_);
+    }
+    if (closing) {
+      for (auto& request : requests) {
+        request.callback(ShutdownStatus());
+      }
+      return;
+    }
+    auto min_safe_time = HybridTime::kMin;
+    for (const auto& request : requests) {
+      min_safe_time = std::max(min_safe_time, request.min_safe_time);
+    }
+    IncrementCounter(metrics_->release_certifications);
+    auto result = CertifyRelease(min_safe_time);
+    if (!result.ok()) {
+      IncrementCounter(metrics_->release_certify_failures);
+      YB_LOG_EVERY_N_SECS(WARNING, 10)
+          << "Certification of a safe time for " << requests.size() << " object lock releases "
+          << "failed: " << result.status();
+      // The cycle records a new leader term, which the certifier does not write.
+      RequestCycle();
+    }
+    for (auto& request : requests) {
+      request.callback(result);
+    }
+  }
+}
+
+Result<SysCatalogPusher::ReleaseCertificatePtr> SysCatalogPusher::CertifyRelease(
+    HybridTime min_safe_time) {
+  if (FLAGS_TEST_local_catalog_fail_release_certify) {
+    return STATUS(TryAgain, "Failing the release certification for a test");
+  }
+  auto tablet_peer = catalog_manager_.tablet_peer();
+  if (!tablet_peer) {
+    return STATUS(IllegalState, "No system catalog tablet");
+  }
+  auto consensus = VERIFY_RESULT(tablet_peer->GetRaftConsensus());
+  const auto observed = ObserveLeader(*consensus);
+  if (observed.lease_lapsed) {
+    return LeaseLapsedStatus();
+  }
+  const auto term = observed.term;
+  if (term == OpId::kUnknownTerm) {
+    return STATUS(IllegalState, "Not the system catalog leader");
+  }
+  auto tablet = VERIFY_RESULT(tablet_peer->shared_tablet());
+  auto* participant = tablet->transaction_participant();
+  if (!participant) {
+    return STATUS(IllegalState, "System catalog tablet has no transaction participant");
+  }
+  if (!participant->AllTransactionsLoaded()) {
+    return STATUS(TryAgain, "System catalog transactions are not loaded yet");
+  }
+  const auto deadline = CoarseMonoClock::Now() + FLAGS_master_ts_rpc_timeout_ms * 1ms;
+  auto certificate =
+      VERIFY_RESULT(CertifyAt(tablet_peer, *consensus, term, min_safe_time, deadline));
+  if (!certificate) {
+    return STATUS(IllegalState, "System catalog leader term changed during the certification");
+  }
+  return std::make_shared<const ReleaseCertificate>(ReleaseCertificate {
+    .safe_time = certificate->safe_time,
+    .end_index = certificate->end_index,
+    .term = term,
+    .tablet_peer = std::move(tablet_peer),
+    .consensus = std::move(consensus),
+  });
+}
+
+void SysCatalogPusher::NotePosition(
+    const std::string& ts_uuid, uint64_t lease_epoch, int64_t term, const OpId& position,
+    HybridTime safe_time) {
+  std::lock_guard lock(positions_mutex_);
+  auto [it, inserted] = positions_.try_emplace(ts_uuid);
+  auto& known = it->second;
+  if (!inserted) {
+    if (lease_epoch < known.lease_epoch || term < known.term) {
+      return;
+    }
+    // A late answer must not move the position back.
+    if (lease_epoch == known.lease_epoch && term == known.term) {
+      if (position.index < known.position.index) {
+        return;
+      }
+      if (position.index == known.position.index) {
+        if (safe_time.is_valid() &&
+            (!known.safe_time.is_valid() || safe_time > known.safe_time)) {
+          known.safe_time = safe_time;
+        }
+        return;
+      }
+    }
+  }
+  known = KnownPosition {
+    .lease_epoch = lease_epoch,
+    .term = term,
+    .position = position,
+    .safe_time = safe_time,
+  };
+}
+
+void SysCatalogPusher::ForgetPosition(const std::string& ts_uuid) {
+  std::lock_guard lock(positions_mutex_);
+  positions_.erase(ts_uuid);
+}
+
+void SysCatalogPusher::NoteReleaseAnswer(
+    const std::string& ts_uuid, uint64_t lease_epoch, int64_t term, const OpId& position,
+    HybridTime safe_time) {
+  NotePosition(ts_uuid, lease_epoch, term, position, safe_time);
+}
+
+SysCatalogPusher::ReleasePagesPtr SysCatalogPusher::BuildReleasePages(
+    const ReleaseCertificate& certificate, const std::string& ts_uuid, uint64_t lease_epoch,
+    size_t budget, CoarseTimePoint deadline, ReleasePagesByPosition* built_from) {
+  std::optional<OpId> position;
+  {
+    std::lock_guard lock(positions_mutex_);
+    auto it = positions_.find(ts_uuid);
+    if (it != positions_.end() && it->second.lease_epoch == lease_epoch &&
+        it->second.term == certificate.term) {
+      position = it->second.position;
+    }
+  }
+  if (!position || budget == 0) {
+    return nullptr;
+  }
+  if (built_from) {
+    auto it = built_from->find(*position);
+    if (it == built_from->end()) {
+      it = built_from->emplace(
+          *position, BuildReleasePagesFrom(certificate, ts_uuid, *position, budget, deadline))
+          .first;
+    }
+    return it->second;
+  }
+  return BuildReleasePagesFrom(certificate, ts_uuid, *position, budget, deadline);
+}
+
+SysCatalogPusher::ReleasePagesPtr SysCatalogPusher::BuildReleasePagesFrom(
+    const ReleaseCertificate& certificate, const std::string& ts_uuid, const OpId& position,
+    size_t budget, CoarseTimePoint deadline) {
+  auto built = BuildPages(
+      certificate.tablet_peer, *certificate.consensus, position, certificate.end_index,
+      certificate.safe_time, certificate.term, budget, deadline);
+  if (!built.ok()) {
+    YB_LOG_EVERY_N_SECS(WARNING, 60)
+        << "Cannot build the system catalog pages of an object lock release to " << ts_uuid
+        << " from " << position << ": " << built.status();
+    return nullptr;
+  }
+  if (built->reseed || built->pages.empty()) {
+    return nullptr;
+  }
+  tserver::LocalCatalogChangesPB changes;
+  for (auto& page : built->pages) {
+    *changes.add_pages() = std::move(page);
+  }
+  return std::make_shared<const std::string>(changes.SerializeAsString());
 }
 
 Result<std::optional<SysCatalogPusher::PushCycleResult>> SysCatalogPusher::CertifyAndPush(
@@ -934,6 +1215,7 @@ Status SysCatalogPusher::SendToTargets(CycleState* cycle) {
 
     const auto& resp = answer->resp;
     if (resp.code() == PushCatalogChangesResponsePB::NO_COPY) {
+      ForgetPosition(answer->ts_uuid);
       target.state = TargetState();
       target.no_copy = true;
       target.bootstrapping = false;
@@ -941,6 +1223,7 @@ Status SysCatalogPusher::SendToTargets(CycleState* cycle) {
       continue;
     }
     if (resp.code() == PushCatalogChangesResponsePB::BOOTSTRAPPING) {
+      ForgetPosition(answer->ts_uuid);
       target.state = TargetState();
       target.no_copy = false;
       target.bootstrapping = true;
@@ -992,8 +1275,13 @@ Status SysCatalogPusher::SendToTargets(CycleState* cycle) {
     // Clear state so the reply's {0,0} position is not used as the next From: with an unknown
     // position the next cycle builds a normal (non-reseed) batch from cycle->end.
     if (reseed) {
+      ForgetPosition(answer->ts_uuid);
       target.state = TargetState();
       target.done = true;
+    } else {
+      NotePosition(
+          answer->ts_uuid, target.lease_epoch, cycle->term, *target.state.position,
+          target.state.safe_time);
     }
     if (needs_push(target)) {
       cycle->Enqueue(&target);
@@ -1091,50 +1379,73 @@ Result<const SysCatalogPusher::Batch*> SysCatalogPusher::BuildBatch(
   if (FLAGS_TEST_local_catalog_push_fail_batch_build) {
     return STATUS(IllegalState, "Failing the batch build for a test");
   }
-  const auto deadline = CoarseMonoClock::Now() + FLAGS_master_ts_rpc_timeout_ms * 1ms;
-  auto reseed = [cycle, &from] {
+  auto built = VERIFY_RESULT(BuildPages(
+      cycle->tablet_peer, *cycle->consensus, from, cycle->end.index, cycle->safe_time,
+      cycle->term, /* budget= */ 0,
+      CoarseMonoClock::Now() + FLAGS_master_ts_rpc_timeout_ms * 1ms));
+  if (built.reseed) {
     auto batch = NewBatch(from, cycle->term);
     batch.set_reseed_required(true);
     return cycle->AddBatch(from, std::move(batch));
-  };
+  }
+  RSTATUS_DCHECK_EQ(built.pages.size(), 1U, IllegalState, "Expected one page");
+  return cycle->AddBatch(from, std::move(built.pages.front()));
+}
 
+Result<SysCatalogPusher::BuiltPages> SysCatalogPusher::BuildPages(
+    const std::shared_ptr<tablet::TabletPeer>& tablet_peer, consensus::RaftConsensus& consensus,
+    const OpId& from, int64_t end_index, HybridTime safe_time, int64_t leader_term, size_t budget,
+    CoarseTimePoint deadline) {
+  BuiltPages result;
   // A copy's own position always has a term; only the master's end lacks one.
-  if (from.term == OpId::kUnknownTerm && from.index < cycle->end.index) {
-    return reseed();
+  if (from.term == OpId::kUnknownTerm && from.index < end_index) {
+    result.reseed = true;
+    return result;
   }
   // A copy whose entry at its position differs from this log's, or is not in it, has diverged
   // from it or is too far behind.
   if (from.index > 0 && from.term != OpId::kUnknownTerm) {
-    auto op_id = cycle->consensus->LookupOpId(from.index);
+    auto op_id = consensus.LookupOpId(from.index);
     if (!op_id.ok()) {
       if (op_id.status().IsNotFound() || op_id.status().IsIncomplete()) {
-        return reseed();
+        result.reseed = true;
+        return result;
       }
       return op_id.status();
     }
     if (*op_id != from) {
-      return reseed();
+      result.reseed = true;
+      return result;
     }
   }
 
-  if (from.index >= cycle->end.index) {
-    auto batch = NewBatch(from, cycle->term);
+  if (from.index >= end_index) {
+    auto page = NewBatch(from, leader_term);
     if (from.term != OpId::kUnknownTerm) {
-      batch.set_safe_time(cycle->safe_time.ToUint64());
+      page.set_safe_time(safe_time.ToUint64());
     }
-    return cycle->AddBatch(from, std::move(batch));
+    if (budget == 0 || EncodedPageBytes(page) <= budget) {
+      result.pages.push_back(std::move(page));
+    }
+    return result;
   }
   // A copy always starts from a remote bootstrap at a real position, so a copy at index 0 has
   // nothing to build on.
   if (from.index == 0) {
-    return reseed();
+    result.reseed = true;
+    return result;
   }
 
-  // The cycle already certified (safe_time, end), so the stream is not transactional and the batch
-  // takes its safe time only from the cycle.
+  // Leaves room for the rest of the request.
+  const size_t page_limit =
+      FLAGS_rpc_max_message_size > 1_KB ? FLAGS_rpc_max_message_size - 1_KB : 0;
+  const size_t page_bytes = FLAGS_local_catalog_push_page_bytes;
+
+  // The caller already certified (safe_time, end_index), so the stream is not transactional and a
+  // page takes its safe time only from the certificate.
   auto stream_metadata = std::make_unique<cdc::StreamMetadata>();
   stream_metadata->InitForSysCatalogChangeStream();
-  const auto& tablet_id = cycle->tablet_peer->tablet_id();
+  const auto& tablet_id = tablet_peer->tablet_id();
   const auto stream_id = stream_metadata->GetStreamId();
 
   cdc::GetChangesResponsePB response;
@@ -1143,79 +1454,133 @@ Result<const SysCatalogPusher::Batch*> SysCatalogPusher::BuildBatch(
   consensus::ReplicateMsgsHolder msgs_holder;
 
   bool at_restore = false;
-  cdc::XClusterGetChangesContext xcluster_context{
-      .stream_id = stream_id,
-      .tablet_id = tablet_id,
-      .from_op_id = from,
-      .tablet_peer = cycle->tablet_peer,
-      .update_on_split_op_func =
-          [](const consensus::ReplicateMsg&) -> Status { return Status::OK(); },
-      .mem_tracker = metrics_->mem_tracker,
-      .deadline = deadline,
-      .stream_metadata = stream_metadata.get(),
-      .msgs_holder = &msgs_holder,
-      .resp = &response,
-      .have_more_messages = &have_more_messages,
-      .last_readable_opid_index = &last_readable_opid_index,
-      .override_include_subtransactions = true,
-      // A restore of the system catalog rewrites catalog rows that the WAL does not hold, so a
-      // batch ends before it and a copy is never caught up past it.
-      .update_on_snapshot_op_func =
-          [&at_restore](const consensus::ReplicateMsg& msg) -> Result<bool> {
-            at_restore = msg.snapshot_request().operation() ==
-                         tserver::TabletSnapshotOpRequestPB::RESTORE_SYS_CATALOG;
-            return at_restore;
-          },
+  OpId position = from;
+  auto page = NewBatch(from, leader_term);
+  size_t total_bytes = 0;
+  auto page_has_entries = [&page] {
+    return OpId::FromPB(page.to_op_id()) != OpId::FromPB(page.from_op_id());
+  };
+  auto read_any = [&result, &page_has_entries] {
+    return !result.pages.empty() || page_has_entries();
+  };
+  // Adds the page unless it is over the budget. Returns false once no further page may be added.
+  auto seal = [&]() -> bool {
+    if (position.index >= end_index) {
+      page.set_safe_time(safe_time.ToUint64());
+    }
+    const auto bytes = EncodedPageBytes(page);
+    if (budget != 0 && total_bytes + bytes > budget) {
+      return false;
+    }
+    total_bytes += bytes;
+    result.pages.push_back(std::move(page));
+    page = NewBatch(position, leader_term);
+    return budget != 0;
   };
 
-  OpId checkpoint;
-  while (true) {
+  bool done = false;
+  while (!done && position.index < end_index) {
     response.Clear();
     at_restore = false;
+    cdc::XClusterGetChangesContext xcluster_context{
+        .stream_id = stream_id,
+        .tablet_id = tablet_id,
+        .from_op_id = position,
+        .tablet_peer = tablet_peer,
+        .update_on_split_op_func =
+            [](const consensus::ReplicateMsg&) -> Status { return Status::OK(); },
+        .mem_tracker = metrics_->mem_tracker,
+        .deadline = deadline,
+        .stream_metadata = stream_metadata.get(),
+        .msgs_holder = &msgs_holder,
+        .resp = &response,
+        .have_more_messages = &have_more_messages,
+        .last_readable_opid_index = &last_readable_opid_index,
+        .override_include_subtransactions = true,
+        // A restore of the system catalog rewrites catalog rows that the WAL does not hold, so a
+        // page ends before it and a copy is never caught up past it.
+        .update_on_snapshot_op_func =
+            [&at_restore](const consensus::ReplicateMsg& msg) -> Result<bool> {
+              at_restore = msg.snapshot_request().operation() ==
+                           tserver::TabletSnapshotOpRequestPB::RESTORE_SYS_CATALOG;
+              return at_restore;
+            },
+    };
     auto status = cdc::GetChangesForXCluster(xcluster_context);
     if (!status.ok()) {
       if (cdc::CDCError(status) == cdc::CDCErrorPB::CHECKPOINT_TOO_OLD) {
-        return reseed();
+        if (!read_any()) {
+          result.reseed = true;
+          return result;
+        }
+        break;
       }
       return status;
     }
 
-    checkpoint = OpId::FromPB(response.checkpoint().op_id());
-    if (checkpoint != from) {
+    const auto checkpoint = OpId::FromPB(response.checkpoint().op_id());
+    if (checkpoint == position) {
+      // What was read so far is sent; the next build continues from it.
+      if (read_any()) {
+        break;
+      }
+      // The copy is at the entry just before a restore.
+      // TODO: Apply the restore on the copy in place, and reseed only a copy whose history does
+      // not reach back to the restore time.
+      if (at_restore) {
+        result.reseed = true;
+        return result;
+      }
+      // No progress: the log cache may be over its memory limit. Retry until the deadline.
+      if (CoarseMonoClock::Now() >= deadline) {
+        return STATUS_FORMAT(
+            TimedOut, "No committed entries after $0 to read up to $1; the committed index may be "
+            "behind or the log cache over its memory limit", position, end_index);
+      }
+      if (!WaitUnlessClosing(kCommitWaitInterval)) {
+        return ShutdownStatus();
+      }
+      continue;
+    }
+
+    // Records carry no op id, so a read is never split across pages. A read too large for the RPC
+    // layer cannot be delivered, so a copy that has nothing else to read first is reseeded. A read
+    // stops at consensus_max_batch_size_bytes but returns at least one entry, so only a single
+    // committed entry can exceed the limit, and a copy bootstrapped again starts past it. A copy
+    // is reseeded at most once for each such entry.
+    const size_t read_bytes = response.ByteSizeLong();
+    if (read_bytes > page_limit) {
+      if (!read_any()) {
+        result.reseed = true;
+        return result;
+      }
       break;
     }
-    // The copy is at the entry just before a restore.
-    // TODO: Apply the restore on the copy in place, and reseed only a copy whose history does not
-    // reach back to the restore time.
-    if (at_restore) {
-      return reseed();
+    if (page_has_entries() && page.ByteSizeLong() + read_bytes > page_limit && !seal()) {
+      done = true;
+      break;
     }
-    // No progress: the log cache may be over its memory limit. Retry until the deadline.
-    if (CoarseMonoClock::Now() >= deadline) {
-      return STATUS_FORMAT(
-          TimedOut, "No committed entries after $0 to read up to $1; the committed index may be "
-          "behind or the log cache over its memory limit", from, cycle->end.index);
-    }
-    if (!WaitUnlessClosing(kCommitWaitInterval)) {
-      return ShutdownStatus();
-    }
-  }
 
-  // A response too large for the RPC layer cannot be delivered; reseed. A read stops at
-  // consensus_max_batch_size_bytes but returns at least one entry, so only a single committed entry
-  // can exceed the limit, and a copy bootstrapped again starts past it. A copy is reseeded at most
-  // once for each such entry.
-  if (static_cast<uint64_t>(response.ByteSizeLong()) > FLAGS_rpc_max_message_size) {
-    return reseed();
+    const bool ends_with_change_metadata =
+        response.records_size() > 0 &&
+        response.records(response.records_size() - 1).operation() ==
+            cdc::CDCRecordPB::CHANGE_METADATA;
+    for (auto& record : *response.mutable_records()) {
+      *page.add_records() = std::move(record);
+    }
+    checkpoint.ToPB(page.mutable_to_op_id());
+    position = checkpoint;
+    if (position.index >= end_index) {
+      break;
+    }
+    if ((ends_with_change_metadata || page.ByteSizeLong() >= page_bytes) && !seal()) {
+      done = true;
+    }
   }
-
-  auto batch = NewBatch(from, cycle->term);
-  *batch.mutable_records() = std::move(*response.mutable_records());
-  checkpoint.ToPB(batch.mutable_to_op_id());
-  if (checkpoint.index >= cycle->end.index) {
-    batch.set_safe_time(cycle->safe_time.ToUint64());
+  if (!done && page_has_entries()) {
+    seal();
   }
-  return cycle->AddBatch(from, std::move(batch));
+  return result;
 }
 
 std::optional<SysCatalogPusher::TargetState> SysCatalogPusher::TEST_GetTargetState(

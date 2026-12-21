@@ -771,6 +771,7 @@ Status TabletServer::Init() {
   if (FLAGS_enable_local_tserver_catalog && FLAGS_enable_ysql &&
       !FLAGS_TEST_local_catalog_skip_copy) {
     local_catalog_copy_ = std::make_unique<LocalCatalogCopy>(this, tablet_manager_.get());
+    RETURN_NOT_OK(local_catalog_copy_->Init());
   }
 
   initted_.store(true, std::memory_order_release);

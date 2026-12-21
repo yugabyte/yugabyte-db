@@ -155,5 +155,8 @@ void AcquireObjectLockLocallyWithRetries(
     CoarseTimePoint deadline, StdStatusCallback&& lock_cb,
     std::function<Status(CoarseTimePoint)> check_txn_running);
 
+// The request for logs: the system catalog changes it may carry are replaced by their size.
+std::string ReleaseObjectLockRequestForLog(const ReleaseObjectLockRequestPB& req);
+
 }  // namespace tserver
 }  // namespace yb

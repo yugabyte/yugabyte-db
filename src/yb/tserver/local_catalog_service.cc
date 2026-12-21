@@ -45,6 +45,9 @@ DEFINE_test_flag(int32, local_catalog_push_answer_delay_ms, 0,
 DEFINE_test_flag(int32, local_catalog_push_reseed_answer_delay_ms, 0,
     "Delay the answer to each of the master's system catalog reseeds by this many milliseconds.");
 
+DEFINE_test_flag(bool, enable_local_catalog_read_copy_rows, false,
+    "Answer TEST_ReadCopyRows, which returns the rows of any table of the copy of the catalog.");
+
 namespace yb::tserver {
 
 LocalCatalogServiceImpl::LocalCatalogServiceImpl(
@@ -67,7 +70,7 @@ void LocalCatalogServiceImpl::PushCatalogChanges(
   }
   if (!FLAGS_TEST_local_catalog_record_pushes) {
     if (copy_) {
-      auto status = copy_->HandlePush(*req, resp);
+      auto status = copy_->HandlePush(*req, resp, context.GetClientDeadline());
       if (!status.ok()) {
         context.RespondFailure(status);
         return;
@@ -114,6 +117,30 @@ void LocalCatalogServiceImpl::PushCatalogChanges(
       resp->set_safe_time(safe_time_.ToUint64());
     }
   }
+  context.RespondSuccess();
+}
+
+void LocalCatalogServiceImpl::TEST_ReadCopyRows(
+    const TEST_ReadCopyRowsRequestPB* req, TEST_ReadCopyRowsResponsePB* resp,
+    rpc::RpcContext context) {
+  if (!FLAGS_TEST_enable_local_catalog_read_copy_rows) {
+    context.RespondFailure(
+        STATUS(NotSupported, "Reading the rows of the catalog copy is disabled"));
+    return;
+  }
+  if (!copy_) {
+    context.RespondFailure(STATUS(NotFound, "This tserver keeps no copy of the catalog"));
+    return;
+  }
+  auto result = copy_->TEST_ReadCopyRows(req->table_id());
+  if (!result.ok()) {
+    context.RespondFailure(result.status());
+    return;
+  }
+  for (auto& row : result->first) {
+    resp->add_rows(std::move(row));
+  }
+  resp->set_read_time(result->second.ToUint64());
   context.RespondSuccess();
 }
 

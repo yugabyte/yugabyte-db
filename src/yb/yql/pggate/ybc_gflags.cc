@@ -351,6 +351,7 @@ const YbcPgGFlagsAccessor* YBCGetGFlags() {
           &FLAGS_ysql_yb_pg_partman_use_native_txn_ddl_and_locks,
       .pg_cache_response_trust_auth_lifetime_limit_ms =
           &FLAGS_pg_cache_response_trust_auth_lifetime_limit_ms,
+      .enable_local_tserver_catalog = &FLAGS_enable_local_tserver_catalog,
   };
   // clang-format on
   return &accessor;

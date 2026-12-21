@@ -41,11 +41,15 @@
 #include "yb/master/master_ysql_lease.pb.h"
 #include "yb/master/scoped_leader_shared_lock.h"
 #include "yb/master/sys_catalog.h"
+#include "yb/master/sys_catalog_pusher.h"
 #include "yb/master/ts_manager.h"
 
 #include "yb/rpc/messenger.h"
 #include "yb/rpc/poller.h"
 #include "yb/rpc/rpc_context.h"
+
+#include "yb/tablet/tablet.h"
+#include "yb/tablet/tablet_peer.h"
 
 #include "yb/tserver/tserver.pb.h"
 #include "yb/tserver/tserver_service.proxy.h"
@@ -58,6 +62,7 @@
 #include "yb/util/logging.h"
 #include "yb/util/result.h"
 #include "yb/util/scope_exit.h"
+#include "yb/util/size_literals.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 #include "yb/util/to_stream.h"
@@ -131,12 +136,16 @@ DECLARE_bool(enable_heartbeat_pg_catalog_versions_cache);
 DECLARE_int32(send_wait_for_report_interval_ms);
 DECLARE_bool(enable_object_locking_for_table_locks);
 DECLARE_bool(ysql_yb_enable_invalidation_messages);
+DECLARE_int32(master_ts_rpc_timeout_ms);
+DECLARE_uint32(local_catalog_release_inline_max_bytes);
+DECLARE_uint64(rpc_max_message_size);
 
 namespace yb {
 namespace master {
 
 using namespace std::literals;
 using namespace std::placeholders;
+using namespace yb::size_literals;
 using server::MonitoredTaskState;
 using tserver::AcquireObjectLockRequestPB;
 using tserver::AcquireObjectLockResponsePB;
@@ -279,12 +288,18 @@ class ObjectLockInfoManager::Impl {
       AcquireObjectLockRequestPB&& req, CoarseTimePoint deadline, StdStatusCallback&& callback);
 
   // A release that carries no catalog versions would let tservers unlock before invalidating
-  // their caches, so an error here defers the release instead of sending it without them.
-  Status PopulateDbCatalogVersionCache(ReleaseObjectLockRequestPB& req);
+  // their caches, so an error here defers the release instead of sending it without them. The
+  // versions are read at a time at or above min_read_ht, returned in read_ht. The wait for that
+  // time ends by the deadline.
+  Status PopulateDbCatalogVersionCache(
+      ReleaseObjectLockRequestPB& req, HybridTime min_read_ht = HybridTime::kMin,
+      HybridTime* read_ht = nullptr, CoarseTimePoint deadline = CoarseTimePoint::max());
+  // The read of the catalog versions ends by deadline and by versions_read_deadline.
   Status UnlockObject(
       ReleaseObjectLockRequestPB&& req, std::optional<StdStatusCallback>&& callback = std::nullopt,
       std::optional<LeaderEpoch> leader_epoch = std::nullopt,
-      std::optional<CoarseTimePoint> deadline = std::nullopt);
+      std::optional<CoarseTimePoint> deadline = std::nullopt,
+      CoarseTimePoint versions_read_deadline = CoarseTimePoint::max());
   Status UnlockObjectSync(
       const ReleaseObjectLocksGlobalRequestPB& master_request,
       tserver::ReleaseObjectLockRequestPB&& tserver_request, CoarseTimePoint deadline);
@@ -292,6 +307,21 @@ class ObjectLockInfoManager::Impl {
   void WaitForLockersMultipleGlobal(
       WaitForLockersMultipleRequestPB&& req, CoarseTimePoint deadline,
       StdStatusCallback&& callback);
+  // A release that waits for its certification.
+  struct GatedRelease {
+    ReleaseObjectLockRequestPB req;
+    std::optional<StdStatusCallback> callback;
+    LeaderEpoch epoch;
+    TransactionId txn_id;
+    CoarseDuration timeout;
+    std::shared_ptr<SysCatalogPusher> pusher;
+    HybridTime min_safe_time;
+  };
+  // Launches a release once its certification ends, or leaves it persisted for a retry when the
+  // certification failed.
+  void LaunchGatedRelease(
+      std::shared_ptr<GatedRelease> release,
+      Result<SysCatalogPusher::ReleaseCertificatePtr> certificate);
   Status MaybePopulateHostInfo(ReleaseObjectLockRequestPB& req) EXCLUDES(mutex_);
   Status PopulateHostInfo(const TransactionId& txn_id, ReleaseObjectLockRequestPB& req)
       EXCLUDES(mutex_);
@@ -506,6 +536,13 @@ class UpdateAll {
   virtual std::optional<uint64_t> GetLeaseEpoch(const std::string& uuid) = 0;
   virtual std::string LogPrefix() const = 0;
   virtual const ash::WaitStateInfoPtr& wait_state() const = 0;
+  // Adds the gate on the recipient's copy of the system catalog, and the pages it carries there,
+  // to a release sent to that recipient.
+  virtual void AddLocalCatalogGate(const std::string& uuid, Req* req) const {}
+  // Records the copy's position that a release was answered with. When the copy was behind, also
+  // rebuilds the pages the next attempt carries.
+  virtual void NoteLocalCatalogAnswer(
+      const std::string& uuid, const tserver::ReleaseObjectLockResponsePB& resp, bool behind) {}
 };
 
 template <class Req>
@@ -557,9 +594,26 @@ class UpdateAllTServers : public std::enable_shared_from_this<UpdateAllTServers<
 
   std::string LogPrefix() const override;
 
+  // Gates the release on every recipient's copy of the system catalog reaching min_safe_time,
+  // with pages built against the certificate. Called before Launch.
+  void SetLocalCatalogGate(
+      std::shared_ptr<SysCatalogPusher> pusher, HybridTime min_safe_time,
+      SysCatalogPusher::ReleaseCertificatePtr certificate);
+  void AddLocalCatalogGate(const std::string& uuid, Req* req) const override;
+  void NoteLocalCatalogAnswer(
+      const std::string& uuid, const tserver::ReleaseObjectLockResponsePB& resp,
+      bool behind) override;
+
  private:
   // Returns false if there were no tservers to launch for.
   Result<bool> LaunchRpcs();
+  // Builds the pages of each recipient of this fanout.
+  void BuildLocalCatalogPages() EXCLUDES(local_catalog_mutex_);
+  // The most bytes of pages a request to one recipient may carry.
+  size_t LocalCatalogBudget() const;
+  // The deadline for building pages: a quarter of the time left to the task, and at most
+  // master_ts_rpc_timeout_ms, so that the RPCs keep most of it.
+  CoarseTimePoint LocalCatalogBuildDeadline() const;
   bool DoLaunchRpcs();
   void Done(size_t i, const Status& s);
   void CheckForDone();
@@ -595,6 +649,20 @@ class UpdateAllTServers : public std::enable_shared_from_this<UpdateAllTServers<
   CoarseTimePoint deadline_;
   const TracePtr trace_;
   const ash::WaitStateInfoPtr wait_state_;
+
+  // Set only for a gated release, before Launch.
+  std::shared_ptr<SysCatalogPusher> local_catalog_pusher_;
+  HybridTime local_catalog_min_safe_time_;
+  SysCatalogPusher::ReleaseCertificatePtr local_catalog_certificate_;
+  struct LocalCatalogTarget {
+    uint64_t lease_epoch = 0;
+    // A serialized tserver::LocalCatalogChangesPB, shared by the recipients at the same position.
+    // Null when the recipient is sent none.
+    SysCatalogPusher::ReleasePagesPtr pages;
+  };
+  mutable std::mutex local_catalog_mutex_;
+  std::unordered_map<std::string, LocalCatalogTarget> local_catalog_targets_
+      GUARDED_BY(local_catalog_mutex_);
 };
 
 template <class Req, class Resp>
@@ -1294,7 +1362,8 @@ void ObjectLockInfoManager::Impl::LockObject(
 }
 
 Status ObjectLockInfoManager::Impl::PopulateDbCatalogVersionCache(
-    ReleaseObjectLockRequestPB& req) {
+    ReleaseObjectLockRequestPB& req, HybridTime min_read_ht, HybridTime* out_read_ht,
+    CoarseTimePoint deadline) {
   if (!req.populate_db_catalog_info()) {
     return Status::OK();
   }
@@ -1310,6 +1379,17 @@ Status ObjectLockInfoManager::Impl::PopulateDbCatalogVersionCache(
   // decline rather than repopulating it with pre-stepdown data.
   const auto cache_generation = catalog_manager_.pg_catalog_versions_cache().Generation();
 
+  // The sys catalog's safe time never goes back, so once it has reached min_read_ht the read below
+  // is served at or above it.
+  if (min_read_ht != HybridTime::kMin) {
+    auto tablet = VERIFY_RESULT(catalog_manager_.sys_catalog()->tablet_peer()->shared_tablet());
+    RETURN_NOT_OK_PREPEND(
+        ResultToStatus(tablet->SafeTime(
+            tablet::RequireLease::kTrue, min_read_ht,
+            std::min(deadline, CoarseMonoClock::Now() + FLAGS_master_ts_rpc_timeout_ms * 1ms))),
+        "Couldn't reach the read time of the catalog versions for an exclusive lock release");
+  }
+
   // TODO: Currently, we fetch and send catalog version of all dbs because the cache invalidation
   // logic on the tserver side expects a full report. Fix it and then optimize the below to only
   // send the catalog version of the db being operated on by the txn.
@@ -1320,6 +1400,12 @@ Status ObjectLockInfoManager::Impl::PopulateDbCatalogVersionCache(
       catalog_manager_.GetYsqlAllDBCatalogVersions(
           false /* use_cache */, &versions, &fingerprint, &read_ht),
       "Couldn't read catalog versions for an exclusive lock release");
+  SCHECK_GE(
+      read_ht, min_read_ht, IllegalState,
+      "Catalog versions for an exclusive lock release read below the required time");
+  if (out_read_ht) {
+    *out_read_ht = read_ht;
+  }
   if (versions.empty()) {
     return Status::OK();
   }
@@ -1399,7 +1485,9 @@ Status ObjectLockInfoManager::Impl::UnlockObjectSync(
   auto promise = std::make_shared<std::promise<Status>>();
   WARN_NOT_OK(
       UnlockObject(
-        std::move(tserver_req), [promise](const Status& s) { promise->set_value(s); }),
+        std::move(tserver_req), [promise](const Status& s) { promise->set_value(s); },
+        /* leader_epoch= */ std::nullopt, /* deadline= */ std::nullopt,
+        /* versions_read_deadline= */ deadline),
       "Failed to unlock object");
   auto future = promise->get_future();
   if (future.wait_until(deadline) == std::future_status::ready) {
@@ -1414,8 +1502,13 @@ Status ObjectLockInfoManager::Impl::UnlockObjectSync(
 
 Status ObjectLockInfoManager::Impl::UnlockObject(
     ReleaseObjectLockRequestPB&& req, std::optional<StdStatusCallback>&& callback,
-    std::optional<LeaderEpoch> leader_epoch, std::optional<CoarseTimePoint> deadline) {
+    std::optional<LeaderEpoch> leader_epoch, std::optional<CoarseTimePoint> deadline,
+    CoarseTimePoint versions_read_deadline) {
   VLOG(1) << __PRETTY_FUNCTION__ << ReleaseObjectLockRequestToString(req);
+  // A gated release's task gets the time left before the versions are read and certified.
+  const auto release_timeout =
+      deadline ? std::chrono::duration_cast<CoarseDuration>(*deadline - CoarseMonoClock::Now())
+               : std::chrono::duration_cast<CoarseDuration>(kTserverRpcsTimeoutDefaultSecs);
 
   // Helper lambda to call callback and return status
   auto callback_and_return = [&callback](const Status& status) -> Status {
@@ -1483,9 +1576,27 @@ Status ObjectLockInfoManager::Impl::UnlockObject(
     return callback_and_return(Status::OK());
   }
 
+  // A release that publishes catalog versions waits on each recipient's copy of the system catalog
+  // until the copy holds every change at or below the time the versions were read at. The tserver
+  // stamps propagated_hybrid_time after the DDL commits, so with the clock moved past it that read
+  // time is at or above the commit.
+  auto pusher = catalog_manager_.sys_catalog_pusher();
+  const bool gate = pusher && pusher->GatesReleases();
+  auto min_read_ht = HybridTime::kMin;
+  if (gate) {
+    if (req.has_propagated_hybrid_time()) {
+      clock_->Update(HybridTime(req.propagated_hybrid_time()));
+    }
+    min_read_ht = clock_->Now();
+  }
+
   // The request stays persisted as in progress, so RetryFailedReleases relaunches it. No tserver
   // was contacted, so this counts no failures toward a fence.
-  if (auto s = PopulateDbCatalogVersionCache(req); !s.ok()) {
+  HybridTime versions_read_ht;
+  if (auto s = PopulateDbCatalogVersionCache(
+          req, min_read_ht, &versions_read_ht,
+          std::min(deadline.value_or(CoarseTimePoint::max()), versions_read_deadline));
+      !s.ok()) {
     YB_LOG_EVERY_N_SECS(WARNING, 10) << "Deferring release request " << req.request_id()
                                      << " for txn " << txn_id << ": " << s;
     return callback_and_return(Status::OK());
@@ -1493,11 +1604,63 @@ Status ObjectLockInfoManager::Impl::UnlockObject(
 
   // The task calls ReleaseTaskFinished once it completes.
   finished_guard.Cancel();
+  if (pusher && req.has_db_catalog_version_data()) {
+    if (gate) {
+      // The task deadline is taken when the task launches, after the certification.
+      auto release = std::make_shared<GatedRelease>(GatedRelease {
+        .req = std::move(req),
+        .callback = std::move(callback),
+        .epoch = std::move(epoch),
+        .txn_id = std::move(txn_id),
+        .timeout = release_timeout,
+        .pusher = pusher,
+        .min_safe_time = versions_read_ht,
+      });
+      pusher->CertifyForRelease(
+          versions_read_ht,
+          [this, release](Result<SysCatalogPusher::ReleaseCertificatePtr> certificate) {
+            auto launch = [this, release, certificate = std::move(certificate)]() mutable {
+              LaunchGatedRelease(release, std::move(certificate));
+            };
+            auto status = catalog_manager_.AsyncTaskPool()->SubmitFunc(launch);
+            if (!status.ok()) {
+              launch();
+            }
+          });
+      return Status::OK();
+    }
+    pusher->NoteUngatedRelease();
+  }
   auto task_deadline = deadline.value_or(CoarseMonoClock::Now() + kTserverRpcsTimeoutDefaultSecs);
   auto unlock_objects = std::make_shared<UpdateAllTServers<ReleaseObjectLockRequestPB>>(
       master_, catalog_manager_, *this, std::move(req), std::move(callback), std::move(epoch),
       std::move(txn_id), task_deadline);
   return unlock_objects->Launch();
+}
+
+void ObjectLockInfoManager::Impl::LaunchGatedRelease(
+    std::shared_ptr<GatedRelease> release,
+    Result<SysCatalogPusher::ReleaseCertificatePtr> certificate) {
+  const auto request_id = release->req.request_id();
+  if (!certificate.ok()) {
+    // Nothing was sent. The request stays persisted as in progress, so RetryFailedReleases
+    // relaunches it; the caller does not wait for that.
+    YB_LOG_EVERY_N_SECS(WARNING, 10)
+        << "Deferring release request " << request_id << " for txn " << release->txn_id
+        << ": " << certificate.status();
+    if (release->callback) {
+      (*release->callback)(Status::OK());
+    }
+    ReleaseTaskFinished(request_id);
+    return;
+  }
+  auto unlock_objects = std::make_shared<UpdateAllTServers<ReleaseObjectLockRequestPB>>(
+      master_, catalog_manager_, *this, std::move(release->req), std::move(release->callback),
+      std::move(release->epoch), std::move(release->txn_id),
+      CoarseMonoClock::Now() + release->timeout);
+  unlock_objects->SetLocalCatalogGate(
+      std::move(release->pusher), release->min_safe_time, std::move(*certificate));
+  WARN_NOT_OK(unlock_objects->Launch(), "Failed to launch a gated release");
 }
 
 Status ObjectLockInfoManager::Impl::MaybePopulateHostInfo(ReleaseObjectLockRequestPB& req) {
@@ -2243,9 +2406,120 @@ Result<bool> UpdateAllTServers<Req>::LaunchRpcs() {
       ts_descriptors_ = std::move(descriptors);
       live_leases_ = std::move(live_leases);
     }
+    BuildLocalCatalogPages();
   }
   statuses_ = std::vector<Status>{ts_descriptors_.size(), STATUS(Uninitialized, "")};
   return DoLaunchRpcs();
+}
+
+template <class Req>
+void UpdateAllTServers<Req>::SetLocalCatalogGate(
+    std::shared_ptr<SysCatalogPusher> pusher, HybridTime min_safe_time,
+    SysCatalogPusher::ReleaseCertificatePtr certificate) {
+  local_catalog_pusher_ = std::move(pusher);
+  local_catalog_min_safe_time_ = min_safe_time;
+  local_catalog_certificate_ = std::move(certificate);
+}
+
+template <class Req>
+size_t UpdateAllTServers<Req>::LocalCatalogBudget() const {
+  const size_t request_bytes = req_.ByteSizeLong() + 1_KB;
+  const size_t rpc_room =
+      FLAGS_rpc_max_message_size > request_bytes ? FLAGS_rpc_max_message_size - request_bytes : 0;
+  const size_t inline_max = FLAGS_local_catalog_release_inline_max_bytes;
+  return std::min(inline_max > 1_KB ? inline_max - 1_KB : 0, rpc_room);
+}
+
+template <class Req>
+CoarseTimePoint UpdateAllTServers<Req>::LocalCatalogBuildDeadline() const {
+  const auto now = CoarseMonoClock::Now();
+  if (deadline_ <= now) {
+    return now;
+  }
+  return std::min(now + FLAGS_master_ts_rpc_timeout_ms * 1ms, now + (deadline_ - now) / 4);
+}
+
+template <class Req>
+void UpdateAllTServers<Req>::BuildLocalCatalogPages() {
+  if (!local_catalog_certificate_) {
+    return;
+  }
+  const auto budget = LocalCatalogBudget();
+  // A recipient left without pages answers BEHIND if its copy is behind, and is retried.
+  const auto build_deadline = LocalCatalogBuildDeadline();
+  std::unordered_map<std::string, LocalCatalogTarget> targets;
+  // Recipients at the same position are sent the same pages.
+  SysCatalogPusher::ReleasePagesByPosition built_from;
+  for (size_t i = 0; i != ts_descriptors_.size(); ++i) {
+    const auto& uuid = ts_descriptors_[i]->permanent_uuid();
+    const auto lease_epoch = live_leases_[i].lease_epoch;
+    targets[uuid] = LocalCatalogTarget {
+      .lease_epoch = lease_epoch,
+      .pages = CoarseMonoClock::Now() < build_deadline
+          ? local_catalog_pusher_->BuildReleasePages(
+                *local_catalog_certificate_, uuid, lease_epoch, budget, build_deadline,
+                &built_from)
+          : nullptr,
+    };
+  }
+  std::lock_guard lock(local_catalog_mutex_);
+  local_catalog_targets_ = std::move(targets);
+}
+
+template <class Req>
+void UpdateAllTServers<Req>::AddLocalCatalogGate(const std::string& uuid, Req* req) const {
+  if constexpr (kIsReleaseRequest<Req>) {
+    if (!local_catalog_certificate_) {
+      return;
+    }
+    req->set_local_catalog_min_safe_time(local_catalog_min_safe_time_.ToUint64());
+    SysCatalogPusher::ReleasePagesPtr pages;
+    {
+      std::lock_guard lock(local_catalog_mutex_);
+      auto it = local_catalog_targets_.find(uuid);
+      if (it != local_catalog_targets_.end()) {
+        pages = it->second.pages;
+      }
+    }
+    if (pages && !pages->empty()) {
+      req->set_local_catalog_changes(*pages);
+    }
+  }
+}
+
+template <class Req>
+void UpdateAllTServers<Req>::NoteLocalCatalogAnswer(
+    const std::string& uuid, const tserver::ReleaseObjectLockResponsePB& resp, bool behind) {
+  if (!local_catalog_certificate_) {
+    return;
+  }
+  uint64_t lease_epoch;
+  {
+    std::lock_guard lock(local_catalog_mutex_);
+    auto it = local_catalog_targets_.find(uuid);
+    if (it == local_catalog_targets_.end()) {
+      return;
+    }
+    lease_epoch = it->second.lease_epoch;
+  }
+  if (resp.has_local_catalog_applied_op_id()) {
+    local_catalog_pusher_->NoteReleaseAnswer(
+        uuid, lease_epoch, local_catalog_certificate_->term,
+        OpId::FromPB(resp.local_catalog_applied_op_id()),
+        resp.has_local_catalog_safe_time() ? HybridTime(resp.local_catalog_safe_time())
+                                           : HybridTime::kInvalid);
+  }
+  if (!behind) {
+    return;
+  }
+  // The next attempt carries pages from the position the copy answered with, and the cycle
+  // catches up a copy those pages cannot.
+  auto pages = local_catalog_pusher_->BuildReleasePages(
+      *local_catalog_certificate_, uuid, lease_epoch, LocalCatalogBudget(),
+      LocalCatalogBuildDeadline());
+  local_catalog_pusher_->RequestCycle();
+  std::lock_guard lock(local_catalog_mutex_);
+  local_catalog_targets_[uuid].pages = std::move(pages);
 }
 
 template <>
@@ -2595,6 +2869,11 @@ void UpdateTServer<Req, Resp>::HandleResponse(int attempt) {
     // No RPC was sent. Leave the task running so that DoRpcCallback schedules the next attempt.
     return;
   }
+  if constexpr (kIsReleaseRequest<Req>) {
+    if (!resp_.has_error()) {
+      shared_all_tservers_->NoteLocalCatalogAnswer(permanent_uuid_, resp_, /* behind= */ false);
+    }
+  }
   if (!resp_.has_error()) {
     TransitionToCompleteState();
     return;
@@ -2620,6 +2899,14 @@ void UpdateTServer<Req, Resp>::HandleResponse(int attempt) {
   if (resp_.error().code() == TabletServerErrorPB::INVALID_YSQL_LEASE) {
     return;
   }
+  // The tserver's copy of the system catalog had not reached the gate, and the tserver kept the
+  // locks. Retried on the task's backoff with pages from the copy's position.
+  if constexpr (kIsReleaseRequest<Req>) {
+    if (resp_.error().code() == TabletServerErrorPB::LOCAL_CATALOG_BEHIND) {
+      shared_all_tservers_->NoteLocalCatalogAnswer(permanent_uuid_, resp_, /* behind= */ true);
+      return;
+    }
+  }
   TransitionToFailedState(server::MonitoredTaskState::kRunning, status);
 }
 
@@ -2639,10 +2926,12 @@ Req AddRecipientLeaseEpoch(const Req& req, uint64_t recipient_lease_epoch) {
 template <class Req, class Resp>
 Req UpdateTServer<Req, Resp>::request() const {
   auto recipient_lease_epoch = shared_all_tservers_->GetLeaseEpoch(permanent_uuid_);
-  if (recipient_lease_epoch.has_value()) {
-    return AddRecipientLeaseEpoch(shared_all_tservers_->request(), *recipient_lease_epoch);
-  }
-  return shared_all_tservers_->request();
+  auto req = recipient_lease_epoch.has_value()
+                 ? AddRecipientLeaseEpoch(shared_all_tservers_->request(), *recipient_lease_epoch)
+                 : shared_all_tservers_->request();
+  // Per recipient and never in the shared request, which a failed local release persists again.
+  shared_all_tservers_->AddLocalCatalogGate(permanent_uuid_, &req);
+  return req;
 }
 
 template <class Req, class Resp>
