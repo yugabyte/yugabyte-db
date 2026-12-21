@@ -779,6 +779,7 @@ TEST_F_EX(PggateTestSelect, GetHashShardedTableKeyRanges, PggateTestSelectWithYs
                           "SET yb_parallel_range_rows = 100",
                           "SET min_parallel_table_scan_size = 0",
                           "SET parallel_setup_cost = 0",
+                          "SET yb_parallel_setup_cost_per_relation = 0",
                           "SET parallel_tuple_cost = 0",
                           "SET max_parallel_workers_per_gather = 4"}) {
     ASSERT_OK(conn.Execute(guc));
@@ -800,6 +801,7 @@ TEST_F_EX(PggateTestSelect, GetHashShardedTableKeyRanges, PggateTestSelectWithYs
                           "RESET yb_parallel_range_rows",
                           "RESET min_parallel_table_scan_size",
                           "RESET parallel_setup_cost",
+                          "RESET yb_parallel_setup_cost_per_relation",
                           "RESET parallel_tuple_cost",
                           "RESET max_parallel_workers_per_gather"}) {
     ASSERT_OK(conn.Execute(guc));

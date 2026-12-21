@@ -1324,8 +1324,8 @@ Status RaftGroupMetadata::DeleteSuperBlock() {
                "Call DeleteTabletData(TABLET_DATA_DELETED) first. "
                "Tablet data state: $1 ($2)",
                raft_group_id_,
-               TabletDataState_Name(tablet_data_state_),
-               tablet_data_state_));
+               TabletDataState_Name(tablet_data_state_.load()),
+               tablet_data_state_.load()));
   }
 
   string path = VERIFY_RESULT(FilePath());
@@ -2242,8 +2242,7 @@ void RaftGroupMetadata::SetHidden(bool value) {
 }
 
 bool RaftGroupMetadata::hidden() const {
-  std::lock_guard lock(data_mutex_);
-  return hidden_;
+  return hidden_.load(std::memory_order_acquire);
 }
 
 void RaftGroupMetadata::SetRestorationHybridTime(HybridTime value) {
@@ -2300,8 +2299,7 @@ LazySuperblockFlushEnabled RaftGroupMetadata::IsLazySuperblockFlushEnabled() con
 }
 
 TabletDataState RaftGroupMetadata::tablet_data_state() const {
-  std::lock_guard lock(data_mutex_);
-  return tablet_data_state_;
+  return tablet_data_state_.load(std::memory_order_acquire);
 }
 
 std::vector<TabletId> RaftGroupMetadata::split_child_tablet_ids() const {

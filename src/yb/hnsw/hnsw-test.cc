@@ -35,8 +35,8 @@
 
 #include "yb/vector_index/vector_index_fwd.h"
 #include "yb/vector_index/distance.h"
+#include "yb/vector_index/hnswlib_float_distance_space.h"
 #include "yb/vector_index/hnswlib_include.h"
-#include "yb/vector_index/usearch_include_wrapper_internal.h"
 #include "yb/vector_index/vector_index_if.h"
 #include "yb/vector_index/vector_payload_map.h"
 
@@ -61,39 +61,12 @@ YB_STRONGLY_TYPED_BOOL(CommonPrefix);
 constexpr size_t kConnectivity = 64;
 constexpr size_t kExpansionAdd = 128;
 constexpr size_t kExpansionSearch = 64;
+constexpr auto kDistanceKind = vector_index::DistanceKind::kL2Squared;
 
 struct AcceptAllVectors {
   bool operator()(const vector_index::VectorId& id, Slice payload) const {
     return true;
   }
-};
-
-// Builds the reference graph with the metric product YbHnsw searches with (UsearchMetric), so
-// YbHnsw and hnswlib compute bitwise identical distances and their results can be compared exactly.
-class UsearchSpace : public hnswlib::SpaceInterface<YbHnsw::DistanceType> {
- public:
-  explicit UsearchSpace(const UsearchMetric::Impl& metric)
-      : metric_(metric), data_size_(metric.bytes_per_vector()) {}
-
-  size_t get_data_size() override {
-    return data_size_;
-  }
-
-  hnswlib::DISTFUNC<YbHnsw::DistanceType> get_dist_func() override {
-    return &DistFunc;
-  }
-
-  void* get_dist_func_param() override {
-    return &metric_;
-  }
-
- private:
-  static YbHnsw::DistanceType DistFunc(const void* lhs, const void* rhs, const void* arg) {
-    return vector_index::MetricDistance(*static_cast<const UsearchMetric::Impl*>(arg), lhs, rhs);
-  }
-
-  UsearchMetric::Impl metric_;
-  size_t data_size_;
 };
 
 class HnswlibFilter : public hnswlib::BaseFilterFunctor<vector_index::VectorId> {
@@ -112,6 +85,11 @@ class YbHnswTest : public VectorIndexTestBase {
  protected:
   YbHnswTest() {}
 
+  YbHnsw::MetricPtr Metric() const {
+    return std::make_unique<FloatDistanceMetric>(
+        vector_index::FloatDistance(kDistanceKind, dimensions_));
+  }
+
   static std::string PayloadForVector(const vector_index::VectorId& vector_id) {
     return "value_" + vector_id.ToString();
   }
@@ -124,10 +102,8 @@ class YbHnswTest : public VectorIndexTestBase {
   }
 
   void InsertRandomVectors(size_t count) {
-    metric_ = UsearchMetric::Impl(
-        dimensions_, unum::usearch::metric_kind_t::l2sq_k, unum::usearch::scalar_kind_t::f32_k);
-    space_.emplace(metric_);
-    yb_hnsw_.emplace(metric_, block_cache_);
+    space_.emplace(kDistanceKind, dimensions_);
+    yb_hnsw_.emplace(Metric(), block_cache_);
 
     index_.emplace(
         &*space_, max_vectors_, kConnectivity, kExpansionAdd, /* random_seed= */ 100,
@@ -183,8 +159,9 @@ class YbHnswTest : public VectorIndexTestBase {
   void TestRandom(bool load, size_t background_threads);
   void TestDeletions(size_t num_vectors, CommonPrefix common_prefix);
 
-  UsearchMetric::Impl metric_;
-  std::optional<UsearchSpace> space_;
+  // The distance functions YbHnsw searches with, so YbHnsw and hnswlib compute bitwise identical
+  // distances and their results can be compared exactly.
+  std::optional<vector_index::HnswlibFloatDistanceSpace> space_;
   std::optional<IndexImpl> index_;
   vector_index::VectorPayloadMap payloads_;
   std::optional<YbHnsw> yb_hnsw_;
@@ -195,7 +172,7 @@ Status YbHnswTest::InitYbHnsw(bool load) {
   auto path = YbHnswPath();
   if (load) {
     {
-      YbHnsw temp(metric_, block_cache_);
+      YbHnsw temp(Metric(), block_cache_);
       RETURN_NOT_OK(temp.Import(*index_, path, &payloads_, /* deletions= */ {}));
     }
     RETURN_NOT_OK(yb_hnsw_->Init(path));
@@ -257,7 +234,7 @@ TEST_F(YbHnswTest, UnknownFooterFlags) {
   const auto path = YbHnswPath();
   for (uint8_t flags : {0x1f, 0x02}) {
     ASSERT_OK(SetYbHnswFooterFlags(path, flags));
-    YbHnsw yb_hnsw(metric_, block_cache_);
+    YbHnsw yb_hnsw(Metric(), block_cache_);
     auto status = yb_hnsw.Init(path);
     ASSERT_TRUE(status.IsCorruption()) << status;
     ASSERT_STR_CONTAINS(status.ToString(), "Unsupported vector index file flags");
@@ -271,7 +248,7 @@ Result<std::string> YbHnswTest::InitDamagedYbHnsw(size_t num_vectors) {
   InsertRandomVectors(num_vectors);
   const auto path = YbHnswPath();
   {
-    YbHnsw temp(metric_, block_cache_);
+    YbHnsw temp(Metric(), block_cache_);
     RETURN_NOT_OK(temp.Import(*index_, path, &payloads_, /* deletions= */ {}));
   }
   faststring original;
@@ -462,7 +439,7 @@ void YbHnswTest::TestDeletions(size_t num_vectors, CommonPrefix common_prefix) {
   for (auto keep_new_blocks_in_cache : {false, true}) {
     SCOPED_TRACE(Format("keep_new_blocks_in_cache: $0", keep_new_blocks_in_cache));
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_hnsw_keep_new_blocks_in_cache) = keep_new_blocks_in_cache;
-    YbHnsw imported(metric_, block_cache_);
+    YbHnsw imported(Metric(), block_cache_);
     ASSERT_OK(imported.Import(*index_, path, &payloads_, deletions));
     ASSERT_NO_FATALS(check_deletions(imported));
   }

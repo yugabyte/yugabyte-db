@@ -25,6 +25,7 @@ import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
+import com.yugabyte.yw.common.helm.HelmUtils;
 import com.yugabyte.yw.common.utils.Pair;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.AZOverrides;
@@ -1004,6 +1005,34 @@ public class KubernetesUtilTest extends FakeDBApplication {
     assertEquals(
         ImmutableMap.of("env", "universe", "tier", "gold"),
         KubernetesUtil.getHelmCommonLabels(primaryIntent, new HashMap<>(), zones.get(1).getUuid()));
+  }
+
+  @Test
+  public void testIsTserverReadinessProbeEnabled() {
+    assertFalse(isTserverReadinessProbeEnabled(""));
+    assertFalse(isTserverReadinessProbeEnabled("tserver:\n  readinessProbe: {}\n"));
+    assertFalse(
+        isTserverReadinessProbeEnabled("tserver:\n  readinessProbe:\n    enabled: false\n"));
+    assertTrue(isTserverReadinessProbeEnabled("tserver:\n  readinessProbe:\n    enabled: true\n"));
+    // The chart renders a custom probe whatever readinessProbe.enabled says.
+    assertTrue(
+        isTserverReadinessProbeEnabled(
+            "tserver:\n  customReadinessProbe:\n    tcpSocket:\n      port: 9100\n"
+                + "  readinessProbe:\n    enabled: false\n"));
+    assertFalse(isTserverReadinessProbeEnabled("tserver:\n  customReadinessProbe: {}\n"));
+    // The master probe does not count.
+    assertFalse(isTserverReadinessProbeEnabled("master:\n  readinessProbe:\n    enabled: true\n"));
+    // Helm's "if" decides: any non-empty string is true, so a quoted "false" renders the probe.
+    assertTrue(
+        isTserverReadinessProbeEnabled("tserver:\n  readinessProbe:\n    enabled: \"false\"\n"));
+    assertFalse(isTserverReadinessProbeEnabled("tserver:\n  readinessProbe:\n    enabled: \"\"\n"));
+    assertFalse(isTserverReadinessProbeEnabled("tserver:\n  readinessProbe:\n    enabled: 0\n"));
+    assertTrue(isTserverReadinessProbeEnabled("tserver:\n  customReadinessProbe: \"x\"\n"));
+  }
+
+  private static boolean isTserverReadinessProbeEnabled(String helmValuesYaml) {
+    return KubernetesUtil.isTserverReadinessProbeEnabled(
+        HelmUtils.convertYamlToMap(helmValuesYaml));
   }
 
   @Test

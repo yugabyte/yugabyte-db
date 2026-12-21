@@ -1,0 +1,76 @@
+// Copyright (c) YugabyteDB, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License.  You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software distributed under the License
+// is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
+// or implied.  See the License for the specific language governing permissions and limitations
+// under the License.
+//
+
+#pragma once
+
+#include <string>
+
+#include "yb/common/doc_hybrid_time.h"
+#include "yb/common/hybrid_time.h"
+#include "yb/common/opid.h"
+#include "yb/common/transaction.h"
+
+#include "yb/util/result.h"
+
+namespace yb::docdb {
+
+// See ApplyTransactionStatePB for details.
+struct ApplyTransactionState {
+  std::string key;
+  IntraTxnWriteId write_id = 0;
+  SubtxnSet aborted;
+
+  bool active() const {
+    return !key.empty();
+  }
+
+  std::string ToString() const;
+
+  template <class PB>
+  void ToPB(PB* pb) const {
+    pb->set_key(key);
+    pb->set_write_id(write_id);
+    aborted.ToPB(pb->mutable_aborted()->mutable_set());
+  }
+
+  template <class PB>
+  static Result<ApplyTransactionState> FromPB(const PB& pb) {
+    return ApplyTransactionState {
+      .key = pb.key(),
+      .write_id = pb.write_id(),
+      .aborted = VERIFY_RESULT(SubtxnSet::FromPB(pb.aborted().set())),
+    };
+  }
+};
+
+struct ApplyStateWithCommitInfo {
+  ApplyTransactionState state;
+  HybridTime commit_ht;
+  OpId apply_op_id;
+  // Invalid if the stored state was written by a version that did not store it.
+  HybridTime log_ht;
+
+  template <class PB>
+  static Result<ApplyStateWithCommitInfo> FromPB(const PB& pb) {
+    return ApplyStateWithCommitInfo {
+      .state = VERIFY_RESULT(ApplyTransactionState::FromPB(pb)),
+      .commit_ht = HybridTime(pb.commit_ht()),
+      .apply_op_id = OpId::FromPB(pb.apply_op_id()),
+      .log_ht = HybridTime::FromPB(pb.log_ht()),
+    };
+  }
+
+  std::string ToString() const;
+};
+
+} // namespace yb::docdb

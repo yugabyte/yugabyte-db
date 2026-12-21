@@ -1029,6 +1029,19 @@ XClusterOutboundReplicationGroup::GetNamespaceInfoSafe(
   return &outbound_group_pb.mutable_namespace_infos()->at(namespace_id);
 }
 
+XClusterOutboundReplicationGroup::NamespaceInfoPB*
+XClusterOutboundReplicationGroup::GetNamespaceInfoForNewTable(
+    const Result<XClusterOutboundReplicationGroupInfo::WriteLock>& lock_result,
+    const NamespaceId& namespace_id) const {
+  auto* ns_info = GetNamespaceInfoSafe(lock_result, namespace_id);
+  if (ns_info && ns_info->state() == NamespaceInfoPB::FAILED) {
+    VLOG_WITH_PREFIX_AND_FUNC(1) << "Namespace " << namespace_id
+                                 << " is in FAILED state, so new tables are not added to it";
+    return nullptr;
+  }
+  return ns_info;
+}
+
 Result<XClusterOutboundReplicationGroup::NamespaceInfoPB*>
 XClusterOutboundReplicationGroup::GetNamespaceInfo(const NamespaceId& namespace_id) {
   DCHECK(outbound_rg_info_->metadata().DEBUG_HasWriteLock());
@@ -1063,8 +1076,8 @@ Status XClusterOutboundReplicationGroup::CreateStreamForNewTable(
 
   std::lock_guard mutex_lock(mutex_);
   auto lock_result = LockForWrite();
-  auto ns_info = GetNamespaceInfoSafe(lock_result, namespace_id);
-  if (!ns_info || ns_info->state() == NamespaceInfoPB::FAILED) {
+  auto ns_info = GetNamespaceInfoForNewTable(lock_result, namespace_id);
+  if (!ns_info) {
     return Status::OK();
   }
 
@@ -1134,8 +1147,8 @@ Status XClusterOutboundReplicationGroup::CheckpointNewTable(
   {
     std::lock_guard mutex_lock(mutex_);
     auto lock_result = LockForWrite();
-    auto ns_info = GetNamespaceInfoSafe(lock_result, namespace_id);
-    if (!ns_info || ns_info->state() == NamespaceInfoPB::FAILED) {
+    auto ns_info = GetNamespaceInfoForNewTable(lock_result, namespace_id);
+    if (!ns_info) {
       completion_cb(Status::OK());
       return Status::OK();
     }
@@ -1210,22 +1223,24 @@ Status XClusterOutboundReplicationGroup::CheckpointNewTable(
   return Status::OK();
 }
 
-Status XClusterOutboundReplicationGroup::MarkNewTablesAsCheckpointed(
+Result<std::optional<std::string>> XClusterOutboundReplicationGroup::MarkNewTablesAsCheckpointed(
     const NamespaceId& namespace_id, const TableId& table_id, const LeaderEpoch& epoch) {
   std::lock_guard mutex_lock(mutex_);
   auto lock_result = LockForWrite();
-  auto ns_info = GetNamespaceInfoSafe(lock_result, namespace_id);
+  auto ns_info = GetNamespaceInfoForNewTable(lock_result, namespace_id);
   if (!ns_info) {
-    return Status::OK();
+    return std::nullopt;
   }
 
   auto* table_info = VERIFY_RESULT(GetTableInfo(*ns_info, table_id));
   if (!table_info->is_checkpointing()) {
-    return Status::OK();
+    return std::nullopt;
   }
 
+  auto stream_id = table_info->stream_id();
   table_info->set_is_checkpointing(false);
-  return Upsert(*lock_result, epoch);
+  RETURN_NOT_OK(Upsert(*lock_result, epoch));
+  return stream_id;
 }
 
 Status XClusterOutboundReplicationGroup::CreateAndCheckpointStreamsForAnchoredTables(
@@ -1315,7 +1330,7 @@ Status XClusterOutboundReplicationGroup::CheckpointTableStreamSync(
   Synchronizer sync;
   RETURN_NOT_OK(CheckpointNewTable(namespace_id, table_id, epoch, sync.AsStdStatusCallback()));
   RETURN_NOT_OK(sync.Wait());
-  return MarkNewTablesAsCheckpointed(namespace_id, table_id, epoch);
+  return ResultToStatus(MarkNewTablesAsCheckpointed(namespace_id, table_id, epoch));
 }
 
 Status XClusterOutboundReplicationGroup::RemoveStreams(

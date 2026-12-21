@@ -204,11 +204,34 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
         universeName,
         placement,
         masterAddresses,
+        isReadOnlyCluster,
+        enableYbc,
+        true /* waitForReady */);
+  }
+
+  /**
+   * @param waitForReady false makes helm install return without waiting for every pod to be Ready;
+   *     the pods' containers are then waited for to run before the steps that use them.
+   */
+  public void createPodsTask(
+      String universeName,
+      KubernetesPlacement placement,
+      String masterAddresses,
+      boolean isReadOnlyCluster,
+      boolean enableYbc,
+      boolean waitForReady) {
+    createPodsTask(
+        universeName,
+        placement,
+        masterAddresses,
         null,
         null,
         new PlacementInfo(),
         isReadOnlyCluster,
-        enableYbc);
+        enableYbc,
+        false /* usePreviousGflagsChecksum */,
+        null /* skipAZs */,
+        waitForReady);
   }
 
   public void createPodsTask(
@@ -413,6 +436,32 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       boolean enableYbc,
       boolean usePreviousGflagsChecksum,
       @Nullable Set<UUID> skipAZs) {
+    createPodsTask(
+        universeName,
+        newPlacement,
+        masterAddresses,
+        currPlacement,
+        serverType,
+        activeZones,
+        isReadOnlyCluster,
+        enableYbc,
+        usePreviousGflagsChecksum,
+        skipAZs,
+        true /* waitForReady */);
+  }
+
+  private void createPodsTask(
+      String universeName,
+      KubernetesPlacement newPlacement,
+      String masterAddresses,
+      KubernetesPlacement currPlacement,
+      ServerType serverType,
+      PlacementInfo activeZones,
+      boolean isReadOnlyCluster,
+      boolean enableYbc,
+      boolean usePreviousGflagsChecksum,
+      @Nullable Set<UUID> skipAZs,
+      boolean waitForReady) {
     String ybSoftwareVersion;
     Cluster primaryCluster;
 
@@ -664,7 +713,20 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
                 isReadOnlyCluster,
                 enableYbc,
                 false /* usePreviousGflagsChecksum */,
-                namespacedServiceReleaseOwner));
+                namespacedServiceReleaseOwner,
+                waitForReady));
+        // Without helm's wait, the steps after the install would read and copy into pods that may
+        // not exist or run yet.
+        if (!waitForReady) {
+          podsWait.addSubTask(
+              createKubernetesCheckPodNumTask(
+                  universeName,
+                  KubernetesCheckNumPod.CommandType.WAIT_FOR_RUNNING_PODS,
+                  azCode,
+                  config,
+                  newNumMasters + newNumTservers,
+                  isReadOnlyCluster));
+        }
 
         // Add zone to active configs.
         PlacementInfoUtil.addPlacementZone(azUUID, activeZones);
@@ -982,6 +1044,44 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     }
   }
 
+  /**
+   * @param waitForReady false makes the helm upgrades skip waiting for the pods to be Ready, as
+   *     universe create needs while a tserver readiness probe can't pass yet.
+   */
+  public void upgradePodsNonRestart(
+      String universeName,
+      KubernetesPlacement placement,
+      String masterAddresses,
+      ServerType serverType,
+      String softwareVersion,
+      String universeOverridesStr,
+      Map<String, String> azsOverrides,
+      boolean newNamingStyle,
+      boolean isReadOnlyCluster,
+      boolean enableYbc,
+      String ybcSoftwareVersion,
+      boolean waitForReady) {
+    upgradePodsNonRestart(
+        universeName,
+        placement,
+        masterAddresses,
+        serverType,
+        softwareVersion,
+        universeOverridesStr,
+        azsOverrides,
+        newNamingStyle,
+        isReadOnlyCluster,
+        enableYbc,
+        ybcSoftwareVersion,
+        null /* ysqlMajorVersionUpgradeState */,
+        null /* rootCAUUID */,
+        new HashSet<>() /* skipMasterAZs */,
+        new HashSet<>() /* skipTserverAZs */,
+        Collections.emptyMap() /* keepDiskSpecAZs */,
+        Collections.emptySet() /* newMasterSpecAZs */,
+        waitForReady);
+  }
+
   public void upgradePodsNonRestart(
       String universeName,
       KubernetesPlacement placement,
@@ -1145,6 +1245,49 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       Set<UUID> skipTserverAZs,
       Map<UUID, Map<ServerType, Integer>> keepDiskSpecAZs,
       Set<UUID> newMasterSpecAZs) {
+    upgradePodsNonRestart(
+        universeName,
+        placement,
+        masterAddresses,
+        serverType,
+        softwareVersion,
+        universeOverridesStr,
+        azsOverrides,
+        newNamingStyle,
+        isReadOnlyCluster,
+        enableYbc,
+        ybcSoftwareVersion,
+        ysqlMajorVersionUpgradeState,
+        rootCAUUID,
+        skipMasterAZs,
+        skipTserverAZs,
+        keepDiskSpecAZs,
+        newMasterSpecAZs,
+        true /* waitForReady */);
+  }
+
+  /**
+   * @param waitForReady false makes the helm upgrades skip waiting for the pods to be Ready.
+   */
+  public void upgradePodsNonRestart(
+      String universeName,
+      KubernetesPlacement placement,
+      String masterAddresses,
+      ServerType serverType,
+      String softwareVersion,
+      String universeOverridesStr,
+      Map<String, String> azsOverrides,
+      boolean newNamingStyle,
+      boolean isReadOnlyCluster,
+      boolean enableYbc,
+      String ybcSoftwareVersion,
+      YsqlMajorVersionUpgradeState ysqlMajorVersionUpgradeState,
+      UUID rootCAUUID,
+      Set<UUID> skipMasterAZs,
+      Set<UUID> skipTserverAZs,
+      Map<UUID, Map<ServerType, Integer>> keepDiskSpecAZs,
+      Set<UUID> newMasterSpecAZs,
+      boolean waitForReady) {
     Cluster primaryCluster = taskParams().getPrimaryCluster();
     if (primaryCluster == null) {
       primaryCluster =
@@ -1217,7 +1360,8 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
                       ysqlMajorVersionUpgradeState,
                       rootCAUUID,
                       keepDiskSpecAZs.get(azUUID),
-                      newMasterSpecAZs.contains(azUUID)));
+                      newMasterSpecAZs.contains(azUUID),
+                      waitForReady));
             });
     getRunnableTask().addSubTaskGroup(helmUpgrade);
     createGflagsSyncWaitTask();
@@ -1262,6 +1406,35 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
           .forEach(azUUID -> serversToUpdate.put(azUUID, ServerType.TSERVER));
     }
     return serversToUpdate;
+  }
+
+  /**
+   * For releases installed without helm's Ready wait, waits for what helm would have checked: the
+   * master and tserver StatefulSets reporting all replicas ready, and every LoadBalancer service
+   * addressed.
+   */
+  public void createWaitForReadyReleasesTask(
+      String universeName, KubernetesPlacement placement, boolean isReadOnlyCluster) {
+    Cluster cluster =
+        isReadOnlyCluster
+            ? taskParams().getReadOnlyClusters().get(0)
+            : taskParams().getPrimaryCluster();
+    boolean isMultiAz = PlacementInfoUtil.isMultiAZ(Util.getSingleProvider(cluster));
+    SubTaskGroup waitForReleases =
+        createSubTaskGroup(
+            KubernetesCheckNumPod.CommandType.WAIT_FOR_READY_RELEASE.getSubTaskGroupName(),
+            SubTaskGroupType.ConfigureUniverse);
+    placement.configs.forEach(
+        (azUUID, config) ->
+            waitForReleases.addSubTask(
+                createKubernetesReadyReleaseTask(
+                    universeName,
+                    isMultiAz ? AvailabilityZone.getOrBadRequest(azUUID).getCode() : null,
+                    config,
+                    placement.masters.getOrDefault(azUUID, 0),
+                    placement.tservers.getOrDefault(azUUID, 0),
+                    isReadOnlyCluster)));
+    getRunnableTask().addSubTaskGroup(waitForReleases);
   }
 
   private void waitForAllServerTypePodsTask(
@@ -2213,6 +2386,38 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       boolean enableYbc,
       boolean usePreviousGflagsChecksum,
       boolean namespacedServiceReleaseOwner) {
+    return createKubernetesExecutorTask(
+        universeName,
+        commandType,
+        pi,
+        az,
+        masterAddresses,
+        ybSoftwareVersion,
+        config,
+        universeOverrides,
+        azOverrides,
+        isReadOnlyCluster,
+        enableYbc,
+        usePreviousGflagsChecksum,
+        namespacedServiceReleaseOwner,
+        true /* waitForReady */);
+  }
+
+  public KubernetesCommandExecutor createKubernetesExecutorTask(
+      String universeName,
+      CommandType commandType,
+      PlacementInfo pi,
+      String az,
+      String masterAddresses,
+      String ybSoftwareVersion,
+      Map<String, String> config,
+      Map<String, Object> universeOverrides,
+      Map<String, Object> azOverrides,
+      boolean isReadOnlyCluster,
+      boolean enableYbc,
+      boolean usePreviousGflagsChecksum,
+      boolean namespacedServiceReleaseOwner,
+      boolean waitForReady) {
     return createKubernetesExecutorTaskForServerType(
         universeName,
         commandType,
@@ -2229,7 +2434,14 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
         isReadOnlyCluster,
         enableYbc,
         usePreviousGflagsChecksum,
-        namespacedServiceReleaseOwner);
+        namespacedServiceReleaseOwner,
+        null /* ysqlMajorVersionUpgradeState */,
+        null /* moveParams */,
+        null /* oldMasterDiskSize */,
+        null /* oldTserverDiskSize */,
+        false /* useNewMasterDeviceInfo */,
+        false /* useNewTserverDeviceInfo */,
+        waitForReady);
   }
 
   public void installYbcOnThePods(
@@ -2568,6 +2780,59 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       @Nullable Integer oldTserverDiskSize,
       boolean useNewMasterDeviceInfo,
       boolean useNewTserverDeviceInfo) {
+    return createKubernetesExecutorTaskForServerType(
+        universeName,
+        commandType,
+        pi,
+        az,
+        masterAddresses,
+        ybSoftwareVersion,
+        serverType,
+        config,
+        masterPartition,
+        tserverPartition,
+        universeOverrides,
+        azOverrides,
+        isReadOnlyCluster,
+        enableYbc,
+        usePreviousGflagsChecksum,
+        namespacedServiceReleaseOwner,
+        ysqlMajorVersionUpgradeState,
+        moveParams,
+        oldMasterDiskSize,
+        oldTserverDiskSize,
+        useNewMasterDeviceInfo,
+        useNewTserverDeviceInfo,
+        true /* waitForReady */);
+  }
+
+  /**
+   * @param waitForReady false makes a helm install or upgrade skip waiting for pods to be Ready.
+   */
+  public KubernetesCommandExecutor createKubernetesExecutorTaskForServerType(
+      String universeName,
+      KubernetesCommandExecutor.CommandType commandType,
+      PlacementInfo pi,
+      String az,
+      String masterAddresses,
+      String ybSoftwareVersion,
+      ServerType serverType,
+      Map<String, String> config,
+      int masterPartition,
+      int tserverPartition,
+      Map<String, Object> universeOverrides,
+      Map<String, Object> azOverrides,
+      boolean isReadOnlyCluster,
+      boolean enableYbc,
+      boolean usePreviousGflagsChecksum,
+      boolean namespacedServiceReleaseOwner,
+      YsqlMajorVersionUpgradeState ysqlMajorVersionUpgradeState,
+      FullMoveParams moveParams,
+      @Nullable Integer oldMasterDiskSize,
+      @Nullable Integer oldTserverDiskSize,
+      boolean useNewMasterDeviceInfo,
+      boolean useNewTserverDeviceInfo,
+      boolean waitForReady) {
     KubernetesCommandExecutor.Params params = new KubernetesCommandExecutor.Params();
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
     Cluster primaryCluster = taskParams().getPrimaryCluster();
@@ -2583,6 +2848,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     params.commandType = commandType;
     params.setUniverseUUID(taskParams().getUniverseUUID());
     params.azCode = az;
+    params.waitForReady = waitForReady;
     params.helmReleaseName =
         KubernetesUtil.getHelmReleaseName(
             taskParams().nodePrefix,
@@ -3448,7 +3714,8 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
         ysqlMajorVersionUpgradeState,
         rootCAUUID,
         null /* keptDiskSizes */,
-        false /* newMasterSpec */);
+        false /* newMasterSpec */,
+        true /* waitForReady */);
   }
 
   /**
@@ -3476,7 +3743,8 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       YsqlMajorVersionUpgradeState ysqlMajorVersionUpgradeState,
       UUID rootCAUUID,
       @Nullable Map<ServerType, Integer> keptDiskSizes,
-      boolean newMasterSpec) {
+      boolean newMasterSpec,
+      boolean waitForReady) {
     KubernetesCommandExecutor.Params params = new KubernetesCommandExecutor.Params();
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
     Cluster primaryCluster = taskParams().getPrimaryCluster();
@@ -3491,6 +3759,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     params.commandType = CommandType.HELM_UPGRADE;
     params.setUniverseUUID(taskParams().getUniverseUUID());
     params.azCode = az;
+    params.waitForReady = waitForReady;
     params.helmReleaseName =
         KubernetesUtil.getHelmReleaseName(
             taskParams().nodePrefix,
@@ -3623,7 +3892,45 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     subTaskGroup.setSubTaskGroupType(UserTaskDetails.SubTaskGroupType.KubernetesWaitForPod);
   }
 
+  /** Waits for the release's StatefulSets to be ready and its LoadBalancers addressed. */
+  private KubernetesCheckNumPod createKubernetesReadyReleaseTask(
+      String universeName,
+      String az,
+      Map<String, String> config,
+      int numMasters,
+      int numTservers,
+      boolean isReadOnlyCluster) {
+    KubernetesCheckNumPod.Params params =
+        getKubernetesCheckPodNumParams(
+            universeName,
+            KubernetesCheckNumPod.CommandType.WAIT_FOR_READY_RELEASE,
+            az,
+            config,
+            numMasters + numTservers,
+            isReadOnlyCluster);
+    params.masterNum = numMasters;
+    params.tserverNum = numTservers;
+    params.newNamingStyle = taskParams().useNewHelmNamingStyle;
+    KubernetesCheckNumPod task = createTask(KubernetesCheckNumPod.class);
+    task.initialize(params);
+    return task;
+  }
+
   public KubernetesCheckNumPod createKubernetesCheckPodNumTask(
+      String universeName,
+      KubernetesCheckNumPod.CommandType commandType,
+      String az,
+      Map<String, String> config,
+      int numPods,
+      boolean isReadOnlyCluster) {
+    KubernetesCheckNumPod task = createTask(KubernetesCheckNumPod.class);
+    task.initialize(
+        getKubernetesCheckPodNumParams(
+            universeName, commandType, az, config, numPods, isReadOnlyCluster));
+    return task;
+  }
+
+  private KubernetesCheckNumPod.Params getKubernetesCheckPodNumParams(
       String universeName,
       KubernetesCheckNumPod.CommandType commandType,
       String az,
@@ -3662,9 +3969,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     }
     params.universeUUID = taskParams().getUniverseUUID();
     params.podNum = numPods;
-    KubernetesCheckNumPod task = createTask(KubernetesCheckNumPod.class);
-    task.initialize(params);
-    return task;
+    return params;
   }
 
   protected void createPostUpgradeChecks(

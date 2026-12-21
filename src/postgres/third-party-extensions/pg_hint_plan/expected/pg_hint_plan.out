@@ -4663,10 +4663,10 @@ error hint:
 
                    QUERY PLAN                    
 -------------------------------------------------
- Gather
-   Workers Planned: 8
-   ->  Merge Join
-         Merge Cond: (t1.id = t3.id)
+ Merge Join
+   Merge Cond: (t1.id = t3.id)
+   ->  Gather Merge
+         Workers Planned: 8
          ->  Merge Join
                Merge Cond: (t1.id = t2.id)
                ->  Sort
@@ -4675,9 +4675,9 @@ error hint:
                ->  Sort
                      Sort Key: t2.id
                      ->  Seq Scan on t2
-         ->  Sort
-               Sort Key: t3.id
-               ->  Seq Scan on t3
+   ->  Sort
+         Sort Key: t3.id
+         ->  Seq Scan on t3
 (15 rows)
 
 -- Check state of hint stack across with ERROR level due to debug_print.

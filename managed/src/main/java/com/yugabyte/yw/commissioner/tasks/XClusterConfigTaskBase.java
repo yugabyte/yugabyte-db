@@ -52,6 +52,7 @@ import com.yugabyte.yw.common.services.YBClientService;
 import com.yugabyte.yw.common.table.TableInfoUtil;
 import com.yugabyte.yw.common.utils.Pair;
 import com.yugabyte.yw.controllers.handlers.UniverseTableHandler;
+import com.yugabyte.yw.forms.DrConfigCreateForm;
 import com.yugabyte.yw.forms.DrConfigTaskParams;
 import com.yugabyte.yw.forms.ITaskParams;
 import com.yugabyte.yw.forms.TableInfoForm.NamespaceInfoResp;
@@ -91,6 +92,7 @@ import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -208,14 +210,16 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
         ImmutableList.of(
             TaskType.CreateXClusterConfig,
             TaskType.DeleteXClusterConfig,
-            TaskType.RestartXClusterConfig));
+            TaskType.RestartXClusterConfig,
+            TaskType.EditDrConfigParams));
     STATUS_TO_ALLOWED_TASKS.put(
         XClusterConfigStatusType.Running,
         ImmutableList.of(
             TaskType.EditXClusterConfig,
             TaskType.DeleteXClusterConfig,
             TaskType.RestartXClusterConfig,
-            TaskType.SyncXClusterConfig));
+            TaskType.SyncXClusterConfig,
+            TaskType.EditDrConfigParams));
     STATUS_TO_ALLOWED_TASKS.put(
         XClusterConfigStatusType.Updating,
         ImmutableList.of(TaskType.DeleteXClusterConfig, TaskType.RestartXClusterConfig));
@@ -229,10 +233,15 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
 
     DR_CONFIG_STATE_TO_ALLOWED_TASKS.put(
         State.Initializing, ImmutableList.of(TaskType.RestartDrConfig, TaskType.DeleteDrConfig));
+    // The DR config is in this state while its create task runs, and stays in it when that task
+    // dies without running its failure handler.
+    DR_CONFIG_STATE_TO_ALLOWED_TASKS.put(
+        State.Updating, ImmutableList.of(TaskType.RestartDrConfig, TaskType.DeleteDrConfig));
     DR_CONFIG_STATE_TO_ALLOWED_TASKS.put(
         State.Replicating,
         ImmutableList.of(
             TaskType.EditDrConfig,
+            TaskType.EditDrConfigParams,
             TaskType.SwitchoverDrConfig,
             TaskType.FailoverDrConfig,
             TaskType.EditXClusterConfig,
@@ -249,7 +258,11 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
         ImmutableList.of(TaskType.RestartDrConfig, TaskType.DeleteDrConfig));
     DR_CONFIG_STATE_TO_ALLOWED_TASKS.put(
         State.Halted,
-        ImmutableList.of(TaskType.RestartDrConfig, TaskType.DeleteDrConfig, TaskType.EditDrConfig));
+        ImmutableList.of(
+            TaskType.RestartDrConfig,
+            TaskType.DeleteDrConfig,
+            TaskType.EditDrConfig,
+            TaskType.EditDrConfigParams));
     DR_CONFIG_STATE_TO_ALLOWED_TASKS.put(
         State.Failed, ImmutableList.of(TaskType.RestartDrConfig, TaskType.DeleteDrConfig));
     DR_CONFIG_STATE_TO_ALLOWED_TASKS.put(
@@ -258,6 +271,7 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
             TaskType.RestartDrConfig,
             TaskType.DeleteDrConfig,
             TaskType.EditDrConfig,
+            TaskType.EditDrConfigParams,
             TaskType.FailoverDrConfig,
             TaskType.EditXClusterConfig));
   }
@@ -3434,6 +3448,30 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
     }
   }
 
+  /**
+   * Returns the names of the databases that the xCluster config replicates, sorted. These are the
+   * databases that need a PITR config on both universes unless the config was created without
+   * snapshot schedules.
+   */
+  public static Set<String> getReplicatedDbNames(
+      YBClientService ybService, XClusterConfig xClusterConfig, Universe sourceUniverse) {
+    Set<MasterTypes.NamespaceIdentifierPB> namespaces;
+    if (xClusterConfig.getType() == ConfigType.Db) {
+      Set<String> dbIds = xClusterConfig.getDbIds();
+      // An empty filter would return all the databases of the universe.
+      namespaces =
+          dbIds.isEmpty()
+              ? Collections.emptySet()
+              : getNamespaces(ybService, sourceUniverse, dbIds);
+    } else {
+      namespaces =
+          getNamespaces(getTableInfoList(ybService, sourceUniverse, xClusterConfig.getTableIds()));
+    }
+    return namespaces.stream()
+        .map(MasterTypes.NamespaceIdentifierPB::getName)
+        .collect(Collectors.toCollection(TreeSet::new));
+  }
+
   public static List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> filterIndexTableInfoList(
       List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> tableInfoList) {
     return tableInfoList.stream()
@@ -3539,6 +3577,93 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
       task.setUserTaskUUID(getUserTaskUUID());
       subTaskGroup.addSubTask(task);
       getRunnableTask().addSubTaskGroup(subTaskGroup);
+    }
+  }
+
+  /**
+   * Adds the subtasks that make the database on the universe have a PITR config with the parameters
+   * that the xCluster config requires, and that attach it to the xCluster config. It is safe to
+   * call again after a failed attempt: a PITR config that already has the right parameters is
+   * reused, one with other parameters is replaced, and a missing one is created. The ownership
+   * ({@code createdForDr}) and the name of a replaced PITR config are preserved.
+   *
+   * @param pitrParams The PITR parameters to use for a DR config; if null, or the xCluster config
+   *     is not used for DR, the defaults from the runtime config are used
+   */
+  protected void createPitrConfigIfRequired(
+      XClusterConfig xClusterConfig,
+      Universe universe,
+      TableType tableType,
+      String dbName,
+      @Nullable DrConfigCreateForm.PitrParams pitrParams) {
+    long retentionPeriodSeconds;
+    long snapshotIntervalSeconds;
+    if (xClusterConfig.isUsedForDr() && Objects.nonNull(pitrParams)) {
+      retentionPeriodSeconds = pitrParams.retentionPeriodSec;
+      snapshotIntervalSeconds = pitrParams.snapshotIntervalSec;
+    } else {
+      retentionPeriodSeconds =
+          confGetter
+              .getConfForScope(universe, UniverseConfKeys.txnXClusterPitrDefaultRetentionPeriod)
+              .getSeconds();
+      snapshotIntervalSeconds =
+          confGetter
+              .getConfForScope(universe, UniverseConfKeys.txnXClusterPitrDefaultSnapshotInterval)
+              .getSeconds();
+    }
+    log.info(
+        "Using retentionPeriodSeconds={} and snapshotIntervalSeconds={} as PITR params",
+        retentionPeriodSeconds,
+        snapshotIntervalSeconds);
+    Optional<PitrConfig> pitrConfigOptional =
+        PitrConfig.maybeGet(universe.getUniverseUUID(), tableType, dbName);
+    if (pitrConfigOptional.isPresent()) {
+      // Only delete and recreate if the PITR config parameters differ from taskParams.
+      if (pitrConfigOptional.get().getRetentionPeriod() != retentionPeriodSeconds
+          || pitrConfigOptional.get().getScheduleInterval() != snapshotIntervalSeconds) {
+        log.info(
+            "Deleting the existing PITR config and creating a new one with the new"
+                + " parameters");
+        // The new PITR config keeps the ownership and the name of the one it replaces: one that
+        // was not created for DR must not be deleted with the DR config, and its owner refers to
+        // it by its name. In Future, we will set the PITR config with old params if it not
+        // required by DR. The delete subtask records both on the xCluster config so that an
+        // attempt after a failure between the following two subtasks recreates the PITR config
+        // the same way.
+        boolean createdForDr = pitrConfigOptional.get().isCreatedForDr();
+        createDeletePitrConfigTask(
+            pitrConfigOptional.get().getUuid(),
+            universe.getUniverseUUID(),
+            false /* ignoreErrors */,
+            xClusterConfig /* recreatingXClusterConfig */);
+        createCreatePitrConfigTask(
+            universe,
+            dbName,
+            tableType,
+            retentionPeriodSeconds,
+            snapshotIntervalSeconds,
+            xClusterConfig,
+            createdForDr,
+            pitrConfigOptional.get().getName());
+      } else {
+        // Reusing the existing PITR config.
+        createAddExistingPitrToXClusterConfig(xClusterConfig, pitrConfigOptional.get());
+      }
+    } else {
+      // It is created for DR unless it replaces a PITR config that was not, which a previous
+      // attempt has deleted; then it also takes the name of that one.
+      boolean createdForDr =
+          !xClusterConfig.isPitrConfigExternallyOwned(universe.getUniverseUUID(), dbName);
+      log.info("Creating a new PITR config with createdForDr={}", createdForDr);
+      createCreatePitrConfigTask(
+          universe,
+          dbName,
+          tableType,
+          retentionPeriodSeconds,
+          snapshotIntervalSeconds,
+          xClusterConfig,
+          createdForDr,
+          xClusterConfig.getExternallyOwnedPitrConfigName(universe.getUniverseUUID(), dbName));
     }
   }
 
@@ -3761,13 +3886,14 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
    * @return The created subtask group
    */
   protected SubTaskGroup createXClusterRemoveNamespaceFromOutboundReplicationGroupTask(
-      XClusterConfig xClusterConfig, String dbId, boolean keepEntry) {
+      XClusterConfig xClusterConfig, String dbId, @Nullable String dbName, boolean keepEntry) {
     SubTaskGroup subTaskGroup =
         createSubTaskGroup("XClusterRemoveNamespaceFromOutboundReplication");
     XClusterRemoveNamespaceFromOutboundReplicationGroup.Params taskParams =
         new XClusterRemoveNamespaceFromOutboundReplicationGroup.Params();
     taskParams.xClusterConfig = xClusterConfig;
     taskParams.dbToRemove = dbId;
+    taskParams.dbNameToRemove = dbName;
     taskParams.keepEntry = keepEntry;
     XClusterRemoveNamespaceFromOutboundReplicationGroup task =
         createTask(XClusterRemoveNamespaceFromOutboundReplicationGroup.class);

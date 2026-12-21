@@ -135,6 +135,11 @@ class TSLocalLockManager {
   void TEST_ConsumePendingSharedLockRequests();
   bool IsShutdownInProgress() const;
 
+  // Returns an error if lease_epoch is below the floor this TServer has recorded for the TServer
+  // uuid, i.e., if master has told this TServer that uuid's ops with that lease epoch must not be
+  // served any more.  Passes if no floor is recorded for uuid.
+  Status CheckRequestorLeaseEpoch(const std::string& uuid, uint64_t lease_epoch) const;
+
  private:
   class Impl;
   std::unique_ptr<Impl> impl_;

@@ -40,6 +40,9 @@ YB_STRONGLY_TYPED_BOOL(IsUpsert);
 
 bool ShouldYsqlPackRow(bool has_cotable_id);
 
+// Returns the time a read should stop at: ysql_scan_deadline_margin_ms before its deadline.
+CoarseTimePoint StopScanTime(const ReadOperationData& data);
+
 class PgsqlWriteOperation :
     public DocOperationBase<DocOperationType::PGSQL_WRITE_OPERATION, PgsqlWriteRequestMsg>,
     public DocExprExecutor {
@@ -198,6 +201,9 @@ struct PgsqlReadOperationData {
   const ScopedRWOperation& pending_op;
   DocVectorIndexPtr vector_index;
   bool table_has_vector_deletion = false;
+  // Partition of the tablet serving the read. A column_lists page that ends between chunks names
+  // this tablet as the next partition, so the follow-up resumes here even after a split.
+  std::shared_ptr<const dockv::Partition> partition = nullptr;
 };
 
 class PgsqlReadOperation {
@@ -263,6 +269,9 @@ class PgsqlReadOperation {
   ReadRestartData* const read_restart_data_;
 
   YQLRowwiseIteratorIf::UniPtr table_iter_;
+  // Read restart data of iterators a column_lists scan replaced between chunks. Execute() reads
+  // restart data only from the final table_iter_ / index_iter_.
+  ReadRestartData replaced_iter_read_restart_data_;
   YQLRowwiseIteratorIf::UniPtr index_iter_;
   // Read restart data of the vector search intents scan, filter and reverse mapping reader, which
   // table_iter_ does not cover.

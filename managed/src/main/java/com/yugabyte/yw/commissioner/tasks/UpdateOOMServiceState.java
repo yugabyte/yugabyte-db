@@ -87,6 +87,9 @@ public class UpdateOOMServiceState extends UniverseDefinitionTaskBase {
             u.getUniverseDetails()
                 .additionalServicesStateData
                 .setEarlyoomEnabled(additionalServicesStateData.isEarlyoomEnabled());
+            u.getUniverseDetails()
+                .additionalServicesStateData
+                .setEarlyoomDisabledByUser(!additionalServicesStateData.isEarlyoomEnabled());
           });
 
       createMarkUniverseUpdateSuccessTasks()

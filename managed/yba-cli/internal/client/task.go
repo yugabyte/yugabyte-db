@@ -6,7 +6,9 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -16,6 +18,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
+	ybav2client "github.com/yugabyte/platform-go-client/v2"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 	"golang.org/x/exp/slices"
@@ -50,6 +53,45 @@ func (a *AuthAPIClient) TasksList() ybaclient.CustomerTasksAPITasksListRequest {
 	return a.APIClient.CustomerTasksAPI.TasksList(a.ctx, a.CustomerUUID)
 }
 
+// PageListTasks fetches one page of customer tasks with the v2 API
+func (a *AuthAPIClient) PageListTasks() ybav2client.TaskAPIPageListTasksRequest {
+	return a.APIv2Client.TaskAPI.PageListTasks(a.ctx, a.CustomerUUID)
+}
+
+// ErrTaskNotFound marks an error from GetTaskStatus for a task that the server does not know
+var ErrTaskNotFound = errors.New("task not found")
+
+// GetTaskStatus gets the v1 status of one task. The server returns 400 for an unknown or
+// malformed task UUID, so a 400 or 404 error wraps ErrTaskNotFound and the server message.
+func (a *AuthAPIClient) GetTaskStatus(taskUUID, operation string) (map[string]interface{}, error) {
+	r, response, err := a.GetCustomerTaskStatus(taskUUID).Execute()
+	if err == nil {
+		return r, nil
+	}
+	errMessage := util.ErrorFromHTTPResponse(response, err, "Task", operation)
+	if response != nil && (response.StatusCode == http.StatusBadRequest ||
+		response.StatusCode == http.StatusNotFound) {
+		return nil, fmt.Errorf("%w: %w", ErrTaskNotFound, errMessage)
+	}
+	return nil, errMessage
+}
+
+// GetFailedSubtasks gets the failed subtasks of a task, which hold the errors. allowed is
+// false on a YBA without the failed subtasks API.
+func (a *AuthAPIClient) GetFailedSubtasks(taskUUID string) (
+	subtasks []ybaclient.SubtaskData, allowed bool, err error) {
+	allowed, _, err = a.failureSubTaskListYBAVersionCheck()
+	if err != nil || !allowed {
+		return nil, allowed, err
+	}
+	r, response, err := a.ListFailedSubtasks(taskUUID).Execute()
+	if err != nil {
+		return nil, true, util.ErrorFromHTTPResponse(response, err, "Task",
+			"List Failed Subtasks")
+	}
+	return r.GetFailedSubTasks(), true, nil
+}
+
 func (a *AuthAPIClient) failureSubTaskListYBAVersionCheck() (
 	bool, string, error) {
 	allowedVersions := YBAMinimumVersion{
@@ -61,6 +103,13 @@ func (a *AuthAPIClient) failureSubTaskListYBAVersionCheck() (
 		return false, "", err
 	}
 	return allowed, version, err
+}
+
+// pausedTaskError ends a wait on a paused task. The server does not count Paused as
+// completed, but the task does not change until it is resumed.
+func pausedTaskError(taskUUID string) error {
+	return fmt.Errorf("task %s is paused, the operation continues only when the task "+
+		"is resumed", taskUUID)
 }
 
 // WaitForTask waits for state changes for a YugabyteDB Anywhere task
@@ -117,28 +166,20 @@ func (a *AuthAPIClient) WaitForTaskCI(taskUUID, message string) error {
 				logrus.Debugln(fmt.Sprintf("Subtasks: %s\n", subtasksStatus))
 			}
 
+			if currentStatus == util.PausedTaskStatus {
+				return pausedTaskError(taskUUID)
+			}
 			if slices.Contains(util.CompletedTaskStates(), currentStatus) {
 				if !slices.Contains(util.ErrorTaskStates(), currentStatus) {
 					return nil
 				}
-				allowed, _, errV := a.failureSubTaskListYBAVersionCheck()
-				if errV != nil {
-					return errV
+				failed, allowed, errF := a.GetFailedSubtasks(taskUUID)
+				if errF != nil {
+					return errF
 				}
 				var subtasksFailure string
 				if allowed {
-					r, response, errR := a.ListFailedSubtasks(taskUUID).Execute()
-					if errR != nil {
-						errMessage := util.ErrorFromHTTPResponse(
-							response,
-							errR,
-							"ListFailedSubtasks",
-							"Get Failed Tasks",
-						)
-						return errMessage
-					}
-
-					for _, f := range r.GetFailedSubTasks() {
+					for _, f := range failed {
 						subtasksFailure = fmt.Sprintf("%sSubTaskType: \"%s\", Error: \"%s\"; \n",
 							subtasksFailure, f.GetSubTaskType(), f.GetErrorString())
 					}
@@ -224,28 +265,20 @@ func (a *AuthAPIClient) WaitForTaskProgressBar(taskUUID, message string) error {
 				output,
 				taskProgressString)
 
+			if currentStatus == util.PausedTaskStatus {
+				return pausedTaskError(taskUUID)
+			}
 			if slices.Contains(util.CompletedTaskStates(), currentStatus) {
 				if !slices.Contains(util.ErrorTaskStates(), currentStatus) {
 					return nil
 				}
-				allowed, _, errV := a.failureSubTaskListYBAVersionCheck()
-				if errV != nil {
-					return errV
+				failed, allowed, errF := a.GetFailedSubtasks(taskUUID)
+				if errF != nil {
+					return errF
 				}
 				var subtasksFailure string
 				if allowed {
-					r, response, errR := a.ListFailedSubtasks(taskUUID).Execute()
-					if errR != nil {
-						errMessage := util.ErrorFromHTTPResponse(
-							response,
-							errR,
-							"ListFailedSubtasks",
-							"Get Failed Tasks",
-						)
-						return errMessage
-					}
-
-					for _, f := range r.GetFailedSubTasks() {
+					for _, f := range failed {
 						subtasksFailure = fmt.Sprintf("%sSubTaskType: \"%s\", Error: \"%s\"; \n",
 							subtasksFailure, f.GetSubTaskType(), f.GetErrorString())
 					}

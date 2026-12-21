@@ -19,6 +19,12 @@ export type EditUniverseContextProps = {
   providerRegions: Region[];
   /** True when K8s operator owns this universe and API mutations are blocked. */
   isK8OperatorEditBlocked?: boolean;
+  /**
+   * True when providerRegions is the last loaded provider set's rather than the current set's:
+   * while the current set loads after a provider change, or after its fetch fails. Regions of
+   * a just-added provider aren't there yet.
+   */
+  isProviderRegionsStale?: boolean;
 };
 
 export const InitialEditUniverseContextState: EditUniverseContextProps = {

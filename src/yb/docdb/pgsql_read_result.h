@@ -47,6 +47,7 @@ YB_DEFINE_ENUM(FetchLimit, (kNotReached)(kReached)(kExceeded));
 class PgsqlReadResultProcessor {
  public:
   size_t emitted_row_count_limit() const { return emitted_row_count_limit_; }
+  size_t emitted_rows() const { return emitted_rows_; }
   uint64_t response_size_limit() const { return response_size_limit_; }
 
  protected:

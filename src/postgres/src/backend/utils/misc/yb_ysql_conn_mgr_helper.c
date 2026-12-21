@@ -31,6 +31,7 @@
 #include <unistd.h>
 
 #include "access/htup_details.h"
+#include "access/xact.h"
 #include "catalog/pg_authid.h"
 #include "catalog/pg_type.h"
 #include "catalog/pg_yb_role_profile.h"
@@ -41,6 +42,7 @@
 #include "libpq/libpq-be.h"
 #include "libpq/libpq.h"
 #include "libpq/pqformat.h"
+#include "miscadmin.h"
 #include "pg_yb_utils.h"
 #include "postmaster/postmaster.h"
 #include "storage/dsm_impl.h"
@@ -919,6 +921,60 @@ YbCreateClientIdWithDatabaseOid(Oid database_oid)
 }
 
 /*
+ * Set up the logical client after an auth passthrough request authenticated
+ * it: create its client id, then apply the GUCs from its startup packet.
+ *
+ * An ERROR here (for example an invalid value in the startup "options") must
+ * fail only this logical connection. Raising it would skip the restore of the
+ * control backend's MyProcPort fields, and a FATAL would close the control
+ * backend that other clients share. So send it as a
+ * FatalForLogicalConnection followed by a WARNING, the same way a failed
+ * login is reported. The caller aborts the transaction, which rolls back the
+ * GUCs that were already set.
+ */
+void
+YbAuthPassthroughSetupLogicalClient(void)
+{
+	MemoryContext oldcontext = CurrentMemoryContext;
+
+	Assert(YbIsAuthPassthroughInProgress(MyProcPort));
+
+	PG_TRY();
+	{
+		Oid			database_oid;
+
+		if (YbCreateClientId(&database_oid) == 0)
+			YbAuthPassthroughSetupGUCAndReport(database_oid);
+	}
+	PG_CATCH();
+	{
+		ErrorData  *edata;
+
+		MemoryContextSwitchTo(oldcontext);
+		edata = CopyErrorData();
+		FlushErrorState();
+
+		/*
+		 * A reserved name in "options" may have failed this logical
+		 * connection already. Report only the first failure, as
+		 * process_postgres_switches() does.
+		 */
+		if (!MyProcPort->yb_has_auth_passthrough_finished)
+		{
+			MyProcPort->yb_has_auth_passthrough_finished = true;
+			YbSendFatalForLogicalConnectionPacket();
+			ereport(YbAuthFailedErrorLevel(true /* auth_passthrough */ ),
+					(errcode(edata->sqlerrcode),
+					 errmsg_internal("%s", edata->message),
+					 edata->detail ? errdetail_internal("%s", edata->detail) : 0,
+					 edata->hint ? errhint("%s", edata->hint) : 0));
+		}
+		FreeErrorData(edata);
+	}
+	PG_END_TRY();
+}
+
+/*
  * `FATALFORLOGICALCONNECTION` packet informs the odyssey that the upcoming
  * WARNING packet should be treated as a FATAL packet.
  */
@@ -929,6 +985,22 @@ YbSendFatalForLogicalConnectionPacket()
 	StringInfoData buf;
 
 	CHECK_FOR_INTERRUPTS();
+
+	/*
+	 * Conn mgr takes the message after this packet as the client's FATAL, so
+	 * the WARNING sent next must not be filtered out. The client's startup
+	 * options may have raised client_min_messages above WARNING; conn mgr
+	 * would then take the ReadyForQuery for it and wait for another one
+	 * forever. Lower it until the auth passthrough transaction ends. Unlike
+	 * PGC_S_SESSION, PGC_S_OVERRIDE is not reported to conn mgr when the
+	 * transaction rolls it back.
+	 */
+	if (YbIsAuthPassthroughInProgress(MyProcPort) && IsTransactionState() &&
+		client_min_messages > WARNING)
+		(void) set_config_option("client_min_messages", "warning",
+								 PGC_SUSET, PGC_S_OVERRIDE, GUC_ACTION_LOCAL,
+								 true /* changeVal */ , 0 /* elevel */ ,
+								 false /* is_reload */ );
 
 	pq_beginmessage(&buf, 'F');
 	pq_endmessage(&buf);
@@ -1341,17 +1413,42 @@ assign_yb_conn_mgr_client_port(int newval, void *extra)
 }
 
 /*
- * Whether a startup parameter name is reserved for the connection manager:
- * anything with the yb_ycm_internal_ prefix, the legacy names that guc.c
- * still maps onto reserved parameters, and yb_conn_mgr_client_hostname, which
- * pg_stat_activity reports as the logical client's hostname.
+ * Startup parameter names reserved for the connection manager, besides
+ * everything with the yb_ycm_internal_ prefix.
+ */
+static const char *const YbConnMgrReservedStartupParameters[] = {
+	/* pg_stat_activity reports it as the logical client's hostname. */
+	"yb_conn_mgr_client_hostname",
+
+	/*
+	 * Only internal connections, which don't go through the connection
+	 * manager, may set it.  ProcessStartupPacket() raises a FATAL for an
+	 * invalid value, which would close the shared auth passthrough control
+	 * backend.
+	 */
+	"yb_internal_conn_kind",
+
+	/* Legacy names that guc.c still maps onto reserved parameters. */
+	"yb_is_client_ysqlconnmgr",
+	"yb_use_tserver_key_auth",
+};
+
+/*
+ * Whether a startup parameter name is reserved for the connection manager,
+ * so a logical client must not send it.
  */
 bool
 YbIsConnMgrReservedStartupParameter(const char *name)
 {
-	return pg_strncasecmp(name, YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX,
-						  strlen(YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX)) == 0 ||
-		pg_strcasecmp(name, "yb_conn_mgr_client_hostname") == 0 ||
-		pg_strcasecmp(name, "yb_is_client_ysqlconnmgr") == 0 ||
-		pg_strcasecmp(name, "yb_use_tserver_key_auth") == 0;
+	if (pg_strncasecmp(name, YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX,
+					   strlen(YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX)) == 0)
+		return true;
+
+	for (int i = 0; i < lengthof(YbConnMgrReservedStartupParameters); i++)
+	{
+		if (pg_strcasecmp(name, YbConnMgrReservedStartupParameters[i]) == 0)
+			return true;
+	}
+
+	return false;
 }

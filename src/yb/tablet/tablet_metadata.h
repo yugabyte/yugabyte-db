@@ -32,6 +32,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -1004,7 +1005,8 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
   std::string wal_dir_ GUARDED_BY(data_mutex_);
 
   // The current state of remote bootstrap for the tablet.
-  TabletDataState tablet_data_state_ GUARDED_BY(data_mutex_) = TABLET_DATA_UNKNOWN;
+  // Written under data_mutex_, read without it.
+  std::atomic<TabletDataState> tablet_data_state_{TABLET_DATA_UNKNOWN};
 
   // Record of the last opid logged by the tablet before it was last tombstoned. Has no meaning for
   // non-tombstoned tablets.
@@ -1026,7 +1028,8 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
 
   bool is_under_cdc_sdk_replication_ GUARDED_BY(data_mutex_) = false;
 
-  bool hidden_ GUARDED_BY(data_mutex_) = false;
+  // Written under data_mutex_, read without it.
+  std::atomic<bool> hidden_{false};
 
   HybridTime restoration_hybrid_time_ GUARDED_BY(data_mutex_) = HybridTime::kMin;
 

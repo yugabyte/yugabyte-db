@@ -242,8 +242,12 @@ void AddTableSchemaVersion(
 uint64_t ExtractGlobalFilter(Slice filter);
 void IterateCotablesFilter(Slice filter, const std::function<void(uint32_t, uint64_t)>& callback);
 
+// With invalid_if_no_new_data, returns Invalid when db has nothing to flush. A memtable with
+// frontiers but no entries has something to flush only with include_without_entries.
 template <class DB>
-OpId MaxPersistentOpIdForDb(DB* db, bool invalid_if_no_new_data) {
+OpId MaxPersistentOpIdForDb(
+    DB* db, bool invalid_if_no_new_data,
+    storage::IncludeMemTableWithoutEntries include_without_entries) {
   // A possible race condition could happen, when data is written between this query and
   // actual log gc. But it is not a problem as long as we are reading committed op id
   // before MaxPersistentOpId, since we always keep last committed entry in the log during garbage
@@ -251,7 +255,7 @@ OpId MaxPersistentOpIdForDb(DB* db, bool invalid_if_no_new_data) {
   // See TabletPeer::GetEarliestNeededLogIndex
   if (db == nullptr ||
       (invalid_if_no_new_data &&
-       db->GetFlushAbility() == storage::FlushAbility::kNoNewData)) {
+       db->GetFlushAbility(include_without_entries) == storage::FlushAbility::kNoNewData)) {
     return OpId::Invalid();
   }
 

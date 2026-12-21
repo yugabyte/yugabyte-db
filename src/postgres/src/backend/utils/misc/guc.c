@@ -82,6 +82,7 @@
 #include "yb_tcmalloc_utils.h"
 #include <netdb.h>
 
+
 #define CONFIG_FILENAME "postgresql.conf"
 #define HBA_FILENAME	"pg_hba.conf"
 #define IDENT_FILENAME	"pg_ident.conf"
@@ -4026,18 +4027,6 @@ set_config_with_handle(const char *name, config_handle *handle,
 				 source == PGC_S_USER ||
 				 source == PGC_S_DATABASE_USER)
 			elevel = WARNING;
-		else if (MyProcPort != NULL && MyProcPort->yb_is_auth_passthrough_req)
-			/*
-			 * YB: In the Auth Passthrough mode of Connection Manager, we want
-			 * to abort auth in case of error while setting GUC values. Ideally,
-			 * we should forward a FatalForLogicalConnection Packet, but
-			 * forwarding a FATAL would also stop auth.
-			 *
-			 * TODO (vikram.damle) (#29818): Add a mechanism to forward a
-			 * FatalForLogicalConection to preserve this backend instead of
-			 * forwarding a FATAL directly and terminating the backend.
-			 */
-			elevel = FATAL;
 		else
 			elevel = ERROR;
 	}

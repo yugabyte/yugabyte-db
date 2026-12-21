@@ -97,9 +97,11 @@ class AbstractTablet {
     return GetIsolationLevel(pb.transaction());
   }
 
+  // table_info is the metadata of ql_read_request's table.
   virtual Status HandlePgsqlReadRequest(
       const docdb::ReadOperationData& read_operation_data,
       bool is_explicit_request_read_time,
+      const TableInfoPtr& table_info,
       const PgsqlReadRequestMsg& ql_read_request,
       const TransactionMetadataMsg& transaction_metadata,
       const SubTransactionMetadataMsg& subtransaction_metadata,

@@ -38,6 +38,10 @@ using EntrySizeType = uint32_t;
 using CrcType = decltype(crc::Crc32c(nullptr, 0));
 const std::string kMetaFileSuffix = ".meta";
 
+Result<size_t> MetaFileNo(const std::string& file) {
+  return CheckedStoull(file.substr(0, file.size() - kMetaFileSuffix.size()));
+}
+
 struct MetadataUpdatesLoadResult {
   size_t next_free_file_no = 0;
   std::vector<VectorLSMUpdatePB> updates;
@@ -114,25 +118,11 @@ Result<MetadataUpdatesLoadResult> LoadMetadataUpdates(Env* env, const std::strin
     }
   }
   if (!files.empty()) {
-    auto used_file_no = VERIFY_RESULT(CheckedStoull(
-        files.back().substr(0, files.back().size() - kMetaFileSuffix.size())));
-    result.next_free_file_no = used_file_no + 1;
+    result.next_free_file_no = VERIFY_RESULT(MetaFileNo(files.back())) + 1;
   }
   if (first_file_to_keep) {
-    for (const auto& file : files) {
-      if (&file == first_file_to_keep) {
-        break;
-      }
-      auto full_path = JoinPathSegments(dir, file);
-      auto delete_status = env->DeleteFile(full_path);
-      if (!delete_status.ok()) {
-        LOG(WARNING) << "Failed to delete " << full_path << ": " << delete_status;
-        break;
-      }
-      LOG(INFO) << "Removed file " << full_path << " as outdated";
-    }
-    // Since we delete files lazily, it is not necessary to sync directory after deletion.
-    // So reappearance of deleted files would not harm upcoming bootstraps.
+    RETURN_NOT_OK(VectorLSMMetadataDeleteFilesBefore(
+        env, dir, VERIFY_RESULT(MetaFileNo(*first_file_to_keep))));
   }
 
   return result;
@@ -145,6 +135,7 @@ Result<VectorLSMMetadataLoadResult> VectorLSMMetadataLoad(Env* env, const std::s
 
   VectorLSMMetadataLoadResult result;
   result.next_free_file_no = raw.next_free_file_no;
+  result.num_updates = raw.updates.size();
 
   // All chunks loaded, apply add/remove updates to get the current version.
   // A chunk that holds no vector has no file and so gets no serial no, and an index accumulates
@@ -190,6 +181,28 @@ Result<std::unique_ptr<WritableFile>> VectorLSMMetadataOpenFile(
   return result;
 }
 
+Status VectorLSMMetadataDeleteFilesBefore(Env* env, const std::string& dir, size_t file_index) {
+  for (const auto& file : VERIFY_RESULT(env->GetChildren(dir))) {
+    if (!file.ends_with(kMetaFileSuffix)) {
+      continue;
+    }
+    auto file_no = MetaFileNo(file);
+    if (!file_no.ok() || *file_no >= file_index) {
+      continue;
+    }
+    auto full_path = JoinPathSegments(dir, file);
+    auto status = env->DeleteFile(full_path);
+    if (!status.ok()) {
+      LOG(WARNING) << "Failed to delete " << full_path << ": " << status;
+      continue;
+    }
+    LOG(INFO) << "Removed file " << full_path << " as outdated";
+  }
+  // Deletes lazily, without a directory sync: a file that reappears is outdated, the next load
+  // deletes it again.
+  return Status::OK();
+}
+
 // An update is serialized in the following format:
 //  - 4 bytes - size of serialized update body.
 //  - serialized update body.
@@ -221,7 +234,7 @@ Status VectorLSMMetadataAppendUpdate(
 }
 
 std::string VectorLSMMetadataLoadResult::ToString() const {
-  return YB_STRUCT_TO_STRING(next_free_file_no, chunks);
+  return YB_STRUCT_TO_STRING(next_free_file_no, chunks, num_updates);
 }
 
 Result<VectorLSMFiles> ListVectorLSMFiles(Env* env, const std::string& dir) {
@@ -251,22 +264,64 @@ Result<VectorLSMFiles> ListVectorLSMFiles(Env* env, const std::string& dir) {
   return result;
 }
 
+namespace {
+
+// Writes update to a new manifest file of the vector LSM in dir, which is not open.
+Status WriteManifestFile(
+    Env* env, const std::string& dir, size_t file_no, const VectorLSMUpdatePB& update) {
+  auto file = VERIFY_RESULT(VectorLSMMetadataOpenFile(env, dir, file_no));
+  RETURN_NOT_OK(VectorLSMMetadataAppendUpdate(*env, *file, update));
+  RETURN_NOT_OK(file->Close());
+  // A caller can rely on the update surviving a crash, e.g. to skip a replay, so the new file
+  // must not be lost with its directory entry.
+  return env->SyncDir(dir);
+}
+
+// Loads the manifest of the vector LSM in dir, which is not open, lets modify change its chunks,
+// and writes them as a single reset update to a new manifest file. The existing manifest files are
+// left as they are, so they can be hard links, e.g. to the files of a snapshot. Does nothing if dir
+// does not exist. Returns false, after logging why, if the manifest could not be loaded or modify
+// failed: nothing is written then.
+Result<bool> ModifyManifestChunks(
+    Env* env, const std::string& dir, const std::string& what,
+    const std::function<Status(std::vector<VectorLSMChunkPB>&)>& modify) {
+  if (!env->DirExists(dir)) {
+    return true;
+  }
+  // Only reads, so a failure leaves the storage as it is.
+  auto load = [&]() -> Result<VectorLSMMetadataLoadResult> {
+    auto metadata = VERIFY_RESULT(VectorLSMMetadataLoad(env, dir));
+    RETURN_NOT_OK(modify(metadata.chunks));
+    return metadata;
+  };
+  auto metadata = load();
+  if (!metadata.ok()) {
+    LOG(WARNING) << "Not applying " << what << " in " << dir << ": " << metadata.status();
+    return false;
+  }
+
+  VectorLSMUpdatePB update;
+  update.set_reset(true);
+  for (auto& chunk : metadata->chunks) {
+    *update.add_add_chunks() = std::move(chunk);
+  }
+  RETURN_NOT_OK(WriteManifestFile(env, dir, metadata->next_free_file_no, update));
+  LOG(INFO) << "Applied " << what << " in " << dir << ", wrote " << update.add_chunks_size()
+            << " chunks to manifest file no " << metadata->next_free_file_no;
+  return true;
+}
+
+} // namespace
+
 Result<bool> VectorLSMMetadataModifyChunkFrontiers(
     Env* env, const std::string& dir,
     const std::function<storage::UserFrontiersPtr()>& frontiers_factory,
     const std::function<void(storage::UserFrontiers&)>& modify,
     const storage::UserFrontiers& added_chunk_frontiers) {
-  if (!env->DirExists(dir)) {
-    return true;
-  }
-
-  VectorLSMUpdatePB update;
-  update.set_reset(true);
-  // Only reads, so a failure leaves the storage as it is.
-  auto load = [&]() -> Result<size_t> {
-    auto load_result = VERIFY_RESULT(VectorLSMMetadataLoad(env, dir));
+  return ModifyManifestChunks(
+      env, dir, "chunk frontiers", [&](std::vector<VectorLSMChunkPB>& chunks) -> Status {
     uint64_t next_order_no = 0;
-    for (auto& chunk : load_result.chunks) {
+    for (auto& chunk : chunks) {
       // Decoded the same way as VectorLSM::Open does.
       auto frontiers = frontiers_factory();
       RETURN_NOT_OK(frontiers->Smallest().FromPB(chunk.smallest().user_frontier()));
@@ -275,30 +330,33 @@ Result<bool> VectorLSMMetadataModifyChunkFrontiers(
       frontiers->Smallest().ToPB(chunk.mutable_smallest()->mutable_user_frontier());
       frontiers->Largest().ToPB(chunk.mutable_largest()->mutable_user_frontier());
       next_order_no = std::max(next_order_no, chunk.order_no() + 1);
-      *update.add_add_chunks() = std::move(chunk);
     }
-    auto& added_chunk = *update.add_add_chunks();
+    auto& added_chunk = chunks.emplace_back();
     added_chunk.set_order_no(next_order_no);
     added_chunk_frontiers.Smallest().ToPB(added_chunk.mutable_smallest()->mutable_user_frontier());
     added_chunk_frontiers.Largest().ToPB(added_chunk.mutable_largest()->mutable_user_frontier());
-    return load_result.next_free_file_no;
-  };
-  auto next_free_file_no = load();
-  if (!next_free_file_no.ok()) {
-    LOG(WARNING) << "Not modifying chunk frontiers in " << dir << ", failed to load its manifest: "
-                 << next_free_file_no.status();
-    return false;
-  }
+    return Status::OK();
+  });
+}
 
-  auto file = VERIFY_RESULT(VectorLSMMetadataOpenFile(env, dir, *next_free_file_no));
-  RETURN_NOT_OK(VectorLSMMetadataAppendUpdate(*env, *file, update));
-  RETURN_NOT_OK(file->Close());
-  // A caller can rely on the update surviving a crash, e.g. to skip a replay, so the new file
-  // must not be lost with its directory entry.
-  RETURN_NOT_OK(env->SyncDir(dir));
-  LOG(INFO) << "Modified frontiers of " << update.add_chunks_size() - 1 << " chunks in " << dir
-            << ", manifest file no: " << *next_free_file_no;
-  return true;
+Result<bool> VectorLSMSetHybridTimeFilter(
+    Env* env, const std::string& dir, HybridTime hybrid_time_filter) {
+  return ModifyManifestChunks(
+      env, dir, Format("hybrid time filter to $0", hybrid_time_filter),
+      [hybrid_time_filter](std::vector<VectorLSMChunkPB>& chunks) -> Status {
+    for (auto& chunk : chunks) {
+      // A chunk without a file has no vectors and no deletions.
+      if (!chunk.serial_no()) {
+        continue;
+      }
+      // A lower filter, e.g. of an earlier restore to a lower time, filters out more.
+      const auto existing = chunk.hybrid_time_filter();
+      if (!existing || hybrid_time_filter.ToUint64() < existing) {
+        chunk.set_hybrid_time_filter(hybrid_time_filter.ToUint64());
+      }
+    }
+    return Status::OK();
+  });
 }
 
 }  // namespace yb::vector_index

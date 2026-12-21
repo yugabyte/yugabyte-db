@@ -1163,7 +1163,11 @@ try_nestloop_path(PlannerInfo *root,
 	if (yb_force_px ||
 		add_path_precheck(joinrel, workspace.disabled_nodes,
 						  workspace.startup_cost, workspace.total_cost,
-						  pathkeys, required_outer))
+						  pathkeys, required_outer,
+						  required_outer != NULL &&
+						  !bms_is_empty(yb_join_req_outer_batched(outer_path,
+																  inner_path,
+																  NULL))))
 	{
 		if (IsYugaByteEnabled() &&
 			!yb_batched_clause_final_check(outer_path,
@@ -1383,7 +1387,11 @@ try_mergejoin_path(PlannerInfo *root,
 
 	if (add_path_precheck(joinrel, workspace.disabled_nodes,
 						  workspace.startup_cost, workspace.total_cost,
-						  pathkeys, required_outer))
+						  pathkeys, required_outer,
+						  required_outer != NULL &&
+						  !bms_is_empty(yb_join_req_outer_batched(outer_path,
+																  inner_path,
+																  NULL))))
 	{
 		add_path(joinrel, (Path *)
 				 create_mergejoin_path(root,
@@ -1549,7 +1557,11 @@ try_hashjoin_path(PlannerInfo *root,
 	if (yb_force_px ||
 		add_path_precheck(joinrel, workspace.disabled_nodes,
 						  workspace.startup_cost, workspace.total_cost,
-						  NIL, required_outer))
+						  NIL, required_outer,
+						  required_outer != NULL &&
+						  !bms_is_empty(yb_join_req_outer_batched(outer_path,
+																  inner_path,
+																  NULL))))
 	{
 		add_path(joinrel, (Path *)
 				 create_hashjoin_path(root,

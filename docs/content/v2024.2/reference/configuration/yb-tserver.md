@@ -1700,9 +1700,11 @@ Default: `true`
 - When the node has >= 16 cores, it is set to 8 jobs.
 - When the node has < 16 cores, it is set to (number of cores) / 2 jobs.
 
+The value `-1` is resolved once, when the YB-TServer process starts. Don't set `-1` on a running YB-TServer. Index backfill on that server stops, and each backfill request fails with `Already running 0 backfill requests`. To change the limit at runtime, set a positive value, for example `8`. To return to the automatic value, remove the override and restart the YB-TServer.
+
 Increasing the number of backfill jobs can allow the index creation to complete faster, however setting it to a higher number can impact foreground workload operations and also increase the chance of failures and retries of backfill jobs if CPU usage becomes too high.
 
-Default: -1 (automatic setting)
+Default: -1 (automatic setting, resolved when the process starts)
 
 ##### backfill_index_client_rpc_timeout_ms
 
