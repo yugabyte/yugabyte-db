@@ -558,10 +558,8 @@ class YsqlMajorExtensionUpgradeTest : public YsqlMajorUpgradeTestBase {
     };
   }
 
-  // A GRANT or REVOKE on a member that the current version replaces or renames carries over to the
-  // member that does its job: postgres_fdw_get_connections() to
-  // postgres_fdw_get_connections(boolean), and pg_stat_statements' blk_read_time and
-  // blk_write_time to shared_blk_read_time and shared_blk_write_time.
+  // Privileges on built-in extension members that the current version renamed or replaced carry
+  // over to the new members.
   ExtensionUpgradeCase RenamedMemberAcls() {
     // (member, grantee, grantor, privilege)
     using AclRow = std::tuple<std::string, std::string, std::string, std::string>;

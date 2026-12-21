@@ -17276,11 +17276,10 @@ dumpDefaultACL(Archive *fout, const DefaultACLInfo *daclinfo)
 }
 
 /*
- * YB: Members of the built-in extensions whose PG15 identity is gone in
- * PG19, each with the PG19 member that does its job.  See dumpACL().  The
- * names are as dumpACL() gets them in a binary-upgrade dump, which quotes
- * every identifier and lists a function's OUT parameters too.  subname is
- * the column, or NULL for a function.
+ * YB: Built-in extension members that PG19 renamed or replaced, and the PG19
+ * member to use instead.  Names are as dumpACL() gets them in a
+ * binary-upgrade dump: every identifier quoted, a function's OUT parameters
+ * included.  subname is the column, or NULL for a function.
  */
 typedef struct YbRenamedExtMember
 {
@@ -17291,21 +17290,13 @@ typedef struct YbRenamedExtMember
 } YbRenamedExtMember;
 
 static const YbRenamedExtMember yb_pg15_renamed_ext_members[] = {
-	/* pg_stat_statements 1.11 (PG17) added a fourth parameter. */
 	{"\"pg_stat_statements_reset\"(\"userid\" \"oid\", \"dbid\" \"oid\", "
 	 "\"queryid\" bigint)", NULL,
 	"\"pg_stat_statements_reset\"(oid, oid, bigint, boolean)", NULL},
-
-	/*
-	 * postgres_fdw 1.2 (PG18) replaced it with
-	 * postgres_fdw_get_connections(check_conn boolean DEFAULT false), which a
-	 * call without arguments runs.
-	 */
+	/* Its argument defaults to false, so a call without arguments runs it. */
 	{"\"postgres_fdw_get_connections\"(OUT \"server_name\" \"text\", "
 	 "OUT \"valid\" boolean)", NULL,
 	"\"postgres_fdw_get_connections\"(boolean)", NULL},
-
-	/* pg_stat_statements 1.11 (PG17) renamed these columns. */
 	{"\"pg_stat_statements\"", "\"blk_read_time\"",
 	"\"pg_stat_statements\"", "\"shared_blk_read_time\""},
 	{"\"pg_stat_statements\"", "\"blk_write_time\"",
@@ -17355,30 +17346,10 @@ dumpACL(Archive *fout, DumpId objDumpId, DumpId altDumpId,
 		return InvalidDumpId;
 
 	/*
-	 * YB: PG dumps no object definition for a built-in extension, only the
-	 * permissions on its members.  So the dump never creates those members,
-	 * yet D40407 made it carry their ACLs, by enabling ACL dumping during
-	 * binary upgrade for tablegroups.  An ACL names the member as the source
-	 * has it.  If the new release replaced or renamed that member, the restore
-	 * fails:
-	 * ERROR:  function pg_catalog.postgres_fdw_get_connections() does not exist
-	 * D42796 avoided that for pg_stat_statements_reset by dropping the ACL,
-	 * losing the operator's privileges.  Instead, rewrite each PG15 member
-	 * that PG19 no longer has to the PG19 member that does its job, as listed
-	 * in yb_pg15_renamed_ext_members.  Match the PG15 identity exactly, so
-	 * that the ACL of any other pg_catalog object keeps its own name.
-	 *
-	 * A pg_catalog object outside an extension hits the same restore error,
-	 * but yb_check_removed_renamed_catalog_acls() stops the upgrade and prints
-	 * fix commands for it, and that check skips extension members.
-	 *
-	 * This matches what the dump already does for every other ACL.  It does not
-	 * carry what the dump omits, such as an extension member's owner.
-	 *
-	 * GH #26566 would give built-in extensions the normal binary upgrade path,
-	 * creating an empty extension and then its objects.  The dump would then
-	 * create these members itself, so the ACLs would name objects the dump had
-	 * just written, and this rewrite could go.
+	 * YB: For a built-in extension, a binary-upgrade dump writes only the ACLs
+	 * of its members: the new release already has the members, under its own
+	 * names.  So use the PG19 name of a member that PG19 renamed or replaced.
+	 * Remove this once GH #26566 makes the dump create these members.
 	 */
 	if (IsYugabyteEnabled && dopt->binary_upgrade &&
 		nspname != NULL && strcmp(nspname, "pg_catalog") == 0)
