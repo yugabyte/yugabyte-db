@@ -10331,14 +10331,14 @@ components:
             type: string
             minLength: 1
         new_owner:
-          description: Role to own the restored objects that old_owner owns in the
-            backup, instead of old_owner (YSQL). Objects of other roles keep their
-            owner.
+          description: 'Role to own the restored objects of old_owner instead (YSQL),
+            as v1 restore''s newOwner: the restore rewrites the dump''s OWNER TO old_owner
+            as OWNER TO new_owner.'
           type: string
           minLength: 1
         old_owner:
-          description: 'Role whose objects new_owner takes over. Omitted: postgres,
-            as in v1 restore.'
+          description: 'Role whose objects new_owner takes over, as v1 restore''s
+            oldOwner. Omitted: postgres, as in v1.'
           type: string
           minLength: 1
       x-yba-api-since: 2026.2.0.0
