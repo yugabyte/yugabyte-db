@@ -62,7 +62,7 @@ public class ConfigureDBApiParams extends UpgradeTaskParams {
     Cluster primaryCluster = universe.getUniverseDetails().getPrimaryCluster();
     UserIntent userIntent = primaryCluster.userIntent;
     CommunicationPorts universePorts = universe.getUniverseDetails().communicationPorts;
-    // Only on a change, as on edit, so stored clashing ports do not block other settings.
+    // Only on a port change, as on edit. The per-API port checks below still run.
     if (!Objects.equals(communicationPorts, universePorts)) {
       CommunicationPorts.validatePorts(communicationPorts);
     }
