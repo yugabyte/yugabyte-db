@@ -45,6 +45,8 @@ Review the requirements for your upgrade:
 
 - cron-based universes are no longer supported in YugabyteDB Anywhere v2025.2 and later.
 
+- YugabyteDB Anywhere v2026.2 bundles PostgreSQL 18. If you use the bundled PostgreSQL 14, YBA Installer migrates the database to PostgreSQL 18 during the upgrade. Back up YugabyteDB Anywhere and check free disk space first. See [PostgreSQL 18 upgrade](../upgrade-yba-postgres/).
+
 For more information, refer to [Prepare to upgrade](../prepare-to-upgrade/).
 
 ## Upgrade using YBA Installer
