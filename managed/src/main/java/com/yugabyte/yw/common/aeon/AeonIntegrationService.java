@@ -78,7 +78,7 @@ import org.apache.commons.lang3.StringUtils;
 @Slf4j
 public class AeonIntegrationService {
 
-  static final String METRICS_PATH = "/api/v1/otlp/metrics";
+  public static final String METRICS_PATH = "/api/v1/otlp/metrics";
 
   private final YbmServiceClient ybm;
   private final PerfAdvisorClient paClient;
