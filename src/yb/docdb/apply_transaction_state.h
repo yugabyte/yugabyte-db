@@ -36,6 +36,8 @@ struct ApplyTransactionState {
 
   std::string ToString() const;
 
+  bool operator==(const ApplyTransactionState&) const = default;
+
   template <class PB>
   void ToPB(PB* pb) const {
     pb->set_key(key);
@@ -59,6 +61,18 @@ struct ApplyStateWithCommitInfo {
   OpId apply_op_id;
   // Invalid if the stored state was written by a version that did not store it.
   HybridTime log_ht;
+
+  bool operator==(const ApplyStateWithCommitInfo&) const = default;
+
+  template <class PB>
+  void ToPB(PB* pb) const {
+    state.ToPB(pb);
+    pb->set_commit_ht(commit_ht.ToUint64());
+    apply_op_id.ToPB(pb->mutable_apply_op_id());
+    if (log_ht) {
+      pb->set_log_ht(log_ht.ToUint64());
+    }
+  }
 
   template <class PB>
   static Result<ApplyStateWithCommitInfo> FromPB(const PB& pb) {

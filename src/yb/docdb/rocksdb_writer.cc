@@ -857,13 +857,15 @@ Result<bool> ApplyIntentsContext::StoreApplyState(
     const Slice& key, rocksdb::DirectWriteHandler& handler) {
   SetApplyState(key, write_id_, aborted_);
   ApplyTransactionStatePB pb;
-  apply_state().ToPB(&pb);
-  pb.set_commit_ht(commit_ht_.ToUint64());
-  if (!FLAGS_TEST_store_apply_state_without_apply_op_id_and_log_ht) {
-    apply_op_id_.ToPB(pb.mutable_apply_op_id());
-    if (log_ht_) {
-      pb.set_log_ht(log_ht_.ToUint64());
-    }
+  ApplyStateWithCommitInfo {
+    .state = apply_state(),
+    .commit_ht = commit_ht_,
+    .apply_op_id = apply_op_id_,
+    .log_ht = log_ht_,
+  }.ToPB(&pb);
+  if (FLAGS_TEST_store_apply_state_without_apply_op_id_and_log_ht) {
+    pb.clear_apply_op_id();
+    pb.clear_log_ht();
   }
   faststring encoded_pb;
   RETURN_NOT_OK(pb_util::SerializeToString(pb, &encoded_pb));
