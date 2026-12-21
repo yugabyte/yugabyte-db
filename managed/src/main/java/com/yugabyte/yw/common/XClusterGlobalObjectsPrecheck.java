@@ -51,7 +51,7 @@ public class XClusterGlobalObjectsPrecheck {
 
   // The query reads two small catalogs. The bound keeps the API request that runs this check short
   // when a node is slow or unreachable.
-  private static final long QUERY_TIMEOUT_SECS = 30;
+  @VisibleForTesting static final long QUERY_TIMEOUT_SECS = 30;
 
   // Upper bound on the names listed per category in the error message; a universe can have
   // thousands of roles.
@@ -224,9 +224,13 @@ public class XClusterGlobalObjectsPrecheck {
       throw fetchFailure(universe, "it has no live tserver to run a YSQL query on");
     }
 
+    // The runYsqlCommand overload without authEnabled ignores the timeout it is given and uses
+    // yb.ysql_timeout_secs. This runs in an API request, so it must not wait that long.
+    boolean authEnabled =
+        universe.getUniverseDetails().getPrimaryCluster().userIntent.isYSQLAuthEnabled();
     ShellResponse shellResponse =
         nodeUniverseManager.runYsqlCommand(
-            node, universe, DATABASE, GLOBAL_OBJECTS_QUERY, QUERY_TIMEOUT_SECS);
+            node, universe, DATABASE, GLOBAL_OBJECTS_QUERY, QUERY_TIMEOUT_SECS, authEnabled);
     if (shellResponse == null || !shellResponse.isSuccess()) {
       log.error(
           "Fetching the YSQL global objects of universe {} through node {} failed: {}",

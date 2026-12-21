@@ -9,7 +9,6 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -21,6 +20,7 @@ import com.yugabyte.yw.common.XClusterGlobalObjectsPrecheck.GlobalObjects;
 import com.yugabyte.yw.common.XClusterGlobalObjectsPrecheck.MissingOnTarget;
 import com.yugabyte.yw.common.XClusterGlobalObjectsPrecheck.Role;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Universe;
 import java.util.List;
@@ -45,14 +45,23 @@ public class XClusterGlobalObjectsPrecheckTest extends FakeDBApplication {
   @Before
   public void setUp() {
     Customer customer = ModelFactory.testCustomer();
-    sourceUniverse = createUniverseWithNodes("source-universe", customer);
-    targetUniverse = createUniverseWithNodes("target-universe", customer);
+    // YSQL auth differs between the two, to check that each query uses its own universe's setting.
+    sourceUniverse = createUniverseWithNodes("source-universe", customer, true /* ysqlAuth */);
+    targetUniverse = createUniverseWithNodes("target-universe", customer, false /* ysqlAuth */);
     precheck = app.injector().instanceOf(XClusterGlobalObjectsPrecheck.class);
   }
 
-  private static Universe createUniverseWithNodes(String name, Customer customer) {
+  private static Universe createUniverseWithNodes(
+      String name, Customer customer, boolean ysqlAuthEnabled) {
     Universe universe = ModelFactory.createUniverse(name, customer.getId());
-    return Universe.saveDetails(universe.getUniverseUUID(), ApiUtils.mockUniverseUpdater());
+    Universe.saveDetails(universe.getUniverseUUID(), ApiUtils.mockUniverseUpdater());
+    return Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> {
+          UserIntent userIntent = u.getUniverseDetails().getPrimaryCluster().userIntent;
+          userIntent.enableYSQL = true;
+          userIntent.enableYSQLAuth = ysqlAuthEnabled;
+        });
   }
 
   /** What ysqlsh prints for a query that returns one row with one jsonb column. */
@@ -62,13 +71,17 @@ public class XClusterGlobalObjectsPrecheckTest extends FakeDBApplication {
         " jsonb_build_object \n--------------------\n " + json + "\n(1 row)\n");
   }
 
+  // Mocks the overload that takes authEnabled: the one without it ignores the timeout.
   private void mockQueryResponse(Universe universe, ShellResponse shellResponse) {
+    boolean ysqlAuthEnabled =
+        universe.getUniverseDetails().getPrimaryCluster().userIntent.isYSQLAuthEnabled();
     when(mockNodeUniverseManager.runYsqlCommand(
             any(),
             argThat(u -> u != null && universe.getUniverseUUID().equals(u.getUniverseUUID())),
             eq("template1"),
             eq(XClusterGlobalObjectsPrecheck.GLOBAL_OBJECTS_QUERY),
-            anyLong()))
+            eq(XClusterGlobalObjectsPrecheck.QUERY_TIMEOUT_SECS),
+            eq(ysqlAuthEnabled)))
         .thenReturn(shellResponse);
   }
 
