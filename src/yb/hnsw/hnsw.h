@@ -16,6 +16,7 @@
 #include <optional>
 #include <queue>
 
+#include <boost/container/flat_map.hpp>
 #include <boost/range/iterator_range.hpp>
 
 #include "yb/hnsw/types.h"
@@ -27,7 +28,9 @@
 
 #include "yb/vector_index/vector_index_fwd.h"
 #include "yb/vector_index/distance.h"
+#include "yb/vector_index/float_distance.h"
 #include "yb/vector_index/hnsw_util.h"
+#include "yb/vector_index/vector_lsm_deletions.h"
 #include "yb/vector_index/hnswlib_include.h"
 #include "yb/vector_index/usearch_include_wrapper_internal.h"
 
@@ -137,6 +140,19 @@ class UsearchMetric : public YbHnswMetric {
   unum::usearch::metric_punned_t impl_;
 };
 
+// Distance computed by the shared float distance functions, see vector_index::FloatDistance.
+class FloatDistanceMetric : public YbHnswMetric {
+ public:
+  explicit FloatDistanceMetric(const vector_index::FloatDistance& distance) : distance_(distance) {}
+
+  HnswDistanceType Distance(const std::byte* lhs, const std::byte* rhs) override {
+    return distance_(lhs, rhs);
+  }
+
+ private:
+  const vector_index::FloatDistance distance_;
+};
+
 class YbHnsw {
  public:
   using CoordinateType = float;
@@ -145,22 +161,22 @@ class YbHnsw {
   using MetricPtr = std::unique_ptr<Metric>;
   using SearchResult = std::vector<vector_index::VectorWithDistance<DistanceType>>;
 
-  YbHnsw(const UsearchMetric::Impl& metric, BlockCachePtr block_cache)
-      : YbHnsw(std::make_unique<UsearchMetric>(metric), block_cache) {
-  }
-
   YbHnsw(MetricPtr&& metric, BlockCachePtr block_cache);
   ~YbHnsw();
 
   // Imports specified index to YbHnsw structure, also storing this structure to disk.
   // payloads provides payloads attached to vectors, stored in the aux data.
   // It is null when the chunk does not store payloads.
+  // deletions, sorted by vector id, are stored with the vectors, see Header::deletion_block.
+  // The index could be empty when there are deletions.
   Status Import(
     const unum::usearch::index_dense_gt<vector_index::VectorId>& index, const std::string& path,
-    const vector_index::VectorPayloadMap* payloads);
+    const vector_index::VectorPayloadMap* payloads,
+    std::span<const vector_index::VectorLSMDeletion> deletions);
   Status Import(
     const HnswlibIndex<DistanceType>& index, const std::string& path,
-    const vector_index::VectorPayloadMap* payloads);
+    const vector_index::VectorPayloadMap* payloads,
+    std::span<const vector_index::VectorLSMDeletion> deletions);
 
   // Initialize YbHnsw from specified file, using block_cache to cache blocks.
   Status Init(const std::string& path);
@@ -178,10 +194,14 @@ class YbHnsw {
 
   DistanceType Distance(const std::byte* lhs, const std::byte* rhs) const;
 
+  // Calls f for every deletion, in vector id order, stopping at the first error it returns.
+  Status ForEachDeletion(const vector_index::VectorLSMDeletionCallback& f) const;
+
   const Header& header() const;
 
  private:
   friend class SearchCacheScope;
+  friend class YbHnswDeletionsLookup;
 
   // Returns the entry vector of the tenant, nullopt when the chunk has no vectors of the tenant or
   // the directory block failed to load, see SearchCache::status().
@@ -208,6 +228,30 @@ class YbHnsw {
 
   Header header_;
   FileBlockCachePtr file_block_cache_;
+};
+
+// Looks up the deletions of a YbHnsw, see Header::deletion_block. Keeps the blocks it reads until
+// destroyed, so a search that looks up many vectors takes each block once.
+class YbHnswDeletionsLookup : public vector_index::VectorDeletionsLookupIf {
+ public:
+  explicit YbHnswDeletionsLookup(const YbHnsw& hnsw);
+  ~YbHnswDeletionsLookup();
+
+  YbHnswDeletionsLookup(const YbHnswDeletionsLookup&) = delete;
+  void operator=(const YbHnswDeletionsLookup&) = delete;
+
+  // Returns the hybrid time vector_id was deleted at, invalid when it was not deleted.
+  Result<HybridTime> Find(const vector_index::VectorId& vector_id) override;
+
+ private:
+  Result<const std::byte*> TakeDataBlock(size_t index);
+
+  const Header& header_;
+  FileBlockCache* const file_block_cache_;
+  // The filter blocks taken, by vector id prefix: every lookup reads one.
+  std::vector<const std::byte*> filters_;
+  // The data blocks taken, by block index: read only when the filter matches.
+  boost::container::flat_map<size_t, const std::byte*> data_blocks_;
 };
 
 }  // namespace yb::hnsw

@@ -78,6 +78,10 @@ class NonTransactionalStatusProvider: public TransactionStatusManager {
     return std::nullopt;
   }
 
+  void FilterUncleanableTxns(TransactionIdSet& ids) override {
+    Fail();
+  }
+
   void RequestStatusAt(const StatusRequest& request) override { Fail(); }
 
   Result<TransactionMetadata> PrepareMetadata(const LWTransactionMetadataPB& pb) override {

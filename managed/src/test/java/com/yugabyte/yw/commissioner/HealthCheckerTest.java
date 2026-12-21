@@ -38,6 +38,7 @@ import com.yugabyte.yw.common.EmailHelper;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.NodeAgentClient;
+import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.NodeUniverseManager;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformScheduler;
@@ -188,6 +189,9 @@ public class HealthCheckerTest extends FakeDBApplication {
             any(Universe.class), eq(UniverseConfKeys.healthCollectTopKOtherProcessesMemThreshold)))
         .thenReturn(0);
     when(mockConfGetter.getConfForScope(
+            any(Universe.class), eq(UniverseConfKeys.healthPostgresPssCollectionIntervalSecs)))
+        .thenReturn(0);
+    when(mockConfGetter.getConfForScope(
             any(Universe.class), eq(UniverseConfKeys.healthCheckTHPSettings)))
         .thenReturn(false);
     when(mockConfGetter.getGlobalConf(eq(GlobalConfKeys.backwardCompatibleDate))).thenReturn(false);
@@ -315,13 +319,15 @@ public class HealthCheckerTest extends FakeDBApplication {
 
   private void verifyNodeUniverseManager(int uploads, int commands) {
     verify(mockNodeUniverseManager, times(uploads))
-        .uploadFileToNode(any(), any(), any(), any(), any(), any());
-    verify(mockNodeUniverseManager, times(commands)).runCommand(any(), any(), anyList(), any());
+        .uploadFileToNode(any(NodeUniverseContext.class), any(), any(), any());
+    verify(mockNodeUniverseManager, times(commands))
+        .runCommand(any(NodeUniverseContext.class), anyList());
   }
 
   private void verifyK8sHealthManager() {
     ArgumentCaptor<List<String>> command = ArgumentCaptor.forClass(List.class);
-    verify(mockNodeUniverseManager, times(1)).runCommand(any(), any(), command.capture(), any());
+    verify(mockNodeUniverseManager, times(1))
+        .runCommand(any(NodeUniverseContext.class), command.capture());
     // TODO assert
   }
 
@@ -399,7 +405,7 @@ public class HealthCheckerTest extends FakeDBApplication {
     ShellResponse dummyShellResponseFail = ShellResponse.create(1, "Should error");
     doAnswer(i -> dummyShellResponseFail)
         .when(mockNodeUniverseManager)
-        .runCommand(any(), any(), anyList(), any());
+        .runCommand(any(NodeUniverseContext.class), anyList());
 
     testSingleUniverse(u, null, true, 2);
   }
@@ -447,7 +453,7 @@ public class HealthCheckerTest extends FakeDBApplication {
               return null;
             })
         .when(mockNodeUniverseManager)
-        .uploadFileToNode(any(), any(), any(), any(), any(), any());
+        .uploadFileToNode(any(NodeUniverseContext.class), any(), any(), any());
 
     healthChecker.runHealthCheck(checkParams(u), true).get();
 
@@ -484,7 +490,7 @@ public class HealthCheckerTest extends FakeDBApplication {
               return null;
             })
         .when(mockNodeUniverseManager)
-        .uploadFileToNode(any(), any(), any(), any(), any(), any());
+        .uploadFileToNode(any(NodeUniverseContext.class), any(), any(), any());
 
     healthChecker.runHealthCheck(checkParams(u), true).get();
 
@@ -497,7 +503,7 @@ public class HealthCheckerTest extends FakeDBApplication {
 
     AssertHelper.assertMetricValue(
         metricService,
-        MetricKey.builder().name(PlatformMetrics.HEALTH_CHECK_INTERVAL.getMetricName()).build(),
+        MetricKey.builder().name(PlatformMetrics.HEALTH_CHECK_INTERVAL_SEC.getMetricName()).build(),
         300.0);
   }
 
@@ -535,21 +541,22 @@ public class HealthCheckerTest extends FakeDBApplication {
     Pattern pattern = Pattern.compile("SCRIPT_FINGERPRINT = '([^']*)'");
     doAnswer(
             i -> {
-              String target = i.getArgument(3);
+              String target = i.getArgument(2);
               if (target.endsWith("node_health.py")) {
-                Matcher m = pattern.matcher(Files.readString(Paths.get((String) i.getArgument(2))));
+                Matcher m = pattern.matcher(Files.readString(Paths.get((String) i.getArgument(1))));
                 assertTrue(m.find());
-                fingerprints.put(((NodeDetails) i.getArgument(0)).nodeName, m.group(1));
+                fingerprints.put(
+                    ((NodeUniverseContext) i.getArgument(0)).getNode().nodeName, m.group(1));
               }
               return null;
             })
         .when(mockNodeUniverseManager)
-        .uploadFileToNode(any(), any(), any(), any(), any(), any());
+        .uploadFileToNode(any(NodeUniverseContext.class), any(), any(), any());
     return fingerprints;
   }
 
   private void mockReportWithFingerprint(Function<String, String> fingerprintByNode) {
-    when(mockNodeUniverseManager.runCommand(any(), any(), anyList(), any()))
+    when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList()))
         .thenAnswer(
             i ->
                 ShellResponse.create(
@@ -558,7 +565,8 @@ public class HealthCheckerTest extends FakeDBApplication {
                         + Json.newObject()
                             .put(
                                 HealthChecker.SCRIPT_FINGERPRINT_FIELD,
-                                fingerprintByNode.apply(((NodeDetails) i.getArgument(0)).nodeName))
+                                fingerprintByNode.apply(
+                                    ((NodeUniverseContext) i.getArgument(0)).getNode().nodeName))
                             .set("data", Json.newArray())));
   }
 
@@ -571,7 +579,7 @@ public class HealthCheckerTest extends FakeDBApplication {
     return metricService.get(
         MetricKey.builder()
             .customerUuid(defaultCustomer.getUuid())
-            .name(PlatformMetrics.HEALTH_CHECK_LAST_COMPLETED_TIME.getMetricName())
+            .name(PlatformMetrics.HEALTH_CHECK_LAST_COMPLETED_TIME_SEC.getMetricName())
             .sourceUuid(u.getUniverseUUID())
             .build());
   }
@@ -593,10 +601,10 @@ public class HealthCheckerTest extends FakeDBApplication {
   // The "Node exporter" entry reporting node_exporter as not running, first, then a check carrying
   // one node metric.
   private void mockHealthResponseWithNodeMetrics() {
-    when(mockNodeUniverseManager.runCommand(any(), any(), anyList(), any()))
+    when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList()))
         .thenAnswer(
             i -> {
-              NodeDetails nodeDetails = i.getArgument(0);
+              NodeDetails nodeDetails = ((NodeUniverseContext) i.getArgument(0)).getNode();
               String node =
                   "''node'':''"
                       + nodeDetails.cloudInfo.private_ip
@@ -942,7 +950,7 @@ public class HealthCheckerTest extends FakeDBApplication {
   public void testCheckSingleUniverse_ScriptFailure() {
     ShellResponse dummyShellResponseFail = ShellResponse.create(1, "Should error");
 
-    when(mockNodeUniverseManager.runCommand(any(), any(), anyList(), any()))
+    when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList()))
         .thenReturn(dummyShellResponseFail);
     Universe u = setupUniverse("univ1");
     setupAlertingData(null, false, false);
@@ -981,7 +989,7 @@ public class HealthCheckerTest extends FakeDBApplication {
             u, defaultCustomer, true, false, false, null, false /*runImmediately*/));
     ArgumentCaptor<List<String>> expectedCommand = ArgumentCaptor.forClass(List.class);
     verify(mockNodeUniverseManager, times(4))
-        .runCommand(any(), any(), expectedCommand.capture(), any());
+        .runCommand(any(NodeUniverseContext.class), expectedCommand.capture());
 
     assertThat(
         expectedCommand.getValue(), equalTo(ImmutableList.of("/home/yugabyte/bin/node_health.py")));
@@ -1035,7 +1043,7 @@ public class HealthCheckerTest extends FakeDBApplication {
 
     ArgumentCaptor<List<String>> command = ArgumentCaptor.forClass(List.class);
     verify(mockNodeUniverseManager, atLeastOnce())
-        .runCommand(any(), any(), command.capture(), any());
+        .runCommand(any(NodeUniverseContext.class), command.capture());
     return command.getValue();
   }
 
@@ -1082,14 +1090,14 @@ public class HealthCheckerTest extends FakeDBApplication {
   }
 
   private void mockGoodHealthResponse() {
-    when(mockNodeUniverseManager.runCommand(any(), any(), anyList(), any()))
+    when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList()))
         .thenAnswer(
             i -> {
-              NodeDetails nodeDetails = i.getArgument(0);
+              NodeDetails nodeDetails = ((NodeUniverseContext) i.getArgument(0)).getNode();
 
               return ShellResponse.create(
                   0,
-                  ("{''error'': false, ''data'': [ {''node'':''"
+                  ("Command output:\n{''error'': false, ''data'': [ {''node'':''"
                           + nodeDetails.cloudInfo.private_ip
                           + "'', ''has_error'': false, ''message'':''"
                           + dummyCheck
@@ -1101,10 +1109,10 @@ public class HealthCheckerTest extends FakeDBApplication {
   }
 
   private void mockBadHealthResponse() {
-    when(mockNodeUniverseManager.runCommand(any(), any(), anyList(), any()))
+    when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList()))
         .thenAnswer(
             i -> {
-              NodeDetails nodeDetails = i.getArgument(0);
+              NodeDetails nodeDetails = ((NodeUniverseContext) i.getArgument(0)).getNode();
 
               return ShellResponse.create(
                   0,
@@ -1177,7 +1185,7 @@ public class HealthCheckerTest extends FakeDBApplication {
         .thenReturn(EmailFixtures.createSmtpData());
     setupAlertingData(YB_ALERT_TEST_EMAIL, false, false);
 
-    when(mockNodeUniverseManager.runCommand(any(), any(), anyList(), any()))
+    when(mockNodeUniverseManager.runCommand(any(NodeUniverseContext.class), anyList()))
         .thenReturn(ShellResponse.create(9, StringUtils.EMPTY));
     healthChecker.checkSingleUniverse(
         new HealthChecker.CheckSingleUniverseParams(

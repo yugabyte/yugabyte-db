@@ -15,6 +15,7 @@
 
 #include <mutex>
 #include <optional>
+#include <span>
 
 #include "yb/common/column_id.h"
 #include "yb/common/doc_hybrid_time.h"
@@ -45,6 +46,7 @@
 #include "yb/util/strongly_typed_bool.h"
 
 #include "yb/vector_index/vector_index_fwd.h"
+#include "yb/vector_index/vector_lsm_deletions.h"
 
 namespace yb {
 
@@ -61,15 +63,6 @@ using EncodedDistance = uint64_t;
 // TablePropertiesPB::skip_vector_reverse_mapping.
 YB_STRONGLY_TYPED_BOOL(TableWritesReverseMapping);
 
-struct DocVectorIndexInsertEntry {
-  ValueBuffer value;
-
-  // ybctid of the row that contains the vector. Goes into the payload attached to the vector in
-  // the chunk when the index stores payloads, so search can resolve rows without reading the
-  // reverse mapping, see DocVectorIndex::StoresPayload.
-  KeyBuffer ybctid;
-};
-
 struct DocVectorIndexSearchResultEntry {
   EncodedDistance encoded_distance;
   KeyBuffer key;
@@ -84,7 +77,7 @@ using DocVectorIndexSearchResultEntries = std::vector<DocVectorIndexSearchResult
 struct DocVectorIndexEntry {
   vector_index::VectorId vector_id;
 
-  // The vector in the YSQL encoding, the same as EncodedDocVectorValue::data of the row.
+  // The vector in the YSQL encoding, as stored by the index, see DocVectorIndex::VectorMatches.
   Slice vector;
 
   // Empty when the index stores no payloads, see DocVectorIndex::StoresPayload.
@@ -150,6 +143,9 @@ class DocVectorIndexContext {
 
   // Blocks until the WAL entry with op_id is durable, see VectorLSMOptions::wait_frontier_durable.
   virtual void WaitWalDurable(const OpId& op_id) const = 0;
+
+  // See VectorLSMOptions::deletions_cutoff.
+  virtual Result<HybridTime> DeletionsCutoff() const = 0;
 };
 
 using DocVectorIndexContextPtr = std::unique_ptr<DocVectorIndexContext>;
@@ -176,6 +172,28 @@ struct InsertOptions {
       rocksdb::Cache::ReservationMode::kAlways;
   // See vector_index::VectorLSMInsertContext::chunk_holds.
   vector_index::VectorLSMChunkHolds* chunk_holds = nullptr;
+  // See vector_index::VectorLSMInsertContext::deletions.
+  std::span<const vector_index::VectorLSMDeletion> deletions = {};
+  // The write times of the entries are hybrid times of an xCluster source, while the deletions are
+  // at local ones, so they give no VectorLSMInsertContext::min_vector_hybrid_time.
+  bool source_write_times = false;
+};
+
+// Vectors collected for one DocVectorIndex::Insert, created by DocVectorIndex::CreateInsertBatch.
+// Decodes each vector as it is added, so the encoded value is not kept.
+class DocVectorIndexInsertBatch {
+ public:
+  virtual ~DocVectorIndexInsertBatch() = default;
+
+  // value is the encoded vector, see dockv::EncodedDocVectorValue.
+  // ybctid of the row that contains the vector goes into the payload attached to the vector in the
+  // chunk when the index stores payloads, so search can resolve rows without reading the reverse
+  // mapping, see DocVectorIndex::StoresPayload.
+  // write_time is the hybrid time at or after which the row is visible, and the write id that
+  // orders the writes of a batch at it. Goes into the payload with the ybctid, so a search can tell
+  // whether the vector is visible at its read time.
+  // Ineligible vectors are skipped, see DocVectorIndex::IsEligibleVector.
+  virtual Status Add(Slice value, Slice ybctid, DocHybridTime write_time) = 0;
 };
 
 class DocVectorIndex {
@@ -201,10 +219,19 @@ class DocVectorIndex {
   // Whether the indexed table writes the reverse mapping, see TableWritesReverseMapping.
   virtual bool HasReverseMapping() const = 0;
 
+  // Whether the vector with the specified value is eligible for the index, see
+  // DocVectorIndexInsertBatch::Add. Ineligible vectors are not added to the index. E.g. a zero
+  // vector is not eligible for a cosine index, as the cosine distance to it is not defined.
+  virtual Result<bool> IsEligibleVector(Slice value) const = 0;
+
   virtual Result<DocVectorIndexViewPtr> CreateImmutableView() = 0;
 
-  virtual Status Insert(
-      const DocVectorIndexInsertEntries& entries, const InsertOptions& options) = 0;
+  virtual DocVectorIndexInsertBatchPtr CreateInsertBatch() const = 0;
+
+  // Inserts the vectors of a batch created by CreateInsertBatch of this index, consuming them.
+  // Returns the number of inserted entries, ineligible vectors are skipped.
+  virtual Result<size_t> Insert(
+      DocVectorIndexInsertBatch&& batch, const InsertOptions& options) = 0;
 
   // Returns an estimate, derived from the underlying vector index implementation, of the number
   // of vectors that fit into the specified byte budget. Used to size new chunks based on memory
@@ -222,6 +249,10 @@ class DocVectorIndex {
       Slice vector, const vector_index::SearchOptions& options, bool could_have_missing_entries,
       DocVectorIndexReverseMappingReader& reverse_mapping_reader) = 0;
   virtual Result<EncodedDistance> Distance(Slice lhs, Slice rhs) = 0;
+
+  // Whether index_vector, from DocVectorIndexEntry::vector, is what the index stores for
+  // row_vector, EncodedDocVectorValue::data of the row.
+  virtual Result<bool> VectorMatches(Slice row_vector, Slice index_vector) const = 0;
   virtual void EnableAutoCompactions() = 0;
   virtual Status Compact() = 0;
   virtual Status WaitForCompaction() = 0;
@@ -260,7 +291,8 @@ class DocVectorIndex {
   storage::UserFrontierRange GetInMemoryFrontiers();
   storage::UserFrontierPtr GetInMemoryFrontier(storage::UpdateUserValueType type);
 
-  virtual storage::FlushAbility GetFlushAbility() = 0;
+  virtual storage::FlushAbility GetFlushAbility(
+      storage::IncludeMemTableWithoutEntries include_without_entries) = 0;
 
   // Returns terminal failure without waiting for in-flight saves.
   virtual Status GetFlushStatus() const = 0;
@@ -301,22 +333,22 @@ class DocVectorIndex {
 
   // Returns true if all inherited parent-tablet chunks have been compacted away.
   // Caches the true result; ComputeParentDataCompacted() is the uncached check.
-  bool ParentDataCompacted();
+  bool ParentDataCompacted() const;
 
   // Whether the row with the specified key belongs to the indexed table.
   bool IsIndexedTableKey(Slice key) const;
 
-  // Writes reverse mapping for the vector id in `value`.
+  // Writes reverse mapping for vector_id, see dockv::EncodedDocVectorValue::id.
   // kInvalidColumnId means legacy raw-ybctid format; otherwise V1 value format.
   static void ApplyReverseEntry(
-      rocksdb::DirectWriteHandler& handler, Slice ybctid, Slice value, DocHybridTime write_ht,
+      rocksdb::DirectWriteHandler& handler, Slice ybctid, Slice vector_id, DocHybridTime write_ht,
       ColumnId column_id = kInvalidColumnId, Slice table_key_prefix = {});
 
  private:
   virtual bool ComputeParentDataCompacted() const = 0;
 
   std::atomic<bool> backfill_done_cache_{false};
-  std::atomic<bool> parent_data_compacted_cache_{false};
+  mutable std::atomic<bool> parent_data_compacted_cache_{false};
   std::mutex backfill_status_mutex_;
   Status backfill_status_ GUARDED_BY(backfill_status_mutex_);
   std::atomic<HybridTime> deactivated_hybrid_time_{HybridTime()};

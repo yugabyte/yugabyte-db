@@ -176,14 +176,17 @@ Use this to find out who the LEADER of a tablet is.
 ```sh
 yb-admin \
     --master_addresses <master-addresses> \
-    list_tablets <keyspace-type>.<keyspace-name> <table> [<max-tablets>]
+    list_tablets <keyspace-type>.<keyspace-name> <table> \
+    [<max-tablets>] [JSON] [include_followers]
 ```
 
 * *master-addresses*: Comma-separated list of YB-Master hosts and ports. Default is `localhost:7100`.
 * *keyspace-type*: Type of the keyspace, ysql or ycql.
 * *keyspace-name*: The namespace, or name of the database or keyspace.
 * *table*: The name of the table.
-* *max-tablets*: The maximum number of tables to be returned. Default is `10`. Set to `0` to return all tablets.
+* *max-tablets*: The maximum number of tablets to be returned. Default is `10`. Set to `0` to return all tablets.
+* `JSON`: Returns JSON instead of text output.
+* `include_followers`: Includes follower replicas in the output.
 
 **Example**
 
@@ -194,9 +197,42 @@ yb-admin \
 ```
 
 ```output
-Tablet UUID                       Range                                                     Leader
-cea3aaac2f10460a880b0b4a2a4b652a  partition_key_start: "" partition_key_end: "\177\377"     127.0.0.1:9100
-e509cf8eedba410ba3b60c7e9138d479  partition_key_start: "\177\377" partition_key_end: ""
+Tablet-UUID                       Range                                                     Leader-IP         Leader-UUID
+cea3aaac2f10460a880b0b4a2a4b652a  hash_split: [0x0000, 0x7FFE]                              127.0.0.1:9100    5e5a1b6f2b8d4c2e9f0a7d3c1b2e4f60
+e509cf8eedba410ba3b60c7e9138d479  hash_split: [0x7FFF, 0xFFFF]                              127.0.0.2:9100    9c4d2e7a1f3b4a6c8e0d5b7a2c9f1e83
+```
+
+The same table, with `JSON`:
+
+```sh
+./bin/yb-admin \
+    --master_addresses ip1:7100,ip2:7100,ip3:7100 \
+    list_tablets ysql.db_name table_name 0 JSON
+```
+
+```output.json
+{
+    "tablets": [
+        {
+            "id": "cea3aaac2f10460a880b0b4a2a4b652a",
+            "partition_debug_string": "hash_split: [0x0000, 0x7FFE]",
+            "leader": {
+                "uuid": "5e5a1b6f2b8d4c2e9f0a7d3c1b2e4f60",
+                "endpoint": "127.0.0.1:9100",
+                "role": "LEADER"
+            }
+        },
+        {
+            "id": "e509cf8eedba410ba3b60c7e9138d479",
+            "partition_debug_string": "hash_split: [0x7FFF, 0xFFFF]",
+            "leader": {
+                "uuid": "9c4d2e7a1f3b4a6c8e0d5b7a2c9f1e83",
+                "endpoint": "127.0.0.2:9100",
+                "role": "LEADER"
+            }
+        }
+    ]
+}
 ```
 
 #### list_all_tablet_servers
@@ -800,7 +836,7 @@ A new backfill job is created for all the `DEFERRED` indexes of the table. The c
 
 Computes an XOR hash and row count over the data in a table, tablet by tablet. Use this to verify data consistency across clusters in an xCluster deployment by comparing hash values at the same hybrid timestamp.
 
-For colocated databases, pass a child table's *table-id* to scope the hash to a single colocated table. To hash all colocated tables sharing a tablet together, pass the colocation parent table ID, which is visible in [list_tables](#list-tables) when system tables are included.
+For colocated databases, pass a child table's *table-id* to hash only that table. A colocation parent ID hashes every table in the colocated tablet into one combined value; see the notes below.
 
 **Syntax**
 
@@ -812,17 +848,20 @@ yb-admin \
 ```
 
 * *master-addresses*: Comma-separated list of YB-Master hosts and ports. Default is `localhost:7100`.
-* *table-id*: UUID of the table to hash. Obtain this from [list_tables](#list-tables). For a colocated database, pass the child table UUID to scope the hash to one table, or the colocation parent table UUID to hash all colocated tables in the tablet.
-* *read-ht* (optional): Hybrid timestamp at which to read, as a 64-bit integer. Defaults to the current time. Because the arguments are positional, pass 0 to keep the default when you also need to specify *start-key-hex* / *end-key-hex*. Use the same value on both clusters when comparing hashes for xCluster consistency checks.
-* *start-key-hex* (optional): Inclusive lower bound of the partition-key range to hash, as the hex encoding of a tablet's `partition_key_start` from [list_tablets](#list-tablets). Pass an empty string (`""`) to leave this side unbounded.
-* *end-key-hex* (optional): Exclusive upper bound of the partition-key range, as the hex encoding of `partition_key_end`. `partition_key_end` values from [list_tablets](#list-tablets) are inclusive; add 1 to match this exclusive bound. Pass an empty string (`""`) to leave this side unbounded.
+* *table-id*: UUID of the table to hash. Obtain this from [list_tables](#list-tables).
+* *read-ht*: Hybrid timestamp at which to read, as a 64-bit integer. Defaults to the current time; pass `0` to keep the default when supplying later positional arguments. Use the same value on both clusters when comparing hashes. To compare an xCluster target with its source, take the database's `safe_time_epoch` from [get_xcluster_safe_time](#get-xcluster-safe-time) on the target and multiply it by 4096.
+* *start-key-hex*: Inclusive lower bound of the key range to hash, hex-encoded. Pass an empty string (`""`) for no lower bound. To take bounds from [list_tablets](#list-tablets), see Example: Hash a partition-key range in this section.
+* *end-key-hex*: Exclusive upper bound of the key range, hex-encoded. Pass an empty string (`""`) for no upper bound.
 
 **Notes**
 
-* Key range arguments (*start-key-hex* / *end-key-hex*) require a concrete child table ID. Using them with a colocation parent table ID returns an error.
+* A child table ID scopes the hash to that table. A colocation parent ID folds every child table into one `Total XOR hash`. Rows of different tables are not distinguished, so equal rows in two tables can cancel, and a combined hash can match while the tables differ. To compare a colocated database across clusters, hash each child table ID. Colocated vector indexes are not hashed.
+* Key range arguments (*start-key-hex* / *end-key-hex*) are rejected with a colocation parent ID, except in a colocated database whose child tables have all been dropped.
 * For hash-partitioned tables, each bound must be a valid 2-byte hash-partition key.
-* *start-key-hex* must be strictly less than *end-key-hex* when both are specified.
-* Key-range and per-table colocated scoping require YugabyteDB {{<release "2024.2">}}, {{<release "2025.2">}}, or {{<release "2026.1">}} on both yb-admin and the target YB-TServers. On older YB-TServer versions, the scoping arguments are silently ignored and the full table (or entire colocated tablet) is hashed instead of returning an error, so verify versions before relying on the result in a mixed-version cluster.
+* With both bounds set, *start-key-hex* must be strictly less than *end-key-hex*, or the command returns an error rather than hashing an empty range. An empty bound means unbounded.
+* The pretty `Read HT` output is not the integer accepted by *read-ht* and is not a value to convert. If *read-ht* is `0`, each invocation chooses a new snapshot.
+* A read time remains available only within `timestamp_history_retention_interval_sec` (default 15 minutes). The history cutoff is pinned separately by each tablet RPC, so any multi-tablet scan can fail with `Snapshot too old` after the read time ages out. Raise the retention interval for the scan, or hash independent sub-ranges at separately chosen times.
+* Key-range and per-table colocated scoping require YugabyteDB {{<release "2024.2">}}, {{<release "2025.2">}}, {{<release "2026.1">}}, or later on both yb-admin and the target YB-TServers. Older YB-TServers silently ignore the scoping arguments and hash the full table (or the entire colocated tablet), so verify versions before relying on the result in a mixed-version cluster.
 
 **Example: Hash a full table**
 
@@ -834,7 +873,7 @@ yb-admin \
 
 ```output
 Processing 3 tablets for table 000030af000030008000000000004000
-Read HT: { physical: 1748000000000000 }
+Read HT: { days: 20231 time: 12:34:56.000000 }
 Tablet ID: cea3aaac2f10460a880b0b4a2a4b652a
     Row count: 100
     XOR hash: 3825474321
@@ -853,7 +892,7 @@ Total XOR hash: 1948762961
 
 **Example: Hash a partition-key range**
 
-Use this to narrow down where data diverged across clusters (bisecting after a whole-table mismatch), or to hash only a fraction of a very large table. For example, sampling a random range periodically, or splitting a full scan into non-overlapping ranges run in parallel. *start-key-hex* and *end-key-hex* are the hex encodings of `partition_key_start` and `partition_key_end` which you can obtain from [list_tablets](#list-tablets). For hash-partitioned tables, `list_tablets` prints each tablet's range as `hash_split: [0x..., 0x...]`; use the values without the `0x` prefix. Remember that `list_tablets` shows `partition_key_end` as inclusive, while *end-key-hex* is exclusive, so add 1 to the end value to land on the same boundary. The range is logical and cluster-independent; each cluster resolves it against its own tablet boundaries.
+Use this to bisect after a whole-table mismatch, or to split a full scan into non-overlapping ranges run in parallel. *start-key-hex* and *end-key-hex* are a tablet's partition key boundaries, hex-encoded, from [list_tablets](#list-tablets). For range-partitioned tables, `list_tablets` prints a debug string that can't be converted into keys. Instead, query [yb_local_tablets](../../launch-and-manage/monitor-and-alert/tablet-metadata/) on a node that hosts the tablet, and pass `encode(partition_key_start, 'hex')` and `encode(partition_key_end, 'hex')` unchanged. Both values are already in the start-inclusive, end-exclusive form that `get_table_hash` expects. For hash-partitioned tables, `list_tablets` prints each tablet's range as `hash_split: [0x..., 0x...]`; remove `0x` and add 1 to the inclusive end. For the last tablet, whose end is `0xFFFF`, pass an empty *end-key-hex* rather than overflowing it. The range is logical: each cluster resolves it against its own tablet boundaries.
 
 ```sh
 ./bin/yb-admin \
@@ -2004,22 +2043,6 @@ yb-admin \
 
 * *master-addresses*: Comma-separated list of YB-Master hosts and ports. Default is `localhost:7100`.
 * *key-id*: Universe-unique identifier (can be any string, such as a string of a UUID) that will be associated to the universe key contained in the contents of *key-path* as a byte[].
-
-#### set_encryption_algorithm
-
-Sets the encryption algorithm for newly written data files. With `AES_256_CTR`, new data files use 256-bit (AES-256) data keys. Existing files keep their keys until compaction rewrites them. Encryption at rest must be enabled, and any upgrade of the cluster must be finalized.
-
-Clusters that enable encryption at rest for the first time already use `AES_256_CTR`. Use this command to [migrate a cluster](../../secure/encryption-at-rest/#migrate-an-existing-cluster-to-aes-256) that enabled encryption at rest earlier.
-
-**Syntax**
-
-```sh
-yb-admin \
-    --master_addresses <master-addresses> set_encryption_algorithm <algorithm>
-```
-
-* *master-addresses*: Comma-separated list of YB-Master hosts and ports. Default is `localhost:7100`.
-* *algorithm*: `AES_256_CTR` or `AES_128_CTR`.
 
 #### disable_encryption_in_memory
 

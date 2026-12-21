@@ -1,10 +1,14 @@
 import {
+  PrometheusMetricsType,
   PromExportType,
   SupportBundleComponentType,
   SupportBundleCreateSpec
 } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 
 import {
+  CUSTOM_COLLECTION_FLAGS,
+  CustomCollectionComponent,
+  CustomCollectionFlags,
   getAvailableCategories,
   getCategoryComponents,
   PG_AUDIT_LOGS,
@@ -12,7 +16,12 @@ import {
   SupportBundleSelectableComponent,
   SupportBundleUniverseContext
 } from './categories';
-import { CollectionMode, resolveTimeRange, SupportBundleFormValues } from './formState';
+import {
+  CollectionMode,
+  getDefaultFormValues,
+  resolveTimeRange,
+  SupportBundleFormValues
+} from './formState';
 
 /** The components the form will collect, limited to those available for this universe. */
 export const getSelectedComponents = (
@@ -41,6 +50,22 @@ export const getSelectedComponents = (
   return Array.from(new Set(selected)).filter((component) => available.has(component));
 };
 
+const DEFAULT_SETTINGS = getDefaultFormValues([]);
+
+export type SupportBundleV2CreateSpec = SupportBundleCreateSpec & CustomCollectionFlags;
+
+const isComponentType = (
+  component: SupportBundleSelectableComponent
+): component is SupportBundleComponentType =>
+  Object.values<string>(SupportBundleComponentType).includes(component);
+
+/** Kubernetes metrics only exist on Kubernetes universes. */
+export const getApplicableMetricsTypes = (
+  types: PrometheusMetricsType[],
+  context: SupportBundleUniverseContext
+): PrometheusMetricsType[] =>
+  types.filter((type) => context.isK8sUniverse || type !== PrometheusMetricsType.KUBERNETES);
+
 /**
  * Builds the v2 create (and estimate) spec. Returns null while a custom time range is incomplete.
  *
@@ -51,26 +76,38 @@ export const toCreateSpec = (
   values: SupportBundleFormValues,
   context: SupportBundleUniverseContext,
   now: Date
-): SupportBundleCreateSpec | null => {
+): SupportBundleV2CreateSpec | null => {
   const range = resolveTimeRange(values.timeRange, now);
-  if (!range) {
+  // An empty node_names means every node to the server, not none.
+  if (!range || (!values.nodeScope.allNodes && values.nodeScope.nodeNames.length === 0)) {
     return null;
   }
 
+  // Recommended mode shows only the metrics time range, so the Customize-only settings
+  // (core dump limits, Prometheus options, ...) mustn't follow the user into it.
+  const settings =
+    values.mode === CollectionMode.RECOMMENDED
+      ? {
+          coreFiles: DEFAULT_SETTINGS.coreFiles,
+          metrics: { ...DEFAULT_SETTINGS.metrics, timeRange: values.metrics.timeRange }
+        }
+      : values;
+
   const selected = getSelectedComponents(values, context);
   const includePgAuditLogs = selected.includes(PG_AUDIT_LOGS);
-  const components = selected.filter(
-    (component): component is SupportBundleComponentType => component !== PG_AUDIT_LOGS
-  );
+  const components = selected.filter(isComponentType);
   if (includePgAuditLogs && !components.includes(SupportBundleComponentType.UniverseLogs)) {
     components.push(SupportBundleComponentType.UniverseLogs);
   }
 
-  const spec: SupportBundleCreateSpec = {
+  const spec: SupportBundleV2CreateSpec = {
     components,
     start_date: range.start.toISOString(),
     end_date: range.end.toISOString()
   };
+  (Object.keys(CUSTOM_COLLECTION_FLAGS) as CustomCollectionComponent[]).forEach((component) => {
+    spec[CUSTOM_COLLECTION_FLAGS[component]] = selected.includes(component);
+  });
 
   if (!values.nodeScope.allNodes) {
     spec.node_names = [...values.nodeScope.nodeNames];
@@ -79,24 +116,24 @@ export const toCreateSpec = (
     spec.filter_pg_audit_logs = !includePgAuditLogs;
   }
   if (components.includes(SupportBundleComponentType.CoreFiles)) {
-    spec.max_num_recent_cores = values.coreFiles.maxNumRecentCores;
-    spec.max_core_file_size = values.coreFiles.maxCoreFileSize;
+    spec.max_num_recent_cores = settings.coreFiles.maxNumRecentCores;
+    spec.max_core_file_size = settings.coreFiles.maxCoreFileSize;
   }
 
   const includesPrometheus = components.includes(SupportBundleComponentType.PrometheusMetrics);
   const includesPerfAdvisor = components.includes(SupportBundleComponentType.PerfAdvisor);
   if (includesPrometheus || includesPerfAdvisor) {
-    const metricsRange = resolveTimeRange(values.metrics.timeRange, now);
+    const metricsRange = resolveTimeRange(settings.metrics.timeRange, now);
     if (!metricsRange) {
       return null;
     }
     if (includesPrometheus) {
-      Object.assign(spec, toPrometheusSpec(values.metrics, metricsRange));
+      Object.assign(spec, toPrometheusSpec(settings.metrics, metricsRange, context));
     }
     if (includesPerfAdvisor) {
       spec.pa_dump_start_date = metricsRange.start.toISOString();
       spec.pa_dump_end_date = metricsRange.end.toISOString();
-      spec.pa_metrics_format = values.metrics.paMetricsFormat;
+      spec.pa_metrics_format = settings.metrics.paMetricsFormat;
     }
   }
 
@@ -105,7 +142,8 @@ export const toCreateSpec = (
 
 const toPrometheusSpec = (
   metrics: SupportBundleFormValues['metrics'],
-  range: { start: Date; end: Date }
+  range: { start: Date; end: Date },
+  context: SupportBundleUniverseContext
 ): Partial<SupportBundleCreateSpec> => {
   const isRemoteRead = metrics.promExportType === PromExportType.REMOTE_READ;
   // PromQL export always downsamples; only remote read can collect every stored data point.
@@ -114,7 +152,7 @@ const toPrometheusSpec = (
     prom_dump_start_date: range.start.toISOString(),
     prom_dump_end_date: range.end.toISOString(),
     prom_export_type: metrics.promExportType,
-    prometheus_metrics_types: [...metrics.prometheusMetricsTypes],
+    prometheus_metrics_types: getApplicableMetricsTypes(metrics.prometheusMetricsTypes, context),
     prom_dump_down_sample: downSample,
     prom_queries: isRemoteRead ? {} : { ...metrics.promQueries }
   };

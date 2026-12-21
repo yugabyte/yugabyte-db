@@ -259,6 +259,9 @@ SELECT 0 FROM t1m t;
 -- parallel_setup_cost, which #33413 calibrated against the division.
 --
 
+-- Keep the self-join on the primary key from being eliminated.
+SET enable_self_join_elimination = off;
+
 EXPLAIN (COSTS off, SUMMARY off)
 SELECT a.id, b.k2 FROM t1m a JOIN t1m b ON b.id = a.id
 WHERE a.k1 BETWEEN 5000-(160/2-1) AND 5000+(160/2);
@@ -313,6 +316,8 @@ EXPLAIN (COSTS off, SUMMARY off)
 SELECT a.id, b.k2 FROM t1m a JOIN t1m b ON b.id = a.id
 WHERE a.k1 BETWEEN 5000-(330/2-1) AND 5000+(330/2);
 
+RESET enable_self_join_elimination;
+
 
 --
 -- Should still choose PARALLEL plans when the LIMIT takes most of the table,
@@ -356,6 +361,7 @@ BEGIN;
 
   SET LOCAL parallel_setup_cost = 0;
   SET LOCAL parallel_tuple_cost = 0;
+  SET LOCAL yb_parallel_setup_cost_per_relation = 0;
   SET LOCAL enable_bitmapscan = off;
 
   SELECT explain_filter_to_json('EXPLAIN (FORMAT json, SUMMARY off) SELECT * FROM t10k WHERE v LIKE ''Value_9'' ORDER BY k2 DESC') #> '{0, "Plan", "Total Cost"}';
