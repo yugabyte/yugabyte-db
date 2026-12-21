@@ -39,6 +39,7 @@ import com.yugabyte.yw.common.AppConfigHelper;
 import com.yugabyte.yw.common.AppInit;
 import com.yugabyte.yw.common.ConfigHelper;
 import com.yugabyte.yw.common.CustomerTaskManager;
+import com.yugabyte.yw.common.EntropySourceConfig;
 import com.yugabyte.yw.common.ExtraMigrationManager;
 import com.yugabyte.yw.common.NativeKubernetesManager;
 import com.yugabyte.yw.common.NetworkManager;
@@ -194,6 +195,7 @@ public class MainModule extends AbstractModule {
     log.info("Adding BC-FIPS providers");
     Security.setProperty("ssl.KeyManagerFactory.algorithm", "PKIX");
     Security.setProperty("ssl.TrustManagerFactory.algorithm", "PKIX");
+    EntropySourceConfig.configure(config.getBoolean(CommonUtils.FIPS_ENABLED));
 
     // BC FIPS 2.1 provider is unpacking native libs to temp directory and tries to load them
     // with JNI. As some linux distributions have temp dir mounted with noexec attribute - this
