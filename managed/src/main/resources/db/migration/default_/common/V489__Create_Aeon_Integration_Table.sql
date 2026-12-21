@@ -29,3 +29,15 @@ CREATE TABLE IF NOT EXISTS aeon_integration (
     CONSTRAINT uq_aeon_integration_ybm_integration_id UNIQUE (ybm_integration_id)
 );
 
+
+-- The universes YBA has registered with YBM through an integration, so that the sync loop
+-- deregisters a universe once it no longer uses the integration, including one that was deleted.
+-- No foreign key to universe for that reason.
+CREATE TABLE IF NOT EXISTS aeon_registered_universe (
+    universe_uuid    UUID      NOT NULL,
+    integration_uuid UUID      NOT NULL,
+    register_time    TIMESTAMP NOT NULL DEFAULT current_timestamp(0),
+    CONSTRAINT pk_aeon_registered_universe PRIMARY KEY (universe_uuid),
+    CONSTRAINT fk_aeon_registered_universe_integration_uuid FOREIGN KEY (integration_uuid)
+        REFERENCES aeon_integration (uuid) ON DELETE CASCADE
+);

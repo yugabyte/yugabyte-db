@@ -134,15 +134,53 @@ public class YbmServiceClient {
     return response.data() == null ? List.of() : response.data();
   }
 
+  /**
+   * Registers a universe with YBM, or updates its registration. Each call is also the universe's
+   * heartbeat: YBM shows a universe it has not heard from in a day as disconnected.
+   *
+   * @param registration the universe as {@link AeonUniverseExport} describes it
+   */
+  public void register(
+      String ybmUrl,
+      String serviceKey,
+      AeonServiceKey claims,
+      UUID universeUuid,
+      JsonNode registration) {
+    check(
+        apiHelper.putHttpRequest(
+            clustersUrl(ybmUrl, claims) + "/" + universeUuid, registration, headers(serviceKey)),
+        "register universe " + universeUuid,
+        null);
+  }
+
+  /** Deregisters a universe; one YBM does not have is already gone. */
+  public void deregister(
+      String ybmUrl, String serviceKey, AeonServiceKey claims, UUID universeUuid) {
+    ApiHelper.HttpResponse response =
+        apiHelper.deleteHttpRequest(
+            clustersUrl(ybmUrl, claims) + "/" + universeUuid, headers(serviceKey));
+    if (response.getStatus() == NOT_FOUND) {
+      return;
+    }
+    check(response, "deregister universe " + universeUuid, null);
+  }
+
   static String keysUrl(String ybmUrl, AeonServiceKey claims) {
+    return integrationUrl(ybmUrl, claims) + "/integration-keys";
+  }
+
+  static String clustersUrl(String ybmUrl, AeonServiceKey claims) {
+    return integrationUrl(ybmUrl, claims) + "/external-clusters";
+  }
+
+  private static String integrationUrl(String ybmUrl, AeonServiceKey claims) {
     return StringUtils.removeEnd(ybmUrl.trim(), "/")
         + "/api/agent/v1/accounts/"
         + claims.accountId()
         + "/projects/"
         + claims.projectId()
         + "/yba-integrations/"
-        + claims.integrationId()
-        + "/integration-keys";
+        + claims.integrationId();
   }
 
   private static Map<String, String> headers(String serviceKey) {

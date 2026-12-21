@@ -1,0 +1,266 @@
+// Copyright (c) YugabyteDB, Inc.
+
+package com.yugabyte.yw.common.aeon;
+
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.reset;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+import com.yugabyte.yw.common.FakeDBApplication;
+import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.aeon.YbmServiceClient.YbmException;
+import com.yugabyte.yw.models.AeonIntegration;
+import com.yugabyte.yw.models.AeonRegisteredUniverse;
+import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.Universe;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import org.junit.Before;
+import org.junit.Test;
+import org.mockito.InOrder;
+import play.libs.Json;
+
+public class AeonUniverseRegistrarTest extends FakeDBApplication {
+
+  private Customer customer;
+  private YbmServiceClient ybm;
+  private AeonUniverseExport export;
+  private MutableClock clock;
+  private AeonUniverseRegistrar registrar;
+  private AeonIntegration integration;
+  private Universe universe;
+  private Map<UUID, String> errors;
+
+  private static class MutableClock extends Clock {
+    private Instant now = Instant.parse("2026-12-01T00:00:00Z");
+
+    @Override
+    public ZoneId getZone() {
+      return ZoneOffset.UTC;
+    }
+
+    @Override
+    public Clock withZone(ZoneId zone) {
+      return this;
+    }
+
+    @Override
+    public Instant instant() {
+      return now;
+    }
+
+    void advance(Duration duration) {
+      now = now.plus(duration);
+    }
+  }
+
+  @Before
+  public void setUp() {
+    customer = ModelFactory.testCustomer();
+    ybm = mock(YbmServiceClient.class);
+    export = mock(AeonUniverseExport.class);
+    when(export.registration(any())).thenReturn(Json.newObject());
+    clock = new MutableClock();
+    registrar = new AeonUniverseRegistrar(ybm, export, clock);
+    integration = integration("aeon-prod");
+    universe = ModelFactory.createUniverse("u1", customer.getId());
+    universe = use(universe, integration);
+    errors = new HashMap<>();
+  }
+
+  private AeonIntegration integration(String name) {
+    AeonIntegration result = new AeonIntegration();
+    result.setUuid(UUID.randomUUID());
+    result.setCustomerUUID(customer.getUuid());
+    result.setName(name);
+    result.setYbmUrl("https://cloud.example.com");
+    result.setIngestUrl("https://ingest.cloud.example.com");
+    UUID account = UUID.randomUUID();
+    UUID project = UUID.randomUUID();
+    UUID ybmIntegration = UUID.randomUUID();
+    result.setServiceKey(AeonTestTokens.serviceKey(account, project, ybmIntegration));
+    result.setYbmAccountId(account);
+    result.setYbmProjectId(project);
+    result.setYbmIntegrationId(ybmIntegration);
+    result.setCreateTime(new Date());
+    result.setUpdateTime(new Date());
+    result.save();
+    return result;
+  }
+
+  private static Universe use(Universe universe, AeonIntegration integration) {
+    return Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u ->
+            u.getUniverseDetails()
+                .setAeonIntegrationUuid(integration == null ? null : integration.getUuid()));
+  }
+
+  private void tick(AeonIntegration... integrations) {
+    registrar.sync(List.of(integrations), Universe.getAllWithoutResources(customer), errors);
+  }
+
+  @Test
+  public void testRegistersAUniverseThatUsesTheIntegration() {
+    tick(integration);
+
+    verify(ybm)
+        .register(
+            eq("https://cloud.example.com"),
+            eq(integration.getServiceKey()),
+            eq(AeonIntegrationService.claims(integration)),
+            eq(universe.getUniverseUUID()),
+            any());
+    AeonRegisteredUniverse registered = AeonRegisteredUniverse.get(universe.getUniverseUUID());
+    assertThat(registered.getIntegrationUuid(), equalTo(integration.getUuid()));
+    assertThat(errors.isEmpty(), equalTo(true));
+  }
+
+  /** An unchanged universe is pushed again only as a heartbeat, once an hour. */
+  @Test
+  public void testPushesAgainOnlyWhenTheUniverseChangesOrTheHeartbeatIsDue() {
+    tick(integration);
+    tick(integration);
+    verify(ybm, times(1)).register(any(), any(), any(), any(), any());
+
+    Universe.saveDetails(universe.getUniverseUUID(), u -> u.getUniverseDetails().nodePrefix = "x");
+    tick(integration);
+    verify(ybm, times(2)).register(any(), any(), any(), any(), any());
+
+    clock.advance(Duration.ofMinutes(59));
+    tick(integration);
+    verify(ybm, times(2)).register(any(), any(), any(), any(), any());
+
+    clock.advance(Duration.ofMinutes(2));
+    tick(integration);
+    verify(ybm, times(3)).register(any(), any(), any(), any(), any());
+  }
+
+  @Test
+  public void testARefusedRegistrationIsReportedAndRetried() {
+    doThrow(new YbmException(400, "YugabyteDB Aeon refused to register universe (HTTP 400)"))
+        .when(ybm)
+        .register(any(), any(), any(), any(), any());
+
+    tick(integration);
+
+    assertThat(AeonRegisteredUniverse.get(universe.getUniverseUUID()), nullValue());
+    assertThat(errors.get(integration.getUuid()), containsString("Could not register universe u1"));
+
+    reset(ybm);
+    tick(integration);
+    verify(ybm).register(any(), any(), any(), any(), any());
+    assertThat(AeonRegisteredUniverse.get(universe.getUniverseUUID()), notNullValue());
+  }
+
+  @Test
+  public void testDeregistersAUniverseThatNoLongerUsesTheIntegration() {
+    tick(integration);
+    use(universe, null);
+
+    tick(integration);
+
+    verify(ybm)
+        .deregister(
+            eq("https://cloud.example.com"),
+            eq(integration.getServiceKey()),
+            eq(AeonIntegrationService.claims(integration)),
+            eq(universe.getUniverseUUID()));
+    assertThat(AeonRegisteredUniverse.get(universe.getUniverseUUID()), nullValue());
+  }
+
+  @Test
+  public void testDeregistersADeletedUniverse() {
+    tick(integration);
+    Universe.delete(universe.getUniverseUUID());
+
+    tick(integration);
+
+    verify(ybm).deregister(any(), any(), any(), eq(universe.getUniverseUUID()));
+    assertThat(AeonRegisteredUniverse.get(universe.getUniverseUUID()), nullValue());
+  }
+
+  @Test
+  public void testAFailedDeregistrationIsKeptAndRetried() {
+    tick(integration);
+    use(universe, null);
+    doThrow(new YbmException(502, "unreachable")).when(ybm).deregister(any(), any(), any(), any());
+
+    tick(integration);
+
+    assertThat(AeonRegisteredUniverse.get(universe.getUniverseUUID()), notNullValue());
+    assertThat(errors.get(integration.getUuid()), containsString("Could not deregister universe"));
+
+    reset(ybm);
+    tick(integration);
+    verify(ybm).deregister(any(), any(), any(), eq(universe.getUniverseUUID()));
+    assertThat(AeonRegisteredUniverse.get(universe.getUniverseUUID()), nullValue());
+  }
+
+  /** Deleting an integration does not wait on YBM; YBM drops what it stops hearing from. */
+  @Test
+  public void testAnIntegrationBeingDeletedDropsWhatYbmWillNotDeregister() {
+    tick(integration);
+    use(universe, null);
+    integration.setState(AeonIntegration.State.DELETING);
+    integration.update();
+    doThrow(new YbmException(401, "unauthorized")).when(ybm).deregister(any(), any(), any(), any());
+
+    tick(integration);
+
+    assertThat(AeonRegisteredUniverse.get(universe.getUniverseUUID()), nullValue());
+    assertThat(errors.isEmpty(), equalTo(true));
+  }
+
+  /** A universe moved to another integration leaves the first before it registers with the next. */
+  @Test
+  public void testAUniverseMovedToAnotherIntegrationMovesInOneTick() {
+    AeonIntegration other = integration("aeon-other");
+    tick(integration, other);
+    use(universe, other);
+
+    tick(integration, other);
+
+    InOrder order = inOrder(ybm);
+    order
+        .verify(ybm)
+        .deregister(any(), eq(integration.getServiceKey()), any(), eq(universe.getUniverseUUID()));
+    order
+        .verify(ybm)
+        .register(any(), eq(other.getServiceKey()), any(), eq(universe.getUniverseUUID()), any());
+    assertThat(
+        AeonRegisteredUniverse.get(universe.getUniverseUUID()).getIntegrationUuid(),
+        equalTo(other.getUuid()));
+  }
+
+  @Test
+  public void testUniversesWithoutAnIntegrationAreLeftAlone() {
+    use(universe, null);
+
+    tick(integration);
+
+    verifyNoInteractions(ybm);
+    verify(export, never()).registration(any());
+  }
+}

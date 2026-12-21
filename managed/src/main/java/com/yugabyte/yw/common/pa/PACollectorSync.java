@@ -7,6 +7,7 @@ import com.yugabyte.yw.common.PlatformScheduler;
 import com.yugabyte.yw.common.SwamperHelper;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.aeon.AeonIntegrationService;
+import com.yugabyte.yw.common.aeon.AeonUniverseRegistrar;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
@@ -56,6 +57,7 @@ public class PACollectorSync {
   private final PlatformScheduler platformScheduler;
   private final PerfAdvisorEndpointService endpointService;
   private final AeonIntegrationService aeonIntegrationService;
+  private final AeonUniverseRegistrar aeonUniverseRegistrar;
   private final RuntimeConfGetter confGetter;
 
   /**
@@ -121,6 +123,7 @@ public class PACollectorSync {
       MetricService metricService,
       PerfAdvisorEndpointService endpointService,
       AeonIntegrationService aeonIntegrationService,
+      AeonUniverseRegistrar aeonUniverseRegistrar,
       RuntimeConfGetter confGetter) {
     this.configFactory = configFactory;
     this.perfAdvisorService = perfAdvisorService;
@@ -131,6 +134,7 @@ public class PACollectorSync {
     this.metricService = metricService;
     this.endpointService = endpointService;
     this.aeonIntegrationService = aeonIntegrationService;
+    this.aeonUniverseRegistrar = aeonUniverseRegistrar;
     this.confGetter = confGetter;
   }
 
@@ -499,6 +503,11 @@ public class PACollectorSync {
       }
     }
 
+    // Kept apart from the collectors' errors: YBM refusing a universe has no bearing on whether the
+    // collectors hold the current key, which is what revoking the old ones waits on.
+    Map<UUID, String> registrationErrors = new HashMap<>();
+    aeonUniverseRegistrar.sync(integrations, universes, registrationErrors);
+
     for (AeonIntegration integration : integrations) {
       UUID uuid = integration.getUuid();
       try {
@@ -516,7 +525,8 @@ public class PACollectorSync {
         log.warn("Failed to bring Aeon integration {} up to date", uuid, e);
         destinationErrors.putIfAbsent(uuid, AeonIntegrationService.describe(e, integration));
       }
-      aeonIntegrationService.reportStatus(integration, destinationErrors.get(uuid));
+      aeonIntegrationService.reportStatus(
+          integration, destinationErrors.getOrDefault(uuid, registrationErrors.get(uuid)));
     }
   }
 

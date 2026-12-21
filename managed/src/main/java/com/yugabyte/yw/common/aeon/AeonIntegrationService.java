@@ -692,7 +692,7 @@ public class AeonIntegrationService {
     return host == null || !host.contains(".") ? null : "https://ingest." + host;
   }
 
-  private static AeonServiceKey claims(AeonIntegration integration) {
+  static AeonServiceKey claims(AeonIntegration integration) {
     return new AeonServiceKey(
         integration.getYbmAccountId(),
         integration.getYbmProjectId(),

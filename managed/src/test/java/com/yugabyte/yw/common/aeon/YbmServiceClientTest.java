@@ -140,4 +140,60 @@ public class YbmServiceClientTest {
 
     assertThat(keys, equalTo(List.of(new ListedKey(id, "ybm-ingest", "ACTIVE"))));
   }
+
+  private String clusterUrl(UUID universeUuid) {
+    return keysUrl().replace("/integration-keys", "/external-clusters/" + universeUuid);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void testRegisterPutsTheUniverseWithTheServiceKey() {
+    UUID universeUuid = UUID.randomUUID();
+    ApiHelper.HttpResponse ok = response(200, "{\"data\":{}}");
+    when(apiHelper.putHttpRequest(eq(clusterUrl(universeUuid)), any(), anyMap())).thenReturn(ok);
+    JsonNode registration = Json.parse("{\"services\":[\"PA_ONLINE\"]}");
+
+    client.register(YBM, "service-key", claims, universeUuid, registration);
+
+    ArgumentCaptor<Map<String, String>> headers = ArgumentCaptor.forClass(Map.class);
+    verify(apiHelper)
+        .putHttpRequest(eq(clusterUrl(universeUuid)), eq(registration), headers.capture());
+    assertThat(headers.getValue().get("Authorization"), equalTo("Bearer service-key"));
+  }
+
+  @Test
+  public void testARefusedRegistrationThrows() {
+    UUID universeUuid = UUID.randomUUID();
+    ApiHelper.HttpResponse refused =
+        response(400, "{\"error\":{\"detail\":\"Malformed universe\"}}");
+    when(apiHelper.putHttpRequest(eq(clusterUrl(universeUuid)), any(), anyMap()))
+        .thenReturn(refused);
+
+    YbmException e =
+        assertThrows(
+            YbmException.class,
+            () -> client.register(YBM, "service-key", claims, universeUuid, Json.newObject()));
+
+    assertThat(e.getStatus(), equalTo(400));
+    assertThat(e.getMessage(), containsString("Malformed universe"));
+  }
+
+  /** A universe YBM does not have is already deregistered; anything else it refuses is an error. */
+  @Test
+  public void testDeregisteringAUniverseYbmDoesNotHaveSucceeds() {
+    UUID universeUuid = UUID.randomUUID();
+    ApiHelper.HttpResponse notFound = response(404, "{}");
+    ApiHelper.HttpResponse deleted = response(204, "{}");
+    ApiHelper.HttpResponse failed = response(500, "{}");
+    when(apiHelper.deleteHttpRequest(eq(clusterUrl(universeUuid)), anyMap()))
+        .thenReturn(notFound, deleted, failed);
+
+    client.deregister(YBM, "service-key", claims, universeUuid);
+    client.deregister(YBM, "service-key", claims, universeUuid);
+    YbmException e =
+        assertThrows(
+            YbmException.class, () -> client.deregister(YBM, "service-key", claims, universeUuid));
+
+    assertThat(e.getStatus(), equalTo(500));
+  }
 }

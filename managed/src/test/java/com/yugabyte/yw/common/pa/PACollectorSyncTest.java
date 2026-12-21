@@ -21,17 +21,20 @@ import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.yugabyte.yw.common.ApiHelper;
+import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
 import com.yugabyte.yw.common.pa.PerfAdvisorClient.ExportMetricsType;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.HighAvailabilityConfig;
 import com.yugabyte.yw.models.PACollector;
 import com.yugabyte.yw.models.PerfAdvisorEndpoint;
 import com.yugabyte.yw.models.PlatformInstance;
+import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
 import com.yugabyte.yw.models.helpers.paendpoint.PaEndpointAuth;
@@ -67,6 +70,8 @@ public class PACollectorSyncTest extends FakeDBApplication {
   private Customer customer;
   private PACollectorSync sync;
   private PerfAdvisorService perfAdvisorService;
+  private Provider provider;
+  private UserIntent userIntent;
 
   @Before
   public void setUp() {
@@ -77,6 +82,12 @@ public class PACollectorSyncTest extends FakeDBApplication {
         .instanceOf(SettableRuntimeConfigFactory.class)
         .forCustomer(customer)
         .setValue(CustomerConfKeys.enablePaOnlineMode.getKey(), "true");
+    // YBM takes every universe registration; tests that care stub it again.
+    ApiHelper.HttpResponse registered = mock(ApiHelper.HttpResponse.class);
+    when(registered.getStatus()).thenReturn(200);
+    when(registered.getBody()).thenReturn(Json.newObject());
+    when(mockApiHelper.putHttpRequest(contains("/external-clusters/"), any(), anyMap()))
+        .thenReturn(registered);
   }
 
   @Test
@@ -121,12 +132,16 @@ public class PACollectorSyncTest extends FakeDBApplication {
       server.start();
       PACollector collector = registerCollector(server);
       AeonIntegration integration = createIntegration("aeon-prod");
-      registerUniverse(collector, integration);
+      Universe universe = registerUniverse(collector, integration);
 
       server.enqueue(new MockResponse().setBody("{}"));
       server.enqueue(new MockResponse().setBody(EMPTY_LIST));
       sync.initialize(customer);
 
+      // The universe is registered with YBM too, with the integration's service key.
+      verify(mockApiHelper)
+          .putHttpRequest(
+              endsWith("/external-clusters/" + universe.getUniverseUUID()), any(), anyMap());
       RecordedRequest push = server.takeRequest();
       assertThat(push.getMethod(), equalTo("PUT"));
       assertThat(push.getPath(), containsString("/api/v2/export-configs/" + integration.getUuid()));
@@ -216,6 +231,44 @@ public class PACollectorSyncTest extends FakeDBApplication {
       assertThat(stored.getIngestKeys().size(), equalTo(1));
       assertThat(stored.currentKey().get().getId(), equalTo(newKey));
       assertThat(stored.getLastError(), nullValue());
+    }
+  }
+
+  /**
+   * YBM refusing a universe is reported on the integration, but does not hold back revoking the old
+   * key: that waits only on the collectors having the new one.
+   */
+  @Test
+  public void testARefusedUniverseRegistrationDoesNotHoldBackTheRevoke() throws Exception {
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      PACollector collector = registerCollector(server);
+      AeonIntegration integration = createIntegration("aeon-prod");
+      UUID oldKey = integration.currentKey().get().getId();
+      integration
+          .getIngestKeys()
+          .get(0)
+          .setCreateTime(Date.from(Instant.now().minus(Duration.ofDays(20))))
+          .setExpiryTime(Date.from(Instant.now().plus(Duration.ofDays(10))));
+      integration.update();
+      registerUniverse(collector, integration);
+      ybmMints(UUID.randomUUID(), "integration-key-2");
+      ybmRevokes();
+      ApiHelper.HttpResponse refused = mock(ApiHelper.HttpResponse.class);
+      when(refused.getStatus()).thenReturn(400);
+      when(refused.getBody())
+          .thenReturn(Json.parse("{\"error\":{\"detail\":\"Malformed universe\"}}"));
+      when(mockApiHelper.putHttpRequest(contains("/external-clusters/"), any(), anyMap()))
+          .thenReturn(refused);
+
+      server.enqueue(new MockResponse().setBody("{}"));
+      server.enqueue(new MockResponse().setBody(EMPTY_LIST));
+      sync.initialize(customer);
+
+      verify(mockApiHelper).postHttpRequest(contains(oldKey + "/revoke"), any(), anyMap(), any());
+      AeonIntegration stored = AeonIntegration.get(customer.getUuid(), integration.getUuid()).get();
+      assertThat(stored.getIngestKeys().size(), equalTo(1));
+      assertThat(stored.getLastError(), containsString("Malformed universe"));
     }
   }
 
@@ -586,6 +639,13 @@ public class PACollectorSyncTest extends FakeDBApplication {
 
   private Universe registerUniverse(PACollector collector, AeonIntegration integration) {
     Universe universe = ModelFactory.createUniverse(customer.getId());
+    // Placed, as a real universe is: YBM gets the universe as YBA's universe API describes it.
+    if (provider == null) {
+      provider = ModelFactory.awsProvider(customer);
+      userIntent = ApiUtils.getDefaultUserIntent(provider);
+    }
+    Universe.saveDetails(
+        universe.getUniverseUUID(), ApiUtils.mockUniverseUpdater(userIntent, true /* masters */));
     return Universe.saveDetails(
         universe.getUniverseUUID(),
         u -> {
