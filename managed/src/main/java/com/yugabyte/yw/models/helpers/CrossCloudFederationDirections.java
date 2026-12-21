@@ -30,8 +30,9 @@ public final class CrossCloudFederationDirections {
           CloudType.aws, ImmutableSet.of(CloudType.gcp),
           // S3-on-GCP: the node exchanges its GCE token for AWS credentials.
           CloudType.gcp, ImmutableSet.of(CloudType.aws),
-          // GCS-on-OCI: the node exchanges its instance principal for an identity-domain JWT.
-          CloudType.oci, ImmutableSet.of(CloudType.gcp));
+          // GCS-on-OCI, S3-on-OCI: the node exchanges its instance principal for an identity-domain
+          // JWT, which GCP workload identity federation or AWS STS then accepts.
+          CloudType.oci, ImmutableSet.of(CloudType.gcp, CloudType.aws));
 
   private static final Set<CloudType> ALL_TARGETS =
       DIRECTIONS.values().stream()
@@ -43,6 +44,15 @@ public final class CrossCloudFederationDirections {
   /** Whether a node on {@code source} can federate to a bucket on {@code target}. */
   public static boolean isSupported(CloudType source, CloudType target) {
     return supportedTargets(source).contains(target);
+  }
+
+  /**
+   * Whether a node on {@code source} keeps its identity token in a file a refresher rewrites, so
+   * that the token can go stale. Add a source here when its refresher lands; YBA then checks the
+   * file before a backup.
+   */
+  public static boolean writesTokenFile(CloudType source) {
+    return source == CloudType.oci;
   }
 
   /** Whether {@code cloud} can be the source of any federation direction. */

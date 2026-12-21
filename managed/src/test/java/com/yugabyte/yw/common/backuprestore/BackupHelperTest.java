@@ -7,6 +7,7 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
@@ -35,6 +36,7 @@ import com.yugabyte.yw.common.NodeCloudDetector;
 import com.yugabyte.yw.common.NodeUniverseManager;
 import com.yugabyte.yw.common.PlatformExecutorFactory;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.backuprestore.BackupUtil.PerBackupLocationKeyspaceTables;
 import com.yugabyte.yw.common.backuprestore.BackupUtil.PerLocationBackupInfo;
@@ -64,6 +66,7 @@ import com.yugabyte.yw.models.Backup.BackupCategory;
 import com.yugabyte.yw.models.Backup.BackupVersion;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.CustomerTask;
+import com.yugabyte.yw.models.NodeAgent;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.ProviderDetails;
 import com.yugabyte.yw.models.Universe;
@@ -83,6 +86,7 @@ import com.yugabyte.yw.models.helpers.provider.OCICloudInfo;
 import com.yugabyte.yw.models.helpers.provider.OnPremCloudInfo;
 import java.io.File;
 import java.nio.file.Files;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -1498,8 +1502,39 @@ public class BackupHelperTest extends FakeDBApplication {
     assertEquals(GCS_AUDIENCE, gcsData.crossCloudFederationAudience);
     // ...nor offered for a universe on it, while an AWS provider's still is.
     assertNull(gcpTargetOfferedToYba(oci));
+    // Unless the entry names the audience YBA itself presents, which is then what it is offered.
+    info.crossCloudFederationTargets.get(0).ybaAudience = GCS_AUDIENCE + "-yba";
+    oci.save();
+    CrossCloudFederationTarget offered = gcpTargetOfferedToYba(oci);
+    assertEquals(GCS_AUDIENCE + "-yba", offered.audience);
+    assertNull(offered.ybaAudience);
     Provider aws = Provider.get(testCustomer.getUuid(), "fed-aws", CloudType.aws);
     assertEquals(GCS_AUDIENCE, gcpTargetOfferedToYba(aws).audience);
+  }
+
+  /** An OCI provider's aws entry carries no audience YBA's own host identity can present. */
+  @Test
+  public void testYbaIgnoresTheAwsEntryOfAnOciProvider() {
+    Provider oci = ModelFactory.ociProvider(testCustomer);
+    OCICloudInfo info = CloudInfoInterface.get(oci);
+    info.enableFederatedIam = true;
+    info.ociIdentityDomainUrl = "https://idcs-abc123.identity.oraclecloud.com";
+    info.crossCloudFederationTargets =
+        List.of(
+            CrossCloudFederationTarget.of(
+                CloudType.aws, "oci-aud", "arn:aws:iam::123456789012:role/r"));
+    oci.save();
+    Universe.saveDetails(
+        testUniverse.getUniverseUUID(),
+        u -> {
+          UniverseDefinitionTaskParams.UserIntent intent =
+              u.getUniverseDetails().getPrimaryCluster().userIntent;
+          intent.provider = oci.getUuid().toString();
+          intent.setFederationConfigured(true);
+        });
+    assertNull(
+        spyBackupHelper.resolveCrossCloudFederationTarget(
+            Universe.getOrBadRequest(testUniverse.getUniverseUUID()), CloudType.aws));
   }
 
   private CrossCloudFederationTarget gcpTargetOfferedToYba(Provider provider) {
@@ -1592,6 +1627,46 @@ public class BackupHelperTest extends FakeDBApplication {
                     .setFederationConfigured(true));
 
     spyBackupHelper.validateStorageConfigForBackupOnUniverse(gcsIamConfig(), universe);
+  }
+
+  /** The token a node's refresher keeps is checked: an expired one fails the precheck. */
+  @Test
+  public void testBackupPrecheckFailsOnAnExpiredNodeToken() {
+    Universe universe =
+        Universe.saveDetails(
+            universeOnFederatingProvider(CloudType.onprem, true).getUniverseUUID(),
+            u -> {
+              u.getUniverseDetails().getPrimaryCluster().userIntent.setFederationConfigured(true);
+              u.getNodes().forEach(n -> n.cloudInfo.physicalCloud = CloudType.oci.name());
+            });
+    NodeAgent nodeAgent = new NodeAgent();
+    nodeAgent.setHome("/home/yugabyte/node-agent");
+    when(mockNodeUniverseManager.maybeUpgradeAndGetNodeAgent(any(), any()))
+        .thenReturn(Optional.of(nodeAgent));
+    CustomerConfig config = gcsIamConfig();
+    ShellResponse expired = new ShellResponse();
+    expired.message =
+        "Command output:{\"tokens\":[{\"file\":\"oci-identity-token.jwt\",\"expiresAt\":1000}]}";
+    when(mockNodeUniverseManager.runCommand(any(NodeDetails.class), any(), anyList()))
+        .thenReturn(expired);
+
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class,
+            () -> spyBackupHelper.validateStorageConfigForBackupOnUniverse(config, universe));
+    assertTrue(e.getMessage(), e.getMessage().contains("the federation token on node"));
+    assertTrue(e.getMessage(), e.getMessage().contains("expired at 1970-01-01T00:16:40Z"));
+
+    // A token with time left, or one that cannot be read, does not fail the precheck.
+    long later = Instant.now().plusSeconds(3600).getEpochSecond();
+    expired.message =
+        "Command output:{\"tokens\":[{\"file\":\"a.jwt\",\"expiresAt\":" + later + "}]}";
+    spyBackupHelper.validateStorageConfigForBackupOnUniverse(config, universe);
+    ShellResponse failed = new ShellResponse();
+    failed.code = ShellResponse.ERROR_CODE_GENERIC_ERROR;
+    when(mockNodeUniverseManager.runCommand(any(NodeDetails.class), any(), anyList()))
+        .thenReturn(failed);
+    spyBackupHelper.validateStorageConfigForBackupOnUniverse(config, universe);
   }
 
   @Test

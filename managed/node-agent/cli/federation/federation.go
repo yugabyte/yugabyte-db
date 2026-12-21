@@ -52,6 +52,14 @@ func SetupFederationCommand(parentCmd *cobra.Command) {
 	_ = ociTokenCmd.MarkFlagRequired("output")
 	_ = ociTokenCmd.MarkFlagRequired("fips_enabled")
 	federationCmd.AddCommand(ociTokenCmd)
+	tokenExpiryCmd.Flags().String("dir", "", "Absolute path of the federation directory")
+	// Declared so YBA can pass it: like oci-token, this runs as the DB user, which must not read
+	// node-agent's config.
+	tokenExpiryCmd.Flags().Bool(
+		"fips_enabled", false, "Whether the YBA this node belongs to is FIPS enabled")
+	_ = tokenExpiryCmd.MarkFlagRequired("dir")
+	_ = tokenExpiryCmd.MarkFlagRequired("fips_enabled")
+	federationCmd.AddCommand(tokenExpiryCmd)
 	parentCmd.AddCommand(federationCmd)
 }
 

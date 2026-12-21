@@ -50,7 +50,8 @@ public class CrossCloudFederationTarget {
       value =
           "Token audience. For a gcp target this is the GCP Workload Identity Federation audience"
               + " (//iam.googleapis.com/projects/.../providers/...); for an aws target it is the"
-              + " audience requested for the node's web-identity token.",
+              + " audience requested for the node's web-identity token, unused on a node running"
+              + " on OCI, whose identity domain sets the token's audience.",
       required = true)
   public String audience;
 
@@ -60,6 +61,16 @@ public class CrossCloudFederationTarget {
               + " unused otherwise: reaching GCS binds the node's identity to the bucket directly,"
               + " with no intermediate role.")
   public String roleArn;
+
+  @ApiModelProperty(
+      value =
+          "GCP Workload Identity Federation audience that YBA itself presents to reach the bucket,"
+              + " for work YBA does on it such as deleting backups. Optional, and only for a gcp"
+              + " target that is for nodes on OCI, whose audience YBA cannot use: it must name a"
+              + " provider that admits YBA's own host identity. Without it YBA uses its own"
+              + " credentials for the bucket.",
+      required = false)
+  public String ybaAudience;
 
   /** Convenience factory, used to fold a provider's legacy flat fields into a target. */
   public static CrossCloudFederationTarget of(
