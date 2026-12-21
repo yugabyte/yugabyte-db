@@ -192,11 +192,11 @@ public class OtelCollectorConfigGenerator {
   private static final String AEON = "aeon";
   private static final String EXPORT_PURPOSE_AEON = "AEON_METRICS_EXPORT";
 
-  /** The ingest key's file in the collector's directory on a VM. */
-  public static final String AEON_INGEST_TOKEN_FILE = "aeon_ingest_token";
-
-  /** The ingest key's entry in the collector's K8s Secret, which the chart mounts as a file. */
-  public static final String AEON_INGEST_TOKEN_SECRET_KEY = "YB_OTEL_AEON_INGEST_TOKEN";
+  /**
+   * The ingest key, in the collector's secret env: on a VM the environment of its unit, and on K8s
+   * an entry of its Secret, which the chart mounts as a file.
+   */
+  public static final String AEON_INGEST_TOKEN_ENV = "YB_OTEL_AEON_INGEST_TOKEN";
 
   private static final String K8S_OTEL_SECRETS_DIR = "/etc/yb-otel-secrets";
 
@@ -1396,8 +1396,17 @@ public class OtelCollectorConfigGenerator {
       return Optional.empty();
     }
     Customer customer = Customer.get(universe.getCustomerId());
+    // Without a key, the pipeline could not send anything.
     return AeonIntegration.get(customer.getUuid(), integrationUuid)
-        .filter(integration -> !integration.isDeleting());
+        .filter(integration -> !integration.isDeleting() && integration.currentKey().isPresent());
+  }
+
+  /** The secret env the Aeon pipeline of the universe's collectors reads its key from. */
+  public Map<String, String> aeonSecretEnv(Universe universe) {
+    return aeonMetricsIntegration(universe)
+        .flatMap(AeonIntegration::currentKey)
+        .map(key -> Map.of(AEON_INGEST_TOKEN_ENV, key.getToken()))
+        .orElse(Map.of());
   }
 
   /**
@@ -1458,7 +1467,7 @@ public class OtelCollectorConfigGenerator {
         integration,
         receiver,
         identity,
-        provider.getYbHome() + "/otel-collector/" + AEON_INGEST_TOKEN_FILE);
+        aeonTokenFromEnv());
   }
 
   private void addK8sAeonMetricsPipeline(
@@ -1505,7 +1514,7 @@ public class OtelCollectorConfigGenerator {
         integration,
         receiver,
         identity,
-        K8S_OTEL_SECRETS_DIR + "/" + AEON_INGEST_TOKEN_SECRET_KEY);
+        aeonTokenFromFile(K8S_OTEL_SECRETS_DIR + "/" + AEON_INGEST_TOKEN_ENV));
   }
 
   /**
@@ -1514,13 +1523,29 @@ public class OtelCollectorConfigGenerator {
    * servers are scraped without HELP and TYPE lines, so their counters arrive as gauges named as
    * scraped, the names Perf Advisor queries.
    */
+  /** On a VM, the unit's secret env holds the key, which a collector restart picks up. */
+  private static OtelCollectorConfigFormat.BearerTokenAuthExtension aeonTokenFromEnv() {
+    OtelCollectorConfigFormat.BearerTokenAuthExtension auth =
+        new OtelCollectorConfigFormat.BearerTokenAuthExtension();
+    auth.setToken("${env:" + AEON_INGEST_TOKEN_ENV + "}");
+    return auth;
+  }
+
+  /** On K8s, the mounted Secret holds the key, which the collector rereads when it changes. */
+  private static OtelCollectorConfigFormat.BearerTokenAuthExtension aeonTokenFromFile(String file) {
+    OtelCollectorConfigFormat.BearerTokenAuthExtension auth =
+        new OtelCollectorConfigFormat.BearerTokenAuthExtension();
+    auth.setFilename(file);
+    return auth;
+  }
+
   private void addAeonPipeline(
       OtelCollectorConfigFormat cfg,
       OtelCollectorConfigFormat.Service service,
       AeonIntegration integration,
       OtelCollectorConfigFormat.PrometheusReceiver receiver,
       List<OtelCollectorConfigFormat.AttributeAction> identity,
-      String tokenFile) {
+      OtelCollectorConfigFormat.BearerTokenAuthExtension auth) {
     withoutHelp(receiver);
     String receiverName = RECEIVER_PREFIX_PROMETHEUS + AEON;
     cfg.getReceivers().put(receiverName, receiver);
@@ -1547,9 +1572,6 @@ public class OtelCollectorConfigGenerator {
     cfg.getProcessors().put(processors.get(2), batch);
 
     String authName = "bearertokenauth/" + AEON;
-    OtelCollectorConfigFormat.BearerTokenAuthExtension auth =
-        new OtelCollectorConfigFormat.BearerTokenAuthExtension();
-    auth.setFilename(tokenFile);
     cfg.getExtensions().put(authName, auth);
     service.setExtensions(new ArrayList<>(cfg.getExtensions().keySet()));
 

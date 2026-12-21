@@ -419,6 +419,17 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
   @DeltaRetainLatest
   private Integer paMetricsScrapeIntervalSec = null;
 
+  /**
+   * The Aeon integration's ingest key last written to the universe's collectors, or null while no
+   * Aeon pipeline is on them. A key is revoked only once every universe using it has moved on.
+   */
+  @Getter
+  @Setter
+  @ApiModelProperty(value = "YbaApi Internal. Aeon ingest key on the nodes", required = false)
+  @YbaApi(visibility = YbaApiVisibility.INTERNAL, sinceYBAVersion = "2.33.0.0")
+  @DeltaRetainLatest
+  private UUID aeonIngestKeyId = null;
+
   @Data
   public static class UniverseSettings {
     @ApiModelProperty public boolean expertMode = false;

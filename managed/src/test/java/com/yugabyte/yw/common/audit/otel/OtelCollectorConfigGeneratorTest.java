@@ -51,6 +51,7 @@ import com.yugabyte.yw.models.Universe.UniverseUpdater;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.MetricCollectionLevel;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
 import com.yugabyte.yw.models.helpers.exporters.audit.AuditLogConfig;
 import com.yugabyte.yw.models.helpers.exporters.audit.UniverseLogsExporterConfig;
 import com.yugabyte.yw.models.helpers.exporters.audit.YCQLAuditConfig;
@@ -2375,6 +2376,14 @@ public class OtelCollectorConfigGeneratorTest extends FakeDBApplication {
     integration.setYbmIntegrationId(UUID.randomUUID());
     integration.setCreateTime(now);
     integration.setUpdateTime(now);
+    integration.setIngestKeys(
+        new ArrayList<>(
+            List.of(
+                new AeonIngestKey()
+                    .setId(UUID.randomUUID())
+                    .setToken("ingest-token")
+                    .setCreateTime(now)
+                    .setExpiryTime(new Date(now.getTime() + 86_400_000L)))));
     integration.save();
     universe =
         Universe.saveDetails(
@@ -2439,6 +2448,28 @@ public class OtelCollectorConfigGeneratorTest extends FakeDBApplication {
     String result = generateConfig(null, null, null);
 
     assertThat(result, not(containsString("aeon")));
+  }
+
+  // Before the first key is minted, the pipeline would have nothing to send with.
+  @Test
+  public void generateOtelColConfigNoAeonMetricsBeforeTheIntegrationHasAKey() {
+    AeonIntegration integration = sendToAeon();
+    integration.setIngestKeys(new ArrayList<>());
+    integration.update();
+
+    String result = generateConfig(null, null, null);
+
+    assertThat(result, not(containsString("aeon")));
+    assertTrue(generator.aeonSecretEnv(universe).isEmpty());
+  }
+
+  @Test
+  public void generateOtelColConfigAeonKeyIsInTheSecretEnv() {
+    sendToAeon();
+
+    assertEquals(
+        Map.of(OtelCollectorConfigGenerator.AEON_INGEST_TOKEN_ENV, "ingest-token"),
+        generator.aeonSecretEnv(universe));
   }
 
   @Test

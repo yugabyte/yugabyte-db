@@ -52,7 +52,7 @@ public class UnregisterUniverseFromPACollector extends UniverseTaskBase {
       // Rendered after the registration is gone, so the nodes' collectors drop the Aeon pipeline.
       Universe universe = getUniverse();
       if (getInstanceOf(OtelCollectorConfigGenerator.class).runsAeonPipeline(universe)) {
-        createAeonPipelineTasks(universe, false);
+        createAeonPipelineTasks(universe, null);
       }
 
       createMarkUniverseUpdateSuccessTasks()

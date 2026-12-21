@@ -579,6 +579,7 @@ public class NodeAgentRpcPayload {
       // Checked before any upload, so a failure leaves nothing on the node.
       Map<String, String> secretEnv = new HashMap<>();
       exporters.forEach(e -> secretEnv.putAll(OtelCollectorConfigGenerator.getCredentialEnv(e)));
+      secretEnv.putAll(otelCollectorConfigGenerator.aeonSecretEnv(universe));
       checkNodeAgentReadsSecretEnv(nodeAgent, secretEnv);
       installOtelCollectorInputBuilder.putAllOtelColSecretEnv(secretEnv);
     }

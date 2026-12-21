@@ -87,7 +87,6 @@ import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.UniverseInProgressException;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.XClusterUniverseService;
-import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
 import com.yugabyte.yw.common.backuprestore.BackupUtil;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcBackupNodeRetriever;
@@ -177,6 +176,7 @@ import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.StateTransitionDetails;
 import com.yugabyte.yw.models.helpers.TableDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
+import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
 import io.ebean.Model;
 import java.io.File;
 import java.io.IOException;
@@ -3846,11 +3846,17 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
    * Brings the collectors of the universe's VM nodes in line with the Aeon pipeline the universe
    * has just gained or lost: rewrites their config, installing the collector where the universe
    * gains the pipeline and stopping it where nothing else needs it, then records the scrape
-   * interval the nodes run with. Runs after the subtask that sets or clears the universe's Aeon
-   * integration, as the config is generated from the universe as it is then. Kubernetes nodes are
-   * not touched: a sidecar's config changes only with its pod.
+   * interval and ingest key the nodes run with. Runs after the subtask that sets or clears the
+   * universe's Aeon integration, as the config is generated from the universe as it is then.
+   * Kubernetes nodes are not touched: a sidecar's config changes only with its pod.
+   *
+   * <p>What is recorded is the integration as it is now, {@code sendingTo}, or nothing when the
+   * universe stops sending. The nodes get the integration as it is when they are written, which a
+   * rotation or an edit in between makes newer than the record. That only makes the sync loop write
+   * them again; a record never claims a key or interval the nodes may lack.
    */
-  protected void createAeonPipelineTasks(Universe universe, boolean sending) {
+  protected void createAeonPipelineTasks(Universe universe, @Nullable AeonIntegration sendingTo) {
+    boolean sending = sendingTo != null;
     if (!sending && !universe.getUniverseDetails().otelCollectorEnabled) {
       return;
     }
@@ -3889,15 +3895,13 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       group.addSubTask(task);
     }
     getRunnableTask().addSubTaskGroup(group);
-    OtelCollectorConfigGenerator generator = getInstanceOf(OtelCollectorConfigGenerator.class);
+    Integer interval = sending ? sendingTo.getMetricsScrapeIntervalSec() : null;
+    UUID keyId = sending ? sendingTo.currentKey().map(AeonIngestKey::getId).orElse(null) : null;
     createUpdateUniverseFieldsTask(
-        u ->
-            u.getUniverseDetails()
-                .setPaMetricsScrapeIntervalSec(
-                    generator
-                        .aeonMetricsIntegration(u)
-                        .map(AeonIntegration::getMetricsScrapeIntervalSec)
-                        .orElse(null)));
+        u -> {
+          u.getUniverseDetails().setPaMetricsScrapeIntervalSec(interval);
+          u.getUniverseDetails().setAeonIngestKeyId(keyId);
+        });
     createSwamperTargetUpdateTask(false);
   }
 
