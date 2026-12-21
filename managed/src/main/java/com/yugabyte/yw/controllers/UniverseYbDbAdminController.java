@@ -292,7 +292,6 @@ public class UniverseYbDbAdminController extends AuthenticatedController {
     Universe universe = Universe.getOrBadRequest(universeUUID);
     ConfigureDBApiParams requestParams = getGeneralizedConfigureDBApiParams(request, universe);
     ConfigureYSQLFormData formData = parseJsonAndValidate(request, ConfigureYSQLFormData.class);
-    // A port that the request leaves out keeps the universe's value, not the default.
     formData.communicationPorts =
         UniverseControllerRequestBinder.mergeBodyPorts(
             universe.getUniverseDetails().communicationPorts, request.body().asJson());
@@ -346,7 +345,6 @@ public class UniverseYbDbAdminController extends AuthenticatedController {
     Universe universe = Universe.getOrBadRequest(universeUUID);
     ConfigureDBApiParams requestParams = getGeneralizedConfigureDBApiParams(request, universe);
     ConfigureYCQLFormData formData = parseJsonAndValidate(request, ConfigureYCQLFormData.class);
-    // A port that the request leaves out keeps the universe's value, not the default.
     formData.communicationPorts =
         UniverseControllerRequestBinder.mergeBodyPorts(
             universe.getUniverseDetails().communicationPorts, request.body().asJson());
@@ -376,8 +374,7 @@ public class UniverseYbDbAdminController extends AuthenticatedController {
     // A copy, so the request's ports do not overwrite the universe's ports that verifyParams reads.
     requestParams.communicationPorts =
         Json.fromJson(
-            UniverseControllerRequestBinder.mergePorts(
-                universe.getUniverseDetails().communicationPorts, null),
+            Json.toJson(universe.getUniverseDetails().communicationPorts),
             UniverseTaskParams.CommunicationPorts.class);
     return requestParams;
   }

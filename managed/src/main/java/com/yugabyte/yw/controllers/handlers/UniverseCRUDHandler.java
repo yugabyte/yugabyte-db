@@ -3290,15 +3290,13 @@ public class UniverseCRUDHandler {
 
     validateOciInstanceTags(taskParams);
 
-    UniverseTaskParams.CommunicationPorts communicationPorts = taskParams.communicationPorts;
-    if (communicationPorts != null
-        && !Objects.equals(communicationPorts, universe.getUniverseDetails().communicationPorts)) {
+    if (areCommunicationPortsChanged(taskParams, universe)) {
       if (isK8s) {
         throw new PlatformServiceException(
             BAD_REQUEST, "Cannot change communication ports for k8s universe");
       }
       // Only on a change, so a universe that already stores clashing ports can still be edited.
-      UniverseTaskParams.CommunicationPorts.validatePorts(communicationPorts);
+      UniverseTaskParams.CommunicationPorts.validatePorts(taskParams.communicationPorts);
     }
     boolean rfChangeEnabled = confGetter.getGlobalConf(GlobalConfKeys.enableRFChange);
 
