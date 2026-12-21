@@ -1180,7 +1180,8 @@ YbYcmInternalClientContext yb_ycm_internal_client_context = {
 	.client_port = -1,
 };
 
-StaticAssertDecl(sizeof(YbYcmInternalClientContext) <= YB_CONN_MGR_CLIENT_CONTEXT_MAX_SIZE,
+StaticAssertDecl(sizeof(YbYcmInternalClientContext) <=
+				 YB_YCM_INTERNAL_CLIENT_CONTEXT_MAX_SIZE,
 				 "client context does not fit in the connection manager's buffer");
 
 /*
@@ -1195,7 +1196,7 @@ StaticAssertDecl(sizeof(YbYcmInternalClientContext) <= YB_CONN_MGR_CLIENT_CONTEX
  * fixes, hence FATAL.
  */
 void
-YbApplyConnMgrClientContext(const char *data, int len)
+YbApplyYcmInternalClientContext(const char *data, int len)
 {
 	YbYcmInternalClientContext ctx;
 
@@ -1228,7 +1229,7 @@ YbApplyConnMgrClientContext(const char *data, int len)
  * attaches to a backend.
  */
 void
-YbSendConnMgrClientContext(void)
+YbSendYcmInternalClientContext(void)
 {
 	StringInfoData buf;
 

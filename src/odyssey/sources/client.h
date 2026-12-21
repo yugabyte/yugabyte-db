@@ -141,8 +141,9 @@ struct od_client {
 	 * authentication, kept as opaque bytes to replay on a backend at
 	 * attach. The length is 0 until a context is stored.
 	 */
-	uint16_t yb_client_context_len;
-	char yb_client_context[YB_CONN_MGR_CLIENT_CONTEXT_MAX_SIZE];
+	uint16_t yb_ycm_internal_client_context_len;
+	char yb_ycm_internal_client_context
+		[YB_YCM_INTERNAL_CLIENT_CONTEXT_MAX_SIZE];
 };
 
 static const size_t OD_CLIENT_DEFAULT_HASHMAP_SZ = 420;
@@ -209,7 +210,7 @@ static inline void od_client_init(od_client_t *client)
 	client->yb_client_cert_der_len = 0;
 	client->yb_ycm_client_addr[0] = '\0';
 	client->yb_ycm_client_port[0] = '\0';
-	client->yb_client_context_len = 0;
+	client->yb_ycm_internal_client_context_len = 0;
 }
 
 static inline od_client_t *od_client_allocate(void)

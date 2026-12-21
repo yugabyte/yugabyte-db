@@ -10994,7 +10994,7 @@ BeginReportingGUCOptions(void)
 	 * sends their values together, as the client context.
 	 */
 	if (YbIsPerformingConnMgrAuth())
-		YbSendConnMgrClientContext();
+		YbSendYcmInternalClientContext();
 
 	report_needed = false;
 }

@@ -1211,10 +1211,10 @@ static inline int od_backend_startup(od_server_t *server,
 			if (yb_is_route_invalid(route))
 				return -1;
 			break;
-		case YB_BE_CLIENT_CONTEXT:
+		case YB_BE_YCM_INTERNAL_CLIENT_CONTEXT:
 			/* Postgres sends it only when it authenticates a client. */
 			rc = is_authenticating ?
-				     yb_handle_client_context_pkt(
+				     yb_handle_ycm_internal_client_context_pkt(
 					     client->yb_external_client, msg) :
 				     -1;
 			machine_msg_free(msg);

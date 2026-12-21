@@ -41,7 +41,7 @@
  * Connection Manager keeps a context as opaque bytes, so it sizes its
  * per-client buffer from this and not from the struct.
  */
-#define YB_CONN_MGR_CLIENT_CONTEXT_MAX_SIZE 1024
+#define YB_YCM_INTERNAL_CLIENT_CONTEXT_MAX_SIZE 1024
 
 /* Values of the type field of the YbParse packet */
 

@@ -8393,7 +8393,7 @@ PostgresMain(const char *dbname, const char *username)
 					 */
 					if (subtype == 'C')
 					{
-						YbApplyConnMgrClientContext(data, len);
+						YbApplyYcmInternalClientContext(data, len);
 						break;
 					}
 

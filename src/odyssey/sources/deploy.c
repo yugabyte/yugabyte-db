@@ -15,14 +15,14 @@
  * Store the client context that Postgres built for this client. Returns -1 if
  * the context is empty or larger than the buffer.
  */
-static int yb_client_set_context(od_client_t *client, const char *data,
-				 size_t len)
+static int yb_set_ycm_internal_client_context(od_client_t *client,
+					      const char *data, size_t len)
 {
-	if (len == 0 || len > sizeof(client->yb_client_context))
+	if (len == 0 || len > sizeof(client->yb_ycm_internal_client_context))
 		return -1;
 
-	memcpy(client->yb_client_context, data, len);
-	client->yb_client_context_len = (uint16_t)len;
+	memcpy(client->yb_ycm_internal_client_context, data, len);
+	client->yb_ycm_internal_client_context_len = (uint16_t)len;
 	return 0;
 }
 
@@ -31,7 +31,8 @@ static int yb_client_set_context(od_client_t *client, const char *data,
  * just authenticated, and store that context on the client. Everything after
  * the packet header is the context. Returns -1 on a malformed packet.
  */
-int yb_handle_client_context_pkt(od_client_t *client, machine_msg_t *msg)
+int yb_handle_ycm_internal_client_context_pkt(od_client_t *client,
+					      machine_msg_t *msg)
 {
 	char *pos = (char *)machine_msg_data(msg) + 1;
 	uint32_t pos_size = machine_msg_size(msg) - 1;
@@ -40,7 +41,7 @@ int yb_handle_client_context_pkt(od_client_t *client, machine_msg_t *msg)
 	if (kiwi_unlikely(kiwi_read32(&size, &pos, &pos_size) == -1))
 		return -1;
 
-	return yb_client_set_context(client, pos, pos_size);
+	return yb_set_ycm_internal_client_context(client, pos, pos_size);
 }
 
 /*
@@ -167,24 +168,25 @@ static int yb_send_guc_state(od_client_t *client, od_server_t *server,
  * Send the client's context as a 'G' packet of subtype 'C'. Postgres sends no
  * reply to it, so it adds no packet to ignore. Returns 0, or -1 on error.
  */
-static int yb_send_client_context(od_client_t *client, od_server_t *server)
+static int yb_send_ycm_internal_client_context(od_client_t *client,
+					       od_server_t *server)
 {
 	od_instance_t *instance = client->global->instance;
 	machine_msg_t *msg;
-	char data[1 + YB_CONN_MGR_CLIENT_CONTEXT_MAX_SIZE];
+	char data[1 + YB_YCM_INTERNAL_CLIENT_CONTEXT_MAX_SIZE];
 	int rc;
 
 	/* Nothing to send when the client has no context. */
-	if (client->yb_client_context_len == 0)
+	if (client->yb_ycm_internal_client_context_len == 0)
 		return 0;
 
 	data[0] = 'C';
-	memcpy(data + 1, client->yb_client_context,
-	       client->yb_client_context_len);
+	memcpy(data + 1, client->yb_ycm_internal_client_context,
+	       client->yb_ycm_internal_client_context_len);
 
-	msg = yb_kiwi_fe_write_guc_defaults(NULL, data,
-					    1 + client->yb_client_context_len,
-					    KIWI_FE_SET_GUC_DEFAULTS);
+	msg = yb_kiwi_fe_write_guc_defaults(
+		NULL, data, 1 + client->yb_ycm_internal_client_context_len,
+		KIWI_FE_SET_GUC_DEFAULTS);
 	if (msg == NULL) {
 		od_error(&instance->logger, "deploy", client, server,
 			 "failed to create client context packet");
@@ -200,7 +202,7 @@ static int yb_send_client_context(od_client_t *client, od_server_t *server)
 
 	od_debug(&instance->logger, "deploy", client, server,
 		 "sent client context packet of %d bytes",
-		 (int)client->yb_client_context_len);
+		 (int)client->yb_ycm_internal_client_context_len);
 
 	return 0;
 }
@@ -263,7 +265,7 @@ int od_deploy(od_client_t *client, char *context)
 		yb_reset = 1;
 	}
 
-	rc = yb_send_client_context(client, server);
+	rc = yb_send_ycm_internal_client_context(client, server);
 	if (rc == -1) {
 		return -1;
 	}

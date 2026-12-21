@@ -148,13 +148,13 @@ extern YbYcmInternalClientContext yb_ycm_internal_client_context;
  * Apply a client context received from Ysql Connection Manager. Raises FATAL
  * on a malformed one.
  */
-extern void YbApplyConnMgrClientContext(const char *data, int len);
+extern void YbApplyYcmInternalClientContext(const char *data, int len);
 
 /*
  * Send the client context of the logical client this backend has just
  * authenticated to Ysql Connection Manager.
  */
-extern void YbSendConnMgrClientContext(void);
+extern void YbSendYcmInternalClientContext(void);
 
 /*
  * Check whether the connection is made from Ysql Connection Manager.
