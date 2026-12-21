@@ -70,9 +70,9 @@ NOTICE:  AUDIT: SESSION,18,1,DDL,CREATE FOREIGN DATA WRAPPER,,,CREATE FOREIGN DA
 CREATE SERVER regress_yb_pw_srv FOREIGN DATA WRAPPER regress_yb_pw_fdw;
 NOTICE:  AUDIT: SESSION,19,1,DDL,CREATE SERVER,,,CREATE SERVER regress_yb_pw_srv FOREIGN DATA WRAPPER regress_yb_pw_fdw,<none>
 CREATE USER MAPPING FOR regress_yb_pw_role SERVER regress_yb_pw_srv OPTIONS (user 'u', password 'pw_um');
-NOTICE:  AUDIT: SESSION,20,1,DDL,CREATE USER MAPPING,,,"CREATE USER MAPPING FOR regress_yb_pw_role SERVER regress_yb_pw_srv OPTIONS (user 'u', password <REDACTED>",<none>
+NOTICE:  AUDIT: SESSION,20,1,ROLE,CREATE USER MAPPING,,,"CREATE USER MAPPING FOR regress_yb_pw_role SERVER regress_yb_pw_srv OPTIONS (user 'u', password <REDACTED>",<none>
 ALTER USER MAPPING FOR regress_yb_pw_role SERVER regress_yb_pw_srv OPTIONS (SET password 'pw_um_alter');
-NOTICE:  AUDIT: SESSION,21,1,DDL,ALTER USER MAPPING,,,ALTER USER MAPPING FOR regress_yb_pw_role SERVER regress_yb_pw_srv OPTIONS (SET password <REDACTED>,<none>
+NOTICE:  AUDIT: SESSION,21,1,ROLE,ALTER USER MAPPING,,,ALTER USER MAPPING FOR regress_yb_pw_role SERVER regress_yb_pw_srv OPTIONS (SET password <REDACTED>,<none>
 -- A password that passwordcheck rejects must not be logged either. The role
 -- statement fails, so pgaudit writes no record for it, only for the SELECT.
 LOAD 'passwordcheck';
