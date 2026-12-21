@@ -73,12 +73,28 @@ CREATE USER MAPPING FOR regress_yb_pw_role SERVER regress_yb_pw_srv OPTIONS (use
 NOTICE:  AUDIT: SESSION,20,1,DDL,CREATE USER MAPPING,,,"CREATE USER MAPPING FOR regress_yb_pw_role SERVER regress_yb_pw_srv OPTIONS (user 'u', password <REDACTED>",<none>
 ALTER USER MAPPING FOR regress_yb_pw_role SERVER regress_yb_pw_srv OPTIONS (SET password 'pw_um_alter');
 NOTICE:  AUDIT: SESSION,21,1,DDL,ALTER USER MAPPING,,,ALTER USER MAPPING FOR regress_yb_pw_role SERVER regress_yb_pw_srv OPTIONS (SET password <REDACTED>,<none>
+-- A password that passwordcheck rejects must not be logged either. The role
+-- statement fails, so pgaudit writes no record for it, only for the SELECT.
+LOAD 'passwordcheck';
+NOTICE:  AUDIT: SESSION,22,1,MISC,LOAD,,,LOAD 'passwordcheck',<none>
+ALTER ROLE regress_yb_pw_role PASSWORD 'pw_bad';
+ERROR:  password is too short
+DETAIL:  Password must be at least "passwordcheck.minimum_length" (8) bytes long.
+SELECT 5 \; ALTER ROLE regress_yb_pw_role PASSWORD 'pw_weak';
+NOTICE:  AUDIT: SESSION,23,1,READ,SELECT,,,SELECT 5,<none>
+ ?column? 
+----------
+        5
+(1 row)
+
+ERROR:  password is too short
+DETAIL:  Password must be at least "passwordcheck.minimum_length" (8) bytes long.
 DROP SERVER regress_yb_pw_srv CASCADE;
 NOTICE:  drop cascades to user mapping for regress_yb_pw_role on server regress_yb_pw_srv
-NOTICE:  AUDIT: SESSION,22,1,DDL,DROP SERVER,,,DROP SERVER regress_yb_pw_srv CASCADE,<none>
+NOTICE:  AUDIT: SESSION,24,1,DDL,DROP SERVER,,,DROP SERVER regress_yb_pw_srv CASCADE,<none>
 DROP FOREIGN DATA WRAPPER regress_yb_pw_fdw;
-NOTICE:  AUDIT: SESSION,23,1,DDL,DROP FOREIGN DATA WRAPPER,,,DROP FOREIGN DATA WRAPPER regress_yb_pw_fdw,<none>
+NOTICE:  AUDIT: SESSION,25,1,DDL,DROP FOREIGN DATA WRAPPER,,,DROP FOREIGN DATA WRAPPER regress_yb_pw_fdw,<none>
 DROP ROLE regress_yb_pw_role2;
-NOTICE:  AUDIT: SESSION,24,1,ROLE,DROP ROLE,,,DROP ROLE regress_yb_pw_role2,<none>
+NOTICE:  AUDIT: SESSION,26,1,ROLE,DROP ROLE,,,DROP ROLE regress_yb_pw_role2,<none>
 DROP ROLE regress_yb_pw_role;
-NOTICE:  AUDIT: SESSION,25,1,ROLE,DROP ROLE,,,DROP ROLE regress_yb_pw_role,<none>
+NOTICE:  AUDIT: SESSION,27,1,ROLE,DROP ROLE,,,DROP ROLE regress_yb_pw_role,<none>

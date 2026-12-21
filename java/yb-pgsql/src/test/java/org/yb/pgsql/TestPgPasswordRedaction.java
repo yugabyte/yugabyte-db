@@ -178,6 +178,20 @@ public class TestPgPasswordRedaction extends BasePgSQLTest {
       }
     }
 
+    // passwordcheck rejects these passwords as too long, so the role statements fail and their
+    // STATEMENT lines must be redacted. LOAD goes in the same message as the failing statement so
+    // that both run on one backend under Connection Manager. This runs last, because the loaded
+    // hook stays on that backend and would reject the passwords set above.
+    try (Connection conn = getConnectionBuilder().withPreferQueryMode("simple").connect();
+         Statement stmt = conn.createStatement()) {
+      expectError(stmt, "LOAD 'passwordcheck'; CREATE ROLE redact_pc_role PASSWORD '" + MARKER +
+                        "_passwordcheck_create'");
+      expectError(stmt, "LOAD 'passwordcheck'; SELECT 1; ALTER ROLE " + ROLE + " PASSWORD '" +
+                        MARKER + "_passwordcheck_multi'");
+      expectError(stmt, "LOAD 'passwordcheck'; DO $$ BEGIN EXECUTE 'ALTER ROLE " + ROLE +
+                        " PASSWORD ''" + MARKER + "_passwordcheck_do'''; END $$");
+    }
+
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("SET log_statement = 'all'");
       stmt.execute("SELECT 'redaction_sentinel'");
@@ -192,6 +206,10 @@ public class TestPgPasswordRedaction extends BasePgSQLTest {
     assertLogged("QUERY:  ALTER ROLE " + ROLE + " PASSWORD <REDACTED>");
     assertLogged("STATEMENT:  ALTER ROLE " + ROLE + " PASSWORD <REDACTED>");
     assertLogged("parallel worker");
+    assertLogged("password is too long");
+    assertLogged("STATEMENT:  LOAD 'passwordcheck'; CREATE ROLE redact_pc_role PASSWORD <REDACTED>");
+    assertLogged("STATEMENT:  LOAD 'passwordcheck'; SELECT 1; ALTER ROLE " + ROLE +
+                 " PASSWORD <REDACTED>");
 
     List<String> leaked;
     synchronized (logLines) {

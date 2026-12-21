@@ -23,6 +23,11 @@ CREATE FOREIGN DATA WRAPPER regress_yb_pw_fdw;
 CREATE SERVER regress_yb_pw_srv FOREIGN DATA WRAPPER regress_yb_pw_fdw;
 CREATE USER MAPPING FOR regress_yb_pw_role SERVER regress_yb_pw_srv OPTIONS (user 'u', password 'pw_um');
 ALTER USER MAPPING FOR regress_yb_pw_role SERVER regress_yb_pw_srv OPTIONS (SET password 'pw_um_alter');
+-- A password that passwordcheck rejects must not be logged either. The role
+-- statement fails, so pgaudit writes no record for it, only for the SELECT.
+LOAD 'passwordcheck';
+ALTER ROLE regress_yb_pw_role PASSWORD 'pw_bad';
+SELECT 5 \; ALTER ROLE regress_yb_pw_role PASSWORD 'pw_weak';
 DROP SERVER regress_yb_pw_srv CASCADE;
 DROP FOREIGN DATA WRAPPER regress_yb_pw_fdw;
 DROP ROLE regress_yb_pw_role2;
