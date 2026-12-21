@@ -414,6 +414,9 @@ public class OtelCollectorConfigFormat {
   @EqualsAndHashCode(callSuper = true)
   public static class BearerTokenAuthExtension extends Extension {
     private String token;
+
+    /** A file to read the token from instead, which the collector rereads when it changes. */
+    private String filename;
   }
 
   @Data
