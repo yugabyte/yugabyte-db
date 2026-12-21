@@ -215,6 +215,10 @@ message ConsensusStatusPB {
   // The last operation applied by the peer.
   optional OpIdPB last_applied = 5;
 
+  // The last operation that the peer fsynced, with all operations before it in its log. Set while
+  // quiescent tablets are enabled.
+  optional OpIdPB last_durable = 6;
+
   // When the last request failed for some consensus related (internal) reason.
   // In some cases the error will have a specific code that the caller will
   // have to handle in certain ways.
@@ -358,8 +362,13 @@ message ConsensusRequestPB {
   // If enabled, a trace will be collected for this RPC and returned in the response.
   optional bool trace_requested = 12;
 
-  // The last op replicated to all peers tracked by the leader.
-  optional OpIdPB all_replicated_op_id = 13;
+  // No longer sent: a peer that received an op can still lose it in a power loss. Followers of an
+  // older leader that sends it do not enter the quiescent mode.
+  reserved 13;
+  reserved "all_replicated_op_id";
+
+  // The leader and all peers it tracks fsynced this operation, with all operations before it.
+  optional OpIdPB all_durable_op_id = 14;
 }
 
 message ConsensusResponsePB {
