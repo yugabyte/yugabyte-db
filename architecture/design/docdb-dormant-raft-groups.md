@@ -163,7 +163,7 @@ Nothing is persisted. For now the `dormant` flag in `ConsensusRequestPB` and the
 
 1. Benchmark (`idle_raft_load-itest`), done. It also gives the A/B.
 2. Prototype of this design behind `raft_enable_dormant_tablets`. Same benchmark: 2.6% of a core per tserver instead of 35%, 2.2k voluntary context switches/s instead of 31.7k, no UpdateConsensus, no leader changes.
-3. The tests in [Test plan](#test-plan). `idle_raft_load-itest` also measures the time to drain one tserver's leaders with the leader blacklist, as a rolling restart does, since dormant tablets have to wake before they hand over leadership.
+3. The tests in [Test plan](#test-plan), done. `idle_raft_load-itest` also measures the time to drain one tserver's leaders with the leader blacklist, as a rolling restart does, since dormant tablets have to wake before they hand over leadership. On a 16 vCPU host (release, 1000 replicas per tserver), the 333 leaders of one tserver moved off in 4.0 s with dormancy on and off alike. The flapping link test cut the link 20 times in a minute with no leader changes.
 4. An AutoFlag of class `kLocalVolatile` instead of the gflag. Then remove `MultiRaftHeartbeatBatcher`.
 5. Follow-up: support `enable_history_cutoff_propagation`.
 6. Follow-up: wake a follower tablet's safe time waiters off the node heartbeat thread.
