@@ -733,6 +733,7 @@ TEST_F_EX(PgWaitEventAuxTest, ParallelRPCs, PgParallelWaitEventAux) {
   // Encourage use of parallel plans
   ASSERT_OK(conn.Execute("SET parallel_setup_cost = 0"));
   ASSERT_OK(conn.Execute("SET parallel_tuple_cost = 0"));
+  ASSERT_OK(conn.Execute("SET yb_parallel_setup_cost_per_relation = 0"));
   ASSERT_OK(conn.FetchFormat("SELECT COUNT(*) FROM $0", kTableName));
   ASSERT_OK(CheckWaitEventAux());
 }
@@ -948,6 +949,7 @@ TEST_F(PgBgWorkersTest, ValidateBgWorkers) {
     ASSERT_OK(conn.Execute("SET yb_enable_base_scans_cost_model to true"));
     ASSERT_OK(conn.Execute("SET parallel_setup_cost = 0"));
     ASSERT_OK(conn.Execute("SET parallel_tuple_cost = 0"));
+    ASSERT_OK(conn.Execute("SET yb_parallel_setup_cost_per_relation = 0"));
 
     while (!stop) {
       ASSERT_OK(conn.FetchFormat("SELECT * FROM $0", kTableName));

@@ -3187,6 +3187,7 @@ yb_check_installed_extensions()
 								"'anon',"
 								"'cube',"
 								"'earthdistance',"
+								"'citext',"
 								"'yb_ycql_utils') "
 								"AND extname != 'pg_stat_monitor' "
 								/*
