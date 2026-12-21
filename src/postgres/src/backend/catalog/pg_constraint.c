@@ -1034,6 +1034,15 @@ RenameConstraintById(Oid conId, const char *newname)
 		elog(ERROR, "cache lookup failed for constraint %u", conId);
 	con = (Form_pg_constraint) GETSTRUCT(tuple);
 
+	/* YB: see AT_DropConstraint in ATPrepCmd */
+	if (OidIsValid(con->conrelid))
+	{
+		YbLockName(ConstraintRelationId, con->conrelid,
+				   NameStr(con->conname), AccessExclusiveLock);
+		YbLockName(ConstraintRelationId, con->conrelid, newname,
+				   AccessExclusiveLock);
+	}
+
 	/*
 	 * For user-friendliness, check whether the name is already in use.
 	 */
@@ -1224,6 +1233,7 @@ get_relation_constraint_oid(Oid relid, const char *conname, bool missing_ok)
 	ScanKeyData skey[3];
 	Oid			conOid = InvalidOid;
 
+	YbLockName(ConstraintRelationId, relid, conname, AccessShareLock);
 	pg_constraint = table_open(ConstraintRelationId, AccessShareLock);
 
 	ScanKeyInit(&skey[0],
@@ -1285,6 +1295,7 @@ get_relation_constraint_attnos(Oid relid, const char *conname,
 	/* Set *constraintOid, to avoid complaints about uninitialized vars */
 	*constraintOid = InvalidOid;
 
+	YbLockName(ConstraintRelationId, relid, conname, AccessShareLock);
 	pg_constraint = table_open(ConstraintRelationId, AccessShareLock);
 
 	ScanKeyInit(&skey[0],

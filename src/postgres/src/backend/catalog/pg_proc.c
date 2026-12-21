@@ -45,6 +45,9 @@
 #include "utils/rel.h"
 #include "utils/syscache.h"
 
+/* YB includes */
+#include "pg_yb_utils.h"
+
 
 typedef struct
 {
@@ -153,6 +156,9 @@ ProcedureCreate(const char *procedureName,
 	 * sanity checks
 	 */
 	Assert(prosrc);
+
+	/* YB: also for an overload, which can become the best match of a call */
+	YbLockNewName(ProcedureRelationId, procNamespace, procedureName);
 
 	parameterCount = parameterTypes->dim1;
 	if (parameterCount < 0 || parameterCount > FUNC_MAX_ARGS)

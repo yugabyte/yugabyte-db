@@ -3220,7 +3220,17 @@ transformCreateTableAsStmt(ParseState *pstate, CreateTableAsStmt *stmt)
 	Query	   *query;
 
 	/* transform contained query, not allowing SELECT INTO */
-	query = transformStmt(pstate, stmt->query);
+	/* YB: runs before the DDL starts, but its names are replayed with it */
+	yb_ddl_stmt_depth++;
+	PG_TRY();
+	{
+		query = transformStmt(pstate, stmt->query);
+	}
+	PG_FINALLY();
+	{
+		yb_ddl_stmt_depth--;
+	}
+	PG_END_TRY();
 	stmt->query = (Node *) query;
 
 	/* additional work needed for CREATE MATERIALIZED VIEW */

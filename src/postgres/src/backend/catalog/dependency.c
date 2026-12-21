@@ -1623,6 +1623,11 @@ doDeletion(const ObjectAddress *object, int flags, bool ybOriginalObject)
 void
 AcquireDeletionLock(const ObjectAddress *object, int flags)
 {
+	/* YB: a dropped object takes its name with it, a column does not */
+	if (object->objectSubId == 0)
+		YbLockNameOfObject(object->classId, object->objectId, InvalidOid,
+						   NULL);
+
 	if (object->classId == RelationRelationId)
 	{
 		/*

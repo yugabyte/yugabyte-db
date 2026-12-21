@@ -1111,6 +1111,22 @@ extern bool yb_xcluster_invalid_index_ddl_check;
 
 extern bool yb_enable_xcluster_analyze_replication;
 
+/* DDL name locks, see "Name locks" in pg_yb_utils.c. */
+extern bool yb_enable_ddl_name_locks;
+extern int	yb_ddl_stmt_depth;
+extern bool YbNameLocksEnabled(void);
+extern void YbLockName(Oid classId, Oid scope, const char *name,
+					   LOCKMODE lockmode);
+extern void YbLockNameForLookup(Oid classId, const char *schemaname,
+								const char *name);
+extern void YbLockNewName(Oid classId, Oid namespaceId, const char *name);
+extern void YbLockNameOfNewRow(Relation catalog, HeapTuple tuple);
+extern void YbLockNameOfObject(Oid classId, Oid objectId,
+							   Oid newNamespaceId, const char *newName);
+extern void YbLockNamesOfStmt(ObjectType objtype, RangeVar *relation,
+							  Node *object, const char *newname,
+							  const char *newschema);
+
 extern bool yb_user_ddls_preempt_auto_analyze;
 
 /*

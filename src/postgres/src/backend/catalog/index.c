@@ -828,6 +828,15 @@ index_create(Relation heapRelation,
 	 */
 	namespaceId = RelationGetNamespace(heapRelation);
 	shared_relation = heapRelation->rd_rel->relisshared;
+
+	/*
+	 * YB: not for an existing name, which the check below rejects or skips:
+	 * a DROP INDEX of it holds the name and waits for our table lock.
+	 */
+	if (YbNameLocksEnabled() &&
+		!OidIsValid(get_relname_relid(indexRelationName, namespaceId)))
+		YbLockNewName(RelationRelationId, namespaceId, indexRelationName);
+
 	mapped_relation = RelationIsMapped(heapRelation);
 	relpersistence = heapRelation->rd_rel->relpersistence;
 

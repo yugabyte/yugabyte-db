@@ -1691,6 +1691,7 @@ plpgsql_parse_wordrowtype(char *ident)
 	 * errors thrown here have traditionally referred to relations not types.
 	 * But we'll make a TypeName in case we have to do re-look-up of the type.
 	 */
+	YbLockNameForLookup(RelationRelationId, NULL, ident);
 	classOid = RelnameGetRelid(ident);
 	if (!OidIsValid(classOid))
 		ereport(ERROR,

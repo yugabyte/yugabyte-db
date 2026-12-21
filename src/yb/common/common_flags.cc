@@ -301,6 +301,13 @@ DEFINE_RUNTIME_bool(pg_client_use_shared_memory, !yb::kIsMac,
 DEFINE_NON_RUNTIME_bool(enable_object_lock_fastpath, !yb::kIsMac,
     "Whether to use shared memory fastpath for shared object locks.");
 
+DEFINE_RUNTIME_PG_FLAG(bool, yb_enable_ddl_name_locks, false,
+    "Make each YSQL DDL lock the object names it resolves, creates, drops or renames until its "
+    "transaction ends. Concurrent DDLs then commit in an order in which their text can be "
+    "replayed, which xCluster automatic mode relies on. Covers schema names, the names of the "
+    "objects in a schema except operators, table constraint names and enum labels. Has no effect "
+    "unless enable_object_locking_for_table_locks is set and disable_global_object_locks is not.");
+
 DEFINE_NON_RUNTIME_bool(ysql_enable_concurrent_ddl, true,
     "Takes effect only when enable_object_locking_for_table_locks is true and "
     "disable_global_object_locks is false. When true, DDLs on unrelated objects run "
