@@ -36,10 +36,11 @@ import org.yb.client.TestUtils;
 /**
  * A parallel scan must not use more memory the more parallel ranges it scans (#32010).
  *
- * For each parallel range, pggate creates one read op per tablet of the table.  Those ops used to
- * stay allocated until the statement ended, so peak memory grew with ranges x tablets.  With
- * max_parallel_workers = 0 the leader scans every range itself, so the statement's own peak
- * memory shows the growth.  A smaller yb_parallel_range_size gives more ranges over the same rows.
+ * For each parallel range, pggate creates read ops again: one per tablet for an unordered scan, one
+ * for an ordered scan.  Those ops used to stay allocated until the statement ended, so peak memory
+ * grew with the number of ranges.  With max_parallel_workers = 0 the leader scans every range
+ * itself, so the statement's own peak memory shows the growth.  A smaller yb_parallel_range_size
+ * gives more ranges over the same rows.
  */
 @RunWith(value=YBTestRunner.class)
 public class TestPgParallelRangeMemory extends BasePgSQLTest {
@@ -49,8 +50,9 @@ public class TestPgParallelRangeMemory extends BasePgSQLTest {
   private static final int NUM_ROWS = 100000;
   private static final String FEW_RANGES = "256kB";
   private static final String MANY_RANGES = "32kB";
-  // Without the fix, 32kB has ~5x the ranges of 256kB here and peaks ~270 MB higher.
-  private static final long MAX_GROWTH_KB = 30 * 1024;
+  // 32kB has ~5x the ranges of 256kB here. Without the fix, the unordered scan peaks ~270 MB higher
+  // and the ordered one ~3 MB higher; with it, both grow by well under 100 kB.
+  private static final long MAX_GROWTH_KB = 1536;
 
   private static final String PEAK_MEM_FIELD = "Peak Memory Usage:";
   private static final String READ_REQUESTS_FIELD = "Storage Table Read Requests:";
@@ -101,8 +103,8 @@ public class TestPgParallelRangeMemory extends BasePgSQLTest {
         .collect(Collectors.joining(","));
     String query = "SELECT k FROM pr WHERE v IN (" + inList + ")";
 
-    long[] few = scan(query, FEW_RANGES);
-    long[] many = scan(query, MANY_RANGES);
+    long[] few = scan(query, FEW_RANGES, "Parallel Seq Scan on pr");
+    long[] many = scan(query, MANY_RANGES, "Parallel Seq Scan on pr");
     String summary = String.format(
         "%s: %d read requests, %d kB peak; %s: %d read requests, %d kB peak",
         FEW_RANGES, few[0], few[1], MANY_RANGES, many[0], many[1]);
@@ -114,8 +116,33 @@ public class TestPgParallelRangeMemory extends BasePgSQLTest {
                    many[1] - few[1], MAX_GROWTH_KB);
   }
 
+  @Test
+  public void testOrderedScanPeakMemoryIndependentOfRangeCount() throws Exception {
+    // An ordered scan (Gather Merge over a parallel primary key scan) takes the single-op path in
+    // pggate rather than the per-tablet one, cloning one read op per parallel range.
+    String inList = IntStream.range(0, 500).mapToObj(i -> Integer.toString(1 + 3 * i))
+        .collect(Collectors.joining(","));
+    String query = "SELECT k FROM pr WHERE v IN (" + inList + ") ORDER BY k";
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("SET enable_seqscan = off");
+      stmt.execute("SET enable_sort = off");
+    }
+
+    long[] few = scan(query, FEW_RANGES, "Parallel Index Scan using pr_pkey on pr");
+    long[] many = scan(query, MANY_RANGES, "Parallel Index Scan using pr_pkey on pr");
+    String summary = String.format(
+        "%s: %d read requests, %d kB peak; %s: %d read requests, %d kB peak",
+        FEW_RANGES, few[0], few[1], MANY_RANGES, many[0], many[1]);
+    LOG.info("Ordered scan: " + summary);
+
+    assertGreaterThanOrEqualTo("Expected several times more parallel ranges: " + summary,
+                               many[0], 3 * few[0]);
+    assertLessThan("Peak memory grew with the number of parallel ranges: " + summary,
+                   many[1] - few[1], MAX_GROWTH_KB);
+  }
+
   /** Returns {read requests, peak memory kB} for the query at the given parallel range size. */
-  private long[] scan(String query, String rangeSize) throws Exception {
+  private long[] scan(String query, String rangeSize, String planNode) throws Exception {
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("SET yb_parallel_range_size = '" + rangeSize + "'");
     }
@@ -132,8 +159,7 @@ public class TestPgParallelRangeMemory extends BasePgSQLTest {
         }
       }
       String planText = String.join("\n", plan);
-      assertTrue("Expected a parallel scan:\n" + planText,
-                 planText.contains("Parallel Seq Scan on pr"));
+      assertTrue("Expected " + planNode + ":\n" + planText, planText.contains(planNode));
       readRequests = firstNumber(plan, READ_REQUESTS_FIELD, planText);
       peak = firstNumber(plan, PEAK_MEM_FIELD, planText);
       if (peak > 0 && peak < 10L * 1000 * 1000)
