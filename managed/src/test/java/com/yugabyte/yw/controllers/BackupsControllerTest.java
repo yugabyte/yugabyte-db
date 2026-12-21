@@ -19,6 +19,7 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -38,6 +39,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableList;
 import com.yugabyte.yw.commissioner.Common.CloudType;
+import com.yugabyte.yw.commissioner.tasks.subtasks.DeleteBackupYb;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.PlatformServiceException;
@@ -50,6 +52,7 @@ import com.yugabyte.yw.common.rbac.PermissionInfo.Action;
 import com.yugabyte.yw.common.rbac.PermissionInfo.ResourceType;
 import com.yugabyte.yw.forms.BackupRequestParams;
 import com.yugabyte.yw.forms.BackupTableParams;
+import com.yugabyte.yw.forms.ITaskParams;
 import com.yugabyte.yw.forms.RestoreBackupParams;
 import com.yugabyte.yw.forms.RestoreBackupParams.BackupStorageInfo;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
@@ -1351,6 +1354,12 @@ public class BackupsControllerTest extends FakeDBApplication {
     assertAuditEntry(1, defaultCustomer.getUuid());
     backup = Backup.getOrBadRequest(defaultCustomer.getUuid(), backup.getBackupUUID());
     assertEquals(customerConfig.getConfigUUID(), backup.getBackupInfo().storageConfigUUID);
+    // The task gets the override too, for the chain and the keyspaces' entries it queues.
+    ArgumentCaptor<ITaskParams> taskParams = ArgumentCaptor.forClass(ITaskParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.DeleteBackupYb), taskParams.capture());
+    assertEquals(
+        customerConfig.getConfigUUID(),
+        ((DeleteBackupYb.Params) taskParams.getValue()).storageConfigUUID);
   }
 
   @Test

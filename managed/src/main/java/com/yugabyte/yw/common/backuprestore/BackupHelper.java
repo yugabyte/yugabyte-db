@@ -489,7 +489,9 @@ public class BackupHelper {
                   customer,
                   backup,
                   deleteBackupParams.deleteForcefully,
-                  null /* storageConfigUUID */,
+                  // An explicit override also goes to the task, which records it in the chain
+                  // and the keyspaces' entries it queues.
+                  deleteBackupInfo.storageConfigUUID,
                   backup.getUniverseUUID(),
                   null /* taskUserEmail */);
           taskList.add(new YBPTask(taskUUID, backupUUID));
