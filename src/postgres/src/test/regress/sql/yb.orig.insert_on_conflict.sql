@@ -677,3 +677,33 @@ WITH w AS (
         ON CONFLICT (i) DO UPDATE SET i = -EXCLUDED.i RETURNING t
 ) SELECT * FROM w LIMIT 5;
 SELECT count(*), sign(i) FROM it GROUP BY (sign(i));
+
+--- GH-38170: DO UPDATE takes the row out of a partial arbiter index
+CREATE TABLE ioc_partial_upd (id INT PRIMARY KEY, k INT, active BOOL, n INT DEFAULT 0);
+CREATE UNIQUE INDEX ON ioc_partial_upd (k) WHERE active;
+INSERT INTO ioc_partial_upd VALUES (1, 10, true);
+-- (2, 10, true): conflicts with row 1. The update takes row 1 out of the index.
+-- (3, 10, true): key 10 is free again, so the row is inserted.
+INSERT INTO ioc_partial_upd VALUES (2, 10, true), (3, 10, true)
+    ON CONFLICT (k) WHERE active DO UPDATE SET active = false;
+SELECT * FROM ioc_partial_upd ORDER BY id;
+-- (4, 10, true): conflicts with row 3. The update keeps row 3 in the index.
+-- (5, 10, true): conflicts with the row that this command already updated.
+INSERT INTO ioc_partial_upd VALUES (4, 10, true), (5, 10, true)
+    ON CONFLICT (k) WHERE active DO UPDATE SET n = ioc_partial_upd.n + 1;
+SELECT * FROM ioc_partial_upd ORDER BY id;
+
+--- GH-38170: DO UPDATE changes the key of the row in an expression arbiter index
+CREATE TABLE ioc_expr_upd (id INT PRIMARY KEY, email TEXT);
+CREATE UNIQUE INDEX ON ioc_expr_upd (lower(email));
+INSERT INTO ioc_expr_upd VALUES (1, 'A@x');
+-- (2, 'a@X'): conflicts with row 1. The update moves row 1 to key 'moved@x'.
+-- (3, 'A@X'): key 'a@x' is free again, so the row is inserted.
+INSERT INTO ioc_expr_upd VALUES (2, 'a@X'), (3, 'A@X')
+    ON CONFLICT (lower(email)) DO UPDATE SET email = 'moved@x';
+SELECT * FROM ioc_expr_upd ORDER BY id;
+-- (4, 'a@x'): conflicts with row 3. The update moves row 3 to key 'moved2@x'.
+-- (5, 'MOVED2@x'): conflicts with the new key of row 3, which this command already updated.
+INSERT INTO ioc_expr_upd VALUES (4, 'a@x'), (5, 'MOVED2@x')
+    ON CONFLICT (lower(email)) DO UPDATE SET email = 'moved2@x';
+SELECT * FROM ioc_expr_upd ORDER BY id;
