@@ -300,9 +300,8 @@ public class PACollectorController extends AuthenticatedController {
         resolveRegistrationMode(mode, advancedObservability, paEndpointUUID, aeonIntegrationUUID);
     if (targetRegistrationMode.requiresExportConfig()) {
       // Gated here rather than inside the task: connected mode is off by default, and a task that
-      // can
-      // only fail is a worse answer than a rejected request. Resolving the destination now also
-      // turns an unknown uuid into a bad request instead of a failed subtask.
+      // can only fail is a worse answer than a rejected request. Resolving the destination now
+      // also turns an unknown uuid into a bad request instead of a failed subtask.
       perfAdvisorEndpointService.checkEnabled(customerUUID);
       if (aeonIntegrationUUID != null) {
         aeonIntegrationService.getForRegistration(customerUUID, aeonIntegrationUUID);

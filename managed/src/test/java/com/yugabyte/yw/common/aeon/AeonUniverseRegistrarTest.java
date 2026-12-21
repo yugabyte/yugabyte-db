@@ -7,6 +7,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
+import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
@@ -21,6 +22,8 @@ import static org.mockito.Mockito.when;
 
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.aeon.AeonUniverseRegistrar.AeonRegistrationException;
+import com.yugabyte.yw.common.aeon.YbmServiceClient.PerfAdvisorStatus;
 import com.yugabyte.yw.common.aeon.YbmServiceClient.YbmException;
 import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.AeonRegisteredUniverse;
@@ -262,5 +265,123 @@ public class AeonUniverseRegistrarTest extends FakeDBApplication {
 
     verifyNoInteractions(ybm);
     verify(export, never()).registration(any());
+  }
+
+  @Test
+  public void testRegisterNowPushesAndRecordsTheUniverse() {
+    when(ybm.register(any(), any(), any(), any(), any()))
+        .thenReturn(new PerfAdvisorStatus(true, true, null));
+
+    registrar.registerNow(integration, universe);
+
+    verify(ybm)
+        .register(
+            any(), eq(integration.getServiceKey()), any(), eq(universe.getUniverseUUID()), any());
+    assertThat(
+        AeonRegisteredUniverse.get(universe.getUniverseUUID()).getIntegrationUuid(),
+        equalTo(integration.getUuid()));
+
+    // The sync loop does not push the same universe again before the heartbeat is due.
+    reset(ybm);
+    tick(integration);
+    verify(ybm, never()).register(any(), any(), any(), any(), any());
+  }
+
+  @Test
+  public void testRegisterNowThrowsWhatYbmRefused() {
+    doThrow(new YbmException(400, "YugabyteDB Aeon refused to register universe (HTTP 400): bad"))
+        .when(ybm)
+        .register(any(), any(), any(), any(), any());
+
+    AeonRegistrationException e =
+        assertThrows(
+            AeonRegistrationException.class, () -> registrar.registerNow(integration, universe));
+
+    assertThat(e.getMessage(), containsString("Could not register universe u1"));
+    assertThat(e.getMessage(), containsString("bad"));
+    assertThat(AeonRegisteredUniverse.get(universe.getUniverseUUID()), nullValue());
+  }
+
+  /**
+   * YBM has the universe even when its Perf Advisor turns it down, so the registration is recorded,
+   * for the sync loop to deregister if the task fails.
+   */
+  @Test
+  public void testRegisterNowThrowsWhenYbmsPerfAdvisorCannotTakeTheUniverse() {
+    when(ybm.register(any(), any(), any(), any(), any()))
+        .thenReturn(new PerfAdvisorStatus(true, false, "The universe exports no metrics"));
+
+    AeonRegistrationException e =
+        assertThrows(
+            AeonRegistrationException.class, () -> registrar.registerNow(integration, universe));
+
+    assertThat(e.getMessage(), containsString("its Perf Advisor cannot take it"));
+    assertThat(e.getMessage(), containsString("The universe exports no metrics"));
+    assertThat(AeonRegisteredUniverse.get(universe.getUniverseUUID()), notNullValue());
+  }
+
+  @Test
+  public void testRegisterNowMovesAUniverseFromItsPreviousIntegration() {
+    AeonIntegration other = integration("aeon-other");
+    tick(integration);
+
+    Universe.saveDetails(
+        universe.getUniverseUUID(), u -> u.getUniverseDetails().updateInProgress = true);
+    registrar.registerNow(other, universe);
+    // The task has not yet switched the universe over; the sync loop leaves it alone meanwhile.
+    clock.advance(AeonUniverseRegistrar.HEARTBEAT);
+    tick(integration, other);
+
+    verify(ybm, times(1))
+        .register(
+            any(), eq(integration.getServiceKey()), any(), eq(universe.getUniverseUUID()), any());
+    verify(ybm, never())
+        .deregister(any(), eq(other.getServiceKey()), any(), eq(universe.getUniverseUUID()));
+    InOrder order = inOrder(ybm);
+    order
+        .verify(ybm)
+        .deregister(any(), eq(integration.getServiceKey()), any(), eq(universe.getUniverseUUID()));
+    order
+        .verify(ybm)
+        .register(any(), eq(other.getServiceKey()), any(), eq(universe.getUniverseUUID()), any());
+    assertThat(
+        AeonRegisteredUniverse.get(universe.getUniverseUUID()).getIntegrationUuid(),
+        equalTo(other.getUuid()));
+  }
+
+  /** A task changing the universe may be registering it right now; it is left until it is done. */
+  @Test
+  public void testAUniverseBeingUpdatedIsNotDeregistered() {
+    tick(integration);
+    use(universe, null);
+    Universe.saveDetails(
+        universe.getUniverseUUID(), u -> u.getUniverseDetails().updateInProgress = true);
+
+    tick(integration);
+
+    verify(ybm, never()).deregister(any(), any(), any(), any());
+    assertThat(AeonRegisteredUniverse.get(universe.getUniverseUUID()), notNullValue());
+  }
+
+  @Test
+  public void testAPerfAdvisorErrorIsReportedUntilTheNextPushClearsIt() {
+    when(ybm.register(any(), any(), any(), any(), any()))
+        .thenReturn(new PerfAdvisorStatus(true, false, "no metrics"));
+
+    tick(integration);
+    assertThat(
+        errors.get(integration.getUuid()), containsString("cannot take universe u1: no metrics"));
+
+    // Not pushed again yet: still reported.
+    errors.clear();
+    tick(integration);
+    assertThat(errors.get(integration.getUuid()), containsString("no metrics"));
+
+    when(ybm.register(any(), any(), any(), any(), any()))
+        .thenReturn(new PerfAdvisorStatus(true, true, null));
+    clock.advance(AeonUniverseRegistrar.HEARTBEAT);
+    errors.clear();
+    tick(integration);
+    assertThat(errors.isEmpty(), equalTo(true));
   }
 }

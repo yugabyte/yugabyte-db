@@ -16,6 +16,7 @@ import static org.mockito.Mockito.when;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.yugabyte.yw.common.ApiHelper;
 import com.yugabyte.yw.common.aeon.YbmServiceClient.ListedKey;
+import com.yugabyte.yw.common.aeon.YbmServiceClient.PerfAdvisorStatus;
 import com.yugabyte.yw.common.aeon.YbmServiceClient.YbmException;
 import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
 import java.time.Duration;
@@ -159,6 +160,22 @@ public class YbmServiceClientTest {
     verify(apiHelper)
         .putHttpRequest(eq(clusterUrl(universeUuid)), eq(registration), headers.capture());
     assertThat(headers.getValue().get("Authorization"), equalTo("Bearer service-key"));
+  }
+
+  @Test
+  public void testRegisterReturnsWhatYbmSaysOfItsPerfAdvisor() {
+    UUID universeUuid = UUID.randomUUID();
+    ApiHelper.HttpResponse ok =
+        response(
+            200,
+            "{\"data\":{\"state\":\"ACTIVE\",\"perf_advisor\":{\"wanted\":true,"
+                + "\"registered\":false,\"error\":\"no metrics\"}}}");
+    when(apiHelper.putHttpRequest(eq(clusterUrl(universeUuid)), any(), anyMap())).thenReturn(ok);
+
+    PerfAdvisorStatus status =
+        client.register(YBM, "service-key", claims, universeUuid, Json.newObject());
+
+    assertThat(status, equalTo(new PerfAdvisorStatus(true, false, "no metrics")));
   }
 
   @Test

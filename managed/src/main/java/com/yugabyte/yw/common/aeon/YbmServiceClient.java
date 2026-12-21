@@ -80,6 +80,19 @@ public class YbmServiceClient {
   @JsonIgnoreProperties(ignoreUnknown = true)
   record ListKeysResponse(List<ListedKey> data) {}
 
+  /**
+   * How YBM's Perf Advisor stands with a cluster, as YBM answers a push: whether the cluster asks
+   * for it, whether it is registered there, and why not when it could not be.
+   */
+  @JsonIgnoreProperties(ignoreUnknown = true)
+  public record PerfAdvisorStatus(boolean wanted, boolean registered, String error) {}
+
+  @JsonIgnoreProperties(ignoreUnknown = true)
+  record ClusterStatus(@JsonProperty("perf_advisor") PerfAdvisorStatus perfAdvisor) {}
+
+  @JsonIgnoreProperties(ignoreUnknown = true)
+  record ClusterStatusResponse(ClusterStatus data) {}
+
   @JsonIgnoreProperties(ignoreUnknown = true)
   record ErrorResponse(Error error) {
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -139,18 +152,24 @@ public class YbmServiceClient {
    * heartbeat: YBM shows a universe it has not heard from in a day as disconnected.
    *
    * @param registration the universe as {@link AeonUniverseExport} describes it
+   * @return how YBM's Perf Advisor stands with the universe after the push, or null if YBM did not
+   *     say
    */
-  public void register(
+  public PerfAdvisorStatus register(
       String ybmUrl,
       String serviceKey,
       AeonServiceKey claims,
       UUID universeUuid,
       JsonNode registration) {
-    check(
-        apiHelper.putHttpRequest(
-            clustersUrl(ybmUrl, claims) + "/" + universeUuid, registration, headers(serviceKey)),
-        "register universe " + universeUuid,
-        null);
+    ClusterStatusResponse response =
+        check(
+            apiHelper.putHttpRequest(
+                clustersUrl(ybmUrl, claims) + "/" + universeUuid,
+                registration,
+                headers(serviceKey)),
+            "register universe " + universeUuid,
+            ClusterStatusResponse.class);
+    return response == null || response.data() == null ? null : response.data().perfAdvisor();
   }
 
   /** Deregisters a universe; one YBM does not have is already gone. */

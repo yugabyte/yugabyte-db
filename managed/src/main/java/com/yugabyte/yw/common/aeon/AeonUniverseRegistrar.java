@@ -3,6 +3,8 @@
 package com.yugabyte.yw.common.aeon;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.util.concurrent.Striped;
+import com.yugabyte.yw.common.aeon.YbmServiceClient.PerfAdvisorStatus;
 import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.AeonRegisteredUniverse;
 import com.yugabyte.yw.models.CustomerTask;
@@ -18,6 +20,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.Lock;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
@@ -29,10 +32,13 @@ import lombok.extern.slf4j.Slf4j;
  * universe that uses an integration is registered with YBM as an external cluster, and deregistered
  * once it stops using it or is deleted.
  *
- * <p>Run by the HA leader's sync loop. A universe is pushed again when it or its tasks change, and
+ * <p>The task that registers a universe in connected mode makes the first push, through {@link
+ * #registerNow}, so that whatever YBM refuses fails that task. From then on the HA leader's sync
+ * loop keeps the registration current: a universe is pushed again when it or its tasks change, and
  * at least every {@link #HEARTBEAT}, which is how YBM knows it is still connected. What was
  * registered is recorded in {@link AeonRegisteredUniverse}, so a deregistration that fails, or one
- * owed when YBA restarts, is retried on the next tick.
+ * owed when YBA restarts or when the registering task fails after its push, is retried on the next
+ * tick.
  */
 @Slf4j
 @Singleton
@@ -48,8 +54,19 @@ public class AeonUniverseRegistrar {
   /** What was last pushed for each universe, so an unchanged universe is not pushed every tick. */
   private final Map<UUID, Pushed> pushed = new ConcurrentHashMap<>();
 
-  /** The integration, universe version and tasks a push described, and when it was made. */
-  private record Pushed(UUID integrationUuid, int version, Object tasks, Instant at) {}
+  /**
+   * Held per universe while it is pushed, so the task registering a universe and the sync loop do
+   * not push it at once: a sync loop push to the integration the universe is leaving could
+   * otherwise land after the task deregistered it there.
+   */
+  private final Striped<Lock> universeLocks = Striped.lock(64);
+
+  /**
+   * The integration, universe version and tasks a push described, when it was made, and why YBM's
+   * Perf Advisor could not take the universe, if it could not.
+   */
+  private record Pushed(
+      UUID integrationUuid, int version, Object tasks, Instant at, String perfAdvisorError) {}
 
   @Inject
   public AeonUniverseRegistrar(YbmServiceClient ybm, AeonUniverseExport export) {
@@ -61,6 +78,93 @@ public class AeonUniverseRegistrar {
     this.ybm = ybm;
     this.export = export;
     this.clock = clock;
+  }
+
+  /**
+   * Registers the universe with YBM through the integration now, for the task that registers it in
+   * connected mode. YBM hears of the universe before its collector starts sending YBM data, and
+   * what YBM refuses fails the task, where the user sees it: a refused push, or a Perf Advisor that
+   * cannot take the universe.
+   *
+   * <p>A universe still registered through another integration is deregistered from that one first.
+   * The registration is recorded even when YBM's Perf Advisor turns the universe down, since YBM
+   * itself has it: if the task fails, the universe never uses the integration, and the sync loop
+   * deregisters it.
+   *
+   * @throws AeonRegistrationException with what YBM refused
+   */
+  public void registerNow(AeonIntegration integration, Universe universe) {
+    Lock lock = universeLocks.get(universe.getUniverseUUID());
+    lock.lock();
+    try {
+      doRegisterNow(integration, universe);
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  private void doRegisterNow(AeonIntegration integration, Universe universe) {
+    UUID universeUuid = universe.getUniverseUUID();
+    AeonRegisteredUniverse registered = AeonRegisteredUniverse.get(universeUuid);
+    if (registered != null && !registered.getIntegrationUuid().equals(integration.getUuid())) {
+      UUID previousUuid = registered.getIntegrationUuid();
+      AeonIntegration previous =
+          AeonIntegration.get(integration.getCustomerUUID(), previousUuid).orElse(null);
+      if (previous != null) {
+        try {
+          ybm.deregister(
+              previous.getYbmUrl(),
+              previous.getServiceKey(),
+              AeonIntegrationService.claims(previous),
+              universeUuid);
+        } catch (Exception e) {
+          throw new AeonRegistrationException(
+              "Could not deregister universe "
+                  + universe.getName()
+                  + " from the Aeon integration it used before: "
+                  + AeonIntegrationService.describe(e, previous),
+              e);
+        }
+      }
+      registered.delete();
+      pushed.remove(universeUuid);
+      registered = null;
+      log.info(
+          "Deregistered universe {} from Aeon integration {} to move it to {}",
+          universeUuid,
+          previousUuid,
+          integration.getUuid());
+    }
+    Instant now = clock.instant();
+    Object tasks = taskState(universeUuid);
+    PerfAdvisorStatus status;
+    try {
+      status = push(integration, universe);
+    } catch (Exception e) {
+      throw new AeonRegistrationException(
+          "Could not register universe "
+              + universe.getName()
+              + " with YugabyteDB Aeon: "
+              + AeonIntegrationService.describe(e, integration),
+          e);
+    }
+    String perfAdvisorError = perfAdvisorError(status);
+    recordPush(integration, universe, registered, tasks, now, perfAdvisorError);
+    if (perfAdvisorError != null) {
+      throw new AeonRegistrationException(
+          "YugabyteDB Aeon registered universe "
+              + universe.getName()
+              + ", but its Perf Advisor cannot take it: "
+              + perfAdvisorError,
+          null);
+    }
+  }
+
+  /** What YBM refused when a universe was registered through an Aeon integration. */
+  public static class AeonRegistrationException extends RuntimeException {
+    AeonRegistrationException(String message, Throwable cause) {
+      super(message, cause);
+    }
   }
 
   /**
@@ -106,6 +210,13 @@ public class AeonUniverseRegistrar {
       if (inUse) {
         continue;
       }
+      if (!integration.isDeleting()
+          && universe != null
+          && universe.getUniverseDetails().updateInProgress) {
+        // A task is changing the universe - possibly registering it here right now, through
+        // registerNow. Whether it ends up using the integration is known once the task is done.
+        continue;
+      }
       try {
         ybm.deregister(
             integration.getYbmUrl(),
@@ -147,6 +258,17 @@ public class AeonUniverseRegistrar {
 
   private void registerIfDue(
       AeonIntegration integration, Universe universe, Map<UUID, String> errors) {
+    Lock lock = universeLocks.get(universe.getUniverseUUID());
+    lock.lock();
+    try {
+      doRegisterIfDue(integration, universe, errors);
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  private void doRegisterIfDue(
+      AeonIntegration integration, Universe universe, Map<UUID, String> errors) {
     UUID universeUuid = universe.getUniverseUUID();
     AeonRegisteredUniverse registered = AeonRegisteredUniverse.get(universeUuid);
     if (registered != null && !registered.getIntegrationUuid().equals(integration.getUuid())) {
@@ -162,15 +284,13 @@ public class AeonUniverseRegistrar {
         && last.version() == universe.getVersion()
         && Objects.equals(last.tasks(), tasks)
         && last.at().plus(HEARTBEAT).isAfter(now)) {
+      // Not pushed again yet, so YBM's last answer still stands.
+      reportPerfAdvisorError(integration, universe, last.perfAdvisorError(), errors);
       return;
     }
+    PerfAdvisorStatus status;
     try {
-      ybm.register(
-          integration.getYbmUrl(),
-          integration.getServiceKey(),
-          AeonIntegrationService.claims(integration),
-          universeUuid,
-          export.registration(universe));
+      status = push(integration, universe);
     } catch (Exception e) {
       log.warn(
           "Failed to register universe {} through Aeon integration {}",
@@ -185,6 +305,28 @@ public class AeonUniverseRegistrar {
               + AeonIntegrationService.describe(e, integration));
       return;
     }
+    String perfAdvisorError = perfAdvisorError(status);
+    recordPush(integration, universe, registered, tasks, now, perfAdvisorError);
+    reportPerfAdvisorError(integration, universe, perfAdvisorError, errors);
+  }
+
+  private PerfAdvisorStatus push(AeonIntegration integration, Universe universe) {
+    return ybm.register(
+        integration.getYbmUrl(),
+        integration.getServiceKey(),
+        AeonIntegrationService.claims(integration),
+        universe.getUniverseUUID(),
+        export.registration(universe));
+  }
+
+  private void recordPush(
+      AeonIntegration integration,
+      Universe universe,
+      AeonRegisteredUniverse registered,
+      Object tasks,
+      Instant now,
+      String perfAdvisorError) {
+    UUID universeUuid = universe.getUniverseUUID();
     if (registered == null) {
       new AeonRegisteredUniverse()
           .setUniverseUuid(universeUuid)
@@ -196,7 +338,42 @@ public class AeonUniverseRegistrar {
           universeUuid,
           integration.getUuid());
     }
-    pushed.put(universeUuid, new Pushed(integration.getUuid(), universe.getVersion(), tasks, now));
+    pushed.put(
+        universeUuid,
+        new Pushed(integration.getUuid(), universe.getVersion(), tasks, now, perfAdvisorError));
+  }
+
+  /**
+   * Why YBM's Perf Advisor could not take the universe, from YBM's answer to a push: its own
+   * reason, or a generic one when the universe asks for it but is not registered there. Null when
+   * it is fine, or when YBM did not say.
+   */
+  private static String perfAdvisorError(PerfAdvisorStatus status) {
+    if (status == null) {
+      return null;
+    }
+    if (status.error() != null) {
+      return status.error();
+    }
+    if (status.wanted() && !status.registered()) {
+      return "it is not registered with YugabyteDB Aeon's Perf Advisor";
+    }
+    return null;
+  }
+
+  private static void reportPerfAdvisorError(
+      AeonIntegration integration,
+      Universe universe,
+      String perfAdvisorError,
+      Map<UUID, String> errors) {
+    if (perfAdvisorError != null) {
+      errors.putIfAbsent(
+          integration.getUuid(),
+          "YugabyteDB Aeon's Perf Advisor cannot take universe "
+              + universe.getName()
+              + ": "
+              + perfAdvisorError);
+    }
   }
 
   /**
