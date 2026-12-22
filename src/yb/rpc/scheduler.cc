@@ -17,6 +17,8 @@
 
 #include <thread>
 
+#include <boost/asio/dispatch.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 
@@ -57,11 +59,12 @@ class Scheduler::Impl {
   }
 
   void Abort(ScheduledTaskId task_id) {
-    strand_.dispatch([this, task_id] {
+    boost::asio::dispatch(strand_, [this, task_id] {
       auto& index = tasks_.get<IdTag>();
       auto it = index.find(task_id);
       if (it != index.end()) {
-        io_service_.post([task = *it] { task->Run(STATUS(Aborted, "Task aborted")); });
+        boost::asio::post(
+            io_service_, [task = *it] { task->Run(STATUS(Aborted, "Task aborted")); });
         index.erase(it);
       }
     });
@@ -70,10 +73,12 @@ class Scheduler::Impl {
   void Shutdown() {
     bool old_value = false;
     if (closing_.compare_exchange_strong(old_value, true)) {
-      strand_.dispatch([this] {
-        boost::system::error_code ec;
-        timer_.cancel(ec);
-        LOG_IF(DFATAL, ec) << "Failed to cancel timer: " << ec.message();
+      boost::asio::dispatch(strand_, [this] {
+        try {
+          timer_.cancel();
+        } catch (const boost::system::system_error& e) {
+          LOG(DFATAL) << "Failed to cancel timer: " << e.code().message();
+        }
 
         // Same status as DoSchedule after shutdown, so callers see Aborted regardless of timing.
         auto status = STATUS(
@@ -81,7 +86,7 @@ class Scheduler::Impl {
         // Abort all scheduled tasks. It is ok to run task earlier than it was scheduled because
         // we pass error status to it.
         for (auto task : tasks_) {
-          io_service_.post([task, status] { task->Run(status); });
+          boost::asio::post(io_service_, [task, status] { task->Run(status); });
         }
         tasks_.clear();
       });
@@ -89,9 +94,9 @@ class Scheduler::Impl {
   }
 
   void DoSchedule(std::shared_ptr<ScheduledTaskBase> task) {
-    strand_.dispatch([this, task] {
+    boost::asio::dispatch(strand_, [this, task] {
       if (closing_.load(std::memory_order_acquire)) {
-        io_service_.post([task] {
+        boost::asio::post(io_service_, [task] {
           task->Run(STATUS(Aborted, "Scheduler shutdown", "" /* msg2 */, Errno(ESHUTDOWN)));
         });
         return;
@@ -118,9 +123,11 @@ class Scheduler::Impl {
     DCHECK(strand_.running_in_this_thread());
     DCHECK(!tasks_.empty());
 
-    boost::system::error_code ec;
-    timer_.expires_at((*tasks_.begin())->time(), ec);
-    LOG_IF(DFATAL, ec) << "Reschedule timer failed: " << ec.message();
+    try {
+      timer_.expires_at((*tasks_.begin())->time());
+    } catch (const boost::system::system_error& e) {
+      LOG(DFATAL) << "Reschedule timer failed: " << e.code().message();
+    }
     ++timer_counter_;
     timer_.async_wait(strand_.wrap(std::bind(&Impl::HandleTimer, this, _1)));
   }
@@ -140,7 +147,7 @@ class Scheduler::Impl {
 
     auto now = std::chrono::steady_clock::now();
     while (!tasks_.empty() && (*tasks_.begin())->time() <= now) {
-      io_service_.post([task = *tasks_.begin()] { task->Run(Status::OK()); });
+      boost::asio::post(io_service_, [task = *tasks_.begin()] { task->Run(Status::OK()); });
       tasks_.erase(tasks_.begin());
     }
 

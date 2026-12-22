@@ -17,7 +17,8 @@
 
 #include <thread>
 
-#include <boost/asio/io_service.hpp>
+#include <boost/asio/executor_work_guard.hpp>
+#include <boost/asio/io_context.hpp>
 
 #include "yb/util/cgroups.h"
 #include "yb/util/format.h"
@@ -81,7 +82,11 @@ class IoThreadPool::Impl {
     }
 #endif
     boost::system::error_code ec;
-    io_service_.run(ec);
+    try {
+      io_service_.run();
+    } catch (const boost::system::system_error& e) {
+      ec = e.code();
+    }
     LOG_IF(DFATAL, ec) << "Failed to run io service: " << ec;
   }
 
@@ -89,7 +94,8 @@ class IoThreadPool::Impl {
   [[maybe_unused]] Cgroup* cgroup_;
   std::vector<ThreadPtr> threads_;
   IoService io_service_;
-  std::optional<IoService::work> work_{io_service_};
+  std::optional<boost::asio::executor_work_guard<IoService::executor_type>> work_{
+      io_service_.get_executor()};
 };
 
 IoThreadPool::IoThreadPool(const std::string& name, size_t num_threads, Cgroup* cgroup)

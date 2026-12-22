@@ -259,7 +259,11 @@ void RunIOService(
     std::function<void()> trigger_termination_fn, boost::asio::io_service* io_service) {
   // Runs forever unless there is some error or explicitly stopped.
   boost::system::error_code ec;
-  io_service->run(ec);
+  try {
+    io_service->run();
+  } catch (const boost::system::system_error& e) {
+    ec = e.code();
+  }
 
   if (!io_service->stopped()) {
     LOG(WARNING) << "Stopping process as IO service run failed: " << ec;

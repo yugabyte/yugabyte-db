@@ -50,11 +50,11 @@ std::string InetAddress::ToString() const {
 }
 
 Status InetAddress::ToString(std::string *strval) const {
-  boost::system::error_code ec;
-  *strval = boost_addr_.to_string(ec);
-  if (ec.value()) {
+  try {
+    *strval = boost_addr_.to_string();
+  } catch (const boost::system::system_error& e) {
     return STATUS(IllegalState, "InetAddress object cannot be converted to string: $0",
-                  ec.message());
+                  e.code().message());
   }
   return Status::OK();
 }
