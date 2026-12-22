@@ -1604,6 +1604,7 @@ Status RaftGroupMetadata::MergeWithRestored(
   RETURN_NOT_OK(ReadSuperBlockFromDisk(&snapshot_superblock, path));
   LOG_WITH_FUNC(INFO) << "Snapshot superblock: " << AsString(snapshot_superblock);
   std::lock_guard lock(data_mutex_);
+  may_have_vector_reverse_mapping_.reset();
   return kv_store_.MergeWithRestored(
       snapshot_superblock.kv_store(), primary_table_id_, colocated_, overwrite);
 }
@@ -1832,6 +1833,7 @@ void RaftGroupMetadata::InsertPackedSchemaForXClusterTarget(
       *temp_table_info, (*table_info_ptr)->schema(), index_map, dropped_cols, version);
 
   table_info_ptr->swap(new_table_info);
+  may_have_vector_reverse_mapping_.reset();
 
   // Also update the colocation map if needed.
   if (target_table_id != primary_table_id_ && schema.has_colocation_id()) {
@@ -2559,8 +2561,11 @@ bool RaftGroupMetadata::MayHaveVectorReverseMapping() {
   bool has_vectors = false;
   bool writes_reverse_mapping = false;
   for (const auto& [_, table_info] : kv_store_.tables) {
-    // Indexes have no reverse mapping of their own.
-    if (table_info->index_info || !table_info->schema().has_vectors()) {
+    // Indexes have no reverse mapping of their own. A replayed write can be older than the drop of
+    // the vector column, which then only the old packings have.
+    if (table_info->index_info ||
+        !(table_info->schema().has_vectors() ||
+          table_info->doc_read_context->schema_packing_storage.HasVectorColumns())) {
       continue;
     }
     has_vectors = true;
@@ -3107,6 +3112,7 @@ Status RaftGroupMetadata::SetTableInfoUnlocked(
     table_it->second = new_table_info;
   }
   it->second = new_table_info;
+  may_have_vector_reverse_mapping_.reset();
   return Status::OK();
 }
 
