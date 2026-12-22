@@ -233,7 +233,9 @@ The handling of row-level conflicts between transactions is the same in both.
 
 ### Upgrading
 
-The v2026.2 behavior starts only after the upgrade is finalized. Until then, all transactions use the earlier behavior. A transaction keeps the behavior that was in effect when it started.
+The v2026.2 behavior starts only after the upgrade is finalized. Until then, all transactions use the earlier behavior. A transaction that is open while the upgrade is being finalized keeps the earlier behavior until it ends.
+
+If you can, avoid starting schema changes shortly before you finalize the upgrade, and wait until finalizing is complete.
 
 If your applications or migration tools were built around the earlier behavior, review the following:
 
