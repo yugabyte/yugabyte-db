@@ -951,8 +951,8 @@ int mm_tls_read(mm_io_t *io, char *buf, int size)
  * it from starting as they do the postmaster, and on config reload, so that it
  * can keep the previous settings rather than fail every client handshake.
  *
- * The context is not kept: the calling thread serves no clients, and worker
- * threads build their own lazily.
+ * The context is not kept: no client uses obj yet, and worker threads build
+ * their own lazily.
  */
 MACHINE_API int yb_machine_tls_validate_server_context(machine_tls_t *obj,
 						       char *err, int err_len)
