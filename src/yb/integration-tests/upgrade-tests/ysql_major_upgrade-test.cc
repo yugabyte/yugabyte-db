@@ -1143,17 +1143,10 @@ Result<PgOid> TablegroupOidForRel(pgwrapper::PGConn& conn, const std::string& re
 class YsqlMajorUpgradeColocatedTablespacesTest : public YsqlMajorUpgradeTest {
  public:
   void SetUpOptions(ExternalMiniClusterOptions& opts) override {
-    // Old name on 2024.2; undef-ok across versions.
     AddUnDefOkAndSetFlag(
         opts.extra_master_flags, "ysql_enable_colocated_tables_with_tablespaces", "true");
     AddUnDefOkAndSetFlag(
-        opts.extra_master_flags, "ysql_yb_enable_colocated_tables_with_tablespaces", "true");
-
-    // Old name on 2024.2; undef-ok across versions.
-    AddUnDefOkAndSetFlag(
         opts.extra_tserver_flags, "ysql_enable_colocated_tables_with_tablespaces", "true");
-    AddUnDefOkAndSetFlag(
-        opts.extra_tserver_flags, "ysql_yb_enable_colocated_tables_with_tablespaces", "true");
     YsqlMajorUpgradeTest::SetUpOptions(opts);
   }
 };
