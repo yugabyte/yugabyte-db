@@ -53,6 +53,12 @@ insert into queries (qid, query) select qid, query from query_gen;
 -- with a seek per group; backward skips seek from two rows per group up, so
 -- only f1 avoids them.  The skewed columns exercise the MCV based group size
 -- profile.
+--
+-- The backward distinct scans have a hint, because on small groups the planner
+-- estimates that a plain backward scan under a Unique costs less.  The hint
+-- makes DocDB's seeks, nexts and prevs free for the planner, and the distinct
+-- scan, which returns fewer rows, then costs less.  The estimated counts do
+-- not depend on it.
 insert into queries (qid, query)
 with colocations(colo, qidcolo) as (
     values ('', 10000),
@@ -71,6 +77,8 @@ scans(qidbase, is_backward, is_distinct) as (
 )
 select
     s.qidbase + c_colo.qidcolo + row_number() over (partition by c_colo.colo, s.qidbase order by c.col_id) as qid,
+    case when s.is_distinct and s.is_backward
+        then '/*+Set(cpu_operator_cost 0)*/ ' else '' end ||
     'select ' || case when s.is_distinct then 'distinct ' else '' end || c.col ||
     ' from r' || c_colo.colo ||
     ' where ' || c.col || ' <= 1000' ||
@@ -294,22 +302,19 @@ insert into queries values
 -- a backward scan the rows a lower bound rejects (19434) and an IN list's
 -- lowest value (19437), and the opposite bound matches the group's first
 -- row (19431, 19433, 19435).  29431-29437 are the colocated twins.
--- 19434 tests the distinct scan, but at the default fetch limit the planner
--- estimates that a plain backward scan under a Unique costs less.  The hint
--- lowers the fetch limit for the planner only.  That raises the cost of the
--- plain scan more, because it returns five times as many rows.
+-- 19434 has the hint of the backward distinct scans on r, for the same reason.
 insert into queries values
     (19431, $$select distinct g from psd where k >= 5 order by g$$),
     (19432, $$select distinct g from psd where k < 5 order by g$$),
     (19433, $$select distinct g from psd where k > 5 order by g$$),
-    (19434, $$/*+Set(yb_fetch_row_limit 64)*/ select distinct g from psd where k >= 5 order by g desc$$),
+    (19434, $$/*+Set(cpu_operator_cost 0)*/ select distinct g from psd where k >= 5 order by g desc$$),
     (19435, $$select distinct g from psd where k < 5 order by g desc$$),
     (19436, $$select distinct g from psd where k in (3, 7) order by g$$),
     (19437, $$select distinct g from psd where k in (0, 6) order by g desc$$),
     (29431, $$select distinct g from psdC where k >= 5 order by g$$),
     (29432, $$select distinct g from psdC where k < 5 order by g$$),
     (29433, $$select distinct g from psdC where k > 5 order by g$$),
-    (29434, $$/*+Set(yb_fetch_row_limit 64)*/ select distinct g from psdC where k >= 5 order by g desc$$),
+    (29434, $$/*+Set(cpu_operator_cost 0)*/ select distinct g from psdC where k >= 5 order by g desc$$),
     (29435, $$select distinct g from psdC where k < 5 order by g desc$$),
     (29436, $$select distinct g from psdC where k in (3, 7) order by g$$),
     (29437, $$select distinct g from psdC where k in (0, 6) order by g desc$$);
@@ -362,10 +367,11 @@ insert into queries values
 -- where the rejected rows come last in scan order (19463, 19466), where an
 -- IN list on a makes DocDB seek to each value of a with b's lower bound
 -- (19469), or where an equality on a makes the condition on b bound the
--- scan (19470).  29461-29471 are the colocated twins.
+-- scan (19470).  19462 has the hint of the backward distinct scans on r.
+-- 29461-29471 are the colocated twins.
 insert into queries values
     (19461, $$select distinct a, b from pt order by a, b$$),
-    (19462, $$select distinct a, b from pt order by a desc, b desc$$),
+    (19462, $$/*+Set(cpu_operator_cost 0)*/ select distinct a, b from pt order by a desc, b desc$$),
     (19463, $$select distinct a, b from pt where b <= 5 order by a, b$$),
     (19464, $$select distinct a, b from pt where b <= 5 order by a desc, b desc$$),
     (19465, $$select distinct a, b from pt where b >= 46 order by a, b$$),
@@ -376,7 +382,7 @@ insert into queries values
     (19470, $$select distinct a, b from pt where a = 5 and b >= 46 order by a, b$$),
     (19471, $$select distinct a, b from pt where b >= 46 and c >= 3 order by a, b$$),
     (29461, $$select distinct a, b from ptC order by a, b$$),
-    (29462, $$select distinct a, b from ptC order by a desc, b desc$$),
+    (29462, $$/*+Set(cpu_operator_cost 0)*/ select distinct a, b from ptC order by a desc, b desc$$),
     (29463, $$select distinct a, b from ptC where b <= 5 order by a, b$$),
     (29464, $$select distinct a, b from ptC where b <= 5 order by a desc, b desc$$),
     (29465, $$select distinct a, b from ptC where b >= 46 order by a, b$$),
@@ -386,6 +392,17 @@ insert into queries values
     (29469, $$select distinct a, b from ptC where a in (5, 50, 150) and b between 11 and 20 order by a, b$$),
     (29470, $$select distinct a, b from ptC where a = 5 and b >= 46 order by a, b$$),
     (29471, $$select distinct a, b from ptC where b >= 46 and c >= 3 order by a, b$$);
+
+-- distinct scans over a two-column prefix where most groups hold one row and
+-- the others hold two.  Going backward, the scan leaves a group of one row
+-- with a next and a group of two rows with a seek, so 19482 fails when the
+-- estimate charges every group the same step.  19482 has the hint of the
+-- backward distinct scans on r.  29481 and 29482 are the colocated twins.
+insert into queries values
+    (19481, $$select distinct a, b from pu order by a, b$$),
+    (19482, $$/*+Set(cpu_operator_cost 0)*/ select distinct a, b from pu order by a desc, b desc$$),
+    (29481, $$select distinct a, b from puC order by a, b$$),
+    (29482, $$/*+Set(cpu_operator_cost 0)*/ select distinct a, b from puC order by a desc, b desc$$);
 
 
 set enable_seqscan = off;
@@ -412,6 +429,14 @@ where g.qid = x.qid
   and ("Node Type" like '% Backward') <> g.is_backward
 order by x.qid, x.nid;
 
+-- should return only 17001 and 27001: f1's groups have one row each, so a
+-- distinct scan saves nothing over the plain one.  Any other row is a distinct
+-- scan whose estimates the checks below no longer cover.
+select q.qid, x."Node Type"
+from queries q join check_seeknext_estimates x on x.qid = q.qid
+where q.query like '%select distinct %' and x."Node Type" not like 'Distinct %'
+order by q.qid;
+
 -- the plans where a wrong estimate shows only as a plan change.  Going
 -- forward over f2's groups of two rows on r and rC (17002, 27002), the
 -- distinct scan does the plain scan's nexts and returns half the rows, so it
@@ -419,10 +444,8 @@ order by x.qid, x.nid;
 -- first row matches, so the distinct scan seeks once per group and must win
 -- over Index Scan plus Unique; counting the rows below the bound instead
 -- prices it above that plan, whose estimates pass the checks.  The backward
--- scans of the same 2-row groups, 18002 and 28002, are not pinned: a
--- backward skip seeks on every group of more than one row, which costs about
--- what returning half the rows saves, and the two plans ran about the same
--- on a 2,000,000-row table of such groups.
+-- scans of the same 2-row groups, 18002 and 28002, are left out because their
+-- hint decides the plan.
 select qid, "Node Type" from check_seeknext_estimates
 where qid in (17002, 19433, 27002, 29433)
 order by qid;

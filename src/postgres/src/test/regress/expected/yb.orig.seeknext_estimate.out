@@ -48,6 +48,12 @@ insert into queries (qid, query) select qid, query from query_gen;
 -- with a seek per group; backward skips seek from two rows per group up, so
 -- only f1 avoids them.  The skewed columns exercise the MCV based group size
 -- profile.
+--
+-- The backward distinct scans have a hint, because on small groups the planner
+-- estimates that a plain backward scan under a Unique costs less.  The hint
+-- makes DocDB's seeks, nexts and prevs free for the planner, and the distinct
+-- scan, which returns fewer rows, then costs less.  The estimated counts do
+-- not depend on it.
 insert into queries (qid, query)
 with colocations(colo, qidcolo) as (
     values ('', 10000),
@@ -66,6 +72,8 @@ scans(qidbase, is_backward, is_distinct) as (
 )
 select
     s.qidbase + c_colo.qidcolo + row_number() over (partition by c_colo.colo, s.qidbase order by c.col_id) as qid,
+    case when s.is_distinct and s.is_backward
+        then '/*+Set(cpu_operator_cost 0)*/ ' else '' end ||
     'select ' || case when s.is_distinct then 'distinct ' else '' end || c.col ||
     ' from r' || c_colo.colo ||
     ' where ' || c.col || ' <= 1000' ||
@@ -272,22 +280,19 @@ insert into queries values
 -- a backward scan the rows a lower bound rejects (19434) and an IN list's
 -- lowest value (19437), and the opposite bound matches the group's first
 -- row (19431, 19433, 19435).  29431-29437 are the colocated twins.
--- 19434 tests the distinct scan, but at the default fetch limit the planner
--- estimates that a plain backward scan under a Unique costs less.  The hint
--- lowers the fetch limit for the planner only.  That raises the cost of the
--- plain scan more, because it returns five times as many rows.
+-- 19434 has the hint of the backward distinct scans on r, for the same reason.
 insert into queries values
     (19431, $$select distinct g from psd where k >= 5 order by g$$),
     (19432, $$select distinct g from psd where k < 5 order by g$$),
     (19433, $$select distinct g from psd where k > 5 order by g$$),
-    (19434, $$/*+Set(yb_fetch_row_limit 64)*/ select distinct g from psd where k >= 5 order by g desc$$),
+    (19434, $$/*+Set(cpu_operator_cost 0)*/ select distinct g from psd where k >= 5 order by g desc$$),
     (19435, $$select distinct g from psd where k < 5 order by g desc$$),
     (19436, $$select distinct g from psd where k in (3, 7) order by g$$),
     (19437, $$select distinct g from psd where k in (0, 6) order by g desc$$),
     (29431, $$select distinct g from psdC where k >= 5 order by g$$),
     (29432, $$select distinct g from psdC where k < 5 order by g$$),
     (29433, $$select distinct g from psdC where k > 5 order by g$$),
-    (29434, $$/*+Set(yb_fetch_row_limit 64)*/ select distinct g from psdC where k >= 5 order by g desc$$),
+    (29434, $$/*+Set(cpu_operator_cost 0)*/ select distinct g from psdC where k >= 5 order by g desc$$),
     (29435, $$select distinct g from psdC where k < 5 order by g desc$$),
     (29436, $$select distinct g from psdC where k in (3, 7) order by g$$),
     (29437, $$select distinct g from psdC where k in (0, 6) order by g desc$$);
@@ -337,10 +342,11 @@ insert into queries values
 -- where the rejected rows come last in scan order (19463, 19466), where an
 -- IN list on a makes DocDB seek to each value of a with b's lower bound
 -- (19469), or where an equality on a makes the condition on b bound the
--- scan (19470).  29461-29471 are the colocated twins.
+-- scan (19470).  19462 has the hint of the backward distinct scans on r.
+-- 29461-29471 are the colocated twins.
 insert into queries values
     (19461, $$select distinct a, b from pt order by a, b$$),
-    (19462, $$select distinct a, b from pt order by a desc, b desc$$),
+    (19462, $$/*+Set(cpu_operator_cost 0)*/ select distinct a, b from pt order by a desc, b desc$$),
     (19463, $$select distinct a, b from pt where b <= 5 order by a, b$$),
     (19464, $$select distinct a, b from pt where b <= 5 order by a desc, b desc$$),
     (19465, $$select distinct a, b from pt where b >= 46 order by a, b$$),
@@ -351,7 +357,7 @@ insert into queries values
     (19470, $$select distinct a, b from pt where a = 5 and b >= 46 order by a, b$$),
     (19471, $$select distinct a, b from pt where b >= 46 and c >= 3 order by a, b$$),
     (29461, $$select distinct a, b from ptC order by a, b$$),
-    (29462, $$select distinct a, b from ptC order by a desc, b desc$$),
+    (29462, $$/*+Set(cpu_operator_cost 0)*/ select distinct a, b from ptC order by a desc, b desc$$),
     (29463, $$select distinct a, b from ptC where b <= 5 order by a, b$$),
     (29464, $$select distinct a, b from ptC where b <= 5 order by a desc, b desc$$),
     (29465, $$select distinct a, b from ptC where b >= 46 order by a, b$$),
@@ -361,6 +367,16 @@ insert into queries values
     (29469, $$select distinct a, b from ptC where a in (5, 50, 150) and b between 11 and 20 order by a, b$$),
     (29470, $$select distinct a, b from ptC where a = 5 and b >= 46 order by a, b$$),
     (29471, $$select distinct a, b from ptC where b >= 46 and c >= 3 order by a, b$$);
+-- distinct scans over a two-column prefix where most groups hold one row and
+-- the others hold two.  Going backward, the scan leaves a group of one row
+-- with a next and a group of two rows with a seek, so 19482 fails when the
+-- estimate charges every group the same step.  19482 has the hint of the
+-- backward distinct scans on r.  29481 and 29482 are the colocated twins.
+insert into queries values
+    (19481, $$select distinct a, b from pu order by a, b$$),
+    (19482, $$/*+Set(cpu_operator_cost 0)*/ select distinct a, b from pu order by a desc, b desc$$),
+    (29481, $$select distinct a, b from puC order by a, b$$),
+    (29482, $$/*+Set(cpu_operator_cost 0)*/ select distinct a, b from puC order by a desc, b desc$$);
 set enable_seqscan = off;
 set enable_sort = off;
 select * from queries;
@@ -469,18 +485,18 @@ select * from queries;
  17112 | select skw3 from r where skw3 <= 1000
  17121 | select f10 from r where f10 in (1, 100, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000, 12345) order by f10
  17122 | select f10 from r where f10 in (1, 2, 3, 4, 5, 6, 7, 8) order by f10
- 18001 | select distinct f1 from r where f1 <= 1000 order by f1 desc
- 18002 | select distinct f2 from r where f2 <= 1000 order by f2 desc
- 18003 | select distinct f3 from r where f3 <= 1000 order by f3 desc
- 18004 | select distinct f4 from r where f4 <= 1000 order by f4 desc
- 18005 | select distinct f5 from r where f5 <= 1000 order by f5 desc
- 18006 | select distinct f10 from r where f10 <= 1000 order by f10 desc
- 18007 | select distinct f100 from r where f100 <= 1000 order by f100 desc
- 18008 | select distinct f1000 from r where f1000 <= 1000 order by f1000 desc
- 18009 | select distinct dv1 from r where dv1 <= 1000 order by dv1 desc
- 18010 | select distinct skw1 from r where skw1 <= 1000 order by skw1 desc
- 18011 | select distinct skw2 from r where skw2 <= 1000 order by skw2 desc
- 18012 | select distinct skw3 from r where skw3 <= 1000 order by skw3 desc
+ 18001 | /*+Set(cpu_operator_cost 0)*/ select distinct f1 from r where f1 <= 1000 order by f1 desc
+ 18002 | /*+Set(cpu_operator_cost 0)*/ select distinct f2 from r where f2 <= 1000 order by f2 desc
+ 18003 | /*+Set(cpu_operator_cost 0)*/ select distinct f3 from r where f3 <= 1000 order by f3 desc
+ 18004 | /*+Set(cpu_operator_cost 0)*/ select distinct f4 from r where f4 <= 1000 order by f4 desc
+ 18005 | /*+Set(cpu_operator_cost 0)*/ select distinct f5 from r where f5 <= 1000 order by f5 desc
+ 18006 | /*+Set(cpu_operator_cost 0)*/ select distinct f10 from r where f10 <= 1000 order by f10 desc
+ 18007 | /*+Set(cpu_operator_cost 0)*/ select distinct f100 from r where f100 <= 1000 order by f100 desc
+ 18008 | /*+Set(cpu_operator_cost 0)*/ select distinct f1000 from r where f1000 <= 1000 order by f1000 desc
+ 18009 | /*+Set(cpu_operator_cost 0)*/ select distinct dv1 from r where dv1 <= 1000 order by dv1 desc
+ 18010 | /*+Set(cpu_operator_cost 0)*/ select distinct skw1 from r where skw1 <= 1000 order by skw1 desc
+ 18011 | /*+Set(cpu_operator_cost 0)*/ select distinct skw2 from r where skw2 <= 1000 order by skw2 desc
+ 18012 | /*+Set(cpu_operator_cost 0)*/ select distinct skw3 from r where skw3 <= 1000 order by skw3 desc
  18021 | select distinct f10 from r where f10 in (1, 100, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000, 12345) order by f10 desc
  18022 | select distinct f10 from r where f10 in (1, 2, 3, 4, 5, 6, 7, 8) order by f10 desc
  18101 | select f1 from r where f1 <= 1000 order by f1 desc
@@ -524,7 +540,7 @@ select * from queries;
  19431 | select distinct g from psd where k >= 5 order by g
  19432 | select distinct g from psd where k < 5 order by g
  19433 | select distinct g from psd where k > 5 order by g
- 19434 | /*+Set(yb_fetch_row_limit 64)*/ select distinct g from psd where k >= 5 order by g desc
+ 19434 | /*+Set(cpu_operator_cost 0)*/ select distinct g from psd where k >= 5 order by g desc
  19435 | select distinct g from psd where k < 5 order by g desc
  19436 | select distinct g from psd where k in (3, 7) order by g
  19437 | select distinct g from psd where k in (0, 6) order by g desc
@@ -539,7 +555,7 @@ select * from queries;
  19451 | select distinct g from pe where m = 'e5' order by g desc
  19452 | select distinct g from pe where m in ('e3', 'e5') order by g desc
  19461 | select distinct a, b from pt order by a, b
- 19462 | select distinct a, b from pt order by a desc, b desc
+ 19462 | /*+Set(cpu_operator_cost 0)*/ select distinct a, b from pt order by a desc, b desc
  19463 | select distinct a, b from pt where b <= 5 order by a, b
  19464 | select distinct a, b from pt where b <= 5 order by a desc, b desc
  19465 | select distinct a, b from pt where b >= 46 order by a, b
@@ -549,6 +565,8 @@ select * from queries;
  19469 | select distinct a, b from pt where a in (5, 50, 150) and b between 11 and 20 order by a, b
  19470 | select distinct a, b from pt where a = 5 and b >= 46 order by a, b
  19471 | select distinct a, b from pt where b >= 46 and c >= 3 order by a, b
+ 19481 | select distinct a, b from pu order by a, b
+ 19482 | /*+Set(cpu_operator_cost 0)*/ select distinct a, b from pu order by a desc, b desc
  19501 | select g from ps where k = 0 order by g
  19502 | select g from ps where k = 2 order by g
  19503 | select g from ps where k >= 5 order by g
@@ -681,18 +699,18 @@ select * from queries;
  27112 | select skw3 from rC where skw3 <= 1000
  27121 | select f10 from rC where f10 in (1, 100, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000, 12345) order by f10
  27122 | select f10 from rC where f10 in (1, 2, 3, 4, 5, 6, 7, 8) order by f10
- 28001 | select distinct f1 from rC where f1 <= 1000 order by f1 desc
- 28002 | select distinct f2 from rC where f2 <= 1000 order by f2 desc
- 28003 | select distinct f3 from rC where f3 <= 1000 order by f3 desc
- 28004 | select distinct f4 from rC where f4 <= 1000 order by f4 desc
- 28005 | select distinct f5 from rC where f5 <= 1000 order by f5 desc
- 28006 | select distinct f10 from rC where f10 <= 1000 order by f10 desc
- 28007 | select distinct f100 from rC where f100 <= 1000 order by f100 desc
- 28008 | select distinct f1000 from rC where f1000 <= 1000 order by f1000 desc
- 28009 | select distinct dv1 from rC where dv1 <= 1000 order by dv1 desc
- 28010 | select distinct skw1 from rC where skw1 <= 1000 order by skw1 desc
- 28011 | select distinct skw2 from rC where skw2 <= 1000 order by skw2 desc
- 28012 | select distinct skw3 from rC where skw3 <= 1000 order by skw3 desc
+ 28001 | /*+Set(cpu_operator_cost 0)*/ select distinct f1 from rC where f1 <= 1000 order by f1 desc
+ 28002 | /*+Set(cpu_operator_cost 0)*/ select distinct f2 from rC where f2 <= 1000 order by f2 desc
+ 28003 | /*+Set(cpu_operator_cost 0)*/ select distinct f3 from rC where f3 <= 1000 order by f3 desc
+ 28004 | /*+Set(cpu_operator_cost 0)*/ select distinct f4 from rC where f4 <= 1000 order by f4 desc
+ 28005 | /*+Set(cpu_operator_cost 0)*/ select distinct f5 from rC where f5 <= 1000 order by f5 desc
+ 28006 | /*+Set(cpu_operator_cost 0)*/ select distinct f10 from rC where f10 <= 1000 order by f10 desc
+ 28007 | /*+Set(cpu_operator_cost 0)*/ select distinct f100 from rC where f100 <= 1000 order by f100 desc
+ 28008 | /*+Set(cpu_operator_cost 0)*/ select distinct f1000 from rC where f1000 <= 1000 order by f1000 desc
+ 28009 | /*+Set(cpu_operator_cost 0)*/ select distinct dv1 from rC where dv1 <= 1000 order by dv1 desc
+ 28010 | /*+Set(cpu_operator_cost 0)*/ select distinct skw1 from rC where skw1 <= 1000 order by skw1 desc
+ 28011 | /*+Set(cpu_operator_cost 0)*/ select distinct skw2 from rC where skw2 <= 1000 order by skw2 desc
+ 28012 | /*+Set(cpu_operator_cost 0)*/ select distinct skw3 from rC where skw3 <= 1000 order by skw3 desc
  28021 | select distinct f10 from rC where f10 in (1, 100, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000, 12345) order by f10 desc
  28022 | select distinct f10 from rC where f10 in (1, 2, 3, 4, 5, 6, 7, 8) order by f10 desc
  28101 | select f1 from rC where f1 <= 1000 order by f1 desc
@@ -733,7 +751,7 @@ select * from queries;
  29431 | select distinct g from psdC where k >= 5 order by g
  29432 | select distinct g from psdC where k < 5 order by g
  29433 | select distinct g from psdC where k > 5 order by g
- 29434 | /*+Set(yb_fetch_row_limit 64)*/ select distinct g from psdC where k >= 5 order by g desc
+ 29434 | /*+Set(cpu_operator_cost 0)*/ select distinct g from psdC where k >= 5 order by g desc
  29435 | select distinct g from psdC where k < 5 order by g desc
  29436 | select distinct g from psdC where k in (3, 7) order by g
  29437 | select distinct g from psdC where k in (0, 6) order by g desc
@@ -748,7 +766,7 @@ select * from queries;
  29451 | select distinct g from peC where m = 'e5' order by g desc
  29452 | select distinct g from peC where m in ('e3', 'e5') order by g desc
  29461 | select distinct a, b from ptC order by a, b
- 29462 | select distinct a, b from ptC order by a desc, b desc
+ 29462 | /*+Set(cpu_operator_cost 0)*/ select distinct a, b from ptC order by a desc, b desc
  29463 | select distinct a, b from ptC where b <= 5 order by a, b
  29464 | select distinct a, b from ptC where b <= 5 order by a desc, b desc
  29465 | select distinct a, b from ptC where b >= 46 order by a, b
@@ -758,6 +776,8 @@ select * from queries;
  29469 | select distinct a, b from ptC where a in (5, 50, 150) and b between 11 and 20 order by a, b
  29470 | select distinct a, b from ptC where a = 5 and b >= 46 order by a, b
  29471 | select distinct a, b from ptC where b >= 46 and c >= 3 order by a, b
+ 29481 | select distinct a, b from puC order by a, b
+ 29482 | /*+Set(cpu_operator_cost 0)*/ select distinct a, b from puC order by a desc, b desc
  29501 | select g from psC where k = 0 order by g
  29502 | select g from psC where k = 2 order by g
  29503 | select g from psC where k >= 5 order by g
@@ -787,7 +807,7 @@ select * from queries;
  29802 | select distinct u from rqC where k = 3 order by u desc
  29901 | select u from rqC where k = 3 order by u
  29902 | select u from rqC where k = 3 order by u desc
-(421 rows)
+(425 rows)
 
 update explain_query_options set with_analyze = false;
 -- should not return any row.  mismatches indicate non-index scan nodes.
@@ -802,7 +822,7 @@ select count(*) from queries q full join check_seeknext_estimates x on x.qid = q
 where x.qid is not null and q.qid is not null;
  count 
 -------
-   421
+   425
 (1 row)
 
 -- should not return any row.  mismatches indicate the planner scanned in a
@@ -817,6 +837,19 @@ order by x.qid, x.nid;
 -----+-----+-----------+------------+-------------------
 (0 rows)
 
+-- should return only 17001 and 27001: f1's groups have one row each, so a
+-- distinct scan saves nothing over the plain one.  Any other row is a distinct
+-- scan whose estimates the checks below no longer cover.
+select q.qid, x."Node Type"
+from queries q join check_seeknext_estimates x on x.qid = q.qid
+where q.query like '%select distinct %' and x."Node Type" not like 'Distinct %'
+order by q.qid;
+  qid  |    Node Type    
+-------+-----------------
+ 17001 | Index Only Scan
+ 27001 | Index Only Scan
+(2 rows)
+
 -- the plans where a wrong estimate shows only as a plan change.  Going
 -- forward over f2's groups of two rows on r and rC (17002, 27002), the
 -- distinct scan does the plain scan's nexts and returns half the rows, so it
@@ -824,10 +857,8 @@ order by x.qid, x.nid;
 -- first row matches, so the distinct scan seeks once per group and must win
 -- over Index Scan plus Unique; counting the rows below the bound instead
 -- prices it above that plan, whose estimates pass the checks.  The backward
--- scans of the same 2-row groups, 18002 and 28002, are not pinned: a
--- backward skip seeks on every group of more than one row, which costs about
--- what returning half the rows saves, and the two plans ran about the same
--- on a 2,000,000-row table of such groups.
+-- scans of the same 2-row groups, 18002 and 28002, are left out because their
+-- hint decides the plan.
 select qid, "Node Type" from check_seeknext_estimates
 where qid in (17002, 19433, 27002, 29433)
 order by qid;
@@ -927,7 +958,7 @@ order by qid, nid;
  17021 | select distinct f10 from r where f10 in (1, 100, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000, 12345) order by f10           |   1 | Distinct Index Only Scan          | r_f10_idx   | (f10 = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[]))            |                      |                |        | failed         | failed         | passed
  17121 | select f10 from r where f10 in (1, 100, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000, 12345) order by f10                    |   1 | Index Only Scan                   | r_f10_idx   | (f10 = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[]))            |                      |                |        | failed         | failed         | passed
  17122 | select f10 from r where f10 in (1, 2, 3, 4, 5, 6, 7, 8) order by f10                                                                                      |   1 | Index Only Scan                   | r_f10_idx   | (f10 = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                                       |                      |                |        | failed         | failed         | passed
- 18010 | select distinct skw1 from r where skw1 <= 1000 order by skw1 desc                                                                                         |   1 | Distinct Index Only Scan Backward | r_skw1_idx  | (skw1 <= 1000)                                                                                                     |                      |                |        | failed         | passed         | passed
+ 18010 | /*+Set(cpu_operator_cost 0)*/ select distinct skw1 from r where skw1 <= 1000 order by skw1 desc                                                           |   1 | Distinct Index Only Scan Backward | r_skw1_idx  | (skw1 <= 1000)                                                                                                     |                      |                |        | failed         | passed         | passed
  18021 | select distinct f10 from r where f10 in (1, 100, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000, 12345) order by f10 desc      |   1 | Distinct Index Only Scan Backward | r_f10_idx   | (f10 = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[]))            |                      |                |        | failed         | passed         | failed
  18121 | select f10 from r where f10 in (1, 100, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000, 12345) order by f10 desc               |   1 | Index Only Scan Backward          | r_f10_idx   | (f10 = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[]))            |                      |                |        | failed         | passed         | failed
  18122 | select f10 from r where f10 in (1, 2, 3, 4, 5, 6, 7, 8) order by f10 desc                                                                                 |   1 | Index Only Scan Backward          | r_f10_idx   | (f10 = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                                       |                      |                |        | failed         | passed         | failed

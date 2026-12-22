@@ -268,6 +268,21 @@ create table ptC (like pt including constraints including indexes including stat
 alter table ptC alter column c set statistics 200;
 insert into ptC select * from pt;
 analyze ptC;
+-- A two-column prefix (a, b) where nine of ten groups hold one row and the
+-- tenth holds two.  pu_ab has the same purpose as pt_ab.
+create table pu (
+    a int,
+    b int,
+    c int,
+    primary key (a asc, b asc, c asc)
+) with (colocation = off);
+insert into pu select i / 50, i % 50, c from generate_series(0, 9999) i, generate_series(1, 2) c where c = 1 or i % 10 = 0;
+create statistics pu_ab (ndistinct) on a, b from pu;
+analyze pu;
+create table puC (like pu including constraints including indexes including statistics)
+    with (colocation = on);
+insert into puC select * from pu;
+analyze puC;
 -- Hash-sharded primary key: the hash code leads the prefix, so a distinct scan
 -- on h skips from hash group to hash group inside each tablet.  Hash-sharded
 -- tables cannot be colocated, so there is no rhC.
