@@ -44,7 +44,7 @@ static HostsLine *parse_hosts_line(TokenizedAuthLine *tok_line, int elevel);
  */
 /*
  * YB: A Conn Mgr copy lives in
- * src/odyssey/third_party/machinarium/sources/yb_pg_tls_link_support.h.
+ * src/odyssey/third_party/machinarium/sources/yb_pg_tls_functions.c.
  * Keep that copy in sync if you change this function. It is also used in
  * be-secure-openssl.c.
  */
@@ -125,7 +125,7 @@ error:
  */
 /*
  *YB: A Conn Mgr copy lives in
- * src/odyssey/third_party/machinarium/sources/yb_pg_tls_link_support.h.
+ * src/odyssey/third_party/machinarium/sources/yb_pg_tls_functions.c.
  * Keep that copy in sync if you change this function.
  */
 bool
