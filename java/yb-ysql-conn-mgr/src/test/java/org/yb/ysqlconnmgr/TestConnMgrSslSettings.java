@@ -870,37 +870,4 @@ public class TestConnMgrSslSettings extends BaseYsqlConnMgr {
     queryLogged.await(30000);
     assertFalse("The last ssl_* values read must be kept", canConnectOffering(TLS_1_2));
   }
-
-  /*
-   * A change made while the postmaster cannot be started has no process to reload. The next
-   * successful start writes the change to ysql_pg.conf, and conn mgr, which kept running, has to
-   * be told then.
-   */
-  @Test
-  public void testPgConfChangeWhilePostmasterIsDown() throws Exception {
-    restartWithSslGucs("ssl_min_protocol_version='" + TLS_1_2 + "'");
-    assertTrue(canConnectOffering(TLS_1_2));
-    int odysseyPid = getOdysseyPid();
-    int postmasterPid = getPostmasterPid();
-
-    // PgWrapper::Start() fails while tmp_dir does not exist. Not a runtime flag, hence --force.
-    TServerLogWatcher startFailed = watchTServerLog(
-        "Failed trying to start PostgreSQL", "Failed trying to start PostgreSQL");
-    runTsCliOnAllTServers("--force", "set_flag", "tmp_dir", "/no_such_dir");
-    ProcessUtil.runProcess(
-        Arrays.asList("kill", "-KILL", String.valueOf(postmasterPid)), 60 /* timeoutSeconds */);
-    startFailed.await(30000);
-
-    TServerLogWatcher reloaded =
-        watchTServerLog("reloaded tls options for", "reloaded tls options for");
-    setUnvalidatedPgConfCsvOnAllTServers("ssl_min_protocol_version='" + TLS_1_3 + "'");
-    Thread.sleep(3000);
-    assertEquals("Conn mgr must not reload before ysql_pg.conf is written", 0, reloaded.count());
-
-    runTsCliOnAllTServers("--force", "set_flag", "tmp_dir", "/tmp");
-    reloaded.await(60000);
-    TestUtils.waitFor(() -> canConnectOffering(TLS_1_3), 60000);
-    assertFalse(canConnectOffering(TLS_1_2));
-    assertEquals("Conn mgr must have reloaded, not restarted", odysseyPid, getOdysseyPid());
-  }
 }

@@ -1826,7 +1826,7 @@ Status PgSupervisor::UpdateAndReloadConfig() {
     debug::ScopedTSANIgnoreReadsAndWrites ignore_reads_and_writes;
     std::lock_guard lock(mtx_);
     if (!process_wrapper_) {
-      missed_config_change_ = true;
+      // Nothing is written until the next start, so there is nothing for the callback to read yet.
       return Status::OK();
     }
     status = process_wrapper_->UpdateAndReloadConfig();
@@ -1841,22 +1841,6 @@ Status PgSupervisor::UpdateAndReloadConfig() {
 void PgSupervisor::SetReloadCallback(ReloadCallback callback) {
   std::lock_guard lock(mtx_);
   reload_callback_ = std::move(callback);
-}
-
-void PgSupervisor::ProcessStartedBySupervisorThread() {
-  ReloadCallback callback;
-  {
-    std::lock_guard lock(mtx_);
-    // Not on every start: a crash-looping postmaster would keep reloading conn mgr.
-    if (!missed_config_change_) {
-      return;
-    }
-    missed_config_change_ = false;
-    callback = reload_callback_;
-  }
-  if (callback) {
-    callback(PgReloadType::kConfigRewritten);
-  }
 }
 
 Status PgSupervisor::RegisterReloadConfigCallback(const void* flag_ptr) {

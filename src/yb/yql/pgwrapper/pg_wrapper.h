@@ -224,15 +224,11 @@ class PgSupervisor : public ProcessSupervisor {
 
   void PrepareForStop() REQUIRES(mtx_) override;
   Status PrepareForStart() REQUIRES(mtx_) override;
-  void ProcessStartedBySupervisorThread() EXCLUDES(mtx_) override;
 
   PgProcessConf conf_;
   PgWrapperContext* server_;
   std::vector<FlagCallbackRegistration> flag_callbacks_ GUARDED_BY(mtx_);
   ReloadCallback reload_callback_ GUARDED_BY(mtx_);
-  // A flag changed while there was no process wrapper to write the config files. The next start
-  // writes them, and reload_callback_ is run then.
-  bool missed_config_change_ GUARDED_BY(mtx_) = false;
   key_t ysql_conn_mgr_stats_shmem_key_ = 0;
   const bool starts_paused_;
 
