@@ -208,6 +208,10 @@ class TabletServerIf : public LocalTabletServer {
 
   virtual Status KillPg() const = 0;
 
+  // Expires the PG client session with this id, if there is one. Its backend then fails its next
+  // request as FATAL.
+  virtual void ExpirePgClientSession(uint64_t session_id) const = 0;
+
   virtual std::optional<docdb::ObjectLockSharedStateHolder> AllocateObjectLockSharedState() const
       = 0;
 

@@ -1201,6 +1201,12 @@ Status TabletServer::KillPg() const {
   return KillPgUnlocked();
 }
 
+void TabletServer::ExpirePgClientSession(uint64_t session_id) const {
+  if (auto pg_client_service = pg_client_service_.lock()) {
+    pg_client_service->impl.ExpireSession(session_id);
+  }
+}
+
 void TabletServer::MaybeStartPg() const {
   std::lock_guard lock(pg_start_mutex_);
   if (!pg_awaiting_xcluster_lease_ || !IsXClusterLeaseRequirementMet()) {

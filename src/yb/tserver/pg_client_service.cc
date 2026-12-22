@@ -345,14 +345,14 @@ class LockablePgClientSession {
     return session_.GetDbHistoryRetentionPin();
   }
 
-  void SetExpiration(CoarseTimePoint value) {
-    expiration_.store(value, std::memory_order_release);
+  void Expire() {
+    expiration_.store(kExpiredSessionTime, std::memory_order_release);
   }
 
   void Touch() {
     auto new_expiration = NewExpiration();
     auto old_expiration = expiration_.load(std::memory_order_acquire);
-    while (new_expiration > old_expiration) {
+    while (old_expiration != kExpiredSessionTime && new_expiration > old_expiration) {
       if (expiration_.compare_exchange_weak(
           old_expiration, new_expiration, std::memory_order_acq_rel)) {
         break;
@@ -488,7 +488,7 @@ class SessionInfo : public ClientSession {
   uint64_t id() const override { return session_->id(); }
   CoarseTimePoint expiration() const override { return session_->expiration(); }
   void Touch() override { session_->Touch(); }
-  void SetExpiration(CoarseTimePoint value) override { session_->SetExpiration(value); }
+  void Expire() override { session_->Expire(); }
   void StartShutdown(bool service_shutting_down) override {
     session_->StartShutdown(service_shutting_down);
   }
@@ -2228,6 +2228,10 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     return txn_snapshot_manager_.Get(snapshot_id);
   }
 
+  void ExpireSession(uint64_t session_id) {
+    session_registry_.Expire(session_id);
+  }
+
   Status ImportTxnSnapshot(
       const PgImportTxnSnapshotRequestPB& req, PgImportTxnSnapshotResponsePB* resp,
       rpc::RpcContext* context) {
@@ -3245,6 +3249,10 @@ void PgClientServiceImpl::BumpDatabaseSequenceCacheEpoch(PgOid db_oid) {
 Result<PgTxnSnapshot> PgClientServiceImpl::GetLocalPgTxnSnapshot(
     const PgTxnSnapshotLocalId& snapshot_id) {
   return impl_->GetLocalPgTxnSnapshot(snapshot_id);
+}
+
+void PgClientServiceImpl::ExpireSession(uint64_t session_id) {
+  impl_->ExpireSession(session_id);
 }
 
 std::unordered_map<PgOid, HybridTime> PgClientServiceImpl::GetDatabasePins() {

@@ -50,10 +50,12 @@ class MockClientSession : public ClientSession {
   CoarseTimePoint expiration() const override { return expiration_; }
 
   void Touch() override {
-    RenewExpiration();
+    if (expiration_ != kExpiredSessionTime) {
+      RenewExpiration();
+    }
   }
 
-  void SetExpiration(CoarseTimePoint value) override { expiration_ = value; }
+  void Expire() override { expiration_ = kExpiredSessionTime; }
 
   void StartShutdown(bool service_shutting_down) override {
     ++metrics_.start_shutdown_count;
@@ -67,7 +69,7 @@ class MockClientSession : public ClientSession {
 
  private:
   void RenewExpiration() {
-    SetExpiration(CoarseMonoClock::now() + 60s);
+    expiration_ = CoarseMonoClock::now() + 60s;
   }
 
   const uint64_t id_;

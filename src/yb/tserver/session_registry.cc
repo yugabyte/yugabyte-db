@@ -37,7 +37,7 @@ ClientSessionBase::ClientSessionBase(uint64_t id)
 void ClientSessionBase::Touch() {
   auto new_expiration = NewExpiration();
   auto old_expiration = expiration_.load(std::memory_order_acquire);
-  while (new_expiration > old_expiration) {
+  while (old_expiration != kExpiredSessionTime && new_expiration > old_expiration) {
     if (expiration_.compare_exchange_weak(
         old_expiration, new_expiration, std::memory_order_acq_rel)) {
       break;
@@ -45,8 +45,8 @@ void ClientSessionBase::Touch() {
   }
 }
 
-void ClientSessionBase::SetExpiration(CoarseTimePoint value) {
-  expiration_.store(value, std::memory_order_release);
+void ClientSessionBase::Expire() {
+  expiration_.store(kExpiredSessionTime, std::memory_order_release);
 }
 
 CoarseTimePoint ClientSessionBase::NewExpiration() const {
@@ -105,7 +105,7 @@ void SessionRegistryBase::Expire(uint64_t session_id) {
     return;
   }
   VLOG(2) << "Requesting session expiry for session " << session_id;
-  it->second->SetExpiration(now);
+  it->second->Expire();
   session_expiration_queue_.emplace(now, session_id);
   ScheduleCheckExpiredSessions(now);
 }
