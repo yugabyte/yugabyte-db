@@ -115,7 +115,7 @@ TEST_F(InetAddressTest, FilterAddresses) {
   vector<IpAddress> addresses;
   for (const auto &address_str : address_strs) {
     LOG(INFO) << address_str;
-    addresses.push_back(IpAddress::from_string(address_str));
+    addresses.push_back(boost::asio::ip::make_address(address_str));
   }
   LOG(INFO) << "Starting test";
   auto test_addresses = addresses;

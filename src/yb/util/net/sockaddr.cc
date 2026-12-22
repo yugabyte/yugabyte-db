@@ -53,7 +53,7 @@ std::size_t hash_value(const IpAddress& address) {
   size_t seed = 0;
 
   if (address.is_v4()) {
-    boost::hash_combine(seed, address.to_v4().to_ulong());
+    boost::hash_combine(seed, address.to_v4().to_uint());
   } else {
     boost::hash_combine(seed, address.to_v6().to_bytes());
   }
@@ -74,7 +74,7 @@ Result<Endpoint> ParseEndpoint(const std::string& input, uint16_t default_port) 
   boost::system::error_code ec;
   // First of all we try to parse whole string as address w/o port.
   // Important for IPv6 addesses like fe80::1:1.
-  auto address = IpAddress::from_string(input, ec);
+  auto address = boost::asio::ip::make_address(input, ec);
   if (!ec) {
     return Endpoint(address, default_port);
   }
@@ -99,7 +99,7 @@ Result<Endpoint> ParseEndpoint(const std::string& input, uint16_t default_port) 
     address_end = pos != std::string::npos ? pos : input.size();
   }
   auto address_str = input.substr(address_begin, address_end - address_begin);
-  address = IpAddress::from_string(address_str, ec);
+  address = boost::asio::ip::make_address(address_str, ec);
   if (ec) {
     return STATUS_FORMAT(NetworkError, "Failed to parse $0: $1", input, ec);
   }

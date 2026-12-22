@@ -41,6 +41,7 @@
 #include <string>
 #include <vector>
 
+#include <boost/asio/dispatch.hpp>
 #include <boost/asio/strand.hpp>
 
 #include "yb/gutil/atomicops.h"
@@ -170,7 +171,7 @@ class ServicePoolImpl final : public InboundCallHandler {
         scheduler_.Abort(check_timeout_task);
       }
 
-      check_timeout_strand_.dispatch([this] {
+      boost::asio::dispatch(check_timeout_strand_, [this] {
         pre_check_timeout_queue_.Drain();
         shutdown_complete_latch_.CountDown();
       });
@@ -368,7 +369,7 @@ class ServicePoolImpl final : public InboundCallHandler {
     while (CoarseTimePoint(next_check_timeout) > time) {
       if (next_check_timeout_.compare_exchange_weak(
               next_check_timeout, time.time_since_epoch(), std::memory_order_acq_rel)) {
-        check_timeout_strand_.dispatch([this, time] {
+        boost::asio::dispatch(check_timeout_strand_, [this, time] {
           auto check_timeout_task = check_timeout_task_.load(std::memory_order_acquire);
           if (check_timeout_task != kUninitializedScheduledTaskId) {
             scheduler_.Abort(check_timeout_task);
@@ -376,7 +377,7 @@ class ServicePoolImpl final : public InboundCallHandler {
           scheduled_tasks_.fetch_add(1, std::memory_order_acq_rel);
           auto task_id = scheduler_.Schedule(
               [this, time](ScheduledTaskId task_id, const Status& status) {
-                check_timeout_strand_.dispatch([this, time, task_id, status] {
+                boost::asio::dispatch(check_timeout_strand_, [this, time, task_id, status] {
                   CheckTimeout(task_id, time, status);
                 });
               },

@@ -13,6 +13,8 @@
 
 #include <atomic>
 
+#include <boost/asio/post.hpp>
+
 #include "yb/rpc/io_thread_pool.h"
 #include "yb/rpc/poller.h"
 #include "yb/rpc/rpc-test-base.h"
@@ -78,7 +80,7 @@ TEST_F(PollerTest, ResumeWhileTaskPending) {
   // Hold the only io thread so every scheduler handler queues behind this one and the task
   // scheduled by Resume() cannot run until the latch is released.
   CountDownLatch io_blocked(1), release_io(1);
-  pool_->io_service().post([&io_blocked, &release_io] {
+  boost::asio::post(pool_->io_service(), [&io_blocked, &release_io] {
     io_blocked.CountDown();
     release_io.Wait();
   });

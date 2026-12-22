@@ -236,7 +236,7 @@ class ThreadSafeObjectPool {
     return base::CurrentCpuShardIndex(pools_.size());
   }
 
-  typedef boost::lockfree::stack<T*> Pool;
+  typedef boost::lockfree::stack<T*, boost::lockfree::fixed_sized<true>> Pool;
 
   Factory factory_;
   Deleter deleter_;

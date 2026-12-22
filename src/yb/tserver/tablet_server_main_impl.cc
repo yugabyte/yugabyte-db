@@ -73,6 +73,7 @@
 #include "yb/util/thread.h"
 #include "yb/util/ulimit_util.h"
 #include "yb/util/debug/trace_event.h"
+#include "yb/util/net/io_service.h"
 #include "yb/util/net/net_util.h"
 
 #include "yb/yql/cql/cqlserver/cql_server.h"
@@ -258,8 +259,7 @@ void SetProxyAddresses() {
 void RunIOService(
     std::function<void()> trigger_termination_fn, boost::asio::io_service* io_service) {
   // Runs forever unless there is some error or explicitly stopped.
-  boost::system::error_code ec;
-  io_service->run(ec);
+  auto ec = RunIoServiceAndGetError(*io_service);
 
   if (!io_service->stopped()) {
     LOG(WARNING) << "Stopping process as IO service run failed: " << ec;

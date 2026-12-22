@@ -35,6 +35,7 @@ constexpr uint64_t kSessionId = 1;
 constexpr size_t kRequestSize = 100;
 constexpr size_t kResponseSize = 200;
 constexpr auto kTimeout = 10s * kTimeMultiplier;
+constexpr auto kShortTimeout = 100ms;
 
 } // namespace
 
@@ -60,8 +61,8 @@ class SharedExchangeTest : public YBTest {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_shared_exchange_before_post) = value;
   }
 
-  void AssertFetchResponseTimedOut() {
-    auto response = client().FetchResponse(CoarseMonoClock::now() + 100ms);
+  void AssertFetchResponseTimedOut(CoarseDuration timeout) {
+    auto response = client().FetchResponse(CoarseMonoClock::now() + timeout);
     ASSERT_NOK(response);
     ASSERT_TRUE(response.status().IsTimedOut()) << response.status();
   }
@@ -79,10 +80,28 @@ class SharedExchangeTest : public YBTest {
   TestThreadHolder threads_;
 };
 
+TEST_F(SharedExchangeTest, FetchResponseWaitsUntilDeadline) {
+  constexpr auto kRequestTimeout = 300ms;
+  // The deadline is on the coarse clock, which is behind the precise one by up to its resolution.
+  constexpr auto kTolerance = 50ms;
+
+  ASSERT_NE(client().Obtain(kRequestSize), nullptr);
+  ASSERT_OK(client().SendRequest());
+
+  // A deadline that lost its sub-second part is still honored when it is just past a whole second,
+  // but then the next round starts at that whole second.
+  for (int i = 0; i != 3; ++i) {
+    auto start = std::chrono::steady_clock::now();
+    ASSERT_NO_FATALS(AssertFetchResponseTimedOut(kRequestTimeout));
+    auto passed = std::chrono::steady_clock::now() - start;
+    ASSERT_GE(ToMilliseconds(passed), ToMilliseconds(kRequestTimeout - kTolerance));
+  }
+}
+
 TEST_F(SharedExchangeTest, RequestTimedOut) {
   ASSERT_NE(client().Obtain(kRequestSize), nullptr);
   ASSERT_OK(client().SendRequest());
-  ASSERT_NO_FATALS(AssertFetchResponseTimedOut());
+  ASSERT_NO_FATALS(AssertFetchResponseTimedOut(kShortTimeout));
   ASSERT_FALSE(client().ReadyToSend());
 
   ASSERT_EQ(ASSERT_RESULT(server().Poll()), kRequestSize);
@@ -94,7 +113,7 @@ TEST_F(SharedExchangeTest, RequestTimedOut) {
   ASSERT_NE(client().Obtain(kRequestSize + 1), nullptr);
   ASSERT_OK(client().SendRequest());
   ASSERT_EQ(ASSERT_RESULT(server().Poll()), kRequestSize + 1);
-  ASSERT_NO_FATALS(AssertFetchResponseTimedOut());
+  ASSERT_NO_FATALS(AssertFetchResponseTimedOut(kShortTimeout));
 
   server().Respond(kResponseSize + 1);
   server().ResetBusy();
@@ -116,7 +135,7 @@ TEST_F(SharedExchangeTest, FetchResponseTimedOutBeforePost) {
       [this] { return client().ResponseReady(); }, kTimeout,
       "Responder to pause before posting the response semaphore"));
 
-  ASSERT_NO_FATALS(AssertFetchResponseTimedOut());
+  ASSERT_NO_FATALS(AssertFetchResponseTimedOut(kShortTimeout));
 
   SetPauseBeforePost(false);
   threads_.JoinAll();

@@ -272,7 +272,6 @@ set(OPENTELEMETRY_LIBRARIES
 
 set(UTIL_LIBS
   absl
-  boost_system
   boost_thread
   boost_atomic
   icui18n

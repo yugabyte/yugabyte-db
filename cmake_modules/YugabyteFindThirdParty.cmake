@@ -334,7 +334,7 @@ macro(yb_find_third_party_dependencies)
 
   # Find Boost static libraries.
   set(Boost_USE_STATIC_LIBS ON)
-  find_package(Boost COMPONENTS system thread atomic REQUIRED)
+  find_package(Boost COMPONENTS thread atomic REQUIRED)
   show_found_boost_details("static")
 
   set(BOOST_STATIC_LIBS ${Boost_LIBRARIES})
@@ -343,7 +343,7 @@ macro(yb_find_third_party_dependencies)
 
   # Find Boost shared libraries.
   set(Boost_USE_STATIC_LIBS OFF)
-  find_package(Boost COMPONENTS system thread atomic REQUIRED)
+  find_package(Boost COMPONENTS thread atomic REQUIRED)
   show_found_boost_details("shared")
   set(BOOST_SHARED_LIBS ${Boost_LIBRARIES})
   list(LENGTH BOOST_SHARED_LIBS BOOST_SHARED_LIBS_LEN)
@@ -365,7 +365,7 @@ macro(yb_find_third_party_dependencies)
 
     # Remove the prefix/suffix from the library name.
     #
-    # e.g. libboost_system-mt --> boost_system
+    # e.g. libboost_thread-mt --> boost_thread
     get_filename_component(LIB_NAME ${BOOST_STATIC_LIB} NAME_WE)
     string(REGEX REPLACE "lib([^-]*)(-mt)?" "\\1" LIB_NAME_NO_PREFIX_SUFFIX ${LIB_NAME})
     ADD_THIRDPARTY_LIB(${LIB_NAME_NO_PREFIX_SUFFIX}

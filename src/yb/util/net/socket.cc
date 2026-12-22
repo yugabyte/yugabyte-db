@@ -375,7 +375,7 @@ Status Socket::Accept(Socket *new_conn, Endpoint* remote, int flags) {
 
 Status Socket::BindForOutgoingConnection() {
   boost::system::error_code ec;
-  auto bind_address = IpAddress::from_string(FLAGS_local_ip_for_outbound_sockets, ec);
+  auto bind_address = boost::asio::ip::make_address(FLAGS_local_ip_for_outbound_sockets, ec);
   CHECK(!ec)
     << "Invalid local IP set for 'local_ip_for_outbound_sockets': '"
     << FLAGS_local_ip_for_outbound_sockets << "': " << ec;
