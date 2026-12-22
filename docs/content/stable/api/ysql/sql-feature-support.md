@@ -142,7 +142,7 @@ YugabyteDB is a distributed SQL database that implements many [standard SQL](htt
 | {{<icon/yes>}} | Row-level triggers (BEFORE, AFTER, INSTEAD OF)       |                                                                                    |
 | {{<icon/yes>}} | Statement-level triggers (BEFORE, AFTER, INSTEAD OF) |                                                                                    |
 | {{<icon/no>}}  | Deferrable triggers                                  |                                                                                    |
-| {{<icon/no>}}  | Transition tables (REFERENCING clause for triggers)  |                                                                                    |
+| {{<icon/yes>}} | Transition tables (REFERENCING clause for triggers)  | [CREATE TRIGGER](../the-sql-language/statements/ddl_create_trigger/)                 |
 | {{<icon/yes>}} | Sequences                                            | [CREATE SEQUENCE](../the-sql-language/statements/ddl_create_sequence/)             |
 | {{<icon/yes>}} | Identity columns                                     |                                                                                    |
 | {{<icon/yes>}} | Views                                                | [Views](../the-sql-language/statements/ddl_create_view/)                           |

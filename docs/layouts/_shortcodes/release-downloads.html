@@ -2,13 +2,17 @@
   Renders the per-release header (build, licenses, downloads) for a YugabyteDB or YBA release.
   
   Parameters:
-    version  - full 4-part version, e.g. "2026.1.0.0"
-    build    - build tag without the "b" prefix, e.g. "115"
-    type     - "ybdb" (default) or "yba"
+    version   - full 4-part version, e.g. "2026.1.0.0"
+    build     - build tag without the "b" prefix, e.g. "115"
+    type      - "ybdb" (default) or "yba"
+    macos-x86 - optional "true" or "false" to force the macOS x86 tab on or off.
+                By default, the tab is shown for versions earlier than 2026.2.0.0
+                and omitted from 2026.2.0.0 onward (Darwin x86 builds are no longer published).
   
   Usage:
     {{< release-downloads version="2026.1.0.0" build="115" >}}
     {{< release-downloads version="2026.1.0.0" build="115" type="yba" >}}
+    {{< release-downloads version="2026.2.0.0" build="63" macos-x86="true" >}}
   */}}
   
   {{- .Page.Scratch.Add "releaseDownloadTabOrdinal" 1 -}}
@@ -20,6 +24,11 @@
   {{- $bver     := printf "%s-b%s" $version $build -}}
   {{- $base     := printf "https://software.yugabyte.com/releases/%s" $version -}}
   {{- $ybaBase  := printf "https://downloads.yugabyte.com/releases/%s" $version -}}
+  {{- $parts    := split $version "." -}}
+  {{- $major    := int (index $parts 0) -}}
+  {{- $minor    := int (index $parts 1) -}}
+  {{- $macX86   := or (lt $major 2026) (and (eq $major 2026) (lt $minor 2)) -}}
+  {{- with .Get "macos-x86" -}}{{- $macX86 = eq (lower .) "true" -}}{{- end -}}
   {{- $dlLabel  := "Downloads" -}}
   {{- if eq $type "yba" -}}{{- $dlLabel = "Download" -}}{{- end -}}
   {{- $ybdbLicense := printf "https://downloads.yugabyte.com/releases/%s/yugabytedb-%s-third-party-licenses.html" $version $bver -}}
@@ -29,13 +38,15 @@
   
   {{- $tabs := slice -}}
   {{- if eq $type "ybdb" -}}
-  {{- $tabs = slice
-    (dict "header" `<i class='fa-brands fa-apple' aria-hidden='true'></i> x86` "body" (printf "wget %s/yugabyte-%s-darwin-x86_64.tar.gz\necho \"$(curl -L %s/yugabyte-%s-darwin-x86_64-tar.gz.sha) *yugabyte-%s-darwin-x86_64.tar.gz\" | shasum --check" $base $bver $base $bver $bver))
+  {{- if $macX86 -}}
+  {{- $tabs = $tabs | append (dict "header" `<i class='fa-brands fa-apple' aria-hidden='true'></i> x86` "body" (printf "wget %s/yugabyte-%s-darwin-x86_64.tar.gz\necho \"$(curl -L %s/yugabyte-%s-darwin-x86_64-tar.gz.sha) *yugabyte-%s-darwin-x86_64.tar.gz\" | shasum --check" $base $bver $base $bver $bver)) -}}
+  {{- end -}}
+  {{- $tabs = $tabs | append (slice
     (dict "header" `<i class='fa-brands fa-apple' aria-hidden='true'></i> ARM` "body" (printf "wget %s/yugabyte-%s-darwin-arm64.tar.gz\necho \"$(curl -L %s/yugabyte-%s-darwin-arm64-tar.gz.sha) *yugabyte-%s-darwin-arm64.tar.gz\" | shasum --check" $base $bver $base $bver $bver))
     (dict "header" `<i class='fa-brands fa-linux' aria-hidden='true'></i> x86` "body" (printf "wget %s/yugabyte-%s-linux-x86_64.tar.gz\necho \"$(curl -L %s/yugabyte-%s-linux-x86_64-tar.gz.sha) *yugabyte-%s-linux-x86_64.tar.gz\" | shasum --check" $base $bver $base $bver $bver))
     (dict "header" `<i class='fa-brands fa-linux' aria-hidden='true'></i> ARM` "body" (printf "wget %s/yugabyte-%s-el8-aarch64.tar.gz\necho \"$(curl -L %s/yugabyte-%s-el8-aarch64-tar.gz.sha) *yugabyte-%s-el8-aarch64.tar.gz\" | shasum --check" $base $bver $base $bver $bver))
     (dict "header" `<i class='fa-brands fa-docker' aria-hidden='true'></i> Docker` "body" (printf "docker pull yugabytedb/yugabyte:%s" $bver))
-  -}}
+  ) -}}
   {{- else if eq $type "yba" -}}
   {{- $tabs = slice
     (dict "header" `<i class='fa-brands fa-linux' aria-hidden='true'></i> Linux x86` "body" (printf "wget %s/yba_installer_full-%s-linux-x86_64.tar.gz\necho \"$(curl -L %s/yba_installer_full-%s-linux-x86_64.tar.gz.sha) *yba_installer_full-%s-linux-x86_64.tar.gz\" | shasum --check" $ybaBase $bver $ybaBase $bver $bver))

@@ -10,9 +10,6 @@ menu:
     parent: additional-features
     weight: 45
 type: indexpage
-cascade:
-  tags:
-    feature: early-access
 ---
 
 Resource Governance isolates CPU across YSQL databases on a shared cluster, treating each database in a universe as a tenant and enforcing per-database CPU limits on each node. This provides predictable performance isolation across tenants, preventing noisy-neighbor problems and acting as insurance against rare incidents such as bugs and runaway workloads.

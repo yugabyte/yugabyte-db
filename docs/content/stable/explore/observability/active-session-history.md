@@ -70,27 +70,27 @@ ORDER BY
 ```
 
 ```output
- query_id             | wait_event_component |             wait_event             | wait_event_type | count
- ---------------------+----------------------+------------------------------------+-----------------+------------
- -4157456334073660389 | YSQL                 | CatalogRead                        | RPCWait         |     3
- -1970690938654296136 | TServer              | Raft_ApplyingEdits                 | Cpu             |    54
- -1970690938654296136 | TServer              | OnCpu_Active                       | Cpu             |   107
- -1970690938654296136 | TServer              | OnCpu_Passive                      | Cpu             |   144
- -1970690938654296136 | TServer              | RocksDB_NewIterator                | DiskIO          |     6
- -1970690938654296136 | TServer              | ConflictResolution_ResolveConficts | RPCWait         |    18
- -1970690938654296136 | TServer              | Raft_WaitingForReplication         | RPCWait         |   194
- -1970690938654296136 | TServer              | Rpc_Done                           | WaitOnCondition |    18
- -1970690938654296136 | TServer              | MVCC_WaitForSafeTime               | WaitOnCondition |     5
- -1970690938654296136 | YSQL                 | OnCpu_Active                       | Cpu             |  1023
-                    0 | TServer              | OnCpu_Passive                      | Cpu             |    10
-                    0 | TServer              | OnCpu_Active                       | Cpu             |     9
-  6107501747146929242 | TServer              | OnCpu_Active                       | Cpu             |   208
-  6107501747146929242 | TServer              | RocksDB_NewIterator                | DiskIO          |     5
-  6107501747146929242 | TServer              | MVCC_WaitForSafeTime               | WaitOnCondition |    10
-  6107501747146929242 | TServer              | Rpc_Done                           | WaitOnCondition |    15
-  6107501747146929242 | YSQL                 | OnCpu_Active                       | Cpu             |   285
-  6107501747146929242 | YSQL                 | TableRead                          | RPCWait         |   658
-  6107501747146929242 | YSQL                 | CatalogRead                        | RPCWait         |     1
+ query_id             | wait_event_component |             wait_event              | wait_event_type | count
+ ---------------------+----------------------+-------------------------------------+-----------------+------------
+ -4157456334073660389 | YSQL                 | CatalogRead                         | RPCWait         |     3
+ -1970690938654296136 | TServer              | Raft_ApplyingEdits                  | Cpu             |    54
+ -1970690938654296136 | TServer              | OnCpu_Active                        | Cpu             |   107
+ -1970690938654296136 | TServer              | OnCpu_Passive                       | Cpu             |   144
+ -1970690938654296136 | TServer              | RocksDB_NewIterator                 | DiskIO          |     6
+ -1970690938654296136 | TServer              | ConflictResolution_ResolveConflicts | RPCWait         |    18
+ -1970690938654296136 | TServer              | Raft_WaitingForReplication          | RPCWait         |   194
+ -1970690938654296136 | TServer              | Rpc_Done                            | WaitOnCondition |    18
+ -1970690938654296136 | TServer              | MVCC_WaitForSafeTime                | WaitOnCondition |     5
+ -1970690938654296136 | YSQL                 | OnCpu_Active                        | Cpu             |  1023
+                    0 | TServer              | OnCpu_Passive                       | Cpu             |    10
+                    0 | TServer              | OnCpu_Active                        | Cpu             |     9
+  6107501747146929242 | TServer              | OnCpu_Active                        | Cpu             |   208
+  6107501747146929242 | TServer              | RocksDB_NewIterator                 | DiskIO          |     5
+  6107501747146929242 | TServer              | MVCC_WaitForSafeTime                | WaitOnCondition |    10
+  6107501747146929242 | TServer              | Rpc_Done                            | WaitOnCondition |    15
+  6107501747146929242 | YSQL                 | OnCpu_Active                        | Cpu             |   285
+  6107501747146929242 | YSQL                 | TableRead                           | RPCWait         |   658
+  6107501747146929242 | YSQL                 | CatalogRead                         | RPCWait         |     1
 ```
 
 ### Distribution of wait events for each query
@@ -130,7 +130,7 @@ ORDER BY
  UPDATE test_table set v = v + $1 where k = $2 | TServer              | Raft_ApplyingEdits                       | Cpu             |    34
  UPDATE test_table set v = v + $1 where k = $2 | TServer              | OnCpu_Active                             | Cpu             |    39
  UPDATE test_table set v = v + $1 where k = $2 | TServer              | RocksDB_NewIterator                      | DiskIO          |     3
- UPDATE test_table set v = v + $1 where k = $2 | TServer              | ConflictResolution_ResolveConficts       | RPCWait         |    99
+ UPDATE test_table set v = v + $1 where k = $2 | TServer              | ConflictResolution_ResolveConflicts      | RPCWait         |    99
  UPDATE test_table set v = v + $1 where k = $2 | TServer              | Raft_WaitingForReplication               | RPCWait         |    38
  UPDATE test_table set v = v + $1 where k = $2 | TServer              | ConflictResolution_WaitOnConflictingTxns | WaitOnCondition |  1359
  UPDATE test_table set v = v + $1 where k = $2 | TServer              | Rpc_Done                                 | WaitOnCondition |     5
