@@ -22,6 +22,7 @@
 #include "access/heapam.h"
 #include "access/htup_details.h"
 #include "catalog/catalog.h"
+#include "catalog/namespace.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_extension.h"
 #include "catalog/pg_extension_d.h"
@@ -29,6 +30,7 @@
 #include "executor/spi.h"
 #include "extension_util.h"
 #include "nodes/parsenodes.h"
+#include "parser/parse_param.h"
 #include "parser/parse_relation.h"
 #include "pg_yb_utils.h"
 #include "utils/builtins.h"
@@ -281,6 +283,33 @@ CreateTableAsUsesTempRelation(CollectedCommand *cmd)
 
 	return query != NULL && IsA(query, Query) &&
 		isQueryUsingTempRelation((Query *) query);
+}
+
+bool
+CreateTableAsIntoTemp(CreateTableAsStmt *ctas)
+{
+	if (ctas->into->rel->relpersistence == RELPERSISTENCE_TEMP)
+		return true;
+	return isTempNamespace(RangeVarGetCreationNamespace(ctas->into->rel));
+}
+
+bool
+CreateTableAsUsesParams(CreateTableAsStmt *ctas)
+{
+	Node	   *query = ctas->query;
+
+	return query != NULL && IsA(query, Query) &&
+		query_contains_extern_params((Query *) query);
+}
+
+bool
+CreateTableAsExecutesPrepared(CreateTableAsStmt *ctas)
+{
+	Node	   *query = ctas->query;
+
+	return query != NULL && IsA(query, Query) &&
+		((Query *) query)->commandType == CMD_UTILITY &&
+		IsA(((Query *) query)->utilityStmt, ExecuteStmt);
 }
 
 Oid
