@@ -207,6 +207,30 @@ class YbAdminSnapshotScheduleTest : public AdminTestBase {
     }, kInterval * 5, "Wait new schedule snapshot");
   }
 
+  // A tablet's history cutoff stops at the latest snapshot of the schedule that the tablet has
+  // created. The schedule lists a snapshot while it is still being created, so wait for it to
+  // complete, which moves the cutoff of every tablet to the time of that snapshot.
+  Status WaitLastSnapshotComplete(const std::string& schedule_id) {
+    auto schedule = VERIFY_RESULT(GetSnapshotSchedule(schedule_id));
+    auto snapshots = VERIFY_RESULT(GetMemberAsArray(schedule, "snapshots"));
+    std::string snapshot_id{VERIFY_RESULT(GetMemberAsStr(snapshots[snapshots.Size() - 1], "id"))};
+    return WaitFor([this, &snapshot_id]() -> Result<bool> {
+      auto snapshots_json = VERIFY_RESULT(ListSnapshots());
+      for (const auto& snapshot : snapshots_json.GetArray()) {
+        if (VERIFY_RESULT(GetMemberAsStr(snapshot, "id")) == snapshot_id) {
+          return VERIFY_RESULT(GetMemberAsStr(snapshot, "state")) == "COMPLETE";
+        }
+      }
+      return false;
+    }, 60s * kTimeMultiplier, "Wait for the last snapshot to complete");
+  }
+
+  // Moves the history cutoff past everything written before this call.
+  Status WaitNewCompleteSnapshot(const std::string& schedule_id) {
+    RETURN_NOT_OK(WaitNewSnapshot(schedule_id));
+    return WaitLastSnapshotComplete(schedule_id);
+  }
+
   Result<std::string> StartRestoreSnapshotSchedule(
       const std::string& schedule_id, Timestamp restore_at) {
     auto out = VERIFY_RESULT(CallJsonAdmin(
@@ -366,9 +390,8 @@ class YbAdminSnapshotScheduleTest : public AdminTestBase {
     return schedule_id;
   }
 
-  Result<std::string> PreparePg(
-      YsqlColocationConfig colocation = YsqlColocationConfig::kNotColocated,
-      MonoDelta interval = kInterval, MonoDelta retention = kRetention) {
+  // Brings up the cluster if needed and creates the test database, without a snapshot schedule.
+  Status CreatePgDatabase(YsqlColocationConfig colocation) {
     if (!cluster_) {
       RETURN_NOT_OK(PrepareCommon());
     }
@@ -393,7 +416,13 @@ class YbAdminSnapshotScheduleTest : public AdminTestBase {
         RETURN_NOT_OK(test_ns_conn.ExecuteFormat(
             "CREATE TABLEGROUP $0", kTablegroupName));
     }
+    return Status::OK();
+  }
 
+  Result<std::string> PreparePg(
+      YsqlColocationConfig colocation = YsqlColocationConfig::kNotColocated,
+      MonoDelta interval = kInterval, MonoDelta retention = kRetention) {
+    RETURN_NOT_OK(CreatePgDatabase(colocation));
     return CreateSnapshotScheduleAndWaitSnapshot(
         "ysql." + client::kTableName.namespace_name(), interval, retention);
   }
@@ -668,9 +697,10 @@ class YbAdminSnapshotScheduleTestWithYsqlAndPackedRow : public YbAdminSnapshotSc
 
   // CREATE TABLE can fail with "Snapshot too old" because of
   // --timestamp_history_retention_interval_sec=0.
-  Status CreateTestTable(pgwrapper::PGConn* conn) {
+  Status CreateTestTable(pgwrapper::PGConn* conn, const std::string& table_name = "test_table") {
     for (;;) {
-      auto status = conn->Execute("CREATE TABLE test_table (key INT PRIMARY KEY, value TEXT)");
+      auto status = conn->ExecuteFormat(
+          "CREATE TABLE $0 (key INT PRIMARY KEY, value TEXT)", table_name);
       if (status.ok() ||
           status.message().ToBuffer().find("Snapshot too old") == std::string::npos) {
         return status;
@@ -679,6 +709,7 @@ class YbAdminSnapshotScheduleTestWithYsqlAndPackedRow : public YbAdminSnapshotSc
   }
 
   void TestCompactAfterRestoringDroppedColumn(YsqlColocationConfig colocation);
+  void TestAddColumnAfterRestoringToBeforeAddColumn(YsqlColocationConfig colocation);
 };
 
 TEST_F(YbAdminSnapshotScheduleTest, BadArguments) {
@@ -2317,22 +2348,8 @@ void YbAdminSnapshotScheduleTestWithYsqlAndPackedRow::TestCompactAfterRestoringD
   ASSERT_OK(WaitForInsertQueryToSucceed("ALTER TABLE test_table ADD COLUMN v3 TEXT", &conn));
   ASSERT_OK(conn.Execute("UPDATE test_table SET v3 = 'v3_' || key"));
 
-  // A tablet's history cutoff stops at the latest snapshot of the schedule that the tablet has
-  // created. The schedule lists a snapshot while it is still being created, so wait for a new one
-  // to complete, which moves the cutoff past the drops.
-  ASSERT_OK(WaitNewSnapshot(schedule_id));
-  auto schedule = ASSERT_RESULT(GetSnapshotSchedule(schedule_id));
-  auto snapshots = ASSERT_RESULT(GetMemberAsArray(schedule, "snapshots"));
-  std::string snapshot_id{ASSERT_RESULT(GetMemberAsStr(snapshots[snapshots.Size() - 1], "id"))};
-  ASSERT_OK(WaitFor([this, &snapshot_id]() -> Result<bool> {
-    auto all_snapshots = VERIFY_RESULT(ListSnapshots());
-    for (const auto& snapshot : all_snapshots.GetArray()) {
-      if (VERIFY_RESULT(GetMemberAsStr(snapshot, "id")) == snapshot_id) {
-        return VERIFY_RESULT(GetMemberAsStr(snapshot, "state")) == "COMPLETE";
-      }
-    }
-    return false;
-  }, 60s * kTimeMultiplier, "Wait for the new snapshot to complete"));
+  // Move the history cutoff past the drops.
+  ASSERT_OK(WaitNewCompleteSnapshot(schedule_id));
   ASSERT_OK(CompactTablets(cluster_.get(), 300s * kTimeMultiplier));
   auto rows = ASSERT_RESULT((conn.FetchRows<int32_t, std::string, std::string>(
       "SELECT key, value, v3 FROM test_table ORDER BY key")));
@@ -2347,6 +2364,70 @@ TEST_F_EX(YbAdminSnapshotScheduleTest, PgsqlCompactAfterRestoringDroppedColumn,
 TEST_F_EX(YbAdminSnapshotScheduleTest, PgsqlCompactAfterRestoringDroppedColumnColocated,
           YbAdminSnapshotScheduleTestWithYsqlAndPackedRow) {
   TestCompactAfterRestoringDroppedColumn(YsqlColocationConfig::kDBColocated);
+}
+
+// A restore to before an ADD COLUMN removes the column. If a tablet compacted after the ADD COLUMN
+// and before it created the snapshot that the restore uses, the compaction has already written
+// the column's default into the rows that are older than the history cutoff, under the column's
+// id and at each row's original write time, so the restore keeps those values. A column added
+// after the restore must not get that id, or it reads them.
+void YbAdminSnapshotScheduleTestWithYsqlAndPackedRow::TestAddColumnAfterRestoringToBeforeAddColumn(
+    YsqlColocationConfig colocation) {
+  const std::vector<std::string> kTables = {"same_type", "no_default", "other_type"};
+
+  ASSERT_OK(CreatePgDatabase(colocation));
+  auto conn = ASSERT_RESULT(PgConnect(client::kTableName.namespace_name()));
+  for (const auto& table : kTables) {
+    ASSERT_OK(CreateTestTable(&conn, table));
+    ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (1, 'one'), (2, 'two')", table));
+  }
+  // The schedule takes its first snapshot right away and no other one during the test. That
+  // snapshot moves the history cutoff past the rows, so the compaction below repacks them. The
+  // restore has to create the snapshot that it uses, which it does after that compaction.
+  auto schedule_id = ASSERT_RESULT(CreateSnapshotScheduleAndWaitSnapshot(
+      "ysql." + client::kTableName.namespace_name(), kRetention, kRetention + 1s));
+  ASSERT_OK(WaitLastSnapshotComplete(schedule_id));
+  auto time = ASSERT_RESULT(GetCurrentTime());
+
+  for (const auto& table : kTables) {
+    ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 ADD COLUMN undone TEXT DEFAULT 'old'", table));
+  }
+  ASSERT_OK(CompactTablets(cluster_.get(), 300s * kTimeMultiplier));
+
+  ASSERT_OK(RestoreSnapshotSchedule(schedule_id, time));
+  // A DDL fails on a catalog cache from before the restore, and until the tserver sees the catalog
+  // version that the restore bumped.
+  conn = ASSERT_RESULT(PgConnect(client::kTableName.namespace_name()));
+  ASSERT_OK(WaitForInsertQueryToSucceed(
+      "ALTER TABLE same_type ADD COLUMN added TEXT DEFAULT 'new'", &conn));
+  ASSERT_OK(conn.Execute("ALTER TABLE no_default ADD COLUMN added TEXT"));
+  ASSERT_OK(conn.Execute("ALTER TABLE other_type ADD COLUMN added INT DEFAULT 5"));
+
+  {
+    auto rows = ASSERT_RESULT((conn.FetchRows<int32_t, std::string, std::string>(
+        "SELECT key, value, added FROM same_type ORDER BY key")));
+    ASSERT_EQ(rows, (decltype(rows){{1, "one", "new"}, {2, "two", "new"}}));
+  }
+  {
+    auto rows = ASSERT_RESULT((conn.FetchRows<int32_t, std::string, std::optional<std::string>>(
+        "SELECT key, value, added FROM no_default ORDER BY key")));
+    ASSERT_EQ(rows, (decltype(rows){{1, "one", std::nullopt}, {2, "two", std::nullopt}}));
+  }
+  {
+    auto rows = ASSERT_RESULT((conn.FetchRows<int32_t, std::string, int32_t>(
+        "SELECT key, value, added FROM other_type ORDER BY key")));
+    ASSERT_EQ(rows, (decltype(rows){{1, "one", 5}, {2, "two", 5}}));
+  }
+}
+
+TEST_F_EX(YbAdminSnapshotScheduleTest, PgsqlAddColumnAfterRestoringToBeforeAddColumn,
+          YbAdminSnapshotScheduleTestWithYsqlAndPackedRow) {
+  TestAddColumnAfterRestoringToBeforeAddColumn(YsqlColocationConfig::kNotColocated);
+}
+
+TEST_F_EX(YbAdminSnapshotScheduleTest, PgsqlAddColumnAfterRestoringToBeforeAddColumnColocated,
+          YbAdminSnapshotScheduleTestWithYsqlAndPackedRow) {
+  TestAddColumnAfterRestoringToBeforeAddColumn(YsqlColocationConfig::kDBColocated);
 }
 
 TEST_F_EX(YbAdminSnapshotScheduleTest, PgsqlSingleColumnUpdate,
