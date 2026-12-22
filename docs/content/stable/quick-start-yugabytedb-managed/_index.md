@@ -42,7 +42,7 @@ The quickest way to get started with YugabyteDB Aeon is to create a free **Serve
     - Cluster name
     - Engine, region, and compute
     - Your IP address added as a trusted IP so that you will be able to connect to the cluster from your machine
-    - Database credentials.
+    - Database credentials
 
 1. Click **Download Credentials** to download the credentials file to your machine. You will use these to connect to your database.
 1. Click **Create Cluster**.
