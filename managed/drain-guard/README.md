@@ -74,7 +74,7 @@ universe:
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
 metadata:
-  name: <namespace>-<name>      # <name> is <release>-drain-guard by default
+  name: <namespace>-<name>      # <name> is the drain-guard Helm release
 webhooks:
   - name: eviction.drain-guard.yugabyte.com
     admissionReviewVersions: ["v1"]
@@ -160,9 +160,9 @@ a SHA-1 signature. `GODEBUG=fips140=off` in the environment turns it off.
 
 `docker/build-image.sh --repository <repository> --tag <tag>` builds the container image for one
 architecture, this machine's unless `--arch` is given. It needs docker and a login to quay.io for
-the base image. The image only carries the binary: the `yugabyte` chart's init container copies
-`/opt/drain-guard/bin/drain-guard` out of it, and drain-guard runs in the universe's own image,
-whose yb-admin matches the universe's version.
+the base image. The image only carries the binary: the `yb-drain-guard` chart's init container
+copies `/opt/drain-guard/bin/drain-guard` out of it, and drain-guard runs in the universe's own
+image, whose yb-admin matches the universe's version.
 
 drain-guard needs a yb-admin with `are_nodes_safe_to_take_down` (2024.2.8.0+, 2025.1.4.0+ or
 2025.2+), matching the universe's version.

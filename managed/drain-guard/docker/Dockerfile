@@ -1,7 +1,7 @@
 # Copyright (c) YugabyteDB, Inc.
 #
-# Carries the drain-guard binary for the yugabyte chart, whose init container runs this image's cp
-# to copy /opt/drain-guard/bin/drain-guard into the drain-guard pod. Use docker/build-image.sh.
+# Carries the drain-guard binary for the yb-drain-guard chart, whose init container runs this image's
+# cp to copy /opt/drain-guard/bin/drain-guard into the drain-guard pod. Use docker/build-image.sh.
 
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE} AS base
