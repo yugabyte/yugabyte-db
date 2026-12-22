@@ -834,8 +834,7 @@ int yb_auth_frontend_passthrough(od_client_t *client, od_server_t *server)
 					 */
 					yb_kiwi_vars_update_reported(
 						&client->yb_vars_startup, name,
-						name_len, value, value_len,
-				flags & YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY);
+						name_len, value, value_len, flags);
 				}
 			}
 

@@ -348,7 +348,7 @@ static void YbSaveConfigFileValues(ConfigVariable *head);
 static bool yb_conn_mgr_skip_check_hook(const struct config_generic *gconf);
 static bool yb_conn_mgr_next_guc_entry(const char **ptr, const char *end,
 									   const char **name, const char **value,
-									   bool *skip_check);
+									   uint8 *replay_flags);
 static char *YbShowOptionRaw(struct config_generic *record);
 
 /*
@@ -2357,13 +2357,15 @@ YbSetYsqlConnMgrGucDefaults(const char *data, int len)
 	const char *end = data + len;
 	const char *name;
 	const char *value;
-	bool		skip_check;
+	uint8		replay_flags;
 
 	yb_conn_mgr_client_guc_report_enabled = false;
 
-	while (yb_conn_mgr_next_guc_entry(&ptr, end, &name, &value, &skip_check))
+	while (yb_conn_mgr_next_guc_entry(&ptr, end, &name, &value, &replay_flags))
 	{
-		GucContext	gucctx = superuser() ? PGC_SU_BACKEND : PGC_BACKEND;
+		/* See YbSetYsqlConnMgrSessionState() */
+		GucContext	gucctx = (replay_flags & YB_PARAM_STATUS_SET_AS_SU) ?
+			PGC_SU_BACKEND : PGC_BACKEND;
 
 		/*
 		 * Wrap in try/finally so that yb_conn_mgr_modifying_defaults can be reset
@@ -2372,7 +2374,9 @@ YbSetYsqlConnMgrGucDefaults(const char *data, int len)
 		PG_TRY();
 		{
 			yb_conn_mgr_modifying_defaults = true;
-			yb_conn_mgr_skip_check_name = skip_check ? name : NULL;
+			yb_conn_mgr_skip_check_name =
+				(replay_flags & YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY) ?
+				name : NULL;
 			SetConfigOption(name, value, gucctx, PGC_S_CLIENT);
 		}
 		PG_FINALLY();
@@ -2409,6 +2413,13 @@ YbResetYsqlConnMgrGucDefaults(void)
 	PG_END_TRY();
 }
 
+/*
+ * YB: Apply the session values of a logical client.
+ *
+ * PG keeps a value even if the role loses the privilege it was set with. So the
+ * context comes from what was reported to ConnMgr with the value, not from the
+ * role's current privileges.
+ */
 void
 YbSetYsqlConnMgrSessionState(const char *data, int len)
 {
@@ -2421,16 +2432,17 @@ YbSetYsqlConnMgrSessionState(const char *data, int len)
 	{
 		const char *name;
 		const char *value;
-		bool		skip_check;
+		uint8		replay_flags;
 
 		while (yb_conn_mgr_next_guc_entry(&ptr, end, &name, &value,
-										  &skip_check))
+										  &replay_flags))
 		{
-			yb_conn_mgr_skip_check_name = skip_check ? name : NULL;
+			yb_conn_mgr_skip_check_name =
+				(replay_flags & YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY) ?
+				name : NULL;
 			(void) set_config_option(name, value,
-									 (superuser() ||
-									  YbDbAdminCanSetVariable(name) ?
-									  PGC_SUSET : PGC_USERSET),
+									 (replay_flags & YB_PARAM_STATUS_SET_AS_SU) ?
+									 PGC_SUSET : PGC_USERSET,
 									 PGC_S_SESSION, GUC_ACTION_SET, true, 0,
 									 false);
 		}
@@ -3088,6 +3100,19 @@ ReportGUCOption(struct config_generic *record)
 								   GUC_CUSTOM_PLACEHOLDER)))
 				flags |= YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY;
 
+			/*
+			 * YB: Tell ConnMgr that the value was set as a superuser, so that
+			 * it is replayed as one even if the role has lost the privilege
+			 * since. A superuser-only GUC always counts, since GRANT SET lets
+			 * a role set it without a superuser scontext. A placeholder's
+			 * context is PGC_USERSET, so there scontext decides.
+			 */
+			if (record->scontext == PGC_SUSET ||
+				record->scontext == PGC_SU_BACKEND ||
+				record->context == PGC_SUSET ||
+				record->context == PGC_SU_BACKEND)
+				flags |= YB_PARAM_STATUS_SET_AS_SU;
+
 			if (record->status & YB_GUC_VALUE_RESET)
 				flags |= YB_PARAM_STATUS_SESSION_VAL_RESET;
 
@@ -3146,7 +3171,7 @@ ReportGUCOption(struct config_generic *record)
 					uint8		stored_flags =
 						flags & ~YB_PARAM_STATUS_REPORT_ENABLED;
 
-					if (stored_flags & ~YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY)
+					if (stored_flags & ~YB_PARAM_STATUS_REPLAY_FLAGS)
 						YbSendConnMgrParamStatus(record->name, raw_val,
 												 stored_flags);
 					YbSendConnMgrParamStatus(record->name, client_val,
@@ -8191,14 +8216,14 @@ yb_conn_mgr_skip_check_hook(const struct config_generic *gconf)
 }
 
 /*
- * YB: Read the next name\0value\0<skip> entry of a ConnMgr 'G' packet.
+ * YB: Read the next name\0value\0<flags> entry of a ConnMgr 'G' packet.
  * Returns false at the end of the data. A truncated entry is a protocol
  * violation, so that a partly applied state is never acknowledged.
  */
 static bool
 yb_conn_mgr_next_guc_entry(const char **ptr, const char *end,
 						   const char **name, const char **value,
-						   bool *skip_check)
+						   uint8 *replay_flags)
 {
 	const char *p = *ptr;
 	const char *nul;
@@ -8216,7 +8241,7 @@ yb_conn_mgr_next_guc_entry(const char **ptr, const char *end,
 		goto truncated;
 	*value = p;
 
-	*skip_check = nul[1] != 0;
+	*replay_flags = (uint8) nul[1];
 	*ptr = nul + 2;
 	return true;
 

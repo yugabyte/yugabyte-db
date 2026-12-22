@@ -1216,15 +1216,24 @@ YbGetNumYsqlConnMgrConnections(const Oid db_oid, const Oid user_oid,
  * ReportGucOption function. This can be useful for some implicit changes to
  * GUC variable values that do not normally send a ParameterStatus packet
  * back to Connection Manager.
+ *
+ * context is the context to replay the value with: PGC_SUSET for a GUC that
+ * needs superuser privileges, else PGC_USERSET.
  */
 void
-YbSendParameterStatusForConnectionManager(const char *name, const char *value)
+YbSendParameterStatusForConnectionManager(const char *name, const char *value,
+										  GucContext context)
 {
+	uint8		flags = YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION;
+
 	Assert(YbIsClientYsqlConnMgr());
+	Assert(context == PGC_SUSET || context == PGC_USERSET);
+
+	if (context == PGC_SUSET)
+		flags |= YB_PARAM_STATUS_SET_AS_SU;
 
 	CHECK_FOR_INTERRUPTS();
-	YbSendConnMgrParamStatus(name, value,
-							 YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION);
+	YbSendConnMgrParamStatus(name, value, flags);
 
 	pq_flush();
 	CHECK_FOR_INTERRUPTS();

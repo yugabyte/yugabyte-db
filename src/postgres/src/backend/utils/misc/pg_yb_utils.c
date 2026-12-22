@@ -2747,7 +2747,8 @@ YBResetEnableSpecialDDLMode()
 	 * with.
 	 */
 	if (YbIsClientYsqlConnMgr() && yb_make_next_ddl_statement_nonbreaking)
-		YbSendParameterStatusForConnectionManager("yb_make_next_ddl_statement_nonbreaking", "false");
+		YbSendParameterStatusForConnectionManager("yb_make_next_ddl_statement_nonbreaking",
+												  "false", PGC_SUSET);
 	yb_make_next_ddl_statement_nonbreaking = false;
 
 	/*
@@ -2758,7 +2759,8 @@ YBResetEnableSpecialDDLMode()
 	 * with.
 	 */
 	if (YbIsClientYsqlConnMgr() && yb_make_next_ddl_statement_nonincrementing)
-		YbSendParameterStatusForConnectionManager("yb_make_next_ddl_statement_nonincrementing", "false");
+		YbSendParameterStatusForConnectionManager("yb_make_next_ddl_statement_nonincrementing",
+												  "false", PGC_SUSET);
 	yb_make_next_ddl_statement_nonincrementing = false;
 }
 
@@ -3064,7 +3066,7 @@ YBIncrementDdlNestingLevel(YbDdlMode mode)
 			yb_force_catalog_update_on_next_ddl = false;
 			if (YbIsClientYsqlConnMgr())
 				YbSendParameterStatusForConnectionManager("yb_force_catalog_update_on_next_ddl",
-														  "false");
+														  "false", PGC_USERSET);
 		}
 		YbMaybeLockMasterCatalogVersion();
 	}
@@ -10920,7 +10922,8 @@ yb_maybe_test_fail_ddl(bool before_commit_rpc)
 		return;
 	yb_test_fail_next_ddl = 0;
 	if (YbIsClientYsqlConnMgr())
-		YbSendParameterStatusForConnectionManager("yb_test_fail_next_ddl", "0");
+		YbSendParameterStatusForConnectionManager("yb_test_fail_next_ddl", "0",
+												  PGC_SUSET);
 
 	switch (fail_mode)
 	{
