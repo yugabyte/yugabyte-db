@@ -157,6 +157,7 @@ struct DocVectorIndexMetrics {
   EventStatsPtr filter_checked;
   EventStatsPtr filter_accepted;
   EventStatsPtr filter_removed;
+  EventStatsPtr filter_read_rows;
   EventStatsPtr read_data_us;
   EventStatsPtr read_intents_us;
   EventStatsPtr merge_us;
@@ -219,6 +220,10 @@ class DocVectorIndex {
   // Whether the indexed table writes the reverse mapping, see TableWritesReverseMapping.
   virtual bool HasReverseMapping() const = 0;
 
+  // The deletions of the index, see vector_index::VectorLSM::DeletionsLookup. Only the indexes of
+  // tables which write no reverse mapping have them.
+  virtual std::optional<vector_index::VectorLSMDeletionsLookup> DeletionsLookup() const = 0;
+
   // Whether the vector with the specified value is eligible for the index, see
   // DocVectorIndexInsertBatch::Add. Ineligible vectors are not added to the index. E.g. a zero
   // vector is not eligible for a cosine index, as the cosine distance to it is not defined.
@@ -245,9 +250,11 @@ class DocVectorIndex {
   // tenants searches only the tenant of the query, and fails when the query has none.
   // Also returns the vectors tied in distance with the last of options.max_num_results vectors, up
   // to vector_index_max_extra_tied_results of them.
+  // reverse_mapping_reader resolves the ybctids of the found vectors, and is null when the index
+  // stores payloads, see StoresPayload.
   virtual Result<DocVectorIndexSearchResult> Search(
       Slice vector, const vector_index::SearchOptions& options, bool could_have_missing_entries,
-      DocVectorIndexReverseMappingReader& reverse_mapping_reader) = 0;
+      DocVectorIndexReverseMappingReader* reverse_mapping_reader) = 0;
   virtual Result<EncodedDistance> Distance(Slice lhs, Slice rhs) = 0;
 
   // Whether index_vector, from DocVectorIndexEntry::vector, is what the index stores for
@@ -267,16 +274,16 @@ class DocVectorIndex {
   // maximum over the index chunks. That covers a truncate and a restore within the same Raft group,
   // whose chunks carry lower OpIds. kForce first sets the OpId of every chunk to the one of
   // `frontier`, for a restore whose chunks carry OpIds of another Raft group, which can be higher.
-  // It needs an index without unflushed data and with compactions off, as right after a restore.
+  // It flushes the index first and needs compactions off, as right after a restore.
   //
-  // Each stamp adds a frontier only chunk that stays in the manifest until a full compaction, so
-  // it is reserved for storage replacement and not used to advance an idle index.
+  // Each stamp flushes a frontiers only chunk and waits for it, so it is reserved for storage
+  // replacement and not used to advance an idle index.
   virtual Status ModifyFlushedFrontier(
       const ConsensusFrontier& frontier, rocksdb::FrontierModificationMode mode) = 0;
 
-  // Advances the flushed OpId of an index that holds nothing unflushed, without a chunk file.
-  // Unlike ModifyFlushedFrontier, repeated calls keep a single frontier only chunk, so it can be
-  // used to advance an idle index. Returns false when the index has unflushed data.
+  // Advances the flushed OpId of an index that holds nothing unflushed, without a flush, so it can
+  // be used to advance an idle index. Returns false when the index has unflushed data, frontiers
+  // of empty inserts included.
   virtual Result<bool> AdvanceFlushedOpId(const OpId& op_id) = 0;
 
   // Computes the requested frontiers (flushed and/or in-memory) atomically, so the views are
@@ -333,7 +340,7 @@ class DocVectorIndex {
 
   // Returns true if all inherited parent-tablet chunks have been compacted away.
   // Caches the true result; ComputeParentDataCompacted() is the uncached check.
-  bool ParentDataCompacted();
+  bool ParentDataCompacted() const;
 
   // Whether the row with the specified key belongs to the indexed table.
   bool IsIndexedTableKey(Slice key) const;
@@ -348,7 +355,7 @@ class DocVectorIndex {
   virtual bool ComputeParentDataCompacted() const = 0;
 
   std::atomic<bool> backfill_done_cache_{false};
-  std::atomic<bool> parent_data_compacted_cache_{false};
+  mutable std::atomic<bool> parent_data_compacted_cache_{false};
   std::mutex backfill_status_mutex_;
   Status backfill_status_ GUARDED_BY(backfill_status_mutex_);
   std::atomic<HybridTime> deactivated_hybrid_time_{HybridTime()};

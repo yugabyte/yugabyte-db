@@ -1863,6 +1863,13 @@ Result<int64> CDCSDKYsqlTest::GetChangeRecordCount(
     std::map<TabletId, std::vector<CDCSDKProtoRecordPB>> records) {
   std::vector<TabletId> tablet_ids;
   std::map<TabletId, CDCSDKCheckpointPB> explicit_checkpoints;
+  // Per tablet: where the last response left off, echoed back like the virtual WAL does.
+  struct StreamPosition {
+    int64_t safe_hybrid_time = -1;
+    int32_t wal_segment_index = 0;
+    int64_t max_index_in_sort_window = 0;
+  };
+  std::map<TabletId, StreamPosition> stream_positions;
   for (int i = 0; i < tablets.size(); ++i) {
     tablet_ids.push_back(tablets.Get(i).tablet_id());
   }
@@ -1889,6 +1896,12 @@ Result<int64> CDCSDKYsqlTest::GetChangeRecordCount(
       }
       // cdc_proxy_ is pinned to one tserver; let it forward to the leader if leadership moved.
       change_req.set_serve_as_proxy(true);
+      // The checkpoint cannot always move past a streamed txn (e.g. a later-HT op precedes its
+      // APPLY in the WAL); these fields tell the producer, on any peer, what was already sent.
+      const auto& stream_pos = stream_positions[tablet_ids[i]];
+      change_req.set_safe_hybrid_time(stream_pos.safe_hybrid_time);
+      change_req.set_wal_segment_index(stream_pos.wal_segment_index);
+      change_req.set_max_index_in_sort_window(stream_pos.max_index_in_sort_window);
 
       // If the stream is configured for explicit checkpointing, then we will populate the
       // explicit_cdc_sdk_checkpoint field as well.
@@ -1938,6 +1951,11 @@ Result<int64> CDCSDKYsqlTest::GetChangeRecordCount(
 
         tablet_to_checkpoint[tablet_ids[i]] = change_resp.cdc_sdk_checkpoint();
         explicit_checkpoints[tablet_ids[i]] = explicit_cp;
+        stream_positions[tablet_ids[i]] = {
+            .safe_hybrid_time =
+                change_resp.has_safe_hybrid_time() ? change_resp.safe_hybrid_time() : -1,
+            .wal_segment_index = change_resp.wal_segment_index(),
+            .max_index_in_sort_window = change_resp.max_index_in_sort_window()};
       } else {
         status = StatusFromPB(change_resp.error().status());
         if (status.IsTabletSplit()) {

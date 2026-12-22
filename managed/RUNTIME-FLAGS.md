@@ -44,6 +44,7 @@
 | "Default Kubernetes Memory Size" | "yb.kubernetes.default_memory_size_gb" | "PROVIDER" | "Default Kubernetes Memory Size" | "Integer" |
 | "Minimum Kubernetes Memory Size" | "yb.kubernetes.min_memory_size_gb" | "PROVIDER" | "Minimum Kubernetes Memory Size" | "Integer" |
 | "Maximum Kubernetes Memory Size" | "yb.kubernetes.max_memory_size_gb" | "PROVIDER" | "Maximum Kubernetes Memory Size" | "Integer" |
+| "Remove stale launch key on VM image upgrade" | "yb.provider.vm_image_upgrade_remove_stale_launch_key" | "PROVIDER" | "After a VM image upgrade on AWS or Azure, remove the node's launch key from authorized_keys when it is no longer the universe's access key. The new root volume otherwise brings it back after an access key rotation." | "Boolean" |
 | "Remote tmp directory" | "yb.filepaths.remoteTmpDirectory" | "PROVIDER" | "A remote temporary directory should be used for performing operations on nodes within the provider scope." | "String" |
 | "Skip tmp_dir gflag consistency check" | "yb.filepaths.skip_tmp_dir_gflag_consistency_check" | "PROVIDER" | "When true, skips the on-prem create-universe precheck that requires provider remoteTmpDirectory to match master/tserver tmp_dir gflags." | "Boolean" |
 | "Polling interval for GCP Opertion status" | "yb.gcp.operations.status_polling_interval" | "PROVIDER" | "Interval to poll the status of an ongoing GCP resource creation operation." | "Duration" |
@@ -372,6 +373,8 @@
 | "Leaderless tablets check timeout" | "yb.checks.leaderless_tablets.timeout" | "UNIVERSE" | "Controls the max time out when performing the CheckLeaderlessTablets subtask" | "Duration" |
 | "Enable Clock Sync check" | "yb.wait_for_clock_sync.enabled" | "UNIVERSE" | "Enable Clock Sync check" | "Boolean" |
 | "Enable YBC" | "ybc.universe.enabled" | "UNIVERSE" | "Enable YBC for universes during software upgrade" | "Boolean" |
+| "Check KMS universe key before master restarts" | "yb.checks.kms_universe_key.enabled" | "UNIVERSE" | "On an encrypted universe, before a task that starts or restarts masters, check that YBA can get the active universe key from KMS, and fail the task if it cannot. Pause also checks, on its first try only. A retry, a rollback of a failed or paused task, a master failover, a K8s upgrade with skipMatchWithUserIntent or skipNodeChecks, and a K8s edit with skipMatchWithUserIntent (the operator sets these on a rerun) skip the check when the key is in the YBA cache." | "Boolean" |
+| "KMS universe key check timeout" | "yb.checks.kms_universe_key.timeout" | "UNIVERSE" | "How long the KMS universe key check waits for KMS before it fails the task. The task usually holds the universe lock while it waits." | "Duration" |
 | "Enable comprehensive prechecks" | "yb.checks.comprehensive_prechecks.enabled" | "UNIVERSE" | "When enabled (default), extra runtime prechecks run during universe create/edit and rolling upgrades (e.g. node connectivity and service/command checks). Disable to skip these checks." | "Boolean" |
 | "Target Node Disk Usage Percentage" | "yb.checks.node_disk_size.target_usage_percentage" | "UNIVERSE" | "Percentage of current disk usage that may consume on the target nodes" | "Integer" |
 | "Enable Automated Master Failover" | "yb.auto_master_failover.enabled" | "UNIVERSE" | "Enable Automated Master Failover for universes in background process" | "Boolean" |
