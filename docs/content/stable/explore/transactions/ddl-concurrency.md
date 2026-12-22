@@ -157,9 +157,9 @@ Role and privilege changes do take part, with some differences because roles are
 
 ### Long-running schema changes hold up other schema changes
 
-A slow DDL delays every DDL queued behind it in the same database. The most common case is `CREATE INDEX` on a large table. Reads and writes on the table continue during the build, but other DDLs in the database, including those run by migration tools, wait until the build finishes.
+A slow DDL delays every DDL queued behind it in the same database. The most common case is `CREATE INDEX` on a large table. Reads and writes on the table continue during the build, but other DDLs in the database, including those run by migration tools, wait while the index is backfilled. An online index build runs as several transactions, so DDLs on other tables can run between them.
 
-A waiting DDL fails when it reaches its lock wait limit, which is 10 minutes by default. If an index build takes longer than that, DDLs queued behind it can fail and need to be retried. See [Avoid long waits](#avoid-long-waits).
+A waiting DDL fails when it reaches its lock wait limit, which is 10 minutes by default. If the backfill takes longer than that, DDLs queued behind it can fail and need to be retried. See [Avoid long waits](#avoid-long-waits).
 
 To keep deployments predictable:
 
