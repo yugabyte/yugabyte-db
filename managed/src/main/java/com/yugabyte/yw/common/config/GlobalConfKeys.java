@@ -2547,10 +2547,11 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
       new ConfKeyInfo<>(
           "yb.pa.advanced_metrics.enabled",
           ScopeType.GLOBAL,
-          "Advanced Metrics for every universe",
-          "When enabled, every non-paused universe not registered with Perf Advisor is registered"
-              + " with the embedded PA Collector with collection off, which shows Advanced Metrics"
-              + " without collecting troubleshooting data.",
+          "Perf Advisor metrics for every universe",
+          "When enabled, the universe Monitoring tab shows Perf Advisor's metrics view instead of"
+              + " YBA's wherever the embedded PA Collector is enabled. Every non-paused universe"
+              + " not registered with Perf Advisor is registered with collection off, so no"
+              + " troubleshooting data is collected for it.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Boolean> paEmbeddedUiReverseProxyEnabled =

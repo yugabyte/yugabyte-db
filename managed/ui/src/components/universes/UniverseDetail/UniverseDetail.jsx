@@ -652,16 +652,17 @@ class UniverseDetail extends Component {
     // Cluster Load reads Prometheus, which only advanced mode writes.
     const showClusterLoad =
       showPerfAdvisor && universePaRegistrationStatus?.data?.mode === PaRegistrationMode.ADVANCED;
-    // Advanced Metrics graphs YBA's own metrics: always in advanced mode, and in any mode once
-    // yb.pa.advanced_metrics.enabled is on. PA still needs the universe registered for its details.
-    const paRegistrationMode = universePaRegistrationStatus?.data?.mode;
-    const showAdvancedMetrics =
-      isFeatureShown('universes.details.performance') &&
-      isEmbeddedPerfAdvisorUiEnabled(runtimeConfigs) &&
-      ybaToPaServiceDetails?.data?.length > 0 &&
-      (paRegistrationMode === PaRegistrationMode.ADVANCED ||
-        (!!paRegistrationMode &&
-          runtimeConfigEnabled(runtimeConfigs, RuntimeConfigKey.PA_ADVANCED_METRICS)));
+    // With yb.pa.advanced_metrics.enabled on, Perf Advisor's metrics view replaces Classic for
+    // every universe. Otherwise it is offered next to Classic in advanced mode only.
+    const paMetricsReplaceClassic =
+      isEmbeddedPAEnabled &&
+      runtimeConfigEnabled(runtimeConfigs, RuntimeConfigKey.PA_ADVANCED_METRICS);
+    const showAdvancedMetrics = paMetricsReplaceClassic
+      ? showClassicMetrics
+      : isFeatureShown('universes.details.performance') &&
+        isEmbeddedPAEnabled &&
+        ybaToPaServiceDetails?.data?.length > 0 &&
+        universePaRegistrationStatus?.data?.mode === PaRegistrationMode.ADVANCED;
     const isLoaded = (state) => {
       const promiseState = state && getPromiseState(state);
       return !!promiseState && !promiseState.isInit() && !promiseState.isLoading();
@@ -986,12 +987,9 @@ class UniverseDetail extends Component {
               universeUuid={currentUniverse.data.universeUUID}
               timezone={currentUser.data.timezone}
               showClassicMetrics={showClassicMetrics}
+              replaceClassicMetrics={isLoaded(runtimeConfigs) ? paMetricsReplaceClassic : undefined}
               showQueries={showQueries}
               showAdvancedMetrics={showAdvancedMetrics}
-              preferAdvancedMetrics={runtimeConfigEnabled(
-                runtimeConfigs,
-                RuntimeConfigKey.PA_ADVANCED_METRICS
-              )}
               showClusterLoad={showClusterLoad}
               showDatabases={showPerfAdvisor}
               registrationMode={universePaRegistrationStatus?.data?.mode}

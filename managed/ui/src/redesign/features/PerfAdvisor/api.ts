@@ -18,7 +18,7 @@ export enum PaRegistrationMode {
   BASIC = 'BASIC',
   ADVANCED = 'ADVANCED',
   ONLINE = 'ONLINE',
-  // Registered automatically for Advanced Metrics; reported with success=false.
+  // Registered automatically for PA metrics; reported with success=false.
   OFF = 'OFF'
 }
 

@@ -48,7 +48,7 @@ export const CheckPerfAdvisorRegistration = ({
       enabled: isNonEmptyString(paUuid) && isNonEmptyString(universeUuid)
     }
   );
-  // With collection OFF there is no troubleshooting, but Advanced Metrics still render.
+  // With collection OFF there is no troubleshooting, but PA metrics still render.
   const registrationStatus =
     !!getUniversePaRegistrationStatus.data?.success ||
     getUniversePaRegistrationStatus.data?.mode === PaRegistrationMode.OFF;

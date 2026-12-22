@@ -98,7 +98,7 @@ public class PACollectorSync {
   private final MetricService metricService;
 
   /**
-   * OFF registrations still to delete since Advanced Metrics was turned off. Set at boot so a
+   * OFF registrations still to delete since PA metrics were turned off. Set at boot so a
    * removal cut short by a restart is finished.
    */
   private final AtomicBoolean advancedMetricsRemovalPending = new AtomicBoolean(true);
@@ -376,7 +376,7 @@ public class PACollectorSync {
 
   /**
    * Registers every universe Perf Advisor doesn't know about with the embedded collector in {@link
-   * PaRegistrationMode#OFF}, so Advanced Metrics works without collection. Not a task: nothing
+   * PaRegistrationMode#OFF}, so PA metrics work without collection. Not a task: nothing
    * about the universe changes. A universe a task holds is registered on the first tick after it.
    */
   private void registerForAdvancedMetrics(Customer customer) {
@@ -403,10 +403,10 @@ public class PACollectorSync {
             universeUuid,
             u -> u.getUniverseDetails().setPaCollectorUuid(collector.getUuid()),
             false);
-        log.info("Registered universe {} with PA Collector for Advanced Metrics", universeUuid);
+        log.info("Registered universe {} with PA Collector for PA metrics", universeUuid);
       } catch (Exception e) {
         log.warn(
-            "Failed to register universe {} with PA Collector for Advanced Metrics: {}",
+            "Failed to register universe {} with PA Collector for PA metrics: {}",
             universeUuid,
             e.getMessage());
       } finally {
@@ -433,7 +433,7 @@ public class PACollectorSync {
   /**
    * Deletes every {@link PaRegistrationMode#OFF} registration from the embedded collectors, on the
    * scheduler's thread, retrying each tick until no universe is left behind a task. Run when
-   * Advanced Metrics is turned off, which is also what to do before rolling YBA back to a version
+   * PA metrics are turned off, which is also what to do before rolling YBA back to a version
    * that would read OFF universes as BASIC.
    */
   public void removeAdvancedMetricsNow() {
@@ -481,7 +481,7 @@ public class PACollectorSync {
         Universe.saveDetails(
             universeUuid, u -> u.getUniverseDetails().setPaCollectorUuid(null), false);
       }
-      log.info("Removed universe {} from PA Collector: Advanced Metrics is off", universeUuid);
+      log.info("Removed universe {} from PA Collector: PA metrics are off", universeUuid);
       return true;
     } catch (Exception e) {
       log.warn("Failed to remove universe {} from PA Collector: {}", universeUuid, e.getMessage());

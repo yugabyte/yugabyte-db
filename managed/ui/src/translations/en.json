@@ -1357,6 +1357,7 @@
         "databasesShort": "DBs",
         "classicMetrics": "Metrics",
         "advancedMetrics": "Advanced Metrics",
+        "metricsUnregistered": "Metrics show here once YBA registers this universe with Perf Advisor: usually within a minute, or when a running task ends. A paused universe is registered when it resumes.",
         "new": "New",
         "metricsHeader": {
           "currentTimestamp": "Current Timestamp:",

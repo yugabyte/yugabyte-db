@@ -23,8 +23,8 @@ export const PerfAdvisorTabs = ({
   const { t } = useTranslation();
 
   // In online mode this collector scrapes the universe but keeps nothing - every view below reads
-  // local data, so they would all render empty. Say where the data went instead. Advanced Metrics
-  // reads YBA's Prometheus, so it still renders.
+  // local data, so they would all render empty. Say where the data went instead. PA metrics
+  // read YBA's Prometheus, so they still render.
   const isAdvancedMetrics =
     getMonitoringNav(window.location.pathname).metricsSubTab === MetricsSubTab.ADVANCED;
   if (registrationMode === PaRegistrationMode.ONLINE && !isAdvancedMetrics) {

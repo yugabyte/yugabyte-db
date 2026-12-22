@@ -22,7 +22,7 @@ import QueriesIcon from '@app/redesign/assets/monitoring/queries-nav.svg';
 import ClusterLoadIcon from '@app/redesign/assets/monitoring/cluster-load-nav.svg';
 import DatabasesIcon from '@app/redesign/assets/monitoring/databases-nav.svg';
 
-const { Box } = mui;
+const { Box, Typography } = mui;
 
 const ITEM_ICONS: Record<MonitoringItem, ReactNode> = {
   [MonitoringItem.METRICS]: <MetricsIcon />,
@@ -64,7 +64,8 @@ interface MonitoringTabProps {
   showClassicMetrics: boolean;
   showQueries: boolean;
   showAdvancedMetrics: boolean;
-  preferAdvancedMetrics: boolean;
+  // Undefined until the runtime flags load.
+  replaceClassicMetrics?: boolean;
   showClusterLoad: boolean;
   showDatabases: boolean;
   registrationMode?: PaRegistrationMode;
@@ -79,7 +80,7 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
   showClassicMetrics,
   showQueries,
   showAdvancedMetrics,
-  preferAdvancedMetrics,
+  replaceClassicMetrics,
   showClusterLoad,
   showDatabases,
   registrationMode,
@@ -144,11 +145,8 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
     (useSettled ? settled.showDatabases : showDatabases) && !!showDatabasesView;
   const paRegistrationMode = useSettled ? settled.registrationMode : registrationMode;
 
-  // Advanced Metrics replaces Classic when preferred. Classic stays as the fallback for a universe
-  // Advanced Metrics can't show, but isn't offered while that is still loading.
-  const hideClassicMetrics = preferAdvancedMetrics && (showPaAdvancedMetrics || isPaPending);
   const metricsSubTabs: MetricsSubTab[] = [
-    ...(showClassicMetrics && !hideClassicMetrics ? [MetricsSubTab.CLASSIC] : []),
+    ...(showClassicMetrics && replaceClassicMetrics === false ? [MetricsSubTab.CLASSIC] : []),
     ...(showPaAdvancedMetrics ? [MetricsSubTab.ADVANCED] : [])
   ];
   const items: MonitoringItem[] = [
@@ -224,13 +222,24 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
       return <YBLoading />;
     }
     if (item === MonitoringItem.METRICS) {
-      return metricsSubTab === MetricsSubTab.CLASSIC ? (
-        <MetricsContainerWidthContext.Provider value={metricsContainerWidth}>
-          {classicMetrics}
-        </MetricsContainerWidthContext.Provider>
-      ) : (
-        perfAdvisorView
-      );
+      if (metricsSubTab === MetricsSubTab.CLASSIC) {
+        return (
+          <MetricsContainerWidthContext.Provider value={metricsContainerWidth}>
+            {classicMetrics}
+          </MetricsContainerWidthContext.Provider>
+        );
+      }
+      // YBA registers every running universe with Perf Advisor on its next sync.
+      if (replaceClassicMetrics && !paRegistrationMode) {
+        return isPaPending ? (
+          <YBLoading />
+        ) : (
+          <Typography variant="body2" data-testid="MonitoringTab-metrics-unregistered">
+            {t('metricsUnregistered')}
+          </Typography>
+        );
+      }
+      return perfAdvisorView;
     }
     if (item === MonitoringItem.QUERIES) {
       return queries;

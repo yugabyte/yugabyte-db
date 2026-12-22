@@ -17,7 +17,7 @@ interface PerfAdvisorUniverseListProps {
   isEmbeddedPAEnabled: boolean;
 }
 
-// OFF universes are registered automatically for Advanced Metrics, and the backend leaves them out.
+// OFF universes are registered automatically for PA metrics, and the backend leaves them out.
 type ListedRegistrationMode = Exclude<PaRegistrationMode, PaRegistrationMode.OFF>;
 
 interface PaUniverseInfo {

@@ -41,7 +41,7 @@ public class UnregisterUniverseFromPaCollector extends UniverseTaskBase {
   }
 
   public static class Params extends UniverseTaskParams {
-    // Set when the user disables PA: with Advanced Metrics on, collection is switched OFF instead.
+    // Set when the user disables PA: with PA metrics on, collection is switched OFF instead.
     public boolean keepForAdvancedMetrics;
   }
 
@@ -115,7 +115,7 @@ public class UnregisterUniverseFromPaCollector extends UniverseTaskBase {
     }
   }
 
-  /** Whether to switch collection OFF rather than delete, so Advanced Metrics keep working. */
+  /** Whether to switch collection OFF rather than delete, so PA metrics keep working. */
   private boolean keepsAdvancedMetrics(PACollector collector, Universe universe) {
     return taskParams().keepForAdvancedMetrics
         && collector.isEmbedded()
