@@ -224,7 +224,7 @@ In versions before v2026.2, table-level locks and transactional DDL are disabled
 | Case | Before v2026.2 | v2026.2 and later |
 | :--- | :--- | :--- |
 | `LOCK TABLE` | Supports only `ACCESS SHARE` mode. | Supports all lock modes, across the cluster. |
-| DML and DDL on the same table | The DDL proceeds. Transactions using the table can fail with a catalog or schema version mismatch error and must be retried. | The DDL waits for transactions using the table, and later statements wait for the DDL. |
+| DML and DDL on the same table | The DDL proceeds. Open transactions that have written to the table can be aborted, and others using it can fail with a catalog or schema version mismatch error. Failed transactions must be retried. | The DDL waits for transactions using the table, and later statements wait for the DDL. |
 | Two DDLs in the same database | One fails with a conflict error, and it is not always the one that started second. | The second waits for the first, then runs. |
 | DDL inside `BEGIN` ... `COMMIT` | The DDL commits on its own, immediately. `ROLLBACK` does not undo it. | The DDL is part of the transaction. `ROLLBACK` and `ROLLBACK TO SAVEPOINT` undo it. |
 | `ALTER ROLE` that does more than set a password, such as setting `VALID UNTIL` | Open transactions fail in every database. | Open transactions continue. |
