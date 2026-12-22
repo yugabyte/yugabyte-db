@@ -611,6 +611,8 @@ Result<std::unique_ptr<XClusterCreateStreamsContext>> XClusterSourceManager::Cre
       automatic_ddl_mode && FLAGS_xcluster_enable_target_applied_filter &&
       FLAGS_xcluster_enable_index_backfill_replication;
 
+  // Streams come back in StreamId order. The first table_ids.size() are the table streams, the
+  // rest are the WAL anchor streams, one per table in the same order.
   create_context->streams_ =
       catalog_manager_.InitNewXReplStreams(table_ids.size() * (create_wal_anchors ? 2 : 1));
   for (size_t i = 0; i < create_context->streams_.size(); ++i) {
