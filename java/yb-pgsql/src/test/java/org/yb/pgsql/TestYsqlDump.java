@@ -438,7 +438,7 @@ public class TestYsqlDump extends BasePgSQLTest {
     }
 
     File ysqlDumpAllExec = new File(PgRegressBuilder.getPgBinDir(), "ysql_dumpall");
-    File dumpFile = new File(TestUtils.getClassResourceDir(getClass()),
+    File dumpFile = new File(PgRegressBuilder.PG_REGRESS_DIR,
         "results/yb.orig.ysql_dumpall_binary_upgrade_roles.out");
     dumpFile.getParentFile().mkdirs();
     ProcessUtil.executeSimple(Arrays.asList(
@@ -539,7 +539,7 @@ public class TestYsqlDump extends BasePgSQLTest {
     restartCluster();
 
     File ysqlDumpAllExec = new File(PgRegressBuilder.getPgBinDir(), "ysql_dumpall");
-    File dumpFile = new File(TestUtils.getClassResourceDir(getClass()),
+    File dumpFile = new File(PgRegressBuilder.PG_REGRESS_DIR,
         "results/yb.orig.ysql_dumpall_binary_upgrade_role_defaults.out");
     dumpFile.getParentFile().mkdirs();
     ProcessUtil.executeSimple(Arrays.asList(
