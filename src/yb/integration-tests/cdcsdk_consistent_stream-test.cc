@@ -21,6 +21,7 @@
 #include "yb/util/countdown_latch.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/sync_point.h"
+#include "yb/util/test_thread_holder.h"
 
 namespace yb {
 namespace cdc {
@@ -1361,7 +1362,11 @@ TEST_F(CDCSDKConsistentStreamTest, TestGetChangesDoesNotSpinAndMakesProgressOnPe
   CountDownLatch commit_held(1), release_commit(1);
   std::atomic<bool> hold_commit{true};
   std::atomic<int64_t> commit_index_reads{0};
-  SyncPointScope sync_point;
+  auto* sync_point = SyncPoint::GetInstance();
+  auto sync_point_cleanup = ScopeExit([sync_point] {
+    sync_point->DisableProcessing();
+    sync_point->ClearAllCallBacks();
+  });
   sync_point->SetCallBack("RaftConsensus::UpdateMajorityReplicated::Start", [&](void* arg) {
     if (*static_cast<TabletId*>(arg) == tablet_id && hold_commit.exchange(false)) {
       commit_held.CountDown();
@@ -1431,7 +1436,11 @@ TEST_F(CDCSDKConsistentStreamTest, TestGetChangesDoesNotSpinOnClosedSegmentPendi
   CountDownLatch commit_held(1), release_commit(1);
   std::atomic<bool> hold_commit{true};
   std::atomic<int64_t> commit_index_reads{0};
-  SyncPointScope sync_point;
+  auto* sync_point = SyncPoint::GetInstance();
+  auto sync_point_cleanup = ScopeExit([sync_point] {
+    sync_point->DisableProcessing();
+    sync_point->ClearAllCallBacks();
+  });
   sync_point->SetCallBack("RaftConsensus::UpdateMajorityReplicated::Start", [&](void* arg) {
     if (*static_cast<TabletId*>(arg) == tablet_id && hold_commit.exchange(false)) {
       commit_held.CountDown();
@@ -1497,7 +1506,11 @@ TEST_F(CDCSDKConsistentStreamTest, TestGetChangesDoesNotChaseNewCommits) {
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
   std::atomic<bool> write_on_read{true};
   int next_row = kNumRows;
-  SyncPointScope sync_point;
+  auto* sync_point = SyncPoint::GetInstance();
+  auto sync_point_cleanup = ScopeExit([sync_point] {
+    sync_point->DisableProcessing();
+    sync_point->ClearAllCallBacks();
+  });
   sync_point->SetCallBack(
       "PeerMessageQueue::GetCommittedAndMajorityReplicatedIndex", [&](void* arg) {
         if (*static_cast<TabletId*>(arg) == tablet_id && write_on_read) {
