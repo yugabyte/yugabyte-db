@@ -809,6 +809,10 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
     // Start a master process.
     createStartMasterProcessTasks(nodeSet);
 
+    if (isRollbackSupported()) {
+      // A rollback doesn't change master Raft membership.
+      createMarkRollbackUnsafeTaskOnce();
+    }
     // Add master to the quorum.
     createChangeConfigTasks(currentNode, true /* isAdd */, SubTaskGroupType.ConfigureUniverse);
 

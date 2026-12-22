@@ -15,6 +15,8 @@ import static com.yugabyte.yw.common.Util.areMastersUnderReplicated;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
+import com.yugabyte.yw.commissioner.ITask.Abortable;
+import com.yugabyte.yw.commissioner.ITask.CanRollback;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
@@ -33,13 +35,16 @@ import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
+import play.libs.Json;
 
 /**
  * Class contains the tasks to start a node in a given universe. It starts the tserver process and
  * the master process if needed.
  */
 @Slf4j
+@Abortable
 @Retryable
+@CanRollback
 public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
 
   @Inject
@@ -93,6 +98,33 @@ public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
     if (startsMaster(universe, currentNode) && checksUniverseKeyOnThisTry(universe)) {
       createCheckUniverseKeyInKmsTask(universe);
     }
+  }
+
+  /** The params are a copy of the universe plus a node name, so mark the change on that node. */
+  @Override
+  protected UniverseDefinitionTaskParams getTargetUniverseDetails() {
+    Universe universe = getUniverse();
+    NodeDetails currentNode = universe.getNode(taskParams().nodeName);
+    boolean startMaster = startsMaster(universe, currentNode);
+    boolean startTserver = startsTserver(universe, currentNode);
+    UniverseDefinitionTaskParams target =
+        Json.fromJson(
+            Json.toJson(universe.getUniverseDetails()), UniverseDefinitionTaskParams.class);
+    for (NodeDetails node : target.nodeDetailsSet) {
+      if (taskParams().nodeName.equals(node.getNodeName())) {
+        node.state = NodeState.Live;
+        node.isMaster = startMaster;
+        node.isTserver = startTserver;
+        node.masterState = null;
+      }
+    }
+    target.updateInProgress = false;
+    return target;
+  }
+
+  private static boolean startsTserver(Universe universe, NodeDetails currentNode) {
+    return !universe.getCluster(currentNode.placementUuid).userIntent.dedicatedNodes
+        || currentNode.dedicatedTo == ServerType.TSERVER;
   }
 
   /** Whether starting the node starts a master on it. */
@@ -158,8 +190,7 @@ public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
           .setSubTaskGroupType(SubTaskGroupType.StartingNodeProcesses);
 
       boolean startMaster = startsMaster(universe, currentNode);
-      boolean startTserver =
-          !cluster.userIntent.dedicatedNodes || currentNode.dedicatedTo == ServerType.TSERVER;
+      boolean startTserver = startsTserver(universe, currentNode);
 
       final Set<NodeDetails> nodeCollection = ImmutableSet.of(currentNode);
 

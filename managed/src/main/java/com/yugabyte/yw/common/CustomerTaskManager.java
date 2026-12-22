@@ -1089,6 +1089,7 @@ public class CustomerTaskManager {
         break;
       case AddNodeToUniverse:
       case RollbackAddNodeToUniverse:
+      case RollbackStartNodeInUniverse:
       case RemoveNodeFromUniverse:
       case DeleteNodeFromUniverse:
       case ReleaseInstanceFromUniverse:

@@ -247,6 +247,7 @@ export const EDIT_ROLLBACK_TASK_TYPES = [
   'RollbackEditUniverse',
   'RollbackEditKubernetesUniverse',
   'RollbackAddNodeToUniverse',
+  'RollbackStartNodeInUniverse',
   'RollbackResizeNode'
 ];
 
