@@ -85,6 +85,7 @@ In YugabyteDB, `CREATE INDEX` builds the index online by default, without the `C
 ```output
 NOTICE:  making create index for table "foo" nonconcurrent
 DETAIL:  Create index in transaction block cannot be concurrent.
+HINT:  Consider running it outside of a transaction block. See https://github.com/yugabyte/yugabyte-db/issues/6240.
 ```
 
 ### Avoid long waits
