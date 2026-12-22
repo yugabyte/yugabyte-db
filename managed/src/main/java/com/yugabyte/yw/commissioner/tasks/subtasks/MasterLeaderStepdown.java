@@ -17,6 +17,7 @@ import com.google.common.net.HostAndPort;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.forms.UniverseTaskParams;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
@@ -33,6 +34,7 @@ import org.yb.client.YBClientApi;
 public class MasterLeaderStepdown extends UniverseTaskBase {
 
   private static final long WAIT_FOR_LEADER_STEPDOWN_TIMEOUT_MS = TimeUnit.MINUTES.toMillis(5);
+  private static final long FIND_LEADER_TIMEOUT_MS = TimeUnit.MINUTES.toMillis(1);
   private static final long DELAY_BETWEEN_RETRIES = TimeUnit.SECONDS.toMillis(20);
   private static final long WAIT_FOR_MASTER_LEADER_TIMEOUT_MS = TimeUnit.MINUTES.toMillis(1);
 
@@ -43,7 +45,7 @@ public class MasterLeaderStepdown extends UniverseTaskBase {
 
   public static class Params extends UniverseTaskParams {
     // When set, step down only while the master on this node is the leader, and succeed once it is
-    // not. When null, step down whichever master leads.
+    // not, or when no leader can be found. When null, step down whichever master leads.
     @Nullable public String nodeName;
   }
 
@@ -63,15 +65,43 @@ public class MasterLeaderStepdown extends UniverseTaskBase {
     String nodeName = taskParams().nodeName;
 
     try (YBClientApi client = ybService.getUniverseClient(universe)) {
+      if (nodeName != null && !findLeader(client)) {
+        // There is no leader to step down, and restarting the node may be what brings one back.
+        log.warn("No master leader found, continuing without a stepdown for {}", nodeName);
+        return;
+      }
       Supplier<Boolean> attempt =
           nodeName == null ? stepDownLeader(client) : stepDownLeaderOn(client, universe, nodeName);
       if (!doWithConstTimeout(
           DELAY_BETWEEN_RETRIES, WAIT_FOR_LEADER_STEPDOWN_TIMEOUT_MS, attempt)) {
-        throw new PlatformServiceException(INTERNAL_SERVER_ERROR, "Failed to do leader stepdown");
+        throw new PlatformServiceException(
+            INTERNAL_SERVER_ERROR,
+            nodeName == null
+                ? "Failed to do leader stepdown"
+                : String.format(
+                    "Failed to move master leadership off node %s. To continue without moving it,"
+                        + " set the runtime config %s to false for this universe and retry this"
+                        + " operation.",
+                    nodeName, UniverseConfKeys.ybUpgradeStepDownMasterLeader.getKey()));
       }
     } catch (Exception e) {
       Throwables.propagate(e);
     }
+  }
+
+  /** Waits long enough for an election to finish. */
+  private boolean findLeader(YBClientApi client) {
+    return doWithConstTimeout(
+        DELAY_BETWEEN_RETRIES,
+        FIND_LEADER_TIMEOUT_MS,
+        () -> {
+          try {
+            return client.getLeaderMasterHostAndPort() != null;
+          } catch (Exception e) {
+            log.error("Received exception while looking for the master leader", e);
+            return false;
+          }
+        });
   }
 
   /** Steps down whichever master leads, until the leader changes. */
@@ -95,8 +125,9 @@ public class MasterLeaderStepdown extends UniverseTaskBase {
       YBClientApi client, Universe universe, String nodeName) {
     NodeDetails node = universe.getNode(nodeName);
     if (node == null) {
-      // A master pod added by the same edit has no node yet, so it is not the leader.
-      log.info("Node {} is not in the universe, no stepdown needed", nodeName);
+      // Unexpected: pods are recorded as universe nodes before a roll. Without the node there is no
+      // address to compare the leader with.
+      log.warn("Node {} is not in the universe, continuing without a stepdown", nodeName);
       return () -> true;
     }
     // A null IP would match no leader and silently skip the stepdown.
