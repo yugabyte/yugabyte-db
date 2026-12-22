@@ -72,6 +72,7 @@ typedef enum
 #include "catalog/yb_password_history.h"
 #include "commands/extension.h"
 #include "commands/yb_profile.h"
+#include "common/pg_yb_conn_mgr_protocol.h"
 #include "pg_yb_utils.h"
 #include "yb/yql/pggate/ybc_gflags.h"
 #include <assert.h>
@@ -1395,6 +1396,10 @@ AlterRole(ParseState *pstate, AlterRoleStmt *stmt)
 
 	if (yb_update_authid)
 		CatalogTupleUpdate(pg_authid_rel, &tuple->t_self, new_tuple);
+
+	/* YB: Superusers are exempt from the limits, so report both changes. */
+	if (dconnlimit || dissuper)
+		YbTrackAlteredConnLimit(YB_OID_PKT_ROLE_CONN_LIMIT, roleid);
 
 	InvokeObjectPostAlterHook(AuthIdRelationId, roleid, 0);
 

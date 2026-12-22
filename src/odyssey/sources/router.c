@@ -1645,6 +1645,28 @@ void yb_signal_all_routes(od_router_t *router, od_route_t *detached_route,
     od_router_unlock(router);
 }
 
+/*
+ * YB: Wakes every client waiting for a backend to look at the connection
+ * limits again. yb_signal_all_routes wakes one client per route, which matches
+ * the one backend a detach frees, but a raised limit can admit several.
+ */
+void yb_wake_waiting_clients(od_router_t *router)
+{
+	od_list_t *i;
+
+	od_router_lock(router);
+	od_list_foreach(&router->route_pool.list, i)
+	{
+		od_route_t *route = od_container_of(i, od_route_t, link);
+
+		od_route_lock(route);
+		for (int n = route->client_pool.count_queue; n > 0; n--)
+			od_route_signal(route);
+		od_route_unlock(route);
+	}
+	od_router_unlock(router);
+}
+
 void od_router_detach(od_router_t *router, od_client_t *client)
 {
 	(void)router;

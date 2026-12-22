@@ -92,6 +92,7 @@
 /* YB includes */
 #include "commands/yb_cmds.h"
 #include "common/pg_yb_common.h"
+#include "common/pg_yb_conn_mgr_protocol.h"
 #include "yb/yql/pggate/ybc_gflags.h"
 #include "yb_ysql_conn_mgr_helper.h"
 
@@ -2960,6 +2961,10 @@ AlterDatabase(ParseState *pstate, AlterDatabaseStmt *stmt, bool isTopLevel)
 								 new_record_nulls, new_record_repl);
 	CatalogTupleUpdate(rel, &tuple->t_self, newtuple);
 	UnlockTuple(rel, &tuple->t_self, InplaceUpdateTupleLock);
+
+	/* YB */
+	if (dconnlimit)
+		YbTrackAlteredConnLimit(YB_OID_PKT_DB_CONN_LIMIT, dboid);
 
 	InvokeObjectPostAlterHook(DatabaseRelationId, dboid, 0);
 

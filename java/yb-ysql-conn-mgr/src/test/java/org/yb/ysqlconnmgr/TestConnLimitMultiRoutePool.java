@@ -217,6 +217,41 @@ public class TestConnLimitMultiRoutePool extends BaseYsqlConnMgr {
     // and both start one; Postgres refuses the extra start and the client is retried.
   }
 
+  // Clients waiting at a full limit start backends as soon as an ALTER through Connection Manager
+  // raises it, although no backend is released and nobody logs in.
+  @Test
+  public void testRaisedLimitAdmitsWaitingClients() throws Exception {
+    execDirect("CREATE ROLE mrp_raise_role LOGIN");
+    execDirect("CREATE DATABASE mrp_raise_db CONNECTION LIMIT " + LIMIT);
+
+    List<Connection> conns = connectAll(LIMIT, "mrp_raise_db", "mrp_raise_role");
+    CountDownLatch release = new CountDownLatch(1);
+    AtomicReference<Exception> error = new AtomicReference<>();
+    List<Thread> threads = new ArrayList<>();
+    try (Connection admin = getConnectionBuilder()
+             .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+             .connect();
+         Statement stmt = admin.createStatement()) {
+      threads.addAll(holdTransactions(conns.subList(0, 1), release, error));
+      waitForBackends("mrp_raise_db", "mrp_raise_role", 1);
+      stmt.execute("ALTER DATABASE mrp_raise_db CONNECTION LIMIT 1");
+
+      threads.addAll(holdTransactions(conns.subList(1, LIMIT), release, error));
+      BasePgSQLTest.waitForStatsToGetUpdated();
+      assertEquals(1, getTotalPhysicalConnections("mrp_raise_db", "mrp_raise_role", 0));
+
+      stmt.execute("ALTER DATABASE mrp_raise_db CONNECTION LIMIT " + LIMIT);
+      waitForBackends("mrp_raise_db", "mrp_raise_role", LIMIT);
+    } finally {
+      release.countDown();
+      for (Thread t : threads)
+        t.join();
+      closeAll(conns);
+    }
+    if (error.get() != null)
+      throw error.get();
+  }
+
   // Superusers aren't held to a database limit, as in Postgres: ten superuser clients holding
   // transactions open at a limit of 4 get ten backends.
   @Test
