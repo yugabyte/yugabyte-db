@@ -28,12 +28,14 @@
 #include "postgres_fe.h"
 
 #include <limits.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef HAVE_SYS_PRCTL_H
 #include <sys/prctl.h>
 #endif
+#include <unistd.h>
 
 #include "common/pg_yb_common.h"
 #include "utils/elog.h"
@@ -310,6 +312,11 @@ YBSetParentDeathSignal()
 {
 #ifdef HAVE_SYS_PRCTL_H
 	char	   *pdeathsig_str = getenv("YB_PG_PDEATHSIG");
+	char	   *parent_pid_str = getenv("YB_PG_PDEATHSIG_PARENT_PID");
+	long int	parent_pid = parent_pid_str ? atol(parent_pid_str) : 0;
+
+	/* Only meant for the direct child of the process that set it. */
+	unsetenv("YB_PG_PDEATHSIG_PARENT_PID");
 
 	if (pdeathsig_str)
 	{
@@ -325,6 +332,13 @@ YBSetParentDeathSignal()
 				 * portable ways to prevent orphans when parent is killed.
 				 */
 				prctl(PR_SET_PDEATHSIG, pdeathsig);
+
+				/*
+				 * The parent may have died before prctl, in which case no
+				 * signal comes.
+				 */
+				if (parent_pid > 0 && getppid() != parent_pid)
+					kill(getpid(), pdeathsig);
 			}
 			else
 			{
