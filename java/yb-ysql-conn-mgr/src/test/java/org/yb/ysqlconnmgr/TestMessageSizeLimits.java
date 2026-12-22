@@ -14,6 +14,7 @@
 package org.yb.ysqlconnmgr;
 
 import static org.yb.AssertionWrappers.assertEquals;
+import static org.yb.AssertionWrappers.assertTrue;
 import static org.yb.AssertionWrappers.fail;
 
 import java.io.DataInputStream;
@@ -29,7 +30,9 @@ import java.sql.Statement;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -159,6 +162,72 @@ public class TestMessageSizeLimits extends BaseYsqlConnMgr {
     }
   }
 
+  // The client's own startup packet is within Postgres' 10000 byte limit, but the parameters
+  // the connection manager adds push what it sends to Postgres over it. That used to close the
+  // connection without a reply.
+  @Test
+  public void testStartupPacketOverPostgresLimitAfterConnMgrParams() throws Exception {
+    markClusterNeedsRecreation();
+    for (boolean useAuthBackend : new boolean[] {false, true}) {
+      LOG.info("Running with ysql_conn_mgr_use_auth_backend={}", useAuthBackend);
+      Map<String, String> flags = new HashMap<>();
+      flags.put("ysql_conn_mgr_use_auth_backend", Boolean.toString(useAuthBackend));
+      if (!useAuthBackend) {
+        // A single control backend makes the check on it below exact.
+        flags.put("ysql_conn_mgr_control_connection_pool_size", "1");
+      }
+      restartClusterWithAdditionalFlags(Collections.emptyMap(), flags);
+
+      try (Connection bystander = connectBystander()) {
+        // Auth passthrough keeps its control backend between logins. The rejected login must
+        // leave it alone, so it stays in the pool and in sync.
+        Set<Integer> controlPidsBefore = null;
+        if (!useAuthBackend) {
+          controlPidsBefore = controlBackendPids(bystander);
+          assertEquals("Expected one control backend", 1, controlPidsBefore.size());
+        }
+
+        // The client packet is 9955 bytes without the length field (9959 with it), the
+        // connection manager adds at least its reserved parameters to that.
+        Map<String, String> params = new HashMap<>();
+        params.put("application_name", repeat('x', 9900));
+        try (Socket socket = openSocket()) {
+          DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+          DataInputStream in = new DataInputStream(socket.getInputStream());
+          out.write(PgWireProtocol.buildStartupMessage("yugabyte", "yugabyte", params));
+          out.flush();
+          PgMessage msg = PgWireProtocol.readMessage(in);
+          assertEquals("Expected an ErrorResponse, got " + msg,
+              PgWireProtocol.BE_ERROR_RESPONSE, msg.type);
+          ErrorResponse error = ErrorResponse.parse(msg.body);
+          assertEquals("FATAL", error.severity());
+          assertEquals("54000", error.sqlstate());
+          assertTrue("Unexpected error: " + error,
+              error.message().contains("startup packet too large"));
+          // That is the only error the client gets.
+          try {
+            fail("Unexpected message after the FATAL: " + PgWireProtocol.readMessage(in));
+          } catch (EOFException | SocketException expected) {
+          }
+        }
+        assertAlive(bystander);
+        if (!useAuthBackend) {
+          assertEquals("The rejected login replaced or dropped the control backend",
+              controlPidsBefore, controlBackendPids(bystander));
+        }
+
+        // A packet that still fits after the connection manager adds its parameters is fine.
+        try (Connection conn = getConnectionBuilder()
+                 .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+                 .withPassword(PASSWORD)
+                 .withApplicationName(repeat('x', 9000))
+                 .connect()) {
+          assertAlive(conn);
+        }
+      }
+    }
+  }
+
   // Sends the probe in place of the client's password/SASL response, in both auth modes; the
   // mode is not runtime settable.
   private void forEachAuthMode(byte[] probe, ResponseCheck check) throws Exception {
@@ -201,6 +270,12 @@ public class TestMessageSizeLimits extends BaseYsqlConnMgr {
     return socket;
   }
 
+  private static String repeat(char c, int count) {
+    char[] chars = new char[count];
+    Arrays.fill(chars, c);
+    return new String(chars);
+  }
+
   private static byte[] header(char type, int len, int bodyBytes) {
     ByteBuffer buf = ByteBuffer.allocate(5 + bodyBytes);
     buf.put((byte) type);
@@ -228,6 +303,20 @@ public class TestMessageSizeLimits extends BaseYsqlConnMgr {
     } catch (SocketTimeoutException e) {
       fail("The connection manager kept the connection open instead of rejecting the header");
     }
+  }
+
+  // The pids of the control backends, as Postgres sees them. The connection manager's own pool
+  // stats would still count a control backend that Postgres has already dropped.
+  private static Set<Integer> controlBackendPids(Connection conn) throws Exception {
+    Set<Integer> pids = new HashSet<>();
+    try (Statement stmt = conn.createStatement();
+         ResultSet rs = stmt.executeQuery("SELECT pid FROM pg_stat_activity "
+             + "WHERE backend_type = 'yb-conn-mgr control connection'")) {
+      while (rs.next()) {
+        pids.add(rs.getInt(1));
+      }
+    }
+    return pids;
   }
 
   // A crash of the connection manager drops every client connection on the node.
