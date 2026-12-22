@@ -22,7 +22,7 @@ from ybops.cloud.oci.command import (
 )
 from ybops.cloud.oci.errors import format_oci_error
 from ybops.cloud.oci.utils import (
-    OciCloudAdmin, OciMetadata, get_oci_config, is_local_nvme_shape,
+    OciCloudAdmin, OciMetadata, get_data_volume_letter, get_oci_config, is_local_nvme_shape,
     OCI_INSTANCE_RUNNING, OCI_INSTANCE_STOPPED, OCI_INSTANCE_STOPPING,
     OCI_INSTANCE_STARTING, OCI_INSTANCE_PROVISIONING, OCI_INSTANCE_TERMINATED,
     OCI_INSTANCE_TERMINATING, OCI_VOLUME_TYPE_STANDARD,
@@ -229,7 +229,7 @@ class OciCloud(AbstractCloud):
         count = int(getattr(args, "num_volumes", 0) or 0)
         if is_local_nvme_shape(getattr(args, "instance_type", None)):
             return ["nvme{}n1".format(i) for i in range(count)]
-        return ["sd{}".format(chr(ord('b') + i)) for i in range(count)]
+        return ["sd{}".format(get_data_volume_letter(i)) for i in range(count)]
 
     def start_instance(self, host_info, server_ports, capacity_reservation=None):
         instance_id = host_info['id']
