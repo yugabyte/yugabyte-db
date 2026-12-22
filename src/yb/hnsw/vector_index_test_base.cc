@@ -24,6 +24,8 @@
 #include "yb/util/size_literals.h"
 #include "yb/util/status_format.h"
 
+DECLARE_bool(yb_hnsw_rabitq);
+
 namespace yb::hnsw {
 
 void VectorIndexTestBase::RandomVector(Vector& out) {
@@ -51,6 +53,8 @@ std::vector<Vector> VectorIndexTestBase::RandomVectors(size_t num_vectors) {
 
 void VectorIndexTestBase::SetUp() {
   YBTest::SetUp();
+  // On by default on this branch.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_hnsw_rabitq) = false;
   rocksdb_cache_ = rocksdb::NewLRUCache(BlockCacheCapacity(), 4);;
   block_cache_ = std::make_shared<BlockCache>(
       *Env::Default(),
