@@ -608,18 +608,11 @@ std::string MakeTabletLogPrefix(
 // commit_ht - transaction commit hybrid time.
 // So frontiers should cover range of those times.
 // log_ht is invalid for an apply resumed from a state written by a version that did not store it,
-// and HybridTime::kInvalid would be the largest one, so their frontiers cover commit_ht only.
+// so their frontiers cover commit_ht only.
 void InitFrontiers(
     OpId op_id, HybridTime log_ht, HybridTime commit_ht, docdb::ConsensusFrontiers& frontiers) {
   set_op_id(op_id, &frontiers);
-  HybridTime min_ht = log_ht ? log_ht : commit_ht;
-  HybridTime max_ht = min_ht;
-  if (commit_ht) {
-    min_ht = std::min(min_ht, commit_ht);
-    max_ht = std::max(max_ht, commit_ht);
-  }
-  frontiers.Smallest().set_hybrid_time(min_ht);
-  frontiers.Largest().set_hybrid_time(max_ht);
+  SetHybridTimeRange(HybridTimeRange().Extend(log_ht).Extend(commit_ht), frontiers);
 }
 
 void InitFrontiers(const TransactionApplyData& data, docdb::ConsensusFrontiers& frontiers) {
@@ -2338,12 +2331,13 @@ Status Tablet::ApplyOperation(
   docdb::ConsensusFrontiers frontiers;
   set_op_id(skip_opid_update ? OpId() : operation.op_id(), &frontiers);
   // Index backfill and xCluster write records at hybrid times other than the Raft hybrid time.
-  // Compactions use the frontiers as bounds of record times, so they must cover them.
-  SetHybridTimeRange(
-      docdb::GetExternalHybridTimeRange(write_batch)
-          .Extend(write_hybrid_time)
-          .Extend(batch_hybrid_time),
-      frontiers);
+  // Compactions drop delete markers older than the smallest frontiers of other files, so it must
+  // not be above the record times. The largest must be the Raft hybrid time: bootstrap uses it as
+  // the last replicated one, and the Raft hybrid times of later operations must be above it.
+  auto min_ht = docdb::GetMinExternalHybridTime(write_batch);
+  min_ht.MakeAtMost(write_hybrid_time);
+  min_ht.MakeAtMost(batch_hybrid_time);
+  SetHybridTimeRange({.min = min_ht, .max = batch_hybrid_time}, frontiers);
   auto ttl = write_batch.has_ttl() ? MonoDelta::FromNanoseconds(write_batch.ttl())
                                    : dockv::ValueControlFields::kMaxTtl;
   frontiers.Largest().set_max_value_level_ttl_expiration_time(
@@ -3248,24 +3242,19 @@ Status Tablet::WritePostApplyMetadata(std::span<const PostApplyTransactionMetada
 
   OpId min_op_id = OpId::Max();
   OpId max_op_id = OpId::Min();
-  HybridTime min_ht;
-  HybridTime max_ht;
+  HybridTimeRange ht_range;
 
   for (const auto& metadata : metadatas) {
     min_op_id = std::min(min_op_id, metadata.apply_op_id);
     max_op_id = std::max(max_op_id, metadata.apply_op_id);
     DCHECK(metadata.commit_ht) << metadata.ToString();
-    for (auto ht : {metadata.commit_ht, metadata.log_ht}) {
-      min_ht.MakeAtMost(ht);
-      max_ht.MakeAtLeast(ht);
-    }
+    ht_range.Extend(metadata.commit_ht).Extend(metadata.log_ht);
   }
 
   docdb::ConsensusFrontiers frontiers;
   frontiers.Smallest().set_op_id(min_op_id);
-  frontiers.Smallest().set_hybrid_time(min_ht);
   frontiers.Largest().set_op_id(max_op_id);
-  frontiers.Largest().set_hybrid_time(max_ht);
+  SetHybridTimeRange(ht_range, frontiers);
 
   rocksdb::WriteBatch write_batch;
   docdb::PostApplyMetadataWriter writer(metadatas);
@@ -4558,8 +4547,9 @@ Result<std::shared_ptr<YBSession>> Tablet::GetSessionForVerifyOrBackfill(
     return STATUS_FORMAT(IllegalState, "Client future is not set up for $0", tablet_id());
   }
 
-  auto client = client_future_.get();
-  return client->NewSession(deadline);
+  // With a clock, writes to the index propagate it, so their Raft hybrid times are not below the
+  // backfill time that the records are written at.
+  return std::make_shared<YBSession>(client_future_.get(), deadline, clock_);
 }
 
 Status Tablet::FlushWriteIndexBatchIfRequired(
@@ -7589,7 +7579,8 @@ docdb::CompactionHybridTimeConstraints Tablet::CompactionHybridTimeConstraints(
       continue;
     }
     auto& smallest = down_cast<docdb::ConsensusFrontier&>(*file->smallest.user_frontier);
-    // Hybrid time is defined by Raft hybrid time and commit hybrid time of all records.
+    // See ConsensusFrontier for the record times that the frontiers cover. Files flushed before
+    // #39904 and files compacted from them can also have older backfill and xCluster records.
     result.input_min = std::min(result.input_min, smallest.hybrid_time());
     auto& largest = down_cast<docdb::ConsensusFrontier&>(*file->largest.user_frontier);
     result.input_max = std::max(result.input_max, largest.hybrid_time());

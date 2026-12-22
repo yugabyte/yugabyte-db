@@ -699,8 +699,8 @@ Result<bool> XClusterOutputClient::ProcessMetaOp(const cdc::CDCRecordPB& record)
 
 void XClusterOutputClient::SendNextCDCWriteToTablet(
     const std::shared_ptr<WriteRequestMsg>& write_request) {
-  // XClusterPoller updated the clock with the source clock, so the Raft hybrid time of the write is
-  // not older than its records.
+  // If the source propagated its clock, XClusterPoller updated the local one with it, so the Raft
+  // hybrid time of the write is not older than its records.
   write_request->set_propagated_hybrid_time(local_client_.Clock()->Now().ToUint64());
   LOG_SLOW_EXECUTION_EVERY_N_SECS(INFO, 1 /* n_secs */, 100 /* max_expected_millis */,
       Format("Rate limiting write request for tablet $0", write_request->tablet_id())) {

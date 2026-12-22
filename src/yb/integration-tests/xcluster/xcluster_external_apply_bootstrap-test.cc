@@ -32,6 +32,8 @@
 #include "yb/common/wire_protocol.h"
 
 #include "yb/consensus/consensus.h"
+#include "yb/consensus/log.h"
+#include "yb/consensus/raft_consensus.h"
 
 #include "yb/docdb/consensus_frontier.h"
 #include "yb/docdb/doc_read_context.h"
@@ -72,6 +74,7 @@
 #include "yb/util/result.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/status_format.h"
+#include "yb/util/strongly_typed_bool.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_thread_holder.h"
@@ -197,11 +200,11 @@ class XClusterExternalApplyBootstrapTest : public YBMiniClusterTestBase<MiniClus
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_advance_intents_flushed_op_id_to_match_regular) = false;
     // Retain no history, so the compaction cutoff is past both writes and the repack merges them.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) = 0;
-    // Single TServer, but pin everything anyway to keep the tablet leader stable.
+    // Keep the tablet leader stable.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
 
     MiniClusterOptions opts;
-    opts.num_tablet_servers = 1;
+    opts.num_tablet_servers = NumTabletServers();
     opts.num_masters = 1;
     cluster_.reset(new MiniCluster(opts));
     ASSERT_OK(cluster_->Start());
@@ -216,6 +219,10 @@ class XClusterExternalApplyBootstrapTest : public YBMiniClusterTestBase<MiniClus
     table_properties.SetTransactional(true);
     builder.SetTableProperties(table_properties);
     ASSERT_OK(table_.Create(kTableName, /* num_tablets= */ 1, client_.get(), &builder));
+  }
+
+  virtual size_t NumTabletServers() {
+    return 1;
   }
 
   void DoTearDown() override {
@@ -252,8 +259,8 @@ class XClusterExternalApplyBootstrapTest : public YBMiniClusterTestBase<MiniClus
 
   // Sends a pre-encoded external WriteRequestPB (write_batch + external_hybrid_time) through the
   // TServer Write RPC, so it goes through Raft -> WAL and is replayable on bootstrap.
-  Status SendExternalWrite(const tserver::WriteRequestPB& req) {
-    auto proxy = cluster_->mini_tablet_server(0)->server()->proxy();
+  Status SendExternalWrite(const tserver::WriteRequestPB& req, size_t tserver_idx = 0) {
+    auto proxy = cluster_->mini_tablet_server(tserver_idx)->server()->proxy();
     return LoggedWaitFor(
         [&req, &proxy]() -> Result<bool> {
           auto arena = SharedThreadSafeArena();
@@ -665,31 +672,32 @@ TEST_F(XClusterExternalApplyBootstrapTest, ExternalIntentsSurviveFrontierAdvance
 // ================================================================================================
 // A compaction drops a delete marker when nothing outside its input files can be older than the
 // marker. It takes the oldest time in each file it leaves out from that file's frontier. An
-// external write stores the source hybrid time in its keys, but its frontier holds the hybrid time
-// at which this tablet applied it. A file of external writes can therefore hold keys older than a
-// delete marker while its frontier says it is newer.
+// external write stores the source hybrid time in its keys, so its frontiers must cover that time
+// and not only the time at which this tablet applied it.
 //
 // Sequence (bidirectional replication; the target applies the source write late):
 //   1. The source writes row1 at source_ht.
 //   2. This tablet deletes row1 locally at T_d > source_ht. A flush puts the marker in file F1.
-//   3. The source write arrives. Its key carries source_ht, its frontier the apply time (> T_d).
-//      A flush puts it in file F2.
+//   3. The source write arrives. Its key carries source_ht, and it is applied after T_d. A flush
+//      puts it in file F2.
 //   4. Reads see marker@T_d over row1@source_ht, so row1 stays deleted.
-//   5. A compaction of F1 alone reads F2's frontier (> T_d), drops the marker, and row1@source_ht
-//      is visible again.
+//   5. A compaction of F1 alone must keep the marker. Before #39904, F2's frontier held only the
+//      apply time (> T_d), so the marker was dropped and row1@source_ht was visible again.
 // ================================================================================================
 class XClusterExternalWriteDeleteMarkerTest : public XClusterExternalApplyBootstrapTest {
  protected:
-  void TestOlderExternalWriteStaysDeleted(bool transactional);
-  void TestFutureSourceTimeWithinFrontier(bool transactional);
+  YB_STRONGLY_TYPED_BOOL(Transactional);
+
+  void TestOlderExternalWriteStaysDeleted(Transactional transactional);
+  void TestFutureSourceTimeWithinFrontier(Transactional transactional);
 
   // An external write of row1 at source_ht, as xCluster sends it.
   Result<tserver::WriteRequestPB> ExternalRow1Write(
-      tablet::Tablet* tablet, HybridTime source_ht, bool transactional);
+      tablet::Tablet* tablet, HybridTime source_ht, Transactional transactional);
 };
 
 Result<tserver::WriteRequestPB> XClusterExternalWriteDeleteMarkerTest::ExternalRow1Write(
-    tablet::Tablet* tablet, HybridTime source_ht, bool transactional) {
+    tablet::Tablet* tablet, HybridTime source_ht, Transactional transactional) {
   // The local delete goes through the client, which hashes the key. The injected write must use
   // the same hash to address the same row.
   QLWriteRequestPB hash_request;
@@ -730,7 +738,7 @@ Result<tserver::WriteRequestPB> XClusterExternalWriteDeleteMarkerTest::ExternalR
 }
 
 void XClusterExternalWriteDeleteMarkerTest::TestOlderExternalWriteStaysDeleted(
-    bool transactional) {
+    Transactional transactional) {
   auto peer = ASSERT_RESULT(FindLeaderPeer());
   auto tablet = ASSERT_RESULT(peer->shared_tablet());
 
@@ -773,17 +781,17 @@ void XClusterExternalWriteDeleteMarkerTest::TestOlderExternalWriteStaysDeleted(
 }
 
 TEST_F(XClusterExternalWriteDeleteMarkerTest, OlderNonTransactionalWriteStaysDeleted) {
-  TestOlderExternalWriteStaysDeleted(/* transactional = */ false);
+  TestOlderExternalWriteStaysDeleted(Transactional::kFalse);
 }
 
 TEST_F(XClusterExternalWriteDeleteMarkerTest, OlderTransactionalWriteStaysDeleted) {
-  TestOlderExternalWriteStaysDeleted(/* transactional = */ true);
+  TestOlderExternalWriteStaysDeleted(Transactional::kTrue);
 }
 
 // The source clock can be ahead of this tablet's clock, within the allowed clock skew. The
 // frontiers of the file holding a source write must still cover its source hybrid time.
 void XClusterExternalWriteDeleteMarkerTest::TestFutureSourceTimeWithinFrontier(
-    bool transactional) {
+    Transactional transactional) {
   auto peer = ASSERT_RESULT(FindLeaderPeer());
   auto tablet = ASSERT_RESULT(peer->shared_tablet());
 
@@ -805,11 +813,72 @@ void XClusterExternalWriteDeleteMarkerTest::TestFutureSourceTimeWithinFrontier(
 }
 
 TEST_F(XClusterExternalWriteDeleteMarkerTest, FutureNonTransactionalWriteWithinFrontier) {
-  TestFutureSourceTimeWithinFrontier(/* transactional = */ false);
+  TestFutureSourceTimeWithinFrontier(Transactional::kFalse);
 }
 
 TEST_F(XClusterExternalWriteDeleteMarkerTest, FutureTransactionalWriteWithinFrontier) {
-  TestFutureSourceTimeWithinFrontier(/* transactional = */ true);
+  TestFutureSourceTimeWithinFrontier(Transactional::kTrue);
+}
+
+class XClusterExternalWriteFollowerRestartTest : public XClusterExternalWriteDeleteMarkerTest {
+ protected:
+  size_t NumTabletServers() override {
+    return 3;
+  }
+};
+
+// A source of an older version does not propagate its clock, so source times can be above the Raft
+// hybrid times of the writes. Bootstrap uses the largest flushed frontier as the last replicated
+// hybrid time, and a follower crashes on an operation below it. So the frontier must not hold a
+// source time.
+TEST_F(XClusterExternalWriteFollowerRestartTest, SourceClockAheadNotPropagated) {
+  auto peer = ASSERT_RESULT(FindLeaderPeer());
+  auto tablet = ASSERT_RESULT(peer->shared_tablet());
+  size_t leader_idx = 0;
+  while (cluster_->mini_tablet_server(leader_idx)->server()->permanent_uuid() !=
+         peer->permanent_uuid()) {
+    ++leader_idx;
+  }
+  auto* follower = cluster_->mini_tablet_server((leader_idx + 1) % NumTabletServers());
+  auto leader_index = [&peer] { return peer->log()->GetLatestEntryOpId().index; };
+  auto wait_leader_progress = [&leader_index] {
+    return LoggedWaitFor(
+        [&leader_index, target = leader_index() + 10] { return leader_index() >= target; },
+        30s * kTimeMultiplier, "Leader replicates more writes");
+  };
+  auto wait_follower_applied = [follower, tablet_id = tablet->tablet_id()](int64_t index) {
+    return LoggedWaitFor([follower, &tablet_id, index]() -> Result<bool> {
+      auto follower_peer = follower->server()->tablet_manager()->LookupTablet(tablet_id);
+      if (!follower_peer) {
+        return false;
+      }
+      auto consensus = follower_peer->GetRaftConsensus();
+      return consensus.ok() && (*consensus)->GetLastAppliedOpId().index >= index;
+    }, 30s * kTimeMultiplier, "Follower applies writes");
+  };
+
+  const auto source_clock_skew = ANNOTATE_UNPROTECTED_READ(FLAGS_max_clock_skew_usec) * 4 / 5;
+  TestThreadHolder threads;
+  threads.AddThreadFunctor(
+      [this, &stop = threads.stop_flag(), tablet, leader_idx, source_clock_skew] {
+    auto* clock = cluster_->mini_tablet_server(leader_idx)->server()->Clock();
+    while (!stop.load()) {
+      auto request = ASSERT_RESULT(ExternalRow1Write(
+          tablet.get(), clock->Now().AddMicroseconds(source_clock_skew), Transactional::kFalse));
+      request.clear_propagated_hybrid_time();
+      ASSERT_OK(SendExternalWrite(request, leader_idx));
+    }
+  });
+  ASSERT_OK(wait_leader_progress());
+  ASSERT_OK(wait_follower_applied(leader_index()));
+  // Flushes the regular DB.
+  follower->Shutdown();
+  ASSERT_OK(wait_leader_progress());
+  ASSERT_OK(follower->Start());
+  ASSERT_OK(follower->WaitStarted());
+  ASSERT_OK(wait_leader_progress());
+  threads.Stop();
+  ASSERT_OK(wait_follower_applied(leader_index()));
 }
 
 }  // namespace yb

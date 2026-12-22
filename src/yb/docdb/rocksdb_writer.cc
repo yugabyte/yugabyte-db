@@ -309,15 +309,13 @@ Status TombstoneVectorReverseMappingIds(
 
 }  // namespace
 
-HybridTimeRange GetExternalHybridTimeRange(const LWKeyValueWriteBatchPB& put_batch) {
-  HybridTimeRange result;
+HybridTime GetMinExternalHybridTime(const LWKeyValueWriteBatchPB& put_batch) {
+  HybridTime result;
   for (const auto& kv_pair : put_batch.write_pairs()) {
-    if (kv_pair.has_external_hybrid_time()) {
-      result.Extend(HybridTime(kv_pair.external_hybrid_time()));
-    }
+    result.MakeAtMost(RecordHybridTime(kv_pair, HybridTime::kInvalid));
   }
   for (const auto& apply : put_batch.apply_external_transactions()) {
-    result.Extend(HybridTime(apply.commit_hybrid_time()));
+    result.MakeAtMost(HybridTime(apply.commit_hybrid_time()));
   }
   return result;
 }

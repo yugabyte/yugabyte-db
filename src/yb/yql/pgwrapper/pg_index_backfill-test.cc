@@ -5297,19 +5297,19 @@ TEST_F(PgIndexBackfillRPCWorkersUsageTest, YB_DISABLE_TEST_IN_SANITIZERS(RPCWork
 
 // A compaction drops a delete marker when nothing outside its input files can be older than the
 // marker. It takes the oldest time in each file it leaves out from that file's frontier. A backfill
-// write stores the backfill read time in its index key, but its frontier holds the hybrid time at
-// which the index tablet applied it. A file of backfilled entries can therefore hold keys older
-// than a delete marker while its frontier says it is newer.
+// write stores the backfill read time in its index key, so its frontiers must cover that time and
+// not only the time at which the index tablet applied it.
 //
 // Sequence:
 //   1. The backfill picks read time T_r and is blocked before it writes.
 //   2. A DELETE at T_d > T_r writes a delete marker for the row's index entry. A flush puts it in
 //      file F1.
-//   3. The backfill writes the entry at T_r. Its frontier holds the apply time (> T_d). A flush
-//      puts it in file F2.
+//   3. The backfill writes the entry at T_r, and it is applied after T_d. A flush puts it in file
+//      F2.
 //   4. Index reads see marker@T_d over entry@T_r, so the deleted row is not in the index.
-//   5. After the backfill, a compaction of F1 alone reads F2's frontier (> T_d), drops the marker,
-//      and the entry for the deleted row is visible again.
+//   5. After the backfill, a compaction of F1 alone must keep the marker. Before #39904, F2's
+//      frontier held only the apply time (> T_d), so the marker was dropped and the entry for the
+//      deleted row was visible again.
 class PgIndexBackfillDeleteMarkerTest : public PgMiniTestBase {
  protected:
   void OverrideMiniClusterOptions(MiniClusterOptions* options) override {
@@ -5391,8 +5391,7 @@ TEST_F(PgIndexBackfillDeleteMarkerTest, DeletedRowStaysOutOfIndexAfterPartialCom
   ASSERT_OK(conn.Execute("SET enable_indexscan = off"));
   ASSERT_OK(conn.Execute("SET enable_bitmapscan = off"));
   const auto query = Format("SELECT COUNT(*) FROM $0 WHERE j = 10", kTableName);
-  ASSERT_STR_CONTAINS(
-      ASSERT_RESULT(conn.FetchAllAsString("EXPLAIN (COSTS OFF) " + query)), "Index Only Scan");
+  ASSERT_TRUE(ASSERT_RESULT(conn.HasScanType(query, "Index Only")));
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>(query)), 0)
       << "Test setup invalid: the delete marker must hide the backfilled entry";
 
