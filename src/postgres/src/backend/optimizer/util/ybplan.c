@@ -400,6 +400,9 @@ typedef enum YbFilterStage
  * pushed down. So a pushable clause can land in local_quals, and a clause the
  * index covers can land in rel_remote_quals.
  *
+ * Callers that build plan quals must pass the list sorted by
+ * order_qual_clauses; only group membership is independent of the input order.
+ *
  * Note - If you are modifying this function, consider changing
  * function yb_extract_pushdown_clauses_from_index_predicate as well.
  */
@@ -514,10 +517,13 @@ yb_extract_pushdown_quals(List *restrictinfo_list,
 
 		if (!ri->leakproof)
 		{
-			for (int g = stage + 1; g < YB_NUM_FILTER_STAGES; g++)
+			for (int s = YB_NUM_FILTER_STAGES - 1; s > stage; s--)
 			{
-				if (min_security[g] < ri->security_level)
-					stage = g;
+				if (min_security[s] < ri->security_level)
+				{
+					stage = s;
+					break;
+				}
 			}
 		}
 
