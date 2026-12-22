@@ -99,7 +99,7 @@ SET lock_timeout = '5s';
 ALTER TABLE orders ADD COLUMN note text;
 ```
 
-If the lock isn't acquired in time, the statement fails and you can retry it:
+If the lock isn't acquired in time, the statement fails with SQLSTATE `55P03`, and you can retry it:
 
 ```output
 ERROR:  canceling statement due to lock timeout
@@ -115,7 +115,12 @@ Other recommendations:
 
 ### Deadlocks
 
-If two transactions each hold a lock that the other needs, YugabyteDB detects the deadlock and aborts one of them. The aborted transaction reports an error that includes `aborted due to a deadlock`. Roll it back and retry.
+If two transactions each hold a lock that the other needs, YugabyteDB detects the deadlock and aborts one of them. Roll back the aborted transaction and retry it.
+
+The error depends on the locks involved:
+
+- Only table-level locks: the message includes `aborted due to a deadlock`, with SQLSTATE `XX000`. Check the message as well as the code, because `XX000` is also used for other internal errors.
+- Any other combination, such as row locks, or a row lock and a table-level lock: the message is `deadlock detected`, with SQLSTATE `40P01`.
 
 ### See what is waiting
 
