@@ -172,8 +172,9 @@ public class FailoverDrConfig extends EditDrConfig {
               // roll back the DDLs that an automatic mode target has already replayed. A safetime
               // read here can thus be older than such a DDL, and restoring to it keeps the DDL
               // but drops its data. So the safetime to restore to is read by a subtask that runs
-              // after the replication is paused. The master answers the pause RPC after the
-              // pollers stop, and recomputes the safetime on each read.
+              // after the replication is paused. That subtask also waits for the pollers to stop,
+              // because a pause RPC that follows one that timed out returns before they do. The
+              // master recomputes the safetime on each read.
               createFetchXClusterSafetimeTask(
                       currentXClusterConfig,
                       namespaces.stream()

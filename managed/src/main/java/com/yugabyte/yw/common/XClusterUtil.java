@@ -32,6 +32,13 @@ public class XClusterUtil {
   public static final String MINIMUM_VERSION_MATVIEW_XCLUSTER_SUPPORT_STABLE = "2025.2.1.0-b124";
   public static final String MINIMUM_VERSION_MATVIEW_XCLUSTER_SUPPORT_PREVIEW = "2.29.0.0-b400";
 
+  // Starting from these versions, the master waits for the pollers to stop when it pauses a
+  // replication group, and GetReplicationStatus reports a stopped poller as REPLICATION_PAUSED.
+  public static final String MINIMUM_VERSION_REPLICATION_PAUSED_STATUS_SUPPORT_STABLE =
+      "2024.2.1.0-b67";
+  public static final String MINIMUM_VERSION_REPLICATION_PAUSED_STATUS_SUPPORT_PREVIEW =
+      "2.25.0.0-b346";
+
   /**
    * Returns the YBDB version of the universe that xCluster feature gates must be evaluated against.
    * While a software upgrade is not finalized yet, the universe still behaves like the version it
@@ -78,6 +85,19 @@ public class XClusterUtil {
             MINIMUM_VERSION_AUTOMATIC_DDL_SUPPORT_PREVIEW,
             true /* suppressFormatError */)
         > 0;
+  }
+
+  /**
+   * Returns whether the YBDB version of the universe reports the pollers of a paused replication
+   * group as REPLICATION_PAUSED in GetReplicationStatus.
+   */
+  public static boolean supportsReplicationPausedStatus(Universe universe) {
+    return Util.compareYBVersions(
+            getSoftwareVersionForFeatureGating(universe),
+            MINIMUM_VERSION_REPLICATION_PAUSED_STATUS_SUPPORT_STABLE,
+            MINIMUM_VERSION_REPLICATION_PAUSED_STATUS_SUPPORT_PREVIEW,
+            true /* suppressFormatError */)
+        >= 0;
   }
 
   /**

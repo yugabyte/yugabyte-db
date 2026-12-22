@@ -27,6 +27,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.google.protobuf.ByteString;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.TestUtils;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagsValidation;
 import com.yugabyte.yw.forms.CreatePitrConfigParams;
 import com.yugabyte.yw.forms.DrConfigCreateForm.PitrParams;
@@ -37,6 +38,7 @@ import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.CustomerTask.TargetType;
 import com.yugabyte.yw.models.DrConfig;
 import com.yugabyte.yw.models.PitrConfig;
+import com.yugabyte.yw.models.RuntimeConfigEntry;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
@@ -57,16 +59,23 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.InOrder;
 import org.mockito.junit.MockitoJUnitRunner;
+import org.yb.CommonTypes.ReplicationErrorPb;
 import org.yb.CommonTypes.TableType;
 import org.yb.CommonTypes.YQLDatabase;
 import org.yb.WireProtocol.AppStatusPB;
+import org.yb.cdc.CdcConsumer.ConsumerRegistryPB;
+import org.yb.cdc.CdcConsumer.ProducerEntryPB;
+import org.yb.cdc.CdcConsumer.ProducerTabletListPB;
+import org.yb.cdc.CdcConsumer.StreamEntryPB;
 import org.yb.client.GetMasterClusterConfigResponse;
+import org.yb.client.GetReplicationStatusResponse;
 import org.yb.client.GetXClusterSafeTimeResponse;
 import org.yb.client.IsXClusterFailoverDoneResponse;
 import org.yb.client.ListNamespacesResponse;
@@ -81,6 +90,8 @@ import org.yb.master.CatalogEntityInfo;
 import org.yb.master.CatalogEntityInfo.SysSnapshotEntryPB.State;
 import org.yb.master.MasterClusterOuterClass;
 import org.yb.master.MasterReplicationOuterClass.GetXClusterSafeTimeResponsePB.NamespaceSafeTimePB;
+import org.yb.master.MasterReplicationOuterClass.ReplicationStatusErrorPB;
+import org.yb.master.MasterReplicationOuterClass.ReplicationStatusPB;
 import org.yb.master.MasterTypes;
 import play.libs.Json;
 
@@ -471,6 +482,80 @@ public class FailoverDrConfigTest extends CommissionerBaseTest {
                 .build()));
   }
 
+  // Makes the restore of the snapshot schedule of the PITR config to the safetime succeed.
+  private void mockRestoreSnapshotSchedule(PitrConfig pitrConfig, long safetimeEpochUs)
+      throws Exception {
+    UUID restorationUuid = UUID.randomUUID();
+    when(mockClient.listSnapshotRestorations(null))
+        .thenReturn(mock(ListSnapshotRestorationsResponse.class));
+    RestoreSnapshotScheduleResponse restoreResponse = mock(RestoreSnapshotScheduleResponse.class);
+    when(restoreResponse.getRestorationUUID()).thenReturn(restorationUuid);
+    when(mockClient.restoreSnapshotSchedule(any(), anyLong())).thenReturn(restoreResponse);
+    ListSnapshotRestorationsResponse restoredResponse =
+        mock(ListSnapshotRestorationsResponse.class);
+    when(restoredResponse.getSnapshotRestorationInfoList())
+        .thenReturn(
+            List.of(
+                new SnapshotRestorationInfo(
+                    restorationUuid,
+                    UUID.randomUUID(),
+                    pitrConfig.getUuid(),
+                    TimeUnit.MICROSECONDS.toMillis(safetimeEpochUs),
+                    0L,
+                    State.RESTORED)));
+    when(mockClient.listSnapshotRestorations(restorationUuid)).thenReturn(restoredResponse);
+  }
+
+  // Sets the YBDB version of the target universe to one that reports the pollers of a paused
+  // replication as REPLICATION_PAUSED.
+  private void setTargetUniverseVersionWithReplicationPausedStatus() {
+    UniverseDefinitionTaskParams details = targetUniverse.getUniverseDetails();
+    details.getPrimaryCluster().userIntent.ybSoftwareVersion = "2025.2.1.0-b100";
+    targetUniverse.setUniverseDetails(details);
+    targetUniverse.update();
+  }
+
+  // The cluster config of a target universe that has the paused replication group with the
+  // streams.
+  private static GetMasterClusterConfigResponse pausedClusterConfigResponse(
+      String replicationGroupName, String... streamIds) {
+    ProducerEntryPB.Builder replicationGroup = ProducerEntryPB.newBuilder().setDisableStream(true);
+    for (String streamId : streamIds) {
+      replicationGroup.putStreamMap(
+          streamId,
+          StreamEntryPB.newBuilder()
+              .setConsumerTableId("table-" + streamId)
+              .putConsumerProducerTabletMap(
+                  "consumer-tablet-" + streamId,
+                  ProducerTabletListPB.newBuilder().addTablets("producer-tablet").build())
+              .build());
+    }
+    return new GetMasterClusterConfigResponse(
+        0,
+        "",
+        CatalogEntityInfo.SysClusterConfigEntryPB.newBuilder()
+            .setConsumerRegistry(
+                ConsumerRegistryPB.newBuilder()
+                    .putProducerMap(replicationGroupName, replicationGroup.build()))
+            .build(),
+        null);
+  }
+
+  // The status that the master reports for the table of a stream: the errors of its pollers
+  // without the healthy ones.
+  private static ReplicationStatusPB replicationStatus(
+      String streamId, ReplicationErrorPb... errors) {
+    ReplicationStatusPB.Builder status =
+        ReplicationStatusPB.newBuilder()
+            .setTableId(ByteString.copyFromUtf8("table-" + streamId))
+            .setStreamId(ByteString.copyFromUtf8(streamId));
+    for (ReplicationErrorPb error : errors) {
+      status.addErrors(
+          ReplicationStatusErrorPB.newBuilder().setError(error).setErrorDetail("").build());
+    }
+    return status.build();
+  }
+
   // The safetime advances until the replication is paused, so the PITR path must restore to the
   // safetime read after the pause, not to one read while the subtasks are being created.
   @Test
@@ -495,25 +580,7 @@ public class FailoverDrConfigTest extends CommissionerBaseTest {
                     namespace1Id,
                     replicationPaused.get() ? safetimeAfterPauseUs : safetimeBeforePauseUs));
 
-    UUID restorationUuid = UUID.randomUUID();
-    when(mockClient.listSnapshotRestorations(null))
-        .thenReturn(mock(ListSnapshotRestorationsResponse.class));
-    RestoreSnapshotScheduleResponse restoreResponse = mock(RestoreSnapshotScheduleResponse.class);
-    when(restoreResponse.getRestorationUUID()).thenReturn(restorationUuid);
-    when(mockClient.restoreSnapshotSchedule(any(), anyLong())).thenReturn(restoreResponse);
-    ListSnapshotRestorationsResponse restoredResponse =
-        mock(ListSnapshotRestorationsResponse.class);
-    when(restoredResponse.getSnapshotRestorationInfoList())
-        .thenReturn(
-            List.of(
-                new SnapshotRestorationInfo(
-                    restorationUuid,
-                    UUID.randomUUID(),
-                    pitrConfig.getUuid(),
-                    TimeUnit.MICROSECONDS.toMillis(safetimeAfterPauseUs),
-                    0L,
-                    State.RESTORED)));
-    when(mockClient.listSnapshotRestorations(restorationUuid)).thenReturn(restoredResponse);
+    mockRestoreSnapshotSchedule(pitrConfig, safetimeAfterPauseUs);
 
     TaskInfo taskInfo = submitTask(params);
     assertNotNull(taskInfo);
@@ -570,6 +637,163 @@ public class FailoverDrConfigTest extends CommissionerBaseTest {
     assertTrue(taskInfo.getErrorMessage(), taskInfo.getErrorMessage().contains("No safetime"));
     verify(mockClient, never()).setUniverseReplicationEnabled(anyString(), anyBoolean());
     verify(mockClient, never()).restoreSnapshotSchedule(any(), anyLong());
+    assertUniversesUnlocked();
+  }
+
+  // A pause RPC that follows one that timed out returns before the pollers stop, and the safetime
+  // advances until they do. So the PITR path must restore to the safetime read after every stream
+  // reports that it is paused.
+  @Test
+  public void testPitrFailover_WaitsForPollersToStopBeforeReadingSafetime() throws Exception {
+    setTargetUniverseVersionWithReplicationPausedStatus();
+    DrConfigTaskParams params = createPitrFailoverParams();
+    PitrConfig pitrConfig = createTargetPitrConfig();
+    String replicationGroupName = params.getOldXClusterConfig().getReplicationGroupName();
+
+    // The safetime is 1s until the replication is paused, 5s while a poller is still running,
+    // and 7s after all of them have stopped.
+    long safetimeBeforePauseUs = 1_000_000L;
+    long safetimeBeforePollersStopUs = 5_000_000L;
+    long safetimeAfterPollersStopUs = 7_000_000L;
+    AtomicBoolean replicationPaused = new AtomicBoolean(false);
+    AtomicBoolean pollersStopped = new AtomicBoolean(false);
+    when(mockClient.setUniverseReplicationEnabled(anyString(), eq(false)))
+        .thenAnswer(
+            invocation -> {
+              replicationPaused.set(true);
+              return new SetUniverseReplicationEnabledResponse(0, "", null);
+            });
+    // The subtasks that delete the replication run after the pollers have stopped; as in the
+    // other tests, they get a cluster config without the replication group.
+    GetMasterClusterConfigResponse emptyClusterConfigResponse = mockClient.getMasterClusterConfig();
+    when(mockClient.getMasterClusterConfig())
+        .thenAnswer(
+            invocation ->
+                pollersStopped.get()
+                    ? emptyClusterConfigResponse
+                    : pausedClusterConfigResponse(replicationGroupName, "stream1", "stream2"));
+    // stream1 is paused from the start. stream2 is first not reported, then has a healthy poller,
+    // then has one poller that stopped and one that did not, and then is paused.
+    List<List<ReplicationStatusPB>> replicationStatuses =
+        List.of(
+            List.of(replicationStatus("stream1", ReplicationErrorPb.REPLICATION_PAUSED)),
+            List.of(
+                replicationStatus("stream1", ReplicationErrorPb.REPLICATION_PAUSED),
+                replicationStatus("stream2")),
+            List.of(
+                replicationStatus("stream1", ReplicationErrorPb.REPLICATION_PAUSED),
+                replicationStatus(
+                    "stream2",
+                    ReplicationErrorPb.REPLICATION_PAUSED,
+                    ReplicationErrorPb.REPLICATION_ERROR_UNINITIALIZED)),
+            List.of(
+                replicationStatus("stream1", ReplicationErrorPb.REPLICATION_PAUSED),
+                replicationStatus("stream2", ReplicationErrorPb.REPLICATION_PAUSED)));
+    AtomicInteger replicationStatusCalls = new AtomicInteger();
+    when(mockClient.getReplicationStatus(replicationGroupName))
+        .thenAnswer(
+            invocation -> {
+              int call = replicationStatusCalls.getAndIncrement();
+              if (call == replicationStatuses.size() - 1) {
+                pollersStopped.set(true);
+              }
+              return new GetReplicationStatusResponse(0, "", null, replicationStatuses.get(call));
+            });
+    when(mockClient.getXClusterSafeTime())
+        .thenAnswer(
+            invocation ->
+                safeTimeResponse(
+                    namespace1Id,
+                    pollersStopped.get()
+                        ? safetimeAfterPollersStopUs
+                        : replicationPaused.get()
+                            ? safetimeBeforePollersStopUs
+                            : safetimeBeforePauseUs));
+    mockRestoreSnapshotSchedule(pitrConfig, safetimeAfterPollersStopUs);
+
+    TaskInfo taskInfo = submitTask(params);
+    assertNotNull(taskInfo);
+    assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
+
+    assertEquals(replicationStatuses.size(), replicationStatusCalls.get());
+    verify(mockClient)
+        .restoreSnapshotSchedule(
+            pitrConfig.getUuid(), TimeUnit.MICROSECONDS.toMillis(safetimeAfterPollersStopUs));
+    verify(mockClient, never())
+        .restoreSnapshotSchedule(
+            pitrConfig.getUuid(), TimeUnit.MICROSECONDS.toMillis(safetimeBeforePollersStopUs));
+    assertUniversesUnlocked();
+  }
+
+  // The safetime is not final while a poller is running, so the failover must fail, not restore.
+  @Test
+  public void testPitrFailover_FailsWhenPollersDoNotStop() throws Exception {
+    setTargetUniverseVersionWithReplicationPausedStatus();
+    RuntimeConfigEntry.upsert(
+        targetUniverse,
+        UniverseConfKeys.xclusterReplicationPausedWaitTimeout.getKey(),
+        "2 seconds");
+    DrConfigTaskParams params = createPitrFailoverParams();
+    createTargetPitrConfig();
+    String replicationGroupName = params.getOldXClusterConfig().getReplicationGroupName();
+
+    when(mockClient.setUniverseReplicationEnabled(anyString(), eq(false)))
+        .thenReturn(new SetUniverseReplicationEnabledResponse(0, "", null));
+    when(mockClient.getMasterClusterConfig())
+        .thenReturn(pausedClusterConfigResponse(replicationGroupName, "stream1", "stream2"));
+    // The poller of stream2 keeps running.
+    when(mockClient.getReplicationStatus(replicationGroupName))
+        .thenReturn(
+            new GetReplicationStatusResponse(
+                0,
+                "",
+                null,
+                List.of(
+                    replicationStatus("stream1", ReplicationErrorPb.REPLICATION_PAUSED),
+                    replicationStatus("stream2"))));
+    when(mockClient.getXClusterSafeTime()).thenReturn(safeTimeResponse(namespace1Id, 1_000_000L));
+
+    TaskInfo taskInfo = submitTask(params);
+    assertNotNull(taskInfo);
+    assertEquals(Failure, taskInfo.getTaskState());
+    TaskInfo fetchSafetimeSubTask =
+        taskInfo.getSubTasks().stream()
+            .filter(subTask -> subTask.getTaskType() == TaskType.FetchXClusterSafetime)
+            .findFirst()
+            .orElseThrow();
+    assertEquals(Failure, fetchSafetimeSubTask.getTaskState());
+    assertTrue(
+        fetchSafetimeSubTask.getErrorMessage(),
+        fetchSafetimeSubTask.getErrorMessage().contains("The pollers of streams [stream2]"));
+    // The safetime is read only to check that it exists, before the replication is paused.
+    verify(mockClient).getXClusterSafeTime();
+    verify(mockClient, never()).restoreSnapshotSchedule(any(), anyLong());
+    assertUniversesUnlocked();
+  }
+
+  // Setting the timeout to zero is the way to fail over without waiting for the pollers.
+  @Test
+  public void testPitrFailover_ZeroTimeoutSkipsWaitingForPollers() throws Exception {
+    setTargetUniverseVersionWithReplicationPausedStatus();
+    RuntimeConfigEntry.upsert(
+        targetUniverse,
+        UniverseConfKeys.xclusterReplicationPausedWaitTimeout.getKey(),
+        "0 seconds");
+    DrConfigTaskParams params = createPitrFailoverParams();
+    PitrConfig pitrConfig = createTargetPitrConfig();
+
+    long safetimeUs = 5_000_000L;
+    when(mockClient.setUniverseReplicationEnabled(anyString(), eq(false)))
+        .thenReturn(new SetUniverseReplicationEnabledResponse(0, "", null));
+    when(mockClient.getXClusterSafeTime()).thenReturn(safeTimeResponse(namespace1Id, safetimeUs));
+    mockRestoreSnapshotSchedule(pitrConfig, safetimeUs);
+
+    TaskInfo taskInfo = submitTask(params);
+    assertNotNull(taskInfo);
+    assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
+    verify(mockClient, never()).getReplicationStatus(anyString());
+    verify(mockClient)
+        .restoreSnapshotSchedule(pitrConfig.getUuid(), TimeUnit.MICROSECONDS.toMillis(safetimeUs));
     assertUniversesUnlocked();
   }
 }
