@@ -110,8 +110,16 @@ uint64_t	yb_conn_mgr_sighup_logical_client_version = 0;
 bool		yb_conn_mgr_sighup_had_backend_guc_change = false;
 
 extern bool yb_conn_mgr_modifying_defaults;
-static bool yb_conn_mgr_replaying = false;
 static const char *yb_conn_mgr_skip_check_name = NULL;
+
+/*
+ * YB: Whether GUC_REPORT values are also reported for the client, in its
+ * encoding. Set to false while processing ConnMgr's 'G' and 'g' packets and
+ * back to true once their GUC reports are sent. ConnMgr never forwards those
+ * reports to the client, and the conversion may fail because client_encoding
+ * may have changed since the value was set.
+ */
+static bool yb_conn_mgr_client_guc_report_enabled = true;
 
 /*
  * YB: GUC storage variables for CM logical-client metadata.
@@ -2351,6 +2359,8 @@ YbSetYsqlConnMgrGucDefaults(const char *data, int len)
 	const char *value;
 	bool		skip_check;
 
+	yb_conn_mgr_client_guc_report_enabled = false;
+
 	while (yb_conn_mgr_next_guc_entry(&ptr, end, &name, &value, &skip_check))
 	{
 		GucContext	gucctx = superuser() ? PGC_SU_BACKEND : PGC_BACKEND;
@@ -2388,6 +2398,7 @@ YbResetYsqlConnMgrGucDefaults(void)
 	 */
 	PG_TRY();
 	{
+		yb_conn_mgr_client_guc_report_enabled = false;
 		yb_conn_mgr_modifying_defaults = true;
 		ResetAllOptions();
 	}
@@ -2404,13 +2415,14 @@ YbSetYsqlConnMgrSessionState(const char *data, int len)
 	const char *ptr = data;
 	const char *end = data + len;
 
+	yb_conn_mgr_client_guc_report_enabled = false;
+
 	PG_TRY();
 	{
 		const char *name;
 		const char *value;
 		bool		skip_check;
 
-		yb_conn_mgr_replaying = true;
 		while (yb_conn_mgr_next_guc_entry(&ptr, end, &name, &value,
 										  &skip_check))
 		{
@@ -2425,7 +2437,6 @@ YbSetYsqlConnMgrSessionState(const char *data, int len)
 	}
 	PG_FINALLY();
 	{
-		yb_conn_mgr_replaying = false;
 		yb_conn_mgr_skip_check_name = NULL;
 	}
 	PG_END_TRY();
@@ -3021,6 +3032,8 @@ ReportChangedGUCOptions(void)
 		if (YbIsClientYsqlConnMgr())
 			conf->status &= ~(YB_GUC_VALUE_RESET | YB_GUC_DEFAULT_RESET);
 	}
+
+	yb_conn_mgr_client_guc_report_enabled = true;
 }
 
 /*
@@ -3055,7 +3068,8 @@ ReportGUCOption(struct config_generic *record)
 			uint8		flags = 0;
 			char	   *raw_val;
 
-			if (record->flags & GUC_REPORT)
+			if ((record->flags & GUC_REPORT) &&
+				yb_conn_mgr_client_guc_report_enabled)
 				flags |= YB_PARAM_STATUS_REPORT_ENABLED;
 
 			/*
@@ -5132,7 +5146,6 @@ set_config_with_handle(const char *name, config_handle *handle,
 	if (changeVal &&			/* Add only if the parameter value is changed */
 		source != YSQL_CONN_MGR &&	/* Don't add the parameter to the changed
 									 * list, if it is set from YSQL CONN MGR */
-		!yb_conn_mgr_replaying &&
 		(context == PGC_SUSET || context == PGC_USERSET ||	/* SET statement */
 		 value == NULL))		/* RESET statement */
 	{

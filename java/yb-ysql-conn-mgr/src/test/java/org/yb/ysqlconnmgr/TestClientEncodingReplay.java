@@ -246,7 +246,7 @@ public class TestClientEncodingReplay extends BaseYsqlConnMgr {
   @Test
   public void testNonAsciiTimeZoneReplayedForLatin1Client() throws Exception {
     String db = createDatabase();
-    String zone = "<ÉST>5";
+    String zone = "<\u00c9ST>5";
     try (WireConn client = connect(db, "LATIN1")) {
       PipelineResult result = client.createPipeline(LATIN1)
           .query("SET TimeZone = '" + zone + "'")
@@ -262,6 +262,31 @@ public class TestClientEncodingReplay extends BaseYsqlConnMgr {
         client.createPipeline(LATIN1)
             .query("SHOW TimeZone").row(zone)
             .query("SHOW client_encoding").row("LATIN1")
+            .run();
+      }
+    }
+  }
+
+  // The replay runs under LATIN1, so reporting the replayed TimeZone in client_encoding would fail
+  // the backend switch. As in PG, only reading the value may fail.
+  @Test
+  public void testUntranslatableTimeZoneReplayedAfterSwitchToLatin1() throws Exception {
+    String db = createDatabase();
+    String zone = "<\u03a9ST>5";
+    try (WireConn client = connect(db, null)) {
+      client.createPipeline()
+          .query("SET TimeZone = '" + zone + "'")
+          .query("SHOW TimeZone").row(zone)
+          .query("SET client_encoding = LATIN1")
+          .run();
+      try (WireConn holder = pinCurrentBackend(db, client)) {
+        client.createPipeline(LATIN1)
+            .query("SHOW TimeZone").expectBackendError("22P05", null)
+            .query("SHOW client_encoding").row("LATIN1")
+            .query("SET client_encoding = UTF8")
+            .run();
+        client.createPipeline()
+            .query("SHOW TimeZone").row(zone)
             .run();
       }
     }

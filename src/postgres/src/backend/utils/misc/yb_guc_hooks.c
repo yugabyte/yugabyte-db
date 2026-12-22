@@ -503,9 +503,8 @@ yb_disable_auto_analyze_check_hook(bool *newval, void **extra, GucSource source)
 
 	/*
 	 * YB: This GUC is set by restore scripts generated via ysql_dump. It is used by the auto
-	 * analyze service. However, when using connection manager, the GUC can become part of the
-	 * deploy phase query (SET stmts are executed). So, we throw a warning instead of an error
-	 * if the source is not PGC_S_DATABASE.
+	 * analyze service. It is meant to be set only with ALTER DATABASE ... SET, so warn if the
+	 * source is not PGC_S_DATABASE.
 	 */
 
 	if (source != PGC_S_DATABASE)
