@@ -375,9 +375,14 @@ ORDER BY k1 LIMIT 10;
 --
 -- Should choose PARALLEL batched nested loop join: with twice the rows the
 -- divided batch work exceeds the setup cost.  Flips serial if the outer
--- row estimate loses its parallel-divisor division.
+-- row estimate loses its parallel-divisor division.  As in the pair above,
+-- yb_parallel_range_size is set to 256kB so that each of the two workers
+-- and the leader gets a parallel range of the outer index scan.  At the
+-- range size of this database the scan is two ranges, the leader and one
+-- worker share its work, and the planner chooses the serial join.
 --
 
+/*+ Set(yb_parallel_range_size 256kB) */
 EXPLAIN (COSTS off, SUMMARY off)
 SELECT a.id, b.k2 FROM t1m a JOIN t1m b ON b.id = a.id
 WHERE a.k1 BETWEEN 5000-(330/2-1) AND 5000+(330/2);

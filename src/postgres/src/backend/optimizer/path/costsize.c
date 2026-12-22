@@ -8179,6 +8179,26 @@ yb_parallel_ranges(Cardinality range_tuples, int32 row_width)
 }
 
 /*
+ * Parallel divisor for the work of a partial scan path that reads the given
+ * number of parallel ranges.  An executor reads whole ranges, so with fewer
+ * ranges than executors only some of the workers get a range, one fewer
+ * than the ranges when the leader reads too.  The divisor is the one that
+ * get_parallel_divisor computes for those workers.  The divisor of all the
+ * workers of the path would cost the scan at less than the work of the
+ * executors that read.
+ */
+static double
+yb_get_parallel_divisor(Path *path, Cardinality ranges)
+{
+	Path		ranges_path;	/* dummy for get_parallel_divisor */
+
+	ranges_path.parallel_workers =
+		(int) Min((double) path->parallel_workers,
+				  ranges - (parallel_leader_participation ? 1.0 : 0.0));
+	return get_parallel_divisor(&ranges_path);
+}
+
+/*
  * Per-executor (= per-loop) page count for a parallel-range index walk.  The
  * swept on-disk volume is split into ceil(volume / yb_parallel_range_size)
  * parallel ranges (at least one range exists overall), which the executors
@@ -8376,16 +8396,15 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 		path->rows = clamp_row_est(path->rows / parallel_divisor);
 
 		/*
-		 * Divide the work of the scan by no more than its number of
-		 * parallel ranges.  An executor reads whole ranges, so with fewer
-		 * ranges than executors the full divisor would cost the scan at
-		 * less than the work of an executor that reads one range.  The row
-		 * estimate above keeps the full divisor, which Gather multiplies
-		 * back.
+		 * Divide the work of the scan among the executors that get one of
+		 * its parallel ranges, see yb_get_parallel_divisor.  The row
+		 * estimate above keeps the divisor of all the workers, which Gather
+		 * multiplies back.
 		 */
-		parallel_divisor = Min(parallel_divisor,
-							   yb_parallel_ranges(baserel->tuples,
-												  tuple_width));
+		parallel_divisor =
+			yb_get_parallel_divisor(path,
+									yb_parallel_ranges(baserel->tuples,
+													   tuple_width));
 
 		remote_filtered_rows = clamp_row_est(remote_filtered_rows /
 											 parallel_divisor);
@@ -10910,12 +10929,10 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		path->path.rows = clamp_row_est(path->path.rows / parallel_divisor);
 
 		/*
-		 * Divide the work of the scan by no more than the number of
-		 * parallel ranges it reads.  An executor reads whole ranges, so
-		 * with fewer ranges than executors the full divisor would cost the
-		 * scan at less than the work of an executor that reads one range.
-		 * The row estimate above keeps the full divisor, which Gather
-		 * multiplies back.
+		 * Divide the work of the scan among the executors that get one of
+		 * the parallel ranges it reads, see yb_get_parallel_divisor.  The
+		 * row estimate above keeps the divisor of all the workers, which
+		 * Gather multiplies back.
 		 *
 		 * The scan reads the ranges that hold the tuples its index
 		 * conditions select.  Without a condition on the first index column
@@ -10941,7 +10958,7 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 											   disk_index_tuple_width)));
 		}
 
-		parallel_divisor = Min(parallel_divisor, ranges);
+		parallel_divisor = yb_get_parallel_divisor(&path->path, ranges);
 
 		adjusted_index_tuples = index->tuples / parallel_divisor;
 		num_seeks = ceil(num_seeks / parallel_divisor);
