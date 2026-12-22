@@ -150,39 +150,55 @@ interface ReviewHardwareChangesModalProps {
 const SectionContainer = styled(Box)(({ theme }) => ({
   border: `1px solid ${theme.palette.grey[200]}`,
   borderRadius: '8px',
-  padding: '20px',
+  padding: '0 20px',
   display: 'flex',
   gap: '20px'
 }));
 
 const SummaryColumn = styled(Box)(() => ({
   flex: 1,
+  minWidth: 0,
   display: 'flex',
   flexDirection: 'column',
-  gap: '16px'
+  gap: '16px',
+  padding: '20px 0'
 }));
 
 const SummaryCard = styled(Box)(({ theme }) => ({
   background: '#FBFCFD',
   border: `1px solid ${theme.palette.grey[200]}`,
   borderRadius: '8px',
-  padding: '16px'
+  padding: '16px 16px 16px 24px'
 }));
 
 const OptionsContainer = styled(Box)(({ theme }) => ({
-  background: theme.palette.grey[50],
+  background: '#FBFCFD',
   border: `1px solid ${theme.palette.grey[200]}`,
   borderRadius: '8px',
-  padding: '20px',
+  padding: '16px',
   display: 'flex',
-  gap: '20px'
+  flexDirection: 'column',
+  gap: '16px'
+}));
+
+const OptionCard = styled(Box)(({ theme }) => ({
+  background: theme.palette.common.white,
+  border: `1px solid ${theme.palette.grey[200]}`,
+  borderRadius: '12px',
+  padding: '16px',
+  display: 'flex',
+  flexDirection: 'column',
+  gap: '8px'
 }));
 
 const OptionLabel = styled(Typography)(() => ({
   fontSize: '13px',
   lineHeight: '16px',
-  fontWeight: 400
+  fontWeight: 400,
+  color: '#14181C'
 }));
+
+const optionDescriptionSx = { marginLeft: '40px', color: '#4C5A6D', lineHeight: '16px' };
 
 const Label = styled(Typography)(({ theme }) => ({
   color: theme.palette.grey[900],
@@ -436,7 +452,7 @@ export const ReviewHardwareChangesModal = ({
       title={t('title')}
       size="md"
       overrideHeight={'fit-content'}
-      dialogContentProps={{ sx: { padding: '24px !important' } }}
+      dialogContentProps={{ sx: { padding: '24px 24px 32px !important' } }}
       cancelLabel={t('cancel', { keyPrefix: 'common' })}
       onSubmit={() =>
         onConfirm({
@@ -473,7 +489,7 @@ export const ReviewHardwareChangesModal = ({
                     ) : null}
                     <SectionContainer>
                       <SummaryColumn>
-                        <Typography variant="body1" fontWeight={600}>
+                        <Typography variant="body2" fontWeight={600} lineHeight="16px">
                           {t('current')}
                         </Typography>
                         {showInstance ? (
@@ -510,7 +526,7 @@ export const ReviewHardwareChangesModal = ({
                       </SummaryColumn>
                       <Divider />
                       <SummaryColumn>
-                        <Typography variant="body1" fontWeight={600}>
+                        <Typography variant="body2" fontWeight={600} lineHeight="16px">
                           {t('new')}
                         </Typography>
                         {showInstance ? (
@@ -563,21 +579,20 @@ export const ReviewHardwareChangesModal = ({
         ) : null}
         {!isLoadingOptions ? (
           <OptionsContainer>
-            <Typography variant="body1" fontWeight={600} sx={{ minWidth: '130px' }}>
+            <Typography variant="body2" fontWeight={600} lineHeight="16px" color="#14181C">
               {t('updateMethod')}
             </Typography>
-            <Divider />
-            <Box flex={1} display="flex" flexDirection="column" gap={2.5}>
+            <Box display="flex" flexDirection="column" gap={2}>
               {nonRestart ? (
-                <Box data-testid="hardware-non-restart-resize">
+                <OptionCard data-testid="hardware-non-restart-resize">
                   <OptionLabel>{t('resizeNodes')}</OptionLabel>
-                  <Typography variant="subtitle1" color="textSecondary">
+                  <Typography variant="subtitle1" sx={{ color: '#4C5A6D', lineHeight: '16px' }}>
                     {t('nonRestartDescription')}
                   </Typography>
-                </Box>
+                </OptionCard>
               ) : null}
               {canRolling && !nonRestart ? (
-                <Box>
+                <OptionCard>
                   <Box display="flex" alignItems="center" gap={1}>
                     <YBRadio
                       dataTestId="hardware-rolling-restart"
@@ -597,7 +612,7 @@ export const ReviewHardwareChangesModal = ({
                   </Box>
                   {strategy === 'rolling' ? (
                     isRf1 ? (
-                      <Box pl={4} pt={1}>
+                      <Box pl={5}>
                         <YBAlert
                           open
                           variant={AlertVariant.Error}
@@ -611,17 +626,13 @@ export const ReviewHardwareChangesModal = ({
                         />
                       </Box>
                     ) : (
-                      <Typography
-                        variant="subtitle1"
-                        color="textSecondary"
-                        sx={{ marginLeft: '30px' }}
-                      >
+                      <Typography variant="subtitle1" sx={optionDescriptionSx}>
                         {t('rollingRestartDescription')}
                       </Typography>
                     )
                   ) : null}
                   {strategy === 'rolling' ? (
-                    <Box display="flex" alignItems="center" gap={1} pl={3.75} pt={1}>
+                    <Box display="flex" alignItems="center" gap={1} pl={5}>
                       <Typography variant="body2">{t('delayBetweenNodes')}</Typography>
                       <YBInput
                         size="small"
@@ -635,7 +646,7 @@ export const ReviewHardwareChangesModal = ({
                       <Typography variant="body2">{t('seconds')}</Typography>
                     </Box>
                   ) : null}
-                </Box>
+                </OptionCard>
               ) : null}
               {canRolling && canMigrate ? (
                 <Box>
@@ -663,7 +674,7 @@ export const ReviewHardwareChangesModal = ({
                 </Box>
               ) : null}
               {canMigrate && (onlyFullMove || showOtherOption) ? (
-                <Box>
+                <OptionCard>
                   <Box display="flex" alignItems="center" gap={1}>
                     <YBRadio
                       dataTestId="hardware-migrate-nodes"
@@ -673,17 +684,17 @@ export const ReviewHardwareChangesModal = ({
                       size="small"
                       label={<OptionLabel>{t('migrateNodes')}</OptionLabel>}
                     />
-                    <YBTag size="small" variant="light">
+                    <YBTag size="small" variant="light" color="warning">
                       {t('takesSeveralHours')}
                     </YBTag>
                   </Box>
-                  <Typography variant="subtitle1" color="textSecondary" sx={{ marginLeft: '30px' }}>
+                  <Typography variant="subtitle1" sx={optionDescriptionSx}>
                     {t('migrateNodesDescription')}
                   </Typography>
-                </Box>
+                </OptionCard>
               ) : null}
               {onlyFullMove ? (
-                <Box display="flex" alignItems="center" gap={1}>
+                <OptionCard sx={{ flexDirection: 'row', alignItems: 'center', gap: 1 }}>
                   <YBRadio
                     dataTestId="hardware-resize-nodes-disabled"
                     checked={false}
@@ -691,10 +702,10 @@ export const ReviewHardwareChangesModal = ({
                     value="resize"
                     size="small"
                     disabled
-                    label={<OptionLabel>{t('resizeNodes')}</OptionLabel>}
+                    label={<OptionLabel sx={{ color: '#97A5B0' }}>{t('resizeNodes')}</OptionLabel>}
                   />
                   {cooldownEnd ? (
-                    <YBTag size="small" variant="light">
+                    <YBTag size="small" variant="light" disabled>
                       {t('availableAt', {
                         time: cooldownEnd.toLocaleTimeString([], {
                           hour: 'numeric',
@@ -703,7 +714,7 @@ export const ReviewHardwareChangesModal = ({
                       })}
                     </YBTag>
                   ) : null}
-                </Box>
+                </OptionCard>
               ) : null}
             </Box>
           </OptionsContainer>
