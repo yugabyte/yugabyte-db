@@ -30,6 +30,7 @@ import com.yugabyte.yw.models.helpers.NodeDetails.MasterState;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import com.yugabyte.yw.models.helpers.NodeStatus;
 import java.util.Collections;
+import java.util.List;
 import java.util.Set;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
@@ -202,6 +203,12 @@ public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
         if (currentNode.masterState == null) {
           saveNodeStatus(
               taskParams().nodeName, NodeStatus.builder().masterState(MasterState.ToStart).build());
+        }
+        if (currentNode.masterState != MasterState.Configured) {
+          // A rollback of an earlier start that couldn't reach the node leaves its master enabled,
+          // and the node agent refuses to reset the state of a running or enabled master.
+          createDisableMasterOnNonMasterNodesTasks(
+              List.of(currentNode), SubTaskGroupType.StartingMasterProcess);
         }
         createStartMasterOnNodeTasks(
             universe, currentNode, null, false /* stoppable */, false /* ignoreStopError */);

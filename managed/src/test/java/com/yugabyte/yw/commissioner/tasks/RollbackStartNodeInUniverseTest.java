@@ -133,12 +133,16 @@ public class RollbackStartNodeInUniverseTest extends UniverseModifyBaseTest {
         CustomerTask.TargetType.Node,
         CustomerTask.TaskType.Start,
         NODE_NAME);
+    pauseAfterFreeze(taskUuid);
+    return taskUuid;
+  }
+
+  private void pauseAfterFreeze(UUID taskUuid) throws InterruptedException {
     waitForTaskPaused(taskUuid);
     // Subtasks after FreezeUniverse are only created once the freeze has run.
     setPausePosition(firstSubTaskPosition(taskUuid, TaskType.FreezeUniverse) + 1);
     commissioner.resumeTask(taskUuid);
     waitForTaskPaused(taskUuid);
-    return taskUuid;
   }
 
   private TaskInfo abortStartAt(UUID taskUuid, int position) throws InterruptedException {
@@ -183,6 +187,14 @@ public class RollbackStartNodeInUniverseTest extends UniverseModifyBaseTest {
   private List<TaskInfo> subTasks(TaskInfo task, TaskType taskType) {
     return task.getSubTasks().stream()
         .filter(t -> t.getTaskType() == taskType)
+        .collect(Collectors.toList());
+  }
+
+  private List<String> masterCommands(TaskInfo start) {
+    return subTasks(start, TaskType.AnsibleClusterServerCtl).stream()
+        .map(TaskInfo::getTaskParams)
+        .filter(params -> params.get("process").asText().equals("master"))
+        .map(params -> params.get("command").asText())
         .collect(Collectors.toList());
   }
 
@@ -260,6 +272,30 @@ public class RollbackStartNodeInUniverseTest extends UniverseModifyBaseTest {
     assertRolledBack(rollback, nodesBefore);
     assertTrue(subTasks(rollback, TaskType.CheckNodeCommandExecution).isEmpty());
     assertTrue(subTasks(rollback, TaskType.CheckNodesAreSafeToTakeDown).isEmpty());
+
+    // The rollback couldn't stop the master, so the next start does, before resetting its state.
+    setServersAlive(true);
+    setNodeCommandsWork(true);
+    TaskInfo start = abortStartBefore(TaskType.MarkRollbackUnsafe);
+    assertEquals(List.of("stop", "start"), masterCommands(start));
+    assertTrue(
+        subTasks(start, TaskType.AnsibleClusterServerCtl).get(0).getPosition()
+            < subTasks(start, TaskType.AnsibleConfigureServers).get(0).getPosition());
+  }
+
+  @Test
+  public void testRetryKeepsMasterStartedByFailedStart() throws Exception {
+    stopNode(true /* masterMissing */);
+    TaskInfo failedStart = abortStartBefore(TaskType.MarkRollbackUnsafe);
+    setPausePosition(0);
+    UUID retryUuid =
+        customerTaskManager
+            .retryCustomerTask(defaultCustomer.getUuid(), failedStart.getUuid())
+            .getTaskUUID();
+    pauseAfterFreeze(retryUuid);
+    TaskInfo retry =
+        abortStartAt(retryUuid, lastSubTaskPosition(retryUuid, TaskType.MarkRollbackUnsafe));
+    assertEquals(List.of("start"), masterCommands(retry));
   }
 
   @Test
