@@ -3638,6 +3638,8 @@ class FakeTabletServerAdminService : public tserver::TabletServerAdminServiceIf 
                          tserver::ChangeMetadataResponsePB)
   UNUSED_TS_ADMIN_METHOD(MarkNonConcurrentIndexDone, tablet::ChangeMetadataRequestPB,
                          tserver::ChangeMetadataResponsePB)
+  UNUSED_TS_ADMIN_METHOD(SetCdcTableGcBound, tablet::ChangeMetadataRequestPB,
+                         tserver::ChangeMetadataResponsePB)
   UNUSED_TS_ADMIN_METHOD(FlushTablets, tserver::FlushTabletsRequestPB,
                          tserver::FlushTabletsResponsePB)
   UNUSED_TS_ADMIN_METHOD(AlterTabletTier, tserver::AlterTabletTierRequestPB,
