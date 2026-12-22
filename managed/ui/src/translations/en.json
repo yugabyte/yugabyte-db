@@ -1546,6 +1546,16 @@
           "undefinedUniverse": "Undefined Universe",
           "xClusterDisasterRecovery": "xCluster Disaster Recovery"
         },
+        "automaticDdlModePrerequisites": {
+          "title": "Automatic DDL mode: check the following on both universes before you continue",
+          "prerequisite": {
+            "globalObjects": "<bold>Global objects are not replicated.</bold> Make sure all global objects, such as roles (users), role memberships, and tablespaces, are the same on the DR primary and the DR replica. YugabyteDB Anywhere rejects the request if a role or tablespace of the DR primary is missing on the DR replica.",
+            "extensions": "<bold>Create extensions first.</bold> Only some extensions can be created, altered, or dropped while automatic DDL mode is active. Create any other extension your databases need before you set up DR.",
+            "universeConfiguration": "<bold>Keep the universes alike.</bold> Run the same YugabyteDB version and use the same YB-Master and YB-TServer flag values on both universes.",
+            "schemaChanges": "<bold>Pause schema changes during setup.</bold> Don't make schema changes (DDLs) to the databases in this DR configuration until setup completes. After that, make them on the DR primary only; they are replicated to the DR replica."
+          },
+          "learnMore": "Learn more about automatic DDL mode limitations"
+        },
         "heading": "xCluster Disaster Recovery",
         "actionButton": {
           "createDrConfig": {
