@@ -19,6 +19,7 @@ import static play.inject.Bindings.bind;
 import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
 import com.yugabyte.yw.commissioner.tasks.upgrade.UpgradeTaskTest;
 import com.yugabyte.yw.common.aeon.AeonIntegrationService;
+import com.yugabyte.yw.common.aeon.AeonUniverseRegistrar;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.pa.PaRegistrationMode;
@@ -48,6 +49,8 @@ public class AeonPipelineLifecycleTest extends UpgradeTaskTest {
 
   private PerfAdvisorService perfAdvisorService;
   private AeonIntegrationService aeonIntegrationService;
+  // The registration task registers the universe with YBM first, which is not under test here.
+  private AeonUniverseRegistrar aeonUniverseRegistrar;
   private PACollector collector;
   private AeonIntegration integration;
 
@@ -55,9 +58,11 @@ public class AeonPipelineLifecycleTest extends UpgradeTaskTest {
   protected GuiceApplicationBuilder configureApplication(GuiceApplicationBuilder builder) {
     perfAdvisorService = mock(PerfAdvisorService.class);
     aeonIntegrationService = mock(AeonIntegrationService.class);
+    aeonUniverseRegistrar = mock(AeonUniverseRegistrar.class);
     return super.configureApplication(builder)
         .overrides(bind(PerfAdvisorService.class).toInstance(perfAdvisorService))
-        .overrides(bind(AeonIntegrationService.class).toInstance(aeonIntegrationService));
+        .overrides(bind(AeonIntegrationService.class).toInstance(aeonIntegrationService))
+        .overrides(bind(AeonUniverseRegistrar.class).toInstance(aeonUniverseRegistrar));
   }
 
   @Override
@@ -70,7 +75,6 @@ public class AeonPipelineLifecycleTest extends UpgradeTaskTest {
             u -> u.getUniverseDetails().arch = Architecture.x86_64);
     RuntimeConfigEntry.upsert(
         defaultUniverse, UniverseConfKeys.validateLocalRelease.getKey(), "false");
-    factory.globalRuntimeConf().setValue("yb.pa.aeon.db_node_metrics_export", "true");
 
     collector = new PACollector();
     collector.setUuid(UUID.randomUUID());
@@ -178,8 +182,9 @@ public class AeonPipelineLifecycleTest extends UpgradeTaskTest {
   }
 
   @Test
-  public void nothingIsInstalledWhileTheExportIsSwitchedOff() throws Exception {
-    factory.globalRuntimeConf().setValue("yb.pa.aeon.db_node_metrics_export", "false");
+  public void nothingIsInstalledWhileYbaCollectsNoMetricsFromTheUniverse() throws Exception {
+    RuntimeConfigEntry.upsert(
+        defaultUniverse, UniverseConfKeys.metricsCollectionLevel.getKey(), "off");
 
     TaskInfo taskInfo = register(PaRegistrationMode.ONLINE, integration.getUuid());
 

@@ -2544,15 +2544,6 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
               + " a key once half of this has passed.",
           ConfDataType.DurationType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
-  public static final ConfKeyInfo<Boolean> aeonDbNodeMetricsExport =
-      new ConfKeyInfo<>(
-          "yb.pa.aeon.db_node_metrics_export",
-          ScopeType.GLOBAL,
-          "Aeon DB node metrics export",
-          "Give the DB nodes of a universe sending to an Aeon integration a metrics pipeline of"
-              + " their own, which sends their metrics to the integration's ingest endpoint.",
-          ConfDataType.BooleanType,
-          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Boolean> skipPaMemoryValidation =
       new ConfKeyInfo<>(
           "yb.pa.skip_memory_validation",

@@ -8,7 +8,7 @@ import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.PushPaExportConfig;
 import com.yugabyte.yw.commissioner.tasks.subtasks.RegisterUniverseWithAeon;
 import com.yugabyte.yw.commissioner.tasks.subtasks.RegisterUniverseWithPaCollector;
-import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
+import com.yugabyte.yw.common.aeon.AeonMetricsExport;
 import com.yugabyte.yw.common.pa.PaRegistrationMode;
 import com.yugabyte.yw.forms.UniverseTaskParams;
 import com.yugabyte.yw.models.AeonIntegration;
@@ -21,9 +21,13 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class RegisterUniverseWithPACollector extends UniverseTaskBase {
 
+  private final AeonMetricsExport aeonMetricsExport;
+
   @Inject
-  protected RegisterUniverseWithPACollector(BaseTaskDependencies baseTaskDependencies) {
+  protected RegisterUniverseWithPACollector(
+      BaseTaskDependencies baseTaskDependencies, AeonMetricsExport aeonMetricsExport) {
     super(baseTaskDependencies);
+    this.aeonMetricsExport = aeonMetricsExport;
   }
 
   public static class Params extends UniverseTaskParams {
@@ -100,19 +104,18 @@ public class RegisterUniverseWithPACollector extends UniverseTaskBase {
       // The nodes' collectors follow the registration: they gain the Aeon pipeline, lose it, or
       // move it to another integration.
       Universe universe = getUniverse();
-      OtelCollectorConfigGenerator generator = getInstanceOf(OtelCollectorConfigGenerator.class);
       AeonIntegration sendingTo =
           taskParams().mode != null
                   && taskParams().mode.requiresExportConfig()
                   && taskParams().aeonIntegrationUuid != null
-                  && generator.aeonPipelineAllowed(universe)
+                  && aeonMetricsExport.allowed(universe)
               ? AeonIntegration.get(
                       Customer.get(universe.getCustomerId()).getUuid(),
                       taskParams().aeonIntegrationUuid)
                   .filter(i -> i.currentKey().isPresent())
                   .orElse(null)
               : null;
-      if (sendingTo != null || generator.runsAeonPipeline(universe)) {
+      if (sendingTo != null || aeonMetricsExport.isOn(universe)) {
         createAeonPipelineTasks(universe, sendingTo);
       }
 

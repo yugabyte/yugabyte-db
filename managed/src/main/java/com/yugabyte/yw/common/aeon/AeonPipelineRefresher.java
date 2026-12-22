@@ -6,7 +6,6 @@ import com.google.common.annotations.VisibleForTesting;
 import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.RegisterUniverseWithPACollector;
-import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
 import com.yugabyte.yw.common.pa.PaRegistrationMode;
 import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Customer;
@@ -40,7 +39,7 @@ public class AeonPipelineRefresher {
   static final Duration RETRY_AFTER = Duration.ofMinutes(15);
 
   private final Commissioner commissioner;
-  private final OtelCollectorConfigGenerator generator;
+  private final AeonMetricsExport aeonMetricsExport;
   private final AeonIntegrationService aeonIntegrationService;
   private final Clock clock;
 
@@ -49,19 +48,19 @@ public class AeonPipelineRefresher {
   @Inject
   public AeonPipelineRefresher(
       Commissioner commissioner,
-      OtelCollectorConfigGenerator generator,
+      AeonMetricsExport aeonMetricsExport,
       AeonIntegrationService aeonIntegrationService) {
-    this(commissioner, generator, aeonIntegrationService, Clock.systemUTC());
+    this(commissioner, aeonMetricsExport, aeonIntegrationService, Clock.systemUTC());
   }
 
   @VisibleForTesting
   AeonPipelineRefresher(
       Commissioner commissioner,
-      OtelCollectorConfigGenerator generator,
+      AeonMetricsExport aeonMetricsExport,
       AeonIntegrationService aeonIntegrationService,
       Clock clock) {
     this.commissioner = commissioner;
-    this.generator = generator;
+    this.aeonMetricsExport = aeonMetricsExport;
     this.aeonIntegrationService = aeonIntegrationService;
     this.clock = clock;
   }
@@ -78,7 +77,7 @@ public class AeonPipelineRefresher {
         continue;
       }
       try {
-        submit(universe, integration, now);
+        submit(universe, integration, now, taskName(universe, integration));
       } catch (RuntimeException e) {
         // Locked by a task that started since the check. The next tick tries again.
         log.warn(
@@ -94,14 +93,25 @@ public class AeonPipelineRefresher {
    * resume.
    */
   boolean isBehind(Universe universe, AeonIntegration integration) {
-    if (!generator.runsAeonPipeline(universe) || !hasLiveVmServers(universe)) {
+    if (!aeonMetricsExport.isOn(universe) || !hasLiveVmServers(universe)) {
       return false;
     }
-    UUID currentKey = integration.currentKey().map(AeonIngestKey::getId).orElse(null);
-    return !Objects.equals(currentKey, universe.getUniverseDetails().getAeonIngestKeyId())
+    return keyIsBehind(universe, integration)
         || !Objects.equals(
             integration.getMetricsScrapeIntervalSec(),
             universe.getUniverseDetails().getPaMetricsScrapeIntervalSec());
+  }
+
+  private static boolean keyIsBehind(Universe universe, AeonIntegration integration) {
+    UUID currentKey = integration.currentKey().map(AeonIngestKey::getId).orElse(null);
+    return !Objects.equals(currentKey, universe.getUniverseDetails().getAeonIngestKeyId());
+  }
+
+  /** How the task shows in the universe's task history: by what the nodes are behind on. */
+  static String taskName(Universe universe, AeonIntegration integration) {
+    return keyIsBehind(universe, integration)
+        ? "Rotate Aeon Ingest Key For"
+        : "Update Aeon Metrics Scrape Interval For";
   }
 
   private static boolean hasLiveVmServers(Universe universe) {
@@ -114,7 +124,8 @@ public class AeonPipelineRefresher {
                         != CloudType.kubernetes);
   }
 
-  private void submit(Universe universe, AeonIntegration integration, Instant now) {
+  private void submit(
+      Universe universe, AeonIntegration integration, Instant now, String taskName) {
     Customer customer = Customer.get(universe.getCustomerId());
     RegisterUniverseWithPACollector.Params params = new RegisterUniverseWithPACollector.Params();
     params.setUniverseUUID(universe.getUniverseUUID());
@@ -132,7 +143,7 @@ public class AeonPipelineRefresher {
         CustomerTask.TargetType.Universe,
         CustomerTask.TaskType.RegisterWithPACollector,
         universe.getName(),
-        "Update Aeon Metrics Export For");
+        taskName);
     log.info(
         "Submitted task {} to bring the Aeon pipeline of universe {} up to date with integration"
             + " {}",

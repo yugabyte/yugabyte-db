@@ -6,7 +6,7 @@ import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.UnregisterUniverseFromPaCollector;
-import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
+import com.yugabyte.yw.common.aeon.AeonMetricsExport;
 import com.yugabyte.yw.forms.UniverseTaskParams;
 import com.yugabyte.yw.models.Universe;
 import java.util.UUID;
@@ -16,9 +16,13 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class UnregisterUniverseFromPACollector extends UniverseTaskBase {
 
+  private final AeonMetricsExport aeonMetricsExport;
+
   @Inject
-  protected UnregisterUniverseFromPACollector(BaseTaskDependencies baseTaskDependencies) {
+  protected UnregisterUniverseFromPACollector(
+      BaseTaskDependencies baseTaskDependencies, AeonMetricsExport aeonMetricsExport) {
     super(baseTaskDependencies);
+    this.aeonMetricsExport = aeonMetricsExport;
   }
 
   public static class Params extends UniverseTaskParams {
@@ -51,7 +55,7 @@ public class UnregisterUniverseFromPACollector extends UniverseTaskBase {
 
       // Rendered after the registration is gone, so the nodes' collectors drop the Aeon pipeline.
       Universe universe = getUniverse();
-      if (getInstanceOf(OtelCollectorConfigGenerator.class).runsAeonPipeline(universe)) {
+      if (aeonMetricsExport.isOn(universe)) {
         createAeonPipelineTasks(universe, null);
       }
 

@@ -420,8 +420,10 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
   private Integer paMetricsScrapeIntervalSec = null;
 
   /**
-   * The Aeon integration's ingest key last written to the universe's collectors, or null while no
-   * Aeon pipeline is on them. A key is revoked only once every universe using it has moved on.
+   * The id of the Aeon integration's ingest key last written to the universe's collectors, or null
+   * while no Aeon pipeline is on them. The key itself is only on the integration. After a rotation,
+   * a universe whose id differs from the integration's current key has its collectors rewritten,
+   * and the old key is revoked only once no universe has it.
    */
   @Getter
   @Setter

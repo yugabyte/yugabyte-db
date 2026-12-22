@@ -17,8 +17,8 @@ import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.RedactingService;
 import com.yugabyte.yw.common.RedactingService.RedactionTarget;
 import com.yugabyte.yw.common.XClusterUniverseService;
+import com.yugabyte.yw.common.aeon.AeonMetricsExport;
 import com.yugabyte.yw.common.audit.AuditService;
-import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
@@ -59,17 +59,20 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
   private final XClusterUniverseService xClusterUniverseService;
   private final AuditService auditService;
   private final GFlagsAuditHandler gFlagsAuditHandler;
+  private final AeonMetricsExport aeonMetricsExport;
 
   @Inject
   protected GFlagsUpgrade(
       BaseTaskDependencies baseTaskDependencies,
       XClusterUniverseService xClusterUniverseService,
       AuditService auditService,
-      GFlagsAuditHandler gFlagsAuditHandler) {
+      GFlagsAuditHandler gFlagsAuditHandler,
+      AeonMetricsExport aeonMetricsExport) {
     super(baseTaskDependencies);
     this.xClusterUniverseService = xClusterUniverseService;
     this.auditService = auditService;
     this.gFlagsAuditHandler = gFlagsAuditHandler;
+    this.aeonMetricsExport = aeonMetricsExport;
   }
 
   @Override
@@ -521,7 +524,7 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
       if (curCluster.userIntent.auditLogConfig != null
           || curCluster.userIntent.queryLogConfig != null
           || curCluster.userIntent.metricsExportConfig != null
-          || getInstanceOf(OtelCollectorConfigGenerator.class).runsAeonPipeline(universe)) {
+          || aeonMetricsExport.isOn(universe)) {
         createManageOtelCollectorTasks(
             userIntent,
             nodes,

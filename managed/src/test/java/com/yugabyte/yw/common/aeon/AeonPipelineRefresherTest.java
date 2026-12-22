@@ -18,6 +18,8 @@ import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.pa.PaRegistrationMode;
 import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.CustomerTask;
+import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import com.yugabyte.yw.models.helpers.TaskType;
@@ -29,6 +31,7 @@ import java.util.UUID;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
+import play.libs.Json;
 
 public class AeonPipelineRefresherTest extends FakeDBApplication {
 
@@ -41,8 +44,17 @@ public class AeonPipelineRefresherTest extends FakeDBApplication {
   @Before
   public void setUp() {
     customer = ModelFactory.testCustomer();
-    mutableConfigFactory.globalRuntimeConf().setValue("yb.pa.aeon.db_node_metrics_export", "true");
-    when(mockCommissioner.submit(any(), any())).thenReturn(UUID.randomUUID());
+    // The task history row references the task, so the submitted task needs one.
+    when(mockCommissioner.submit(any(), any()))
+        .thenAnswer(
+            i -> {
+              TaskInfo taskInfo = new TaskInfo(TaskType.RegisterUniverseWithPACollector, null);
+              taskInfo.setTaskParams(Json.newObject());
+              taskInfo.setOwner("");
+              taskInfo.setUuid(UUID.randomUUID());
+              taskInfo.save();
+              return taskInfo.getUuid();
+            });
     refresher = app.injector().instanceOf(AeonPipelineRefresher.class);
 
     Date now = new Date();
@@ -109,15 +121,24 @@ public class AeonPipelineRefresherTest extends FakeDBApplication {
     assertThat(params.getValue().paCollectorUuid, equalTo(collectorUuid));
     assertThat(params.getValue().mode, equalTo(PaRegistrationMode.ONLINE));
     assertThat(params.getValue().aeonIntegrationUuid, equalTo(integration.getUuid()));
+    assertThat(taskName(universe), equalTo("Rotate Aeon Ingest Key For"));
   }
 
   @Test
   public void aChangedIntervalIsWrittenToTheNodes() {
-    universe(currentKey, 30);
+    Universe universe = universe(currentKey, 30);
 
     refresher.refresh(integration);
 
     verify(mockCommissioner).submit(eq(TaskType.RegisterUniverseWithPACollector), any());
+    assertThat(taskName(universe), equalTo("Update Aeon Metrics Scrape Interval For"));
+  }
+
+  private static String taskName(Universe universe) {
+    return CustomerTask.findIncompleteByTargetUUID(universe.getUniverseUUID()).stream()
+        .map(CustomerTask::getCustomTypeName)
+        .findFirst()
+        .orElse(null);
   }
 
   // Once submitted, the task gets time to finish before the next tick submits another.
@@ -156,9 +177,9 @@ public class AeonPipelineRefresherTest extends FakeDBApplication {
   }
 
   @Test
-  public void nothingIsRefreshedWhileTheExportIsSwitchedOff() {
-    mutableConfigFactory.globalRuntimeConf().setValue("yb.pa.aeon.db_node_metrics_export", "false");
-    universe(UUID.randomUUID(), 15);
+  public void nothingIsRefreshedWhileYbaCollectsNoMetricsFromTheUniverse() {
+    Universe universe = universe(UUID.randomUUID(), 15);
+    mutableConfigFactory.forUniverse(universe).setValue("yb.metrics.collection_level", "off");
 
     refresher.refresh(integration);
 

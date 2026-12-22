@@ -8,7 +8,7 @@ import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.commissioner.tasks.payload.NodeAgentRpcPayload;
 import com.yugabyte.yw.common.NodeAgentClient;
 import com.yugabyte.yw.common.SwamperHelper;
-import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
+import com.yugabyte.yw.common.aeon.AeonMetricsExport;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
@@ -46,15 +46,18 @@ public class ConfigureNodeExporterTls extends UniverseTaskBase {
 
   private final SwamperHelper swamperHelper;
   private final NodeAgentRpcPayload nodeAgentRpcPayload;
+  private final AeonMetricsExport aeonMetricsExport;
 
   @Inject
   protected ConfigureNodeExporterTls(
       BaseTaskDependencies baseTaskDependencies,
       SwamperHelper swamperHelper,
-      NodeAgentRpcPayload nodeAgentRpcPayload) {
+      NodeAgentRpcPayload nodeAgentRpcPayload,
+      AeonMetricsExport aeonMetricsExport) {
     super(baseTaskDependencies);
     this.swamperHelper = swamperHelper;
     this.nodeAgentRpcPayload = nodeAgentRpcPayload;
+    this.aeonMetricsExport = aeonMetricsExport;
   }
 
   @Override
@@ -168,7 +171,7 @@ public class ConfigureNodeExporterTls extends UniverseTaskBase {
       return;
     }
     List<Cluster> clusters = universe.getUniverseDetails().clusters;
-    boolean aeon = getInstanceOf(OtelCollectorConfigGenerator.class).runsAeonPipeline(universe);
+    boolean aeon = aeonMetricsExport.isOn(universe);
     for (Cluster cluster : clusters) {
       if (cluster.userIntent.metricsExportConfig == null && !aeon) {
         continue;

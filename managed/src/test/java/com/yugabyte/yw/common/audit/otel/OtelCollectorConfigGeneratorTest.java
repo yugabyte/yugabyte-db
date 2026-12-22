@@ -2361,7 +2361,6 @@ public class OtelCollectorConfigGeneratorTest extends FakeDBApplication {
 
   /** Registers the universe with a new Aeon integration, scraped every 15 s. */
   private AeonIntegration sendToAeon() {
-    mutableConfigFactory.globalRuntimeConf().setValue("yb.pa.aeon.db_node_metrics_export", "true");
     Date now = new Date();
     AeonIntegration integration = new AeonIntegration();
     integration.setUuid(UUID.fromString("11111111-1111-1111-1111-111111111111"));
@@ -2430,13 +2429,14 @@ public class OtelCollectorConfigGeneratorTest extends FakeDBApplication {
   }
 
   @Test
-  public void generateOtelColConfigNoAeonMetricsWhileTheFlagIsOff() {
-    sendToAeon();
-    mutableConfigFactory.globalRuntimeConf().setValue("yb.pa.aeon.db_node_metrics_export", "false");
+  public void generateOtelColConfigAeonScrapeTimeoutIsTheInterval() {
+    AeonIntegration integration = sendToAeon();
+    integration.setMetricsScrapeIntervalSec(120);
+    integration.update();
 
     String result = generateConfig(null, null, null);
 
-    assertThat(result, not(containsString("aeon")));
+    assertThat(result, containsString("scrape_interval: 120s, scrape_timeout: 120s"));
   }
 
   @Test

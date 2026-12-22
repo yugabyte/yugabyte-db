@@ -3838,11 +3838,6 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   }
 
   /**
-   * Create a task to update the swamper target file
-   *
-   * @param removeFile, flag to state if we want to remove the swamper or not
-   */
-  /**
    * Brings the collectors of the universe's VM nodes in line with the Aeon pipeline the universe
    * has just gained or lost: rewrites their config, installing the collector where the universe
    * gains the pipeline and stopping it where nothing else needs it, then records the scrape
@@ -3905,6 +3900,11 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     createSwamperTargetUpdateTask(false);
   }
 
+  /**
+   * Create a task to update the swamper target file
+   *
+   * @param removeFile, flag to state if we want to remove the swamper or not
+   */
   public void createSwamperTargetUpdateTask(boolean removeFile) {
     if (!config.getBoolean(MetricQueryHelper.PROMETHEUS_MANAGEMENT_ENABLED)) {
       return;

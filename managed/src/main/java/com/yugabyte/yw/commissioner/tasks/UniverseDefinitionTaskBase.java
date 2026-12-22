@@ -90,7 +90,7 @@ import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.TableSpaceStructures;
 import com.yugabyte.yw.common.TableSpaceUtil;
 import com.yugabyte.yw.common.Util;
-import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
+import com.yugabyte.yw.common.aeon.AeonMetricsExport;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
 import com.yugabyte.yw.common.certmgmt.CertConfigType;
 import com.yugabyte.yw.common.certmgmt.EncryptionInTransitUtil;
@@ -3241,7 +3241,7 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
     if (!universe.getUniverseDetails().otelCollectorEnabled
         || !(OtelCollectorUtil.isMetricsExportEnabledInUniverse(
                 telemetryConfig.getMetricsExportConfig())
-            || getInstanceOf(OtelCollectorConfigGenerator.class).runsAeonPipeline(universe))) {
+            || getInstanceOf(AeonMetricsExport.class).isOn(universe))) {
       return;
     }
     Map<UUID, List<NodeDetails>> nodesByCluster =
