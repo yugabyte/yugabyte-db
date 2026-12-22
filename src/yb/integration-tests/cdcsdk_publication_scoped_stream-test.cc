@@ -37,6 +37,7 @@
 DECLARE_bool(TEST_cdcsdk_enable_publication_scoped_replication_slots);
 DECLARE_bool(TEST_cdcsdk_fail_publication_ddl_catalog_check);
 DECLARE_int32(TEST_cdcsdk_publication_ddl_delay_before_awaiting_commit_ms);
+DECLARE_int32(cdcsdk_publication_ddl_catalog_check_retry_interval_ms);
 DECLARE_uint32(cdcsdk_publication_dropped_tables_cleanup_interval_secs);
 DECLARE_bool(report_ysql_ddl_txn_status_to_master);
 DECLARE_int32(ysql_transaction_bg_task_wait_ms);
@@ -620,6 +621,7 @@ TEST_F(CDCSDKYsqlTest, TestAlterPublicationAddTableTimedOut) {
 TEST_F(CDCSDKYsqlTest, TestAlterPublicationAddTableCommitFoundByPoller) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_bg_task_wait_ms) = 100;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_publication_ddl_catalog_check_retry_interval_ms) = 500;
   ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */, false));
 
   auto table1 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
@@ -952,11 +954,18 @@ TEST_F(CDCSDKYsqlTest, TestCleanupOfPublicationDroppedTables) {
   CheckTabletsInCDCStateTable(
       expected_tablets, test_client(), stream_id, {}, "cdc_state rows after the cleanup",
       /* include_catalog_tables */ true);
+  auto stream_resp = ASSERT_RESULT(GetCDCStream(stream_id));
+  ASSERT_FALSE(stream_resp.stream().replica_identity_map().contains(table2.table_id()));
 
+  ASSERT_OK(conn.Execute("ALTER TABLE test2 REPLICA IDENTITY FULL"));
   ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 ADD TABLE test2"));
   VerifyTablesInStreamMetadata(
       stream_id, {table1.table_id(), table2.table_id(), table3.table_id()},
       "test2 is not set up again", std::nullopt, /* include_catalog_tables */ true);
+  stream_resp = ASSERT_RESULT(GetCDCStream(stream_id));
+  const auto& replica_identities = stream_resp.stream().replica_identity_map();
+  ASSERT_TRUE(replica_identities.contains(table2.table_id()));
+  ASSERT_EQ(replica_identities.at(table2.table_id()), PgReplicaIdentity::FULL);
 }
 
 // A slot bound to a publication cannot be created while a DDL on that publication is in flight: it
