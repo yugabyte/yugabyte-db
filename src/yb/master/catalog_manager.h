@@ -2099,10 +2099,11 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   Status CreateCdcStateTableIfNotFound(const LeaderEpoch& epoch) EXCLUDES(mutex_);
 
-  // Create a new XRepl stream, start mutation and add it to cdc_stream_map_.
-  // Caller is responsible for writing the stream to sys_catalog followed by CommitMutation.
-  // or calling ReleaseAbandonedXReplStream to release the unused stream.
-  Result<scoped_refptr<CDCStreamInfo>> InitNewXReplStream() EXCLUDES(mutex_);
+  // Create new XRepl streams, start their mutations in StreamId order and add them to
+  // cdc_stream_map_. The streams are returned in StreamId order.
+  // Caller is responsible for writing the streams to sys_catalog followed by CommitMutation.
+  // or calling ReleaseAbandonedXReplStream to release the unused streams.
+  std::vector<scoped_refptr<CDCStreamInfo>> InitNewXReplStreams(size_t count) EXCLUDES(mutex_);
   void ReleaseAbandonedXReplStream(const xrepl::StreamId& stream_id) EXCLUDES(mutex_);
 
   Status BackfillMetadataForXRepl(const TableInfoPtr& table_info, const LeaderEpoch& epoch);
