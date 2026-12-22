@@ -167,9 +167,9 @@ class PgWrapper : public ProcessWrapper {
   key_t ysql_conn_mgr_stats_shmem_key_;
 };
 
-// What a postmaster reload did: rewrote the config files first, or only sent the SIGHUP because the
-// certificates behind unchanged paths were replaced.
-YB_DEFINE_ENUM(PgReloadType, (kConfigRewritten)(kSignalOnly));
+// The postmaster reloads the connection manager has to follow: ysql_pg.conf was rewritten for a new
+// ysql_pg_conf_csv, or the certificates behind unchanged paths were replaced.
+YB_DEFINE_ENUM(PgReloadType, (kPgConfCsvChanged)(kCertificatesReloaded));
 
 // Keeps a PostgreSQL process running in the background, and restarts it in case it crashes.
 // Starts a separate thread to monitor the child process.
@@ -196,9 +196,9 @@ class PgSupervisor : public ProcessSupervisor {
 
   using ReloadCallback = std::function<void(PgReloadType)>;
 
-  // Sets a callback to run after each postmaster reload, even one that failed: with a dead
-  // postmaster the config files are written but the SIGHUP fails. nullptr clears it; a call already
-  // in progress may still finish afterwards.
+  // Sets a callback to run after each postmaster reload of a PgReloadType, even one that failed:
+  // with a dead postmaster the config files are written but the SIGHUP fails. nullptr clears it; a
+  // call already in progress may still finish afterwards.
   //
   // It is never called with mtx_ held. The connection manager's callback takes its supervisor's
   // mutex, which that supervisor holds while its start waits for ours to have started PG
@@ -218,6 +218,9 @@ class PgSupervisor : public ProcessSupervisor {
   key_t GetYsqlConnManagerStatsShmkey();
 
  private:
+  // UpdateAndReloadConfig(), then reload_callback_.
+  Status UpdateAndReloadConfigForPgConfCsv() EXCLUDES(mtx_);
+
   Status RegisterPgFlagChangeNotifications() REQUIRES(mtx_);
   Status RegisterReloadConfigCallback(const void* flag_ptr) REQUIRES(mtx_);
   void DeregisterPgFlagChangeNotifications() REQUIRES(mtx_);
@@ -230,9 +233,9 @@ class PgSupervisor : public ProcessSupervisor {
   PgWrapperContext* server_;
   std::vector<FlagCallbackRegistration> flag_callbacks_ GUARDED_BY(mtx_);
   ReloadCallback reload_callback_ GUARDED_BY(mtx_);
-  // A flag changed while there was no process wrapper to write the config files. The next start
-  // writes them, and reload_callback_ is run then.
-  bool missed_config_change_ GUARDED_BY(mtx_) = false;
+  // ysql_pg_conf_csv changed while there was no process wrapper to write ysql_pg.conf. The next
+  // start writes it, and reload_callback_ is run then.
+  bool missed_pg_conf_csv_change_ GUARDED_BY(mtx_) = false;
   key_t ysql_conn_mgr_stats_shmem_key_ = 0;
   const bool starts_paused_;
 

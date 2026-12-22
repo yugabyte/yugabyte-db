@@ -772,6 +772,24 @@ public class TestConnMgrSslSettings extends BaseYsqlConnMgr {
   }
 
   /*
+   * No PG flag other than ysql_pg_conf_csv can change the ssl_* settings, so conn mgr does not
+   * follow the postmaster's reload for those.
+   */
+  @Test
+  public void testOtherPgFlagChangeDoesNotReloadConnMgr() throws Exception {
+    Assume.assumeTrue(connectionEndpoint == ConnectionEndpoint.YSQL_CONN_MGR);
+    TServerLogWatcher postmaster =
+        watchTServerLog(null, "received SIGHUP, reloading configuration files");
+    TServerLogWatcher connMgr = watchTServerLog(null, "reloaded tls options for");
+    setServerFlagOnAll("ysql_log_min_duration_statement", "60000");
+    postmaster.await(30000);
+
+    // Leave time for a conn mgr reload to show up.
+    Thread.sleep(3000);
+    assertEquals("Conn mgr reloads", 0, connMgr.count());
+  }
+
+  /*
    * Rotating the server certificate in place changes no setting, only the files behind the same
    * paths, so conn mgr has to rebuild its TLS context even though its config is unchanged.
    */
