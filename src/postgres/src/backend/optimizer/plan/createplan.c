@@ -146,7 +146,8 @@ static bool yb_single_row_update_or_delete_path(PlannerInfo *root,
 												List **result_tlist,
 												List **returning_cols,
 												bool *no_row_trigger,
-												List **no_update_index_list);
+												List **no_update_index_list,
+												YbRowChecks **row_checks);
 static ModifyTable *create_modifytable_plan(PlannerInfo *root, ModifyTablePath *best_path);
 static Limit *create_limit_plan(PlannerInfo *root, LimitPath *best_path,
 								int flags);
@@ -3518,7 +3519,8 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 									List **result_tlist,
 									List **returning_cols,
 									bool *no_row_trigger,
-									List **no_update_index_list)
+									List **no_update_index_list,
+									YbRowChecks **row_checks)
 {
 	RelOptInfo *relInfo = NULL;
 	Oid			relid;
@@ -3879,18 +3881,6 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 		return false;
 	}
 
-	/*
-	 * Cannot allow check constraints for single-row update as we will need
-	 * to ensure we read all columns they reference to check them correctly.
-	 */
-	if (path->operation == CMD_UPDATE &&
-		tupDesc->constr &&
-		tupDesc->constr->num_check > 0)
-	{
-		RelationClose(relation);
-		return false;
-	}
-
 	/* Ensure the subpath is an index path. */
 	if (!IsA(index_path, IndexPath))
 	{
@@ -4020,6 +4010,29 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 	{
 		RelationClose(relation);
 		return false;
+	}
+
+	/*
+	 * Row checks (NOT NULL, CHECK, RLS and view checks) are performed on the
+	 * new row, which this path builds without reading the stored row. Keep the
+	 * path only if none of them needs the stored row.
+	 */
+	if (path->operation == CMD_UPDATE)
+	{
+		List *wcoLists = path->withCheckOptionLists;
+		*row_checks = YbClassifyRowChecks(relation, path->operation,
+										  ONCONFLICT_NONE,
+										  update_attrs,
+										  pushdown_update_attrs,
+										  (wcoLists ? linitial(wcoLists) : NIL),
+										  linitial_int(path->resultRelations));
+
+		if ((*row_checks)->needs_stored_row)
+		{
+			*row_checks = NULL;
+			RelationClose(relation);
+			return false;
+		}
 	}
 
 	/*
@@ -4197,6 +4210,7 @@ create_modifytable_plan(PlannerInfo *root, ModifyTablePath *best_path)
 	List	   *returning_cols = NIL;
 	List	   *column_refs = NIL;
 	bool		yb_is_single_row_update_or_delete;
+	YbRowChecks *row_checks = NULL;
 
 	/*
 	 * If we are a single row UPDATE/DELETE in a YB relation, add Result subplan
@@ -4210,7 +4224,8 @@ create_modifytable_plan(PlannerInfo *root, ModifyTablePath *best_path)
 											&returning_cols, &no_row_trigger,
 											(best_path->operation == CMD_UPDATE ?
 											 &no_update_index_list :
-											 NULL));
+											 NULL),
+											&row_checks);
 	if (yb_is_single_row_update_or_delete)
 	{
 		subplan = (Plan *) make_one_row_result(result_tlist, NULL,
@@ -4253,6 +4268,7 @@ create_modifytable_plan(PlannerInfo *root, ModifyTablePath *best_path)
 	plan->ybColumnRefs = column_refs;
 	plan->no_row_trigger = no_row_trigger;
 	plan->yb_skip_entities = YbInitSkippableEntities(no_update_index_list);
+	plan->ybRowChecks = row_checks;
 	plan->ybInsertOnConflictPushdownPossible = YbIocPushdownPossible(root, plan);
 
 	copy_generic_path_info(&plan->plan, &best_path->path);

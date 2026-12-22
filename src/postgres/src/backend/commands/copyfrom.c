@@ -1586,7 +1586,8 @@ yb_process_more_batches:
 				 */
 				if (resultRelInfo->ri_FdwRoutine == NULL &&
 					resultRelInfo->ri_RelationDesc->rd_att->constr)
-					ExecConstraints(resultRelInfo, myslot, estate, mtstate);
+					ExecConstraints(resultRelInfo, myslot, estate,
+									NULL /* yb_row_checks */ );
 
 				/*
 				 * Also check the tuple against the partition constraint, if

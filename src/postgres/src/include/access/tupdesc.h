@@ -33,6 +33,9 @@ typedef struct ConstrCheck
 	bool		ccenforced;
 	bool		ccvalid;
 	bool		ccnoinherit;	/* this is a non-inheritable constraint */
+
+	/* YB fields */
+	Oid			yb_ccoid;		/* pg_constraint OID, if from the relcache */
 } ConstrCheck;
 
 /* This structure contains constraints of a tuple */

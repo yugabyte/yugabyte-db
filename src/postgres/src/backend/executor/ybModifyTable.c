@@ -107,6 +107,33 @@ YBCIsSingleRowTxnCapableRel(ResultRelInfo *resultRelInfo)
 }
 
 /*
+ * Whether an INSERT may run its views' checks before the write.  It can't
+ * when a conflicting row skips the write and so raises no view error.
+ */
+bool
+YbViewCheckCanPrecedeWrite(OnConflictAction action)
+{
+	return action == ONCONFLICT_NONE || action == ONCONFLICT_YB_REPLACE;
+}
+
+static bool
+YbHasViewCheck(ModifyTable *plan)
+{
+	ListCell   *lc1;
+	ListCell   *lc2;
+
+	foreach(lc1, plan->withCheckOptionLists)
+	{
+		foreach(lc2, (List *) lfirst(lc1))
+		{
+			if (lfirst_node(WithCheckOption, lc2)->kind == WCO_VIEW_CHECK)
+				return true;
+		}
+	}
+	return false;
+}
+
+/*
  * Returns whether the planned statement may use the single-shard transaction
  * fast path.
  */
@@ -150,6 +177,16 @@ YbIsSingleRowModifyTxnPlanned(PlannedStmt *pstmt, EState *estate)
 	 */
 	if (castNode(ModifyTable, pstmt->planTree)->onConflictAction == ONCONFLICT_NOTHING &&
 		!resultRelInfo->ri_ybUseIocPushdown)
+		return false;
+
+	/*
+	 * A view's check runs after the write, and a conflicting row raises no
+	 * view error, so it can't move before the write as it does for a plain
+	 * INSERT.  Use a distributed transaction, which a failed check rolls back.
+	 */
+	if (!YbViewCheckCanPrecedeWrite(castNode(ModifyTable,
+											 pstmt->planTree)->onConflictAction) &&
+		YbHasViewCheck(castNode(ModifyTable, pstmt->planTree)))
 		return false;
 
 	return true;
@@ -1295,7 +1332,7 @@ YbExecInsertRow(ResultRelInfo *resultRelInfo, TupleTableSlot *slot,
 	Relation	rel = resultRelInfo->ri_RelationDesc;
 
 	if (RelationGetDescr(rel)->constr)
-		ExecConstraints(resultRelInfo, slot, estate, NULL /* mtstate */ );
+		ExecConstraints(resultRelInfo, slot, estate, NULL /* yb_row_checks */ );
 
 	YBCExecuteInsert(rel, slot, ONCONFLICT_NONE);
 
@@ -1973,4 +2010,35 @@ YbIsPartialIndexPredicateSatisfied(IndexInfo *indexInfo, EState *estate)
 
 	/* Skip this index-update if the predicate isn't satisfied */
 	return ExecQual(predicate, GetPerTupleExprContext(estate));
+}
+
+/*
+ * YbGetRowChecks
+ *
+ * The row checks to pass to ExecConstraints for a new row built without
+ * reading the stored one, whose slot holds placeholders for the columns the
+ * write doesn't know.
+ *
+ * Use this rather than ri_ybRowChecks.  Without row checks, ExecConstraints
+ * would treat the slot as a whole row, and a CHECK that reads a NULL
+ * placeholder would pass.  Row checks of another relation, such as the root or
+ * another partition, would skip the wrong checks.  So both are errors here.
+ */
+const YbRowChecks *
+YbGetRowChecks(ResultRelInfo *resultRelInfo)
+{
+	Relation	rel = resultRelInfo->ri_RelationDesc;
+	const YbRowChecks *checks = resultRelInfo->ri_ybRowChecks;
+
+	if (checks == NULL)
+		elog(ERROR, "no row checks for a write to relation \"%s\" that doesn't read the row",
+			 RelationGetRelationName(rel));
+	if (checks->relid != RelationGetRelid(rel))
+		elog(ERROR, "row checks for relation %u used on relation %u",
+			 checks->relid, RelationGetRelid(rel));
+	if (checks->needs_stored_row)
+		elog(ERROR, "a write to relation \"%s\" must read the row first",
+			 RelationGetRelationName(rel));
+
+	return checks;
 }
