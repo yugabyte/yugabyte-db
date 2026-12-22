@@ -42,6 +42,7 @@
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "utils/datum.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/tuplesort.h"
@@ -833,25 +834,10 @@ void
 AddTupleToOuterBatchTS(YbBatchedNestLoopState *bnlstate,
 					   TupleTableSlot *slot)
 {
-	MemoryContext oldcxt;
-	MinimalTuple tuple;
-
 	tuplestore_puttupleslot(bnlstate->bnl_tupleStoreState,
 							slot);
 	bnlstate->bnl_batchMatchedInfo =
 		lappend_int(bnlstate->bnl_batchMatchedInfo, 0);
-
-	/*
-	 * CreateBatch takes this row's inner scan params from slot, and they must
-	 * stay valid until the inner scan has run for the whole batch.  A row
-	 * read back from the tuplestore lives only until the next read once the
-	 * store spills to disk, so keep a copy for the batch, as the hash strategy
-	 * does.
-	 */
-	oldcxt = MemoryContextSwitchTo(bnlstate->bnl_batchcxt);
-	tuple = ExecCopySlotMinimalTuple(slot);
-	MemoryContextSwitchTo(oldcxt);
-	ExecStoreMinimalTuple(tuple, slot, false);
 }
 
 bool
@@ -944,8 +930,6 @@ FreeBatchTS(YbBatchedNestLoopState *bnlstate)
 	tuplestore_clear(bnlstate->bnl_tupleStoreState);
 	list_free(bnlstate->bnl_batchMatchedInfo);
 	bnlstate->bnl_batchMatchedInfo = NIL;
-	/* The outer slot may still point at a row in bnl_batchcxt. */
-	ExecClearTuple(bnlstate->js.ps.ps_ExprContext->ecxt_outertuple);
 	MemoryContextReset(bnlstate->bnl_batchcxt);
 }
 
@@ -1040,6 +1024,30 @@ CreateBatch(YbBatchedNestLoopState *bnlstate, ExprContext *econtext)
 				prm->value = slot_getattr(econtext->ecxt_outertuple,
 										  nlp->paramval->varattno,
 										  &(prm->isnull));
+
+				/*
+				 * The inner scan reads this param only after the whole batch
+				 * is collected, but the outer slot is overwritten by the next
+				 * row.  The hash strategy points the slot at its own copy of
+				 * the row; the tuplestore strategy does not, because the
+				 * tuplestore frees its in-memory rows once it spills to disk,
+				 * so copy the by-reference values for the batch.
+				 */
+				if (bnlstate->bnl_batchcxt && !prm->isnull)
+				{
+					Form_pg_attribute attr =
+						TupleDescAttr(econtext->ecxt_outertuple->tts_tupleDescriptor,
+									  nlp->paramval->varattno - 1);
+
+					if (!attr->attbyval)
+					{
+						MemoryContext oldcxt =
+							MemoryContextSwitchTo(bnlstate->bnl_batchcxt);
+
+						prm->value = datumCopy(prm->value, false, attr->attlen);
+						MemoryContextSwitchTo(oldcxt);
+					}
+				}
 			}
 			else
 			{
