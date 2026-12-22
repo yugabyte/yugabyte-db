@@ -148,7 +148,8 @@ Schema changes in different databases don't wait for each other.
 The following statements don't take part in this ordering, and can run alongside other DDLs:
 
 - `CREATE DATABASE`.
-- DDL on temporary tables.
+- DDL that doesn't change shared catalog state, such as DDL on temporary tables.
+- DDL replayed during a backup restore or database clone.
 - `ANALYZE` run by the [Auto Analyze](../../../additional-features/auto-analyze/) service. An `ANALYZE` that you run yourself does wait its turn.
 
 Role and privilege changes do take part, with some differences because roles are shared by all databases. See [Role and password changes](#role-and-password-changes).
