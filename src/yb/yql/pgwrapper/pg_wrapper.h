@@ -13,6 +13,7 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <optional>
 #include <string>
 #include <variant>
@@ -166,6 +167,10 @@ class PgWrapper : public ProcessWrapper {
   key_t ysql_conn_mgr_stats_shmem_key_;
 };
 
+// What a postmaster reload did: rewrote the config files first, or only sent the SIGHUP because the
+// certificates behind unchanged paths were replaced.
+YB_DEFINE_ENUM(PgReloadType, (kConfigRewritten)(kSignalOnly));
+
 // Keeps a PostgreSQL process running in the background, and restarts it in case it crashes.
 // Starts a separate thread to monitor the child process.
 class PgSupervisor : public ProcessSupervisor {
@@ -186,8 +191,20 @@ class PgSupervisor : public ProcessSupervisor {
   // once, at construction, so that the connection manager is created to match.
   bool starts_paused() const { return starts_paused_; }
 
-  Status ReloadConfig();
-  Status UpdateAndReloadConfig();
+  Status ReloadConfig() EXCLUDES(mtx_);
+  Status UpdateAndReloadConfig() EXCLUDES(mtx_);
+
+  using ReloadCallback = std::function<void(PgReloadType)>;
+
+  // Sets a callback to run after each postmaster reload, even one that failed: with a dead
+  // postmaster the config files are written but the SIGHUP fails. nullptr clears it; a call already
+  // in progress may still finish afterwards.
+  //
+  // It is never called with mtx_ held. The connection manager's callback takes its supervisor's
+  // mutex, which that supervisor holds while its start waits for ours to have started PG
+  // (WaitForProcessStartAfterLastRestart), so calling it under mtx_ would deadlock.
+  void SetReloadCallback(ReloadCallback callback) EXCLUDES(mtx_);
+
   std::shared_ptr<ProcessWrapper> CreateProcessWrapper() override;
 
   // Writes all PG config files (GUC, HBA, ident) into tmp_dir using the given CSV overrides
@@ -207,10 +224,15 @@ class PgSupervisor : public ProcessSupervisor {
 
   void PrepareForStop() REQUIRES(mtx_) override;
   Status PrepareForStart() REQUIRES(mtx_) override;
+  void ProcessStartedBySupervisorThread() EXCLUDES(mtx_) override;
 
   PgProcessConf conf_;
   PgWrapperContext* server_;
   std::vector<FlagCallbackRegistration> flag_callbacks_ GUARDED_BY(mtx_);
+  ReloadCallback reload_callback_ GUARDED_BY(mtx_);
+  // A flag changed while there was no process wrapper to write the config files. The next start
+  // writes them, and reload_callback_ is run then.
+  bool missed_config_change_ GUARDED_BY(mtx_) = false;
   key_t ysql_conn_mgr_stats_shmem_key_ = 0;
   const bool starts_paused_;
 

@@ -132,6 +132,7 @@ void ProcessSupervisor::RunThread() {
       SleepFor(MonoDelta::FromSeconds(1));
     } else {
       cond_.notify_all();
+      ProcessStartedBySupervisorThread();
     }
   }
   LOG(INFO) << "Supervisor thread for " << process_name << " exiting";

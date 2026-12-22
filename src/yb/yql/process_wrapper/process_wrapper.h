@@ -110,6 +110,9 @@ class ProcessSupervisor {
   std::shared_ptr<ProcessWrapper> process_wrapper_ GUARDED_BY(mtx_) = nullptr;
   virtual void PrepareForStop() {}
   virtual Status PrepareForStart() { return Status::OK(); }
+  // Called by the supervisor thread after each successful start it makes, without mtx_ held. The
+  // start made by Start() itself is not reported.
+  virtual void ProcessStartedBySupervisorThread() EXCLUDES(mtx_) {}
   virtual std::string GetProcessName() = 0;
 
  private:

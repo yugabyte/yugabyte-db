@@ -1798,26 +1798,65 @@ Status PgSupervisor::StartAndMaybePause() {
 }
 
 Status PgSupervisor::ReloadConfig() {
-  std::lock_guard lock(mtx_);
-  if (process_wrapper_) {
-    return process_wrapper_->ReloadConfig();
+  Status status;
+  ReloadCallback callback;
+  {
+    std::lock_guard lock(mtx_);
+    if (process_wrapper_) {
+      status = process_wrapper_->ReloadConfig();
+    }
+    callback = reload_callback_;
   }
-  return Status::OK();
+  if (callback) {
+    callback(PgReloadType::kSignalOnly);
+  }
+  return status;
 }
 
 Status PgSupervisor::UpdateAndReloadConfig() {
-  // See GHI #16055. TSAN detects that Start() and UpdateAndReloadConfig each acquire M0 and M1 in
-  // inverse order which may run into a deadlock. However, Start() is always called first and will
-  // acquire M0 and M1 before it registers the callback UpdateAndReloadConfig() and will never
-  // be called again. Thus the deadlock called out by TSAN is not possible. Silence TSAN warnings
-  // from this function to prevent spurious failures.
-  debug::ScopedTSANIgnoreSync ignore_sync;
-  debug::ScopedTSANIgnoreReadsAndWrites ignore_reads_and_writes;
-  std::lock_guard lock(mtx_);
-  if (process_wrapper_) {
-    return process_wrapper_->UpdateAndReloadConfig();
+  Status status;
+  ReloadCallback callback;
+  {
+    // See GHI #16055. TSAN detects that Start() and UpdateAndReloadConfig each acquire M0 and M1 in
+    // inverse order which may run into a deadlock. However, Start() is always called first and will
+    // acquire M0 and M1 before it registers the callback UpdateAndReloadConfig() and will never
+    // be called again. Thus the deadlock called out by TSAN is not possible. Silence TSAN warnings
+    // from this block to prevent spurious failures.
+    debug::ScopedTSANIgnoreSync ignore_sync;
+    debug::ScopedTSANIgnoreReadsAndWrites ignore_reads_and_writes;
+    std::lock_guard lock(mtx_);
+    if (!process_wrapper_) {
+      missed_config_change_ = true;
+      return Status::OK();
+    }
+    status = process_wrapper_->UpdateAndReloadConfig();
+    callback = reload_callback_;
   }
-  return Status::OK();
+  if (callback) {
+    callback(PgReloadType::kConfigRewritten);
+  }
+  return status;
+}
+
+void PgSupervisor::SetReloadCallback(ReloadCallback callback) {
+  std::lock_guard lock(mtx_);
+  reload_callback_ = std::move(callback);
+}
+
+void PgSupervisor::ProcessStartedBySupervisorThread() {
+  ReloadCallback callback;
+  {
+    std::lock_guard lock(mtx_);
+    // Not on every start: a crash-looping postmaster would keep reloading conn mgr.
+    if (!missed_config_change_) {
+      return;
+    }
+    missed_config_change_ = false;
+    callback = reload_callback_;
+  }
+  if (callback) {
+    callback(PgReloadType::kConfigRewritten);
+  }
 }
 
 Status PgSupervisor::RegisterReloadConfigCallback(const void* flag_ptr) {

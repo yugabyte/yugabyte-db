@@ -381,7 +381,8 @@ static inline void od_system_server(void *arg)
 		}
 		client->rule = NULL;
 		client->config_listen = server->config;
-		client->tls = server->tls;
+		client->tls = atomic_load_explicit(&server->tls,
+						   memory_order_acquire);
 		client->time_accept = 0;
 		client->notify_io = notify_io;
 		client->time_accept = machine_time_us();
@@ -788,7 +789,8 @@ void od_system_config_reload(od_system_t *system)
 			}
 			if (tls == NULL)
 				continue;
-			server->tls = tls;
+			atomic_store_explicit(&server->tls, tls,
+					      memory_order_release);
 		}
 		server->config->tls_opts->tls_mode = new_mode;
 		od_log(&instance->logger, "reload-config", NULL, NULL,

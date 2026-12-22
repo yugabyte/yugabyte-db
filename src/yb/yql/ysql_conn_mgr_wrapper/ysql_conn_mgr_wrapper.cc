@@ -14,6 +14,8 @@
 
 #include <boost/algorithm/string.hpp>
 
+#include "yb/gutil/casts.h"
+
 #include "yb/rpc/secure_stream.h"
 
 #include "yb/util/env_util.h"
@@ -24,13 +26,13 @@
 #include "yb/util/string_trim.h"
 #include "yb/util/path_util.h"
 #include "yb/util/pg_util.h"
+#include "yb/util/status_log.h"
 
 #include "yb/yql/pgwrapper/pg_wrapper.h"
 #include "yb/yql/ysql_conn_mgr_wrapper/ysql_conn_mgr_stats.h"
 
 DECLARE_bool(openssl_require_fips);
 DECLARE_bool(enable_ysql_conn_mgr_stats);
-DECLARE_string(ysql_pg_conf_csv);
 DECLARE_int32(ysql_max_connections);
 DECLARE_string(ysql_conn_mgr_warmup_db);
 DECLARE_string(TEST_ysql_conn_mgr_dowarmup_all_pools_mode);
@@ -333,7 +335,8 @@ Status YsqlConnMgrWrapper::Start() {
     LOG(INFO) << "Superuser connections will be made sticky in ysql connection manager";
 
   std::vector<std::string> argv{
-      ysql_conn_mgr_executable, VERIFY_RESULT(conf_.CreateYsqlConnMgrConfigAndGetPath())};
+      ysql_conn_mgr_executable,
+      VERIFY_RESULT(conf_.CreateYsqlConnMgrConfigAndGetPath(RereadPgConf::kTrue))};
   proc_.emplace(ysql_conn_mgr_executable, argv);
   proc_->SetEnv("YB_YSQLCONNMGR_PDEATHSIG", Format("$0", SIGINT));
 
@@ -436,27 +439,46 @@ Status YsqlConnMgrWrapper::ReloadConfig() {
 }
 
 Status YsqlConnMgrWrapper::UpdateAndReloadConfig() {
-  RETURN_NOT_OK(conf_.CreateYsqlConnMgrConfigAndGetPath());
+  return UpdateAndReloadConfig(RereadPgConf::kFalse);
+}
+
+Status YsqlConnMgrWrapper::UpdateAndReloadConfig(RereadPgConf reread_pg_conf) {
+  RETURN_NOT_OK(conf_.CreateYsqlConnMgrConfigAndGetPath(reread_pg_conf));
   return ReloadConfig();
 }
 
 YsqlConnMgrSupervisor::YsqlConnMgrSupervisor(
     const YsqlConnMgrConf& conf, key_t stat_shm_key,
-    YsqlConnMgrWrapper::PgProcessStartWaiter pg_start_waiter, PgConfRewriter pg_conf_rewriter)
+    YsqlConnMgrWrapper::PgProcessStartWaiter pg_start_waiter)
     : ProcessSupervisor(conf.cgroup),
       conf_(conf),
       stat_shm_key_(stat_shm_key),
-      pg_start_waiter_(std::move(pg_start_waiter)),
-      pg_conf_rewriter_(std::move(pg_conf_rewriter)) {}
+      pg_start_waiter_(std::move(pg_start_waiter)) {}
 
 std::shared_ptr<ProcessWrapper> YsqlConnMgrSupervisor::CreateProcessWrapper() {
   return std::make_shared<YsqlConnMgrWrapper>(conf_, stat_shm_key_, pg_start_waiter_);
 }
 
 void YsqlConnMgrSupervisor::UpdateAndReloadConfig() {
+  DoUpdateAndReloadConfig(RereadPgConf::kFalse);
+}
+
+void YsqlConnMgrSupervisor::RereadPgConfAndReloadConfig() {
+  DoUpdateAndReloadConfig(RereadPgConf::kTrue);
+}
+
+void YsqlConnMgrSupervisor::ReloadConfig() {
   std::lock_guard lock(mtx_);
   if (process_wrapper_) {
-    const Status status = process_wrapper_->UpdateAndReloadConfig();
+    WARN_NOT_OK(process_wrapper_->ReloadConfig(), "Failed to reload config");
+  }
+}
+
+void YsqlConnMgrSupervisor::DoUpdateAndReloadConfig(RereadPgConf reread_pg_conf) {
+  std::lock_guard lock(mtx_);
+  if (process_wrapper_) {
+    const Status status =
+        down_cast<YsqlConnMgrWrapper&>(*process_wrapper_).UpdateAndReloadConfig(reread_pg_conf);
     if (!status.ok()) {
       LOG(ERROR) << "Failed to update and reload config: " << status;
     }
@@ -481,22 +503,6 @@ Status YsqlConnMgrSupervisor::RegisterFlagChangeNotifications() {
     if (tags.contains(FlagTag::kConnMgr)) {
       RETURN_NOT_OK(RegisterReloadConfigCallback(flag.flag_ptr));
     }
-  }
-
-  // The ssl_* values reach conn mgr through ysql_pg.conf. PgSupervisor's callback on the same flag
-  // may run before or after ours: a paused conn mgr registers before PG, and PgSupervisor
-  // re-registers on every PG restart. So rewrite the file here rather than rely on the order.
-  if (FLAGS_ysql_conn_mgr_full_tls_handshake) {
-    flag_callbacks_.emplace_back(VERIFY_RESULT(RegisterFlagUpdateCallback(
-        &FLAGS_ysql_pg_conf_csv, "ReloadConnMgrConfig", [this] {
-          if (pg_conf_rewriter_) {
-            const Status status = pg_conf_rewriter_();
-            if (!status.ok()) {
-              LOG(WARNING) << "Failed to rewrite ysql_pg.conf for conn mgr: " << status;
-            }
-          }
-          UpdateAndReloadConfig();
-        })));
   }
 
   return Status::OK();

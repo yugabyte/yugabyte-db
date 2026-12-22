@@ -17,6 +17,7 @@
 
 #include "yb/util/flags/flags_callback.h"
 #include "yb/util/net/net_util.h"
+#include "yb/util/strongly_typed_bool.h"
 
 namespace yb {
 
@@ -30,11 +31,15 @@ class TabletServerIf;
 // YsqlConnMgrWrapper: managing one instance of a Ysql Connection Manager child process
 namespace ysql_conn_mgr_wrapper {
 
+// Whether to read ysql_pg.conf again rather than use the values cached from the last read.
+YB_STRONGLY_TYPED_BOOL(RereadPgConf);
+
 class YsqlConnMgrConf : public ProcessWrapperCommonConfig {
  public:
   explicit YsqlConnMgrConf(const std::string& data_path);
 
-  Result<std::string> CreateYsqlConnMgrConfigAndGetPath();
+  // The first call always reads ysql_pg.conf.
+  Result<std::string> CreateYsqlConnMgrConfigAndGetPath(RereadPgConf reread_pg_conf);
   void set_yb_tserver_key(uint64_t tserver_key);
   uint64_t yb_tserver_key();
 
@@ -79,6 +84,7 @@ class YsqlConnMgrWrapper : public yb::ProcessWrapper {
       const YsqlConnMgrConf& conf, key_t stat_shm_key, PgProcessStartWaiter pg_start_waiter);
   Status PreflightCheck() override;
   Status Start() override;
+  Status UpdateAndReloadConfig(RereadPgConf reread_pg_conf);
 
  private:
   std::string GetYsqlConnMgrExecutablePath();
@@ -94,22 +100,30 @@ class YsqlConnMgrWrapper : public yb::ProcessWrapper {
 // and restarting if needed.
 class YsqlConnMgrSupervisor : public yb::ProcessSupervisor {
  public:
-  // pg_conf_rewriter rewrites ysql_pg.conf from the current ysql_pg_conf_csv; see
-  // RegisterFlagChangeNotifications.
-  using PgConfRewriter = std::function<Status()>;
-
   YsqlConnMgrSupervisor(
       const YsqlConnMgrConf& conf, key_t stat_shm_key,
-      YsqlConnMgrWrapper::PgProcessStartWaiter pg_start_waiter = {},
-      PgConfRewriter pg_conf_rewriter = {});
+      YsqlConnMgrWrapper::PgProcessStartWaiter pg_start_waiter = {});
   ~YsqlConnMgrSupervisor() {}
 
 
   std::shared_ptr<ProcessWrapper> CreateProcessWrapper() override;
-  void UpdateAndReloadConfig();
+
+  // For a conn mgr flag change: uses the cached ysql_pg.conf values, so that a broken file does not
+  // block the change.
+  void UpdateAndReloadConfig() EXCLUDES(mtx_);
+
+  // For a rewritten ysql_pg.conf. Reloads even if no value changed, because the files behind the
+  // same paths may have.
+  void RereadPgConfAndReloadConfig() EXCLUDES(mtx_);
+
+  // For replaced certificates: only signals Odyssey. The paths in its config are unchanged, and a
+  // broken ysql_pg.conf must not block a certificate rotation.
+  void ReloadConfig() EXCLUDES(mtx_);
+
   Status StartIfNotStarted();
 
  private:
+  void DoUpdateAndReloadConfig(RereadPgConf reread_pg_conf) EXCLUDES(mtx_);
   Status RegisterFlagChangeNotifications() REQUIRES(mtx_);
   Status RegisterReloadConfigCallback(const void* flag_ptr) REQUIRES(mtx_);
   void DeregisterFlagChangeNotifications() REQUIRES(mtx_);
@@ -120,7 +134,6 @@ class YsqlConnMgrSupervisor : public yb::ProcessSupervisor {
   YsqlConnMgrConf conf_;
   key_t stat_shm_key_;
   YsqlConnMgrWrapper::PgProcessStartWaiter pg_start_waiter_;
-  PgConfRewriter pg_conf_rewriter_;
   std::vector<FlagCallbackRegistration> flag_callbacks_ GUARDED_BY(mtx_);
   std::string GetProcessName() override {
     return "Ysql Connection Manager";

@@ -61,6 +61,7 @@
 #include "yb/tserver/tserver_shared_mem.h"
 
 #include "yb/util/cgroups.h"
+#include "yb/util/enums.h"
 #include "yb/util/flags.h"
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
@@ -68,6 +69,7 @@
 #include "yb/util/mem_tracker.h"
 #include "yb/util/port_picker.h"
 #include "yb/util/result.h"
+#include "yb/util/scope_exit.h"
 #include "yb/util/size_literals.h"
 #include "yb/util/status_log.h"
 #include "yb/util/thread.h"
@@ -131,6 +133,7 @@ DECLARE_bool(enable_ysql_conn_mgr);
 DECLARE_bool(enable_ysql);
 DECLARE_bool(start_pgsql_proxy);
 DECLARE_bool(enable_ysql_conn_mgr_stats);
+DECLARE_bool(ysql_conn_mgr_full_tls_handshake);
 DECLARE_uint32(ysql_conn_mgr_port);
 
 
@@ -159,8 +162,28 @@ Result<std::unique_ptr<ysql_conn_mgr_wrapper::YsqlConnMgrSupervisor>> CreateYsql
   auto ysql_conn_mgr_supervisor = std::make_unique<ysql_conn_mgr_wrapper::YsqlConnMgrSupervisor>(
       ysql_conn_mgr_conf, conn_mgr_shmem_key, [pg_supervisor = &pg_supervisor](MonoDelta timeout) {
         return pg_supervisor->WaitForProcessStartAfterLastRestart(timeout);
-      },
-      [pg_supervisor = &pg_supervisor] { return pg_supervisor->UpdateAndReloadConfig(); });
+      });
+
+  // The ssl_* values reach conn mgr through ysql_pg.conf, which PgSupervisor writes. Set the
+  // callback before conn mgr starts, so that no change made after conn mgr reads the file is lost.
+  auto clear_reload_callback = CancelableScopeExit([&pg_supervisor] {
+    pg_supervisor.SetReloadCallback(nullptr);
+  });
+  if (FLAGS_ysql_conn_mgr_full_tls_handshake) {
+    pg_supervisor.SetReloadCallback(
+        [conn_mgr_supervisor = ysql_conn_mgr_supervisor.get()](pgwrapper::PgReloadType type) {
+          switch (type) {
+            case pgwrapper::PgReloadType::kConfigRewritten:
+              conn_mgr_supervisor->RereadPgConfAndReloadConfig();
+              return;
+            case pgwrapper::PgReloadType::kSignalOnly:
+              conn_mgr_supervisor->ReloadConfig();
+              return;
+          }
+          FATAL_INVALID_ENUM_VALUE(pgwrapper::PgReloadType, type);
+        });
+  }
+
   if (start_paused) {
     RETURN_NOT_OK(ysql_conn_mgr_supervisor->InitPaused());
   } else {
@@ -173,6 +196,7 @@ Result<std::unique_ptr<ysql_conn_mgr_wrapper::YsqlConnMgrSupervisor>> CreateYsql
   // Set the shared memory key for tserver so it can access stats as well.
   tablet_server.SetYsqlConnMgrStatsShmemKey(conn_mgr_shmem_key);
 
+  clear_reload_callback.Cancel();
   return std::move(ysql_conn_mgr_supervisor);
 }
 
@@ -444,6 +468,7 @@ Status ShutdownServicesImpl(Services& services) {
   // Otherwise the tserver could give up its lease while it continues to server queries.
   if (services.pg_supervisor) {
     LOG(WARNING) << "Stopping PostgreSQL";
+    services.pg_supervisor->SetReloadCallback(nullptr);
     services.pg_supervisor->Stop();
   }
 

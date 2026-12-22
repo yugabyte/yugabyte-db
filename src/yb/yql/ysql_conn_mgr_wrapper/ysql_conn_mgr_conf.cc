@@ -255,14 +255,15 @@ void YsqlConnMgrConf::UpdateLogSettings(const std::string& log_settings_str) {
   }
 }
 
-Result<std::string> YsqlConnMgrConf::CreateYsqlConnMgrConfigAndGetPath() {
+Result<std::string> YsqlConnMgrConf::CreateYsqlConnMgrConfigAndGetPath(
+    RereadPgConf reread_pg_conf) {
   UpdateLogSettings(FLAGS_ysql_conn_mgr_log_settings);
 
-  if (!conf_) {
+  const bool first_call = !conf_;
+  if (first_call) {
     RETURN_NOT_OK(UpdateConfigFromGFlags());
   }
-  // Re-read on every build, so a runtime ysql_pg_conf_csv change takes effect.
-  if (FLAGS_ysql_conn_mgr_full_tls_handshake) {
+  if (FLAGS_ysql_conn_mgr_full_tls_handshake && (first_call || reread_pg_conf)) {
     RETURN_NOT_OK(UpdateConfigFromYsqlPgConf());
   }
 
@@ -472,7 +473,7 @@ Status YsqlConnMgrConf::UpdateConfigFromYsqlPgConf() {
     ScopedSetMemoryContext set_memctx(memctx);
 
     // Not thread-safe: PG's config parser keeps its state in process-wide globals. Every path
-    // here (StartProcessUnlocked, YsqlConnMgrSupervisor::UpdateAndReloadConfig) holds the
+    // here (StartProcessUnlocked, YsqlConnMgrSupervisor::DoUpdateAndReloadConfig) holds the
     // supervisor's mtx_, and this is the only caller in the tserver.
     YbgStatus status = YbGetConfigFileValues(
         ysql_pgconf_file_.c_str(), names.data(), narrow_cast<int>(names.size()), values.data());

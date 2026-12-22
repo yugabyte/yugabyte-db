@@ -19,16 +19,23 @@ import static org.yb.AssertionWrappers.assertFalse;
 import static org.yb.AssertionWrappers.assertTrue;
 import static org.yb.AssertionWrappers.fail;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.security.Principal;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -41,6 +48,7 @@ import javax.net.ssl.SSLContext;
 import com.google.common.net.HostAndPort;
 
 import org.hamcrest.CoreMatchers;
+import org.junit.Assume;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
@@ -52,6 +60,7 @@ import org.yb.minicluster.MiniYBDaemon;
 import org.yb.pgsql.ConnectionEndpoint;
 import org.yb.util.ProcessUtil;
 import org.yb.util.RequiresLinux;
+import org.yb.util.ThrowingRunnable;
 import org.yb.ysqlconnmgr.TlsProbeFactory.RecordingKeyManager;
 
 /**
@@ -136,11 +145,15 @@ public class TestConnMgrSslSettings extends BaseYsqlConnMgr {
    */
   private void setUnvalidatedPgConfCsvOnAllTServers(String pgConfCsv) throws Exception {
     LOG.info("Setting ysql_pg_conf_csv at runtime without validation: {}", pgConfCsv);
+    runTsCliOnAllTServers("--flag_validate=false", "set_flag", "ysql_pg_conf_csv", pgConfCsv);
+  }
+
+  private void runTsCliOnAllTServers(String... args) throws Exception {
     for (HostAndPort tserver : miniCluster.getTabletServers().keySet()) {
-      ProcessUtil.runProcess(Arrays.asList(
-          TestUtils.findBinary("yb-ts-cli"), "--server_address", tserver.toString(),
-          "--flag_validate=false", "set_flag", "ysql_pg_conf_csv", pgConfCsv),
-          60 /* timeoutSeconds */);
+      List<String> command = new ArrayList<>(Arrays.asList(
+          TestUtils.findBinary("yb-ts-cli"), "--server_address", tserver.toString()));
+      command.addAll(Arrays.asList(args));
+      ProcessUtil.runProcess(command, 60 /* timeoutSeconds */);
     }
   }
 
@@ -186,6 +199,10 @@ public class TestConnMgrSslSettings extends BaseYsqlConnMgr {
 
     @Override
     public void reportErrorsAtEnd() {}
+
+    synchronized int count() {
+      return matched.size();
+    }
 
     /** Waits for a matching line, failing the test if none arrives within timeoutMs. */
     synchronized void await(long timeoutMs) throws InterruptedException {
@@ -618,10 +635,10 @@ public class TestConnMgrSslSettings extends BaseYsqlConnMgr {
   }
 
   /*
-   * ysql_pg_conf_csv is a runtime flag. Changing it rewrites ysql_pg.conf and SIGHUPs postgres,
-   * and conn mgr's supervisor then rebuilds ysql_conn_mgr.conf and SIGHUPs odyssey, which
-   * recreates its TLS context. Only new connections see the change; existing ones keep their
-   * session.
+   * ysql_pg_conf_csv is a runtime flag. On a change PgSupervisor rewrites ysql_pg.conf, SIGHUPs
+   * the postmaster and notifies conn mgr's supervisor, which rereads the file, rebuilds
+   * ysql_conn_mgr.conf and SIGHUPs Odyssey, which recreates its TLS context. Only new connections
+   * see the change; existing ones keep their session.
    */
   @Test
   public void testSslMinProtocolVersionReloadedAtRuntime() throws Exception {
@@ -732,5 +749,158 @@ public class TestConnMgrSslSettings extends BaseYsqlConnMgr {
     // The rejected reload must not have wedged the path: a good value still lands afterwards.
     setPgConfCsvOnAllTServers("ssl_min_protocol_version='" + TLS_1_3 + "'");
     TestUtils.waitFor(() -> !canConnectOffering(TLS_1_2), 30000);
+  }
+
+  /*
+   * One ysql_pg_conf_csv change signals the postmaster once. Conn mgr follows the postmaster's
+   * reload rather than asking for one of its own.
+   */
+  @Test
+  public void testPgConfChangeSignalsPostmasterOnce() throws Exception {
+    restartWithSslGucs("ssl_min_protocol_version='" + TLS_1_2 + "'");
+    assertTrue(canConnectOffering(TLS_1_2));
+
+    String sighup = "received SIGHUP, reloading configuration files";
+    TServerLogWatcher watcher = watchTServerLog(sighup, sighup);
+    setPgConfCsvOnAllTServers("ssl_min_protocol_version='" + TLS_1_3 + "'");
+    TestUtils.waitFor(() -> !canConnectOffering(TLS_1_2), 30000);
+    assertTrue(canConnectOffering(TLS_1_3));
+
+    // Leave time for a second signal to show up.
+    Thread.sleep(3000);
+    assertEquals("SIGHUPs received by the postmaster", 1, watcher.count());
+  }
+
+  /*
+   * Rotating the server certificate in place changes no setting, only the files behind the same
+   * paths, so conn mgr has to rebuild its TLS context even though its config is unchanged.
+   */
+  @Test
+  public void testServerCertificateRotation() throws Exception {
+    assertServerCertificateRotates(() -> {});
+  }
+
+  /*
+   * PostgreSQL reloads its certificates on SIGHUP even when it rejects ysql_pg.conf, so such a file
+   * must not block the rotation in conn mgr either.
+   */
+  @Test
+  public void testServerCertificateRotationWithUnreadablePgConf() throws Exception {
+    assertServerCertificateRotates(() -> {
+      TServerLogWatcher rejected = watchTServerLog(
+          "contains errors; no changes were applied", "Failed to update and reload config");
+      setUnvalidatedPgConfCsvOnAllTServers("yb_no_such_guc=1");
+      rejected.await(30000);
+    });
+  }
+
+  /** Rotates the server certificate, running beforeRotation once the cluster is up. */
+  private void assertServerCertificateRotates(ThrowingRunnable beforeRotation) throws Exception {
+    Path rotatedCertsDir = Paths.get(TestUtils.getBaseTmpDir(), "rotated_certs");
+    Files.createDirectories(rotatedCertsDir);
+    try (DirectoryStream<Path> files = Files.newDirectoryStream(Paths.get(certsDir()))) {
+      for (Path file : files) {
+        if (Files.isRegularFile(file)) {
+          copyCertFile(file, rotatedCertsDir.resolve(file.getFileName()));
+        }
+      }
+    }
+    restartClusterWithAdditionalFlags(new HashMap<>(),
+        Collections.singletonMap("certs_for_client_dir", rotatedCertsDir.toString()));
+
+    String host = miniCluster.getPostgresContactPoints().get(0).getHostName();
+    String otherHost = host.equals("127.0.0.10") ? "127.0.0.12" : "127.0.0.10";
+    X509Certificate oldCert = readNodeCert(host);
+    X509Certificate newCert = readNodeCert(otherHost);
+    beforeRotation.run();
+    assertEquals("Certificate before the rotation", oldCert, presentedServerCert());
+
+    for (String extension : new String[] {"crt", "key"}) {
+      copyCertFile(Paths.get(certsDir(), "node." + otherHost + "." + extension),
+          rotatedCertsDir.resolve("node." + host + "." + extension));
+    }
+    assertEquals("Replacing the files alone must not change the certificate", oldCert,
+        presentedServerCert());
+
+    runTsCliOnAllTServers("reload_certificates");
+    TestUtils.waitFor(() -> newCert.equals(presentedServerCert()), 30000);
+  }
+
+  private static void copyCertFile(Path from, Path to) throws IOException {
+    // COPY_ATTRIBUTES keeps the private keys' permissions, which PostgreSQL checks.
+    Files.copy(from, to, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES);
+  }
+
+  private static X509Certificate readNodeCert(String host) throws Exception {
+    try (InputStream in = Files.newInputStream(Paths.get(certsDir(), "node." + host + ".crt"))) {
+      return (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(in);
+    }
+  }
+
+  /** The certificate the endpoint under test presents to a new connection. */
+  private X509Certificate presentedServerCert() throws Exception {
+    try (Connection ignored = connectOffering(probeProtocols())) {
+      return TlsProbeFactory.serverCertificate();
+    }
+  }
+
+  /*
+   * A ysql_pg.conf that conn mgr cannot read blocks reloads of the ssl_* settings, but not of conn
+   * mgr's own flags, which are applied with the ssl_* values read last.
+   */
+  @Test
+  public void testConnMgrFlagChangeWithUnreadablePgConf() throws Exception {
+    Assume.assumeTrue(connectionEndpoint == ConnectionEndpoint.YSQL_CONN_MGR);
+    restartWithSslGucs("ssl_min_protocol_version='" + TLS_1_3 + "'");
+
+    TServerLogWatcher rejected = watchTServerLog(null, "Failed to update and reload config");
+    setUnvalidatedPgConfCsvOnAllTServers(
+        "ssl_min_protocol_version='" + TLS_1_2 + "',yb_no_such_guc=1");
+    rejected.await(30000);
+
+    TServerLogWatcher reloaded = watchTServerLog(null, "reloaded tls options for");
+    setServerFlagOnAll("ysql_conn_mgr_log_settings", "log_query");
+    reloaded.await(30000);
+
+    // Only Odyssey logs the query, and only with log_query on.
+    TServerLogWatcher queryLogged = watchTServerLog(null, "SELECT 'log_query_probe'");
+    try (Connection conn = connectOffering(TLS_1_3); Statement stmt = conn.createStatement()) {
+      stmt.execute("SELECT 'log_query_probe'");
+    }
+    queryLogged.await(30000);
+    assertFalse("The last ssl_* values read must be kept", canConnectOffering(TLS_1_2));
+  }
+
+  /*
+   * A change made while the postmaster cannot be started has no process to reload. The next
+   * successful start writes the change to ysql_pg.conf, and conn mgr, which kept running, has to
+   * be told then.
+   */
+  @Test
+  public void testPgConfChangeWhilePostmasterIsDown() throws Exception {
+    restartWithSslGucs("ssl_min_protocol_version='" + TLS_1_2 + "'");
+    assertTrue(canConnectOffering(TLS_1_2));
+    int odysseyPid = getOdysseyPid();
+    int postmasterPid = getPostmasterPid();
+
+    // PgWrapper::Start() fails while tmp_dir does not exist. Not a runtime flag, hence --force.
+    TServerLogWatcher startFailed = watchTServerLog(
+        "Failed trying to start PostgreSQL", "Failed trying to start PostgreSQL");
+    runTsCliOnAllTServers("--force", "set_flag", "tmp_dir", "/no_such_dir");
+    ProcessUtil.runProcess(
+        Arrays.asList("kill", "-KILL", String.valueOf(postmasterPid)), 60 /* timeoutSeconds */);
+    startFailed.await(30000);
+
+    TServerLogWatcher reloaded =
+        watchTServerLog("reloaded tls options for", "reloaded tls options for");
+    setUnvalidatedPgConfCsvOnAllTServers("ssl_min_protocol_version='" + TLS_1_3 + "'");
+    Thread.sleep(3000);
+    assertEquals("Conn mgr must not reload before ysql_pg.conf is written", 0, reloaded.count());
+
+    runTsCliOnAllTServers("--force", "set_flag", "tmp_dir", "/tmp");
+    reloaded.await(60000);
+    TestUtils.waitFor(() -> canConnectOffering(TLS_1_3), 60000);
+    assertFalse(canConnectOffering(TLS_1_2));
+    assertEquals("Conn mgr must have reloaded, not restarted", odysseyPid, getOdysseyPid());
   }
 }
