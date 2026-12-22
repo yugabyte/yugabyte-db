@@ -367,7 +367,9 @@ void CatalogManagerBgTasks::Run() {
         catalog_manager_->online_schema_change().Reset();
         was_leader_ = false;
       }
-      if (FLAGS_TEST_delay_bg_refresh_ysql_history_retention_pin_ms > 0) {
+      // IllegalState (follower or shell mode) is returned before the leader mutex is taken.
+      if (FLAGS_TEST_delay_bg_refresh_ysql_history_retention_pin_ms > 0 &&
+          l.leader_status().IsIllegalState()) {
         SleepFor(MonoDelta::FromMilliseconds(
             FLAGS_TEST_delay_bg_refresh_ysql_history_retention_pin_ms));
       }

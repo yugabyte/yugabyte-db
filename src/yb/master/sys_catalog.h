@@ -213,6 +213,9 @@ class SysCatalogTable {
 
   Result<tablet::TabletPtr> Tablet() const;
 
+  // Null when the tablet is shut down or the master is in shell mode (no tablet peer).
+  tablet::TabletPtr SharedTabletMaybeNull() const;
+
   Result<PgTableReadData> TableReadData(
       const TableId& original_table_id, const ReadHybridTime& read_ht) const;
   Result<PgTableReadData> TableReadData(
