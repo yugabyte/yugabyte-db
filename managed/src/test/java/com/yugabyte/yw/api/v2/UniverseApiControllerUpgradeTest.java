@@ -27,6 +27,7 @@ import com.yugabyte.yba.v2.client.ApiException;
 import com.yugabyte.yba.v2.client.Configuration;
 import com.yugabyte.yba.v2.client.api.UniverseApi;
 import com.yugabyte.yba.v2.client.models.ClusterGFlags;
+import com.yugabyte.yba.v2.client.models.ClusterResizeNodeSpec;
 import com.yugabyte.yba.v2.client.models.ClusterResizeStorageSpec;
 import com.yugabyte.yba.v2.client.models.NodeProxyConfig;
 import com.yugabyte.yba.v2.client.models.PerProviderResizeNodesSpec;
@@ -34,6 +35,7 @@ import com.yugabyte.yba.v2.client.models.PerProviderUpdateProxyConfigSpec;
 import com.yugabyte.yba.v2.client.models.ResizeProviderNodeSpec;
 import com.yugabyte.yba.v2.client.models.ResizeProviderRootNodesSpec;
 import com.yugabyte.yba.v2.client.models.UniverseCertRotateSpec;
+import com.yugabyte.yba.v2.client.models.UniverseCreateSpec;
 import com.yugabyte.yba.v2.client.models.UniverseEditEncryptionInTransit;
 import com.yugabyte.yba.v2.client.models.UniverseEditKubernetesOverrides;
 import com.yugabyte.yba.v2.client.models.UniverseResizeNodes;
@@ -726,7 +728,8 @@ public class UniverseApiControllerUpgradeTest extends UniverseTestBase {
             ApiException.class,
             () -> apiClient.updateProxyConfig(customer.getUuid(), universe.getUniverseUUID(), req));
     assertEquals(400, ex.getCode());
-    assertThat(ex.getResponseBody(), containsString("multicloud"));
+    assertThat(
+        ex.getResponseBody(), containsString("can be set only on a cluster with provider_specs"));
   }
 
   @Test
@@ -792,6 +795,165 @@ public class UniverseApiControllerUpgradeTest extends UniverseTestBase {
         resizedProviderSpec.getNodesSpecs().getTserverSpecification().getDeviceInfo().volumeSize);
   }
 
+  // Created with the single-provider fields, which are stored as one provider specification.
+  private Universe setupSingleSpecUniverse() throws ApiException, IOException {
+    setMulticloudEnabled(true);
+    UniverseCreateSpec createSpec = getUniverseCreateSpecV2Geo(false);
+    createSpec.getSpec().name("Test-V2-Universe-Single-Spec");
+    Universe singleSpecUniverse = Universe.getOrBadRequest(setupUniverse(createSpec, null));
+    UserIntent storedIntent =
+        singleSpecUniverse.getUniverseDetails().getPrimaryCluster().userIntent;
+    assertEquals(1, storedIntent.providerSpecifications.size());
+    assertFalse(storedIntent.useProviderSpecs);
+    return singleSpecUniverse;
+  }
+
+  // A cluster on provider_specs is changed only per provider.
+  @Test
+  public void testV2ResizeNodesRejectsNodeSpecOnProviderSpecsCluster()
+      throws ApiException, IOException {
+    Universe providerSpecsUniverse = Universe.getOrBadRequest(setupUniverse(true));
+    UniverseResizeNodes req =
+        new UniverseResizeNodes()
+            .addClustersItem(
+                new UniverseResizeNodesCluster()
+                    .uuid(providerSpecsUniverse.getUniverseDetails().getPrimaryCluster().uuid)
+                    .nodeSpec(new ClusterResizeNodeSpec().instanceType("c5.2xlarge")));
+
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () ->
+                apiClient.resizeNodes(
+                    customer.getUuid(), providerSpecsUniverse.getUniverseUUID(), req));
+    assertEquals(400, ex.getCode());
+    assertThat(
+        ex.getResponseBody(),
+        containsString("node_spec cannot be set on a cluster with provider_specs"));
+    verify(mockUpgradeUniverseHandler, never()).resizeNode(any(), any(), any());
+  }
+
+  @Test
+  public void testV2UniverseUpdateProxyConfigRejectsNetworkingSpecOnProviderSpecsCluster()
+      throws ApiException, IOException {
+    Universe providerSpecsUniverse = Universe.getOrBadRequest(setupUniverse(true));
+    UniverseUpdateProxyConfig req =
+        new UniverseUpdateProxyConfig()
+            .addClustersItem(
+                new UniverseUpdateProxyConfigClustersInner()
+                    .uuid(providerSpecsUniverse.getUniverseDetails().getPrimaryCluster().uuid)
+                    .networkingSpec(
+                        new UpdateProxyConfigSpec()
+                            .proxyConfig(new NodeProxyConfig().httpProxy("http://proxy:1234"))));
+
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () ->
+                apiClient.updateProxyConfig(
+                    customer.getUuid(), providerSpecsUniverse.getUniverseUUID(), req));
+    assertEquals(400, ex.getCode());
+    assertThat(
+        ex.getResponseBody(),
+        containsString("networking_spec cannot be set on a cluster with provider_specs"));
+    verify(mockUpgradeUniverseHandler, never()).updateProxyConfig(any(), any(), any());
+  }
+
+  // On a cluster that isn't on provider_specs, node_spec changes its single provider
+  // specification.
+  @Test
+  public void testV2ResizeNodesNodeSpecEditsSingleProviderSpec() throws ApiException, IOException {
+    Universe singleSpecUniverse = setupSingleSpecUniverse();
+    UserIntent storedIntent =
+        singleSpecUniverse.getUniverseDetails().getPrimaryCluster().userIntent;
+    UUID providerUUID = storedIntent.providerSpecifications.get(0).getProviderUUID();
+    when(mockUpgradeUniverseHandler.resizeNode(any(), eq(customer), any(Universe.class)))
+        .thenReturn(UUID.randomUUID());
+    UniverseResizeNodes req =
+        new UniverseResizeNodes()
+            .addClustersItem(
+                new UniverseResizeNodesCluster()
+                    .uuid(singleSpecUniverse.getUniverseDetails().getPrimaryCluster().uuid)
+                    .nodeSpec(new ClusterResizeNodeSpec().instanceType("c5.2xlarge")));
+
+    apiClient.resizeNodes(customer.getUuid(), singleSpecUniverse.getUniverseUUID(), req);
+
+    ArgumentCaptor<ResizeNodeParams> captor = ArgumentCaptor.forClass(ResizeNodeParams.class);
+    verify(mockUpgradeUniverseHandler)
+        .resizeNode(captor.capture(), eq(customer), any(Universe.class));
+    UserIntent resizedIntent = captor.getValue().getPrimaryCluster().userIntent;
+    assertEquals(1, resizedIntent.providerSpecifications.size());
+    assertEquals(
+        "c5.2xlarge",
+        resizedIntent
+            .getProviderSpecification(providerUUID)
+            .getNodesSpecs()
+            .getTserverSpecification()
+            .getInstanceType());
+    assertThat(resizedIntent.instanceType, nullValue());
+  }
+
+  // A cluster that isn't on provider_specs is shown with node_spec, even with a stored provider
+  // specification, and is resized only with it.
+  @Test
+  public void testV2ResizeNodesRejectsProviderNodesSpecsOnSingleSpecCluster()
+      throws ApiException, IOException {
+    Universe singleSpecUniverse = setupSingleSpecUniverse();
+    UserIntent storedIntent =
+        singleSpecUniverse.getUniverseDetails().getPrimaryCluster().userIntent;
+    UniverseResizeNodes req =
+        new UniverseResizeNodes()
+            .addClustersItem(
+                new UniverseResizeNodesCluster()
+                    .uuid(singleSpecUniverse.getUniverseDetails().getPrimaryCluster().uuid)
+                    .addProviderNodesSpecsItem(
+                        new PerProviderResizeNodesSpec()
+                            .provider(storedIntent.providerSpecifications.get(0).getProviderUUID())
+                            .nodesSpec(
+                                new ResizeProviderRootNodesSpec()
+                                    .tserverSpecification(
+                                        new ResizeProviderNodeSpec().instanceType("c5.2xlarge")))));
+
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () ->
+                apiClient.resizeNodes(
+                    customer.getUuid(), singleSpecUniverse.getUniverseUUID(), req));
+    assertEquals(422, ex.getCode());
+    assertThat(
+        ex.getResponseBody(), containsString("can be set only on a cluster with provider_specs"));
+    verify(mockUpgradeUniverseHandler, never()).resizeNode(any(), any(), any());
+  }
+
+  @Test
+  public void testV2UniverseUpdateProxyConfigRejectsProviderProxySpecsOnSingleSpecCluster()
+      throws ApiException, IOException {
+    Universe singleSpecUniverse = setupSingleSpecUniverse();
+    UserIntent storedIntent =
+        singleSpecUniverse.getUniverseDetails().getPrimaryCluster().userIntent;
+    UniverseUpdateProxyConfig req =
+        new UniverseUpdateProxyConfig()
+            .addClustersItem(
+                new UniverseUpdateProxyConfigClustersInner()
+                    .uuid(singleSpecUniverse.getUniverseDetails().getPrimaryCluster().uuid)
+                    .addProviderProxySpecsItem(
+                        new PerProviderUpdateProxyConfigSpec()
+                            .provider(storedIntent.providerSpecifications.get(0).getProviderUUID())
+                            .proxyConfig(new NodeProxyConfig().httpProxy("http://proxy:1234"))));
+
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () ->
+                apiClient.updateProxyConfig(
+                    customer.getUuid(), singleSpecUniverse.getUniverseUUID(), req));
+    assertEquals(400, ex.getCode());
+    assertThat(
+        ex.getResponseBody(), containsString("can be set only on a cluster with provider_specs"));
+    verify(mockUpgradeUniverseHandler, never()).updateProxyConfig(any(), any(), any());
+  }
+
   @Test
   public void testV2ResizeNodesProviderNodesSpecsRequiresMulticloud() {
     UUID providerUUID =
@@ -822,7 +984,8 @@ public class UniverseApiControllerUpgradeTest extends UniverseTestBase {
             ApiException.class,
             () -> apiClient.resizeNodes(customer.getUuid(), universe.getUniverseUUID(), req));
     assertEquals(422, ex.getCode());
-    assertThat(ex.getResponseBody(), containsString("multicloud"));
+    assertThat(
+        ex.getResponseBody(), containsString("can be set only on a cluster with provider_specs"));
   }
 
   @Test

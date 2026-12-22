@@ -251,7 +251,7 @@ public class UniverseResp {
     return result;
   }
 
-  private static void copyClusterRegions(
+  public static void copyClusterRegions(
       UniverseDefinitionTaskParams source, UniverseDefinitionTaskParams target) {
     Map<UUID, Cluster> currentClusters =
         source.clusters.stream().collect(Collectors.toMap(c -> c.uuid, c -> c));

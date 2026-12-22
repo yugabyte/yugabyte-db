@@ -1376,11 +1376,12 @@ public class BackupHelper {
       return;
     }
     Cluster primaryCluster = universe.getUniverseDetails().getPrimaryCluster();
-    // The API that enables federation on a universe refuses a universe whose primary cluster is
-    // multicloud or whose primary cluster's provider has no federation targets, so there is nothing
-    // to point such a universe at.
+    // The API that enables federation on a universe refuses a universe with any multicloud cluster
+    // or whose primary cluster's provider has no federation targets, so there is nothing to point
+    // such a universe at.
     if (primaryCluster == null
-        || primaryCluster.userIntent.isMulticloudSupport()
+        || universe.getUniverseDetails().clusters.stream()
+            .anyMatch(c -> c.userIntent != null && c.userIntent.isMulticloudSupport())
         || isSkipConfigBasedPreflightValidation(universe)
         || CloudInfoInterface.getCrossCloudFederationTargets(
                 Provider.getOrBadRequest(UUID.fromString(primaryCluster.userIntent.provider)))

@@ -44,7 +44,6 @@ import com.yugabyte.yw.models.ImageBundle;
 import com.yugabyte.yw.models.InstanceType;
 import com.yugabyte.yw.models.InstanceType.VolumeDetails;
 import com.yugabyte.yw.models.Provider;
-import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Universe.UniverseUpdater;
@@ -1210,20 +1209,39 @@ public class Util {
    * UniverseDefinitionTaskParams.ProviderSpecification}, project it onto the legacy flat UserIntent
    * fields and clear {@code providerSpecifications} so clients see the old schema.
    *
-   * <p>No-op for multi-provider intents. Mutates {@code userIntent} in place - callers must clone
-   * before invoking if the intent is shared with persisted universe state.
+   * <p>No-op for multi-provider intents, and for a specification the legacy fields can't hold
+   * ({@link UniverseDefinitionTaskParams.ProviderSpecification#isRepresentableAsLegacyFields}): V1
+   * clients then get it as providerSpecifications, as for several providers, because a V1 edit
+   * converts the legacy fields back and would lose the rest. Mutates {@code userIntent} in place -
+   * callers must clone before invoking if the intent is shared with persisted universe state.
    */
   public static void convertSingleProviderSpecToOldSchema(
       RuntimeConfGetter confGetter, UserIntent userIntent) {
     if (userIntent == null
         || userIntent.providerSpecifications == null
         || userIntent.providerSpecifications.size() != 1
+        || !userIntent.providerSpecifications.get(0).isRepresentableAsLegacyFields()
         || !Util.isMulticloudEnabled(confGetter, userIntent.getAllCloudTypes().iterator().next())) {
       return;
     }
     UniverseDefinitionTaskParams.ProviderSpecification spec =
         userIntent.providerSpecifications.get(0);
     fillOldSchemaFieldsFromProviderSpecification(userIntent, spec);
+    userIntent.providerSpecifications = null;
+  }
+
+  /**
+   * Like {@link #convertSingleProviderSpecToOldSchema}, without checking whether multicloud is
+   * enabled. The intent must have exactly one provider specification, and the legacy fields must be
+   * able to hold it: callers skip a cluster that {@link UserIntent#isProviderSpecsOnly}.
+   */
+  public static void doConvertSingleProviderSpecToOldSchema(UserIntent userIntent) {
+    if (!userIntent.providerSpecifications.get(0).isRepresentableAsLegacyFields()) {
+      throw new IllegalStateException(
+          "Provider specification can't be converted to the single-provider fields");
+    }
+    fillOldSchemaFieldsFromProviderSpecification(
+        userIntent, userIntent.providerSpecifications.get(0));
     userIntent.providerSpecifications = null;
   }
 
@@ -1237,6 +1255,63 @@ public class Util {
       if (cluster != null && cluster.userIntent != null) {
         convertSingleProviderSpecToOldSchema(confGetter, cluster.userIntent);
       }
+    }
+  }
+
+  /** Whether the V2 API converts between the legacy fields and a single ProviderSpecification. */
+  public static boolean isV2LegacyFieldsConversionEnabled(RuntimeConfGetter confGetter) {
+    return confGetter.getGlobalConf(GlobalConfKeys.multicloudV2LegacyFieldsConversion);
+  }
+
+  /**
+   * For V2 API responses: a cluster that is not on provider_specs ({@link
+   * UserIntent#isProviderSpecsOnly}) shows its single provider specification as the legacy fields,
+   * as V1 does, whether or not multicloud is enabled now. Nothing is converted when {@link
+   * GlobalConfKeys#multicloudV2LegacyFieldsConversion} is off. Mutates {@code params} in place.
+   */
+  public static void convertSingleProviderSpecsToOldSchemaForV2(
+      RuntimeConfGetter confGetter, UniverseDefinitionTaskParams params) {
+    if (params == null
+        || params.clusters == null
+        || !isV2LegacyFieldsConversionEnabled(confGetter)) {
+      return;
+    }
+    for (Cluster cluster : params.clusters) {
+      UserIntent userIntent = cluster == null ? null : cluster.userIntent;
+      if (userIntent != null
+          && !userIntent.isProviderSpecsOnly()
+          && userIntent.providerSpecifications != null
+          && userIntent.providerSpecifications.size() == 1) {
+        doConvertSingleProviderSpecToOldSchema(userIntent);
+      }
+    }
+  }
+
+  /**
+   * For V2 API write paths: with {@link GlobalConfKeys#multicloudV2LegacyFieldsConversion} off, the
+   * V2 API shows a stored provider specification only as provider_specs, so each cluster that has
+   * one is on provider_specs from here on ({@link UserIntent#useProviderSpecs}).
+   */
+  public static void markProviderSpecsClustersWithoutConversionForV2(
+      RuntimeConfGetter confGetter, UniverseDefinitionTaskParams details) {
+    if (isV2LegacyFieldsConversionEnabled(confGetter)) {
+      return;
+    }
+    for (Cluster cluster : details.clusters) {
+      if (cluster.userIntent.isMulticloudSupport()) {
+        cluster.userIntent.useProviderSpecs = true;
+      }
+    }
+  }
+
+  /**
+   * For V2 API write paths: {@link #convertOldSchemaToProviderSpecifications}, as V1 does, unless
+   * {@link GlobalConfKeys#multicloudV2LegacyFieldsConversion} is off.
+   */
+  public static void convertOldSchemaToProviderSpecificationsForV2(
+      RuntimeConfGetter confGetter, UniverseDefinitionTaskParams params) {
+    if (isV2LegacyFieldsConversionEnabled(confGetter)) {
+      convertOldSchemaToProviderSpecifications(confGetter, params);
     }
   }
 
@@ -1267,6 +1342,21 @@ public class Util {
     }
     if (!Util.isMulticloudEnabled(confGetter, userIntent.providerType)) {
       return;
+    }
+    doConvertOldSchemaToProviderSpecification(userIntent);
+  }
+
+  /**
+   * Moves the legacy single-provider fields of {@code userIntent} into one ProviderSpecification,
+   * without checking whether multicloud is enabled. V2 uses it where the cluster's state decides
+   * instead: when a request moves a cluster to provider_specs, and to store a single provider
+   * specification back after it was edited as the old fields. The intent must have a provider and
+   * no provider specifications.
+   */
+  public static void doConvertOldSchemaToProviderSpecification(UserIntent userIntent) {
+    if (userIntent.providerType == null) {
+      Provider provider = Provider.getOrBadRequest(UUID.fromString(userIntent.provider));
+      userIntent.providerType = provider.getCloudCode();
     }
     UUID providerUUID = UUID.fromString(userIntent.provider);
     UniverseDefinitionTaskParams.ProviderSpecification spec =
@@ -1358,7 +1448,7 @@ public class Util {
     cleanOldProviderFields(userIntent);
   }
 
-  private static void cleanOldProviderFields(UserIntent userIntent) {
+  public static void cleanOldProviderFields(UserIntent userIntent) {
     userIntent.provider = null;
     userIntent.providerType = null;
     userIntent.accessKeyCode = null;
@@ -1374,6 +1464,7 @@ public class Util {
     userIntent.masterK8SNodeResourceSpec = null;
     userIntent.tserverK8SNodeResourceSpec = null;
     userIntent.setUserIntentOverrides(null);
+    userIntent.setCgroupSize(null);
   }
 
   /**
@@ -1386,6 +1477,28 @@ public class Util {
     }
     for (Cluster cluster : params.clusters) {
       if (cluster != null) {
+        convertOldSchemaToProviderSpecification(confGetter, cluster.userIntent);
+      }
+    }
+  }
+
+  /**
+   * Applies {@link #convertOldSchemaToProviderSpecification} to each cluster of {@code params}
+   * whose UUID {@code clusterUUIDPredicate} accepts, such as {@link
+   * #isStoredWithProviderSpecifications}.
+   */
+  public static void convertOldSchemaToProviderSpecifications(
+      RuntimeConfGetter confGetter,
+      UniverseDefinitionTaskParams params,
+      Predicate<UUID> clusterUUIDPredicate) {
+    if (params == null || params.clusters == null) {
+      return;
+    }
+    for (Cluster cluster : params.clusters) {
+      if (cluster == null) {
+        continue;
+      }
+      if (clusterUUIDPredicate.test(cluster.uuid)) {
         convertOldSchemaToProviderSpecification(confGetter, cluster.userIntent);
       }
     }
@@ -1445,25 +1558,11 @@ public class Util {
           userIntent.getUserIntentOverrides() == null
               ? new UniverseDefinitionTaskParams.UserIntentOverrides()
               : userIntent.getUserIntentOverrides();
-      // Region-level specs expand onto all AZs in the region; AZ-level specs overwrite.
+      // Only AZ-level specs: a spec with region-level ones isn't representable as these fields.
       if (nodesSpecs.getRegionNodesSpecs() != null) {
         Provider provider = Provider.getOrBadRequest(providerUUID);
         for (HierarchicalNodesSpec.RegionNodesSpec regionNodesSpec :
             nodesSpecs.getRegionNodesSpecs()) {
-          Region region = Region.getByCode(provider, regionNodesSpec.getRegionCode());
-          if (region == null) {
-            continue;
-          }
-          boolean hasRegionLevelNodeSpecs =
-              (regionNodesSpec.getTserverSpecification() != null
-                      && !regionNodesSpec.getTserverSpecification().isEmpty())
-                  || (regionNodesSpec.getMasterSpecification() != null
-                      && !regionNodesSpec.getMasterSpecification().isEmpty());
-          if (hasRegionLevelNodeSpecs) {
-            for (AvailabilityZone az : region.getAllZones()) {
-              applyNodesSpecToAzOverrides(overrides, az.getUuid(), regionNodesSpec);
-            }
-          }
           if (regionNodesSpec.getAzNodesSpecs() != null) {
             for (HierarchicalNodesSpec.AzNodesSpec azNodesSpec :
                 regionNodesSpec.getAzNodesSpecs()) {
@@ -1501,24 +1600,37 @@ public class Util {
     overrides.updateAZOverride(
         azUUID,
         azOverrides -> {
+          // Unset fields keep the override's value, as HierarchicalNodesSpec.NodeSpec#mergeInto
+          // resolves them.
           if (!tserverEmpty) {
-            azOverrides.setInstanceType(tserver.getInstanceType());
-            azOverrides.setDeviceInfo(
-                tserver.getDeviceInfo() == null ? null : tserver.getDeviceInfo().clone());
-            azOverrides.setCgroupSize(tserver.getCgroupSize());
-            azOverrides.setProxyConfig(
-                tserver.getBackupProxyConfig() == null
-                    ? null
-                    : tserver.getBackupProxyConfig().clone());
+            if (tserver.getInstanceType() != null) {
+              azOverrides.setInstanceType(tserver.getInstanceType());
+            }
+            if (tserver.getDeviceInfo() != null) {
+              azOverrides.setDeviceInfo(
+                  UserIntent.mergeDeviceInfos(
+                      azOverrides.getDeviceInfo(), tserver.getDeviceInfo()));
+            }
+            if (tserver.getCgroupSize() != null) {
+              azOverrides.setCgroupSize(tserver.getCgroupSize());
+            }
+            if (tserver.getBackupProxyConfig() != null) {
+              azOverrides.setProxyConfig(tserver.getBackupProxyConfig().clone());
+            }
           }
           if (!masterEmpty
               && (master.getInstanceType() != null || master.getDeviceInfo() != null)) {
             azOverrides.updatePerProcess(
                 UniverseTaskBase.ServerType.MASTER,
                 perProcess -> {
-                  perProcess.setInstanceType(master.getInstanceType());
-                  perProcess.setDeviceInfo(
-                      master.getDeviceInfo() == null ? null : master.getDeviceInfo().clone());
+                  if (master.getInstanceType() != null) {
+                    perProcess.setInstanceType(master.getInstanceType());
+                  }
+                  if (master.getDeviceInfo() != null) {
+                    perProcess.setDeviceInfo(
+                        UserIntent.mergeDeviceInfos(
+                            perProcess.getDeviceInfo(), master.getDeviceInfo()));
+                  }
                 });
           }
         });
@@ -2667,8 +2779,16 @@ public class Util {
     return new IntentProviderInitializer(userIntent, providerUUID).setProviderType(cloudType);
   }
 
+  /**
+   * Kubernetes clusters stay on a single provider, so they never get provider specifications. Nor
+   * does a cluster whose type isn't known, since a specification can't be built for it.
+   */
+  public static boolean supportsProviderSpecifications(CloudType cloudType) {
+    return cloudType != null && cloudType != CloudType.kubernetes && cloudType != CloudType.unknown;
+  }
+
   public static boolean isMulticloudEnabled(RuntimeConfGetter confGetter, CloudType cloudType) {
-    if (cloudType == CloudType.kubernetes) {
+    if (!supportsProviderSpecifications(cloudType)) {
       return false;
     }
     if (confGetter == null) { // Tests
@@ -2698,10 +2818,41 @@ public class Util {
     return null;
   }
 
+  /** Checks if any cluster of the universe uses providerSpecifications. */
   public static boolean isMulticloud(Universe universe) {
-    // Universe can't have both migrated and non-migrated so we can check any.
     return universe.getUniverseDetails().clusters.stream()
         .anyMatch(c -> c.userIntent.isMulticloudSupport());
+  }
+
+  public static Set<UUID> getMulticloudClusterUUIDs(Universe universe) {
+    return getMulticloudClusterUUIDs(universe.getUniverseDetails());
+  }
+
+  public static Set<UUID> getMulticloudClusterUUIDs(UniverseDefinitionTaskParams details) {
+    return details.clusters.stream()
+        .filter(c -> c.userIntent.isMulticloudSupport())
+        .map(c -> c.uuid)
+        .collect(Collectors.toSet());
+  }
+
+  /**
+   * Accepts the UUIDs of the clusters stored with provider specifications in {@code stored}.
+   * Deciding per cluster keeps a cluster on the old fields from being converted only because
+   * another cluster of the universe has specifications. A cluster the universe doesn't have yet
+   * follows the stored primary: a v1 client builds a new read replica from a copy of the primary's
+   * userIntent and can't send it provider specifications of its own, so it is stored the way the
+   * primary is. A read replica added through v2 can differ from its primary.
+   */
+  public static Predicate<UUID> isStoredWithProviderSpecifications(
+      UniverseDefinitionTaskParams stored) {
+    Set<UUID> multicloudClusters = getMulticloudClusterUUIDs(stored);
+    Set<UUID> storedClusters =
+        stored.clusters.stream().map(c -> c.uuid).collect(Collectors.toSet());
+    Cluster primary = stored.getPrimaryCluster();
+    boolean newClustersConvert = primary != null && primary.userIntent.isMulticloudSupport();
+    return uuid ->
+        multicloudClusters.contains(uuid)
+            || (newClustersConvert && (uuid == null || !storedClusters.contains(uuid)));
   }
 
   // For backward compatibility we need to choose single provider deterministically.

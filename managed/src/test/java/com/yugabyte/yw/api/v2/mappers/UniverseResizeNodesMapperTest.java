@@ -577,6 +577,7 @@ public class UniverseResizeNodesMapperTest {
 
     Cluster v1Cluster = createV1Cluster(cUUID, ClusterType.PRIMARY);
     v1Cluster.userIntent.providerSpecifications = new ArrayList<>(List.of(providerSpecification));
+    v1Cluster.userIntent.useProviderSpecs = true;
 
     UniverseResizeNodes req = new UniverseResizeNodes();
     UniverseResizeNodesCluster resizeCluster = createResizeCluster(cUUID);

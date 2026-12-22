@@ -14,6 +14,7 @@ import static play.mvc.Http.Status.BAD_REQUEST;
 import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -38,8 +39,12 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.Predicate;
+import javax.annotation.Nullable;
 import lombok.extern.slf4j.Slf4j;
 import play.libs.Json;
 import play.mvc.Http;
@@ -77,20 +82,129 @@ public class UniverseControllerRequestBinder {
 
   static <T extends UniverseDefinitionTaskParams> T bindFormDataToTaskParams(
       Http.Request request, Class<T> paramType, RuntimeConfGetter confGetter) {
-    T taskParams = bindFormDataToTaskParamsWithoutProviderConversion(request, paramType);
+    T taskParams =
+        bindFormDataToTaskParamsWithoutProviderConversion(
+            request,
+            paramType,
+            params ->
+                params.getUniverseUUID() == null
+                    ? null
+                    : Universe.maybeGet(params.getUniverseUUID()).orElse(null));
     // V1 clients send the legacy flat schema; persist/operate on ProviderSpecification.
     Util.convertOldSchemaToProviderSpecifications(confGetter, taskParams);
     return taskParams;
   }
 
   /**
+   * Checks the v1 create, configure and edit requests bound by {@link #bindFormDataToTaskParams}:
+   * they may not create or change provider specifications, which is left to the v2 API. Such a
+   * request may send a cluster's providerSpecifications only as that cluster has them stored, which
+   * is what a client sends back after reading a universe with several providers. A cluster that is
+   * not stored yet, such as a new read replica, can't send them, even as a copy of the primary's:
+   * each cluster has its own. An empty list counts as not sent when the cluster has none stored,
+   * since v1 clients send one for a cluster without them; otherwise it counts as clearing them.
+   */
+  static void rejectProviderSpecificationChanges(
+      UniverseDefinitionTaskParams taskParams, @Nullable Universe universe) {
+    if (taskParams.clusters == null) {
+      return;
+    }
+    for (UniverseDefinitionTaskParams.Cluster cluster : taskParams.clusters) {
+      if (cluster.userIntent == null || cluster.userIntent.providerSpecifications == null) {
+        continue;
+      }
+      List<UniverseDefinitionTaskParams.Cluster> stored =
+          universe == null
+              ? List.of()
+              : storedClustersToMatch(cluster, universe.getUniverseDetails());
+      rejectProviderSpecificationChange(cluster.userIntent.providerSpecifications, stored);
+      if (cluster.userIntent.providerSpecifications.isEmpty()
+          && stored.stream().allMatch(c -> !hasProviderSpecifications(c))) {
+        cluster.userIntent.providerSpecifications = null;
+      }
+    }
+  }
+
+  /**
+   * v1 requests can't set or clear {@link
+   * UniverseDefinitionTaskParams.UserIntent#useProviderSpecs}: a stored cluster keeps its value,
+   * and a new one, which can't have provider specifications of its own, is off them.
+   */
+  static void keepStoredUseProviderSpecs(
+      UniverseDefinitionTaskParams taskParams, @Nullable Universe universe) {
+    if (taskParams.clusters == null) {
+      return;
+    }
+    for (UniverseDefinitionTaskParams.Cluster cluster : taskParams.clusters) {
+      if (cluster.userIntent == null) {
+        continue;
+      }
+      List<UniverseDefinitionTaskParams.Cluster> stored =
+          universe == null
+              ? List.of()
+              : storedClustersToMatch(cluster, universe.getUniverseDetails());
+      // Several read replicas sent without a uuid can't be told apart.
+      cluster.userIntent.useProviderSpecs =
+          stored.size() == 1 && stored.get(0).userIntent.useProviderSpecs;
+    }
+  }
+
+  private static void rejectProviderSpecificationChange(
+      List<UniverseDefinitionTaskParams.ProviderSpecification> requestedSpecs,
+      List<UniverseDefinitionTaskParams.Cluster> storedClusters) {
+    if (requestedSpecs.isEmpty()
+        && storedClusters.stream().allMatch(c -> !hasProviderSpecifications(c))) {
+      return;
+    }
+    // Compared as JSON: ProviderSpecification's equals skips the fields it inherits.
+    JsonNode requested = Json.toJson(requestedSpecs);
+    boolean matchesStored =
+        storedClusters.stream()
+            .anyMatch(
+                stored -> requested.equals(Json.toJson(stored.userIntent.providerSpecifications)));
+    if (!matchesStored) {
+      throw new PlatformServiceException(
+          BAD_REQUEST, "providerSpecifications can only be created or changed through the v2 API");
+    }
+  }
+
+  private static boolean hasProviderSpecifications(UniverseDefinitionTaskParams.Cluster cluster) {
+    return cluster.userIntent != null
+        && cluster.userIntent.providerSpecifications != null
+        && !cluster.userIntent.providerSpecifications.isEmpty();
+  }
+
+  // The stored clusters a request cluster may be. Binding gives a cluster sent without a uuid a
+  // random one (Cluster.uuid's initializer), so a uuid that is not stored means either that or a
+  // new cluster: both are matched by type, against the stored clusters of that type only.
+  private static List<UniverseDefinitionTaskParams.Cluster> storedClustersToMatch(
+      UniverseDefinitionTaskParams.Cluster cluster, UniverseDefinitionTaskParams details) {
+    UniverseDefinitionTaskParams.Cluster stored =
+        cluster.uuid == null ? null : details.getClusterByUuid(cluster.uuid);
+    if (stored != null) {
+      return List.of(stored);
+    }
+    List<UniverseDefinitionTaskParams.Cluster> candidates = new ArrayList<>();
+    if (cluster.clusterType == UniverseDefinitionTaskParams.ClusterType.PRIMARY) {
+      candidates.add(details.getPrimaryCluster());
+    } else {
+      candidates.addAll(details.getReadOnlyClusters());
+    }
+    candidates.removeIf(Objects::isNull);
+    return candidates;
+  }
+
+  /**
    * Binds JSON to task params without converting old provider fields to ProviderSpecification. Used
    * when the caller will merge with an existing universe first (conversion must run after merge
    * because array fields like providerSpecifications are replaced, not deep-merged).
+   *
+   * <p>The request's providerSpecifications are checked against storedUniverse before the k8s
+   * resource specs are derived from the instance type, which would rewrite them.
    */
   private static <T extends UniverseDefinitionTaskParams>
       T bindFormDataToTaskParamsWithoutProviderConversion(
-          Http.Request request, Class<T> paramType) {
+          Http.Request request, Class<T> paramType, Function<T, Universe> storedUniverse) {
     // Notes about code deleted from here:
     // 1 communicationPorts and expectedUniverseVersion - See UniverseTaskParams.BaseConverter
     //    We also changed the expectedUniverseVersion to non-primitive so that this logic can be
@@ -103,15 +217,27 @@ public class UniverseControllerRequestBinder {
     // Also eventually we will deprecate instanceType for k8s.
     RuntimeConfGetter runtimeConfGetter =
         StaticInjectorHolder.injector().instanceOf(RuntimeConfGetter.class);
+    T taskParams =
+        bindJsonToTaskParams(
+            (ObjectNode) request.body().asJson(), paramType, storedUniverse, runtimeConfGetter);
+    taskParams.creatingUser = CommonUtils.getUserFromContext();
+    taskParams.platformUrl = request.host();
+    return taskParams;
+  }
+
+  static <T extends UniverseDefinitionTaskParams> T bindJsonToTaskParams(
+      ObjectNode formData,
+      Class<T> paramType,
+      Function<T, Universe> storedUniverse,
+      RuntimeConfGetter runtimeConfGetter) {
     try {
-      ObjectNode formData = (ObjectNode) request.body().asJson();
       List<UniverseDefinitionTaskParams.Cluster> clusters = mapClustersInParams(formData, true);
       T taskParams = Json.mapper().treeToValue(formData, paramType);
-
       taskParams.clusters = clusters;
-      taskParams.creatingUser = CommonUtils.getUserFromContext();
-      taskParams.platformUrl = request.host();
 
+      Universe universe = storedUniverse.apply(taskParams);
+      rejectProviderSpecificationChanges(taskParams, universe);
+      keepStoredUseProviderSpecs(taskParams, universe);
       KubernetesUtil.initializeK8sNodeResourceSpecsFromInstanceType(taskParams, runtimeConfGetter);
 
       return taskParams;
@@ -121,25 +247,30 @@ public class UniverseControllerRequestBinder {
     }
   }
 
+  private static Predicate<UUID> multicloudClustersPredicate(Universe universe) {
+    return universe == null
+        ? x -> true
+        : Util.isStoredWithProviderSpecifications(universe.getUniverseDetails());
+  }
+
   /**
    * Binds JSON, merges with the given universe, then fixes provider fields and redacted gflags from
    * DB. Request gflags stay unless a value still contains the platform redaction token.
    */
   static <T extends UniverseDefinitionTaskParams> T bindFormDataToTaskParams(
       Http.Request request, Class<T> paramType, Universe universe, RuntimeConfGetter confGetter) {
-    T taskParams = bindFormDataToTaskParamsWithoutProviderConversion(request, paramType);
+    T taskParams =
+        bindFormDataToTaskParamsWithoutProviderConversion(request, paramType, params -> universe);
     if (!RedactingService.isGFlagsSensitiveDataApiRedactionEnabled()) {
-      if (Util.isMulticloud(universe)) {
-        Util.convertOldSchemaToProviderSpecifications(confGetter, taskParams);
-      }
+      Util.convertOldSchemaToProviderSpecifications(
+          confGetter, taskParams, multicloudClustersPredicate(universe));
       return taskParams;
     }
     T merged = mergeBoundTaskParamsWithUniverse(taskParams, universe, paramType);
     // Convert after merge so request flat-field updates win and Spec arrays are not replaced
     // with a partial Spec built from the request alone.
-    if (Util.isMulticloud(universe)) {
-      Util.convertOldSchemaToProviderSpecifications(confGetter, merged);
-    }
+    Util.convertOldSchemaToProviderSpecifications(
+        confGetter, merged, multicloudClustersPredicate(universe));
     return merged;
   }
 
@@ -260,8 +391,8 @@ public class UniverseControllerRequestBinder {
       Http.Request request, Class<T> paramType, UUID universeUUID, RuntimeConfGetter confGetter) {
     try {
       Universe universe = Universe.getOrBadRequest(universeUUID);
-      boolean multicloud = Util.isMulticloud(universe);
-
+      Predicate<UUID> storedWithProviderSpecifications =
+          Util.isStoredWithProviderSpecifications(universe.getUniverseDetails());
       ObjectNode formData = (ObjectNode) request.body().asJson();
       ArrayNode clustersJson = (ArrayNode) formData.get("clusters");
       List<UniverseDefinitionTaskParams.Cluster> clusters = new ArrayList<>();
@@ -282,6 +413,8 @@ public class UniverseControllerRequestBinder {
             instanceTagsNode = userIntent.remove("instanceTags");
             specificGFlags = userIntent.remove("specificGFlags");
             userIntentOverrides = userIntent.remove("userIntentOverrides");
+            // Only the v2 API sets it; the merge below keeps the stored value.
+            userIntent.remove("useProviderSpecs");
           }
           UniverseDefinitionTaskParams.Cluster currentCluster;
           if (clusterJson.has("uuid")) {
@@ -313,9 +446,22 @@ public class UniverseControllerRequestBinder {
               currentCluster = universe.getUniverseDetails().getReadOnlyClusters().get(0);
             }
           }
-          if (multicloud) {
-            Util.convertSingleProviderSpecToOldSchema(confGetter, currentCluster.userIntent);
+          // The deep merge replaces the stored providerSpecifications with the request's.
+          if (userIntent != null) {
+            JsonNode providerSpecsJson = userIntent.get("providerSpecifications");
+            if (providerSpecsJson != null && !providerSpecsJson.isNull()) {
+              rejectProviderSpecificationChange(
+                  Json.mapper()
+                      .convertValue(
+                          providerSpecsJson,
+                          new TypeReference<
+                              List<UniverseDefinitionTaskParams.ProviderSpecification>>() {}),
+                  List.of(currentCluster));
+            }
           }
+          // The merged cluster moves back to a provider specification below, since
+          // convertOldSchemaToProviderSpecifications converts each cluster stored with one.
+          Util.convertSingleProviderSpecToOldSchema(confGetter, currentCluster.userIntent);
           JsonNode currentClusterJson = Json.mapper().valueToTree(currentCluster);
           CommonUtils.deepMerge(currentClusterJson, clusterJson);
           UniverseDefinitionTaskParams.Cluster cluster =
@@ -361,9 +507,8 @@ public class UniverseControllerRequestBinder {
       }
 
       // V1 clients send the legacy flat schema; persist/operate on ProviderSpecification.
-      if (multicloud) {
-        Util.convertOldSchemaToProviderSpecifications(confGetter, taskParams);
-      }
+      Util.convertOldSchemaToProviderSpecifications(
+          confGetter, taskParams, storedWithProviderSpecifications);
 
       return taskParams;
     } catch (JsonProcessingException exception) {

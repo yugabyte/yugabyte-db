@@ -13868,11 +13868,18 @@ components:
           type: boolean
           example: false
         provider_specs:
-          description: Per-provider specs for multicloud clusters. For single-provider
-            clusters use provider_spec and node_spec.
+          description: '<b style="color:#FFA500">WARNING: This is a preview API in
+            YBA version 2026.2.0.0 that could change.</b></p>Per-provider specs. Currently
+            used for multicloud clusters. A single-provider cluster can still use
+            provider_spec and node_spec, but all single-provider clusters will later
+            be migrated to provider_specs. A cluster created or edited with provider_specs
+            is shown with them, and later edits must use them too: node_spec, except
+            dedicated_nodes, and provider_spec, except its regions, are rejected.'
           type: array
           items:
             $ref: '#/components/schemas/ClusterPerProviderSpec'
+          x-yba-api-since: 2026.2.0.0
+          x-yba-api-visibility: preview
         node_spec:
           $ref: '#/components/schemas/ClusterNodeSpec'
         networking_spec:
@@ -14685,9 +14692,19 @@ components:
         placement_spec:
           $ref: '#/components/schemas/ClusterPlacementSpec'
         provider_specs:
+          description: '<b style="color:#FFA500">WARNING: This is a preview API in
+            YBA version 2026.2.0.0 that could change.</b></p>Per-provider specs, which
+            are merged into the cluster''s provider specs by provider: a listed provider''s
+            spec is updated or added, and the specs of providers the request leaves
+            out are kept. A cluster that doesn''t use them yet moves to them. Currently
+            used for multicloud clusters. A single-provider cluster can still use
+            provider_spec and node_spec, but all single-provider clusters will later
+            be migrated to provider_specs.'
           type: array
           items:
             $ref: '#/components/schemas/ClusterPerProviderSpec'
+          x-yba-api-since: 2026.2.0.0
+          x-yba-api-visibility: preview
         instance_tags:
           description: A map of strings representing a set of Tags and Values to apply
             on nodes in the aws/gcp/azu cloud. See https://docs.yugabyte.com/preview/yugabyte-platform/manage-deployments/instance-tags/.
@@ -14846,9 +14863,21 @@ components:
           type: boolean
           example: false
         provider_specs:
+          description: '<b style="color:#FFA500">WARNING: This is a preview API in
+            YBA version 2026.2.0.0 that could change.</b></p>Per-provider specs of
+            the read replica, used instead of the primary''s provider settings. Without
+            them, the read replica takes the primary''s provider settings, with node_spec,
+            provider_spec and instance_tags applied over them. When the primary cluster
+            uses provider_specs, instance_tags are rejected, and so are node_spec,
+            except dedicated_nodes, and provider_spec, except its regions. Currently
+            used for multicloud clusters. A single-provider cluster can still use
+            provider_spec and node_spec, but all single-provider clusters will later
+            be migrated to provider_specs.'
           type: array
           items:
             $ref: '#/components/schemas/ClusterPerProviderSpec'
+          x-yba-api-since: 2026.2.0.0
+          x-yba-api-visibility: preview
         node_spec:
           $ref: '#/components/schemas/ClusterNodeSpec'
         provider_spec:

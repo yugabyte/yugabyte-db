@@ -1282,6 +1282,54 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
     }
 
     /**
+     * Whether the legacy single-provider UserIntent fields can hold this specification, so that
+     * converting it to them and back gives it back unchanged. They have no region level, no k8s
+     * resources below the root, and nothing for masters but instance type, device info and root k8s
+     * resources.
+     */
+    @JsonIgnore
+    public boolean isRepresentableAsLegacyFields() {
+      if (nodesSpecs == null) {
+        return true;
+      }
+      if (!isLegacyMasterSpec(nodesSpecs.getMasterSpecification(), true)) {
+        return false;
+      }
+      if (nodesSpecs.getRegionNodesSpecs() == null) {
+        return true;
+      }
+      for (HierarchicalNodesSpec.RegionNodesSpec region : nodesSpecs.getRegionNodesSpecs()) {
+        if (!isEmpty(region.getTserverSpecification())
+            || !isEmpty(region.getMasterSpecification())) {
+          return false;
+        }
+        if (region.getAzNodesSpecs() == null) {
+          continue;
+        }
+        for (HierarchicalNodesSpec.AzNodesSpec az : region.getAzNodesSpecs()) {
+          HierarchicalNodesSpec.NodeSpec tserver = az.getTserverSpecification();
+          if ((tserver != null && tserver.getK8SNodeResourceSpec() != null)
+              || !isLegacyMasterSpec(az.getMasterSpecification(), false)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+
+    private static boolean isEmpty(@Nullable HierarchicalNodesSpec.NodeSpec spec) {
+      return spec == null || spec.isEmpty();
+    }
+
+    private static boolean isLegacyMasterSpec(
+        @Nullable HierarchicalNodesSpec.NodeSpec master, boolean root) {
+      return master == null
+          || (master.getCgroupSize() == null
+              && master.getBackupProxyConfig() == null
+              && (root || master.getK8SNodeResourceSpec() == null));
+    }
+
+    /**
      * Validates all the required fields for ProviderSpecification.
      *
      * @param isDedicated Whether it is dedicated masters mode.
@@ -1354,6 +1402,17 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
     @ApiModelProperty public CloudType providerType = CloudType.unknown;
 
     @ApiModelProperty public List<ProviderSpecification> providerSpecifications;
+
+    // Set by the v2 API when a request sets the cluster's provider_specs, and on every cluster with
+    // provider specifications while yb.multicloud.v2_legacy_fields_conversion is off. The v2 API
+    // then shows and accepts only provider_specs for the cluster; without it, a single provider
+    // specification is shown and edited as the single-provider fields. v1 clients can't change it:
+    // UniverseControllerRequestBinder keeps the stored value.
+    @ApiModelProperty(
+        hidden = true,
+        value = "YbaApi Internal. The cluster is managed through v2 provider_specs")
+    @YbaApi(visibility = YbaApiVisibility.INTERNAL, sinceYBAVersion = "2026.2.0.0")
+    public boolean useProviderSpecs;
 
     // The replication factor.
     @Constraints.Min(1)
@@ -1784,6 +1843,7 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
       newUserIntent.universeName = universeName;
       newUserIntent.provider = provider;
       newUserIntent.providerType = providerType;
+      newUserIntent.useProviderSpecs = useProviderSpecs;
       newUserIntent.replicationFactor = replicationFactor;
       if (regionList != null) {
         newUserIntent.regionList = new ArrayList<>(regionList);
@@ -1857,6 +1917,23 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
     @JsonIgnore
     public boolean isMulticloudSupport() {
       return !CollectionUtils.isEmpty(providerSpecifications);
+    }
+
+    /**
+     * Whether the v2 API shows and accepts only provider_specs for this cluster. A cluster with
+     * several providers counts even without {@link #useProviderSpecs}, which older builds didn't
+     * set: its providers can't be shown as the single-provider fields. So does a single provider
+     * specification that those fields can't hold ({@link
+     * ProviderSpecification#isRepresentableAsLegacyFields}).
+     */
+    @JsonIgnore
+    public boolean isProviderSpecsOnly() {
+      return useProviderSpecs
+          || (providerSpecifications != null
+              && (providerSpecifications.size() > 1
+                  || (providerSpecifications.size() == 1
+                      && providerSpecifications.get(0) != null
+                      && !providerSpecifications.get(0).isRepresentableAsLegacyFields())));
     }
 
     public ProviderSpecification getProviderSpecification(UUID providerUUID) {
@@ -2031,8 +2108,18 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
     public Integer getCGroupSize(UUID azUUID, ServerType serverType) {
       serverType = ensureServerType(serverType);
       if (isMulticloudSupport()) {
-        return getNodeSpecProperty(
-            azUUID, serverType, HierarchicalNodesSpec.NodeSpec::getCgroupSize);
+        Integer cgroupSize =
+            getNodeSpecProperty(azUUID, serverType, HierarchicalNodesSpec.NodeSpec::getCgroupSize);
+        // A master spec never holds a cgroup size (v2 refuses one, and the legacy fields hold a
+        // single size for all nodes), so dedicated masters take the tserver's, as they did before
+        // provider specifications. This holds after a cluster moves to provider_specs too, since
+        // its specification may have been converted from the legacy fields.
+        if (cgroupSize == null && serverType == ServerType.MASTER) {
+          cgroupSize =
+              getNodeSpecProperty(
+                  azUUID, ServerType.TSERVER, HierarchicalNodesSpec.NodeSpec::getCgroupSize);
+        }
+        return cgroupSize;
       }
       OverridenDetails overridenDetails = getOverridenDetails(azUUID);
       if (overridenDetails.getCgroupSize() != null) {

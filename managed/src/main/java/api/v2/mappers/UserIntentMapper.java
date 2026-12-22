@@ -42,6 +42,7 @@ import api.v2.models.UpdateProxyConfigSpec;
 import com.yugabyte.yw.cloud.PublicCloudConstants.StorageType;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.common.gflags.SpecificGFlags.PerProcessFlags;
 import com.yugabyte.yw.common.utils.ManagedLoadBalancerUtil;
@@ -63,12 +64,16 @@ import com.yugabyte.yw.models.helpers.exporters.metrics.MetricsExportConfig;
 import com.yugabyte.yw.models.helpers.exporters.query.QueryLogConfig;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
+import org.apache.commons.collections4.CollectionUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.mapstruct.InheritInverseConfiguration;
 import org.mapstruct.Mapper;
 import org.mapstruct.Mapping;
@@ -321,23 +326,84 @@ public interface UserIntentMapper {
     }
     userIntent.metricsExportConfig = toV1MetricsExportConfig(clusterSpec.getMetricsExportConfig());
     userIntent.specificGFlags = clusterSpecToSpecificGFlags(clusterSpec);
-    if (clusterSpec.getProviderSpecs() != null && !clusterSpec.getProviderSpecs().isEmpty()) {
-      userIntent.providerSpecifications = new ArrayList<>();
-      for (ClusterPerProviderSpec providerSpec : clusterSpec.getProviderSpecs()) {
-        if (providerSpec == null) {
-          throw new PlatformServiceException(Http.Status.BAD_REQUEST, "Null provider spec");
-        }
-        UniverseDefinitionTaskParams.ProviderSpecification providerSpecification =
-            clusterPerProviderSpecToProviderSpecification(providerSpec);
-        Provider provider = Provider.getOrBadRequest(providerSpec.getProvider());
-        providerSpecification.setProviderType(provider.getCloudCode());
-        fillProviderSpecificationFromSpecs(
-            providerSpec.getNodesSpecs(), providerSpec.getNetworkingSpec(), providerSpecification);
-        userIntent.providerSpecifications.add(providerSpecification);
-      }
+    replaceProviderSpecifications(clusterSpec.getProviderSpecs(), userIntent);
+    if (!CollectionUtils.isEmpty(clusterSpec.getProviderSpecs())) {
+      Util.cleanOldProviderFields(userIntent);
+      userIntent.useProviderSpecs = true;
     }
 
     return userIntent;
+  }
+
+  // Replaces all provider specifications of the intent; null or empty providerSpecs keeps them.
+  default void replaceProviderSpecifications(
+      List<ClusterPerProviderSpec> providerSpecs, UserIntent userIntent) {
+    if (providerSpecs == null || providerSpecs.isEmpty()) {
+      return;
+    }
+    userIntent.providerSpecifications = new ArrayList<>();
+    Set<UUID> seenProviders = new HashSet<>();
+    for (ClusterPerProviderSpec providerSpec : providerSpecs) {
+      if (providerSpec == null) {
+        throw new PlatformServiceException(Http.Status.BAD_REQUEST, "Null provider spec");
+      }
+      checkProviderNotRepeated(seenProviders, providerSpec.getProvider());
+      UniverseDefinitionTaskParams.ProviderSpecification providerSpecification =
+          clusterPerProviderSpecToProviderSpecification(providerSpec);
+      Provider provider = Provider.getOrBadRequest(providerSpec.getProvider());
+      providerSpecification.setProviderType(provider.getCloudCode());
+      fillProviderSpecificationFromSpecs(
+          providerSpec.getNodesSpecs(), providerSpec.getNetworkingSpec(), providerSpecification);
+      userIntent.providerSpecifications.add(providerSpecification);
+    }
+  }
+
+  // A cluster not on provider_specs is shown with the single-provider fields, and is changed only
+  // through them.
+  static void checkOnProviderSpecs(UserIntent userIntent, String field) {
+    checkOnProviderSpecs(userIntent, field, Http.Status.BAD_REQUEST);
+  }
+
+  static void checkOnProviderSpecs(UserIntent userIntent, String field, int status) {
+    if (!userIntent.isProviderSpecsOnly()) {
+      throw new PlatformServiceException(
+          status, field + " can be set only on a cluster with provider_specs");
+    }
+  }
+
+  // A cluster on provider_specs (UserIntent.isProviderSpecsOnly) is changed only per provider.
+  static void checkNoSingleProviderField(
+      UserIntent userIntent, String field, String providerSpecsField) {
+    if (userIntent.isProviderSpecsOnly()) {
+      throw new PlatformServiceException(
+          Http.Status.BAD_REQUEST,
+          field + " cannot be set on a cluster with provider_specs; use " + providerSpecsField);
+    }
+  }
+
+  // The single-provider fields of a cluster that isn't on provider_specs and is stored with one
+  // provider specification (v1 writes one when multicloud is enabled) change that specification:
+  // it moves to the old fields while apply runs and back after.
+  static void applyToSingleProviderFields(UserIntent userIntent, Runnable apply) {
+    boolean singleSpec =
+        !userIntent.isProviderSpecsOnly()
+            && userIntent.providerSpecifications != null
+            && userIntent.providerSpecifications.size() == 1;
+    if (singleSpec) {
+      Util.doConvertSingleProviderSpecToOldSchema(userIntent);
+    }
+    apply.run();
+    if (singleSpec) {
+      Util.doConvertOldSchemaToProviderSpecification(userIntent);
+    }
+  }
+
+  // UserIntent.getProviderSpecification returns the first match, so a repeat would be ignored.
+  private static void checkProviderNotRepeated(Set<UUID> seenProviders, UUID provider) {
+    if (!seenProviders.add(provider)) {
+      throw new PlatformServiceException(
+          Http.Status.BAD_REQUEST, "Provider " + provider + " is listed more than once");
+    }
   }
 
   default UserIntent toV1UserIntentFromClusterEditSpec(
@@ -347,6 +413,28 @@ public interface UserIntentMapper {
     }
     if (userIntent == null) {
       userIntent = new UniverseDefinitionTaskParams.UserIntent();
+    }
+    // A cluster still on the single-provider fields moves to provider specifications: its current
+    // settings become the spec of its provider, and the request's provider_specs apply on top.
+    if (!CollectionUtils.isEmpty(clusterEditSpec.getProviderSpecs())
+        && !userIntent.isMulticloudSupport()
+        && !StringUtils.isBlank(userIntent.provider)) {
+      Util.doConvertOldSchemaToProviderSpecification(userIntent);
+    }
+    // On a cluster stored with a single provider specification that isn't on provider_specs (v1
+    // writes one when multicloud is enabled), the single-provider fields edit that specification:
+    // it moves to the old fields for the edit and back. The handler rejects them for a cluster on
+    // provider_specs.
+    boolean editsSingleSpec =
+        CollectionUtils.isEmpty(clusterEditSpec.getProviderSpecs())
+            && !userIntent.isProviderSpecsOnly()
+            && userIntent.providerSpecifications != null
+            && userIntent.providerSpecifications.size() == 1
+            && (clusterEditSpec.getNodeSpec() != null
+                || clusterEditSpec.getProviderSpec() != null
+                || clusterEditSpec.getInstanceTags() != null);
+    if (editsSingleSpec) {
+      Util.doConvertSingleProviderSpecToOldSchema(userIntent);
     }
     if (clusterEditSpec.getNumNodes() != null) {
       userIntent.numNodes = clusterEditSpec.getNumNodes();
@@ -362,6 +450,7 @@ public interface UserIntentMapper {
     }
     if (clusterEditSpec.getProviderSpecs() != null
         && !clusterEditSpec.getProviderSpecs().isEmpty()) {
+      Set<UUID> seenProviders = new HashSet<>();
       for (ClusterPerProviderSpec providerSpec : clusterEditSpec.getProviderSpecs()) {
         if (providerSpec == null) {
           throw new PlatformServiceException(Http.Status.BAD_REQUEST, "Null provider spec");
@@ -369,6 +458,7 @@ public interface UserIntentMapper {
         if (providerSpec.getProvider() == null) {
           throw new PlatformServiceException(Http.Status.BAD_REQUEST, "Provider must be set");
         }
+        checkProviderNotRepeated(seenProviders, providerSpec.getProvider());
         UniverseDefinitionTaskParams.ProviderSpecification providerSpecification =
             userIntent.getProviderSpecification(providerSpec.getProvider());
         if (providerSpecification == null) {
@@ -384,6 +474,11 @@ public interface UserIntentMapper {
           applyClusterPerProviderSpecToProviderSpecification(providerSpec, providerSpecification);
         }
       }
+      Util.cleanOldProviderFields(userIntent);
+      userIntent.useProviderSpecs = true;
+    }
+    if (editsSingleSpec) {
+      Util.doConvertOldSchemaToProviderSpecification(userIntent);
     }
     return userIntent;
   }
@@ -396,15 +491,16 @@ public interface UserIntentMapper {
     if (userIntent == null) {
       userIntent = new UniverseDefinitionTaskParams.UserIntent();
     }
+    if (source.getNodeSpec() != null) {
+      checkNoSingleProviderField(userIntent, "node_spec", "provider_nodes_specs");
+    }
     if (source.getProviderNodesSpecs() != null && !source.getProviderNodesSpecs().isEmpty()) {
-      if (!userIntent.isMulticloudSupport()) {
-        throw new PlatformServiceException(
-            Http.Status.UNPROCESSABLE_ENTITY,
-            "ProviderNodesSpecs are only applicable to multicloud universes");
-      }
+      checkOnProviderSpecs(userIntent, "provider_nodes_specs", Http.Status.UNPROCESSABLE_ENTITY);
       applyPerProviderResizeNodesSpecsToUserIntent(source.getProviderNodesSpecs(), userIntent);
     } else if (source.getNodeSpec() != null) {
-      fillUserIntentFromClusterResizeNodeSpec(source.getNodeSpec(), userIntent);
+      UserIntent target = userIntent;
+      applyToSingleProviderFields(
+          target, () -> fillUserIntentFromClusterResizeNodeSpec(source.getNodeSpec(), target));
     }
     // node_spec / provider_nodes_specs may be omitted for gflags-only resize requests
     if (source.getGflags() != null) {
@@ -418,11 +514,7 @@ public interface UserIntentMapper {
     if (providerNodesSpecs == null || providerNodesSpecs.isEmpty() || userIntent == null) {
       return userIntent;
     }
-    if (!userIntent.isMulticloudSupport()) {
-      throw new PlatformServiceException(
-          Http.Status.BAD_REQUEST,
-          "provider_nodes_specs is only supported for multicloud clusters");
-    }
+    checkOnProviderSpecs(userIntent, "provider_nodes_specs");
     for (PerProviderResizeNodesSpec providerSpec : providerNodesSpecs) {
       if (providerSpec == null) {
         throw new PlatformServiceException(Http.Status.BAD_REQUEST, "Null provider node spec");
@@ -450,16 +542,18 @@ public interface UserIntentMapper {
     if (userIntent == null) {
       userIntent = new UniverseDefinitionTaskParams.UserIntent();
     }
+    if (source.getNetworkingSpec() != null) {
+      checkNoSingleProviderField(userIntent, "networking_spec", "provider_proxy_specs");
+    }
     if (source.getProviderProxySpecs() != null && !source.getProviderProxySpecs().isEmpty()) {
-      if (!userIntent.isMulticloudSupport()) {
-        throw new PlatformServiceException(
-            Http.Status.BAD_REQUEST,
-            "provider_proxy_specs is only supported for multicloud clusters");
-      }
+      checkOnProviderSpecs(userIntent, "provider_proxy_specs");
       applyPerProviderUpdateProxyConfigSpecsToUserIntent(
           source.getProviderProxySpecs(), userIntent);
     } else if (source.getNetworkingSpec() != null) {
-      fillUserIntentFromUpdateProxyConfigSpec(source.getNetworkingSpec(), userIntent);
+      UserIntent target = userIntent;
+      applyToSingleProviderFields(
+          target,
+          () -> fillUserIntentFromUpdateProxyConfigSpec(source.getNetworkingSpec(), target));
     }
     // networking_spec / provider_proxy_specs may be omitted; treat as no-op
     return userIntent;
@@ -470,11 +564,7 @@ public interface UserIntentMapper {
     if (providerProxySpecs == null || providerProxySpecs.isEmpty() || userIntent == null) {
       return userIntent;
     }
-    if (!userIntent.isMulticloudSupport()) {
-      throw new PlatformServiceException(
-          Http.Status.BAD_REQUEST,
-          "provider_proxy_specs is only supported for multicloud clusters");
-    }
+    checkOnProviderSpecs(userIntent, "provider_proxy_specs");
     for (PerProviderUpdateProxyConfigSpec providerProxySpec : providerProxySpecs) {
       if (providerProxySpec == null) {
         throw new PlatformServiceException(Http.Status.BAD_REQUEST, "Null provider proxy spec");
@@ -571,7 +661,6 @@ public interface UserIntentMapper {
     applyDedicatedNodes(
         clusterAddSpec.getDedicatedNodes(), clusterAddSpec.getNodeSpec(), userIntent);
     fillUserIntentFromClusterProviderEditSpec(clusterAddSpec.getProviderSpec(), userIntent);
-
     Map<String, String> instanceTags = clusterAddSpec.getInstanceTags();
     if (instanceTags != null) {
       if (userIntent.instanceTags == null) {
@@ -580,6 +669,13 @@ public interface UserIntentMapper {
         userIntent.instanceTags.clear();
         userIntent.instanceTags.putAll(instanceTags);
       }
+    }
+    // The intent is cloned from the primary, so the read replica inherits the primary's providers
+    // unless provider_specs replaces them.
+    replaceProviderSpecifications(clusterAddSpec.getProviderSpecs(), userIntent);
+    if (!CollectionUtils.isEmpty(clusterAddSpec.getProviderSpecs())) {
+      Util.cleanOldProviderFields(userIntent);
+      userIntent.useProviderSpecs = true;
     }
     if (clusterAddSpec != null) {
       userIntent.specificGFlags = clusterAddSpecToSpecificGFlags(clusterAddSpec);
@@ -1213,6 +1309,7 @@ public interface UserIntentMapper {
             .tserverSpecification(providerNodeSpecToNodeSpec(nodesSpecs.getTserverSpecification()))
             .masterSpecification(providerNodeSpecToNodeSpec(nodesSpecs.getMasterSpecification()))
             .build();
+    checkMasterNodeSpec(result.getMasterSpecification());
     if (nodesSpecs.getRegionNodesSpecs() != null) {
       result.setRegionNodesSpecs(
           nodesSpecs.getRegionNodesSpecs().stream()
@@ -1235,6 +1332,7 @@ public interface UserIntentMapper {
             .masterSpecification(
                 providerNodeSpecToNodeSpec(regionNodesSpec.getMasterSpecification()))
             .build();
+    checkMasterNodeSpec(result.getMasterSpecification());
     if (regionNodesSpec.getAzNodesSpecs() != null) {
       result.setAzNodesSpecs(
           regionNodesSpec.getAzNodesSpecs().stream()
@@ -1249,11 +1347,30 @@ public interface UserIntentMapper {
     if (azNodesSpec == null) {
       return null;
     }
-    return HierarchicalNodesSpec.AzNodesSpec.builder()
-        .azCode(azNodesSpec.getAzCode())
-        .tserverSpecification(providerNodeSpecToNodeSpec(azNodesSpec.getTserverSpecification()))
-        .masterSpecification(providerNodeSpecToNodeSpec(azNodesSpec.getMasterSpecification()))
-        .build();
+    HierarchicalNodesSpec.AzNodesSpec result =
+        HierarchicalNodesSpec.AzNodesSpec.builder()
+            .azCode(azNodesSpec.getAzCode())
+            .tserverSpecification(providerNodeSpecToNodeSpec(azNodesSpec.getTserverSpecification()))
+            .masterSpecification(providerNodeSpecToNodeSpec(azNodesSpec.getMasterSpecification()))
+            .build();
+    checkMasterNodeSpec(result.getMasterSpecification());
+    return result;
+  }
+
+  // cgroup_size limits postgres and backup_proxy_config is for backups, which run on tservers. The
+  // single-provider fields also have no room for them on masters, so a v1 edit would drop them.
+  static void checkMasterNodeSpec(HierarchicalNodesSpec.NodeSpec master) {
+    if (master == null) {
+      return;
+    }
+    if (master.getCgroupSize() != null) {
+      throw new PlatformServiceException(
+          Http.Status.BAD_REQUEST, "cgroup_size cannot be set in master_specification");
+    }
+    if (master.getBackupProxyConfig() != null) {
+      throw new PlatformServiceException(
+          Http.Status.BAD_REQUEST, "backup_proxy_config cannot be set in master_specification");
+    }
   }
 
   @Mapping(target = "storageSpec", source = "deviceInfo")
@@ -1416,6 +1533,7 @@ public interface UserIntentMapper {
     }
     if (masterSpec != null) {
       HierarchicalNodesSpec.NodeSpec master = resizeProviderNodeSpecToNodeSpec(masterSpec);
+      checkMasterNodeSpec(master);
       if (master != null) {
         master.mergeInto(target.getOrCreateMasterSpec());
       }
