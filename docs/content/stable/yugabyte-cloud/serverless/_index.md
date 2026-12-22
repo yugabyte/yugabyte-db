@@ -52,11 +52,13 @@ To use larger sizes or more clusters, create a [billing profile](../cloud-admin/
     href="monitor/"
     icon="fa-thin fa-chart-line">}}
 
+  <!-- Hidden until Backups is released.
   {{<index/item
     title="Back up and restore"
     body="Take and schedule snapshots, and restore to a new cluster."
     href="backups/"
     icon="fa-thin fa-clock-rotate-left">}}
+  -->
 
   {{<index/item
     title="AMP MCP Server"
@@ -75,7 +77,10 @@ To open a cluster, click **Clusters** in the left navigation and select the clus
 | Overview | A summary of the cluster, and key metrics. See [Monitor a cluster](monitor/#overview). |
 | Branches | The cluster's branches, and the compute endpoints on each branch. See [Manage a cluster](manage/). |
 | Monitoring | Performance metrics. See [Monitor a cluster](monitor/#monitoring). |
+
+<!-- Hidden until Backups is released.
 | Backups | Snapshots and point-in-time recovery. See [Back up and restore](backups/). |
+-->
 
 ## Tasks
 

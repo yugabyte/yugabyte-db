@@ -4,11 +4,16 @@ headerTitle: Back up and restore
 linkTitle: Back up and restore
 description: Take and schedule snapshots of a Serverless Postgres cluster, and restore to a new cluster from a snapshot or point in time.
 headcontent: Take snapshots and restore to a new cluster
-menu:
-  stable_yugabyte-cloud:
-    identifier: aeon-serverless-backups
-    parent: aeon-serverless
-    weight: 40
+# Hidden until Backups is released.
+# menu:
+#   stable_yugabyte-cloud:
+#     identifier: aeon-serverless-backups
+#     parent: aeon-serverless
+#     weight: 40
+private: true
+_build:
+  render: false
+  list: false
 type: docs
 ---
 
