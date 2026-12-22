@@ -4934,8 +4934,8 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
   @Test
   public void testWalStatusLost() throws Exception {
     Map<String, String> tserverFlags = super.getTServerFlags();
-    tserverFlags.put("cdc_intent_retention_ms", "0");
-    // cdc_intent_retention_ms must be at least these intervals.
+    tserverFlags.put("cdc_intent_retention_ms", "1");
+    // cdc_intent_retention_ms must be larger than these intervals.
     tserverFlags.put("update_min_cdc_indices_interval_secs", "0");
     tserverFlags.put("update_min_cdc_indices_master_interval_secs", "0");
     tserverFlags.put("cdcsdk_retention_barrier_no_revision_interval_secs", "0");

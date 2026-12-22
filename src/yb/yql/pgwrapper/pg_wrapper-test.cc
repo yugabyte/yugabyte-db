@@ -1339,8 +1339,14 @@ TEST_F(PgWrapperCoDependentFlagsTest, ValidateCoDependentFlags) {
       {"update_min_cdc_indices_interval_secs", "30"},
       {"update_min_cdc_indices_master_interval_secs", "30"},
   }, "cdc_intent_retention_ms"));
-  ASSERT_NO_FATALS(expect_ok({
+  ASSERT_NO_FATALS(expect_err({
       {"cdc_intent_retention_ms", thirty_secs_ms},
+      {"update_min_cdc_indices_interval_secs", "30"},
+      {"update_min_cdc_indices_master_interval_secs", "30"},
+      {"cdcsdk_retention_barrier_no_revision_interval_secs", "30"},
+  }, "cdc_intent_retention_ms"));
+  ASSERT_NO_FATALS(expect_ok({
+      {"cdc_intent_retention_ms", std::to_string(30 * 1000 + 1)},
       {"update_min_cdc_indices_interval_secs", "30"},
       {"update_min_cdc_indices_master_interval_secs", "30"},
       {"cdcsdk_retention_barrier_no_revision_interval_secs", "30"},
