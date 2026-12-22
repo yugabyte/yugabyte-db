@@ -525,7 +525,7 @@ void SharedExchangeRunnable::StartShutdown() {
 
 void SharedExchangeRunnable::CompleteShutdown() {
   if (stop_future_.valid()) {
-    stop_future_.get();
+    (void) stop_future_.get();
   }
 }
 

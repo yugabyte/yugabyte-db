@@ -145,6 +145,8 @@ struct TabletPeerInfo {
 struct TableIdentifier {
   string uuid;
   string state;
+
+  auto operator<=>(const TableIdentifier&) const = default;
 };
 
 // A struct representing some information about a table.
