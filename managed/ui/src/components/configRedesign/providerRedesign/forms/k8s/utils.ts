@@ -17,14 +17,14 @@ export const adaptSuggestedKubernetesConfig = (
     name: providerName
   } = suggestedKubernetesConfig;
 
-  const kubernetesPullSecretContent = new File(
-    [KUBECONFIG_PULL_SECRET_CONTENT],
-    KUBECONFIG_PULL_SECRET_NAME,
-    {
-      type: 'text/plain',
-      lastModified: new Date().getTime()
-    }
-  );
+  // The suggested config has no pull secret when YBA's namespace has none.
+  const kubernetesPullSecretContent =
+    KUBECONFIG_PULL_SECRET_CONTENT && KUBECONFIG_PULL_SECRET_NAME
+      ? new File([KUBECONFIG_PULL_SECRET_CONTENT], KUBECONFIG_PULL_SECRET_NAME, {
+          type: 'text/plain',
+          lastModified: new Date().getTime()
+        })
+      : undefined;
   const kubernetesProvider = KUBECONFIG_PROVIDER.toLowerCase();
   const regions = regionList.map<K8sRegionField>((region) => ({
     fieldId: generateLowerCaseAlphanumericId(),
