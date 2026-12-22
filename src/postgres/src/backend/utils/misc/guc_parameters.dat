@@ -3820,9 +3820,12 @@
   max => 'INT_MAX',
 },
 
+# YB: The binary_upgrade_set_next_*() functions this mode enables leave the
+# next OID in the backend for a later statement to use. ConnMgr can't move that
+# to another backend, so setting this GUC makes the connection sticky.
 { name => 'yb_binary_restore', type => 'bool', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',
   short_desc => 'Enter a special mode designed specifically for YSQL binary restore.',
-  flags => 'GUC_NOT_IN_SAMPLE',
+  flags => 'GUC_YB_CONN_MGR_STICKY | GUC_NOT_IN_SAMPLE',
   variable => 'yb_binary_restore',
   boot_val => 'false',
 },

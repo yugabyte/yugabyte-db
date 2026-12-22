@@ -31,6 +31,11 @@
 #define YB_PARAM_STATUS_DEFAULT_VAL_RESET				(1 << 3)
 #define YB_PARAM_STATUS_SESSION_VAL_RESET				(1 << 4)
 #define YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY			(1 << 5)
+#define YB_PARAM_STATUS_SET_AS_SU						(1 << 6)
+
+/* Flags Connection Manager stores with a value and echoes when replaying it */
+#define YB_PARAM_STATUS_REPLAY_FLAGS \
+	(YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY | YB_PARAM_STATUS_SET_AS_SU)
 
 /* Constants used by Connection Manager and also required in Postgres */
 
