@@ -206,7 +206,8 @@ public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
         }
         if (currentNode.masterState != MasterState.Configured) {
           // A rollback of an earlier start that couldn't reach the node leaves its master enabled,
-          // and the node agent refuses to reset the state of a running or enabled master.
+          // and the node agent refuses to reset the state of a running or enabled master. Skipped
+          // if yb.universe.allow_disable_master_on_non_master_node_subtask is off.
           createDisableMasterOnNonMasterNodesTasks(
               List.of(currentNode), SubTaskGroupType.StartingMasterProcess);
         }

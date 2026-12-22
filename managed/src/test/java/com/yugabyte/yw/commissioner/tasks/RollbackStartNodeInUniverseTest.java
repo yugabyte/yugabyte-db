@@ -29,6 +29,7 @@ import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
+import com.yugabyte.yw.controllers.UniverseControllerRequestBinder;
 import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
@@ -93,6 +94,16 @@ public class RollbackStartNodeInUniverseTest extends UniverseModifyBaseTest {
     return universe;
   }
 
+  private Universe dedicateNodes(ServerType stoppedNodeType) {
+    return Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        u -> {
+          u.getUniverseDetails().getPrimaryCluster().userIntent.dedicatedNodes = true;
+          u.getNodes().forEach(n -> n.dedicatedTo = ServerType.MASTER);
+          u.getNode(NODE_NAME).dedicatedTo = stoppedNodeType;
+        });
+  }
+
   private Universe reload() {
     return Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
   }
@@ -118,10 +129,11 @@ public class RollbackStartNodeInUniverseTest extends UniverseModifyBaseTest {
   }
 
   private UUID submitPausedStart() throws InterruptedException {
-    NodeTaskParams params = new NodeTaskParams();
+    // Built as NodeInstanceController does.
+    NodeTaskParams params =
+        UniverseControllerRequestBinder.deepCopy(
+            reload().getUniverseDetails(), NodeTaskParams.class);
     params.setUniverseUUID(defaultUniverse.getUniverseUUID());
-    // The API sends the clusters but no nodes.
-    params.clusters.addAll(reload().getUniverseDetails().clusters);
     params.expectedUniverseVersion = -1;
     params.nodeName = NODE_NAME;
     setPausePosition(0);
@@ -367,19 +379,27 @@ public class RollbackStartNodeInUniverseTest extends UniverseModifyBaseTest {
   @Test
   public void testDedicatedMasterRollbackLeavesTserverAlone() throws Exception {
     stopNode(true /* masterMissing */);
-    Universe universe =
-        Universe.saveDetails(
-            defaultUniverse.getUniverseUUID(),
-            u -> {
-              u.getUniverseDetails().getPrimaryCluster().userIntent.dedicatedNodes = true;
-              u.getNodes().forEach(n -> n.dedicatedTo = ServerType.MASTER);
-            });
-    JsonNode nodesBefore = nodesByName(universe);
+    JsonNode nodesBefore = nodesByName(dedicateNodes(ServerType.MASTER));
     TaskInfo failedStart = abortStartBefore(TaskType.MarkRollbackUnsafe);
     setServersAlive(false);
     TaskInfo rollback = rollBack(failedStart);
     assertRolledBack(rollback, nodesBefore);
     assertEquals(List.of("master"), stoppedProcesses(rollback));
+  }
+
+  @Test
+  public void testDedicatedTserverRollbackLeavesMasterAlone() throws Exception {
+    stopNode(true /* masterMissing */);
+    JsonNode nodesBefore = nodesByName(dedicateNodes(ServerType.TSERVER));
+    TaskInfo failedStart = abortStartBefore(TaskType.SetNodeState);
+    // Without a master to join, the start can be rolled back until its end.
+    assertTrue(subTasks(failedStart, TaskType.MarkRollbackUnsafe).isEmpty());
+    assertTrue(masterCommands(failedStart).isEmpty());
+    setServersAlive(false);
+    setNodeCommandsWork(false);
+    TaskInfo rollback = rollBack(failedStart);
+    assertRolledBack(rollback, nodesBefore);
+    assertEquals(List.of("tserver"), stoppedProcesses(rollback));
   }
 
   @Test

@@ -155,6 +155,10 @@ public class RollbackStartNodeInUniverse extends UniverseDefinitionTaskBase {
   /**
    * Best effort unless the tserver is serving: the node may be unreachable or broken, and a stop
    * that must succeed there would leave the universe locked.
+   *
+   * <p>A server that couldn't be stopped comes back with the node. The next start stops such a
+   * master. A tserver, left only by a start without a master, rejoins the cluster: health checks
+   * and the cluster state check of most tasks report it until the node is started again.
    */
   private void createStopTasks(Set<NodeDetails> nodes, ServerType serverType) {
     createStopServerTasks(

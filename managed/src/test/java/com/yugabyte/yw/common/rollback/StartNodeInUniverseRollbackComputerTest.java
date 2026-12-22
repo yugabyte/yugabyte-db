@@ -147,7 +147,7 @@ public class StartNodeInUniverseRollbackComputerTest extends FakeDBApplication {
   public void testRefuseWhenStartedWithoutRollbackSupport() {
     enableFlag();
     seedDelta(NodeState.Stopped, true, false);
-    assertRefused("");
+    assertRefused("started by a YBA version that can't roll it back");
   }
 
   @Test
