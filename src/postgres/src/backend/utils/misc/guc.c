@@ -6840,9 +6840,11 @@ static struct config_int ConfigureNamesInt[] =
 	},
 
 	/*
-	 * YB: Internal GUCs written by YSQL Connection Manager on every logical
-	 * client attach. PGC_BACKEND so that users can't SET them, since
-	 * pg_stat_activity and inet_client_addr() report them.
+	 * YB: Internal GUCs that set a logical client's details when YSQL
+	 * Connection Manager authenticates the client. The assign hooks copy them
+	 * into yb_ycm_internal_client_context; on attach Connection Manager sends
+	 * that context, not these GUCs. PGC_BACKEND so that users can't SET them,
+	 * since pg_stat_activity and inet_client_addr() report these details.
 	 */
 	{
 		{YB_YCM_CLIENT_PORT, PGC_BACKEND, UNGROUPED,
@@ -8073,9 +8075,11 @@ static struct config_string ConfigureNamesString[] =
 	},
 
 	/*
-	 * YB: Internal GUCs written by YSQL Connection Manager on every logical
-	 * client attach. PGC_BACKEND so that users can't SET them, since
-	 * pg_stat_activity and inet_client_addr() report them.
+	 * YB: Internal GUCs that set a logical client's details when YSQL
+	 * Connection Manager authenticates the client. The assign hooks copy them
+	 * into yb_ycm_internal_client_context; on attach Connection Manager sends
+	 * that context, not these GUCs. PGC_BACKEND so that users can't SET them,
+	 * since pg_stat_activity and inet_client_addr() report these details.
 	 */
 	{
 		{YB_YCM_CLIENT_ADDR, PGC_BACKEND, UNGROUPED,
@@ -8093,9 +8097,11 @@ static struct config_string ConfigureNamesString[] =
 	},
 
 	/*
-	 * YB: Internal GUCs written by YSQL Connection Manager on every logical
-	 * client attach. PGC_BACKEND so that users can't SET them, since
-	 * pg_stat_activity and inet_client_addr() report them.
+	 * YB: Internal GUCs that set a logical client's details when YSQL
+	 * Connection Manager authenticates the client. The assign hooks copy them
+	 * into yb_ycm_internal_client_context; on attach Connection Manager sends
+	 * that context, not these GUCs. PGC_BACKEND so that users can't SET them,
+	 * since pg_stat_activity and inet_client_addr() report these details.
 	 */
 	 {
 		{"yb_conn_mgr_client_hostname", PGC_BACKEND, UNGROUPED,

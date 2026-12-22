@@ -2974,12 +2974,12 @@ void od_frontend(void *arg)
 	od_getpeername(client->io.io, client_ip, sizeof(client_ip), 1, 0);
 
 	/*
-	 * YB: Logical client's ip addr and port are set as GUC's in startup packet, so
-	 * that on every attach they remain updated on the backend. The GUC's are used
-	 * to update pg_stat_activity view.
-	 * Client hostname GUC is updated by doing DNS lookup on the client ip addr in postgres
-	 * during authentication and parameter status is returned to cache it client struct as
-	 * done for any other startup guc.
+	 * YB: Logical client's ip addr and port are set as GUC's in startup packet of
+	 * the backend that authenticates the client. Client hostname GUC is updated by
+	 * doing DNS lookup on the client ip addr in postgres during authentication.
+	 * No parameter status is returned for these GUC's: postgres returns all three
+	 * in the client context packet, which is cached in client struct and sent to
+	 * the backend on attach to update pg_stat_activity view.
 	 * They are reserved parameters, so they are written before the
 	 * YB_YCM_INTERNAL_END marker and not mixed with the client's own settings.
 	 */

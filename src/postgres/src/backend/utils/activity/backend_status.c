@@ -762,13 +762,13 @@ pgstat_report_appname(const char *appname)
  * yb_pgstat_set_ycm_client_info() -
  *
  *	Update the shared-memory PgBackendStatus entry with the logical-client
- *	connection details that YSQL Connection Manager forwarded via the internal
- *	yb_conn_mgr_client_* GUCs.
+ *	connection details that YSQL Connection Manager forwarded.
  *
- *	Called from the GUC assign hooks whenever any of the three CM client GUCs
- *	changes.  Each hook passes only the field it owns; pass NULL to leave a
- *	field unchanged.  Passing addr="" / port pointing to -1 / hostname=""
- *	explicitly clears the respective field.
+ *	Called from the assign hooks of the three CM client GUCs at
+ *	authentication, each passing only the field it owns, and with all three
+ *	fields when Connection Manager sends the client context on attach.  Pass
+ *	NULL to leave a field unchanged.  Passing addr="" / port pointing to -1 /
+ *	hostname="" explicitly clears the respective field.
  * ----------
  */
 void
