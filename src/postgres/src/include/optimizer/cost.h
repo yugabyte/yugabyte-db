@@ -105,6 +105,12 @@
  * parameter should be exposed in PG code to be used here.
  */
 #define MAX_NEXTS_TO_AVOID_SEEK 2
+/*
+ * YB: What a seek of a backward scan costs on top of a forward seek.  The
+ * extra time grows with the number of SST files, which the planner does not
+ * know, so this is a compromise over one to four files.
+ */
+#define YB_BACKWARD_SEEK_EXTRA_CPU_CYCLES 100
 
 typedef enum
 {

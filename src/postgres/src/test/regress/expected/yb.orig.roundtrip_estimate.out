@@ -174,10 +174,12 @@ from colocations c_colo,
 where not (s.is_only_scan and c.col = 'pk');
 -- distinct index scans over the seeknext-style columns: f3 skips with nexts
 -- (group size at the forward seek-forward threshold), the rest with a seek
--- per group; dv1 is a single group.  f1's one-row groups tie with the plain
--- scan and are left out, and so is backward f3, whose plan changes with the
--- fetch limit while the fetch-limit variants below require it to stay fixed.
--- 805xx/806xx are the same scans without DISTINCT.
+-- per group; dv1 is a single group.  f1's one-row groups are left out: the
+-- forward distinct scan ties with the plain scan, and the backward one costs
+-- more.  Backward f3 and both directions of f4 are left out as well, because
+-- their plans change with the fetch limit while the fetch-limit variants below
+-- require them to stay fixed.
+-- 805xx/806xx are the scans of all five columns without DISTINCT.
 insert into queries (qid, query)
 with colocations(colo, qidcolo) as (
     values ('',  0),
@@ -200,7 +202,8 @@ select
 from colocations c_colo,
      scans s,
      columns c
-where not (s.is_backward and s.is_distinct and c.col = 'f3');
+where not (s.is_backward and s.is_distinct and c.col = 'f3')
+  and not (s.is_distinct and c.col = 'f4');
 -- distinct scans on the composite primary key's prefix read the base table
 -- itself (Distinct Index Scan rather than Distinct Index Only Scan).
 insert into queries values
@@ -452,11 +455,9 @@ select * from queries order by qid;
  70008 | select b from ce.r where b <= 500 and b % 100 <= 33
  70009 | select b from ce.r where b <= 500 and b % 100 <= 33 and non_pushable(b) <= 500
  80102 | select distinct f3 from sn.r
- 80103 | select distinct f4 from sn.r
  80104 | select distinct f10 from sn.r
  80105 | select distinct f100 from sn.r
  80106 | select distinct dv1 from sn.r
- 80203 | select distinct f4 from sn.r order by f4 desc
  80204 | select distinct f10 from sn.r order by f10 desc
  80205 | select distinct f100 from sn.r order by f100 desc
  80206 | select distinct dv1 from sn.r order by dv1 desc
@@ -479,11 +480,9 @@ select * from queries order by qid;
  80703 | select g from sn.rp where g in (1, 100, 1000)
  80801 | select g from sn.rp order by g desc
  81102 | select distinct f3 from sn.rC
- 81103 | select distinct f4 from sn.rC
  81104 | select distinct f10 from sn.rC
  81105 | select distinct f100 from sn.rC
  81106 | select distinct dv1 from sn.rC
- 81203 | select distinct f4 from sn.rC order by f4 desc
  81204 | select distinct f10 from sn.rC order by f10 desc
  81205 | select distinct f100 from sn.rC order by f100 desc
  81206 | select distinct dv1 from sn.rC order by dv1 desc
@@ -511,7 +510,7 @@ select * from queries order by qid;
  91001 | select * from ce.rdC where k = 5 and s = 0 order by pk
  91002 | select v from ce.rdC where k = 5 and s = 0
  91003 | select k from ce.rdC where k = 5 and s = 0
-(269 rows)
+(265 rows)
 
 update explain_query_options set with_analyze = false;
 -- verify scan node types: first variant saves baseline; later variants assert symmetric diff is empty.
@@ -535,23 +534,23 @@ select * from baseline_scan_nodes order by qid, nid;
  10203 |   1 | Index Only Scan                   | r_b_idx      | ((b >= 1) AND (b <= 100))                                                                              |                      |                       | 
  10204 |   1 | Index Scan                        | r_pkey       | ((pk >= 1) AND (pk <= 100))                                                                            |                      |                       | 
  10205 |   1 | Index Scan                        | r_b_idx      | ((b >= 1) AND (b <= 100))                                                                              |                      |                       | 
- 10206 |   1 | Distinct Index Only Scan Backward | r_a_idx      | ((a >= 1) AND (a <= 100))                                                                              |                      |                       | 
+ 10206 |   1 | Distinct Index Only Scan          | r_a_idx      | ((a >= 1) AND (a <= 100))                                                                              |                      |                       | 
  10207 |   1 | Index Only Scan                   | r_a_idx      | ((a >= 1) AND (a <= 100))                                                                              |                      |                       | 
  10301 |   1 | Index Scan                        | r_pkey       | ((pk >= 1) AND (pk <= 5000))                                                                           |                      |                       | 
  10302 |   1 | Index Scan                        | r_b_idx      | ((b >= 1) AND (b <= 5000))                                                                             |                      |                       | 
  10303 |   1 | Index Only Scan                   | r_b_idx      | ((b >= 1) AND (b <= 5000))                                                                             |                      |                       | 
  10304 |   1 | Index Scan                        | r_pkey       | ((pk >= 1) AND (pk <= 5000))                                                                           |                      |                       | 
  10305 |   1 | Index Scan                        | r_b_idx      | ((b >= 1) AND (b <= 5000))                                                                             |                      |                       | 
- 10306 |   1 | Distinct Index Only Scan Backward | r_a_idx      | ((a >= 1) AND (a <= 5000))                                                                             |                      |                       | 
+ 10306 |   1 | Distinct Index Only Scan          | r_a_idx      | ((a >= 1) AND (a <= 5000))                                                                             |                      |                       | 
  10307 |   1 | Index Only Scan                   | r_a_idx      | ((a >= 1) AND (a <= 5000))                                                                             |                      |                       | 
  10401 |   1 | Index Scan                        | r_pkey       | ((pk >= 1) AND (pk <= 12345))                                                                          |                      |                       | 
  10402 |   1 | Index Scan                        | r_b_idx      | ((b >= 1) AND (b <= 12345))                                                                            |                      |                       | 
  10403 |   1 | Index Only Scan                   | r_b_idx      | ((b >= 1) AND (b <= 12345))                                                                            |                      |                       | 
  10404 |   1 | Index Scan                        | r_pkey       | ((pk >= 1) AND (pk <= 12345))                                                                          |                      |                       | 
  10405 |   1 | Index Scan                        | r_b_idx      | ((b >= 1) AND (b <= 12345))                                                                            |                      |                       | 
- 10406 |   1 | Distinct Index Only Scan Backward | r_a_idx      | ((a >= 1) AND (a <= 12345))                                                                            |                      |                       | 
+ 10406 |   1 | Distinct Index Only Scan          | r_a_idx      | ((a >= 1) AND (a <= 12345))                                                                            |                      |                       | 
  10407 |   1 | Index Only Scan                   | r_a_idx      | ((a >= 1) AND (a <= 12345))                                                                            |                      |                       | 
- 10902 |   1 | Distinct Index Only Scan Backward | r_bl_idx     |                                                                                                        |                      |                       | 
+ 10902 |   1 | Distinct Index Only Scan          | r_bl_idx     |                                                                                                        |                      |                       | 
  10903 |   1 | Index Only Scan                   | r_bl_idx     |                                                                                                        |                      |                       | 
  11101 |   1 | Index Scan                        | rc_pkey      | (pk = 1)                                                                                               |                      |                       | 
  11102 |   1 | Index Scan                        | rc_b_idx     | (b = 1)                                                                                                |                      |                       | 
@@ -565,23 +564,23 @@ select * from baseline_scan_nodes order by qid, nid;
  11203 |   1 | Index Only Scan                   | rc_b_idx     | ((b >= 1) AND (b <= 100))                                                                              |                      |                       | 
  11204 |   1 | Index Scan                        | rc_pkey      | ((pk >= 1) AND (pk <= 100))                                                                            |                      |                       | 
  11205 |   1 | Index Scan                        | rc_b_idx     | ((b >= 1) AND (b <= 100))                                                                              |                      |                       | 
- 11206 |   1 | Distinct Index Only Scan Backward | rc_a_idx     | ((a >= 1) AND (a <= 100))                                                                              |                      |                       | 
+ 11206 |   1 | Distinct Index Only Scan          | rc_a_idx     | ((a >= 1) AND (a <= 100))                                                                              |                      |                       | 
  11207 |   1 | Index Only Scan                   | rc_a_idx     | ((a >= 1) AND (a <= 100))                                                                              |                      |                       | 
  11301 |   1 | Index Scan                        | rc_pkey      | ((pk >= 1) AND (pk <= 5000))                                                                           |                      |                       | 
  11302 |   1 | Index Scan                        | rc_b_idx     | ((b >= 1) AND (b <= 5000))                                                                             |                      |                       | 
  11303 |   1 | Index Only Scan                   | rc_b_idx     | ((b >= 1) AND (b <= 5000))                                                                             |                      |                       | 
  11304 |   1 | Index Scan                        | rc_pkey      | ((pk >= 1) AND (pk <= 5000))                                                                           |                      |                       | 
  11305 |   1 | Index Scan                        | rc_b_idx     | ((b >= 1) AND (b <= 5000))                                                                             |                      |                       | 
- 11306 |   1 | Distinct Index Only Scan Backward | rc_a_idx     | ((a >= 1) AND (a <= 5000))                                                                             |                      |                       | 
+ 11306 |   1 | Distinct Index Only Scan          | rc_a_idx     | ((a >= 1) AND (a <= 5000))                                                                             |                      |                       | 
  11307 |   1 | Index Only Scan                   | rc_a_idx     | ((a >= 1) AND (a <= 5000))                                                                             |                      |                       | 
  11401 |   1 | Index Scan                        | rc_pkey      | ((pk >= 1) AND (pk <= 12345))                                                                          |                      |                       | 
  11402 |   1 | Index Scan                        | rc_b_idx     | ((b >= 1) AND (b <= 12345))                                                                            |                      |                       | 
  11403 |   1 | Index Only Scan                   | rc_b_idx     | ((b >= 1) AND (b <= 12345))                                                                            |                      |                       | 
  11404 |   1 | Index Scan                        | rc_pkey      | ((pk >= 1) AND (pk <= 12345))                                                                          |                      |                       | 
  11405 |   1 | Index Scan                        | rc_b_idx     | ((b >= 1) AND (b <= 12345))                                                                            |                      |                       | 
- 11406 |   1 | Distinct Index Only Scan Backward | rc_a_idx     | ((a >= 1) AND (a <= 12345))                                                                            |                      |                       | 
+ 11406 |   1 | Distinct Index Only Scan          | rc_a_idx     | ((a >= 1) AND (a <= 12345))                                                                            |                      |                       | 
  11407 |   1 | Index Only Scan                   | rc_a_idx     | ((a >= 1) AND (a <= 12345))                                                                            |                      |                       | 
- 11902 |   1 | Distinct Index Only Scan Backward | rc_bl_idx    |                                                                                                        |                      |                       | 
+ 11902 |   1 | Distinct Index Only Scan          | rc_bl_idx    |                                                                                                        |                      |                       | 
  11903 |   1 | Index Only Scan                   | rc_bl_idx    |                                                                                                        |                      |                       | 
  20001 |   1 | Seq Scan                          |              |                                                                                                        |                      |                       | 
  20002 |   1 | Seq Scan                          |              |                                                                                                        |                      |                       | 
@@ -609,17 +608,17 @@ select * from baseline_scan_nodes order by qid, nid;
  31001 |   1 | Index Scan                        | rc_pkey      | (pk = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[])) |                      |                       | 
  31002 |   1 | Index Scan                        | rc_b_idx     | (b = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[]))  |                      |                       | 
  31003 |   1 | Index Only Scan                   | rc_b_idx     | (b = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[]))  |                      |                       | 
- 31004 |   1 | Distinct Index Only Scan Backward | rc_a_idx     | (a = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[]))  |                      |                       | 
+ 31004 |   1 | Distinct Index Only Scan          | rc_a_idx     | (a = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[]))  |                      |                       | 
  31005 |   1 | Index Only Scan                   | rc_a_idx     | (a = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[]))  |                      |                       | 
  40001 |   1 | Index Scan                        | r_pkey       | (pk = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                            |                      |                       | 
  40002 |   1 | Index Scan                        | r_b_idx      | (b = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                             |                      |                       | 
  40003 |   1 | Index Only Scan                   | r_b_idx      | (b = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                             |                      |                       | 
- 40004 |   1 | Distinct Index Only Scan Backward | r_a_idx      | (a = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                             |                      |                       | 
+ 40004 |   1 | Distinct Index Only Scan          | r_a_idx      | (a = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                             |                      |                       | 
  40005 |   1 | Index Only Scan                   | r_a_idx      | (a = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                             |                      |                       | 
  41001 |   1 | Index Scan                        | rc_pkey      | (pk = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                            |                      |                       | 
  41002 |   1 | Index Scan                        | rc_b_idx     | (b = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                             |                      |                       | 
  41003 |   1 | Index Only Scan                   | rc_b_idx     | (b = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                             |                      |                       | 
- 41004 |   1 | Distinct Index Only Scan Backward | rc_a_idx     | (a = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                             |                      |                       | 
+ 41004 |   1 | Distinct Index Only Scan          | rc_a_idx     | (a = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                             |                      |                       | 
  41005 |   1 | Index Only Scan                   | rc_a_idx     | (a = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                             |                      |                       | 
  51001 |   1 | Index Scan                        | r_pkey       | (pk = 1)                                                                                               |                      |                       | 
  51002 |   1 | Index Scan                        | r_f1_idx     | (f1 = 1)                                                                                               |                      |                       | 
@@ -733,16 +732,14 @@ select * from baseline_scan_nodes order by qid, nid;
  70008 |   1 | Index Only Scan                   | r_b_idx      | (b <= 500)                                                                                             |                      | ((b % 100) <= 33)     | 
  70009 |   1 | Index Only Scan                   | r_b_idx      | (b <= 500)                                                                                             |                      | ((b % 100) <= 33)     | (non_pushable((b)::bigint) <= 500)
  80102 |   1 | Distinct Index Only Scan          | r_f3_idx     |                                                                                                        |                      |                       | 
- 80103 |   1 | Distinct Index Only Scan Backward | r_f4_idx     |                                                                                                        |                      |                       | 
- 80104 |   1 | Distinct Index Only Scan Backward | r_f10_idx    |                                                                                                        |                      |                       | 
- 80105 |   1 | Distinct Index Only Scan Backward | r_f100_idx   |                                                                                                        |                      |                       | 
- 80106 |   1 | Distinct Index Only Scan Backward | r_dv1_idx    |                                                                                                        |                      |                       | 
- 80203 |   1 | Distinct Index Only Scan Backward | r_f4_idx     |                                                                                                        |                      |                       | 
+ 80104 |   1 | Distinct Index Only Scan          | r_f10_idx    |                                                                                                        |                      |                       | 
+ 80105 |   1 | Distinct Index Only Scan          | r_f100_idx   |                                                                                                        |                      |                       | 
+ 80106 |   1 | Distinct Index Only Scan          | r_dv1_idx    |                                                                                                        |                      |                       | 
  80204 |   1 | Distinct Index Only Scan Backward | r_f10_idx    |                                                                                                        |                      |                       | 
  80205 |   1 | Distinct Index Only Scan Backward | r_f100_idx   |                                                                                                        |                      |                       | 
  80206 |   1 | Distinct Index Only Scan Backward | r_dv1_idx    |                                                                                                        |                      |                       | 
- 80301 |   1 | Distinct Index Scan Backward      | rp_pkey      |                                                                                                        |                      |                       | 
- 80302 |   1 | Distinct Index Scan Backward      | rp_pkey      | (g <= 100)                                                                                             |                      |                       | 
+ 80301 |   1 | Distinct Index Scan               | rp_pkey      |                                                                                                        |                      |                       | 
+ 80302 |   1 | Distinct Index Scan               | rp_pkey      | (g <= 100)                                                                                             |                      |                       | 
  80303 |   1 | Distinct Index Scan               | rp_pkey      | (g = ANY ('{1,100,1000}'::integer[]))                                                                  |                      |                       | 
  80401 |   1 | Distinct Index Scan Backward      | rp_pkey      |                                                                                                        |                      |                       | 
  80502 |   1 | Index Only Scan                   | r_f3_idx     |                                                                                                        |                      |                       | 
@@ -760,16 +757,14 @@ select * from baseline_scan_nodes order by qid, nid;
  80703 |   1 | Index Scan                        | rp_pkey      | (g = ANY ('{1,100,1000}'::integer[]))                                                                  |                      |                       | 
  80801 |   1 | Index Scan Backward               | rp_pkey      |                                                                                                        |                      |                       | 
  81102 |   1 | Distinct Index Only Scan          | rc_f3_idx    |                                                                                                        |                      |                       | 
- 81103 |   1 | Distinct Index Only Scan Backward | rc_f4_idx    |                                                                                                        |                      |                       | 
- 81104 |   1 | Distinct Index Only Scan Backward | rc_f10_idx   |                                                                                                        |                      |                       | 
- 81105 |   1 | Distinct Index Only Scan Backward | rc_f100_idx  |                                                                                                        |                      |                       | 
- 81106 |   1 | Distinct Index Only Scan Backward | rc_dv1_idx   |                                                                                                        |                      |                       | 
- 81203 |   1 | Distinct Index Only Scan Backward | rc_f4_idx    |                                                                                                        |                      |                       | 
+ 81104 |   1 | Distinct Index Only Scan          | rc_f10_idx   |                                                                                                        |                      |                       | 
+ 81105 |   1 | Distinct Index Only Scan          | rc_f100_idx  |                                                                                                        |                      |                       | 
+ 81106 |   1 | Distinct Index Only Scan          | rc_dv1_idx   |                                                                                                        |                      |                       | 
  81204 |   1 | Distinct Index Only Scan Backward | rc_f10_idx   |                                                                                                        |                      |                       | 
  81205 |   1 | Distinct Index Only Scan Backward | rc_f100_idx  |                                                                                                        |                      |                       | 
  81206 |   1 | Distinct Index Only Scan Backward | rc_dv1_idx   |                                                                                                        |                      |                       | 
- 81301 |   1 | Distinct Index Scan Backward      | rpc_pkey     |                                                                                                        |                      |                       | 
- 81302 |   1 | Distinct Index Scan Backward      | rpc_pkey     | (g <= 100)                                                                                             |                      |                       | 
+ 81301 |   1 | Distinct Index Scan               | rpc_pkey     |                                                                                                        |                      |                       | 
+ 81302 |   1 | Distinct Index Scan               | rpc_pkey     | (g <= 100)                                                                                             |                      |                       | 
  81303 |   1 | Distinct Index Scan               | rpc_pkey     | (g = ANY ('{1,100,1000}'::integer[]))                                                                  |                      |                       | 
  81401 |   1 | Distinct Index Scan Backward      | rpc_pkey     |                                                                                                        |                      |                       | 
  81502 |   1 | Index Only Scan                   | rc_f3_idx    |                                                                                                        |                      |                       | 
@@ -792,7 +787,7 @@ select * from baseline_scan_nodes order by qid, nid;
  91001 |   1 | Index Scan                        | rdc_pkey     |                                                                                                        |                      | ((k = 5) AND (s = 0)) | 
  91002 |   1 | Index Scan                        | rcd_k_idx    | (k = 5)                                                                                                | (s = 0)              |                       | 
  91003 |   1 | Index Only Scan                   | rcd_k_idx    | (k = 5)                                                                                                |                      | (s = 0)               | 
-(269 rows)
+(265 rows)
 
 update explain_query_options set with_analyze = true;
 -- should not return any row; columns surface per-field counts on failure.

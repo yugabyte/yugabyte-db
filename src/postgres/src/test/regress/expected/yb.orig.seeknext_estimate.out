@@ -272,18 +272,22 @@ insert into queries values
 -- a backward scan the rows a lower bound rejects (19434) and an IN list's
 -- lowest value (19437), and the opposite bound matches the group's first
 -- row (19431, 19433, 19435).  29431-29437 are the colocated twins.
+-- 19434 tests the distinct scan, but at the default fetch limit the planner
+-- estimates that a plain backward scan under a Unique costs less.  The hint
+-- lowers the fetch limit for the planner only.  That raises the cost of the
+-- plain scan more, because it returns five times as many rows.
 insert into queries values
     (19431, $$select distinct g from psd where k >= 5 order by g$$),
     (19432, $$select distinct g from psd where k < 5 order by g$$),
     (19433, $$select distinct g from psd where k > 5 order by g$$),
-    (19434, $$select distinct g from psd where k >= 5 order by g desc$$),
+    (19434, $$/*+Set(yb_fetch_row_limit 64)*/ select distinct g from psd where k >= 5 order by g desc$$),
     (19435, $$select distinct g from psd where k < 5 order by g desc$$),
     (19436, $$select distinct g from psd where k in (3, 7) order by g$$),
     (19437, $$select distinct g from psd where k in (0, 6) order by g desc$$),
     (29431, $$select distinct g from psdC where k >= 5 order by g$$),
     (29432, $$select distinct g from psdC where k < 5 order by g$$),
     (29433, $$select distinct g from psdC where k > 5 order by g$$),
-    (29434, $$select distinct g from psdC where k >= 5 order by g desc$$),
+    (29434, $$/*+Set(yb_fetch_row_limit 64)*/ select distinct g from psdC where k >= 5 order by g desc$$),
     (29435, $$select distinct g from psdC where k < 5 order by g desc$$),
     (29436, $$select distinct g from psdC where k in (3, 7) order by g$$),
     (29437, $$select distinct g from psdC where k in (0, 6) order by g desc$$);
@@ -520,7 +524,7 @@ select * from queries;
  19431 | select distinct g from psd where k >= 5 order by g
  19432 | select distinct g from psd where k < 5 order by g
  19433 | select distinct g from psd where k > 5 order by g
- 19434 | select distinct g from psd where k >= 5 order by g desc
+ 19434 | /*+Set(yb_fetch_row_limit 64)*/ select distinct g from psd where k >= 5 order by g desc
  19435 | select distinct g from psd where k < 5 order by g desc
  19436 | select distinct g from psd where k in (3, 7) order by g
  19437 | select distinct g from psd where k in (0, 6) order by g desc
@@ -729,7 +733,7 @@ select * from queries;
  29431 | select distinct g from psdC where k >= 5 order by g
  29432 | select distinct g from psdC where k < 5 order by g
  29433 | select distinct g from psdC where k > 5 order by g
- 29434 | select distinct g from psdC where k >= 5 order by g desc
+ 29434 | /*+Set(yb_fetch_row_limit 64)*/ select distinct g from psdC where k >= 5 order by g desc
  29435 | select distinct g from psdC where k < 5 order by g desc
  29436 | select distinct g from psdC where k in (3, 7) order by g
  29437 | select distinct g from psdC where k in (0, 6) order by g desc
@@ -849,26 +853,19 @@ select count(*) from pe where m in ('e3', 'e5');
 -- should return only the rows explained below.
 -- TODO(#34895) 24 queries fail until Next estimation issue is fixed.
 --
--- A backward scan that skips between groups steps forward once, and back
--- once more, for each row it returns that is the first of its group, unless
--- that row is the tablet's first; the estimates leave those steps out.  The
--- counts give this pattern; its mechanism is unknown.  skw3 has four groups
--- of one row, its lowest value's among them, which starts the index:
--- 17012/18012 (on r) measure 3 nexts and 27012/28012 (on rC) 4 against none.
--- Under k = 0 on ps, each group's first row matches: 19404 measures 999
--- nexts against none, 29404 1000, and the plain counterpart 19504 999.  rq's
--- groups have one row each: 19802 (k = 3) measures 1235 nexts and 13582
--- prevs against none and 12345, and its colocated twin and its plain
--- counterpart 19902 measure the same.
+-- A backward scan skips to a target with a seek and a step back.  After the
+-- scan returns a row that is the first of its group, but not the tablet's
+-- first, a next replaces the seek.  The estimates of a plain scan leave out
+-- that next and the prev after it: 19504 (k = 0 on ps, which each group's
+-- first row matches) measures 999 nexts against none, and 19902 (k = 3 on rq,
+-- whose groups have one row each) 1235.  The colocated twins measure 1000 and
+-- 1235.
 --
--- 17010/18010 (skw1 backward on r) measure 18 seeks against 16, and
--- 27010/28010 (on rC) 33 prevs and a next against 31 prevs: with 16 groups,
--- two extra steps exceed the tolerance.  The next is skw1's one-row group,
--- which on r starts the tablet.  On r the first backward seek, at the bound
--- 1000, lands past the tablet's last key and PreparePrev falls back to
--- SeekToLast; the cause of the other extra steps is unknown.  The plain
--- backward scan of the same range (18110) measures the extra seek too,
--- within its tolerance.
+-- 18010 (skw1 backward on r) measures 18 seeks against 16: with 16 groups,
+-- two extra seeks exceed the tolerance.  The first backward seek, at the
+-- bound 1000, lands past the tablet's last key and PreparePrev falls back to
+-- SeekToLast; the cause of the other is unknown.  The plain backward scan of
+-- the same range (18110) measures the extra seek too, within its tolerance.
 --
 -- A condition on the key column after the prefix gives a group a match with
 -- probability 1 - (1 - s)^n, for n rows per group each passing with
@@ -879,8 +876,8 @@ select count(*) from pe where m in ('e3', 'e5');
 -- unmatched a cheaper exit: 19401 (k = 0) and 19402 (k = 2) estimate 2651
 -- and 4651 nexts against 3000 and 5000, 19405 (k = 2 backward) and 19451
 -- 2623 and 2651 prevs against 3000, 19427 4721 nexts against 5000, 19437
--- 1893 prevs against 2000, and 19404 1651 prevs against 3000.  The colocated
--- twins measure the same.
+-- 1893 prevs against 2000, and 19404 651 nexts against 999 and 2302 prevs
+-- against 3000.  The colocated twins measure the same, give or take a next.
 --
 -- TODO(#34776): cap the IN-list groups by the values the column has, which
 -- takes the sparse-list rows below off this list.
@@ -927,13 +924,10 @@ order by qid, nid;
  15007 | select v, f10 from r where f10 <= 1 order by f10                                                                                                          |   1 | Index Scan                        | r_f10_idx   | (f10 <= 1)                                                                                                         |                      |                |        | passed         | failed         | passed
  15008 | select v, f100 from r where f100 <= 1 order by f100                                                                                                       |   1 | Index Scan                        | r_f100_idx  | (f100 <= 1)                                                                                                        |                      |                |        | passed         | failed         | passed
  15012 | select v, skw2 from r where skw2 <= 1 order by skw2                                                                                                       |   1 | Index Scan                        | r_skw2_idx  | (skw2 <= 1)                                                                                                        |                      |                |        | passed         | failed         | passed
- 17010 | select distinct skw1 from r where skw1 <= 1000                                                                                                            |   1 | Distinct Index Only Scan Backward | r_skw1_idx  | (skw1 <= 1000)                                                                                                     |                      |                |        | failed         | passed         | passed
- 17012 | select distinct skw3 from r where skw3 <= 1000                                                                                                            |   1 | Distinct Index Only Scan Backward | r_skw3_idx  | (skw3 <= 1000)                                                                                                     |                      |                |        | passed         | failed         | passed
  17021 | select distinct f10 from r where f10 in (1, 100, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000, 12345) order by f10           |   1 | Distinct Index Only Scan          | r_f10_idx   | (f10 = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[]))            |                      |                |        | failed         | failed         | passed
  17121 | select f10 from r where f10 in (1, 100, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000, 12345) order by f10                    |   1 | Index Only Scan                   | r_f10_idx   | (f10 = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[]))            |                      |                |        | failed         | failed         | passed
  17122 | select f10 from r where f10 in (1, 2, 3, 4, 5, 6, 7, 8) order by f10                                                                                      |   1 | Index Only Scan                   | r_f10_idx   | (f10 = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                                       |                      |                |        | failed         | failed         | passed
  18010 | select distinct skw1 from r where skw1 <= 1000 order by skw1 desc                                                                                         |   1 | Distinct Index Only Scan Backward | r_skw1_idx  | (skw1 <= 1000)                                                                                                     |                      |                |        | failed         | passed         | passed
- 18012 | select distinct skw3 from r where skw3 <= 1000 order by skw3 desc                                                                                         |   1 | Distinct Index Only Scan Backward | r_skw3_idx  | (skw3 <= 1000)                                                                                                     |                      |                |        | passed         | failed         | passed
  18021 | select distinct f10 from r where f10 in (1, 100, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000, 12345) order by f10 desc      |   1 | Distinct Index Only Scan Backward | r_f10_idx   | (f10 = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[]))            |                      |                |        | failed         | passed         | failed
  18121 | select f10 from r where f10 in (1, 100, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000, 12345) order by f10 desc               |   1 | Index Only Scan Backward          | r_f10_idx   | (f10 = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[]))            |                      |                |        | failed         | passed         | failed
  18122 | select f10 from r where f10 in (1, 2, 3, 4, 5, 6, 7, 8) order by f10 desc                                                                                 |   1 | Index Only Scan Backward          | r_f10_idx   | (f10 = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                                       |                      |                |        | failed         | passed         | failed
@@ -959,7 +953,6 @@ order by qid, nid;
  19513 | select g from ps where g in (0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190) order by g desc                     |   1 | Index Scan Backward               | ps_pkey     | (g = ANY ('{0,10,20,30,40,50,60,70,80,90,100,110,120,130,140,150,160,170,180,190}'::integer[]))                    |                      |                |        | failed         | passed         | failed
  19514 | select g from ps where g in (0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 1900) order by g desc  |   1 | Index Scan Backward               | ps_pkey     | (g = ANY ('{0,100,200,300,400,500,600,700,800,900,1000,1100,1200,1300,1400,1500,1600,1700,1800,1900}'::integer[])) |                      |                |        | failed         | passed         | failed
  19704 | select g from rp where g = 100                                                                                                                            |   1 | Index Scan                        | rp_pkey     | (g = 100)                                                                                                          |                      |                |        | passed         | failed         | passed
- 19802 | select distinct u from rq where k = 3 order by u desc                                                                                                     |   1 | Distinct Index Scan Backward      | rq_pkey     | (k = 3)                                                                                                            |                      |                |        | passed         | failed         | failed
  19901 | select u from rq where k = 3 order by u                                                                                                                   |   1 | Index Scan                        | rq_pkey     | (k = 3)                                                                                                            |                      |                |        | failed         | failed         | passed
  19902 | select u from rq where k = 3 order by u desc                                                                                                              |   1 | Index Scan Backward               | rq_pkey     | (k = 3)                                                                                                            |                      |                |        | failed         | failed         | failed
  21004 | select v, f3 from rC where f3 = 1                                                                                                                         |   1 | Index Scan                        | rc_f3_idx   | (f3 = 1)                                                                                                           |                      |                |        | passed         | failed         | passed
@@ -974,13 +967,9 @@ order by qid, nid;
  25007 | select v, f10 from rC where f10 <= 1 order by f10                                                                                                         |   1 | Index Scan                        | rc_f10_idx  | (f10 <= 1)                                                                                                         |                      |                |        | passed         | failed         | passed
  25008 | select v, f100 from rC where f100 <= 1 order by f100                                                                                                      |   1 | Index Scan                        | rc_f100_idx | (f100 <= 1)                                                                                                        |                      |                |        | passed         | failed         | passed
  25012 | select v, skw2 from rC where skw2 <= 1 order by skw2                                                                                                      |   1 | Index Scan                        | rc_skw2_idx | (skw2 <= 1)                                                                                                        |                      |                |        | passed         | failed         | passed
- 27010 | select distinct skw1 from rC where skw1 <= 1000                                                                                                           |   1 | Distinct Index Only Scan Backward | rc_skw1_idx | (skw1 <= 1000)                                                                                                     |                      |                |        | passed         | passed         | failed
- 27012 | select distinct skw3 from rC where skw3 <= 1000                                                                                                           |   1 | Distinct Index Only Scan Backward | rc_skw3_idx | (skw3 <= 1000)                                                                                                     |                      |                |        | passed         | failed         | passed
  27021 | select distinct f10 from rC where f10 in (1, 100, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000, 12345) order by f10          |   1 | Distinct Index Only Scan          | rc_f10_idx  | (f10 = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[]))            |                      |                |        | failed         | failed         | passed
  27121 | select f10 from rC where f10 in (1, 100, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000, 12345) order by f10                   |   1 | Index Only Scan                   | rc_f10_idx  | (f10 = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[]))            |                      |                |        | failed         | failed         | passed
  27122 | select f10 from rC where f10 in (1, 2, 3, 4, 5, 6, 7, 8) order by f10                                                                                     |   1 | Index Only Scan                   | rc_f10_idx  | (f10 = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                                       |                      |                |        | failed         | failed         | passed
- 28010 | select distinct skw1 from rC where skw1 <= 1000 order by skw1 desc                                                                                        |   1 | Distinct Index Only Scan Backward | rc_skw1_idx | (skw1 <= 1000)                                                                                                     |                      |                |        | passed         | passed         | failed
- 28012 | select distinct skw3 from rC where skw3 <= 1000 order by skw3 desc                                                                                        |   1 | Distinct Index Only Scan Backward | rc_skw3_idx | (skw3 <= 1000)                                                                                                     |                      |                |        | passed         | failed         | passed
  28021 | select distinct f10 from rC where f10 in (1, 100, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000, 12345) order by f10 desc     |   1 | Distinct Index Only Scan Backward | rc_f10_idx  | (f10 = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[]))            |                      |                |        | failed         | passed         | failed
  28121 | select f10 from rC where f10 in (1, 100, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000, 12345) order by f10 desc              |   1 | Index Only Scan Backward          | rc_f10_idx  | (f10 = ANY ('{1,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,11000,12000,12345}'::integer[]))            |                      |                |        | failed         | passed         | failed
  28122 | select f10 from rC where f10 in (1, 2, 3, 4, 5, 6, 7, 8) order by f10 desc                                                                                |   1 | Index Only Scan Backward          | rc_f10_idx  | (f10 = ANY ('{1,2,3,4,5,6,7,8}'::integer[]))                                                                       |                      |                |        | failed         | passed         | failed
@@ -1004,8 +993,7 @@ order by qid, nid;
  29513 | select g from psC where g in (0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190) order by g desc                    |   1 | Index Scan Backward               | psc_pkey    | (g = ANY ('{0,10,20,30,40,50,60,70,80,90,100,110,120,130,140,150,160,170,180,190}'::integer[]))                    |                      |                |        | failed         | passed         | failed
  29514 | select g from psC where g in (0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 1900) order by g desc |   1 | Index Scan Backward               | psc_pkey    | (g = ANY ('{0,100,200,300,400,500,600,700,800,900,1000,1100,1200,1300,1400,1500,1600,1700,1800,1900}'::integer[])) |                      |                |        | failed         | passed         | failed
  29704 | select g from rpC where g = 100                                                                                                                           |   1 | Index Scan                        | rpc_pkey    | (g = 100)                                                                                                          |                      |                |        | passed         | failed         | passed
- 29802 | select distinct u from rqC where k = 3 order by u desc                                                                                                    |   1 | Distinct Index Scan Backward      | rqc_pkey    | (k = 3)                                                                                                            |                      |                |        | passed         | failed         | failed
  29901 | select u from rqC where k = 3 order by u                                                                                                                  |   1 | Index Scan                        | rqc_pkey    | (k = 3)                                                                                                            |                      |                |        | failed         | failed         | passed
  29902 | select u from rqC where k = 3 order by u desc                                                                                                             |   1 | Index Scan Backward               | rqc_pkey    | (k = 3)                                                                                                            |                      |                |        | failed         | failed         | failed
-(92 rows)
+(83 rows)
 

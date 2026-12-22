@@ -9516,11 +9516,12 @@ yb_estimate_saop_bounding_range_selectivity(PlannerInfo *root,
  * A forward skip goes through SeekForward, which tries MAX_NEXTS_TO_AVOID_SEEK
  * nexts before it seeks; with the next that read the row, a group of up to
  * MAX_NEXTS_TO_AVOID_SEEK + 1 rows is left with nexts alone.  A backward skip
- * goes through SeekPrevDocKey, which seeks unconditionally, so only a one-row
- * group, where the read itself lands on the previous group, avoids the seek,
- * and every other skip costs one seek plus the prev that follows it.  Both
- * shares ramp linearly over the last row before the threshold, so that the
- * estimate moves continuously with the group size instead of flipping at it.
+ * goes through SeekPrevDocKey, which costs one seek plus the prev that follows
+ * it, except for a one-row group, where the read itself lands on the previous
+ * group.  With the fast backward scan optimization, that skip makes a next and
+ * a prev instead, which yb_cost_index adds.  Both shares ramp linearly over
+ * the last row before the threshold, so that the estimate moves continuously
+ * with the group size instead of flipping at it.
  */
 static void
 yb_distinct_skip_cost(Cardinality distance, bool backward,
@@ -10716,11 +10717,15 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	 *					so the table read never receives one.
 	 * num_prevs		steps a backward scan pays on top of its direction
 	 *					steps, and the folded direction steps themselves.
+	 *
+	 * num_backward_seeks is the part of num_seeks and num_nexts that a backward
+	 * scan makes in PreparePrev, each followed by a prev.
 	 */
 	Cardinality	num_seeks = 0;
 	Cardinality	num_dir_steps = 0;
 	Cardinality	num_nexts = 0;
 	Cardinality	num_prevs = 0;
+	Cardinality	num_backward_seeks = 0;
 
 	if (is_distinct_scan)
 	{
@@ -10774,6 +10779,26 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	if (path->indexscandir == BackwardScanDirection)
 	{
 		num_prevs += num_dir_steps;
+		num_backward_seeks = num_seeks;
+
+		if (is_distinct_scan)
+		{
+			/*
+			 * A skip from the first row of a group goes through PreparePrev
+			 * as well.  With the fast backward scan optimization, a next onto
+			 * that row replaces the seek, and a prev moves back off the row.
+			 * The skip model leaves both out.
+			 */
+			Cardinality	next_skips = distinct_rows_examined *
+				distinct_seek_forward_frac;
+
+			num_backward_seeks += next_skips;
+			if (YbUseFastBackwardScan())
+			{
+				num_nexts += next_skips;
+				num_prevs += next_skips;
+			}
+		}
 
 		if (!YbUseFastBackwardScan())
 		{
@@ -10792,7 +10817,7 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 			 * cost another next, which is not modeled, as for forward scans.
 			 * A distinct scan reads one row per group with a match, so it
 			 * pays these once per such group; its skips go through
-			 * PreparePrev in both modes and are counted by the skip model.
+			 * PreparePrev in both modes and are counted above.
 			 */
 			Cardinality	tuples_read = is_distinct_scan ?
 				distinct_rows_examined :
@@ -10800,6 +10825,10 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 
 			num_seeks += tuples_read * 2;
 			num_nexts += tuples_read;
+
+			/* num_backward_seeks already has the skips of a distinct scan. */
+			if (!is_distinct_scan)
+				num_backward_seeks += tuples_read;
 		}
 	}
 	else
@@ -10975,6 +11004,7 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		num_seeks = ceil(num_seeks / parallel_divisor);
 		num_nexts = ceil(num_nexts / parallel_divisor);
 		num_prevs = ceil(num_prevs / parallel_divisor);
+		num_backward_seeks = ceil(num_backward_seeks / parallel_divisor);
 	}
 
 	pfree(index_conditions_on_each_column);
@@ -11284,6 +11314,22 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 										  index_first_batch_frac,
 										  &startup_cost, &run_cost);
 	yb_charge_startup_cost_by_first_batch(num_prevs * per_prev_cost,
+										  index_first_batch_frac,
+										  &startup_cost, &run_cost);
+
+	/*
+	 * PreparePrev seeks to its target key and then steps back to the row
+	 * before it.  The step back changes the direction of the merging iterator,
+	 * which then positions the iterators of the other SST files again.  The
+	 * seek, next and prev costs above do not include that work.  Without this
+	 * charge a backward distinct index scan would be estimated to cost less
+	 * than a forward one, because the backward scan leaves a group of four or
+	 * more rows in fewer steps.  The seek that starts each page after the first
+	 * does not get this charge, which is small next to the page's roundtrip.
+	 */
+	yb_charge_startup_cost_by_first_batch(num_backward_seeks *
+										  YB_BACKWARD_SEEK_EXTRA_CPU_CYCLES *
+										  cpu_operator_cost,
 										  index_first_batch_frac,
 										  &startup_cost, &run_cost);
 

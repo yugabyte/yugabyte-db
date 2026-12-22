@@ -184,10 +184,12 @@ where not (s.is_only_scan and c.col = 'pk');
 
 -- distinct index scans over the seeknext-style columns: f3 skips with nexts
 -- (group size at the forward seek-forward threshold), the rest with a seek
--- per group; dv1 is a single group.  f1's one-row groups tie with the plain
--- scan and are left out, and so is backward f3, whose plan changes with the
--- fetch limit while the fetch-limit variants below require it to stay fixed.
--- 805xx/806xx are the same scans without DISTINCT.
+-- per group; dv1 is a single group.  f1's one-row groups are left out: the
+-- forward distinct scan ties with the plain scan, and the backward one costs
+-- more.  Backward f3 and both directions of f4 are left out as well, because
+-- their plans change with the fetch limit while the fetch-limit variants below
+-- require them to stay fixed.
+-- 805xx/806xx are the scans of all five columns without DISTINCT.
 insert into queries (qid, query)
 with colocations(colo, qidcolo) as (
     values ('',  0),
@@ -210,7 +212,8 @@ select
 from colocations c_colo,
      scans s,
      columns c
-where not (s.is_backward and s.is_distinct and c.col = 'f3');
+where not (s.is_backward and s.is_distinct and c.col = 'f3')
+  and not (s.is_distinct and c.col = 'f4');
 
 -- distinct scans on the composite primary key's prefix read the base table
 -- itself (Distinct Index Scan rather than Distinct Index Only Scan).

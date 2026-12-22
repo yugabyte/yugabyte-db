@@ -294,18 +294,22 @@ insert into queries values
 -- a backward scan the rows a lower bound rejects (19434) and an IN list's
 -- lowest value (19437), and the opposite bound matches the group's first
 -- row (19431, 19433, 19435).  29431-29437 are the colocated twins.
+-- 19434 tests the distinct scan, but at the default fetch limit the planner
+-- estimates that a plain backward scan under a Unique costs less.  The hint
+-- lowers the fetch limit for the planner only.  That raises the cost of the
+-- plain scan more, because it returns five times as many rows.
 insert into queries values
     (19431, $$select distinct g from psd where k >= 5 order by g$$),
     (19432, $$select distinct g from psd where k < 5 order by g$$),
     (19433, $$select distinct g from psd where k > 5 order by g$$),
-    (19434, $$select distinct g from psd where k >= 5 order by g desc$$),
+    (19434, $$/*+Set(yb_fetch_row_limit 64)*/ select distinct g from psd where k >= 5 order by g desc$$),
     (19435, $$select distinct g from psd where k < 5 order by g desc$$),
     (19436, $$select distinct g from psd where k in (3, 7) order by g$$),
     (19437, $$select distinct g from psd where k in (0, 6) order by g desc$$),
     (29431, $$select distinct g from psdC where k >= 5 order by g$$),
     (29432, $$select distinct g from psdC where k < 5 order by g$$),
     (29433, $$select distinct g from psdC where k > 5 order by g$$),
-    (29434, $$select distinct g from psdC where k >= 5 order by g desc$$),
+    (29434, $$/*+Set(yb_fetch_row_limit 64)*/ select distinct g from psdC where k >= 5 order by g desc$$),
     (29435, $$select distinct g from psdC where k < 5 order by g desc$$),
     (29436, $$select distinct g from psdC where k in (3, 7) order by g$$),
     (29437, $$select distinct g from psdC where k in (0, 6) order by g desc$$);
@@ -434,26 +438,19 @@ select count(*) from pe where m in ('e3', 'e5');
 -- should return only the rows explained below.
 -- TODO(#34895) 24 queries fail until Next estimation issue is fixed.
 --
--- A backward scan that skips between groups steps forward once, and back
--- once more, for each row it returns that is the first of its group, unless
--- that row is the tablet's first; the estimates leave those steps out.  The
--- counts give this pattern; its mechanism is unknown.  skw3 has four groups
--- of one row, its lowest value's among them, which starts the index:
--- 17012/18012 (on r) measure 3 nexts and 27012/28012 (on rC) 4 against none.
--- Under k = 0 on ps, each group's first row matches: 19404 measures 999
--- nexts against none, 29404 1000, and the plain counterpart 19504 999.  rq's
--- groups have one row each: 19802 (k = 3) measures 1235 nexts and 13582
--- prevs against none and 12345, and its colocated twin and its plain
--- counterpart 19902 measure the same.
+-- A backward scan skips to a target with a seek and a step back.  After the
+-- scan returns a row that is the first of its group, but not the tablet's
+-- first, a next replaces the seek.  The estimates of a plain scan leave out
+-- that next and the prev after it: 19504 (k = 0 on ps, which each group's
+-- first row matches) measures 999 nexts against none, and 19902 (k = 3 on rq,
+-- whose groups have one row each) 1235.  The colocated twins measure 1000 and
+-- 1235.
 --
--- 17010/18010 (skw1 backward on r) measure 18 seeks against 16, and
--- 27010/28010 (on rC) 33 prevs and a next against 31 prevs: with 16 groups,
--- two extra steps exceed the tolerance.  The next is skw1's one-row group,
--- which on r starts the tablet.  On r the first backward seek, at the bound
--- 1000, lands past the tablet's last key and PreparePrev falls back to
--- SeekToLast; the cause of the other extra steps is unknown.  The plain
--- backward scan of the same range (18110) measures the extra seek too,
--- within its tolerance.
+-- 18010 (skw1 backward on r) measures 18 seeks against 16: with 16 groups,
+-- two extra seeks exceed the tolerance.  The first backward seek, at the
+-- bound 1000, lands past the tablet's last key and PreparePrev falls back to
+-- SeekToLast; the cause of the other is unknown.  The plain backward scan of
+-- the same range (18110) measures the extra seek too, within its tolerance.
 --
 -- A condition on the key column after the prefix gives a group a match with
 -- probability 1 - (1 - s)^n, for n rows per group each passing with
@@ -464,8 +461,8 @@ select count(*) from pe where m in ('e3', 'e5');
 -- unmatched a cheaper exit: 19401 (k = 0) and 19402 (k = 2) estimate 2651
 -- and 4651 nexts against 3000 and 5000, 19405 (k = 2 backward) and 19451
 -- 2623 and 2651 prevs against 3000, 19427 4721 nexts against 5000, 19437
--- 1893 prevs against 2000, and 19404 1651 prevs against 3000.  The colocated
--- twins measure the same.
+-- 1893 prevs against 2000, and 19404 651 nexts against 999 and 2302 prevs
+-- against 3000.  The colocated twins measure the same, give or take a next.
 --
 -- TODO(#34776): cap the IN-list groups by the values the column has, which
 -- takes the sparse-list rows below off this list.

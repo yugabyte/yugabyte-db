@@ -12,9 +12,9 @@ set client_min_messages to 'warning';
 -- Colocation IDs are random, and the relation that holds the highest ID
 -- ends the tablet: a backward scan's bound seek lands past the last key and
 -- PreparePrev falls back to SeekToLast, one seek more and one prev fewer
--- than between other relations, which moves 27010/28010 inside their
--- tolerance.  tablet_last takes the highest ID so that no measured relation
--- ends the tablet; tablet_first takes the lowest, where no count moved.
+-- than between other relations, so the counts would depend on the IDs.
+-- tablet_last takes the highest ID so that no measured relation ends the
+-- tablet, and tablet_first takes the lowest so that none starts it.
 create table tablet_first (k int primary key) with (colocation_id = 16384);
 create table tablet_last (k int primary key) with (colocation_id = 4294967295);
 insert into tablet_first values (1);
