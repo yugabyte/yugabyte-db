@@ -112,6 +112,10 @@ DEFINE_test_flag(string, ysql_pg_upgrade_dump_pid_dir, "",
                  "If set, each ysql_dump that pg_upgrade runs creates a file named after its pid "
                  "in this directory, then waits for a signal instead of dumping.");
 
+DEFINE_test_flag(int32, postmaster_pdeathsig_delay_ms, 0,
+                 "If positive, the postmaster sets its parent death signal this many ms after "
+                 "writing postmaster.pid instead of at process start.");
+
 // Default to 5MB
 DEFINE_NON_RUNTIME_string(pg_mem_tracker_tcmalloc_gc_release_bytes, std::to_string(5 * 1024 * 1024),
     "Overriding the gflag mem_tracker_tcmalloc_gc_release_bytes "

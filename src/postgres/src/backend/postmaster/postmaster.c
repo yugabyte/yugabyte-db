@@ -555,8 +555,12 @@ PostmasterMain(int argc, char *argv[])
 	bool		listen_addr_saved = false;
 	char	   *output_config_variable = NULL;
 
-	/* This should be done as the first thing after process start. */
-	YBSetParentDeathSignal();
+	/*
+	 * This should be done as the first thing after process start.  The test
+	 * flag postpones it until after postmaster.pid is written.
+	 */
+	if (!getenv("FLAGS_TEST_postmaster_pdeathsig_delay_ms"))
+		YBSetParentDeathSignal();
 
 	InitProcessGlobals();
 
@@ -981,6 +985,13 @@ PostmasterMain(int argc, char *argv[])
 	 * lockfiles go away after CloseServerPorts runs.
 	 */
 	CreateDataDirLockFile(true);
+
+	/* YB: see TEST_postmaster_pdeathsig_delay_ms */
+	if (getenv("FLAGS_TEST_postmaster_pdeathsig_delay_ms"))
+	{
+		pg_usleep(atoi(getenv("FLAGS_TEST_postmaster_pdeathsig_delay_ms")) * 1000L);
+		YBSetParentDeathSignal();
+	}
 
 	/*
 	 * Read the control file (for error checking and config info).
