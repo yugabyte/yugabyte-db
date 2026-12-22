@@ -784,6 +784,11 @@ message ReportYsqlDdlTxnStatusRequestPB {
 
   // Whether the above transaction is committed or aborted.
   optional bool is_committed = 2;
+
+  // The sender's hybrid time, which is >= the transaction's commit time, as the sender's clock was
+  // updated from the commit response. The master updates its clock with it before handling the
+  // DDL, so that hybrid times it picks then are >= the commit time.
+  optional fixed64 propagated_hybrid_time = 3;
 }
 
 message ReportYsqlDdlTxnStatusResponsePB {

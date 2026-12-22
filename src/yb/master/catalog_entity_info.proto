@@ -233,6 +233,12 @@ message SysTablesEntryPB {
 
   // Marker to indicate that the xCluster source still has a WAL_ANCHOR stream to clean up.
   optional bytes xcluster_pending_wal_anchor_deletion_source_table_id = 43;
+
+  reserved 44 to 47;
+
+  // Publication name -> ddl_hybrid_time of the last committed ALTER PUBLICATION ... ADD / SET TABLE
+  // that added this table to the publication while a replication slot was bound to it.
+  map<string, fixed64> cdc_last_added_to_publication_hybrid_time = 48;
 }
 
 // The on-disk entry in the sys.catalog table ("metadata" column) for
@@ -484,11 +490,12 @@ message SysXClusterConfigEntryPB {
   map<string, XClusterNamespaceInfoPB> xcluster_info_per_namespace = 3;
 }
 
-// Records an ALTER PUBLICATION ... ADD TABLE / SET TABLE, from the moment its master RPC starts
-// until the master knows whether the DDL's transaction committed. The master acts before the
-// commit (such as setting barriers on relevant tables, adding them in relevant streams and
-// creating cdc_state table entries for them), so it is this record, not the DDL, that says what to
-// take back if the transaction aborts.
+// Records an ALTER PUBLICATION ... ADD / DROP / SET TABLE, from the moment its master RPC starts
+// until the master knows whether the DDL's transaction committed. For the added tables the master
+// acts before the commit (such as setting barriers on relevant tables, adding them in relevant
+// streams and creating cdc_state table entries for them), so it is this record, not the DDL, that
+// says what to take back if the transaction aborts. For the dropped tables it acts only once the
+// DDL commits.
 // It is to be noted that with current implementation it is enforced that there is one record per
 // publication.
 message SysCdcsdkPublicationDdlStateEntryPB {
@@ -515,6 +522,10 @@ message SysCdcsdkPublicationDdlStateEntryPB {
   optional TransactionMetadataPB transaction = 5;
   // Tables this DDL added to the publication.
   repeated string table_id_to_add = 6;
+  // Hybrid time picked by the master while serving the DDL's RPC; not the DDL's commit time.
+  optional fixed64 ddl_hybrid_time = 7;
+  // Tables this DDL dropped from the publication.
+  repeated string table_id_to_drop = 8;
 }
 
 // The data part of a SysRowEntry in the sys.catalog table for Redis Config.
@@ -742,6 +753,12 @@ message SysCDCStreamEntryPB {
   // stream is INITIATED, so a recorded checkpoint is never redone. Streams that are checkpointed
   // again on purpose (indexes after their backfill) are only recorded by that later checkpoint.
   optional XClusterStreamBootstrapInfoPB xcluster_bootstrap_info = 23;
+
+  reserved 24 to 26;
+
+  // For publications bound streams: tables dropped from the bound publication but not yet cleaned
+  // up from this stream. Table id -> a time at or after the drop-from-publication's commit.
+  map<string, fixed64> cdcsdk_pending_cleanup_of_publication_dropped_tables = 27;
 }
 
 message XClusterStreamBootstrapInfoPB {
