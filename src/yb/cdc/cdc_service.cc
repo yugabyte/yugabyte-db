@@ -1047,6 +1047,12 @@ Status VerifyArg(const SetCDCCheckpointRequestPB& req) {
   return Status::OK();
 }
 
+// An entry is in "uninitialized state" when its tablet has not been polled yet, e.g. a table
+// created after the stream. It holds no checkpoint and no history.
+bool IsUninitializedCDCSDKEntry(const CDCStateTableEntry& entry) {
+  return entry.checkpoint == OpId::Invalid() && entry.active_time == 0;
+}
+
 }  // namespace
 
 template <class ReqType, class RespType>
@@ -2767,7 +2773,7 @@ void CDCServiceImpl::ProcessEntryForCdcsdk(
 
   // If a tablet_id, stream_id pair is in "uninitialized state", we don't need to send the
   // checkpoint to the tablet peers.
-  if (checkpoint == OpId::Invalid() && last_active_time_cdc_state_table == 0) {
+  if (IsUninitializedCDCSDKEntry(entry)) {
     return;
   }
 
@@ -3877,9 +3883,10 @@ CDCServiceImpl::PopulateSysCatalogTabletCheckPointInfo(TableIdToStreamIdMap* exp
 
     const bool is_logical_replication_stream = stream_metadata.IsLogicalReplicationStream();
     // To update the restart time of a gRPC stream entry, we need to track min(cdc_sdk_safe_time)
-    // from all the gRPC tablet-stream entries for each gRPC stream.
+    // from all the gRPC tablet-stream entries for each gRPC stream. An uninitialized entry holds
+    // no history, so its safe time of 0 is skipped, as in ProcessEntryForCdcsdk.
     if (!is_logical_replication_stream && entry.key.tablet_id != kCDCSDKSlotEntryTabletId &&
-        entry.cdc_sdk_safe_time.has_value()) {
+        entry.cdc_sdk_safe_time.has_value() && !IsUninitializedCDCSDKEntry(entry)) {
       auto safe_time = HybridTime(*entry.cdc_sdk_safe_time);
       auto [it, inserted] = grpc_stream_to_min_safe_time.try_emplace(stream_id, safe_time);
       if (!inserted) {
@@ -3947,24 +3954,29 @@ CDCServiceImpl::PopulateSysCatalogTabletCheckPointInfo(TableIdToStreamIdMap* exp
 
   RETURN_NOT_OK(iteration_status);
 
-  // The latest history retention barrier time for sys_catalog is the minimum restart time of all
-  // non-expired slot entries in cdc_state table.
-  // - For a gRPC slot entry, the restart time is the minimum of the safe times of all the gRPC
-  // tablet-stream entries for that stream. So, minimum restart time across all gRPC slot entries is
-  // the minimum of the safe times of all the gRPC tablet-stream entries in the cdc_state table.
-  for (const auto& [stream_id, safe_time] : grpc_stream_to_min_safe_time) {
+  // The history retention barrier for sys_catalog is the minimum restart time of all non-expired
+  // slot entries in cdc_state table.
+  // - For a gRPC stream, the new restart time is the minimum safe time of its tablet-stream
+  //   entries, leaving out uninitialized entries. If this is lower than the stored restart time,
+  //   the stored restart time is kept and used for the barrier instead.
+  for (auto it = grpc_stream_to_min_safe_time.begin(); it != grpc_stream_to_min_safe_time.end();) {
+    const auto& [stream_id, safe_time] = *it;
     auto stream_restart_time = grpc_stream_to_restart_time.find(stream_id);
     if (stream_restart_time == grpc_stream_to_restart_time.end()) {
       LOG(WARNING) << "Slot entry not found for gRPC stream " << stream_id;
     } else if (stream_restart_time->second > safe_time) {
-      // This is an unexpected case. The already existing restart time should not be greater than
-      // the computed cdc_sdk_safe_time.
-      return STATUS_FORMAT(
-          InvalidArgument,
-          "Restart time $0 for gRPC stream $1 is unexpectedly greater than computed safe time $2",
-          stream_restart_time->second, stream_id, safe_time);
+      // The restart time must not move back. Keep it, and hold the history from it, until the
+      // entries below it are polled or cleaned up. Failing here would stop the sys_catalog barrier
+      // refresh for all streams.
+      YB_LOG_EVERY_N_SECS(WARNING, 300)
+          << "Restart time " << stream_restart_time->second << " for gRPC stream " << stream_id
+          << " is greater than computed safe time " << safe_time << ", not updating it";
+      info.cdc_sdk_safe_time = std::min(info.cdc_sdk_safe_time, stream_restart_time->second);
+      it = grpc_stream_to_min_safe_time.erase(it);
+      continue;
     }
     info.cdc_sdk_safe_time = std::min(info.cdc_sdk_safe_time, safe_time);
+    ++it;
   }
 
   for (const auto& [stream_id, restart_time] : logical_replication_stream_to_restart_time) {
@@ -5629,11 +5641,20 @@ Result<tablet::TabletPeerPtr> CDCServiceImpl::GetServingTablet(const TabletId& t
 }
 
 Status CDCServiceImpl::PersistActivePidInSlotEntry(
-    const xrepl::StreamId& stream_id, uint64_t active_pid) {
-  cdc::CDCStateTableEntry entry(kCDCSDKSlotEntryTabletId, stream_id);
+    const CDCSDKVirtualWAL& virtual_wal, uint64_t active_pid) {
+  cdc::CDCStateTableEntry entry(kCDCSDKSlotEntryTabletId, virtual_wal.GetStreamId());
   entry.active_pid = active_pid;
+  entry.vwal_instance_id = virtual_wal.GetInstanceId();
   RETURN_NOT_OK(cdc_state_table_->UpdateEntries({entry}));
   return Status::OK();
+}
+
+Status CDCServiceImpl::ResetActivePidInSlotEntry(const CDCSDKVirtualWAL& virtual_wal) {
+  cdc::CDCStateTableEntry entry(kCDCSDKSlotEntryTabletId, virtual_wal.GetStreamId());
+  entry.active_pid = 0;
+  entry.vwal_instance_id = "";
+  return cdc_state_table_->UpdateEntriesIfDataEntriesEqual(
+      {entry}, {{kCDCSDKVWALInstanceId, virtual_wal.GetInstanceId()}});
 }
 
 void CDCServiceImpl::GetLagMetrics(
@@ -5771,7 +5792,7 @@ void CDCServiceImpl::InitVirtualWALForCDC(
     stream_to_session_[stream_id] = session_id;
   }
 
-  Status curr_status = PersistActivePidInSlotEntry(stream_id, req->active_pid());
+  Status curr_status = PersistActivePidInSlotEntry(*virtual_wal, req->active_pid());
   RPC_CHECK_AND_RETURN_ERROR(
     curr_status.ok(),
     STATUS_FORMAT(InternalError, "Failed to populate active_pid for stream: $0", stream_id),
@@ -5818,7 +5839,15 @@ void CDCServiceImpl::InitVirtualWALForCDC(
   if (!s.ok()) {
     {
       std::lock_guard l(mutex_);
+      auto stream_it = stream_to_session_.find(stream_id);
+      if (stream_it != stream_to_session_.end() && stream_it->second == session_id) {
+        stream_to_session_.erase(stream_it);
+      }
       session_virtual_wal_.erase(session_id);
+    }
+
+    if (!ResetActivePidInSlotEntry(*virtual_wal).ok()) {
+      VLOG(2) << "Failed to reset active_pid for stream_id: " << stream_id;
     }
 
     std::string error_msg = Format(
@@ -5927,7 +5956,7 @@ void CDCServiceImpl::DestroyVirtualWALForCDC(
 
   // Get an exclusive lock to prevent multiple threads from trying to delete the same VirtualWAL
   // instance.
-  auto stream_id = xrepl::StreamId::Nil();
+  std::shared_ptr<CDCSDKVirtualWAL> virtual_wal;
   {
     std::lock_guard l(mutex_);
     RPC_CHECK_AND_RETURN_ERROR(
@@ -5935,16 +5964,20 @@ void CDCServiceImpl::DestroyVirtualWALForCDC(
         STATUS_FORMAT(
             NotFound, "Virtual WAL instance not found for the session_id: $0", session_id),
         resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
-    stream_id = session_virtual_wal_[session_id]->GetStreamId();
-    stream_to_session_.erase(stream_id);
+    virtual_wal = session_virtual_wal_[session_id];
+    // A later VirtualWAL of the stream replaces this one in stream_to_session_.
+    auto stream_it = stream_to_session_.find(virtual_wal->GetStreamId());
+    if (stream_it != stream_to_session_.end() && stream_it->second == session_id) {
+      stream_to_session_.erase(stream_it);
+    }
     session_virtual_wal_.erase(session_id);
   }
 
   // mutex_ is a spinlock, so the blocking cdc_state write must stay outside of it. During tserver
   // shutdown that write retries until client RPCs are aborted, and the heartbeat thread spinning
   // on mutex_ would keep TabletServer::Shutdown from ever reaching that abort.
-  if (!PersistActivePidInSlotEntry(stream_id, 0ULL).ok()) {
-    VLOG(2) << "Failed to reset active_pid for stream_id: " << stream_id;
+  if (!ResetActivePidInSlotEntry(*virtual_wal).ok()) {
+    VLOG(2) << "Failed to reset active_pid for stream_id: " << virtual_wal->GetStreamId();
   }
 
   LOG_WITH_FUNC(INFO) << "VirtualWAL instance successfully deleted for session_id: " << session_id;
@@ -5962,7 +5995,7 @@ void CDCServiceImpl::DestroyVirtualWALBatchForCDC(
   VLOG_WITH_FUNC(2) << "Received expired session ids: " << AsString(expired_session_ids)
                     << " for virtual WAL batch cleanup";
 
-  std::vector<xrepl::StreamId> stream_ids;
+  std::vector<std::shared_ptr<CDCSDKVirtualWAL>> virtual_wals;
   {
     std::lock_guard l(mutex_);
     for (auto it = expired_session_ids.begin(); it != expired_session_ids.end(); ++it) {
@@ -5971,11 +6004,16 @@ void CDCServiceImpl::DestroyVirtualWALBatchForCDC(
                           << " does not have a virtual WAL associated with it";
         continue;
       }
-      const auto stream_id = session_virtual_wal_[*it]->GetStreamId();
+      const auto& virtual_wal = session_virtual_wal_[*it];
+      const auto stream_id = virtual_wal->GetStreamId();
       LOG_WITH_FUNC(INFO) << "Received DestroyVirtualWALBatchForCDC request for session_id: " << *it
                           << " and stream_id: " << stream_id;
-      stream_ids.push_back(stream_id);
-      stream_to_session_.erase(stream_id);
+      virtual_wals.push_back(virtual_wal);
+      // A later VirtualWAL of the stream replaces this one in stream_to_session_.
+      auto stream_it = stream_to_session_.find(stream_id);
+      if (stream_it != stream_to_session_.end() && stream_it->second == *it) {
+        stream_to_session_.erase(stream_it);
+      }
       if (session_virtual_wal_.erase(*it)) {
         LOG_WITH_FUNC(INFO) << "VirtualWAL instance successfully deleted for session_id: " << *it;
       }
@@ -5983,9 +6021,9 @@ void CDCServiceImpl::DestroyVirtualWALBatchForCDC(
   }
 
   // Persist outside mutex_, see DestroyVirtualWALForCDC.
-  for (const auto& stream_id : stream_ids) {
-    if (!PersistActivePidInSlotEntry(stream_id, 0ULL).ok()) {
-      VLOG(2) << "Failed to reset active_pid for stream_id: " << stream_id;
+  for (const auto& virtual_wal : virtual_wals) {
+    if (!ResetActivePidInSlotEntry(*virtual_wal).ok()) {
+      VLOG(2) << "Failed to reset active_pid for stream_id: " << virtual_wal->GetStreamId();
     }
   }
 }

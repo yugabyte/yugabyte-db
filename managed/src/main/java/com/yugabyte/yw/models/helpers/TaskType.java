@@ -969,6 +969,10 @@ public enum TaskType {
 
   RemoveAuthorizedKey(com.yugabyte.yw.commissioner.tasks.subtasks.RemoveAuthorizedKey.class),
 
+  UpdateMetadataSshKeys(com.yugabyte.yw.commissioner.tasks.subtasks.UpdateMetadataSshKeys.class),
+
+  RemoveLaunchSshKey(com.yugabyte.yw.commissioner.tasks.subtasks.RemoveLaunchSshKey.class),
+
   UpdateUniverseAccessKey(
       com.yugabyte.yw.commissioner.tasks.subtasks.UpdateUniverseAccessKey.class),
 
@@ -1413,6 +1417,8 @@ public enum TaskType {
 
   CheckNodeCommandExecution(
       com.yugabyte.yw.commissioner.tasks.subtasks.CheckNodeCommandExecution.class),
+
+  CheckUniverseKeyInKms(com.yugabyte.yw.commissioner.tasks.subtasks.CheckUniverseKeyInKms.class),
 
   CheckNodeDataDirDiskSpace(
       com.yugabyte.yw.commissioner.tasks.subtasks.CheckNodeDataDirDiskSpace.class),

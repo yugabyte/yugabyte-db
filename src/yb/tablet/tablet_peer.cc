@@ -1036,6 +1036,11 @@ CoarseTimePoint TabletPeer::MaybeEnterQuiescentMode(CoarseTimePoint now) {
   auto consensus = GetRaftConsensus();
   auto status = consensus.ok()
       ? EnterQuiescentMode((*consensus)->GetLastReceivedOpId()) : consensus.status();
+  if (status.IsIncomplete()) {
+    // Peers report fsyncs in Raft heartbeats, so waiting a whole idle period is not needed.
+    VLOG_WITH_PREFIX(1) << "Not entering quiescent mode yet: " << status;
+    return now + std::min(idle_time, CoarseDuration(5s));
+  }
   if (status.IsTryAgain() || status.IsNotSupported()) {
     VLOG_WITH_PREFIX(1) << "Not entering quiescent mode: " << status;
   } else {
@@ -1087,10 +1092,14 @@ Status TabletPeer::EnterQuiescentMode(const OpId& op_id) {
   if (consensus->GetPendingConfigOpId().is_valid_not_empty()) {
     return STATUS(TryAgain, "Pending config change");
   }
-  // A peer behind op_id could only catch up through remote bootstrap.
-  const auto all_replicated_index = consensus->GetAllReplicatedIndex();
-  if (all_replicated_index < op_id.index) {
-    return STATUS_FORMAT(TryAgain, "Replicated to all peers up to $0", all_replicated_index);
+  // A peer behind op_id could only catch up through remote bootstrap. A peer that only received
+  // op_id could still lose it in a power loss.
+  // op_id is committed, so the all durable op covers it when it is not earlier in term or index.
+  const auto all_durable_op_id = consensus->GetAllDurableOpId();
+  if (all_durable_op_id < op_id || all_durable_op_id.index < op_id.index) {
+    // An idle log is synced only on request, e.g. after bootstrap replayed it.
+    log_->WalState(op_id);
+    return STATUS_FORMAT(Incomplete, "Durable on all peers up to $0", all_durable_op_id);
   }
   // An operation stays tracked until it is applied, so this also checks that op_id was applied.
   if (!operation_tracker_.GetPendingOperations().empty()) {

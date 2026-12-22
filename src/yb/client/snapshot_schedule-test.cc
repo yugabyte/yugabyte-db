@@ -293,13 +293,22 @@ TEST_F(SnapshotScheduleTest, Restart) {
   auto schedule_id = ASSERT_RESULT(
     snapshot_util_->CreateSchedule(
         table_, kTableName.namespace_type(), kTableName.namespace_name()));
-  ASSERT_OK(snapshot_util_->WaitScheduleSnapshot(schedule_id));
+  auto first_snapshot = ASSERT_RESULT(snapshot_util_->WaitScheduleSnapshot(schedule_id));
   ASSERT_OK(cluster_->RestartSync());
 
   auto schedules = ASSERT_RESULT(snapshot_util_->ListSchedules());
   ASSERT_EQ(schedules.size(), 1);
-  ASSERT_EQ(schedules[0].snapshots().size(), 1);
-  ASSERT_EQ(schedules[0].snapshots()[0].entry().state(), master::SysSnapshotEntryPB::COMPLETE);
+  const auto& snapshots = schedules[0].snapshots();
+  ASSERT_GE(snapshots.size(), 1);
+  ASSERT_EQ(snapshots[0].id(), first_snapshot.id());
+  ASSERT_EQ(snapshots[0].entry().state(), master::SysSnapshotEntryPB::COMPLETE);
+  // The restart can outlast the schedule interval, so the schedule may take its next snapshots.
+  // A snapshot taken earlier than one interval after the previous one is caused by the restart.
+  for (int i = 1; i < snapshots.size(); ++i) {
+    ASSERT_GE(HybridTime::FromPB(snapshots[i].entry().snapshot_hybrid_time()),
+              HybridTime::FromPB(snapshots[i - 1].entry().snapshot_hybrid_time())
+                  .AddDelta(kSnapshotInterval));
+  }
 }
 
 TEST_F(SnapshotScheduleTest, RestoreSchema) {
