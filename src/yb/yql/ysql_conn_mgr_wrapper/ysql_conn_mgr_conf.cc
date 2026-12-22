@@ -260,8 +260,15 @@ Result<std::string> YsqlConnMgrConf::CreateYsqlConnMgrConfigAndGetPath() {
 
   if (!conf_) {
     RETURN_NOT_OK(UpdateConfigFromGFlags());
-    if (FLAGS_ysql_conn_mgr_full_tls_handshake) {
-      RETURN_NOT_OK(UpdateConfigFromYsqlPgConf());
+  }
+  if (FLAGS_ysql_conn_mgr_full_tls_handshake) {
+    const Status status = UpdateConfigFromYsqlPgConf();
+    if (!status.ok()) {
+      if (conf_->pg_config_map.empty()) {
+        return status;
+      }
+      // An unreadable ysql_pg.conf must not block a change to conn mgr's own flags.
+      LOG(WARNING) << "Keeping the previous ssl_* settings: " << status;
     }
   }
 
@@ -472,7 +479,7 @@ Status YsqlConnMgrConf::UpdateConfigFromYsqlPgConf() {
     ScopedSetMemoryContext set_memctx(memctx);
 
     // Not thread-safe: PG's config parser keeps its state in process-wide globals. Every path
-    // here (StartProcessUnlocked, YsqlConnMgrSupervisor::RereadPgConfAndReloadConfig) holds the
+    // here (StartProcessUnlocked, YsqlConnMgrSupervisor::UpdateAndReloadConfig) holds the
     // supervisor's mtx_, and this is the only caller in the tserver.
     YbgStatus status = YbGetConfigFileValues(
         ysql_pgconf_file_.c_str(), names.data(), narrow_cast<int>(names.size()), values.data());

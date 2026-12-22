@@ -14,8 +14,6 @@
 
 #include <boost/algorithm/string.hpp>
 
-#include "yb/gutil/casts.h"
-
 #include "yb/rpc/secure_stream.h"
 
 #include "yb/util/env_util.h"
@@ -335,8 +333,7 @@ Status YsqlConnMgrWrapper::Start() {
     LOG(INFO) << "Superuser connections will be made sticky in ysql connection manager";
 
   std::vector<std::string> argv{
-      ysql_conn_mgr_executable,
-      VERIFY_RESULT(conf_.CreateYsqlConnMgrConfigAndGetPath())};
+      ysql_conn_mgr_executable, VERIFY_RESULT(conf_.CreateYsqlConnMgrConfigAndGetPath())};
   proc_.emplace(ysql_conn_mgr_executable, argv);
   proc_->SetEnv("YB_YSQLCONNMGR_PDEATHSIG", Format("$0", SIGINT));
 
@@ -443,11 +440,6 @@ Status YsqlConnMgrWrapper::UpdateAndReloadConfig() {
   return ReloadConfig();
 }
 
-Status YsqlConnMgrWrapper::RereadPgConfAndReloadConfig() {
-  RETURN_NOT_OK(conf_.UpdateConfigFromYsqlPgConf());
-  return UpdateAndReloadConfig();
-}
-
 YsqlConnMgrSupervisor::YsqlConnMgrSupervisor(
     const YsqlConnMgrConf& conf, key_t stat_shm_key,
     YsqlConnMgrWrapper::PgProcessStartWaiter pg_start_waiter)
@@ -464,17 +456,6 @@ void YsqlConnMgrSupervisor::UpdateAndReloadConfig() {
   std::lock_guard lock(mtx_);
   if (process_wrapper_) {
     const Status status = process_wrapper_->UpdateAndReloadConfig();
-    if (!status.ok()) {
-      LOG(ERROR) << "Failed to update and reload config: " << status;
-    }
-  }
-}
-
-void YsqlConnMgrSupervisor::RereadPgConfAndReloadConfig() {
-  std::lock_guard lock(mtx_);
-  if (process_wrapper_) {
-    const Status status =
-        down_cast<YsqlConnMgrWrapper&>(*process_wrapper_).RereadPgConfAndReloadConfig();
     if (!status.ok()) {
       LOG(ERROR) << "Failed to update and reload config: " << status;
     }

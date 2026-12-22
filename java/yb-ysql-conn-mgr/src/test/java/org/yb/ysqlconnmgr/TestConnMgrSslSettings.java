@@ -702,12 +702,7 @@ public class TestConnMgrSslSettings extends BaseYsqlConnMgr {
     restartWithSslGucs("ssl_min_protocol_version='" + TLS_1_3 + "'");
     assertFalse(canConnectOffering(TLS_1_2));
 
-    // Conn mgr stops the config rebuild, so Odyssey is never asked to reload.
-    TServerLogWatcher reload = watchTServerLog(
-        "contains errors; no changes were applied", "Failed to update and reload config");
-    setUnvalidatedPgConfCsvOnAllTServers(
-        "ssl_min_protocol_version='" + TLS_1_2 + "',yb_no_such_guc=1");
-    reload.await(30000);
+    setUnreadablePgConf("ssl_min_protocol_version='" + TLS_1_2 + "'");
     assertFalse("A file with an unknown name must not lower the floor",
         canConnectOffering(TLS_1_2));
     assertTrue("Previous config must keep serving", canConnectOffering(TLS_1_3));
@@ -786,12 +781,22 @@ public class TestConnMgrSslSettings extends BaseYsqlConnMgr {
    */
   @Test
   public void testServerCertificateRotationWithUnreadablePgConf() throws Exception {
-    assertServerCertificateRotates(() -> {
-      TServerLogWatcher rejected = watchTServerLog(
-          "contains errors; no changes were applied", "Failed to update and reload config");
-      setUnvalidatedPgConfCsvOnAllTServers("yb_no_such_guc=1");
-      rejected.await(30000);
-    });
+    assertServerCertificateRotates(
+        () -> setUnreadablePgConf("ssl_min_protocol_version='" + TLS_1_2 + "'"));
+  }
+
+  /**
+   * Adds an unknown parameter to pgConfCsv, so that neither endpoint applies any of it, and waits
+   * until the endpoint under test has rejected the file. Conn mgr still reloads Odyssey, with the
+   * ssl_* values it read last.
+   */
+  private void setUnreadablePgConf(String pgConfCsv) throws Exception {
+    String pgRejected = "contains errors; no changes were applied";
+    TServerLogWatcher rejected = watchTServerLog(pgRejected, "Keeping the previous ssl_");
+    TServerLogWatcher reloaded = watchTServerLog(pgRejected, "reloaded tls options for");
+    setUnvalidatedPgConfCsvOnAllTServers(pgConfCsv + ",yb_no_such_guc=1");
+    rejected.await(30000);
+    reloaded.await(30000);
   }
 
   /** Rotates the server certificate, running beforeRotation once the cluster is up. */
@@ -845,29 +850,25 @@ public class TestConnMgrSslSettings extends BaseYsqlConnMgr {
   }
 
   /*
-   * A ysql_pg.conf that conn mgr cannot read blocks reloads of the ssl_* settings, but not of conn
-   * mgr's own flags, which are applied with the ssl_* values read last.
+   * A ysql_pg.conf that conn mgr cannot read does not block changes to conn mgr's own flags, which
+   * are applied with the ssl_* values read last.
    */
   @Test
   public void testConnMgrFlagChangeWithUnreadablePgConf() throws Exception {
     Assume.assumeTrue(connectionEndpoint == ConnectionEndpoint.YSQL_CONN_MGR);
     restartWithSslGucs("ssl_min_protocol_version='" + TLS_1_3 + "'");
 
-    TServerLogWatcher rejected = watchTServerLog(null, "Failed to update and reload config");
-    setUnvalidatedPgConfCsvOnAllTServers(
-        "ssl_min_protocol_version='" + TLS_1_2 + "',yb_no_such_guc=1");
-    rejected.await(30000);
-
-    TServerLogWatcher reloaded = watchTServerLog(null, "reloaded tls options for");
+    setUnreadablePgConf("ssl_min_protocol_version='" + TLS_1_2 + "'");
     setServerFlagOnAll("ysql_conn_mgr_log_settings", "log_query");
-    reloaded.await(30000);
 
     // Only Odyssey logs the query, and only with log_query on.
     TServerLogWatcher queryLogged = watchTServerLog(null, "SELECT 'log_query_probe'");
-    try (Connection conn = connectOffering(TLS_1_3); Statement stmt = conn.createStatement()) {
-      stmt.execute("SELECT 'log_query_probe'");
-    }
-    queryLogged.await(30000);
+    TestUtils.waitFor(() -> {
+      try (Connection conn = connectOffering(TLS_1_3); Statement stmt = conn.createStatement()) {
+        stmt.execute("SELECT 'log_query_probe'");
+      }
+      return queryLogged.count() > 0;
+    }, 30000);
     assertFalse("The last ssl_* values read must be kept", canConnectOffering(TLS_1_2));
   }
 }

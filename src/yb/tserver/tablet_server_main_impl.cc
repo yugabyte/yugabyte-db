@@ -174,7 +174,7 @@ Result<std::unique_ptr<ysql_conn_mgr_wrapper::YsqlConnMgrSupervisor>> CreateYsql
         [conn_mgr_supervisor = ysql_conn_mgr_supervisor.get()](pgwrapper::PgReloadType type) {
           switch (type) {
             case pgwrapper::PgReloadType::kConfigRewritten:
-              conn_mgr_supervisor->RereadPgConfAndReloadConfig();
+              conn_mgr_supervisor->UpdateAndReloadConfig();
               return;
             case pgwrapper::PgReloadType::kSignalOnly:
               conn_mgr_supervisor->ReloadConfig();

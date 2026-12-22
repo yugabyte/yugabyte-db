@@ -17,7 +17,6 @@
 
 #include "yb/util/flags/flags_callback.h"
 #include "yb/util/net/net_util.h"
-#include "yb/util/strongly_typed_bool.h"
 
 namespace yb {
 
@@ -35,11 +34,7 @@ class YsqlConnMgrConf : public ProcessWrapperCommonConfig {
  public:
   explicit YsqlConnMgrConf(const std::string& data_path);
 
-  // The first call reads ysql_pg.conf. Later calls use the values cached from the last read.
   Result<std::string> CreateYsqlConnMgrConfigAndGetPath();
-  // Refreshes the cached ysql_pg.conf values. CreateYsqlConnMgrConfigAndGetPath must have been
-  // called before.
-  Status UpdateConfigFromYsqlPgConf();
   void set_yb_tserver_key(uint64_t tserver_key);
   uint64_t yb_tserver_key();
 
@@ -70,6 +65,7 @@ class YsqlConnMgrConf : public ProcessWrapperCommonConfig {
   bool log_stats_ = false;
 
   Status UpdateConfigFromGFlags();
+  Status UpdateConfigFromYsqlPgConf();
   std::string GetBindAddress();
   Status AddSslConfig(std::map<std::string, std::string>& ysql_conn_mgr_configs);
   void UpdateLogSettings(const std::string& log_settings_str);
@@ -83,7 +79,6 @@ class YsqlConnMgrWrapper : public yb::ProcessWrapper {
       const YsqlConnMgrConf& conf, key_t stat_shm_key, PgProcessStartWaiter pg_start_waiter);
   Status PreflightCheck() override;
   Status Start() override;
-  Status RereadPgConfAndReloadConfig();
 
  private:
   std::string GetYsqlConnMgrExecutablePath();
@@ -107,16 +102,10 @@ class YsqlConnMgrSupervisor : public yb::ProcessSupervisor {
 
   std::shared_ptr<ProcessWrapper> CreateProcessWrapper() override;
 
-  // For a conn mgr flag change: uses the cached ysql_pg.conf values, so that a broken file does not
-  // block the change.
+  // For a conn mgr flag change or a rewritten ysql_pg.conf.
   void UpdateAndReloadConfig() EXCLUDES(mtx_);
 
-  // For a rewritten ysql_pg.conf. Reloads even if no value changed, because the files behind the
-  // same paths may have.
-  void RereadPgConfAndReloadConfig() EXCLUDES(mtx_);
-
-  // For replaced certificates: only signals Odyssey. The paths in its config are unchanged, and a
-  // broken ysql_pg.conf must not block a certificate rotation.
+  // For replaced certificates: only signals Odyssey, because the paths in its config are unchanged.
   void ReloadConfig() EXCLUDES(mtx_);
 
   Status StartIfNotStarted();
