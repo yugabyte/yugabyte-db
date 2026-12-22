@@ -630,7 +630,8 @@ public class NodeManager extends DevopsBase {
       String nodeIP,
       String ybHomeDir,
       Map<String, Integer> subjectAltName,
-      Map<String, Integer> loadBalancerNames) {
+      Map<String, Integer> loadBalancerNames,
+      String universeDnsName) {
     return getCertificatePaths(
         config,
         userIntent,
@@ -640,23 +641,53 @@ public class NodeManager extends DevopsBase {
         nodeIP,
         ybHomeDir,
         subjectAltName,
-        loadBalancerNames);
+        loadBalancerNames,
+        universeDnsName);
   }
 
   /**
    * Client-to-server cert only: clients see no other once client TLS is on. Self-signed CA only: a
    * Vault role's allowed_domains could reject the names. putIfAbsent keeps the node's own types.
+   * The universe DNS name, if any, is added the same way, with or without a load balancer.
    */
   private static Map<String, Integer> addLoadBalancerNames(
       CertificateInfo caCert,
       Map<String, Integer> subjectAltName,
-      Map<String, Integer> loadBalancerNames) {
-    if (caCert.getCertType() != CertConfigType.SelfSigned || loadBalancerNames.isEmpty()) {
+      Map<String, Integer> loadBalancerNames,
+      String universeDnsName) {
+    if (caCert.getCertType() != CertConfigType.SelfSigned
+        || (loadBalancerNames.isEmpty() && universeDnsName == null)) {
       return subjectAltName;
     }
     Map<String, Integer> names = new HashMap<>(subjectAltName);
     loadBalancerNames.forEach(names::putIfAbsent);
+    if (universeDnsName != null) {
+      names.putIfAbsent(universeDnsName, GeneralName.dNSName);
+    }
     return names;
+  }
+
+  /**
+   * The name that createDnsManipulationTask points at the tservers of a provider with a hosted
+   * zone: universeName.customerCode.hostedZoneName. Null for a node that runs no tserver, or when
+   * YBA manages no DNS record for the node's provider.
+   */
+  private static String getUniverseDnsName(Universe universe, NodeDetails node, Provider provider) {
+    UserIntent primaryIntent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
+    String hostedZoneName = provider.getHostedZoneName();
+    if (!node.isTserver
+        || !provider.getCloudCode().isHostedZoneEnabled()
+        || StringUtils.isEmpty(provider.getHostedZoneId())
+        || StringUtils.isEmpty(hostedZoneName)
+        || !primaryIntent.getAllProviderUUIDs().contains(provider.getUuid())) {
+      return null;
+    }
+    // Route53 gives zone names with a trailing dot, which a host name check would not match.
+    return String.format(
+        "%s.%s.%s",
+        primaryIntent.universeName,
+        Customer.get(provider.getCustomerUUID()).getCode(),
+        StringUtils.removeEnd(hostedZoneName, "."));
   }
 
   // Return the List of Strings which gives the certificate paths for the specific taskParams
@@ -669,7 +700,8 @@ public class NodeManager extends DevopsBase {
       String commonName,
       String ybHomeDir,
       Map<String, Integer> subjectAltName,
-      Map<String, Integer> loadBalancerNames) {
+      Map<String, Integer> loadBalancerNames,
+      String universeDnsName) {
     List<String> subcommandStrings = new ArrayList<>();
 
     String serverCertFile = String.format("node.%s.crt", commonName);
@@ -792,7 +824,8 @@ public class NodeManager extends DevopsBase {
                   null,
                   serverCertFile,
                   serverKeyFile,
-                  addLoadBalancerNames(clientRootCert, subjectAltName, loadBalancerNames));
+                  addLoadBalancerNames(
+                      clientRootCert, subjectAltName, loadBalancerNames, universeDnsName));
               if (clientRootCert.getCertType() == CertConfigType.SelfSigned) {
                 taskParam.signedLoadBalancerCertNames =
                     ManagedLoadBalancerUtil.toCertNameSet(loadBalancerNames);
@@ -1034,6 +1067,8 @@ public class NodeManager extends DevopsBase {
     }
     Map<String, Integer> loadBalancerNames =
         ManagedLoadBalancerUtil.getCertNames(universe.getUniverseDetails(), node);
+    // Kept apart from loadBalancerNames: those are recorded to detect load balancer changes.
+    String universeDnsName = getUniverseDnsName(universe, node, provider);
 
     switch (taskParam.type) {
       case Everything:
@@ -1079,7 +1114,8 @@ public class NodeManager extends DevopsBase {
                   commonName,
                   taskParam.getProvider().getYbHome(),
                   alternateNames,
-                  loadBalancerNames));
+                  loadBalancerNames,
+                  universeDnsName));
         }
         break;
       case Software:
@@ -1134,7 +1170,8 @@ public class NodeManager extends DevopsBase {
                       commonName,
                       taskParam.getProvider().getYbHome(),
                       alternateNames,
-                      loadBalancerNames));
+                      loadBalancerNames,
+                      universeDnsName));
             }
             Map<String, String> gflags = new TreeMap<>(taskParam.gflags);
             processGFlags(config, universe, node, taskParam, gflags, useHostname);
@@ -1293,7 +1330,8 @@ public class NodeManager extends DevopsBase {
                         commonName,
                         ybHomeDir,
                         alternateNames,
-                        loadBalancerNames));
+                        loadBalancerNames,
+                        universeDnsName));
               }
               break;
             case UPDATE_CERT_DIRS:
@@ -1360,7 +1398,8 @@ public class NodeManager extends DevopsBase {
                     commonName,
                     ybHomeDir,
                     alternateNames,
-                    loadBalancerNames));
+                    loadBalancerNames,
+                    universeDnsName));
 
           } else if (UpgradeTaskParams.UpgradeTaskSubType.Round1GFlagsUpdate.name()
               .equals(subType)) {
