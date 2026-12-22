@@ -7,6 +7,7 @@
 # https://github.com/YugaByte/yugabyte-db/blob/master/licenses/POLYFORM-FREE-TRIAL-LICENSE-1.0.0.txt
 
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -147,6 +148,7 @@ AARCH64_ARCHITECTURES = ("aarch64", "arm64")
 
 # Max length of a single DNS label per RFC 1035.
 MAX_DNS_LABEL_LENGTH = 63
+DNS_LABEL_HASH_LENGTH = 8
 
 
 def oci_instance_action_conflict_handler(e):
@@ -158,13 +160,17 @@ def oci_instance_action_conflict_retry(fn):
     return request_retry_decorator(fn, oci_instance_action_conflict_handler)
 
 
-def sanitize_dns_label(name, max_length=MAX_DNS_LABEL_LENGTH):
+def sanitize_dns_label(name):
     """Convert an arbitrary instance name into a valid OCI VNIC hostname label.
 
     OCI hostname labels back the VCN-internal DNS records and must comply with
     RFC 952/1123: only alphanumeric characters and hyphens, must start with a
     letter, must not end with a hyphen, and be at most 63 characters long.
     Returns None if no valid label can be derived from the given name.
+
+    Hostname labels must be unique within a subnet, and the part of a node name
+    that tells nodes apart (-n1, -n2, ...) is at its end, so a longer label is
+    not just cut: it keeps its start and ends with a hash of the whole label.
     """
     if not name:
         return None
@@ -176,7 +182,11 @@ def sanitize_dns_label(name, max_length=MAX_DNS_LABEL_LENGTH):
     # Labels must begin with a letter.
     if not label[0].isalpha():
         label = "h" + label
-    return label[:max_length].rstrip("-") or None
+    if len(label) <= MAX_DNS_LABEL_LENGTH:
+        return label
+    digest = hashlib.sha256(label.encode("utf-8")).hexdigest()[:DNS_LABEL_HASH_LENGTH]
+    head = label[:MAX_DNS_LABEL_LENGTH - DNS_LABEL_HASH_LENGTH - 1].rstrip("-")
+    return "{}-{}".format(head, digest)
 
 
 def uses_instance_principal():
