@@ -208,7 +208,7 @@ GRANT SELECT, INSERT, UPDATE ON invoices TO billing_app;
 COMMIT;
 ```
 
-Savepoints work with DDL. `ROLLBACK TO SAVEPOINT` undoes `CREATE TABLE`, `ALTER TABLE ... ADD COLUMN`, `ALTER TABLE ... DROP COLUMN`, `DROP TABLE`, and `CREATE INDEX` statements that ran after the savepoint. Table locks that the transaction acquired before the savepoint are kept.
+Savepoints work with DDL. `ROLLBACK TO SAVEPOINT` undoes any DDL that ran after the savepoint. Table locks that the transaction acquired before the savepoint are kept.
 
 Keep the following in mind:
 
