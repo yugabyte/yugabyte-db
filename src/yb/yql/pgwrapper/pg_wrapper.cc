@@ -1808,39 +1808,32 @@ Status PgSupervisor::ReloadConfig() {
     callback = reload_callback_;
   }
   if (callback) {
-    callback(PgReloadType::kCertificatesReloaded);
+    callback(PgReloadType::kSignalOnly);
   }
   return status;
 }
 
 Status PgSupervisor::UpdateAndReloadConfig() {
-  // See GHI #16055. TSAN detects that Start() and UpdateAndReloadConfig each acquire M0 and M1 in
-  // inverse order which may run into a deadlock. However, Start() is always called first and will
-  // acquire M0 and M1 before it registers the callback UpdateAndReloadConfig() and will never
-  // be called again. Thus the deadlock called out by TSAN is not possible. Silence TSAN warnings
-  // from this function to prevent spurious failures.
-  debug::ScopedTSANIgnoreSync ignore_sync;
-  debug::ScopedTSANIgnoreReadsAndWrites ignore_reads_and_writes;
-  std::lock_guard lock(mtx_);
-  if (process_wrapper_) {
-    return process_wrapper_->UpdateAndReloadConfig();
-  }
-  return Status::OK();
-}
-
-Status PgSupervisor::UpdateAndReloadConfigForPgConfCsv() {
-  const Status status = UpdateAndReloadConfig();
+  Status status;
   ReloadCallback callback;
   {
+    // See GHI #16055. TSAN detects that Start() and UpdateAndReloadConfig each acquire M0 and M1 in
+    // inverse order which may run into a deadlock. However, Start() is always called first and will
+    // acquire M0 and M1 before it registers the callback UpdateAndReloadConfig() and will never
+    // be called again. Thus the deadlock called out by TSAN is not possible. Silence TSAN warnings
+    // from this block to prevent spurious failures.
+    debug::ScopedTSANIgnoreSync ignore_sync;
+    debug::ScopedTSANIgnoreReadsAndWrites ignore_reads_and_writes;
     std::lock_guard lock(mtx_);
     if (!process_wrapper_) {
-      missed_pg_conf_csv_change_ = true;
-      return status;
+      missed_config_change_ = true;
+      return Status::OK();
     }
+    status = process_wrapper_->UpdateAndReloadConfig();
     callback = reload_callback_;
   }
   if (callback) {
-    callback(PgReloadType::kPgConfCsvChanged);
+    callback(PgReloadType::kConfigRewritten);
   }
   return status;
 }
@@ -1855,14 +1848,14 @@ void PgSupervisor::ProcessStartedBySupervisorThread() {
   {
     std::lock_guard lock(mtx_);
     // Not on every start: a crash-looping postmaster would keep reloading conn mgr.
-    if (!missed_pg_conf_csv_change_) {
+    if (!missed_config_change_) {
       return;
     }
-    missed_pg_conf_csv_change_ = false;
+    missed_config_change_ = false;
     callback = reload_callback_;
   }
   if (callback) {
-    callback(PgReloadType::kPgConfCsvChanged);
+    callback(PgReloadType::kConfigRewritten);
   }
 }
 
@@ -1888,11 +1881,7 @@ Status PgSupervisor::RegisterPgFlagChangeNotifications() {
     }
   }
 
-  // Conn mgr takes only its ssl_* settings from ysql_pg.conf, and at runtime only
-  // ysql_pg_conf_csv can change those, so no other PG flag needs to notify it.
-  flag_callbacks_.emplace_back(VERIFY_RESULT(RegisterFlagUpdateCallback(
-      &FLAGS_ysql_pg_conf_csv, "ReloadPgConfig",
-      std::bind(&PgSupervisor::UpdateAndReloadConfigForPgConfCsv, this))));
+  RETURN_NOT_OK(RegisterReloadConfigCallback(&FLAGS_ysql_pg_conf_csv));
   RETURN_NOT_OK(RegisterReloadConfigCallback(&FLAGS_ysql_hba_conf_csv));
   RETURN_NOT_OK(RegisterReloadConfigCallback(&FLAGS_ysql_ident_conf_csv));
   RETURN_NOT_OK(

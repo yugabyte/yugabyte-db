@@ -173,10 +173,10 @@ Result<std::unique_ptr<ysql_conn_mgr_wrapper::YsqlConnMgrSupervisor>> CreateYsql
     pg_supervisor.SetReloadCallback(
         [conn_mgr_supervisor = ysql_conn_mgr_supervisor.get()](pgwrapper::PgReloadType type) {
           switch (type) {
-            case pgwrapper::PgReloadType::kPgConfCsvChanged:
+            case pgwrapper::PgReloadType::kConfigRewritten:
               conn_mgr_supervisor->RereadPgConfAndReloadConfig();
               return;
-            case pgwrapper::PgReloadType::kCertificatesReloaded:
+            case pgwrapper::PgReloadType::kSignalOnly:
               conn_mgr_supervisor->ReloadConfig();
               return;
           }
