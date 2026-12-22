@@ -1174,13 +1174,25 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
     // Set the current committed config.
   Status GetCurrentConfig(consensus::ConsensusStatePB *cpb) const override;
 
+  // Returns the committed_op_index of the sys catalog's committed config. Does not take the Raft
+  // state lock.
+  Result<int64_t> GetCommittedConfigIndex() const;
+
   // Return OK if this CatalogManager is a leader in a consensus configuration and if
   // the required leader state (metadata for tables and tablets) has
   // been successfully loaded into memory. CatalogManager must be
   // initialized before calling this method.
   Status CheckIsLeaderAndReady() const override;
 
-  Status IsEpochValid(const LeaderEpoch& epoch) const;
+  // Returns OK if the catalog manager is running and not in shell mode, the sys catalog tablet
+  // peer's consensus is available, this master's role in the active Raft config is LEADER, and its
+  // current term equals leader_ready_term_. Takes neither the Raft state lock nor state_lock_.
+  //
+  // Precondition: the caller holds a ScopedLeaderSharedLock that passed (IsInitializedAndIsLeader()
+  // returned true). Under such a lock this is equivalent to CheckIsLeaderAndReady.
+  Status CheckLeaderRoleAndReadyTerm() const REQUIRES_SHARED(leader_mutex_);
+
+  Status IsEpochValid(const LeaderEpoch& epoch) const override;
 
   auto GetValidateEpochFunc() const {
     return std::bind(&CatalogManager::IsEpochValid, this, std::placeholders::_1);
@@ -1345,6 +1357,9 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   void AssertLeaderLockAcquiredForWriting() const {
     leader_mutex_.AssertAcquiredForWriting();
   }
+
+  // For thread safety annotations outside this class.
+  const RWMutex& leader_mutex() const RETURN_CAPABILITY(leader_mutex_) { return leader_mutex_; }
 
   std::string GenerateId() override { return GenerateId(std::nullopt); }
 
@@ -1821,7 +1836,6 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // Find all CDCSDK streams which do not have metadata for the newly added tables.
   Status FindCDCSDKStreamsForAddedTables(TableStreamIdsMap* table_to_unprocessed_streams_map);
 
-  // Background task that undoes every ABORTED publication DDL record, then deletes it.
   Status CleanUpAbortedPublicationDdlStates(const LeaderEpoch& epoch)
       EXCLUDES(ddl_txn_verifier_mutex_);
 
@@ -2249,10 +2263,10 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   // This method is submitted to 'leader_initialization_pool_' by
   // ElectedAsLeaderCb above. It:
-  // 1) Acquired 'lock_'
+  // 1) Acquired 'mutex_'
   // 2) Runs the various Visitors defined below
-  // 3) Releases 'lock_' and if successful, updates 'leader_ready_term_'
-  // to true (under state_lock_).
+  // 3) Releases 'mutex_' and, if successful, sets 'leader_ready_term_' to the loaded term
+  //    while still holding leader_mutex_ exclusively.
   void LoadSysCatalogDataTask();
 
   // This method checks that resource such as keyspace is available for GrantRevokePermission
@@ -2912,9 +2926,11 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
     kClosing
   };
 
-  // Lock protecting state_, leader_ready_term_
+  // Lock protecting state_. Writers of state_ hold it; GetStateLockFree() reads without it.
   mutable simple_spinlock state_lock_;
-  State state_ GUARDED_BY(state_lock_);
+  std::atomic<State> state_ GUARDED_BY(state_lock_);
+
+  State GetStateLockFree() const NO_THREAD_SAFETY_ANALYSIS { return state_.load(); }
 
   // Used to defer Master<->TabletServer work from reactor threads onto a thread where
   // blocking behavior is permissible.
@@ -2933,6 +2949,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // data structures. This is used to "fence" client and tablet server requests
   // that depend on the in-memory state until this master can respond
   // correctly.
+  // Written only with leader_mutex_ held exclusively, so it does not change while a
+  // ScopedLeaderSharedLock is held. Not reset when leadership is lost.
   std::atomic<int64_t> leader_ready_term_ = -1;
 
   // See catalog_loaded_term().
@@ -3445,14 +3463,20 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const CDCStreamInfoPtr& stream, const std::vector<TableId>& table_ids, rpc::RpcContext* rpc,
       const LeaderEpoch& epoch, UseAlterTableThrottler use_throttler);
 
-  // Undoes the work done by SetupTablesAdditionInPublication.
+  // Rolls back one ABORTED publication DDL: takes the tables it added out of each stream, deletes
+  // their cdc_state rows, then deletes the record.
+  Status RollbackForAbortedPublicationDdlState(
+      const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, const LeaderEpoch& epoch);
+
+  // Rolls back the work done by SetupTablesAdditionInPublication.
   Status RollbackTablesAdditionInPublication(
       const CDCStreamInfoPtr& stream, const std::vector<TableId>& table_ids,
       const LeaderEpoch& epoch);
 
   // Marks the record (SysCdcsdkPublicationDdlStateEntryPB) ABORTED, which is all a failing
-  // publication DDL has to do. The undo itself is left to CleanUpAbortedPublicationDdlStates. If
-  // the sys catalog write fails, the record is still ABORTED in memory and the error is returned.
+  // publication DDL has to do. The rollback itself is left to CleanUpAbortedPublicationDdlStates.
+  // If the sys catalog write fails, the record is still ABORTED in memory and the error is
+  // returned.
   Status MarkPublicationDdlStateAborted(
       const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, const LeaderEpoch& epoch);
 

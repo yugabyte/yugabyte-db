@@ -58,6 +58,13 @@ for Bedrock models that take one text per call, such as Titan. OpenAI and Bedroc
 already send a batch per call and ignore it, and prompt and column embedding never read it. Every worker in an AWS account shares one Bedrock
 requests-per-minute quota (2,000/min for Titan Text Embeddings v1), so 2-4 is the useful range.
 
+`ENABLE_CONTENT_AWARE_CHUNKING` (default false) chunks uploads by what they contain. A `.txt`
+file that profiles as prose has its paragraphs merged to about 300 characters, and a SQL dump is
+packed one whole object at a time (`rag_pipeline/content_profile.py`). With `ENABLE_FINETUNING`,
+a Markdown file or PDF with no heading is split the same way as prose. Without the flag it is one
+chunk, cut only at the embedding size limit, so a search hit returns most of the document.
+Documents with headings chunk the same either way.
+
 #### PDF conversion (`ENABLE_FINETUNING=true`)
 
 Docling runs in a child process (`pdf_processing/docling_supervisor.py`). The worker kills it

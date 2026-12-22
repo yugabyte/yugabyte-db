@@ -341,6 +341,9 @@ class VectorIndexesUpdater {
   // table creation, so it does not depend on the schema version the row is packed with.
   Result<bool> TableWritesVectorReverseMapping(Slice table_key_prefix);
 
+  // Returns the batch of the index with the specified position, creating it on first use.
+  DocVectorIndexInsertBatch& Batch(size_t index);
+
   DocVectorIndexesPtr indexes_;
   SchemaPackingProvider& schema_packing_provider_;
   ConsensusFrontiers& frontiers_;
@@ -351,11 +354,9 @@ class VectorIndexesUpdater {
   DocHybridTime write_time_;
 
   struct IndexBatch {
-    // TODO(#30819 vector_index) Optimize memory management
-    DocVectorIndexInsertEntries entries;
+    // Created when the index gets a row, possibly with a NULL vector, or a deletion, see Complete.
+    DocVectorIndexInsertBatchPtr insert_batch;
     vector_index::VectorLSMDeletionList deletions;
-    // Got a row to apply to the index, possibly with a NULL vector, see Complete.
-    bool should_apply = false;
   };
 
   std::vector<IndexBatch> batches_;
@@ -464,10 +465,10 @@ class NonTransactionalBatchWriter : public rocksdb::DirectWriter,
   NonTransactionalBatchWriter(
       std::reference_wrapper<const LWKeyValueWriteBatchPB> put_batch, HybridTime write_hybrid_time,
       HybridTime batch_hybrid_time, rocksdb::DB* intents_db,
-      rocksdb::WriteBatch* intents_write_batch, SchemaPackingProvider& schema_packing_provider,
-      ConsensusFrontiers& frontiers, const DocVectorIndexesPtr& vector_indexes,
-      const StorageSet& apply_to_storages, TableType table_type,
-      std::atomic<bool>* can_advance_intents_flush_op_id,
+      rocksdb::WriteBatch* intents_write_batch, const KeyBounds& key_bounds,
+      SchemaPackingProvider& schema_packing_provider, ConsensusFrontiers& frontiers,
+      const DocVectorIndexesPtr& vector_indexes, const StorageSet& apply_to_storages,
+      TableType table_type, std::atomic<bool>* can_advance_intents_flush_op_id,
       XClusterTargetApplied xcluster_target_applied);
 
   ~NonTransactionalBatchWriter() override;
@@ -505,7 +506,7 @@ class NonTransactionalBatchWriter : public rocksdb::DirectWriter,
 
   // Parse the merged external intent value, and write them to regular writer handler. Also updates
   // min/max schema version.
-  // Returns true when the entire batch was applied, and false if some intents were skipped.
+  // Returns whether the batch can be deleted: false when it holds intents a later apply needs.
   Result<bool> PrepareApplyExternalIntentsBatch(
       Slice original_input_value, ExternalTxnApplyStateData& apply_data,
       rocksdb::DirectWriteHandler& regular_write_handler);
@@ -516,6 +517,8 @@ class NonTransactionalBatchWriter : public rocksdb::DirectWriter,
   BoundedRocksDbIterator intents_db_iter_;
   Slice intents_db_iter_upperbound_;
   rocksdb::WriteBatch* intents_write_batch_;
+  // External intents outside the tablet's key bounds are not applied.
+  const KeyBounds& key_bounds_;
   DocVectorIndexesPtr vector_indexes_;
   StorageSet apply_to_storages_;
   TableType table_type_;
