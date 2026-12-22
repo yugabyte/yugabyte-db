@@ -88,6 +88,7 @@ import org.mockito.junit.MockitoJUnitRunner;
 import org.yb.CommonTypes.TableType;
 import org.yb.client.ChangeMasterClusterConfigResponse;
 import org.yb.client.IsServerReadyResponse;
+import org.yb.client.ListTabletServersResponse;
 import org.yb.client.YBClientApi;
 import org.yb.client.YBTable;
 import play.libs.Json;
@@ -125,8 +126,6 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
   public void setUp() {
     when(mockOperatorStatusUpdaterFactory.create()).thenReturn(mockOperatorStatusUpdater);
     factory.globalRuntimeConf().setValue("yb.kubernetes.operator.wait_for_gflag_sync_sec", "0");
-    // Create runs no cluster state check, so this only makes the heartbeat wait match by address.
-    factory.globalRuntimeConf().setValue("yb.task.verify_cluster_state", "true");
   }
 
   private void setupUniverseMultiAZ(
@@ -370,6 +369,9 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
   private void setupCommon() {
     // Table RPCs.
     mockClient = mock(YBClientApi.class);
+    // WaitForTServerHeartBeats mock.
+    ListTabletServersResponse mockResponse = mock(ListTabletServersResponse.class);
+    when(mockResponse.getTabletServersCount()).thenReturn(3);
     when(mockClient.waitForServer(any(), anyLong())).thenReturn(true);
     when(mockYBClient.getUniverseClient(any())).thenReturn(mockClient);
     when(mockYBClient.getClient(any(), any())).thenReturn(mockClient);
@@ -379,7 +381,7 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
     ChangeMasterClusterConfigResponse ccr = new ChangeMasterClusterConfigResponse(1111, "", null);
     try {
       when(mockClient.changeMasterClusterConfig(any())).thenReturn(ccr);
-      mockTabletServersFromUniverses(mockClient);
+      when(mockClient.listTabletServers()).thenReturn(mockResponse);
       when(mockClient.createRedisTable(any(), anyBoolean())).thenReturn(mockTable);
       IsServerReadyResponse mockServerReadyResponse = mock(IsServerReadyResponse.class);
       when(mockServerReadyResponse.getNumNotRunningTablets()).thenReturn(0);
@@ -903,6 +905,14 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
   public void testCreateKubernetesUniverseReadReplicaWithReadinessProbe() {
     setupUniverse(/* Create Masters */ false, /* YEDIS/REDIS enabled */ true, false);
     setupCommon();
+    // The master hears from the 3 primary tservers and the read replica's one.
+    ListTabletServersResponse fourTservers = mock(ListTabletServersResponse.class);
+    when(fourTservers.getTabletServersCount()).thenReturn(4);
+    try {
+      when(mockClient.listTabletServers()).thenReturn(fourTservers);
+    } catch (Exception e) {
+      throw new RuntimeException(e);
+    }
     Cluster primary = defaultUniverse.getUniverseDetails().getPrimaryCluster();
     UserIntent rrIntent = primary.userIntent.clone();
     rrIntent.numNodes = 1;

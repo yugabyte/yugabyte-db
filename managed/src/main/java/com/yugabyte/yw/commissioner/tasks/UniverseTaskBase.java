@@ -6532,8 +6532,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   }
 
   /**
-   * Creates a task list to wait until every tserver of the universe has registered with the master
-   * leader (see WaitForTServerHeartBeats).
+   * Creates a task list to wait for a minimum number of tservers to heartbeat to the master leader.
    */
   public SubTaskGroup createWaitForTServerHeartBeatsTask() {
     SubTaskGroup subTaskGroup = createSubTaskGroup("WaitForTServerHeartBeats");

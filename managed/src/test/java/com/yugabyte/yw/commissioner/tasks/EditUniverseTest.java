@@ -305,6 +305,8 @@ public class EditUniverseTest extends UniverseModifyBaseTest {
     ChangeMasterClusterConfigResponse mockMasterChangeConfigResponse =
         new ChangeMasterClusterConfigResponse(1111, "", null);
     ChangeConfigResponse mockChangeConfigResponse = mock(ChangeConfigResponse.class);
+    ListTabletServersResponse mockListTabletServersResponse = mock(ListTabletServersResponse.class);
+    when(mockListTabletServersResponse.getTabletServersCount()).thenReturn(10);
 
     try {
       when(mockClient.waitForMaster(any(), anyLong())).thenReturn(true);
@@ -315,7 +317,7 @@ public class EditUniverseTest extends UniverseModifyBaseTest {
           .thenReturn(mockChangeConfigResponse);
       when(mockClient.setFlag(any(), anyString(), anyString(), anyBoolean()))
           .thenReturn(Boolean.TRUE);
-      mockTabletServersFromUniverses(mockClient);
+      when(mockClient.listTabletServers()).thenReturn(mockListTabletServersResponse);
       ListMasterRaftPeersResponse listMastersResponse = mock(ListMasterRaftPeersResponse.class);
       lenient().when(listMastersResponse.getPeersList()).thenReturn(Collections.emptyList());
       lenient().when(mockClient.listMasterRaftPeers()).thenReturn(listMastersResponse);
@@ -3711,7 +3713,7 @@ public class EditUniverseTest extends UniverseModifyBaseTest {
     assertFalse(removedTservers.isEmpty());
     ListTabletServersResponse listResponse = mock(ListTabletServersResponse.class);
     when(listResponse.getTabletServersList()).thenReturn(removedTservers);
-    // The heartbeat wait counts entries here: tests run with verify_cluster_state off.
+    // For the heartbeat wait, which counts entries.
     when(listResponse.getTabletServersCount()).thenReturn(taskParams.nodeDetailsSet.size());
     when(mockClient.listTabletServers()).thenReturn(listResponse);
     when(mockClient.removeTabletServer(anyString()))
