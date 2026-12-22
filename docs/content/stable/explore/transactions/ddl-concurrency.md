@@ -80,7 +80,7 @@ YugabyteDB uses the PostgreSQL lock modes and conflict rules. For the full matri
 | `REFRESH MATERIALIZED VIEW` | Wait (on the view) | n/a |
 | `REFRESH MATERIALIZED VIEW CONCURRENTLY` | Proceed | n/a |
 
-In YugabyteDB, `CREATE INDEX` builds the index online by default, without the `CONCURRENTLY` keyword, so reads and writes continue during the build. It still waits for write transactions that were open when it started. Inside a transaction block, an index can't be built online; YugabyteDB builds it in the foreground and reports this with a notice:
+In YugabyteDB, `CREATE INDEX` builds the index online by default, without the `CONCURRENTLY` keyword, so reads and writes continue during the build. It still waits for write transactions that were open when it started. Inside a transaction block or on a partitioned table, an index can't be built online; YugabyteDB builds it in the foreground. Inside a transaction block, it reports this with a notice:
 
 ```output
 NOTICE:  making create index for table "foo" nonconcurrent
