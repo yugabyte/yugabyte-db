@@ -1879,11 +1879,11 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
     }
   }
 
-  // The transaction priority bounds check each other on SET, so replaying them is
-  // order-sensitive. A's upper bound starts at 0.5 from a startup parameter, and A then sets
-  // lower 0.1, upper 0.8, lower 0.6, which lists the lower bound first. B's query resets the only
-  // backend to defaults, so A's next query replays its bounds onto a backend whose upper bound is
-  // the startup 0.5 again. Sending lower = 0.6 first would fail that deploy.
+  // The transaction priority bounds check each other on SET, but replay skips that check. A's upper
+  // bound starts at 0.5 from a startup parameter, and A then sets lower 0.1, upper 0.8, lower 0.6.
+  // B's query resets the only backend to defaults, so A's next query replays its bounds onto a
+  // backend whose upper bound is the startup 0.5 again. Lower = 0.6 is above that, and both bounds
+  // must still come back.
   @Test
   public void testTxnPriorityBoundsDeploy() throws Exception {
     restartClusterWithAdditionalFlags(Collections.emptyMap(), SINGLE_BACKEND_FLAGS);
@@ -1906,6 +1906,37 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
           .query("SHOW yb_transaction_priority_lower_bound").row("0.6")
           .query("SHOW yb_transaction_priority_upper_bound").row("0.8")
           .run();
+    }
+  }
+
+  // The client passes both transaction priority bounds as startup options, and its role's default
+  // upper bound is below the startup lower bound. The startup options must win, as in Postgres,
+  // instead of the lower bound failing its check against the role's upper bound (#39445).
+  @Test
+  public void testStartupTxnPriorityBoundsOverrideRoleDefault() throws Exception {
+    restartClusterWithAdditionalFlags(Collections.emptyMap(), SINGLE_BACKEND_FLAGS);
+    String role = "cm_txn_priority_role";
+    try (Connection pgConn = getConnectionBuilder()
+             .withConnectionEndpoint(ConnectionEndpoint.POSTGRES)
+             .connect();
+         Statement pgStmt = pgConn.createStatement()) {
+      pgStmt.execute("CREATE ROLE " + role + " LOGIN");
+      pgStmt.execute("ALTER ROLE " + role + " SET yb_transaction_priority_upper_bound = 0.5");
+    }
+
+    for (ConnectionEndpoint endpoint :
+         Arrays.asList(ConnectionEndpoint.POSTGRES, ConnectionEndpoint.YSQL_CONN_MGR)) {
+      try (Connection conn = getConnectionBuilder()
+               .withConnectionEndpoint(endpoint)
+               .withUser(role)
+               .withOptions("-c yb_transaction_priority_lower_bound=0.8" +
+                            " -c yb_transaction_priority_upper_bound=0.9")
+               .connect();
+           Statement stmt = conn.createStatement()) {
+        assertSettingValues(stmt,
+            new String[] {"yb_transaction_priority_lower_bound", "0.8"},
+            new String[] {"yb_transaction_priority_upper_bound", "0.9"});
+      }
     }
   }
 

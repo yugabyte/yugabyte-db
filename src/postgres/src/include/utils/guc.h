@@ -254,7 +254,10 @@ typedef enum
 												 * Connection Manager */
 #define GUC_YB_CONN_MGR_REPLAY_CHECK_HOOK	0x00040000	/* YB: run the check hook
 													 * on Connection Manager
-													 * replay */
+													 * replay even when it
+													 * builds no extra; needed
+													 * if the check depends on
+													 * the backend's state */
 
 
 /* GUC vars that are actually defined in guc_tables.c, rather than elsewhere */

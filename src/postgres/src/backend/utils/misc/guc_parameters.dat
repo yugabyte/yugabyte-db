@@ -5217,8 +5217,8 @@
   boot_val => 'false',
 },
 
-# YB: TODO: unstick. ConnMgr replay no longer runs in a transaction block,
-# and skips this check hook.
+# YB: TODO(#36010): unstick. ConnMgr replay no longer runs in a transaction
+# block, and skips this check hook.
 { name => 'yb_read_after_commit_visibility', type => 'enum', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
   short_desc => 'Control read-after-commit-visibility guarantee.',
   long_desc => 'This GUC is intended as a crutch for users migrating from PostgreSQL and new to read restart errors. Users can now largely avoid these errors when read-after-commit-visibility guarantee is not a strong requirement. This option cannot be set from within a transaction block. Configure one of the following options: (a) strict: Default Behavior. The read-after-commit-visibility guarantee is maintained by the database. However, users may see read restart errors that show "ERROR:  Query error: Restart read required at: ...". The database attempts to retry on such errors internally but that is not always possible. (b) relaxed: With this option, the read-after-commit-visibility guarantee is relaxed. Do not see read restart errors but may miss recent updates with staleness bounded by clock skew. This mode does not apply to serializable isolation level and fast path writes. (c) deferred: Defers read point. Higher latency but read-after-commit-visibility guarantee is maintained.',
