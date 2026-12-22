@@ -2225,8 +2225,8 @@ Status CatalogManager::PopulateCDCStateTableOnNewTableCreation(
   return Status::OK();
 }
 
-Status CatalogManager::AlterPublicationAddTables(
-    const AlterPublicationAddTablesRequestPB* req, AlterPublicationAddTablesResponsePB* resp,
+Status CatalogManager::AlterPublicationModifyTables(
+    const AlterPublicationModifyTablesRequestPB* req, AlterPublicationModifyTablesResponsePB* resp,
     rpc::RpcContext* rpc, const LeaderEpoch& epoch) {
   if (!FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) {
     return Status::OK();
@@ -2238,7 +2238,13 @@ Status CatalogManager::AlterPublicationAddTables(
   SCHECK(req->has_namespace_id(), InvalidArgument, "Namespace id is required");
   SCHECK(req->has_publication_name(), InvalidArgument, "Publication name is required");
   SCHECK(req->has_transaction(), InvalidArgument, "The DDL's transaction is required");
-  SCHECK(!req->added_table_ids().empty(), InvalidArgument, "No tables to add");
+  SCHECK(
+      !req->added_table_ids().empty() || !req->dropped_table_ids().empty(), InvalidArgument,
+      "No tables to add or drop");
+  // TODO(#33312): Act on the dropped tables.
+  if (req->added_table_ids().empty()) {
+    return Status::OK();
+  }
 
   const auto& namespace_id = req->namespace_id();
   const auto& publication_name = req->publication_name();
@@ -2371,10 +2377,10 @@ Status CatalogManager::AlterPublicationAddTables(
         stream, table_ids, rpc, epoch, UseAlterTableThrottler::kFalse));
   }
 
-  TEST_SYNC_POINT("AlterPublicationAddTables::BeforeAwaitingCommit");
+  TEST_SYNC_POINT("AlterPublicationModifyTables::BeforeAwaitingCommit");
   AtomicFlagSleepMs(&FLAGS_TEST_cdcsdk_publication_ddl_delay_before_awaiting_commit_ms);
   RETURN_NOT_OK(MarkPublicationDdlStateAwaitingCommit(ddl_state, epoch));
-  TEST_SYNC_POINT("AlterPublicationAddTables::AfterAwaitingCommit");
+  TEST_SYNC_POINT("AlterPublicationModifyTables::AfterAwaitingCommit");
   se_abort.Cancel();
   ScheduleVerifyPublicationDdl(ddl_state, epoch);
 
@@ -7921,18 +7927,31 @@ Status CatalogManager::CreateCdcStateTableIfNotFound(const LeaderEpoch& epoch) {
   return Status::OK();
 }
 
-Result<scoped_refptr<CDCStreamInfo>> CatalogManager::InitNewXReplStream() {
-  auto stream_id = GenerateNewXreplStreamId();
-  auto stream = make_scoped_refptr<CDCStreamInfo>(stream_id);
-  stream->mutable_metadata()->StartMutation();
+std::vector<scoped_refptr<CDCStreamInfo>> CatalogManager::InitNewXReplStreams(size_t count) {
+  std::vector<xrepl::StreamId> stream_ids;
+  stream_ids.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    stream_ids.push_back(GenerateNewXreplStreamId());
+  }
+  // Order streams by id to guarantee same lock order in all scenarios.
+  std::ranges::sort(stream_ids);
+
+  std::vector<scoped_refptr<CDCStreamInfo>> streams;
+  streams.reserve(count);
+  for (const auto& stream_id : stream_ids) {
+    streams.push_back(make_scoped_refptr<CDCStreamInfo>(stream_id));
+    streams.back()->mutable_metadata()->StartMutation();
+  }
 
   {
     LockGuard lock(mutex_);
     TRACE("Acquired catalog manager lock");
-    cdc_stream_map_[stream_id] = stream;
+    for (const auto& stream : streams) {
+      cdc_stream_map_[stream->StreamId()] = stream;
+    }
   }
 
-  return stream;
+  return streams;
 }
 
 void CatalogManager::ReleaseAbandonedXReplStream(const xrepl::StreamId& stream_id) {
