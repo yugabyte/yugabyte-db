@@ -4630,7 +4630,20 @@ create_indexscan_plan(PlannerInfo *root,
 			continue;
 		if (is_redundant_with_indexclauses(rinfo, indexclauses))
 			continue;			/* dup or derived from same EquivalenceClass */
-		if (!contain_mutable_functions((Node *) rinfo->clause) &&
+
+		/*
+		 * YB: Upstream passes no scan_clauses for a Bitmap Index Scan.  YB
+		 * passes them, to push filters down, so this loop sees the OR clause
+		 * of a BitmapOr each time a plan node is built for one of its Bitmap
+		 * Index Scans.  Use the cached result of contain_mutable_functions(),
+		 * because calling it here would walk the whole OR clause each time.
+		 * Try yb_or_arm_is_in_clauses() before predicate_implied_by(); the
+		 * header of yb_or_arm_is_in_clauses() has the reason.
+		 */
+		if (!yb_rinfo_contains_mutable_functions(rinfo) &&
+			yb_or_arm_is_in_clauses(rinfo, stripped_indexquals))
+			continue;
+		if (!yb_rinfo_contains_mutable_functions(rinfo) &&
 			predicate_implied_by(list_make1(rinfo->clause), stripped_indexquals,
 								 false))
 			continue;			/* provably implied by indexquals */
@@ -5080,7 +5093,7 @@ create_yb_bitmap_scan_plan(PlannerInfo *root,
 			continue;			/* simple duplicate */
 		if (rinfo->parent_ec && list_member_ptr(indexECs, rinfo->parent_ec))
 			continue;			/* derived from same EquivalenceClass */
-		if (!contain_mutable_functions(clause) &&
+		if (!yb_rinfo_contains_mutable_functions(rinfo) &&
 			predicate_implied_by(list_make1(clause), allindexquals, false))
 			continue;			/* provably implied by indexquals or
 								 * indexpushdownquals */
