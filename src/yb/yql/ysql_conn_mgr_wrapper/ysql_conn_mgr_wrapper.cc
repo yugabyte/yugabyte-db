@@ -336,7 +336,7 @@ Status YsqlConnMgrWrapper::Start() {
 
   std::vector<std::string> argv{
       ysql_conn_mgr_executable,
-      VERIFY_RESULT(conf_.CreateYsqlConnMgrConfigAndGetPath(RereadPgConf::kTrue))};
+      VERIFY_RESULT(conf_.CreateYsqlConnMgrConfigAndGetPath())};
   proc_.emplace(ysql_conn_mgr_executable, argv);
   proc_->SetEnv("YB_YSQLCONNMGR_PDEATHSIG", Format("$0", SIGINT));
 
@@ -439,12 +439,13 @@ Status YsqlConnMgrWrapper::ReloadConfig() {
 }
 
 Status YsqlConnMgrWrapper::UpdateAndReloadConfig() {
-  return UpdateAndReloadConfig(RereadPgConf::kFalse);
+  RETURN_NOT_OK(conf_.CreateYsqlConnMgrConfigAndGetPath());
+  return ReloadConfig();
 }
 
-Status YsqlConnMgrWrapper::UpdateAndReloadConfig(RereadPgConf reread_pg_conf) {
-  RETURN_NOT_OK(conf_.CreateYsqlConnMgrConfigAndGetPath(reread_pg_conf));
-  return ReloadConfig();
+Status YsqlConnMgrWrapper::RereadPgConfAndReloadConfig() {
+  RETURN_NOT_OK(conf_.UpdateConfigFromYsqlPgConf());
+  return UpdateAndReloadConfig();
 }
 
 YsqlConnMgrSupervisor::YsqlConnMgrSupervisor(
@@ -460,28 +461,30 @@ std::shared_ptr<ProcessWrapper> YsqlConnMgrSupervisor::CreateProcessWrapper() {
 }
 
 void YsqlConnMgrSupervisor::UpdateAndReloadConfig() {
-  DoUpdateAndReloadConfig(RereadPgConf::kFalse);
+  std::lock_guard lock(mtx_);
+  if (process_wrapper_) {
+    const Status status = process_wrapper_->UpdateAndReloadConfig();
+    if (!status.ok()) {
+      LOG(ERROR) << "Failed to update and reload config: " << status;
+    }
+  }
 }
 
 void YsqlConnMgrSupervisor::RereadPgConfAndReloadConfig() {
-  DoUpdateAndReloadConfig(RereadPgConf::kTrue);
+  std::lock_guard lock(mtx_);
+  if (process_wrapper_) {
+    const Status status =
+        down_cast<YsqlConnMgrWrapper&>(*process_wrapper_).RereadPgConfAndReloadConfig();
+    if (!status.ok()) {
+      LOG(ERROR) << "Failed to update and reload config: " << status;
+    }
+  }
 }
 
 void YsqlConnMgrSupervisor::ReloadConfig() {
   std::lock_guard lock(mtx_);
   if (process_wrapper_) {
     WARN_NOT_OK(process_wrapper_->ReloadConfig(), "Failed to reload config");
-  }
-}
-
-void YsqlConnMgrSupervisor::DoUpdateAndReloadConfig(RereadPgConf reread_pg_conf) {
-  std::lock_guard lock(mtx_);
-  if (process_wrapper_) {
-    const Status status =
-        down_cast<YsqlConnMgrWrapper&>(*process_wrapper_).UpdateAndReloadConfig(reread_pg_conf);
-    if (!status.ok()) {
-      LOG(ERROR) << "Failed to update and reload config: " << status;
-    }
   }
 }
 

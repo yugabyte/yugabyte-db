@@ -31,15 +31,15 @@ class TabletServerIf;
 // YsqlConnMgrWrapper: managing one instance of a Ysql Connection Manager child process
 namespace ysql_conn_mgr_wrapper {
 
-// Whether to read ysql_pg.conf again rather than use the values cached from the last read.
-YB_STRONGLY_TYPED_BOOL(RereadPgConf);
-
 class YsqlConnMgrConf : public ProcessWrapperCommonConfig {
  public:
   explicit YsqlConnMgrConf(const std::string& data_path);
 
-  // The first call always reads ysql_pg.conf.
-  Result<std::string> CreateYsqlConnMgrConfigAndGetPath(RereadPgConf reread_pg_conf);
+  // The first call reads ysql_pg.conf. Later calls use the values cached from the last read.
+  Result<std::string> CreateYsqlConnMgrConfigAndGetPath();
+  // Refreshes the cached ysql_pg.conf values. CreateYsqlConnMgrConfigAndGetPath must have been
+  // called before.
+  Status UpdateConfigFromYsqlPgConf();
   void set_yb_tserver_key(uint64_t tserver_key);
   uint64_t yb_tserver_key();
 
@@ -70,7 +70,6 @@ class YsqlConnMgrConf : public ProcessWrapperCommonConfig {
   bool log_stats_ = false;
 
   Status UpdateConfigFromGFlags();
-  Status UpdateConfigFromYsqlPgConf();
   std::string GetBindAddress();
   Status AddSslConfig(std::map<std::string, std::string>& ysql_conn_mgr_configs);
   void UpdateLogSettings(const std::string& log_settings_str);
@@ -84,7 +83,7 @@ class YsqlConnMgrWrapper : public yb::ProcessWrapper {
       const YsqlConnMgrConf& conf, key_t stat_shm_key, PgProcessStartWaiter pg_start_waiter);
   Status PreflightCheck() override;
   Status Start() override;
-  Status UpdateAndReloadConfig(RereadPgConf reread_pg_conf);
+  Status RereadPgConfAndReloadConfig();
 
  private:
   std::string GetYsqlConnMgrExecutablePath();
@@ -123,7 +122,6 @@ class YsqlConnMgrSupervisor : public yb::ProcessSupervisor {
   Status StartIfNotStarted();
 
  private:
-  void DoUpdateAndReloadConfig(RereadPgConf reread_pg_conf) EXCLUDES(mtx_);
   Status RegisterFlagChangeNotifications() REQUIRES(mtx_);
   Status RegisterReloadConfigCallback(const void* flag_ptr) REQUIRES(mtx_);
   void DeregisterFlagChangeNotifications() REQUIRES(mtx_);
