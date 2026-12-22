@@ -40,8 +40,8 @@ EXPLAIN (COSTS false) SELECT * FROM t1, t3 WHERE t1.val = t3.val;
 
 -- query type 6
 -- YB: YB plans these joins as batched nested loops.  Where the hints leave
--- the join order open, the order is the one the YB cost model rates
--- cheapest, which differs from upstream's.
+-- the join order open, the planner picks the order that costs least in YB,
+-- which differs from upstream's.
 EXPLAIN (COSTS false) SELECT * FROM t1, t2, t3, t4 WHERE t1.id = t2.id AND t1.id = t3.id AND t1.id = t4.id;
                                   QUERY PLAN                                   
 -------------------------------------------------------------------------------

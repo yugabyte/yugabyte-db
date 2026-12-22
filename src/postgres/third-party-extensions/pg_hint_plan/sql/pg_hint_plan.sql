@@ -122,8 +122,8 @@ EXPLAIN (COSTS false) SELECT * FROM t1, t3 WHERE t1.val = t3.val;
 EXPLAIN (COSTS false) SELECT * FROM t1, t3 WHERE t1.val = t3.val;
 
 -- YB: YB plans these joins as batched nested loops.  Where the hints leave
--- the join order open, the order is the one the YB cost model rates
--- cheapest, which differs from upstream's.
+-- the join order open, the planner picks the order that costs least in YB,
+-- which differs from upstream's.
 /*+MergeJoin(t4 t1 t2 t3)*/
 EXPLAIN (COSTS false) SELECT * FROM t1, t2, t3, t4 WHERE t1.id = t2.id AND t1.id = t3.id AND t1.id = t4.id;
 /*+HashJoin(t3 t4 t1 t2)*/
@@ -134,8 +134,8 @@ EXPLAIN (COSTS false) SELECT * FROM t1, t2, t3, t4 WHERE t1.id = t2.id AND t1.id
 EXPLAIN (COSTS false) SELECT * FROM t1, t2, t3, t4 WHERE t1.id = t2.id AND t1.id = t3.id AND t1.id = t4.id;
 
 -- YB: YB plans these joins as batched nested loops.  Where the hints leave
--- the join order open, the order is the one the YB cost model rates
--- cheapest, which differs from upstream's.
+-- the join order open, the planner picks the order that costs least in YB,
+-- which differs from upstream's.
 /*+Leading( */
 EXPLAIN (COSTS false) SELECT * FROM t1, t2, t3, t4 WHERE t1.id = t2.id AND t1.id = t3.id AND t1.id = t4.id;
 /*+Leading( )*/
@@ -532,8 +532,8 @@ EXPLAIN (COSTS false) SELECT * FROM t1, t2 WHERE t1.id = t2.id;
 
 -- sub query Leading hint test
 -- YB: YB plans these joins as batched nested loops.  Where the hints leave
--- the join order open, the order is the one the YB cost model rates
--- cheapest, which differs from upstream's.
+-- the join order open, the planner picks the order that costs least in YB,
+-- which differs from upstream's.
 SET from_collapse_limit TO 100;
 SET geqo_threshold TO 100;
 EXPLAIN (COSTS false)
@@ -666,8 +666,8 @@ EXPLAIN (COSTS false) SELECT * FROM t1, s0.t1, t2 WHERE public.t1.id = s0.t1.id 
 
 -- identifier length test
 -- YB: YB plans these joins as batched nested loops.  Where the hints leave
--- the join order open, the order is the one the YB cost model rates
--- cheapest, which differs from upstream's.
+-- the join order open, the planner picks the order that costs least in YB,
+-- which differs from upstream's.
 EXPLAIN (COSTS false) SELECT * FROM t1 "123456789012345678901234567890123456789012345678901234567890123" JOIN t2 ON ("123456789012345678901234567890123456789012345678901234567890123".id = t2.id) JOIN t3 ON (t2.id = t3.id);
 /*+
 Leading(123456789012345678901234567890123456789012345678901234567890123 t2 t3)
