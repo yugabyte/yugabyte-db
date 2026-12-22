@@ -133,7 +133,7 @@ SELECT relation::regclass, mode, granted, ybdetails->'blocked_by' AS blocked_by
 
 ## DDL and DDL
 
-In v2026.2.0, YugabyteDB runs schema changes in a database one at a time, even when they change unrelated tables. This is stricter than PostgreSQL, where DDL statements on unrelated tables can run at the same time. This restriction will be removed in a future release.
+YugabyteDB runs schema changes in a database one at a time, even when they change unrelated tables. This is stricter than PostgreSQL, where DDL statements on unrelated tables can run at the same time.
 
 When a second DDL starts while another DDL's transaction is still open, the second waits until the first commits or rolls back, and then runs against the result.
 
