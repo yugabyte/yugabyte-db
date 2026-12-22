@@ -43,6 +43,13 @@ public class YbaApiAction extends Action<YbaApi> {
   private static final String UUID_PATTERN =
       "([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})";
 
+  public static final Pattern CUSTOMER_URL_PATTERN =
+      Pattern.compile(String.format(".*/customers/%s/?.*", UUID_PATTERN));
+  public static final Pattern UNIVERSE_URL_PATTERN =
+      Pattern.compile(String.format(".*/universes/%s/?.*", UUID_PATTERN));
+  public static final Pattern PROVIDER_URL_PATTERN =
+      Pattern.compile(String.format(".*/providers/%s/?.*", UUID_PATTERN));
+
   @Override
   public CompletionStage<Result> call(Request req) {
     processStrictMode();
@@ -126,8 +133,7 @@ public class YbaApiAction extends Action<YbaApi> {
 
   private void validateCustomerRuntimeConfig(String requestPath, String featureRuntimeConfig) {
     UUID customerUUID = null;
-    Pattern customerRegex = Pattern.compile(String.format(".*/customers/%s/?.*", UUID_PATTERN));
-    Matcher customerMatcher = customerRegex.matcher(requestPath);
+    Matcher customerMatcher = CUSTOMER_URL_PATTERN.matcher(requestPath);
     if (customerMatcher.find()) {
       customerUUID = UUID.fromString(customerMatcher.group(1));
     }
@@ -141,8 +147,7 @@ public class YbaApiAction extends Action<YbaApi> {
 
   private void validateUniverseRuntimeConfig(String requestPath, String featureRuntimeConfig) {
     UUID universeUUID = null;
-    Pattern universeRegex = Pattern.compile(String.format(".*/universes/%s/?.*", UUID_PATTERN));
-    Matcher universeMatcher = universeRegex.matcher(requestPath);
+    Matcher universeMatcher = UNIVERSE_URL_PATTERN.matcher(requestPath);
     if (universeMatcher.find()) {
       universeUUID = UUID.fromString(universeMatcher.group(1));
     }
@@ -156,8 +161,7 @@ public class YbaApiAction extends Action<YbaApi> {
 
   private void validateProviderRuntimeConfig(String requestPath, String featureRuntimeConfig) {
     UUID providerUUID = null;
-    Pattern providerRegex = Pattern.compile(String.format(".*/providers/%s/?.*", UUID_PATTERN));
-    Matcher providerMatcher = providerRegex.matcher(requestPath);
+    Matcher providerMatcher = PROVIDER_URL_PATTERN.matcher(requestPath);
     if (providerMatcher.find()) {
       providerUUID = UUID.fromString(providerMatcher.group(1));
     }

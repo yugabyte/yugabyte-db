@@ -2681,7 +2681,7 @@ Refer to [YSQL lease mechanism](../../../architecture/transactions/concurrency-c
 
 {{% tags/wrap %}}
 
-Default: `5 * 60 * 1000` (5 minutes)
+Default: `30 * 1000` (30 seconds)
 {{% /tags/wrap %}}
 
 Specifies base YSQL lease Time-To-Live (TTL). The YB-Master leader uses this value to determine the validity of a YB-TServer's YSQL lease.

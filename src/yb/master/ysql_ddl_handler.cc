@@ -27,6 +27,7 @@
 #include "yb/rpc/scheduler.h"
 
 #include "yb/util/format.h"
+#include "yb/util/scope_exit.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 #include "yb/util/string_util.h"
@@ -877,7 +878,6 @@ Status CatalogManager::IsYsqlDdlVerificationDone(
   bool is_done = false;
   {
     LockGuard lock(ddl_txn_verifier_mutex_);
-    // A publication DDL is done once its record is gone: deleted on commit, or after its undo.
     is_done = !ysql_ddl_txn_verfication_state_map_.contains(req_txn) &&
               !HasPublicationDdlState(req_txn);
   }
@@ -1648,10 +1648,14 @@ Status CatalogManager::HandlePublicationDdlTxnCompletion(
     }
   }
 
+  Status first_error;
   for (const auto& state : states) {
-    RETURN_NOT_OK(ResolvePublicationDdlState(state, committed, epoch));
+    auto s = ResolvePublicationDdlState(state, committed, epoch);
+    if (!s.ok() && first_error.ok()) {
+      first_error = std::move(s);
+    }
   }
-  return Status::OK();
+  return first_error;
 }
 
 Status CatalogManager::ResolvePublicationDdlState(
@@ -1680,15 +1684,30 @@ Status CatalogManager::ResolvePublicationDdlState(
       case SysCdcsdkPublicationDdlStateEntryPB::UNKNOWN:
         return Status::OK();
     }
+    if (!state->TryStartResolvingTxnOutcome()) {
+      TEST_SYNC_POINT("ResolvePublicationDdlState::OutcomeBeingApplied");
+      return STATUS_FORMAT(
+          TryAgain, "The outcome of publication DDL $0 is already being applied", state->id());
+    }
   }
+  // Cleared only on failure (see TryStartResolvingTxnOutcome).
+  auto se_stop_resolving = CancelableScopeExit([&state] { state->StopResolvingTxnOutcome(); });
+  TEST_SYNC_POINT("ResolvePublicationDdlState::AfterOutcomeCheck");
 
   if (!committed) {
-    return MarkPublicationDdlStateAborted(state, epoch);
+    RETURN_NOT_OK(MarkPublicationDdlStateAborted(state, epoch));
+    se_stop_resolving.Cancel();
+    return Status::OK();
   }
-  // The RPC did all the work before PG committed, so only the record is left to delete, which
+  // The RPC set up the added tables before PG committed. Now save the time they were added to the
+  // publication, and the pending cleanups of the dropped tables, then delete the record, which
   // unlocks the publication.
   LOG_WITH_FUNC(INFO) << "Publication DDL " << state->id() << " committed";
-  return DeletePublicationDdlState(state, epoch);
+  RETURN_NOT_OK(SetTimeTablesLastAddedToPublication(*state, epoch));
+  RETURN_NOT_OK(ScheduleCleanupOfPublicationDroppedTables(*state, epoch));
+  RETURN_NOT_OK(DeletePublicationDdlState(state, epoch));
+  se_stop_resolving.Cancel();
+  return Status::OK();
 }
 
 void CatalogManager::ScheduleVerifyPublicationDdl(
