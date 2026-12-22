@@ -35,4 +35,4 @@ Some DDL statements, such as DDLs on a database or tablespace, are disallowed in
 
 ## Concurrent DDL
 
-In v2026.2.0, DDL statements in the same database run one at a time, even when they change unrelated tables. A second DDL waits for the first to finish. This restriction will be removed in a future release. See [DDL and DDL](../../../explore/transactions/ddl-concurrency/#ddl-and-ddl).
+DDL statements in the same database run one at a time, even when they change unrelated tables. A second DDL waits for the first to finish. See [DDL and DDL](../../../explore/transactions/ddl-concurrency/#ddl-and-ddl).

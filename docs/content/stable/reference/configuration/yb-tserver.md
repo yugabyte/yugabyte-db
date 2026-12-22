@@ -2629,7 +2629,7 @@ Default: `true`
 
 Enables table-level locks. Must have the same value as [ysql_yb_ddl_transaction_block_enabled](#ysql-yb-ddl-transaction-block-enabled).
 
-Don't set this flag to false on a running cluster without first setting `disable_global_object_locks` to true on every node with a rolling restart.
+Don't turn off table-level locks on a running cluster without contacting {{% support-general %}}. Turning them off in a single step can leave an index with missing rows.
 
 In versions earlier than v2026.2, the default is `false`.
 
@@ -2652,6 +2652,15 @@ Default: `true`
 {{% /tags/wrap %}}
 
 Enables savepoints in transaction blocks that run DDL. Requires `ysql_yb_ddl_transaction_block_enabled`.
+
+##### --ysql_yb_pg_partman_use_native_txn_ddl_and_locks
+
+{{% tags/wrap %}}
+{{<tags/feature/restart-needed>}}
+Default: `true`
+{{% /tags/wrap %}}
+
+When true, and transactional DDL, table-level locks, and DDL savepoints are all enabled, pg_partman uses them along with advisory locks, so it can create default partitions and run `undo_partition()`. Before you set it to false, move rows out of default partitions and drop them. See [pg_partman](../../../additional-features/pg-extensions/extension-pgpartman/#transactional-ddl-and-locks).
 
 ### Explicit row locking flags
 

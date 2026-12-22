@@ -1371,6 +1371,8 @@ Table-level locks for YSQL provide a mechanism to coordinate concurrent DML and 
 
 Table-level locks are enabled by default in v2026.2 and later, together with [transactional DDL](../transactional-ddl/). The two features are always enabled or disabled together, using the flags [enable_object_locking_for_table_locks](../../../reference/configuration/yb-tserver/#enable-object-locking-for-table-locks) and [ysql_yb_ddl_transaction_block_enabled](../../../reference/configuration/yb-tserver/#ysql-yb-ddl-transaction-block-enabled). Changing either flag requires a restart.
 
+Don't turn off table-level locks on a running cluster without contacting {{% support-general %}}. Turning them off in a single step can leave an index with missing rows.
+
 When you upgrade to v2026.2 from an earlier version, table-level locks take effect after the upgrade is finalized. Until then, DDL statements take no table-level locks.
 
 In versions before v2026.2, both features are disabled by default. To enable them, set both flags to true on every YB-Master and YB-TServer.

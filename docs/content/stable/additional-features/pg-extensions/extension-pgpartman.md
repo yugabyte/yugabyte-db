@@ -214,7 +214,7 @@ When you upgrade to v2026.2 from an earlier version, this behavior takes effect 
 pg_partman has the following limitations in versions before v2026.2, and if you disable transactional DDL, table-level locks, or DDL savepoints, or set the YB-TServer flag `ysql_yb_pg_partman_use_native_txn_ddl_and_locks` to false:
 
 - `create_parent()` doesn't lock the parent table, and doesn't create a default partition.
-- `run_maintenance()` skips partition sets that have a default partition.
+- `run_maintenance()` skips partition sets that have a default partition, and doesn't take an advisory lock, so it doesn't prevent overlapping maintenance runs.
 - `partition_data_time()` and `partition_data_id()` don't move rows out of a default partition.
 - `undo_partition()` fails with an error.
 

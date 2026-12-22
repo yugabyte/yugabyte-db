@@ -21,7 +21,7 @@ YugabyteDB uses table-level locks to coordinate schema changes with running tran
 | [Two transactions that read and write data](#dml-and-dml) | Table-level locks don't make them wait for each other. Conflicts on the same row are handled according to the isolation level. |
 | [A transaction and a schema change on the same table](#dml-and-ddl) | The schema change waits for open transactions that are using the table. Statements that arrive later wait for the schema change, then run against the new schema. |
 | [Two schema changes in the same database](#ddl-and-ddl) | The second waits for the first, even if they change unrelated tables. |
-| Two schema changes in different databases | They don't wait for each other. |
+| Two schema changes in different databases | They run at the same time. They can wait for each other briefly when they commit. |
 
 This behavior relies on [table-level locks](../explicit-locking/#table-level-locks) and [transactional DDL](../transactional-ddl/), which are both enabled by default. If you are upgrading from a version before v2026.2, see [Differences from earlier versions](#differences-from-earlier-versions).
 
@@ -143,12 +143,13 @@ If the second statement no longer makes sense once the first has committed, it f
 ERROR:  column "a" of relation "test" already exists
 ```
 
-Schema changes in different databases don't wait for each other.
+Schema changes in different databases can run at the same time. An open transaction that has run DDL in one database doesn't hold up DDL in another. DDLs can wait for each other briefly when they commit, because catalog changes are committed one at a time across the cluster.
 
 The following statements don't take part in this ordering, and can run alongside other DDLs:
 
 - `CREATE DATABASE`.
-- DDL that doesn't change shared catalog state, such as DDL on temporary tables.
+- DDL on temporary tables.
+- `REFRESH MATERIALIZED VIEW CONCURRENTLY`.
 - DDL replayed during a backup restore or database clone.
 - `ANALYZE` run by the [Auto Analyze](../../../additional-features/auto-analyze/) service. An `ANALYZE` that you run yourself does wait its turn.
 
@@ -175,7 +176,7 @@ Role and privilege changes, such as `CREATE ROLE`, `ALTER ROLE` (including passw
 
 They don't block queries or DML, and transactions that are open when a password or its `VALID UNTIL` time changes continue normally, in every database. A service that rotates passwords on its own schedule can do so while long-running transactions are open.
 
-A role change takes its turn with other DDLs in the database that its session is connected to. It doesn't wait for, or hold up, DDLs in other databases.
+A role change takes its turn with other DDLs in the database that its session is connected to. It doesn't wait for open DDL transactions in other databases, or hold them up.
 
 As in PostgreSQL, if two sessions change the same role at the same time, one of the changes can fail. Retry it.
 
@@ -243,7 +244,7 @@ If your applications or migration tools were built around the earlier behavior, 
 
 ## Limitations
 
-- In v2026.2.0, schema changes in the same database run one at a time. See [DDL and DDL](#ddl-and-ddl).
+- Schema changes in the same database run one at a time. See [DDL and DDL](#ddl-and-ddl).
 
 ## Learn more
 

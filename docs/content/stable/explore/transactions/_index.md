@@ -44,7 +44,7 @@ The following table summarizes the support for transactions across the YSQL and 
 
   {{<index/item
     title="Explicit locking"
-    body="Explicit row-level locking in YSQL."
+    body="Row, table, and advisory locks in YSQL."
     href="explicit-locking/"
     icon="fa-thin fa-lock">}}
 
@@ -53,6 +53,12 @@ The following table summarizes the support for transactions across the YSQL and 
     body="Roll back a DDL statement that runs inside a transaction."
     href="transactional-ddl/"
     icon="fa-thin fa-table">}}
+
+  {{<index/item
+    title="Schema changes and concurrent workloads"
+    body="What waits for what when transactions and schema changes run at the same time."
+    href="ddl-concurrency/"
+    icon="fa-thin fa-hourglass-half">}}
 
   {{<index/item
     title="Faster writes to new tables"
