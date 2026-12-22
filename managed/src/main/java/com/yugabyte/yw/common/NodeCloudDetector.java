@@ -17,6 +17,7 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.time.Duration;
 import java.util.List;
+import java.util.regex.Pattern;
 import javax.inject.Inject;
 import javax.inject.Singleton;
 import lombok.extern.slf4j.Slf4j;
@@ -43,6 +44,7 @@ public class NodeCloudDetector {
   private static final String AWS_INSTANCE_ID_URL = "http://" + METADATA_IP + AWS_INSTANCE_ID_PATH;
   private static final String AWS_IMDSV2_TOKEN_URL =
       "http://" + METADATA_IP + AWS_IMDSV2_TOKEN_PATH;
+  private static final Pattern IMDSV2_TOKEN_PATTERN = Pattern.compile("[A-Za-z0-9._~+/=-]+");
   private static final String OCI_INSTANCE_ID_URL = "http://" + METADATA_IP + "/opc/v2/instance/id";
 
   // GCE resolves metadata.google.internal; the link-local IP is the fallback for a node that
@@ -178,9 +180,10 @@ public class NodeCloudDetector {
     if (token.isEmpty()) {
       return null;
     }
-    // The token is opaque, so refuse anything that would not survive being passed back as a single
-    // shell argument instead of risking a malformed command.
-    if (StringUtils.containsWhitespace(token)) {
+    // The token is passed back inside a command line that reaches the node's shell, and the
+    // transports quote an argument only if it holds a space. Accept only the characters a token is
+    // made of, so nothing in it can be taken as shell syntax.
+    if (!IMDSV2_TOKEN_PATTERN.matcher(token).matches()) {
       log.warn("Ignoring malformed IMDSv2 token from the node");
       return null;
     }

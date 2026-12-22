@@ -3,7 +3,6 @@
 package com.yugabyte.yw.commissioner.tasks.subtasks;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -83,21 +82,30 @@ public class ManageCloudFederationSelectTargetTest {
   }
 
   @Test
-  public void testOnPremNodeOnOciWithoutIdentityDomainIsSkipped() {
+  public void testOciNodeWithoutIdentityDomainFails() {
     String domain = "https://idcs-abc123.identity.oraclecloud.com";
-    assertTrue(
-        ManageCloudFederation.skipsOciNodeWithoutIdentityDomain(
-            CloudType.onprem, CloudType.oci, null));
-    assertFalse(
-        ManageCloudFederation.skipsOciNodeWithoutIdentityDomain(
-            CloudType.onprem, CloudType.oci, domain));
-    // An OCI provider's own nodes are never skipped, and neither is an on-prem node elsewhere.
-    assertFalse(
-        ManageCloudFederation.skipsOciNodeWithoutIdentityDomain(
-            CloudType.oci, CloudType.oci, null));
-    assertFalse(
-        ManageCloudFederation.skipsOciNodeWithoutIdentityDomain(
-            CloudType.onprem, CloudType.aws, null));
+    String message =
+        assertThrows(
+                IllegalStateException.class,
+                () ->
+                    ManageCloudFederation.failIfOciNodeHasNoIdentityDomain(
+                        "node-1", "my-provider", CloudType.oci, GCS, null))
+            .getMessage();
+    assertTrue(message, message.contains("Cloud federation failed on node node-1"));
+    assertTrue(message, message.contains("provider my-provider"));
+    assertTrue(message, message.contains("no OCI identity domain URL"));
+    assertThrows(
+        IllegalStateException.class,
+        () ->
+            ManageCloudFederation.failIfOciNodeHasNoIdentityDomain(
+                "node-1", "my-provider", CloudType.oci, GCS, " "));
+    // Allowed: the URL is set, or the node is not on OCI, or the target is not GCS.
+    ManageCloudFederation.failIfOciNodeHasNoIdentityDomain(
+        "node-1", "my-provider", CloudType.oci, GCS, domain);
+    ManageCloudFederation.failIfOciNodeHasNoIdentityDomain(
+        "node-1", "my-provider", CloudType.aws, GCS, null);
+    ManageCloudFederation.failIfOciNodeHasNoIdentityDomain(
+        "node-1", "my-provider", CloudType.oci, S3, null);
   }
 
   @Test

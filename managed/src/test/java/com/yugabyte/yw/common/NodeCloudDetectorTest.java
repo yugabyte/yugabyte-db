@@ -240,6 +240,41 @@ public class NodeCloudDetectorTest {
     detect(node);
     // The node-agent bash wrapper single-quotes any argument containing a space without escaping
     // it, so no probe argument may contain a quote.
+    assertNoQuotes(node);
+  }
+
+  @Test
+  public void testOciProbeArgumentsAreShellSafe() {
+    // A node that declines GCP and AWS, so the OCI probe runs. Its header has a space, which the
+    // wrapper quotes safely, so only a quote is ruled out.
+    FakeNode node = new FakeNode();
+    node.ociInstanceId = "ocid1.instance.oc1..aaaa";
+    assertEquals(CloudType.oci, detect(node));
+    List<String> ociProbe =
+        node.commands.stream()
+            .filter(c -> c.stream().anyMatch(a -> a.contains("/opc/")))
+            .findFirst()
+            .orElseThrow(() -> new AssertionError("OCI probe was not run"));
+    assertTrue(ociProbe.contains("Authorization:Bearer Oracle"));
+    assertNoQuotes(node);
+  }
+
+  @Test
+  public void testImdsV2TokenWithShellSyntaxIsNotPassedOn() {
+    for (String token : new String[] {"AQAE'token", "AQAE\"token", "AQAE;id", "AQAE$(id)", "A|B"}) {
+      FakeNode node = new FakeNode();
+      node.imdsV2Token = token;
+      node.awsInstanceId = "i-0abc123";
+      node.requireImdsV2 = true;
+      // The token endpoint is AWS-specific, so the node is still AWS, but the token is not used.
+      assertEquals(CloudType.aws, detect(node));
+      assertTrue(
+          "token must not be passed on: " + token,
+          node.commands.stream().flatMap(List::stream).noneMatch(a -> a.contains(token)));
+    }
+  }
+
+  private static void assertNoQuotes(FakeNode node) {
     for (List<String> command : node.commands) {
       for (String arg : command) {
         assertTrue(

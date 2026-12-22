@@ -195,9 +195,23 @@ func (h *ConfigureCloudFederation) dropStaleOciRefresher(
 	return remove(ctx)
 }
 
-// removeOciRefresher stops and removes the refresher, if installed. The units are deleted by the
-// DB user (with sudo at system level), so a root node-agent never unlinks through the user's
-// directories.
+// removeOciToken deletes the identity token the refresher kept fresh. As a DB-user step, like the
+// unit removal, so a root node-agent never unlinks through the user's directories.
+func (h *ConfigureCloudFederation) removeOciToken(ctx context.Context, fedDir string) error {
+	return module.RunShellSteps(ctx, h.username, []struct {
+		Desc string
+		Cmd  string
+	}{
+		{
+			"oci-token-remove-token-file",
+			"rm -f " + shellSingleQuote(filepath.Join(fedDir, ociTokenFileName)),
+		},
+	}, h.logOut)
+}
+
+// removeOciRefresher stops and removes the refresher, if installed. Here the units are deleted by
+// the DB user (with sudo at system level), so a root node-agent never unlinks through the user's
+// directories. DestroyServer removes them like every other unit it registers.
 func (h *ConfigureCloudFederation) removeOciRefresher(ctx context.Context) error {
 	if !h.ociRefresherPresent() {
 		return nil

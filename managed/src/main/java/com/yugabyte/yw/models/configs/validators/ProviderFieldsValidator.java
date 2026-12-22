@@ -163,6 +163,9 @@ public abstract class ProviderFieldsValidator extends BaseBeanValidator {
   /**
    * Setting the OCI identity domain URL declares the gcp audience to be for OCI nodes, which AWS
    * nodes cannot use, so it is refused while the provider backs a node recorded as running on AWS.
+   * A node's cloud is recorded only once federation or a backup check has run on its universe, so
+   * this is not a complete guard: an AWS node not yet recorded is caught later, when federation is
+   * configured on it.
    */
   private void validateOciUrlOnProviderWithAwsNodes(
       Provider provider, @Nullable Provider existingProvider) {
