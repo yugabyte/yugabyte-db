@@ -911,7 +911,7 @@ class UniverseDetail extends Component {
             unmountOnExit={true}
             disabled={isDisabled(currentCustomer.data.features, 'universes.details.overview')}
           >
-            {runtimeConfigEnabled(runtimeConfigs, RuntimeConfigKey.UNIVERSE_OVERVIEW_REDESIGN) ? (
+            {runtimeConfigEnabled(runtimeConfigs, RuntimeConfigKey.ENABLE_MULTI_PROVIDER_UI) ? (
               <UniverseOverviewRedesign
                 universeUUID={universe.currentUniverse.data.universeUUID}
                 universeLbState={universeLbState}

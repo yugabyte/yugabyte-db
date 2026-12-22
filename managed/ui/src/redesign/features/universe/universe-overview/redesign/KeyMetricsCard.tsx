@@ -6,6 +6,7 @@ import { makeStyles } from '@material-ui/core';
 import { mui, YBButton, YBLineChart, YBSelect } from '@yugabyte-ui-library/core';
 import { getQueryMetrics } from '../../../../../actions/graph';
 import RefreshIcon from '../../../../assets/monitoring/refresh.svg';
+import { useFormatDatetime, YBTimeFormats } from '../../../../helpers/DateUtils';
 import { DrillLink, OverviewCard } from './OverviewCard';
 
 const { MenuItem } = mui;
@@ -16,7 +17,7 @@ const PERIODS = [
   { label: 'Last 24 hours', seconds: 24 * 3600 },
   { label: 'Last 7 days', seconds: 7 * 24 * 3600 }
 ];
-const METRICS = ['ysql_server_rpc_per_second', 'ysql_sql_latency', 'cpu_usage', 'disk_usage'];
+const METRICS = ['total_ysql_ycql_ops_per_sec', 'ysql_sql_latency', 'cpu_usage', 'disk_usage'];
 
 const useStyles = makeStyles({
   header: { display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: -44, marginBottom: 0 },
@@ -37,38 +38,41 @@ const useStyles = makeStyles({
 });
 
 type Trace = { name: string; x: number[]; y: (string | number)[] };
-const MAX_POINTS = 60;
-// Averages points into at most MAX_POINTS buckets; the API returns one point per few seconds, which smooths into a squeezed zigzag.
 const toSeries = (traces: Trace[] = []) =>
-  traces.map((t) => {
-    const step = Math.max(1, Math.ceil(t.x.length / MAX_POINTS));
-    const data: [number, number][] = [];
-    for (let i = 0; i < t.x.length; i += step) {
-      const ys = t.y.slice(i, i + step).map(Number).filter((v) => !isNaN(v));
-      if (ys.length) data.push([Number(t.x[i]), ys.reduce((a, b) => a + b, 0) / ys.length]);
-    }
-    return { name: t.name, data };
-  });
+  traces.map((t) => ({
+    name: t.name,
+    data: t.x.map((x, i) => [Number(x), Number(t.y[i])] as [number, number]).filter(([, y]) => !isNaN(y))
+  }));
 const fmt = (v: number) => (Math.abs(v) >= 100 ? Math.round(v) : Math.round(v * 100) / 100).toLocaleString();
 const fmtAxis = (v: number) => (Math.abs(v) < 1 ? Math.round(v * 10) / 10 : Math.round(v)).toLocaleString();
+// Plotly-style k/M/B tick abbreviations, as on the old overview's latency chart.
+const fmtAxisCompact = (v: number) => {
+  const a = Math.abs(v);
+  const [d, u] = a >= 1e9 ? [1e9, 'B'] : a >= 1e6 ? [1e6, 'M'] : a >= 1e3 ? [1e3, 'k'] : [1, ''];
+  return u ? `${Number((v / d).toFixed(1))}${u}` : fmtAxis(v);
+};
 const last = (t?: Trace) => (t?.y?.length ? Number(t.y[t.y.length - 1]) : undefined);
 
-export const KeyMetricsCard: FC<{ universeUUID: string; nodePrefix?: string }> = ({
+export const KeyMetricsCard: FC<{ universeUUID: string; nodePrefix?: string; tserverOnly?: boolean }> = ({
   universeUUID,
-  nodePrefix
+  nodePrefix,
+  tserverOnly
 }) => {
   const classes = useStyles();
   const [period, setPeriod] = useState(0);
+  const formatDatetime = useFormatDatetime();
 
   const { data, refetch, isFetching } = useQuery(
-    ['overviewKeyMetrics', nodePrefix, period],
+    ['overviewKeyMetrics', nodePrefix, period, tserverOnly],
     () => {
       const end = Math.floor(Date.now() / 1000);
       return getQueryMetrics({
         start: end - PERIODS[period].seconds,
         end,
         nodePrefix,
-        metrics: METRICS
+        metrics: METRICS,
+        // Dedicated-node universes: the old overview queries tserver metrics only.
+        ...(tserverOnly && { serverType: 'TSERVER' })
       });
     },
     { enabled: !!nodePrefix, refetchInterval: 10_000 }
@@ -82,9 +86,9 @@ export const KeyMetricsCard: FC<{ universeUUID: string; nodePrefix?: string }> =
   const used = usedS ?? (size !== undefined && free !== undefined ? size - free : undefined);
   const usedPct = used !== undefined && size ? Math.round((used / size) * 100) : 0;
 
-  const lineChart = (metric: string, title: string, yAxisMinMaxOnly = true, yAxisMax?: number) => (
+  const lineChart = (metric: string, title: string, yAxisMinMaxOnly = true, yAxisMax?: number, yFmt = fmtAxisCompact) => (
     <div className={classes.chart}>
-      <YBLineChart title={title} series={toSeries(traces(metric))} yAxisMinMaxOnly={yAxisMinMaxOnly} yAxisMax={yAxisMax} hideXAxisLabels yAxisFormatter={fmtAxis} tooltipValueFormatter={fmt} height={200} />
+      <YBLineChart title={title} series={toSeries(traces(metric))} yAxisMinMaxOnly={yAxisMinMaxOnly} yAxisMax={yAxisMax} hideXAxisLabels yAxisFormatter={yFmt} tooltipValueFormatter={fmt} tooltipDateFormatter={(v) => formatDatetime(v, YBTimeFormats.YB_LONG_DATETIME)} height={200} />
     </div>
   );
 
@@ -117,7 +121,7 @@ export const KeyMetricsCard: FC<{ universeUUID: string; nodePrefix?: string }> =
         <div className={classes.group}>
           <div className={classes.groupTitle}>Workload</div>
           <div className={classes.charts}>
-            {lineChart('ysql_server_rpc_per_second', 'Operations/Sec')}
+            {lineChart('total_ysql_ycql_ops_per_sec', 'Operations/Sec')}
             {lineChart('ysql_sql_latency', 'Average Latency (ms)')}
           </div>
         </div>

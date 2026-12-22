@@ -7,6 +7,7 @@ import { InfraSummaryCard } from './redesign/InfraSummaryCard';
 import { HealthCheckCard } from './redesign/HealthCheckCard';
 import { InstanceConfigCard } from './redesign/InstanceConfigCard';
 import { KeyMetricsCard } from './redesign/KeyMetricsCard';
+import { getPrimaryCluster, isDedicated, isKubernetes } from './redesign/utils';
 import { TopSqlCard } from './redesign/TopSqlCard';
 import { PlacementMapCard } from './redesign/PlacementMapCard';
 
@@ -26,6 +27,7 @@ export const UniverseOverviewRedesign: FC<Props> = ({ universeUUID, universeLbSt
   const { data: universe } = useGetUniverse(universeUUID);
 
   if (!universe) return null;
+  const primary = getPrimaryCluster(universe);
 
   return (
     <div className={classes.root}>
@@ -34,7 +36,11 @@ export const UniverseOverviewRedesign: FC<Props> = ({ universeUUID, universeLbSt
         <HealthCheckCard universeUUID={universeUUID} healthCheck={healthCheck} lbState={universeLbState?.data} />
         <InstanceConfigCard universe={universe} />
       </div>
-      <KeyMetricsCard universeUUID={universeUUID} nodePrefix={universe.info?.node_prefix} />
+      <KeyMetricsCard
+        universeUUID={universeUUID}
+        nodePrefix={universe.info?.node_prefix}
+        tserverOnly={isDedicated(primary) && !isKubernetes(primary)}
+      />
       <div className={classes.row}>
         <TopSqlCard universeUUID={universeUUID} />
         <PlacementMapCard universe={universe} />
