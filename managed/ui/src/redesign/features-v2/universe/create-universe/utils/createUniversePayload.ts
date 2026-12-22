@@ -22,6 +22,7 @@ import {
   DEFAULT_CONNECTION_POOLING_PORTS,
   shouldKeepCustomInternalYsqlPort
 } from '../helpers/syncConnectionPoolingPorts';
+import { instanceTagsToObject } from './instanceTags';
 import { DEFAULT_COMMUNICATION_PORTS } from '../helpers/constants';
 
 export const getCreateEITPayload = (
@@ -263,13 +264,8 @@ export const mapCreateUniversePayload = (
           },
           // Tags are only editable for cloud vendors; drop any left over from a provider switch.
           ...(isCloudVendorCloudType(providerType) && {
-            instance_tags: otherAdvancedSettings?.instanceTags.reduce(
-              (acc, tag) => {
-                if (tag.name && tag.value) acc[tag.name] = tag.value;
-                return acc;
-              },
-              {} as Record<string, string>
-            )
+            instance_tags:
+              otherAdvancedSettings && instanceTagsToObject(otherAdvancedSettings.instanceTags)
           }),
           networking_spec: {
             enable_lb: false,
