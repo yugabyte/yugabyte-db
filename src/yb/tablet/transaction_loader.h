@@ -40,7 +40,7 @@ class TransactionStatusResolver;
 struct TransactionalBatchData;
 
 using ApplyStatesMap = std::unordered_map<
-    TransactionId, docdb::ApplyStateWithCommitInfo, TransactionIdHash>;
+    TransactionId, docdb::PendingApplyState, TransactionIdHash>;
 
 class TransactionLoaderContext {
  public:
@@ -52,7 +52,7 @@ class TransactionLoaderContext {
       TransactionMetadata&& metadata,
       TransactionalBatchData&& last_batch_data,
       OneWayBitmap&& replicated_batches,
-      const docdb::ApplyStateWithCommitInfo* pending_apply,
+      const docdb::PendingApplyState* pending_apply,
       HybridTime first_write_ht) = 0;
   virtual void LoadFinished(Status load_status) = 0;
   virtual HybridTime MinReplayTxnFirstWriteTime() = 0;
@@ -101,17 +101,17 @@ class TransactionLoader {
   Status WaitLoaded(const TransactionIdApplyOpIdMap& txns);
   Status WaitAllLoaded(CoarseTimePoint deadline = CoarseTimePoint::max());
 
-  std::optional<docdb::ApplyStateWithCommitInfo> GetPendingApply(const TransactionId& id) const
+  std::optional<docdb::PendingApplyState> GetPendingApply(const TransactionId& id) const
       EXCLUDES(pending_applies_mtx_);
 
   // Like GetPendingApply, but also removes it, so LoadFinished does not start it.
   // Must be called after loading completed, otherwise the apply may not be loaded yet.
-  std::optional<docdb::ApplyStateWithCommitInfo> TakePendingApply(const TransactionId& id)
+  std::optional<docdb::PendingApplyState> TakePendingApply(const TransactionId& id)
       EXCLUDES(pending_applies_mtx_);
 
   // Adds an apply replayed from WAL, so LoadFinished starts it together with the loaded ones.
   // Must be called before LoadFinished takes pending applies.
-  void AddPendingApply(const TransactionId& id, const docdb::ApplyStateWithCommitInfo& apply)
+  void AddPendingApply(const TransactionId& id, const docdb::PendingApplyState& apply)
       EXCLUDES(pending_applies_mtx_);
 
   void StartShutdown() EXCLUDES(mutex_);

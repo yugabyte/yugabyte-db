@@ -78,11 +78,14 @@ struct TransactionApplyData {
   bool sealed = false;
   TabletId status_tablet = {};
 
-  // TODO(vector_index): May need a rework once large transactions are supported for vector indexes:
-  // ApplyIntentsTask would carry this set to the later chunks across vector index list changes,
-  // and StorageSet addresses vector indexes by position. See the TODO in docdb::StorageSet.
-  // Applies resumed after a restart do not keep it, they use StorageSet::All().
+  // The storages the first batch of the apply goes to. Positional, see docdb::StorageSet, so it is
+  // valid only for the first batch: an apply in several batches either applies to all storages or
+  // carries resume_states.
   docdb::StorageSet apply_to_storages = docdb::StorageSet::All();
+
+  // When set, the storages the apply goes to and where each of them starts, instead of
+  // apply_to_storages.
+  docdb::ApplyResumeStatesPtr resume_states = nullptr;
 
   // Owned by running transaction if non-null.
   const docdb::ApplyTransactionState* apply_state = nullptr;

@@ -31,6 +31,7 @@
 #include "yb/docdb/docdb_util.h"
 #include "yb/docdb/intent_aware_iterator.h"
 #include "yb/docdb/key_bounds.h"
+#include "yb/docdb/storage_set.h"
 
 #include "yb/dockv/doc_key.h"
 #include "yb/dockv/doc_vector_id.h"
@@ -532,8 +533,8 @@ Status TabletVectorIndexes::PrepareAddIndex(
   return docdb::DeleteVectorIndexStorage(env(), storage_dir);
 }
 
-// TODO(vector_index): Can insert in front of existing indexes and so shift their positions, which
-// docdb::StorageSet uses to address them. See the TODO there.
+// Can insert in front of existing indexes and so shift their positions, which docdb::StorageSet
+// uses to address them.
 void InsertVectorIndex(docdb::DocVectorIndexes& indexes, const docdb::DocVectorIndexPtr& index) {
   auto it = std::upper_bound(
       indexes.begin(), indexes.end(), index, [](const auto& lhs, const auto& rhs) {
@@ -1522,6 +1523,24 @@ uint64_t TabletVectorIndexes::MaxPersistedSplitGeneration() const {
   return result;
 }
 
+docdb::ApplyResumeStatesPtr TabletVectorIndexes::ResumeStatesFromStorages(
+    const docdb::StorageSet& storages, const SubtxnSet& aborted) const {
+  auto result = std::make_shared<docdb::ApplyResumeStates>();
+  const docdb::ApplyTransactionState from_beginning {
+      .key = {}, .write_id = 0, .aborted = aborted };
+  if (storages.TestRegularDB()) {
+    result->regular = from_beginning;
+  }
+  if (auto vector_indexes = List()) {
+    for (size_t i = 0; i != vector_indexes->size(); ++i) {
+      if (storages.TestVectorIndex(i)) {
+        result->vector_indexes.emplace((*vector_indexes)[i]->table_id(), from_beginning);
+      }
+    }
+  }
+  return result;
+}
+
 bool TabletVectorIndexes::ParentDataCompacted() const {
   if (TEST_vector_index_force_parent_data_not_compacted) {
     return false;
@@ -1613,8 +1632,7 @@ void TabletVectorIndexes::FillMinSchemaVersion(
   }
 }
 
-// TODO(vector_index): Shifts the positions of the later indexes, which docdb::StorageSet uses to
-// address them. See the TODO there.
+// Shifts the positions of the later indexes, which docdb::StorageSet uses to address them.
 docdb::DocVectorIndexPtr TabletVectorIndexes::RemoveTableFromList(const TableId& table_id) {
   if (!vector_indexes_list_) {
     return nullptr;

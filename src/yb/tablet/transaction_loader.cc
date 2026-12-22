@@ -234,7 +234,8 @@ class TransactionLoader::Executor {
 
         FillMissingApplyOpId(*txn_id, state.get_ptr());
 
-        auto it = loader_.pending_applies_.emplace(*txn_id, *state).first;
+        auto it = loader_.pending_applies_.emplace(
+            *txn_id, docdb::PendingApplyState { *state, nullptr }).first;
 
         VLOG_WITH_PREFIX(4) << "Loaded pending apply for " << *txn_id << ": "
                             << it->second.ToString();
@@ -515,7 +516,7 @@ Status TransactionLoader::WaitAllLoaded(CoarseTimePoint deadline) {
   return WaitLoaded(TransactionId::Max(), deadline);
 }
 
-std::optional<docdb::ApplyStateWithCommitInfo> TransactionLoader::GetPendingApply(
+std::optional<docdb::PendingApplyState> TransactionLoader::GetPendingApply(
     const TransactionId& id) const {
   if (pending_applies_removed_.load(std::memory_order_acquire)) {
     return std::nullopt;
@@ -528,7 +529,7 @@ std::optional<docdb::ApplyStateWithCommitInfo> TransactionLoader::GetPendingAppl
   return it->second;
 }
 
-std::optional<docdb::ApplyStateWithCommitInfo> TransactionLoader::TakePendingApply(
+std::optional<docdb::PendingApplyState> TransactionLoader::TakePendingApply(
     const TransactionId& id) {
   DCHECK_EQ(state_.load(std::memory_order_acquire), TransactionLoaderState::kCompleted);
   if (pending_applies_removed_.load(std::memory_order_acquire)) {
@@ -543,7 +544,7 @@ std::optional<docdb::ApplyStateWithCommitInfo> TransactionLoader::TakePendingApp
 }
 
 void TransactionLoader::AddPendingApply(
-    const TransactionId& id, const docdb::ApplyStateWithCommitInfo& apply) {
+    const TransactionId& id, const docdb::PendingApplyState& apply) {
   LOG_IF(DFATAL, pending_applies_removed_.load(std::memory_order_acquire))
       << "Pending apply added after pending applies were taken: " << id;
   std::lock_guard lock(pending_applies_mtx_);

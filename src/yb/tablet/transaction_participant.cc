@@ -222,12 +222,13 @@ namespace {
 YB_STRONGLY_TYPED_BOOL(PostApplyCleanup);
 
 TransactionApplyData PendingApplyData(
-    const TransactionId& id, const docdb::ApplyStateWithCommitInfo& apply) {
+    const TransactionId& id, const docdb::PendingApplyState& apply) {
   return TransactionApplyData {
     .transaction_id = id,
     .op_id = apply.apply_op_id,
     .commit_ht = apply.commit_ht,
     .log_ht = apply.log_ht,
+    .resume_states = apply.storages,
   };
 }
 
@@ -274,7 +275,7 @@ const std::string kParentMemTrackerId = "Transactions";
 std::string TransactionApplyData::ToString() const {
   return YB_STRUCT_TO_STRING(
       leader_term, transaction_id, aborted, op_id, commit_ht, log_ht, sealed, status_tablet,
-      apply_state);
+      apply_to_storages, resume_states, apply_state);
 }
 
 void UpdateHistoricalMaxOpId(std::atomic<OpId>* historical_max_op_id, OpId const& op_id) {
@@ -1012,11 +1013,22 @@ class TransactionParticipant::Impl
     return Status::OK();
   }
 
-  Status ProcessApply(const TransactionApplyData& data) {
+  Status ProcessApply(const TransactionApplyData& input_data) {
     if (PREDICT_FALSE(FLAGS_TEST_skip_process_apply)) {
       return Status::OK();
     }
-    VLOG_WITH_PREFIX(2) << "Apply: " << data.ToString();
+    VLOG_WITH_PREFIX(2) << "Apply: " << input_data.ToString();
+
+    // Bootstrap applies some of the storages. A positional set does not survive vector index list
+    // changes, while a large transaction is applied in several batches, see docdb::StorageSet.
+    std::optional<TransactionApplyData> resolved_data;
+    if (!input_data.resume_states && !input_data.apply_to_storages.IsAll() &&
+        input_data.apply_to_storages.Any()) {
+      resolved_data = input_data;
+      resolved_data->resume_states = applier_.ResumeStatesFromStorages(
+          input_data.apply_to_storages, input_data.aborted);
+    }
+    const auto& data = resolved_data ? *resolved_data : input_data;
 
     RETURN_NOT_OK(loader_.WaitLoaded(data.transaction_id));
 
@@ -1125,11 +1137,14 @@ class TransactionParticipant::Impl
         // and let LoadFinished start it after Start(), together with applies loaded from
         // regular DB.
         lock_and_iterator.transaction().SetApplyData(apply_state);
-        loader_.AddPendingApply(data.transaction_id, docdb::ApplyStateWithCommitInfo {
-          .state = apply_state,
-          .commit_ht = data.commit_ht,
-          .apply_op_id = data.op_id,
-          .log_ht = data.log_ht,
+        loader_.AddPendingApply(data.transaction_id, docdb::PendingApplyState {
+          docdb::ApplyStateWithCommitInfo {
+            .state = apply_state,
+            .commit_ht = data.commit_ht,
+            .apply_op_id = data.op_id,
+            .log_ht = data.log_ht,
+          },
+          data.resume_states,
         });
       }
     } else if (applying_txn) {
@@ -1550,7 +1565,7 @@ class TransactionParticipant::Impl
     RETURN_NOT_OK(loader_.WaitAllLoaded());
     // The apply is set during bootstrap, when its task is run here, because the strand is not used
     // until Start.
-    std::vector<std::pair<RunningTransactionPtr, std::optional<docdb::ApplyStateWithCommitInfo>>>
+    std::vector<std::pair<RunningTransactionPtr, std::optional<docdb::PendingApplyState>>>
         pending;
     {
       std::lock_guard lock(mutex_);
@@ -1558,7 +1573,7 @@ class TransactionParticipant::Impl
         if (!IsApplyingAtOrBefore(*txn, commit_ht)) {
           continue;
         }
-        std::optional<docdb::ApplyStateWithCommitInfo> apply;
+        std::optional<docdb::PendingApplyState> apply;
         if (!started_) {
           apply = loader_.TakePendingApply(txn->id());
           RSTATUS_DCHECK(
@@ -2402,7 +2417,7 @@ class TransactionParticipant::Impl
       TransactionMetadata&& metadata,
       TransactionalBatchData&& last_batch_data,
       OneWayBitmap&& replicated_batches,
-      const docdb::ApplyStateWithCommitInfo* pending_apply,
+      const docdb::PendingApplyState* pending_apply,
       HybridTime first_write_ht) override {
     auto replay_write_time = MinReplayTxnFirstWriteTime();
     if (first_write_ht && replay_write_time && first_write_ht < replay_write_time) {
