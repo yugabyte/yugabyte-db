@@ -236,10 +236,10 @@ The v2026.2 behavior starts only after the upgrade is finalized. Until then, all
 
 If your applications or migration tools were built around the earlier behavior, review the following:
 
-- **Schema changes on a busy table.** A DDL waits for open transactions instead of running immediately. Set `lock_timeout` in migration sessions, as described in [Avoid long waits](#avoid-long-waits).
-- **Retries.** Keep your existing retry logic. A waiting statement can fail on a lock timeout or a deadlock.
-- **Parallel migrations in one database.** Overlapping DDLs wait for each other, so running them in parallel gains no time.
-- **DDL inside a transaction block.** A migration tool that wraps DDL in `BEGIN` ... `COMMIT` gets atomic behavior. If it relied on each DDL committing immediately, review it.
+- Schema changes on a busy table: a DDL waits for open transactions instead of running immediately. Set `lock_timeout` in migration sessions, as described in [Avoid long waits](#avoid-long-waits).
+- Retries: keep your existing retry logic. A waiting statement can fail on a lock timeout or a deadlock.
+- Parallel migrations in one database: overlapping DDLs wait for each other, so running them in parallel gains no time.
+- DDL inside a transaction block: a migration tool that wraps DDL in `BEGIN` ... `COMMIT` gets atomic behavior. If it relied on each DDL committing immediately, review it.
 
 ## Limitations
 

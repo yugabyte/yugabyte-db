@@ -61,7 +61,7 @@ For details, see [DML and DDL](../../explore/transactions/ddl-concurrency/#dml-a
 
 ## Concurrent DDL during a DDL operation
 
-Run DDL statements in the same database sequentially, for example from a single migration job. In v2026.2.0, YugabyteDB runs them one at a time even when they change unrelated tables, so running them in parallel gains no time, and a long-running DDL such as a large `CREATE INDEX` delays the DDL behind it. This restriction will be removed in a future release.
+Run DDL statements in the same database sequentially, for example from a single migration job. YugabyteDB runs them one at a time even when they change unrelated tables, so running them in parallel gains no time, and a long-running DDL such as a large `CREATE INDEX` delays the DDL behind it.
 
 You can run DDL statements in different databases concurrently. The exception is DDL on objects shared by all databases, such as roles and tablespaces: run these sequentially.
 

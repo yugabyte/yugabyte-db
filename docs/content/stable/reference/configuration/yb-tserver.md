@@ -2629,6 +2629,8 @@ Default: `true`
 
 Enables table-level locks. Must have the same value as [ysql_yb_ddl_transaction_block_enabled](#ysql-yb-ddl-transaction-block-enabled).
 
+Don't set this flag to false on a running cluster without first setting `disable_global_object_locks` to true on every node with a rolling restart.
+
 In versions earlier than v2026.2, the default is `false`.
 
 ##### --ysql_yb_ddl_transaction_block_enabled

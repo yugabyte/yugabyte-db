@@ -29,7 +29,7 @@ In versions before v2026.2, transactional DDL is disabled by default. To enable 
 
 All DDLs supported in YugabyteDB provide the same rollback capabilities as PostgreSQL. These include DDLs on tables, indexes, roles, and materialized views.
 
-You can use [savepoints](../../../explore/ysql-language-features/advanced-features/savepoints/) in a transaction block that runs DDL. `ROLLBACK TO SAVEPOINT` undoes the DDL statements that ran after the savepoint.
+In v2026.2 and later, you can use [savepoints](../../../explore/ysql-language-features/advanced-features/savepoints/) in a transaction block that runs DDL. `ROLLBACK TO SAVEPOINT` undoes the DDL statements that ran after the savepoint.
 
 Some DDL statements, such as DDLs on a database or tablespace, are disallowed in a transaction block in PostgreSQL, and are also disallowed in YugabyteDB.
 
