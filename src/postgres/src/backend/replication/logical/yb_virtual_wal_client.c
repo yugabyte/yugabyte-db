@@ -464,10 +464,15 @@ YBCRemoveTablesWithoutPrimaryKeyIfNotAllowedBySlot(List **tables)
 		Assert(RelationIsValid(rel));
 
 		/*
-		 * The catalog is read at a historical time, so the table's DocDB table
-		 * may have been dropped since, e.g. by a later rewrite. One that was in
-		 * the stream is kept hidden and is found here. One that is gone was
-		 * never in the stream, so there is nothing to stream from it.
+		 * The below YBGetTablePrimaryKeyBms call reads DocDB table schema via
+		 * YBCPgGetTableDesc. The DocDB table is not guaranteed to be here since
+		 * we are reading the publication tables in a historical context while
+		 * the DocDB schema is real-time. A later drop / rewrite could delete the
+		 * DocDB table.
+		 *
+		 * Note that the drop can only happen if the table wasn't added in the
+		 * stream metadata, it'll be hidden otherwise. So we can skip such
+		 * tables here safely.
 		 */
 		HandleYBStatusIgnoreNotFound(YBCPgGetTableDesc(YBCGetDatabaseOid(rel),
 													   YbGetRelfileNodeId(rel),

@@ -2147,9 +2147,8 @@ CDCSDKVirtualWAL::PubRefreshTrigger CDCSDKVirtualWAL::DeterminePubRefreshFromMas
       return PubRefreshTrigger::kTableCreated;
     }
 
-    // The table list is read in the middle of the transaction, once the walsender can open the new
-    // table: after its last pg_attribute row. If that refresh leaves the table out for want of a
-    // primary key, the list is read again after the table's first index.
+    // A new table refreshes the table list at its last pg_attribute row, and again at its first
+    // index if it isn't polled by then.
     auto oid = GetPgCatalogUint32Column(record->row_message(), "oid", true /* use_new_tuple */);
     auto relfilenode =
         GetPgCatalogUint32Column(record->row_message(), "relfilenode", true /* use_new_tuple */);
@@ -2251,8 +2250,7 @@ std::optional<uint32_t> CDCSDKVirtualWAL::GetLastAttributeInsertRelId(
   if (row_message.op() != RowMessage_Op_INSERT) {
     return std::nullopt;
   }
-  // heap_create_with_catalog() inserts the user columns, then the system columns ending with
-  // ybctid.
+  // Here, we assume that the ybctid column is inserted after the insertion of user columns.
   auto attnum = GetPgCatalogInt16Column(row_message, "attnum", true /* use_new_tuple */);
   if (!attnum || *attnum != std::to_underlying(PgSystemAttrNum::kPGInternalYBTupleId)) {
     return std::nullopt;
@@ -2263,8 +2261,6 @@ std::optional<uint32_t> CDCSDKVirtualWAL::GetLastAttributeInsertRelId(
 bool CDCSDKVirtualWAL::IsFirstIndexOfUnpolledTableBeingCreated(
     const CDCSDKProtoRecordPB& record) {
   const auto& row_message = record.row_message();
-  // index_create() inserts the pg_index row, then sets relhasindex on the table's pg_class row.
-  // The primary key is the first index of a new table.
   auto oid = GetPgCatalogUint32Column(row_message, "oid", true /* use_new_tuple */);
   if (!oid || !tables_being_created_.contains(*oid) ||
       !GetPgCatalogBoolColumn(row_message, "relhasindex", true /* use_new_tuple */)
@@ -2276,9 +2272,8 @@ bool CDCSDKVirtualWAL::IsFirstIndexOfUnpolledTableBeingCreated(
 }
 
 bool CDCSDKVirtualWAL::IsSwapIntoTableNotPolled(const CDCSDKProtoRecordPB& record) {
-  // A rewrite of a polled table is found by CheckForTableRewriteOrDrop. One that isn't polled,
-  // e.g. a table that gets a primary key on a slot that leaves out tables without one, is found by
-  // the table taking the relfilenode of its rewrite's transient relation.
+  // A rewrite of a polled table is found by CheckForTableRewriteOrDrop. One that isn't polled is
+  // found by the table taking the relfilenode of its rewrite's transient relation.
   const auto& row_message = record.row_message();
   auto oid = GetPgCatalogUint32Column(row_message, "oid", true /* use_new_tuple */);
   auto relfilenode = GetPgCatalogUint32Column(row_message, "relfilenode", true /* use_new_tuple */);

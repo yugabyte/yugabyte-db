@@ -233,8 +233,8 @@ class CDCSDKVirtualWAL {
     kPublicationUpdated,
     // A relation created under a FOR ALL TABLES publication.
     kTableCreated,
-    // As above, for a table that kTableCreated left out, refreshed once its primary key is
-    // written. ADD PRIMARY KEY without a rewrite copies the rows into its new table before that.
+    // As above, for a new table still not polled when its first index is written. ADD PRIMARY KEY
+    // without a rewrite copies the rows into its new table before that.
     kTableCreatedAtPrimaryKey,
     kTableRewritten,
     kTableDropped,
@@ -247,8 +247,7 @@ class CDCSDKVirtualWAL {
   // oid.
   std::optional<uint32_t> GetLastAttributeInsertRelId(const CDCSDKProtoRecordPB& record) const;
 
-  // Whether the record sets relhasindex on a new table that isn't polled, i.e. one that
-  // kTableCreated left out for want of a primary key.
+  // Whether the record sets relhasindex on a new table that isn't polled.
   bool IsFirstIndexOfUnpolledTableBeingCreated(const CDCSDKProtoRecordPB& record);
 
   // Whether the record makes a table that isn't polled take the relfilenode of its rewrite's
