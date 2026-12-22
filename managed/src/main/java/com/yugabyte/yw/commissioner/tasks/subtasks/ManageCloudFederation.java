@@ -166,9 +166,9 @@ public class ManageCloudFederation extends NodeTaskBase {
   }
 
   /**
-   * An OCI node reaches GCS with a token its identity domain issues, so it cannot be set up without
-   * that domain's URL. Failing here, not skipping, tells the user at setup instead of at the first
-   * backup.
+   * An OCI node gets its credentials, for any target cloud, from a token its identity domain
+   * issues, so it cannot be set up without that domain's URL. Failing here, not skipping, tells the
+   * user at setup instead of at the first backup.
    */
   static void failIfOciNodeHasNoIdentityDomain(
       String nodeName,
@@ -176,18 +176,16 @@ public class ManageCloudFederation extends NodeTaskBase {
       @Nullable CloudType sourceCloud,
       CrossCloudFederationTarget target,
       @Nullable String identityDomainUrl) {
-    if (sourceCloud == CloudType.oci
-        && target.targetCloud == CloudType.gcp
-        && StringUtils.isBlank(identityDomainUrl)) {
+    if (sourceCloud == CloudType.oci && StringUtils.isBlank(identityDomainUrl)) {
       throw new IllegalStateException(
           String.format(
-              "Cloud federation failed on node %s: it runs on OCI and provider %s federates to GCS,"
-                  + " but the provider has no OCI identity domain URL, which an OCI node needs to"
-                  + " get its credentials. Set the identity domain URL on the provider (if a"
-                  + " universe using the provider is already federated, disable federated IAM on it"
-                  + " first and enable it again afterwards), or put the OCI nodes under a provider"
-                  + " of their own, then retry.",
-              nodeName, providerName));
+              "Cloud federation failed on node %s: it runs on OCI and provider %s has no OCI"
+                  + " identity domain URL, which an OCI node needs to get the credentials for its"
+                  + " %s target. Set the identity domain URL on the provider (if a universe using"
+                  + " the provider is already federated, disable federated IAM on it first and"
+                  + " enable it again afterwards), or put the OCI nodes under a provider of their"
+                  + " own, then retry.",
+              nodeName, providerName, target.targetCloud));
     }
   }
 
@@ -278,7 +276,9 @@ public class ManageCloudFederation extends NodeTaskBase {
       return null;
     }
     if (reachable.size() > 1) {
-      // The node holds one set of federation artifacts; fail rather than silently pick one.
+      // The node-agent configures one target per node, so a node that can reach several cannot be
+      // set up for all of them; fail rather than silently pick one. No source cloud reaches more
+      // than one target yet.
       throw new IllegalStateException(
           String.format(
               "Node %s runs on %s and its provider has more than one federated target it can use"

@@ -99,13 +99,19 @@ public class ManageCloudFederationSelectTargetTest {
         () ->
             ManageCloudFederation.failIfOciNodeHasNoIdentityDomain(
                 "node-1", "my-provider", CloudType.oci, GCS, " "));
-    // Allowed: the URL is set, or the node is not on OCI, or the target is not GCS.
+    // The URL is needed by an OCI node whatever its target is.
+    assertThrows(
+        IllegalStateException.class,
+        () ->
+            ManageCloudFederation.failIfOciNodeHasNoIdentityDomain(
+                "node-1", "my-provider", CloudType.oci, S3, null));
+    // Allowed: the URL is set, or the node is not on OCI.
     ManageCloudFederation.failIfOciNodeHasNoIdentityDomain(
         "node-1", "my-provider", CloudType.oci, GCS, domain);
     ManageCloudFederation.failIfOciNodeHasNoIdentityDomain(
-        "node-1", "my-provider", CloudType.aws, GCS, null);
+        "node-1", "my-provider", CloudType.oci, S3, domain);
     ManageCloudFederation.failIfOciNodeHasNoIdentityDomain(
-        "node-1", "my-provider", CloudType.oci, S3, null);
+        "node-1", "my-provider", CloudType.aws, GCS, null);
   }
 
   @Test
