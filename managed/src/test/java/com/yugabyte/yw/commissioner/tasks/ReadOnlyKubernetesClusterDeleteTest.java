@@ -11,9 +11,12 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -173,6 +176,36 @@ public class ReadOnlyKubernetesClusterDeleteTest extends CommissionerBaseTest {
     verify(mockKubernetesManager, times(1)).deleteStorage(any(), any(), any(), any());
     verify(mockKubernetesManager, times(1)).deletePodDisruptionBudget(any());
     verify(mockKubernetesManager, times(1)).createPodDisruptionBudget(any());
+    // The primary cluster uses the namespace.
+    verify(mockKubernetesManager, never()).deleteNamespaceIfUnused(any(), any(), any());
+    verify(mockKubernetesManager, never()).deleteNamespace(any(), any());
+    assertReadReplicaDeleted();
+  }
+
+  @Test
+  public void testClusterDeleteDeletesUnusedNamespaceInItsOwnK8sCluster() throws Exception {
+    // A legacy provider ignores the zone config when the provider has a kubeconfig.
+    kubernetesProvider.getDetails().getCloudInfo().getKubernetes().setLegacyK8sProvider(false);
+    kubernetesProvider.save();
+    Region region = Region.getByCode(kubernetesProvider, "region-1");
+    AvailabilityZone az2 =
+        AvailabilityZone.createOrThrow(region, "az-2", "PlacementAZ 2", "subnet-2");
+    az2.updateConfig(ImmutableMap.of("KUBECONFIG", "test-2"));
+    az2.save();
+    PlacementInfo rrPlacement = new PlacementInfo();
+    PlacementInfoUtil.addPlacementZone(az2.getUuid(), rrPlacement, 1, 1, true);
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        u -> u.getUniverseDetails().getReadOnlyClusters().get(0).placementInfo = rrPlacement);
+    TaskInfo taskInfo = waitForTask(submitTask(taskParams()));
+    assertEquals(Success, taskInfo.getTaskState());
+    verify(mockKubernetesManager, times(1)).deleteNamespaceIfUnused(any(), any(), any());
+    verify(mockKubernetesManager, times(1))
+        .deleteNamespaceIfUnused(
+            eq(defaultUniverse.getUniverseUUID()),
+            argThat(config -> "test-2".equals(config.get("KUBECONFIG"))),
+            eq(NODE_PREFIX));
+    verify(mockKubernetesManager, never()).deleteNamespace(any(), any());
     assertReadReplicaDeleted();
   }
 

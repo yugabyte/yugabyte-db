@@ -335,6 +335,17 @@ public class NativeKubernetesManager extends KubernetesManager {
   }
 
   @Override
+  public void deleteNamespaceIfUnused(
+      UUID universeUUID, Map<String, String> config, String namespace) {
+    try (KubernetesClient client = getClient(config)) {
+      if (client.apps().statefulSets().inNamespace(namespace).list().getItems().isEmpty()
+          && client.persistentVolumeClaims().inNamespace(namespace).list().getItems().isEmpty()) {
+        client.namespaces().withName(namespace).delete();
+      }
+    }
+  }
+
+  @Override
   public void deletePod(Map<String, String> config, String namespace, String podName) {
     try (KubernetesClient client = getClient(config)) {
       client.pods().inNamespace(namespace).withName(podName).delete();

@@ -1868,6 +1868,57 @@ public class KubernetesManagerTest extends FakeDBApplication {
         commands);
   }
 
+  private List<List<String>> runDeleteNamespaceIfUnused(ShellResponse inUse, int deleteExitCode) {
+    setupKubernetesManagerForHelmTests();
+    when(mockConfGetter.getConfForScope(any(Universe.class), any())).thenReturn(900L);
+    when(shellProcessHandler.run(anyList(), any(ShellProcessContext.class)))
+        .thenReturn(inUse)
+        .thenReturn(ShellResponse.create(deleteExitCode, ""));
+    try {
+      kubernetesManager.deleteNamespaceIfUnused(
+          universe.getUniverseUUID(), configProvider, "demo-namespace");
+    } finally {
+      Mockito.verify(shellProcessHandler, Mockito.atLeastOnce())
+          .run(command.capture(), context.capture());
+    }
+    return command.getAllValues();
+  }
+
+  private static final List<String> NAMESPACE_USERS_COMMAND =
+      ImmutableList.of("kubectl", "get", "statefulsets,pvc", "-n", "demo-namespace", "-o", "name");
+
+  @Test
+  public void testDeleteNamespaceIfUnusedDeletesUnusedNamespace() {
+    assertEquals(
+        ImmutableList.of(
+            NAMESPACE_USERS_COMMAND,
+            ImmutableList.of(
+                "kubectl",
+                "delete",
+                "namespace",
+                "demo-namespace",
+                "--ignore-not-found",
+                "--timeout",
+                "900s")),
+        runDeleteNamespaceIfUnused(ShellResponse.create(0, ""), 0));
+  }
+
+  @Test
+  public void testDeleteNamespaceIfUnusedKeepsNamespaceInUse() {
+    assertEquals(
+        ImmutableList.of(NAMESPACE_USERS_COMMAND),
+        runDeleteNamespaceIfUnused(
+            ShellResponse.create(0, "persistentvolumeclaim/datadir0-yb-tserver-0\n"), 0));
+  }
+
+  @Test
+  public void testDeleteNamespaceIfUnusedKeepsNamespaceItCannotCheck() {
+    assertThrows(
+        RuntimeException.class,
+        () -> runDeleteNamespaceIfUnused(ShellResponse.create(1, "connection refused"), 0));
+    assertEquals(ImmutableList.of(NAMESPACE_USERS_COMMAND), command.getAllValues());
+  }
+
   @Test
   public void testDeleteStorageForSeveralReleases() {
     List<List<String>> commands = runDeleteStorage(ImmutableList.of("demo-az1", "demo-az2"), 0, 0);

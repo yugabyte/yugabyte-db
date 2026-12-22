@@ -7161,6 +7161,52 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     return task;
   }
 
+  /**
+   * New helm naming style only: adds one subtask per K8s cluster that deletes the namespace YBA
+   * created there for the removed zones, if nothing is left in it. Run it after the zones' volume
+   * deletes, which wait until their StatefulSets and PVCs are gone.
+   *
+   * <p>K8s clusters are told apart by kubeconfig, which only avoids needless subtasks: zones with
+   * different kubeconfigs can still share a K8s cluster. The subtask itself checks that the
+   * namespace is unused.
+   *
+   * @param removedConfigs the configs of the removed zones.
+   * @param remainingConfigs the configs of zones that keep using their namespace.
+   */
+  protected void addUnusedNamespaceDeletes(
+      SubTaskGroup namespaceDeletes,
+      Universe universe,
+      Collection<Map<String, String>> removedConfigs,
+      Collection<Map<String, String>> remainingConfigs) {
+    Set<String> skipKubeConfigs =
+        remainingConfigs.stream()
+            .filter(config -> config.get("KUBENAMESPACE") == null)
+            .map(config -> config.get("KUBECONFIG"))
+            .collect(Collectors.toCollection(HashSet::new));
+    for (Map<String, String> config : removedConfigs) {
+      // YBA doesn't create the namespaces that the provider sets.
+      if (config.get("KUBENAMESPACE") != null || !skipKubeConfigs.add(config.get("KUBECONFIG"))) {
+        continue;
+      }
+      KubernetesCommandExecutor.Params params = new KubernetesCommandExecutor.Params();
+      params.commandType = KubernetesCommandExecutor.CommandType.NAMESPACE_DELETE;
+      params.onlyIfNamespaceUnused = true;
+      params.universeName = universe.getName();
+      params.config = config;
+      params.namespace =
+          KubernetesUtil.getKubernetesNamespace(
+              universe.getUniverseDetails().nodePrefix,
+              null /* azName */,
+              config,
+              true /* newNamingStyle */,
+              false /* isReadOnlyCluster */);
+      params.setUniverseUUID(universe.getUniverseUUID());
+      KubernetesCommandExecutor task = createTask(KubernetesCommandExecutor.class);
+      task.initialize(params);
+      namespaceDeletes.addSubTask(task);
+    }
+  }
+
   // XCluster: All the xCluster related code resides in this section.
   // --------------------------------------------------------------------------------
   protected SubTaskGroup createXClusterConfigModifyTablesTask(

@@ -462,6 +462,26 @@ public class ShellKubernetesManager extends KubernetesManager {
   }
 
   @Override
+  public void deleteNamespaceIfUnused(
+      UUID universeUUID, Map<String, String> config, String namespace) {
+    String inUseBy = getK8sResource(config, "statefulsets,pvc", namespace, "name");
+    if (StringUtils.isNotBlank(inUseBy)) {
+      log.info("Keeping namespace {}, it is still used by: {}", namespace, inUseBy);
+      return;
+    }
+    List<String> commandList =
+        ImmutableList.of(
+            "kubectl",
+            "delete",
+            "namespace",
+            namespace,
+            "--ignore-not-found",
+            "--timeout",
+            getTimeout(universeUUID));
+    execCommand(config, commandList).processErrors("Unable to delete namespace");
+  }
+
+  @Override
   public void deletePod(Map<String, String> config, String namespace, String podName) {
     List<String> masterCommandList =
         ImmutableList.of("kubectl", "--namespace", namespace, "delete", "pod", podName);

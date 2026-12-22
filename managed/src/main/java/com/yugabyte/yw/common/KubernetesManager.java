@@ -1131,6 +1131,14 @@ public abstract class KubernetesManager {
 
   public abstract void deleteNamespace(Map<String, String> config, String namespace);
 
+  /**
+   * Deletes the namespace unless a StatefulSet or PVC is left in it. Looks at the K8s cluster
+   * because kubeconfigs can't tell whether two zones share a namespace: each zone can have its own
+   * kubeconfig for the same K8s cluster.
+   */
+  public abstract void deleteNamespaceIfUnused(
+      UUID universeUUID, Map<String, String> config, String namespace);
+
   public abstract void deletePod(Map<String, String> config, String namespace, String podName);
 
   public abstract List<Event> getEvents(Map<String, String> config, String namespace);

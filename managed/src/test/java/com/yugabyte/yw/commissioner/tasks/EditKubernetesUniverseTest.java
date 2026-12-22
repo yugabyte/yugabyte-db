@@ -4,7 +4,9 @@ package com.yugabyte.yw.commissioner.tasks;
 
 import static com.yugabyte.yw.commissioner.tasks.subtasks.KubernetesCheckNumPod.CommandType.WAIT_FOR_PODS;
 import static com.yugabyte.yw.commissioner.tasks.subtasks.KubernetesCommandExecutor.CommandType.HELM_UPGRADE;
+import static com.yugabyte.yw.commissioner.tasks.subtasks.KubernetesCommandExecutor.CommandType.NAMESPACE_DELETE;
 import static com.yugabyte.yw.commissioner.tasks.subtasks.KubernetesCommandExecutor.CommandType.POD_INFO;
+import static com.yugabyte.yw.commissioner.tasks.subtasks.KubernetesCommandExecutor.CommandType.VOLUME_DELETE;
 import static com.yugabyte.yw.commissioner.tasks.subtasks.KubernetesWaitForPod.CommandType.WAIT_FOR_POD;
 import static com.yugabyte.yw.common.ApiUtils.getTestUserIntent;
 import static com.yugabyte.yw.common.AssertHelper.assertJsonEqual;
@@ -26,6 +28,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
@@ -2261,7 +2264,85 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
 
   @Test
   public void testRollbackEditKubernetesUniverseOfZoneReplaceEdit() throws InterruptedException {
+    rollBackZoneReplaceEdit(false /* newNamingStyle */, Map.of() /* az4Config */);
+  }
+
+  @Test
+  public void testRollbackOfZoneInAnotherK8sClusterDeletesItsUnusedNamespace()
+      throws InterruptedException {
+    rollBackZoneReplaceEdit(true /* newNamingStyle */, Map.of("KUBECONFIG", "test-2"));
+    verify(mockKubernetesManager, times(1)).deleteNamespaceIfUnused(any(), any(), any());
+    verify(mockKubernetesManager, times(1))
+        .deleteNamespaceIfUnused(
+            eq(defaultUniverse.getUniverseUUID()),
+            argThat(config -> "test-2".equals(config.get("KUBECONFIG"))),
+            eq(NODE_PREFIX));
+    verify(mockKubernetesManager, never()).deleteNamespace(any(), any());
+  }
+
+  @Test
+  public void testRollbackOfZoneInTheSameK8sClusterKeepsNamespace() throws InterruptedException {
+    rollBackZoneReplaceEdit(true /* newNamingStyle */, Map.of() /* az4Config */);
+    verify(mockKubernetesManager, never()).deleteNamespaceIfUnused(any(), any(), any());
+    verify(mockKubernetesManager, never()).deleteNamespace(any(), any());
+  }
+
+  @Test
+  public void testRollbackOfZoneWithProviderNamespaceKeepsNamespace() throws InterruptedException {
+    rollBackZoneReplaceEdit(
+        true /* newNamingStyle */, Map.of("KUBECONFIG", "test-2", "KUBENAMESPACE", "provider-ns"));
+    verify(mockKubernetesManager, never()).deleteNamespaceIfUnused(any(), any(), any());
+    verify(mockKubernetesManager, never()).deleteNamespace(any(), any());
+  }
+
+  @Test
+  public void testZoneRemovalDeletesUnusedNamespaceAfterVolumes() {
+    setupMasterMoveUniverse(FULL_MOVE_VERSION);
+    useNewNamingStyle();
+    AvailabilityZone az3 = AvailabilityZone.getByCode(kubernetesProvider, "az-3");
+    setZoneConfig(az3, Map.of("KUBECONFIG", "test-2"));
+    List<TaskInfo> plan = planEdit(currentIntent(), zoneReplacePlacement());
+    List<TaskInfo> namespaceDeletes = commands(plan, NAMESPACE_DELETE);
+    assertEquals(1, namespaceDeletes.size());
+    KubernetesCommandExecutor.Params params =
+        Json.fromJson(
+            namespaceDeletes.get(0).getTaskParams(), KubernetesCommandExecutor.Params.class);
+    assertTrue(params.onlyIfNamespaceUnused);
+    assertEquals(NODE_PREFIX, params.namespace);
+    assertEquals("test-2", params.config.get("KUBECONFIG"));
+    assertTrue(lastPosition(commands(plan, VOLUME_DELETE)) < firstPosition(namespaceDeletes));
+  }
+
+  private static List<TaskInfo> commands(
+      List<TaskInfo> plan, KubernetesCommandExecutor.CommandType commandType) {
+    return subtasks(
+        plan,
+        TaskType.KubernetesCommandExecutor,
+        params -> commandType.name().equals(params.get("commandType").asText()));
+  }
+
+  private void setZoneConfig(AvailabilityZone az, Map<String, String> zoneConfig) {
+    // A legacy provider ignores the zone config when the provider has a kubeconfig.
+    kubernetesProvider.getDetails().getCloudInfo().getKubernetes().setLegacyK8sProvider(false);
+    kubernetesProvider.save();
+    az.updateConfig(zoneConfig);
+    az.save();
+  }
+
+  private void useNewNamingStyle() {
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> u.getUniverseDetails().useNewHelmNamingStyle = true);
+  }
+
+  /** Replaces az-3 with a new az-4, fails when az-4's pods start, and rolls back. */
+  private void rollBackZoneReplaceEdit(boolean newNamingStyle, Map<String, String> az4Config)
+      throws InterruptedException {
     setupUniverseMultiAZ(/* Create Masters */ true, 3);
+    if (newNamingStyle) {
+      useNewNamingStyle();
+    }
     enableManualEditRollback();
     factory.globalRuntimeConf().setValue("yb.checks.leaderless_tablets.enabled", "false");
     Universe universe = defaultUniverse;
@@ -2269,6 +2350,9 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     AvailabilityZone az3 = AvailabilityZone.getByCode(kubernetesProvider, "az-3");
     AvailabilityZone az4 =
         AvailabilityZone.createOrThrow(region, "az-4", "PlacementAZ 4", "subnet-4");
+    if (!az4Config.isEmpty()) {
+      setZoneConfig(az4, az4Config);
+    }
     Set<UUID> zonesBefore =
         universe
             .getUniverseDetails()
