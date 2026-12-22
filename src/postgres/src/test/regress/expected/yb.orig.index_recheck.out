@@ -1443,9 +1443,9 @@ DROP TABLE t_nonequality_saop, t_nonequality_saop_hash, t_nonequality_saop_hash_
 --- - ---
 -- A batched nested loop join on several columns looks its batch up with a row
 -- IN.  Outer values that do not fit their key column must be dropped from the
--- batch: narrowed, they would collide with other values of the batch or put it
--- out of order.  Each join runs on plain key columns, then on domains over the
--- same types, and must return the same rows.
+-- batch: narrowed, they could become duplicates of other values of the batch,
+-- which DocDB requires to be unique.  Each join runs on plain key columns, then
+-- on domains over the same types, and must return the same rows.
 CREATE DOMAIN dom_i4 AS int4;
 CREATE DOMAIN dom_i2 AS int2;
 CREATE DOMAIN dom_dom_i2 AS dom_i2;
