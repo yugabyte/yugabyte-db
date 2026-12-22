@@ -102,11 +102,8 @@ class YsqlConnMgrSupervisor : public yb::ProcessSupervisor {
 
   std::shared_ptr<ProcessWrapper> CreateProcessWrapper() override;
 
-  // For a conn mgr flag change or a rewritten ysql_pg.conf.
+  // Reloads even if no setting changed, because the certificates behind the same paths may have.
   void UpdateAndReloadConfig() EXCLUDES(mtx_);
-
-  // For replaced certificates: only signals Odyssey, because the paths in its config are unchanged.
-  void ReloadConfig() EXCLUDES(mtx_);
 
   Status StartIfNotStarted();
 

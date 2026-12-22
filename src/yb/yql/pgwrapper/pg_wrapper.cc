@@ -1752,7 +1752,7 @@ PgSupervisor::PgSupervisor(PgProcessConf conf, PgWrapperContext* server)
   if (server_) {
     server_->RegisterCertificateReloader([this] {
       const Status status = ReloadConfig();
-      NotifyReloaded(PgReloadType::kSignalOnly);
+      NotifyReloaded();
       return status;
     });
     server_->RegisterPgProcessRestarter(std::bind(&PgSupervisor::Restart, this));
@@ -1824,19 +1824,19 @@ Status PgSupervisor::UpdateAndReloadConfig() {
   return Status::OK();
 }
 
-void PgSupervisor::SetReloadCallback(ReloadCallback callback) {
+void PgSupervisor::SetReloadCallback(std::function<void()> callback) {
   std::lock_guard lock(mtx_);
   reload_callback_ = std::move(callback);
 }
 
-void PgSupervisor::NotifyReloaded(PgReloadType type) {
-  ReloadCallback callback;
+void PgSupervisor::NotifyReloaded() {
+  std::function<void()> callback;
   {
     std::lock_guard lock(mtx_);
     callback = reload_callback_;
   }
   if (callback) {
-    callback(type);
+    callback();
   }
 }
 
@@ -1846,7 +1846,7 @@ Status PgSupervisor::RegisterReloadConfigCallback(const void* flag_ptr) {
   flag_callbacks_.emplace_back(VERIFY_RESULT(RegisterFlagUpdateCallback(
       flag_ptr, "ReloadPgConfig", [this] {
         const Status status = UpdateAndReloadConfig();
-        NotifyReloaded(PgReloadType::kConfigRewritten);
+        NotifyReloaded();
         return status;
       })));
 

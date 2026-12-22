@@ -61,7 +61,6 @@
 #include "yb/tserver/tserver_shared_mem.h"
 
 #include "yb/util/cgroups.h"
-#include "yb/util/enums.h"
 #include "yb/util/flags.h"
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
@@ -170,18 +169,9 @@ Result<std::unique_ptr<ysql_conn_mgr_wrapper::YsqlConnMgrSupervisor>> CreateYsql
     pg_supervisor.SetReloadCallback(nullptr);
   });
   if (FLAGS_ysql_conn_mgr_full_tls_handshake) {
-    pg_supervisor.SetReloadCallback(
-        [conn_mgr_supervisor = ysql_conn_mgr_supervisor.get()](pgwrapper::PgReloadType type) {
-          switch (type) {
-            case pgwrapper::PgReloadType::kConfigRewritten:
-              conn_mgr_supervisor->UpdateAndReloadConfig();
-              return;
-            case pgwrapper::PgReloadType::kSignalOnly:
-              conn_mgr_supervisor->ReloadConfig();
-              return;
-          }
-          FATAL_INVALID_ENUM_VALUE(pgwrapper::PgReloadType, type);
-        });
+    pg_supervisor.SetReloadCallback(std::bind(
+        &ysql_conn_mgr_wrapper::YsqlConnMgrSupervisor::UpdateAndReloadConfig,
+        ysql_conn_mgr_supervisor.get()));
   }
 
   if (start_paused) {

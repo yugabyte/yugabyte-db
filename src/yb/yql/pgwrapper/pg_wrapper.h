@@ -167,10 +167,6 @@ class PgWrapper : public ProcessWrapper {
   key_t ysql_conn_mgr_stats_shmem_key_;
 };
 
-// What a postmaster reload did: rewrote the config files first, or only sent the SIGHUP because the
-// certificates behind unchanged paths were replaced.
-YB_DEFINE_ENUM(PgReloadType, (kConfigRewritten)(kSignalOnly));
-
 // Keeps a PostgreSQL process running in the background, and restarts it in case it crashes.
 // Starts a separate thread to monitor the child process.
 class PgSupervisor : public ProcessSupervisor {
@@ -194,8 +190,6 @@ class PgSupervisor : public ProcessSupervisor {
   Status ReloadConfig();
   Status UpdateAndReloadConfig();
 
-  using ReloadCallback = std::function<void(PgReloadType)>;
-
   // Sets a callback to run after each flag change or certificate reload has been passed to the
   // postmaster, even if that failed: with a dead postmaster the config files are written but the
   // SIGHUP fails. nullptr clears it; a call already in progress may still finish afterwards.
@@ -203,7 +197,7 @@ class PgSupervisor : public ProcessSupervisor {
   // It is never called with mtx_ held. The connection manager's callback takes its supervisor's
   // mutex, which that supervisor holds while its start waits for ours to have started PG
   // (WaitForProcessStartAfterLastRestart), so calling it under mtx_ would deadlock.
-  void SetReloadCallback(ReloadCallback callback) EXCLUDES(mtx_);
+  void SetReloadCallback(std::function<void()> callback) EXCLUDES(mtx_);
 
   std::shared_ptr<ProcessWrapper> CreateProcessWrapper() override;
 
@@ -219,7 +213,7 @@ class PgSupervisor : public ProcessSupervisor {
 
  private:
   // Runs reload_callback_, if set.
-  void NotifyReloaded(PgReloadType type) EXCLUDES(mtx_);
+  void NotifyReloaded() EXCLUDES(mtx_);
 
   Status RegisterPgFlagChangeNotifications() REQUIRES(mtx_);
   Status RegisterReloadConfigCallback(const void* flag_ptr) REQUIRES(mtx_);
@@ -231,7 +225,7 @@ class PgSupervisor : public ProcessSupervisor {
   PgProcessConf conf_;
   PgWrapperContext* server_;
   std::vector<FlagCallbackRegistration> flag_callbacks_ GUARDED_BY(mtx_);
-  ReloadCallback reload_callback_ GUARDED_BY(mtx_);
+  std::function<void()> reload_callback_ GUARDED_BY(mtx_);
   key_t ysql_conn_mgr_stats_shmem_key_ = 0;
   const bool starts_paused_;
 

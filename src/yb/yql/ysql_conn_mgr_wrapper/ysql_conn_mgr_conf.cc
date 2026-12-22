@@ -267,7 +267,8 @@ Result<std::string> YsqlConnMgrConf::CreateYsqlConnMgrConfigAndGetPath() {
       if (conf_->pg_config_map.empty()) {
         return status;
       }
-      // An unreadable ysql_pg.conf must not block a change to conn mgr's own flags.
+      // An unreadable ysql_pg.conf must not block a certificate rotation or a change to conn mgr's
+      // own flags.
       LOG(WARNING) << "Keeping the previous ssl_* settings: " << status;
     }
   }

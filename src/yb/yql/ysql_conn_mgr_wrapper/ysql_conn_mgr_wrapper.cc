@@ -24,7 +24,6 @@
 #include "yb/util/string_trim.h"
 #include "yb/util/path_util.h"
 #include "yb/util/pg_util.h"
-#include "yb/util/status_log.h"
 
 #include "yb/yql/pgwrapper/pg_wrapper.h"
 #include "yb/yql/ysql_conn_mgr_wrapper/ysql_conn_mgr_stats.h"
@@ -459,13 +458,6 @@ void YsqlConnMgrSupervisor::UpdateAndReloadConfig() {
     if (!status.ok()) {
       LOG(ERROR) << "Failed to update and reload config: " << status;
     }
-  }
-}
-
-void YsqlConnMgrSupervisor::ReloadConfig() {
-  std::lock_guard lock(mtx_);
-  if (process_wrapper_) {
-    WARN_NOT_OK(process_wrapper_->ReloadConfig(), "Failed to reload config");
   }
 }
 
