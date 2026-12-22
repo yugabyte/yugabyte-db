@@ -42,13 +42,18 @@ std::vector<std::pair<std::string_view, FloatDistanceFunction>> TEST_FloatDistan
 class FloatDistance {
  public:
   FloatDistance(DistanceKind kind, size_t dimensions)
-      : function_(GetFloatDistanceFunction(kind)), dimensions_(dimensions) {}
+      : kind_(kind), function_(GetFloatDistanceFunction(kind)), dimensions_(dimensions) {}
 
   float operator()(const void* lhs, const void* rhs) const {
     return function_(lhs, rhs, &dimensions_);
   }
 
+  DistanceKind kind() const {
+    return kind_;
+  }
+
  private:
+  DistanceKind kind_;
   FloatDistanceFunction function_;
   size_t dimensions_;
 };

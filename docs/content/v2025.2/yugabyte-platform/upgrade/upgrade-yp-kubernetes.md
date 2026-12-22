@@ -33,6 +33,8 @@ If you are upgrading a YugabyteDB Anywhere installation with high availability e
 To install the [YugabyteDB Kubernetes Operator](../../anywhere-automation/yb-kubernetes-operator/) on an existing YugabyteDB Anywhere instance, see [Install Kubernetes Operator](../../anywhere-automation/yb-kubernetes-operator/#install-kubernetes-operator).
 {{< /tip >}}
 
+On x86_64 hosts, review [TA-PLAT-24496](/stable/releases/techadvisories/ta-plat-24496/) and, if necessary, add the workaround to your values file before you upgrade. Without it, YugabyteDB Anywhere operations can fail with `RDSEED persistently failed to produce entropy` errors.
+
 Before running an upgrade, execute the following command to obtain the latest versions of YugabyteDB Anywhere from Helm charts:
 
 ```sh

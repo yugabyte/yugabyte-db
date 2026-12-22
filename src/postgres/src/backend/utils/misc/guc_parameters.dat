@@ -5359,7 +5359,7 @@
   long_desc => 'Free pages in partially used hugepages are kept only if yb_tcmalloc_skip_subrelease_short_interval or yb_tcmalloc_skip_subrelease_long_interval attributes them to recent demand.',
   flags => 'GUC_NOT_IN_SAMPLE',
   variable => 'yb_tcmalloc_release_after_statement',
-  boot_val => 'true',
+  boot_val => 'false',
 },
 
 { name => 'yb_tcmalloc_sample_period', type => 'int', context => 'PGC_SUSET', group => 'STATS_MONITORING',
