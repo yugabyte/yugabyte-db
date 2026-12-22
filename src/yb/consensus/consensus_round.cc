@@ -27,7 +27,7 @@ ConsensusRound::ConsensusRound(Consensus* consensus,
                                ReplicateMsgPtr replicate_msg)
     : consensus_(consensus),
       replicate_msg_(std::move(replicate_msg)) {
-  DCHECK_NOTNULL(replicate_msg_.get());
+  (void) DCHECK_NOTNULL(replicate_msg_.get());
 }
 
 ConsensusRound::~ConsensusRound() {

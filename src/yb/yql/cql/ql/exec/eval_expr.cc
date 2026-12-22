@@ -118,7 +118,7 @@ Status Executor::PTExprToPB(const PTBindVar *bind_pt, QLExpressionMsg *expr_pb) 
   }
 
   QLValue ql_bind;
-  DCHECK_NOTNULL(bind_pt->name().get());
+  (void) DCHECK_NOTNULL(bind_pt->name().get());
   auto status_primary_bindvar = exec_context_->params().GetBindVariable(
       bind_pt->name()->c_str(), bind_pt->pos(), bind_pt->ql_type(), &ql_bind);
 

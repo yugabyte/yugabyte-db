@@ -188,21 +188,6 @@ struct TableInfo {
 
 }  // anonymous namespace
 
-namespace std {
-
-template<>
-struct less<TableIdentifier> {
-  bool operator() (const TableIdentifier& lhs, const TableIdentifier& rhs) const {
-    if (lhs.uuid == rhs.uuid) {
-      return lhs.state < rhs.state;
-    } else {
-      return lhs.uuid < rhs.uuid;
-    }
-  }
-};
-
-}  //  namespace std
-
 namespace yb {
 namespace tserver {
 

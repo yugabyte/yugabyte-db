@@ -76,7 +76,7 @@ YBSession::YBSession(
 
 void YBSession::RestartNonTxnReadPoint(const Restart restart) {
   const auto& read_point = batcher_config_.non_transactional_read_point;
-  DCHECK_NOTNULL(read_point.get());
+  (void) DCHECK_NOTNULL(read_point.get());
   if (restart && read_point->IsRestartRequired()) {
     read_point->Restart();
   } else {
