@@ -191,14 +191,14 @@ class PgSupervisor : public ProcessSupervisor {
   // once, at construction, so that the connection manager is created to match.
   bool starts_paused() const { return starts_paused_; }
 
-  Status ReloadConfig() EXCLUDES(mtx_);
-  Status UpdateAndReloadConfig() EXCLUDES(mtx_);
+  Status ReloadConfig();
+  Status UpdateAndReloadConfig();
 
   using ReloadCallback = std::function<void(PgReloadType)>;
 
-  // Sets a callback to run after each postmaster reload, even one that failed: with a dead
-  // postmaster the config files are written but the SIGHUP fails. nullptr clears it; a call already
-  // in progress may still finish afterwards.
+  // Sets a callback to run after each flag change or certificate reload has been passed to the
+  // postmaster, even if that failed: with a dead postmaster the config files are written but the
+  // SIGHUP fails. nullptr clears it; a call already in progress may still finish afterwards.
   //
   // It is never called with mtx_ held. The connection manager's callback takes its supervisor's
   // mutex, which that supervisor holds while its start waits for ours to have started PG
@@ -218,6 +218,9 @@ class PgSupervisor : public ProcessSupervisor {
   key_t GetYsqlConnManagerStatsShmkey();
 
  private:
+  // Runs reload_callback_, if set.
+  void NotifyReloaded(PgReloadType type) EXCLUDES(mtx_);
+
   Status RegisterPgFlagChangeNotifications() REQUIRES(mtx_);
   Status RegisterReloadConfigCallback(const void* flag_ptr) REQUIRES(mtx_);
   void DeregisterPgFlagChangeNotifications() REQUIRES(mtx_);

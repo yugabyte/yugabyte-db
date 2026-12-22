@@ -1750,7 +1750,11 @@ PgSupervisor::PgSupervisor(PgProcessConf conf, PgWrapperContext* server)
       server_(server),
       starts_paused_(IsYsqlLeaseEnabled() || (server && IsPersistenceGateEnforced())) {
   if (server_) {
-    server_->RegisterCertificateReloader(std::bind(&PgSupervisor::ReloadConfig, this));
+    server_->RegisterCertificateReloader([this] {
+      const Status status = ReloadConfig();
+      NotifyReloaded(PgReloadType::kSignalOnly);
+      return status;
+    });
     server_->RegisterPgProcessRestarter(std::bind(&PgSupervisor::Restart, this));
     server_->RegisterPgProcessKiller(std::bind(&PgSupervisor::Pause, this));
     server_->RegisterPgConfigGenerator(
@@ -1798,44 +1802,26 @@ Status PgSupervisor::StartAndMaybePause() {
 }
 
 Status PgSupervisor::ReloadConfig() {
-  Status status;
-  ReloadCallback callback;
-  {
-    std::lock_guard lock(mtx_);
-    if (process_wrapper_) {
-      status = process_wrapper_->ReloadConfig();
-    }
-    callback = reload_callback_;
+  std::lock_guard lock(mtx_);
+  if (process_wrapper_) {
+    return process_wrapper_->ReloadConfig();
   }
-  if (callback) {
-    callback(PgReloadType::kSignalOnly);
-  }
-  return status;
+  return Status::OK();
 }
 
 Status PgSupervisor::UpdateAndReloadConfig() {
-  Status status;
-  ReloadCallback callback;
-  {
-    // See GHI #16055. TSAN detects that Start() and UpdateAndReloadConfig each acquire M0 and M1 in
-    // inverse order which may run into a deadlock. However, Start() is always called first and will
-    // acquire M0 and M1 before it registers the callback UpdateAndReloadConfig() and will never
-    // be called again. Thus the deadlock called out by TSAN is not possible. Silence TSAN warnings
-    // from this block to prevent spurious failures.
-    debug::ScopedTSANIgnoreSync ignore_sync;
-    debug::ScopedTSANIgnoreReadsAndWrites ignore_reads_and_writes;
-    std::lock_guard lock(mtx_);
-    if (!process_wrapper_) {
-      // Nothing is written until the next start, so there is nothing for the callback to read yet.
-      return Status::OK();
-    }
-    status = process_wrapper_->UpdateAndReloadConfig();
-    callback = reload_callback_;
+  // See GHI #16055. TSAN detects that Start() and UpdateAndReloadConfig each acquire M0 and M1 in
+  // inverse order which may run into a deadlock. However, Start() is always called first and will
+  // acquire M0 and M1 before it registers the callback UpdateAndReloadConfig() and will never
+  // be called again. Thus the deadlock called out by TSAN is not possible. Silence TSAN warnings
+  // from this function to prevent spurious failures.
+  debug::ScopedTSANIgnoreSync ignore_sync;
+  debug::ScopedTSANIgnoreReadsAndWrites ignore_reads_and_writes;
+  std::lock_guard lock(mtx_);
+  if (process_wrapper_) {
+    return process_wrapper_->UpdateAndReloadConfig();
   }
-  if (callback) {
-    callback(PgReloadType::kConfigRewritten);
-  }
-  return status;
+  return Status::OK();
 }
 
 void PgSupervisor::SetReloadCallback(ReloadCallback callback) {
@@ -1843,11 +1829,26 @@ void PgSupervisor::SetReloadCallback(ReloadCallback callback) {
   reload_callback_ = std::move(callback);
 }
 
+void PgSupervisor::NotifyReloaded(PgReloadType type) {
+  ReloadCallback callback;
+  {
+    std::lock_guard lock(mtx_);
+    callback = reload_callback_;
+  }
+  if (callback) {
+    callback(type);
+  }
+}
+
 Status PgSupervisor::RegisterReloadConfigCallback(const void* flag_ptr) {
   // DeRegisterForPgFlagChangeNotifications is called before flag_callbacks_ is destroyed, so its
   // safe to bind to this.
   flag_callbacks_.emplace_back(VERIFY_RESULT(RegisterFlagUpdateCallback(
-      flag_ptr, "ReloadPgConfig", std::bind(&PgSupervisor::UpdateAndReloadConfig, this))));
+      flag_ptr, "ReloadPgConfig", [this] {
+        const Status status = UpdateAndReloadConfig();
+        NotifyReloaded(PgReloadType::kConfigRewritten);
+        return status;
+      })));
 
   return Status::OK();
 }
