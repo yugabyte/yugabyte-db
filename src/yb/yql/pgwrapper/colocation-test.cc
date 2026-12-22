@@ -357,9 +357,9 @@ class ImplicitTablegroupOidTest : public ColocatedDBTest {
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
     ColocatedDBTest::UpdateMiniClusterOptions(options);
     options->extra_master_flags.push_back(
-        "--ysql_yb_enable_colocated_tables_with_tablespaces=true");
+        "--ysql_enable_colocated_tables_with_tablespaces=true");
     options->extra_tserver_flags.push_back(
-        "--ysql_yb_enable_colocated_tables_with_tablespaces=true");
+        "--ysql_enable_colocated_tables_with_tablespaces=true");
   }
 };
 
