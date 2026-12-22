@@ -1132,9 +1132,11 @@ public abstract class KubernetesManager {
   public abstract void deleteNamespace(Map<String, String> config, String namespace);
 
   /**
-   * Deletes the namespace unless a StatefulSet or PVC is left in it. Looks at the K8s cluster
-   * because kubeconfigs can't tell whether two zones share a namespace: each zone can have its own
-   * kubeconfig for the same K8s cluster.
+   * Deletes the namespace unless a StatefulSet, PVC or helm release is left in it. Looks at the K8s
+   * cluster because kubeconfigs can't tell whether two zones share a namespace: each zone can have
+   * its own kubeconfig for the same K8s cluster. The check and the delete are not atomic, so
+   * another YBA that has just created the same namespace, but not started its helm install, can
+   * lose it.
    */
   public abstract void deleteNamespaceIfUnused(
       UUID universeUUID, Map<String, String> config, String namespace);

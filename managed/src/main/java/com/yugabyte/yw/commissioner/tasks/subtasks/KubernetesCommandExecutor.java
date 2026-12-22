@@ -235,8 +235,8 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     public Set<String> helmReleaseNames;
     // VOLUME_DELETE only: a failed delete is logged and skipped.
     public boolean isForceDelete;
-    // NAMESPACE_DELETE only: keep the namespace if anything in it is still in use, and don't fail
-    // the task if it can't be checked or deleted.
+    // NAMESPACE_DELETE only: keep a namespace that still has a StatefulSet, PVC or helm release.
+    // If it can't be checked or deleted, the error is logged and skipped.
     public boolean onlyIfNamespaceUnused;
     public String namespace;
     public boolean isReadOnlyCluster;

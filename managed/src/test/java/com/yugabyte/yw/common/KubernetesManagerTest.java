@@ -1885,7 +1885,8 @@ public class KubernetesManagerTest extends FakeDBApplication {
   }
 
   private static final List<String> NAMESPACE_USERS_COMMAND =
-      ImmutableList.of("kubectl", "get", "statefulsets,pvc", "-n", "demo-namespace", "-o", "name");
+      ImmutableList.of(
+          "kubectl", "get", "statefulsets,pvc,secrets", "-n", "demo-namespace", "-o", "name");
 
   @Test
   public void testDeleteNamespaceIfUnusedDeletesUnusedNamespace() {
@@ -1900,7 +1901,8 @@ public class KubernetesManagerTest extends FakeDBApplication {
                 "--ignore-not-found",
                 "--timeout",
                 "900s")),
-        runDeleteNamespaceIfUnused(ShellResponse.create(0, ""), 0));
+        // The pull secret goes with the namespace.
+        runDeleteNamespaceIfUnused(ShellResponse.create(0, "secret/pull-secret\n"), 0));
   }
 
   @Test
@@ -1909,6 +1911,16 @@ public class KubernetesManagerTest extends FakeDBApplication {
         ImmutableList.of(NAMESPACE_USERS_COMMAND),
         runDeleteNamespaceIfUnused(
             ShellResponse.create(0, "persistentvolumeclaim/datadir0-yb-tserver-0\n"), 0));
+  }
+
+  @Test
+  public void testDeleteNamespaceIfUnusedKeepsNamespaceOfStartedHelmInstall() {
+    assertEquals(
+        ImmutableList.of(NAMESPACE_USERS_COMMAND),
+        runDeleteNamespaceIfUnused(
+            ShellResponse.create(
+                0, "secret/pull-secret\nsecret/sh.helm.release.v1.yb-demo-az1.v1\n"),
+            0));
   }
 
   @Test

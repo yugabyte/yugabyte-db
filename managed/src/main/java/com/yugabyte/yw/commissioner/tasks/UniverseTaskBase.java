@@ -7163,8 +7163,8 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
 
   /**
    * New helm naming style only: adds one subtask per K8s cluster that deletes the namespace YBA
-   * created there for the removed zones, if nothing is left in it. Run it after the zones' volume
-   * deletes, which wait until their StatefulSets and PVCs are gone.
+   * created there for the removed zones, if it is unused. Run it after the zones' volume deletes,
+   * which (with kubectl) wait until their StatefulSets and PVCs are gone.
    *
    * <p>K8s clusters are told apart by kubeconfig, which only avoids needless subtasks: zones with
    * different kubeconfigs can still share a K8s cluster. The subtask itself checks that the

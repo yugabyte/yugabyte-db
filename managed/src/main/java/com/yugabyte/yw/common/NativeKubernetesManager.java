@@ -337,12 +337,8 @@ public class NativeKubernetesManager extends KubernetesManager {
   @Override
   public void deleteNamespaceIfUnused(
       UUID universeUUID, Map<String, String> config, String namespace) {
-    try (KubernetesClient client = getClient(config)) {
-      if (client.apps().statefulSets().inNamespace(namespace).list().getItems().isEmpty()
-          && client.persistentVolumeClaims().inNamespace(namespace).list().getItems().isEmpty()) {
-        client.namespaces().withName(namespace).delete();
-      }
-    }
+    // deleteStorage here doesn't wait for the PVCs to be gone, so they would always look in use.
+    throw new UnsupportedOperationException("Unimplemented method 'deleteNamespaceIfUnused'");
   }
 
   @Override

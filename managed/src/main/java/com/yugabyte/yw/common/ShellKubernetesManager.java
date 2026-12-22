@@ -464,8 +464,15 @@ public class ShellKubernetesManager extends KubernetesManager {
   @Override
   public void deleteNamespaceIfUnused(
       UUID universeUUID, Map<String, String> config, String namespace) {
-    String inUseBy = getK8sResource(config, "statefulsets,pvc", namespace, "name");
-    if (StringUtils.isNotBlank(inUseBy)) {
+    // Helm stores each release as a secret from the start of its install, before any StatefulSet.
+    List<String> inUseBy =
+        getK8sResource(config, "statefulsets,pvc,secrets", namespace, "name")
+            .lines()
+            .filter(StringUtils::isNotBlank)
+            .filter(
+                name -> !name.startsWith("secret/") || name.startsWith("secret/sh.helm.release."))
+            .collect(Collectors.toList());
+    if (!inUseBy.isEmpty()) {
       log.info("Keeping namespace {}, it is still used by: {}", namespace, inUseBy);
       return;
     }
