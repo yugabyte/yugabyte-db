@@ -84,7 +84,7 @@ TEST(TrackedSharedPtr, RandomOps) {
         case 0: {
           // Get.
           auto i1 = random_index(rng);
-          ptrs[i1].get();
+          (void) ptrs[i1].get();
           break;
         }
         case 1: {

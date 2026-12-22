@@ -433,7 +433,7 @@ ThrottledLogWriter MakeThrottledLogWriter(google::LogMessage&& log_writer, const
   do { CHECK_GE(val, lower_bound); CHECK_LE(val, upper_bound); } while(false)
 
 #ifndef NDEBUG
-#define DCHECK_ONLY_NOTNULL(expr) do { DCHECK_NOTNULL(expr); } while(false)
+#define DCHECK_ONLY_NOTNULL(expr) do { (void) DCHECK_NOTNULL(expr); } while(false)
 #define DCHECK_BETWEEN(val, lower_bound, upper_bound) CHECK_BETWEEN(val, lower_bound, upper_bound)
 #define DCHECK_OK(s)  CHECK_OK(s)
 #else

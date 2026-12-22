@@ -17,6 +17,7 @@
 #include "yb/common/ql_protocol.messages.h"
 #include "yb/common/ql_value.h"
 
+#include "yb/util/logging.h"
 #include "yb/util/result.h"
 
 #include "yb/yql/cql/ql/exec/exec_context.h"
@@ -63,7 +64,7 @@ Status Executor::ColumnArgsToPB(const PTDmlStmt *tnode, QLWriteRequestMsg *req) 
     const PTExpr::SharedPtr& expr = col.expr();
     if (expr != nullptr && expr->expr_op() == ExprOperator::kBindVar) {
       const PTBindVar* bind_pt = static_cast<const PTBindVar*>(expr.get());
-      DCHECK_NOTNULL(bind_pt->name().get());
+      DCHECK_ONLY_NOTNULL(bind_pt->name().get());
       if(VERIFY_RESULT(exec_context_->params().IsBindVariableUnset(bind_pt->name()->c_str(),
                                                                    bind_pt->pos()))) {
         VLOG(3) << "Value unset for column: " << bind_pt->name()->c_str();

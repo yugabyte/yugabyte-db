@@ -158,28 +158,28 @@ test_set_cmake_build_type_and_compiler_type() {
 
 test_set_cmake_build_type_and_compiler_type asan         linux-gnu clang14 release_asserts clang14 0
 test_set_cmake_build_type_and_compiler_type tsan         linux-gnu clang14 release_asserts clang14 0
-test_set_cmake_build_type_and_compiler_type debug        darwin    auto    debug           clang21 0
-test_set_cmake_build_type_and_compiler_type debug        darwin    clang   debug           clang21 0
-test_set_cmake_build_type_and_compiler_type debug        linux-gnu clang   debug           clang21 0
+test_set_cmake_build_type_and_compiler_type debug        darwin    auto    debug           clang23 0
+test_set_cmake_build_type_and_compiler_type debug        darwin    clang   debug           clang23 0
+test_set_cmake_build_type_and_compiler_type debug        linux-gnu clang   debug           clang23 0
 test_set_cmake_build_type_and_compiler_type debug        linux-gnu gcc     debug           gcc15   0
 test_set_cmake_build_type_and_compiler_type debug        linux-gnu gcc12   debug           gcc12   0
-test_set_cmake_build_type_and_compiler_type FaStDeBuG    darwin    auto    fastdebug       clang21 0
-test_set_cmake_build_type_and_compiler_type FaStDeBuG    darwin    clang   fastdebug       clang21 0
-test_set_cmake_build_type_and_compiler_type FaStDeBuG    linux-gnu clang   fastdebug       clang21 0
+test_set_cmake_build_type_and_compiler_type FaStDeBuG    darwin    auto    fastdebug       clang23 0
+test_set_cmake_build_type_and_compiler_type FaStDeBuG    darwin    clang   fastdebug       clang23 0
+test_set_cmake_build_type_and_compiler_type FaStDeBuG    linux-gnu clang   fastdebug       clang23 0
 test_set_cmake_build_type_and_compiler_type FaStDeBuG    linux-gnu gcc     fastdebug       gcc15   0
-test_set_cmake_build_type_and_compiler_type release      darwin    auto    release         clang21 0
-test_set_cmake_build_type_and_compiler_type release      darwin    clang   release         clang21 0
-test_set_cmake_build_type_and_compiler_type release      linux-gnu clang   release         clang21 0
+test_set_cmake_build_type_and_compiler_type release      darwin    auto    release         clang23 0
+test_set_cmake_build_type_and_compiler_type release      darwin    clang   release         clang23 0
+test_set_cmake_build_type_and_compiler_type release      linux-gnu clang   release         clang23 0
 test_set_cmake_build_type_and_compiler_type release      linux-gnu gcc     release         gcc15   0
 test_set_cmake_build_type_and_compiler_type release      linux-gnu gcc12   release         gcc12   0
-test_set_cmake_build_type_and_compiler_type debug        linux-gnu auto    debug           clang21 0
-test_set_cmake_build_type_and_compiler_type FaStDeBuG    linux-gnu auto    fastdebug       clang21 0
-test_set_cmake_build_type_and_compiler_type release      linux-gnu auto    release         clang21 0
-test_set_cmake_build_type_and_compiler_type tsan         linux-gnu auto    release_asserts clang21 0
-test_set_cmake_build_type_and_compiler_type tsan_slow    linux-gnu auto    debug           clang21 0
-test_set_cmake_build_type_and_compiler_type tsan_release linux-gnu auto    release         clang21 0
-test_set_cmake_build_type_and_compiler_type asan         linux-gnu auto    release_asserts clang21 0
-test_set_cmake_build_type_and_compiler_type asan_release linux-gnu auto    release         clang21 0
+test_set_cmake_build_type_and_compiler_type debug        linux-gnu auto    debug           clang23 0
+test_set_cmake_build_type_and_compiler_type FaStDeBuG    linux-gnu auto    fastdebug       clang23 0
+test_set_cmake_build_type_and_compiler_type release      linux-gnu auto    release         clang23 0
+test_set_cmake_build_type_and_compiler_type tsan         linux-gnu auto    release_asserts clang23 0
+test_set_cmake_build_type_and_compiler_type tsan_slow    linux-gnu auto    debug           clang23 0
+test_set_cmake_build_type_and_compiler_type tsan_release linux-gnu auto    release         clang23 0
+test_set_cmake_build_type_and_compiler_type asan         linux-gnu auto    release_asserts clang23 0
+test_set_cmake_build_type_and_compiler_type asan_release linux-gnu auto    release         clang23 0
 
 # -------------------------------------------------------------------------------------------------
 # Test existence of scripts pointed to by specical "script path" variables.

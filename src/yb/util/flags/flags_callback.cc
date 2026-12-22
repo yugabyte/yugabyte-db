@@ -159,7 +159,8 @@ FlagCallbackRegistration::FlagCallbackRegistration() = default;
 
 FlagCallbackRegistration::FlagCallbackRegistration(const FlagCallbackInfoPtr& callback_info)
     : callback_info_(callback_info) {
-  DCHECK_NOTNULL(callback_info.get());
+  // TODO(esheng): upstream
+  DCHECK_ONLY_NOTNULL(callback_info.get());
 }
 
 FlagCallbackRegistration::~FlagCallbackRegistration() {

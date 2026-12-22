@@ -16,6 +16,7 @@
 
 #include "yb/tserver/tserver_error.h"
 
+#include "yb/util/logging.h"
 #include "yb/util/status.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
@@ -27,7 +28,7 @@ ConsensusRound::ConsensusRound(Consensus* consensus,
                                ReplicateMsgPtr replicate_msg)
     : consensus_(consensus),
       replicate_msg_(std::move(replicate_msg)) {
-  DCHECK_NOTNULL(replicate_msg_.get());
+  DCHECK_ONLY_NOTNULL(replicate_msg_.get());
 }
 
 ConsensusRound::~ConsensusRound() {
