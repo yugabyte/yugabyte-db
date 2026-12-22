@@ -457,8 +457,9 @@ static const char* const kPgConfGucs[] = {
  * where the file does not assign it.
  *
  * Errors follow a PostgreSQL reload: a file that does not parse or names an unknown parameter
- * changes nothing, and an invalid value keeps that setting's previous value. With no previous
- * value (tserver start) it fails, as the postmaster refuses to start.
+ * changes nothing, and an invalid value keeps that setting's previous value. Every conn mgr
+ * process start, a restart after a crash included, has no previous value and fails instead, as
+ * the postmaster refuses to start.
  */
 Status YsqlConnMgrConf::UpdateConfigFromYsqlPgConf() {
   std::vector<const char*> names(std::begin(kPgConfGucs), std::end(kPgConfGucs));

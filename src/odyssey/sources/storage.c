@@ -128,7 +128,7 @@ od_rule_storage_t *od_rules_storage_copy(od_rule_storage_t *storage)
 			goto error;
 	}
 	copy->port = storage->port;
-	/* YB: shared with the listener reload path, so the yb_tls_* fields are carried too. */
+	/* YB: copies the yb_tls_* fields too. */
 	if (od_tls_opts_copy(copy->tls_opts, storage->tls_opts) != OK_RESPONSE)
 		goto error;
 
