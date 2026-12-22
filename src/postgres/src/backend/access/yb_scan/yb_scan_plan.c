@@ -28,8 +28,10 @@
 
 #include <limits.h>
 
+#include "access/transam.h"
 #include "access/yb_scan_plan.h"
 #include "catalog/pg_type.h"
+#include "utils/lsyscache.h"
 
 /* Return true if typid is one of the Object Identifier Types */
 static bool
@@ -81,6 +83,17 @@ YbIsIntegerInRange(Datum value, Oid value_typid, int min, int max)
 }
 
 /*
+ * getBaseType, without its catalog lookup for the types in pg_type.dat, none
+ * of which is a domain.  The first lookup of a type in a backend can be a read
+ * from the master, which a scan on built-in types should not have to pay for.
+ */
+static Oid
+YbGetBaseType(Oid typid)
+{
+	return typid < FirstGenbkiObjectId ? typid : getBaseType(typid);
+}
+
+/*
  * Determine whether an equality between two types needs further recheck.  For
  * now, this only flags cases where the storage column type is smaller than the
  * value type.  Through YbIsValueOutOfRange, the same pairs also decide whether
@@ -120,6 +133,14 @@ YbIsIntegerInRange(Datum value, Oid value_typid, int min, int max)
 bool
 YbShouldRecheckEquality(Oid column_typid, Oid value_typid)
 {
+	/*
+	 * Treat a domain column as its base type: a domain over int2 is narrower
+	 * than int4 just as int2 is.  Without this, row IN would keep a tuple
+	 * whose value does not fit the column.
+	 */
+	column_typid = YbGetBaseType(column_typid);
+	value_typid = YbGetBaseType(value_typid);
+
 	switch (column_typid)
 	{
 		case INT2OID:
@@ -140,6 +161,10 @@ YbShouldRecheckEquality(Oid column_typid, Oid value_typid)
 bool
 YbIsValueOutOfRange(Oid col_typid, Oid val_typid, Datum val)
 {
+	/* Resolved for YbIsIntegerInRange below, not just for the callee. */
+	col_typid = YbGetBaseType(col_typid);
+	val_typid = YbGetBaseType(val_typid);
+
 	return (YbShouldRecheckEquality(col_typid, val_typid) &&
 			!YbIsIntegerInRange(val, val_typid,
 								col_typid == INT2OID ? SHRT_MIN : INT_MIN,
