@@ -76,7 +76,7 @@ YugabyteDB uses the PostgreSQL lock modes and conflict rules. For the full matri
 | :--- | :--- | :--- |
 | `ALTER TABLE` (most forms), `DROP TABLE`, `TRUNCATE` | Wait | Wait |
 | `CREATE INDEX` | Proceed | Proceed |
-| `CREATE INDEX` inside a transaction block | Proceed | Wait |
+| `CREATE INDEX` inside a transaction block, on a partitioned table, or with `NONCONCURRENTLY` | Proceed | Wait |
 | `REFRESH MATERIALIZED VIEW` | Wait (on the view) | n/a |
 | `REFRESH MATERIALIZED VIEW CONCURRENTLY` | Proceed | n/a |
 
