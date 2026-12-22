@@ -110,7 +110,6 @@ uint64_t	yb_conn_mgr_sighup_logical_client_version = 0;
 bool		yb_conn_mgr_sighup_had_backend_guc_change = false;
 
 extern bool yb_conn_mgr_modifying_defaults;
-static bool yb_conn_mgr_replaying = false;
 static const char *yb_conn_mgr_skip_check_name = NULL;
 
 /*
@@ -2409,7 +2408,6 @@ YbSetYsqlConnMgrSessionState(const char *data, int len)
 		const char *value;
 		bool		skip_check;
 
-		yb_conn_mgr_replaying = true;
 		while (yb_conn_mgr_next_guc_entry(&ptr, end, &name, &value,
 										  &skip_check))
 		{
@@ -2424,7 +2422,6 @@ YbSetYsqlConnMgrSessionState(const char *data, int len)
 	}
 	PG_FINALLY();
 	{
-		yb_conn_mgr_replaying = false;
 		yb_conn_mgr_skip_check_name = NULL;
 	}
 	PG_END_TRY();
@@ -5102,7 +5099,6 @@ set_config_with_handle(const char *name, config_handle *handle,
 	if (changeVal &&			/* Add only if the parameter value is changed */
 		source != YSQL_CONN_MGR &&	/* Don't add the parameter to the changed
 									 * list, if it is set from YSQL CONN MGR */
-		!yb_conn_mgr_replaying &&
 		(context == PGC_SUSET || context == PGC_USERSET ||	/* SET statement */
 		 value == NULL))		/* RESET statement */
 	{
