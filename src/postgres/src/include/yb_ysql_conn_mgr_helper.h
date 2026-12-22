@@ -219,7 +219,9 @@ extern bool YbGetYsqlConnMgrStatsTimestamp(uint64_t *timestamp_ms);
 
 extern void yb_is_client_ysqlconnmgr_assign_hook(bool newval, void *extra);
 
-extern void YbSendParameterStatusForConnectionManager(const char *name, const char *value);
+extern void YbSendParameterStatusForConnectionManager(const char *name,
+													  const char *value,
+													  GucContext context);
 
 extern void YbSendConnMgrParamStatus(const char *name, const char *val,
 									 uint8 flags);
