@@ -956,6 +956,10 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
 
   // Bounded process-wide pool for physical tablet snapshot directory cleanup.
   std::unique_ptr<ThreadPool> snapshot_cleanup_pool_;
+
+  // Waits for pending applies and flushes tablets before they apply an operation that creates a
+  // checkpoint, see TabletPeer::PostponeApply.
+  std::unique_ptr<ThreadPool> snapshot_flush_pool_;
   std::unique_ptr<TabletFlusher> tablet_flusher_;
 
   // Thread pool for appender threads, shared between all tablets.

@@ -47,6 +47,7 @@
 
 #include "yb/tserver/tserver_error.h"
 
+#include "yb/util/async_util.h"
 #include "yb/util/atomic.h"
 #include "yb/util/callsite_profiling.h"
 #include "yb/util/debug/trace_event.h"
@@ -825,9 +826,10 @@ Status ReplicaState::UpdateMajorityReplicatedUnlocked(
 
   // If the last committed operation was in the current term (the normal case)
   // then 'committed_op_id' is simply equal to majority replicated.
+  const auto stops = context_->PostponeApplyOnLeader() ? ApplyStop::kPostpone : ApplyStops();
   if (last_committed_op_id_.term == GetCurrentTermUnlocked()) {
     *committed_op_id_changed = VERIFY_RESULT(AdvanceCommittedOpIdUnlocked(
-        majority_replicated, CouldStop::kFalse));
+        majority_replicated, stops));
     *committed_op_id = last_committed_op_id_;
     *last_applied_op_id = GetLastAppliedOpIdUnlocked();
     return Status::OK();
@@ -839,10 +841,11 @@ Status ReplicaState::UpdateMajorityReplicatedUnlocked(
   if (majority_replicated.term == GetCurrentTermUnlocked()) {
     auto previous = last_committed_op_id_;
     *committed_op_id_changed = VERIFY_RESULT(AdvanceCommittedOpIdUnlocked(
-        majority_replicated, CouldStop::kFalse));
+        majority_replicated, stops));
     *committed_op_id = last_committed_op_id_;
     *last_applied_op_id = GetLastAppliedOpIdUnlocked();
-    LOG_WITH_PREFIX(INFO)
+    // A postponed operation keeps the committed op id in the previous term for many updates.
+    LOG_IF_WITH_PREFIX(INFO, *committed_op_id_changed)
         << "Advanced the committed_op_id across terms."
         << " Last committed operation was: " << previous
         << " New committed index is: " << last_committed_op_id_;
@@ -888,7 +891,7 @@ Status ReplicaState::InitCommittedOpIdUnlocked(const yb::OpId& committed_op_id) 
 
   if (!pending_operations_.empty() &&
       committed_op_id.index >= pending_operations_.front()->id().index) {
-    RETURN_NOT_OK(ApplyPendingOperationsUnlocked(committed_op_id, CouldStop::kFalse));
+    RETURN_NOT_OK(ApplyPendingOperationsUnlocked(committed_op_id, ApplyStops()));
   }
 
   SetLastCommittedIndexUnlocked(committed_op_id);
@@ -909,8 +912,13 @@ void ReplicaState::CheckPendingOperationsHead() const {
 }
 
 Result<bool> ReplicaState::AdvanceCommittedOpIdUnlocked(
-    const yb::OpId& committed_op_id, CouldStop could_stop) {
+    const OpId& committed_op_id, ApplyStops stops) {
   DCHECK(IsLocked());
+  // Only the callers that can postpone resume. The pending-election apply passes an op id from the
+  // election request, which may not be received yet.
+  if (stops.Test(ApplyStop::kPostpone) && committed_op_id.index > apply_target_op_id_.index) {
+    apply_target_op_id_ = committed_op_id;
+  }
   // If we already committed up to (or past) 'id' return.
   // This can happen in the case that multiple UpdateConsensus() calls end
   // up in the RPC queue at the same time, and then might get interleaved out
@@ -936,7 +944,7 @@ Result<bool> ReplicaState::AdvanceCommittedOpIdUnlocked(
 
   auto old_index = last_committed_op_id_.index;
 
-  auto status = ApplyPendingOperationsUnlocked(committed_op_id, could_stop);
+  auto status = ApplyPendingOperationsUnlocked(committed_op_id, stops);
   if (!status.ok()) {
     return status;
   }
@@ -944,8 +952,30 @@ Result<bool> ReplicaState::AdvanceCommittedOpIdUnlocked(
   return last_committed_op_id_.index != old_index;
 }
 
-Status ReplicaState::ApplyPendingOperationsUnlocked(
-    const yb::OpId& committed_op_id, CouldStop could_stop) {
+bool ReplicaState::ResumeApplyOnFollower() {
+  UniqueLock lock;
+  if (!LockForUpdate(&lock).ok()) {
+    // A replica that is not running applies nothing.
+    return true;
+  }
+  if (GetActiveRoleUnlocked() == PeerRole::LEADER) {
+    return false;
+  }
+  if (last_committed_op_id_.index < apply_target_op_id_.index) {
+    WARN_NOT_OK(
+        AdvanceCommittedOpIdUnlocked(
+            apply_target_op_id_, ApplyStop::kPostpone | ApplyStop::kWriteStall),
+        LogPrefix() + "Resume apply failed");
+  }
+  return true;
+}
+
+void ReplicaState::SetResumeApplyUnlocked(ResumeApplyFunc resume) {
+  DCHECK(IsLocked());
+  resume_apply_ = std::move(resume);
+}
+
+Status ReplicaState::ApplyPendingOperationsUnlocked(const OpId& committed_op_id, ApplyStops stops) {
   TRACE_BEGIN_END_FUNC();
   DCHECK(IsLocked());
   VLOG_WITH_PREFIX(1) << "Last triggered apply was: " <<  last_committed_op_id_;
@@ -983,13 +1013,13 @@ Status ReplicaState::ApplyPendingOperationsUnlocked(
     // For write operations we block rocksdb flush, until appropriate records are written to the
     // log file. So we could apply them before adding to log.
     if (type == OperationType::WRITE_OP) {
-      if (could_stop && !context_->ShouldApplyWrite()) {
+      if (stops.Test(ApplyStop::kWriteStall) && !context_->ShouldApplyWrite()) {
         YB_LOG_EVERY_N_SECS(WARNING, 5) << LogPrefix()
             << "Stop apply pending operations, because of write delay required, last applied: "
             << prev_id << " of " << committed_op_id;
         break;
       }
-    } else if (could_stop && PostponeApplyUnlocked(*round)) {
+    } else if (stops.Test(ApplyStop::kPostpone) && PostponeApplyUnlocked(*round)) {
       break;
     } else if (current_id.index > max_allowed_op_id.index ||
                current_id.term > max_allowed_op_id.term) {
@@ -1038,15 +1068,18 @@ Status ReplicaState::ApplyPendingOperationsUnlocked(
 
 bool ReplicaState::PostponeApplyUnlocked(const ConsensusRound& round) {
   const auto op_id = round.id();
-  auto postponed = op_id == postponed_op_id_ ? std::move(postponed_apply_) : nullptr;
-  postponed_apply_ = context_->PostponeApply(*round.replicate_msg(), std::move(postponed));
-  if (!postponed_apply_) {
-    return false;
-  }
   if (op_id != postponed_op_id_) {
+    postponed_apply_ = context_->PostponeApply(*round.replicate_msg(), resume_apply_);
+    if (!postponed_apply_.valid()) {
+      return false;
+    }
     postponed_op_id_ = op_id;
     LOG_WITH_PREFIX(INFO) << "Postpone applying "
                           << OperationType_Name(round.replicate_msg()->op_type()) << " " << op_id;
+  }
+  if (!postponed_apply_.valid() || IsReady(postponed_apply_)) {
+    postponed_apply_ = {};
+    return false;
   }
   return true;
 }

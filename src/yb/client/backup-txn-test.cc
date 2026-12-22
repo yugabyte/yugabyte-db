@@ -20,6 +20,8 @@
 
 #include "yb/common/transaction_error.h"
 
+#include "yb/consensus/raft_consensus.h"
+
 #include "yb/master/master_backup.proxy.h"
 
 #include "yb/rocksdb/db.h"
@@ -120,6 +122,36 @@ class BackupTxnTest : public TransactionTestBase<MiniCluster> {
     }
 
     return true;
+  }
+
+  // Checks that all replicas of each tablet have the same regular DB records.
+  void CheckReplicasMatch() {
+    ASSERT_OK(WaitAllReplicasSynchronizedWithLeader(
+        cluster_.get(), kWaitTimeout * kTimeMultiplier, RequireLeaderIsReady::kFalse,
+        WaitForApplied::kTrue));
+    std::map<TabletId, std::vector<std::pair<std::string, std::vector<std::string>>>> dumps;
+    for (const auto& peer : ListTableTabletPeers(cluster_.get(), table_->id())) {
+      std::vector<std::string> dump;
+      ASSERT_RESULT(peer->shared_tablet())->TEST_DocDBDumpToContainer(
+          dump, docdb::IncludeIntents::kFalse);
+      dumps[peer->tablet_id()].emplace_back(peer->permanent_uuid(), std::move(dump));
+    }
+    for (const auto& [tablet_id, replicas] : dumps) {
+      const auto& [first_uuid, first_dump] = replicas.front();
+      for (const auto& [uuid, dump] : replicas) {
+        ASSERT_TRUE(dump == first_dump)
+            << "T " << tablet_id << ": " << dump.size() << " records on " << uuid << " vs "
+            << first_dump.size() << " on " << first_uuid;
+      }
+    }
+  }
+
+  Result<tablet::TabletPeerPtr> TabletLeader() {
+    RETURN_NOT_OK(WaitForTableLeaders(
+        cluster_.get(), table_->id(), kWaitTimeout * kTimeMultiplier));
+    auto leaders = ListTableTabletPeers(cluster_.get(), table_->id(), ListPeersFilter::kLeaders);
+    SCHECK(!leaders.empty(), IllegalState, "No leaders");
+    return leaders.front();
   }
 
   void TestDeleteTable(bool restart_masters);
@@ -600,22 +632,8 @@ void BackupTxnTest::TestLargeTransactionApplyingOnFollower(ShutdownFollower shut
   ASSERT_OK(WaitAllReplicasSynchronizedWithLeader(
       cluster_.get(), kWaitTimeout * kTimeMultiplier, RequireLeaderIsReady::kFalse));
 
-  // Each replica restores its own checkpoint.
-  std::map<TabletId, std::vector<std::pair<std::string, std::vector<std::string>>>> dumps;
-  for (const auto& peer : ListTableTabletPeers(cluster_.get(), table_->id())) {
-    std::vector<std::string> dump;
-    ASSERT_RESULT(peer->shared_tablet())->TEST_DocDBDumpToContainer(
-        dump, docdb::IncludeIntents::kFalse);
-    dumps[peer->tablet_id()].emplace_back(peer->permanent_uuid(), std::move(dump));
-  }
-  for (const auto& [tablet_id, replicas] : dumps) {
-    const auto& [first_uuid, first_dump] = replicas.front();
-    for (const auto& [uuid, dump] : replicas) {
-      ASSERT_TRUE(dump == first_dump)
-          << "T " << tablet_id << ": " << dump.size() << " records on " << uuid << " vs "
-          << first_dump.size() << " on " << first_uuid;
-    }
-  }
+  // Each replica restored its own checkpoint, so they must all have the same records.
+  ASSERT_NO_FATALS(CheckReplicasMatch());
 }
 
 TEST_F(BackupTxnTest, LargeTransactionApplyingOnFollower) {
@@ -625,6 +643,182 @@ TEST_F(BackupTxnTest, LargeTransactionApplyingOnFollower) {
 // The follower postpones the snapshot operation, so its shutdown does not wait for the apply.
 TEST_F(BackupTxnTest, ShutdownFollowerPostponingSnapshot) {
   TestLargeTransactionApplyingOnFollower(ShutdownFollower::kTrue);
+}
+
+// While the leader flushes a tablet before applying a snapshot operation, writes after the
+// operation wait for the flush, and the snapshot has only the earlier writes.
+TEST_F(BackupTxnTest, WritesDuringPostponedSnapshotFlush) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
+  ASSERT_NO_FATALS(WriteData());
+  auto leader = ASSERT_RESULT(TabletLeader());
+  auto consensus = ASSERT_RESULT(leader->GetRaftConsensus());
+  SnapshotFlushInterceptor interceptor(ASSERT_RESULT(leader->shared_tablet()).get());
+  auto snapshot_id = ASSERT_RESULT(snapshot_util_->StartSnapshot(table_));
+  ASSERT_OK(interceptor.WaitIntercepted(kWaitTimeout * kTimeMultiplier));
+
+  // Enough keys to reach every tablet, the postponing one included.
+  constexpr int kNumNewKeys = 100;
+  constexpr int kFirstNewKey = 1000;
+  TestThreadHolder threads;
+  std::atomic<bool> written{false};
+  threads.AddThreadFunctor([this, &written] {
+    auto txn = CreateTransaction();
+    auto session = CreateSession(txn);
+    for (int key = kFirstNewKey; key != kFirstNewKey + kNumNewKeys; ++key) {
+      ASSERT_OK(WriteRow(session, key, key, WriteOpType::INSERT, Flush::kFalse));
+    }
+    ASSERT_OK(session->TEST_Flush());
+    written = true;
+    ASSERT_OK(txn->CommitFuture().get());
+  });
+  ASSERT_OK(WaitFor([&] {
+    return consensus->GetLastReceivedOpId().index > consensus->GetLastAppliedOpId().index + 1;
+  }, kWaitTimeout * kTimeMultiplier, "Writes after the snapshot operation"));
+  ASSERT_FALSE(ASSERT_RESULT(snapshot_util_->IsSnapshotDone(snapshot_id)));
+  ASSERT_FALSE(written.load()) << "Write to the postponing tablet did not wait for the flush";
+
+  interceptor.Release();
+  threads.JoinAll();
+  ASSERT_OK(snapshot_util_->WaitSnapshotDone(snapshot_id));
+  ASSERT_EQ(ASSERT_RESULT(SelectAllRows(CreateSession())).size(), kNumRows + kNumNewKeys);
+
+  ASSERT_OK(snapshot_util_->RestoreSnapshot(snapshot_id));
+  ASSERT_NO_FATALS(VerifyData());
+  ASSERT_EQ(ASSERT_RESULT(SelectAllRows(CreateSession())).size(), kNumRows);
+  ASSERT_NO_FATALS(CheckReplicasMatch());
+}
+
+// A failed flush before the apply does not fail the snapshot: the apply flushes again.
+TEST_F(BackupTxnTest, FailedFlushBeforeSnapshotApply) {
+  ASSERT_NO_FATALS(WriteData());
+  auto leader = ASSERT_RESULT(TabletLeader());
+  RegexWaiterLogSink failed(Format(
+      ".*P $0 .*Failed to prepare checkpoint: .*Injected flush failure.*",
+      leader->permanent_uuid()));
+  SnapshotFlushInterceptor interceptor(
+      ASSERT_RESULT(leader->shared_tablet()).get(), STATUS(IOError, "Injected flush failure"));
+  auto snapshot_id = ASSERT_RESULT(snapshot_util_->CreateSnapshot(table_));
+  ASSERT_OK(failed.WaitFor(kWaitTimeout * kTimeMultiplier));
+
+  ASSERT_NO_FATALS(WriteData(WriteOpType::UPDATE));
+  ASSERT_OK(snapshot_util_->RestoreSnapshot(snapshot_id));
+  ASSERT_NO_FATALS(VerifyData());
+  ASSERT_NO_FATALS(CheckReplicasMatch());
+}
+
+// The leader steps down while it postpones a snapshot operation. The new leader serves writes, and
+// the old one applies the operation as a follower once its flush is done.
+TEST_F(BackupTxnTest, StepDownWhilePostponingSnapshot) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
+  ASSERT_NO_FATALS(WriteData());
+  auto leader = ASSERT_RESULT(TabletLeader());
+  const auto tablet_id = leader->tablet_id();
+  SnapshotFlushInterceptor interceptor(ASSERT_RESULT(leader->shared_tablet()).get());
+  auto snapshot_id = ASSERT_RESULT(snapshot_util_->StartSnapshot(table_));
+  ASSERT_OK(interceptor.WaitIntercepted(kWaitTimeout * kTimeMultiplier));
+
+  std::string new_leader_uuid;
+  for (const auto& peer : ListTableTabletPeers(cluster_.get(), table_->id())) {
+    if (peer->tablet_id() == tablet_id && peer != leader) {
+      new_leader_uuid = peer->permanent_uuid();
+      break;
+    }
+  }
+  ASSERT_FALSE(new_leader_uuid.empty());
+  ASSERT_OK(StepDown(leader, new_leader_uuid, ForceStepDown::kTrue));
+  ASSERT_OK(WaitUntilTabletHasLeader(
+      cluster_.get(), tablet_id, CoarseMonoClock::Now() + kWaitTimeout * kTimeMultiplier,
+      RequireLeaderIsReady::kTrue));
+  // The old leader still holds the flush, the new leader serves the writes.
+  ASSERT_NO_FATALS(WriteData(WriteOpType::UPDATE));
+  ASSERT_NO_FATALS(VerifyData(WriteOpType::UPDATE));
+
+  interceptor.Release();
+  ASSERT_OK(snapshot_util_->WaitSnapshotDone(snapshot_id));
+  ASSERT_NO_FATALS(CheckReplicasMatch());
+  ASSERT_OK(snapshot_util_->RestoreSnapshot(snapshot_id));
+  ASSERT_NO_FATALS(VerifyData());
+  ASSERT_NO_FATALS(CheckReplicasMatch());
+}
+
+// A follower shuts down while its flush before a snapshot apply runs. Shutdown waits for the flush,
+// and after the restart bootstrap applies the operation.
+TEST_F(BackupTxnTest, RestartFollowerPostponingSnapshotFlush) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
+  ASSERT_NO_FATALS(WriteData());
+  auto leader = ASSERT_RESULT(TabletLeader());
+  tablet::TabletPeerPtr follower;
+  for (const auto& peer : ListTableTabletPeers(cluster_.get(), table_->id())) {
+    if (peer->tablet_id() == leader->tablet_id() && peer != leader) {
+      follower = peer;
+      break;
+    }
+  }
+  ASSERT_NE(follower, nullptr);
+  auto* ts = cluster_->find_tablet_server(follower->permanent_uuid());
+  auto follower_tablet = ASSERT_RESULT(follower->shared_tablet());
+  SnapshotFlushInterceptor interceptor(follower_tablet.get());
+  auto snapshot_id = ASSERT_RESULT(snapshot_util_->StartSnapshot(table_));
+  ASSERT_OK(interceptor.WaitIntercepted(kWaitTimeout * kTimeMultiplier));
+  // The majority applies the operation without the follower.
+  ASSERT_OK(snapshot_util_->WaitSnapshotDone(snapshot_id));
+  follower.reset();
+
+  TestThreadHolder threads;
+  std::atomic<bool> shut_down{false};
+  threads.AddThreadFunctor([ts, &shut_down] {
+    ts->Shutdown();
+    shut_down = true;
+  });
+  ASSERT_OK(WaitFor([&] {
+    return follower_tablet->IsShutdownRequested();
+  }, kWaitTimeout * kTimeMultiplier, "Follower tablet shutdown requested"));
+  ASSERT_FALSE(shut_down.load()) << "Shutdown did not wait for the flush";
+  interceptor.Release();
+  threads.JoinAll();
+  follower_tablet.reset();
+
+  ASSERT_NO_FATALS(WriteData(WriteOpType::UPDATE));
+  ASSERT_OK(ts->Start());
+  ASSERT_NO_FATALS(CheckReplicasMatch());
+  ASSERT_OK(snapshot_util_->RestoreSnapshot(snapshot_id));
+  ASSERT_NO_FATALS(VerifyData());
+  ASSERT_NO_FATALS(CheckReplicasMatch());
+}
+
+// With a single replica, only the flush completion resumes the apply: no peer responds.
+class BackupTxnSingleNodeTest : public BackupTxnTest {
+ protected:
+  void SetUp() override {
+    mini_cluster_opt_.num_tablet_servers = 1;
+    BackupTxnTest::SetUp();
+  }
+};
+
+TEST_F_EX(BackupTxnTest, ResumeAfterFlushWithoutPeers, BackupTxnSingleNodeTest) {
+  ASSERT_NO_FATALS(WriteData());
+  auto leader = ASSERT_RESULT(TabletLeader());
+  auto consensus = ASSERT_RESULT(leader->GetRaftConsensus());
+  SnapshotFlushInterceptor interceptor(ASSERT_RESULT(leader->shared_tablet()).get());
+  auto snapshot_id = ASSERT_RESULT(snapshot_util_->StartSnapshot(table_));
+  ASSERT_OK(interceptor.WaitIntercepted(kWaitTimeout * kTimeMultiplier));
+
+  TestThreadHolder threads;
+  threads.AddThreadFunctor([this] {
+    ASSERT_NO_FATALS(WriteData(WriteOpType::UPDATE));
+  });
+  // Writes after the postponed operation are in the log before the flush ends, so their own updates
+  // find the apply still postponed, and only the flush completion can resume it.
+  ASSERT_OK(WaitFor([&] {
+    return consensus->GetLastReceivedOpId().index > consensus->GetLastAppliedOpId().index + 1;
+  }, kWaitTimeout * kTimeMultiplier, "Writes after the snapshot operation"));
+  interceptor.Release();
+  ASSERT_OK(snapshot_util_->WaitSnapshotDone(snapshot_id, 10s * kTimeMultiplier));
+  threads.JoinAll();
+  ASSERT_NO_FATALS(VerifyData(WriteOpType::UPDATE));
+
+  ASSERT_OK(snapshot_util_->RestoreSnapshot(snapshot_id));
+  ASSERT_NO_FATALS(VerifyData());
 }
 
 // After a restart, the transaction loader adds the transactions from the intents DB in the

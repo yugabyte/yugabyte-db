@@ -235,16 +235,6 @@ bool IsApplyingAtOrBefore(const RunningTransaction& txn, HybridTime commit_ht) {
   return txn.ProcessingApply() && txn.local_commit_time() <= commit_ht;
 }
 
-// Transactions committed at or before the snapshot hybrid time start applying while loaded, or in
-// APPLY operations preceding the snapshot operation, so they are collected once, and later checks
-// only drop the finished ones.
-class PostponedForPendingApplies : public consensus::PostponedApply {
- public:
-  bool collected = false;
-  // Weak, so the state kept by consensus does not hold transactions after they are removed.
-  std::vector<std::weak_ptr<RunningTransaction>> transactions;
-};
-
 constexpr size_t kSIModeIdx = 0;
 constexpr size_t kRRRCModeIdx = 1;
 
@@ -1516,35 +1506,6 @@ class TransactionParticipant::Impl
     return Status::OK();
   }
 
-  consensus::PostponedApplyPtr PostponeForPendingApplies(
-      HybridTime commit_ht, consensus::PostponedApplyPtr postponed) {
-    if (!postponed) {
-      postponed = std::make_unique<PostponedForPendingApplies>();
-    }
-    auto& pending = *down_cast<PostponedForPendingApplies*>(postponed.get());
-    if (loader_.Loading()) {
-      return postponed;
-    }
-    // After a failed load, pending applies are never started, and WaitForPendingApplies fails.
-    if (auto loaded = loader_.Completed(); !loaded.ok() || !*loaded) {
-      return nullptr;
-    }
-    if (!pending.collected) {
-      pending.collected = true;
-      std::lock_guard lock(mutex_);
-      for (const auto& txn : transactions_) {
-        if (IsApplyingAtOrBefore(*txn, commit_ht)) {
-          pending.transactions.push_back(txn);
-        }
-      }
-    }
-    std::erase_if(pending.transactions, [](const auto& weak_txn) {
-      auto txn = weak_txn.lock();
-      return !txn || !txn->ProcessingApply();
-    });
-    return pending.transactions.empty() ? nullptr : std::move(postponed);
-  }
-
   Status WaitForPendingApplies(HybridTime commit_ht) {
     // Applies interrupted by a restart are tracked only once the loader adds their transactions.
     RETURN_NOT_OK(loader_.WaitAllLoaded());
@@ -1581,8 +1542,7 @@ class TransactionParticipant::Impl
       if (pending.empty()) {
         return Status::OK();
       }
-      // Apply tasks stop on shutdown, without finishing. Shutdown does not start while this waits,
-      // see the declaration, so this only avoids spinning forever if that changes.
+      // Apply tasks stop on shutdown, without finishing.
       RETURN_NOT_OK(CheckClosing());
       YB_LOG_WITH_PREFIX_EVERY_N_SECS(INFO, 5)
           << "Waiting for " << pending.size() << " transactions committed at or before "
@@ -3359,11 +3319,6 @@ void TransactionParticipant::WaitMinRunningHybridTime(HybridTime ht) {
 Status TransactionParticipant::ResolveIntents(
     HybridTime resolve_at, CoarseTimePoint deadline, WaitForApply wait_for_apply) {
   return impl_->ResolveIntents(resolve_at, deadline, wait_for_apply);
-}
-
-consensus::PostponedApplyPtr TransactionParticipant::PostponeForPendingApplies(
-    HybridTime commit_ht, consensus::PostponedApplyPtr postponed) {
-  return impl_->PostponeForPendingApplies(commit_ht, std::move(postponed));
 }
 
 Status TransactionParticipant::WaitForPendingApplies(HybridTime commit_ht) {

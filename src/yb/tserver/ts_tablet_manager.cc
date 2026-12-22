@@ -131,6 +131,7 @@
 #include "yb/util/env.h"
 #include "yb/util/fault_injection.h"
 #include "yb/util/file_util.h"
+#include "yb/util/flag_validators.h"
 #include "yb/util/flags.h"
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
@@ -383,6 +384,12 @@ DECLARE_bool(disable_deadlock_detection);
 DECLARE_bool(lazily_flush_superblock);
 DECLARE_int32(retryable_request_timeout_secs);
 DECLARE_int32(snapshot_cleanup_pool_size);
+
+DEFINE_NON_RUNTIME_int32(snapshot_flush_pool_size, 16,
+    "Maximum number of tablets that concurrently wait for pending applies and flush before "
+    "applying an operation that creates a checkpoint, such as a snapshot.");
+DEFINE_validator(snapshot_flush_pool_size, FLAG_GT_VALUE_VALIDATOR(0));
+TAG_FLAG(snapshot_flush_pool_size, advanced);
 DECLARE_int64(rocksdb_compact_flush_rate_limit_bytes_per_sec);
 DECLARE_string(rocksdb_compact_flush_rate_limit_sharing_mode);
 DECLARE_bool(qos_compaction_per_db_cgroups);
@@ -701,6 +708,9 @@ TSTabletManager::TSTabletManager(FsManager* fs_manager,
                .set_min_threads(1)
                .set_max_threads(FLAGS_snapshot_cleanup_pool_size)
                .Build(&snapshot_cleanup_pool_));
+  CHECK_OK(ThreadPoolBuilder("snapshot-flush")
+               .set_max_threads(FLAGS_snapshot_flush_pool_size)
+               .Build(&snapshot_flush_pool_));
 
   CHECK_OK(ThreadPoolBuilder("log-sync")
                .set_min_threads(1)
@@ -899,6 +909,7 @@ Status TSTabletManager::Init() {
     open_tablet_pool_->SetCgroup(sys_med);
     flush_bootstrap_state_pool_->SetCgroup(sys_med);
     snapshot_cleanup_pool_->SetCgroup(sys_med);
+    snapshot_flush_pool_->SetCgroup(sys_med);
     waiting_txn_pool_->SetCgroup(sys_med);
     read_pool_->SetCgroup(sys_med);
   }
@@ -2374,6 +2385,7 @@ Result<TabletPeerPtr> TSTabletManager::CreateAndRegisterTabletPeer(
       this,
       persistence_gate_.get(),
       &ysql_lease_check_,
+      snapshot_flush_pool_.get(),
       server_->client_future()));
   std::lock_guard lock(mutex_);
   RETURN_NOT_OK(RegisterTabletUnlocked(tablet_id, tablet_peer, mode));
@@ -3195,6 +3207,9 @@ void TSTabletManager::StartShutdown() {
 
 void TSTabletManager::CompleteShutdown() {
   tablet_flusher_->CompleteShutdown();
+  // Before the tablet peers complete their shutdown, so no task runs on them. StartShutdown of the
+  // peers makes a task waiting for pending applies fail, and a queued task is dropped.
+  snapshot_flush_pool_->Shutdown();
   tablet_metadata_validator_->CompleteShutdown();
 
   for (const TabletPeerPtr& peer : shutting_down_peers_) {

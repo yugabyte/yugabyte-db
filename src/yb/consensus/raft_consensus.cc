@@ -82,6 +82,7 @@
 #include "yb/util/scope_exit.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
+#include "yb/util/std_util.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/threadpool.h"
 #include "yb/util/tostring.h"
@@ -597,6 +598,7 @@ Status RaftConsensus::Start(const ConsensusBootstrapInfo& info) {
 
     RETURN_NOT_OK_PREPEND(state_->StartUnlocked(info.last_id),
                           "Unable to start RAFT ReplicaState");
+    state_->SetResumeApplyUnlocked(GuardedByWeak(weak_from_this(), [this] { ResumeApply(); }));
 
     LOG_WITH_PREFIX(INFO) << "Replica starting. Triggering "
                           << info.orphaned_replicates.size()
@@ -753,7 +755,7 @@ Status RaftConsensus::DoStartElection(const LeaderElectionData& data, PreElected
       const auto required_id = !data.must_be_committed_opid
           ? state_->GetPendingElectionOpIdUnlocked() : data.must_be_committed_opid;
       const Status advance_committed_index_status = ResultToStatus(
-          state_->AdvanceCommittedOpIdUnlocked(required_id, CouldStop::kFalse));
+          state_->AdvanceCommittedOpIdUnlocked(required_id, ApplyStops()));
       if (!advance_committed_index_status.ok()) {
         LOG(WARNING) << "Starting an " << election_name << " but the latest committed OpId is not "
                         "present in this peer's log: "
@@ -1232,6 +1234,24 @@ void RaftConsensus::ReportFailureDetected() {
       outstanding_report_failure_task_.store(false, std::memory_order_release);
     }
   }
+}
+
+void RaftConsensus::ResumeApply() {
+  // Called by the context without locks, possibly on a thread that must not block, e.g. a flush
+  // completion. Shut down token means the replica no longer applies anything.
+  WARN_NOT_OK(
+      raft_pool_concurrent_token_->SubmitFunc(
+          std::bind(&RaftConsensus::ResumeApplyTask, shared_from_this())),
+      LogPrefix() + "Unable to submit resume apply task");
+}
+
+void RaftConsensus::ResumeApplyTask() {
+  if (state_->ResumeApplyOnFollower()) {
+    return;
+  }
+  // The majority did not change, but a leader applies only in UpdateMajorityReplicated, which also
+  // moves the commit index of the queue and carries it to the followers.
+  queue_->NotifyObserversOfMajorityReplicated();
 }
 
 Status RaftConsensus::BecomeLeaderUnlocked() {
@@ -2423,7 +2443,9 @@ Status RaftConsensus::EarlyCommitUnlocked(const LWConsensusRequestPB& request,
 
   VLOG_WITH_PREFIX(1) << "Early marking committed up to " << early_apply_up_to;
   TRACE("Early marking committed up to $0.$1", early_apply_up_to.term, early_apply_up_to.index);
-  return ResultToStatus(state_->AdvanceCommittedOpIdUnlocked(early_apply_up_to, CouldStop::kTrue));
+  return ResultToStatus(
+      state_->AdvanceCommittedOpIdUnlocked(
+          early_apply_up_to, ApplyStop::kPostpone | ApplyStop::kWriteStall));
 }
 
 Result<bool> RaftConsensus::EnqueuePreparesUnlocked(const LWConsensusRequestPB& request,
@@ -2632,7 +2654,9 @@ Status RaftConsensus::MarkOperationsAsCommittedUnlocked(const LWConsensusRequest
 
   VLOG_WITH_PREFIX(1) << "Marking committed up to " << apply_up_to;
   TRACE(Format("Marking committed up to $0", apply_up_to));
-  return ResultToStatus(state_->AdvanceCommittedOpIdUnlocked(apply_up_to, CouldStop::kTrue));
+  return ResultToStatus(
+      state_->AdvanceCommittedOpIdUnlocked(
+          apply_up_to, ApplyStop::kPostpone | ApplyStop::kWriteStall));
 }
 
 void RaftConsensus::FillConsensusResponseOKUnlocked(LWConsensusResponsePB* response) {

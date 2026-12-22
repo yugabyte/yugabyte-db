@@ -3012,6 +3012,12 @@ Status Tablet::Flush(
     RETURN_NOT_OK(pending_op);
   }
 
+  if (rocksdb_flush_reason == rocksdb::FlushReason::kSnapshotCreation) {
+    std::pair<Tablet*, Status> hook{this, Status::OK()};
+    TEST_SYNC_POINT_CALLBACK("Tablet::Flush:SnapshotCreation", &hook);
+    RETURN_NOT_OK(hook.second);
+  }
+
   // A failed vector index flush is returned last, so it does not keep the RocksDB flushes, e.g.
   // the memory manager's, from running.
   VectorIndexList vector_indexes_list;
