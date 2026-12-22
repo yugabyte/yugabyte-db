@@ -184,6 +184,14 @@ class TSLocalLockManagerTest : public TabletServerTestBase {
     return ResultToStatus(lm_->ReleaseObjectLocks(req, deadline));
   }
 
+  Status ReleaseLocksWithAcquireDeadline(
+      const ObjectLockOwner& owner, HybridTime max_acquire_deadline) {
+    tserver::ReleaseObjectLockRequestPB req;
+    owner.PopulateReleaseRequest(&req);
+    req.set_max_acquire_deadline_ht(max_acquire_deadline.ToPB());
+    return ResultToStatus(lm_->ReleaseObjectLocks(req, CoarseTimePoint::max()));
+  }
+
   Result<docdb::ObjectLockOwnerRegistry::RegistrationGuard>
   RegisterTransaction(TransactionId txn_id) {
     ParentProcessGuard g;
@@ -583,6 +591,53 @@ TEST_F(TSLocalLockManagerTest, TestReleaseLocksForOwner) {
   ASSERT_TRUE(blocker_pending.WaitFor(2s * kTimeMultiplier));
   thread_holder.WaitAndStop(2s * kTimeMultiplier);
   ASSERT_OK(ReleaseLocksForOwner(kTxn2));
+}
+
+TEST_F(TSLocalLockManagerTest, TestAcquireAfterTxnRelease) {
+  const auto txn_id = TransactionId::GenerateRandom();
+  const ObjectLockOwner subtxn1{txn_id, 1};
+  const ObjectLockOwner subtxn2{txn_id, 2};
+  const ObjectLockOwner other_txn{TransactionId::GenerateRandom(), 1};
+
+  ASSERT_OK(LockRelation(subtxn1, kDatabase1, kObject1, TableLockType::ACCESS_EXCLUSIVE));
+  ASSERT_OK(ReleaseLocksWithAcquireDeadline(subtxn1, HybridTime::kMax));
+
+  auto s = LockRelation(subtxn1, kDatabase1, kObject1, TableLockType::ACCESS_EXCLUSIVE);
+  ASSERT_TRUE(s.IsExpired()) << s;
+  s = LockRelation(subtxn2, kDatabase1, kObject1, TableLockType::ACCESS_EXCLUSIVE);
+  ASSERT_TRUE(s.IsExpired()) << s;
+
+  ASSERT_OK(LockRelation(other_txn, kDatabase1, kObject2, TableLockType::ACCESS_EXCLUSIVE));
+
+  ASSERT_OK(ReleaseLocksForOwner(subtxn1));
+  ASSERT_OK(ReleaseLocksForOwner(other_txn));
+}
+
+TEST_F(TSLocalLockManagerTest, TestAcquireAfterTxnReleaseNoLockManagerEntry) {
+  const ObjectLockOwner tracked{TransactionId::GenerateRandom(), 1};
+  ASSERT_OK(ReleaseLocksWithAcquireDeadline(tracked, HybridTime::kMax));
+  auto s = LockRelation(tracked, kDatabase1, kObject1, TableLockType::ACCESS_EXCLUSIVE);
+  ASSERT_TRUE(s.IsExpired()) << s;
+}
+
+TEST_F(TSLocalLockManagerTest, TestReleasedTxnsExpire) {
+  const ObjectLockOwner owner{TransactionId::GenerateRandom(), 1};
+  ASSERT_OK(LockRelation(owner, kDatabase1, kObject1, TableLockType::ACCESS_EXCLUSIVE));
+
+  const auto expiry = mini_server_->server()->clock()->Now().AddDelta(1s * kTimeMultiplier);
+  ASSERT_OK(ReleaseLocksWithAcquireDeadline(owner, expiry));
+  ASSERT_EQ(lm_->TEST_ReleasedTxnsSize(), 1);
+
+  ASSERT_OK(WaitFor(
+      [this, expiry] { return mini_server_->server()->clock()->Now() > expiry; },
+      2s * kTimeMultiplier, "Wait for the released transaction deadline"));
+
+  ASSERT_EQ(lm_->TEST_ReleasedTxnsSize(), 1);
+  const ObjectLockOwner other_txn{TransactionId::GenerateRandom(), 1};
+  // Unknown transaction acquire triggers cleanup of expired released transactions.
+  ASSERT_OK(LockRelation(other_txn, kDatabase1, kObject2, TableLockType::ACCESS_EXCLUSIVE));
+  ASSERT_EQ(lm_->TEST_ReleasedTxnsSize(), 0);
+  ASSERT_OK(ReleaseLocksForOwner(other_txn));
 }
 
 TEST_F(TSLocalLockManagerTest, TestWaitersAndBlocker) {
@@ -1552,7 +1607,7 @@ TEST_F(TSLocalLockManagerTest, NamedReleaseKeepsDeadlineForReleaseAll) {
   const auto& txn_id = kTxn1.txn_id;
   const auto subtxn_id = kTxn1.subtxn_id;
   const auto deadline = CoarseMonoClock::Now() + 1h;
-  lm_->TrackDeadlineForGlobalAcquire(txn_id, subtxn_id, deadline);
+  lm_->TrackDeadlineForGlobalAcquire(txn_id, subtxn_id, deadline, HybridTime::kMax);
 
   auto named_release = std::make_shared<master::ReleaseObjectLocksGlobalRequestPB>();
   auto* lock = named_release->add_object_locks();

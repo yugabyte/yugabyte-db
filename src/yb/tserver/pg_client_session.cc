@@ -1758,8 +1758,7 @@ Request AcquireRequestFor(
   req.set_subtxn_id(subtxn_id);
   req.set_session_host_uuid(session_host_uuid);
   req.set_lease_epoch(lease_epoch);
-  auto deadline_ht = now.AddMicroseconds(ToMicroseconds(deadline - ToCoarse(MonoTime::Now())));
-  req.set_ignore_after_hybrid_time(deadline_ht.ToUint64());
+  req.set_ignore_after_hybrid_time(ObjectLockAcquireDeadlineToHybridTime(now, deadline).ToPB());
   if (clock) {
     req.set_propagated_hybrid_time(now.ToUint64());
   }
@@ -3452,12 +3451,13 @@ class PgClientSession::Impl {
       if (primary_session_kind == PgClientSessionKind::kPlain) {
         plain_session_has_exclusive_object_locks_.store(true);
       }
-      ts_lock_manager()->TrackDeadlineForGlobalAcquire(
-          txn_meta_res->transaction_id, active_subtxn_id, deadline);
       auto lock_req = AcquireRequestFor<master::AcquireObjectLocksGlobalRequestPB>(
           instance_uuid(), txn_meta_res->transaction_id, active_subtxn_id,
           data->req.lock_oid().ToGoogleProtobuf(), lock_type, lease_epoch_, context_.clock.get(),
           deadline, txn_meta_res->status_tablet, opt_bg_txn_meta);
+      ts_lock_manager()->TrackDeadlineForGlobalAcquire(
+          txn_meta_res->transaction_id, active_subtxn_id, deadline,
+          HybridTime::FromPB(lock_req.ignore_after_hybrid_time()));
       client_.AcquireObjectLocksGlobalAsync(
           lock_req, std::move(callback), deadline,
           [txn = primary_session_data->transaction]() -> Status {

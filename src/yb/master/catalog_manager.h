@@ -662,7 +662,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // release request yet. txn's locks are then released when the entry goes away: by the DDL
   // verifier once txn finishes, or by txn's own release-all if the entry was erased while txn was
   // running.
-  bool DeferObjectLockReleaseToDdlVerifier(const TransactionId& txn, bool release_all)
+  bool DeferObjectLockReleaseToDdlVerifier(
+      TransactionId txn, bool release_all, HybridTime max_acquire_deadline_ht)
       EXCLUDES(ddl_txn_verifier_mutex_);
   void RemoveDdlTransactionStateUnlocked(
       const TableId& table_id, const std::vector<TransactionId>& txn_ids)
@@ -3773,10 +3774,10 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // owned by a different namespace: mutex_ is not held for the whole span since reservation.
   void ReleaseNamespaceNameIfOwned(const scoped_refptr<NamespaceInfo>& ns) EXCLUDES(mutex_);
 
-  void DoReleaseObjectLocksIfNecessary(const TransactionId& txn_id);
+  void DoReleaseObjectLocksIfNecessary(TransactionId txn_id, HybridTime max_acquire_deadline_ht);
 
   // Submits DoReleaseObjectLocksIfNecessary for txn_id to the background pool.
-  void ScheduleReleaseObjectLocks(const TransactionId& txn_id);
+  void ScheduleReleaseObjectLocks(TransactionId txn_id, HybridTime max_acquire_deadline_ht);
 
   // Releases the object locks of txns in ysql_ddl_txns_release_all_deferred_, i.e. those whose
   // deferred release-all was carried across a sys catalog reload but got no verification entry.
@@ -3827,6 +3828,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
     std::unordered_set<TableId> nochange_tables;
     // A release of all the txn's object locks was dropped while this entry existed.
     bool release_all_deferred = false;
+
+    HybridTime release_all_max_acquire_deadline_ht;
   };
 
   struct YsqlDdlSubTransactionRollbackMetadata {
@@ -3857,7 +3860,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // Txns whose release_all_deferred was set when a reload in the same term (e.g. after a PITR)
   // cleared ysql_ddl_txn_verfication_state_map_. The flag lives only in memory and the finished
   // txn will not resend its release-all, so it is reattached to the txn's reloaded entry.
-  std::unordered_set<TransactionId> ysql_ddl_txns_release_all_deferred_
+  std::unordered_map<TransactionId, HybridTime> ysql_ddl_txns_release_all_deferred_
       GUARDED_BY(ddl_txn_verifier_mutex_);
 
   // Publication DDLs whose outcome the master is still acting on. An entry blocks other DDLs on

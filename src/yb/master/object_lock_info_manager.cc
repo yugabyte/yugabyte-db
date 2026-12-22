@@ -60,6 +60,7 @@
 #include "yb/util/scope_exit.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
+#include "yb/util/sync_point.h"
 #include "yb/util/to_stream.h"
 #include "yb/util/trace.h"
 
@@ -100,6 +101,10 @@ DEFINE_RUNTIME_uint32(object_lock_release_fence_hold_off_lease_periods, 2,
     "After a fenced tserver's ysql lease expires, refuse it a new lease for this many multiples "
     "of master_ysql_operation_lease_ttl_ms.");
 TAG_FLAG(object_lock_release_fence_hold_off_lease_periods, advanced);
+
+DEFINE_RUNTIME_AUTO_bool(object_lock_persist_max_acquire_deadline, kLocalPersisted, false, true,
+    "Whether to persist max_acquire_deadline_ht of in progress object lock release requests to "
+    "the sys catalog.");
 
 DEFINE_test_flag(bool, skip_launch_release_request, false,
     "If true, skip launching the release request after persisting it to in progress requests.");
@@ -288,7 +293,7 @@ class ObjectLockInfoManager::Impl {
   Status UnlockObjectSync(
       const ReleaseObjectLocksGlobalRequestPB& master_request,
       tserver::ReleaseObjectLockRequestPB&& tserver_request, CoarseTimePoint deadline);
-  void UnlockObject(const TransactionId& txn_id);
+  void UnlockObject(TransactionId txn_id, HybridTime max_acquire_deadline_ht);
   void WaitForLockersMultipleGlobal(
       WaitForLockersMultipleRequestPB&& req, CoarseTimePoint deadline,
       StdStatusCallback&& callback);
@@ -708,6 +713,9 @@ ReleaseObjectLockRequestPB TserverRequestFor(
   }
   req.set_request_id(request_id);
   req.mutable_object_locks()->CopyFrom(master_request.object_locks());
+  if (master_request.has_max_acquire_deadline_ht()) {
+    req.set_max_acquire_deadline_ht(master_request.max_acquire_deadline_ht());
+  }
   return req;
 }
 
@@ -768,6 +776,7 @@ bool CompareReleaseRequestsIgnoringCatalogFields(
   md.IgnoreField(req1.GetDescriptor()->FindFieldByName("db_catalog_version_data"));
   md.IgnoreField(req1.GetDescriptor()->FindFieldByName("db_catalog_inval_messages_data"));
   md.IgnoreField(req1.GetDescriptor()->FindFieldByName("populate_db_catalog_info"));
+  md.IgnoreField(req1.GetDescriptor()->FindFieldByName("max_acquire_deadline_ht"));
 
   if (diff_str) {
     md.ReportDifferencesToString(diff_str);
@@ -804,6 +813,9 @@ ReleaseObjectLockRequestPB ReleaseRequestToPersist(const ReleaseObjectLockReques
   req_to_persist.mutable_object_locks()->CopyFrom(req.object_locks());
   if (req.has_ignore_lease_epochs_before()) {
     req_to_persist.set_ignore_lease_epochs_before(req.ignore_lease_epochs_before());
+  }
+  if (FLAGS_object_lock_persist_max_acquire_deadline && req.has_max_acquire_deadline_ht()) {
+    req_to_persist.set_max_acquire_deadline_ht(req.max_acquire_deadline_ht());
   }
 
 #ifndef NDEBUG
@@ -885,8 +897,9 @@ void ObjectLockInfoManager::WaitForLockersMultipleGlobal(
       });
 }
 
-void ObjectLockInfoManager::ReleaseLocksForTxn(const TransactionId& txn_id) {
-  impl_->UnlockObject(txn_id);
+void ObjectLockInfoManager::ReleaseLocksForTxn(
+    TransactionId txn_id, HybridTime max_acquire_deadline_ht) {
+  impl_->UnlockObject(txn_id, max_acquire_deadline_ht);
 }
 
 Status ObjectLockInfoManager::RefreshYsqlLease(
@@ -1376,9 +1389,11 @@ Status ObjectLockInfoManager::Impl::UnlockObjectSync(
   // If the txn is scheduled for ddl verification, UnlockObject will be a no-op.
   // Let us first wait to make sure that it is not queued for ddl verification.
   const bool release_all = IsReleaseAll(tserver_req);
+  const auto max_acquire_deadline_ht = HybridTime::FromPB(tserver_req.max_acquire_deadline_ht());
   RETURN_NOT_OK(Wait(
-      [this, &txn_id, release_all] {
-        return !catalog_manager_.DeferObjectLockReleaseToDdlVerifier(txn_id, release_all);
+      [this, &txn_id, release_all, max_acquire_deadline_ht] {
+        return !catalog_manager_.DeferObjectLockReleaseToDdlVerifier(
+            txn_id, release_all, max_acquire_deadline_ht);
       },
       deadline, "Waiting for DDL verification to finish"));
   const auto request_id = tserver_req.request_id();
@@ -1428,7 +1443,8 @@ Status ObjectLockInfoManager::Impl::UnlockObject(
   auto txn_id = std::move(*txn_id_result);
 
   // Check if DDL verification is in progress
-  if (catalog_manager_.DeferObjectLockReleaseToDdlVerifier(txn_id, IsReleaseAll(req))) {
+  if (catalog_manager_.DeferObjectLockReleaseToDdlVerifier(
+          txn_id, IsReleaseAll(req), HybridTime::FromPB(req.max_acquire_deadline_ht()))) {
     VLOG(1) << "Transaction " << txn_id << " is already scheduled for ddl verification. "
             << "Ignoring release request, as the locks are released once its verification "
             << "state goes away.";
@@ -1510,10 +1526,14 @@ Status ObjectLockInfoManager::Impl::PopulateHostInfo(
   return Status::OK();
 }
 
-void ObjectLockInfoManager::Impl::UnlockObject(const TransactionId& txn_id) {
+void ObjectLockInfoManager::Impl::UnlockObject(
+    TransactionId txn_id, HybridTime max_acquire_deadline_ht) {
   ReleaseObjectLockRequestPB req;
   req.set_txn_id(txn_id.data(), txn_id.size());
   req.set_request_id(next_request_id());
+  if (max_acquire_deadline_ht) {
+    req.set_max_acquire_deadline_ht(max_acquire_deadline_ht.ToPB());
+  }
   if (!PopulateHostInfo(txn_id, req).ok()) {
     return;
   }
@@ -2439,6 +2459,13 @@ Status UpdateAllTServers<ReleaseObjectLockRequestPB>::AfterRpcs() {
   // Persist before releasing locally: otherwise a conflicting acquire could be persisted while this
   // lock still is, and a new leader's lock manager bootstrap fails on the conflict.
   RETURN_NOT_OK(DoPersistRequestUnlocked(l));
+#ifndef NDEBUG
+  {
+    auto txn_id = txn_id_;
+    DEBUG_ONLY_TEST_SYNC_POINT_CALLBACK(
+        "UpdateAllTServers<ReleaseObjectLockRequestPB>::AfterRpcs:BeforeLocalRelease", &txn_id);
+  }
+#endif
   auto local_lock_manager = object_lock_info_manager_.ts_local_lock_manager();
   Status status;
   if (PREDICT_FALSE(FLAGS_TEST_fail_master_local_release_once)) {
