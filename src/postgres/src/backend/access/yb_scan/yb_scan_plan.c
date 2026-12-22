@@ -28,7 +28,6 @@
 
 #include <limits.h>
 
-#include "access/transam.h"
 #include "access/yb_scan_plan.h"
 #include "catalog/pg_type.h"
 #include "utils/lsyscache.h"
@@ -83,17 +82,6 @@ YbIsIntegerInRange(Datum value, Oid value_typid, int min, int max)
 }
 
 /*
- * getBaseType, without its catalog lookup for the types in pg_type.dat, none
- * of which is a domain.  The first lookup of a type in a backend can be a read
- * from the master, which a scan on built-in types should not have to pay for.
- */
-static Oid
-YbGetBaseType(Oid typid)
-{
-	return typid < FirstGenbkiObjectId ? typid : getBaseType(typid);
-}
-
-/*
  * Determine whether an equality between two types needs further recheck.  For
  * now, this only flags cases where the storage column type is smaller than the
  * value type.  Through YbIsValueOutOfRange, the same pairs also decide whether
@@ -138,8 +126,8 @@ YbShouldRecheckEquality(Oid column_typid, Oid value_typid)
 	 * than int4 just as int2 is.  Without this, row IN would keep a tuple
 	 * whose value does not fit the column.
 	 */
-	column_typid = YbGetBaseType(column_typid);
-	value_typid = YbGetBaseType(value_typid);
+	column_typid = getBaseType(column_typid);
+	value_typid = getBaseType(value_typid);
 
 	switch (column_typid)
 	{
@@ -162,8 +150,8 @@ bool
 YbIsValueOutOfRange(Oid col_typid, Oid val_typid, Datum val)
 {
 	/* Resolved for YbIsIntegerInRange below, not just for the callee. */
-	col_typid = YbGetBaseType(col_typid);
-	val_typid = YbGetBaseType(val_typid);
+	col_typid = getBaseType(col_typid);
+	val_typid = getBaseType(val_typid);
 
 	return (YbShouldRecheckEquality(col_typid, val_typid) &&
 			!YbIsIntegerInRange(val, val_typid,
