@@ -3,9 +3,7 @@
 package com.yugabyte.yw.commissioner.tasks;
 
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
-import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
-import com.yugabyte.yw.commissioner.tasks.subtasks.UnregisterUniverseFromPaCollector;
 import com.yugabyte.yw.common.aeon.AeonMetricsExport;
 import com.yugabyte.yw.forms.UniverseTaskParams;
 import com.yugabyte.yw.models.Universe;
@@ -41,19 +39,10 @@ public class UnregisterUniverseFromPACollector extends UniverseTaskBase {
     try {
       lockAndFreezeUniverseForUpdate(-1, null);
 
-      SubTaskGroup subTaskGroup =
-          createSubTaskGroup(
-              "UnregisterUniverseFromPaCollector", SubTaskGroupType.ConfigureUniverse);
-      UnregisterUniverseFromPaCollector.Params subtaskParams =
-          new UnregisterUniverseFromPaCollector.Params();
-      subtaskParams.setUniverseUUID(taskParams().getUniverseUUID());
-      UnregisterUniverseFromPaCollector task = createTask(UnregisterUniverseFromPaCollector.class);
-      task.initialize(subtaskParams);
-      task.setUserTaskUUID(getUserTaskUUID());
-      subTaskGroup.addSubTask(task);
-      getRunnableTask().addSubTaskGroup(subTaskGroup);
+      createPaUnregistrationTasks(taskParams().getUniverseUUID());
 
-      // Rendered after the registration is gone, so the nodes' collectors drop the Aeon pipeline.
+      // Rendered after the registration is gone, so the nodes' collectors drop the Aeon pipeline. A
+      // K8s universe's pods drop it in KubernetesUnregisterUniverseFromPACollector instead.
       Universe universe = getUniverse();
       if (aeonMetricsExport.isOn(universe)) {
         createAeonPipelineTasks(universe, null);

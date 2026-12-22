@@ -11,11 +11,14 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.RegisterUniverseWithPACollector;
 import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.FakeDBApplication;
+import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.pa.PaRegistrationMode;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.CustomerTask;
@@ -139,6 +142,38 @@ public class AeonPipelineRefresherTest extends FakeDBApplication {
         .map(CustomerTask::getCustomTypeName)
         .findFirst()
         .orElse(null);
+  }
+
+  /** The same universe on K8s, at a DB version whose chart mounts the collector Secret. */
+  private Universe k8sUniverse(UUID keyOnPods, Integer intervalOnPods) {
+    Universe universe = universe(keyOnPods, intervalOnPods);
+    return Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> {
+          UserIntent userIntent = u.getUniverseDetails().getPrimaryCluster().userIntent;
+          userIntent.providerType = CloudType.kubernetes;
+          userIntent.ybSoftwareVersion = KubernetesUtil.MIN_VERSION_OTEL_SECRET_FILES_PREVIEW;
+        });
+  }
+
+  @Test
+  public void aRotatedKeyIsWrittenToTheK8sSecretWithoutARestart() {
+    Universe universe = k8sUniverse(UUID.randomUUID(), 15);
+
+    refresher.refresh(integration);
+
+    verify(mockCommissioner).submit(eq(TaskType.KubernetesUpdateAeonIngestKey), any());
+    assertThat(taskName(universe), equalTo("Rotate Aeon Ingest Key For"));
+  }
+
+  // A K8s pod takes a new interval only when it restarts, which the refresher does not cause.
+  @Test
+  public void aChangedIntervalIsLeftForTheK8sPodsNextRestart() {
+    k8sUniverse(currentKey, 30);
+
+    refresher.refresh(integration);
+
+    verify(mockCommissioner, never()).submit(any(), any());
   }
 
   // Once submitted, the task gets time to finish before the next tick submits another.

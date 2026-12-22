@@ -4,9 +4,10 @@ package com.yugabyte.yw.common.aeon;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.yugabyte.yw.commissioner.Commissioner;
-import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.RegisterUniverseWithPACollector;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.pa.PaRegistrationMode;
+import com.yugabyte.yw.forms.UpgradeTaskParams;
 import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.CustomerTask;
@@ -27,9 +28,10 @@ import lombok.extern.slf4j.Slf4j;
 
 /**
  * Brings the universes' own collectors up to date with their Aeon integration: once its key is
- * rotated or its scrape interval edited, a universe whose VM collectors run the Aeon pipeline with
- * the old ones is registered again, which writes them anew. The PA sync loop calls it once a tick
- * for every integration, on the HA leader.
+ * rotated or its scrape interval edited, a VM universe whose collectors run the Aeon pipeline with
+ * the old ones is registered again, which writes them anew, and a K8s universe gets the new key in
+ * its collectors' Secret. The PA sync loop calls it once a tick for every integration, on the HA
+ * leader.
  */
 @Singleton
 @Slf4j
@@ -87,14 +89,17 @@ public class AeonPipelineRefresher {
   }
 
   /**
-   * Whether the universe's VM collectors run the pipeline with a key or interval the integration
-   * has since replaced. Without live VM nodes there is nothing to write: Kubernetes collectors
-   * change only with their pods, and a paused universe's nodes get the current ones when they
-   * resume.
+   * Whether the universe's collectors run the pipeline with a key or interval the integration has
+   * since replaced. On K8s only the key counts: it reaches the pods without a restart, while a new
+   * interval waits for their next one. Without live servers there is nothing to write, and a paused
+   * universe's nodes get the current key and interval when they resume.
    */
   boolean isBehind(Universe universe, AeonIntegration integration) {
-    if (!aeonMetricsExport.isOn(universe) || !hasLiveVmServers(universe)) {
+    if (!aeonMetricsExport.isOn(universe) || !hasLiveServers(universe)) {
       return false;
+    }
+    if (Util.isKubernetesBasedUniverse(universe)) {
+      return keyIsBehind(universe, integration);
     }
     return keyIsBehind(universe, integration)
         || !Objects.equals(
@@ -114,26 +119,29 @@ public class AeonPipelineRefresher {
         : "Update Aeon Metrics Scrape Interval For";
   }
 
-  private static boolean hasLiveVmServers(Universe universe) {
+  private static boolean hasLiveServers(Universe universe) {
     return universe.getNodes().stream()
-        .anyMatch(
-            n ->
-                n.state == NodeState.Live
-                    && (n.isMaster || n.isTserver)
-                    && universe.getCluster(n.placementUuid).getProviderCloudType(n)
-                        != CloudType.kubernetes);
+        .anyMatch(n -> n.state == NodeState.Live && (n.isMaster || n.isTserver));
   }
 
   private void submit(
       Universe universe, AeonIntegration integration, Instant now, String taskName) {
     Customer customer = Customer.get(universe.getCustomerId());
-    RegisterUniverseWithPACollector.Params params = new RegisterUniverseWithPACollector.Params();
-    params.setUniverseUUID(universe.getUniverseUUID());
-    params.customerUuid = customer.getUuid();
-    params.paCollectorUuid = universe.getUniverseDetails().getPaCollectorUuid();
-    params.mode = PaRegistrationMode.ONLINE;
-    params.aeonIntegrationUuid = integration.getUuid();
-    UUID taskUuid = commissioner.submit(TaskType.RegisterUniverseWithPACollector, params);
+    UUID taskUuid;
+    if (Util.isKubernetesBasedUniverse(universe)) {
+      UpgradeTaskParams params = new UpgradeTaskParams();
+      params.setUniverseUUID(universe.getUniverseUUID());
+      params.expectedUniverseVersion = universe.getVersion();
+      taskUuid = commissioner.submit(TaskType.KubernetesUpdateAeonIngestKey, params);
+    } else {
+      RegisterUniverseWithPACollector.Params params = new RegisterUniverseWithPACollector.Params();
+      params.setUniverseUUID(universe.getUniverseUUID());
+      params.customerUuid = customer.getUuid();
+      params.paCollectorUuid = universe.getUniverseDetails().getPaCollectorUuid();
+      params.mode = PaRegistrationMode.ONLINE;
+      params.aeonIntegrationUuid = integration.getUuid();
+      taskUuid = commissioner.submit(TaskType.RegisterUniverseWithPACollector, params);
+    }
     // The task runs from here on, whatever happens below.
     lastSubmitted.put(universe.getUniverseUUID(), now);
     CustomerTask.create(

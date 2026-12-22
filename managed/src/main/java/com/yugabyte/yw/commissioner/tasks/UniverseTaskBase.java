@@ -105,6 +105,7 @@ import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.common.kms.util.EncryptionAtRestUtil;
 import com.yugabyte.yw.common.nodeui.DumpEntitiesResponse;
 import com.yugabyte.yw.common.operator.KubernetesOperatorStatusUpdater;
+import com.yugabyte.yw.common.pa.PaRegistrationMode;
 import com.yugabyte.yw.common.rollback.TaskRollbackModule;
 import com.yugabyte.yw.common.utils.ManagedLoadBalancerUtil;
 import com.yugabyte.yw.forms.BackupRequestParams;
@@ -3835,6 +3836,79 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     }
     getRunnableTask().addSubTaskGroup(subTaskGroup);
     return subTaskGroup;
+  }
+
+  /**
+   * Registers the universe with its Perf Advisor collector, in the mode asked: with YBM first when
+   * it sends to an Aeon integration, then with the destination on the collector, then the universe
+   * itself.
+   */
+  protected void createPaRegistrationTasks(
+      UUID universeUuid,
+      UUID paCollectorUuid,
+      @Nullable PaRegistrationMode mode,
+      @Nullable UUID paEndpointUuid,
+      @Nullable UUID aeonIntegrationUuid) {
+    // YBM hears of the universe before its collector is told to send YBM anything, and what YBM
+    // refuses fails the task here.
+    if (mode != null && mode.requiresExportConfig() && aeonIntegrationUuid != null) {
+      SubTaskGroup aeonGroup =
+          createSubTaskGroup("RegisterUniverseWithAeon", SubTaskGroupType.ConfigureUniverse);
+      RegisterUniverseWithAeon.Params aeonParams = new RegisterUniverseWithAeon.Params();
+      aeonParams.setUniverseUUID(universeUuid);
+      aeonParams.aeonIntegrationUuid = aeonIntegrationUuid;
+      RegisterUniverseWithAeon aeonTask = createTask(RegisterUniverseWithAeon.class);
+      aeonTask.initialize(aeonParams);
+      aeonTask.setUserTaskUUID(getUserTaskUUID());
+      aeonGroup.addSubTask(aeonTask);
+      getRunnableTask().addSubTaskGroup(aeonGroup);
+    }
+
+    // The destination has to exist on the collector before a universe can name it, so this runs
+    // as its own group ahead of the registration rather than inside it.
+    if (mode != null && mode.requiresExportConfig()) {
+      SubTaskGroup pushGroup =
+          createSubTaskGroup("PushPaExportConfig", SubTaskGroupType.ConfigureUniverse);
+      PushPaExportConfig.Params pushParams = new PushPaExportConfig.Params();
+      pushParams.setUniverseUUID(universeUuid);
+      pushParams.paCollectorUuid = paCollectorUuid;
+      pushParams.paEndpointUuid = paEndpointUuid;
+      pushParams.aeonIntegrationUuid = aeonIntegrationUuid;
+      PushPaExportConfig pushTask = createTask(PushPaExportConfig.class);
+      pushTask.initialize(pushParams);
+      pushTask.setUserTaskUUID(getUserTaskUUID());
+      pushGroup.addSubTask(pushTask);
+      getRunnableTask().addSubTaskGroup(pushGroup);
+    }
+
+    SubTaskGroup subTaskGroup =
+        createSubTaskGroup("RegisterUniverseWithPaCollector", SubTaskGroupType.ConfigureUniverse);
+    RegisterUniverseWithPaCollector.Params subtaskParams =
+        new RegisterUniverseWithPaCollector.Params();
+    subtaskParams.setUniverseUUID(universeUuid);
+    subtaskParams.paCollectorUuid = paCollectorUuid;
+    subtaskParams.mode = mode;
+    subtaskParams.paEndpointUuid = paEndpointUuid;
+    subtaskParams.aeonIntegrationUuid = aeonIntegrationUuid;
+    RegisterUniverseWithPaCollector task = createTask(RegisterUniverseWithPaCollector.class);
+    task.initialize(subtaskParams);
+    task.setUserTaskUUID(getUserTaskUUID());
+    subTaskGroup.addSubTask(task);
+    getRunnableTask().addSubTaskGroup(subTaskGroup);
+  }
+
+  /** Unregisters the universe from its Perf Advisor collector. */
+  protected void createPaUnregistrationTasks(UUID universeUuid) {
+    SubTaskGroup subTaskGroup =
+        createSubTaskGroup("UnregisterUniverseFromPaCollector", SubTaskGroupType.ConfigureUniverse);
+    UnregisterUniverseFromPaCollector.Params subtaskParams =
+        new UnregisterUniverseFromPaCollector.Params();
+    subtaskParams.setUniverseUUID(universeUuid);
+    UnregisterUniverseFromPaCollector task = createTask(UnregisterUniverseFromPaCollector.class);
+    task.initialize(subtaskParams);
+    task.setUserTaskUUID(getUserTaskUUID());
+    subTaskGroup.addSubTask(task);
+    getRunnableTask().addSubTaskGroup(subTaskGroup);
   }
 
   /**

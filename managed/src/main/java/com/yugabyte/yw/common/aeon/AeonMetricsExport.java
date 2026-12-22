@@ -2,14 +2,19 @@
 
 package com.yugabyte.yw.common.aeon;
 
+import com.yugabyte.yw.common.KubernetesUtil;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
+import com.yugabyte.yw.common.pa.PaRegistrationMode;
 import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.MetricCollectionLevel;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import javax.annotation.Nullable;
 import javax.inject.Inject;
 import javax.inject.Singleton;
 
@@ -50,10 +55,47 @@ public class AeonMetricsExport {
 
   /**
    * Whether the universe's nodes may run the Aeon pipeline once registered with an integration: YBA
-   * collects the universe's metrics at all.
+   * collects the universe's metrics at all, and on K8s the chart mounts the collector's Secret as
+   * files. The pipeline reads its key from that file, which kubelet refreshes when the key is
+   * replaced; an env value would only change with a pod restart.
    */
   public boolean allowed(Universe universe) {
-    return !collectionLevel(universe).isDisableCollection();
+    if (collectionLevel(universe).isDisableCollection()) {
+      return false;
+    }
+    return !Util.isKubernetesBasedUniverse(universe)
+        || KubernetesUtil.isOtelSecretFilesSupported(
+            universe.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion);
+  }
+
+  /**
+   * The integration the universe's DB nodes would send their metrics to once registered as asked:
+   * the integration named for online mode, if the universe may run the pipeline and the integration
+   * has a key.
+   */
+  public Optional<AeonIntegration> integrationAfterRegistration(
+      Universe universe, @Nullable PaRegistrationMode mode, @Nullable UUID aeonIntegrationUuid) {
+    if (mode == null
+        || !mode.requiresExportConfig()
+        || aeonIntegrationUuid == null
+        || !allowed(universe)) {
+      return Optional.empty();
+    }
+    return AeonIntegration.get(
+            Customer.get(universe.getCustomerId()).getUuid(), aeonIntegrationUuid)
+        .filter(integration -> integration.currentKey().isPresent());
+  }
+
+  /**
+   * Whether registering the universe as asked adds, removes or moves the Aeon pipeline on its
+   * nodes. On K8s that takes a rolling restart of the pods.
+   */
+  public boolean registrationChangesPipeline(
+      Universe universe, @Nullable PaRegistrationMode mode, @Nullable UUID aeonIntegrationUuid) {
+    return !Objects.equals(
+        integration(universe).map(AeonIntegration::getUuid),
+        integrationAfterRegistration(universe, mode, aeonIntegrationUuid)
+            .map(AeonIntegration::getUuid));
   }
 
   /** The level YBA's own Prometheus scrapes the universe at, so Aeon gets what YBA has. */

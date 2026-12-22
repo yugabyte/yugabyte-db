@@ -96,6 +96,10 @@ public class KubernetesUtil {
   public static String MIN_VERSION_NON_ROOT_DB_STABLE = "2026.1.2.0-b0";
   public static String MIN_VERSION_NODE_EXPORTER_SIDECAR_PREVIEW = "2.33.0.0-b58";
   public static String MIN_VERSION_NODE_EXPORTER_SIDECAR_STABLE = "2026.2.0.0-b15";
+  // The first charts to mount the collector's Secret as files, which the Aeon pipeline reads its
+  // ingest key from.
+  public static String MIN_VERSION_OTEL_SECRET_FILES_PREVIEW = "2.33.0.0-b9999";
+  public static String MIN_VERSION_OTEL_SECRET_FILES_STABLE = "2026.2.1.0-b9999";
 
   public static boolean isNonRestartGflagsUpgradeSupported(String universeSoftwareVersion) {
     return Util.compareYBVersions(
@@ -124,6 +128,17 @@ public class KubernetesUtil {
                 universeSoftwareVersion,
                 MIN_VERSION_NODE_EXPORTER_SIDECAR_STABLE,
                 MIN_VERSION_NODE_EXPORTER_SIDECAR_PREVIEW,
+                true)
+            >= 0;
+  }
+
+  /** Whether the chart for this DB version mounts the collector's Secret as files. */
+  public static boolean isOtelSecretFilesSupported(@Nullable String universeSoftwareVersion) {
+    return universeSoftwareVersion != null
+        && Util.compareYBVersions(
+                universeSoftwareVersion,
+                MIN_VERSION_OTEL_SECRET_FILES_STABLE,
+                MIN_VERSION_OTEL_SECRET_FILES_PREVIEW,
                 true)
             >= 0;
   }
