@@ -77,6 +77,7 @@ MACHINE_API int64_t machine_create(char *name, machine_coroutine_t function,
 	machine->main_arg = arg;
 	machine->server_tls_ctx = NULL;
 	machine->client_tls_ctx = NULL;
+	machine->yb_tls_cache_epoch = 0;
 	machine->name = NULL;
 	if (name) {
 		machine->name = strdup(name);
