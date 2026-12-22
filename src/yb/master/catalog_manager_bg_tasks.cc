@@ -99,6 +99,10 @@ DEFINE_test_flag(bool, pause_catalog_manager_bg_loop_start, false,
 DEFINE_test_flag(bool, pause_catalog_manager_bg_loop_end, false,
                  "Pause the bg tasks thread at the end of the loop.");
 
+DEFINE_test_flag(int32, delay_bg_refresh_ysql_history_retention_pin_ms, 0,
+                 "Sleep this long before a non-leader master's bg tasks thread reloads the ysql "
+                 "history retention pin.");
+
 DECLARE_bool(enable_ysql);
 DECLARE_bool(TEST_echo_service_enabled);
 DECLARE_int32(transaction_table_num_tablets_per_tserver);
@@ -362,6 +366,10 @@ void CatalogManagerBgTasks::Run() {
         master_->ysql_backends_manager()->AbortAllJobs();
         catalog_manager_->online_schema_change().Reset();
         was_leader_ = false;
+      }
+      if (FLAGS_TEST_delay_bg_refresh_ysql_history_retention_pin_ms > 0) {
+        SleepFor(MonoDelta::FromMilliseconds(
+            FLAGS_TEST_delay_bg_refresh_ysql_history_retention_pin_ms));
       }
       WARN_NOT_OK(
           catalog_manager_->RefreshYsqlHistoryRetentionPin(),
