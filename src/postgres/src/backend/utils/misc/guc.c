@@ -113,6 +113,13 @@ extern bool yb_conn_mgr_modifying_defaults;
 static const char *yb_conn_mgr_skip_check_name = NULL;
 
 /*
+ * YB: The pending GUC reports come from a ConnMgr replay ('G' packet). Set when
+ * the replay is applied, cleared once ReportChangedGUCOptions() has sent them,
+ * which happens before the next message is read.
+ */
+static bool yb_conn_mgr_reporting_replay = false;
+
+/*
  * YB: GUC storage variables for CM logical-client metadata.
  * Written by Odyssey on every client attach via the 'G' packet; read back
  * by pg_stat_activity through the PgBackendStatus shared memory entry.
@@ -2349,6 +2356,8 @@ YbSetYsqlConnMgrGucDefaults(const char *data, int len)
 	const char *value;
 	bool		skip_check;
 
+	yb_conn_mgr_reporting_replay = true;
+
 	while (yb_conn_mgr_next_guc_entry(&ptr, end, &name, &value, &skip_check))
 	{
 		GucContext	gucctx = superuser() ? PGC_SU_BACKEND : PGC_BACKEND;
@@ -2401,6 +2410,8 @@ YbSetYsqlConnMgrSessionState(const char *data, int len)
 {
 	const char *ptr = data;
 	const char *end = data + len;
+
+	yb_conn_mgr_reporting_replay = true;
 
 	PG_TRY();
 	{
@@ -3017,6 +3028,8 @@ ReportChangedGUCOptions(void)
 		if (YbIsClientYsqlConnMgr())
 			conf->status &= ~(YB_GUC_VALUE_RESET | YB_GUC_DEFAULT_RESET);
 	}
+
+	yb_conn_mgr_reporting_replay = false;
 }
 
 /*
@@ -3050,7 +3063,12 @@ ReportGUCOption(struct config_generic *record)
 		{
 			uint8		flags = 0;
 
-			if (record->flags & GUC_REPORT)
+			/*
+			 * YB: ConnMgr never forwards the reports of a replay to the client,
+			 * so send only the raw value. Converting it could fail the replay:
+			 * the client may have switched client_encoding since setting it.
+			 */
+			if ((record->flags & GUC_REPORT) && !yb_conn_mgr_reporting_replay)
 				flags |= YB_PARAM_STATUS_REPORT_ENABLED;
 
 			/*
