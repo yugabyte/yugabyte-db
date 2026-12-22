@@ -1573,39 +1573,38 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
   }
 
   /**
-   * Whether the AZ holds the only master in the zone the DB prefers most for master leadership. The
-   * DB's sys catalog affinity pass hands leadership back to such a master within seconds, so a
-   * stepdown off it never sticks. Scores zones the way YBA configures them: by leaderPreference
-   * rank when any zone has one, otherwise preferred (isAffinitized) ahead of the rest.
+   * The AZ whose single master is the only one in the zone the DB prefers most for master
+   * leadership, or null. The DB's sys catalog affinity pass hands leadership back to such a master
+   * within seconds, so a stepdown off it never sticks.
    */
   @VisibleForTesting
-  static boolean isOnlyMasterInBestLeaderZone(
-      PlacementInfo placementInfo, Map<UUID, Integer> masters, UUID azUUID) {
-    if (masters.getOrDefault(azUUID, 0) != 1) {
-      return false;
+  @Nullable
+  static UUID onlyMasterInBestLeaderZone(PlacementInfo placementInfo, Map<UUID, Integer> masters) {
+    boolean ranked = placementInfo.hasRankOrdering();
+    Map<UUID, Integer> scores =
+        masters.entrySet().stream()
+            .filter(e -> e.getValue() > 0)
+            .collect(
+                Collectors.toMap(
+                    Entry::getKey,
+                    e -> leaderZoneScore(placementInfo.findByAZUUID(e.getKey()), ranked)));
+    if (scores.isEmpty()) {
+      return null;
     }
-    List<Integer> ranks =
-        placementInfo.hasRankOrdering()
-            ? placementInfo
-                .azStream()
-                .map(az -> az.leaderPreference)
-                .filter(rank -> rank > 0)
-                .distinct()
-                .sorted()
-                .collect(Collectors.toList())
-            : null;
-    int score = leaderZoneScore(placementInfo.findByAZUUID(azUUID), ranks);
-    return masters.entrySet().stream()
-        .filter(e -> !e.getKey().equals(azUUID) && e.getValue() > 0)
-        .allMatch(e -> score < leaderZoneScore(placementInfo.findByAZUUID(e.getKey()), ranks));
+    int best = Collections.min(scores.values());
+    List<UUID> bestAZs =
+        scores.keySet().stream().filter(az -> scores.get(az) == best).collect(Collectors.toList());
+    return bestAZs.size() == 1 && masters.get(bestAZs.get(0)) == 1 ? bestAZs.get(0) : null;
   }
 
-  /** Lower is preferred, as in the DB's GetMoreEligibleSysCatalogLeaders. */
-  private static int leaderZoneScore(@Nullable PlacementAZ az, @Nullable List<Integer> ranks) {
-    if (ranks != null) {
-      return az != null && az.leaderPreference > 0
-          ? ranks.indexOf(az.leaderPreference)
-          : ranks.size();
+  /**
+   * Lower is preferred, as in the DB's GetMoreEligibleSysCatalogLeaders. Scores zones the way YBA
+   * configures them: by leaderPreference rank when any zone has one, otherwise preferred
+   * (isAffinitized) ahead of the rest.
+   */
+  private static int leaderZoneScore(@Nullable PlacementAZ az, boolean ranked) {
+    if (ranked) {
+      return az != null && az.leaderPreference > 0 ? az.leaderPreference : Integer.MAX_VALUE;
     }
     return az != null && az.isAffinitized ? 0 : 1;
   }
@@ -1679,6 +1678,10 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
             && newPlacement.masters.values().stream().mapToInt(Integer::intValue).sum() > 1
             && confGetter.getConfForScope(
                 getUniverse(), UniverseConfKeys.ybUpgradeStepDownMasterLeader);
+    UUID noStepDownAz =
+        stepDownMasterLeader
+            ? onlyMasterInBestLeaderZone(newPlacement.placementInfo, newPlacement.masters)
+            : null;
 
     Map<String, Object> universeOverrides = HelmUtils.convertYamlToMap(universeOverridesStr);
     for (Entry<UUID, Integer> entry : serversToUpdate.entrySet()) {
@@ -1690,10 +1693,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
         continue;
       }
 
-      boolean stepDownInAz =
-          stepDownMasterLeader
-              && !isOnlyMasterInBestLeaderZone(
-                  newPlacement.placementInfo, newPlacement.masters, azUUID);
+      boolean stepDownInAz = stepDownMasterLeader && !azUUID.equals(noStepDownAz);
       if (stepDownMasterLeader && !stepDownInAz) {
         log.info("Skipping master leader stepdown in AZ {}: leadership would return", azUUID);
       }

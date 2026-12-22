@@ -77,24 +77,23 @@ public class KubernetesTaskBaseTest {
     assertEquals(podName, pod);
   }
 
-  // Per AZ, one character each: preferred (1/0), leaderPreference rank, master count. The AZ at
-  // index target is the one whose master would be rolled.
+  // Per AZ, one character each: preferred (1/0), leaderPreference rank, master count. Expected is
+  // the index of the AZ that holds the only master in the best zone, or -1 for none.
   @Test
   @Parameters({
-    "000, 000, 111, 0, false", // no preferred zones
-    "111, 000, 111, 0, false", // every zone preferred (the default)
-    "100, 000, 111, 0, true", // the only master in the only preferred zone
-    "100, 000, 111, 1, false", // a master outside the preferred zone
-    "110, 000, 111, 0, false", // two preferred zones tie
-    "100, 000, 211, 0, false", // a second master shares the preferred zone
-    "100, 000, 101, 0, true", // a zone without masters does not count
-    "000, 120, 111, 0, true", // ranked: rank 1 beats rank 2 and unranked
-    "000, 120, 111, 1, false", // ranked: rank 2 is beaten by rank 1
-    "000, 110, 111, 0, false", // ranked tie
-    "111, 210, 111, 1, true", // ranks override the preferred flag
+    "000, 000, 111, -1", // no preferred zones
+    "111, 000, 111, -1", // every zone preferred (the default)
+    "100, 000, 111, 0", // the only master in the only preferred zone
+    "110, 000, 111, -1", // two preferred zones tie
+    "100, 000, 211, -1", // a second master shares the preferred zone
+    "100, 000, 101, 0", // a zone without masters does not count
+    "100, 000, 011, -1", // the preferred zone has no master, the others tie
+    "000, 120, 111, 0", // ranked: rank 1 beats rank 2 and unranked
+    "000, 110, 111, -1", // ranked tie
+    "111, 210, 111, 1", // ranks override the preferred flag
   })
-  public void testIsOnlyMasterInBestLeaderZone(
-      String preferred, String ranks, String masters, int target, boolean expected) {
+  public void testOnlyMasterInBestLeaderZone(
+      String preferred, String ranks, String masters, int expected) {
     PlacementRegion region = new PlacementRegion();
     Map<UUID, Integer> masterCounts = new HashMap<>();
     List<UUID> azUUIDs = new ArrayList<>();
@@ -112,8 +111,7 @@ public class KubernetesTaskBaseTest {
     PlacementInfo placementInfo = new PlacementInfo();
     placementInfo.cloudList.add(cloud);
     assertEquals(
-        expected,
-        KubernetesTaskBase.isOnlyMasterInBestLeaderZone(
-            placementInfo, masterCounts, azUUIDs.get(target)));
+        expected == -1 ? null : azUUIDs.get(expected),
+        KubernetesTaskBase.onlyMasterInBestLeaderZone(placementInfo, masterCounts));
   }
 }
