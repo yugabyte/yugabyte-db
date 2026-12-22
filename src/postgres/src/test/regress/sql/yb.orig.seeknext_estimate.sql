@@ -57,8 +57,8 @@ insert into queries (qid, query) select qid, query from query_gen;
 -- The backward distinct scans have a hint, because on small groups the planner
 -- estimates that a plain backward scan under a Unique costs less.  The hint
 -- makes DocDB's seeks, nexts and prevs free for the planner, and the distinct
--- scan, which returns fewer rows, then costs less.  The estimated counts do
--- not depend on it.
+-- scan, which never returns more rows, then costs no more than that plan.  The
+-- estimated counts do not depend on the hint.
 insert into queries (qid, query)
 with colocations(colo, qidcolo) as (
     values ('', 10000),
@@ -429,9 +429,9 @@ where g.qid = x.qid
   and ("Node Type" like '% Backward') <> g.is_backward
 order by x.qid, x.nid;
 
--- should return only 17001 and 27001: f1's groups have one row each, so a
--- distinct scan saves nothing over the plain one.  Any other row is a distinct
--- scan whose estimates the checks below no longer cover.
+-- should return only 17001 and 27001, the forward queries on f1: its groups
+-- have one row each, so a distinct scan saves nothing over the plain one.  Any
+-- other row is a query that no longer tests the estimates of a distinct scan.
 select q.qid, x."Node Type"
 from queries q join check_seeknext_estimates x on x.qid = q.qid
 where q.query like '%select distinct %' and x."Node Type" not like 'Distinct %'

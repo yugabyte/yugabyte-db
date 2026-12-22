@@ -49,12 +49,13 @@ select
     replace(rng.predicate, '##COL##', s.predicol) ||
     case when s.qidoff = 8 then ' order by a desc' else '' end as query
 from relations r, ranges rng, scans s
--- an equality leaves one group, whose scan has no direction
+-- an equality makes the ORDER BY redundant, so scan 8 would repeat scan 6
 where not (s.qidoff = 8 and rng.qidbase = 100);
 -- Distinct Index Only Scans over bl, forward and backward: two groups of about
--- 6000 rows, and the forward scans without DISTINCT.  Column c is unique, and a
--- one-row-per-group distinct scan ties with the plain scan, which the Unique
--- above the distinct path then loses; it is not listed.
+-- 6000 rows, and the forward scans without DISTINCT.  Column c is unique and is
+-- not listed: a forward one-row-per-group distinct scan ties with the plain
+-- scan and then loses because of the Unique above it, and a backward one costs
+-- more.
 insert into queries values
     (10902, $$select distinct bl from ce.r$$),
     (10903, $$select bl from ce.r$$),
@@ -183,16 +184,16 @@ from colocations c_colo,
      scans s,
      columns c
 where not (s.is_only_scan and c.col = 'pk');
--- distinct index scans over the seeknext-style columns: f3 skips with nexts
--- (group size at the forward seek-forward threshold), the rest with a seek
--- per group; dv1 is a single group.  f1's one-row groups are left out: the
--- forward distinct scan ties with the plain scan, and the backward one costs
--- more.  Without a hint, the plans of backward f3 and of f4 in both directions
--- change with the fetch limit, while the fetch-limit variants below require
--- them to stay fixed.  The hint on 80103, 80202, 80203 and their colocated
--- twins makes DocDB's seeks, nexts and prevs free for the planner.  The
--- distinct scan, which returns fewer rows, then costs less under every fetch
--- limit.
+-- distinct index scans over the seeknext-style columns: forward f3 skips with
+-- nexts (group size at the seek-forward threshold), backward f3 and the rest
+-- with a seek per group; dv1 is a single group.  f1's one-row groups are left
+-- out: the forward distinct scan ties with the plain scan, and the backward
+-- one costs more.  Without a hint, the plans of backward f3 and of f4 in both
+-- directions change with the fetch limit, while the fetch-limit variants below
+-- require them to stay fixed.  The hint on 80103, 80202, 80203 and their
+-- colocated twins makes DocDB's seeks, nexts and prevs free for the planner.
+-- The distinct scan, which returns fewer rows, then costs less under every
+-- fetch limit.
 -- 805xx/806xx are the scans of all five columns without DISTINCT.
 insert into queries (qid, query)
 with colocations(colo, qidcolo) as (
