@@ -55,6 +55,8 @@ merged             10:36 west, 10:30 east, 10:27 north, 10:21 west, 10:15 east, 
 
 Once it has 10 rows, it stops. Each stream contributes at most 10 rows, so a query over S streams reads at most S times LIMIT rows. Without merge scan, the database reads every open order in the three regions and sorts them all to find the newest 10.
 
+The database sends the requests for all the streams together, so streams on different tablets are read at the same time. This doesn't use [parallel query](../../../additional-features/parallel-query/) workers, and the planner doesn't combine merge scan with a parallel scan of the same index.
+
 ## Requirements
 
 Merge scan requires the [cost-based optimizer](../../../best-practices-operations/ysql-yb-enable-cbo/) to be set to `on`, which is the default for new universes deployed using yugabyted, YugabyteDB Anywhere, or YugabyteDB Aeon. Any other value of `yb_enable_cbo`, including `off` and the `legacy_*` modes, disables merge scan. If the cost-based optimizer isn't on in your cluster, turn it on for a session:
@@ -317,7 +319,7 @@ The planner chooses plans by cost. Merging has a per-row cost that grows with th
 - The query needs more streams than `yb_max_merge_scan_streams`.
 - `yb_enable_cbo` isn't `on`.
 - The IN list is a parameter of a prepared statement that runs with a generic plan, such as `region = ANY ($1)` or `region IN ($1, $2, $3)`. The planner can't count the streams until it knows the values. A custom plan for the same statement uses merge scan. Parameters elsewhere in the query, such as a bound on the ordered column, don't prevent merge scan, and neither do the conditions derived for a bucket column.
-- The plan is a parallel query plan.
+- The plan is a parallel query plan. Merge scan reads its streams at the same time without parallel query workers, and isn't combined with them.
 - The table is a temporary table.
 - The scan is an input of a hash join, or the inner side of a batched nested loop join. Merge scan is used for the outer side of a batched nested loop join.
 
