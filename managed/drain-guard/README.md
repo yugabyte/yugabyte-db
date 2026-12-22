@@ -155,5 +155,14 @@ make             # format, vet, test and build build/drain-guard for this platfo
 make build-all   # build/drain-guard-<os>-<arch> for each of PLATFORMS
 ```
 
+These binaries run in FIPS mode, where TLS rejects certificates with an RSA key below 2048 bits or
+a SHA-1 signature. `GODEBUG=fips140=off` in the environment turns it off.
+
+`docker/build-image.sh --repository <repository> --tag <tag>` builds the container image for one
+architecture, this machine's unless `--arch` is given. It needs docker and a login to quay.io for
+the base image. The image only carries the binary: the `yugabyte` chart's init container copies
+`/opt/drain-guard/bin/drain-guard` out of it, and drain-guard runs in the universe's own image,
+whose yb-admin matches the universe's version.
+
 drain-guard needs a yb-admin with `are_nodes_safe_to_take_down` (2024.2.8.0+, 2025.1.4.0+ or
 2025.2+), matching the universe's version.
