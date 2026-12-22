@@ -33,6 +33,7 @@
 #include "yb/tablet/tablet.h"
 #include "yb/tserver/tserver_service.pb.h"
 
+#include "yb/util/flag_validators.h"
 #include "yb/util/flags.h"
 #include "yb/util/logging.h"
 #include "yb/util/monotime.h"
@@ -56,6 +57,9 @@ DEFINE_test_flag(bool, ysql_ddl_fail_transaction_status_poll, false,
     "If true, fails the transaction status poll with an error instead of polling the transaction "
     "coordinator.");
 
+DEFINE_test_flag(bool, cdcsdk_fail_publication_ddl_catalog_check, false,
+    "If true, the publication DDL poller's catalog check fails without reading the catalog.");
+
 DEFINE_test_flag(bool, yb_test_table_rewrite_keep_old_table, false,
     "Used together with the PG GUC yb_test_table_rewrite_keep_old_table in "
     "some unit tests where we want to test schema version mismatch error on "
@@ -65,6 +69,12 @@ DEFINE_test_flag(bool, yb_test_table_rewrite_keep_old_table, false,
 DEFINE_RUNTIME_int32(ddl_requester_liveness_check_interval_secs, 10,
     "Interval in seconds between liveness checks for a background DDL operation's initiating "
     "transaction. If the transaction is detected as aborted, the background operation is stopped.");
+
+DEFINE_RUNTIME_int32(cdcsdk_publication_ddl_catalog_check_retry_interval_ms, 10000,
+    "Interval in milliseconds between retries of a failed catalog check by the publication DDL "
+    "poller. The poller reads the catalog to find whether a publication DDL committed.");
+DEFINE_validator(cdcsdk_publication_ddl_catalog_check_retry_interval_ms,
+    FLAG_GT_VALUE_VALIDATOR(0));
 
 using std::string;
 using std::vector;
@@ -972,15 +982,14 @@ void PublicationVerificationTask::CreateAndStartTask(
 }
 
 Status PublicationVerificationTask::FirstStep() {
-  // Schedule verify transaction with some delay.
-  this->ScheduleNextStepWithDelay(
-      [this] { return VerifyTransaction(); }, "VerifyTransaction",
-      MonoDelta::FromMilliseconds(FLAGS_ysql_transaction_bg_task_wait_ms));
+  TransactionPending();
   return Status::OK();
 }
 
 void PublicationVerificationTask::TransactionPending() {
-  this->ScheduleNextStep([this] { return VerifyTransaction(); }, "VerifyTransaction");
+  this->ScheduleNextStepWithDelay(
+      [this] { return VerifyTransaction(); }, "VerifyTransaction",
+      MonoDelta::FromMilliseconds(FLAGS_ysql_transaction_bg_task_wait_ms));
 }
 
 Status PublicationVerificationTask::ValidateRunnable() {
@@ -1000,6 +1009,30 @@ void PublicationVerificationTask::FinishPollTransaction(bool /*aborted*/) {
 }
 
 Status PublicationVerificationTask::CheckPublication() {
+  const auto committed = ReadOutcomeFromCatalog();
+  if (!committed.ok()) {
+    // Ending the task would leave the record unresolved until the next leader change, since
+    // nothing else starts a poller. ValidateRunnable stops the retries once the record is resolved
+    // or the leader changes.
+    YB_LOG_EVERY_N_SECS(WARNING, 10) << "Catalog check of publication DDL " << ddl_state_->id()
+                                     << " failed, retrying: " << committed.status();
+    ScheduleNextStepWithDelay(
+        std::bind(&PublicationVerificationTask::CheckPublication, this), "CheckPublication",
+        MonoDelta::FromMilliseconds(FLAGS_cdcsdk_publication_ddl_catalog_check_retry_interval_ms));
+    return Status::OK();
+  }
+
+  committed_ = *committed;
+  LOG(INFO) << "The transaction of publication DDL " << ddl_state_->id() << " has finished, "
+            << (committed_ ? "committed" : "aborted") << " according to the catalog";
+  Complete();
+  return Status::OK();
+}
+
+Result<bool> PublicationVerificationTask::ReadOutcomeFromCatalog() {
+  SCHECK(
+      !FLAGS_TEST_cdcsdk_fail_publication_ddl_catalog_check, IllegalState,
+      "Injected failure of the publication DDL catalog check");
   SysCdcsdkPublicationDdlStateEntryPB pb;
   {
     auto l = ddl_state_->LockForRead();
@@ -1015,32 +1048,27 @@ Status PublicationVerificationTask::CheckPublication() {
       std::find_if(publications.begin(), publications.end(), [&pb](const auto& oid_and_info) {
         return oid_and_info.second.pub_name == pb.publication_name();
       });
-  committed_ = false;
-  if (publication != publications.end()) {
-    // The RPC refuses a DDL with no tables to add.
-    DCHECK(!pb.table_id_to_add().empty());
-    // Compare relation oids, which a table rewrite keeps, not DocDB ids, which it changes. A table
-    // rewritten since the DDL is still found under its old DocDB id, because the rewrite keeps the
-    // old table hidden while a slot has it. An id that is gone was in no slot, so a wrong verdict
-    // for it undoes nothing.
-    std::vector<PgOid> relation_oids_to_add;
-    for (const auto& table_id : pb.table_id_to_add()) {
-      if (const auto table = catalog_manager_.GetTableInfo(table_id)) {
-        relation_oids_to_add.push_back(VERIFY_RESULT(table->GetPgTableOid()));
-      }
-    }
-    const auto members = VERIFY_RESULT(sys_catalog_.ReadPgPublicationRelInfo(database_oid));
-    if (const auto it = members.find(publication->first); it != members.end()) {
-      committed_ = std::ranges::any_of(relation_oids_to_add, [&it](PgOid relation_oid) {
-        return std::ranges::find(it->second, relation_oid) != it->second.end();
-      });
+  if (publication == publications.end()) {
+    return false;
+  }
+  // The RPC refuses a DDL with no tables to add.
+  DCHECK(!pb.table_id_to_add().empty());
+  // Compare relation oids, which a table rewrite keeps, not DocDB ids, which it changes. A table
+  // rewritten since the DDL is still found under its old DocDB id, because the rewrite keeps the
+  // old table hidden while a slot has it. An id that is gone was in no slot, so a wrong verdict
+  // for it rolls back nothing.
+  std::vector<PgOid> relation_oids_to_add;
+  for (const auto& table_id : pb.table_id_to_add()) {
+    if (const auto table = catalog_manager_.GetTableInfo(table_id)) {
+      relation_oids_to_add.push_back(VERIFY_RESULT(table->GetPgTableOid()));
     }
   }
-
-  LOG(INFO) << "The transaction of publication DDL " << ddl_state_->id() << " has finished, "
-            << (committed_ ? "committed" : "aborted") << " according to the catalog";
-  Complete();
-  return Status::OK();
+  const auto members = VERIFY_RESULT(sys_catalog_.ReadPgPublicationRelInfo(database_oid));
+  const auto it = members.find(publication->first);
+  return it != members.end() &&
+         std::ranges::any_of(relation_oids_to_add, [&it](PgOid relation_oid) {
+           return std::ranges::find(it->second, relation_oid) != it->second.end();
+         });
 }
 
 void PublicationVerificationTask::TaskCompleted(const Status& status) {

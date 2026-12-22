@@ -7,6 +7,8 @@ import static com.yugabyte.yw.common.AssertHelper.assertPlatformException;
 import static com.yugabyte.yw.common.TestHelper.createTempFile;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
@@ -547,6 +549,62 @@ public class SupportBundleControllerTest extends FakeDBApplication {
                 downloadSupportBundle(
                     customer.getUuid(), universe.getUniverseUUID(), sb1.getBundleUUID()));
     assertEquals(NOT_FOUND, result.status());
+    assertAuditEntry(0, customer.getUuid());
+  }
+
+  /* ==== Bundle of another universe ==== */
+
+  private SupportBundle createBundleInOtherUniverse() {
+    Universe otherUniverse = ModelFactory.createUniverse("other-universe", customer.getId());
+    UUID bundleUUID = UUID.randomUUID();
+    String fileName = bundleUUID.toString() + ".tar.gz";
+    createTempFile(fakeSupportBundleBasePath, fileName, "test-bundle-content");
+    SupportBundle bundle =
+        new SupportBundle(
+            bundleUUID,
+            otherUniverse.getUniverseUUID(),
+            fakeSupportBundleBasePath + fileName,
+            new Date(),
+            new Date(),
+            new BundleDetails(EnumSet.allOf(BundleDetails.ComponentType.class), 0, 0),
+            SupportBundleStatusType.Success);
+    bundle.save();
+    return bundle;
+  }
+
+  @Test
+  public void testGetSupportBundleOfOtherUniverse() {
+    SupportBundle bundle = createBundleInOtherUniverse();
+    Result result =
+        assertPlatformException(
+            () ->
+                getSupportBundle(
+                    customer.getUuid(), universe.getUniverseUUID(), bundle.getBundleUUID()));
+    assertEquals(BAD_REQUEST, result.status());
+  }
+
+  @Test
+  public void testDownloadSupportBundleOfOtherUniverse() {
+    SupportBundle bundle = createBundleInOtherUniverse();
+    Result result =
+        assertPlatformException(
+            () ->
+                downloadSupportBundle(
+                    customer.getUuid(), universe.getUniverseUUID(), bundle.getBundleUUID()));
+    assertEquals(BAD_REQUEST, result.status());
+  }
+
+  @Test
+  public void testDeleteSupportBundleOfOtherUniverse() {
+    SupportBundle bundle = createBundleInOtherUniverse();
+    Result result =
+        assertPlatformException(
+            () ->
+                deleteSupportBundle(
+                    customer.getUuid(), universe.getUniverseUUID(), bundle.getBundleUUID()));
+    assertEquals(BAD_REQUEST, result.status());
+    assertNotNull(SupportBundle.get(bundle.getBundleUUID()));
+    assertTrue(new File(bundle.getPath()).exists());
     assertAuditEntry(0, customer.getUuid());
   }
 

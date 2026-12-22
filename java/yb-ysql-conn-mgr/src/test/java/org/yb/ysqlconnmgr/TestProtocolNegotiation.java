@@ -18,6 +18,8 @@ import static org.yb.AssertionWrappers.assertNull;
 import static org.yb.AssertionWrappers.assertTrue;
 import static org.yb.ysqlconnmgr.PgWireProtocol.BE_AUTHENTICATION;
 import static org.yb.ysqlconnmgr.PgWireProtocol.BE_NEGOTIATE_PROTOCOL_VERSION;
+import static org.yb.ysqlconnmgr.PgWireProtocol.GSS_ENC_REQUEST_CODE;
+import static org.yb.ysqlconnmgr.PgWireProtocol.SSL_REQUEST_CODE;
 import static org.yb.ysqlconnmgr.PgWireProtocol.protocolVersion;
 
 import java.util.Arrays;
@@ -151,5 +153,45 @@ public class TestProtocolNegotiation extends BaseYsqlConnMgr {
           "unsupported frontend protocol %d.0: server supports 3.0 to 3.0", major);
       assertTrue(error.message(), error.message().endsWith(expected));
     }
+  }
+
+  private static void assertUnsupportedProtocol(ErrorResponse error, int code) {
+    assertEquals("FATAL", error.severity());
+    assertEquals("0A000", error.sqlstate());
+    // Odyssey prefixes its own errors with "odyssey: <client id>: ".
+    String expected = String.format(
+        "unsupported frontend protocol %d.%d: server supports 3.0 to 3.0",
+        code >>> 16, code & 0xffff);
+    assertTrue(error.message(), error.message().endsWith(expected));
+  }
+
+  /**
+   * As in PostgreSQL, a client gets one SSLRequest and one GSSENCRequest, and no GSSENCRequest
+   * inside TLS. A request beyond that is not a startup message: it must be rejected with a FATAL,
+   * not answered again or authenticated. The builder sends its "startup message" with the request
+   * code as the protocol version, which is such a request followed by parameters that the server
+   * never reads.
+   */
+  @Test
+  public void testRepeatedEncryptionRequestRejected() throws Exception {
+    // SSLRequest inside TLS.
+    assertUnsupportedProtocol(
+        rawConnBuilder().ssl().protocolVersion(SSL_REQUEST_CODE).connectExpectingError(),
+        SSL_REQUEST_CODE);
+    // GSSENCRequest inside TLS.
+    assertUnsupportedProtocol(
+        rawConnBuilder().ssl().protocolVersion(GSS_ENC_REQUEST_CODE).connectExpectingError(),
+        GSS_ENC_REQUEST_CODE);
+    // Second GSSENCRequest in plaintext.
+    assertUnsupportedProtocol(
+        rawConnBuilder().gssEncRequestFirst().protocolVersion(GSS_ENC_REQUEST_CODE)
+            .connectExpectingError(),
+        GSS_ENC_REQUEST_CODE);
+  }
+
+  @Test
+  public void testSslAfterDeclinedGssEncRequest() throws Exception {
+    // A declined GSSENCRequest does not use up the client's one SSLRequest.
+    checkStartup(rawConnBuilder().gssEncRequestFirst().ssl(), false).close();
   }
 }
