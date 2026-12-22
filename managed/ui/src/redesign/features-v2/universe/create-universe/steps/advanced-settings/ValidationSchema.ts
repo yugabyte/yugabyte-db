@@ -10,6 +10,8 @@ import {
 } from '../../helpers/duplicatePortValidation';
 import { getCommunicationPortFieldIds } from '../../utils/createUniversePayload';
 import { awsArnStringSchema } from '../../fields/arn-field/awsArnValidation';
+import { isCloudVendorCloudType } from '@app/components/configRedesign/providerRedesign/utils';
+import { userTagsSchema } from './userTagsValidation';
 
 export interface OtherAdvancedValidationOptions {
   providerCode?: CloudType;
@@ -44,6 +46,8 @@ export const OtherAdvancedValidationSchema = (
       ? Yup.string().required(t('accessKeyRequired'))
       : Yup.string().notRequired(),
     awsArnString: awsArnStringSchema(t),
+    // Tags are dropped from the payload for non-cloud-vendor providers, so don't block on them.
+    ...(isCloudVendorCloudType(providerCode) && { instanceTags: userTagsSchema(t) }),
     ...portShape
   }).test('unique-deployment-ports', '', function (value) {
     if (!canOverrideCommunicationPorts(providerCode)) return true;
