@@ -2122,7 +2122,7 @@ class PgClientSession::Impl {
     TableIds tables_to_drop(req.dropped_table_ids().begin(), req.dropped_table_ids().end());
     const auto master_time = VERIFY_RESULT(client_.AlterPublicationModifyTables(
         GetPgsqlNamespaceId(req.database_oid()), req.publication_name(), tables_to_add,
-        tables_to_drop, *metadata, context->GetClientDeadline()));
+        tables_to_drop, *metadata, clock()->Now(), context->GetClientDeadline()));
     if (master_time.is_valid()) {
       clock()->Update(master_time);
     }

@@ -2110,7 +2110,8 @@ YbIsSimpleRowFilterExpr(Node *node)
  * have their WAL garbage collected before a publication scoped replication
  * slot is protected.  That is why this runs inline, inside the DDL, rather
  * than from a post-commit hook: an error here aborts the DDL.  The dropped
- * tables go in the same call.
+ * tables go in the same call, so that the master knows them when the DDL
+ * commits.
  *
  * Only the tables this DDL changes are sent, i.e. the members now minus
  * 'old_relids' and the other way round: the master undoes exactly the added
