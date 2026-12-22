@@ -3284,10 +3284,6 @@ Status CatalogManager::RestoreSysCatalogSlowPitr(
   LOG_WITH_PREFIX(INFO) << "PITR: In leader term " << LeaderTerm()
                         << ", wrote " << write_batch.size() << " entries to rocksdb";
 
-  if (LeaderTerm() >= 0) {
-    RETURN_NOT_OK(ElectedAsLeaderCb());
-  }
-
   return Status::OK();
 }
 
@@ -3348,10 +3344,6 @@ Status CatalogManager::RestoreSysCatalogFastPitr(
     tablet->TriggerHybridTimeFilterCompactionIfNeeded();
   }
 
-  if (LeaderTerm() >= 0) {
-    RETURN_NOT_OK(ElectedAsLeaderCb());
-  }
-
   return Status::OK();
 }
 
@@ -3363,6 +3355,12 @@ Status CatalogManager::RestoreSysCatalog(
     s = RestoreSysCatalogFastPitr(restoration, tablet);
   } else {
     s = RestoreSysCatalogSlowPitr(restoration, tablet);
+  }
+  if (s.ok() && leader_mode) {
+    // Reload the sys catalog. The caller decides leader_mode and has fenced the catalog manager
+    // by it, and only the reload lifts that fence. Deciding again here by the leader lease could
+    // disagree with the caller, for example when the lease expired in between.
+    s = ElectedAsLeaderCb();
   }
   if (!s.ok() && leader_mode) {
     LOG_WITH_PREFIX_AND_FUNC(INFO)
