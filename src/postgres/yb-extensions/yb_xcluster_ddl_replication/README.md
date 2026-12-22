@@ -224,6 +224,13 @@ this extension:
 | `sql_drop` | `handle_sql_drop` | DDLs that dropped objects |
 | `table_rewrite` | `handle_table_rewrite` | Table-rewriting DDLs |
 
+All of them are `ENABLE ALWAYS`, so they also fire in sessions with
+`session_replication_role = replica`, which Postgres uses to skip triggers left
+at the default.  Without that, a superuser or `yb_db_admin` could set that role
+to run DDLs that are neither captured on the source nor blocked on the target.
+Databases where the extension was installed before the install script did this
+are switched by YSQL migration V117.
+
 - `handle_ddl_start` fetches the replication role and caches it in a global
   for the other entry points to reuse, marks this node as the one being
   processed (see [The processing rule](#the-processing-rule)), and resets the
