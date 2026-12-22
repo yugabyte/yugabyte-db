@@ -426,7 +426,17 @@ public class YNPConfigGenerator {
   private void populateFromUniverse(ConfigParams params, ObjectNode rootNode) {
     Universe universe = Objects.requireNonNull(params.getUniverse());
     ObjectNode ynpNode = (ObjectNode) rootNode.get("ynp");
-    setCommunicationPorts(ynpNode, universe.getUniverseDetails().communicationPorts);
+    UniverseTaskParams.CommunicationPorts ports = universe.getUniverseDetails().communicationPorts;
+    if (params.getNodeDetails() != null) {
+      // The universe's saved ports are still the old ones while an Edit Universe that changes
+      // them is running (they are only persisted at the end of the task). The node carries the
+      // ports it is being provisioned with, and the node agent checks node_exporter on the node's
+      // port, so every port YNP configures or prechecks must come from the node.
+      ports =
+          UniverseTaskParams.CommunicationPorts.exportToCommunicationPorts(
+              new UniverseTaskParams.CommunicationPorts(), params.getNodeDetails());
+    }
+    setCommunicationPorts(ynpNode, ports);
     ynpNode.put("is_ybcontroller_disabled", !universe.getUniverseDetails().isEnableYbc());
     ynpNode.put(
         "is_configure_clockbound",
