@@ -113,11 +113,13 @@ extern bool yb_conn_mgr_modifying_defaults;
 static const char *yb_conn_mgr_skip_check_name = NULL;
 
 /*
- * YB: The pending GUC reports come from a ConnMgr replay ('G' packet). Set when
- * the replay is applied, cleared once ReportChangedGUCOptions() has sent them,
- * which happens before the next message is read.
+ * YB: Whether GUC_REPORT values are also reported for the client, in its
+ * encoding. Set to false while processing ConnMgr's 'G' and 'g' packets and
+ * back to true once their GUC reports are sent. ConnMgr never forwards those
+ * reports to the client, and the conversion may fail because client_encoding
+ * may have changed since the value was set.
  */
-static bool yb_conn_mgr_reporting_replay = false;
+static bool yb_conn_mgr_client_guc_report_enabled = true;
 
 /*
  * YB: GUC storage variables for CM logical-client metadata.
@@ -2356,7 +2358,7 @@ YbSetYsqlConnMgrGucDefaults(const char *data, int len)
 	const char *value;
 	bool		skip_check;
 
-	yb_conn_mgr_reporting_replay = true;
+	yb_conn_mgr_client_guc_report_enabled = false;
 
 	while (yb_conn_mgr_next_guc_entry(&ptr, end, &name, &value, &skip_check))
 	{
@@ -2395,6 +2397,7 @@ YbResetYsqlConnMgrGucDefaults(void)
 	 */
 	PG_TRY();
 	{
+		yb_conn_mgr_client_guc_report_enabled = false;
 		yb_conn_mgr_modifying_defaults = true;
 		ResetAllOptions();
 	}
@@ -2411,7 +2414,7 @@ YbSetYsqlConnMgrSessionState(const char *data, int len)
 	const char *ptr = data;
 	const char *end = data + len;
 
-	yb_conn_mgr_reporting_replay = true;
+	yb_conn_mgr_client_guc_report_enabled = false;
 
 	PG_TRY();
 	{
@@ -3029,7 +3032,7 @@ ReportChangedGUCOptions(void)
 			conf->status &= ~(YB_GUC_VALUE_RESET | YB_GUC_DEFAULT_RESET);
 	}
 
-	yb_conn_mgr_reporting_replay = false;
+	yb_conn_mgr_client_guc_report_enabled = true;
 }
 
 /*
@@ -3063,12 +3066,8 @@ ReportGUCOption(struct config_generic *record)
 		{
 			uint8		flags = 0;
 
-			/*
-			 * YB: ConnMgr never forwards the reports of a replay to the client,
-			 * so send only the raw value. Converting it could fail the replay:
-			 * the client may have switched client_encoding since setting it.
-			 */
-			if ((record->flags & GUC_REPORT) && !yb_conn_mgr_reporting_replay)
+			if ((record->flags & GUC_REPORT) &&
+				yb_conn_mgr_client_guc_report_enabled)
 				flags |= YB_PARAM_STATUS_REPORT_ENABLED;
 
 			/*
