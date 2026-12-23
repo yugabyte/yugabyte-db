@@ -84,6 +84,14 @@ SELECT yb_index_check('abcd_b_c_d_idx'::regclass::oid);
 DELETE FROM abcd WHERE a = 11; -- Reset
 SELECT yb_index_check('abcd_b_c_d_idx'::regclass::oid);
 
+-- Consistent index marked invalid
+UPDATE pg_index SET indisvalid = FALSE WHERE indexrelid = 'abcd_b_c_d_idx'::regclass;
+:force_cache_refresh
+SELECT yb_index_check('abcd_b_c_d_idx'::regclass::oid);
+SELECT indisvalid FROM pg_index WHERE indexrelid = 'abcd_b_c_d_idx'::regclass;
+UPDATE pg_index SET indisvalid = TRUE WHERE indexrelid = 'abcd_b_c_d_idx'::regclass;
+:force_cache_refresh
+
 -- Spurious Index Row
 UPDATE pg_index SET indisready = FALSE, indisvalid = FALSE, indislive = FALSE WHERE indexrelid = 'abcd_b_c_d_idx'::regclass;
 :force_cache_refresh

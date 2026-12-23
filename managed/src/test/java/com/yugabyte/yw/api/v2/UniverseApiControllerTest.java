@@ -659,6 +659,66 @@ public class UniverseApiControllerTest extends UniverseTestBase {
     assertThat(v1CreateParams.getPrimaryCluster().userIntent.providerSpecifications, hasSize(1));
   }
 
+  private UniverseDefinitionTaskParams createUniverseCapturingParams(UniverseCreateSpec createSpec)
+      throws ApiException, IOException {
+    setNewUIEnabled();
+    AtomicReference<UniverseDefinitionTaskParams> paramsRef = new AtomicReference<>();
+    setupUniverse(createSpec, paramsRef::set);
+    return paramsRef.get();
+  }
+
+  // A provider without zones in the placement needs no node settings yet.
+  @Test
+  public void testCreateUniverseV2WithUnplacedProviderSpec() throws ApiException, IOException {
+    Provider unplaced = createUnplacedProvider();
+    UniverseCreateSpec createSpec = getUniverseCreateSpecV2Multicloud();
+    createSpec
+        .getSpec()
+        .getClusters()
+        .get(0)
+        .addProviderSpecsItem(new ClusterPerProviderSpec().provider(unplaced.getUuid()));
+
+    UserIntent userIntent =
+        createUniverseCapturingParams(createSpec).getPrimaryCluster().userIntent;
+
+    assertNoNodeSettings(userIntent.getProviderSpecification(unplaced.getUuid()));
+  }
+
+  // Node settings become required once the provider's zones are in the placement.
+  @Test
+  public void testCreateUniverseV2PlacedProviderSpecWithoutNodeSettings() throws ApiException {
+    setNewUIEnabled();
+    Provider duplicate = createDuplicateProvider();
+    UniverseCreateSpec createSpec = getUniverseCreateSpecV2Multicloud();
+    ClusterSpec primarySpec = createSpec.getSpec().getClusters().get(0);
+    primarySpec.addProviderSpecsItem(new ClusterPerProviderSpec().provider(duplicate.getUuid()));
+    primarySpec.setPartitionsSpec(geoPartitionsWithDuplicateProvider(duplicate, false));
+
+    ApiException ex = assertThrows(ApiException.class, () -> setupUniverse(createSpec, null));
+    assertEquals(400, ex.getCode());
+    assertThat(ex.getResponseBody(), containsString("nodesSpecs.tserverSpecification must be set"));
+  }
+
+  @Test
+  public void testCreateUniverseV2DedicatedWithUnplacedProviderSpec()
+      throws ApiException, IOException {
+    Provider unplaced = createUnplacedProvider();
+    UniverseCreateSpec createSpec = getUniverseCreateSpecV2Multicloud();
+    ClusterSpec primarySpec = createSpec.getSpec().getClusters().get(0);
+    primarySpec.dedicatedNodes(true);
+    ProviderRootNodesSpec placedNodesSpec = primarySpec.getProviderSpecs().get(0).getNodesSpecs();
+    placedNodesSpec.masterSpecification(
+        new ProviderNodeSpec()
+            .instanceType(ApiUtils.UTIL_INST_TYPE)
+            .storageSpec(placedNodesSpec.getTserverSpecification().getStorageSpec()));
+    primarySpec.addProviderSpecsItem(new ClusterPerProviderSpec().provider(unplaced.getUuid()));
+
+    UserIntent userIntent =
+        createUniverseCapturingParams(createSpec).getPrimaryCluster().userIntent;
+
+    assertNoNodeSettings(userIntent.getProviderSpecification(unplaced.getUuid()));
+  }
+
   @Test
   public void testCreateUniverseWithRRV2() throws ApiException, IOException {
     AtomicReference<UniverseDefinitionTaskParams> paramsRef = new AtomicReference<>();

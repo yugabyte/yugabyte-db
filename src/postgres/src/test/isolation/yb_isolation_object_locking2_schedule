@@ -1,0 +1,4 @@
+test: yb.orig.alter_partitioned_table_locks
+test: yb.orig.detach-partition-concurrently-1
+test: yb.orig.batched_copy_concurrent_ddl
+test: yb.orig.batched_copy_new_partition

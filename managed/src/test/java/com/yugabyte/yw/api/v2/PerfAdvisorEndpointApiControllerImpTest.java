@@ -189,7 +189,7 @@ public class PerfAdvisorEndpointApiControllerImpTest extends FakeDBApplication {
                     authToken));
 
     assertThat(list.status(), equalTo(BAD_REQUEST));
-    assertThat(contentAsString(list), containsString("online mode is not enabled"));
+    assertThat(contentAsString(list), containsString("connected mode is not enabled"));
   }
 
   @Test
