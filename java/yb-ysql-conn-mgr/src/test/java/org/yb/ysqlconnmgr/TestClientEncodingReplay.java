@@ -83,6 +83,17 @@ public class TestClientEncodingReplay extends BaseYsqlConnMgr {
     return holder;
   }
 
+  // The values of every ParameterStatus the client got for the given setting, in order.
+  private static List<String> reportedValues(PipelineResult result, String name) {
+    List<String> values = new ArrayList<>();
+    for (Pair<String, String> status : result.parameterStatuses()) {
+      if (status.getFirst().equals(name)) {
+        values.add(status.getSecond());
+      }
+    }
+    return values;
+  }
+
   // A non-ASCII value set after switching to LATIN1 mid-session replays onto a backend that
   // starts on UTF8 and reads back unchanged in LATIN1.
   @Test
@@ -156,13 +167,7 @@ public class TestClientEncodingReplay extends BaseYsqlConnMgr {
       PipelineResult result = client.createPipeline(LATIN1)
           .query("SET SESSION AUTHORIZATION \"" + role + "\"")
           .run();
-      List<String> reported = new ArrayList<>();
-      for (Pair<String, String> status : result.parameterStatuses()) {
-        if (status.getFirst().equals("session_authorization")) {
-          reported.add(status.getSecond());
-        }
-      }
-      assertEquals(Arrays.asList(role), reported);
+      assertEquals(Arrays.asList(role), reportedValues(result, "session_authorization"));
     }
   }
 
@@ -219,16 +224,29 @@ public class TestClientEncodingReplay extends BaseYsqlConnMgr {
       PipelineResult result = client.createPipeline(LATIN1)
           .query("SET TimeZone = '" + zone + "'")
           .run();
-      List<String> reported = new ArrayList<>();
-      for (Pair<String, String> status : result.parameterStatuses()) {
-        if (status.getFirst().equals("TimeZone")) {
-          reported.add(status.getSecond());
-        }
-      }
-      assertEquals(Arrays.asList(zone), reported);
+      assertEquals(Arrays.asList(zone), reportedValues(result, "TimeZone"));
       try (WireConn holder = pinCurrentBackend(db, client)) {
         client.createPipeline(LATIN1)
             .query("SHOW TimeZone").row(zone)
+            .query("SHOW client_encoding").row("LATIN1")
+            .run();
+      }
+    }
+  }
+
+  // The same for search_path, with a non-ASCII schema name.
+  @Test
+  public void testNonAsciiSearchPathReplayedForLatin1Client() throws Exception {
+    String db = createDatabase();
+    String searchPath = "\"sch\u00e9ma\"";
+    try (WireConn client = connect(db, "LATIN1")) {
+      PipelineResult result = client.createPipeline(LATIN1)
+          .query("SET search_path = " + searchPath)
+          .run();
+      assertEquals(Arrays.asList(searchPath), reportedValues(result, "search_path"));
+      try (WireConn holder = pinCurrentBackend(db, client)) {
+        client.createPipeline(LATIN1)
+            .query("SHOW search_path").row(searchPath)
             .query("SHOW client_encoding").row("LATIN1")
             .run();
       }
