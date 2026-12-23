@@ -65,8 +65,8 @@ class GcpReplaceRootVolumeMethod(ReplaceRootVolumeMethod):
             args.zone, args.search_pattern, operation_type) is not None
 
     # get_disk finds a disk only by device name and only while it is attached, so these read the
-    # instance's boot disk instead. A detach or attach shows there only once it is done; until
-    # then, it is an operation on the instance.
+    # instance's boot disk instead. While a detach or attach runs, that can show either state, so
+    # only the operation on the instance tells that it is still running.
     def _is_disk_mounted(self, host_info, volume_id, args):
         # A disk being detached still shows on the instance, but is about to leave it.
         return (self._check(
