@@ -31,7 +31,7 @@
 --              table like a row that a sequential scan reads in passing,
 --              although the fetch is the dearer of the two.  The queries stay
 --              clear of the range where that could decide an order: an index
---              scan here reads rows numbering at most an eighth of the
+--              scan here reads rows numbering under a quarter of the
 --              table's, or more than all of them.
 -- Labels tied on a ranking's keys are joined with '=' (e.g. 'gin_j=seq').
 -- Cost columns list their values in cost_rank order, work columns in rt_rank
@@ -46,8 +46,9 @@ set client_min_messages to 'warning';
 ------------------------------------------------------------------------------
 -- Build the query set.  Each base query is templated over the table: @T@ is
 -- d, which is not colocated, or dC, which is colocated, with 1000 added to
--- the qid.  Every query has the row with id 4321 in its result: org 21,
--- flag 1, code '00004321', word 'kedaba', type 'a'.
+-- the qid.  The queries search for the values of the row with id 4321 (org
+-- 21, flag 1, code '00004321', word 'kedaba', type 'a'), except the ones on
+-- the key "rare" and on the partial index.
 ------------------------------------------------------------------------------
 delete from queries;
 insert into queries
@@ -114,7 +115,9 @@ base(qid, descr, labels, tmpl) as (
      $q$select * from @T@ t where v @@ 'org2:* & id4321' and word like 'k%'$q$),
     -- 9xx: pairs of a ybgin index scan (odd qid) and an LSM index scan (the
     -- next qid) that return the same rows: one row, the 100 rows of an org,
-    -- and the 6667 rows with flag 1.
+    -- and the 6667 rows with flag 1.  The ybgin index of the last pair is the
+    -- partial one, which holds the 100 rows of org 22, and the scan looks up
+    -- an element that every row of the table has.
     (901, 'j @> one id',      '{gin_jpath}',
      $q$select * from @T@ t where j @> '{"id": 4321}'$q$),
     (902, 'code = const',     '{lsm_code}',
@@ -126,7 +129,11 @@ base(qid, descr, labels, tmpl) as (
     (905, 'tags @> {flag 1}', '{gin_tags}',
      $q$select * from @T@ t where tags @> '{2}'$q$),
     (906, 'flag = 1',         '{lsm_flag}',
-     $q$select * from @T@ t where flag = 1$q$)
+     $q$select * from @T@ t where flag = 1$q$),
+    (907, 'tags @> {common}, org 22', '{gin_tags_org22}',
+     $q$select * from @T@ t where tags @> '{1}' and org = 22$q$),
+    (908, 'org = 22',         '{lsm_org}',
+     $q$select * from @T@ t where org = 22$q$)
 )
 select b.qid + r.qoff, b.descr || ' [' || r.rel || ']',
        replace(b.tmpl, '@T@', r.rel), r.prefix, b.labels
@@ -154,6 +161,8 @@ select qid, query from queries order by qid;
   904 | select * from d t where org = 21
   905 | select * from d t where tags @> '{2}'
   906 | select * from d t where flag = 1
+  907 | select * from d t where tags @> '{1}' and org = 22
+  908 | select * from d t where org = 22
  1101 | select * from dC t where code = '00004321' and org = 21
  1102 | select * from dC t where word = 'kedaba'
  1201 | select * from dC t where j @> '{"id": 4321}' and org = 21 and flag = 1
@@ -174,7 +183,9 @@ select qid, query from queries order by qid;
  1904 | select * from dC t where org = 21
  1905 | select * from dC t where tags @> '{2}'
  1906 | select * from dC t where flag = 1
-(40 rows)
+ 1907 | select * from dC t where tags @> '{1}' and org = 22
+ 1908 | select * from dC t where org = 22
+(44 rows)
 
 ------------------------------------------------------------------------------
 -- Plan validation: every (query, method) pair must have planned to the
@@ -295,17 +306,19 @@ select g.qid, g.descr gin_query, l.descr lsm_query, g.actual_rows,
        g.rows_scanned = l.rows_scanned                          same_rows_scanned,
        g.total_cost / l.total_cost between 0.95 and 1.2         costed_alike
 from costs g join costs l on l.qid = g.qid + 1
-where g.qid % 1000 in (901, 903, 905)
+where g.qid % 1000 in (901, 903, 905, 907)
 order by g.qid;
- qid  |       gin_query       |     lsm_query     | actual_rows | same_rows_scanned | costed_alike 
-------+-----------------------+-------------------+-------------+-------------------+--------------
-  901 | j @> one id [d]       | code = const [d]  |           1 | t                 | t
-  903 | tags @> {org 21} [d]  | org = 21 [d]      |         100 | t                 | t
-  905 | tags @> {flag 1} [d]  | flag = 1 [d]      |        6667 | t                 | t
- 1901 | j @> one id [dC]      | code = const [dC] |           1 | t                 | t
- 1903 | tags @> {org 21} [dC] | org = 21 [dC]     |         100 | t                 | t
- 1905 | tags @> {flag 1} [dC] | flag = 1 [dC]     |        6667 | t                 | t
-(6 rows)
+ qid  |           gin_query           |     lsm_query     | actual_rows | same_rows_scanned | costed_alike 
+------+-------------------------------+-------------------+-------------+-------------------+--------------
+  901 | j @> one id [d]               | code = const [d]  |           1 | t                 | t
+  903 | tags @> {org 21} [d]          | org = 21 [d]      |         100 | t                 | t
+  905 | tags @> {flag 1} [d]          | flag = 1 [d]      |        6667 | t                 | t
+  907 | tags @> {common}, org 22 [d]  | org = 22 [d]      |         100 | t                 | t
+ 1901 | j @> one id [dC]              | code = const [dC] |           1 | t                 | t
+ 1903 | tags @> {org 21} [dC]         | org = 21 [dC]     |         100 | t                 | t
+ 1905 | tags @> {flag 1} [dC]         | flag = 1 [dC]     |        6667 | t                 | t
+ 1907 | tags @> {common}, org 22 [dC] | org = 22 [dC]     |         100 | t                 | t
+(8 rows)
 
 ------------------------------------------------------------------------------
 -- The pair that returns 6667 rows, with a LIMIT that the first response of

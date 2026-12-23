@@ -31,7 +31,7 @@
 --              table like a row that a sequential scan reads in passing,
 --              although the fetch is the dearer of the two.  The queries stay
 --              clear of the range where that could decide an order: an index
---              scan here reads rows numbering at most an eighth of the
+--              scan here reads rows numbering under a quarter of the
 --              table's, or more than all of them.
 -- Labels tied on a ranking's keys are joined with '=' (e.g. 'gin_j=seq').
 -- Cost columns list their values in cost_rank order, work columns in rt_rank
@@ -47,8 +47,9 @@ set client_min_messages to 'warning';
 ------------------------------------------------------------------------------
 -- Build the query set.  Each base query is templated over the table: @T@ is
 -- d, which is not colocated, or dC, which is colocated, with 1000 added to
--- the qid.  Every query has the row with id 4321 in its result: org 21,
--- flag 1, code '00004321', word 'kedaba', type 'a'.
+-- the qid.  The queries search for the values of the row with id 4321 (org
+-- 21, flag 1, code '00004321', word 'kedaba', type 'a'), except the ones on
+-- the key "rare" and on the partial index.
 ------------------------------------------------------------------------------
 delete from queries;
 
@@ -120,7 +121,9 @@ base(qid, descr, labels, tmpl) as (
 
     -- 9xx: pairs of a ybgin index scan (odd qid) and an LSM index scan (the
     -- next qid) that return the same rows: one row, the 100 rows of an org,
-    -- and the 6667 rows with flag 1.
+    -- and the 6667 rows with flag 1.  The ybgin index of the last pair is the
+    -- partial one, which holds the 100 rows of org 22, and the scan looks up
+    -- an element that every row of the table has.
     (901, 'j @> one id',      '{gin_jpath}',
      $q$select * from @T@ t where j @> '{"id": 4321}'$q$),
     (902, 'code = const',     '{lsm_code}',
@@ -132,7 +135,11 @@ base(qid, descr, labels, tmpl) as (
     (905, 'tags @> {flag 1}', '{gin_tags}',
      $q$select * from @T@ t where tags @> '{2}'$q$),
     (906, 'flag = 1',         '{lsm_flag}',
-     $q$select * from @T@ t where flag = 1$q$)
+     $q$select * from @T@ t where flag = 1$q$),
+    (907, 'tags @> {common}, org 22', '{gin_tags_org22}',
+     $q$select * from @T@ t where tags @> '{1}' and org = 22$q$),
+    (908, 'org = 22',         '{lsm_org}',
+     $q$select * from @T@ t where org = 22$q$)
 )
 select b.qid + r.qoff, b.descr || ' [' || r.rel || ']',
        replace(b.tmpl, '@T@', r.rel), r.prefix, b.labels
@@ -220,7 +227,7 @@ select g.qid, g.descr gin_query, l.descr lsm_query, g.actual_rows,
        g.rows_scanned = l.rows_scanned                          same_rows_scanned,
        g.total_cost / l.total_cost between 0.95 and 1.2         costed_alike
 from costs g join costs l on l.qid = g.qid + 1
-where g.qid % 1000 in (901, 903, 905)
+where g.qid % 1000 in (901, 903, 905, 907)
 order by g.qid;
 
 ------------------------------------------------------------------------------

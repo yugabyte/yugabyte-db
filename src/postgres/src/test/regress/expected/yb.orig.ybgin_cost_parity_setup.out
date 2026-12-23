@@ -39,7 +39,8 @@ create extension pg_trgm;
 -- dC is its colocated twin.
 --
 -- Each column that the queries filter on has an LSM index, a ybgin index, or
--- both; j has a ybgin index of each of its two operator classes.
+-- both; j has a ybgin index of each of its two operator classes, and tags
+-- has a second ybgin index, a partial one that holds the rows of org 22.
 ------------------------------------------------------------------------------
 create table d (
     id int,
@@ -82,6 +83,8 @@ create index nonconcurrently d_word_trgm on d using ybgin (word gin_trgm_ops);
 create index nonconcurrently d_j on d using ybgin (j);
 create index nonconcurrently d_j_path on d using ybgin (j jsonb_path_ops);
 create index nonconcurrently d_tags on d using ybgin (tags);
+create index nonconcurrently d_tags_org22 on d using ybgin (tags)
+    where org = 22;
 create index nonconcurrently d_v on d using ybgin (v);
 create index nonconcurrently dc_org on dC (org asc);
 create index nonconcurrently dc_flag on dC (flag asc);
@@ -92,6 +95,8 @@ create index nonconcurrently dc_word_trgm on dC using ybgin (word gin_trgm_ops);
 create index nonconcurrently dc_j on dC using ybgin (j);
 create index nonconcurrently dc_j_path on dC using ybgin (j jsonb_path_ops);
 create index nonconcurrently dc_tags on dC using ybgin (tags);
+create index nonconcurrently dc_tags_org22 on dC using ybgin (tags)
+    where org = 22;
 create index nonconcurrently dc_v on dC using ybgin (v);
 analyze d;
 analyze dC;
@@ -121,6 +126,7 @@ insert into methods values
     ('gin_j',     'IndexScan(t @P@_j)',         'j'),
     ('gin_jpath', 'IndexScan(t @P@_j_path)',    'j_path'),
     ('gin_tags',  'IndexScan(t @P@_tags)',      'tags'),
+    ('gin_tags_org22', 'IndexScan(t @P@_tags_org22)', 'tags_org22'),
     ('gin_v',     'IndexScan(t @P@_v)',         'v');
 -- Run a single query under EXPLAIN (FORMAT JSON) with the supplied hint
 -- comment, or with none when hint is null, and return the plan tree.  With

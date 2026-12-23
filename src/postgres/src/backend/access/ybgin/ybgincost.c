@@ -39,6 +39,14 @@
 #include "utils/selfuncs.h"
 
 /*
+ * The most that arraycontsel() and tsmatchsel() estimate for an element that
+ * ANALYZE did not list: DEFAULT_CONTAIN_SEL of array_selfuncs.c and
+ * DEFAULT_TS_MATCH_SEL of ts_selfuncs.c, which are equal and local to those
+ * files.
+ */
+#define YBGIN_UNLISTED_ELEMENT_MAX_FREQUENCY 0.005
+
+/*
  * An entry that the statistics of an indexed column hold, with the index rows
  * of that entry as a fraction of the table's rows.
  */
@@ -217,7 +225,10 @@ ybgin_collect_column_entries(GinState *ginstate, VariableStatData *vardata,
 
 	memset(col, 0, sizeof(YbginColumnEntries));
 
-	/* The numbers end with the minimum and the maximum frequency. */
+	/*
+	 * After the frequency of each element, the numbers hold the minimum and
+	 * the maximum frequency.  An array column has one more number after them.
+	 */
 	if (get_attstatsslot(&sslot, vardata->statsTuple,
 						 STATISTIC_KIND_MCELEM, InvalidOid,
 						 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS) &&
@@ -233,11 +244,13 @@ ybgin_collect_column_entries(GinState *ginstate, VariableStatData *vardata,
 
 		/*
 		 * ANALYZE stores a minimum frequency after the listed elements, and
-		 * an element that is not listed is at most that frequent.  Take half
-		 * of the minimum for it.  arraycontsel() and tsmatchsel() take that
-		 * half too, and cap it at their default selectivity.
+		 * an element that is not listed is at most that frequent.  As
+		 * arraycontsel() and tsmatchsel() do, take half of the minimum for
+		 * it, and no more than their default selectivity.
 		 */
-		col->unlisted_frequency = sslot.numbers[sslot.nvalues] / 2 * nonnull;
+		col->unlisted_frequency =
+			Min(sslot.numbers[sslot.nvalues] / 2,
+				YBGIN_UNLISTED_ELEMENT_MAX_FREQUENCY) * nonnull;
 		return;
 	}
 
@@ -283,9 +296,10 @@ ybgin_entry_frequency(GinState *ginstate, YbginColumnEntries *col,
  * fetched rows.
  *
  * The fetched fraction is ybgin_entry_frequency() of the entries that the
- * scan reads, no less than 'qual_selec' and no more than one.  Where the
- * query is not a constant, the scan has no entry to read or the indexed
- * column has no statistics, the fraction is 'qual_selec'.
+ * scan reads, scaled by the selectivity of the predicate of a partial index,
+ * no less than 'qual_selec' and no more than one.  Where the query is not a
+ * constant, the scan has no entry to read or the indexed column has no
+ * statistics, the fraction is 'qual_selec'.
  */
 static Selectivity
 ybgin_required_entry_selectivity(PlannerInfo *root, IndexOptInfo *index,
@@ -340,6 +354,16 @@ ybgin_required_entry_selectivity(PlannerInfo *root, IndexOptInfo *index,
 		MemoryContextDelete(tmpcxt);
 	}
 	ReleaseVariableStats(vardata);
+
+	/*
+	 * The frequency is a fraction of all the base rows, and a partial index
+	 * has index rows only for the base rows that satisfy its predicate.  The
+	 * entries are taken to be as frequent among those rows as among all.
+	 */
+	if (index->indpred != NIL)
+		frequency *= clauselist_selectivity(root, index->indpred,
+											index->rel->relid, JOIN_INNER,
+											NULL);
 
 	return Min(Max(qual_selec, frequency), 1.0);
 }
@@ -407,11 +431,12 @@ ybgincostestimate(struct PlannerInfo *root, struct IndexPath *path,
 	/*
 	 * The executor rechecks the index clauses on every row that DocDB
 	 * returns, so the cost of the recheck is spread evenly over the path's
-	 * rows.  cost_index() adds the cost of the local filters and of the
-	 * target list after this returns, and it does not record them as spread
-	 * evenly.  A Limit therefore charges them only for the rows that follow
-	 * the scan's first response, which is less than it charges for an LSM
-	 * index scan by at most their cost for the rows of one response.
+	 * rows.  After this returns, cost_index() adds cpu_tuple_cost and the cost
+	 * of every filter of the scan, storage filters included, for each of
+	 * those rows, and the cost of the target list.  It does not record them
+	 * as spread evenly.  A Limit therefore charges them only for the rows
+	 * that follow the scan's first response, which is too little by at most
+	 * their cost for the rows of one response.
 	 */
 	cost_qual_eval(&recheck_cost, indexquals, root);
 	startup_cost += recheck_cost.startup;
