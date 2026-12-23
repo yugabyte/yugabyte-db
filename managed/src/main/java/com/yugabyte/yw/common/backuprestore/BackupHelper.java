@@ -2061,6 +2061,8 @@ public class BackupHelper {
                 successMarkerStrs.put(bL, successMarkerStr);
               });
     } catch (CancellationException e) {
+      log.warn(
+          "Fetching success marker for universe {} was aborted: {}", universeUUID, e.getMessage());
       // TaskExecutor records an abort only when the exception it gets is a CancellationException,
       // not when one is among its causes.
       throw e;

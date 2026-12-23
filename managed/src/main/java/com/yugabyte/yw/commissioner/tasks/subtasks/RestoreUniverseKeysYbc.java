@@ -125,6 +125,7 @@ public class RestoreUniverseKeysYbc extends RestoreUniverseKeysTaskBase {
           }
       }
     } catch (CancellationException e) {
+      log.warn("{} was aborted: {}", getName(), e.getMessage());
       // TaskExecutor records an abort only when the exception it gets is a CancellationException.
       throw e;
     } catch (Exception e) {
