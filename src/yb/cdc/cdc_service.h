@@ -119,9 +119,29 @@ using TabletIdCDCCheckpointMap = std::unordered_map<TabletId, TabletCDCCheckpoin
 using TabletIdStreamIdSet = std::set<std::pair<TabletId, xrepl::StreamId>>;
 using StreamIdSet = std::set<xrepl::StreamId>;
 using StreamIdHybridTimeMap = std::unordered_map<xrepl::StreamId, HybridTime>;
+using StreamIdActiveTimeMap = std::unordered_map<xrepl::StreamId, uint64_t>;
 using TableIdToStreamIdMap =
     std::unordered_map<TableId, std::pair<TabletId, std::unordered_set<xrepl::StreamId>>>;
 using RollBackTabletIdCheckpointMap = std::unordered_map<const std::string*, RollbackBarrierInfo>;
+
+// Active times of the replication slots bound to a publication, found in one UpdatePeersAndMetrics
+// pass.
+//
+// When a table is dropped from a publication, a bound slot stops reading it. But the slot keeps
+// the table, because the table may be added back. So the table's tablet rows must not expire while
+// the slot is still read. For this, a bound slot's tablet rows expire based on the slot's active
+// time: the latest active time among all its tablet rows. UpdatePeersAndMetrics saves this time in
+// the slot's row.
+struct BoundSlotActiveTimes {
+  // The active time already saved in each slot's row. Slots whose row has none are left out.
+  StreamIdActiveTimeMap existing_active_time;
+  // The latest active time among each slot's tablet rows, found in this UpdatePeersAndMetrics pass.
+  // UpdateBoundSlotActiveTimes saves it in the slot's row if it is later than the existing one.
+  StreamIdActiveTimeMap latest_active_time;
+
+  // For each slot, the later of the two times.
+  StreamIdActiveTimeMap Max() const;
+};
 
 // Non-exhaustive list of simulated error codes for the errors that can occur in GetChanges().
 // Currently these error codes are being employed to test errors retryable by virtual WAL.
@@ -217,14 +237,14 @@ class CDCServiceImpl : public CDCServiceIf {
   Result<TabletCheckpoint> TEST_GetTabletInfoFromCache(const TabletStreamInfo& producer_tablet);
 
   void ProcessEntryForCdcsdk(
-      const CDCStateTableEntry& entry,
-      const StreamMetadata& stream_metadata,
+      const CDCStateTableEntry& entry, const StreamMetadata& stream_metadata,
       const std::shared_ptr<tablet::TabletPeer>& tablet_peer,
       TabletIdCDCCheckpointMap& tablet_min_checkpoint_map,
       StreamIdSet* slot_entries_to_be_deleted = nullptr,
       const std::unordered_map<NamespaceId, uint64_t>& namespace_to_min_record_id_commit_time =
-      std::unordered_map<NamespaceId, uint64_t>{},
-      TableIdToStreamIdMap* expired_tables_map = nullptr);
+          std::unordered_map<NamespaceId, uint64_t>{},
+      TableIdToStreamIdMap* expired_tables_map = nullptr,
+      const StreamIdActiveTimeMap* slot_active_times = nullptr);
 
   void ProcessEntryForXCluster(
       const CDCStateTableEntry& entry,
@@ -384,15 +404,26 @@ class CDCServiceImpl : public CDCServiceIf {
   template <class ReqType, class RespType>
   bool CheckOnline(const ReqType* req, RespType* resp, rpc::RpcContext* rpc);
 
+  // For a bound slot, a tablet that looks expired by its own active time is checked again with the
+  // slot's active time (see BoundSlotActiveTimes). That time comes from 'slot_active_times' when
+  // given. Otherwise it is read from the slot's row.
   Status CheckStreamActive(
-      const TabletStreamInfo& producer_tablet, const int64_t& last_active_time_passed = 0);
+      const TabletStreamInfo& producer_tablet, const int64_t& last_active_time_passed = 0,
+      const StreamIdActiveTimeMap* slot_active_times = nullptr);
 
   Status CheckTabletNotOfInterest(
       const TabletStreamInfo& producer_tablet, int64_t last_active_time_passed = 0,
       bool deletion_check = false);
 
   bool CheckTabletExpiredOrNotOfInterest(
-      const TabletStreamInfo& producer_tablet, int64_t last_active_time_passed);
+      const TabletStreamInfo& producer_tablet, int64_t last_active_time_passed,
+      const StreamIdActiveTimeMap* slot_active_times = nullptr);
+
+  // Returns the slot's active time of a bound slot (see BoundSlotActiveTimes). It comes from
+  // 'slot_active_times' when given. Otherwise it is read from the slot's row. Returns nullopt for
+  // other streams, and when the slot's row has no active time yet.
+  Result<std::optional<uint64_t>> GetActiveTimeOfBoundSlot(
+      const xrepl::StreamId& stream_id, const StreamIdActiveTimeMap* slot_active_times);
 
   Result<int64_t> GetLastActiveTime(
       const TabletStreamInfo& producer_tablet, bool ignore_cache = false);
@@ -569,15 +600,21 @@ class CDCServiceImpl : public CDCServiceIf {
       const TabletId& tablet_id, const StreamMetadata& stream_metadata,
       const tablet::TabletPeerPtr& tablet_peer);
 
+  // When 'bound_slot_active_times' is given, also fills it in the same scan.
   Result<std::unordered_map<NamespaceId, uint64_t>> GetNamespaceMinRecordIdCommitTimeMap(
       const CDCStateTableRange& table_range, Status* iteration_status,
-      StreamIdSet* slot_entries_to_be_deleted);
+      StreamIdSet* slot_entries_to_be_deleted,
+      BoundSlotActiveTimes* bound_slot_active_times = nullptr);
 
   Status PopulateTabletCheckPointInfo(
       TabletIdCDCCheckpointMap& cdcsdk_min_checkpoint_map,
       std::unordered_map<TabletId, OpId>& xcluster_tablet_min_opid_map,
       TabletIdStreamIdSet& tablet_stream_to_be_deleted, StreamIdSet& slot_entries_to_be_deleted,
-      TableIdToStreamIdMap& expired_tables_map);
+      TableIdToStreamIdMap& expired_tables_map, BoundSlotActiveTimes& bound_slot_active_times);
+
+  // For each bound slot, saves the latest active time of its tablet rows in the slot's row, if it
+  // is later than the existing one.
+  Status UpdateBoundSlotActiveTimes(const BoundSlotActiveTimes& bound_slot_active_times);
 
   void AddTableToExpiredTablesMap(
       const tablet::TabletPeerPtr& tablet_peer,
@@ -637,8 +674,10 @@ class CDCServiceImpl : public CDCServiceIf {
     const MonoTime& last_refresh_time) EXCLUDES(xcluster_replication_maps_mutex_);
 
   // Returns a map containing stream-ids and their restart time for all the replication slots.
+  // When 'slot_active_times' is given, also fills it with the active time saved in each slot's row.
   Result<StreamIdHybridTimeMap> GetStreamIdToRestartTimeMap(
-      const CDCStateTableRange& table_range, Status* iteration_status);
+      const CDCStateTableRange& table_range, Status* iteration_status,
+      StreamIdActiveTimeMap* slot_active_times = nullptr);
 
   Status PersistActivePidInSlotEntry(const xrepl::StreamId& stream_id, uint64_t active_pid);
 
