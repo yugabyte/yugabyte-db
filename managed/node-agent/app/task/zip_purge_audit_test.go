@@ -35,7 +35,9 @@ func extractAuditShellFns(t *testing.T) string {
 		if strings.HasPrefix(line, "ysql_audit_line_start_regex=") ||
 			strings.HasPrefix(line, "readonly YSQL_AUDIT_PATTERN=") ||
 			strings.HasPrefix(line, "readonly YCQL_AUDIT_PATTERN=") ||
-			strings.HasPrefix(line, "readonly YCQL_AUDIT_START_RE=") {
+			strings.HasPrefix(line, "readonly YCQL_AUDIT_START_RE=") ||
+			strings.HasPrefix(line, "readonly YSQL_JSON_AUDIT_PATTERN=") ||
+			strings.HasPrefix(line, "readonly YSQL_JSON_START_RE=") {
 			b.WriteString(line + "\n")
 		}
 	}
@@ -59,10 +61,17 @@ func runAuditArchive(t *testing.T, fixture, wrapper, srcName string) string {
 	return runAuditArchiveWithRegex(t, fixture, wrapper, srcName, "")
 }
 
-// ysqlStartRe overrides the record-start pattern the template falls back to, standing in for the
-// one YBA generates from log_line_prefix and ships in log_cleanup_env. Empty keeps the default.
 func runAuditArchiveWithRegex(
 	t *testing.T, fixture, wrapper, srcName, ysqlStartRe string) string {
+	t.Helper()
+	return runAuditArchiveTo(t, fixture, wrapper, srcName, ysqlStartRe, srcName+".audit.log.gz")
+}
+
+// ysqlStartRe overrides the record-start pattern the template falls back to, standing in for the
+// one YBA generates from log_line_prefix and ships in log_cleanup_env. Empty keeps the default.
+// archiveName is the archive expected under the audit dir.
+func runAuditArchiveTo(
+	t *testing.T, fixture, wrapper, srcName, ysqlStartRe, archiveName string) string {
 	t.Helper()
 	dir := t.TempDir()
 	src := filepath.Join(dir, srcName)
@@ -85,7 +94,7 @@ func runAuditArchiveWithRegex(
 		t.Fatalf("archive run failed: %v\n%s", err, out)
 	}
 
-	gz := filepath.Join(auditDir, srcName+".audit.log.gz")
+	gz := filepath.Join(auditDir, archiveName)
 	if _, err := os.Stat(gz); err != nil {
 		return "" // no archive produced (no audit records)
 	}
@@ -173,6 +182,53 @@ func TestArchiveKeepsMultiLineYsqlAuditRecordsForACustomLogLinePrefix(t *testing
 		t.Errorf("custom-prefix multi-line record truncated\ngot:\n%s", got)
 	}
 	if strings.Contains(got, "statement: SELECT 1") {
+		t.Errorf("archive wrongly included a non-audit record:\n%s", got)
+	}
+}
+
+// pgaudit logs at pgaudit.log_level when pgaudit.log_client is on, and log_error_verbosity=verbose
+// puts the SQLSTATE after the severity.
+func TestArchiveKeepsYsqlAuditRecordsAtAnyLevel(t *testing.T) {
+	fixture := strings.Join([]string{
+		`2024-04-19 15:26:08.973 UTC [10011] WARNING:  AUDIT: SESSION,1,1,READ,SELECT,,,warning,<none>`,
+		`2024-04-19 15:26:08.974 UTC [10011] NOTICE:  AUDIT: SESSION,2,1,READ,SELECT,,,notice,<none>`,
+		`2024-04-19 15:26:08.975 UTC [10011] DEBUG:  AUDIT: SESSION,3,1,READ,SELECT,,,debug,<none>`,
+		`2024-04-19 15:26:08.976 UTC [10011] LOG:  00000: AUDIT: SESSION,4,1,READ,SELECT,,,verbose,<none>`,
+		`2024-04-19 15:26:09.100 UTC [10011] LOG:  00000: statement: SELECT 1`,
+		`2024-04-19 15:26:09.200 UTC [10011] WARNING:  01000: not an audit record`,
+		"",
+	}, "\n")
+
+	got := runAuditArchive(t, fixture, "archive_postgres_audit_lines", "postgresql-1.log")
+
+	for _, want := range []string{",,,warning,", ",,,notice,", ",,,debug,", ",,,verbose,"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("archive missing %q\ngot:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "statement: SELECT 1") || strings.Contains(got, "not an audit") {
+		t.Errorf("archive wrongly included non-audit content:\n%s", got)
+	}
+}
+
+// log_destination=jsonlog writes one JSON object per line, with newlines and quotes inside values
+// escaped, as PostgreSQL's jsonlog.c does.
+func TestArchiveKeepsYsqlJsonlogAuditRecords(t *testing.T) {
+	fixture := strings.Join([]string{
+		`{"timestamp":"2024-04-19 15:26:08.973 UTC","pid":10011,"error_severity":"LOG",` +
+			`"message":"AUDIT: SESSION,1,1,WRITE,INSERT,,,\"INSERT INTO t1\nVALUES (1);\",<none>"}`,
+		`{"timestamp":"2024-04-19 15:26:09.100 UTC","pid":10011,"error_severity":"LOG",` +
+			`"message":"statement: SELECT '\",\"message\":\"AUDIT: fake'"}`,
+		"",
+	}, "\n")
+
+	got := runAuditArchiveTo(t, fixture, "archive_postgres_audit_lines", "postgresql-4.json", "",
+		"postgresql-4.audit.json.gz")
+
+	if !strings.Contains(got, `INSERT INTO t1\nVALUES (1);`) {
+		t.Errorf("jsonlog audit record missing\ngot:\n%s", got)
+	}
+	if strings.Contains(got, "statement: SELECT") {
 		t.Errorf("archive wrongly included a non-audit record:\n%s", got)
 	}
 }

@@ -247,6 +247,9 @@ class CatalogManagerIf : public tserver::TabletPeerLookupIf {
 
   virtual LeaderEpoch GetLeaderEpochInternal() const = 0;
 
+  // Returns OK if epoch is the current leader epoch and this master is the ready leader.
+  virtual Status IsEpochValid(const LeaderEpoch& epoch) const = 0;
+
   virtual Result<TabletInfoPtr> GetTabletInfo(TabletIdView tablet_id) const = 0;
 
   virtual bool AreTablesDeletingOrHiding() = 0;
@@ -329,7 +332,9 @@ class CatalogManagerIf : public tserver::TabletPeerLookupIf {
       const xrepl::StreamId& cdc_sdk_stream_id,
       const yb::OpIdPB& safe_opid,
       const yb::HybridTime& proposed_snapshot_time,
-      const bool require_history_cutoff) = 0;
+      const bool require_history_cutoff,
+      UpdateExistingTabletRowOnly update_existing_tablet_row_only,
+      std::optional<uint64_t> active_time) = 0;
 
   virtual Status PopulateCDCStateTableOnNewTableCreation(
       const scoped_refptr<TableInfo>& table,

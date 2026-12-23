@@ -13,7 +13,7 @@ from unittest import TestCase
 from unittest.mock import MagicMock
 
 from ybops.cloud.azure.method import AzureCreateRootVolumesMethod
-from ybops.common.exceptions import YBOpsRuntimeError
+from ybops.common.exceptions import YBOpsRecoverableError, YBOpsRuntimeError
 
 
 class TestAzureCreateMasterVolume(TestCase):
@@ -27,6 +27,7 @@ class TestAzureCreateMasterVolume(TestCase):
         self.cloud = base_command.cloud
         self.method = AzureCreateRootVolumesMethod(base_command)
         self.method.create_method = MagicMock()
+        self.method.wait_for_master_instance_boot = MagicMock()
         self.admin = self.cloud.get_admin.return_value
         self.args = SimpleNamespace(search_pattern=self.VM_NAME, node_uuid="node-1",
                                     assign_public_ip=True)
@@ -37,7 +38,31 @@ class TestAzureCreateMasterVolume(TestCase):
         self.assertEqual("/disks/yb-test-n1_OS", self.method.create_master_volume(self.args))
 
         self.assertFalse(self.args.assign_public_ip)
+        self.method.wait_for_master_instance_boot.assert_called_once_with(
+            self.args, self.HOST_INFO)
         self.admin.destroy_instance.assert_called_once_with(self.VM_NAME, "node-1", True)
+
+    def test_boot_wait_failure_deletes_vm_with_os_disk(self):
+        self.cloud.get_host_info.return_value = dict(self.HOST_INFO)
+        boot_error = YBOpsRecoverableError("Could not log in")
+        self.method.wait_for_master_instance_boot.side_effect = boot_error
+
+        with self.assertRaises(YBOpsRecoverableError) as raised:
+            self.method.create_master_volume(self.args)
+
+        self.assertIs(boot_error, raised.exception)
+        self.admin.destroy_instance.assert_called_once_with(self.VM_NAME, "node-1", False)
+
+    def test_boot_wait_failure_is_not_replaced_by_cleanup_error(self):
+        self.cloud.get_host_info.return_value = dict(self.HOST_INFO)
+        boot_error = YBOpsRecoverableError("Could not log in")
+        self.method.wait_for_master_instance_boot.side_effect = boot_error
+        self.admin.destroy_instance.side_effect = Exception("(OperationNotAllowed)")
+
+        with self.assertRaises(YBOpsRecoverableError) as raised:
+            self.method.create_master_volume(self.args)
+
+        self.assertIs(boot_error, raised.exception)
 
     def test_creation_error_is_raised_after_cleanup(self):
         # The VM can exist after a failed creation, e.g. in a failed provisioning state.

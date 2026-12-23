@@ -191,9 +191,9 @@ public class CustomerConfKeys extends RuntimeConfigKeysModule {
       new ConfKeyInfo<>(
           "yb.ui.feature_flags.enable_pa_online_mode",
           ScopeType.CUSTOMER,
-          "Enable PA online mode",
+          "Enable PA connected mode",
           "Enables managing external Perf Advisor destinations and registering universes in"
-              + " online mode, where the local collector scrapes the universe and forwards"
+              + " connected mode, where the local collector scrapes the universe and forwards"
               + " everything it collects to an external Perf Advisor",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.INTERNAL));

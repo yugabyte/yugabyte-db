@@ -271,14 +271,14 @@ Finally, when creating universes using the provider, set YB-Master and YB-TServe
 Download the Prometheus Node Exporter, as follows:
 
 ```sh
-wget https://github.com/prometheus/node_exporter/releases/download/v1.7.0/node_exporter-1.7.0.linux-amd64.tar.gz
+wget https://github.com/prometheus/node_exporter/releases/download/v1.13.1/node_exporter-1.13.1.linux-amd64.tar.gz
 ```
 
 If you are doing an airgapped installation, download the Node Exporter using a computer connected to the internet and copy it over to the database nodes.
 
 On each node, perform the following as a user with sudo access:
 
-1. Copy the `node_exporter-1.7.0.linux-amd64.tar.gz` package file that you downloaded into the `/tmp` directory on each of the YugabyteDB nodes. Ensure that this file is readable by the user (for example, `ec2-user`).
+1. Copy the `node_exporter-1.13.1.linux-amd64.tar.gz` package file that you downloaded into the `/tmp` directory on each of the YugabyteDB nodes. Ensure that this file is readable by the user (for example, `ec2-user`).
 
 1. Run the following commands:
 
@@ -288,7 +288,7 @@ On each node, perform the following as a user with sudo access:
     sudo mkdir /var/log/prometheus
     sudo mkdir /var/run/prometheus
     sudo mkdir -p /tmp/yugabyte/metrics
-    sudo mv /tmp/node_exporter-1.7.0.linux-amd64.tar.gz  /opt/prometheus
+    sudo mv /tmp/node_exporter-1.13.1.linux-amd64.tar.gz  /opt/prometheus
     sudo adduser --shell /bin/bash prometheus # (also adds group "prometheus")
     sudo chown -R prometheus:prometheus /opt/prometheus
     sudo chown -R prometheus:prometheus /etc/prometheus
@@ -296,7 +296,7 @@ On each node, perform the following as a user with sudo access:
     sudo chown -R prometheus:prometheus /var/run/prometheus
     sudo chown -R yugabyte:yugabyte /tmp/yugabyte/metrics
     sudo chmod -R 755 /tmp/yugabyte/metrics
-    sudo chmod +r /opt/prometheus/node_exporter-1.7.0.linux-amd64.tar.gz
+    sudo chmod +r /opt/prometheus/node_exporter-1.13.1.linux-amd64.tar.gz
     sudo su - prometheus (user session is now as user "prometheus")
     ```
 
@@ -304,7 +304,7 @@ On each node, perform the following as a user with sudo access:
 
     ```sh
     cd /opt/prometheus
-    tar zxf node_exporter-1.7.0.linux-amd64.tar.gz
+    tar zxf node_exporter-1.13.1.linux-amd64.tar.gz
     exit   # (exit from prometheus user back to previous user)
     ```
 
@@ -331,7 +331,7 @@ On each node, perform the following as a user with sudo access:
     User=prometheus
     Group=prometheus
 
-    ExecStart=/opt/prometheus/node_exporter-1.7.0.linux-amd64/node_exporter  --web.listen-address=:9300 --collector.textfile.directory=/tmp/yugabyte/metrics
+    ExecStart=/opt/prometheus/node_exporter-1.13.1.linux-amd64/node_exporter  --web.listen-address=:9300 --collector.textfile.directory=/tmp/yugabyte/metrics
     ```
 
 1. Exit from vi, and continue, as follows:
