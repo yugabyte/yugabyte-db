@@ -21,6 +21,9 @@ import {
 
 import { YBLoading } from '../../common/indicators';
 import { InstanceRole } from '../../../redesign/utils/dtos';
+import { NodeState } from '../../../redesign/helpers/dtos';
+
+const YSQL_UNAVAILABLE_NODE_STATUS = 'YSQL Unavailable';
 
 export default class NodeDetails extends Component {
   componentDidMount() {
@@ -117,11 +120,18 @@ export default class NodeDetails extends Component {
         isNonEmptyObject(universePerNodeStatus.data) &&
         isNonEmptyObject(universePerNodeStatus.data[nodeDetail.nodeName])
       ) {
-        nodeStatus = insertSpacesFromCamelCase(
-          universePerNodeStatus.data[nodeDetail.nodeName]['node_status']
-        );
-        masterAlive = universePerNodeStatus.data[nodeDetail.nodeName]['master_alive'];
-        tserverAlive = universePerNodeStatus.data[nodeDetail.nodeName]['tserver_alive'];
+        const perNodeStatus = universePerNodeStatus.data[nodeDetail.nodeName];
+        nodeStatus = insertSpacesFromCamelCase(perNodeStatus['node_status']);
+        masterAlive = perNodeStatus['master_alive'];
+        tserverAlive = perNodeStatus['tserver_alive'];
+        // The tserver can be up while YSQL is not, e.g. a hung postmaster.
+        if (
+          perNodeStatus['node_status'] === NodeState.Live &&
+          tserverAlive &&
+          perNodeStatus['ysql_alive'] === false
+        ) {
+          nodeStatus = YSQL_UNAVAILABLE_NODE_STATUS;
+        }
       }
 
       if (hasUniverseNodeDetails && nodeName === universeNodeDetails.data.nodeName) {

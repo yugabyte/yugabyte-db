@@ -610,8 +610,10 @@ templates:
   DB_YSQL_CONNECTION:
     name: DB YSQLSH connection
     description: YSQLSH connection to DB instances failed
-    queryTemplate: count by (universe_uuid) (yb_node_ysql_connect{universe_uuid="__universeUuid__"} < 1)
-      {{ query_condition }} {{ query_threshold }}
+    # With connection pooling and YSQL auth on, only the internal-port check runs.
+    queryTemplate: count by (universe_uuid) (min by (universe_uuid, node_name)
+      ({__name__=~"yb_node_ysql_connect|yb_node_internal_ysql_connect",universe_uuid="__universeUuid__"})
+      < 1) {{ query_condition }} {{ query_threshold }}
     createForNewCustomer: true
     defaultThresholdMap:
       SEVERE:
@@ -622,7 +624,7 @@ templates:
     thresholdUnitName: instance(s)
     labels:
       affected_node_names: >-
-        {{ range $index, $element := query "yb_node_ysql_connect{universe_uuid='{{ $labels.universe_uuid }}'} < 1" }}{{if $index}},{{end}}{{ $element.Labels.node_name }}{{ end }}
+        {{ range $index, $element := query "min by (node_name) ({__name__=~'yb_node_ysql_connect|yb_node_internal_ysql_connect',universe_uuid='{{ $labels.universe_uuid }}'}) < 1" }}{{if $index}},{{end}}{{ $element.Labels.node_name }}{{ end }}
     annotations:
       summary: >-
         YSQLSH connection failure detected for universe '{{ $labels.source_name }}'
