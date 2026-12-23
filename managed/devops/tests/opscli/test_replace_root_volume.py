@@ -1,5 +1,6 @@
 #!/bin/python3
 
+import socket
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, call, patch
@@ -207,64 +208,166 @@ class TestReplaceRootVolume(TestCase):
         cloud.mount_disk.assert_called_once_with(host_info, "disk-new")
         cloud.start_instance.assert_called_once()
 
-    def _gcp_swap(self, fail_after_attach):
-        """Swaps yb-n1's boot disk to yb-n1-new on a fake instance with one boot slot."""
-        url = "https://www.googleapis.com/compute/v1/projects/p/zones/z/disks/{}"
-        cloud = MagicMock()
-        cloud.name = "gcp"
-        cloud.get_disk.return_value = None
-        boot = {"disk": url.format("yb-n1")}
+    @patch.object(AwsReplaceRootVolumeMethod, "get_server_ports_to_check", return_value=[22])
+    def test_aws_failed_attach_with_no_root_attaches_the_recorded_root(self, _):
+        # An earlier swap left the instance with no root volume.
+        cloud = self._aws_cloud(failing_volume="vol-new")
+        host_info = {"id": "i-1"}
+        args = self._swap_args()
+        args.original_root_volume = "vol-old"
 
-        def get_instances(zone, name, node_uuid=None):
-            return {"root_volume": boot["disk"], "root_volume_device_name": "persistent-disk-0"}
+        with self.assertRaisesRegex(RuntimeError, "attach failed"):
+            self._aws_method(cloud)._replace_root_volume(args, host_info, None)
 
-        def unmount_disk(host_info, device_name):
-            boot["disk"] = None
+        cloud.unmount_disk.assert_not_called()
+        self.assertEqual(cloud.mount_disk.call_args_list, [
+            call(host_info, "vol-new", "/dev/sda1"),
+            call(host_info, "vol-old", "/dev/sda1"),
+        ])
+        cloud.start_instance.assert_called_once()
 
-        def mount_disk(host_info, body):
-            if boot["disk"] is not None:
-                raise RuntimeError("Instance already has a boot disk")
-            name = body["source"].split("/")[-1]
-            if name == "yb-n1-new" and not fail_after_attach:
-                raise RuntimeError("attach failed")
-            boot["disk"] = url.format(name)
-            if name == "yb-n1-new":
-                raise RuntimeError("injected failure after the attach")
-        cloud.get_admin.return_value.get_instances.side_effect = get_instances
-        cloud.unmount_disk.side_effect = unmount_disk
-        cloud.mount_disk.side_effect = mount_disk
-        method = object.__new__(GcpReplaceRootVolumeMethod)
-        method.cloud = cloud
-        args = SimpleNamespace(search_pattern="yb-n1", zone="z", node_uuid=None,
-                               replacement_disk="projects/p/zones/z/disks/yb-n1-new",
-                               boot_script=None)
-        with patch.object(GcpReplaceRootVolumeMethod, "get_server_ports_to_check",
-                          return_value=[22]):
-            with self.assertRaises(RuntimeError) as raised:
-                method._replace_root_volume(args, vars(args), "persistent-disk-0")
-        return cloud, boot["disk"], raised.exception
+    @patch.object(AwsReplaceRootVolumeMethod, "get_server_ports_to_check", return_value=[22])
+    def test_aws_failed_attach_with_no_known_root_leaves_the_instance_stopped(self, _):
+        cloud = self._aws_cloud(failing_volume="vol-new")
+        host_info = {"id": "i-1"}
+
+        with self.assertRaisesRegex(RuntimeError, "attach failed"):
+            self._aws_method(cloud)._replace_root_volume(self._swap_args(), host_info, None)
+
+        cloud.mount_disk.assert_called_once_with(host_info, "vol-new", "/dev/sda1")
+        cloud.start_instance.assert_not_called()
+
+    @patch.object(AwsReplaceRootVolumeMethod, "get_server_ports_to_check", return_value=[22])
+    def test_aws_swap_with_no_root_starts_the_instance_on_the_new_root(self, _):
+        cloud = self._aws_cloud(failing_volume=None)
+        host_info = {"id": "i-1"}
+
+        self._aws_method(cloud)._replace_root_volume(self._swap_args(), host_info, None)
+
+        cloud.unmount_disk.assert_not_called()
+        cloud.mount_disk.assert_called_once_with(host_info, "vol-new", "/dev/sda1")
+        cloud.start_instance.assert_called_once()
 
     def test_gcp_failed_attach_that_left_the_replacement_on_the_boot_slot_detaches_it(self):
-        cloud, boot, error = self._gcp_swap(fail_after_attach=True)
+        gcp = FakeGcpInstance("yb-n1", late_attach_error=RuntimeError("waiter failed"))
 
-        self.assertIn("injected failure", str(error))
-        self.assertEqual(cloud.unmount_disk.call_count, 2)
-        self.assertTrue(boot.endswith("/projects/p/zones/z/disks/yb-n1"))
-        cloud.start_instance.assert_called_once()
+        self.assertIn("waiter failed", str(gcp.swap()))
+        self.assertEqual(gcp.calls, ["detach yb-n1", "attach new", "detach new",
+                                     "attach yb-n1", "start yb-n1"])
 
-    def test_gcp_failed_attach_reattaches_the_original_root(self):
-        cloud, boot, error = self._gcp_swap(fail_after_attach=False)
+    def test_gcp_failed_attach_reattaches_the_disk_that_was_the_root(self):
+        # After an image upgrade, the boot disk is no longer named after the instance.
+        gcp = FakeGcpInstance("yb-n1-image-2", attach_error=RuntimeError("attach failed"))
 
-        self.assertIn("attach failed", str(error))
-        cloud.unmount_disk.assert_called_once()
-        self.assertTrue(boot.endswith("/projects/p/zones/z/disks/yb-n1"))
-        cloud.start_instance.assert_called_once()
+        self.assertIn("attach failed", str(gcp.swap()))
+        self.assertEqual(gcp.calls, ["detach yb-n1-image-2", "attach new",
+                                     "attach yb-n1-image-2", "start yb-n1-image-2"])
 
-    def test_gcp_original_root_is_the_disk_named_after_the_instance(self):
+    def test_gcp_failed_detach_that_detached_the_root_reattaches_it(self):
+        gcp = FakeGcpInstance("yb-n1", late_detach_error=RuntimeError("detach waiter failed"))
+
+        self.assertIn("detach waiter failed", str(gcp.swap()))
+        self.assertEqual(gcp.calls, ["detach yb-n1", "attach yb-n1", "start yb-n1"])
+
+    def test_gcp_rejected_detach_starts_the_instance_on_its_root(self):
+        gcp = FakeGcpInstance("yb-n1", detach_error=RuntimeError("detach rejected"))
+
+        self.assertIn("detach rejected", str(gcp.swap()))
+        self.assertEqual(gcp.calls, ["detach yb-n1", "start yb-n1"])
+
+    def test_gcp_detach_that_went_through_before_a_timeout_is_not_repeated(self):
+        gcp = FakeGcpInstance("yb-n1", late_detach_error=socket.timeout("timed out"))
+
+        self.assertIsNone(gcp.swap())
+        self.assertEqual(gcp.calls, ["detach yb-n1", "attach new", "start new"])
+
+    def test_gcp_attach_that_went_through_before_a_timeout_is_not_repeated(self):
+        gcp = FakeGcpInstance("yb-n1", late_attach_error=socket.timeout("timed out"))
+
+        self.assertIsNone(gcp.swap())
+        self.assertEqual(gcp.calls, ["detach yb-n1", "attach new", "start new"])
+
+    def test_gcp_failed_attach_with_no_root_attaches_the_recorded_root(self):
+        gcp = FakeGcpInstance(None, attach_error=RuntimeError("attach failed"))
+
+        self.assertIn("attach failed", str(gcp.swap(recorded_root=GCP_DISK_URL.format("yb-n1"))))
+        self.assertEqual(gcp.calls, ["attach new", "attach yb-n1", "start yb-n1"])
+
+    def test_gcp_failed_attach_with_no_known_root_leaves_the_instance_stopped(self):
+        gcp = FakeGcpInstance(None, attach_error=RuntimeError("attach failed"))
+
+        self.assertIn("attach failed", str(gcp.swap()))
+        self.assertEqual(gcp.calls, ["attach new"])
+
+
+GCP_DISK_URL = "https://www.googleapis.com/compute/v1/projects/p/zones/z/disks/{}"
+
+
+class FakeGcpInstance:
+    """Instance yb-n1 with one boot slot. The given errors are raised by the first detach and by
+    attaching the replacement, disk "new"; the late ones after the change went through."""
+
+    def __init__(self, boot_disk, detach_error=None, late_detach_error=None, attach_error=None,
+                 late_attach_error=None):
+        self.boot_disk = boot_disk
+        self.detach_error = detach_error
+        self.late_detach_error = late_detach_error
+        self.attach_error = attach_error
+        self.late_attach_error = late_attach_error
+        self.calls = []
+        self.cloud = MagicMock()
+        self.cloud.name = "gcp"
+        self.cloud.get_admin.return_value.get_instances.side_effect = self._get_instances
+        self.cloud.get_disk.side_effect = self._get_disk
+        self.cloud.unmount_disk.side_effect = self._unmount_disk
+        self.cloud.mount_disk.side_effect = self._mount_disk
+        self.cloud.start_instance.side_effect = (
+            lambda *args: self.calls.append("start {}".format(self.boot_disk)))
+
+    def swap(self, recorded_root=None):
+        """Swaps the boot disk to disk "new". Returns the error raised, if any."""
         method = object.__new__(GcpReplaceRootVolumeMethod)
-        args = SimpleNamespace(
-            search_pattern="yb-n1",
-            replacement_disk="projects/p/zones/z/disks/yb-n1-new")
+        method.cloud = self.cloud
+        args = SimpleNamespace(search_pattern="yb-n1", zone="z", node_uuid=None,
+                               replacement_disk="projects/p/zones/z/disks/new",
+                               original_root_volume=recorded_root, boot_script=None)
+        host_info = method._host_info_with_current_root_volume(args, self._get_instances())
+        with patch.object(GcpReplaceRootVolumeMethod, "get_server_ports_to_check",
+                          return_value=[22]), patch("ybops.utils.time.sleep"):
+            try:
+                method._replace_root_volume(args, *host_info)
+            except Exception as e:
+                return e
 
-        self.assertEqual(method._original_root_volume(args, "persistent-disk-0"),
-                         "projects/p/zones/z/disks/yb-n1")
+    def _get_instances(self, *args, **kwargs):
+        return {
+            "private_ip": "192.0.2.1",
+            "root_volume": GCP_DISK_URL.format(self.boot_disk) if self.boot_disk else None,
+            "root_volume_device_name": "persistent-disk-0" if self.boot_disk else None,
+        }
+
+    def _get_disk(self, host_info, device_name, args):
+        if self.boot_disk and device_name == "persistent-disk-0":
+            return {"status": "READY", "users": ["yb-n1"]}
+
+    def _unmount_disk(self, host_info, device_name):
+        self.calls.append("detach {}".format(self.boot_disk))
+        if self.detach_error:
+            raise self.detach_error
+        if not self.boot_disk:
+            raise RuntimeError("No attached disk found with device name")
+        self.boot_disk = None
+        error, self.late_detach_error = self.late_detach_error, None
+        if error:
+            raise error
+
+    def _mount_disk(self, host_info, body):
+        name = body["source"].split("/")[-1]
+        self.calls.append("attach {}".format(name))
+        if self.boot_disk:
+            raise RuntimeError("Instance already has a boot disk")
+        if name == "new" and self.attach_error:
+            raise self.attach_error
+        self.boot_disk = name
+        if name == "new" and self.late_attach_error:
+            raise self.late_attach_error

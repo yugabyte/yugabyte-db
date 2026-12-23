@@ -32,6 +32,9 @@ public class ReplaceRootVolume extends NodeTaskBase {
     public String rootDeviceName;
     public Map<UUID, String> rootDevicePerZone;
     public String capacityReservation;
+    // The recorded root volume, which ybops attaches back if the swap fails on an instance that an
+    // earlier failed swap left with no root volume. Not used on OCI.
+    public String originalRootVolume;
     // OCI only: replace even a boot volume already created from the target image.
     public boolean forceReplacement;
   }
@@ -57,6 +60,7 @@ public class ReplaceRootVolume extends NodeTaskBase {
         throw new IllegalStateException("No available boot disks in AZ " + azUuid.toString());
       }
       taskParams().replacementDisk = bootDisksPerNode.get(taskParams().nodeName);
+      taskParams().originalRootVolume = nodeDetails.cloudInfo.root_volume;
     }
     if (StringUtils.isBlank(taskParams().replacementDisk)) {
       throw new IllegalStateException(

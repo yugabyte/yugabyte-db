@@ -10,7 +10,6 @@
 
 import json
 import logging
-import os
 
 from ybops.cloud.common.method import (AbstractInstancesMethod, AbstractAccessMethod,
                                        AbstractMethod, UpdateMountedDisksMethod,
@@ -37,28 +36,45 @@ class GcpReplaceRootVolumeMethod(ReplaceRootVolumeMethod):
 
     def _host_info_with_current_root_volume(self, args, host_info):
         args.private_ip = host_info["private_ip"]
+        # Detaching takes the device name, and attaching back takes the disk URL.
+        args.original_root_volume = (host_info.get("root_volume")
+                                     or getattr(args, "original_root_volume", None))
         return (vars(args), host_info.get("root_volume_device_name"))
 
     def _original_root_volume(self, args, current_root_volume):
-        # current_root_volume is a device name, and attaching needs the disk URL. Guess the URL
-        # from the instance name, which matches only before the node's first image upgrade.
-        return os.path.join(
-            args.replacement_disk[:args.replacement_disk.rfind('/')], args.search_pattern)
+        return args.original_root_volume
+
+    def _get_instance(self, args):
+        instance = self.cloud.get_admin().get_instances(
+            args.zone, args.search_pattern, node_uuid=getattr(args, "node_uuid", None))
+        if not instance:
+            raise YBOpsRuntimeError("Instance {} not found".format(args.search_pattern))
+        return instance
+
+    # get_disk finds a disk only by device name and only while it is attached, so these read the
+    # instance's boot disk instead.
+    def _is_disk_mounted(self, host_info, volume_id, args):
+        return _is_same_disk(self._get_instance(args).get("root_volume"), volume_id)
+
+    def _is_disk_unmounted(self, host_info, volume_id, args):
+        return self._get_instance(args).get("root_volume_device_name") != volume_id
+
+    def _root_left_after_failed_detach(self, host_info, volume, args):
+        return self._is_disk_unmounted(host_info, volume, args)
 
     def _detach_failed_replacement(self, args, host_info):
         # GCP takes one boot disk, so the original root can't go back while the replacement is
-        # there. Disk URLs come both full and as a path from "projects/".
-        instance = self.cloud.get_admin().get_instances(
-            args.zone, args.search_pattern, node_uuid=getattr(args, "node_uuid", None))
-        root = instance.get("root_volume") if instance else None
-        if root and _disk_path(root) == _disk_path(args.replacement_disk):
+        # there.
+        instance = self._get_instance(args)
+        if _is_same_disk(instance.get("root_volume"), args.replacement_disk):
             logging.warning("Detaching {} from {}: the failed attach left it there".format(
                 args.replacement_disk, args.search_pattern))
             self.cloud.unmount_disk(host_info, instance["root_volume_device_name"])
 
 
-def _disk_path(url):
-    return url[url.find("projects/"):]
+def _is_same_disk(url, other_url):
+    """Disk URLs come both full and as a path from "projects/"."""
+    return bool(url) and url[url.find("projects/"):] == other_url[other_url.find("projects/"):]
 
 
 class GcpCreateInstancesMethod(CreateInstancesMethod):

@@ -1797,6 +1797,10 @@ public class NodeManager extends DevopsBase {
           commandArgs.add("--capacity_reservation");
           commandArgs.add(rrvParams.capacityReservation);
         }
+        if (StringUtils.isNotBlank(rrvParams.originalRootVolume)) {
+          commandArgs.add("--original_root_volume");
+          commandArgs.add(rrvParams.originalRootVolume);
+        }
         commandArgs.addAll(getAccessKeySpecificCommand(rrvParams, provider, type));
         if (Common.CloudType.aws == provider.getCloudCode()) {
           if (StringUtils.isNotBlank(rrvParams.rootDeviceName)) {

@@ -410,6 +410,9 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
                                  help="The new boot disk to attach to the instance")
         self.parser.add_argument("--capacity_reservation", default=None,
                                  help="Capacity reservation to use when starting the instance.")
+        self.parser.add_argument("--original_root_volume", default=None,
+                                 help="The recorded root volume, to attach back after a failed "
+                                      "swap if an earlier one left the instance with none.")
 
     def _is_disk_mounted(self, host_info, volume_id, args):
         disk = self.cloud.get_disk(host_info, volume_id, args)
@@ -420,10 +423,6 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
                     if (attachment.get("InstanceId") == host_info.get("id")
                             and attachment["State"].lower() == 'attached'):
                         return True
-            elif self.cloud.name == "gcp":
-                users = len(disk.get("users", []))
-                if disk.get("status").lower() in ['ready'] and users > 0:
-                    return True
         return False
 
     def _is_disk_unmounting(self, host_info, volume_id, args):
@@ -450,15 +449,11 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
             if self.cloud.name == "aws":
                 if disk.get('State').lower() in ['available']:
                     return True
-            elif self.cloud.name == "gcp":
-                users = len(disk.get("users", []))
-                if disk.get("status").lower() in ['ready'] and users == 0:
-                    return True
         return False
 
     def _original_root_volume(self, args, current_root_volume):
-        """The volume to attach back as root when attaching the replacement fails."""
-        return current_root_volume
+        """The volume to attach back as root when the swap fails, or None if unknown."""
+        return current_root_volume or getattr(args, "original_root_volume", None)
 
     def _detach_failed_replacement(self, args, host_info):
         """Detaches the replacement if a failed attach still left it on the instance."""
@@ -490,8 +485,9 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
 
     def _replace_root_volume(self, args, host_info, current_root_volume):
         unmounted = False
-        # The instance is started on the way out only while it has a root volume.
-        has_root = True
+        # The instance is started on the way out only while it has a root volume. An earlier swap
+        # can have left it with none. Azure and OCI replace the root in one call, so they keep one.
+        has_root = bool(current_root_volume) or self.cloud.name in ("azu", "oci")
         id = args.search_pattern
         try:
             logging.info("==> Stopping instance {}".format(id))
@@ -518,7 +514,7 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
             has_root = True
         except Exception as e:
             logging.exception(e)
-            if not unmounted and not has_root:
+            if current_root_volume and not unmounted and not has_root:
                 try:
                     unmounted = self._root_left_after_failed_detach(
                         host_info, current_root_volume, args)
@@ -526,9 +522,13 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
                     # Unknown, so assume it is still attached, as before the detach.
                     logging.exception(check_error)
                 has_root = not unmounted
-            if not unmounted:
+            if has_root:
                 raise
             old_disk_url = self._original_root_volume(args, current_root_volume)
+            if not old_disk_url:
+                logging.error("{} has no root volume, and its original one is unknown. The"
+                              " instance is left stopped.".format(id))
+                raise
             try:
                 # An attach that failed late may still have put the replacement on the root
                 # device, which the original root then can't take.
