@@ -234,7 +234,8 @@ ybgin_collect_column_entries(GinState *ginstate, VariableStatData *vardata,
 		/*
 		 * ANALYZE stores a minimum frequency after the listed elements, and
 		 * an element that is not listed is at most that frequent.  Take half
-		 * of the minimum for it, as arraycontsel() and tsmatchsel() do.
+		 * of the minimum for it.  arraycontsel() and tsmatchsel() take that
+		 * half too, and cap it at their default selectivity.
 		 */
 		col->unlisted_frequency = sslot.numbers[sslot.nvalues] / 2 * nonnull;
 		return;
