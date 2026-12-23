@@ -3525,8 +3525,9 @@ class PgClientSession::Impl {
   Status ReleaseSessionObjectLock(
       const PgReleaseSessionObjectLockRequestPB& req, PgReleaseSessionObjectLockResponsePB* resp,
       rpc::RpcContext* context) {
-    // If we fail to release the lock for any reason, return InvalidArgument as status so as to
-    // force the backend to FATAL, thus freeing all object locks associated with it.
+    // An error returned here for a release-all during an abort closes the backend's connection, and
+    // the session cleanup then frees the locks. Once ReleaseWithRetriesGlobal has the release, it
+    // retries in the background and the backend does not learn of failures.
     TEST_PAUSE_IF_FLAG(TEST_pause_session_lock_before_release);
     VLOG_WITH_FUNC(1) << req.ShortDebugString();
     SCHECK(
