@@ -99,8 +99,6 @@
 #include "executor/ybModifyTable.h"
 #include "executor/ybOptimizeModifyTable.h"
 #include "optimizer/ybplan.h"
-#include "parser/parse_relation.h"
-#include "parser/parsetree.h"
 #include "pg_yb_utils.h"
 #include "utils/typcache.h"
 
@@ -276,8 +274,6 @@ static TupleTableSlot *YbExecInsertAct(ModifyTableContext *context,
 static void YbFreeInsertOnConflictBatchState(YbInsertOnConflictBatchState *state);
 static void YbDropInsertOnConflictReadSlots(YbInsertOnConflictBatchState *state);
 
-static Bitmapset *YbFetchColumnsMarkedForUpdate(ModifyTableContext *context,
-												ResultRelInfo *resultRelInfo);
 static bool ybCanSkipFetchingTargetTuple(ModifyTable *modifyTable,
 										 Relation targetRel);
 
@@ -2772,22 +2768,8 @@ lreplace:
 		 * This guardrail may be removed in the future. This also helps avoid
 		 * having a dependency on row locking.
 		 */
-		*yb_cols_marked_for_update = YbFetchColumnsMarkedForUpdate(context,
-																   resultRelInfo);
-
-		if (resultRelInfo->ri_NumGeneratedNeededU > 0)
-		{
-			/*
-			 * Include any affected generated columns. Note that generated columns
-			 * are, conceptually, updated after BEFORE triggers have run.
-			 */
-			Bitmapset  *generatedCols = ExecGetExtraUpdatedCols(resultRelInfo,
-																estate);
-
-			Assert(!bms_is_empty(generatedCols));
-			*yb_cols_marked_for_update = bms_union(*yb_cols_marked_for_update,
-												   generatedCols);
-		}
+		*yb_cols_marked_for_update =
+			bms_copy(ExecGetAllUpdatedCols(resultRelInfo, estate));
 
 		ModifyTable *plan = (ModifyTable *) context->mtstate->ps.plan;
 
@@ -6986,46 +6968,6 @@ yb_check_constr_cleanup:;
 
 	list_free(descriptors);
 	return retval;
-}
-
-/*
- * Function to return a bitmapset of columns that are marked for update by the
- * planner.
- */
-Bitmapset *
-YbFetchColumnsMarkedForUpdate(ModifyTableContext *context,
-							  ResultRelInfo *partitionRelInfo)
-{
-	/*
-	 * ExecGetUpdatedCols() returns the columns marked for update, mapped to
-	 * partitionRelInfo's own attribute numbers.  It handles both shapes:
-	 * - If partitionRelInfo is the root target relation, its updatedCols are
-	 *   read directly from its RTEPermissionInfo.
-	 * - If partitionRelInfo is a child partition, its RTE has perminfoindex == 0
-	 *   (only the root target relation carries an RTEPermissionInfo), so
-	 *   ExecGetUpdatedCols() fetches the root's updated columns and remaps them
-	 *   via the root-to-child attribute map, taking care of column order
-	 *   differences in the process.
-	 *
-	 * The remap matters for e.g. an ON CONFLICT .. DO UPDATE query on a
-	 * partitioned table. In such cases, the plan state may not hold details of
-	 * the correct partition whose tuple is to be updated, as the tuple may not
-	 * have been routed at planning time. Moreover, the partition has defined its
-	 * columns in an order that is different to that of the root table. In such
-	 * cases, it is essential to re-map the attribute numbers in the updated
-	 * columns bitmapset to that of the partition's.
-	 * For example:
-	 * A parent table 'base' has columns in the order [a, b, c] while one of its
-	 * partitions 'p1' has columns in the order [b, c, a].
-	 * Suppose columns 'a' and 'b' are marked for update.
-	 * The planner will produce the following bitmapset: {a -> 10, b -> 11}
-	 * based on 'base' while the correct mapping for 'p1' is as follows:
-	 * {b -> 10, a -> 12}.
-	 *
-	 * The caller takes ownership of and frees the returned set, so return a
-	 * copy rather than an RTEPermissionInfo's own bitmap.
-	 */
-	return bms_copy(ExecGetUpdatedCols(partitionRelInfo, context->estate));
 }
 
 /*

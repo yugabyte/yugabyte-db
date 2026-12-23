@@ -215,6 +215,23 @@ public class UniverseManagementHandler extends ApiControllerUtils {
 
   private static final int DEFAULT_MAX_PARALLEL_NODES = 50;
 
+  /**
+   * Leaves out the admin passwords. They are writeOnly in the v2 schema, and the v1 redaction rules
+   * match them only by their v1 names, ysqlPassword and ycqlPassword.
+   */
+  public static void omitAdminPasswords(api.v2.models.Universe universe) {
+    api.v2.models.UniverseSpec spec = universe.getSpec();
+    if (spec == null) {
+      return;
+    }
+    if (spec.getYsql() != null) {
+      spec.getYsql().setPassword(null);
+    }
+    if (spec.getYcql() != null) {
+      spec.getYcql().setPassword(null);
+    }
+  }
+
   public api.v2.models.Universe getUniverse(UUID cUUID, UUID uniUUID)
       throws JsonProcessingException {
     Customer customer = Customer.getOrNotFound(cUUID);

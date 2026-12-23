@@ -2,9 +2,12 @@
 
 package com.yugabyte.yw.forms;
 
+import static play.mvc.Http.Status.BAD_REQUEST;
+
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.yugabyte.yw.common.DeltaEvaluator.DeltaRetainLatest;
+import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.models.Users;
 import com.yugabyte.yw.models.XClusterConfig;
 import com.yugabyte.yw.models.common.YbaApi;
@@ -16,10 +19,11 @@ import io.swagger.annotations.ApiModelProperty;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
@@ -154,8 +158,35 @@ public class UniverseTaskParams extends AbstractTaskParams {
       ports.yqlServerRpcPort = params.communicationPorts.yqlServerRpcPort;
     }
 
-    public static boolean hasDuplicatePorts(CommunicationPorts ports) {
-      Set<Integer> portSet = new HashSet<>();
+    /**
+     * Throws 400 that names each port outside 1-65535 and each set of fields that share a port. A
+     * port of 0 is unset and skipped.
+     */
+    public static void validatePorts(CommunicationPorts ports) {
+      Map<String, Integer> values = portValues(ports);
+      List<String> errors = new ArrayList<>();
+      Map<Integer, List<String>> fieldsByPort = new TreeMap<>();
+      for (Map.Entry<String, Integer> e : values.entrySet()) {
+        if (e.getValue() < 1 || e.getValue() > 65535) {
+          errors.add(e.getKey() + " " + e.getValue() + " must be between 1 and 65535");
+        }
+        fieldsByPort.computeIfAbsent(e.getValue(), k -> new ArrayList<>()).add(e.getKey());
+      }
+      fieldsByPort.forEach(
+          (port, names) -> {
+            if (names.size() > 1) {
+              errors.add(String.join(", ", names) + " share port " + port);
+            }
+          });
+      if (!errors.isEmpty()) {
+        throw new PlatformServiceException(
+            BAD_REQUEST, "Invalid communicationPorts: " + String.join("; ", errors) + ".");
+      }
+    }
+
+    // The non-zero int port fields of the set, sorted by field name for a stable message.
+    private static Map<String, Integer> portValues(CommunicationPorts ports) {
+      Map<String, Integer> values = new TreeMap<>();
       Field[] fields = CommunicationPorts.class.getDeclaredFields();
       for (Field field : fields) {
         field.setAccessible(true); // Access private fields if needed
@@ -167,13 +198,12 @@ public class UniverseTaskParams extends AbstractTaskParams {
           } catch (Exception e) {
             // Do nothing and continue.
           }
-          // If value already exists, we found a duplicate
-          if (value != 0 && !portSet.add(value)) {
-            return true;
+          if (value != 0) {
+            values.put(field.getName(), value);
           }
         }
       }
-      return false;
+      return values;
     }
 
     @Override

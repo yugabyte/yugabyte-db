@@ -4,7 +4,7 @@ Manage YugabyteDB Anywhere Perf Advisor endpoints
 
 ### Synopsis
 
-Manage the external Perf Advisor destinations that universes registered in online mode forward their collected data to. Requires Perf Advisor online mode to be enabled for the customer.
+Manage the external Perf Advisor destinations that universes registered in connected mode forward their collected data to. Requires Perf Advisor connected mode to be enabled for the customer.
 
 ```
 yba perf-advisor endpoint [flags]
