@@ -1,22 +1,22 @@
 """What is read out of one document for the document-level index.
 
-Pure functions, no I/O apart from reading the document's JSON file in prepare_doc:
+Pure functions of one document, no I/O. Nothing here depends on other documents, so a document is
+indexed on its own, when it is uploaded:
   - title and body text, a short metadata line, ticket IDs
   - chunks with a header (source, path, title, ticket IDs, key metadata) on each
   - term counts for the three-field BM25F keyword index
   - facts for the facet table (source system, folder, author, date, customer) and link features
+  - the short "card" the OpenAI document vector is made from
 
 The metadata field names are those of the EnterpriseRAG-Bench corpus, the only corpus this was
-measured on. A document is a JSON object that names its title field in `title_field_name` and its
-body fields in `content_field_names`.
+measured on. A JSON document in that layout names its title field in `title_field_name` and its body
+fields in `content_field_names`; any other document is read as plain text (read_document).
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import uuid
-from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 _COMPACT_META_KEYS = (
@@ -256,15 +256,44 @@ def doc_bm25_tf_3field(title_path_ids: str, meta_text: str, body: str) -> Tuple[
     return dl, tf
 
 
-def prepare_doc(
-    item: Tuple[int, str, str, str],
-    sources_root: Path,
-    datapack_id: str,
-    chunk_size: int,
-    chunk_overlap: int,
-    need_full: bool,
+def read_document(text: str, document_name: str) -> Tuple[str, str, dict]:
+    """Title, body and metadata fields of one uploaded document.
+
+    A JSON object that names its title field in `title_field_name` and its body fields in
+    `content_field_names` (the EnterpriseRAG-Bench layout) gives those fields, and its other keys
+    are read as metadata. Anything else is plain text: the title is the file name without its
+    extension, the body is the whole text and there is no metadata.
+    """
+    stripped = text.lstrip()
+    if stripped.startswith("{"):
+        try:
+            raw = json.loads(text)
+        except ValueError:
+            raw = None
+        if isinstance(raw, dict) and raw.get("title_field_name") in raw and isinstance(raw.get("content_field_names"), list):
+            title, content = doc_title_and_content(raw)
+            return title, content, raw
+    stem = document_name.rsplit("/", 1)[-1]
+    stem = stem.rsplit(".", 1)[0] if "." in stem else stem
+    return sanitize(stem).strip(), sanitize(text), {}
+
+
+def prepare_document(
+    tenant_id: str,
+    document_id: str,
+    dsid: str,
+    rel_path: str,
+    title: str,
+    content: str,
+    raw: dict,
+    chunk_size: int = 1500,
+    chunk_overlap: int = 150,
 ) -> dict:
-    idx, dsid, doc_uuid, rel_path = item
+    """Everything the document-level index stores for one document, computed from that document alone.
+
+    rel_path is the document's path in its source (for the benchmark corpus, "jira/ENG/ENG-1042.json");
+    its first part names the source system and its first two parts the folder.
+    """
     parts = rel_path.split("/")
     source_type = parts[0]
     folder_prefix = "/".join(parts[:2]) if len(parts) >= 2 else source_type
@@ -272,8 +301,6 @@ def prepare_doc(
     path_clean = rel_path[:-5] if rel_path.endswith(".json") else rel_path
     path_clean = path_clean.replace("/", " > ").replace("-", " ").replace("_", " ")
 
-    raw = json.loads((sources_root / rel_path).read_text(encoding="utf-8", errors="replace"))
-    title, content = doc_title_and_content(raw)
     compact_meta = extract_compact_meta(raw, source_type)
     issue_ids = extract_issue_ids(f"{rel_path} {title} {content[:8000]}")
     id_str = f" | IDs: {', '.join(issue_ids[:6])}" if issue_ids else ""
@@ -285,21 +312,15 @@ def prepare_doc(
     chunks: List[Tuple[str, int, str, str]] = []
     for c_idx, body_piece in enumerate(raw_bodies):
         c_text = f"{chunk_hdr}\n\n{body_piece}" if body_piece else chunk_hdr
-        c_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"meko-erb-512k-v2-ch:{datapack_id}:{dsid}:{c_idx}"))
+        c_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"meko-kb-doc-chunk:{tenant_id}:{document_id}:{c_idx}"))
         meta_json = json.dumps({
-            "source": "local_filesystem",
             "source_type": source_type,
             "dsid": dsid,
             "chunk_index": c_idx,
-            "document_name": f"{dsid}.txt",
         })
         chunks.append((c_uuid, c_idx, c_text, meta_json))
 
-    if not need_full:
-        return {"idx": idx, "dsid": dsid, "doc_uuid": doc_uuid, "chunks": chunks}
-
     canonical = f"{title}\n\n{content}"
-    sha = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     meta_text = extract_meta_text(raw, source_type)
     title_path_ids = f"{title} | {path_clean} | {' '.join(issue_ids)}"
     dl, tf = doc_bm25_tf_3field(title_path_ids, meta_text, canonical)
@@ -308,7 +329,8 @@ def prepare_doc(
     doc_date = first_field(raw, _DATE_KEYS, 40)[:32]
     customer_org = first_field(raw, _ORG_KEYS, 120)
 
-    # Selective graph features for zero-LLM Enterprise KB-Graph
+    # Link features. Two documents are linked at search time when they share one of these and the
+    # feature is selective (shared by 2 to 60 documents of the knowledge base).
     g_feats: List[str] = []
     for iid in issue_ids:
         g_feats.append(f"id:{iid}")
@@ -322,9 +344,8 @@ def prepare_doc(
         g_feats.append(f"org:{customer_org.lower()[:80]}")
 
     return {
-        "idx": idx,
         "dsid": dsid,
-        "doc_uuid": doc_uuid,
+        "document_id": document_id,
         "source_type": source_type,
         "rel_path": rel_path,
         "folder_prefix": folder_prefix,
@@ -333,9 +354,66 @@ def prepare_doc(
         "doc_date": doc_date,
         "customer_org": customer_org,
         "issue_ids": issue_ids,
-        "sha": sha,
         "chunks": chunks,
         "dl": dl,
         "tf": tf,
         "g_feats": g_feats,
+        "card": build_card(rel_path, title, content, raw),
     }
+
+
+_CARD_META_KEYS = (
+    "key", "pr_number", "repo", "channel", "space", "project",
+    "customer_company", "company_name", "related_account", "industry",
+    "account_tier", "hq_region", "region", "author", "owner", "mailbox_owner",
+    "reporter", "created_at", "recorded_at", "first_email_at", "status",
+    "priority", "severity", "labels", "tags", "topics", "components",
+)
+
+
+def _card_flat(v: Any, cap: int = 80) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, (str, int, float, bool)):
+        return str(v).replace("\x00", "").strip()[:cap]
+    if isinstance(v, list):
+        return ", ".join(_card_flat(x, 40) for x in v[:8] if x is not None)[:cap]
+    if isinstance(v, dict):
+        return "; ".join(f"{k}:{_card_flat(val, 30)}" for k, val in list(v.items())[:5])[:cap]
+    return ""
+
+
+def build_card(rel_path: str, title: str, content: str, raw: dict) -> str:
+    """The short text the OpenAI document vector is made from: path, title, metadata and parts of the body."""
+    src = rel_path.split("/", 1)[0]
+    path_clean = (rel_path[:-5] if rel_path.endswith(".json") else rel_path).replace("/", " > ").replace("-", " ").replace("_", " ")
+    title = title.replace("\x00", "").strip()[:180]
+    if raw:
+        fields = raw["content_field_names"]
+        if len(fields) == 1:
+            val = raw[fields[0]]
+            body = ("\n".join(str(x) for x in val) if isinstance(val, list) else str(val)).replace("\x00", "")
+        else:
+            parts = []
+            for f in fields:
+                v = raw[f]
+                parts.append(f"{f}: " + ("\n".join(str(x) for x in v) if isinstance(v, list) else str(v)))
+            body = "\n".join(parts).replace("\x00", "")
+    else:
+        body = content.replace("\x00", "")
+
+    mparts = [f"source={src}"]
+    for k in _CARD_META_KEYS:
+        if k in raw and raw[k] not in (None, "", [], {}):
+            fv = _card_flat(raw[k], 70)
+            if fv:
+                mparts.append(f"{k}={fv}")
+    meta = " | ".join(mparts)[:340]
+
+    # Start, middle and end of the body: about 1,700 characters, roughly 360 tokens per document.
+    if len(body) <= 1350:
+        excerpt = body
+    else:
+        mid_i = len(body) // 2
+        excerpt = body[:820] + "\n[...]\n" + body[mid_i : mid_i + 260] + "\n[...]\n" + body[-320:]
+    return f"[{src} | {path_clean[:160]}]\nTitle: {title}\nMeta: {meta}\n\n{excerpt}"[:1850].strip() or "empty"

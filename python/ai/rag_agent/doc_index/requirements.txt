@@ -1,4 +1,0 @@
-# For the batch tools in this folder, on top of ../requirements.txt.
-numpy
-scipy
-openai

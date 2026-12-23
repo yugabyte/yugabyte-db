@@ -1,75 +1,69 @@
-# Document-level index for knowledge bases (batch build)
+# Document-level index for knowledge bases
 
-Builds what meko-mcp-server's document-level search reads (`KB_SEARCH_MODE=llm_rerank` or `no_llm`
-there). It is a batch tool run by hand over a corpus on disk. It is not part of the work queue, and a
-document uploaded through `dist_rag` is not added to this index.
+What meko-mcp-server's document-level search reads (`KB_SEARCH_MODE=llm_rerank` or `no_llm` there),
+written one document at a time as documents are uploaded. It is a step of the worker's normal upload
+task, not a separate tool: with `KB_DOC_INDEX_ENABLED=true`, `rag_pipeline/rag_handler.py` calls
+`indexer.DocIndexWriter.index_document` for a document right after it has stored that document's
+chunks in the knowledge-base table, in the same queue task. Without the flag nothing changes.
 
-It was written for the EnterpriseRAG-Bench evaluation (511,958 documents, December 2026) and has
-been run on that corpus only.
+It was written for, and measured on, the EnterpriseRAG-Bench evaluation (511,958 documents,
+December 2026). The evaluation built the same data in one batch run; the per-document step here
+computes the same values for each document.
 
-## What it builds
+## What one upload does
 
-| Output | Where | Built by |
+1. Read the file with the worker's own reader and size limit (`read_whole_file`), and its name from
+   `dist_rag.documents`.
+2. `doc_features.read_document`: a JSON object in the benchmark's layout (it names its title field
+   in `title_field_name` and its body fields in `content_field_names`) gives its title, body and
+   metadata; any other file is plain text titled by its file name.
+3. `doc_features.prepare_document`: split the body into chunks of 1,500 characters (150 overlap)
+   and put a header of up to 420 characters on each (source, path, title, ticket IDs, key metadata);
+   count the document's words for the BM25F keyword index (title, path and IDs weighted 3, metadata
+   2, body 1); pick out its facts (source system, folder, author, date, customer, ticket IDs) and its
+   link features (ticket IDs, mail subject, folder, customer); write a short card of it.
+4. Embed the chunks with BAAI/bge-m3 on the embedding service: a 1,024-d vector per chunk and the
+   document's 80 heaviest learned-sparse tokens. The document's head vector is its first chunk's
+   vector, its body vector the normalised mean of the others.
+5. With `KB_DOC_OPENAI_VECTORS=true`, embed the card with OpenAI `text-embedding-3-large` (3,072-d).
+6. In one transaction, delete the document's earlier rows and insert the new ones (below). The
+   transaction commits only while the task still holds its lease.
+
+A failure at any step fails the task, as a failed embedding does today, and the queue retries it.
+
+## Where it is stored
+
+| Table | One row per | Holds |
 | --- | --- | --- |
-| Chunk text and BGE-M3 vectors (1,024-d) | `datapacks.kb_doc_chunks` | `bulk_ingest.py` |
-| One row of facts per document (source system, folder, author, date, customer, ticket IDs) | `datapacks.kb_doc_facets` | `bulk_ingest.py` |
-| Head and body vector per document | `<index dir>/dense_head_fp16.npy`, `dense_body_fp16.npy` | `bulk_ingest.py` |
-| Three-field BM25F keyword index | `<index dir>/bm25_*.npy`, `bm25_vocab.json` | `bulk_ingest.py --mode finalize` |
-| BGE-M3 learned-keyword index | `<index dir>/bge_sp_*.npy` | `bulk_ingest.py --mode finalize` |
-| Link graph (shared ticket ID, mail subject, folder, customer) | `<index dir>/kb_graph.npz` | `bulk_ingest.py --mode finalize` |
-| OpenAI document vectors (3,072-d) | `<index dir>/dense_oai3k_fp16.npy` | `openai_doc_vectors.py` |
+| `datapacks.kb_doc_chunks` | chunk | chunk text with its header, bge-m3 vector (HNSW index) |
+| `datapacks.kb_doc_facets` | document | source system, path, folder, title, author, date, customer, ticket IDs |
+| `datapacks.kb_doc_features` | document | word counts and length for BM25F, sparse tokens and weights, link features, head, body and OpenAI vectors (half precision) |
 
-`<index dir>` is `<KB_DOC_INDEX_DIR>/<datapack id>`, the folder the MCP server is pointed at.
+Numbers that depend on the whole knowledge base (how many documents contain a word, the average
+document length, which documents share a ticket ID or folder) are not stored. The search computes
+them from these rows, so they stay right after each upload and each delete.
 
-## Who owns the other pieces
+The tables are created by Meko's data migration `000009_kb_doc_search` (agentic-cloud,
+`meko/api_server/internal/db/migrations/data`), and Meko's document delete, datapack purge and
+fork remove or copy a document's rows in them together with its knowledge-base chunks.
 
-- The two tables and the vector index on the chunk table: Meko's data migration
-  `000009_kb_doc_search` (agentic-cloud, `meko/api_server/internal/db/migrations/data`).
-- The embedding service this calls (`/embed_shard_bin`, BAAI/bge-m3 dense and learned-sparse):
-  agentic-cloud, `meko/kb_search_models`.
-- The search that reads the result: meko-mcp-server, `src/kb_search_*.py` and `src/kb_doc_index.py`.
-
-## Input
-
-`--source-dir` holds `uuid_index.json` (document ID to relative path) and `sources/<relative path>`,
-one JSON object per document. Each object names its title field in `title_field_name` and its body
-fields in `content_field_names`. The metadata field names read into chunk headers and facts
-(`doc_features.py`) are those of the benchmark corpus.
-
-## Run
-
-From `python/ai/rag_agent`, with `pip install -r requirements.txt -r doc_index/requirements.txt`:
-
-```bash
-export KB_INGEST_DB_DSN="host=... port=5433 dbname=... user=..."
-
-# 1. chunk, embed and load, shard by shard (resumable)
-python -m doc_index.bulk_ingest --mode local --datapack-id <uuid> \
-    --source-dir <corpus dir> --out-dir <index dir>
-
-# 2. keyword indexes and link graph, once every shard is done
-python -m doc_index.bulk_ingest --mode finalize --datapack-id <uuid> \
-    --source-dir <corpus dir> --out-dir <index dir>
-
-# 3. OpenAI document vectors (needs OPENAI_API_KEY; about 24 USD for the benchmark corpus)
-python -m doc_index.openai_doc_vectors --help
-```
-
-With a second GPU machine, run `--mode embed-only` there and `--mode consume-inbox` on the first,
-each over its own range of shards (`--start-shard`, `--end-shard`).
+## Settings
 
 | Variable | Default | |
 | --- | --- | --- |
-| `KB_INGEST_DB_DSN` | none | libpq connection string of the datapack database |
-| `KB_DOC_EMBED_URL` | `http://127.0.0.1:8766/embed_shard_bin` | embedding service |
-| `KB_DOC_CHUNK_TABLE` | `datapacks.kb_doc_chunks` | the benchmark database named it `datapacks.kb_chunks_eval_1024` |
-| `KB_DOC_FACET_TABLE` | `datapacks.kb_doc_facets` | |
+| `KB_DOC_INDEX_ENABLED` | off | turns the step on |
+| `KB_DOC_EMBED_URL` | `http://localhost:8766/embed_documents` | the bge-m3 embedding service (agentic-cloud, `meko/kb_search_models`) |
+| `KB_DOC_OPENAI_VECTORS` | off | also store the OpenAI document vector; needs `OPENAI_API_KEY` |
 
-A bulk load is quicker with the vector index dropped first and created again afterwards; the
-statement is in the migration.
+## Cost per document
+
+The document is chunked and embedded twice: once for the knowledge-base table, as today, with the
+knowledge base's own model and chunk settings, and once here with bge-m3 and headers. The
+document-level search reads only the second; the stock search reads only the first.
 
 ## Tests
 
-`tests/test_doc_index_features.py` and `tests/test_doc_index_finalize.py` cover what is read out of
-a document and the final build on a four-document corpus. Loading into a database and the embedding
-call are not covered by tests.
+`tests/test_doc_index_features.py` (what is read out of a document), `tests/test_doc_index_indexer.py`
+(the rows written, with a fake database and a fake embedder) and the `TestDocumentLevelIndexStep`
+cases in `tests/test_rag_handler.py` (when the step runs). The embedding service and a real database
+are not covered.

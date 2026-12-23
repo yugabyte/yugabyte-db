@@ -3,6 +3,7 @@ from embeddings.embed import embed_concurrency_from_env
 from db import YugabyteDBVectorStore, PipelineTracking, PipelineStatus
 from source_location_crawlers import S3BucketCrawler
 from observability import meko_observe
+from doc_index import indexer as doc_indexer
 import logging
 
 
@@ -28,6 +29,7 @@ class RagPipelineHandler:
         self.logger = logging.getLogger(__name__)
         self.vector_store = YugabyteDBVectorStore()
         self.pipeline_tracking = PipelineTracking()
+        self.doc_index_writer = None
 
     @meko_observe(name="Ingest Document / RagPipelineHandler", as_type="chain", capture_input=False)
     def _ingest_document(
@@ -111,6 +113,19 @@ class RagPipelineHandler:
             tenant_id=tenant_id,
             lease_check=lease_check
         )
+
+        # 3. Document-level search index (KB_DOC_INDEX_ENABLED): the same document, indexed
+        # on its own for the document-level search. A failure fails the task, like a failure
+        # above, and the queue retries the document.
+        if doc_indexer.enabled() and tenant_id is not None:
+            if self.doc_index_writer is None:
+                self.doc_index_writer = doc_indexer.DocIndexWriter()
+            self.doc_index_writer.index_document(
+                tenant_id=tenant_id,
+                document_id=document_id,
+                document_uri=document_uri,
+                lease_check=lease_check,
+            )
         return True
 
     @meko_observe(
