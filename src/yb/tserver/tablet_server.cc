@@ -1201,9 +1201,9 @@ Status TabletServer::KillPg() const {
   return KillPgUnlocked();
 }
 
-void TabletServer::ExpirePgClientSession(uint64_t session_id) const {
+void TabletServer::EndPgClientSession(uint64_t session_id) const {
   if (auto pg_client_service = pg_client_service_.lock()) {
-    pg_client_service->impl.ExpireSession(session_id);
+    pg_client_service->impl.EndSession(session_id);
   }
 }
 

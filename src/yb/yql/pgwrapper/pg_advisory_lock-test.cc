@@ -11,6 +11,8 @@
 // under the License.
 //
 
+#include <signal.h>
+
 #include "yb/yql/pgwrapper/pg_mini_test_base.h"
 
 #include "yb/tablet/tablet.h"
@@ -211,7 +213,7 @@ TEST_F(PgAdvisoryLockTest, CleanupSessionAdvisoryLock) {
 // coordinator expires that transaction the locks are gone, so the session must end too.
 TEST_F(PgAdvisoryLockTest, SessionEndsWhenSessionTxnExpires) {
   auto conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY)"));
+  const auto backend_pid = ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT pg_backend_pid()"));
   ASSERT_OK(conn.Fetch("SELECT pg_advisory_lock(10)"));
 
   // Stop heartbeats long enough for the transaction coordinator to expire the session-level
@@ -221,12 +223,11 @@ TEST_F(PgAdvisoryLockTest, SessionEndsWhenSessionTxnExpires) {
   SleepFor(FLAGS_transaction_heartbeat_usec * 1us * 10);
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_disable_heartbeat_in_tests) = false;
 
-  Status status;
-  ASSERT_OK(WaitFor([&conn, &status]() -> Result<bool> {
-    status = ResultToStatus(conn.Fetch("SELECT * FROM t"));
-    return !status.ok();
-  }, 30s * kTimeMultiplier, "Wait for the session to end"));
-  ASSERT_STR_CONTAINS(status.ToString(), "server closed the connection unexpectedly");
+  // The backend is idle, so it exits only because the tserver terminates it.
+  ASSERT_OK(WaitFor([backend_pid]() -> Result<bool> {
+    return kill(backend_pid, 0) != 0 && errno == ESRCH;
+  }, 30s * kTimeMultiplier, "Wait for the backend to exit"));
+  ASSERT_NOK(conn.Fetch("SELECT 1"));
 
   auto conn2 = ASSERT_RESULT(Connect());
   ASSERT_TRUE(ASSERT_RESULT(conn2.FetchRow<bool>("SELECT pg_try_advisory_lock(10)")));

@@ -4296,11 +4296,11 @@ class PgClientSession::Impl {
       // This txn holds the session's session-level locks (advisory locks, including a replication
       // slot's lock), and the session never gets another one. Once the transaction coordinator
       // expires it, those locks are gone while the backend still acts as their owner, so end the
-      // session: the backend's next request fails as FATAL and its client must reconnect.
+      // session: the backend is terminated and its client must reconnect.
       txn->RemoteAbortCallback([&tablet_server = context_.tablet_server, session_id = id_] {
         LOG(INFO) << "Session-level txn of session " << session_id
-                  << " was aborted remotely, expiring the session";
-        tablet_server.ExpirePgClientSession(session_id);
+                  << " was aborted remotely, ending the session";
+        tablet_server.EndPgClientSession(session_id);
       });
       // Set the start time (epoch microseconds, like pg_txn_start_us) before initializing the
       // transaction to allow start time to be propagated to txn coordinator.

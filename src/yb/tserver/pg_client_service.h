@@ -172,8 +172,9 @@ class PgClientServiceImpl : public PgClientServiceIf {
 
   Result<PgTxnSnapshot> GetLocalPgTxnSnapshot(const PgTxnSnapshotLocalId& snapshot_id);
 
-  // Expires the session for good: requests from its backend no longer postpone the expiration.
-  void ExpireSession(uint64_t session_id);
+  // Expires the session for good (requests from its backend no longer postpone the expiration)
+  // and terminates its backend.
+  void EndSession(uint64_t session_id);
 
   // Returns the current per-database read-time pins registered by local PG sessions,
   // map[db_oid] -> read_time.

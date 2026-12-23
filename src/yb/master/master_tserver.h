@@ -168,7 +168,7 @@ class MasterTabletServer : public tserver::TabletServerIf,
   }
   // Master's PG client sessions serve internal clients (initdb, YSQL major upgrade), not user
   // connections.
-  void ExpirePgClientSession(uint64_t session_id) const override {}
+  void EndPgClientSession(uint64_t session_id) const override {}
   const std::string& permanent_uuid() const override;
 
   Result<tserver::PgTxnSnapshot> GetLocalPgTxnSnapshot(

@@ -282,7 +282,7 @@ class TabletServer : public DbServerBase, public TabletServerIf {
   // lease arrives.
   Status RestartPG() const override EXCLUDES(pg_start_mutex_);
   Status KillPg() const override EXCLUDES(pg_start_mutex_);
-  void ExpirePgClientSession(uint64_t session_id) const override;
+  void EndPgClientSession(uint64_t session_id) const override;
 
   // Starts PG if RestartPG left it paused for want of the xCluster lease and that no longer
   // applies.

@@ -13,10 +13,16 @@
 
 #include "yb/tserver/pg_client_service.h"
 
+#include <signal.h>
 #include <sys/wait.h>
+
+#ifndef __linux__
+#include <libproc.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
+#include <fstream>
 #include <mutex>
 #include <optional>
 #include <queue>
@@ -90,6 +96,7 @@
 #include "yb/tserver/ysql_advisory_lock_table.h"
 
 #include "yb/util/debug-util.h"
+#include "yb/util/errno.h"
 #include "yb/util/flags/flag_tags.h"
 #include "yb/util/logging.h"
 #include "yb/util/net/net_util.h"
@@ -759,6 +766,19 @@ class OpenTableQuery : public OpenTableQueryBase<PgOpenTableRequestPB, PgOpenTab
 
 [[nodiscard]] bool IsPIDExists(pid_t pid) {
   return !(getsid(pid) == -1 && errno == ESRCH);
+}
+
+[[nodiscard]] bool IsPostgresProcess(pid_t pid) {
+#ifdef __linux__
+  std::ifstream comm_file(Format("/proc/$0/comm", pid));
+  std::string comm;
+  return std::getline(comm_file, comm) && comm == "postgres";
+#else
+  struct proc_bsdshortinfo info;
+  return proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0 /* arg */, &info,
+                      PROC_PIDT_SHORTBSDINFO_SIZE) == PROC_PIDT_SHORTBSDINFO_SIZE &&
+         strcmp(info.pbsi_comm, "postgres") == 0;
+#endif
 }
 
 }  // namespace
@@ -2228,8 +2248,32 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     return txn_snapshot_manager_.Get(snapshot_id);
   }
 
-  void ExpireSession(uint64_t session_id) {
+  void EndSession(uint64_t session_id) {
+    auto session_info = GetSessionInfo(session_id, TouchSession::kFalse);
+    // An expired session's backend has exited or is already being terminated.
+    if (!session_info.ok() || (**session_info).expiration() == kExpiredSessionTime) {
+      return;
+    }
     session_registry_.Expire(session_id);
+
+    // Expiring the session fails the backend's next request, but an idle backend sends none, so
+    // also terminate it, as pg_terminate_backend does. The expiration still matters: the backend
+    // handles the signal only at its next interrupt check, and the signal is skipped below when
+    // the PID is not known to be the backend's.
+    const auto pid = (**session_info).session().pid();
+    // A PID <= 0 would signal a process group. A backend that has exited may have left its PID
+    // to an unrelated process.
+    if (pid <= 0 || !IsPostgresProcess(pid)) {
+      LOG(WARNING) << "Not terminating the backend of session " << session_id << ": PID " << pid
+                   << " is not a Postgres process";
+      return;
+    }
+    if (kill(pid, SIGTERM) != 0) {
+      LOG(WARNING) << "Failed to terminate backend " << pid << " of session " << session_id
+                   << ": " << ErrnoToString(errno);
+      return;
+    }
+    LOG(INFO) << "Terminated backend " << pid << " of session " << session_id;
   }
 
   Status ImportTxnSnapshot(
@@ -3251,8 +3295,8 @@ Result<PgTxnSnapshot> PgClientServiceImpl::GetLocalPgTxnSnapshot(
   return impl_->GetLocalPgTxnSnapshot(snapshot_id);
 }
 
-void PgClientServiceImpl::ExpireSession(uint64_t session_id) {
-  impl_->ExpireSession(session_id);
+void PgClientServiceImpl::EndSession(uint64_t session_id) {
+  impl_->EndSession(session_id);
 }
 
 std::unordered_map<PgOid, HybridTime> PgClientServiceImpl::GetDatabasePins() {
