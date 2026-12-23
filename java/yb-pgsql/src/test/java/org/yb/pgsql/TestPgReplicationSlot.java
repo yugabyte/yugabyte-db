@@ -51,9 +51,11 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.StringUtils;
+import org.junit.Before;
 import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -111,6 +113,21 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     Map<String, String> flagMap = super.getMasterFlags();
     PgReplicationSlotTestUtil.addCommonMasterFlags(flagMap);
     return flagMap;
+  }
+
+  // A fresh cluster's LISTEN/NOTIFY bootstrap DDL in yb_system must commit before a slot's
+  // consistent snapshot; otherwise its empty catalog transaction takes an xid and two LSNs in the
+  // stream and shifts every expected LSN and xid.
+  @Before
+  public void waitForListenNotifyBootstrapBeforeTest() throws Exception {
+    waitForListenNotifyBootstrap();
+  }
+
+  @Override
+  public void restartClusterWithFlags(Map<String, String> additionalMasterFlags,
+      Map<String, String> additionalTserverFlags) throws Exception {
+    super.restartClusterWithFlags(additionalMasterFlags, additionalTserverFlags);
+    waitForListenNotifyBootstrap();
   }
 
   private static final String PUBLICATION_SCOPED_SLOTS_FLAG =
@@ -3550,6 +3567,44 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     conn.close();
   }
 
+  // A client stops streaming while the walsender is still decoding a later transaction, then runs
+  // SQL on the same connection.
+  @Test
+  public void testSqlAfterStoppingStreamMidTransaction() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t1 (a int primary key, b text)");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_stop_mid_txn", "test_decoding");
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO t1 VALUES (1, 'abcd')");
+      // Large enough that the walsender is still decoding it when the client stops.
+      stmt.execute("INSERT INTO t1 SELECT i, 'efgh' FROM generate_series(2, 10001) i");
+    }
+
+    PGReplicationStream stream = replConnection.replicationStream()
+                                     .logical()
+                                     .withSlotName("test_stop_mid_txn")
+                                     .withStartPosition(LogSequenceNumber.valueOf(0L))
+                                     .withSlotOption("include-xids", false)
+                                     .start();
+    assertEquals(
+        Arrays.asList(
+            "BEGIN",
+            "table public.t1: INSERT: a[integer]:1 b[text]:'abcd'",
+            "COMMIT"),
+        receiveStringMessages(stream, 3));
+    stream.close();
+
+    try (Statement stmt = conn.createStatement()) {
+      assertOneRow(stmt, "SELECT count(*) FROM t1", 10001L);
+    }
+    conn.close();
+  }
+
   @Test
   public void testDynamicTableAdditionForTablesCreatedAfterStreamCreation() throws Exception {
     final boolean txnDdl = isTransactionalDdlEnabled();
@@ -4896,7 +4951,11 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
   @Test
   public void testWalStatusLost() throws Exception {
     Map<String, String> tserverFlags = super.getTServerFlags();
-    tserverFlags.put("cdc_intent_retention_ms", "0");
+    tserverFlags.put("cdc_intent_retention_ms", "1");
+    // cdc_intent_retention_ms must be larger than these intervals.
+    tserverFlags.put("update_min_cdc_indices_interval_secs", "0");
+    tserverFlags.put("update_min_cdc_indices_master_interval_secs", "0");
+    tserverFlags.put("cdcsdk_retention_barrier_no_revision_interval_secs", "0");
     restartClusterWithFlags(Collections.emptyMap(), tserverFlags);
 
     String slotName = "test_logical_replication_slot";
@@ -7342,6 +7401,71 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
         return false;
       }
     }, 120000 * kMultiplier);
+  }
+
+  private int waitForNewActivePid(String slotName, int previousPid) throws Exception {
+    AtomicInteger activePid = new AtomicInteger();
+    TestUtils.waitFor(() -> {
+      try (Statement stmt = connection.createStatement()) {
+        ResultSet res = stmt.executeQuery(String.format(
+            "SELECT active_pid FROM pg_replication_slots WHERE slot_name = '%s'", slotName));
+        if (!res.next()) {
+          return false;
+        }
+        int pid = res.getInt("active_pid");
+        activePid.set(pid);
+        return !res.wasNull() && pid != previousPid;
+      }
+    }, 10000 * kMultiplier);
+    return activePid.get();
+  }
+
+  @Test
+  public void testActivePidKeptWhenPreviousConsumerSessionExpires() throws Exception {
+    // Holds back the TServer's cleanup of an exited backend's session until the next consumer is
+    // streaming.
+    final int sessionCleanupDelayMs = 3000 * kMultiplier;
+    Map<String, String> tserverFlags = getTServerFlagsWithExclusiveLock();
+    tserverFlags.put("TEST_delay_before_complete_expired_pg_sessions_shutdown_ms",
+        Integer.toString(sessionCleanupDelayMs));
+    restartClusterWithFlags(getMasterFlags(), tserverFlags);
+
+    String slotName = "active_pid_slot";
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t (id int PRIMARY KEY)");
+      stmt.execute("CREATE PUBLICATION pub FOR ALL TABLES");
+    }
+
+    Connection oldConsumer = getConnectionBuilder().withTServer(0).replicationConnect();
+    createSlot(oldConsumer.unwrap(PGConnection.class).getReplicationAPI(), slotName,
+        YB_OUTPUT_PLUGIN_NAME);
+    openStream(oldConsumer, slotName, "pub", 0);
+    int oldPid = waitForNewActivePid(slotName, 0);
+
+    // The consumer drops its connection mid-stream, as a crashed client would.
+    oldConsumer.close();
+    try (Connection conn = getConnectionBuilder().withTServer(0).connect();
+         Statement stmt = conn.createStatement()) {
+      TestUtils.waitFor(() -> {
+        ResultSet res = stmt.executeQuery(
+            "SELECT count(*) FROM pg_stat_activity WHERE pid = " + oldPid);
+        return res.next() && res.getInt(1) == 0;
+      }, 10000 * kMultiplier);
+    }
+
+    Connection newConsumer = getConnectionBuilder().withTServer(0).replicationConnect();
+    openStream(newConsumer, slotName, "pub", 0);
+    int newPid = waitForNewActivePid(slotName, oldPid);
+
+    // Outlive the cleanup of the old consumer's session.
+    Thread.sleep(2 * sessionCleanupDelayMs);
+    try (Statement stmt = connection.createStatement()) {
+      ResultSet res = stmt.executeQuery(String.format(
+          "SELECT active_pid FROM pg_replication_slots WHERE slot_name = '%s'", slotName));
+      assertTrue(res.next());
+      assertEquals(Integer.valueOf(newPid), res.getObject("active_pid", Integer.class));
+    }
+    newConsumer.close();
   }
 
   @Test

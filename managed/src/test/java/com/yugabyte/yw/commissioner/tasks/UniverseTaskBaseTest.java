@@ -608,11 +608,17 @@ public class UniverseTaskBaseTest extends FakeDBApplication {
     communicationPorts.tserverRpcPort = 9100;
     communicationPorts.yqlServerHttpPort = 12000;
     communicationPorts.yqlServerRpcPort = 12100;
-    assertFalse(CommunicationPorts.hasDuplicatePorts(communicationPorts));
+    CommunicationPorts.validatePorts(communicationPorts);
 
     // Verify duplicate port.
     communicationPorts.ysqlServerRpcPort = 12100;
-    assertTrue(CommunicationPorts.hasDuplicatePorts(communicationPorts));
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class,
+            () -> CommunicationPorts.validatePorts(communicationPorts));
+    assertEquals(
+        "Invalid communicationPorts: yqlServerRpcPort, ysqlServerRpcPort share port 12100.",
+        e.getMessage());
   }
 
   private Universe setupUniverseForSleepTimeTest() {

@@ -139,6 +139,7 @@ import com.yugabyte.yw.models.CertificateInfo;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.DrConfig;
 import com.yugabyte.yw.models.HighAvailabilityConfig;
+import com.yugabyte.yw.models.KmsHistory;
 import com.yugabyte.yw.models.NodeAgent;
 import com.yugabyte.yw.models.PitrConfig;
 import com.yugabyte.yw.models.Provider;
@@ -180,6 +181,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
@@ -1403,6 +1405,59 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     return subTaskGroup;
   }
 
+  /**
+   * Adds a precheck that fails the task if YBA cannot get the active universe key from KMS. Use it
+   * in tasks that stop, start or restart masters, so they do not leave masters without the key.
+   */
+  protected void createCheckUniverseKeyInKmsTask(Universe universe) {
+    // Not EncryptionAtRestUtil.getNumUniverseKeys: it turns a DB error into 0, which would skip
+    // the check.
+    if (KmsHistory.countUniverseKeysWithActiveMasterKey(universe.getUniverseUUID()) == 0
+        || !confGetter.getConfForScope(universe, UniverseConfKeys.kmsUniverseKeyPrecheckEnabled)) {
+      return;
+    }
+    doInPrecheckSubTaskGroup(
+        "CheckUniverseKeyInKms",
+        subTaskGroup -> {
+          CheckUniverseKeyInKms.Params params = new CheckUniverseKeyInKms.Params();
+          params.setUniverseUUID(universe.getUniverseUUID());
+          CheckUniverseKeyInKms task = createTask(CheckUniverseKeyInKms.class);
+          task.initialize(params);
+          subTaskGroup.addSubTask(task);
+        });
+  }
+
+  /** Whether the YBA cache holds the active universe key, so a key push needs no KMS call. */
+  private boolean isActiveUniverseKeyCached(Universe universe) {
+    KmsHistory activeKey = EncryptionAtRestUtil.getActiveKey(universe.getUniverseUUID());
+    // SetUniverseKey treats a key with no keyRef as no key.
+    return activeKey != null
+        && StringUtils.isNotEmpty(activeKey.getUuid().keyRef)
+        && EncryptionAtRestUtil.getUniverseKeyCacheEntry(
+                universe.getUniverseUUID(), Base64.getDecoder().decode(activeKey.getUuid().keyRef))
+            != null;
+  }
+
+  /** Whether this run finishes a task that already started changing the universe. */
+  protected boolean finishesStartedTask() {
+    return !isFirstTry();
+  }
+
+  /**
+   * Whether this run does the KMS key check. A run that finishes a started task skips it if the key
+   * push can use the YBA cache, which a YBA restart empties.
+   */
+  protected boolean checksUniverseKeyOnThisTry(Universe universe) {
+    if (finishesStartedTask() && isActiveUniverseKeyCached(universe)) {
+      log.info(
+          "Skipping the KMS key check for universe {}: this run finishes a started task and the"
+              + " key is in the YBA cache",
+          universe.getUniverseUUID());
+      return false;
+    }
+    return true;
+  }
+
   public SubTaskGroup createDestroyEncryptionAtRestTask() {
     SubTaskGroup subTaskGroup = createSubTaskGroup("DestroyEncryptionAtRest");
     DestroyEncryptionAtRest task = createTask(DestroyEncryptionAtRest.class);
@@ -1496,26 +1551,37 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   /**
    * Captures the delta between the clean pre-task universe definition and the intended target
    * definition. Invoked from the freeze callback wrapper in {@link #createFreezeUniverseTask} after
-   * the freeze callback, using the pre-lock snapshot as {@code beforeUDTP}. A rerun of an attempt
-   * that left the rollback-safe window keeps that attempt's pre-edit state as "before" instead, and
-   * stays not rollbackable.
+   * the freeze callback, using the pre-lock snapshot as {@code beforeUDTP}. A rerun keeps the
+   * failed attempt's "before", rollbackSafe and rollbackSupported, and diffs that "before" against
+   * its own target.
    */
   protected void captureStateTransitionDelta(
       Universe universe,
       UniverseDefinitionTaskParams beforeUDTP,
       UniverseDefinitionTaskParams targetUDTP) {
-    // A checkpoint is still here only if an earlier attempt failed and this rerun took over its
-    // placement lock. If that attempt crossed its rollback checkpoint (left the rollback-safe
-    // window), the current universe is no longer the real pre-edit state. Keep the earlier
-    // checkpoint's "before", which still is, and stay non-rollbackable.
+    // A checkpoint is still here only if this task took over the placement lock of a failed task.
+    // A rerun (same task type) keeps it whole: the failed attempt may have changed nodes inside the
+    // rollback-safe window (a VM image upgrade records each finished node's image), so the current
+    // universe is no longer the pre-task state. Another task type taking over the lock, such as
+    // the ReadOnlyClusterDelete that rolls back a failed ReadOnlyClusterCreate, gets its own
+    // checkpoint, unless the failed task already left its safe window: then the current universe
+    // isn't the pre-task state either, so it keeps that "before" and stays not rollbackable.
     StateTransitionDetails existing = universe.getStateTransitionDetails();
-    boolean rollbackSafe = existing == null || existing.isRollbackSafe();
+    boolean rerun =
+        existing != null
+            && isPlacementLockHeldBy(beforeUDTP, getTaskExecutor().getTaskType(getClass()));
+    boolean keepBefore = existing != null && (rerun || !existing.isRollbackSafe());
+    boolean rollbackSafe = !keepBefore || existing.isRollbackSafe();
+    // Boxed: checkpoints from older builds have no marker, and a rerun keeps that.
+    Boolean rollbackSupported =
+        rerun ? existing.getRollbackSupported() : Boolean.valueOf(isRollbackSupported());
     UniverseDefinitionTaskParams before = beforeUDTP;
-    if (!rollbackSafe) {
+    if (keepBefore) {
       log.info(
-          "Universe {} keeps the pre-edit state and rollbackSafe=false of an earlier failed"
-              + " attempt",
-          universe.getUniverseUUID());
+          "Universe {} keeps the pre-task state of the failed task (rerun={}, rollbackSafe={})",
+          universe.getUniverseUUID(),
+          rerun,
+          rollbackSafe);
       before = existing.getBeforeUniverseDetails();
     }
     // state_transition_details is saved without the redaction universe_details_json gets, so
@@ -1526,8 +1592,20 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
             RedactingService.filterSecretFieldsForStorage(Json.toJson(before)),
             RedactingService.filterSecretFieldsForStorage(Json.toJson(targetUDTP)),
             new NodeDetailsArrayComparator());
-    universe.setStateTransitionDetails(new StateTransitionDetails(rollbackSafe, delta));
+    universe.setStateTransitionDetails(
+        new StateTransitionDetails(rollbackSafe, delta, rollbackSupported));
     auditService.updateTaskDiff(getTaskUUID(), DeltaEvaluator.generateOnlyDelta(delta));
+  }
+
+  /**
+   * Whether this build's rollback of this task type restores its checkpoint, recorded in the
+   * checkpoint as {@code rollbackSupported}. Not {@code @CanRollback} or the rollback task map:
+   * those also cover tasks such as SoftwareUpgradeYB and ReadOnlyClusterCreate, whose rollback is a
+   * separate task that ignores the checkpoint, and which never mark it unsafe.
+   */
+  protected boolean isRollbackSupported() {
+    return getCommissioner()
+        .rollbackRequiresStateTransitionDetails(getTaskExecutor().getTaskType(getClass()));
   }
 
   /**
@@ -1560,7 +1638,16 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
 
   /** Whether the universe's placement lock is held by a task of the given type. */
   protected static boolean isPlacementLockHeldBy(Universe universe, TaskType taskType) {
-    UUID taskUuid = universe.getUniverseDetails().placementModificationTaskUuid;
+    return isPlacementLockHeldBy(universe.getUniverseDetails(), taskType);
+  }
+
+  /**
+   * As {@link #isPlacementLockHeldBy(Universe, TaskType)}, for a snapshot of the universe details,
+   * such as the one taken before this task's freeze took the lock.
+   */
+  private static boolean isPlacementLockHeldBy(
+      UniverseDefinitionTaskParams universeDetails, TaskType taskType) {
+    UUID taskUuid = universeDetails.placementModificationTaskUuid;
     return taskUuid != null
         && TaskInfo.maybeGet(taskUuid).map(t -> t.getTaskType() == taskType).orElse(false);
   }
@@ -3633,12 +3720,26 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       return client.listMasterRaftPeers().getPeersList().stream()
           .map(
               peerInfo -> {
-                String ipAddress = peerInfo.getLastKnownPrivateIps().get(0).getHost();
-                NodeDetails node = universe.getNodeByAnyIP(ipAddress);
-                if (node == null || !node.isMaster) {
+                // The Raft private address can differ from YBA's private_ip for the same pod,
+                // e.g. on K8s with Istio the master binds 0.0.0.0 and registers its headless
+                // Service name, while YBA stores the per-pod Service name, which is the
+                // broadcast address. hasHost matches either.
+                NodeDetails node =
+                    universe.getNodes().stream()
+                        .filter(n -> n.isMaster && n.cloudInfo != null)
+                        .filter(
+                            n ->
+                                peerInfo.hasHost(n.cloudInfo.private_ip)
+                                    || peerInfo.hasHost(n.cloudInfo.secondary_private_ip))
+                        .findFirst()
+                        .orElse(null);
+                if (node == null) {
                   String errMsg =
                       String.format(
-                          "Master %s on DB is not in YBA masters %s", ipAddress, masterAddresses);
+                          "Master %s (broadcast %s) on DB is not in YBA masters %s",
+                          peerInfo.getLastKnownPrivateIps(),
+                          peerInfo.getLastKnownBroadcastIps(),
+                          masterAddresses);
                   log.error(errMsg);
                   throw new IllegalStateException(errMsg);
                 }
@@ -5017,11 +5118,35 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       long snapshotIntervalSeconds,
       @Nullable XClusterConfig xClusterConfig,
       boolean createdForDr) {
+    return createCreatePitrConfigTask(
+        universe,
+        keyspaceName,
+        tableType,
+        retentionPeriodSeconds,
+        snapshotIntervalSeconds,
+        xClusterConfig,
+        createdForDr,
+        null /* name */);
+  }
+
+  /**
+   * @param name The name of the PITR config; when it replaces a PITR config that had a name, it
+   *     must be that name, because that is how the owner of that PITR config refers to it
+   */
+  protected SubTaskGroup createCreatePitrConfigTask(
+      Universe universe,
+      String keyspaceName,
+      TableType tableType,
+      long retentionPeriodSeconds,
+      long snapshotIntervalSeconds,
+      @Nullable XClusterConfig xClusterConfig,
+      boolean createdForDr,
+      @Nullable String name) {
     SubTaskGroup subTaskGroup = createSubTaskGroup("CreatePitrConfig");
     CreatePitrConfigParams createPitrConfigParams = new CreatePitrConfigParams();
     createPitrConfigParams.setUniverseUUID(universe.getUniverseUUID());
     createPitrConfigParams.customerUUID = Customer.get(universe.getCustomerId()).getUuid();
-    createPitrConfigParams.name = null;
+    createPitrConfigParams.name = name;
     createPitrConfigParams.keyspaceName = keyspaceName;
     createPitrConfigParams.tableType = tableType;
     createPitrConfigParams.retentionPeriodInSeconds = retentionPeriodSeconds;
@@ -5052,11 +5177,26 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
 
   protected SubTaskGroup createDeletePitrConfigTask(
       UUID pitrConfigUuid, UUID universeUUID, boolean ignoreErrors) {
+    return createDeletePitrConfigTask(
+        pitrConfigUuid, universeUUID, ignoreErrors, null /* recreatingXClusterConfig */);
+  }
+
+  /**
+   * @param recreatingXClusterConfig The xCluster config that deletes the PITR config in order to
+   *     recreate it; the subtask records on it that the PITR config was not created for DR, if that
+   *     is the case, for the PITR config that replaces it to keep that ownership
+   */
+  protected SubTaskGroup createDeletePitrConfigTask(
+      UUID pitrConfigUuid,
+      UUID universeUUID,
+      boolean ignoreErrors,
+      @Nullable XClusterConfig recreatingXClusterConfig) {
     SubTaskGroup subTaskGroup = createSubTaskGroup("DeletePitrConfig");
     DeletePitrConfig.Params deletePitrConfigParams = new DeletePitrConfig.Params();
     deletePitrConfigParams.setUniverseUUID(universeUUID);
     deletePitrConfigParams.pitrConfigUuid = pitrConfigUuid;
     deletePitrConfigParams.ignoreErrors = ignoreErrors;
+    deletePitrConfigParams.recreatingXClusterConfig = recreatingXClusterConfig;
 
     DeletePitrConfig task = createTask(DeletePitrConfig.class);
     task.initialize(deletePitrConfigParams);
@@ -7171,13 +7311,18 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     return subTaskGroup;
   }
 
+  /**
+   * @param droppedDatabases The names of the databases that stop being part of the xCluster config
+   *     because all of their tables in it are deleted from it
+   */
   protected SubTaskGroup createDeleteXClusterTableConfigEntryTask(
-      XClusterConfig xClusterConfig, Set<String> tableIds) {
+      XClusterConfig xClusterConfig, Set<String> tableIds, @Nullable Set<String> droppedDatabases) {
     SubTaskGroup subTaskGroup = createSubTaskGroup("DeleteXClusterTableConfigEntry");
     DeleteXClusterTableConfigEntry.Params params = new DeleteXClusterTableConfigEntry.Params();
     params.setUniverseUUID(xClusterConfig.getTargetUniverseUUID());
     params.xClusterConfig = xClusterConfig;
     params.tableIds = tableIds;
+    params.droppedDatabases = droppedDatabases;
 
     DeleteXClusterTableConfigEntry task = createTask(DeleteXClusterTableConfigEntry.class);
     task.initialize(params);
@@ -7362,7 +7507,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
 
     if (!keepEntry) {
       // Delete the xCluster table configs from DB.
-      createDeleteXClusterTableConfigEntryTask(xClusterConfig, tableIds);
+      createDeleteXClusterTableConfigEntryTask(xClusterConfig, tableIds, droppedDatabases);
     } else {
       // Reset the backup/restore objects for the config to ensure bootstrapping happens
       // properly. These fields are set in the parent task and thus cannot be reset in the subtasks.

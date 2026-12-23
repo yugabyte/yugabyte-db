@@ -49,8 +49,9 @@ public class FileData extends Model {
   private static final String PUBLIC_KEY_EXTENSION = "pub";
   private static final String PRIVATE_KEY_EXTENSION = "pem";
 
-  private static final String UUID_PATTERN =
-      "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
+  private static final Pattern UUID_PATTERN =
+      Pattern.compile(
+          "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
 
   @EmbeddedId private FileDataId file;
 
@@ -114,7 +115,7 @@ public class FileData extends Model {
         validateFileSize(f);
       }
 
-      Matcher parentUUIDMatcher = Pattern.compile(UUID_PATTERN).matcher(file);
+      Matcher parentUUIDMatcher = UUID_PATTERN.matcher(file);
       UUID parentUUID = null;
       if (parentUUIDMatcher.find()) {
         parentUUID = UUID.fromString((parentUUIDMatcher.group()));

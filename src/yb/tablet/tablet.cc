@@ -299,6 +299,9 @@ DEFINE_test_flag(bool, disable_adding_user_frontier_to_sst, false,
 DEFINE_test_flag(bool, skip_post_split_compaction, false,
     "Skip processing post split compaction.");
 
+DEFINE_test_flag(uint64, sleep_before_hybrid_time_filter_compaction_ms, 0,
+    "Sleep at the start of the compaction of the hybrid time filtered files.");
+
 DEFINE_RUNTIME_uint64(post_split_compaction_input_size_threshold_bytes, 256_MB,
     "Max size of a files to be compacted within one iteration. "
     "Set to 0 to compact all files at once during post split compaction.");
@@ -310,6 +313,11 @@ DEFINE_RUNTIME_bool(tablet_exclusive_post_split_compaction, false,
     "Enables exclusive mode for post-split compaction for a tablet: all scheduled and "
     "unscheduled compactions are run before post-split compaction and no other compaction "
     "will get scheduled during post-split compaction.");
+
+DEFINE_RUNTIME_bool(compact_hybrid_time_filtered_files, true,
+    "Whether to compact the regular DB files that a restore to a time or a clone as of a time "
+    "leaves behind a hybrid time filter. Until a compaction drops the entries the filter hides, a "
+    "lookup of a key with a hidden version steps over them.");
 
 DEFINE_RUNTIME_bool(tablet_exclusive_full_compaction, false,
     "Enables exclusive mode for any non-post-split full compaction for a tablet: all "
@@ -325,9 +333,7 @@ DEFINE_RUNTIME_bool(use_cross_split_key_detection_algorithm, true,
     "space (hash-partitioned tables only).");
 TAG_FLAG(use_cross_split_key_detection_algorithm, advanced);
 
-DEFINE_RUNTIME_uint32(cdcsdk_retention_barrier_no_revision_interval_secs, 120,
-    "Duration for which CDCSDK retention barriers cannot be revised from the "
-    "cdcsdk_block_barrier_revision_start_time");
+DECLARE_uint32(cdcsdk_retention_barrier_no_revision_interval_secs);
 
 DEFINE_RUNTIME_bool(ycql_rocksdb_use_delta_encoding, true,
     "Whether to use delta encoding to compress keys inside data blocks for YCQL.");
@@ -480,6 +486,23 @@ bool IsSortedAscendingEncoded(
 // Tablet
 ////////////////////////////////////////////////////////////
 
+class ActiveCompactionToken {
+ public:
+  explicit ActiveCompactionToken(std::atomic<size_t>& counter) : counter_(counter) {
+    ++counter;
+  }
+
+  ~ActiveCompactionToken() {
+    --counter_;
+  }
+
+  ActiveCompactionToken(const ActiveCompactionToken&) = delete;
+  void operator=(const ActiveCompactionToken&) = delete;
+
+ private:
+  std::atomic<size_t>& counter_;
+};
+
 namespace {
 
 class MetricsScope {
@@ -615,23 +638,6 @@ storage::UserFrontierPtr GetMutableMemTableFrontierFromDb(
 }
 
 
-class ActiveCompactionToken {
- public:
-  explicit ActiveCompactionToken(std::atomic<size_t>& counter) : counter_(counter) {
-    ++counter;
-  }
-
-  ~ActiveCompactionToken() {
-    --counter_;
-  }
-
-  ActiveCompactionToken(const ActiveCompactionToken&) = delete;
-  void operator=(const ActiveCompactionToken&) = delete;
-
- private:
-  std::atomic<size_t>& counter_;
-};
-
 // Returns how many live SST files are numbered below file_number, and how many of those are being
 // compacted. Files numbered below post_split_compaction_file_number_upper_bound are inherited from
 // the parent tablet.
@@ -727,6 +733,11 @@ class Tablet::RegularRocksDbListener : public Tablet::RocksDbListener {
 
     if (FLAGS_enable_schema_packing_gc) {
       OldSchemaGC();
+    }
+
+    if (tablet_.hybrid_time_filter_compaction_retry_.exchange(false) &&
+        !tablet_.IsShutdownRequested()) {
+      tablet_.TriggerHybridTimeFilterCompactionIfNeeded();
     }
   }
 
@@ -1668,6 +1679,16 @@ void Tablet::CleanupIntentFiles() {
       "Submit cleanup intent files failed");
 }
 
+Result<HybridTime> Tablet::SafeTimeBelowRunningTransactions() {
+  auto result = VERIFY_RESULT(SafeTime(RequireLease::kFalse));
+  if (auto* participant = transaction_participant()) {
+    auto min_running_ht = participant->MinRunningHybridTime();
+    SCHECK_NE(min_running_ht, HybridTime::kInvalid, TryAgain, "Transactions are not loaded yet");
+    result.MakeAtMost(min_running_ht.Decremented());
+  }
+  return result;
+}
+
 HybridTime Tablet::GetMinStartHTRunningTxnsForCDCProducer() const {
   HybridTime min_start_ht_running_txns = HybridTime::kInvalid;
   if (PREDICT_FALSE(FLAGS_TEST_simulate_load_txn_for_cdc)) {
@@ -2443,8 +2464,9 @@ Status Tablet::ApplyKeyValueRowOperations(
     rocksdb::WriteBatch intents_write_batch;
     docdb::NonTransactionalBatchWriter batcher(
         put_batch, write_hybrid_time, batch_hybrid_time, intents_db_.get(), &intents_write_batch,
-        GetSchemaPackingProvider(), frontiers, vector_indexes_->List().impl(), apply_to_storages,
-        table_type(), &can_advance_intents_flush_op_id_, xcluster_target_applied);
+        key_bounds_, GetSchemaPackingProvider(), frontiers, vector_indexes_->List().impl(),
+        apply_to_storages, table_type(), &can_advance_intents_flush_op_id_,
+        xcluster_target_applied);
 
     rocksdb::WriteBatch regular_write_batch;
     regular_write_batch.SetDirectWriter(&batcher);
@@ -2738,6 +2760,9 @@ Status Tablet::DoHandlePgsqlReadRequest(
     }
     auto index_doc_read_context = !index_table_id.empty()
         ? VERIFY_RESULT(GetDocReadContext(index_table_id)) : nullptr;
+    // partition() locks data_mutex_ and copies a shared_ptr: skip it for reads that don't need it.
+    const auto& scan_request =
+        index_doc_read_context ? pgsql_read_request.index_request() : pgsql_read_request;
 
     docdb::PgsqlReadOperationData data = {
       .read_operation_data = read_operation_data,
@@ -2750,6 +2775,7 @@ Status Tablet::DoHandlePgsqlReadRequest(
       .pending_op = *scoped_read_operation,
       .vector_index = vector_index,
       .table_has_vector_deletion = vector_indexes().has_vector_deletion(),
+      .partition = scan_request.has_column_lists() ? metadata_->partition() : nullptr,
     };
 
     status = ProcessPgsqlReadRequest(data, result);
@@ -7051,6 +7077,121 @@ void Tablet::TriggerPostSplitCompactionIfNeeded() {
   }
 }
 
+std::vector<std::string> Tablet::HybridTimeFilteredFiles() {
+  std::vector<std::string> result;
+  for (const auto& file : regular_db_->GetLiveFilesMetaData()) {
+    if (file.largest.user_frontier &&
+        down_cast<const docdb::ConsensusFrontier&>(*file.largest.user_frontier).HasFilter()) {
+      result.push_back(file.Name());
+    }
+  }
+  return result;
+}
+
+bool Tablet::HybridTimeFilterCompactionAllowed() {
+  // A compaction would merge the files kept apart for TTL file expiration, like the other
+  // non-admin full compactions it is skipped for (see IsEligibleForFullCompaction).
+  return FLAGS_compact_hybrid_time_filtered_files && !HasActiveTTLFileExpiration();
+}
+
+bool Tablet::NeedHybridTimeFilterCompaction() {
+  if (!HybridTimeFilterCompactionAllowed()) {
+    return false;
+  }
+  auto scoped_operation = CreateScopedRWOperationNotBlockingRocksDbShutdownStart();
+  return scoped_operation.ok() && regular_db_ && !HybridTimeFilteredFiles().empty();
+}
+
+Status Tablet::CompactHybridTimeFilteredFiles() {
+  if (!HybridTimeFilterCompactionAllowed()) {
+    return Status::OK();
+  }
+  if (FLAGS_TEST_sleep_before_hybrid_time_filter_compaction_ms) {
+    SleepFor(MonoDelta::FromMilliseconds(FLAGS_TEST_sleep_before_hybrid_time_filter_compaction_ms));
+  }
+  auto scoped_operation = CreateScopedRWOperationNotBlockingRocksDbShutdownStart();
+  RETURN_NOT_OK(scoped_operation);
+  if (!regular_db_) {
+    return Status::OK();
+  }
+  auto files = HybridTimeFilteredFiles();
+  if (files.empty()) {
+    return Status::OK();
+  }
+  // CompactFiles fails with Aborted while a background compaction holds one of the files. The
+  // listener triggers this compaction again when a compaction completes, so the flag is set before
+  // the attempt, to cover a background compaction that completes before CompactFiles returns.
+  hybrid_time_filter_compaction_retry_ = true;
+  // RocksDB adds the files between the filtered ones, so the compaction takes one contiguous run of
+  // files: usually the files written after the restore time, while the older files stay hard
+  // linked with the snapshot or the clone source.
+  rocksdb::CompactionOptions options;
+  options.compression = regular_db_->GetOptions().compression;
+  auto status = regular_db_->CompactFiles(
+      options, files, /* output_level= */ 0, static_cast<int>(metadata()->target_tier_path_id()));
+  if (status.IsAborted()) {
+    LOG_WITH_PREFIX(INFO) << "Compaction of hybrid time filtered files postponed until a running "
+                          << "compaction completes: " << status;
+    return Status::OK();
+  }
+  hybrid_time_filter_compaction_retry_ = false;
+  return status;
+}
+
+void Tablet::TriggerHybridTimeFilterCompactionIfNeeded() {
+  // Until a compaction drops the filtered out entries, a lookup of a key with a filtered out
+  // version steps over them to the next visible entry, which in a file written after the restore
+  // time is the end of the file. So e.g. an UPDATE of every row, or a vector index search, which
+  // looks up every candidate, slows down with the square of the filtered out rows. The vector
+  // indexes keep the rolled back vectors until their own compactions, but checking one costs a
+  // single lookup then.
+  if (!NeedHybridTimeFilterCompaction() || !full_compaction_pool_ || state_ != State::kOpen) {
+    return;
+  }
+
+  std::lock_guard lock(full_compaction_token_mutex_);
+  if (HasActiveFullCompactionUnlocked()) {
+    // That compaction can leave filtered files, e.g. compact only the vector indexes, or compact
+    // the regular DB before a restore applied, so it submits this compaction when it finishes.
+    hybrid_time_filter_compaction_pending_ = true;
+    return;
+  }
+  SubmitHybridTimeFilterCompactionUnlocked();
+}
+
+void Tablet::SubmitHybridTimeFilterCompactionUnlocked() {
+  if (!full_compaction_task_pool_token_) {
+    full_compaction_task_pool_token_ =
+        full_compaction_pool_->NewToken(ThreadPool::ExecutionMode::SERIAL);
+  }
+  auto token = std::make_shared<ActiveCompactionToken>(num_active_full_compactions_);
+  auto status = full_compaction_task_pool_token_->SubmitFunc([this, token]() mutable {
+    WARN_WITH_PREFIX_NOT_OK(
+        CompactHybridTimeFilteredFiles(), "Compaction of hybrid time filtered files failed");
+    FinishFullCompaction(std::move(token));
+  });
+  if (!status.ok()) {
+    LOG_WITH_PREFIX(WARNING) << "Failed to submit compaction of hybrid time filtered files: "
+                             << status;
+  }
+}
+
+void Tablet::FinishFullCompaction(std::shared_ptr<ActiveCompactionToken> token) {
+  // CompleteShutdown holds the mutex while it waits for the full compaction tasks to finish, so a
+  // task must not block on it. StartShutdown sets the flag before.
+  std::unique_lock lock(full_compaction_token_mutex_, std::defer_lock);
+  while (!lock.try_lock()) {
+    if (IsShutdownRequested()) {
+      return;
+    }
+    std::this_thread::yield();
+  }
+  token.reset();
+  if (std::exchange(hybrid_time_filter_compaction_pending_, false) && !IsShutdownRequested()) {
+    SubmitHybridTimeFilterCompactionUnlocked();
+  }
+}
+
 Status Tablet::TriggerManualCompactionIfNeeded(
     rocksdb::CompactionReason compaction_reason,
     IncludeVectorIndexes include_vector_indexes) {
@@ -7097,8 +7238,9 @@ Status Tablet::TriggerManualCompactionIfNeeded(
   };
 
   auto token = std::make_shared<ActiveCompactionToken>(num_active_full_compactions_);
-  RETURN_NOT_OK(full_compaction_task_pool_token_->SubmitFunc([this, token, options] {
+  RETURN_NOT_OK(full_compaction_task_pool_token_->SubmitFunc([this, token, options]() mutable {
     WARN_NOT_OK(TriggerManualCompactionSync(options), "Trigger manual compaction failed");
+    FinishFullCompaction(std::move(token));
   }));
 
   if (compaction_reason == rocksdb::CompactionReason::kPostSplitCompaction) {
@@ -7121,8 +7263,9 @@ Status Tablet::TriggerAdminFullCompactionIfNeeded(const ManualCompactionOptions&
   }
 
   auto token = std::make_shared<ActiveCompactionToken>(num_active_full_compactions_);
-  return admin_full_compaction_task_pool_token_->SubmitFunc([this, token, options]() {
+  return admin_full_compaction_task_pool_token_->SubmitFunc([this, token, options]() mutable {
     WARN_NOT_OK(TriggerManualCompactionSyncUnsafe(options), "Trigger admin compaction failed");
+    FinishFullCompaction(std::move(token));
   });
 }
 

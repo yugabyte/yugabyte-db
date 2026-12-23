@@ -16,6 +16,7 @@ package org.yb.ysqlconnmgr;
 import static org.yb.AssertionWrappers.assertTrue;
 import static org.yb.AssertionWrappers.assertEquals;
 import static org.yb.AssertionWrappers.fail;
+import static org.yb.ysqlconnmgr.PgWireProtocol.SSL_REQUEST_CODE;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
@@ -175,6 +176,30 @@ public class TestProtocolEdgeCases extends BaseYsqlConnMgr {
                 .query("SELECT pg_backend_pid()").label("pid")
                 .run();
             assertEquals("Expected the single pooled backend to be reused", pid, r.value("pid"));
+        }
+    }
+
+    // The cluster runs without TLS, so connection manager declines an SSLRequest with 'N' and
+    // the client goes on in plaintext. As in PostgreSQL, a second SSLRequest is then not a
+    // startup message: it must be rejected with a FATAL, not authenticated. The builder sends
+    // its "startup message" with the request code as the protocol version, which is such a
+    // request followed by parameters that the server never reads.
+    @Test
+    public void testRepeatedSslRequestRejectedWithoutTls() throws Exception {
+        ErrorResponse error = rawConnBuilder()
+                .declinedSslRequestFirst()
+                .protocolVersion(SSL_REQUEST_CODE)
+                .connectExpectingError();
+        assertEquals("FATAL", error.severity());
+        assertEquals("0A000", error.sqlstate());
+        // Odyssey prefixes its own errors with "odyssey: <client id>: ".
+        String expected =
+                "unsupported frontend protocol 1234.5679: server supports 3.0 to 3.0";
+        assertTrue(error.message(), error.message().endsWith(expected));
+
+        // A declined SSLRequest followed by a real startup message still connects.
+        try (WireConn conn = rawConnBuilder().declinedSslRequestFirst().connect()) {
+            conn.createPipeline().query("SELECT 1").row("1").run();
         }
     }
 }

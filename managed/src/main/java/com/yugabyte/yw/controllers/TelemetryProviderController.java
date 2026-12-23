@@ -58,7 +58,7 @@ public class TelemetryProviderController extends AuthenticatedController {
         telemetryProviderService.getOrBadRequest(customerUUID, providerUUID);
     telemetryProviderService.throwRuntimeFlagDisabledForExporterTypeException(
         provider.getConfig().getType());
-    return PlatformResults.withData(CommonUtils.maskObject(provider));
+    return PlatformResults.withData(masked(provider));
   }
 
   @ApiOperation(
@@ -79,7 +79,7 @@ public class TelemetryProviderController extends AuthenticatedController {
     Customer.getOrBadRequest(customerUUID);
     List<TelemetryProvider> providers =
         telemetryProviderService.list(customerUUID).stream()
-            .map(tp -> CommonUtils.maskObject(tp))
+            .map(TelemetryProviderController::masked)
             .collect(Collectors.toList());
     return PlatformResults.withData(providers);
   }
@@ -176,5 +176,11 @@ public class TelemetryProviderController extends AuthenticatedController {
             providerUUID.toString(),
             Audit.ActionType.DeleteTelemetryConfig);
     return PlatformResults.YBPSuccess.empty();
+  }
+
+  private static TelemetryProvider masked(TelemetryProvider provider) {
+    TelemetryProvider result = CommonUtils.maskObject(provider);
+    result.getConfig().maskFreeFormSecrets();
+    return result;
   }
 }

@@ -36,6 +36,16 @@ public class RollbackUpgrade extends SoftwareUpgradeTaskBase {
     this.softwareUpgradeHelper = softwareUpgradeHelper;
   }
 
+  // A rollback of a failed or paused upgrade recovers a started task, like a master failover.
+  // With the key cached its key pushes need no KMS call, so a KMS outage must not block it. A
+  // rollback of a finished upgrade is a new operation, and checks.
+  @Override
+  protected boolean finishesStartedTask() {
+    return super.finishesStartedTask()
+        || RollbackUpgradeParams.recoversUnfinishedUpgrade(
+            getUniverse().getUniverseDetails().softwareUpgradeState);
+  }
+
   @Override
   protected RollbackUpgradeParams taskParams() {
     return (RollbackUpgradeParams) taskParams;

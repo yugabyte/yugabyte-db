@@ -103,6 +103,14 @@ YbHasConnMgrLogicalClientAddr(void)
 		   yb_ycm_internal_client_addr[0] != '\0';
 }
 
+/* As above, for the address the logical client connected to. */
+bool
+YbHasConnMgrServerAddr(void)
+{
+	return YbIsClientYsqlConnMgr() && yb_ycm_internal_server_addr &&
+		   yb_ycm_internal_server_addr[0] != '\0';
+}
+
 bool		yb_conn_mgr_is_auth_passthrough_backend = false;
 
 bool
@@ -1413,17 +1421,81 @@ assign_yb_conn_mgr_client_port(int newval, void *extra)
 }
 
 /*
- * Whether a startup parameter name is reserved for the connection manager:
- * anything with the yb_ycm_internal_ prefix, the legacy names that guc.c
- * still maps onto reserved parameters, and yb_conn_mgr_client_hostname, which
- * pg_stat_activity reports as the logical client's hostname.
+ * Only the connection manager may set the server addr and port. See
+ * check_yb_conn_mgr_client_addr() about parallel workers. Unlike the client
+ * addr, the server addr is not cleaned with pg_clean_ascii(): it is not
+ * published to pg_stat_activity, and its only reader, inet_server_addr(),
+ * parses it with network_in().
+ */
+bool
+check_yb_conn_mgr_server_addr(char **newval, void **extra, GucSource source)
+{
+	if ((*newval)[0] == '\0')
+		return true;
+
+	if (!YbIsClientYsqlConnMgr() && !yb_is_parallel_worker)
+	{
+		GUC_check_errmsg("yb_ycm_internal_server_addr can only be set by "
+						 "YSQL Connection Manager");
+		return false;
+	}
+
+	return true;
+}
+
+bool
+check_yb_conn_mgr_server_port(int *newval, void **extra, GucSource source)
+{
+	if (*newval == -1)
+		return true;
+
+	if (!YbIsClientYsqlConnMgr() && !yb_is_parallel_worker)
+	{
+		GUC_check_errmsg("yb_ycm_internal_server_port can only be set by "
+						 "YSQL Connection Manager");
+		return false;
+	}
+
+	return true;
+}
+
+/*
+ * Startup parameter names reserved for the connection manager, besides
+ * everything with the yb_ycm_internal_ prefix.
+ */
+static const char *const YbConnMgrReservedStartupParameters[] = {
+	/* pg_stat_activity reports it as the logical client's hostname. */
+	"yb_conn_mgr_client_hostname",
+
+	/*
+	 * Only internal connections, which don't go through the connection
+	 * manager, may set it.  ProcessStartupPacket() raises a FATAL for an
+	 * invalid value, which would close the shared auth passthrough control
+	 * backend.
+	 */
+	"yb_internal_conn_kind",
+
+	/* Legacy names that guc.c still maps onto reserved parameters. */
+	"yb_is_client_ysqlconnmgr",
+	"yb_use_tserver_key_auth",
+};
+
+/*
+ * Whether a startup parameter name is reserved for the connection manager,
+ * so a logical client must not send it.
  */
 bool
 YbIsConnMgrReservedStartupParameter(const char *name)
 {
-	return pg_strncasecmp(name, YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX,
-						  strlen(YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX)) == 0 ||
-		pg_strcasecmp(name, "yb_conn_mgr_client_hostname") == 0 ||
-		pg_strcasecmp(name, "yb_is_client_ysqlconnmgr") == 0 ||
-		pg_strcasecmp(name, "yb_use_tserver_key_auth") == 0;
+	if (pg_strncasecmp(name, YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX,
+					   strlen(YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX)) == 0)
+		return true;
+
+	for (int i = 0; i < lengthof(YbConnMgrReservedStartupParameters); i++)
+	{
+		if (pg_strcasecmp(name, YbConnMgrReservedStartupParameters[i]) == 0)
+			return true;
+	}
+
+	return false;
 }

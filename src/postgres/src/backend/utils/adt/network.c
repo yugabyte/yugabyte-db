@@ -1743,6 +1743,14 @@ inet_server_addr(PG_FUNCTION_ARGS)
 	char		local_host[NI_MAXHOST];
 	int			ret;
 
+	/*
+	 * YB: With Ysql Connection Manager, MyProcPort is the connection manager's
+	 * socket to this backend. Report the address the logical client connected
+	 * to instead.
+	 */
+	if (YbHasConnMgrServerAddr())
+		PG_RETURN_INET_P(network_in(yb_ycm_internal_server_addr, false, NULL));
+
 	if (port == NULL)
 		PG_RETURN_NULL();
 
@@ -1779,6 +1787,14 @@ inet_server_port(PG_FUNCTION_ARGS)
 	Port	   *port = MyProcPort;
 	char		local_port[NI_MAXSERV];
 	int			ret;
+
+	/* YB: See inet_server_addr(). */
+	if (YbHasConnMgrServerAddr())
+	{
+		if (yb_ycm_internal_server_port < 0)
+			PG_RETURN_NULL();
+		PG_RETURN_INT32(yb_ycm_internal_server_port);
+	}
 
 	if (port == NULL)
 		PG_RETURN_NULL();
