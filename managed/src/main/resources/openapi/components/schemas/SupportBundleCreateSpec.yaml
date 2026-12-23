@@ -129,11 +129,11 @@ properties:
     description: |
       Limits UniverseLogs to the Postgres logs (postgresql-* files), leaving out every other
       universe log. Whole Postgres logs are collected, not only their audit records.
-      filter_pg_audit_logs still applies to the tserver's Postgres logs; the master's are always
-      collected unfiltered. Other components are not affected. When omitted, the support bundle
-      manifest shipped with YBA decides, which collects every universe log. Ignored when any
-      `*_component_specs` list is set and UniverseLogs is named in components instead of in
-      files_component_specs.
+      filter_pg_audit_logs still applies to the tserver's Postgres logs; the master's are
+      collected unfiltered, unless both servers share a log_dir, where all of them are filtered.
+      Other components are not affected. When omitted, the support bundle manifest shipped with YBA
+      decides, which collects every universe log. Ignored when any `*_component_specs` list is set
+      and UniverseLogs is named in components instead of in files_component_specs.
     type: boolean
   max_core_file_size:
     description: Max size in bytes of the recent collected cores (if any).
