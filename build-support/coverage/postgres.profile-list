@@ -1,2 +1,0 @@
-# Added to the PostgreSQL build only in the "cov" build type, next to lrt.profile-list.
-source:*=allow

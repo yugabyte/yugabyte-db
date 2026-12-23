@@ -622,7 +622,7 @@ endif()
 
 if ("${YB_BUILD_TYPE}" STREQUAL "cov")
   if (NOT YB_COVERAGE_PROFILE_LIST)
-    set(YB_COVERAGE_PROFILE_LIST "${CMAKE_SOURCE_DIR}/build-support/coverage/lrt.profile-list")
+    set(YB_COVERAGE_PROFILE_LIST "${CMAKE_SOURCE_DIR}/build-support/coverage/cov.profile-list")
   endif()
   if (NOT EXISTS "${YB_COVERAGE_PROFILE_LIST}")
     message(FATAL_ERROR "Coverage profile list not found: ${YB_COVERAGE_PROFILE_LIST}")

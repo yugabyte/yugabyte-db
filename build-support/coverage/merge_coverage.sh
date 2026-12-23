@@ -4,7 +4,7 @@
 # Usage: merge_coverage.sh <build_root> <output_dir> <profraw_dir>...
 #
 # Raw profiles are grouped by the build ID recorded in them and merged once per instrumented object
-# (each shared library and the postgres executable). Merging all of them into one profile would mix
+# (each shared library and executable). Merging all of them into one profile would mix
 # same-named functions of different objects (e.g. PostgreSQL code built for both frontend and
 # backend), and llvm-cov drops the counters of such functions.
 #
@@ -35,14 +35,17 @@ profraw_count=0
 while IFS= read -r -d '' profraw; do
   profraw_count=$((profraw_count + 1))
   in_ids=false
+  has_id=false
   while IFS= read -r line; do
     if [[ $line == "Binary IDs:"* ]]; then
       in_ids=true
     elif $in_ids && [[ $line =~ ^[[:space:]]*([0-9a-f]+)[[:space:]]*$ ]]; then
       echo "$profraw" >> "$ids_dir/${BASH_REMATCH[1]}"
+      has_id=true
     fi
   done < <("$llvm_bin/llvm-profdata" show --binary-ids "$profraw" 2>/dev/null || true)
-done < <(find "$@" -name '*.profraw' -type f -print0)
+  $has_id || echo "Skipped $profraw: unreadable or without a build ID" >&2
+done < <(find -H "$@" -name '*.profraw' -type f -print0)
 
 if [[ $profraw_count -eq 0 ]]; then
   echo "No .profraw files found in: $*" >&2
@@ -52,9 +55,9 @@ echo "Found $profraw_count raw profiles"
 
 : > "$output_dir/coverage.lcov"
 : > "$output_dir/summary.txt"
-for object in "$build_root"/lib/*.so "$build_root"/postgres/lib/*.so \
-              "$build_root"/postgres/bin/postgres; do
-  [[ -f $object ]] || continue
+for object in "$build_root"/lib/*.so "$build_root"/bin/* "$build_root"/postgres/lib/*.so \
+              "$build_root"/postgres/bin/*; do
+  [[ -f $object && $(head -c 4 "$object") == $'\x7fELF' ]] || continue
   sections=$("$llvm_bin/llvm-objdump" -h "$object")
   [[ $sections == *__llvm_prf_cnts* ]] || continue
   name=${object##*/}

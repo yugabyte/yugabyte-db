@@ -24,6 +24,7 @@
 #include "yb/util/callsite_profiling.h"
 #include "yb/util/logging.h"
 #include "yb/util/status_log.h"
+#include "yb/util/subprocess.h"
 #include "yb/util/thread.h"
 
 #if (defined(YB_PROFGEN) || defined(YB_COVERAGE)) && defined(__clang__)
@@ -110,17 +111,17 @@ void LlvmProfileDumper::ProfileDumpLoop() {
 #if defined(YB_COVERAGE) && defined(__clang__)
   const char* profile_file = std::getenv("LLVM_PROFILE_FILE");
   if (profile_file == nullptr) {
-    SetFilenameForAllModules(kDefaultCoverageFilePattern);
+    SetFilenameForAllModules(Subprocess::kDefaultLlvmProfileFile);
   } else if (strstr(profile_file, "%c")) {
     LOG(INFO) << "LLVM_PROFILE_FILE=" << profile_file << " uses continuous mode: counters are "
               << "already mapped to the file, no periodic dump";
     return;
   } else if (!HasMergePool(profile_file)) {
-    LOG(WARNING) << "LLVM_PROFILE_FILE=" << profile_file << " has no %m or %<N>m: each periodic "
-                 << "dump overwrites the previous one and coverage collected before it is lost";
+    LOG(WARNING) << "LLVM_PROFILE_FILE=" << profile_file << " has no %m or %<N>m: a restart "
+                 << "truncates the file, and processes that share it can make it unreadable";
   }
   LOG(INFO) << "Writing coverage counters of " << DumpAllModules() << " libraries every 60s to "
-            << (profile_file ? profile_file : kDefaultCoverageFilePattern);
+            << (profile_file ? profile_file : Subprocess::kDefaultLlvmProfileFile);
   while (true) {
     std::unique_lock lock(mutex_);
     if (cond_variable_.wait_for(lock, 60s, [this]() REQUIRES(mutex_) { return stop_; })) {

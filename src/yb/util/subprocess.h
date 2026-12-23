@@ -113,6 +113,10 @@ YB_DEFINE_ENUM(SubprocessStreamMode, (kDisabled)(kShared)(kPiped));
 // will be forcibly SIGKILLed to avoid orphaning processes.
 class Subprocess {
  public:
+  // LLVM_PROFILE_FILE of child processes in cov builds when this process has none. Without a merge
+  // pool (%4m), processes that share a working directory would write to the same file.
+  static constexpr const char* kDefaultLlvmProfileFile = "%h-%4m.profraw";
+
   Subprocess(std::string program, std::vector<std::string> argv);
   ~Subprocess();
 

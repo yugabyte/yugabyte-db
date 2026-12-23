@@ -34,7 +34,6 @@
 #include <boost/algorithm/string.hpp>
 
 #include "yb/common/common_flags.h"
-#include "yb/common/llvm_profile_dumper.h"
 #include "yb/common/version_info.h"
 #include "yb/common/ysql_operation_lease.h"
 
@@ -1246,12 +1245,6 @@ Status PgWrapper::Start() {
   // and sends itself a hard-coded SIGINT. Update that path (postmaster.c) too
   // if changing this signal.
   proc_->SetEnv("YB_PG_PDEATHSIG", Format("$0", SIGINT));
-#if defined(YB_COVERAGE)
-  // Without a %m pattern every exiting backend would overwrite the previous one's profile.
-  if (!getenv("LLVM_PROFILE_FILE")) {
-    proc_->SetEnv("LLVM_PROFILE_FILE", LlvmProfileDumper::kDefaultCoverageFilePattern);
-  }
-#endif
   proc_->InheritNonstandardFd(address_negotiator_fd_);
   SetCommonEnv(&*proc_, /* yb_enabled */ true);
 

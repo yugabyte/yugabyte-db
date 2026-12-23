@@ -14,6 +14,10 @@
 
 #include "yb/yql/ysql_conn_mgr_wrapper/ysql_conn_mgr_stats.h"
 
+#ifdef YB_COVERAGE
+#define YB_COVERAGE_DUMP_INTERVAL_SEC 60
+#endif
+
 /*
  * Returns the index in the stats array where the stats for given db_oid and user_oid are
  * stored. If the stats exist, their index is returned. If not, the first empty slot is returned.
@@ -366,6 +370,9 @@ static void od_cron(void *arg)
 
 	int tcmalloc_gc_tick = 0;
 #endif // YB_GOOGLE_TCMALLOC
+#ifdef YB_COVERAGE
+	int coverage_tick = 0;
+#endif
 
 	cron->stat_time_us = machine_time_us();
 	atomic_store(&cron->online, 1);
@@ -418,6 +425,13 @@ static void od_cron(void *arg)
 			tcmalloc_gc_tick = 0;
 		}
 #endif // YB_GOOGLE_TCMALLOC
+
+#ifdef YB_COVERAGE
+		if (++coverage_tick >= YB_COVERAGE_DUMP_INTERVAL_SEC) {
+			yb_coverage_write_and_reset();
+			coverage_tick = 0;
+		}
+#endif
 
 		/* 1 second soft interval */
 		machine_sleep(1000);

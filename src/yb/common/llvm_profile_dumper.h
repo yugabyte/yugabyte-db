@@ -35,8 +35,6 @@ class LlvmProfileDumper {
   static size_t SetFilenameForAllModules(const char* filename_pattern);
   static size_t DumpAllModules();
 
-  static constexpr const char* kDefaultCoverageFilePattern = "%h-%4m.profraw";
-
  private:
   void ProfileDumpLoop() EXCLUDES(mutex_);
 

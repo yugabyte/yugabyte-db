@@ -1,0 +1,7 @@
+# Clang -fprofile-list of the "cov" build type (clang.llvm.org/docs/SanitizerSpecialCaseList.html).
+# PostgreSQL compiles with relative paths, so an absolute glob never matches its files.
+# Do not match generated code by */build/*: a checkout below /build would lose every file.
+default:allow
+source:*/src/yb/*.{pb,messages,proxy,service,trace}.*=skip
+source:*/src/yb/*[-_]test*=skip
+source:*/src/yb/common/llvm_profile_*=skip
