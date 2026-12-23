@@ -28,6 +28,7 @@
 #include "access/gin_private.h"
 #include "access/htup_details.h"
 #include "access/ybgin.h"
+#include "access/ybgin_private.h"
 #include "catalog/pg_statistic.h"
 #include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
@@ -36,17 +37,6 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/selfuncs.h"
-
-/*
- * The entry that a scan looks up, as the opclass's extractQuery describes it.
- */
-typedef struct YbginRequiredEntry
-{
-	Datum		key;
-	bool		partial_match;	/* look up every entry that 'key' matches */
-	StrategyNumber strategy;	/* arguments of comparePartial */
-	Pointer		extra_data;
-} YbginRequiredEntry;
 
 /*
  * An entry that the statistics of an indexed column hold, with the index rows
@@ -81,30 +71,26 @@ typedef struct YbginSampleValue
 } YbginSampleValue;
 
 /*
- * Whether a scan that looks up 'required' reads the index rows of 'entry'.
- * For a partial match the opclass decides, as in collectMatchBitmap().  The
- * opclass's answer agrees with the scan as long as the range of entries that
- * the scan reads for a partial match (ybginSetupBindsForPartialMatch()) holds
- * the entries that the opclass accepts.
+ * Whether 'range' holds 'entry'.
+ *
+ * A scan reads the range of a partial match in the order of the index's key.
+ * This relies on ginCompareEntries() giving that order for the entries of a
+ * partial match that ybgin can run (ybginGetEntryRange()): text in the C
+ * collation, which the index stores and the opclass compares byte by byte.
  */
 static bool
-ybgin_scan_reads_entry(GinState *ginstate, YbginRequiredEntry *required,
-					   Datum entry)
+ybgin_range_has_entry(GinState *ginstate, YbginEntryRange *range, Datum entry)
 {
-	if (required->partial_match)
-	{
-		Datum		cmp;
+	int			cmp = ginCompareEntries(ginstate, 1, entry, GIN_CAT_NORM_KEY,
+										range->key, GIN_CAT_NORM_KEY);
 
-		cmp = FunctionCall4Coll(&ginstate->comparePartialFn[0],
-								ginstate->supportCollation[0],
-								required->key, entry,
-								UInt16GetDatum(required->strategy),
-								PointerGetDatum(required->extra_data));
-		return DatumGetInt32(cmp) == 0;
-	}
+	if (!range->is_partial_match)
+		return cmp == 0;
 
-	return ginCompareEntries(ginstate, 1, entry, GIN_CAT_NORM_KEY,
-							 required->key, GIN_CAT_NORM_KEY) == 0;
+	return cmp >= 0 &&
+		(!range->has_upper_bound ||
+		 ginCompareEntries(ginstate, 1, entry, GIN_CAT_NORM_KEY,
+						   range->upper_bound, GIN_CAT_NORM_KEY) < 0);
 }
 
 /*
@@ -274,34 +260,32 @@ ybgin_compare_column_entries(const void *a, const void *b, void *arg)
 
 /*
  * ybgin_entry_frequency
- *	  Number of index rows that a scan that looks up 'required' reads, as a
- *	  fraction of the table's rows and as far as 'col' tells.
+ *	  Number of index rows that a scan reads when it reads the entries of
+ *	  'range', as a fraction of the table's rows and as far as 'col' tells.
  *
- * The scan reads one index row for each base row that has the entry.  For a
- * partial match the scan reads the index rows of every entry that the opclass
- * accepts, so a base row counts once for each of its accepted entries.  A
- * partial match can accept entries that 'col' does not hold besides ones
- * that it holds; the rows of those are not counted.
+ * The scan reads one index row for each entry of the range that a base row
+ * has, so a base row counts once for each such entry.  The range of a
+ * partial match can hold entries that 'col' does not hold besides ones that
+ * it holds; the rows of those are not counted.
  */
 static Selectivity
 ybgin_entry_frequency(GinState *ginstate, YbginColumnEntries *col,
-					  YbginRequiredEntry *required)
+					  YbginEntryRange *range)
 {
-	bool		in_order = col->sorted && !required->partial_match;
 	Selectivity frequency = 0.0;
 	int			first = 0;
 
-	if (in_order)
+	if (col->sorted)
 	{
 		int			end = col->nitems;
 
-		/* Skip to the first entry that is not below the one looked up. */
+		/* Skip to the first entry that is not below the range. */
 		while (first < end)
 		{
 			int			mid = first + (end - first) / 2;
 
 			if (ginCompareEntries(ginstate, 1, col->items[mid].entry,
-								  GIN_CAT_NORM_KEY, required->key,
+								  GIN_CAT_NORM_KEY, range->key,
 								  GIN_CAT_NORM_KEY) < 0)
 				first = mid + 1;
 			else
@@ -311,56 +295,13 @@ ybgin_entry_frequency(GinState *ginstate, YbginColumnEntries *col,
 
 	for (int i = first; i < col->nitems; i++)
 	{
-		if (ybgin_scan_reads_entry(ginstate, required, col->items[i].entry))
+		if (ybgin_range_has_entry(ginstate, range, col->items[i].entry))
 			frequency += col->items[i].frequency;
-		else if (in_order)
+		else if (col->sorted)
 			break;
 	}
 
 	return Max(frequency, col->unlisted_frequency);
-}
-
-/*
- * Sets 'required' to the entry that a scan with 'query' looks up, and returns
- * false where the query has none.
- *
- * A scan binds one entry of the query, its required entry.  startScanEntry()
- * estimates no frequency for an entry, so startScanKey() leaves the entries
- * in the order in which the opclass extracts them from the query, and the
- * required entry of a scan that ybgin can run is the first.
- */
-static bool
-ybgin_required_entry(GinState *ginstate, Datum query, StrategyNumber strategy,
-					 YbginRequiredEntry *required)
-{
-	Datum	   *entries;
-	int32		nentries = 0;
-	bool	   *partial_matches = NULL;
-	Pointer    *extra_data = NULL;
-	bool	   *nullFlags = NULL;
-	int32		searchMode = GIN_SEARCH_MODE_DEFAULT;
-
-	/* As in ginNewScanKey() */
-	entries = (Datum *)
-		DatumGetPointer(FunctionCall7Coll(&ginstate->extractQueryFn[0],
-										  ginstate->supportCollation[0],
-										  query,
-										  PointerGetDatum(&nentries),
-										  UInt16GetDatum(strategy),
-										  PointerGetDatum(&partial_matches),
-										  PointerGetDatum(&extra_data),
-										  PointerGetDatum(&nullFlags),
-										  PointerGetDatum(&searchMode)));
-
-	if (nentries < 1 || (nullFlags && nullFlags[0]))
-		return false;
-
-	required->key = entries[0];
-	required->partial_match = ginstate->canPartialMatch[0] &&
-		partial_matches && partial_matches[0];
-	required->strategy = strategy;
-	required->extra_data = extra_data ? extra_data[0] : NULL;
-	return true;
 }
 
 /*
@@ -372,8 +313,7 @@ ybgin_required_entry(GinState *ginstate, Datum query, StrategyNumber strategy,
  * 'queries' has the statistics of the query, and its sample values
  * (ybgin_sample_values()) stand for its values.  A null has no index rows to
  * read.  The result is zero, for no estimate, where the statistics hold no
- * value, where a value has no entry to look up, and where a value has a
- * partial match, which would take a pass over 'col' for each value.
+ * value and where a value gives a scan no entries to read.
  */
 static Selectivity
 ybgin_entry_frequency_over_queries(GinState *ginstate, YbginColumnEntries *col,
@@ -390,14 +330,13 @@ ybgin_entry_frequency_over_queries(GinState *ginstate, YbginColumnEntries *col,
 
 	for (int i = 0; i < nvalues; i++)
 	{
-		YbginRequiredEntry required;
+		YbginEntryRange range;
 
-		if (!ybgin_required_entry(ginstate, values[i].value, strategy,
-								  &required) ||
-			required.partial_match)
+		if (!ybginGetQueryEntryRange(ginstate, strategy, values[i].value,
+									 &range))
 			return 0.0;
 		frequency += values[i].frequency *
-			ybgin_entry_frequency(ginstate, col, &required);
+			ybgin_entry_frequency(ginstate, col, &range);
 	}
 
 	return frequency;
@@ -408,17 +347,17 @@ ybgin_entry_frequency_over_queries(GinState *ginstate, YbginColumnEntries *col,
  *	  Fraction of the table's rows that a scan with 'indexquals' fetches,
  *	  where 'qual_selec' is the fraction that satisfy them.
  *
- * The scan reads the index rows of its required entry or, for a partial
- * match, of every entry that the opclass accepts, and fetches the base row
- * of each index row.  The other entries of the query take part only in the
- * recheck of the fetched rows.
+ * The scan reads the index rows of the entries that ybginSetupBinds() binds
+ * (ybginGetQueryEntryRange()) and fetches the base row of each index row.
+ * The other entries of the query take part only in the recheck of the
+ * fetched rows.
  *
- * The fetched fraction is ybgin_entry_frequency() of the required entry, no
- * less than 'qual_selec' and no more than one.  The query is a constant, or
- * it is a value of another relation that has statistics, and then the
- * fraction is the average for a row of that relation.  Where the query is
- * neither or the indexed column has no statistics, the fraction is
- * 'qual_selec'.
+ * The fetched fraction is ybgin_entry_frequency() of the entries that the
+ * scan reads, no less than 'qual_selec' and no more than one.  The query is
+ * a constant, or it is a value of another relation that has statistics, and
+ * then the fraction is the average for a row of that relation.  Where the
+ * query is neither, the scan has no entry to read or the indexed column has
+ * no statistics, the fraction is 'qual_selec'.
  */
 static Selectivity
 ybgin_required_entry_selectivity(PlannerInfo *root, IndexOptInfo *index,
@@ -466,18 +405,16 @@ ybgin_required_entry_selectivity(PlannerInfo *root, IndexOptInfo *index,
 													 ALLOCSET_DEFAULT_SIZES);
 		MemoryContext oldcxt = MemoryContextSwitchTo(tmpcxt);
 		YbginColumnEntries col;
-		YbginRequiredEntry required;
+		YbginEntryRange range;
 
 		if (query_is_const)
 		{
-			if (ybgin_required_entry(ginstate, ((Const *) query)->constvalue,
-									 strategy, &required) &&
-				(!required.partial_match ||
-				 statistic_proc_security_check(&vardata,
-											   ginstate->comparePartialFn[0].fn_oid)))
+			if (ybginGetQueryEntryRange(ginstate, strategy,
+										((Const *) query)->constvalue,
+										&range))
 			{
 				ybgin_collect_column_entries(ginstate, &vardata, &col);
-				frequency = ybgin_entry_frequency(ginstate, &col, &required);
+				frequency = ybgin_entry_frequency(ginstate, &col, &range);
 			}
 		}
 		else if (HeapTupleIsValid(queries.statsTuple) &&
@@ -509,11 +446,11 @@ ybgin_required_entry_selectivity(PlannerInfo *root, IndexOptInfo *index,
  * gincostestimate() gives the selectivity of the index clauses and marks a
  * scan that ybgin cannot run.  Its costs count the pages of an upstream GIN
  * index.  A ybgin index has none: it is a DocDB table with one row for each
- * entry of each base row, and a scan reads the rows of its required entry
- * and fetches their base rows.  So the costs are replaced by the cost of
- * that work (yb_cost_index_range_fetch()), base table fetch included,
- * because the caller charges the fetch by heap pages and a YB relation has
- * none.
+ * entry of each base row, and a scan reads the rows of the entries that it
+ * looks up and fetches their base rows.  So the costs are replaced by the
+ * cost of that work (yb_cost_index_range_fetch()), base table fetch
+ * included, because the caller charges the fetch by heap pages and a YB
+ * relation has none.
  *
  * As the amcostestimate contract defines it for a lossy scan,
  * *indexSelectivity is the fraction of the table's rows that the scan

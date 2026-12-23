@@ -47,5 +47,20 @@ typedef struct YbginScanOpaqueData
 
 typedef YbginScanOpaqueData *YbginScanOpaque;
 
+/*
+ * The entries whose index rows a scan reads: 'key' alone or, for a partial
+ * match, every entry from 'key' up to 'upper_bound'.
+ */
+typedef struct YbginEntryRange
+{
+	Datum		key;
+	bool		is_partial_match;
+	bool		has_upper_bound;	/* else up to the last entry of the index */
+	Datum		upper_bound;	/* not in the range */
+} YbginEntryRange;
+
+extern bool ybginGetQueryEntryRange(GinState *ginstate,
+									StrategyNumber strategy, Datum query,
+									YbginEntryRange *range);
 extern char *ybginNullCategoryToString(GinNullCategory category);
 extern char *ybginSearchModeToString(int32 searchMode);

@@ -428,7 +428,7 @@ YbgTypeDesc
 YbginBuildState
 YbginColumnEntries
 YbginEntryFrequency
-YbginRequiredEntry
+YbginEntryRange
 YbginSampleValue
 YbginScanOpaque
 YbginScanOpaqueData
