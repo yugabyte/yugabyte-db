@@ -346,16 +346,18 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
 
   const auto unqualified_tables = VERIFY_RESULT(CheckForUnqualifiedTables(table_list, *stream));
   for (const auto& table_id : table_list) {
-    if (!unqualified_tables.contains(table_id)) {
-      // TODO: Make parallel calls or introduce a batch GetTabletListToPoll API in CDC which takes
-      // a list of tables and provide the information in one shot.
-      auto s = GetTabletListAndCheckpoint(table_id, hostport, deadline);
-      if (!s.ok()) {
-        s = s.CloneAndPrepend(Format(
-            "Error fetching tablet list & checkpoints for table_id $0: $1", table_id));
-        LOG_WITH_PREFIX(WARNING) << s;
-        return s;
-      }
+    if (unqualified_tables.contains(table_id)) {
+      continue;
+    }
+
+    // TODO: Make parallel calls or introduce a batch GetTabletListToPoll API in CDC which takes a
+    // list of tables and provide the information in one shot.
+    auto s = GetTabletListAndCheckpoint(table_id, hostport, deadline);
+    if (!s.ok()) {
+      s = s.CloneAndPrepend(Format(
+          "Error fetching tablet list & checkpoints for table_id $0: $1", table_id));
+      LOG_WITH_PREFIX(WARNING) << s;
+      return s;
     }
     publication_table_list_.insert(table_id);
   }
@@ -1893,14 +1895,16 @@ Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
     const auto unqualified_tables =
         VERIFY_RESULT(ValidateTablesToBeAddedPresentInStream(tables_to_be_added, deadline));
     for (auto table_id : tables_to_be_added) {
-      if (!unqualified_tables.contains(table_id)) {
-        // Initialize the tablet_queues_, tablet_id_to_table_id_map_, and tablet_next_req_map_
-        auto s = GetTabletListAndCheckpoint(table_id, hostport, deadline);
-        if (!s.ok()) {
-          LOG_WITH_PREFIX(WARNING) << s.CloneAndPrepend(
-              Format("Error fetching tablet list & checkpoints for table_id: $0", table_id));
-          RETURN_NOT_OK(s);
-        }
+      if (unqualified_tables.contains(table_id)) {
+        continue;
+      }
+
+      // Initialize the tablet_queues_, tablet_id_to_table_id_map_, and tablet_next_req_map_
+      auto s = GetTabletListAndCheckpoint(table_id, hostport, deadline);
+      if (!s.ok()) {
+        LOG_WITH_PREFIX(WARNING) << s.CloneAndPrepend(
+            Format("Error fetching tablet list & checkpoints for table_id: $0", table_id));
+        RETURN_NOT_OK(s);
       }
       publication_table_list_.insert(table_id);
       VLOG_WITH_PREFIX(1) << "Table: " << table_id << " added to polling list";
