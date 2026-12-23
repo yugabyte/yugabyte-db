@@ -2067,7 +2067,10 @@ public class BackupHelper {
       // not when one is among its causes.
       throw e;
     } catch (Exception e) {
-      throw new RuntimeException("Fetching success marker failed: " + e.getMessage(), e);
+      throw new RuntimeException(
+          "Fetching success marker failed: "
+              + StringUtils.defaultIfBlank(e.getMessage(), e.getClass().getSimpleName()),
+          e);
     }
     try {
       return successMarkerStrs.entrySet().stream()
