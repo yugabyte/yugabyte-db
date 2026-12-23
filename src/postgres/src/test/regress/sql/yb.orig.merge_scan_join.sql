@@ -53,10 +53,6 @@
 
 -- Same as above with no DISTINCT
 -- Merge scan should not be used.
--- The batched nested loop gives way to a plain one: a parameterized inner
--- path gets no first-fetch LIMIT trim, so the unparameterized alternative
--- starts cheaper.
--- TODO(#34524): extend the first-fetch trim to parameterized inner paths.
 \set query ':explain :Q SELECT r5n.r1, h3r2n.r1, r5n.r3, r5n.r4, r5n.r5, r5n.r2 FROM r5n JOIN h3r2n ON r5n.r1 = h3r2n.r1 AND r5n.r3 = h3r2n.h3 WHERE h3r2n.r1 = 9 AND r5n.r2 IN (3, 4, 5) LIMIT 5;'
 \i :run_query
 

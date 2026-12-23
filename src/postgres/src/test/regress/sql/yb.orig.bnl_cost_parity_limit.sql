@@ -26,6 +26,11 @@
 -- the inner for every outer row that the LIMIT takes there, and must be
 -- costed above the hash join, which takes fewer requests.
 --
+-- ...921 joins ce.s5 on its primary key with yb_fetch_row_limit = 16, so
+-- that a scan of all of its 1024 rows takes a request for every 16 rows.
+-- NL must scan ce.s5 with the join condition, which takes one request for
+-- each outer row, as NL/m does.
+--
 -- DEPENDENCY: yb.orig.bnl_cost_parity_setup
 --
 -- The columns are those of yb.orig.bnl_cost_parity's #30580 report, and
@@ -181,6 +186,72 @@ select qid, descr, chosen
 from join_choice join queries using (qid)
 order by qid;
 
+-- ...921.  The test fails when NL is costed lower with a Materialize node as
+-- its inner side: that node's input is a scan of ce.s5 without the join
+-- condition, which takes more requests than the scans with the join
+-- condition take for the outer rows of the LIMIT.
+delete from queries;
+delete from query_method_hints;
+insert into queries (qid, descr, query, memoize_inner) values
+    (921, 'k fetch 16 limit 5 [ce.s5]',
+     'select s.id from ce.f s join ce.s5 r on r.id = s.k order by s.t limit 5',
+     true);
+insert into query_method_hints
+select qid, 'NL', 'NoMemoize(s r)'
+from queries;
+
+-- The test needs a scan of all of ce.s5 that takes many requests.  At the
+-- default yb_fetch_row_limit that scan takes 2 requests, and NL then takes
+-- fewer requests with a Materialize node than without one.
+set yb_fetch_row_limit = 16;
+
+-- Plan validation, as above.  Expect no rows.
+select qid, label, join_node_type, outer_alias, inner_alias, method_ok,
+       leading_ok, inner_shape
+from join_plans
+where label in ('BNL', 'NL', 'NL/m')
+  and not (method_ok and leading_ok
+           and (inner_shape like 'Memoize %') = (label = 'NL/m'))
+order by qid, label;
+
+-- The outer must be the same scan of ce.f for every method.  Expect one
+-- shape.
+select qid, count(distinct outer_shape) shapes, min(outer_shape) outer_shape
+from join_plans
+where label in ('BNL', 'NL', 'NL/m')
+group by qid
+order by qid;
+
+-- The cost must rank the methods as their requests do.  Should return no
+-- rows.
+with m as (
+    select qid, descr, label, total_cost, actual_rows,
+           read_reqs, rows_scanned,
+           table_reads, index_reads,
+           rank() over (partition by qid order by total_cost, startup_cost) cost_rank,
+           rank() over (partition by qid order by read_reqs, rows_scanned)  rt_rank
+    from join_costs
+    where label in ('BNL', 'NL', 'NL/m')
+)
+select qid, descr,
+       rank_labels(array_agg(label order by cost_rank, label),
+                   array_agg(cost_rank order by cost_rank, label))               cost_rank,
+       chosen,
+       rank_labels(array_agg(label order by rt_rank, label),
+                   array_agg(rt_rank order by rt_rank, label))                   rt_rank,
+       string_agg(cost_mask(total_cost), ' ' order by cost_rank, label)          total_cost,
+       string_agg(round(read_reqs)::bigint::text, ' ' order by rt_rank, label)   read_reqs,
+       string_agg(round(rows_scanned)::bigint::text, ' ' order by rt_rank, label) rows_scanned,
+       string_agg(round(table_reads)::bigint::text, ' ' order by rt_rank, label) table_reads,
+       string_agg(round(index_reads)::bigint::text, ' ' order by rt_rank, label) index_reads,
+       max(actual_rows)                                                          actual_rows
+from m join join_choice using (qid)
+group by qid, descr, chosen
+having not rank_consistent(array_agg(cost_rank order by label),
+                           array_agg(rt_rank order by label))
+order by qid;
+
+reset yb_fetch_row_limit;
 reset yb_bnl_batch_size;
 delete from queries;
 delete from query_method_hints;

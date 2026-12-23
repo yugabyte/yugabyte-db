@@ -5000,8 +5000,8 @@ final_cost_mergejoin(PlannerInfo *root, MergePath *path,
 
 	/*
 	 * YB: A Limit is charged, on top of its share of this path's run cost,
-	 * for the first calls of the Memoize nodes of each side
-	 * (yb_first_rows_memoize_cost), which needs the rows read of each side.
+	 * for what the nested loops of each side cost more for their first rows
+	 * (yb_first_rows_extra_cost), which needs the rows read of each side.
 	 */
 	path->yb_outer_rows = outer_rows;
 	path->yb_outer_skip_rows = outer_skip_rows;
@@ -13030,10 +13030,64 @@ yb_memoize_first_calls_cost(MemoizePath *mpath, Path *outer_path,
 }
 
 /*
- * yb_first_rows_memoize_cost
+ * yb_inner_first_scan_cost
+ *	  What the first 'rows' rows of a nested loop cost above their share of
+ *	  the loop's run cost, because the loop's first scan of its inner side
+ *	  costs more than a rescan.  'calls' is the number of outer rows that
+ *	  the rows come from.
+ *
+ * An inner side that keeps its rows, such as a Materialize node, reads its
+ * input in the first scan only, so cost_rescan() gives a rescan a lower run
+ * cost than the first scan.  The loop's run cost holds the difference once,
+ * and the first rows' share of the run cost holds only their fraction of it
+ * (yb_path_even_run_cost).  The loop makes the first scan for its first
+ * outer row, though, so the first rows pay the whole difference, or the part
+ * of it that 'calls' gives when the rows come from less than one outer row.
+ * Without this cost, a LIMIT of a few rows is charged almost nothing for the
+ * read of the whole input, however many read requests the read takes.
+ *
+ * As in final_cost_nestloop(), a loop that leaves the inner scan at an outer
+ * row's first match (a semi or anti join, or a unique inner side) pays for
+ * the whole first scan.
+ */
+static Cost
+yb_inner_first_scan_cost(NestPath *nest, double calls, double rows)
+{
+	Path	   *path = &nest->jpath.path;
+	Path	   *inner_path = nest->jpath.innerjoinpath;
+	Cost		rescan_startup_cost;
+	Cost		rescan_total_cost;
+	Cost		first_scan_cost;
+	double		scan_frac;
+
+	/* cost_rescan() uses the root only for a Memoize node. */
+	Assert(!IsA(inner_path, MemoizePath));
+	cost_rescan(NULL, inner_path, &rescan_startup_cost, &rescan_total_cost);
+	first_scan_cost = (inner_path->total_cost - inner_path->startup_cost) -
+		(rescan_total_cost - rescan_startup_cost);
+	if (first_scan_cost <= 0)
+		return 0.0;
+
+	/*
+	 * The part of the first scan that the rows take, less the rows' share of
+	 * the loop's rows: their share of the run cost holds that much of the
+	 * difference already.
+	 */
+	scan_frac = fmin(calls, 1.0) - fmin(rows, path->rows) / path->rows;
+	if (scan_frac <= 0)
+		return 0.0;
+
+	return first_scan_cost * scan_frac;
+}
+
+/*
+ * yb_first_rows_extra_cost
  *	  What the path's first 'rows' rows cost above their share of the path's
- *	  run cost, because of the Memoize nodes on the inner sides of the nested
- *	  loops that produce the rows (yb_memoize_first_calls_cost).
+ *	  run cost, because of the inner sides of the nested loops that produce
+ *	  the rows: the first calls of a Memoize node miss its cache more often
+ *	  than all of its calls (yb_memoize_first_calls_cost), and the first scan
+ *	  of an inner side of another kind can cost more than a rescan
+ *	  (yb_inner_first_scan_cost).
  *
  * The startup cost of a batched nested loop holds this cost for the outer
  * rows of its first batch (initial_cost_nestloop), so only the outer rows
@@ -13043,14 +13097,14 @@ yb_memoize_first_calls_cost(MemoizePath *mpath, Path *outer_path,
  * not sort, only as far as the join's first 'rows' rows take, so the nested
  * loops of such a side count for the side's rows up to there.  The inner
  * side of a hash join and a side that a merge join sorts are read whole
- * before the join's first row.  The Memoize nodes of such a side make all of
- * their calls, which the path's cost holds, so the side adds nothing here.
+ * before the join's first row.  The nested loops of such a side produce all
+ * of their rows, which the path's cost holds, so the side adds nothing here.
  *
  * Like the rows that a path's startup cost pays for, this cost is part of
  * the YB cost model, and is 0 without yb_enable_base_scans_cost_model.
  */
 Cost
-yb_first_rows_memoize_cost(Path *path, double rows)
+yb_first_rows_extra_cost(Path *path, double rows)
 {
 	if (!yb_enable_base_scans_cost_model)
 		return 0.0;
@@ -13061,7 +13115,7 @@ yb_first_rows_memoize_cost(Path *path, double rows)
 			{
 				Path	   *subpath = ((ProjectionPath *) path)->subpath;
 
-				return yb_first_rows_memoize_cost(subpath, rows);
+				return yb_first_rows_extra_cost(subpath, rows);
 			}
 		case T_NestPath:
 			{
@@ -13076,7 +13130,7 @@ yb_first_rows_memoize_cost(Path *path, double rows)
 
 				/* The outer rows that the join's rows come from. */
 				calls = fmin(rows, path->rows) * outer_path->rows / path->rows;
-				cost = yb_first_rows_memoize_cost(outer_path, calls);
+				cost = yb_first_rows_extra_cost(outer_path, calls);
 
 				if (yb_is_nestloop_batched(nest))
 				{
@@ -13086,8 +13140,8 @@ yb_first_rows_memoize_cost(Path *path, double rows)
 					if (calls <= startup_calls)
 						return 0.0;
 					return fmax(cost -
-								yb_first_rows_memoize_cost(outer_path,
-														   startup_calls),
+								yb_first_rows_extra_cost(outer_path,
+														 startup_calls),
 								0.0);
 				}
 
@@ -13095,6 +13149,8 @@ yb_first_rows_memoize_cost(Path *path, double rows)
 					cost +=
 						yb_memoize_first_calls_cost((MemoizePath *) inner_path,
 													outer_path, calls);
+				else
+					cost += yb_inner_first_scan_cost(nest, calls, rows);
 				return cost;
 			}
 		case T_HashPath:
@@ -13109,7 +13165,7 @@ yb_first_rows_memoize_cost(Path *path, double rows)
 				/* The outer rows that the join's rows come from. */
 				outer_rows = fmin(rows, path->rows) *
 					outer_path->rows / path->rows;
-				return yb_first_rows_memoize_cost(outer_path, outer_rows);
+				return yb_first_rows_extra_cost(outer_path, outer_rows);
 			}
 		case T_MergePath:
 			{
@@ -13135,13 +13191,13 @@ yb_first_rows_memoize_cost(Path *path, double rows)
 				{
 					side_rows = outer_skip_rows +
 						(merge->yb_outer_rows - outer_skip_rows) * rows_frac;
-					cost += yb_first_rows_memoize_cost(outer_path, side_rows);
+					cost += yb_first_rows_extra_cost(outer_path, side_rows);
 				}
 				if (merge->innersortkeys == NIL)
 				{
 					side_rows = inner_skip_rows +
 						(merge->yb_inner_rows - inner_skip_rows) * rows_frac;
-					cost += yb_first_rows_memoize_cost(inner_path, side_rows);
+					cost += yb_first_rows_extra_cost(inner_path, side_rows);
 				}
 				return cost;
 			}
@@ -13153,8 +13209,9 @@ yb_first_rows_memoize_cost(Path *path, double rows)
 /*
  * yb_path_run_cost_for_rows
  *	  The part of the path's run cost that producing the path's first 'rows'
- *	  rows takes: yb_run_cost_for_rows() with what the path stores, and the
- *	  cost of the first calls of its Memoize nodes.
+ *	  rows takes: yb_run_cost_for_rows() with what the path stores, and what
+ *	  the path's nested loops cost more for those rows
+ *	  (yb_first_rows_extra_cost).
  */
 Cost
 yb_path_run_cost_for_rows(Path *path, double rows)
@@ -13163,7 +13220,7 @@ yb_path_run_cost_for_rows(Path *path, double rows)
 								yb_path_even_run_cost(path), path->rows,
 								yb_path_startup_rows(path), rows,
 								yb_path_storage_rows(path, rows)) +
-		yb_first_rows_memoize_cost(path, rows);
+		yb_first_rows_extra_cost(path, rows);
 }
 
 /*

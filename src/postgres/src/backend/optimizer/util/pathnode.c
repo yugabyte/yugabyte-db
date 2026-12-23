@@ -6025,8 +6025,8 @@ yb_get_partitioned_parampathinfo(PlannerInfo *root, RelOptInfo *rel,
 /*
  * yb_adjust_limit_costs_for_startup_rows
  *	  Redo the costs of adjust_limit_rows_costs() for an input whose startup
- *	  cost pays for some of its rows (yb_path_startup_rows), and add the cost
- *	  of the first calls of the input's Memoize nodes.
+ *	  cost pays for some of its rows (yb_path_startup_rows), and add what the
+ *	  input's nested loops cost more for the rows that the Limit reads.
  *
  * As in adjust_limit_rows_costs(), the Limit is charged the share of the
  * input's run cost that corresponds to the rows it reads.  Unlike
@@ -6039,9 +6039,9 @@ yb_get_partitioned_parampathinfo(PlannerInfo *root, RelOptInfo *rel,
  * adjust_limit_rows_costs() has it for an input whose startup cost pays for
  * none of its rows, or for all of them.
  *
- * Neither share holds what the Memoize nodes of the input's nested loops
- * cost more in their first calls than in all of their calls, so that cost
- * is added for every input (yb_first_rows_memoize_cost).
+ * Neither share holds what the inner sides of the input's nested loops cost
+ * more for the loops' first rows than for all of their rows, so that cost is
+ * added for every input (yb_first_rows_extra_cost).
  */
 static void
 yb_adjust_limit_costs_for_startup_rows(Path *subpath,
@@ -6088,9 +6088,9 @@ yb_adjust_limit_costs_for_startup_rows(Path *subpath,
 
 	if (startup_rows <= 0 || startup_rows >= input_rows)
 	{
-		*startup_cost += yb_first_rows_memoize_cost(subpath, offset_rows);
-		*total_cost += yb_first_rows_memoize_cost(subpath,
-												  offset_rows + count_rows);
+		*startup_cost += yb_first_rows_extra_cost(subpath, offset_rows);
+		*total_cost += yb_first_rows_extra_cost(subpath,
+												offset_rows + count_rows);
 		return;
 	}
 
