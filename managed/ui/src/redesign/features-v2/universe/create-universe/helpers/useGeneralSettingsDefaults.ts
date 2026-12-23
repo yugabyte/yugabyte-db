@@ -68,6 +68,8 @@ export const useGeneralSettingsDefaults = ({
     let currentCloud = getValues(CLOUD);
     if (Array.isArray(currentCloud) && currentCloud.length) {
       lastSpanCloudsRef.current = currentCloud;
+    } else if (!Array.isArray(currentCloud)) {
+      lastSpanCloudsRef.current = [];
     }
     if (!cloudCodes(currentCloud).length) {
       // Deselecting the last span provider re-selects it instead of falling back to the default single cloud.

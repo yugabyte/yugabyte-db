@@ -54,7 +54,7 @@ import { StyledPanel, StyledHeader, StyledContent } from '../../components/Defau
 import { Box } from '@material-ui/core';
 import {
   cloudCodes,
-  crossedProviderCountBoundary,
+  crossedProviderCountBoundary
 } from '../../helpers/providerConfigurations';
 import { providerUuidSetKey } from '../../helpers/instanceByProvider';
 

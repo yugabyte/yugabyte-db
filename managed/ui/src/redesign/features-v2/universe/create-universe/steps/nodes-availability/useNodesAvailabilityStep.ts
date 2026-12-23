@@ -346,7 +346,10 @@ export function useNodesAvailabilityStep(
 
   // A failed refetch keeps the cached node list; only a load that never produced data is a failure.
   const isOnPremNodesError = onPremNodeQueries.some((q) => q.isError && !q.data);
-  const isOnPremNodesLoaded = isOnPrem ? isOnPremNodesFetched && !isOnPremNodesLoading : true;
+  // With no on-prem provider uuid yet there are no queries, and [].every() is true: not loaded.
+  const isOnPremNodesLoaded = isOnPrem
+    ? onPremProviderUuids.length > 0 && isOnPremNodesFetched && !isOnPremNodesLoading
+    : true;
 
   const onPremContext = useMemo(
     () => ({
