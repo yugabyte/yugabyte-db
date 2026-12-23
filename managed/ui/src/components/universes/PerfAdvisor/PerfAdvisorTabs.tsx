@@ -21,8 +21,8 @@ export const PerfAdvisorTabs = ({
 }: PerfAdvisorTabsProps) => {
   const { t } = useTranslation();
 
-  // In online mode this collector scrapes the universe but keeps nothing - every view below reads
-  // local data, so they would all render empty. Say where the data went instead.
+  // In connected mode this collector scrapes the universe but keeps nothing - every view below
+  // reads local data, so they would all render empty. Say where the data went instead.
   if (registrationMode === PaRegistrationMode.ONLINE) {
     return (
       <Box p={4} data-testid="PerfAdvisorTabs-OnlineMode">

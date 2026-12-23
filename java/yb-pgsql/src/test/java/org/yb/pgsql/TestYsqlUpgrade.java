@@ -901,7 +901,7 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
    */
   @Test
   public void sharedRelOidIsFreeInEveryDb() throws Exception {
-    recreateWithYsqlVersion(YsqlSnapshotVersion.PG15_12);
+    recreateWithYsqlVersion(YsqlSnapshotVersion.OLDEST);
     createDbConnections();
     // The old snapshot has no yb_system, so the bootstrap's CREATE DATABASE runs here. Let it
     // finish before this test's CREATE DATABASE and the migrations.
@@ -961,7 +961,7 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
    */
   @Test
   public void citextMigrationAddsLsmOpclass() throws Exception {
-    recreateWithYsqlVersion(YsqlSnapshotVersion.PG15_12);
+    recreateWithYsqlVersion(YsqlSnapshotVersion.OLDEST);
     createDbConnections();
     waitForListenNotifyBootstrap();
     String dbName = SHARED_ENTITY_PREFIX + "citext_db";
@@ -1144,7 +1144,7 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
   @SkipOnTSAN
   @Test
   public void upgradeIsIdempotent() throws Exception {
-    recreateWithYsqlVersion(YsqlSnapshotVersion.PG15_12);
+    recreateWithYsqlVersion(YsqlSnapshotVersion.OLDEST);
     createDbConnections();
     // yb_system must be in both compared snapshots.
     waitForListenNotifyBootstrap();
@@ -1167,7 +1167,7 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
     LOG.info("ysql_enable_auto_analyze has value {}", value);
     boolean auto_analyze_enabled = value.equals("true");
 
-    recreateWithYsqlVersion(YsqlSnapshotVersion.PG15_12);
+    recreateWithYsqlVersion(YsqlSnapshotVersion.OLDEST);
     createDbConnections();
     // yb_system must be in both compared snapshots, and the bootstrap's backend must not be counted
     // as an upgrade connection.
@@ -1237,7 +1237,7 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
       preSnapshotTemplate1 = takeSysCatalogSnapshot(stmt);
     }
 
-    recreateWithYsqlVersion(YsqlSnapshotVersion.PG15_12);
+    recreateWithYsqlVersion(YsqlSnapshotVersion.OLDEST);
     createDbConnections();
 
     // yb_system must be in every snapshot compared.

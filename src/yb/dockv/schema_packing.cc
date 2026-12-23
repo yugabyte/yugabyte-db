@@ -13,6 +13,8 @@
 
 #include "yb/dockv/schema_packing.h"
 
+#include <algorithm>
+
 #include "yb/common/column_id.h"
 #include "yb/common/ql_protocol.messages.h"
 #include "yb/common/schema_pbutil.h"
@@ -1018,6 +1020,12 @@ bool SchemaPackingStorage::HasVersionBelow(SchemaVersion version) const {
 
 bool SchemaPackingStorage::HasVersion(SchemaVersion version) const {
   return version_to_schema_packing_.contains(version);
+}
+
+bool SchemaPackingStorage::HasVectorColumns() const {
+  return std::ranges::any_of(version_to_schema_packing_, [](const auto& version_and_packing) {
+    return version_and_packing.second.vector_columns_count() != 0;
+  });
 }
 
 std::string SchemaPackingStorage::VersionsToString() const {

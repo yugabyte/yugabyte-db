@@ -165,6 +165,7 @@ struct BenchmarkArguments {
   size_t num_search_repeats = 0;
   size_t search_time_ms = 1000;
   bool log_all_recall_levels = false;
+  bool accept_all_filter = false;
 
   // Used only with --ann_method pgvector, from the --pg_* options.
   PgVectorConfig pg_vector;
@@ -197,7 +198,8 @@ struct BenchmarkArguments {
         ef_values_comma_sep,
         num_search_repeats,
         search_time_ms,
-        log_all_recall_levels
+        log_all_recall_levels,
+        accept_all_filter
     );
   }
 
@@ -472,7 +474,10 @@ std::unique_ptr<OptionsDescription> BenchmarkOptions() {
       (OPTIONAL_ARG_FIELD(search_time_ms),
        "Duration of a single search benchmark measurement.")
       (BOOL_SWITCH_ARG_FIELD(log_all_recall_levels),
-       "Log j-recall@k for every j up to k, not only k-recall@k.");
+       "Log j-recall@k for every j up to k, not only k-recall@k.")
+      (BOOL_SWITCH_ARG_FIELD(accept_all_filter),
+       "Also benchmark every index with a filter that accepts every vector, interleaved with "
+       "searches without a filter.");
 
 #undef OPTIONAL_ARG_FIELD
 #undef BOOL_SWITCH_ARG_FIELD
@@ -622,7 +627,7 @@ class BenchmarkTool {
     if (args_.num_search_repeats) {
       // With yb_hnsw_dir the index was saved above, so it is immutable and searched lock-free,
       // like the YbHnsw variants.
-      benchmark_indexes_.emplace_back("memory", vector_index_);
+      AddBenchmarkIndex("memory", vector_index_);
       RETURN_NOT_OK(BenchmarkSearches());
     }
 
@@ -924,6 +929,28 @@ class BenchmarkTool {
     return Status::OK();
   }
 
+  struct BenchmarkIndex {
+    std::string name;
+    VectorIndexIfPtr<IndexedVector, IndexedDistanceResult> index;
+    bool accept_all_filter;
+  };
+
+  void AddBenchmarkIndex(
+      const std::string& name, VectorIndexIfPtr<IndexedVector, IndexedDistanceResult> index) {
+    benchmark_indexes_.push_back({name, index, false});
+    if (args_.accept_all_filter) {
+      benchmark_indexes_.push_back({name + " accept_all_filter", std::move(index), true});
+    }
+  }
+
+  static SearchOptions MakeSearchOptions(size_t k, size_t ef, const BenchmarkIndex& index) {
+    SearchOptions result { .max_num_results = k, .ef = ef };
+    if (index.accept_all_filter) {
+      result.filter = [](const VectorId&, Slice) { return true; };
+    }
+    return result;
+  }
+
   // Saves the same graph as YbHnsw with each variant, so variants differ only in the layout.
   Status SaveYbHnswVariants() {
     RETURN_NOT_OK(Env::Default()->CreateDirs(args_.yb_hnsw_dir));
@@ -954,7 +981,7 @@ class BenchmarkTool {
       LOG(INFO) << "Saved variant " << variant << " to " << path << " in "
                 << MonoTime::Now() - start_time;
       yb_hnsw_paths_.push_back(std::move(path));
-      benchmark_indexes_.emplace_back(variant, std::move(index));
+      AddBenchmarkIndex(variant, std::move(index));
     }
     return Status::OK();
   }
@@ -991,7 +1018,7 @@ class BenchmarkTool {
     std::map<std::pair<size_t, size_t>, std::string> recalls;
     for (size_t i = 0; i != num_indexes; ++i) {
       for (auto ef : args_.ef_values) {
-        recalls[{i, ef}] = VERIFY_RESULT(Recall(*benchmark_indexes_[i].second, ef));
+        recalls[{i, ef}] = VERIFY_RESULT(Recall(benchmark_indexes_[i], ef));
       }
     }
 
@@ -1000,12 +1027,14 @@ class BenchmarkTool {
       for (auto ef : args_.ef_values) {
         for (auto num_threads : thread_counts) {
           for (size_t j = 0; j != num_indexes; ++j) {
-            auto i = (j + repeat) % num_indexes;
-            auto sample = VERIFY_RESULT(MeasureSearch(
-                *benchmark_indexes_[i].second, ef, num_threads));
+            // A measurement is affected by the previous one, e.g. through CPU boost, so odd
+            // repeats run in reverse to have each index precede and follow its neighbors equally.
+            auto i = (repeat % 2 ? num_indexes - 1 - j : j) + repeat / 2;
+            i %= num_indexes;
+            auto sample = VERIFY_RESULT(MeasureSearch(benchmark_indexes_[i], ef, num_threads));
             VLOG(1) << "Search sample: repeat: " << repeat << ", ef: " << ef << ", threads: "
                     << num_threads << ", mean us: " << sample.mean_us << ", index: "
-                    << benchmark_indexes_[i].first;
+                    << benchmark_indexes_[i].name;
             samples[{i, ef, num_threads}].push_back(sample);
           }
         }
@@ -1042,7 +1071,7 @@ class BenchmarkTool {
                      FixedPoint(median(&SearchSample::p99_us), 1),
                      FixedPoint(min_mean, 1), FixedPoint(max_mean, 1)),
               FixedPoint(median(&SearchSample::blocks), 1), read_bytes / 1_MB,
-              benchmark_indexes_[i].first));
+              benchmark_indexes_[i].name));
         }
       }
     }
@@ -1051,10 +1080,10 @@ class BenchmarkTool {
     return Status::OK();
   }
 
-  Result<std::string> Recall(
-      const VectorIndexReaderIf<IndexedVector, IndexedDistanceResult>& index, size_t ef) {
+  Result<std::string> Recall(const BenchmarkIndex& benchmark_index, size_t ef) {
+    const auto& index = *benchmark_index.index;
     const auto k = args_.max_k;
-    const SearchOptions options { .max_num_results = k, .ef = ef };
+    const auto options = MakeSearchOptions(k, ef, benchmark_index);
     size_t overlap = 0;
     // A computed record has fewer than k results when there are fewer base vectors.
     size_t num_expected = 0;
@@ -1077,9 +1106,9 @@ class BenchmarkTool {
 
   // Searches with num_threads threads for search_time_ms.
   Result<SearchSample> MeasureSearch(
-      const VectorIndexReaderIf<IndexedVector, IndexedDistanceResult>& index, size_t ef,
-      size_t num_threads) {
-    const SearchOptions options { .max_num_results = args_.max_k, .ef = ef };
+      const BenchmarkIndex& benchmark_index, size_t ef, size_t num_threads) {
+    const auto& index = *benchmark_index.index;
+    const auto options = MakeSearchOptions(args_.max_k, ef, benchmark_index);
     std::vector<std::vector<int64_t>> thread_search_ns(num_threads);
     std::atomic<size_t> next_query{0};
     auto blocks_before = block_cache_ ? block_cache_->metrics().query->value() : 0;
@@ -1331,8 +1360,7 @@ class BenchmarkTool {
 
   // Search benchmark state.
   std::vector<IndexedVector> queries_;
-  std::vector<std::pair<std::string, VectorIndexIfPtr<IndexedVector, IndexedDistanceResult>>>
-      benchmark_indexes_;
+  std::vector<BenchmarkIndex> benchmark_indexes_;
   std::vector<std::string> yb_hnsw_paths_;
 
   // Atomics used in multithreaded index construction.

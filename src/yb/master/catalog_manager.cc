@@ -104,6 +104,7 @@
 #include "yb/consensus/metadata.pb.h"
 #include "yb/consensus/opid_util.h"
 #include "yb/consensus/quorum_util.h"
+#include "yb/consensus/raft_consensus.h"
 
 #include "yb/dockv/doc_key.h"
 #include "yb/dockv/partition.h"
@@ -670,12 +671,13 @@ DEFINE_RUNTIME_bool(vector_index_store_payload, false,
     "Whether newly created tables and vector indexes replace the vector reverse mapping "
     "with a payload attached to every vector in the index chunks. The payload carries the ybctid, "
     "so search resolves rows without the reverse mapping, and such a table writes no reverse "
-    "mapping entries, only the tombstones of deleted vectors. The value is fixed for a table and "
-    "for an index when it is created, and indexes of a table that writes no reverse mapping always "
-    "store the payload. Creating an index that stores the payload fails on a table that writes the "
+    "mapping entries. The tombstones of its deleted vectors are written only when another table of "
+    "the same tablet writes the reverse mapping. The value is fixed for a table and for an index "
+    "when it is created, and indexes of a table that writes no reverse mapping always store the "
+    "payload. Creating an index that stores the payload fails on a table that writes the "
     "reverse mapping without owning it, see enable_table_owned_vector_reverse_mapping. "
-    "Experimental and disabled by default: searches still read the rows of deleted vectors, and an "
-    "older release fails to open the vector indexes of such a table.");
+    "Experimental and disabled by default: deleted vectors have known gaps, e.g. with xCluster, "
+    "and an older release fails to open the vector indexes of such a table.");
 
 DEFINE_RUNTIME_uint32(vector_index_tenant_hash_group_and_range_components, 0,
     "Temporary, until the tenant of a vector index can be specified when the index is created, "
@@ -1193,7 +1195,7 @@ CatalogManager::~CatalogManager() {
 Status CatalogManager::Init() {
   {
     std::lock_guard l(state_lock_);
-    CHECK_EQ(kConstructed, state_);
+    CHECK_EQ(kConstructed, state_.load());
     state_ = kStarting;
   }
 
@@ -1245,7 +1247,7 @@ Status CatalogManager::Init() {
 
   {
     std::lock_guard l(state_lock_);
-    CHECK_EQ(kStarting, state_);
+    CHECK_EQ(kStarting, state_.load());
     state_ = kRunning;
   }
 
@@ -2394,7 +2396,7 @@ Status CatalogManager::CheckIsLeaderAndReady() const {
     std::lock_guard l(state_lock_);
     if (PREDICT_FALSE(state_ != kRunning)) {
       return STATUS_FORMAT(ServiceUnavailable,
-          "Catalog manager is shutting down. State: $0", state_);
+          "Catalog manager is shutting down. State: $0", state_.load());
     }
   }
 
@@ -2418,6 +2420,40 @@ Status CatalogManager::CheckIsLeaderAndReady() const {
           "Leader not yet ready to serve requests: ready term $0 vs cstate term $1",
           leader_ready_term, cstate.current_term());
     }
+  }
+  return Status::OK();
+}
+
+Status CatalogManager::CheckLeaderRoleAndReadyTerm() const {
+  // REQUIRES_SHARED on the declaration checks only that the leader lock is held, not that it
+  // passed.
+  AssertLeaderLockAcquiredForReading();
+  const auto state = GetStateLockFree();
+  if (PREDICT_FALSE(state != kRunning)) {
+    return STATUS_FORMAT(ServiceUnavailable,
+        "Catalog manager is shutting down. State: $0", state);
+  }
+
+  if (master_->opts().IsShellMode()) {
+    return STATUS_FORMAT(IllegalState,
+        "Catalog manager of $0 is in shell mode, not the leader", master_->fs_manager()->uuid());
+  }
+  auto tablet_peer = sys_catalog_->tablet_peer();
+  SCHECK(tablet_peer, IllegalState, "Node $0 peer not initialized.",
+         master_->fs_manager()->uuid());
+  // CheckIsLeaderAndReady compares the leader of the committed config with this master. Here the
+  // role comes from the active config, without the Raft state lock.
+  const auto [role, term] = VERIFY_RESULT(tablet_peer->GetRaftConsensus())->GetRoleAndTerm();
+  if (PREDICT_FALSE(role != PeerRole::LEADER)) {
+    return STATUS_FORMAT(
+        IllegalState, "Not the leader. Role: $0, term: $1", PeerRole_Name(role), term);
+  }
+
+  auto leader_ready_term = leader_ready_term_.load();
+  if (PREDICT_FALSE(leader_ready_term != term)) {
+    return STATUS_FORMAT(ServiceUnavailable,
+        "Leader not yet ready to serve requests: ready term $0 vs current term $1",
+        leader_ready_term, term);
   }
   return Status::OK();
 }
@@ -6239,10 +6275,12 @@ Status CatalogManager::GetPlacementLocalTransactionStatusTablets(
   return Status::OK();
 }
 
+// NO_THREAD_SAFETY_ANALYSIS: the analysis cannot follow the leader lock through the conditional
+// lock.Unlock() calls before a retry of the loop.
 Status CatalogManager::GetTransactionStatusTablets(
     const GetTransactionStatusTabletsRequestPB* req,
     GetTransactionStatusTabletsResponsePB* resp,
-    rpc::RpcContext *rpc) {
+    rpc::RpcContext *rpc) NO_THREAD_SAFETY_ANALYSIS {
   for (;;) {
     SCOPED_LEADER_SHARED_LOCK(lock, this);
     auto global_txn_table = VERIFY_RESULT(GetGlobalTransactionStatusTable());
@@ -14079,6 +14117,12 @@ Status CatalogManager::GetCurrentConfig(consensus::ConsensusStatePB* cpb) const 
   *cpb = consensus->ConsensusState(CONSENSUS_CONFIG_COMMITTED);
 
   return Status::OK();
+}
+
+Result<int64_t> CatalogManager::GetCommittedConfigIndex() const {
+  auto tablet_peer = sys_catalog_->tablet_peer();
+  SCHECK(tablet_peer, IllegalState, "Node $0 peer not initialized.", master_->fs_manager()->uuid());
+  return VERIFY_RESULT(tablet_peer->GetRaftConsensus())->GetCachedCommittedConfigOpIndex();
 }
 
 Status CatalogManager::DumpState(std::ostream* out, bool on_disk_dump) const {

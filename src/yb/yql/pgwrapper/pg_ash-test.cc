@@ -614,6 +614,9 @@ TEST_F_EX(PgWaitEventAuxTest, TableRPCs, PgTableWaitEventAux) {
 
 // Disabled in TSAN until #16055 is fixed
 TEST_F_EX(PgWaitEventAuxTest, YB_DISABLE_TEST_IN_TSAN(IndexRPCs), PgIndexWaitEventAux) {
+  // pg_stat_progress_create_index is node-wide, so it also shows the bootstrap's primary key build.
+  ASSERT_OK(WaitForListenNotifyBootstrap());
+
   ASSERT_OK(conn_->Execute("CREATE TABLE test (k INT, v INT)"));
 
   TestThreadHolder thread_holder;
