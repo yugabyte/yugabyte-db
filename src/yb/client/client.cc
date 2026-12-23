@@ -1772,7 +1772,8 @@ Status YBClient::GetCDCStream(
     std::optional<bool>* xcluster_use_target_applied_filter,
     bool* paused_for_upgrade,
     bool* unusable_with_transactional_ddl,
-    std::optional<HybridTime>* implicit_conversion_barrier_ht) {
+    std::optional<HybridTime>* implicit_conversion_barrier_ht,
+    bool* cdcsdk_ysql_publications_bound_stream) {
 
   // Setting up request.
   GetCDCStreamRequestPB req;
@@ -1873,6 +1874,10 @@ Status YBClient::GetCDCStream(
       resp.stream().has_cdcsdk_implicit_conversion_barrier_ht()) {
     *implicit_conversion_barrier_ht =
         HybridTime(resp.stream().cdcsdk_implicit_conversion_barrier_ht());
+  }
+
+  if (cdcsdk_ysql_publications_bound_stream) {
+    *cdcsdk_ysql_publications_bound_stream = resp.stream().cdcsdk_ysql_publications_bound_stream();
   }
 
   return Status::OK();
@@ -2096,12 +2101,13 @@ Status YBClient::RemoveTablesFromCDCSDKStream(
 Result<HybridTime> YBClient::AlterPublicationModifyTables(
     const NamespaceId& namespace_id, const std::string& publication_name,
     const TableIds& tables_to_add, const TableIds& tables_to_drop, const TransactionMetadata& txn,
-    CoarseTimePoint deadline) {
+    HybridTime propagated_hybrid_time, CoarseTimePoint deadline) {
   master::AlterPublicationModifyTablesRequestPB req;
   master::AlterPublicationModifyTablesResponsePB resp;
   req.set_namespace_id(namespace_id);
   req.set_publication_name(publication_name);
   txn.ToPB(req.mutable_transaction());
+  req.set_propagated_hybrid_time(propagated_hybrid_time.ToUint64());
   req.mutable_added_table_ids()->Reserve(narrow_cast<int>(tables_to_add.size()));
   for (const auto& table_id : tables_to_add) {
     req.add_added_table_ids(table_id);

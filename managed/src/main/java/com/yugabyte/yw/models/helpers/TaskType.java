@@ -913,6 +913,9 @@ public enum TaskType {
 
   PushPaExportConfig(com.yugabyte.yw.commissioner.tasks.subtasks.PushPaExportConfig.class),
 
+  RegisterUniverseWithAeon(
+      com.yugabyte.yw.commissioner.tasks.subtasks.RegisterUniverseWithAeon.class),
+
   UnregisterUniverseFromPaCollector(
       com.yugabyte.yw.commissioner.tasks.subtasks.UnregisterUniverseFromPaCollector.class),
 

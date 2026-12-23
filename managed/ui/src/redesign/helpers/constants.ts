@@ -272,6 +272,6 @@ export const MONITORING_PATH = 'monitoring';
 
 export const PerfAdvisorModalIntention = {
   ENABLE_OR_DISABLE_PA_COLLECTOR: 'enableOrDisablePACollector',
-  ENABLE_ADVANCED_OBSERVABILITY_ONLY: 'enableAdvancedObservabilityOnly',
-  DISABLE_ADVANCED_OBSERVABILITY_ONLY: 'disableAdvancedObservabilityOnly'
+  // Change the mode, or the destination, of a universe that is already registered.
+  EDIT_PA_COLLECTOR: 'editPACollector'
 };

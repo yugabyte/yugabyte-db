@@ -585,7 +585,7 @@ To confirm that catalog cache misses are a cause of latency or load, use the fol
 
 From the [Catalog Cache Misses](../../yugabyte-platform/alerts-monitoring/anywhere-metrics/#ysql-ops-and-latency:~:text=on%20other%20metrics.-,Catalog%20Cache%20Misses,-During%20YSQL%20query) metrics dashboard, identify the PostgreSQL catalog table names that are causing the highest misses.
 
-You can do this manually or by using the Outlier Tables view on the dashboard. After you identify the top N catalog tables, add them one by one to the `--ysql_catalog_preload_additional_table_list` flag until the first connection latency is acceptable. It might be sufficient to just set `--ysql_catalog_preload_additional_tables=true` in most cases.
+You can do this manually or by using the Outlier Tables view on the dashboard. To see which catalog tables cause `CatalogRead` waits, query [Active Session History](../../explore/observability/active-session-history/#find-the-catalog-tables-behind-catalog-reads) for the relation OID in `wait_event_aux`. After you identify the top N catalog tables, add them one by one to the `--ysql_catalog_preload_additional_table_list` flag until the first connection latency is acceptable. It might be sufficient to just set `--ysql_catalog_preload_additional_tables=true` in most cases.
 
 If there are still a significant number of misses to these tables after preloading them, [manually collect logs](#manually-collecting-logs-for-catalog-reads) and share them with Yugabyte Support.
 
