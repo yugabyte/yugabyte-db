@@ -284,8 +284,13 @@ Status ForEachDeletedVectorId(Slice ids, const F& f) {
 }
 
 Status TombstoneVectorReverseMappingIds(
-    rocksdb::DirectWriteHandler& handler, Slice ids, DocHybridTime write_ht) {
-  if (FLAGS_TEST_vector_index_skip_reverse_mapping_write) {
+    SchemaPackingProvider& schema_packing_provider, rocksdb::DirectWriteHandler& handler, Slice ids,
+    DocHybridTime write_ht) {
+  if (ids.empty() || FLAGS_TEST_vector_index_skip_reverse_mapping_write) {
+    return Status::OK();
+  }
+  // The ids do not say which table they are from, so this is decided for the whole tablet.
+  if (!schema_packing_provider.MayHaveVectorReverseMapping()) {
     return Status::OK();
   }
   DocHybridTimeBuffer ht_buf;
@@ -1033,7 +1038,7 @@ Status ApplyIntentsContext::DeleteVectorIds(
   }
   if (ApplyToRegularDB()) {
     RETURN_NOT_OK(TombstoneVectorReverseMappingIds(
-        handler, ids, DocHybridTime(commit_ht_, write_id_)));
+        schema_packing_provider(), handler, ids, DocHybridTime(commit_ht_, write_id_)));
   }
   if (vector_indexes_updater_) {
     RETURN_NOT_OK(vector_indexes_updater_->DeleteVectors(ids, commit_ht_, commit_ht_));
@@ -1370,11 +1375,11 @@ Result<bool> NonTransactionalBatchWriter::PrepareApplyExternalIntentsBatch(
   }
 
   // Remaining bytes after the key-value terminator are delete_vector_ids appended by
-  // xCluster consumer. Tombstone each old vector ID's reverse mapping.
+  // xCluster consumer.
   if (!input_value.empty()) {
     if (apply_to_storages_.TestRegularDB()) {
       RETURN_NOT_OK(TombstoneVectorReverseMappingIds(
-          regular_write_handler, input_value,
+          schema_packing_provider(), regular_write_handler, input_value,
           DocHybridTime(apply_data.commit_ht, apply_data.write_id)));
     }
     if (vector_indexes_updater_) {
@@ -1555,7 +1560,7 @@ Status NonTransactionalBatchWriter::Apply(rocksdb::DirectWriteHandler& handler) 
   if (put_batch_.has_delete_vector_ids()) {
     if (apply_to_storages_.TestRegularDB()) {
       RETURN_NOT_OK(TombstoneVectorReverseMappingIds(
-          handler, Slice(put_batch_.delete_vector_ids()),
+          schema_packing_provider(), handler, Slice(put_batch_.delete_vector_ids()),
           DocHybridTime(write_hybrid_time_, write_id)));
     }
     frontiers_.Largest().SetHasVectorDeletion();

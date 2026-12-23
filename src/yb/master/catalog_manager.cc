@@ -671,9 +671,10 @@ DEFINE_RUNTIME_bool(vector_index_store_payload, false,
     "Whether newly created tables and vector indexes replace the vector reverse mapping "
     "with a payload attached to every vector in the index chunks. The payload carries the ybctid, "
     "so search resolves rows without the reverse mapping, and such a table writes no reverse "
-    "mapping entries, only the tombstones of deleted vectors. The value is fixed for a table and "
-    "for an index when it is created, and indexes of a table that writes no reverse mapping always "
-    "store the payload. Creating an index that stores the payload fails on a table that writes the "
+    "mapping entries. The tombstones of its deleted vectors are written only when another table of "
+    "the same tablet writes the reverse mapping. The value is fixed for a table and for an index "
+    "when it is created, and indexes of a table that writes no reverse mapping always store the "
+    "payload. Creating an index that stores the payload fails on a table that writes the "
     "reverse mapping without owning it, see enable_table_owned_vector_reverse_mapping. "
     "Experimental and disabled by default: deleted vectors have known gaps, e.g. with xCluster, "
     "and an older release fails to open the vector indexes of such a table.");
