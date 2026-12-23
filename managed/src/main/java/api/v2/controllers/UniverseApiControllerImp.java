@@ -27,6 +27,7 @@ import api.v2.models.UniverseEditEncryptionInTransit;
 import api.v2.models.UniverseEditGFlags;
 import api.v2.models.UniverseEditKubernetesOverrides;
 import api.v2.models.UniverseEditSpec;
+import api.v2.models.UniverseKubernetesNamingStyleMigrationSpec;
 import api.v2.models.UniverseOperatorImportReq;
 import api.v2.models.UniversePagedQuerySpec;
 import api.v2.models.UniversePagedResp;
@@ -188,6 +189,13 @@ public class UniverseApiControllerImp extends UniverseApiControllerImpInterface 
       throws Exception {
     return universeUpgradeHandler.startThirdPartySoftwareUpgrade(
         request, cUUID, uniUUID, uniUpgrade);
+  }
+
+  @Override
+  public YBATask migrateKubernetesNamingStyle(
+      Request request, UUID cUUID, UUID uniUUID, UniverseKubernetesNamingStyleMigrationSpec spec)
+      throws Exception {
+    return universeUpgradeHandler.migrateKubernetesNamingStyle(request, cUUID, uniUUID, spec);
   }
 
   @Override

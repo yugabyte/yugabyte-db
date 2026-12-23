@@ -70,6 +70,7 @@ import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
+import com.yugabyte.yw.models.helpers.PlacementInfo.PlacementAZ;
 import com.yugabyte.yw.models.helpers.exporters.metrics.ScrapeConfigTargetType;
 import com.yugabyte.yw.models.helpers.provider.KubernetesInfo;
 import io.fabric8.kubernetes.api.model.Pod;
@@ -81,12 +82,15 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.Charset;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import kamon.instrumentation.play.GuiceModule;
 import org.apache.commons.io.FileUtils;
@@ -531,6 +535,92 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
 
     // TODO implement exposeAll false case
     assertEquals(getExpectedOverrides(true), overrides);
+  }
+
+  // A naming-style migration sets the naming style on the subtasks of the new releases, which get
+  // the new-style overrides although the universe is still old-style. A new release in the old
+  // one's namespace also gives its pods the old style's app label, next to the overrides' own.
+  @Test
+  @SuppressWarnings("unchecked")
+  public void testHelmInstallNamingStyleOverride() throws IOException {
+    assertFalse(defaultUniverse.getUniverseDetails().useNewHelmNamingStyle);
+    Map<String, String> kubeNamespaceConfig = new HashMap<>(config);
+    kubeNamespaceConfig.put("KUBENAMESPACE", namespace);
+    // Single AZ: the old style's namespace has no AZ suffix either, so the releases share it.
+    KubernetesCommandExecutor executor =
+        createExecutor(KubernetesCommandExecutor.CommandType.HELM_INSTALL, true);
+    executor.taskParams().newNamingStyle = true;
+    executor.run();
+    // An AZ with KUBENAMESPACE shares it too, and its overrides set podLabels.
+    executor = createExecutor(KubernetesCommandExecutor.CommandType.HELM_INSTALL, true);
+    executor.taskParams().newNamingStyle = true;
+    executor.taskParams().azCode = defaultAZ.getCode();
+    executor.taskParams().config = kubeNamespaceConfig;
+    executor.taskParams().universeOverrides =
+        Map.of("tserver", Map.of("podLabels", Map.of("team", "db")));
+    executor.run();
+    // An AZ without KUBENAMESPACE has its own old-style namespace.
+    executor = createExecutor(KubernetesCommandExecutor.CommandType.HELM_INSTALL, true);
+    executor.taskParams().newNamingStyle = true;
+    executor.taskParams().azCode = defaultAZ.getCode();
+    executor.run();
+
+    ArgumentCaptor<String> overrideFiles = ArgumentCaptor.forClass(String.class);
+    verify(kubernetesManager, times(3))
+        .helmInstall(
+            any(), any(), any(), any(), any(), any(), overrideFiles.capture(), isNull(), eq(true));
+    List<Map<String, Object>> overrides = new ArrayList<>();
+    for (String file : overrideFiles.getAllValues()) {
+      overrides.add(new Yaml().loadAs(new FileInputStream(file), Map.class));
+    }
+    Map<String, Object> expected = getExpectedOverrides(true);
+    expected.put("oldNamingStyle", false);
+    expected.put("fullnameOverride", defaultUniverse.getUniverseDetails().nodePrefix);
+    expected.put("useOldPodDisruptionBudget", false);
+    for (String server : ImmutableList.of("master", "tserver")) {
+      Map<String, Object> serverOverrides =
+          new HashMap<>((Map<String, Object>) expected.get(server));
+      serverOverrides.put("podLabels", ImmutableMap.of("app", "yb-" + server));
+      expected.put(server, serverOverrides);
+    }
+    assertEquals(expected, overrides.get(0));
+    Function<Map<String, Object>, Object> tserverLabels =
+        o -> ((Map<String, Object>) o.get("tserver")).get("podLabels");
+    assertEquals(
+        ImmutableMap.of("app", "yb-tserver", "team", "db"), tserverLabels.apply(overrides.get(1)));
+    assertNull(tserverLabels.apply(overrides.get(2)));
+  }
+
+  // A naming style migration scales a single-AZ old release to 0 masters before moving its
+  // tservers, so the release's masters come from the placement, not the replication factor.
+  @Test
+  public void testSingleAZNamingStyleOverrideTakesMastersFromPlacement() throws IOException {
+    PlacementInfo pi = new PlacementInfo();
+    PlacementInfoUtil.addPlacementZone(defaultAZ.getUuid(), pi);
+    PlacementAZ placementAZ = pi.cloudList.get(0).regionList.get(0).azList.get(0);
+    placementAZ.numNodesInAZ = 3;
+    placementAZ.replicationFactor = 0;
+    for (Boolean newNamingStyle : Arrays.asList(null, false)) {
+      KubernetesCommandExecutor executor =
+          createExecutor(KubernetesCommandExecutor.CommandType.HELM_INSTALL, pi);
+      executor.taskParams().namespace = namespace;
+      // With master addresses, the executor reads the task's placement, not the universe's.
+      executor.taskParams().masterAddresses = "yb-master-0:7100";
+      executor.taskParams().newNamingStyle = newNamingStyle;
+      executor.run();
+    }
+    ArgumentCaptor<String> overrideFiles = ArgumentCaptor.forClass(String.class);
+    verify(kubernetesManager, times(2))
+        .helmInstall(
+            any(), any(), any(), any(), any(), any(), overrideFiles.capture(), isNull(), eq(true));
+    List<Object> replicas = new ArrayList<>();
+    for (String file : overrideFiles.getAllValues()) {
+      replicas.add(new Yaml().loadAs(new FileInputStream(file), Map.class).get("replicas"));
+    }
+    assertEquals(
+        ImmutableList.of(
+            ImmutableMap.of("tserver", 3, "master", 3), ImmutableMap.of("tserver", 3, "master", 0)),
+        replicas);
   }
 
   @SuppressWarnings("unchecked")
@@ -2531,6 +2621,51 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
       assertEquals(
           Util.generateNodeUUID(defaultUniverse.getUniverseUUID(), nodeName), node.nodeUuid);
     }
+  }
+
+  // While a naming-style migration runs, POD_INFO lists the old-style and the new-style release of
+  // each AZ, so no node of either release is dropped from the universe.
+  @Test
+  public void testPodInfoBothNamingStyles() {
+    assertFalse(defaultUniverse.getUniverseDetails().useNewHelmNamingStyle);
+    String nodePrefix = defaultUniverse.getUniverseDetails().nodePrefix;
+    String namespace = "test-ns";
+    Map<String, String> azConfig = new HashMap<>(config);
+    azConfig.put("KUBECONFIG", "test-kc");
+    azConfig.put("KUBENAMESPACE", namespace);
+    defaultAZ.updateConfig(azConfig);
+    defaultAZ.save();
+    String newRelease =
+        KubernetesUtil.getHelmReleaseName(
+            false, nodePrefix, defaultUniverse.getName(), defaultAZ.getCode(), false, true);
+    String newFullName = KubernetesUtil.getHelmFullName(newRelease) + "-";
+    String podJson =
+        "{\"items\": [{\"status\": {\"startTime\": \"1234\", \"phase\": \"Running\"},"
+            + " \"spec\": {\"hostname\": \"%syb-tserver-%s0\"},"
+            + " \"metadata\": {\"namespace\": \"test-ns\"}}]}";
+    when(kubernetesManager.getPodInfos(any(), eq(nodePrefix), eq(namespace)))
+        .thenReturn(
+            TestUtils.deserialize(String.format(podJson, "", ""), PodList.class).getItems());
+    when(kubernetesManager.getPodInfos(any(), eq(newRelease), eq(namespace)))
+        .thenReturn(
+            TestUtils.deserialize(String.format(podJson, newFullName, "1-"), PodList.class)
+                .getItems());
+
+    KubernetesCommandExecutor executor =
+        createExecutor(
+            KubernetesCommandExecutor.CommandType.POD_INFO,
+            defaultUniverse.getUniverseDetails().getPrimaryCluster().placementInfo);
+    executor.taskParams().podInfoBothNamingStyles = true;
+    executor.run();
+
+    defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    assertEquals(2, defaultUniverse.getNodes().size());
+    assertEquals(
+        "yb-tserver-0.yb-tservers.test-ns.svc.cluster.local",
+        defaultUniverse.getNode("yb-tserver-0").cloudInfo.private_ip);
+    assertEquals(
+        String.format("%1$syb-tserver-1-0.%1$syb-tservers.test-ns.svc.cluster.local", newFullName),
+        defaultUniverse.getNode("yb-tserver-1-0").cloudInfo.private_ip);
   }
 
   @Test

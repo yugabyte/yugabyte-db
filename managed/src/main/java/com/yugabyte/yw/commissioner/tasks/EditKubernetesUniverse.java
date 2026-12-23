@@ -137,7 +137,7 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
   @Override
   public void validateParams(boolean isFirstTry) {
     super.validateParams(isFirstTry);
-    if (isFirstTry) {
+    if (isFirstTry && validatesEdit()) {
       // Verify the task params.
       verifyParams(UniverseOpType.EDIT);
       Universe universe = getUniverse();
@@ -149,6 +149,11 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
         }
       }
     }
+  }
+
+  /** Whether the first try checks the edit that the task params describe. */
+  protected boolean validatesEdit() {
+    return true;
   }
 
   @Override
@@ -1408,7 +1413,7 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
   }
 
   /** Records how far the master move got in the task params, for a retry to read. */
-  private void createMasterMoveStageTask(MasterMoveStage stage) {
+  protected void createMasterMoveStageTask(MasterMoveStage stage) {
     getRunnableTask()
         .addSubTaskGroup(
             getUpdateParentTaskParamsTask(
@@ -2430,7 +2435,7 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
   }
 
   // Save full move batch index for correct retryability
-  private SubTaskGroup createPersistFullMoveBatchInTaskParams(
+  protected SubTaskGroup createPersistFullMoveBatchInTaskParams(
       int index, UUID clusterUUID, ServerType serverType) {
     Consumer<TaskInfo> taskInfoConsumer =
         tf -> {
@@ -2869,7 +2874,7 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
     return task;
   }
 
-  private JsonNode taskParamsForStorage() {
+  protected JsonNode taskParamsForStorage() {
     return RedactingService.filterSecretFieldsForStorage(Json.toJson(taskParams()));
   }
 
@@ -2931,7 +2936,7 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
     TaskInfo.updateInTxn(getUserTaskUUID(), tf -> tf.setTaskParams(taskParamsForStorage()));
   }
 
-  private void createCheckNodeSafeToDeleteTasks(
+  protected void createCheckNodeSafeToDeleteTasks(
       UUID universeUUID, Set<NodeDetails> mastersToRemove, Set<NodeDetails> tserversToRemove) {
     Universe universe = Universe.getOrBadRequest(universeUUID);
     List<NodeDetails> checkNodesSafeToDelete =
