@@ -95,20 +95,6 @@ CREATE EVENT TRIGGER yb_xcluster_ddl_replication_handle_table_rewrite_trigger
   ON table_rewrite
   EXECUTE FUNCTION yb_xcluster_ddl_replication.handle_table_rewrite();
 
-/*
- * Fire the event triggers even when session_replication_role is replica.
- * Otherwise a session with that setting (a superuser or yb_db_admin) runs
- * DDLs that are not captured on the source and not blocked on the target.
- * Migration V117 applies the same change to databases created before this
- * script did it.
- */
-ALTER EVENT TRIGGER yb_xcluster_ddl_replication_handle_ddl_start_trigger ENABLE ALWAYS;
-ALTER EVENT TRIGGER yb_xcluster_ddl_replication_handle_truncate_start_trigger ENABLE ALWAYS;
-ALTER EVENT TRIGGER yb_xcluster_ddl_replication_handle_ddl_end_trigger ENABLE ALWAYS;
-ALTER EVENT TRIGGER yb_xcluster_ddl_replication_handle_truncate_end_trigger ENABLE ALWAYS;
-ALTER EVENT TRIGGER yb_xcluster_ddl_replication_handle_sql_drop_trigger ENABLE ALWAYS;
-ALTER EVENT TRIGGER yb_xcluster_ddl_replication_handle_table_rewrite_trigger ENABLE ALWAYS;
-
 /* ------------------------------------------------------------------------- */
 /* Set allowed access. */
 

@@ -228,8 +228,8 @@ All of them are `ENABLE ALWAYS`, so they also fire in sessions with
 `session_replication_role = replica`, which Postgres uses to skip triggers left
 at the default.  Without that, a superuser or `yb_db_admin` could set that role
 to run DDLs that are neither captured on the source nor blocked on the target.
-Databases where the extension was installed before the install script did this
-are switched by YSQL migration V117.
+Version 1.1 of the extension sets this; YSQL migration V117 updates databases
+that are still at 1.0.
 
 - `handle_ddl_start` fetches the replication role and caches it in a global
   for the other entry points to reuse, marks this node as the one being

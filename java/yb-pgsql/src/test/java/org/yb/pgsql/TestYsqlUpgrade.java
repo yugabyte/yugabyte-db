@@ -1001,9 +1001,8 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
   }
 
   /**
-   * V117 sets the yb_xcluster_ddl_replication extension's event triggers to ENABLE ALWAYS in
-   * databases where the extension was installed before its script did that, and leaves other event
-   * triggers alone.
+   * V117 updates the yb_xcluster_ddl_replication extension from 1.0 to 1.1, which sets its event
+   * triggers to ENABLE ALWAYS, and leaves other event triggers alone.
    */
   @Test
   public void xClusterDdlReplicationTriggersMigratedToAlways() throws Exception {
@@ -1021,18 +1020,16 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
         + " WHERE x.extname = 'yb_xcluster_ddl_replication' ORDER BY e.evtname";
     String userTriggerSql =
         "SELECT evtenabled FROM pg_event_trigger WHERE evtname = 'user_ddl_start_trigger'";
+    String extVersionSql =
+        "SELECT extversion FROM pg_extension WHERE extname = 'yb_xcluster_ddl_replication'";
 
     List<String> extTriggerNames;
     try (Connection conn = getConnectionBuilder().withDatabase(dbName).connect();
          Statement stmt = conn.createStatement()) {
-      stmt.execute("CREATE EXTENSION yb_xcluster_ddl_replication");
+      stmt.execute("CREATE EXTENSION yb_xcluster_ddl_replication VERSION '1.0'");
       extTriggerNames = getRowList(stmt, extTriggersSql)
           .stream().map(row -> row.getString(0)).collect(Collectors.toList());
       assertEquals(6, extTriggerNames.size());
-      // Turn the current install into an older one, whose triggers have the default setting.
-      for (String name : extTriggerNames) {
-        stmt.execute("ALTER EVENT TRIGGER " + name + " ENABLE");
-      }
       stmt.execute("CREATE FUNCTION user_ddl_start() RETURNS event_trigger"
           + " LANGUAGE plpgsql AS $$ BEGIN END $$");
       stmt.execute("CREATE EVENT TRIGGER user_ddl_start_trigger ON ddl_command_start"
@@ -1040,6 +1037,7 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
     }
     try (Connection conn = getConnectionBuilder().withDatabase(dbName).connect();
          Statement stmt = conn.createStatement()) {
+      assertQuery(stmt, extVersionSql, new Row("1.0"));
       assertRows(
           extTriggerNames.stream().map(name -> new Row(name, "O")).collect(Collectors.toList()),
           getRowList(stmt, extTriggersSql));
@@ -1049,6 +1047,7 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
 
     try (Connection conn = getConnectionBuilder().withDatabase(dbName).connect();
          Statement stmt = conn.createStatement()) {
+      assertQuery(stmt, extVersionSql, new Row("1.1"));
       assertRows(
           extTriggerNames.stream().map(name -> new Row(name, "A")).collect(Collectors.toList()),
           getRowList(stmt, extTriggersSql));

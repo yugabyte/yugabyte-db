@@ -1,0 +1,11 @@
+-- Update yb_xcluster_ddl_replication to version 1.1 if it is installed at 1.0.
+-- 1.1 sets the extension's event triggers to ENABLE ALWAYS. The extension's
+-- event triggers ignore DDL on the extension itself, so this is neither
+-- captured on an xCluster source nor blocked on an xCluster target.
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'yb_xcluster_ddl_replication'
+               AND extversion = '1.0') THEN
+        ALTER EXTENSION yb_xcluster_ddl_replication UPDATE TO '1.1';
+    END IF;
+END $$;
