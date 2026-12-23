@@ -15,7 +15,6 @@ import com.google.common.collect.Lists;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
-import com.yugabyte.yw.cloud.oci.OCIErrorFormatter;
 import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.DeleteBackupYb;
@@ -2003,36 +2002,9 @@ public class BackupHelper {
       // Already a clear error for the user, such as the storage refusing access.
       throw e;
     } catch (Exception e) {
-      String context = "Checking file existence on storage location failed";
-      // An OCI SDK error's own message carries boilerplate that the formatter strips.
       throw new RuntimeException(
-          OCIErrorFormatter.isOciError(e)
-              ? OCIErrorFormatter.userMessage(context, e)
-              : context + ": " + messageWithWrappedCause(e),
-          e);
+          "Checking file existence on storage location failed", e.getCause());
     }
-  }
-
-  /**
-   * The storage utils (S3, Azure, NFS) wrap the storage client's error in a plain RuntimeException
-   * whose fixed text gives no reason, so this adds the wrapped error's message. A client exception
-   * thrown as is, such as GCS's StorageException, already gives the reason, and the message of the
-   * HTTP error under it repeats that reason with the request and response.
-   */
-  private static String messageWithWrappedCause(Throwable e) {
-    String message = e.getMessage();
-    Throwable cause = e.getCause();
-    List<String> messages = new ArrayList<>();
-    if (StringUtils.isNotBlank(message)) {
-      messages.add(message);
-    }
-    if (e.getClass() == RuntimeException.class
-        && cause != null
-        && StringUtils.isNotBlank(cause.getMessage())
-        && !StringUtils.contains(message, cause.getMessage())) {
-      messages.add(cause.getMessage());
-    }
-    return messages.isEmpty() ? e.getClass().getSimpleName() : String.join(": ", messages);
   }
 
   /**

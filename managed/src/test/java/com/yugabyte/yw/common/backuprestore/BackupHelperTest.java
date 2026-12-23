@@ -21,9 +21,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 
-import com.google.cloud.storage.StorageException;
 import com.google.protobuf.ByteString;
-import com.oracle.bmc.model.BmcException;
 import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.AWSUtil;
@@ -1725,112 +1723,6 @@ public class BackupHelperTest extends FakeDBApplication {
             .startsWith(
                 "Parse error for success marker files: Error parsing success marker string."));
     assertTrue(e.getCause() instanceof PlatformServiceException);
-  }
-
-  @Test
-  public void testCheckFileExistsOnBackupLocationErrorGivesReason() {
-    CustomerConfig config = ModelFactory.createS3StorageConfig(testCustomer, "test_S3_no_access");
-    // AWSUtil wraps the storage client's error under fixed text.
-    RuntimeException wrapped =
-        new RuntimeException(
-            "Error checking files on locations", new RuntimeException("Connection reset"));
-    when(mockAWSUtil.checkFileExists(any(), any(), anyString(), any(UUID.class), anyBoolean()))
-        .thenThrow(wrapped);
-
-    RuntimeException e =
-        assertThrows(
-            RuntimeException.class,
-            () ->
-                spyBackupHelper.checkFileExistsOnBackupLocation(
-                    config,
-                    Collections.singleton("s3://foo/univ-000/backup-000"),
-                    testUniverse.getUniverseUUID(),
-                    YbcBackupUtil.YBC_SUCCESS_MARKER_FILE_NAME,
-                    true));
-    assertEquals(
-        "Checking file existence on storage location failed: Error checking files on locations:"
-            + " Connection reset",
-        e.getMessage());
-    assertEquals(wrapped, e.getCause());
-  }
-
-  @Test
-  public void testCheckFileExistsOnBackupLocationOciErrorIsShortened() {
-    CustomerConfig config = ModelFactory.createS3StorageConfig(testCustomer, "test_S3_oci_error");
-    // OCIUtil wraps the SDK error under fixed text, and the SDK error's own message carries a
-    // timestamp, client version and request URL.
-    RuntimeException wrapped =
-        new RuntimeException(
-            "Error checking files on OCI locations",
-            new BmcException(503, "ServiceUnavailable", "Busy.", "req-id"));
-    when(mockAWSUtil.checkFileExists(any(), any(), anyString(), any(UUID.class), anyBoolean()))
-        .thenThrow(wrapped);
-
-    RuntimeException e =
-        assertThrows(
-            RuntimeException.class,
-            () ->
-                spyBackupHelper.checkFileExistsOnBackupLocation(
-                    config,
-                    Collections.singleton("s3://foo/univ-000/backup-000"),
-                    testUniverse.getUniverseUUID(),
-                    YbcBackupUtil.YBC_SUCCESS_MARKER_FILE_NAME,
-                    true));
-    assertEquals(
-        "Checking file existence on storage location failed: Error checking files on OCI"
-            + " locations: OCI request failed: Busy. (503 ServiceUnavailable). OCI request ID:"
-            + " req-id",
-        e.getMessage());
-  }
-
-  @Test
-  public void testCheckFileExistsOnBackupLocationClientErrorUsedAsIs() {
-    CustomerConfig config = ModelFactory.createS3StorageConfig(testCustomer, "test_S3_gcs_error");
-    // GCPUtil rethrows the client's StorageException as is. The HTTP error under it repeats the
-    // reason with the request and response.
-    StorageException clientError =
-        new StorageException(
-            403,
-            "Caller does not have storage.objects.list access",
-            new RuntimeException("403 Forbidden\nGET https://storage.example.com/b/bucket/o"));
-    when(mockAWSUtil.checkFileExists(any(), any(), anyString(), any(UUID.class), anyBoolean()))
-        .thenThrow(clientError);
-
-    RuntimeException e =
-        assertThrows(
-            RuntimeException.class,
-            () ->
-                spyBackupHelper.checkFileExistsOnBackupLocation(
-                    config,
-                    Collections.singleton("s3://foo/univ-000/backup-000"),
-                    testUniverse.getUniverseUUID(),
-                    YbcBackupUtil.YBC_SUCCESS_MARKER_FILE_NAME,
-                    true));
-    assertEquals(
-        "Checking file existence on storage location failed: Caller does not have"
-            + " storage.objects.list access",
-        e.getMessage());
-  }
-
-  @Test
-  public void testCheckFileExistsOnBackupLocationErrorWithoutMessage() {
-    CustomerConfig config = ModelFactory.createS3StorageConfig(testCustomer, "test_S3_no_message");
-    when(mockAWSUtil.checkFileExists(any(), any(), anyString(), any(UUID.class), anyBoolean()))
-        .thenThrow(new IllegalStateException());
-
-    RuntimeException e =
-        assertThrows(
-            RuntimeException.class,
-            () ->
-                spyBackupHelper.checkFileExistsOnBackupLocation(
-                    config,
-                    Collections.singleton("s3://foo/univ-000/backup-000"),
-                    testUniverse.getUniverseUUID(),
-                    YbcBackupUtil.YBC_SUCCESS_MARKER_FILE_NAME,
-                    true));
-    assertEquals(
-        "Checking file existence on storage location failed: IllegalStateException",
-        e.getMessage());
   }
 
   /**
