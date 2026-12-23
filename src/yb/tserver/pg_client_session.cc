@@ -166,6 +166,12 @@ DEFINE_test_flag(bool, force_initial_region_local, false,
 DEFINE_test_flag(bool, fail_create_table_rpc, false,
     "Fail all create table requests received at PgClientSession layer.");
 
+DEFINE_test_flag(bool, pause_session_lock_before_acquire, false,
+    "Pause before acquiring session object lock.");
+
+DEFINE_test_flag(bool, fail_session_lock_release, false,
+    "Fail session object lock release requests without releasing anything.");
+
 DEFINE_test_flag(bool, pause_session_lock_before_release, false,
     "Pause before releasing session object lock.");
 
@@ -3392,6 +3398,7 @@ class PgClientSession::Impl {
     auto* background_session_data = &GetSessionData(PgClientSessionKind::kPgSession);
     SubTransactionId active_subtxn_id;
     if (data->req.is_session_lock()) {
+      TEST_PAUSE_IF_FLAG(TEST_pause_session_lock_before_acquire);
       std::swap(primary_session_data, background_session_data);
       primary_session_kind = PgClientSessionKind::kPgSession;
       const auto& pg_session_data = VERIFY_RESULT_REF(BeginPgSessionLevelTxnIfNecessary(
@@ -3522,6 +3529,14 @@ class PgClientSession::Impl {
     // force the backend to FATAL, thus freeing all object locks associated with it.
     TEST_PAUSE_IF_FLAG(TEST_pause_session_lock_before_release);
     VLOG_WITH_FUNC(1) << req.ShortDebugString();
+    SCHECK(
+        !FLAGS_TEST_fail_session_lock_release, InvalidArgument,
+        "Failed due to TEST_fail_session_lock_release");
+    if (req.release_all() && !subtxn_with_session_object_locks_) {
+      // The backend releases all locks after any failed acquire, including one that failed before
+      // it got here, and retries a release whose response it missed.
+      return Status::OK();
+    }
     const auto kind = PgClientSessionKind::kPgSession;
     auto* session_data = &GetSessionData(kind);
     RSTATUS_DCHECK(
@@ -3541,7 +3556,6 @@ class PgClientSession::Impl {
     if (req.release_all()) {
       // All session object locks as part of a phased DDLs are tagged to the same subtxn id.
       // When releasing all of them, abort the subtxn and bump up the active subtxn id.
-      subtxn_with_session_object_locks_.reset();
       RETURN_NOT_OK(session_data->transaction->RollbackToSubTransaction(
           subtxn_id, context->GetClientDeadline()));
       const auto new_subtxn_id = session_data->transaction->IncrementAndGetSubTransactionId();
@@ -3567,6 +3581,10 @@ class PgClientSession::Impl {
     ReleaseWithRetriesGlobal(
         client_, ts_lock_manager(), txn_meta_res->transaction_id,
         subtxn_id, release_req);
+    if (req.release_all()) {
+      // Not earlier: if a step above fails, a retry must not find that there is nothing to release.
+      subtxn_with_session_object_locks_.reset();
+    }
     TEST_PAUSE_IF_FLAG(TEST_pause_session_lock_after_release);
     // Release control to the pg backend, and let the release continue in async mode.
     return Status::OK();

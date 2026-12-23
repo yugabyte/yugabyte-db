@@ -5543,6 +5543,114 @@ TEST_F_EX(
   ASSERT_EQ(num_locks, 3);
 }
 
+// After CREATE INDEX CONCURRENTLY fails, no session object lock it requested may stay held: a
+// conflicting DDL has to get through even if the connection stays open.
+class PgObjectLocksSessionLockCleanupTest : public PgObjectLocksWithConcurrentDdl {
+ protected:
+  void SetUp() override {
+    PgObjectLocksWithConcurrentDdl::SetUp();
+    ts_ = cluster_->tablet_server(0);
+    index_conn_.emplace(ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts_)));
+    other_conn_.emplace(ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts_)));
+    ASSERT_OK(index_conn_->Execute("CREATE TABLE test(k INT PRIMARY KEY, v INT)"));
+    index_pid_ = ASSERT_RESULT(index_conn_->FetchRow<int32_t>("SELECT pg_backend_pid()"));
+  }
+
+  std::future<Status> StartCreateIndex() {
+    return std::async(std::launch::async, [this] {
+      return index_conn_->Execute("CREATE INDEX CONCURRENTLY test_idx ON test(v)");
+    });
+  }
+
+  Status CancelCreateIndex() {
+    return ResultToStatus(other_conn_->FetchFormat("SELECT pg_cancel_backend($0)", index_pid_));
+  }
+
+  Status RunConflictingDdl(MonoDelta lock_timeout) {
+    RETURN_NOT_OK(other_conn_->ExecuteFormat(
+        "SET lock_timeout = '$0ms'", lock_timeout.ToMilliseconds()));
+    return other_conn_->Execute("ALTER TABLE test ADD COLUMN v2 INT");
+  }
+
+  Status CheckIndexConnStillOpen() {
+    const auto pid = VERIFY_RESULT(index_conn_->FetchRow<int32_t>("SELECT pg_backend_pid()"));
+    SCHECK_EQ(pid, index_pid_, IllegalState, "Connection was replaced");
+    return Status::OK();
+  }
+
+  const MonoDelta kLogTimeout = 30s * kTimeMultiplier;
+  const MonoDelta kDdlTimeout = 15s * kTimeMultiplier;
+
+  ExternalTabletServer* ts_ = nullptr;
+  std::optional<PGConn> index_conn_;
+  std::optional<PGConn> other_conn_;
+  int32_t index_pid_ = 0;
+};
+
+TEST_F_EX(
+    PgObjectLocksTest, SessionLockReleasedAfterCancelDuringAcquire,
+    PgObjectLocksSessionLockCleanupTest) {
+  ASSERT_OK(cluster_->SetFlag(ts_, "TEST_pause_session_lock_before_acquire", "true"));
+  LogWaiter log_waiter(ts_, "Pausing due to flag TEST_pause_session_lock_before_acquire");
+  auto create_index = StartCreateIndex();
+  ASSERT_OK(log_waiter.WaitFor(kLogTimeout));
+
+  ASSERT_OK(CancelCreateIndex());
+  ASSERT_OK(cluster_->SetFlag(ts_, "TEST_pause_session_lock_before_acquire", "false"));
+  ASSERT_NOK_STR_CONTAINS(create_index.get(), "canceling statement due to user request");
+
+  ASSERT_OK(RunConflictingDdl(kDdlTimeout));
+  ASSERT_OK(CheckIndexConnStillOpen());
+}
+
+TEST_F_EX(
+    PgObjectLocksTest, SessionLockReleasedAfterAcquireTimeout,
+    PgObjectLocksSessionLockCleanupTest) {
+  ASSERT_OK(index_conn_->ExecuteFormat("SET lock_timeout = '$0s'", 5 * kTimeMultiplier));
+  ASSERT_OK(cluster_->SetFlag(ts_, "TEST_pause_session_lock_before_acquire", "true"));
+  LogWaiter pause_waiter(ts_, "Pausing due to flag TEST_pause_session_lock_before_acquire");
+  auto create_index = StartCreateIndex();
+  ASSERT_OK(pause_waiter.WaitFor(kLogTimeout));
+
+  // Let the master grant the session lock, and hold its request to the tserver until after the
+  // backend gave up on it.
+  LogWaiter block_waiter(ts_, "Blocking acquire request to simulate out-of-order requests");
+  ASSERT_OK(cluster_->SetFlag(ts_, "TEST_block_acquires_to_simulate_out_of_order", "true"));
+  ASSERT_OK(cluster_->SetFlag(ts_, "TEST_pause_session_lock_before_acquire", "false"));
+  ASSERT_OK(block_waiter.WaitFor(kLogTimeout));
+  ASSERT_NOK_STR_CONTAINS(create_index.get(), "canceling statement due to lock timeout");
+  ASSERT_OK(cluster_->SetFlag(ts_, "TEST_release_blocked_acquires_to_simulate_out_of_order",
+                              "true"));
+  ASSERT_OK(cluster_->SetFlag(ts_, "TEST_block_acquires_to_simulate_out_of_order", "false"));
+
+  ASSERT_OK(RunConflictingDdl(kDdlTimeout));
+  ASSERT_OK(CheckIndexConnStillOpen());
+}
+
+// If the release itself fails, the connection has to close, as nothing else frees the locks.
+TEST_F_EX(
+    PgObjectLocksTest, ConnectionClosedWhenSessionLockReleaseFails,
+    PgObjectLocksSessionLockCleanupTest) {
+  auto writer = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts_));
+  ASSERT_OK(writer.StartTransaction(IsolationLevel::READ_COMMITTED));
+  ASSERT_OK(writer.Execute("INSERT INTO test VALUES (1, 1)"));
+
+  // CREATE INDEX holds its session lock while it waits for the writer.
+  ASSERT_OK(cluster_->SetFlag(ts_, "vmodule", "pg_client_session=1"));
+  LogWaiter log_waiter(ts_, "DoWaitForLockersMultiple");
+  auto create_index = StartCreateIndex();
+  ASSERT_OK(log_waiter.WaitFor(kLogTimeout));
+
+  ASSERT_OK(cluster_->SetFlag(ts_, "TEST_fail_session_lock_release", "true"));
+  ASSERT_OK(CancelCreateIndex());
+  ASSERT_OK(writer.CommitTransaction());
+  ASSERT_NOK(create_index.get());
+
+  // The tserver frees the locks once it notices that the backend is gone.
+  ASSERT_OK(RunConflictingDdl(60s * kTimeMultiplier));
+  ASSERT_NOK(CheckIndexConnStillOpen());
+}
+
 // Assert that REFRESH MATERIALIZED VIEW when run in concurrent to CREATE INDEX CONCURRENTLY
 // on the same mv relation gets blocked and doesn't progress until the create index commits
 // the internal transaction in phase 3. Regression test to catch a bug where refresh mv
