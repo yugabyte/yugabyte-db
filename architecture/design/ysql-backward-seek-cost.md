@@ -246,10 +246,15 @@ not the extra time of the seek alone.
 
 ### A constant for each seek
 
-The two quantities a formula could use do not work. The index size does not
-drive the extra time. The SST file count does, but the planner has no file
-count: the seek cost uses the constant `YB_DEFAULT_NUM_SST_FILES_PER_TABLE` of
-3 for every index, so a term in the file count would be a constant as well.
+The model costs a prev as a multiple of the iterator step of a next
+(`yb_prev_cost_factor`). The matching form for a backward seek would be a
+multiple of the seek cost, and the measurements do not support it. The seek
+cost grows with the logarithm of the index rows, by 22% from 100,000 rows to
+10,000,000, and the extra time of a backward seek does not follow the index
+size. The seek cost also multiplies by the SST file count, which the extra time
+does follow, but the planner has no file count: the seek cost uses the constant
+`YB_DEFAULT_NUM_SST_FILES_PER_TABLE` of 3 for every index, so a multiple would
+not follow the file count either.
 
 ### No single value fits
 
