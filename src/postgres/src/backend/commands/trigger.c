@@ -3364,13 +3364,7 @@ ExecBSTruncateTriggers(EState *estate, ResultRelInfo *relinfo)
 	int			i;
 	TriggerData LocTriggerData = {0};
 
-	/*
-	 * YB: On an xCluster automatic-mode target, the TRUNCATE is a replay, and
-	 * whatever its triggers wrote on the source arrives through replication.
-	 * Running them here would make writes that only the target has.
-	 * Replication applies writes without firing triggers, so this skips ENABLE
-	 * ALWAYS and ENABLE REPLICA triggers as well.
-	 */
+	/* YB: The triggers ran on the xCluster source; skip them on the target. */
 	if (yb_xcluster_automatic_mode_target_ddl)
 		return;
 
