@@ -31,7 +31,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
-import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.UUID;
 import org.junit.Test;
@@ -116,11 +115,13 @@ public class UniverseDefinitionTaskParamsTest extends FakeDBApplication {
 
     multicloud.validate(false, false, false, false, Set.of(node(UUID.randomUUID(), "m5.large")));
 
-    assertThrows(
-        NoSuchElementException.class,
-        () ->
-            multicloud.validate(
-                false, false, false, false, Set.of(node(multicloud.uuid, "m5.large"))));
+    PlatformServiceException zoneEx =
+        assertThrows(
+            PlatformServiceException.class,
+            () ->
+                multicloud.validate(
+                    false, false, false, false, Set.of(node(multicloud.uuid, "m5.large"))));
+    assertTrue(zoneEx.getMessage().contains("is not in the placement"));
   }
 
   @Test
