@@ -64,6 +64,7 @@
 #include "yb/master/table_index.h"
 #include "yb/rocksdb/rocksdb_fwd.h"
 
+#include "yb/util/absl_mutex.h"
 #include "yb/util/async_task_util.h"
 #include "yb/util/debug/lock_debug.h"
 #include "yb/util/flags/flags_callback.h"
@@ -1173,13 +1174,25 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
     // Set the current committed config.
   Status GetCurrentConfig(consensus::ConsensusStatePB *cpb) const override;
 
+  // Returns the committed_op_index of the sys catalog's committed config. Does not take the Raft
+  // state lock.
+  Result<int64_t> GetCommittedConfigIndex() const;
+
   // Return OK if this CatalogManager is a leader in a consensus configuration and if
   // the required leader state (metadata for tables and tablets) has
   // been successfully loaded into memory. CatalogManager must be
   // initialized before calling this method.
   Status CheckIsLeaderAndReady() const override;
 
-  Status IsEpochValid(const LeaderEpoch& epoch) const;
+  // Returns OK if the catalog manager is running and not in shell mode, the sys catalog tablet
+  // peer's consensus is available, this master's role in the active Raft config is LEADER, and its
+  // current term equals leader_ready_term_. Takes neither the Raft state lock nor state_lock_.
+  //
+  // Precondition: the caller holds a ScopedLeaderSharedLock that passed (IsInitializedAndIsLeader()
+  // returned true). Under such a lock this is equivalent to CheckIsLeaderAndReady.
+  Status CheckLeaderRoleAndReadyTerm() const REQUIRES_SHARED(leader_mutex_);
+
+  Status IsEpochValid(const LeaderEpoch& epoch) const override;
 
   auto GetValidateEpochFunc() const {
     return std::bind(&CatalogManager::IsEpochValid, this, std::placeholders::_1);
@@ -1344,6 +1357,9 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   void AssertLeaderLockAcquiredForWriting() const {
     leader_mutex_.AssertAcquiredForWriting();
   }
+
+  // For thread safety annotations outside this class.
+  const RWMutex& leader_mutex() const RETURN_CAPABILITY(leader_mutex_) { return leader_mutex_; }
 
   std::string GenerateId() override { return GenerateId(std::nullopt); }
 
@@ -1732,12 +1748,14 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const ReleaseReplicationSlotRequestPB* req, ReleaseReplicationSlotResponsePB* resp,
       rpc::RpcContext* rpc);
 
-  // Adds the tables a publication newly covers to the CDCSDK streams bound to that
-  // publication. Issued by a PG backend from ALTER PUBLICATION ... ADD TABLE / SET TABLE while the
-  // DDL is still uncommitted. A non-OK return aborts the DDL.
-  Status AlterPublicationAddTables(
-      const AlterPublicationAddTablesRequestPB* req, AlterPublicationAddTablesResponsePB* resp,
-      rpc::RpcContext* rpc, const LeaderEpoch& epoch);
+  // Records an ALTER PUBLICATION ... ADD / DROP / SET TABLE for the CDCSDK streams bound to that
+  // publication. Issued by a PG backend while the DDL is still uncommitted. The added tables are
+  // set up in those streams right away; the dropped tables are acted on only once the DDL commits
+  // (see ResolvePublicationDdlState). A non-OK return aborts the DDL.
+  Status AlterPublicationModifyTables(
+      const AlterPublicationModifyTablesRequestPB* req,
+      AlterPublicationModifyTablesResponsePB* resp, rpc::RpcContext* rpc,
+      const LeaderEpoch& epoch);
 
   // Query if Bootstrapping is required for a CDC stream (e.g. Are we missing logs).
   Status IsBootstrapRequired(
@@ -1820,9 +1838,13 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // Find all CDCSDK streams which do not have metadata for the newly added tables.
   Status FindCDCSDKStreamsForAddedTables(TableStreamIdsMap* table_to_unprocessed_streams_map);
 
-  // Background task that undoes every ABORTED publication DDL record, then deletes it.
   Status CleanUpAbortedPublicationDdlStates(const LeaderEpoch& epoch)
       EXCLUDES(ddl_txn_verifier_mutex_);
+
+  // Run by the CDC background task, once per
+  // cdcsdk_publication_dropped_tables_cleanup_interval_secs. Cleans up the tables dropped from a
+  // publication from the replication slots bound to it.
+  Status CleanUpPublicationDroppedTables(const LeaderEpoch& epoch) EXCLUDES(mutex_);
 
   // Find all CDCSDK streams that contain non eligible tables like indexes, mat views etc. in
   // their metadata.
@@ -2082,10 +2104,11 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   Status CreateCdcStateTableIfNotFound(const LeaderEpoch& epoch) EXCLUDES(mutex_);
 
-  // Create a new XRepl stream, start mutation and add it to cdc_stream_map_.
-  // Caller is responsible for writing the stream to sys_catalog followed by CommitMutation.
-  // or calling ReleaseAbandonedXReplStream to release the unused stream.
-  Result<scoped_refptr<CDCStreamInfo>> InitNewXReplStream() EXCLUDES(mutex_);
+  // Create new XRepl streams, start their mutations in StreamId order and add them to
+  // cdc_stream_map_. The streams are returned in StreamId order.
+  // Caller is responsible for writing the streams to sys_catalog followed by CommitMutation.
+  // or calling ReleaseAbandonedXReplStream to release the unused streams.
+  std::vector<scoped_refptr<CDCStreamInfo>> InitNewXReplStreams(size_t count) EXCLUDES(mutex_);
   void ReleaseAbandonedXReplStream(const xrepl::StreamId& stream_id) EXCLUDES(mutex_);
 
   Status BackfillMetadataForXRepl(const TableInfoPtr& table_info, const LeaderEpoch& epoch);
@@ -2248,10 +2271,10 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   // This method is submitted to 'leader_initialization_pool_' by
   // ElectedAsLeaderCb above. It:
-  // 1) Acquired 'lock_'
+  // 1) Acquired 'mutex_'
   // 2) Runs the various Visitors defined below
-  // 3) Releases 'lock_' and if successful, updates 'leader_ready_term_'
-  // to true (under state_lock_).
+  // 3) Releases 'mutex_' and, if successful, sets 'leader_ready_term_' to the loaded term
+  //    while still holding leader_mutex_ exclusively.
   void LoadSysCatalogDataTask();
 
   // This method checks that resource such as keyspace is available for GrantRevokePermission
@@ -2768,7 +2791,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // easy to make a "gettable set".
 
   // Lock protecting the various in memory storage structures.
-  using MutexType = rw_spinlock;
+  using MutexType = CatalogManagerMutexType;
   using SharedLock = NonRecursiveSharedLock<MutexType>;
   using UniqueLock = yb::UniqueLock<MutexType>;
   using LockGuard = std::lock_guard<MutexType>;
@@ -2911,9 +2934,11 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
     kClosing
   };
 
-  // Lock protecting state_, leader_ready_term_
+  // Lock protecting state_. Writers of state_ hold it; GetStateLockFree() reads without it.
   mutable simple_spinlock state_lock_;
-  State state_ GUARDED_BY(state_lock_);
+  std::atomic<State> state_ GUARDED_BY(state_lock_);
+
+  State GetStateLockFree() const NO_THREAD_SAFETY_ANALYSIS { return state_.load(); }
 
   // Used to defer Master<->TabletServer work from reactor threads onto a thread where
   // blocking behavior is permissible.
@@ -2932,6 +2957,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // data structures. This is used to "fence" client and tablet server requests
   // that depend on the in-memory state until this master can respond
   // correctly.
+  // Written only with leader_mutex_ held exclusively, so it does not change while a
+  // ScopedLeaderSharedLock is held. Not reset when leadership is lost.
   std::atomic<int64_t> leader_ready_term_ = -1;
 
   // See catalog_loaded_term().
@@ -3444,30 +3471,38 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const CDCStreamInfoPtr& stream, const std::vector<TableId>& table_ids, rpc::RpcContext* rpc,
       const LeaderEpoch& epoch, UseAlterTableThrottler use_throttler);
 
-  // Undoes the work done by SetupTablesAdditionInPublication.
+  // Rolls back one ABORTED publication DDL: takes the tables it added out of each stream, deletes
+  // their cdc_state rows, then deletes the record. Its dropped tables need nothing: nothing is done
+  // for them before the commit.
+  Status RollbackForAbortedPublicationDdlState(
+      const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, const LeaderEpoch& epoch);
+
+  // Rolls back the work done by SetupTablesAdditionInPublication.
   Status RollbackTablesAdditionInPublication(
       const CDCStreamInfoPtr& stream, const std::vector<TableId>& table_ids,
       const LeaderEpoch& epoch);
 
   // Marks the record (SysCdcsdkPublicationDdlStateEntryPB) ABORTED, which is all a failing
-  // publication DDL has to do. The undo itself is left to CleanUpAbortedPublicationDdlStates. If
-  // the sys catalog write fails, the record is still ABORTED in memory and the error is returned.
+  // publication DDL has to do. The rollback itself is left to CleanUpAbortedPublicationDdlStates.
+  // If the sys catalog write fails, the record is still ABORTED in memory and the error is
+  // returned.
   Status MarkPublicationDdlStateAborted(
       const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, const LeaderEpoch& epoch);
 
-  // The AlterPublicationAddTables RPC's last step to change the state from IN_PROGRESS ->
+  // The AlterPublicationModifyTables RPC's last step to change the state from IN_PROGRESS ->
   // AWAITING_COMMIT for the persisted SysCdcsdkPublicationDdlStateEntryPB record. Fails if the
   // transaction was reported aborted in the meantime, which sends the RPC down its failure path
   // instead.
   Status MarkPublicationDdlStateAwaitingCommit(
       const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, const LeaderEpoch& epoch);
 
-  // Checks whether an AlterPublicationAddTables request from the transaction that owns
+  // Checks whether an AlterPublicationModifyTables request from the transaction that owns
   // 'existing_ddl_record' is a resend of a call that already finished its work. Returns OK if so,
   // and an error otherwise.
   static Status CheckIfPublicationDdlRequestIsResendOfCompletedDdl(
       const CdcsdkPublicationDdlStateInfo& existing_ddl_record,
-      const std::vector<TableId>& tables_to_add, const std::string& publication_name);
+      const std::vector<TableId>& tables_to_add, const std::vector<TableId>& tables_to_drop,
+      const std::string& publication_name);
 
   // Whether a publication DDL record of 'txn_id' still exists, i.e. the master is not done with it.
   bool HasPublicationDdlState(const TransactionId& txn_id) const
@@ -3479,9 +3514,14 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const TransactionId& txn_id, bool committed, const LeaderEpoch& epoch)
       EXCLUDES(ddl_txn_verifier_mutex_);
 
-  // Applies the DDL's outcome to one record: an AWAITING_COMMIT record is deleted (on commit) or
-  // marked ABORTED; an IN_PROGRESS one only learns of an abort, for its RPC to act on, unless its
-  // RPC was lost with an earlier leader, in which case it is marked ABORTED.
+  // Applies the DDL's outcome to one record. On commit, an AWAITING_COMMIT record is deleted after
+  // its added tables get the time they were added to the publication and its dropped tables get a
+  // pending cleanup in the streams bound to it; on abort, it is marked ABORTED. An IN_PROGRESS one
+  // only learns of an abort, for its RPC to act on, unless its RPC was lost with an earlier leader,
+  // in which case it is marked ABORTED.
+  // Returns TryAgain, and changes nothing, while the other caller is applying the outcome. The
+  // callers are the commit/abort report and the verification task (see
+  // CdcsdkPublicationDdlStateInfo::TryStartResolvingTxnOutcome).
   Status ResolvePublicationDdlState(
       const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, bool committed,
       const LeaderEpoch& epoch);
@@ -3496,6 +3536,40 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   Status DeletePublicationDdlState(
       const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, const LeaderEpoch& epoch)
       EXCLUDES(ddl_txn_verifier_mutex_);
+
+  // Called when a publication DDL that added tables commits. Saves the time on each table when it
+  // was added to the publication, skipping tables dropped since. Does nothing when no replication
+  // slot is bound to the publication. Safe to call again for the same DDL.
+  Status SetTimeTablesLastAddedToPublication(
+      const CdcsdkPublicationDdlStateInfo& state, const LeaderEpoch& epoch) EXCLUDES(mutex_);
+
+  // Called when a publication DDL that dropped tables commits. In each active stream bound to the
+  // publication, saves a pending cleanup for every dropped table the stream holds, with a time at
+  // or after the DDL's commit. Safe to call again for the same DDL.
+  Status ScheduleCleanupOfPublicationDroppedTables(
+      const CdcsdkPublicationDdlStateInfo& state, const LeaderEpoch& epoch) EXCLUDES(mutex_);
+
+  // Pending cleanups of tables dropped from a publication: table id -> drop time.
+  using PublicationDroppedTablesCandidates = std::vector<std::pair<TableId, uint64_t>>;
+
+  // The time up to which the slot of 'stream_id' has seen the changes to its publication.
+  Result<HybridTime> GetTimeSlotIsPastPublicationChanges(
+      const xrepl::StreamId& stream_id, bool detects_publication_changes_from_catalog);
+
+  // For each given stream bound to 'publication_name', cleans up the given tables dropped from the
+  // publication that the stream's slot no longer reads. Called with the publication locked by an
+  // in-memory record.
+  Status CleanUpPublicationDroppedTablesFromStreams(
+      const std::string& publication_name,
+      std::vector<std::pair<CDCStreamInfoPtr, PublicationDroppedTablesCandidates>>
+          streams_with_ready_candidates,
+      const LeaderEpoch& epoch) EXCLUDES(mutex_);
+
+  // For each given stream, deletes from its metadata the record that each given table, dropped from
+  // its publication, is waiting to be cleaned up from it.
+  Status DeletePendingCleanupOfPublicationDroppedTables(
+      std::vector<std::pair<CDCStreamInfoPtr, PublicationDroppedTablesCandidates>> pending_cleanups,
+      const LeaderEpoch& epoch);
 
   // Helper for SetAllCDCSDKRetentionBarriers: flushes one accumulated batch of TableInfo
   // entries by pre-counting tablets, building an AlterTableBatchTracker, dispatching one
@@ -3747,6 +3821,13 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const std::unordered_set<TableId>& tables_in_stream_metadata,
       const TableInfoPtr& table_to_be_removed);
 
+  // The cdc_state entries of 'stream_id' that RemoveTabletEntriesInCDCState deletes for
+  // 'table_to_be_removed'.
+  Result<std::vector<cdc::CDCStateTableKey>> GetCDCStateEntriesToDeleteForTable(
+      const xrepl::StreamId& stream_id,
+      const std::unordered_set<TableId>& tables_in_stream_metadata,
+      const TableInfoPtr& table_to_be_removed);
+
   // Scans all the entries in cdc_state table. Deletes the entry if the table of the entry's tablet
   // is not present in qualified table list of the stream.
   Result<std::vector<cdc::CDCStateTableKey>> SyncCDCStateTableEntries(
@@ -3805,6 +3886,10 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   std::unordered_map<CdcsdkPublicationId, int> cdcsdk_publications_with_slot_creation_
       GUARDED_BY(mutex_);
 
+  // Start of the last pass of CleanUpPublicationDroppedTables. Only the CDC background task
+  // uses it.
+  CoarseTimePoint publication_dropped_tables_cleanup_last_pass_time_;
+
   struct YsqlDdlTransactionState {
     // Indicates whether the transaction is committed or aborted or unknown.
     TxnState txn_state;
@@ -3860,7 +3945,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       GUARDED_BY(ddl_txn_verifier_mutex_);
 
   // Publication DDLs whose outcome the master is still acting on. An entry blocks other DDLs on
-  // its publication and the creation of slots bound to it. AlterPublicationAddTables and slot
+  // its publication and the creation of slots bound to it. The cleanup of tables dropped from a
+  // publication also adds an in-memory entry while it runs. AlterPublicationModifyTables and slot
   // creation also read mutex_-guarded state with it, so they take ddl_txn_verifier_mutex_ while
   // holding mutex_. Take no other lock while holding ddl_txn_verifier_mutex_ for this map.
   std::unordered_map<CdcsdkPublicationId, std::shared_ptr<CdcsdkPublicationDdlStateInfo>>

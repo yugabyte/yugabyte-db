@@ -308,11 +308,15 @@ func PreUpgrade(version string) error {
 
 }
 
-// PostUpgrade will update the active install symlink and remove old versions if needed
+// PostUpgrade updates the active symlink and data version file, and removes old versions if needed
 func PostUpgrade() {
 	if err := SetActiveInstallSymlink(); err != nil {
 		log.Warn("Error setting active symlink. " +
 			"Upgrade has completed but backups with version metadata may be affected.")
+	}
+	if err := CheckOrCreateDataVersionFile(); err != nil {
+		log.Warn(fmt.Sprintf("Upgrade has completed but recording version %s in %s failed: %s",
+			Version, DataVersionFile(), err.Error()))
 	}
 	PrunePastInstalls()
 }

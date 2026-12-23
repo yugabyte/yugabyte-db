@@ -1588,6 +1588,45 @@ public class GFlagsUtil {
   }
 
   /**
+   * Replaces the gflags of each cluster the universe already has with its stored gflags. Only the
+   * gflags and resize APIs apply gflags to the nodes; any other API that stored request gflags
+   * would leave YBA's record out of step with the nodes, or apply them only to the nodes it
+   * touches. Clusters not stored yet, such as a read replica being added, keep the request's
+   * gflags.
+   */
+  public static void keepStoredGFlags(List<Cluster> clusters, Universe universe) {
+    if (clusters == null || universe == null || universe.getUniverseDetails() == null) {
+      return;
+    }
+    for (Cluster cluster : clusters) {
+      Cluster stored = universe.getUniverseDetails().getClusterByUuid(cluster.uuid);
+      if (cluster.userIntent == null
+          || stored == null
+          || stored.userIntent == null
+          || cluster == stored) {
+        continue;
+      }
+      UserIntent src = stored.userIntent;
+      UserIntent dst = cluster.userIntent;
+      if (!Objects.equals(
+              MapUtils.emptyIfNull(dst.masterGFlags), MapUtils.emptyIfNull(src.masterGFlags))
+          || !Objects.equals(
+              MapUtils.emptyIfNull(dst.tserverGFlags), MapUtils.emptyIfNull(src.tserverGFlags))
+          || !Objects.equals(dst.specificGFlags, src.specificGFlags)) {
+        // No values: they may be secrets.
+        log.warn(
+            "Ignoring gflags in the request for cluster {} of universe {}: change gflags through"
+                + " the gflags upgrade API",
+            cluster.uuid,
+            universe.getUniverseUUID());
+      }
+      dst.masterGFlags = src.masterGFlags == null ? null : new HashMap<>(src.masterGFlags);
+      dst.tserverGFlags = src.tserverGFlags == null ? null : new HashMap<>(src.tserverGFlags);
+      dst.specificGFlags = src.specificGFlags == null ? null : src.specificGFlags.clone();
+    }
+  }
+
+  /**
    * Kubernetes helm overrides carry gflags too (gflags.master and gflags.tserver in the values) and
    * are merged over the gflags YBA generates, so they could inject gflag lines or, on a FIPS
    * universe, turn the FIPS gflag off where the gflags API refuses to.
@@ -2832,13 +2871,14 @@ public class GFlagsUtil {
         .lines()
         .forEach(
             line -> {
-              String[] split = line.split("#"); // to ignore comments.
-              String[] split2 = split[0].split("=");
-              if (!split2[0].trim().startsWith("--")) {
+              // Only a line starting with "--" holds a flag, so comment lines are skipped. The DB
+              // reads the value whole, "=" and "#" included, as in ysql_pg_conf_csv=a=b.
+              String[] split = line.split("=", 2);
+              if (!split[0].trim().startsWith("--")) {
                 return;
               }
-              String key = split2[0].trim().substring(2);
-              String val = split2.length == 1 ? "" : split2[1].trim();
+              String key = split[0].trim().substring(2);
+              String val = split.length == 1 ? "" : split[1].trim();
               result.put(key, val);
             });
     return result;

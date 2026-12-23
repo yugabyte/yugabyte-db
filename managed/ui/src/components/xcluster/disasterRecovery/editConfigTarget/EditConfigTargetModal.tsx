@@ -186,6 +186,7 @@ export const EditConfigTargetModal = ({
           currentFormStep={currentFormStep}
           sourceUniverseUuid={drConfig.primaryUniverseUuid}
           targetUniverseUuid={drConfig.drReplicaUniverseUuid}
+          isAutomaticDdlMode={drConfig.automaticDdlMode}
           isFormDisabled={isFormDisabled}
           storageConfigUuid={drConfig.bootstrapParams.backupRequestParams.storageConfigUUID}
         />

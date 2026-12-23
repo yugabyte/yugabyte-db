@@ -3,6 +3,7 @@ package com.yugabyte.yw.models.helpers.exporters.metrics;
 import static io.swagger.annotations.ApiModelProperty.AccessMode.READ_WRITE;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.yugabyte.yw.models.helpers.MetricCollectionLevel;
 import io.swagger.annotations.ApiModel;
 import io.swagger.annotations.ApiModelProperty;
@@ -38,11 +39,16 @@ public class MetricsExportConfig {
   @ApiModelProperty(
       value =
           "Set of target types to include in scrape configuration. If not specified, all supported"
-              + " target types will be included.",
+              + " target types will be included. On Kubernetes universes, NODE_EXPORT scrapes the"
+              + " node_exporter sidecar of the pods that run it, and NODE_AGENT_EXPORT is not"
+              + " supported, so list the targets explicitly: leaving this field out includes"
+              + " NODE_AGENT_EXPORT and the request is rejected.",
       accessMode = READ_WRITE,
       example =
           "[\"MASTER_EXPORT\", \"TSERVER_EXPORT\", \"YSQL_EXPORT\", \"CQL_EXPORT\","
               + " \"NODE_EXPORT\", \"NODE_AGENT_EXPORT\", \"OTEL_EXPORT\"]")
+  // EnumSet, not Jackson's default HashSet, so targets read from JSON come back in enum order.
+  @JsonDeserialize(as = EnumSet.class)
   private Set<ScrapeConfigTargetType> scrapeConfigTargets =
       EnumSet.allOf(ScrapeConfigTargetType.class);
 

@@ -387,11 +387,9 @@ public class UniverseManagementHandler extends ApiControllerUtils {
                 () ->
                     new PlatformServiceException(
                         INTERNAL_SERVER_ERROR, "Cannot find primary cluster in db"));
-    boolean isRREdited =
+    boolean isRRListed =
         universeEditSpec.getClusters().stream()
-            .filter(c -> !c.getUuid().equals(primaryV2Cluster.getUuid()))
-            .findAny()
-            .isPresent();
+            .anyMatch(c -> !c.getUuid().equals(primaryV2Cluster.getUuid()));
     boolean isPrimaryEdited =
         universeEditSpec.getClusters().stream()
             .anyMatch(c -> c.getUuid().equals(primaryV2Cluster.getUuid()));
@@ -446,6 +444,17 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     if (oldGeoPartitioned) {
       checkOldGeoPartitionedConversionAllowed(dbUniverse, v1Params);
     }
+    // dbUniverse.getUniverseDetails() was the MapStruct @MappingTarget above, so it already holds
+    // the request. Compare and validate against the stored universe instead.
+    Universe storedUniverse = Universe.getOrBadRequest(dbUniverse.getUniverseUUID());
+    // Universe-wide settings such as networking_spec.assign_public_ip reach the read replica's
+    // intent without the read replica being listed in clusters. Configure it anyway, or its nodes
+    // keep the old setting while its stored intent says the new one.
+    boolean isRREdited =
+        isRRListed
+            || v1Params.getReadOnlyClusters().stream()
+                .anyMatch(
+                    c -> UniverseCRUDHandler.areNodeSettingsChanged(v1Params, storedUniverse, c));
 
     // edit universe with v1 spec
     v1Params.clusterOperation = UniverseConfigureTaskParams.ClusterOperationType.EDIT;
@@ -482,9 +491,6 @@ public class UniverseManagementHandler extends ApiControllerUtils {
       PlacementInfoUtil.validateNoZoneDuplicates(
           v1Params.getReadOnlyClusters().get(0).getOverallPlacement());
     }
-    // dbUniverse.getUniverseDetails() was the MapStruct @MappingTarget above, so it already holds
-    // the request. Validate against the snapshot taken before that mapping.
-    Universe storedUniverse = Universe.getOrBadRequest(dbUniverse.getUniverseUUID());
     universeCRUDHandler.checkCanEdit(customer, storedUniverse);
     universeCRUDHandler.checkTaskParamsForUpdate(storedUniverse, customer, v1Params, false);
 
@@ -2086,14 +2092,16 @@ public class UniverseManagementHandler extends ApiControllerUtils {
         taskParams,
         cluster.uuid,
         UniverseConfigureTaskParams.ClusterOperationType.EDIT);
-    Set<UniverseDefinitionTaskParams.UpdateOptions> updateOptions =
+    UniverseCRUDHandler.UpdateOptionsState updateOptionsState =
         UniverseCRUDHandler.getUpdateOptions(
             taskParams, UniverseConfigureTaskParams.ClusterOperationType.EDIT, cluster, dbUniverse);
     log.info(
         "Check resize options for universe {} cluster {}: {}",
         uniUUID,
         spec.getClusterUuid(),
-        updateOptions);
+        updateOptionsState);
+    Set<UniverseDefinitionTaskParams.UpdateOptions> updateOptions =
+        updateOptionsState.getUpdateOptions();
     List<ResizeUpdateOption> res = new ArrayList<>();
     for (UniverseDefinitionTaskParams.UpdateOptions updateOption : updateOptions) {
       try {
@@ -2112,7 +2120,10 @@ public class UniverseManagementHandler extends ApiControllerUtils {
         && updateOptions.contains(UniverseDefinitionTaskParams.UpdateOptions.UPDATE)) {
       res.add(ResizeUpdateOption.FULL_MOVE);
     }
-    return new CheckResizeOptionsResp().options(res);
+    return new CheckResizeOptionsResp()
+        .options(res)
+        .hasResizeChanges(updateOptionsState.isHasResizeChanges())
+        .resizeRestrictions(updateOptionsState.getResizeRestrictions().stream().sorted().toList());
   }
 
   // Before we completely replace instance type with resourceSpec for k8s,

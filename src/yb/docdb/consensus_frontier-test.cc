@@ -234,4 +234,70 @@ TEST_F(ConsensusFrontierTest, SplitGenerationAndMinChunkSerialNo) {
   ASSERT_EQ(restored.split_min_chunk_serial_no(), 20);
 }
 
+// A vector index merges the records of a chunk in insert order. A merge that sees the first record
+// and the end record of a transaction erases it, otherwise the end record stays.
+TEST_F(ConsensusFrontierTest, LargeApplyMerge) {
+  const auto txn_id = TransactionId::GenerateRandom();
+  const OpId apply_op_id(1, 10);
+  auto make = [&](LargeApplyProgress progress) {
+    ConsensusFrontier frontier(apply_op_id, 1000_usec_ht, kInvalidCutoffInformation);
+    frontier.UpdateLargeApply(txn_id, progress);
+    return frontier;
+  };
+  auto record = [&](LargeApplyPartPB part, std::string key, IntraTxnWriteId write_id) {
+    return make(LargeApplyProgress {
+      .part = part,
+      .state = ApplyStateWithCommitInfo {
+        .state = { .key = std::move(key), .write_id = write_id, .aborted = {} },
+        .commit_ht = 900_usec_ht,
+        .apply_op_id = apply_op_id,
+        .log_ht = 950_usec_ht,
+      },
+    });
+  };
+  auto merge = [](const std::vector<const ConsensusFrontier*>& frontiers) {
+    ConsensusFrontier result;
+    for (const auto* frontier : frontiers) {
+      result.Update(*frontier, UpdateUserValueType::kLargest);
+    }
+    return result;
+  };
+  const auto first = record(LARGE_APPLY_START, "b", 3);
+  const auto middle = record(LARGE_APPLY_MIDDLE, "d", 7);
+  const auto last = record(LARGE_APPLY_END, "", 0);
+
+  // All records in one chunk.
+  ASSERT_TRUE(merge({&first, &middle, &last}).large_applies().empty());
+
+  // The first records in a chunk, the end record in a later one.
+  const auto earlier = merge({&first, &middle});
+  ASSERT_EQ(earlier.large_applies().size(), 1);
+  const auto& progress = earlier.large_applies().at(txn_id);
+  ASSERT_EQ(progress.part, LARGE_APPLY_START);
+  ASSERT_EQ(progress.state.state.key, "d");
+  ASSERT_EQ(progress.state.state.write_id, 7);
+  ASSERT_EQ(progress.state.commit_ht, 900_usec_ht);
+  const auto later = merge({&last});
+  ASSERT_EQ(later.large_applies().size(), 1);
+  ASSERT_EQ(later.large_applies().at(txn_id).part, LARGE_APPLY_END);
+
+  // A merge of both chunks, by a compaction or on load, erases the transaction in either order.
+  ASSERT_TRUE(merge({&earlier, &later}).large_applies().empty());
+  ASSERT_TRUE(merge({&later, &earlier}).large_applies().empty());
+
+  // Without the first record, e.g. in a chunk of an apply resumed after a restart, the end record
+  // stays.
+  const auto resumed = merge({&middle, &last});
+  ASSERT_TRUE(resumed.Equals(later));
+
+  // Both kinds of entries survive serialization.
+  google::protobuf::Any any;
+  ConsensusFrontier restored;
+  for (const auto* frontier : {&earlier, &later}) {
+    frontier->ToPB(&any);
+    ASSERT_OK(restored.FromPB(any));
+    ASSERT_TRUE(restored.Equals(*frontier));
+  }
+}
+
 }  // namespace yb::docdb

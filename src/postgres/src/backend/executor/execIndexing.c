@@ -1566,9 +1566,15 @@ retry:
 				 * may have not set es_snapshot.  Since such callers are not
 				 * executing INSERT ... ON CONFLICT, there is nothing to
 				 * record for SSI; skip the read in that case.
+				 *
+				 * YB: Skip the refetch for YB relations as well. Serializable
+				 * transactions in YB lock the conflicting row on read, so the
+				 * row does not need to be rescanned to formally record the read
+				 * unlike PostgreSQL's SSI.
 				 */
 				if (IsolationIsSerializable() &&
-					estate->es_snapshot != InvalidSnapshot)
+					estate->es_snapshot != InvalidSnapshot &&
+					!IsYBRelation(heap))
 				{
 					INJECTION_POINT("check-exclusion-or-unique-constraint-conflict", NULL);
 					(void) table_tuple_fetch_row_version(heap, conflictTid,
@@ -1942,6 +1948,13 @@ yb_batch_fetch_conflicting_rows(int idx, ResultRelInfo *resultRelInfo,
 	TupleTableSlot *save_scantuple;
 	TupleTableSlot **slots = yb_ioc_state->slots;
 	int			num_slots = yb_ioc_state->num_slots;
+
+	/*
+	 * Constraints such as WITHOUT OVERLAPS requires GiST indexes, which YB does
+	 * not support. The code below lacks support to find overlap conflicts.
+	 * Re-evaluate when temporal constraints are supported in YB.
+	 */
+	Assert(!indexInfo->ii_WithoutOverlaps);
 
 	if (indexInfo->ii_ExclusionOps)
 	{
