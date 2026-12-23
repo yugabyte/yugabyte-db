@@ -55,6 +55,6 @@ leak:parse_ident_line
 # https://github.com/yugabyte/yugabyte-db/issues/20788
 leak:call_string_check_hook
 
-# Odyssey's machine_free() does not call mm_loop_shutdown() (commented out upstream), so each
-# machine leaks its epoll state. Odyssey only creates machines at startup and shutdown.
+# Odyssey's machine_free() does not call mm_loop_shutdown() (commented out in our base Odyssey), so
+# each machine leaks its epoll state. Odyssey only creates machines at startup and shutdown.
 leak:mm_epoll_create

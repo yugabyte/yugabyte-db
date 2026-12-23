@@ -6,6 +6,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 
 #include <filesystem>
@@ -33,11 +34,16 @@ class OdUnitTest : public testing::Test {
 
   void TestBody() override {
     // exit() rather than _exit(), so that LeakSanitizer checks the child.
-    ASSERT_EXIT({ RunInChild(); exit(0); }, testing::ExitedWithCode(0), "");
+    const pid_t runner = getpid();
+    ASSERT_EXIT({ RunInChild(runner); exit(0); }, testing::ExitedWithCode(0), "");
   }
 
  private:
-  void RunInChild() {
+  void RunInChild(pid_t runner) {
+    // Don't outlive a runner that run-with-timeout killed.
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != runner) {
+      _exit(1);
+    }
     // SIGALRM alone would kill a hung test without leaving a core.
     signal(SIGALRM, [](int) { abort(); });
     alarm(kTestTimeoutSec);
