@@ -166,8 +166,7 @@ class MasterTabletServer : public tserver::TabletServerIf,
   Status KillPg() const override {
     return STATUS(NotSupported, "KillPg not implemented for masters");
   }
-  // Master's PG client sessions serve internal clients (initdb, YSQL major upgrade), not user
-  // connections.
+  
   void EndPgClientSession(uint64_t session_id) const override {}
   const std::string& permanent_uuid() const override;
 

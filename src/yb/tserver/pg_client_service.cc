@@ -2261,8 +2261,6 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     // handles the signal only at its next interrupt check, and the signal is skipped below when
     // the PID is not known to be the backend's.
     const auto pid = (**session_info).session().pid();
-    // A PID <= 0 would signal a process group. A backend that has exited may have left its PID
-    // to an unrelated process.
     if (pid <= 0 || !IsPostgresProcess(pid)) {
       LOG(WARNING) << "Not terminating the backend of session " << session_id << ": PID " << pid
                    << " is not a Postgres process";
