@@ -96,6 +96,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Function;
@@ -2002,7 +2003,7 @@ public class BackupHelper {
       throw e;
     } catch (Exception e) {
       throw new RuntimeException(
-          "Checking file existence on storage location failed", e.getCause());
+          "Checking file existence on storage location failed: " + e.getMessage(), e);
     }
   }
 
@@ -2038,8 +2039,19 @@ public class BackupHelper {
                 BackupServiceTaskCreateRequest smDownloadRequest =
                     YbcBackupUtil.createDsmRequest(
                         successMarkerCSSpec, taskId, NamespaceType.YCQL, proxyConfig);
-                String successMarkerStr =
-                    ybcManager.downloadSuccessMarker(smDownloadRequest, universeUUID, taskId);
+                String successMarkerStr;
+                try {
+                  successMarkerStr =
+                      ybcManager.downloadSuccessMarker(smDownloadRequest, universeUUID, taskId);
+                } catch (CancellationException e) {
+                  throw e;
+                } catch (RuntimeException e) {
+                  throw new RuntimeException(
+                      String.format(
+                          "Unable to download success marker for backup location %s: %s",
+                          bL, e.getMessage()),
+                      e);
+                }
                 if (StringUtils.isBlank(successMarkerStr)) {
                   throw new RuntimeException(
                       String.format(
@@ -2047,6 +2059,10 @@ public class BackupHelper {
                 }
                 successMarkerStrs.put(bL, successMarkerStr);
               });
+    } catch (CancellationException e) {
+      // TaskExecutor records an abort only when the exception it gets is a CancellationException,
+      // not when one is among its causes.
+      throw e;
     } catch (Exception e) {
       throw new RuntimeException("Fetching success marker failed: " + e.getMessage(), e);
     }
@@ -2056,7 +2072,7 @@ public class BackupHelper {
               Collectors.toMap(
                   Map.Entry::getKey, e -> YbcBackupUtil.parseYbcBackupResponse(e.getValue())));
     } catch (Exception e) {
-      throw new RuntimeException("Parse error for success marker files", e.getCause());
+      throw new RuntimeException("Parse error for success marker files: " + e.getMessage(), e);
     }
   }
 

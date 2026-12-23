@@ -1659,13 +1659,13 @@ public class BackupHelperTest extends FakeDBApplication {
   }
 
   @Test
-  public void testGetYbcSuccessMarkerErrorNamesTheLocation() {
+  public void testGetYbcSuccessMarkerErrorNamesLocationAndReason() {
     CustomerConfig config = ModelFactory.createS3StorageConfig(testCustomer, "test_S3_no_marker");
     String location = "s3://foo/univ-000/backup-000";
     when(mockAWSUtil.createDsmCloudStoreSpec(anyString(), any(CustomerConfigData.class), any()))
         .thenReturn(CloudStoreSpec.getDefaultInstance());
     when(mockYbcManager.downloadSuccessMarker(any(), any(UUID.class), anyString()))
-        .thenReturn(null);
+        .thenThrow(new RuntimeException("Failed to download success marker, failure status: X"));
 
     RuntimeException e =
         assertThrows(
@@ -1675,19 +1675,39 @@ public class BackupHelperTest extends FakeDBApplication {
                     config, Collections.singleton(location), testUniverse.getUniverseUUID()));
     assertEquals(
         "Fetching success marker failed: Unable to download success marker for backup location "
-            + location,
+            + location
+            + ": Failed to download success marker, failure status: X",
         e.getMessage());
   }
 
-  /** The task executor records an abort only if it finds a CancellationException among causes. */
+  /** The task executor records an abort only when the exception it gets is a cancellation. */
   @Test
-  public void testGetYbcSuccessMarkerKeepsAbortAsCause() {
+  public void testGetYbcSuccessMarkerRethrowsAbort() {
     CustomerConfig config = ModelFactory.createS3StorageConfig(testCustomer, "test_S3_abort");
     CancellationException abort = new CancellationException("Success marker download aborted");
     when(mockAWSUtil.createDsmCloudStoreSpec(anyString(), any(CustomerConfigData.class), any()))
         .thenReturn(CloudStoreSpec.getDefaultInstance());
     when(mockYbcManager.downloadSuccessMarker(any(), any(UUID.class), anyString()))
         .thenThrow(abort);
+
+    CancellationException e =
+        assertThrows(
+            CancellationException.class,
+            () ->
+                spyBackupHelper.getYbcSuccessMarker(
+                    config,
+                    Collections.singleton("s3://foo/univ-000/backup-000"),
+                    testUniverse.getUniverseUUID()));
+    assertEquals(abort, e);
+  }
+
+  @Test
+  public void testGetYbcSuccessMarkerParseErrorGivesReason() {
+    CustomerConfig config = ModelFactory.createS3StorageConfig(testCustomer, "test_S3_bad_marker");
+    when(mockAWSUtil.createDsmCloudStoreSpec(anyString(), any(CustomerConfigData.class), any()))
+        .thenReturn(CloudStoreSpec.getDefaultInstance());
+    when(mockYbcManager.downloadSuccessMarker(any(), any(UUID.class), anyString()))
+        .thenReturn("not json");
 
     RuntimeException e =
         assertThrows(
@@ -1697,7 +1717,34 @@ public class BackupHelperTest extends FakeDBApplication {
                     config,
                     Collections.singleton("s3://foo/univ-000/backup-000"),
                     testUniverse.getUniverseUUID()));
-    assertEquals(abort, e.getCause());
+    assertTrue(
+        e.getMessage(),
+        e.getMessage()
+            .startsWith(
+                "Parse error for success marker files: Error parsing success marker string."));
+    assertTrue(e.getCause() instanceof PlatformServiceException);
+  }
+
+  @Test
+  public void testCheckFileExistsOnBackupLocationErrorGivesReason() {
+    CustomerConfig config = ModelFactory.createS3StorageConfig(testCustomer, "test_S3_no_access");
+    RuntimeException reason = new RuntimeException("Connection reset");
+    when(mockAWSUtil.checkFileExists(any(), any(), anyString(), any(UUID.class), anyBoolean()))
+        .thenThrow(reason);
+
+    RuntimeException e =
+        assertThrows(
+            RuntimeException.class,
+            () ->
+                spyBackupHelper.checkFileExistsOnBackupLocation(
+                    config,
+                    Collections.singleton("s3://foo/univ-000/backup-000"),
+                    testUniverse.getUniverseUUID(),
+                    YbcBackupUtil.YBC_SUCCESS_MARKER_FILE_NAME,
+                    true));
+    assertEquals(
+        "Checking file existence on storage location failed: Connection reset", e.getMessage());
+    assertEquals(reason, e.getCause());
   }
 
   /**

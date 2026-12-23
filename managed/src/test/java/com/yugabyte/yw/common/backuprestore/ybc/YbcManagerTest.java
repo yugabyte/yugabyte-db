@@ -3,7 +3,6 @@
 package com.yugabyte.yw.common.backuprestore.ybc;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -373,7 +372,10 @@ public class YbcManagerTest extends FakeDBApplication {
     when(mockYbcClient.restoreNamespace(any(BackupServiceTaskCreateRequest.class)))
         .thenReturn(null);
 
-    assertNull(downloadSuccessMarker(mockYbcClient));
+    RuntimeException e =
+        assertThrows(RuntimeException.class, () -> downloadSuccessMarker(mockYbcClient));
+    assertEquals(
+        "No response from YB-Controller for the download success marker request", e.getMessage());
     verify(mockYbcClient, never()).backupServiceTaskResult(any());
     verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(DSM_TASK_ID), eq(mockYbcClient));
   }
@@ -405,7 +407,12 @@ public class YbcManagerTest extends FakeDBApplication {
     when(mockYbcClient.backupServiceTaskResult(any()))
         .thenReturn(dsmResultResponse(ControllerStatus.IN_PROGRESS, ""));
 
-    assertNull(downloadSuccessMarker(mockYbcClient));
+    RuntimeException e =
+        assertThrows(RuntimeException.class, () -> downloadSuccessMarker(mockYbcClient));
+    assertEquals(
+        "Timed out after 1 seconds waiting for success marker download, last known status:"
+            + " IN_PROGRESS",
+        e.getMessage());
     verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(DSM_TASK_ID), eq(mockYbcClient));
   }
 
@@ -429,18 +436,23 @@ public class YbcManagerTest extends FakeDBApplication {
   }
 
   @Test
-  public void testDownloadSuccessMarkerOkWithEmptyMarkerTimesOut() {
+  public void testDownloadSuccessMarkerOkWithoutMarkerFailsAfterBoundedPolls() {
     YbcClient mockYbcClient = mock(YbcClient.class);
     doNothing().when(spyYbcManager).deleteYbcBackupTask(anyString(), any(YbcClient.class));
     when(mockConfGetter.getGlobalConf(eq(GlobalConfKeys.ybcSuccessMarkerDownloadTimeoutSecs)))
-        .thenReturn(1);
+        .thenReturn(120);
     when(mockYbcClient.restoreNamespace(any(BackupServiceTaskCreateRequest.class)))
         .thenReturn(dsmCreateResponse(ControllerStatus.OK));
     // The marker file itself is empty, so the marker never arrives.
     when(mockYbcClient.backupServiceTaskResult(any()))
         .thenReturn(dsmResultResponse(ControllerStatus.OK, ""));
 
-    assertNull(downloadSuccessMarker(mockYbcClient));
+    RuntimeException e =
+        assertThrows(RuntimeException.class, () -> downloadSuccessMarker(mockYbcClient));
+    assertTrue(e.getMessage(), e.getMessage().contains("the marker file in storage may be empty"));
+    // Fails after the bounded polls, not after the 120 second download timeout.
+    verify(mockYbcClient, times(YbcManager.MAX_POLLS_OK_WITHOUT_MARKER))
+        .backupServiceTaskResult(any());
     verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(DSM_TASK_ID), eq(mockYbcClient));
   }
 
@@ -455,7 +467,9 @@ public class YbcManagerTest extends FakeDBApplication {
     when(mockYbcClient.backupServiceTaskResult(any()))
         .thenReturn(dsmResultResponse(ControllerStatus.NOT_FOUND, ""));
 
-    assertNull(downloadSuccessMarker(mockYbcClient));
+    RuntimeException e =
+        assertThrows(RuntimeException.class, () -> downloadSuccessMarker(mockYbcClient));
+    assertEquals("Failed to download success marker, failure status: NOT_FOUND", e.getMessage());
     verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(DSM_TASK_ID), eq(mockYbcClient));
   }
 

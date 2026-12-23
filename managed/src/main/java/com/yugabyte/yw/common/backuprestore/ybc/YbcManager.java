@@ -70,6 +70,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -125,6 +126,11 @@ public class YbcManager {
   private static final int WAIT_EACH_ATTEMPT_MS = 5000;
   private static final int WAIT_EACH_SHORT_ATTEMPT_MS = 2000;
   private static final int MAX_SHORT_RETRIES = 10;
+  // YB-Controller sets a success marker download task to OK shortly before it moves the task to
+  // TASK_COMPLETE, and returns the marker only from that stage on. Polls that get OK without the
+  // marker are repeated up to this many times; past that, the marker file itself is taken as empty.
+  // Kept short because the restore preflight API waits for the download on a request thread.
+  @VisibleForTesting static final int MAX_POLLS_OK_WITHOUT_MARKER = 5;
   private static final int MAX_NUM_RETRIES = 20;
   private static final long INITIAL_SLEEP_TIME_IN_MS = 1000L;
   private static final long INCREMENTAL_SLEEP_TIME_IN_MS = 2000L;
@@ -725,7 +731,7 @@ public class YbcManager {
     }
   }
 
-  /** Returns the success marker for a particular backup, returns null if not found. */
+  /** Returns the success marker of a backup. Throws when YB-Controller doesn't return it. */
   public String downloadSuccessMarker(
       BackupServiceTaskCreateRequest downloadSuccessMarkerRequest,
       String taskID,
@@ -755,25 +761,28 @@ public class YbcManager {
           confGetter.getGlobalConf(GlobalConfKeys.ybcSuccessMarkerDownloadTimeoutSecs);
       // RetryTaskUntilCondition
       AtomicReference<BackupServiceTaskResultResponse> lastResult = new AtomicReference<>();
+      AtomicInteger pollsOkWithoutMarker = new AtomicInteger();
       Supplier<BackupServiceTaskResultResponse> dsmResponseSupplier =
           () -> {
             BackupServiceTaskResultResponse dsmResponse =
                 ybcClient.backupServiceTaskResult(downloadSuccessMarkerResultRequest);
             if (dsmResponse != null) {
               lastResult.set(dsmResponse);
+              if (isOkWithoutMarker(dsmResponse)) {
+                pollsOkWithoutMarker.incrementAndGet();
+              }
             }
             return dsmResponse;
           };
-      // Keep polling until the timeout on:
-      // - a null response: the result RPC itself failed.
-      // - OK with an empty marker: YB-Controller sets the status to OK shortly before it moves the
-      //   task to TASK_COMPLETE, and returns the marker only from that stage on.
+      // Keep polling until the timeout on a null response, which means the result RPC itself
+      // failed, and on OK without the marker for up to MAX_POLLS_OK_WITHOUT_MARKER polls.
       Predicate<BackupServiceTaskResultResponse> stopRetries =
           (dsmResponse) ->
               dsmResponse != null
                   && !(dsmResponse.getTaskStatus().equals(ControllerStatus.IN_PROGRESS)
                       || dsmResponse.getTaskStatus().equals(ControllerStatus.NOT_STARTED)
-                      || isOkWithoutMarker(dsmResponse));
+                      || (isOkWithoutMarker(dsmResponse)
+                          && pollsOkWithoutMarker.get() < MAX_POLLS_OK_WITHOUT_MARKER));
       RetryTaskUntilCondition<BackupServiceTaskResultResponse> pollSuccessMarkerDownloadProgress =
           new RetryTaskUntilCondition<>(dsmResponseSupplier, stopRetries);
       boolean downloadCompleted =
@@ -785,7 +794,7 @@ public class YbcManager {
         if (lastSeenResponse == null) {
           lastStatus = "no response from YB-Controller";
         } else if (isOkWithoutMarker(lastSeenResponse)) {
-          lastStatus = "OK with an empty marker, the marker file in storage may be empty";
+          lastStatus = "OK without the marker";
         } else {
           lastStatus = lastSeenResponse.getTaskStatus().name();
         }
@@ -802,6 +811,13 @@ public class YbcManager {
                 "Failed to download success marker, failure status: %s",
                 downloadSuccessMarkerResultResponse.getTaskStatus().name()));
       }
+      if (isOkWithoutMarker(downloadSuccessMarkerResultResponse)) {
+        throw new RuntimeException(
+            String.format(
+                "YB-Controller reported the success marker download as done %d times without"
+                    + " returning the marker, the marker file in storage may be empty",
+                MAX_POLLS_OK_WITHOUT_MARKER));
+      }
       LOG.info("Task {} on YB-Controller to fetch success marker is successful", taskID);
       return downloadSuccessMarkerResultResponse.getMetadataJson();
     } catch (CancellationException ce) {
@@ -809,13 +825,13 @@ public class YbcManager {
       // Rethrown with a non-null message, callers inspect the cancellation message.
       throw new CancellationException(
           String.format("Success marker download aborted for task %s", taskID));
-    } catch (Exception e) {
+    } catch (RuntimeException e) {
       LOG.error(
           "Task {} on YB-Controller to fetch success marker failed. Error: {}",
           taskID,
           e.getMessage(),
           e);
-      return null;
+      throw e;
     } finally {
       // A task left registered on YB-Controller makes every subsequent attempt with the same
       // task id fail with EXISTS, so clean up on all paths.
