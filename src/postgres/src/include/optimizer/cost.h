@@ -108,7 +108,8 @@
 /*
  * YB: What a seek of a backward scan costs on top of a forward seek.  The
  * extra time grows with the number of SST files, which the planner does not
- * know, so this is a compromise over one to four files.
+ * know, so this is a compromise over one to four files.  The measurements
+ * behind the value are in architecture/design/ysql-backward-seek-cost.md.
  */
 #define YB_BACKWARD_SEEK_EXTRA_CPU_CYCLES 100
 
