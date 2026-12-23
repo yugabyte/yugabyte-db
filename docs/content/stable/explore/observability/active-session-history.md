@@ -256,6 +256,27 @@ ORDER BY
 
 You can see that only a single tablet of the table `test_table` is getting most of the requests, and you have the partition range of that particular tablet.
 
+### Find the catalog tables behind catalog reads
+
+In this example, `CatalogRead` waits are a significant share of the load, and you want to know which catalog tables are read. For YSQL read and write events, `wait_event_aux` contains the OID of the relation the request is sent to, which you can cast to `regclass` to get the relation name.
+
+```sql
+SELECT
+    wait_event_aux::oid::regclass AS relation,
+    COUNT(*)
+FROM
+    yb_active_session_history
+WHERE
+    wait_event = 'CatalogRead' AND
+    wait_event_aux IS NOT NULL
+GROUP BY
+    relation
+ORDER BY
+    count DESC;
+```
+
+Samples from catalog prefetching cover more than one relation and have no OID, so the `IS NOT NULL` condition excludes them. To reduce reads of the tables at the top of the list, add them to the [ysql_catalog_preload_additional_table_list](../../../reference/configuration/yb-tserver/#ysql-catalog-preload-additional-table-list) flag. For more information, see [Customize preloading of YSQL catalog caches](../../../best-practices-operations/ysql-catalog-cache-tuning-guide/#identify-the-specific-tables-to-be-preloaded).
+
 ### Distribution of the type of the wait events for each component
 
 Detect where most time is being spent to help understand if the issue is related to disk IO, RPC calls, waiting for a condition or lock, or intense CPU work.

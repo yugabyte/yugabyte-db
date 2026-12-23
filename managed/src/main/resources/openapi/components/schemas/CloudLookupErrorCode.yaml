@@ -1,0 +1,11 @@
+title: CloudLookupErrorCode
+description: Why a list of a cloud network could not be read. Part of CloudLookupError.
+type: string
+enum:
+  - permission_denied
+  - not_found
+x-enum-varnames:
+  - CloudLookupPermissionDenied
+  - CloudLookupNotFound
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview

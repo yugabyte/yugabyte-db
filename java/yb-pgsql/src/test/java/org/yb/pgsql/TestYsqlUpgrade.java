@@ -901,7 +901,7 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
    */
   @Test
   public void sharedRelOidIsFreeInEveryDb() throws Exception {
-    recreateWithYsqlVersion(YsqlSnapshotVersion.PG15_12);
+    recreateWithYsqlVersion(YsqlSnapshotVersion.OLDEST);
     createDbConnections();
     // The old snapshot has no yb_system, so the bootstrap's CREATE DATABASE runs here. Let it
     // finish before this test's CREATE DATABASE and the migrations.
@@ -951,6 +951,52 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
             + " GROUP BY oid HAVING count(*) > 1 ORDER BY oid");
         assertRows("Duplicate OIDs in " + db, Collections.emptyList(), duplicates);
       }
+    }
+  }
+
+  /**
+   * V116 updates citext from upstream 1.8, which has no lsm operator class, to 1.8-yb-1.0. Without
+   * that class, the type cache resolves citext to lsm text_ops, so sorting and DISTINCT compare
+   * case-sensitively.
+   */
+  @Test
+  public void citextMigrationAddsLsmOpclass() throws Exception {
+    recreateWithYsqlVersion(YsqlSnapshotVersion.OLDEST);
+    createDbConnections();
+    waitForListenNotifyBootstrap();
+    String dbName = SHARED_ENTITY_PREFIX + "citext_db";
+    try (Connection conn = template1Cb.connect(); Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE DATABASE " + dbName);
+    }
+    String distinctSql = "SELECT count(DISTINCT x)::int FROM unnest('{b,A,a,B}'::citext[]) x";
+    String lsmOpclassSql = "SELECT c.opcname FROM pg_opclass c JOIN pg_am a ON a.oid = c.opcmethod"
+        + " WHERE a.amname = 'lsm' AND c.opcintype = 'citext'::regtype AND c.opcdefault";
+
+    // Upstream 1.8 cannot be installed, so turn 1.8-yb-1.0 into it.
+    try (Connection conn = getConnectionBuilder().withDatabase(dbName).connect();
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE EXTENSION citext");
+      stmt.execute("ALTER EXTENSION citext DROP OPERATOR CLASS citext_ops USING lsm");
+      stmt.execute("ALTER EXTENSION citext DROP OPERATOR FAMILY citext_ops USING lsm");
+      stmt.execute("DROP OPERATOR FAMILY citext_ops USING lsm");
+      setSystemRelsModificationGuc(stmt, true);
+      setAllowNonDdlTxnsGuc(stmt, true);
+      stmt.execute("UPDATE pg_extension SET extversion = '1.8' WHERE extname = 'citext'");
+    }
+    try (Connection conn = getConnectionBuilder().withDatabase(dbName).connect();
+         Statement stmt = conn.createStatement()) {
+      assertNoRows(stmt, lsmOpclassSql);
+      assertQuery(stmt, distinctSql, new Row(4));
+    }
+
+    runMigrations(false /* useSingleConnection */);
+
+    try (Connection conn = getConnectionBuilder().withDatabase(dbName).connect();
+         Statement stmt = conn.createStatement()) {
+      assertQuery(stmt, "SELECT extversion FROM pg_extension WHERE extname = 'citext'",
+          new Row("1.8-yb-1.0"));
+      assertQuery(stmt, lsmOpclassSql, new Row("citext_ops"));
+      assertQuery(stmt, distinctSql, new Row(2));
     }
   }
 
@@ -1098,7 +1144,7 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
   @SkipOnTSAN
   @Test
   public void upgradeIsIdempotent() throws Exception {
-    recreateWithYsqlVersion(YsqlSnapshotVersion.PG15_12);
+    recreateWithYsqlVersion(YsqlSnapshotVersion.OLDEST);
     createDbConnections();
     // yb_system must be in both compared snapshots.
     waitForListenNotifyBootstrap();
@@ -1121,7 +1167,7 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
     LOG.info("ysql_enable_auto_analyze has value {}", value);
     boolean auto_analyze_enabled = value.equals("true");
 
-    recreateWithYsqlVersion(YsqlSnapshotVersion.PG15_12);
+    recreateWithYsqlVersion(YsqlSnapshotVersion.OLDEST);
     createDbConnections();
     // yb_system must be in both compared snapshots, and the bootstrap's backend must not be counted
     // as an upgrade connection.
@@ -1191,7 +1237,7 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
       preSnapshotTemplate1 = takeSysCatalogSnapshot(stmt);
     }
 
-    recreateWithYsqlVersion(YsqlSnapshotVersion.PG15_12);
+    recreateWithYsqlVersion(YsqlSnapshotVersion.OLDEST);
     createDbConnections();
 
     // yb_system must be in every snapshot compared.

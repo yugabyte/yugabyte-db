@@ -145,7 +145,9 @@ public enum PlatformMetrics {
   PA_COLLECTOR_EXPECTED_UP(
       "PA collector expected to be running (1 if at least one universe is registered)",
       Unit.STATUS),
-  PA_EMBEDDED_COLLECTOR_INIT_STATUS("Embedded PA collector initialization status", Unit.STATUS);
+  PA_EMBEDDED_COLLECTOR_INIT_STATUS("Embedded PA collector initialization status", Unit.STATUS),
+  AEON_INTEGRATION_STATUS(
+      "Aeon integration status (0 if the last attempt to bring it up to date failed)", Unit.STATUS);
 
   private final String help;
   private final Unit unit;

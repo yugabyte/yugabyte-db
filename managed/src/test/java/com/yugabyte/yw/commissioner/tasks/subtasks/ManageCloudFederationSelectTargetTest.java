@@ -1,0 +1,83 @@
+// Copyright (c) YugabyteDB, Inc.
+
+package com.yugabyte.yw.commissioner.tasks.subtasks;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+
+import com.yugabyte.yw.commissioner.Common.CloudType;
+import com.yugabyte.yw.models.helpers.CrossCloudFederationTarget;
+import java.util.Arrays;
+import org.junit.Test;
+
+public class ManageCloudFederationSelectTargetTest {
+
+  private static final String AUDIENCE = "//iam.googleapis.com/projects/1/providers/a";
+  private static final CrossCloudFederationTarget GCS =
+      CrossCloudFederationTarget.of(CloudType.gcp, AUDIENCE, null);
+  private static final CrossCloudFederationTarget S3 =
+      CrossCloudFederationTarget.of(CloudType.aws, AUDIENCE, "arn:aws:iam::123456789012:role/r");
+  // No source can federate to Azure yet.
+  private static final CrossCloudFederationTarget AZURE =
+      CrossCloudFederationTarget.of(CloudType.azu, AUDIENCE, null);
+  // An aws entry with no role to assume is unusable.
+  private static final CrossCloudFederationTarget NO_ROLE =
+      CrossCloudFederationTarget.of(CloudType.aws, AUDIENCE, null);
+
+  /** {@code fixed}: the provider names the node's cloud; otherwise it was detected (on-prem). */
+  private static CloudType select(
+      CloudType source, boolean fixed, CrossCloudFederationTarget... targets) {
+    CrossCloudFederationTarget target =
+        ManageCloudFederation.selectTarget("node-1", source, fixed, Arrays.asList(targets));
+    return target == null ? null : target.targetCloud;
+  }
+
+  private static void assertFails(
+      String expected, CloudType source, boolean fixed, CrossCloudFederationTarget... targets) {
+    String message =
+        assertThrows(IllegalStateException.class, () -> select(source, fixed, targets))
+            .getMessage();
+    assertTrue(message, message.contains(expected));
+  }
+
+  @Test
+  public void testEachNodeTakesTheReachableEntryForAnotherCloud() {
+    assertEquals(CloudType.gcp, select(CloudType.aws, false, GCS));
+    assertEquals(CloudType.aws, select(CloudType.gcp, false, S3));
+    assertEquals(CloudType.gcp, select(CloudType.aws, true, GCS, S3));
+    assertEquals(CloudType.aws, select(CloudType.gcp, true, GCS, S3));
+    // An unreachable or unusable entry beside it is dropped, not chosen.
+    assertEquals(CloudType.gcp, select(CloudType.aws, false, AZURE, GCS));
+    assertEquals(CloudType.aws, select(CloudType.gcp, false, AZURE, S3));
+    assertEquals(CloudType.gcp, select(CloudType.aws, false, null, GCS));
+  }
+
+  @Test
+  public void testNodeWithNothingToFederateIsSkipped() {
+    assertNull(select(CloudType.aws, false, S3));
+    assertNull(select(CloudType.gcp, false, GCS));
+    assertNull(select(CloudType.aws, true, S3));
+    // Not a federation source: real hardware, or a cloud no pair starts from yet.
+    assertNull(select(CloudType.onprem, false, GCS, S3));
+    assertNull(select(CloudType.kubernetes, false, GCS, S3));
+    assertNull(select(CloudType.azu, false, GCS, S3));
+    // An on-prem node whose cloud has no pair to a target is skipped: the provider spans clouds.
+    assertNull(select(CloudType.aws, false, AZURE));
+    assertNull(ManageCloudFederation.selectTarget("node-1", CloudType.aws, false, null));
+    assertNull(select(CloudType.aws, false));
+    assertNull(select(CloudType.gcp, false, NO_ROLE));
+    assertNull(select(CloudType.gcp, false, null, NO_ROLE));
+  }
+
+  @Test
+  public void testFailsRatherThanGuessOrLeaveANodeWithoutCredentials() {
+    // A provider that names the node's cloud can never serve an unsupported target.
+    assertFails("cannot federate to [azu]", CloudType.aws, true, AZURE, GCS);
+    assertFails("cannot federate to [azu]", CloudType.gcp, true, AZURE);
+    assertFails("node-1: the cloud it runs on could not be determined", null, false, GCS, S3);
+    assertFails(
+        "more than one federated target it can use (gcp, gcp)", CloudType.aws, false, GCS, GCS);
+  }
+}

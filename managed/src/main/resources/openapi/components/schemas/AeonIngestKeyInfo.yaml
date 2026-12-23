@@ -1,0 +1,30 @@
+title: AeonIngestKeyInfo
+description: |
+  AeonIngestKeyInfo
+
+  An integration key YugabyteDB Anywhere minted with the integration's service key, which its
+  collectors push data to YugabyteDB Aeon with. The key itself is never returned. Part of
+  AeonIntegrationInfo.
+type: object
+properties:
+  id:
+    description: ID of the key in YugabyteDB Aeon.
+    type: string
+    format: uuid
+    readOnly: true
+  create_time:
+    description: When the key was created.
+    type: string
+    format: date-time
+    readOnly: true
+  expiry_time:
+    description: When YugabyteDB Aeon stops accepting the key.
+    type: string
+    format: date-time
+    readOnly: true
+  current:
+    description: |
+      Whether collectors are given this key. Any other key is being replaced, and is revoked once
+      every collector has the current one.
+    type: boolean
+    readOnly: true
