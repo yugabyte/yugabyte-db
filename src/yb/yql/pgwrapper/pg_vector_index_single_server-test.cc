@@ -299,6 +299,55 @@ TEST_P(PgVectorIndexPowerLossTest, FlushAheadOfUnsyncedWal) {
   ASSERT_NO_FATALS(VerifyRead(conn, kQueryLimit, AddFilter::kFalse));
 }
 
+// As FlushAheadOfUnsyncedWal, for an in-place truncate: the rows it deleted are back when the power
+// loss drops it, so a vector compaction must not have dropped their vectors.
+TEST_P(PgVectorIndexPowerLossTest, CompactAheadOfUnsyncedTruncate) {
+  if (!IsColocated()) {
+    GTEST_SKIP() << "Only a colocated table is truncated in place";
+  }
+  constexpr size_t kNumRows = 5;
+  auto is_wal_segment = [](const std::string& path) {
+    return FsManager::IsWalSegmentFileName(BaseName(path));
+  };
+
+  // Fsync WAL only when forced to: segment allocation, rollover or close.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_interval_durable_wal_write_ms) = 3600 * 1000;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_bytes_durable_wal_write_mb) = 1024;
+
+  auto conn = ASSERT_RESULT(MakeIndex());
+  ASSERT_OK(InsertRows(conn, 1, kNumRows));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_OK(cluster_->FlushTablets(tablet::FlushMode::kSync, tablet::FlushFlags::kAllDbs));
+
+  ASSERT_OK(conn.Execute("SET yb_enable_alter_table_rewrite = false"));
+  ASSERT_OK(conn.Execute("TRUNCATE test"));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  // Otherwise the truncate is already durable and the scenario is not exercised.
+  ASSERT_GT(power_loss_env_.UnsyncedBytes(is_wal_segment), 0U);
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) = 0;
+  ASSERT_OK(CompactVectorIndexes());
+
+  // Crash: neither the shutdown flush nor the WAL close syncs the WAL.
+  DisableFlushOnShutdown(*cluster_, true);
+  auto* ts = cluster_->mini_tablet_server(0);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_simulate_abrupt_server_restart) = true;
+  ts->Shutdown();
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_simulate_abrupt_server_restart) = false;
+  ASSERT_OK(power_loss_env_.DropUnsyncedData(is_wal_segment));
+
+  ASSERT_OK(ts->Start());
+  conn = ASSERT_RESULT(Connect());
+  ANNOTATE_UNPROTECTED_WRITE(tablet::TEST_fail_on_seq_scan_with_vector_indexes) = false;
+  auto rows = ASSERT_RESULT(conn.FetchRows<int64_t>("SELECT id FROM test ORDER BY id"));
+  ANNOTATE_UNPROTECTED_WRITE(tablet::TEST_fail_on_seq_scan_with_vector_indexes) = true;
+  auto found = ASSERT_RESULT(conn.FetchRows<int64_t>(Format(
+      "SELECT id FROM test ORDER BY embedding $0 '[0, 0, 0]' LIMIT $1",
+      DistanceOpName(distance_kind_), kNumRows)));
+  std::ranges::sort(found);
+  ASSERT_EQ(AsString(found), AsString(rows));
+}
+
 // Reproduces a failure seen in pgvector stress tests: an ANN query whose read time precedes
 // a concurrent DELETE fails with "Vector not found". PgsqlVectorFilter checks reverse
 // mappings at the statement read time and accepts the deleted row, while

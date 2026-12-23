@@ -130,7 +130,8 @@ class IndexReverseMappingReader : public docdb::DocVectorIndexReverseMappingRead
     upper_bound_.AppendKeyEntryType(dockv::KeyEntryType::kMaxByte);
     docdb::IntentAwareIteratorUpperboundScope upper_bound_scope(
         upper_bound_.AsSlice(), iter_holder_.iter.get());
-    auto* fetched = VERIFY_RESULT(iter_holder_.iter->FetchEntry(key));
+    auto* fetched = VERIFY_RESULT(iter_holder_.iter->FetchEntry(
+        key, docdb::UpdateFilterKey::kFalse));
     if (!fetched) {
       return docdb::DocVectorIndexReverseMappingEntry{};
     }
@@ -174,7 +175,7 @@ class IndexContext : public docdb::DocVectorIndexContext {
         indexed_table_id_(indexed_table.table_id),
         projection_(indexed_table.schema(), { vector_column_id }) {
     if (indexed_table.schema().has_colocation_id()) {
-      table_tombstone_key_ = dockv::DocKey(indexed_table.schema()).Encode().ToStringBuffer();
+      table_tombstone_key_ = indexed_table.doc_read_context->table_key_prefix().ToBuffer();
     }
   }
 
@@ -191,6 +192,20 @@ class IndexContext : public docdb::DocVectorIndexContext {
 
   void WaitWalDurable(const OpId& op_id) const override {
     tablet_.WaitWalDurable(op_id);
+  }
+
+  Status WaitAppliedWalDurable() const override {
+    storage::UserFrontierPtr frontier;
+    {
+      auto scoped_operation = tablet_.CreateScopedRWOperationNotBlockingRocksDbShutdownStart();
+      RETURN_NOT_OK(scoped_operation);
+      // The flushed entries are durable already, see Tablet::RegularDbFlushFilter.
+      frontier = tablet_.regular_db()->GetInMemoryFrontier(storage::UpdateUserValueType::kLargest);
+    }
+    if (frontier) {
+      tablet_.WaitWalDurable(down_cast<const docdb::ConsensusFrontier&>(*frontier).op_id());
+    }
+    return Status::OK();
   }
 
   // A deletion at or below the safe time is applied already. A transaction that is not applied yet
@@ -216,18 +231,16 @@ class IndexContext : public docdb::DocVectorIndexContext {
     return result;
   }
 
-  Result<HybridTime> IndexedTableTombstoneTime(const ReadHybridTime& read_ht) const override {
+  Result<DocHybridTime> IndexedTableTombstoneTime(const ReadHybridTime& read_ht) const override {
     if (table_tombstone_key_.empty()) {
-      return HybridTime::kInvalid;
+      return DocHybridTime::kInvalid;
     }
     auto scoped_operation = tablet_.CreateScopedRWOperationNotBlockingRocksDbShutdownStart();
     RETURN_NOT_OK(scoped_operation);
     docdb::ReadOperationData read_operation_data;
     RETURN_NOT_OK(tablet_.GetSafeTimeReadOperationData(read_ht, read_operation_data));
-    auto doc_ht = VERIFY_RESULT(docdb::GetTableTombstoneTime(
-        table_tombstone_key_, tablet_.doc_db(), TransactionOperationContext(),
-        read_operation_data));
-    return doc_ht.hybrid_time();
+    return docdb::GetTableTombstoneTime(
+        table_tombstone_key_, tablet_.doc_db(), TransactionOperationContext(), read_operation_data);
   }
 
   Result<RequestScope> CreateRequestScope() const {
@@ -1769,7 +1782,7 @@ HybridTime TabletVectorIndexes::MinRunningHybridTime() const {
   return participant->MinRunningHybridTime().GetValueOr(HybridTime::kMin);
 }
 
-bool TabletVectorIndexes::VectorIndexesNeedTableTombstone(
+bool TabletVectorIndexes::ShouldKeepTableTombstone(
     Slice table_key_prefix, HybridTime hybrid_time) const {
   auto list = List();
   if (!list) {
@@ -1791,7 +1804,9 @@ bool TabletVectorIndexes::VectorIndexesNeedTableTombstone(
     has_index = true;
   }
   // A transaction that is not applied yet started above the min running hybrid time, so it
-  // commits, and so writes vectors, above it too.
+  // commits, and so writes vectors, above it too. The compaction itself keeps the tombstones above
+  // the running transactions of the participant, but does not know about external intents or
+  // transactions which are not loaded yet, see MinRunningHybridTime.
   return has_index && hybrid_time >= min_running;
 }
 

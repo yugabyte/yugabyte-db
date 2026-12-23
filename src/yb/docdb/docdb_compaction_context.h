@@ -191,11 +191,9 @@ class DocVectorMetadataIteratorProvider {
   // not running anymore.
   virtual HybridTime MinRunningHybridTime() const = 0;
 
-  // Whether the table tombstone of the colocated table with table_key_prefix, written at
-  // hybrid_time, must be kept: a vector index of the table could hold vectors of the rows it
-  // deleted, which only the tombstone tells dead, see
-  // DocVectorIndexContext::IndexedTableTombstoneTime.
-  virtual bool VectorIndexesNeedTableTombstone(
+  // Whether a compaction must keep the table tombstone of the colocated table with
+  // table_key_prefix, written at hybrid_time, even with no older data left in the regular DB.
+  virtual bool ShouldKeepTableTombstone(
       Slice table_key_prefix, HybridTime hybrid_time) const = 0;
 };
 

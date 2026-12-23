@@ -159,11 +159,7 @@ class IntentAwareIterator final {
   // when the entry is not found. If `update_filter_key` is true, the key must remain alive until
   // the next filter-key update is performed. The latter only makes sense if the iterator was
   // created with a variable bloom filter.
-  Result<const FetchedEntry*> FetchEntry(
-      Slice key, UpdateFilterKey update_filter_key = UpdateFilterKey::kFalse);
-
-  // As FetchEntry, returning the value, or an empty slice when the entry is not found.
-  Result<Slice> FetchValue(Slice key, UpdateFilterKey update_filter_key = UpdateFilterKey::kFalse);
+  Result<const FetchedEntry*> FetchEntry(Slice key, UpdateFilterKey update_filter_key);
 
   const ReadHybridTime& read_time() const {
     return read_time_;

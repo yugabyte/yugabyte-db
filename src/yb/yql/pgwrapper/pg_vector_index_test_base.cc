@@ -582,6 +582,17 @@ Result<bool> PgVectorIndexTestBase::HasVectorDeletion() {
   return VERIFY_RESULT(peers.front()->shared_tablet())->vector_indexes().has_vector_deletion();
 }
 
+Status PgVectorIndexTestBase::CompactVectorIndexes() {
+  for (const auto& peer : ListTabletPeersWithVectorIndexes(cluster_.get())) {
+    auto tablet = VERIFY_RESULT(peer->shared_tablet());
+    for (const auto& vector_index : *tablet->vector_indexes().List()) {
+      RETURN_NOT_OK(vector_index->Compact());
+      RETURN_NOT_OK(vector_index->WaitForCompaction());
+    }
+  }
+  return Status::OK();
+}
+
 Status PgVectorIndexTestBase::RestartAndWaitTransactionsLoaded() {
   RETURN_NOT_OK(RestartCluster());
   return WaitFor([this]() -> Result<bool> {

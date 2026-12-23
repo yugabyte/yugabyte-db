@@ -113,40 +113,53 @@ struct DocVectorIndexSearchResult {
 
 // The in-place truncate of an indexed colocated table, at its table tombstone time. It deletes the
 // vectors written at or below that time, see DocVectorIndexContext::IndexedTableTombstoneTime.
-// Searches and vector compactions share it, so they agree on which vectors it deletes.
+// Searches and vector compactions share it, so they agree on which vectors it deletes. Write ids
+// are compared as a row read does: the rows an AFTER TRUNCATE trigger inserts have the hybrid time
+// of the tombstone and higher write ids.
 class VectorIndexTruncate {
  public:
-  explicit VectorIndexTruncate(HybridTime time)
-      : time_(time), encoded_time_(time, kMaxWriteId) {}
+  explicit VectorIndexTruncate(DocHybridTime time)
+      : time_(time), encoded_time_(time), encoded_max_time_(time.hybrid_time(), kMaxWriteId) {}
 
   explicit operator bool() const {
     return time_.is_valid();
   }
 
-  HybridTime time() const {
-    return time_;
+  HybridTime hybrid_time() const {
+    return time_.hybrid_time();
   }
 
   // Whether the vector written at write_time is deleted. False for an unknown write time.
   bool Deletes(DocHybridTime write_time) const {
-    return time_ && write_time.is_valid() && write_time.hybrid_time() <= time_;
+    return *this && write_time.is_valid() && write_time <= time_;
   }
 
   bool Deletes(EncodedDocHybridTimeRef write_time) const {
-    return time_ && !write_time.empty() && write_time <= encoded_time_;
+    return *this && !write_time.empty() && write_time <= encoded_time_;
+  }
+
+  // Whether write_time is known and its hybrid time is above the one of the truncate.
+  bool IsBefore(DocHybridTime write_time) const {
+    return *this && write_time.is_valid() && write_time.hybrid_time() > hybrid_time();
+  }
+
+  bool IsBefore(EncodedDocHybridTimeRef write_time) const {
+    return *this && !write_time.empty() && write_time > encoded_max_time_;
   }
 
  private:
-  HybridTime time_;
-  // Compares at or above every write at time_.
+  DocHybridTime time_;
   EncodedDocHybridTime encoded_time_;
+  // Compares at or above every write at the hybrid time of time_.
+  EncodedDocHybridTime encoded_max_time_;
 };
 
 // An entry of the vector reverse mapping, valid until the next fetch of its reader. Both fields are
 // empty when there is no entry.
 struct DocVectorIndexReverseMappingEntry {
   Slice value;
-  // The time the entry, and so its vector, was written at.
+  // The time the entry was written at: the write time of its vector for a live entry, the deletion
+  // time for a tombstone.
   EncodedDocHybridTimeRef write_time;
 
   explicit operator bool() const {
@@ -160,13 +173,6 @@ class DocVectorIndexReverseMappingReader {
 
   // Returns the entry with the specified key, its value without DocHybridTime.
   virtual Result<DocVectorIndexReverseMappingEntry> FetchEntry(Slice key) = 0;
-
-  Result<Slice> Fetch(Slice key) {
-    return VERIFY_RESULT(FetchEntry(key)).value;
-  }
-
-  // Returns the value which corresponds to the specified vector_id.
-  Result<Slice> Fetch(const vector_index::VectorId& vector_id);
 
   // Returns the entry of the specified vector_id with the ybctid as its value. Returns an empty
   // entry if no ybctid is found or kTombstone corresponds to the specified vector_id.
@@ -197,6 +203,9 @@ class DocVectorIndexContext {
   // Blocks until the WAL entry with op_id is durable, see VectorLSMOptions::wait_frontier_durable.
   virtual void WaitWalDurable(const OpId& op_id) const = 0;
 
+  // Blocks until the WAL entries of everything applied to the regular DB so far are durable.
+  virtual Status WaitAppliedWalDurable() const = 0;
+
   // See VectorLSMOptions::deletions_cutoff.
   virtual Result<HybridTime> DeletionsCutoff() const = 0;
 
@@ -204,7 +213,7 @@ class DocVectorIndexContext {
   // there is none. An in-place truncate of a colocated table writes it, and no vector deletions or
   // reverse mapping tombstones, so it deletes the vectors written at or below its time. Not cached,
   // unlike YQLStorageIf::GetTableTombstoneTime of the searches: compactions read it at the cutoff.
-  virtual Result<HybridTime> IndexedTableTombstoneTime(const ReadHybridTime& read_ht) const = 0;
+  virtual Result<DocHybridTime> IndexedTableTombstoneTime(const ReadHybridTime& read_ht) const = 0;
 };
 
 using DocVectorIndexContextPtr = std::unique_ptr<DocVectorIndexContext>;

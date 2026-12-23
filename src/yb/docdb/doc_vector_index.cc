@@ -102,6 +102,10 @@ DEFINE_test_flag(bool, vector_index_corrupt_inserted_payloads, false,
     "Append a byte to the ybctid in the payload of every vector inserted into vector indexes, so "
     "the payload references a row which does not exist.");
 
+DEFINE_test_flag(bool, vector_index_skip_payload_write_time, false,
+    "Insert vectors without their write times, as the releases before the write time was added to "
+    "the payload.");
+
 DEFINE_test_flag(bool, vector_index_skip_reverse_mapping_write, false,
     "Skip writing vector reverse mapping entries and tombstones.");
 
@@ -271,6 +275,9 @@ class DocVectorIndexInsertBatchImpl : public DocVectorIndexInsertBatch {
         skip_zero_vectors_(skip_zero_vectors) {}
 
   Status Add(Slice value, Slice ybctid, DocHybridTime write_time) override {
+    if (FLAGS_TEST_vector_index_skip_payload_write_time) {
+      write_time = DocHybridTime::kInvalid;
+    }
     const auto write_ht = write_time.hybrid_time();
     if (write_ht) {
       min_write_time_.MakeAtMost(write_ht);
@@ -399,7 +406,7 @@ class VectorMergeFilter : public vector_index::VectorLSMMergeFilter {
   // are dropped, see DocVectorIndexContext::IndexedTableTombstoneTime.
   VectorMergeFilter(
       const std::string& log_prefix, const KeyBounds& key_bounds,
-      DocVectorIndexReverseMappingReaderPtr reverse_mapping_reader, HybridTime truncate_time)
+      DocVectorIndexReverseMappingReaderPtr reverse_mapping_reader, DocHybridTime truncate_time)
       : log_prefix_(log_prefix), key_bounds_(key_bounds),
         reverse_mapping_reader_(std::move(reverse_mapping_reader)),
         truncate_(truncate_time) {
@@ -411,11 +418,12 @@ class VectorMergeFilter : public vector_index::VectorLSMMergeFilter {
 
   rocksdb::FilterDecision Filter(vector_index::VectorId vector_id, Slice payload) override {
     if (FLAGS_vector_index_skip_filter_check) {
+      kept_unknown_write_time_ = true;
       return rocksdb::FilterDecision::kKeep;
     }
 
-    auto [decision, written_after_truncate] = DoFilter(vector_id, payload);
-    if (decision == rocksdb::FilterDecision::kKeep && !written_after_truncate) {
+    auto [decision, unknown_write_time] = DoFilter(vector_id, payload);
+    if (decision == rocksdb::FilterDecision::kKeep && unknown_write_time) {
       kept_unknown_write_time_ = true;
     }
     VLOG_WITH_PREFIX(4) << "Filtering " << vector_id << " => " << decision;
@@ -424,19 +432,23 @@ class VectorMergeFilter : public vector_index::VectorLSMMergeFilter {
 
   HybridTime MinKeptVectorHybridTime() const override {
     return truncate_ && !kept_unknown_write_time_
-        ? truncate_.time().Incremented() : HybridTime::kMin;
+        ? truncate_.hybrid_time().Incremented() : HybridTime::kMin;
+  }
+
+  HybridTime HistoryCutoff() const override {
+    return truncate_ ? truncate_.hybrid_time() : HybridTime::kMin;
   }
 
  private:
   struct FilterResult {
     rocksdb::FilterDecision decision;
-    // Whether the kept vector is known to be written above the truncate.
-    bool written_after_truncate = false;
+    // Also set for the hybrid time of the truncate, which is below MinKeptVectorHybridTime.
+    bool unknown_write_time = true;
   };
 
   // Keeps the vector in case of error.
   FilterResult DoFilter(vector_index::VectorId vector_id, Slice payload) {
-    bool written_after_truncate = false;
+    bool unknown_write_time = true;
     if (!payload.empty()) {
       // Vectors of the sibling tablet left by a split are dropped by the key bounds.
       auto within_bounds = IsPayloadWithinKeyBounds(key_bounds_, payload);
@@ -458,14 +470,14 @@ class VectorMergeFilter : public vector_index::VectorLSMMergeFilter {
         if (truncate_.Deletes(content->write_time)) {
           return {rocksdb::FilterDecision::kDiscard};
         }
-        written_after_truncate = content->write_time.is_valid();
+        unknown_write_time = !truncate_.IsBefore(content->write_time);
       }
     }
 
     // Without the reverse mapping compaction cannot tell whether the row of the vector still
     // exists.
     if (!reverse_mapping_reader_) {
-      return {rocksdb::FilterDecision::kKeep, written_after_truncate};
+      return {rocksdb::FilterDecision::kKeep, unknown_write_time};
     }
 
     // Use FetchEntry (raw value), not FetchYbctidEntry: only the presence and the time of the
@@ -479,11 +491,14 @@ class VectorMergeFilter : public vector_index::VectorLSMMergeFilter {
     }
     // Drops the vector without a reverse mapping entry, or with one written at or below the
     // truncate. A tombstone has the deletion time: a vector deleted above the truncate was written
-    // above it too. Regular compactions clean up the tombstoned entries.
+    // above it too, or by its transaction, see MinKeptVectorHybridTime. Regular compactions clean
+    // up the tombstoned entries.
     if (!*entry || truncate_.Deletes(entry->write_time)) {
       return {rocksdb::FilterDecision::kDiscard};
     }
-    return {rocksdb::FilterDecision::kKeep, /* written_after_truncate= */ true};
+    return {
+        rocksdb::FilterDecision::kKeep,
+        /* unknown_write_time= */ !truncate_.IsBefore(entry->write_time)};
   }
 
   const std::string& log_prefix_;
@@ -589,34 +604,6 @@ class DocVectorIndexImpl : public DocVectorIndex {
               const std::string& storage_dir,
               uint64_t split_generation,
               const DocVectorIndexThreadPoolProvider& thread_pool_provider) {
-    auto merge_filter_factory = [this]() -> typename LSM::Options::MergeFilterFactory::result_type {
-      DocVectorIndexReverseMappingReaderPtr reader;
-      if (HasReverseMapping()) {
-        reader =
-            VERIFY_RESULT(context_->CreateReverseMappingReader(ReadHybridTime::Max(), nullptr));
-      }
-      // No read is below the cutoff, and no write at or below it is still to be applied.
-      // TODO(#40776): on an xCluster target the cutoff is a local hybrid time, while the truncate
-      // and vector write times are source ones.
-      auto truncate_time = HybridTime::kInvalid;
-      auto cutoff = context_->DeletionsCutoff();
-      if (cutoff.ok()) {
-        auto tombstone_time =
-            context_->IndexedTableTombstoneTime(ReadHybridTime::SingleTime(*cutoff));
-        if (tombstone_time.ok()) {
-          truncate_time = *tombstone_time;
-        } else {
-          LOG_WITH_PREFIX(WARNING)
-              << "Compaction keeps the truncated vectors: " << tombstone_time.status();
-        }
-      } else {
-        LOG_WITH_PREFIX(WARNING)
-            << "Compaction keeps the truncated vectors: " << cutoff.status();
-      }
-      return std::make_unique<VectorMergeFilter>(
-          lsm_.LogPrefix(), context_->key_bounds(), std::move(reader), truncate_time);
-    };
-
     name_ = RemoveLogPrefixColon(log_prefix);
     auto thread_pools = thread_pool_provider();
     const auto distance_kind = ConvertDistanceKind(options_.dist_type());
@@ -639,7 +626,7 @@ class DocVectorIndexImpl : public DocVectorIndex {
       .wait_frontier_durable = [this](const storage::UserFrontier& frontier) {
         context_->WaitWalDurable(down_cast<const ConsensusFrontier&>(frontier).op_id());
       },
-      .vector_merge_filter_factory = std::move(merge_filter_factory),
+      .vector_merge_filter_factory = [this] { return CreateMergeFilter(); },
       // Only indexes without the reverse mapping get deletions, see
       // VectorIndexesUpdater::DeleteVectors. A backfill inserts the vectors of the rows it read
       // later than their deletions, so they stay until it is done.
@@ -995,6 +982,44 @@ class DocVectorIndexImpl : public DocVectorIndex {
     return lsm_.Search(query_vector, search_options);
   }
 
+  Result<vector_index::VectorLSMMergeFilterPtr> CreateMergeFilter() {
+    // Before the reader, which blocks the tablet shutdown while it exists: this could wait for WAL.
+    auto truncate_time = CompactionTruncateTime();
+    if (!truncate_time.ok()) {
+      LOG_WITH_PREFIX(WARNING)
+          << "Compaction keeps the truncated vectors: " << truncate_time.status();
+    }
+    DocVectorIndexReverseMappingReaderPtr reader;
+    if (HasReverseMapping()) {
+      reader = VERIFY_RESULT(context_->CreateReverseMappingReader(ReadHybridTime::Max(), nullptr));
+    }
+    return std::make_unique<VectorMergeFilter>(
+        lsm_.LogPrefix(), context_->key_bounds(), std::move(reader),
+        truncate_time.ok() ? *truncate_time : DocHybridTime::kInvalid);
+  }
+
+  // Returns the time of the in-place truncate whose vectors a compaction drops, invalid when there
+  // is none. No read is below the cutoff, and no write at or below it is still to be applied.
+  // TODO(#40776): on an xCluster target the cutoff is a local hybrid time, while the truncate and
+  // vector write times are source ones.
+  Result<DocHybridTime> CompactionTruncateTime() const {
+    // Taking the cutoff advances the history cutoff of the tablet, so not without a truncate.
+    auto last_truncate_time = VERIFY_RESULT(
+        context_->IndexedTableTombstoneTime(ReadHybridTime::Max()));
+    if (!last_truncate_time.is_valid()) {
+      return last_truncate_time;
+    }
+    auto cutoff = VERIFY_RESULT(context_->DeletionsCutoff());
+    auto truncate_time = VERIFY_RESULT(
+        context_->IndexedTableTombstoneTime(ReadHybridTime::SingleTime(cutoff)));
+    if (truncate_time.is_valid()) {
+      // A power loss could still drop the truncate from the WAL and bring its rows back, while the
+      // vectors dropped by it would stay lost.
+      RETURN_NOT_OK(context_->WaitAppliedWalDurable());
+    }
+    return truncate_time;
+  }
+
   // Detects whether a new split occurred. If so, records the new split generation and
   // split_min_chunk_serial_no so ParentDataCompacted() can check whether all inherited chunks gone.
   Status InitFrontiers(uint64_t split_generation) {
@@ -1103,12 +1128,6 @@ class DocVectorIndexImpl : public DocVectorIndex {
 };
 
 } // namespace
-
-Result<Slice> DocVectorIndexReverseMappingReader::Fetch(
-    const vector_index::VectorId& vector_id) {
-  auto key = dockv::DocVectorKey(vector_id);
-  return Fetch(key);
-}
 
 Result<DocVectorIndexReverseMappingEntry> DocVectorIndexReverseMappingReader::FetchYbctidEntry(
     const vector_index::VectorId& vector_id) {

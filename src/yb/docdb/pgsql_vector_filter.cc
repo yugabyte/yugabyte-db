@@ -41,7 +41,8 @@ DEFINE_RUNTIME_bool(vector_index_skip_filter_check, false,
 DEFINE_RUNTIME_bool(vector_index_no_deletions_skip_filter_check, true,
     "Whether to skip filter check during vector index search if table does not have "
     "updates/deletions. When false, the search reads the row of every candidate whose ybctid comes "
-    "from its payload, also for an index which decides candidates by its vector deletions.");
+    "from its payload, also for an index which decides candidates by its vector deletions. The "
+    "vectors deleted by an in-place truncate of a colocated table are skipped without it.");
 
 DECLARE_bool(vector_index_dump_stats);
 
@@ -69,6 +70,17 @@ struct PgsqlVectorFilter::ResolvedCandidate {
   // The time of the reverse mapping entry, when the candidate is resolved through it. Valid until
   // the next fetch of the reader.
   EncodedDocHybridTimeRef reverse_mapping_write_time;
+
+  ResolvedCandidate(Slice ybctid_, DocHybridTime write_time_)
+      : ybctid(ybctid_), write_time(write_time_) {}
+
+  explicit ResolvedCandidate(const dockv::DocVectorIndexPayloadContent& content)
+      : ResolvedCandidate(content.ybctid, content.write_time) {}
+
+  // For an entry with the ybctid as its value, see FetchYbctidEntry.
+  explicit ResolvedCandidate(const DocVectorIndexReverseMappingEntry& entry)
+      : ybctid(entry.value), write_time(DocHybridTime::kInvalid),
+        reverse_mapping_write_time(entry.write_time) {}
 };
 
 // Decides which candidates of a vector index search are results: finds the row of a candidate and
@@ -76,7 +88,7 @@ struct PgsqlVectorFilter::ResolvedCandidate {
 // CreateCandidateChecker.
 class PgsqlVectorFilter::CandidateChecker {
  public:
-  explicit CandidateChecker(HybridTime truncate_time)
+  explicit CandidateChecker(DocHybridTime truncate_time)
       : truncate_(truncate_time) {
   }
 
@@ -121,7 +133,7 @@ class PgsqlVectorFilter::CandidateChecker {
 class PgsqlVectorFilter::ReverseMappingOnlyChecker : public CandidateChecker {
  public:
   ReverseMappingOnlyChecker(
-      const PgsqlReadOperationData& data, RequestFilter request_filter, HybridTime truncate_time)
+      const PgsqlReadOperationData& data, RequestFilter request_filter, DocHybridTime truncate_time)
       : CandidateChecker(truncate_time), data_(data), request_filter_(request_filter) {
   }
 
@@ -138,12 +150,7 @@ class PgsqlVectorFilter::ReverseMappingOnlyChecker : public CandidateChecker {
   Result<ResolvedCandidate> Resolve(
       const vector_index::VectorId& vector_id, Slice payload) override {
     // Missing entry or tombstone means the vector was removed.
-    auto entry = VERIFY_RESULT(reader_->FetchYbctidEntry(vector_id));
-    return ResolvedCandidate {
-      .ybctid = entry.value,
-      .write_time = DocHybridTime::kInvalid,
-      .reverse_mapping_write_time = entry.write_time,
-    };
+    return ResolvedCandidate(VERIFY_RESULT(reader_->FetchYbctidEntry(vector_id)));
   }
 
   Result<VectorCandidateDecision> Decide(
@@ -187,7 +194,7 @@ class PgsqlVectorFilter::HybridChecker : public CandidateChecker {
  public:
   HybridChecker(
       const PgsqlReadOperationData& data, RequestFilter request_filter,
-      CheckEveryRow check_every_row, HybridTime truncate_time)
+      CheckEveryRow check_every_row, DocHybridTime truncate_time)
       : CandidateChecker(truncate_time),
         data_(data),
         read_rows_(data.table_has_vector_deletion || request_filter || check_every_row) {
@@ -204,18 +211,10 @@ class PgsqlVectorFilter::HybridChecker : public CandidateChecker {
   Result<ResolvedCandidate> Resolve(
       const vector_index::VectorId& vector_id, Slice payload) override {
     if (!truncate_) {
-      return ResolvedCandidate {
-        .ybctid = VERIFY_RESULT(dockv::DocVectorIndexPayloadYbctid(payload)),
-        .write_time = DocHybridTime::kInvalid,
-        .reverse_mapping_write_time = {},
-      };
+      return ResolvedCandidate(
+          VERIFY_RESULT(dockv::DocVectorIndexPayloadYbctid(payload)), DocHybridTime::kInvalid);
     }
-    auto content = VERIFY_RESULT(dockv::DecodeDocVectorIndexPayload(payload));
-    return ResolvedCandidate {
-      .ybctid = content.ybctid,
-      .write_time = content.write_time,
-      .reverse_mapping_write_time = {},
-    };
+    return ResolvedCandidate(VERIFY_RESULT(dockv::DecodeDocVectorIndexPayload(payload)));
   }
 
   Result<VectorCandidateDecision> Decide(
@@ -243,7 +242,7 @@ class PgsqlVectorFilter::PayloadOnlyChecker : public CandidateChecker {
  public:
   PayloadOnlyChecker(
       const PgsqlReadOperationData& data, RequestFilter request_filter,
-      CheckEveryRow check_every_row, HybridTime truncate_time)
+      CheckEveryRow check_every_row, DocHybridTime truncate_time)
       : CandidateChecker(truncate_time),
         data_(data),
         request_filter_(request_filter),
@@ -270,17 +269,16 @@ class PgsqlVectorFilter::PayloadOnlyChecker : public CandidateChecker {
 
   Result<ResolvedCandidate> Resolve(
       const vector_index::VectorId& vector_id, Slice payload) override {
-    auto content = VERIFY_RESULT(dockv::DecodeDocVectorIndexPayload(payload));
-    return ResolvedCandidate {
-      .ybctid = content.ybctid,
-      .write_time = content.write_time,
-      .reverse_mapping_write_time = {},
-    };
+    return ResolvedCandidate(VERIFY_RESULT(dockv::DecodeDocVectorIndexPayload(payload)));
   }
 
   Result<VectorCandidateDecision> Decide(
       const vector_index::VectorId& vector_id, const ResolvedCandidate& candidate) override {
     const auto& write_time = candidate.write_time;
+    // The truncate is visible at the read time, and so is every vector it deletes.
+    if (truncate_.Deletes(write_time)) {
+      return VectorCandidateDecision::kRemoved;
+    }
     // A vector written before the write time was added to the payload has none. With the flag off
     // the row decides, which also covers the gaps listed below.
     if (!write_time.is_valid() || check_every_row_) {
@@ -289,9 +287,6 @@ class PgsqlVectorFilter::PayloadOnlyChecker : public CandidateChecker {
     auto visible = Visible(write_time.hybrid_time(), candidate.ybctid);
     if (visible != VectorCandidateDecision::kAccepted) {
       return visible;
-    }
-    if (truncate_.Deletes(write_time)) {
-      return VectorCandidateDecision::kRemoved;
     }
     // TODO(#40776): on an xCluster target the deletions are at local hybrid times, while the rows
     // keep the hybrid times of the source.
@@ -352,7 +347,7 @@ class PgsqlVectorFilter::PayloadOnlyChecker : public CandidateChecker {
 // table which writes no reverse mapping stores payloads, see DocVectorIndex::StoresPayload.
 std::unique_ptr<PgsqlVectorFilter::CandidateChecker> PgsqlVectorFilter::CreateCandidateChecker(
     const PgsqlReadOperationData& data, RequestFilter request_filter,
-    CheckEveryRow check_every_row, HybridTime truncate_time) {
+    CheckEveryRow check_every_row, DocHybridTime truncate_time) {
   const auto& index = *data.vector_index;
   if (!index.StoresPayload()) {
     return std::make_unique<ReverseMappingOnlyChecker>(data, request_filter, truncate_time);
@@ -393,7 +388,7 @@ Result<bool> PgsqlVectorFilter::Init(const PgsqlReadOperationData& data) {
   // An in-place truncate of a colocated table deletes the vectors written at or below its table
   // tombstone, see DocVectorIndexContext::IndexedTableTombstoneTime.
   const auto truncate_time = VERIFY_RESULT(data.ql_storage.GetTableTombstoneTime(
-      data.doc_read_context, data.txn_op_context, data.read_operation_data)).hybrid_time();
+      data.doc_read_context, data.txn_op_context, data.read_operation_data));
   // Also for an inactive filter, see GetReverseMappingReader.
   checker_ = CreateCandidateChecker(data, request_filter, check_every_row, truncate_time);
   if (FLAGS_vector_index_skip_filter_check) {

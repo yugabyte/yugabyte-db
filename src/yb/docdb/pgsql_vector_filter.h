@@ -75,7 +75,7 @@ class PgsqlVectorFilter {
 
   static std::unique_ptr<CandidateChecker> CreateCandidateChecker(
       const PgsqlReadOperationData& data, RequestFilter request_filter,
-      CheckEveryRow check_every_row, HybridTime truncate_time);
+      CheckEveryRow check_every_row, DocHybridTime truncate_time);
 
   Status InitRowRead();
 

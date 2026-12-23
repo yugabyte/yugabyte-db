@@ -1404,7 +1404,7 @@ class VectorLSM<Vector, DistanceResult>::CompactionDeletions {
   // The hybrid times of the output chunks.
   VectorLSMChunkHybridTimes output_times;
 
-  // See VectorLSMOptions::compaction_frontier, null when the cutoff is kMin.
+  // See VectorLSMOptions::compaction_frontier, null when no read could miss a removed vector.
   storage::UserFrontierPtr output_frontier;
 };
 
@@ -3996,9 +3996,6 @@ auto VectorLSM<Vector, DistanceResult>::CollectCompactionDeletions(
     for (auto& [index, hybrid_time_filter] : chunks.saved_deletions) {
       result.lookup.Add(std::move(index), hybrid_time_filter);
     }
-    if (options_.compaction_frontier) {
-      result.output_frontier = options_.compaction_frontier(result.cutoff);
-    }
   }
   // Each input removed the vectors deleted at or below its own time already.
   output_times.deletions_applied = chunks.inputs_deletions_applied == HybridTime::kMax
@@ -4065,6 +4062,10 @@ VectorLSM<Vector, DistanceResult>::DoCompactChunks(
     return deletions_result.status();
   }
   auto& deletions = *deletions_result;
+  const auto history_cutoff = std::max(deletions.cutoff, merge_filter->HistoryCutoff());
+  if (options_.compaction_frontier && history_cutoff != HybridTime::kMin) {
+    deletions.output_frontier = options_.compaction_frontier(history_cutoff);
+  }
   const auto num_kept_deletions = deletions.kept.size();
 
   MergingIterator merge_iterator(*this, input_chunks, *merge_filter, deletions);

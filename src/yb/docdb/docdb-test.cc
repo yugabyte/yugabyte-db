@@ -1315,7 +1315,7 @@ class DocDBVectorMetadataCompactionTest
     return min_running_ht_;
   }
 
-  bool VectorIndexesNeedTableTombstone(Slice, HybridTime) const override {
+  bool ShouldKeepTableTombstone(Slice, HybridTime) const override {
     return false;
   }
 

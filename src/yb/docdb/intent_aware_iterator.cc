@@ -832,11 +832,6 @@ Result<const FetchedEntry*> IntentAwareIterator::FetchEntry(
   return fetch_result && fetch_result.key == key ? &fetch_result : nullptr;
 }
 
-Result<Slice> IntentAwareIterator::FetchValue(Slice key, docdb::UpdateFilterKey update_filter_key) {
-  auto* entry = VERIFY_RESULT(FetchEntry(key, update_filter_key));
-  return entry ? entry->value : Slice{};
-}
-
 template <bool kDescending>
 void IntentAwareIterator::FillEntry() {
   if (regular_entry_) {

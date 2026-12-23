@@ -310,8 +310,7 @@ Result<DocHybridTime> QLRocksDBStorage::GetTableTombstoneTime(
     const ReadOperationData& read_operation_data) const {
   const auto& context = doc_read_context.get();
   return docdb::GetTableTombstoneTime(
-      context, dockv::DocKey(context.schema()).Encode().AsSlice(), doc_db_, txn_op_context,
-      read_operation_data);
+      context, context.table_key_prefix(), doc_db_, txn_op_context, read_operation_data);
 }
 
 std::string QLRocksDBStorage::ToString() const {

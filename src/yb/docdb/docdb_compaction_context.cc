@@ -704,6 +704,12 @@ class VectorMetadataFilter {
     return decision;
   }
 
+  // See DocVectorMetadataIteratorProvider::ShouldKeepTableTombstone.
+  bool ShouldKeepTableTombstone(Slice table_key_prefix, HybridTime hybrid_time) const {
+    return iterator_provider_ &&
+           iterator_provider_->ShouldKeepTableTombstone(table_key_prefix, hybrid_time);
+  }
+
  private:
   bool HasKeyBounds() const {
     return key_bounds_ && key_bounds_->IsInitialized();
@@ -920,7 +926,6 @@ class DocDBCompactionFeed : public rocksdb::CompactionFeed, public PackedRowFeed
         vector_metadata_filter_(CreateVectorMetadataFilter(
             compaction_reason, key_bounds_, schema_packing_provider,
             retention_directive_.history_cutoff, vector_metadata_iterator_provider)),
-        vector_indexes_(vector_metadata_iterator_provider),
         metrics_(metrics) {
     // TODO: switch this to VLOG if it becomes too chatty.
     LOG(DETAIL)
@@ -1033,15 +1038,14 @@ class DocDBCompactionFeed : public rocksdb::CompactionFeed, public PackedRowFeed
     return sub_key_ends_.size() == 1 && VERIFY_RESULT(dockv::Value::IsTombstoned(value));
   }
 
-  // Whether the tombstone with the key is the table tombstone of a colocated table which a vector
-  // index needs, see DocVectorMetadataIteratorProvider::VectorIndexesNeedTableTombstone.
-  Result<bool> VectorIndexesNeedTableTombstone(
+  // Whether the tombstone with the key is a table tombstone of a colocated table which must be
+  // kept, see DocVectorMetadataIteratorProvider::ShouldKeepTableTombstone.
+  Result<bool> ShouldKeepTableTombstone(
       Slice key, dockv::KeyEntryType key_type, const EncodedDocHybridTime& doc_ht) const {
-    if (!vector_indexes_ || key_type != dockv::KeyEntryType::kColocationId ||
-        sub_key_ends_.size() != 1) {
+    if (key_type != dockv::KeyEntryType::kColocationId || sub_key_ends_.size() != 1) {
       return false;
     }
-    return vector_indexes_->VectorIndexesNeedTableTombstone(
+    return vector_metadata_filter_->ShouldKeepTableTombstone(
         key.Prefix(sub_key_ends_[0]), VERIFY_RESULT(doc_ht.Decode()).hybrid_time());
   }
 
@@ -1170,7 +1174,6 @@ class DocDBCompactionFeed : public rocksdb::CompactionFeed, public PackedRowFeed
   PendingEntry** last_pending_row_next_ = &first_pending_row_;
 
   std::unique_ptr<VectorMetadataFilter> vector_metadata_filter_;
-  DocVectorMetadataIteratorProvider* const vector_indexes_;
 
   const CompactionMetrics metrics_;
 };
@@ -1578,9 +1581,12 @@ Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) 
   // merge did not happen -- e.g. packing is disabled via gflags so can_start_packing() is false,
   // or repack is not allowed for this row -- dropping the tombstone would resurrect the
   // pre-delete column value. Keep it; a later compaction that performs the merge collects it.
+  //
+  // Exception: a table tombstone that a vector index of the table still needs, see
+  // DocVectorMetadataIteratorProvider::ShouldKeepTableTombstone.
   bool keeping_unmerged_column_tombstone = false;
   if (value_type == dockv::ValueEntryType::kTombstone && !CanHaveOtherDataBefore(encoded_doc_ht) &&
-      !VERIFY_RESULT(VectorIndexesNeedTableTombstone(key, key_type, encoded_doc_ht))) {
+      !VERIFY_RESULT(ShouldKeepTableTombstone(key, key_type, encoded_doc_ht))) {
     if (!packed_row_.active()) {
       DVLOG_WITH_FUNC(4) << "Skipping due to Tombstoned value and no data before";
       return Status::OK();
