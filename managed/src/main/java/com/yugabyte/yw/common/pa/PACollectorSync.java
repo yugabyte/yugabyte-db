@@ -9,6 +9,7 @@ import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.aeon.AeonIntegrationService;
 import com.yugabyte.yw.common.aeon.AeonPipelineRefresher;
 import com.yugabyte.yw.common.aeon.AeonUniverseRegistrar;
+import com.yugabyte.yw.common.audit.otel.YbaOtelCollectorSync;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
@@ -61,6 +62,7 @@ public class PACollectorSync {
   private final AeonUniverseRegistrar aeonUniverseRegistrar;
   private final AeonPipelineRefresher aeonPipelineRefresher;
   private final RuntimeConfGetter confGetter;
+  private final YbaOtelCollectorSync ybaOtelCollectorSync;
 
   /**
    * What was last pushed to which collector, as the destination's {@code updateTime}. The collector
@@ -127,7 +129,8 @@ public class PACollectorSync {
       AeonIntegrationService aeonIntegrationService,
       AeonUniverseRegistrar aeonUniverseRegistrar,
       AeonPipelineRefresher aeonPipelineRefresher,
-      RuntimeConfGetter confGetter) {
+      RuntimeConfGetter confGetter,
+      YbaOtelCollectorSync ybaOtelCollectorSync) {
     this.configFactory = configFactory;
     this.perfAdvisorService = perfAdvisorService;
     this.perfAdvisorClient = perfAdvisorClient;
@@ -140,6 +143,7 @@ public class PACollectorSync {
     this.aeonUniverseRegistrar = aeonUniverseRegistrar;
     this.aeonPipelineRefresher = aeonPipelineRefresher;
     this.confGetter = confGetter;
+    this.ybaOtelCollectorSync = ybaOtelCollectorSync;
   }
 
   public void start() {
@@ -375,6 +379,14 @@ public class PACollectorSync {
         metricService.setFailureStatusMetric(
             buildMetricTemplate(PlatformMetrics.PA_EMBEDDED_COLLECTOR_INIT_STATUS, customer));
       }
+    }
+    // After the customers' integrations are up to date, so a key minted this tick reaches the
+    // collector next to YBA in the same tick. Where an old key is revoked in this tick too, the
+    // exporter's retries cover the seconds until the new one is written.
+    try {
+      ybaOtelCollectorSync.sync(isFollower);
+    } catch (Exception e) {
+      log.error("Failed to update the collector that exports YBA's own series", e);
     }
   }
 

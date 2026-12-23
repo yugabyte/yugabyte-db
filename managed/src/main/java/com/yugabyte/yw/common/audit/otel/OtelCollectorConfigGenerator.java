@@ -187,6 +187,10 @@ public class OtelCollectorConfigGenerator {
   // integration. Its receiver scrapes them on the integration's schedule, apart from the metrics
   // export config, which belongs to the customer's own exporters.
   private static final String AEON = "aeon";
+
+  /** What the memory limiter of the collector next to YBA holds it to. */
+  static final int YBA_COLLECTOR_MEMORY_LIMIT_MIB = 400;
+
   private static final String EXPORT_PURPOSE_AEON = "AEON_METRICS_EXPORT";
 
   /**
@@ -1496,8 +1500,20 @@ public class OtelCollectorConfigGenerator {
       OtelCollectorConfigFormat.PrometheusReceiver receiver,
       List<OtelCollectorConfigFormat.AttributeAction> identity,
       OtelCollectorConfigFormat.BearerTokenAuthExtension auth) {
+    addAeonPipeline(cfg, service, AEON, integration, receiver, identity, auth);
+  }
+
+  /** The Aeon pipeline, its components named {@code name} after their type. */
+  private void addAeonPipeline(
+      OtelCollectorConfigFormat cfg,
+      OtelCollectorConfigFormat.Service service,
+      String name,
+      AeonIntegration integration,
+      OtelCollectorConfigFormat.PrometheusReceiver receiver,
+      List<OtelCollectorConfigFormat.AttributeAction> identity,
+      OtelCollectorConfigFormat.BearerTokenAuthExtension auth) {
     withoutHelp(receiver);
-    String receiverName = RECEIVER_PREFIX_PROMETHEUS + AEON;
+    String receiverName = RECEIVER_PREFIX_PROMETHEUS + name;
     cfg.getReceivers().put(receiverName, receiver);
 
     UniverseMetricsExporterConfig defaults = new UniverseMetricsExporterConfig();
@@ -1514,14 +1530,14 @@ public class OtelCollectorConfigGenerator {
     batch.setTimeout(defaults.getSendBatchTimeoutSeconds() + "s");
     List<String> processors =
         ImmutableList.of(
-            PROCESSOR_PREFIX_MEMORY_LIMITER + AEON,
-            PROCESSOR_PREFIX_ATTRIBUTES + AEON,
-            PROCESSOR_PREFIX_BATCH + AEON);
+            PROCESSOR_PREFIX_MEMORY_LIMITER + name,
+            PROCESSOR_PREFIX_ATTRIBUTES + name,
+            PROCESSOR_PREFIX_BATCH + name);
     cfg.getProcessors().put(processors.get(0), memoryLimiter);
     cfg.getProcessors().put(processors.get(1), attributes);
     cfg.getProcessors().put(processors.get(2), batch);
 
-    String authName = "bearertokenauth/" + AEON;
+    String authName = "bearertokenauth/" + name;
     cfg.getExtensions().put(authName, auth);
     service.setExtensions(new ArrayList<>(cfg.getExtensions().keySet()));
 
@@ -1532,7 +1548,7 @@ public class OtelCollectorConfigGenerator {
     OtelCollectorConfigFormat.AuthConfig authConfig = new OtelCollectorConfigFormat.AuthConfig();
     authConfig.setAuthenticator(authName);
     exporter.setAuth(authConfig);
-    String exporterName = "otlphttp/" + AEON;
+    String exporterName = "otlphttp/" + name;
     cfg.getExporters()
         .put(exporterName, setExporterCommonConfig(exporter, false, true, ExportType.METRICS));
 
@@ -1540,7 +1556,104 @@ public class OtelCollectorConfigGenerator {
     pipeline.setReceivers(ImmutableList.of(receiverName));
     pipeline.setProcessors(processors);
     pipeline.setExporters(ImmutableList.of(exporterName));
-    service.getPipelines().put(PIPELINE_PREFIX_METRICS + AEON, pipeline);
+    service.getPipelines().put(PIPELINE_PREFIX_METRICS + name, pipeline);
+  }
+
+  /**
+   * Where the collector next to YBA reads YBA's metrics: YBA's Prometheus, through its federation
+   * endpoint. {@code passwordFile} is null when Prometheus takes no basic auth.
+   */
+  public record YbaPrometheusSource(
+      String scheme, String address, String federatePath, String username, String passwordFile) {}
+
+  /**
+   * What the collector next to YBA sends to one Aeon integration: the series its file_sd {@code
+   * targetsFile} selects, with the key in {@code tokenFile}.
+   */
+  public record YbaAeonExport(AeonIntegration integration, String targetsFile, String tokenFile) {}
+
+  /**
+   * The config of the collector that runs next to YBA. Each Aeon integration gets a pipeline of its
+   * own, whose receiver federates from YBA's Prometheus the series its targets file names: one
+   * target per universe and selector, each scraped at the integration's interval. Targets and keys
+   * live in files the collector rereads, so only a change in the integrations changes this config.
+   */
+  public String generateYbaCollectorConfig(
+      YbaPrometheusSource source, List<YbaAeonExport> exports) {
+    OtelCollectorConfigFormat cfg = new OtelCollectorConfigFormat();
+    OtelCollectorConfigFormat.Service service = new OtelCollectorConfigFormat.Service();
+    // Nothing reads the collector's own metrics, and a port could clash with YBA's neighbours.
+    OtelCollectorConfigFormat.TelemetryConfig telemetry =
+        new OtelCollectorConfigFormat.TelemetryConfig();
+    OtelCollectorConfigFormat.MetricsConfig telemetryMetrics =
+        new OtelCollectorConfigFormat.MetricsConfig();
+    telemetryMetrics.setLevel("none");
+    telemetry.setMetrics(telemetryMetrics);
+    service.setTelemetry(telemetry);
+    cfg.setService(service);
+
+    for (YbaAeonExport export : exports) {
+      String name = AEON + "_" + export.integration().getUuid();
+      OtelCollectorConfigFormat.ScrapeConfig scrapeConfig =
+          new OtelCollectorConfigFormat.ScrapeConfig();
+      scrapeConfig.setJob_name(name);
+      scrapeConfig.setScheme(source.scheme());
+      scrapeConfig.setMetrics_path(source.federatePath());
+      scrapeConfig.setHonor_labels(true);
+      if ("https".equals(source.scheme())) {
+        // YBA's own Prometheus, which YBA reaches the same way.
+        OtelCollectorConfigFormat.TlsConfig tls = new OtelCollectorConfigFormat.TlsConfig();
+        tls.setInsecure_skip_verify(true);
+        scrapeConfig.setTls_config(tls);
+      }
+      if (source.passwordFile() != null) {
+        OtelCollectorConfigFormat.ScrapeBasicAuth basicAuth =
+            new OtelCollectorConfigFormat.ScrapeBasicAuth();
+        basicAuth.setUsername(source.username());
+        basicAuth.setPassword_file(source.passwordFile());
+        scrapeConfig.setBasic_auth(basicAuth);
+      }
+      OtelCollectorConfigFormat.FileSdConfig fileSd = new OtelCollectorConfigFormat.FileSdConfig();
+      fileSd.setFiles(ImmutableList.of(export.targetsFile()));
+      scrapeConfig.setFile_sd_configs(ImmutableList.of(fileSd));
+
+      OtelCollectorConfigFormat.PrometheusConfig prometheusConfig =
+          new OtelCollectorConfigFormat.PrometheusConfig();
+      OtelCollectorConfigFormat.GlobalConfig globalConfig =
+          new OtelCollectorConfigFormat.GlobalConfig();
+      // Each target carries its own interval; this applies to none.
+      int interval = export.integration().getMetricsScrapeIntervalSec();
+      globalConfig.setScrape_interval(interval + "s");
+      globalConfig.setScrape_timeout(interval + "s");
+      prometheusConfig.setGlobal(globalConfig);
+      prometheusConfig.setScrape_configs(ImmutableList.of(scrapeConfig));
+      OtelCollectorConfigFormat.PrometheusReceiver receiver =
+          new OtelCollectorConfigFormat.PrometheusReceiver();
+      receiver.setConfig(prometheusConfig);
+
+      // The series carry their universe already; only what they are for is added.
+      List<OtelCollectorConfigFormat.AttributeAction> identity = new ArrayList<>();
+      identity.add(
+          new OtelCollectorConfigFormat.AttributeAction(
+              ExportLabel.EXPORT_PURPOSE.getAttributeName(), EXPORT_PURPOSE_AEON, "upsert", null));
+      addAeonPipeline(
+          cfg,
+          service,
+          name,
+          export.integration(),
+          receiver,
+          identity,
+          aeonTokenFromFile(export.tokenFile()));
+      // Below the yugaware chart's 512Mi for the container, so the limiter acts before the kernel.
+      ((OtelCollectorConfigFormat.MemoryLimiterProcessor)
+              cfg.getProcessors().get(PROCESSOR_PREFIX_MEMORY_LIMITER + name))
+          .setLimit_mib(YBA_COLLECTOR_MEMORY_LIMIT_MIB);
+    }
+
+    Object plainConfig = Json.mapper().convertValue(cfg, Object.class);
+    StringWriter writer = new StringWriter();
+    collectorConfigYaml().dump(plainConfig, writer);
+    return writer.toString();
   }
 
   /** Has the receiver's DB server targets leave out HELP and TYPE. */
