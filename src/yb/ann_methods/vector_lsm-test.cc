@@ -636,6 +636,9 @@ Status VectorLSMTestBase::OpenVectorLSM(
       result->SetHistoryCutoff(history_cutoff);
       return result;
     },
+    .drop_non_idempotent_frontiers = [](storage::UserFrontiers& frontiers) {
+      down_cast<TestFrontier&>(frontiers.Largest()).SetUpdateLog("");
+    },
     .write_time_extractor = write_time_extractor_,
     .file_extension = "",
     .metric_entity = vector_index_metric_entity_,
@@ -3450,6 +3453,48 @@ TEST_P(VectorLSMTest, CompactionChunkCapacityRespectsMemStoreLimit) {
   for (auto capacity : capacities) {
     ASSERT_EQ(capacity, max_vectors_per_output_chunk);
   }
+}
+
+// An output chunk that starts in the middle of an input chunk gets that chunk's frontiers without
+// the fields whose merge is not idempotent: the previous output already has them.
+TEST_P(VectorLSMTest, CompactionSplitInputChunkFrontiers) {
+  constexpr size_t kDimensions = 1024;
+  constexpr size_t kVectorsPerChunk = 2048;
+  constexpr size_t kMemStoreLimitMb = 1;
+  const std::string kNames = "abcd";
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
+  ANNOTATE_UNPROTECTED_WRITE(
+      FLAGS_vector_index_compaction_chunk_max_memstore_size_mb) = kMemStoreLimitMb;
+  ANNOTATE_UNPROTECTED_WRITE(
+      FLAGS_vector_index_compaction_chunk_max_memstore_size_percentage) = 0;
+
+  FloatVectorLSM lsm;
+  ASSERT_OK(OpenVectorLSM(lsm, kDimensions, kVectorsPerChunk));
+
+  const size_t max_vectors_per_output_chunk =
+      lsm.EstimateNumVectorsForBytes(kMemStoreLimitMb * 1_MB);
+  ASSERT_GT(max_vectors_per_output_chunk, 0);
+  // Not a multiple of the output chunk size, so the outputs end in the middle of input chunks.
+  const size_t vectors_per_input_chunk =
+      max_vectors_per_output_chunk + std::max<size_t>(max_vectors_per_output_chunk / 4, 1);
+  ASSERT_LT(vectors_per_input_chunk, kVectorsPerChunk);
+  for (auto name : kNames) {
+    auto entries = RandomEntries(kDimensions, vectors_per_input_chunk, store_vector_payload());
+    TestFrontiers frontiers(entries);
+    frontiers.Largest().SetUpdateLog(std::string(1, name));
+    ASSERT_OK(lsm.Insert(std::move(entries), { .frontiers = &frontiers }));
+    ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+    ASSERT_OK(lsm.Flush(/* wait = */ true));
+  }
+  ASSERT_EQ(lsm.NumImmutableChunks(), kNames.size());
+
+  ASSERT_OK(lsm.Compact(/* wait = */ true));
+  ASSERT_GT(lsm.NumImmutableChunks(), kNames.size());
+  // Each input chunk's update reaches the output chunks once.
+  auto flushed = lsm.GetFlushedFrontier();
+  ASSERT_TRUE(flushed);
+  ASSERT_EQ(down_cast<const TestFrontier&>(*flushed).update_log(), kNames);
 }
 
 // Without a mem-store budget the single output chunk takes the whole input, so it must be sized

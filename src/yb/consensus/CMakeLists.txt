@@ -106,6 +106,7 @@ add_library(log ${LOG_SRCS})
 add_dependencies(log gen_src_yb_rpc_any_proto)
 
 target_link_libraries(log
+  cdc_flags
   server_common
   gutil
   yb_common

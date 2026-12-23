@@ -2611,6 +2611,28 @@ templates:
         Embedded Performance Advisor collector initialization failed -
         check YBA logs for details or contact YB support team
 
+  AEON_INTEGRATION_ERROR:
+    name: Aeon Integration Error
+    description: >-
+      YugabyteDB Anywhere has not been able to bring a YugabyteDB Aeon integration up to date:
+      mint or revoke its integration keys, give it to a Performance Advisor collector, or finish
+      deleting it
+    queryTemplate: last_over_time(ybp_aeon_integration_status[5m]) {{ query_condition }} 1
+    createForNewCustomer: true
+    defaultDurationSec: 1800
+    defaultThresholdMap:
+      SEVERE:
+        threshold: 1.0
+    targetType: PLATFORM
+    defaultThresholdCondition: LESS_THAN
+    defaultThresholdUnit: STATUS
+    thresholdMaxValue: 1.0
+    thresholdReadOnly: true
+    annotations:
+      summary: >-
+        YugabyteDB Aeon integration '{{ $labels.source_name }}' has failed to sync for the
+        configured time interval - see its last error under Integrations, Perf Advisor, Aeon
+
   YBA_NODE_CPU_USAGE:
     name: YBA node CPU usage
     description: Average YBA node CPU usage percentage for 30 minutes is above threshold

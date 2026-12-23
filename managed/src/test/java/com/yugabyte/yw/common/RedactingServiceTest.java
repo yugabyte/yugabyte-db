@@ -114,6 +114,19 @@ public class RedactingServiceTest {
     assertEquals(SECRET_REPLACEMENT, enabled.get("ysqlPassword").asText());
   }
 
+  /** The create and edit requests of an Aeon integration carry its service key into the audit. */
+  @Test
+  public void testAeonServiceKeyIsRedactedForLogs() {
+    ObjectNode jsonNode = mapper.createObjectNode();
+    jsonNode.put("name", "aeon-prod");
+    jsonNode.put("service_key", "eyJhbGciOi.payload.signature");
+
+    JsonNode redacted =
+        RedactingService.filterSecretFields(jsonNode, RedactionTarget.LOGS, null, null, false);
+    assertEquals(SECRET_REPLACEMENT, redacted.get("service_key").asText());
+    assertEquals("aeon-prod", redacted.get("name").asText());
+  }
+
   @Test
   public void testLogsYcqlLdapBindPasswdRedactionIgnoresApiConfig() {
     ObjectNode jsonNode = mapper.createObjectNode();

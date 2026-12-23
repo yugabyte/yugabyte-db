@@ -316,7 +316,7 @@ Result<bool> ModifyManifestChunks(
 Result<bool> VectorLSMMetadataModifyChunkFrontiers(
     Env* env, const std::string& dir,
     const std::function<storage::UserFrontiersPtr()>& frontiers_factory,
-    const std::function<void(storage::UserFrontiers&)>& modify,
+    const FrontiersModifier& modify,
     const storage::UserFrontiers& added_chunk_frontiers) {
   return ModifyManifestChunks(
       env, dir, "chunk frontiers", [&](std::vector<VectorLSMChunkPB>& chunks) -> Status {
