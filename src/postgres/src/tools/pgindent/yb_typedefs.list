@@ -429,6 +429,7 @@ YbginBuildState
 YbginColumnEntries
 YbginEntryFrequency
 YbginRequiredEntry
+YbginSampleValue
 YbginScanOpaque
 YbginScanOpaqueData
 YbpgmCatalogCacheMetricsEntry

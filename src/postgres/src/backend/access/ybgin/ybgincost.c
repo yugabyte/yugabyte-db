@@ -71,6 +71,16 @@ typedef struct YbginColumnEntries
 } YbginColumnEntries;
 
 /*
+ * A value of a column, with the fraction of the rows of its relation that
+ * the value stands for.
+ */
+typedef struct YbginSampleValue
+{
+	Datum		value;
+	Selectivity frequency;
+} YbginSampleValue;
+
+/*
  * Whether a scan that looks up 'required' reads the index rows of 'entry'.
  * For a partial match the opclass decides, as in collectMatchBitmap().  The
  * opclass's answer agrees with the scan as long as the range of entries that
@@ -141,16 +151,71 @@ ybgin_add_value_entries(GinState *ginstate, YbginColumnEntries *col,
 }
 
 /*
+ * ybgin_sample_values
+ *	  Sets *values to the values that the statistics of a column hold, each
+ *	  with the fraction of the relation's rows that it stands for, and
+ *	  returns their number.
+ *
+ * The values are the column's most common values and its histogram, the
+ * values that generic_restriction_selectivity() applies an operator to.  A
+ * most common value stands for the rows that have it.  The values of the
+ * histogram stand in equal parts for the rows whose value is neither null
+ * nor a most common value.
+ *
+ * The values stay in the current memory context, with the statistics that
+ * they point into.
+ */
+static int
+ybgin_sample_values(VariableStatData *vardata, YbginSampleValue **values)
+{
+	Form_pg_statistic stats =
+		(Form_pg_statistic) GETSTRUCT(vardata->statsTuple);
+	double		sumcommon = 0.0;
+	AttStatsSlot mcv;
+	AttStatsSlot histogram;
+	int			nvalues = 0;
+
+	/* A slot that the statistics do not have comes back with no value. */
+	(void) get_attstatsslot(&mcv, vardata->statsTuple,
+							STATISTIC_KIND_MCV, InvalidOid,
+							ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS);
+	(void) get_attstatsslot(&histogram, vardata->statsTuple,
+							STATISTIC_KIND_HISTOGRAM, InvalidOid,
+							ATTSTATSSLOT_VALUES);
+
+	*values = palloc((mcv.nvalues + histogram.nvalues) *
+					 sizeof(YbginSampleValue));
+
+	for (int i = 0; i < mcv.nvalues; i++)
+	{
+		sumcommon += mcv.numbers[i];
+		(*values)[nvalues].value = mcv.values[i];
+		(*values)[nvalues].frequency = mcv.numbers[i];
+		nvalues++;
+	}
+
+	for (int i = 0; i < histogram.nvalues; i++)
+	{
+		(*values)[nvalues].value = histogram.values[i];
+		(*values)[nvalues].frequency =
+			Max(1.0 - stats->stanullfrac - sumcommon, 0.0) /
+			histogram.nvalues;
+		nvalues++;
+	}
+
+	return nvalues;
+}
+
+/*
  * ybgin_collect_column_entries
  *	  The entries of the indexed column and the index rows of each, as far as
  *	  the column's statistics tell.
  *
  * Where ANALYZE collects the frequencies of the column's elements and the
  * elements are the index's entries, as for a tsvector or an array column,
- * the listed elements are the entries.  Otherwise the column's most common
- * values and its histogram stand for the column: the entries of each such
- * value are extracted, the way generic_restriction_selectivity() applies an
- * operator to those values.
+ * the listed elements are the entries.  Otherwise the column's sample values
+ * (ybgin_sample_values()) stand for the column, and the entries of each are
+ * extracted.
  *
  * The entries stay in the current memory context, with the statistics that
  * they point into.
@@ -161,8 +226,9 @@ ybgin_collect_column_entries(GinState *ginstate, VariableStatData *vardata,
 {
 	Form_pg_statistic stats =
 		(Form_pg_statistic) GETSTRUCT(vardata->statsTuple);
-	double		sumcommon = 0.0;
 	AttStatsSlot sslot;
+	YbginSampleValue *values;
+	int			nvalues;
 
 	memset(col, 0, sizeof(YbginColumnEntries));
 
@@ -189,32 +255,10 @@ ybgin_collect_column_entries(GinState *ginstate, VariableStatData *vardata,
 		return;
 	}
 
-	if (get_attstatsslot(&sslot, vardata->statsTuple,
-						 STATISTIC_KIND_MCV, InvalidOid,
-						 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS))
-	{
-		for (int i = 0; i < sslot.nvalues; i++)
-		{
-			sumcommon += sslot.numbers[i];
-			ybgin_add_value_entries(ginstate, col, sslot.values[i],
-									sslot.numbers[i]);
-		}
-	}
-
-	if (get_attstatsslot(&sslot, vardata->statsTuple,
-						 STATISTIC_KIND_HISTOGRAM, InvalidOid,
-						 ATTSTATSSLOT_VALUES))
-	{
-		/*
-		 * The histogram stands for the rows whose value is neither null nor
-		 * a most common value.
-		 */
-		Selectivity each = Max(1.0 - stats->stanullfrac - sumcommon, 0.0) /
-			sslot.nvalues;
-
-		for (int i = 0; i < sslot.nvalues; i++)
-			ybgin_add_value_entries(ginstate, col, sslot.values[i], each);
-	}
+	nvalues = ybgin_sample_values(vardata, &values);
+	for (int i = 0; i < nvalues; i++)
+		ybgin_add_value_entries(ginstate, col, values[i].value,
+								values[i].frequency);
 }
 
 /* qsort_arg comparator of the entries of a YbginColumnEntries */
@@ -325,60 +369,35 @@ ybgin_required_entry(GinState *ginstate, Datum query, StrategyNumber strategy,
  *	  relation, as in the inner scan of a nested loop join, averaged over the
  *	  rows of that relation.
  *
- * 'queries' has the statistics of the query: its most common values and its
- * histogram stand for its values, and a null has no index rows to read.  The
- * result is zero, for no estimate, where the statistics hold no value, where
- * a value has no entry to look up, and where a value has a partial match,
- * which would take a pass over 'col' for each value.
+ * 'queries' has the statistics of the query, and its sample values
+ * (ybgin_sample_values()) stand for its values.  A null has no index rows to
+ * read.  The result is zero, for no estimate, where the statistics hold no
+ * value, where a value has no entry to look up, and where a value has a
+ * partial match, which would take a pass over 'col' for each value.
  */
 static Selectivity
 ybgin_entry_frequency_over_queries(GinState *ginstate, YbginColumnEntries *col,
 								   VariableStatData *queries,
 								   StrategyNumber strategy)
 {
-	Form_pg_statistic stats =
-		(Form_pg_statistic) GETSTRUCT(queries->statsTuple);
+	YbginSampleValue *values;
+	int			nvalues = ybgin_sample_values(queries, &values);
 	Selectivity frequency = 0.0;
-	double		sumcommon = 0.0;
-	AttStatsSlot sslot;
-	YbginRequiredEntry required;
 
 	qsort_arg(col->items, col->nitems, sizeof(YbginEntryFrequency),
 			  ybgin_compare_column_entries, ginstate);
 	col->sorted = true;
 
-	if (get_attstatsslot(&sslot, queries->statsTuple,
-						 STATISTIC_KIND_MCV, InvalidOid,
-						 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS))
+	for (int i = 0; i < nvalues; i++)
 	{
-		for (int i = 0; i < sslot.nvalues; i++)
-		{
-			if (!ybgin_required_entry(ginstate, sslot.values[i], strategy,
-									  &required) ||
-				required.partial_match)
-				return 0.0;
-			sumcommon += sslot.numbers[i];
-			frequency += sslot.numbers[i] *
-				ybgin_entry_frequency(ginstate, col, &required);
-		}
-	}
+		YbginRequiredEntry required;
 
-	if (get_attstatsslot(&sslot, queries->statsTuple,
-						 STATISTIC_KIND_HISTOGRAM, InvalidOid,
-						 ATTSTATSSLOT_VALUES))
-	{
-		Selectivity each = Max(1.0 - stats->stanullfrac - sumcommon, 0.0) /
-			sslot.nvalues;
-
-		for (int i = 0; i < sslot.nvalues; i++)
-		{
-			if (!ybgin_required_entry(ginstate, sslot.values[i], strategy,
-									  &required) ||
-				required.partial_match)
-				return 0.0;
-			frequency += each *
-				ybgin_entry_frequency(ginstate, col, &required);
-		}
+		if (!ybgin_required_entry(ginstate, values[i].value, strategy,
+								  &required) ||
+			required.partial_match)
+			return 0.0;
+		frequency += values[i].frequency *
+			ybgin_entry_frequency(ginstate, col, &required);
 	}
 
 	return frequency;
