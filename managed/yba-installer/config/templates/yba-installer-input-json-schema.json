@@ -324,6 +324,9 @@
           "properties": {
             "enabled": {
               "type": "boolean"
+            },
+            "metricsPort": {
+              "type": "integer"
             }
           }
         },

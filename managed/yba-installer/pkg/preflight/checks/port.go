@@ -51,6 +51,9 @@ func (p portCheck) Execute() Result {
 	if viper.GetBool("nodeExporter.enabled") {
 		ports = append(ports, viper.GetInt("nodeExporter.port"))
 	}
+	if viper.GetBool("otelCollector.enabled") {
+		ports = append(ports, viper.GetInt("otelCollector.metricsPort"))
+	}
 
 	usedPorts := make([]int, 0, len(ports))
 	for _, port := range ports {

@@ -467,9 +467,6 @@ public class OtelCollectorConfigFormat {
   // schema (go.opentelemetry.io/contrib/otelconf), squashed into the metrics section as `readers`.
   @Data
   public static class MetricsConfig {
-    /** none turns the collector's own metrics off, so it opens no port for them. */
-    private String level;
-
     private List<MetricReader> readers;
   }
 

@@ -1009,7 +1009,8 @@
             "NODE_METRICS_COLLECTION_FAILURE",
             "HEALTH_CHECK_NOT_RUNNING",
             "YBA_SCHEDULER_NOT_RUNNING",
-            "TSERVER_FOLLOWER_LAG"
+            "TSERVER_FOLLOWER_LAG",
+            "YBA_OTEL_COLLECTOR_DOWN"
           ],
           "type" : "string"
         },
@@ -1221,7 +1222,8 @@
             "NODE_METRICS_COLLECTION_FAILURE",
             "HEALTH_CHECK_NOT_RUNNING",
             "YBA_SCHEDULER_NOT_RUNNING",
-            "TSERVER_FOLLOWER_LAG"
+            "TSERVER_FOLLOWER_LAG",
+            "YBA_OTEL_COLLECTOR_DOWN"
           ],
           "type" : "string"
         },
@@ -1529,7 +1531,8 @@
             "NODE_METRICS_COLLECTION_FAILURE",
             "HEALTH_CHECK_NOT_RUNNING",
             "YBA_SCHEDULER_NOT_RUNNING",
-            "TSERVER_FOLLOWER_LAG"
+            "TSERVER_FOLLOWER_LAG",
+            "YBA_OTEL_COLLECTOR_DOWN"
           ],
           "type" : "string"
         },

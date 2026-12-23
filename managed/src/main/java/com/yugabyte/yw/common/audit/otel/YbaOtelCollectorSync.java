@@ -2,6 +2,8 @@
 
 package com.yugabyte.yw.common.audit.otel;
 
+import static com.yugabyte.yw.common.metrics.MetricService.buildMetricTemplate;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.google.common.annotations.VisibleForTesting;
@@ -14,11 +16,13 @@ import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator.YbaPrometh
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.common.metrics.MetricService;
 import com.yugabyte.yw.metrics.MetricUrlProvider;
 import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.PlatformMetrics;
 import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -40,6 +44,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.UUID;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
 import javax.inject.Singleton;
@@ -67,12 +72,17 @@ import org.apache.commons.lang3.StringUtils;
  *
  * <p>The PA sync loop calls {@link #sync} once a tick. Only the HA leader exports: a standby's
  * Prometheus holds the same universes' series.
+ *
+ * <p>The collector serves its own metrics on loopback ({@link #METRICS_PORT_KEY}), which YBA's
+ * Prometheus scrapes as the {@code yba-otel-collector} job, so an alert can tell when it is
+ * expected to run but doesn't.
  */
 @Singleton
 @Slf4j
 public class YbaOtelCollectorSync {
 
   public static final String CONFIG_DIR_KEY = "yb.yba_otel_collector.config_dir";
+  public static final String METRICS_PORT_KEY = "yb.yba_otel_collector.metrics_port";
 
   static final String CONFIG_FILE = "config.yml";
   static final String TARGETS_DIR = "targets";
@@ -100,6 +110,7 @@ public class YbaOtelCollectorSync {
   private final OtelCollectorConfigGenerator configGenerator;
   private final AeonIntegrationService aeonIntegrationService;
   private final AeonMetricsExport aeonMetricsExport;
+  private final MetricService metricService;
 
   @Inject
   public YbaOtelCollectorSync(
@@ -108,25 +119,49 @@ public class YbaOtelCollectorSync {
       MetricUrlProvider metricUrlProvider,
       OtelCollectorConfigGenerator configGenerator,
       AeonIntegrationService aeonIntegrationService,
-      AeonMetricsExport aeonMetricsExport) {
+      AeonMetricsExport aeonMetricsExport,
+      MetricService metricService) {
     this.config = config;
     this.confGetter = confGetter;
     this.metricUrlProvider = metricUrlProvider;
     this.configGenerator = configGenerator;
     this.aeonIntegrationService = aeonIntegrationService;
     this.aeonMetricsExport = aeonMetricsExport;
+    this.metricService = metricService;
   }
 
-  /** Writes what changed since the last call. Does nothing where no collector runs next to YBA. */
+  /**
+   * Writes what changed since the last call, and reports for each customer whether the collector is
+   * expected to run for it. Where no collector runs next to YBA, such as a YBA run from source, the
+   * config dir is unset: nothing is written and nothing is expected.
+   */
   public void sync(boolean isFollower) {
     String dir = config.getString(CONFIG_DIR_KEY);
+    Map<AeonIntegration, List<Universe>> exports =
+        StringUtils.isBlank(dir) || isFollower ? Map.of() : exports();
+    reportExpected(exports);
     if (StringUtils.isBlank(dir)) {
       return;
     }
     try {
-      write(Paths.get(dir), isFollower ? Map.of() : exports());
+      write(Paths.get(dir), exports);
     } catch (IOException e) {
       throw new UncheckedIOException("Failed to write the YBA collector config in " + dir, e);
+    }
+  }
+
+  /**
+   * Sets {@code ybp_yba_otel_collector_expected_up} for every customer: 1 where the collector has
+   * something to send for it. The YBA OTel Collector Down alert fires while it is 1 and YBA's
+   * Prometheus can't scrape the collector.
+   */
+  private void reportExpected(Map<AeonIntegration, List<Universe>> exports) {
+    Set<UUID> expected =
+        exports.keySet().stream().map(AeonIntegration::getCustomerUUID).collect(Collectors.toSet());
+    for (Customer customer : Customer.getAll()) {
+      metricService.setMetric(
+          buildMetricTemplate(PlatformMetrics.YBA_OTEL_COLLECTOR_EXPECTED_UP, customer),
+          expected.contains(customer.getUuid()) ? 1 : 0);
     }
   }
 
@@ -198,7 +233,10 @@ public class YbaOtelCollectorSync {
       pipelines.add(new YbaAeonExport(integration, targetsFile.toString(), tokenFile.toString()));
     }
     if (writeIfChanged(
-        configFile, configGenerator.generateYbaCollectorConfig(source, pipelines), false)) {
+        configFile,
+        configGenerator.generateYbaCollectorConfig(
+            source, config.getInt(METRICS_PORT_KEY), pipelines),
+        false)) {
       log.info(
           "Wrote {} to export YBA's series to Aeon integrations {}",
           configFile,

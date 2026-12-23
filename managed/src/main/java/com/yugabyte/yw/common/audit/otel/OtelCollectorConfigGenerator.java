@@ -188,6 +188,8 @@ public class OtelCollectorConfigGenerator {
   // export config, which belongs to the customer's own exporters.
   private static final String AEON = "aeon";
 
+  private static final String LOOPBACK_ADDRESS = "127.0.0.1";
+
   /** What the memory limiter of the collector next to YBA holds it to. */
   static final int YBA_COLLECTOR_MEMORY_LIMIT_MIB = 400;
 
@@ -372,7 +374,8 @@ public class OtelCollectorConfigGenerator {
     telemetryConfig.setLogs(logsConfig);
 
     // Add internal otel metrics config
-    telemetryConfig.setMetrics(createInternalMetricsConfig(otelColMetricsPort));
+    telemetryConfig.setMetrics(
+        createInternalMetricsConfig(ALL_INTERFACES_ADDRESS, otelColMetricsPort));
 
     // Add service to collector config
     collectorConfigFormat.setService(service);
@@ -380,15 +383,16 @@ public class OtelCollectorConfigGenerator {
 
   /**
    * Builds the {@code service::telemetry::metrics} section exposing the collector's own metrics for
-   * scraping on {@code 0.0.0.0:<port>}. Replaces the flat {@code address} field, which was removed
+   * scraping on {@code <host>:<port>}. Replaces the flat {@code address} field, which was removed
    * from otel-collector in 0.120.0 in favour of the declarative-config {@code readers} list. The
    * {@code without_*} flags preserve the pre-0.120.0 metric names - see {@link
    * OtelCollectorConfigFormat.PrometheusMetricExporter}.
    */
-  private OtelCollectorConfigFormat.MetricsConfig createInternalMetricsConfig(int metricsPort) {
+  private OtelCollectorConfigFormat.MetricsConfig createInternalMetricsConfig(
+      String host, int metricsPort) {
     OtelCollectorConfigFormat.PrometheusMetricExporter prometheusExporter =
         new OtelCollectorConfigFormat.PrometheusMetricExporter();
-    prometheusExporter.setHost(ALL_INTERFACES_ADDRESS);
+    prometheusExporter.setHost(host);
     prometheusExporter.setPort(metricsPort);
     prometheusExporter.setWithout_scope_info(true);
     prometheusExporter.setWithout_type_suffix(true);
@@ -1146,7 +1150,8 @@ public class OtelCollectorConfigGenerator {
     OtelCollectorConfigFormat.LogsConfig logsConfig = new OtelCollectorConfigFormat.LogsConfig();
     logsConfig.setOutput_paths(ImmutableList.of(K8S_OTEL_DIR + "/logs/otel-collector.logs"));
     telemetry.setLogs(logsConfig);
-    telemetry.setMetrics(createInternalMetricsConfig(getK8sOtelMetricsPort(universe)));
+    telemetry.setMetrics(
+        createInternalMetricsConfig(ALL_INTERFACES_ADDRESS, getK8sOtelMetricsPort(universe)));
     service.setTelemetry(telemetry);
 
     if (auditActive) {
@@ -1579,16 +1584,14 @@ public class OtelCollectorConfigGenerator {
    * live in files the collector rereads, so only a change in the integrations changes this config.
    */
   public String generateYbaCollectorConfig(
-      YbaPrometheusSource source, List<YbaAeonExport> exports) {
+      YbaPrometheusSource source, int metricsPort, List<YbaAeonExport> exports) {
     OtelCollectorConfigFormat cfg = new OtelCollectorConfigFormat();
     OtelCollectorConfigFormat.Service service = new OtelCollectorConfigFormat.Service();
-    // Nothing reads the collector's own metrics, and a port could clash with YBA's neighbours.
+    // YBA's Prometheus, on the same host or in the same pod, scrapes the collector's own metrics,
+    // which tell whether it runs and sends. On loopback only, so nothing else can reach them.
     OtelCollectorConfigFormat.TelemetryConfig telemetry =
         new OtelCollectorConfigFormat.TelemetryConfig();
-    OtelCollectorConfigFormat.MetricsConfig telemetryMetrics =
-        new OtelCollectorConfigFormat.MetricsConfig();
-    telemetryMetrics.setLevel("none");
-    telemetry.setMetrics(telemetryMetrics);
+    telemetry.setMetrics(createInternalMetricsConfig(LOOPBACK_ADDRESS, metricsPort));
     service.setTelemetry(telemetry);
     cfg.setService(service);
 

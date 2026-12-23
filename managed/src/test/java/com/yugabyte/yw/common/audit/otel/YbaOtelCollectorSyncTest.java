@@ -13,6 +13,7 @@ import com.google.common.collect.ImmutableMap;
 import com.typesafe.config.Config;
 import com.typesafe.config.ConfigFactory;
 import com.yugabyte.yw.common.ApiUtils;
+import com.yugabyte.yw.common.AssertHelper;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.aeon.AeonIntegrationService;
@@ -22,12 +23,15 @@ import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
+import com.yugabyte.yw.common.metrics.MetricService;
 import com.yugabyte.yw.metrics.MetricUrlProvider;
 import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.MetricKey;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.PlatformMetrics;
 import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -81,7 +85,8 @@ public class YbaOtelCollectorSyncTest extends FakeDBApplication {
         metricUrlProvider,
         app.injector().instanceOf(OtelCollectorConfigGenerator.class),
         app.injector().instanceOf(AeonIntegrationService.class),
-        app.injector().instanceOf(AeonMetricsExport.class));
+        app.injector().instanceOf(AeonMetricsExport.class),
+        app.injector().instanceOf(MetricService.class));
   }
 
   private AeonIntegration integration(String token) {
@@ -203,7 +208,11 @@ public class YbaOtelCollectorSyncTest extends FakeDBApplication {
     assertEquals(
         List.of("prometheus/" + name),
         at(config, "service", "pipelines", "metrics/" + name, "receivers"));
-    assertEquals("none", at(config, "service", "telemetry", "metrics", "level"));
+    List<Object> readers = at(config, "service", "telemetry", "metrics", "readers");
+    Map<String, Object> telemetry = at(readers.get(0), "pull", "exporter", "prometheus");
+    assertEquals("127.0.0.1", telemetry.get("host"));
+    assertEquals(8890, telemetry.get("port"));
+    assertExpected(1);
     assertEquals(
         OtelCollectorConfigGenerator.YBA_COLLECTOR_MEMORY_LIMIT_MIB,
         (int) at(config, "processors", "memory_limiter/" + name, "limit_mib"));
@@ -360,6 +369,7 @@ public class YbaOtelCollectorSyncTest extends FakeDBApplication {
     sync.sync(false);
 
     assertFalse(Files.exists(dir.resolve("config.yml")));
+    assertExpected(0);
     try (var files = Files.list(dir.resolve("targets"))) {
       assertEquals(0, files.count());
     }
@@ -376,6 +386,7 @@ public class YbaOtelCollectorSyncTest extends FakeDBApplication {
     sync.sync(true);
 
     assertFalse(Files.exists(dir.resolve("config.yml")));
+    assertExpected(0);
   }
 
   @Test
@@ -385,6 +396,19 @@ public class YbaOtelCollectorSyncTest extends FakeDBApplication {
     sync("").sync(false);
 
     assertFalse(Files.exists(dir));
+    // A YBA run from source has no collector next to it: the alert must not fire.
+    assertExpected(0);
+  }
+
+  private void assertExpected(double value) {
+    AssertHelper.assertMetricValue(
+        app.injector().instanceOf(MetricService.class),
+        MetricKey.builder()
+            .customerUuid(customer.getUuid())
+            .name(PlatformMetrics.YBA_OTEL_COLLECTOR_EXPECTED_UP.getMetricName())
+            .sourceUuid(customer.getUuid())
+            .build(),
+        value);
   }
 
   @Test

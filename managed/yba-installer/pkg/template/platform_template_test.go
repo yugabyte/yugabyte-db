@@ -72,6 +72,7 @@ func renderPlatformConfig(t *testing.T, otelCollectorEnabled bool) string {
 	viper.Set("host", "localhost")
 	viper.Set("installRoot", "/opt/yugabyte")
 	viper.Set("otelCollector.enabled", otelCollectorEnabled)
+	viper.Set("otelCollector.metricsPort", 8891)
 
 	dirs := struct {
 		ConfFileLocation, DataDir, PgBin, SystemdFileLocation string
@@ -87,9 +88,14 @@ func renderPlatformConfig(t *testing.T, otelCollectorEnabled bool) string {
 
 // YBA writes the otel-collector configuration to the directory the otel-collector unit reads.
 func TestPlatformConfigOtelCollectorConfigDir(t *testing.T) {
-	const want = `yba_otel_collector.config_dir = "/opt/yugabyte/data/otel-collector"`
-	if conf := renderPlatformConfig(t, true); !strings.Contains(conf, want) {
-		t.Errorf("platform config lacks %s:\n%s", want, conf)
+	conf := renderPlatformConfig(t, true)
+	for _, want := range []string{
+		`yba_otel_collector.config_dir = "/opt/yugabyte/data/otel-collector"`,
+		`yba_otel_collector.metrics_port = 8891`,
+	} {
+		if !strings.Contains(conf, want) {
+			t.Errorf("platform config lacks %s:\n%s", want, conf)
+		}
 	}
 	if conf := renderPlatformConfig(t, false); strings.Contains(conf, "yba_otel_collector") {
 		t.Errorf("platform config sets yba_otel_collector with the collector disabled:\n%s", conf)
