@@ -114,6 +114,7 @@
 #include "access/sysattr.h"
 #include "access/table.h"
 #include "access/yb_scan_plan.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_statistic.h"
 #include "catalog/pg_statistic_ext.h"
 #include "catalog/pg_type_d.h"
@@ -11505,6 +11506,28 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	path->path.yb_even_run_cost = fmin(even_run_cost, run_cost);
 	path->path.startup_cost = startup_cost;
 	path->path.total_cost = startup_cost + run_cost;
+}
+
+/*
+ * yb_cost_index_path
+ *	  Cost an index scan path by the cost model that applies to its index:
+ *	  yb_cost_index for an LSM index when the YB cost model is on, cost_index
+ *	  otherwise.
+ *
+ * Call this, not cost_index, to cost a copy of an index scan path as well.  The
+ * copy competes by cost with paths costed here, and cost_index cannot cost a
+ * merge scan.
+ */
+void
+yb_cost_index_path(IndexPath *path, PlannerInfo *root, double loop_count,
+				   bool partial_path)
+{
+	if (IsYugaByteEnabled() &&
+		yb_enable_base_scans_cost_model &&
+		path->indexinfo->relam == LSM_AM_OID)
+		yb_cost_index(path, root, loop_count, partial_path);
+	else
+		cost_index(path, root, loop_count, partial_path);
 }
 
 /*

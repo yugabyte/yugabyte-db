@@ -32,12 +32,13 @@
 \i :run_query
 
 -- DISTINCT without the SAOP column
--- The join gets the rows that differ only in a.r1 (#40820).
+-- Only rows with a.r1 = 3 join, so the scan must return every a.r1 of each
+-- (r2, r3) (#40820).
 \set query ':P :Q SELECT DISTINCT a.r2, a.r3 FROM r5n a JOIN r5n b ON b.r1 = a.r1 WHERE a.r1 IN (0, 1, 2, 3) AND b.r1 >= 3 ORDER BY a.r2, a.r3 LIMIT 5;'
 \i :run_query
 
--- DISTINCT on a constant column without the SAOP column
--- The merge scan keeps its Unique.
+-- DISTINCT on a stream key column with an equality condition
+-- a.r1 has one value, so the merge scan keeps its Unique (#40820).
 \set query ':P :Q SELECT DISTINCT a.r1, a.r3 FROM r5n a JOIN r5n b ON b.r1 = a.r3 WHERE a.r1 = 1 AND a.r2 IN (1, 2, 3) ORDER BY a.r3 LIMIT 5;'
 \i :run_query
 

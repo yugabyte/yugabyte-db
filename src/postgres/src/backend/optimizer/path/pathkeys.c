@@ -799,6 +799,9 @@ get_cheapest_parallel_safe_total_inner(List *paths)
  * return the prefix length of returned pathkeys in 'yb_distinct_nkeys'.
  * This field is eventually used in generating a UniquePath node.
  * Returns -1 in 'yb_distinct_nkeys' if the pathkeys cannot span the prefix.
+ * That includes a prefix with a SAOP column that is picked for merge scan and
+ * that the relation's target list references: the column gets no pathkey, so a
+ * Unique node on the pathkeys would drop rows that differ only in that column.
  * Returns 0 in 'yb_distinct_nkeys' when the prefix is empty.
  *
  * YB: 'yb_merge_scan_stream_cols' is an out-param.  List of
@@ -817,6 +820,7 @@ build_index_pathkeys(PlannerInfo *root,
 	int			i;
 	int			yb_distinct_prefixlen;
 	int			yb_merge_scan_cardinality = 1;
+	bool		yb_prefix_has_pathkeys = true;
 	PathKey	   *yb_pathkey = NULL;
 
 	if (index->sortopfamily == NULL)
@@ -910,7 +914,14 @@ build_index_pathkeys(PlannerInfo *root,
 									   &yb_merge_scan_cardinality,
 									   yb_merge_scan_stream_cols))
 		{
-			/* Do nothing */
+			/*
+			 * Add no pathkey.  If the relation's target list has this column,
+			 * leave *yb_distinct_nkeys at -1, so that no Unique node compares
+			 * the pathkeys without it.
+			 */
+			if (yb_is_index_expr_referenced((Node *) indexkey,
+											yb_get_target_colrefs(index)))
+				yb_prefix_has_pathkeys = false;
 		}
 		/* YB: For hash columns, sort pathkeys are invalid. */
 		else if (cpathkey && !(yb_is_hash_column &&
@@ -952,7 +963,7 @@ build_index_pathkeys(PlannerInfo *root,
 
 		i++;
 		/* YB: For later use in creating a UniquePath node. */
-		if (i == yb_distinct_prefixlen)
+		if (i == yb_distinct_prefixlen && yb_prefix_has_pathkeys)
 			*yb_distinct_nkeys = list_length(retval);
 	}
 	return retval;

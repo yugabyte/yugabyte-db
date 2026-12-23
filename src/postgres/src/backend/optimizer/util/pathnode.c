@@ -1726,17 +1726,7 @@ create_index_path(PlannerInfo *root,
 
 	pathnode->yb_index_path_info.merge_scan_info = yb_merge_scan_info;
 
-	if (IsYugaByteEnabled() &&
-		yb_enable_base_scans_cost_model &&
-		index->relam == LSM_AM_OID)
-	{
-		yb_cost_index(pathnode, root, loop_count, partial_path);
-	}
-	else
-	{
-		cost_index(pathnode, root, loop_count, partial_path);
-	}
-
+	yb_cost_index_path(pathnode, root, loop_count, partial_path);
 
 	/*
 	 * cost_index will set disabled_nodes to 1 if this rel is not allowed to
@@ -4993,7 +4983,7 @@ reparameterize_path(PlannerInfo *root, Path *path,
 				yb_assign_unique_path_node_id(root, (Path *) newpath);
 				newpath->path.param_info =
 					get_baserel_parampathinfo(root, rel, required_outer);
-				cost_index(newpath, root, loop_count, false);
+				yb_cost_index_path(newpath, root, loop_count, false);
 				return (Path *) newpath;
 			}
 		case T_BitmapHeapScan:
@@ -5913,6 +5903,9 @@ yb_create_distinct_index_path(PlannerInfo *root,
 	 * 	 At least one key missing from prefix => No unique node necessary
 	 * 	 because the keys are not sufficiently distinct for the query anyway.
 	 * 	 i.e. Unique Node => yb_distinct_nkeys >= 0.
+	 * 	 The same holds when a referenced key of the prefix has no pathkey (see
+	 * 	 build_index_pathkeys): a Unique node would drop rows that differ only
+	 * 	 in that key.
 	 * Hence, a unique node is unnecessary when there are hash columns or
 	 * when some keys are missing from the prefix. For simplicity, the above
 	 * argument excluded the degenerate case where all the referenced columns
