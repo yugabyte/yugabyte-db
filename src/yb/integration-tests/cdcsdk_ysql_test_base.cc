@@ -5083,8 +5083,11 @@ Status CDCSDKYsqlTest::ExecuteYBAdminCommand(
     argv.push_back(command_arg);
   }
 
-  RETURN_NOT_OK(Subprocess::Call(argv));
-
+  std::string output, error;
+  auto status = Subprocess::Call(argv, &output, &error);
+  if (!status.ok()) {
+    return status.CloneAndAppend(error);
+  }
   return Status::OK();
 }
 

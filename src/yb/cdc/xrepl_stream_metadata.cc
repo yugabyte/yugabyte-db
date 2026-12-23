@@ -140,6 +140,7 @@ Status StreamMetadata::GetStreamInfoFromMaster(
   std::optional<bool> detect_publication_changes_implicitly;
   bool is_notification_slot = false;
   std::optional<bool> xcluster_use_target_applied_filter;
+  bool cdcsdk_ysql_publications_bound_stream = false;
 
   RETURN_NOT_OK(client->GetCDCStream(
       stream_id, &namespace_id, &object_ids, &options, &transactional, &consistent_snapshot_time,
@@ -147,7 +148,7 @@ Status StreamMetadata::GetStreamInfoFromMaster(
       &replication_slot_name, &unqualified_table_ids, &replication_slot_lsn_type,
       &replication_slot_ordering_mode, &detect_publication_changes_implicitly,
       &replication_slot_plugin_name, &is_notification_slot,
-      &xcluster_use_target_applied_filter));
+      &xcluster_use_target_applied_filter, &cdcsdk_ysql_publications_bound_stream));
 
   AddDefaultOptionsIfMissing(&options);
 
@@ -216,6 +217,7 @@ Status StreamMetadata::GetStreamInfoFromMaster(
   replication_slot_ordering_mode_ = replication_slot_ordering_mode;
   detect_publication_changes_implicitly_ = detect_publication_changes_implicitly;
   is_notification_slot_ = is_notification_slot;
+  cdcsdk_ysql_publications_bound_stream_ = cdcsdk_ysql_publications_bound_stream;
   // xcluster_use_target_applied_filter is immutable per stream.
   const bool use_target_applied_filter = xcluster_use_target_applied_filter.value_or(false);
   if (is_refresh) {

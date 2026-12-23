@@ -1689,7 +1689,8 @@ Status YBClient::GetCDCStream(
     std::optional<bool>* detect_publication_changes_implicitly,
     std::optional<std::string>* replication_slot_plugin_name,
     bool* is_notification_slot,
-    std::optional<bool>* xcluster_use_target_applied_filter) {
+    std::optional<bool>* xcluster_use_target_applied_filter,
+    bool* cdcsdk_ysql_publications_bound_stream) {
 
   // Setting up request.
   GetCDCStreamRequestPB req;
@@ -1776,6 +1777,10 @@ Status YBClient::GetCDCStream(
   if (xcluster_use_target_applied_filter &&
       resp.stream().has_xcluster_use_target_applied_filter()) {
     *xcluster_use_target_applied_filter = resp.stream().xcluster_use_target_applied_filter();
+  }
+
+  if (cdcsdk_ysql_publications_bound_stream) {
+    *cdcsdk_ysql_publications_bound_stream = resp.stream().cdcsdk_ysql_publications_bound_stream();
   }
 
   return Status::OK();
