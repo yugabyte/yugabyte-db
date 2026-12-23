@@ -2845,6 +2845,16 @@ SearchCatCacheList(CatCache *cache,
 			ctlist = NIL;
 			in_progress_ent.dead = false;
 
+			if (IsYugaByteEnabled() && first_iter && cache->id == PROCNAMEARGSNSP)
+			{
+				const char *delayed_func =
+					getenv("FLAGS_TEST_ysql_delay_catcache_list_scan_for_function");
+
+				/* Widen the window for a concurrent invalidation */
+				if (delayed_func && strcmp(delayed_func, DatumGetCString(v1)) == 0)
+					pg_usleep(500 * 1000L);
+			}
+
 			scandesc = systable_beginscan(relation,
 										  cache->cc_indexoid,
 										  IndexScanOK(cache),
