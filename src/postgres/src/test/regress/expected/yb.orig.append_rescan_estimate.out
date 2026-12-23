@@ -316,7 +316,8 @@ order by qid;
 -- 65: the two join clauses are compared with the batch as one row value,
 -- which pruning does not use, so every partition runs, and the Append is
 -- costed so.  Its row estimate is the sum of the partitions' estimates, each
--- of which takes both keys of the batch to be in its partition (#35742).
+-- of which takes both keys of the batch to be in its partition, as
+-- PostgreSQL does for an equality with a value not known when planning.
 -- 66: the join clause has one of the two partition key columns, and the
 -- other is equated with a constant.  Pruning looks up each key of the batch
 -- without the constant, so every partition runs, and the Append is costed so.
