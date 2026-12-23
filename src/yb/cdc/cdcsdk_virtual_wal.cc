@@ -23,6 +23,7 @@
 #include "yb/master/sys_catalog_constants.h"
 
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/enums.h"
 #include "yb/util/status_format.h"
 #include "yb/util/uuid.h"
 
@@ -343,15 +344,18 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
     oid_to_relfilenode_ = std::move(oid_to_relfilenode);
   }
 
+  const auto unqualified_tables = VERIFY_RESULT(CheckForUnqualifiedTables(table_list, *stream));
   for (const auto& table_id : table_list) {
-    // TODO: Make parallel calls or introduce a batch GetTabletListToPoll API in CDC which takes a
-    // list of tables and provide the information in one shot.
-    auto s = GetTabletListAndCheckpoint(table_id, hostport, deadline);
-    if (!s.ok()) {
-      s = s.CloneAndPrepend(Format(
-          "Error fetching tablet list & checkpoints for table_id $0: $1", table_id));
-      LOG_WITH_PREFIX(WARNING) << s;
-      return s;
+    if (!unqualified_tables.contains(table_id)) {
+      // TODO: Make parallel calls or introduce a batch GetTabletListToPoll API in CDC which takes
+      // a list of tables and provide the information in one shot.
+      auto s = GetTabletListAndCheckpoint(table_id, hostport, deadline);
+      if (!s.ok()) {
+        s = s.CloneAndPrepend(Format(
+            "Error fetching tablet list & checkpoints for table_id $0: $1", table_id));
+        LOG_WITH_PREFIX(WARNING) << s;
+        return s;
+      }
     }
     publication_table_list_.insert(table_id);
   }
@@ -531,22 +535,10 @@ Status CDCSDKVirtualWAL::GetTabletListAndCheckpoint(
         }
     }
 
-    // Skip adding the tablet to the polling list if it is expired / not-of-interest, as this will
-    // render the slot useless.
+    // Polling an expired / not-of-interest tablet would render the slot useless.
     if (cdc_service_->CheckTabletExpiredOrNotOfInterest(tablet_info, *entry_opt->active_time)) {
-      if (FLAGS_cdc_skip_unqualified_tables_for_polling) {
-        LOG(WARNING) << "Tablet: " << tablet_id
-                     << " is expired / not of interest for stream: " << stream_id_
-                     << ". Will not add it to the VWAL's polling list.";
-        continue;
-      } else {
-        return STATUS_FORMAT(
-            IllegalState, Format(
-                              "Cannot add tablet: $0 to the polling list as it has been "
-                              "unqualified for stream: $1. To skip adding this tablet and proceed "
-                              "enable the flag cdc_skip_unqualified_tables_for_polling.",
-                              tablet_id, stream_id_));
-      }
+      RETURN_NOT_OK(CheckUnqualifiedEntityCanBeSkipped(UnqualifiedEntityType::kTablet, tablet_id));
+      continue;
     }
 
     tablet_id_to_table_id_map_[tablet_id].insert(table_id);
@@ -1898,14 +1890,17 @@ Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
     // the stream. This is required for the dynamically created tables, as their addition to the
     // stream is done by the master background thread. Calling GetTabletListAndCheckpoint on a table
     // that is yet to be added to the stream will cause it to fail.
-    RETURN_NOT_OK(ValidateTablesToBeAddedPresentInStream(tables_to_be_added, deadline));
+    const auto unqualified_tables =
+        VERIFY_RESULT(ValidateTablesToBeAddedPresentInStream(tables_to_be_added, deadline));
     for (auto table_id : tables_to_be_added) {
-      // Initialize the tablet_queues_, tablet_id_to_table_id_map_, and tablet_next_req_map_
-      auto s = GetTabletListAndCheckpoint(table_id, hostport, deadline);
-      if (!s.ok()) {
-        LOG_WITH_PREFIX(WARNING) << s.CloneAndPrepend(
-            Format("Error fetching tablet list & checkpoints for table_id: $0", table_id));
-        RETURN_NOT_OK(s);
+      if (!unqualified_tables.contains(table_id)) {
+        // Initialize the tablet_queues_, tablet_id_to_table_id_map_, and tablet_next_req_map_
+        auto s = GetTabletListAndCheckpoint(table_id, hostport, deadline);
+        if (!s.ok()) {
+          LOG_WITH_PREFIX(WARNING) << s.CloneAndPrepend(
+              Format("Error fetching tablet list & checkpoints for table_id: $0", table_id));
+          RETURN_NOT_OK(s);
+        }
       }
       publication_table_list_.insert(table_id);
       VLOG_WITH_PREFIX(1) << "Table: " << table_id << " added to polling list";
@@ -2021,13 +2016,14 @@ std::string CDCSDKVirtualWAL::GetLastDecidedPubRefreshTimeString() {
   return oss.str();
 }
 
-Status CDCSDKVirtualWAL::ValidateTablesToBeAddedPresentInStream(
+Result<std::unordered_set<TableId>> CDCSDKVirtualWAL::ValidateTablesToBeAddedPresentInStream(
     const std::unordered_set<TableId>& tables_to_be_added, const CoarseTimePoint deadline) {
   CoarseTimePoint now = CoarseMonoClock::now();
   auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(
       deadline - now - std::chrono::milliseconds(1));
   MonoDelta timeout = MonoDelta::FromNanoseconds(duration.count());
 
+  std::shared_ptr<StreamMetadata> stream_metadata;
   RETURN_NOT_OK(WaitFor(
       [&]() -> Result<bool> {
         auto stream_metadata_result =
@@ -2037,23 +2033,60 @@ Status CDCSDKVirtualWAL::ValidateTablesToBeAddedPresentInStream(
                                    << " " << ResultToStatus(stream_metadata_result);
           return false;
         }
-        const auto& stream_metadata = **stream_metadata_result;
+        stream_metadata = *stream_metadata_result;
 
+        // The master removes an unqualified table from the qualified list but keeps it in the
+        // unqualified list, so waiting for it to show up in the qualified list would time out.
         std::unordered_set<TableId> tables_in_stream;
-        for (const auto& table_id : stream_metadata.GetTableIds()) {
+        for (const auto& table_id : stream_metadata->GetTableIds()) {
+          tables_in_stream.insert(table_id);
+        }
+        for (const auto& table_id : stream_metadata->GetUnqualifiedTableIds()) {
           tables_in_stream.insert(table_id);
         }
 
-        bool all_tables_present_in_stream = true;
-
-        for (const auto& table_id : tables_to_be_added) {
-          all_tables_present_in_stream &= tables_in_stream.contains(table_id);
-        }
-
-        return all_tables_present_in_stream;
+        return std::ranges::all_of(tables_to_be_added, [&tables_in_stream](const auto& table_id) {
+          return tables_in_stream.contains(table_id);
+        });
       },
       timeout, "Timed out waiting for table to get added to the stream"));
 
+  return CheckForUnqualifiedTables(tables_to_be_added, *stream_metadata);
+}
+
+Result<std::unordered_set<TableId>> CDCSDKVirtualWAL::CheckForUnqualifiedTables(
+    const std::unordered_set<TableId>& table_ids, const StreamMetadata& stream_metadata) const {
+  std::unordered_set<TableId> unqualified_tables;
+  for (const auto& table_id : stream_metadata.GetUnqualifiedTableIds()) {
+    if (table_ids.contains(table_id)) {
+      RETURN_NOT_OK(CheckUnqualifiedEntityCanBeSkipped(UnqualifiedEntityType::kTable, table_id));
+      unqualified_tables.insert(table_id);
+    }
+  }
+  return unqualified_tables;
+}
+
+std::string ToString(UnqualifiedEntityType entity_type) {
+  switch (entity_type) {
+    case UnqualifiedEntityType::kTable:
+      return "table";
+    case UnqualifiedEntityType::kTablet:
+      return "tablet";
+  }
+  FATAL_INVALID_ENUM_VALUE(UnqualifiedEntityType, entity_type);
+}
+
+Status CDCSDKVirtualWAL::CheckUnqualifiedEntityCanBeSkipped(
+    UnqualifiedEntityType entity_type, const std::string& entity_id) const {
+  const auto entity_type_name = ToString(entity_type);
+  SCHECK_FORMAT(
+      FLAGS_cdc_skip_unqualified_tables_for_polling, IllegalState,
+      "Cannot add $0: $1 to the polling list as it has been unqualified for stream: $2. To skip "
+      "adding this $0 and proceed enable the flag cdc_skip_unqualified_tables_for_polling.",
+      entity_type_name, entity_id, stream_id_);
+  LOG_WITH_PREFIX(WARNING) << "Not adding " << entity_type_name << ": " << entity_id
+                           << " to the polling list as it has been unqualified for stream: "
+                           << stream_id_;
   return Status::OK();
 }
 
