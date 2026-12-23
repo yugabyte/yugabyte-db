@@ -613,7 +613,7 @@ class PgCatalogVersionTest : public LibPqTestBase {
     ASSERT_OK(PrepareDBCatalogVersion(&conn_yugabyte));
     RestartClusterWithDBCatalogVersionMode();
     conn_yugabyte = ASSERT_RESULT(Connect());
-    // The bootstrap backend leaves yb_system's init file after every restart; exclude it.
+    // A bootstrap that runs after the restart leaves yb_system's init file; exclude it.
     const auto yb_system_prefix = Format("$0_", ASSERT_RESULT(conn_yugabyte.FetchRow<PGOid>(
         Format("SELECT oid FROM pg_database WHERE datname = '$0'", master::kYbSystemDbName))));
     // Under per-database catalog version mode, there is one shared rel
@@ -3319,19 +3319,17 @@ TEST_F(PgCatalogVersionTest, TestGrantSetOnParameterHasGlobalImpact) {
 }
 
 TEST_F(PgCatalogVersionTest, InvalMessageDeltaTableLoad) {
-  // Same as TestConnectionManagerRelCacheInitRpcCount: keep the restarted master's bootstrap
-  // re-run out of the RPC count windows below.
+  // A restarted master skips the bootstrap only if it is complete. Otherwise the bootstrap's
+  // RPCs land in the count windows below.
   ASSERT_OK(WaitForListenNotifyBootstrap());
-  const std::vector<std::string> master_flags = { "--ysql_yb_enable_listen_notify=false" };
   for (int i = 0; i < 2; i++) {
     // Disable auto analyze in this test because it introduce flakiness of metrics.
     if (i == 0) {
-      RestartClusterWithInvalMessageEnabled({ "--ysql_enable_auto_analyze=false" }, master_flags);
+      RestartClusterWithInvalMessageEnabled({ "--ysql_enable_auto_analyze=false" });
     } else {
       RestartClusterWithInvalMessageEnabled(
           { "--ysql_yb_enable_invalidate_table_cache_entry=false",
-            "--ysql_enable_auto_analyze=false" },
-          master_flags);
+            "--ysql_enable_auto_analyze=false" });
     }
     auto conn = CHECK_RESULT(Connect());
     ASSERT_OK(conn.ExecuteFormat("create table test_table$0(id int)", i));
@@ -3497,11 +3495,9 @@ TEST_P(PgCatalogVersionConnManagerTest,
 TEST_P(PgCatalogVersionConnManagerTest,
        YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(TestConnectionManagerRelCacheInitRpcCount)) {
   const bool enable_ysql_conn_mgr = GetParam();
-  // Let the first bootstrap finish, then keep the restarted master from re-running it. A wait
-  // cannot tell when a re-run ends, and its master reads would land in the windows below.
+  // As in InvalMessageDeltaTableLoad, the bootstrap must be complete before the restart.
   ASSERT_OK(WaitForListenNotifyBootstrap());
-  RestartClusterWithInvalMessageEnabled(
-      { "--ysql_use_relcache_file=false" }, { "--ysql_yb_enable_listen_notify=false" });
+  RestartClusterWithInvalMessageEnabled({ "--ysql_use_relcache_file=false" });
   // Create the first logical connection to warm up the tserver cache
   // for later auth backends to use.
   auto conn = ASSERT_RESULT(Connect());

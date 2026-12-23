@@ -500,8 +500,8 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
   /**
    * Java twin of WaitForListenNotifyBootstrap (libpq_utils.h): waits until the master's
    * LISTEN/NOTIFY bootstrap has created pg_yb_notifications and its publication in yb_system.
-   * NOTE: this covers only the first run. A restarted master re-runs the bootstrap as a no-op, and
-   * this returns at once because the publication exists. A recreated cluster starts a first run.
+   * A master that restarts later finds the publication and does not run the bootstrap again.
+   * A recreated cluster starts a new bootstrap.
    */
   protected void waitForListenNotifyBootstrap() throws Exception {
     TestUtils.waitFor(() -> {
