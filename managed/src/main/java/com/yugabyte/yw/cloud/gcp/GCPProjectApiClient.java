@@ -87,6 +87,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import lombok.Value;
 import lombok.extern.slf4j.Slf4j;
@@ -96,6 +97,18 @@ import play.libs.Json;
 
 @Slf4j
 public class GCPProjectApiClient {
+
+  // The GC deletes only reservations that match these patterns. Changing the name prefix or the tag
+  // makes it skip the reservations created before the change.
+  public static final String RESERVATION_NAME_PREFIX = "r-";
+  public static final String RESERVATION_UNIVERSE_UUID_TAG = "universe-uuid";
+
+  private static final Pattern YBA_RESERVATION_NAME_PATTERN =
+      Pattern.compile(RESERVATION_NAME_PREFIX + Util.PATTERN_FOR_UUID);
+  private static final Pattern YBA_RESERVATION_DESCRIPTION_PATTERN =
+      Pattern.compile(
+          "^" + RESERVATION_UNIVERSE_UUID_TAG + "=" + Util.PATTERN_FOR_UUID + "$",
+          Pattern.MULTILINE);
 
   private Compute compute;
   private String project;
@@ -1259,6 +1272,22 @@ public class GCPProjectApiClient {
           BAD_REQUEST, "Failed to list capacity reservations: " + e.getMessage());
     }
     return result;
+  }
+
+  /**
+   * Checks whether YBA created the reservation, by the name and the description that {@code
+   * DoCapacityReservation} gives it. Both must match, so that a reservation made by hand is not
+   * taken for a YBA one because of its name alone.
+   *
+   * @param reservation The reservation to check
+   * @return true if both the name and the description are the ones YBA generates
+   */
+  public static boolean isReservationCreatedByYba(Reservation reservation) {
+    return reservation != null
+        && reservation.getName() != null
+        && reservation.getDescription() != null
+        && YBA_RESERVATION_NAME_PATTERN.matcher(reservation.getName()).matches()
+        && YBA_RESERVATION_DESCRIPTION_PATTERN.matcher(reservation.getDescription()).find();
   }
 
   /**

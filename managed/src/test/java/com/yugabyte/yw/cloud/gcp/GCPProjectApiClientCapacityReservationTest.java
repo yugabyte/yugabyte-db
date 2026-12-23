@@ -7,9 +7,11 @@ import static org.junit.Assert.assertTrue;
 
 import com.google.api.services.compute.model.AllocationSpecificSKUReservation;
 import com.google.api.services.compute.model.Reservation;
+import com.yugabyte.yw.commissioner.tasks.subtasks.DoCapacityReservation;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.UUID;
 import org.junit.Test;
 
 public class GCPProjectApiClientCapacityReservationTest {
@@ -67,6 +69,29 @@ public class GCPProjectApiClientCapacityReservationTest {
     badTimestamp.setName("r-bad");
     badTimestamp.setCreationTimestamp("not-a-timestamp");
     assertFalse(GCPProjectApiClient.isReservationOlderThan(badTimestamp, Duration.ofHours(1)));
+  }
+
+  @Test
+  public void testIsReservationCreatedByYba() {
+    String ybaName = DoCapacityReservation.getGcpZoneInstanceCapacityReservationName();
+    String uuidTag = "universe-uuid=" + UUID.randomUUID();
+    String ybaDescription = "zone=us-west1-a\n" + uuidTag + "\nuniverse-name=u1";
+
+    assertTrue(createdByYba(ybaName, ybaDescription));
+    assertTrue(createdByYba(ybaName, uuidTag));
+
+    assertFalse(GCPProjectApiClient.isReservationCreatedByYba(null));
+    assertFalse(createdByYba(null, ybaDescription));
+    assertFalse(createdByYba(ybaName, null));
+    assertFalse(createdByYba(ybaName, "reserved for the db team"));
+    assertFalse(createdByYba(ybaName, "universe-uuid=unknown"));
+    assertFalse(createdByYba("r-manual", ybaDescription));
+    assertFalse(createdByYba("my-" + ybaName, ybaDescription));
+  }
+
+  private static boolean createdByYba(String name, String description) {
+    return GCPProjectApiClient.isReservationCreatedByYba(
+        new Reservation().setName(name).setDescription(description));
   }
 
   private static Reservation reservationWithCounts(Long count, Long inUseCount) {
