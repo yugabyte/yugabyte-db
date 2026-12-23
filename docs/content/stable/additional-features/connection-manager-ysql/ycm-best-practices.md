@@ -35,6 +35,28 @@ To avoid this:
 - Use `now()`, `CURRENT_DATE`, and similar functions instead of the strings `'now'`, `'today'`, `'tomorrow'`, and `'yesterday'`.
 - Use the same values for these settings on every connection for a given user and database. Set the defaults with `ALTER ROLE ... SET` or `ALTER DATABASE ... SET` rather than setting them on each connection.
 
+## Avoid relying on session-level planner settings for prepared statements
+
+Planner settings, such as `enable_seqscan`, are read when a plan is built, not when it is executed. PostgreSQL can cache a generic plan for a prepared statement and reuse it for later executions (see [PREPARE notes](https://www.postgresql.org/docs/current/sql-prepare.html#SQL-PREPARE-NOTES)). Changing a planner setting after that doesn't rebuild the cached plan.
+
+Because YSQL Connection Manager [shares named protocol-level prepared statements](#avoid-setting-dependent-literals-in-prepared-statements) across the client connections of a pool, a client can run a generic plan that was built with another client's planner settings, even if it changes its own settings before running its first query. The results are correct, but the query may be slower or use resources that the client tried to turn off. For example, a query can still use parallel workers after the client sets `max_parallel_workers_per_gather` to 0. No error is raised, and `SHOW` still returns the client's own value. {{<issue 30406>}}
+
+Settings that a cached generic plan can ignore include the following:
+
+| Type | Examples |
+| :--- | :--- |
+| Scans | `enable_seqscan`, `enable_indexscan`, `enable_indexonlyscan`, `enable_bitmapscan` |
+| Joins | `enable_nestloop`, `enable_hashjoin`, `enable_mergejoin`, `join_collapse_limit`, `yb_enable_batchednl`, `yb_bnl_batch_size` |
+| Parallel query | `max_parallel_workers_per_gather`, `parallel_setup_cost`, `parallel_tuple_cost` |
+| Costs | `seq_page_cost`, `random_page_cost`, `cpu_tuple_cost`, `effective_cache_size` |
+| Cost model | `yb_enable_cbo`, `yb_enable_base_scans_cost_model`, `yb_enable_optimizer_statistics` |
+
+To avoid this:
+
+- For statements with parameters, set `plan_cache_mode` to `force_custom_plan`. Each execution is then planned with the settings of the client running it, at the cost of planning every time. This doesn't help statements without parameters, which always use a generic plan.
+- Use the same planner settings on every connection for a given user and database. Set the defaults with `ALTER ROLE ... SET` or `ALTER DATABASE ... SET` rather than setting them on each connection.
+- To change a setting for one query, put it in the query text with a [hint](../../../launch-and-manage/monitor-and-alert/query-tuning/pg-hint-plan/#configuring-the-planner-method), for example, `/*+ Set(enable_seqscan off) */`. Statements are shared only when the query text is the same, so clients that send the query without the hint don't share its plan.
+
 ## Use sticky connections for long-running workloads
 
 Sticky connections are ideal for workloads where avoiding the overhead of connection pooling context switches is important. Currently, you cannot explicitly request a sticky connection through configuration or connection parameters (this capability is planned for a future release).
