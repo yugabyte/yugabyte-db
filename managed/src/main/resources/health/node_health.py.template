@@ -1303,15 +1303,19 @@ class NodeChecker():
     def check_oom_kills(self):
         logging.info("Checking OOM kills on node {}".format(self.node))
         e = self._new_metric_entry("OOM kills last 10 minutes")
-        cmd = "sudo -n journalctl -k --since \"10min ago\" | grep \"invoked oom-killer\" | wc -l"
-        oom_kills = self._check_output(cmd, [0, 1]).strip()
+        # Don't add -q or drop stderr: without access to the system journal, journalctl can exit
+        # with 0, and only its notice in the output tells that apart from 0 OOM kills.
+        # awk rather than grep, as grep's exit code 1 on no matches would mask journalctl's.
+        cmd = ("journalctl -k --since \"10min ago\" | "
+               "awk \"/invoked oom-killer/ {n++} END {print n+0}\"")
+        oom_kills = self._check_output(cmd).strip()
         if oom_kills.isdigit():
             metric = Metric.from_definition(YB_NODE_OOM_KILLS_10MIN).add_value(oom_kills)
             return e.fill_and_return_entry([oom_kills], has_error=False, metrics=[metric])
 
-        # Typically happens when we have no sudo permissions for this - which is possible
+        # Typically happens when the user is not in the systemd-journal group - which is possible
         return e.fill_and_return_entry(['Wrong OOM kills count {}'.format(oom_kills)],
-                                       has_error=False)
+                                       has_error=True)
 
     def check_postmaster_rss(self):
         logging.info("Checking postmaster RSS on node {}".format(self.node))
