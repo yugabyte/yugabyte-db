@@ -4345,7 +4345,7 @@
   short_desc => 'Enables index backfill scan optimizations. If true, index build/backfill reads only the columns needed for the index and pushes partial index predicates down to the base table scan.',
   flags => 'GUC_NOT_IN_SAMPLE',
   variable => 'yb_enable_index_backfill_scan_optimization',
-  boot_val => 'true',
+  boot_val => 'false',
 },
 
 { name => 'yb_enable_inplace_index_update', type => 'bool', context => 'PGC_USERSET', group => 'QUERY_TUNING_OTHER',

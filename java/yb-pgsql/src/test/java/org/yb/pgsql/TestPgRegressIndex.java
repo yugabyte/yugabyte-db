@@ -41,6 +41,7 @@ public class TestPgRegressIndex extends BasePgRegressTest {
     // force_cache_refresh which increments catalog version explictly.
     flagMap.put("ysql_enable_auto_analyze", "false");
     toggleDDLMode(flagMap, /* useLegacy */ true);
+    appendToYsqlPgConf(flagMap, "yb_enable_index_backfill_scan_optimization=true");
     return flagMap;
   }
 
