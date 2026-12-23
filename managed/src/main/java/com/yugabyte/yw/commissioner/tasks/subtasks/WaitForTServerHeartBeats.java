@@ -69,21 +69,22 @@ public class WaitForTServerHeartBeats extends AbstractTaskBase {
   @Override
   public void run() {
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
-    Set<String> missing =
+    Set<String> nodeNames =
         universe.getTServers().stream().map(NodeDetails::getNodeName).collect(Collectors.toSet());
     log.info(
         "Running {}: masterAddresses={}, nodes={}.",
         getName(),
         universe.getMasterAddresses(),
-        missing);
-    if (missing.isEmpty()) {
+        nodeNames);
+    if (nodeNames.isEmpty()) {
       return;
     }
     // A universe that skips the cluster state check may have tserver addresses that differ from
     // its node IPs, so it keeps the count check.
     boolean byAddress =
         confGetter.getConfForScope(universe, UniverseConfKeys.verifyClusterStateBeforeTask);
-    int numTservers = missing.size();
+    int numTservers = nodeNames.size();
+    Set<String> missing = nodeNames;
     int numEntries = -1;
     String lastError = null;
     int numTries = 1;
@@ -95,15 +96,19 @@ public class WaitForTServerHeartBeats extends AbstractTaskBase {
           lastError = null;
           if (byAddress) {
             List<ServerInfo> servers = response.getTabletServersList();
-            missing.removeIf(name -> isRegistered(universe.getNode(name), servers));
+            // Recheck every node: a new master leader may lack entries that the last one had.
+            missing =
+                nodeNames.stream()
+                    .filter(name -> !isRegistered(universe.getNode(name), servers))
+                    .collect(Collectors.toSet());
+            if (missing.isEmpty()) {
+              return;
+            }
           } else {
             numEntries = response.getTabletServersCount();
             if (numEntries >= numTservers) {
-              missing.clear();
+              return;
             }
-          }
-          if (missing.isEmpty()) {
-            return;
           }
           log.info(
               "Waiting for {}; retrying after {}ms. Tried {} times.",

@@ -125,17 +125,18 @@ public class WaitForTServerHeartBeatsTest extends FakeDBApplication {
   }
 
   @Test
-  public void testDeadEntryCounts() throws Exception {
-    List<ServerInfo> servers = new ArrayList<>();
-    servers.add(new ServerInfo("ts-1", "10.0.0.1", 9100, false, "ALIVE"));
-    servers.add(new ServerInfo("ts-2", "10.0.0.2", 9100, false, "DEAD"));
-    ListTabletServersResponse oneDead = mock(ListTabletServersResponse.class);
-    when(oneDead.getTabletServersList()).thenReturn(servers);
-    when(mockClient.listTabletServers()).thenReturn(oneDead);
+  public void testEveryTserverMustBeInTheSameResponse() throws Exception {
+    ListTabletServersResponse onlyFirst = registered("10.0.0.1");
+    ListTabletServersResponse onlySecond = registered("10.0.0.2");
+    ListTabletServersResponse both = registered("10.0.0.1", "10.0.0.2");
+    when(mockClient.listTabletServers())
+        .thenReturn(onlyFirst)
+        .thenReturn(onlySecond)
+        .thenReturn(both);
 
     run();
 
-    verify(mockClient, times(1)).listTabletServers();
+    verify(mockClient, times(3)).listTabletServers();
   }
 
   @Test
