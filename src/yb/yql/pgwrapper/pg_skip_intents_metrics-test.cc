@@ -2612,5 +2612,121 @@ TEST_P(SkipIntentsNewIndexOnExistingTableTest, PartitionedTable) {
   ASSERT_OK(conn.Execute("COMMIT"));
 }
 
+// A table is rewritten in a transaction, then rewritten again in a savepoint that is rolled back.
+// Rows that the transaction loaded between the two rewrites must stay visible to it (#40578).
+// 1. Take the transaction's snapshot, then TRUNCATE the table and reload it on the fastpath.
+// 2. Rewrite the table again in a savepoint and roll back to it.
+// 3. Read and modify the reloaded rows in the same transaction.
+// 4. Commit and check that the modifications were applied.
+TEST_P(SkipIntentsIsolationTest, RollbackToSavepointAfterSecondRewrite) {
+  constexpr auto kNumRows = 100;
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
+
+  for (const std::string rewrite : {"TRUNCATE t", "ALTER TABLE t ALTER COLUMN v TYPE BIGINT"}) {
+    SCOPED_TRACE(rewrite);
+    ASSERT_OK(conn.Execute("DROP TABLE IF EXISTS t"));
+    ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+    ASSERT_OK(conn.Execute("CREATE INDEX NONCONCURRENTLY t_v ON t (v)"));
+    ASSERT_OK(conn.Execute("INSERT INTO t VALUES (0, 0)"));
+
+    // Step 1
+    ASSERT_OK(conn.Execute("BEGIN"));
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM t")), 1);
+    ASSERT_OK(conn.Execute("TRUNCATE t"));
+    const auto writes_before = ASSERT_RESULT(GetSkipIntentsCount());
+    ASSERT_OK(conn.ExecuteFormat("INSERT INTO t SELECT g, g FROM generate_series(1, $0) g",
+                                 kNumRows));
+    ASSERT_GT(ASSERT_RESULT(GetSkipIntentsCount()), writes_before);
+
+    // Step 2
+    ASSERT_OK(conn.Execute("SAVEPOINT sp"));
+    ASSERT_OK(conn.Execute(rewrite));
+    ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT sp"));
+
+    // Step 3
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM t")), kNumRows);
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>(
+        "/*+ IndexScan(t t_v) */ SELECT k FROM t WHERE v = 5")), 5);
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>(
+        "UPDATE t SET v = -1 WHERE k = 1 RETURNING k")), 1);
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("DELETE FROM t WHERE k = 2 RETURNING k")), 2);
+    ASSERT_OK(conn.Execute(
+        "INSERT INTO t VALUES (3, 0) ON CONFLICT (k) DO UPDATE SET v = -3"));
+
+    // Step 4
+    ASSERT_OK(conn.Execute("COMMIT"));
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM t")), kNumRows - 1);
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRows<int32_t>("SELECT k FROM t WHERE v < 0 ORDER BY k")),
+              (std::vector<int32_t>{1, 3}));
+  }
+}
+
+// The same for a materialized view, with the second refresh rolled back by an EXCEPTION block.
+// 1. Take the transaction's snapshot, then refresh the view on the fastpath.
+// 2. Refresh it again in an EXCEPTION block that raises an error.
+// 3. Copy the view to a new table in the same transaction and commit.
+// 4. Check that the copy has every row of the view.
+TEST_P(SkipIntentsIsolationTest, ExceptionBlockAfterSecondRefresh) {
+  constexpr auto kNumRows = 100;
+  auto conn = ASSERT_RESULT(ConnectAtIsolation());
+  ASSERT_OK(conn.ExecuteFormat(
+      "CREATE MATERIALIZED VIEW mv AS SELECT g AS k FROM generate_series(1, $0) g", kNumRows));
+
+  // Step 1
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM mv")), kNumRows);
+  const auto writes_before = ASSERT_RESULT(GetSkipIntentsCount());
+  ASSERT_OK(conn.Execute("REFRESH MATERIALIZED VIEW mv"));
+  ASSERT_GT(ASSERT_RESULT(GetSkipIntentsCount()), writes_before);
+
+  // Step 2
+  ASSERT_OK(conn.Execute(
+      "DO $$ BEGIN\n"
+      "  REFRESH MATERIALIZED VIEW mv;\n"
+      "  PERFORM 1 / 0;\n"
+      "EXCEPTION WHEN division_by_zero THEN NULL;\n"
+      "END $$"));
+
+  // Step 3
+  ASSERT_OK(conn.Execute("CREATE TABLE mv_copy AS SELECT * FROM mv"));
+  ASSERT_OK(conn.Execute("COMMIT"));
+
+  // Step 4
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM mv_copy")), kNumRows);
+}
+
+// A table that is back on its original storage still counts as not new in the transaction. Here t
+// is rewritten only in the savepoint, so ROLLBACK TO returns t to the storage it had before the
+// transaction and resets both rd_newRelfilelocatorSubid and rd_firstRelfilelocatorSubid to 0. If t
+// still counted as new, its reads would see rows committed after the transaction's snapshot.
+// 1. Take the snapshot of a REPEATABLE READ transaction.
+// 2. Insert a row from another session.
+// 3. In the transaction, TRUNCATE the table in a savepoint and roll back to it.
+// 4. Check that the transaction does not see the other session's row until it commits.
+TEST_F(SkipIntentsMetricTest, RollbackToSavepointRestoresOriginalStorage) {
+  constexpr auto kNumRows = 100;
+  auto conn = ASSERT_RESULT(Connect());
+  auto other_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY)"));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO t SELECT generate_series(1, $0)", kNumRows));
+
+  // Step 1
+  ASSERT_OK(conn.Execute("BEGIN ISOLATION LEVEL REPEATABLE READ"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM t")), kNumRows);
+
+  // Step 2
+  ASSERT_OK(other_conn.ExecuteFormat("INSERT INTO t VALUES ($0)", kNumRows + 1));
+
+  // Step 3
+  ASSERT_OK(conn.Execute("SAVEPOINT sp"));
+  ASSERT_OK(conn.Execute("TRUNCATE t"));
+  ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT sp"));
+
+  // Step 4
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM t")), kNumRows);
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM t")), kNumRows + 1);
+}
+
 } // namespace pgwrapper
 } // namespace yb
