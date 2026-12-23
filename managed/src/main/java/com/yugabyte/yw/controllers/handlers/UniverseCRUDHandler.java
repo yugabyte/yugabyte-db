@@ -3085,8 +3085,6 @@ public class UniverseCRUDHandler {
     // TODO compare other node fields here.
   }
 
-  // This validates the input nodes in a cluster by comparing with the existing nodes in the
-  // universe.
   /**
    * Rejects an edit that drops the provider spec of a provider that still has nodes in the cluster,
    * even if the same edit moves the placement off it: the edit task that removes those nodes still
@@ -3122,6 +3120,74 @@ public class UniverseCRUDHandler {
     }
   }
 
+  /**
+   * Checks the provider specs an edit starts to use. A provider that gets its first nodes in the
+   * cluster needs the same settings as on create, root level included, since code outside node
+   * placement reads only the root. A newly added provider without nodes needs a well-formed spec.
+   *
+   * <p>The specs of providers that already run nodes were never checked on edit, so rejecting one
+   * now would block scaling out or replacing a node. For those, only new nodes that can't be
+   * provisioned are rejected, such as the first dedicated masters without a master spec.
+   */
+  private static void validateEditedProviderSpecs(
+      Cluster currentCluster,
+      Collection<NodeDetails> currentNodes,
+      Cluster newCluster,
+      Collection<NodeDetails> newClusterNodes) {
+    UserIntent userIntent = newCluster.userIntent;
+    if (!userIntent.isMulticloudSupport()) {
+      return;
+    }
+    Set<UUID> providersWithNodes =
+        currentNodes.stream()
+            .filter(n -> n.state != NodeState.ToBeAdded && n.azUuid != null)
+            .map(n -> n.azUuid)
+            .distinct()
+            .map(currentCluster::getProviderUUIDByAZ)
+            .collect(Collectors.toSet());
+    List<NodeDetails> newNodes =
+        newClusterNodes.stream()
+            .filter(n -> n.state == NodeState.ToBeAdded && n.azUuid != null)
+            .collect(Collectors.toList());
+    Map<UUID, List<NodeDetails>> firstNodesByProvider =
+        newNodes.stream()
+            .collect(Collectors.groupingBy(n -> newCluster.getProviderUUIDByAZ(n.azUuid)));
+    firstNodesByProvider.keySet().removeAll(providersWithNodes);
+
+    Set<UUID> currentProviders = currentCluster.userIntent.getAllProviderUUIDs();
+    for (UniverseDefinitionTaskParams.ProviderSpecification spec :
+        userIntent.providerSpecifications) {
+      if (spec == null) {
+        throw new PlatformServiceException(BAD_REQUEST, "Found null specification");
+      }
+      boolean getsFirstNodes = firstNodesByProvider.containsKey(spec.getProviderUUID());
+      if (getsFirstNodes || !currentProviders.contains(spec.getProviderUUID())) {
+        spec.validate(userIntent.dedicatedNodes, !getsFirstNodes /* isPartialUpdate */);
+      }
+    }
+    firstNodesByProvider.values().forEach(newCluster::validateProviderDeviceInfo);
+
+    // Kubernetes pods can be sized without an instance type.
+    if (Util.isKubernetesBased(newCluster)) {
+      return;
+    }
+    for (NodeDetails node : newNodes) {
+      Common.CloudType cloudType =
+          userIntent.getProviderType(newCluster.getProviderUUIDByAZ(node.azUuid));
+      if (userIntent.getInstanceTypeForNode(node) == null
+          || (cloudType.isRequiresDeviceInfo()
+              && userIntent.evaluateDeviceInfoForNode(node) == null)) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            String.format(
+                "Specify instance type and device info for %s nodes in zone %s",
+                node.dedicatedTo == ServerType.MASTER ? "master" : "tserver", node.azUuid));
+      }
+    }
+  }
+
+  // This validates the input nodes in a cluster by comparing with the existing nodes in the
+  // universe.
   private void checkNodesInClusterForUpdate(
       Cluster cluster, Set<NodeDetails> existingNodes, Set<NodeDetails> inputNodes) {
     AtomicInteger inputNodesInToBeRemoved = new AtomicInteger();
@@ -3290,6 +3356,18 @@ public class UniverseCRUDHandler {
       throw new PlatformServiceException(BAD_REQUEST, errMsg);
     }
     checkNoNodesInRemovedProviders(universe, taskParams.clusters);
+    for (Cluster cluster : taskParams.clusters) {
+      validateEditedProviderSpecs(
+          universeDetails.getClusterByUuid(cluster.uuid),
+          universeDetails.getNodesInCluster(cluster.uuid),
+          cluster,
+          taskParams.getNodesInCluster(cluster.uuid));
+      if (!cluster.userIntent.dedicatedNodes) {
+        // The check above skips providers that already run nodes, so a v1 edit that turns dedicated
+        // mode off could still save their master specs.
+        cluster.userIntent.clearProviderMasterSpecifications();
+      }
+    }
 
     if (!Objects.equals(taskParams.nodePrefix, universe.getUniverseDetails().nodePrefix)) {
       throw new PlatformServiceException(

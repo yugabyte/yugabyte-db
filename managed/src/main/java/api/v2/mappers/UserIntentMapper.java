@@ -1180,9 +1180,9 @@ public interface UserIntentMapper {
     if (nodesSpecs != null) {
       providerSpecification.setNodesSpecs(providerRootNodesSpecToRootNodesSpec(nodesSpecs));
     } else if (providerSpecification.getNodesSpecs() == null) {
-      // A provider can be added before it is placed. Its node settings are required only once its
-      // zones are in the placement (see Cluster.validate), but the intent's getters expect the
-      // root to exist.
+      // A provider can be added before it is placed. Its node settings are required only once it is
+      // placed (see Cluster.validate for create and UniverseCRUDHandler.checkTaskParamsForUpdate
+      // for edit), but the intent's getters expect the root to exist.
       providerSpecification.setNodesSpecs(new HierarchicalNodesSpec.RootNodesSpec());
     }
   }
