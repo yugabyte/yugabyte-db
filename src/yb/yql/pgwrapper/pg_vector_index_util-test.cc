@@ -118,7 +118,9 @@ extern std::optional<bool> TEST_vector_index_skip_reverse_mapping_backfill;
 
 namespace yb::pgwrapper {
 
+YB_STRONGLY_TYPED_BOOL(Colocated);
 YB_STRONGLY_TYPED_BOOL(Compact);
+YB_STRONGLY_TYPED_BOOL(ReadsRows);
 
 class PgVectorIndexUtilTest : public PgVectorIndexSingleServerDumpTestBase {
  protected:
@@ -141,7 +143,7 @@ class PgVectorIndexUtilTest : public PgVectorIndexSingleServerDumpTestBase {
   static constexpr int64_t kUnappliedInsertRowId = 100;
 
   void TestFastPathVectorDeletion(const std::string& statement);
-  void TestKeyColumnsFilter(StorePayload store_payload, bool colocated);
+  void TestKeyColumnsFilter(StorePayload store_payload, Colocated colocated);
 
   void TestIndexCheck();
   void TestUnappliedVectorUpdates();
@@ -1638,7 +1640,7 @@ TEST_F(PgVectorIndexUtilTest, StoredPayloadSearchReadsNoRows) {
 
 // The ybctid of a candidate has its key columns, so a search checks a filter that uses only them
 // without reading rows.
-void PgVectorIndexUtilTest::TestKeyColumnsFilter(StorePayload store_payload, bool colocated) {
+void PgVectorIndexUtilTest::TestKeyColumnsFilter(StorePayload store_payload, Colocated colocated) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = store_payload;
 
   constexpr int kNumRows = 20;
@@ -1665,25 +1667,25 @@ void PgVectorIndexUtilTest::TestKeyColumnsFilter(StorePayload store_payload, boo
   ASSERT_EQ(vector_indexes.size(), 1);
   const auto& read_rows = *vector_indexes.front()->metrics().filter_read_rows;
   auto check = [&conn, &read_rows](
-      const std::string& where, const std::string& expected, bool reads_rows) {
+      const std::string& where, const std::string& expected, ReadsRows reads_rows) {
     SCOPED_TRACE(where);
     auto read_rows_before = read_rows.TotalSum();
     ASSERT_EQ(ASSERT_RESULT(conn.FetchAllAsString(Format(
         "SELECT h FROM key_test WHERE $0 ORDER BY embedding <-> '[0, 0, 0]' LIMIT 3", where))),
         expected);
-    ASSERT_EQ(read_rows.TotalSum() > read_rows_before, reads_rows);
+    ASSERT_EQ(read_rows.TotalSum() > read_rows_before, reads_rows.get());
   };
 
   // The first search of a colocated table reads a row to cache its tombstone time.
   ASSERT_OK(conn.FetchAllAsString(
       "SELECT h FROM key_test ORDER BY embedding <-> '[0, 0, 0]' LIMIT 3"));
 
-  ASSERT_NO_FATALS(check("h % 5 = 0", "5; 10; 15", false));
-  ASSERT_NO_FATALS(check("r > 'r2'", "3; 7; 11", false));
-  ASSERT_NO_FATALS(check("h % 5 = 0 AND r <> 'r1'", "10; 15; 20", false));
-  ASSERT_NO_FATALS(check("h > 100", "", false));
-  ASSERT_NO_FATALS(check("h % 5 = 0 AND category = 0", "15", true));
-  ASSERT_NO_FATALS(check("category = 0", "3; 6; 9", true));
+  ASSERT_NO_FATALS(check("h % 5 = 0", "5; 10; 15", ReadsRows::kFalse));
+  ASSERT_NO_FATALS(check("r > 'r2'", "3; 7; 11", ReadsRows::kFalse));
+  ASSERT_NO_FATALS(check("h % 5 = 0 AND r <> 'r1'", "10; 15; 20", ReadsRows::kFalse));
+  ASSERT_NO_FATALS(check("h > 100", "", ReadsRows::kFalse));
+  ASSERT_NO_FATALS(check("h % 5 = 0 AND category = 0", "15", ReadsRows::kTrue));
+  ASSERT_NO_FATALS(check("category = 0", "3; 6; 9", ReadsRows::kTrue));
 
   // Key columns do not tell whether the row still has the vector.
   ASSERT_OK(conn.Execute("DELETE FROM key_test WHERE h = 5 AND r = 'r1'"));
@@ -1691,33 +1693,40 @@ void PgVectorIndexUtilTest::TestKeyColumnsFilter(StorePayload store_payload, boo
       "UPDATE key_test SET embedding = '[1000, 0, 0]' WHERE h = 10 AND r = 'r2'"));
   ASSERT_OK(conn.Execute("UPDATE key_test SET h = 25 WHERE h = 15 AND r = 'r3'"));
   ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
-  ASSERT_NO_FATALS(check("h % 5 = 0", "25; 20; 10", false));
+  ASSERT_NO_FATALS(check("h % 5 = 0", "25; 20; 10", ReadsRows::kFalse));
+
+  // The filter fails on the key of a deleted row, which should not fail the search.
+  ASSERT_NO_FATALS(check("20 / (h - 5) > 0", "6; 7; 8", ReadsRows::kFalse));
+  auto result = conn.FetchAllAsString(
+      "SELECT h FROM key_test WHERE 20 / (h - 6) > 0 ORDER BY embedding <-> '[0, 0, 0]' LIMIT 3");
+  ASSERT_NOK(result);
+  ASSERT_STR_CONTAINS(result.status().ToString(), "division by zero");
 
   // The rows of an active transaction come from its intents.
   ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
   ASSERT_OK(conn.Execute("INSERT INTO key_test VALUES (30, 'r2', 0, '[1, 0, 0]')"));
   ASSERT_OK(conn.Execute("INSERT INTO key_test VALUES (31, 'r3', 0, '[0, 0, 0]')"));
-  ASSERT_NO_FATALS(check("h % 5 = 0", "30; 25; 20", false));
+  ASSERT_NO_FATALS(check("h % 5 = 0", "30; 25; 20", ReadsRows::kFalse));
   ASSERT_OK(conn.RollbackTransaction());
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_check_filter_by_key) = false;
-  ASSERT_NO_FATALS(check("h % 5 = 0", "25; 20; 10", true));
+  ASSERT_NO_FATALS(check("h % 5 = 0", "25; 20; 10", ReadsRows::kTrue));
 }
 
 TEST_F(PgVectorIndexUtilTest, KeyColumnsFilter) {
-  TestKeyColumnsFilter(StorePayload::kFalse, /* colocated= */ false);
+  TestKeyColumnsFilter(StorePayload::kFalse, Colocated::kFalse);
 }
 
 TEST_F(PgVectorIndexUtilTest, KeyColumnsFilterStorePayload) {
-  TestKeyColumnsFilter(StorePayload::kTrue, /* colocated= */ false);
+  TestKeyColumnsFilter(StorePayload::kTrue, Colocated::kFalse);
 }
 
 TEST_F(PgVectorIndexUtilTest, KeyColumnsFilterColocated) {
-  TestKeyColumnsFilter(StorePayload::kFalse, /* colocated= */ true);
+  TestKeyColumnsFilter(StorePayload::kFalse, Colocated::kTrue);
 }
 
 TEST_F(PgVectorIndexUtilTest, KeyColumnsFilterColocatedStorePayload) {
-  TestKeyColumnsFilter(StorePayload::kTrue, /* colocated= */ true);
+  TestKeyColumnsFilter(StorePayload::kTrue, Colocated::kTrue);
 }
 
 // A row read restarts for a transaction which wrote its intents at or below the local limit of the

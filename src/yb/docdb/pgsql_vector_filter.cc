@@ -40,7 +40,8 @@ DEFINE_RUNTIME_bool(vector_index_skip_filter_check, false,
 DEFINE_RUNTIME_bool(vector_index_no_deletions_skip_filter_check, true,
     "Whether to skip filter check during vector index search if table does not have "
     "updates/deletions. When false, the search reads the row of every candidate whose ybctid comes "
-    "from its payload, also for an index which decides candidates by its vector deletions.");
+    "from its payload, also for an index which decides candidates by its vector deletions, unless "
+    "vector_index_check_filter_by_key already rejects the candidate.");
 
 DEFINE_RUNTIME_bool(vector_index_check_filter_by_key, true,
     "Whether a vector index search checks a filter that uses only primary key columns against the "
@@ -430,9 +431,9 @@ PgsqlVectorFilter::~PgsqlVectorFilter() {
 Result<bool> PgsqlVectorFilter::Init(const PgsqlReadOperationData& data) {
   data_ = &data;
   stop_search_ = StopScanTime(data.read_operation_data);
-  const auto has_filter = FilteringIterator::NeedFilter(data.request);
+  const auto need_filter = FilteringIterator::NeedFilter(data.request);
   key_filter_ = VERIFY_RESULT(KeyFilter::Create(data));
-  const RequestFilter request_filter(has_filter && !key_filter_);
+  const RequestFilter request_filter(need_filter && !key_filter_);
   // Read once, so this and the checker agree on it for the whole search.
   const CheckEveryRow check_every_row(!FLAGS_vector_index_no_deletions_skip_filter_check);
   // Also for an inactive filter, see GetReverseMappingReader.
@@ -441,7 +442,7 @@ Result<bool> PgsqlVectorFilter::Init(const PgsqlReadOperationData& data) {
     return false;
   }
   auto check_rows = request_filter || check_every_row;
-  if (!has_filter && !check_rows && intent_keys_.empty() && !checker_->NeedsCheck()) {
+  if (!need_filter && !check_rows && intent_keys_.empty() && !checker_->NeedsCheck()) {
     LOG_IF(INFO, FLAGS_vector_index_dump_stats)
         << "VI_STATS: PgsqlVectorFilter, "
            "skip because filter not specified and table does not have deletions";
@@ -487,13 +488,14 @@ bool PgsqlVectorFilter::operator()(const vector_index::VectorId& vector_id, Slic
   if (std::ranges::binary_search(intent_keys_, ybctid.AsStringView())) {
     return false;
   }
+  // The filter could fail on a row which is deleted or not visible, e.g. divide by zero. So its
+  // error is reported only if the checker accepts the candidate.
+  Status key_filter_status;
   if (key_filter_) {
     auto matches = key_filter_->Matches(ybctid);
     if (!matches.ok()) {
-      status_ = std::move(matches.status());
-      return false;
-    }
-    if (!*matches) {
+      key_filter_status = std::move(matches.status());
+    } else if (!*matches) {
       return false;
     }
   }
@@ -504,6 +506,10 @@ bool PgsqlVectorFilter::operator()(const vector_index::VectorId& vector_id, Slic
   }
   switch (*decision) {
     case VectorCandidateDecision::kAccepted:
+      if (!key_filter_status.ok()) {
+        status_ = std::move(key_filter_status);
+        return false;
+      }
       ++num_accepted_entries_;
       return true;
     case VectorCandidateDecision::kRemoved:
@@ -512,6 +518,7 @@ bool PgsqlVectorFilter::operator()(const vector_index::VectorId& vector_id, Slic
     case VectorCandidateDecision::kInvisible:
       return false;
     case VectorCandidateDecision::kReadRow:
+      // Reading the row checks the filter again and reports its error.
       break;
   }
   if (!row_) {

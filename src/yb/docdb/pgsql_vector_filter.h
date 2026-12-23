@@ -65,7 +65,8 @@ class PgsqlVectorFilter {
   // The request has a filter of its own, e.g. a WHERE clause pushed down to DocDB, that KeyFilter
   // cannot check, so only the row of a candidate can tell whether it is a search result.
   YB_STRONGLY_TYPED_BOOL(RequestFilter);
-  // Read the row of every candidate, i.e. vector_index_no_deletions_skip_filter_check is off.
+  // Read the row of every candidate that KeyFilter does not reject, i.e.
+  // vector_index_no_deletions_skip_filter_check is off.
   YB_STRONGLY_TYPED_BOOL(CheckEveryRow);
 
   class CandidateChecker;

@@ -117,7 +117,7 @@ The payload of every vector of such an index stores, next to the ybctid, its wri
 - in (local limit, global limit]: the row is read. A row read restarts there for a transaction which wrote its intents at or below the local limit, and the payload has only the commit time;
 - above the global limit: the write or deletion is not visible.
 
-The row is also read when the request has a filter of its own, and for every candidate while `vector_index_no_deletions_skip_filter_check` is false. The vector deletion mark of the tablet does not make such a search set up row reads, but a tablet without the mark still searches with no filter at all, unless the table is colocated and not cached as having no table tombstone. `vector_index_filter_read_rows` counts the rows the filter reads.
+The row is also read when the request has a filter of its own, and for every candidate while `vector_index_no_deletions_skip_filter_check` is false. A filter that uses only primary key columns needs no row: it is checked against the ybctid first, and a mismatch rejects the candidate in either case (`PgsqlVectorFilter::KeyFilter`, turned off by `vector_index_check_filter_by_key`). The vector deletion mark of the tablet does not make such a search set up row reads, but a tablet without the mark still searches with no filter at all, unless the table is colocated and not cached as having no table tombstone. `vector_index_filter_read_rows` counts the rows the filter reads.
 
 An in-place truncate of a colocated table, with `yb_enable_alter_table_rewrite` off, tombstones the table without vector deletions. So the search also rejects the vectors written at or below the table tombstone time, taken from the tombstone cache of the table, and reads the rows until that time is cached or while `enable_colocated_table_tombstone_cache` is off.
 
@@ -143,7 +143,7 @@ The output chunks of a compaction have no hybrid time filter.
 
 ## Known gaps
 
-Of the design as a whole, once all parts land. Setting `vector_index_no_deletions_skip_filter_check` to false makes the search read the row of every candidate again, which works around the gaps of the search, but brings back no vector that a compaction or a hybrid time filter removed.
+Of the design as a whole, once all parts land. Setting `vector_index_no_deletions_skip_filter_check` to false makes the search read the row of every candidate again, except those rejected by their key, which works around the gaps of the search, but brings back no vector that a compaction or a hybrid time filter removed.
 
 - The delete list does not tell tables or columns apart, so an index without the reverse mapping also gets the deletions of the other vector columns of its table and, on a colocated tablet, of the other tables. They match none of its vectors, but take capacity of its mutable chunk, memory and space in its chunk files. The list needs scoping by table and column, through the intents and xCluster, before `vector_index_store_payload` is enabled by default.
 - Vector indexes with xCluster are not supported yet. On a target the deletions are at local hybrid times, while the rows and the write times keep the source hybrid times, so a search, and a restore to a time, compare times of different clocks.
