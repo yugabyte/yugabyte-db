@@ -85,6 +85,28 @@ describe('findFirstOnPremNodeViolation', () => {
     });
   });
 
+  it('only checks zones of on-prem providers, whatever the provider order', () => {
+    const zones = {
+      'aws:us-west-2': [{ name: 'us-west-2a', uuid: 'aws-az', nodeCount: 1, preffered: 1 }],
+      'op:r0': [{ name: 'Z0', uuid: 'az-1', nodeCount: 1, preffered: 1 }]
+    };
+    expect(
+      findFirstOnPremNodeViolation(zones, { 'az-1': 3 }, { onPremProviderUuids: ['op'] })
+    ).toBeNull();
+    expect(
+      findFirstOnPremNodeViolation(zones, {}, { onPremProviderUuids: ['op'] })?.az_name
+    ).toBe('Z0');
+  });
+
+  it('counts the dedicated master placed on the zone', () => {
+    const zones = { r0: [{ name: 'Z0', uuid: 'az-1', nodeCount: 1, preffered: 1 }] };
+    expect(findFirstOnPremNodeViolation(zones, { 'az-1': 1 }, { masterCount: 1 })).toMatchObject({
+      requested_count: 2,
+      free_count: 1
+    });
+    expect(findFirstOnPremNodeViolation(zones, { 'az-1': 2 }, { masterCount: 1 })).toBeNull();
+  });
+
   it('skips zones without uuid or with zero nodeCount', () => {
     expect(
       findFirstOnPremNodeViolation(

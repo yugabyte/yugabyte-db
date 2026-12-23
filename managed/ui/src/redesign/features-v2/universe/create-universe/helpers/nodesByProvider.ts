@@ -187,6 +187,32 @@ export function partitionAvailabilityZonesByProvider(
   return next;
 }
 
+/**
+ * Providers can share a region code (e.g. AWS and on-prem both `us-west-2`), and the default
+ * placement is keyed by region code. Namespace the codes (`${providerUuid}:${code}`) before
+ * assigning so zones don't merge across providers.
+ */
+export function withProviderScopedRegionCodes<T extends { regions?: Region[] }>(settings: T): T {
+  return {
+    ...settings,
+    regions: (settings.regions ?? []).map((r) => ({ ...r, code: `${r.providerUuid}:${r.code}` }))
+  };
+}
+
+/** Inverse of {@link withProviderScopedRegionCodes} for the assigned zones. */
+export function partitionProviderScopedZones(
+  scopedZones: NodeAvailabilityProps['availabilityZones'],
+  regions: Region[],
+  providers: ProviderType[]
+): AvailabilityZonesByProvider {
+  const next = unflattenAvailabilityZonesByProvider(scopedZones, providers);
+  for (const region of regions) {
+    if (!region.providerUuid || !next[region.providerUuid]) continue;
+    next[region.providerUuid][region.code] ??= [];
+  }
+  return next;
+}
+
 export function singularNodesFromMultiForm(
   values: NodeAvailabilityProps
 ): NodeAvailabilityProps {

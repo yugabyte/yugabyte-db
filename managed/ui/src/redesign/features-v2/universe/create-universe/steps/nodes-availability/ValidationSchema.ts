@@ -8,6 +8,7 @@ import { getValidationMetrics, validateCommonRules } from './validation/common';
 import { validateExpertRules } from './validation/expert';
 import { validateGuidedRules } from './validation/guided';
 import { OnPremValidationContext } from './validation/onPrem';
+import { getEffectiveReplicationFactorForResilience } from '../../utils/resilienceReplication';
 import { AVAILABILITY_ZONES_BY_PROVIDER } from '../../fields/FieldNames';
 import { flattenAvailabilityZonesByProvider } from '../../helpers/nodesByProvider';
 
@@ -30,6 +31,13 @@ export const NodesAvailabilitySchema = (
       const { useDedicatedNodes } = parent;
       const availabilityZones = resolveAvailabilityZones(parent);
       const metrics = getValidationMetrics(availabilityZones, resilienceAndRegionsProps);
+      const onPremCtx = onPremContext && {
+        ...onPremContext,
+        masterCount:
+          useDedicatedNodes && resilienceAndRegionsProps
+          ? getEffectiveReplicationFactorForResilience(resilienceAndRegionsProps, parent)
+          : 0
+      };
       const fieldErrors: Yup.ValidationError[] = [];
 
       fieldErrors.push(
@@ -37,7 +45,7 @@ export const NodesAvailabilitySchema = (
           availabilityZones,
           path,
           createError,
-          onPremContext,
+          onPremContext: onPremCtx,
           resilienceAndRegionsProps
         })
       );
@@ -48,7 +56,7 @@ export const NodesAvailabilitySchema = (
             availabilityZones,
             path,
             createError,
-            onPremContext,
+            onPremContext: onPremCtx,
             resilienceAndRegionsProps,
             metrics,
             replicationFactor:
@@ -63,7 +71,7 @@ export const NodesAvailabilitySchema = (
             availabilityZones,
             path,
             createError,
-            onPremContext,
+            onPremContext: onPremCtx,
             resilienceAndRegionsProps,
             metrics,
             useDedicatedNodes

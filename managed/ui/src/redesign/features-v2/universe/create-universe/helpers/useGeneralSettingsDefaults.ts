@@ -43,6 +43,7 @@ export const useGeneralSettingsDefaults = ({
 }: GeneralSettingsForm): void => {
   const cloud = watch(CLOUD);
   const previousCloudKeyRef = useRef<string | undefined>();
+  const lastSpanCloudsRef = useRef<string[]>([]);
 
   const { data: providers, isSuccess: providersReady } = useQuery(
     CREATE_UNIVERSE_PROVIDERS_QUERY_KEY,
@@ -65,8 +66,15 @@ export const useGeneralSettingsDefaults = ({
     if (!providersReady) return;
 
     let currentCloud = getValues(CLOUD);
+    if (Array.isArray(currentCloud) && currentCloud.length) {
+      lastSpanCloudsRef.current = currentCloud;
+    }
     if (!cloudCodes(currentCloud).length) {
-      currentCloud = getDefaultCloudType(providers);
+      // Deselecting the last span provider re-selects it instead of falling back to the default single cloud.
+      currentCloud =
+        Array.isArray(currentCloud) && lastSpanCloudsRef.current.length
+          ? lastSpanCloudsRef.current
+          : getDefaultCloudType(providers);
       setValue(CLOUD, currentCloud);
     }
 

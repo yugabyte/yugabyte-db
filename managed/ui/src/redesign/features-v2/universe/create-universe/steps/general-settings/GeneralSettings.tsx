@@ -9,11 +9,12 @@
  */
 
 import { useRuntimeConfigValues } from '../../helpers/utils';
-import { forwardRef, useContext, useEffect, useImperativeHandle, useMemo, useRef } from 'react';
+import { forwardRef, useContext, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { FormProvider, useForm } from 'react-hook-form';
 import { useQuery } from 'react-query';
 import { useTranslation } from 'react-i18next';
 import { yupResolver } from '@hookform/resolvers/yup';
+import { AlertVariant, YBAlert } from '@yugabyte-ui-library/core';
 import { CloudType } from '../../../../../features/universe/universe-form/utils/dto';
 import {
   UniverseNameField,
@@ -38,7 +39,6 @@ import {
   CREATE_UNIVERSE_PROVIDERS_QUERY_KEY,
   fetchCreateUniverseDbVersions,
   fetchCreateUniverseProviders,
-  getOrderedCloudOptions,
   transformDbVersionQueryData
 } from '../../helpers/generalSettingsDefaults';
 import { GeneralSettingsValidationSchema } from './ValidationSchema';
@@ -175,16 +175,16 @@ export const GeneralSettings = forwardRef<StepsRef>((_, forwardRef) => {
   }, [providerSetKey, methods]);
 
   // The library span toggle cannot be disabled. Kubernetes stays single-cloud: turning span on
-  // moves a Kubernetes selection to the first non-Kubernetes provider.
+  // with Kubernetes selected reverts to the single Kubernetes selection and warns.
+  const [showK8sSpanWarning, setShowK8sSpanWarning] = useState(false);
   useEffect(() => {
-    if (!Array.isArray(cloud) || !includesKubernetesCloud(cloud)) return;
-    const rest = cloud.filter((code) => code && code !== CloudType.kubernetes);
-    const firstNonK8s = getOrderedCloudOptions(providers).clouds.find(
-      (option) => option.value !== CloudType.kubernetes
-    )?.value;
-    const next = rest.length ? rest : firstNonK8s ? [firstNonK8s] : cloud.find(Boolean) ?? '';
-    methods.setValue(CLOUD, next, { shouldValidate: true });
-  }, [cloud, methods, providers]);
+    if (Array.isArray(cloud) && includesKubernetesCloud(cloud)) {
+      methods.setValue(CLOUD, CloudType.kubernetes, { shouldValidate: true });
+      setShowK8sSpanWarning(true);
+    } else if (cloud !== CloudType.kubernetes) {
+      setShowK8sSpanWarning(false);
+    }
+  }, [cloud, methods]);
 
   return (
     <FormProvider {...methods}>
@@ -220,6 +220,17 @@ export const GeneralSettings = forwardRef<StepsRef>((_, forwardRef) => {
               disableKubernetes={multiUi}
             />
           </Box>
+          {showK8sSpanWarning && (
+            <YBAlert
+              open
+              variant={AlertVariant.Warning}
+              text={
+                <>
+                  <b>{t('errMsg.kubernetesSpanNotSupported')}</b> {t('errMsg.kubernetesSpanHint')}
+                </>
+              }
+            />
+          )}
           {multiUi
             ? selectedClouds.map((code) => (
                 <ProviderConfigurationField<GeneralSettingsProps>

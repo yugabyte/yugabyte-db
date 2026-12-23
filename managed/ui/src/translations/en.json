@@ -4331,6 +4331,8 @@
           "providerLimitReachedTitle": "Provider limit reached",
           "providerLimitReachedBody": "You can select up to 3 providers. Deselect one to select another.",
           "spanNeedsMultipleProviders": "'Span across providers' requires atleast two providers",
+          "kubernetesSpanNotSupported": "Kubernetes doesn’t support spanning across providers.",
+          "kubernetesSpanHint": "Select a different provider, such as AWS.",
           "kubernetesNotSupportedMulti": "Provider not supported. Kubernetes isn’t available for multi-provider universes."
         }
       },
@@ -4566,6 +4568,7 @@
           "expertResilienceUninferable": "<b>Invalid configuration!</b> RF {{rf}} requires either {{rf}} AZs or a minimum of {{rf}} total nodes. The current placement falls below this requirement.",
           "expertAzBlank": "<b>Invalid configuration!</b> Availability zone cannot be left blank.",
           "onPremFreeNodesExceeded": "<b>Invalid configuration:</b> Availability zone <b>{{az_name}}</b> requires <b>{{requested_count}}</b> nodes but only <b>{{free_count}}</b> free nodes are available.",
+          "onPremNoNodes": "<b>Invalid configuration:</b> No free on-prem nodes are available for the selected on-prem provider. Add nodes to the on-prem provider or remove it from the universe.",
           "onPremNodesLoading": "<b>Please wait:</b> Loading available on-prem nodes before validating placement."
         }
       },
