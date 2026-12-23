@@ -908,6 +908,9 @@ public enum TaskType {
 
   PushPaExportConfig(com.yugabyte.yw.commissioner.tasks.subtasks.PushPaExportConfig.class),
 
+  RegisterUniverseWithAeon(
+      com.yugabyte.yw.commissioner.tasks.subtasks.RegisterUniverseWithAeon.class),
+
   UnregisterUniverseFromPaCollector(
       com.yugabyte.yw.commissioner.tasks.subtasks.UnregisterUniverseFromPaCollector.class),
 
@@ -968,6 +971,10 @@ public enum TaskType {
   RunExternalScript(com.yugabyte.yw.commissioner.tasks.subtasks.RunExternalScript.class),
 
   RemoveAuthorizedKey(com.yugabyte.yw.commissioner.tasks.subtasks.RemoveAuthorizedKey.class),
+
+  UpdateMetadataSshKeys(com.yugabyte.yw.commissioner.tasks.subtasks.UpdateMetadataSshKeys.class),
+
+  RemoveLaunchSshKey(com.yugabyte.yw.commissioner.tasks.subtasks.RemoveLaunchSshKey.class),
 
   UpdateUniverseAccessKey(
       com.yugabyte.yw.commissioner.tasks.subtasks.UpdateUniverseAccessKey.class),
@@ -1413,6 +1420,8 @@ public enum TaskType {
 
   CheckNodeCommandExecution(
       com.yugabyte.yw.commissioner.tasks.subtasks.CheckNodeCommandExecution.class),
+
+  CheckUniverseKeyInKms(com.yugabyte.yw.commissioner.tasks.subtasks.CheckUniverseKeyInKms.class),
 
   CheckNodeDataDirDiskSpace(
       com.yugabyte.yw.commissioner.tasks.subtasks.CheckNodeDataDirDiskSpace.class),

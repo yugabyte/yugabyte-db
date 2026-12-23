@@ -57,15 +57,19 @@ public class ShellProcessHandlerTest extends TestCase {
 
   @Mock RuntimeConfGetter runtimeConfGetter;
 
-  static String TMP_STORAGE_PATH = "/tmp/yugaware_tests/spht_certs";
+  // A new directory per test: sbt can run this class in two forks at once, and the tests count
+  // and delete the files in it.
+  private static final Path TMP_ROOT = Paths.get("/tmp/yugaware_tests");
+  private String tmpStoragePath;
   static final String COMMAND_OUTPUT_LOGS_DELETE = "yb.logs.cmdOutputDelete";
 
   @Before
-  public void beforeTest() {
+  public void beforeTest() throws IOException {
     // No DB here, so redaction must not load telemetry providers.
     RedactingService.setTelemetrySecretsForTesting(Collections.emptyList());
-    new File(TMP_STORAGE_PATH).mkdirs();
-    when(mockConfig.getString("yb.devops.home")).thenReturn(TMP_STORAGE_PATH);
+    Files.createDirectories(TMP_ROOT);
+    tmpStoragePath = Files.createTempDirectory(TMP_ROOT, "spht_").toString();
+    when(mockConfig.getString("yb.devops.home")).thenReturn(tmpStoragePath);
     when(mockRuntimeConfigFactory.globalRuntimeConf()).thenReturn(mockConfig);
     when(mockConfig.getBoolean(COMMAND_OUTPUT_LOGS_DELETE)).thenReturn(true);
     when(mockConfig.getBytes(YB_LOGS_MAX_MSG_SIZE)).thenReturn(2000L);
@@ -88,7 +92,7 @@ public class ShellProcessHandlerTest extends TestCase {
   @After
   public void tearDown() throws IOException {
     RedactingService.setTelemetrySecretsForTesting(null);
-    FileUtils.deleteDirectory(new File(TMP_STORAGE_PATH));
+    FileUtils.deleteDirectory(new File(tmpStoragePath));
   }
 
   @Test
@@ -97,7 +101,7 @@ public class ShellProcessHandlerTest extends TestCase {
     command.add("pwd");
     ShellResponse response = shellProcessHandler.run(command, new HashMap<>());
     assertEquals(0, response.code);
-    assertThat(response.message, allOf(notNullValue(), containsString(TMP_STORAGE_PATH)));
+    assertThat(response.message, allOf(notNullValue(), containsString(tmpStoragePath)));
     assertEquals(response.message.trim(), response.message);
   }
 
@@ -140,7 +144,7 @@ public class ShellProcessHandlerTest extends TestCase {
   }
 
   private String createTestShellScript(String cmd) throws IOException {
-    Path fileName = Files.createTempFile(Paths.get(TMP_STORAGE_PATH), "yw_test", ".sh");
+    Path fileName = Files.createTempFile(Paths.get(tmpStoragePath), "yw_test", ".sh");
     Files.write(fileName, ("#/bin/bash\n" + cmd).getBytes());
     fileName.toFile().setExecutable(true);
     return fileName.toString();
@@ -184,7 +188,7 @@ public class ShellProcessHandlerTest extends TestCase {
     // The timeout path relies on destroyForcibly() reaping the whole tree: a child that outlives
     // the aborted parent keeps holding its resources - for YNP provisioning that is an ssh client
     // keeping the remote session open. Pin that, since nothing covered it before.
-    Path pidFile = Paths.get(TMP_STORAGE_PATH, "child.pid");
+    Path pidFile = Paths.get(tmpStoragePath, "child.pid");
     String testCmd = String.format("sleep 300 & echo -n $! > %s; wait", pidFile);
     List<String> command = new ArrayList<>();
     command.add(createTestShellScript(testCmd));
@@ -218,7 +222,7 @@ public class ShellProcessHandlerTest extends TestCase {
             + "    ysql_hba_conf_csv: host all all 0.0.0.0/0 ldap ldapbindpasswd=\"hbaSecret\n"
             + "      hbaFoldedSecret\"\n"
             + "    webserver_port: 9100\n";
-    Path yamlFile = Files.write(Paths.get(TMP_STORAGE_PATH, "values.yaml"), yaml.getBytes());
+    Path yamlFile = Files.write(Paths.get(tmpStoragePath, "values.yaml"), yaml.getBytes());
     Logger logger = (Logger) LoggerFactory.getLogger(ShellProcessHandler.class);
     Level level = logger.getLevel();
     ListAppender<ILoggingEvent> appender = new ListAppender<>();
@@ -252,7 +256,7 @@ public class ShellProcessHandlerTest extends TestCase {
 
   @Test
   public void testSensitiveOutputLeavesNoOutputFiles() throws IOException {
-    File logsDir = new File(TMP_STORAGE_PATH, "shell_logs");
+    File logsDir = new File(tmpStoragePath, "shell_logs");
     when(runtimeConfGetter.getGlobalConf(eq(GlobalConfKeys.ybTmpDirectoryPath)))
         .thenReturn(logsDir.getAbsolutePath());
     when(mockConfig.hasPath(ShellLogsManager.YB_LOGS_SHELL_OUTPUT_RETENTION_HOURS_KEY))
@@ -383,7 +387,7 @@ public class ShellProcessHandlerTest extends TestCase {
   public void testSensitiveOutputDoesNotWaitForAProcessHoldingItOpen() throws IOException {
     // The subshell exits at once, so the sleep is no longer a descendant of the command, and it
     // keeps the command's stdout and stderr open after the command exits.
-    Path pidFile = Paths.get(TMP_STORAGE_PATH, "orphan.pid");
+    Path pidFile = Paths.get(tmpStoragePath, "orphan.pid");
     String testCmd = String.format("echo output; (sleep 60 & echo -n $! > %s)", pidFile);
     try {
       long startMs = System.currentTimeMillis();
@@ -420,7 +424,7 @@ public class ShellProcessHandlerTest extends TestCase {
   public void testSensitiveOutputWithMemoryTurnedOffUsesFilesAndIsNotLogged() throws IOException {
     when(runtimeConfGetter.getGlobalConf(eq(GlobalConfKeys.keepSensitiveShellOutputInMemory)))
         .thenReturn(false);
-    File logsDir = new File(TMP_STORAGE_PATH, "shell_logs");
+    File logsDir = new File(tmpStoragePath, "shell_logs");
     when(runtimeConfGetter.getGlobalConf(eq(GlobalConfKeys.ybTmpDirectoryPath)))
         .thenReturn(logsDir.getAbsolutePath());
     when(mockConfig.hasPath(ShellLogsManager.YB_LOGS_SHELL_OUTPUT_RETENTION_HOURS_KEY))
