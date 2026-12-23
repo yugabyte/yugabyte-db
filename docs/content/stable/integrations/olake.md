@@ -2,7 +2,7 @@
 title: Use OLake with YugabyteDB YSQL
 headerTitle: OLake
 linkTitle: OLake
-description: Use OLake to sync YugabyteDB YSQL tables to Apache Iceberg.
+description: Use OLake Go to sync YugabyteDB YSQL tables to Apache Iceberg.
 menu:
   stable_integrations:
     identifier: olake
@@ -15,19 +15,19 @@ type: docs
 
 {{< readfile "/stable/integrations/tools/include-community-note.md" >}}
 
-[OLake](https://olake.io/) is an open-source tool for replicating databases, Kafka and S3 to Apache Iceberg and Parquet. Its PostgreSQL source connects to YugabyteDB YSQL using the PostgreSQL wire protocol, reads a table with a full load, and then reads new rows with incremental syncs. This guide was contributed by the OLake team.
+[OLake Go](https://olake.io/docs/) is an open-source EL (Extract-Load) platform that writes Apache Iceberg tables or Parquet files to object storage. Its PostgreSQL source connects to YugabyteDB YSQL using the PostgreSQL wire protocol, reads a table with a full load, and then reads new rows with incremental syncs. This guide was contributed by the OLake team.
 
-This guide was written for OLake v1.3.1 and tested with YugabyteDB v2026.1.3.3.
+This guide was written for OLake Go v1.3.1 and tested with YugabyteDB v2026.1.3.3.
 
 ## Before you begin
 
 - Your YugabyteDB cluster should be up and running. Refer to [YugabyteDB prerequisites](/stable/integrations/tools/#yugabytedb-prerequisites).
-- Docker is installed. OLake runs as a Docker image.
-- You have an Apache Iceberg catalog with object storage that OLake can write to, for example a REST catalog with S3 or MinIO. For a local setup, see the Docker Compose file in the [OLake REST catalog documentation](https://olake.io/docs/writers/iceberg/catalog/rest/).
+- Docker is installed. OLake Go runs as a Docker image.
+- You have an Apache Iceberg catalog with object storage that OLake Go can write to, for example a REST catalog with S3 or MinIO. For a local setup, see the Docker Compose file in the [OLake REST catalog documentation](https://olake.io/docs/writers/iceberg/catalog/rest/).
 
 ## Create a user and a table
 
-Connect to your cluster using ysqlsh as the `yugabyte` user, and create a user for OLake with read access to the `public` schema:
+Connect to your cluster using ysqlsh as the `yugabyte` user, and create a user for OLake Go with read access to the `public` schema:
 
 ```sql
 CREATE USER olake_user WITH PASSWORD '<password>';
@@ -52,11 +52,11 @@ SELECT g, 'customer_' || g, g * 10.5, 'new'
 FROM generate_series(1, 100) AS g;
 ```
 
-## Configure OLake
+## Configure OLake Go
 
-OLake reads its settings from JSON files in one folder, and the OLake Docker image reads that folder from `/mnt/config`.
+OLake Go reads its settings from JSON files in one folder, and the OLake Go Docker image reads that folder from `/mnt/config`.
 
-1. Create a folder for the OLake files, and in it, create `source.json` with your [connection parameters](/stable/integrations/tools/#connection-parameters):
+1. Create a folder for the OLake Go files, and in it, create `source.json` with your [connection parameters](/stable/integrations/tools/#connection-parameters):
 
     ```json
     {
@@ -71,9 +71,9 @@ OLake reads its settings from JSON files in one folder, and the OLake Docker ima
     }
     ```
 
-    OLake runs in a container, so `localhost` is the container itself. If YugabyteDB runs on the same machine as Docker, set `host` to `host.docker.internal`. If your cluster uses TLS, set the `ssl` field as described in the [OLake PostgreSQL source documentation](https://olake.io/docs/connectors/postgres/).
+    OLake Go runs in a container, so `localhost` is the container itself. If YugabyteDB runs on the same machine as Docker, set `host` to `host.docker.internal`. If your cluster uses TLS, set the `ssl` field as described in the [OLake Go PostgreSQL source documentation](https://olake.io/docs/connectors/postgres/).
 
-    The configuration has no `update_method` block, so OLake uses full and incremental loads.
+    The configuration has no `update_method` block. That block turns on CDC, so omit it for Full Refresh and Incremental only.
 
 1. In the same folder, create `destination.json`. For a REST catalog with S3-compatible storage:
 
@@ -110,7 +110,7 @@ OLake reads its settings from JSON files in one folder, and the OLake Docker ima
       discover --config /mnt/config/source.json
     ```
 
-    OLake writes `selected_streams.json`, `available_streams.json`, and `streams.json` to the folder.
+    Discover writes `selected_streams.json`, `available_streams.json`, and `streams.json` to the folder.
 
 1. Replace the content of `selected_streams.json` with the tables to sync. For `orders`:
 
@@ -131,9 +131,9 @@ OLake reads its settings from JSON files in one folder, and the OLake Docker ima
     }
     ```
 
-    - `sync_mode`: `incremental` runs a full load on the first sync, and then reads only the rows whose `cursor_field` is greater than the last value synced.
-    - `cursor_field`: a column that grows with each new row, such as an increasing ID or a timestamp.
-    - `chunk_column`: an integer column of the primary key. OLake splits the first load of a table into ranges of this column. By default, OLake splits it using the `ctid` system column, which YugabyteDB doesn't support, and the sync fails with `ERROR: system column "ctid" is not supported yet (SQLSTATE 0A000)`.
+    - `sync_mode`: `incremental` starts with a full-refresh, then in subsequent syncs reads only rows where the cursor field value is greater than the last synced cursor field value.
+    - `cursor_field`: a column used to track which records have been synced, such as `order_id`.
+    - `chunk_column`: an integer column of the primary key. OLake Go splits the first load of a table into ranges of this column. By default, OLake Go splits it using the `ctid` system column, which YugabyteDB doesn't support, and the sync fails with `ERROR: system column "ctid" is not supported yet (SQLSTATE 0A000)`.
 
 ## Sync the table
 
@@ -147,7 +147,7 @@ OLake reads its settings from JSON files in one folder, and the OLake Docker ima
       --destination /mnt/config/destination.json
     ```
 
-    The output includes `Total records read: 100`. OLake creates the Iceberg table `orders` in the namespace `postgres_yugabyte_public`, and saves its position in `state.json` in the folder.
+    The output includes `Total records read: 100`. OLake Go creates the Iceberg table `orders` in the namespace `postgres_yugabyte_public`, and saves its position in `state.json` in the folder.
 
 1. Add rows to the table:
 
@@ -168,9 +168,9 @@ OLake reads its settings from JSON files in one folder, and the OLake Docker ima
       --state /mnt/config/state.json
     ```
 
-    The output includes `Total records read: 5`: OLake reads only the new rows. Query the Iceberg table from any engine connected to your catalog to see all 105 rows.
+    The output includes `Total records read: 5`: OLake Go reads only the new rows. Query the Iceberg table from any engine connected to your catalog to see all 105 rows.
 
 ## Limitations
 
-- OLake's change data capture modes don't work with YugabyteDB. OLake checks the replication slot using `pg_current_wal_lsn()`, which YugabyteDB doesn't support (see [Limitations](/stable/additional-features/change-data-capture/using-logical-replication/#limitations)), and fails with `ERROR: pg_current_wal_lsn() is not yet supported (SQLSTATE 0A000)`.
-- An incremental sync reads only rows whose `cursor_field` is greater than the last value synced. Updates and deletes of synced rows aren't synced. To pick them up, set `sync_mode` to `full_refresh` and run the sync again.
+- OLake Go's change data capture modes don't work with YugabyteDB. They fail with `ERROR: pg_current_wal_lsn() is not yet supported (SQLSTATE 0A000)`, because YugabyteDB doesn't support `pg_current_wal_lsn()` (see [Limitations](/stable/additional-features/change-data-capture/using-logical-replication/#limitations)).
+- With an auto-increment cursor field such as `order_id`, only new rows are synced. Updates or deletes to existing rows are not tracked because their `order_id` value doesn't change. To pick them up, set `sync_mode` to `full_refresh`, which re-copies the entire table, and run the sync again.
