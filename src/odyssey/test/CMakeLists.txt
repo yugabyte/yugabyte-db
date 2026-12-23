@@ -2,7 +2,7 @@
 set(od_test_binary od_unit-test) # YB: was odyssey_test
 set(od_test_src
     odyssey_test.c
-    yb_od_unit.c # YB
+    yb_od_unit.cc # YB
     machinarium/test_init.c
     machinarium/test_create0.c
     machinarium/test_create1.c
@@ -114,7 +114,8 @@ if(THREADS_HAVE_PTHREAD_ARG)
     set_property(TARGET ${od_test_binary} PROPERTY INTERFACE_COMPILE_OPTIONS "-pthread")
 endif()
 
-target_link_libraries(${od_test_binary} ${od_libraries} ${CMAKE_THREAD_LIBS_INIT} m)
+target_link_libraries(${od_test_binary} ${od_libraries} ${CMAKE_THREAD_LIBS_INIT} m
+                      gtest) # YB
 
 if (BUILD_COMPRESSION)
     target_link_libraries(${od_test_binary} ${compression_libraries})
