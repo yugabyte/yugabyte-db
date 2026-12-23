@@ -235,6 +235,9 @@ public class GFlagsUtil {
   public static final Set<String> GFLAGS_ALLOWED_ONLY_IN_NON_ROLLING_UPGRADE =
       ImmutableSet.of("emergency_repair_mode");
 
+  /** What /varz shows in place of the value of a gflag tagged sensitive_info, even an unset one. */
+  public static final String MASKED_GFLAG_VALUE = "***";
+
   public static final Set<String> YSQL_HBA_GFLAGS =
       ImmutableSet.of(YSQL_HBA_CONF_CSV, YSQL_HBA_CONF);
 

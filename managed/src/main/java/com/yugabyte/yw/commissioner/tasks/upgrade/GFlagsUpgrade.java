@@ -651,9 +651,24 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
       log.debug("No in memory gflags for node {}, assuming needs upgrade", node.nodeName);
       inMemoryGFlags = new HashMap<>();
     }
+    Map<UUID, UniverseDefinitionTaskParams.Cluster> newClusters =
+        taskParams().getNewVersionsOfClusters(universe);
+    Map<String, String> newGFlags =
+        GFlagsUtil.getGFlagsForNode(
+            node, serverType, newClusters.get(node.placementUuid), newClusters.values());
+    Map<String, String> curGFlags =
+        GFlagsUtil.getGFlagsForNode(node, serverType, curCluster, curClusters);
     for (Map.Entry<String, String> flagEntry : targetGFlags.entrySet()) {
       String key = flagEntry.getKey();
       String value = flagEntry.getValue();
+      // A masked value can't be compared. The process can only run with another one if this change
+      // touches the flag, or if an earlier attempt left the node mid-update: the node leaves Live
+      // before its server.conf is rewritten.
+      if (GFlagsUtil.MASKED_GFLAG_VALUE.equals(inMemoryGFlags.get(key))
+          && node.state == NodeState.Live
+          && Objects.equals(newGFlags.get(key), curGFlags.get(key))) {
+        continue;
+      }
       if (!Objects.equals(value, inMemoryGFlags.get(key))) {
         log.debug(
             "In memory gflag {} differs for node {} {}: desired {} vs current {}",
@@ -669,9 +684,7 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
     // server.conf is rewritten before the process stops, so an attempt aborted in between leaves
     // the process on a flag that the target drops and server.conf no longer has.
     Set<String> droppedGFlags =
-        GFlagsUtil.getGFlagsForNode(node, serverType, curCluster, curClusters).keySet().stream()
-            .map(GFlagsUtil::canonicalGFlagName)
-            .collect(Collectors.toSet());
+        curGFlags.keySet().stream().map(GFlagsUtil::canonicalGFlagName).collect(Collectors.toSet());
     targetGFlags.keySet().forEach(key -> droppedGFlags.remove(GFlagsUtil.canonicalGFlagName(key)));
     if (droppedGFlags.isEmpty()) {
       return false;

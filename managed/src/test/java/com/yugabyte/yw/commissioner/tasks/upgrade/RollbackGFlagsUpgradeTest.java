@@ -61,6 +61,7 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -557,6 +558,198 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     assertRolledBack();
   }
 
+  /** With YSQL auth on, YBA sets ysql_hba_conf_csv, which /varz masks. */
+  @Test
+  public void testRollbackSkipsUnreachedProcessWhenYsqlAuthIsOn() throws Exception {
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              UserIntent intent = u.getUniverseDetails().getPrimaryCluster().userIntent;
+              intent.enableYSQL = true;
+              intent.enableYSQLAuth = true;
+            });
+    startFakeServers();
+    assertFalse(fakeServers.runningWith("ysql_hba_conf_csv").isEmpty());
+    fakeServers.masked.add("ysql_hba_conf_csv");
+    TaskInfo failed = failUpgrade(paramsWithPrimaryFlags(ADDED_TSERVER_FLAG), 2);
+    Set<String> onTarget = fakeServers.runningWith("added_tserver");
+    // The second node's server.conf was not rewritten, but it is left mid-update.
+    Set<String> expected = new HashSet<>(onTarget);
+    expected.addAll(tserversLeftMidUpdate());
+    assertEquals(expected.toString(), 2, expected.size());
+    fakeServers.stopped.clear();
+
+    assertEquals(Success, submitRollback(compute(failed)).getTaskState());
+    assertEquals(expected, fakeServers.stopped);
+    assertRolledBack();
+  }
+
+  @Test
+  public void testRetryRestartsProcessStillRunningAnAddedSensitiveFlag() throws Exception {
+    startFakeServers();
+    fakeServers.masked.add("added_tserver");
+    TaskInfo failed = failUpgrade(paramsWithPrimaryFlags(ADDED_TSERVER_FLAG), 2);
+    assertEquals(1, fakeServers.runningWith("added_tserver").size());
+
+    TaskInfo aborted = abortRollbackBeforeFirst(TaskType.AnsibleClusterServerCtl, compute(failed));
+    assertEquals(1, fakeServers.runningWith("added_tserver").size());
+
+    assertEquals(Success, retry(aborted).getTaskState());
+    assertEquals(Collections.emptySet(), fakeServers.runningWith("added_tserver"));
+    assertRolledBack();
+  }
+
+  @Test
+  public void testRetryRestartsProcessStillRunningAChangedSensitiveValue() throws Exception {
+    startFakeServers();
+    fakeServers.masked.add("tserver_flag");
+    TaskInfo failed = failUpgrade(paramsWithPrimaryFlags(CHANGED_TSERVER_FLAG), 2);
+    assertEquals(1, fakeServers.runningWith("tserver_flag", "t1").size());
+
+    TaskInfo aborted = abortRollbackBeforeFirst(TaskType.AnsibleClusterServerCtl, compute(failed));
+    assertEquals(1, fakeServers.runningWith("tserver_flag", "t1").size());
+
+    assertEquals(Success, retry(aborted).getTaskState());
+    assertEquals(Collections.emptySet(), fakeServers.runningWith("tserver_flag", "t1"));
+    assertRolledBack();
+  }
+
+  /**
+   * The master's restart sets the node back to Live. A rollback aborted after that, with the node's
+   * tserver still to be restarted, leaves it Live with a server.conf the tserver doesn't run with.
+   */
+  @Test
+  public void testRollbackRestartsLiveNodeStillRunningAChangedSensitiveValue() throws Exception {
+    startFakeServers();
+    fakeServers.masked.add("tserver_flag");
+    TaskInfo failed = failUpgrade(paramsWithPrimaryFlags(CHANGED_TSERVER_FLAG), 2);
+    String server = fakeServers.runningWith("tserver_flag", "t1").iterator().next();
+    assertFalse(tserversLeftMidUpdate().contains(server));
+    Map<String, String> conf = new HashMap<>(fakeServers.serverConfs.get(server));
+    conf.put("tserver_flag", "t0");
+    fakeServers.serverConfs.put(server, conf);
+
+    assertEquals(Success, submitRollback(compute(failed)).getTaskState());
+    assertEquals(Collections.emptySet(), fakeServers.runningWith("tserver_flag", "t1"));
+    assertRolledBack();
+  }
+
+  /**
+   * A flag this upgrade doesn't touch can still differ on a node an earlier one left mid-update.
+   */
+  @Test
+  public void testRollbackRestartsProcessLeftMidUpdateWithAStaleSensitiveValue() throws Exception {
+    startFakeServers();
+    fakeServers.masked.add("tserver_flag");
+    TaskInfo failed = failUpgrade(paramsWithPrimaryFlags(ADDED_TSERVER_FLAG), 2);
+    String server = tserversLeftMidUpdate().iterator().next();
+    Map<String, String> stale = new HashMap<>(fakeServers.running.get(server));
+    stale.put("tserver_flag", "stale");
+    fakeServers.running.put(server, stale);
+
+    assertEquals(Success, submitRollback(compute(failed)).getTaskState());
+    assertEquals(Collections.emptySet(), fakeServers.runningWith("tserver_flag", "stale"));
+    assertRolledBack();
+  }
+
+  /** The forward task shares the check when yb.task.verify_gflags_on_node is on. */
+  @Test
+  public void testRetryOfForwardUpgradeRestartsProcessStillRunningADroppedFlag() throws Exception {
+    startFakeServers();
+    upgradeFakeServers(ADDED_TSERVER_FLAG);
+    factory.globalRuntimeConf().setValue("yb.task.verify_gflags_on_node", "true");
+    GFlagsUpgradeParams params = paramsWithPrimaryFlags(FAKE_SERVER_FLAGS);
+    params.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    params.expectedUniverseVersion = universe().getVersion();
+    params.creatingUser = defaultUser;
+    TestUtils.setFakeHttpContext(defaultUser);
+    TaskInfo aborted =
+        abortRollbackBeforeFirst(
+            TaskType.AnsibleClusterServerCtl,
+            new RollbackSubmission(
+                TaskType.GFlagsUpgrade, params, CustomerTask.TaskType.GFlagsUpgrade));
+    assertEquals(universe().getTServers().size(), fakeServers.runningWith("added_tserver").size());
+
+    assertEquals(Success, retry(aborted).getTaskState());
+    assertEquals(Collections.emptySet(), fakeServers.runningWith("added_tserver"));
+  }
+
+  /** The node appends default_memory_limit_to_ram_ratio; the tablet count is the user's own. */
+  @Test
+  public void testRollbackSkipsUnreachedMasterWithAUserSetTabletCount() throws Exception {
+    startFakeServers();
+    fakeServers.appended.put("default_memory_limit_to_ram_ratio", "0.10");
+    Map<String, String> masterFlags =
+        Map.of("master_flag", "m0", "transaction_table_num_tablets", "3");
+    Map<String, String> tserverFlags = Map.of("tserver_flag", "t0");
+    upgradeFakeServers(SpecificGFlags.construct(masterFlags, tserverFlags));
+    Map<String, String> withAdded = new HashMap<>(masterFlags);
+    withAdded.put("added_master", "x");
+    TaskInfo failed =
+        failUpgrade(paramsWithPrimaryFlags(SpecificGFlags.construct(withAdded, tserverFlags)), 2);
+    Set<String> onTarget = fakeServers.runningWith("added_master");
+    fakeServers.stopped.clear();
+
+    assertEquals(Success, submitRollback(compute(failed)).getTaskState());
+    assertEquals(onTarget, fakeServers.stopped);
+    assertRolledBack();
+  }
+
+  @Test
+  public void testRollbackOfEmergencyRepairModeIsNonRolling() {
+    setPrimaryFlags(BEFORE_FLAGS);
+    GFlagsUpgradeParams params =
+        paramsWithPrimaryFlags(
+            SpecificGFlags.construct(
+                Map.of("master-flag", "m0", "emergency_repair_mode", "true"),
+                Map.of("tserver-flag", "t0")));
+    params.upgradeOption = UpgradeOption.NON_ROLLING_UPGRADE;
+    TaskInfo failed = failUpgrade(params, 1);
+    // Whatever option the failed task has.
+    ObjectNode failedParams = failed.getTaskParams().deepCopy();
+    failedParams.put("upgradeOption", "Rolling");
+    RollbackSubmission submission =
+        computer.compute(new RollbackContext(defaultCustomer, null, failed, failedParams));
+    assertEquals(
+        UpgradeOption.NON_ROLLING_UPGRADE,
+        ((GFlagsUpgradeParams) submission.getParams()).upgradeOption);
+  }
+
+  @Test
+  public void testRollbackSkipsPrechecksWhenTheFailedUpgradeDid() {
+    setPrimaryFlags(BEFORE_FLAGS);
+    GFlagsUpgradeParams params = paramsWithPrimaryFlags(TARGET_FLAGS);
+    params.skipNodeChecks = true;
+    RollbackSubmission submission = compute(failUpgrade(params, 2));
+    // The mocked servers don't pass it, as testRollbackRunsConsistencyCheckWhenLeaderLookupFails
+    // shows.
+    enableClusterConsistencyCheck();
+    TaskInfo rollback = submitRollback(submission);
+    assertEquals(Success, rollback.getTaskState());
+    assertEquals(0, countSubTasks(rollback, TaskType.CheckForClusterServers));
+    assertEquals(0, countSubTasks(rollback, TaskType.CheckNodeCommandExecution));
+    assertRolledBack();
+  }
+
+  private Set<String> tserversLeftMidUpdate() {
+    return universe().getTServers().stream()
+        .filter(n -> n.state == NodeDetails.NodeState.UpdateGFlags)
+        .map(n -> n.cloudInfo.private_ip + "/tserver")
+        .collect(Collectors.toSet());
+  }
+
+  private void upgradeFakeServers(SpecificGFlags flags) {
+    TaskInfo upgrade =
+        submitTask(
+            paramsWithPrimaryFlags(flags),
+            TaskType.GFlagsUpgrade,
+            commissioner,
+            universe().getVersion());
+    assertEquals(Success, upgrade.getTaskState());
+    fakeServers.stopped.clear();
+  }
+
   /**
    * Puts every server on FAKE_SERVER_FLAGS through a real upgrade, so its flags match the target.
    */
@@ -565,14 +758,7 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
         SpecificGFlags.construct(
             Map.of("master_flag", "initial"), Map.of("tserver_flag", "initial")));
     fakeServers = new FakeServers();
-    TaskInfo started =
-        submitTask(
-            paramsWithPrimaryFlags(FAKE_SERVER_FLAGS),
-            TaskType.GFlagsUpgrade,
-            commissioner,
-            universe().getVersion());
-    assertEquals(Success, started.getTaskState());
-    fakeServers.stopped.clear();
+    upgradeFakeServers(FAKE_SERVER_FLAGS);
   }
 
   private TaskInfo abortRollbackBeforeFirst(TaskType subtask, RollbackSubmission submission)
@@ -744,6 +930,8 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     private final Map<String, Map<String, String>> serverConfs = new ConcurrentHashMap<>();
     private final Map<String, Map<String, String>> running = new ConcurrentHashMap<>();
     private final Map<String, String> defaults = new ConcurrentHashMap<>();
+    private final Map<String, String> appended = new ConcurrentHashMap<>();
+    private final Set<String> masked = ConcurrentHashMap.newKeySet();
     private final Set<String> stopped = ConcurrentHashMap.newKeySet();
     private volatile String failStartOf;
     private volatile String failSetFlagOn;
@@ -788,7 +976,9 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     }
 
     private void writeServerConf(NodeAgent nodeAgent, ServerGFlagsInput input) {
-      serverConfs.put(key(nodeAgent, input.getServerName()), Map.copyOf(input.getGflagsMap()));
+      Map<String, String> conf = new HashMap<>(appended);
+      conf.putAll(input.getGflagsMap());
+      serverConfs.put(key(nodeAgent, input.getServerName()), conf);
     }
 
     private ShellResponse readServerConf(NodeUniverseContext context, String path) {
@@ -838,7 +1028,7 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
               flags
                   .addObject()
                   .put("name", name)
-                  .put("value", value)
+                  .put("value", masked.contains(name) ? "***" : value)
                   .put("type", value.equals(defaults.get(name)) ? "Default" : "Custom"));
       return varz;
     }
