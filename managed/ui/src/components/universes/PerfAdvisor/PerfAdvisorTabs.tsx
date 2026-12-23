@@ -22,8 +22,8 @@ export const PerfAdvisorTabs = ({
 }: PerfAdvisorTabsProps) => {
   const { t } = useTranslation();
 
-  // In online mode this collector scrapes the universe but keeps nothing - every view below reads
-  // local data, so they would all render empty. Say where the data went instead. PA metrics
+  // In connected mode this collector scrapes the universe but keeps nothing - every view below
+  // reads local data, so they would all render empty. Say where the data went instead. PA metrics
   // read YBA's Prometheus, so they still render.
   const isAdvancedMetrics =
     getMonitoringNav(window.location.pathname).metricsSubTab === MetricsSubTab.ADVANCED;

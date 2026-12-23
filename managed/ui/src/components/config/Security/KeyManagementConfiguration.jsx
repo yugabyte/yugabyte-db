@@ -69,6 +69,18 @@ export const PROTECTION_LEVELS = [
 const DEFAULT_GCP_LOCATION = GCP_KMS_REGIONS[0].options[0];
 const DEFAULT_PROTECTION = PROTECTION_LEVELS[0];
 
+// The list API returns these fields masked. Edit mode starts them empty, so a new value is not
+// added to the mask; onEditSubmit sends only the fields the user filled in. A field is optional
+// in edit mode only if the stored config has a value for it (see hasStoredSecret).
+const EDIT_MODE_SECRET_FIELDS = [
+  'api_key',
+  'AWS_SECRET_ACCESS_KEY',
+  'HC_VAULT_TOKEN',
+  'HC_VAULT_SECRET_ID',
+  'CLIENT_SECRET'
+];
+const KEEP_SECRET_PLACEHOLDER = 'Leave blank to keep the current value';
+
 //Azu KMS
 const AZU_PROTECTION_ALGOS = [{ label: 'RSA', value: 'RSA' }];
 const KEY_SIZES = [
@@ -161,12 +173,17 @@ class KeyManagementConfiguration extends Component {
     hcpAuthType: DEFAULT_HCP_AUTHENTICATION_TYPE,
     useCmkPolicy: false,
     mode: 'NEW',
-    formData: DEFAULT_FORM_DATA
+    formData: DEFAULT_FORM_DATA,
+    storedSecretFields: []
   };
 
   isEditMode = () => {
     const { mode } = this.state;
     return mode === 'EDIT';
+  };
+
+  hasStoredSecret = (field) => {
+    return this.isEditMode() && this.state.storedSecretFields.includes(field);
   };
 
   isTokenMode = () => {
@@ -511,6 +528,9 @@ class KeyManagementConfiguration extends Component {
             <Field
               name={'api_key'}
               component={YBFormInput}
+              type="password"
+              autoComplete="new-password"
+              placeholder={this.hasStoredSecret('api_key') ? KEEP_SECRET_PLACEHOLDER : ''}
               className={'kube-provider-input-field'}
             />
           </Col>
@@ -571,6 +591,11 @@ class KeyManagementConfiguration extends Component {
             <Field
               name="AWS_SECRET_ACCESS_KEY"
               component={YBFormInput}
+              type="password"
+              autoComplete="new-password"
+              placeholder={
+                this.hasStoredSecret('AWS_SECRET_ACCESS_KEY') ? KEEP_SECRET_PLACEHOLDER : ''
+              }
               disabled={this.state.enabledIAMProfile}
               className={'kube-provider-input-field'}
             />
@@ -724,6 +749,9 @@ class KeyManagementConfiguration extends Component {
               <Field
                 name={'HC_VAULT_TOKEN'}
                 component={YBFormInput}
+                type="password"
+                autoComplete="new-password"
+                placeholder={this.hasStoredSecret('HC_VAULT_TOKEN') ? KEEP_SECRET_PLACEHOLDER : ''}
                 className={'kube-provider-input-field'}
               />
             </Col>
@@ -757,6 +785,11 @@ class KeyManagementConfiguration extends Component {
                 <Field
                   name={'HC_VAULT_SECRET_ID'}
                   component={YBFormInput}
+                  type="password"
+                  autoComplete="new-password"
+                  placeholder={
+                    this.hasStoredSecret('HC_VAULT_SECRET_ID') ? KEEP_SECRET_PLACEHOLDER : ''
+                  }
                   className={'kube-provider-input-field'}
                 />
               </Col>
@@ -1033,8 +1066,10 @@ class KeyManagementConfiguration extends Component {
             <Field
               name={'CLIENT_SECRET'}
               component={YBFormInput}
+              type="password"
+              autoComplete="new-password"
+              placeholder={this.hasStoredSecret('CLIENT_SECRET') ? KEEP_SECRET_PLACEHOLDER : ''}
               disabled={this.state.enabledMI}
-              placeholder={''}
               className={'kube-provider-input-field'}
             />
           </Col>
@@ -1195,7 +1230,12 @@ class KeyManagementConfiguration extends Component {
                 <div className="form-item-custom-label">Password</div>
               </Col>
               <Col lg={7}>
-                <Field name="cipherTrustAuthPassword" component={YBFormInput} />
+                <Field
+                  name="cipherTrustAuthPassword"
+                  component={YBFormInput}
+                  type="password"
+                  autoComplete="new-password"
+                />
               </Col>
             </Row>
           </>
@@ -1205,7 +1245,12 @@ class KeyManagementConfiguration extends Component {
               <div className="form-item-custom-label">Refresh Token</div>
             </Col>
             <Col lg={7}>
-              <Field name="cipherTrustAuthRefreshToken" component={YBFormInput} />
+              <Field
+                name="cipherTrustAuthRefreshToken"
+                component={YBFormInput}
+                type="password"
+                autoComplete="new-password"
+              />
             </Col>
             <Col lg={1} className="config-zone-tooltip">
               <YBInfoTip
@@ -1560,6 +1605,10 @@ getOciForm = (values) => {
 
   handleEdit = ({ credentials, metadata }) => {
     const formData = { ...credentials, ...metadata };
+    const storedSecretFields = EDIT_MODE_SECRET_FIELDS.filter((field) => credentials[field]);
+    EDIT_MODE_SECRET_FIELDS.forEach((field) => {
+      formData[field] = '';
+    });
     const { provider } = metadata;
     const {
       AWS_REGION,
@@ -1635,7 +1684,8 @@ getOciForm = (values) => {
       listView: false,
       hcpAuthType: DEFAULT_HCP_AUTHENTICATION_TYPE,
       mode: 'EDIT',
-      formData
+      formData,
+      storedSecretFields
     });
   };
 
@@ -1744,7 +1794,7 @@ getOciForm = (values) => {
         kmsProvider: Yup.object().required('Provider name is Required'),
         //Smart Key
         api_key: Yup.mixed().when('kmsProvider', {
-          is: (provider) => provider?.value === 'SMARTKEY',
+          is: (provider) => provider?.value === 'SMARTKEY' && !this.hasStoredSecret('api_key'),
           then: Yup.mixed().required('API key is Required')
         }),
         base_url: Yup.string(),
@@ -1756,7 +1806,10 @@ getOciForm = (values) => {
         }),
 
         AWS_SECRET_ACCESS_KEY: Yup.string().when('kmsProvider', {
-          is: (provider) => provider?.value === KmsProvider.AWS && !enabledIAMProfile,
+          is: (provider) =>
+            provider?.value === KmsProvider.AWS &&
+            !enabledIAMProfile &&
+            !this.hasStoredSecret('AWS_SECRET_ACCESS_KEY'),
           then: Yup.string().required('Secret Key ID is Required')
         }),
 
@@ -1779,7 +1832,10 @@ getOciForm = (values) => {
         }),
 
         HC_VAULT_TOKEN: Yup.mixed().when('kmsProvider', {
-          is: (provider) => provider?.value === KmsProvider.HASHICORP && isToken,
+          is: (provider) =>
+            provider?.value === KmsProvider.HASHICORP &&
+            isToken &&
+            !this.hasStoredSecret('HC_VAULT_TOKEN'),
           then: Yup.mixed().required('Secret Token is Required')
         }),
 
@@ -1789,7 +1845,10 @@ getOciForm = (values) => {
         }),
 
         HC_VAULT_SECRET_ID: Yup.mixed().when('kmsProvider', {
-          is: (provider) => provider?.value === KmsProvider.HASHICORP && isAppRole,
+          is: (provider) =>
+            provider?.value === KmsProvider.HASHICORP &&
+            isAppRole &&
+            !this.hasStoredSecret('HC_VAULT_SECRET_ID'),
           then: Yup.mixed().required('Secret ID is Required')
         }),
 
@@ -1829,7 +1888,10 @@ getOciForm = (values) => {
           then: Yup.mixed().required('Client ID is required')
         }),
         CLIENT_SECRET: Yup.mixed().when('kmsProvider', {
-          is: (provider) => provider?.value === KmsProvider.AZU && !enabledMI,
+          is: (provider) =>
+            provider?.value === KmsProvider.AZU &&
+            !enabledMI &&
+            !this.hasStoredSecret('CLIENT_SECRET'),
           then: Yup.string().required('Client Secret is Required')
         }),
         TENANT_ID: Yup.mixed().when('kmsProvider', {

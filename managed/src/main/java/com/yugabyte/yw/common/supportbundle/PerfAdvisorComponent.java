@@ -160,7 +160,7 @@ public class PerfAdvisorComponent implements SupportBundleComponent {
   }
 
   /**
-   * Whether this collector stores nothing for the universe: in online mode the data goes to an
+   * Whether this collector stores nothing for the universe: in connected mode the data goes to an
    * external Perf Advisor, and with collection OFF nothing is collected. A bundle would be an empty
    * dump that looks like the data was captured.
    */

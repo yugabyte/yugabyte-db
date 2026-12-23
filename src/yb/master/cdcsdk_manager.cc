@@ -123,6 +123,12 @@ void CdcsdkManager::RunBgTasks(const LeaderEpoch& epoch) {
   if (!s.ok()) {
     YB_LOG_EVERY_N(WARNING, 10) << "Failed to roll back aborted publication DDLs: " << s.ToString();
   }
+
+  s = catalog_manager_.CleanUpPublicationDroppedTables(epoch);
+  if (!s.ok()) {
+    YB_LOG_EVERY_N(WARNING, 10) << "Failed to clean up tables dropped from publications: "
+                                << s.ToString();
+  }
 }
 
 }  // namespace yb::master

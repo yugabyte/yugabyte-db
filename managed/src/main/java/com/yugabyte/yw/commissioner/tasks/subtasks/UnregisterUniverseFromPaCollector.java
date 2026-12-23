@@ -12,6 +12,7 @@ package com.yugabyte.yw.commissioner.tasks.subtasks;
 
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
+import com.yugabyte.yw.common.aeon.AeonIntegrationService;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.pa.PaRegistrationMode;
 import com.yugabyte.yw.common.pa.PerfAdvisorEndpointService;
@@ -29,15 +30,18 @@ public class UnregisterUniverseFromPaCollector extends UniverseTaskBase {
 
   private final PerfAdvisorService perfAdvisorService;
   private final PerfAdvisorEndpointService endpointService;
+  private final AeonIntegrationService aeonIntegrationService;
 
   @Inject
   protected UnregisterUniverseFromPaCollector(
       BaseTaskDependencies baseTaskDependencies,
       PerfAdvisorService perfAdvisorService,
-      PerfAdvisorEndpointService endpointService) {
+      PerfAdvisorEndpointService endpointService,
+      AeonIntegrationService aeonIntegrationService) {
     super(baseTaskDependencies);
     this.perfAdvisorService = perfAdvisorService;
     this.endpointService = endpointService;
+    this.aeonIntegrationService = aeonIntegrationService;
   }
 
   public static class Params extends UniverseTaskParams {
@@ -65,13 +69,18 @@ public class UnregisterUniverseFromPaCollector extends UniverseTaskBase {
       }
 
       UUID paEndpointUuid = universe.getUniverseDetails().getPaEndpointUuid();
+      UUID aeonIntegrationUuid = universe.getUniverseDetails().getAeonIntegrationUuid();
       PACollector collector =
           perfAdvisorService.getOrBadRequest(customer.getUuid(), paCollectorUuid);
       boolean keepForAdvancedMetrics = keepsAdvancedMetrics(collector, universe);
       if (keepForAdvancedMetrics) {
         perfAdvisorService.putUniverse(collector, universe, PaRegistrationMode.OFF, null);
         Universe.saveDetails(
-            taskParams().getUniverseUUID(), u -> u.getUniverseDetails().setPaEndpointUuid(null));
+            taskParams().getUniverseUUID(),
+            u -> {
+              u.getUniverseDetails().setPaEndpointUuid(null);
+              u.getUniverseDetails().setAeonIntegrationUuid(null);
+            });
       } else {
         perfAdvisorService.deleteUniverse(collector, universe);
         Universe.saveDetails(
@@ -79,6 +88,7 @@ public class UnregisterUniverseFromPaCollector extends UniverseTaskBase {
             u -> {
               u.getUniverseDetails().setPaCollectorUuid(null);
               u.getUniverseDetails().setPaEndpointUuid(null);
+              u.getUniverseDetails().setAeonIntegrationUuid(null);
             });
       }
       // Now that this universe no longer exports, the destination it was using may have no reason
@@ -86,6 +96,9 @@ public class UnregisterUniverseFromPaCollector extends UniverseTaskBase {
       // names it, and PACollectorSync retries the rest.
       if (paEndpointUuid != null) {
         endpointService.removeIfUnused(collector, paEndpointUuid);
+      }
+      if (aeonIntegrationUuid != null) {
+        aeonIntegrationService.removeIfUnused(collector, aeonIntegrationUuid);
       }
       log.info(
           keepForAdvancedMetrics
@@ -107,6 +120,7 @@ public class UnregisterUniverseFromPaCollector extends UniverseTaskBase {
             u -> {
               u.getUniverseDetails().setPaCollectorUuid(null);
               u.getUniverseDetails().setPaEndpointUuid(null);
+              u.getUniverseDetails().setAeonIntegrationUuid(null);
             });
       } catch (Exception e2) {
         log.warn("Failed to clear PA fields from universe details: {}", e2.getMessage());
