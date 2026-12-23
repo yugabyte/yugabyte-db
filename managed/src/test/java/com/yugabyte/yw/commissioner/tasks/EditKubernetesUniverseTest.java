@@ -104,6 +104,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -4554,7 +4555,8 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
   /**
    * Runs a zone replace of az-3 by az-4 against a fake master quorum, through the master move, up
    * to the helm upgrade of the new az-4 tserver. Records the config changes, the in-memory pushes
-   * and the helm upgrades in events. A push to one of downHosts fails.
+   * and the helm upgrades in events, which must be safe to stream while the parallel helm upgrades
+   * add to it. A push to one of downHosts fails.
    */
   private TaskInfo runZoneReplaceThroughMasterMove(
       PlacementInfo pi, List<String> events, Set<String> downHosts) throws Exception {
@@ -4761,7 +4763,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
                     .forEach(n -> n.cloudInfo.kubernetesPodName = n.nodeName.split("_")[0]));
     fakeK8sCluster();
     Map<String, Integer> voters =
-        fakeMasterQuorum(Collections.synchronizedList(new ArrayList<>()), Collections.emptySet());
+        fakeMasterQuorum(new CopyOnWriteArrayList<>(), Collections.emptySet());
     // No tablet is left on the removed tservers once their data moved.
     setDumpEntitiesMock(defaultUniverse, "", false);
     // The leader is a voter: the first one, or before any config change, the first master.
@@ -4872,7 +4874,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     setupMasterMoveUniverse(FULL_MOVE_VERSION);
     String leavingTserver = podHost("yb-tserver", "az-3");
     String masterC = podHost("yb-master", "az-3");
-    List<String> events = Collections.synchronizedList(new ArrayList<>());
+    List<String> events = new CopyOnWriteArrayList<>();
 
     TaskInfo taskInfo =
         runZoneReplaceThroughMasterMove(
@@ -4898,7 +4900,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
   public void testZoneReplaceWithRaftPrivateAddressDifferentFromYba() throws Exception {
     setupMasterMoveUniverse(FULL_MOVE_VERSION);
     raftPrivateDiffersFromYbaAddress = true;
-    List<String> events = Collections.synchronizedList(new ArrayList<>());
+    List<String> events = new CopyOnWriteArrayList<>();
 
     TaskInfo taskInfo =
         runZoneReplaceThroughMasterMove(zoneReplacePlacement(), events, Collections.emptySet());
@@ -4923,7 +4925,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
   public void testZoneReplaceWithStayingTserverDownFailsBeforeRemove() throws Exception {
     setupMasterMoveUniverse(FULL_MOVE_VERSION);
     String stayingTserver = podHost("yb-tserver", "az-1");
-    List<String> events = Collections.synchronizedList(new ArrayList<>());
+    List<String> events = new CopyOnWriteArrayList<>();
 
     TaskInfo taskInfo =
         runZoneReplaceThroughMasterMove(
@@ -4945,7 +4947,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     PlacementInfo pi = zoneReplacePlacement();
     String newMasters = expectedMasterAddresses(pi);
     UUID universeUUID = defaultUniverse.getUniverseUUID();
-    List<String> events = Collections.synchronizedList(new ArrayList<>());
+    List<String> events = new CopyOnWriteArrayList<>();
     TaskInfo taskInfo = runZoneReplaceThroughMasterMove(pi, events, Collections.emptySet());
     assertTrue(describeFailure(taskInfo), describeFailure(taskInfo).contains("stop after"));
 
