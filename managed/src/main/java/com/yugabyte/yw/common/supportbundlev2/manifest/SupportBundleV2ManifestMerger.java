@@ -358,7 +358,8 @@ public class SupportBundleV2ManifestMerger {
    * Keeps the four scalars that exist both as a top level request field and as a component param in
    * agreement. A value the caller sent is pushed down into the params so it reaches the argv;
    * otherwise the manifest value is lifted up, so the recorded request matches what the scripts
-   * were told.
+   * were told. The form a task stores has no field for {@code onlyPgAuditLogs}, so the task records
+   * that one only in the UniverseLogs params.
    *
    * <p>Safe to mutate because {@link SupportBundleV2ManifestLoader#load} hands out a private copy.
    */

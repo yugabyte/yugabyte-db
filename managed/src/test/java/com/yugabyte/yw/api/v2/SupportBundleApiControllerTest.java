@@ -605,7 +605,11 @@ public class SupportBundleApiControllerTest extends FakeDBApplication {
     assertOnlyPgAuditLogsReachesBothEndpoints(body);
   }
 
-  /** With spec lists, as the CLI sends, the top-level field still wins over the spec's argument. */
+  /**
+   * Spec lists, as the CLI sends, skip the merge, but the handler then rebuilds each spec's
+   * arguments from YBA's manifest and the top-level fields, so the spec's own argument doesn't
+   * count.
+   */
   @Test
   public void testOnlyPgAuditLogsReachesTheScriptArgumentsWithSpecLists() throws Exception {
     ObjectNode body = Json.newObject();
