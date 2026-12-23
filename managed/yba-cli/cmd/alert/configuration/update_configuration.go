@@ -48,30 +48,7 @@ var updateConfigurationAlertCmd = &cobra.Command{
 			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
 
-		var existingAlertConfig ybaclient.AlertConfiguration
-		alertConfigs, response, err := authAPI.ListAlertConfigurations().
-			ListAlertConfigurationsRequest(
-				ybaclient.AlertConfigurationApiFilter{
-					Name: util.GetStringPointer(name),
-				},
-			).
-			Execute()
-		if err != nil {
-			util.FatalHTTPError(response, err, "Alert Policy", "Update - List Alert Configurations")
-		}
-		for _, alertConfig := range alertConfigs {
-			if strings.Compare(alertConfig.GetName(), name) == 0 {
-				existingAlertConfig = alertConfig
-				break
-			}
-		}
-
-		if util.IsEmptyString(existingAlertConfig.GetUuid()) {
-			logrus.Fatal(
-				formatter.Colorize(
-					"Alert policy with name: "+name+" not found\n",
-					formatter.RedColor))
-		}
+		existingAlertConfig := findAlertConfigurationByName(authAPI, name, "Update")
 
 		newName, err := cmd.Flags().GetString("new-name")
 		if err != nil {
