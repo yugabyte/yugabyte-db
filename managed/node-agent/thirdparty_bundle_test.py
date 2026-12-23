@@ -49,13 +49,16 @@ class SelectFilesTest(unittest.TestCase):
                    "clockbound-linux-x86_64.tar.gz",
                    "prometheus-3.16.0.linux-amd64.tar.gz", "alertmanager-0.5.1.linux-amd64.tar.gz")
         os.mkdir(os.path.join(self.dir, "subdir"))
-        self.assertEqual(select_files(self.dir, self.manifest, "linux-amd64"), [
-            "azcopy_linux_amd64_10.34.2.tar.gz",
-            "clockbound-linux-x86_64.tar.gz",
-            "earlyoom-linux-amd64.tar.gz",
-            OTEL_AMD64,
-            "s3cmd-2.3.0.tar.gz",
-        ])
+        with self.assertLogs(level="INFO") as logs:
+            self.assertEqual(select_files(self.dir, self.manifest, "linux-amd64"), [
+                "azcopy_linux_amd64_10.34.2.tar.gz",
+                "clockbound-linux-x86_64.tar.gz",
+                "earlyoom-linux-amd64.tar.gz",
+                OTEL_AMD64,
+                "s3cmd-2.3.0.tar.gz",
+            ])
+        self.assertIn("INFO:root:Skipping {}: the manifest does not list it for linux-amd64"
+                      .format(OTEL_ARM64), logs.output)
         self.assertEqual(select_files(self.dir, self.manifest, "linux-arm64"), [
             "earlyoom-linux-arm64.tar.gz",
             OTEL_ARM64,

@@ -58,7 +58,7 @@ def select_files(thirdparty_dir, manifest_path, platform):
             selected.append(f)
         elif any(f.startswith(p) for p in prefixes):
             # wget -N keeps old downloads, so an old version of a managed binary can be here.
-            logging.info("Skipping {}: the manifest does not list it".format(f))
+            logging.info("Skipping {}: the manifest does not list it for {}".format(f, platform))
         elif any(n in f for n in EXCLUDED_NAMES):
             logging.info("Skipping {}: not used on DB nodes".format(f))
         elif find_target_arch(f) not in (None, arch):
