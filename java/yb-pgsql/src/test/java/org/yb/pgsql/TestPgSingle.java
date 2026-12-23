@@ -37,7 +37,7 @@ import org.yb.client.TestUtils;
  * differs on YB, and it runs only for the objects it creates.
  */
 @RunWith(value = YBParameterizedTestRunner.class)
-public class TestPgRegressSingle extends BasePgRegressTest {
+public class TestPgSingle extends BasePgRegressTest {
   private static final String INDEX_FILE_NAME = "yb_single_tests";
   private static final File PG_BUILD_DIR = new File(TestUtils.getBuildRootDir(), "postgres_build");
 
@@ -47,7 +47,7 @@ public class TestPgRegressSingle extends BasePgRegressTest {
   private final List<String> setupTests;
   private final boolean ported;
 
-  public TestPgRegressSingle(
+  public TestPgSingle(
       String name, File inputDir, String test, List<String> setupTests, boolean ported) {
     this.name = name;
     this.inputDir = inputDir;

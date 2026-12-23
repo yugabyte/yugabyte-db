@@ -15,7 +15,7 @@
 # the License.
 #
 # Linter for yb_single_tests files: the upstream tests of a directory that
-# org.yb.pgsql.TestPgRegressSingle runs one per cluster.  Each line is
+# org.yb.pgsql.TestPgSingle runs one per cluster.  Each line is
 # "<test> [<setup test>,...]".
 set -u
 
@@ -37,7 +37,7 @@ expected_exists() {
     || [ -f "$dir/output/$1.source" ]
 }
 
-# TestPgRegressSingle reads yb_single_tests only in these directories.
+# TestPgSingle reads yb_single_tests only in these directories.
 case "$dir" in
   src/postgres/src/test/regress|src/postgres/src/test/isolation) ;;
   src/postgres/src/pl/plpgsql/src) ;;
@@ -47,7 +47,7 @@ case "$dir" in
 esac
 if [ -z "$dir" ]; then
   lineno=1 line=$(head -n 1 "$1")
-  report misplaced_file "TestPgRegressSingle only reads this file in src/test/regress,"\
+  report misplaced_file "TestPgSingle only reads this file in src/test/regress,"\
 " src/test/isolation, src/pl/plpgsql/src, contrib/<ext> or src/test/modules/<mod>"
   exit
 fi

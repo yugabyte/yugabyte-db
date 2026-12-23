@@ -882,7 +882,7 @@ class PostgresBuilder(YbBuildToolBase):
     def get_single_test_modules(self) -> Set[str]:
         """
         The src/test/modules modules with a yb_single_tests file, which the build must install for
-        org.yb.pgsql.TestPgRegressSingle to run their tests.
+        org.yb.pgsql.TestPgSingle to run their tests.
         """
         modules_dir = os.path.join(self.postgres_src_dir, 'src/test/modules')
         return {module for module in os.listdir(modules_dir)
