@@ -155,16 +155,18 @@ analyze ce.s;
 --            leave the order to the planner, and join_rels the relations of
 --            the join that the methods are compared on.  The defaults are
 --            those of a 2-table join with s the outer and r (ce.r or ce.rC,
---            aliased r) the inner.  outer_joins is the number of joins above
---            the compared join, each with it on the outer side
---            (compared_join); the leading_hint pins those joins' methods too.
+--            aliased r) the inner.  join_path leads from the plan's
+--            topmost join to the compared join, with a letter for each join
+--            on the way: o where the next join is that join's outer side, i
+--            where it is the inner side (compared_join).  The leading_hint
+--            pins the methods of the joins on the way too.
 -- methods  : the four join methods, each pinned with the query's
 --            leading_hint (@L@) plus the method hint on its join_rels (@J@),
 --            or the Set hint, that disables the others.  The
 --            '/p' rows repeat them with distinct pushdown off (plain inner
 --            scan, DISTINCT resolved above the join) and run only for the
 --            queries flagged distinct_inner.  The 'NL/m' row is the nested
---            loop with a Memoize node over its inner scan and runs only for
+--            loop whose inner side is a Memoize node and runs only for
 --            the queries flagged memoize_inner, whose test keeps the NL row
 --            from taking the Memoize node with a NoMemoize hint.
 -- query_method_hints : hints added to a method's hint for one query, where
@@ -177,7 +179,7 @@ create table queries (qid int primary key, descr text, query text,
                       leading_hint text not null default 'Leading((s r))',
                       join_rels text not null default 's r',
                       memoize_inner boolean not null default false,
-                      outer_joins int not null default 0);
+                      join_path text not null default '');
 
 drop table if exists methods cascade;
 create table methods (mid int primary key, label text, family text, hint text,
@@ -270,17 +272,21 @@ $$
 $$;
 
 -- The join that a query's methods are compared on: the topmost join of the
--- plan, or the join that many joins down its outer side.
+-- plan, or the join that join_path leads to from there.
 drop function if exists compared_join cascade;
-create function compared_join(plan jsonb, outer_joins int) returns jsonb
+create function compared_join(plan jsonb, join_path text) returns jsonb
 language plpgsql immutable as
 $$
 declare
     node jsonb := plan;
 begin
-    for i in 0 .. outer_joins loop
+    for i in 0 .. length(join_path) loop
         node := jsonb_path_query_first(
-            case when i = 0 then node else node->'Plans'->0 end,
+            case substr(join_path, i, 1)
+                when 'o' then node->'Plans'->0
+                when 'i' then node->'Plans'->1
+                else node
+            end,
             'strict $.**{0 to last} ? (@."Node Type" like_regex "(Join|Nested Loop)")');
     end loop;
     return node;
@@ -412,7 +418,7 @@ from
     lateral explain_join_json(method_hint(q.qid, m.label, m.hint), q.query,
                               false) plan,
     lateral (select plan->0->'Plan') r0(root),
-    lateral compared_join(plan, q.outer_joins) jn(join_node)
+    lateral compared_join(plan, q.join_path) jn(join_node)
 where (not m.plain_inner or q.distinct_inner)
   and (not m.memoize_inner or q.memoize_inner);
 
@@ -513,7 +519,7 @@ from m;
 -- whose fastest method is measured.  For the distinct_inner queries, '/p'
 -- marks a choice whose inner is not a distinct index scan, as the '/p'
 -- methods' inners are not.  For the memoize_inner queries, '/m' marks a
--- choice with a Memoize node over its inner, as the 'NL/m' method has.
+-- choice whose inner side is a Memoize node, as the 'NL/m' method has.
 drop view if exists join_choice cascade;
 create view join_choice as
 select
@@ -529,7 +535,7 @@ select
 from
     queries q,
     lateral explain_join_json(q.leading_hint, q.query, false) plan,
-    lateral compared_join(plan, q.outer_joins) jn(join_node);
+    lateral compared_join(plan, q.join_path) jn(join_node);
 
 ------------------------------------------------------------------------------
 -- Multi-column keys.

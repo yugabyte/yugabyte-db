@@ -2845,6 +2845,11 @@ typedef struct NestPath
  *
  * materialize_inner is true if a Material node should be placed atop the
  * inner input.  This may appear with or without an inner Sort step.
+ *
+ * YB: yb_outer_rows is the number of the outer path's rows that the merge
+ * join is expected to read, and yb_outer_skip_rows the number of those that
+ * it reads before its first join row.  yb_inner_rows and yb_inner_skip_rows
+ * are the same numbers for the inner path (final_cost_mergejoin).
  */
 
 typedef struct MergePath
@@ -2857,6 +2862,12 @@ typedef struct MergePath
 										 * outer path */
 	bool		skip_mark_restore;	/* can executor skip mark/restore? */
 	bool		materialize_inner;	/* add Materialize to inner? */
+
+	/* YB fields */
+	Cardinality yb_outer_rows;	/* outer rows that the join reads */
+	Cardinality yb_outer_skip_rows; /* outer rows before the first join row */
+	Cardinality yb_inner_rows;	/* inner rows that the join reads */
+	Cardinality yb_inner_skip_rows; /* inner rows before the first join row */
 } MergePath;
 
 /*

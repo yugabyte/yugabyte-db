@@ -4997,6 +4997,16 @@ final_cost_mergejoin(PlannerInfo *root, MergePath *path,
 
 	path->jpath.path.startup_cost = startup_cost;
 	path->jpath.path.total_cost = startup_cost + run_cost;
+
+	/*
+	 * YB: A Limit is charged, on top of its share of this path's run cost,
+	 * for the first calls of the Memoize nodes of each side
+	 * (yb_first_rows_memoize_cost), which needs the rows read of each side.
+	 */
+	path->yb_outer_rows = outer_rows;
+	path->yb_outer_skip_rows = outer_skip_rows;
+	path->yb_inner_rows = inner_rows;
+	path->yb_inner_skip_rows = inner_skip_rows;
 }
 
 /*
@@ -12164,10 +12174,10 @@ yb_init_bnl_workspace(JoinCostWorkspace *workspace, PlannerInfo *root,
 	/*
 	 * The executor trims the first batch, and the first fetch of that
 	 * batch's probe, only while the LIMIT's row bound is in effect.  A Sort
-	 * above the join clears the bound before it reads the join (nodeSort.c),
-	 * and the join gets one unless its ordering satisfies the query's.  An
-	 * Incremental Sort keeps the bound, and the first probe is then costed
-	 * as that of a full batch all the same.
+	 * of the join's rows clears the bound before it reads the join
+	 * (nodeSort.c), and the join gets one unless its ordering satisfies the
+	 * query's.  An Incremental Sort keeps the bound, and the first probe is
+	 * then costed as that of a full batch all the same.
 	 */
 	workspace->yb_limit_bound_kept =
 		pathkeys_contained_in(root->query_pathkeys, pathkeys);
@@ -13029,6 +13039,13 @@ yb_memoize_first_calls_cost(MemoizePath *mpath, Path *outer_path,
  * rows of its first batch (initial_cost_nestloop), so only the outer rows
  * after those count for it.
  *
+ * A hash join reads its outer side, and a merge join each side that it does
+ * not sort, only as far as the join's first 'rows' rows take, so the nested
+ * loops of such a side count for the side's rows up to there.  The inner
+ * side of a hash join and a side that a merge join sorts are read whole
+ * before the join's first row.  The Memoize nodes of such a side make all of
+ * their calls, which the path's cost holds, so the side adds nothing here.
+ *
  * Like the rows that a path's startup cost pays for, this cost is part of
  * the YB cost model, and is 0 without yb_enable_base_scans_cost_model.
  */
@@ -13078,6 +13095,54 @@ yb_first_rows_memoize_cost(Path *path, double rows)
 					cost +=
 						yb_memoize_first_calls_cost((MemoizePath *) inner_path,
 													outer_path, calls);
+				return cost;
+			}
+		case T_HashPath:
+			{
+				JoinPath   *join = &((HashPath *) path)->jpath;
+				Path	   *outer_path = join->outerjoinpath;
+				double		outer_rows;
+
+				if (path->rows <= 0)
+					return 0.0;
+
+				/* The outer rows that the join's rows come from. */
+				outer_rows = fmin(rows, path->rows) *
+					outer_path->rows / path->rows;
+				return yb_first_rows_memoize_cost(outer_path, outer_rows);
+			}
+		case T_MergePath:
+			{
+				MergePath  *merge = (MergePath *) path;
+				Path	   *outer_path = merge->jpath.outerjoinpath;
+				Path	   *inner_path = merge->jpath.innerjoinpath;
+				double		outer_skip_rows = merge->yb_outer_skip_rows;
+				double		inner_skip_rows = merge->yb_inner_skip_rows;
+				double		rows_frac;
+				double		side_rows;
+				Cost		cost = 0.0;
+
+				if (path->rows <= 0)
+					return 0.0;
+
+				/*
+				 * Of a side, the rows that the join reads before its first
+				 * row, and the join's rows' share of the rest that the join
+				 * reads.
+				 */
+				rows_frac = fmin(rows, path->rows) / path->rows;
+				if (merge->outersortkeys == NIL)
+				{
+					side_rows = outer_skip_rows +
+						(merge->yb_outer_rows - outer_skip_rows) * rows_frac;
+					cost += yb_first_rows_memoize_cost(outer_path, side_rows);
+				}
+				if (merge->innersortkeys == NIL)
+				{
+					side_rows = inner_skip_rows +
+						(merge->yb_inner_rows - inner_skip_rows) * rows_frac;
+					cost += yb_first_rows_memoize_cost(inner_path, side_rows);
+				}
 				return cost;
 			}
 		default:
