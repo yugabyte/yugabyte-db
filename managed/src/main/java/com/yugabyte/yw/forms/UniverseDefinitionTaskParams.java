@@ -764,6 +764,52 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
       }
     }
 
+    /**
+     * Checks the device info that the provider specs give to the zones of these nodes. Only for
+     * clusters with provider specs.
+     */
+    public void validateProviderDeviceInfo(Collection<NodeDetails> nodes) {
+      Map<UUID, List<NodeDetails>> byAzUUID =
+          nodes.stream().collect(Collectors.groupingBy(NodeDetails::getAzUuid));
+      byAzUUID.forEach(
+          (azUUID, nds) -> {
+            UUID providerUUID =
+                searchProviderUUIDByAz(azUUID)
+                    .orElseThrow(
+                        () ->
+                            new PlatformServiceException(
+                                BAD_REQUEST,
+                                "Zone " + azUUID + " has nodes but is not in the placement"));
+            ProviderSpecification providerSpecification =
+                userIntent.getProviderSpecification(providerUUID);
+            if (providerSpecification == null) {
+              throw new PlatformServiceException(
+                  BAD_REQUEST, "No provider spec for provider " + providerUUID);
+            }
+
+            HierarchicalNodesSpec.NodeSpec tserverSpecification =
+                providerSpecification
+                    .calculateNodesSpecification(ServerType.TSERVER, azUUID)
+                    .getNodeSpec();
+            DeviceInfo masterDeviceInfo = null;
+            if (userIntent.dedicatedNodes) {
+              HierarchicalNodesSpec.NodeSpec masterSpecification =
+                  providerSpecification
+                      .calculateNodesSpecification(ServerType.MASTER, azUUID)
+                      .getNodeSpec();
+              if (masterSpecification.getDeviceInfo() != null
+                  && !masterSpecification.getDeviceInfo().allNull()) {
+                masterDeviceInfo = masterSpecification.getDeviceInfo();
+              }
+            }
+            validateDeviceInfo(
+                providerSpecification.providerType,
+                tserverSpecification.getDeviceInfo(),
+                masterDeviceInfo,
+                nds);
+          });
+    }
+
     public void validate(
         boolean validateGFlagsConsistency,
         boolean isAuthEnforced,
@@ -811,36 +857,7 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
           spec.validate(
               userIntent.dedicatedNodes, !placedProviders.contains(spec.getProviderUUID()));
         }
-        Map<UUID, List<NodeDetails>> byAzUUID =
-            clusterNodes.stream().collect(Collectors.groupingBy(n -> n.getAzUuid()));
-        byAzUUID.forEach(
-            (azUUID, nds) -> {
-              UUID providerUUID = searchProviderUUIDByAz(azUUID).orElseThrow();
-
-              ProviderSpecification providerSpecification =
-                  userIntent.getProviderSpecification(providerUUID);
-
-              HierarchicalNodesSpec.NodeSpec tserverSpecification =
-                  providerSpecification
-                      .calculateNodesSpecification(ServerType.TSERVER, azUUID)
-                      .getNodeSpec();
-              DeviceInfo masterDeviceInfo = null;
-              if (userIntent.dedicatedNodes) {
-                HierarchicalNodesSpec.NodeSpec masterSpecification =
-                    providerSpecification
-                        .calculateNodesSpecification(ServerType.MASTER, azUUID)
-                        .getNodeSpec();
-                if (masterSpecification.getDeviceInfo() != null
-                    && !masterSpecification.getDeviceInfo().allNull()) {
-                  masterDeviceInfo = masterSpecification.getDeviceInfo();
-                }
-              }
-              validateDeviceInfo(
-                  providerSpecification.providerType,
-                  tserverSpecification.getDeviceInfo(),
-                  masterDeviceInfo,
-                  nds);
-            });
+        validateProviderDeviceInfo(clusterNodes);
       } else if ((userIntent.masterDeviceInfo != null || userIntent.masterInstanceType != null)
           && !userIntent.dedicatedNodes) {
         throw new IllegalStateException(
@@ -1384,6 +1401,12 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
         }
       }
       nodesSpecs.validate();
+      if (!isDedicated && nodesSpecs.hasMasterOverrides()) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            "nodesSpecs.regionNodesSpecs cannot have a masterSpecification for non-dedicated"
+                + " masters mode");
+      }
     }
   }
 
@@ -1906,6 +1929,22 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
     @JsonIgnore
     public boolean isMulticloudSupport() {
       return !CollectionUtils.isEmpty(providerSpecifications);
+    }
+
+    /**
+     * Drops the master settings of the provider specs. {@link ProviderSpecification#validate}
+     * rejects them on a non-dedicated cluster, and leftover ones would apply again if dedicated
+     * mode is turned back on.
+     */
+    public void clearProviderMasterSpecifications() {
+      if (!isMulticloudSupport()) {
+        return;
+      }
+      for (ProviderSpecification spec : providerSpecifications) {
+        if (spec.getNodesSpecs() != null) {
+          spec.getNodesSpecs().clearMasterSpecifications();
+        }
+      }
     }
 
     public ProviderSpecification getProviderSpecification(UUID providerUUID) {

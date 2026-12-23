@@ -16,6 +16,7 @@ import static play.mvc.Http.Status.BAD_REQUEST;
 
 import com.yugabyte.yw.cloud.PublicCloudConstants;
 import com.yugabyte.yw.commissioner.Common;
+import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.forms.HierarchicalNodesSpec;
@@ -34,6 +35,7 @@ import com.yugabyte.yw.models.helpers.ProxyConfig;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -411,6 +413,135 @@ public class ProviderSpecificationTest extends FakeDBApplication {
         new UniverseDefinitionTaskParams.UserIntent();
     userIntent.providerSpecifications = new ArrayList<>(List.of(providerSpecification));
     return userIntent;
+  }
+
+  private UniverseDefinitionTaskParams.ProviderSpecification specWithTserverSettings() {
+    UniverseDefinitionTaskParams.ProviderSpecification spec =
+        new UniverseDefinitionTaskParams.ProviderSpecification();
+    spec.setProviderUUID(provider.getUuid());
+    spec.setProviderType(Common.CloudType.gcp);
+    spec.setNodesSpecs(
+        HierarchicalNodesSpec.RootNodesSpec.builder()
+            .tserverSpecification(
+                HierarchicalNodesSpec.NodeSpec.builder()
+                    .instanceType("tserverType")
+                    .deviceInfo(new DeviceInfo())
+                    .build())
+            .build());
+    return spec;
+  }
+
+  @Test
+  public void testValidateRejectsRegionAndAzMasterSpecsWhenNotDedicated() {
+    String error =
+        "nodesSpecs.regionNodesSpecs cannot have a masterSpecification for non-dedicated masters"
+            + " mode";
+
+    UniverseDefinitionTaskParams.ProviderSpecification regionSpec = specWithTserverSettings();
+    HierarchicalNodesSpec.RegionNodesSpec region =
+        regionSpec.getNodesSpecs().getOrCreateDescendant("region");
+    // An empty master spec is not a setting.
+    region.getOrCreateMasterSpec();
+    regionSpec.validate(false, false);
+    region.getOrCreateMasterSpec().setCgroupSize(1024);
+    expectValidationError(false, regionSpec, false, error);
+    expectValidationError(false, regionSpec, true, error);
+
+    UniverseDefinitionTaskParams.ProviderSpecification azSpec = specWithTserverSettings();
+    azSpec
+        .getNodesSpecs()
+        .getOrCreateDescendant("region")
+        .getOrCreateDescendant("az")
+        .getOrCreateMasterSpec()
+        .setInstanceType("masterType");
+    expectValidationError(false, azSpec, false, error);
+
+    HierarchicalNodesSpec.NodeSpec rootMaster = azSpec.getNodesSpecs().getOrCreateMasterSpec();
+    rootMaster.setInstanceType("masterType");
+    rootMaster.setDeviceInfo(new DeviceInfo());
+    azSpec.validate(true, false);
+  }
+
+  @Test
+  public void testConvertOldSchemaDropsAzMasterOverridesWhenNotDedicated() {
+    Region region = Region.create(provider, "default-region", "Default Region", "yb-image");
+    AvailabilityZone az = AvailabilityZone.createOrThrow(region, "az-1", "AZ 1", "subnet-1");
+    UniverseDefinitionTaskParams.UserIntent userIntent =
+        new UniverseDefinitionTaskParams.UserIntent();
+    userIntent.provider = provider.getUuid().toString();
+    userIntent.providerType = provider.getCloudCode();
+    userIntent.instanceType = "tserverType";
+    userIntent.deviceInfo = new DeviceInfo();
+    UniverseDefinitionTaskParams.AZOverrides azOverrides =
+        new UniverseDefinitionTaskParams.AZOverrides();
+    azOverrides.setInstanceType("azTserverType");
+    azOverrides.updatePerProcess(ServerType.MASTER, ppd -> ppd.setInstanceType("azMasterType"));
+    UniverseDefinitionTaskParams.UserIntentOverrides overrides =
+        new UniverseDefinitionTaskParams.UserIntentOverrides();
+    overrides.setAzOverrides(new HashMap<>(Map.of(az.getUuid(), azOverrides)));
+    userIntent.setUserIntentOverrides(overrides);
+    RuntimeConfGetter confGetter = Mockito.mock(RuntimeConfGetter.class);
+    when(confGetter.getGlobalConf(GlobalConfKeys.multicloudEnabled)).thenReturn(true);
+
+    Util.convertOldSchemaToProviderSpecification(confGetter, userIntent);
+
+    UniverseDefinitionTaskParams.ProviderSpecification spec =
+        userIntent.getProviderSpecification(provider.getUuid());
+    spec.validate(false, false);
+    assertEquals("azTserverType", userIntent.getInstanceType(az.getUuid()));
+  }
+
+  @Test
+  public void testConvertOldSchemaDropsRootMasterOverrideWhenNotDedicated() {
+    UniverseDefinitionTaskParams.ProviderSpecification spec =
+        convertWithRootMasterOverride(false /* dedicatedNodes */, null /* masterInstanceType */);
+
+    spec.validate(false, false);
+    assertEquals("tserverType", spec.getNodesSpecs().getTserverSpecification().getInstanceType());
+  }
+
+  @Test
+  public void testConvertOldSchemaKeepsRootMasterOverrideWhenDedicated() {
+    UniverseDefinitionTaskParams.ProviderSpecification spec =
+        convertWithRootMasterOverride(true /* dedicatedNodes */, "masterType");
+
+    spec.validate(true, false);
+    assertEquals(
+        "overrideMasterType", spec.getNodesSpecs().getMasterSpecification().getInstanceType());
+  }
+
+  @Test
+  public void testConvertOldSchemaKeepsFlatMasterFieldsRejectedWhenNotDedicated() {
+    expectValidationError(
+        convertWithRootMasterOverride(false /* dedicatedNodes */, "masterType"),
+        false,
+        "nodesSpecs.masterSpecification cannot be set for non-dedicated masters mode");
+  }
+
+  private UniverseDefinitionTaskParams.ProviderSpecification convertWithRootMasterOverride(
+      boolean dedicatedNodes, String masterInstanceType) {
+    UniverseDefinitionTaskParams.UserIntent userIntent =
+        new UniverseDefinitionTaskParams.UserIntent();
+    userIntent.provider = provider.getUuid().toString();
+    userIntent.providerType = provider.getCloudCode();
+    userIntent.dedicatedNodes = dedicatedNodes;
+    userIntent.instanceType = "tserverType";
+    userIntent.deviceInfo = new DeviceInfo();
+    userIntent.masterInstanceType = masterInstanceType;
+    UniverseDefinitionTaskParams.PerProcessDetails masterOverride =
+        new UniverseDefinitionTaskParams.PerProcessDetails();
+    masterOverride.setInstanceType("overrideMasterType");
+    masterOverride.setDeviceInfo(deviceInfo);
+    UniverseDefinitionTaskParams.UserIntentOverrides overrides =
+        new UniverseDefinitionTaskParams.UserIntentOverrides();
+    overrides.setPerProcess(new HashMap<>(Map.of(ServerType.MASTER, masterOverride)));
+    userIntent.setUserIntentOverrides(overrides);
+    RuntimeConfGetter confGetter = Mockito.mock(RuntimeConfGetter.class);
+    when(confGetter.getGlobalConf(GlobalConfKeys.multicloudEnabled)).thenReturn(true);
+
+    Util.convertOldSchemaToProviderSpecification(confGetter, userIntent);
+
+    return userIntent.getProviderSpecification(provider.getUuid());
   }
 
   @Test
