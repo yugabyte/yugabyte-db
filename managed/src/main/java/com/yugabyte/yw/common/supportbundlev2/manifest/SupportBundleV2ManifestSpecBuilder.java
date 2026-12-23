@@ -340,7 +340,11 @@ public final class SupportBundleV2ManifestSpecBuilder {
                     cfgParams,
                     "filterPgAuditLogs",
                     spec.getDefaults().isFilterPgAuditLogs(),
-                    vars))));
+                    vars)),
+            "--only_pgaudit_logs",
+            String.valueOf(
+                SupportBundleV2ManifestTemplateResolver.resolveConfigBool(
+                    cfgParams, "onlyPgAuditLogs", spec.getDefaults().isOnlyPgAuditLogs(), vars))));
   }
 
   private static List<String> buildApplicationLogsParams(Spec spec, Component componentCfg) {

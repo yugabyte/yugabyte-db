@@ -67,6 +67,7 @@ public class SupportBundleV2ManifestMerger {
   private static final String CORE_FILES_COMPONENT = "CoreFiles";
 
   private static final String FILTER_PG_AUDIT_LOGS_KEY = "filterPgAuditLogs";
+  private static final String ONLY_PG_AUDIT_LOGS_KEY = "onlyPgAuditLogs";
   private static final String MAX_NUM_RECENT_CORES_KEY = "maxNumRecentCores";
   private static final String MAX_CORE_FILE_SIZE_KEY = "maxCoreFileSize";
 
@@ -354,8 +355,8 @@ public class SupportBundleV2ManifestMerger {
   }
 
   /**
-   * Keeps the three scalars that exist both as a top level request field and as a component param
-   * in agreement. A value the caller sent is pushed down into the params so it reaches the argv;
+   * Keeps the four scalars that exist both as a top level request field and as a component param in
+   * agreement. A value the caller sent is pushed down into the params so it reaches the argv;
    * otherwise the manifest value is lifted up, so the recorded request matches what the scripts
    * were told.
    *
@@ -375,6 +376,16 @@ public class SupportBundleV2ManifestMerger {
               universeLogs.getParams(),
               FILTER_PG_AUDIT_LOGS_KEY,
               spec.getDefaults().isFilterPgAuditLogs(),
+              vars));
+    }
+    if (universeLogs != null
+        && createSpec.getOnlyPgAuditLogs() == null
+        && universeLogs.getParams().get(ONLY_PG_AUDIT_LOGS_KEY) != null) {
+      createSpec.setOnlyPgAuditLogs(
+          SupportBundleV2ManifestTemplateResolver.resolveConfigBool(
+              universeLogs.getParams(),
+              ONLY_PG_AUDIT_LOGS_KEY,
+              spec.getDefaults().isOnlyPgAuditLogs(),
               vars));
     }
 
@@ -403,6 +414,9 @@ public class SupportBundleV2ManifestMerger {
     Component universeLogs = spec.getComponentConfigs().get(UNIVERSE_LOGS_COMPONENT);
     if (universeLogs != null && createSpec.getFilterPgAuditLogs() != null) {
       universeLogs.getParams().put(FILTER_PG_AUDIT_LOGS_KEY, createSpec.getFilterPgAuditLogs());
+    }
+    if (universeLogs != null && createSpec.getOnlyPgAuditLogs() != null) {
+      universeLogs.getParams().put(ONLY_PG_AUDIT_LOGS_KEY, createSpec.getOnlyPgAuditLogs());
     }
     Component coreFiles = spec.getComponentConfigs().get(CORE_FILES_COMPONENT);
     if (coreFiles == null) {

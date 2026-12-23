@@ -572,6 +572,11 @@ public class SupportBundleApiControllerTest extends FakeDBApplication {
   /** The estimate runs the same node scripts, so it gets the manifest's arguments too. */
   @Test
   public void testEstimateSupportBundleSizeUsesManifestArguments() throws Exception {
+    assertManifestArguments(estimatedBundleData(requestWithForeignArguments()));
+  }
+
+  /** Runs the estimate endpoint's handler and returns the form data it would size. */
+  private SupportBundleFormDataV2 estimatedBundleData(JsonNode body) throws Exception {
     SupportBundleHandlerV2 sbHandler = mock(SupportBundleHandlerV2.class);
     SupportBundleManagementHandler handler =
         new SupportBundleManagementHandler(
@@ -585,12 +590,51 @@ public class SupportBundleApiControllerTest extends FakeDBApplication {
     handler.estimateSupportBundleSize(
         customer.getUuid(),
         universe.getUniverseUUID(),
-        Json.fromJson(requestWithForeignArguments(), SupportBundleCreateSpec.class));
+        Json.fromJson(body, SupportBundleCreateSpec.class));
 
     ArgumentCaptor<SupportBundleFormDataV2> bundleData =
         ArgumentCaptor.forClass(SupportBundleFormDataV2.class);
     verify(sbHandler).estimateBundleSize(any(), bundleData.capture(), any());
-    assertManifestArguments(bundleData.getValue());
+    return bundleData.getValue();
+  }
+
+  @Test
+  public void testOnlyPgAuditLogsReachesTheScriptArguments() throws Exception {
+    ObjectNode body = Json.newObject();
+    body.set("components", Json.newArray().add("UniverseLogs"));
+    assertOnlyPgAuditLogsReachesBothEndpoints(body);
+  }
+
+  /** With spec lists, as the CLI sends, the top-level field still wins over the spec's argument. */
+  @Test
+  public void testOnlyPgAuditLogsReachesTheScriptArgumentsWithSpecLists() throws Exception {
+    ObjectNode body = Json.newObject();
+    body.set("components", Json.newArray().add("FilesComponent"));
+    body.set(
+        "files_component_specs",
+        Json.newArray()
+            .add(
+                filesSpecJson(
+                    "UniverseLogs",
+                    "create_universe_logs_bundle",
+                    "--only_pgaudit_logs",
+                    "false")));
+    assertOnlyPgAuditLogsReachesBothEndpoints(body);
+  }
+
+  private void assertOnlyPgAuditLogsReachesBothEndpoints(ObjectNode body) throws Exception {
+    body.put("filter_pg_audit_logs", false);
+    body.put("only_pg_audit_logs", true);
+
+    SupportBundleFormDataV2 estimated = estimatedBundleData(body);
+    Result result = createSupportBundle(customer.getUuid(), universe.getUniverseUUID(), body);
+    assertEquals(OK, result.status());
+
+    for (SupportBundleFormDataV2 bundleData : List.of(estimated, submittedBundleData())) {
+      List<String> params = bundleData.filesComponentSpecs.get(0).getParams();
+      assertEquals(List.of("true"), flagValues(params, "--only_pgaudit_logs"));
+      assertEquals(List.of("false"), flagValues(params, "--filter_pgaudit_logs"));
+    }
   }
 
   /** The manifest's arguments replace the request's, but its own top-level fields still apply. */

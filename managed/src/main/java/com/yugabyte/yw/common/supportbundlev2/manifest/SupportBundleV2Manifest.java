@@ -85,6 +85,7 @@ public class SupportBundleV2Manifest {
     private String remoteTmpDir;
     private String nodeAgentInstallPath;
     private boolean filterPgAuditLogs;
+    private boolean onlyPgAuditLogs;
   }
 
   @Data
