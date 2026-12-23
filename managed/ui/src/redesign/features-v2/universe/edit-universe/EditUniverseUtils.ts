@@ -79,6 +79,10 @@ export const getProviderIcon = (providerCode?: string) => {
   }
 };
 
+/** "N. Virginia (us-east-1)"; just the code when the region has no separate name. */
+export const getRegionLabel = (region: Pick<PlacementRegion, 'code' | 'name'>) =>
+  region.name && region.name !== region.code ? `${region.name} (${region.code})` : region.code;
+
 export const isKubernetesCluster = (cluster?: ClusterSpec): boolean =>
   (cluster?.placement_spec?.cloud_list ?? []).some((cloud) => cloud.code === CloudType.kubernetes);
 
@@ -119,11 +123,13 @@ export function withUniverseResource<T extends object>(permission: T, universeUU
   return { ...permission, onResource: universeUUID };
 }
 
+/** Nodes across every AZ of one placement region. */
+export const countNodesInRegion = (region: PlacementRegion): number =>
+  (region.az_list ?? []).reduce((sum, az) => sum + (az.num_nodes_in_az ?? 0), 0);
+
 /** Nodes across every region and AZ of one placement cloud. */
 export const countNodesInCloud = (cloud: ClusterPlacementSpec['cloud_list'][number]): number =>
-  (cloud.region_list ?? [])
-    .flatMap((region) => region.az_list ?? [])
-    .reduce((sum, az) => sum + (az.num_nodes_in_az ?? 0), 0);
+  (cloud.region_list ?? []).reduce((sum, region) => sum + countNodesInRegion(region), 0);
 
 export const countRegionsAzsAndNodes = (placementSpec: ClusterPlacementSpec | undefined) => {
   let totalRegions = 0;
@@ -222,8 +228,7 @@ export const getDedicatedCountsForPlacementRegion = (
   if (!cluster.node_spec?.dedicated_nodes) {
     return { tserver: tFromDetails, master: mFromDetails };
   }
-  const tFromPlacement =
-    placementRegion.az_list?.reduce((s, az) => s + (az.num_nodes_in_az ?? 0), 0) ?? 0;
+  const tFromPlacement = countNodesInRegion(placementRegion);
   const tserver = tFromDetails > 0 ? tFromDetails : tFromPlacement;
   return { tserver, master: mFromDetails };
 };

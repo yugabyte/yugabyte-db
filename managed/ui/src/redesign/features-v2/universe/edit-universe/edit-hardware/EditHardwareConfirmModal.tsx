@@ -1,7 +1,6 @@
 import { FC, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { mui, yba, YBCheckbox } from '@yugabyte-ui-library/core';
 import { useTranslation } from 'react-i18next';
-import pluralize from 'pluralize';
 import { isEqual } from 'lodash';
 import {
   countMasterAndTServerNodes,
@@ -57,19 +56,17 @@ import {
   toClusterStorageSpec,
   toResizeStorageSpec
 } from './EditHardwareStorageUtils';
-import {
-  getStorageOverrideZoneChips,
-  hasStorageOverrides
-} from './storageOverridesUtils';
+import { getStorageOverrideZoneChips, hasStorageOverrides } from './storageOverridesUtils';
 import { StorageOverrideNote } from './StorageOverridesModal';
+import {
+  formatInstanceTypeLabel as formatTypeLabel,
+  useProviderInstanceTypes
+} from './instanceTypeLabel';
 import {
   CloudType,
   DeviceInfo,
-  InstanceType,
   K8NodeSpec
 } from '../../../../features/universe/universe-form/utils/dto';
-import { useQuery } from 'react-query';
-import { QUERY_KEY, api } from '../../../../features/universe/universe-form/utils/api';
 import { useEditUniverseTaskHandler } from '../hooks/useEditUniverseTaskHandler';
 import { buildRRInstanceSettingsFromCluster } from '../../read-replica/readReplicaUtils';
 import { useYBToast } from '../../create-universe/helpers/ToastUtils';
@@ -229,26 +226,10 @@ export const EditHardwareConfirmModal: FC<EditHardwareConfirmModalProps> = ({
   const cloudVolumeEncryption = storageSpec?.cloud_volume_encryption;
   const toast = useYBToast();
 
-  const { data: instanceTypes } = useQuery(
-    [QUERY_KEY.getInstanceTypes, providerUUID, 'edit-hardware-review'],
-    () => api.getInstanceTypes(providerUUID, []),
-    {
-      enabled: !!providerUUID
-    }
-  );
+  const instanceTypes = useProviderInstanceTypes(providerUUID);
 
   const formatInstanceTypeLabel = useCallback(
-    (instanceTypeCode?: string | null) => {
-      if (!instanceTypeCode) return '-';
-      const match = instanceTypes?.find(
-        (item: InstanceType) => item.instanceTypeCode === instanceTypeCode
-      );
-      if (!match) return instanceTypeCode;
-      if (match.numCores && match.memSizeGB) {
-        return `${match.instanceTypeCode} (${pluralize('core', match.numCores, true)}, ${match.memSizeGB}GB RAM)`;
-      }
-      return match.instanceTypeCode;
-    },
+    (instanceTypeCode?: string | null) => formatTypeLabel(instanceTypes, instanceTypeCode),
     [instanceTypes]
   );
 
