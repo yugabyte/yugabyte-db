@@ -57,6 +57,7 @@
 #include "utils/timeout.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 
+
 /* GUC variables */
 int			max_locks_per_xact; /* used to set the lock table size */
 bool		log_lock_failures = false;
@@ -444,6 +445,9 @@ static void LockRefindAndRelease(LockMethod lockMethodTable, PGPROC *proc,
 								 bool decrement_strong_lock_count);
 static void GetSingleProcBlockerStatusData(PGPROC *blocked_proc,
 										   BlockedProcsData *data);
+
+/* YB declarations */
+static void YbReleaseAllSessionObjectLocks(void);
 
 static YbcObjectLockId
 GetYbObjectLockId(const LOCKTAG *locktag)
@@ -3076,9 +3080,13 @@ LockReleaseSession(LOCKMETHODID lockmethodid)
 	if (YBGetObjectLockMode() != PG_OBJECT_LOCK_MODE)
 	{
 		/*
-		 * TODO(#27120): Propagate call to tserver once support for session
-		 * object locking is enabled.
+		 * The loop below would send the tserver one release per lock.  Session
+		 * advisory locks need nothing here: pg_advisory_unlock_all releases
+		 * them itself.
 		 */
+		if (YBGetObjectLockMode() == YB_OBJECT_LOCK_ENABLED &&
+			lockmethodid == DEFAULT_LOCKMETHOD)
+			YbReleaseAllSessionObjectLocks();
 		return;
 	}
 
@@ -5477,17 +5485,24 @@ YbLockHeldOnObjectBySession(const LOCKTAG *locktag)
  * lock, taken while the transaction still holds the same lock, covers the
  * commit.  After the commit, the new YB transaction takes the locks again, and
  * the caller then releases the session locks with
- * YbReleaseAllSessionObjectLocks, so the local lock table matches DocDB.
+ * LockReleaseSession, so the local lock table matches DocDB.
  *
- * One release-all request releases the session locks.  The tserver applies a
- * release after it returns, and only a release-all request is limited to the
- * subtransaction that took the locks.  A release that names an object can
- * arrive after the next batch has taken its session lock on that object, and
- * then releases that lock too.
+ * The session locks are released with one release-all request, which the
+ * tserver applies before it returns.  Releasing them one object at a time would
+ * not be safe: the tserver applies such a release after the request returns, so
+ * it could also release the session lock that the next batch has since taken on
+ * the same object.
  *
  * The session locks are not held while COPY runs user code, because the
  * tserver rejects a session advisory lock request from a session that holds
  * session object locks.
+ */
+
+/*
+ * YbTxnObjectLockTags
+ *
+ * Return a palloc'd list of LOCALLOCKTAG copies, one for each lock that the
+ * current YB transaction holds in DocDB.
  */
 static List *
 YbTxnObjectLockTags(void)
@@ -5527,12 +5542,23 @@ YbTxnObjectLockTags(void)
 	return tags;
 }
 
-void
-YbReleaseAllSessionObjectLocks(int elevel)
+/*
+ * YbReleaseAllSessionObjectLocks
+ *
+ * LockReleaseSession for object locks.  Release them on the tserver first: if
+ * that fails, the local lock table still shows them, so the abort sends the
+ * release again.
+ */
+static void
+YbReleaseAllSessionObjectLocks(void)
 {
 	HASH_SEQ_STATUS status;
 	LOCALLOCK  *locallock;
-	bool		released = false;
+
+	if (YbNumSessionObjectLocks() == 0)
+		return;
+
+	HandleYBStatus(YBCReleaseSessionObjectLock((YbcObjectLockId) {}, true));
 
 	hash_seq_init(&status, LockMethodLocalHash);
 	while ((locallock = (LOCALLOCK *) hash_seq_search(&status)) != NULL)
@@ -5552,16 +5578,19 @@ YbReleaseAllSessionObjectLocks(int elevel)
 				lockOwners[i] = lockOwners[locallock->numLockOwners];
 			if (locallock->nLocks == 0)
 				RemoveLocalLock(locallock);
-			released = true;
 			break;
 		}
 	}
-
-	if (released)
-		HandleYBStatusAtErrorLevel(YBCReleaseSessionObjectLock((YbcObjectLockId) {}, true),
-								   elevel);
 }
 
+/*
+ * YbHoldTxnObjectLocksForSession
+ *
+ * Take a session lock for each object lock of the current YB transaction.
+ * Call it before that transaction commits: its locks keep out every
+ * conflicting request until the session locks are granted.  After the commit,
+ * a waiting DDL could take its lock first.
+ */
 void
 YbHoldTxnObjectLocksForSession(void)
 {
@@ -5581,6 +5610,13 @@ YbHoldTxnObjectLocksForSession(void)
 	list_free_deep(tags);
 }
 
+/*
+ * YbReacquireTxnObjectLocks
+ *
+ * Take the object locks of the committed YB transaction again, for the new one.
+ * Sends the requests to the tserver directly: LockAcquire would stop at the
+ * local lock table, which still shows the locks as held.
+ */
 void
 YbReacquireTxnObjectLocks(void)
 {

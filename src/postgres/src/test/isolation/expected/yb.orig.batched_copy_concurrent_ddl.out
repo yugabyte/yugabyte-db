@@ -225,6 +225,42 @@ step s2_counts_t: SELECT b, count(*) FROM t GROUP BY b ORDER BY b;
 (2 rows)
 
 
+starting permutation: s3_create_t s3_lock s1_copy_t_many s2_create_trigger_count s3_unlock
+step s3_create_t: CREATE TABLE t (k int PRIMARY KEY, b int, CONSTRAINT gate CHECK (copy_gate(k)));
+step s3_lock: SELECT pg_advisory_lock(1);
+pg_advisory_lock
+----------------
+                
+(1 row)
+
+step s1_copy_t_many: COPY t FROM PROGRAM $$seq -f "%g,1" 1 200$$ WITH (FORMAT csv, ROWS_PER_TRANSACTION 1); <waiting ...>
+step s2_create_trigger_count: CREATE TRIGGER reject_big_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION reject_big_b(); SELECT count(*) FROM t; <waiting ...>
+step s3_unlock: SELECT pg_advisory_unlock(1);
+pg_advisory_unlock
+------------------
+t                 
+(1 row)
+
+step s1_copy_t_many: <... completed>
+step s2_create_trigger_count: <... completed>
+count
+-----
+  200
+(1 row)
+
+
+starting permutation: s3_create_p s1_copy_p s2_alter_fk_parent s1_count_p
+step s3_create_p: CREATE TABLE p (id int PRIMARY KEY); INSERT INTO p VALUES (1);
+step s1_copy_p: COPY p FROM PROGRAM 'seq 2 14; echo 1; seq 15 40' WITH (FORMAT csv, ROWS_PER_TRANSACTION 10);
+ERROR:  duplicate key value violates unique constraint "p_pkey"
+step s2_alter_fk_parent: ALTER TABLE p ADD COLUMN note text;
+step s1_count_p: SELECT count(*) FROM p;
+count
+-----
+   11
+(1 row)
+
+
 starting permutation: s3_create_t2 s3_lock s1_copy_t2 s2_drop_check s3_ck_a s3_unlock s2_count_t2
 step s3_create_t2: CREATE TABLE t2 (k int PRIMARY KEY, b int, CONSTRAINT ck_a CHECK (b < 2000000000),
 						  CONSTRAINT ck_b CHECK (b < 1000), CONSTRAINT a_gate CHECK (copy_gate(k)));
@@ -383,6 +419,38 @@ t
 step s1_copy_ts: <... completed>
 step s2_alter_sequence: <... completed>
 step s2_count_ts: SELECT count(*) FROM ts;
+count
+-----
+   40
+(1 row)
+
+
+starting permutation: s3_create_tc s3_lock s1_copy_tc s2_alter_o s3_o_columns s3_unlock s2_count_tc
+step s3_create_tc: CREATE TABLE o (id int); INSERT INTO o VALUES (1);
+						  CREATE TABLE tc (k int PRIMARY KEY, b int, CONSTRAINT reads_o CHECK (reads_o(k)));
+step s3_lock: SELECT pg_advisory_lock(1);
+pg_advisory_lock
+----------------
+                
+(1 row)
+
+step s1_copy_tc: COPY tc FROM PROGRAM $$seq -f "%g,1" 1 40$$ WITH (FORMAT csv, ROWS_PER_TRANSACTION 10); <waiting ...>
+step s2_alter_o: ALTER TABLE o ADD COLUMN x int; <waiting ...>
+step s3_o_columns: SELECT count(*) FROM pg_attribute WHERE attrelid = 'o'::regclass AND attname = 'x';
+count
+-----
+    0
+(1 row)
+
+step s3_unlock: SELECT pg_advisory_unlock(1);
+pg_advisory_unlock
+------------------
+t                 
+(1 row)
+
+step s1_copy_tc: <... completed>
+step s2_alter_o: <... completed>
+step s2_count_tc: SELECT count(*) FROM tc;
 count
 -----
    40

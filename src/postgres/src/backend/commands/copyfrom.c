@@ -2332,15 +2332,13 @@ ClosePipeFromProgram(CopyFromState cstate)
 }
 
 /*
- * YB: Commit the YB transaction of a batch of a batched COPY.  If more batches
- * follow, keep the locks it holds.
+ * YbCommitCopyBatch
  *
- * DocDB releases a transaction's object locks when it commits, but the local
- * lock table still shows them as held: a LockAcquire would stop at the local
- * entry and never reach the tserver.  So carry them across the commit with
- * session locks, then send them to the tserver directly for the new
- * transaction, so that a DDL that conflicts with them waits for the whole
- * COPY.
+ * Commit the YB transaction of one batch of a batched COPY.  If more batches
+ * follow, keep its object locks, so that a DDL that conflicts with them waits
+ * for the whole COPY, as it does for an unbatched COPY.  DocDB releases the
+ * locks at the commit, so session locks cover them until the next YB
+ * transaction has taken them again (see the comment on batched COPY in lock.c).
  */
 static void
 YbCommitCopyBatch(bool has_more_tuples)
@@ -2352,29 +2350,19 @@ YbCommitCopyBatch(bool has_more_tuples)
 	}
 
 	/*
-	 * A session lock outlives the transaction, and a subtransaction abort
-	 * does not release it: an error caught by a subtransaction would leave
-	 * the session locks taken here held.
+	 * An error here aborts the top-level transaction, since COPY does not batch
+	 * in a transaction block, and that abort releases the session locks that
+	 * the local lock table shows.
 	 *
-	 * Interrupts are held so that a cancel cannot land between the tserver
-	 * granting a session lock and the local lock table recording it, which
-	 * would leave a session lock that no release names.
+	 * TODO(#41326): Do not hold interrupts once an abort also releases a
+	 * session lock that a cancel kept out of the local lock table.  LockAcquire
+	 * checks for interrupts after the tserver grants the lock and before it
+	 * records it, so for now a cancel there would leave the lock held.
 	 */
 	HOLD_INTERRUPTS();
-	PG_TRY();
-	{
-		YbHoldTxnObjectLocksForSession();
-		YBCommitTransactionIntermediate();
-		YbReacquireTxnObjectLocks();
-		YbReleaseAllSessionObjectLocks(ERROR);
-	}
-	PG_CATCH();
-	{
-		/* Do not let a failed release replace the original error. */
-		YbReleaseAllSessionObjectLocks(WARNING);
-		RESUME_INTERRUPTS();
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
+	YbHoldTxnObjectLocksForSession();
+	YBCommitTransactionIntermediate();
+	YbReacquireTxnObjectLocks();
+	LockReleaseSession(DEFAULT_LOCKMETHOD);
 	RESUME_INTERRUPTS();
 }

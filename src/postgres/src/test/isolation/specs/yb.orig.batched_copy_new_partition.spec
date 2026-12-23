@@ -1,13 +1,13 @@
 # A partition is added for rows that a batched COPY has yet to load, while the
 # COPY is stopped in its third batch by the same advisory lock gate as in
-# yb.orig.batched_copy_concurrent_ddl. If COPY kept routing rows with the
-# partition list of its first batch, those rows would be stored in the
-# DEFAULT partition (GH #34963). No row may end up in the wrong partition.
+# yb.orig.batched_copy_concurrent_ddl. COPY keeps routing rows with the
+# partition list of its first batch, which sends those rows to the DEFAULT
+# partition. No row may end up in the wrong partition.
 #
 # Expected outcome, by permutation:
-# 1. ATTACH does not wait, as in PostgreSQL. The routing of the COPY keeps
-#    the partition list of its first batch and sends the later rows to the
-#    DEFAULT partition, whose new constraint rejects them.
+# 1. ATTACH does not wait, as in PostgreSQL: its locks do not conflict with
+#    those of the COPY, which has not reached the DEFAULT partition yet. The
+#    new constraint of the DEFAULT partition then rejects the later rows.
 # 2. CREATE TABLE ... PARTITION OF waits for COPY, as in PostgreSQL, and then
 #    fails on the rows COPY stored in the DEFAULT partition.
 #

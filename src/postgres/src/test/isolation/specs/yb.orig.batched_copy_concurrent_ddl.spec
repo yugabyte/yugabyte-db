@@ -28,30 +28,41 @@ setup
       END IF;
       RETURN true;
     END $$;
+  CREATE FUNCTION reads_o(k int) RETURNS bool LANGUAGE plpgsql AS $$
+    BEGIN
+      PERFORM 1 FROM o;
+      RETURN copy_gate(k);
+    END $$;
   CREATE FUNCTION reject_big_b() RETURNS trigger LANGUAGE plpgsql AS
     $$ BEGIN IF NEW.b > 100 THEN RAISE EXCEPTION 'rejected b=%', NEW.b; END IF; RETURN NEW; END $$;
 }
 
 teardown
 {
-  DROP TABLE IF EXISTS t, pt, pt1, t2, pf, ts, c, p;
+  DROP TABLE IF EXISTS t, pt, pt1, t2, pf, ts, c, p, tc, o;
   DROP SEQUENCE IF EXISTS sq;
   DROP FUNCTION reject_big_b();
+  DROP FUNCTION reads_o(int);
   DROP FUNCTION copy_gate(int);
 }
 
 session s1
 step s1_copy_t			{ COPY t FROM PROGRAM $$seq -f "%g,1" 1 20; seq -f "%g,999" 21 40$$ WITH (FORMAT csv, ROWS_PER_TRANSACTION 10); }
 step s1_copy_t_null		{ COPY t FROM PROGRAM $$seq -f "%g,1" 1 20; seq -f "%g," 21 40$$ WITH (FORMAT csv, ROWS_PER_TRANSACTION 10); }
+step s1_copy_t_many		{ COPY t FROM PROGRAM $$seq -f "%g,1" 1 200$$ WITH (FORMAT csv, ROWS_PER_TRANSACTION 1); }
 step s1_copy_t2		{ COPY t2 FROM PROGRAM $$seq -f "%g,1" 1 25; seq -f "%g,1500" 26 40$$ WITH (FORMAT csv, ROWS_PER_TRANSACTION 10); }
 step s1_copy_pf			{ COPY pf FROM PROGRAM $$seq -f "%g,1" 1 25; echo 1500,1; seq -f "%g,999" 26 40$$ WITH (FORMAT csv, ROWS_PER_TRANSACTION 10); }
 step s1_copy_pt			{ COPY pt FROM PROGRAM $$seq -f "%g,1" 1 40$$ WITH (FORMAT csv, ROWS_PER_TRANSACTION 10); }
 step s1_copy_ts			{ COPY ts (k, b) FROM PROGRAM $$seq -f "%g,1" 1 40$$ WITH (FORMAT csv, ROWS_PER_TRANSACTION 10); }
+step s1_copy_tc			{ COPY tc FROM PROGRAM $$seq -f "%g,1" 1 40$$ WITH (FORMAT csv, ROWS_PER_TRANSACTION 10); }
 step s1_copy_c			{ COPY c FROM PROGRAM $$seq -f "%g,1" 1 40$$ WITH (FORMAT csv, ROWS_PER_TRANSACTION 10); }
 step s1_copy_c_unbatched	{ COPY c FROM PROGRAM $$seq -f "%g,1" 1 40$$ WITH (FORMAT csv, ROWS_PER_TRANSACTION 0); }
+step s1_copy_p			{ COPY p FROM PROGRAM 'seq 2 14; echo 1; seq 15 40' WITH (FORMAT csv, ROWS_PER_TRANSACTION 10); }
+step s1_count_p			{ SELECT count(*) FROM p; }
 
 session s2
 step s2_create_trigger	{ CREATE TRIGGER reject_big_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION reject_big_b(); }
+step s2_create_trigger_count	{ CREATE TRIGGER reject_big_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION reject_big_b(); SELECT count(*) FROM t; }
 step s2_add_check		{ ALTER TABLE t ADD CONSTRAINT b_small CHECK (b < 100); }
 step s2_set_not_null	{ ALTER TABLE t ALTER COLUMN b SET NOT NULL; }
 step s2_add_fk			{ ALTER TABLE t ADD CONSTRAINT b_fk FOREIGN KEY (b) REFERENCES p (id); }
@@ -62,6 +73,7 @@ step s2_add_column		{ ALTER TABLE t ADD COLUMN x int DEFAULT 7; }
 step s2_drop_check		{ ALTER TABLE t2 DROP CONSTRAINT ck_a; }
 step s2_detach			{ ALTER TABLE pt DETACH PARTITION pt1; }
 step s2_alter_sequence	{ ALTER SEQUENCE sq MAXVALUE 1000000; }
+step s2_alter_o			{ ALTER TABLE o ADD COLUMN x int; }
 step s2_alter_fk_parent	{ ALTER TABLE p ADD COLUMN note text; }
 step s2_count_c			{ SELECT count(*) FROM c; }
 step s2_counts_t		{ SELECT b, count(*) FROM t GROUP BY b ORDER BY b; }
@@ -70,6 +82,7 @@ step s2_pf_result		{ SELECT count(*) AS loaded, count(*) FILTER (WHERE w NOT IN 
 step s2_count_t2		{ SELECT count(*), max(b) FROM t2; }
 step s2_where_pt1		{ SELECT (SELECT count(*) FROM pt) AS via_parent, (SELECT count(*) FROM pt1) AS in_pt1; }
 step s2_count_ts		{ SELECT count(*) FROM ts; }
+step s2_count_tc		{ SELECT count(*) FROM tc; }
 step s2_constraints		{ SELECT conname, convalidated FROM pg_constraint WHERE conrelid = 't'::regclass AND contype IN ('c', 'f') ORDER BY conname; }
 step s2_not_null		{ SELECT attnotnull FROM pg_attribute WHERE attrelid = 't'::regclass AND attname = 'b'; }
 step s2_triggers		{ SELECT tgname FROM pg_trigger WHERE tgrelid = 't'::regclass AND NOT tgisinternal; }
@@ -87,6 +100,8 @@ step s3_create_pt		{ CREATE TABLE pt (k int PRIMARY KEY, b int, CONSTRAINT gate 
 						  CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (1) TO (1000); }
 step s3_create_ts		{ CREATE SEQUENCE sq;
 						  CREATE TABLE ts (k int PRIMARY KEY, b int, s int DEFAULT nextval('sq'), CONSTRAINT gate CHECK (copy_gate(k))); }
+step s3_create_tc		{ CREATE TABLE o (id int); INSERT INTO o VALUES (1);
+						  CREATE TABLE tc (k int PRIMARY KEY, b int, CONSTRAINT reads_o CHECK (reads_o(k))); }
 step s3_create_c		{ CREATE TABLE c (k int PRIMARY KEY, b int REFERENCES p (id), CONSTRAINT gate CHECK (copy_gate(k))); }
 step s3_lock			{ SELECT pg_advisory_lock(1); }
 step s3_unlock			{ SELECT pg_advisory_unlock(1); }
@@ -100,6 +115,7 @@ step s3_pf_fk			{ SELECT count(*) FROM pg_constraint WHERE conrelid = 'pf'::regc
 step s3_ck_a			{ SELECT count(*) FROM pg_constraint WHERE conrelid = 't2'::regclass AND conname = 'ck_a'; }
 step s3_pt1_attached	{ SELECT count(*) FROM pg_inherits WHERE inhrelid = 'pt1'::regclass; }
 step s3_sequence_max	{ SELECT seqmax FROM pg_sequence WHERE seqrelid = 'sq'::regclass; }
+step s3_o_columns		{ SELECT count(*) FROM pg_attribute WHERE attrelid = 'o'::regclass AND attname = 'x'; }
 
 # The target table.
 permutation s3_create_t s3_lock s1_copy_t s2_create_trigger(s1_copy_t) s3_triggers s3_unlock s2_triggers s2_counts_t
@@ -108,6 +124,19 @@ permutation s3_create_t s3_lock s1_copy_t_null s2_set_not_null(s1_copy_t_null) s
 permutation s3_create_p s3_create_t s3_lock s1_copy_t s2_add_fk(s1_copy_t) s3_constraints s3_unlock s2_constraints s2_counts_t
 permutation s3_create_t s3_lock s1_copy_t s2_create_index(s1_copy_t) s3_indexes s3_unlock s2_index_check s2_counts_t
 permutation s3_create_t s3_lock s1_copy_t s2_add_column(s1_copy_t) s3_columns s3_unlock s2_counts_t
+
+# A DDL that waits through many batch commits, each of which releases the
+# session locks of one batch and takes them again for the next. The DDL counts
+# the rows while it still holds its lock, so a count below 200 means that it
+# got in between two batches. That happens if the session lock release is
+# async: the end of the next batch then finds its session locks still held and
+# does not really acquire them, and the older release can land after that and
+# leave the commit uncovered.
+permutation s3_create_t s3_lock s1_copy_t_many s2_create_trigger_count(s1_copy_t_many) s3_unlock
+
+# A COPY that fails while it commits its second batch keeps no lock: a DDL does
+# not wait, although the connection of the COPY stays open and usable.
+permutation s3_create_p s1_copy_p s2_alter_fk_parent s1_count_p
 
 # Dropping one CHECK constraint must not stop COPY from checking the other:
 # rows 26-40 violate ck_b, so COPY fails at row 26. a_gate sorts before ck_a,
@@ -126,6 +155,10 @@ permutation s3_create_pt s3_lock s1_copy_pt s2_detach(s1_copy_pt) s3_pt1_attache
 
 # A sequence that a column default of the target table reads.
 permutation s3_create_ts s3_lock s1_copy_ts s2_alter_sequence(s1_copy_ts) s3_sequence_max s3_unlock s2_count_ts
+
+# A table that only user code run by the COPY reads: a CHECK constraint of the
+# target table calls a function that reads o.
+permutation s3_create_tc s3_lock s1_copy_tc s2_alter_o(s1_copy_tc) s3_o_columns s3_unlock s2_count_tc
 
 # The parent table of a foreign key on the target table: the DDL does not wait.
 permutation s3_create_p s3_create_c s3_lock s1_copy_c s2_alter_fk_parent s3_parent_columns s3_unlock s2_count_c
