@@ -65,6 +65,10 @@ def _claimed_row(registration, row_id="row-1", tenant_id="tenant-a"):
     )
 
 
+def _written(poller):
+    return sum(len(c.args[0]) for c in poller.finalize_success_batch.call_args_list)
+
+
 @pytest.fixture
 def processor_env():
     """Build an AutoColumnEmbeddingProcessor with every external dependency
@@ -138,7 +142,7 @@ class TestVectorIndexGrouping:
         from rag_pipeline.auto_column_embedding_processor import _BufferedItem
 
         mock_embedder = MagicMock()
-        mock_embedder.embedder.embed_documents.return_value = [[0.1], [0.2]]
+        mock_embedder.embed_each.return_value = [[0.1], [0.2]]
         with patch.object(processor, "_get_embedder", return_value=mock_embedder), \
                 patch.object(processor, "_read_source_text", return_value="some text"):
             processor._flush([
@@ -146,8 +150,8 @@ class TestVectorIndexGrouping:
                 _BufferedItem(claimed_row=_claimed_row(reg_b, row_id="r2")),
             ])
 
-        assert mock_embedder.embedder.embed_documents.call_count == 1
-        assert poller.finalize_success.call_count == 2
+        assert mock_embedder.embed_each.call_count == 1
+        assert _written(poller) == 2
 
     def test_two_registrations_different_vector_index_two_embed_calls(self, processor_env):
         processor, poller = processor_env
@@ -160,7 +164,7 @@ class TestVectorIndexGrouping:
             key = str(registration.vector_index_id)
             if key not in embedders:
                 m = MagicMock()
-                m.embedder.embed_documents.return_value = [[0.1]]
+                m.embed_each.return_value = [[0.1]]
                 embedders[key] = m
             return embedders[key]
 
@@ -174,8 +178,8 @@ class TestVectorIndexGrouping:
             ])
 
         for embedder in embedders.values():
-            assert embedder.embedder.embed_documents.call_count == 1
-        assert poller.finalize_success.call_count == 2
+            assert embedder.embed_each.call_count == 1
+        assert _written(poller) == 2
 
 
 @pytest.mark.unit
@@ -245,7 +249,7 @@ class TestFinalizePaths:
         registration = _registration()
         poller.finalize_retry.return_value = "QUEUED"
         mock_embedder = MagicMock()
-        mock_embedder.embedder.embed_documents.side_effect = RuntimeError("rate limited")
+        mock_embedder.embed_each.side_effect = RuntimeError("rate limited")
         from rag_pipeline.auto_column_embedding_processor import _BufferedItem
 
         with patch.object(processor, "_get_embedder", return_value=mock_embedder), \
@@ -261,7 +265,7 @@ class TestFinalizePaths:
         processor, poller = processor_env
         registration = _registration()
         mock_embedder = MagicMock()
-        mock_embedder.embedder.embed_documents.return_value = [[0.1], [0.2]]
+        mock_embedder.embed_each.return_value = [[0.1], [0.2]]
         from rag_pipeline.auto_column_embedding_processor import _BufferedItem
 
         with patch.object(processor, "_get_embedder", return_value=mock_embedder), \
@@ -272,7 +276,7 @@ class TestFinalizePaths:
             ]
             processor._flush(items)
 
-        assert poller.finalize_success.call_count == 2
+        assert _written(poller) == 2
 
     def test_terminal_failure_callback_invoked_when_retries_exhausted(self, processor_env):
         processor, poller = processor_env
@@ -287,3 +291,62 @@ class TestFinalizePaths:
             processor._flush([_BufferedItem(claimed_row=_claimed_row(registration))])
 
         callback.assert_called_once()
+
+
+@pytest.mark.unit
+class TestPerRowOutcomes:
+    def _flush(self, processor, results, registration=None):
+        from rag_pipeline.auto_column_embedding_processor import _BufferedItem
+
+        registration = registration or _registration()
+        embedder = MagicMock()
+        embedder.embed_each.return_value = results
+        with patch.object(processor, "_get_embedder", return_value=embedder), \
+                patch.object(processor, "_read_source_text", return_value="text"):
+            processor._flush([
+                _BufferedItem(claimed_row=_claimed_row(registration, row_id=f"r{i}"))
+                for i in range(len(results))
+            ])
+
+    def test_one_failed_call_retries_only_that_row(self, processor_env):
+        processor, poller = processor_env
+        poller.finalize_retry.return_value = "QUEUED"
+
+        self._flush(processor, [[0.1], RuntimeError("throttled"), [0.3]])
+
+        assert _written(poller) == 2
+        assert [c.args[0].row["id"] for c in poller.finalize_retry.call_args_list] == ["r1"]
+
+    def test_text_over_the_token_limit_fails_without_retry(self, processor_env):
+        processor, poller = processor_env
+        error = ValueError("Too many input tokens. Max input tokens: 8192, "
+                           "request input token count: 9000")
+
+        self._flush(processor, [error])
+
+        poller.finalize_failure.assert_called_once()
+        poller.finalize_retry.assert_not_called()
+
+    def test_writes_are_grouped(self, processor_env):
+        processor, poller = processor_env
+        import rag_pipeline.auto_column_embedding_processor as mod
+
+        with patch.object(mod, "WRITE_BATCH_SIZE", 2):
+            self._flush(processor, [[0.1]] * 5)
+
+        sizes = [len(c.args[0]) for c in poller.finalize_success_batch.call_args_list]
+        assert sizes == [2, 2, 1]
+
+    def test_failed_group_write_retries_only_the_bad_row(self, processor_env):
+        processor, poller = processor_env
+        poller.finalize_retry.return_value = "QUEUED"
+
+        def write(pairs):
+            if any(row.row["id"] == "r1" for row, _ in pairs):
+                raise RuntimeError("conflict")
+
+        poller.finalize_success_batch.side_effect = write
+
+        self._flush(processor, [[0.1], [0.2], [0.3]])
+
+        assert [c.args[0].row["id"] for c in poller.finalize_retry.call_args_list] == ["r1"]
