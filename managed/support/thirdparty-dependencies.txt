@@ -13,4 +13,3 @@ https://files.pythonhosted.org/packages/b2/40/4e00501c204b457f10fe410da0c9753721
 https://downloads.yugabyte.com/docker/thirdparty-deps/x86_64/xxhash.tar.gz
 https://ybm-package-store.s3.amazonaws.com/unified-otelcol/0.165.1-1/otelcol-unified_0.165.1-1_linux_amd64.tar.gz
 https://ybm-package-store.s3.amazonaws.com/unified-otelcol/0.165.1-1/otelcol-unified_0.165.1-1_linux_arm64.tar.gz
-https://downloads.yugabyte.com/docker/thirdparty-deps/x86_64/tectia-ssh.tar.gz
