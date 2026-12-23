@@ -403,8 +403,8 @@ typedef struct YbSkippableEntities
 } YbSkippableEntities;
 
 /*
- * YbRowChecks says which row checks (NOT NULL and CHECK constraints) a write
- * that doesn't read the stored row may skip, because YbClassifyRowChecks
+ * YbRowChecks says which row checks (NOT NULL, CHECK and partition constraints,
+ * and view checks) a write that doesn't read the stored row may skip, because YbClassifyRowChecks
  * proved that they still hold.  Every check that isn't listed runs, so a check
  * the classifier misses is never skipped.
  *
@@ -431,6 +431,16 @@ typedef struct YbRowChecks
 
 	/* pg_constraint OIDs of the CHECKs to skip */
 	List	   *skip_check_oids;
+
+	/*
+	 * No partition key column of any ancestor changes, so the row stays in this
+	 * leaf.  Skip the partition constraint, whose columns the write may not
+	 * know.
+	 */
+	bool		skip_partition_check;
+
+	/* Skip the checks of all views the write goes through. */
+	bool		skip_view_checks;
 
 	/*
 	 * Columns of the new row whose value PG computes.  The others keep their

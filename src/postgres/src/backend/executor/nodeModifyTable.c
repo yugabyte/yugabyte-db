@@ -2596,6 +2596,11 @@ ExecUpdateAct(ModifyTableContext *context, ResultRelInfo *resultRelInfo,
 	bool		partition_constraint_failed;
 	TM_Result	result;
 
+	/* YB: set only for a single-row UPDATE, which doesn't read the stored row */
+	const YbRowChecks *yb_row_checks =
+		context->mtstate->yb_skip_fetch_target_tuple ?
+		YbGetRowChecks(resultRelInfo) : NULL;
+
 	updateCxt->crossPartUpdate = false;
 
 	/*
@@ -2635,9 +2640,9 @@ lreplace:
 	 *    partition and primary keys do not overlap, a single-shard update may
 	 *    not have enough information about the partition key, as it skips
 	 *    reading the row from storage.
-	 * The presence of a scan node in the plan is used as a proxy for whether
-	 * the partition constraint check should be performed. The check is skipped
-	 * in two situations:
+	 * The planner decides whether the partition constraint check should be
+	 * performed (see YbClassifyRowChecks). The check is skipped in two
+	 * situations:
 	 *  - Single shard updates
 	 *  - Single row updates in distributed transactions where the planner
 	 *    determines that it is unnecessary to read the row from storage as
@@ -2645,7 +2650,7 @@ lreplace:
 	 *    (b) the WHERE clause of the query uniquely identifies the row
 	 */
 	partition_constraint_failed =
-		!context->mtstate->yb_skip_fetch_target_tuple &&
+		!(yb_row_checks && yb_row_checks->skip_partition_check) &&
 		resultRelationDesc->rd_rel->relispartition &&
 		!ExecPartitionCheck(resultRelInfo, slot, estate, false);
 
@@ -2694,6 +2699,12 @@ lreplace:
 		TupleTableSlot *inserted_tuple,
 				   *retry_slot;
 		ResultRelInfo *insert_destrel = NULL;
+
+		/*
+		 * YB: A row that moves must update every index.  An earlier row of this
+		 * statement may have left its skip list behind.
+		 */
+		YbClearSkippableEntities(&estate->yb_skip_entities);
 
 		/*
 		 * ExecCrossPartitionUpdate will first DELETE the row from the
@@ -2771,10 +2782,9 @@ lreplace:
 		 * YB: a single-row UPDATE builds the new row without reading the
 		 * stored one, so it skips the checks the planner proved to hold.
 		 */
-		if (context->mtstate->yb_skip_fetch_target_tuple)
+		if (yb_row_checks)
 		{
-			if (!ExecConstraints(resultRelInfo, slot, estate,
-								 YbGetRowChecks(resultRelInfo)))
+			if (!ExecConstraints(resultRelInfo, slot, estate, yb_row_checks))
 			{
 				/*
 				 * PostgreSQL raises the error only for a row it found.  The
@@ -3001,13 +3011,13 @@ ExecUpdateEpilogue(ModifyTableContext *context, UpdateContext *updateCxt,
 	 * ExecWithCheckOptions() will skip any WCOs which are not of the kind we
 	 * are looking for at this point.
 	 *
-	 * YB: a single-row UPDATE that doesn't read the row skips them.
-	 * YbClassifyRowChecks keeps that path only when the views' filters fix
-	 * primary key columns, so the WHERE clause already matched them on the
-	 * stored row and the key can't change.  The slot doesn't hold the rest of
-	 * the row.
+	 * YB: YbClassifyRowChecks lets a single-row UPDATE skip the views' checks if
+	 * their filters read only primary key columns.  The WHERE clause already
+	 * matched them on the stored row, and the key can't change.
 	 */
-	if (resultRelInfo->ri_WithCheckOptions != NIL && resultRelInfo->ri_ybRowChecks == NULL)
+	if (resultRelInfo->ri_WithCheckOptions != NIL &&
+		!(resultRelInfo->ri_ybRowChecks &&
+		  resultRelInfo->ri_ybRowChecks->skip_view_checks))
 		ExecWithCheckOptions(WCO_VIEW_CHECK, resultRelInfo,
 							 slot, context->estate);
 }

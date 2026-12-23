@@ -222,6 +222,46 @@ UPDATE chk_part SET a = -1 WHERE k BETWEEN 1 AND 1;
 SELECT * FROM chk_part ORDER BY k;
 
 --
+-- Partition constraint.  It still holds if no partition key column is SET.  If
+-- one is, the UPDATE reads the row first, as the row may have to move.  Only a
+-- leaf whose primary key doesn't include the partition key gets that far.
+--
+CREATE TABLE part_t (k int, p int, v int, w int) PARTITION BY RANGE (p);
+CREATE TABLE part_t_1 PARTITION OF part_t (PRIMARY KEY (k)) FOR VALUES FROM (0) TO (10);
+-- This leaf numbers its columns differently.
+CREATE TABLE part_t_2 (w int, v int, p int, k int PRIMARY KEY);
+ALTER TABLE part_t ATTACH PARTITION part_t_2 FOR VALUES FROM (10) TO (20);
+CREATE INDEX NONCONCURRENTLY part_t_1_v ON part_t_1 (v);
+CREATE INDEX NONCONCURRENTLY part_t_2_v ON part_t_2 (v);
+CREATE TABLE part_ref (k int REFERENCES part_t_1 (k));
+INSERT INTO part_t VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 8, 3, 3), (4, 9, 4, 4), (5, 15, 5, 5);
+INSERT INTO part_ref VALUES (4);
+-- The partition key isn't SET.
+:explain UPDATE part_t_1 SET w = 10 WHERE k = 1;
+UPDATE part_t_1 SET w = 10 WHERE k = 1;
+:explain UPDATE part_t_2 SET w = 50 WHERE k = 5;
+UPDATE part_t_2 SET w = 50 WHERE k = 5;
+-- It is, and the row stays.
+:explain UPDATE part_t_1 SET p = 3 WHERE k = 1;
+UPDATE part_t_1 SET p = 3 WHERE k = 1;
+:explain UPDATE part_t_2 SET p = 16 WHERE k = 5;
+UPDATE part_t_2 SET p = 16 WHERE k = 5;
+-- A row can't leave the leaf that the UPDATE names.
+UPDATE part_t_1 SET p = 11 WHERE k = 1;
+UPDATE part_t_1 SET p = 11 WHERE k = 999;
+\echo rows: :ROW_COUNT
+-- Through the root it moves, even though the UPDATE SETs no indexed column.
+:explain UPDATE part_t SET p = 11 WHERE k = 1 AND p = 3;
+UPDATE part_t SET p = 11 WHERE k = 1 AND p = 3;
+-- One row stays and the next one moves.
+UPDATE part_t SET p = p + 5 WHERE k IN (2, 3);
+-- A foreign key references the row, although not a column that is SET.
+UPDATE part_t SET p = 12 WHERE k = 4 AND p = 9;
+SELECT tableoid::regclass, k, p, v, w FROM part_t ORDER BY k;
+SELECT yb_index_check('part_t_1_v'::regclass);
+SELECT yb_index_check('part_t_2_v'::regclass);
+
+--
 -- RLS: an UPDATE under a policy always reads the row first.
 --
 CREATE TABLE rls_t (k int PRIMARY KEY, v int);

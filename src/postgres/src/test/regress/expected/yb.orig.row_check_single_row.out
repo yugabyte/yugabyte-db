@@ -496,6 +496,102 @@ SELECT * FROM chk_part ORDER BY k;
 (1 row)
 
 --
+-- Partition constraint.  It still holds if no partition key column is SET.  If
+-- one is, the UPDATE reads the row first, as the row may have to move.  Only a
+-- leaf whose primary key doesn't include the partition key gets that far.
+--
+CREATE TABLE part_t (k int, p int, v int, w int) PARTITION BY RANGE (p);
+CREATE TABLE part_t_1 PARTITION OF part_t (PRIMARY KEY (k)) FOR VALUES FROM (0) TO (10);
+-- This leaf numbers its columns differently.
+CREATE TABLE part_t_2 (w int, v int, p int, k int PRIMARY KEY);
+ALTER TABLE part_t ATTACH PARTITION part_t_2 FOR VALUES FROM (10) TO (20);
+CREATE INDEX NONCONCURRENTLY part_t_1_v ON part_t_1 (v);
+CREATE INDEX NONCONCURRENTLY part_t_2_v ON part_t_2 (v);
+CREATE TABLE part_ref (k int REFERENCES part_t_1 (k));
+INSERT INTO part_t VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 8, 3, 3), (4, 9, 4, 4), (5, 15, 5, 5);
+INSERT INTO part_ref VALUES (4);
+-- The partition key isn't SET.
+:explain UPDATE part_t_1 SET w = 10 WHERE k = 1;
+      QUERY PLAN       
+-----------------------
+ Update on part_t_1
+   ->  Result part_t_1
+(2 rows)
+
+UPDATE part_t_1 SET w = 10 WHERE k = 1;
+:explain UPDATE part_t_2 SET w = 50 WHERE k = 5;
+      QUERY PLAN       
+-----------------------
+ Update on part_t_2
+   ->  Result part_t_2
+(2 rows)
+
+UPDATE part_t_2 SET w = 50 WHERE k = 5;
+-- It is, and the row stays.
+:explain UPDATE part_t_1 SET p = 3 WHERE k = 1;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Update on part_t_1
+   ->  Index Scan using part_t_1_pkey on part_t_1
+         Index Cond: (k = 1)
+(3 rows)
+
+UPDATE part_t_1 SET p = 3 WHERE k = 1;
+:explain UPDATE part_t_2 SET p = 16 WHERE k = 5;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Update on part_t_2
+   ->  Index Scan using part_t_2_pkey on part_t_2
+         Index Cond: (k = 5)
+(3 rows)
+
+UPDATE part_t_2 SET p = 16 WHERE k = 5;
+-- A row can't leave the leaf that the UPDATE names.
+UPDATE part_t_1 SET p = 11 WHERE k = 1;
+ERROR:  new row for relation "part_t_1" violates partition constraint
+DETAIL:  Failing row contains (1, 11, 1, 10).
+UPDATE part_t_1 SET p = 11 WHERE k = 999;
+\echo rows: :ROW_COUNT
+rows: 0
+-- Through the root it moves, even though the UPDATE SETs no indexed column.
+:explain UPDATE part_t SET p = 11 WHERE k = 1 AND p = 3;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Update on part_t
+   Update on part_t_1
+   ->  Index Scan using part_t_1_pkey on part_t_1
+         Index Cond: (k = 1)
+         Storage Filter: (p = 3)
+(5 rows)
+
+UPDATE part_t SET p = 11 WHERE k = 1 AND p = 3;
+-- One row stays and the next one moves.
+UPDATE part_t SET p = p + 5 WHERE k IN (2, 3);
+-- A foreign key references the row, although not a column that is SET.
+UPDATE part_t SET p = 12 WHERE k = 4 AND p = 9;
+ERROR:  update or delete on table "part_t_1" violates foreign key constraint "part_ref_k_fkey" on table "part_ref"
+DETAIL:  Key (k)=(4) is still referenced from table "part_ref".
+SELECT tableoid::regclass, k, p, v, w FROM part_t ORDER BY k;
+ tableoid | k | p  | v | w  
+----------+---+----+---+----
+ part_t_2 | 1 | 11 | 1 | 10
+ part_t_1 | 2 |  7 | 2 |  2
+ part_t_2 | 3 | 13 | 3 |  3
+ part_t_1 | 4 |  9 | 4 |  4
+ part_t_2 | 5 | 16 | 5 | 50
+(5 rows)
+
+SELECT yb_index_check('part_t_1_v'::regclass);
+ yb_index_check 
+----------------
+(0 rows)
+
+SELECT yb_index_check('part_t_2_v'::regclass);
+ yb_index_check 
+----------------
+(0 rows)
+
+--
 -- RLS: an UPDATE under a policy always reads the row first.
 --
 CREATE TABLE rls_t (k int PRIMARY KEY, v int);
