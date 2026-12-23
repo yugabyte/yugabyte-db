@@ -67,6 +67,7 @@
 #include "yb/util/debug.h"
 #include "yb/util/env.h"
 #include "yb/util/env_util.h"
+#include "yb/util/faststring.h"
 #include "yb/util/flags.h"
 #include "yb/util/logging_test_util.h"
 #include "yb/util/path_util.h"
@@ -769,7 +770,7 @@ TEST_F(XClusterDDLReplicationTest, ExtensionUpdateMigration) {
   ASSERT_OK(CreateReplicationFromCheckpoint());
 
   const auto migrations_dir = JoinPathSegments("share", "ysql_migrations");
-  std::string migration;
+  faststring migration;
   ASSERT_OK(ReadFileToString(
       Env::Default(),
       JoinPathSegments(
@@ -786,9 +787,9 @@ TEST_F(XClusterDDLReplicationTest, ExtensionUpdateMigration) {
         VERIFY_RESULT(conn.FetchRow<std::string>(kExtensionVersionQuery)), "1.0", IllegalState,
         "Unexpected extension version before the migration");
     RETURN_NOT_OK(CheckExtensionEventTriggersEnabled(conn, "O"));
-    RETURN_NOT_OK(conn.Execute(migration));
+    RETURN_NOT_OK(conn.Execute(migration.ToString()));
     // Running it again is a no-op.
-    RETURN_NOT_OK(conn.Execute(migration));
+    RETURN_NOT_OK(conn.Execute(migration.ToString()));
     SCHECK_EQ(
         VERIFY_RESULT(conn.FetchRow<std::string>(kExtensionVersionQuery)), "1.1", IllegalState,
         "Unexpected extension version after the migration");
