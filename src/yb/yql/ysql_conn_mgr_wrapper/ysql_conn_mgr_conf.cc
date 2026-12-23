@@ -267,8 +267,9 @@ Result<std::string> YsqlConnMgrConf::CreateYsqlConnMgrConfigAndGetPath() {
       if (conf_->pg_config_map.empty()) {
         return status;
       }
-      // An unreadable ysql_pg.conf must not block a certificate rotation or a change to conn mgr's
-      // own flags.
+      // PG rejects the whole file, e.g. for an unknown parameter, and keeps running on its old
+      // settings. Do the same, and continue with the reload that a conn mgr flag change or a
+      // certificate reload asked for.
       LOG(WARNING) << "Keeping the previous ssl_* settings: " << status;
     }
   }
@@ -498,6 +499,8 @@ Status YsqlConnMgrConf::UpdateConfigFromYsqlPgConf() {
       if (YbgStatusIsError(resolve_status)) {
         auto previous = conf_->pg_config_map.find(names[i]);
         if (values[i] != nullptr && previous != conf_->pg_config_map.end()) {
+          // PG applies the other values in the file, so conn mgr must too, or the two endpoints
+          // would use different TLS settings.
           LOG(WARNING) << "Invalid value '" << values[i] << "' for PostgreSQL setting "
                        << names[i] << ", keeping '" << previous->second
                        << "': " << YbgStatusGetMessage(resolve_status);

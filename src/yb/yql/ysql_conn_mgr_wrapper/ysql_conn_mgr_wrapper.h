@@ -102,7 +102,6 @@ class YsqlConnMgrSupervisor : public yb::ProcessSupervisor {
 
   std::shared_ptr<ProcessWrapper> CreateProcessWrapper() override;
 
-  // Reloads even if no setting changed, because the certificates behind the same paths may have.
   void UpdateAndReloadConfig() EXCLUDES(mtx_);
 
   Status StartIfNotStarted();
