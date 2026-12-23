@@ -1313,12 +1313,16 @@ Status CDCSDKVirtualWAL::AddRecordsToTabletQueue(
   return Status::OK();
 }
 
-// We do not assign LSNs to DDL records. As a result we can only infer the acknowledgement of the
-// RELATION messages based on the acknowledgement of subsequent DMLs. Upon encountering DDLs, we
-// stop sending explicit checkpoint in the GetChanges requests until the restart time crosses the
-// last seen DDL's commit time, hence signifying its acknowledgement.
+// With transactional DDL, a DDL record has an LSN and is part of a transaction, so its
+// acknowledgement is tracked like that of a DML and the explicit checkpoint can always be sent.
+//
+// Otherwise, we do not assign LSNs to DDL records. As a result we can only infer the
+// acknowledgement of the RELATION messages based on the acknowledgement of subsequent DMLs. Upon
+// encountering DDLs, we stop sending explicit checkpoint in the GetChanges requests until the
+// restart time crosses the last seen DDL's commit time, hence signifying its acknowledgement.
 bool CDCSDKVirtualWAL::ShouldPopulateExplicitCheckpoint() {
-  return !last_seen_ddl_commit_time_.is_valid() ||
+  return FLAGS_ysql_yb_enable_replication_slot_transactional_ddl ||
+         !last_seen_ddl_commit_time_.is_valid() ||
          (last_persisted_record_id_commit_time_ > last_seen_ddl_commit_time_);
 }
 
