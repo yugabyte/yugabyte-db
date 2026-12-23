@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
@@ -27,12 +26,11 @@ var getLocalHAInstanceCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		configUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(configUUID) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("Config UUID is required\n", formatter.RedColor))
+			util.Fatal("Config UUID is required")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -40,7 +38,7 @@ var getLocalHAInstanceCmd = &cobra.Command{
 
 		configUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		// this doesn't return an instance, just the http response, so it doesn't really return the local ?
 		response, err := authAPI.GetLocalHAInstance(configUUID).Execute()
@@ -50,16 +48,12 @@ var getLocalHAInstanceCmd = &cobra.Command{
 		defer response.Body.Close()
 		body, err := io.ReadAll(response.Body)
 		if err != nil {
-			logrus.Fatalf(
-				formatter.Colorize("Error reading response: "+err.Error()+"\n", formatter.RedColor),
-			)
+			util.Fatal("Error reading response: " + err.Error())
 		}
 
 		var instance map[string]interface{}
 		if err := json.Unmarshal(body, &instance); err != nil {
-			logrus.Fatalf(
-				formatter.Colorize("Error parsing response: "+err.Error()+"\n", formatter.RedColor),
-			)
+			util.Fatal("Error parsing response: " + err.Error())
 		}
 		haCtx := formatter.Context{
 			Command: "get-local",

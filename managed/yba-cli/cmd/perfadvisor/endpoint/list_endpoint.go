@@ -27,7 +27,7 @@ var listEndpointCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf("%s", formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		endpoints := listEndpoints(authAPI, name)

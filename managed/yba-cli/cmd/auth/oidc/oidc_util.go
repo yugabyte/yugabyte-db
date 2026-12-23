@@ -122,9 +122,7 @@ func getScopedConfigWithOIDCKeys(
 		IncludeInherited(inherited).
 		Execute()
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(
-			util.ErrorFromHTTPResponse(response, err, "OIDC config", "Get").Error()+"\n",
-			formatter.RedColor))
+		util.FatalHTTPError(response, err, "OIDC config", "Get")
 	}
 
 	// Filter and return only OIDC-related keys

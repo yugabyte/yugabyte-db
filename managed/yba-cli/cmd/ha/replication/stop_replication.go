@@ -21,13 +21,11 @@ var stopReplicationCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		configUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(configUUID) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No config UUID found to stop replication\n",
-					formatter.RedColor))
+			util.Fatal("No config UUID found to stop replication")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -35,7 +33,7 @@ var stopReplicationCmd = &cobra.Command{
 
 		configUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		response, err := authAPI.StopPeriodicBackup(configUUID).Execute()

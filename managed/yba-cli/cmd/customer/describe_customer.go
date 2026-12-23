@@ -7,7 +7,6 @@ package customer
 import (
 	"os"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -37,9 +36,7 @@ var describeCustomerCmd = &cobra.Command{
 		)
 
 		if customerDetail.GetUuid() == "" {
-			logrus.Fatalf(
-				formatter.Colorize("Current customer details not found\n", formatter.RedColor),
-			)
+			util.Fatal("Current customer details not found")
 		}
 
 		r := make([]ybaclient.CustomerDetailsData, 0)

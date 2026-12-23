@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -33,21 +32,20 @@ var createRoleCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(name) {
 			cmd.Help()
-			logrus.Fatalln(formatter.Colorize("No role name found to create\n", formatter.RedColor))
+			util.Fatal("No role name found to create")
 		}
 		permissionList, err := cmd.Flags().GetStringArray("permission")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if len(permissionList) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No permissions found to create\n", formatter.RedColor))
+			util.Fatal("No permissions found to create")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -57,16 +55,16 @@ var createRoleCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		description, err := cmd.Flags().GetString("description")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		permissionList, err := cmd.Flags().GetStringArray("permission")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		permissions := buildPermissions(permissionList)
@@ -120,9 +118,7 @@ func init() {
 
 func buildPermissions(permissionStrings []string) (res []ybaclient.Permission) {
 	if len(permissionStrings) == 0 {
-		logrus.Fatalln(
-			formatter.Colorize("Atleast one permission is required per role.\n",
-				formatter.RedColor))
+		util.Fatal("Atleast one permission is required per role.")
 	}
 	for _, permissionString := range permissionStrings {
 		permission := buildPermissionMapFromString(permissionString)
@@ -141,9 +137,7 @@ func buildPermissionMapFromString(permissionString string) (res map[string]strin
 	for _, permissionInfo := range strings.Split(permissionString, util.Separator) {
 		kvp := strings.Split(permissionInfo, "=")
 		if len(kvp) != 2 {
-			logrus.Fatalln(
-				formatter.Colorize("Incorrect format in permission description.\n",
-					formatter.RedColor))
+			util.Fatal("Incorrect format in permission description.")
 		}
 		key := kvp[0]
 		val := kvp[1]
@@ -163,17 +157,11 @@ func buildPermissionMapFromString(permissionString string) (res map[string]strin
 		}
 	}
 	if _, ok := permission["action"]; !ok {
-		logrus.Fatalln(
-			formatter.Colorize(
-				fmt.Sprintf("Action not specified in permission.\n"),
-				formatter.RedColor))
+		util.Fatal(fmt.Sprintf("Action not specified in permission."))
 	}
 
 	if _, ok := permission["resource-type"]; !ok {
-		logrus.Fatalln(
-			formatter.Colorize(
-				fmt.Sprintf("Resource type not specified in permission.\n"),
-				formatter.RedColor))
+		util.Fatal(fmt.Sprintf("Resource type not specified in permission."))
 	}
 	return permission
 }

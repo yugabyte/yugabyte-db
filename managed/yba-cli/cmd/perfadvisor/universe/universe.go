@@ -47,13 +47,10 @@ var registerUniverseCmd = &cobra.Command{
 		endpointName, _ := cmd.Flags().GetString("endpoint-name")
 
 		if mode == "ONLINE" && endpointName == "" {
-			logrus.Fatalf("%s", formatter.Colorize(
-				"endpoint-name is required when mode is ONLINE\n", formatter.RedColor))
+			util.Fatal("endpoint-name is required when mode is ONLINE")
 		}
 		if mode != "ONLINE" && endpointName != "" {
-			logrus.Fatalf("%s", formatter.Colorize(
-				"endpoint-name only applies to ONLINE mode, not "+mode+"\n",
-				formatter.RedColor))
+			util.Fatal("endpoint-name only applies to ONLINE mode, not " + mode)
 		}
 
 		universeUUID := universeUUIDFromName(authAPI, universeName)
@@ -68,9 +65,8 @@ var registerUniverseCmd = &cobra.Command{
 
 		task, response, err := request.Execute()
 		if err != nil {
-			errMessage := util.ErrorFromHTTPResponse(
+			util.FatalHTTPError(
 				response, err, "Perf Advisor Universe", "Register")
-			logrus.Fatalf("%s\n", formatter.Colorize(errMessage.Error(), formatter.RedColor))
 		}
 
 		waitForRegistrationTask(authAPI, task.GetTaskUUID(),
@@ -93,7 +89,7 @@ var unregisterUniverseCmd = &cobra.Command{
 			"Are you sure you want to unregister universe "+universeName+" from Perf Advisor",
 			viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatalf("%s", formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -105,9 +101,8 @@ var unregisterUniverseCmd = &cobra.Command{
 		task, response, err := authAPI.
 			UnregisterUniverseFromPACollector(universeUUID).Execute()
 		if err != nil {
-			errMessage := util.ErrorFromHTTPResponse(
+			util.FatalHTTPError(
 				response, err, "Perf Advisor Universe", "Unregister")
-			logrus.Fatalf("%s\n", formatter.Colorize(errMessage.Error(), formatter.RedColor))
 		}
 
 		// A universe that was not registered comes back with no task.
@@ -135,9 +130,8 @@ var statusUniverseCmd = &cobra.Command{
 		status, response, err := authAPI.
 			CheckUniversePARegistration(universeUUID).Execute()
 		if err != nil {
-			errMessage := util.ErrorFromHTTPResponse(
+			util.FatalHTTPError(
 				response, err, "Perf Advisor Universe", "Status")
-			logrus.Fatalf("%s\n", formatter.Colorize(errMessage.Error(), formatter.RedColor))
 		}
 
 		logrus.Infof("Universe %s: mode %s\n", universeName,
@@ -174,7 +168,7 @@ func waitForRegistrationTask(
 	logrus.Info(message + "\n")
 	if viper.GetBool("wait") {
 		if err := authAPI.WaitForTask(taskUUID, message); err != nil {
-			logrus.Fatalf("%s", formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 	}
 	logrus.Infoln(formatter.Colorize("Done\n", formatter.GreenColor))

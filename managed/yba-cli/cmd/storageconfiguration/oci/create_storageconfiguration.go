@@ -7,7 +7,6 @@ package oci
 import (
 	"fmt"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	ybaclient "github.com/yugabyte/platform-go-client"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/storageconfiguration/storageconfigurationutil"
@@ -36,14 +35,11 @@ yba storage-config oci create --name <storage-configuration-name> \
 	PreRun: func(cmd *cobra.Command, args []string) {
 		storageNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(storageNameFlag) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No storage configuration name found to create\n",
-					formatter.RedColor))
+			util.Fatal("No storage configuration name found to create")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -51,40 +47,40 @@ yba storage-config oci create --name <storage-configuration-name> \
 
 		storageName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		backupLocation, err := cmd.Flags().GetString("backup-location")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		region, err := cmd.Flags().GetString("region")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		namespace, err := cmd.Flags().GetString("namespace")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		isIAM, err := cmd.Flags().GetBool("use-oci-iam")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		accessKeyID, err := cmd.Flags().GetString("access-key-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		secretAccessKey, err := cmd.Flags().GetString("secret-access-key")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		hostBase, err := cmd.Flags().GetString("s3-host-base")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		storageCode := util.OCIStorageConfigType
@@ -100,26 +96,22 @@ yba storage-config oci create --name <storage-configuration-name> \
 
 		if isIAM {
 			if util.IsEmptyString(namespace) {
-				logrus.Fatalln(formatter.Colorize(
-					"--namespace is required when --use-oci-iam is set\n", formatter.RedColor))
+				util.Fatal("--namespace is required when --use-oci-iam is set")
 			}
 			if !util.IsEmptyString(accessKeyID) || !util.IsEmptyString(secretAccessKey) ||
 				!util.IsEmptyString(hostBase) {
-				logrus.Fatalln(formatter.Colorize(
-					"--access-key-id, --secret-access-key and --s3-host-base cannot be "+
-						"used with --use-oci-iam\n", formatter.RedColor))
+				util.Fatal("--access-key-id, --secret-access-key and --s3-host-base cannot be " +
+					"used with --use-oci-iam")
 			}
 		} else {
 			if util.IsEmptyString(accessKeyID) && util.IsEmptyString(secretAccessKey) {
 				accessKeyID, secretAccessKey, err = util.OCIS3CredentialsFromEnv()
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 			}
 			if util.IsEmptyString(hostBase) {
-				logrus.Fatalln(formatter.Colorize(
-					"--s3-host-base is required when --use-oci-iam is not set\n",
-					formatter.RedColor))
+				util.Fatal("--s3-host-base is required when --use-oci-iam is not set")
 			}
 			data[util.OCIS3AccessKeyIDField] = accessKeyID
 			data[util.OCIS3SecretAccessKeyField] = secretAccessKey

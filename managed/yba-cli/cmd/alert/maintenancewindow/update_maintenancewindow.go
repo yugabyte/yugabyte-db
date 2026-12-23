@@ -29,13 +29,10 @@ var updateMaintenanceWindowCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		uuid, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(uuid) {
-			logrus.Fatal(
-				formatter.Colorize(
-					"No uuid specified to update maintenance window\n",
-					formatter.RedColor))
+			util.Fatal("No uuid specified to update maintenance window")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -44,7 +41,7 @@ var updateMaintenanceWindowCmd = &cobra.Command{
 
 		uuid, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		existingMW, response, err := authAPI.GetMaintenanceWindow(uuid).Execute()
@@ -64,7 +61,7 @@ var updateMaintenanceWindowCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(name) {
 			logrus.Info("Updating maintenance window name\n")
@@ -73,7 +70,7 @@ var updateMaintenanceWindowCmd = &cobra.Command{
 
 		description, err := cmd.Flags().GetString("description")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(description) {
 			logrus.Info("Updating maintenance window description\n")
@@ -82,12 +79,12 @@ var updateMaintenanceWindowCmd = &cobra.Command{
 
 		startTimeString, err := cmd.Flags().GetString("start-time")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(startTimeString) {
 			startTime, err := time.Parse(time.RFC3339, startTimeString)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			logrus.Info("Updating maintenance window start time\n")
 			existingMaintenanceWindow.SetStartTime(startTime)
@@ -95,21 +92,16 @@ var updateMaintenanceWindowCmd = &cobra.Command{
 
 		endTimeString, err := cmd.Flags().GetString("end-time")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if !util.IsEmptyString(endTimeString) {
 			endTime, err := time.Parse(time.RFC3339, endTimeString)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if endTime.Before(existingMaintenanceWindow.GetStartTime()) {
-				logrus.Fatalf(
-					formatter.Colorize(
-						"End time cannot be before start time\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("End time cannot be before start time")
 			}
 			logrus.Info("Updating maintenance window end time\n")
 			existingMaintenanceWindow.SetEndTime(endTime)
@@ -118,7 +110,7 @@ var updateMaintenanceWindowCmd = &cobra.Command{
 		if cmd.Flags().Changed("alert-target-uuids") {
 			alertTargetUUIDsString, err := cmd.Flags().GetString("alert-target-uuids")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			alertFilter := existingMaintenanceWindow.GetAlertConfigurationFilter()
 			target := alertFilter.GetTarget()
@@ -139,7 +131,7 @@ var updateMaintenanceWindowCmd = &cobra.Command{
 		if cmd.Flags().Changed("health-check-universe-uuids") {
 			healthTargetUUIDsString, err := cmd.Flags().GetString("health-check-universe-uuids")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			healthTargetUUIDs := make([]string, 0)
 			healthUseAllTargets := false
@@ -157,7 +149,7 @@ var updateMaintenanceWindowCmd = &cobra.Command{
 
 		markAsComplete, err := cmd.Flags().GetBool("mark-as-complete")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if markAsComplete {
 			logrus.Info("Updating maintenance window to mark as complete\n")

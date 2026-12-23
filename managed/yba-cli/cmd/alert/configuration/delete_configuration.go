@@ -26,19 +26,16 @@ var deleteConfigurationAlertCmd = &cobra.Command{
 		viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(name) == 0 {
-			logrus.Fatal(
-				formatter.Colorize(
-					"No name specified to delete alert policy\n",
-					formatter.RedColor))
+			util.Fatal("No name specified to delete alert policy")
 		}
 		err = util.ConfirmCommand(
 			fmt.Sprintf("Are you sure you want to delete %s: %s", "alert policy", name),
 			viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -47,7 +44,7 @@ var deleteConfigurationAlertCmd = &cobra.Command{
 
 		alertName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		alert := findAlertConfigurationByName(authAPI, alertName, "Delete")
@@ -65,12 +62,9 @@ var deleteConfigurationAlertCmd = &cobra.Command{
 				formatter.Colorize(alertName, formatter.GreenColor), alertUUID))
 
 		} else {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"An error occurred while deleting alert policy %s (%s)\n",
-						formatter.Colorize(alertName, formatter.GreenColor), alertUUID),
-					formatter.RedColor))
+			util.Fatal(fmt.Sprintf(
+				"An error occurred while deleting alert policy %s (%s)",
+				formatter.Colorize(alertName, formatter.GreenColor), alertUUID))
 		}
 	},
 }

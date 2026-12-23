@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
@@ -31,31 +30,21 @@ var configureOIDCCmd = &cobra.Command{
 			if !util.IsEmptyString(oidcProviderMetadataFilePath) {
 				oidcProviderMetadataByte, err := os.ReadFile(oidcProviderMetadataFilePath)
 				if err != nil {
-					logrus.Fatal(
-						formatter.Colorize(
-							fmt.Sprintf(
-								"Error reading file %s: %s",
-								oidcProviderMetadataFilePath,
-								err,
-							),
-							formatter.RedColor,
-						),
-					)
+					util.Fatal(fmt.Sprintf(
+						"Error reading file %s: %s",
+						oidcProviderMetadataFilePath,
+						err,
+					))
 				}
 				oidcProviderMetadataString = string(oidcProviderMetadataByte)
 			}
 		}
 		if !util.IsEmptyString(oidcProviderMetadataString) {
 			if err := util.IsValidJSON(oidcProviderMetadataString); err != nil {
-				logrus.Fatal(
-					formatter.Colorize(
-						fmt.Sprintf(
-							"Invalid JSON string provided for OIDC provider configuration: %s",
-							err,
-						),
-						formatter.RedColor,
-					),
-				)
+				util.Fatal(fmt.Sprintf(
+					"Invalid JSON string provided for OIDC provider configuration: %s",
+					err,
+				))
 			}
 		}
 		configureOIDC(

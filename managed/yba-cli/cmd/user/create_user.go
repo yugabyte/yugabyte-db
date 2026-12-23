@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -29,22 +28,20 @@ var createUserCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		emailFlag, err := cmd.Flags().GetString("email")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(emailFlag) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No user email found to create\n", formatter.RedColor))
+			util.Fatal("No user email found to create")
 		}
 
 		passwordFlag, err := cmd.Flags().GetString("password")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(passwordFlag) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No user password found to create\n", formatter.RedColor))
+			util.Fatal("No user password found to create")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -53,55 +50,46 @@ var createUserCmd = &cobra.Command{
 
 		email, err := cmd.Flags().GetString("email")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		password, err := cmd.Flags().GetString("password")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		timezone, err := cmd.Flags().GetString("timezone")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		role, err := cmd.Flags().GetString("role")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		roleResourceDefinitionString, err := cmd.Flags().GetStringArray("role-resource-definition")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		rbacAllow, err := rbacutil.RBACRuntimeConfigurationCheck(
 			authAPI,
 			"User", "Create")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if rbacAllow && !util.IsEmptyString(role) {
-			logrus.Fatalln(
-				formatter.Colorize(
-					"Role cannot be added when yb.rbac.use_new_authz is "+
-						"true since this is a deprecated workflow. "+
-						"Please use role-resource-definition\n",
-					formatter.RedColor))
+			util.Fatal("Role cannot be added when yb.rbac.use_new_authz is " +
+				"true since this is a deprecated workflow. " +
+				"Please use role-resource-definition")
 		} else if rbacAllow && len(roleResourceDefinitionString) == 0 {
-			logrus.Fatalln(
-				formatter.Colorize(
-					"role-resource-definition cannot be empty when yb.rbac.use_new_authz is "+
-						"true.\n",
-					formatter.RedColor))
+			util.Fatal("role-resource-definition cannot be empty when yb.rbac.use_new_authz is " +
+				"true.")
 		}
 
 		if len(roleResourceDefinitionString) == 0 && util.IsEmptyString(role) {
-			logrus.Fatalln(
-				formatter.Colorize(
-					"Either role or role-resource-definition must be specified.\n",
-					formatter.RedColor))
+			util.Fatal("Either role or role-resource-definition must be specified.")
 		}
 
 		resourceRoleDefinition := rbacutil.BuildResourceRoleDefinition(

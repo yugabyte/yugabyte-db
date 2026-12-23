@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -29,12 +28,11 @@ var describeReleaseCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		versionFlag, err := cmd.Flags().GetString("version")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(versionFlag) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No YugabyteDB version found to describe\n", formatter.RedColor))
+			util.Fatal("No YugabyteDB version found to describe")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -44,14 +42,14 @@ var describeReleaseCmd = &cobra.Command{
 
 		version, err := cmd.Flags().GetString("version")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		releasesListRequest := authAPI.ListNewReleases()
 
 		deploymentType, err := cmd.Flags().GetString("deployment-type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(deploymentType) {
 			releasesListRequest = releasesListRequest.DeploymentType(
@@ -73,11 +71,7 @@ var describeReleaseCmd = &cobra.Command{
 		}
 
 		if len(requestedRelease) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No YugabyteDB version: %s found\n", version),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No YugabyteDB version: %s found", version))
 		}
 
 		releaseUUID = requestedRelease[0].GetReleaseUuid()
@@ -103,11 +97,7 @@ var describeReleaseCmd = &cobra.Command{
 		}
 
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No YugabyteDB version: %s found\n", version),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No YugabyteDB version: %s found", version))
 		}
 
 		releaseCtx := formatter.Context{

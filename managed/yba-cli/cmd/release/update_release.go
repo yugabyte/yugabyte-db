@@ -37,7 +37,7 @@ var updateReleaseCmd = &cobra.Command{
 
 		version, err := cmd.Flags().GetString("version")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		releasesListRequest := authAPI.ListNewReleases()
@@ -56,32 +56,24 @@ var updateReleaseCmd = &cobra.Command{
 		}
 
 		if len(requestedReleaseList) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No YugabyteDB version: %s found\n", version),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No YugabyteDB version: %s found", version))
 		}
 
 		requestedRelease := requestedReleaseList[0]
 
 		state, err := cmd.Flags().GetString("state")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(state) {
 			state = strings.ToUpper(state)
 			currentState := requestedRelease.GetState()
 			if state != currentState && !isActiveDisabledToggle(currentState, state) {
-				logrus.Fatal(
-					formatter.Colorize(
-						fmt.Sprintf(
-							"Release state cannot be changed from %s to %s\n",
-							requestedRelease.GetState(),
-							state,
-						),
-						formatter.RedColor,
-					))
+				util.Fatal(fmt.Sprintf(
+					"Release state cannot be changed from %s to %s",
+					requestedRelease.GetState(),
+					state,
+				))
 			}
 			logrus.Debug("Updating state")
 			requestedRelease.SetState(state)
@@ -89,7 +81,7 @@ var updateReleaseCmd = &cobra.Command{
 
 		tag, err := cmd.Flags().GetString("tag")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(tag) {
 			logrus.Debug("Updating tag")
@@ -99,17 +91,13 @@ var updateReleaseCmd = &cobra.Command{
 		if cmd.Flags().Changed("date-msecs") {
 			dateMsecs, err := cmd.Flags().GetInt64("date-msecs")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if dateMsecs < 1000 {
-				logrus.Fatal(
-					formatter.Colorize(
-						fmt.Sprintf(
-							"--date-msecs must be at least 1000 (1 Jan 1970 00:00:01 UTC), got %d\n",
-							dateMsecs,
-						),
-						formatter.RedColor,
-					))
+				util.Fatal(fmt.Sprintf(
+					"--date-msecs must be at least 1000 (1 Jan 1970 00:00:01 UTC), got %d",
+					dateMsecs,
+				))
 			}
 			logrus.Debug("Updating date-msecs")
 			requestedRelease.SetReleaseDateMsecs(dateMsecs)
@@ -117,7 +105,7 @@ var updateReleaseCmd = &cobra.Command{
 
 		notes, err := cmd.Flags().GetString("notes")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(notes) {
 			logrus.Debug("Updating notes")
@@ -134,17 +122,14 @@ var updateReleaseCmd = &cobra.Command{
 
 		rUpdate, err := authAPI.UpdateNewReleaseRest(requestedRelease.GetReleaseUuid(), req)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if !rUpdate.GetSuccess() {
-			logrus.Errorf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"An error occurred while updating YugabyteDB version %s (%s)\n",
-						formatter.Colorize(version, formatter.GreenColor),
-						requestedRelease.GetReleaseUuid()),
-					formatter.RedColor))
+			util.Fatal(fmt.Sprintf(
+				"An error occurred while updating YugabyteDB version %s (%s)",
+				formatter.Colorize(version, formatter.GreenColor),
+				requestedRelease.GetReleaseUuid()))
 
 		}
 

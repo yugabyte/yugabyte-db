@@ -21,14 +21,11 @@ import (
 func CreateTelemetryProviderValidation(cmd *cobra.Command) {
 	configNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if util.IsEmptyString(configNameFlag) {
 		cmd.Help()
-		logrus.Fatalln(
-			formatter.Colorize(
-				"No telemetry provider name found to create\n",
-				formatter.RedColor))
+		util.Fatal("No telemetry provider name found to create")
 	}
 }
 
@@ -41,17 +38,15 @@ func CreateTelemetryProviderUtil(
 
 	telemetryProvider, err := authAPI.CreateTelemetryProviderRest(requestBody, callSite)
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	telemetryProviderUUID := telemetryProvider.GetUuid()
 
 	if util.IsEmptyString(telemetryProviderUUID) {
-		logrus.Fatal(formatter.Colorize(
-			fmt.Sprintf(
-				"An error occurred while adding telemetry provider %s\n",
-				telemetryProviderName),
-			formatter.RedColor))
+		util.Fatal(fmt.Sprintf(
+			"An error occurred while adding telemetry provider %s",
+			telemetryProviderName))
 	}
 
 	logrus.Infof(

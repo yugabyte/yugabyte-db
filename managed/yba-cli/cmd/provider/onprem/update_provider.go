@@ -29,20 +29,19 @@ var updateOnpremProviderCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		providerName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(providerName) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No provider name found to update\n", formatter.RedColor))
+			util.Fatal("No provider name found to update")
 		}
 		if cmd.Flags().Changed("ssh-port") {
 			sshPort, err := cmd.Flags().GetInt("ssh-port")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if _, err := providerutil.SSHPort(sshPort); err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 	},
@@ -51,7 +50,7 @@ var updateOnpremProviderCmd = &cobra.Command{
 
 		providerName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		providerListRequest := authAPI.GetListOfProviders()
@@ -63,11 +62,7 @@ var updateOnpremProviderCmd = &cobra.Command{
 		}
 
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No providers with name: %s found\n", providerName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No providers with name: %s found", providerName))
 		}
 
 		var provider ybaclient.Provider
@@ -80,8 +75,8 @@ var updateOnpremProviderCmd = &cobra.Command{
 
 		if util.IsEmptyString(provider.GetName()) {
 			errMessage := fmt.Sprintf(
-				"No provider %s in cloud type %s.\n", providerName, providerCode)
-			logrus.Fatalf(formatter.Colorize(errMessage, formatter.RedColor))
+				"No provider %s in cloud type %s.", providerName, providerCode)
+			util.Fatal(errMessage)
 		}
 
 		providerRegions := provider.GetRegions()
@@ -91,7 +86,7 @@ var updateOnpremProviderCmd = &cobra.Command{
 
 		newProviderName, err := cmd.Flags().GetString("new-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if len(newProviderName) > 0 {
@@ -104,7 +99,7 @@ var updateOnpremProviderCmd = &cobra.Command{
 
 		ybHomeDir, err := cmd.Flags().GetString("yb-home-dir")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(ybHomeDir) > 0 {
 			logrus.Debug("Updating Yb Home Directory\n")
@@ -115,7 +110,7 @@ var updateOnpremProviderCmd = &cobra.Command{
 			logrus.Debug("Updating use clockbound\n")
 			useClockbound, err := cmd.Flags().GetBool("use-clockbound")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			onpremCloudInfo.SetUseClockbound(useClockbound)
 		}
@@ -131,14 +126,14 @@ var updateOnpremProviderCmd = &cobra.Command{
 			logrus.Debug("Updating airgap install\n")
 			airgapInstall, err := cmd.Flags().GetBool("airgap-install")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			details.SetAirGapInstall(airgapInstall)
 		}
 
 		sshUser, err := cmd.Flags().GetString("ssh-user")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(sshUser) > 0 {
 			logrus.Debug("Updating SSH user\n")
@@ -148,7 +143,7 @@ var updateOnpremProviderCmd = &cobra.Command{
 		if cmd.Flags().Changed("ssh-port") {
 			sshPort, err := cmd.Flags().GetInt("ssh-port")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if details.GetSshPort() != int32(sshPort) {
 				logrus.Debug("Updating SSH port\n")
@@ -160,7 +155,7 @@ var updateOnpremProviderCmd = &cobra.Command{
 			logrus.Debug("Updating passwordless sudo access\n")
 			passwordlessSudoAccess, err := cmd.Flags().GetBool("passwordless-sudo-access")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			details.SetPasswordlessSudoAccess(passwordlessSudoAccess)
 		}
@@ -169,7 +164,7 @@ var updateOnpremProviderCmd = &cobra.Command{
 			logrus.Debug("Updating skip provisioning\n")
 			skipProvisioning, err := cmd.Flags().GetBool("skip-provisioning")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			details.SetSkipProvisioning(skipProvisioning)
 		}
@@ -178,14 +173,14 @@ var updateOnpremProviderCmd = &cobra.Command{
 			logrus.Debug("Updating install node exporter\n")
 			installNodeExporter, err := cmd.Flags().GetBool("install-node-exporter")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			details.SetInstallNodeExporter(installNodeExporter)
 		}
 
 		nodeExporterUser, err := cmd.Flags().GetString("node-exporter-user")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(nodeExporterUser) > 0 {
 			logrus.Debug("Updating Node exporter user\n")
@@ -195,7 +190,7 @@ var updateOnpremProviderCmd = &cobra.Command{
 		if cmd.Flags().Changed("node-exporter-port") {
 			nodeExporterPort, err := cmd.Flags().GetInt("node-exporter-port")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if details.GetNodeExporterPort() != int32(nodeExporterPort) {
 				logrus.Debug("Updating Node exporter port\n")
@@ -205,7 +200,7 @@ var updateOnpremProviderCmd = &cobra.Command{
 
 		ntpServers, err := cmd.Flags().GetStringArray("ntp-servers")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(ntpServers) > 0 {
 			logrus.Debug("Updating NTP servers\n")
@@ -220,33 +215,33 @@ var updateOnpremProviderCmd = &cobra.Command{
 
 		addRegions, err := cmd.Flags().GetStringArray("add-region")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		addZones, err := cmd.Flags().GetStringArray("add-zone")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		editRegions, err := cmd.Flags().GetStringArray("edit-region")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		removeRegions, err := cmd.Flags().GetStringArray("remove-region")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		removeZones, err := cmd.Flags().GetStringArray("remove-zone")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if err := providerutil.ValidateUpdateAddZoneRegions(
 			addRegions, addZones, providerRegions,
 		); err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		providerRegions = removeOnpremRegions(removeRegions, providerRegions)
@@ -255,7 +250,7 @@ var updateOnpremProviderCmd = &cobra.Command{
 
 		providerRegions = addOnpremRegions(addRegions, addZones, providerRegions)
 		if err := providerutil.ValidateZoneRemovalLeavesActiveZone(removeZones, providerRegions); err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		provider.SetRegions(providerRegions)
@@ -476,9 +471,7 @@ func removeOnpremZones(
 ) []ybaclient.AvailabilityZone {
 	if len(removeZones) == 0 {
 		if len(zones) == 0 {
-			logrus.Fatalln(
-				formatter.Colorize("Atleast one zone is required per region.\n",
-					formatter.RedColor))
+			util.Fatal("Atleast one zone is required per region.")
 		}
 		return zones
 	}
@@ -495,9 +488,7 @@ func removeOnpremZones(
 		}
 	}
 	if len(zones) == 0 {
-		logrus.Fatalln(
-			formatter.Colorize("Atleast one zone is required per region.\n",
-				formatter.RedColor))
+		util.Fatal("Atleast one zone is required per region.")
 	}
 	return zones
 }
@@ -509,9 +500,7 @@ func addOnpremZones(
 ) []ybaclient.AvailabilityZone {
 	if len(addZones) == 0 {
 		if len(zones) == 0 {
-			logrus.Fatalln(
-				formatter.Colorize("Atleast one zone is required per region.\n",
-					formatter.RedColor))
+			util.Fatal("Atleast one zone is required per region.")
 		}
 		return zones
 	}
@@ -527,9 +516,7 @@ func addOnpremZones(
 		}
 	}
 	if len(zones) == 0 {
-		logrus.Fatalln(
-			formatter.Colorize("Atleast one zone is required per region.\n",
-				formatter.RedColor))
+		util.Fatal("Atleast one zone is required per region.")
 	}
 
 	return zones

@@ -37,34 +37,31 @@ var setTelemetryConfigCmd = &cobra.Command{
 		viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(universeName) == 0 {
 			cmd.Help()
-			logrus.Fatalln(formatter.Colorize(
-				"No universe name found to set telemetry configuration\n", formatter.RedColor))
+			util.Fatal("No universe name found to set telemetry configuration")
 		}
 		if util.IsEmptyString(readInlineConfigFlag(cmd)) &&
 			util.IsEmptyString(readConfigFilePathFlag(cmd)) {
-			logrus.Fatalln(formatter.Colorize(
-				"No telemetry configuration found to set. Provide telemetry-config or "+
-					"telemetry-config-file-path\n",
-				formatter.RedColor))
+			util.Fatal("No telemetry configuration found to set. Provide telemetry-config or " +
+				"telemetry-config-file-path")
 		}
 		if cmd.Flags().Changed("upgrade-option") {
 			upgradeOption, err := cmd.Flags().GetString("upgrade-option")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if _, err := parseUpgradeOption(upgradeOption); err != nil {
-				logrus.Fatalln(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		authAPI, universe, err := Validations(cmd)
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		universeName := universe.GetName()
@@ -96,7 +93,7 @@ var setTelemetryConfigCmd = &cobra.Command{
 
 		dryRun, err := cmd.Flags().GetBool("dry-run")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		logExporterResolution(requested, resolved)
@@ -125,7 +122,7 @@ var setTelemetryConfigCmd = &cobra.Command{
 				confirmMessage, strings.Join(disabled, ", "))
 		}
 		if err := util.ConfirmCommand(confirmMessage, viper.GetBool("force")); err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		requestBody := ybav2client.ExportTelemetryConfigSpec{
@@ -156,7 +153,7 @@ var setTelemetryConfigCmd = &cobra.Command{
 func readInlineConfigFlag(cmd *cobra.Command) string {
 	value, err := cmd.Flags().GetString("telemetry-config")
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	return value
 }
@@ -164,7 +161,7 @@ func readInlineConfigFlag(cmd *cobra.Command) string {
 func readConfigFilePathFlag(cmd *cobra.Command) string {
 	value, err := cmd.Flags().GetString("telemetry-config-file-path")
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	return value
 }
@@ -177,7 +174,7 @@ func parseTelemetryConfig(cmd *cobra.Command) *ybav2client.TelemetryConfig {
 		filePath := readConfigFilePathFlag(cmd)
 		fileBytes, err := os.ReadFile(filePath)
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		content = string(fileBytes)
 	}
@@ -186,8 +183,7 @@ func parseTelemetryConfig(cmd *cobra.Command) *ybav2client.TelemetryConfig {
 	decoder := json.NewDecoder(strings.NewReader(content))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&config); err != nil {
-		logrus.Fatal(formatter.Colorize(
-			"Error unmarshaling telemetry config: "+err.Error()+"\n", formatter.RedColor))
+		util.Fatal("Error unmarshaling telemetry config: " + err.Error())
 	}
 	return &config
 }
@@ -220,11 +216,11 @@ func buildUpgradeOptions(cmd *cobra.Command) *ybav2client.ExportTelemetryUpgrade
 	}
 	upgradeOption, err := cmd.Flags().GetString("upgrade-option")
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	rolling, err := parseUpgradeOption(upgradeOption)
 	if err != nil {
-		logrus.Fatalln(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	options := ybav2client.ExportTelemetryUpgradeOptions{}
 	options.SetRollingUpgrade(rolling)

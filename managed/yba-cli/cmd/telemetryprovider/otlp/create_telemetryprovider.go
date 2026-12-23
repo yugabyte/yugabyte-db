@@ -7,7 +7,6 @@ package otlp
 import (
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	ybaclient "github.com/yugabyte/platform-go-client"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/telemetryprovider/telemetryproviderutil"
@@ -40,22 +39,22 @@ var createOTLPTelemetryProviderCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		requestBody.SetName(name)
 
 		endpoint, err := cmd.Flags().GetString("endpoint")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(endpoint) {
-			logrus.Fatalf(formatter.Colorize("OTLP Endpoint is required\n", formatter.RedColor))
+			util.Fatal("OTLP Endpoint is required")
 		}
 		config.SetEndpoint(endpoint)
 
 		protocol, err := cmd.Flags().GetString("protocol")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		switch strings.ToLower(protocol) {
 		case "grpc":
@@ -63,14 +62,14 @@ var createOTLPTelemetryProviderCmd = &cobra.Command{
 		case "http":
 			protocol = util.HTTPOTLPProtocol
 		default:
-			logrus.Fatalf(formatter.Colorize("Invalid protocol specified. "+
-				"Allowed values: gRPC, HTTP\n", formatter.RedColor))
+			util.Fatal("Invalid protocol specified. " +
+				"Allowed values: gRPC, HTTP")
 		}
 		config.SetProtocol(protocol)
 
 		authType, err := cmd.Flags().GetString("auth-type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		switch strings.ToLower(authType) {
 		case "none":
@@ -78,19 +77,14 @@ var createOTLPTelemetryProviderCmd = &cobra.Command{
 		case "basic":
 			username, err := cmd.Flags().GetString("username")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			password, err := cmd.Flags().GetString("password")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if util.IsEmptyString(username) || util.IsEmptyString(password) {
-				logrus.Fatalf(
-					formatter.Colorize(
-						"Username and password are required for basic authentication.\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("Username and password are required for basic authentication.")
 			}
 			basicAuth := ybaclient.BasicAuthCredentials{}
 			basicAuth.SetUsername(username)
@@ -100,28 +94,23 @@ var createOTLPTelemetryProviderCmd = &cobra.Command{
 		case "bearertoken", "bearer-token", "bearer":
 			token, err := cmd.Flags().GetString("bearer-token")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if util.IsEmptyString(token) {
-				logrus.Fatalf(
-					formatter.Colorize(
-						"Bearer token is required for bearer token authentication.\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("Bearer token is required for bearer token authentication.")
 			}
 			bearerToken := ybaclient.BearerToken{}
 			bearerToken.SetToken(token)
 			config.SetBearerToken(bearerToken)
 			config.SetAuthType(util.BearerTokenTelemetryAuthType)
 		default:
-			logrus.Fatalf(formatter.Colorize("Invalid auth-type specified. "+
-				"Allowed values: none, basic, bearer-token\n", formatter.RedColor))
+			util.Fatal("Invalid auth-type specified. " +
+				"Allowed values: none, basic, bearer-token")
 		}
 
 		compression, err := cmd.Flags().GetString("compression")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(compression) {
 			switch strings.ToLower(compression) {
@@ -131,38 +120,32 @@ var createOTLPTelemetryProviderCmd = &cobra.Command{
 				util.ZstdCompressionType:
 				config.SetCompression(strings.ToLower(compression))
 			default:
-				logrus.Fatalf(formatter.Colorize("Invalid compression specified. "+
-					"Allowed values: gzip, none, snappy, zstd\n", formatter.RedColor))
+				util.Fatal("Invalid compression specified. " +
+					"Allowed values: gzip, none, snappy, zstd")
 			}
 		}
 
 		timeoutSeconds, err := cmd.Flags().GetInt32("timeout-seconds")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if timeoutSeconds <= 0 {
-			logrus.Fatalf(
-				formatter.Colorize("timeout-seconds must be positive\n", formatter.RedColor))
+			util.Fatal("timeout-seconds must be positive")
 		}
 		config.SetTimeoutSeconds(timeoutSeconds)
 
 		// Per signal endpoint overrides only exist for otlphttp; gRPC is rejected.
 		logsEndpoint, err := cmd.Flags().GetString("logs-endpoint")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		metricsEndpoint, err := cmd.Flags().GetString("metrics-endpoint")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if protocol != util.HTTPOTLPProtocol &&
 			(!util.IsEmptyString(logsEndpoint) || !util.IsEmptyString(metricsEndpoint)) {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"logs-endpoint and metrics-endpoint are allowed only for the HTTP protocol\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("logs-endpoint and metrics-endpoint are allowed only for the HTTP protocol")
 		}
 		if !util.IsEmptyString(logsEndpoint) {
 			config.SetLogsEndpoint(logsEndpoint)
@@ -173,7 +156,7 @@ var createOTLPTelemetryProviderCmd = &cobra.Command{
 
 		headers, err := cmd.Flags().GetStringToString("headers")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(headers) > 0 {
 			config.SetHeaders(headers)
@@ -188,7 +171,7 @@ var createOTLPTelemetryProviderCmd = &cobra.Command{
 
 		tags, err := cmd.Flags().GetStringToString("tags")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		requestBody.SetTags(tags)
 
@@ -221,13 +204,13 @@ func buildRetryConfig(cmd *cobra.Command) *ybaclient.ExporterRetryConfig {
 
 	enabled, err := cmd.Flags().GetBool("retry-enabled")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	retryConfig.SetEnabled(enabled)
 
 	initialInterval, err := cmd.Flags().GetString("retry-initial-interval")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if !util.IsEmptyString(initialInterval) {
 		retryConfig.SetInitialInterval(initialInterval)
@@ -235,7 +218,7 @@ func buildRetryConfig(cmd *cobra.Command) *ybaclient.ExporterRetryConfig {
 
 	maxInterval, err := cmd.Flags().GetString("retry-max-interval")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if !util.IsEmptyString(maxInterval) {
 		retryConfig.SetMaxInterval(maxInterval)
@@ -243,7 +226,7 @@ func buildRetryConfig(cmd *cobra.Command) *ybaclient.ExporterRetryConfig {
 
 	maxElapsedTime, err := cmd.Flags().GetString("retry-max-elapsed-time")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if !util.IsEmptyString(maxElapsedTime) {
 		retryConfig.SetMaxElapsedTime(maxElapsedTime)

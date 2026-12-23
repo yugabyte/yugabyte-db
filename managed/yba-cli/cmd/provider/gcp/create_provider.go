@@ -32,12 +32,11 @@ var createGCPProviderCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		providerNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !(len(providerNameFlag) > 0) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No provider name found to create\n", formatter.RedColor))
+			util.Fatal("No provider name found to create")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -45,12 +44,12 @@ var createGCPProviderCmd = &cobra.Command{
 
 		providerName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		allowed, version, err := authAPI.NewProviderYBAVersionCheck()
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		providerCode := util.GCPProviderType
@@ -59,24 +58,24 @@ var createGCPProviderCmd = &cobra.Command{
 
 		useHostCredentials, err := cmd.Flags().GetBool("use-host-credentials")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if !useHostCredentials {
 			credentialsFilePath, err := cmd.Flags().GetString("credentials")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			var gcpCreds string
 			if len(credentialsFilePath) == 0 {
 				gcpCreds, err = util.GcpGetCredentialsAsString()
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 			} else {
 				gcpCreds, err = util.GcpGetCredentialsAsStringFromFilePath(credentialsFilePath)
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 
 			}
@@ -87,7 +86,7 @@ var createGCPProviderCmd = &cobra.Command{
 
 		ybFirewallTags, err := cmd.Flags().GetString("yb-firewall-tags")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(ybFirewallTags) > 0 {
 			gcpCloudInfo.SetYbFirewallTags(ybFirewallTags)
@@ -95,25 +94,25 @@ var createGCPProviderCmd = &cobra.Command{
 
 		network, err := cmd.Flags().GetString("network")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		createVpc, err := cmd.Flags().GetBool("create-vpc")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if createVpc {
 			gcpCloudInfo.SetUseHostVPC(false)
 			if len(network) > 0 {
 				gcpCloudInfo.SetDestVpcId(network)
 			} else {
-				errMessage := "Network required if create-vpc is set\n"
-				logrus.Fatalf(formatter.Colorize(errMessage, formatter.RedColor))
+				errMessage := "Network required if create-vpc is set"
+				util.Fatal(errMessage)
 			}
 		} else {
 			useHostVpc, err := cmd.Flags().GetBool("use-host-vpc")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			// useHostVPC is true when we specify existing VPC and Use VPC from YBA
 			// Difference is providing the network value
@@ -123,15 +122,15 @@ var createGCPProviderCmd = &cobra.Command{
 				if len(network) > 0 {
 					gcpCloudInfo.SetDestVpcId(network)
 				} else {
-					errMessage := "Network required if use-host-vpc is not set\n"
-					logrus.Fatalf(formatter.Colorize(errMessage, formatter.RedColor))
+					errMessage := "Network required if use-host-vpc is not set"
+					util.Fatal(errMessage)
 				}
 			}
 		}
 
 		projectID, err := cmd.Flags().GetString("project-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(projectID) > 0 {
 			gcpCloudInfo.SetGceProject(projectID)
@@ -139,7 +138,7 @@ var createGCPProviderCmd = &cobra.Command{
 
 		hostProjectID, err := cmd.Flags().GetString("shared-vpc-project-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(hostProjectID) > 0 {
 			gcpCloudInfo.SetSharedVPCProject(hostProjectID)
@@ -147,41 +146,41 @@ var createGCPProviderCmd = &cobra.Command{
 
 		airgapInstall, err := cmd.Flags().GetBool("airgap-install")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		ntpServers, err := cmd.Flags().GetStringArray("ntp-servers")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		keyPairName, err := cmd.Flags().GetString("custom-ssh-keypair-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		filePath, err := cmd.Flags().GetString("custom-ssh-keypair-file-path")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		var sshFileContent string
 		if len(filePath) > 0 {
 			sshFileContentByte, err := os.ReadFile(filePath)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			sshFileContent = string(sshFileContentByte)
 		}
 
 		regions, err := cmd.Flags().GetStringArray("region")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		imageBundles, err := cmd.Flags().GetStringArray("image-bundle")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		requestBody := ybaclient.Provider{
@@ -299,16 +298,12 @@ func init() {
 func buildGCPRegions(regionStrings []string, allowed bool, version string) (
 	res []ybaclient.Region) {
 	if len(regionStrings) == 0 {
-		logrus.Fatalln(
-			formatter.Colorize("Atleast one region is required per provider.\n",
-				formatter.RedColor))
+		util.Fatal("Atleast one region is required per provider.")
 	}
 	for _, regionString := range regionStrings {
 		region := providerutil.BuildRegionMapFromString(regionString, "")
 		if _, ok := region["shared-subnet"]; !ok {
-			logrus.Fatalln(
-				formatter.Colorize("Subnet ID not specified in region.\n",
-					formatter.RedColor))
+			util.Fatal("Subnet ID not specified in region.")
 		}
 
 		zones := buildGCPZones(region["shared-subnet"])
@@ -340,9 +335,7 @@ func buildGCPZones(sharedSubnet string) (res []ybaclient.AvailabilityZone) {
 	}
 	res = append(res, z)
 	if len(res) == 0 {
-		logrus.Fatalln(
-			formatter.Colorize("Atleast one zone is required per region.\n",
-				formatter.RedColor))
+		util.Fatal("Atleast one zone is required per region.")
 	}
 	return res
 }
@@ -355,21 +348,16 @@ func buildGCPImageBundles(imageBundles []string) []ybaclient.ImageBundle {
 		bundle = providerutil.DefaultImageBundleValues(bundle)
 
 		if _, ok := bundle["ssh-user"]; !ok {
-			logrus.Fatalln(
-				formatter.Colorize(
-					"SSH User not specified in image bundle.\n",
-					formatter.RedColor))
+			util.Fatal("SSH User not specified in image bundle.")
 		}
 
 		if _, ok := bundle["machine-image"]; !ok {
-			logrus.Fatalln(
-				formatter.Colorize("Machine Image not specified in image bundle.\n",
-					formatter.RedColor))
+			util.Fatal("Machine Image not specified in image bundle.")
 		}
 
 		sshPort, err := providerutil.ImageBundleSSHPort(bundle)
 		if err != nil {
-			logrus.Fatalln(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		defaultBundle, err := strconv.ParseBool(bundle["default"])

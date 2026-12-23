@@ -25,13 +25,11 @@ var listBackupsCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		configUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(configUUID) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No config UUID found to list backups\n",
-					formatter.RedColor))
+			util.Fatal("No config UUID found to list backups")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -39,7 +37,7 @@ var listBackupsCmd = &cobra.Command{
 
 		configUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		backups, response, err := authAPI.ListHABackups(configUUID).Execute()
@@ -55,7 +53,7 @@ var listBackupsCmd = &cobra.Command{
 		if viper.GetString("output") == "json" {
 			output, err := json.Marshal(backups)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			os.Stdout.Write(output)
 			os.Stdout.Write([]byte("\n"))

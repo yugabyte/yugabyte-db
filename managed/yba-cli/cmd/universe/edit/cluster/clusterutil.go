@@ -5,6 +5,7 @@
 package cluster
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -33,21 +34,21 @@ func editClusterUtil(
 	error) {
 	authAPI, universe, err := universeutil.Validations(cmd, util.EditOperation)
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	universeUUID := universe.GetUniverseUUID()
 	universeName := universe.GetName()
 	universeDetails := universe.GetUniverseDetails()
 	clusters := universeDetails.GetClusters()
 	if len(clusters) < 1 {
-		err := fmt.Errorf(
+		err := errors.New(
 			"No clusters found in universe " + universeName + " (" + universeUUID + ")")
 		return nil, ybaclient.UniverseResp{}, ybaclient.UniverseConfigureTaskParams{}, err
 	}
 
 	if strings.Compare(clusterType, util.ReadReplicaCluster) == 0 {
 		if len(clusters) < 2 {
-			err := fmt.Errorf(
+			err := errors.New(
 				"No read replica clusters found in universe " +
 					universeName + " (" + universeUUID +
 					"). Use command \"yba edit-cluster primary\" to edit primary cluster.")
@@ -57,7 +58,7 @@ func editClusterUtil(
 
 	cluster, clusterIndex := util.FindClusterByType(clusters, clusterType)
 	if clusterIndex < 0 {
-		err := fmt.Errorf(
+		err := errors.New(
 			"No cluster found with type " + clusterType + " in universe " +
 				universeName + " (" + universeUUID + ")")
 		return nil, ybaclient.UniverseResp{}, ybaclient.UniverseConfigureTaskParams{}, err
@@ -453,7 +454,7 @@ func waitForEditClusterTask(
 				formatter.Colorize(universeName, formatter.GreenColor), universeUUID))
 			err = authAPI.WaitForTask(taskUUID, msg)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		logrus.Infof("The universe %s (%s) cluster has been edited\n",

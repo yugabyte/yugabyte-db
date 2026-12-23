@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -28,12 +27,11 @@ var describeKeyInfoCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		keyInfoNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(keyInfoNameFlag) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No key name found to describe\n", formatter.RedColor))
+			util.Fatal("No key name found to describe")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -46,7 +44,7 @@ var describeKeyInfoCmd = &cobra.Command{
 
 		keyInfoName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		keyInfos := make([]ybaclient.ConfKeyInfo, 0)
@@ -66,11 +64,7 @@ var describeKeyInfoCmd = &cobra.Command{
 		}
 
 		if len(keyInfos) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No key infos with name: %s found\n", keyInfoName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No key infos with name: %s found", keyInfoName))
 		}
 
 		keyInfoCtx := formatter.Context{

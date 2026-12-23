@@ -28,14 +28,11 @@ var updateAZStorageConfigurationCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		storageNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(storageNameFlag) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No storage configuration name found to update\n",
-					formatter.RedColor))
+			util.Fatal("No storage configuration name found to update")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -63,7 +60,7 @@ var updateAZStorageConfigurationCmd = &cobra.Command{
 		// filter by name and/or by storage-configurations code
 		storageName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if storageName != "" {
 			storageConfigsName := make([]ybaclient.CustomerConfigUI, 0)
@@ -78,12 +75,8 @@ var updateAZStorageConfigurationCmd = &cobra.Command{
 		r = storageConfigs
 
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No storage configurations with name: %s found\n",
-						storageName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No storage configurations with name: %s found",
+				storageName))
 		}
 
 		var storageConfig ybaclient.CustomerConfigUI
@@ -97,7 +90,7 @@ var updateAZStorageConfigurationCmd = &cobra.Command{
 
 		newStorageName, err := cmd.Flags().GetString("new-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(newStorageName) > 0 {
 			storageName = newStorageName
@@ -106,22 +99,22 @@ var updateAZStorageConfigurationCmd = &cobra.Command{
 		if strings.Compare(storageConfig.GetName(), storageCode) != 0 {
 			err := fmt.Sprintf("Incorrect command to edit selected storage configuration."+
 				" Use %s command.", strings.ToLower(storageConfig.GetName()))
-			logrus.Fatalf(formatter.Colorize(err+"\n", formatter.RedColor))
+			util.Fatal(err)
 		}
 
 		data := storageConfig.GetData()
 
 		sasToken, err := cmd.Flags().GetString("sas-token")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		updateCreds, err := cmd.Flags().GetBool("update-credentials")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		err = applyAzureSASToken(data, sasToken, cmd.Flags().Changed("sas-token"), updateCreds)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		requestBody := ybaclient.CustomerConfig{

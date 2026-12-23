@@ -28,12 +28,8 @@ var UpdateGroupCmd = &cobra.Command{
 		rolesToRemove := util.MaybeGetFlagStringSlice(cmd, "remove-roles")
 		if len(roleResourceDefinitions) == 0 && len(roleResuorceDefinitionsToAdd) == 0 &&
 			len(rolesToRemove) == 0 {
-			logrus.Fatalln(
-				formatter.Colorize(
-					"At least one of --role-resource-definition, --add-role-resource-definition or --remove-roles must be provided.",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("At least one of --role-resource-definition, " +
+				"--add-role-resource-definition or --remove-roles must be provided.")
 		}
 		if len(roleResourceDefinitions) > 0 &&
 			(len(roleResuorceDefinitionsToAdd) > 0 || len(rolesToRemove) > 0) {

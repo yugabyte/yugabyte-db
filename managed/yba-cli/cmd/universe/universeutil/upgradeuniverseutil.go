@@ -49,7 +49,7 @@ func WaitForUpgradeUniverseTask(
 				formatter.Colorize(universeName, formatter.GreenColor), universeUUID))
 			err = authAPI.WaitForTask(taskUUID, msg)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		logrus.Infof("The universe %s (%s) has been upgraded\n",
@@ -92,7 +92,7 @@ func Validations(cmd *cobra.Command, operation string) (
 	}
 	universeName, err := cmd.Flags().GetString(universeNameFlag)
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	universeListRequest := authAPI.ListUniverses()
@@ -100,14 +100,13 @@ func Validations(cmd *cobra.Command, operation string) (
 
 	r, response, err := universeListRequest.Execute()
 	if err != nil {
-		errMessage := util.ErrorFromHTTPResponse(
+		util.FatalHTTPError(
 			response, err,
 			"Universe",
 			fmt.Sprintf("%s - List Universes", operation))
-		logrus.Fatalf(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
 	}
 	if len(r) < 1 {
-		err := fmt.Errorf("No universes with name: %s found\n", universeName)
+		err := fmt.Errorf("No universes with name: %s found", universeName)
 		return nil, ybaclient.UniverseResp{}, err
 	}
 	return authAPI, r[0], nil
@@ -120,9 +119,7 @@ func FetchMasterGFlags(masterGFlagsString string) map[string]string {
 		for _, masterGFlagPair := range strings.Split(masterGFlagsString, ",") {
 			kvp := strings.Split(masterGFlagPair, "=")
 			if len(kvp) != 2 {
-				logrus.Fatalln(
-					formatter.Colorize("Incorrect format in master gflag.\n",
-						formatter.RedColor))
+				util.Fatal("Incorrect format in master gflag.")
 			}
 			masterGFlags[kvp[0]] = kvp[1]
 		}
@@ -142,9 +139,7 @@ func FetchTServerGFlags(
 			for _, tserverGFlagPair := range strings.Split(tserverGFlagsString, ",") {
 				kvp := strings.Split(tserverGFlagPair, "=")
 				if len(kvp) != 2 {
-					logrus.Fatalln(
-						formatter.Colorize("Incorrect format in tserver gflag.\n",
-							formatter.RedColor))
+					util.Fatal("Incorrect format in tserver gflag.")
 				}
 				tserverGFlags[kvp[0]] = kvp[1]
 			}
@@ -171,8 +166,7 @@ func ProcessGFlagsJSONString(jsonData string, serverType string) map[string]stri
 	// Parse the JSON input into a map
 	var singleMap map[string]string
 	if err := json.Unmarshal([]byte(jsonData), &singleMap); err != nil {
-		logrus.Fatalf(formatter.Colorize(
-			fmt.Sprintln("Error parsing JSON:", err), formatter.RedColor))
+		util.Fatal(fmt.Sprintf("Error parsing JSON: %v", err))
 	}
 	logrus.Debug(serverType+" GFlags from JSON string: ", singleMap)
 	return singleMap
@@ -183,8 +177,7 @@ func ProcessGFlagsYAMLString(yamlData string, serverType string) map[string]stri
 	// Parse the YAML input into a map
 	var singleMap map[string]string
 	if err := yaml.Unmarshal([]byte(yamlData), &singleMap); err != nil {
-		logrus.Fatalf(formatter.Colorize(
-			fmt.Sprintln("Error parsing YAML:", err), formatter.RedColor))
+		util.Fatal(fmt.Sprintf("Error parsing YAML: %v", err))
 	}
 	logrus.Debug(serverType+" GFlags from YAML string: ", singleMap)
 	return singleMap
@@ -210,8 +203,7 @@ func ProcessTServerGFlagsFromConfig(input map[string]interface{}) map[string]map
 	data := make(map[string]map[string]string, 0)
 	for k, v := range input {
 		if reflect.TypeOf(v).Kind() != reflect.Map {
-			logrus.Fatalf(formatter.Colorize(
-				fmt.Sprintf("Invalid map entry for tserver key %s\n", k), formatter.RedColor))
+			util.Fatal(fmt.Sprintf("Invalid map entry for tserver key %s", k))
 		}
 		data[k] = *util.StringMap(v.(map[string]interface{}))
 	}
@@ -461,11 +453,7 @@ func MustFindPrimaryCluster(
 ) (ybaclient.Cluster, int) {
 	cluster, idx := util.FindClusterByType(clusters, util.PrimaryClusterType)
 	if idx < 0 {
-		logrus.Fatal(
-			formatter.Colorize(
-				"No primary cluster found in universe "+universeName+" ("+universeUUID+")\n",
-				formatter.RedColor),
-		)
+		util.Fatal("No primary cluster found in universe " + universeName + " (" + universeUUID + ")")
 	}
 	return cluster, idx
 }
@@ -497,11 +485,11 @@ func RollMaxBatchSizeFromFlags(
 	}
 	primaryBatchSize, err := cmd.Flags().GetInt32("primary-batch-size")
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	readReplicaBatchSize, err := cmd.Flags().GetInt32("read-replica-batch-size")
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	return &ybaclient.RollMaxBatchSize{
 		PrimaryBatchSize:     &primaryBatchSize,

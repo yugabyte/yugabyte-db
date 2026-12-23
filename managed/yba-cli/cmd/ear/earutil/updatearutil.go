@@ -44,7 +44,7 @@ func UpdateEARConfig(
 				formatter.Colorize(earName, formatter.GreenColor), earUUID))
 			err := authAPI.WaitForTask(taskUUID, msg)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 		logrus.Infof("The encryption at rest configuration %s (%s) has been updated\n",
@@ -53,7 +53,7 @@ func UpdateEARConfig(
 		kmsConfigsList, err := authAPI.GetListOfKMSConfigs(
 			"EAR", "Update - Get KMS Configurations")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		kmsConfigs := KMSConfigNameAndCodeFilter(earName, earCode, kmsConfigsList)
@@ -93,7 +93,7 @@ func GetEARConfig(
 	for _, kmsConfig := range kmsConfigsMap {
 		k, err := util.ConvertToKMSConfig(kmsConfig)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if strings.Compare(k.Name, earName) == 0 {
 			if earCode != "" {
@@ -107,15 +107,11 @@ func GetEARConfig(
 		}
 	}
 	if len(r) < 1 {
-		logrus.Fatalf(
-			formatter.Colorize(
-				fmt.Sprintf(
-					"No encryption at rest configurations with name: %s and code %s found\n",
-					earName,
-					earCode,
-				),
-				formatter.RedColor,
-			))
+		util.Fatal(fmt.Sprintf(
+			"No encryption at rest configurations with name: %s and code %s found",
+			earName,
+			earCode,
+		))
 	}
 	return r[0], nil
 }

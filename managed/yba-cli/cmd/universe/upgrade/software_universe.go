@@ -49,51 +49,41 @@ var upgradeSoftwareCmd = &cobra.Command{
 		viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(universeName) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No universe name found to upgrade\n", formatter.RedColor))
+			util.Fatal("No universe name found to upgrade")
 		}
 
 		ybdbVersion, err := cmd.Flags().GetString("yb-db-version")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(ybdbVersion) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No YugabyteDB software version found to upgrade\n",
-					formatter.RedColor,
-				))
+			util.Fatal("No YugabyteDB software version found to upgrade")
 		}
 
 		// universeutil.Validations before software upgrade operation
 		skipValidations, err := cmd.Flags().GetBool("skip-validations")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !skipValidations {
 			_, universe, err := universeutil.Validations(cmd, util.UpgradeOperation)
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 
 			isValidVersion, err := util.IsYBVersion(ybdbVersion)
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if !isValidVersion {
-				logrus.Fatal(
-					formatter.Colorize(
-						fmt.Sprintf(
-							"%s is not a valid Yugbayte version string\n",
-							ybdbVersion),
-						formatter.RedColor,
-					),
-				)
+				util.Fatal(fmt.Sprintf(
+					"%s is not a valid Yugbayte version string",
+					ybdbVersion))
 			}
 
 			universeDetails := universe.GetUniverseDetails()
@@ -110,7 +100,7 @@ var upgradeSoftwareCmd = &cobra.Command{
 					util.UniverseType, universeName, oldYBDBVersion, ybdbVersion),
 				viper.GetBool("force"))
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			return
 		}
@@ -119,30 +109,26 @@ var upgradeSoftwareCmd = &cobra.Command{
 				util.UniverseType, universeName, ybdbVersion),
 			viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		authAPI, universe, err := universeutil.Validations(cmd, util.UpgradeOperation)
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		ybdbVersion, err := cmd.Flags().GetString("yb-db-version")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		universeName := universe.GetName()
 		universeUUID := universe.GetUniverseUUID()
 		universeDetails := universe.GetUniverseDetails()
 		clusters := universeDetails.GetClusters()
 		if len(clusters) < 1 {
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No clusters found in universe "+
-						universeName+" ("+universeUUID+")\n",
-					formatter.RedColor),
-			)
+			util.Fatal("No clusters found in universe " +
+				universeName + " (" + universeUUID + ")")
 		}
 		var oldYBDBVersion string
 		primaryCluster, _ := universeutil.MustFindPrimaryCluster(
@@ -151,22 +137,22 @@ var upgradeSoftwareCmd = &cobra.Command{
 		oldYBDBVersion = userIntent.GetYbSoftwareVersion()
 		upgradeOption, err := cmd.Flags().GetString("upgrade-option")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		upgradeSysCatalog, err := cmd.Flags().GetBool("upgrade-system-catalog")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		masterDelay, err := cmd.Flags().GetInt32("delay-between-master-servers")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		tserverDelay, err := cmd.Flags().GetInt32("delay-between-tservers")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		req := ybaclient.SoftwareUpgradeParams{
@@ -183,7 +169,7 @@ var upgradeSoftwareCmd = &cobra.Command{
 		if cmd.Flags().Lookup("allow-rollback") != nil {
 			allowRollback, err = cmd.Flags().GetBool("allow-rollback")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 

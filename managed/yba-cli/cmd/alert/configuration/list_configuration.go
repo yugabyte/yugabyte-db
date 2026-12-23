@@ -43,7 +43,7 @@ var listConfigurationAlertCmd = &cobra.Command{
 
 		targetUUIDs, err := cmd.Flags().GetString("target-uuids")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(targetUUIDs) {
 			alertConfigurationTarget.SetUuids(strings.Split(targetUUIDs, ","))
@@ -57,7 +57,7 @@ var listConfigurationAlertCmd = &cobra.Command{
 
 		targetType, err := cmd.Flags().GetString("target-type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(targetType) {
 			alertConfigurationAPIFilter.SetTargetType(strings.ToUpper(targetType))
@@ -72,13 +72,13 @@ var listConfigurationAlertCmd = &cobra.Command{
 
 		active, err := cmd.Flags().GetBool("active")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		alertConfigurationAPIFilter.SetActive(active)
 
 		destinationType, err := cmd.Flags().GetString("destination-type")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(destinationType) {
 			switch destinationType {
@@ -89,14 +89,14 @@ var listConfigurationAlertCmd = &cobra.Command{
 			case "selected":
 				destinationType = util.SelectedDestinationAlertConfigurationDestinationType
 			default:
-				logrus.Fatalf(formatter.Colorize("Invalid destination type\n", formatter.RedColor))
+				util.Fatal("Invalid destination type")
 			}
 			alertConfigurationAPIFilter.SetDestinationType(destinationType)
 		}
 
 		destinationName, err := cmd.Flags().GetString("destination")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(destinationName) {
 			rList, response, err := authAPI.ListAlertDestinations().Execute()
@@ -111,21 +111,16 @@ var listConfigurationAlertCmd = &cobra.Command{
 				}
 			}
 			if len(destinationUUID) == 0 {
-				logrus.Fatalf(
-					formatter.Colorize(
-						"No destination found with name: "+destinationName+"\n",
-						formatter.RedColor))
+				util.Fatal("No destination found with name: " + destinationName)
 			}
 			alertConfigurationAPIFilter.SetDestinationUuid(destinationUUID)
 		} else if destinationType == util.SelectedDestinationAlertConfigurationDestinationType {
-			logrus.Fatalf(
-				formatter.Colorize("Destination name is required for \"selected\" destination type.\n",
-					formatter.RedColor))
+			util.Fatal("Destination name is required for \"selected\" destination type.")
 		}
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(name) {
 			alertConfigurationAPIFilter.SetName(name)
@@ -133,7 +128,7 @@ var listConfigurationAlertCmd = &cobra.Command{
 
 		severity, err := cmd.Flags().GetString("severity")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(severity) {
 			alertConfigurationAPIFilter.SetSeverity(strings.ToUpper(severity))
@@ -141,7 +136,7 @@ var listConfigurationAlertCmd = &cobra.Command{
 
 		template, err := cmd.Flags().GetString("template")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(template) {
 			alertConfigurationAPIFilter.SetTemplate(template)
@@ -149,7 +144,7 @@ var listConfigurationAlertCmd = &cobra.Command{
 
 		uuids, err := cmd.Flags().GetString("uuids")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(uuids) {
 			alertConfigurationAPIFilter.SetUuids(strings.Split(uuids, ","))
@@ -157,7 +152,7 @@ var listConfigurationAlertCmd = &cobra.Command{
 
 		sort, err := cmd.Flags().GetString("sorting-field")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		switch sort {
@@ -182,9 +177,7 @@ var listConfigurationAlertCmd = &cobra.Command{
 		case "alert-count":
 			sort = "alertCount"
 		default:
-			logrus.Fatalf(
-				formatter.Colorize("Invalid sorting field: "+sort+"\n", formatter.RedColor),
-			)
+			util.Fatal("Invalid sorting field: " + sort)
 		}
 
 		alertCtx := formatter.Context{
@@ -198,7 +191,7 @@ var listConfigurationAlertCmd = &cobra.Command{
 
 		alertAPIDirection, err := cmd.Flags().GetString("direction")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		alertAPIQuery := ybaclient.AlertConfigurationPagedApiQuery{
@@ -251,7 +244,7 @@ var listConfigurationAlertCmd = &cobra.Command{
 				"List more entries",
 				viper.GetBool("force"))
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 
 			offset += int32(len(r.GetEntities()))

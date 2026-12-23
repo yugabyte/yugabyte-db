@@ -33,7 +33,7 @@ var listRoleBindingCmd = &cobra.Command{
 
 		email, err := cmd.Flags().GetString("email")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		userUUID := ""
@@ -56,7 +56,7 @@ var listRoleBindingCmd = &cobra.Command{
 		}
 		rList, err := authAPI.ListRoleBindingRest(userUUID, "RBAC: Role Bindings", "List")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		r := make([]ybaclient.RoleBinding, 0)

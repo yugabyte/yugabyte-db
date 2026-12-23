@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -28,12 +27,11 @@ var describeXClusterCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		uuid, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(uuid) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No xcluster uuid found to describe\n", formatter.RedColor))
+			util.Fatal("No xcluster uuid found to describe")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -41,7 +39,7 @@ var describeXClusterCmd = &cobra.Command{
 
 		uuid, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		rXCluster, response, err := authAPI.GetXClusterConfig(uuid).Execute()
@@ -91,11 +89,7 @@ var describeXClusterCmd = &cobra.Command{
 		}
 
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No xclusters with uuid: %s found\n", uuid),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No xclusters with uuid: %s found", uuid))
 		}
 
 		xclusterCtx := formatter.Context{

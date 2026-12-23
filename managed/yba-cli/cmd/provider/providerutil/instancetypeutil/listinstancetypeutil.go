@@ -34,7 +34,7 @@ func ListInstanceTypeUtil(
 
 	providerName, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	providerListRequest := authAPI.GetListOfProviders().ProviderCode(providerType)
 
@@ -46,11 +46,10 @@ func ListInstanceTypeUtil(
 		util.FatalHTTPError(response, err, callSite, "List - Get Provider")
 	}
 	if len(r) < 1 {
-		logrus.Fatalf(
-			"No %s providers with name: %s found\n",
+		util.Fatal(fmt.Sprintf("No %s providers with name: %s found",
 			providerTypeInMessage,
 			providerName,
-		)
+		))
 	}
 
 	providerUUID := r[0].GetUuid()
@@ -62,9 +61,9 @@ func ListInstanceTypeUtil(
 
 	if len(rList) < 1 {
 		if util.IsOutputType(formatter.TableFormatKey) {
-			logrus.Infoln("No instance types found\n")
+			logrus.Info("No instance types found\n")
 		} else {
-			logrus.Infoln("[]\n")
+			logrus.Info("[]\n")
 		}
 		return
 	}

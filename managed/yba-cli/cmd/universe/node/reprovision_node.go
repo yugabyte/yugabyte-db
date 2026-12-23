@@ -5,10 +5,8 @@
 package node
 
 import (
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 // reprovisionNodeCmd represents the universe command
@@ -21,24 +19,20 @@ var reprovisionNodeCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(universeName) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No universe name found to reprovision node"+
-					"\n", formatter.RedColor))
+			util.Fatal("No universe name found to reprovision node")
 		}
 		nodeName, err := cmd.Flags().GetString("node-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if util.IsEmptyString(nodeName) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No node name found to reprovision"+
-					"\n", formatter.RedColor))
+			util.Fatal("No node name found to reprovision")
 		}
 
 	},

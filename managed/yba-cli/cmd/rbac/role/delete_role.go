@@ -29,18 +29,17 @@ var deleteRoleCmd = &cobra.Command{
 		viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 		roleName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(roleName) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No role name found to delete\n", formatter.RedColor))
+			util.Fatal("No role name found to delete")
 		}
 		err = util.ConfirmCommand(
 			fmt.Sprintf("Are you sure you want to delete %s: %s", "role", roleName),
 			viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -50,7 +49,7 @@ var deleteRoleCmd = &cobra.Command{
 
 		roleName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		roleListRequest := authAPI.ListRoles()
 
@@ -62,7 +61,7 @@ var deleteRoleCmd = &cobra.Command{
 		r := make([]ybaclient.Role, 0)
 
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(roleName) {
 			for _, p := range rList {
@@ -75,11 +74,7 @@ var deleteRoleCmd = &cobra.Command{
 		}
 
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No roles with name: %s found\n", roleName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No roles with name: %s found", roleName))
 		}
 
 		var roleUUID string
@@ -101,12 +96,9 @@ var deleteRoleCmd = &cobra.Command{
 
 			logrus.Infoln(msg + "\n")
 		} else {
-			logrus.Errorf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"An error occurred while removing configuration %s (%s)\n",
-						roleName, roleUUID),
-					formatter.RedColor))
+			util.Fatal(fmt.Sprintf(
+				"An error occurred while removing configuration %s (%s)",
+				roleName, roleUUID))
 		}
 	},
 }

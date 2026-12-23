@@ -162,7 +162,7 @@ func Execute(version string) {
 	if err := rootCmd.Execute(); err != nil {
 		// Set log level and formatter for this error
 		log.SetLogLevel(viper.GetString("logLevel"), viper.GetBool("debug"))
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 }
 
@@ -197,18 +197,15 @@ func initConfig() {
 			viper.SetDefault("output", formatter.TableFormatKey)
 			viper.SetDefault("logLevel", "info")
 			viper.SetDefault("debug", false)
-			logrus.Fatalf("%s",
-				formatter.Colorize(
-					"Provided configuration directory does not exist: "+cfgDirectory, formatter.RedColor,
-				))
+			util.Fatal("Provided configuration directory does not exist: " + cfgDirectory)
 		}
 	} else {
 		// Find home directory.
 		home, err := os.UserHomeDir()
-		cobra.CheckErr(err)
+		util.FatalErr(err)
 		homeDir, err := os.Stat(home)
 		if err != nil {
-			cobra.CheckErr(err)
+			util.FatalErr(err)
 		}
 		homePerms := homeDir.Mode().Perm()
 		os.Mkdir(home+"/.yba-cli", homePerms)

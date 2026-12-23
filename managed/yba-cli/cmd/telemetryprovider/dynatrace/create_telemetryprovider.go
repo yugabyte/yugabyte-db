@@ -5,12 +5,10 @@
 package dynatrace
 
 import (
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/telemetryprovider/telemetryproviderutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 // createDynatraceTelemetryProviderCmd represents the telemetryprovider command
@@ -36,28 +34,25 @@ var createDynatraceTelemetryProviderCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		requestBody.SetName(name)
 
 		endpoint, err := cmd.Flags().GetString("endpoint")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(endpoint) {
-			logrus.Fatalf(
-				formatter.Colorize("Dynatrace Endpoint is required\n", formatter.RedColor),
-			)
+			util.Fatal("Dynatrace Endpoint is required")
 		}
 		config.SetEndpoint(endpoint)
 
 		apiToken, err := cmd.Flags().GetString("api-token")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(apiToken) {
-			logrus.Fatalf(
-				formatter.Colorize("Dynatrace API Token is required\n", formatter.RedColor))
+			util.Fatal("Dynatrace API Token is required")
 		}
 		config.SetApiToken(apiToken)
 
@@ -65,7 +60,7 @@ var createDynatraceTelemetryProviderCmd = &cobra.Command{
 
 		tags, err := cmd.Flags().GetStringToString("tags")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		requestBody.SetTags(tags)
 

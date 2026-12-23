@@ -40,7 +40,7 @@ func AddInstanceTypeUtil(
 
 	providerName, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	instancetype.ProviderName = providerName
@@ -53,63 +53,57 @@ func AddInstanceTypeUtil(
 		util.FatalHTTPError(response, err, callSite, "Add - Get Provider")
 	}
 	if len(r) < 1 {
-		logrus.Fatalf(
-			formatter.Colorize(
-				fmt.Sprintf(
-					"No %s providers with name: %s found\n",
-					providerTypeInMessage,
-					providerName,
-				),
-				formatter.RedColor,
-			))
+		util.Fatal(fmt.Sprintf(
+			"No %s providers with name: %s found",
+			providerTypeInMessage,
+			providerName,
+		))
 	}
 
 	providerUUID := r[0].GetUuid()
 
 	instanceTypeName, err := cmd.Flags().GetString("instance-type-name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	memSize, err := cmd.Flags().GetFloat64("mem-size")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	numCores, err := cmd.Flags().GetFloat64("num-cores")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	tenancy, err := cmd.Flags().GetString("tenancy")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	architecture := ""
 	if strings.EqualFold(providerType, util.AWSProviderType) {
 		architecture, err = cmd.Flags().GetString("arch")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		architecture = strings.ToLower(architecture)
 	}
 	volume, err := cmd.Flags().GetStringArray("volume")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	existing, cloudCodes, err := lookupInstanceType(
 		authAPI, providerUUID, providerType, instanceTypeName, callSite)
 	if err != nil {
-		logrus.Fatalln(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if existing != nil && len(cloudCodes) > 0 {
-		logrus.Fatalln(formatter.Colorize(
-			fmt.Sprintf("Instance type %s maps to cloud instance types %s, which yba-cli "+
-				"cannot keep when it updates the type.\n",
-				instanceTypeName, strings.Join(cloudCodes, ", ")),
-			formatter.RedColor))
+		util.Fatal(fmt.Sprintf("Instance type %s maps to cloud instance types %s, which yba-cli "+
+			"cannot keep when it updates the type.\n",
+			instanceTypeName, strings.Join(cloudCodes, ", ")))
 	}
 
 	requestBody, err := buildInstanceTypeRequest(
@@ -127,7 +121,7 @@ func AddInstanceTypeUtil(
 		cmd.Flags().Changed,
 	)
 	if err != nil {
-		logrus.Fatalln(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	rCreate, response, err := authAPI.CreateInstanceType(providerUUID).
@@ -321,9 +315,7 @@ func buildVolumeDetails(volumeStrings []string, providerType string) []ybaclient
 		for _, volumeInfo := range strings.Split(volumeString, util.Separator) {
 			kvp := strings.Split(volumeInfo, "=")
 			if len(kvp) != 2 {
-				logrus.Fatalln(
-					formatter.Colorize("Incorrect format in volume description.\n",
-						formatter.RedColor))
+				util.Fatal("Incorrect format in volume description.")
 			}
 			key := kvp[0]
 			val := kvp[1]
@@ -345,9 +337,7 @@ func buildVolumeDetails(volumeStrings []string, providerType string) []ybaclient
 			}
 		}
 		if _, ok := volume["mount-points"]; !ok {
-			logrus.Fatalln(
-				formatter.Colorize("Mount points not specified in volume.\n",
-					formatter.RedColor))
+			util.Fatal("Mount points not specified in volume.")
 		}
 		if _, ok := volume["size"]; !ok {
 			volume["size"] = "100"
@@ -384,12 +374,10 @@ func buildVolumeDetails(volumeStrings []string, providerType string) []ybaclient
 func AddAndListInstanceTypeValidations(cmd *cobra.Command, operation string) {
 	providerNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if len(providerNameFlag) == 0 {
 		cmd.Help()
-		logrus.Fatalln(
-			formatter.Colorize("No provider name found to "+operation+" instance type"+
-				"\n", formatter.RedColor))
+		util.Fatal("No provider name found to " + operation + " instance type")
 	}
 }

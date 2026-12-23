@@ -35,7 +35,7 @@ func DescribeInstanceTypeUtil(
 
 	providerName, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	providerListRequest = providerListRequest.ProviderCode(providerType)
@@ -49,21 +49,17 @@ func DescribeInstanceTypeUtil(
 	}
 
 	if len(r) < 1 {
-		logrus.Fatalf(
-			formatter.Colorize(
-				fmt.Sprintf(
-					"No %s providers with name: %s found\n",
-					providerTypeInMessage,
-					providerName,
-				),
-				formatter.RedColor,
-			))
+		util.Fatal(fmt.Sprintf(
+			"No %s providers with name: %s found",
+			providerTypeInMessage,
+			providerName,
+		))
 	}
 
 	providerUUID := r[0].GetUuid()
 	instanceTypeName, err := cmd.Flags().GetString("instance-type-name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	rDescribe, response, err := authAPI.InstanceTypeDetail(
@@ -109,24 +105,20 @@ func DescribeInstanceTypeUtil(
 func DescribeAndRemoveInstanceTypeValidations(cmd *cobra.Command, operation string) {
 	providerNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if len(providerNameFlag) == 0 {
 		cmd.Help()
-		logrus.Fatalln(
-			formatter.Colorize("No provider name found to "+operation+" instance type"+
-				"\n", formatter.RedColor))
+		util.Fatal("No provider name found to " + operation + " instance type")
 	}
 
 	instanceTypeName, err := cmd.Flags().GetString("instance-type-name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if len(instanceTypeName) == 0 {
 		cmd.Help()
-		logrus.Fatalln(
-			formatter.Colorize("No instance type name found to "+operation+
-				"\n", formatter.RedColor))
+		util.Fatal("No instance type name found to " + operation)
 	}
 
 }

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	ybaclient "github.com/yugabyte/platform-go-client"
 
@@ -29,12 +28,11 @@ var describeScopeCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		scopeNameFlag, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(scopeNameFlag) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No scope uuid found to describe\n", formatter.RedColor))
+			util.Fatal("No scope uuid found to describe")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -44,7 +42,7 @@ var describeScopeCmd = &cobra.Command{
 
 		scopeName, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		r, response, err := authAPI.GetConfig(scopeName).Execute()
@@ -69,11 +67,7 @@ var describeScopeCmd = &cobra.Command{
 		}
 
 		if len(scopes) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No scope with uuid: %s found\n", scopeName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No scope with uuid: %s found", scopeName))
 		}
 
 		scopeCtx := formatter.Context{

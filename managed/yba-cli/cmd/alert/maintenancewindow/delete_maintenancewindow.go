@@ -25,26 +25,23 @@ var deleteMaintenanceWindowCmd = &cobra.Command{
 		viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 		uuid, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(uuid) {
-			logrus.Fatal(
-				formatter.Colorize(
-					"No uuid specified to delete maintenance window\n",
-					formatter.RedColor))
+			util.Fatal("No uuid specified to delete maintenance window")
 		}
 		err = util.ConfirmCommand(
 			fmt.Sprintf("Are you sure you want to delete %s: %s", "maintenance window", uuid),
 			viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		authAPI := ybaAuthClient.NewAuthAPIClientAndCustomer()
 		maintenanceWindowUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		mw, response, err := authAPI.GetMaintenanceWindow(maintenanceWindowUUID).Execute()
@@ -58,14 +55,10 @@ var deleteMaintenanceWindowCmd = &cobra.Command{
 		}
 
 		if len(mw.GetCustomerUUID()) == 0 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"No maintenance windows with uuid: %s found\n",
-						maintenanceWindowUUID,
-					),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf(
+				"No maintenance windows with uuid: %s found",
+				maintenanceWindowUUID,
+			))
 		}
 
 		rDelete, response, err := authAPI.DeleteMaintenanceWindow(maintenanceWindowUUID).Execute()
@@ -78,12 +71,9 @@ var deleteMaintenanceWindowCmd = &cobra.Command{
 				formatter.Colorize(mw.GetName(), formatter.GreenColor), maintenanceWindowUUID))
 
 		} else {
-			logrus.Errorf(
-				formatter.Colorize(
-					fmt.Sprintf(
-						"An error occurred while deleting maintenance window %s (%s)\n",
-						formatter.Colorize(mw.GetName(), formatter.GreenColor), maintenanceWindowUUID),
-					formatter.RedColor))
+			util.Fatal(fmt.Sprintf(
+				"An error occurred while deleting maintenance window %s (%s)",
+				formatter.Colorize(mw.GetName(), formatter.GreenColor), maintenanceWindowUUID))
 		}
 	},
 }

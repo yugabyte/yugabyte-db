@@ -29,26 +29,22 @@ var certEncryptionInTransitCmd = &cobra.Command{
 		viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(universeName) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No universe name found to change settings\n",
-					formatter.RedColor))
+			util.Fatal("No universe name found to change settings")
 		}
 
 		// Validations before EIT upgrade operation
 		skipValidations, err := cmd.Flags().GetBool("skip-validations")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !skipValidations {
 			_, _, err := universeutil.Validations(cmd, util.SecurityOperation)
 			if err != nil {
-				logrus.Fatalf(
-					formatter.Colorize(err.Error()+"\n", formatter.RedColor),
-				)
+				util.FatalErr(err)
 			}
 
 		}
@@ -57,14 +53,13 @@ var certEncryptionInTransitCmd = &cobra.Command{
 				util.UniverseType, universeName),
 			viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		authAPI, universe, err := universeutil.Validations(cmd, util.UpgradeOperation)
 		if err != nil {
-			logrus.Fatalf(
-				formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		universeName := universe.GetName()
@@ -74,10 +69,7 @@ var certEncryptionInTransitCmd = &cobra.Command{
 		clusters := universeDetails.GetClusters()
 
 		if len(clusters) == 0 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"No clusters found in universe "+universeName+"\n",
-					formatter.RedColor))
+			util.Fatal("No clusters found in universe " + universeName)
 		}
 
 		primaryCluster, _ := universeutil.MustFindPrimaryCluster(
@@ -87,16 +79,16 @@ var certEncryptionInTransitCmd = &cobra.Command{
 
 		upgradeOption, err := cmd.Flags().GetString("upgrade-option")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		masterDelay, err := cmd.Flags().GetInt32("delay-between-master-servers")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		tserverDelay, err := cmd.Flags().GetInt32("delay-between-tservers")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		requestBody := ybaclient.CertsRotateParams{
 			UpgradeOption:                  upgradeOption,
@@ -111,7 +103,7 @@ var certEncryptionInTransitCmd = &cobra.Command{
 
 		rootAndClientRootCASame, err := cmd.Flags().GetBool("root-and-client-root-ca-same")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		certs, response, err := authAPI.GetListOfCertificates().Execute()
@@ -126,7 +118,7 @@ var certEncryptionInTransitCmd = &cobra.Command{
 
 		rootCAName, err := cmd.Flags().GetString("root-ca")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		rootCAUnchanged := false
 		if !util.IsEmptyString(rootCAName) {
@@ -148,12 +140,7 @@ var certEncryptionInTransitCmd = &cobra.Command{
 				}
 			}
 			if requestBody.GetRootCA() == "" {
-				logrus.Fatalf(
-					formatter.Colorize(
-						"No root CA found with name: "+rootCAName+"\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("No root CA found with name: " + rootCAName)
 			}
 		} else {
 			rootCAUnchanged = true
@@ -163,18 +150,15 @@ var certEncryptionInTransitCmd = &cobra.Command{
 
 		clientRootCAName, err := cmd.Flags().GetString("client-root-ca")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		clientRootCAUnchanged := false
 		if rootAndClientRootCASame {
 			if !util.IsEmptyString(clientRootCAName) &&
 				!util.IsEmptyString(rootCAName) &&
 				strings.Compare(clientRootCAName, rootCAName) != 0 {
-				logrus.Fatalf(
-					formatter.Colorize(
-						"Set root-and-client-root-ca-same flag only if "+
-							"client root CA is same as root CA\n",
-						formatter.RedColor))
+				util.Fatal("Set root-and-client-root-ca-same flag only if " +
+					"client root CA is same as root CA")
 			} else {
 				logrus.Debugf("Root and Client Root CA are same\n")
 				requestBody.SetClientRootCA(requestBody.GetRootCA())
@@ -198,9 +182,7 @@ var certEncryptionInTransitCmd = &cobra.Command{
 					}
 				}
 				if requestBody.GetClientRootCA() == "" {
-					logrus.Fatalf(
-						formatter.Colorize("No client root CA found with name: "+clientRootCAName+"\n",
-							formatter.RedColor))
+					util.Fatal("No client root CA found with name: " + clientRootCAName)
 				}
 			} else if !enableClientToNodeEncrypt {
 				// Client-to-node encryption is disabled, don't set clientRootCA
@@ -223,7 +205,7 @@ var certEncryptionInTransitCmd = &cobra.Command{
 
 		rotateSelfSignedClientCert, err := cmd.Flags().GetBool("rotate-self-signed-client-cert")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !rootCAUnchanged || !clientRootCAUnchanged {
 			rotateSelfSignedClientCert = false
@@ -235,7 +217,7 @@ var certEncryptionInTransitCmd = &cobra.Command{
 
 		rotateSelfSignedServerCert, err := cmd.Flags().GetBool("rotate-self-signed-server-cert")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !rootCAUnchanged || !clientRootCAUnchanged {
 			rotateSelfSignedServerCert = false
@@ -257,12 +239,8 @@ var certEncryptionInTransitCmd = &cobra.Command{
 		// Fail if no changes are being made: both CAs unchanged and no self-signed cert rotation
 		if rootCAUnchanged && clientRootCAUnchanged &&
 			!rotateSelfSignedClientCert && !rotateSelfSignedServerCert {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"No certificate rotation requested: Root CA and Client Root CA are already set "+
-						"to the requested values and no self-signed certificate rotation was requested\n",
-					formatter.RedColor,
-				))
+			util.Fatal("No certificate rotation requested: Root CA and Client Root CA are already set " +
+				"to the requested values and no self-signed certificate rotation was requested")
 		}
 
 		r, response, err := authAPI.UpgradeCerts(

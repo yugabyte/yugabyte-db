@@ -33,30 +33,18 @@ var generateClusterKeyCmd = &cobra.Command{
 
 		body, err := io.ReadAll(response.Body)
 		if err != nil {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("Error reading cluster key response: %s\n", err.Error()),
-					formatter.RedColor,
-				),
-			)
+			util.Fatal(fmt.Sprintf("Error reading cluster key response: %s", err.Error()))
 		}
 
 		var result struct {
 			ClusterKey string `json:"cluster_key"`
 		}
 		if err := json.Unmarshal(body, &result); err != nil {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("Error parsing cluster key response: %s\n", err.Error()),
-					formatter.RedColor,
-				),
-			)
+			util.Fatal(fmt.Sprintf("Error parsing cluster key response: %s", err.Error()))
 		}
 
 		if result.ClusterKey == "" {
-			logrus.Fatalf(
-				formatter.Colorize("Failed to generate cluster key\n", formatter.RedColor),
-			)
+			util.Fatal("Failed to generate cluster key")
 		}
 
 		logrus.Infof("Generated cluster key: %s\n",

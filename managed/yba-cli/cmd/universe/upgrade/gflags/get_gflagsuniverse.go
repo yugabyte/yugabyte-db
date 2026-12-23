@@ -7,7 +7,6 @@ package gflags
 import (
 	"os"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/universe/universeutil"
@@ -24,24 +23,21 @@ var getGflagsUniverseCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(universeName) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No universe name found to get gflags\n", formatter.RedColor))
+			util.Fatal("No universe name found to get gflags")
 		}
 
 		skipValidations, err := cmd.Flags().GetBool("skip-validations")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !skipValidations {
 			_, _, err := universeutil.Validations(cmd, util.UpgradeOperation)
 			if err != nil {
-				logrus.Fatalf(
-					formatter.Colorize(err.Error()+"\n", formatter.RedColor),
-				)
+				util.FatalErr(err)
 			}
 
 		}
@@ -49,8 +45,7 @@ var getGflagsUniverseCmd = &cobra.Command{
 	Run: func(cmd *cobra.Command, args []string) {
 		_, universe, err := universeutil.Validations(cmd, util.UpgradeOperation)
 		if err != nil {
-			logrus.Fatalf(
-				formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		universeName := universe.GetName()
@@ -58,10 +53,7 @@ var getGflagsUniverseCmd = &cobra.Command{
 		universeDetails := universe.GetUniverseDetails()
 		clusters := universeDetails.GetClusters()
 		if len(clusters) < 1 {
-			logrus.Fatalln(formatter.Colorize(
-				"No clusters found in universe "+universeName+" ("+universeUUID+")\n",
-				formatter.RedColor,
-			))
+			util.Fatal("No clusters found in universe " + universeName + " (" + universeUUID + ")")
 		}
 
 		r := make([]util.SpecificGFlagsCLIOutput, 0)

@@ -35,9 +35,8 @@ var updateEndpointCmd = &cobra.Command{
 			EditPerfAdvisorEndpoint(existing.GetInfo().Uuid).
 			PerfAdvisorEndpointSpec(spec).Execute()
 		if err != nil {
-			errMessage := util.ErrorFromHTTPResponse(
+			util.FatalHTTPError(
 				response, err, "Perf Advisor Endpoint", "Update")
-			logrus.Fatalf("%s\n", formatter.Colorize(errMessage.Error(), formatter.RedColor))
 		}
 
 		logrus.Infof("Updated Perf Advisor endpoint %s\n",

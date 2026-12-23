@@ -17,8 +17,32 @@ jobs:
           fetch-depth: 0
           fetch-tags: 'false'
 
+      # go vet needs whole packages, so it runs here and not per file in lint.py.  It blocks
+      # PRs only; the release build does not run it, so a check added by a Go upgrade cannot
+      # stop packaging.  These steps run before Lint, which gives the checkout to another user.
+      - name: Check for yba-cli changes
+        id: yba-cli
+        run: |
+          if ! git diff --quiet "origin/${{ github.base_ref }}...HEAD" \
+              -- managed/yba-cli ':(exclude)*.md'; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-go@v6
+        if: ${{ steps.yba-cli.outputs.changed == 'true' }}
+        with:
+          go-version-file: managed/yba-cli/go.mod
+          # PR-scoped caches are rarely reused and evict other workflows' caches.
+          cache: false
+
+      - name: Vet yba-cli
+        if: ${{ steps.yba-cli.outputs.changed == 'true' }}
+        working-directory: managed/yba-cli
+        run: go vet ./...
+
       # TODO: Create GH custom image with pycodestyle & golint installed
       - name: Lint
+        if: ${{ !cancelled() }}
         run: |
           docker run \
             --user root \

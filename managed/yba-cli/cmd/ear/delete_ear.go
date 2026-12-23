@@ -5,10 +5,9 @@
 package ear
 
 import (
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/ear/earutil"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
+	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 )
 
 // deleteEARCmd represents the ear command
@@ -25,7 +24,7 @@ var deleteEARCmd = &cobra.Command{
 	Run: func(cmd *cobra.Command, args []string) {
 		earCode, err := cmd.Flags().GetString("code")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		earutil.DeleteEARUtil(cmd, "", earCode)
 	},

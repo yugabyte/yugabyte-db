@@ -136,11 +136,10 @@ func getScopedConfigWithLDAPKeys(
 		IncludeInherited(inherited).
 		Execute()
 	if err != nil {
-		errMessage := util.ErrorFromHTTPResponse(
+		util.FatalHTTPError(
 			response,
 			err,
 			"LDAP config", "Get")
-		logrus.Fatal(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
 	}
 	ldapKeys := make([]ybaclient.ConfigEntry, 0, len(r.GetConfigEntries()))
 	// Filter out the keys that are not related to LDAP

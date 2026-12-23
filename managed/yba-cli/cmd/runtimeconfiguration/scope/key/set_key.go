@@ -5,12 +5,10 @@
 package key
 
 import (
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 var setKeyCmd = &cobra.Command{
@@ -23,33 +21,30 @@ var setKeyCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		scopeNameFlag, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(scopeNameFlag) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No scope uuid found to set\n", formatter.RedColor))
+			util.Fatal("No scope uuid found to set")
 		}
 
 		keyNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(keyNameFlag) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No key name found to set\n", formatter.RedColor))
+			util.Fatal("No key name found to set")
 
 		}
 
 		valueFlag, err := cmd.Flags().GetString("value")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(valueFlag) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No value found to set\n", formatter.RedColor))
+			util.Fatal("No value found to set")
 
 		}
 	},

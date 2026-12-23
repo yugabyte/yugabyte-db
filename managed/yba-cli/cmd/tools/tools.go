@@ -6,7 +6,6 @@ package tools
 
 import (
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/cobra/doc"
 	"github.com/spf13/viper"
+	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	"golang.org/x/exp/slices"
 )
 
@@ -35,7 +35,7 @@ var generateDocsCmd = &cobra.Command{
 	Short: "Generate docs",
 	PreRun: func(cmd *cobra.Command, args []string) {
 		if !slices.Contains(documentationFormat, viper.GetString("format")) {
-			log.Fatalf("Format only accept %s as value", strings.Join(documentationFormat, ","))
+			util.Fatal("Format only accept " + strings.Join(documentationFormat, ",") + " as value")
 
 		}
 	},
@@ -47,7 +47,7 @@ var generateDocsCmd = &cobra.Command{
 		// been there as this happen by the past with the get command
 		//err = RemoveContents("./docs")
 		if err != nil {
-			log.Fatal(err)
+			util.FatalErr(err)
 		}
 		switch viper.GetString("format") {
 		case "markdown":
@@ -58,7 +58,7 @@ var generateDocsCmd = &cobra.Command{
 			err = doc.GenReSTTree(cmd.Root(), "./docs")
 		}
 		if err != nil {
-			log.Fatal(err)
+			util.FatalErr(err)
 		}
 
 	},

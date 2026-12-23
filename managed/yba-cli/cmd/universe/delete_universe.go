@@ -30,18 +30,17 @@ var deleteUniverseCmd = &cobra.Command{
 		viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(universeName) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No universe name found to delete\n", formatter.RedColor))
+			util.Fatal("No universe name found to delete")
 		}
 		err = util.ConfirmCommand(
 			fmt.Sprintf("Are you sure you want to delete %s: %s", util.UniverseType, universeName),
 			viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -49,7 +48,7 @@ var deleteUniverseCmd = &cobra.Command{
 
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		universeListRequest := authAPI.ListUniverses()
 		universeListRequest = universeListRequest.Name(universeName)
@@ -60,11 +59,7 @@ var deleteUniverseCmd = &cobra.Command{
 		}
 
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No universes with name: %s found\n", universeName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No universes with name: %s found", universeName))
 		}
 
 		var universeUUID string
@@ -76,16 +71,16 @@ var deleteUniverseCmd = &cobra.Command{
 
 		forceDelete, err := cmd.Flags().GetBool("force-delete")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		deleteBackups, err := cmd.Flags().GetBool("delete-backups")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		deleteCerts, err := cmd.Flags().GetBool("delete-certs")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		deleteUniverseRequest = deleteUniverseRequest.IsForceDelete(forceDelete).
@@ -107,7 +102,7 @@ var deleteUniverseCmd = &cobra.Command{
 					formatter.Colorize(universeName, formatter.GreenColor), universeUUID))
 				err = authAPI.WaitForTask(rTask.GetTaskUUID(), msg)
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 			}
 			logrus.Infof("The universe %s (%s) has been deleted\n",

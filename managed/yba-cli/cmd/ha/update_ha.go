@@ -26,13 +26,11 @@ var updateHACmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		configUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(configUUID) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No config UUID found to update HA config\n",
-					formatter.RedColor))
+			util.Fatal("No config UUID found to update HA config")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -40,7 +38,7 @@ var updateHACmd = &cobra.Command{
 
 		configUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		// Get current config to preserve values if not provided
@@ -55,7 +53,7 @@ var updateHACmd = &cobra.Command{
 		if cmd.Flags().Changed("accept-any-certificate") {
 			acceptAnyCert, err = cmd.Flags().GetBool("accept-any-certificate")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 
@@ -66,7 +64,7 @@ var updateHACmd = &cobra.Command{
 
 		_, err = authAPI.UpdateHAConfigRest(configUUID, "HA", formData)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		logrus.Infof("The HA configuration %s has been updated\n",

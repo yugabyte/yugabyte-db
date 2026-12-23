@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -26,7 +25,7 @@ var describeRestoreCmd = &cobra.Command{
 
 		restoreUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		var limit int32 = 10
@@ -69,11 +68,7 @@ var describeRestoreCmd = &cobra.Command{
 		}
 
 		if len(r.GetEntities()) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No restores with UUID: %s found\n", restoreUUID),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No restores with UUID: %s found", restoreUUID))
 		}
 
 		restoreCtx := formatter.Context{

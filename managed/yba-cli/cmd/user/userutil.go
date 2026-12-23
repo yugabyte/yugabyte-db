@@ -7,9 +7,9 @@ package user
 import (
 	"fmt"
 
-	"github.com/sirupsen/logrus"
+	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
+
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter/user"
 )
 
@@ -25,6 +25,6 @@ func fetchRoleBindingsForListing(
 		fmt.Sprintf("%s - List Role Bindings", operation),
 	)
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 }

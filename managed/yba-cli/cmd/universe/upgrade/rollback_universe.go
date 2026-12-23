@@ -33,30 +33,28 @@ var upgradeRollbackCmd = &cobra.Command{
 		skipValidations := util.MustGetFlagBool(cmd, "skip-validations")
 		upgradeOption := util.MustGetFlagString(cmd, "upgrade-option")
 		if upgradeOption != "Rolling" && upgradeOption != "Non-Rolling" {
-			logrus.Fatal(formatter.Colorize(
-				"Invalid --upgrade-option "+upgradeOption+
-					", allowed values (case sensitive): Rolling, Non-Rolling\n",
-				formatter.RedColor))
+			util.Fatal("Invalid --upgrade-option " + upgradeOption +
+				", allowed values (case sensitive): Rolling, Non-Rolling")
 		}
 		prompt := fmt.Sprintf("Are you sure you want to roll back the software upgrade of %s: %s",
 			util.UniverseType, universeName)
 		if !skipValidations {
 			_, universe, err := universeutil.Validations(cmd, util.UpgradeOperation)
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			details := universe.GetUniverseDetails()
 			state := details.GetSoftwareUpgradeState()
 			if !rollbackStates[state] {
-				logrus.Fatal(formatter.Colorize(fmt.Sprintf(
+				util.Fatal(fmt.Sprintf(
 					"Cannot roll back: universe %s is in software upgrade state %s, expected "+
 						"PreFinalize, Ready, Paused, UpgradeFailed or RollbackFailed\n",
-					universeName, state), formatter.RedColor))
+					universeName, state))
 			}
 			if !details.GetIsSoftwareRollbackAllowed() {
-				logrus.Fatal(formatter.Colorize(fmt.Sprintf(
-					"Cannot roll back: the last software upgrade of universe %s was finalized\n",
-					universeName), formatter.RedColor))
+				util.Fatal(fmt.Sprintf(
+					"Cannot roll back: the last software upgrade of universe %s was finalized",
+					universeName))
 			}
 			current, previous := rollbackVersions(universe)
 			if previous != "" {
@@ -65,13 +63,13 @@ var upgradeRollbackCmd = &cobra.Command{
 		}
 		err := util.ConfirmCommand(prompt, viper.GetBool("force"))
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		authAPI, universe, err := universeutil.Validations(cmd, util.UpgradeOperation)
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		universeName := universe.GetName()
 		universeUUID := universe.GetUniverseUUID()
@@ -79,11 +77,11 @@ var upgradeRollbackCmd = &cobra.Command{
 		upgradeOption := util.MustGetFlagString(cmd, "upgrade-option")
 		masterDelay, err := cmd.Flags().GetInt32("delay-between-master-servers")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		tserverDelay, err := cmd.Flags().GetInt32("delay-between-tservers")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		batchSize := universeutil.RollMaxBatchSizeFromFlags(cmd, upgradeOption)

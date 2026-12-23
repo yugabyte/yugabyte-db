@@ -11,7 +11,6 @@ import (
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/eit/eitutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 // createSelfSignedEITCmd represents the eit command
@@ -30,39 +29,37 @@ var createSelfSignedEITCmd = &cobra.Command{
 
 		configName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		rootCertFilePath, err := cmd.Flags().GetString("root-cert-file-path")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if util.IsEmptyString(rootCertFilePath) {
-			logrus.Fatalf(
-				formatter.Colorize("Missing root certificate file path\n", formatter.RedColor),
-			)
+			util.Fatal("Missing root certificate file path")
 		}
 
 		logrus.Debug("Reading contents from root certificate file: ", rootCertFilePath)
 		rootCertContent, err := util.ReadFileToString(rootCertFilePath)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		keyFilePath, err := cmd.Flags().GetString("key-file-path")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if util.IsEmptyString(keyFilePath) {
-			logrus.Fatalf(formatter.Colorize("Missing key file path\n", formatter.RedColor))
+			util.Fatal("Missing key file path")
 		}
 
 		logrus.Debug("Reading contents from key file: ", keyFilePath)
 		keyContent, err := util.ReadFileToString(keyFilePath)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		requestBody := ybaclient.CertificateParams{

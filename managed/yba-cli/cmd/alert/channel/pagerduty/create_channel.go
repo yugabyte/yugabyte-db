@@ -5,12 +5,10 @@
 package pagerduty
 
 import (
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/alert/channel/channelutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 // createPagerdutyChannelAlertCmd represents the create alert command
@@ -26,24 +24,18 @@ var createPagerdutyChannelAlertCmd = &cobra.Command{
 
 		apiKey, err := cmd.Flags().GetString("pagerduty-api-key")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(apiKey) {
-			logrus.Fatal(
-				formatter.Colorize(
-					"No API key specified to create PagerDuty alert channel\n",
-					formatter.RedColor))
+			util.Fatal("No API key specified to create PagerDuty alert channel")
 		}
 
 		routingKey, err := cmd.Flags().GetString("routing-key")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(routingKey) {
-			logrus.Fatal(
-				formatter.Colorize(
-					"No routing key specified to create PagerDuty alert channel\n",
-					formatter.RedColor))
+			util.Fatal("No routing key specified to create PagerDuty alert channel")
 		}
 
 	},
@@ -53,17 +45,17 @@ var createPagerdutyChannelAlertCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		apiKey, err := cmd.Flags().GetString("pagerduty-api-key")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		routingKey, err := cmd.Flags().GetString("routing-key")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		reqBody := util.AlertChannelFormData{

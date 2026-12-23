@@ -35,9 +35,8 @@ var createEndpointCmd = &cobra.Command{
 		endpoint, response, err := authAPI.CreatePerfAdvisorEndpoint().
 			PerfAdvisorEndpointSpec(spec).Execute()
 		if err != nil {
-			errMessage := util.ErrorFromHTTPResponse(
+			util.FatalHTTPError(
 				response, err, "Perf Advisor Endpoint", "Create")
-			logrus.Fatalf("%s\n", formatter.Colorize(errMessage.Error(), formatter.RedColor))
 		}
 
 		logrus.Infof("Created Perf Advisor endpoint %s\n",
@@ -117,9 +116,7 @@ func endpointSpecFromFlags(
 		username, _ := cmd.Flags().GetString("username")
 		password, _ := cmd.Flags().GetString("password")
 		if authType == "BASIC" && (username == "" || password == "") {
-			logrus.Fatalf("%s", formatter.Colorize(
-				"username and password are required for BASIC authentication\n",
-				formatter.RedColor))
+			util.Fatal("username and password are required for BASIC authentication")
 		}
 		auth := ybav2client.PerfAdvisorEndpointAuth{Type: authType}
 		if username != "" {
@@ -143,9 +140,7 @@ func endpointSpecFromFlags(
 	}
 
 	if spec.Name == "" || spec.CollectionEndpoint == "" || spec.MetricsEndpoint == "" {
-		logrus.Fatalf("%s", formatter.Colorize(
-			"name, collection-endpoint and metrics-endpoint are required\n",
-			formatter.RedColor))
+		util.Fatal("name, collection-endpoint and metrics-endpoint are required")
 	}
 	return spec
 }

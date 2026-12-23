@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -29,12 +28,11 @@ var describeRoleBindingCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		roleBindingUUID, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(roleBindingUUID) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No role binding uuid found to describe\n", formatter.RedColor))
+			util.Fatal("No role binding uuid found to describe")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -44,14 +42,14 @@ var describeRoleBindingCmd = &cobra.Command{
 
 		rList, err := authAPI.ListRoleBindingRest("", "RBAC: Role Bindings", "Describe")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		r := make([]ybaclient.RoleBinding, 0)
 
 		uuid, err := cmd.Flags().GetString("uuid")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		for _, rb := range rList {
@@ -77,11 +75,7 @@ var describeRoleBindingCmd = &cobra.Command{
 		}
 
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No role bindings with uuid: %s found\n", uuid),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No role bindings with uuid: %s found", uuid))
 		}
 
 		roleBindingCtx := formatter.Context{

@@ -7,12 +7,10 @@ package awscloudwatch
 import (
 	"fmt"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/telemetryprovider/telemetryproviderutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 )
 
 // createAWSCloudWatchTelemetryProviderCmd represents the telemetryprovider command
@@ -39,69 +37,64 @@ var createAWSCloudWatchTelemetryProviderCmd = &cobra.Command{
 
 		name, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		requestBody.SetName(name)
 
 		accessKeyID, err := cmd.Flags().GetString("access-key-id")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		secretAccessKey, err := cmd.Flags().GetString("secret-access-key")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(accessKeyID) == 0 && len(secretAccessKey) == 0 {
 			awsCreds, err := util.AwsCredentialsFromEnv()
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			accessKeyID = awsCreds.AccessKeyID
 			secretAccessKey = awsCreds.SecretAccessKey
 		}
 		if len(accessKeyID) == 0 || len(secretAccessKey) == 0 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"AWS Access Key ID and Secret Access Key are required\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("AWS Access Key ID and Secret Access Key are required")
 		}
 		config.SetAccessKey(accessKeyID)
 		config.SetSecretKey(secretAccessKey)
 
 		logGroup, err := cmd.Flags().GetString("log-group")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		config.SetLogGroup(logGroup)
 
 		logStream, err := cmd.Flags().GetString("log-stream")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		config.SetLogStream(logStream)
 
 		region, err := cmd.Flags().GetString("region")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(region) {
 			region, err = util.AWSRegionFromEnv()
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 
 		if util.IsEmptyString(region) {
-			logrus.Fatalf(formatter.Colorize("AWS region is required\n", formatter.RedColor))
+			util.Fatal("AWS region is required")
 		}
 
 		config.SetRegion(region)
 
 		roleARN, err := cmd.Flags().GetString("role-arn")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(roleARN) {
 			config.SetRoleARN(roleARN)
@@ -109,7 +102,7 @@ var createAWSCloudWatchTelemetryProviderCmd = &cobra.Command{
 
 		endpoint, err := cmd.Flags().GetString("endpoint")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(endpoint) {
 			config.SetEndpoint(endpoint)
@@ -119,7 +112,7 @@ var createAWSCloudWatchTelemetryProviderCmd = &cobra.Command{
 
 		tags, err := cmd.Flags().GetStringToString("tags")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		requestBody.SetTags(tags)
 

@@ -150,12 +150,12 @@ func confirmTargetLabel(runCtx *supportBundleV2RunContext) string {
 func runCreateSupportBundleV2(cmd *cobra.Command, args []string) {
 	runCtx, err := prepareSupportBundleV2Run(cmd)
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	dryRun, err := cmd.Flags().GetBool("dry-run")
 	if err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	if dryRun {
@@ -171,7 +171,7 @@ func runCreateSupportBundleV2(cmd *cobra.Command, args []string) {
 			confirmTargetLabel(runCtx)),
 		viper.GetBool("force"),
 	); err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	targetLabel := targetLogLabel(runCtx.ybaOnly, runCtx.targetName, runCtx.targetUUID)
@@ -190,9 +190,7 @@ func runCreateSupportBundleV2(cmd *cobra.Command, args []string) {
 		util.FatalHTTPError(response, err, "Universe: Support Bundle v2", "Create")
 	}
 	if task == nil || util.IsEmptyString(task.GetTaskUuid()) {
-		logrus.Fatal(formatter.Colorize(
-			"unexpected response from create support bundle API: no task returned\n",
-			formatter.RedColor))
+		util.Fatal("unexpected response from create support bundle API: no task returned")
 	}
 
 	bundleUUID := task.GetResourceUuid()
@@ -209,7 +207,7 @@ func runCreateSupportBundleV2(cmd *cobra.Command, args []string) {
 		msg := fmt.Sprintf(
 			"The support bundle %s for %s is being created", bundleUUID, targetLabel)
 		if err := runCtx.authAPI.WaitForTask(taskUUID, msg); err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		logrus.Infof(
 			"The support bundle %s for %s has been created\n",
@@ -227,7 +225,7 @@ func runCreateSupportBundleV2(cmd *cobra.Command, args []string) {
 		Format:  ybatask.NewTaskFormat(viper.GetString("output")),
 	}
 	if err := ybatask.Write(taskCtx, []ybaclient.YBPTask{taskToClient(task)}); err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 }
 
@@ -262,6 +260,6 @@ func writeCreatedSupportBundle(runCtx *supportBundleV2RunContext, bundleUUID str
 		Format:  supportbundle.NewSupportBundleFormat(viper.GetString("output")),
 	}
 	if err := supportbundle.Write(bundleCtx, []ybaclient.SupportBundle{bundle}); err != nil {
-		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 }

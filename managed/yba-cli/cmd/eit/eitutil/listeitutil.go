@@ -57,9 +57,9 @@ func ListEITUtil(cmd *cobra.Command, commandCall, eitCertType string) {
 	}
 	if len(r) < 1 {
 		if util.IsOutputType(formatter.TableFormatKey) {
-			logrus.Infoln("No configurations found\n")
+			logrus.Info("No configurations found\n")
 		} else {
-			logrus.Infoln("[]\n")
+			logrus.Info("[]\n")
 		}
 		return
 	}

@@ -11,13 +11,11 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	ybaclient "github.com/yugabyte/platform-go-client"
 	"gopkg.in/yaml.v2"
 
 	"github.com/spf13/pflag"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter/universe"
 )
 
@@ -518,13 +516,13 @@ func PopulateDescribeUniverseCLIOutput(
 
 		gflagsYAML, err := yaml.Marshal(masterGFlags)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		_ = flags["master-gflags"].Set(string(gflagsYAML))
 	} else {
 		gflagsJSON, err := json.Marshal(masterGFlags)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		_ = flags["master-gflags"].Set(string(gflagsJSON))
 	}
@@ -555,14 +553,14 @@ func PopulateDescribeUniverseCLIOutput(
 	} else if strings.EqualFold(outputFormat, "yaml") {
 		gflagsYAML, err := yaml.Marshal(tserverGFlags)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		_ = flags["tserver-gflags"].Set(string(gflagsYAML))
 
 	} else {
 		gflagsJSON, err := json.Marshal(tserverGFlags)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		_ = flags["tserver-gflags"].Set(string(gflagsJSON))
 	}
@@ -662,13 +660,13 @@ func PopulateDescribeUniverseCLIOutput(
 		if strings.EqualFold(outputFormat, "yaml") {
 			yamlOutput, err := yaml.Marshal(outputMap)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			fmt.Println(string(yamlOutput))
 		} else {
 			jsonOutput, err := json.Marshal(outputMap)
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			fmt.Println(string(jsonOutput))
 		}

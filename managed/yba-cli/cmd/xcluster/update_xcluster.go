@@ -32,12 +32,11 @@ var updateXClusterCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		uuid, er := cmd.Flags().GetString("uuid")
 		if er != nil {
-			logrus.Fatalf(formatter.Colorize(er.Error()+"\n", formatter.RedColor))
+			util.FatalErr(er)
 		}
 		if util.IsEmptyString(uuid) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No xcluster uuid found to update\n", formatter.RedColor))
+			util.Fatal("No xcluster uuid found to update")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -45,7 +44,7 @@ var updateXClusterCmd = &cobra.Command{
 
 		uuid, er := cmd.Flags().GetString("uuid")
 		if er != nil {
-			logrus.Fatalf(formatter.Colorize(er.Error()+"\n", formatter.RedColor))
+			util.FatalErr(er)
 		}
 
 		rXCluster, response, err := authAPI.GetXClusterConfig(uuid).Execute()
@@ -65,7 +64,7 @@ var updateXClusterCmd = &cobra.Command{
 
 		dryRun, err := cmd.Flags().GetBool("dry-run")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		req := ybaclient.XClusterConfigEditFormData{
@@ -75,7 +74,7 @@ var updateXClusterCmd = &cobra.Command{
 		if cmd.Flags().Changed("auto-include-index-tables") {
 			autoIncludeIndexTables, err := cmd.Flags().GetBool("auto-include-index-tables")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if autoIncludeIndexTables {
 				logrus.Debugf("Including index tables\n")
@@ -85,7 +84,7 @@ var updateXClusterCmd = &cobra.Command{
 
 		sourceRole, err := cmd.Flags().GetString("source-role")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(sourceRole) {
 			logrus.Debugf("Updating source role\n")
@@ -94,7 +93,7 @@ var updateXClusterCmd = &cobra.Command{
 
 		targetRole, err := cmd.Flags().GetString("target-role")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !util.IsEmptyString(targetRole) {
 			logrus.Debugf("Updating target role\n")
@@ -103,12 +102,12 @@ var updateXClusterCmd = &cobra.Command{
 
 		addTableUUIDsString, err := cmd.Flags().GetString("add-table-uuids")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		removeTableUUIDsString, err := cmd.Flags().GetString("remove-table-uuids")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		formTableUUIDs := make([]string, 0)
@@ -133,7 +132,7 @@ var updateXClusterCmd = &cobra.Command{
 
 		skipBootstrap, err := cmd.Flags().GetBool("skip-full-copy-tables")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		addTableUUIDsString = strings.TrimSpace(addTableUUIDsString)
@@ -149,7 +148,7 @@ var updateXClusterCmd = &cobra.Command{
 				tableNeedBootstrapUUIDsString, err := cmd.Flags().
 					GetString("tables-need-full-copy-uuids")
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 
 				tableNeedBootstrapUUIDsString = strings.TrimSpace(tableNeedBootstrapUUIDsString)
@@ -173,7 +172,7 @@ var updateXClusterCmd = &cobra.Command{
 					} else if cmd.Flags().Changed("allow-full-copy-tables") {
 						allowBootstrap, err := cmd.Flags().GetBool("allow-full-copy-tables")
 						if err != nil {
-							logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+							util.FatalErr(err)
 						}
 						logrus.Debug("Updating allow bootstrap\n")
 						bootstrapParams.SetAllowBootstrap(allowBootstrap)
@@ -183,33 +182,25 @@ var updateXClusterCmd = &cobra.Command{
 
 					parallelism, err := cmd.Flags().GetInt("parallelism")
 					if err != nil {
-						logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+						util.FatalErr(err)
 					}
 					logrus.Debug("Updating parallelism\n")
 					backupBootstrapParams.SetParallelism(int32(parallelism))
 
 					storageConfigName, err := cmd.Flags().GetString("storage-config-name")
 					if err != nil {
-						logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+						util.FatalErr(err)
 					}
 
 					if util.IsEmptyString(storageConfigName) {
-						logrus.Fatalf(
-							formatter.Colorize(
-								"Storage configuration must be provided since a tables need bootstrap\n",
-								formatter.RedColor,
-							),
-						)
+						util.Fatal("Storage configuration must be provided since a tables need bootstrap")
 					}
 
 					storageConfigListRequest := authAPI.GetListOfCustomerConfig()
 					rStorageConfigList, response, err := storageConfigListRequest.Execute()
 					if err != nil {
-						errMessage := util.ErrorFromHTTPResponse(
+						util.FatalHTTPError(
 							response, err, "Backup", "Update - Get Storage Configuration")
-						logrus.Fatalf(
-							formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor),
-						)
 					}
 
 					storageConfigs := make([]ybaclient.CustomerConfigUI, 0)
@@ -227,12 +218,8 @@ var updateXClusterCmd = &cobra.Command{
 					rStorageConfigList = storageConfigsName
 
 					if len(rStorageConfigList) < 1 {
-						logrus.Fatalf(
-							formatter.Colorize(
-								fmt.Sprintf("No storage configurations with name: %s found\n",
-									storageConfigName),
-								formatter.RedColor,
-							))
+						util.Fatal(fmt.Sprintf("No storage configurations with name: %s found",
+							storageConfigName))
 						return
 					}
 
@@ -269,7 +256,7 @@ var updateXClusterCmd = &cobra.Command{
 					formatter.Colorize(name, formatter.GreenColor), uuid))
 				err = authAPI.WaitForTask(rTask.GetTaskUUID(), msg)
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 			}
 			logrus.Infof(

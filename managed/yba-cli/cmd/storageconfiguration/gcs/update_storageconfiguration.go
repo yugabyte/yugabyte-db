@@ -29,14 +29,11 @@ var updateGCSStorageConfigurationCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		storageNameFlag, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(storageNameFlag) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No storage configuration name found to update\n",
-					formatter.RedColor))
+			util.Fatal("No storage configuration name found to update")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -64,7 +61,7 @@ var updateGCSStorageConfigurationCmd = &cobra.Command{
 		// filter by name and/or by storage-configurations code
 		storageName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if storageName != "" {
 			storageConfigsName := make([]ybaclient.CustomerConfigUI, 0)
@@ -79,12 +76,8 @@ var updateGCSStorageConfigurationCmd = &cobra.Command{
 		r = storageConfigs
 
 		if len(r) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No storage configurations with name: %s found\n",
-						storageName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No storage configurations with name: %s found",
+				storageName))
 		}
 
 		var storageConfig ybaclient.CustomerConfigUI
@@ -98,7 +91,7 @@ var updateGCSStorageConfigurationCmd = &cobra.Command{
 
 		newStorageName, err := cmd.Flags().GetString("new-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(newStorageName) > 0 {
 			storageName = newStorageName
@@ -107,7 +100,7 @@ var updateGCSStorageConfigurationCmd = &cobra.Command{
 		if strings.Compare(storageConfig.GetName(), storageCode) != 0 {
 			err := fmt.Sprintf("Incorrect command to edit selected storage configuration."+
 				" Use %s command.", strings.ToLower(storageConfig.GetName()))
-			logrus.Fatalf(formatter.Colorize(err+"\n", formatter.RedColor))
+			util.Fatal(err)
 		}
 
 		data := storageConfig.GetData()
@@ -117,23 +110,23 @@ var updateGCSStorageConfigurationCmd = &cobra.Command{
 		if cmd.Flags().Changed("use-gcp-iam") {
 			isIAM, err = cmd.Flags().GetBool("use-gcp-iam")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			data[util.UseGCPIAM] = strconv.FormatBool(isIAM)
 		}
 
 		gcsFilePath, err := cmd.Flags().GetString("credentials-file-path")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		updateCreds, err := cmd.Flags().GetBool("update-credentials")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		err = applyGCSCreds(data, gcsFilePath,
 			cmd.Flags().Changed("credentials-file-path"), updateCreds, wasIAM, isIAM)
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		requestBody := ybaclient.CustomerConfig{

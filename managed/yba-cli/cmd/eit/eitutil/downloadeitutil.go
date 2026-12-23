@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -24,24 +23,20 @@ import (
 func DownloadEITValidation(cmd *cobra.Command, commandType string) {
 	configNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	if util.IsEmptyString(configNameFlag) {
 		cmd.Help()
-		logrus.Fatalln(
-			formatter.Colorize(
-				"No encryption in transit config name found to download certificate\n",
-				formatter.RedColor))
+		util.Fatal("No encryption in transit config name found to download certificate")
 	}
 	if strings.Compare(commandType, "client") == 0 {
 		username, err := cmd.Flags().GetString("username")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if util.IsEmptyString(username) {
-			logrus.Fatalln(
-				formatter.Colorize("No username found to download\n", formatter.RedColor))
+			util.Fatal("No username found to download")
 		}
 	}
 }
@@ -57,14 +52,13 @@ func DownloadRootEITUtil(cmd *cobra.Command, commandCall, certType string) {
 
 	eitNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	var eitName string
 	if len(eitNameFlag) > 0 {
 		eitName = eitNameFlag
 	} else {
-		logrus.Fatalln(
-			formatter.Colorize("No configuration name found to download\n", formatter.RedColor))
+		util.Fatal("No configuration name found to download")
 	}
 
 	certs, response, err := authAPI.GetListOfCertificates().Execute()
@@ -90,19 +84,11 @@ func DownloadRootEITUtil(cmd *cobra.Command, commandCall, certType string) {
 
 	if len(r) < 1 {
 		if !util.IsEmptyString(certType) {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No configurations with name: %s and type: %s found\n",
-						eitName,
-						certType),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No configurations with name: %s and type: %s found",
+				eitName,
+				certType))
 		}
-		logrus.Fatalf(
-			formatter.Colorize(
-				fmt.Sprintf("No configurations with name: %s found\n", eitName),
-				formatter.RedColor,
-			))
+		util.Fatal(fmt.Sprintf("No configurations with name: %s found", eitName))
 	}
 
 	certUUID := r[0].GetUuid()
@@ -145,14 +131,13 @@ func DownloadClientEITUtil(cmd *cobra.Command, commandCall, certType string) {
 
 	eitNameFlag, err := cmd.Flags().GetString("name")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 	var eitName string
 	if len(eitNameFlag) > 0 {
 		eitName = eitNameFlag
 	} else {
-		logrus.Fatalln(
-			formatter.Colorize("No configuration name found to download\n", formatter.RedColor))
+		util.Fatal("No configuration name found to download")
 	}
 
 	certs, response, err := authAPI.GetListOfCertificates().Execute()
@@ -178,26 +163,18 @@ func DownloadClientEITUtil(cmd *cobra.Command, commandCall, certType string) {
 
 	if len(r) < 1 {
 		if !util.IsEmptyString(certType) {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No configurations with name: %s and type: %s found\n",
-						eitName,
-						certType),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No configurations with name: %s and type: %s found",
+				eitName,
+				certType))
 		}
-		logrus.Fatalf(
-			formatter.Colorize(
-				fmt.Sprintf("No configurations with name: %s found\n", eitName),
-				formatter.RedColor,
-			))
+		util.Fatal(fmt.Sprintf("No configurations with name: %s found", eitName))
 	}
 
 	certUUID := r[0].GetUuid()
 
 	username, err := cmd.Flags().GetString("username")
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		util.FatalErr(err)
 	}
 
 	req := ybaclient.ClientCertParams{

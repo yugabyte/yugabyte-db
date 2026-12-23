@@ -36,30 +36,20 @@ var createRestoreCmd = &cobra.Command{
 	PreRun: func(cmd *cobra.Command, args []string) {
 		universeNameFlag, err := cmd.Flags().GetString("universe-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(universeNameFlag) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No universe name found to restore backup to\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("No universe name found to restore backup to")
 		}
 
 		storageConfigNameFlag, err := cmd.Flags().GetString("storage-config-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(storageConfigNameFlag) {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize(
-					"No storage config name found for restore\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("No storage config name found for restore")
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -68,7 +58,7 @@ var createRestoreCmd = &cobra.Command{
 
 		universeNameFlag, err := cmd.Flags().GetString("universe-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		universeListRequest := authAPI.ListUniverses()
@@ -80,9 +70,9 @@ var createRestoreCmd = &cobra.Command{
 		}
 
 		if len(r) < 1 {
-			logrus.Fatalf(fmt.Sprintf("Universe with name %s not found", universeNameFlag))
+			util.Fatal(fmt.Sprintf("Universe with name %s not found", universeNameFlag))
 		} else if len(r) > 1 {
-			logrus.Fatalf(fmt.Sprintf("Multiple universes with same name %s found", universeNameFlag))
+			util.Fatal(fmt.Sprintf("Multiple universes with same name %s found", universeNameFlag))
 		}
 
 		var universeUUID string
@@ -93,7 +83,7 @@ var createRestoreCmd = &cobra.Command{
 		// filter by name
 		storageName, err := cmd.Flags().GetString("storage-config-name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		storageConfigListRequest := authAPI.GetListOfCustomerConfig()
@@ -117,12 +107,7 @@ var createRestoreCmd = &cobra.Command{
 		rList = storageConfigsName
 
 		if len(rList) < 1 {
-			logrus.Fatalf(
-				formatter.Colorize(
-					"No storage configurations with name "+storageName+" found",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("No storage configurations with name " + storageName + " found")
 		}
 
 		var storageUUID string
@@ -133,7 +118,7 @@ var createRestoreCmd = &cobra.Command{
 		kmsConfigUUID := ""
 		kmsConfigName, err := cmd.Flags().GetString("kms-config")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		// find kmsConfigUUID from the name
 		kmsConfigs, response, err := authAPI.ListKMSConfigs().Execute()
@@ -155,27 +140,23 @@ var createRestoreCmd = &cobra.Command{
 		}
 		if !util.IsEmptyString(kmsConfigName) &&
 			util.IsEmptyString(kmsConfigUUID) {
-			logrus.Fatalf(
-				formatter.Colorize(
-					fmt.Sprintf("No KMS configuration with name: %s found\n",
-						kmsConfigName),
-					formatter.RedColor,
-				))
+			util.Fatal(fmt.Sprintf("No KMS configuration with name: %s found",
+				kmsConfigName))
 		}
 
 		enableVerboseLogs, err := cmd.Flags().GetBool("enable-verbose-logs")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		parallelism, err := cmd.Flags().GetInt("parallelism")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		backupInfos, err := cmd.Flags().GetStringArray("keyspace-info")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		var result []ybaclient.BackupStorageInfo = buildBackupInfoList(backupInfos)
@@ -215,7 +196,7 @@ var createRestoreCmd = &cobra.Command{
 				)
 				err = authAPI.WaitForTask(taskUUID, msg)
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 			}
 			var limit int32 = 10
@@ -274,9 +255,7 @@ func buildBackupInfoList(backupInfos []string) (res []ybaclient.BackupStorageInf
 		for _, keyspaceInfo := range strings.Split(backupInfo, util.Separator) {
 			kvp := strings.Split(keyspaceInfo, "=")
 			if len(kvp) != 2 {
-				logrus.Fatalln(
-					formatter.Colorize("Incorrect format in keyspace description.",
-						formatter.RedColor))
+				util.Fatal("Incorrect format in keyspace description.")
 			}
 			key := kvp[0]
 			val := kvp[1]
@@ -292,7 +271,7 @@ func buildBackupInfoList(backupInfos []string) (res []ybaclient.BackupStorageInf
 			case "backup-type":
 				if !strings.EqualFold(val, "ysql") && !strings.EqualFold(val, "ycql") &&
 					!strings.EqualFold(val, "yedis") {
-					logrus.Fatalf(fmt.Sprintf("Table type provided %s is not supported", val))
+					util.Fatal(fmt.Sprintf("Table type provided %s is not supported", val))
 				}
 
 				var backupType string

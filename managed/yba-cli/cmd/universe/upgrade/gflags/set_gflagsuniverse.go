@@ -32,49 +32,43 @@ var setGflagsUniverseCmd = &cobra.Command{
 		viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 		universeName, err := cmd.Flags().GetString("name")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if len(universeName) == 0 {
 			cmd.Help()
-			logrus.Fatalln(
-				formatter.Colorize("No universe name found to upgrade\n", formatter.RedColor))
+			util.Fatal("No universe name found to upgrade")
 		}
 
 		specificGFlagsString, err := cmd.Flags().GetString("specific-gflags")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(specificGFlagsString) {
 			filePath, err := cmd.Flags().GetString("specific-gflags-file-path")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if util.IsEmptyString(filePath) {
-				logrus.Fatalln(
-					formatter.Colorize(
-						"No specific gflags found to upgrade. "+
-							"Provide specific-gflags or specific-gflags-file-path\n",
-						formatter.RedColor))
+				util.Fatal("No specific gflags found to upgrade. " +
+					"Provide specific-gflags or specific-gflags-file-path")
 			}
 		}
 
 		// universeutil.Validations before gflags upgrade operation
 		skipValidations, err := cmd.Flags().GetBool("skip-validations")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !skipValidations {
 			_, _, err := universeutil.Validations(cmd, util.UpgradeOperation)
 			if err != nil {
-				logrus.Fatalf(
-					formatter.Colorize(err.Error()+"\n", formatter.RedColor),
-				)
+				util.FatalErr(err)
 			}
 
 		}
 		dryRun, err := cmd.Flags().GetBool("dry-run")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if !dryRun {
 			err = util.ConfirmCommand(
@@ -82,15 +76,14 @@ var setGflagsUniverseCmd = &cobra.Command{
 					util.UniverseType, universeName),
 				viper.GetBool("force"))
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		authAPI, universe, err := universeutil.Validations(cmd, util.UpgradeOperation)
 		if err != nil {
-			logrus.Fatalf(
-				formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		universeName := universe.GetName()
@@ -98,10 +91,7 @@ var setGflagsUniverseCmd = &cobra.Command{
 		universeDetails := universe.GetUniverseDetails()
 		clusters := universeDetails.GetClusters()
 		if len(clusters) < 1 {
-			logrus.Fatalln(formatter.Colorize(
-				"No clusters found in universe "+universeName+" ("+universeUUID+")\n",
-				formatter.RedColor,
-			))
+			util.Fatal("No clusters found in universe " + universeName + " (" + universeUUID + ")")
 		}
 
 		primaryCluster, _ := universeutil.MustFindPrimaryCluster(
@@ -114,17 +104,17 @@ var setGflagsUniverseCmd = &cobra.Command{
 
 		specificGFlagsString, err := cmd.Flags().GetString("specific-gflags")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(specificGFlagsString) {
 			filePath, err := cmd.Flags().GetString("specific-gflags-file-path")
 			if err != nil {
-				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if !util.IsEmptyString(filePath) {
 				fileByte, err := os.ReadFile(filePath)
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 				specificGFlagsString = string(fileByte)
 			}
@@ -132,15 +122,12 @@ var setGflagsUniverseCmd = &cobra.Command{
 
 		err = json.Unmarshal([]byte(specificGFlagsString), &cliSpecificGFlags)
 		if err != nil {
-			logrus.Fatal(
-				formatter.Colorize(
-					"Error unmarshaling specific gflags: "+err.Error()+"\n",
-					formatter.RedColor))
+			util.Fatal("Error unmarshaling specific gflags: " + err.Error())
 		}
 
 		skipValidations, err := cmd.Flags().GetBool("skip-validations")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if !skipValidations {
@@ -158,16 +145,17 @@ var setGflagsUniverseCmd = &cobra.Command{
 				}
 				errMessage = fmt.Sprintf(
 					"%s\nPlease review them and try again. "+
-						"If you still wish to proceed, you can bypass validations by adding the --skip-validations flag.\n",
+						"If you still wish to proceed, you can bypass validations "+
+						"by adding the --skip-validations flag.",
 					errMessage,
 				)
-				logrus.Fatal(formatter.Colorize(errMessage, formatter.RedColor))
+				util.Fatal(errMessage)
 			}
 		}
 
 		dryRun, err := cmd.Flags().GetBool("dry-run")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		if dryRun {
@@ -222,28 +210,24 @@ var setGflagsUniverseCmd = &cobra.Command{
 				}
 			}
 			if !isClusterInRequestBodyWithValidUUID {
-				logrus.Fatal(
-					formatter.Colorize(
-						"Cluster "+gflags.ClusterUUID+" ("+gflags.ClusterType+
-							")"+" not found in universe\n",
-						formatter.RedColor,
-					))
+				util.Fatal("Cluster " + gflags.ClusterUUID + " (" + gflags.ClusterType +
+					")" + " not found in universe")
 			}
 		}
 
 		upgradeOption, err := cmd.Flags().GetString("upgrade-option")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		masterDelay, err := cmd.Flags().GetInt32("delay-between-master-servers")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		tserverDelay, err := cmd.Flags().GetInt32("delay-between-tservers")
 		if err != nil {
-			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 
 		req := ybaclient.GFlagsUpgradeParams{

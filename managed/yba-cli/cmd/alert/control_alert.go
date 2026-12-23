@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -34,12 +33,12 @@ var controlAlertCmd = &cobra.Command{
 		}
 
 		if customerDetails.GetUuid() == "" {
-			logrus.Fatalf(formatter.Colorize("Customer not found\n", formatter.RedColor))
+			util.Fatal("Customer not found")
 		}
 
 		callhomeLevel, err := cmd.Flags().GetString("callhome-level")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		if util.IsEmptyString(callhomeLevel) {
 			callhomeLevel = customerDetails.GetCallhomeLevel()
@@ -50,15 +49,10 @@ var controlAlertCmd = &cobra.Command{
 		if cmd.Flags().Changed("health-check-interval") {
 			healthCheckInterval, err := cmd.Flags().GetInt64("health-check-interval")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if healthCheckInterval < 5 {
-				logrus.Fatalf(
-					formatter.Colorize(
-						"Health check interval should be greater than 5 minutes\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("Health check interval should be greater than 5 minutes")
 			}
 			alertingData.SetCheckIntervalMs(healthCheckInterval * 60 * 1000)
 
@@ -67,7 +61,7 @@ var controlAlertCmd = &cobra.Command{
 			activeAlertNotificationInterval, err := cmd.Flags().
 				GetInt64("active-alert-notification-interval")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			alertingData.SetActiveAlertNotificationIntervalMs(
 				activeAlertNotificationInterval * 60 * 1000,
@@ -77,103 +71,88 @@ var controlAlertCmd = &cobra.Command{
 		smtpData := customerDetails.GetSmtpData()
 		emailAlerts, err := cmd.Flags().GetString("email-alerts")
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			util.FatalErr(err)
 		}
 		switch strings.ToUpper(emailAlerts) {
 		case util.EnableOpType:
 			defaultRecipients, err := cmd.Flags().GetStringArray("default-recipients")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if len(defaultRecipients) == 0 {
-				logrus.Fatalf(
-					formatter.Colorize(
-						"Default recipients are required when email-alerts is enabled\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("Default recipients are required when email-alerts is enabled")
 			}
 			alertingData.SetAlertingEmail(strings.Join(defaultRecipients, ","))
 
 			sendEmailsToYBTeam, err := cmd.Flags().GetBool("send-emails-to-yb-team")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			alertingData.SetSendAlertsToYb(sendEmailsToYBTeam)
 
 			emailFrom, err := cmd.Flags().GetString("email-from")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if util.IsEmptyString(emailFrom) {
-				logrus.Fatalf(
-					formatter.Colorize(
-						"Email from is required when email-alerts is enabled\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("Email from is required when email-alerts is enabled")
 			}
 			smtpData.SetEmailFrom(emailFrom)
 
 			smtpServer, err := cmd.Flags().GetString("smtp-server")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			if util.IsEmptyString(smtpServer) {
-				logrus.Fatalf(
-					formatter.Colorize(
-						"SMTP server is required when email-alerts is enabled\n",
-						formatter.RedColor,
-					),
-				)
+				util.Fatal("SMTP server is required when email-alerts is enabled")
 			}
 			smtpData.SetSmtpServer(smtpServer)
 
 			if cmd.Flags().Changed("smtp-port") {
 				smtpPort, err := cmd.Flags().GetInt("smtp-port")
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 				smtpData.SetSmtpPort(int32(smtpPort))
 			} else {
-				logrus.Fatalf(formatter.Colorize("SMTP port is required when email-alerts is enabled\n", formatter.RedColor))
+				util.Fatal("SMTP port is required when email-alerts is enabled")
 			}
 
 			smtpUsername, err := cmd.Flags().GetString("smtp-username")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			smtpData.SmtpUsername = util.GetStringPointer(smtpUsername)
 
 			smtpPassword, err := cmd.Flags().GetString("smtp-password")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			smtpData.SmtpPassword = util.GetStringPointer(smtpPassword)
 
 			useSSL, err := cmd.Flags().GetBool("use-ssl")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			smtpData.SetUseSSL(useSSL)
 
 			useTLS, err := cmd.Flags().GetBool("use-tls")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			smtpData.SetUseTLS(useTLS)
 
 			if cmd.Flags().Changed("health-check-email-interval") {
 				healthCheckEmailInterval, err := cmd.Flags().GetInt64("health-check-email-interval")
 				if err != nil {
-					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+					util.FatalErr(err)
 				}
 				alertingData.SetStatusUpdateIntervalMs(healthCheckEmailInterval * 60 * 1000)
 			}
 
 			includeOnlyErrorsInEmail, err := cmd.Flags().GetBool("include-only-errors-in-email")
 			if err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				util.FatalErr(err)
 			}
 			alertingData.SetReportOnlyErrors(includeOnlyErrorsInEmail)
 
@@ -185,12 +164,7 @@ var controlAlertCmd = &cobra.Command{
 			alertingData.SetReportOnlyErrors(false)
 
 		default:
-			logrus.Fatalf(
-				formatter.Colorize(
-					"Invalid email-alerts value. Allowed values: enable, disable\n",
-					formatter.RedColor,
-				),
-			)
+			util.Fatal("Invalid email-alerts value. Allowed values: enable, disable")
 		}
 
 		req := ybaclient.CustomerAlertData{
