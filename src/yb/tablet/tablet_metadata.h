@@ -32,6 +32,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -845,6 +846,12 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
   Status CheckColocationPacking(
       ColocationId colocation_id, uint32_t schema_version, HybridTime history_cutoff) override;
 
+  // False when the tablet has tables with vectors, in the current schema or an old packing, and
+  // none of them writes the reverse mapping. With no such table it is true: an automatic mode
+  // xCluster target applies the rows of a new colocated table before the table is added, and its
+  // reverse mapping repair needs the tombstones.
+  bool MayHaveVectorReverseMapping() override EXCLUDES(data_mutex_);
+
   // Apply path: a table tombstone was written for this table. Forward to DocReadContext so the
   // colocated tombstone-time cache is invalidated (watermark/generation advanced, cache cleared).
   void NotifyTableTombstoneWritten(ColocationId colocation_id, HybridTime write_ht) override;
@@ -998,13 +1005,17 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
   // KV-store for this Raft group.
   KvStoreInfo kv_store_;
 
+  // Cached MayHaveVectorReverseMapping(), reset when the tables, their schemas or packings change.
+  std::optional<bool> may_have_vector_reverse_mapping_ GUARDED_BY(data_mutex_);
+
   FsManager* const fs_manager_;
 
   // The directory where the write-ahead log for this Raft group is stored.
   std::string wal_dir_ GUARDED_BY(data_mutex_);
 
   // The current state of remote bootstrap for the tablet.
-  TabletDataState tablet_data_state_ GUARDED_BY(data_mutex_) = TABLET_DATA_UNKNOWN;
+  // Written under data_mutex_, read without it.
+  std::atomic<TabletDataState> tablet_data_state_{TABLET_DATA_UNKNOWN};
 
   // Record of the last opid logged by the tablet before it was last tombstoned. Has no meaning for
   // non-tombstoned tablets.
@@ -1026,7 +1037,8 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
 
   bool is_under_cdc_sdk_replication_ GUARDED_BY(data_mutex_) = false;
 
-  bool hidden_ GUARDED_BY(data_mutex_) = false;
+  // Written under data_mutex_, read without it.
+  std::atomic<bool> hidden_{false};
 
   HybridTime restoration_hybrid_time_ GUARDED_BY(data_mutex_) = HybridTime::kMin;
 

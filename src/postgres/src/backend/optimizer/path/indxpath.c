@@ -3055,6 +3055,17 @@ find_indexpath_quals(Path *bitmapqual, List **quals, List **preds)
 			*quals = lappend(*quals, iclause->rinfo->clause);
 		}
 		*preds = list_concat(*preds, ipath->indexinfo->indpred);
+
+		/*
+		 * YB: A bitmap index scan applies these clauses as storage filters,
+		 * and indexselectivity counts them.  They are used clauses like the
+		 * index clauses.  Otherwise choose_bitmap_and() could AND two paths
+		 * that apply the same clause and count its selectivity twice.
+		 */
+		*quals =
+			list_concat(*quals,
+						extract_actual_clauses(ipath->yb_bitmap_idx_filters,
+											   false));
 	}
 	else
 		elog(ERROR, "unrecognized node type: %d", nodeTag(bitmapqual));
@@ -5613,26 +5624,24 @@ yb_find_eq_const_for_var_in_clauses(Var *var, List *clauses)
 			rightop = (Node *) ((RelabelType *) rightop)->arg;
 
 		/*
-		 * The matched Const is substituted in place of the Var, so two things
-		 * must hold.  Its type must be binary-compatible with the Var's (e.g.
-		 * text for a varchar column); otherwise a cross-type equality such as
-		 * name_col = 'x'::text would splice a text Const where a name Var sat,
-		 * deriving a wrong value and silently dropping rows.  And it must be
-		 * non-null: a Var = NULL binding does not pin the column to a value, so
-		 * substituting it would derive a bogus condition.
+		 * The Const is substituted in place of the Var, so it must be
+		 * non-null (a Var = NULL binding does not pin the column to a value)
+		 * and must have the column's type or be an integer of another width,
+		 * which yb_expr_as_var_type converts --- see
+		 * yb_safe_to_substitute_for_var.
 		 */
 		if (IsA(leftop, Var) && IsA(rightop, Const) &&
 			((Var *) leftop)->varno == var->varno &&
 			((Var *) leftop)->varattno == var->varattno &&
 			!((Const *) rightop)->constisnull &&
-			IsBinaryCoercible(((Const *) rightop)->consttype, var->vartype))
+			yb_safe_to_substitute_for_var((Expr *) rightop, var))
 			return (Expr *) rightop;
 
 		if (IsA(rightop, Var) && IsA(leftop, Const) &&
 			((Var *) rightop)->varno == var->varno &&
 			((Var *) rightop)->varattno == var->varattno &&
 			!((Const *) leftop)->constisnull &&
-			IsBinaryCoercible(((Const *) leftop)->consttype, var->vartype))
+			yb_safe_to_substitute_for_var((Expr *) leftop, var))
 			return (Expr *) leftop;
 	}
 	return NULL;
@@ -5664,7 +5673,7 @@ yb_substitute_consts_mutator(Node *node, void *context)
 				yb_find_eq_const_for_var_in_clauses(var, ctx->clauses);
 
 			if (constval)
-				return (Node *) copyObject(constval);
+				return (Node *) yb_expr_as_var_type(copyObject(constval), var);
 
 			ctx->failed = true;
 			return NULL;

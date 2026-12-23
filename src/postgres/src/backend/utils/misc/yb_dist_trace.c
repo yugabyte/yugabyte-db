@@ -225,3 +225,10 @@ assign_yb_dist_tracecontext(const char *newval, void *extra)
 	yb_guc_remote_span_ctx = YBCGetValidSpanContext((const char *) extra);
 	MemoryContextSwitchTo(oldcontext);
 }
+
+/* See SetOtelLogThrottleIntervalSecsFromGuc. */
+void
+assign_yb_otel_log_throttle_interval_secs(int newval, void *extra)
+{
+	YBCSetOtelLogThrottleIntervalSecs(newval);
+}

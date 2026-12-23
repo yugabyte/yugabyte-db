@@ -40,7 +40,7 @@ const MonoDelta kRpcTimeout = 5s * kTimeMultiplier;
 // Test upgrade and rollback with a simple workload with updates and selects.
 class YcqlOnlyUpgradeTest : public UpgradeTestBase {
  public:
-  YcqlOnlyUpgradeTest() : UpgradeTestBase(kBuild_2_31_0_1900) {}
+  YcqlOnlyUpgradeTest() : UpgradeTestBase(kBuild_2_33_0_0) {}
 
   void SetUp() override {
     UpgradeTestBase::SetUp();

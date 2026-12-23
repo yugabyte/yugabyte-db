@@ -216,6 +216,9 @@ DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_pushdown_is_not_null, kLocalVolatile, false
 DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_enable_hash_batch_in, kLocalVolatile, false, true,
     "Enable batching of hash in queries.");
 
+DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_push_hash_column_lists_to_docdb, kLocalVolatile, false, true,
+    "Push hash column lists to DocDB.");
+
 DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_bypass_cond_recheck, kLocalVolatile, false, true,
     "DEPRECATED: no-op.");
 
@@ -451,7 +454,7 @@ DEFINE_RUNTIME_PG_FLAG(int32, yb_tcmalloc_skip_subrelease_long_interval, 0,
     "instead of returning them to the OS. 0 disables this lookback. Other TCMalloc releases in "
     "YSQL processes keep TCMalloc's own lookback.");
 
-DEFINE_RUNTIME_PG_FLAG(bool, yb_tcmalloc_release_after_statement, true,
+DEFINE_RUNTIME_PG_FLAG(bool, yb_tcmalloc_release_after_statement, false,
     "After each statement, return the free TCMalloc page heap memory of the YSQL backend to the "
     "OS. Free pages in partially used hugepages are returned unless "
     "ysql_yb_tcmalloc_skip_subrelease_short_interval or "

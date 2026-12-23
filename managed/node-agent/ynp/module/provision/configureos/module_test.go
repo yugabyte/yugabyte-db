@@ -317,6 +317,10 @@ restart_yb_user_manager_for_memlock
 
 // yb_user_manager_memlock reads the hard limit from /proc/<MainPID>/limits in bytes.
 func TestYbUserManagerMemlock(t *testing.T) {
+	// The function reads /proc/<pid>/limits, which macOS doesn't have.
+	if _, err := os.Stat("/proc/self"); err != nil {
+		t.Skip("no /proc on this host")
+	}
 	run, _ := render(t, false /*systemLevel*/, false /*isPreflightCheck*/)
 	// The harness lowers its own memlock to 64 KiB and stands in for the manager.
 	harness := shellFunc(t, run, "yb_user_manager_memlock") + `

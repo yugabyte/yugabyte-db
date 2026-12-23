@@ -1544,10 +1544,12 @@ Status CDCSDKYsqlTest::InitVirtualWAL(
     const xrepl::StreamId& stream_id, const std::vector<TableId> table_ids,
     const uint64_t session_id, const std::unique_ptr<ReplicationSlotHashRange>& slot_hash_range,
     bool include_oid_to_relfilenode, int timeout,
-    const std::vector<uint32_t>& publication_oids, bool pub_all_tables, RetryInit retry) {
+    const std::vector<uint32_t>& publication_oids, bool pub_all_tables, RetryInit retry,
+    uint64_t active_pid) {
   InitVirtualWALForCDCRequestPB init_req;
   init_req.set_stream_id(stream_id.ToString());
   init_req.set_session_id(session_id);
+  init_req.set_active_pid(active_pid);
   for (const auto& table_id : table_ids) {
     init_req.add_table_id(table_id);
   }
@@ -1861,6 +1863,13 @@ Result<int64> CDCSDKYsqlTest::GetChangeRecordCount(
     std::map<TabletId, std::vector<CDCSDKProtoRecordPB>> records) {
   std::vector<TabletId> tablet_ids;
   std::map<TabletId, CDCSDKCheckpointPB> explicit_checkpoints;
+  // Per tablet: where the last response left off, echoed back like the virtual WAL does.
+  struct StreamPosition {
+    int64_t safe_hybrid_time = -1;
+    int32_t wal_segment_index = 0;
+    int64_t max_index_in_sort_window = 0;
+  };
+  std::map<TabletId, StreamPosition> stream_positions;
   for (int i = 0; i < tablets.size(); ++i) {
     tablet_ids.push_back(tablets.Get(i).tablet_id());
   }
@@ -1887,6 +1896,12 @@ Result<int64> CDCSDKYsqlTest::GetChangeRecordCount(
       }
       // cdc_proxy_ is pinned to one tserver; let it forward to the leader if leadership moved.
       change_req.set_serve_as_proxy(true);
+      // The checkpoint cannot always move past a streamed txn (e.g. a later-HT op precedes its
+      // APPLY in the WAL); these fields tell the producer, on any peer, what was already sent.
+      const auto& stream_pos = stream_positions[tablet_ids[i]];
+      change_req.set_safe_hybrid_time(stream_pos.safe_hybrid_time);
+      change_req.set_wal_segment_index(stream_pos.wal_segment_index);
+      change_req.set_max_index_in_sort_window(stream_pos.max_index_in_sort_window);
 
       // If the stream is configured for explicit checkpointing, then we will populate the
       // explicit_cdc_sdk_checkpoint field as well.
@@ -1936,6 +1951,11 @@ Result<int64> CDCSDKYsqlTest::GetChangeRecordCount(
 
         tablet_to_checkpoint[tablet_ids[i]] = change_resp.cdc_sdk_checkpoint();
         explicit_checkpoints[tablet_ids[i]] = explicit_cp;
+        stream_positions[tablet_ids[i]] = {
+            .safe_hybrid_time =
+                change_resp.has_safe_hybrid_time() ? change_resp.safe_hybrid_time() : -1,
+            .wal_segment_index = change_resp.wal_segment_index(),
+            .max_index_in_sort_window = change_resp.max_index_in_sort_window()};
       } else {
         status = StatusFromPB(change_resp.error().status());
         if (status.IsTabletSplit()) {
@@ -1963,9 +1983,11 @@ Result<int64> CDCSDKYsqlTest::GetChangeRecordCount(
           tablet_ids.erase(find(tablet_ids.begin(), tablet_ids.end(), tablet_ids[i]));
 
           break;
-        } else if (status.IsNotFound() &&
-                   change_resp.error().code() == CDCErrorPB::TABLET_NOT_FOUND) {
-          // "Not leader" (e.g. leader moved mid-read) or tablet not yet on the leader.
+        } else if ((status.IsNotFound() &&
+                    change_resp.error().code() == CDCErrorPB::TABLET_NOT_FOUND) ||
+                   status.IsLeaderNotReadyToServe()) {
+          // "Not leader" (e.g. leader moved mid-read), tablet not yet on the leader, or a new
+          // leader (e.g. after a restart) has not yet replicated its first op.
           LOG(INFO) << "Retrying GetChanges on " << tablet_ids[i] << ": " << status;
           break;
         } else {
@@ -2686,6 +2708,25 @@ void CDCSDKYsqlTest::VerifyTablesInStreamMetadata(
         return false;
       },
       MonoDelta::FromSeconds(60), timeout_msg));
+}
+
+Result<HybridTime> CDCSDKYsqlTest::GetTimeTableLastAddedToPublication(
+    const client::YBTableName& table, const std::string& publication_name) {
+  auto table_info = test_cluster_.mini_cluster_->mini_master()->catalog_manager_impl().GetTableInfo(
+      table.table_id());
+  SCHECK(table_info, NotFound, Format("Table $0 not found", table.table_name()));
+  return table_info->LockForRead()->last_added_to_publication_hybrid_time(publication_name);
+}
+
+Result<HybridTime> CDCSDKYsqlTest::GetPendingCleanupTimeOfPublicationDroppedTable(
+    const xrepl::StreamId& stream_id, const client::YBTableName& table) {
+  auto stream = VERIFY_RESULT(
+      test_cluster_.mini_cluster_->mini_master()->catalog_manager_impl().GetXReplStreamInfo(
+          stream_id));
+  auto l = stream->LockForRead();
+  const auto& pending_cleanups = l->pb.cdcsdk_pending_cleanup_of_publication_dropped_tables();
+  const auto it = pending_cleanups.find(table.table_id());
+  return it == pending_cleanups.end() ? HybridTime::kInvalid : HybridTime(it->second);
 }
 
 void CDCSDKYsqlTest::VerifyTablesAndStateInStreamMetadata(
