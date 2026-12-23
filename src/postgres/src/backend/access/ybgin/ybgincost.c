@@ -57,7 +57,6 @@ typedef struct YbginColumnEntries
 	int			nitems;
 	int			maxitems;
 	Selectivity unlisted_frequency; /* assumed for an entry not among them */
-	bool		sorted;			/* in the order of ginCompareEntries() */
 } YbginColumnEntries;
 
 /*
@@ -247,17 +246,6 @@ ybgin_collect_column_entries(GinState *ginstate, VariableStatData *vardata,
 								values[i].frequency);
 }
 
-/* qsort_arg comparator of the entries of a YbginColumnEntries */
-static int
-ybgin_compare_column_entries(const void *a, const void *b, void *arg)
-{
-	return ginCompareEntries((GinState *) arg, 1,
-							 ((const YbginEntryFrequency *) a)->entry,
-							 GIN_CAT_NORM_KEY,
-							 ((const YbginEntryFrequency *) b)->entry,
-							 GIN_CAT_NORM_KEY);
-}
-
 /*
  * ybgin_entry_frequency
  *	  Number of index rows that a scan reads when it reads the entries of
@@ -273,73 +261,14 @@ ybgin_entry_frequency(GinState *ginstate, YbginColumnEntries *col,
 					  YbginEntryRange *range)
 {
 	Selectivity frequency = 0.0;
-	int			first = 0;
 
-	if (col->sorted)
-	{
-		int			end = col->nitems;
-
-		/* Skip to the first entry that is not below the range. */
-		while (first < end)
-		{
-			int			mid = first + (end - first) / 2;
-
-			if (ginCompareEntries(ginstate, 1, col->items[mid].entry,
-								  GIN_CAT_NORM_KEY, range->key,
-								  GIN_CAT_NORM_KEY) < 0)
-				first = mid + 1;
-			else
-				end = mid;
-		}
-	}
-
-	for (int i = first; i < col->nitems; i++)
+	for (int i = 0; i < col->nitems; i++)
 	{
 		if (ybgin_range_has_entry(ginstate, range, col->items[i].entry))
 			frequency += col->items[i].frequency;
-		else if (col->sorted)
-			break;
 	}
 
 	return Max(frequency, col->unlisted_frequency);
-}
-
-/*
- * ybgin_entry_frequency_over_queries
- *	  ybgin_entry_frequency() of a scan whose query is a value of another
- *	  relation, as in the inner scan of a nested loop join, averaged over the
- *	  rows of that relation.
- *
- * 'queries' has the statistics of the query, and its sample values
- * (ybgin_sample_values()) stand for its values.  A null has no index rows to
- * read.  The result is zero, for no estimate, where the statistics hold no
- * value and where a value gives a scan no entries to read.
- */
-static Selectivity
-ybgin_entry_frequency_over_queries(GinState *ginstate, YbginColumnEntries *col,
-								   VariableStatData *queries,
-								   StrategyNumber strategy)
-{
-	YbginSampleValue *values;
-	int			nvalues = ybgin_sample_values(queries, &values);
-	Selectivity frequency = 0.0;
-
-	qsort_arg(col->items, col->nitems, sizeof(YbginEntryFrequency),
-			  ybgin_compare_column_entries, ginstate);
-	col->sorted = true;
-
-	for (int i = 0; i < nvalues; i++)
-	{
-		YbginEntryRange range;
-
-		if (!ybginGetQueryEntryRange(ginstate, strategy, values[i].value,
-									 &range))
-			return 0.0;
-		frequency += values[i].frequency *
-			ybgin_entry_frequency(ginstate, col, &range);
-	}
-
-	return frequency;
 }
 
 /*
@@ -353,11 +282,9 @@ ybgin_entry_frequency_over_queries(GinState *ginstate, YbginColumnEntries *col,
  * fetched rows.
  *
  * The fetched fraction is ybgin_entry_frequency() of the entries that the
- * scan reads, no less than 'qual_selec' and no more than one.  The query is
- * a constant, or it is a value of another relation that has statistics, and
- * then the fraction is the average for a row of that relation.  Where the
- * query is neither, the scan has no entry to read or the indexed column has
- * no statistics, the fraction is 'qual_selec'.
+ * scan reads, no less than 'qual_selec' and no more than one.  Where the
+ * query is not a constant, the scan has no entry to read or the indexed
+ * column has no statistics, the fraction is 'qual_selec'.
  */
 static Selectivity
 ybgin_required_entry_selectivity(PlannerInfo *root, IndexOptInfo *index,
@@ -366,24 +293,21 @@ ybgin_required_entry_selectivity(PlannerInfo *root, IndexOptInfo *index,
 {
 	OpExpr	   *clause;
 	Node	   *query;
-	bool		query_is_const;
 	int			strategy;
 	Oid			lefttype;
 	Oid			righttype;
 	VariableStatData vardata;
-	VariableStatData queries;
 	Selectivity frequency = 0.0;
 
 	if (list_length(indexquals) != 1)
 		return qual_selec;
 	clause = castNode(OpExpr, linitial_node(RestrictInfo, indexquals)->clause);
 
-	/* As in gincost_opexpr() */
+	/* As in gincost_opexpr(), the query must reduce to a constant. */
 	query = estimate_expression_value(root, (Node *) lsecond(clause->args));
 	if (IsA(query, RelabelType))
 		query = (Node *) ((RelabelType *) query)->arg;
-	query_is_const = IsA(query, Const);
-	if (query_is_const && ((Const *) query)->constisnull)
+	if (!IsA(query, Const) || ((Const *) query)->constisnull)
 		return qual_selec;
 
 	get_op_opfamily_properties(clause->opno, index->opfamily[0], false,
@@ -391,9 +315,6 @@ ybgin_required_entry_selectivity(PlannerInfo *root, IndexOptInfo *index,
 
 	examine_variable(root, (Node *) linitial(clause->args),
 					 index->rel->relid, &vardata);
-	if (!query_is_const)
-		examine_variable(root, query, 0, &queries);
-
 	if (HeapTupleIsValid(vardata.statsTuple) &&
 		statistic_proc_security_check(&vardata,
 									  ginstate->extractValueFn[0].fn_oid) &&
@@ -407,33 +328,16 @@ ybgin_required_entry_selectivity(PlannerInfo *root, IndexOptInfo *index,
 		YbginColumnEntries col;
 		YbginEntryRange range;
 
-		if (query_is_const)
-		{
-			if (ybginGetQueryEntryRange(ginstate, strategy,
-										((Const *) query)->constvalue,
-										&range))
-			{
-				ybgin_collect_column_entries(ginstate, &vardata, &col);
-				frequency = ybgin_entry_frequency(ginstate, &col, &range);
-			}
-		}
-		else if (HeapTupleIsValid(queries.statsTuple) &&
-				 statistic_proc_security_check(&queries,
-											   ginstate->extractQueryFn[0].fn_oid) &&
-				 statistic_proc_security_check(&queries,
-											   ginstate->compareFn[0].fn_oid))
+		if (ybginGetQueryEntryRange(ginstate, strategy,
+									((Const *) query)->constvalue, &range))
 		{
 			ybgin_collect_column_entries(ginstate, &vardata, &col);
-			frequency = ybgin_entry_frequency_over_queries(ginstate, &col,
-														   &queries, strategy);
+			frequency = ybgin_entry_frequency(ginstate, &col, &range);
 		}
 
 		MemoryContextSwitchTo(oldcxt);
 		MemoryContextDelete(tmpcxt);
 	}
-
-	if (!query_is_const)
-		ReleaseVariableStats(queries);
 	ReleaseVariableStats(vardata);
 
 	return Min(Max(qual_selec, frequency), 1.0);
