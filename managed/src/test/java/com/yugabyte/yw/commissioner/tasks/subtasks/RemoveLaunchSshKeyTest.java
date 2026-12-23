@@ -197,6 +197,19 @@ public class RemoveLaunchSshKeyTest extends CommissionerBaseTest {
   }
 
   @Test
+  public void testCurrentKeyWithoutPublicKeyIsSkipped() throws IOException {
+    NodeDetails node = createUniverse(defaultProvider);
+    // An uploaded key: YBA keeps only its private key.
+    AccessKey accessKey = AccessKey.getOrBadRequest(defaultProvider.getUuid(), "current-key");
+    accessKey.getKeyInfo().publicKey = null;
+    accessKey.save();
+    mockImds(0, OLD_KEY);
+    run(node);
+    verify(mockNodeAgentClient, never()).executeCommand(any(NodeAgent.class), anyList());
+    verifyNothingRemoved();
+  }
+
+  @Test
   public void testUnparseableCurrentKeyFailsWithoutRemoving() throws IOException {
     NodeDetails node = createUniverse(defaultProvider);
     Files.writeString(
