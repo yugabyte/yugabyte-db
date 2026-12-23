@@ -51,7 +51,7 @@ Settings that a cached generic plan can ignore include the following:
 | Costs | `seq_page_cost`, `random_page_cost`, `cpu_tuple_cost`, `effective_cache_size` |
 | Cost model | `yb_enable_cbo`, `yb_enable_base_scans_cost_model`, `yb_enable_optimizer_statistics` |
 
-To avoid this, put the setting in the query text with a [hint](../../../launch-and-manage/monitor-and-alert/query-tuning/pg-hint-plan/#configuring-the-planner-method), for example, `/*+ Set(enable_seqscan off) */`. Statements are shared only when the query text is the same, so clients that send the query without the hint don't share its plan.
+To avoid this, put the setting in the query text with a [hint](../../../launch-and-manage/monitor-and-alert/query-tuning/pg-hint-plan/#configuring-the-planner-method), for example, `/*+ Set(enable_seqscan off) */`. The hint is part of the query text, and statements are shared only when the text is the same. The query with the hint therefore gets its own plan, separate from the plan shared by clients that send the query without it.
 
 ## Use sticky connections for long-running workloads
 
