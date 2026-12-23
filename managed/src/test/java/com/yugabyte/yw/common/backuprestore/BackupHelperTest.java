@@ -21,6 +21,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 
+import com.google.cloud.storage.StorageException;
 import com.google.protobuf.ByteString;
 import com.oracle.bmc.model.BmcException;
 import com.yugabyte.yw.commissioner.Commissioner;
@@ -1779,6 +1780,35 @@ public class BackupHelperTest extends FakeDBApplication {
         "Checking file existence on storage location failed: Error checking files on OCI"
             + " locations: OCI request failed: Busy. (503 ServiceUnavailable). OCI request ID:"
             + " req-id",
+        e.getMessage());
+  }
+
+  @Test
+  public void testCheckFileExistsOnBackupLocationClientErrorUsedAsIs() {
+    CustomerConfig config = ModelFactory.createS3StorageConfig(testCustomer, "test_S3_gcs_error");
+    // GCPUtil rethrows the client's StorageException as is. The HTTP error under it repeats the
+    // reason with the request and response.
+    StorageException clientError =
+        new StorageException(
+            403,
+            "Caller does not have storage.objects.list access",
+            new RuntimeException("403 Forbidden\nGET https://storage.example.com/b/bucket/o"));
+    when(mockAWSUtil.checkFileExists(any(), any(), anyString(), any(UUID.class), anyBoolean()))
+        .thenThrow(clientError);
+
+    RuntimeException e =
+        assertThrows(
+            RuntimeException.class,
+            () ->
+                spyBackupHelper.checkFileExistsOnBackupLocation(
+                    config,
+                    Collections.singleton("s3://foo/univ-000/backup-000"),
+                    testUniverse.getUniverseUUID(),
+                    YbcBackupUtil.YBC_SUCCESS_MARKER_FILE_NAME,
+                    true));
+    assertEquals(
+        "Checking file existence on storage location failed: Caller does not have"
+            + " storage.objects.list access",
         e.getMessage());
   }
 
