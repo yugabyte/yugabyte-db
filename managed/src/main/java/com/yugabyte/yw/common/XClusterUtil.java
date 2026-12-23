@@ -39,6 +39,14 @@ public class XClusterUtil {
   public static final String MINIMUM_VERSION_REPLICATION_PAUSED_STATUS_SUPPORT_PREVIEW =
       "2.25.0.0-b346";
 
+  // Before these versions, a target tserver that has no connection to the source universe cannot
+  // create a poller while the source is unreachable, so a paused replication group can have a
+  // tablet that never reports REPLICATION_PAUSED.
+  public static final String MINIMUM_VERSION_PAUSE_WITH_UNREACHABLE_SOURCE_SUPPORT_STABLE =
+      "2026.2.0.0-b0";
+  public static final String MINIMUM_VERSION_PAUSE_WITH_UNREACHABLE_SOURCE_SUPPORT_PREVIEW =
+      "2.31.0.0-b592";
+
   /**
    * Returns the YBDB version of the universe that xCluster feature gates must be evaluated against.
    * While a software upgrade is not finalized yet, the universe still behaves like the version it
@@ -96,6 +104,19 @@ public class XClusterUtil {
             getSoftwareVersionForFeatureGating(universe),
             MINIMUM_VERSION_REPLICATION_PAUSED_STATUS_SUPPORT_STABLE,
             MINIMUM_VERSION_REPLICATION_PAUSED_STATUS_SUPPORT_PREVIEW,
+            true /* suppressFormatError */)
+        >= 0;
+  }
+
+  /**
+   * Returns whether every poller of a paused replication group on the universe reports
+   * REPLICATION_PAUSED even when the source universe is unreachable.
+   */
+  public static boolean supportsPausingWithUnreachableSource(Universe universe) {
+    return Util.compareYBVersions(
+            getSoftwareVersionForFeatureGating(universe),
+            MINIMUM_VERSION_PAUSE_WITH_UNREACHABLE_SOURCE_SUPPORT_STABLE,
+            MINIMUM_VERSION_PAUSE_WITH_UNREACHABLE_SOURCE_SUPPORT_PREVIEW,
             true /* suppressFormatError */)
         >= 0;
   }

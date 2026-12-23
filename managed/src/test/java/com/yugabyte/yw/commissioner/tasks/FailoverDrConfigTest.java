@@ -16,6 +16,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
@@ -506,11 +507,16 @@ public class FailoverDrConfigTest extends CommissionerBaseTest {
     when(mockClient.listSnapshotRestorations(restorationUuid)).thenReturn(restoredResponse);
   }
 
-  // Sets the YBDB version of the target universe to one that reports the pollers of a paused
-  // replication as REPLICATION_PAUSED.
-  private void setTargetUniverseVersionWithReplicationPausedStatus() {
+  // A YBDB version that reports the pollers of a paused replication as REPLICATION_PAUSED, but
+  // where a tablet can be left without a poller, and so never report it, while the source universe
+  // is unreachable.
+  private static final String VERSION_WITH_REPLICATION_PAUSED_STATUS = "2025.2.1.0-b100";
+  // A YBDB version where every poller of a paused replication reports REPLICATION_PAUSED.
+  private static final String VERSION_WITH_PAUSE_WITH_UNREACHABLE_SOURCE = "2026.2.0.0-b100";
+
+  private void setTargetUniverseVersion(String ybSoftwareVersion) {
     UniverseDefinitionTaskParams details = targetUniverse.getUniverseDetails();
-    details.getPrimaryCluster().userIntent.ybSoftwareVersion = "2025.2.1.0-b100";
+    details.getPrimaryCluster().userIntent.ybSoftwareVersion = ybSoftwareVersion;
     targetUniverse.setUniverseDetails(details);
     targetUniverse.update();
   }
@@ -645,7 +651,7 @@ public class FailoverDrConfigTest extends CommissionerBaseTest {
   // reports that it is paused.
   @Test
   public void testPitrFailover_WaitsForPollersToStopBeforeReadingSafetime() throws Exception {
-    setTargetUniverseVersionWithReplicationPausedStatus();
+    setTargetUniverseVersion(VERSION_WITH_REPLICATION_PAUSED_STATUS);
     DrConfigTaskParams params = createPitrFailoverParams();
     PitrConfig pitrConfig = createTargetPitrConfig();
     String replicationGroupName = params.getOldXClusterConfig().getReplicationGroupName();
@@ -728,7 +734,7 @@ public class FailoverDrConfigTest extends CommissionerBaseTest {
   // The safetime is not final while a poller is running, so the failover must fail, not restore.
   @Test
   public void testPitrFailover_FailsWhenPollersDoNotStop() throws Exception {
-    setTargetUniverseVersionWithReplicationPausedStatus();
+    setTargetUniverseVersion(VERSION_WITH_PAUSE_WITH_UNREACHABLE_SOURCE);
     RuntimeConfigEntry.upsert(
         targetUniverse,
         UniverseConfKeys.xclusterReplicationPausedWaitTimeout.getKey(),
@@ -771,10 +777,83 @@ public class FailoverDrConfigTest extends CommissionerBaseTest {
     assertUniversesUnlocked();
   }
 
+  // On a YBDB version where a tablet can be left without a poller while the source universe is
+  // unreachable, its stream never reports that it is paused. Failing would block every retry of
+  // the failover, so it must wait for the timeout and then restore.
+  @Test
+  public void testPitrFailover_ContinuesWhenPollersDoNotStopOnVersionWithoutPauseFix()
+      throws Exception {
+    setTargetUniverseVersion(VERSION_WITH_REPLICATION_PAUSED_STATUS);
+    RuntimeConfigEntry.upsert(
+        targetUniverse,
+        UniverseConfKeys.xclusterReplicationPausedWaitTimeout.getKey(),
+        "2 seconds");
+    DrConfigTaskParams params = createPitrFailoverParams();
+    PitrConfig pitrConfig = createTargetPitrConfig();
+    String replicationGroupName = params.getOldXClusterConfig().getReplicationGroupName();
+
+    // The safetime is 1s until the replication is paused, and 5s after that.
+    long safetimeBeforePauseUs = 1_000_000L;
+    long safetimeAfterPauseUs = 5_000_000L;
+    AtomicBoolean replicationPaused = new AtomicBoolean(false);
+    AtomicBoolean safetimeFetchedAfterPause = new AtomicBoolean(false);
+    when(mockClient.setUniverseReplicationEnabled(anyString(), eq(false)))
+        .thenAnswer(
+            invocation -> {
+              replicationPaused.set(true);
+              return new SetUniverseReplicationEnabledResponse(0, "", null);
+            });
+    // The subtasks that delete the replication run after the safetime is fetched; as in the other
+    // tests, they get a cluster config without the replication group.
+    GetMasterClusterConfigResponse emptyClusterConfigResponse = mockClient.getMasterClusterConfig();
+    when(mockClient.getMasterClusterConfig())
+        .thenAnswer(
+            invocation ->
+                safetimeFetchedAfterPause.get()
+                    ? emptyClusterConfigResponse
+                    : pausedClusterConfigResponse(replicationGroupName, "stream1", "stream2"));
+    // The tablet of stream2 has no poller, so the master keeps the last status of the old one.
+    when(mockClient.getReplicationStatus(replicationGroupName))
+        .thenReturn(
+            new GetReplicationStatusResponse(
+                0,
+                "",
+                null,
+                List.of(
+                    replicationStatus("stream1", ReplicationErrorPb.REPLICATION_PAUSED),
+                    replicationStatus(
+                        "stream2", ReplicationErrorPb.REPLICATION_SOURCE_UNREACHABLE))));
+    when(mockClient.getXClusterSafeTime())
+        .thenAnswer(
+            invocation -> {
+              if (!replicationPaused.get()) {
+                return safeTimeResponse(namespace1Id, safetimeBeforePauseUs);
+              }
+              safetimeFetchedAfterPause.set(true);
+              return safeTimeResponse(namespace1Id, safetimeAfterPauseUs);
+            });
+    mockRestoreSnapshotSchedule(pitrConfig, safetimeAfterPauseUs);
+
+    TaskInfo taskInfo = submitTask(params);
+    assertNotNull(taskInfo);
+    assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
+
+    // It polls once a second until the timeout of two seconds.
+    verify(mockClient, atLeast(2)).getReplicationStatus(replicationGroupName);
+    InOrder inOrder = inOrder(mockClient);
+    inOrder.verify(mockClient).setUniverseReplicationEnabled(anyString(), eq(false));
+    inOrder.verify(mockClient, atLeast(2)).getReplicationStatus(replicationGroupName);
+    inOrder
+        .verify(mockClient)
+        .restoreSnapshotSchedule(
+            pitrConfig.getUuid(), TimeUnit.MICROSECONDS.toMillis(safetimeAfterPauseUs));
+    assertUniversesUnlocked();
+  }
+
   // Setting the timeout to zero is the way to fail over without waiting for the pollers.
   @Test
   public void testPitrFailover_ZeroTimeoutSkipsWaitingForPollers() throws Exception {
-    setTargetUniverseVersionWithReplicationPausedStatus();
+    setTargetUniverseVersion(VERSION_WITH_REPLICATION_PAUSED_STATUS);
     RuntimeConfigEntry.upsert(
         targetUniverse,
         UniverseConfKeys.xclusterReplicationPausedWaitTimeout.getKey(),

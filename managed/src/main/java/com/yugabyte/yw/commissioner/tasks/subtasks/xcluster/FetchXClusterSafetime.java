@@ -110,6 +110,12 @@ public class FetchXClusterSafetime extends XClusterConfigTaskBase {
    * A table with several tablets thus shows as paused as soon as one of its pollers has stopped and
    * none reports an error. The check is exact for a table with one tablet, such as the DDL queue of
    * automatic mode.
+   *
+   * <p>If the pollers do not stop before the timeout, the subtask fails only on a YBDB version
+   * where every poller of a paused group reports that it stopped. On an older version, a tablet
+   * whose leader moved to a tserver that has no connection to an unreachable source universe never
+   * gets a poller and never reports, so the wait cannot tell it from a poller that is still
+   * running; there the subtask logs a warning and reads the safetime.
    */
   private void waitForPollersToStop(XClusterConfig xClusterConfig, Universe targetUniverse) {
     Duration timeout =
@@ -149,6 +155,19 @@ public class FetchXClusterSafetime extends XClusterConfigTaskBase {
                 return streamIdsNotPaused.get().isEmpty();
               });
       if (!paused) {
+        if (!XClusterUtil.supportsPausingWithUnreachableSource(targetUniverse)) {
+          // Failing here would block every retry of a failover from a source that is down.
+          log.warn(
+              "The pollers of streams {} of {} did not stop in {} after the replication was"
+                  + " paused. Continuing because on the YBDB version of universe {} a stream may"
+                  + " never report that it stopped while the source universe is unreachable; the"
+                  + " safetime may not be final",
+              streamIdsNotPaused.get(),
+              xClusterConfig,
+              timeout,
+              targetUniverse.getUniverseUUID());
+          return;
+        }
         throw new RuntimeException(
             String.format(
                 "The pollers of streams %s of %s did not stop in %s after the replication was"
