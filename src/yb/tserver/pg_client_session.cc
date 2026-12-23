@@ -4503,14 +4503,6 @@ class PgClientSession::Impl {
       RETURN_NOT_OK(
           UpdateReadPointForXClusterConsistentReads(options, deadline, session.read_point()));
 
-      if (read_time_options.read_time_manipulation() ==
-              ReadTimeManipulation::ENSURE_READ_TIME_IS_SET &&
-          !session.read_point()->GetReadTime()) {
-        session.read_point()->SetCurrentReadTime();
-        VLOG_WITH_PREFIX(1) << "Setting current ht as read point "
-                            << session.read_point()->GetReadTime();
-      }
-
       if (!options.ddl_mode() && !options.use_legacy_catalog_session() &&
           read_time_options.defer_read_point()) {
         // For DMLs, only fast path writes cannot be deferred.
@@ -4526,6 +4518,14 @@ class PgClientSession::Impl {
           IllegalState, "Clamping applies to SERIALIZABLE txns only for catalog snapshot reads.");
         session.read_point()->SetCurrentReadTime(ClampUncertaintyWindow::kTrue);
         VLOG_WITH_PREFIX(2) << "Clamping read time to " << session.read_point()->GetReadTime();
+      }
+
+      if (read_time_options.read_time_manipulation() ==
+              ReadTimeManipulation::ENSURE_READ_TIME_IS_SET &&
+          !session.read_point()->GetReadTime()) {
+        session.read_point()->SetCurrentReadTime();
+        VLOG_WITH_PREFIX(1) << "Setting current ht as read point "
+                            << session.read_point()->GetReadTime();
       }
 
       // After clamping, so a clamped read keeps its empty uncertainty window. A reset read point

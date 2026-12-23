@@ -1732,7 +1732,8 @@ TEST_F(XClusterDBScopedTest, ParallelQueryOnTargetWhileSourceIsDown) {
   ASSERT_OK(conn.Execute("SET parallel_setup_cost = 0"));
   ASSERT_OK(conn.Execute("SET parallel_tuple_cost = 0"));
   ASSERT_OK(conn.Execute("SET min_parallel_table_scan_size = 0"));
-  ASSERT_OK(conn.Execute("SET debug_parallel_query = on"));
+  ASSERT_OK(conn.Execute("SET yb_parallel_range_rows = 1"));
+  ASSERT_OK(conn.Execute("SET yb_test_force_parallel = force"));
 
   // Autocommit, the first statement of a REPEATABLE READ block, and a READ COMMITTED block each
   // pick a new read time for the parallel query.
@@ -1742,10 +1743,16 @@ TEST_F(XClusterDBScopedTest, ParallelQueryOnTargetWhileSourceIsDown) {
     if (*begin) {
       ASSERT_OK(conn.Execute(begin));
     }
-    // Worker launch proves the query runs the parallel path.
-    const auto plan = ASSERT_RESULT(conn.FetchAllAsString(
-        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + count_query));
-    ASSERT_STR_CONTAINS(plan, "Workers Launched: 1");
+    // The leader and the workers must share one read time, so check that they share the scan too:
+    // Aggregate -> Gather -> parallel-aware scan.
+    auto explain = ASSERT_RESULT(conn.FetchRow<JsonDocument>(
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) " + count_query));
+    LOG(INFO) << "Plan: " << ASSERT_RESULT(explain.Root().ToString());
+    const auto gather = explain.Root()[0]["Plan"]["Plans"][0];
+    ASSERT_EQ(ASSERT_RESULT(gather["Node Type"].GetString()), "Gather");
+    ASSERT_EQ(ASSERT_RESULT(gather["Workers Launched"].GetInt64()), 2);
+    const auto scan = gather["Plans"][0];
+    ASSERT_TRUE(ASSERT_RESULT(scan["Parallel Aware"].GetBool()));
     ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(count_query)), kNumRows);
     if (*begin) {
       ASSERT_OK(conn.CommitTransaction());
