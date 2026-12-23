@@ -54,7 +54,6 @@ Settings that a cached generic plan can ignore include the following:
 To avoid this:
 
 - For statements with parameters, set `plan_cache_mode` to `force_custom_plan`. Each execution is then planned with the settings of the client running it, at the cost of planning every time. This doesn't help statements without parameters, which always use a generic plan.
-- Use the same planner settings on every connection for a given user and database. Set the defaults with `ALTER ROLE ... SET` or `ALTER DATABASE ... SET` rather than setting them on each connection.
 - To change a setting for one query, put it in the query text with a [hint](../../../launch-and-manage/monitor-and-alert/query-tuning/pg-hint-plan/#configuring-the-planner-method), for example, `/*+ Set(enable_seqscan off) */`. Statements are shared only when the query text is the same, so clients that send the query without the hint don't share its plan.
 
 ## Use sticky connections for long-running workloads
