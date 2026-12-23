@@ -3,7 +3,7 @@ description: |
   PerfAdvisorEndpointSpec
 
   User specification for a Perf Advisor Endpoint - an external Perf Advisor that a universe
-  registered in online mode forwards its collected data to. All these properties can be edited.
+  registered in connected mode forwards its collected data to. All these properties can be edited.
 type: object
 required:
   - name

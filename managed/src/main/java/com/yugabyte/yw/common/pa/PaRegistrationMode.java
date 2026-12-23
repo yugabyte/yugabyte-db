@@ -49,7 +49,7 @@ public enum PaRegistrationMode {
   }
 
   /**
-   * The mode a universe already registered with PA is in. Registrations made before online mode
+   * The mode a universe already registered with PA is in. Registrations made before connected mode
    * existed carry no collection mode, and PA defaults those to LOCAL.
    */
   public static PaRegistrationMode of(PerfAdvisorClient.UniverseMetadata metadata) {
@@ -59,7 +59,7 @@ public enum PaRegistrationMode {
     return metadata.isMetricsExportToPrometheusEnabled() ? ADVANCED : BASIC;
   }
 
-  /** Maps the pre-online {@code advancedObservability} boolean onto the equivalent mode. */
+  /** Maps the pre-connected-mode {@code advancedObservability} boolean onto the equivalent mode. */
   public static PaRegistrationMode of(boolean advancedObservability) {
     return advancedObservability ? ADVANCED : BASIC;
   }

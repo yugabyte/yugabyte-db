@@ -48,6 +48,7 @@ import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.TelemetryProvider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
+import com.yugabyte.yw.models.helpers.CrossCloudFederationDirections;
 import com.yugabyte.yw.models.helpers.CrossCloudFederationTarget;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
@@ -64,6 +65,7 @@ import com.yugabyte.yw.nodeagent.GcsConfig;
 import com.yugabyte.yw.nodeagent.InstallOtelCollectorInput;
 import com.yugabyte.yw.nodeagent.InstallSoftwareInput;
 import com.yugabyte.yw.nodeagent.InstallYbcInput;
+import com.yugabyte.yw.nodeagent.OciSourceConfig;
 import com.yugabyte.yw.nodeagent.S3Config;
 import com.yugabyte.yw.nodeagent.ServerControlInput;
 import com.yugabyte.yw.nodeagent.ServerControlType;
@@ -746,8 +748,17 @@ public class NodeAgentRpcPayload {
       throw new RuntimeException(
           "Source and target cloud are required to configure cross-cloud federation");
     }
+    if (!CrossCloudFederationDirections.isSupported(sourceCloud, target.targetCloud)) {
+      throw new RuntimeException(
+          String.format(
+              "Cross-cloud federation from %s to %s is not supported",
+              sourceCloud, target.targetCloud));
+    }
     builder.setSourceCloud(toProto(sourceCloud));
     builder.setTargetCloud(toProto(target.targetCloud));
+    if (sourceCloud == CloudType.oci) {
+      builder.setOciSource(ociSource(provider));
+    }
 
     // Provider-audience mode: YBA passes only static config, never a minted credential. Reaching
     // GCS renders the external_account JSON from the audience; reaching S3 renders the
@@ -777,12 +788,26 @@ public class NodeAgentRpcPayload {
     return builder.build();
   }
 
+  /** The identity domain where a node on OCI exchanges its instance principal for a JWT. */
+  @VisibleForTesting
+  static OciSourceConfig ociSource(Provider provider) {
+    String identityDomainUrl = CloudInfoInterface.getOciIdentityDomainUrl(provider);
+    if (identityDomainUrl == null) {
+      throw new RuntimeException(
+          "An OCI identity domain URL must be set on the provider to configure federated IAM on a"
+              + " node running on OCI");
+    }
+    return OciSourceConfig.newBuilder().setIdentityDomainUrl(identityDomainUrl).build();
+  }
+
   private static ConfigureCloudFederationInput.CloudProvider toProto(CloudType cloud) {
     switch (cloud) {
       case aws:
         return ConfigureCloudFederationInput.CloudProvider.AWS;
       case gcp:
         return ConfigureCloudFederationInput.CloudProvider.GCP;
+      case oci:
+        return ConfigureCloudFederationInput.CloudProvider.OCI;
       default:
         throw new RuntimeException("Cross-cloud federation does not support cloud " + cloud);
     }

@@ -33,6 +33,7 @@
 /* YB includes */
 #include "common/pg_yb_common.h"
 
+
 /*
  * The postmaster is signaled by its children by sending SIGUSR1.  The
  * specific reason is communicated via flags in shared memory.  We keep

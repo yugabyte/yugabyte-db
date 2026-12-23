@@ -184,6 +184,7 @@ ADD_YB_TEST(cdcsdk_gflag-test)
 ADD_YB_TEST(stateful_services/stateful_service-itest)
 ADD_YB_TEST(master_heartbeat-itest)
 ADD_YB_TEST(tier_migration-itest)
+ADD_YB_TEST(connectivity_poller-itest)
 
 # Tests which fail on purpose for checking Jenkins test failures reporting, disabled
 # (commented out) by default:
@@ -246,6 +247,7 @@ YB_TEST_TARGET_LINK_LIBRARIES(sys_catalog-itest pg_wrapper_test_base)
 ADD_YB_TEST(sys_catalog_respect_affinity-test)
 ADD_YB_TEST(quiescent_tablet-itest)
 ADD_YB_TEST(restart-test)
+ADD_YB_TEST(idle_raft_load-itest)
 ADD_YB_TEST(yb-ts-cli-itest)
 ADD_YB_TEST_DEPENDENCIES(yb-ts-cli-itest
   yb-ts-cli)

@@ -2254,6 +2254,18 @@ typedef struct YbIndexPathInfo
  * depth-first traversal.  We also don't have read support at the moment.
  *
  * 'yb_path_info' contains info propagated for YugabyteDB.
+ *
+ * YB: 'yb_startup_rows' is the number of the path's rows whose storage work
+ * its startup_cost pays for: the rows of a scan's first response
+ * (yb_charge_startup_cost_by_first_batch), or the rows the leader of a Gather
+ * or Gather Merge can read when the node returns its first row.  It is 0 for
+ * a path whose run cost is spread over all of its rows.
+ * 'yb_even_run_cost' is the part of the path's run cost that is spread evenly
+ * over all of its rows, such as the cost of local filters and of the target
+ * list.  The rest of the run cost is for the rows after the first
+ * yb_startup_rows.  Read the two with yb_path_startup_rows() and
+ * yb_path_even_run_cost(), which look through the path types that do not
+ * store them.
  */
 typedef struct Path
 {
@@ -2310,6 +2322,8 @@ typedef struct Path
 	uint32		ybUniqueId;		/* unique id of Path */
 	bool		ybIsHinted;		/* does this represent a hint path? */
 	bool		ybHasHintedUid; /* force this path using UID? */
+	Cardinality yb_startup_rows;	/* rows that startup_cost pays for */
+	Cost		yb_even_run_cost;	/* run cost spread over all rows */
 } Path;
 
 /* Macro for extracting a path's parameterization relids; beware double eval */
@@ -2369,6 +2383,11 @@ typedef struct Path
  * possible to determine at a later stage.
  *
  * 'yb_index_path_info' contains info propagated for YugabyteDB.
+ *
+ * 'yb_bitmap_idx_filters' is the list of RestrictInfos that 'indexselectivity'
+ * counts as storage filters of a bitmap index scan.  The plan of the scan can
+ * apply more filters than these.  Only yb_cost_index() sets the list.  A flat
+ * copy of the path that cost_index() costs again keeps the old list.
  *----------
  */
 typedef struct IndexPath
@@ -2387,6 +2406,7 @@ typedef struct IndexPath
 	int			ybctid_width;
 	YbPlanInfo	yb_plan_info;
 	YbIndexPathInfo yb_index_path_info; /* fields used for YugabyteDB */
+	List	   *yb_bitmap_idx_filters;
 } IndexPath;
 
 /*

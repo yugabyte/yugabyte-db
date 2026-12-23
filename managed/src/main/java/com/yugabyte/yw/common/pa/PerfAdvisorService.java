@@ -30,6 +30,7 @@ import com.yugabyte.yw.forms.paging.PaUniversePagedApiQuery;
 import com.yugabyte.yw.forms.paging.PaUniversePagedApiResponse;
 import com.yugabyte.yw.metrics.MetricQueryHelper;
 import com.yugabyte.yw.metrics.MetricQueryResponse;
+import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.PACollector;
 import com.yugabyte.yw.models.PerfAdvisorEndpoint;
@@ -219,6 +220,9 @@ public class PerfAdvisorService {
             .findList()
             .stream()
             .collect(Collectors.toMap(PerfAdvisorEndpoint::getUuid, PerfAdvisorEndpoint::getName));
+    Map<UUID, String> integrationNames =
+        AeonIntegration.list(collector.getCustomerUUID()).stream()
+            .collect(Collectors.toMap(AeonIntegration::getUuid, AeonIntegration::getName));
 
     Stream<PaUniverseInfo> infoStream =
         allMetadata.stream()
@@ -230,15 +234,20 @@ public class PerfAdvisorService {
                   info.setUniverseName(universe.map(Universe::getName).orElse(null));
                   info.setAdvancedObservability(meta.isMetricsExportToPrometheusEnabled());
                   info.setMode(PaRegistrationMode.of(meta));
-                  // The collector's export config ids are Perf Advisor Endpoint uuids by
-                  // construction, so the name comes from the local record.
-                  UUID endpointUuid =
+                  // The collector's export config ids are the uuids of Perf Advisor Endpoints or
+                  // Aeon integrations by construction, so the kind and name come from the local
+                  // records.
+                  UUID destinationUuid =
                       CollectionUtils.isEmpty(meta.getExportConfigIds())
                           ? null
                           : meta.getExportConfigIds().get(0);
-                  info.setPaEndpointUuid(endpointUuid);
-                  info.setPaEndpointName(
-                      endpointUuid == null ? null : endpointNames.get(endpointUuid));
+                  if (destinationUuid != null && integrationNames.containsKey(destinationUuid)) {
+                    info.setAeonIntegrationUuid(destinationUuid);
+                    info.setAeonIntegrationName(integrationNames.get(destinationUuid));
+                  } else if (destinationUuid != null) {
+                    info.setPaEndpointUuid(destinationUuid);
+                    info.setPaEndpointName(endpointNames.get(destinationUuid));
+                  }
                   return info;
                 });
 

@@ -160,7 +160,7 @@ public class PerfAdvisorComponent implements SupportBundleComponent {
   }
 
   /**
-   * A universe registered in online mode is scraped by this collector but stored on an external
+   * A universe registered in connected mode is scraped by this collector but stored on an external
    * Perf Advisor, so there is nothing here to put in a bundle. Asking for one anyway would produce
    * an empty dump and a misleading impression that the data was captured.
    */
@@ -171,7 +171,7 @@ public class PerfAdvisorComponent implements SupportBundleComponent {
       return false;
     }
     log.warn(
-        "Universe {} is collected in online mode - its Performance Advisor data lives on an"
+        "Universe {} is collected in connected mode - its Performance Advisor data lives on an"
             + " external collector. Skipping PA support bundle.",
         universe.getUniverseUUID());
     return true;

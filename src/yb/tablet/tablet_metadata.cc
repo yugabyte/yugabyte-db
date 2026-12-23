@@ -1422,6 +1422,7 @@ Status RaftGroupMetadata::LoadFromSuperBlock(const RaftGroupReplicaSuperBlockPB&
     primary_table_id_ = superblock.primary_table_id();
     colocated_ = superblock.colocated();
 
+    may_have_vector_reverse_mapping_.reset();
     RETURN_NOT_OK(kv_store_.LoadFromPB(
         log_prefix_, superblock.kv_store(), primary_table_id_, local_superblock));
 
@@ -1603,6 +1604,7 @@ Status RaftGroupMetadata::MergeWithRestored(
   RETURN_NOT_OK(ReadSuperBlockFromDisk(&snapshot_superblock, path));
   LOG_WITH_FUNC(INFO) << "Snapshot superblock: " << AsString(snapshot_superblock);
   std::lock_guard lock(data_mutex_);
+  may_have_vector_reverse_mapping_.reset();
   return kv_store_.MergeWithRestored(
       snapshot_superblock.kv_store(), primary_table_id_, colocated_, overwrite);
 }
@@ -1756,6 +1758,7 @@ void RaftGroupMetadata::SetSchemaUnlocked(const Schema& schema,
                       << " to \n" << AsString(new_table_info);
   auto old_index_map = it->second->index_map;
   it->second.swap(new_table_info);
+  may_have_vector_reverse_mapping_.reset();
   UpdateVectorIndexDeactivationUnlocked(*old_index_map, index_map, hybrid_time);
   // Update op id if it is a change metadata operation.
   // We don't update if the passed op id is invalid. Cases when this will happen:
@@ -1830,6 +1833,7 @@ void RaftGroupMetadata::InsertPackedSchemaForXClusterTarget(
       *temp_table_info, (*table_info_ptr)->schema(), index_map, dropped_cols, version);
 
   table_info_ptr->swap(new_table_info);
+  may_have_vector_reverse_mapping_.reset();
 
   // Also update the colocation map if needed.
   if (target_table_id != primary_table_id_ && schema.has_colocation_id()) {
@@ -1929,6 +1933,7 @@ Result<TableInfoPtr> RaftGroupMetadata::AddTable(
     VLOG_WITH_PREFIX(1) << "Added table with schema version " << schema_version << "\n"
                         << AsString(new_table_info);
     kv_store_.UpdateColocationMap(new_table_info);
+    may_have_vector_reverse_mapping_.reset();
     return new_table_info;
   }
 
@@ -1976,6 +1981,7 @@ void RaftGroupMetadata::RemoveTable(const TableId& table_id, const OpId& op_id) 
       kv_store_.colocation_to_table.erase(colocation_id);
     }
     tables.erase(it);
+    may_have_vector_reverse_mapping_.reset();
   }
   OnChangeMetadataOperationAppliedUnlocked(op_id);
 }
@@ -2547,6 +2553,32 @@ Status RaftGroupMetadata::CheckColocationPacking(
   return packing.status();
 }
 
+bool RaftGroupMetadata::MayHaveVectorReverseMapping() {
+  std::lock_guard lock(data_mutex_);
+  if (may_have_vector_reverse_mapping_) {
+    return *may_have_vector_reverse_mapping_;
+  }
+  bool has_vectors = false;
+  bool writes_reverse_mapping = false;
+  for (const auto& [_, table_info] : kv_store_.tables) {
+    // Indexes have no reverse mapping of their own. A replayed write can be older than the drop of
+    // the vector column, which then only the old packings have.
+    if (table_info->index_info ||
+        !(table_info->schema().has_vectors() ||
+          table_info->doc_read_context->schema_packing_storage.HasVectorColumns())) {
+      continue;
+    }
+    has_vectors = true;
+    if (table_info->schema().table_properties().writes_vector_reverse_mapping()) {
+      writes_reverse_mapping = true;
+      break;
+    }
+  }
+  // See the MayHaveVectorReverseMapping comment for why it is true without vector tables.
+  may_have_vector_reverse_mapping_ = !has_vectors || writes_reverse_mapping;
+  return *may_have_vector_reverse_mapping_;
+}
+
 // Apply path: table tombstone written for this colocation id, invalidate its tombstone-time cache.
 // Invalidates under data_mutex_, which the TableInfo rebuilds that carry the cache state (schema
 // GC, backfill done) also hold, so a notify lands either on the old context before the copy or on
@@ -3080,6 +3112,7 @@ Status RaftGroupMetadata::SetTableInfoUnlocked(
     table_it->second = new_table_info;
   }
   it->second = new_table_info;
+  may_have_vector_reverse_mapping_.reset();
   return Status::OK();
 }
 

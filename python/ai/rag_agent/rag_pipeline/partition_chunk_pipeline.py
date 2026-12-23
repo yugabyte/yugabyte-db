@@ -61,9 +61,11 @@ _STRATEGIES = (STRATEGY_PARAGRAPH, STRATEGY_PROSE_MERGE, STRATEGY_DUMP_OBJECTS)
 
 def is_content_aware_chunking_enabled() -> bool:
     """Off by default. On, it changes the chunks of text/plain uploads that
-    name no splitter and profile as prose or a SQL dump.
+    name no splitter and profile as prose or a SQL dump. With
+    ENABLE_FINETUNING, it also splits a Markdown file or PDF with no heading
+    the way prose is split (md_parser._split_headingless).
 
-    It applies to a document's first attempt only. A retry reuses the strategy
+    For text/plain it applies to a document's first attempt only. A retry reuses the strategy
     the earlier attempt recorded (see stream_partition_and_chunk), so flipping
     the flag mid-ingestion does not leave two chunk sets for one document.
     """
