@@ -599,7 +599,7 @@ void PgLibPqTest::TestMultiBankAccount(IsolationLevel isolation, const bool colo
           ASSERT_OK(conn.Execute("ROLLBACK;"));
         }
         if (!status.ok()) {
-          ASSERT_TRUE(TransactionalFailure(status)) << status;
+          ASSERT_TRUE(HasTransactionError(status)) << status;
         } else {
           LOG(INFO) << "Updated: " << from << " => " << to << " by " << amount;
           ++writes;
@@ -615,7 +615,7 @@ void PgLibPqTest::TestMultiBankAccount(IsolationLevel isolation, const bool colo
     while (!stop_flag.load(std::memory_order_acquire)) {
       auto sum = ReadSumBalance(&connection, kAccounts, isolation, &counter);
       if (!sum.ok()) {
-        ASSERT_TRUE(TransactionalFailure(sum.status())) << sum.status();
+        ASSERT_TRUE(HasTransactionError(sum.status())) << sum.status();
       } else {
         ASSERT_EQ(*sum, kAccounts * kInitialBalance);
         ++reads;
@@ -644,6 +644,13 @@ void PgLibPqTest::TestMultiBankAccount(IsolationLevel isolation, const bool colo
     EXPECT_EQ(*sum, kAccounts * kInitialBalance);
     return true;
   }, 10s, "Final read"));
+
+  if (isolation == IsolationLevel::SERIALIZABLE_ISOLATION) {
+    // The SERIALIZABLE tests run with wait queues, which poll the local participant for the status
+    // of each waiter. A waiter that has not written to that tablet yet is unknown there, so
+    // transaction_not_found grows with the time spent waiting.
+    return;
+  }
 
   auto total_not_found = 0;
   for (auto* tserver : cluster_->tserver_daemons()) {
@@ -701,11 +708,11 @@ TEST_F_EX(
   TestMultiBankAccount(IsolationLevel::SNAPSHOT_ISOLATION, /*colocation=*/true);
 }
 
-TEST_F_EX(PgLibPqTest, MultiBankAccountSerializable, PgLibPqFailOnConflictTest) {
+TEST_F(PgLibPqTest, MultiBankAccountSerializable) {
   TestMultiBankAccount(IsolationLevel::SERIALIZABLE_ISOLATION);
 }
 
-TEST_F_EX(PgLibPqTest, MultiBankAccountSerializableWithColocation, PgLibPqFailOnConflictTest) {
+TEST_F(PgLibPqTest, MultiBankAccountSerializableWithColocation) {
   TestMultiBankAccount(IsolationLevel::SERIALIZABLE_ISOLATION, /*colocation=*/true);
 }
 
