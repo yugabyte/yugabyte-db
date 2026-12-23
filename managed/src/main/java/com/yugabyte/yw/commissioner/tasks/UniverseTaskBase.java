@@ -8699,6 +8699,26 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
    * nodes, such as a removed and released one, are not stopped and may have no instance. Only
    * existence is checked: a stopped VM must still pause.
    */
+  /**
+   * Elsewhere pause stops the DB and then fails. Local covers imported universes, where pause only
+   * stops processes.
+   */
+  public static void checkCloudSupportsPause(Universe universe) {
+    for (Cluster cluster : universe.getUniverseDetails().clusters) {
+      cluster.userIntent.getAllCloudTypes().stream()
+          .filter(cloud -> !cloud.isPublicCloud() && cloud != CloudType.local)
+          .findFirst()
+          .ifPresent(
+              cloud -> {
+                throw new PlatformServiceException(
+                    BAD_REQUEST,
+                    String.format(
+                        "Cannot pause universe %s: pause is not supported for %s providers.",
+                        universe.getName(), cloud));
+              });
+    }
+  }
+
   protected void checkNodeInstancesExistForPause(Universe universe) {
     if (universe.getUniverseDetails().isImportedUniverse()) {
       return;
