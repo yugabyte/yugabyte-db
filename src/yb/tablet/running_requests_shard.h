@@ -43,6 +43,7 @@ class RunningRequestsShard : public CpuShard {
     absl::MutexLock lock(&mutex_);
     // Set before the id is allocated, so a HasRunning that returns false precedes the
     // allocation: the request registers after the check that RemoveUnlocked makes.
+    // seq_cst is required, see has_running_.
     has_running_.store(true, std::memory_order_seq_cst);
     auto result = allocate_id();
     if (!result.ok()) {
@@ -79,7 +80,19 @@ class RunningRequestsShard : public CpuShard {
   }
 
  private:
-  // Whether running_ is not empty. Written under mutex_.
+  // Whether running_ is not empty. Written under mutex_, but loaded without it by
+  // TransactionParticipant::Impl. seq_cst is required here and on cleanup_request_bound_, closing_
+  // and request_serial_, since each side stores and then loads what the other side stores, which
+  // acquire/release does not order:
+  // - A registering request stores true, allocates its id, then reads the DB. An apply writes the
+  //   regular DB, then RemoveUnlocked stores max to cleanup_request_bound_ and loads has_running_.
+  //   If it loads false, it removes the transaction at once, so the request must see the applied
+  //   records. The DB accesses are not seq_cst: the fetch_add in NextRequestId keeps the reads
+  //   after the store of true, and the store of max keeps the load after the writes.
+  // - A completing request stores false, then loads cleanup_request_bound_. Either RemoveUnlocked
+  //   loads false, or the request sees the raised bound and runs the cleanup.
+  // - A completing request stores false, then loads closing_. StartShutdown sets closing_, then
+  //   CompleteShutdown loads has_running_. Either it loads false, or the request notifies it.
   std::atomic<bool> has_running_{false};
   // Ids of running requests, stored in increasing order.
   std::deque<int64_t> running_ GUARDED_BY(mutex_);

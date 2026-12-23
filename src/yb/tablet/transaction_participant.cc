@@ -260,7 +260,8 @@ class PostponedForPendingApplies : public consensus::PostponedApply {
   std::vector<std::weak_ptr<RunningTransaction>> transactions;
 };
 
-// How often completing requests check the remove queue while it is not empty.
+// How often completing requests that do not run the cleanup check the remove queue while it is not
+// empty.
 constexpr auto kRemoveQueueCheckInterval = 1ms;
 
 constexpr size_t kSIModeIdx = 0;
@@ -444,7 +445,8 @@ class TransactionParticipant::Impl
   }
 
   bool Closing() const override {
-    return closing_.load(std::memory_order_acquire);
+    // seq_cst is required by UnregisterRequest, see RunningRequestsShard::has_running_.
+    return closing_.load(std::memory_order_seq_cst);
   }
 
   Status CheckClosing() const override {
@@ -725,8 +727,9 @@ class TransactionParticipant::Impl
     MaybeProcessRemoveQueue();
   }
 
-  // Remove queue entries wait for safe time, not for requests, so completing requests only
-  // check them at most once per kRemoveQueueCheckInterval, sooner than Poll.
+  // Remove queue entries wait for safe time, not for requests, so completing requests that do not
+  // run CleanTransactionsUnlocked check them at most once per kRemoveQueueCheckInterval, sooner
+  // than Poll.
   void MaybeProcessRemoveQueue() EXCLUDES(mutex_) {
     auto next = next_remove_queue_check_.load(std::memory_order_relaxed);
     if (next == CoarseTimePoint::max()) {
@@ -770,9 +773,10 @@ class TransactionParticipant::Impl
   }
 
   // Stored before a scan of the running requests, so a request that completes after the scan saw
-  // it running loads max or a bound that a later scan under mutex_ computed. Such a bound is below
-  // the request only if the queue front waits for an earlier request, whose completion runs the
-  // cleanup. Every store of a lower bound must follow such a scan.
+  // it running loads max or a bound that a later scan under mutex_ computed. Such a bound is not
+  // above the request only if the queue front waits for an earlier request, whose completion runs
+  // the cleanup, or if it is 0, when the queue is empty or Poll retries it. Every store of a lower
+  // bound must follow such a scan.
   void ResetCleanupRequestBound() REQUIRES(mutex_) {
     cleanup_request_bound_.store(std::numeric_limits<int64_t>::max(), std::memory_order_seq_cst);
   }
