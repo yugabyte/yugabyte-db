@@ -134,6 +134,7 @@ ADD_YB_LIBRARY(
 add_dependencies(tablet gen_src_yb_tserver_tserver_proto)
 
 target_link_libraries(tablet
+  cdc_flags
   tablet_proto
   yb_common
   gutil
