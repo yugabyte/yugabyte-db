@@ -161,29 +161,25 @@ export function buildPrimaryCloudList(
   ];
 }
 
-function regionCodeToProviderUuid(regions: Region[]): Map<string, string> {
-  const map = new Map<string, string>();
-  for (const region of regions) {
-    if (region.code && region.providerUuid) {
-      map.set(region.code, region.providerUuid);
-    }
-  }
-  return map;
-}
-
 function partitionPlacementRegionsByProvider(
   regionList: PlacementRegion[],
   providers: ProviderType[],
   formRegions: Region[]
 ): Map<string, PlacementRegion[]> {
-  const codeToProvider = regionCodeToProviderUuid(formRegions);
+  // Region uuids are unique; codes are not (providers can share one).
+  const regionUuidToProvider = new Map<string, string>();
+  for (const region of formRegions) {
+    if (region.uuid && region.providerUuid) {
+      regionUuidToProvider.set(region.uuid, region.providerUuid);
+    }
+  }
   const byProvider = new Map<string, PlacementRegion[]>();
   for (const provider of providers) {
     byProvider.set(provider.uuid, []);
   }
   for (const placementRegion of regionList) {
-    const providerUuid = placementRegion.code
-      ? codeToProvider.get(placementRegion.code)
+    const providerUuid = placementRegion.uuid
+      ? regionUuidToProvider.get(placementRegion.uuid)
       : undefined;
     if (!providerUuid || !byProvider.has(providerUuid)) continue;
     byProvider.get(providerUuid)!.push(placementRegion);

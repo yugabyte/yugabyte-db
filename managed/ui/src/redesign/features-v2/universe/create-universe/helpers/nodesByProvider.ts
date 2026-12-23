@@ -1,3 +1,4 @@
+import { mapValues } from 'lodash';
 import { ProviderType } from '../steps/general-settings/dtos';
 import { NodeAvailabilityProps, Zone } from '../steps/nodes-availability/dtos';
 import { Region } from '../../../../features/universe/universe-form/utils/dto';
@@ -44,18 +45,24 @@ export function getNodeCountFromByProvider(
   return flattenZonesList(byProvider).reduce((sum, zone) => sum + (zone?.nodeCount ?? 0), 0);
 }
 
-/** Merge per-provider AZ maps by region code (payload / review readers). */
+/** Splits a flattened `${providerUuid}:${regionCode}` AZ-map key; bare region codes have no provider. */
+export function parseScopedRegionKey(key: string): { providerUuid?: string; regionCode: string } {
+  const sep = key.indexOf(':');
+  return sep > 0
+    ? { providerUuid: key.slice(0, sep), regionCode: key.slice(sep + 1) }
+    : { regionCode: key };
+}
+
+/**
+ * Merge per-provider AZ maps (payload / review readers). Keys are `${providerUuid}:${regionCode}`
+ * because providers can share a region code; resolve them with `findRegionForAzKey`.
+ */
 export function mergeAvailabilityZonesFromNodesByProvider(
   nodesByProvider?: Record<string, NodeAvailabilityProps> | null
 ): NodeAvailabilityProps['availabilityZones'] {
-  if (!nodesByProvider) return {};
-  const merged: NodeAvailabilityProps['availabilityZones'] = {};
-  for (const slice of Object.values(nodesByProvider)) {
-    for (const [regionCode, zones] of Object.entries(slice?.availabilityZones ?? {})) {
-      merged[regionCode] = zones ?? [];
-    }
-  }
-  return merged;
+  return flattenAvailabilityZonesByProvider(
+    mapValues(nodesByProvider ?? {}, (slice) => slice?.availabilityZones ?? {})
+  );
 }
 
 /**
@@ -111,10 +118,8 @@ export function unflattenAvailabilityZonesByProvider(
     next[provider.uuid] = {};
   }
   for (const [key, zones] of Object.entries(flat ?? {})) {
-    const sep = key.indexOf(':');
-    if (sep < 0) continue;
-    const providerUuid = key.slice(0, sep);
-    const regionCode = key.slice(sep + 1);
+    const { providerUuid, regionCode } = parseScopedRegionKey(key);
+    if (!providerUuid) continue;
     if (!next[providerUuid]) next[providerUuid] = {};
     next[providerUuid][regionCode] = zones ?? [];
   }
@@ -150,41 +155,6 @@ export function buildNodesByProvider(
     };
   }
   return result;
-}
-
-/**
- * Build ByProvider zone maps from placement regions + optional existing rows.
- * Used when applying Expert/Guided defaults per provider.
- */
-export function partitionAvailabilityZonesByProvider(
-  availabilityZones: NodeAvailabilityProps['availabilityZones'],
-  regions: Region[],
-  providers: ProviderType[]
-): AvailabilityZonesByProvider {
-  const byCodeToProvider = new Map<string, string>();
-  for (const region of regions) {
-    if (region.providerUuid) {
-      byCodeToProvider.set(region.code, region.providerUuid);
-    }
-  }
-  const next: AvailabilityZonesByProvider = {};
-  for (const provider of providers) {
-    if (!provider?.uuid) continue;
-    next[provider.uuid] = {};
-  }
-  for (const [regionCode, zones] of Object.entries(availabilityZones ?? {})) {
-    const providerUuid = byCodeToProvider.get(regionCode);
-    if (!providerUuid || !next[providerUuid]) continue;
-    next[providerUuid][regionCode] = zones;
-  }
-  // Ensure every selected region has a key (possibly empty) under its provider.
-  for (const region of regions) {
-    if (!region.providerUuid || !next[region.providerUuid]) continue;
-    if (!(region.code in next[region.providerUuid])) {
-      next[region.providerUuid][region.code] = [];
-    }
-  }
-  return next;
 }
 
 /**

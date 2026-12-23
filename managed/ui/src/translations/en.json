@@ -4569,7 +4569,8 @@
           "expertAzBlank": "<b>Invalid configuration!</b> Availability zone cannot be left blank.",
           "onPremFreeNodesExceeded": "<b>Invalid configuration:</b> Availability zone <b>{{az_name}}</b> requires <b>{{requested_count}}</b> nodes but only <b>{{free_count}}</b> free nodes are available.",
           "multiProviderNodeLevel": "<b>Invalid configuration:</b> Not supported for multi-provider. Multi-provider universes require zone or region distribution.",
-          "onPremNoNodes": "<b>Invalid configuration:</b> No free on-prem nodes are available for the selected on-prem provider. Add nodes to the on-prem provider or remove it from the universe.",
+          "onPremNoNodes": "<b>Invalid configuration:</b> No availability zone is placed on the on-prem provider. Add an availability zone for it or remove it from the universe.",
+          "onPremNodesLoadFailed": "<b>Could not load on-prem nodes.</b> Free-node availability can't be verified. Go back and click Next to try again.",
           "onPremNodesLoading": "<b>Please wait:</b> Loading available on-prem nodes before validating placement."
         }
       },

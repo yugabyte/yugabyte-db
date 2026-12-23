@@ -54,7 +54,9 @@ export function validateExpertRules({
   // Same rule as Guided: multi-provider universes cannot rely on node-level resilience alone.
   if (multiProvider && inferred === FaultToleranceType.NODE_LEVEL) {
     fieldErrors.push(createError({ path, message: 'errMsg.multiProviderNodeLevel' }));
-    fieldErrors.push(createError({ path: 'availabilityZones' }));
+    fieldErrors.push(
+      createError({ path: 'availabilityZones', message: 'errMsg.multiProviderNodeLevel' })
+    );
   }
 
   // Expert mode requires at least RF nodes in the current placement.

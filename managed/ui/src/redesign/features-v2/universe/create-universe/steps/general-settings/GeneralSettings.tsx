@@ -9,13 +9,12 @@
  */
 
 import { useRuntimeConfigValues } from '../../helpers/utils';
-import { forwardRef, useContext, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { forwardRef, useContext, useEffect, useImperativeHandle, useMemo, useRef } from 'react';
 import { FormProvider, useForm } from 'react-hook-form';
 import { useQuery } from 'react-query';
 import { useTranslation } from 'react-i18next';
 import { yupResolver } from '@hookform/resolvers/yup';
 import { AlertVariant, YBAlert } from '@yugabyte-ui-library/core';
-import { CloudType } from '../../../../../features/universe/universe-form/utils/dto';
 import {
   UniverseNameField,
   ProviderConfigurationField,
@@ -32,6 +31,7 @@ import {
   resetProviderDependentSettings,
   usePersistStepFormValues
 } from '../../helpers/persistStepFormValues';
+import { useKubernetesSpanGuard } from '../../helpers/useKubernetesSpanGuard';
 import { useGeneralSettingsDefaults } from '../../helpers/useGeneralSettingsDefaults';
 import {
   buildGeneralSettingsDefaults,
@@ -55,7 +55,6 @@ import { Box } from '@material-ui/core';
 import {
   cloudCodes,
   crossedProviderCountBoundary,
-  includesKubernetesCloud
 } from '../../helpers/providerConfigurations';
 import { providerUuidSetKey } from '../../helpers/instanceByProvider';
 
@@ -174,17 +173,7 @@ export const GeneralSettings = forwardRef<StepsRef>((_, forwardRef) => {
     if (methods.getValues(UNIVERSE_NAME)) methods.trigger(UNIVERSE_NAME);
   }, [providerSetKey, methods]);
 
-  // The library span toggle cannot be disabled. Kubernetes stays single-cloud: turning span on
-  // with Kubernetes selected reverts to the single Kubernetes selection and warns.
-  const [showK8sSpanWarning, setShowK8sSpanWarning] = useState(false);
-  useEffect(() => {
-    if (Array.isArray(cloud) && includesKubernetesCloud(cloud)) {
-      methods.setValue(CLOUD, CloudType.kubernetes, { shouldValidate: true });
-      setShowK8sSpanWarning(true);
-    } else if (cloud !== CloudType.kubernetes) {
-      setShowK8sSpanWarning(false);
-    }
-  }, [cloud, methods]);
+  const showK8sSpanWarning = useKubernetesSpanGuard(cloud, methods.setValue);
 
   return (
     <FormProvider {...methods}>

@@ -14,6 +14,7 @@ import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { useForm, type UseFormReturn } from 'react-hook-form';
 import { yupResolver } from '@hookform/resolvers/yup';
+import { getEffectiveReplicationFactorForResilience } from '../../utils/resilienceReplication';
 import { useQueries } from 'react-query';
 import { MarkerType, useGetMapIcons } from '@yugabyte-ui-library/core';
 import {
@@ -158,7 +159,8 @@ export function applyNodesStepPlacementFromResilience(
     if (isExpert) {
       const expertPlacement = getExpertAvailabilityZonesOrEmpty(
         placementInput,
-        enablePrimaryRf9
+        enablePrimaryRf9,
+        multiPlacement
       );
       const replicationFactor = expertPlacement.replicationFactor;
       methods.setValue(REPLICATION_FACTOR, replicationFactor);
@@ -342,6 +344,8 @@ export function useNodesAvailabilityStep(
     [onPremNodeQueries.map((q) => q.dataUpdatedAt).join(',')]
   );
 
+  // A failed refetch keeps the cached node list; only a load that never produced data is a failure.
+  const isOnPremNodesError = onPremNodeQueries.some((q) => q.isError && !q.data);
   const isOnPremNodesLoaded = isOnPrem ? isOnPremNodesFetched && !isOnPremNodesLoading : true;
 
   const onPremContext = useMemo(
@@ -349,9 +353,17 @@ export function useNodesAvailabilityStep(
       isOnPrem,
       freeNodesByAzUuid,
       isOnPremNodesLoaded,
+      isOnPremNodesError,
       onPremProviderUuids: multiPlacement ? onPremProviderUuids : undefined
     }),
-    [isOnPrem, freeNodesByAzUuid, isOnPremNodesLoaded, multiPlacement, onPremProviderUuids]
+    [
+      isOnPrem,
+      freeNodesByAzUuid,
+      isOnPremNodesLoaded,
+      isOnPremNodesError,
+      multiPlacement,
+      onPremProviderUuids
+    ]
   );
 
   const regions = resilienceForPlacement?.regions ?? [];
@@ -411,6 +423,7 @@ export function useNodesAvailabilityStep(
     ? flattenAvailabilityZonesByProvider(availabilityZonesByProvider)
     : availabilityZones;
   const watchedReplicationFactor = methods.watch(REPLICATION_FACTOR);
+  const watchedUseDedicatedNodes = methods.watch('useDedicatedNodes');
   const isExpertMode =
     resilienceAndRegionsSettings?.resilienceFormMode === ResilienceFormMode.EXPERT_MODE;
   const effectiveRf = isExpertMode
@@ -421,10 +434,16 @@ export function useNodesAvailabilityStep(
     ? countZonesInByProvider(availabilityZonesByProvider)
     : values(availabilityZones).reduce((acc, zones) => acc + zones.length, 0);
   const onPremNodeViolation =
-    isOnPrem && isOnPremNodesLoaded
+    isOnPrem && isOnPremNodesLoaded && !isOnPremNodesError
       ? findFirstOnPremNodeViolation(effectiveAvailabilityZones ?? {}, freeNodesByAzUuid, {
           onPremProviderUuids: onPremContext.onPremProviderUuids,
-          masterCount: methods.watch('useDedicatedNodes') ? effectiveRf : 0
+          // Same master count as the schema (ValidationSchema.ts), or the banner drifts from the error.
+          masterCount:
+            watchedUseDedicatedNodes && resilienceForPlacement
+              ? getEffectiveReplicationFactorForResilience(resilienceForPlacement, {
+                  [REPLICATION_FACTOR]: watchedReplicationFactor
+                })
+              : 0
         })
       : null;
   const lesserNodesTransValues = {
@@ -473,6 +492,7 @@ export function useNodesAvailabilityStep(
     showErrorsAfterSubmit,
     trigger,
     watchedReplicationFactor,
+    watchedUseDedicatedNodes,
     isOnPremNodesLoaded,
     freeNodesByAzUuid
   ]);

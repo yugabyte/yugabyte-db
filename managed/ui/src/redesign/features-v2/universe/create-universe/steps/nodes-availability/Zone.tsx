@@ -155,12 +155,13 @@ export const Zone: FC<ZoneProps> = ({
   const selectedAzCountInRegion = providerUuid
     ? availabilityZonesByProvider?.[providerUuid]?.[region.code]?.length ?? 0
     : singularAvailabilityZones?.[region.code]?.length ?? 0;
-  const selectedAzNames = useMemo(
+  // By uuid, not name: providers sharing a region code can have identically named zones.
+  const selectedAzUuids = useMemo(
     () =>
       new Set(
         values(availabilityZones ?? {})
           .flat()
-          .map((selectedZone) => selectedZone.name)
+          .map((selectedZone) => selectedZone.uuid)
           .filter(Boolean)
       ),
     [availabilityZones]
@@ -323,7 +324,7 @@ export const Zone: FC<ZoneProps> = ({
               <MenuItem
                 key={zoneOption.uuid}
                 value={zoneOption.name}
-                disabled={selectedAzNames.has(zoneOption.name) && zoneOption.name !== field.value?.name}
+                disabled={selectedAzUuids.has(zoneOption.uuid) && zoneOption.uuid !== field.value?.uuid}
               >
                 {zoneOption.name}
               </MenuItem>

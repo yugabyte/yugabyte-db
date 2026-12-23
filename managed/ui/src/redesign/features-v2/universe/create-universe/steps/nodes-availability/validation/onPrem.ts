@@ -1,16 +1,20 @@
 import * as Yup from 'yup';
 import { OnPremNodeState } from '../../../../../../helpers/dtos';
 import { ProviderNode } from '../../../../../../utils/dtos';
-import { NodeAvailabilityProps } from '../dtos';
+import { NodeAvailabilityProps, Zone } from '../dtos';
+import { AVAILABILITY_ZONES_BY_PROVIDER } from '../../../fields/FieldNames';
 import { ValidationArgs } from './common';
+import { parseScopedRegionKey } from '../../../helpers/nodesByProvider';
 
 export type OnPremValidationContext = {
   isOnPrem: boolean;
   freeNodesByAzUuid?: Record<string, number>;
   isOnPremNodesLoaded: boolean;
+  /** A node-list request failed; free-node counts are unknown, not zero. */
+  isOnPremNodesError?: boolean;
   /** Multi-provider: only zones of these providers are checked against the pool. */
   onPremProviderUuids?: string[];
-  /** Dedicated masters to place (one per AZ, wrapping); each needs a free node on top of the tservers. */
+  /** Dedicated masters to place; each needs a free node on top of the tservers. */
   masterCount?: number;
 };
 
@@ -35,42 +39,60 @@ export function computeFreeNodesByAzUuid(nodes: ProviderNode[]): Record<string, 
   return counts;
 }
 
+/**
+ * Dedicated masters need free nodes on top of the tservers. YBA (`getIdealMasterAlloc`) gives every
+ * AZ one master once there are at least as many masters as AZs, then places the rest wherever free
+ * nodes remain, so: each AZ needs its tservers plus that one guaranteed master, and the leftover
+ * masters must fit in the free nodes still unused across the checked AZs.
+ * shortcut: with fewer masters than AZs the backend's region-first choice is not mirrored (only the
+ * total is checked), and the leftover check is skipped when AZs of other providers share the
+ * universe, since the backend may place masters there. Mirror getIdealMasterAlloc if that matters.
+ */
 export function findFirstOnPremNodeViolation(
   availabilityZones: NodeAvailabilityProps['availabilityZones'],
   freeNodesByAzUuid: Record<string, number>,
   { onPremProviderUuids, masterCount = 0 }: OnPremCheckOptions = {}
 ): OnPremNodeViolation | null {
-  // Keys are `${providerUuid}:${regionCode}` in multi-provider mode; masters are placed one per
-  // AZ across all providers, so count AZs before filtering.
-  const allZones = Object.values(availabilityZones)
-    .flat()
-    .filter((z) => typeof z.nodeCount === 'number' && z.nodeCount >= 1);
-  const azCount = allZones.length;
-  for (const [regionCode, zones] of Object.entries(availabilityZones)) {
-    const providerUuid = regionCode.includes(':') ? regionCode.split(':')[0] : undefined;
-    const skip = onPremProviderUuids && (!providerUuid || !onPremProviderUuids.includes(providerUuid));
-    for (let index = 0; index < zones.length; index += 1) {
-      const zone = zones[index];
-      if (!zone.uuid || typeof zone.nodeCount !== 'number' || zone.nodeCount < 1) {
-        continue;
+  const placed = (z: Zone) => !!z.uuid && typeof z.nodeCount === 'number' && z.nodeCount >= 1;
+  const azCount = Object.values(availabilityZones).flat().filter(placed).length;
+  const guaranteedPerAz = masterCount >= azCount ? 1 : 0;
+
+  const checked: { zone: Zone; regionCode: string; index: number; free: number }[] = [];
+  for (const [key, zones] of Object.entries(availabilityZones)) {
+    const { providerUuid } = parseScopedRegionKey(key);
+    if (onPremProviderUuids && (!providerUuid || !onPremProviderUuids.includes(providerUuid))) {
+      continue;
+    }
+    zones.forEach((zone, index) => {
+      if (placed(zone)) {
+        checked.push({ zone, regionCode: key, index, free: freeNodesByAzUuid[zone.uuid] ?? 0 });
       }
-      if (skip) continue;
-      const azPosition = allZones.indexOf(zone);
-      const masters =
-        azCount > 0
-          ? Math.floor(masterCount / azCount) + (azPosition < masterCount % azCount ? 1 : 0)
-          : 0;
-      const needed = zone.nodeCount + masters;
-      const freeCount = freeNodesByAzUuid[zone.uuid] ?? 0;
-      if (needed > freeCount) {
-        return {
-          az_name: zone.name || zone.uuid,
-          requested_count: needed,
-          free_count: freeCount,
-          region_code: regionCode,
-          zone_index: index
-        };
-      }
+    });
+  }
+
+  const violation = (c: (typeof checked)[number], requested: number): OnPremNodeViolation => ({
+    az_name: c.zone.name || c.zone.uuid,
+    requested_count: requested,
+    free_count: c.free,
+    region_code: c.regionCode,
+    zone_index: c.index
+  });
+
+  for (const c of checked) {
+    const needed = c.zone.nodeCount + guaranteedPerAz;
+    if (needed > c.free) return violation(c, needed);
+  }
+
+  const leftoverMasters = masterCount - guaranteedPerAz * azCount;
+  if (leftoverMasters > 0 && checked.length === azCount) {
+    const slack = checked.map((c) => c.free - c.zone.nodeCount - guaranteedPerAz);
+    if (slack.reduce((a, b) => a + b, 0) < leftoverMasters) {
+      // Report the AZ with the least room, as needing one more node than it has.
+      const tightest = checked.reduce((m, c, i) => (slack[i] < slack[m.i] ? { c, i } : m), {
+        c: checked[0],
+        i: 0
+      }).c;
+      return violation(tightest, tightest.free + 1);
     }
   }
   return null;
@@ -87,6 +109,11 @@ export function validateOnPremFreeNodesPerAz({
     return fieldErrors;
   }
 
+  if (onPremContext.isOnPremNodesError) {
+    fieldErrors.push(createError({ path, message: 'errMsg.onPremNodesLoadFailed' }));
+    return fieldErrors;
+  }
+
   if (!onPremContext.isOnPremNodesLoaded) {
     fieldErrors.push(
       createError({
@@ -98,7 +125,7 @@ export function validateOnPremFreeNodesPerAz({
   }
 
   // Multi-provider: the AZ-count rules are global, so another provider can fill the slots
-  // while an on-prem provider with no free nodes ends up with no AZ at all.
+  // while an on-prem provider has no AZ placed at all.
   const hasEmptyOnPremProvider = (onPremContext.onPremProviderUuids ?? []).some(
     (uuid) =>
       !Object.entries(availabilityZones).some(
@@ -120,9 +147,14 @@ export function validateOnPremFreeNodesPerAz({
         message: 'errMsg.onPremFreeNodesExceeded'
       })
     );
+    // Multi-provider keys are `${providerUuid}:${code}`; Zone.tsx reads the by-provider path.
+    const { providerUuid, regionCode } = parseScopedRegionKey(violation.region_code);
+    const zonePath = providerUuid
+      ? `${AVAILABILITY_ZONES_BY_PROVIDER}.${providerUuid}.${regionCode}`
+      : `availabilityZones.${regionCode}`;
     fieldErrors.push(
       createError({
-        path: `availabilityZones.${violation.region_code}.${violation.zone_index}.nodeCount`,
+        path: `${zonePath}.${violation.zone_index}.nodeCount`,
         message: 'errMsg.onPremFreeNodesExceeded'
       })
     );
