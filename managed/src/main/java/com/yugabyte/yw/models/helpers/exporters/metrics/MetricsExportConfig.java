@@ -73,6 +73,11 @@ public class MetricsExportConfig {
       accessMode = READ_WRITE)
   private List<UniverseMetricsExporterConfig> universeMetricsExporterConfig;
 
+  // Null means true. Store it as true so that TelemetryConfig.diff doesn't see a change.
+  public void setShowHelp(Boolean showHelp) {
+    this.showHelp = showHelp == null || showHelp;
+  }
+
   @JsonIgnore
   public boolean isShowHelpEnabled() {
     return !Boolean.FALSE.equals(showHelp);
