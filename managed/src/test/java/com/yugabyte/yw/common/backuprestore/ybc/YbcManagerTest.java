@@ -410,6 +410,41 @@ public class YbcManagerTest extends FakeDBApplication {
   }
 
   @Test
+  public void testDownloadSuccessMarkerOkBeforeMarkerIsReadyKeepsPolling() {
+    YbcClient mockYbcClient = mock(YbcClient.class);
+    doNothing().when(spyYbcManager).deleteYbcBackupTask(anyString(), any(YbcClient.class));
+    when(mockConfGetter.getGlobalConf(eq(GlobalConfKeys.ybcSuccessMarkerDownloadTimeoutSecs)))
+        .thenReturn(30);
+    when(mockYbcClient.restoreNamespace(any(BackupServiceTaskCreateRequest.class)))
+        .thenReturn(dsmCreateResponse(ControllerStatus.OK));
+    // YB-Controller reports OK shortly before it returns the marker.
+    when(mockYbcClient.backupServiceTaskResult(any()))
+        .thenReturn(
+            dsmResultResponse(ControllerStatus.OK, ""),
+            dsmResultResponse(ControllerStatus.OK, SUCCESS_MARKER_JSON));
+
+    assertEquals(SUCCESS_MARKER_JSON, downloadSuccessMarker(mockYbcClient));
+    verify(mockYbcClient, times(2)).backupServiceTaskResult(any());
+    verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(DSM_TASK_ID), eq(mockYbcClient));
+  }
+
+  @Test
+  public void testDownloadSuccessMarkerOkWithEmptyMarkerTimesOut() {
+    YbcClient mockYbcClient = mock(YbcClient.class);
+    doNothing().when(spyYbcManager).deleteYbcBackupTask(anyString(), any(YbcClient.class));
+    when(mockConfGetter.getGlobalConf(eq(GlobalConfKeys.ybcSuccessMarkerDownloadTimeoutSecs)))
+        .thenReturn(1);
+    when(mockYbcClient.restoreNamespace(any(BackupServiceTaskCreateRequest.class)))
+        .thenReturn(dsmCreateResponse(ControllerStatus.OK));
+    // The marker file itself is empty, so the marker never arrives.
+    when(mockYbcClient.backupServiceTaskResult(any()))
+        .thenReturn(dsmResultResponse(ControllerStatus.OK, ""));
+
+    assertNull(downloadSuccessMarker(mockYbcClient));
+    verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(DSM_TASK_ID), eq(mockYbcClient));
+  }
+
+  @Test
   public void testDownloadSuccessMarkerFailureStatus() {
     YbcClient mockYbcClient = mock(YbcClient.class);
     doNothing().when(spyYbcManager).deleteYbcBackupTask(anyString(), any(YbcClient.class));

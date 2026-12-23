@@ -764,12 +764,16 @@ public class YbcManager {
             }
             return dsmResponse;
           };
-      // A null response means the result RPC itself failed, keep polling until the timeout.
+      // Keep polling until the timeout on:
+      // - a null response: the result RPC itself failed.
+      // - OK with an empty marker: YB-Controller sets the status to OK shortly before it moves the
+      //   task to TASK_COMPLETE, and returns the marker only from that stage on.
       Predicate<BackupServiceTaskResultResponse> stopRetries =
           (dsmResponse) ->
               dsmResponse != null
                   && !(dsmResponse.getTaskStatus().equals(ControllerStatus.IN_PROGRESS)
-                      || dsmResponse.getTaskStatus().equals(ControllerStatus.NOT_STARTED));
+                      || dsmResponse.getTaskStatus().equals(ControllerStatus.NOT_STARTED)
+                      || isOkWithoutMarker(dsmResponse));
       RetryTaskUntilCondition<BackupServiceTaskResultResponse> pollSuccessMarkerDownloadProgress =
           new RetryTaskUntilCondition<>(dsmResponseSupplier, stopRetries);
       boolean downloadCompleted =
@@ -777,14 +781,19 @@ public class YbcManager {
               WAIT_EACH_SHORT_ATTEMPT_MS / 1000, timeoutSecs);
       if (!downloadCompleted) {
         BackupServiceTaskResultResponse lastSeenResponse = lastResult.get();
+        String lastStatus;
+        if (lastSeenResponse == null) {
+          lastStatus = "no response from YB-Controller";
+        } else if (isOkWithoutMarker(lastSeenResponse)) {
+          lastStatus = "OK with an empty marker, the marker file in storage may be empty";
+        } else {
+          lastStatus = lastSeenResponse.getTaskStatus().name();
+        }
         throw new RuntimeException(
             String.format(
                 "Timed out after %d seconds waiting for success marker download, last known"
                     + " status: %s",
-                timeoutSecs,
-                lastSeenResponse == null
-                    ? "no response from YB-Controller"
-                    : lastSeenResponse.getTaskStatus().name()));
+                timeoutSecs, lastStatus));
       }
       BackupServiceTaskResultResponse downloadSuccessMarkerResultResponse = lastResult.get();
       if (!downloadSuccessMarkerResultResponse.getTaskStatus().equals(ControllerStatus.OK)) {
@@ -812,6 +821,11 @@ public class YbcManager {
       // task id fail with EXISTS, so clean up on all paths.
       deleteYbcBackupTask(taskID, ybcClient);
     }
+  }
+
+  private static boolean isOkWithoutMarker(BackupServiceTaskResultResponse dsmResponse) {
+    return dsmResponse.getTaskStatus().equals(ControllerStatus.OK)
+        && StringUtils.isBlank(dsmResponse.getMetadataJson());
   }
 
   public BackupServiceTaskEnabledFeaturesResponse getEnabledBackupFeatures(UUID universeUUID) {

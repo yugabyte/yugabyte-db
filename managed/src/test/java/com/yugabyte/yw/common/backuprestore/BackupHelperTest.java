@@ -93,6 +93,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicInteger;
 import junitparams.JUnitParamsRunner;
 import junitparams.Parameters;
@@ -1655,6 +1656,48 @@ public class BackupHelperTest extends FakeDBApplication {
             PlatformServiceException.class,
             () -> spyBackupHelper.validateStorageConfigForBackupOnUniverse(config, universe));
     assertTrue(e.getMessage(), e.getMessage().contains("runs on aws"));
+  }
+
+  @Test
+  public void testGetYbcSuccessMarkerErrorNamesTheLocation() {
+    CustomerConfig config = ModelFactory.createS3StorageConfig(testCustomer, "test_S3_no_marker");
+    String location = "s3://foo/univ-000/backup-000";
+    when(mockAWSUtil.createDsmCloudStoreSpec(anyString(), any(CustomerConfigData.class), any()))
+        .thenReturn(CloudStoreSpec.getDefaultInstance());
+    when(mockYbcManager.downloadSuccessMarker(any(), any(UUID.class), anyString()))
+        .thenReturn(null);
+
+    RuntimeException e =
+        assertThrows(
+            RuntimeException.class,
+            () ->
+                spyBackupHelper.getYbcSuccessMarker(
+                    config, Collections.singleton(location), testUniverse.getUniverseUUID()));
+    assertEquals(
+        "Fetching success marker failed: Unable to download success marker for backup location "
+            + location,
+        e.getMessage());
+  }
+
+  /** The task executor records an abort only if it finds a CancellationException among causes. */
+  @Test
+  public void testGetYbcSuccessMarkerKeepsAbortAsCause() {
+    CustomerConfig config = ModelFactory.createS3StorageConfig(testCustomer, "test_S3_abort");
+    CancellationException abort = new CancellationException("Success marker download aborted");
+    when(mockAWSUtil.createDsmCloudStoreSpec(anyString(), any(CustomerConfigData.class), any()))
+        .thenReturn(CloudStoreSpec.getDefaultInstance());
+    when(mockYbcManager.downloadSuccessMarker(any(), any(UUID.class), anyString()))
+        .thenThrow(abort);
+
+    RuntimeException e =
+        assertThrows(
+            RuntimeException.class,
+            () ->
+                spyBackupHelper.getYbcSuccessMarker(
+                    config,
+                    Collections.singleton("s3://foo/univ-000/backup-000"),
+                    testUniverse.getUniverseUUID()));
+    assertEquals(abort, e.getCause());
   }
 
   /**
