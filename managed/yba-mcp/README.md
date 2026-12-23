@@ -78,8 +78,9 @@ It ships with the `yba` CLI of the same version. Phase 1 is read-only.
   file (an SSH key, a GCP credentials file) and send it to YBA. When `yba_run_write` is
   added, its confirmation must show these values.
 - YBA returns some secrets unmasked (PLAT-23899): webhook token values, webhook and Slack URLs,
-  OTLP headers, and on YBA before 2.29 the OTLP and Splunk tokens. The server masks these
-  fields in the CLI's JSON output before the model gets it. CLI error text is not masked.
+  OTLP headers, a Kubernetes provider kubeconfig made with the CLI, and on YBA before 2.29 the
+  OTLP and Splunk tokens. The server masks these fields in the CLI's JSON output before the
+  model gets it. CLI error text is not masked.
 - The CLI output is read up to 32 MiB; more is an error that asks for filter flags.
 
 ## Large output
