@@ -55,7 +55,7 @@ insert into queries (qid, query) select qid, query from query_gen;
 -- profile.
 --
 -- The backward distinct scans have a hint, because on small groups the planner
--- estimates that a plain backward scan under a Unique costs less.  The hint
+-- estimates that a plain backward scan and a Unique cost less.  The hint
 -- makes DocDB's seeks, nexts and prevs free for the planner, and the distinct
 -- scan, which never returns more rows, then costs no more than that plan.  The
 -- estimated counts do not depend on the hint.
@@ -302,7 +302,9 @@ insert into queries values
 -- a backward scan the rows a lower bound rejects (19434) and an IN list's
 -- lowest value (19437), and the opposite bound matches the group's first
 -- row (19431, 19433, 19435).  29431-29437 are the colocated twins.
--- 19434 has the hint of the backward distinct scans on r, for the same reason.
+-- 19434 has the hint of the backward distinct scans on r: its condition leaves
+-- five rows of each group, and without the hint the planner picks a plain
+-- backward scan.
 insert into queries values
     (19431, $$select distinct g from psd where k >= 5 order by g$$),
     (19432, $$select distinct g from psd where k < 5 order by g$$),

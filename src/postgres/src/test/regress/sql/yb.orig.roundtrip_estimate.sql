@@ -58,8 +58,8 @@ where not (s.qidoff = 8 and rng.qidbase = 100);
 -- Distinct Index Only Scans over bl, forward and backward: two groups of about
 -- 6000 rows, and the forward scans without DISTINCT.  Column c is unique and is
 -- not listed: a forward one-row-per-group distinct scan ties with the plain
--- scan and then loses because of the Unique above it, and a backward one costs
--- more.
+-- scan and then loses by the cost of the Unique that a distinct plan adds, and
+-- a backward one costs more.
 insert into queries values
     (10902, $$select distinct bl from ce.r$$),
     (10903, $$select bl from ce.r$$),

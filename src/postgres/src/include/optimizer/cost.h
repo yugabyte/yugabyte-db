@@ -106,10 +106,12 @@
  */
 #define MAX_NEXTS_TO_AVOID_SEEK 2
 /*
- * YB: What a seek of a backward scan costs on top of a forward seek.  The
- * extra time grows with the number of SST files, which the planner does not
- * know, so this is a compromise over one to four files.  The measurements
- * behind the value are in architecture/design/ysql-backward-seek-cost.md.
+ * YB: The cost of the extra work in DocDB each time a backward scan reaches a
+ * key and steps back from it (PreparePrev), on top of the seek, next and prev
+ * costs.  The extra time grows with the number of SST files, which the
+ * planner does not know, so this is a compromise over one to four files.
+ * architecture/design/ysql-backward-seek-cost.md has the measurements behind
+ * the value and the reason it is not a multiple of the seek cost.
  */
 #define YB_BACKWARD_SEEK_EXTRA_CPU_CYCLES 100
 

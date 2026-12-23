@@ -10789,14 +10789,14 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 			 * that row replaces the seek, and a prev moves back off the row.
 			 * The skip model leaves both out.
 			 */
-			Cardinality	next_skips = distinct_rows_examined *
+			Cardinality	first_row_skips = distinct_rows_examined *
 				distinct_seek_forward_frac;
 
-			num_backward_seeks += next_skips;
+			num_backward_seeks += first_row_skips;
 			if (YbUseFastBackwardScan())
 			{
-				num_nexts += next_skips;
-				num_prevs += next_skips;
+				num_nexts += first_row_skips;
+				num_prevs += first_row_skips;
 			}
 		}
 
@@ -11318,14 +11318,17 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 										  &startup_cost, &run_cost);
 
 	/*
-	 * PreparePrev seeks to its target key and then steps back to the row
-	 * before it.  The step back changes the direction of the merging iterator,
-	 * which then positions the iterators of the other SST files again.  The
-	 * seek, next and prev costs above do not include that work.  Without this
-	 * charge a backward distinct index scan would be estimated to cost less
-	 * than a forward one, because the backward scan leaves a group of four or
-	 * more rows in fewer steps.  The seek that starts each page after the first
-	 * does not get this charge, which is small next to the page's roundtrip.
+	 * Charge a fixed cost for each time the backward scan goes through
+	 * PreparePrev, on top of the seek, next and prev costs above.  Without
+	 * the charge a backward distinct index scan would be estimated to cost
+	 * less than a forward one, because the backward scan leaves a group of
+	 * four or more rows in fewer steps.  PreparePrev reaches its target key
+	 * with a seek or a next, which iterate forward, and then steps back to
+	 * the row before it.  At each change of direction the merging iterator
+	 * positions its other child iterators, of the SST files and memtables,
+	 * again, and a seek that follows a step back positions all of them.
+	 * The seek that starts each page after the first does not get the
+	 * charge, which is small next to the page's roundtrip.
 	 */
 	yb_charge_startup_cost_by_first_batch(num_backward_seeks *
 										  YB_BACKWARD_SEEK_EXTRA_CPU_CYCLES *
