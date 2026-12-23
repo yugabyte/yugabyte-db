@@ -1728,9 +1728,12 @@ public class BackupHelperTest extends FakeDBApplication {
   @Test
   public void testCheckFileExistsOnBackupLocationErrorGivesReason() {
     CustomerConfig config = ModelFactory.createS3StorageConfig(testCustomer, "test_S3_no_access");
-    RuntimeException reason = new RuntimeException("Connection reset");
+    // AWSUtil wraps the storage client's error under fixed text.
+    RuntimeException wrapped =
+        new RuntimeException(
+            "Error checking files on locations", new RuntimeException("Connection reset"));
     when(mockAWSUtil.checkFileExists(any(), any(), anyString(), any(UUID.class), anyBoolean()))
-        .thenThrow(reason);
+        .thenThrow(wrapped);
 
     RuntimeException e =
         assertThrows(
@@ -1743,8 +1746,10 @@ public class BackupHelperTest extends FakeDBApplication {
                     YbcBackupUtil.YBC_SUCCESS_MARKER_FILE_NAME,
                     true));
     assertEquals(
-        "Checking file existence on storage location failed: Connection reset", e.getMessage());
-    assertEquals(reason, e.getCause());
+        "Checking file existence on storage location failed: Error checking files on locations:"
+            + " Connection reset",
+        e.getMessage());
+    assertEquals(wrapped, e.getCause());
   }
 
   /**

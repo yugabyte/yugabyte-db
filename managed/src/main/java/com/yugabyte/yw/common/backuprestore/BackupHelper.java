@@ -11,6 +11,7 @@ import static play.mvc.Http.Status.PRECONDITION_FAILED;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.common.base.Throwables;
 import com.google.common.collect.Lists;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.inject.Inject;
@@ -2002,9 +2003,18 @@ public class BackupHelper {
       // Already a clear error for the user, such as the storage refusing access.
       throw e;
     } catch (Exception e) {
+      // The storage utils wrap the storage client's error under fixed text, so give the root cause.
       throw new RuntimeException(
-          "Checking file existence on storage location failed: " + e.getMessage(), e);
+          "Checking file existence on storage location failed: " + messageWithRootCause(e), e);
     }
+  }
+
+  private static String messageWithRootCause(Throwable e) {
+    Throwable rootCause = Throwables.getRootCause(e);
+    if (rootCause == e || StringUtils.isBlank(rootCause.getMessage())) {
+      return e.getMessage();
+    }
+    return e.getMessage() + ": " + rootCause.getMessage();
   }
 
   /**

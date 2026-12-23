@@ -18,6 +18,7 @@ import com.yugabyte.yw.common.kms.util.EncryptionAtRestUtil.EncryptionKey;
 import com.yugabyte.yw.forms.RestoreBackupParams;
 import com.yugabyte.yw.forms.RestoreBackupParams.BackupStorageInfo;
 import com.yugabyte.yw.models.Universe;
+import java.util.concurrent.CancellationException;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -123,6 +124,9 @@ public class RestoreUniverseKeysYbc extends RestoreUniverseKeysTaskBase {
                 universe.getUniverseUUID(), taskParams().kmsConfigUUID);
           }
       }
+    } catch (CancellationException e) {
+      // TaskExecutor records an abort only when the exception it gets is a CancellationException.
+      throw e;
     } catch (Exception e) {
       log.error("{} hit error : {}", getName(), e.getMessage(), e);
       throw new RuntimeException(e);
