@@ -32,6 +32,19 @@ Serverless Postgres is free to start. The free tier includes one cluster per org
 
 To use larger sizes or more clusters, create a [billing profile](../cloud-admin/cloud-billing-profile/) for the serverless account. Only Admin users can create a billing profile.
 
+To open a serverless cluster, click **Clusters** in the left navigation and select the cluster. The cluster page has the following tabs:
+
+| Tab | Description |
+| :--- | :--- |
+| Overview | A summary of the cluster, and key metrics. See [Monitor a cluster](monitor/#overview). |
+| Branches | The cluster's branches, and the compute endpoints on each branch. See [Manage a cluster](manage/). |
+| Monitoring | Performance metrics. See [Monitor a cluster](monitor/#monitoring). |
+
+<!-- Hidden until Backups is released.
+| Backups | Snapshots and point-in-time recovery. See [Back up and restore](backups/). |
+-->
+
+
 {{<index/block>}}
 
   {{<index/item
@@ -67,20 +80,6 @@ To use larger sizes or more clusters, create a [billing profile](../cloud-admin/
     icon="fa-thin fa-robot">}}
 
 {{</index/block>}}
-
-## Clusters
-
-To open a cluster, click **Clusters** in the left navigation and select the cluster. The cluster page has the following tabs:
-
-| Tab | Description |
-| :--- | :--- |
-| Overview | A summary of the cluster, and key metrics. See [Monitor a cluster](monitor/#overview). |
-| Branches | The cluster's branches, and the compute endpoints on each branch. See [Manage a cluster](manage/). |
-| Monitoring | Performance metrics. See [Monitor a cluster](monitor/#monitoring). |
-
-<!-- Hidden until Backups is released.
-| Backups | Snapshots and point-in-time recovery. See [Back up and restore](backups/). |
--->
 
 ## Tasks
 

@@ -21,10 +21,8 @@ To monitor a cluster, click **Clusters** in the left navigation and open the clu
 
 On both tabs, you can do the following:
 
-- Choose what the charts show. **Overall Cluster** shows metrics for the whole cluster.
-<!-- TODO: confirm the other choices in this list (branches, endpoints?). -->
-- Choose the time range. **Last Hour** is the default.
-<!-- TODO: confirm the other time ranges. -->
+- Choose what the charts show; you can show metrics for the whole cluster, or per branch.
+- Choose the time range.
 - Click **Refresh** to update the charts.
 
 ## Overview
@@ -53,15 +51,13 @@ The **Monitoring** tab groups metrics on the following tabs:
 
 - [SQL](#sql)
 - [Resources](#resources)
-- [Storage & I/O](#storage--io)
-
-To choose the metrics to display, click **Add Charts**.
+- [Storage & I/O](#storage-i-o)
 
 ### SQL
 
 | Graph | Description | Use |
 | :--- | :--- | :--- |
-| SQL Operations/Sec | The number of SQL statements run per second. | If the count drops significantly below average, it might indicate an application connection failure. If the count is much higher than average, it could indicate a DDoS, security incident, and so on. |
+| SQL Operations/Sec | The number of SQL statements run per second. | If the count drops significantly below average, it might indicate an application connection failure. If the count is much higher than average, it could indicate a DDoS, security incident, and so on. Coordinate with your application team because there could be legitimate reasons for dips and spikes. |
 | SQL Average Latency (ms) | The average time (in milliseconds) to run a SQL statement. | When latency is close to or higher than your application SLA, it may be a cause for concern. |
 | Connections | The number of client connections to the endpoint. | When connections reach `max_connections`, new connections are refused. |
 | Transactions/Sec | The number of transactions committed and rolled back per second. | A rise in rollbacks can indicate application errors or conflicts between transactions. |

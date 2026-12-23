@@ -60,7 +60,7 @@ To pause the schedule, click **Schedule settings** and choose **Pause Snapshots*
 
 The new cluster starts with the source's data as of the snapshot.
 
-To restore a snapshot to a new cluster:
+To restore a snapshot to a new cluster, do the following:
 
 1. In the Snapshots list, click **Restore**, or click **...** for a snapshot and choose **Restore to new cluster**.
 1. Provide a name for the new cluster.

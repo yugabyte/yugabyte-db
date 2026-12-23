@@ -80,7 +80,7 @@ You can now run SQL against your Serverless Postgres database, and connect appli
 {{< sections/2-boxes >}}
   {{< sections/bottom-image-box
     title="Serverless Postgres"
-    description="Fully managed PostgreSQL for any workload, from a single application to fleets of databases. Free up to 1 AMP vCPU."
+    description="Fully managed PostgreSQL for any workload, from a single application to fleets of databases. One free cluster per organization."
     buttonText="Learn more"
     buttonUrl="/stable/yugabyte-cloud/serverless/"
   >}}

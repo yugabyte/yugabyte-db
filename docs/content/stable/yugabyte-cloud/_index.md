@@ -26,7 +26,7 @@ YugabyteDB Aeon SLA service availability is [99.99%](https://www.yugabyte.com/yu
 {{< sections/2-boxes >}}
   {{< sections/bottom-image-box
     title="Serverless Postgres"
-    description="Fully managed PostgreSQL for any workload, from a single application to fleets of databases. Free up to 1 AMP vCPU."
+    description="Fully managed PostgreSQL for any workload, from a single application to fleets of databases. One free cluster per organization."
     buttonText="Learn more"
     buttonUrl="serverless/"
     imageAlt="Serverless Postgres" imageUrl="/images/homepage/serverless-postgres.svg"
@@ -50,7 +50,7 @@ Use [Distributed Postgres](distributed-postgres/) for production applications th
 | | [Serverless Postgres](serverless/) | [Distributed Postgres](distributed-postgres/) |
 | :--- | :--- | :--- |
 | Best for | PostgreSQL applications, and fleets of databases with one per application or tenant | Production applications that need high availability, more nodes, or several regions |
-| Start | One free tier cluster per organization, with 1 AMP vCPU and 8 GiB RAM | Billed per vCPU. [Free trial](managed-freetrial/) credits are available |
+| Start | One free cluster per organization, with 1 AMP vCPU and 8 GiB RAM | Billed per vCPU. [Free trial](managed-freetrial/) credits are available |
 | Availability | Runs on a shared pool, with resources isolated between tenants | Fault tolerance across nodes, availability zones, or regions |
 | Topology | One database per application or tenant. Fork zero-copy branches for separate copies of the data | Single region, replicate across regions, partition by region, and read replicas |
 | Scale | Resize the AMP vCPU and memory of an endpoint | Add or remove nodes, or change vCPUs and disk size |
