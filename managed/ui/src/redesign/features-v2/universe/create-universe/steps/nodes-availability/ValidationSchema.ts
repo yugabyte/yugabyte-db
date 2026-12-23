@@ -59,6 +59,7 @@ export const NodesAvailabilitySchema = (
             onPremContext: onPremCtx,
             resilienceAndRegionsProps,
             metrics,
+            multiProvider: !!Object.keys(parent[AVAILABILITY_ZONES_BY_PROVIDER] ?? {}).length,
             replicationFactor:
               parent.replicationFactor ??
               resilienceAndRegionsProps?.resilienceFactor ??
