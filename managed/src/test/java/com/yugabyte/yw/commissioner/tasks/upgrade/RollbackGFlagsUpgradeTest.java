@@ -2,6 +2,7 @@
 
 package com.yugabyte.yw.commissioner.tasks.upgrade;
 
+import static com.yugabyte.yw.models.TaskInfo.State.Aborted;
 import static com.yugabyte.yw.models.TaskInfo.State.Failure;
 import static com.yugabyte.yw.models.TaskInfo.State.Success;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -17,6 +18,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.endsWith;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.when;
@@ -24,6 +26,7 @@ import static org.mockito.Mockito.when;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableList;
 import com.google.common.net.HostAndPort;
 import com.yugabyte.yw.commissioner.Commissioner;
@@ -42,18 +45,27 @@ import com.yugabyte.yw.common.rollback.RollbackSubmission;
 import com.yugabyte.yw.forms.GFlagsUpgradeParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeOption;
+import com.yugabyte.yw.models.CustomerTask;
+import com.yugabyte.yw.models.NodeAgent;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.StateTransitionDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
+import com.yugabyte.yw.nodeagent.ServerControlInput;
+import com.yugabyte.yw.nodeagent.ServerControlOutput;
+import com.yugabyte.yw.nodeagent.ServerControlType;
+import com.yugabyte.yw.nodeagent.ServerGFlagsInput;
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import org.junit.Before;
@@ -68,10 +80,17 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
       SpecificGFlags.construct(
           Map.of("master-flag", "m1", "added-master", "x"), Map.of("tserver-flag", "t1"));
 
+  private static final SpecificGFlags FAKE_SERVER_FLAGS =
+      SpecificGFlags.construct(Map.of("master_flag", "m0"), Map.of("tserver_flag", "t0"));
+  private static final SpecificGFlags ADDED_TSERVER_FLAG =
+      SpecificGFlags.construct(
+          Map.of("master_flag", "m0"), Map.of("tserver_flag", "t0", "added_tserver", "x"));
+
   private GFlagsUpgradeRollbackComputer computer;
   private static final HostAndPort MASTER_LEADER =
       HostAndPort.fromString("10.0.0.2").withDefaultPort(11);
   private final List<String> autoFlags = new ArrayList<>();
+  private FakeServers fakeServers;
 
   @Override
   @Before
@@ -89,6 +108,9 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
       org.mockito.stubbing.Answer<ShellResponse> runCommandAnswer =
           inv -> {
             List<String> cmd = inv.getArgument(1);
+            if (fakeServers != null && cmd != null && cmd.get(0).equals("cat")) {
+              return fakeServers.readServerConf(inv.getArgument(0), cmd.get(1));
+            }
             if (cmd != null && cmd.toString().contains("df")) {
               return ShellResponse.create(0, "104004792");
             }
@@ -413,6 +435,149 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     assertRolledBack();
   }
 
+  @Test
+  public void testRollbackRetries() {
+    verifyRollbackRetries(UpgradeOption.ROLLING_UPGRADE);
+  }
+
+  @Test
+  public void testNonRollingRollbackRetries() {
+    verifyRollbackRetries(UpgradeOption.NON_ROLLING_UPGRADE);
+  }
+
+  /** The mocked servers never match their target, so every retry acts on all of them. */
+  private void verifyRollbackRetries(UpgradeOption upgradeOption) {
+    setPrimaryFlags(BEFORE_FLAGS);
+    GFlagsUpgradeParams params = paramsWithPrimaryFlags(TARGET_FLAGS);
+    params.upgradeOption = upgradeOption;
+    RollbackSubmission submission = compute(failUpgrade(params, 2));
+    GFlagsUpgradeParams rollbackParams = (GFlagsUpgradeParams) submission.getParams();
+    rollbackParams.sleepAfterMasterRestartMillis = 0;
+    rollbackParams.sleepAfterTServerRestartMillis = 0;
+    rollbackParams.creatingUser = defaultUser;
+    TestUtils.setFakeHttpContext(defaultUser);
+    super.verifyTaskRetries(
+        defaultCustomer,
+        submission.getCustomerTaskType(),
+        CustomerTask.TargetType.Universe,
+        defaultUniverse.getUniverseUUID(),
+        submission.getRollbackTaskType(),
+        rollbackParams,
+        false);
+    assertEquals(BEFORE_FLAGS, primaryIntent().specificGFlags);
+    assertRolledBack();
+  }
+
+  /**
+   * A server.conf is rewritten before its process stops. A rollback aborted in between leaves the
+   * process on the flag the failed upgrade added, with nothing on disk to show it.
+   */
+  @Test
+  public void testRetryRestartsProcessStillRunningAnAddedFlag() throws Exception {
+    startFakeServers();
+    TaskInfo failed = failUpgrade(paramsWithPrimaryFlags(ADDED_TSERVER_FLAG), 2);
+    Set<String> onTarget = fakeServers.runningWith("added_tserver");
+    assertEquals(onTarget.toString(), 1, onTarget.size());
+
+    TaskInfo aborted = abortRollbackBeforeFirstStop(compute(failed));
+    assertEquals(onTarget, fakeServers.runningWith("added_tserver"));
+    fakeServers.stopped.clear();
+
+    assertEquals(Success, retry(aborted).getTaskState());
+    assertEquals(Collections.emptySet(), fakeServers.runningWith("added_tserver"));
+    assertEquals(onTarget, fakeServers.stopped);
+    assertRolledBack();
+  }
+
+  /** NON_ROLLING rewrites every server.conf before it stops anything. */
+  @Test
+  public void testRetryOfNonRollingRestartsEveryProcessStillRunningAnAddedFlag() throws Exception {
+    startFakeServers();
+    GFlagsUpgradeParams params = paramsWithPrimaryFlags(ADDED_TSERVER_FLAG);
+    params.upgradeOption = UpgradeOption.NON_ROLLING_UPGRADE;
+    fakeServers.failStartOf = universe().getTServers().get(0).cloudInfo.private_ip + "/tserver";
+    TaskInfo failed =
+        submitTask(params, TaskType.GFlagsUpgrade, commissioner, universe().getVersion());
+    assertEquals(Failure, failed.getTaskState());
+    fakeServers.failStartOf = null;
+    int tservers = universe().getTServers().size();
+    assertEquals(tservers - 1, fakeServers.runningWith("added_tserver").size());
+
+    TaskInfo aborted = abortRollbackBeforeFirstStop(compute(failed));
+    assertEquals(tservers - 1, fakeServers.runningWith("added_tserver").size());
+
+    assertEquals(Success, retry(aborted).getTaskState());
+    assertEquals(Collections.emptySet(), fakeServers.runningWith("added_tserver"));
+    assertEquals(tservers, fakeServers.runningWith("tserver_flag").size());
+    assertRolledBack();
+  }
+
+  /** /varz lists every flag, so an added flag at its default value looks the same everywhere. */
+  @Test
+  public void testRollbackSkipsUnreachedProcessWhenTheAddedFlagIsAtItsDefault() {
+    startFakeServers();
+    fakeServers.defaults.put("added_tserver", "x");
+    TaskInfo failed = failUpgrade(paramsWithPrimaryFlags(ADDED_TSERVER_FLAG), 2);
+    Set<String> onTarget = fakeServers.runningWith("added_tserver");
+    fakeServers.stopped.clear();
+
+    assertEquals(Success, submitRollback(compute(failed)).getTaskState());
+    assertEquals(onTarget, fakeServers.stopped);
+    assertRolledBack();
+  }
+
+  /**
+   * Puts every server on FAKE_SERVER_FLAGS through a real upgrade, so its flags match the target.
+   */
+  private void startFakeServers() {
+    setPrimaryFlags(
+        SpecificGFlags.construct(
+            Map.of("master_flag", "initial"), Map.of("tserver_flag", "initial")));
+    fakeServers = new FakeServers();
+    TaskInfo started =
+        submitTask(
+            paramsWithPrimaryFlags(FAKE_SERVER_FLAGS),
+            TaskType.GFlagsUpgrade,
+            commissioner,
+            universe().getVersion());
+    assertEquals(Success, started.getTaskState());
+    fakeServers.stopped.clear();
+  }
+
+  private TaskInfo abortRollbackBeforeFirstStop(RollbackSubmission submission) throws Exception {
+    try {
+      setPausePosition(0);
+      UUID taskUuid = commissioner.submit(submission.getRollbackTaskType(), submission.getParams());
+      CustomerTask.create(
+          defaultCustomer,
+          defaultUniverse.getUniverseUUID(),
+          taskUuid,
+          CustomerTask.TargetType.Universe,
+          submission.getCustomerTaskType(),
+          defaultUniverse.getName());
+      waitForTaskPaused(taskUuid);
+      // The subtasks after the freeze are only created once it has run.
+      setPausePosition(firstSubTaskPosition(taskUuid, TaskType.FreezeUniverse) + 1);
+      commissioner.resumeTask(taskUuid);
+      waitForTaskPaused(taskUuid);
+      clearAbortOrPausePositions();
+      setAbortPosition(firstSubTaskPosition(taskUuid, TaskType.AnsibleClusterServerCtl));
+      commissioner.resumeTask(taskUuid);
+      TaskInfo aborted = waitForTask(taskUuid);
+      assertEquals(Aborted, aborted.getTaskState());
+      return aborted;
+    } finally {
+      clearAbortOrPausePositions();
+    }
+  }
+
+  private TaskInfo retry(TaskInfo task) throws Exception {
+    return waitForTask(
+        customerTaskManager
+            .retryCustomerTask(defaultCustomer.getUuid(), task.getUuid())
+            .getTaskUUID());
+  }
+
   private void setPrimaryFlags(SpecificGFlags flags) {
     defaultUniverse =
         Universe.saveDetails(
@@ -454,6 +619,9 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
               if (writes.incrementAndGet() == confWrite) {
                 throw new RuntimeException("Failed to write server.conf");
               }
+              if (fakeServers != null) {
+                fakeServers.writeServerConf(inv.getArgument(0), inv.getArgument(1));
+              }
               return null;
             })
         .when(mockNodeAgentClient)
@@ -461,7 +629,11 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     TaskInfo failed =
         submitTask(params, TaskType.GFlagsUpgrade, commissioner, universe().getVersion());
     assertEquals(Failure, failed.getTaskState());
-    doReturn(null).when(mockNodeAgentClient).runServerGFlags(any(), any(), anyString());
+    if (fakeServers != null) {
+      fakeServers.mockServerConfWrites();
+    } else {
+      doReturn(null).when(mockNodeAgentClient).runServerGFlags(any(), any(), anyString());
+    }
     return failed;
   }
 
@@ -529,5 +701,100 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
 
   private static ServerType processType(TaskInfo conf) {
     return ServerType.valueOf(conf.getTaskParams().path("properties").path("processType").asText());
+  }
+
+  /**
+   * Servers with a server.conf and running flags of their own, so the verify-on-node check can find
+   * a process unchanged. A process picks up its server.conf only when it starts. Keys are {@code
+   * <ip>/<master|tserver>}.
+   */
+  private class FakeServers {
+    private final Map<String, Map<String, String>> serverConfs = new ConcurrentHashMap<>();
+    private final Map<String, Map<String, String>> running = new ConcurrentHashMap<>();
+    private final Map<String, String> defaults = new ConcurrentHashMap<>();
+    private final Set<String> stopped = ConcurrentHashMap.newKeySet();
+    private volatile String failStartOf;
+
+    private FakeServers() {
+      mockServerConfWrites();
+      doAnswer(
+              inv -> {
+                ServerControlInput input = inv.getArgument(1);
+                String server = key(inv.getArgument(0), input.getServerName());
+                if (input.getControlType() == ServerControlType.STOP) {
+                  stopped.add(server);
+                  running.remove(server);
+                } else if (server.equals(failStartOf)) {
+                  throw new RuntimeException("Failed to start");
+                } else {
+                  running.put(server, serverConfs.get(server));
+                }
+                return ServerControlOutput.getDefaultInstance();
+              })
+          .when(mockNodeAgentClient)
+          .runServerControl(any(), any(), any());
+      when(mockNodeUIApiHelper.getRequest(endsWith("/api/v1/varz")))
+          .thenAnswer(inv -> varz(inv.getArgument(0)));
+    }
+
+    private void mockServerConfWrites() {
+      doAnswer(
+              inv -> {
+                writeServerConf(inv.getArgument(0), inv.getArgument(1));
+                return null;
+              })
+          .when(mockNodeAgentClient)
+          .runServerGFlags(any(), any(), anyString());
+    }
+
+    private void writeServerConf(NodeAgent nodeAgent, ServerGFlagsInput input) {
+      serverConfs.put(key(nodeAgent, input.getServerName()), Map.copyOf(input.getGflagsMap()));
+    }
+
+    private ShellResponse readServerConf(NodeUniverseContext context, String path) {
+      String server = path.contains("/master/") ? "master" : "tserver";
+      String conf =
+          serverConfs
+              .getOrDefault(context.getNode().cloudInfo.private_ip + "/" + server, Map.of())
+              .entrySet()
+              .stream()
+              .map(e -> "--" + e.getKey() + "=" + e.getValue())
+              .collect(Collectors.joining("\n"));
+      return ShellResponse.create(0, ShellResponse.RUN_COMMAND_OUTPUT_PREFIX + "\n" + conf);
+    }
+
+    private JsonNode varz(String url) {
+      URI uri = URI.create(url);
+      NodeDetails node = universe().getNodeByPrivateIP(uri.getHost());
+      String server = uri.getPort() == node.masterHttpPort ? "master" : "tserver";
+      Map<String, String> set = running.get(uri.getHost() + "/" + server);
+      if (set == null) {
+        throw new RuntimeException("Connection refused");
+      }
+      Map<String, String> all = new HashMap<>(defaults);
+      all.putAll(set);
+      ObjectNode varz = Json.newObject();
+      ArrayNode flags = varz.putArray("flags");
+      all.forEach(
+          (name, value) ->
+              flags
+                  .addObject()
+                  .put("name", name)
+                  .put("value", value)
+                  .put("type", value.equals(defaults.get(name)) ? "Default" : "Custom"));
+      return varz;
+    }
+
+    /** The processes started with the flag in their server.conf. */
+    private Set<String> runningWith(String flag) {
+      return running.entrySet().stream()
+          .filter(e -> e.getValue().containsKey(flag))
+          .map(Map.Entry::getKey)
+          .collect(Collectors.toSet());
+    }
+
+    private String key(NodeAgent nodeAgent, String serverName) {
+      return nodeAgent.getIp() + "/" + (serverName.contains("master") ? "master" : "tserver");
+    }
   }
 }

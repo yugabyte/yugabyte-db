@@ -262,7 +262,13 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
                       newClusters.values())
                   || checkActualState
                       && !hasChangesOnNode(
-                          universe, n, userIntent, ServerType.MASTER, cloudEnabled));
+                          universe,
+                          n,
+                          userIntent,
+                          ServerType.MASTER,
+                          curCluster,
+                          curClusters,
+                          cloudEnabled));
             }
             return false;
           });
@@ -278,7 +284,13 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
                       newClusters.values())
                   || checkActualState
                       && !hasChangesOnNode(
-                          universe, n, userIntent, ServerType.TSERVER, cloudEnabled));
+                          universe,
+                          n,
+                          userIntent,
+                          ServerType.TSERVER,
+                          curCluster,
+                          curClusters,
+                          cloudEnabled));
             }
             return false;
           });
@@ -590,6 +602,8 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
       NodeDetails node,
       UniverseDefinitionTaskParams.UserIntent userIntent,
       ServerType serverType,
+      UniverseDefinitionTaskParams.Cluster curCluster,
+      Collection<UniverseDefinitionTaskParams.Cluster> curClusters,
       boolean cloudEnabled) {
     Map<String, String> targetGFlags = getFinalTargetGFlags(universe, node, userIntent, serverType);
     Map<String, String> diskGFlags =
@@ -652,6 +666,28 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
       }
     }
 
+    // server.conf is rewritten before the process stops, so an attempt aborted in between leaves
+    // the process on a flag that the target drops and server.conf no longer has.
+    Set<String> droppedGFlags =
+        GFlagsUtil.getGFlagsForNode(node, serverType, curCluster, curClusters).keySet().stream()
+            .map(GFlagsUtil::canonicalGFlagName)
+            .collect(Collectors.toSet());
+    targetGFlags.keySet().forEach(key -> droppedGFlags.remove(GFlagsUtil.canonicalGFlagName(key)));
+    if (droppedGFlags.isEmpty()) {
+      return false;
+    }
+    Set<String> setGFlags =
+        GFlagsUtil.getGFlagsSetInMemory(node, serverType, universe, nodeUIApiHelper, cloudEnabled);
+    if (setGFlags == null) {
+      log.debug("No in memory gflags for node {}, assuming needs upgrade", node.nodeName);
+      return true;
+    }
+    droppedGFlags.retainAll(setGFlags);
+    if (!droppedGFlags.isEmpty()) {
+      log.debug(
+          "Node {} {} still runs with dropped gflags {}", node.nodeName, serverType, droppedGFlags);
+      return true;
+    }
     return false;
   }
 

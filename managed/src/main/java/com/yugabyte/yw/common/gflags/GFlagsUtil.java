@@ -2832,19 +2832,11 @@ public class GFlagsUtil {
       NodeUniverseManager nodeUniverseManager,
       NodeUIApiHelper nodeUIApiHelper,
       boolean cloudEnabled) {
-    String ip =
-        isUseSecondaryIP(universe, nodeDetails, cloudEnabled)
-            ? nodeDetails.cloudInfo.secondary_private_ip
-            : nodeDetails.cloudInfo.private_ip;
     if (inMemory) {
       try {
-        int port =
-            serverType == UniverseTaskBase.ServerType.MASTER
-                ? nodeDetails.masterHttpPort
-                : nodeDetails.tserverHttpPort;
-        JsonNode varz = nodeUIApiHelper.getRequest("http://" + ip + ":" + port + "/api/v1/varz");
         Map<String, String> result = new HashMap<>();
-        for (JsonNode flag : varz.get("flags")) {
+        for (JsonNode flag :
+            fetchVarz(nodeDetails, serverType, universe, nodeUIApiHelper, cloudEnabled)) {
           result.put(flag.get("name").asText(), flag.get("value").asText());
         }
         if (nodeUniverseManager != null) {
@@ -2874,6 +2866,51 @@ public class GFlagsUtil {
       }
     }
     return null;
+  }
+
+  /**
+   * Names of the gflags the process runs with at a non-default value, or null if it can't be read.
+   * Goes by the type in /varz, not the value: values are reformatted and sensitive ones masked.
+   */
+  @Nullable
+  public static Set<String> getGFlagsSetInMemory(
+      NodeDetails nodeDetails,
+      ServerType serverType,
+      Universe universe,
+      NodeUIApiHelper nodeUIApiHelper,
+      boolean cloudEnabled) {
+    try {
+      Set<String> result = new HashSet<>();
+      for (JsonNode flag :
+          fetchVarz(nodeDetails, serverType, universe, nodeUIApiHelper, cloudEnabled)) {
+        // An AutoFlag is reported as Auto while it is at its default.
+        String type = flag.path("type").asText();
+        if (!type.equals("Default") && !type.equals("Auto")) {
+          result.add(flag.get("name").asText());
+        }
+      }
+      return result;
+    } catch (Exception e) {
+      log.error("Failed to fetch in memory gflags", e);
+      return null;
+    }
+  }
+
+  private static JsonNode fetchVarz(
+      NodeDetails nodeDetails,
+      ServerType serverType,
+      Universe universe,
+      NodeUIApiHelper nodeUIApiHelper,
+      boolean cloudEnabled) {
+    String ip =
+        isUseSecondaryIP(universe, nodeDetails, cloudEnabled)
+            ? nodeDetails.cloudInfo.secondary_private_ip
+            : nodeDetails.cloudInfo.private_ip;
+    int port =
+        serverType == UniverseTaskBase.ServerType.MASTER
+            ? nodeDetails.masterHttpPort
+            : nodeDetails.tserverHttpPort;
+    return nodeUIApiHelper.getRequest("http://" + ip + ":" + port + "/api/v1/varz").get("flags");
   }
 
   public static Map<String, String> parseConfigContents(String contents) {
