@@ -2256,10 +2256,7 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     }
     session_registry_.Expire(session_id);
 
-    // Expiring the session fails the backend's next request, but an idle backend sends none, so
-    // also terminate it, as pg_terminate_backend does. The expiration still matters: the backend
-    // handles the signal only at its next interrupt check, and the signal is skipped below when
-    // the PID is not known to be the backend's.
+    // Also terminate the backend: an idle one sends no request that the expiration could fail.
     const auto pid = (**session_info).session().pid();
     if (pid <= 0 || !IsPostgresProcess(pid)) {
       LOG(WARNING) << "Not terminating the backend of session " << session_id << ": PID " << pid

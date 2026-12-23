@@ -1435,11 +1435,8 @@ ReplicationSlotRelease(void)
 
 		/*
 		 * YB: Release the advisory lock if we are holding one.  This comes
-		 * after MyReplicationSlot is reset so that, if the release fails, error
-		 * cleanup and ReplicationSlotShmemExit do not release the slot a second
-		 * time; ReplicationSlotShmemExit retries only the lock release.  It
-		 * fails as FATAL once the session's session-level transaction has
-		 * expired, since the tserver then ends the session.
+		 * after MyReplicationSlot is reset so that a failed release does not
+		 * get the slot released twice.
 		 */
 		if (IsYugaByteEnabled() && yb_slot_locktag.locktag_type != 0)
 			YbReleaseReplicationSlotLock();

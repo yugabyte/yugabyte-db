@@ -4293,10 +4293,8 @@ class PgClientSession::Impl {
       txn->SetLogPrefixTag(kTxnLogPrefixTag, id_);
       txn->SetYsqlLeaseEpoch(YsqlLeaseEpochToStamp());
       txn->InitPgSessionRequestVersion();
-      // This txn holds the session's session-level locks (advisory locks, including a replication
-      // slot's lock), and the session never gets another one. Once the transaction coordinator
-      // expires it, those locks are gone while the backend still acts as their owner, so end the
-      // session: the backend is terminated and its client must reconnect.
+      // This txn holds the session's advisory locks (including a replication slot's lock). If it
+      // expires, those locks are gone, so end the session and make the client reconnect.
       txn->RemoteAbortCallback([&tablet_server = context_.tablet_server, session_id = id_] {
         LOG(INFO) << "Session-level txn of session " << session_id
                   << " was aborted remotely, ending the session";

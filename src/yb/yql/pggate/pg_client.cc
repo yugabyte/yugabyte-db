@@ -821,8 +821,8 @@ class PgClient::Impl : public BigDataFetcher {
           // the next user activity will trigger a FATAL anyway. This is done specifically to avoid
           // log spew of the warning message below in cases where the session is idle (ie. no other
           // RPCs are being sent to the tserver).
-          // Not a DFATAL: the tserver also expires a live session on purpose, once the session's
-          // session-level transaction (which holds its advisory locks) is aborted remotely.
+          // This is expected, so it is not a DFATAL: the tserver ends a session whose session-level
+          // transaction, which holds its advisory locks, has expired.
           LOG_WITH_PREFIX(WARNING) << "Heartbeat failed. Connection needs to be reset. "
                       << "Shutting down heartbeating mechanism due to unknown session "
                       << session_id_;
