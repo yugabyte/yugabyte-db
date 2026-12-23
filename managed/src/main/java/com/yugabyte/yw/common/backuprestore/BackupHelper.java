@@ -2049,7 +2049,8 @@ public class BackupHelper {
                   throw new RuntimeException(
                       String.format(
                           "Unable to download success marker for backup location %s: %s",
-                          bL, e.getMessage()),
+                          bL,
+                          StringUtils.defaultIfBlank(e.getMessage(), e.getClass().getSimpleName())),
                       e);
                 }
                 if (StringUtils.isBlank(successMarkerStr)) {
