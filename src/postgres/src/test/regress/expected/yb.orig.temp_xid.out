@@ -1,9 +1,5 @@
 --
--- PG transaction IDs (xids) and temp tables.  In YB, only writes to local
--- (temp) storage, or an explicit request such as txid_current(), assign a PG
--- xid; DocDB writes and catalog changes never do.  Commit and abort must work
--- whether or not an xid was assigned, and temp storage must be removed on
--- both paths.
+-- Tests for PG transaction IDs (xids) and temp tables.
 --
 -- Keep this case first: it needs a node that has not assigned an xid yet.
 -- The snapshot is taken before the first xid, and reading a temp table page
@@ -24,8 +20,7 @@ SELECT * FROM first_xid ORDER BY k;
 
 COMMIT;
 DROP TABLE first_xid;
--- A plan cached during CREATE TEMP TABLE must not make a later DDL fail with
--- "cannot commit a transaction that deleted files but has no xid" (#35117).
+-- A plan cached during CREATE TEMP TABLE must not make a later DDL fail (#35117).
 CREATE FUNCTION evt_fn() RETURNS event_trigger LANGUAGE plpgsql AS $$
 BEGIN
   PERFORM 1;
@@ -228,8 +223,7 @@ SELECT * FROM public.shadowed ORDER BY k;
 DEALLOCATE ins_shadowed;
 DROP FUNCTION ins_shadowed_fn;
 DROP TABLE pg_temp.shadowed, public.shadowed;
--- An explicitly assigned xid is committed or aborted with its transaction
--- (#33128, #36986).
+-- An explicitly assigned xid is committed or aborted with its transaction (#33128, #36986).
 SELECT txid_current() IS NOT NULL AS assigned;
  assigned 
 ----------
@@ -306,9 +300,7 @@ SELECT pg_xact_status(:'rolled_back_xid'::xid8) AS rolled_back,
 (1 row)
 
 DROP TABLE sub_xid;
--- YB: temp DDL that writes no tuples assigns no xid.  PostgreSQL assigns one,
--- because its catalog rows are heap tuples; YB's go to DocDB.  The first tuple
--- written to a temp table assigns one as usual.
+-- YB: temp DDL that writes no tuples assigns no xid.
 BEGIN;
 CREATE TEMP TABLE c1 (k int);
 SELECT txid_current_if_assigned() IS NULL AS no_xid_after_create;

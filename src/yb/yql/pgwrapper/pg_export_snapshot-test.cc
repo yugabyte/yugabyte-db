@@ -218,6 +218,81 @@ TEST_F(PgExportSnapshotTest, ExportImportSnapshot) {
   ValidateRows(*conn2_, expected_rows);
 }
 
+// PG xids are local to a node, so the importing session must keep using its own: they decide which
+// of its temp table rows are visible, and a parallel worker checks them against its leader's xmin.
+TEST_F(PgExportSnapshotTest, ImportSnapshotKeepsLocalXids) {
+  constexpr auto kReadTemp = "SELECT k, v FROM tmp ORDER BY k";
+  ASSERT_OK(PrepareTable());
+
+  // An older xid stays in progress on this node, so the local snapshot has to list it.
+  auto open_xid_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(open_xid_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(open_xid_conn.Fetch("SELECT txid_current()"));
+
+  ASSERT_OK(conn2_->Execute("CREATE TEMP TABLE tmp (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn2_->Execute("INSERT INTO tmp VALUES (1, 0), (2, 0), (3, 0)"));
+
+  ASSERT_OK(conn1_->StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  const auto snapshot_id = ASSERT_RESULT(ExportSnapshot(*conn1_));
+
+  // Unlike in PostgreSQL, temp table rows are visible as of the import, not the export.
+  ASSERT_OK(conn2_->Execute("INSERT INTO tmp VALUES (4, 0)"));
+
+  ASSERT_OK(conn2_->Execute("SET debug_parallel_query = on"));
+  ASSERT_OK(conn2_->StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(ImportSnapshot(*conn2_, snapshot_id));
+  ASSERT_NO_FATALS(ValidateRows(*conn2_, {1, 2}));
+  ASSERT_EQ(ASSERT_RESULT(conn2_->FetchAllAsString(kReadTemp)), "1, 0; 2, 0; 3, 0; 4, 0");
+
+  ASSERT_OK(conn2_->Execute("UPDATE tmp SET v = 1 WHERE k <= 2"));
+  ASSERT_OK(conn2_->Execute("DELETE FROM tmp WHERE k = 3"));
+  ASSERT_OK(conn2_->Execute("SAVEPOINT rolled_back"));
+  ASSERT_OK(conn2_->Execute("INSERT INTO tmp VALUES (5, 0)"));
+  ASSERT_OK(conn2_->Execute("ROLLBACK TO rolled_back"));
+  ASSERT_OK(conn2_->Execute("SAVEPOINT released"));
+  ASSERT_OK(conn2_->Execute("INSERT INTO tmp VALUES (6, 0)"));
+  ASSERT_OK(conn2_->Execute("RELEASE released"));
+
+  constexpr auto kExpectedTemp = "1, 1; 2, 1; 4, 0; 6, 0";
+  ASSERT_EQ(ASSERT_RESULT(conn2_->FetchAllAsString(kReadTemp)), kExpectedTemp);
+  // The importing transaction has an xid of its own now.
+  ASSERT_NO_FATALS(ValidateRows(*conn2_, {1, 2}));
+  ASSERT_OK(conn2_->CommitTransaction());
+  ASSERT_EQ(ASSERT_RESULT(conn2_->FetchAllAsString(kReadTemp)), kExpectedTemp);
+}
+
+// The exporting node's PG xid counter can be far ahead of or behind the importing node's.
+TEST_F(PgExportSnapshotTest, ImportSnapshotFromOtherNode) {
+  ASSERT_OK(PrepareTable());
+  auto& behind = *conn1_;
+  auto ahead = ASSERT_RESULT(ConnectToTs(*cluster_->tserver_daemons().back()));
+
+  for (auto* conn : {&behind, &ahead}) {
+    ASSERT_OK(conn->Execute("CREATE TEMP TABLE tmp (k INT)"));
+    ASSERT_OK(conn->Execute("INSERT INTO tmp VALUES (1), (2), (3)"));
+    ASSERT_OK(conn->Execute("SET debug_parallel_query = on"));
+  }
+  for ([[maybe_unused]] auto i : Range(20)) {
+    ASSERT_OK(ahead.Fetch("SELECT txid_current()"));
+  }
+  constexpr auto kNextXid = "SELECT txid_snapshot_xmax(txid_current_snapshot())";
+  ASSERT_GT(
+      ASSERT_RESULT(ahead.FetchRow<int64_t>(kNextXid)),
+      ASSERT_RESULT(behind.FetchRow<int64_t>(kNextXid)) + 10);
+
+  for (auto [exporter, importer] : {std::pair(&ahead, &behind), std::pair(&behind, &ahead)}) {
+    LOG(INFO) << "Importing on the node that is " << (importer == &ahead ? "ahead" : "behind");
+    ASSERT_OK(exporter->StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+    const auto snapshot_id = ASSERT_RESULT(ExportSnapshot(*exporter));
+    ASSERT_OK(importer->StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+    ASSERT_OK(ImportSnapshot(*importer, snapshot_id));
+    ASSERT_NO_FATALS(ValidateRows(*importer, {1, 2}));
+    ASSERT_EQ(ASSERT_RESULT(importer->FetchRow<int64_t>("SELECT count(*) FROM tmp")), 3);
+    ASSERT_OK(importer->CommitTransaction());
+    ASSERT_OK(exporter->CommitTransaction());
+  }
+}
+
 // This test is used for testing the situation in which read time is picked on remote tserver
 // and passed back to PgClientSession using used_read_time logic.
 TEST_F(PgExportSnapshotTest, ExportSnapshotAfterSelect) {
