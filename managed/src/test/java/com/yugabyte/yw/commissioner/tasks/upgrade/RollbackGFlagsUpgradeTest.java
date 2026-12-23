@@ -440,6 +440,62 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     assertRolledBack();
   }
 
+  /** The upgrade fails after it persisted its flags, which turned YCQL off in the intent too. */
+  @Test
+  public void testRollbackAfterPersistRestoresServerConfs() throws Exception {
+    startFakeServers();
+    Map<String, Map<String, String>> confsBefore = new HashMap<>(fakeServers.serverConfs);
+    assertTrue(primaryIntent().enableYCQL);
+    Map<String, String> tserverFlags = Map.of("tserver_flag", "t0", "start_cql_proxy", "false");
+    SpecificGFlags target = SpecificGFlags.construct(Map.of("master_flag", "m0"), tserverFlags);
+    TaskInfo failed = failUpgrade(paramsWithPrimaryFlags(target), 6);
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        u -> {
+          UserIntent intent = u.getUniverseDetails().getPrimaryCluster().userIntent;
+          intent.specificGFlags = target;
+          intent.enableYCQL = false;
+        });
+    Set<String> onTarget = fakeServers.runningWith("start_cql_proxy", "false");
+    Set<String> expected = new HashSet<>(onTarget);
+    expected.addAll(tserversLeftMidUpdate());
+    fakeServers.stopped.clear();
+
+    assertEquals(Success, submitRollback(compute(failed)).getTaskState());
+    assertEquals(confsBefore, fakeServers.serverConfs);
+    assertTrue(primaryIntent().enableYCQL);
+    // Not the whole cluster, although the rollback changes the intent.
+    assertTrue(fakeServers.stopped.toString(), expected.containsAll(fakeServers.stopped));
+    assertTrue(fakeServers.stopped.toString(), fakeServers.stopped.containsAll(onTarget));
+    assertRolledBack();
+  }
+
+  @Test
+  public void testRollbackFailsKmsCheckBeforeRestartingMasters() {
+    TaskInfo rollback = rollbackWithKmsDown(false /* keyCached */);
+    assertEquals(Failure, rollback.getTaskState());
+    assertEquals(Failure, getKmsCheck(rollback).getTaskState());
+    assertEquals(0, countSubTasks(rollback, TaskType.AnsibleClusterServerCtl));
+  }
+
+  @Test
+  public void testRollbackWithCachedKeySkipsKmsCheck() {
+    TaskInfo rollback = rollbackWithKmsDown(true /* keyCached */);
+    assertEquals(Success, rollback.getTaskState());
+    assertNoKmsCheck(rollback);
+    assertRolledBack();
+  }
+
+  private TaskInfo rollbackWithKmsDown(boolean keyCached) {
+    setPrimaryFlags(BEFORE_FLAGS);
+    RollbackSubmission submission = compute(failUpgrade(paramsWithPrimaryFlags(TARGET_FLAGS), 2));
+    setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), false /* kmsWorks */);
+    if (keyCached) {
+      cacheUniverseKey(defaultUniverse.getUniverseUUID());
+    }
+    return submitRollback(submission);
+  }
+
   @Test
   public void testRollbackRetries() {
     verifyRollbackRetries(UpgradeOption.ROLLING_UPGRADE);

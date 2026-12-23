@@ -19,6 +19,7 @@ import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.StateTransitionDetails;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -86,6 +87,9 @@ public class RollbackGFlagsUpgrade extends GFlagsUpgrade {
   @Override
   protected void createPrecheckTasks(Universe universe) {
     requireRollbackableCheckpoint(universe);
+    if (needsUniverseKeyCheck() && checksUniverseKeyOnThisTry(universe)) {
+      createCheckUniverseKeyInKmsTask(universe);
+    }
     if (isSkipPrechecks()) {
       return;
     }
@@ -100,9 +104,36 @@ public class RollbackGFlagsUpgrade extends GFlagsUpgrade {
     }
   }
 
+  /**
+   * With a cached key, the key pushes need no KMS call, so a KMS outage must not block this
+   * rollback of a started upgrade.
+   */
+  @Override
+  protected boolean finishesStartedTask() {
+    return true;
+  }
+
+  /**
+   * server.conf is built from the baseline's intent. If the failed upgrade got as far as persisting
+   * its flags, the universe's intent has fields such as enableYCQL synced from them, so take those
+   * from {@code before}.
+   */
   @Override
   protected Map<UUID, Cluster> getGFlagsBaselineClusters(Universe universe) {
-    return getFailedTaskTargetGFlagsClusters(universe);
+    Map<UUID, Cluster> clusters = getFailedTaskTargetGFlagsClusters(universe);
+    restoreSyncedIntentFields(
+        requireRollbackableCheckpoint(universe).getBeforeUniverseDetails(), clusters.values());
+    return clusters;
+  }
+
+  private static void restoreSyncedIntentFields(
+      UniverseDefinitionTaskParams before, Collection<Cluster> clusters) {
+    for (Cluster cluster : clusters) {
+      Cluster beforeCluster = before.getClusterByUuid(cluster.uuid);
+      if (beforeCluster != null) {
+        GFlagsUtil.copyGFlagSyncedIntentFields(beforeCluster.userIntent, cluster.userIntent);
+      }
+    }
   }
 
   /** Always, so nodes the failed run never reached, or an earlier attempt fixed, are skipped. */
@@ -127,15 +158,7 @@ public class RollbackGFlagsUpgrade extends GFlagsUpgrade {
     UniverseDefinitionTaskParams before =
         requireRollbackableCheckpoint(universe).getBeforeUniverseDetails();
     createUpdateUniverseFieldsTask(
-            u -> {
-              for (Cluster cluster : u.getUniverseDetails().clusters) {
-                Cluster beforeCluster = before.getClusterByUuid(cluster.uuid);
-                if (beforeCluster != null) {
-                  GFlagsUtil.copyGFlagSyncedIntentFields(
-                      beforeCluster.userIntent, cluster.userIntent);
-                }
-              }
-            })
+            u -> restoreSyncedIntentFields(before, u.getUniverseDetails().clusters))
         .setSubTaskGroupType(getTaskSubGroupType());
     // A process the failed run left stopped is restarted, since its in-memory flags can't be read.
     // A node it left mid-update with every process already on "before" only needs its state back.
