@@ -651,17 +651,14 @@ class UniverseDetail extends Component {
     // Cluster Load reads Prometheus, which only advanced mode writes.
     const showClusterLoad =
       showPerfAdvisor && universePaRegistrationStatus?.data?.mode === PaRegistrationMode.ADVANCED;
-    // With yb.pa.advanced_metrics.enabled on, Perf Advisor's metrics view replaces Classic for
-    // every universe. Otherwise it is offered next to Classic in advanced mode only.
-    const paMetricsReplaceClassic =
+    // With yb.pa.advanced_metrics.enabled on, Perf Advisor's metrics view replaces Classic for a
+    // universe registered with Perf Advisor. Any other universe keeps Classic.
+    const showAdvancedMetrics =
+      showClassicMetrics &&
       isEmbeddedPAEnabled &&
-      runtimeConfigEnabled(runtimeConfigs, RuntimeConfigKey.PA_ADVANCED_METRICS);
-    const showAdvancedMetrics = paMetricsReplaceClassic
-      ? showClassicMetrics
-      : isFeatureShown('universes.details.performance') &&
-        isEmbeddedPAEnabled &&
-        ybaToPaServiceDetails?.data?.length > 0 &&
-        universePaRegistrationStatus?.data?.mode === PaRegistrationMode.ADVANCED;
+      runtimeConfigEnabled(runtimeConfigs, RuntimeConfigKey.PA_ADVANCED_METRICS) &&
+      ybaToPaServiceDetails?.data?.length > 0 &&
+      !!universePaRegistrationStatus?.data?.mode;
     const isLoaded = (state) => {
       const promiseState = state && getPromiseState(state);
       return !!promiseState && !promiseState.isInit() && !promiseState.isLoading();
@@ -986,7 +983,6 @@ class UniverseDetail extends Component {
               universeUuid={currentUniverse.data.universeUUID}
               timezone={currentUser.data.timezone}
               showClassicMetrics={showClassicMetrics}
-              replaceClassicMetrics={isLoaded(runtimeConfigs) ? paMetricsReplaceClassic : undefined}
               showQueries={showQueries}
               showAdvancedMetrics={showAdvancedMetrics}
               showClusterLoad={showClusterLoad}

@@ -29,7 +29,6 @@ const router = { push: vi.fn(), replace: vi.fn() };
 const renderTab = (
   pathname: string,
   props: {
-    replaceClassicMetrics?: boolean;
     showAdvancedMetrics?: boolean;
     registrationMode?: PaRegistrationMode;
     isPerfAdvisorPending?: boolean;
@@ -44,7 +43,6 @@ const renderTab = (
         showClassicMetrics
         showQueries
         showAdvancedMetrics={props.showAdvancedMetrics ?? false}
-        replaceClassicMetrics={props.replaceClassicMetrics}
         showClusterLoad={false}
         showDatabases={false}
         registrationMode={props.registrationMode}
@@ -63,20 +61,17 @@ describe('MonitoringTab metrics', () => {
 
   it('shows only the Perf Advisor view when it replaces Classic', () => {
     renderTab(metricsPath('metricsNew'), {
-      replaceClassicMetrics: true,
       showAdvancedMetrics: true,
       registrationMode: PaRegistrationMode.OFF
     });
     expect(screen.getByTestId('pa-view')).toBeInTheDocument();
-    expect(screen.queryByTestId('MonitoringTab-metrics-classic')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('MonitoringTab-metrics-advanced')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('classic-view')).not.toBeInTheDocument();
     expect(screen.queryByText('Advanced Metrics')).not.toBeInTheDocument();
     expect(router.replace).not.toHaveBeenCalled();
   });
 
   it('sends a Classic link to the Perf Advisor view when it replaces Classic', () => {
     renderTab(metricsPath('classic'), {
-      replaceClassicMetrics: true,
       showAdvancedMetrics: true,
       registrationMode: PaRegistrationMode.BASIC
     });
@@ -84,47 +79,27 @@ describe('MonitoringTab metrics', () => {
     expect(router.replace).toHaveBeenCalledWith(metricsPath('metricsNew'));
   });
 
-  it('says the universe is not registered yet instead of showing the Perf Advisor view', () => {
-    renderTab(metricsPath('metricsNew'), {
-      replaceClassicMetrics: true,
-      showAdvancedMetrics: true
-    });
-    expect(screen.getByTestId('MonitoringTab-metrics-unregistered')).toBeInTheDocument();
-    expect(screen.queryByTestId('pa-view')).not.toBeInTheDocument();
-  });
-
-  it('waits for the registration before saying the universe is not registered', () => {
-    renderTab(metricsPath('metricsNew'), {
-      replaceClassicMetrics: true,
-      showAdvancedMetrics: true,
-      isPerfAdvisorPending: true
-    });
-    expect(screen.queryByTestId('MonitoringTab-metrics-unregistered')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('pa-view')).not.toBeInTheDocument();
-  });
-
-  it('shows Classic alone when Perf Advisor does not replace it', () => {
-    renderTab(metricsPath('classic'), { replaceClassicMetrics: false });
+  it('shows only Classic when the Perf Advisor view is not available', () => {
+    renderTab(metricsPath('classic'), { registrationMode: PaRegistrationMode.ADVANCED });
     expect(screen.getByTestId('classic-view')).toBeInTheDocument();
-    expect(screen.queryByTestId('MonitoringTab-metrics-advanced')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('pa-view')).not.toBeInTheDocument();
     expect(router.replace).not.toHaveBeenCalled();
   });
 
-  it('offers both views in advanced mode when Perf Advisor does not replace Classic', () => {
-    renderTab(metricsPath('classic'), {
-      replaceClassicMetrics: false,
-      showAdvancedMetrics: true,
-      registrationMode: PaRegistrationMode.ADVANCED
-    });
-    expect(screen.getByTestId('classic-view')).toBeInTheDocument();
-    expect(screen.getByTestId('MonitoringTab-metrics-advanced')).toBeInTheDocument();
+  it('sends a Perf Advisor metrics link to Classic when that view is not available', () => {
+    renderTab(metricsPath('metricsNew'), {});
+    expect(screen.queryByTestId('pa-view')).not.toBeInTheDocument();
+    expect(router.replace).toHaveBeenCalledWith(metricsPath('classic'));
   });
 
-  it('shows neither view until the runtime flags load', () => {
-    renderTab(metricsPath('classic'), { isPerfAdvisorPending: true });
-    expect(screen.queryByTestId('classic-view')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('pa-view')).not.toBeInTheDocument();
-    expect(screen.getByTestId('MonitoringTab-metrics')).toBeInTheDocument();
-    expect(router.replace).not.toHaveBeenCalled();
-  });
+  it.each(['classic', 'metricsNew'])(
+    'shows neither view on %s while Perf Advisor state loads',
+    (subTab) => {
+      renderTab(metricsPath(subTab), { isPerfAdvisorPending: true });
+      expect(screen.queryByTestId('classic-view')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('pa-view')).not.toBeInTheDocument();
+      expect(screen.getByTestId('MonitoringTab-metrics')).toBeInTheDocument();
+      expect(router.replace).not.toHaveBeenCalled();
+    }
+  );
 });

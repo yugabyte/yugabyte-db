@@ -22,7 +22,7 @@ import QueriesIcon from '@app/redesign/assets/monitoring/queries-nav.svg';
 import ClusterLoadIcon from '@app/redesign/assets/monitoring/cluster-load-nav.svg';
 import DatabasesIcon from '@app/redesign/assets/monitoring/databases-nav.svg';
 
-const { Box, Typography } = mui;
+const { Box } = mui;
 
 const ITEM_ICONS: Record<MonitoringItem, ReactNode> = {
   [MonitoringItem.METRICS]: <MetricsIcon />,
@@ -63,9 +63,8 @@ interface MonitoringTabProps {
   timezone: string;
   showClassicMetrics: boolean;
   showQueries: boolean;
+  // Perf Advisor's metrics view replaces Classic; the two are never shown together.
   showAdvancedMetrics: boolean;
-  // Undefined until the runtime flags load.
-  replaceClassicMetrics?: boolean;
   showClusterLoad: boolean;
   showDatabases: boolean;
   registrationMode?: PaRegistrationMode;
@@ -80,7 +79,6 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
   showClassicMetrics,
   showQueries,
   showAdvancedMetrics,
-  replaceClassicMetrics,
   showClusterLoad,
   showDatabases,
   registrationMode,
@@ -145,10 +143,14 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
     (useSettled ? settled.showDatabases : showDatabases) && !!showDatabasesView;
   const paRegistrationMode = useSettled ? settled.registrationMode : registrationMode;
 
-  const metricsSubTabs: MetricsSubTab[] = [
-    ...(showClassicMetrics && replaceClassicMetrics === false ? [MetricsSubTab.CLASSIC] : []),
-    ...(showPaAdvancedMetrics ? [MetricsSubTab.ADVANCED] : [])
-  ];
+  // Empty while Perf Advisor's state loads, since either view may be the one shown.
+  const metricsSubTabs: MetricsSubTab[] = isPaPending
+    ? []
+    : showPaAdvancedMetrics
+      ? [MetricsSubTab.ADVANCED]
+      : showClassicMetrics
+        ? [MetricsSubTab.CLASSIC]
+        : [];
   const items: MonitoringItem[] = [
     ...(metricsSubTabs.length || (showClassicMetrics && isPaPending)
       ? [MonitoringItem.METRICS]
@@ -198,10 +200,6 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
     }
   };
 
-  const handleMetricsSubTabChange = (_event: unknown, target: MetricsSubTab) => {
-    router.push(getMonitoringItemPath(universeUuid, MonitoringItem.METRICS, target));
-  };
-
   const newTag = (
     <YBTag variant="light" size="small" color="gradient" customSx={{ marginLeft: '8px' }}>
       {t('new')}
@@ -227,16 +225,6 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
           <MetricsContainerWidthContext.Provider value={metricsContainerWidth}>
             {classicMetrics}
           </MetricsContainerWidthContext.Provider>
-        );
-      }
-      // YBA registers every running universe with Perf Advisor on its next sync.
-      if (replaceClassicMetrics && !paRegistrationMode) {
-        return isPaPending ? (
-          <YBLoading />
-        ) : (
-          <Typography variant="body2" data-testid="MonitoringTab-metrics-unregistered">
-            {t('metricsUnregistered')}
-          </Typography>
         );
       }
       return perfAdvisorView;
@@ -294,24 +282,6 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
       </Box>
 
       <Box ref={contentRef} sx={{ flex: 1, minWidth: 0, ml: 2, pt: 2 }}>
-        {isShown && item === MonitoringItem.METRICS && metricsSubTabs.length > 1 && (
-          <Box mb={2}>
-            <YBTabs value={metricsSubTab} onChange={handleMetricsSubTabChange} sx={{ pl: 0 }}>
-              <YBTab
-                value={MetricsSubTab.CLASSIC}
-                label={t('classicMetrics')}
-                data-testid="MonitoringTab-metrics-classic"
-              />
-              <YBTab
-                value={MetricsSubTab.ADVANCED}
-                label={t('advancedMetrics')}
-                endIcon={newTag}
-                data-testid="MonitoringTab-metrics-advanced"
-              />
-            </YBTabs>
-          </Box>
-        )}
-
         <Box
           key={`${item}/${metricsSubTab}/${remountKey}`}
           sx={item === MonitoringItem.DATABASES ? { pt: 1.5 } : undefined}

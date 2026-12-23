@@ -1354,8 +1354,6 @@
         "clusterLoadShort": "Load",
         "databasesShort": "DBs",
         "classicMetrics": "Metrics",
-        "advancedMetrics": "Advanced Metrics",
-        "metricsUnregistered": "Metrics show here once YBA registers this universe with Perf Advisor: usually within a minute, or when a running task ends. A paused universe is registered when it resumes.",
         "new": "New",
         "metricsHeader": {
           "currentTimestamp": "Current Timestamp:",
@@ -5758,10 +5756,9 @@
         "performanceMetrics": "Performance / Metrics",
         "performanceDatabases": "Performance / Databases",
         "monitoring": "Monitoring",
-        "nowClassicMetrics": "Metrics / Metrics",
+        "nowMetrics": "Metrics",
         "nowQueries": "Queries",
         "nowClusterLoad": "Cluster Load",
-        "nowAdvancedMetrics": "Metrics / Advanced Metrics",
         "nowDatabases": "Databases",
         "close": "Close",
         "findOutMore": "Find Out More"
