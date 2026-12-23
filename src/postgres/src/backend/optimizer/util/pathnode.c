@@ -3236,6 +3236,7 @@ create_nestloop_path(PlannerInfo *root,
 	pathnode->jpath.joinrestrictinfo = restrict_clauses;
 
 	pathnode->yb_first_batch_size = workspace->yb_first_batch_size;
+	pathnode->yb_startup_outer_rows = workspace->yb_startup_outer_rows;
 
 	if (IsYugaByteEnabled())
 	{

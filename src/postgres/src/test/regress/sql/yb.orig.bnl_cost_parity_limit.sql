@@ -26,6 +26,10 @@
 -- the inner for every outer row that the LIMIT takes there, and must be
 -- costed above the hash join, which takes fewer requests.
 --
+-- ...908 is ...902 with DISTINCT, so that the Limit reads the join's rows
+-- from a Unique node.  NL/m reads the inner for every outer row that the
+-- LIMIT takes, as in ...902.
+--
 -- ...921 joins ce.s5 on its primary key with yb_fetch_row_limit = 16, so
 -- that a scan of all of its 1024 rows takes a request for every 16 rows.
 -- NL must scan ce.s5 with the join condition, which takes one request for
@@ -54,11 +58,16 @@ insert into ce.f
     from generate_series(1, 20480) i;
 analyze ce.f;
 
--- ...901-...907 join ce.f to the inner alone.  ...911-...915 join ce.s as
+-- ...901-...908 join ce.f to the inner alone.  ...911-...915 join ce.s as
 -- well, so the LIMIT does not read the compared join itself.  The compared
 -- join is the outer side of a nested loop (...911), of a batched nested loop
 -- (...912), of a hash join (...913) and of a merge join (...914), and the
 -- inner side of a merge join (...915).
+--
+-- ...908 needs a Unique node that reads the join's rows in the order of t.
+-- With hash aggregation on, the planner removes the duplicates with a
+-- HashAggregate, which reads the whole join whatever the LIMIT, so the hint
+-- turns hash aggregation off.
 delete from queries;
 delete from query_method_hints;
 insert into queries (qid, descr, query, leading_hint, memoize_inner, join_path)
@@ -88,6 +97,9 @@ base(qid, descr, tmpl, leading_hint, join_path) as (
     (907, 'h limit 400',
         'select s.id from ce.f s join @R@ r on r.pk = s.h order by s.t limit 400',
         'Leading((s r))', ''),
+    (908, 'k distinct limit 200',
+        'select distinct s.t from ce.f s join @R@ r on r.pk = s.k order by s.t limit 200',
+        'Leading((s r)) Set(enable_hashagg off)', ''),
     (911, 'k as NL outer limit 200',
         'select s.id from ce.f s join @R@ r on r.pk = s.k join ce.s t on t.id = s.k order by s.t limit 200',
         'Leading(((s r) t)) NestLoop(s r t) NoMemoize(s r t)', 'o'),

@@ -302,6 +302,9 @@ static int	yb_count_scan_relations(Path *path);
 static Cost yb_parallel_catalog_setup_cost(Path *subpath);
 static int	yb_count_bitmap_indexes(Path *bitmapqual);
 static Cardinality yb_plan_limit_bound(PlannerInfo *root, Path *path);
+static bool yb_plan_keeps_limit_bound(PlannerInfo *root, List *pathkeys,
+									  Path *uniqkeys_path);
+static Path *yb_path_rows_subpath(Path *path);
 static double yb_worker_rows_before_leader_reads(PlannerInfo *root,
 												 Path *gather_path,
 												 Path *subpath);
@@ -3914,6 +3917,7 @@ initial_cost_nestloop(PlannerInfo *root, JoinCostWorkspace *workspace,
 		Cost		empty_probe_full;
 		Cost		empty_probe_first;
 		Cardinality inner_startup_rows;
+		Cardinality first_probe_rows;
 		double		first_response_frac;
 
 		if (skip_rows < 0.0)
@@ -4040,6 +4044,7 @@ initial_cost_nestloop(PlannerInfo *root, JoinCostWorkspace *workspace,
 		yb_outer_startup_run_cost =
 			fmin(yb_path_run_cost_for_rows(outer_path, startup_outer_rows),
 				 outer_path->total_cost - outer_path->startup_cost);
+		workspace->yb_startup_outer_rows = startup_outer_rows;
 
 		/*
 		 * The inner path is costed for probes of batch_keys keys, and its
@@ -4052,21 +4057,19 @@ initial_cost_nestloop(PlannerInfo *root, JoinCostWorkspace *workspace,
 		 * cost keeps its startup cost.
 		 */
 		inner_startup_rows = yb_path_startup_rows(inner_path);
+		/* The rows that the probe of the first productive batch returns. */
+		first_probe_rows = inner_path->rows * first_batch_rows / batch_keys;
 		if (workspace->yb_limit_bound_kept &&
-			!empty_first_batch && first_keys < batch_keys)
-		{
-			Cardinality first_probe_rows = inner_path->rows *
-				first_keys / batch_keys;
-
-			if (first_probe_rows < inner_startup_rows)
-				yb_first_probe_saving = inner_path->yb_startup_rows_cost *
-					(1.0 - first_probe_rows / inner_startup_rows);
-		}
+			!empty_first_batch && first_keys < batch_keys &&
+			first_probe_rows < inner_startup_rows)
+			yb_first_probe_saving = inner_path->yb_startup_rows_cost *
+				(1.0 - first_probe_rows / inner_startup_rows);
 
 		/*
-		 * The executor trims the first fetch of the probe of a trimmed batch
-		 * to as many rows as the batch holds (ExecYbBatchedNestLoop), so a
-		 * probe that returns more rows than that takes a second request.
+		 * The executor trims the first batch when first_size is below
+		 * yb_bnl_batch_size, and with it the first fetch of that batch's
+		 * probe, to as many rows as the batch holds (ExecYbBatchedNestLoop).
+		 * A probe that returns more rows than that takes a second request.
 		 * The request costs what the inner path's startup cost holds besides
 		 * the storage work for rows.  An inner path that does not record
 		 * that work is not charged.
@@ -4074,8 +4077,7 @@ initial_cost_nestloop(PlannerInfo *root, JoinCostWorkspace *workspace,
 		if (workspace->yb_limit_bound_kept &&
 			!empty_first_batch && first_size < yb_bnl_batch_size &&
 			inner_path->yb_startup_rows_cost > 0 &&
-			clamp_row_est(inner_path->rows * first_keys / batch_keys) >
-			first_size)
+			clamp_row_est(first_probe_rows) > first_size)
 			yb_first_probe_request_cost = inner_path->startup_cost -
 				inner_path->yb_startup_rows_cost;
 
@@ -4087,13 +4089,8 @@ initial_cost_nestloop(PlannerInfo *root, JoinCostWorkspace *workspace,
 		 */
 		first_response_frac = 1.0;
 		if (!workspace->yb_sorted_batches)
-		{
-			Cardinality probe_rows = inner_path->rows *
-				first_batch_rows / batch_keys;
-
-			first_response_frac = (probe_rows > 0) ?
-				fmin(inner_startup_rows / probe_rows, 1.0) : 0.0;
-		}
+			first_response_frac = (first_probe_rows > 0) ?
+				fmin(inner_startup_rows / first_probe_rows, 1.0) : 0.0;
 		workspace->yb_startup_rows_frac = first_response_frac *
 			first_batch_rows / outer_path_rows;
 	}
@@ -12147,6 +12144,7 @@ yb_init_bnl_workspace(JoinCostWorkspace *workspace, PlannerInfo *root,
 	workspace->yb_sorted_batches = false;
 	workspace->yb_limit_bound_kept = false;
 	workspace->yb_startup_rows_frac = 0.0;
+	workspace->yb_startup_outer_rows = 0.0;
 
 	if (!IsYugaByteEnabled())
 		return;
@@ -12173,14 +12171,15 @@ yb_init_bnl_workspace(JoinCostWorkspace *workspace, PlannerInfo *root,
 
 	/*
 	 * The executor trims the first batch, and the first fetch of that
-	 * batch's probe, only while the LIMIT's row bound is in effect.  A Sort
-	 * of the join's rows clears the bound before it reads the join
-	 * (nodeSort.c), and the join gets one unless its ordering satisfies the
-	 * query's.  An Incremental Sort keeps the bound, and the first probe is
-	 * then costed as that of a full batch all the same.
+	 * batch's probe, only while the LIMIT's row bound is in effect
+	 * (yb_plan_keeps_limit_bound).  The join path is not built yet, so no
+	 * path is passed for its uniqkeys.  Those count only for a query with a
+	 * DISTINCT, and no trimmed first batch is costed for such a query
+	 * (root->limit_tuples below).  An Incremental Sort keeps the bound, and
+	 * the first probe is then costed as that of a full batch all the same.
 	 */
 	workspace->yb_limit_bound_kept =
-		pathkeys_contained_in(root->query_pathkeys, pathkeys);
+		yb_plan_keeps_limit_bound(root, pathkeys, NULL);
 
 	/*
 	 * Decide the LIMIT-driven first-batch outer-row count.  When the
@@ -12281,6 +12280,42 @@ yb_first_fetch_limit(PlannerInfo *root, Path *path, bool has_local_quals)
 }
 
 /*
+ * yb_plan_keeps_limit_bound
+ *	  Whether the plan between the Limit and a path with the given pathkeys
+ *	  leaves the LIMIT's row bound in effect: the bound is known, the path
+ *	  needs no Sort, and the query has no grouping, aggregate, window
+ *	  function or set-returning function.  yb_first_fetch_limit has the
+ *	  reason for each rule.
+ *
+ * uniqkeys_path is the path whose uniqkeys can satisfy the query's DISTINCT,
+ * so that only the ORDER BY needs the pathkeys.  It is NULL for a path that
+ * is not built yet, and such a path is taken to have no such uniqkeys.
+ */
+static bool
+yb_plan_keeps_limit_bound(PlannerInfo *root, List *pathkeys,
+						  Path *uniqkeys_path)
+{
+	Query	   *parse = root->parse;
+
+	if (root->yb_limit_tuples <= 0)
+		return false;
+
+	if (!pathkeys_contained_in(root->query_pathkeys, pathkeys) &&
+		!(parse->distinctClause &&
+		  uniqkeys_path != NULL &&
+		  yb_has_sufficient_uniqkeys(root, uniqkeys_path) &&
+		  pathkeys_contained_in(root->sort_pathkeys, pathkeys)))
+		return false;
+
+	return !(parse->groupClause ||
+			 parse->groupingSets ||
+			 parse->hasAggs ||
+			 parse->hasWindowFuncs ||
+			 parse->hasTargetSRFs ||
+			 root->hasHavingQual);
+}
+
+/*
  * yb_plan_limit_bound
  *	  The row bound the LIMIT clause puts on a path with the given path's
  *	  ordering (LIMIT count + OFFSET), or 0 when the plan above the path
@@ -12292,21 +12327,7 @@ yb_plan_limit_bound(PlannerInfo *root, Path *path)
 {
 	Query	   *parse = root->parse;
 
-	if (root->yb_limit_tuples <= 0)
-		return 0.0;
-
-	if (!pathkeys_contained_in(root->query_pathkeys, path->pathkeys) &&
-		!(parse->distinctClause &&
-		  yb_has_sufficient_uniqkeys(root, path) &&
-		  pathkeys_contained_in(root->sort_pathkeys, path->pathkeys)))
-		return 0.0;
-
-	if (parse->groupClause ||
-		parse->groupingSets ||
-		parse->hasAggs ||
-		parse->hasWindowFuncs ||
-		parse->hasTargetSRFs ||
-		root->hasHavingQual)
+	if (!yb_plan_keeps_limit_bound(root, path->pathkeys, path))
 		return 0.0;
 
 	if (parse->distinctClause)
@@ -12773,81 +12794,70 @@ yb_worker_rows_before_leader_reads(PlannerInfo *root, Path *gather_path,
 }
 
 /*
- * yb_path_startup_rows
- *	  The number of the path's rows that the path's startup_cost pays for
- *	  (yb_startup_rows), looking through the path types that pass the number
- *	  of their subpath on without storing it.
+ * yb_path_rows_subpath
+ *	  The subpath that the path gets its rows from as it returns them, for a
+ *	  path that stores no yb_startup_rows and yb_even_run_cost of its own,
+ *	  or NULL for a path that stores them.
  *
- * A nested loop returns the join rows of an outer row before it reads the
- * next outer row, so it passes on the number of its outer side.  A batched
- * nested loop reads a batch of outer rows before it returns a row, and
- * stores the number of the join rows of its first batch
- * (final_cost_nestloop).
+ * Such a path returns the rows of one subpath row before it reads the next
+ * one, so its first rows take a like share of the subpath's rows.  The
+ * subpath of a nested loop is its outer side: the loop returns the join rows
+ * of an outer row before it reads the next outer row.  A batched nested loop
+ * reads a batch of outer rows before it returns a row, and stores its own
+ * numbers (final_cost_nestloop).
  */
-Cardinality
-yb_path_startup_rows(Path *path)
+static Path *
+yb_path_rows_subpath(Path *path)
 {
 	switch (nodeTag(path))
 	{
 		case T_ProjectionPath:
-			return yb_path_startup_rows(((ProjectionPath *) path)->subpath);
+			return ((ProjectionPath *) path)->subpath;
 		case T_NestPath:
-			{
-				/* The join rows of the outer side's rows. */
-				Path	   *outer_path = ((NestPath *) path)->jpath.outerjoinpath;
-
-				if (yb_is_nestloop_batched((NestPath *) path))
-					return path->yb_startup_rows;
-				if (outer_path->rows <= 0)
-					return 0.0;
-				return yb_path_startup_rows(outer_path) *
-					path->rows / outer_path->rows;
-			}
+			if (yb_is_nestloop_batched((NestPath *) path))
+				return NULL;
+			return ((NestPath *) path)->jpath.outerjoinpath;
 		case T_UniquePath:
-			{
-				/* The subpath's rows less their share of the duplicates. */
-				Path	   *subpath = ((UniquePath *) path)->subpath;
-
-				if (subpath->rows <= 0)
-					return 0.0;
-				return yb_path_startup_rows(subpath) *
-					path->rows / subpath->rows;
-			}
+			return ((UniquePath *) path)->subpath;
 		default:
-			return path->yb_startup_rows;
+			return NULL;
 	}
+}
+
+/*
+ * yb_path_startup_rows
+ *	  The number of the path's rows that the path's startup_cost pays for
+ *	  (yb_startup_rows).  A path that stores no number of its own passes on
+ *	  that of its subpath (yb_path_rows_subpath): the rows that it returns
+ *	  for those rows of the subpath.
+ */
+Cardinality
+yb_path_startup_rows(Path *path)
+{
+	Path	   *subpath = yb_path_rows_subpath(path);
+
+	if (subpath == NULL)
+		return path->yb_startup_rows;
+	if (subpath->rows <= 0)
+		return 0.0;
+	return yb_path_startup_rows(subpath) * path->rows / subpath->rows;
 }
 
 /*
  * yb_path_even_run_cost
  *	  The part of the path's run cost that is spread evenly over all of the
- *	  path's rows (yb_even_run_cost), looking through the same path types as
- *	  yb_path_startup_rows.  Those add their own work for each row to the
- *	  run cost of their subpath.  For a nested loop, that work includes the
- *	  scans of the inner side, and the subpath is the outer side.  A batched
- *	  nested loop stores the part.
+ *	  path's rows (yb_even_run_cost).  A path that stores no part of its
+ *	  own (yb_path_rows_subpath) adds its own work for each row to the part
+ *	  of its subpath.  For a nested loop, that work includes the scans of
+ *	  the inner side.
  */
 Cost
 yb_path_even_run_cost(Path *path)
 {
-	Path	   *subpath;
+	Path	   *subpath = yb_path_rows_subpath(path);
 
-	switch (nodeTag(path))
-	{
-		case T_ProjectionPath:
-			subpath = ((ProjectionPath *) path)->subpath;
-			break;
-		case T_NestPath:
-			if (yb_is_nestloop_batched((NestPath *) path))
-				return path->yb_even_run_cost;
-			subpath = ((NestPath *) path)->jpath.outerjoinpath;
-			break;
-		case T_UniquePath:
-			subpath = ((UniquePath *) path)->subpath;
-			break;
-		default:
-			return path->yb_even_run_cost;
-	}
+	if (subpath == NULL)
+		return path->yb_even_run_cost;
 
 	return yb_path_even_run_cost(subpath) +
 		(path->total_cost - path->startup_cost) -
@@ -12890,8 +12900,9 @@ yb_run_cost_for_rows(Cost run_cost, Cost even_run_cost, double path_rows,
 /*
  * yb_path_storage_rows
  *	  The number of the path's rows whose storage work is done when the path
- *	  has returned its first 'rows' rows, looking through the same path
- *	  types as yb_path_startup_rows.
+ *	  has returned its first 'rows' rows.  A path with a subpath that it
+ *	  gets its rows from (yb_path_rows_subpath) passes on the number of the
+ *	  subpath.
  *
  * A batched nested loop reads a batch of outer rows and probes the inner
  * side with it before it returns the first join row of the batch.  The rows
@@ -12902,45 +12913,31 @@ yb_run_cost_for_rows(Cost run_cost, Cost even_run_cost, double path_rows,
 static double
 yb_path_storage_rows(Path *path, double rows)
 {
-	Path	   *subpath;
+	Path	   *subpath = yb_path_rows_subpath(path);
 
-	switch (nodeTag(path))
+	if (IsA(path, NestPath) && subpath == NULL)
 	{
-		case T_ProjectionPath:
-			return yb_path_storage_rows(((ProjectionPath *) path)->subpath,
-										rows);
-		case T_NestPath:
-			subpath = ((NestPath *) path)->jpath.outerjoinpath;
-			if (yb_is_nestloop_batched((NestPath *) path))
-			{
-				double		batch_rows;
-				double		nbatches;
+		Path	   *outer_path = ((NestPath *) path)->jpath.outerjoinpath;
+		double		batch_rows;
+		double		nbatches;
 
-				if (path->rows <= 0 || subpath->rows <= 0)
-					return rows;
-
-				/*
-				 * A row that a rounding error puts past the end of a batch
-				 * does not count as a row of the next batch.
-				 */
-				batch_rows = path->rows * yb_bnl_batch_size / subpath->rows;
-				nbatches = ceil((rows - path->yb_startup_rows) / batch_rows -
-								1.0e-6);
-				if (nbatches <= 0)
-					return rows;
-				return fmin(path->yb_startup_rows + nbatches * batch_rows,
-							path->rows);
-			}
-			break;
-		case T_UniquePath:
-			subpath = ((UniquePath *) path)->subpath;
-			break;
-		default:
+		if (path->rows <= 0 || outer_path->rows <= 0)
 			return rows;
+
+		/*
+		 * A row that a rounding error puts past the end of a batch does not
+		 * count as a row of the next batch.
+		 */
+		batch_rows = path->rows * yb_bnl_batch_size / outer_path->rows;
+		nbatches = ceil((rows - path->yb_startup_rows) / batch_rows - 1.0e-6);
+		if (nbatches <= 0)
+			return rows;
+		return fmin(path->yb_startup_rows + nbatches * batch_rows,
+					path->rows);
 	}
 
 	/* The rows of the subpath's rows whose storage work is done. */
-	if (path->rows <= 0 || subpath->rows <= 0)
+	if (subpath == NULL || path->rows <= 0 || subpath->rows <= 0)
 		return rows;
 	return yb_path_storage_rows(subpath, rows * subpath->rows / path->rows) *
 		path->rows / subpath->rows;
@@ -13020,7 +13017,8 @@ yb_memoize_first_calls_cost(MemoizePath *mpath, Path *outer_path,
 		first_ndistinct = ndistinct *
 			(1.0 - pow(1.0 - 1.0 / fmax(ndistinct, 1.0), calls));
 
-	first_hit_ratio = ((calls - first_ndistinct) / calls) *
+	/* Calls that are fewer than their distinct keys have no hit. */
+	first_hit_ratio = fmax((calls - first_ndistinct) / calls, 0.0) *
 		fmin(mpath->est_entries / first_ndistinct, 1.0);
 	if (first_hit_ratio >= mpath->est_hit_ratio)
 		return 0.0;
@@ -13089,9 +13087,12 @@ yb_inner_first_scan_cost(NestPath *nest, double calls, double rows)
  *	  of an inner side of another kind can cost more than a rescan
  *	  (yb_inner_first_scan_cost).
  *
- * The startup cost of a batched nested loop holds this cost for the outer
- * rows of its first batch (initial_cost_nestloop), so only the outer rows
- * after those count for it.
+ * The startup cost of a batched nested loop holds this cost of its outer
+ * side for yb_startup_outer_rows outer rows (initial_cost_nestloop), so only
+ * the outer rows after those count for it.
+ *
+ * A path that only passes on the rows of a subpath (yb_path_rows_subpath)
+ * has this cost for the subpath's rows that its first 'rows' rows come from.
  *
  * A hash join reads its outer side, and a merge join each side that it does
  * not sort, only as far as the join's first 'rows' rows take, so the nested
@@ -13106,17 +13107,13 @@ yb_inner_first_scan_cost(NestPath *nest, double calls, double rows)
 Cost
 yb_first_rows_extra_cost(Path *path, double rows)
 {
+	Path	   *subpath;
+
 	if (!yb_enable_base_scans_cost_model)
 		return 0.0;
 
 	switch (nodeTag(path))
 	{
-		case T_ProjectionPath:
-			{
-				Path	   *subpath = ((ProjectionPath *) path)->subpath;
-
-				return yb_first_rows_extra_cost(subpath, rows);
-			}
 		case T_NestPath:
 			{
 				NestPath   *nest = (NestPath *) path;
@@ -13134,8 +13131,7 @@ yb_first_rows_extra_cost(Path *path, double rows)
 
 				if (yb_is_nestloop_batched(nest))
 				{
-					double		startup_calls = yb_path_startup_rows(path) *
-						outer_path->rows / path->rows;
+					double		startup_calls = nest->yb_startup_outer_rows;
 
 					if (calls <= startup_calls)
 						return 0.0;
@@ -13202,8 +13198,16 @@ yb_first_rows_extra_cost(Path *path, double rows)
 				return cost;
 			}
 		default:
-			return 0.0;
+			break;
 	}
+
+	/* The subpath's rows that the path's rows come from. */
+	subpath = yb_path_rows_subpath(path);
+	if (subpath == NULL || path->rows <= 0)
+		return 0.0;
+	return yb_first_rows_extra_cost(subpath,
+									fmin(rows, path->rows) *
+									subpath->rows / path->rows);
 }
 
 /*

@@ -2794,8 +2794,10 @@ typedef struct JoinPath
  *
  * YB: yb_first_batch_size is the number of outer rows the BNL pulls for
  * its first batch: yb_bnl_batch_size unless the LIMIT-driven first-batch
- * trimming shrinks it.  A BNL also stores the yb_startup_rows and the
- * yb_even_run_cost of its Path (final_cost_nestloop).
+ * trimming shrinks it.  yb_startup_outer_rows is the number of outer rows
+ * whose run cost the BNL's startup cost holds (initial_cost_nestloop).  A
+ * BNL also stores the yb_startup_rows and the yb_even_run_cost of its Path
+ * (final_cost_nestloop).
  */
 
 typedef struct NestPath
@@ -2804,6 +2806,7 @@ typedef struct NestPath
 
 	/* YB fields */
 	int			yb_first_batch_size;	/* BNL first-batch outer rows */
+	Cardinality yb_startup_outer_rows;	/* outer rows paid by startup */
 } NestPath;
 
 /*
@@ -4161,7 +4164,8 @@ typedef struct
  * is still in effect when the BNL runs, which the executor's trimming of the
  * first batch needs.  yb_startup_rows_frac is the share of the BNL's rows
  * that its startup cost pays for, which initial_cost_nestloop passes to
- * final_cost_nestloop.
+ * final_cost_nestloop.  yb_startup_outer_rows is copied onto the NestPath
+ * (see there).
  */
 typedef struct JoinCostWorkspace
 {
@@ -4194,6 +4198,7 @@ typedef struct JoinCostWorkspace
 	bool		yb_sorted_batches;	/* BNL sorts each batch's output */
 	bool		yb_limit_bound_kept;	/* no Sort clears the LIMIT's bound */
 	double		yb_startup_rows_frac;	/* share of rows paid by startup */
+	Cardinality yb_startup_outer_rows;	/* outer rows paid by startup */
 } JoinCostWorkspace;
 
 /*
