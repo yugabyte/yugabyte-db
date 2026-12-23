@@ -6,9 +6,26 @@ package util
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
+
+func TestParseHOCONStringList(t *testing.T) {
+	for raw, want := range map[string][]string{
+		"":                       {},
+		"[]":                     {},
+		" [ ] ":                  {},
+		`["A","B"]`:              {"A", "B"},
+		"[A, B]":                 {"A", "B"},
+		"[\n  \"A\"\n  \"B\"\n]": {"A", "B"},
+		`["A",]`:                 {"A"},
+	} {
+		if got := ParseHOCONStringList(raw); !slices.Equal(got, want) {
+			t.Errorf("ParseHOCONStringList(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
 
 func TestRemoveSubfolders(t *testing.T) {
 	root := t.TempDir()

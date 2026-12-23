@@ -2,6 +2,8 @@
 
 package com.yugabyte.yw.common;
 
+import static play.mvc.Http.Status.BAD_REQUEST;
+
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.google.api.client.util.Throwables;
 import com.google.common.annotations.VisibleForTesting;
@@ -20,6 +22,7 @@ import com.yugabyte.yw.common.certmgmt.CertificateHelper;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
+import com.yugabyte.yw.common.config.impl.NodeAgentAllowedTlsCiphersValidator;
 import com.yugabyte.yw.common.logging.LogUtil;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.models.NodeAgent;
@@ -75,6 +78,8 @@ import com.yugabyte.yw.nodeagent.SubmitTaskRequest;
 import com.yugabyte.yw.nodeagent.SubmitTaskResponse;
 import com.yugabyte.yw.nodeagent.UpdateRequest;
 import com.yugabyte.yw.nodeagent.UpdateResponse;
+import com.yugabyte.yw.nodeagent.UpdateServerConfigRequest;
+import com.yugabyte.yw.nodeagent.UpdateServerConfigResponse;
 import com.yugabyte.yw.nodeagent.UpgradeInfo;
 import com.yugabyte.yw.nodeagent.UploadFileRequest;
 import com.yugabyte.yw.nodeagent.UploadFileResponse;
@@ -143,6 +148,7 @@ import javax.net.ssl.SSLException;
 import lombok.Builder;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.collections4.queue.CircularFifoQueue;
 import org.apache.commons.lang3.StringUtils;
@@ -219,7 +225,7 @@ public class NodeAgentClient {
                     channel.shutdown();
                   }
                 })
-            .expireAfterAccess(10, TimeUnit.MINUTES);
+            .expireAfterAccess(Duration.ofMinutes(10));
     if (confGetter.getGlobalConf(GlobalConfKeys.nodeAgentIgnoreConnectionCacheSize)) {
       // Only LRU is effective.
       log.debug("Ignoring max cache size for node agent client connections");
@@ -1204,6 +1210,51 @@ public class NodeAgentClient {
     UpdateResponse response =
         stub.update(UpdateRequest.newBuilder().setState(State.UPGRADED.name()).build());
     return response.getHome();
+  }
+
+  /**
+   * Returns the TLS cipher suites node agents must accept, from {@code
+   * yb.node_agent.server.tls_cipher_suites}, trimmed and without blanks or duplicates, in the form
+   * node agents report in {@code ServerInfo.tlsCipherSuites}. Empty means the default.
+   */
+  public static List<String> getAllowedTlsCiphers(RuntimeConfGetter confGetter) {
+    List<String> ciphers =
+        confGetter.getGlobalConf(GlobalConfKeys.nodeAgentServerAllowedTlsCiphers);
+    if (CollectionUtils.isEmpty(ciphers)) {
+      return ciphers;
+    }
+    return ciphers.stream()
+        .map(String::trim)
+        .filter(StringUtils::isNotEmpty)
+        .distinct()
+        .peek(
+            cipher -> {
+              if (!NodeAgentAllowedTlsCiphersValidator.SUPPORTED_CIPHERS.contains(cipher)) {
+                String errMsg =
+                    String.format(
+                        "Unsupported TLS cipher suite %s. Supported ciphers: %s",
+                        ciphers, NodeAgentAllowedTlsCiphersValidator.SUPPORTED_CIPHERS);
+                throw new PlatformServiceException(BAD_REQUEST, errMsg);
+              }
+            })
+        .collect(Collectors.toList());
+  }
+
+  /**
+   * Sets the TLS cipher suites the node agent accepts. The node agent saves them and applies them
+   * when it restarts. Node agents older than this RPC fail with UNIMPLEMENTED.
+   *
+   * @return the cipher suites saved on the node agent.
+   */
+  public List<String> updateServerConfig(NodeAgent nodeAgent, List<String> tlsCipherSuites) {
+    ManagedChannel channel = getManagedChannel(nodeAgent, true);
+    UpdateServerConfigResponse response =
+        NodeAgentGrpc.newBlockingStub(channel)
+            .updateServerConfig(
+                UpdateServerConfigRequest.newBuilder()
+                    .addAllTlsCipherSuites(tlsCipherSuites)
+                    .build());
+    return response.getTlsCipherSuitesList();
   }
 
   public void abortTask(NodeAgent nodeAgent, String taskId) {

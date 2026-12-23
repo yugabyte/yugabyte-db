@@ -544,7 +544,9 @@ var federationDirections = map[federationDirection]bool{
 // validateFederationDirection rejects a pair this node-agent has no artifacts for, rather than
 // writing credentials that cannot work. A YBA that predates the source field sends none, and
 // the target alone decides.
-func validateFederationDirection(source, target pb.ConfigureCloudFederationInput_CloudProvider) error {
+func validateFederationDirection(
+	source, target pb.ConfigureCloudFederationInput_CloudProvider,
+) error {
 	if source == pb.ConfigureCloudFederationInput_CLOUD_PROVIDER_UNSPECIFIED {
 		return nil
 	}

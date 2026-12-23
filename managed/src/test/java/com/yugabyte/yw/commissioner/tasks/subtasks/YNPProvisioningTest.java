@@ -474,6 +474,34 @@ public class YNPProvisioningTest extends FakeDBApplication {
   }
 
   @Test
+  public void testConfigTakesNodeAgentTlsCipherSuitesFromYba() {
+    YNPConfigGenerator.ConfigParams params =
+        YNPConfigGenerator.ConfigParams.builder()
+            .nodeAgentHome(Paths.get("/tmp/node-agent"))
+            .provider(provider)
+            .build();
+    // Unset or empty leaves the field out, for the node agent's default suites.
+    assertFalse(
+        ynpConfigGenerator.generateConfig(params).get("ynp").has("node_agent_tls_cipher_suites"));
+    when(confGetter.getGlobalConf(GlobalConfKeys.nodeAgentServerAllowedTlsCiphers))
+        .thenReturn(List.of());
+    assertFalse(
+        ynpConfigGenerator.generateConfig(params).get("ynp").has("node_agent_tls_cipher_suites"));
+
+    when(confGetter.getGlobalConf(GlobalConfKeys.nodeAgentServerAllowedTlsCiphers))
+        .thenReturn(
+            List.of(
+                "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", " TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"));
+    assertEquals(
+        "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+        ynpConfigGenerator
+            .generateConfig(params)
+            .get("ynp")
+            .get("node_agent_tls_cipher_suites")
+            .asText());
+  }
+
+  @Test
   public void testUniverseConfigTakesFipsFromUniverse() {
     Universe universe = ModelFactory.createUniverse("fips-universe", customer.getId());
     universe =

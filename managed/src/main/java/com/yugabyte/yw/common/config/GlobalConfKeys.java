@@ -1211,6 +1211,19 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           "Installation path for node agent",
           ConfDataType.StringType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<List> nodeAgentServerAllowedTlsCiphers =
+      new ConfKeyInfo<>(
+          "yb.node_agent.server.tls_cipher_suites",
+          ScopeType.GLOBAL,
+          "Node Agent Server TLS Cipher Suites",
+          "IANA names of the TLS 1.2 cipher suites node agents accept. Empty allows all the suites"
+              + " Go considers secure, including AES-CBC. TLS 1.3 suites are not configurable."
+              + " New node agents get it at install. For existing ones, run the node agent"
+              + " upgrade task, which sends it and restarts them. Ex:"
+              + " [\"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256\","
+              + "\"TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384\"]",
+          ConfDataType.StringListType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Integer> waitForProviderTasksTimeoutMs =
       new ConfKeyInfo<>(
           "yb.edit_provider.new.wait_for_tasks_timeout_ms",

@@ -207,6 +207,9 @@ func (gen *YNPConfigGenerator) registerResolvers() error {
 	gen.resolvers["ynp_node_agent_port"] = func(ctx context.Context, dataProvider ResolverDataProvider) (any, error) {
 		return dataProvider.GetNodeAgentPort(ctx)
 	}
+	gen.resolvers["ynp_node_agent_tls_cipher_suites"] = func(ctx context.Context, dataProvider ResolverDataProvider) (any, error) {
+		return dataProvider.GetNodeAgentTLSCipherSuites(ctx)
+	}
 	gen.resolvers["ynp_node_exporter_port"] = func(ctx context.Context, dataProvider ResolverDataProvider) (any, error) {
 		provider, err := dataProvider.GetProvider(ctx)
 		if err != nil {

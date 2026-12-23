@@ -19,6 +19,7 @@ import (
 	"node-agent/util"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"node-agent/cmux"
@@ -74,7 +75,7 @@ func NewRPCServer(
 	}
 	var tlsConfig *tls.Config
 	if serverConfig.EnableTLS {
-		config, err := loadTLSConfig()
+		config, err := loadTLSConfig(ctx)
 		if err != nil {
 			util.FileLogger().Errorf(ctx, "Error in loading TLS credentials: %s", err)
 			return nil, err
@@ -102,7 +103,7 @@ func NewRPCServer(
 			// Create a new listener with TLS for both RPC and metrics server.
 			listener = tls.NewListener(
 				listener,
-				util.TlsConfig(tlsConfig.Certificates, []string{"http/1.1", http2.NextProtoTLS}),
+				util.TlsConfig(ctx, tlsConfig.Certificates, []string{"http/1.1", http2.NextProtoTLS}),
 			)
 		}
 	}
@@ -171,7 +172,7 @@ func NewRPCServer(
 	return server, nil
 }
 
-func loadTLSConfig() (*tls.Config, error) {
+func loadTLSConfig(ctx context.Context) (*tls.Config, error) {
 	config := util.CurrentConfig()
 	certFilePath := util.ServerCertPath(config)
 	keyFilepath := util.ServerKeyPath(config)
@@ -179,7 +180,7 @@ func loadTLSConfig() (*tls.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	return util.TlsConfig([]tls.Certificate{serverCert}, nil), nil
+	return util.TlsConfig(ctx, []tls.Certificate{serverCert}, nil), nil
 }
 
 func removeFileIfPresent(filename string) error {
@@ -741,6 +742,32 @@ func (server *RPCServer) Update(
 	}
 	res := &pb.UpdateResponse{Home: util.MustGetHomeDirectory()}
 	return res, err
+}
+
+// UpdateServerConfig saves the server settings in config.yaml.
+func (server *RPCServer) UpdateServerConfig(
+	ctx context.Context,
+	in *pb.UpdateServerConfigRequest,
+) (*pb.UpdateServerConfigResponse, error) {
+	_, names, err := util.ParseTLSCipherSuites(in.GetTlsCipherSuites())
+	if err != nil {
+		util.FileLogger().Errorf(ctx, "Invalid TLS cipher suites %v - %s",
+			in.GetTlsCipherSuites(), err.Error())
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	config := util.CurrentConfig()
+	if !slices.Equal(config.StringSlice(util.NodeAgentTLSCipherSuitesKey), names) {
+		if err := config.Update(util.NodeAgentTLSCipherSuitesKey, names); err != nil {
+			util.FileLogger().Errorf(ctx, "Unable to save %s - %s",
+				util.NodeAgentTLSCipherSuitesKey, err.Error())
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		util.FileLogger().
+			Infof(ctx, "Saved TLS cipher suites %q for the next restart (empty is the default)", names)
+	}
+	return &pb.UpdateServerConfigResponse{
+		TlsCipherSuites: util.ConfiguredTLSCipherSuites(config),
+	}, nil
 }
 
 /* End of gRPC methods. */

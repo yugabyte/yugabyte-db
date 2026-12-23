@@ -17,6 +17,7 @@ service NodeAgent {
     rpc UploadFile(stream UploadFileRequest) returns (UploadFileResponse);
     rpc DownloadFile(DownloadFileRequest) returns (stream DownloadFileResponse);
     rpc Update(UpdateRequest) returns (UpdateResponse);
+    rpc UpdateServerConfig(UpdateServerConfigRequest) returns (UpdateServerConfigResponse);
 }
 
 message ServerInfo {
@@ -156,4 +157,17 @@ message UpdateRequest {
 
 message UpdateResponse {
     string home = 1;
+}
+
+// Saves the settings. Node agent applies them when it restarts.
+message UpdateServerConfigRequest {
+    // IANA names of the TLS 1.2 cipher suites to accept, e.g.
+    // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256. Empty restores the default. TLS 1.3 suites are not
+    // configurable.
+    repeated string tlsCipherSuites = 1;
+}
+
+message UpdateServerConfigResponse {
+    // The saved cipher suites, applied at the next restart. Empty means the default.
+    repeated string tlsCipherSuites = 1;
 }
