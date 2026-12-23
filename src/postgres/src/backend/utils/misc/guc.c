@@ -120,6 +120,8 @@ static const char *yb_conn_mgr_skip_check_name = NULL;
 char	   *yb_ycm_internal_client_addr;
 int			yb_ycm_internal_client_port;
 char	   *yb_conn_mgr_client_hostname;
+char	   *yb_ycm_internal_server_addr;
+int			yb_ycm_internal_server_port;
 
 static int	GUC_check_errcode_value;
 
