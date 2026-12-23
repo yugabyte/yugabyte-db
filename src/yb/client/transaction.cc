@@ -1099,6 +1099,11 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     return metadata_.transaction_id;
   }
 
+  TransactionId IdThreadSafe() EXCLUDES(mutex_) {
+    SharedLock lock(mutex_);
+    return metadata_.transaction_id;
+  }
+
   ConsistentReadPoint& read_point() {
     return read_point_;
   }
@@ -2406,7 +2411,11 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     if (status.ok() && transaction_status == TransactionStatus::CREATED) {
       auto decode_result = FullyDecodeTransactionId(request.state().transaction_id());
       if (decode_result.ok()) {
-        metadata_.transaction_id = *decode_result;
+        {
+          // Guards against IdThreadSafe() readers on other threads.
+          std::lock_guard lock(mutex_);
+          metadata_.transaction_id = *decode_result;
+        }
         auto id_str = AsString(metadata_.transaction_id);
         // It is not fully thread safe, since we don't use mutex to access log_prefix_.
         // But here we just replace characters inplace.
@@ -2877,6 +2886,9 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
   // Transaction related to this impl.
   YBTransaction* const transaction_;
 
+  // Not GUARDED_BY(mutex_): the transaction's own flow reads it unlocked, e.g. via id().
+  // transaction_id is assigned under mutex_ once the status tablet accepts the transaction, so
+  // threads outside that flow must read it under mutex_, via IdThreadSafe().
   TransactionMetadata metadata_;
   ConsistentReadPoint read_point_;
 
@@ -3073,6 +3085,10 @@ void YBTransaction::Commit(CommitCallback callback) {
 
 const TransactionId& YBTransaction::id() const {
   return impl_->id();
+}
+
+TransactionId YBTransaction::IdThreadSafe() const {
+  return impl_->IdThreadSafe();
 }
 
 IsolationLevel YBTransaction::isolation() const {
