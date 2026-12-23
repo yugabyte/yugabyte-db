@@ -31,6 +31,7 @@
 //
 #pragma once
 
+#include <atomic>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -134,7 +135,8 @@ class MvccManager {
   // `ht_lease` - result should be less than or equal to `ht_lease`, unless we have replicated
   // records past it. Should be past `min_allowed`. This is normally used to pass in the hybrid time
   // leader lease expiration, which limits the range of hybrid times that the current leader has
-  // authority over, and thus imposes an upper bound on the safe time.
+  // authority over, and thus imposes an upper bound on the safe time. `ht_lease.time` must be set
+  // to the current hybrid time, also without a lease.
   //
   // Returns a TimedOut error if it cannot satisfy the provided requirements before the deadline,
   // and a ShutdownInProgress error once the tablet starts shutting down (see StartShutdown).
@@ -161,6 +163,8 @@ class MvccManager {
   class MvccOpTrace;
 
   void TEST_DumpTrace(std::ostream* out);
+
+  size_t TEST_NumSafeTimeWaiters() const EXCLUDES(mutex_);
 
  private:
   Result<HybridTime> DoGetSafeTime(HybridTime min_allowed,
@@ -251,8 +255,9 @@ class MvccManager {
   // leader, this is a safe time that gets updated every time the majority-replicated watermarks
   // change.
   HybridTime propagated_safe_time_ = HybridTime::kMin;
-  // Special flag for RF==1 mode when propagated_safe_time_ can be not up-to-date.
-  bool leader_only_mode_ = false;
+  // Special flag for RF==1 mode when propagated_safe_time_ can be not up-to-date. Written under
+  // mutex_, and also loaded without it by SafeTimeForFollower.
+  std::atomic<bool> leader_only_mode_{false};
 
   // Set once the tablet starts shutting down. Safe time waits check it and bail out with invalid
   // hybrid time instead of blocking forever, since safe time no longer advances after shutdown.
