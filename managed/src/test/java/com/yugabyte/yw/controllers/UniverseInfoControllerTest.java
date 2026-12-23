@@ -27,6 +27,7 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
 import static play.mvc.Http.Status.OK;
@@ -202,6 +203,82 @@ public class UniverseInfoControllerTest extends UniverseControllerTestBase {
           (!promError ? (nodeExpAlive ? "Live" : "Unreachable") : "MetricsUnavailable"));
     }
     assertAuditEntry(0, customer.getUuid());
+  }
+
+  @Test
+  public void testUniverseStatusYsqlUnavailable() {
+    Universe u = createUniverse("TestUniverse", customer.getId());
+    u = Universe.saveDetails(u.getUniverseUUID(), ApiUtils.mockUniverseUpdater("TestUniverse"));
+    List<NodeDetails> nodes = new ArrayList<>(u.getNodes());
+    String failingNode = nodes.get(0).nodeName;
+    String passingNode = nodes.get(1).nodeName;
+
+    ArrayList<MetricQueryResponse.Entry> upMetricValues = new ArrayList<>();
+    for (NodeDetails node : nodes) {
+      for (int port : ImmutableList.of(9000, 9300)) {
+        upMetricValues.add(metricEntry("instance", node.cloudInfo.private_ip + ":" + port, 1.0));
+      }
+    }
+    // The third node has no health check results, which must not count as unavailable.
+    ArrayList<MetricQueryResponse.Entry> ysqlConnectValues = new ArrayList<>();
+    ysqlConnectValues.add(metricEntry("node_name", failingNode, 0.0));
+    ysqlConnectValues.add(metricEntry("node_name", passingNode, 1.0));
+
+    when(mockRuntimeConfig.getDuration(UniverseConfKeys.ysqlUnavailableNodeStatusWindow.getKey()))
+        .thenReturn(Duration.ofMinutes(10));
+    when(mockMetricQueryHelper.queryDirect(anyString())).thenReturn(upMetricValues);
+    when(mockMetricQueryHelper.queryDirect(contains("yb_node_ysql_connect")))
+        .thenReturn(ysqlConnectValues);
+
+    String url =
+        "/api/customers/" + customer.getUuid() + "/universes/" + u.getUniverseUUID() + "/status";
+    Result result = doRequestWithAuthToken("GET", url, authToken);
+    assertOk(result);
+    JsonNode json = Json.parse(contentAsString(result));
+    for (NodeDetails node : nodes) {
+      JsonNode nodeJson = json.get(node.nodeName);
+      assertEquals("Live", nodeJson.get("node_status").asText());
+      assertEquals(!node.nodeName.equals(failingNode), nodeJson.get("ysql_alive").asBoolean());
+    }
+  }
+
+  @Test
+  public void testUniverseStatusYsqlQueryError() {
+    Universe u = createUniverse("TestUniverse", customer.getId());
+    u = Universe.saveDetails(u.getUniverseUUID(), ApiUtils.mockUniverseUpdater("TestUniverse"));
+    ArrayList<MetricQueryResponse.Entry> upMetricValues = new ArrayList<>();
+    for (NodeDetails node : u.getNodes()) {
+      for (int port : ImmutableList.of(9000, 9300)) {
+        upMetricValues.add(metricEntry("instance", node.cloudInfo.private_ip + ":" + port, 1.0));
+      }
+    }
+    when(mockRuntimeConfig.getDuration(UniverseConfKeys.ysqlUnavailableNodeStatusWindow.getKey()))
+        .thenReturn(Duration.ofMinutes(10));
+    when(mockMetricQueryHelper.queryDirect(anyString())).thenReturn(upMetricValues);
+    when(mockMetricQueryHelper.queryDirect(contains("yb_node_ysql_connect")))
+        .thenThrow(new RuntimeException());
+
+    String url =
+        "/api/customers/" + customer.getUuid() + "/universes/" + u.getUniverseUUID() + "/status";
+    Result result = doRequestWithAuthToken("GET", url, authToken);
+    assertOk(result);
+    JsonNode json = Json.parse(contentAsString(result));
+    for (NodeDetails node : u.getNodes()) {
+      JsonNode nodeJson = json.get(node.nodeName);
+      assertEquals("Live", nodeJson.get("node_status").asText());
+      assertTrue(nodeJson.get("ysql_alive").asBoolean());
+    }
+  }
+
+  private static MetricQueryResponse.Entry metricEntry(
+      String labelName, String labelValue, double value) {
+    MetricQueryResponse.Entry entry = new MetricQueryResponse.Entry();
+    entry.labels = new HashMap<>();
+    entry.labels.put(labelName, labelValue);
+    entry.labels.put("node_prefix", "TestUniverse");
+    entry.values = new ArrayList<>();
+    entry.values.add(new ImmutablePair<>(System.currentTimeMillis() / 1000.0, value));
+    return entry;
   }
 
   @Test
