@@ -7638,6 +7638,49 @@ yb_get_lsm_seek_cost(Cardinality num_tuples, int num_key_value_pairs_per_tuple,
 }
 
 /*
+ * yb_docdb_per_merge_cost
+ *	  Cost of merging the DocDB key-value pairs of a row to form a PG tuple.
+ */
+static Cost
+yb_docdb_per_merge_cost(int num_key_value_pairs_per_tuple)
+{
+	return (num_key_value_pairs_per_tuple *
+			yb_docdb_merge_cpu_cycles *
+			cpu_operator_cost);
+}
+
+/*
+ * yb_docdb_per_seek_cost
+ *	  Cost of a seek to a row of a DocDB table of 'num_tuples' rows, with the
+ *	  merge of that row.  Zero for a table without rows, because the seek
+ *	  cost is a logarithm of the row count.
+ */
+static Cost
+yb_docdb_per_seek_cost(Cardinality num_tuples,
+					   int num_key_value_pairs_per_tuple, int num_sst_files,
+					   Cost per_merge_cost)
+{
+	if (num_tuples <= 0)
+		return 0;
+
+	return (yb_get_lsm_seek_cost(num_tuples, num_key_value_pairs_per_tuple,
+								 num_sst_files) +
+			per_merge_cost);
+}
+
+/*
+ * yb_docdb_per_next_cost
+ *	  Cost of a step to the next row of a DocDB table, with the merge of that
+ *	  row.
+ */
+static Cost
+yb_docdb_per_next_cost(Cost per_merge_cost)
+{
+	return ((yb_docdb_next_cpu_cycles * cpu_operator_cost) +
+			per_merge_cost);
+}
+
+/*
  * yb_get_base_table_ybctid_width
  *		Returns the width of the ybctid of the base table `baserel_oid`.
  *
@@ -8222,6 +8265,96 @@ yb_charge_startup_cost_by_first_batch(Cost cost, double first_batch_frac,
 
 	*startup_cost += startup_share;
 	*run_cost += cost - startup_share;
+}
+
+/*
+ * yb_add_block_read_cost
+ *	  Charges the reads of the DocDB blocks of an index or of a table,
+ *	  'read_cost' for all of them.
+ *
+ * The scan reads its first block, of 'first_block_cost', before it returns a
+ * row.  The other blocks are read as the rows are, so the first response's
+ * share of them is charged to startup_cost.
+ */
+static void
+yb_add_block_read_cost(Cost read_cost, Cost first_block_cost,
+					   double first_batch_frac,
+					   Cost *startup_cost, Cost *run_cost)
+{
+	*startup_cost += first_block_cost;
+	yb_charge_startup_cost_by_first_batch(read_cost - first_block_cost,
+										  first_batch_frac,
+										  startup_cost, run_cost);
+}
+
+/*
+ * yb_add_index_result_transfer_cost
+ *	  Charges the transfer of an index's results from DocDB to pggate, which
+ *	  costs 'transfer_cost' in 'num_pages' responses, and a seek to resume the
+ *	  index scan at each page after the first.  Adds those seeks to *num_seeks.
+ */
+static void
+yb_add_index_result_transfer_cost(Cardinality num_pages, Cost transfer_cost,
+								  Cost roundtrip_cost, Cost per_seek_cost,
+								  double first_batch_frac,
+								  Cardinality *num_seeks,
+								  Cost *startup_cost, Cost *run_cost)
+{
+	Cardinality extra_pages;
+
+	/* Network roundtrip cost is added to startup cost */
+	*startup_cost += roundtrip_cost;
+	*run_cost += (num_pages - 1) * roundtrip_cost;
+	yb_charge_startup_cost_by_first_batch(transfer_cost -
+										  num_pages * roundtrip_cost,
+										  first_batch_frac,
+										  startup_cost, run_cost);
+
+	/*
+	 * Seeks for pages beyond the first; clamp the surplus at zero so a
+	 * fractional per-executor page count (< 1) credits no negative seeks.
+	 */
+	extra_pages = fmax(0.0, num_pages - 1);
+	*num_seeks += extra_pages;
+	*run_cost += extra_pages * per_seek_cost;
+}
+
+/*
+ * yb_set_index_path_plan_info
+ *	  Records the estimates of an index scan's DocDB work in the path, and the
+ *	  rows that the path's startup cost pays for: the first response's share
+ *	  of the path's rows.
+ */
+static void
+yb_set_index_path_plan_info(IndexPath *path,
+							int32 ybctid_width, int32 docdb_result_width,
+							Cardinality num_seeks, Cardinality num_nexts,
+							Cardinality num_prevs,
+							Cardinality num_table_result_pages,
+							Cardinality num_index_result_pages,
+							Cardinality bmscan_num_seeks,
+							Cardinality bmscan_num_nexts,
+							Cardinality bmscan_num_prevs,
+							Cardinality bmscan_num_result_pages,
+							Cardinality first_fetch_limit,
+							double table_first_batch_frac)
+{
+	path->yb_plan_info.estimated_ybctid_width = ybctid_width;
+	path->yb_plan_info.estimated_docdb_result_width = docdb_result_width;
+	path->yb_plan_info.estimated_num_seeks = num_seeks;
+	path->yb_plan_info.estimated_num_nexts = num_nexts;
+	path->yb_plan_info.estimated_num_prevs = num_prevs;
+	path->yb_plan_info.estimated_num_table_result_pages =
+		num_table_result_pages;
+	path->yb_plan_info.estimated_num_index_result_pages =
+		num_index_result_pages;
+	path->yb_plan_info.estimated_num_bmscan_seeks = bmscan_num_seeks;
+	path->yb_plan_info.estimated_num_bmscan_nexts = bmscan_num_nexts;
+	path->yb_plan_info.estimated_num_bmscan_prevs = bmscan_num_prevs;
+	path->yb_plan_info.estimated_num_bmscan_result_pages =
+		bmscan_num_result_pages;
+	path->yb_plan_info.first_fetch_limit = first_fetch_limit;
+	path->path.yb_startup_rows = table_first_batch_frac * path->path.rows;
 }
 
 static void
@@ -10780,32 +10913,20 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	 * per_merge_cost is the cost of merging DocDB key-value pairs to form a
 	 * PG tuple.
 	 */
-	per_merge_cost = num_key_value_pairs_per_tuple *
-					 yb_docdb_merge_cpu_cycles *
-					 cpu_operator_cost;
+	per_merge_cost = yb_docdb_per_merge_cost(num_key_value_pairs_per_tuple);
 
 	/*
 	 * Estimate the seek, next and prev costs for the index.
 	 */
-	index_per_seek_cost = 0;
-	if (index->tuples > 0)
-	{
-		index_per_seek_cost = (yb_get_lsm_seek_cost(index->tuples,
-													num_key_value_pairs_per_tuple,
-													num_sst_files) +
-							   per_merge_cost);
-	}
-	baserel_per_seek_cost = 0;
-	if (baserel->tuples > 0)
-	{
-		baserel_per_seek_cost =
-			yb_get_lsm_seek_cost(baserel->tuples,
-								 num_key_value_pairs_per_tuple_baserel,
-								 num_sst_files_baserel) +
-			per_merge_cost;
-	}
-	per_next_cost = ((yb_docdb_next_cpu_cycles * cpu_operator_cost) +
-					 per_merge_cost);
+	index_per_seek_cost =
+		yb_docdb_per_seek_cost(index->tuples,
+							   num_key_value_pairs_per_tuple,
+							   num_sst_files, per_merge_cost);
+	baserel_per_seek_cost =
+		yb_docdb_per_seek_cost(baserel->tuples,
+							   num_key_value_pairs_per_tuple_baserel,
+							   num_sst_files_baserel, per_merge_cost);
+	per_next_cost = yb_docdb_per_next_cost(per_merge_cost);
 
 	/*
 	 * yb_prev_cost_factor scales the iterator step alone.  per_merge_cost is
@@ -11294,11 +11415,9 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		index_sst_read_cost = index_random_pages_fetched * yb_random_block_cost;
 		index_sst_read_cost += index_sequential_pages_fetched * yb_seq_block_cost;
 
-		startup_cost += yb_random_block_cost;
-		yb_charge_startup_cost_by_first_batch(index_sst_read_cost -
-											  yb_random_block_cost,
-											  index_first_batch_frac,
-											  &startup_cost, &run_cost);
+		yb_add_block_read_cost(index_sst_read_cost, yb_random_block_cost,
+							   index_first_batch_frac,
+							   &startup_cost, &run_cost);
 	}
 	if (!index_only || is_primary_index)
 	{
@@ -11339,11 +11458,9 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 
 		table_sst_read_cost = num_docdb_blocks_fetched * per_block_cost;
 
-		startup_cost += per_block_cost;
-		yb_charge_startup_cost_by_first_batch(table_sst_read_cost -
-											  per_block_cost,
-											  table_first_batch_frac,
-											  &startup_cost, &run_cost);
+		yb_add_block_read_cost(table_sst_read_cost, per_block_cost,
+							   table_first_batch_frac,
+							   &startup_cost, &run_cost);
 	}
 
 	if (is_primary_index)
@@ -11357,25 +11474,13 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	 * non-PK, non-index-only path: its results ride the base-table fetch.
 	 */
 	if (is_primary_index || index_only || !baserel_is_colocated)
-	{
-		/* Network roundtrip cost is added to startup cost */
-		startup_cost += index_roundtrip_cost;
-		run_cost += (index_result_num_pages - 1) * index_roundtrip_cost;
-		yb_charge_startup_cost_by_first_batch(index_result_transfer_cost -
-											  index_result_num_pages *
-											  index_roundtrip_cost,
-											  index_first_batch_frac,
-											  &startup_cost, &run_cost);
-
-		/*
-		 * Seeks for pages beyond the first; clamp the surplus at zero so a
-		 * fractional per-executor page count (< 1) credits no negative seeks.
-		 */
-		Cardinality	extra_index_pages = fmax(0.0, index_result_num_pages - 1);
-
-		num_seeks += extra_index_pages;
-		run_cost += extra_index_pages * index_per_seek_cost;
-	}
+		yb_add_index_result_transfer_cost(index_result_num_pages,
+										  index_result_transfer_cost,
+										  index_roundtrip_cost,
+										  index_per_seek_cost,
+										  index_first_batch_frac,
+										  &num_seeks,
+										  &startup_cost, &run_cost);
 
 	/* ybctid transfer cost for bitmap scan */
 	bmscan_total_cost += ybctid_transfer_cost * ybctid_num_pages;
@@ -11424,19 +11529,15 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		}
 	}
 
-	path->yb_plan_info.estimated_ybctid_width = ybctid_width;
-	path->yb_plan_info.estimated_docdb_result_width = docdb_result_width;
-	path->yb_plan_info.estimated_num_seeks = num_seeks;
-	path->yb_plan_info.estimated_num_nexts = num_nexts;
-	path->yb_plan_info.estimated_num_prevs = num_prevs;
-	path->yb_plan_info.estimated_num_table_result_pages = num_baserel_result_pages;
-	path->yb_plan_info.estimated_num_index_result_pages = index_result_num_pages;
-	path->yb_plan_info.estimated_num_bmscan_seeks = bmscan_num_seeks;
-	path->yb_plan_info.estimated_num_bmscan_nexts = bmscan_num_nexts;
-	path->yb_plan_info.estimated_num_bmscan_prevs = bmscan_num_prevs;
-	path->yb_plan_info.estimated_num_bmscan_result_pages = ybctid_num_pages;
-	path->yb_plan_info.first_fetch_limit = first_fetch_limit;
-	path->path.yb_startup_rows = table_first_batch_frac * path->path.rows;
+	yb_set_index_path_plan_info(path, ybctid_width, docdb_result_width,
+								num_seeks, num_nexts, num_prevs,
+								num_baserel_result_pages,
+								index_result_num_pages,
+								bmscan_num_seeks, bmscan_num_nexts,
+								bmscan_num_prevs,
+								ybctid_num_pages,	/* bmscan_num_result_pages */
+								first_fetch_limit,
+								table_first_batch_frac);
 
 	/* Local filter costs */
 	cost_qual_eval(&qual_cost, local_clauses, root);
@@ -11930,16 +12031,20 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
  * An index row holds a key of 'index_key_width' bytes and the base row's
  * ybctid.  Every column of the base row is fetched.
  *
- * As in yb_cost_index() for a secondary index scan that is not index-only,
- * the cost is made of the index seek and nexts, the index and table blocks,
- * the ybctid transfer when the base table is not colocated, the base table
- * fetch, and the storage filters on the base rows.  Unlike yb_cost_index(),
- * no LIMIT bounds the first response.
+ * This costs the scan of an access method whose index conditions
+ * yb_cost_index() cannot read, such as ybgin.  The caller gives the rows
+ * that the scan reads, which yb_cost_index() derives from the index
+ * conditions.  The cost has the parts that yb_cost_index() charges a
+ * secondary index scan that is not index-only, each charged by the function
+ * that yb_cost_index() charges it with: the index seek and nexts, the index
+ * and table blocks, the ybctid transfer when the base table is not
+ * colocated, the base table fetch, and the storage filters on the base rows.
+ * Unlike yb_cost_index(), no LIMIT bounds the first response.
  *
  * *result_rows is set to the number of base rows that pass the storage
  * filters, which are the rows that DocDB returns.  Sets the path's
- * yb_plan_info.  The cost of the local filters and of the target list is left
- * to the caller.
+ * yb_plan_info and yb_startup_rows.  The cost of the local filters and of
+ * the target list is left to the caller.
  */
 void
 yb_cost_index_range_fetch(PlannerInfo *root, IndexPath *path,
@@ -11963,8 +12068,8 @@ yb_cost_index_range_fetch(PlannerInfo *root, IndexPath *path,
 		YB_DEFAULT_NUM_KEY_VALUE_PAIRS_PER_TUPLE;
 	int			num_sst_files = YB_DEFAULT_NUM_SST_FILES_PER_TABLE;
 	Cost		per_merge_cost;
-	Cost		index_per_seek_cost = 0;
-	Cost		baserel_per_seek_cost = 0;
+	Cost		index_per_seek_cost;
+	Cost		baserel_per_seek_cost;
 	Cost		per_next_cost;
 	Cost		index_roundtrip_cost;
 	Cost		index_transfer_cost;
@@ -12022,23 +12127,14 @@ yb_cost_index_range_fetch(PlannerInfo *root, IndexPath *path,
 															 0, false)),
 								  baserel, baserel_oid);
 
-	per_merge_cost = (num_key_value_pairs_per_tuple *
-					  yb_docdb_merge_cpu_cycles *
-					  cpu_operator_cost);
-	if (index->tuples > 0)
-		index_per_seek_cost =
-			yb_get_lsm_seek_cost(index->tuples,
-								 num_key_value_pairs_per_tuple,
-								 num_sst_files) +
-			per_merge_cost;
-	if (baserel->tuples > 0)
-		baserel_per_seek_cost =
-			yb_get_lsm_seek_cost(baserel->tuples,
-								 num_key_value_pairs_per_tuple,
-								 num_sst_files) +
-			per_merge_cost;
-	per_next_cost = ((yb_docdb_next_cpu_cycles * cpu_operator_cost) +
-					 per_merge_cost);
+	per_merge_cost = yb_docdb_per_merge_cost(num_key_value_pairs_per_tuple);
+	index_per_seek_cost =
+		yb_docdb_per_seek_cost(index->tuples, num_key_value_pairs_per_tuple,
+							   num_sst_files, per_merge_cost);
+	baserel_per_seek_cost =
+		yb_docdb_per_seek_cost(baserel->tuples, num_key_value_pairs_per_tuple,
+							   num_sst_files, per_merge_cost);
+	per_next_cost = yb_docdb_per_next_cost(per_merge_cost);
 
 	yb_get_roundtrip_transfer_costs(index->reltablespace,
 									&index_roundtrip_cost,
@@ -12075,41 +12171,31 @@ yb_cost_index_range_fetch(PlannerInfo *root, IndexPath *path,
 	/* Index blocks */
 	index_blocks = ceil(index_rows * (index_key_width + ybctid_width) /
 						YB_DEFAULT_DOCDB_BLOCK_SIZE);
-	*startup_cost += yb_random_block_cost;
-	yb_charge_startup_cost_by_first_batch((index_blocks - 1) *
-										  yb_random_block_cost,
-										  index_first_batch_frac,
-										  startup_cost, run_cost);
+	yb_add_block_read_cost(index_blocks * yb_random_block_cost,
+						   yb_random_block_cost,
+						   index_first_batch_frac,
+						   startup_cost, run_cost);
 
 	/* Table blocks */
 	table_blocks = ceil(index_rows * baserel_tuple_width /
 						YB_DEFAULT_DOCDB_BLOCK_SIZE);
-	*startup_cost += yb_random_block_cost;
-	yb_charge_startup_cost_by_first_batch((table_blocks - 1) *
-										  yb_random_block_cost,
-										  table_first_batch_frac,
-										  startup_cost, run_cost);
+	yb_add_block_read_cost(table_blocks * yb_random_block_cost,
+						   yb_random_block_cost,
+						   table_first_batch_frac,
+						   startup_cost, run_cost);
 
-	/* ybctid transfer, and a seek to resume the index at each later page */
+	/* ybctid transfer */
 	if (!baserel_is_colocated)
-	{
-		Cost		ybctid_transfer_cost =
-			yb_data_transfer_cost(ybctid_num_pages,
-								  index_rows * ybctid_width,
-								  index_roundtrip_cost,
-								  index_transfer_cost);
-
-		*startup_cost += index_roundtrip_cost;
-		*run_cost += (ybctid_num_pages - 1) * index_roundtrip_cost;
-		yb_charge_startup_cost_by_first_batch(ybctid_transfer_cost -
-											  ybctid_num_pages *
-											  index_roundtrip_cost,
-											  index_first_batch_frac,
-											  startup_cost, run_cost);
-
-		num_seeks += ybctid_num_pages - 1;
-		*run_cost += (ybctid_num_pages - 1) * index_per_seek_cost;
-	}
+		yb_add_index_result_transfer_cost(ybctid_num_pages,
+										  yb_data_transfer_cost(ybctid_num_pages,
+																index_rows * ybctid_width,
+																index_roundtrip_cost,
+																index_transfer_cost),
+										  index_roundtrip_cost,
+										  index_per_seek_cost,
+										  index_first_batch_frac,
+										  &num_seeks,
+										  startup_cost, run_cost);
 
 	yb_add_base_table_fetch_cost(index_rows,
 								 *result_rows,
@@ -12126,20 +12212,19 @@ yb_cost_index_range_fetch(PlannerInfo *root, IndexPath *path,
 								  table_first_batch_frac,
 								  startup_cost, run_cost);
 
-	path->yb_plan_info.estimated_ybctid_width = ybctid_width;
-	path->yb_plan_info.estimated_docdb_result_width = result_width;
-	path->yb_plan_info.estimated_num_seeks = num_seeks;
-	path->yb_plan_info.estimated_num_nexts = num_nexts;
-	path->yb_plan_info.estimated_num_prevs = 0;
-	path->yb_plan_info.estimated_num_table_result_pages =
-		num_baserel_result_pages;
-	path->yb_plan_info.estimated_num_index_result_pages =
-		baserel_is_colocated ? 0 : ybctid_num_pages;
-	path->yb_plan_info.estimated_num_bmscan_seeks = 0;
-	path->yb_plan_info.estimated_num_bmscan_nexts = 0;
-	path->yb_plan_info.estimated_num_bmscan_prevs = 0;
-	path->yb_plan_info.estimated_num_bmscan_result_pages = 0;
-	path->yb_plan_info.first_fetch_limit = 0;
+	/* A bitmap scan of the index is not costed, so its estimates are zero. */
+	yb_set_index_path_plan_info(path, ybctid_width, result_width,
+								num_seeks, num_nexts,
+								0,	/* num_prevs */
+								num_baserel_result_pages,
+								/* num_index_result_pages */
+								baserel_is_colocated ? 0 : ybctid_num_pages,
+								0,	/* bmscan_num_seeks */
+								0,	/* bmscan_num_nexts */
+								0,	/* bmscan_num_prevs */
+								0,	/* bmscan_num_result_pages */
+								0,	/* first_fetch_limit */
+								table_first_batch_frac);
 }
 
 /*

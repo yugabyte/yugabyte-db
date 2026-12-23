@@ -224,6 +224,31 @@ where g.qid % 1000 in (901, 903, 905)
 order by g.qid;
 
 ------------------------------------------------------------------------------
+-- The pair that returns 6667 rows, with a LIMIT that the first response of
+-- neither scan satisfies.  The two Limit nodes must be costed alike as well:
+-- a Limit pays for the responses that follow a scan's first one in
+-- proportion to the rows that it reads from them, whichever index the scan
+-- reads.  The queries are only planned.
+------------------------------------------------------------------------------
+select r.rel,
+       g.plan->'Plans'->0->>'Index Name'                        gin_index,
+       l.plan->'Plans'->0->>'Index Name'                        lsm_index,
+       (g.plan->>'Total Cost')::float8 / (l.plan->>'Total Cost')::float8
+           between 0.95 and 1.2                                 costed_alike
+from (values ('d'), ('dc')) r(rel),
+     lateral (select explain_scan_json(
+                  'IndexScan(t ' || r.rel || '_tags)',
+                  'select * from ' || r.rel ||
+                  ' t where tags @> ''{2}'' limit 2000',
+                  false)->0->'Plan') g(plan),
+     lateral (select explain_scan_json(
+                  'IndexScan(t ' || r.rel || '_flag)',
+                  'select * from ' || r.rel ||
+                  ' t where flag = 1 limit 2000',
+                  false)->0->'Plan') l(plan)
+order by r.rel;
+
+------------------------------------------------------------------------------
 -- A ybgin index scan's estimates against what the scan did: est_read_reqs
 -- against read_reqs, and est_nexts against rows_scanned, since the scan
 -- reports one next for each row that it reads.  A scan is printed when the

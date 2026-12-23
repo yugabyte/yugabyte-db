@@ -499,10 +499,19 @@ ybgincostestimate(struct PlannerInfo *root, struct IndexPath *path,
 							  &startup_cost, &run_cost, &result_rows);
 	index_close(indexRel, NoLock);
 
-	/* The executor rechecks the index clauses on every row that DocDB returns. */
+	/*
+	 * The executor rechecks the index clauses on every row that DocDB
+	 * returns, so the cost of the recheck is spread evenly over the path's
+	 * rows.  cost_index() adds the cost of the local filters and of the
+	 * target list after this returns, and it does not record them as spread
+	 * evenly.  A Limit therefore charges them only for the rows that follow
+	 * the scan's first response, which is less than it charges for an LSM
+	 * index scan by at most their cost for the rows of one response.
+	 */
 	cost_qual_eval(&recheck_cost, indexquals, root);
 	startup_cost += recheck_cost.startup;
 	run_cost += recheck_cost.per_tuple * result_rows;
+	path->path.yb_even_run_cost = recheck_cost.per_tuple * result_rows;
 
 	*indexStartupCost = startup_cost;
 	*indexTotalCost = startup_cost + run_cost;
