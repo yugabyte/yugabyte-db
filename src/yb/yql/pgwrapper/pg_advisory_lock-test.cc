@@ -12,7 +12,6 @@
 //
 
 #include <signal.h>
-
 #include "yb/yql/pgwrapper/pg_mini_test_base.h"
 
 #include "yb/tablet/tablet.h"
