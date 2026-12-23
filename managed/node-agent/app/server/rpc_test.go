@@ -19,6 +19,7 @@ import (
 	pb "node-agent/generated/service"
 	"node-agent/util"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -109,6 +110,51 @@ func TestPing(t *testing.T) {
 	}
 	if res.ServerInfo.FipsEnabled != fips140.Enabled() {
 		t.Fatalf("FipsEnabled = %t, want the process FIPS mode", res.ServerInfo.FipsEnabled)
+	}
+}
+
+func TestUpdateServerConfig(t *testing.T) {
+	config := util.CurrentConfig()
+	t.Cleanup(func() { config.Update(util.NodeAgentTLSCipherSuitesKey, []string{}) })
+	conn := newTestClient(t)
+	defer conn.Close()
+	client := pb.NewNodeAgentClient(conn)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	gcm := "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+
+	res, err := client.UpdateServerConfig(ctx, &pb.UpdateServerConfigRequest{
+		TlsCipherSuites: []string{gcm, " " + gcm},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.TlsCipherSuites) != 1 || res.TlsCipherSuites[0] != gcm {
+		t.Fatalf("Expected [%s], found %v", gcm, res.TlsCipherSuites)
+	}
+	if value := config.StringSlice(util.NodeAgentTLSCipherSuitesKey); !slices.Equal(
+		value, []string{gcm}) {
+		t.Fatalf("Expected [%s] to be saved, found %q", gcm, value)
+	}
+	// An invalid list is rejected and the saved list is kept.
+	_, err = client.UpdateServerConfig(ctx, &pb.UpdateServerConfigRequest{
+		TlsCipherSuites: []string{"TLS_ECDHE_RSA_WITH_RC4_128_SHA"},
+	})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("Expected InvalidArgument, found %v", err)
+	}
+	if value := config.StringSlice(util.NodeAgentTLSCipherSuitesKey); !slices.Equal(
+		value, []string{gcm}) {
+		t.Fatalf("Expected [%s] to be kept, found %q", gcm, value)
+	}
+
+	// Empty restores the default.
+	res, err = client.UpdateServerConfig(ctx, &pb.UpdateServerConfigRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.TlsCipherSuites) != 0 {
+		t.Fatalf("Expected the default, found %v", res.TlsCipherSuites)
 	}
 }
 

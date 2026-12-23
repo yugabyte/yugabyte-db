@@ -153,3 +153,127 @@ func TestRunTemplateCertificateNameIsOneArgument(t *testing.T) {
 		}
 	}
 }
+
+// runTemplateInstallerArgs renders run.j2 with the given extra values, runs it with stubs for the
+// root-only commands, and returns the temp dir, the installer arguments, the script output and
+// the script error.
+func runTemplateInstallerArgs(
+	t *testing.T,
+	sudo bool,
+	extra map[string]any,
+) (string, []string, []byte, error) {
+	t.Helper()
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is required to run the rendered script")
+	}
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "installer-args")
+	ynpDir := filepath.Join(dir, "ynp", "scripts")
+	if err := os.MkdirAll(ynpDir, 0o755); err != nil {
+		t.Fatalf("create %s: %v", ynpDir, err)
+	}
+	writeExecutable(t, filepath.Join(dir, "bin", "node-agent-installer.sh"),
+		fmt.Sprintf("#!/bin/bash\nprintf '%%s\\n' \"$@\" > '%s'\n", argsFile))
+	stubDir := filepath.Join(dir, "stubs")
+	writeExecutable(t, filepath.Join(stubDir, "su"), "#!/bin/bash\nexec bash -c \"$4\"\n")
+	writeExecutable(t, filepath.Join(stubDir, "chown"), "#!/bin/bash\nexit 0\n")
+	writeExecutable(t, filepath.Join(stubDir, "systemctl"), "#!/bin/bash\nexit 0\n")
+	values := map[string]any{
+		"url":                       "http://yba:9000",
+		"customer_uuid":             "customer-123",
+		"api_key":                   "api-key",
+		"provider_id":               "provider-123",
+		"tmp_directory":             filepath.Join(dir, "tmp"),
+		"yba_payload_dir":           filepath.Join(dir, "payload"),
+		"is_airgap":                 "False",
+		"configure_fips":            "False",
+		"ynp_dir":                   ynpDir,
+		"yb_home_dir":               filepath.Join(dir, "home"),
+		"yb_user":                   "yugabyte",
+		"node_ip":                   "10.0.0.1",
+		"node_agent_port":           "9070",
+		"instance_type_name":        "c5.large",
+		"provider_region_name":      "region-a",
+		"provider_region_zone_name": "zone-a",
+		"node_name":                 "node-1",
+		"node_external_fqdn":        "10.0.0.1",
+		"bind_ip":                   "10.0.0.1",
+	}
+	for k, v := range extra {
+		values[k] = v
+	}
+	script, err := module.ResolveTemplateStrict(
+		context.Background(), values, runTemplatePath(t), true /*strictUndefined*/)
+	if err != nil {
+		t.Fatalf("ResolveTemplateStrict() error = %v", err)
+	}
+	scriptPath := filepath.Join(dir, "run.sh")
+	writeExecutable(t, scriptPath, script)
+	cmd := exec.Command(bash, scriptPath)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(),
+		"PATH="+stubDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		fmt.Sprintf("SUDO_ACCESS=%t", sudo))
+	out, runErr := cmd.CombinedOutput()
+	if runErr != nil {
+		return dir, nil, out, runErr
+	}
+	data, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("installer was not called: %v\n%s", err, out)
+	}
+	return dir, strings.Split(strings.TrimSuffix(string(data), "\n"), "\n"), out, nil
+}
+
+func TestRunTemplateTlsCipherSuites(t *testing.T) {
+	ciphers := "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"
+	for _, sudo := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sudo=%t/unset", sudo), func(t *testing.T) {
+			_, args, out, err := runTemplateInstallerArgs(t, sudo, nil)
+			if err != nil {
+				t.Fatalf("run.sh failed: %v\n%s", err, out)
+			}
+			if slices.Contains(args, "--tls_cipher_suites") {
+				t.Fatalf("installer args = %q, want no --tls_cipher_suites", args)
+			}
+		})
+		t.Run(fmt.Sprintf("sudo=%t/empty", sudo), func(t *testing.T) {
+			_, args, out, err := runTemplateInstallerArgs(
+				t, sudo, map[string]any{"tls_cipher_suites": ""})
+			if err != nil {
+				t.Fatalf("run.sh failed: %v\n%s", err, out)
+			}
+			if slices.Contains(args, "--tls_cipher_suites") {
+				t.Fatalf("installer args = %q, want no --tls_cipher_suites", args)
+			}
+		})
+		t.Run(fmt.Sprintf("sudo=%t/set", sudo), func(t *testing.T) {
+			_, args, out, err := runTemplateInstallerArgs(
+				t, sudo, map[string]any{"tls_cipher_suites": ciphers})
+			if err != nil {
+				t.Fatalf("run.sh failed: %v\n%s", err, out)
+			}
+			i := slices.Index(args, "--tls_cipher_suites")
+			if i < 0 || i+1 >= len(args) || args[i+1] != ciphers {
+				t.Fatalf("installer args = %q, want --tls_cipher_suites %q", args, ciphers)
+			}
+		})
+		t.Run(fmt.Sprintf("sudo=%t/injection", sudo), func(t *testing.T) {
+			dir, args, out, err := runTemplateInstallerArgs(t, sudo, map[string]any{
+				"tls_cipher_suites": "TLS_X$(touch m1);touch m2`touch m3`",
+			})
+			for _, name := range []string{"m1", "m2", "m3"} {
+				if _, statErr := os.Stat(filepath.Join(dir, name)); statErr == nil {
+					t.Fatalf("tls_cipher_suites ran shell code: %s was created", name)
+				}
+			}
+			if err == nil {
+				t.Fatalf("run.sh succeeded with an invalid value, installer args = %q", args)
+			}
+			if !strings.Contains(string(out), "Invalid tls_cipher_suites") {
+				t.Fatalf("run.sh output = %s, want the invalid value error", out)
+			}
+		})
+	}
+}

@@ -5,6 +5,7 @@ package com.yugabyte.yw.commissioner.tasks.subtasks;
 import com.google.common.collect.ImmutableList;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
+import com.yugabyte.yw.common.NodeAgentClient;
 import com.yugabyte.yw.common.NodeAgentManager;
 import com.yugabyte.yw.common.NodeAgentManager.CopyType;
 import com.yugabyte.yw.common.NodeAgentManager.InstallerFiles;
@@ -30,6 +31,7 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 
 @Slf4j
@@ -270,6 +272,10 @@ public class InstallNodeAgent extends NodeTaskBase {
     }
     if (config.getBoolean(CommonUtils.FIPS_ENABLED)) {
       sb.append(" --fips_enabled");
+    }
+    List<String> tlsCiphers = NodeAgentClient.getAllowedTlsCiphers(confGetter);
+    if (CollectionUtils.isNotEmpty(tlsCiphers)) {
+      sb.append(" --tls_cipher_suites ").append(String.join(",", tlsCiphers));
     }
     command = getCommand("/bin/bash", "-c", sb.toString());
     log.debug("Running node agent installation command: {}", command);

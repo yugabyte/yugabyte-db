@@ -1339,6 +1339,9 @@ public enum TaskType {
 
   WaitForNodeAgent(com.yugabyte.yw.commissioner.tasks.subtasks.WaitForNodeAgent.class),
 
+  UpdateNodeAgentServerConfig(
+      com.yugabyte.yw.commissioner.tasks.subtasks.UpdateNodeAgentServerConfig.class),
+
   CloudImageBundleSetup(
       com.yugabyte.yw.commissioner.tasks.subtasks.cloud.CloudImageBundleSetup.class),
 
