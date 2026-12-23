@@ -55,6 +55,7 @@
 #include <vector>
 
 #include <boost/algorithm/string.hpp>
+#include <boost/beast/http/status.hpp>
 #include <squeasel.h>
 
 #include "yb/gutil/dynamic_annotations.h"
@@ -751,9 +752,12 @@ sq_callback_result_t Webserver::Impl::RunPathHandler(const PathHandler& handler,
                   ? "Strict-Transport-Security: max-age=31536000\r\n"
                   : "";
 
+  const auto reason = boost::beast::http::obsolete_reason(
+      boost::beast::http::int_to_status(resp_ptr->code));
+
   sq_printf(
       connection,
-      "HTTP/1.1 200 OK\r\n"
+      "HTTP/1.1 %d %.*s\r\n"
       "Content-Type: %s\r\n"
       "Content-Length: %zd\r\n"
       // Squeasel is not configured for keep-alive and closes the socket once the handler
@@ -765,7 +769,8 @@ sq_callback_result_t Webserver::Impl::RunPathHandler(const PathHandler& handler,
       "%s"
       "Access-Control-Allow-Origin: *\r\n"
       "\r\n",
-      content_type, str.length(), content_encoding, hsts);
+      resp_ptr->code, static_cast<int>(reason.size()), reason.data(), content_type, str.length(),
+      content_encoding, hsts);
 
   // Make sure to use sq_write for printing the body; sq_printf truncates at 8kb
   sq_write(connection, str.c_str(), str.length());

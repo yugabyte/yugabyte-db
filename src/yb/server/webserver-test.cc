@@ -45,6 +45,7 @@
 #include "yb/util/env_util.h"
 #include "yb/util/format.h"
 #include "yb/util/json_document.h"
+#include "yb/util/metrics.h"
 #include "yb/util/net/sockaddr.h"
 #include "yb/util/status.h"
 #include "yb/util/status_log.h"
