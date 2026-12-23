@@ -80,8 +80,10 @@ DECLARE_uint64(rpc_max_message_size);
 
 DECLARE_uint64(consensus_max_batch_size_bytes);
 DECLARE_bool(enable_quiescent_tablets);
+DECLARE_bool(evict_failed_followers);
 DECLARE_int32(raft_heartbeat_interval_ms);
 DECLARE_double(leader_failure_max_missed_heartbeat_periods);
+DECLARE_bool(master_restart_lagging_follower_for_remote_bootstrap);
 
 DEFINE_RUNTIME_int32(follower_unavailable_considered_failed_sec, 900,
              "Seconds that a leader is unable to successfully heartbeat to a "
@@ -650,20 +652,7 @@ Status PeerMessageQueue::RequestForPeer(const string& uuid,
   *needs_remote_bootstrap = false;
 
   request->clear_propagated_safe_time();
-
-  // Every request carries the lowest index the leader can still send, so a follower can tell on
-  // its own whether it can be caught up by replication (RaftConsensus::UpdateReplica).
-  // An empty log reports kInvalidOpIdIndex: nothing has been garbage collected, so the floor is 0.
-  auto log_floor_index = log_cache_.earliest_op_index();
-  if (log_floor_index.ok()) {
-    if (*log_floor_index == kInvalidOpIdIndex) {
-      request->set_log_floor_index(kMinimumOpIdIndex);
-    } else if (*log_floor_index < 0) {
-      LOG_WITH_PREFIX(DFATAL) << "Negative earliest op index in the log: " << *log_floor_index;
-    } else {
-      request->set_log_floor_index(*log_floor_index);
-    }
-  }
+  request->clear_log_floor_index();
 
   // If we've never communicated with the peer, we don't know what messages to send, so we'll send a
   // status-only request. If the peer has not responded to the point that our to_index == next_index
@@ -686,11 +675,17 @@ Status PeerMessageQueue::RequestForPeer(const string& uuid,
                                "garbage collected. The follower will never be able "
                                "to catch up ($1)", uuid, result.status());
       NotifyObserversOfFailedFollower(uuid, current_term, msg);
-      // Still send a status-only request, so the peer sees from log_floor_index that it can never
-      // catch up: without it the peer hears nothing from the leader for as long as it stays in
-      // the config, which for a master (evict_failed_followers=false) is forever. preceding_id
-      // stays at last_appended, as on the backoff path, so the peer answers
-      // PRECEDING_ENTRY_DIDNT_MATCH and commits nothing.
+      // A failed follower that is evicted gets replaced. One that is not (a master) stays in the
+      // config forever, so tell it to recover by itself: send a status-only request carrying
+      // log_floor_index, on every heartbeat, so that a peer that was unreachable hears it whenever
+      // it comes back. preceding_id stays at last_appended, as on the backoff path, so the peer
+      // answers PRECEDING_ENTRY_DIDNT_MATCH and commits nothing.
+      auto log_floor_index = log_cache_.earliest_op_index();
+      if (FLAGS_evict_failed_followers ||
+          !FLAGS_master_restart_lagging_follower_for_remote_bootstrap || !log_floor_index.ok()) {
+        return result.status();
+      }
+      request->set_log_floor_index(*log_floor_index);
     } else {
       preceding_id = result->preceding_op;
       // We use AddAllocated rather than copy, because we pin the log cache at the "all replicated"

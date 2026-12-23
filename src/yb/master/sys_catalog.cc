@@ -385,7 +385,8 @@ Status SysCatalogTable::Load(FsManager* fs_manager) {
   }
 
   // A tombstone, or a remote bootstrap cut short by a restart, cannot be bootstrapped locally. Come
-  // up with an unstarted peer for the leader to replace by remote bootstrap.
+  // up with an unstarted peer, which only carries the metadata to CatalogManager's
+  // StartRemoteBootstrap. That sets up the peer it copies into with another SetupTabletPeer.
   const auto data_state = metadata->tablet_data_state();
   if (data_state == tablet::TABLET_DATA_TOMBSTONED || data_state == tablet::TABLET_DATA_COPYING) {
     LOG(WARNING) << "SysCatalogTable on disk is " << tablet::TabletDataState_Name(data_state)
@@ -611,6 +612,7 @@ Status SysCatalogTable::GoIntoShellMode() {
   std::shared_ptr<tablet::TabletPeer> null_tablet_peer(nullptr);
   std::atomic_store(&tablet_peer_, null_tablet_peer);
   inform_removed_master_pool_.reset();
+  multi_raft_manager_.reset();
   raft_pool_.reset();
   snapshot_cleanup_pool_.reset();
   tablet_prepare_pool_.reset();
@@ -626,14 +628,10 @@ bool SysCatalogTable::IsTombstoned() const {
 void SysCatalogTable::SetupTabletPeer(const scoped_refptr<tablet::RaftGroupMetadata>& metadata) {
   InitLocalRaftPeerPB();
 
-  // A master waiting in shell mode on a tombstone already has a peer, and with it a manager that
-  // was never used, when remote bootstrap sets up the peer it will copy into.
-  if (multi_raft_manager_) {
-    multi_raft_manager_->StartShutdown();
+  if (!multi_raft_manager_) {
+    multi_raft_manager_ = std::make_unique<consensus::MultiRaftManager>(
+        master_->messenger(), &master_->proxy_cache(), local_peer_pb_.cloud_info());
   }
-  multi_raft_manager_ = std::make_unique<consensus::MultiRaftManager>(master_->messenger(),
-                                                                      &master_->proxy_cache(),
-                                                                      local_peer_pb_.cloud_info());
 
   if (!persistence_gate_) {
     // With the op's term: a catalog write admitted while this master was ready in an earlier term

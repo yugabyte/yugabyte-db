@@ -57,7 +57,6 @@ using yb::tserver::TabletServerErrorPB;
 using namespace std::chrono_literals;
 
 METRIC_DECLARE_entity(tablet);
-METRIC_DECLARE_gauge_int64(follower_needs_remote_bootstrap);
 METRIC_DECLARE_gauge_uint64(log_wal_size);
 
 DECLARE_int32(consensus_rpc_timeout_ms);
@@ -257,8 +256,10 @@ class MasterLaggingFollowerTest : public MasterChangeConfigTest {
   void MakeFollowerLag() {
     ASSERT_OK(cluster_->master(lagging_idx_)->Pause());
 
+    // Enough writes to overflow the leader's log cache (log_cache_size_limit_mb), which otherwise
+    // still serves the lagging master everything the log has dropped.
     auto proxy = cluster_->GetLeaderMasterProxy<master::MasterDdlProxy>();
-    for (int i = 0; i < 2000; ++i) {
+    for (int i = 0; i < 6000; ++i) {
       ASSERT_NO_FATALS(CreateNamespace(&proxy, Format("ks$0", i)));
     }
 
@@ -284,12 +285,6 @@ class MasterLaggingFollowerTest : public MasterChangeConfigTest {
     }, 60s * kTimeMultiplier, "leader garbage collects its WAL"));
   }
 
-  Result<int64_t> NeedsRemoteBootstrap(size_t idx) {
-    return cluster_->master(idx)->GetMetric<int64>(
-        &METRIC_ENTITY_tablet, master::kSysCatalogTabletId,
-        &METRIC_follower_needs_remote_bootstrap, "value");
-  }
-
   Result<int64_t> LeaderConfigOpIdIndex() {
     auto* leader = cluster_->master(leader_idx_);
     consensus::GetConsensusStateRequestPB req;
@@ -305,14 +300,13 @@ class MasterLaggingFollowerTest : public MasterChangeConfigTest {
     return resp.cstate().config().committed_op_index();
   }
 
-  // The lagging master is a working follower again: it commits a new write, no longer reports
-  // that it needs a remote bootstrap, and the Raft config never changed.
+  // The lagging master is a working follower again: it commits a new write, and the Raft config
+  // never changed.
   void VerifyFollowerRecovered(int64_t config_opid_index_before) {
     auto proxy = cluster_->GetLeaderMasterProxy<master::MasterDdlProxy>();
     ASSERT_NO_FATALS(CreateNamespace(&proxy, "after_recovery"));
     ASSERT_NO_FATALS(SetCurLogIndex());
     ASSERT_OK(cluster_->WaitForMastersToCommitUpTo(cur_log_index_));
-    ASSERT_EQ(0, ASSERT_RESULT(NeedsRemoteBootstrap(lagging_idx_)));
     ASSERT_EQ(leader_idx_, ASSERT_RESULT(cluster_->GetLeaderMasterIndex()));
     ASSERT_EQ(config_opid_index_before, ASSERT_RESULT(LeaderConfigOpIdIndex()));
     VerifyLeaderMasterPeerCount();
@@ -333,16 +327,18 @@ class MasterLaggingFollowerRecoveryTest : public MasterLaggingFollowerTest {
 };
 
 // By default a master follower that is down while the leader garbage collects the WAL segments it
-// needs stays as it is and reports that it needs a remote bootstrap.
-TEST_F(MasterLaggingFollowerTest, TestFollowerBehindLogGCReportsNeedsRemoteBootstrap) {
+// needs stays as it is.
+TEST_F(MasterLaggingFollowerTest, TestFollowerBehindLogGCStaysByDefault) {
   ASSERT_NO_FATALS(MakeFollowerLag());
-  ASSERT_OK(cluster_->master(lagging_idx_)->Resume());
 
-  ASSERT_OK(WaitFor([&]() -> Result<bool> {
-    return VERIFY_RESULT(NeedsRemoteBootstrap(lagging_idx_)) == 1;
-  }, 60s * kTimeMultiplier, "lagging master reports it needs a remote bootstrap"));
-  ASSERT_EQ(0, ASSERT_RESULT(NeedsRemoteBootstrap(healthy_idx_)));
-  ASSERT_EQ(0, ASSERT_RESULT(NeedsRemoteBootstrap(leader_idx_)));
+  auto* lagging = cluster_->master(lagging_idx_);
+  LogWaiter garbage_collected(
+      cluster_->master(leader_idx_), "The logs necessary to catch up peer " + lagging->uuid());
+  ASSERT_OK(lagging->Resume());
+  ASSERT_OK(garbage_collected.WaitFor(60s * kTimeMultiplier));
+
+  SleepFor(10s * kTimeMultiplier);
+  ASSERT_TRUE(lagging->IsProcessAlive());
   VerifyLeaderMasterPeerCount();
 }
 
@@ -364,6 +360,29 @@ TEST_F(MasterLaggingFollowerRecoveryTest, TestFollowerBehindLogGCIsRemoteBootstr
   ASSERT_OK(bootstrapped.WaitFor(120s * kTimeMultiplier));
 
   ASSERT_NO_FATALS(VerifyFollowerRecovered(config_opid_index));
+}
+
+// A master restarted on a tombstoned sys catalog has no data to start from, so it waits to be
+// remote bootstrapped even when recovery has since been turned off.
+TEST_F(MasterLaggingFollowerRecoveryTest, TestTombstonedFollowerRestartedWithRecoveryOff) {
+  const auto config_opid_index = ASSERT_RESULT(LeaderConfigOpIdIndex());
+  ASSERT_NO_FATALS(MakeFollowerLag());
+
+  auto* lagging = cluster_->master(lagging_idx_);
+  ASSERT_OK(lagging->Resume());
+  ASSERT_OK(WaitFor([&] {
+    return !lagging->IsProcessAlive();
+  }, 120s * kTimeMultiplier, "lagging master tombstones its sys catalog and crashes"));
+
+  lagging->Shutdown();
+  lagging->mutable_flags()->push_back(
+      "--master_restart_lagging_follower_for_remote_bootstrap=false");
+  LogWaiter bootstrapped(lagging, "Master completed remote bootstrap and is out of shell mode");
+  ASSERT_OK(lagging->Restart());
+  ASSERT_OK(bootstrapped.WaitFor(120s * kTimeMultiplier));
+
+  ASSERT_NO_FATALS(VerifyFollowerRecovered(config_opid_index));
+  ASSERT_TRUE(lagging->IsProcessAlive());
 }
 
 // The leader keeps asking a tombstoned follower to remote bootstrap for as long as the copy runs,

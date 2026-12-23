@@ -149,9 +149,10 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   // Set the per-database cgroup on consensus tokens/strands for per-DB cgroup mode.
   void SetPerDbCgroup(Cgroup* cgroup);
 
-  // Sets a callback to run on every request from which this replica learns that its leader has
-  // garbage collected the log entries it needs. Must be set before Start(). The callback runs on
-  // the RPC thread with the ReplicaState lock held, so it must not block or call into consensus.
+  // Sets a callback to run, while master_restart_lagging_follower_for_remote_bootstrap is set, on
+  // every request in which a voter tells this replica that the log entries it needs have been
+  // garbage collected. Must be set before Start(). The callback runs on the RPC thread with the
+  // ReplicaState lock held, so it must not block or call into consensus.
   void SetNeedsRemoteBootstrapCallback(std::function<void()> callback) {
     needs_remote_bootstrap_clbk_ = std::move(callback);
   }
@@ -845,12 +846,9 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
 
   std::function<void()> needs_remote_bootstrap_clbk_;
 
-  // History kept for the lagging-replica warnings. Written and read only in UpdateReplica, under
-  // the ReplicaState lock.
+  // Kept for the lagging-replica warning. Written and read only in UpdateReplica, under the
+  // ReplicaState lock.
   MonoTime last_append_time_;
-  MonoTime first_needs_remote_bootstrap_time_;
-  int64_t first_needs_remote_bootstrap_floor_ = 0;
-  uint64_t requests_since_needs_remote_bootstrap_ = 0;
 
   // Lock ordering note: If both this lock and the ReplicaState lock are to be
   // taken, this lock must be taken first.
@@ -865,7 +863,6 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   scoped_refptr<AtomicGauge<int64_t>> term_metric_;
   scoped_refptr<AtomicMillisLag> follower_last_update_time_ms_metric_;
   scoped_refptr<AtomicGauge<int64_t>> is_raft_leader_metric_;
-  scoped_refptr<AtomicGauge<int64_t>> follower_needs_remote_bootstrap_metric_;
   std::shared_ptr<MemTracker> parent_mem_tracker_;
 
   TableType table_type_;

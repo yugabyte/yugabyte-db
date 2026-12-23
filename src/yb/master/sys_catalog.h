@@ -559,6 +559,8 @@ class SysCatalogTable {
 
   std::unique_ptr<tserver::FullCompactionManager> full_compaction_manager_;
 
+  // Created by the first SetupTabletPeer and shared by every tablet peer it sets up: remote
+  // bootstrap replaces the peer, never the manager. Shut down with the peer in CompleteShutdown.
   std::unique_ptr<consensus::MultiRaftManager> multi_raft_manager_;
 
   // Makes the two-phase StartShutdown / CompleteShutdown run at most once, in order. A removed
