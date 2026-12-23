@@ -67,6 +67,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import org.junit.Before;
 import org.junit.Test;
@@ -85,6 +86,9 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
   private static final SpecificGFlags ADDED_TSERVER_FLAG =
       SpecificGFlags.construct(
           Map.of("master_flag", "m0"), Map.of("tserver_flag", "t0", "added_tserver", "x"));
+
+  private static final SpecificGFlags CHANGED_TSERVER_FLAG =
+      SpecificGFlags.construct(Map.of("master_flag", "m0"), Map.of("tserver_flag", "t1"));
 
   private GFlagsUpgradeRollbackComputer computer;
   private static final HostAndPort MASTER_LEADER =
@@ -479,7 +483,7 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     Set<String> onTarget = fakeServers.runningWith("added_tserver");
     assertEquals(onTarget.toString(), 1, onTarget.size());
 
-    TaskInfo aborted = abortRollbackBeforeFirstStop(compute(failed));
+    TaskInfo aborted = abortRollbackBeforeFirst(TaskType.AnsibleClusterServerCtl, compute(failed));
     assertEquals(onTarget, fakeServers.runningWith("added_tserver"));
     fakeServers.stopped.clear();
 
@@ -503,7 +507,7 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     int tservers = universe().getTServers().size();
     assertEquals(tservers - 1, fakeServers.runningWith("added_tserver").size());
 
-    TaskInfo aborted = abortRollbackBeforeFirstStop(compute(failed));
+    TaskInfo aborted = abortRollbackBeforeFirst(TaskType.AnsibleClusterServerCtl, compute(failed));
     assertEquals(tservers - 1, fakeServers.runningWith("added_tserver").size());
 
     assertEquals(Success, retry(aborted).getTaskState());
@@ -512,9 +516,36 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     assertRolledBack();
   }
 
+  /** NON_RESTART rewrites server.conf before it sets the flags in memory. */
+  @Test
+  public void testRetryOfNonRestartResetsEveryValueInMemoryWithoutRestart() throws Exception {
+    startFakeServers();
+    GFlagsUpgradeParams params = paramsWithPrimaryFlags(CHANGED_TSERVER_FLAG);
+    params.upgradeOption = UpgradeOption.NON_RESTART_UPGRADE;
+    fakeServers.failSetFlagOn = universe().getTServers().get(0).cloudInfo.private_ip + "/tserver";
+    TaskInfo failed =
+        submitTask(params, TaskType.GFlagsUpgrade, commissioner, universe().getVersion());
+    assertEquals(Failure, failed.getTaskState());
+    fakeServers.failSetFlagOn = null;
+    int tservers = universe().getTServers().size();
+    assertEquals(tservers - 1, fakeServers.runningWith("tserver_flag", "t1").size());
+
+    RollbackSubmission submission = compute(failed);
+    assertEquals(
+        UpgradeOption.NON_RESTART_UPGRADE,
+        ((GFlagsUpgradeParams) submission.getParams()).upgradeOption);
+    TaskInfo aborted = abortRollbackBeforeFirst(TaskType.SetFlagInMemory, submission);
+    assertEquals(tservers - 1, fakeServers.runningWith("tserver_flag", "t1").size());
+
+    assertEquals(Success, retry(aborted).getTaskState());
+    assertEquals(tservers, fakeServers.runningWith("tserver_flag", "t0").size());
+    assertEquals(Collections.emptySet(), fakeServers.stopped);
+    assertRolledBack();
+  }
+
   /** /varz lists every flag, so an added flag at its default value looks the same everywhere. */
   @Test
-  public void testRollbackSkipsUnreachedProcessWhenTheAddedFlagIsAtItsDefault() {
+  public void testRollbackSkipsUnreachedProcessWhenTheAddedFlagIsAtItsDefault() throws Exception {
     startFakeServers();
     fakeServers.defaults.put("added_tserver", "x");
     TaskInfo failed = failUpgrade(paramsWithPrimaryFlags(ADDED_TSERVER_FLAG), 2);
@@ -529,7 +560,7 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
   /**
    * Puts every server on FAKE_SERVER_FLAGS through a real upgrade, so its flags match the target.
    */
-  private void startFakeServers() {
+  private void startFakeServers() throws Exception {
     setPrimaryFlags(
         SpecificGFlags.construct(
             Map.of("master_flag", "initial"), Map.of("tserver_flag", "initial")));
@@ -544,7 +575,8 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     fakeServers.stopped.clear();
   }
 
-  private TaskInfo abortRollbackBeforeFirstStop(RollbackSubmission submission) throws Exception {
+  private TaskInfo abortRollbackBeforeFirst(TaskType subtask, RollbackSubmission submission)
+      throws Exception {
     try {
       setPausePosition(0);
       UUID taskUuid = commissioner.submit(submission.getRollbackTaskType(), submission.getParams());
@@ -561,7 +593,7 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
       commissioner.resumeTask(taskUuid);
       waitForTaskPaused(taskUuid);
       clearAbortOrPausePositions();
-      setAbortPosition(firstSubTaskPosition(taskUuid, TaskType.AnsibleClusterServerCtl));
+      setAbortPosition(firstSubTaskPosition(taskUuid, subtask));
       commissioner.resumeTask(taskUuid);
       TaskInfo aborted = waitForTask(taskUuid);
       assertEquals(Aborted, aborted.getTaskState());
@@ -705,8 +737,8 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
 
   /**
    * Servers with a server.conf and running flags of their own, so the verify-on-node check can find
-   * a process unchanged. A process picks up its server.conf only when it starts. Keys are {@code
-   * <ip>/<master|tserver>}.
+   * a process unchanged. A process picks up its server.conf only when it starts, and single flags
+   * through setFlag. Keys are {@code <ip>/<master|tserver>}.
    */
   private class FakeServers {
     private final Map<String, Map<String, String>> serverConfs = new ConcurrentHashMap<>();
@@ -714,8 +746,9 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     private final Map<String, String> defaults = new ConcurrentHashMap<>();
     private final Set<String> stopped = ConcurrentHashMap.newKeySet();
     private volatile String failStartOf;
+    private volatile String failSetFlagOn;
 
-    private FakeServers() {
+    private FakeServers() throws Exception {
       mockServerConfWrites();
       doAnswer(
               inv -> {
@@ -733,6 +766,13 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
               })
           .when(mockNodeAgentClient)
           .runServerControl(any(), any(), any());
+      doAnswer(
+              inv -> {
+                setFlag(inv.getArgument(0), inv.getArgument(1), inv.getArgument(2));
+                return true;
+              })
+          .when(mockClient)
+          .setFlag(any(), anyString(), anyString(), anyBoolean());
       when(mockNodeUIApiHelper.getRequest(endsWith("/api/v1/varz")))
           .thenAnswer(inv -> varz(inv.getArgument(0)));
     }
@@ -763,6 +803,24 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
       return ShellResponse.create(0, ShellResponse.RUN_COMMAND_OUTPUT_PREFIX + "\n" + conf);
     }
 
+    private void setFlag(HostAndPort address, String name, String value) {
+      NodeDetails node = universe().getNodeByPrivateIP(address.getHost());
+      String server =
+          address.getHost()
+              + "/"
+              + (address.getPort() == node.masterRpcPort ? "master" : "tserver");
+      if (server.equals(failSetFlagOn)) {
+        throw new RuntimeException("Failed to set the flag");
+      }
+      running.computeIfPresent(
+          server,
+          (k, flags) -> {
+            Map<String, String> updated = new HashMap<>(flags);
+            updated.put(name, value);
+            return updated;
+          });
+    }
+
     private JsonNode varz(String url) {
       URI uri = URI.create(url);
       NodeDetails node = universe().getNodeByPrivateIP(uri.getHost());
@@ -785,10 +843,17 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
       return varz;
     }
 
-    /** The processes started with the flag in their server.conf. */
     private Set<String> runningWith(String flag) {
+      return runningWith(flags -> flags.containsKey(flag));
+    }
+
+    private Set<String> runningWith(String flag, String value) {
+      return runningWith(flags -> value.equals(flags.get(flag)));
+    }
+
+    private Set<String> runningWith(Predicate<Map<String, String>> predicate) {
       return running.entrySet().stream()
-          .filter(e -> e.getValue().containsKey(flag))
+          .filter(e -> predicate.test(e.getValue()))
           .map(Map.Entry::getKey)
           .collect(Collectors.toSet());
     }
