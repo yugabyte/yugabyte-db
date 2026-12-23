@@ -13,6 +13,8 @@
 
 #include "yb/hnsw/hnsw_block_cache.h"
 
+#include <bit>
+
 #include <boost/intrusive/list.hpp>
 
 #include "yb/hnsw/block_writer.h"
@@ -105,6 +107,19 @@ void Convert(size_t flags, std::string& value, Reader& reader) {
   value = reader.ReadBytes(reader.template Read<uint64_t>()).ToBuffer();
 }
 
+// Floats are stored as their bits, since writers convert the byte order of integers only.
+template <class Writer>
+requires(HasAppend<uint32_t, uint32_t, Writer>)
+void Convert(size_t flags, float value, Writer& writer) {
+  writer.template Append<uint32_t>(std::bit_cast<uint32_t>(value));
+}
+
+template <class Reader>
+requires(HasRead<uint32_t, Reader>)
+void Convert(size_t flags, float& value, Reader& reader) {
+  value = std::bit_cast<float>(reader.template Read<uint32_t>());
+}
+
 template <class Converter>
 void Convert(size_t flags, RefForConverter<Converter, LayerInfo> entry, Converter& serializer) {
   ConvertField<uint64_t>(entry.size, serializer);
@@ -149,21 +164,38 @@ void Convert(size_t flags, RefForConverter<Converter, Config> config, Converter&
 //   0x02: every block ends with a CRC32C trailer, see kBlockTrailerSize.
 //   0x04: the tenant directory, see Header::tenant_directory_block.
 //   0x08: vector deletions, see Header::deletion_block.
-// A chunk without trailers, tenants and deletions holds 0x01 alone, which older releases read as
-// their version 1. They also read 0x03 like version 1: they find data inside a block by offsets
-// from other blocks and never read past them, so they ignore the trailers, keeping rollback
-// possible.
+//   0x10: RaBitQ quantized vectors, see Header::rabitq.
+//   0x20: coordinates in their own blocks, see Header::coordinates_block.
+// A chunk without trailers, tenants, deletions and coordinate blocks holds 0x01 alone, which older
+// releases read as their version 1. They also read 0x03 like version 1: they find data inside a
+// block by offsets from other blocks and never read past them, so they ignore the trailers. Once
+// yb_hnsw_separate_coordinates is promoted, new chunks have 0x20 and older releases reject them.
 constexpr uint8_t kFooterBase = 0x01;
 constexpr uint8_t kFooterBlockTrailers = 0x02;
 constexpr uint8_t kFooterTenantDirectory = 0x04;
 constexpr uint8_t kFooterDeletions = 0x08;
+constexpr uint8_t kFooterRaBitQ = 0x10;
+constexpr uint8_t kFooterCoordinateBlocks = 0x20;
 constexpr uint8_t kFooterKnownFlags =
-    kFooterBase | kFooterBlockTrailers | kFooterTenantDirectory | kFooterDeletions;
+    kFooterBase | kFooterBlockTrailers | kFooterTenantDirectory | kFooterDeletions |
+    kFooterRaBitQ | kFooterCoordinateBlocks;
 
 uint8_t FooterFlags(const Header& header, HasBlockTrailers has_block_trailers) {
   return kFooterBase | (has_block_trailers ? kFooterBlockTrailers : 0) |
          (header.num_tenant_directory_blocks ? kFooterTenantDirectory : 0) |
-         (header.num_deletions ? kFooterDeletions : 0);
+         (header.num_deletions ? kFooterDeletions : 0) |
+         (header.rabitq ? kFooterRaBitQ : 0) |
+         (header.coordinates_amount_per_block ? kFooterCoordinateBlocks : 0);
+}
+
+template <class Converter>
+void Convert(
+    size_t flags, RefForConverter<Converter, RaBitQHeader> rabitq, Converter& serializer) {
+  ConvertField<uint64_t>(rabitq.distance_kind, serializer);
+  ConvertField<uint64_t>(rabitq.seed, serializer);
+  ConvertVector(flags, rabitq.centroid, serializer);
+  ConvertField<uint64_t>(rabitq.code_block, serializer);
+  ConvertField<uint64_t>(rabitq.code_amount_per_block, serializer);
 }
 
 template <class Converter>
@@ -190,6 +222,18 @@ void Convert(size_t flags, RefForConverter<Converter, Header> header, Converter&
     ConvertField<uint64_t>(header.deletion_filter_bits, serializer);
     ConvertField<uint64_t>(header.deletion_filter_block, serializer);
     ConvertField<uint64_t>(header.deletion_filter_size, serializer);
+  }
+  if (flags & kFooterCoordinateBlocks) {
+    ConvertField<uint64_t>(header.coordinates_block, serializer);
+    ConvertField<uint64_t>(header.coordinates_amount_per_block, serializer);
+  }
+  if (flags & kFooterRaBitQ) {
+    if constexpr (HasRead<uint64_t, Converter>) {
+      Convert(flags, header.rabitq.emplace(), serializer);
+    } else {
+      // SerializedSize also counts the fields of a header without them.
+      Convert(flags, header.rabitq ? *header.rabitq : RaBitQHeader(), serializer);
+    }
   }
 }
 
