@@ -661,7 +661,7 @@
         "editSubText": "Choose how Performance Monitoring collects universe <strong>{{universeName}}</strong>. Changing the mode re-registers the universe.",
         "modeLabel": "Collection mode",
         "modeBasic": "Basic - shows Databases in the Monitoring tab and exports performance data with Support Bundle",
-        "modeAdvanced": "Advanced observability - adds Cluster Load and Advanced Metrics to the Monitoring tab",
+        "modeAdvanced": "Advanced observability - adds Cluster Load to the Monitoring tab",
         "modeOnline": "Connected - collect here and send everything to an external Perf Advisor",
         "onlineDestinationLabel": "Destination",
         "destinationAeon": "{{name}} (YugabyteDB Aeon integration)",
