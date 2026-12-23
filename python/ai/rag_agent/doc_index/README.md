@@ -1,6 +1,6 @@
 # Document-level index for knowledge bases
 
-What meko-mcp-server's document-level search reads (`KB_SEARCH_MODE=llm_rerank` or `no_llm` there),
+What meko-mcp-server's document-level search reads (`KB_SEARCH_MODE=llm_rerank` there),
 written one document at a time as documents are uploaded. It is a step of the worker's normal upload
 task, not a separate tool: with `KB_DOC_INDEX_ENABLED=true`, `rag_pipeline/rag_handler.py` calls
 `indexer.DocIndexWriter.index_document` for a document right after it has stored that document's
