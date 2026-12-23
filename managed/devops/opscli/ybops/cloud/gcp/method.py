@@ -51,21 +51,53 @@ class GcpReplaceRootVolumeMethod(ReplaceRootVolumeMethod):
             raise YBOpsRuntimeError("Instance {} not found".format(args.search_pattern))
         return instance
 
+    def _check(self, check):
+        """The swap's checks only avoid repeating an operation, so one that can't be made must not
+        stop it: that would leave the instance with no root over a failed read."""
+        try:
+            return check()
+        except Exception as e:
+            logging.warning("Could not check the root volume: {}".format(e))
+            return False
+
+    def _is_operation_running(self, args, operation_type):
+        return self.cloud.get_admin().waiter.get_in_progress_operation(
+            args.zone, args.search_pattern, operation_type) is not None
+
     # get_disk finds a disk only by device name and only while it is attached, so these read the
-    # instance's boot disk instead.
+    # instance's boot disk instead. A detach or attach shows there only once it is done; until
+    # then, it is an operation on the instance.
     def _is_disk_mounted(self, host_info, volume_id, args):
-        return _is_same_disk(self._get_instance(args).get("root_volume"), volume_id)
+        # A disk being detached still shows on the instance, but is about to leave it.
+        return (self._check(
+            lambda: _is_same_disk(self._get_instance(args).get("root_volume"), volume_id))
+            and not self._is_disk_unmounting(host_info, volume_id, args))
+
+    def _is_disk_mounting(self, host_info, volume_id, args):
+        return self._check(lambda: self._is_operation_running(args, "attachDisk"))
 
     def _is_disk_unmounted(self, host_info, volume_id, args):
-        return self._get_instance(args).get("root_volume_device_name") != volume_id
+        return self._check(
+            lambda: self._get_instance(args).get("root_volume_device_name") != volume_id)
+
+    def _is_disk_unmounting(self, host_info, volume_id, args):
+        return self._check(lambda: self._is_operation_running(args, "detachDisk"))
 
     def _root_left_after_failed_detach(self, host_info, volume, args):
-        return self._is_disk_unmounted(host_info, volume, args)
+        # One still running after the wait can finish at any time, so the root counts as gone.
+        settled = self._wait_while(lambda: self._is_disk_unmounting(host_info, volume, args))
+        return not settled or self._is_disk_unmounted(host_info, volume, args)
 
     def _detach_failed_replacement(self, args, host_info):
         # GCP takes one boot disk, so the original root can't go back while the replacement is
-        # there.
-        instance = self._get_instance(args)
+        # there, or still being attached.
+        self._wait_while(lambda: self._is_disk_mounting(host_info, args.replacement_disk, args))
+        try:
+            instance = self._get_instance(args)
+        except Exception as e:
+            # The replacement is likely not there, so still try to attach the original root.
+            logging.warning("Could not check for a failed replacement: {}".format(e))
+            return
         if _is_same_disk(instance.get("root_volume"), args.replacement_disk):
             logging.warning("Detaching {} from {}: the failed attach left it there".format(
                 args.replacement_disk, args.search_pattern))

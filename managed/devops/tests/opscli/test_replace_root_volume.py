@@ -275,6 +275,50 @@ class TestReplaceRootVolume(TestCase):
         self.assertIn("detach rejected", str(gcp.swap()))
         self.assertEqual(gcp.calls, ["detach yb-n1", "start yb-n1"])
 
+    def test_gcp_failed_detach_still_running_waits_then_reattaches_the_root(self):
+        gcp = FakeGcpInstance("yb-n1", detach_error=RuntimeError("Operation 1 timed out"),
+                              running={"detachDisk": 3})
+
+        self.assertIn("Operation 1 timed out", str(gcp.swap()))
+        self.assertEqual(gcp.calls, ["detach yb-n1", "detach done", "attach yb-n1",
+                                     "start yb-n1"])
+
+    def test_gcp_failed_detach_that_never_finishes_leaves_the_instance_stopped(self):
+        gcp = FakeGcpInstance("yb-n1", detach_error=RuntimeError("Operation 1 timed out"),
+                              running={"detachDisk": 10000})
+
+        self.assertIn("Operation 1 timed out", str(gcp.swap()))
+        self.assertNotIn("start yb-n1", gcp.calls)
+
+    def test_gcp_failed_attach_still_running_is_detached_before_the_root_goes_back(self):
+        gcp = FakeGcpInstance("yb-n1", attach_error=RuntimeError("Operation 2 timed out"),
+                              running={"attachDisk": 3})
+
+        self.assertIn("Operation 2 timed out", str(gcp.swap()))
+        self.assertEqual(gcp.calls, ["detach yb-n1", "attach new", "attach done", "detach new",
+                                     "attach yb-n1", "start yb-n1"])
+
+    def test_gcp_detach_still_running_after_a_timeout_is_not_repeated(self):
+        gcp = FakeGcpInstance("yb-n1", detach_error=socket.timeout("timed out"),
+                              running={"detachDisk": 2})
+
+        self.assertIsNone(gcp.swap())
+        self.assertEqual(gcp.calls, ["detach yb-n1", "detach done", "attach new", "start new"])
+
+    def test_gcp_swap_completes_when_the_checks_fail(self):
+        gcp = FakeGcpInstance("yb-n1", check_error=RuntimeError("list failed"))
+
+        self.assertIsNone(gcp.swap())
+        self.assertEqual(gcp.calls, ["detach yb-n1", "attach new", "start new"])
+
+    def test_gcp_failed_attach_reattaches_the_root_when_the_checks_fail(self):
+        gcp = FakeGcpInstance("yb-n1", attach_error=RuntimeError("attach failed"),
+                              check_error=RuntimeError("list failed"))
+
+        self.assertIn("attach failed", str(gcp.swap()))
+        self.assertEqual(gcp.calls, ["detach yb-n1", "attach new", "attach yb-n1",
+                                     "start yb-n1"])
+
     def test_gcp_detach_that_went_through_before_a_timeout_is_not_repeated(self):
         gcp = FakeGcpInstance("yb-n1", late_detach_error=socket.timeout("timed out"))
 
@@ -305,10 +349,15 @@ GCP_DISK_URL = "https://www.googleapis.com/compute/v1/projects/p/zones/z/disks/{
 
 class FakeGcpInstance:
     """Instance yb-n1 with one boot slot. The given errors are raised by the first detach and by
-    attaching the replacement, disk "new"; the late ones after the change went through."""
+    attaching the replacement, disk "new"; the late ones after the change went through. With an
+    operation type in running, that change instead goes through once it was polled that often."""
 
     def __init__(self, boot_disk, detach_error=None, late_detach_error=None, attach_error=None,
-                 late_attach_error=None):
+                 late_attach_error=None, running=None, check_error=None):
+        self.running = running or {}
+        self.pending = {}
+        self.check_error = None
+        self.swap_check_error = check_error
         self.boot_disk = boot_disk
         self.detach_error = detach_error
         self.late_detach_error = late_detach_error
@@ -318,6 +367,8 @@ class FakeGcpInstance:
         self.cloud = MagicMock()
         self.cloud.name = "gcp"
         self.cloud.get_admin.return_value.get_instances.side_effect = self._get_instances
+        self.cloud.get_admin.return_value.waiter.get_in_progress_operation.side_effect = (
+            self._get_in_progress_operation)
         self.cloud.get_disk.side_effect = self._get_disk
         self.cloud.unmount_disk.side_effect = self._unmount_disk
         self.cloud.mount_disk.side_effect = self._mount_disk
@@ -332,6 +383,7 @@ class FakeGcpInstance:
                                replacement_disk="projects/p/zones/z/disks/new",
                                original_root_volume=recorded_root, boot_script=None)
         host_info = method._host_info_with_current_root_volume(args, self._get_instances())
+        self.check_error = self.swap_check_error
         with patch.object(GcpReplaceRootVolumeMethod, "get_server_ports_to_check",
                           return_value=[22]), patch("ybops.utils.time.sleep"):
             try:
@@ -339,7 +391,21 @@ class FakeGcpInstance:
             except Exception as e:
                 return e
 
+    def _get_in_progress_operation(self, zone, instance, operation_type):
+        if self.check_error:
+            raise self.check_error
+        if operation_type not in self.pending:
+            return None
+        self.running[operation_type] -= 1
+        if self.running[operation_type] > 0:
+            return "1"
+        self.boot_disk = self.pending.pop(operation_type)
+        self.calls.append("{} done".format(operation_type[:6]))
+        return None
+
     def _get_instances(self, *args, **kwargs):
+        if self.check_error:
+            raise self.check_error
         return {
             "private_ip": "192.0.2.1",
             "root_volume": GCP_DISK_URL.format(self.boot_disk) if self.boot_disk else None,
@@ -352,8 +418,11 @@ class FakeGcpInstance:
 
     def _unmount_disk(self, host_info, device_name):
         self.calls.append("detach {}".format(self.boot_disk))
-        if self.detach_error:
-            raise self.detach_error
+        error, self.detach_error = self.detach_error, None
+        if error:
+            if "detachDisk" in self.running:
+                self.pending["detachDisk"] = None
+            raise error
         if not self.boot_disk:
             raise RuntimeError("No attached disk found with device name")
         self.boot_disk = None
@@ -367,6 +436,8 @@ class FakeGcpInstance:
         if self.boot_disk:
             raise RuntimeError("Instance already has a boot disk")
         if name == "new" and self.attach_error:
+            if "attachDisk" in self.running:
+                self.pending["attachDisk"] = "new"
             raise self.attach_error
         self.boot_disk = name
         if name == "new" and self.late_attach_error:

@@ -39,8 +39,8 @@ REBOOT_ID_WAIT_TIMEOUT_SEC = 300
 
 # Time to wait for a node to go into stopped state after reboot command is issued.
 REBOOT_SLEEP_TIME_SEC = 10
-DETACH_SETTLE_POLLS = 60
-DETACH_SETTLE_POLL_SECONDS = 5
+SETTLE_POLLS = 60
+SETTLE_POLL_SECONDS = 5
 
 
 class ConsoleLoggingErrorHandler(object):
@@ -459,13 +459,18 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
         """Detaches the replacement if a failed attach still left it on the instance."""
         pass
 
+    def _wait_while(self, check):
+        """Returns whether the check stopped being true in time."""
+        for _ in range(SETTLE_POLLS):
+            if not check():
+                return True
+            time.sleep(SETTLE_POLL_SECONDS)
+        return False
+
     def _root_left_after_failed_detach(self, host_info, volume, args):
         """Whether a root whose detach failed left the instance anyway. The detach request may
         have gone through before the error, so this waits for one still in flight."""
-        for _ in range(DETACH_SETTLE_POLLS):
-            if not self._is_disk_unmounting(host_info, volume, args):
-                break
-            time.sleep(DETACH_SETTLE_POLL_SECONDS)
+        self._wait_while(lambda: self._is_disk_unmounting(host_info, volume, args))
         if self.cloud.get_disk(host_info, volume, args) is None:
             # Unknown, so assume it is still attached, as before the detach.
             return False
