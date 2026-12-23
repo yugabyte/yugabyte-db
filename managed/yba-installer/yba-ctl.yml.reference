@@ -278,6 +278,13 @@ nodeExporter:
    authUsername: ""       # basic auth username
    authPassword: ""       # basic auth password
 
+# Config parameters for the OpenTelemetry Collector
+# Runs next to YBA as the service user. YBA writes all of its configuration.
+# ================================
+
+otelCollector:
+   enabled: true
+
 perfAdvisor:
    enabled: true
    port: 8443

@@ -26,6 +26,8 @@ var optionalServices = []optionalService{
 		func(s *ybactlstate.State) *bool { return &s.Services.NodeExporter }},
 	{ByocApiProxyServiceName, "byocApiProxy.enabled",
 		func(s *ybactlstate.State) *bool { return &s.Services.ByocApiProxy }},
+	{OtelCollectorServiceName, "otelCollector.enabled",
+		func(s *ybactlstate.State) *bool { return &s.Services.OtelCollector }},
 }
 
 // optionalServiceByName returns the optional service called name, or nil for a core service.

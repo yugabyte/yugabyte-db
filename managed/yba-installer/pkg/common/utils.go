@@ -438,6 +438,8 @@ func InitViper() {
 	viper.SetDefault("nodeExporter.enableAuth", false)
 	viper.SetDefault("nodeExporter.authUsername", "")
 	viper.SetDefault("nodeExporter.authPassword", "")
+	// OtelCollector defaults (always set, will be overridden by config file if present).
+	viper.SetDefault("otelCollector.enabled", true)
 	// ByocApiProxy defaults (always set, will be overridden by config file if present).
 	viper.SetDefault("byocApiProxy.enabled", false)
 	viper.SetDefault("byocApiProxy.version", "latest")

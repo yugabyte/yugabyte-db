@@ -1,0 +1,46 @@
+services:
+  - name: otelCollectorService
+    fileName: "{{ .SystemdFileLocation }}"
+    contents: |
+      [Unit]
+      Description=YugabyteDB Anywhere OpenTelemetry Collector
+      Wants=network-online.target
+      After=network-online.target
+
+      [Service]
+      {{ if eq (yamlPath "as_root") "true" }}
+      User={{ yamlPath "service_username" }}
+      Group={{ yamlPath "service_username" }}
+      {{ end }}
+      Type=simple
+      {{- if ne (yamlPath "fips.enabled") "true" }}
+      # otelcol-unified is a GOFIPS140 build, which defaults to FIPS mode and its strict TLS rules.
+      Environment="GODEBUG=fips140=off"
+      {{- end }}
+      # YBA writes the collector configuration to --config-dir. The wrapper unpacks the collector
+      # from --package-dir, starts it once config.yml exists and reloads it when config.yml changes.
+      ExecStart=/bin/sh -c 'exec {{ .WrapperPath }} \
+        --config-dir {{ .ConfigDir }} \
+        --package-dir {{ .PackageDir }} \
+        --work-dir {{ .WorkDir }} \
+        >> {{ .LogDir }}/otel-collector.log 2>&1'
+
+      Restart=always
+      RestartSec=10
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - name: otelCollectorLogrotate
+    fileName: "{{ logrotateD }}/otel-collector"
+    contents: |
+      {{ .LogDir }}/otel-collector.log {
+          daily
+          rotate 7
+          compress
+          missingok
+          notifempty
+          copytruncate
+          delaycompress
+          create 0640 {{ yamlPath "service_username" }} {{ yamlPath "service_username" }}
+      }

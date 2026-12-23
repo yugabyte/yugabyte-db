@@ -35,6 +35,7 @@ const perfAdvisorConfig = 15
 const fipsConfig = 16
 const fipsState = 17
 const pgInitialMajorVersion = 18
+const otelCollectorConfig = 19
 
 // Please do not use this in ybactlstate package, only use getSchemaVersion()
 var schemaVersionCache = -1
@@ -390,6 +391,28 @@ func migrateFipsConfig(state *State) error {
 	return nil
 }
 
+// migrateOtelCollectorConfig adds otelCollector.enabled to yba-ctl.yml on upgrades from a version
+// that pre-dates the otel-collector service, so an operator can see and turn it off. As in
+// migrateFipsConfig, the key has a registered default, so only a fresh viper reading the user's
+// file can tell whether it is already there.
+func migrateOtelCollectorConfig(state *State) error {
+	const key = "otelCollector.enabled"
+	userCfg := viper.New()
+	userCfg.SetConfigFile(common.InputFile())
+	if err := userCfg.ReadInConfig(); err != nil {
+		return fmt.Errorf("error reading %s: %w", common.InputFile(), err)
+	}
+	if userCfg.IsSet(key) {
+		return nil
+	}
+	viper.ReadConfig(bytes.NewBufferString(config.ReferenceYbaCtlConfig))
+	if err := common.SetYamlValue(common.InputFile(), key, viper.Get(key)); err != nil {
+		return fmt.Errorf("error migrating %s: %w", key, err)
+	}
+	common.InitViper()
+	return nil
+}
+
 // migrateInitialized migrates the initialized flag - all previous installs
 // have been initialized so set to true
 func migrateInitialized(state *State) error {
@@ -492,6 +515,7 @@ var migrations = map[int]migration{
 	fipsState:            {run: migrateFipsState, stateField: []string{"config", "fips_enabled"}},
 	pgInitialMajorVersion: {run: migratePgInitialMajorVersion,
 		stateField: []string{"postgres", "initial_major_version"}},
+	otelCollectorConfig: {run: migrateOtelCollectorConfig},
 }
 
 func getSchemaVersion() int {
