@@ -551,10 +551,11 @@ public class PerfAdvisorService {
                 String.format(
                     "max(kube_pod_container_resource_requests_memory_bytes{%s})", labels));
       }
-      boolean prometheus = K8S_PROMETHEUS_CONTAINER.equals(containerName);
-      if (capacityBytes <= 0 && prometheus) {
-        capacityBytes = KubernetesEnvironmentVariables.getPrometheusMemoryRequestBytes();
+      if (capacityBytes <= 0) {
+        // A request without a limit has no cgroup figure, so only the chart knows it.
+        capacityBytes = chartMemoryRequestBytes(containerName);
       }
+      boolean prometheus = K8S_PROMETHEUS_CONTAINER.equals(containerName);
       if (capacityBytes <= 0) {
         return -1;
       }
@@ -571,6 +572,16 @@ public class PerfAdvisorService {
       return availableBytes / (1024 * 1024);
     } catch (Exception e) {
       log.warn("Failed to query container memory for {} from Prometheus", containerName, e);
+    }
+    return -1;
+  }
+
+  private static long chartMemoryRequestBytes(String containerName) {
+    if (K8S_PROMETHEUS_CONTAINER.equals(containerName)) {
+      return KubernetesEnvironmentVariables.getPrometheusMemoryRequestBytes();
+    }
+    if (K8S_PA_COLLECTOR_CONTAINER.equals(containerName)) {
+      return KubernetesEnvironmentVariables.getPaCollectorMemoryRequestBytes();
     }
     return -1;
   }

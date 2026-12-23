@@ -479,6 +479,27 @@ public class PerfAdvisorServiceTest extends FakeDBApplication {
     }
   }
 
+  // The collector has a request but no limit, and kube-state-metrics isn't deployed, so the request
+  // comes from the chart's values.
+  @Test
+  public void testK8sCollectorRequestFromEnvWithoutKubeStateMetrics() {
+    Universe universe = universeWithTservers(3);
+    long mb = 1024 * 1024;
+    mockSeries(
+        Map.of(
+            "container_spec_memory_limit_bytes/perf-advisor",
+            0L,
+            "container_memory_working_set_bytes/perf-advisor",
+            300 * mb));
+    try (MockedStatic<KubernetesEnvironmentVariables> env = mockYugawarePod()) {
+      env.when(KubernetesEnvironmentVariables::getPaCollectorMemoryRequestBytes)
+          .thenReturn(512 * mb);
+      PlatformServiceException e =
+          assertThrows(PlatformServiceException.class, () -> validateAdvanced(universe));
+      assertThat(e.getMessage(), containsString("in container perf-advisor"));
+    }
+  }
+
   // Without cAdvisor either (scrapeKubernetesNodes off), prometheus' own RSS stands in for usage.
   @Test
   public void testK8sPrometheusUsageFromSelfScrapeWithoutClusterMetrics() {
