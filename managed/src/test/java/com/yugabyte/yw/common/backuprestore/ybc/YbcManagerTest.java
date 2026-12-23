@@ -52,7 +52,9 @@ import org.junit.runner.RunWith;
 import org.yb.client.YbcClient;
 import org.yb.ybc.BackupServiceTaskCreateRequest;
 import org.yb.ybc.BackupServiceTaskCreateResponse;
+import org.yb.ybc.BackupServiceTaskProgressResponse;
 import org.yb.ybc.BackupServiceTaskResultResponse;
+import org.yb.ybc.BackupServiceTaskStage;
 import org.yb.ybc.BackupServiceValidateCloudConfigRequest;
 import org.yb.ybc.BackupServiceValidateCloudConfigResponse;
 import org.yb.ybc.CloudStoreConfig;
@@ -320,12 +322,34 @@ public class YbcManagerTest extends FakeDBApplication {
         .build();
   }
 
+  private BackupServiceTaskProgressResponse dsmProgressResponse(
+      BackupServiceTaskStage stage, ControllerStatus taskStatus) {
+    return BackupServiceTaskProgressResponse.newBuilder()
+        .setStage(stage)
+        .setTaskStatus(taskStatus)
+        .build();
+  }
+
+  private BackupServiceTaskProgressResponse dsmTaskComplete() {
+    return dsmProgressResponse(BackupServiceTaskStage.TASK_COMPLETE, ControllerStatus.OK);
+  }
+
   private BackupServiceTaskResultResponse dsmResultResponse(
       ControllerStatus taskStatus, String metadataJson) {
     return BackupServiceTaskResultResponse.newBuilder()
         .setTaskStatus(taskStatus)
         .setMetadataJson(metadataJson)
         .build();
+  }
+
+  private YbcClient mockYbcClientForDsm(int timeoutSecs) {
+    YbcClient mockYbcClient = mock(YbcClient.class);
+    doNothing().when(spyYbcManager).deleteYbcBackupTask(anyString(), any(YbcClient.class));
+    when(mockConfGetter.getGlobalConf(eq(GlobalConfKeys.ybcSuccessMarkerDownloadTimeoutSecs)))
+        .thenReturn(timeoutSecs);
+    when(mockYbcClient.restoreNamespace(any(BackupServiceTaskCreateRequest.class)))
+        .thenReturn(dsmCreateResponse(ControllerStatus.OK));
+    return mockYbcClient;
   }
 
   private String downloadSuccessMarker(YbcClient ybcClient) {
@@ -335,13 +359,11 @@ public class YbcManagerTest extends FakeDBApplication {
 
   @Test
   public void testDownloadSuccessMarkerTaskAlreadyExistsOnYbc() {
-    YbcClient mockYbcClient = mock(YbcClient.class);
-    doNothing().when(spyYbcManager).deleteYbcBackupTask(anyString(), any(YbcClient.class));
-    when(mockConfGetter.getGlobalConf(eq(GlobalConfKeys.ybcSuccessMarkerDownloadTimeoutSecs)))
-        .thenReturn(5);
+    YbcClient mockYbcClient = mockYbcClientForDsm(5);
     // An earlier submit of the same task id already registered the task on YB-Controller.
     when(mockYbcClient.restoreNamespace(any(BackupServiceTaskCreateRequest.class)))
         .thenReturn(dsmCreateResponse(ControllerStatus.EXISTS));
+    when(mockYbcClient.backupServiceTaskProgress(any())).thenReturn(dsmTaskComplete());
     when(mockYbcClient.backupServiceTaskResult(any()))
         .thenReturn(dsmResultResponse(ControllerStatus.OK, SUCCESS_MARKER_JSON));
 
@@ -351,23 +373,19 @@ public class YbcManagerTest extends FakeDBApplication {
 
   @Test
   public void testDownloadSuccessMarkerSuccessDeletesTaskOnce() {
-    YbcClient mockYbcClient = mock(YbcClient.class);
-    doNothing().when(spyYbcManager).deleteYbcBackupTask(anyString(), any(YbcClient.class));
-    when(mockConfGetter.getGlobalConf(eq(GlobalConfKeys.ybcSuccessMarkerDownloadTimeoutSecs)))
-        .thenReturn(5);
-    when(mockYbcClient.restoreNamespace(any(BackupServiceTaskCreateRequest.class)))
-        .thenReturn(dsmCreateResponse(ControllerStatus.OK));
+    YbcClient mockYbcClient = mockYbcClientForDsm(5);
+    when(mockYbcClient.backupServiceTaskProgress(any())).thenReturn(dsmTaskComplete());
     when(mockYbcClient.backupServiceTaskResult(any()))
         .thenReturn(dsmResultResponse(ControllerStatus.OK, SUCCESS_MARKER_JSON));
 
     assertEquals(SUCCESS_MARKER_JSON, downloadSuccessMarker(mockYbcClient));
+    verify(mockYbcClient, times(1)).backupServiceTaskResult(any());
     verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(DSM_TASK_ID), eq(mockYbcClient));
   }
 
   @Test
   public void testDownloadSuccessMarkerNullCreateResponse() {
-    YbcClient mockYbcClient = mock(YbcClient.class);
-    doNothing().when(spyYbcManager).deleteYbcBackupTask(anyString(), any(YbcClient.class));
+    YbcClient mockYbcClient = mockYbcClientForDsm(5);
     // YbcClient returns null when it exhausts its own retries.
     when(mockYbcClient.restoreNamespace(any(BackupServiceTaskCreateRequest.class)))
         .thenReturn(null);
@@ -376,59 +394,30 @@ public class YbcManagerTest extends FakeDBApplication {
         assertThrows(RuntimeException.class, () -> downloadSuccessMarker(mockYbcClient));
     assertEquals(
         "No response from YB-Controller for the download success marker request", e.getMessage());
+    verify(mockYbcClient, never()).backupServiceTaskProgress(any());
     verify(mockYbcClient, never()).backupServiceTaskResult(any());
     verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(DSM_TASK_ID), eq(mockYbcClient));
   }
 
   @Test
-  public void testDownloadSuccessMarkerNullResultResponseKeepsPolling() {
-    YbcClient mockYbcClient = mock(YbcClient.class);
-    doNothing().when(spyYbcManager).deleteYbcBackupTask(anyString(), any(YbcClient.class));
-    when(mockConfGetter.getGlobalConf(eq(GlobalConfKeys.ybcSuccessMarkerDownloadTimeoutSecs)))
-        .thenReturn(30);
-    when(mockYbcClient.restoreNamespace(any(BackupServiceTaskCreateRequest.class)))
-        .thenReturn(dsmCreateResponse(ControllerStatus.OK));
-    // First result RPC fails, polling should continue instead of erroring out.
+  public void testDownloadSuccessMarkerNullProgressResponseKeepsPolling() {
+    YbcClient mockYbcClient = mockYbcClientForDsm(30);
+    // The first progress RPC fails: polling continues instead of erroring out.
+    when(mockYbcClient.backupServiceTaskProgress(any())).thenReturn(null, dsmTaskComplete());
     when(mockYbcClient.backupServiceTaskResult(any()))
-        .thenReturn(null, dsmResultResponse(ControllerStatus.OK, SUCCESS_MARKER_JSON));
+        .thenReturn(dsmResultResponse(ControllerStatus.OK, SUCCESS_MARKER_JSON));
 
     assertEquals(SUCCESS_MARKER_JSON, downloadSuccessMarker(mockYbcClient));
     verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(DSM_TASK_ID), eq(mockYbcClient));
   }
 
   @Test
-  public void testDownloadSuccessMarkerTimeout() {
-    YbcClient mockYbcClient = mock(YbcClient.class);
-    doNothing().when(spyYbcManager).deleteYbcBackupTask(anyString(), any(YbcClient.class));
-    when(mockConfGetter.getGlobalConf(eq(GlobalConfKeys.ybcSuccessMarkerDownloadTimeoutSecs)))
-        .thenReturn(1);
-    when(mockYbcClient.restoreNamespace(any(BackupServiceTaskCreateRequest.class)))
-        .thenReturn(dsmCreateResponse(ControllerStatus.OK));
+  public void testDownloadSuccessMarkerNullResultResponseKeepsPolling() {
+    YbcClient mockYbcClient = mockYbcClientForDsm(30);
+    when(mockYbcClient.backupServiceTaskProgress(any())).thenReturn(dsmTaskComplete());
+    // The first result RPC fails: polling continues instead of erroring out.
     when(mockYbcClient.backupServiceTaskResult(any()))
-        .thenReturn(dsmResultResponse(ControllerStatus.IN_PROGRESS, ""));
-
-    RuntimeException e =
-        assertThrows(RuntimeException.class, () -> downloadSuccessMarker(mockYbcClient));
-    assertEquals(
-        "Timed out after 1 seconds waiting for success marker download, last known status:"
-            + " IN_PROGRESS",
-        e.getMessage());
-    verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(DSM_TASK_ID), eq(mockYbcClient));
-  }
-
-  @Test
-  public void testDownloadSuccessMarkerOkBeforeMarkerIsReadyKeepsPolling() {
-    YbcClient mockYbcClient = mock(YbcClient.class);
-    doNothing().when(spyYbcManager).deleteYbcBackupTask(anyString(), any(YbcClient.class));
-    when(mockConfGetter.getGlobalConf(eq(GlobalConfKeys.ybcSuccessMarkerDownloadTimeoutSecs)))
-        .thenReturn(30);
-    when(mockYbcClient.restoreNamespace(any(BackupServiceTaskCreateRequest.class)))
-        .thenReturn(dsmCreateResponse(ControllerStatus.OK));
-    // YB-Controller reports OK shortly before it returns the marker.
-    when(mockYbcClient.backupServiceTaskResult(any()))
-        .thenReturn(
-            dsmResultResponse(ControllerStatus.OK, ""),
-            dsmResultResponse(ControllerStatus.OK, SUCCESS_MARKER_JSON));
+        .thenReturn(null, dsmResultResponse(ControllerStatus.OK, SUCCESS_MARKER_JSON));
 
     assertEquals(SUCCESS_MARKER_JSON, downloadSuccessMarker(mockYbcClient));
     verify(mockYbcClient, times(2)).backupServiceTaskResult(any());
@@ -436,34 +425,68 @@ public class YbcManagerTest extends FakeDBApplication {
   }
 
   @Test
-  public void testDownloadSuccessMarkerOkWithoutMarkerFailsAfterBoundedPolls() {
-    YbcClient mockYbcClient = mock(YbcClient.class);
-    doNothing().when(spyYbcManager).deleteYbcBackupTask(anyString(), any(YbcClient.class));
-    when(mockConfGetter.getGlobalConf(eq(GlobalConfKeys.ybcSuccessMarkerDownloadTimeoutSecs)))
-        .thenReturn(120);
-    when(mockYbcClient.restoreNamespace(any(BackupServiceTaskCreateRequest.class)))
-        .thenReturn(dsmCreateResponse(ControllerStatus.OK));
-    // The marker file itself is empty, so the marker never arrives.
+  public void testDownloadSuccessMarkerTimeout() {
+    YbcClient mockYbcClient = mockYbcClientForDsm(1);
+    when(mockYbcClient.backupServiceTaskProgress(any()))
+        .thenReturn(
+            dsmProgressResponse(
+                BackupServiceTaskStage.DOWNLOAD_METADATA, ControllerStatus.IN_PROGRESS));
+
+    RuntimeException e =
+        assertThrows(RuntimeException.class, () -> downloadSuccessMarker(mockYbcClient));
+    assertEquals(
+        "Timed out after 1 seconds waiting for success marker download, last known state: stage"
+            + " DOWNLOAD_METADATA, status IN_PROGRESS",
+        e.getMessage());
+    verify(mockYbcClient, never()).backupServiceTaskResult(any());
+    verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(DSM_TASK_ID), eq(mockYbcClient));
+  }
+
+  @Test
+  public void testDownloadSuccessMarkerOkBeforeTaskCompleteKeepsPolling() {
+    YbcClient mockYbcClient = mockYbcClientForDsm(30);
+    // YB-Controller sets the status to OK before it moves the task to TASK_COMPLETE, and returns
+    // the marker only from that stage on.
+    when(mockYbcClient.backupServiceTaskProgress(any()))
+        .thenReturn(
+            dsmProgressResponse(BackupServiceTaskStage.DOWNLOAD_METADATA, ControllerStatus.OK),
+            dsmTaskComplete());
+    when(mockYbcClient.backupServiceTaskResult(any()))
+        .thenReturn(dsmResultResponse(ControllerStatus.OK, SUCCESS_MARKER_JSON));
+
+    assertEquals(SUCCESS_MARKER_JSON, downloadSuccessMarker(mockYbcClient));
+    verify(mockYbcClient, times(2)).backupServiceTaskProgress(any());
+    // The result is read only once the task is complete.
+    verify(mockYbcClient, times(1)).backupServiceTaskResult(any());
+    verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(DSM_TASK_ID), eq(mockYbcClient));
+  }
+
+  @Test
+  public void testDownloadSuccessMarkerEmptyMarkerFailsAtOnce() {
+    YbcClient mockYbcClient = mockYbcClientForDsm(30);
+    // The marker file itself is empty.
+    when(mockYbcClient.backupServiceTaskProgress(any())).thenReturn(dsmTaskComplete());
     when(mockYbcClient.backupServiceTaskResult(any()))
         .thenReturn(dsmResultResponse(ControllerStatus.OK, ""));
 
     RuntimeException e =
         assertThrows(RuntimeException.class, () -> downloadSuccessMarker(mockYbcClient));
-    assertTrue(e.getMessage(), e.getMessage().contains("the marker file in storage may be empty"));
-    // Fails after the bounded polls, not after the 120 second download timeout.
-    verify(mockYbcClient, times(YbcManager.MAX_POLLS_OK_WITHOUT_MARKER))
-        .backupServiceTaskResult(any());
+    assertEquals(
+        "Success marker download completed with an empty marker, the success marker file in the"
+            + " backup location may be empty",
+        e.getMessage());
+    verify(mockYbcClient, times(1)).backupServiceTaskProgress(any());
+    verify(mockYbcClient, times(1)).backupServiceTaskResult(any());
     verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(DSM_TASK_ID), eq(mockYbcClient));
   }
 
   @Test
   public void testDownloadSuccessMarkerFailureStatus() {
-    YbcClient mockYbcClient = mock(YbcClient.class);
-    doNothing().when(spyYbcManager).deleteYbcBackupTask(anyString(), any(YbcClient.class));
-    when(mockConfGetter.getGlobalConf(eq(GlobalConfKeys.ybcSuccessMarkerDownloadTimeoutSecs)))
-        .thenReturn(5);
-    when(mockYbcClient.restoreNamespace(any(BackupServiceTaskCreateRequest.class)))
-        .thenReturn(dsmCreateResponse(ControllerStatus.OK));
+    YbcClient mockYbcClient = mockYbcClientForDsm(5);
+    // YB-Controller reports an unknown task as complete with NOT_FOUND.
+    when(mockYbcClient.backupServiceTaskProgress(any()))
+        .thenReturn(
+            dsmProgressResponse(BackupServiceTaskStage.TASK_COMPLETE, ControllerStatus.NOT_FOUND));
     when(mockYbcClient.backupServiceTaskResult(any()))
         .thenReturn(dsmResultResponse(ControllerStatus.NOT_FOUND, ""));
 
@@ -475,19 +498,15 @@ public class YbcManagerTest extends FakeDBApplication {
 
   @Test
   public void testDownloadSuccessMarkerAbortPropagates() {
-    YbcClient mockYbcClient = mock(YbcClient.class);
-    doNothing().when(spyYbcManager).deleteYbcBackupTask(anyString(), any(YbcClient.class));
-    when(mockConfGetter.getGlobalConf(eq(GlobalConfKeys.ybcSuccessMarkerDownloadTimeoutSecs)))
-        .thenReturn(30);
-    when(mockYbcClient.restoreNamespace(any(BackupServiceTaskCreateRequest.class)))
-        .thenReturn(dsmCreateResponse(ControllerStatus.OK));
+    YbcClient mockYbcClient = mockYbcClientForDsm(30);
     // Interrupting the task thread makes the polling wait throw, which surfaces as a
     // CancellationException from RetryTaskUntilCondition.
-    when(mockYbcClient.backupServiceTaskResult(any()))
+    when(mockYbcClient.backupServiceTaskProgress(any()))
         .thenAnswer(
             invocation -> {
               Thread.currentThread().interrupt();
-              return dsmResultResponse(ControllerStatus.IN_PROGRESS, "");
+              return dsmProgressResponse(
+                  BackupServiceTaskStage.DOWNLOAD_METADATA, ControllerStatus.IN_PROGRESS);
             });
 
     CancellationException ce =
