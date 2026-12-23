@@ -151,12 +151,13 @@ lexemes in the prefix's range. A table row counts once for each of those
 lexemes, as in the scan. A prefix with no listed lexeme in its range gets the
 frequency of an element that is not listed.
 
-The estimate reads no frequency in four cases, and the scan is then estimated
+The estimate reads no frequency in these cases, and the scan is then estimated
 to fetch only the rows that satisfy the index condition:
 
-- The searched value is not a constant when the query is planned, or the
-  constant is NULL. For example, the value is a parameter of a generic plan,
-  or it comes from another table in a join.
+- The searched value is a constant that is NULL. Or it is not a constant when
+  the query is planned, and the estimate has no average for it
+  ([A searched value from another table](#a-searched-value-from-another-table)).
+  For example, the value is a parameter of a generic plan.
 - The indexed column has no statistics, or the user is not allowed to run the
   operator class's functions on them (`statistic_proc_security_check()`).
 - The index condition gives the scan no entry to look up, as a text search
@@ -174,6 +175,44 @@ lossy index scan that way, and `cost_index()` charges `cpu_tuple_cost` and
 the scan's filters for that many rows. The path's row estimate, which EXPLAIN
 prints as `rows`, does not depend on that selectivity: it is the rows that
 satisfy the index condition and every filter of the scan.
+
+### A searched value from another table
+
+Where the index condition of the scan is a join condition, as in
+`t.tags @> o.tags`, the scan is on the inner side of a nested loop and
+searches for a value that comes from the outer row. The rows that it fetches
+then depend on the outer row. In place of the frequency of one looked-up
+entry, the formula of [Rows that a scan fetches](#rows-that-a-scan-fetches)
+takes an average over the outer rows.
+`ybgin_entry_frequency_over_queries()` computes the average from the
+statistics of the column or expression of the outer table that the value
+comes from:
+
+- The sample values of that column or expression stand for the outer rows,
+  as the sample values of an indexed column stand for the column: each most
+  common value for the outer rows that have it, and the histogram bounds in
+  equal parts for the other non-null outer rows.
+- For each sample value, the function takes the frequency that the estimate
+  reads for a constant of that value, and weights it by the fraction of the
+  outer rows that the value stands for. The average is the sum of the
+  weighted frequencies.
+- An outer row whose value is NULL adds nothing, because its scan fetches no
+  row.
+
+The estimate has no average in these cases, and also where the indexed column
+has no statistics that the user is allowed to use or the scan does not have
+exactly one index condition
+([Rows that a scan fetches](#rows-that-a-scan-fetches)):
+
+- The planner finds no statistics for the searched value
+  (`examine_variable()`), or the statistics have no sample values. An
+  expression such as `array[1, o.tag]` has statistics where, for example,
+  `CREATE STATISTICS` defines them. A value that a subquery gets from the
+  outer query as a parameter has none.
+- The user is not allowed to run the operator class's functions on those
+  statistics.
+- One of the sample values gives the estimate no entry to look up, as an
+  empty array does. One such value discards the average.
 
 ### Cost
 
@@ -351,8 +390,9 @@ These are the known limits of the estimate of the fetched rows.
 - **A scan for which the estimate reads no frequency.** The scan is estimated
   to fetch only the rows that satisfy the index condition, so it is costed
   too low when the looked-up entry is frequent. Examples are a searched value
-  that is a parameter of a generic plan or comes from another table in a
-  join, and a column without statistics.
+  that is a parameter of a generic plan, a searched value from another table
+  for which the estimate has no average, and an indexed column without
+  statistics.
 - **An entry of a column without element frequencies.** An entry gets its
   frequency only from the sample values that have it, and at the default
   statistics target a column has at most 201 sample values. An entry that is
@@ -374,6 +414,22 @@ These are the known limits of the estimate of the fetched rows.
 - **A partial index.** An entry that is more frequent among the rows that
   satisfy the index's predicate than in the whole table is estimated too low,
   and one that is less frequent among them is estimated too high.
+- **The average for a searched value from another table**
+  ([A searched value from another table](#a-searched-value-from-another-table)).
+  The average is over the whole outer table. It is off, in either direction,
+  where a condition or another join of the query leaves outer rows with a
+  different mix of values.
+- **Outer rows without a sample value.** Outer rows that no sample value
+  stands for add nothing to the average, which is then too low. The
+  statistics leave such rows where they have no histogram and the most common
+  values do not cover every non-null row.
+- **The default selectivity of a join condition.** The estimate is no lower
+  than the rows that satisfy the index condition, which is the join condition
+  here. For a `@>` or `@@` join condition, PostgreSQL estimates those rows by
+  a default: for each outer row, 0.5% of the table's rows for `@>` on an
+  array and for `@@` on a tsvector, and 1% for `@>` on a jsonb value. A
+  nested loop whose inner scan fetches fewer rows than that for each outer
+  row is costed too high.
 
 These are the known limits of the cost for a given number of fetched rows:
 
@@ -409,8 +465,11 @@ frequencies, the planner extracts the entries of the column's sample values
 each time it reads a frequency for a ybgin index path on the column. For a
 query of `yb.orig.ybgin_cost_parity` on a jsonb column or on a text column
 with a trigram index, the extraction added 0.02 to 0.04 ms to the planning
-time. The added time grows with the statistics target and with the number of
-entries of a value.
+time. For a join of `yb.orig.ybgin_join_cost_parity`, computing the average
+for a searched value from another table added 0.05 to 0.12 ms where the
+indexed column is a text or a jsonb column, and 0.01 ms or less where it is
+an array or a tsvector column. The added time grows with the statistics
+target and with the number of entries of a value.
 
 ## Checking the model
 
@@ -471,7 +530,34 @@ whose default collation is not C, where a scan raises an error for a prefix.
 Planning has to raise no error: the estimate gets no range from
 `ybginGetEntryRange()` and reads no frequency.
 
-No output of either test depends on the parts of the model in this list, so
+`yb.orig.ybgin_join_cost_parity`, which `TestPgRegressPlannerEstimates` also
+runs, checks the estimate for a searched value from another table. It joins a
+50-row table, on the outer side, to `d` and to `dC`. It runs each join once
+with each method that the test lists for it, pinned by hints, out of these:
+
+- a nested loop whose inner side is a ybgin index scan or an LSM index scan
+- a nested loop whose inner side is a sequential scan
+- a batched nested loop whose inner side is an LSM index scan
+- a hash join
+
+Like `yb.orig.ybgin_cost_parity`, it first checks its own setup: that each
+hint pins its method, and that the methods of a join return the same rows. It
+measures the work of a method by the method's requests and by the rows that
+the method reads from DocDB. The test's header says, for each join, which of
+the two is compared first, and why. The test makes these comparisons:
+
+- **Choice.** It prints the method that the planner chooses with only the
+  join order pinned, beside the methods that did the least work. The chosen
+  method is among them in every join. The test's database sets
+  `yb_prefer_bnl` and `enable_memoize` off, so the choice is made with those
+  settings.
+- **Ranking.** It prints the joins that the cost mis-ranks, and expects none.
+- **Estimates.** For the joins in which every outer row starts an inner scan
+  and every inner scan runs to its end, it prints the ybgin index scans that
+  read more than 1.1 times the rows that their `Estimated Nexts` predicts,
+  and expects none.
+
+No output of these tests depends on the parts of the model in this list, so
 the tests do not show a change that breaks one of them. These are the known
 ones. Where a test of a part needs something that the test's tables do not
 have, the item says what:
@@ -495,12 +581,10 @@ have, the item says what:
   pair out of the band.
 - **The cap of a prefix's estimate at the table's rows.** A test needs rows
   with two lexemes in the range of one prefix.
-- **A nested loop.** The test has no ybgin index scan on the inner side of a
-  nested loop join.
 
-Run the test after a change to the entry that a scan looks up, to the
-estimate of the fetched rows, to `yb_cost_index_range_fetch()` or to a charge
-that `yb_cost_index()` makes for a secondary index scan.
+Run both parity tests after a change to the entry that a scan looks up, to
+the estimate of the fetched rows, to `yb_cost_index_range_fetch()` or to a
+charge that `yb_cost_index()` makes for a secondary index scan.
 `TestPgRegressPlannerEstimates` runs only on a release build, which compiles
 out the assertion of `ybginSetupBinds()`. A pair that leaves the band after a
 change to `yb_cost_index()` means that the change added or changed a charge
