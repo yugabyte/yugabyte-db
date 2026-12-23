@@ -166,7 +166,7 @@ class MasterTabletServer : public tserver::TabletServerIf,
   Status KillPg() const override {
     return STATUS(NotSupported, "KillPg not implemented for masters");
   }
-  
+
   void EndPgClientSession(uint64_t session_id) const override {}
   const std::string& permanent_uuid() const override;
 
