@@ -3136,6 +3136,10 @@ ReportGUCOption(struct config_generic *record)
 					YbSendConnMgrParamStatus(record->name, val, flags);
 				else
 				{
+					/*
+					 * YB: Send val for ConnMgr to store and replay, then
+					 * client_val for it to forward to the client.
+					 */
 					if (flags & (YB_PARAM_STATUS_SOURCE_STARTUP |
 								 YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION |
 								 YB_PARAM_STATUS_SESSION_VAL_RESET |
