@@ -2,6 +2,7 @@
 
 package com.yugabyte.yw.models.helpers;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import io.swagger.annotations.ApiModel;
 import io.swagger.annotations.ApiModelProperty;
 
@@ -88,6 +89,14 @@ public class CloudSpecificInfo {
 
   @ApiModelProperty(value = "Root volume ID or name")
   public String root_volume = null;
+
+  // The root volume this node had before the VM image upgrade in progress, as ybops takes it to
+  // attach it back. Set before the first swap and kept by retries and reruns, whose current root
+  // may already be a replacement. Cleared when the upgrade deletes the old root volumes. Not set by
+  // ybops, and not cloned: the volume belongs to this node.
+  @ApiModelProperty(hidden = true, value = "YbaApi Internal. Root volume before VM image upgrade")
+  @JsonInclude(JsonInclude.Include.NON_NULL)
+  public String previous_root_volume = null;
 
   public CloudSpecificInfo() {}
 

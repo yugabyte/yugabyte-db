@@ -56,5 +56,16 @@ public class DeleteRootVolumes extends NodeTaskBase {
         }
       }
     }
+
+    // Also after an ignored error: a later upgrade must not take this volume for its own old root.
+    if (node.cloudInfo.previous_root_volume != null) {
+      log.info(
+          "Forgetting previous root volume {} of node {}",
+          node.cloudInfo.previous_root_volume,
+          node.nodeName);
+      saveUniverseDetails(
+          universe ->
+              universe.getNode(taskParams().nodeName).cloudInfo.previous_root_volume = null);
+    }
   }
 }
