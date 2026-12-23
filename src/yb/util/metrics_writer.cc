@@ -32,8 +32,12 @@ PrometheusWriter::PrometheusWriter(std::stringstream* output,
       timestamp_(std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::system_clock::now().time_since_epoch()).count()),
       export_help_and_type_(opts.export_help_and_type),
-      prometheus_metric_filter_(CreatePrometheusMetricFilter(opts)),
-      remaining_allowed_entries_(opts.max_metric_entries) {}
+      remaining_allowed_entries_(opts.max_metric_entries) {
+  auto filter = CheckFilterResult(CreatePrometheusMetricFilter(opts));
+  if (filter.ok()) {
+    prometheus_metric_filter_ = std::move(*filter);
+  }
+}
 
 PrometheusWriter::~PrometheusWriter() {}
 
@@ -80,6 +84,7 @@ Status PrometheusWriter::FlushScrapeTimeAggregatedValues() {
 }
 
 Status PrometheusWriter::Finish(const MetricsAggregator& metrics_aggregator) {
+  RETURN_NOT_OK(filter_status_);
   RETURN_NOT_OK(FlushPreAggregatedValues(metrics_aggregator));
   RETURN_NOT_OK(FlushScrapeTimeAggregatedValues());
   FlushHelpAndTypeIfRequested(
@@ -190,8 +195,9 @@ Status PrometheusWriter::WriteSingleEntry(
     const char* type,
     const char* description,
     std::shared_ptr<MetricPrototype> metric_prototype_holder) {
-  AggregationLevels aggregation_levels =
-      prometheus_metric_filter_->GetAggregationLevels(name, default_aggregation_levels);
+  RETURN_NOT_OK(filter_status_);
+  AggregationLevels aggregation_levels = VERIFY_RESULT(CheckFilterResult(
+      prometheus_metric_filter_->GetAggregationLevels(name, default_aggregation_levels)));
 
   if (aggregation_levels & kStreamLevel) {
     DCHECK(metric_entity_type == kXClusterMetricEntityName ||
@@ -209,8 +215,8 @@ Status PrometheusWriter::WriteSingleEntry(
 
   if (aggregation_levels & kTableLevel) {
     DCHECK(table_id_it != attributes.end());
-    if (prometheus_metric_filter_->ShouldExportTableMetrics(
-            name, attributes, metric_entity_type)) {
+    if (VERIFY_RESULT(CheckFilterResult(prometheus_metric_filter_->ShouldExportTableMetrics(
+            name, attributes, metric_entity_type)))) {
       AddScrapeTimeAggregatedEntry(
           table_id_it->second, type, description, attributes, name, value,
           aggregation_function, metric_entity_type, metric_prototype_holder);
@@ -272,8 +278,9 @@ Status PrometheusWriter::FlushPreAggregatedValues(
     const auto& metric_info = *metric_info_ptr;
 
     // Get aggregation levels for the metric.
-    const auto aggregation_levels = prometheus_metric_filter_->GetAggregationLevels(
-        name, metric_info.default_aggregation_levels_);
+    const auto aggregation_levels = VERIFY_RESULT(CheckFilterResult(
+        prometheus_metric_filter_->GetAggregationLevels(
+            name, metric_info.default_aggregation_levels_)));
     if (aggregation_levels == kNoLevel) {
       continue;
     }
@@ -307,8 +314,8 @@ Status PrometheusWriter::FlushPreAggregatedValues(
         // This can happen when a new tablet is added during the flush.
         continue;
       }
-      if (!prometheus_metric_filter_->ShouldExportTableMetrics(
-              name, *attributes_ptr_it->second, metric_info.metric_entity_type_)) {
+      if (!VERIFY_RESULT(CheckFilterResult(prometheus_metric_filter_->ShouldExportTableMetrics(
+              name, *attributes_ptr_it->second, metric_info.metric_entity_type_)))) {
         continue;
       }
       entries_to_flush.emplace_back(attributes_ptr_it->second.get(), value);
