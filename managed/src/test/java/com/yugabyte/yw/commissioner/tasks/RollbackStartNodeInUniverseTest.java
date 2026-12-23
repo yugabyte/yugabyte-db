@@ -36,6 +36,7 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import com.yugabyte.yw.models.helpers.TaskType;
+import java.util.Collection;
 import java.util.List;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -191,9 +192,23 @@ public class RollbackStartNodeInUniverseTest extends UniverseModifyBaseTest {
     assertTrue(universe.getUniverseDetails().updateSucceeded);
   }
 
+  /** Finishes the paused start and checks that its checkpoint recorded the nodes it ends with. */
+  private void assertFinishesAtCheckpointTarget(UUID taskUuid) throws InterruptedException {
+    JsonNode target =
+        nodesByName(reload().getStateTransitionDetails().getTargetUniverseDetails().nodeDetailsSet);
+    clearAbortOrPausePositions();
+    commissioner.resumeTask(taskUuid);
+    TaskInfo taskInfo = waitForTask(taskUuid);
+    assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
+    assertEquals(nodesByName(reload()), target);
+  }
+
   private JsonNode nodesByName(Universe universe) {
-    return Json.toJson(
-        universe.getNodes().stream().collect(Collectors.toMap(n -> n.nodeName, n -> n)));
+    return nodesByName(universe.getNodes());
+  }
+
+  private JsonNode nodesByName(Collection<NodeDetails> nodes) {
+    return Json.toJson(nodes.stream().collect(Collectors.toMap(n -> n.nodeName, n -> n)));
   }
 
   private List<TaskInfo> subTasks(TaskInfo task, TaskType taskType) {
@@ -272,6 +287,20 @@ public class RollbackStartNodeInUniverseTest extends UniverseModifyBaseTest {
     assertFalse(reload().getStateTransitionDetails().isRollbackSafe());
     assertFalse(commissioner.canTaskRollbackDetailed(failedStart));
     assertThrows(PlatformServiceException.class, () -> rollBack(failedStart));
+  }
+
+  @Test
+  public void testCheckpointTargetWithMasterStart() throws Exception {
+    stopNode(true /* masterMissing */);
+    assertFinishesAtCheckpointTarget(submitPausedStart());
+    assertTrue(reload().getNode(NODE_NAME).isMaster);
+  }
+
+  @Test
+  public void testCheckpointTargetWithoutMasterStart() throws Exception {
+    stopNode(false /* masterMissing */);
+    assertFinishesAtCheckpointTarget(submitPausedStart());
+    assertFalse(reload().getNode(NODE_NAME).isMaster);
   }
 
   @Test
