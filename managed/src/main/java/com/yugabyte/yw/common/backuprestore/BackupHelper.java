@@ -16,6 +16,7 @@ import com.google.common.collect.Lists;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
+import com.yugabyte.yw.cloud.oci.OCIErrorFormatter;
 import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.DeleteBackupYb;
@@ -2003,18 +2004,27 @@ public class BackupHelper {
       // Already a clear error for the user, such as the storage refusing access.
       throw e;
     } catch (Exception e) {
+      String context = "Checking file existence on storage location failed";
       // The storage utils wrap the storage client's error under fixed text, so give the root cause.
+      // An OCI SDK error's own message carries boilerplate that the formatter strips.
       throw new RuntimeException(
-          "Checking file existence on storage location failed: " + messageWithRootCause(e), e);
+          OCIErrorFormatter.isOciError(e)
+              ? OCIErrorFormatter.userMessage(context, e)
+              : context + ": " + messageWithRootCause(e),
+          e);
     }
   }
 
   private static String messageWithRootCause(Throwable e) {
     Throwable rootCause = Throwables.getRootCause(e);
-    if (rootCause == e || StringUtils.isBlank(rootCause.getMessage())) {
-      return e.getMessage();
+    List<String> messages = new ArrayList<>();
+    if (StringUtils.isNotBlank(e.getMessage())) {
+      messages.add(e.getMessage());
     }
-    return e.getMessage() + ": " + rootCause.getMessage();
+    if (rootCause != e && StringUtils.isNotBlank(rootCause.getMessage())) {
+      messages.add(rootCause.getMessage());
+    }
+    return messages.isEmpty() ? rootCause.getClass().getSimpleName() : String.join(": ", messages);
   }
 
   /**
