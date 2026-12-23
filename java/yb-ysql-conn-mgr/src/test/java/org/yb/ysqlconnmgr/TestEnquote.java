@@ -159,9 +159,9 @@ public class TestEnquote extends BaseYsqlConnMgr {
       // Test whitespaces
 
       statement.execute(String.format("SELECT pg_catalog.set_config('%s', '', false);", guc_var));
-      // Connection manager will execute set guc_var to ''; in deploy phase
-      // responsible for change in value on doing show.
-      expectedString = "\"\"";
+      // Connection Manager replays the value as is, so SHOW returns the same empty string as on a
+      // direct connection.
+      expectedString = "";
       for (int i = 0; i < 3; i++) {
         actualString = getGUCValue(statement, guc_var);
         assertTrue(String.format(
@@ -171,9 +171,8 @@ public class TestEnquote extends BaseYsqlConnMgr {
 
       statement.execute(String.format
         ("SELECT pg_catalog.set_config('%s', '       ', false);", guc_var));
-      // Connection manager will execute set guc_var to ''; in deploy phase
-      // responsible for change in value on doing show.
-      expectedString = "\"\"";
+      // Likewise, the whitespace is kept.
+      expectedString = "       ";
       for (int i = 0; i < 3; i++) {
         actualString = getGUCValue(statement, guc_var);
         assertTrue(
