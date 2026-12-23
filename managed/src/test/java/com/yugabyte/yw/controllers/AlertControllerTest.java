@@ -22,6 +22,7 @@ import com.yugabyte.yw.common.*;
 import com.yugabyte.yw.common.alerts.*;
 import com.yugabyte.yw.common.alerts.impl.AlertTemplateService;
 import com.yugabyte.yw.common.alerts.impl.AlertTemplateService.AlertTemplateDescription;
+import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.metrics.MetricLabelsBuilder;
 import com.yugabyte.yw.common.metrics.MetricService;
 import com.yugabyte.yw.forms.*;
@@ -39,6 +40,7 @@ import com.yugabyte.yw.models.common.Unit;
 import com.yugabyte.yw.models.filters.AlertFilter;
 import com.yugabyte.yw.models.helpers.CommonUtils;
 import com.yugabyte.yw.models.helpers.PlatformMetrics;
+import com.yugabyte.yw.models.helpers.auth.TokenAuth;
 import com.yugabyte.yw.models.paging.AlertConfigurationPagedResponse;
 import com.yugabyte.yw.models.paging.AlertPagedResponse;
 import com.yugabyte.yw.models.paging.PagedQuery;
@@ -367,13 +369,6 @@ public class AlertControllerTest extends FakeDBApplication {
     return arParams;
   }
 
-  private ObjectNode getAlertChannelJson() {
-    ObjectNode data = Json.newObject();
-    data.put("name", getAlertChannelName());
-    data.put("params", Json.toJson(getAlertChannelParamsForTests()));
-    return data;
-  }
-
   private AlertChannel channelFromJson(JsonNode json) {
     ObjectMapper mapper = new ObjectMapper();
     try {
@@ -385,19 +380,8 @@ public class AlertControllerTest extends FakeDBApplication {
   }
 
   private AlertChannel createAlertChannel() {
-    ObjectNode channelFormDataJson = getAlertChannelJson();
-    Result result =
-        doRequestWithAuthTokenAndBody(
-            "POST",
-            "/api/customers/" + customer.getUuid() + "/alert_channels",
-            authToken,
-            channelFormDataJson);
-    assertThat(result.status(), equalTo(OK));
-
-    JsonNode getResponse = Json.parse(contentAsString(result));
-    AlertChannel channel =
-        AlertChannel.get(customer.getUuid(), UUID.fromString(getResponse.get("uuid").asText()));
-    return channelFromJson(Json.toJson(channel));
+    UUID uuid = postAlertChannel(getAlertChannelName(), getAlertChannelParamsForTests());
+    return channelFromJson(Json.toJson(AlertChannel.get(customer.getUuid(), uuid)));
   }
 
   @Test
@@ -501,6 +485,91 @@ public class AlertControllerTest extends FakeDBApplication {
 
     assertThat(updatedChannel, notNullValue());
     assertThat(updatedChannel, equalTo(CommonUtils.maskObject(createdChannel)));
+  }
+
+  private static final String SLACK_URL = "https://hooks.example.com/services/T0/B0/slack-cred";
+  private static final String WEBHOOK_URL = "https://alerts.example.com/hook?key=webhook-cred";
+  private static final String WEBHOOK_TOKEN = "webhook-token-cred";
+
+  private String alertChannelsUrl() {
+    return "/api/customers/" + customer.getUuid() + "/alert_channels";
+  }
+
+  private UUID postAlertChannel(String name, AlertChannelParams params) {
+    ObjectNode data = Json.newObject();
+    data.put("name", name);
+    data.set("params", Json.toJson(params));
+    Result result = doRequestWithAuthTokenAndBody("POST", alertChannelsUrl(), authToken, data);
+    assertThat(result.status(), equalTo(OK));
+    return UUID.fromString(Json.parse(contentAsString(result)).get("uuid").asText());
+  }
+
+  private UUID createSlackChannel() {
+    AlertChannelSlackParams slack = ModelFactory.createSlackChannelParams();
+    slack.setWebhookUrl(SLACK_URL);
+    return postAlertChannel("slack", slack);
+  }
+
+  private UUID createTokenWebhookChannel() {
+    TokenAuth tokenAuth = new TokenAuth();
+    tokenAuth.setTokenHeader("Authorization");
+    tokenAuth.setTokenValue(WEBHOOK_TOKEN);
+    AlertChannelWebHookParams webhook = new AlertChannelWebHookParams();
+    webhook.setWebhookUrl(WEBHOOK_URL);
+    webhook.setHttpAuth(tokenAuth);
+    return postAlertChannel("webhook", webhook);
+  }
+
+  private static void assertNoChannelCredentials(String text) {
+    assertThat(text, not(containsString(SLACK_URL)));
+    assertThat(text, not(containsString(WEBHOOK_URL)));
+    assertThat(text, not(containsString(WEBHOOK_TOKEN)));
+  }
+
+  @Test
+  public void testAlertChannelResponsesMaskSlackAndWebhookCredentials() {
+    mutableConfigFactory
+        .globalRuntimeConf()
+        .setValue(GlobalConfKeys.dbAuditLoggingEnabled.getKey(), "true");
+    UUID slackUuid = createSlackChannel();
+    UUID hookUuid = createTokenWebhookChannel();
+
+    String listed = contentAsString(doRequestWithAuthToken("GET", alertChannelsUrl(), authToken));
+    String gotSlack =
+        contentAsString(
+            doRequestWithAuthToken("GET", alertChannelsUrl() + "/" + slackUuid, authToken));
+    String gotHook =
+        contentAsString(
+            doRequestWithAuthToken("GET", alertChannelsUrl() + "/" + hookUuid, authToken));
+    List.of(listed, gotSlack, gotHook).forEach(AlertControllerTest::assertNoChannelCredentials);
+    assertThat(gotSlack, containsString(CommonUtils.getMaskedValue("webhookUrl", SLACK_URL)));
+    assertThat(gotHook, containsString(CommonUtils.getMaskedValue("tokenValue", WEBHOOK_TOKEN)));
+
+    for (Audit audit : Audit.getAll(customer.getUuid())) {
+      assertNoChannelCredentials(String.valueOf(audit.getPayload()));
+    }
+  }
+
+  @Test
+  public void testUpdateWithMaskedCredentialsKeepsStoredValues() {
+    UUID slackUuid = createSlackChannel();
+    UUID hookUuid = createTokenWebhookChannel();
+    for (UUID uuid : List.of(slackUuid, hookUuid)) {
+      String url = alertChannelsUrl() + "/" + uuid;
+      JsonNode masked = Json.parse(contentAsString(doRequestWithAuthToken("GET", url, authToken)));
+      ObjectNode data = Json.newObject();
+      data.put("name", "renamed-" + uuid);
+      data.set("params", masked.get("params"));
+      assertThat(doRequestWithAuthTokenAndBody("PUT", url, authToken, data).status(), equalTo(OK));
+    }
+
+    AlertChannelSlackParams slack =
+        (AlertChannelSlackParams) AlertChannel.get(customer.getUuid(), slackUuid).getParams();
+    assertThat(slack.getWebhookUrl(), equalTo(SLACK_URL));
+    AlertChannelWebHookParams webhook =
+        (AlertChannelWebHookParams) AlertChannel.get(customer.getUuid(), hookUuid).getParams();
+    assertThat(webhook.getWebhookUrl(), equalTo(WEBHOOK_URL));
+    assertThat(((TokenAuth) webhook.getHttpAuth()).getTokenValue(), equalTo(WEBHOOK_TOKEN));
   }
 
   @Test
