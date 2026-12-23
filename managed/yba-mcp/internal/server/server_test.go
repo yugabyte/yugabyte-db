@@ -165,6 +165,20 @@ func TestEmptyOutputAndErrors(t *testing.T) {
 		map[string]any{"command": []any{"universe", "list"}}); isErr || out != "[]" {
 		t.Errorf("empty: %q %t", out, isErr)
 	}
+	// A message before the [] is kept; a message with [] in the middle is not an empty list.
+	cs = session(t, `echo 'No --name given, operating on YBA-only bundles' >&2; echo '[]' >&2`)
+	if out, isErr := call(t, cs, "yba_run_read",
+		map[string]any{"command": []any{"universe", "list"}}); isErr ||
+		!strings.Contains(out, "[]") ||
+		!strings.Contains(out, "the CLI also printed: No --name given") {
+		t.Errorf("empty with a message: %q %t", out, isErr)
+	}
+	cs = session(t, `echo 'flag --names [] is not valid here' >&2`)
+	if out, _ := call(t, cs, "yba_run_read",
+		map[string]any{"command": []any{"universe", "list"}}); !strings.Contains(out,
+		"the CLI said:\nflag --names [] is not valid here") {
+		t.Errorf("[] in a message: %q", out)
+	}
 	cs = session(t, `printf '\033[31mError\033[0m: 401 Unauthorized\n' >&2; exit 1`)
 	out, isErr := call(t, cs, "yba_run_read", map[string]any{"command": []any{"universe", "list"}})
 	if !isErr || !strings.Contains(out, "code 1") || !strings.Contains(out, "Hint") ||
@@ -523,7 +537,7 @@ func TestGetTaskFieldsAndWarning(t *testing.T) {
 	out, isErr := call(t, cs, "yba_get_task", map[string]any{"task_uuid": u,
 		"fields": []any{"status", "percent"}})
 	if isErr || !strings.Contains(out, `"Failure"`) || strings.Contains(out, "xxxx") ||
-		!strings.Contains(out, "the CLI warned: Could not get the failed subtasks") {
+		!strings.Contains(out, "the CLI also printed: Could not get the failed subtasks") {
 		t.Errorf("task:\n%s", out)
 	}
 }
@@ -534,7 +548,7 @@ func TestReadWarning(t *testing.T) {
 	out, isErr := call(t, cs, "yba_run_read", map[string]any{
 		"command": []any{"universe", "list"}})
 	if isErr || !strings.Contains(out, `"u1"`) ||
-		!strings.Contains(out, "the CLI warned: partial result: 1 region failed") {
+		!strings.Contains(out, "the CLI also printed: partial result: 1 region failed") {
 		t.Errorf("read:\n%s", out)
 	}
 }

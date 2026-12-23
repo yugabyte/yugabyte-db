@@ -22,7 +22,10 @@ func TestMaskSecrets(t *testing.T) {
   "kubernetesStorageClass": "standard"}}}, "regions": [{"details": {"cloudInfo": {"kubernetes":
   {"kubeConfigContent": "apiVersion: k2"}}}}]}
 ]`
-	out := maskSecrets(in)
+	out, err := maskSecrets(in)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, secret := range []string{"https://h/x", "Bearer t1", "hooks.slack.com", "Bearer t2",
 		"o1", "https://a/1", "https://b/2", `"t3"`, `"t4"`,
 		"apiVersion: k1", "apiVersion: k2"} {
@@ -47,9 +50,45 @@ func TestMaskSecretsKeepsOtherOutput(t *testing.T) {
 		`{"webhookUrl": "********"}`,
 		`{"authTokenIssueDate": "2026-01-01", "tokenHeader": "Authorization"}`,
 	} {
-		if out := maskSecrets(in); out != in {
-			t.Errorf("changed %q to %q", in, out)
+		if out, err := maskSecrets(in); err != nil || out != in {
+			t.Errorf("changed %q to %q (%v)", in, out, err)
 		}
+	}
+}
+
+// A describe that matches several objects prints one JSON value for each.
+func TestMaskSecretsEveryValue(t *testing.T) {
+	in := `{"name": "Hook", "params": {"webhookUrl": "https://a/1"}}
+{"name": "hook", "params": {"httpAuth": {"tokenValue": "Bearer t1"}}}`
+	out, err := maskSecrets(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "https://a/1") || strings.Contains(out, "Bearer t1") ||
+		!strings.Contains(out, `"name": "Hook"`) || !strings.Contains(out, `"name": "hook"`) {
+		t.Errorf("not masked in every value:\n%s", out)
+	}
+}
+
+// YBA also returns a kubeconfig as KUBECONFIG_CONTENT in the provider and zone config maps.
+func TestMaskSecretsUnderscoreNames(t *testing.T) {
+	in := `[{"name": "k8s", "config": {"KUBECONFIG_CONTENT": "apiVersion: k1",
+  "KUBECONFIG_PROVIDER": "gke"}, "regions": [{"zones": [{"config":
+  {"KUBECONFIG_CONTENT": "apiVersion: k2"}}]}]}]`
+	out, err := maskSecrets(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "apiVersion: k1") || strings.Contains(out, "apiVersion: k2") ||
+		!strings.Contains(out, `"KUBECONFIG_PROVIDER": "gke"`) {
+		t.Errorf("KUBECONFIG_CONTENT is not masked:\n%s", out)
+	}
+}
+
+func TestMaskSecretsFailsClosed(t *testing.T) {
+	in := `{"name": "hook", "params": {"webhookUrl": "https://a/1"}} trailing text`
+	if out, err := maskSecrets(in); err == nil || strings.Contains(out, "https://a/1") {
+		t.Errorf("want an error and no secret, got %q (%v)", out, err)
 	}
 }
 

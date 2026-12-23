@@ -291,9 +291,9 @@ func TestOversizedItemNoteNamesItsOffset(t *testing.T) {
 // Text that is not JSON keeps the note, such as a CLI warning, and stays in the budget.
 func TestTextKeepsNote(t *testing.T) {
 	out := strings.Repeat("plain text line\n", 1000)
-	note := "the CLI warned: " + strings.Repeat("w", 900)
+	note := "the CLI also printed: " + strings.Repeat("w", 900)
 	s, _ := FitPage(out, Request{Budget: MinBudget, Note: note})
-	if !strings.HasPrefix(s, "[note: the CLI warned: ") || len(s) > MinBudget ||
+	if !strings.HasPrefix(s, "[note: the CLI also printed: ") || len(s) > MinBudget ||
 		!strings.Contains(s, "[cut: showing") {
 		t.Errorf("len %d\n%s", len(s), s)
 	}

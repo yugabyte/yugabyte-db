@@ -419,7 +419,7 @@ func (s *Server) runRead(ctx context.Context, _ *mcp.CallToolRequest,
 	}
 	note := ""
 	if warn != "" {
-		note = "the CLI warned: " + warn + " "
+		note = "the CLI also printed: " + warn + " "
 	}
 	if reused {
 		note = fmt.Sprintf("this reuses the CLI output from %ds ago; leave out output_id "+
@@ -533,7 +533,7 @@ func (s *Server) getTask(ctx context.Context, _ *mcp.CallToolRequest,
 	// The CLI warns on stderr, and still exits 0, when it cannot read the failed subtasks.
 	note := ""
 	if warn != "" {
-		note = "the CLI warned: " + warn + " "
+		note = "the CLI also printed: " + warn + " "
 	}
 	return textResult(false, shape.Fit(out, shape.Request{Fields: in.Fields, Note: note,
 		Budget: s.budget})), nil, nil
@@ -579,14 +579,22 @@ func (s *Server) execWarn(ctx context.Context, tg targets.Target,
 			"filter flags (see yba_get_command_help).", s.run.OutputCap)
 	}
 	if strings.TrimSpace(res.Stdout) == "" {
-		// On no match, list commands log [] to stderr and print nothing to stdout.
+		// On no match, list commands log [] to stderr and print nothing to stdout. Text
+		// before the [] is a message from the CLI, so it goes back as a warning.
 		msg := strings.TrimSpace(res.Stderr)
-		if msg == "" || strings.Contains(msg, "[]") {
+		if msg == "" || msg == "[]" {
 			return "[]", "", nil
+		}
+		if before, ok := strings.CutSuffix(msg, "[]"); ok {
+			return "[]", strings.TrimSpace(before), nil
 		}
 		return "no output; the CLI said:\n" + msg, "", nil
 	}
-	return maskSecrets(res.Stdout), strings.TrimSpace(res.Stderr), nil
+	out, err := maskSecrets(res.Stdout)
+	if err != nil {
+		return "", "", errResult("%v", err)
+	}
+	return out, strings.TrimSpace(res.Stderr), nil
 }
 
 // NewHelpHome makes the empty HOME for help calls, so they never read a user config.
