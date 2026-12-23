@@ -41,6 +41,8 @@ Review the requirements for your upgrade:
 
   If you are running YugabyteDB Anywhere on a system with Python earlier than 3.10, you will need to update Python on your system before you can upgrade YugabyteDB Anywhere to v2025.1 or later.
 
+- On x86_64 hosts, review [TA-PLAT-24496](/stable/releases/techadvisories/ta-plat-24496/) and, if necessary, apply the workaround before you upgrade. Without it, YugabyteDB Anywhere operations can fail with `RDSEED persistently failed to produce entropy` errors.
+
 For more information, refer to [Prepare to upgrade](../prepare-to-upgrade/).
 
 ## Upgrade using YBA Installer

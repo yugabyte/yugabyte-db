@@ -94,6 +94,10 @@ bool StatusContainsMessage(const Status& status, std::string_view s);
 
 bool PGSessionKilledStatus(const Status& status);
 
+// Waits for the PG session of conn to be killed by its tserver, querying table meanwhile.
+Status WaitForPGSessionKilled(
+    pgwrapper::PGConn& conn, std::string_view table, MonoDelta timeout);
+
 bool SameCodeAndMessage(const Status& lhs, const Status& rhs);
 
 MATCHER_P(EqualsStatus, expected_status, "") {
@@ -2392,18 +2396,7 @@ TEST_F(ExternalObjectLockTestOneTS, TabletServerKillsSessionsWhenItAcquiresNewLe
   ASSERT_OK(WaitForTServerLeaseToExpire(ts_uuid, kTimeout));
   ASSERT_OK(
       cluster_->SetFlag(tablet_server(kTSIdx), kTServerYsqlLeaseRefreshFlagName, "true"));
-  ASSERT_OK(WaitFor(
-      [&conn, kTableName]() -> Result<bool> {
-        auto result = conn.FetchRow<int64_t>(Format("SELECT count(*) from $0", kTableName));
-        if (result.ok()) {
-          return false;
-        }
-        if (PGSessionKilledStatus(result.status())) {
-          return true;
-        }
-        return result.status();
-      },
-      timeout, "Wait for pg session to be killed"));
+  ASSERT_OK(WaitForPGSessionKilled(conn, kTableName, timeout));
   // Once re-acquiring the lease, the tserver should accept new sessions again.
   ASSERT_OK(WaitFor(
       [this, kTSIdx]() -> Result<bool> {
@@ -2423,18 +2416,7 @@ TEST_F(ExternalObjectLockTestOneTS, TabletServerKillsSessionsWhenItsLeaseExpires
   ASSERT_OK(cluster_->SetFlag(tablet_server(kTSIdx), kTServerYsqlLeaseRefreshFlagName, "false"));
   auto cluster_client =
       master::MasterClusterClient(cluster_->GetLeaderMasterProxy<master::MasterClusterProxy>());
-  ASSERT_OK(WaitFor(
-      [&conn, kTableName]() -> Result<bool> {
-        auto result = conn.FetchRow<int64_t>(Format("SELECT count(*) from $0", kTableName));
-        if (result.ok()) {
-          return false;
-        }
-        if (PGSessionKilledStatus(result.status())) {
-          return true;
-        }
-        return result.status();
-      },
-      timeout, "Wait for pg session to be killed"));
+  ASSERT_OK(WaitForPGSessionKilled(conn, kTableName, timeout));
   // At this point we shouldn't be able to start a new session.
   ExternalClusterPGConnectionOptions conn_options;
   conn_options.timeout_secs = 2;
@@ -3254,6 +3236,24 @@ bool PGSessionKilledStatus(const Status& status) {
   constexpr std::string_view shutdown_message = "Object Lock Manager Shutdown";
   return status.IsNetworkError() && (StatusContainsMessage(status, closed_message) ||
                                      StatusContainsMessage(status, shutdown_message));
+}
+
+Status WaitForPGSessionKilled(
+    pgwrapper::PGConn& conn, std::string_view table, MonoDelta timeout) {
+  // Killing the session lags the lease loss; until then the tserver refuses the session's ops.
+  return WaitFor(
+      [&conn, table]() -> Result<bool> {
+        auto result = conn.FetchRow<int64_t>(Format("SELECT count(*) from $0", table));
+        if (result.ok() || StatusContainsMessage(
+                               result.status(), "PG session was created under YSQL lease epoch")) {
+          return false;
+        }
+        if (PGSessionKilledStatus(result.status())) {
+          return true;
+        }
+        return result.status();
+      },
+      timeout, "Wait for pg session to be killed");
 }
 
 bool SameCodeAndMessage(const Status& lhs, const Status& rhs) {
