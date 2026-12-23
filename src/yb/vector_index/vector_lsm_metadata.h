@@ -22,6 +22,7 @@
 #include "yb/util/env.h"
 #include "yb/util/result.h"
 
+#include "yb/vector_index/vector_index_fwd.h"
 #include "yb/vector_index/vector_lsm.pb.h"
 
 namespace yb::vector_index {
@@ -73,7 +74,7 @@ Status VectorLSMMetadataAppendUpdate(
 Result<bool> VectorLSMMetadataModifyChunkFrontiers(
     Env* env, const std::string& dir,
     const std::function<storage::UserFrontiersPtr()>& frontiers_factory,
-    const std::function<void(storage::UserFrontiers&)>& modify,
+    const FrontiersModifier& modify,
     const storage::UserFrontiers& added_chunk_frontiers);
 
 // Sets VectorLSMChunkPB::hybrid_time_filter of every chunk with a file of the vector LSM stored in

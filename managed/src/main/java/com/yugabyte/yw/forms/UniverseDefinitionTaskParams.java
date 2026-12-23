@@ -394,6 +394,17 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
   @DeltaRetainLatest
   private UUID paEndpointUuid = null;
 
+  /**
+   * The Aeon integration this universe's collected data is forwarded to, set only for an ONLINE
+   * registration, and never together with {@link #paEndpointUuid}. Kept here for the same reasons.
+   */
+  @Getter
+  @Setter
+  @ApiModelProperty(value = "YbaApi Internal. Aeon integration UUID", required = false)
+  @YbaApi(visibility = YbaApiVisibility.INTERNAL, sinceYBAVersion = "2.33.0.0")
+  @DeltaRetainLatest
+  private UUID aeonIntegrationUuid = null;
+
   @Data
   public static class UniverseSettings {
     @ApiModelProperty public boolean expertMode = false;
@@ -756,8 +767,23 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
               ? Collections.emptySet()
               : nodes.stream().filter(n -> n.isInPlacement(uuid)).collect(Collectors.toSet());
       if (userIntent.isMulticloudSupport()) {
-        Util.validateSpecificationsIfPresent(
-            userIntent.dedicatedNodes, userIntent.providerSpecifications, false);
+        // A provider without zones in the placement has no nodes yet, so its node settings are
+        // optional until it is placed.
+        PlacementInfo overallPlacement = getOverallPlacement();
+        Set<UUID> placedProviders =
+            overallPlacement == null
+                ? Collections.emptySet()
+                : overallPlacement
+                    .azInfoStream()
+                    .map(az -> az.cloud.uuid)
+                    .collect(Collectors.toSet());
+        for (ProviderSpecification spec : userIntent.providerSpecifications) {
+          if (spec == null) {
+            throw new PlatformServiceException(BAD_REQUEST, "Found null specification");
+          }
+          spec.validate(
+              userIntent.dedicatedNodes, !placedProviders.contains(spec.getProviderUUID()));
+        }
         Map<UUID, List<NodeDetails>> byAzUUID =
             clusterNodes.stream().collect(Collectors.groupingBy(n -> n.getAzUuid()));
         byAzUUID.forEach(

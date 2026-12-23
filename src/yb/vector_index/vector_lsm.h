@@ -156,6 +156,10 @@ struct VectorLSMOptions {
   // with the passed cutoff, as a regular DB compaction records its history cutoff. Reads below it
   // could miss the vectors the compaction removed.
   CompactionFrontierFactory compaction_frontier = {};
+  // Drops the frontier fields whose merge is not idempotent. A compaction that ends an output chunk
+  // in the middle of an input chunk passes that chunk's frontiers through it to the next output, so
+  // such fields reach one output only.
+  FrontiersModifier drop_non_idempotent_frontiers = {};
   // Without it, the vectors written above the hybrid time filter of their chunk stay, see
   // VectorLSMChunkPB::hybrid_time_filter.
   VectorWriteTimeExtractor write_time_extractor = {};
@@ -232,7 +236,7 @@ class VectorLSM {
   // new manifest file. Unlike adding a chunk, this can move the flushed frontier backwards. Fails
   // when anything is unflushed. The caller keeps compactions off, so no compaction output can
   // bring back frontiers computed before the change.
-  Status ModifyChunkFrontiers(const std::function<void(storage::UserFrontiers&)>& modify);
+  Status ModifyChunkFrontiers(const FrontiersModifier& modify);
 
   // Returns an estimate, derived from the underlying vector index implementation, of the number
   // of vectors that fit into the specified byte budget.

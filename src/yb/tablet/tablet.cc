@@ -333,9 +333,7 @@ DEFINE_RUNTIME_bool(use_cross_split_key_detection_algorithm, true,
     "space (hash-partitioned tables only).");
 TAG_FLAG(use_cross_split_key_detection_algorithm, advanced);
 
-DEFINE_RUNTIME_uint32(cdcsdk_retention_barrier_no_revision_interval_secs, 120,
-    "Duration for which CDCSDK retention barriers cannot be revised from the "
-    "cdcsdk_block_barrier_revision_start_time");
+DECLARE_uint32(cdcsdk_retention_barrier_no_revision_interval_secs);
 
 DEFINE_RUNTIME_bool(ycql_rocksdb_use_delta_encoding, true,
     "Whether to use delta encoding to compress keys inside data blocks for YCQL.");

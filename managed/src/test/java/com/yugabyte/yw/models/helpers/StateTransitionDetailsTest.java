@@ -119,6 +119,7 @@ public class StateTransitionDetailsTest {
 
     UUID paCollectorUuid = UUID.randomUUID();
     UUID paEndpointUuid = UUID.randomUUID();
+    UUID aeonIntegrationUuid = UUID.randomUUID();
     UniverseDefinitionTaskParams current = new UniverseDefinitionTaskParams();
     current.clusters.add(cluster(primaryUuid, ClusterType.PRIMARY, "8"));
     current.nodePrefix = "after-prefix";
@@ -126,6 +127,7 @@ public class StateTransitionDetailsTest {
     current.nodeAgentMissing = true;
     current.setPaCollectorUuid(paCollectorUuid);
     current.setPaEndpointUuid(paEndpointUuid);
+    current.setAeonIntegrationUuid(aeonIntegrationUuid);
 
     UniverseDefinitionTaskParams restored = details.applyBeforeTo(current);
 
@@ -137,6 +139,7 @@ public class StateTransitionDetailsTest {
     assertTrue(restored.nodeAgentMissing);
     assertEquals(paCollectorUuid, restored.getPaCollectorUuid());
     assertEquals(paEndpointUuid, restored.getPaEndpointUuid());
+    assertEquals(aeonIntegrationUuid, restored.getAeonIntegrationUuid());
   }
 
   @Test
@@ -193,6 +196,7 @@ public class StateTransitionDetailsTest {
             "nodeAgentMissing",
             "paCollectorUuid",
             "paEndpointUuid",
+            "aeonIntegrationUuid",
             "enableYbc",
             "ybcSoftwareVersion",
             "ybcInstalled",

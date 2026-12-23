@@ -159,6 +159,10 @@ bool ShouldYsqlPackRow(bool is_colocated) {
          (!is_colocated || FLAGS_ysql_enable_packed_row_for_colocated_table);
 }
 
+CoarseTimePoint StopScanTime(const ReadOperationData& data) {
+  return data.deadline - FLAGS_ysql_scan_deadline_margin_ms * 1ms;
+}
+
 namespace {
 
 class DocKeyColumnPathBuilder {
@@ -2112,8 +2116,8 @@ Status PgsqlWriteOperation::FillRemovedVectorId(
   if (!old_vector_value) {
     return Status::OK();
   }
-  // A table which writes no reverse mapping gets tombstones with nothing behind them, which regular
-  // compactions drop, while its vector indexes get the deletions, see
+  // The apply tombstones the reverse mapping entry of the vector, or for a table which writes no
+  // reverse mapping adds the deletion to its vector indexes, see
   // VectorIndexesUpdater::DeleteVectors.
   auto vector_value = dockv::EncodedDocVectorValue::FromSlice(old_vector_value->binary_value());
   VLOG_WITH_FUNC(4) << "Old vector id: " << AsString(vector_value.DecodeId());
@@ -2252,7 +2256,7 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteSample() {
   auto projection = CreateProjection(data_.doc_read_context.schema(), request_);
   table_iter_ = VERIFY_RESULT(CreateIterator(data_, request_, projection, data_.doc_read_context));
   bool scan_time_exceeded = false;
-  auto stop_scan = data_.read_operation_data.deadline - FLAGS_ysql_scan_deadline_margin_ms * 1ms;
+  auto stop_scan = StopScanTime(data_.read_operation_data);
   while (VERIFY_RESULT(table_iter_->FetchNext(nullptr))) {
     samplerows++;
     if (numrows < targrows) {
@@ -2506,8 +2510,7 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::DEPRECATED_ExecuteSampleBlo
   table_iter_ = VERIFY_RESULT(CreateIterator(
       data_, request_, projection, data_.doc_read_context, SkipSeek::kTrue));
 
-  const auto stop_scan_time =
-      data_.read_operation_data.deadline - FLAGS_ysql_scan_deadline_margin_ms * 1ms;
+  const auto stop_scan_time = StopScanTime(data_.read_operation_data);
 
   RETURN_NOT_OK(SampleRowsFromBlocks(
       table_iter_.get(), sample_blocks, data_.doc_read_context.upperbound(), stop_scan_time,
@@ -2591,8 +2594,7 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteSampleBlockBased() {
     table_iter_ = VERIFY_RESULT(CreateIterator(
         data_, request_, projection, data_.doc_read_context, SkipSeek::kTrue));
 
-    const auto stop_scan_time =
-        data_.read_operation_data.deadline - FLAGS_ysql_scan_deadline_margin_ms * 1ms;
+    const auto stop_scan_time = StopScanTime(data_.read_operation_data);
 
     RETURN_NOT_OK(SampleRowsFromBlocks(
         table_iter_.get(), request_.sample_blocks(), data_.doc_read_context.upperbound(),
@@ -2738,7 +2740,7 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteScalar() {
   // The more rows we do per request, the less RPCs will be needed, but if client times out,
   // efforts are wasted.
   bool scan_time_exceeded = false;
-  auto stop_scan = data_.read_operation_data.deadline - FLAGS_ysql_scan_deadline_margin_ms * 1ms;
+  auto stop_scan = StopScanTime(data_.read_operation_data);
   size_t match_count = 0;
   auto fetch_limit = FetchLimit::kNotReached;
   dockv::PgTableRow row(doc_projection);

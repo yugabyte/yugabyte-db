@@ -13,6 +13,12 @@ export enum QUERY_KEY {
   pageRegisteredUniverses = 'pageRegisteredUniverses'
 }
 
+/** Where an ONLINE universe sends its data: an Aeon integration, or a Perf Advisor endpoint (BYOC). */
+export interface PaOnlineDestination {
+  kind: 'aeon' | 'endpoint';
+  uuid: string;
+}
+
 /** Mirrors com.yugabyte.yw.common.pa.PaRegistrationMode. */
 export enum PaRegistrationMode {
   BASIC = 'BASIC',
@@ -99,18 +105,22 @@ class ApiService {
     return axios.get(requestURL).then((res) => res.data);
   };
 
-  // Enable Perf Advisor for current universe in the given registration mode. paEndpointUuid is
-  // required for ONLINE and rejected otherwise.
+  // Enable Perf Advisor for current universe in the given registration mode. A destination - an
+  // Aeon integration or a Perf Advisor endpoint - is required for ONLINE and rejected otherwise.
   attachUniverseToPerfAdvisor = (
     paUuid: string,
     universeUuid: string,
     mode: PaRegistrationMode,
-    paEndpointUuid?: string
+    destination?: PaOnlineDestination
   ) => {
     const requestUrl = `${ROOT_URL}/customers/${this.getCustomerId()}/universes/${universeUuid}/pa_collector/${paUuid}`;
     const params: Record<string, string> = { mode };
-    if (mode === PaRegistrationMode.ONLINE && paEndpointUuid) {
-      params.paEndpointUUID = paEndpointUuid;
+    if (mode === PaRegistrationMode.ONLINE && destination) {
+      if (destination.kind === 'aeon') {
+        params.aeonIntegrationUUID = destination.uuid;
+      } else {
+        params.paEndpointUUID = destination.uuid;
+      }
     }
     return axios.put(requestUrl, undefined, { params }).then((resp) => resp.data);
   };
@@ -141,7 +151,6 @@ class ApiService {
       })
       .then((res) => res.data);
   };
-
 }
 
 export const PerfAdvisorAPI = new ApiService();

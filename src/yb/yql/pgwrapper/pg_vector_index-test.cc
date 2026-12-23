@@ -917,8 +917,7 @@ void PgVectorIndexTest::TestRandom() {
   real_dimensions_ = 16;
   dimensions_ = real_dimensions_ * kDimensionMultiplier;
 
-  unum::usearch::metric_punned_t metric(
-      dimensions_, UsearchMetricKind(), unum::usearch::scalar_kind_t::f32_k);
+  auto metric = CreateMetric();
 
   std::vector<const HdrHistogram*> read_histograms;
   for (size_t i = 0; i != cluster_->num_tablet_servers(); ++i) {

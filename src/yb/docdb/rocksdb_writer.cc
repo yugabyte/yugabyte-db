@@ -284,8 +284,13 @@ Status ForEachDeletedVectorId(Slice ids, const F& f) {
 }
 
 Status TombstoneVectorReverseMappingIds(
-    rocksdb::DirectWriteHandler& handler, Slice ids, DocHybridTime write_ht) {
-  if (FLAGS_TEST_vector_index_skip_reverse_mapping_write) {
+    SchemaPackingProvider& schema_packing_provider, rocksdb::DirectWriteHandler& handler, Slice ids,
+    DocHybridTime write_ht) {
+  if (ids.empty() || FLAGS_TEST_vector_index_skip_reverse_mapping_write) {
+    return Status::OK();
+  }
+  // The ids do not say which table they are from, so this is decided for the whole tablet.
+  if (!schema_packing_provider.MayHaveVectorReverseMapping()) {
     return Status::OK();
   }
   DocHybridTimeBuffer ht_buf;
@@ -857,13 +862,15 @@ Result<bool> ApplyIntentsContext::StoreApplyState(
     const Slice& key, rocksdb::DirectWriteHandler& handler) {
   SetApplyState(key, write_id_, aborted_);
   ApplyTransactionStatePB pb;
-  apply_state().ToPB(&pb);
-  pb.set_commit_ht(commit_ht_.ToUint64());
-  if (!FLAGS_TEST_store_apply_state_without_apply_op_id_and_log_ht) {
-    apply_op_id_.ToPB(pb.mutable_apply_op_id());
-    if (log_ht_) {
-      pb.set_log_ht(log_ht_.ToUint64());
-    }
+  ApplyStateWithCommitInfo {
+    .state = apply_state(),
+    .commit_ht = commit_ht_,
+    .apply_op_id = apply_op_id_,
+    .log_ht = log_ht_,
+  }.ToPB(&pb);
+  if (FLAGS_TEST_store_apply_state_without_apply_op_id_and_log_ht) {
+    pb.clear_apply_op_id();
+    pb.clear_log_ht();
   }
   faststring encoded_pb;
   RETURN_NOT_OK(pb_util::SerializeToString(pb, &encoded_pb));
@@ -1031,7 +1038,7 @@ Status ApplyIntentsContext::DeleteVectorIds(
   }
   if (ApplyToRegularDB()) {
     RETURN_NOT_OK(TombstoneVectorReverseMappingIds(
-        handler, ids, DocHybridTime(commit_ht_, write_id_)));
+        schema_packing_provider(), handler, ids, DocHybridTime(commit_ht_, write_id_)));
   }
   if (vector_indexes_updater_) {
     RETURN_NOT_OK(vector_indexes_updater_->DeleteVectors(ids, commit_ht_, commit_ht_));
@@ -1368,11 +1375,11 @@ Result<bool> NonTransactionalBatchWriter::PrepareApplyExternalIntentsBatch(
   }
 
   // Remaining bytes after the key-value terminator are delete_vector_ids appended by
-  // xCluster consumer. Tombstone each old vector ID's reverse mapping.
+  // xCluster consumer.
   if (!input_value.empty()) {
     if (apply_to_storages_.TestRegularDB()) {
       RETURN_NOT_OK(TombstoneVectorReverseMappingIds(
-          regular_write_handler, input_value,
+          schema_packing_provider(), regular_write_handler, input_value,
           DocHybridTime(apply_data.commit_ht, apply_data.write_id)));
     }
     if (vector_indexes_updater_) {
@@ -1553,7 +1560,7 @@ Status NonTransactionalBatchWriter::Apply(rocksdb::DirectWriteHandler& handler) 
   if (put_batch_.has_delete_vector_ids()) {
     if (apply_to_storages_.TestRegularDB()) {
       RETURN_NOT_OK(TombstoneVectorReverseMappingIds(
-          handler, Slice(put_batch_.delete_vector_ids()),
+          schema_packing_provider(), handler, Slice(put_batch_.delete_vector_ids()),
           DocHybridTime(write_hybrid_time_, write_id)));
     }
     frontiers_.Largest().SetHasVectorDeletion();

@@ -161,6 +161,10 @@ class SchemaPackingProvider {
     return Status::OK();
   }
 
+  // Whether the regular DB can have vector reverse mapping entries, so the apply has to tombstone
+  // the ones of deleted vectors.
+  virtual bool MayHaveVectorReverseMapping() = 0;
+
   // Called when a table-level tombstone is written to regular DB (truncate / drop path).
   // Default is a no-op; RaftGroupMetadata advances the colocated tombstone-time cache watermark.
   virtual void NotifyTableTombstoneWritten(ColocationId colocation_id, HybridTime write_ht) {}

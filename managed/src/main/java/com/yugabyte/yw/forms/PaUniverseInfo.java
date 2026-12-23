@@ -33,6 +33,16 @@ public class PaUniverseInfo {
   @ApiModelProperty(value = "Perf Advisor Endpoint name, set for ONLINE mode only")
   private String paEndpointName;
 
+  @ApiModelProperty(
+      value = "Aeon integration UUID, set for ONLINE mode against an Aeon integration only",
+      required = false)
+  private UUID aeonIntegrationUuid;
+
+  @ApiModelProperty(
+      value = "Aeon integration name, set for ONLINE mode against an Aeon integration only",
+      required = false)
+  private String aeonIntegrationName;
+
   @Getter
   public enum SortBy implements PagedQuery.SortByIF {
     universeName("universeName"),
