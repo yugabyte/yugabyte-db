@@ -3136,15 +3136,12 @@ ReportGUCOption(struct config_generic *record)
 					YbSendConnMgrParamStatus(record->name, val, flags);
 				else
 				{
-					uint8		stored_flags =
-						flags & ~YB_PARAM_STATUS_REPORT_ENABLED;
-
-					if (stored_flags & (YB_PARAM_STATUS_SOURCE_STARTUP |
-										YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION |
-										YB_PARAM_STATUS_SESSION_VAL_RESET |
-										YB_PARAM_STATUS_DEFAULT_VAL_RESET))
+					if (flags & (YB_PARAM_STATUS_SOURCE_STARTUP |
+								 YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION |
+								 YB_PARAM_STATUS_SESSION_VAL_RESET |
+								 YB_PARAM_STATUS_DEFAULT_VAL_RESET))
 						YbSendConnMgrParamStatus(record->name, val,
-												 stored_flags);
+												 flags & ~YB_PARAM_STATUS_REPORT_ENABLED);
 					YbSendConnMgrParamStatus(record->name, client_val,
 											 YB_PARAM_STATUS_REPORT_ENABLED);
 				}
