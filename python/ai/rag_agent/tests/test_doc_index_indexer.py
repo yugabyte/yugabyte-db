@@ -9,6 +9,14 @@ np = pytest.importorskip("numpy")
 
 from doc_index import indexer  # noqa: E402
 
+
+@pytest.fixture(autouse=True)
+def _erag_profile(monkeypatch):
+    """These tests describe the EnterpriseRAG-Bench behaviour: run them in the erag_eval profile.
+    The general profile is tested in test_doc_index_profiles.py."""
+    monkeypatch.setenv("ERAG_EVAL_ENABLED", "true")
+
+
 TENANT = "00000000-0000-0000-0000-0000000000aa"
 DOC = "00000000-0000-0000-0000-000000000001"
 RAW = {
@@ -140,6 +148,28 @@ class TestIndexDocument:
             _run(pool, lease_check=lambda: False)
         pool.conn.rollback.assert_called()
         assert pool.returned == 1
+
+    def test_general_profile_reads_the_upload_metadata(self, monkeypatch):
+        monkeypatch.setenv("ERAG_EVAL_ENABLED", "false")
+        pool = FakePool(name="doc_final_v2.pdf")
+        writer = indexer.DocIndexWriter(connection_pool=pool, embed_url="x", openai_vectors=False)
+        with patch("rag_pipeline.partition_chunk_pipeline.read_whole_file", return_value="Launch moves to May."), \
+             patch.object(indexer, "embed_chunks", side_effect=_fake_embed):
+            writer.index_document(TENANT, DOC, "s3://bucket/key",
+                                  metadata={"tags": ["q3"], "customer": None, "project_id": "PRJ-7"})
+        (_, chunk_rows), = pool.cursor.many
+        assert chunk_rows[0][2] == "doc_final_v2\n[Meta] tags: q3\n\nLaunch moves to May."
+        (params,) = [p for q, p in pool.cursor.executed if q.startswith(f"INSERT INTO {indexer.FEATURE_TABLE}")]
+        assert params[7] == ["project_id:prj-7", "tags:q3"]
+
+    def test_erag_profile_ignores_the_upload_metadata(self):
+        pool = FakePool()
+        writer = indexer.DocIndexWriter(connection_pool=pool, embed_url="x", openai_vectors=False)
+        with patch("rag_pipeline.partition_chunk_pipeline.read_whole_file", return_value=json.dumps(RAW)), \
+             patch.object(indexer, "embed_chunks", side_effect=_fake_embed):
+            writer.index_document(TENANT, DOC, "s3://bucket/key", metadata={"tags": ["q3"]})
+        (params,) = [p for q, p in pool.cursor.executed if q.startswith(f"INSERT INTO {indexer.FEATURE_TABLE}")]
+        assert params[7] == ["id:ENG-1042", "dir:jira/ENG"]
 
     def test_an_embedding_failure_rolls_back(self):
         pool = FakePool()

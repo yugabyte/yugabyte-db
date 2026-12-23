@@ -2,22 +2,29 @@
 
 Pure functions of one document, no I/O. Nothing here depends on other documents, so a document is
 indexed on its own, when it is uploaded:
-  - title and body text, a short metadata line, ticket IDs
-  - chunks with a header (source, path, title, ticket IDs, key metadata) on each
+  - title and body text, its metadata, identifiers such as ticket IDs
+  - chunks with a header (title and metadata) on each
   - term counts for the three-field BM25F keyword index
-  - facts for the facet table (source system, folder, author, date, customer) and link features
+  - facts for the facet table (source, folder, author, date, customer) and link features
   - the short "card" the OpenAI document vector is made from
 
-The metadata field names are those of the EnterpriseRAG-Bench corpus, the only corpus this was
-measured on. A JSON document in that layout names its title field in `title_field_name` and its body
-fields in `content_field_names`; any other document is read as plain text (read_document).
+What is read depends on the profile (search_config.yaml):
+  - general (default): the chunk header holds the title and whichever of `metadata_fields` the
+    document has; missing or empty fields are left out. Link features come from the `link_keys`
+    the document has. Metadata is the document's own JSON fields and the metadata the upload gives.
+  - erag_eval: exactly as benchmarked on EnterpriseRAG-Bench. The header names the source tool and
+    path, and the metadata, author, date and customer fields and the link features (ticket ID,
+    Gmail subject, folder, customer) are that corpus's.
 """
 from __future__ import annotations
 
 import json
 import re
 import uuid
-from typing import Any, Dict, List, Tuple
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+
+from doc_index import search_config
 
 _COMPACT_META_KEYS = (
     "key", "pr_number", "repo", "channel", "space", "project",
@@ -103,9 +110,9 @@ def doc_title_and_content(raw: dict) -> Tuple[str, str]:
     return title, "\n\n".join(parts)
 
 
-def extract_compact_meta(raw: dict, source_type: str) -> str:
+def extract_compact_meta(raw: dict, source_type: str, keys: Tuple[str, ...] = _COMPACT_META_KEYS) -> str:
     parts = [f"source={source_type}"]
-    for k in _COMPACT_META_KEYS:
+    for k in keys:
         if k in raw and raw[k] not in (None, "", [], {}):
             val = flatten_val(raw[k], max_chars=75)
             if val:
@@ -256,13 +263,19 @@ def doc_bm25_tf_3field(title_path_ids: str, meta_text: str, body: str) -> Tuple[
     return dl, tf
 
 
-def read_document(text: str, document_name: str) -> Tuple[str, str, dict]:
+_JSON_TITLE_KEYS = ("title", "subject", "name")
+_JSON_BODY_KEYS = ("body", "content", "text")
+
+
+def read_document(text: str, document_name: str, generic_json: bool = True) -> Tuple[str, str, dict]:
     """Title, body and metadata fields of one uploaded document.
 
     A JSON object that names its title field in `title_field_name` and its body fields in
-    `content_field_names` (the EnterpriseRAG-Bench layout) gives those fields, and its other keys
-    are read as metadata. Anything else is plain text: the title is the file name without its
-    extension, the body is the whole text and there is no metadata.
+    `content_field_names` gives those fields, and its other keys are read as metadata. With
+    generic_json (the general profile), any other JSON object with a body field ("body", "content"
+    or "text") gives its title from "title", "subject" or "name" and its other keys as metadata.
+    Anything else is plain text: the title is the file name without its extension, the body is
+    the whole text and there is no metadata.
     """
     stripped = text.lstrip()
     if stripped.startswith("{"):
@@ -273,9 +286,146 @@ def read_document(text: str, document_name: str) -> Tuple[str, str, dict]:
         if isinstance(raw, dict) and raw.get("title_field_name") in raw and isinstance(raw.get("content_field_names"), list):
             title, content = doc_title_and_content(raw)
             return title, content, raw
+        if generic_json and isinstance(raw, dict):
+            body_key = next((k for k in _JSON_BODY_KEYS if isinstance(raw.get(k), (str, list))), None)
+            if body_key:
+                body = raw[body_key]
+                body = "\n".join(str(v) for v in body) if isinstance(body, list) else body
+                title_key = next((k for k in _JSON_TITLE_KEYS if isinstance(raw.get(k), str) and raw[k].strip()), None)
+                meta = {k: v for k, v in raw.items() if k not in (body_key, title_key)}
+                if title_key:
+                    return sanitize(raw[title_key]).strip(), sanitize(body), meta
+                return _file_stem(document_name), sanitize(body), meta
+    return _file_stem(document_name), sanitize(text), {}
+
+
+def _file_stem(document_name: str) -> str:
     stem = document_name.rsplit("/", 1)[-1]
     stem = stem.rsplit(".", 1)[0] if "." in stem else stem
-    return sanitize(stem).strip(), sanitize(text), {}
+    return sanitize(stem).strip()
+
+
+# ---- Metadata, for the general profile ----
+
+@dataclass(frozen=True)
+class DocContext:
+    """What a metadata extractor sees of one document."""
+    title: str
+    rel_path: str
+    meta: Mapping[str, Any]
+
+
+# Common key names looked under for the general fields. Any other field is read from its own key.
+_FIELD_KEYS = {
+    "author": ("author", "owner", "creator", "created_by", "from", "sender"),
+    "date": ("date", "created_at", "created", "updated_at", "modified_at", "last_updated"),
+    "tags": ("tags", "labels", "topics", "keywords"),
+    "source": ("source", "source_type", "connector"),
+}
+
+
+def _extract_title(ctx: DocContext) -> str:
+    return ctx.title.strip()
+
+
+def _extract_source(ctx: DocContext) -> str:
+    val = first_field(dict(ctx.meta), _FIELD_KEYS["source"], 80)
+    if val:
+        return val
+    # A path that starts with a folder ("slack/eng/...") names its source in that folder.
+    return ctx.rel_path.split("/", 1)[0] if "/" in ctx.rel_path else ""
+
+
+def _alias_extractor(field: str) -> Callable[[DocContext], str]:
+    keys = _FIELD_KEYS[field]
+    return lambda ctx: first_field(dict(ctx.meta), keys, 180)
+
+
+METADATA_EXTRACTORS: Dict[str, Callable[[DocContext], str]] = {
+    "title": _extract_title,
+    "source": _extract_source,
+    "author": _alias_extractor("author"),
+    "date": _alias_extractor("date"),
+    "tags": _alias_extractor("tags"),
+}
+
+
+def register_metadata_extractor(field: str, extractor: Callable[[DocContext], str]) -> None:
+    """Read `field` with `extractor` instead of from the document's key of that name."""
+    METADATA_EXTRACTORS[field] = extractor
+
+
+def extract_metadata(ctx: DocContext, fields: Tuple[str, ...]) -> List[Tuple[str, str]]:
+    """(field, value) for each of `fields` the document has. Missing, null and empty values are skipped."""
+    out: List[Tuple[str, str]] = []
+    for field in fields:
+        fn = METADATA_EXTRACTORS.get(field)
+        try:
+            val = fn(ctx) if fn else flatten_val(ctx.meta.get(field), max_chars=180)
+        except Exception:
+            val = ""
+        val = (val or "").strip()
+        if val:
+            out.append((field, val))
+    return out
+
+
+def generic_chunk_header(title: str, meta: List[Tuple[str, str]], max_chars: int = 420) -> str:
+    """The title, then a line of the metadata the document has. Empty when it has neither."""
+    lines = []
+    if title.strip():
+        lines.append(title.strip()[:200])
+    line = " | ".join(f"{k}: {v[:80]}" for k, v in meta if k != "title")
+    if line:
+        lines.append(f"[Meta] {line}")
+    return "\n".join(lines)[:max_chars]
+
+
+def _link_values(value: Any) -> List[str]:
+    items = value if isinstance(value, (list, tuple)) else [value]
+    out: List[str] = []
+    for item in items:
+        v = flatten_val(item, max_chars=100).strip().lower()
+        if v and v not in out:
+            out.append(v)
+    return out
+
+
+def link_features(
+    keys: Tuple[str, ...],
+    meta: Mapping[str, Any],
+    erag: bool,
+    issue_ids: List[str],
+    source_type: str,
+    title: str,
+    parent_dir: str,
+    customer_org: str,
+) -> List[str]:
+    """The document's link features, one string per shared value, "<kind>:<value>".
+
+    Every key is read from the document's metadata key of that name; a missing or empty one gives
+    nothing. In the erag_eval profile four keys follow the benchmark's rules instead: ticket_id
+    (ticket IDs in the text), subject (a Gmail thread's subject), folder (the parent folder of the
+    path) and customer (its customer field).
+    """
+    feats: List[str] = []
+    for key in keys:
+        if erag and key == "ticket_id":
+            feats.extend(f"id:{iid}" for iid in issue_ids)
+        elif erag and key == "subject":
+            if source_type == "gmail" and title:
+                norm_subj = _SUBJ_PREFIX_RE.sub("", title.strip().lower()).strip()
+                if len(norm_subj) >= 6:
+                    feats.append(f"subj:{norm_subj[:100]}")
+        elif erag and key == "folder":
+            if parent_dir and "/" in parent_dir:
+                feats.append(f"dir:{parent_dir[:100]}")
+        elif erag and key == "customer":
+            if customer_org:
+                feats.append(f"org:{customer_org.lower()[:80]}")
+        else:
+            feats.extend(f"{key}:{v}" for v in _link_values(meta.get(key)))
+    return feats
 
 
 def prepare_document(
@@ -288,30 +438,52 @@ def prepare_document(
     raw: dict,
     chunk_size: int = 1500,
     chunk_overlap: int = 150,
+    config: Optional[search_config.IngestionConfig] = None,
 ) -> dict:
     """Everything the document-level index stores for one document, computed from that document alone.
 
-    rel_path is the document's path in its source (for the benchmark corpus, "jira/ENG/ENG-1042.json");
-    its first part names the source system and its first two parts the folder.
+    rel_path is the name the document was uploaded under. In the erag_eval profile it is the path in
+    the benchmark corpus ("jira/ENG/ENG-1042.json"), whose first part names the source tool. raw is
+    the document's metadata (see read_document); config is the active profile's settings.
     """
+    cfg = config or search_config.load()
+    erag = cfg.erag
     parts = rel_path.split("/")
-    source_type = parts[0]
-    folder_prefix = "/".join(parts[:2]) if len(parts) >= 2 else source_type
-    parent_dir = "/".join(parts[:-1]) if len(parts) > 1 else source_type
-    path_clean = rel_path[:-5] if rel_path.endswith(".json") else rel_path
-    path_clean = path_clean.replace("/", " > ").replace("-", " ").replace("_", " ")
-
-    compact_meta = extract_compact_meta(raw, source_type)
+    parent_dir = "/".join(parts[:-1]) if len(parts) > 1 else parts[0]
     issue_ids = extract_issue_ids(f"{rel_path} {title} {content[:8000]}")
-    id_str = f" | IDs: {', '.join(issue_ids[:6])}" if issue_ids else ""
 
-    # Put the header on every chunk, after splitting, so each chunk says which document it is from.
-    chunk_hdr = f"[{source_type} | {path_clean[:160]}] {title[:140]}{id_str}\n[Meta] {compact_meta}"[:420]
+    if erag:
+        source_type = parts[0]
+        folder_prefix = "/".join(parts[:2]) if len(parts) >= 2 else source_type
+        path_clean = rel_path[:-5] if rel_path.endswith(".json") else rel_path
+        path_clean = path_clean.replace("/", " > ").replace("-", " ").replace("_", " ")
+        compact_meta = extract_compact_meta(raw, source_type, cfg.metadata_fields)
+        id_str = f" | IDs: {', '.join(issue_ids[:6])}" if issue_ids else ""
+        # Put the header on every chunk, after splitting, so each chunk says which document it is from.
+        chunk_hdr = f"[{source_type} | {path_clean[:160]}] {title[:140]}{id_str}\n[Meta] {compact_meta}"[:420]
+        meta_text = extract_meta_text(raw, source_type)
+        author = first_field(raw, _AUTHOR_KEYS, 120)
+        doc_date = first_field(raw, _DATE_KEYS, 40)[:32]
+        customer_org = first_field(raw, _ORG_KEYS, 120)
+        card = build_card(rel_path, title, content, raw)
+    else:
+        ctx = DocContext(title=title, rel_path=rel_path, meta=raw)
+        meta = extract_metadata(ctx, cfg.metadata_fields)
+        source_type = _extract_source(ctx)
+        folder_prefix = "/".join(parts[:-1][:2])
+        stem_path = rel_path.rsplit(".", 1)[0] if "." in parts[-1] else rel_path
+        path_clean = stem_path.replace("/", " > ").replace("-", " ").replace("_", " ")
+        chunk_hdr = generic_chunk_header(title, meta)
+        meta_text = " | ".join(f"{k}: {v}" for k, v in meta if k != "title")[:1400]
+        author = METADATA_EXTRACTORS["author"](ctx)[:120]
+        doc_date = METADATA_EXTRACTORS["date"](ctx)[:32]
+        customer_org = flatten_val(raw.get("customer"), max_chars=120)
+        card = build_generic_card(source_type, path_clean, title, content, meta)
     raw_bodies = recursive_split(content, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
 
     chunks: List[Tuple[str, int, str, str]] = []
     for c_idx, body_piece in enumerate(raw_bodies):
-        c_text = f"{chunk_hdr}\n\n{body_piece}" if body_piece else chunk_hdr
+        c_text = "\n\n".join(p for p in (chunk_hdr, body_piece) if p)
         c_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"meko-kb-doc-chunk:{tenant_id}:{document_id}:{c_idx}"))
         meta_json = json.dumps({
             "source_type": source_type,
@@ -321,27 +493,14 @@ def prepare_document(
         chunks.append((c_uuid, c_idx, c_text, meta_json))
 
     canonical = f"{title}\n\n{content}"
-    meta_text = extract_meta_text(raw, source_type)
     title_path_ids = f"{title} | {path_clean} | {' '.join(issue_ids)}"
     dl, tf = doc_bm25_tf_3field(title_path_ids, meta_text, canonical)
 
-    author = first_field(raw, _AUTHOR_KEYS, 120)
-    doc_date = first_field(raw, _DATE_KEYS, 40)[:32]
-    customer_org = first_field(raw, _ORG_KEYS, 120)
-
     # Link features. Two documents are linked at search time when they share one of these and the
-    # feature is selective (shared by 2 to 60 documents of the knowledge base).
+    # feature is selective (shared by 2 to 60 documents of the knowledge base, in the search's settings).
     g_feats: List[str] = []
-    for iid in issue_ids:
-        g_feats.append(f"id:{iid}")
-    if source_type == "gmail" and title:
-        norm_subj = _SUBJ_PREFIX_RE.sub("", title.strip().lower()).strip()
-        if len(norm_subj) >= 6:
-            g_feats.append(f"subj:{norm_subj[:100]}")
-    if parent_dir and "/" in parent_dir:
-        g_feats.append(f"dir:{parent_dir[:100]}")
-    if customer_org:
-        g_feats.append(f"org:{customer_org.lower()[:80]}")
+    if cfg.link_graph_enabled:
+        g_feats = link_features(cfg.link_keys, raw, erag, issue_ids, source_type, title, parent_dir, customer_org)
 
     return {
         "dsid": dsid,
@@ -358,7 +517,7 @@ def prepare_document(
         "dl": dl,
         "tf": tf,
         "g_feats": g_feats,
-        "card": build_card(rel_path, title, content, raw),
+        "card": card,
     }
 
 
@@ -417,3 +576,28 @@ def build_card(rel_path: str, title: str, content: str, raw: dict) -> str:
         mid_i = len(body) // 2
         excerpt = body[:820] + "\n[...]\n" + body[mid_i : mid_i + 260] + "\n[...]\n" + body[-320:]
     return f"[{src} | {path_clean[:160]}]\nTitle: {title}\nMeta: {meta}\n\n{excerpt}"[:1850].strip() or "empty"
+
+
+def _excerpt(body: str) -> str:
+    # Start, middle and end of the body: about 1,700 characters, roughly 360 tokens per document.
+    if len(body) <= 1350:
+        return body
+    mid_i = len(body) // 2
+    return body[:820] + "\n[...]\n" + body[mid_i : mid_i + 260] + "\n[...]\n" + body[-320:]
+
+
+def build_generic_card(source: str, path_clean: str, title: str, content: str, meta: List[Tuple[str, str]]) -> str:
+    """The general profile's card: where the document is from, its title, its metadata and parts of the body."""
+    lines = []
+    where = " | ".join(p for p in (source, path_clean[:160]) if p)
+    if where:
+        lines.append(f"[{where}]")
+    title = title.replace("\x00", "").strip()[:180]
+    if title:
+        lines.append(f"Title: {title}")
+    line = " | ".join(f"{k}={v[:70]}" for k, v in meta if k != "title")[:340]
+    if line:
+        lines.append(f"Meta: {line}")
+    excerpt = _excerpt(content.replace("\x00", ""))
+    text = "\n".join(lines) + (f"\n\n{excerpt}" if excerpt else "")
+    return text[:1850].strip() or "empty"

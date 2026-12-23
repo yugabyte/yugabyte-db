@@ -2,7 +2,17 @@
 
 import json
 
+import pytest
+
 from doc_index import doc_features as feat
+
+
+@pytest.fixture(autouse=True)
+def _erag_profile(monkeypatch):
+    """These tests describe the EnterpriseRAG-Bench behaviour: run them in the erag_eval profile.
+    The general profile is tested in test_doc_index_profiles.py."""
+    monkeypatch.setenv("ERAG_EVAL_ENABLED", "true")
+
 
 TENANT = "00000000-0000-0000-0000-0000000000aa"
 DOC = "00000000-0000-0000-0000-000000000001"

@@ -125,6 +125,7 @@ class RagPipelineHandler:
                 document_id=document_id,
                 document_uri=document_uri,
                 lease_check=lease_check,
+                metadata=metadata or {},
             )
         return True
 

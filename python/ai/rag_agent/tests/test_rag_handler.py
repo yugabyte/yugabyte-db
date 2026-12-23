@@ -403,6 +403,7 @@ class TestDocumentLevelIndexStep:
             document_id="doc-1",
             document_uri="s3://bucket/doc-1.json",
             lease_check=None,
+            metadata={},
         )
 
     @patch('rag_pipeline.rag_handler.doc_indexer.DocIndexWriter')

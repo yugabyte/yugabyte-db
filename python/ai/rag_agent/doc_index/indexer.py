@@ -8,7 +8,8 @@ finishes, and an upload of one file costs the same whatever the size of the know
 For one document it:
   1. reads the file (the worker's own reader, with the worker's size limit)
   2. splits it into chunks of 1,500 characters and puts a short header on each
-     (doc_features.prepare_document)
+     (doc_features.prepare_document; what goes in the header depends on the profile in
+     search_config.yaml: general by default, erag_eval for the EnterpriseRAG-Bench runs)
   3. embeds the chunks with BAAI/bge-m3 on the embedding service: a 1,024-d vector per chunk and the
      document's 80 heaviest learned-sparse tokens
   4. optionally embeds a short "card" of the document with OpenAI text-embedding-3-large
@@ -26,6 +27,8 @@ Settings (environment):
   KB_DOC_INDEX_ENABLED   "true" turns this step on; off by default
   KB_DOC_EMBED_URL       the embedding service's /embed_documents endpoint
   KB_DOC_OPENAI_VECTORS  "true" also stores the OpenAI document vector (needs OPENAI_API_KEY)
+  ERAG_EVAL_ENABLED      "true" indexes exactly as in the EnterpriseRAG-Bench runs (search_config.yaml)
+  KB_DOC_INDEX_CONFIG_FILE  another settings file in place of doc_index/search_config.yaml
 """
 from __future__ import annotations
 
@@ -39,6 +42,7 @@ from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from doc_index import search_config
 from doc_index.doc_features import prepare_document, read_document
 
 logger = logging.getLogger(__name__)
@@ -141,8 +145,13 @@ class DocIndexWriter:
         document_id,
         document_uri: str,
         lease_check: Optional[Callable[[], bool]] = None,
+        metadata: Optional[dict] = None,
     ) -> int:
-        """Index one document and return how many chunks were stored."""
+        """Index one document and return how many chunks were stored.
+
+        metadata is what the upload stores with the document's chunks in the knowledge-base table;
+        the general profile reads it as the document's metadata, under the document's own fields.
+        """
         from rag_pipeline.partition_chunk_pipeline import max_file_size_bytes, read_whole_file
 
         if tenant_id is None:
@@ -158,9 +167,12 @@ class DocIndexWriter:
                 name = self._document_name(cur, document_id) or document_uri.rsplit("/", 1)[-1]
             conn.commit()
 
-            title, content, raw = read_document(text, name)
+            cfg = search_config.load()
+            title, content, raw = read_document(text, name, generic_json=not cfg.erag)
+            if metadata and not cfg.erag:
+                raw = {**metadata, **raw}
             dsid = str(raw.get("dsid") or raw.get("id") or name.rsplit("/", 1)[-1].rsplit(".", 1)[0])
-            doc = prepare_document(str(tenant_id), str(document_id), dsid, name, title, content, raw)
+            doc = prepare_document(str(tenant_id), str(document_id), dsid, name, title, content, raw, config=cfg)
 
             emb = embed_chunks(self.embed_url, [c[2] for c in doc["chunks"]])
             chunk_vecs = emb["chunk_vecs_f16"]
