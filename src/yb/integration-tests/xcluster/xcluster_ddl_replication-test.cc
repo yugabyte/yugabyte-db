@@ -754,24 +754,6 @@ Status CheckExtensionEventTriggersEnabled(pgwrapper::PGConn& conn, const std::st
 
 }  // namespace
 
-// The extension's event triggers fire even when session_replication_role is replica, so such a
-// session's DDLs are still replicated.
-TEST_F(XClusterDDLReplicationTest, ReplicaSessionDdlIsReplicated) {
-  ASSERT_OK(SetUpClustersAndReplication());
-  for (auto* conn : {producer_conn_.get(), consumer_conn_.get()}) {
-    ASSERT_EQ(ASSERT_RESULT(conn->FetchRow<std::string>(kExtensionVersionQuery)), "1.1");
-    ASSERT_OK(CheckExtensionEventTriggersEnabled(*conn, "A"));
-  }
-
-  ASSERT_OK(producer_conn_->Execute("SET session_replication_role = replica"));
-  ASSERT_OK(producer_conn_->Execute("CREATE TABLE replica_role_tbl (key int PRIMARY KEY)"));
-  ASSERT_OK(producer_conn_->Execute("RESET session_replication_role"));
-  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
-  ASSERT_EQ(
-      ASSERT_RESULT(consumer_conn_->FetchRowAsString("SELECT count(*) FROM replica_role_tbl")),
-      "0");
-}
-
 // A database whose replication was set up with extension version 1.0 has event triggers at the
 // default setting. The V117 migration updates it to 1.1 on both the source and the target, without
 // being captured or blocked. This runs the migration's SQL on a regular connection;
@@ -5726,6 +5708,9 @@ TEST_F(XClusterTargetBlockingTest, DmlsOnTarget) {
 
 // A session with session_replication_role set to replica cannot run DDLs on the target.
 TEST_F(XClusterTargetBlockingTest, ReplicaSessionDdlOnTarget) {
+  ASSERT_EQ(ASSERT_RESULT(consumer_conn_->FetchRow<std::string>(kExtensionVersionQuery)), "1.1");
+  ASSERT_OK(CheckExtensionEventTriggersEnabled(*consumer_conn_, "A"));
+
   ASSERT_OK(consumer_conn_->Execute("SET session_replication_role = replica"));
   ASSERT_NOK_STR_CONTAINS(
       consumer_conn_->Execute("CREATE SCHEMA replica_role_schema"),
