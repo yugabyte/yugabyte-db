@@ -2544,6 +2544,15 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
               + " PA collection.",
           ConfDataType.IntegerType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Duration> aeonIngestKeyLifetime =
+      new ConfKeyInfo<>(
+          "yb.pa.aeon.ingest_key_lifetime",
+          ScopeType.GLOBAL,
+          "Aeon ingest key lifetime",
+          "How long the integration keys YBA mints for an Aeon integration stay valid. YBA replaces"
+              + " a key once half of this has passed.",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Boolean> skipPaMemoryValidation =
       new ConfKeyInfo<>(
           "yb.pa.skip_memory_validation",

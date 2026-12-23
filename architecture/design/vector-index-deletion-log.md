@@ -12,9 +12,7 @@ Status: in development, #37982. The feature lands in parts; each section below n
 | D | The write time of a vector in its payload | Done |
 | E | Hybrid time filter of the chunks, for snapshots and restores to a time | Done |
 | C | DocDB produces the deletions, after the fix of #36288 | Done |
-| F | Search decides candidates by their write and deletion times | Planned |
-
-Until F, a search still reads the row of every candidate once the tablet has a vector deletion, so the deletions take effect only in compactions.
+| F | Search decides candidates by their write and deletion times | Done |
 
 ## Motivation
 
@@ -26,7 +24,9 @@ The deletion log gives such an index the deletions of its vectors, so compaction
 
 Part C, done.
 
-`PgsqlWriteOperation::FillRemovedVectorId` reads the old vector id of a row a DELETE or UPDATE removes or replaces, and sends it in `delete_vector_ids` for every table. For a table with the reverse mapping the ids become mapping tombstones, as before. For a table without it they become mapping tombstones with nothing behind them, which regular compactions drop, and deletions in every vector index of the tablet without the reverse mapping (`VectorIndexesUpdater::DeleteVectors`): the list does not say which table or column the ids are from.
+`PgsqlWriteOperation::FillRemovedVectorId` reads the old vector id of a row a DELETE or UPDATE removes or replaces, and sends it in `delete_vector_ids` for every table. For a table with the reverse mapping the ids become mapping tombstones, as before. For a table without it they become deletions in every vector index of the tablet without the reverse mapping (`VectorIndexesUpdater::DeleteVectors`): the list does not say which table or column the ids are from.
+
+For the same reason the apply decides about the mapping tombstones for the whole tablet (`RaftGroupMetadata::MayHaveVectorReverseMapping`). It writes none once the tablet has tables with vectors and none of them has the reverse mapping. A table counts as one with vectors also when only its old schema packings have a vector column, since a replayed delete can be older than the drop of the column. A colocated tablet with both kinds of tables writes them for the vectors of both, and regular compactions drop the ones with no mapping behind them. The decision uses the tables of the applying tablet, so an xCluster target follows its own tables and not those of the source.
 
 A deletion is the pair (vector id, hybrid time): the vector is not visible at that time and later. The time is the one the row removal is stored at:
 
@@ -107,17 +107,17 @@ A search at a time below the cutoff of a past compaction would miss the vectors 
 
 ## Search
 
-Part D for the write time, done; F for the search, planned.
+Part D for the write time and F for the search, done.
 
 The payload of every vector of such an index stores, next to the ybctid, its write time W: the hybrid time at or after which its row is visible. It is the commit time or the batch hybrid time of the write, and the backfill time for a backfilled vector.
 
-`PgsqlVectorFilter` takes the deletions of the index (`DocVectorIndex::DeletionsLookup`) after reading the intents and before the search: an applied deletion is in the index before its intents are removed, and a compaction drops a deletion only together with its vector. Rows with intents are still decided by the intent row path. Any other candidate is visible at the read time R when W <= R and it has no deletion at or below R (`DecideByTimes`). A time is compared with the read limits as a row read would:
+`PgsqlVectorFilter` takes the deletions of the index (`DocVectorIndex::DeletionsLookup`) after reading the intents and before the search: an applied deletion is in the index before its intents are removed, and a compaction drops a deletion only together with its vector. Rows with intents are still decided by the intent row path. Any other candidate is visible at the read time R when W <= R and it has no deletion at or below R (`PgsqlVectorFilter::PayloadOnlyChecker`). A time is compared with the read limits as a row read would:
 
 - in (R, local limit]: the read restarts;
 - in (local limit, global limit]: the row is read. A row read restarts there for a transaction which wrote its intents at or below the local limit, and the payload has only the commit time;
 - above the global limit: the write or deletion is not visible.
 
-The row is also read when the request has a filter of its own, and for every candidate while `vector_index_no_deletions_skip_filter_check` is false. The vector deletion mark of the tablet does not make such a search set up row reads, but a tablet without the mark still searches with no filter at all, unless the table is colocated. `vector_index_filter_read_rows` counts the rows the filter reads.
+The row is also read when the request has a filter of its own, and for every candidate while `vector_index_no_deletions_skip_filter_check` is false. The vector deletion mark of the tablet does not make such a search set up row reads, but a tablet without the mark still searches with no filter at all, unless the table is colocated and not cached as having no table tombstone. `vector_index_filter_read_rows` counts the rows the filter reads.
 
 An in-place truncate of a colocated table, with `yb_enable_alter_table_rewrite` off, tombstones the table without vector deletions. So the search also rejects the vectors written at or below the table tombstone time, taken from the tombstone cache of the table, and reads the rows until that time is cached or while `enable_colocated_table_tombstone_cache` is off.
 
@@ -147,10 +147,11 @@ Of the design as a whole, once all parts land. Setting `vector_index_no_deletion
 
 - The delete list does not tell tables or columns apart, so an index without the reverse mapping also gets the deletions of the other vector columns of its table and, on a colocated tablet, of the other tables. They match none of its vectors, but take capacity of its mutable chunk, memory and space in its chunk files. The list needs scoping by table and column, through the intents and xCluster, before `vector_index_store_payload` is enabled by default.
 - Vector indexes with xCluster are not supported yet. On a target the deletions are at local hybrid times, while the rows and the write times keep the source hybrid times, so a search, and a restore to a time, compare times of different clocks.
-- An upsert, or the backfill insert of an online schema change, overwrites a row without reading it, so it deletes no vector.
+- An automatic mode xCluster target applies the rows of a colocated table before its CREATE TABLE replays (#41266). If the tablet already has only tables without the reverse mapping, but the new table has it, its deletions get no mapping tombstones, and the reverse mapping repair then restores the mappings of deleted vectors.
+- The backfill insert of an online schema change overwrites a row without reading it, so it deletes no vector. An upsert does too, but upsert mode is refused on a table with an index, except for #37994.
 - `yb-data-patcher` does not shift the write times and the deletion times.
-- A compaction drops the table tombstone of an in-place truncate of a colocated table, after which a search accepts the vectors of the truncated rows.
+- A compaction drops the table tombstone of an in-place truncate of a colocated table, after which a search accepts the vectors of the truncated rows (#41222).
 - Backfilled vectors carry the hybrid time of the index, which is above their rows, so a snapshot below it, of a tablet that added the index before the snapshot, filters them out. They are lost after a restore from it, and the index has to be rebuilt.
 - The vector index check does not apply the visibility rules of the search.
-- Vectors written before the write time was added have none, and a search accepts them without checking their deletions. During a rolling upgrade a replica on an older release records no deletions. Such indexes have to be recreated.
+- Vectors written before the write time was added have none, so a search reads their rows once the tablet has vector deletions, or on a colocated table not cached as having no table tombstone. During a rolling upgrade a replica on an older release records no deletions. Such indexes have to be recreated.
 - Older releases fail to open a YbHnsw file with deletions, footer flag `0x08`, ignore `hybrid_time_filter`, and fail to decode a payload with a write time beyond its ybctid. `vector_index_store_payload` is experimental and off by default, so no AutoFlag gates the formats; one is needed before the flag is enabled by default.

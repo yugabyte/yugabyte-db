@@ -106,7 +106,7 @@ TEST_P(YsqlMajorUpgradeStatsImportTest, ValidateStatsImported) {
   };
 
   ASSERT_OK(UpgradeClusterToMixedMode());
-  conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverPg15));
+  conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverNew));
 
   ASSERT_NO_FATALS(validate_stats());
 
@@ -151,7 +151,7 @@ TEST_P(YsqlMajorUpgradeStatsDontImportTest, ValidateNoStatsImport) {
   };
 
   ASSERT_OK(UpgradeClusterToMixedMode());
-  conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverPg15));
+  conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverNew));
 
   ASSERT_NO_FATALS(validate_stats_not_set());
 
