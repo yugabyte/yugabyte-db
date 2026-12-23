@@ -106,6 +106,44 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     return false;
   }
 
+  // Set only while withHelmNamingStyle or createPodInfoBothNamingStylesTask builds subtasks.
+  @Nullable private Boolean helmNamingStyleOverride;
+  private boolean podInfoBothNamingStyles;
+
+  /**
+   * Builds subtasks for a release of the given naming style, for a task that changes an old-style
+   * and a new-style release of the same universe. The task params carry that style meanwhile, so
+   * the builders name the release, namespace and resources for it. The executor subtasks also carry
+   * it, as they otherwise read the style when they run, from the task params or the universe.
+   */
+  protected void withHelmNamingStyle(boolean newNamingStyle, Runnable buildSubtasks) {
+    Boolean previousOverride = helmNamingStyleOverride;
+    boolean previousStyle = taskParams().useNewHelmNamingStyle;
+    helmNamingStyleOverride = newNamingStyle;
+    taskParams().useNewHelmNamingStyle = newNamingStyle;
+    try {
+      buildSubtasks.run();
+    } finally {
+      helmNamingStyleOverride = previousOverride;
+      taskParams().useNewHelmNamingStyle = previousStyle;
+    }
+  }
+
+  /**
+   * POD_INFO that lists the pods of both the old-style and the new-style release of each AZ in pi,
+   * for a task that runs both releases of the same universe at once.
+   */
+  protected void createPodInfoBothNamingStylesTask(
+      String universeName, PlacementInfo pi, boolean isReadOnlyCluster) {
+    podInfoBothNamingStyles = true;
+    try {
+      createSingleKubernetesExecutorTask(
+          universeName, KubernetesCommandExecutor.CommandType.POD_INFO, pi, isReadOnlyCluster);
+    } finally {
+      podInfoBothNamingStyles = false;
+    }
+  }
+
   protected TelemetryConfig getDesiredTelemetryConfig() {
     return OtelCollectorUtil.getPersistedTelemetryConfig(taskParams().getUniverseUUID());
   }
@@ -2523,6 +2561,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       boolean useNewHelmNamingStyle,
       UUID universeUUID) {
     KubernetesCommandExecutor.Params params = new KubernetesCommandExecutor.Params();
+    params.newNamingStyle = helmNamingStyleOverride;
     params.universeName = universeName;
     params.commandType = KubernetesCommandExecutor.CommandType.PAUSE_AZ;
     params.azCode = azCode;
@@ -2556,6 +2595,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       UUID universeUUID,
       UUID providerUUID) {
     KubernetesCommandExecutor.Params params = new KubernetesCommandExecutor.Params();
+    params.newNamingStyle = helmNamingStyleOverride;
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
     Provider provider = Provider.getOrBadRequest(providerUUID);
     params.universeName = universeName;
@@ -2629,6 +2669,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       boolean useNewHelmNamingStyle,
       UUID universeUUID) {
     KubernetesCommandExecutor.Params params = new KubernetesCommandExecutor.Params();
+    params.newNamingStyle = helmNamingStyleOverride;
     params.universeName = universeName;
     params.commandType = KubernetesCommandExecutor.CommandType.VOLUME_DELETE_SHELL_MODE_MASTER;
     params.serverType = serverType;
@@ -2834,6 +2875,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       boolean useNewTserverDeviceInfo,
       boolean waitForReady) {
     KubernetesCommandExecutor.Params params = new KubernetesCommandExecutor.Params();
+    params.newNamingStyle = helmNamingStyleOverride;
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
     Cluster primaryCluster = taskParams().getPrimaryCluster();
     if (primaryCluster == null) {
@@ -2947,6 +2989,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       boolean useNewTserverDeviceInfo,
       FullMoveParams fullMoveParams) {
     KubernetesCommandExecutor.Params params = new KubernetesCommandExecutor.Params();
+    params.newNamingStyle = helmNamingStyleOverride;
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
     params.providerUUID = providerUUID;
     params.commandType = CommandType.HELM_UPGRADE;
@@ -3453,6 +3496,8 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       UUID rootCAUUID,
       boolean useExistingServerCert) {
     KubernetesCommandExecutor.Params params = new KubernetesCommandExecutor.Params();
+    params.newNamingStyle = helmNamingStyleOverride;
+    params.podInfoBothNamingStyles = podInfoBothNamingStyles;
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
     Cluster primaryCluster = taskParams().getPrimaryCluster();
     if (primaryCluster == null) {
@@ -3614,6 +3659,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       YsqlMajorVersionUpgradeState ysqlMajorVersionUpgradeState,
       UUID rootCAUUID) {
     KubernetesCommandExecutor.Params params = new KubernetesCommandExecutor.Params();
+    params.newNamingStyle = helmNamingStyleOverride;
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
     Cluster primaryCluster = taskParams().getPrimaryCluster();
     if (primaryCluster == null) {
@@ -3746,6 +3792,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       boolean newMasterSpec,
       boolean waitForReady) {
     KubernetesCommandExecutor.Params params = new KubernetesCommandExecutor.Params();
+    params.newNamingStyle = helmNamingStyleOverride;
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
     Cluster primaryCluster = taskParams().getPrimaryCluster();
     if (primaryCluster == null) {

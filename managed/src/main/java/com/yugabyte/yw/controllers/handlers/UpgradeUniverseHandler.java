@@ -44,6 +44,7 @@ import com.yugabyte.yw.forms.FinalizeUpgradeParams;
 import com.yugabyte.yw.forms.GFlagsUpgradeParams;
 import com.yugabyte.yw.forms.KubernetesOverridesUpgradeParams;
 import com.yugabyte.yw.forms.KubernetesToggleImmutableYbcParams;
+import com.yugabyte.yw.forms.MigrateKubernetesNamingStyleParams;
 import com.yugabyte.yw.forms.ProvisionUniverseNodesParams;
 import com.yugabyte.yw.forms.ProxyConfigUpdateParams;
 import com.yugabyte.yw.forms.QueryLogConfigParams;
@@ -1330,6 +1331,17 @@ public class UpgradeUniverseHandler {
     return submitUpgradeTask(
         TaskType.KubernetesToggleImmutableYbc,
         CustomerTask.TaskType.KubernetesToggleImmutableYbc,
+        requestParams,
+        customer,
+        universe);
+  }
+
+  public UUID migrateKubernetesNamingStyle(
+      MigrateKubernetesNamingStyleParams requestParams, Customer customer, Universe universe) {
+    requestParams.verifyParams(universe, true);
+    return submitUpgradeTask(
+        TaskType.MigrateKubernetesNamingStyle,
+        CustomerTask.TaskType.MigrateKubernetesNamingStyle,
         requestParams,
         customer,
         universe);

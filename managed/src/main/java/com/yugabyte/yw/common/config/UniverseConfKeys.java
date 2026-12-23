@@ -1879,6 +1879,16 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
               + " StatefulSet to have all its pods ready before failing the task",
           ConfDataType.DurationType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Duration> k8sNamingStyleMigrationDnsWait =
+      new ConfKeyInfo<>(
+          "yb.kubernetes.naming_style_migration_dns_wait",
+          ScopeType.UNIVERSE,
+          "Kubernetes naming style migration DNS wait",
+          "How long a Helm naming style migration waits after a batch of new pods serves before it"
+              + " starts moving data off the old pods, so clients that cached the old pods'"
+              + " addresses look them up again",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Integer> rollingOpsWaitAfterEachPodMs =
       new ConfKeyInfo<>(
           "yb.kubernetes.operator.rolling_ops_wait_after_each_pod_ms",

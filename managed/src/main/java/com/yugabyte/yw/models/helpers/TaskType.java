@@ -778,6 +778,11 @@ public enum TaskType {
       CustomerTask.TaskType.KubernetesToggleImmutableYbc,
       CustomerTask.TargetType.Universe),
 
+  MigrateKubernetesNamingStyle(
+      com.yugabyte.yw.commissioner.tasks.MigrateKubernetesNamingStyle.class,
+      CustomerTask.TaskType.MigrateKubernetesNamingStyle,
+      CustomerTask.TargetType.Universe),
+
   OperatorImportUniverse(
       com.yugabyte.yw.commissioner.tasks.OperatorImportUniverse.class,
       CustomerTask.TaskType.OperatorImport,
@@ -1479,6 +1484,7 @@ public enum TaskType {
           .put(RebootUniverse, 33)
           .put(ResizeNode, 34)
           .put(RollbackResizeNode, 66)
+          .put(MigrateKubernetesNamingStyle, 67)
           .put(RestartUniverse, 35)
           .put(SoftwareUpgrade, 36)
           .put(SoftwareUpgradeYB, 36)

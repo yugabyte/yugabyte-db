@@ -27,6 +27,7 @@ import api.v2.models.UniverseCertRotateSpec;
 import api.v2.models.UniverseEditEncryptionInTransit;
 import api.v2.models.UniverseEditGFlags;
 import api.v2.models.UniverseEditKubernetesOverrides;
+import api.v2.models.UniverseKubernetesNamingStyleMigrationSpec;
 import api.v2.models.UniverseQueryLogsExport;
 import api.v2.models.UniverseResizeNodes;
 import api.v2.models.UniverseRestart;
@@ -61,6 +62,7 @@ import com.yugabyte.yw.forms.FinalizeUpgradeParams;
 import com.yugabyte.yw.forms.GFlagsUpgradeParams;
 import com.yugabyte.yw.forms.KubernetesOverridesUpgradeParams;
 import com.yugabyte.yw.forms.MetricsExportConfigParams;
+import com.yugabyte.yw.forms.MigrateKubernetesNamingStyleParams;
 import com.yugabyte.yw.forms.ProxyConfigUpdateParams;
 import com.yugabyte.yw.forms.QueryLogConfigParams;
 import com.yugabyte.yw.forms.ResizeNodeParams;
@@ -217,6 +219,20 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
 
     log.info("Started thirdparty software upgrade task {}", mapper.writeValueAsString(ybaTask));
     return ybaTask;
+  }
+
+  public YBATask migrateKubernetesNamingStyle(
+      Request request, UUID cUUID, UUID uniUUID, UniverseKubernetesNamingStyleMigrationSpec spec) {
+    Customer customer = Customer.getOrNotFound(cUUID);
+    Universe universe = Universe.getOrNotFound(uniUUID, cUUID);
+    MigrateKubernetesNamingStyleParams v1Params =
+        UniverseDefinitionTaskParamsMapper.INSTANCE.toMigrateKubernetesNamingStyleParams(
+            universe.getUniverseDetails(), request);
+    if (spec != null) {
+      v1Params.batchSize = spec.getBatchSize();
+    }
+    UUID taskUuid = v1Handler.migrateKubernetesNamingStyle(v1Params, customer, universe);
+    return new YBATask().taskUuid(taskUuid).resourceUuid(universe.getUniverseUUID());
   }
 
   public YBATask rollbackSoftwareUpgrade(
