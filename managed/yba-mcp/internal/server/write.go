@@ -125,7 +125,7 @@ func (s *Server) runWrite(ctx context.Context, req *mcp.CallToolRequest,
 		note = fmt.Sprintf("the write started as task %s; follow it with yba_get_task. ", id)
 	}
 	if warn != "" {
-		note += "the CLI warned: " + warn + " "
+		note += "the CLI also printed: " + warn + " "
 	}
 	return textResult(false, fitWrite(out, note, s.budget)), nil, nil
 }

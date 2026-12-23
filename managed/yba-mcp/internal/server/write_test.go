@@ -537,7 +537,7 @@ func TestRunWriteOutput(t *testing.T) {
 		`for i in $(seq 1 3000); do printf '{"n":%d},' $i; done; echo '{"n":0}]'`
 	cs := sessionWith(t, big, sessOpts{writes: true, client: a.opts()})
 	out, isErr := call(t, cs, "yba_run_write", awsCreate)
-	if isErr || !strings.Contains(out, "the CLI warned: warning: tag not applied") ||
+	if isErr || !strings.Contains(out, "the CLI also printed: warning: tag not applied") ||
 		!strings.Contains(out, "do not run the write again") ||
 		strings.Contains(out, "offset") || strings.Contains(out, "output_id") {
 		t.Errorf("big write output: %t\n%s", isErr, out[:min(len(out), 600)])
