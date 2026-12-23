@@ -14,7 +14,8 @@ import (
 const masked = "********"
 
 // secretFields are JSON field names, in lower case, whose values YBA returns unmasked
-// (PLAT-23899): the webhook token, the Slack, webhook and DR webhook URLs, and OTLP headers.
+// (PLAT-23899): the webhook token, the Slack, webhook and DR webhook URLs, OTLP headers, and a
+// kubeconfig sent without a name (yba provider kubernetes create --kubeconfig-file).
 // YBA before 2.29 also returns "token" (OTLP bearer, Splunk) unmasked (PLAT-20384).
 // Every string under such a field is masked, so a headers map or a URL list is covered too.
 var secretFields = map[string]bool{
@@ -23,6 +24,8 @@ var secretFields = map[string]bool{
 	"webhookurl":  true,
 	"webhookurls": true,
 	"headers":     true,
+	// Set at the provider, region or zone level.
+	"kubeconfigcontent": true,
 }
 
 // maskSecrets masks the values of secretFields anywhere in JSON output. Output that is not one
