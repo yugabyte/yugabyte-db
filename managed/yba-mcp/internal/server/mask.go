@@ -55,7 +55,7 @@ func maskSecrets(out string) (string, error) {
 		}
 		if err != nil {
 			return "", fmt.Errorf("the CLI output may hold a secret but is not JSON, so it " +
-				"is not shown; narrow the command or use fields")
+				"is not shown. Narrow it with filter flags (see yba_get_command_help).")
 		}
 		changed = walkMask(v, false) || changed
 		vals = append(vals, v)
@@ -66,7 +66,6 @@ func maskSecrets(out string) (string, error) {
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
 	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
 	for _, v := range vals {
 		if err := enc.Encode(v); err != nil {
 			return "", fmt.Errorf("masking the CLI output failed: %v", err)

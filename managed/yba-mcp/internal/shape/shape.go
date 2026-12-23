@@ -10,6 +10,7 @@ package shape
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -65,16 +66,38 @@ func Fit(out string, req Request) string {
 	return s
 }
 
+// decodeAll decodes out as JSON. Several top-level values, as a describe prints for several
+// matches, become one array, so fields and paging work on them.
+func decodeAll(out string) (any, bool) {
+	var vals []any
+	dec := json.NewDecoder(strings.NewReader(out))
+	dec.UseNumber()
+	for {
+		var v any
+		if err := dec.Decode(&v); err == io.EOF {
+			break
+		} else if err != nil {
+			return nil, false
+		}
+		vals = append(vals, v)
+	}
+	switch len(vals) {
+	case 0:
+		return nil, false
+	case 1:
+		return vals[0], true
+	}
+	return vals, true
+}
+
 // FitPage is Fit, and also reports whether the text asks the model to call again with its
 // output_id: a page with later pages, or an item over the budget.
 func FitPage(out string, req Request) (string, bool) {
 	if req.Budget < MinBudget {
 		req.Budget = MinBudget
 	}
-	var v any
-	dec := json.NewDecoder(strings.NewReader(out))
-	dec.UseNumber()
-	if err := dec.Decode(&v); err != nil || dec.More() {
+	v, ok := decodeAll(out)
+	if !ok {
 		if note := strings.TrimSpace(capNote(req.Note)); note != "" {
 			head := "[note: " + note + "]\n"
 			return head + cutText(out, req.Budget-len(head)), false

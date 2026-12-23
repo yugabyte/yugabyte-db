@@ -92,6 +92,16 @@ func TestFieldsGoThroughArrays(t *testing.T) {
 	}
 }
 
+// A describe that matches several objects prints one JSON value for each.
+func TestSeveralValuesAreOneArray(t *testing.T) {
+	out := Fit("{\"name\":\"a\",\"x\":1}\n{\"name\":\"b\",\"x\":2}\n",
+		Request{Budget: 40000, Fields: []string{"name"}})
+	if !strings.Contains(out, `"a"`) || !strings.Contains(out, `"b"`) ||
+		strings.Contains(out, `"x"`) {
+		t.Errorf("fields not applied to every value:\n%s", out)
+	}
+}
+
 func TestLimitAndOffsetPastEnd(t *testing.T) {
 	p := decodePage(t, Fit(items(10), Request{Offset: 2, Limit: 3, Budget: 40000}))
 	if p.Returned != 3 || p.NextOffset != 5 || !p.Truncated ||

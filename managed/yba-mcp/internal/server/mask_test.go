@@ -33,9 +33,9 @@ func TestMaskSecrets(t *testing.T) {
 			t.Errorf("%q is not masked:\n%s", secret, out)
 		}
 	}
-	for _, keep := range []string{`"tokenHeader": "Authorization"`, `"https://otel:4317"`,
-		"12345678901234567", `"Authorization": "********"`,
-		`"kubernetesStorageClass": "standard"`} {
+	for _, keep := range []string{`"tokenHeader":"Authorization"`, `"https://otel:4317"`,
+		"12345678901234567", `"Authorization":"********"`,
+		`"kubernetesStorageClass":"standard"`} {
 		if !strings.Contains(out, keep) {
 			t.Errorf("want %s in:\n%s", keep, out)
 		}
@@ -65,7 +65,7 @@ func TestMaskSecretsEveryValue(t *testing.T) {
 		t.Fatal(err)
 	}
 	if strings.Contains(out, "https://a/1") || strings.Contains(out, "Bearer t1") ||
-		!strings.Contains(out, `"name": "Hook"`) || !strings.Contains(out, `"name": "hook"`) {
+		!strings.Contains(out, `"name":"Hook"`) || !strings.Contains(out, `"name":"hook"`) {
 		t.Errorf("not masked in every value:\n%s", out)
 	}
 }
@@ -80,15 +80,20 @@ func TestMaskSecretsUnderscoreNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	if strings.Contains(out, "apiVersion: k1") || strings.Contains(out, "apiVersion: k2") ||
-		!strings.Contains(out, `"KUBECONFIG_PROVIDER": "gke"`) {
+		!strings.Contains(out, `"KUBECONFIG_PROVIDER":"gke"`) {
 		t.Errorf("KUBECONFIG_CONTENT is not masked:\n%s", out)
 	}
 }
 
 func TestMaskSecretsFailsClosed(t *testing.T) {
 	in := `{"name": "hook", "params": {"webhookUrl": "https://a/1"}} trailing text`
-	if out, err := maskSecrets(in); err == nil || strings.Contains(out, "https://a/1") {
-		t.Errorf("want an error and no secret, got %q (%v)", out, err)
+	out, err := maskSecrets(in)
+	if err == nil || strings.Contains(out, "https://a/1") {
+		t.Fatalf("want an error and no secret, got %q (%v)", out, err)
+	}
+	// fields is applied after masking, so it cannot clear this error.
+	if !strings.Contains(err.Error(), "filter flags") || strings.Contains(err.Error(), "fields") {
+		t.Errorf("the error must point only to filter flags: %v", err)
 	}
 }
 
