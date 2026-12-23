@@ -122,6 +122,14 @@ public enum PlatformMetrics {
   // Used for k8s universes only.
   CONTAINER_RESOURCE_REQUESTS_CPU_CORES(
       "Requested number of CPU cores for the db process", Unit.COUNT, false),
+  // Used for k8s universes only.
+  CONTAINER_RESOURCE_REQUESTS_MEMORY_BYTES(
+      "Requested memory for the db process, in bytes", Unit.COUNT, false),
+  // Used for k8s universes only.
+  CONTAINER_RESOURCE_LIMITS_MEMORY_BYTES(
+      "Memory limit for the db process, in bytes", Unit.COUNT, false),
+  UNIVERSE_MOUNT_POINT(
+      "Mount points the universe's disk metrics are for, as patterns", Unit.STATUS, false),
   UNIVERSE_NODE_CRON_STATUS("Cron jobs status on the node", Unit.STATUS),
   UNIVERSE_IS_SYSTEMD("Flag, indicating systemd universe", Unit.STATUS, false),
   UNIVERSE_NODE_EXPORTER_HTTPS_ALLOWED(
