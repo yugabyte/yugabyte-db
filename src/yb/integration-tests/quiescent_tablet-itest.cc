@@ -25,6 +25,8 @@
 
 #include "yb/fs/fs_manager.h"
 
+#include "yb/gutil/casts.h"
+
 #include "yb/integration-tests/mini_cluster.h"
 #include "yb/integration-tests/yb_table_test_base.h"
 
@@ -42,19 +44,25 @@
 
 #include "yb/util/async_util.h"
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/path_util.h"
+#include "yb/util/power_loss_env.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_thread_holder.h"
 
+DECLARE_bool(allow_encryption_at_rest);
 DECLARE_bool(enable_load_balancing);
 DECLARE_bool(enable_quiescent_tablets);
 DECLARE_bool(remote_bootstrap_from_leader_only);
 DECLARE_bool(TEST_assert_remote_bootstrap_happens_from_same_zone);
 DECLARE_bool(TEST_asyncrpc_finished_set_timedout);
 DECLARE_bool(TEST_check_broadcast_address);
+DECLARE_bool(TEST_disable_flush_on_shutdown);
 DECLARE_bool(TEST_simulate_abrupt_server_restart);
 DECLARE_double(leader_failure_max_missed_heartbeat_periods);
+DECLARE_int32(bytes_durable_wal_write_mb);
+DECLARE_int32(interval_durable_wal_write_ms);
 DECLARE_int32(quiescent_tablet_idle_sec);
 DECLARE_int32(replication_factor);
 
@@ -483,6 +491,182 @@ TEST_F(QuiescentTabletTest, RestartWithOverwrittenOps) {
   }
   for (size_t i = 1; i != dumps.size(); ++i) {
     ASSERT_EQ(dumps[i], dumps[0]) << "Replica " << i;
+  }
+}
+
+class QuiescentTabletPowerLossTest : public QuiescentTabletTest {
+ protected:
+  void SetUp() override {
+    auto env = std::make_unique<PowerLossEnv>();
+    power_loss_env_ = env.get();
+    ts_env_ = std::move(env);
+    QuiescentTabletTest::SetUp();
+  }
+
+  void BeforeStartCluster() override {
+    // Otherwise tablets use an encrypted env that bypasses ts_env_.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_allow_encryption_at_rest) = false;
+    // Fsync WAL only when forced to: segment allocation, rollover or close.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_interval_durable_wal_write_ms) = 3600 * 1000;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_bytes_durable_wal_write_mb) = 1024;
+    // Long enough for the leader to lose power before its own idle check.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_quiescent_tablet_idle_sec) = kIdleSec;
+  }
+
+  // MiniCluster::Start sets the replication factor from the number of tablet servers.
+  void BeforeCreateTable() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_replication_factor) = narrow_cast<int>(num_tablet_servers());
+  }
+
+  size_t num_tablet_servers() override {
+    return 2;
+  }
+
+  int num_tablets() override {
+    return 1;
+  }
+
+  static PowerLossEnv::PathFilter WalSegmentFilter(const std::string& wal_dir) {
+    return [wal_dir](const std::string& path) {
+      return DirName(path) == wal_dir && FsManager::IsWalSegmentFileName(BaseName(path));
+    };
+  }
+
+  // Shuts ts down as a power loss would: the WAL segments in wal_dir lose their unsynced data.
+  void LosePower(tserver::MiniTabletServer* ts, const std::string& wal_dir) {
+    // Otherwise the server keeps its last writes and the scenario is not exercised.
+    ASSERT_GT(power_loss_env_->UnsyncedBytes(WalSegmentFilter(wal_dir)), 0U);
+    // Neither a shutdown flush nor the WAL close syncs the WAL.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_flush_on_shutdown) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_simulate_abrupt_server_restart) = true;
+    ts->Shutdown();
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_simulate_abrupt_server_restart) = false;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_flush_on_shutdown) = false;
+    ASSERT_OK(power_loss_env_->DropUnsyncedData(WalSegmentFilter(wal_dir)));
+  }
+
+  // Once peer commits op_id, only the durability of op_id on all replicas can keep it out of the
+  // quiescent mode.
+  void WaitCommitted(const tablet::TabletPeerPtr& peer, const OpId& op_id) {
+    auto consensus = ASSERT_RESULT(peer->GetRaftConsensus());
+    ASSERT_OK(LoggedWaitFor(
+        [&consensus, op_id] { return consensus->GetLastCommittedOpId() == op_id; },
+        10s * kTimeMultiplier, "Committed last op"));
+  }
+
+  static constexpr int kIdleSec = 5 * kTimeMultiplier;
+
+  PowerLossEnv* power_loss_env_ = nullptr;
+};
+
+// The leader of a tablet with 2 replicas loses power before it fsyncs its last write, and stays
+// down while the follower could go quiescent. Once the leader is back, the follower must give it
+// that write, so the tablet becomes available again with all acknowledged rows.
+// https://github.com/yugabyte/yugabyte-db/issues/40470
+TEST_F(QuiescentTabletPowerLossTest, LeaderLosesUnsyncedWrite) {
+  constexpr int kNumRows = 10;
+  ASSERT_NO_FATALS(WriteRows(0, kNumRows));
+
+  const auto tablet_id = TablePeers().front()->tablet_id();
+  size_t leader_idx = 0;
+  auto* leader_ts = GetLeaderForTablet(mini_cluster(), tablet_id, &leader_idx);
+  ASSERT_NE(leader_ts, nullptr);
+  auto leader = ASSERT_RESULT(leader_ts->server()->tablet_manager()->GetTablet(tablet_id));
+  const auto last_op_id = ASSERT_RESULT(leader->GetRaftConsensus())->GetLastReceivedOpId();
+  const auto leader_wal_dir = leader->log()->wal_dir();
+  leader.reset();
+
+  auto* follower_ts = mini_cluster()->mini_tablet_server(1 - leader_idx);
+  auto follower = ASSERT_RESULT(follower_ts->server()->tablet_manager()->GetTablet(tablet_id));
+  ASSERT_NO_FATALS(WaitCommitted(follower, last_op_id));
+  ASSERT_NO_FATALS(LosePower(leader_ts, leader_wal_dir));
+
+  // Gives the follower time to go quiescent while the leader is down.
+  auto follower_quiescent = WaitFor(
+      [&follower] { return follower->IsQuiescent(); }, 3s * kIdleSec, "Follower quiescent");
+  LOG(INFO) << "Follower quiescent while the leader is down: " << follower_quiescent;
+  follower.reset();
+
+  ASSERT_OK(leader_ts->Start());
+  ASSERT_OK(LoggedWaitFor(
+      [this, &tablet_id]() -> Result<bool> {
+        auto leader = GetLeaderPeerForTablet(mini_cluster(), tablet_id);
+        if (!leader.ok()) {
+          return false;
+        }
+        return VERIFY_RESULT((*leader)->GetRaftConsensus())->GetLeaderState().ok();
+      },
+      30s * kTimeMultiplier, "Leader ready"));
+  ASSERT_NO_FATALS(CheckRows(kNumRows));
+  ASSERT_NO_FATALS(WriteRows(kNumRows, kNumRows + 1));
+  ASSERT_NO_FATALS(CheckRows(kNumRows + 1));
+}
+
+class QuiescentTabletPowerLossRf3Test : public QuiescentTabletPowerLossTest {
+ protected:
+  size_t num_tablet_servers() override {
+    return 3;
+  }
+};
+
+// Both followers of a tablet with 3 replicas lose power before they fsync the last writes, while
+// the leader could go quiescent. Once they are back, the leader must give them those writes, and
+// every replica must end up with the same data, also after a follower becomes the leader.
+TEST_F(QuiescentTabletPowerLossRf3Test, FollowersLoseUnsyncedWrites) {
+  constexpr int kNumRows = 10;
+  ASSERT_NO_FATALS(WriteRows(0, kNumRows));
+
+  const auto tablet_id = TablePeers().front()->tablet_id();
+  auto leader = ASSERT_RESULT(GetLeaderPeerForTablet(mini_cluster(), tablet_id));
+  const auto last_op_id = ASSERT_RESULT(leader->GetRaftConsensus())->GetLastReceivedOpId();
+
+  std::vector<std::pair<tserver::MiniTabletServer*, std::string>> followers;
+  for (size_t i = 0; i != mini_cluster()->num_tablet_servers(); ++i) {
+    auto* ts = mini_cluster()->mini_tablet_server(i);
+    if (ts->server()->permanent_uuid() == leader->permanent_uuid()) {
+      continue;
+    }
+    auto peer = ASSERT_RESULT(ts->server()->tablet_manager()->GetTablet(tablet_id));
+    ASSERT_NO_FATALS(WaitCommitted(peer, last_op_id));
+    followers.emplace_back(ts, peer->log()->wal_dir());
+  }
+  ASSERT_EQ(followers.size(), 2);
+  for (const auto& [ts, wal_dir] : followers) {
+    ASSERT_NO_FATALS(LosePower(ts, wal_dir));
+  }
+
+  // Gives the leader time to go quiescent while the followers are down.
+  auto leader_quiescent = WaitFor(
+      [&leader] { return leader->IsQuiescent(); }, 3s * kIdleSec, "Leader quiescent");
+  LOG(INFO) << "Leader quiescent while the followers are down: " << leader_quiescent;
+
+  // One at a time, so the followers cannot elect a leader that lacks the acknowledged writes.
+  for (const auto& [ts, wal_dir] : followers) {
+    ASSERT_OK(ts->Start());
+    ASSERT_OK(WaitForTableLeaders(
+        mini_cluster(), table_->id(), 30s * kTimeMultiplier, RequireLeaderIsReady::kTrue));
+    ASSERT_NO_FATALS(CheckRows(kNumRows));
+  }
+  ASSERT_NO_FATALS(WriteRows(kNumRows, 2 * kNumRows));
+
+  const auto new_leader_uuid = followers.front().first->server()->permanent_uuid();
+  ASSERT_OK(TransferLeadership(mini_cluster(), tablet_id, new_leader_uuid));
+  ASSERT_NO_FATALS(WriteRows(2 * kNumRows, 3 * kNumRows));
+  ASSERT_NO_FATALS(CheckRows(3 * kNumRows));
+
+  leader = ASSERT_RESULT(GetLeaderPeerForTablet(mini_cluster(), tablet_id));
+  ASSERT_EQ(leader->permanent_uuid(), new_leader_uuid);
+  const auto final_op_id = ASSERT_RESULT(leader->GetRaftConsensus())->GetLastReceivedOpId();
+  const auto leader_dump = ASSERT_RESULT(leader->shared_tablet())->TEST_DocDBDumpStr();
+  for (const auto& peer : TablePeers()) {
+    ASSERT_NO_FATALS(WaitCommitted(peer, final_op_id));
+    ASSERT_OK(LoggedWaitFor(
+        [&peer, final_op_id]() -> Result<bool> {
+          return VERIFY_RESULT(peer->GetRaftConsensus())->GetLastAppliedOpId() >= final_op_id;
+        },
+        10s * kTimeMultiplier, "Applied last op"));
+    ASSERT_EQ(ASSERT_RESULT(peer->shared_tablet())->TEST_DocDBDumpStr(), leader_dump)
+        << peer->LogPrefix();
   }
 }
 

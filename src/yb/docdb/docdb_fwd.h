@@ -48,6 +48,7 @@ class DocPgsqlScanSpec;
 class DocQLScanSpec;
 class DocRowwiseIterator;
 class DocVectorIndex;
+class DocVectorIndexInsertBatch;
 class DocWriteBatch;
 class HistoryRetentionPolicy;
 class IntentAwareIterator;
@@ -74,7 +75,6 @@ class YQLStorageIf;
 struct ApplyTransactionState;
 struct DocDB;
 struct DocReadContext;
-struct DocVectorIndexInsertEntry;
 struct DocVectorIndexSearchResult;
 struct DocVectorIndexSearchResultEntry;
 struct FetchedEntry;
@@ -93,6 +93,8 @@ using DocReadContextPtr = std::shared_ptr<const DocReadContext>;
 using DocRowwiseIteratorPtr = std::unique_ptr<DocRowwiseIterator>;
 using IntentAwareIteratorPtr = std::unique_ptr<IntentAwareIterator>;
 using IntentAwareIteratorBoundsScopePtr = std::unique_ptr<IntentAwareIteratorBoundsScope>;
+// Keys of the rows with intents visible at a read time, in key order.
+using IntentRowKeys = std::vector<std::string>;
 // The bounds scope restores the iterator's previous bounds from its destructor, so it must be torn
 // down while the iterator is still alive. This cannot be a std::tuple: the order in which a tuple
 // destroys its elements is unspecified, and libstdc++ and libc++ pick opposite directions, so a
@@ -120,7 +122,7 @@ using IndexRequests = std::vector<std::pair<const qlexpr::IndexInfo*, QLWriteReq
 using DocVectorIndexPtr = std::shared_ptr<DocVectorIndex>;
 using DocVectorIndexes = std::vector<DocVectorIndexPtr>;
 using DocVectorIndexesPtr = std::shared_ptr<DocVectorIndexes>;
-using DocVectorIndexInsertEntries = std::vector<DocVectorIndexInsertEntry>;
+using DocVectorIndexInsertBatchPtr = std::unique_ptr<DocVectorIndexInsertBatch>;
 
 YB_STRONGLY_TYPED_BOOL(AvoidUselessNextInsteadOfSeek);
 YB_STRONGLY_TYPED_BOOL(AllowVariableBloomFilter);

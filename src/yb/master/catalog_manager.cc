@@ -104,6 +104,7 @@
 #include "yb/consensus/metadata.pb.h"
 #include "yb/consensus/opid_util.h"
 #include "yb/consensus/quorum_util.h"
+#include "yb/consensus/raft_consensus.h"
 
 #include "yb/dockv/doc_key.h"
 #include "yb/dockv/partition.h"
@@ -670,12 +671,12 @@ DEFINE_RUNTIME_bool(vector_index_store_payload, false,
     "Whether newly created tables and vector indexes replace the vector reverse mapping "
     "with a payload attached to every vector in the index chunks. The payload carries the ybctid, "
     "so search resolves rows without the reverse mapping, and such a table writes no reverse "
-    "mapping entries at all, neither on insert nor on delete. The value is fixed for a table and "
+    "mapping entries, only the tombstones of deleted vectors. The value is fixed for a table and "
     "for an index when it is created, and indexes of a table that writes no reverse mapping always "
     "store the payload. Creating an index that stores the payload fails on a table that writes the "
-    "reverse mapping without owning it, see enable_table_owned_vector_reverse_mapping. Disabled by "
-    "default, because deleted vectors are not removed yet from the indexes of a table that writes "
-    "no reverse mapping.");
+    "reverse mapping without owning it, see enable_table_owned_vector_reverse_mapping. "
+    "Experimental and disabled by default: deleted vectors have known gaps, e.g. with xCluster, "
+    "and an older release fails to open the vector indexes of such a table.");
 
 DEFINE_RUNTIME_uint32(vector_index_tenant_hash_group_and_range_components, 0,
     "Temporary, until the tenant of a vector index can be specified when the index is created, "
@@ -1193,7 +1194,7 @@ CatalogManager::~CatalogManager() {
 Status CatalogManager::Init() {
   {
     std::lock_guard l(state_lock_);
-    CHECK_EQ(kConstructed, state_);
+    CHECK_EQ(kConstructed, state_.load());
     state_ = kStarting;
   }
 
@@ -1245,7 +1246,7 @@ Status CatalogManager::Init() {
 
   {
     std::lock_guard l(state_lock_);
-    CHECK_EQ(kStarting, state_);
+    CHECK_EQ(kStarting, state_.load());
     state_ = kRunning;
   }
 
@@ -2401,7 +2402,7 @@ Status CatalogManager::CheckIsLeaderAndReady() const {
     std::lock_guard l(state_lock_);
     if (PREDICT_FALSE(state_ != kRunning)) {
       return STATUS_FORMAT(ServiceUnavailable,
-          "Catalog manager is shutting down. State: $0", state_);
+          "Catalog manager is shutting down. State: $0", state_.load());
     }
   }
 
@@ -2425,6 +2426,40 @@ Status CatalogManager::CheckIsLeaderAndReady() const {
           "Leader not yet ready to serve requests: ready term $0 vs cstate term $1",
           leader_ready_term, cstate.current_term());
     }
+  }
+  return Status::OK();
+}
+
+Status CatalogManager::CheckLeaderRoleAndReadyTerm() const {
+  // REQUIRES_SHARED on the declaration checks only that the leader lock is held, not that it
+  // passed.
+  AssertLeaderLockAcquiredForReading();
+  const auto state = GetStateLockFree();
+  if (PREDICT_FALSE(state != kRunning)) {
+    return STATUS_FORMAT(ServiceUnavailable,
+        "Catalog manager is shutting down. State: $0", state);
+  }
+
+  if (master_->opts().IsShellMode()) {
+    return STATUS_FORMAT(IllegalState,
+        "Catalog manager of $0 is in shell mode, not the leader", master_->fs_manager()->uuid());
+  }
+  auto tablet_peer = sys_catalog_->tablet_peer();
+  SCHECK(tablet_peer, IllegalState, "Node $0 peer not initialized.",
+         master_->fs_manager()->uuid());
+  // CheckIsLeaderAndReady compares the leader of the committed config with this master. Here the
+  // role comes from the active config, without the Raft state lock.
+  const auto [role, term] = VERIFY_RESULT(tablet_peer->GetRaftConsensus())->GetRoleAndTerm();
+  if (PREDICT_FALSE(role != PeerRole::LEADER)) {
+    return STATUS_FORMAT(
+        IllegalState, "Not the leader. Role: $0, term: $1", PeerRole_Name(role), term);
+  }
+
+  auto leader_ready_term = leader_ready_term_.load();
+  if (PREDICT_FALSE(leader_ready_term != term)) {
+    return STATUS_FORMAT(ServiceUnavailable,
+        "Leader not yet ready to serve requests: ready term $0 vs current term $1",
+        leader_ready_term, term);
   }
   return Status::OK();
 }
@@ -6246,10 +6281,12 @@ Status CatalogManager::GetPlacementLocalTransactionStatusTablets(
   return Status::OK();
 }
 
+// NO_THREAD_SAFETY_ANALYSIS: the analysis cannot follow the leader lock through the conditional
+// lock.Unlock() calls before a retry of the loop.
 Status CatalogManager::GetTransactionStatusTablets(
     const GetTransactionStatusTabletsRequestPB* req,
     GetTransactionStatusTabletsResponsePB* resp,
-    rpc::RpcContext *rpc) {
+    rpc::RpcContext *rpc) NO_THREAD_SAFETY_ANALYSIS {
   for (;;) {
     SCOPED_LEADER_SHARED_LOCK(lock, this);
     auto global_txn_table = VERIFY_RESULT(GetGlobalTransactionStatusTable());
@@ -13534,8 +13571,8 @@ Status CatalogManager::SendCreateTabletRequests(
   return Status::OK();
 }
 
-// If responses have been received from sufficient replicas (including hinted leader),
-// pick proposed leader and start election.
+// If a majority of the voters have reported a running replica, pick proposed leader and start
+// election. For an initial election the proposed leader need not have reported yet.
 void CatalogManager::StartElectionIfReady(
     const consensus::ConsensusStatePB& cstate, const LeaderEpoch& epoch,
     const TabletInfoPtr& tablet) {
@@ -13565,32 +13602,65 @@ void CatalogManager::StartElectionIfReady(
     return;
   }
 
-  ReplicationInfoPB replication_info;
   BlacklistSet leader_blacklist;
   {
     auto l = ClusterConfig()->LockForRead();
-    replication_info = l->pb.replication_info();
     leader_blacklist = ToBlacklistSet(GetBlacklist(l->pb, /* blacklist_leader */ true));
   }
 
-  // Find tservers that can be leaders for a tablet.
-  TSDescriptorVector ts_descs = GetAllLiveNotBlacklistedTServers();
+  // The preferred zones are the table's own, as for the load balancer: a tablespace's
+  // leader_preference replaces the cluster's preferred zones, and a transaction status table has
+  // no preferred zones unless transaction_tables_use_preferred_zones is set.
+  const auto& table = tablet->table();
+  std::vector<AffinitizedZonesSet> affinitized_zones;
+  if (table->GetTableType() != TRANSACTION_STATUS_TABLE_TYPE ||
+      FLAGS_transaction_tables_use_preferred_zones) {
+    CatalogManagerUtil::GetAllAffinitizedZones(
+        GetTableReplicationInfoWithDefault(table), &affinitized_zones);
+  }
 
-  std::vector<std::string> possible_leaders;
-  for (const auto& replica : *replicas) {
-    // Start hinted election only on running replicas if it's not initial election (create table).
-    if (!initial_election && (replica.second.member_type != PeerMemberType::VOTER ||
-        replica.second.state != RaftGroupStatePB::RUNNING)) {
+  // Get the leader priority of every voter of the Raft config that can get the hint. A lower value
+  // is a higher priority.
+  // - Initial election (a tablet of a new table): every voter that can be a leader, whether or not
+  //   its replica has reported yet.
+  // - Non-initial election (mostly a split child tablet): only the voters whose replica is RUNNING.
+  //   The tablet has no leader yet, so a running voter of a lower priority gets the hint now
+  //   instead of waiting for a higher priority one. The load balancer can move the leader
+  //   afterwards.
+  TSDescriptorVector ts_descs = GetAllLiveNotBlacklistedTServers();
+  std::unordered_map<TabletServerId, size_t> voter_priorities;
+  size_t best_priority = std::numeric_limits<size_t>::max();
+  for (const auto& peer : cstate.config().peers()) {
+    if (peer.member_type() != PeerMemberType::VOTER) {
       continue;
     }
+    if (!initial_election) {
+      // Start hinted election only on running replicas if it's not initial election (create table).
+      auto it = replicas->find(peer.permanent_uuid());
+      if (it == replicas->end() || it->second.member_type != PeerMemberType::VOTER ||
+          it->second.state != RaftGroupStatePB::RUNNING) {
+        continue;
+      }
+    }
     for (const auto& ts_desc : ts_descs) {
-      if (ts_desc->permanent_uuid() == replica.first) {
-        if (ts_desc->IsAcceptingLeaderLoad(replication_info) &&
-            !ts_desc->IsBlacklisted(leader_blacklist)) {
-          possible_leaders.push_back(replica.first);
+      if (ts_desc->permanent_uuid() == peer.permanent_uuid()) {
+        if (!ts_desc->IsBlacklisted(leader_blacklist)) {
+          const size_t priority =
+              CatalogManagerUtil::GetLeaderAffinityPriority(*ts_desc, affinitized_zones);
+          voter_priorities.emplace(peer.permanent_uuid(), priority);
+          best_priority = std::min(best_priority, priority);
         }
         break;
       }
+    }
+  }
+
+  // Candidates are the voters of the best priority. When no voter is in a preferred zone, all
+  // voters tie and any of them is a candidate.
+  std::vector<std::string> possible_leaders;
+  for (const auto& [ts_uuid, priority] : voter_priorities) {
+    if (priority == best_priority) {
+      possible_leaders.push_back(ts_uuid);
     }
   }
 
@@ -13630,7 +13700,8 @@ void CatalogManager::StartElectionIfReady(
   // from the list of possible leaders. This can happen when:
   //   1) The 'protege' is unconfigured (e.g. unset/empty).
   //   2) The 'protege' corresponds to a tserver that is no longer serving a replica.
-  //   3) The 'protege' corresponds to a tserver that is not accepting leader load.
+  //   3) The 'protege' corresponds to a tserver that is leader blacklisted, or that is in a less
+  //      preferred zone than another voter of the tablet.
   if (std::count(possible_leaders.begin(), possible_leaders.end(), protege) == 0) {
     protege = RandomElement(possible_leaders);
   }
@@ -14052,6 +14123,12 @@ Status CatalogManager::GetCurrentConfig(consensus::ConsensusStatePB* cpb) const 
   *cpb = consensus->ConsensusState(CONSENSUS_CONFIG_COMMITTED);
 
   return Status::OK();
+}
+
+Result<int64_t> CatalogManager::GetCommittedConfigIndex() const {
+  auto tablet_peer = sys_catalog_->tablet_peer();
+  SCHECK(tablet_peer, IllegalState, "Node $0 peer not initialized.", master_->fs_manager()->uuid());
+  return VERIFY_RESULT(tablet_peer->GetRaftConsensus())->GetCachedCommittedConfigOpIndex();
 }
 
 Status CatalogManager::DumpState(std::ostream* out, bool on_disk_dump) const {
