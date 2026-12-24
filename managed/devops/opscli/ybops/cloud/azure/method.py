@@ -138,6 +138,16 @@ class AzureCreateRootVolumesMethod(CreateRootVolumesMethod):
             raise YBOpsRuntimeError(
                 "Could not find Azure VM {} created for the master volume.".format(
                     args.search_pattern))
+        try:
+            self.wait_for_master_instance_boot(args, host_info)
+        except Exception:
+            # The OS disk would have no usable key, so delete it with the VM.
+            try:
+                self.delete_instance(args, host_info["node_uuid"], False)
+            except Exception as cleanup_error:
+                logging.warning("Could not clean up Azure VM {}. Failed with error {}."
+                                .format(args.search_pattern, cleanup_error))
+            raise
         self.delete_instance(args, host_info["node_uuid"], True)
         return host_info["root_volume"]
 
