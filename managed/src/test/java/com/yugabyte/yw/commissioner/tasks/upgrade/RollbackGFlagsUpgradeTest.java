@@ -944,10 +944,25 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
   /** The forward task shares the check when yb.task.verify_gflags_on_node is on. */
   @Test
   public void testRetryOfForwardUpgradeRestartsProcessStillRunningADroppedFlag() throws Exception {
+    verifyForwardRetryRestartsProcessesStillRunningADroppedFlag(
+        UpgradeOption.ROLLING_UPGRADE, 1 /* confsRewritten */);
+  }
+
+  /** Every server.conf is already on the target, so only the running flags show what is left. */
+  @Test
+  public void testRetryOfNonRollingForwardUpgradeRestartsEveryProcessStillRunningADroppedFlag()
+      throws Exception {
+    verifyForwardRetryRestartsProcessesStillRunningADroppedFlag(
+        UpgradeOption.NON_ROLLING_UPGRADE, universe().getTServers().size());
+  }
+
+  private void verifyForwardRetryRestartsProcessesStillRunningADroppedFlag(
+      UpgradeOption upgradeOption, int confsRewritten) throws Exception {
     startFakeServers();
     upgradeFakeServers(ADDED_TSERVER_FLAG);
     factory.globalRuntimeConf().setValue("yb.task.verify_gflags_on_node", "true");
     GFlagsUpgradeParams params = paramsWithPrimaryFlags(FAKE_SERVER_FLAGS);
+    params.upgradeOption = upgradeOption;
     params.setUniverseUUID(defaultUniverse.getUniverseUUID());
     params.expectedUniverseVersion = universe().getVersion();
     params.creatingUser = defaultUser;
@@ -957,10 +972,18 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
             TaskType.AnsibleClusterServerCtl,
             new RollbackSubmission(
                 TaskType.GFlagsUpgrade, params, CustomerTask.TaskType.GFlagsUpgrade));
-    assertEquals(universe().getTServers().size(), fakeServers.runningWith("added_tserver").size());
+    Set<String> tservers = fakeServers.runningWith("added_tserver");
+    assertEquals(universe().getTServers().size(), tservers.size());
+    assertEquals(
+        confsRewritten,
+        tservers.stream()
+            .filter(server -> !fakeServers.serverConfs.get(server).containsKey("added_tserver"))
+            .count());
+    assertEquals(Collections.emptySet(), fakeServers.stopped);
 
     assertEquals(Success, retry(aborted).getTaskState());
     assertEquals(Collections.emptySet(), fakeServers.runningWith("added_tserver"));
+    assertEquals(tservers, fakeServers.stopped);
   }
 
   /** The node appends default_memory_limit_to_ram_ratio; the tablet count is the user's own. */
