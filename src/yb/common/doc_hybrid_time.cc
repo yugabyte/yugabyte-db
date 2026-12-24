@@ -271,14 +271,22 @@ void EncodedDocHybridTime::Reset() {
 }
 
 std::string EncodedDocHybridTime::ToString() const {
+  return EncodedDocHybridTimeRef(*this).ToString();
+}
+
+Result<DocHybridTime> EncodedDocHybridTime::Decode() const {
+  return EncodedDocHybridTimeRef(*this).Decode();
+}
+
+Result<DocHybridTime> EncodedDocHybridTimeRef::Decode() const {
+  return DocHybridTime::FullyDecodeFrom(AsSlice());
+}
+
+std::string EncodedDocHybridTimeRef::ToString() const {
   if (empty()) {
     return "<EMPTY>";
   }
   return DocHybridTime::FullyDecodeFrom(AsSlice()).ToString();
-}
-
-Result<DocHybridTime> EncodedDocHybridTime::Decode() const {
-  return DocHybridTime::FullyDecodeFrom(AsSlice());
 }
 
 void EncodedDocHybridTime::MakeAtLeast(const EncodedDocHybridTime& rhs) {
