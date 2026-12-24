@@ -92,6 +92,9 @@ DEFINE_test_flag(bool, invalidate_last_change_metadata_op, false,
 DEFINE_test_flag(bool, skip_metadata_backfill_done, false,
     "Used in tests to skip triggering of RaftGroupMetadata::OnBackfillDone().");
 
+DEFINE_test_flag(bool, skip_metadata_non_concurrent_index_done, false,
+    "Used in tests to skip triggering of RaftGroupMetadata::OnNonConcurrentIndexDone().");
+
 // Forces RaftGroupMetadata::IsLazySuperblockFlushEnabled() to return true for ALL tablets in
 // this process, bypassing the usual gating on colocated() / IsSysCatalog() / etc.
 //
@@ -330,6 +333,7 @@ TableInfo::~TableInfo() = default;
 void TableInfo::CompleteInit() {
   if (IsVectorIndex()) {
     doc_read_context->vector_idx_options = index_info->vector_idx_options();
+    LOG_IF(DFATAL, !index_info->birth_time()) << "Vector index without birth time: " << ToString();
   }
 
   if (!index_info || !index_info->is_unique()) {
@@ -377,7 +381,7 @@ Status TableInfo::DoLoadFromPB(Primary primary, const TableInfoPB& pb) {
 
   RETURN_NOT_OK(doc_read_context->LoadFromPB(pb));
   if (pb.has_index_info()) {
-    index_info.reset(new IndexInfo(pb.index_info()));
+    index_info.reset(new IndexInfo(pb.index_info(), hybrid_time));
   }
   index_map->FromPB(pb.indexes());
   schema_version = pb.schema_version();
@@ -725,7 +729,7 @@ Status RestoreVectorIndexOptions(TableInfo* target, const TableInfoPB& snapshot_
   IndexInfoPB index_info_pb;
   target->index_info->ToPB(&index_info_pb);
   *index_info_pb.mutable_vector_idx_options() = source_options;
-  target->index_info = std::make_unique<qlexpr::IndexInfo>(index_info_pb);
+  target->index_info = std::make_unique<qlexpr::IndexInfo>(index_info_pb, target->hybrid_time);
   target->doc_read_context->vector_idx_options = source_options;
   return Status::OK();
 }
@@ -1320,8 +1324,8 @@ Status RaftGroupMetadata::DeleteSuperBlock() {
                "Call DeleteTabletData(TABLET_DATA_DELETED) first. "
                "Tablet data state: $1 ($2)",
                raft_group_id_,
-               TabletDataState_Name(tablet_data_state_),
-               tablet_data_state_));
+               TabletDataState_Name(tablet_data_state_.load()),
+               tablet_data_state_.load()));
   }
 
   string path = VERIFY_RESULT(FilePath());
@@ -1418,6 +1422,7 @@ Status RaftGroupMetadata::LoadFromSuperBlock(const RaftGroupReplicaSuperBlockPB&
     primary_table_id_ = superblock.primary_table_id();
     colocated_ = superblock.colocated();
 
+    may_have_vector_reverse_mapping_.reset();
     RETURN_NOT_OK(kv_store_.LoadFromPB(
         log_prefix_, superblock.kv_store(), primary_table_id_, local_superblock));
 
@@ -1599,6 +1604,7 @@ Status RaftGroupMetadata::MergeWithRestored(
   RETURN_NOT_OK(ReadSuperBlockFromDisk(&snapshot_superblock, path));
   LOG_WITH_FUNC(INFO) << "Snapshot superblock: " << AsString(snapshot_superblock);
   std::lock_guard lock(data_mutex_);
+  may_have_vector_reverse_mapping_.reset();
   return kv_store_.MergeWithRestored(
       snapshot_superblock.kv_store(), primary_table_id_, colocated_, overwrite);
 }
@@ -1752,6 +1758,7 @@ void RaftGroupMetadata::SetSchemaUnlocked(const Schema& schema,
                       << " to \n" << AsString(new_table_info);
   auto old_index_map = it->second->index_map;
   it->second.swap(new_table_info);
+  may_have_vector_reverse_mapping_.reset();
   UpdateVectorIndexDeactivationUnlocked(*old_index_map, index_map, hybrid_time);
   // Update op id if it is a change metadata operation.
   // We don't update if the passed op id is invalid. Cases when this will happen:
@@ -1826,6 +1833,7 @@ void RaftGroupMetadata::InsertPackedSchemaForXClusterTarget(
       *temp_table_info, (*table_info_ptr)->schema(), index_map, dropped_cols, version);
 
   table_info_ptr->swap(new_table_info);
+  may_have_vector_reverse_mapping_.reset();
 
   // Also update the colocation map if needed.
   if (target_table_id != primary_table_id_ && schema.has_colocation_id()) {
@@ -1925,6 +1933,7 @@ Result<TableInfoPtr> RaftGroupMetadata::AddTable(
     VLOG_WITH_PREFIX(1) << "Added table with schema version " << schema_version << "\n"
                         << AsString(new_table_info);
     kv_store_.UpdateColocationMap(new_table_info);
+    may_have_vector_reverse_mapping_.reset();
     return new_table_info;
   }
 
@@ -1972,6 +1981,7 @@ void RaftGroupMetadata::RemoveTable(const TableId& table_id, const OpId& op_id) 
       kv_store_.colocation_to_table.erase(colocation_id);
     }
     tables.erase(it);
+    may_have_vector_reverse_mapping_.reset();
   }
   OnChangeMetadataOperationAppliedUnlocked(op_id);
 }
@@ -2238,8 +2248,7 @@ void RaftGroupMetadata::SetHidden(bool value) {
 }
 
 bool RaftGroupMetadata::hidden() const {
-  std::lock_guard lock(data_mutex_);
-  return hidden_;
+  return hidden_.load(std::memory_order_acquire);
 }
 
 void RaftGroupMetadata::SetRestorationHybridTime(HybridTime value) {
@@ -2296,8 +2305,7 @@ LazySuperblockFlushEnabled RaftGroupMetadata::IsLazySuperblockFlushEnabled() con
 }
 
 TabletDataState RaftGroupMetadata::tablet_data_state() const {
-  std::lock_guard lock(data_mutex_);
-  return tablet_data_state_;
+  return tablet_data_state_.load(std::memory_order_acquire);
 }
 
 std::vector<TabletId> RaftGroupMetadata::split_child_tablet_ids() const {
@@ -2543,6 +2551,32 @@ Status RaftGroupMetadata::CheckColocationPacking(
     return Status::OK();
   }
   return packing.status();
+}
+
+bool RaftGroupMetadata::MayHaveVectorReverseMapping() {
+  std::lock_guard lock(data_mutex_);
+  if (may_have_vector_reverse_mapping_) {
+    return *may_have_vector_reverse_mapping_;
+  }
+  bool has_vectors = false;
+  bool writes_reverse_mapping = false;
+  for (const auto& [_, table_info] : kv_store_.tables) {
+    // Indexes have no reverse mapping of their own. A replayed write can be older than the drop of
+    // the vector column, which then only the old packings have.
+    if (table_info->index_info ||
+        !(table_info->schema().has_vectors() ||
+          table_info->doc_read_context->schema_packing_storage.HasVectorColumns())) {
+      continue;
+    }
+    has_vectors = true;
+    if (table_info->schema().table_properties().writes_vector_reverse_mapping()) {
+      writes_reverse_mapping = true;
+      break;
+    }
+  }
+  // See the MayHaveVectorReverseMapping comment for why it is true without vector tables.
+  may_have_vector_reverse_mapping_ = !has_vectors || writes_reverse_mapping;
+  return *may_have_vector_reverse_mapping_;
 }
 
 // Apply path: table tombstone written for this colocation id, invalidate its tombstone-time cache.
@@ -2949,6 +2983,26 @@ Status RaftGroupMetadata::SetVectorReverseMappingRepairPending(
   return SetTableInfoUnlocked(it, new_info);
 }
 
+namespace {
+
+// Sets the index's birth_time (unless 0) and, if the index is in pending_state, marks its
+// birth_time_state final. Each finalize path only clears its own pending state.
+void FinalizeIndexBirthTime(
+    TableInfo* table_info, uint64_t birth_time, IndexInfoPB::BirthTimeState pending_state) {
+  IndexInfoPB index_info_pb;
+  table_info->index_info->ToPB(&index_info_pb);
+  if (birth_time != 0) {
+    index_info_pb.set_birth_time(birth_time);
+  }
+  if (index_info_pb.birth_time_state() == pending_state) {
+    index_info_pb.clear_birth_time_state();
+    index_info_pb.clear_birth_time_pending_txn_id();
+  }
+  table_info->index_info.reset(new qlexpr::IndexInfo(index_info_pb, table_info->hybrid_time));
+}
+
+} // namespace
+
 Status RaftGroupMetadata::OnBackfillDone(
     const TableId& table_id, uint64_t birth_time) {
   std::lock_guard lock(data_mutex_);
@@ -2980,17 +3034,60 @@ Status RaftGroupMetadata::OnBackfillDoneUnlocked(
   new_schema.SetRetainDeleteMarkers(false);
 
   TableInfoPtr new_table_info = std::make_shared<TableInfo>(*it->second, new_schema);
-  // Persist the index birth time in the index_info if provided.
-  if (birth_time != 0 && new_table_info->index_info) {
-    IndexInfoPB index_info_pb;
-    new_table_info->index_info->ToPB(&index_info_pb);
-    index_info_pb.set_birth_time(birth_time);
-    new_table_info->index_info.reset(new qlexpr::IndexInfo(index_info_pb));
+
+  if (new_table_info->index_info) {
+    // BackfillDone is also sent to nonconcurrently built indexes (e.g. when an online schema change
+    // releases its delete-marker pin), so leave BIRTH_TIME_PENDING_DDL_COMMIT alone.
+    FinalizeIndexBirthTime(
+        new_table_info.get(), birth_time, IndexInfoPB::BIRTH_TIME_PENDING_BACKFILL);
   }
   VLOG_WITH_PREFIX(1) << raft_group_id_ << " Updating table " << target_table_id
                       << " to Schema version " << new_table_info->schema_version
                       << " from \n" << AsString(it->second)
                       << " to \n" << AsString(new_table_info);
+  return SetTableInfoUnlocked(it, std::move(new_table_info));
+}
+
+Status RaftGroupMetadata::OnNonConcurrentIndexDone(const TableId& table_id, uint64_t birth_time) {
+  std::lock_guard lock(data_mutex_);
+  return OnNonConcurrentIndexDoneUnlocked(table_id, birth_time);
+}
+
+Status RaftGroupMetadata::OnNonConcurrentIndexDone(
+    const OpId& op_id, const TableId& table_id, uint64_t birth_time) {
+  std::lock_guard lock(data_mutex_);
+  RETURN_NOT_OK(OnNonConcurrentIndexDoneUnlocked(table_id, birth_time));
+  OnChangeMetadataOperationAppliedUnlocked(op_id);
+  return Status::OK();
+}
+
+Status RaftGroupMetadata::OnNonConcurrentIndexDoneUnlocked(
+    const TableId& table_id, uint64_t birth_time) {
+  if (FLAGS_TEST_skip_metadata_non_concurrent_index_done) {
+    LOG_WITH_PREFIX(INFO) << "Skipping RaftGroupMetadata::OnNonConcurrentIndexDoneUnlocked()";
+    return Status::OK();
+  }
+
+  TableId target_table_id = table_id.empty() ? primary_table_id_ : table_id;
+  auto it = kv_store_.tables.find(target_table_id);
+  if (it == kv_store_.tables.end()) {
+    RETURN_TABLE_NOT_FOUND(table_id, kv_store_.tables);
+  }
+  if (!it->second->index_info) {
+    // Not expected: the master only sends this for index tables. Failing a replicated operation
+    // is fatal, so just ignore it.
+    LOG_WITH_PREFIX(DFATAL) << "Ignoring non-concurrent index done for non-index table "
+                            << target_table_id;
+    return Status::OK();
+  }
+
+  // Unlike OnBackfillDoneUnlocked, this does not touch retain_delete_markers: the index was built
+  // inline, not backfilled.
+  TableInfoPtr new_table_info = std::make_shared<TableInfo>(*it->second, it->second->schema());
+  FinalizeIndexBirthTime(
+      new_table_info.get(), birth_time, IndexInfoPB::BIRTH_TIME_PENDING_DDL_COMMIT);
+  VLOG_WITH_PREFIX(1) << raft_group_id_ << " Finalizing birth time of index " << target_table_id
+                      << ": " << AsString(new_table_info);
   return SetTableInfoUnlocked(it, std::move(new_table_info));
 }
 
@@ -3015,6 +3112,7 @@ Status RaftGroupMetadata::SetTableInfoUnlocked(
     table_it->second = new_table_info;
   }
   it->second = new_table_info;
+  may_have_vector_reverse_mapping_.reset();
   return Status::OK();
 }
 
@@ -3073,11 +3171,16 @@ void RaftGroupMetadata::DeleteUnlistedVectorIndexStorages(
       continue;
     }
     auto dir = docdb::GetStorageDir(kv_store_.rocksdb_dir, storage_name);
-    if (listed_dirs.contains(dir) || !env->DirExists(dir)) {
+    // A removal mark is deleted with its storage, after it.
+    if (auto marked_dir = docdb::StorageOfRemovedVectorIndexMark(dir)) {
+      dir = std::move(*marked_dir);
+    }
+    if (listed_dirs.contains(dir)) {
       continue;
     }
-    LOG_WITH_PREFIX(INFO) << "Deleting storage of vector index not in the tablet: " << dir;
-    auto status = env->DeleteRecursively(dir);
+    LOG_IF_WITH_PREFIX(INFO, env->DirExists(dir))
+        << "Deleting storage of vector index not in the tablet: " << dir;
+    auto status = docdb::DeleteVectorIndexStorage(*env, dir);
     LOG_IF_WITH_PREFIX(WARNING, !status.ok())
         << "Failed to delete vector index storage " << dir << ": " << status;
   }

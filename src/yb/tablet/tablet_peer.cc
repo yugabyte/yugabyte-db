@@ -106,14 +106,8 @@ using std::vector;
 DEFINE_test_flag(int32, delay_init_tablet_peer_ms, 0,
                  "Wait before executing init tablet peer for specified amount of milliseconds.");
 
-DEFINE_UNKNOWN_int32(cdc_min_replicated_index_considered_stale_secs, 1800,
-    "If cdc_min_replicated_index hasn't been replicated in this amount of time, we reset its"
-    "value to max int64 to avoid retaining any logs");
-
-DEFINE_RUNTIME_int32(cdc_min_replicated_index_considered_stale_secs_master, 14400 /* 4 hours */,
-    "Same as cdc_min_replicated_index_considered_stale_secs but applied to the sys catalog tablet "
-    "on master. A higher default (4 hours) prevents premature reset of retention barriers on "
-    "master followers that receive less frequent barrier updates.");
+DECLARE_int32(cdc_min_replicated_index_considered_stale_secs);
+DECLARE_int32(cdc_min_replicated_index_considered_stale_secs_master);
 
 DEFINE_UNKNOWN_bool(propagate_safe_time, true,
     "Propagate safe time to read from leader to followers");
@@ -128,11 +122,11 @@ DEFINE_RUNTIME_uint32(log_retention_diagnostics_min_age_secs, 0,
     "the first retained segment is at least this old in seconds. 0 disables.");
 TAG_FLAG(log_retention_diagnostics_min_age_secs, advanced);
 
-// TODO: Restore the default to 600 when enabling quiescent tablets by default.
-DEFINE_RUNTIME_int32(quiescent_tablet_idle_sec, 0,
+DEFINE_RUNTIME_int32(quiescent_tablet_idle_sec, 24 * 60 * 60,
     "A tablet enters the quiescent mode after nothing was appended to its log for this many "
     "seconds. 0 disables entering the mode.");
 
+DECLARE_bool(snapshot_wait_for_pending_applies);
 DECLARE_int32(ysql_transaction_abort_timeout_ms);
 
 DECLARE_bool(cdc_immediate_transaction_cleanup);
@@ -194,6 +188,7 @@ TabletPeer::TabletPeer(
     MetricRegistry* metric_registry,
     TabletSplitter* tablet_splitter,
     const PersistenceGate* persistence_gate,
+    const YsqlLeaseCheckFunc* ysql_lease_check,
     const std::shared_future<client::YBClient*>& client_future)
     : meta_(meta),
       tablet_id_(meta->raft_group_id()),
@@ -209,6 +204,7 @@ TabletPeer::TabletPeer(
       metric_registry_(metric_registry),
       tablet_splitter_(tablet_splitter),
       persistence_gate_(persistence_gate),
+      ysql_lease_check_(ysql_lease_check),
       client_future_(client_future),
       data_disk_space_checker_(meta->fs_manager()->env(), meta->data_root_dir()) {}
 
@@ -310,7 +306,7 @@ Status TabletPeer::InitTabletPeer(
         raft_notifications_pool,
         retryable_requests,
         multi_raft_manager);
-    has_consensus_.store(true, std::memory_order_release);
+    consensus_weak_ = consensus_;
     consensus = consensus_;
 
     bootstrap_state_manager_ = bootstrap_state_manager;
@@ -333,7 +329,8 @@ Status TabletPeer::InitTabletPeer(
           std::bind_front(&TabletPeer::MinReplayTxnFirstWriteTimeUpdated, this));
     }
 
-    // "Publish" the tablet object right before releasing the lock.
+    // "Publish" the consensus and tablet objects right before releasing the lock.
+    consensus_obj_state_.store(TabletObjectState::kAvailable, std::memory_order_release);
     tablet_obj_state_.store(TabletObjectState::kAvailable, std::memory_order_release);
   }
   // End of lock scope for lock_.
@@ -441,7 +438,10 @@ void TabletPeer::BecomeReplica() {
 }
 
 void TabletPeer::ChangeConfigReplicated(const RaftConfigPB& config) {
-  tablet_->mvcc_manager()->SetLeaderOnlyMode(config.peers_size() == 1);
+  // A replica remote bootstrapped before its ADD_SERVER committed gets the leader's single-peer
+  // config without itself; it is a follower, so it must not hand out Now as safe time.
+  tablet_->mvcc_manager()->SetLeaderOnlyMode(
+      config.peers_size() == 1 && config.peers(0).permanent_uuid() == permanent_uuid());
 }
 
 uint64_t TabletPeer::NumSSTFiles() {
@@ -450,6 +450,11 @@ uint64_t TabletPeer::NumSSTFiles() {
 
 void TabletPeer::ListenNumSSTFilesChanged(std::function<void()> listener) {
   tablet_->ListenNumSSTFilesChanged(std::move(listener));
+}
+
+bool TabletPeer::PendingPostSplitCompaction() {
+  auto tablet = shared_tablet_maybe_null();
+  return tablet && tablet->ShouldDisableLbMove();
 }
 
 Status TabletPeer::CheckOperationAllowed(const OpId& op_id, consensus::OperationType op_type) {
@@ -481,20 +486,57 @@ Status CheckWriteFence(const consensus::LWReplicateMsg& msg) {
       "Write is fenced: ignore_after_hybrid_time $0 is not after $1", fence, hybrid_time);
 }
 
+// Returns the YSQL lease stamp the check must judge, or nullptr if there is none.  Only writes and
+// commits are checked: refusing an abort or apply would wedge a transaction.
+const LWYsqlLeaseStampPB* YsqlLeaseStampToCheck(const consensus::LWReplicateMsg& replicate_msg) {
+  switch (replicate_msg.op_type()) {
+    case consensus::OperationType::WRITE_OP:
+      return replicate_msg.write().has_ysql_lease_stamp()
+          ? &replicate_msg.write().ysql_lease_stamp() : nullptr;
+    case consensus::OperationType::UPDATE_TRANSACTION_OP: {
+      const auto& state = replicate_msg.transaction_state();
+      return state.status() == TransactionStatus::COMMITTED && state.has_ysql_lease_stamp()
+          ? &state.ysql_lease_stamp() : nullptr;
+    }
+    default:
+      return nullptr;
+  }
+}
+
 }  // namespace
+
+Status TabletPeer::CheckYsqlLease(const consensus::LWReplicateMsg& replicate_msg) const {
+  if (!ysql_lease_check_) {
+    return Status::OK();
+  }
+  const auto* stamp = YsqlLeaseStampToCheck(replicate_msg);
+  if (!stamp) {
+    return Status::OK();
+  }
+  auto status = (*ysql_lease_check_)(*stamp);
+  if (!status.ok()) {
+    VLOG_WITH_PREFIX(1) << "Refusing " << consensus::OperationType_Name(replicate_msg.op_type())
+                        << " for its YSQL lease stamp: " << status;
+  }
+  return status;
+}
 
 Status TabletPeer::CheckReplicateAllowed(consensus::LWReplicateMsg& replicate_msg) {
   RETURN_NOT_OK(CheckWriteFence(replicate_msg));
   if (persistence_gate_) {
     RETURN_NOT_OK(persistence_gate_->CheckPersistAllowed(replicate_msg));
   }
-  // Only the persistence gate reads the stamps, so keep them out of the WAL and off the followers.
+  RETURN_NOT_OK(CheckYsqlLease(replicate_msg));
+  // Only the persistence gate and the YSQL lease check read the stamps, so keep them out of the WAL
+  // and off the followers.
   switch (replicate_msg.op_type()) {
     case consensus::OperationType::WRITE_OP:
       replicate_msg.mutable_write()->clear_origination_info();
+      replicate_msg.mutable_write()->clear_ysql_lease_stamp();
       break;
     case consensus::OperationType::UPDATE_TRANSACTION_OP:
       replicate_msg.mutable_transaction_state()->clear_origination_info();
+      replicate_msg.mutable_transaction_state()->clear_ysql_lease_stamp();
       break;
     default:
       break;
@@ -640,7 +682,7 @@ void TabletPeer::CompleteShutdown() {
       bootstrap_state_flusher_.reset();
     }
     // Release mem tracker resources.
-    has_consensus_.store(false, std::memory_order_release);
+    consensus_obj_state_.store(TabletObjectState::kDestroyed, std::memory_order_release);
     // Clear the consensus and destroy it outside the lock.
     consensus_.swap(consensus);
     prepare_thread_.reset();
@@ -760,7 +802,8 @@ Status TabletPeer::WaitUntilConsensusRunning(const MonoDelta& timeout) {
           Format("The tablet is already shutting down or shutdown. State: $0",
                  RaftGroupStatePB_Name(cached_state)));
     }
-    if (cached_state == RUNNING && has_consensus_.load(std::memory_order_acquire) &&
+    if (cached_state == RUNNING &&
+        consensus_obj_state_.load(std::memory_order_acquire) == TabletObjectState::kAvailable &&
         VERIFY_RESULT(GetRaftConsensus())->IsRunning()) {
       break;
     }
@@ -851,6 +894,14 @@ Result<HybridTime> TabletPeer::WaitForSafeTime(HybridTime safe_time, CoarseTimeP
 }
 
 Status TabletPeer::GetLastReplicatedData(RemoveIntentsData* data) {
+  return DoGetLastReplicatedData(data, LockFreeRead::kFalse);
+}
+
+Status TabletPeer::GetLastReplicatedDataLockFree(RemoveIntentsData* data) {
+  return DoGetLastReplicatedData(data, LockFreeRead::kTrue);
+}
+
+Status TabletPeer::DoGetLastReplicatedData(RemoveIntentsData* data, LockFreeRead lock_free_read) {
   std::shared_ptr<consensus::RaftConsensus> consensus;
   TabletPtr tablet;
   {
@@ -865,7 +916,17 @@ Status TabletPeer::GetLastReplicatedData(RemoveIntentsData* data) {
     return STATUS(IllegalState, "Tablet destroyed");
   }
   // TODO(yyan) : we should use the last replicated op id instead of last committed op id.
-  data->op_id = consensus->GetLastCommittedOpId();
+  if (lock_free_read) {
+    data->op_id = consensus->GetLastCommittedOpIdLockFree();
+    // The lock-free copy is published after a batch of applied operations, while an APPLY earlier
+    // in the batch could have removed its transaction already. Intents removed after that must not
+    // be stamped below it, otherwise they could be flushed before its rows in regular DB.
+    if (auto* participant = tablet->transaction_participant()) {
+      data->op_id.MakeAtLeast(participant->GetHistoricalMaxOpId());
+    }
+  } else {
+    data->op_id = consensus->GetLastCommittedOpId();
+  }
   data->log_ht = tablet->mvcc_manager()->LastReplicatedHybridTime();
   return Status::OK();
 }
@@ -969,6 +1030,11 @@ CoarseTimePoint TabletPeer::MaybeEnterQuiescentMode(CoarseTimePoint now) {
   auto consensus = GetRaftConsensus();
   auto status = consensus.ok()
       ? EnterQuiescentMode((*consensus)->GetLastReceivedOpId()) : consensus.status();
+  if (status.IsIncomplete()) {
+    // Peers report fsyncs in Raft heartbeats, so waiting a whole idle period is not needed.
+    VLOG_WITH_PREFIX(1) << "Not entering quiescent mode yet: " << status;
+    return now + std::min(idle_time, CoarseDuration(5s));
+  }
   if (status.IsTryAgain() || status.IsNotSupported()) {
     VLOG_WITH_PREFIX(1) << "Not entering quiescent mode: " << status;
   } else {
@@ -1020,10 +1086,14 @@ Status TabletPeer::EnterQuiescentMode(const OpId& op_id) {
   if (consensus->GetPendingConfigOpId().is_valid_not_empty()) {
     return STATUS(TryAgain, "Pending config change");
   }
-  // A peer behind op_id could only catch up through remote bootstrap.
-  const auto all_replicated_index = consensus->GetAllReplicatedIndex();
-  if (all_replicated_index < op_id.index) {
-    return STATUS_FORMAT(TryAgain, "Replicated to all peers up to $0", all_replicated_index);
+  // A peer behind op_id could only catch up through remote bootstrap. A peer that only received
+  // op_id could still lose it in a power loss.
+  // op_id is committed, so the all durable op covers it when it is not earlier in term or index.
+  const auto all_durable_op_id = consensus->GetAllDurableOpId();
+  if (all_durable_op_id < op_id || all_durable_op_id.index < op_id.index) {
+    // An idle log is synced only on request, e.g. after bootstrap replayed it.
+    log_->WalState(op_id);
+    return STATUS_FORMAT(Incomplete, "Durable on all peers up to $0", all_durable_op_id);
   }
   // An operation stays tracked until it is applied, so this also checks that op_id was applied.
   if (!operation_tracker_.GetPendingOperations().empty()) {
@@ -1048,7 +1118,8 @@ Status TabletPeer::EnterQuiescentMode(const OpId& op_id) {
   RETURN_NOT_OK(tablet->Flush(
       FlushMode::kSync, FlushFlags::kAllDbs, rocksdb::FlushReason::kIdle));
   const auto earliest_needed_index = VERIFY_RESULT(tablet->EarliestNeededLogIndex(
-      op_id, [](const std::string&, int64_t, const std::string&) {}));
+      op_id, [](const std::string&, int64_t, const std::string&) {},
+      [this](int64_t index) { return log_->OnDiskSizeRetainedFor(index); }));
   if (earliest_needed_index != std::numeric_limits<int64_t>::max()) {
     return STATUS_FORMAT(TryAgain, "Storage needs log from $0", earliest_needed_index);
   }
@@ -1324,7 +1395,9 @@ Result<log::MinRetainLogIndexInfo> TabletPeer::GetEarliestNeededLogIndex(
   if (tablet_->table_type() != TableType::TRANSACTION_STATUS_TABLE_TYPE) {
     min_index = std::min(
         min_index,
-        VERIFY_RESULT(tablet_->EarliestNeededLogIndex(latest_log_entry_op_id, AddIndexFactor)));
+        VERIFY_RESULT(tablet_->EarliestNeededLogIndex(
+            latest_log_entry_op_id, AddIndexFactor,
+            [this](int64_t index) { return log_->OnDiskSizeRetainedFor(index); })));
   }
 
   if (meta_->IsLazySuperblockFlushEnabled()) {
@@ -1837,6 +1910,40 @@ bool TabletPeer::ShouldApplyWrite() {
   return tablet_->ShouldApplyWrite();
 }
 
+consensus::PostponedApplyPtr TabletPeer::PostponeApply(
+    const consensus::LWReplicateMsg& replicate_msg, consensus::PostponedApplyPtr postponed) {
+  if (!FLAGS_snapshot_wait_for_pending_applies) {
+    return nullptr;
+  }
+  // Operations that create a checkpoint with TabletSnapshots::Create, which would otherwise wait
+  // for these applies under ReplicaState's lock.
+  HybridTime snapshot_hybrid_time;
+  switch (replicate_msg.op_type()) {
+    case consensus::SNAPSHOT_OP: {
+      const auto& request = replicate_msg.snapshot_request();
+      // The master creates a checkpoint only for a snapshot of a schedule.
+      if (request.operation() == tserver::TabletSnapshotOpRequestPB::CREATE_ON_TABLET ||
+          (request.operation() == tserver::TabletSnapshotOpRequestPB::CREATE_ON_MASTER &&
+           !request.schedule_id().empty())) {
+        snapshot_hybrid_time = HybridTime::FromPB(request.snapshot_hybrid_time());
+      }
+      break;
+    }
+    case consensus::CLONE_OP:
+      if (replicate_msg.clone_tablet().clone_from_active_rocksdb()) {
+        snapshot_hybrid_time = HybridTime::FromPB(replicate_msg.hybrid_time());
+      }
+      break;
+    default:
+      break;
+  }
+  auto* participant = tablet_->transaction_participant();
+  if (!snapshot_hybrid_time || !participant) {
+    return nullptr;
+  }
+  return participant->PostponeForPendingApplies(snapshot_hybrid_time, std::move(postponed));
+}
+
 bool TabletPeer::AreWritesStopped() {
   auto tablet = shared_tablet_maybe_null();
   return tablet && tablet->AreWritesStopped();
@@ -1847,14 +1954,19 @@ Result<std::shared_ptr<consensus::Consensus>> TabletPeer::GetConsensus() const {
 }
 
 Result<shared_ptr<consensus::RaftConsensus>> TabletPeer::GetRaftConsensus() const {
-  std::lock_guard lock(lock_);
+  // Lock free: called several times by every read and write. Shutdown can start right after this
+  // returns anyway, so checking it under lock_ would not help the caller.
   // Cannot use NotFound status for the shutting down case as later the status may be extended with
   // TabletServerErrorPB::TABLET_NOT_RUNNING error code, and this combination of the status and
   // the code is not expected and is not considered as a retryable operation at least by yb-client.
   // Refer to https://github.com/yugabyte/yugabyte-db/issues/19033 for the details.
   SCHECK(!IsShutdownStarted(), IllegalState, "Tablet peer $0 is shutting down", LogPrefix());
-  SCHECK(consensus_, IllegalState, "Tablet peer $0 is not started yet", LogPrefix());
-  return consensus_;
+  SCHECK(
+      consensus_obj_state_.load(std::memory_order_acquire) != TabletObjectState::kUninitialized,
+      IllegalState, "Tablet peer $0 is not started yet", LogPrefix());
+  auto consensus = consensus_weak_.lock();
+  SCHECK(consensus, IllegalState, "Tablet peer $0 is shutting down", LogPrefix());
+  return consensus;
 }
 
 shared_ptr<consensus::RaftConsensus> TabletPeer::GetRaftConsensusUnsafe() const {
@@ -2158,13 +2270,12 @@ Result<OpId> TabletPeer::CopyBootstrapStateTo(const std::string& dest_path) {
   return bootstrap_state_flusher->CopyBootstrapStateTo(dest_path);
 }
 
-Status TabletPeer::CopyBootstrapStateForTabletSplit(const std::string& child_wal_dir) {
+Result<OpId> TabletPeer::CopyBootstrapStateForTabletSplit(const std::string& child_wal_dir) {
   if (!FlushBootstrapStateEnabled()) {
     return STATUS(NotSupported, "flush_retryable_requests is not supported");
   }
-  // We do not use bootstrap_state_flusher for this variant. This means that we do not synchronize
-  // with existing flushes, but tablet split prevents the flusher from proceeding anyways due to
-  // the replica state lock being held (which is also why the flusher cannot be used here).
+  // We do not use bootstrap_state_flusher for this variant: it waits for an ongoing flush, which
+  // can wait for the replica state lock held by split apply.
   return bootstrap_state_manager_->CopyTo(JoinPathSegments(
       child_wal_dir, tablet::TabletBootstrapStateManager::FileName()));
 }

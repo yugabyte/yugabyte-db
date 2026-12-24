@@ -31,7 +31,7 @@ unversioned: true
 
 <!-- The steps from here to the end of "Connect to the cluster" are duplicated in yugabyte-cloud/cloud-quickstart/_index.md. Keep both in sync. -->
 
-The quickest way to get started with YugabyteDB Aeon is to create a free **Serverless Postgres** cluster. Serverless Postgres is free up to 2 vCPU and 16 GiB of memory, and no credit card is required.
+The quickest way to get started with YugabyteDB Aeon is to create a free **Serverless Postgres** cluster (one per organization) with 1 vCPU and 8 GiB of memory. No credit card required.
 
 1. [Sign up](https://cloud.yugabyte.com/signup?utm_medium=direct&utm_source=docs&utm_campaign=YBM_signup).
 1. [Log in](https://cloud.yugabyte.com/login).
@@ -42,7 +42,7 @@ The quickest way to get started with YugabyteDB Aeon is to create a free **Serve
     - Cluster name
     - Engine, region, and compute
     - Your IP address added as a trusted IP so that you will be able to connect to the cluster from your machine
-    - Database credentials.
+    - Database credentials
 
 1. Click **Download Credentials** to download the credentials file to your machine. You will use these to connect to your database.
 1. Click **Create Cluster**.
@@ -61,13 +61,13 @@ A new cluster has one read-write endpoint on the `main` branch. Clients can conn
 
 Connect to your cluster's endpoint using psql:
 
-1. Under the main branch **Compute Endpoints**, click **Connect**.
+1. On the **Branches** tab, under **Compute Endpoints** for the `main` branch, click **Connect**.
 
 1. If the dialog offers **Download CA Cert**, click it and save the certificate.
 
 1. Click **Copy** to copy the connection string. The host and port are the endpoint's address. In the copied string, do the following:
 
-    - Replace `<DB USER>` with your database username (`cloud_admin` unless you created another role).
+    - Replace `<DB USER>` with your database username (`admin` unless you created another role).
     - Replace `postgres` if you're connecting to a database other than the default.
     - Replace `<ROOT_CERT_PATH>` with the path to the CA certificate you downloaded. If the endpoint doesn't require the CA certificate, the string has no `sslmode` or `sslrootcert`.
 
@@ -80,7 +80,7 @@ You can now run SQL against your Serverless Postgres database, and connect appli
 {{< sections/2-boxes >}}
   {{< sections/bottom-image-box
     title="Serverless Postgres"
-    description="Fully managed PostgreSQL for any workload, from a single application to fleets of databases. Free up to 2 vCPU."
+    description="Fully managed PostgreSQL for any workload, from a single application to fleets of databases. One free cluster per organization."
     buttonText="Learn more"
     buttonUrl="/stable/yugabyte-cloud/serverless/"
   >}}

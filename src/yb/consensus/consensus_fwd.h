@@ -62,8 +62,14 @@ typedef scoped_refptr<LeaderElection> LeaderElectionPtr;
 class PeerProxy;
 typedef std::unique_ptr<PeerProxy> PeerProxyPtr;
 
+class PostponedApply;
+using PostponedApplyPtr = std::unique_ptr<PostponedApply>;
+
 class MultiRaftHeartbeatBatcher;
 using MultiRaftHeartbeatBatcherPtr = std::shared_ptr<MultiRaftHeartbeatBatcher>;
+
+using ConsensusPtr = std::shared_ptr<Consensus>;
+using RaftConsensusPtr = std::shared_ptr<RaftConsensus>;
 
 struct LeaderElectionData;
 

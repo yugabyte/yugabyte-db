@@ -19,6 +19,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.client.TestUtils;
 import org.yb.YBTestRunner;
+import org.yb.minicluster.MiniYBClusterBuilder;
 
 @RunWith(value=YBTestRunner.class)
 public class TestPgRegressThirdPartyExtensionsPgaudit extends BasePgRegressTestPorted {
@@ -39,9 +40,23 @@ public class TestPgRegressThirdPartyExtensionsPgaudit extends BasePgRegressTestP
     return flags;
   }
 
+  @Override
+  protected void customizeMiniClusterBuilder(MiniYBClusterBuilder builder) {
+    super.customizeMiniClusterBuilder(builder);
+    // The FK tests expect the audited query of RI_Initial_Check(), which needs object locking. Its
+    // flags are common flags, and the masters serve the global object locks, so set the new DDL
+    // mode on the masters and the TServers, in every build type.
+    toggleDDLMode(builder, /* useLegacy */ false);
+  }
+
+  // STATEMENT_ID in the expected output is a per-backend counter, so each \connect must land on
+  // a backend that has not run audited statements. Pools are per (db, user), and every idle
+  // backend in that user's pool is either stale, because an ALTER ROLE ... SET bumped the LCV
+  // since the user's last session, or closed, because a client SET pgaudit.* made the previous
+  // session sticky. The TTL of -1 keeps the session that ran the ALTER on its own stale backend.
   @Test
   public void schedule() throws Exception {
-    setConnMgrWarmupModeAndRestartCluster(ConnectionManagerWarmupMode.ROUND_ROBIN);
+    setConnMgrWarmupModeAndRestartCluster(ConnectionManagerWarmupMode.NONE);
     runPgRegressTest(new File(TestUtils.getBuildRootDir(),
                               "postgres_build/third-party-extensions/pgaudit"),
                      "yb_schedule");

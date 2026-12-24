@@ -67,7 +67,7 @@ public class TlsToggleKubernetes extends KubernetesUpgradeTaskBase {
   public void run() {
     runUpgrade(
         () -> {
-          updateUniverseHttpsEnabledUI(taskParams().getNodeToNodeChange(getUserIntent()));
+          updateUniverseHttpsEnabledUI(taskParams().getNodeToNodeChange(getStoredUserIntent()));
           Universe universe = getUniverse();
           syncUniverseDetailToTaskParams();
 
@@ -89,6 +89,8 @@ public class TlsToggleKubernetes extends KubernetesUpgradeTaskBase {
               true,
               universe.isYbcEnabled(),
               universe.getUniverseDetails().getYbcSoftwareVersion());
+          // The node_exporter sidecar's scrape scheme follows node-to-node encryption.
+          createSwamperTargetUpdateTask(false /* removeFile */);
         });
   }
 

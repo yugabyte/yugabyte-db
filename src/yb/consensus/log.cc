@@ -86,6 +86,7 @@
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 #include "yb/util/stopwatch.h"
+#include "yb/util/sync_point.h"
 #include "yb/util/taskstream.h"
 #include "yb/util/trace.h"
 #include "yb/util/tsan_util.h"
@@ -224,27 +225,7 @@ DEFINE_RUNTIME_int32(min_segment_size_bytes_to_rollover_at_flush, 0,
 
 DEFINE_validator(log_min_segments_to_retain, FLAG_GT_VALUE_VALIDATOR(0));
 
-DEFINE_RUNTIME_uint64(cdc_intent_retention_ms, 8 * 3600 * 1000,
-    "Maximum downtime allowed for a CDC client, in milliseconds, to retain transaction intents "
-    "A successful GetChanges poll refreshes a tablet-stream's active time. If no successful "
-    "poll occurs within this period, the tablet-stream is considered expired and its CDC "
-    "checkpoint no longer prevents garbage collection of unconsumed transaction intents. "
-    "Must be no larger than cdc_wal_retention_time_secs * 1000.");
-TAG_FLAG(cdc_intent_retention_ms, advanced);
-
-DEFINE_RUNTIME_uint32(cdc_wal_retention_time_secs, 8 * 3600,
-    "WAL retention time in seconds to be used for tables which have a xCluster, "
-    "or CDCSDK outbound stream. NOTE: Must be at least cdc_intent_retention_ms (in seconds).");
-
-DEFINE_validator(cdc_intent_retention_ms,
-    FLAG_DELAYED_COND_VALIDATOR(
-        _value <= static_cast<uint64_t>(FINAL_FLAG_VALUE(cdc_wal_retention_time_secs)) * 1000,
-        "Must be no larger than cdc_wal_retention_time_secs * 1000"));
-
-DEFINE_validator(cdc_wal_retention_time_secs,
-    FLAG_DELAYED_COND_VALIDATOR(
-        FINAL_FLAG_VALUE(cdc_intent_retention_ms) <= static_cast<uint64_t>(_value) * 1000,
-        "Must be at least cdc_intent_retention_ms (in seconds)"));
+DECLARE_uint32(cdc_wal_retention_time_secs);
 
 DEFINE_RUNTIME_bool(enable_xcluster_timed_based_wal_retention, true,
     "If true, enable time-based WAL retention for tables with xCluster "
@@ -1848,9 +1829,14 @@ OpId Log::GetLatestEntryOpId() const {
   return last_synced_entry_op_id_.load(boost::memory_order_acquire);
 }
 
+OpId Log::GetLatestDurableOpId() const {
+  return last_durable_entry_op_id_.load(std::memory_order_acquire);
+}
+
 WalEntryState Log::WalState(const OpId& op_id) {
   if (op_id > GetLatestEntryOpId()) {
-    return WalEntryState::kNone;
+    // Still queued, a fsync now would not cover it.
+    return WalEntryState::kAppended;
   }
   if (op_id <= last_durable_entry_op_id_.load(std::memory_order_acquire)) {
     return WalEntryState::kDurable;
@@ -2062,6 +2048,27 @@ uint64_t Log::OnDiskSize() {
   return ret;
 }
 
+uint64_t Log::OnDiskSizeRetainedFor(int64_t earliest_needed_index) const {
+  SegmentSequence segments;
+  {
+    PerCpuRwSharedLock l(state_lock_);
+    if (log_state_ == kLogClosed || !reader_->GetSegmentsSnapshot(&segments).ok()) {
+      return 0;
+    }
+  }
+  // GC removes only a prefix, see LogReader::GetSegmentPrefixNotIncluding.
+  uint64_t result = 0;
+  bool retained = false;
+  for (const auto& segment : segments) {
+    retained = retained || LogReader::SegmentMayHoldIndex(*segment, earliest_needed_index);
+    if (retained) {
+      // The active segment is preallocated, so its file is larger than what was written.
+      result += segment->readable_to_offset();
+    }
+  }
+  return result;
+}
+
 void Log::SetSchemaForNextLogSegment(const Schema& schema,
                                      uint32_t version) {
   std::lock_guard l(schema_lock_);
@@ -2120,8 +2127,10 @@ Status Log::Close() {
       }
       // Now that we have shut background_sync_threadpool_token_, don't call ::Sync.
       // call ::DoSync instead.
+      // Also without an active segment, so the entries replayed at bootstrap become durable.
+      // WalState can no longer start a sync, and waiters for those entries would never finish.
+      RETURN_NOT_OK(DoSync(last_appended_entry_op_id_));
       if (active_segment_) {
-        RETURN_NOT_OK(DoSync(last_appended_entry_op_id_));
         RETURN_NOT_OK(CloseCurrentSegment());
         RETURN_NOT_OK(ReplaceSegmentInReaderUnlocked());
       }
@@ -2190,10 +2199,16 @@ Result<SegmentOpIdRelation> Log::GetSegmentOpIdRelation(
                                << " footer.max_replicate_index(): "
                                << footer.max_replicate_index();
 
-  if (footer.has_max_replicate_index() && op_id.index > footer.max_replicate_index()) {
+  // op_id is committed, so no entry written after it has an index <= op_id.index. A segment whose
+  // max index is op_id.index therefore holds nothing past op_id and can be linked whole without
+  // reading it. Equality is reported as kOpIdAfterSegment rather than kOpIdIsLast so the copy moves
+  // on to the next segment: the max may come from an older-term entry at op_id.index that was
+  // later overwritten, with op_id itself in a later segment.
+  if (footer.has_max_replicate_index() && op_id.index >= footer.max_replicate_index()) {
     return SegmentOpIdRelation::kOpIdAfterSegment;
   }
 
+  num_segment_op_id_relation_reads_.fetch_add(1, std::memory_order_acq_rel);
   auto read_entries = segment->ReadEntries();
   RETURN_NOT_OK(read_entries.status);
 
@@ -2390,6 +2405,7 @@ Status Log::LoadQuiescentMarker(const std::vector<std::string>& wal_dir_files) {
   quiescent_marker_op_id_.store(op_id, boost::memory_order_release);
   last_appended_entry_op_id_ = op_id;
   last_synced_entry_op_id_.store(op_id, boost::memory_order_release);
+  last_durable_entry_op_id_.store(op_id, std::memory_order_release);
   last_appended_entry_hybrid_time_ = HybridTime(marker.hybrid_time());
   last_appended_entry_time_ = marker.entry_time();
   // Segments are numbered after the ones that the marker replaced.
@@ -2498,11 +2514,27 @@ std::optional<QuiescentMarkerPB> Log::quiescent_marker() const {
 }
 
 Result<OpId> Log::LookupOpId(int64_t op_index) const {
-  const auto marker_op_id = this->quiescent_marker_op_id();
-  if (!marker_op_id.empty() && op_index == marker_op_id.index) {
-    return marker_op_id;
+  auto marker_op_id_at_index = [this, op_index]() -> std::optional<OpId> {
+    const auto marker_op_id = quiescent_marker_op_id();
+    if (!marker_op_id.empty() && op_index == marker_op_id.index) {
+      return marker_op_id;
+    }
+    return std::nullopt;
+  };
+  if (auto marker_op_id = marker_op_id_at_index()) {
+    return *marker_op_id;
   }
-  return VERIFY_RESULT(GetLogReader())->LookupOpId(op_index);
+  DEBUG_ONLY_TEST_SYNC_POINT("Log::LookupOpId:AfterMarkerCheck");
+  auto result = VERIFY_RESULT(GetLogReader())->LookupOpId(op_index);
+  if (result.ok() || !result.status().IsNotFound()) {
+    return result;
+  }
+  // The marker could be written and the segments with op_index deleted since the check above.
+  // The marker is stored before the log index GC, so it is visible once the GC is.
+  if (auto marker_op_id = marker_op_id_at_index()) {
+    return *marker_op_id;
+  }
+  return result;
 }
 
 uint64_t Log::NextSegmentDesiredSize() {

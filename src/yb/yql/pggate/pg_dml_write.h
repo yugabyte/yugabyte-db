@@ -92,6 +92,9 @@ class PgDmlWrite : public PgDml {
   virtual PgsqlWriteRequestPB::PgsqlStmtType stmt_type() const = 0;
 
   Status BindPackedRow(uint64_t ybctid, YbcBindColumn* columns, int count);
+
+  template <class Packer>
+  Status AddPackedRow(YbcBindColumn* columns, int count);
 };
 
 }  // namespace yb::pggate

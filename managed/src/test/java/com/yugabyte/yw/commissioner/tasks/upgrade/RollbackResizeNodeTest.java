@@ -13,16 +13,21 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.net.HostAndPort;
 import com.yugabyte.yw.cloud.CloudAPI;
 import com.yugabyte.yw.cloud.PublicCloudConstants;
 import com.yugabyte.yw.commissioner.Commissioner;
@@ -35,7 +40,9 @@ import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
+import com.yugabyte.yw.common.kms.services.EncryptionAtRestService;
 import com.yugabyte.yw.forms.ResizeNodeParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
@@ -50,6 +57,7 @@ import com.yugabyte.yw.models.helpers.StateTransitionDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
@@ -60,10 +68,13 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 import org.apache.commons.lang3.time.DateUtils;
 import org.junit.Before;
 import org.junit.Test;
+import org.yb.client.ListLiveTabletServersResponse;
 import org.yb.client.ListMasterRaftPeersResponse;
+import org.yb.util.TabletServerInfo;
 import play.libs.Json;
 
 /**
@@ -393,6 +404,65 @@ public class RollbackResizeNodeTest extends UpgradeTaskTest {
     for (NodeDetails node : universe.getNodes()) {
       assertEquals(DEFAULT_INSTANCE_TYPE, node.cloudInfo.instance_type);
     }
+  }
+
+  /**
+   * A cgroup-only resize from 1024 to 2048 MB failed partway. Its nodes record no cgroup and the
+   * universe intent is saved only after the last node, so the intent still says 1024.
+   */
+  private void seedFailedCgroupOnlyResize() {
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> u.getUniverseDetails().getPrimaryCluster().userIntent.setCgroupSize(1024));
+    UniverseDefinitionTaskParams before =
+        Json.fromJson(
+            Json.toJson(
+                Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getUniverseDetails()),
+            UniverseDefinitionTaskParams.class);
+    UniverseDefinitionTaskParams target =
+        Json.fromJson(Json.toJson(before), UniverseDefinitionTaskParams.class);
+    target.getPrimaryCluster().userIntent.setCgroupSize(2048);
+    JsonNode delta = DeltaEvaluator.buildDeltaJsonTree(before, target);
+    failedResizeTaskUuid = persistFailedResizeTask();
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              u.setStateTransitionDetails(new StateTransitionDetails(true, delta));
+              u.getUniverseDetails().placementModificationTaskUuid = failedResizeTaskUuid;
+              u.getUniverseDetails().updateSucceeded = false;
+              u.getUniverseDetails().updateInProgress = false;
+            });
+    // The instance type never changed, in YBA or in the cloud.
+    stubCloudState(
+        DEFAULT_INSTANCE_TYPE,
+        DEFAULT_DISK_IOPS,
+        DEFAULT_DISK_THROUGHPUT,
+        DEFAULT_VOLUME_SIZE,
+        Instant.now().minus(Duration.ofHours(48)));
+  }
+
+  @Test
+  public void testRollbackReappliesBeforeCgroupAfterPartialCgroupOnlyResize() {
+    seedFailedCgroupOnlyResize();
+    TaskInfo taskInfo = submitRollback(createRollbackParams());
+    assertEquals(Success, taskInfo.getTaskState());
+
+    // Every node gets the before cgroup again, including those the failed resize already changed.
+    List<TaskInfo> changeInstance =
+        taskInfo.getSubTasks().stream()
+            .filter(t -> t.getTaskType() == TaskType.ChangeInstanceType)
+            .collect(Collectors.toList());
+    Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    assertEquals(universe.getNodes().size(), changeInstance.size());
+    for (TaskInfo subTask : changeInstance) {
+      assertEquals(1024, subTask.getTaskParams().get("cgroupSize").asInt());
+      assertEquals(DEFAULT_INSTANCE_TYPE, subTask.getTaskParams().get("instanceType").asText());
+    }
+    assertEquals(
+        1024,
+        universe.getUniverseDetails().getPrimaryCluster().userIntent.getCgroupSize().intValue());
   }
 
   @Test
@@ -782,6 +852,62 @@ public class RollbackResizeNodeTest extends UpgradeTaskTest {
   }
 
   @Test
+  public void testRollbackFailsKmsCheckOnFirstTry() {
+    seedFailedResize(/* changeInstance */ true, /* growVolume */ false, /* changeIops */ false);
+    setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), false);
+    TaskInfo taskInfo = submitRollback(createRollbackParams());
+    assertEquals(Failure, taskInfo.getTaskState());
+    assertKmsCheckFailed(taskInfo);
+    assertFalse(
+        taskInfo.getSubTasks().stream()
+            .anyMatch(t -> t.getTaskType() == TaskType.ChangeInstanceType));
+  }
+
+  // A rollback recovers a started resize. With the key cached its pushes need no KMS, so even the
+  // first try skips the check during a KMS outage.
+  @Test
+  public void testRollbackFirstTryWithCachedKeySkipsKmsCheck() {
+    seedFailedResize(/* changeInstance */ true, /* growVolume */ false, /* changeIops */ false);
+    setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), false /* kmsWorks */);
+    cacheUniverseKey(defaultUniverse.getUniverseUUID());
+    TaskInfo taskInfo = submitRollback(createRollbackParams());
+    assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
+    assertNoKmsCheck(taskInfo);
+  }
+
+  @Test
+  public void testRollbackRetrySkipsKmsCheck() throws InterruptedException {
+    // A started rollback must finish, so a KMS outage with the key in the cache must not block it.
+    TaskInfo retryInfo = retryRollbackWithKmsDown(true /* keyCached */);
+    assertEquals(Success, retryInfo.getTaskState());
+    assertNoKmsCheck(retryInfo);
+  }
+
+  @Test
+  public void testRollbackRetryWithEmptyKeyCacheRunsKmsCheck() throws InterruptedException {
+    // A YBA restart empties the cache, so the retry checks the key before it restarts a node.
+    TaskInfo retryInfo = retryRollbackWithKmsDown(false /* keyCached */);
+    assertEquals(Failure, retryInfo.getTaskState());
+    assertKmsCheckFailed(retryInfo);
+  }
+
+  private TaskInfo retryRollbackWithKmsDown(boolean keyCached) throws InterruptedException {
+    seedFailedResize(/* changeInstance */ true, /* growVolume */ false, /* changeIops */ false);
+    EncryptionAtRestService<?> keyService =
+        setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), true);
+    TaskInfo taskInfo = abortRollbackAtLastInstanceChange(createRollbackParams());
+    verify(keyService, times(1)).retrieveKeyFromKms(any(), any(), any(), any());
+    when(keyService.retrieveKeyFromKms(any(), any(), any(), any()))
+        .thenThrow(new RuntimeException("KMS key disabled"));
+    if (keyCached) {
+      cacheUniverseKey(defaultUniverse.getUniverseUUID());
+    }
+    CustomerTask retryTask =
+        customerTaskManager.retryCustomerTask(defaultCustomer.getUuid(), taskInfo.getUuid());
+    return waitForTask(retryTask.getTaskUUID());
+  }
+
+  @Test
   public void testRollbackOnOciSubmitSaysWhy() {
     // PLAT-23226: a failed OCI resize has oci in its own params too. Submit must still give the
     // reason rather than a generic "cannot be rolled back".
@@ -987,6 +1113,366 @@ public class RollbackResizeNodeTest extends UpgradeTaskTest {
             .filter(t -> "Disk_Update".equals(t.getTaskParams().path("type").asText()))
             .count();
     assertTrue(diskUpdates > 0);
+  }
+
+  @Test
+  public void testRollbackSetsNodesLiveAfterIopsOnlyResizeFailedBeforeDiskUpdate() {
+    TaskInfo taskInfo = rollbackIopsOnlyResizeFailedInDiskUpdate(null);
+    assertEquals(Success, taskInfo.getTaskState());
+    assertTrue(diskUpdates(taskInfo).isEmpty());
+    assertAllNodesLive();
+  }
+
+  @Test
+  public void testRollbackSetsNodesLiveAfterIopsOnlyResizeFailedOnSomeNodes() {
+    String changedNode = firstNodeName();
+    TaskInfo taskInfo = rollbackIopsOnlyResizeFailedInDiskUpdate(changedNode);
+    assertEquals(Success, taskInfo.getTaskState());
+    // Only the node whose disk the failed resize changed gets its old IOPS back.
+    assertEquals(
+        Collections.singletonList(changedNode),
+        diskUpdates(taskInfo).stream()
+            .map(t -> t.getTaskParams().path("nodeName").asText())
+            .collect(Collectors.toList()));
+    assertAllNodesLive();
+  }
+
+  @Test
+  public void testRollbackLeavesNodeResizingWhenItsTserverIsDown() {
+    NodeDetails downNode =
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getNode(firstNodeName());
+    when(mockClient.waitForServer(
+            eq(HostAndPort.fromParts(downNode.cloudInfo.private_ip, downNode.tserverRpcPort)),
+            anyLong()))
+        .thenReturn(false);
+    TaskInfo taskInfo = rollbackIopsOnlyResizeFailedInDiskUpdate(null);
+    assertEquals(Failure, taskInfo.getTaskState());
+    assertEquals(
+        NodeDetails.NodeState.Resizing,
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+            .getNode(downNode.nodeName)
+            .state);
+  }
+
+  @Test
+  public void testRollbackStartsNodeLeftStoppedByGFlagsRestartBeforeSettingItLive() {
+    // The failed resize's rolling gflags restart stopped this node and left it Resizing. The
+    // rollback's own gflags restart must start it before it is set Live.
+    SpecificGFlags beforeFlags =
+        SpecificGFlags.construct(Map.of("master-before", "1"), Map.of("tserver-before", "2"));
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u ->
+                u.getUniverseDetails().getPrimaryCluster().userIntent.specificGFlags = beforeFlags);
+    seedFailedResize(/* changeInstance */ false, /* growVolume */ false, /* changeIops */ false);
+    seedFailedResizeTargetGFlags(
+        SpecificGFlags.construct(Map.of("master-before", "5"), Map.of("added-tserver", "y")));
+    String stoppedNode = firstNodeName();
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> u.getNode(stoppedNode).state = NodeDetails.NodeState.Resizing);
+    stubCloudState(
+        DEFAULT_INSTANCE_TYPE,
+        DEFAULT_DISK_IOPS,
+        DEFAULT_DISK_THROUGHPUT,
+        DEFAULT_VOLUME_SIZE,
+        Instant.now().minus(Duration.ofHours(48)));
+
+    ResizeNodeParams rollbackParams = createRollbackParams();
+    rollbackParams.getPrimaryCluster().userIntent.specificGFlags = beforeFlags;
+    rollbackParams.masterGFlags = new HashMap<>();
+    rollbackParams.tserverGFlags = new HashMap<>();
+    TaskInfo taskInfo = submitRollback(rollbackParams);
+    assertEquals(Success, taskInfo.getTaskState());
+
+    List<TaskInfo> subTasks = taskInfo.getSubTasks();
+    int firstStart = -1;
+    int firstLive = -1;
+    for (int i = 0; i < subTasks.size(); i++) {
+      TaskInfo t = subTasks.get(i);
+      if (firstStart < 0 && isServerCtl(t, stoppedNode, "start")) {
+        firstStart = i;
+      }
+      if (firstLive < 0
+          && t.getTaskType() == TaskType.SetNodeState
+          && stoppedNode.equals(t.getTaskParams().path("nodeName").asText())
+          && "Live".equals(t.getTaskParams().path("state").asText())) {
+        firstLive = i;
+      }
+    }
+    assertTrue("no start for " + stoppedNode, firstStart >= 0);
+    assertTrue(stoppedNode + " set Live before it was started", firstLive > firstStart);
+    assertAllNodesLive();
+  }
+
+  /**
+   * PLAT-23888: an IOPS-only resize sets every node Resizing, then fails in Disk_Update before
+   * persisting the new intent, so YBA still matches before. The cloud matches before too, except on
+   * {@code changedNode} (if any), whose disk the failed resize did change. Rolls it back.
+   */
+  private TaskInfo rollbackIopsOnlyResizeFailedInDiskUpdate(@Nullable String changedNode) {
+    seedFailedResize(/* changeInstance */ false, /* growVolume */ false, /* changeIops */ false);
+    UniverseDefinitionTaskParams before =
+        Json.fromJson(
+            Json.toJson(
+                Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getUniverseDetails()),
+            UniverseDefinitionTaskParams.class);
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams target =
+                  Json.fromJson(
+                      Json.toJson(u.getUniverseDetails()), UniverseDefinitionTaskParams.class);
+              target.getPrimaryCluster().userIntent.deviceInfo.diskIops = NEW_DISK_IOPS;
+              target.getPrimaryCluster().userIntent.deviceInfo.throughput = NEW_DISK_THROUGHPUT;
+              JsonNode delta = DeltaEvaluator.buildDeltaJsonTree(before, target);
+              u.setStateTransitionDetails(new StateTransitionDetails(true, delta));
+              u.getNodes().forEach(n -> n.state = NodeDetails.NodeState.Resizing);
+            });
+    Instant lastModification = Instant.now().minus(Duration.ofHours(48));
+    stubCloudState(
+        DEFAULT_INSTANCE_TYPE,
+        DEFAULT_DISK_IOPS,
+        DEFAULT_DISK_THROUGHPUT,
+        DEFAULT_VOLUME_SIZE,
+        lastModification);
+    if (changedNode != null) {
+      lenient()
+          .when(
+              cloudAPI.describeNodeDataDiskSpec(
+                  any(), argThat(n -> n != null && changedNode.equals(n.nodeName))))
+          .thenReturn(
+              Optional.of(
+                  new CloudAPI.NodeDiskSpec(
+                      DEFAULT_INSTANCE_TYPE,
+                      NEW_DISK_IOPS,
+                      NEW_DISK_THROUGHPUT,
+                      DEFAULT_VOLUME_SIZE,
+                      lastModification)));
+    }
+
+    ResizeNodeParams rollbackParams = createRollbackParams();
+    rollbackParams.getPrimaryCluster().userIntent.deviceInfo.diskIops = DEFAULT_DISK_IOPS;
+    rollbackParams.getPrimaryCluster().userIntent.deviceInfo.throughput = DEFAULT_DISK_THROUGHPUT;
+    return submitRollback(rollbackParams);
+  }
+
+  private static List<TaskInfo> diskUpdates(TaskInfo taskInfo) {
+    return taskInfo.getSubTasks().stream()
+        .filter(t -> t.getTaskType() == TaskType.InstanceActions)
+        .filter(t -> "Disk_Update".equals(t.getTaskParams().path("type").asText()))
+        .collect(Collectors.toList());
+  }
+
+  private void assertAllNodesLive() {
+    for (NodeDetails node :
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getNodes()) {
+      assertEquals(node.nodeName, NodeDetails.NodeState.Live, node.state);
+    }
+  }
+
+  @Test
+  public void testRollbackRefusesUnknownTserver() {
+    seedFailedResize(/* changeInstance */ true, /* growVolume */ false, /* changeIops */ false);
+    enableClusterConsistencyCheck();
+    List<String> liveIps = tserverIps();
+    liveIps.add("10.9.9.9");
+    stubLiveTabletServers(liveIps);
+
+    ResizeNodeParams rollbackParams = createRollbackParams();
+    // Precheck-only, so the failing check doesn't retry for its full two minutes.
+    rollbackParams.setRunOnlyPrechecks(true);
+    TaskInfo taskInfo = submitRollback(rollbackParams);
+    assertEquals(Failure, taskInfo.getTaskState());
+    TaskInfo check =
+        taskInfo.getSubTasks().stream()
+            .filter(t -> t.getTaskType() == TaskType.CheckForClusterServers)
+            .findFirst()
+            .orElseThrow();
+    assertEquals(Failure, check.getTaskState());
+    assertThat(check.getErrorMessage(), containsString("Unexpected TSERVER: 10.9.9.9"));
+  }
+
+  @Test
+  public void testRollbackConsistencyCheckAllowsStoppedTserver() {
+    // One of three masters left stopped: the others still elect a leader, so the check runs.
+    seedFailedResize(/* changeInstance */ true, /* growVolume */ false, /* changeIops */ false);
+    String stoppedNode = firstNodeName();
+    markLeftStopped(Set.of(stoppedNode));
+    enableClusterConsistencyCheck();
+    List<String> liveIps = tserverIps();
+    liveIps.remove(
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+            .getNode(stoppedNode)
+            .cloudInfo
+            .private_ip);
+    stubLiveTabletServers(liveIps);
+
+    TaskInfo taskInfo = submitRollback(createRollbackParams());
+    assertEquals(Success, taskInfo.getTaskState());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .anyMatch(t -> t.getTaskType() == TaskType.CheckForClusterServers));
+    assertTrue(startsServer(taskInfo, stoppedNode));
+  }
+
+  @Test
+  public void testRollbackConsistencyCheckRefusesWithNoMasterLeader() throws Exception {
+    // As on RF1, where the only master is left stopped: with no master leader, the consistency
+    // check fails and refuses the rollback.
+    seedFailedResize(/* changeInstance */ true, /* growVolume */ false, /* changeIops */ false);
+    Set<String> stoppedMasters =
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getMasters().stream()
+            .limit(2)
+            .map(n -> n.nodeName)
+            .collect(Collectors.toSet());
+    markLeftStopped(stoppedMasters);
+    enableClusterConsistencyCheck();
+    when(mockClient.getLeaderMasterHostAndPort()).thenReturn(null);
+
+    ResizeNodeParams rollbackParams = createRollbackParams();
+    rollbackParams.setRunOnlyPrechecks(true);
+    TaskInfo taskInfo = submitRollback(rollbackParams);
+    assertEquals(Failure, taskInfo.getTaskState());
+    assertEquals(
+        Failure,
+        taskInfo.getSubTasks().stream()
+            .filter(t -> t.getTaskType() == TaskType.CheckForClusterServers)
+            .findFirst()
+            .orElseThrow()
+            .getTaskState());
+  }
+
+  @Test
+  public void testRollbackRunsConsistencyCheckAfterIopsAndGFlagsResizeFailedInDiskUpdate() {
+    // Disk_Update set every node Resizing with its processes up and failed before the gflags
+    // restart. The rollback restarts every master to revert the gflags, but they have a leader.
+    SpecificGFlags beforeFlags =
+        SpecificGFlags.construct(Map.of("master-before", "1"), Map.of("tserver-before", "2"));
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u ->
+                u.getUniverseDetails().getPrimaryCluster().userIntent.specificGFlags = beforeFlags);
+    seedFailedResize(/* changeInstance */ false, /* growVolume */ false, /* changeIops */ true);
+    seedFailedResizeTargetGFlags(
+        SpecificGFlags.construct(Map.of("master-before", "5"), Map.of("added-tserver", "y")));
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> u.getNodes().forEach(n -> n.state = NodeDetails.NodeState.Resizing));
+    stubCloudState(
+        DEFAULT_INSTANCE_TYPE,
+        NEW_DISK_IOPS,
+        NEW_DISK_THROUGHPUT,
+        DEFAULT_VOLUME_SIZE,
+        Instant.now().minus(Duration.ofHours(48)));
+    enableClusterConsistencyCheck();
+    stubLiveTabletServers(tserverIps());
+
+    ResizeNodeParams rollbackParams = createRollbackParams();
+    rollbackParams.getPrimaryCluster().userIntent.specificGFlags = beforeFlags;
+    rollbackParams.masterGFlags = new HashMap<>();
+    rollbackParams.tserverGFlags = new HashMap<>();
+    rollbackParams.getPrimaryCluster().userIntent.deviceInfo.diskIops = DEFAULT_DISK_IOPS;
+    rollbackParams.getPrimaryCluster().userIntent.deviceInfo.throughput = DEFAULT_DISK_THROUGHPUT;
+    rollbackParams.setRunOnlyPrechecks(true);
+    TaskInfo taskInfo = submitRollback(rollbackParams);
+    assertEquals(Success, taskInfo.getTaskState());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .anyMatch(t -> t.getTaskType() == TaskType.CheckForClusterServers));
+  }
+
+  @Test
+  public void testRollbackSkipNodeChecksSkipsConsistencyCheck() {
+    seedFailedResize(/* changeInstance */ true, /* growVolume */ false, /* changeIops */ false);
+    enableClusterConsistencyCheck();
+    List<String> liveIps = tserverIps();
+    liveIps.add("10.9.9.9");
+    stubLiveTabletServers(liveIps);
+
+    ResizeNodeParams rollbackParams = createRollbackParams();
+    rollbackParams.skipNodeChecks = true;
+    rollbackParams.setRunOnlyPrechecks(true);
+    TaskInfo taskInfo = submitRollback(rollbackParams);
+    assertEquals(Success, taskInfo.getTaskState());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.CheckForClusterServers));
+  }
+
+  @Test
+  public void testDiskOnlyRollbackSkipsConsistencyCheck() {
+    // The forward disk-only resize skips its prechecks, and so does reverting it.
+    seedFailedResize(/* changeInstance */ false, /* growVolume */ false, /* changeIops */ true);
+    stubCloudState(
+        DEFAULT_INSTANCE_TYPE,
+        NEW_DISK_IOPS,
+        NEW_DISK_THROUGHPUT,
+        DEFAULT_VOLUME_SIZE,
+        Instant.now().minus(Duration.ofHours(48)));
+    enableClusterConsistencyCheck();
+    List<String> liveIps = tserverIps();
+    liveIps.add("10.9.9.9");
+    stubLiveTabletServers(liveIps);
+
+    ResizeNodeParams rollbackParams = createRollbackParams();
+    rollbackParams.getPrimaryCluster().userIntent.deviceInfo.diskIops = DEFAULT_DISK_IOPS;
+    rollbackParams.getPrimaryCluster().userIntent.deviceInfo.throughput = DEFAULT_DISK_THROUGHPUT;
+    rollbackParams.setRunOnlyPrechecks(true);
+    TaskInfo taskInfo = submitRollback(rollbackParams);
+    assertEquals(Success, taskInfo.getTaskState());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.CheckForClusterServers));
+  }
+
+  /** The failed resize stopped these nodes, then failed back on the before type. */
+  private void markLeftStopped(Set<String> nodeNames) {
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u ->
+                nodeNames.forEach(
+                    name -> {
+                      NodeDetails node = u.getNode(name);
+                      node.cloudInfo.instance_type = DEFAULT_INSTANCE_TYPE;
+                      node.state = NodeDetails.NodeState.Resizing;
+                    }));
+  }
+
+  private void enableClusterConsistencyCheck() {
+    factory
+        .forUniverse(defaultUniverse)
+        .setValue(UniverseConfKeys.verifyClusterStateBeforeTask.getKey(), "true");
+  }
+
+  private List<String> tserverIps() {
+    return Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getNodes().stream()
+        .filter(n -> n.isTserver)
+        .map(n -> n.cloudInfo.private_ip)
+        .sorted()
+        .collect(Collectors.toCollection(ArrayList::new));
+  }
+
+  private void stubLiveTabletServers(List<String> ips) {
+    List<TabletServerInfo> servers = new ArrayList<>();
+    for (String ip : ips) {
+      TabletServerInfo info = new TabletServerInfo();
+      info.setPrivateRpcAddress(HostAndPort.fromParts(ip, 9100));
+      servers.add(info);
+    }
+    ListLiveTabletServersResponse response = mock(ListLiveTabletServersResponse.class);
+    when(response.getTabletServers()).thenReturn(servers);
+    try {
+      when(mockClient.listLiveTabletServers()).thenReturn(response);
+    } catch (Exception e) {
+      throw new RuntimeException(e);
+    }
   }
 
   /**

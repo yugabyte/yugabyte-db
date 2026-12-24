@@ -313,6 +313,7 @@ DECLARE_bool(enable_db_history_retention_pins);
 DECLARE_bool(enable_object_lock_fastpath);
 DECLARE_bool(enable_object_locking_for_table_locks);
 DECLARE_bool(enable_qos);
+DECLARE_bool(enable_tiered_storage);
 DECLARE_bool(enable_update_local_peer_min_index);
 DECLARE_bool(qos_system_dbs_use_shared_pool);
 DECLARE_bool(skip_fields_moved_to_xcluster_guarded_info);
@@ -456,15 +457,25 @@ bool ObjectLockFastpathEnabled() {
   return FLAGS_enable_object_lock_fastpath && FLAGS_enable_object_locking_for_table_locks;
 }
 
+std::function<void(NamespaceIdView)> MakeSequenceCacheEpochBumper(
+    const std::weak_ptr<PgClientServiceHolder>& pg_client_service) {
+  return [pg_client_service](NamespaceIdView namespace_id) {
+    auto db_oid = GetPgsqlDatabaseOid(namespace_id);
+    if (!db_oid.ok()) {
+      LOG(WARNING) << "Could not parse database OID for namespace "
+                   << namespace_id << ": " << db_oid;
+      return;
+    }
+
+    auto pg_client_service_holder = pg_client_service.lock();
+    if (pg_client_service_holder) {
+      pg_client_service_holder->impl.BumpDatabaseSequenceCacheEpoch(*db_oid);
+      VLOG(1) << "Bumped sequence cache epoch for database OID " << *db_oid;
+    }
+  };
+}
+
 }  // namespace
-
-struct TabletServer::PgClientServiceHolder {
-  template <class... Args>
-  explicit PgClientServiceHolder(Args&&... args) : impl(std::forward<Args>(args)...) {}
-
-  std::optional<PgClientServiceMockImpl> mock;
-  PgClientServiceImpl impl;
-};
 
 TabletServer::TabletServer(const TabletServerOptions& opts)
     : DbServerBase("TabletServer", opts, "yb.tabletserver", server::CreateMemTrackerForServer()),
@@ -648,7 +659,6 @@ void TabletServer::DoUpdateMasterAddresses() {
   auto new_master_addresses = opts_.GetMasterAddresses();
   heartbeater_->set_master_addresses(new_master_addresses);
   ysql_lease_manager_->UpdateMasterAddresses(new_master_addresses);
-  connectivity_poller_->UpdateMasterAddresses(new_master_addresses);
 }
 
 Status TabletServer::Init() {
@@ -896,6 +906,16 @@ Status TabletServer::GetRegistration(ServerRegistrationPB* reg, server::RpcOnly 
     reg->set_pg_port(FLAGS_ysql_conn_mgr_port);
   } else {
     reg->set_pg_port(pgsql_proxy_bind_address().port());
+  }
+  // Tiered storage is a preview feature: with it off the master must not learn or persist tiers,
+  // so a tserver registers none and the master treats its tiers as unknown, as for a tserver that
+  // predates the field. With it on, unlabeled data dirs are on kDefaultStorageTier, so this is
+  // never empty once the fs is open.
+  reg->clear_storage_tiers();
+  if (FLAGS_enable_tiered_storage) {
+    for (const auto& [tier, _] : fs_manager_->GetDataRootsByTier()) {
+      reg->add_storage_tiers(tier);
+    }
   }
   return Status::OK();
 }
@@ -1225,39 +1245,101 @@ Status TabletServer::KillPgUnlocked() const {
   return STATUS(IllegalState, "Pg killer callback not registered, cannot restart PG");
 }
 
-Status TabletServer::PopulateLiveTServers(const master::TSHeartbeatResponsePB& heartbeat_resp) {
-  std::lock_guard l(lock_);
-  // We reset the list each time, since we want to keep the tservers that are live from the
-  // master's perspective.
-  // TODO: In the future, we should enhance the logic here to keep track information retrieved
-  // from the master and compare it with information stored here. Based on this information, we
-  // can only send diff updates CQL clients about whether a node came up or went down.
-  live_tservers_.clear();
-  for (const auto& ts_info_pb : heartbeat_resp.tservers()) {
-    const auto& ts_uuid = ts_info_pb.tserver_instance().permanent_uuid();
-    live_tservers_[ts_uuid] = ts_info_pb;
-    if (!remote_tservers_.contains(ts_uuid)) {
-      remote_tservers_[ts_uuid] = std::make_shared<RemoteTabletServer>(ts_info_pb);
+void TabletServer::PopulateLiveTServers(const master::TSHeartbeatResponsePB& heartbeat_resp) {
+  if (heartbeat_resp.has_tserver_list_update()) {
+    ApplyTServerListUpdate(heartbeat_resp.tserver_list_update());
+  } else if (heartbeat_resp.tservers_size() > 0) {
+    // A master that predates versioned lists sends every live tserver on every heartbeat.
+    master::TServerListUpdatePB full;
+    full.set_full(true);
+    for (const auto& ts_info_pb : heartbeat_resp.tservers()) {
+      auto* entry = full.add_tservers();
+      *entry->mutable_instance() = ts_info_pb.tserver_instance();
+      *entry->mutable_registration() = ts_info_pb.registration();
+      entry->set_alive(true);
+    }
+    ApplyTServerListUpdate(full);
+  }
+}
+
+void TabletServer::ApplyTServerListUpdate(const master::TServerListUpdatePB& update) {
+  std::lock_guard l(live_tservers_mutex_);
+  // A delta is relative to the version this tserver sent; a stale one has nothing new.
+  if (!update.full() && update.version() <= tserver_list_version_) {
+    return;
+  }
+  if (update.full()) {
+    known_tservers_.clear();
+  }
+  for (const auto& ts_uuid : update.removed()) {
+    known_tservers_.erase(ts_uuid);
+  }
+  for (const auto& entry : update.tservers()) {
+    if (!entry.has_instance() || !entry.has_registration()) {
+      LOG(DFATAL) << "Tserver list entry without instance or registration: "
+                  << entry.ShortDebugString();
+      continue;
+    }
+    const auto& ts_uuid = entry.instance().permanent_uuid();
+    auto& known = known_tservers_[ts_uuid];
+    *known.info.mutable_tserver_instance() = entry.instance();
+    *known.info.mutable_registration() = entry.registration();
+    known.alive = entry.alive();
+    if (known.alive && !remote_tservers_.contains(ts_uuid)) {
+      remote_tservers_[ts_uuid] = std::make_shared<RemoteTabletServer>(known.info);
     }
   }
+  tserver_list_version_ = update.version();
   // Prune handles to the TServers that are no longer alive.
-  std::erase_if(remote_tservers_, [&](const auto& remote_ts_pair) REQUIRES(lock_) {
-    return !live_tservers_.contains(remote_ts_pair.first);
+  std::erase_if(remote_tservers_, [&](const auto& remote_ts_pair) REQUIRES(live_tservers_mutex_) {
+    auto it = known_tservers_.find(remote_ts_pair.first);
+    return it == known_tservers_.end() || !it->second.alive;
   });
-  return Status::OK();
+}
+
+uint64_t TabletServer::tserver_list_version() const {
+  SharedLock l(live_tservers_mutex_);
+  return tserver_list_version_;
+}
+
+std::vector<TabletServer::KnownTServer> TabletServer::GetKnownTServers() const {
+  SharedLock l(live_tservers_mutex_);
+  std::vector<KnownTServer> result;
+  result.reserve(known_tservers_.size());
+  for (const auto& [_, known] : known_tservers_) {
+    result.push_back(known);
+  }
+  return result;
+}
+
+void TabletServer::SetMasterHeartbeatInfo(MasterHeartbeatInfo info) {
+  std::lock_guard l(live_tservers_mutex_);
+  master_heartbeat_info_ = std::move(info);
+}
+
+void TabletServer::SetMasterHeartbeatFailure(Status status) {
+  std::lock_guard l(live_tservers_mutex_);
+  master_heartbeat_info_.last_failure = std::move(status);
+}
+
+TabletServer::MasterHeartbeatInfo TabletServer::GetMasterHeartbeatInfo() const {
+  SharedLock l(live_tservers_mutex_);
+  return master_heartbeat_info_;
 }
 
 Status TabletServer::GetLiveTServers(std::vector<master::TSInformationPB> *live_tservers) const {
-  SharedLock l(lock_);
-  live_tservers->reserve(live_tservers_.size());
-  for (const auto& [_, ts_info_pb] : live_tservers_) {
-    live_tservers->push_back(ts_info_pb);
+  SharedLock l(live_tservers_mutex_);
+  live_tservers->reserve(known_tservers_.size());
+  for (const auto& [_, known] : known_tservers_) {
+    if (known.alive) {
+      live_tservers->push_back(known.info);
+    }
   }
   return Status::OK();
 }
 
 Result<std::vector<RemoteTabletServerPtr>> TabletServer::GetRemoteTabletServers() const {
-  SharedLock l(lock_);
+  SharedLock l(live_tservers_mutex_);
   std::vector<RemoteTabletServerPtr> remote_tservers;
   remote_tservers.reserve(remote_tservers_.size());
   for (auto& [_, remote_ts_ptr] : remote_tservers_) {
@@ -1268,7 +1350,7 @@ Result<std::vector<RemoteTabletServerPtr>> TabletServer::GetRemoteTabletServers(
 
 Result<std::vector<RemoteTabletServerPtr>> TabletServer::GetRemoteTabletServers(
     const std::unordered_set<std::string>& ts_uuids) const {
-  SharedLock l(lock_);
+  SharedLock l(live_tservers_mutex_);
   std::vector<RemoteTabletServerPtr> remote_tservers;
   remote_tservers.reserve(ts_uuids.size());
   for (auto& ts_uuid : ts_uuids) {
@@ -2572,6 +2654,7 @@ void TabletServer::InvalidatePgTableCache(
     pg_client_service->impl.InvalidateTableCache(filter);
   }
 }
+
 Status TabletServer::SetupMessengerBuilder(rpc::MessengerBuilder* builder) {
   RETURN_NOT_OK(DbServerBase::SetupMessengerBuilder(builder));
 
@@ -2706,7 +2789,8 @@ void TabletServer::ApplyXClusterGuardedInfoIfNewer(const XClusterGuardedInfoPB& 
   }
   xcluster_guarded_info_version_ = term_and_count;
 
-  xcluster_context_->UpdateXClusterInfoPerNamespace(info.xcluster_info_per_namespace());
+  xcluster_context_->UpdateXClusterInfoPerNamespace(
+      info.xcluster_info_per_namespace(), MakeSequenceCacheEpochBumper(pg_client_service_));
   if (info.has_oid_cache_invalidations_count()) {
     UpdateOidCacheInvalidationsCount(info.oid_cache_invalidations_count());
   }
@@ -2720,7 +2804,8 @@ Status TabletServer::XClusterHandleMasterHeartbeatResponse(
   // deprecated fields and xcluster_guarded_info; prefer the latter.  See TryHeartbeat.
   if (!resp.has_xcluster_guarded_info() && !FLAGS_skip_fields_moved_to_xcluster_guarded_info) {
     xcluster_context_->UpdateXClusterInfoPerNamespace(
-        resp.deprecated_xcluster_heartbeat_info().xcluster_info_per_namespace());
+        resp.deprecated_xcluster_heartbeat_info().xcluster_info_per_namespace(),
+        MakeSequenceCacheEpochBumper(pg_client_service_));
   }
   // Update lease now that we have already updated the information it protects with fresh info.
   // (ApplyXClusterGuardedInfoIfNewer is called by the heartbeater right before this function.)
@@ -2905,6 +2990,10 @@ Status TabletServer::SetCDCServiceEnabled() {
 
 TserverXClusterContextIf& TabletServer::GetXClusterContext() const {
   return *xcluster_context_;
+}
+
+bool TabletServer::IsXClusterAutomaticModeTarget(const NamespaceId& namespace_id) const {
+  return xcluster_context_->IsTargetAndInAutomaticMode(namespace_id);
 }
 
 void TabletServer::ScheduleCheckLaggingCatalogVersions() {
@@ -3204,7 +3293,8 @@ TabletServer::AllocateObjectLockSharedState() const {
     if (result.ok()) {
       return std::move(*result);
     }
-    LOG(DFATAL) << "Failed to allocate new object lock shared state: " << result.status();
+    LOG_IF(DFATAL, !result.status().IsShutdownInProgress())
+        << "Failed to allocate new object lock shared state: " << result.status();
   }
   return std::nullopt;
 }

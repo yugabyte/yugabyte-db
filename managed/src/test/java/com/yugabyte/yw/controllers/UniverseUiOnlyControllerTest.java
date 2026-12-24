@@ -10,6 +10,7 @@ import static com.yugabyte.yw.common.AssertHelper.assertValue;
 import static com.yugabyte.yw.common.ModelFactory.createUniverse;
 import static com.yugabyte.yw.common.PlacementInfoUtil.getAzUuidToNumNodes;
 import static com.yugabyte.yw.common.PlacementInfoUtil.updateUniverseDefinition;
+import static com.yugabyte.yw.common.RedactingService.SECRET_REPLACEMENT;
 import static com.yugabyte.yw.forms.UniverseConfigureTaskParams.ClusterOperationType.CREATE;
 import static com.yugabyte.yw.forms.UniverseConfigureTaskParams.ClusterOperationType.EDIT;
 import static org.hamcrest.CoreMatchers.allOf;
@@ -24,6 +25,7 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static play.test.Helpers.contentAsString;
@@ -46,7 +48,10 @@ import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ProviderInitializer;
+import com.yugabyte.yw.common.TestHelper;
 import com.yugabyte.yw.common.TestUtils;
+import com.yugabyte.yw.common.certmgmt.CertConfigType;
+import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.forms.UniverseConfigureTaskParams;
@@ -58,6 +63,7 @@ import com.yugabyte.yw.forms.UpgradeParams;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeTaskType;
 import com.yugabyte.yw.models.AccessKey;
 import com.yugabyte.yw.models.AvailabilityZone;
+import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.InstanceType;
 import com.yugabyte.yw.models.NodeInstance;
@@ -75,11 +81,13 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import junitparams.JUnitParamsRunner;
@@ -94,6 +102,9 @@ import play.mvc.Result;
 @RunWith(JUnitParamsRunner.class)
 @Slf4j
 public class UniverseUiOnlyControllerTest extends UniverseCreateControllerTestBase {
+
+  private static final String LDAP_HBA =
+      "host all all 0.0.0.0/0 ldap ldapbindpasswd=dummy-hba-pass";
 
   @Override
   public Result sendCreateRequest(ObjectNode bodyJson) {
@@ -322,6 +333,46 @@ public class UniverseUiOnlyControllerTest extends UniverseCreateControllerTestBa
     assertAuditEntry(0, customer.getUuid());
   }
 
+  // configure (EDIT) keeps the universe's port for every port that the request leaves out.
+  @Test
+  public void testConfigureEditKeepsPortsTheRequestLeavesOut() {
+    Provider p = ModelFactory.awsProvider(customer);
+    Universe u = createUniverse(customer.getId());
+    Region r = Region.create(p, "region-1", "PlacementRegion 1", "default-image");
+    AvailabilityZone.createOrThrow(r, "az-1", "PlacementAZ 1", "subnet-1");
+    InstanceType i =
+        InstanceType.upsert(
+            p.getUuid(), "c3.xlarge", 10, 5.5, new InstanceType.InstanceTypeDetails());
+    UniverseDefinitionTaskParams utd = new UniverseDefinitionTaskParams();
+    utd.setUniverseUUID(u.getUniverseUUID());
+    UniverseDefinitionTaskParams.UserIntent ui = getTestUserIntent(r, p, i, 3);
+    ui.universeName = u.getName();
+    ui.ybSoftwareVersion = "1.0";
+    utd.upsertPrimaryCluster(ui, null, null);
+    PlacementInfoUtil.updateUniverseDefinition(
+        utd,
+        customer.getId(),
+        utd.getPrimaryCluster().uuid,
+        UniverseConfigureTaskParams.ClusterOperationType.CREATE);
+    utd.communicationPorts.otelCollectorMetricsPort = 8899;
+    utd.communicationPorts.masterHttpPort = 7011;
+    Universe.saveDetails(u.getUniverseUUID(), universe -> universe.setUniverseDetails(utd));
+    u = Universe.getOrBadRequest(u.getUniverseUUID());
+
+    ObjectNode editJson = (ObjectNode) Json.toJson(u.getUniverseDetails());
+    editJson.set("communicationPorts", Json.newObject().put("masterHttpPort", 7012));
+    Result result = sendPrimaryEditConfigureRequest(editJson);
+    assertOk(result);
+    JsonNode ports = Json.parse(contentAsString(result)).get("communicationPorts");
+    assertEquals(7012, ports.get("masterHttpPort").asInt());
+    assertEquals(8899, ports.get("otelCollectorMetricsPort").asInt());
+
+    // Ports that are not a JSON object give 400, not the universe's ports.
+    editJson.put("communicationPorts", "abc");
+    result = assertPlatformException(() -> sendPrimaryEditConfigureRequest(editJson));
+    assertBadRequest(result, "communicationPorts must be a JSON object.");
+  }
+
   @Test
   public void testCustomConfigureEditWithPureExpand() {
     Provider p = ModelFactory.awsProvider(customer);
@@ -378,6 +429,132 @@ public class UniverseUiOnlyControllerTest extends UniverseCreateControllerTestBa
   }
 
   @Test
+  public void testConfigureEditResetRedactsStoredLdapGFlags() {
+    enableGFlagsSensitiveDataApiRedaction();
+    Universe u = setUpUniverseWithLdapGFlags();
+    UniverseDefinitionTaskParams taskParams = u.getUniverseDetails();
+    // A reset returns the stored clusters, whatever gflags the request has.
+    taskParams.getPrimaryCluster().userIntent.specificGFlags =
+        SpecificGFlags.construct(Collections.emptyMap(), Collections.emptyMap());
+    taskParams.resetAZConfig = true;
+    Result result = sendPrimaryEditConfigureRequest((ObjectNode) Json.toJson(taskParams));
+    assertOk(result);
+    String body = contentAsString(result);
+    assertFalse(body, body.contains("dummy-bind-pass"));
+    assertFalse(body, body.contains("dummy-hba-pass"));
+    JsonNode tserverGFlags =
+        Json.parse(body).at("/clusters/0/userIntent/specificGFlags/perProcessFlags/value/TSERVER");
+    assertEquals(SECRET_REPLACEMENT, tserverGFlags.get("ycql_ldap_bind_passwd").asText());
+    assertEquals(
+        LDAP_HBA.replace("dummy-hba-pass", SECRET_REPLACEMENT),
+        tserverGFlags.get(GFlagsUtil.YSQL_HBA_CONF_CSV).asText());
+    assertEquals(
+        storedPrimaryIntent(u).specificGFlags,
+        bindConfigureResponse(body, u).getPrimaryCluster().userIntent.specificGFlags);
+  }
+
+  @Test
+  public void testConfigureEditResetRedactsStoredKubernetesOverrides() {
+    enableGFlagsSensitiveDataApiRedaction();
+    Universe u = setUpUniverseWithK8sOverrides();
+    UniverseDefinitionTaskParams taskParams = u.getUniverseDetails();
+    taskParams.getPrimaryCluster().userIntent.universeOverrides = null;
+    taskParams.getPrimaryCluster().userIntent.azOverrides = null;
+    taskParams.resetAZConfig = true;
+    Result result = sendPrimaryEditConfigureRequest((ObjectNode) Json.toJson(taskParams));
+    assertOk(result);
+    String body = contentAsString(result);
+    assertFalse(body, body.contains("dummy-ovr-pass"));
+    assertFalse(body, body.contains("dummy-az-pass"));
+    UserIntent stored = storedPrimaryIntent(u);
+    UserIntent bound = bindConfigureResponse(body, u).getPrimaryCluster().userIntent;
+    assertEquals(stored.universeOverrides, bound.universeOverrides);
+    assertEquals(stored.azOverrides, bound.azOverrides);
+  }
+
+  @Test
+  public void testConfigureEditReturnsChangedAzOverridesAsSent() {
+    enableGFlagsSensitiveDataApiRedaction();
+    Universe u = setUpUniverseWithK8sOverrides();
+    UniverseDefinitionTaskParams taskParams = u.getUniverseDetails();
+    String changed = K8S_AZ_OVERRIDES.replace("dummy-az-pass", "dummy-new-pass");
+    taskParams.getPrimaryCluster().userIntent.azOverrides.put("az-2", changed);
+    Result result = sendPrimaryEditConfigureRequest((ObjectNode) Json.toJson(taskParams));
+    assertOk(result);
+    String body = contentAsString(result);
+    assertFalse(body, body.contains("dummy-ovr-pass"));
+    assertFalse(body, body.contains("dummy-az-pass"));
+    assertEquals(changed, Json.parse(body).at("/clusters/0/userIntent/azOverrides/az-2").asText());
+    UserIntent bound = bindConfigureResponse(body, u).getPrimaryCluster().userIntent;
+    assertEquals(Map.of("az-1", K8S_AZ_OVERRIDES, "az-2", changed), bound.azOverrides);
+  }
+
+  @Test
+  public void testConfigureEditReturnsChangedGFlagsAsSent() {
+    enableGFlagsSensitiveDataApiRedaction();
+    Universe u = setUpUniverseWithLdapGFlags();
+    UniverseDefinitionTaskParams taskParams = u.getUniverseDetails();
+    SpecificGFlags requested =
+        SpecificGFlags.construct(
+            Collections.emptyMap(),
+            Map.of(
+                "ycql_ldap_bind_passwd", "dummy-new-pass", GFlagsUtil.YSQL_HBA_CONF_CSV, LDAP_HBA));
+    taskParams.getPrimaryCluster().userIntent.specificGFlags = requested;
+    Result result = sendPrimaryEditConfigureRequest((ObjectNode) Json.toJson(taskParams));
+    assertOk(result);
+    String body = contentAsString(result);
+    assertEquals(
+        requested, bindConfigureResponse(body, u).getPrimaryCluster().userIntent.specificGFlags);
+    assertEquals(
+        requested,
+        Json.fromJson(
+            Json.parse(body).at("/clusters/0/userIntent/specificGFlags"), SpecificGFlags.class));
+  }
+
+  @Test
+  public void testConfigureReadReplicaCreateRedactsOnlyTheStoredPrimaryGFlags() {
+    enableGFlagsSensitiveDataApiRedaction();
+    Universe u = setUpUniverseWithLdapGFlags();
+    UniverseDefinitionTaskParams taskParams = u.getUniverseDetails();
+    UserIntent readOnlyIntent = taskParams.getPrimaryCluster().userIntent.clone();
+    readOnlyIntent.specificGFlags =
+        SpecificGFlags.construct(
+            Collections.emptyMap(), Map.of("ycql_ldap_bind_passwd", "dummy-rr-pass"));
+    taskParams.upsertCluster(readOnlyIntent, null, null, UUID.randomUUID());
+    Result result = sendAsyncCreateConfigureRequest((ObjectNode) Json.toJson(taskParams));
+    assertOk(result);
+    String body = contentAsString(result);
+    assertFalse(body, body.contains("dummy-bind-pass"));
+    assertFalse(body, body.contains("dummy-hba-pass"));
+    assertTrue(body, body.contains("dummy-rr-pass"));
+    assertEquals(
+        storedPrimaryIntent(u).specificGFlags,
+        bindConfigureResponse(body, u).getPrimaryCluster().userIntent.specificGFlags);
+  }
+
+  @Test
+  public void testConfigureRejectsAnotherCustomersUniverse() {
+    Universe u = setUpUniverseWithLdapGFlags();
+    UniverseDefinitionTaskParams taskParams = u.getUniverseDetails();
+    taskParams.resetAZConfig = true;
+    ObjectNode bodyJson = (ObjectNode) Json.toJson(taskParams);
+    bodyJson.put("currentClusterType", "PRIMARY");
+    bodyJson.put("clusterOperation", "EDIT");
+    Customer otherCustomer = ModelFactory.testCustomer("tc2", "Test Customer 2");
+    String otherAuthToken =
+        ModelFactory.testUser(otherCustomer, "other@customer.com").createAuthToken();
+    Result result =
+        assertPlatformException(
+            () ->
+                doRequestWithAuthTokenAndBody(
+                    "POST",
+                    "/api/customers/" + otherCustomer.getUuid() + "/universe_configure",
+                    otherAuthToken,
+                    bodyJson));
+    assertBadRequest(result, "doesn't belong to Customer");
+  }
+
+  @Test
   public void testOnPremConfigureValidAZNodeComboNonEmptyNodeDetailsSet() {
     Provider p = ModelFactory.newProvider(customer, Common.CloudType.onprem);
     Region r = Region.create(p, "region-1", "PlacementRegion 1", "default-image");
@@ -396,6 +573,171 @@ public class UniverseUiOnlyControllerTest extends UniverseCreateControllerTestBa
     Result result = sendPrimaryCreateConfigureRequest(topJson);
     assertOk(result);
     assertAuditEntry(1, customer.getUuid());
+  }
+
+  @Test
+  public void testConfigurePartitionsWithDefaultRegion() {
+    Provider p = ModelFactory.newProvider(customer, Common.CloudType.onprem);
+    Region r = Region.create(p, "region-1", "PlacementRegion 1", "default-image");
+    AvailabilityZone az1 = AvailabilityZone.createOrThrow(r, "az-1", "PlacementAZ 1", "subnet-1");
+    UniverseDefinitionTaskParams taskParams = setupOnPremTestData(6, p, r, List.of(az1));
+    Cluster primaryCluster = taskParams.getPrimaryCluster();
+    updateUniverseDefinition(taskParams, customer.getId(), primaryCluster.uuid, CREATE);
+    primaryCluster.placementInfo.cloudList.get(0).defaultRegion = r.getUuid();
+    UniverseDefinitionTaskParams.PartitionInfo partition =
+        new UniverseDefinitionTaskParams.PartitionInfo();
+    partition.setName("Default");
+    partition.setDefaultPartition(true);
+    partition.setReplicationFactor(primaryCluster.userIntent.replicationFactor);
+    partition.setPlacement(primaryCluster.placementInfo);
+    primaryCluster.setPartitions(List.of(partition));
+
+    ObjectNode topJson = (ObjectNode) Json.toJson(taskParams);
+    Result result = assertPlatformException(() -> sendPrimaryCreateConfigureRequest(topJson));
+    assertBadRequest(result, "Default region cannot be set for a primary cluster with partitions");
+  }
+
+  // newUI selects the partitions path in configure(); only the v2 handler may set it.
+  @Test
+  public void testConfigureIgnoresNewUIFromRequest() {
+    Provider p = ModelFactory.newProvider(customer, Common.CloudType.onprem);
+    Region r = Region.create(p, "region-1", "PlacementRegion 1", "default-image");
+    AvailabilityZone az1 = AvailabilityZone.createOrThrow(r, "az-1", "PlacementAZ 1", "subnet-1");
+    UniverseDefinitionTaskParams taskParams = setupOnPremTestData(6, p, r, List.of(az1));
+    updateUniverseDefinition(
+        taskParams, customer.getId(), taskParams.getPrimaryCluster().uuid, CREATE);
+
+    ObjectNode topJson = (ObjectNode) Json.toJson(taskParams);
+    topJson.put("newUI", true);
+    Result result = sendPrimaryCreateConfigureRequest(topJson);
+    assertOk(result);
+    assertFalse(Json.parse(contentAsString(result)).get("newUI").asBoolean());
+  }
+
+  // The cluster placement has no default region; only the partition placement does.
+  private ObjectNode partitionWithDefaultRegionRequest() {
+    Provider p = ModelFactory.newProvider(customer, Common.CloudType.onprem);
+    Region r = Region.create(p, "region-1", "PlacementRegion 1", "default-image");
+    AvailabilityZone az1 = AvailabilityZone.createOrThrow(r, "az-1", "PlacementAZ 1", "subnet-1");
+    UniverseDefinitionTaskParams taskParams = setupOnPremTestData(6, p, r, List.of(az1));
+    Cluster primaryCluster = taskParams.getPrimaryCluster();
+    primaryCluster.userIntent.universeName = "partitions-default-region";
+    updateUniverseDefinition(taskParams, customer.getId(), primaryCluster.uuid, CREATE);
+    PlacementInfo partitionPlacement =
+        Json.fromJson(Json.toJson(primaryCluster.placementInfo), PlacementInfo.class);
+    partitionPlacement.cloudList.get(0).defaultRegion = r.getUuid();
+    UniverseDefinitionTaskParams.PartitionInfo partition =
+        new UniverseDefinitionTaskParams.PartitionInfo();
+    partition.setName("Default");
+    partition.setDefaultPartition(true);
+    partition.setReplicationFactor(primaryCluster.userIntent.replicationFactor);
+    partition.setPlacement(partitionPlacement);
+    primaryCluster.setPartitions(List.of(partition));
+    return (ObjectNode) Json.toJson(taskParams);
+  }
+
+  @Test
+  public void testConfigurePartitionPlacementWithDefaultRegion() {
+    ObjectNode topJson = partitionWithDefaultRegionRequest();
+    Result result = assertPlatformException(() -> sendPrimaryCreateConfigureRequest(topJson));
+    assertBadRequest(result, "Default region cannot be set for a primary cluster with partitions");
+  }
+
+  @Test
+  public void testCreatePartitionPlacementWithDefaultRegion() {
+    Provider p = ModelFactory.awsProvider(customer);
+    String accessKeyCode = "someKeyCode";
+    AccessKey.create(p.getUuid(), accessKeyCode, new AccessKey.KeyInfo());
+    Region r = Region.create(p, "region-1", "PlacementRegion 1", "default-image");
+    AvailabilityZone.createOrThrow(r, "az-1", "PlacementAZ 1", "subnet-1");
+    AvailabilityZone.createOrThrow(r, "az-2", "PlacementAZ 2", "subnet-2");
+    InstanceType i =
+        InstanceType.upsert(
+            p.getUuid(), "c3.xlarge", 10, 5.5, new InstanceType.InstanceTypeDetails());
+    ObjectNode userIntentJson =
+        Json.newObject()
+            .put("universeName", "PartitionsDefaultRegion")
+            .put("instanceType", i.getInstanceTypeCode())
+            .put("replicationFactor", 3)
+            .put("numNodes", 3)
+            .put("provider", p.getUuid().toString())
+            .put("enableYSQL", "false")
+            .put("accessKeyCode", accessKeyCode)
+            .put("ybSoftwareVersion", "0.0.0.1-b1");
+    userIntentJson.set("regionList", Json.newArray().add(r.getUuid().toString()));
+    userIntentJson.set("deviceInfo", createValidDeviceInfo(Common.CloudType.aws));
+    PlacementInfo placementInfo = placement(p, 2);
+    ObjectNode bodyJson = Json.newObject();
+    setClustersAndNodeDetailsSet(bodyJson, userIntentJson, placementInfo, i.getInstanceTypeCode());
+    PlacementInfo partitionPlacement =
+        Json.fromJson(Json.toJson(placementInfo), PlacementInfo.class);
+    partitionPlacement.cloudList.get(0).defaultRegion = r.getUuid();
+    UniverseDefinitionTaskParams.PartitionInfo partition =
+        new UniverseDefinitionTaskParams.PartitionInfo();
+    partition.setName("Default");
+    partition.setDefaultPartition(true);
+    partition.setReplicationFactor(3);
+    partition.setPlacement(partitionPlacement);
+    ((ObjectNode) bodyJson.get("clusters").get(0))
+        .set("partitions", Json.toJson(List.of(partition)));
+
+    Result result = assertPlatformException(() -> sendCreateRequest(bodyJson));
+    assertBadRequest(result, "Default region cannot be set for a primary cluster with partitions");
+    verify(mockCommissioner, never()).submit(any(TaskType.class), any());
+  }
+
+  @Test
+  public void testUpdatePartitionsWithDefaultRegion() {
+    Provider p = ModelFactory.awsProvider(customer);
+    Region r = Region.create(p, "region-1", "PlacementRegion 1", "default-image");
+    AvailabilityZone.createOrThrow(r, "az-1", "PlacementAZ 1", "subnet-1");
+    AvailabilityZone.createOrThrow(r, "az-2", "PlacementAZ 2", "subnet-2");
+    AvailabilityZone.createOrThrow(r, "az-3", "PlacementAZ 3", "subnet-3");
+    PlacementInfo placementInfo = placement(p);
+    Universe u =
+        createUniverse(
+            "Test Universe", UUID.randomUUID(), customer.getId(), CloudType.aws, placementInfo);
+    InstanceType i =
+        InstanceType.upsert(
+            p.getUuid(), "c3.xlarge", 10, 5.5, new InstanceType.InstanceTypeDetails());
+
+    ObjectNode userIntentJson =
+        Json.newObject()
+            .put("universeName", u.getName())
+            .put("instanceType", i.getInstanceTypeCode())
+            .put("replicationFactor", 3)
+            .put("numNodes", 3)
+            .put("provider", p.getUuid().toString());
+    userIntentJson.set("regionList", Json.newArray().add(r.getUuid().toString()));
+    Cluster cluster = u.getUniverseDetails().clusters.get(0);
+    PlacementInfo partitionPlacement =
+        Json.fromJson(Json.toJson(placementInfo), PlacementInfo.class);
+    partitionPlacement.cloudList.get(0).defaultRegion = r.getUuid();
+    UniverseDefinitionTaskParams.PartitionInfo partition =
+        new UniverseDefinitionTaskParams.PartitionInfo();
+    partition.setName("Default");
+    partition.setDefaultPartition(true);
+    partition.setReplicationFactor(3);
+    partition.setPlacement(partitionPlacement);
+    ObjectNode clusterJson = Json.newObject();
+    clusterJson.set("userIntent", userIntentJson);
+    clusterJson.set("placementInfo", Json.toJson(placementInfo));
+    clusterJson.set("partitions", Json.toJson(List.of(partition)));
+    clusterJson.set("uuid", Json.toJson(cluster.uuid));
+    ObjectNode bodyJson = Json.newObject();
+    bodyJson.set("clusters", Json.newArray().add(clusterJson));
+    bodyJson.put("nodePrefix", u.getUniverseDetails().nodePrefix);
+    bodyJson.set(
+        "nodeDetailsSet",
+        nodeDetailsSetJson(
+            placementInfo, cluster.uuid, NodeState.ToBeAdded, i.getInstanceTypeCode()));
+
+    String url = "/api/customers/" + customer.getUuid() + "/universes/" + u.getUniverseUUID();
+    Result result =
+        assertPlatformException(
+            () -> doRequestWithAuthTokenAndBody("PUT", url, authToken, bodyJson));
+    assertBadRequest(result, "Default region cannot be set for a primary cluster with partitions");
+    verify(mockCommissioner, never()).submit(any(TaskType.class), any());
   }
 
   @Test
@@ -1053,6 +1395,16 @@ public class UniverseUiOnlyControllerTest extends UniverseCreateControllerTestBa
     bodyJson.set("nodeDetailsSet", nodeDetailsJsonArray);
 
     String url = "/api/customers/" + customer.getUuid() + "/universes/" + u.getUniverseUUID();
+    // An edit validates a changed port as create does: 9300 is the node exporter port.
+    bodyJson.set("communicationPorts", Json.newObject().put("otelCollectorMetricsPort", 9300));
+    Result bad =
+        assertPlatformException(
+            () -> doRequestWithAuthTokenAndBody("PUT", url, authToken, bodyJson));
+    assertBadRequest(
+        bad,
+        "Invalid communicationPorts: nodeExporterPort, otelCollectorMetricsPort share port 9300.");
+    bodyJson.remove("communicationPorts");
+
     Result result = doRequestWithAuthTokenAndBody("PUT", url, authToken, bodyJson);
     assertOk(result);
     ArgumentCaptor<UniverseDefinitionTaskParams> captor =
@@ -1857,6 +2209,52 @@ public class UniverseUiOnlyControllerTest extends UniverseCreateControllerTestBa
   }
 
   @Test
+  public void testExpandDiskSizeKeepsStoredGFlags() {
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseDefinitionTaskParams.class)))
+        .thenReturn(fakeTaskUUID);
+    Universe u = createUniverse(customer.getId());
+    setupDiskUpdateTest(100, "c4.xlarge", PublicCloudConstants.StorageType.GP2, u);
+    SpecificGFlags stored =
+        SpecificGFlags.construct(Map.of("master-flag", "1"), Map.of("tserver-flag", "2"));
+    u =
+        Universe.saveDetails(
+            u.getUniverseUUID(),
+            univ ->
+                univ.getUniverseDetails().getPrimaryCluster().userIntent.specificGFlags =
+                    stored.clone());
+
+    UniverseDefinitionTaskParams request =
+        Json.fromJson(Json.toJson(u.getUniverseDetails()), UniverseDefinitionTaskParams.class);
+    UserIntent requestIntent = request.getPrimaryCluster().userIntent;
+    requestIntent.specificGFlags =
+        SpecificGFlags.construct(Map.of("master-flag", "1"), Map.of("tserver-flag", "3"));
+    requestIntent.tserverGFlags = new HashMap<>(Map.of("tserver-flag", "3"));
+    ObjectNode bodyJson = (ObjectNode) Json.toJson(request);
+    bodyJson.put("size", 150);
+
+    String url =
+        "/api/customers/"
+            + customer.getUuid()
+            + "/universes/"
+            + u.getUniverseUUID()
+            + "/disk_update";
+    Result result = doRequestWithAuthTokenAndBody("POST", url, authToken, bodyJson);
+    assertOk(result);
+    ArgumentCaptor<UniverseDefinitionTaskParams> argCaptor =
+        ArgumentCaptor.forClass(UniverseDefinitionTaskParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.UpdateDiskSize), argCaptor.capture());
+    UserIntent submitted = argCaptor.getValue().getPrimaryCluster().userIntent;
+    UserIntent storedIntent =
+        Universe.getOrBadRequest(u.getUniverseUUID())
+            .getUniverseDetails()
+            .getPrimaryCluster()
+            .userIntent;
+    assertEquals(stored, submitted.specificGFlags);
+    assertEquals(storedIntent.tserverGFlags, submitted.tserverGFlags);
+  }
+
+  @Test
   public void testGetUpdateOptionsCreate() throws IOException {
     testGetAvailableOptions(x -> {}, CREATE, UniverseDefinitionTaskParams.UpdateOptions.UPDATE);
   }
@@ -1864,6 +2262,31 @@ public class UniverseUiOnlyControllerTest extends UniverseCreateControllerTestBa
   @Test
   public void testGetUpdateOptionsEditEmpty() throws IOException {
     testGetAvailableOptions(x -> {}, EDIT);
+  }
+
+  // A port change blocks smart resize. On a universe with custom ports, a resize body that leaves
+  // out the ports changes no port, so smart resize stays possible.
+  @Test
+  public void testGetUpdateOptionsEditKeepsPortsTheBodyLeavesOut() throws IOException {
+    testGetAvailableOptions(
+        CloudType.aws,
+        x ->
+            TestUtils.updateDeviceInfo(
+                x.getPrimaryCluster().userIntent,
+                UniverseTaskBase.ServerType.TSERVER,
+                deviceInfo -> deviceInfo.volumeSize += 50),
+        (universe, body) -> {
+          Universe.saveDetails(
+              universe.getUniverseUUID(),
+              univ -> {
+                UniverseDefinitionTaskParams details = univ.getUniverseDetails();
+                details.communicationPorts.otelCollectorMetricsPort = 8899;
+                univ.setUniverseDetails(details);
+              });
+          body.remove("communicationPorts");
+        },
+        EDIT,
+        UniverseDefinitionTaskParams.UpdateOptions.SMART_RESIZE_NON_RESTART);
   }
 
   @Test
@@ -2221,6 +2644,28 @@ public class UniverseUiOnlyControllerTest extends UniverseCreateControllerTestBa
   }
 
   @Test
+  public void testUniverseUpdateChangeGFlagsErrorRedactsLdapGFlags() {
+    Universe u = setUpUniverseWithLdapGFlags();
+    u = addNode(u);
+    u.getUniverseDetails().getPrimaryCluster().userIntent.specificGFlags =
+        SpecificGFlags.construct(
+            Collections.emptyMap(),
+            Map.of(
+                "ycql_ldap_bind_passwd", "dummy-new-pass", GFlagsUtil.YSQL_HBA_CONF_CSV, LDAP_HBA));
+    String url = "/api/customers/" + customer.getUuid() + "/universes/" + u.getUniverseUUID();
+    JsonNode bodyJson = Json.toJson(u.getUniverseDetails());
+    Result result =
+        assertPlatformException(
+            () -> doRequestWithAuthTokenAndBody("PUT", url, authToken, bodyJson));
+    assertErrorResponse(result, "Cannot change tserver gflags for existing node");
+    String body = contentAsString(result);
+    for (String secret : List.of("dummy-bind-pass", "dummy-new-pass", "dummy-hba-pass")) {
+      assertFalse(body, body.contains(secret));
+    }
+    assertTrue(body, body.contains("ldapbindpasswd=" + SECRET_REPLACEMENT));
+  }
+
+  @Test
   public void testUniverseUpdateFipsGFlagDisabledFail() {
     Universe u = setUpUniverse();
     u =
@@ -2288,6 +2733,119 @@ public class UniverseUiOnlyControllerTest extends UniverseCreateControllerTestBa
         result, "Cannot change node prefix (from yb-tc-Test universe to new_prefix)");
   }
 
+  @Test
+  public void testUniverseUpdateK8sChangeClientToNodeEncryptFail() {
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.EditKubernetesUniverse);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseDefinitionTaskParams.class)))
+        .thenReturn(fakeTaskUUID);
+    Universe u = setUpUniverse(CloudType.kubernetes);
+    u =
+        Universe.saveDetails(
+            u.getUniverseUUID(),
+            universe -> {
+              universe.updateConfig(Map.of(Universe.HELM2_LEGACY, "true"));
+              UserIntent intent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
+              intent.ybSoftwareVersion = "2.7.9.0";
+              intent.enableClientToNodeEncrypt = true;
+              intent.enableNodeToNodeEncrypt = false;
+            });
+    // Without the TLS change, this edit would be submitted.
+    Universe edited = addNode(u);
+    edited.getUniverseDetails().getPrimaryCluster().userIntent.enableClientToNodeEncrypt = false;
+    Result result = assertPlatformException(() -> doUpdateRequest(edited));
+    assertErrorResponse(
+        result,
+        "Cannot change encryption in transit through EditUniverse (enableClientToNodeEncrypt from"
+            + " true to false).");
+    verify(mockCommissioner, never()).submit(any(TaskType.class), any());
+  }
+
+  @Test
+  public void testUniverseUpdateOnlyNodeToNodeEncryptChangedFail() {
+    Universe u = setUpUniverse();
+    u.getUniverseDetails().getPrimaryCluster().userIntent.enableNodeToNodeEncrypt = true;
+    Result result = assertPlatformException(() -> doUpdateRequest(u));
+    // Not "No changes that could be applied by EditUniverse".
+    assertErrorResponse(
+        result,
+        "Cannot change encryption in transit through EditUniverse (enableNodeToNodeEncrypt from"
+            + " false to true).");
+  }
+
+  @Test
+  public void testUniverseUpdateIgnoresChangedCAs() throws Exception {
+    stubEditSubmit();
+    UUID rootCA = createCA("root_ca.crt");
+    UUID clientRootCA = createCA("client_ca.crt");
+    Universe u = addNode(setUpUniverseWithCAs(rootCA, clientRootCA, false));
+    u.getUniverseDetails().rootCA = UUID.randomUUID();
+    u.getUniverseDetails().setClientRootCA(UUID.randomUUID());
+    u.getUniverseDetails().rootAndClientRootCASame = true;
+    assertOk(doUpdateRequest(u));
+    assertCAs(captureEditParams(), rootCA, clientRootCA);
+  }
+
+  @Test
+  public void testUniverseUpdateWithoutCAFieldsKeepsStoredOnes() throws Exception {
+    stubEditSubmit();
+    UUID rootCA = createCA("root_ca.crt");
+    UUID clientRootCA = createCA("client_ca.crt");
+    Universe u = addNode(setUpUniverseWithCAs(rootCA, clientRootCA, false));
+    // As the CLI sends it. The omitted rootAndClientRootCASame reads as true.
+    assertOk(doUpdateRequest(u, "rootCA", "clientRootCA", "rootAndClientRootCASame"));
+    assertCAs(captureEditParams(), rootCA, clientRootCA);
+  }
+
+  private static void assertCAs(
+      UniverseDefinitionTaskParams params, UUID rootCA, UUID clientRootCA) {
+    assertFalse(params.rootAndClientRootCASame);
+    assertEquals(rootCA, params.rootCA);
+    assertEquals(clientRootCA, params.getClientRootCA());
+  }
+
+  private Result doUpdateRequest(Universe u, String... omittedFields) {
+    ObjectNode body = (ObjectNode) Json.toJson(u.getUniverseDetails());
+    body.remove(Arrays.asList(omittedFields));
+    String url = "/api/customers/" + customer.getUuid() + "/universes/" + u.getUniverseUUID();
+    return doRequestWithAuthTokenAndBody("PUT", url, authToken, body);
+  }
+
+  private void stubEditSubmit() {
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseDefinitionTaskParams.class)))
+        .thenReturn(FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse));
+  }
+
+  private UniverseDefinitionTaskParams captureEditParams() {
+    ArgumentCaptor<UniverseDefinitionTaskParams> captor =
+        ArgumentCaptor.forClass(UniverseDefinitionTaskParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.EditUniverse), captor.capture());
+    return captor.getValue();
+  }
+
+  // The edit response reads the CA's file.
+  private UUID createCA(String fileName) throws Exception {
+    return ModelFactory.createCertificateInfo(
+            customer.getUuid(),
+            TestHelper.createTempFile(fileName, "test content"),
+            CertConfigType.SelfSigned)
+        .getUuid();
+  }
+
+  private Universe setUpUniverseWithCAs(
+      UUID rootCA, UUID clientRootCA, boolean rootAndClientRootCASame) {
+    Universe u = setUpUniverse();
+    return Universe.saveDetails(
+        u.getUniverseUUID(),
+        universe -> {
+          UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+          details.getPrimaryCluster().userIntent.enableNodeToNodeEncrypt = rootCA != null;
+          details.getPrimaryCluster().userIntent.enableClientToNodeEncrypt = true;
+          details.rootAndClientRootCASame = rootAndClientRootCASame;
+          details.rootCA = rootCA;
+          details.setClientRootCA(clientRootCA);
+        });
+  }
+
   private Universe addNode(Universe u) {
     return Universe.saveDetails(
         u.getUniverseUUID(),
@@ -2302,6 +2860,59 @@ public class UniverseUiOnlyControllerTest extends UniverseCreateControllerTestBa
 
   private Universe setUpUniverse() {
     return setUpUniverse(CloudType.aws);
+  }
+
+  private Universe setUpUniverseWithLdapGFlags() {
+    Universe u = setUpUniverse();
+    return Universe.saveDetails(
+        u.getUniverseUUID(),
+        univ ->
+            univ.getUniverseDetails().getPrimaryCluster().userIntent.specificGFlags =
+                SpecificGFlags.construct(
+                    Collections.emptyMap(),
+                    Map.of(
+                        "ycql_ldap_bind_passwd",
+                        "dummy-bind-pass",
+                        GFlagsUtil.YSQL_HBA_CONF_CSV,
+                        LDAP_HBA)));
+  }
+
+  private static final String K8S_OVERRIDES =
+      "gflags:\n  tserver:\n    ycql_ldap_bind_passwd: dummy-ovr-pass\n";
+  private static final String K8S_AZ_OVERRIDES =
+      "gflags:\n  master:\n    ycql_ldap_bind_passwd: dummy-az-pass\n";
+
+  private Universe setUpUniverseWithK8sOverrides() {
+    Universe u = setUpUniverse();
+    return Universe.saveDetails(
+        u.getUniverseUUID(),
+        univ -> {
+          UserIntent intent = univ.getUniverseDetails().getPrimaryCluster().userIntent;
+          intent.universeOverrides = K8S_OVERRIDES;
+          intent.azOverrides =
+              new HashMap<>(Map.of("az-1", K8S_AZ_OVERRIDES, "az-2", K8S_AZ_OVERRIDES));
+        });
+  }
+
+  private void enableGFlagsSensitiveDataApiRedaction() {
+    when(mockRuntimeConfig.getBoolean(
+            GlobalConfKeys.enableGFlagsSensitiveDataApiRedaction.getKey()))
+        .thenReturn(true);
+  }
+
+  private UserIntent storedPrimaryIntent(Universe u) {
+    return Universe.getOrBadRequest(u.getUniverseUUID())
+        .getUniverseDetails()
+        .getPrimaryCluster()
+        .userIntent;
+  }
+
+  // Binds a configure response as the edit and read replica create APIs bind their requests.
+  private UniverseConfigureTaskParams bindConfigureResponse(String body, Universe u) {
+    return UniverseControllerRequestBinder.mergeBoundTaskParamsWithUniverse(
+        Json.fromJson(Json.parse(body), UniverseConfigureTaskParams.class),
+        Universe.getOrBadRequest(u.getUniverseUUID()),
+        UniverseConfigureTaskParams.class);
   }
 
   private Universe setUpUniverse(CloudType providerType) {
@@ -2373,6 +2984,17 @@ public class UniverseUiOnlyControllerTest extends UniverseCreateControllerTestBa
       UniverseConfigureTaskParams.ClusterOperationType operationType,
       UniverseDefinitionTaskParams.UpdateOptions... expectedOptions)
       throws IOException {
+    testGetAvailableOptions(
+        providerType, mutator, (universe, body) -> {}, operationType, expectedOptions);
+  }
+
+  private void testGetAvailableOptions(
+      CloudType providerType,
+      Consumer<UniverseDefinitionTaskParams> mutator,
+      BiConsumer<Universe, ObjectNode> bodyMutator,
+      UniverseConfigureTaskParams.ClusterOperationType operationType,
+      UniverseDefinitionTaskParams.UpdateOptions... expectedOptions)
+      throws IOException {
     Universe u = createUniverse(customer.getId());
     Provider provider = Provider.create(customer.getUuid(), providerType, "Provider");
     Region region = Region.create(provider, "test-region", "Region 1", "yb-image-1");
@@ -2419,6 +3041,7 @@ public class UniverseUiOnlyControllerTest extends UniverseCreateControllerTestBa
         new InstanceType.InstanceTypeDetails());
     bodyJson.put("currentClusterType", "PRIMARY");
     bodyJson.put("clusterOperation", operationType.name());
+    bodyMutator.accept(u, bodyJson);
 
     Result result =
         doRequestWithAuthTokenAndBody(

@@ -13,6 +13,8 @@
 
 #include "yb/dockv/schema_packing.h"
 
+#include <algorithm>
+
 #include "yb/common/column_id.h"
 #include "yb/common/ql_protocol.messages.h"
 #include "yb/common/schema_pbutil.h"
@@ -1020,6 +1022,12 @@ bool SchemaPackingStorage::HasVersion(SchemaVersion version) const {
   return version_to_schema_packing_.contains(version);
 }
 
+bool SchemaPackingStorage::HasVectorColumns() const {
+  return std::ranges::any_of(version_to_schema_packing_, [](const auto& version_and_packing) {
+    return version_and_packing.second.vector_columns_count() != 0;
+  });
+}
+
 std::string SchemaPackingStorage::VersionsToString() const {
   std::vector<SchemaVersion> versions;
   versions.reserve(version_to_schema_packing_.size());
@@ -1077,6 +1085,18 @@ const uint8_t* PackedRowDecoderV1::GetEnd(ColumnId column_id) {
     return nullptr;
   }
   return FetchValue(index)->end();
+}
+
+PackedRowDecoderVariant MakePackedRowDecoder(
+    PackedRowVersion version, std::reference_wrapper<const SchemaPacking> packing,
+    const uint8_t* data) {
+  switch (version) {
+    case PackedRowVersion::kV1:
+      return PackedRowDecoderV1(packing, data);
+    case PackedRowVersion::kV2:
+      return PackedRowDecoderV2(packing, data);
+  }
+  FATAL_INVALID_ENUM_VALUE(PackedRowVersion, version);
 }
 
 PackedRowDecoderV2::PackedRowDecoderV2(

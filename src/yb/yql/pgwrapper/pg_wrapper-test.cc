@@ -34,6 +34,7 @@
 #include "yb/util/pg_util.h"
 #include "yb/util/result.h"
 #include "yb/util/status_format.h"
+#include "yb/util/subprocess.h"
 #include "yb/util/test_util.h"
 #include "yb/util/to_stream.h"
 #include "yb/util/tsan_util.h"
@@ -229,8 +230,7 @@ class PgWrapperTest : public PgWrapperTestHelper<ConnectionStrategy<false, false
     verify(
         "", "log_min_messages='foo'", "", "",
         "invalid value.*log_min_messages.*"
-        "Available values:.* "
-        "info, notice, warning, error, log, fatal, panic",
+        "Unrecognized log level",
         "");
 
     // HBA validation
@@ -573,6 +573,34 @@ TEST_F(PgWrapperOneNodeClusterTest, TestPgStatUserTablesPersistence) {
   ASSERT_EQ(
       last_analyze_time_before_restart.ToMicroseconds(),
       last_analyze_time_after_restart.ToMicroseconds());
+}
+
+class PgWrapperLocalhostTest : public PgWrapperOneNodeClusterTest {
+ public:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgWrapperOneNodeClusterTest::UpdateMiniClusterOptions(options);
+    // Bind to 127.0.0.1, which is what "localhost" resolves to.
+    options->bind_to_unique_loopback_addresses = false;
+    options->wait_for_tservers_to_accept_ysql_connections = true;
+  }
+};
+
+// With no host given, YB's libpq must connect to localhost over TCP rather than to a Unix socket in
+// DEFAULT_PGSOCKET_DIR: the tserver puts its socket in a per-tserver directory instead.
+TEST_F(PgWrapperLocalhostTest, ConnectWithoutHost) {
+  ASSERT_EQ(pg_ts->bind_host(), "127.0.0.1");
+  // Go through env so that PGHOST and PGHOSTADDR from the test's environment can't supply a host.
+  const std::vector<std::string> argv{
+      "/usr/bin/env", "-u", "PGHOST", "-u", "PGHOSTADDR",
+      GetPostgresInstallRoot() + "/bin/ysqlsh",
+      "-p", std::to_string(pg_ts->ysql_port()),
+      "-U", "yugabyte",
+      "-X", "-A", "-t",
+      "-c", "SELECT 1"};
+  Subprocess proc(argv.front(), argv);
+  std::string out, err;
+  ASSERT_OK_PREPEND(proc.Call(&out, &err), Format("ysqlsh stderr: $0", err));
+  ASSERT_EQ(boost::trim_copy(out), "1");
 }
 
 class PgWrapperSingleNodeLongTxnTest : public PgWrapperOneNodeClusterTest {
@@ -1214,8 +1242,7 @@ TEST_F(PgWrapperCoDependentFlagsTest, ValidateCoDependentFlags) {
   ASSERT_NO_FATALS(expect_err(
       {{"enable_object_locking_for_table_locks", "true"}},
       "enable_object_locking_for_table_locks"));
-  // Object locking requires both transactional DDL and concurrent DDL, so all three have to move
-  // together, in any order.
+  // Object locking requires transactional DDL, so the two have to move together, in any order.
   ASSERT_NO_FATALS(expect_ok({
       {"enable_object_locking_for_table_locks", "true"},
       {"ysql_yb_ddl_transaction_block_enabled", "true"},
@@ -1225,6 +1252,12 @@ TEST_F(PgWrapperCoDependentFlagsTest, ValidateCoDependentFlags) {
       {"ysql_yb_ddl_transaction_block_enabled", "true"},
       {"ysql_enable_concurrent_ddl", "true"},
       {"enable_object_locking_for_table_locks", "true"},
+  }));
+  // Object locking with concurrent DDL off runs DDLs in a database one at a time.
+  ASSERT_NO_FATALS(expect_ok({
+      {"enable_object_locking_for_table_locks", "true"},
+      {"ysql_yb_ddl_transaction_block_enabled", "true"},
+      {"ysql_enable_concurrent_ddl", "false"},
   }));
   ASSERT_EQ(ASSERT_RESULT(ts->GetFlag("enable_object_locking_for_table_locks")), "false");
   ASSERT_EQ(ASSERT_RESULT(ts->GetFlag("ysql_yb_ddl_transaction_block_enabled")), "false");
@@ -1285,6 +1318,59 @@ TEST_F(PgWrapperCoDependentFlagsTest, ValidateCoDependentFlags) {
       {"cdc_intent_retention_ms", nine_hour_ms},
       {"cdc_wal_retention_time_secs", std::to_string(9 * 3600)},
   }));
+
+  // FLAG_DELAYED_COND_VALIDATOR (cdc intent retention vs the barrier refresh intervals and the
+  // interval in which a new barrier cannot be revised)
+  const string thirty_secs_ms = std::to_string(30 * 1000);
+  ASSERT_NO_FATALS(expect_err({{"cdc_intent_retention_ms", thirty_secs_ms}},
+                              "cdc_intent_retention_ms"));
+  ASSERT_NO_FATALS(expect_err({
+      {"cdc_intent_retention_ms", thirty_secs_ms},
+      {"update_min_cdc_indices_master_interval_secs", "30"},
+      {"cdcsdk_retention_barrier_no_revision_interval_secs", "30"},
+  }, "cdc_intent_retention_ms"));
+  ASSERT_NO_FATALS(expect_err({
+      {"cdc_intent_retention_ms", thirty_secs_ms},
+      {"update_min_cdc_indices_interval_secs", "30"},
+      {"cdcsdk_retention_barrier_no_revision_interval_secs", "30"},
+  }, "cdc_intent_retention_ms"));
+  ASSERT_NO_FATALS(expect_err({
+      {"cdc_intent_retention_ms", thirty_secs_ms},
+      {"update_min_cdc_indices_interval_secs", "30"},
+      {"update_min_cdc_indices_master_interval_secs", "30"},
+  }, "cdc_intent_retention_ms"));
+  ASSERT_NO_FATALS(expect_err({
+      {"cdc_intent_retention_ms", thirty_secs_ms},
+      {"update_min_cdc_indices_interval_secs", "30"},
+      {"update_min_cdc_indices_master_interval_secs", "30"},
+      {"cdcsdk_retention_barrier_no_revision_interval_secs", "30"},
+  }, "cdc_intent_retention_ms"));
+  ASSERT_NO_FATALS(expect_ok({
+      {"cdc_intent_retention_ms", std::to_string(30 * 1000 + 1)},
+      {"update_min_cdc_indices_interval_secs", "30"},
+      {"update_min_cdc_indices_master_interval_secs", "30"},
+      {"cdcsdk_retention_barrier_no_revision_interval_secs", "30"},
+  }));
+  const string nine_hour_secs = std::to_string(9 * 3600);
+  ASSERT_NO_FATALS(expect_err({{"update_min_cdc_indices_interval_secs", nine_hour_secs}},
+                              "update_min_cdc_indices_interval_secs"));
+  ASSERT_NO_FATALS(expect_err({{"update_min_cdc_indices_master_interval_secs", nine_hour_secs}},
+                              "update_min_cdc_indices_master_interval_secs"));
+  ASSERT_NO_FATALS(expect_err(
+      {{"cdcsdk_retention_barrier_no_revision_interval_secs", nine_hour_secs}},
+      "cdcsdk_retention_barrier_no_revision_interval_secs"));
+
+  // FLAG_DELAYED_COND_VALIDATOR (stale time of the cdc barriers vs their refresh intervals)
+  ASSERT_NO_FATALS(expect_err({{"cdc_min_replicated_index_considered_stale_secs", "60"}},
+                              "cdc_min_replicated_index_considered_stale_secs"));
+  ASSERT_NO_FATALS(expect_ok({{"cdc_min_replicated_index_considered_stale_secs", "61"}}));
+  ASSERT_NO_FATALS(expect_err({{"update_min_cdc_indices_interval_secs", "1800"}},
+                              "update_min_cdc_indices_interval_secs"));
+  ASSERT_NO_FATALS(expect_err({{"cdc_min_replicated_index_considered_stale_secs_master", "300"}},
+                              "cdc_min_replicated_index_considered_stale_secs_master"));
+  ASSERT_NO_FATALS(expect_ok({{"cdc_min_replicated_index_considered_stale_secs_master", "301"}}));
+  ASSERT_NO_FATALS(expect_err({{"update_min_cdc_indices_master_interval_secs", "14400"}},
+                              "update_min_cdc_indices_master_interval_secs"));
 
   // FLAG_DELAYED_COND_VALIDATOR (follower unavailability vs heartbeat)
   ASSERT_NO_FATALS(expect_err({{"follower_unavailable_considered_failed_sec", "1"}},

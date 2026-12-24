@@ -7,12 +7,11 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yugabyte.yw.common.PlacementInfoUtil;
-import com.yugabyte.yw.common.ReleaseManager;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
+import com.yugabyte.yw.forms.AZUpgradeStatus;
 import com.yugabyte.yw.forms.AZUpgradeStep;
 import com.yugabyte.yw.forms.CanaryPauseState;
 import com.yugabyte.yw.forms.CanaryUpgradeConfig;
@@ -20,16 +19,13 @@ import com.yugabyte.yw.forms.FinalizeUpgradeParams;
 import com.yugabyte.yw.forms.RollbackUpgradeParams;
 import com.yugabyte.yw.forms.SoftwareUpgradeParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.PrevYBSoftwareConfig;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.SoftwareUpgradeState;
 import com.yugabyte.yw.models.CustomerTask;
-import com.yugabyte.yw.models.ProviderDetails;
 import com.yugabyte.yw.models.ScopedRuntimeConfig;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
-import com.yugabyte.yw.models.YugawareProperty;
-import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.TaskType;
-import com.yugabyte.yw.models.helpers.provider.LocalCloudInfo;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -38,6 +34,7 @@ import java.util.TreeMap;
 import java.util.UUID;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.Before;
 
@@ -107,9 +104,9 @@ public abstract class SoftwareUpgradeRetryLocalTestBase extends LocalProviderUni
 
   @Before
   public void setup() {
-    addRelease(OLD_VERSION_WITH_ROLLBACK, OLD_VERSION_WITH_ROLLBACK_URL);
-    addRelease(PG_11_DB_VERSION, PG_11_DB_VERSION_URL);
-    addRelease(PG_15_DB_VERSION, PG_15_DB_VERSION_URL);
+    addDBRelease(OLD_VERSION_WITH_ROLLBACK, OLD_VERSION_WITH_ROLLBACK_URL);
+    addDBRelease(PG_11_DB_VERSION, PG_11_DB_VERSION_URL);
+    addDBRelease(PG_15_DB_VERSION, PG_15_DB_VERSION_URL);
     localNodeManager.addVersionBinPath(
         OLD_VERSION_WITH_ROLLBACK, deriveYBBinPath(OLD_VERSION_WITH_ROLLBACK));
     localNodeManager.addVersionBinPath(PG_11_DB_VERSION, deriveYBBinPath(PG_11_DB_VERSION));
@@ -294,9 +291,7 @@ public abstract class SoftwareUpgradeRetryLocalTestBase extends LocalProviderUni
    */
   protected void finalizeCanaryUpgradeWithFaultInjection(UUID universeUUID)
       throws InterruptedException {
-    assertEquals(
-        SoftwareUpgradeState.PreFinalize,
-        Universe.getOrBadRequest(universeUUID).getUniverseDetails().softwareUpgradeState);
+    assertUpgradeProgressCompleted(Universe.getOrBadRequest(universeUUID));
 
     FinalizeUpgradeParams finalizeParams = new FinalizeUpgradeParams();
     finalizeParams.setUniverseUUID(universeUUID);
@@ -372,7 +367,7 @@ public abstract class SoftwareUpgradeRetryLocalTestBase extends LocalProviderUni
   }
 
   private Universe createRollbackCapableUniverse(int rf, int numNodes) throws InterruptedException {
-    updateProviderDetailsForCreateUniverse(OLD_VERSION_WITH_ROLLBACK);
+    useDBVersion(OLD_VERSION_WITH_ROLLBACK);
     UniverseDefinitionTaskParams.UserIntent userIntent =
         getDefaultUserIntent(null, false, rf, numNodes);
     userIntent.ybSoftwareVersion = OLD_VERSION_WITH_ROLLBACK;
@@ -385,7 +380,7 @@ public abstract class SoftwareUpgradeRetryLocalTestBase extends LocalProviderUni
   }
 
   protected Universe createPg11Universe() throws InterruptedException {
-    updateProviderDetailsForCreateUniverse(PG_11_DB_VERSION);
+    useDBVersion(PG_11_DB_VERSION);
     UniverseDefinitionTaskParams.UserIntent userIntent = getDefaultUserIntent();
     userIntent.ybSoftwareVersion = PG_11_DB_VERSION;
     userIntent.specificGFlags = SpecificGFlags.construct(GFLAGS, GFLAGS);
@@ -453,36 +448,32 @@ public abstract class SoftwareUpgradeRetryLocalTestBase extends LocalProviderUni
     return params;
   }
 
+  /**
+   * The upgrade reached PreFinalize and its saved progress shows every master and t-server AZ as
+   * upgraded, however many retries it took.
+   */
+  protected void assertUpgradeProgressCompleted(Universe universe) {
+    UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+    assertEquals(SoftwareUpgradeState.PreFinalize, details.softwareUpgradeState);
+    PrevYBSoftwareConfig prev = details.prevYBSoftwareConfig;
+    assertFalse(prev.getMasterAZUpgradeStatesList().isEmpty());
+    assertFalse(prev.getTserverAZUpgradeStatesList().isEmpty());
+    Stream.concat(
+            prev.getMasterAZUpgradeStatesList().stream(),
+            prev.getTserverAZUpgradeStatesList().stream())
+        .forEach(
+            s ->
+                assertEquals(
+                    s.getServerType() + " AZ " + s.getAzName(),
+                    AZUpgradeStatus.COMPLETED,
+                    s.getStatus()));
+  }
+
   protected SoftwareUpgradeParams getBaseUpgradeParams() {
     SoftwareUpgradeParams params = new SoftwareUpgradeParams();
     params.expectedUniverseVersion = -1;
     params.sleepAfterMasterRestartMillis = 1000;
     params.sleepAfterTServerRestartMillis = 1000;
     return params;
-  }
-
-  private void addRelease(String dbVersion, String dbVersionUrl) {
-    String downloadURL = String.format(dbVersionUrl, os, arch);
-    downloadAndSetUpYBSoftware(os, arch, downloadURL, dbVersion);
-    ObjectNode releases =
-        (ObjectNode) YugawareProperty.get(ReleaseManager.CONFIG_TYPE.name()).getValue();
-    releases.set(dbVersion, getMetadataJson(dbVersion, false).get(dbVersion));
-    YugawareProperty.addConfigProperty(ReleaseManager.CONFIG_TYPE.name(), releases, "release");
-  }
-
-  private void updateProviderDetailsForCreateUniverse(String dbVersion) {
-    ybVersion = dbVersion;
-    ybBinPath = deriveYBBinPath(dbVersion);
-    LocalCloudInfo localCloudInfo = new LocalCloudInfo();
-    localCloudInfo.setDataHomeDir(
-        ((LocalCloudInfo) CloudInfoInterface.get(provider)).getDataHomeDir());
-    localCloudInfo.setYugabyteBinDir(ybBinPath);
-    localCloudInfo.setYbcBinDir(ybcBinPath);
-    ProviderDetails.CloudInfo cloudInfo = new ProviderDetails.CloudInfo();
-    cloudInfo.setLocal(localCloudInfo);
-    ProviderDetails providerDetails = new ProviderDetails();
-    providerDetails.setCloudInfo(cloudInfo);
-    provider.setDetails(providerDetails);
-    provider.update();
   }
 }

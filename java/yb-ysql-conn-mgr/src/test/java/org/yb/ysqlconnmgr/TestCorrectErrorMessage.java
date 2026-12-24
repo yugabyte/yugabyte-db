@@ -13,9 +13,8 @@
 
 package org.yb.ysqlconnmgr;
 
+import com.yugabyte.util.PSQLException;
 import java.sql.Connection;
-import java.sql.Statement;
-import java.util.Collections;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
@@ -23,6 +22,7 @@ import org.yb.minicluster.MiniYBClusterBuilder;
 import org.yb.util.RequiresLinux;
 import org.yb.pgsql.ConnectionBuilder;
 import org.yb.pgsql.ConnectionEndpoint;
+import static org.yb.AssertionWrappers.assertEquals;
 import static org.yb.AssertionWrappers.assertTrue;
 import static org.yb.AssertionWrappers.fail;
 
@@ -108,9 +108,11 @@ public class TestCorrectErrorMessage extends BaseYsqlConnMgr {
                               .withDatabase("wrong_db")
                               .connect()) {
       fail("Did not expected to login with a wrong db");
-    } catch (Exception e) {
-      // Match error message
-      assertTrue("Wrong error message", e.getMessage().contains(WRONG_DB_ERR_STRING));
+    } catch (PSQLException e) {
+      // The whole message, so an internal error that merely mentions the database fails.
+      assertEquals("Wrong error message",
+                   WRONG_DB_ERR_STRING, e.getServerErrorMessage().getMessage());
+      assertEquals("Wrong SQLSTATE", "3D000" /* undefined_database */, e.getSQLState());
     }
 
     checkBrokenControlConnection();
@@ -133,42 +135,5 @@ public class TestCorrectErrorMessage extends BaseYsqlConnMgr {
     }
 
     checkBrokenControlConnection();
-  }
-
-  // Sets default_text_search_config to a config with %08x in its name, then drops the
-  // config from a direct connection. The next query runs on another backend, where
-  // replaying the SET fails. The FATAL message shows the config name as it was set.
-  @Test
-  public void testFormatCharsInDeployErrMsg() throws Exception {
-    markClusterNeedsRecreation();
-    restartClusterWithAdditionalFlags(Collections.emptyMap(),
-        Collections.singletonMap("TEST_ysql_conn_mgr_dowarmup_all_pools_mode", "round_robin"));
-
-    final String cfg = "public.\"cfg_%08x.%08x\"";
-    try (Connection conn =
-             getConnectionBuilder().withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
-                                   .withUser("yugabyte")
-                                   .withPassword("yugabyte")
-                                   .connect();
-         Connection directConn =
-             getConnectionBuilder().withConnectionEndpoint(ConnectionEndpoint.POSTGRES)
-                                   .withUser("yugabyte")
-                                   .withPassword("yugabyte")
-                                   .connect();
-         Statement stmt = conn.createStatement();
-         Statement directStmt = directConn.createStatement()) {
-      directStmt.execute("CREATE TEXT SEARCH CONFIGURATION " + cfg + " (COPY = english)");
-      stmt.execute("SET default_text_search_config = '" + cfg + "'");
-      directStmt.execute("DROP TEXT SEARCH CONFIGURATION " + cfg);
-      try {
-        stmt.execute("SELECT 1");
-        fail("Expected the SET replay on another backend to fail");
-      } catch (Exception e) {
-        assertTrue("Got wrong error message: " + e.getMessage(),
-                   e.getMessage().contains(
-                       "invalid value for parameter \"default_text_search_config\": \"" +
-                       cfg + "\""));
-      }
-    }
   }
 }

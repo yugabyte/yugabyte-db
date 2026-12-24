@@ -43,6 +43,8 @@
 #include "pg_yb_utils.h"
 #include "yb/yql/pggate/ybc_gflags.h"
 
+
+
 /*
  * Things that regcustom.h might override.
  */
@@ -85,6 +87,11 @@
 #ifndef REALLOC_ARRAY
 /* XXX this definition does not provide the desired overflow check */
 #define REALLOC_ARRAY(p, type, n) ((type *) REALLOC(p, sizeof(type) * (n)))
+#endif
+
+/* interruption */
+#ifndef INTERRUPT
+#define INTERRUPT(re)
 #endif
 
 /* want size of a char in bits, and max value in bounded quantifiers */
@@ -527,18 +534,16 @@ struct subre
 struct fns
 {
 	void		FUNCPTR(free, (regex_t *));
-	int			FUNCPTR(cancel_requested, (void));
 	int			FUNCPTR(stack_too_deep, (void));
 };
 
 extern YB_THREAD_LOCAL int yb_regex_recursion_depth;
 
-#define CANCEL_REQUESTED(re)  \
-	((*((struct fns *) (re)->re_fns)->cancel_requested) ())
-
 #define STACK_TOO_DEEP(re)	(IsMultiThreadedMode() ? \
-	yb_regex_recursion_depth > *YBCGetGFlags()->yb_max_recursion_depth : \
+	(yb_regex_recursion_depth > *YBCGetGFlags()->yb_max_recursion_depth || \
+	 stack_is_too_deep()) : \
 	(*((struct fns *) (re)->re_fns)->stack_too_deep) ())
+
 /*
  * the insides of a regex_t, hidden behind a void *
  */

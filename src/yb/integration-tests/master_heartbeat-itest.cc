@@ -19,12 +19,16 @@
 #include <gtest/gtest.h>
 
 #include "yb/client/client.h"
+#include "yb/client/snapshot_test_util.h"
 #include "yb/client/table.h"
+#include "yb/client/table_creator.h"
 #include "yb/client/table_handle.h"
 #include "yb/client/yb_table_name.h"
 
 #include "yb/common/common_net.h"
 #include "yb/common/common_types.pb.h"
+
+#include "yb/consensus/raft_consensus.h"
 
 #include "yb/gutil/casts.h"
 
@@ -34,27 +38,36 @@
 #include "yb/integration-tests/yb_table_test_base.h"
 
 #include "yb/master/catalog_entity_info.h"
+#include "yb/master/catalog_loading_state.h"
+#include "yb/master/catalog_manager.h"
 #include "yb/master/catalog_manager_if.h"
+#include "yb/master/master-test-util.h"
 #include "yb/master/master.h"
 #include "yb/master/master_backup.proxy.h"
 #include "yb/master/master_cluster.proxy.h"
 #include "yb/master/master_cluster_client.h"
 #include "yb/master/master_heartbeat.proxy.h"
 #include "yb/master/master_types.pb.h"
+#include "yb/master/scoped_leader_shared_lock.h"
 #include "yb/master/ts_descriptor.h"
 #include "yb/master/ts_manager.h"
 
 #include "yb/rpc/messenger.h"
 #include "yb/rpc/proxy.h"
 #include "yb/rpc/rpc_controller.h"
+#include "yb/tablet/tablet.h"
+#include "yb/tablet/tablet_peer.h"
 
 #include "yb/tserver/mini_tablet_server.h"
 #include "yb/tserver/tablet_server.h"
+#include "yb/tserver/ts_tablet_manager.h"
+#include "yb/tserver/tserver_types.pb.h"
 #include "yb/tserver/tserver_service.proxy.h"
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/logging_test_util.h"
 #include "yb/util/metrics.h"
+#include "yb/util/storage_tier.h"
 #include "yb/util/tostring.h"
 
 #include "yb/yql/pgwrapper/libpq_utils.h"
@@ -65,12 +78,14 @@ DECLARE_bool(enable_load_balancing);
 DECLARE_int32(heartbeat_interval_ms);
 DECLARE_int32(raft_heartbeat_interval_ms);
 DECLARE_bool(TEST_pause_before_remote_bootstrap);
+DECLARE_bool(TEST_skip_election_when_fail_detected);
 DECLARE_bool(TEST_tserver_disable_heartbeat);
 DECLARE_int32(committed_config_change_role_timeout_sec);
 DECLARE_string(TEST_master_universe_uuid);
 DECLARE_int32(TEST_mini_cluster_registration_wait_time_sec);
 DECLARE_int32(tserver_unresponsive_timeout_ms);
 DECLARE_bool(persist_tserver_registry);
+DECLARE_bool(enable_tiered_storage);
 DECLARE_uint32(xcluster_guarded_lease_duration_ms);
 DECLARE_uint64(max_clock_skew_usec);
 DECLARE_bool(master_enable_universe_uuid_heartbeat_check);
@@ -81,6 +96,11 @@ DECLARE_int32(tserver_heartbeat_metrics_interval_ms);
 DECLARE_int32(tablet_report_limit);
 DECLARE_int32(replication_factor);
 DECLARE_uint64(TEST_inject_latency_during_tablet_report_ms);
+DECLARE_bool(enable_tiered_storage);
+DECLARE_int32(tier_migration_reconcile_interval_sec);
+DECLARE_bool(master_enable_deleted_tablet_cleanup);
+DECLARE_int32(tablet_creation_timeout_ms);
+DECLARE_bool(TEST_do_not_start_election_test_only);
 
 METRIC_DECLARE_histogram(handler_latency_yb_master_MasterHeartbeat_TSHeartbeat);
 
@@ -335,6 +355,64 @@ TEST_F(MasterHeartbeatITest, IgnoreEarlierHeartbeatFromSameTSProcess) {
   }
 }
 
+// A report with a Raft config change rebuilds every replica of the tablet from the sender's report.
+// should_disable_lb_move must still only change for the sender's replica.
+TEST_F(MasterHeartbeatITest, ConfigChangePreservesOtherReplicasShouldDisableLbMove) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
+  CreateTable();
+  ASSERT_OK(mini_cluster_->AddTabletServer());
+  ASSERT_OK(mini_cluster_->WaitForTabletServerCount(4));
+  // Stop all tservers so real heartbeats don't overwrite the replica map.
+  ShutdownAllTServers(mini_cluster_.get());
+
+  auto table = table_name();
+  auto& catalog_mgr = ASSERT_RESULT(mini_cluster_->GetLeaderMiniMaster())->catalog_manager();
+  auto table_info = catalog_mgr.GetTableInfoFromNamespaceNameAndTableName(
+      table.namespace_type(), table.namespace_name(), table.table_name());
+  auto tablet = ASSERT_RESULT(table_info->GetTablets())[0];
+
+  // The existing replicas have finished post-split compaction.
+  auto replicas = std::make_shared<master::TabletReplicaMap>(*tablet->GetReplicaLocations());
+  for (auto& [ts_uuid, replica] : *replicas) {
+    replica.should_disable_lb_move = false;
+  }
+  tablet->SetReplicaLocations(replicas);
+
+  master::TSDescriptorVector ts_descs = catalog_mgr.GetAllLiveNotBlacklistedTServers();
+  auto extra_ts_it = std::find_if(
+      ts_descs.cbegin(), ts_descs.cend(), [&replicas](const master::TSDescriptorPtr& ts) {
+        return !replicas->contains(ts->permanent_uuid());
+      });
+  ASSERT_TRUE(extra_ts_it != ts_descs.cend());
+  auto ts = *extra_ts_it;
+
+  // The extra tserver reports a config change that adds it as leader, with compaction pending.
+  master::MasterHeartbeatProxy master_proxy(
+      proxy_cache_.get(), mini_cluster_->mini_master()->bound_rpc_addr());
+  auto cluster_config = ASSERT_RESULT(catalog_mgr.GetClusterConfig());
+  master::TSHeartbeatRequestPB req;
+  *req.mutable_common() = MakeTSToMasterCommonPB(*ts, ts->latest_seqno());
+  req.set_universe_uuid(cluster_config.universe_uuid());
+  *req.mutable_tablet_report() = MakeTabletReportPBWithNewLeader(
+      ts.get(), tablet.get(), true, ts->latest_report_seqno() + 1);
+  req.mutable_tablet_report()->mutable_updated_tablets(0)->set_should_disable_lb_move(true);
+  req.set_num_live_tablets(1);
+  master::TSHeartbeatResponsePB resp;
+  rpc::RpcController controller;
+  ASSERT_OK(master_proxy.TSHeartbeat(req, &resp, &controller));
+  ASSERT_FALSE(resp.has_error());
+
+  auto replica_locations = tablet->GetReplicaLocations();
+  ASSERT_TRUE(replica_locations->contains(ts->permanent_uuid()));
+  for (const auto& [ts_uuid, replica] : *replica_locations) {
+    if (ts_uuid == ts->permanent_uuid()) {
+      ASSERT_TRUE(replica.should_disable_lb_move);
+    } else {
+      ASSERT_FALSE(replica.should_disable_lb_move) << "Overwritten for replica on " << ts_uuid;
+    }
+  }
+}
+
 // Verifies the timed-lock heartbeat path (ProcessTabletReportBatch, #10304). When the master cannot
 // acquire a tablet's write lock within the heartbeat's deadline, it returns TryAgain without
 // applying the report. The test verifies that the tserver retries this heartbeat and it is
@@ -511,8 +589,14 @@ TEST_F(MasterHeartbeatITest, PopulateHeartbeatResponseWhenRegistrationRequired) 
   ASSERT_OK(heartbeat_proxy.TSHeartbeat(hb_req, &hb_resp, &rpc));
   ASSERT_FALSE(hb_resp.has_error()) << StatusFromPB(hb_resp.error().status());
   ASSERT_TRUE(hb_resp.needs_reregister());
+  ASSERT_TRUE(hb_resp.needs_full_tablet_report());
   ASSERT_GT(hb_resp.snapshots_info().schedules_size(), 0);
   ASSERT_EQ(hb_resp.snapshots_info().schedules(0).id(), resp.snapshot_schedule_id());
+  ASSERT_FALSE(hb_resp.has_xcluster_guarded_info());
+  ASSERT_FALSE(hb_resp.has_xcluster_guarded_lease_duration_ms());
+  ASSERT_FALSE(hb_resp.has_tablet_report_limit());
+  ASSERT_FALSE(hb_resp.has_deprecated_oid_cache_invalidations_count());
+  ASSERT_EQ(hb_resp.tservers_size(), 0);
 }
 
 class MasterHeartbeatITestOneTServer : public YBMiniClusterTestBase<MiniCluster> {
@@ -618,6 +702,83 @@ TEST_F(MasterHeartbeatITestOneTServer, FullReportContinutation) {
   }
 }
 
+class MasterHeartbeatITestThreeMasters : public YBMiniClusterTestBase<MiniCluster> {
+  void SetUp() override {
+    YBMiniClusterTestBase<MiniCluster>::SetUp();
+    MiniClusterOptions opts;
+    opts.num_tablet_servers = 1;
+    opts.num_masters = 3;
+    cluster_ = std::make_unique<MiniCluster>(opts);
+    ASSERT_OK(cluster_->Start());
+  }
+};
+
+// CheckLeaderRoleAndReadyTerm passes on the leader, and fails on a master that loses leadership
+// while it holds the leader lock.
+TEST_F(MasterHeartbeatITestThreeMasters, LeaderRoleAndReadyTermFollowsLeadership) {
+  // The test's leader is master 0: the mini cluster's simulated network does not let the TServer
+  // reach the third master, and the cluster check at teardown hangs if that one is the leader.
+  ASSERT_OK(cluster_->StepDownMasterLeaderAndWaitForNewLeader(
+      cluster_->mini_master(0)->permanent_uuid()));
+
+  // No master starts an election on its own, so the leader changes only when the test does it.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_skip_election_when_fail_detected) = true;
+
+  auto check_all_masters = [this](master::MiniMaster* leader) {
+    ASSERT_OK(leader->master()->WaitUntilCatalogManagerIsLeaderAndReadyForTests());
+    for (size_t i = 0; i < cluster_->num_masters(); ++i) {
+      auto* mini_master = cluster_->mini_master(i);
+      SCOPED_LEADER_SHARED_LOCK(l, &mini_master->catalog_manager_impl());
+      if (mini_master != leader) {
+        // A follower's lock is not held, so the check must not be called.
+        ASSERT_FALSE(l.IsInitializedAndIsLeader());
+        continue;
+      }
+      ASSERT_TRUE(l.IsInitializedAndIsLeader());
+      ASSERT_OK(mini_master->catalog_manager_impl().CheckLeaderRoleAndReadyTerm());
+      ASSERT_OK(mini_master->catalog_manager().CheckIsLeaderAndReady());
+    }
+  };
+
+  auto* leader = ASSERT_RESULT(cluster_->GetLeaderMiniMaster());
+  ASSERT_NO_FATALS(check_all_masters(leader));
+
+  {
+    // Held across the step-down, like a heartbeat that started while this master was the leader.
+    SCOPED_LEADER_SHARED_LOCK(l, &leader->catalog_manager_impl());
+    ASSERT_TRUE(l.IsInitializedAndIsLeader());
+    // No successor: the cluster has no leader until the test starts an election below.
+    consensus::LeaderStepDownRequestPB req;
+    req.set_tablet_id(leader->tablet_peer()->tablet_id());
+    req.set_force_step_down(true);
+    req.set_disable_graceful_transition(true);
+    consensus::LeaderStepDownResponsePB resp;
+    ASSERT_OK(ASSERT_RESULT(leader->tablet_peer()->GetConsensus())->StepDown(&req, &resp));
+    ASSERT_FALSE(resp.has_error()) << resp.ShortDebugString();
+    ASSERT_OK(WaitFor([leader]() -> Result<bool> {
+      return !leader->catalog_manager().CheckIsLeaderAndReady().ok();
+    }, 10s, "old leader fails CheckIsLeaderAndReady"));
+    auto s = leader->catalog_manager_impl().CheckLeaderRoleAndReadyTerm();
+    ASSERT_TRUE(s.IsIllegalState()) << s;
+    ASSERT_STR_CONTAINS(s.message().ToBuffer(), "Not the leader");
+    ASSERT_STR_CONTAINS(s.message().ToBuffer(), "Role: FOLLOWER");
+  }
+
+  // The same master becomes the leader again, in a new term: it has the full log, so it can win,
+  // and it can reach the TServer. An election can still lose a vote, so repeat it.
+  ASSERT_OK(WaitFor([leader]() -> Result<bool> {
+    if (leader->catalog_manager().CheckIsLeaderAndReady().ok()) {
+      return true;
+    }
+    RETURN_NOT_OK(VERIFY_RESULT(leader->tablet_peer()->GetRaftConsensus())->StartElection(
+        consensus::LeaderElectionData{
+            .mode = consensus::ElectionMode::ELECT_EVEN_IF_LEADER_IS_ALIVE,
+            .must_be_committed_opid = {}}));
+    return false;
+  }, 30s, "old leader becomes the leader again"));
+  ASSERT_NO_FATALS(check_all_masters(leader));
+}
+
 class MasterHeartbeatITestSixTablets : public MasterHeartbeatITest {
  protected:
   int num_tablets() override { return 6; }
@@ -720,6 +881,199 @@ TEST_F(MasterHeartbeatITest, TestRegistrationThroughRaftPersisted) {
       });
   ASSERT_TRUE(live_ts_it == live_tservers_resp.servers().end())
       << "TS registered through raft config should be unresponsive, not live";
+}
+
+class MasterHeartbeatITestPersistedRegistry : public MasterHeartbeatITest {
+ public:
+  void SetUp() override {
+    // Must be on before the tservers register, or their entries never reach the sys catalog.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_persist_tserver_registry) = true;
+    MasterHeartbeatITest::SetUp();
+  }
+
+  std::vector<std::string> TServerUuids() {
+    std::vector<std::string> uuids;
+    for (size_t i = 0; i < mini_cluster_->num_tablet_servers(); ++i) {
+      uuids.push_back(mini_cluster_->mini_tablet_server(i)->server()->permanent_uuid());
+    }
+    return uuids;
+  }
+};
+
+// With tiered storage off a tserver registers no tiers, so the master treats them as unknown and
+// persists none.
+TEST_F(MasterHeartbeatITestPersistedRegistry, RegistrationCarriesNoStorageTiersWhenDisabled) {
+  ASSERT_FALSE(FLAGS_enable_tiered_storage);
+  auto* ts_manager = ASSERT_RESULT(mini_cluster_->GetLeaderMiniMaster())->master()->ts_manager();
+  for (const auto& uuid : TServerUuids()) {
+    auto ts_desc = ASSERT_RESULT(ts_manager->LookupTSByUUID(uuid));
+    ASSERT_TRUE(ts_desc->GetRegistration().storage_tiers().empty()) << uuid;
+    ASSERT_TRUE(ts_desc->GetStorageTiers().empty()) << uuid;
+    ASSERT_FALSE(ts_desc->HasStorageTier(kDefaultStorageTier)) << uuid;
+  }
+}
+
+class MasterHeartbeatITestTieredStorage : public MasterHeartbeatITestPersistedRegistry {
+ public:
+  void SetUp() override {
+    // Must be on before the tservers register, or they register no tiers.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tiered_storage) = true;
+    MasterHeartbeatITestPersistedRegistry::SetUp();
+  }
+
+  void TearDown() override {
+    MasterHeartbeatITestPersistedRegistry::TearDown();
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tiered_storage) = false;
+  }
+
+  // A default cluster has unlabeled data dirs, so each tserver registers kDefaultStorageTier alone
+  // and the master answers tier questions from that registration.
+  Status CheckRegisteredStorageTiers(const std::vector<std::string>& uuids) {
+    auto* ts_manager =
+        VERIFY_RESULT(mini_cluster_->GetLeaderMiniMaster())->master()->ts_manager();
+    for (const auto& uuid : uuids) {
+      auto ts_desc = VERIFY_RESULT(ts_manager->LookupTSByUUID(uuid));
+      const auto registration = ts_desc->GetRegistration();
+      const auto& registered = registration.storage_tiers();
+      SCHECK_EQ(registered.size(), 1, IllegalState, Format("Tiers registered by $0", uuid));
+      SCHECK_EQ(registered.Get(0), kDefaultStorageTier, IllegalState,
+                Format("Tier registered by $0", uuid));
+      SCHECK(ts_desc->HasStorageTier(kDefaultStorageTier), IllegalState,
+             Format("$0 should have the default tier", uuid));
+      SCHECK(!ts_desc->HasStorageTier("hdd"), IllegalState,
+             Format("$0 should not have an hdd tier", uuid));
+    }
+    return Status::OK();
+  }
+};
+
+TEST_F(MasterHeartbeatITestTieredStorage, RegistrationCarriesStorageTiers) {
+  const auto uuids = TServerUuids();
+  ASSERT_OK(CheckRegisteredStorageTiers(uuids));
+
+  // With no tserver running, a restarted master rebuilds the descriptors from the persisted
+  // registry, so the tiers are known before any heartbeat arrives.
+  ShutdownAllTServers(mini_cluster_.get());
+  ShutdownAllMasters(mini_cluster_.get());
+  ASSERT_OK(StartAllMasters(mini_cluster_.get()));
+  Status last_check;
+  auto waited = WaitFor(
+      [&]() -> Result<bool> {
+        last_check = CheckRegisteredStorageTiers(uuids);
+        return last_check.ok();
+      },
+      30s, "Waiting for the persisted tserver registry to load");
+  ASSERT_OK(last_check);
+  ASSERT_OK(waited);
+
+  ASSERT_OK(StartAllTServers(mini_cluster_.get()));
+}
+
+class TierStateHeartbeatTest : public MasterHeartbeatITest {
+ public:
+  void SetUp() override {
+    // Both are read when the tservers start: the tier fields are reported only with the preview
+    // flag on, and the reconciler's verdict is what moves a replica to DONE.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tiered_storage) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_tier_migration_reconcile_interval_sec) = 1;
+    MasterHeartbeatITest::SetUp();
+  }
+};
+
+// A replica's tier, target and migration state reach the master through the tablet report: at
+// creation, when AlterTabletTier records a target, and when the reconciler's verdict follows.
+TEST_F(TierStateHeartbeatTest, TierStateReachesMaster) {
+  CreateTable();
+  auto& catalog_mgr = ASSERT_RESULT(mini_cluster_->GetLeaderMiniMaster())->catalog_manager();
+  auto table_info = catalog_mgr.GetTableInfoFromNamespaceNameAndTableName(
+      table_name().namespace_type(), table_name().namespace_name(), table_name().table_name());
+  auto tablets = ASSERT_RESULT(table_info->GetTablets());
+  ASSERT_FALSE(tablets.empty());
+
+  // A default cluster has unlabeled data dirs, so every replica is born on kDefaultStorageTier
+  // with no target, and nothing has looked at it.
+  const auto num_replicas = mini_cluster_->num_tablet_servers();
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    for (const auto& tablet : tablets) {
+      auto replicas = tablet->GetReplicaLocations();
+      if (replicas->size() != num_replicas) {
+        return false;
+      }
+      for (const auto& [ts_uuid, replica] : *replicas) {
+        if (replica.current_storage_tier != kDefaultStorageTier ||
+            !replica.target_storage_tier.empty() ||
+            replica.tier_migration_state != tserver::TierMigrationStatusPB::NONE) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }, 30s, "every replica to report its tier"));
+
+  // Record a target on one replica. The only tier here is the home one, so the replica is on its
+  // target already and the reconciler declares it DONE on its next pass.
+  const auto& tablet = tablets.front();
+  auto* mini_ts = mini_cluster_->mini_tablet_server(0);
+  auto peer = ASSERT_RESULT(mini_ts->server()->tablet_manager()->GetTablet(tablet->tablet_id()));
+  auto ts_tablet = ASSERT_RESULT(peer->shared_tablet());
+  ASSERT_RESULT(ts_tablet->AlterTabletTier(kDefaultStorageTier, /* target_path_id= */ 0));
+  const auto ts_uuid = mini_ts->server()->permanent_uuid();
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    auto replicas = tablet->GetReplicaLocations();
+    auto it = replicas->find(ts_uuid);
+    if (it == replicas->end()) {
+      return false;
+    }
+    const auto& replica = it->second;
+    return replica.target_storage_tier == kDefaultStorageTier &&
+           replica.current_storage_tier == kDefaultStorageTier &&
+           replica.tier_migration_state == tserver::TierMigrationStatusPB::DONE;
+  }, 30s, "the master to see the target and the reconciler's verdict"));
+  for (const auto& [uuid, replica] : *tablet->GetReplicaLocations()) {
+    if (uuid != ts_uuid) {
+      ASSERT_TRUE(replica.target_storage_tier.empty()) << replica.ToString();
+    }
+  }
+
+  // A report with a new term, as a leader election produces, makes the master rebuild every
+  // replica's entry from that one report. Send one from the migrated replica: its tier fields
+  // describe that replica only, so the others must keep what they last reported.
+  auto* mini_master = ASSERT_RESULT(mini_cluster_->GetLeaderMiniMaster());
+  auto ts_desc = ASSERT_RESULT(mini_master->ts_manager().LookupTSByUUID(ts_uuid));
+  master::MasterHeartbeatProxy master_proxy(proxy_cache_.get(), mini_master->bound_rpc_addr());
+  master::TSHeartbeatRequestPB req;
+  req.set_universe_uuid(ASSERT_RESULT(catalog_mgr.GetClusterConfig()).universe_uuid());
+  *req.mutable_common() = MakeTSToMasterCommonPB(*ts_desc, ts_desc->latest_seqno());
+  auto* report = req.mutable_tablet_report();
+  report->set_is_incremental(true);
+  report->set_sequence_number(ts_desc->latest_report_seqno() + 1);
+  auto* reported = report->add_updated_tablets();
+  reported->set_tablet_id(tablet->tablet_id());
+  reported->set_state(tablet::RaftGroupStatePB::RUNNING);
+  reported->set_tablet_data_state(tablet::TabletDataState::TABLET_DATA_READY);
+  auto* cstate = reported->mutable_committed_consensus_state();
+  *cstate = tablet->LockForRead()->pb.committed_consensus_state();
+  cstate->set_leader_uuid(ts_uuid);
+  cstate->set_current_term(cstate->current_term() + 1);
+  reported->set_current_storage_tier(kDefaultStorageTier);
+  reported->set_target_storage_tier(kDefaultStorageTier);
+  reported->set_tier_migration_state(tserver::TierMigrationStatusPB::DONE);
+  master::TSHeartbeatResponsePB resp;
+  rpc::RpcController rpc;
+  ASSERT_OK(master_proxy.TSHeartbeat(req, &resp, &rpc));
+  ASSERT_FALSE(resp.has_error()) << resp.ShortDebugString();
+  for (const auto& [uuid, replica] : *tablet->GetReplicaLocations()) {
+    if (uuid == ts_uuid) {
+      ASSERT_EQ(replica.target_storage_tier, kDefaultStorageTier) << replica.ToString();
+      ASSERT_EQ(replica.tier_migration_state, tserver::TierMigrationStatusPB::DONE)
+          << replica.ToString();
+      continue;
+    }
+    ASSERT_EQ(replica.current_storage_tier, kDefaultStorageTier) << replica.ToString();
+    ASSERT_TRUE(replica.target_storage_tier.empty()) << replica.ToString();
+    ASSERT_EQ(replica.tier_migration_state, tserver::TierMigrationStatusPB::NONE)
+        << replica.ToString();
+  }
 }
 
 class DriveInfoTest : public MasterHeartbeatITest {
@@ -1198,6 +1552,577 @@ TEST_F_EX(MasterHeartbeatITest, NoHintedElectionOnTServerRestart,
   ASSERT_OK(follower->Restart());
   ASSERT_OK(skipped_election_log.WaitFor(kTimeout));
   ASSERT_FALSE(hinted_election_log.IsEventOccurred());
+}
+
+int64_t TotalReplicaLoad(master::MiniMaster* master) {
+  int64_t total = 0;
+  for (const auto& desc : master->ts_manager().GetAllDescriptors()) {
+    total += desc->replica_load();
+  }
+  return total;
+}
+
+class ReplicaLoadITest : public MasterHeartbeatITest {
+ public:
+  bool enable_ysql() override { return false; }
+  size_t num_masters() override { return 3; }
+  size_t num_tablet_servers() override { return 4; }
+
+ protected:
+  static constexpr auto kTimeout = 120s * kTimeMultiplier;
+
+  int64_t TableReplicaLoad(master::MiniMaster* master) {
+    const auto& name = table_name();
+    auto table = master->catalog_manager().GetTableInfoFromNamespaceNameAndTableName(
+        name.namespace_type(), name.namespace_name(), name.table_name());
+    CHECK_NOTNULL(table.get());
+    int64_t total = 0;
+    for (const auto& tablet : CHECK_RESULT(table->GetTablets())) {
+      total += tablet->GetReplicaLocations()->size();
+    }
+    return total;
+  }
+
+  static Status WaitForTotal(master::MiniMaster* master, int64_t total, const std::string& what) {
+    return WaitFor(
+        [master, total]() -> Result<bool> {
+          return TotalReplicaLoad(master) == total && master::ReplicaLoadMatchesReplicaMaps(master);
+        },
+        kTimeout, what);
+  }
+};
+
+TEST_F_EX(MasterHeartbeatITest, ReplicaLoadFollowsReplicaMaps, ReplicaLoadITest) {
+  auto* master = ASSERT_RESULT(mini_cluster_->GetLeaderMiniMaster());
+  ASSERT_OK(WaitFor(
+      [master]() -> Result<bool> { return master::ReplicaLoadMatchesReplicaMaps(master); },
+      kTimeout, "Counters match the maps after table creation"));
+  const int64_t table_load = TableReplicaLoad(master);
+  ASSERT_GT(table_load, 0);
+  const int64_t total = TotalReplicaLoad(master);
+  ASSERT_GE(total, table_load);
+
+  // Draining a blacklisted tserver changes the maps through tablet reports only.
+  ASSERT_OK(mini_cluster_->AddTServerToBlacklist(0));
+  const auto blacklisted_uuid = mini_cluster_->mini_tablet_server(0)->server()->permanent_uuid();
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        for (const auto& desc : master->ts_manager().GetAllDescriptors()) {
+          if (desc->permanent_uuid() == blacklisted_uuid && desc->replica_load() != 0) {
+            return false;
+          }
+        }
+        return TotalReplicaLoad(master) == total && master::ReplicaLoadMatchesReplicaMaps(master);
+      },
+      kTimeout, "Blacklisted tserver drained"));
+
+  DeleteTable();
+  ASSERT_OK(WaitForTotal(master, total - table_load, "Deleted table left the count"));
+  CreateTable();
+  ASSERT_OK(WaitForTotal(master, total, "Re-created table entered the count"));
+
+  // A new master leader builds the counters from scratch out of the tablet reports it receives.
+  ASSERT_RESULT(mini_cluster_->StepDownMasterLeader());
+  auto* new_master = ASSERT_RESULT(mini_cluster_->GetLeaderMiniMaster());
+  ASSERT_NE(new_master, master);
+  ASSERT_OK(WaitForTotal(new_master, total, "New master leader counts the same replicas"));
+}
+
+// Deleted tablets normally leave the maps on the next background pass and their destructor
+// corrects the count; with the cleanup off, a tablet that was not stopped keeps counting for good.
+class ReplacedTabletReplicaLoadITest : public ReplicaLoadITest {
+ public:
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_master_enable_deleted_tablet_cleanup) = false;
+    ReplicaLoadITest::SetUp();
+  }
+};
+
+TEST_F_EX(MasterHeartbeatITest, ReplacedTabletLeavesReplicaLoad, ReplacedTabletReplicaLoadITest) {
+  auto* master = ASSERT_RESULT(mini_cluster_->GetLeaderMiniMaster());
+  ASSERT_OK(WaitFor(
+      [master]() -> Result<bool> { return master::ReplicaLoadMatchesReplicaMaps(master); },
+      kTimeout, "Counters match the maps after table creation"));
+
+  // Without a leader the tablet stays CREATING while its reported replicas fill the map.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_do_not_start_election_test_only) = true;
+  const client::YBTableName name(
+      YQL_DATABASE_CQL, table_name().namespace_name(), "replaced_tablet_table");
+  ASSERT_OK(NewTableCreator()->table_name(name).schema(&schema_).num_tablets(1).wait(false)
+                .Create());
+  master::TabletInfoPtr tablet;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        auto table = master->catalog_manager().GetTableInfoFromNamespaceNameAndTableName(
+            name.namespace_type(), name.namespace_name(), name.table_name());
+        if (!table) {
+          return false;
+        }
+        auto tablets = VERIFY_RESULT(table->GetTablets());
+        if (tablets.size() != 1) {
+          return false;
+        }
+        tablet = tablets.front();
+        return tablet->GetReplicaLocations()->size() ==
+               static_cast<size_t>(FLAGS_replication_factor);
+      },
+      kTimeout, "Replicas of the creating tablet reported"));
+  ASSERT_EQ(tablet->LockForRead()->pb.state(), master::SysTabletsEntryPB::CREATING);
+
+  const auto creation_timeout_ms = FLAGS_tablet_creation_timeout_ms;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tablet_creation_timeout_ms) = 1000;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        return tablet->LockForRead()->pb.state() == master::SysTabletsEntryPB::REPLACED;
+      },
+      kTimeout, "Tablet replaced"));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tablet_creation_timeout_ms) = creation_timeout_ms;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_do_not_start_election_test_only) = false;
+
+  ASSERT_FALSE(tablet->GetReplicaLocations()->empty());
+  ASSERT_OK(WaitFor(
+      [master]() -> Result<bool> { return master::ReplicaLoadMatchesReplicaMaps(master); },
+      kTimeout, "Replaced tablet left the count"));
+}
+
+namespace {
+
+std::vector<std::string> SortedUuids(const master::TServerListUpdatePB& update) {
+  std::vector<std::string> uuids;
+  for (const auto& entry : update.tservers()) {
+    uuids.push_back(entry.instance().permanent_uuid());
+  }
+  std::ranges::sort(uuids);
+  return uuids;
+}
+
+std::vector<std::string> SortedUuids(const std::vector<master::TSInformationPB>& infos) {
+  std::vector<std::string> uuids;
+  for (const auto& info : infos) {
+    uuids.push_back(info.tserver_instance().permanent_uuid());
+  }
+  std::ranges::sort(uuids);
+  return uuids;
+}
+
+std::vector<std::string> RunningTServerUuids(MiniCluster& cluster) {
+  std::vector<std::string> uuids;
+  for (const auto& ts : cluster.mini_tablet_servers()) {
+    if (ts->is_started()) {
+      uuids.push_back(ts->server()->permanent_uuid());
+    }
+  }
+  std::ranges::sort(uuids);
+  return uuids;
+}
+
+// Waits until every running tserver has applied the master's tserver list at 'version' or later.
+Status WaitForTServerListVersion(MiniCluster& cluster, uint64_t version) {
+  return WaitFor(
+      [&]() -> Result<bool> {
+        for (const auto& ts : cluster.mini_tablet_servers()) {
+          if (ts->is_started() && ts->server()->tserver_list_version() < version) {
+            return false;
+          }
+        }
+        return true;
+      },
+      10s * kTimeMultiplier, Format("Wait for tservers to reach tserver list version $0", version));
+}
+
+void CheckLiveTServers(MiniCluster& cluster, const std::vector<std::string>& expected_uuids) {
+  for (const auto& ts : cluster.mini_tablet_servers()) {
+    if (!ts->is_started()) {
+      continue;
+    }
+    std::vector<master::TSInformationPB> live;
+    ASSERT_OK(ts->server()->GetLiveTServers(&live));
+    ASSERT_EQ(SortedUuids(live), expected_uuids) << ts->server()->permanent_uuid();
+  }
+}
+
+}  // namespace
+
+TEST_F(MasterHeartbeatITest, TServerListFullAndEmptyDelta) {
+  auto& ts_manager = ASSERT_RESULT(mini_cluster_->GetLeaderMiniMaster())->ts_manager();
+
+  master::TServerListUpdatePB full;
+  ts_manager.FillTServerListUpdate(/*since_version=*/0, &full);
+  ASSERT_TRUE(full.full());
+  ASSERT_NE(full.version(), 0);
+  ASSERT_EQ(SortedUuids(full), RunningTServerUuids(*mini_cluster_));
+  ASSERT_EQ(full.removed_size(), 0);
+  for (const auto& entry : full.tservers()) {
+    ASSERT_TRUE(entry.alive());
+    ASSERT_TRUE(entry.has_registration());
+    ASSERT_GT(entry.registration().common().private_rpc_addresses_size(), 0);
+  }
+
+  master::TServerListUpdatePB delta;
+  ts_manager.FillTServerListUpdate(full.version(), &delta);
+  ASSERT_FALSE(delta.full());
+  ASSERT_EQ(delta.version(), full.version());
+  ASSERT_EQ(delta.tservers_size(), 0);
+  ASSERT_EQ(delta.removed_size(), 0);
+
+  ASSERT_OK(WaitForTServerListVersion(*mini_cluster_, full.version()));
+  ASSERT_NO_FATALS(CheckLiveTServers(*mini_cluster_, RunningTServerUuids(*mini_cluster_)));
+}
+
+TEST_F(MasterHeartbeatITest, TServerListDeltaOnAdd) {
+  auto& ts_manager = ASSERT_RESULT(mini_cluster_->GetLeaderMiniMaster())->ts_manager();
+  master::TServerListUpdatePB before;
+  ts_manager.FillTServerListUpdate(/*since_version=*/0, &before);
+
+  ASSERT_OK(mini_cluster_->AddTabletServer());
+  ASSERT_OK(mini_cluster_->WaitForTabletServerCount(4));
+  const auto new_uuid = mini_cluster_->mini_tablet_server(3)->server()->permanent_uuid();
+
+  master::TServerListUpdatePB delta;
+  ts_manager.FillTServerListUpdate(before.version(), &delta);
+  ASSERT_FALSE(delta.full());
+  ASSERT_GT(delta.version(), before.version());
+  ASSERT_EQ(SortedUuids(delta), std::vector<std::string>{new_uuid});
+  ASSERT_TRUE(delta.tservers(0).alive());
+  ASSERT_EQ(delta.removed_size(), 0);
+
+  ASSERT_OK(WaitForTServerListVersion(*mini_cluster_, delta.version()));
+  ASSERT_NO_FATALS(CheckLiveTServers(*mini_cluster_, RunningTServerUuids(*mini_cluster_)));
+
+  // A re-provisioned node registers on the same address with a new uuid and a higher sequence
+  // number, replacing the old descriptor.
+  auto* new_ts = mini_cluster_->mini_tablet_server(3);
+  const auto old_instance = new_ts->server()->instance_pb();
+  master::TSHeartbeatRequestPB req;
+  ASSERT_OK(new_ts->server()->GetRegistration(req.mutable_registration()->mutable_common()));
+  new_ts->Shutdown();
+  const std::string replacement_uuid = "replacement_uuid";
+  req.mutable_common()->mutable_ts_instance()->set_permanent_uuid(replacement_uuid);
+  req.mutable_common()->mutable_ts_instance()->set_instance_seqno(
+      old_instance.instance_seqno() + 1);
+  auto* leader = ASSERT_RESULT(mini_cluster_->GetLeaderMiniMaster());
+  req.set_universe_uuid(
+      ASSERT_RESULT(leader->catalog_manager().GetClusterConfig()).universe_uuid());
+  master::TSHeartbeatResponsePB resp;
+  rpc::RpcController rpc;
+  master::MasterHeartbeatProxy master_proxy(proxy_cache_.get(), leader->bound_rpc_addr());
+  ASSERT_OK(master_proxy.TSHeartbeat(req, &resp, &rpc));
+  ASSERT_FALSE(resp.has_error()) << resp.ShortDebugString();
+
+  master::TServerListUpdatePB replaced;
+  ts_manager.FillTServerListUpdate(delta.version(), &replaced);
+  ASSERT_FALSE(replaced.full());
+  ASSERT_GT(replaced.version(), delta.version());
+  ASSERT_EQ(SortedUuids(replaced), std::vector<std::string>{replacement_uuid});
+  ASSERT_TRUE(replaced.tservers(0).alive());
+  ASSERT_EQ(replaced.removed_size(), 1);
+  ASSERT_EQ(replaced.removed(0), new_uuid);
+
+  ASSERT_OK(WaitForTServerListVersion(*mini_cluster_, replaced.version()));
+  auto expected = RunningTServerUuids(*mini_cluster_);
+  expected.push_back(replacement_uuid);
+  std::ranges::sort(expected);
+  ASSERT_NO_FATALS(CheckLiveTServers(*mini_cluster_, expected));
+}
+
+TEST_F(MasterHeartbeatITest, TServerListDeltaAfterSameTermReload) {
+  auto* leader = ASSERT_RESULT(mini_cluster_->GetLeaderMiniMaster());
+  auto& ts_manager = leader->ts_manager();
+  master::TServerListUpdatePB before;
+  ts_manager.FillTServerListUpdate(/*since_version=*/0, &before);
+  ASSERT_OK(WaitForTServerListVersion(*mini_cluster_, before.version()));
+
+  // Reload the tserver registry under the unchanged leader term, as restoring the initial sys
+  // catalog snapshot does.
+  master::SysCatalogLoadingState state(
+      leader->master()->catalog_manager()->GetLeaderEpochInternal());
+  ASSERT_OK(ts_manager.RunLoader(
+      leader->master()->MakeCloudInfoPB(), &leader->master()->proxy_cache(), state));
+  // Every tserver takes its one full list after the reload before anything else changes.
+  master::TServerListUpdatePB reloaded;
+  ts_manager.FillTServerListUpdate(/*since_version=*/0, &reloaded);
+  ASSERT_OK(WaitForTServerListVersion(*mini_cluster_, reloaded.version()));
+
+  ASSERT_OK(mini_cluster_->AddTabletServer());
+  ASSERT_OK(mini_cluster_->WaitForTabletServerCount(4));
+  const auto new_uuid = mini_cluster_->mini_tablet_server(3)->server()->permanent_uuid();
+
+  master::TServerListUpdatePB delta;
+  ts_manager.FillTServerListUpdate(reloaded.version(), &delta);
+  ASSERT_FALSE(delta.full());
+  ASSERT_GT(delta.version(), reloaded.version());
+  ASSERT_EQ(SortedUuids(delta), std::vector<std::string>{new_uuid});
+  ASSERT_EQ(delta.removed_size(), 0);
+
+  ASSERT_OK(WaitForTServerListVersion(*mini_cluster_, delta.version()));
+  ASSERT_NO_FATALS(CheckLiveTServers(*mini_cluster_, RunningTServerUuids(*mini_cluster_)));
+}
+
+// A PITR restore reloads the tserver registry under the same leader term; a tserver cut off
+// across the restore must still get a full list afterwards.
+TEST_F(MasterHeartbeatITest, TServerListAfterPitrRestore) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
+  auto& ts_manager = ASSERT_RESULT(mini_cluster_->GetLeaderMiniMaster())->ts_manager();
+  client::SnapshotTestUtil snapshot_util(*mini_cluster_, client_->proxy_cache());
+  const auto schedule_id = ASSERT_RESULT(snapshot_util.CreateSchedule(
+      table_, table_name().namespace_type(), table_name().namespace_name(),
+      client::WaitSnapshot::kFalse));
+  const auto snapshot = ASSERT_RESULT(snapshot_util.WaitScheduleSnapshot(schedule_id));
+
+  // The version held by a tserver that loses contact with the master here.
+  master::TServerListUpdatePB before;
+  ts_manager.FillTServerListUpdate(/*since_version=*/0, &before);
+  ASSERT_OK(WaitForTServerListVersion(*mini_cluster_, before.version()));
+  const auto counter_before = static_cast<uint32_t>(before.version());
+  const auto counter = [&ts_manager]() {
+    master::TServerListUpdatePB current;
+    ts_manager.FillTServerListUpdate(/*since_version=*/0, &current);
+    return static_cast<uint32_t>(current.version());
+  };
+
+  ASSERT_OK(snapshot_util.RestoreSnapshotSchedule(
+      schedule_id, HybridTime(snapshot.entry().snapshot_hybrid_time())));
+  ASSERT_OK(WaitFor(
+      [&]() { return counter() != counter_before; }, 30s * kTimeMultiplier,
+      "Wait for the restore to reload the tserver registry"));
+
+  // Tservers registering after the restore move the counter past the cut-off version.
+  std::vector<std::string> added;
+  do {
+    ASSERT_OK(mini_cluster_->AddTabletServer());
+    added.push_back(mini_cluster_->mini_tablet_servers().back()->server()->permanent_uuid());
+    ASSERT_OK(mini_cluster_->WaitForTabletServerCount(3 + added.size()));
+  } while (counter() <= counter_before);
+
+  // The cut-off tserver reconnects with its pre-restore version: a delta from the reloaded
+  // registry would skip the tservers added since, so it must get the full list.
+  master::TServerListUpdatePB after;
+  ts_manager.FillTServerListUpdate(before.version(), &after);
+  ASSERT_TRUE(after.full()) << after.ShortDebugString();
+  const auto listed = SortedUuids(after);
+  for (const auto& uuid : added) {
+    ASSERT_TRUE(std::ranges::binary_search(listed, uuid))
+        << uuid << " missing from " << after.ShortDebugString();
+  }
+}
+
+TEST_F(MasterHeartbeatITest, TServerListCounterRestart) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
+  auto& ts_manager = ASSERT_RESULT(mini_cluster_->GetLeaderMiniMaster())->ts_manager();
+  // Past the restart point, so the next stamp restarts the counter instead of wrapping it.
+  ts_manager.TEST_SetTServerListCounter(std::numeric_limits<uint32_t>::max() - 1);
+  master::TServerListUpdatePB before;
+  ts_manager.FillTServerListUpdate(/*since_version=*/0, &before);
+  ASSERT_OK(WaitForTServerListVersion(*mini_cluster_, before.version()));
+
+  ASSERT_OK(mini_cluster_->AddTabletServer());
+  ASSERT_OK(mini_cluster_->WaitForTabletServerCount(4));
+
+  // A version from before the restart is ahead of the master's and gets the full list under the
+  // same term.
+  master::TServerListUpdatePB after;
+  ts_manager.FillTServerListUpdate(before.version(), &after);
+  ASSERT_TRUE(after.full()) << after.ShortDebugString();
+  ASSERT_EQ(after.version() >> 32, before.version() >> 32);
+  ASSERT_LT(static_cast<uint32_t>(after.version()), static_cast<uint32_t>(before.version()));
+  ASSERT_EQ(SortedUuids(after), RunningTServerUuids(*mini_cluster_));
+
+  // From the restarted version on, deltas resume and nothing stale is re-sent.
+  master::TServerListUpdatePB delta;
+  ts_manager.FillTServerListUpdate(after.version(), &delta);
+  ASSERT_FALSE(delta.full()) << delta.ShortDebugString();
+  ASSERT_EQ(delta.tservers_size(), 0) << delta.ShortDebugString();
+  ASSERT_EQ(delta.removed_size(), 0) << delta.ShortDebugString();
+
+  const auto expected = RunningTServerUuids(*mini_cluster_);
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        for (const auto& ts : mini_cluster_->mini_tablet_servers()) {
+          std::vector<master::TSInformationPB> live;
+          RETURN_NOT_OK(ts->server()->GetLiveTServers(&live));
+          if (SortedUuids(live) != expected) {
+            return false;
+          }
+        }
+        return true;
+      },
+      10s * kTimeMultiplier, "Wait for tservers to take the list across the counter restart"));
+}
+
+TEST_F(MasterHeartbeatITest, TServerListNoDeltaOnLeaseLoss) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
+  auto& ts_manager = ASSERT_RESULT(mini_cluster_->GetLeaderMiniMaster())->ts_manager();
+  const auto version = [&ts_manager]() {
+    master::TServerListUpdatePB update;
+    ts_manager.FillTServerListUpdate(/*since_version=*/0, &update);
+    return update.version();
+  };
+
+  // Losing the lease changes nothing tservers see, so it must not bump the version, whichever
+  // of the two timeouts fires first.
+  for (const bool lease_first : {true, false}) {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_unresponsive_timeout_ms) =
+        lease_first ? 8000 : 3000;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_xcluster_guarded_lease_duration_ms) =
+        lease_first ? 3000 : 8000;
+    ASSERT_OK(mini_cluster_->AddTabletServer());
+    auto* new_ts = mini_cluster_->mini_tablet_server(mini_cluster_->num_tablet_servers() - 1);
+    // WaitForTabletServerCount walks every mini tserver, including the one shut down last round.
+    master::TSDescriptorPtr new_desc;
+    ASSERT_OK(WaitFor(
+        [&]() -> Result<bool> {
+          auto desc = ts_manager.LookupTS(new_ts->server()->instance_pb());
+          if (!desc.ok()) {
+            return false;
+          }
+          new_desc = *desc;
+          return new_desc->IsLive();
+        },
+        30s * kTimeMultiplier, "Wait for the added tserver to register"));
+    const auto before = version();
+
+    new_ts->Shutdown();
+    if (lease_first) {
+      ASSERT_OK(WaitFor(
+          [&]() -> Result<bool> { return !new_desc->MaybeHasXClusterGuardedLease(); },
+          30s * kTimeMultiplier, "Wait for tserver to lose its lease"));
+      ASSERT_EQ(version(), before);
+      ASSERT_OK(WaitFor(
+          [&]() -> Result<bool> { return !new_desc->IsLive(); }, 30s * kTimeMultiplier,
+          "Wait for tserver to become unresponsive"));
+      ASSERT_GT(version(), before);
+    } else {
+      ASSERT_OK(WaitFor(
+          [&]() -> Result<bool> { return !new_desc->IsLive(); }, 30s * kTimeMultiplier,
+          "Wait for tserver to become unresponsive"));
+      const auto unresponsive = version();
+      ASSERT_GT(unresponsive, before);
+      ASSERT_OK(WaitFor(
+          [&]() -> Result<bool> { return !new_desc->MaybeHasXClusterGuardedLease(); },
+          30s * kTimeMultiplier, "Wait for tserver to lose its lease"));
+      ASSERT_EQ(version(), unresponsive);
+    }
+  }
+}
+
+TEST_F(MasterHeartbeatITest, TServerListDeltaOnUnresponsiveAndRemove) {
+  // The added tserver must host no tablets and lose its xCluster-guarded lease to be removable.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_unresponsive_timeout_ms) = 3000;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_xcluster_guarded_lease_duration_ms) = 3000;
+
+  // Two tservers go down together, so one unresponsive pass flips both.
+  ASSERT_OK(mini_cluster_->AddTabletServer());
+  ASSERT_OK(mini_cluster_->AddTabletServer());
+  ASSERT_OK(mini_cluster_->WaitForTabletServerCount(5));
+  std::vector<tserver::MiniTabletServer*> new_tss = {
+      mini_cluster_->mini_tablet_server(3), mini_cluster_->mini_tablet_server(4)};
+  std::vector<std::string> new_uuids;
+  std::vector<HostPort> new_hps;
+  for (auto* ts : new_tss) {
+    new_uuids.push_back(ts->server()->permanent_uuid());
+    new_hps.push_back(HostPort(ts->bound_rpc_addr()));
+  }
+  std::ranges::sort(new_uuids);
+
+  auto* leader = ASSERT_RESULT(mini_cluster_->GetLeaderMiniMaster());
+  auto& ts_manager = leader->ts_manager();
+  std::vector<master::TSDescriptorPtr> new_descs;
+  for (auto* ts : new_tss) {
+    new_descs.push_back(ASSERT_RESULT(ts_manager.LookupTS(ts->server()->instance_pb())));
+  }
+  master::TServerListUpdatePB before;
+  ts_manager.FillTServerListUpdate(/*since_version=*/0, &before);
+  ASSERT_OK(WaitForTServerListVersion(*mini_cluster_, before.version()));
+
+  for (auto* ts : new_tss) {
+    ts->Shutdown();
+  }
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        return std::ranges::none_of(new_descs, [](const auto& desc) { return desc->IsLive(); });
+      },
+      30s * kTimeMultiplier, "Wait for tservers to become unresponsive"));
+
+  master::TServerListUpdatePB unresponsive;
+  ts_manager.FillTServerListUpdate(before.version(), &unresponsive);
+  ASSERT_FALSE(unresponsive.full());
+  ASSERT_GT(unresponsive.version(), before.version());
+  ASSERT_EQ(SortedUuids(unresponsive), new_uuids);
+  for (const auto& entry : unresponsive.tservers()) {
+    ASSERT_FALSE(entry.alive()) << entry.ShortDebugString();
+  }
+  ASSERT_EQ(unresponsive.removed_size(), 0);
+
+  ASSERT_OK(WaitForTServerListVersion(*mini_cluster_, unresponsive.version()));
+  ASSERT_NO_FATALS(CheckLiveTServers(*mini_cluster_, RunningTServerUuids(*mini_cluster_)));
+
+  master::MasterClusterClient cluster_client(
+      master::MasterClusterProxy(proxy_cache_.get(), leader->bound_rpc_addr()));
+  for (size_t i = 0; i < new_tss.size(); ++i) {
+    ASSERT_OK(cluster_client.BlacklistHost(new_hps[i].ToPB<HostPortPB>()));
+    // Removal is refused until the master has seen the lease lapse.
+    ASSERT_OK(WaitFor(
+        [&]() -> Result<bool> {
+          auto s = cluster_client.RemoveTabletServer(std::string(new_descs[i]->permanent_uuid()));
+          if (s.ok() || s.IsInvalidArgument()) {
+            return s.ok();
+          }
+          return s;
+        },
+        30s * kTimeMultiplier, "Wait for tserver removal"));
+  }
+
+  const auto sorted_removed = [](const master::TServerListUpdatePB& update) {
+    std::vector<std::string> uuids(update.removed().begin(), update.removed().end());
+    std::ranges::sort(uuids);
+    return uuids;
+  };
+  master::TServerListUpdatePB removed;
+  ts_manager.FillTServerListUpdate(unresponsive.version(), &removed);
+  ASSERT_FALSE(removed.full());
+  ASSERT_GT(removed.version(), unresponsive.version());
+  ASSERT_EQ(removed.tservers_size(), 0);
+  ASSERT_EQ(sorted_removed(removed), new_uuids);
+
+  // A tserver still holding the pre-shutdown version sees only the removals.
+  master::TServerListUpdatePB since_before;
+  ts_manager.FillTServerListUpdate(before.version(), &since_before);
+  ASSERT_FALSE(since_before.full());
+  ASSERT_EQ(since_before.tservers_size(), 0);
+  ASSERT_EQ(sorted_removed(since_before), new_uuids);
+
+  ASSERT_OK(WaitForTServerListVersion(*mini_cluster_, removed.version()));
+  ASSERT_NO_FATALS(CheckLiveTServers(*mini_cluster_, RunningTServerUuids(*mini_cluster_)));
+  for (const auto& ts : mini_cluster_->mini_tablet_servers()) {
+    if (!ts->is_started()) {
+      continue;
+    }
+    for (const auto& known : ts->server()->GetKnownTServers()) {
+      ASSERT_FALSE(std::ranges::binary_search(
+          new_uuids, known.info.tserver_instance().permanent_uuid()));
+    }
+  }
+
+  // The removed node comes back with its old uuid and registers as a new descriptor.
+  const std::string restarted_uuid(new_descs[0]->permanent_uuid());
+  ASSERT_OK(new_tss[0]->RestartStoppedServer());
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        auto desc = ts_manager.LookupTS(new_tss[0]->server()->instance_pb());
+        return desc.ok() && (*desc)->IsLive();
+      },
+      30s * kTimeMultiplier, "Wait for the restarted tserver to register"));
+
+  // A tserver at the pre-shutdown version sees it once, alive, and the other one removed.
+  master::TServerListUpdatePB restarted;
+  ts_manager.FillTServerListUpdate(before.version(), &restarted);
+  ASSERT_FALSE(restarted.full());
+  ASSERT_EQ(restarted.tservers_size(), 1) << restarted.ShortDebugString();
+  ASSERT_EQ(restarted.tservers(0).instance().permanent_uuid(), restarted_uuid);
+  ASSERT_TRUE(restarted.tservers(0).alive());
+  ASSERT_EQ(restarted.removed_size(), 1) << restarted.ShortDebugString();
+  ASSERT_NE(restarted.removed(0), restarted_uuid);
 }
 
 }  // namespace yb::integration_tests

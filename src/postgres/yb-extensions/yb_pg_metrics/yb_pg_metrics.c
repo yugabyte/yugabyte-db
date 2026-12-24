@@ -52,7 +52,7 @@
 #define YSQL_METRIC_PREFIX "yb_ysqlserver_"
 #define YSQL_LATENCY_METRIC_PREFIX "handler_latency_yb_ysqlserver_SQLProcessor_"
 
-#define NumBackendStatSlots (MaxBackends + NUM_AUXPROCTYPES)
+#define NumBackendStatSlots (MaxBackends + NUM_AUXILIARY_PROCS)
 
 #define YbPgmDbCatalogCacheMetricsDefaultEntries (MaxConnections + 1)
 #define YbPgmDbCatalogCacheMetricsMinEntries 1
@@ -178,6 +178,8 @@ static long last_relcache_init_file_revalidation_failed_val = 0;
 static volatile sig_atomic_t got_SIGHUP = false;
 static volatile sig_atomic_t got_SIGTERM = false;
 
+extern PGDLLEXPORT void webserver_worker_main(Datum main_arg);
+
 void		_PG_init(void);
 
 /*
@@ -198,7 +200,7 @@ static Size ybpgm_memsize(void);
 static bool isTopLevelStatement(void);
 static void ybpgm_ExecutorStart(QueryDesc *queryDesc, int eflags);
 static void ybpgm_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction,
-							  uint64 count, bool execute_once);
+							  uint64 count);
 static void ybpgm_ExecutorFinish(QueryDesc *queryDesc);
 static void ybpgm_ExecutorEnd(QueryDesc *queryDesc);
 static void ybpgm_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
@@ -571,6 +573,9 @@ pullRpczEntries(void)
 				case STATE_DISABLED:
 					strcpy(rpcz[i].backend_status, "disabled");
 					break;
+				case STATE_STARTING:
+					strcpy(rpcz[i].backend_status, "starting");
+					break;
 				case STATE_UNDEFINED:
 					strcpy(rpcz[i].backend_status, "");
 					break;
@@ -691,7 +696,7 @@ webserver_worker_main(Datum unused)
 	YbcConnectionMetrics conn_metrics;
 
 	conn_metrics.max_conn = &MaxConnections;
-	conn_metrics.too_many_conn = yb_too_many_conn;
+	conn_metrics.too_many_conn = &ProcGlobal->yb_too_many_conn;
 	conn_metrics.new_conn = yb_new_conn;
 
 	RegisterRpczEntries(&callbacks, &num_backends, &rpcz, &conn_metrics);
@@ -984,11 +989,6 @@ ybpgm_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	 *    the nested PORTAL for now.
 	 * 3- ExecutorEnd()
 	 */
-	if (prev_ExecutorStart)
-		prev_ExecutorStart(queryDesc, eflags);
-	else
-		standard_ExecutorStart(queryDesc, eflags);
-
 	/*
 	 * PORTAL run can be nested inside another PORTAL, and we only run metric
 	 * routines for the top level portal statement. The current design of
@@ -997,31 +997,31 @@ ybpgm_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	 * For now, as a workaround, "queryDesc" attribute is used as an indicator
 	 * for logging metric. Whenever "time value" is not null, it is logged at
 	 * the end of a portal run.
-	 * - When starting, we allocate "queryDesc->totaltime".
-	 * - When ending, we check for "queryDesc->totaltime". If not null, its
+	 * - When starting, we ask the executor for query level instrumentation.
+	 *   It has to be requested before the executor starts, because that is
+	 *   where the executor allocates and starts it.
+	 * - When ending, we check for "queryDesc->query_instr". If not null, its
 	 *   metric is log.
 	 */
-	if (isTopLevelStatement() && !queryDesc->totaltime)
-	{
-		MemoryContext oldcxt;
+	if (isTopLevelStatement())
+		queryDesc->query_instr_options |= INSTRUMENT_TIMER;
 
-		oldcxt = MemoryContextSwitchTo(queryDesc->estate->es_query_cxt);
-		queryDesc->totaltime = InstrAlloc(1, INSTRUMENT_TIMER, false);
-		MemoryContextSwitchTo(oldcxt);
-	}
+	if (prev_ExecutorStart)
+		prev_ExecutorStart(queryDesc, eflags);
+	else
+		standard_ExecutorStart(queryDesc, eflags);
 }
 
 static void
-ybpgm_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count,
-				  bool execute_once)
+ybpgm_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 {
 	IncStatementNestingLevel();
 	PG_TRY();
 	{
 		if (prev_ExecutorRun)
-			prev_ExecutorRun(queryDesc, direction, count, execute_once);
+			prev_ExecutorRun(queryDesc, direction, count);
 		else
-			standard_ExecutorRun(queryDesc, direction, count, execute_once);
+			standard_ExecutorRun(queryDesc, direction, count);
 		DecStatementNestingLevel();
 	}
 	PG_CATCH();
@@ -1085,15 +1085,14 @@ ybpgm_ExecutorEnd(QueryDesc *queryDesc)
 	 *   For example, CURSOR execution can have many nested portal and nested
 	 *   statement. The metric for all of the nested items are not processed.
 	 * - However, it's difficult to know the starting and ending point of a
-	 *   statement, we check for not null "queryDesc->totaltime".
+	 *   statement, we check for not null "queryDesc->query_instr".
 	 * - The design for this metric module for using global state variables is
 	 *   very flawed, so we use this not-null check for now.
 	 */
-	if (isTopLevelStatement() && queryDesc->totaltime &&
+	if (isTopLevelStatement() && queryDesc->query_instr &&
 		!ybpgm_IsTserverInternalConn())
 	{
-		InstrEndLoop(queryDesc->totaltime);
-		const uint64_t time = (uint64_t) (queryDesc->totaltime->total * 1000000.0);
+		const uint64_t time = INSTR_TIME_GET_MICROSEC(queryDesc->query_instr->total);
 		const uint64 rows_count = queryDesc->estate->es_processed;
 
 		ybpgm_Store(type, time, rows_count);

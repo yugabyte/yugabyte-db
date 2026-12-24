@@ -111,13 +111,6 @@ DEPRECATE_FLAG(int32, cdc_ybclient_reactor_threads, "09_2023");
 DEFINE_RUNTIME_int32(cdc_state_checkpoint_update_interval_ms, kUpdateIntervalMs,
     "Rate at which CDC state's checkpoint is updated.");
 
-DEFINE_RUNTIME_int32(update_min_cdc_indices_interval_secs, 60,
-    "How often to read cdc_state table to get the minimum applied index for each tablet "
-    "across all streams. This information is used to correctly keep log files that "
-    "contain unapplied entries. This is also the rate at which a tablet's minimum "
-    "replicated index across all streams is sent to the other peers in the configuration. "
-    "If flag enable_log_retention_by_op_idx is disabled, this flag has no effect.");
-
 DEFINE_RUNTIME_int32(update_metrics_interval_ms, kUpdateIntervalMs,
     "How often to update xDC cluster metrics.");
 
@@ -172,6 +165,12 @@ DEFINE_RUNTIME_bool(enable_xcluster_stat_collection, true,
 DEFINE_RUNTIME_uint32(cdcsdk_tablet_not_of_interest_timeout_secs, 4 * 60 * 60,
                       "Timeout after which it can be inferred that tablet is not of interest "
                       "for the stream");
+
+DEFINE_RUNTIME_uint32(cdcsdk_slot_active_time_update_interval_secs, 300,
+    "How often each tserver saves the active time of each replication slot bound to a "
+    "publication in the slot's cdc_state row. A slot's active time is the latest active time "
+    "of its tablets. The tablets of such a slot expire only when the whole slot goes unread for "
+    "cdc_intent_retention_ms.");
 
 DEFINE_test_flag(bool, cdc_force_destroy_virtual_wal_failure, false,
                  "For testing only. When set to true, DestroyVirtualWal RPC will return RPC "
@@ -233,6 +232,8 @@ DEFINE_test_flag(bool, cdc_skip_master_bg_task, false,
 
 DECLARE_int32(log_min_seconds_to_retain);
 
+DECLARE_int32(update_min_cdc_indices_interval_secs);
+
 static bool ValidateMaxRefreshInterval(const char* flag_name, uint32 value) {
   // This validation depends on the value of other flag(s):
   // log_min_seconds_to_retain, update_min_cdc_indices_interval_secs.
@@ -277,7 +278,7 @@ DECLARE_bool(ysql_yb_enable_implicit_dynamic_tables_logical_replication);
 
 DECLARE_bool(enable_table_rewrite_for_cdcsdk_table);
 
-DECLARE_bool(TEST_ysql_yb_enable_replication_slot_transactional_ddl);
+DECLARE_bool(ysql_yb_enable_replication_slot_transactional_ddl);
 
 DECLARE_bool(cdc_enable_dynamic_schema_changes);
 
@@ -1039,6 +1040,12 @@ Status VerifyArg(const SetCDCCheckpointRequestPB& req) {
     }
   }
   return Status::OK();
+}
+
+// An entry is in "uninitialized state" when its tablet has not been polled yet, e.g. a table
+// created after the stream. It holds no checkpoint and no history.
+bool IsUninitializedCDCSDKEntry(const CDCStateTableEntry& entry) {
+  return entry.checkpoint == OpId::Invalid() && entry.active_time == 0;
 }
 
 }  // namespace
@@ -2229,7 +2236,13 @@ void ComputeLagMetric(
     } else {
       // In the case where no GetChanges request propagates while the producer keeps taking writes,
       // the lag metric will eventually grow large as an indicator of problems.
-      int64_t lag_metric = last_replicated_micros - cdc_state_last_replication_time_micros;
+      // cdc_state returns last_replication_time truncated to milliseconds, so compare at that
+      // precision. Otherwise an op in the same millisecond, e.g. the stream's own retention
+      // barrier, shows as lag that never clears on a tablet that is not polled.
+      int64_t lag_metric =
+          last_replicated_micros / MonoTime::kMicrosecondsPerMillisecond *
+              MonoTime::kMicrosecondsPerMillisecond -
+          cdc_state_last_replication_time_micros;
       metric->set_value(lag_metric > 0 ? lag_metric : 0);
     }
   } else {
@@ -2304,7 +2317,8 @@ void CDCServiceImpl::ProcessMetricsForEmptyChildrenTablets(
 }
 
 Result<StreamIdHybridTimeMap> CDCServiceImpl::GetStreamIdToRestartTimeMap(
-    const CDCStateTableRange& table_range, Status* iteration_status) {
+    const CDCStateTableRange& table_range, Status* iteration_status,
+    StreamIdActiveTimeMap* slot_active_times) {
   StreamIdHybridTimeMap stream_id_to_restart_time;
   for (const auto& entry_result : table_range) {
     if (!entry_result) {
@@ -2322,6 +2336,9 @@ Result<StreamIdHybridTimeMap> CDCServiceImpl::GetStreamIdToRestartTimeMap(
         entry.record_id_commit_time.has_value(), NotFound,
         "Restart time not present in slot entry for the stream {}", entry.key.stream_id);
     stream_id_to_restart_time.emplace(entry.key.stream_id, *entry.record_id_commit_time);
+    if (slot_active_times && entry.active_time) {
+      slot_active_times->emplace(entry.key.stream_id, *entry.active_time);
+    }
   }
 
   RETURN_NOT_OK(*iteration_status);
@@ -2343,8 +2360,9 @@ void CDCServiceImpl::UpdateMetrics() {
     return;
   }
 
+  StreamIdActiveTimeMap slot_active_times;
   auto stream_id_to_restart_time_result =
-      GetStreamIdToRestartTimeMap(*range_result, &iteration_status);
+      GetStreamIdToRestartTimeMap(*range_result, &iteration_status, &slot_active_times);
   if (!stream_id_to_restart_time_result.ok()) {
     YB_LOG_EVERY_N_SECS(WARNING, 30) << " Error getting restart times for the slots "
                                      << stream_id_to_restart_time_result.status();
@@ -2389,7 +2407,7 @@ void CDCServiceImpl::UpdateMetrics() {
 
     if (record.GetSourceType() == CDCSDK) {
       if (entry.active_time.has_value() &&
-          CheckTabletExpiredOrNotOfInterest(tablet_info, *entry.active_time)) {
+          CheckTabletExpiredOrNotOfInterest(tablet_info, *entry.active_time, &slot_active_times)) {
         expired_entries.insert(tablet_info);
         continue;
       }
@@ -2420,6 +2438,7 @@ void CDCServiceImpl::UpdateMetrics() {
       if (!is_leader) {
         tablet_metric->cdcsdk_sent_lag_micros->set_value(0);
         tablet_metric->cdcsdk_flush_lag->set_value(0);
+        tablet_metric->cdcsdk_last_sent_physicaltime->set_value(0);
       } else {
         auto last_replicated_micros = GetLastReplicatedTime(tablet_peer);
         auto cdc_state_last_replication_time_micros =
@@ -2670,13 +2689,11 @@ void CDCServiceImpl::ProcessEntryForXCluster(
 }
 
 void CDCServiceImpl::ProcessEntryForCdcsdk(
-    const CDCStateTableEntry& entry,
-    const StreamMetadata& stream_metadata,
+    const CDCStateTableEntry& entry, const StreamMetadata& stream_metadata,
     const std::shared_ptr<tablet::TabletPeer>& tablet_peer,
-    TabletIdCDCCheckpointMap& tablet_min_checkpoint_map,
-    StreamIdSet* slot_entries_to_be_deleted,
+    TabletIdCDCCheckpointMap& tablet_min_checkpoint_map, StreamIdSet* slot_entries_to_be_deleted,
     const std::unordered_map<NamespaceId, uint64_t>& namespace_to_min_record_id_commit_time,
-    TableIdToStreamIdMap* expired_tables_map) {
+    TableIdToStreamIdMap* expired_tables_map, const StreamIdActiveTimeMap* slot_active_times) {
   DCHECK(stream_metadata.GetSourceType() == CDCSDK);
   const auto& stream_id = entry.key.stream_id;
   const auto& tablet_id = entry.key.tablet_id;
@@ -2751,7 +2768,7 @@ void CDCServiceImpl::ProcessEntryForCdcsdk(
 
   // If a tablet_id, stream_id pair is in "uninitialized state", we don't need to send the
   // checkpoint to the tablet peers.
-  if (checkpoint == OpId::Invalid() && last_active_time_cdc_state_table == 0) {
+  if (IsUninitializedCDCSDKEntry(entry)) {
     return;
   }
 
@@ -2786,7 +2803,7 @@ void CDCServiceImpl::ProcessEntryForCdcsdk(
     }
     return;
   }
-  status = CheckStreamActive(producer_tablet, last_active_time_cdc_state_table);
+  status = CheckStreamActive(producer_tablet, last_active_time_cdc_state_table, slot_active_times);
   if (!status.ok()) {
     // If checkpoint is max, it indicates that cleanup is already in progress. No need to add
     // such entries to the expired_tables_map.
@@ -2812,6 +2829,14 @@ void CDCServiceImpl::ProcessEntryForCdcsdk(
     return;
   }
   latest_active_time = last_active_time_cdc_state_table;
+  // The tablet keeps its intents based on this time. A bound slot keeps the tablet based on the
+  // slot's active time, so the tablet must keep its intents based on that time too.
+  if (slot_active_times) {
+    auto slot_active_time = GetActiveTimeOfBoundSlot(stream_id, slot_active_times);
+    if (slot_active_time.ok() && *slot_active_time) {
+      latest_active_time = std::max(latest_active_time, static_cast<int64_t>(**slot_active_time));
+    }
+  }
 
   // Ignoring those non-bootstrapped CDCSDK stream
   if (checkpoint != OpId::Invalid()) {
@@ -2879,9 +2904,9 @@ Result<bool> CDCServiceImpl::CheckBeforeImageActive(
     // are present in the stream metadata's replica identity map.
     // - If the tablet is sys catalog, we check the replica identities of only tables
     // 'pg_publication_rel', 'pg_class', 'pg_replication_origin', 'pg_publication' and, when
-    // ysql_yb_enable_replication_slot_transactional_ddl is enabled, 'pg_attribute' and
-    // 'pg_publication_rel_prpubid_index' residing in it. If before image is active for any such
-    // tables then we should return true.
+    // ysql_yb_enable_replication_slot_transactional_ddl is enabled, 'pg_attribute', 'pg_namespace'
+    // and 'pg_publication_rel_prpubid_index' residing in it. If before image is active for any
+    // such tables then we should return true.
     if (is_colocated_tablet || is_sys_catalog_tablet) {
       auto table_ids = tablet_peer->tablet_metadata()->GetAllColocatedTables();
       bool replica_identity_found_for_any_table = false;
@@ -2942,11 +2967,44 @@ Result<bool> CDCServiceImpl::CheckBeforeImageActive(
   return is_before_image_active;
 }
 
+StreamIdActiveTimeMap BoundSlotActiveTimes::Max() const {
+  auto result = existing_active_time;
+  for (const auto& [stream_id, active_time] : latest_active_time) {
+    auto& max_active_time = result[stream_id];
+    max_active_time = std::max(max_active_time, active_time);
+  }
+  return result;
+}
+
+namespace {
+
+// If this tablet row's active time is later than the latest one seen so far for its stream, it
+// becomes the new latest. Some rows are skipped, because their active time doesn't mean that the
+// tablet was read:
+// - placeholder rows, written before the tablet's retention barriers are set
+// - rows being deleted
+// - per-table rows of colocated tables, which only hold the table's snapshot state
+void CalculateSlotRowLatestActiveTime(
+    const CDCStateTableEntry& entry, StreamIdActiveTimeMap* latest_active_times) {
+  if (!entry.key.colocated_table_id.empty() || !entry.active_time || *entry.active_time == 0 ||
+      !entry.checkpoint || *entry.checkpoint == OpId::Invalid() ||
+      *entry.checkpoint == OpId::Max()) {
+    return;
+  }
+  auto& latest = (*latest_active_times)[entry.key.stream_id];
+  latest = std::max(latest, *entry.active_time);
+}
+
+}  // namespace
+
 Result<std::unordered_map<NamespaceId, uint64_t>>
 CDCServiceImpl::GetNamespaceMinRecordIdCommitTimeMap(
     const CDCStateTableRange& table_range, Status* iteration_status,
-    StreamIdSet* slot_entries_to_be_deleted) {
+    StreamIdSet* slot_entries_to_be_deleted, BoundSlotActiveTimes* bound_slot_active_times) {
   std::unordered_map<NamespaceId, uint64_t> namespace_to_min_record_id_commit_time;
+  // Used at the end of the scan to fill bound_slot_active_times->latest_active_time.
+  StreamIdActiveTimeMap latest_active_times;
+  std::unordered_set<xrepl::StreamId> bound_slot_stream_ids;
 
   // Iterate over all the slot entries and find the minimum record_id_commit_time for each
   // namespace.
@@ -2959,6 +3017,9 @@ CDCServiceImpl::GetNamespaceMinRecordIdCommitTimeMap(
     const auto& entry = *entry_result;
 
     if (entry.key.tablet_id != kCDCSDKSlotEntryTabletId) {
+      if (bound_slot_active_times) {
+        CalculateSlotRowLatestActiveTime(entry, &latest_active_times);
+      }
       continue;
     }
 
@@ -2978,6 +3039,13 @@ CDCServiceImpl::GetNamespaceMinRecordIdCommitTimeMap(
     auto stream_metadata = VERIFY_RESULT(GetStream(stream_id));
     auto namespace_id = (*stream_metadata).GetNamespaceId();
 
+    if (bound_slot_active_times && stream_metadata->IsCdcsdkYsqlPublicationsBoundStream()) {
+      bound_slot_stream_ids.insert(stream_id);
+      if (entry.active_time) {
+        bound_slot_active_times->existing_active_time[stream_id] = *entry.active_time;
+      }
+    }
+
     auto record_id_commit_time = *entry.record_id_commit_time;
     auto [it, inserted] = namespace_to_min_record_id_commit_time.try_emplace(
         namespace_id, record_id_commit_time);
@@ -2987,6 +3055,14 @@ CDCServiceImpl::GetNamespaceMinRecordIdCommitTimeMap(
   }
 
   RETURN_NOT_OK(*iteration_status);
+
+  if (bound_slot_active_times) {
+    for (const auto& [stream_id, active_time] : latest_active_times) {
+      if (bound_slot_stream_ids.contains(stream_id)) {
+        bound_slot_active_times->latest_active_time[stream_id] = active_time;
+      }
+    }
+  }
   return namespace_to_min_record_id_commit_time;
 }
 
@@ -3124,7 +3200,7 @@ Status CDCServiceImpl::PopulateTabletCheckPointInfo(
     TabletIdCDCCheckpointMap& cdcsdk_min_checkpoint_map,
     std::unordered_map<TabletId, OpId>& xcluster_tablet_min_opid_map,
     TabletIdStreamIdSet& tablet_stream_to_be_deleted, StreamIdSet& slot_entries_to_be_deleted,
-    TableIdToStreamIdMap& expired_tables_map) {
+    TableIdToStreamIdMap& expired_tables_map, BoundSlotActiveTimes& bound_slot_active_times) {
   std::unordered_set<xrepl::StreamId> refreshed_metadata_set;
 
   int count = 0;
@@ -3139,11 +3215,12 @@ Status CDCServiceImpl::PopulateTabletCheckPointInfo(
   StreamIdSet streams_with_tablet_entries_to_be_deleted;
   if (FLAGS_ysql_yb_enable_replication_slot_consumption) {
     namespace_to_min_record_id_commit_time = GetNamespaceMinRecordIdCommitTimeMap(
-        table_range, &iteration_status, &slot_entries_to_be_deleted);
+        table_range, &iteration_status, &slot_entries_to_be_deleted, &bound_slot_active_times);
     LOG_IF(WARNING, !namespace_to_min_record_id_commit_time.ok())
         << "Failed to get namespace_to_min_record_id_commit_time: "
         << namespace_to_min_record_id_commit_time.status();
   }
+  const auto slot_active_times = bound_slot_active_times.Max();
 
   for (auto entry_result : table_range) {
     if (!entry_result) {
@@ -3227,7 +3304,7 @@ Status CDCServiceImpl::PopulateTabletCheckPointInfo(
         ProcessEntryForCdcsdk(
             entry, stream_metadata, tablet_peer, cdcsdk_min_checkpoint_map,
             &slot_entries_to_be_deleted, *namespace_to_min_record_id_commit_time,
-            &expired_tables_map);
+            &expired_tables_map, &slot_active_times);
         continue;
       }
       case CDCRequestSource::XCLUSTER:
@@ -3261,6 +3338,14 @@ void CDCServiceImpl::UpdateTabletPeersWithMinReplicatedIndex(
     auto s =
         UpdateTabletPeerWithCheckpoint(tablet_id, &tablet_info, enable_update_local_peer_min_index);
   }
+}
+
+Status CDCServiceImpl::ReleaseSysCatalogRetentionBarriers() {
+  TabletCDCCheckpointInfo checkpoint_info;
+  checkpoint_info.cdc_sdk_op_id = OpId::Max();
+  return UpdateTabletPeerWithCheckpoint(
+      master::kSysCatalogTabletId, &checkpoint_info, false /* enable_update_local_peer_min_index */,
+      false /* ignore_rpc_failures */);
 }
 
 Status CDCServiceImpl::UpdateTabletPeerWithCheckpoint(
@@ -3503,6 +3588,7 @@ void CDCServiceImpl::UpdatePeersAndMetrics() {
 #endif
   MonoTime time_since_update_peers = MonoTime::kUninitialized;
   MonoTime time_since_update_metrics = MonoTime::kUninitialized;
+  MonoTime time_since_update_slot_active_times = MonoTime::kUninitialized;
 
   // Returns false if the CDC service has been stopped.
   auto sleep_while_not_stopped = [this]() {
@@ -3525,6 +3611,9 @@ void CDCServiceImpl::UpdatePeersAndMetrics() {
       UpdateMetrics();
       time_since_update_metrics = MonoTime::Now();
     }
+    // Fires on each iteration while CDC is enabled, so a test can wait out a pass that began before
+    // it disabled metrics.
+    TEST_SYNC_POINT_CALLBACK("UpdatePeersAndMetrics::AfterUpdateMetrics", this);
 
     const auto& update_peers_interval = MonoDelta::FromSeconds(get_update_peers_interval_());
     if (!FLAGS_enable_log_retention_by_op_idx ||
@@ -3547,14 +3636,24 @@ void CDCServiceImpl::UpdatePeersAndMetrics() {
     TabletIdCDCCheckpointMap cdcsdk_min_checkpoint_map;
     std::unordered_map<TabletId, OpId> xcluster_tablet_min_opid_map;
     TableIdToStreamIdMap expired_tables_map;
+    BoundSlotActiveTimes bound_slot_active_times;
     const auto now = MonoTime::Now();
 
     auto status = PopulateTabletCheckPointInfo(
         cdcsdk_min_checkpoint_map, xcluster_tablet_min_opid_map, cdc_state_entries_to_delete,
-        slot_entries_to_be_deleted, expired_tables_map);
+        slot_entries_to_be_deleted, expired_tables_map, bound_slot_active_times);
     if (!status.ok()) {
       LOG(WARNING) << "Failed to populate tablets checkpoint info: " << status;
       continue;
+    }
+
+    if (time_since_update_slot_active_times == MonoTime::kUninitialized ||
+        now - time_since_update_slot_active_times >=
+            MonoDelta::FromSeconds(FLAGS_cdcsdk_slot_active_time_update_interval_secs)) {
+      WARN_NOT_OK(
+          UpdateBoundSlotActiveTimes(bound_slot_active_times),
+          "Failed to save the active times of the replication slots bound to a publication");
+      time_since_update_slot_active_times = now;
     }
 
     VLOG(3) << "Number of cdcsdk tablets with checkpoint info read from cdc_state table: "
@@ -3774,13 +3873,15 @@ CDCServiceImpl::PopulateSysCatalogTabletCheckPointInfo(TableIdToStreamIdMap* exp
     // 2. Logical replication streams which don't poll sys_catalog tablet.
     // 3. gRPC streams (which never poll sys_catalog tablet)
     // Streams of type 2 and 3 won't have stream_metadata.GetDetectPublicationChangesImplicitly()
-    // set to true.
+    // set to true. A type 2 stream being converted to type 1 also has a sys_catalog entry, holding
+    // its catalog barrier.
 
     const bool is_logical_replication_stream = stream_metadata.IsLogicalReplicationStream();
     // To update the restart time of a gRPC stream entry, we need to track min(cdc_sdk_safe_time)
-    // from all the gRPC tablet-stream entries for each gRPC stream.
+    // from all the gRPC tablet-stream entries for each gRPC stream. An uninitialized entry holds
+    // no history, so its safe time of 0 is skipped, as in ProcessEntryForCdcsdk.
     if (!is_logical_replication_stream && entry.key.tablet_id != kCDCSDKSlotEntryTabletId &&
-        entry.cdc_sdk_safe_time.has_value()) {
+        entry.cdc_sdk_safe_time.has_value() && !IsUninitializedCDCSDKEntry(entry)) {
       auto safe_time = HybridTime(*entry.cdc_sdk_safe_time);
       auto [it, inserted] = grpc_stream_to_min_safe_time.try_emplace(stream_id, safe_time);
       if (!inserted) {
@@ -3819,8 +3920,8 @@ CDCServiceImpl::PopulateSysCatalogTabletCheckPointInfo(TableIdToStreamIdMap* exp
       continue;
     }
 
-    // sys_catalog tablet-stream entry which occurs only for 'Type 1' streams. Collect WAL, intent
-    // barriers and active_time.
+    // sys_catalog tablet-stream entry, of a 'Type 1' stream or a 'Type 2' stream being converted.
+    // Collect WAL, intent barriers and active_time.
     if (entry.key.tablet_id == master::kSysCatalogTabletId && entry.checkpoint.has_value() &&
         *entry.checkpoint != OpId::Invalid()) {
       int64_t last_active_time = static_cast<int64_t>(*entry.active_time);
@@ -3848,24 +3949,29 @@ CDCServiceImpl::PopulateSysCatalogTabletCheckPointInfo(TableIdToStreamIdMap* exp
 
   RETURN_NOT_OK(iteration_status);
 
-  // The latest history retention barrier time for sys_catalog is the minimum restart time of all
-  // non-expired slot entries in cdc_state table.
-  // - For a gRPC slot entry, the restart time is the minimum of the safe times of all the gRPC
-  // tablet-stream entries for that stream. So, minimum restart time across all gRPC slot entries is
-  // the minimum of the safe times of all the gRPC tablet-stream entries in the cdc_state table.
-  for (const auto& [stream_id, safe_time] : grpc_stream_to_min_safe_time) {
+  // The history retention barrier for sys_catalog is the minimum restart time of all non-expired
+  // slot entries in cdc_state table.
+  // - For a gRPC stream, the new restart time is the minimum safe time of its tablet-stream
+  //   entries, leaving out uninitialized entries. If this is lower than the stored restart time,
+  //   the stored restart time is kept and used for the barrier instead.
+  for (auto it = grpc_stream_to_min_safe_time.begin(); it != grpc_stream_to_min_safe_time.end();) {
+    const auto& [stream_id, safe_time] = *it;
     auto stream_restart_time = grpc_stream_to_restart_time.find(stream_id);
     if (stream_restart_time == grpc_stream_to_restart_time.end()) {
       LOG(WARNING) << "Slot entry not found for gRPC stream " << stream_id;
     } else if (stream_restart_time->second > safe_time) {
-      // This is an unexpected case. The already existing restart time should not be greater than
-      // the computed cdc_sdk_safe_time.
-      return STATUS_FORMAT(
-          InvalidArgument,
-          "Restart time $0 for gRPC stream $1 is unexpectedly greater than computed safe time $2",
-          stream_restart_time->second, stream_id, safe_time);
+      // The restart time must not move back. Keep it, and hold the history from it, until the
+      // entries below it are polled or cleaned up. Failing here would stop the sys_catalog barrier
+      // refresh for all streams.
+      YB_LOG_EVERY_N_SECS(WARNING, 300)
+          << "Restart time " << stream_restart_time->second << " for gRPC stream " << stream_id
+          << " is greater than computed safe time " << safe_time << ", not updating it";
+      info.cdc_sdk_safe_time = std::min(info.cdc_sdk_safe_time, stream_restart_time->second);
+      it = grpc_stream_to_min_safe_time.erase(it);
+      continue;
     }
     info.cdc_sdk_safe_time = std::min(info.cdc_sdk_safe_time, safe_time);
+    ++it;
   }
 
   for (const auto& [stream_id, restart_time] : logical_replication_stream_to_restart_time) {
@@ -3891,6 +3997,27 @@ CDCServiceImpl::PopulateSysCatalogTabletCheckPointInfo(TableIdToStreamIdMap* exp
   }
 
   return std::make_pair(std::move(info), std::move(grpc_stream_to_min_safe_time));
+}
+
+Status CDCServiceImpl::UpdateBoundSlotActiveTimes(
+    const BoundSlotActiveTimes& bound_slot_active_times) {
+  std::vector<CDCStateTableEntry> slot_entries;
+  for (const auto& [stream_id, active_time] : bound_slot_active_times.latest_active_time) {
+    // Every tserver saves the time it found. A tserver with an older scan can overwrite a later
+    // time. The saved time then lags by about one UpdatePeersAndMetrics pass, until the next save.
+    const auto* existing = FindOrNull(bound_slot_active_times.existing_active_time, stream_id);
+    if (existing && *existing >= active_time) {
+      continue;
+    }
+    CDCStateTableEntry slot_entry(kCDCSDKSlotEntryTabletId, stream_id);
+    slot_entry.active_time = active_time;
+    slot_entries.push_back(std::move(slot_entry));
+  }
+  if (slot_entries.empty()) {
+    return Status::OK();
+  }
+  // Update only, never insert. If the slot was dropped after the scan, its row must not come back.
+  return cdc_state_table_->UpdateEntries(slot_entries);
 }
 
 Status CDCServiceImpl::UpdateGRPCSlotEntries(
@@ -4587,7 +4714,8 @@ void CDCServiceImpl::Shutdown() {
 }
 
 Status CDCServiceImpl::CheckStreamActive(
-    const TabletStreamInfo& producer_tablet, const int64_t& last_active_time_passed) {
+    const TabletStreamInfo& producer_tablet, const int64_t& last_active_time_passed,
+    const StreamIdActiveTimeMap* slot_active_times) {
   auto last_active_time = (last_active_time_passed == 0)
                               ? VERIFY_RESULT(GetLastActiveTime(producer_tablet))
                               : last_active_time_passed;
@@ -4610,6 +4738,16 @@ Status CDCServiceImpl::CheckStreamActive(
     return Status::OK();
   }
 
+  const auto slot_active_time =
+      VERIFY_RESULT(GetActiveTimeOfBoundSlot(producer_tablet.stream_id, slot_active_times));
+  if (slot_active_time &&
+      now < static_cast<int64_t>(*slot_active_time) + intent_retention_duration) {
+    VLOG(1) << "Tablet: " << producer_tablet.ToString() << " with active time " << last_active_time
+            << " is kept by its slot's active time " << *slot_active_time
+            << ", current time: " << now;
+    return Status::OK();
+  }
+
   VLOG(1) << "Stream: " << producer_tablet.stream_id
           << ", is expired for tablet: " << producer_tablet.tablet_id
           << ", active time in CDCState table: " << last_active_time << ", current time: " << now;
@@ -4619,12 +4757,16 @@ Status CDCServiceImpl::CheckStreamActive(
 }
 
 Status CDCServiceImpl::CheckTabletNotOfInterest(
-    const TabletStreamInfo& producer_tablet, int64_t last_active_time_passed,
-    bool deletion_check) {
-
+    const TabletStreamInfo& producer_tablet, int64_t last_active_time_passed, bool deletion_check) {
   // This is applicable only to Consistent Snapshot Streams,
   auto record = VERIFY_RESULT(GetStream(producer_tablet.stream_id));
   if (!record->GetSnapshotOption().has_value() || !record->GetStreamCreationTime().has_value()) {
+    return Status::OK();
+  }
+  // The CheckTabletNotOfInterest rule releases tables that a slot covers but its client doesn't
+  // read. A slot bound to a publication covers only the publication's tables. If its client never
+  // reads it, the slot expires after cdc_intent_retention_ms (see CheckStreamActive).
+  if (record->IsCdcsdkYsqlPublicationsBoundStream()) {
     return Status::OK();
   }
 
@@ -4674,8 +4816,9 @@ Status CDCServiceImpl::CheckTabletNotOfInterest(
 }
 
 bool CDCServiceImpl::CheckTabletExpiredOrNotOfInterest(
-    const TabletStreamInfo& producer_tablet, int64_t last_active_time_passed) {
-  auto s = CheckStreamActive(producer_tablet, last_active_time_passed);
+    const TabletStreamInfo& producer_tablet, int64_t last_active_time_passed,
+    const StreamIdActiveTimeMap* slot_active_times) {
+  auto s = CheckStreamActive(producer_tablet, last_active_time_passed, slot_active_times);
   if (!s.ok()) {
     VLOG(3) << "Tablet: " << producer_tablet.tablet_id
             << " expired for stream: " << producer_tablet.stream_id;
@@ -4690,6 +4833,26 @@ bool CDCServiceImpl::CheckTabletExpiredOrNotOfInterest(
   }
 
   return false;
+}
+
+Result<std::optional<uint64_t>> CDCServiceImpl::GetActiveTimeOfBoundSlot(
+    const xrepl::StreamId& stream_id, const StreamIdActiveTimeMap* slot_active_times) {
+  auto stream_metadata = VERIFY_RESULT(GetStream(stream_id));
+  if (!stream_metadata->IsCdcsdkYsqlPublicationsBoundStream()) {
+    return std::nullopt;
+  }
+
+  if (slot_active_times) {
+    const auto* slot_active_time = FindOrNull(*slot_active_times, stream_id);
+    return slot_active_time ? std::optional<uint64_t>(*slot_active_time) : std::nullopt;
+  }
+
+  auto slot_entry = VERIFY_RESULT(cdc_state_table_->TryFetchEntry(
+      {kCDCSDKSlotEntryTabletId, stream_id}, CDCStateTableEntrySelector().IncludeActiveTime()));
+  if (!slot_entry) {
+    return std::nullopt;
+  }
+  return slot_entry->active_time;
 }
 
 Result<int64_t> CDCServiceImpl::GetLastActiveTime(
@@ -4911,6 +5074,13 @@ void CDCServiceImpl::UpdateTabletCDCSDKMetrics(
                                 ? last_record_time.value()
                                 : tablet_metric->cdcsdk_last_sent_physicaltime->value();
   auto last_replicated_micros = GetLastReplicatedTime(tablet_peer);
+  if (last_record_micros == 0) {
+    const auto& last_row = resp.cdc_sdk_proto_records(cdc_sdk_proto_records_size - 1).row_message();
+    last_record_micros =
+        last_row.has_commit_time()
+            ? HybridTime(last_row.commit_time()).GetPhysicalValueMicros()
+            : HybridTime(resp.safe_hybrid_time()).GetPhysicalValueMicros();
+  }
   tablet_metric->cdcsdk_last_sent_physicaltime->set_value(last_record_micros);
   const int64_t sent_lag_value = last_replicated_micros - last_record_micros;
   tablet_metric->cdcsdk_sent_lag_micros->set_value(sent_lag_value > 0 ? sent_lag_value : 0);
@@ -4940,9 +5110,10 @@ Result<std::vector<TableId>> CDCServiceImpl::GetStreamableCatalogTables(
   std::vector<TableId> table_ids;
   auto pg_database_oid = VERIFY_RESULT(GetPgsqlDatabaseOid(namespace_id));
   table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgClassTableOid));
-  if (FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl) {
-    table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgAttributeTableOid));
-    table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgPublicationRelPrpubidIndexOid));
+  if (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) {
+    for (const auto table_oid : kTxnDdlCatalogTableOids) {
+      table_ids.push_back(GetPgsqlTableId(pg_database_oid, table_oid));
+    }
   }
   table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgPublicationRelOid));
   table_ids.push_back(GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid));
@@ -5465,11 +5636,20 @@ Result<tablet::TabletPeerPtr> CDCServiceImpl::GetServingTablet(const TabletId& t
 }
 
 Status CDCServiceImpl::PersistActivePidInSlotEntry(
-    const xrepl::StreamId& stream_id, uint64_t active_pid) {
-  cdc::CDCStateTableEntry entry(kCDCSDKSlotEntryTabletId, stream_id);
+    const CDCSDKVirtualWAL& virtual_wal, uint64_t active_pid) {
+  cdc::CDCStateTableEntry entry(kCDCSDKSlotEntryTabletId, virtual_wal.GetStreamId());
   entry.active_pid = active_pid;
+  entry.vwal_instance_id = virtual_wal.GetInstanceId();
   RETURN_NOT_OK(cdc_state_table_->UpdateEntries({entry}));
   return Status::OK();
+}
+
+Status CDCServiceImpl::ResetActivePidInSlotEntry(const CDCSDKVirtualWAL& virtual_wal) {
+  cdc::CDCStateTableEntry entry(kCDCSDKSlotEntryTabletId, virtual_wal.GetStreamId());
+  entry.active_pid = 0;
+  entry.vwal_instance_id = "";
+  return cdc_state_table_->UpdateEntriesIfDataEntriesEqual(
+      {entry}, {{kCDCSDKVWALInstanceId, virtual_wal.GetInstanceId()}});
 }
 
 void CDCServiceImpl::GetLagMetrics(
@@ -5607,7 +5787,7 @@ void CDCServiceImpl::InitVirtualWALForCDC(
     stream_to_session_[stream_id] = session_id;
   }
 
-  Status curr_status = PersistActivePidInSlotEntry(stream_id, req->active_pid());
+  Status curr_status = PersistActivePidInSlotEntry(*virtual_wal, req->active_pid());
   RPC_CHECK_AND_RETURN_ERROR(
     curr_status.ok(),
     STATUS_FORMAT(InternalError, "Failed to populate active_pid for stream: $0", stream_id),
@@ -5654,7 +5834,15 @@ void CDCServiceImpl::InitVirtualWALForCDC(
   if (!s.ok()) {
     {
       std::lock_guard l(mutex_);
+      auto stream_it = stream_to_session_.find(stream_id);
+      if (stream_it != stream_to_session_.end() && stream_it->second == session_id) {
+        stream_to_session_.erase(stream_it);
+      }
       session_virtual_wal_.erase(session_id);
+    }
+
+    if (!ResetActivePidInSlotEntry(*virtual_wal).ok()) {
+      VLOG(2) << "Failed to reset active_pid for stream_id: " << stream_id;
     }
 
     std::string error_msg = Format(
@@ -5763,7 +5951,7 @@ void CDCServiceImpl::DestroyVirtualWALForCDC(
 
   // Get an exclusive lock to prevent multiple threads from trying to delete the same VirtualWAL
   // instance.
-  auto stream_id = xrepl::StreamId::Nil();
+  std::shared_ptr<CDCSDKVirtualWAL> virtual_wal;
   {
     std::lock_guard l(mutex_);
     RPC_CHECK_AND_RETURN_ERROR(
@@ -5771,16 +5959,20 @@ void CDCServiceImpl::DestroyVirtualWALForCDC(
         STATUS_FORMAT(
             NotFound, "Virtual WAL instance not found for the session_id: $0", session_id),
         resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
-    stream_id = session_virtual_wal_[session_id]->GetStreamId();
-    stream_to_session_.erase(stream_id);
+    virtual_wal = session_virtual_wal_[session_id];
+    // A later VirtualWAL of the stream replaces this one in stream_to_session_.
+    auto stream_it = stream_to_session_.find(virtual_wal->GetStreamId());
+    if (stream_it != stream_to_session_.end() && stream_it->second == session_id) {
+      stream_to_session_.erase(stream_it);
+    }
     session_virtual_wal_.erase(session_id);
   }
 
   // mutex_ is a spinlock, so the blocking cdc_state write must stay outside of it. During tserver
   // shutdown that write retries until client RPCs are aborted, and the heartbeat thread spinning
   // on mutex_ would keep TabletServer::Shutdown from ever reaching that abort.
-  if (!PersistActivePidInSlotEntry(stream_id, 0ULL).ok()) {
-    VLOG(2) << "Failed to reset active_pid for stream_id: " << stream_id;
+  if (!ResetActivePidInSlotEntry(*virtual_wal).ok()) {
+    VLOG(2) << "Failed to reset active_pid for stream_id: " << virtual_wal->GetStreamId();
   }
 
   LOG_WITH_FUNC(INFO) << "VirtualWAL instance successfully deleted for session_id: " << session_id;
@@ -5798,7 +5990,7 @@ void CDCServiceImpl::DestroyVirtualWALBatchForCDC(
   VLOG_WITH_FUNC(2) << "Received expired session ids: " << AsString(expired_session_ids)
                     << " for virtual WAL batch cleanup";
 
-  std::vector<xrepl::StreamId> stream_ids;
+  std::vector<std::shared_ptr<CDCSDKVirtualWAL>> virtual_wals;
   {
     std::lock_guard l(mutex_);
     for (auto it = expired_session_ids.begin(); it != expired_session_ids.end(); ++it) {
@@ -5807,11 +5999,16 @@ void CDCServiceImpl::DestroyVirtualWALBatchForCDC(
                           << " does not have a virtual WAL associated with it";
         continue;
       }
-      const auto stream_id = session_virtual_wal_[*it]->GetStreamId();
+      const auto& virtual_wal = session_virtual_wal_[*it];
+      const auto stream_id = virtual_wal->GetStreamId();
       LOG_WITH_FUNC(INFO) << "Received DestroyVirtualWALBatchForCDC request for session_id: " << *it
                           << " and stream_id: " << stream_id;
-      stream_ids.push_back(stream_id);
-      stream_to_session_.erase(stream_id);
+      virtual_wals.push_back(virtual_wal);
+      // A later VirtualWAL of the stream replaces this one in stream_to_session_.
+      auto stream_it = stream_to_session_.find(stream_id);
+      if (stream_it != stream_to_session_.end() && stream_it->second == *it) {
+        stream_to_session_.erase(stream_it);
+      }
       if (session_virtual_wal_.erase(*it)) {
         LOG_WITH_FUNC(INFO) << "VirtualWAL instance successfully deleted for session_id: " << *it;
       }
@@ -5819,9 +6016,9 @@ void CDCServiceImpl::DestroyVirtualWALBatchForCDC(
   }
 
   // Persist outside mutex_, see DestroyVirtualWALForCDC.
-  for (const auto& stream_id : stream_ids) {
-    if (!PersistActivePidInSlotEntry(stream_id, 0ULL).ok()) {
-      VLOG(2) << "Failed to reset active_pid for stream_id: " << stream_id;
+  for (const auto& virtual_wal : virtual_wals) {
+    if (!ResetActivePidInSlotEntry(*virtual_wal).ok()) {
+      VLOG(2) << "Failed to reset active_pid for stream_id: " << virtual_wal->GetStreamId();
     }
   }
 }
@@ -5887,6 +6084,23 @@ void CDCServiceImpl::UpdateAndPersistLSN(
       << "Successfully persisted LSN values for stream_id: " << stream_id
       << ", confirmed_flush_lsn = " << confirmed_flush_lsn << ", restart_lsn = " << *res;
 
+  context.RespondSuccess();
+}
+
+void CDCServiceImpl::InvalidateStreamMetadataCache(
+    const InvalidateStreamMetadataCacheRequestPB* req,
+    InvalidateStreamMetadataCacheResponsePB* resp, rpc::RpcContext context) {
+  if (!CheckOnline(req, resp, &context)) {
+    return;
+  }
+
+  LOG_WITH_FUNC(INFO) << "Received InvalidateStreamMetadataCache request";
+  // Destroys the metadata outside the spinlock.
+  decltype(stream_metadata_) stream_metadata;
+  {
+    std::lock_guard l(mutex_);
+    stream_metadata.swap(stream_metadata_);
+  }
   context.RespondSuccess();
 }
 

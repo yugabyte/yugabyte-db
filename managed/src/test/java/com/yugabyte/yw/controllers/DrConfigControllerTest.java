@@ -14,8 +14,10 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.nullable;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -35,17 +37,21 @@ import com.yugabyte.yw.common.PlatformGuiceApplicationBaseTest;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.SoftwareUpgradeHelper;
 import com.yugabyte.yw.common.TestHelper;
+import com.yugabyte.yw.common.XClusterGlobalObjectsPrecheck;
 import com.yugabyte.yw.common.XClusterUniverseService;
 import com.yugabyte.yw.common.XClusterUtil;
 import com.yugabyte.yw.common.audit.AuditService;
 import com.yugabyte.yw.common.backuprestore.BackupHelper;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
 import com.yugabyte.yw.common.customer.config.CustomerConfigService;
 import com.yugabyte.yw.common.dr.DrConfigHelper;
 import com.yugabyte.yw.common.gflags.AutoFlagUtil;
 import com.yugabyte.yw.common.services.YBClientService;
+import com.yugabyte.yw.forms.CreatePitrConfigParams;
 import com.yugabyte.yw.forms.DrConfigCreateForm;
 import com.yugabyte.yw.forms.DrConfigCreateForm.PitrParams;
+import com.yugabyte.yw.forms.DrConfigEditForm;
 import com.yugabyte.yw.forms.DrConfigFailoverForm;
 import com.yugabyte.yw.forms.DrConfigReplaceReplicaForm;
 import com.yugabyte.yw.forms.DrConfigRestartForm;
@@ -54,6 +60,7 @@ import com.yugabyte.yw.forms.DrConfigSetTablesForm;
 import com.yugabyte.yw.forms.DrConfigSwitchoverForm;
 import com.yugabyte.yw.forms.DrConfigTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.SoftwareUpgradeState;
+import com.yugabyte.yw.forms.XClusterConfigCreateFormData.BootstrapParams;
 import com.yugabyte.yw.forms.XClusterConfigCreateFormData.BootstrapParams.BootstrapBackupParams;
 import com.yugabyte.yw.forms.XClusterConfigRestartFormData.RestartBootstrapParams;
 import com.yugabyte.yw.forms.XClusterConfigTaskParams;
@@ -61,6 +68,7 @@ import com.yugabyte.yw.metrics.MetricQueryHelper;
 import com.yugabyte.yw.models.Audit;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.DrConfig;
+import com.yugabyte.yw.models.PitrConfig;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
 import com.yugabyte.yw.models.XClusterConfig;
@@ -89,6 +97,7 @@ import org.yb.client.GetMasterClusterConfigResponse;
 import org.yb.client.GetTableSchemaResponse;
 import org.yb.client.GetUniverseReplicationInfoResponse;
 import org.yb.client.GetXClusterOutboundReplicationGroupInfoResponse;
+import org.yb.client.ListNamespacesResponse;
 import org.yb.client.ListTablesResponse;
 import org.yb.client.YBClientApi;
 import org.yb.master.CatalogEntityInfo;
@@ -116,6 +125,8 @@ public class DrConfigControllerTest extends PlatformGuiceApplicationBaseTest {
   private final AutoFlagUtil mockAutoFlagUtil = mock(AutoFlagUtil.class);
   private final SoftwareUpgradeHelper mockSoftwareUpgradeHelper = mock(SoftwareUpgradeHelper.class);
   private final XClusterScheduler mockXClusterScheduler = mock(XClusterScheduler.class);
+  private final XClusterGlobalObjectsPrecheck mockXClusterGlobalObjectsPrecheck =
+      mock(XClusterGlobalObjectsPrecheck.class);
   private final YBClientApi mockYBClient = mock(YBClientApi.class);
   private final AuditService auditService = spy(new AuditService());
 
@@ -216,6 +227,8 @@ public class DrConfigControllerTest extends PlatformGuiceApplicationBaseTest {
         .overrides(bind(XClusterUniverseService.class).toInstance(mockXClusterUniverseService))
         .overrides(bind(YBClientService.class).toInstance(mockYBClientService))
         .overrides(bind(XClusterScheduler.class).toInstance(mockXClusterScheduler))
+        .overrides(
+            bind(XClusterGlobalObjectsPrecheck.class).toInstance(mockXClusterGlobalObjectsPrecheck))
         .overrides(bind(AuditService.class).toInstance(auditService))
         .overrides(bind(SoftwareUpgradeHelper.class).toInstance(mockSoftwareUpgradeHelper))
         .build();
@@ -849,6 +862,119 @@ public class DrConfigControllerTest extends PlatformGuiceApplicationBaseTest {
     assertTrue(failoverConfig.getTableDetails().isEmpty());
   }
 
+  /**
+   * Creates a replicating db scoped DR config in automatic DDL mode that was set up with or without
+   * PITR snapshot schedules, and then sets the runtime config to the opposite, as if it was changed
+   * after the DR config was created.
+   */
+  private DrConfig createDrConfigAndFlipSkipSnapshotSchedules(
+      String sourceNamespace, boolean skipSnapshotSchedules) {
+    DrConfig drConfig =
+        DrConfig.create(
+            "test",
+            sourceUniverse.getUniverseUUID(),
+            targetUniverse.getUniverseUUID(),
+            new BootstrapBackupParams(),
+            new PitrParams(),
+            Set.of(sourceNamespace),
+            true /* isAutomaticDdlMode */,
+            skipSnapshotSchedules);
+    drConfig.setState(State.Replicating);
+    drConfig.getActiveXClusterConfig().setStatus(XClusterConfigStatusType.Running);
+    drConfig.update();
+    settableRuntimeConfigFactory
+        .globalRuntimeConf()
+        .setValue(
+            UniverseConfKeys.skipXClusterSnapshotSchedules.getKey(),
+            String.valueOf(!skipSnapshotSchedules));
+    return drConfig;
+  }
+
+  private XClusterConfig switchoverAndGetNewXClusterConfig(boolean skipSnapshotSchedules)
+      throws Exception {
+    String sourceNamespace = "sourceNamespace";
+    DrConfig drConfig =
+        createDrConfigAndFlipSkipSnapshotSchedules(sourceNamespace, skipSnapshotSchedules);
+    UUID taskUUID = buildTaskInfo(null, TaskType.SwitchoverDrConfig);
+    when(mockCommissioner.submit(any(), any())).thenReturn(taskUUID);
+    setupMockGetUniverseReplicationInfo(drConfig, sourceNamespace, "targetNamespace");
+    setupMockGetXClusterOutboundReplicationGroupInfo(drConfig, sourceNamespace);
+    ListTablesResponse mockListTablesResponse = mock(ListTablesResponse.class);
+    when(mockListTablesResponse.getTableInfoList()).thenReturn(Collections.emptyList());
+    when(mockYBClient.getTablesList(nullable(String.class), eq(false), nullable(String.class)))
+        .thenReturn(mockListTablesResponse);
+
+    DrConfigSwitchoverForm form = new DrConfigSwitchoverForm();
+    form.primaryUniverseUuid = sourceUniverse.getUniverseUUID();
+    form.drReplicaUniverseUuid = targetUniverse.getUniverseUUID();
+    assertOk(
+        doRequestWithAuthTokenAndBody(
+            "POST",
+            String.format(
+                "/api/customers/%s/dr_configs/%s/switchover",
+                defaultCustomer.getUuid(), drConfig.getUuid()),
+            authToken,
+            Json.toJson(form)));
+    drConfig.refresh();
+    return XClusterConfig.getOrBadRequest(drConfig.getFailoverXClusterConfig().getUuid());
+  }
+
+  private XClusterConfig failoverAndGetNewXClusterConfig(boolean skipSnapshotSchedules)
+      throws Exception {
+    String sourceNamespace = "sourceNamespace";
+    String targetNamespace = "targetNamespace";
+    DrConfig drConfig =
+        createDrConfigAndFlipSkipSnapshotSchedules(sourceNamespace, skipSnapshotSchedules);
+    UUID taskUUID = buildTaskInfo(null, TaskType.FailoverDrConfig);
+    when(mockCommissioner.submit(any(), any())).thenReturn(taskUUID);
+    setupMockGetUniverseReplicationInfo(drConfig, sourceNamespace, targetNamespace);
+
+    DrConfigFailoverForm form = new DrConfigFailoverForm();
+    form.primaryUniverseUuid = sourceUniverse.getUniverseUUID();
+    form.drReplicaUniverseUuid = targetUniverse.getUniverseUUID();
+    form.namespaceIdSafetimeEpochUsMap = Map.of(targetNamespace, 100L);
+    assertOk(
+        doRequestWithAuthTokenAndBody(
+            "POST",
+            String.format(
+                "/api/customers/%s/dr_configs/%s/failover",
+                defaultCustomer.getUuid(), drConfig.getUuid()),
+            authToken,
+            Json.toJson(form)));
+    drConfig.refresh();
+    return XClusterConfig.getOrBadRequest(drConfig.getFailoverXClusterConfig().getUuid());
+  }
+
+  // Swapping the roles must not change whether the DR config uses PITR snapshot schedules: the new
+  // xCluster config takes what is recorded on the one it replaces, not the current runtime config.
+  @Test
+  public void testDbScopedSwitchoverKeepsSkipSnapshotSchedules() throws Exception {
+    assertTrue(
+        switchoverAndGetNewXClusterConfig(true /* skipSnapshotSchedules */)
+            .isSkipSnapshotSchedules());
+  }
+
+  @Test
+  public void testDbScopedSwitchoverKeepsSnapshotSchedules() throws Exception {
+    assertFalse(
+        switchoverAndGetNewXClusterConfig(false /* skipSnapshotSchedules */)
+            .isSkipSnapshotSchedules());
+  }
+
+  @Test
+  public void testDbScopedFailoverKeepsSkipSnapshotSchedules() throws Exception {
+    assertTrue(
+        failoverAndGetNewXClusterConfig(true /* skipSnapshotSchedules */)
+            .isSkipSnapshotSchedules());
+  }
+
+  @Test
+  public void testDbScopedFailoverKeepsSnapshotSchedules() throws Exception {
+    assertFalse(
+        failoverAndGetNewXClusterConfig(false /* skipSnapshotSchedules */)
+            .isSkipSnapshotSchedules());
+  }
+
   @Test
   public void testDbScopedFailoverWhenUpgradeIsInProgress() throws Exception {
 
@@ -1066,6 +1192,90 @@ public class DrConfigControllerTest extends PlatformGuiceApplicationBaseTest {
     verify(mockCommissioner, never()).submit(any(), any());
     drConfig.refresh();
     assertEquals(1, drConfig.getXClusterConfigs().size());
+  }
+
+  private DrConfig createReplicatingDbScopedDrConfig(boolean automaticDdlMode) {
+    DrConfig drConfig =
+        DrConfig.create(
+            "test",
+            sourceUniverse.getUniverseUUID(),
+            targetUniverse.getUniverseUUID(),
+            new BootstrapBackupParams(),
+            new PitrParams(),
+            Set.of("sourceNamespace"),
+            automaticDdlMode);
+    drConfig.setState(State.Replicating);
+    drConfig.update();
+    return drConfig;
+  }
+
+  private Result replaceReplica(DrConfig drConfig, Universe newReplica) {
+    DrConfigReplaceReplicaForm form = new DrConfigReplaceReplicaForm();
+    form.primaryUniverseUuid = sourceUniverse.getUniverseUUID();
+    form.drReplicaUniverseUuid = newReplica.getUniverseUUID();
+    return doRequestWithAuthTokenAndBody(
+        "POST",
+        String.format(
+            "/api/customers/%s/dr_configs/%s/replace_replica",
+            defaultCustomer.getUuid(), drConfig.getUuid()),
+        authToken,
+        Json.toJson(form));
+  }
+
+  private static Universe universeWithUuid(Universe universe) {
+    return argThat(u -> u != null && universe.getUniverseUUID().equals(u.getUniverseUUID()));
+  }
+
+  @Test
+  // Replacing the replica of an automatic mode config verifies the global objects of the primary
+  // against the new replica, not against the current one.
+  public void testAutomaticModeReplicaReplacementVerifiesGlobalObjects() {
+    Universe newReplica = createUniverse("new replication target");
+    DrConfig drConfig = createReplicatingDbScopedDrConfig(true /* automaticDdlMode */);
+    UUID taskUUID = buildTaskInfo(null, TaskType.EditDrConfig);
+    when(mockCommissioner.submit(any(), any())).thenReturn(taskUUID);
+
+    assertOk(replaceReplica(drConfig, newReplica));
+
+    verify(mockXClusterGlobalObjectsPrecheck)
+        .verifyGlobalObjectsExistOnTarget(
+            universeWithUuid(sourceUniverse), universeWithUuid(newReplica));
+    verify(mockCommissioner).submit(eq(TaskType.EditDrConfig), any());
+  }
+
+  @Test
+  // The task drops the working replication before it sets up the new one, so a new replica that
+  // lacks global objects must be rejected before the task is submitted and before the DR config
+  // is changed.
+  public void testAutomaticModeReplicaReplacementWithMissingGlobalObjects() {
+    Universe newReplica = createUniverse("new replication target");
+    DrConfig drConfig = createReplicatingDbScopedDrConfig(true /* automaticDdlMode */);
+    String error = "roles [app_owner] are missing on the target universe";
+    doThrow(new PlatformServiceException(Http.Status.BAD_REQUEST, error))
+        .when(mockXClusterGlobalObjectsPrecheck)
+        .verifyGlobalObjectsExistOnTarget(any(), any());
+
+    Result result = assertPlatformException(() -> replaceReplica(drConfig, newReplica));
+
+    assertBadRequest(result, error);
+    verify(mockCommissioner, never()).submit(any(), any());
+    drConfig.refresh();
+    assertEquals(1, drConfig.getXClusterConfigs().size());
+    assertEquals(State.Replicating, drConfig.getState());
+  }
+
+  @Test
+  // Semi-automatic mode does not replay DDLs on the replica, so global objects are not verified.
+  public void testSemiAutomaticModeReplicaReplacementSkipsGlobalObjectsCheck() {
+    Universe newReplica = createUniverse("new replication target");
+    DrConfig drConfig = createReplicatingDbScopedDrConfig(false /* automaticDdlMode */);
+    UUID taskUUID = buildTaskInfo(null, TaskType.EditDrConfig);
+    when(mockCommissioner.submit(any(), any())).thenReturn(taskUUID);
+
+    assertOk(replaceReplica(drConfig, newReplica));
+
+    verify(mockXClusterGlobalObjectsPrecheck, never())
+        .verifyGlobalObjectsExistOnTarget(any(), any());
   }
 
   @Test
@@ -1291,6 +1501,9 @@ public class DrConfigControllerTest extends PlatformGuiceApplicationBaseTest {
     XClusterConfig xClusterConfig = drConfig.getActiveXClusterConfig();
     assertEquals(ConfigType.Db, xClusterConfig.getType());
     assertTrue(xClusterConfig.isAutomaticDdlMode());
+    verify(mockXClusterGlobalObjectsPrecheck)
+        .verifyGlobalObjectsExistOnTarget(
+            universeWithUuid(sourceUniverse), universeWithUuid(targetUniverse));
     assertTrue(
         XClusterUtil.isMatviewReplicationSupported(
             true /* automaticDdlMode */, sourceUniverse, targetUniverse));
@@ -1374,6 +1587,58 @@ public class DrConfigControllerTest extends PlatformGuiceApplicationBaseTest {
     assertEquals(ConfigType.Db, xClusterConfig.getType());
     assertFalse(xClusterConfig.isAutomaticDdlMode());
     assertFalse(XClusterUtil.isMatviewReplicationSupported(xClusterConfig));
+    // Semi-automatic mode does not replay DDLs on the replica, so global objects are not verified.
+    verify(mockXClusterGlobalObjectsPrecheck, never())
+        .verifyGlobalObjectsExistOnTarget(any(), any());
+  }
+
+  @Test
+  // Automatic mode with global objects missing on the replica: the request is rejected with the
+  // reason, and neither a DR config nor a task is created.
+  public void testCreateAutomaticModeWithMissingGlobalObjects() throws Exception {
+    enableAutomaticDdlMode("2.29.0.0-b399");
+    DrConfigCreateForm data = createDefaultCreateForm("automaticDR", namespaceIds);
+    String error = "roles [app_owner] are missing on the target universe";
+    doThrow(new PlatformServiceException(Http.Status.BAD_REQUEST, error))
+        .when(mockXClusterGlobalObjectsPrecheck)
+        .verifyGlobalObjectsExistOnTarget(any(), any());
+
+    Result result =
+        assertPlatformException(
+            () ->
+                doRequestWithAuthTokenAndBody(
+                    "POST",
+                    "/api/customers/" + defaultCustomer.getUuid() + "/dr_configs",
+                    authToken,
+                    Json.toJson(data)));
+
+    assertBadRequest(result, error);
+    verify(mockCommissioner, never()).submit(any(), any());
+    assertTrue(
+        DrConfig.getBetweenUniverses(
+                sourceUniverse.getUniverseUUID(), targetUniverse.getUniverseUUID())
+            .isEmpty());
+  }
+
+  @Test
+  // A dry run reports the same failure as the real request.
+  public void testCreateAutomaticModeDryRunVerifiesGlobalObjects() throws Exception {
+    enableAutomaticDdlMode("2.29.0.0-b399");
+    DrConfigCreateForm data = createDefaultCreateForm("automaticDR", namespaceIds);
+    data.dryRun = true;
+
+    // The helper is called directly: the endpoint does not write the audit entry that the test
+    // application requires for a dry run.
+    DrConfigHelper.DrConfigTaskResult result =
+        app.injector()
+            .instanceOf(DrConfigHelper.class)
+            .createDrConfigTask(defaultCustomer.getUuid(), data);
+
+    assertNotNull(result.message());
+    verify(mockXClusterGlobalObjectsPrecheck)
+        .verifyGlobalObjectsExistOnTarget(
+            universeWithUuid(sourceUniverse), universeWithUuid(targetUniverse));
+    verify(mockCommissioner, never()).submit(any(), any());
   }
 
   @Test
@@ -1476,23 +1741,285 @@ public class DrConfigControllerTest extends PlatformGuiceApplicationBaseTest {
             XClusterConfigTaskBase.getTableIds(
                 XClusterConfigTaskBase.getTableInfoList(mockYBClientService, sourceUniverse)));
     assertTrue(setTablesForm.tables.contains(matviewTableId(namespaceIds.get(0))));
+    // The set-tables computation and its validations are deferred to the SetTablesDrConfig task,
+    // so the API accepts the request; the materialized view is rejected when the task computes the
+    // set-tables params.
+    UUID setTablesTaskUUID = buildTaskInfo(null, TaskType.SetTablesDrConfig);
+    when(mockCommissioner.submit(any(), any())).thenReturn(setTablesTaskUUID);
     Result setTablesResult =
-        assertPlatformException(
+        doRequestWithAuthTokenAndBody(
+            "POST",
+            "/api/customers/"
+                + defaultCustomer.getUuid()
+                + "/dr_configs/"
+                + drConfig.getUuid()
+                + "/set_tables",
+            authToken,
+            Json.toJson(setTablesForm));
+    assertOk(setTablesResult);
+
+    // Pass bootstrapParams as DrConfigController.setTables does; without them a DR config fails
+    // the bootstrapParams check before the materialized view check runs.
+    BootstrapParams bootstrapParams =
+        app.injector()
+            .instanceOf(DrConfigHelper.class)
+            .getBootstrapParamsFromRestartBootstrapParams(
+                drConfig.getBootstrapBackupParams(), setTablesForm.tables);
+    PlatformServiceException exception =
+        assertThrows(
+            PlatformServiceException.class,
             () ->
-                doRequestWithAuthTokenAndBody(
-                    "POST",
-                    "/api/customers/"
-                        + defaultCustomer.getUuid()
-                        + "/dr_configs/"
-                        + drConfig.getUuid()
-                        + "/set_tables",
-                    authToken,
-                    Json.toJson(setTablesForm)));
-    assertBadRequest(
-        setTablesResult,
+                XClusterConfigController.getSetTablesTaskParams(
+                    mockYBClientService,
+                    xClusterConfig,
+                    sourceUniverse,
+                    targetUniverse,
+                    setTablesForm.tables,
+                    bootstrapParams,
+                    false /* autoIncludeIndexTables */,
+                    true /* dryRun */,
+                    true /* validateRequestedChange */));
+    assertEquals(
         "Materialized views can be part of replication only for xCluster/DR configs in automatic"
             + " DDL mode; the following requested tables are materialized views: ["
             + matviewTableId(namespaceIds.get(0))
-            + "]");
+            + "]",
+        exception.getMessage());
+  }
+
+  private static final String PITR_EDIT_DB_NAME = "db1";
+  private static final long PITR_EDIT_RETENTION_PERIOD_SEC = 3600L;
+  private static final long PITR_EDIT_SNAPSHOT_INTERVAL_SEC = 600L;
+
+  /** Creates a replicating db-scoped DR config for one database, with no PITR config. */
+  private DrConfig createDrConfigForPitrParamsEdit() throws Exception {
+    PitrParams pitrParams = new PitrParams();
+    pitrParams.retentionPeriodSec = PITR_EDIT_RETENTION_PERIOD_SEC;
+    pitrParams.snapshotIntervalSec = PITR_EDIT_SNAPSHOT_INTERVAL_SEC;
+    DrConfig drConfig =
+        DrConfig.create(
+            "test",
+            sourceUniverse.getUniverseUUID(),
+            targetUniverse.getUniverseUUID(),
+            backupRequestParams,
+            pitrParams,
+            Set.of(namespaceIds.get(0)),
+            false /* isAutomaticDdlMode */);
+    drConfig.setState(State.Replicating);
+    drConfig.getActiveXClusterConfig().setStatus(XClusterConfigStatusType.Running);
+    drConfig.update();
+
+    ListNamespacesResponse mockListNamespacesResponse = mock(ListNamespacesResponse.class);
+    when(mockListNamespacesResponse.getNamespacesList())
+        .thenReturn(
+            List.of(
+                MasterTypes.NamespaceIdentifierPB.newBuilder()
+                    .setId(ByteString.copyFromUtf8(namespaceIds.get(0)))
+                    .setName(PITR_EDIT_DB_NAME)
+                    .build()));
+    when(mockYBClient.getNamespacesList()).thenReturn(mockListNamespacesResponse);
+    return drConfig;
+  }
+
+  private void attachPitrConfig(DrConfig drConfig, Universe universe, long retentionPeriodSec) {
+    CreatePitrConfigParams params = new CreatePitrConfigParams();
+    params.setUniverseUUID(universe.getUniverseUUID());
+    params.customerUUID = defaultCustomer.getUuid();
+    params.name = "pitr";
+    params.keyspaceName = PITR_EDIT_DB_NAME;
+    params.tableType = TableType.PGSQL_TABLE_TYPE;
+    params.retentionPeriodInSeconds = retentionPeriodSec;
+    params.intervalInSeconds = PITR_EDIT_SNAPSHOT_INTERVAL_SEC;
+    params.createdForDr = true;
+    drConfig.getActiveXClusterConfig().addPitrConfig(PitrConfig.create(UUID.randomUUID(), params));
+  }
+
+  /** Requests an edit to the PITR parameters that the DR config already has. */
+  private Result editWithUnchangedPitrParams(DrConfig drConfig) {
+    DrConfigEditForm form = new DrConfigEditForm();
+    form.pitrParams = new PitrParams();
+    form.pitrParams.retentionPeriodSec = PITR_EDIT_RETENTION_PERIOD_SEC;
+    form.pitrParams.snapshotIntervalSec = PITR_EDIT_SNAPSHOT_INTERVAL_SEC;
+    return doRequestWithAuthTokenAndBody(
+        "POST",
+        String.format(
+            "/api/customers/%s/dr_configs/%s/edit", defaultCustomer.getUuid(), drConfig.getUuid()),
+        authToken,
+        Json.toJson(form));
+  }
+
+  private void assertUnchangedPitrParamsEditIsSubmitted(DrConfig drConfig) {
+    UUID taskUUID = buildTaskInfo(null, TaskType.EditDrConfigParams);
+    when(mockCommissioner.submit(any(), any())).thenReturn(taskUUID);
+
+    assertOk(editWithUnchangedPitrParams(drConfig));
+
+    ArgumentCaptor<DrConfigTaskParams> paramsArgumentCaptor =
+        ArgumentCaptor.forClass(DrConfigTaskParams.class);
+    verify(mockCommissioner)
+        .submit(eq(TaskType.EditDrConfigParams), paramsArgumentCaptor.capture());
+    assertEquals(
+        PITR_EDIT_RETENTION_PERIOD_SEC,
+        paramsArgumentCaptor.getValue().getPitrParams().retentionPeriodSec);
+  }
+
+  @Test
+  // Every replicated database has a PITR config with the requested parameters on both universes,
+  // so there is nothing to do.
+  public void testEditUnchangedPitrParamsWithPitrConfigsInSync() throws Exception {
+    DrConfig drConfig = createDrConfigForPitrParamsEdit();
+    attachPitrConfig(drConfig, sourceUniverse, PITR_EDIT_RETENTION_PERIOD_SEC);
+    attachPitrConfig(drConfig, targetUniverse, PITR_EDIT_RETENTION_PERIOD_SEC);
+
+    Result result = assertPlatformException(() -> editWithUnchangedPitrParams(drConfig));
+
+    assertBadRequest(result, "No changes were made to drConfig");
+    verify(mockCommissioner, never()).submit(any(), any());
+  }
+
+  @Test
+  // A DR config that was left without PITR configs is repaired by applying the parameters it
+  // already has.
+  public void testEditUnchangedPitrParamsWithNoPitrConfig() throws Exception {
+    DrConfig drConfig = createDrConfigForPitrParamsEdit();
+
+    assertUnchangedPitrParamsEditIsSubmitted(drConfig);
+  }
+
+  @Test
+  public void testEditUnchangedPitrParamsWithPitrConfigMissingOnOneUniverse() throws Exception {
+    DrConfig drConfig = createDrConfigForPitrParamsEdit();
+    attachPitrConfig(drConfig, sourceUniverse, PITR_EDIT_RETENTION_PERIOD_SEC);
+
+    assertUnchangedPitrParamsEditIsSubmitted(drConfig);
+  }
+
+  @Test
+  public void testEditUnchangedPitrParamsWithPitrConfigHavingOtherParams() throws Exception {
+    DrConfig drConfig = createDrConfigForPitrParamsEdit();
+    attachPitrConfig(drConfig, sourceUniverse, PITR_EDIT_RETENTION_PERIOD_SEC);
+    attachPitrConfig(drConfig, targetUniverse, PITR_EDIT_RETENTION_PERIOD_SEC * 2);
+
+    assertUnchangedPitrParamsEditIsSubmitted(drConfig);
+  }
+
+  @Test
+  // A restart of the whole config that fails before it changes the DR config state leaves the DR
+  // config replicating or halted, and only the xCluster config failed. The edit would take the
+  // universe locks from the restart, which then could not be retried.
+  public void testEditUnchangedPitrParamsAfterFailedRestart() throws Exception {
+    DrConfig drConfig = createDrConfigForPitrParamsEdit();
+    drConfig.getActiveXClusterConfig().updateStatus(XClusterConfigStatusType.Failed);
+
+    for (State state : List.of(State.Replicating, State.Halted)) {
+      drConfig.setState(state);
+      drConfig.update();
+
+      Result result = assertPlatformException(() -> editWithUnchangedPitrParams(drConfig));
+
+      assertBadRequest(result, "EditDrConfigParams task is not allowed; with status `Failed`");
+    }
+    verify(mockCommissioner, never()).submit(any(), any());
+  }
+
+  @Test
+  // The xCluster config stays in this status when a task that changes the replication does not
+  // finish.
+  public void testEditIsRejectedWhenXClusterConfigIsUpdating() throws Exception {
+    DrConfig drConfig = createDrConfigForPitrParamsEdit();
+    drConfig.getActiveXClusterConfig().updateStatus(XClusterConfigStatusType.Updating);
+
+    Result result = assertPlatformException(() -> editWithUnchangedPitrParams(drConfig));
+
+    assertBadRequest(result, "EditDrConfigParams task is not allowed; with status `Updating`");
+    verify(mockCommissioner, never()).submit(any(), any());
+  }
+
+  @Test
+  // A failed create leaves both the xCluster config and the DR config failed. The edit would mark
+  // the DR config as replicating although replication was never set up.
+  public void testEditUnchangedPitrParamsAfterFailedCreate() throws Exception {
+    DrConfig drConfig = createDrConfigForPitrParamsEdit();
+    drConfig.getActiveXClusterConfig().updateStatus(XClusterConfigStatusType.Failed);
+    drConfig.setState(State.Failed);
+    drConfig.update();
+
+    Result result = assertPlatformException(() -> editWithUnchangedPitrParams(drConfig));
+
+    assertBadRequest(result, "EditDrConfigParams task is not allowed; with state `Failed`");
+    verify(mockCommissioner, never()).submit(any(), any());
+  }
+
+  @Test
+  // On a halted DR config the edit only stores the parameters, so the ones it already has are no
+  // change, although no PITR config is attached to its xCluster config.
+  public void testEditUnchangedPitrParamsOnHaltedDrConfig() throws Exception {
+    DrConfig drConfig = createDrConfigForPitrParamsEdit();
+    drConfig.getActiveXClusterConfig().updateStatus(XClusterConfigStatusType.Initialized);
+    drConfig.setState(State.Halted);
+    drConfig.update();
+
+    Result result = assertPlatformException(() -> editWithUnchangedPitrParams(drConfig));
+
+    assertBadRequest(result, "No changes were made to drConfig");
+    verify(mockCommissioner, never()).submit(any(), any());
+  }
+
+  @Test
+  public void testEditIsRejectedWhenDrConfigStateDoesNotAllowIt() throws Exception {
+    DrConfig drConfig = createDrConfigForPitrParamsEdit();
+    DrConfigEditForm form = new DrConfigEditForm();
+    form.webhookUrls = List.of("https://example.com/hook");
+
+    for (State state :
+        List.of(
+            State.Initializing,
+            State.Updating,
+            State.SwitchoverInProgress,
+            State.FailoverInProgress,
+            State.Failed)) {
+      drConfig.setState(state);
+      drConfig.update();
+
+      Result result =
+          assertPlatformException(
+              () ->
+                  doRequestWithAuthTokenAndBody(
+                      "POST",
+                      String.format(
+                          "/api/customers/%s/dr_configs/%s/edit",
+                          defaultCustomer.getUuid(), drConfig.getUuid()),
+                      authToken,
+                      Json.toJson(form)));
+
+      assertBadRequest(
+          result, String.format("EditDrConfigParams task is not allowed; with state `%s`", state));
+    }
+    verify(mockCommissioner, never()).submit(any(), any());
+  }
+
+  @Test
+  public void testEditIsSubmittedWhenDrConfigStateAllowsIt() throws Exception {
+    DrConfig drConfig = createDrConfigForPitrParamsEdit();
+    DrConfigEditForm form = new DrConfigEditForm();
+    form.webhookUrls = List.of("https://example.com/hook");
+    when(mockCommissioner.submit(any(), any()))
+        .thenAnswer(invocation -> buildTaskInfo(null, TaskType.EditDrConfigParams));
+
+    List<State> states = List.of(State.Replicating, State.Paused, State.Halted);
+    for (State state : states) {
+      drConfig.setState(state);
+      drConfig.update();
+
+      assertOk(
+          doRequestWithAuthTokenAndBody(
+              "POST",
+              String.format(
+                  "/api/customers/%s/dr_configs/%s/edit",
+                  defaultCustomer.getUuid(), drConfig.getUuid()),
+              authToken,
+              Json.toJson(form)));
+    }
+    verify(mockCommissioner, times(states.size())).submit(eq(TaskType.EditDrConfigParams), any());
   }
 }

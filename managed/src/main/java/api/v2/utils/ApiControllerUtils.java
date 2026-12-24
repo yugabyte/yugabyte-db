@@ -12,11 +12,14 @@ package api.v2.utils;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonDeserializer;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.module.SimpleModule;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.RedactingService;
+import com.yugabyte.yw.common.RedactingService.RedactionTarget;
 import com.yugabyte.yw.common.audit.AuditService;
 import com.yugabyte.yw.common.idempotency.IdempotencyService;
 import com.yugabyte.yw.models.helpers.CommonUtils;
@@ -87,11 +90,34 @@ public class ApiControllerUtils {
     return auditService;
   }
 
-  /** Pretty print a json serializable object */
+  /**
+   * A response as the v2 API returns it, with its secrets redacted the way PlatformResults.withData
+   * redacts v1 responses. The generated controllers serialize responses unredacted, gflags
+   * included.
+   */
+  public JsonNode toRedactedJson(Object response) {
+    return toRedactedJson(response, RedactingService.isGFlagsSensitiveDataApiRedactionEnabled());
+  }
+
+  /**
+   * @param redactGFlags whether sensitive gflag values and Kubernetes overrides are redacted too,
+   *     as API responses are unless yb.api.enable_gflags_sensitive_data_redaction is off
+   */
+  public JsonNode toRedactedJson(Object response, boolean redactGFlags) {
+    return RedactingService.filterSecretFields(
+        mapper.valueToTree(response),
+        RedactionTarget.APIS,
+        /* ybSoftwareVersion */ null,
+        /* gFlagsValidation */ null,
+        redactGFlags);
+  }
+
+  /** Pretty print a json serializable object for logging, with secrets redacted. */
   protected String prettyPrint(Object obj) {
     try {
       ObjectNode objNode = CommonUtils.maskConfig((ObjectNode) Json.toJson(obj));
-      return mapper.writerWithDefaultPrettyPrinter().writeValueAsString(objNode);
+      JsonNode redacted = RedactingService.filterSecretFields(objNode, RedactionTarget.LOGS);
+      return mapper.writerWithDefaultPrettyPrinter().writeValueAsString(redacted);
     } catch (JsonProcessingException e) {
       log.error("Failed at pretty printing object", e);
       throw new PlatformServiceException(

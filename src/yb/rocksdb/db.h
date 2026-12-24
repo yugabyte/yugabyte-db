@@ -62,14 +62,36 @@ struct CompactRangeOptions;
 struct TableProperties;
 struct ExternalSstFileInfo;
 
+class DataBlockAwareIndexInternalIterator;
 class DataBlockAwareIndexIterator;
 class Env;
 class EventListener;
+class InternalKeyComparator;
 class WriteBatch;
 
 YB_STRONGLY_TYPED_BOOL(SkipLastEntry);
 
 using FlushAbility = yb::storage::FlushAbility;
+using IncludeMemTableWithoutEntries = yb::storage::IncludeMemTableWithoutEntries;
+
+// One index iterator per SST file of a DB version, in the order the merged SST index iterator adds
+// them. Keeps the version, and so its files, until destroyed.
+class SstFileIndexIterators : public Cleanable {
+ public:
+  struct File {
+    // Unlike NewDataBlockAwareIndexIterator(), doesn't skip the file's last entry.
+    std::unique_ptr<DataBlockAwareIndexInternalIterator> index_iter;
+    // From the table properties. The index has one bottom-level entry per data block.
+    uint64_t num_data_blocks = 0;
+  };
+
+  SstFileIndexIterators();
+  ~SstFileIndexIterators();
+
+  std::vector<File> files;
+  // For the iterators' internal keys.
+  InternalKeyComparatorPtr comparator;
+};
 
 extern const char kDefaultColumnFamilyName[];
 
@@ -378,6 +400,14 @@ class DB {
   std::unique_ptr<DataBlockAwareIndexIterator> NewDataBlockAwareIndexIterator(
       const ReadOptions& options, SkipLastEntry skip_last_index_entry) {
     return NewDataBlockAwareIndexIterator(options, skip_last_index_entry, DefaultColumnFamily());
+  }
+
+  // Returns one index iterator per SST file of the default column family, seeing the same entries
+  // as NewDataBlockAwareIndexIterator(). NotSupported where they can't, or the DB can't provide
+  // them.
+  virtual yb::Result<std::unique_ptr<SstFileIndexIterators>> NewSstFileIndexIterators(
+      const ReadOptions& options) {
+    return STATUS(NotSupported, "NewSstFileIndexIterators() not supported for this DB");
   }
 
   // Returns iterators from a consistent database state across multiple
@@ -932,6 +962,12 @@ class DB {
   virtual void GetLiveFileNumbersNotOnPath(
       uint32_t /*path_id*/, std::vector<uint64_t>* /*out*/) {}
 
+  // Closes every open table reader of this DB by evicting it from the table cache, so the next read
+  // reopens each file and reloads its footer and filter index. Readers that in-flight reads still
+  // reference are released when those reads finish; readers pinned by a version
+  // (max_open_files == -1) are not affected. Returns the number of readers evicted.
+  virtual size_t EvictTableReaders() { return 0; }
+
   // Computes the requested frontiers atomically (under a single lock) so the returned views are
   // mutually consistent. This is the single primitive subclasses override; the accessors below are
   // expressed in terms of it.
@@ -966,12 +1002,17 @@ class DB {
     return Status::OK();
   }
 
-  virtual FlushAbility GetFlushAbility() { return FlushAbility::kHasNewData; }
+  // A memtable with frontiers but no entries has new data only with include_without_entries.
+  virtual FlushAbility GetFlushAbility(IncludeMemTableWithoutEntries include_without_entries) {
+    return FlushAbility::kHasNewData;
+  }
 
   // Might return stale frontiers if invoked after records have been written to the memtable, but
   // before frontiers are updated.
+  // A memtable with frontiers but no entries is taken only with include_without_entries.
   virtual yb::storage::UserFrontierPtr GetMutableMemTableFrontier(
-      yb::storage::UpdateUserValueType type) {
+      yb::storage::UpdateUserValueType type,
+      IncludeMemTableWithoutEntries include_without_entries) {
     return nullptr;
   }
 

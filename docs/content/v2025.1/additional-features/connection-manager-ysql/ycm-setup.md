@@ -232,10 +232,11 @@ When using YSQL Connection Manager, sticky connections can form in the following
 - Creating TEMP tables.
 - Declaring a CURSOR using the WITH HOLD attribute.
 - Using a PREPARE query (not to be confused with protocol-level preparation of statements).
+- Calling the `hll_set_max_sparse()` function of the `hll` extension (v2025.1.3.0 and later).
 - Superuser connections; if you want superuser connections to not be sticky, set the `ysql_conn_mgr_superuser_sticky` flag to false.
 - Using a SEQUENCE with `ysql_conn_mgr_sequence_support_mode` set to `session`. (Other values for this flag provide lesser support without stickiness.)
 - Replication connections.
-- Setting the following configuration parameters during the session:
+- Setting the following configuration parameters during the session or in the connection's startup parameters:
   - `session_authorization`
   - `role`
   - `default_tablespace`
@@ -249,6 +250,7 @@ When using YSQL Connection Manager, sticky connections can form in the following
 - YSQL Connection Manager can route up to 10,000 connection pools. This includes pools corresponding to dropped users and databases.
 - After a role is dropped, the first statement in any of its existing sessions that looks up the role (for example, `SELECT current_user`) fails with `invalid role OID`, and YSQL Connection Manager then disconnects all sessions of that role connected through the same node. It also disconnects them if it needs to open a new backend for the role, for example, when concurrent queries exceed the number of open backends. Until one of these happens, the sessions keep working. Disconnected sessions fail with errors such as `remote server read/write error` or `failed to get remote server connection`. In PostgreSQL, such sessions stay connected and only statements that look up the role fail. To avoid these errors, disconnect clients using a role before dropping it. {{<issue 35643>}}
 - Prepared statements may be visible to other sessions in the same connection pool. {{<issue 24652>}}
+- A named protocol-level prepared statement can run with a cached generic plan that was built with another client's planner settings, such as `enable_seqscan` or `max_parallel_workers_per_gather`. See [Avoid relying on planner settings in prepared statements](../ycm-best-practices/#avoid-relying-on-planner-settings-in-prepared-statements). {{<issue 30406>}}
 - Attempting to use DEALLOCATE/DEALLOCATE ALL queries can result in unexpected behavior. {{<issue 24653>}}
 - Currently, you can't apply custom configurations to individual pools. The YSQL Connection Manager configuration applies to all pools.
 - When YSQL Connection Manager is enabled, the backend PID stored using JDBC drivers may not be accurate. This does not affect backend-specific functionalities (for example, cancel queries), but this PID should not be used to identify the backend process.
@@ -260,6 +262,8 @@ When using YSQL Connection Manager, sticky connections can form in the following
 - With `ysql_conn_mgr_sequence_support_mode` set to `session`, the connection doesn't become sticky when `nextval` is called in a transaction that rolls back, or, with `ysql_sequence_cache_method` set to `connection`, when `nextval` returns a value from a range that the backend cached for an earlier session. A later `currval` or `lastval` in the same session can then run on a different backend and fail with a "not yet defined in this session" error, and the session's `nextval` values can go backwards. {{<issue 36295>}}
 - YSQL Connection Manager does not yet support IPv6 connections. {{<issue 24765>}}
 - Currently, [auth-method](../../../secure/authentication/host-based-authentication/#auth-method) `cert` is not supported for host-based authentication. {{<issue 20658>}}
+- For clients connected through YSQL Connection Manager, `pg_stat_ssl` shows `ssl` as `false` and `version`, `cipher`, `bits`, `client_dn`, `client_serial`, and `issuer_dn` as `NULL`, even when the client connects using TLS. {{<issue 32704>}}
+- For clients connected through YSQL Connection Manager, the [sslinfo](https://www.postgresql.org/docs/15/sslinfo.html) extension functions report no TLS and no client certificate, even when the client connects using TLS. `ssl_is_used()` and `ssl_client_cert_present()` return false; `ssl_version()`, `ssl_cipher()`, `ssl_client_serial()`, `ssl_client_dn()`, `ssl_issuer_dn()`, `ssl_client_dn_field()`, and `ssl_issuer_field()` return null; and `ssl_extension_info()` returns no rows. Don't use these functions in row-level security policies, audit triggers, or other access checks when Connection Manager is enabled. {{<issue 32704>}}
 - Although the use of auth-backends (`ysql_conn_mgr_use_auth_backend=true`) to authenticate client connections can result in higher connection acquisition latencies, using auth-passthrough (`ysql_conn_mgr_use_auth_backend=false`) may not be suitable depending on your workload. Contact {{% support-general %}} before setting `ysql_conn_mgr_use_auth_backend` to false. {{<issue 25313>}}
 - Unix socket connections to YSQL Connection Manager are not supported. {{<issue 20048>}}
 - Connection manager is not supported or included in the MacOS YugabyteDB releases, and there are currently no plans to support it.

@@ -812,8 +812,8 @@ public class MiniYugabytedCluster implements AutoCloseable {
         String filenamePrefix = "initial_sys_catalog_snapshot_";
         String filename;
         switch (ver) {
-            case PG15_12:
-                filename = filenamePrefix + "2025.1.0.0-pg15-12-5";
+            case OLDEST:
+                filename = filenamePrefix + "2.33.0.0-b129";
                 break;
             case LATEST:
                 throw new IllegalArgumentException("LATEST snapshot does not need a custom path");

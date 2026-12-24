@@ -28,6 +28,7 @@ import "yb/master/master_types.proto";
 import "yb/rpc/service.proto";
 import "yb/tablet/tablet_types.proto";
 import "yb/tserver/tserver.proto";
+import "yb/tserver/tserver_types.proto";
 import "yb/common/common_net.proto";
 
 // Common information sent with every request from the tablet server
@@ -63,6 +64,23 @@ message ReportedTabletPB {
 
   // Mapping of table ids to their respective schema version numbers.
   map<string, uint32> table_to_version = 11;
+
+  // Tiered storage, set only by a tserver running with --enable_tiered_storage: where this
+  // replica's SSTs are and where they are headed, for the master to compare with the tier its
+  // tablespace asks for. The tserver re-reports the tablet when target_storage_tier or
+  // tier_migration_state changes; current_storage_tier is refreshed only in those reports (and
+  // in full ones), so mid-migration it can lag the SST moves until the verdict arrives.
+  // The tier every live SST sits on. An empty tablet is on the tier its next flush lands on: the
+  // target's disk when a target is set, the home disk otherwise. Unset while a migration
+  // straddles two tiers, and while a replica with a target is not open yet (tier_migration_state
+  // is NONE then).
+  optional string current_storage_tier = 12;
+  // The persisted placement intent (superblock target_storage_tier); unset when there is none.
+  optional string target_storage_tier = 13;
+  // Where the replica stands relative to target_storage_tier; set only with a target. NONE until
+  // a pass has looked at the tablet since the tserver started. DONE and FAILED come only from the
+  // reconciler.
+  optional tserver.TierMigrationStatusPB.State tier_migration_state = 14;
 }
 
 // Sent by the tablet server to report the set of tablets hosted by that TS.
@@ -265,6 +283,10 @@ message TSHeartbeatRequestPB {
   // Per-database oldest read HybridTime pinned by live PG transactions on this tserver.
   // map[db_oid] -> earliest local live transaction registered for that db.
   map<uint32, YsqlDbOldestPinnedReadTime> ts_ysql_db_oldest_pinned_read_times = 24;
+
+  // Version of the tserver list this tserver holds; set by tservers that accept
+  // tserver_list_update in place of tservers.
+  optional uint64 tserver_list_version = 25;
 }
 
 // Load levels are defined by the admission thresholds in master_tablet_service: BUSY means new
@@ -394,6 +416,10 @@ message TSHeartbeatResponsePB {
   // If present, this heartbeat response grants the TServer a xCluster-guarded information lease
   // of this duration from when the TServer sent the heartbeat request.
   optional uint32 xcluster_guarded_lease_duration_ms = 36;
+
+  // Changes to the tserver list since the request's tserver_list_version. Sent instead of
+  // tservers when the request carries a version.
+  optional TServerListUpdatePB tserver_list_update = 38;
 }
 
 service MasterHeartbeat {

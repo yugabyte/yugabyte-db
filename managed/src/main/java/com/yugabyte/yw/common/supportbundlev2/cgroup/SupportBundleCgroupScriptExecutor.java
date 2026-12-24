@@ -4,6 +4,7 @@ package com.yugabyte.yw.common.supportbundlev2.cgroup;
 
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
+import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.NodeUniverseManager;
 import com.yugabyte.yw.common.ShellProcessContext;
 import com.yugabyte.yw.common.ShellResponse;
@@ -151,7 +152,9 @@ public class SupportBundleCgroupScriptExecutor {
         node.getNodeName(),
         StringUtils.defaultIfBlank(context.getSshUser(), "default"),
         StringUtils.defaultIfBlank(stageContext.getSshUser(), "default"));
-    ShellResponse response = nodeUniverseManager.runCommand(node, universe, argv, context, false);
+    ShellResponse response =
+        nodeUniverseManager.runCommand(
+            NodeUniverseContext.of(universe, node, context), argv, false);
     response = stripOutputPrefix(SupportBundleCancellation.throwIfCancelled(response));
     if (!wrapped) {
       return response;
@@ -176,10 +179,10 @@ public class SupportBundleCgroupScriptExecutor {
   }
 
   /**
-   * With {@code runTimeoutSecs}, node_utils.sh bounds itself on the node. A run under the limits
-   * script passes 0, since the script bounds it. {@code ybHomeDir} is where node_utils.sh finds the
-   * helpers YBA installs, under its bin directory. {@code tmpDir}, when set, becomes the script's
-   * TMPDIR.
+   * With {@code runTimeoutSecs}, support_bundle_utils.sh bounds itself on the node. A run under the
+   * limits script passes 0, since the script bounds it. {@code ybHomeDir} is where
+   * support_bundle_utils.sh finds the helpers YBA installs, under its bin directory. {@code
+   * tmpDir}, when set, becomes the script's TMPDIR.
    */
   static List<String> scriptCommand(
       String remoteScript,

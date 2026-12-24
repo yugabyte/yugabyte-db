@@ -14,6 +14,7 @@
 package org.yb.ysqlconnmgr;
 
 import static org.yb.AssertionWrappers.assertNotEquals;
+import static org.yb.AssertionWrappers.assertNotNull;
 import static org.yb.AssertionWrappers.assertEquals;
 import static org.yb.AssertionWrappers.assertThrows;
 import static org.yb.AssertionWrappers.assertTrue;
@@ -25,6 +26,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -193,6 +195,32 @@ public class TestLogicalClientVersion extends BaseYsqlConnMgr {
 
       statement.execute("SELECT 1");
       assertEquals(oldVersion, getLogicalClientVersion(statement));
+    }
+  }
+
+  // A runtime change of ysql_conn_mgr_alter_guc_stale_backend_ttl_ms applies to the next ALTER.
+  @Test
+  public void testStaleBackendTtlRuntimeChange() throws Exception {
+    Map<String, String> tsFlagMap = new HashMap<>();
+    tsFlagMap.put("ysql_conn_mgr_alter_guc_adoption_strategy", "connection_static");
+    tsFlagMap.put("ysql_conn_mgr_alter_guc_stale_backend_ttl_ms", "-1");
+    restartClusterWithAdditionalFlags(Collections.emptyMap(), tsFlagMap);
+
+    try (Connection connection = getConnectionBuilder()
+            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+            .connect();
+        Statement statement = connection.createStatement()) {
+
+      statement.execute("ALTER ROLE yugabyte SET timezone = 'GMT'");
+      statement.execute("SELECT 1");
+
+      ConnMgrLogTailer tailer = ConnMgrLogTailer.create(miniCluster, TSERVER_IDX);
+      setServerFlagOnAll("ysql_conn_mgr_alter_guc_stale_backend_ttl_ms", "0");
+      assertNotNull("Expected odyssey to reload its config",
+          tailer.waitForLogRegex("reconfigure rules", 10, TimeUnit.SECONDS));
+
+      statement.execute("ALTER ROLE yugabyte SET timezone = 'UTC'");
+      assertThrows(SQLException.class, () -> statement.execute("SELECT 1"));
     }
   }
 

@@ -109,6 +109,8 @@ struct HistoryRetentionDirective {
   MonoDelta table_ttl;
 
   ShouldRetainDeleteMarkersInMajorCompaction retain_delete_markers_in_major_compaction{false};
+
+  bool is_transactional_xcluster_target = false;
 };
 
 struct CompactionSchemaInfo {
@@ -159,6 +161,10 @@ class SchemaPackingProvider {
     return Status::OK();
   }
 
+  // Whether the regular DB can have vector reverse mapping entries, so the apply has to tombstone
+  // the ones of deleted vectors.
+  virtual bool MayHaveVectorReverseMapping() = 0;
+
   // Called when a table-level tombstone is written to regular DB (truncate / drop path).
   // Default is a no-op; RaftGroupMetadata advances the colocated tombstone-time cache watermark.
   virtual void NotifyTableTombstoneWritten(ColocationId colocation_id, HybridTime write_ht) {}
@@ -181,6 +187,18 @@ class DocVectorMetadataIteratorProvider {
   virtual ~DocVectorMetadataIteratorProvider() = default;
   virtual Result<docdb::IntentAwareIteratorWithBounds> CreateVectorMetadataIterator(
       const ReadHybridTime& read_ht, docdb::DocDBStatistics* statistics) const = 0;
+
+  // Start time of the oldest transaction running in this tablet (see
+  // TransactionParticipant::MinRunningHybridTime()), or kMin if it is not known yet or the tablet
+  // holds external intents of a transaction replicated by xCluster. Read before
+  // CreateVectorMetadataIterator(), so the iterator sees the records of the transactions which are
+  // not running anymore.
+  virtual HybridTime MinRunningHybridTime() const = 0;
+
+  // Whether a compaction must keep the table tombstone of the colocated table with
+  // table_key_prefix, written at hybrid_time, even with no older data left in the regular DB.
+  virtual bool ShouldKeepTableTombstone(
+      Slice table_key_prefix, HybridTime hybrid_time) const = 0;
 };
 
 struct CompactionHybridTimeConstraints {
@@ -245,11 +263,14 @@ class ManualHistoryRetentionPolicy : public HistoryRetentionPolicy {
 
   void SetTableTTLForTests(MonoDelta ttl);
 
+  void SetIsTransactionalXClusterTargetForTests(bool value);
+
  private:
   std::mutex history_cutoff_mutex_;
   HistoryCutoff history_cutoff_ GUARDED_BY(history_cutoff_mutex_)
       = { HybridTime::kInvalid, HybridTime::kMin };
   std::atomic<MonoDelta> table_ttl_{MonoDelta::kMax};
+  std::atomic<bool> is_transactional_xcluster_target_{false};
 };
 
 HybridTime GetHistoryCutoffForKey(Slice coprefix, HistoryCutoff cutoff_info);

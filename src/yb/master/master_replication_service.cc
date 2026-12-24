@@ -52,6 +52,11 @@ class MasterReplicationServiceImpl : public MasterServiceBase, public MasterRepl
     (ValidateAndSyncCDCStateEntriesForCDCSDKStream)
     (CleanupStaleCDCStreams)
     (RemoveTablesFromCDCSDKStream)
+    (PrepareReplicationSlotsForTransactionalDDL)
+    (SetReplicationSlotCatalogBarrier)
+    (PauseReplicationSlot)
+    (ReleaseReplicationSlot)
+    (AlterPublicationModifyTables)
   )
 
   MASTER_SERVICE_IMPL_ON_LEADER_WITH_LOCK(

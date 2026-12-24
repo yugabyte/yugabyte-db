@@ -24,6 +24,9 @@ option java_package = "org.yb.docdb";
 message KeyValuePairPB {
   optional bytes key = 1;
   optional bytes value = 2;
+  // DocDB write time for this pair. Wins over the operation's write time. Only an xCluster target
+  // sets it: one target request holds records from several source ops, so one time per request
+  // cannot cover every pair.
   optional fixed64 external_hybrid_time = 3;
   // Reserved for transaction field which was used in xcluster external intent writes.
   reserved 4;
@@ -119,6 +122,11 @@ message KeyValueWriteBatchPB {
   // time, so the delete list is applied right after the rows of its batch. Set by the leader, so
   // that all replicas, and WAL replay, use the same encoding.
   optional bool delete_vector_ids_after_rows = 20;
+
+  // Whether the delete list record of delete_vector_ids in a transaction carries the subtransaction
+  // id of the batch, so the apply skips it when the subtransaction is rolled back. Set by the
+  // leader, like delete_vector_ids_after_rows.
+  optional bool delete_vector_ids_with_subtransaction = 21;
 }
 
 message PerDbFilterPB {
@@ -168,6 +176,32 @@ message ConsensusFrontierPB {
   // compaction. Compacted when  MinSerialNo() is at least this value. Default 0 means
   // the index has no inherited parent data.
   optional uint64 split_min_chunk_serial_no = 13;
+
+  // Vector index only: progress of large transactions applied in several batches, see
+  // LargeApplyProgressPB.
+  repeated LargeApplyProgressPB large_applies = 14;
+}
+
+// How far a vector index got applying a large transaction. A vector index cannot hold an apply
+// state record as the regular DB does, so it keeps the progress in its frontier, and resumes the
+// apply from it after a restart.
+message LargeApplyProgressPB {
+  optional bytes transaction_id = 1;
+
+  // Where the apply continues. Meaningless for LARGE_APPLY_END.
+  optional ApplyTransactionStatePB state = 2;
+
+  optional LargeApplyPartPB part = 3;
+}
+
+// Which records of a large transaction for a vector index a merged progress record includes.
+enum LargeApplyPartPB {
+  // The first record, and not the last one.
+  LARGE_APPLY_START = 1;
+  // Neither the first record nor the last one, e.g. of an apply resumed after a restart.
+  LARGE_APPLY_MIDDLE = 2;
+  // The last record, and not the first one.
+  LARGE_APPLY_END = 3;
 }
 
 message ApplyTransactionStatePB {
@@ -185,6 +219,9 @@ message ApplyTransactionStatePB {
 
   // Set of aborted subtransactions.
   optional SubtxnSetPB aborted = 4;
+
+  // Hybrid time of the APPLY raft operation.
+  optional fixed64 log_ht = 6;
 }
 
 // This message is currently only being used for table level locks, which is protected under a

@@ -1,7 +1,7 @@
 ---
 title: YugabyteDB Aeon Performance monitoring
-headerTitle: Performance monitoring
-linkTitle: Performance
+headerTitle: Monitoring
+linkTitle: Monitoring
 description: Tools for monitoring YugabyteDB Aeon cluster performance.
 headcontent: Evaluate cluster performance
 menu:
@@ -22,7 +22,7 @@ You can monitor your cluster performance using the following views:
 | [Queries>Slow Queries](../cloud-queries-slow/) | Shows YSQL queries run on the cluster, sorted by running time. Identify slower running database operations and evaluate query execution times over time. |
 | [Queries>Live Queries](../cloud-queries-live/) | Shows the queries that are currently "in-flight" on your cluster. |
 | [Cluster Load](../monitor-load/) | Shows the load on the cluster at a glance. Use this view to answer the question _Was the system overloaded, and why_. |
-| [Insights](../cloud-advisor/) | Scans clusters for performance optimizations, including index and schema changes, and to detect potentially hot nodes. |
+| [Optimize](../cloud-advisor/) | Scans clusters for performance optimizations, including index and schema changes, and to detect potentially hot nodes. |
 
 Use these tools to monitor the performance of your cluster and to determine whether the configuration needs to change. For information on changing or scaling your cluster, refer to [Scale and configure clusters](../../cloud-clusters/configure-clusters/).
 

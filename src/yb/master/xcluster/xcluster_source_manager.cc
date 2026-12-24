@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <ranges>
 
 #include "yb/cdc/cdc_service.h"
 #include "yb/cdc/cdc_service.proxy.h"
@@ -339,6 +340,19 @@ XClusterSourceManager::GetPostTabletCreateTasks(
             *table_info, outbound_replication_group->AutomaticDDLMode())) {
       continue;
     }
+    // The target accepts a colocation parent table only at setup (see
+    // ShouldAddTableToReplicationGroup). So fail the create of one that is not in the group
+    // already, instead of breaking the target.
+    if (table_info->IsColocationParentTable() &&
+        !outbound_replication_group->GetStreamId(namespace_id, table_info->id()).ok()) {
+      table_info->SetCreateTableErrorStatus(STATUS_FORMAT(
+          NotSupported,
+          "Cannot create a new colocation tablegroup in a database that is replicated by xCluster "
+          "replication group $0. xCluster can only replicate the tablegroups that existed when "
+          "replication was set up. Table: $1",
+          outbound_replication_group->Id(), table_info->ToString()));
+      return {};
+    }
     tasks.emplace_back(
         std::make_shared<AddTableToXClusterSourceTask>(
             outbound_replication_group, catalog_manager_, *master_.messenger(), table_info, epoch));
@@ -544,7 +558,8 @@ class XClusterCreateStreamContextImpl : public XClusterCreateStreamsContext {
   ~XClusterCreateStreamContextImpl() override { Rollback(); }
 
   void Commit() override {
-    for (auto& stream : streams_) {
+    // Commit waits for readers, so commit in the reverse of the lock order.
+    for (auto& stream : streams_ | std::views::reverse) {
       stream->mutable_metadata()->CommitMutation();
     }
     streams_.clear();
@@ -565,10 +580,10 @@ class XClusterCreateStreamContextImpl : public XClusterCreateStreamsContext {
 Result<std::unique_ptr<XClusterCreateStreamsContext>>
 XClusterSourceManager::CreateStreamsForDbScoped(
     const std::vector<TableId>& table_ids, const LeaderEpoch& epoch, bool automatic_ddl_mode,
-    bool allow_hidden_table, bool is_wal_anchor) {
+    bool allow_hidden_table, bool create_wal_anchors) {
   return CreateStreamsInternal(
       table_ids, SysCDCStreamEntryPB::INITIATED, cdc::StreamModeTransactional::kTrue, epoch,
-      automatic_ddl_mode, allow_hidden_table, is_wal_anchor);
+      automatic_ddl_mode, allow_hidden_table, create_wal_anchors);
 }
 
 Result<xrepl::StreamId> XClusterSourceManager::CreateNonTxnStreamForNewTable(
@@ -584,12 +599,22 @@ Result<xrepl::StreamId> XClusterSourceManager::CreateNonTxnStreamForNewTable(
 Result<std::unique_ptr<XClusterCreateStreamsContext>> XClusterSourceManager::CreateStreamsInternal(
     const std::vector<TableId>& table_ids, SysCDCStreamEntryPB::State state,
     cdc::StreamModeTransactional transactional, const LeaderEpoch& epoch, bool automatic_ddl_mode,
-    bool allow_hidden_table, bool is_wal_anchor) {
+    bool allow_hidden_table, bool create_wal_anchors) {
   SCHECK(
       state == SysCDCStreamEntryPB::ACTIVE || state == SysCDCStreamEntryPB::INITIATED,
       InvalidArgument, "Stream state must be either ACTIVE or INITIATED");
 
   RETURN_NOT_OK(catalog_manager_.CreateCdcStateTableIfNotFound(epoch));
+
+  // Look up all the tables before taking any stream lock.
+  for (const auto& table_id : table_ids) {
+    auto stripped_table_id = xcluster::StripSequencesDataAliasIfPresent(table_id);
+    auto table_info = VERIFY_RESULT(catalog_manager_.FindTableById(stripped_table_id));
+    // A hidden table is still streamable, its tablets are retained by the streams referencing it.
+    auto l = table_info->LockForRead();
+    const bool exists = allow_hidden_table ? l->is_running() : l->visible_to_client();
+    SCHECK_FORMAT(exists, NotFound, "Table $0 does not exist", stripped_table_id);
+  }
 
   auto create_context = std::make_unique<XClusterCreateStreamContextImpl>(catalog_manager_, *this);
 
@@ -599,19 +624,18 @@ Result<std::unique_ptr<XClusterCreateStreamsContext>> XClusterSourceManager::Cre
       automatic_ddl_mode && FLAGS_xcluster_enable_target_applied_filter &&
       FLAGS_xcluster_enable_index_backfill_replication;
 
-  for (const auto& table_id : table_ids) {
-    auto stripped_table_id = xcluster::StripSequencesDataAliasIfPresent(table_id);
-    auto table_info = VERIFY_RESULT(catalog_manager_.FindTableById(stripped_table_id));
-    {
-      // A hidden table is still streamable, its tablets are retained by the streams referencing it.
-      auto l = table_info->LockForRead();
-      const bool exists = allow_hidden_table ? l->is_running() : l->visible_to_client();
-      SCHECK_FORMAT(exists, NotFound, "Table $0 does not exist", stripped_table_id);
-    }
+  // Streams come back in StreamId order. The first table_ids.size() are the table streams, the
+  // rest are the WAL anchor streams, one per table in the same order.
+  create_context->streams_ =
+      catalog_manager_.InitNewXReplStreams(table_ids.size() * (create_wal_anchors ? 2 : 1));
+  for (size_t i = 0; i < create_context->streams_.size(); ++i) {
+    const auto& stream = create_context->streams_[i];
+    const auto& table_id = table_ids[i % table_ids.size()];
+    const bool is_wal_anchor = i >= table_ids.size();
 
-    VLOG(1) << "Creating xcluster streams for table: " << table_id;
+    VLOG(1) << "Creating xcluster stream for table: " << table_id
+            << ", is_wal_anchor: " << is_wal_anchor;
 
-    auto stream = VERIFY_RESULT(catalog_manager_.InitNewXReplStream());
     auto& metadata = stream->mutable_metadata()->mutable_dirty()->pb;
     metadata.add_table_id(table_id);
     metadata.set_transactional(transactional);
@@ -623,7 +647,7 @@ Result<std::unique_ptr<XClusterCreateStreamsContext>> XClusterSourceManager::Cre
     if (eligible_for_use_target_applied_filter) {
       metadata.set_xcluster_use_target_applied_filter(true);
       VLOG(1) << "Stamping xcluster_use_target_applied_filter=true on stream " << stream->StreamId()
-              << " for table " << stripped_table_id;
+              << " for table " << table_id;
     }
 
     if (is_wal_anchor) {
@@ -631,8 +655,6 @@ Result<std::unique_ptr<XClusterCreateStreamsContext>> XClusterSourceManager::Cre
     }
 
     RecordOutboundStream(stream, table_id);
-
-    create_context->streams_.emplace_back(std::move(stream));
   }
 
   return create_context;
@@ -1343,7 +1365,7 @@ Result<xrepl::StreamId> XClusterSourceManager::CreateNewXClusterStreamForTable(
   const auto state = initial_state ? *initial_state : SysCDCStreamEntryPB::ACTIVE;
   auto create_context = VERIFY_RESULT(CreateStreamsInternal(
       {table_id}, state, transactional, epoch, /*automatic_ddl_mode=*/false,
-      /*allow_hidden_table=*/false, /*is_wal_anchor=*/false));
+      /*allow_hidden_table=*/false, /*create_wal_anchors=*/false));
   RSTATUS_DCHECK_EQ(
       create_context->streams_.size(), 1, IllegalState,
       "Unexpected Expected number of streams created");

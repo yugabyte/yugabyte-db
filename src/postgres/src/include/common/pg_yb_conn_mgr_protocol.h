@@ -75,6 +75,16 @@ typedef enum YbParseType
 #define YB_YCM_CLIENT_PORT \
 	YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX "client_port"
 
+/*
+ * YB: Address and port of the YSQL Connection Manager socket that accepted the
+ * logical client, sent the same way as the client's address and port, for
+ * inet_server_addr() and inet_server_port().
+ */
+#define YB_YCM_SERVER_ADDR \
+	YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX "server_addr"
+#define YB_YCM_SERVER_PORT \
+	YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX "server_port"
+
 /* YB: Startup parameter carrying the base64 encoded client certificate */
 #define YB_YCM_CLIENT_CERT \
 	YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX "client_cert"
@@ -86,6 +96,16 @@ typedef enum YbParseType
  */
 #define YB_YCM_SERVER_CERT_HASH \
 	YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX "server_cert_hash"
+
+/*
+ * YB: Marks the end of the reserved startup parameters in the startup packet
+ * and in the auth passthrough 'A' packet. The connection manager writes its
+ * own reserved parameters first, then this marker, then the parameters that
+ * came from the logical client. Postgres rejects any reserved parameter that
+ * appears after the marker, so a logical client can never supply one.
+ */
+#define YB_YCM_INTERNAL_END \
+	YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX "end"
 
 /* YB: Upper bound on the size of a tls-server-end-point hash (SHA-512). */
 #define YB_SERVER_CERT_HASH_MAX_LEN 64

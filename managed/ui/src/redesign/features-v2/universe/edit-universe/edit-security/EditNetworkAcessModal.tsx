@@ -9,7 +9,7 @@ import { useEditUniverseTaskHandler } from '../hooks/useEditUniverseTaskHandler'
 import { getClusterByType, useEditUniverseContext } from '../EditUniverseUtils';
 import { createErrorMessage } from '../../../../../utils/ObjectUtils';
 import {
-  ClusterNetworkingSpecAllOfEnableExposingService,
+  ExposingServiceState,
   ClusterSpecClusterType
 } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import { CloudType } from '@app/redesign/helpers/dtos';
@@ -89,8 +89,8 @@ export const EditNetworkAcessModal = ({ open, onClose }: EditNetworkAcessModalPr
               ...(isKubernetes && {
                 networking_spec: {
                   enable_exposing_service: k8sPublicIPEnabled
-                    ? ClusterNetworkingSpecAllOfEnableExposingService.EXPOSED
-                    : ClusterNetworkingSpecAllOfEnableExposingService.UNEXPOSED
+                    ? ExposingServiceState.EXPOSED
+                    : ExposingServiceState.UNEXPOSED
                 }
               })
             }

@@ -488,6 +488,23 @@ public enum TaskType {
       CustomerTask.TaskType.Delete,
       CustomerTask.TargetType.CustomerConfiguration),
 
+  DeleteStorageConfig(
+      com.yugabyte.yw.commissioner.tasks.DeleteStorageConfig.class,
+      CustomerTask.TaskType.Delete,
+      CustomerTask.TargetType.CustomerConfiguration),
+
+  EditStorageConfig(
+      com.yugabyte.yw.commissioner.tasks.EditStorageConfig.class,
+      CustomerTask.TaskType.Edit,
+      CustomerTask.TargetType.CustomerConfiguration),
+
+  ValidateStorageConfig(
+      com.yugabyte.yw.commissioner.tasks.ValidateStorageConfig.class,
+      ImmutableSet.of(
+          new Pair<>(CustomerTask.TaskType.Create, CustomerTask.TargetType.CustomerConfiguration),
+          new Pair<>(
+              CustomerTask.TaskType.Validate, CustomerTask.TargetType.CustomerConfiguration))),
+
   ResizeNode(
       com.yugabyte.yw.commissioner.tasks.upgrade.ResizeNode.class,
       CustomerTask.TaskType.ResizeNode,
@@ -891,6 +908,9 @@ public enum TaskType {
 
   PushPaExportConfig(com.yugabyte.yw.commissioner.tasks.subtasks.PushPaExportConfig.class),
 
+  RegisterUniverseWithAeon(
+      com.yugabyte.yw.commissioner.tasks.subtasks.RegisterUniverseWithAeon.class),
+
   UnregisterUniverseFromPaCollector(
       com.yugabyte.yw.commissioner.tasks.subtasks.UnregisterUniverseFromPaCollector.class),
 
@@ -951,6 +971,10 @@ public enum TaskType {
   RunExternalScript(com.yugabyte.yw.commissioner.tasks.subtasks.RunExternalScript.class),
 
   RemoveAuthorizedKey(com.yugabyte.yw.commissioner.tasks.subtasks.RemoveAuthorizedKey.class),
+
+  UpdateMetadataSshKeys(com.yugabyte.yw.commissioner.tasks.subtasks.UpdateMetadataSshKeys.class),
+
+  RemoveLaunchSshKey(com.yugabyte.yw.commissioner.tasks.subtasks.RemoveLaunchSshKey.class),
 
   UpdateUniverseAccessKey(
       com.yugabyte.yw.commissioner.tasks.subtasks.UpdateUniverseAccessKey.class),
@@ -1396,6 +1420,8 @@ public enum TaskType {
 
   CheckNodeCommandExecution(
       com.yugabyte.yw.commissioner.tasks.subtasks.CheckNodeCommandExecution.class),
+
+  CheckUniverseKeyInKms(com.yugabyte.yw.commissioner.tasks.subtasks.CheckUniverseKeyInKms.class),
 
   CheckNodeDataDirDiskSpace(
       com.yugabyte.yw.commissioner.tasks.subtasks.CheckNodeDataDirDiskSpace.class),

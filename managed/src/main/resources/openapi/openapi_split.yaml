@@ -22,12 +22,18 @@ servers:
       host_port:
         default: 'localhost:9000'
 tags:
+  - name: Aeon Integration
+    description: Connections to YugabyteDB Anywhere integrations in YugabyteDB Aeon
   - name: Authentication
     description: Authentication operations on YBA
+  - name: Backup Schedule
+    description: Scheduled universe backups
   - name: Backup and Restore
     description: Operations related to universe backup and restore
   - name: Certificate
     description: Certificate management
+  - name: Cloud Resources
+    description: Read-only lookups of cloud networks with the identity of the YBA host
   - name: Continuous Backup
     description: CRUD operations for Continuous YBA Backups
   - name: Customer
@@ -54,6 +60,8 @@ tags:
     description: CRUD operations for external Perf Advisor destinations
   - name: Session
     description: Session management
+  - name: Storage Config
+    description: Backup storage configuration management
   - name: Support Bundle
     description: Support bundle management for universes
   - name: Task

@@ -24,10 +24,6 @@
 #include "tcop/deparse_utility.h"
 #include "utils/memutils.h"
 
-#define EXTENSION_NAME			   "yb_xcluster_ddl_replication"
-#define DDL_QUEUE_TABLE_NAME	   "ddl_queue"
-#define REPLICATED_DDLS_TABLE_NAME "replicated_ddls"
-
 #define INIT_MEM_CONTEXT_AND_SPI_CONNECT(desc) \
 	do \
 	{ \
@@ -98,6 +94,24 @@ extern bool IsTemporaryRule(Oid rule_oid);
  * (also includes temp views, subqueries or CTEs).  False for other commands.
  */
 extern bool CreateTableAsUsesTempRelation(CollectedCommand *cmd);
+
+/*
+ * Whether a CREATE TABLE AS / SELECT INTO creates a temporary table (TEMP,
+ * pg_temp, or a search_path that starts with pg_temp).
+ */
+extern bool CreateTableAsIntoTemp(CreateTableAsStmt *ctas);
+
+/*
+ * Whether a CREATE TABLE AS / SELECT INTO uses bound parameters (PL/pgSQL
+ * variables, SQL function arguments, $n).  Call it before planning, which
+ * would otherwise replace the parameters.
+ *
+ * Only CTAS needs this check: no other DDL resolves parameters when parsed.
+ */
+extern bool CreateTableAsUsesParams(CreateTableAsStmt *ctas);
+
+/* Whether it is CREATE TABLE IF NOT EXISTS ... AS EXECUTE. */
+extern bool CreateTableAsExecutesPrepared(CreateTableAsStmt *ctas);
 
 /* Returns the relation's colocation id or InvalidOid (0) if not colocated. */
 extern Oid	GetColocationIdFromRelation(Relation *rel, bool is_table_rewrite);

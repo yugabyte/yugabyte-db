@@ -776,6 +776,11 @@ void od_system_config_reload(od_system_t *system)
 				listen_config->tls_opts->tls_mode;
 		}
 
+		/* YB */
+		if (listen_config != NULL)
+			server->config->client_login_timeout =
+				listen_config->client_login_timeout;
+
 		if (server->config->tls_opts->tls_mode !=
 		    OD_CONFIG_TLS_DISABLE) {
 			machine_tls_t *tls = od_tls_frontend(server->config);
@@ -850,7 +855,17 @@ static inline void od_system(void *arg)
 			 "failed to bind any listen address");
 		exit(1);
 	}
+#ifdef YB_SUPPORT_FOUND
+	/*
+	 * YB: The sighandler machine is already running, and a reload frees
+	 * rules.storages under rules.mu.
+	 */
+	pthread_mutex_lock(&router->rules.mu);
 	od_rules_storages_watchdogs_run(&instance->logger, &router->rules);
+	pthread_mutex_unlock(&router->rules.mu);
+#else
+	od_rules_storages_watchdogs_run(&instance->logger, &router->rules);
+#endif
 
 	if (instance->config.enable_online_restart_feature) {
 		/* start watchdog coroutine */

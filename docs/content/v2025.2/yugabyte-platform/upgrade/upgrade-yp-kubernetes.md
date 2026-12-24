@@ -33,11 +33,17 @@ If you are upgrading a YugabyteDB Anywhere installation with high availability e
 To install the [YugabyteDB Kubernetes Operator](../../anywhere-automation/yb-kubernetes-operator/) on an existing YugabyteDB Anywhere instance, see [Install Kubernetes Operator](../../anywhere-automation/yb-kubernetes-operator/#install-kubernetes-operator).
 {{< /tip >}}
 
+On x86_64 hosts, review [TA-PLAT-24496](/stable/releases/techadvisories/ta-plat-24496/) and, if necessary, add the workaround to your values file before you upgrade. Without it, YugabyteDB Anywhere operations can fail with `RDSEED persistently failed to produce entropy` errors.
+
 Before running an upgrade, execute the following command to obtain the latest versions of YugabyteDB Anywhere from Helm charts:
 
 ```sh
 helm repo update
 ```
+
+Starting with v2025.2.9.0, the PostgreSQL database bundled with YugabyteDB Anywhere is upgraded from version 14 to version 18. The upgrade runs automatically during the Helm upgrade, using the standard PostgreSQL major version upgrade (`pg_upgrade`) in an init container, and no action is required.
+
+For [OpenShift installations](../../install-yugabyte-platform/install-software/openshift/) that use the `yugaware-openshift` Helm chart, starting with v2025.2.9.1, the bundled PostgreSQL database is upgraded from version 13 to version 18. The migration runs automatically in place during the Helm upgrade, and no action is required.
 
 ## Upgrade using Helm
 

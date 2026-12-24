@@ -40,6 +40,7 @@ export const EditUserTagsModal = ({ open, onClose }: EditUserTagModalProps) => {
   const universeUUID = universeData?.info?.universe_uuid;
   const handleEditUniverseSuccess = useEditUniverseTaskHandler(universeUUID);
   const primaryCluster = getClusterByType(universeData!, ClusterSpecClusterType.PRIMARY);
+  const readReplicaCluster = getClusterByType(universeData!, ClusterSpecClusterType.ASYNC);
   const userTags = transformInstanceTags(primaryCluster?.instance_tags || {});
   // Blank rows are validation errors, so start empty rather than with placeholder rows.
   const defaultValues = { instanceTags: userTags };
@@ -61,17 +62,25 @@ export const EditUserTagsModal = ({ open, onClose }: EditUserTagModalProps) => {
       return;
     }
 
+    const clusters = [
+      {
+        uuid: primaryCluster.uuid,
+        instance_tags: instanceTagsToObject(values?.instanceTags)
+      }
+    ];
+
+    if (readReplicaCluster?.uuid)
+      clusters.push({
+        uuid: readReplicaCluster.uuid,
+        instance_tags: instanceTagsToObject(values?.instanceTags)
+      });
+
     editUniverse.mutate(
       {
         uniUUID: universeUUID,
         data: {
           expected_universe_version: -1,
-          clusters: [
-            {
-              uuid: primaryCluster.uuid,
-              instance_tags: instanceTagsToObject(values?.instanceTags)
-            }
-          ]
+          clusters
         }
       },
       {

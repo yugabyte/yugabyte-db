@@ -12,7 +12,13 @@ menu:
 type: docs
 ---
 
-To manage a cluster, click **Clusters** in the left navigation and open the cluster. The **Cluster Branches** section lists the cluster's branches, and the compute endpoints on each branch.
+To manage a cluster, click **Clusters** in the left navigation, open the cluster, and select the **Branches** tab, which lists the cluster's branches and the compute endpoints on each branch.
+
+To connect to an endpoint, see [Connect](../create-connect/#connect). To monitor the cluster, see [Monitor a cluster](../monitor/).
+
+<!-- Hidden until Backups is released.
+For snapshots and point-in-time recovery, see [Back up and restore](../backups/).
+-->
 
 ## Add a branch
 
@@ -94,7 +100,13 @@ To add an endpoint, do the following:
 
 1. On **Network Access**, copy the access configuration from an existing endpoint in the cluster, or start from scratch. For a public endpoint, enter the **Trusted IP Addresses**.
 
-1. If the wizard shows **DB Credentials**, set and download the credentials.
+1. If the wizard shows **DB Credentials**, download the credentials.
+
+    {{< warning title="Credentials known issue" >}}
+
+An endpoint added to a branch keeps the password from when you [created the cluster](../create-connect/#create-a-serverless-cluster). Ignore the credentials file that you download here; connect using the credentials file you downloaded when you created the cluster.
+
+    {{< /warning >}}
 
 1. Click **Add Endpoint**.
 

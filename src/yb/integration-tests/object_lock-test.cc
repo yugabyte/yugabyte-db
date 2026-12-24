@@ -62,6 +62,7 @@ using namespace std::chrono_literals;
 DECLARE_bool(TEST_check_broadcast_address);
 DECLARE_bool(TEST_tserver_disable_heartbeat);
 DECLARE_bool(TEST_skip_launch_release_request);
+DECLARE_bool(TEST_skip_marking_ysql_leases_lost);
 DECLARE_int32(heartbeat_max_failures_before_backoff);
 DECLARE_int32(retrying_ts_rpc_max_delay_ms);
 DECLARE_int32(retrying_rpc_max_jitter_ms);
@@ -71,6 +72,7 @@ DECLARE_double(TEST_tserver_ysql_lease_refresh_failure_prob);
 DECLARE_bool(enable_load_balancing);
 DECLARE_uint64(object_lock_cleanup_interval_ms);
 DECLARE_bool(TEST_olm_skip_sending_wait_for_probes);
+DECLARE_bool(TEST_pause_obj_lock_acquire_before_persist);
 DECLARE_bool(TEST_pause_obj_lock_release_before_persist);
 DECLARE_bool(TEST_pause_ysql_lease_refresh_after_epoch_update);
 DECLARE_bool(TEST_tserver_enable_ysql_lease_refresh);
@@ -91,6 +93,10 @@ Status BuildLeaseEpochMismatchErrorStatus(uint64_t client_lease_epoch, uint64_t 
 bool StatusContainsMessage(const Status& status, std::string_view s);
 
 bool PGSessionKilledStatus(const Status& status);
+
+// Waits for the PG session of conn to be killed by its tserver, querying table meanwhile.
+Status WaitForPGSessionKilled(
+    pgwrapper::PGConn& conn, std::string_view table, MonoDelta timeout);
 
 bool SameCodeAndMessage(const Status& lhs, const Status& rhs);
 
@@ -271,6 +277,7 @@ class ExternalObjectLockTest : public YBMiniClusterTestBase<ExternalMiniCluster>
   virtual ClusterFlags FlagOverrides() { return ClusterFlags(); }
   virtual int ReplicationFactor() { return 3; }
   virtual size_t NumberOfTabletServers() { return 3; }
+  virtual size_t NumberOfMasters() { return 1; }
   virtual bool WaitForTServersToAcceptYSQL() { return true; }
   virtual bool EnableYsqlConnMgr() { return false; }
   ExternalTabletServer* tablet_server(size_t index);
@@ -521,7 +528,8 @@ Status ReleaseLockGloballyAt(
   controller.set_timeout(rpc_timeout);
   auto req = ReleaseRequestFor<master::ReleaseObjectLocksGlobalRequestPB>(
       session_host_uuid, owner, lease_epoch, clock, apply_after);
-  return proxy->ReleaseObjectLocksGlobal(req, &resp, &controller);
+  RETURN_NOT_OK(proxy->ReleaseObjectLocksGlobal(req, &resp, &controller));
+  return ResponseStatus(resp);
 }
 
 Status ReleaseLockGlobally(
@@ -1166,6 +1174,76 @@ TEST_F(ObjectLockTest, TServerLeaseExpiresBeforeExclusiveLockRequest) {
   auto master_proxy = ASSERT_RESULT(MasterLeaderProxy());
   ASSERT_OK(AcquireLockGlobally(&master_proxy, TSUuid(1), kTxn2, kDatabaseID, kRelationId));
   ASSERT_OK(cluster_->mini_tablet_server(idx_to_take_down)->Start());
+}
+
+// A global lock waiting on a dead tserver must go ahead soon after the master marks the tserver's
+// lease lost, not at the next step of the fan-out task's retry backoff. Between the lease deadline
+// and the master marking the lease lost, the task must not send the tserver more RPCs.
+TEST_F(ObjectLockTest, AcquireSkipsDeadTServerSoonAfterLeaseLoss) {
+  // The test base caps the retry delay at 1s, which would exhaust the 20 attempts before the
+  // lease expires. With the production 60s cap, the fan-out task to the dead tserver starts its
+  // 11th attempt about 16.4s in and, unless capped by the lease, waits another 16.4s after it. The
+  // lease expires in between.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_retrying_ts_rpc_max_delay_ms) = 60 * 1000;
+  const auto kLeaseTTL = MonoDelta::FromSeconds(18);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_master_ysql_operation_lease_ttl_ms) =
+      kLeaseTTL.ToMilliseconds();
+
+  const auto dead_ts_uuid = TSUuid(0);
+  auto* object_lock_info_manager =
+      cluster_->mini_master()->master()->catalog_manager_impl()->object_lock_info_manager();
+  // Isolating TS 0 before it refreshes under the new TTL would lose its lease before the backoff
+  // grows, and the test would pass without the fix.
+  ASSERT_OK(WaitFor(
+      [&] {
+        auto lease_infos = object_lock_info_manager->GetLeaseInfos();
+        auto it = lease_infos.find(dead_ts_uuid);
+        return it != lease_infos.end() &&
+               it->second.time_to_lease_deadline >
+                   MonoDelta::FromMilliseconds(kDefaultMasterYSQLLeaseTTLMilli);
+      },
+      kTimeout, "Waiting for TS 0 to refresh its lease under the new TTL"));
+
+  // Hold the lease as live past its deadline, as a slow cleanup poll would.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_skip_marking_ysql_leases_lost) = true;
+  auto se = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_skip_marking_ysql_leases_lost) = false;
+  });
+  StringWaiterLogSink past_deadline_waiter("Lease deadline passed but the lease isn't marked lost");
+  // Only TS 0 is sent lock RPCs that fail.
+  StringWaiterLogSink rpc_failed_counter("Object Lock RPC failed");
+  // Not Shutdown(): that relinquishes the lease, and the master drops the tserver right away.
+  LOG(INFO) << "Isolating tablet server " << dead_ts_uuid;
+  cluster_->mini_tablet_server(0)->Isolate();
+
+  auto master_proxy = ASSERT_RESULT(MasterLeaderProxy());
+  auto future = AcquireLockGloballyAsync(
+      &master_proxy, TSUuid(1), kTxn1, kDatabaseID, kRelationId, kLeaseEpoch,
+      /* clock */ nullptr, /* deadline */ std::nullopt, 60s * kTimeMultiplier);
+
+  // Without the cap on the retry delay, the task would still be in its 16.4s backoff here.
+  const auto lease_timeout = kLeaseTTL + MonoDelta(10s * kTimeMultiplier);
+  ASSERT_OK(past_deadline_waiter.WaitFor(lease_timeout));
+  const auto rpc_failures_at_deadline = rpc_failed_counter.GetEventCount();
+  // Retries are 1s apart once the deadline has passed.
+  ASSERT_OK(WaitFor(
+      [&] { return past_deadline_waiter.GetEventCount() >= 3; }, kTimeout,
+      "Waiting for more retries past the lease deadline"));
+  ASSERT_EQ(rpc_failed_counter.GetEventCount(), rpc_failures_at_deadline)
+      << "No lock RPC should be sent to TS 0 after its lease deadline";
+  ASSERT_EQ(future.wait_for(0s), std::future_status::timeout)
+      << "TS 0 must not be dropped before its lease is marked lost";
+
+  StringWaiterLogSink lease_lost_waiter("has just lost its lease");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_skip_marking_ysql_leases_lost) = false;
+  ASSERT_OK(lease_lost_waiter.WaitFor(kTimeout));
+  ASSERT_EQ(future.wait_for(5s * kTimeMultiplier), std::future_status::ready)
+      << "The global lock should not wait on the dead tserver once its lease is lost";
+  ASSERT_OK(future.get());
+
+  ASSERT_OK(cluster_->mini_tablet_server(0)->Reconnect());
+  ASSERT_OK(
+      WaitForTabletServersToAcquireYSQLLeases({cluster_->mini_tablet_server(0)}, lease_timeout));
 }
 
 // A tserver that keeps refreshing its lease but fails every release must lose its lease, so that
@@ -2211,8 +2289,15 @@ TEST_F_EX(ObjectLockTest, AcquireAndReleaseDDLLockAcrossMasterFailover, MultiMas
   DumpMasterAndTServerLocks(cluster_.get(), "Before step down");
   LOG(INFO) << "Stepping down from " << leader_master1->ToString();
   ASSERT_OK(cluster_->StepDownMasterLeader());
+  // Graceful step down may be delayed, so the old leader can still report itself as leader.
+  master::MiniMaster* leader_master2 = nullptr;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        leader_master2 = VERIFY_RESULT(cluster_->GetLeaderMiniMaster());
+        return leader_master2 != leader_master1;
+      },
+      kTimeout, "Wait for master leader change"));
   ASSERT_OK(cluster_->WaitForTabletServerCount(num_ts));
-  auto* leader_master2 = ASSERT_RESULT(cluster_->GetLeaderMiniMaster());
   auto master_local_lock_manager2 = leader_master2->master()
                                         ->catalog_manager_impl()
                                         ->object_lock_info_manager()
@@ -2311,18 +2396,7 @@ TEST_F(ExternalObjectLockTestOneTS, TabletServerKillsSessionsWhenItAcquiresNewLe
   ASSERT_OK(WaitForTServerLeaseToExpire(ts_uuid, kTimeout));
   ASSERT_OK(
       cluster_->SetFlag(tablet_server(kTSIdx), kTServerYsqlLeaseRefreshFlagName, "true"));
-  ASSERT_OK(WaitFor(
-      [&conn, kTableName]() -> Result<bool> {
-        auto result = conn.FetchRow<int64_t>(Format("SELECT count(*) from $0", kTableName));
-        if (result.ok()) {
-          return false;
-        }
-        if (PGSessionKilledStatus(result.status())) {
-          return true;
-        }
-        return result.status();
-      },
-      timeout, "Wait for pg session to be killed"));
+  ASSERT_OK(WaitForPGSessionKilled(conn, kTableName, timeout));
   // Once re-acquiring the lease, the tserver should accept new sessions again.
   ASSERT_OK(WaitFor(
       [this, kTSIdx]() -> Result<bool> {
@@ -2342,18 +2416,7 @@ TEST_F(ExternalObjectLockTestOneTS, TabletServerKillsSessionsWhenItsLeaseExpires
   ASSERT_OK(cluster_->SetFlag(tablet_server(kTSIdx), kTServerYsqlLeaseRefreshFlagName, "false"));
   auto cluster_client =
       master::MasterClusterClient(cluster_->GetLeaderMasterProxy<master::MasterClusterProxy>());
-  ASSERT_OK(WaitFor(
-      [&conn, kTableName]() -> Result<bool> {
-        auto result = conn.FetchRow<int64_t>(Format("SELECT count(*) from $0", kTableName));
-        if (result.ok()) {
-          return false;
-        }
-        if (PGSessionKilledStatus(result.status())) {
-          return true;
-        }
-        return result.status();
-      },
-      timeout, "Wait for pg session to be killed"));
+  ASSERT_OK(WaitForPGSessionKilled(conn, kTableName, timeout));
   // At this point we shouldn't be able to start a new session.
   ExternalClusterPGConnectionOptions conn_options;
   conn_options.timeout_secs = 2;
@@ -2368,6 +2431,134 @@ TEST_F(ExternalObjectLockTestOneTS, TabletServerKillsSessionsWhenItsLeaseExpires
         return result.ok();
       },
       timeout, "Wait for tserver to accept new pg sessions"));
+}
+
+// With one master, the tserver's master list can shrink to a new master while the lease refresher
+// still points at the removed one. The refresher must look up the leader again instead of
+// retrying the removed master forever.
+TEST_F(ExternalObjectLockTestOneTS, LeaseRefreshFollowsSingleMasterMove) {
+  constexpr size_t kTSIdx = 0;
+  auto* ts = tablet_server(kTSIdx);
+  const auto ts_uuid = ts->uuid();
+  ASSERT_OK(WaitForTServerLease(ts_uuid, kTimeout));
+
+  // Pausing the refresher keeps its proxy pointed at the original master through the move.
+  ASSERT_OK(cluster_->SetFlag(ts, kTServerYsqlLeaseRefreshFlagName, "false"));
+
+  ExternalMasterPtr old_master(cluster_->master(0));
+  const auto old_master_hp = old_master->bound_rpc_hostport().ToString();
+  auto new_master = ASSERT_RESULT(cluster_->StartShellMaster());
+  const auto new_master_hp = new_master->bound_rpc_hostport().ToString();
+  ASSERT_OK(cluster_->ChangeConfig(new_master, consensus::ADD_SERVER));
+  // The new master can step up only once it is promoted from pre-voter.
+  ASSERT_OK(LoggedWaitFor(
+      [&]() -> Result<bool> {
+        return cluster_->StepDownMasterLeaderAndWaitForNewLeader(new_master->uuid()).ok();
+      },
+      kTimeout * 3, "Move master leadership to the new master"));
+  ASSERT_OK(cluster_->ChangeConfig(old_master, consensus::REMOVE_SERVER));
+  old_master->Shutdown();
+
+  auto ts_proxy = cluster_->GetTServerProxy<tserver::TabletServerServiceProxy>(kTSIdx);
+  ASSERT_OK(LoggedWaitFor(
+      [&]() -> Result<bool> {
+        tserver::GetMasterAddressesRequestPB req;
+        tserver::GetMasterAddressesResponsePB resp;
+        rpc::RpcController rpc;
+        rpc.set_timeout(kTimeout);
+        RETURN_NOT_OK(ts_proxy.GetMasterAddresses(req, &resp, &rpc));
+        const auto& addrs = resp.master_addresses();
+        return addrs.find(new_master_hp) != std::string::npos &&
+               addrs.find(old_master_hp) == std::string::npos;
+      },
+      kTimeout * 3, "Wait for the tserver's master list to shrink to the new master"));
+
+  // A new master leader treats every lease as live for one TTL after loading the catalog. Once the
+  // new leader revokes the lease, only a refresh that reaches it can make the lease live again.
+  ASSERT_OK(WaitForTServerLeaseToExpire(ts_uuid, kTimeout * 3));
+  ASSERT_OK(cluster_->SetFlag(ts, kTServerYsqlLeaseRefreshFlagName, "true"));
+  ASSERT_OK(WaitForTServerLease(ts_uuid, kTimeout));
+}
+
+// Production lease timings, scaled together for sanitizer builds, and an idle-connection timeout
+// long enough that a refresh to a hung master ends in an RPC timeout rather than a NetworkError.
+class ExternalObjectLockTestMasterLeaderHang : public ExternalObjectLockTest {
+ public:
+  static constexpr int kLeaseTtlMs = 30000;
+
+  size_t NumberOfMasters() override { return 3; }
+  ClusterFlags FlagOverrides() override {
+    ClusterFlags flags;
+    flags.master_flags =
+        FlagMap{{"master_ysql_operation_lease_ttl_ms", kLeaseTtlMs * kTimeMultiplier}};
+    flags.tserver_flags = FlagMap{
+        {"ysql_lease_refresher_interval_ms", 1000},
+        {"ysql_lease_refresher_rpc_timeout_ms", 15000 * kTimeMultiplier},
+        {"rpc_connection_timeout_ms", 60000 * kTimeMultiplier}};
+    return flags;
+  }
+};
+
+// A master leader that hangs instead of dying must not cost the tservers their leases: each
+// refresh is bounded by the time left on the lease, and a failed one looks up the new leader.
+TEST_F(ExternalObjectLockTestMasterLeaderHang, LeaseSurvivesMasterLeaderHang) {
+  const auto num_ts = cluster_->num_tablet_servers();
+  for (size_t i = 0; i < num_ts; ++i) {
+    ASSERT_OK(WaitForTServerLease(tablet_server(i)->uuid(), kTimeout));
+  }
+
+  auto get_lease_info = [this](size_t idx) -> Result<tserver::GetYSQLLeaseInfoResponsePB> {
+    auto ts_proxy = tablet_server(idx)->Proxy<tserver::TabletServerServiceProxy>();
+    tserver::GetYSQLLeaseInfoRequestPB req;
+    tserver::GetYSQLLeaseInfoResponsePB resp;
+    rpc::RpcController rpc;
+    rpc.set_timeout(5s);
+    RETURN_NOT_OK(ts_proxy->GetYSQLLeaseInfo(req, &resp, &rpc));
+    RETURN_NOT_OK(ResponseStatus(resp));
+    return resp;
+  };
+  std::vector<uint64_t> initial_epochs;
+  for (size_t i = 0; i < num_ts; ++i) {
+    auto info = ASSERT_RESULT(get_lease_info(i));
+    ASSERT_TRUE(info.is_live());
+    initial_epochs.push_back(info.lease_epoch());
+  }
+
+  // ProcessLeaseUpdate runs only on a successful refresh response, and logs at this level.
+  for (size_t i = 0; i < num_ts; ++i) {
+    ASSERT_OK(cluster_->SetFlag(tablet_server(i), "vmodule", "ysql_lease_manager=2"));
+  }
+
+  auto* old_leader = cluster_->GetLeaderMaster();
+  LOG(INFO) << "Pausing master leader " << old_leader->uuid();
+  ASSERT_OK(old_leader->Pause());
+  ScopedResumeExternalDaemon resume_old_leader(old_leader);
+  const auto lease_ttl = MonoDelta::FromMilliseconds(kLeaseTtlMs * kTimeMultiplier);
+
+  ASSERT_OK(LoggedWaitFor(
+      [&]() -> Result<bool> {
+        auto idx = cluster_->GetLeaderMasterIndex();
+        return idx.ok() && cluster_->master(*idx) != old_leader;
+      },
+      lease_ttl, "Wait for a new master leader"));
+
+  // The paused leader cannot answer and the followers reject refreshes, so from here on a
+  // successful refresh can only have reached the new leader.
+  std::vector<std::unique_ptr<LogWaiter>> refreshed;
+  for (size_t i = 0; i < num_ts; ++i) {
+    refreshed.push_back(std::make_unique<LogWaiter>(tablet_server(i), "ProcessLeaseUpdate"));
+  }
+  for (size_t i = 0; i < num_ts; ++i) {
+    ASSERT_OK_PREPEND(refreshed[i]->WaitFor(lease_ttl), Format("ts $0", i));
+  }
+
+  // A tserver whose lease lapsed asks for a new one and gets a new epoch, so an unchanged epoch
+  // shows the lease was renewed without a gap.
+  for (size_t i = 0; i < num_ts; ++i) {
+    auto info = ASSERT_RESULT(get_lease_info(i));
+    ASSERT_TRUE(info.is_live()) << "ts " << i;
+    ASSERT_EQ(info.lease_epoch(), initial_epochs[i]) << "ts " << i;
+  }
 }
 
 class ExternalObjectLockTestOneTSWithoutLease : public ExternalObjectLockTestOneTS {
@@ -2419,11 +2610,36 @@ TEST_F(ExternalObjectLockTestOneTS, ReleaseBlocksUntilBootstrap) {
 
   auto added_ts = cluster_->tablet_server(1);
   auto added_ts_proxy = cluster_->GetTServerProxy<tserver::TabletServerServiceProxy>(1);
-  auto future = ReleaseLockAtAsync(
-      &added_ts_proxy, ts->uuid(), kTxn1, kLeaseEpoch, /* clock */ nullptr,
-      /* apply_after */ std::nullopt, MonoDelta::FromSeconds(10));
-  ASSERT_OK(LogWaiter(added_ts, "Waiting until object lock manager is bootstrapped")
-                .WaitFor(MonoDelta::FromSeconds(2)));
+  // Register before sending the release, the tserver may log this right away.
+  LogWaiter log_waiter(added_ts, "Waiting until object lock manager is bootstrapped");
+  // The lease refresher starts only after initdb on the new tserver, so the release must outlive
+  // initdb.
+  std::future<Result<tserver::ReleaseObjectLockResponsePB>> future;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        if (!future.valid()) {
+          future = ReleaseLockAtAsync(
+              &added_ts_proxy, ts->uuid(), kTxn1, kLeaseEpoch, /* clock */ nullptr,
+              /* apply_after */ std::nullopt, 60s * kTimeMultiplier);
+        }
+        if (log_waiter.IsEventOccurred()) {
+          return true;
+        }
+        if (future.wait_for(100ms) != std::future_status::ready) {
+          return false;
+        }
+        // The tserver may still be starting up (e.g. the RPC server comes up before the lock
+        // manager is created); resend on such errors.
+        auto result = future.get();
+        SCHECK(!result.ok(), IllegalState, "Release completed before lock manager bootstrap");
+        const auto& s = result.status();
+        if (s.IsNetworkError() || s.IsServiceUnavailable() || s.IsTimedOut() ||
+            (s.IsIllegalState() && s.message().Contains("TSLocalLockManager not found"))) {
+          return false;
+        }
+        return s;
+      },
+      30s * kTimeMultiplier, "Wait for release to block until bootstrap"));
   ASSERT_EQ(future.wait_for(0s), std::future_status::timeout)
       << "Expected release request to block at tserver that has not acquired a lease yet";
 
@@ -2535,6 +2751,62 @@ INSTANTIATE_TEST_CASE_P(
     TestLeaseReacquisitionRace,
     ExternalObjectLockTestLeaseLost,
     ::testing::Values(DisableLeaseMode::DisablePoller, DisableLeaseMode::DisablePollerAndChecker));
+
+// An acquire granted inline by the master leader's local lock manager runs the master's callback,
+// which persists the lock and launches the fanout, on the acquiring thread. A catalog load on that
+// master resets the local lock manager and must not wait for such a callback (#34341). Once the
+// load is done, the paused callback fails its epoch check and the client retries the acquire.
+TEST_F_EX(
+    ObjectLockTest, CatalogLoadDoesNotWaitForInlineAcquireCallback, MultiMasterObjectLockTest) {
+  ASSERT_OK(EnsureClientCreated());
+  auto* leader = ASSERT_RESULT(cluster_->GetLeaderMiniMaster());
+  const auto leader_uuid = leader->permanent_uuid();
+  auto* catalog_manager = leader->master()->catalog_manager_impl();
+  const auto loaded_term = catalog_manager->catalog_loaded_term();
+  auto local_lock_manager =
+      catalog_manager->object_lock_info_manager()->TEST_ts_local_lock_manager();
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_obj_lock_acquire_before_persist) = true;
+  auto unpause = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_obj_lock_acquire_before_persist) = false;
+  });
+  auto ddl_future = AcquireLockGloballyAsync(
+      client_.get(), TSUuid(0), kTxn1, kDatabaseID, kRelationId, kLeaseEpoch, std::nullopt,
+      kTimeout * 5 * kTimeMultiplier);
+  // Nothing conflicts, so the lock is granted inline and the callback pauses before persisting.
+  ASSERT_OK(WaitFor(
+      [&local_lock_manager] { return local_lock_manager->TEST_GrantedLocksSize() > 0; },
+      kTimeout, "wait for the lock to be granted by the master leader"));
+
+  // Move leadership away and back, so that the same master reloads its catalog.
+  std::string other_uuid;
+  for (size_t i = 0; i < cluster_->num_masters(); ++i) {
+    if (cluster_->mini_master(i)->permanent_uuid() != leader_uuid) {
+      other_uuid = cluster_->mini_master(i)->permanent_uuid();
+      break;
+    }
+  }
+  for (const auto& new_leader_uuid : {other_uuid, leader_uuid}) {
+    ASSERT_OK(ResultToStatus(cluster_->StepDownMasterLeader(new_leader_uuid)));
+    ASSERT_OK(LoggedWaitFor(
+        [this, &new_leader_uuid]() -> Result<bool> {
+          auto* master = VERIFY_RESULT(cluster_->GetLeaderMiniMaster());
+          return master->permanent_uuid() == new_leader_uuid;
+        },
+        kTimeout, Format("wait for $0 to become the master leader", new_leader_uuid)));
+  }
+  ASSERT_OK(LoggedWaitFor(
+      [catalog_manager, loaded_term] {
+        return catalog_manager->catalog_loaded_term() > loaded_term;
+      },
+      kTimeout, "wait for the catalog load with the acquire callback still paused"));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_obj_lock_acquire_before_persist) = false;
+  // The client's first attempt has the whole request deadline, so it can't time out and retry on
+  // its own. Succeeding requires the paused callback's epoch-changed error to be retryable.
+  ASSERT_OK(ResolveFutureStatus(ddl_future));
+  ASSERT_OK(ReleaseLockGlobally(client_.get(), TSUuid(0), kTxn1, kLeaseEpoch));
+}
 
 class MultiMasterObjectLockTestWithFailover : public MultiMasterObjectLockTest,
                                               public ::testing::WithParamInterface<bool> {
@@ -2966,6 +3238,24 @@ bool PGSessionKilledStatus(const Status& status) {
                                      StatusContainsMessage(status, shutdown_message));
 }
 
+Status WaitForPGSessionKilled(
+    pgwrapper::PGConn& conn, std::string_view table, MonoDelta timeout) {
+  // Killing the session lags the lease loss; until then the tserver refuses the session's ops.
+  return WaitFor(
+      [&conn, table]() -> Result<bool> {
+        auto result = conn.FetchRow<int64_t>(Format("SELECT count(*) from $0", table));
+        if (result.ok() || StatusContainsMessage(
+                               result.status(), "PG session was created under YSQL lease epoch")) {
+          return false;
+        }
+        if (PGSessionKilledStatus(result.status())) {
+          return true;
+        }
+        return result.status();
+      },
+      timeout, "Wait for pg session to be killed");
+}
+
 bool SameCodeAndMessage(const Status& lhs, const Status& rhs) {
   return lhs.code() == rhs.code() && lhs.message() == rhs.message();
 }
@@ -3011,6 +3301,7 @@ ClusterFlags ExternalObjectLockTest::BaseFlags() {
 
 ExternalMiniClusterOptions ExternalObjectLockTest::MakeExternalMiniClusterOptions() {
   ExternalMiniClusterOptions opts;
+  opts.num_masters = NumberOfMasters();
   opts.num_tablet_servers = NumberOfTabletServers();
   opts.replication_factor = ReplicationFactor();
   opts.enable_ysql = true;
