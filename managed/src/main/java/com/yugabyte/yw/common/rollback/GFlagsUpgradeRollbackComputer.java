@@ -115,8 +115,6 @@ public class GFlagsUpgradeRollbackComputer implements TaskRollbackComputer {
     Cluster beforePrimary = before.getPrimaryCluster();
     rollbackParams.masterGFlags = copyOrEmpty(beforePrimary.userIntent.masterGFlags);
     rollbackParams.tserverGFlags = copyOrEmpty(beforePrimary.userIntent.tserverGFlags);
-    rollbackParams.upgradeOption =
-        rollbackUpgradeOption(failedParams.upgradeOption, universe, before, target);
     if (rollbackParams.upgradeOption == UpgradeOption.NON_RESTART_UPGRADE) {
       requireAddedFlagsRemovableInMemory(universe, before, target);
     }
@@ -127,29 +125,6 @@ public class GFlagsUpgradeRollbackComputer implements TaskRollbackComputer {
         rollbackParams,
         CustomerTask.TaskType.RollbackGFlagsUpgrade,
         false /* setPreviousTaskUUID */);
-  }
-
-  /**
-   * As the failed task, except that emergency_repair_mode can only change in a non-rolling upgrade.
-   */
-  private static UpgradeOption rollbackUpgradeOption(
-      UpgradeOption failedOption,
-      Universe universe,
-      UniverseDefinitionTaskParams before,
-      UniverseDefinitionTaskParams target) {
-    boolean[] changesNonRollingOnlyFlag = {false};
-    forEachNodeFlags(
-        universe,
-        before,
-        target,
-        (serverType, beforeFlags, targetFlags) -> {
-          for (String flag : GFlagsUtil.GFLAGS_ALLOWED_ONLY_IN_NON_ROLLING_UPGRADE) {
-            if (!Objects.equals(beforeFlags.get(flag), targetFlags.get(flag))) {
-              changesNonRollingOnlyFlag[0] = true;
-            }
-          }
-        });
-    return changesNonRollingOnlyFlag[0] ? UpgradeOption.NON_ROLLING_UPGRADE : failedOption;
   }
 
   /**
@@ -170,18 +145,8 @@ public class GFlagsUpgradeRollbackComputer implements TaskRollbackComputer {
                 .computeIfAbsent(serverType, t -> new HashSet<>())
                 .addAll(GFlagsUtil.getDroppedGFlags(targetFlags, beforeFlags)));
     added.forEach(
-        (serverType, flags) -> {
-          try {
-            GFlagsUtil.getInMemoryDefaults(gFlagsValidation, version, serverType, flags);
-          } catch (PlatformServiceException e) {
-            throw new PlatformServiceException(
-                BAD_REQUEST,
-                "Cannot roll back non-restart gflags upgrade: "
-                    + e.getMessage()
-                    + ". Instead, finish it as a rolling upgrade, then remove them with another"
-                    + " one.");
-          }
-        });
+        (serverType, flags) ->
+            GFlagsUtil.getInMemoryDefaults(gFlagsValidation, version, serverType, flags));
   }
 
   /**

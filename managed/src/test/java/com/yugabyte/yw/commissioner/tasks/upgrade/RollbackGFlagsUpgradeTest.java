@@ -302,8 +302,8 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     assertThat(
         e.getMessage(),
         containsString(
-            "TSERVER gflags hidden_flag, num_concurrent_backfills_allowed can't be removed without"
-                + " a restart"));
+            "Cannot remove TSERVER gflags hidden_flag, num_concurrent_backfills_allowed without a"
+                + " restart"));
   }
 
   @Test
@@ -840,26 +840,6 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     assertEquals(Collections.emptySet(), fakeServers.runningWith("master_flag", "m1"));
     assertEquals(FAKE_SERVER_FLAGS, primaryIntent().specificGFlags);
     assertRolledBack();
-  }
-
-  @Test
-  public void testRollbackOfEmergencyRepairModeIsNonRolling() {
-    setPrimaryFlags(BEFORE_FLAGS);
-    GFlagsUpgradeParams params =
-        paramsWithPrimaryFlags(
-            SpecificGFlags.construct(
-                Map.of("master-flag", "m0", "emergency_repair_mode", "true"),
-                Map.of("tserver-flag", "t0")));
-    params.upgradeOption = UpgradeOption.NON_ROLLING_UPGRADE;
-    TaskInfo failed = failUpgrade(params, 1);
-    // Whatever option the failed task has.
-    ObjectNode failedParams = failed.getTaskParams().deepCopy();
-    failedParams.put("upgradeOption", "Rolling");
-    RollbackSubmission submission =
-        computer.compute(new RollbackContext(defaultCustomer, null, failed, failedParams));
-    assertEquals(
-        UpgradeOption.NON_ROLLING_UPGRADE,
-        ((GFlagsUpgradeParams) submission.getParams()).upgradeOption);
   }
 
   @Test

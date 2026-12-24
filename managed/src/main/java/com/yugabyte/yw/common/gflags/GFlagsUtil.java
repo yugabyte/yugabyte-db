@@ -2062,7 +2062,10 @@ public class GFlagsUtil {
     } catch (Exception e) {
       log.error("Failed to read the gflags of version {}", version, e);
       throw new PlatformServiceException(
-          BAD_REQUEST, "Failed to read the default gflag values of version " + version);
+          BAD_REQUEST,
+          "Cannot remove gflags without a restart: failed to read the default gflag values of"
+              + " version "
+              + version);
     }
     Set<String> withoutDefault = new TreeSet<>(gflagNames);
     withoutDefault.removeAll(defaults.keySet());
@@ -2070,7 +2073,8 @@ public class GFlagsUtil {
       throw new PlatformServiceException(
           BAD_REQUEST,
           String.format(
-              "%s gflags %s can't be removed without a restart",
+              "Cannot remove %s gflags %s without a restart. Instead of rolling back, finish the"
+                  + " upgrade as a rolling one, then remove them with another.",
               serverType, String.join(", ", withoutDefault)));
     }
     return defaults;
