@@ -414,6 +414,8 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
                                  help="The recorded root volume, to attach back after a failed "
                                       "swap if an earlier one left the instance with none.")
 
+    # These raise if the disk can't be read. What that means is up to the caller: see _check and
+    # _wait_while.
     def _is_disk_mounted(self, host_info, volume_id, args):
         disk = self.cloud.get_disk(host_info, volume_id, args)
         if disk is not None:
@@ -451,6 +453,20 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
                     return True
         return False
 
+    def _check(self, check, *args):
+        """For the checks that only avoid repeating an operation. One that can't be made must not
+        stop the swap: that would leave the instance with no root over a failed read."""
+        try:
+            return check(*args)
+        except Exception as e:
+            logging.warning("Could not check the root volume: {}".format(e))
+            return False
+
+    def _is_swap_done(self, args, host_info, current_root_volume):
+        """Whether an earlier run already made the replacement the root volume. Azure and OCI
+        replace the root in one call, which is safe to repeat."""
+        return False
+
     def _original_root_volume(self, args, current_root_volume):
         """The volume to attach back as root when the swap fails, or None if unknown."""
         return current_root_volume or getattr(args, "original_root_volume", None)
@@ -459,22 +475,26 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
         """Detaches the replacement if a failed attach still left it on the instance."""
         pass
 
-    def _wait_while(self, check):
-        """Returns whether the check stopped being true in time."""
+    def _wait_while(self, check, *args):
+        """Returns whether the check stopped being true in time. One that can't be made tells
+        nothing, so the wait goes on."""
         for _ in range(SETTLE_POLLS):
-            if not check():
-                return True
+            try:
+                if not check(*args):
+                    return True
+            except Exception as e:
+                logging.warning("Could not check the root volume: {}".format(e))
             time.sleep(SETTLE_POLL_SECONDS)
         return False
 
     def _root_left_after_failed_detach(self, host_info, volume, args):
-        """Whether a root whose detach failed left the instance anyway. The detach request may
-        have gone through before the error, so this waits for one still in flight."""
-        self._wait_while(lambda: self._is_disk_unmounting(host_info, volume, args))
-        if self.cloud.get_disk(host_info, volume, args) is None:
-            # Unknown, so assume it is still attached, as before the detach.
-            return False
-        return not self._is_disk_mounted(host_info, volume, args)
+        """Whether a root whose detach failed left the instance anyway, or still can. The detach
+        request may have gone through before the error, so this waits for one still in flight.
+        A root that can't be told to be attached counts as gone: attaching it back changes nothing
+        if it is attached, but the instance must not be started while its root may be leaving."""
+        root = self._original_root_volume(args, volume)
+        settled = self._wait_while(self._is_disk_unmounting, host_info, root, args)
+        return not settled or not self._check(self._is_disk_mounted, host_info, root, args)
 
     def _mount_with_checks(self, host_info, volume, args, operation_name):
         if self.cloud.name == "azu":
@@ -484,8 +504,10 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
         retry_operation_for_timeout(
             self._mount_root_volume, host_info, volume,
             operation_name=operation_name,
-            precondition_check=lambda: self._is_disk_mounting(host_info, volume, args),
-            postcondition_check=lambda: self._is_disk_mounted(host_info, volume, args)
+            precondition_check=lambda: self._check(
+                self._is_disk_mounting, host_info, volume, args),
+            postcondition_check=lambda: self._check(
+                self._is_disk_mounted, host_info, volume, args)
         )
 
     def _replace_root_volume(self, args, host_info, current_root_volume):
@@ -497,6 +519,11 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
         try:
             logging.info("==> Stopping instance {}".format(id))
             self.cloud.stop_instance(host_info)
+            if self._is_swap_done(args, host_info, current_root_volume):
+                logging.info("==> {} is already the root volume of {}".format(
+                    args.replacement_disk, id))
+                has_root = True
+                return
             # Azure does not require unmounting because replacement is done in one API call.
             if current_root_volume and self.cloud.name != "azu":
                 # From the detach request on, the old root may be gone.
@@ -504,10 +531,10 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
                 retry_operation_for_timeout(
                     self.cloud.unmount_disk, host_info, current_root_volume,
                     operation_name=f"unmounting disk {current_root_volume}",
-                    precondition_check=lambda: self._is_disk_unmounting(
-                        host_info, current_root_volume, args),
-                    postcondition_check=lambda: self._is_disk_unmounted(
-                        host_info, current_root_volume, args)
+                    precondition_check=lambda: self._check(
+                        self._is_disk_unmounting, host_info, current_root_volume, args),
+                    postcondition_check=lambda: self._check(
+                        self._is_disk_unmounted, host_info, current_root_volume, args)
                 )
                 unmounted = True
                 logging.info("==> Root volume {} unmounted from {}".format(
@@ -520,13 +547,8 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
         except Exception as e:
             logging.exception(e)
             if current_root_volume and not unmounted and not has_root:
-                try:
-                    unmounted = self._root_left_after_failed_detach(
-                        host_info, current_root_volume, args)
-                except Exception as check_error:
-                    # Unknown, so assume it is still attached, as before the detach.
-                    logging.exception(check_error)
-                has_root = not unmounted
+                has_root = not self._root_left_after_failed_detach(
+                    host_info, current_root_volume, args)
             if has_root:
                 raise
             old_disk_url = self._original_root_volume(args, current_root_volume)

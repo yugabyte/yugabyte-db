@@ -31,6 +31,7 @@ class GcpReplaceRootVolumeMethod(ReplaceRootVolumeMethod):
     def _mount_root_volume(self, args, volume):
         self.cloud.mount_disk(args, {
             "boot": True,
+            "autoDelete": True,
             "source": volume
         })
 
@@ -51,14 +52,11 @@ class GcpReplaceRootVolumeMethod(ReplaceRootVolumeMethod):
             raise YBOpsRuntimeError("Instance {} not found".format(args.search_pattern))
         return instance
 
-    def _check(self, check):
-        """The swap's checks only avoid repeating an operation, so one that can't be made must not
-        stop it: that would leave the instance with no root over a failed read."""
-        try:
-            return check()
-        except Exception as e:
-            logging.warning("Could not check the root volume: {}".format(e))
-            return False
+    def _is_swap_done(self, args, host_info, current_root_volume):
+        # The earlier run's attach may still be running.
+        return (self._check(self._is_disk_mounted, host_info, args.replacement_disk, args)
+                and self._wait_while(
+                    self._is_disk_mounting, host_info, args.replacement_disk, args))
 
     def _is_operation_running(self, args, operation_type):
         return self.cloud.get_admin().waiter.get_in_progress_operation(
@@ -69,29 +67,22 @@ class GcpReplaceRootVolumeMethod(ReplaceRootVolumeMethod):
     # only the operation on the instance tells that it is still running.
     def _is_disk_mounted(self, host_info, volume_id, args):
         # A disk being detached still shows on the instance, but is about to leave it.
-        return (self._check(
-            lambda: _is_same_disk(self._get_instance(args).get("root_volume"), volume_id))
-            and not self._is_disk_unmounting(host_info, volume_id, args))
+        return (_is_same_disk(self._get_instance(args).get("root_volume"), volume_id)
+                and not self._is_disk_unmounting(host_info, volume_id, args))
 
     def _is_disk_mounting(self, host_info, volume_id, args):
-        return self._check(lambda: self._is_operation_running(args, "attachDisk"))
+        return self._is_operation_running(args, "attachDisk")
 
     def _is_disk_unmounted(self, host_info, volume_id, args):
-        return self._check(
-            lambda: self._get_instance(args).get("root_volume_device_name") != volume_id)
+        return self._get_instance(args).get("root_volume_device_name") != volume_id
 
     def _is_disk_unmounting(self, host_info, volume_id, args):
-        return self._check(lambda: self._is_operation_running(args, "detachDisk"))
-
-    def _root_left_after_failed_detach(self, host_info, volume, args):
-        # One still running after the wait can finish at any time, so the root counts as gone.
-        settled = self._wait_while(lambda: self._is_disk_unmounting(host_info, volume, args))
-        return not settled or self._is_disk_unmounted(host_info, volume, args)
+        return self._is_operation_running(args, "detachDisk")
 
     def _detach_failed_replacement(self, args, host_info):
         # GCP takes one boot disk, so the original root can't go back while the replacement is
         # there, or still being attached.
-        self._wait_while(lambda: self._is_disk_mounting(host_info, args.replacement_disk, args))
+        self._wait_while(self._is_disk_mounting, host_info, args.replacement_disk, args)
         try:
             instance = self._get_instance(args)
         except Exception as e:
@@ -106,7 +97,9 @@ class GcpReplaceRootVolumeMethod(ReplaceRootVolumeMethod):
 
 def _is_same_disk(url, other_url):
     """Disk URLs come both full and as a path from "projects/"."""
-    return bool(url) and url[url.find("projects/"):] == other_url[other_url.find("projects/"):]
+    if not url or "projects/" not in url or "projects/" not in other_url:
+        return bool(url) and url == other_url
+    return url[url.index("projects/"):] == other_url[other_url.index("projects/"):]
 
 
 class GcpCreateInstancesMethod(CreateInstancesMethod):

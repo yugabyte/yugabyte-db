@@ -5,9 +5,11 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, call, patch
 
+from botocore.exceptions import ClientError
+from ybops.cloud.aws.cloud import AwsCloud
 from ybops.cloud.aws.method import AwsReplaceRootVolumeMethod
 from ybops.cloud.azure.method import AzureReplaceRootVolumeMethod
-from ybops.cloud.gcp.method import GcpReplaceRootVolumeMethod
+from ybops.cloud.gcp.method import GcpReplaceRootVolumeMethod, _is_same_disk
 from ybops.common.exceptions import YBOpsRuntimeError
 
 
@@ -192,6 +194,169 @@ class TestReplaceRootVolume(TestCase):
         cloud.mount_disk.assert_not_called()
         cloud.start_instance.assert_called_once()
 
+    def _fail_first_read_after(self, cloud, method_name):
+        """Makes the first get_disk after the first call of the given cloud method fail."""
+        get_disk = cloud.get_disk.side_effect
+        failed = []
+
+        def flaky_get_disk(host_info, volume, args):
+            if getattr(cloud, method_name).called and not failed:
+                failed.append(volume)
+                raise RuntimeError("could not read the volume")
+            return get_disk(host_info, volume, args)
+        cloud.get_disk.side_effect = flaky_get_disk
+        return failed
+
+    @patch("ybops.cloud.common.method.time.sleep")
+    @patch.object(AwsReplaceRootVolumeMethod, "get_server_ports_to_check", return_value=[22])
+    def test_aws_failed_read_does_not_end_the_wait_for_a_detach(self, _, sleep):
+        state = {"vol-old": "attached", "vol-new": "available"}
+
+        def unmount_disk(host_info, volume):
+            state[volume] = "detaching"
+            raise RuntimeError("detach failed")
+        cloud = self._aws_cloud_with_volume_states(state, unmount_disk)
+        failed_reads = self._fail_first_read_after(cloud, "unmount_disk")
+        # Still detaching when the read that failed is repeated.
+        sleep.side_effect = lambda seconds: (
+            state.update({"vol-old": "available"}) if sleep.call_count == 2 else None)
+        started_with = []
+        cloud.start_instance.side_effect = lambda *args: started_with.append(state["vol-old"])
+
+        with self.assertRaisesRegex(RuntimeError, "detach failed"):
+            self._aws_method(cloud)._replace_root_volume(
+                self._swap_args(), {"id": "i-1"}, "vol-old")
+
+        self.assertEqual(failed_reads, ["vol-old"])
+        self.assertEqual(sleep.call_count, 2)
+        cloud.mount_disk.assert_called_once_with({"id": "i-1", "root_device_name": "/dev/sda1"},
+                                                 "vol-old", "/dev/sda1")
+        self.assertEqual(started_with, ["attached"])
+
+    @patch("ybops.cloud.common.method.time.sleep")
+    @patch.object(AwsReplaceRootVolumeMethod, "get_server_ports_to_check", return_value=[22])
+    def test_aws_failed_read_after_a_rejected_detach_still_starts_the_instance(self, _, sleep):
+        state = {"vol-old": "attached", "vol-new": "available"}
+        cloud = self._aws_cloud_with_volume_states(state, RuntimeError("detach rejected"))
+        failed_reads = self._fail_first_read_after(cloud, "unmount_disk")
+
+        with self.assertRaisesRegex(RuntimeError, "detach rejected"):
+            self._aws_method(cloud)._replace_root_volume(
+                self._swap_args(), {"id": "i-1"}, "vol-old")
+
+        self.assertEqual(failed_reads, ["vol-old"])
+        cloud.mount_disk.assert_not_called()
+        cloud.start_instance.assert_called_once()
+
+    @patch("ybops.cloud.common.method.time.sleep")
+    @patch.object(AwsReplaceRootVolumeMethod, "get_server_ports_to_check", return_value=[22])
+    def test_aws_unknown_root_after_a_failed_detach_leaves_the_instance_stopped(self, _, sleep):
+        cloud = MagicMock()
+        cloud.name = "aws"
+        cloud.unmount_disk.side_effect = RuntimeError("detach failed")
+        cloud.mount_disk.side_effect = RuntimeError("volume is in use")
+        cloud.get_disk.side_effect = RuntimeError("could not read the volume")
+
+        with self.assertRaisesRegex(YBOpsRuntimeError, "detach failed.*volume is in use"):
+            self._aws_method(cloud)._replace_root_volume(
+                self._swap_args(), {"id": "i-1"}, "vol-old")
+
+        cloud.start_instance.assert_not_called()
+
+    @patch("ybops.cloud.common.method.time.sleep")
+    @patch.object(AwsReplaceRootVolumeMethod, "get_server_ports_to_check", return_value=[22])
+    def test_aws_failed_read_does_not_end_the_wait_for_an_attach(self, _, sleep):
+        state = {"vol-old": "attached", "vol-new": "available"}
+
+        def unmount_disk(host_info, volume):
+            if state[volume] == "attaching":
+                raise RuntimeError("volume is attaching")
+            state[volume] = "available"
+        cloud = self._aws_cloud_with_volume_states(state, unmount_disk)
+
+        def mount_disk(host_info, volume, label):
+            if volume == "vol-new":
+                state[volume] = "attaching"
+                raise RuntimeError("attach failed")
+            if state["vol-new"] != "available":
+                raise RuntimeError("device {} already in use".format(label))
+            state[volume] = "attached"
+        cloud.mount_disk.side_effect = mount_disk
+        failed_reads = self._fail_first_read_after(cloud, "mount_disk")
+        sleep.side_effect = lambda seconds: state.update({"vol-new": "attached"})
+
+        with self.assertRaisesRegex(RuntimeError, "attach failed"):
+            self._aws_method(cloud)._replace_root_volume(
+                self._swap_args(), {"id": "i-1"}, "vol-old")
+
+        self.assertEqual(failed_reads, ["vol-new"])
+        self.assertEqual(state, {"vol-old": "attached", "vol-new": "available"})
+        cloud.start_instance.assert_called_once()
+
+    @patch("ybops.cloud.common.method.time.sleep")
+    @patch.object(AwsReplaceRootVolumeMethod, "get_server_ports_to_check", return_value=[22])
+    def test_aws_missing_replacement_is_not_waited_for(self, _, sleep):
+        state = {"vol-old": "attached"}
+        cloud = self._aws_cloud_with_volume_states(
+            state, lambda host_info, volume: state.update({volume: "available"}))
+        get_disk = cloud.get_disk.side_effect
+        cloud.get_disk.side_effect = lambda host_info, volume, args: (
+            get_disk(host_info, volume, args) if volume in state else None)
+
+        def mount_disk(host_info, volume, label):
+            if volume not in state:
+                raise RuntimeError("volume not found")
+            state[volume] = "attached"
+        cloud.mount_disk.side_effect = mount_disk
+
+        with self.assertRaisesRegex(RuntimeError, "volume not found"):
+            self._aws_method(cloud)._replace_root_volume(
+                self._swap_args(), {"id": "i-1"}, "vol-old")
+
+        sleep.assert_not_called()
+        self.assertEqual(state, {"vol-old": "attached"})
+        cloud.start_instance.assert_called_once()
+
+    def _retry_finished_aws_swap(self, delete_on_termination):
+        cloud = MagicMock()
+        cloud.name = "aws"
+        cloud.get_disk.return_value = {
+            "State": "in-use",
+            "Attachments": [{"InstanceId": "i-1", "State": "attached",
+                             "DeleteOnTermination": delete_on_termination}]}
+        with patch.object(AwsReplaceRootVolumeMethod, "get_server_ports_to_check",
+                          return_value=[22]):
+            self._aws_method(cloud)._replace_root_volume(
+                self._swap_args(), {"id": "i-1"}, "vol-new")
+        return cloud
+
+    def test_aws_swap_that_is_already_done_only_starts_the_instance(self):
+        cloud = self._retry_finished_aws_swap(delete_on_termination=True)
+
+        cloud.unmount_disk.assert_not_called()
+        cloud.mount_disk.assert_not_called()
+        cloud.start_instance.assert_called_once()
+
+    def test_aws_swap_that_did_not_set_delete_on_termination_is_repeated(self):
+        cloud = self._retry_finished_aws_swap(delete_on_termination=False)
+
+        cloud.unmount_disk.assert_called_once()
+        cloud.start_instance.assert_called_once()
+
+    @patch("ybops.cloud.aws.cloud.boto3.client")
+    def test_aws_get_disk_tells_a_missing_volume_from_one_it_cannot_read(self, client):
+        def error(code):
+            return ClientError({"Error": {"Code": code}}, "DescribeVolumes")
+        cloud = object.__new__(AwsCloud)
+        host_info = {"id": "i-1", "region": "us-west-2"}
+        describe_volumes = client.return_value.describe_volumes
+
+        describe_volumes.side_effect = error("InvalidVolume.NotFound")
+        self.assertIsNone(cloud.get_disk(host_info, "vol-1", None))
+        describe_volumes.side_effect = error("RequestLimitExceeded")
+        with self.assertRaises(ClientError):
+            cloud.get_disk(host_info, "vol-1", None)
+
     @patch.object(AzureReplaceRootVolumeMethod, "get_server_ports_to_check", return_value=[22])
     def test_azure_swap_attaches_the_new_disk_without_detaching(self, _):
         cloud = MagicMock()
@@ -330,6 +495,54 @@ class TestReplaceRootVolume(TestCase):
 
         self.assertIsNone(gcp.swap())
         self.assertEqual(gcp.calls, ["detach yb-n1", "attach new", "start new"])
+        # Part of the attach, as nothing after it runs here.
+        self.assertTrue(gcp.cloud.mount_disk.call_args.args[1]["autoDelete"])
+
+    def test_gcp_failed_status_read_does_not_end_the_wait_for_a_detach(self):
+        gcp = FakeGcpInstance("yb-n1", detach_error=RuntimeError("detach failed"),
+                              running={"detachDisk": 3}, status_read_failures=1)
+
+        self.assertIn("detach failed", str(gcp.swap()))
+        self.assertEqual(gcp.calls, ["detach yb-n1", "detach done", "attach yb-n1",
+                                     "start yb-n1"])
+
+    def test_gcp_failed_status_read_does_not_end_the_wait_for_an_attach(self):
+        gcp = FakeGcpInstance("yb-n1", attach_error=RuntimeError("attach failed"),
+                              running={"attachDisk": 3}, status_read_failures=1)
+
+        self.assertIn("attach failed", str(gcp.swap()))
+        self.assertEqual(gcp.calls, ["detach yb-n1", "attach new", "attach done", "detach new",
+                                     "attach yb-n1", "start yb-n1"])
+
+    def test_gcp_failed_status_read_after_a_rejected_detach_still_starts_the_instance(self):
+        gcp = FakeGcpInstance("yb-n1", detach_error=RuntimeError("detach rejected"),
+                              status_read_failures=1)
+
+        self.assertIn("detach rejected", str(gcp.swap()))
+        self.assertEqual(gcp.calls, ["detach yb-n1", "start yb-n1"])
+
+    def test_gcp_unknown_root_after_a_failed_detach_leaves_the_instance_stopped(self):
+        gcp = FakeGcpInstance("yb-n1", detach_error=RuntimeError("detach failed"),
+                              running={"detachDisk": 3}, check_error=RuntimeError("list failed"))
+
+        self.assertIn("detach failed", str(gcp.swap()))
+        self.assertEqual(gcp.calls, ["detach yb-n1", "attach yb-n1"])
+
+    def test_gcp_swap_that_is_already_done_only_starts_the_instance(self):
+        gcp = FakeGcpInstance("new", attach_error=RuntimeError("attach failed"))
+
+        self.assertIsNone(gcp.swap("projects/p/zones/z/disks/yb-n1"))
+        self.assertEqual(gcp.calls, ["start new"])
+
+    def test_gcp_disk_urls_are_the_same_disk_only_if_the_whole_path_matches(self):
+        path = "projects/p/zones/z/disks/a1"
+
+        self.assertTrue(_is_same_disk(GCP_DISK_URL.format("a1"), path))
+        self.assertFalse(_is_same_disk(GCP_DISK_URL.format("b1"), path))
+        self.assertFalse(_is_same_disk("disks/b1", "disks/a1"))
+        self.assertFalse(_is_same_disk("disks/a1", path))
+        self.assertTrue(_is_same_disk("disks/a1", "disks/a1"))
+        self.assertFalse(_is_same_disk(None, path))
 
     def test_gcp_failed_attach_with_no_root_attaches_the_recorded_root(self):
         gcp = FakeGcpInstance(None, attach_error=RuntimeError("attach failed"))
@@ -350,10 +563,13 @@ GCP_DISK_URL = "https://www.googleapis.com/compute/v1/projects/p/zones/z/disks/{
 class FakeGcpInstance:
     """Instance yb-n1 with one boot slot. The given errors are raised by the first detach and by
     attaching the replacement, disk "new"; the late ones after the change went through. With an
-    operation type in running, that change instead goes through once it was polled that often."""
+    operation type in running, that change instead goes through once it was polled that often.
+    The first status_read_failures reads of the operations after an error can't be made."""
 
     def __init__(self, boot_disk, detach_error=None, late_detach_error=None, attach_error=None,
-                 late_attach_error=None, running=None, check_error=None):
+                 late_attach_error=None, running=None, check_error=None, status_read_failures=0):
+        self.status_read_failures = status_read_failures
+        self.failed = False
         self.running = running or {}
         self.pending = {}
         self.check_error = None
@@ -394,6 +610,9 @@ class FakeGcpInstance:
     def _get_in_progress_operation(self, zone, instance, operation_type):
         if self.check_error:
             raise self.check_error
+        if self.failed and self.status_read_failures:
+            self.status_read_failures -= 1
+            raise RuntimeError("could not list the operations")
         if operation_type not in self.pending:
             return None
         self.running[operation_type] -= 1
@@ -420,6 +639,7 @@ class FakeGcpInstance:
         self.calls.append("detach {}".format(self.boot_disk))
         error, self.detach_error = self.detach_error, None
         if error:
+            self.failed = True
             if "detachDisk" in self.running:
                 self.pending["detachDisk"] = None
             raise error
@@ -436,6 +656,7 @@ class FakeGcpInstance:
         if self.boot_disk:
             raise RuntimeError("Instance already has a boot disk")
         if name == "new" and self.attach_error:
+            self.failed = True
             if "attachDisk" in self.running:
                 self.pending["attachDisk"] = "new"
             raise self.attach_error

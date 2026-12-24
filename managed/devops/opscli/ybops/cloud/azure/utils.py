@@ -580,8 +580,8 @@ class AzureCloudAdmin():
         else:
             vm.pop("plan", None)
         # A failure must reach the caller, which otherwise records a swap that didn't happen. The
-        # disk is kept: a rollback passes the original root here, and a swap that failed late may
-        # have attached it anyway. Unattached replacement disks are deleted by tag later.
+        # disk is kept, as a swap that failed late may have attached it anyway, and a retry uses it
+        # again. Unattached replacement disks are deleted by tag later.
         try:
             res = self.compute_client.virtual_machines.begin_create_or_update(RESOURCE_GROUP,
                                                                               vm_name, vm)

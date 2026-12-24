@@ -614,6 +614,7 @@ class AwsCloud(AbstractCloud):
         waiter.wait(VolumeIds=[vol_id])
 
     def get_disk(self, host_info, vol_id, args):
+        """Returns None only if the volume doesn't exist, and raises if it can't be read."""
         logging.info("Retrieving volume {} from host {}".format(vol_id, host_info['id']))
         ec2 = boto3.client('ec2', region_name=host_info['region'])
         try:
@@ -623,8 +624,10 @@ class AwsCloud(AbstractCloud):
                 logging.warning(f"Volume {vol_id} not found.")
                 return None  # No volume found
             return volumes[0]  # Return full volume details
-        except Exception as e:
-            logging.warning(f"Error fetching AWS disk attachment: {e}")
+        except ClientError as e:
+            if e.response["Error"]["Code"] != "InvalidVolume.NotFound":
+                raise
+            logging.warning(f"Volume {vol_id} not found.")
             return None
 
     def clone_disk(self, args, volume_id, num_disks,
