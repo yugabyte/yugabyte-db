@@ -669,13 +669,14 @@ public class NodeManager extends DevopsBase {
 
   /**
    * The name that createDnsManipulationTask points at the tservers of a provider with a hosted
-   * zone: universeName.customerCode.hostedZoneName. Null for a node that runs no tserver, or when
-   * YBA manages no DNS record for the node's provider.
+   * zone: universeName.customerCode.hostedZoneName. Null for a dedicated master, or when YBA
+   * manages no DNS record for the node's provider. Not isTserver: a node being added back still
+   * has it false when its cert is signed, and the DNS record then takes its IP.
    */
   private static String getUniverseDnsName(Universe universe, NodeDetails node, Provider provider) {
     UserIntent primaryIntent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
     String hostedZoneName = provider.getHostedZoneName();
-    if (!node.isTserver
+    if (node.dedicatedTo == ServerType.MASTER
         || !provider.getCloudCode().isHostedZoneEnabled()
         || StringUtils.isEmpty(provider.getHostedZoneId())
         || StringUtils.isEmpty(hostedZoneName)
@@ -684,9 +685,9 @@ public class NodeManager extends DevopsBase {
     }
     // Route53 gives zone names with a trailing dot, which a host name check would not match.
     return String.format(
-        "%s.%s.%s",
-        primaryIntent.universeName,
-        Customer.get(provider.getCustomerUUID()).getCode(),
+        "%s.%s",
+        DnsManager.getDomainNamePrefix(
+            primaryIntent.universeName, Customer.get(provider.getCustomerUUID()).getCode()),
         StringUtils.removeEnd(hostedZoneName, "."));
   }
 

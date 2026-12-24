@@ -40,6 +40,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -120,6 +121,27 @@ public class NodeManagerTest extends FakeDBApplication {
     assertEquals(Set.of("10.150.0.5", "*.db.example.com"), params.signedLoadBalancerCertNames);
   }
 
+  // AddNodeToUniverse signs the cert of a node it adds back before it sets isTserver again.
+  @Test
+  public void testClientCertAnswersForUniverseDnsNameOnNodeBeingAddedBack() throws Exception {
+    setHostedZone();
+    NodeDetails node = updateNode(n -> n.isTserver = false);
+    Set<String> sans = new HashSet<>();
+    rotateClientCert(false, sans);
+
+    assertEquals(Set.of(node.cloudInfo.private_ip, universeDnsName()), sans);
+  }
+
+  @Test
+  public void testClientCertOfDedicatedMasterHasNoUniverseDnsName() throws Exception {
+    setHostedZone();
+    NodeDetails node = updateNode(n -> n.dedicatedTo = ServerType.MASTER);
+    Set<String> sans = new HashSet<>();
+    rotateClientCert(false, sans);
+
+    assertEquals(Set.of(node.cloudInfo.private_ip), sans);
+  }
+
   @Test
   public void testClientCertWithoutHostedZoneOrLoadBalancerHasOnlyNodeNames() throws Exception {
     NodeDetails node = universe.getUniverseDetails().nodeDetailsSet.iterator().next();
@@ -136,13 +158,21 @@ public class NodeManagerTest extends FakeDBApplication {
     cloudInfo.setOciHostedZoneId("ocid1.dns-zone.test");
     cloudInfo.setOciHostedZoneName("yb.example.com.");
     provider.save();
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u -> u.getUniverseDetails().getPrimaryCluster().userIntent.universeName = "orders");
+  }
+
+  private NodeDetails updateNode(Consumer<NodeDetails> change) {
+    String nodeName = universe.getUniverseDetails().nodeDetailsSet.iterator().next().nodeName;
+    universe =
+        Universe.saveDetails(universe.getUniverseUUID(), u -> change.accept(u.getNode(nodeName)));
+    return universe.getNode(nodeName);
   }
 
   private String universeDnsName() {
-    return String.format(
-        "%s.%s.yb.example.com",
-        universe.getUniverseDetails().getPrimaryCluster().userIntent.universeName,
-        customer.getCode());
+    return "orders." + customer.getCode() + ".yb.example.com";
   }
 
   /** Rotates the client-to-server cert of a tserver with a self-signed CA; adds its SANs. */

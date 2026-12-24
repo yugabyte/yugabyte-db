@@ -5679,8 +5679,8 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       params.providerUUID = providerUUID;
       params.hostedZoneId = hostedZoneId;
       params.domainNamePrefix =
-          String.format(
-              "%s.%s", userIntent.universeName, Customer.get(p.getCustomerUUID()).getCode());
+          DnsManager.getDomainNamePrefix(
+              userIntent.universeName, Customer.get(p.getCustomerUUID()).getCode());
       params.isForceDelete = isForceDelete;
       params.serversToExclude = serversToExclude;
       // Create the task to update DNS entries.
