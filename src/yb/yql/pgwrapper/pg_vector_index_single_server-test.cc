@@ -336,6 +336,10 @@ TEST_P(PgVectorIndexPowerLossTest, CompactAheadOfUnsyncedTruncate) {
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) = 0;
   ASSERT_OK(CompactVectorIndexes());
+  // Otherwise the compaction did not see the truncate and the scenario is not exercised.
+  for (const auto& vector_index : ListVectorIndexes(cluster_.get())) {
+    ASSERT_EQ(ASSERT_RESULT(vector_index->TotalEntries()), 0);
+  }
 
   // Crash: neither the shutdown flush nor the WAL close syncs the WAL.
   DisableFlushOnShutdown(*cluster_, true);

@@ -584,8 +584,9 @@ void PgVectorIndexColocationOnlyTest::TestInPlaceTruncateLateApply(TruncateTestI
 
   // The coordinator sends APPLY again after this time, unless disabled by the test flag. Must be
   // enough to apply the truncate alone.
+  const auto resend_interval = 30s * kTimeMultiplier;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_resend_applying_interval_usec) =
-      5s * kTimeMultiplier / 1us;
+      resend_interval / 1us;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = true;
   ASSERT_OK(InsertRows(conn, 1, kNumRows));
   ASSERT_OK(conn.Execute("SET yb_enable_alter_table_rewrite = false"));
@@ -624,7 +625,7 @@ void PgVectorIndexColocationOnlyTest::TestInPlaceTruncateLateApply(TruncateTestI
   ASSERT_TRUE(ASSERT_RESULT(HasTableTombstone()));
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_apply_committed_transactions) = false;
-  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get(), resend_interval * 2));
 
   ASSERT_OK(InsertRows(conn, 1, kNumRows));
   ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));

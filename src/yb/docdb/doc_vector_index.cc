@@ -447,7 +447,8 @@ class VectorMergeFilter : public vector_index::VectorLSMMergeFilter {
  private:
   struct FilterResult {
     rocksdb::FilterDecision decision;
-    // Also set for the hybrid time of the truncate, which is below MinKeptVectorHybridTime.
+    // Also set for a vector written at the hybrid time of the truncate, e.g. by an AFTER TRUNCATE
+    // trigger, since MinKeptVectorHybridTime is above it.
     bool unknown_write_time = true;
   };
 
