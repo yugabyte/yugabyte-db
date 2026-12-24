@@ -150,6 +150,7 @@ static bool YbIndexReuseIsSafe(Relation irel, Oid heapRelid,
 							   IndexInfo *newIndexInfo, Oid *newClassObjectId,
 							   Node *newWhereClause);
 static bool YbChildIndexesMatch(Relation rootIrel, TupleDesc rootHeapDesc);
+static void YbDropClonedBloomFilterPrefixColumns(IndexStmt *stmt);
 
 /* Defined in publicationcmds.c. */
 extern bool YbIsSimpleRowFilterExpr(Node *node);
@@ -1496,6 +1497,14 @@ DefineIndex(ParseState *pstate,
 
 		YbSyncSplitOptionsAndPresplit(&yb_stmt->split_options, &yb_stmt->options);
 	}
+
+	/*
+	 * YB: YBCCreateTable() has already dropped the option from the key with a
+	 * NOTICE, so drop it here before it is validated or stored.
+	 */
+	if (IsYugaByteEnabled() && stmt->primary && stmt->yb_cloned &&
+		(is_colocated || rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP))
+		YbDropClonedBloomFilterPrefixColumns(unconstify(IndexStmt *, stmt));
 
 	/*
 	 * Parse AM-specific options, convert to text array form, validate.
@@ -6387,4 +6396,21 @@ YbCheckAttachedIndexIsValid(Relation cldidx)
 					RelationGetRelationName(cldidx)),
 			 errdetail("The xCluster target does not have this index."),
 			 errhint("Drop the invalid index first.")));
+}
+
+static void
+YbDropClonedBloomFilterPrefixColumns(IndexStmt *stmt)
+{
+	ListCell   *cell;
+
+	foreach(cell, stmt->options)
+	{
+		DefElem    *def = lfirst_node(DefElem, cell);
+
+		if (def->defnamespace == NULL &&
+			strcmp(def->defname, "yb_bloom_filter_prefix_columns") == 0)
+		{
+			stmt->options = foreach_delete_current(stmt->options, cell);
+		}
+	}
 }

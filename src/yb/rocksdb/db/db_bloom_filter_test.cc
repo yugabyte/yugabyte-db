@@ -596,6 +596,8 @@ class TestFilterPolicy : public FilterPolicy {
 
   FilterType GetFilterType() const override { return wrapped_policy_->GetFilterType(); }
 
+  uint64_t GroupMask() const override { return kDefaultGroupMask; }
+
   const char* Name() const override { return name_.c_str(); }
 
   const KeyTransformer* GetKeyTransformer() const override { return key_transformer_.get(); }
@@ -797,6 +799,8 @@ class WrappedBloom : public FilterPolicy {
   uint32_t GetCounter() { return counter_; }
 
   FilterType GetFilterType() const override { return filter_->GetFilterType(); }
+
+  uint64_t GroupMask() const override { return kDefaultGroupMask; }
 
  private:
   const FilterPolicy* filter_;

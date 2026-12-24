@@ -481,6 +481,34 @@ std::optional<std::pair<size_t, bool>> DocKey::TryGetEncodedSizeAndHashPresent(
   return std::make_pair(decoder.left_input().cdata() - initial_begin, hash_present);
 }
 
+std::optional<size_t> DocKey::TryGetEncodedPrefixSize(Slice slice, size_t num_key_columns) {
+  using Policy = DecodePolicy<false>;
+  DocKeyDecoder decoder(slice);
+  if (!DOCKV_DECODE_VERIFY_RESULT(decoder.DecodeCotableId<false>(/* uuid= */ nullptr))) {
+    DOCKV_DECODE_RETURN_NOT_OK(decoder.DecodeColocationId<false>(/* colocation_id= */ nullptr));
+  }
+  const bool has_hash = DOCKV_DECODE_VERIFY_RESULT(
+      decoder.DecodeHashCode<false>(/* out= */ nullptr, AllowSpecial::kFalse));
+  auto& input = *decoder.mutable_input();
+  size_t num_decoded = 0;
+  if (has_hash) {
+    // HasPrimitiveValue consumes the group's end marker.
+    while (DOCKV_DECODE_VERIFY_RESULT(HasPrimitiveValue<false>(&input, AllowSpecial::kFalse))) {
+      if (++num_decoded > num_key_columns) {
+        return std::nullopt;
+      }
+      DOCKV_DECODE_RETURN_NOT_OK(KeyEntryValue::DecodeKey<false>(&input, /* out= */ nullptr));
+    }
+  }
+  for (; num_decoded < num_key_columns; ++num_decoded) {
+    if (!DOCKV_DECODE_VERIFY_RESULT(HasPrimitiveValue<false>(&input, AllowSpecial::kFalse))) {
+      return std::nullopt;
+    }
+    DOCKV_DECODE_RETURN_NOT_OK(KeyEntryValue::DecodeKey<false>(&input, /* out= */ nullptr));
+  }
+  return decoder.ConsumedSizeFrom(slice.data());
+}
+
 Result<std::optional<size_t>> DocKey::EncodedHashGroupAndRangeComponentsSize(
     Slice slice, size_t num_components) {
   const auto* begin = slice.data();
@@ -499,6 +527,97 @@ Result<std::optional<size_t>> DocKey::EncodedHashGroupAndRangeComponentsSize(
     RETURN_NOT_OK(KeyEntryValue::DecodeKey(&slice, /* out= */ nullptr));
   }
   return slice.data() - begin;
+}
+
+namespace {
+
+bool StartsWithSpecial(Slice input) {
+  return !input.empty() && IsSpecialKeyEntryType(static_cast<KeyEntryType>(input[0]));
+}
+
+// Decodes the cotable or colocation id, if any. Returns false if the key has a special value
+// instead of the id or right after it.
+Result<bool> DecodeTableIdBeforeKeyColumns(DocKeyDecoder* decoder) {
+  if (StartsWithSpecial(decoder->left_input())) {
+    return false;
+  }
+  if (!VERIFY_RESULT(decoder->DecodeCotableId())) {
+    RETURN_NOT_OK(decoder->DecodeColocationId());
+  }
+  return !StartsWithSpecial(decoder->left_input());
+}
+
+struct SharedGroupComponents {
+  size_t count = 0;
+  // Whether both keys ended the group right after these components. The end markers are consumed.
+  bool both_ended = false;
+};
+
+// Counts the leading components of the current group that are equal in both keys. Stops at the
+// first special value.
+Result<SharedGroupComponents> DecodeSharedGroupComponents(
+    DocKeyDecoder* lower_decoder, DocKeyDecoder* upper_decoder) {
+  auto& lower_input = *lower_decoder->mutable_input();
+  auto& upper_input = *upper_decoder->mutable_input();
+  SharedGroupComponents result;
+  while (!lower_input.empty() && !upper_input.empty() &&
+         !StartsWithSpecial(lower_input) && !StartsWithSpecial(upper_input)) {
+    const bool lower_ended = lower_input[0] == KeyEntryTypeAsChar::kGroupEnd;
+    const bool upper_ended = upper_input[0] == KeyEntryTypeAsChar::kGroupEnd;
+    if (lower_ended || upper_ended) {
+      if (lower_ended && upper_ended) {
+        lower_input.consume_byte();
+        upper_input.consume_byte();
+        result.both_ended = true;
+      }
+      break;
+    }
+    const auto* lower_start = lower_input.data();
+    const auto* upper_start = upper_input.data();
+    RETURN_NOT_OK(lower_decoder->DecodeKeyEntryValue());
+    RETURN_NOT_OK(upper_decoder->DecodeKeyEntryValue());
+    if (Slice(lower_start, lower_input.data()) != Slice(upper_start, upper_input.data())) {
+      break;
+    }
+    ++result.count;
+  }
+  return result;
+}
+
+} // namespace
+
+Result<size_t> DocKey::NumSharedLeadingKeyColumns(Slice lower, Slice upper) {
+  DocKeyDecoder lower_decoder(lower);
+  DocKeyDecoder upper_decoder(upper);
+  // An unbounded scan can have kLowest or kHighest instead of any part of the key.
+  for (auto* decoder : {&lower_decoder, &upper_decoder}) {
+    if (!VERIFY_RESULT(DecodeTableIdBeforeKeyColumns(decoder))) {
+      return 0;
+    }
+  }
+  uint16_t lower_hash = 0, upper_hash = 0;
+  const bool lower_has_hash = VERIFY_RESULT(lower_decoder.DecodeHashCode(&lower_hash));
+  const bool upper_has_hash = VERIFY_RESULT(upper_decoder.DecodeHashCode(&upper_hash));
+  if (lower_has_hash != upper_has_hash || lower_hash != upper_hash) {
+    return 0;
+  }
+  size_t num_hash_columns = 0;
+  if (lower_has_hash) {
+    const auto hash_group = VERIFY_RESULT(
+        DecodeSharedGroupComponents(&lower_decoder, &upper_decoder));
+    if (!hash_group.both_ended) {
+      return hash_group.count;
+    }
+    num_hash_columns = hash_group.count;
+  }
+  const auto range_group = VERIFY_RESULT(
+      DecodeSharedGroupComponents(&lower_decoder, &upper_decoder));
+  return num_hash_columns + range_group.count;
+}
+
+size_t KeyColumnsToDocKeyComponents(size_t num_key_columns, size_t num_hash_key_columns) {
+  // The hash code is the first component of a DocKey with hash columns.
+  return num_key_columns + (num_hash_key_columns && num_key_columns ? 1 : 0);
 }
 
 Result<size_t> DocKey::EncodedHashGroupAndRangeComponentsSizeStrict(

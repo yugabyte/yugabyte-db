@@ -13,7 +13,11 @@
 
 #pragma once
 
+#include <functional>
+#include <optional>
+
 #include "yb/docdb/bounded_rocksdb_iterator.h"
+#include "yb/docdb/docdb_filter_policy.h"
 #include "yb/docdb/docdb_fwd.h"
 #include "yb/docdb/docdb_types.h"
 
@@ -39,37 +43,117 @@ dockv::KeyBytes AppendDocHt(Slice key, const DocHybridTime& doc_ht);
 
 YB_DEFINE_ENUM(BloomFilterMode, (kInactive)(kFixed)(kVariable));
 
+// Returns the groups whose bloom filters are enabled for a new iterator over the table:
+// - only kUpToV3 if the table doesn't use DocKeyPrefixFilter.<k> (see PrefixFilterColumns()) or
+//   ysql_yb_enable_prefix_columns_bloom_filter is off;
+// - both groups otherwise.
+// The flag can change at runtime, so call it once per iterator and use the same result for the
+// iterator's user keys for bloom filter.
+BloomFilterPolicyGroups GetEnabledBloomFilterPolicyGroups(
+    TableType table_type, bool colocated, const Schema& schema);
+
+// User key for checking bloom filters, safe for all of them. See ReadOptions::user_key_for_filter
+// for which keys a read can use.
+class UserKeyForFilter {
+ public:
+  // An empty key, which doesn't exclude any SST files.
+  UserKeyForFilter() = default;
+
+  // For reading a single DocKey: user_key is its full encoding, without the hybrid time, and can
+  // have subkeys after it. If all records the iterator needs have this DocKey, the key is safe for
+  // all bloom filters, because they also have the same bloom filter key as user_key.
+  static UserKeyForFilter WholeKey(Slice user_key);
+
+  // For a scan: the prefix of user_key with its first num_key_columns key columns. If all records
+  // the iterator needs have the same values in these columns, the key is safe for all bloom
+  // filters. Fails if num_key_columns is 0, if user_key doesn't have all of these columns, or if
+  // the prefix would only include a part of the hash columns.
+  static Result<UserKeyForFilter> Prefix(Slice user_key, size_t num_key_columns);
+
+  Slice AsSlice() const { return user_key_; }
+
+ private:
+  explicit UserKeyForFilter(Slice user_key) : user_key_(user_key) {}
+
+  Slice user_key_;
+};
+
+// User key that is only safe for bloom filters of BloomFilterPolicyGroup::kUpToV3: the columns
+// after the ones they use can differ between the records the iterator needs, and
+// DocKeyPrefixFilter.<k> can use those too. It is a separate type, so it can't reach an iterator
+// that checks other bloom filters, except through UpdateFilterKey(), which checks it at runtime.
+class UserKeyForUpToV3Filter {
+ public:
+  explicit UserKeyForUpToV3Filter(Slice user_key) : user_key_(user_key) {}
+
+  Slice AsSlice() const { return user_key_; }
+
+ private:
+  Slice user_key_;
+};
+
+// Whether read_options were set up for an iterator that checks all bloom filters.
+bool ChecksAllFilters(const rocksdb::ReadOptions& read_options);
+
 class BloomFilterOptions {
  public:
-  static BloomFilterOptions Inactive() {
-    return BloomFilterOptions(BloomFilterMode::kInactive);
+  static BloomFilterOptions Inactive(
+      BloomFilterPolicyGroups policy_groups = BloomFilterPolicyGroup::kUpToV3) {
+    return BloomFilterOptions(BloomFilterMode::kInactive, Slice(), policy_groups);
   }
 
-  static BloomFilterOptions Variable() {
-    return BloomFilterOptions(BloomFilterMode::kVariable);
+  // The default policy_groups is safe for code that doesn't pass it. up_front_key should be the
+  // same for all rows the read can return, because SST files it excludes are never read.
+  static BloomFilterOptions Variable(
+      BloomFilterPolicyGroups policy_groups = BloomFilterPolicyGroup::kUpToV3,
+      const UserKeyForFilter& up_front_key = UserKeyForFilter()) {
+    return BloomFilterOptions(BloomFilterMode::kVariable, up_front_key.AsSlice(), policy_groups);
   }
 
-  static BloomFilterOptions Fixed(Slice key) {
-    return BloomFilterOptions(BloomFilterMode::kFixed, key);
+  static BloomFilterOptions Fixed(
+      const UserKeyForFilter& key, BloomFilterPolicyGroups policy_groups) {
+    return BloomFilterOptions(BloomFilterMode::kFixed, key.AsSlice(), policy_groups);
   }
 
+  static BloomFilterOptions Fixed(const UserKeyForUpToV3Filter& key) {
+    return BloomFilterOptions(
+        BloomFilterMode::kFixed, key.AsSlice(), BloomFilterPolicyGroup::kUpToV3);
+  }
+
+  // allow_variable is only set for a batched fetch by ybctid, so that we check the key of each row.
   static Result<BloomFilterOptions> Make(
-      const DocReadContext& doc_read_context, Slice lower, Slice upper, bool allow_variable);
+      const DocReadContext& doc_read_context, Slice lower, Slice upper, bool allow_variable,
+      BloomFilterPolicyGroups policy_groups);
+
+  // Same as Make(), but the caller has already counted the leading key columns that both bounds
+  // share (see DocKey::NumSharedLeadingKeyColumns()). policy_groups should have kPrefixColumns.
+  static Result<BloomFilterOptions> MakeForSharedColumns(
+      const Schema& schema, Slice lower, size_t num_shared_key_columns, bool allow_variable,
+      BloomFilterPolicyGroups policy_groups);
+
+  BloomFilterPolicyGroups policy_groups() const {
+    return policy_groups_;
+  }
 
   BloomFilterMode mode() const {
     return mode_;
   }
 
-  Slice key() const {
-    return key_;
+  // The fixed-mode key, or the variable mode's up-front key.
+  Slice user_key_for_filter() const {
+    return user_key_for_filter_;
   }
 
  private:
-  explicit BloomFilterOptions(BloomFilterMode mode, Slice key = Slice()) : mode_(mode), key_(key) {
+  // Private, so the functions above make sure that user_key_for_filter is safe for policy_groups.
+  BloomFilterOptions(
+      BloomFilterMode mode, Slice user_key_for_filter, BloomFilterPolicyGroups policy_groups)
+      : mode_(mode), user_key_for_filter_(user_key_for_filter), policy_groups_(policy_groups) {
   }
 
   BloomFilterMode mode_;
-  Slice key_;
+  Slice user_key_for_filter_;
+  BloomFilterPolicyGroups policy_groups_;
 };
 
 // It is only allowed to use bloom filters on scans within the same hashed components of the key,
@@ -155,6 +239,16 @@ void InitRocksDBBaseOptions(
 std::shared_ptr<rocksdb::TableFactory> CreateRocksDBTableFactory(
     const tablet::TabletOptions& tablet_options, StorageDbType db_type, rocksdb::Logger* info_log,
     rocksdb::BlockBasedTableOptions table_options = rocksdb::BlockBasedTableOptions());
+
+// Called for each new SST file, so schema changes apply without reopening the DB.
+using PrefixFilterColumnsProvider = std::function<std::optional<size_t>()>;
+
+// Unlike CreateRocksDBTableFactory(), chooses the bloom filter of each new SST file based on the
+// table's value and the preview flag.
+std::shared_ptr<rocksdb::TableFactory> CreateTabletRegularDBTableFactory(
+    const tablet::TabletOptions& tablet_options, rocksdb::Logger* info_log,
+    rocksdb::BlockBasedTableOptions table_options,
+    PrefixFilterColumnsProvider prefix_filter_columns);
 
 // Base options plus log prefix and statistics, with options->table_factory left at the RocksDB
 // default. Only for callers that cannot name the DB type: DestroyDB over both DBs, or a tool given

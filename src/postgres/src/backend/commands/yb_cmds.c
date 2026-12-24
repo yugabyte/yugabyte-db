@@ -570,6 +570,103 @@ CreateTableHandleSplitOptions(YbcPgStatement handle, TupleDesc desc,
 }
 
 /*
+ * An option with a namespace, such as toast.yb_bloom_filter_prefix_columns, is
+ * another option.
+ */
+static DefElem *
+YbFindBloomFilterPrefixColumns(List *options)
+{
+	ListCell   *cell;
+
+	foreach(cell, options)
+	{
+		DefElem    *def = lfirst_node(DefElem, cell);
+
+		if (def->defnamespace == NULL &&
+			strcmp(def->defname, "yb_bloom_filter_prefix_columns") == 0)
+			return def;
+	}
+	return NULL;
+}
+
+/*
+ * Only accepts positive numbers in plain decimal digits, returns 0 for any
+ * other text.
+ */
+static int
+YbParseBloomFilterPrefixColumns(DefElem *def)
+{
+	const char *text;
+	int64		value = 0;
+	size_t		len;
+
+	if (def->arg == NULL)
+		return 0;
+	text = defGetString(def);
+	len = strlen(text);
+	if (len == 0 || len > 10 || text[0] == '0')
+		return 0;
+	for (const char *p = text; *p; ++p)
+	{
+		if (*p < '0' || *p > '9')
+			return 0;
+		value = value * 10 + (*p - '0');
+	}
+	return value > PG_INT32_MAX ? 0 : (int) value;
+}
+
+/*
+ * Returns the value to send to DocDB.  A bloom filter can't cover only a part
+ * of the hash columns, so the value is at least their number.
+ */
+static int
+YbCheckBloomFilterPrefixColumns(DefElem *def, Constraint *primary_key)
+{
+	int			num_key_columns = 0;
+	int			num_hash_columns = 0;
+	int			min_value;
+	int			value;
+	ListCell   *cell;
+
+	foreach(cell, primary_key->yb_index_params)
+	{
+		IndexElem  *index_elem = lfirst_node(IndexElem, cell);
+
+		if (YbSortOrdering(index_elem->ordering, false /* colocated */ ,
+						   false /* is_tablegroup */ ,
+						   cell == list_head(primary_key->yb_index_params)) ==
+			SORTBY_HASH)
+			++num_hash_columns;
+		++num_key_columns;
+	}
+
+	min_value = Max(num_hash_columns, 1);
+	value = YbParseBloomFilterPrefixColumns(def);
+	if (value < min_value || value > num_key_columns)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("invalid value for storage parameter "
+						"yb_bloom_filter_prefix_columns: \"%s\"",
+						def->arg ? defGetString(def) : ""),
+				 min_value == num_key_columns ?
+				 errdetail("The only valid value is %d.", min_value) :
+				 errdetail("Valid values are %d to %d.", min_value,
+						   num_key_columns)));
+	return value;
+}
+
+static void
+YbDropBloomFilterPrefixColumns(Constraint *primary_key, DefElem *def,
+							   const char *table_name)
+{
+	primary_key->options = list_delete_ptr(primary_key->options, def);
+	ereport(NOTICE,
+			(errmsg("storage parameter yb_bloom_filter_prefix_columns of the "
+					"primary key is not copied to table \"%s\", which does "
+					"not support it", table_name)));
+}
+
+/*
  * The DocDB table is created using the relfileNodeId OID. The relationId is
  * sent to DocDB to be stored as the pg table id.
  * During table rewrite, oldRelfileNodeId is used to construct the old
@@ -589,11 +686,52 @@ YBCCreateTable(CreateStmt *stmt, char *tableName, char relkind, TupleDesc desc,
 			   Oid oldRelfileNodeId, bool isTruncate)
 {
 	bool		is_internal_rewrite = oldRelfileNodeId != InvalidOid;
+	ListCell   *listptr;
+	int			prefix_columns = 0;
 
 	if (relkind != RELKIND_RELATION && relkind != RELKIND_PARTITIONED_TABLE &&
 		relkind != RELKIND_MATVIEW)
 	{
 		return;
+	}
+
+	/*
+	 * Check before the early return for temporary tables, so a rejected
+	 * statement leaves nothing.  Rewrites, TRUNCATE and clones also get here,
+	 * so a wrong value fails loudly.
+	 */
+	if (!IsBinaryUpgrade)
+	{
+		foreach(listptr, stmt->constraints)
+		{
+			Constraint *constraint = lfirst(listptr);
+			DefElem    *def;
+
+			if (constraint->contype != CONSTR_PRIMARY)
+				continue;
+			def = YbFindBloomFilterPrefixColumns(constraint->options);
+			if (def == NULL)
+				continue;
+			if (stmt->relation->relpersistence == RELPERSISTENCE_TEMP)
+			{
+				if (constraint->yb_cloned)
+					YbDropBloomFilterPrefixColumns(constraint, def,
+												   stmt->relation->relname);
+				else
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("storage parameter "
+									"yb_bloom_filter_prefix_columns is not "
+									"supported on temporary tables")));
+			}
+			else if (stmt->partspec != NULL)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("storage parameter "
+								"yb_bloom_filter_prefix_columns is not "
+								"supported on a partitioned table's primary "
+								"key")));
+		}
 	}
 
 	if (stmt->relation->relpersistence == RELPERSISTENCE_TEMP)
@@ -604,7 +742,6 @@ YBCCreateTable(CreateStmt *stmt, char *tableName, char relkind, TupleDesc desc,
 	YbMaybeDisableSkipIntentsForCDCSDK(MyDatabaseId);
 
 	YbcPgStatement handle = NULL;
-	ListCell   *listptr;
 	bool		is_shared_relation = tablespaceId == GLOBALTABLESPACE_OID;
 	Oid			databaseId =
 		YBCGetDatabaseOidFromShared(is_shared_relation,
@@ -752,6 +889,39 @@ YBCCreateTable(CreateStmt *stmt, char *tableName, char relkind, TupleDesc desc,
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
 				 errmsg("cannot set colocation_id for non-colocated table")));
+
+	/*
+	 * Check before the implicit tablegroup is created, so a rejected statement
+	 * leaves none.
+	 */
+	DefElem    *prefix_columns_def =
+		primary_key ? YbFindBloomFilterPrefixColumns(primary_key->options) : NULL;
+
+	if (prefix_columns_def && IsBinaryUpgrade)
+	{
+		/* Kept unchecked; text that isn't a positive number sends none. */
+		prefix_columns = YbParseBloomFilterPrefixColumns(prefix_columns_def);
+		if (prefix_columns == 0)
+			ereport(WARNING,
+					(errmsg("storage parameter yb_bloom_filter_prefix_columns of "
+							"table \"%s\" is not a positive number, so its "
+							"tablets get none", stmt->relation->relname)));
+	}
+	else if (prefix_columns_def &&
+			 (is_colocated_via_database || OidIsValid(tablegroupId)))
+	{
+		if (primary_key->yb_cloned)
+			YbDropBloomFilterPrefixColumns(primary_key, prefix_columns_def,
+										   stmt->relation->relname);
+		else
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("colocated relations do not support storage "
+							"parameter yb_bloom_filter_prefix_columns")));
+	}
+	else if (prefix_columns_def)
+		prefix_columns = YbCheckBloomFilterPrefixColumns(prefix_columns_def,
+														 primary_key);
 
 	/*
 	 * Lazily create an underlying tablegroup in a colocated database if needed.
@@ -905,6 +1075,11 @@ YBCCreateTable(CreateStmt *stmt, char *tableName, char relkind, TupleDesc desc,
 
 	CreateTableAddColumns(handle, desc, primary_key, is_colocated_via_database,
 						  is_tablegroup);
+
+	/* The number checked above is the one DocDB gets. */
+	if (prefix_columns > 0)
+		HandleYBStatus(YBCPgCreateTableSetBloomFilterPrefixColumns(handle,
+																   prefix_columns));
 
 	if (stmt->partspec != NULL)
 	{

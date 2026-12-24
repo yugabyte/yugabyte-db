@@ -54,11 +54,20 @@ void AppendTarget(KeyBytes& value, Slice target) {
   value.AppendRawBytes(target);
 }
 
-bool BloomFilterAllowed(size_t num_options, const ScanOptions& options) {
-  if (options.size() < num_options) {
+// `options` has an entry for each DocKey component, with the values and ranges of this component
+// that the query's conditions allow. Components after the last one with a condition can be
+// missing.
+//
+// Returns whether each scan target has a bloom filter key that covers the first
+// `num_dockey_components` DocKey components (counted as in Schema::num_dockey_components()). For
+// that, `options` should have an entry with only single values for each of these components. With a
+// range for one of them, rows of the same scan target could have different values there, so
+// different bloom filter keys.
+bool BloomFilterAllowed(size_t num_dockey_components, const ScanOptions& options) {
+  if (options.size() < num_dockey_components) {
     return false;
   }
-  for (size_t i = 0; i != num_options; ++i) {
+  for (size_t i = 0; i != num_dockey_components; ++i) {
     if (std::ranges::any_of(options[i], [](const auto& option) { return !option.Fixed(); })) {
       return false;
     }
@@ -388,12 +397,45 @@ HybridScanChoices::HybridScanChoices(
   }
 }
 
-Status HybridScanChoices::Init(const DocReadContext& doc_read_context) {
-  num_bloom_filter_cols_ = doc_read_context.NumColumnsUsedByBloomFilterKey();
-  bloom_filter_options_ = VERIFY_RESULT(BloomFilterOptions::Make(
-      doc_read_context, lower_doc_key_, upper_doc_key_,
-      FLAGS_enable_scan_choices_variable_bloom_filter && is_forward_scan_ &&
-          BloomFilterAllowed(num_bloom_filter_cols_, scan_options_)));
+Status HybridScanChoices::Init(
+    const DocReadContext& doc_read_context, BloomFilterPolicyGroups bloom_filter_policy_groups) {
+  if (bloom_filter_policy_groups == BloomFilterPolicyGroup::kUpToV3) {
+    // Same code as before DocKeyPrefixFilter.<k>, so turning the flag off restores the old
+    // behavior.
+    num_bloom_filter_components_ = doc_read_context.NumColumnsUsedByBloomFilterKey();
+    bloom_filter_options_ = VERIFY_RESULT(BloomFilterOptions::Make(
+        doc_read_context, lower_doc_key_, upper_doc_key_,
+        FLAGS_enable_scan_choices_variable_bloom_filter && is_forward_scan_ &&
+            BloomFilterAllowed(num_bloom_filter_components_, scan_options_),
+        bloom_filter_policy_groups));
+    return Status::OK();
+  }
+  return InitBloomFilter(doc_read_context.schema(), bloom_filter_policy_groups);
+}
+
+Status HybridScanChoices::InitBloomFilter(
+    const Schema& schema, BloomFilterPolicyGroups bloom_filter_policy_groups) {
+  const bool can_use_variable_mode =
+      FLAGS_enable_scan_choices_variable_bloom_filter && is_forward_scan_;
+  // The number of leading key columns that have the same value in both bounds.
+  const auto shared = VERIFY_RESULT(dockv::DocKey::NumSharedLeadingKeyColumns(
+      lower_doc_key_.AsSlice(), upper_doc_key_.AsSlice()));
+  // A column that is only fixed by the bounds has a whole-range option, which would end the bloom
+  // filter key before it. Replace it with a one-point option.
+  if (can_use_variable_mode && shared > 0 && shared >= num_hash_cols_) {
+    RETURN_NOT_OK(FixBoundColumns(dockv::KeyColumnsToDocKeyComponents(shared, num_hash_cols_)));
+  }
+  // With fewer key columns, we couldn't check any bloom filter.
+  const auto min_key_columns = MaxKeyColumnsForUpToV3Filters(num_hash_cols_);
+  // We use all key columns that we can, because each SST file's bloom filter cuts the key itself.
+  bloom_filter_key_columns_ = NumKeyColumnsForVariableMode(min_key_columns);
+  num_bloom_filter_components_ =
+      dockv::KeyColumnsToDocKeyComponents(bloom_filter_key_columns_, num_hash_cols_);
+  // In variable mode, SST files excluded by the columns that the bounds share are skipped, so we
+  // don't check them for each combination.
+  bloom_filter_options_ = VERIFY_RESULT(BloomFilterOptions::MakeForSharedColumns(
+      schema, lower_doc_key_.AsSlice(), shared,
+      can_use_variable_mode && bloom_filter_key_columns_ > shared, bloom_filter_policy_groups));
   VLOG_WITH_FUNC(3)
       << "lower: " << DocKey::DebugSliceToString(lower_doc_key_)
       << ", upper: " << DocKey::DebugSliceToString(upper_doc_key_)
@@ -402,6 +444,16 @@ Status HybridScanChoices::Init(const DocReadContext& doc_read_context) {
       << ", schema_num_keys: " << schema_num_keys_ << ", scan_options: " << scan_options_.size()
       << ", prefix_length: " << prefix_length_;
   return Status::OK();
+}
+
+size_t HybridScanChoices::NumKeyColumnsForVariableMode(size_t min_key_columns) const {
+  size_t num_components = 0;
+  while (num_components < scan_options_.size() && HasOnlyFixedOptions(num_components)) {
+    ++num_components;
+  }
+  // The hash code is a DocKey component, but not a key column.
+  const auto num_key_columns = num_components - (has_hash_columns_ && num_components ? 1 : 0);
+  return num_key_columns >= min_key_columns ? num_key_columns : 0;
 }
 
 HybridScanChoices::OptionRangeIterator HybridScanChoices::GetOptAtIndex(
@@ -817,7 +869,7 @@ Result<bool> HybridScanChoices::DoneWithCurrentTarget(bool current_row_skipped, 
   if (schema_num_keys_ == scan_options_.size() || skip_prefix ||
       (not_found && iterator_bound_scope_)) {
     auto incr_idx = not_found
-        ? num_bloom_filter_cols_ - 1
+        ? num_bloom_filter_components_ - 1
         : (skip_prefix ? prefix_length_ : current_scan_target_ranges_.size()) - 1;
     RETURN_NOT_OK(IncrementScanTargetAtOptionList(incr_idx));
     result = true;
@@ -981,6 +1033,75 @@ Result<bool> HybridScanChoices::AdvanceToNextRow(
   return true;
 }
 
+Status HybridScanChoices::FixBoundColumns(size_t shared_components) {
+  // Replacing options only helps if the bloom filter key can continue after the shared columns.
+  if (shared_components >= scan_options_.size() || !HasOnlyFixedOptions(shared_components)) {
+    return Status::OK();
+  }
+  const auto values = VERIFY_RESULT(DecodeLowerBoundValues(shared_components));
+  if (CanFixComponents(values)) {
+    FixComponents(values);
+  }
+  return Status::OK();
+}
+
+bool HybridScanChoices::HasOnlyFixedOptions(size_t component_idx) const {
+  // TODO(scan_choices): Options of a component are either all single values or one range. Make a
+  // class for them that can only hold one of these, then we don't have to look at all options here.
+  return std::ranges::all_of(scan_options_[component_idx], &OptionRange::Fixed);
+}
+
+Result<HybridScanChoices::ComponentValues> HybridScanChoices::DecodeLowerBoundValues(
+    size_t num_components) const {
+  ComponentValues values;
+  DocKeyDecoder decoder(lower_doc_key_.AsSlice().WithoutPrefix(scan_target_.PrefixSize()));
+  for (size_t i = 0; i != num_components; ++i) {
+    if (scan_target_.NeedGroupEnd(i)) {
+      RETURN_NOT_OK(decoder.ConsumeGroupEnd());
+    }
+    const auto* start = decoder.left_input().data();
+    RETURN_NOT_OK(decoder.DecodeKeyEntryValue());
+    values.emplace_back(start, decoder.left_input().data());
+  }
+  return values;
+}
+
+bool HybridScanChoices::CanFixComponents(const ComponentValues& values) const {
+  for (size_t i = 0; i != values.size(); ++i) {
+    if (HasOnlyFixedOptions(i)) {
+      continue;
+    }
+    // A row comparison has options for a group of columns, so we can't replace only one of them.
+    if (scan_options_[i].size() != 1 || col_groups_.GetGroup(i).size() != 1 ||
+        !scan_options_[i].front().Match(values[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void HybridScanChoices::FixComponents(const ComponentValues& values) {
+  for (size_t i = 0; i != values.size(); ++i) {
+    if (HasOnlyFixedOptions(i)) {
+      continue;
+    }
+    // A one-point option equal to what both bounds hold excludes no row the bounds allow.
+    scan_options_[i].clear();
+    scan_options_[i].emplace_back(values[i], 0, 1);
+    current_scan_target_ranges_[i] = scan_options_[i].begin();
+  }
+}
+
+Result<HybridScanChoices::ScanTargetKeyForFilter>
+HybridScanChoices::UserKeyForFilterFromScanTarget() const {
+  if (bloom_filter_options_.policy_groups() == BloomFilterPolicyGroup::kUpToV3) {
+    // Same key as before DocKeyPrefixFilter.<k>, see Init().
+    return UserKeyForUpToV3Filter(scan_target_.AsSlice());
+  }
+  return VERIFY_RESULT(
+      UserKeyForFilter::Prefix(scan_target_.AsSlice(), bloom_filter_key_columns_));
+}
+
 Status HybridScanChoices::SyncIteratorToScanTarget(IntentAwareIterator* iter) {
   if (finished_) {
     return Status::OK();
@@ -994,10 +1115,10 @@ Status HybridScanChoices::SyncIteratorToScanTarget(IntentAwareIterator* iter) {
 
   DCHECK_EQ(bloom_filter_options_.mode(), BloomFilterMode::kVariable);
   RSTATUS_DCHECK_LE(
-      num_bloom_filter_cols_, scan_target_.num_columns(), IllegalState,
+      num_bloom_filter_components_, scan_target_.num_columns(), IllegalState,
       Format("Wrong number of columns in scan target $0, while at least $1 required",
-             scan_target_.num_columns(), num_bloom_filter_cols_));
-  auto bloom_filter_key = scan_target_.SliceUpToColumn(num_bloom_filter_cols_ - 1);
+             scan_target_.num_columns(), num_bloom_filter_components_));
+  auto bloom_filter_key = scan_target_.SliceUpToColumn(num_bloom_filter_components_ - 1);
 
   // Bloom filter and upper bound updates are required in the following cases:
   // 1) It is the first call, so update is required as a part of initialization
@@ -1017,7 +1138,9 @@ Status HybridScanChoices::SyncIteratorToScanTarget(IntentAwareIterator* iter) {
     return Status::OK();
   }
 
-  iter->UpdateFilterKey(scan_target_.AsSlice(), scan_target_.AsSlice());
+  std::visit(
+      [this, iter](const auto& key) { iter->UpdateFilterKey(key, scan_target_.AsSlice()); },
+      VERIFY_RESULT(UserKeyForFilterFromScanTarget()));
   bloom_filter_start_ = scan_target_.AsSlice().cdata();
   upper_bound_.Reset(bloom_filter_key);
   upper_bound_.AppendKeyEntryType(KeyEntryType::kHighest);

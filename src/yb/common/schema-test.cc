@@ -328,5 +328,79 @@ TEST(TestSchema, TestTableProperties) {
   ASSERT_FALSE(properties3.HasDefaultTimeToLive());
 }
 
+// yb_bloom_filter_prefix_columns in the table properties.
+TEST(TestSchema, TestBloomFilterPrefixColumnsProperty) {
+  TableProperties properties;
+  ASSERT_FALSE(properties.bloom_filter_prefix_columns().has_value());
+
+  // Not sent when not set.
+  TablePropertiesPB pb;
+  properties.ToTablePropertiesPB(&pb);
+  ASSERT_FALSE(pb.has_yb_bloom_filter_prefix_columns());
+  ASSERT_FALSE(
+      TableProperties::FromTablePropertiesPB(pb).bloom_filter_prefix_columns().has_value());
+
+  // A round trip through the protobuf keeps it.
+  for (uint32_t value : {1U, 3U, 32U}) {
+    properties.SetBloomFilterPrefixColumns(value);
+    pb.Clear();
+    properties.ToTablePropertiesPB(&pb);
+    ASSERT_TRUE(pb.has_yb_bloom_filter_prefix_columns()) << value;
+    ASSERT_EQ(value, pb.yb_bloom_filter_prefix_columns());
+    auto from_pb = TableProperties::FromTablePropertiesPB(pb);
+    ASSERT_EQ(std::optional<uint32_t>(value), from_pb.bloom_filter_prefix_columns());
+  }
+
+  // ToString prints it when set.
+  properties.SetBloomFilterPrefixColumns(3);
+  ASSERT_STR_CONTAINS(properties.ToString(), "bloom_filter_prefix_columns: 3");
+  TableProperties unset;
+  ASSERT_STR_NOT_CONTAINS(unset.ToString(), "bloom_filter_prefix_columns");
+
+  // Reset clears it.
+  properties.Reset();
+  ASSERT_FALSE(properties.bloom_filter_prefix_columns().has_value());
+}
+
+// Comparisons and alters leave yb_bloom_filter_prefix_columns out.
+TEST(TestSchema, TestBloomFilterPrefixColumnsNotCompared) {
+  TableProperties properties1;
+  properties1.SetBloomFilterPrefixColumns(3);
+  TableProperties properties2;
+  properties2.SetBloomFilterPrefixColumns(5);
+  TableProperties properties3;
+
+  ASSERT_EQ(properties1, properties2);
+  ASSERT_EQ(properties1, properties3);
+  ASSERT_TRUE(properties1.Equivalent(properties2));
+  ASSERT_TRUE(properties1.Equivalent(properties3));
+
+  auto make_schema = [](const TableProperties& properties) {
+    return Schema({ ColumnSchema("col1", DataType::INT32, ColumnKind::RANGE_ASC_NULL_FIRST),
+                    ColumnSchema("col2", DataType::INT32) },
+                  { ColumnId(10), ColumnId(11) }, properties);
+  };
+  auto schema1 = make_schema(properties1);
+  auto schema2 = make_schema(properties2);
+  auto schema3 = make_schema(properties3);
+  ASSERT_TRUE(schema1.Equals(schema2));
+  ASSERT_TRUE(schema1.Equals(schema3));
+  ASSERT_TRUE(schema1.EquivalentForDataCopy(schema2));
+  ASSERT_TRUE(schema1.EquivalentForDataCopy(schema3));
+
+  // An alter request never changes it: not with another value, not without one.
+  TablePropertiesPB alter_with_value;
+  alter_with_value.set_yb_bloom_filter_prefix_columns(7);
+  TablePropertiesPB alter_without_value;
+  for (const auto* alter : {&alter_with_value, &alter_without_value}) {
+    auto altered = properties1;
+    altered.AlterFromTablePropertiesPB(*alter);
+    ASSERT_EQ(std::optional<uint32_t>(3), altered.bloom_filter_prefix_columns());
+    TableProperties altered_unset;
+    altered_unset.AlterFromTablePropertiesPB(*alter);
+    ASSERT_FALSE(altered_unset.bloom_filter_prefix_columns().has_value());
+  }
+}
+
 } // namespace tablet
 } // namespace yb

@@ -260,6 +260,7 @@ struct BlockBasedTable::Rep {
         filter_key_transformer(filter_policy ? filter_policy->GetKeyTransformer() : nullptr),
         comparator(_internal_comparator),
         filter_type(FilterType::kNoFilter),
+        filter_policy_group(filter_policy ? filter_policy->GroupMask() : 0),
         whole_key_filtering(_table_opt.whole_key_filtering),
         prefix_filtering(true),
         data_index_load_mode(data_index_load_mode_) {
@@ -289,6 +290,8 @@ struct BlockBasedTable::Rep {
   std::unique_ptr<FilterBlockReader> filter;
 
   FilterType filter_type;
+  // FilterPolicy::GroupMask(), stored to avoid a virtual call on each bloom filter check.
+  uint64_t filter_policy_group;
 
   // Handle of fixed-size bloom filter index block or simply filter block for filters of other
   // types.
@@ -582,6 +585,9 @@ bool BloomFilterAwareFileFilter::Filter(
     // filters for DocDB, so not need to support others.
     return true;
   }
+  if ((table->rep_->filter_policy_group & policy_groups_) == 0) {
+    return true;
+  }
 
   const auto filter_key = table->GetFilterKeyFromUserKey(user_key, filter_key_cache);
   if (filter_key.empty()) {
@@ -840,6 +846,7 @@ Status BlockBasedTable::SetupIteratorFilter(InternalIterator* meta_iter) {
     }
     rep_->filter_policy = table_filter_policy;
     rep_->filter_key_transformer = table_filter_policy->GetKeyTransformer();
+    rep_->filter_policy_group = table_filter_policy->GroupMask();
   }
 
   for (const auto& prefix : {block_based_table::kFullFilterBlockPrefix,

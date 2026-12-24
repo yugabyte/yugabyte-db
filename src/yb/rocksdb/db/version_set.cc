@@ -869,7 +869,10 @@ void Version::AddLevel0Iterators(
       TableCache::TableReaderWithHandle trwh;
       Status s = GetLevel0TableReader(cfd_, read_options, soptions, file, &trwh);
       if (s.ok()) {
-        if (!read_options.iterator_filter || read_options.defer_iterator_filter ||
+        // In deferred mode, user_key_for_filter is either empty or valid for all later keys, so we
+        // can already skip SST files.
+        if (!read_options.iterator_filter ||
+            (read_options.defer_iterator_filter && read_options.user_key_for_filter.empty()) ||
             read_options.iterator_filter->Filter(
                 filter_options, read_options.user_key_for_filter, &filter_key_cache,
                 /* filter_cache = */ nullptr, trwh.table_reader)) {

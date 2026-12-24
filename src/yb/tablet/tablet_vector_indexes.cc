@@ -130,8 +130,7 @@ class IndexReverseMappingReader : public docdb::DocVectorIndexReverseMappingRead
     upper_bound_.AppendKeyEntryType(dockv::KeyEntryType::kMaxByte);
     docdb::IntentAwareIteratorUpperboundScope upper_bound_scope(
         upper_bound_.AsSlice(), iter_holder_.iter.get());
-    auto* fetched = VERIFY_RESULT(iter_holder_.iter->FetchEntry(
-        key, docdb::UpdateFilterKey::kFalse));
+    auto* fetched = VERIFY_RESULT(iter_holder_.iter->FetchEntry(key));
     if (!fetched) {
       return docdb::DocVectorIndexReverseMappingEntry{};
     }

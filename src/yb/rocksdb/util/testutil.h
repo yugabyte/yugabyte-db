@@ -48,6 +48,7 @@
 
 #include "yb/util/callsite_profiling.h"
 #include "yb/util/mem_tracker_fwd.h"
+#include "yb/util/result.h"
 #include "yb/util/slice.h"
 
 DECLARE_bool(never_fsync);
@@ -803,6 +804,17 @@ class FlushedFileCollector : public EventListener {
   std::vector<FlushJobInfo> flushed_file_infos_;
   std::mutex mutex_;
 };
+
+struct SstFilterInfo {
+  std::string filter_policy_name;
+  std::vector<std::string> fixed_size_filter_entries;
+  bool has_filter_block = false;
+
+  std::string ToString() const;
+};
+
+// Reads SstFilterInfo from the base file (the one holding the metadata) of an SST file.
+yb::Result<SstFilterInfo> ReadSstFilterInfo(Env* env, const std::string& base_file_path);
 
 }  // namespace test
 }  // namespace rocksdb

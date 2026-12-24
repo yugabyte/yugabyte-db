@@ -1729,6 +1729,7 @@ transformTableLikeClause(CreateStmtContext *cxt, TableLikeClause *table_like_cla
 				primary_key->contype = CONSTR_PRIMARY;
 				primary_key->conname = index_stmt->idxname;
 				primary_key->options = index_stmt->options;
+				primary_key->yb_cloned = index_stmt->yb_cloned;
 				primary_key->indexspace = NULL;
 				if (table_like_clause->yb_tablespaceOid != InvalidOid)
 					primary_key->indexspace =
@@ -2521,6 +2522,12 @@ generateClonedIndexStmt(RangeVar *heapRel, Relation source_idx,
 	/* Clean up */
 	ReleaseSysCache(ht_idxrel);
 	ReleaseSysCache(ht_am);
+
+	/*
+	 * YB: lets us drop yb_bloom_filter_prefix_columns instead of failing when
+	 * the target can't have it.
+	 */
+	index->yb_cloned = true;
 
 	return index;
 }

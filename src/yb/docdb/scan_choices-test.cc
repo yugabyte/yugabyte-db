@@ -160,6 +160,14 @@ class ScanChoicesTest : public YBTest {
       const std::vector<TestCondition>& conds,
       const std::vector<std::vector<TestOptionRange>>& expected);
 
+  // Accessors for test bodies, which the friend declaration in HybridScanChoices doesn't reach.
+  size_t NumBloomFilterComponents() const { return choices_->num_bloom_filter_components_; }
+  Result<bool> SkipTargetsUpTo(Slice target) { return choices_->SkipTargetsUpTo(target); }
+  Slice ScanTarget() const { return choices_->scan_target_.AsSlice(); }
+  Result<HybridScanChoices::ScanTargetKeyForFilter> UserKeyForFilterFromScanTarget() const {
+    return choices_->UserKeyForFilterFromScanTarget();
+  }
+
  private:
   const Schema *current_schema_;
   std::unique_ptr<HybridScanChoices> choices_;
@@ -234,7 +242,8 @@ void ScanChoicesTest::InitializeScanChoicesInstance(
       DocKey(), true);
   const auto& bounds = spec.bounds();
   choices_ = down_pointer_cast<HybridScanChoices>(CHECK_RESULT(ScanChoices::Create(
-      doc_read_context, spec, bounds, {}, AllowVariableBloomFilter::kFalse)));
+      doc_read_context, spec, bounds, {}, AllowVariableBloomFilter::kFalse,
+      BloomFilterPolicyGroup::kUpToV3)));
 }
 
 bool ScanChoicesTest::IsScanChoicesFinished() {
@@ -650,6 +659,25 @@ TEST_F(ScanChoicesTest, HashColumnListsProduct) {
     }
   }
   ASSERT_TRUE(is_invalid_argument(HashColumnListsProduct(*wide, 4)));
+}
+
+// Make sure that turning the flag off restores the old behavior.
+TEST_F(ScanChoicesTest, BloomFilterForUpToV3SameAsBefore) {
+  const Schema& schema = test_range_schema;
+  for (const auto& conds : std::vector<std::vector<TestCondition>>{
+           {{{10_ColId}, QL_OP_IN, {{5}, {6}}}, {{11_ColId}, QL_OP_IN, {{5}, {6}}}},
+           {{{10_ColId}, QL_OP_LESS_THAN_EQUAL, {{21}}}, {{11_ColId}, QL_OP_IN, {{5}, {6}}}}}) {
+    PgsqlConditionPB cond;
+    SetupCondition(&cond, conds);
+    InitializeScanChoicesInstance(schema, cond);
+    ASSERT_EQ(NumBloomFilterComponents(), schema.num_hash_key_columns() + 1);
+    const auto target = DocKey(dockv::MakeKeyEntryValues(5, 6)).Encode();
+    ASSERT_RESULT(SkipTargetsUpTo(target.AsSlice()));
+    const auto key = ASSERT_RESULT(UserKeyForFilterFromScanTarget());
+    ASSERT_TRUE(std::holds_alternative<UserKeyForUpToV3Filter>(key));
+    ASSERT_EQ(std::get<UserKeyForUpToV3Filter>(key).AsSlice().ToDebugHexString(),
+              ScanTarget().ToDebugHexString());
+  }
 }
 
 }  // namespace docdb

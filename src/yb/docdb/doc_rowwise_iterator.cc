@@ -212,9 +212,11 @@ Status DocRowwiseIterator::Init(
     }
   }
 
+  // Read the flag once, so the user keys always match the bloom filters we check.
+  const auto bloom_filter_policy_groups = doc_read_context_.GetEnabledBloomFilterPolicyGroups();
   scan_choices_ = VERIFY_RESULT(ScanChoices::Create(
       doc_read_context_, doc_spec, bounds, doc_read_context_.table_key_prefix(),
-      allow_variable_bloom_filter));
+      allow_variable_bloom_filter, bloom_filter_policy_groups));
 
   RETURN_NOT_OK(InitIterator(
       scan_choices_->BloomFilterOptions(), avoid_useless_next_instead_of_seek, doc_spec.QueryId(),
@@ -347,7 +349,7 @@ Slice DocRowwiseIterator::TupleKey(Slice tuple_id) {
 void DocRowwiseIterator::SeekTuple(Slice tuple_id, docdb::UpdateFilterKey update_filter_key) {
   tuple_id = TupleKey(tuple_id);
   if (update_filter_key) {
-    UpdateFilterKey(tuple_id);
+    UpdateFilterKey(UserKeyForFilter::WholeKey(tuple_id));
   }
   Seek(tuple_id);
 
@@ -363,7 +365,7 @@ void DocRowwiseIterator::SeekSingleTuple(Slice tuple_id) {
     SetUpperBound(tuple_upper_bound_.AsSlice());
     tuple_bound_set_ = true;
   }
-  UpdateFilterKey(key);
+  UpdateFilterKey(UserKeyForFilter::WholeKey(key));
   Seek(key);
 
   row_key_.Clear();
@@ -597,10 +599,10 @@ void DocRowwiseIterator::Refresh(SeekFilter seek_filter) {
   seek_filter_ = seek_filter;
 }
 
-void DocRowwiseIterator::UpdateFilterKey(Slice user_key_for_filter) {
+void DocRowwiseIterator::UpdateFilterKey(const UserKeyForFilter& key_for_filter) {
   DCHECK(!scan_choices_ || scan_choices_->BloomFilterOptions().mode() != BloomFilterMode::kInactive)
       << "Mode: " << scan_choices_->BloomFilterOptions().mode();
-  db_iter_->UpdateFilterKey(user_key_for_filter);
+  db_iter_->UpdateFilterKey(key_for_filter);
 }
 
 void DocRowwiseIterator::Seek(Slice key) {

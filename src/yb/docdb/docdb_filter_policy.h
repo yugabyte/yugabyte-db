@@ -13,9 +13,26 @@
 
 #pragma once
 
+#include <memory>
+#include <optional>
+#include <string>
+
+#include "yb/common/common_types.pb.h"
+
+#include "yb/docdb/docdb_fwd.h"
+
 #include "yb/rocksdb/filter_policy.h"
 
+namespace yb {
+class Schema;
+}
+
 namespace yb::docdb {
+
+// If there are no hash columns, DocKeyV3Filter covers the first range column.
+inline size_t MaxKeyColumnsForUpToV3Filters(size_t num_hash_key_columns) {
+  return num_hash_key_columns ? num_hash_key_columns : 1;
+}
 
 class DocDbAwareFilterPolicyBase : public rocksdb::FilterPolicy {
  public:
@@ -47,6 +64,10 @@ class DocDbAwareHashedComponentsFilterPolicy : public DocDbAwareFilterPolicyBase
   const char* Name() const override { return "DocKeyHashedComponentsFilter"; }
 
   const KeyTransformer* GetKeyTransformer() const override;
+
+  uint64_t GroupMask() const override {
+    return BloomFilterPolicyGroups(BloomFilterPolicyGroup::kUpToV3).ToUIntPtr();
+  }
 };
 
 // Together with the fix for BlockBasedTableBuild::Add
@@ -61,6 +82,10 @@ class DocDbAwareV2FilterPolicy : public DocDbAwareFilterPolicyBase {
   const char* Name() const override { return "DocKeyV2Filter"; }
 
   const KeyTransformer* GetKeyTransformer() const override;
+
+  uint64_t GroupMask() const override {
+    return BloomFilterPolicyGroups(BloomFilterPolicyGroup::kUpToV3).ToUIntPtr();
+  }
 };
 
 // This filter policy takes into account following parts of keys for filtering:
@@ -76,6 +101,42 @@ class DocDbAwareV3FilterPolicy : public DocDbAwareFilterPolicyBase {
   const char* Name() const override { return "DocKeyV3Filter"; }
 
   const KeyTransformer* GetKeyTransformer() const override;
+
+  uint64_t GroupMask() const override {
+    return BloomFilterPolicyGroups(BloomFilterPolicyGroup::kUpToV3).ToUIntPtr();
+  }
 };
+
+// Same as PostgreSQL's INDEX_MAX_KEYS, which limits the number of columns in a primary key or an
+// index.
+inline constexpr size_t kMaxDocKeyPrefixFilterColumns = 32;
+
+// Covers the first num_key_columns key columns. If a key doesn't have all of them, its bloom filter
+// key is empty, so it is not added to the bloom filter and never excludes an SST file.
+class DocDbAwarePrefixFilterPolicy : public DocDbAwareFilterPolicyBase {
+ public:
+  DocDbAwarePrefixFilterPolicy(
+      size_t num_key_columns, size_t filter_block_size_bits, rocksdb::Logger* logger);
+
+  const char* Name() const override { return name_.c_str(); }
+
+  const KeyTransformer* GetKeyTransformer() const override;
+
+  uint64_t GroupMask() const override {
+    return BloomFilterPolicyGroups(BloomFilterPolicyGroup::kPrefixColumns).ToUIntPtr();
+  }
+
+  size_t num_key_columns() const { return num_key_columns_; }
+
+ private:
+  const size_t num_key_columns_;
+  const std::string name_;
+};
+
+// Returns the number of leading key columns in the bloom filter of new SST files. Returns nullopt
+// if the table should use the default bloom filter, also when its value is out of range.
+// colocated - the tablet's colocated flag, or whether the schema has a colocation id for a read.
+std::optional<size_t> PrefixFilterColumns(
+    TableType table_type, bool colocated, const Schema& schema);
 
 }  // namespace yb::docdb

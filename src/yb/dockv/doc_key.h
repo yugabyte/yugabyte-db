@@ -232,12 +232,24 @@ class DocKey {
   static std::optional<std::pair<size_t, bool>> TryGetEncodedSizeAndHashPresent(
       Slice slice, DocKeyPart part);
 
+  // Returns the size of the key prefix with the first num_key_columns key columns. It includes the
+  // hash group's end marker, but never the range group's one. Returns nullopt if the key doesn't
+  // have all of these columns, if one of them is special (see IsSpecialKeyEntryType()), or if the
+  // prefix would only include a part of the hash columns. Also returns nullopt if the key ends
+  // inside its hash group, because then we don't know the number of hash columns.
+  static std::optional<size_t> TryGetEncodedPrefixSize(Slice slice, size_t num_key_columns);
+
   // Returns the size of the first num_components components of slice, which is an encoded DocKey
   // or its prefix without the closing range group end. Components are as in
   // Schema::HashGroupAndRangeComponentIndex. The size covers the cotable or colocation id, but
   // never the closing range group end. Returns nullopt when slice has fewer components.
   static Result<std::optional<size_t>> EncodedHashGroupAndRangeComponentsSize(
       Slice slice, size_t num_components);
+
+  // Returns the number of leading key columns that have the same value in both scan bounds. Stops
+  // at the first special value (see IsSpecialKeyEntryType()). Returns 0 if their hash codes are
+  // different, or if one of the bounds is empty.
+  static Result<size_t> NumSharedLeadingKeyColumns(Slice lower, Slice upper);
 
   // Like EncodedHashGroupAndRangeComponentsSize, but fails with Corruption when slice has fewer
   // components.
@@ -499,6 +511,11 @@ class DocKeyDecoder {
  private:
   Slice input_;
 };
+
+// Returns the number of leading DocKey components (see Schema::num_dockey_components()) that hold
+// the first num_key_columns key columns. If the table has hash columns, this includes the hash
+// code, which is a separate component before them. Returns 0 if num_key_columns is 0.
+size_t KeyColumnsToDocKeyComponents(size_t num_key_columns, size_t num_hash_key_columns);
 
 // Clears range components from provided key. Returns true if they were exists.
 Result<bool> ClearRangeComponents(KeyBytes* out, AllowSpecial allow_special = AllowSpecial::kFalse);

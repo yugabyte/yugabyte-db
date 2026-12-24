@@ -2684,6 +2684,24 @@ pg_get_constraintdef_worker(Oid constraintId, bool fullCommand,
 						YbAppendIndexReloptions(&buf, indexId, YbGetTableProperties(indexrel));
 
 					/*
+					 * YB: keep yb_bloom_filter_prefix_columns when ALTER TABLE
+					 * rebuilds a primary key.  Don't keep colocation_id,
+					 * because the rebuilt key needs a new one.
+					 */
+					if (is_yb_alter_table && IsYBRelation(indexrel) &&
+						conForm->contype == CONSTRAINT_PRIMARY)
+					{
+						char	   *yb_prefix_columns =
+							yb_extract_reloption_value(indexId,
+													   "yb_bloom_filter_prefix_columns");
+
+						if (yb_prefix_columns)
+							appendStringInfo(&buf,
+											 " WITH (yb_bloom_filter_prefix_columns=%s)",
+											 quote_literal_cstr(yb_prefix_columns));
+					}
+
+					/*
 					 * If this is a YB primary key that is being re-created as
 					 * part of an alter table operation, do not add the
 					 * TABLESPACE clause, as it is not permitted.

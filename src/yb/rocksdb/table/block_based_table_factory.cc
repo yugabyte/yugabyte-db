@@ -93,8 +93,23 @@ std::unique_ptr<TableBuilder> BlockBasedTableFactory::NewTableBuilder(
   // or be nullptr in order to produce single SST file containing both data and metadata.
   DCHECK_ONLY_NOTNULL(base_file);
   DCHECK_NE(base_file, data_file);
+  if (table_options_.filter_policy_selector) {
+    // Only call the selector once, so all parts of the SST file use the same filter policy.
+    auto table_options = table_options_;
+    table_options.filter_policy = (*table_options_.filter_policy_selector)();
+    return DoNewTableBuilder(
+        table_builder_options, column_family_id, base_file, data_file, table_options);
+  }
+  return DoNewTableBuilder(
+      table_builder_options, column_family_id, base_file, data_file, table_options_);
+}
+
+std::unique_ptr<TableBuilder> BlockBasedTableFactory::DoNewTableBuilder(
+    const TableBuilderOptions& table_builder_options, uint32_t column_family_id,
+    WritableFileWriter* base_file, WritableFileWriter* data_file,
+    const BlockBasedTableOptions& table_options) const {
   return std::make_unique<BlockBasedTableBuilder>(
-      table_builder_options.ioptions, table_options_,
+      table_builder_options.ioptions, table_options,
       table_builder_options.internal_comparator,
       *table_builder_options.int_tbl_prop_collector_factories,
       column_family_id,

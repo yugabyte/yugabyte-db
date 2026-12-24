@@ -16,14 +16,24 @@
 #include <vector>
 
 #include "yb/docdb/bounded_rocksdb_iterator.h"
+#include "yb/docdb/docdb_rocksdb_util.h"
 #include "yb/docdb/key_bounds.h"
 
+#include "yb/dockv/doc_key.h"
+
+#include "yb/rocksdb/cache.h"
 #include "yb/rocksdb/db.h"
 #include "yb/rocksdb/options.h"
+#include "yb/rocksdb/statistics.h"
+
+#include "yb/tablet/tablet_options.h"
 
 #include "yb/util/result.h"
+#include "yb/util/size_literals.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_util.h"
+
+using namespace yb::size_literals;
 
 namespace yb::docdb {
 
@@ -156,6 +166,125 @@ TEST_F(BoundedRocksDbIteratorTest, SeekToLastEmptyDatabase) {
             std::nullopt);
   ASSERT_EQ(ASSERT_RESULT(SeekToLastKey(MakeBounds(/* lower= */ "k1", /* upper= */ "k9"))),
             std::nullopt);
+}
+
+// Tests for the bloom filter checks of an iterator.
+class BoundedRocksDbIteratorFilterKeyTest : public YBTest {
+ protected:
+  void SetUp() override {
+    YBTest::SetUp();
+    tablet::TabletOptions tablet_options;
+    // A tablet always has a block cache; without one the reader loads no fixed-size bloom filter.
+    tablet_options.block_cache = rocksdb::NewLRUCache(8_MB);
+    rocksdb::Options options;
+    options.create_if_missing = true;
+    options.table_factory = CreateRocksDBTableFactory(
+        tablet_options, StorageDbType::kRegular, /* info_log= */ nullptr);
+    statistics_ = rocksdb::CreateDBStatisticsForTests();
+    options.statistics = statistics_;
+    rocksdb::DB* db = nullptr;
+    ASSERT_OK(rocksdb::DB::Open(options, GetTestPath("rocksdb"), &db));
+    db_.reset(db);
+    // One SST file with DocKeyV3Filter, holding row (1, 2).
+    auto row = RowKey(1, 2);
+    ASSERT_OK(db_->Put(rocksdb::WriteOptions(), row.AsSlice(), "value"));
+    ASSERT_OK(db_->Flush(rocksdb::FlushOptions()));
+  }
+
+  void TearDown() override {
+    db_.reset();
+    YBTest::TearDown();
+  }
+
+  static dockv::KeyBytes RowKey(int32_t k1, int32_t k2) {
+    return dockv::DocKey(dockv::KeyEntryValues{
+        dockv::KeyEntryValue::Int32(k1), dockv::KeyEntryValue::Int32(k2)}).Encode();
+  }
+
+  BoundedRocksDbIterator Iterator(const BloomFilterOptions& bloom_filter) {
+    return CreateRocksDBIterator(
+        db_.get(), &KeyBounds::kNoBounds, bloom_filter, rocksdb::kDefaultQueryId,
+        /* file_filter= */ nullptr, /* iterate_upper_bound= */ nullptr,
+        rocksdb::CacheRestartBlockKeys::kFalse, statistics_.get());
+  }
+
+  uint64_t Checked() const { return statistics_->getTickerCount(rocksdb::BLOOM_FILTER_CHECKED); }
+
+  // Seeks once with key as the variable-mode user key for bloom filter; returns the bloom filter
+  // checks it made.
+  template <class Key>
+  uint64_t SeekVariable(BloomFilterPolicyGroups policy_groups, const Key& key) {
+    const auto checked = Checked();
+    auto iter = Iterator(BloomFilterOptions::Variable(policy_groups));
+    iter.UpdateFilterKey(key, Slice());
+    iter.Seek(key.AsSlice());
+    return Checked() - checked;
+  }
+
+  uint64_t SeekFixed(const BloomFilterOptions& options) {
+    const auto checked = Checked();
+    auto iter = Iterator(options);
+    iter.Seek(options.user_key_for_filter());
+    return Checked() - checked;
+  }
+
+  std::shared_ptr<rocksdb::Statistics> statistics_;
+  std::unique_ptr<rocksdb::DB> db_;
+};
+
+// An empty key should not be an error.
+TEST_F(BoundedRocksDbIteratorFilterKeyTest, KeysThatPass) {
+  const BloomFilterPolicyGroups kUpToV3 = BloomFilterPolicyGroup::kUpToV3;
+  const auto kAll = BloomFilterPolicyGroup::kUpToV3 | BloomFilterPolicyGroup::kPrefixColumns;
+  const auto absent = RowKey(7, 8);
+  ASSERT_GT(SeekVariable(kUpToV3, UserKeyForFilter::WholeKey(absent.AsSlice())), 0);
+  ASSERT_GT(SeekVariable(kUpToV3, UserKeyForUpToV3Filter(absent.AsSlice())), 0);
+  ASSERT_GT(SeekFixed(BloomFilterOptions::Fixed(UserKeyForUpToV3Filter(absent.AsSlice()))), 0);
+  ASSERT_GT(SeekVariable(kAll, UserKeyForFilter::WholeKey(absent.AsSlice())), 0);
+  ASSERT_GT(SeekFixed(BloomFilterOptions::Fixed(
+                UserKeyForFilter::WholeKey(absent.AsSlice()), kAll)), 0);
+  ASSERT_EQ(SeekVariable(kAll, UserKeyForFilter()), 0);
+  ASSERT_EQ(SeekFixed(BloomFilterOptions::Fixed(UserKeyForFilter(), kAll)), 0);
+}
+
+// An iterator that checks all bloom filters should not use a key only for DocKeyV3Filter and older.
+TEST_F(BoundedRocksDbIteratorFilterKeyTest, UpToV3KeyWhenCheckingAllFilters) {
+  const auto kAll = BloomFilterPolicyGroup::kUpToV3 | BloomFilterPolicyGroup::kPrefixColumns;
+  const auto absent = RowKey(7, 8);
+  const auto seek = [&] { return SeekVariable(kAll, UserKeyForUpToV3Filter(absent.AsSlice())); };
+#ifdef NDEBUG
+  ASSERT_EQ(seek(), 0);
+#else
+  ASSERT_DEATH(seek(), "only for bloom filters up to DocKeyV3Filter");
+#endif
+}
+
+// If the up-front key excludes an SST file, the iterator should never check or read it again.
+TEST_F(BoundedRocksDbIteratorFilterKeyTest, UpFrontKey) {
+  const auto kAll = BloomFilterPolicyGroup::kUpToV3 | BloomFilterPolicyGroup::kPrefixColumns;
+  const auto present = RowKey(1, 2);
+  const auto absent = RowKey(7, 8);
+  auto seek = [](BoundedRocksDbIterator& iter, const dockv::KeyBytes& key) {
+    iter.UpdateFilterKey(UserKeyForFilter::WholeKey(key.AsSlice()), Slice());
+    return iter.Seek(key.AsSlice()).Valid();
+  };
+  auto checked = Checked();
+  {
+    auto iter = Iterator(BloomFilterOptions::Variable(
+        kAll, UserKeyForFilter::WholeKey(absent.AsSlice())));
+    ASSERT_EQ(Checked() - checked, 1);
+    // Against the contract of the up-front key, which the row (1, 2) doesn't share.
+    ASSERT_FALSE(seek(iter, present));
+    ASSERT_EQ(Checked() - checked, 1);
+  }
+  checked = Checked();
+  auto iter = Iterator(BloomFilterOptions::Variable(
+      kAll, UserKeyForFilter::WholeKey(present.AsSlice())));
+  ASSERT_EQ(Checked() - checked, 1);
+  // Otherwise the file is checked again for each later key.
+  ASSERT_FALSE(seek(iter, absent));
+  ASSERT_TRUE(seek(iter, present));
+  ASSERT_EQ(Checked() - checked, 3);
 }
 
 }  // namespace yb::docdb

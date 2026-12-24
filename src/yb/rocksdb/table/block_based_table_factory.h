@@ -80,6 +80,11 @@ class BlockBasedTableFactory : public TableFactory {
   void* GetOptions() override { return &table_options_; }
 
  private:
+  std::unique_ptr<TableBuilder> DoNewTableBuilder(
+      const TableBuilderOptions& table_builder_options, uint32_t column_family_id,
+      WritableFileWriter* base_file, WritableFileWriter* data_file,
+      const BlockBasedTableOptions& table_options) const;
+
   BlockBasedTableOptions table_options_;
 };
 

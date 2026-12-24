@@ -816,13 +816,7 @@ Result<const FetchedEntry&> IntentAwareIterator::Fetch() {
   return result;
 }
 
-Result<const FetchedEntry*> IntentAwareIterator::FetchEntry(
-    Slice key, docdb::UpdateFilterKey update_filter_key) {
-  if (update_filter_key) {
-    // No-op if variable bloom filter is not used.
-    UpdateFilterKey(key);
-  }
-
+Result<const FetchedEntry*> IntentAwareIterator::FetchEntry(Slice key) {
   Seek(key, SeekFilter::kAll, Full::kTrue);
   const auto& fetch_result = VERIFY_RESULT_REF(Fetch());
 
@@ -1502,11 +1496,19 @@ bool IntentAwareIterator::HandleStatus(const Status& status) {
   return false;
 }
 
-void IntentAwareIterator::UpdateFilterKey(Slice user_key_for_filter, Slice seek_key) {
+void IntentAwareIterator::UpdateFilterKey(const UserKeyForFilter& key_for_filter, Slice seek_key) {
   VLOG_WITH_FUNC(4)
-      << "user_key_for_filter: " << DebugDumpKeyToStr(user_key_for_filter)
+      << "key_for_filter: " << DebugDumpKeyToStr(key_for_filter.AsSlice())
       << ", seek_key: " << DebugDumpKeyToStr(seek_key);
-  iter_->UpdateFilterKey(user_key_for_filter, seek_key);
+  iter_->UpdateFilterKey(key_for_filter, seek_key);
+}
+
+void IntentAwareIterator::UpdateFilterKey(
+    const UserKeyForUpToV3Filter& key_for_filter, Slice seek_key) {
+  VLOG_WITH_FUNC(4)
+      << "key_for_filter: " << DebugDumpKeyToStr(key_for_filter.AsSlice())
+      << ", seek_key: " << DebugDumpKeyToStr(seek_key);
+  iter_->UpdateFilterKey(key_for_filter, seek_key);
 }
 
 #ifndef NDEBUG

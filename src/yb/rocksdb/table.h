@@ -31,6 +31,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -181,6 +182,12 @@ struct BlockBasedTableOptions {
   // is an error: offset of on non-standard-layout type 'struct BlockBasedTableOptions'.
   typedef std::unordered_map<std::string, FilterPolicyPtr> FilterPoliciesMap;
   std::shared_ptr<FilterPoliciesMap> supported_filter_policies;
+
+  // If set, chooses the filter policy for each new SST file instead of filter_policy, nullptr means
+  // no bloom filter. Doesn't affect reads. Wrapped into std::shared_ptr for the same reason as
+  // supported_filter_policies.
+  using FilterPolicySelector = std::function<FilterPolicyPtr()>;
+  std::shared_ptr<const FilterPolicySelector> filter_policy_selector;
 
   // If true, place whole keys in the filter (not just prefixes).
   // This must generally be true for gets to be efficient.

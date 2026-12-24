@@ -68,6 +68,8 @@ class SstStatsMetrics;
 class StorageSet;
 class TableInfoProvider;
 class TransactionStatusCache;
+class UserKeyForFilter;
+class UserKeyForUpToV3Filter;
 class WaitQueue;
 class YQLRowwiseIteratorIf;
 class YQLStorageIf;
@@ -140,6 +142,17 @@ YB_STRONGLY_TYPED_BOOL(XClusterTargetApplied);
 YB_DEFINE_ENUM(IntentAwareIteratorFlag,
                (kFastBackwardScan)(kAvoidUselessNextInsteadOfSeek)(kNoFastNext));
 using IntentAwareIteratorFlags = EnumBitSet<IntentAwareIteratorFlag>;
+
+// Filter policies grouped by which key columns their bloom filters cover.
+// kUpToV3 - DocKeyHashedComponentsFilter, DocKeyV2Filter and DocKeyV3Filter: they cover the hash
+// columns, or for DocKeyV3Filter the first range column if there are no hash columns.
+// kPrefixColumns - DocKeyPrefixFilter.<k>.
+YB_DEFINE_ENUM(BloomFilterPolicyGroup, (kUpToV3)(kPrefixColumns));
+
+// The groups whose bloom filters an iterator checks. We decide it once per iterator, so the user
+// keys always match the bloom filters we check.
+// kPrefixColumns is only used together with kUpToV3.
+using BloomFilterPolicyGroups = EnumBitSet<BloomFilterPolicyGroup>;
 
 using dockv::IncludeWriteTime;
 

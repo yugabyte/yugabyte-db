@@ -25,6 +25,7 @@
 
 #include <stdint.h>
 
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -86,13 +87,15 @@ YB_DEFINE_ENUM(BlockType, (kData)(kIndex));
 // can type their signatures against it.
 struct FilterBlockCache;
 
-// BloomFilterAwareFileFilter should only be used when scanning within the same hashed components of
-// the key and it should be used together with DocDbAwareFilterPolicy which only takes into account
-// hashed components of key for filtering.
-// BloomFilterAwareFileFilter ignores an SST file completely if there are no keys with the same
-// hashed components as the key specified in constructor.
+// See ReadOptions::user_key_for_filter for requirements for the user key.
 class BloomFilterAwareFileFilter : public IteratorFilter {
  public:
+  // policy_groups - which groups of filter policies to check, see FilterPolicy::GroupMask(). For
+  // not checked groups, we always look into SST files with their bloom filters for correctness.
+  explicit BloomFilterAwareFileFilter(
+      uint64_t policy_groups = std::numeric_limits<uint64_t>::max())
+      : policy_groups_(policy_groups) {}
+
   bool Filter(
       const QueryOptions& options, Slice user_key, FilterKeyCache* filter_key_cache,
       FilterBlockCache* filter_cache, void* context) const override {
@@ -103,6 +106,9 @@ class BloomFilterAwareFileFilter : public IteratorFilter {
   bool Filter(
       const QueryOptions& options, Slice user_key, FilterKeyCache* filter_key_cache,
       FilterBlockCache* filter_cache, TableReader* reader) const;
+
+ private:
+  const uint64_t policy_groups_;
 };
 
 class BinarySearchIndexReader;

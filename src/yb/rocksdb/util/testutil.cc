@@ -31,12 +31,22 @@
 
 #include "yb/rocksdb/port/port.h"
 #include "yb/rocksdb/util/compression.h"
+#include "yb/rocksdb/table/block.h"
+#include "yb/rocksdb/table/block_based_table_builder.h"
+#include "yb/rocksdb/table/block_based_table_internal.h"
+#include "yb/rocksdb/table/block_based_table_reader.h"
+#include "yb/rocksdb/table/format.h"
+#include "yb/rocksdb/table/internal_iterator.h"
+#include "yb/rocksdb/table/meta_blocks.h"
+#include "yb/rocksdb/table_properties.h"
 #include "yb/rocksdb/util/file_reader_writer.h"
 
 #include "yb/storage/storage_test_util.h"
 
 #include "yb/util/logging.h"
 #include "yb/util/mem_tracker.h"
+#include "yb/util/result.h"
+#include "yb/util/tostring.h"
 
 using std::unique_ptr;
 
@@ -433,6 +443,50 @@ void BoundaryTestValues::Check(const FileBoundaryValues<InternalKey>& smallest,
 
 size_t StringSource::memory_footprint() const {
   LOG(FATAL) << "Not supported";
+}
+
+std::string SstFilterInfo::ToString() const {
+  return YB_STRUCT_TO_STRING(filter_policy_name, fixed_size_filter_entries, has_filter_block);
+}
+
+yb::Result<SstFilterInfo> ReadSstFilterInfo(Env* env, const std::string& base_file_path) {
+  uint64_t file_size = 0;
+  RETURN_NOT_OK(env->GetFileSize(base_file_path, &file_size));
+  std::unique_ptr<RandomAccessFile> file;
+  RETURN_NOT_OK(env->NewRandomAccessFile(base_file_path, &file, EnvOptions()));
+  RandomAccessFileReader reader(std::move(file), env);
+
+  SstFilterInfo result;
+  TableProperties* properties = nullptr;
+  RETURN_NOT_OK(ReadTableProperties(
+      &reader, file_size, kBlockBasedTableMagicNumber, env, /* info_log= */ nullptr, &properties));
+  std::unique_ptr<TableProperties> properties_holder(properties);
+  result.filter_policy_name = properties->filter_policy_name;
+
+  Footer footer;
+  RETURN_NOT_OK(ReadFooterFromFile(&reader, file_size, &footer, kBlockBasedTableMagicNumber));
+  BlockContents metaindex_contents;
+  RETURN_NOT_OK(ReadBlockContents(
+      &reader, footer, ReadOptions(), footer.metaindex_handle(), &metaindex_contents, env,
+      /* mem_tracker= */ nullptr, /* do_uncompress= */ false));
+  Block metaindex_block(std::move(metaindex_contents));
+  std::unique_ptr<InternalIterator> it(metaindex_block.NewIterator(
+      BytewiseComparator(), kMetaIndexBlockKeyValueEncodingFormat));
+  const Slice prefix(block_based_table::kFixedSizeFilterBlockPrefix);
+  for (it->SeekToFirst(); it->Valid(); it->Next()) {
+    Slice key = it->key();
+    if (!key.starts_with(prefix)) {
+      continue;
+    }
+    key.remove_prefix(prefix.size());
+    result.fixed_size_filter_entries.push_back(key.ToBuffer());
+    Slice value = it->value();
+    BlockHandle handle;
+    RETURN_NOT_OK(handle.DecodeFrom(&value));
+    result.has_filter_block = result.has_filter_block || handle.size() > 0;
+  }
+  RETURN_NOT_OK(it->status());
+  return result;
 }
 
 }  // namespace test

@@ -5791,6 +5791,9 @@ ATPrepCmd(List **wqueue, Relation rel, AlterTableCmd *cmd,
 			ATSimplePermissions(cmd->subtype, rel,
 								ATT_TABLE | ATT_PARTITIONED_TABLE | ATT_VIEW |
 								ATT_MATVIEW | ATT_INDEX);
+			/* YB: yb_bloom_filter_prefix_columns can't be set or reset. */
+			if (IsYugaByteEnabled())
+				YbCheckBloomFilterPrefixColumnsInRelOptions(rel, cmd);
 			/* This command never recurses */
 			/* No command-specific prep needed */
 			pass = AT_PASS_MISC;

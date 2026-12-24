@@ -13,6 +13,8 @@
 
 #pragma once
 
+#include <variant>
+
 #include "yb/common/doc_hybrid_time.h"
 
 #include "yb/docdb/docdb_rocksdb_util.h"
@@ -249,7 +251,22 @@ class HybridScanChoices : public ScanChoices {
       const dockv::KeyBytes& upper_doc_key,
       Slice table_key_prefix);
 
-  Status Init(const DocReadContext& doc_read_context);
+  // Chooses the bloom filter mode, unless bloom_filter_policy_groups is only kUpToV3:
+  // - variable, if options give single values for more leading key columns than both scan bounds
+  //   share, so the bloom filter key of each scan target can exclude more SST files;
+  // - otherwise fixed, if the bounds share enough key columns for a bloom filter key;
+  // - otherwise inactive.
+  // Backward scans never use variable mode, and forward scans don't if
+  // enable_scan_choices_variable_bloom_filter is off. With only kUpToV3, chooses the mode the same
+  // way as before DocKeyPrefixFilter.<k>.
+  Status Init(
+      const DocReadContext& doc_read_context, BloomFilterPolicyGroups bloom_filter_policy_groups);
+
+  // UserKeyForUpToV3Filter if we only check bloom filters of BloomFilterPolicyGroup::kUpToV3.
+  using ScanTargetKeyForFilter = std::variant<UserKeyForFilter, UserKeyForUpToV3Filter>;
+
+  // The user key for bloom filter from the current scan target, for variable mode.
+  Result<ScanTargetKeyForFilter> UserKeyForFilterFromScanTarget() const;
 
   bool Finished() const override {
     return finished_;
@@ -268,6 +285,32 @@ class HybridScanChoices : public ScanChoices {
 
  private:
   friend class ScanChoicesTest;
+
+  // Values of the leading DocKey components of a scan bound, pointing into the bound.
+  using ComponentValues = boost::container::small_vector<Slice, 8>;
+
+  // The part of Init() for when bloom_filter_policy_groups is not only kUpToV3.
+  Status InitBloomFilter(const Schema& schema, BloomFilterPolicyGroups bloom_filter_policy_groups);
+
+  // Returns the number of leading key columns that only have single-value options, or 0 if there
+  // are fewer than min_key_columns.
+  size_t NumKeyColumnsForVariableMode(size_t min_key_columns) const;
+
+  // If this allows longer bloom filter keys, replaces options of the first shared_components DocKey
+  // components, which have the same values in both scan bounds, with these values.
+  Status FixBoundColumns(size_t shared_components);
+
+  // Whether every option of the DocKey component is a single value.
+  bool HasOnlyFixedOptions(size_t component_idx) const;
+
+  Result<ComponentValues> DecodeLowerBoundValues(size_t num_components) const;
+
+  // Whether each of the first values.size() DocKey components has only single-value options, or one
+  // option that we can replace with the value.
+  bool CanFixComponents(const ComponentValues& values) const;
+
+  // Should only be called if CanFixComponents(values).
+  void FixComponents(const ComponentValues& values);
 
   using OptionRangeIterator = std::vector<OptionRange>::const_iterator;
 
@@ -322,7 +365,10 @@ class HybridScanChoices : public ScanChoices {
   bool finished_ = false;
   bool has_hash_columns_ = false;
   size_t num_hash_cols_;
-  size_t num_bloom_filter_cols_;
+  // Number of key columns in a variable mode user key for bloom filter, and of DocKey components
+  // for them.
+  size_t bloom_filter_key_columns_ = 0;
+  size_t num_bloom_filter_components_ = 0;
 
   // True if CurrentTargetMatchesKey should return true all the time as
   // the filter this ScanChoices iterates over is trivial.

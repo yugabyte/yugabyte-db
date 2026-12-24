@@ -459,6 +459,11 @@ DEFINE_RUNTIME_int32(db_history_retention_pin_min_txn_age_sec, 300,
 
 DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_enable_listen_notify, kLocalPersisted, false, true,
     "Enable YSQL LISTEN/NOTIFY.");
+
+DEFINE_RUNTIME_PG_PREVIEW_FLAG(bool, yb_enable_prefix_columns_bloom_filter, false,
+    "Lets YSQL accept the yb_bloom_filter_prefix_columns storage parameter, and lets tservers "
+    "write and check the bloom filters it asks for: a filter over that many leading key columns. "
+    "While off, tables keep the default bloom filter.");
 DEFINE_RUNTIME_PG_FLAG(int32, yb_test_notify_queue_max_pages, 0,
     "When positive, artificially limits the NOTIFY queue to this many pages for testing.");
 DEFINE_RUNTIME_AUTO_bool(ysql_enable_auto_analyze_infra, kLocalPersisted, false, true,

@@ -4507,6 +4507,13 @@
   boot_val => 'false',
 },
 
+{ name => 'yb_enable_prefix_columns_bloom_filter', type => 'bool', context => 'PGC_SIGHUP', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Lets YSQL accept the yb_bloom_filter_prefix_columns storage parameter.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_enable_prefix_columns_bloom_filter',
+  boot_val => 'false',
+},
+
 { name => 'yb_enable_primary_key_decode_from_index', type => 'bool', context => 'PGC_USERSET', group => 'QUERY_TUNING_METHOD',
   short_desc => 'Allow Index Only Scans to decode base table primary key columns from secondary index entries.',
   long_desc => 'When enabled, PK columns are decoded from ybidxbasectid in secondary index entries.',

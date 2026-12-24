@@ -15,6 +15,8 @@
 
 #include "yb/common/ql_type.h"
 
+#include "yb/docdb/docdb_rocksdb_util.h"
+
 #include "yb/dockv/doc_key.h"
 #include "yb/dockv/value_type.h"
 
@@ -289,6 +291,19 @@ size_t DocReadContext::NumColumnsUsedByBloomFilterKey() const {
 dockv::VectorValueFormat DocReadContext::vector_value_format() const {
   return schema_.table_properties().owns_vector_reverse_mapping()
       ? dockv::VectorValueFormat::kTyped : dockv::VectorValueFormat::kLegacy;
+}
+
+BloomFilterPolicyGroups DocReadContext::GetEnabledBloomFilterPolicyGroups() const {
+  // This matches the tablet-level value for every table a read can target: a colocated table has a
+  // colocation id, and a colocation parent never has the value. Not cached, because the schema can
+  // change.
+  return docdb::GetEnabledBloomFilterPolicyGroups(
+      schema_packing_storage.table_type(), schema_.has_colocation_id(), schema_);
+}
+
+DocReadContext DocReadContext::TEST_Create(const Schema& schema, TableType table_type) {
+  static const auto registry = std::make_shared<dockv::SchemaPackingRegistry>("TEST: ");
+  return DocReadContext("TEST: ", table_type, Index::kFalse, registry, schema, 0);
 }
 
 DocReadContext DocReadContext::TEST_Create(const Schema& schema, Index is_index) {

@@ -755,6 +755,11 @@ class Tablet : public AbstractTablet,
     return table_metrics_entity_;
   }
 
+  // Takes TableInfo from the caller to avoid locking the metadata again.
+  docdb::BloomFilterPolicyGroups GetConflictCheckBloomFilterPolicyGroups(
+      const TableInfo& primary_table_info) const;
+  docdb::BloomFilterPolicyGroups TEST_GetConflictCheckBloomFilterPolicyGroups() const;
+
   const scoped_refptr<MetricEntity>& GetTabletMetricsEntity() const {
     return tablet_metrics_entity_;
   }
@@ -1889,6 +1894,8 @@ class Tablet : public AbstractTablet,
   TransactionsEnabled txns_enabled_;
   // Primary table's is_transactional, fixed for the table's lifetime.
   const bool is_transactional_table_;
+  // The metadata's colocated flag, which it sets only at creation and at load.
+  const bool colocated_;
 
   // Serial token on TabletInitData::intent_cleanup_pool for intent SST file cleanup and for the
   // regular DB flushes requested by the intents DB flush filter. Null without a transaction

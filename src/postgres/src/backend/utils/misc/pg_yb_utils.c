@@ -11669,3 +11669,216 @@ YbGetFederatedForeignTableBackingRelid(Oid ft_relid)
 
 	return get_relname_relid(table_name, namespace_oid);
 }
+
+/*
+ * Statements that YSQL builds itself (rewrites, TRUNCATE, clones) are not
+ * checked, so they keep the value even if
+ * yb_enable_prefix_columns_bloom_filter is off.  A binary upgrade also keeps
+ * it, because it replays the old catalog.
+ *
+ * If the setting is on, only the primary key of CREATE TABLE can have the
+ * parameter, and YBCCreateTable() checks its value.
+ */
+static bool
+YbIsBloomFilterPrefixColumnsOption(DefElem *def)
+{
+	/* An option with a namespace, such as toast., is another option. */
+	return def->defnamespace == NULL &&
+		strcmp(def->defname, "yb_bloom_filter_prefix_columns") == 0;
+}
+
+static bool
+YbOptionsHaveBloomFilterPrefixColumns(List *options)
+{
+	ListCell   *lc;
+
+	foreach(lc, options)
+	{
+		if (YbIsBloomFilterPrefixColumnsOption(lfirst_node(DefElem, lc)))
+			return true;
+	}
+	return false;
+}
+
+/* *reject is the reason why the parameter is not allowed, if any. */
+static void
+YbFindBloomFilterPrefixColumnsInConstraint(Node *node, bool key_allowed,
+										   bool *found, const char **reject)
+{
+	Constraint *constraint;
+
+	if (node == NULL || !IsA(node, Constraint))
+		return;
+	constraint = (Constraint *) node;
+	if (!YbOptionsHaveBloomFilterPrefixColumns(constraint->options))
+		return;
+	*found = true;
+	if (constraint->contype != CONSTR_PRIMARY)
+		*reject = "in this constraint's options";
+	else if (!key_allowed)
+		*reject = "in this primary key's options";
+}
+
+static void
+YbFindBloomFilterPrefixColumnsInColumn(Node *node, bool key_allowed,
+									   bool *found, const char **reject)
+{
+	ListCell   *lc;
+
+	if (node == NULL || !IsA(node, ColumnDef))
+		return;
+	foreach(lc, ((ColumnDef *) node)->constraints)
+		YbFindBloomFilterPrefixColumnsInConstraint(lfirst(lc), key_allowed,
+												   found, reject);
+}
+
+static void
+YbFindBloomFilterPrefixColumns(Node *node, bool *found, const char **reject)
+{
+	ListCell   *lc;
+
+	if (node == NULL)
+		return;
+
+	switch (nodeTag(node))
+	{
+		case T_CreateStmt:
+			{
+				CreateStmt *stmt = (CreateStmt *) node;
+
+				/* A partitioned parent's key can't have it yet. */
+				bool		key_allowed = stmt->partspec == NULL;
+
+				if (YbOptionsHaveBloomFilterPrefixColumns(stmt->options))
+				{
+					*found = true;
+					*reject = "in a table's own options; set it in the primary "
+						"key's options";
+				}
+				foreach(lc, stmt->tableElts)
+				{
+					YbFindBloomFilterPrefixColumnsInColumn(lfirst(lc), key_allowed,
+														   found, reject);
+					YbFindBloomFilterPrefixColumnsInConstraint(lfirst(lc),
+															   key_allowed,
+															   found, reject);
+				}
+				foreach(lc, stmt->constraints)
+					YbFindBloomFilterPrefixColumnsInConstraint(lfirst(lc),
+															   key_allowed,
+															   found, reject);
+				break;
+			}
+		case T_IndexStmt:
+			if (YbOptionsHaveBloomFilterPrefixColumns(((IndexStmt *) node)->options))
+			{
+				*found = true;
+				*reject = "on an index";
+			}
+			break;
+		case T_CreateTableAsStmt:
+			{
+				CreateTableAsStmt *stmt = (CreateTableAsStmt *) node;
+
+				if (stmt->into &&
+					YbOptionsHaveBloomFilterPrefixColumns(stmt->into->options))
+				{
+					*found = true;
+					*reject = stmt->objtype == OBJECT_MATVIEW ?
+						"on a materialized view" :
+						"in CREATE TABLE AS";
+				}
+				break;
+			}
+		case T_AlterTableStmt:
+			foreach(lc, ((AlterTableStmt *) node)->cmds)
+			{
+				AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+
+				/* ALTER TABLE can't add a key with it yet. */
+				if (cmd->subtype == AT_AddConstraint)
+					YbFindBloomFilterPrefixColumnsInConstraint(cmd->def, false,
+															   found, reject);
+				else if (cmd->subtype == AT_AddColumn)
+					YbFindBloomFilterPrefixColumnsInColumn(cmd->def, false,
+														   found, reject);
+				/* SET and RESET are judged in ATPrepCmd(), after the lookup. */
+			}
+			break;
+		case T_CreateSchemaStmt:
+			foreach(lc, ((CreateSchemaStmt *) node)->schemaElts)
+				YbFindBloomFilterPrefixColumns(lfirst(lc), found, reject);
+			break;
+		case T_ExplainStmt:
+			YbFindBloomFilterPrefixColumns(((ExplainStmt *) node)->query, found,
+										   reject);
+			break;
+		case T_Query:
+			YbFindBloomFilterPrefixColumns(((Query *) node)->utilityStmt, found,
+										   reject);
+			break;
+		default:
+			/*
+			 * PostgreSQL rejects all storage parameters for a foreign table's
+			 * primary key, so keep its error.  Options of a view are not
+			 * storage parameters.
+			 */
+			break;
+	}
+}
+
+static void
+YbReportBloomFilterPrefixColumns(const char *reject)
+{
+	if (!yb_enable_prefix_columns_bloom_filter && !IsBinaryUpgrade)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("storage parameter yb_bloom_filter_prefix_columns is "
+						"not supported: the feature is disabled"),
+				 errdetail("Set the tserver flag "
+						   "ysql_yb_enable_prefix_columns_bloom_filter to true "
+						   "to enable it.")));
+	/*
+	 * Don't mention the flag in errors below, because turning it on doesn't
+	 * help.
+	 */
+	if (reject)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("storage parameter yb_bloom_filter_prefix_columns is "
+						"not supported %s", reject)));
+}
+
+/* Not called for subcommands, because YSQL builds them itself. */
+void
+YbCheckBloomFilterPrefixColumnsInStmt(Node *parsetree,
+									  ProcessUtilityContext context)
+{
+	bool		found = false;
+	const char *reject = NULL;
+
+	if (context == PROCESS_UTILITY_SUBCOMMAND)
+		return;
+	YbFindBloomFilterPrefixColumns(parsetree, &found, &reject);
+	if (found)
+		YbReportBloomFilterPrefixColumns(reject);
+}
+
+/* The value can't change after the key or index is created. */
+void
+YbCheckBloomFilterPrefixColumnsInRelOptions(Relation rel, AlterTableCmd *cmd)
+{
+	if (cmd->subtype != AT_SetRelOptions && cmd->subtype != AT_ResetRelOptions)
+		return;
+
+	/*
+	 * PostgreSQL itself rejects SET of this parameter for a view, but not
+	 * RESET.
+	 */
+	if (rel->rd_rel->relkind == RELKIND_VIEW &&
+		cmd->subtype == AT_SetRelOptions)
+		return;
+	if (!YbOptionsHaveBloomFilterPrefixColumns((List *) cmd->def))
+		return;
+	YbReportBloomFilterPrefixColumns("after the relation is created");
+}

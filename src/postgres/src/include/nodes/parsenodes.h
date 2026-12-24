@@ -2921,6 +2921,7 @@ typedef struct Constraint
 	 * full definition of the key attributes.
 	 */
 	List	   *yb_index_params pg_node_attr(query_jumble_ignore);	/* IndexElem nodes of UNIQUE or PRIMARY KEY constraint */
+	bool		yb_cloned;		/* built from a cloned IndexStmt */
 } Constraint;
 
 /* ----------
@@ -3628,6 +3629,7 @@ typedef struct IndexStmt
 	Oid			yb_index_old_relfilenode;	/* relfilenode of the dropped index
 											 * this stmt recreates (ALTER
 											 * COLUMN TYPE), if any */
+	bool		yb_cloned;		/* built by generateClonedIndexStmt() */
 } IndexStmt;
 
 /* ----------------------

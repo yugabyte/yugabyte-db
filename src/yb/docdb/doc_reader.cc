@@ -225,7 +225,8 @@ Result<DocHybridTime> GetTableTombstoneTime(
   table_id = table_id_buf.AsSlice().WithoutSuffix(1);
 
   auto iter = CreateIntentAwareIterator(
-      doc_db, BloomFilterOptions::Fixed(table_id), rocksdb::kDefaultQueryId, txn_op_context,
+      doc_db, BloomFilterOptions::Fixed(UserKeyForUpToV3Filter(table_id)), rocksdb::kDefaultQueryId,
+      txn_op_context,
       read_operation_data.WithStatistics(nullptr));
   IntentAwareIteratorUpperboundScope bound_scope(table_id_buf.AsSlice(), iter.get());
   iter->Seek(table_id, SeekFilter::kAll);
@@ -286,7 +287,7 @@ Result<std::optional<SubDocument>> TEST_GetSubDocument(
     const ReadOperationData& read_operation_data,
     const dockv::ReaderProjection* projection) {
   auto iter = CreateIntentAwareIterator(
-      doc_db, BloomFilterOptions::Fixed(sub_doc_key), query_id,
+      doc_db, BloomFilterOptions::Fixed(UserKeyForUpToV3Filter(sub_doc_key)), query_id,
       txn_op_context, read_operation_data);
   DOCDB_DEBUG_LOG("GetSubDocument for key $0 @ $1", sub_doc_key.ToDebugHexString(),
                   iter->read_time().ToString());

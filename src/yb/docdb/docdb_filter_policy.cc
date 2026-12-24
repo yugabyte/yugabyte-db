@@ -13,7 +13,16 @@
 
 #include "yb/docdb/docdb_filter_policy.h"
 
+#include <array>
+
 #include "yb/dockv/doc_key.h"
+#include "yb/dockv/value_type.h"
+
+#include "yb/common/schema.h"
+
+#include "yb/util/flags.h"
+#include "yb/util/format.h"
+#include "yb/util/logging.h"
 
 namespace yb::docdb {
 
@@ -66,6 +75,44 @@ class HashedDocKeyUpToHashComponentsExtractor : public rocksdb::FilterPolicy::Ke
   HashedDocKeyUpToHashComponentsExtractor() = default;
 };
 
+// There should be one instance per num_key_columns, because FilterKeyCache compares key
+// transformers by pointer.
+class DocKeyPrefixExtractor : public rocksdb::FilterPolicy::KeyTransformer {
+ public:
+  // Not explicit, so the instances array below can be initialized from the numbers.
+  DocKeyPrefixExtractor(size_t num_key_columns) // NOLINT
+      : num_key_columns_(num_key_columns) {}
+  DocKeyPrefixExtractor(const DocKeyPrefixExtractor&) = delete;
+  DocKeyPrefixExtractor& operator=(const DocKeyPrefixExtractor&) = delete;
+
+  static const DocKeyPrefixExtractor& GetInstance(size_t num_key_columns) {
+    CHECK_GE(num_key_columns, 1);
+    CHECK_LE(num_key_columns, kMaxDocKeyPrefixFilterColumns);
+    return Instances()[num_key_columns - 1];
+  }
+
+  Slice Transform(Slice key) const override {
+    // A regular DB metadata key gives an empty bloom filter key.
+    if (key.empty() ||
+        dockv::IsRegularDBMetaKeyType(static_cast<dockv::KeyEntryType>(key[0]))) {
+      return Slice();
+    }
+    auto size = dockv::DocKey::TryGetEncodedPrefixSize(key, num_key_columns_);
+    return size ? Slice(key.data(), *size) : Slice();
+  }
+
+ private:
+  static const DocKeyPrefixExtractor* Instances() {
+    static const DocKeyPrefixExtractor instances[] = {
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32};
+    static_assert(std::size(instances) == kMaxDocKeyPrefixFilterColumns);
+    return instances;
+  }
+
+  const size_t num_key_columns_;
+};
+
 } // namespace
 
 void DocDbAwareFilterPolicyBase::CreateFilter(
@@ -108,6 +155,33 @@ DocDbAwareV2FilterPolicy::GetKeyTransformer() const {
 const rocksdb::FilterPolicy::KeyTransformer*
 DocDbAwareV3FilterPolicy::GetKeyTransformer() const {
   return &DocKeyComponentsExtractor<dockv::DocKeyPart::kUpToHashOrFirstRange>::GetInstance();
+}
+
+DocDbAwarePrefixFilterPolicy::DocDbAwarePrefixFilterPolicy(
+    size_t num_key_columns, size_t filter_block_size_bits, rocksdb::Logger* logger)
+    : DocDbAwareFilterPolicyBase(filter_block_size_bits, logger),
+      num_key_columns_(num_key_columns),
+      name_(Format("DocKeyPrefixFilter.$0", num_key_columns)) {
+  CHECK_GE(num_key_columns, 1);
+  CHECK_LE(num_key_columns, kMaxDocKeyPrefixFilterColumns);
+}
+
+const rocksdb::FilterPolicy::KeyTransformer*
+DocDbAwarePrefixFilterPolicy::GetKeyTransformer() const {
+  return &DocKeyPrefixExtractor::GetInstance(num_key_columns_);
+}
+
+std::optional<size_t> PrefixFilterColumns(
+    TableType table_type, bool colocated, const Schema& schema) {
+  if (table_type != TableType::PGSQL_TABLE_TYPE || colocated || schema.has_cotable_id()) {
+    return std::nullopt;
+  }
+  const auto& value = schema.table_properties().bloom_filter_prefix_columns();
+  if (!value || *value == 0 || *value < schema.num_hash_key_columns() ||
+      *value > std::min(kMaxDocKeyPrefixFilterColumns, schema.num_key_columns())) {
+    return std::nullopt;
+  }
+  return *value;
 }
 
 }   // namespace yb::docdb

@@ -877,6 +877,7 @@ Tablet::Tablet(const TabletInitData& data)
       is_sys_catalog_(data.is_sys_catalog),
       txns_enabled_(data.txns_enabled),
       is_transactional_table_(data.metadata->schema()->table_properties().is_transactional()),
+      colocated_(data.metadata->colocated()),
       allowed_history_cutoff_provider_(data.allowed_history_cutoff_provider),
       retention_policy_(std::make_shared<TabletRetentionPolicy>(
           clock_, [this](const auto&) { return AllowedHistoryCutoff(); }, metadata_.get(),
@@ -1345,6 +1346,21 @@ std::string Tablet::LogPrefix(docdb::StorageDbType db_type) const {
   return MakeTabletLogPrefix(tablet_id(), log_prefix_suffix_, db_type);
 }
 
+docdb::BloomFilterPolicyGroups Tablet::GetConflictCheckBloomFilterPolicyGroups(
+    const TableInfo& primary_table_info) const {
+  // The schema of the colocation parent doesn't have a colocation id, so DocReadContext can't
+  // detect a colocated tablet. The sys catalog tablet, which has cotables, isn't colocated, but its
+  // primary table isn't a YSQL table, so DocReadContext returns only kUpToV3 for it.
+  if (colocated_) {
+    return docdb::BloomFilterPolicyGroup::kUpToV3;
+  }
+  return primary_table_info.doc_read_context->GetEnabledBloomFilterPolicyGroups();
+}
+
+docdb::BloomFilterPolicyGroups Tablet::TEST_GetConflictCheckBloomFilterPolicyGroups() const {
+  return GetConflictCheckBloomFilterPolicyGroups(*metadata_->primary_table_info());
+}
+
 Status Tablet::OpenKeyValueTablet() {
   compactions_enabled_ = false;
   auto common_options = VERIFY_RESULT(CommonRocksDBOptions());
@@ -1453,9 +1469,14 @@ Status Tablet::OpenRegularDB(const rocksdb::Options& common_options) {
           VERIFY_RESULT(GetConfiguredKeyValueEncodingFormat(table_type_));
     }
     table_options.use_delta_encoding = UseDeltaEncoding(table_type_);
-    regular_rocksdb_options.table_factory = docdb::CreateRocksDBTableFactory(
-        tablet_options_, docdb::StorageDbType::kRegular, regular_rocksdb_options.info_log.get(),
-        std::move(table_options));
+    // The bloom filter is chosen for each new SST file, so the next flush or compaction follows
+    // schema and flag changes. The metadata outlives the regular DB.
+    regular_rocksdb_options.table_factory = docdb::CreateTabletRegularDBTableFactory(
+        tablet_options_, regular_rocksdb_options.info_log.get(), std::move(table_options),
+        [metadata = metadata_.get(), table_type = table_type_] {
+          return docdb::PrefixFilterColumns(
+              table_type, metadata->colocated(), metadata->primary_table_info()->schema());
+        });
   }
 
   if (FLAGS_docdb_enable_sst_stats_collector) {

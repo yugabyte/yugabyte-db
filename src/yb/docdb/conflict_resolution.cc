@@ -945,12 +945,14 @@ class StrongConflictChecker {
                         HybridTime read_time,
                         ConflictResolver* resolver,
                         const std::shared_ptr<tablet::TabletMetricsHolder>& tablet_metrics,
-                        KeyBytes* buffer)
+                        KeyBytes* buffer,
+                        BloomFilterPolicyGroups bloom_filter_policy_groups)
       : transaction_id_(transaction_id),
         read_time_(read_time),
         resolver_(*resolver),
         tablet_metrics_(tablet_metrics),
-        buffer_(*buffer)
+        buffer_(*buffer),
+        bloom_filter_policy_groups_(bloom_filter_policy_groups)
   {}
 
   Status Check(
@@ -965,13 +967,13 @@ class StrongConflictChecker {
       value_iter_ = OptimizedRocksDbIterator<BoundedRocksDbIterator>(CreateRocksDBIterator(
           resolver_.doc_db().regular,
           resolver_.doc_db().key_bounds,
-          BloomFilterOptions::Variable(),
+          BloomFilterOptions::Variable(bloom_filter_policy_groups_),
           rocksdb::kDefaultQueryId,
           hybrid_time_file_filter,
           /* iterate_upper_bound = */ nullptr,
           rocksdb::CacheRestartBlockKeys::kFalse));
     }
-    value_iter_->UpdateFilterKey(intent_key, Slice());
+    value_iter_->UpdateFilterKey(UserKeyForFilter::WholeKey(intent_key), Slice());
     const auto* entry = &value_iter_->Seek(intent_key);
 
     VLOG_WITH_PREFIX_AND_FUNC(4)
@@ -1063,6 +1065,7 @@ class StrongConflictChecker {
 
   // RocksDb iterator with bloom filter can be reused in case keys has same hash component.
   OptimizedRocksDbIterator<BoundedRocksDbIterator> value_iter_;
+  const BloomFilterPolicyGroups bloom_filter_policy_groups_;
 };
 
 class ConflictResolverContextBase : public ConflictResolverContext {
@@ -1181,13 +1184,15 @@ class TransactionConflictResolverContext : public ConflictResolverContextBase {
       int64_t txn_start_us,
       const std::shared_ptr<tablet::TabletMetricsHolder>& tablet_metrics,
       ConflictManagementPolicy conflict_management_policy,
-      dockv::SkipPrefixLocks skip_prefix_locks)
+      dockv::SkipPrefixLocks skip_prefix_locks,
+      BloomFilterPolicyGroups bloom_filter_policy_groups)
       : ConflictResolverContextBase(
             doc_ops, resolution_ht, txn_start_us, tablet_metrics, conflict_management_policy),
         write_batch_(write_batch),
         read_time_(read_time),
         transaction_id_(FullyDecodeTransactionId(write_batch.transaction().transaction_id())),
-        skip_prefix_locks_(skip_prefix_locks)
+        skip_prefix_locks_(skip_prefix_locks),
+        bloom_filter_policy_groups_(bloom_filter_policy_groups)
   {}
 
   virtual ~TransactionConflictResolverContext() {}
@@ -1291,7 +1296,8 @@ class TransactionConflictResolverContext : public ConflictResolverContextBase {
     }
 
     StrongConflictChecker checker(
-        *transaction_id_, read_time_, resolver, GetTabletMetrics(), &buffer);
+        *transaction_id_, read_time_, resolver, GetTabletMetrics(), &buffer,
+        bloom_filter_policy_groups_);
     // Iterator on intents DB should be created before iterator on regular DB.
     // This is to prevent the case when we create an iterator on the regular DB where a
     // provisional record has not yet been applied, and then create an iterator the intents
@@ -1422,6 +1428,8 @@ class TransactionConflictResolverContext : public ConflictResolverContextBase {
   Status result_ = Status::OK();
 
   const dockv::SkipPrefixLocks skip_prefix_locks_;
+
+  const BloomFilterPolicyGroups bloom_filter_policy_groups_;
 };
 
 class OperationConflictResolverContext : public ConflictResolverContextBase {
@@ -1562,7 +1570,8 @@ Status ResolveTransactionConflicts(
     bool is_advisory_lock_request,
     CoarseTimePoint deadline,
     ResolutionCallback callback,
-    dockv::SkipPrefixLocks skip_prefix_locks) {
+    dockv::SkipPrefixLocks skip_prefix_locks,
+    BloomFilterPolicyGroups bloom_filter_policy_groups) {
   DCHECK(resolution_ht.is_valid());
   TRACE_FUNC();
 
@@ -1574,7 +1583,7 @@ Status ResolveTransactionConflicts(
 
   auto context = std::make_unique<TransactionConflictResolverContext>(
       doc_ops, write_batch, resolution_ht, read_time, txn_start_us, tablet_metrics,
-      conflict_management_policy, skip_prefix_locks);
+      conflict_management_policy, skip_prefix_locks, bloom_filter_policy_groups);
   if (conflict_management_policy == WAIT_ON_CONFLICT) {
     RSTATUS_DCHECK(
         wait_queue, InternalError,
