@@ -857,13 +857,15 @@ Result<bool> ApplyIntentsContext::StoreApplyState(
     const Slice& key, rocksdb::DirectWriteHandler& handler) {
   SetApplyState(key, write_id_, aborted_);
   ApplyTransactionStatePB pb;
-  apply_state().ToPB(&pb);
-  pb.set_commit_ht(commit_ht_.ToUint64());
-  if (!FLAGS_TEST_store_apply_state_without_apply_op_id_and_log_ht) {
-    apply_op_id_.ToPB(pb.mutable_apply_op_id());
-    if (log_ht_) {
-      pb.set_log_ht(log_ht_.ToUint64());
-    }
+  ApplyStateWithCommitInfo {
+    .state = apply_state(),
+    .commit_ht = commit_ht_,
+    .apply_op_id = apply_op_id_,
+    .log_ht = log_ht_,
+  }.ToPB(&pb);
+  if (FLAGS_TEST_store_apply_state_without_apply_op_id_and_log_ht) {
+    pb.clear_apply_op_id();
+    pb.clear_log_ht();
   }
   faststring encoded_pb;
   RETURN_NOT_OK(pb_util::SerializeToString(pb, &encoded_pb));
@@ -1209,15 +1211,17 @@ struct ExternalTxnApplyStateData {
 NonTransactionalBatchWriter::NonTransactionalBatchWriter(
     std::reference_wrapper<const LWKeyValueWriteBatchPB> put_batch, HybridTime write_hybrid_time,
     HybridTime batch_hybrid_time, rocksdb::DB* intents_db, rocksdb::WriteBatch* intents_write_batch,
-    SchemaPackingProvider& schema_packing_provider, ConsensusFrontiers& frontiers,
-    const DocVectorIndexesPtr& vector_indexes, const StorageSet& apply_to_storages,
-    TableType table_type, std::atomic<bool>* can_advance_intents_flush_op_id,
+    const KeyBounds& key_bounds, SchemaPackingProvider& schema_packing_provider,
+    ConsensusFrontiers& frontiers, const DocVectorIndexesPtr& vector_indexes,
+    const StorageSet& apply_to_storages, TableType table_type,
+    std::atomic<bool>* can_advance_intents_flush_op_id,
     XClusterTargetApplied xcluster_target_applied)
     : FrontierSchemaVersionUpdater(schema_packing_provider, frontiers),
       put_batch_(put_batch),
       write_hybrid_time_(write_hybrid_time),
       batch_hybrid_time_(batch_hybrid_time),
       intents_write_batch_(intents_write_batch),
+      key_bounds_(key_bounds),
       vector_indexes_(vector_indexes),
       apply_to_storages_(apply_to_storages),
       table_type_(table_type),
@@ -1305,11 +1309,14 @@ Result<bool> NonTransactionalBatchWriter::PrepareApplyExternalIntentsBatch(
     auto output_value = input_value.Prefix(value_size);
     input_value.remove_prefix(value_size);
 
+    // A key outside this tablet, e.g. of the other split child, is never applied here.
+    if (!key_bounds_.IsWithinBounds(output_key)) {
+      continue;
+    }
+    // A key of another producer tablet is applied by that tablet's apply, which needs the batch.
     if (!VERIFY_RESULT(apply_data.IsWithinBounds(output_key))) {
       VLOG(1) << "Skipping APPLY of external intent with key: " << output_key.ToDebugHexString()
               << " since it is outside of filter range: " << apply_data.filter_range.ToString();
-      // Skip this entry. Ensure that we don't delete this batch, as another apply will need this
-      // skipped intent.
       can_delete_entire_batch = false;
       continue;
     }
@@ -1407,8 +1414,7 @@ Status NonTransactionalBatchWriter::PrepareApplyExternalIntents(
         break;
       }
 
-      // Returns whether or not we filtered out any intents, if we did then do not delete as a later
-      // apply (with a different filter) might still need it.
+      // A batch with intents that a later apply (with a different filter) needs is kept.
       bool can_delete_entire_batch = VERIFY_RESULT(
           PrepareApplyExternalIntentsBatch(intents_db_iter_.value(), apply_data, handler));
 

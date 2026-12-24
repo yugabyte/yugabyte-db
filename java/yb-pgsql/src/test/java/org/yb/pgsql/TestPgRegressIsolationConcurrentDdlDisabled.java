@@ -35,4 +35,9 @@ public class TestPgRegressIsolationConcurrentDdlDisabled
   protected String getSchedule() {
     return "yb_isolation_concurrent_ddl_disabled_schedule";
   }
+
+  @Override
+  protected String getSchedule2() {
+    return null;
+  }
 }

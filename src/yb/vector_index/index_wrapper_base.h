@@ -17,7 +17,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <shared_mutex>
 #include <utility>
 
 #include "yb/rocksdb/util/heap.h"
@@ -89,10 +88,6 @@ class IndexWrapperBase : public VectorIndexIf<Vector, DistanceResult> {
   Status Insert(VectorId vector_id, const Vector& v, Slice payload) override {
     if (immutable_) {
       return STATUS_FORMAT(IllegalState, "Attempt to insert value to immutable vector");
-    }
-    if (PREDICT_FALSE(FLAGS_TEST_vector_index_exact)) {
-      std::unique_lock lock(TEST_search_exact_mutex_);
-      return impl().DoInsert(vector_id, v, payload);
     }
     // Take the write side: concurrent inserts run together (the backend coordinates them via its
     // own per-node locks) but exclude searches, whose lock-free traversal must not observe a
@@ -175,15 +170,16 @@ class IndexWrapperBase : public VectorIndexIf<Vector, DistanceResult> {
   Result<std::vector<VectorWithDistance<DistanceResult>>> Search(
       const Vector& query_vector, const SearchOptions& options)
       const override {
-    if (PREDICT_FALSE(FLAGS_TEST_vector_index_exact)) {
-      std::shared_lock lock(TEST_search_exact_mutex_);
-      return SearchExact(query_vector, options);
-    }
     // Take the read side while the index is still mutable, so searches never overlap an insert.
     // Immutable (flushed/loaded) indexes have no writers and are searched lock-free.
     std::optional<TwoGroupMutex::ReadLock> lock;
     if (!immutable()) {
       lock.emplace(search_insert_mutex_);
+    }
+    // Exact search shares this lock rather than using a std::shared_mutex, which prefers readers on
+    // glibc, so back-to-back exact scans could starve inserts indefinitely.
+    if (PREDICT_FALSE(FLAGS_TEST_vector_index_exact)) {
+      return SearchExact(query_vector, options);
     }
     return impl().DoSearch(query_vector, options);
   }
@@ -270,7 +266,6 @@ class IndexWrapperBase : public VectorIndexIf<Vector, DistanceResult> {
   // See SetSortedDeletions. An index has either these or deletions_.
   VectorLSMDeletionList sorted_deletions_;
   ScopedTrackedConsumption sorted_deletions_consumption_;
-  mutable std::shared_mutex TEST_search_exact_mutex_;
 
   // Block cache space reserved for this index's footprint (#32357). Held for the index's lifetime
   // and released on destruction. Empty when no block cache is set or the feature is disabled.

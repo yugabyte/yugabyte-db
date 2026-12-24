@@ -675,8 +675,8 @@ DEFINE_RUNTIME_bool(vector_index_store_payload, false,
     "for an index when it is created, and indexes of a table that writes no reverse mapping always "
     "store the payload. Creating an index that stores the payload fails on a table that writes the "
     "reverse mapping without owning it, see enable_table_owned_vector_reverse_mapping. "
-    "Experimental and disabled by default: searches still read the rows of deleted vectors, and an "
-    "older release fails to open the vector indexes of such a table.");
+    "Experimental and disabled by default: deleted vectors have known gaps, e.g. with xCluster, "
+    "and an older release fails to open the vector indexes of such a table.");
 
 DEFINE_RUNTIME_uint32(vector_index_tenant_hash_group_and_range_components, 0,
     "Temporary, until the tenant of a vector index can be specified when the index is created, "
