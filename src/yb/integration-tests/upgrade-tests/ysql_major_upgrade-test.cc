@@ -125,12 +125,12 @@ TEST_P(YsqlMajorUpgradeTest, CheckVersion) {
   ASSERT_OK(UpgradeClusterToMixedMode());
 
   {
-    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverPg15));
+    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverNew));
     auto version = ASSERT_RESULT(conn.FetchRowAsString(kSelectVersion));
     ASSERT_STR_CONTAINS(version, current_version_info().version_number());
   }
   {
-    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverPg11));
+    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverOld));
     auto version = ASSERT_RESULT(conn.FetchRowAsString(kSelectVersion));
     ASSERT_STR_CONTAINS(version, old_version_info().version);
   }
@@ -213,9 +213,9 @@ TEST_P(YsqlMajorUpgradeTest, BackslashD) {
 
   ASSERT_OK(UpgradeClusterToMixedMode());
 
-  result = ASSERT_RESULT(ExecuteViaYsqlsh(kBackslashD, kMixedModeTserverPg15));
+  result = ASSERT_RESULT(ExecuteViaYsqlsh(kBackslashD, kMixedModeTserverNew));
   ASSERT_EQ(result, kExpectedResult);
-  result = ASSERT_RESULT(ExecuteViaYsqlsh(kBackslashD, kMixedModeTserverPg11));
+  result = ASSERT_RESULT(ExecuteViaYsqlsh(kBackslashD, kMixedModeTserverOld));
   ASSERT_EQ(result, kExpectedResult);
 
   ASSERT_OK(FinalizeUpgradeFromMixedMode());
@@ -226,10 +226,10 @@ TEST_P(YsqlMajorUpgradeTest, BackslashD) {
 }
 
 TEST_P(YsqlMajorUpgradeTest, CreateTableOf) {
-  static const auto t1 = "t1_pg11";
-  static const auto t2 = "t2_pg11";
-  static const auto t3 = "t3_pg15";
-  static const auto t4 = "t4_pg15";
+  static const auto t1 = "t1_old";
+  static const auto t2 = "t2_old";
+  static const auto t3 = "t3_new";
+  static const auto t4 = "t4_new";
   static const auto type_name = "ty";
 
   ASSERT_OK(ExecuteStatements({
@@ -243,7 +243,7 @@ TEST_P(YsqlMajorUpgradeTest, CreateTableOf) {
   const auto check_tables = [this, &table_is_typed] (std::optional<size_t> tserver_idx) {
     const auto kTypeTable = Format("Typed table of type: $0\n", type_name);
     const auto kExpectedOutput =
-        "              Table \"public.$0\"\n"
+        "               Table \"public.$0\"\n"
         " Column |  Type   | Collation | Nullable | Default \n"
         "--------+---------+-----------+----------+---------\n"
         " a      | integer |           |          | \n"
@@ -259,7 +259,7 @@ TEST_P(YsqlMajorUpgradeTest, CreateTableOf) {
 
   ASSERT_OK(UpgradeClusterToMixedMode());
 
-  for (const auto tserver_idx : {kMixedModeTserverPg11, kMixedModeTserverPg15})
+  for (const auto tserver_idx : {kMixedModeTserverOld, kMixedModeTserverNew})
     ASSERT_NO_FATALS(check_tables(tserver_idx));
 
   ASSERT_OK(FinalizeUpgradeFromMixedMode());
@@ -282,12 +282,12 @@ TEST_P(YsqlMajorUpgradeTest, CreateTableOf) {
 }
 
 TEST_P(YsqlMajorUpgradeTest, Comments) {
-  const auto kPg11DatabaseComment = "PG11: [db] I came first!";
-  const auto kPg11TableComment = "PG11: [table] I came first!";
+  const auto kOldDatabaseComment = "Old: [db] I came first!";
+  const auto kOldTableComment = "Old: [table] I came first!";
   ASSERT_OK(ExecuteStatements(
       {"CREATE TABLE t (a int)",
-       Format("COMMENT ON DATABASE yugabyte IS '$0'", kPg11DatabaseComment),
-       Format("COMMENT ON TABLE t IS '$0'", kPg11TableComment)}));
+       Format("COMMENT ON DATABASE yugabyte IS '$0'", kOldDatabaseComment),
+       Format("COMMENT ON TABLE t IS '$0'", kOldTableComment)}));
 
   ASSERT_OK(UpgradeClusterToMixedMode());
 
@@ -298,20 +298,20 @@ TEST_P(YsqlMajorUpgradeTest, Comments) {
       "SELECT description from pg_description JOIN pg_class on pg_description.objoid = "
       "pg_class.oid WHERE relname = 't'";
 
-  auto check_pg11_comment = [&](pgwrapper::PGConn& conn) {
+  auto check_old_comment = [&](pgwrapper::PGConn& conn) {
     auto comment = ASSERT_RESULT(conn.FetchRow<std::string>(kSelectDatabaseComment));
-    ASSERT_EQ(comment, kPg11DatabaseComment);
+    ASSERT_EQ(comment, kOldDatabaseComment);
     comment = ASSERT_RESULT(conn.FetchRow<std::string>(kSelectTableComment));
-    ASSERT_EQ(comment, kPg11TableComment);
+    ASSERT_EQ(comment, kOldTableComment);
   };
 
   {
-    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverPg15));
-    ASSERT_NO_FATALS(check_pg11_comment(conn));
+    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverNew));
+    ASSERT_NO_FATALS(check_old_comment(conn));
   }
   {
-    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverPg11));
-    ASSERT_NO_FATALS(check_pg11_comment(conn));
+    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverOld));
+    ASSERT_NO_FATALS(check_old_comment(conn));
   }
 
   ASSERT_OK(FinalizeUpgradeFromMixedMode());
@@ -319,23 +319,23 @@ TEST_P(YsqlMajorUpgradeTest, Comments) {
   // Check the comment from a random tserver.
   {
     auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
-    ASSERT_NO_FATALS(check_pg11_comment(conn));
+    ASSERT_NO_FATALS(check_old_comment(conn));
   }
 
   // Update the comment.
-  const auto kPg15DatabaseComment = "PG15: [db] I am better than you!";
-  const auto kPg15TableComment = "PG15: [table] I am better than you!";
+  const auto kNewDatabaseComment = "New: [db] I am better than you!";
+  const auto kNewTableComment = "New: [table] I am better than you!";
   ASSERT_OK(ExecuteStatements(
-      {Format("COMMENT ON DATABASE yugabyte IS '$0'", kPg15DatabaseComment),
-       Format("COMMENT ON TABLE t IS '$0'", kPg15TableComment)}));
+      {Format("COMMENT ON DATABASE yugabyte IS '$0'", kNewDatabaseComment),
+       Format("COMMENT ON TABLE t IS '$0'", kNewTableComment)}));
 
   // Check the new comment from a random tserver.
   {
     auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
     auto comment = ASSERT_RESULT(conn.FetchRow<std::string>(kSelectDatabaseComment));
-    ASSERT_EQ(comment, kPg15DatabaseComment);
+    ASSERT_EQ(comment, kNewDatabaseComment);
     comment = ASSERT_RESULT(conn.FetchRow<std::string>(kSelectTableComment));
-    ASSERT_EQ(comment, kPg15TableComment);
+    ASSERT_EQ(comment, kNewTableComment);
   }
 }
 
@@ -387,11 +387,11 @@ TEST_P(YsqlMajorUpgradeTest, Schemas) {
   };
 
   {
-    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverPg15));
+    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverNew));
     ASSERT_NO_FATALS(check_tables(conn));
   }
   {
-    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverPg11));
+    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverOld));
     ASSERT_NO_FATALS(check_tables(conn));
   }
 
@@ -602,11 +602,11 @@ TEST_P(YsqlMajorUpgradeTest, YB_RELEASE_ONLY_TEST(MultipleDatabases)) {
 
   ASSERT_OK(UpgradeClusterToMixedMode());
 
-  ASSERT_NO_FATALS(check_dbs(kMixedModeTserverPg11));
-  ASSERT_NO_FATALS(check_dbs(kMixedModeTserverPg15));
+  ASSERT_NO_FATALS(check_dbs(kMixedModeTserverOld));
+  ASSERT_NO_FATALS(check_dbs(kMixedModeTserverNew));
 
-  ASSERT_NO_FATALS(add_row_check_rows(db_map, kMixedModeTserverPg11, ++inserted_row_count));
-  ASSERT_NO_FATALS(add_row_check_rows(db_map, kMixedModeTserverPg15, ++inserted_row_count));
+  ASSERT_NO_FATALS(add_row_check_rows(db_map, kMixedModeTserverOld, ++inserted_row_count));
+  ASSERT_NO_FATALS(add_row_check_rows(db_map, kMixedModeTserverNew, ++inserted_row_count));
 
   ASSERT_OK(FinalizeUpgradeFromMixedMode());
 
@@ -658,8 +658,8 @@ TEST_P(YsqlMajorUpgradeTest, Template1) {
    * - CreateTrigStmt
    * - CreateStatsStmt
    *
-   * Broken statements: these will not be tested because the behavior is broken on both YB pg11 and
-   * YB pg15:
+   * Broken statements: these will not be tested because the behavior is broken on both the old and
+   * the new version:
    * - CreateMatViewStmt
    *
    * Complicated statements: these will be skipped for now because they are complicated to create:
@@ -676,8 +676,8 @@ TEST_P(YsqlMajorUpgradeTest, Template1) {
    * - CreateSchemaStmt
    */
 
-  const auto kPg11Database = "pg11_database";
-  const auto kPg15Database = "pg15_database";
+  const auto kOldDatabase = "old_database";
+  const auto kNewDatabase = "new_database";
 
   static const auto kOddIntegerDomain = "odd_integer";
   static const auto kEventTrigger = "template_event_trigger";
@@ -718,7 +718,7 @@ TEST_P(YsqlMajorUpgradeTest, Template1) {
                                  kSchema, kFunctionInSchema));
   }
 
-  ASSERT_OK(ExecuteStatement(Format("CREATE DATABASE $0", kPg11Database)));
+  ASSERT_OK(ExecuteStatement(Format("CREATE DATABASE $0", kOldDatabase)));
 
   auto check_objects = [this](const std::vector<std::string>& db_names, const size_t tserver) {
     for (auto &db_name : db_names) {
@@ -762,18 +762,18 @@ TEST_P(YsqlMajorUpgradeTest, Template1) {
     }
   };
 
-  ASSERT_NO_FATALS(check_objects({kTemplate1, kPg11Database}, kAnyTserver));
+  ASSERT_NO_FATALS(check_objects({kTemplate1, kOldDatabase}, kAnyTserver));
 
   ASSERT_OK(UpgradeClusterToMixedMode());
 
-  for (auto tserver : {kMixedModeTserverPg11, kMixedModeTserverPg15})
-    ASSERT_NO_FATALS(check_objects({kTemplate1, kPg11Database}, tserver));
+  for (auto tserver : {kMixedModeTserverOld, kMixedModeTserverNew})
+    ASSERT_NO_FATALS(check_objects({kTemplate1, kOldDatabase}, tserver));
 
   ASSERT_OK(FinalizeUpgradeFromMixedMode());
 
-  ASSERT_OK(ExecuteStatement(Format("CREATE DATABASE $0", kPg15Database)));
+  ASSERT_OK(ExecuteStatement(Format("CREATE DATABASE $0", kNewDatabase)));
 
-  ASSERT_NO_FATALS(check_objects({kTemplate1, kPg11Database, kPg15Database}, kAnyTserver));
+  ASSERT_NO_FATALS(check_objects({kTemplate1, kOldDatabase, kNewDatabase}, kAnyTserver));
 
   /*
    * Now drop the objects in each database. This validates that:
@@ -781,7 +781,7 @@ TEST_P(YsqlMajorUpgradeTest, Template1) {
    *    correctly.
    * 2. The objects created in template1 are copied to new databases, but are NOT shared.
    */
-  for (const auto db_name : {kTemplate1, kPg11Database, kPg15Database}) {
+  for (const auto db_name : {kTemplate1, kOldDatabase, kNewDatabase}) {
     auto conn = ASSERT_RESULT(cluster_->ConnectToDB(db_name));
 
     ASSERT_OK(conn.ExecuteFormat("DROP DOMAIN $0", kOddIntegerDomain));
@@ -829,9 +829,9 @@ TEST_P(YsqlMajorUpgradeTest, Template1) {
 TEST_P(YsqlMajorUpgradeTest, FunctionWithSemicolons) {
   {
     auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
-    ASSERT_OK(conn.Execute(R"(CREATE FUNCTION pg11_function() RETURNS text AS $$
+    ASSERT_OK(conn.Execute(R"(CREATE FUNCTION old_function() RETURNS text AS $$
                               BEGIN
-                                  RETURN 'Hello from pg11';
+                                  RETURN 'Hello from the old version';
                               END;
                               $$ LANGUAGE plpgsql;)"));
   }
@@ -839,18 +839,18 @@ TEST_P(YsqlMajorUpgradeTest, FunctionWithSemicolons) {
 
   auto check_function = [this](const size_t tserver) {
     auto conn = ASSERT_RESULT(CreateConnToTs(tserver));
-    auto result = ASSERT_RESULT(conn.FetchRow<std::string>("SELECT pg11_function()"));
-    ASSERT_EQ(result, "Hello from pg11");
+    auto result = ASSERT_RESULT(conn.FetchRow<std::string>("SELECT old_function()"));
+    ASSERT_EQ(result, "Hello from the old version");
   };
-  ASSERT_NO_FATALS(check_function(kMixedModeTserverPg15));
-  ASSERT_NO_FATALS(check_function(kMixedModeTserverPg11));
+  ASSERT_NO_FATALS(check_function(kMixedModeTserverNew));
+  ASSERT_NO_FATALS(check_function(kMixedModeTserverOld));
 
   ASSERT_OK(FinalizeUpgradeFromMixedMode());
 
   {
     auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
-    auto result = ASSERT_RESULT(conn.FetchRow<std::string>("SELECT pg11_function()"));
-    ASSERT_EQ(result, "Hello from pg11");
+    auto result = ASSERT_RESULT(conn.FetchRow<std::string>("SELECT old_function()"));
+    ASSERT_EQ(result, "Hello from the old version");
   }
 }
 
@@ -868,8 +868,8 @@ TEST_P(YsqlMajorUpgradeTest, Matviews) {
     auto result = ASSERT_RESULT(conn.FetchRows<int32_t>("SELECT * FROM mv ORDER BY v"));
     ASSERT_VECTORS_EQ(result, (decltype(result){1, 2, 3, 4, 5, 6}));
   };
-  ASSERT_NO_FATALS(check_matviews(kMixedModeTserverPg15));
-  ASSERT_NO_FATALS(check_matviews(kMixedModeTserverPg11));
+  ASSERT_NO_FATALS(check_matviews(kMixedModeTserverNew));
+  ASSERT_NO_FATALS(check_matviews(kMixedModeTserverOld));
 
   ASSERT_OK(FinalizeUpgradeFromMixedMode());
 
@@ -1025,7 +1025,7 @@ TEST_P(YsqlMajorUpgradeTest, PartitionedTables) {
 
   ASSERT_OK(UpgradeClusterToMixedMode());
   {
-    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverPg15));
+    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverNew));
     ASSERT_NO_FATALS(check_partitions(conn, CheckType::Initial));
     // Insert new rows
     ASSERT_OK(conn.Execute("INSERT INTO t_r VALUES (4, 'four4')"));
@@ -1036,7 +1036,7 @@ TEST_P(YsqlMajorUpgradeTest, PartitionedTables) {
     ASSERT_NO_FATALS(check_partitions(conn, CheckType::MixedMode));
   }
   {
-    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverPg11));
+    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverOld));
     ASSERT_NO_FATALS(check_partitions(conn, CheckType::MixedMode));
     // Delete new rows
     ASSERT_OK(conn.Execute("DELETE FROM t_r WHERE v = 4"));
@@ -1076,14 +1076,14 @@ TEST_P(YsqlMajorUpgradeTest, ColocatedTables) {
     }
   };
   {
-    auto conn = ASSERT_RESULT(cluster_->ConnectToDB("colo", kMixedModeTserverPg15));
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB("colo", kMixedModeTserverNew));
     ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (2, 2)"));
     auto result = ASSERT_RESULT(conn.FetchRows<int>("SELECT k FROM t1"));
     ASSERT_VECTORS_EQ(result, (decltype(result){1, 2}));
     check_index_query(conn, {1, 2});
   }
   {
-    auto conn = ASSERT_RESULT(cluster_->ConnectToDB("colo", kMixedModeTserverPg11));
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB("colo", kMixedModeTserverOld));
     ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (3, 3)"));
     auto result = ASSERT_RESULT(conn.FetchRows<int>("SELECT k FROM t1"));
     ASSERT_VECTORS_EQ(result, (decltype(result){1, 2, 3}));
@@ -1876,7 +1876,7 @@ TEST_P(YsqlMajorUpgradeTest, Indexes) {
   ASSERT_OK(UpgradeClusterToMixedMode());
 
   {
-    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverPg15));
+    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverNew));
     for (const auto& table : {"t1", "t2", "t3", "t4"}) {
       ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (15)", table));
     }
@@ -1884,7 +1884,7 @@ TEST_P(YsqlMajorUpgradeTest, Indexes) {
   }
 
   {
-    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverPg11));
+    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverOld));
     for (const auto& table : {"t1", "t2", "t3", "t4"}) {
       ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (11)", table));
     }
@@ -1974,8 +1974,8 @@ TEST_P(YsqlMajorUpgradeTest, ForeignKeyTest) {
 
   ASSERT_OK(UpgradeClusterToMixedMode());
 
-  ASSERT_NO_FATALS(add_and_check_new_row(kMixedModeTserverPg11));
-  ASSERT_NO_FATALS(add_and_check_new_row(kMixedModeTserverPg15));
+  ASSERT_NO_FATALS(add_and_check_new_row(kMixedModeTserverOld));
+  ASSERT_NO_FATALS(add_and_check_new_row(kMixedModeTserverNew));
 
   ASSERT_OK(FinalizeUpgradeFromMixedMode());
 
@@ -2015,10 +2015,10 @@ class Pg15UpgradeSequenceTest : public YsqlMajorUpgradeTest {
     }
   }
 
-  const std::string kSequencePg11 = "seq_pg11";
-  const std::string kSequencePg15 = "seq_pg15";
-  int seq_val_pg11_ = 1;
-  int seq_val_pg15_ = 1;
+  const std::string kSequenceOld = "seq_old";
+  const std::string kSequenceNew = "seq_new";
+  int seq_val_old_ = 1;
+  int seq_val_new_ = 1;
 };
 
 INSTANTIATE_YSQL_MAJOR_UPGRADE_TEST_SUITE(Pg15UpgradeSequenceTest);
@@ -2105,11 +2105,11 @@ TEST_P(YsqlMajorUpgradeTest, YbGinIndex) {
   ASSERT_OK(UpgradeClusterToMixedMode());
 
   {
-    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverPg11));
+    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverOld));
     ASSERT_NO_FATALS(check_and_insert_rows(conn, num_rows));
   }
   {
-    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverPg15));
+    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverNew));
     ASSERT_NO_FATALS(check_and_insert_rows(conn, num_rows));
   }
 
@@ -2120,7 +2120,7 @@ TEST_P(YsqlMajorUpgradeTest, YbGinIndex) {
     ASSERT_NO_FATALS(check_and_insert_rows(conn, num_rows));
 
     // test dropping and recreating the indexes, to validate that these DDLs
-    // still work as expected in pg15
+    // still work as expected in the new version
     for (const auto &index : kGinIndexes) {
       ASSERT_OK(conn.ExecuteFormat("DROP INDEX $0", index.first));
     }
@@ -2131,22 +2131,22 @@ TEST_P(YsqlMajorUpgradeTest, YbGinIndex) {
 }
 
 TEST_P(Pg15UpgradeSequenceTest, Sequences) {
-  ASSERT_OK(ExecuteStatement(Format("CREATE SEQUENCE $0", kSequencePg11)));
+  ASSERT_OK(ExecuteStatement(Format("CREATE SEQUENCE $0", kSequenceOld)));
 
   {
     auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
-    ASSERT_NO_FATALS(Take3Values(conn, kSequencePg11, seq_val_pg11_));
+    ASSERT_NO_FATALS(Take3Values(conn, kSequenceOld, seq_val_old_));
   }
 
   ASSERT_OK(UpgradeClusterToMixedMode());
 
   {
-    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverPg15));
-    ASSERT_NO_FATALS(Take3Values(conn, kSequencePg11, seq_val_pg11_));
+    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverNew));
+    ASSERT_NO_FATALS(Take3Values(conn, kSequenceOld, seq_val_old_));
   }
   {
-    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverPg11));
-    ASSERT_NO_FATALS(Take3Values(conn, kSequencePg11, seq_val_pg11_));
+    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverOld));
+    ASSERT_NO_FATALS(Take3Values(conn, kSequenceOld, seq_val_old_));
   }
 
   ASSERT_OK(FinalizeUpgradeFromMixedMode());
@@ -2154,16 +2154,16 @@ TEST_P(Pg15UpgradeSequenceTest, Sequences) {
   // Take three values from a random tserver
   {
     auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
-    ASSERT_NO_FATALS(Take3Values(conn, kSequencePg11, seq_val_pg11_));
+    ASSERT_NO_FATALS(Take3Values(conn, kSequenceOld, seq_val_old_));
   }
 
-  ASSERT_OK(ExecuteStatement(Format("CREATE SEQUENCE $0 CACHE 1", kSequencePg15)));
+  ASSERT_OK(ExecuteStatement(Format("CREATE SEQUENCE $0 CACHE 1", kSequenceNew)));
 
   // Take three values from a random tserver, twice (to validate caching on the new sequence)
   for (int i = 0; i < 2; i++) {
     auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
-    ASSERT_NO_FATALS(Take3Values(conn, kSequencePg11, seq_val_pg11_));
-    ASSERT_NO_FATALS(Take3Values(conn, kSequencePg15, seq_val_pg15_));
+    ASSERT_NO_FATALS(Take3Values(conn, kSequenceOld, seq_val_old_));
+    ASSERT_NO_FATALS(Take3Values(conn, kSequenceNew, seq_val_new_));
   }
 }
 
@@ -2173,18 +2173,18 @@ TEST_P(Pg15UpgradeSequenceTest, IdentityColumn) {
 
   {
     auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
-    ASSERT_NO_FATALS(Add3Rows(conn, kSequencePg11, seq_val_pg11_));
+    ASSERT_NO_FATALS(Add3Rows(conn, kSequenceOld, seq_val_old_));
   }
 
   ASSERT_OK(UpgradeClusterToMixedMode());
 
   {
-    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverPg15));
-    ASSERT_NO_FATALS(Add3Rows(conn, kSequencePg11, seq_val_pg11_));
+    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverNew));
+    ASSERT_NO_FATALS(Add3Rows(conn, kSequenceOld, seq_val_old_));
   }
   {
-    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverPg11));
-    ASSERT_NO_FATALS(Add3Rows(conn, kSequencePg11, seq_val_pg11_));
+    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverOld));
+    ASSERT_NO_FATALS(Add3Rows(conn, kSequenceOld, seq_val_old_));
   }
 
   ASSERT_OK(FinalizeUpgradeFromMixedMode());
@@ -2192,17 +2192,17 @@ TEST_P(Pg15UpgradeSequenceTest, IdentityColumn) {
   // Take three values from a random tserver
   {
     auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
-    ASSERT_NO_FATALS(Add3Rows(conn, kSequencePg11, seq_val_pg11_));
+    ASSERT_NO_FATALS(Add3Rows(conn, kSequenceOld, seq_val_old_));
   }
 }
 
 TEST_P(YsqlMajorUpgradeTest, Tablespaces) {
   const auto simple_spc = "ts_invalid";
-  const auto pg11_spc = "ts11";
-  const auto pg15_spc = "ts15";
+  const auto old_spc = "ts_old";
+  const auto new_spc = "ts_new";
   const auto simple_tbl = "tbl_invalid";
-  const auto pg11_tbl = "tbl11";
-  const auto pg15_tbl = "tbl15";
+  const auto old_tbl = "tbl_old";
+  const auto new_tbl = "tbl_new";
   const auto create_table = "CREATE TABLE $0 (a int) TABLESPACE $1";
   const auto create_tablespace = R"#(
     CREATE TABLESPACE $0 WITH (replica_placement='{
@@ -2218,20 +2218,20 @@ TEST_P(YsqlMajorUpgradeTest, Tablespaces) {
 
   std::map<std::string, int> expected_rows = {
     {simple_tbl, 0},
-    {pg11_tbl, 0},
-    {pg15_tbl, 0}
+    {old_tbl, 0},
+    {new_tbl, 0}
   };
 
   std::map<std::string, std::string> expected_tablespaces = {
     {simple_tbl, simple_spc},
-    {pg11_tbl, pg11_spc},
+    {old_tbl, old_spc},
   };
 
   {
     auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
     ASSERT_OK(conn.ExecuteFormat("CREATE TABLESPACE $0 LOCATION '/invalid'", simple_spc));
-    ASSERT_OK(conn.ExecuteFormat(create_tablespace, pg11_spc));
-    ASSERT_OK(conn.ExecuteFormat(create_table, pg11_tbl, pg11_spc));
+    ASSERT_OK(conn.ExecuteFormat(create_tablespace, old_spc));
+    ASSERT_OK(conn.ExecuteFormat(create_table, old_tbl, old_spc));
     ASSERT_OK(conn.ExecuteFormat(create_table, simple_tbl, simple_spc));
   }
 
@@ -2266,9 +2266,9 @@ TEST_P(YsqlMajorUpgradeTest, Tablespaces) {
 
   {
     auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
-    ASSERT_OK(conn.ExecuteFormat(create_tablespace, pg15_spc));
-    ASSERT_OK(conn.ExecuteFormat(create_table, pg15_tbl, pg15_spc));
-    expected_tablespaces[pg15_tbl] = pg15_spc;
+    ASSERT_OK(conn.ExecuteFormat(create_tablespace, new_spc));
+    ASSERT_OK(conn.ExecuteFormat(create_table, new_tbl, new_spc));
+    expected_tablespaces[new_tbl] = new_spc;
   }
 
   ASSERT_OK(check_tablespace());
@@ -2337,8 +2337,8 @@ TEST_P(YsqlMajorUpgradeTest, DroppedColumnTest) {
 
   ASSERT_OK(UpgradeClusterToMixedMode());
 
-  ASSERT_OK(run_validations(kMixedModeTserverPg11));
-  ASSERT_OK(run_validations(kMixedModeTserverPg15));
+  ASSERT_OK(run_validations(kMixedModeTserverOld));
+  ASSERT_OK(run_validations(kMixedModeTserverNew));
 
   ASSERT_OK(FinalizeUpgradeFromMixedMode());
 
@@ -2425,12 +2425,12 @@ TEST_P(YsqlMajorUpgradeTest, Analyze) {
   ASSERT_OK(RestartAllMastersInCurrentVersion(kNoDelayBetweenNodes));
   ASSERT_OK(PerformYsqlMajorCatalogUpgrade());
   check_analyze(kAnyTserver, {{kStatsUpdateError}});
-  LOG(INFO) << "Restarting yb-tserver " << kMixedModeTserverPg15 << " in current version";
-  auto mixed_mode_pg15_tserver = cluster_->tablet_server(kMixedModeTserverPg15);
+  LOG(INFO) << "Restarting yb-tserver " << kMixedModeTserverNew << " in current version";
+  auto mixed_mode_new_tserver = cluster_->tablet_server(kMixedModeTserverNew);
   ASSERT_OK(RestartTServerInCurrentVersion(
-      *mixed_mode_pg15_tserver, /*wait_for_cluster_to_stabilize=*/true));
-  check_analyze(kMixedModeTserverPg11, {{kNoRandStateError, kStatsUpdateError}});
-  check_analyze(kMixedModeTserverPg15, {{kNoRandStateError, kStatsUpdateError}});
+      *mixed_mode_new_tserver, /*wait_for_cluster_to_stabilize=*/true));
+  check_analyze(kMixedModeTserverOld, {{kNoRandStateError, kStatsUpdateError}});
+  check_analyze(kMixedModeTserverNew, {{kNoRandStateError, kStatsUpdateError}});
   ASSERT_OK(UpgradeAllTserversFromMixedMode());
   check_analyze(kAnyTserver, {{kStatsUpdateError}});
   ASSERT_OK(FinalizeUpgrade());

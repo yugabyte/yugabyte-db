@@ -129,6 +129,8 @@ static bool yb_conn_mgr_client_guc_report_enabled = true;
 char	   *yb_ycm_internal_client_addr;
 int			yb_ycm_internal_client_port;
 char	   *yb_conn_mgr_client_hostname;
+char	   *yb_ycm_internal_server_addr;
+int			yb_ycm_internal_server_port;
 
 static int	GUC_check_errcode_value;
 
@@ -3143,12 +3145,16 @@ ReportGUCOption(struct config_generic *record)
 					YbSendConnMgrParamStatus(record->name, raw_val, flags);
 				else
 				{
-					uint8		stored_flags =
-						flags & ~YB_PARAM_STATUS_REPORT_ENABLED;
-
-					if (stored_flags & ~YB_PARAM_STATUS_SKIP_CHECK_ON_REPLAY)
+					/*
+					 * YB: Send raw_val for ConnMgr to store and replay, then
+					 * client_val for it to forward to the client.
+					 */
+					if (flags & (YB_PARAM_STATUS_SOURCE_STARTUP |
+								 YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION |
+								 YB_PARAM_STATUS_SESSION_VAL_RESET |
+								 YB_PARAM_STATUS_DEFAULT_VAL_RESET))
 						YbSendConnMgrParamStatus(record->name, raw_val,
-												 stored_flags);
+												 flags & ~YB_PARAM_STATUS_REPORT_ENABLED);
 					YbSendConnMgrParamStatus(record->name, client_val,
 											 YB_PARAM_STATUS_REPORT_ENABLED);
 				}
