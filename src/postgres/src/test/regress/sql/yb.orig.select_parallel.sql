@@ -11,11 +11,19 @@ create function sp_parallel_restricted(int) returns int as
 
 -- enable parallel query for YB tables
 set yb_parallel_range_rows  to 1;
+/* YB: The tests below need parallel scans of small tables.  Upstream gets
+ * them from min_parallel_table_scan_size = 0, which has no effect on YB
+ * tables.  At the default yb_parallel_range_size the planner estimates one
+ * parallel range for each test table, and does not divide the cost of
+ * scanning one range among the workers.
+ */
+set yb_parallel_range_size to '32kB';
 set yb_enable_base_scans_cost_model to true;
 
 -- encourage use of parallel plans
 set parallel_setup_cost=0;
 set parallel_tuple_cost=0;
+set yb_parallel_setup_cost_per_relation=0;
 set min_parallel_table_scan_size=0;
 set max_parallel_workers_per_gather=4;
 

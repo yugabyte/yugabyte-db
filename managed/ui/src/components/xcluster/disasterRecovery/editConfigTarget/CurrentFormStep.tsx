@@ -8,6 +8,7 @@ interface CurrentFormStepProps {
   storageConfigUuid: string;
   sourceUniverseUuid: string;
   targetUniverseUuid: string;
+  isAutomaticDdlMode: boolean;
 }
 
 export const CurrentFormStep = ({
@@ -15,7 +16,8 @@ export const CurrentFormStep = ({
   isFormDisabled,
   storageConfigUuid,
   sourceUniverseUuid,
-  targetUniverseUuid
+  targetUniverseUuid,
+  isAutomaticDdlMode
 }: CurrentFormStepProps) => {
   switch (currentFormStep) {
     case FormStep.SELECT_TARGET_UNIVERSE:
@@ -23,6 +25,7 @@ export const CurrentFormStep = ({
         <SelectTargetUniverseStep
           sourceUniverseUuid={sourceUniverseUuid}
           targetUniverseUuid={targetUniverseUuid}
+          isAutomaticDdlMode={isAutomaticDdlMode}
           isFormDisabled={isFormDisabled}
         />
       );

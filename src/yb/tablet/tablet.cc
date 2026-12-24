@@ -333,9 +333,7 @@ DEFINE_RUNTIME_bool(use_cross_split_key_detection_algorithm, true,
     "space (hash-partitioned tables only).");
 TAG_FLAG(use_cross_split_key_detection_algorithm, advanced);
 
-DEFINE_RUNTIME_uint32(cdcsdk_retention_barrier_no_revision_interval_secs, 120,
-    "Duration for which CDCSDK retention barriers cannot be revised from the "
-    "cdcsdk_block_barrier_revision_start_time");
+DECLARE_uint32(cdcsdk_retention_barrier_no_revision_interval_secs);
 
 DEFINE_RUNTIME_bool(ycql_rocksdb_use_delta_encoding, true,
     "Whether to use delta encoding to compress keys inside data blocks for YCQL.");
@@ -1681,6 +1679,16 @@ void Tablet::CleanupIntentFiles() {
       "Submit cleanup intent files failed");
 }
 
+Result<HybridTime> Tablet::SafeTimeBelowRunningTransactions() {
+  auto result = VERIFY_RESULT(SafeTime(RequireLease::kFalse));
+  if (auto* participant = transaction_participant()) {
+    auto min_running_ht = participant->MinRunningHybridTime();
+    SCHECK_NE(min_running_ht, HybridTime::kInvalid, TryAgain, "Transactions are not loaded yet");
+    result.MakeAtMost(min_running_ht.Decremented());
+  }
+  return result;
+}
+
 HybridTime Tablet::GetMinStartHTRunningTxnsForCDCProducer() const {
   HybridTime min_start_ht_running_txns = HybridTime::kInvalid;
   if (PREDICT_FALSE(FLAGS_TEST_simulate_load_txn_for_cdc)) {
@@ -2456,8 +2464,9 @@ Status Tablet::ApplyKeyValueRowOperations(
     rocksdb::WriteBatch intents_write_batch;
     docdb::NonTransactionalBatchWriter batcher(
         put_batch, write_hybrid_time, batch_hybrid_time, intents_db_.get(), &intents_write_batch,
-        GetSchemaPackingProvider(), frontiers, vector_indexes_->List().impl(), apply_to_storages,
-        table_type(), &can_advance_intents_flush_op_id_, xcluster_target_applied);
+        key_bounds_, GetSchemaPackingProvider(), frontiers, vector_indexes_->List().impl(),
+        apply_to_storages, table_type(), &can_advance_intents_flush_op_id_,
+        xcluster_target_applied);
 
     rocksdb::WriteBatch regular_write_batch;
     regular_write_batch.SetDirectWriter(&batcher);

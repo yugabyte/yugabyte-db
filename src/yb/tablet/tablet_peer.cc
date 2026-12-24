@@ -106,14 +106,8 @@ using std::vector;
 DEFINE_test_flag(int32, delay_init_tablet_peer_ms, 0,
                  "Wait before executing init tablet peer for specified amount of milliseconds.");
 
-DEFINE_UNKNOWN_int32(cdc_min_replicated_index_considered_stale_secs, 1800,
-    "If cdc_min_replicated_index hasn't been replicated in this amount of time, we reset its"
-    "value to max int64 to avoid retaining any logs");
-
-DEFINE_RUNTIME_int32(cdc_min_replicated_index_considered_stale_secs_master, 14400 /* 4 hours */,
-    "Same as cdc_min_replicated_index_considered_stale_secs but applied to the sys catalog tablet "
-    "on master. A higher default (4 hours) prevents premature reset of retention barriers on "
-    "master followers that receive less frequent barrier updates.");
+DECLARE_int32(cdc_min_replicated_index_considered_stale_secs);
+DECLARE_int32(cdc_min_replicated_index_considered_stale_secs_master);
 
 DEFINE_UNKNOWN_bool(propagate_safe_time, true,
     "Propagate safe time to read from leader to followers");
@@ -1036,6 +1030,11 @@ CoarseTimePoint TabletPeer::MaybeEnterQuiescentMode(CoarseTimePoint now) {
   auto consensus = GetRaftConsensus();
   auto status = consensus.ok()
       ? EnterQuiescentMode((*consensus)->GetLastReceivedOpId()) : consensus.status();
+  if (status.IsIncomplete()) {
+    // Peers report fsyncs in Raft heartbeats, so waiting a whole idle period is not needed.
+    VLOG_WITH_PREFIX(1) << "Not entering quiescent mode yet: " << status;
+    return now + std::min(idle_time, CoarseDuration(5s));
+  }
   if (status.IsTryAgain() || status.IsNotSupported()) {
     VLOG_WITH_PREFIX(1) << "Not entering quiescent mode: " << status;
   } else {
@@ -1087,10 +1086,14 @@ Status TabletPeer::EnterQuiescentMode(const OpId& op_id) {
   if (consensus->GetPendingConfigOpId().is_valid_not_empty()) {
     return STATUS(TryAgain, "Pending config change");
   }
-  // A peer behind op_id could only catch up through remote bootstrap.
-  const auto all_replicated_index = consensus->GetAllReplicatedIndex();
-  if (all_replicated_index < op_id.index) {
-    return STATUS_FORMAT(TryAgain, "Replicated to all peers up to $0", all_replicated_index);
+  // A peer behind op_id could only catch up through remote bootstrap. A peer that only received
+  // op_id could still lose it in a power loss.
+  // op_id is committed, so the all durable op covers it when it is not earlier in term or index.
+  const auto all_durable_op_id = consensus->GetAllDurableOpId();
+  if (all_durable_op_id < op_id || all_durable_op_id.index < op_id.index) {
+    // An idle log is synced only on request, e.g. after bootstrap replayed it.
+    log_->WalState(op_id);
+    return STATUS_FORMAT(Incomplete, "Durable on all peers up to $0", all_durable_op_id);
   }
   // An operation stays tracked until it is applied, so this also checks that op_id was applied.
   if (!operation_tracker_.GetPendingOperations().empty()) {
