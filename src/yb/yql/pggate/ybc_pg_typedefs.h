@@ -904,7 +904,8 @@ typedef struct {
   // length of host should be equal to INET6_ADDRSTRLEN
   char host[46];
   // With Ysql Connection Manager the client address changes with the logical client, so host,
-  // which is set once at backend startup, is not used.
+  // which is set once at backend startup, is not used. This is a pointer because postgres sets the
+  // value from a startup packet GUC, after pggate is initialized.
   const bool* is_conn_mgr_client;
 } YbcPgAshConfig;
 
