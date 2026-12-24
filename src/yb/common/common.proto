@@ -183,6 +183,13 @@ message PgVectorIdxOptionsPB {
   // Schema::NumHashGroupAndRangeComponents, so the tenant never covers the full primary key.
   // A search covers only the tenant of the query, see PgVectorReadOptionsPB::tenant.
   optional uint32 tenant_hash_group_and_range_components = 11;
+
+  // Non-key columns of the indexed table whose values are stored in the payload (the INCLUDE
+  // columns of the index), so search can evaluate filters without reading the rows.
+  // Set only together with store_payload.
+  // TODO(#37878): Writes do not maintain the values yet, so an update of a covered column leaves
+  // a stale value. Indexes created before they do must be recreated.
+  repeated uint32 covered_column_ids = 12;
 }
 
 message PgHnswReadOptionsPB {

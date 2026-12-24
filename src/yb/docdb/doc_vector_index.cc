@@ -279,7 +279,8 @@ class DocVectorIndexInsertBatchImpl : public DocVectorIndexInsertBatch {
       : store_payload_(store_payload), tenant_components_(tenant_components),
         skip_zero_vectors_(skip_zero_vectors) {}
 
-  Status Add(Slice value, Slice ybctid, DocHybridTime write_time) override {
+  Status Add(
+      Slice value, Slice ybctid, DocHybridTime write_time, Slice covered) override {
     if (FLAGS_TEST_vector_index_skip_payload_write_time) {
       write_time = DocHybridTime::kInvalid;
     }
@@ -317,9 +318,10 @@ class DocVectorIndexInsertBatchImpl : public DocVectorIndexInsertBatch {
         // Sorts after every key of the row.
         dockv::KeyBytes corrupted_ybctid(ybctid, dockv::KeyEntryTypeAsChar::kMaxByte);
         payload = dockv::DocVectorIndexPayload(
-            corrupted_ybctid.AsSlice(), tenant_prefix_size, write_time);
+            corrupted_ybctid.AsSlice(), tenant_prefix_size, write_time, covered);
       } else {
-        payload = dockv::DocVectorIndexPayload(ybctid, tenant_prefix_size, write_time);
+        payload = dockv::DocVectorIndexPayload(
+            ybctid, tenant_prefix_size, write_time, covered);
       }
     }
     entries_.push_back(vector_index::VectorLSMInsertEntry<Vector> {
@@ -521,6 +523,7 @@ class DocVectorIndexImpl : public DocVectorIndex {
   DocVectorIndexImpl(
       const TableId& table_id, const PgVectorIdxOptionsPB& options, HybridTime hybrid_time,
       Slice indexed_table_key_prefix, TableWritesReverseMapping table_writes_reverse_mapping,
+      DocVectorIndexCoveredColumnsPtr covered_columns,
       DocVectorIndexContextPtr vector_index_context,
       const hnsw::BlockCachePtr& block_cache, const MemTrackerPtr& mem_tracker,
       const MetricEntityPtr& metric_entity)
@@ -529,6 +532,7 @@ class DocVectorIndexImpl : public DocVectorIndex {
         options_(options),
         stores_payload_(options.store_payload() || !table_writes_reverse_mapping),
         table_writes_reverse_mapping_(table_writes_reverse_mapping),
+        covered_columns_(std::move(covered_columns)),
         hybrid_time_(hybrid_time),
         context_(std::move(vector_index_context)),
         block_cache_(block_cache),
@@ -544,6 +548,10 @@ class DocVectorIndexImpl : public DocVectorIndex {
 
   bool StoresPayload() const override {
     return stores_payload_;
+  }
+
+  const DocVectorIndexCoveredColumns* covered_columns() const override {
+    return covered_columns_.get();
   }
 
   Result<bool> IsEligibleVector(Slice value) const override {
@@ -1121,6 +1129,7 @@ class DocVectorIndexImpl : public DocVectorIndex {
   const PgVectorIdxOptionsPB options_;
   const bool stores_payload_;
   const bool table_writes_reverse_mapping_;
+  const DocVectorIndexCoveredColumnsPtr covered_columns_;
   const HybridTime hybrid_time_;
   const DocVectorIndexContextPtr context_;
   const hnsw::BlockCachePtr block_cache_;
@@ -1249,14 +1258,15 @@ Result<DocVectorIndexPtr> CreateDocVectorIndex(
     HybridTime hybrid_time,
     uint64_t split_generation,
     const qlexpr::IndexInfo& index_info,
+    DocVectorIndexCoveredColumnsPtr covered_columns,
     DocVectorIndexContextPtr vector_index_context,
     const hnsw::BlockCachePtr& block_cache,
     const MemTrackerPtr& mem_tracker,
     const MetricEntityPtr& metric_entity) {
   auto result = std::make_shared<DocVectorIndexImpl<std::vector<float>, float>>(
       index_info.table_id(), index_info.vector_idx_options(), hybrid_time, indexed_table_key_prefix,
-      table_writes_reverse_mapping, std::move(vector_index_context), block_cache, mem_tracker,
-      metric_entity);
+      table_writes_reverse_mapping, std::move(covered_columns), std::move(vector_index_context),
+      block_cache, mem_tracker, metric_entity);
   RETURN_NOT_OK(result->Open(log_prefix, storage_dir, split_generation, thread_pool_provider));
   return result;
 }

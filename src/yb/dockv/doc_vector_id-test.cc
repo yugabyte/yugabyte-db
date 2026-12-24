@@ -198,7 +198,8 @@ TEST(DocVectorIdTest, MetaValueToStringTombstone) {
 TEST(DocVectorIdTest, VectorIndexPayload) {
   const Slice kYbctid("test_ybctid");
   auto payload = DocVectorIndexPayload(
-      kYbctid, /* tenant_prefix_size= */ 0, /* write_time= */ DocHybridTime::kInvalid);
+      kYbctid, /* tenant_prefix_size= */ 0, /* write_time= */ DocHybridTime::kInvalid,
+      /* covered= */ Slice());
   // Only the ybctid flag, which older releases read.
   ASSERT_EQ(payload.AsSlice()[0], 0x01);
   ASSERT_EQ(ASSERT_RESULT(DocVectorIndexPayloadYbctid(payload.AsSlice())), kYbctid);
@@ -216,7 +217,8 @@ TEST(DocVectorIdTest, VectorIndexPayload) {
 TEST(DocVectorIdTest, VectorIndexPayloadWithTenant) {
   const Slice kYbctid("test_ybctid");
   constexpr size_t kTenantPrefixSize = 4;
-  auto payload = DocVectorIndexPayload(kYbctid, kTenantPrefixSize, DocHybridTime::kInvalid);
+  auto payload = DocVectorIndexPayload(
+      kYbctid, kTenantPrefixSize, DocHybridTime::kInvalid, /* covered= */ Slice());
   auto content = ASSERT_RESULT(DecodeDocVectorIndexPayload(payload.AsSlice()));
   ASSERT_EQ(content.ybctid, kYbctid);
   ASSERT_EQ(content.tenant, kYbctid.Prefix(kTenantPrefixSize));
@@ -244,12 +246,30 @@ TEST(DocVectorIdTest, VectorIndexPayloadWithTenant) {
   ASSERT_NOK(DecodeDocVectorIndexPayload(Slice()));
 }
 
+TEST(DocVectorIdTest, VectorIndexPayloadWithCoveredColumns) {
+  const Slice kYbctid("test_ybctid");
+  const Slice kCovered("covered_columns");
+  const DocHybridTime kWriteTime(HybridTime(1234567890), /* write_id= */ 7);
+  for (auto write_time : {kWriteTime, DocHybridTime::kInvalid}) {
+    auto payload = DocVectorIndexPayload(
+        kYbctid, /* tenant_prefix_size= */ 4, write_time, kCovered);
+    auto content = ASSERT_RESULT(DecodeDocVectorIndexPayload(payload.AsSlice()));
+    ASSERT_EQ(content.ybctid, kYbctid);
+    ASSERT_EQ(content.tenant, kYbctid.Prefix(4));
+    ASSERT_EQ(content.write_time, write_time);
+    ASSERT_EQ(content.covered, kCovered);
+    ASSERT_NOK(DecodeDocVectorIndexPayload(payload.AsSlice().WithoutSuffix(1)));
+    ASSERT_NOK(DecodeDocVectorIndexPayload(payload.AsSlice().ToBuffer() + "x"));
+  }
+}
+
 TEST(DocVectorIdTest, VectorIndexPayloadWithWriteTime) {
   const Slice kYbctid("test_ybctid");
   constexpr size_t kTenantPrefixSize = 4;
   const DocHybridTime kWriteTime(HybridTime(1234567890), /* write_id= */ 7);
   for (auto tenant_prefix_size : {size_t{0}, kTenantPrefixSize}) {
-    auto payload = DocVectorIndexPayload(kYbctid, tenant_prefix_size, kWriteTime);
+    auto payload = DocVectorIndexPayload(
+        kYbctid, tenant_prefix_size, kWriteTime, /* covered= */ Slice());
     auto content = ASSERT_RESULT(DecodeDocVectorIndexPayload(payload.AsSlice()));
     ASSERT_EQ(content.ybctid, kYbctid);
     ASSERT_EQ(content.tenant, kYbctid.Prefix(tenant_prefix_size));

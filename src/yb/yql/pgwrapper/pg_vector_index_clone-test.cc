@@ -48,6 +48,7 @@
 #include "yb/yql/pgwrapper/pg_vector_index_test_base.h"
 
 DECLARE_bool(enable_automatic_tablet_splitting);
+DECLARE_bool(vector_index_enable_covered_columns);
 DECLARE_bool(vector_index_store_payload);
 DECLARE_string(vector_index_backend);
 DECLARE_uint32(vector_index_tenant_hash_group_and_range_components);
@@ -207,6 +208,61 @@ TEST_P(PgVectorIndexCloneTest, CloneRemapsVectorIndexMap) {
       ASSERT_RESULT(clone_conn.FetchRow<int64_t>(Format(
           "SELECT id FROM test ORDER BY $0 LIMIT 1", DistanceToQuery(Vector(1))))),
       1);
+}
+
+// The index options of the clone match the source, covered column ids included, even with a dropped
+// column.
+TEST_P(PgVectorIndexCloneTest, CloneCoveredIndexAfterDroppedColumn) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_automatic_tablet_splitting) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_covered_columns) = true;
+
+  {
+    auto admin_conn = ASSERT_RESULT(PgMiniTestBase::Connect());
+    ASSERT_OK(admin_conn.ExecuteFormat(
+        "CREATE DATABASE $0$1", kSourceDb, IsColocated() ? " COLOCATION = true" : ""));
+  }
+  auto conn = ASSERT_RESULT(ConnectToDB(kSourceDb));
+  ASSERT_OK(conn.Execute("CREATE EXTENSION vector"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "CREATE TABLE test (id int PRIMARY KEY, old int, other int, embedding vector(3), "
+      "category int)$0", IsColocated() ? " WITH (COLOCATED = 1)" : " SPLIT INTO 1 TABLETS"));
+  ASSERT_OK(conn.Execute("ALTER TABLE test DROP COLUMN old"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "CREATE INDEX $0 ON test USING ybhnsw (embedding vector_l2_ops) INCLUDE (category)",
+      kVectorIndexName));
+  ASSERT_OK(conn.Execute("INSERT INTO test VALUES (7, 1, '[1, 0, 0]', 3)"));
+  const auto source_index_id = ASSERT_RESULT(FindTableId(kSourceDb, kVectorIndexName));
+  auto source_index = ASSERT_RESULT(client_->OpenTable(source_index_id));
+  const auto source_options = source_index->index_info().vector_idx_options();
+  ASSERT_EQ(source_options.covered_column_ids_size(), 1);
+
+  ASSERT_OK(CloneSourceDb());
+
+  const auto clone_index_id = ASSERT_RESULT(FindTableId(kCloneDb, kVectorIndexName));
+  auto clone_index = ASSERT_RESULT(client_->OpenTable(clone_index_id));
+  const auto& options = clone_index->index_info().vector_idx_options();
+  ASSERT_EQ(options.column_id(), source_options.column_id());
+  ASSERT_EQ(options.covered_column_ids_size(), 1);
+  ASSERT_EQ(options.covered_column_ids(0), source_options.covered_column_ids(0));
+
+  size_t num_cloned_indexes = 0;
+  for (const auto& peer : ListTabletPeersWithVectorIndexes(cluster_.get())) {
+    auto tablet = ASSERT_RESULT(peer->shared_tablet());
+    for (const auto& vector_index : *tablet->vector_indexes().List()) {
+      if (vector_index->table_id() == clone_index_id) {
+        ++num_cloned_indexes;
+        ASSERT_NE(vector_index->covered_columns(), nullptr);
+      }
+    }
+  }
+  ASSERT_GE(num_cloned_indexes, 1);
+
+  auto clone_conn = ASSERT_RESULT(ConnectToDB(kCloneDb));
+  ASSERT_OK(clone_conn.Execute("SET enable_seqscan = off"));
+  auto rows = ASSERT_RESULT(clone_conn.FetchRows<int32_t>(
+      "SELECT id FROM test ORDER BY embedding <-> '[1, 0, 0]' LIMIT 1"));
+  ASSERT_EQ(rows, (std::vector<int32_t>{7}));
 }
 
 // The snapshot a clone restores holds the storage of every vector index of the source tablet,
@@ -730,6 +786,70 @@ TEST_P(PgVectorIndexBackupRestoreTest, IndexAfterDroppedColumn) {
   ASSERT_OK(conn.Execute("SET enable_seqscan = off"));
   auto rows = ASSERT_RESULT(conn.FetchRows<int32_t>(Format(
       "SELECT id FROM $0 ORDER BY v <-> '[0, 1, 0]' LIMIT 1", kTable)));
+  ASSERT_EQ(rows, (std::vector<int32_t>{7}));
+}
+
+// Restore puts the source column ids back into the covered column ids.
+TEST_P(PgVectorIndexBackupRestoreTest, CoveredIndexAfterDroppedColumn) {
+  if (!UseYbController()) {
+    GTEST_SKIP() << "Restoring the snapshot superblock goes through yb-controller";
+  }
+  ASSERT_OK(cluster_->StartYbControllerServers());
+
+  constexpr auto kSourceDb = "vec_restore_db";
+  constexpr auto kRestoredDb = "vec_restored_db";
+  constexpr auto kTable = "t";
+  constexpr auto kIndex = "v_idx";
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_covered_columns) = true;
+  {
+    auto admin = ASSERT_RESULT(PgMiniTestBase::Connect());
+    ASSERT_OK(admin.ExecuteFormat(
+        "CREATE DATABASE $0$1", kSourceDb, IsColocated() ? " COLOCATION = true" : ""));
+    auto conn = ASSERT_RESULT(ConnectToDB(kSourceDb));
+    ASSERT_OK(conn.Execute("CREATE EXTENSION vector"));
+    ASSERT_OK(conn.ExecuteFormat(
+        "CREATE TABLE $0 (id int PRIMARY KEY, old int, other int, embedding vector(3), "
+        "category int)", kTable));
+    ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 DROP COLUMN old", kTable));
+    ASSERT_OK(conn.ExecuteFormat(
+        "CREATE INDEX $0 ON $1 USING ybhnsw (embedding vector_l2_ops) INCLUDE (category)", kIndex,
+        kTable));
+    ASSERT_OK(WaitForVectorIndexBackfills(1, "source index backfill"));
+    ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (7, 1, '[1, 0, 0]', 3)", kTable));
+  }
+  auto source_index =
+      ASSERT_RESULT(client_->OpenTable(ASSERT_RESULT(GetTableId(kSourceDb, kIndex))));
+  const auto source_options = source_index->index_info().vector_idx_options();
+  ASSERT_EQ(source_options.covered_column_ids_size(), 1);
+
+  tools::TmpDirProvider tmp_dir;
+  ASSERT_OK(tools::CreateBackup(*cluster_, tmp_dir, Format("ysql.$0", kSourceDb)));
+  ASSERT_OK(tools::RestoreBackup(*cluster_, tmp_dir, Format("ysql.$0", kRestoredDb)));
+
+  auto index = ASSERT_RESULT(client_->OpenTable(ASSERT_RESULT(GetTableId(kRestoredDb, kIndex))));
+  const auto& options = index->index_info().vector_idx_options();
+  ASSERT_EQ(options.column_id(), source_options.column_id());
+  ASSERT_EQ(options.covered_column_ids_size(), 1);
+  ASSERT_EQ(options.covered_column_ids(0), source_options.covered_column_ids(0));
+
+  size_t num_restored_indexes = 0;
+  for (const auto& peer : ListTabletPeersWithVectorIndexes(cluster_.get())) {
+    auto tablet = ASSERT_RESULT(peer->shared_tablet());
+    for (const auto& vector_index : *tablet->vector_indexes().List()) {
+      if (vector_index->table_id() == index->id()) {
+        ++num_restored_indexes;
+        ASSERT_NE(vector_index->covered_columns(), nullptr);
+      }
+    }
+  }
+  ASSERT_EQ(num_restored_indexes, 1);
+
+  auto conn = ASSERT_RESULT(ConnectToDB(kRestoredDb));
+  ASSERT_OK(conn.Execute("SET enable_seqscan = off"));
+  auto rows = ASSERT_RESULT(conn.FetchRows<int32_t>(Format(
+      "SELECT id FROM $0 ORDER BY embedding <-> '[1, 0, 0]' LIMIT 1", kTable)));
   ASSERT_EQ(rows, (std::vector<int32_t>{7}));
 }
 
