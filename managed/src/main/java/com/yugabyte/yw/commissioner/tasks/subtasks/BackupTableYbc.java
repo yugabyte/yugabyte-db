@@ -213,9 +213,11 @@ public class BackupTableYbc extends YbcTaskBase {
     } catch (Throwable e) {
       // Backup state is set to Stopped or Failed in the main task.
       boolean cancelled = isCancellation(e);
-      boolean abortedOnYbc = StringUtils.contains(e.getMessage(), "Task aborted on YB-Controller");
       ybcManager.stopYbcTask(
-          taskParams().getUniverseUUID(), taskParams().nodeIp, taskParams().taskID, !abortedOnYbc);
+          taskParams().getUniverseUUID(),
+          taskParams().nodeIp,
+          taskParams().taskID,
+          !isAbortedOnYbc(e));
       rethrow(e, cancelled);
     } finally {
       try {

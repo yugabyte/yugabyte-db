@@ -1768,9 +1768,9 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           ScopeType.GLOBAL,
           "Wait( in milliseconds ) for YB-Controller to abort and delete a task",
           "Wait( in milliseconds ) for YB-Controller to abort and delete a task after its backup"
-              + " or restore subtask failed or was aborted. It bounds the RPCs and the waits"
-              + " between delete attempts together. Unlike other YB-Controller RPCs, these are not"
-              + " retried when YB-Controller is unavailable",
+              + " or restore subtask failed or was aborted. It bounds the RPCs, their retries"
+              + " while YB-Controller is unavailable, and the waits between delete attempts"
+              + " together",
           ConfDataType.IntegerType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Integer> ybcClientKeepAlivePingsMs =

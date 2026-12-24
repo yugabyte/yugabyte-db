@@ -243,7 +243,8 @@ public class RestoreBackupYbc extends YbcTaskBase {
             getTaskUUID(),
             cancelled ? RestoreKeyspace.State.Aborted : RestoreKeyspace.State.Failed);
       }
-      ybcManager.stopYbcTask(taskParams().getUniverseUUID(), nodeIp, taskId, cancelled);
+      ybcManager.stopYbcTask(
+          taskParams().getUniverseUUID(), nodeIp, taskId, cancelled && !isAbortedOnYbc(e));
       rethrow(e, cancelled);
     } finally {
       if (ybcClient != null) {

@@ -150,4 +150,14 @@ public class RestoreBackupYbcTest extends FakeDBApplication {
     verify(mockYbcManager).stopYbcTask(universe.getUniverseUUID(), NODE_IP, YBC_TASK_ID, false);
     assertEquals(RestoreKeyspace.State.Failed, keyspaceState());
   }
+
+  @Test
+  public void testTaskAbortedOnYbcIsOnlyDeleted() {
+    progressRpcReturns(ControllerStatus.ABORT);
+
+    assertThrows(CancellationException.class, task::run);
+
+    verify(mockYbcManager).stopYbcTask(universe.getUniverseUUID(), NODE_IP, YBC_TASK_ID, false);
+    assertEquals(RestoreKeyspace.State.Aborted, keyspaceState());
+  }
 }

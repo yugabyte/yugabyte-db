@@ -91,11 +91,11 @@ public class YbcClientServiceTest {
   }
 
   @Test
-  public void testCleanupClientSendsEachRpcOnceUnderCleanupDeadline() {
+  public void testCleanupClientRetriesUnderCleanupDeadline() {
     stubConf();
     YbcClientBuilder builder =
         buildClient(service -> service.getNewCleanupClient("10.0.0.1", 18018, universe));
-    verify(builder).withNumRetries(1);
+    verify(builder).withNumRetries(10);
     verify(builder).withDeadlineMs(60000);
   }
 }

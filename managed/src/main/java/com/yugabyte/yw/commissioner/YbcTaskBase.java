@@ -11,6 +11,7 @@ import java.time.Duration;
 import java.util.concurrent.CancellationException;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.yb.client.YbcClient;
 import org.yb.ybc.BackupServiceTaskProgressRequest;
@@ -25,6 +26,8 @@ public abstract class YbcTaskBase extends AbstractTaskBase {
 
   // Time to wait (in millisec) between each poll to ybc.
   private final int WAIT_EACH_ATTEMPT_MS = 15000;
+
+  private static final String ABORTED_ON_YBC_MESSAGE = "Task aborted on YB-Controller.";
 
   @Inject
   public YbcTaskBase(
@@ -51,6 +54,11 @@ public abstract class YbcTaskBase extends AbstractTaskBase {
     return ExceptionUtils.hasCause(t, CancellationException.class)
         || ExceptionUtils.hasCause(t, InterruptedException.class)
         || Thread.currentThread().isInterrupted();
+  }
+
+  /** Whether t reports that YB-Controller aborted the task itself, leaving nothing to abort. */
+  protected static boolean isAbortedOnYbc(Throwable t) {
+    return StringUtils.contains(t.getMessage(), ABORTED_ON_YBC_MESSAGE);
   }
 
   /**
@@ -117,7 +125,7 @@ public abstract class YbcTaskBase extends AbstractTaskBase {
         return;
       case ABORT:
         log.info(String.format("%s Task aborted on YB-Controller.", baseLogMessage));
-        throw new CancellationException("Task aborted on YB-Controller.");
+        throw new CancellationException(ABORTED_ON_YBC_MESSAGE);
       case NOT_FOUND:
         throw new RuntimeException(
             String.format("%s %s", baseLogMessage, "Task not found on YB-Controller"));

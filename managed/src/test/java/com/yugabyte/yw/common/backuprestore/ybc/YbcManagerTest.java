@@ -560,6 +560,28 @@ public class YbcManagerTest extends FakeDBApplication {
   }
 
   @Test
+  public void testStopYbcTaskSkipsDeleteWhenAbortOutlivesDeadline() {
+    YbcClient mockYbcClient = mockCleanupClient();
+    when(mockConfGetter.getGlobalConf(GlobalConfKeys.ybcClientCleanupDeadlineMs)).thenReturn(1000);
+    // As YbcClient does when the interrupt lands while it waits to retry: it swallows the
+    // interrupt and returns null.
+    when(mockYbcClient.backupServiceTaskAbort(any()))
+        .thenAnswer(
+            invocation -> {
+              try {
+                Thread.sleep(10000);
+              } catch (InterruptedException e) {
+              }
+              return null;
+            });
+
+    stopYbcTask(true);
+
+    verify(mockYbcClientService, timeout(5000)).closeClient(mockYbcClient);
+    verify(spyYbcManager, never()).deleteYbcBackupTask(anyString(), any(YbcClient.class));
+  }
+
+  @Test
   public void testStopYbcTaskIsCutAtDeadline() {
     when(mockConfGetter.getGlobalConf(GlobalConfKeys.ybcClientCleanupDeadlineMs)).thenReturn(1000);
     YbcClient mockYbcClient = mock(YbcClient.class);

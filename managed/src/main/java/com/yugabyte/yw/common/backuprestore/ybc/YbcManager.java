@@ -632,8 +632,10 @@ public class YbcManager {
     Future<?> cleanup = null;
     try {
       int deadlineMs = confGetter.getGlobalConf(GlobalConfKeys.ybcClientCleanupDeadlineMs);
+      long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(deadlineMs);
       cleanup =
-          CLEANUP_EXECUTOR.submit(() -> runYbcTaskCleanup(universeUUID, nodeIp, taskID, abort));
+          CLEANUP_EXECUTOR.submit(
+              () -> runYbcTaskCleanup(universeUUID, nodeIp, taskID, abort, deadlineNanos));
       Uninterruptibles.getUninterruptibly(cleanup, deadlineMs, TimeUnit.MILLISECONDS);
     } catch (TimeoutException e) {
       cleanup.cancel(true);
@@ -649,7 +651,8 @@ public class YbcManager {
     }
   }
 
-  private void runYbcTaskCleanup(UUID universeUUID, String nodeIp, String taskID, boolean abort) {
+  private void runYbcTaskCleanup(
+      UUID universeUUID, String nodeIp, String taskID, boolean abort, long deadlineNanos) {
     Universe universe = Universe.getOrBadRequest(universeUUID);
     YbcClient ybcClient =
         ybcClientService.getNewCleanupClient(
@@ -659,6 +662,12 @@ public class YbcManager {
     try {
       if (abort) {
         abortYbcTask(taskID, ybcClient);
+        // YbcClient swallows an interrupt that lands while it waits to retry an RPC, so the
+        // interrupt at the deadline doesn't always stop the cleanup by itself.
+        if (System.nanoTime() - deadlineNanos >= 0) {
+          LOG.error("Not deleting task {} on YB-Controller: the cleanup deadline passed.", taskID);
+          return;
+        }
       }
       deleteYbcBackupTask(taskID, ybcClient);
     } finally {
