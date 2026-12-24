@@ -321,7 +321,6 @@ export default (store) => {
         <Route path="/help" component={Help} />
         <Route path="/profile" component={Profile} />
         <Route path="/profile/:tab" component={Profile} />
-        {/* Both pages moved under Admin; the old URLs keep working, query string included. */}
         <Redirect from="/logs" to={AdminRoute.PLATFORM_LOGS} />
         <Redirect from="/releases" to={AdminRoute.RELEASES} />
         <Route path="/admin" component={Administration}>
