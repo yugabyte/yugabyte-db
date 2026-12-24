@@ -359,13 +359,13 @@ public class YbaOtelCollectorSyncTest extends FakeDBApplication {
 
   @Test
   public void nothingLeftToExportStopsTheCollectorAndRemovesItsFiles() throws Exception {
-    vmUniverse(integration);
+    Universe universe = vmUniverse(integration);
     sync.sync(false);
     assertTrue(Files.exists(dir.resolve("config.yml")));
 
-    runtimeConfigFactory
-        .forCustomer(customer)
-        .setValue(CustomerConfKeys.enablePaOnlineMode.getKey(), "false");
+    // Unregistered.
+    Universe.saveDetails(
+        universe.getUniverseUUID(), u -> u.getUniverseDetails().setAeonIntegrationUuid(null));
     sync.sync(false);
 
     assertFalse(Files.exists(dir.resolve("config.yml")));
@@ -376,6 +376,23 @@ public class YbaOtelCollectorSyncTest extends FakeDBApplication {
     try (var files = Files.list(dir.resolve("secrets"))) {
       assertEquals(0, files.count());
     }
+  }
+
+  /**
+   * Turning connected mode off stops new registrations, not the ones already there: the DB nodes
+   * keep sending, and so do YBA's series for the same universes.
+   */
+  @Test
+  public void turningConnectedModeOffKeepsWhatIsRegistered() throws Exception {
+    vmUniverse(integration);
+    runtimeConfigFactory
+        .forCustomer(customer)
+        .setValue(CustomerConfKeys.enablePaOnlineMode.getKey(), "false");
+
+    sync.sync(false);
+
+    assertTrue(Files.exists(dir.resolve("config.yml")));
+    assertExpected(1);
   }
 
   @Test

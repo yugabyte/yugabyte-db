@@ -13,7 +13,6 @@ import com.yugabyte.yw.common.aeon.AeonIntegrationService;
 import com.yugabyte.yw.common.aeon.AeonMetricsExport;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator.YbaAeonExport;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator.YbaPrometheusSource;
-import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.metrics.MetricService;
@@ -169,10 +168,9 @@ public class YbaOtelCollectorSync {
   @VisibleForTesting
   Map<AeonIntegration, List<Universe>> exports() {
     Map<AeonIntegration, List<Universe>> exports = new LinkedHashMap<>();
+    // Follows the registrations, as the DB nodes' pipeline and the PA collector's export config do.
+    // enablePaOnlineMode only gates setting up connected mode, not what is already registered.
     for (Customer customer : Customer.getAll()) {
-      if (!confGetter.getConfForScope(customer, CustomerConfKeys.enablePaOnlineMode)) {
-        continue;
-      }
       for (AeonIntegration integration : AeonIntegration.list(customer.getUuid())) {
         // Without a key, the pipeline could not send anything.
         if (integration.isDeleting() || integration.currentKey().isEmpty()) {
