@@ -49,8 +49,10 @@
 #include "yb/yql/pgwrapper/pg_vector_index_test_base.h"
 
 DECLARE_bool(enable_automatic_tablet_splitting);
+DECLARE_bool(enable_load_balancing);
 DECLARE_bool(TEST_skip_flush_deactivated_vector_indexes);
 DECLARE_bool(vector_index_enable_compactions);
+DECLARE_bool(vector_index_store_payload);
 DECLARE_bool(TEST_skip_vector_index_stamp_after_restore_reopen);
 DECLARE_int32(timestamp_history_retention_interval_sec);
 DECLARE_int32(TEST_sleep_before_restore_checkpoint_resumes_ops_ms);
@@ -336,6 +338,52 @@ TEST_P(PgVectorIndexSnapshotTest, SnapshotRestoreCrashAfterReopen) {
   TestSnapshotRestoreNonTransactionalWrites(CrashAfterRestoreReopen::kTrue);
 }
 
+// An in-place truncate of a colocated table tombstones the table without vector deletions, so a
+// search of an index which stores payloads rejects the vectors written before it by the tombstone
+// time: from the row reads until that time is cached, then from the cache.
+TEST_P(PgVectorIndexColocationOnlyTest, StoredPayloadInPlaceTruncate) {
+  if (!IsColocated()) {
+    GTEST_SKIP() << "Only a colocated table is truncated in place";
+  }
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+  // The tombstone cache is per replica, so the leader must not move between the searches.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
+
+  constexpr size_t kNumRows = 5;
+  auto conn = ASSERT_RESULT(MakeIndex());
+  ASSERT_OK(InsertRows(conn, 1, kNumRows));
+  ASSERT_OK(conn.Execute("SET yb_enable_alter_table_rewrite = false"));
+  ASSERT_OK(conn.Execute("TRUNCATE test"));
+  ASSERT_OK(InsertRows(conn, 1, 3));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+
+  const auto query = Format(
+      "SELECT id FROM test ORDER BY embedding $0 '[0, 0, 0]' LIMIT $1",
+      pgwrapper::DistanceOpName(distance_kind_), kNumRows);
+  auto read_rows = [this] {
+    int64_t result = 0;
+    for (const auto& index : ListVectorIndexes(cluster_.get())) {
+      result += index->metrics().filter_read_rows->TotalSum();
+    }
+    return result;
+  };
+  auto check = [&conn, &query, &read_rows](bool reads_rows) -> Status {
+    auto read_rows_before = read_rows();
+    SCHECK_EQ(AsString(VERIFY_RESULT(conn.FetchRows<int64_t>(query))), "[1, 2, 3]", IllegalState,
+              "Wrong search results");
+    SCHECK_EQ(read_rows() > read_rows_before, reads_rows, IllegalState, "Rows read by the search");
+    return Status::OK();
+  };
+  // The inserts above filled the table tombstone cache.
+  ASSERT_OK(check(false));
+  ASSERT_OK(check(false));
+  // A restart clears it: the first search reads rows, which fills it again.
+  ASSERT_OK(RestartCluster());
+  conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(check(true));
+  ASSERT_OK(check(false));
+}
+
 // Rows a vector index holds only in memory when a snapshot is taken must survive a restore served
 // from that snapshot. See issue #34759.
 TEST_P(PgVectorIndexColocationOnlyTest, SnapshotRestoreKeepsUnflushedVectorIndexRows) {
@@ -367,7 +415,9 @@ TEST_P(PgVectorIndexColocationOnlyTest, SnapshotRestoreKeepsUnflushedVectorIndex
   auto indexes = ListVectorIndexes(cluster_.get());
   ASSERT_FALSE(indexes.empty());
   for (const auto& index : indexes) {
-    ASSERT_EQ(index->GetFlushAbility(), storage::FlushAbility::kHasNewData) << index->ToString();
+    ASSERT_EQ(
+        index->GetFlushAbility(storage::IncludeMemTableWithoutEntries::kTrue),
+        storage::FlushAbility::kHasNewData) << index->ToString();
   }
   indexes.clear();
 
@@ -583,7 +633,8 @@ void PgVectorIndexColocationOnlyTest::TestDroppedIndexKeepsUnflushedRows(
   ASSERT_OK(WaitFor(
       [&index_replicas] {
         return std::ranges::all_of(index_replicas(), [](const auto& index) {
-          return index->GetFlushAbility() == storage::FlushAbility::kNoNewData;
+          return index->GetFlushAbility(storage::IncludeMemTableWithoutEntries::kTrue) ==
+                 storage::FlushAbility::kNoNewData;
         });
       },
       30s * kTimeMultiplier, "Deactivated index flushed"));

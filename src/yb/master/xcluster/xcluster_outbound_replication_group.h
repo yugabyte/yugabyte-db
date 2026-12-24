@@ -50,7 +50,7 @@ class XClusterOutboundReplicationGroup
     const std::function<bool(const NamespaceId& namespace_id)> is_automatic_mode_switchover_func;
     const std::function<Result<std::unique_ptr<XClusterCreateStreamsContext>>(
         const std::vector<TableId>&, const LeaderEpoch&, bool /* automatic_ddl_mode */,
-        bool /* allow_hidden_table */, bool /* is_wal_anchor */)>
+        bool /* allow_hidden_table */, bool /* create_wal_anchors */)>
         create_xcluster_streams_func;
     // The last argument optionally overrides the tablets of an OpId 0 checkpoint.
     const std::function<Status(
@@ -254,6 +254,12 @@ class XClusterOutboundReplicationGroup
       const Result<XClusterOutboundReplicationGroupInfo::WriteLock>& lock_result,
       const NamespaceId& namespace_id) const REQUIRES(mutex_);
 
+  // Like GetNamespaceInfoSafe, but also returns nullptr for a FAILED namespace. FAILED is
+  // terminal, so the steps that add a new table skip it rather than fail the table's creation.
+  NamespaceInfoPB* GetNamespaceInfoForNewTable(
+      const Result<XClusterOutboundReplicationGroupInfo::WriteLock>& lock_result,
+      const NamespaceId& namespace_id) const REQUIRES(mutex_);
+
   Result<NamespaceInfoPB::TableInfoPB*> GetTableInfo(
       NamespaceInfoPB& ns_info, const TableId& table_id) REQUIRES(mutex_);
 
@@ -266,7 +272,8 @@ class XClusterOutboundReplicationGroup
       const NamespaceId& namespace_id, const TableId& table_id, const LeaderEpoch& epoch,
       StdStatusCallback completion_cb) EXCLUDES(mutex_);
 
-  Status MarkNewTablesAsCheckpointed(
+  // Returns the table's stream id if this call marked the table as checkpointed.
+  Result<std::optional<std::string>> MarkNewTablesAsCheckpointed(
       const NamespaceId& namespace_id, const TableId& table_id, const LeaderEpoch& epoch);
 
   Status CheckpointTableStreamSync(

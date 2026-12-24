@@ -51,6 +51,9 @@ struct od_client {
 	uint64_t time_setup;
 	uint64_t time_last_active;
 
+	bool physical_rep;
+	bool logical_rep;
+
 	kiwi_be_startup_t startup;
 	/*
 	 * YB: All GUC settings sent in startup packet other than
@@ -113,6 +116,13 @@ struct od_client {
 	char yb_ycm_client_port[8];
 
 	/*
+	 * Local ip addr and port of the socket that accepted the logical
+	 * client, sent like yb_ycm_client_addr/port (empty if unknown).
+	 */
+	char yb_ycm_server_addr[64];
+	char yb_ycm_server_port[8];
+
+	/*
 	 * Only set for the authentication flow via the auth backend.
 	 * This refers to the actual client connected to the conn manager.
 	 */
@@ -166,6 +176,8 @@ static inline void od_client_init(od_client_t *client)
 	client->time_setup = 0;
 	client->notify_io = NULL;
 	client->ctl.op = OD_CLIENT_OP_NONE;
+	client->physical_rep = false;
+	client->logical_rep = false;
 #ifdef LDAP_FOUND
 	client->ldap_storage_username = NULL;
 	client->ldap_storage_username_len = 0;
@@ -204,6 +216,8 @@ static inline void od_client_init(od_client_t *client)
 	client->yb_client_cert_der_len = 0;
 	client->yb_ycm_client_addr[0] = '\0';
 	client->yb_ycm_client_port[0] = '\0';
+	client->yb_ycm_server_addr[0] = '\0';
+	client->yb_ycm_server_port[0] = '\0';
 }
 
 static inline od_client_t *od_client_allocate(void)

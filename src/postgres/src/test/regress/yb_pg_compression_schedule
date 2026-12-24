@@ -1,0 +1,11 @@
+# src/test/regress/yb_pg_compression_schedule
+#
+####################################################################################################
+# This testsuite contains testcases ported from postgres TOAST compression regression tests.
+####################################################################################################
+# Dependency for yb.port.compression, yb.port.compression_lz4.
+test: yb.depd.fipshash
+
+test: yb.port.compression
+test: yb.port.compression_lz4
+test: compression_pglz

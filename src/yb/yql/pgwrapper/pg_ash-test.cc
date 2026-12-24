@@ -614,6 +614,9 @@ TEST_F_EX(PgWaitEventAuxTest, TableRPCs, PgTableWaitEventAux) {
 
 // Disabled in TSAN until #16055 is fixed
 TEST_F_EX(PgWaitEventAuxTest, YB_DISABLE_TEST_IN_TSAN(IndexRPCs), PgIndexWaitEventAux) {
+  // pg_stat_progress_create_index is node-wide, so it also shows the bootstrap's primary key build.
+  ASSERT_OK(WaitForListenNotifyBootstrap());
+
   ASSERT_OK(conn_->Execute("CREATE TABLE test (k INT, v INT)"));
 
   TestThreadHolder thread_holder;
@@ -733,6 +736,7 @@ TEST_F_EX(PgWaitEventAuxTest, ParallelRPCs, PgParallelWaitEventAux) {
   // Encourage use of parallel plans
   ASSERT_OK(conn.Execute("SET parallel_setup_cost = 0"));
   ASSERT_OK(conn.Execute("SET parallel_tuple_cost = 0"));
+  ASSERT_OK(conn.Execute("SET yb_parallel_setup_cost_per_relation = 0"));
   ASSERT_OK(conn.FetchFormat("SELECT COUNT(*) FROM $0", kTableName));
   ASSERT_OK(CheckWaitEventAux());
 }
@@ -896,6 +900,35 @@ TEST_F(PgAshSingleNode, UniqueWaitEvents) {
   ASSERT_EQ(rows.empty(), true);
 }
 
+// COPY to or from a file or program should report YB's COPY wait events, not upstream's
+// CopyFromRead / CopyToWrite.
+TEST_F(PgAshSingleNode, CopyWaitEvents) {
+  ASSERT_OK(conn_->Execute("CREATE TABLE copy_t (k INT)"));
+
+  // The program sleeps before producing data, so the backend blocks in fread().
+  ASSERT_OK(conn_->Execute("COPY copy_t FROM PROGRAM 'sleep 2; echo 1'"));
+
+  // The program sleeps before reading, so the backend blocks in fwrite() once the pipe is full.
+  ASSERT_OK(conn_->Execute(
+      "COPY (SELECT repeat('x', 1000) FROM generate_series(1, 1000)) "
+      "TO PROGRAM 'sleep 2; cat > /dev/null'"));
+
+  ASSERT_OK(StopAshSampling());
+
+  for (const auto& [yb_event, pg_event] : {
+      std::pair{"CopyCommandStreamRead", "CopyFromRead"},
+      std::pair{"CopyCommandStreamWrite", "CopyToWrite"}}) {
+    const auto yb_samples = ASSERT_RESULT(conn_->FetchRow<PGUint64>(Format(
+        "SELECT COUNT(*) FROM yb_active_session_history WHERE wait_event = '$0'",
+        yb_event)));
+    ASSERT_GT(yb_samples, 0) << yb_event;
+
+    const auto pg_samples = ASSERT_RESULT(conn_->FetchRow<PGUint64>(Format(
+        "SELECT COUNT(*) FROM yb_active_session_history WHERE wait_event = '$0'", pg_event)));
+    ASSERT_EQ(pg_samples, 0) << pg_event;
+  }
+}
+
 TEST_F(PgBgWorkersTest, ValidateBgWorkers) {
   static constexpr auto kColocatedDB = "cdb";
   static constexpr auto kTableName = "test";
@@ -919,6 +952,7 @@ TEST_F(PgBgWorkersTest, ValidateBgWorkers) {
     ASSERT_OK(conn.Execute("SET yb_enable_base_scans_cost_model to true"));
     ASSERT_OK(conn.Execute("SET parallel_setup_cost = 0"));
     ASSERT_OK(conn.Execute("SET parallel_tuple_cost = 0"));
+    ASSERT_OK(conn.Execute("SET yb_parallel_setup_cost_per_relation = 0"));
 
     while (!stop) {
       ASSERT_OK(conn.FetchFormat("SELECT * FROM $0", kTableName));

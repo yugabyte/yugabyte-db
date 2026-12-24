@@ -525,7 +525,7 @@ char *yb_encode_client_cert(od_client_t *client, int *arg_len)
 		return NULL;
 	}
 
-	int encoded_len = pg_b64_encode((char *)client->yb_client_cert_der,
+	int encoded_len = pg_b64_encode((const uint8_t *)client->yb_client_cert_der,
 					client->yb_client_cert_der_len, encoded,
 					dst_len);
 	if (encoded_len < 0) {
@@ -577,7 +577,7 @@ char *yb_encode_server_cert_hash(od_client_t *client, int *encoded_cert_len)
 	if (encoded == NULL)
 		return NULL;
 
-	int encoded_len = pg_b64_encode((char *)hash, hash_len, encoded,
+	int encoded_len = pg_b64_encode(hash, hash_len, encoded,
 					dst_len);
 	if (encoded_len < 0) {
 		free(encoded);
@@ -818,7 +818,7 @@ static inline int od_backend_startup(od_server_t *server,
 
 	od_client_t *external_client = client->yb_external_client;
 	int argc = 0;
-	const int max_default_args = 28;
+	const int max_default_args = 32;
 	int num_startup_args =
 		external_client ? external_client->yb_startup_settings.size : 0;
 	char *yb_client_cert = NULL;
@@ -910,6 +910,22 @@ static inline int od_backend_startup(od_server_t *server,
 			yb_kiwi_set_fe_arg(
 				&argv[argc++], external_client->yb_ycm_client_port,
 				strlen(external_client->yb_ycm_client_port) + 1);
+		}
+
+		/* send the addr/port the logical client connected to. */
+		if (external_client->yb_ycm_server_addr[0] != '\0') {
+			yb_kiwi_set_fe_arg(
+				&argv[argc++],
+				YB_NAME_AND_SIZEOF(YB_YCM_SERVER_ADDR));
+			yb_kiwi_set_fe_arg(
+				&argv[argc++], external_client->yb_ycm_server_addr,
+				strlen(external_client->yb_ycm_server_addr) + 1);
+			yb_kiwi_set_fe_arg(
+				&argv[argc++],
+				YB_NAME_AND_SIZEOF(YB_YCM_SERVER_PORT));
+			yb_kiwi_set_fe_arg(
+				&argv[argc++], external_client->yb_ycm_server_port,
+				strlen(external_client->yb_ycm_server_port) + 1);
 		}
 	}
 

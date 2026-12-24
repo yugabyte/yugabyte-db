@@ -46,20 +46,20 @@ class PgHintTableTest : public LibPqTestBase {
   }
 
   // The query ID is determined via a fingerprint of the query's post-rewrite AST.
-  // We don't expect this to change between runs--the only way this could happen is if the
-  // OID of pg_class or pg_attribute were to change.
+  // We don't expect this to change between runs, but it does change whenever upstream
+  // alters what the jumble covers, so it has to be recomputed on a major-version merge.
+  // Recompute with: EXPLAIN (VERBOSE, FORMAT JSON) <query>, and read "Query Identifier".
   static const std::string query;
   static const std::string explain_query;
-  static constexpr int64_t query_id = 3737126150833151274;
+  static constexpr int64_t query_id = -63844750182357057;
 
   static const std::string query_with_param;
-  static constexpr int64_t query_with_param_id = -76397991979668011;
+  static constexpr int64_t query_with_param_id = -1544564546292682552;
 
   Result<PGConn> ConnectWithHintTable() {
     auto conn = VERIFY_RESULT(Connect());
     RETURN_NOT_OK(conn.Execute("CREATE EXTENSION IF NOT EXISTS pg_hint_plan"));
     RETURN_NOT_OK(conn.Execute("SET pg_hint_plan.enable_hint_table TO on"));
-    RETURN_NOT_OK(conn.Execute("SET pg_hint_plan.yb_use_query_id_for_hinting TO on"));
     return conn;
   }
 
@@ -79,8 +79,8 @@ class PgHintTableTest : public LibPqTestBase {
       auto hint_value = Format("YbBatchedNL(pg_class $0 pg_attribute)", whitespace);
 
       RETURN_NOT_OK(conn_hint.ExecuteFormat(
-          "INSERT INTO hint_plan.hints (norm_query_string, application_name, hints) "
-          "VALUES ('$0', '', '$1')",
+          "INSERT INTO hint_plan.hints (query_id, application_name, hints) "
+          "VALUES ($0, '', '$1')",
           query_id + i, hint_value));
 
       // Execute the query to force hint cache lookups and refreshes
@@ -141,7 +141,7 @@ TEST_F(PgHintTableTest, ForceBatchedNestedLoop) {
 
   // Insert the hint entry to force a NestedLoop
   ASSERT_OK(conn2.Execute(Format(
-      "INSERT INTO hint_plan.hints (norm_query_string, application_name, hints) VALUES ('$0', '', "
+      "INSERT INTO hint_plan.hints (query_id, application_name, hints) VALUES ($0, '', "
       "'YbBatchedNL(pg_class pg_attribute)')",
       query_id)));
 
@@ -158,7 +158,7 @@ TEST_F(PgHintTableTest, ForceBatchedNestedLoop) {
   // 5. Delete the hint from the hint table
   // ----------------------------------------------------------------------------------------------
   ASSERT_OK(conn2.Execute(
-      Format("DELETE FROM hint_plan.hints WHERE norm_query_string = '$0'", query_id)));
+      Format("DELETE FROM hint_plan.hints WHERE query_id = $0", query_id)));
 
   // Wait for the heartbeat to propagate the invalidation messages for the hint table
   WaitForCatalogVersionToPropagate();
@@ -192,9 +192,9 @@ TEST_F(PgHintTableTest, SimpleConcurrencyTest) {
     threads.AddThreadFunctor([&stop_threads, &conn_hint, hint]() {
       while (!stop_threads) {
         ASSERT_OK(conn_hint.Execute(Format(
-            "INSERT INTO hint_plan.hints (norm_query_string, application_name, hints) "
-            "VALUES ('$0', '', '$1') "
-            "ON CONFLICT (norm_query_string, application_name) "
+            "INSERT INTO hint_plan.hints (query_id, application_name, hints) "
+            "VALUES ($0, '', '$1') "
+            "ON CONFLICT (query_id, application_name) "
             "DO UPDATE SET hints = '$1'",
             query_id, hint)));
 
@@ -293,9 +293,9 @@ TEST_F_EX(PgHintTableTest, ConflictingHintUpsertIsRetried, PgHintTableTestTxnDdl
   auto conn_check = ASSERT_RESULT(Connect());
   const auto upsert = [](const std::string& hint) {
     return Format(
-        "INSERT INTO hint_plan.hints (norm_query_string, application_name, hints) "
-        "VALUES ('$0', '', '$1') "
-        "ON CONFLICT (norm_query_string, application_name) DO UPDATE SET hints = '$1'",
+        "INSERT INTO hint_plan.hints (query_id, application_name, hints) "
+        "VALUES ($0, '', '$1') "
+        "ON CONFLICT (query_id, application_name) DO UPDATE SET hints = '$1'",
         query_id, hint);
   };
   ASSERT_OK(conn_first.Execute(upsert("SeqScan(pg_class)")));
@@ -346,7 +346,7 @@ TEST_F_EX(PgHintTableTest, ConflictingHintUpsertIsRetried, PgHintTableTestTxnDdl
   ASSERT_OK(first_status);
   ASSERT_OK(second_status);
   const auto hint = ASSERT_RESULT(conn_check.FetchRow<std::string>(Format(
-      "SELECT hints FROM hint_plan.hints WHERE norm_query_string = '$0'", query_id)));
+      "SELECT hints FROM hint_plan.hints WHERE query_id = $0", query_id)));
   ASSERT_TRUE(hint == kFirstHint || hint == kSecondHint) << hint;
 }
 
@@ -397,9 +397,9 @@ TEST_F(PgHintTableTest, HintWithConcurrentAnalyze) {
     LOG(INFO) << "Starting hint insertion thread";
     while (!stop_threads.load()) {
       auto status = conn_hint.ExecuteFormat(
-          "INSERT INTO hint_plan.hints (norm_query_string, application_name, hints) "
-          "VALUES ('$0', '', 'MergeJoin(pg_class pg_attribute)') "
-          "ON CONFLICT (norm_query_string, application_name) "
+          "INSERT INTO hint_plan.hints (query_id, application_name, hints) "
+          "VALUES ($0, '', 'MergeJoin(pg_class pg_attribute)') "
+          "ON CONFLICT (query_id, application_name) "
           "DO UPDATE SET hints = 'MergeJoin(pg_class pg_attribute)'",
           hint_num);
       FailIfNotConcurrentDDLErrors(status);
@@ -520,17 +520,19 @@ TEST_F(PgHintTableTest, PreparedStatementHintCacheRefresh) {
 
   // Insert a hint for the query
   ASSERT_OK(conn_hint.ExecuteFormat(
-      "INSERT INTO hint_plan.hints (norm_query_string, application_name, hints) "
-      "VALUES ('$0', '', 'MergeJoin(pg_class pg_attribute)')",
+      "INSERT INTO hint_plan.hints (query_id, application_name, hints) "
+      "VALUES ($0, '', 'MergeJoin(pg_class pg_attribute)')",
       query_with_param_id));
 
   // Wait for the heartbeat to propagate the invalidation messages for the hint table
   WaitForCatalogVersionToPropagate();
   auto hint_insertion_metrics = GetPrometheusMetrics();
 
-  // The conn_hint backend will have its own hint cache refreshed.
+  // The conn_hint backend will have its own hint cache refreshed. With transactional DDL off, the
+  // INSERT's catalog version bump refreshes it again (since upstream PG commit 0dca5d68d7be).
   int64_t hint_insertion_refreshes = GetMetricValue(hint_insertion_metrics, "HintCacheRefresh");
-  ASSERT_EQ(hint_insertion_refreshes - generic_plan_refreshes, 1);
+  ASSERT_EQ(hint_insertion_refreshes - generic_plan_refreshes,
+            IsTransactionalDdlEnabled(conn_hint) ? 1 : 2);
 
   int64_t hint_insertion_hits = GetMetricValue(hint_insertion_metrics, "HintCacheHits");
   ASSERT_EQ(hint_insertion_hits - generic_plan_hits, 0);
@@ -591,8 +593,8 @@ TEST_F(PgHintTableTest, InvalidHint) {
 
   // Insert an invalid hint for the query (invalid join method)
   ASSERT_OK(conn_hint.ExecuteFormat(
-      "INSERT INTO hint_plan.hints (norm_query_string, application_name, hints) "
-      "VALUES ('$0', '', 'InvalidJoinMethod(pg_class pg_attribute)')",
+      "INSERT INTO hint_plan.hints (query_id, application_name, hints) "
+      "VALUES ($0, '', 'InvalidJoinMethod(pg_class pg_attribute)')",
       query_with_param_id));
 
   // Wait for the heartbeat to propagate the invalidation messages for the hint table

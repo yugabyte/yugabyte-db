@@ -48,6 +48,13 @@ extern bool yb_is_client_ysqlconnmgr;
 */
 extern bool yb_is_parallel_worker;
 
+/*
+ * YB: GUC storage variables for CM logical-client metadata (defined in guc.c).
+ */
+extern char *yb_ycm_internal_client_addr;
+extern int	yb_ycm_internal_client_port;
+extern char *yb_conn_mgr_client_hostname;
+
 /* TODO (janand): Write a function to read/change yb_logical_client_shmem_key */
 extern int	yb_logical_client_shmem_key;
 
@@ -132,6 +139,13 @@ extern char *yb_ycm_internal_client_addr;
 extern int	yb_ycm_internal_client_port;
 
 /*
+ * Address and port of Ysql Connection Manager that the logical client
+ * currently attached to this backend connected to. "" and -1 when not set.
+ */
+extern char *yb_ycm_internal_server_addr;
+extern int	yb_ycm_internal_server_port;
+
+/*
  * Check whether the connection is made from Ysql Connection Manager.
  */
 extern bool YbIsClientYsqlConnMgr();
@@ -141,6 +155,13 @@ extern bool YbIsClientYsqlConnMgr();
  * address, i.e. whether yb_ycm_internal_client_addr/port replace MyProcPort.
  */
 extern bool YbHasConnMgrLogicalClientAddr(void);
+
+/*
+ * Check whether Ysql Connection Manager has forwarded the address the logical
+ * client connected to, i.e. whether yb_ycm_internal_server_addr/port replace
+ * MyProcPort.
+ */
+extern bool YbHasConnMgrServerAddr(void);
 
 /*
  * Add/update the changed session parameters in the shared memory.
@@ -178,6 +199,7 @@ extern void YbHandleSetSessionParam(int yb_client_id);
  */
 extern int  YbCreateClientId(Oid *database_oid);
 extern void YbCreateClientIdWithDatabaseOid(Oid database_oid);
+extern void YbAuthPassthroughSetupLogicalClient(void);
 
 extern void YbSetUserContext(const Oid roleid, const bool is_superuser, const char *rname);
 

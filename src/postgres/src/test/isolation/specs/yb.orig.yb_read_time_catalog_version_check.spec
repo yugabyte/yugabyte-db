@@ -57,7 +57,7 @@ step "tt_no_check"	{ SET yb_disable_catalog_version_check = on; }
 step "tt_role"		{ SET ROLE yb_tt_user; }
 # RESET ALL in the teardown doesn't reset the role.
 step "tt_reset_role"	{ RESET ROLE; }
-step "tt_parallel"	{ SET force_parallel_mode = on; }
+step "tt_parallel"	{ SET debug_parallel_query = on; }
 step "tt_explain"	{ EXPLAIN (COSTS OFF) SELECT * FROM t; }
 step "tt_explain_analyze"
 {

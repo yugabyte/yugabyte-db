@@ -1,52 +1,16 @@
 # Filing YSQL issues
 
 The goal is a **minimal reproducer** that a YSQL developer can run and
-understand quickly. This is a framework, not a form: include what this issue
-needs, and write for developer readability.
+understand quickly. The layout in [filing-issues.md](filing-issues.md) is
+fixed; what goes into its parts is a framework, not a form: include what
+this issue needs, and write for developer readability.
 
-Where to file, how to handle duplicates and what to do with internal links
-are the same for every core DB component; see
-[filing-issues.md](filing-issues.md). When a YSQL issue turns out to
-be a duplicate with a materially different repro, the comment on the
-existing issue carries the summary and everything under "Always cover" below.
-
-## Start with a summary
-
-Open the issue with a short summary, as the first thing under the template's
-Description heading, so a reader knows what kind of issue it is and how bad
-it is before reaching the details. If something isn't known, write "unknown"
-rather than leaving it out. Write "n/a" where a field is irrelevant, such as
-the regression line of an enhancement, or the version and build of a lint
-or tooling issue.
-
-- **Kind:** bug, enhancement, new feature, internal refactor, new tests,
-  documentation, or whatever fits.
-- **Impact:** for a bug, what it does. This is often one of these, from most
-  to least severe:
-  - a security hole: never filed as a GitHub issue; see "Where to file" in
-    [filing-issues.md](filing-issues.md)
-  - data corruption
-  - wrong results
-  - a crash: which process (the postmaster, a postgres backend, a tserver or
-    a master), and whether it is a crash loop
-  - a hang, a deadlock, or the cluster becoming unavailable
-  - memory or other resource growth
-  - an error
-  - a performance regression or a bad plan
-  - a test failure
-
-  For anything else, what it asks for and why.
-- **Version:** the release, or the branch it was found on.
-- **Commit or build:** the commit (already on a remote, written bare so
-  GitHub auto-links it) or the build number.
-- **Build:** compiler, build flavor (release, debug, fastdebug, ASAN, TSAN),
-  architecture and OS. All four is best; if you don't have them all, list
-  what you have.
-- **Regression:** yes, with the last version or commit where it worked; no;
-  or unknown. If you have evidence short of testing, such as the commit that
-  likely introduced it from reading the code, add it and say it is inferred.
-
-Then say where it happens: the statement, feature or component.
+Where to file, how to handle duplicates, links, the body layout and the
+label are the same for every core DB component; see filing-issues.md. This
+guide adds what a YSQL issue covers within that layout. A comment on an
+existing issue (a duplicate with a materially different repro) covers the
+same. For a correctness bug, the reference in Expected / Actual is one of
+those listed under "Correctness" below.
 
 ## Reduce first
 
@@ -59,19 +23,14 @@ minimized"). A bloated issue is better than an unfiled one.
 
 ## Always cover
 
-- **What else was tested.** List every other branch or version you tried,
-  with its result; if you tried only the one in the summary, say other
-  versions are untested.
-- **Label.** An issue gets exactly one `kind/*` label matching the summary's
-  kind (correctness bugs and crashes are `kind/bug`), defaulting to
-  `kind/bug` if nothing else applies. Use only existing labels. The
-  categories below can still stack in the body, for example a correctness
-  bug that only appears under concurrency.
-- **Environment, only what's needed to reproduce it.** List the non-default
-  GUCs, gflags, cluster shape (nodes, RF, colocation) and connection manager
-  settings that the repro depends on, and the client when it matters: the
-  driver, ORM or tool and its version (for example JDBC, psycopg or
-  `ysqlsh`). Omit everything that doesn't change the outcome.
+- **Categories stack.** The issue has one `kind/*` label, but the categories
+  below can stack in the body, for example a correctness bug that only
+  appears under concurrency.
+- **Environment, only what's needed to reproduce it.** At the top of Repro,
+  list the non-default GUCs, gflags, cluster shape (nodes, RF, colocation)
+  and connection manager settings that the repro depends on, and the client
+  when it matters: the driver, ORM or tool and its version (for example
+  JDBC, psycopg or `ysqlsh`). Omit everything that doesn't change the outcome.
 - **Repro.** SQL or steps that run as written against a fresh cluster, using
   generic names (`t1`, `id`, `v`). Put the schema setup (DDL and seed data) in
   its own code block, separate from the statements that trigger the issue.
@@ -79,12 +38,8 @@ minimized"). A bloated issue is better than an unfiled one.
 - **Actual vs expected output.** Show both. For `EXPLAIN` output, leave out
   values that change from run to run unless they are the point, for example
   with `COSTS OFF, TIMING OFF, SUMMARY OFF`.
-- **How often.** If it doesn't happen every time, give the rate and the
-  sample: "failed 2 of 20 runs", "passed all 194 fastdebug runs on master
-  from 2026-09-02 to 2026-10-28".
-- **How each claim is known.** Mark anything not shown by the repro output:
-  observed, measured, inferred from logs, or from reading the code ("inferred
-  from the logs, not reproduced").
+- **How often.** A long-running sample goes in the Builds table with its
+  range: "0/194 failed on fastdebug, master, 2026-09-02 to 2026-10-28".
 - **Related issues.** Link any you know of or found in the duplicate check,
   with one line on how each relates. Don't search beyond that.
 - **Logs.** Paste short, relevant excerpts inline in a code block. Put long
@@ -142,29 +97,15 @@ upstream PostgreSQL behavior or invariant it contradicts.
 
 ### Issues other than bugs
 
-State the motivation and the desired outcome. Of "Always cover", only the
-label, related issues and how each claim is known always apply; include the
-rest only when it helps, such as the numbers behind a performance
-enhancement. Then:
+"Other kinds" in filing-issues.md lists what each kind covers. Of "Always
+cover", only related issues always apply; include the rest only when it
+helps, such as the numbers behind a performance enhancement. For YSQL, add:
 
-**Enhancement** (existing behavior made better, such as faster, clearer or
-easier to use). The current behavior, the desired behavior, and who
-benefits. For performance, the numbers that show the gap.
+**New feature.** The proposed SQL syntax, GUCs or functions. Whether
+PostgreSQL has it, and in which version.
 
-**New feature.** The use case, and the proposed behavior: SQL syntax, GUCs
-or functions. Whether PostgreSQL has it, and in which version. What users do
-today instead.
-
-**Internal refactor.** The code involved, what is wrong with its current
-shape (for example the same decision made in two places), and what the
-refactor makes easier. Say whether behavior is meant to stay the same.
-
-**New tests.** What is untested, and the kind of test that would cover it
-(regress, isolation or Java). If a bug got through because of the gap, link
-it.
-
-**Documentation.** The page, what is wrong or missing, and the correct
-information.
+**New tests.** Which kind of test would cover it: regress, isolation or
+Java.
 
 ## Validating a SQL repro
 

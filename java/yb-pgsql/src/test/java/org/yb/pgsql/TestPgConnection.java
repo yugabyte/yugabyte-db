@@ -103,12 +103,14 @@ public class TestPgConnection extends BasePgSQLTest {
   // long-lived connection so that no new connection's backend is left exiting afterwards.
   private int getRemainingAvailableConnections() throws Exception {
     try (Statement stmt = connection.createStatement();
-         ResultSet result = stmt.executeQuery("SELECT COUNT(*) FROM pg_stat_activity")) {
+         // Only client backends occupy a ysql_max_connections slot. Auxiliary processes
+         // (checkpointer, the ASH collector, the io workers) show up in pg_stat_activity
+         // but are sized separately, so counting them here would undershoot the limit.
+         ResultSet result = stmt.executeQuery(
+             "SELECT COUNT(*) FROM pg_stat_activity WHERE backend_type = 'client backend'")) {
       result.next();
       int count = result.getInt("count");
-      // +2: the checkpointer and ASH collector processes appear in pg_stat_activity but do not
-      // count towards ysql_max_connections.
-      return MAX_CONNECTIONS - count + 2;
+      return MAX_CONNECTIONS - count;
     }
   }
 

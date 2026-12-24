@@ -47,7 +47,7 @@ public class TestNonTransactionalStickiness extends BaseYsqlConnMgr {
   private static final String ORIGIN_USER = "nontxn_origin_user";
   private static final String ORIGIN_USER_PASSWORD = "pwd";
   private static final String ORIGIN_FUNCTIONS =
-      "pg_replication_origin_session_setup(text), "
+      "pg_replication_origin_session_setup(text, integer), "
       + "yb_replication_origin_session_setup_shared(text), "
       + "pg_replication_origin_session_is_setup()";
 

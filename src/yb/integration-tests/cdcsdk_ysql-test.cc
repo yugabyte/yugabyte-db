@@ -3783,9 +3783,11 @@ TEST_F(CDCSDKYsqlTest, YB_DISABLE_TEST_IN_TSAN(TestDeletedStreamRowsRemoved)) {
 }
 
 TEST_F(CDCSDKYsqlTest, TestCDCSDKStreamCleanupIndependentOfCatalogBgThread) {
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_bg_task_wait_ms) = 60 * 1000;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_cdc_bg_task_wait_ms) = 100;
   ASSERT_OK(SetUpWithParams(1, 1, false));
+  // Set after the setup: the LISTEN/NOTIFY bootstrap that the setup waits for runs from a catalog
+  // bg pass.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_bg_task_wait_ms) = 60 * 1000;
 
   const uint32_t num_tablets = 1;
   auto table = ASSERT_RESULT(
@@ -8887,7 +8889,7 @@ void CDCSDKYsqlTest::TestCreateReplicationSlotWithLsnTypeParam(const std::string
       "create table test_table (id int primary key, name text, l_name varchar, hours float);"));
 
   auto result = ASSERT_RESULT(conn.Fetch(
-      "select * from pg_create_logical_replication_slot('rs', 'yboutput', false, false, '" +
+      "select * from pg_create_logical_replication_slot('rs', 'yboutput', false, false, false, '" +
       lsn_type + "');"));
 
   auto list_cdc_streams_resp = ASSERT_RESULT(ListDBStreams());
@@ -9176,7 +9178,7 @@ void CDCSDKYsqlTest::TestCreateReplicationSlotWithOrderingModeParam(
       ordering_mode == ReplicationSlotOrderingMode::ReplicationSlotOrderingMode_ROW ? "ROW"
                                                                                     : "TRANSACTION";
   auto result = ASSERT_RESULT(conn.Fetch(
-      "select * from pg_create_logical_replication_slot('rs', 'yboutput', false, false, "
+      "select * from pg_create_logical_replication_slot('rs', 'yboutput', false, false, false, "
       "'SEQUENCE', '" + ordering_mode_name + "');"));
 
   auto list_cdc_streams_resp = ASSERT_RESULT(ListDBStreams());
@@ -9904,8 +9906,7 @@ void CDCSDKYsqlTest::TestNonEligibleTableShouldNotGetAddedToCDCStream(
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) =
       create_consistent_snapshot_stream;
   ASSERT_OK(SetUpWithParams(
-      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */,
-      true /* set_pgsql_proxy_bind_address */));
+      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
   const auto tableName1 = "test_table_1";
   const auto tableName2 = "test_table_2";
@@ -10381,8 +10382,7 @@ void CDCSDKYsqlTest::TestNonEligibleTableRemovalFromCDCStream(bool use_consisten
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replica_identity) = false;
   // Setup cluster.
   ASSERT_OK(SetUpWithParams(
-      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */,
-      true /* set_pgsql_proxy_bind_address */));
+      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
   const auto tableName1 = "test_table_1";
   const auto tableName2 = "test_table_2";
@@ -10551,8 +10551,7 @@ void CDCSDKYsqlTest::TestChildTabletsOfNonEligibleTableDoNotGetAddedToCDCStream(
   SyncPoint::GetInstance()->EnableProcessing();
   // Setup cluster.
   ASSERT_OK(SetUpWithParams(
-      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */,
-      true /* set_pgsql_proxy_bind_address */));
+      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
   const auto tableName1 = "test_table_1";
   ASSERT_OK(conn.ExecuteFormat(
@@ -10888,8 +10887,7 @@ TEST_F(CDCSDKYsqlTest, TestNonEligibleTableCleanupWithDropTable) {
   SyncPoint::GetInstance()->EnableProcessing();
   // Setup cluster.
   ASSERT_OK(SetUpWithParams(
-      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */,
-      true /* set_pgsql_proxy_bind_address */));
+      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
   const auto tableName1 = "test_table_1";
   ASSERT_OK(conn.ExecuteFormat(
@@ -11003,8 +11001,7 @@ TEST_F(CDCSDKYsqlTest, TestNonEligibleTableCleanupWithDeleteStream) {
   SyncPoint::GetInstance()->EnableProcessing();
   // Setup cluster.
   ASSERT_OK(SetUpWithParams(
-      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */,
-      true /* set_pgsql_proxy_bind_address */));
+      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
   const auto tableName1 = "test_table_1";
   ASSERT_OK(conn.ExecuteFormat(
@@ -12280,8 +12277,7 @@ TEST_F(CDCSDKYsqlTest, TestRemoveUserTablesFailsForNonEligibleTable) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_add_indexes_to_stream) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replica_identity) = false;
   ASSERT_OK(SetUpWithParams(
-      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */,
-      true /* set_pgsql_proxy_bind_address */));
+      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
   const auto tableName1 = "test_table_1";
   ASSERT_OK(conn.ExecuteFormat(
@@ -12388,8 +12384,7 @@ TEST_F(CDCSDKYsqlTest, TestCleanupOfEligibleAndNonEligibleTables) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replica_identity) = false;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_skip_processing_unqualified_tables) = true;
   ASSERT_OK(SetUpWithParams(
-      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */,
-      true /* set_pgsql_proxy_bind_address */));
+      1, 1, false /* colocated */, false /* cdc_populate_safepoint_record */));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
   const vector<string> table_list_suffix = {"_0", "_1"};
   const int kNumTables = 2;
@@ -12998,8 +12993,7 @@ TEST_F(CDCSDKYsqlTest, TestCDCFlushLagMetricWithgRPCModel) {
 TEST_F(CDCSDKYsqlTest, TestDropIndexWithColocatedTable) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) = true;
   ASSERT_OK(SetUpWithParams(
-      1, 1, true /* colocated */, false /* cdc_populate_safepoint_record */,
-      true /* set_pgsql_proxy_bind_address */));
+      1, 1, true /* colocated */, false /* cdc_populate_safepoint_record */));
 
   auto table = ASSERT_RESULT(CreateTable(
       &test_cluster_, test_namespace_name, kTableName, 1 /* num_tablets */, true /* add_pk */,
@@ -13045,8 +13039,7 @@ TEST_F(CDCSDKYsqlTest, TestEqualityOfTxnalRecordsWithColocatedTableHavingIndex) 
   SyncPoint::GetInstance()->EnableProcessing();
 
   ASSERT_OK(SetUpWithParams(
-      1, 1, true /* colocated */, false /* cdc_populate_safepoint_record */,
-      true /* set_pgsql_proxy_bind_address */));
+      1, 1, true /* colocated */, false /* cdc_populate_safepoint_record */));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
 
   auto table = ASSERT_RESULT(CreateTable(
@@ -13157,10 +13150,6 @@ TEST_F(CDCSDKYsqlTest, TestPollingPgCatalogTables) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_dynamic_table_support) = false;
   ANNOTATE_UNPROTECTED_WRITE(
       FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) = true;
-  // The bootstrap's DDL is streamed from the catalog tablet if it lands after stream creation.
-  // Waiting for it is not possible here: MiniCluster gives non-PG tservers an unserved PG address,
-  // and with 3 masters the leader often routes the bootstrap through one of those.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_listen_notify) = false;
 
   ASSERT_OK(SetUpWithParams(3, 3));
   xrepl::StreamId stream_id =
@@ -13284,8 +13273,6 @@ TEST_F(CDCSDKYsqlTest, TestPollingPgCatalogTablesAfterLeaderStepDown) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) = true;
   ANNOTATE_UNPROTECTED_WRITE(
     FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) = true;
-  // Same reasons as TestPollingPgCatalogTables.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_listen_notify) = false;
 
   ASSERT_OK(SetUpWithParams(3, 3, false));
 
@@ -13690,18 +13677,15 @@ TEST_F(CDCSDKYsqlTest, TestUPAMMovesRetentionBarriersOnDBDropAndMasterRestart) {
   auto stream_id2 = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(
       "slot_2", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false, kNamespaceName2));
 
-  ASSERT_OK(DropDB(&test_cluster_));
-
-  auto master = test_cluster()->mini_master();
-  ASSERT_OK(master->Restart());
-  ASSERT_OK(test_cluster()->mini_tablet_server(0)->Restart());
-  SleepFor(MonoDelta::FromSeconds(5));
-
-  // Keep polling table2 using a thread to ensure that the stream_id2 doesn't expire.
-  std::atomic<bool> stop_get_changes_thread{false};
-  std::thread get_changes_thread([&stream_id2, &table2_tablets, &stop_get_changes_thread, this]() {
-    GetChangesResponsePB change_resp;
-    const CDCSDKCheckpointPB* explicit_checkpoint = &CDCSDKCheckpointPB::default_instance();
+  // Keep polling table2 using a thread to ensure that the stream_id2 doesn't expire. Polling starts
+  // before the DB drop, which can outlast cdc_intent_retention_ms in TSAN builds, and pauses only
+  // while the master and tserver restart. On resume, GetChanges retries until the tablet leader is
+  // ready.
+  GetChangesResponsePB change_resp;
+  const CDCSDKCheckpointPB* explicit_checkpoint = &CDCSDKCheckpointPB::default_instance();
+  TestThreadHolder thread_holder;
+  auto& stop_get_changes_thread = thread_holder.stop_flag();
+  auto poll_table2 = [&]() {
     while (!stop_get_changes_thread.load()) {
       change_resp = ASSERT_RESULT(GetChangesFromCDCWithExplictCheckpoint(
           stream_id2, table2_tablets, explicit_checkpoint, explicit_checkpoint));
@@ -13709,7 +13693,17 @@ TEST_F(CDCSDKYsqlTest, TestUPAMMovesRetentionBarriersOnDBDropAndMasterRestart) {
       explicit_checkpoint = &change_resp.cdc_sdk_checkpoint();
       SleepFor(MonoDelta::FromSeconds(1));
     }
-  });
+  };
+  thread_holder.AddThread(poll_table2);
+  ASSERT_OK(DropDB(&test_cluster_));
+  thread_holder.Stop();
+
+  auto master = test_cluster()->mini_master();
+  ASSERT_OK(master->Restart());
+  ASSERT_OK(test_cluster()->mini_tablet_server(0)->Restart());
+
+  stop_get_changes_thread = false;
+  thread_holder.AddThread(poll_table2);
 
   // Checking that the stream is still present.
   auto& cm = master->catalog_manager_impl();
@@ -13734,8 +13728,7 @@ TEST_F(CDCSDKYsqlTest, TestUPAMMovesRetentionBarriersOnDBDropAndMasterRestart) {
       MonoDelta::FromSeconds(30), "Timed out waiting for stream ID 1 to be deleted"));
 
   SleepFor(MonoDelta::FromMilliseconds(FLAGS_cdc_intent_retention_ms));
-  stop_get_changes_thread.store(true);
-  get_changes_thread.join();
+  thread_holder.Stop();
 
   // Since table2 was continuously getting polled, UPAM, in the meantime, should have kept moving
   // forward the cdc_sdk_min_checkpoint_op_id_expiration time for tablets of table2. So, tablet

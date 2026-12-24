@@ -15,6 +15,8 @@
 #include "yb/client/snapshot_test_util.h"
 #include "yb/client/table.h"
 
+#include "yb/consensus/consensus.h"
+
 #include "yb/docdb/doc_vector_index.h"
 #include "yb/docdb/docdb_util.h"
 
@@ -41,12 +43,15 @@
 #include "yb/yql/pgwrapper/pg_test_utils.h"
 #include "yb/yql/pgwrapper/pg_vector_index_test_base.h"
 
+DECLARE_bool(TEST_skip_deleting_split_tablets);
+DECLARE_bool(enable_load_balancing);
 DECLARE_bool(TEST_stuck_add_tablet_to_table_task_enabled);
 DECLARE_bool(enable_automatic_tablet_splitting);
 DECLARE_int32(tasks_tracker_keep_time_multiplier);
 DECLARE_bool(enable_table_owned_vector_reverse_mapping);
 DECLARE_bool(enable_tablet_split_of_tables_with_vector_index);
 DECLARE_bool(vector_index_require_parent_data_compacted_before_split);
+DECLARE_bool(vector_index_store_payload);
 DECLARE_int32(cleanup_split_tablets_interval_sec);
 DECLARE_int32(TEST_sleep_after_vector_index_backfill_chunk_ms);
 DECLARE_int64(db_block_size_bytes);
@@ -406,6 +411,11 @@ TEST_P(PgDistributedVectorIndexTest, AutoSplitDuringBackfill) {
   // the vector index backfill starts writing reverse mapping records.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_automatic_tablet_splitting) = false;
 
+  // Keep the split parent, and keep its leader from being moved, so the backfill state of the
+  // leader the master gates the split on can be checked once the split is seen.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_skip_deleting_split_tablets) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
+
   // Backfill the index in many small chunks and slow each chunk down, so the reverse mapping
   // records accumulate and the backfill stays in progress long enough for the master to trigger
   // the split.
@@ -436,6 +446,23 @@ TEST_P(PgDistributedVectorIndexTest, AutoSplitDuringBackfill) {
   auto peers = ASSERT_RESULT(
       ListTabletPeersForTableName(cluster_.get(), "test", ListPeersFilter::kLeaders));
   ASSERT_EQ(peers.size(), 1);
+  const auto parent_id = peers.front()->tablet_id();
+  // The parent's leader in the highest term, and that term; a null peer when no replica leads.
+  // Replicas without consensus (not ready or shutting down) are skipped.
+  auto parent_leader = [this, &parent_id]() -> Result<std::pair<tablet::TabletPeerPtr, int64_t>> {
+    std::pair<tablet::TabletPeerPtr, int64_t> result(nullptr, -1);
+    for (const auto& peer : VERIFY_RESULT(ListTabletPeers(cluster_.get(), parent_id))) {
+      auto peer_consensus = peer->GetConsensus();
+      if (!peer_consensus.ok()) {
+        continue;
+      }
+      auto state = (*peer_consensus)->ConsensusState(consensus::CONSENSUS_CONFIG_COMMITTED);
+      if (state.leader_uuid() == peer->permanent_uuid() && state.current_term() > result.second) {
+        result = {peer, state.current_term()};
+      }
+    }
+    return result;
+  };
   const auto base_size =
       ASSERT_RESULT(peers.front()->shared_tablet())->GetCurrentVersionSstFilesSize();
   LOG(INFO) << "Base table SST size: " << base_size;
@@ -454,16 +481,57 @@ TEST_P(PgDistributedVectorIndexTest, AutoSplitDuringBackfill) {
       std::this_thread::sleep_for(100ms * kTimeMultiplier);
     }
   });
-  // Watch for the tablet split. When it happens, the vector index backfill must already be done:
-  // the split has to wait until the backfill completes.
-  threads.AddThreadFunctor([&backfill_done, &num_tablets, &stop = threads.stop_flag()] {
+  // While the parent stays in this term, its leader is the replica the master consults.
+  int64_t initial_term = -1;
+  ASSERT_OK(WaitFor([&parent_leader, &initial_term]() -> Result<bool> {
+    initial_term = VERIFY_RESULT(parent_leader()).second;
+    return initial_term >= 0;
+  }, 30s * kTimeMultiplier, "Parent tablet leader"));
+  // Whether the replica has a vector index and no active backfill.
+  auto backfill_done_on = [](const tablet::TabletPeerPtr& peer) {
+    auto tablet = peer ? peer->shared_tablet_maybe_null() : nullptr;
+    if (!tablet) {
+      return false;
+    }
+    auto list = tablet->vector_indexes().List();
+    return list && !list->empty() && !tablet->vector_indexes().HasActiveBackfill();
+  };
+  // Watch for the tablet split: the master must hold it off until the leader it consults reports
+  // the backfill done. Backfill state only goes from active to done, so a replica still backfilling
+  // once the split is visible was backfilling when the master decided. Followers may legitimately
+  // still be backfilling.
+  threads.AddThreadFunctor(
+      [this, &parent_id, &parent_leader, backfill_done_on, &num_tablets, initial_term,
+       &stop = threads.stop_flag()] {
     while (!stop.load(std::memory_order_acquire)) {
-      if (ASSERT_RESULT(num_tablets()) > 1) {
-        ASSERT_TRUE(backfill_done.load(std::memory_order_acquire))
-            << "Tablet split started before the vector index backfill finished";
-        break;
+      if (ASSERT_RESULT(num_tablets()) <= 1) {
+        std::this_thread::sleep_for(50ms * kTimeMultiplier);
+        continue;
       }
-      std::this_thread::sleep_for(50ms * kTimeMultiplier);
+      const auto leader = ASSERT_RESULT(parent_leader());
+      if (leader.second == initial_term) {
+        // One leader per term, so this replica led when the master decided.
+        ASSERT_TRUE(backfill_done_on(leader.first))
+            << "Tablet split started before the vector index backfill finished";
+      } else {
+        // The consulted leader is unknown, but it reported done, so some replica must be done.
+        // Weaker: misses a split started while the consulted leader was still backfilling if
+        // another replica had already finished.
+        if (leader.second < 0) {
+          LOG(WARNING) << "Parent tablet has no leader";
+        } else {
+          LOG(WARNING) << "Parent leader term changed from " << initial_term << " to "
+                       << leader.second;
+        }
+        LOG(WARNING) << "Consulted leader unknown, only checking that some parent replica "
+                     << "finished the backfill";
+        bool any_done = false;
+        for (const auto& peer : ASSERT_RESULT(ListTabletPeers(cluster_.get(), parent_id))) {
+          any_done = any_done || backfill_done_on(peer);
+        }
+        ASSERT_TRUE(any_done) << "Tablet split started before any replica finished the backfill";
+      }
+      break;
     }
   });
 
@@ -731,6 +799,69 @@ TEST_P(PgDistributedVectorIndexTest, SplitBlockedWithOrphanedPostSplitData) {
   }
 
   ASSERT_EQ(new_tablet_peers, 2 * cluster_->num_tablet_servers());
+}
+
+// Split children of an index with payloads filter vector searches by their key bounds only until
+// the vector index post-split compaction removes the inherited parent data.
+TEST_P(PgDistributedVectorIndexTest, KeyBoundsFilterDroppedAfterPostSplitCompaction) {
+  constexpr size_t kNumRows = 80;
+
+  auto flags_restorer = ScopeExit([
+      require = FLAGS_vector_index_require_parent_data_compacted_before_split,
+      skip = tablet::TEST_skip_vector_index_post_split_compaction] {
+    ANNOTATE_UNPROTECTED_WRITE(
+        FLAGS_vector_index_require_parent_data_compacted_before_split) = require;
+    ANNOTATE_UNPROTECTED_WRITE(tablet::TEST_skip_vector_index_post_split_compaction) = skip;
+  });
+  // Without payloads, searches resolve rows through the reverse mapping and use no key bounds.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+  // Keep the inherited vector index data, and do not wait for it to be compacted after the split.
+  ANNOTATE_UNPROTECTED_WRITE(tablet::TEST_skip_vector_index_post_split_compaction) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_require_parent_data_compacted_before_split) = false;
+
+  std::atomic<size_t> num_filtered_searches{0};
+  SyncPointScope sync_point;
+  sync_point->SetCallBack(
+      "DocVectorIndexImpl::SearchWithinKeyBounds:KeyBoundsFilter",
+      [&num_filtered_searches](void*) { ++num_filtered_searches; });
+  sync_point->EnableProcessing();
+
+  num_pre_split_tablets_ = 1;
+  auto conn = ASSERT_RESULT(MakeIndex());
+  ASSERT_OK(InsertRows(conn, /* start_row = */ 0, kNumRows - 1, /* keep_vectors = */ true));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_OK(cluster_->FlushTablets());
+
+  auto peers = ASSERT_RESULT(
+      ListTabletPeersForTableName(cluster_.get(), "test", ListPeersFilter::kLeaders));
+  ASSERT_EQ(peers.size(), 1);
+  const auto parent_id = peers.front()->tablet_id();
+  ASSERT_OK(InvokeSplitTabletRpcAndWaitForDataCompacted(cluster_.get(), parent_id));
+
+  auto query_vector = Vector(RandomUniformInt(0UL, kNumRows - 1));
+  ASSERT_RESULT(FetchAndVerifyOrder(conn, query_vector, kNumRows));
+  ASSERT_GT(num_filtered_searches.load(), 0);
+
+  ANNOTATE_UNPROTECTED_WRITE(tablet::TEST_skip_vector_index_post_split_compaction) = false;
+  // The parent is destroyed in background, so only the children are checked.
+  peers = ASSERT_RESULT(ListTabletPeersForTableName(cluster_.get(), "test"));
+  std::erase_if(peers, [&parent_id](const auto& peer) { return peer->tablet_id() == parent_id; });
+  ASSERT_EQ(peers.size(), 2 * cluster_->num_tablet_servers());
+  for (const auto& peer : peers) {
+    ASSERT_RESULT(peer->shared_tablet())->TriggerPostSplitCompactionIfNeeded();
+  }
+  ASSERT_OK(WaitFor([&peers]() -> Result<bool> {
+    for (const auto& peer : peers) {
+      if (!VERIFY_RESULT(peer->shared_tablet())->vector_indexes().ParentDataCompacted()) {
+        return false;
+      }
+    }
+    return true;
+  }, 30s * kTimeMultiplier, "Vector index post-split compaction"));
+
+  num_filtered_searches = 0;
+  ASSERT_RESULT(FetchAndVerifyOrder(conn, query_vector, kNumRows));
+  ASSERT_EQ(num_filtered_searches.load(), 0);
 }
 
 // Simulates a binary rollback that dropped KvStoreInfo.split_generation (superblock 0) while the

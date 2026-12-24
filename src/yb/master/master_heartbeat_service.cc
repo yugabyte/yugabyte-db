@@ -74,6 +74,12 @@ DEFINE_RUNTIME_AUTO_bool(use_tablet_report_pending_config_op_id, kLocalVolatile,
     "When true, allows master to rely on pending_config_op_id received within TServer->Master "
     "heartbeats.");
 
+DEFINE_RUNTIME_AUTO_bool(use_tablet_report_pending_config_op_index, kLocalVolatile, false, true,
+    "When true, master treats pending_config_op_id received within TServer->Master heartbeats as "
+    "no longer pending if its index is not higher than the committed config op index known to "
+    "the master. Requires TServers to report the larger of their own pending config op id and "
+    "the one received with the remote bootstrap request.");
+
 DEFINE_test_flag(bool, skip_processing_tablet_metadata, false,
                  "Whether to skip processing tablet metadata for TSHeartbeat.");
 
@@ -209,7 +215,7 @@ class MasterHeartbeatServiceImpl : public MasterServiceBase, public MasterHeartb
       const TabletReportPB* report_ptr,
       const LeaderEpoch& epoch,
       TabletReportUpdatesPB* report_update,
-      rpc::RpcContext* rpc);
+      rpc::RpcContext* rpc) REQUIRES_SHARED(catalog_manager_->leader_mutex());
 
   Status ProcessTabletReportBatch(
       const TSDescriptorPtr& ts_desc,
@@ -220,7 +226,8 @@ class MasterHeartbeatServiceImpl : public MasterServiceBase, public MasterHeartb
       const LeaderEpoch& epoch,
       CoarseTimePoint deadline,
       TabletReportUpdatesPB* full_report_update,
-      std::vector<RetryingTSRpcTaskWithTablePtr>* rpcs);
+      std::vector<RetryingTSRpcTaskWithTablePtr>* rpcs)
+      REQUIRES_SHARED(catalog_manager_->leader_mutex());
 
   void DeleteOrphanedTabletReplica(
       const TabletId& tablet_id, const LeaderEpoch& epoch, const TSDescriptorPtr& ts_desc);
@@ -450,7 +457,12 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
       "TSHeartbeat", FLAGS_master_ts_heartbeat_long_operation_warning_ms * 1ms);
 
   consensus::ConsensusStatePB cpb;
-  Status s = catalog_manager_->GetCurrentConfig(&cpb);
+  Status s;
+  // The locked config read runs only for a TServer whose config index is behind.
+  auto config_index = catalog_manager_->GetCommittedConfigIndex();
+  if (!config_index.ok() || *config_index > req->config_index()) {
+    s = catalog_manager_->GetCurrentConfig(&cpb);
+  }
   if (!s.ok()) {
     // For now, we skip setting the config on errors (hopefully next heartbeat will work).
     // We could enhance to fail rpc, if there are too many error, on a case by case error basis.
@@ -573,11 +585,16 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
       }
     }
 
-    // Retrieve all the nodes known by the master.
-    std::vector<std::shared_ptr<TSDescriptor>> descs;
-    server_->ts_manager()->GetAllLiveDescriptors(&descs);
-    for (const auto& desc : descs) {
-      *resp->add_tservers() = desc->GetTSInformationPB();
+    if (req->has_tserver_list_version()) {
+      server_->ts_manager()->FillTServerListUpdate(
+          req->tserver_list_version(), resp->mutable_tserver_list_update());
+    } else {
+      // Tservers that predate versioned lists take the live tservers on every heartbeat.
+      std::vector<std::shared_ptr<TSDescriptor>> descs;
+      server_->ts_manager()->GetAllLiveDescriptors(&descs);
+      for (const auto& desc : descs) {
+        *resp->add_tservers() = desc->GetTSInformationPB();
+      }
     }
 
     if (!FLAGS_skip_fields_moved_to_xcluster_guarded_info) {
@@ -594,6 +611,8 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
     if (leader_drain_version && FLAGS_send_leader_blacklisted_tservers_on_heartbeat) {
       auto leader_blacklist = catalog_manager_->BlacklistSetFromPB(/*leader_blacklist=*/true);
       if (leader_blacklist) {
+        std::vector<std::shared_ptr<TSDescriptor>> descs;
+        server_->ts_manager()->GetAllLiveDescriptors(&descs);
         auto leaders_drained = !std::any_of(descs.begin(), descs.end(), [&](const auto& desc) {
           return IsBlacklisted(desc->GetRegistration(), *leader_blacklist) &&
                  desc->leader_count() != 0;
@@ -865,8 +884,6 @@ Result<std::optional<OpId>> GetPendingConfigOpId(const ReportedTabletPB& report)
 bool ShouldDeleteNonMember(
     const ReportedTabletPB& report,
     const ConsensusStatePB& prev_cstate,
-    int64_t prev_opid_index,
-    int64_t report_opid_index,
     const TSDescriptorPtr& ts_desc) {
   if (!FLAGS_master_tombstone_evicted_tablet_replicas ||
     report.tablet_data_state() == TABLET_DATA_TOMBSTONED ||
@@ -874,9 +891,13 @@ bool ShouldDeleteNonMember(
     return false;
   }
 
+  const int64_t last_known_committed_config_opid_index =
+      prev_cstate.config().committed_op_index();
+  const int64_t report_opid_index = GetCommittedConsensusStateOpIdIndex(report);
+
   if (!FLAGS_use_tablet_report_pending_config_op_id) {
     // For backward compatibility.
-    return report_opid_index < prev_opid_index;
+    return report_opid_index < last_known_committed_config_opid_index;
   }
 
   const auto pending_config_op_id_result = GetPendingConfigOpId(report);
@@ -886,14 +907,18 @@ bool ShouldDeleteNonMember(
         << " report from " << ts_desc->permanent_uuid() << ": "
         << pending_config_op_id_result.status();
     // Fallback to pre-pending_config_op_id logic.
-    return report_opid_index < prev_opid_index;
+    return report_opid_index < last_known_committed_config_opid_index;
   }
 
   const auto pending_config_op_id = pending_config_op_id_result.get();
+  // An op with an index not higher than a committed op index can't be pending.
   const auto reported_config_may_still_be_pending =
       pending_config_op_id.has_value() &&
-      pending_config_op_id->term >= prev_cstate.current_term();
-  return report_opid_index <= prev_opid_index && !reported_config_may_still_be_pending;
+      pending_config_op_id->term >= prev_cstate.current_term() &&
+      (!FLAGS_use_tablet_report_pending_config_op_index ||
+       pending_config_op_id->index > last_known_committed_config_opid_index);
+  return report_opid_index <= last_known_committed_config_opid_index &&
+         !reported_config_may_still_be_pending;
 }
 
 Status MasterHeartbeatServiceImpl::ProcessTabletReportBatch(
@@ -960,7 +985,7 @@ Status MasterHeartbeatServiceImpl::ProcessTabletReportBatch(
     auto& tablet_lock = tablet_write_locks[tablet_id];
 
     TRACE_EVENT1("master", "HandleReportedTablet", "tablet_id", report.tablet_id());
-    RETURN_NOT_OK_PREPEND(catalog_manager_->CheckIsLeaderAndReady(),
+    RETURN_NOT_OK_PREPEND(catalog_manager_->CheckLeaderRoleAndReadyTerm(),
         Format("This master is no longer the leader, unable to handle report for tablet $0",
             tablet_id));
 
@@ -993,17 +1018,20 @@ Status MasterHeartbeatServiceImpl::ProcessTabletReportBatch(
     // Tombstone a replica that is no longer part of the Raft config and should be deleted as
     // decided by ShouldDeleteNonMember.
     const ConsensusStatePB& prev_cstate = tablet_lock->pb.committed_consensus_state();
-    const int64_t prev_opid_index = prev_cstate.config().committed_op_index();
-    const int64_t report_opid_index = GetCommittedConsensusStateOpIdIndex(report);
-    if (ShouldDeleteNonMember(report, prev_cstate, prev_opid_index, report_opid_index, ts_desc) &&
+    if (ShouldDeleteNonMember(report, prev_cstate, ts_desc) &&
         !IsRaftConfigMember(ts_desc->permanent_uuid(), prev_cstate.config())) {
+      const int64_t last_known_committed_config_opid_index =
+          prev_cstate.config().committed_op_index();
+      const int64_t report_opid_index = GetCommittedConsensusStateOpIdIndex(report);
       const string delete_msg = (report_opid_index == consensus::kInvalidOpIdIndex) ?
           "Replica has no consensus available" :
           Format("Replica with old config index $0", report_opid_index);
       rpcs->push_back(catalog_manager_->MakeDeleteReplicaTask(
           ts_desc->permanent_uuid(), table, tablet_id, TABLET_DATA_TOMBSTONED,
-          prev_opid_index, epoch,
-          Format("$0 (current committed config index is $1)", delete_msg, prev_opid_index)));
+          last_known_committed_config_opid_index, epoch,
+          Format(
+              "$0 (current committed config index is $1)", delete_msg,
+              last_known_committed_config_opid_index)));
       continue;
     }
 

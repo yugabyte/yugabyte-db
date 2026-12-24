@@ -273,6 +273,14 @@ base(qid, descr, tmpl) as (
         'select s.x from ce.s s join @R@ r on s.x = r.a where r.a <= 4500 order by s.x desc limit 10'),
     (264, 'y >= 3886, a >= 4500 limit 10',
         'select s.y from ce.s s join @R@ r on r.a = s.y where s.y >= 3886 and r.a >= 4500 order by s.y limit 10'),
+    -- LIMIT 1 with an OFFSET.  271 skips 1024 rows, as many as BNL's batch
+    -- at batch size 1024 and the outer scan's first response hold, so the row
+    -- that 271 returns is the first of the next batch and response.  270
+    -- skips one row fewer: the control.
+    (270, 'pk offset 1023 limit 1',
+        'select s.x from ce.s s join @R@ r on s.x = r.pk order by s.x limit 1 offset 1023'),
+    (271, 'pk offset 1024 limit 1',
+        'select s.x from ce.s s join @R@ r on s.x = r.pk order by s.x limit 1 offset 1024'),
     -- #30738: same forward-scanned join, with LIMIT.  Two families:
     --   skip   -- "s.y >= 3836": the first 50 outer values (3836..3885) are all
     --             absent from r.a, then matches at y >= 3886.  NL walks the
@@ -384,6 +392,28 @@ select b.qid + r.qoff, b.descr || ' [' || r.rel || ']', replace(b.tmpl, '@R@', r
 from base b, rels r;
 
 select qid, query from queries order by qid;
+
+-- A semijoin on the non-unique key a can be planned as a join to the
+-- distinct keys of r, which replaces the inner scan that the methods are
+-- compared on: NL reads all of r once through a hash aggregate where it would
+-- probe r_a_idx for each outer row, and HJ and MJ put the same aggregate over
+-- their inner.  With hash aggregation off, HJ runs as a semijoin and MJ keeps
+-- the sorted scan of r that its inner join has, at most with a Unique above
+-- the sort.  For the many-outer NL, sorting is off as well, so the distinct
+-- keys can only come from a Unique over an ordered scan of r_a_idx, which the
+-- nested loop materializes.  The 1-outer NL probes r_a_idx without any hint
+-- (#38249).
+delete from query_method_hints;
+insert into query_method_hints
+select q.qid + r.qoff, h.label, h.hint
+from (values (122), (502)) q(qid),
+     (values (0), (1000)) r(qoff),
+     (values ('HJ', 'Set(enable_hashagg off)'),
+             ('MJ', 'Set(enable_hashagg off)'),
+             ('NL', 'Set(enable_hashagg off) Set(enable_sort off)')) h(label, hint)
+where not (q.qid = 122 and h.label = 'NL');
+
+select qid, label, hint from query_method_hints order by qid, label;
 
 ------------------------------------------------------------------------------
 -- Plan validation: every (query, method) pair must have realized the intended
@@ -530,6 +560,14 @@ order by qid;
 --
 -- ...262 bounds the inner where its keys end and is the control: no skip, and
 -- the rankings agree, so the row is not printed.
+--
+-- ...270 and ...271 are a LIMIT 1 with an OFFSET.  The 1024 rows that
+-- ...271 skips are a whole number of BNL's batches, one at batch size 1024
+-- and two at 512, and the first response of the outer scan and of MJ's
+-- inner scan.  The row that ...271 returns therefore takes one more batch
+-- and the scans' second responses.  ...270 skips 1023 rows and is the
+-- control.  The rankings agree on ...270 and ...271, and the rows are not
+-- printed.
 ------------------------------------------------------------------------------
 with m as (
     select qid, descr, label, startup_cost, total_cost, actual_rows,

@@ -299,16 +299,36 @@ public class UniverseLogsComponentTest extends FakeDBApplication {
 
   @Test
   public void testDownloadComponentBetweenDatesFiltersPgAuditAndKeepsGzipFormat() throws Exception {
+    String filteredContent =
+        downloadWithPgAuditFilter(
+            "postgresql-2026-05-03_000000.log.gz",
+            "2026-05-03 10:00:00 LOG:  statement: select 1;\n"
+                + "2026-05-03 10:00:01 AUDIT:  SESSION,1,1,READ,SELECT,,,select 1;\n");
+    assertTrue(filteredContent.contains("LOG:  statement: select 1;"));
+    assertTrue(!filteredContent.contains("AUDIT:"));
+  }
+
+  @Test
+  public void testDownloadComponentBetweenDatesFiltersPgAuditFromGzippedJsonlog() throws Exception {
+    String filteredContent =
+        downloadWithPgAuditFilter(
+            "postgresql-2026-05-03_000000.json.gz",
+            "{\"error_severity\":\"LOG\",\"message\":\"statement: select 1;\"}\n"
+                + "{\"error_severity\":\"LOG\",\"message\":\"AUDIT: SESSION,1,1,READ,SELECT\"}\n");
+    assertTrue(filteredContent.contains("statement: select 1;"));
+    assertTrue(!filteredContent.contains("AUDIT:"));
+  }
+
+  // Runs the v1 download with pg audit filtering on a single gzipped postgres log and returns
+  // the content of the filtered, still gzipped, copy.
+  private String downloadWithPgAuditFilter(String fileName, String content) throws Exception {
     Date startDate = new Date(Long.MIN_VALUE);
     Date endDate = new Date(Long.MAX_VALUE);
 
     Path tserverLogsPath = Paths.get(fakeBundlePath, "tserver", "logs");
     Files.createDirectories(tserverLogsPath);
-    File sourcePgLogGzip = tserverLogsPath.resolve("postgresql-2026-05-03_000000.log.gz").toFile();
-    writeGzipString(
-        sourcePgLogGzip,
-        "2026-05-03 10:00:00 LOG:  statement: select 1;\n"
-            + "2026-05-03 10:00:01 AUDIT:  SESSION,1,1,READ,SELECT,,,select 1;\n");
+    File sourcePgLogGzip = tserverLogsPath.resolve(fileName).toFile();
+    writeGzipString(sourcePgLogGzip, content);
 
     // Keep test focused on pg filtering path.
     doCallRealMethod()
@@ -331,14 +351,10 @@ public class UniverseLogsComponentTest extends FakeDBApplication {
     universeLogsComponent.downloadComponentBetweenDates(
         params, customer, universe, Paths.get(fakeBundlePath), startDate, endDate, node);
 
-    File filteredPgLogGzip =
-        tserverLogsPath.resolve("filtered_postgresql-2026-05-03_000000.log.gz").toFile();
+    File filteredPgLogGzip = tserverLogsPath.resolve("filtered_" + fileName).toFile();
     assertTrue(filteredPgLogGzip.exists());
     assertTrue(!sourcePgLogGzip.exists());
-
-    String filteredContent = readGzipString(filteredPgLogGzip);
-    assertTrue(filteredContent.contains("LOG:  statement: select 1;"));
-    assertTrue(!filteredContent.contains("AUDIT:"));
+    return readGzipString(filteredPgLogGzip);
   }
 
   private void writeGzipString(File outputFile, String content) throws IOException {
