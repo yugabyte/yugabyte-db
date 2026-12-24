@@ -3520,8 +3520,8 @@ class PgClientSession::Impl {
   Status ReleaseSessionObjectLock(
       const PgReleaseSessionObjectLockRequestPB& req, PgReleaseSessionObjectLockResponsePB* resp,
       rpc::RpcContext* context) {
-    // If we fail to release the lock for any reason, return InvalidArgument as status so as to
-    // force the backend to FATAL, thus freeing all object locks associated with it.
+    // An error returned here raises an ERROR in the backend. It does not close the connection, so
+    // it does not free the locks.
     TEST_PAUSE_IF_FLAG(TEST_pause_session_lock_before_release);
     VLOG_WITH_FUNC(1) << req.ShortDebugString();
     const auto kind = PgClientSessionKind::kPgSession;
@@ -3558,7 +3558,13 @@ class PgClientSession::Impl {
           txn_meta_res->transaction_id, subtxn_id, context->GetClientDeadline(),
           use_global_release_path, GlobalObjectLocksReleaseMode::kSync);
       if (!release_res.ok()) {
-        LOG_AND_RETURN(WARNING, STATUS(InvalidArgument, release_res.status().message()));
+        // Only a local release fails here, and nothing would retry it. The global path retries in
+        // the background and does not return an error.
+        LOG_WITH_PREFIX(WARNING) << "Failed to release session object locks locally, releasing "
+                                 << "them through the master: " << release_res.status();
+        RETURN_NOT_OK(DoReleaseObjectLocks(
+            txn_meta_res->transaction_id, subtxn_id, context->GetClientDeadline(),
+            /* use_global_release_path= */ true, GlobalObjectLocksReleaseMode::kSync));
       }
       TEST_PAUSE_IF_FLAG(TEST_pause_session_lock_after_release);
       return Status::OK();
