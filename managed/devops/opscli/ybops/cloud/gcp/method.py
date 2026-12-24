@@ -56,8 +56,8 @@ class GcpReplaceRootVolumeMethod(ReplaceRootVolumeMethod):
         return instance
 
     def _is_swap_done(self, args, host_info, current_root_volume):
-        # The instance already lists the disk while the earlier run's attach is running, and no
-        # longer does if that fails.
+        # GCP doesn't document whether an instance lists a disk that is still being attached, so
+        # this looks again once the earlier run's attach has ended.
         volume = args.replacement_disk
         return (self._check(self._is_disk_mounted, host_info, volume, args)
                 and self._wait_while(self._is_disk_mounting, host_info, volume, args)

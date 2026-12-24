@@ -58,7 +58,7 @@ class AwsReplaceRootVolumeMethod(ReplaceRootVolumeMethod):
 
     def _detach_failed_replacement(self, args, host_info):
         volume = args.replacement_disk
-        # AWS doesn't detach a volume that is still attaching.
+        # AWS doesn't document whether a volume that is still attaching can be detached.
         self._wait_while(self._is_disk_mounting, host_info, volume, args)
         if (self._check(self._is_disk_mounted, host_info, volume, args)
                 or self._check(self._is_disk_mounting, host_info, volume, args)):
