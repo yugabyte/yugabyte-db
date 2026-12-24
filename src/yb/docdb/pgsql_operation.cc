@@ -162,6 +162,7 @@ namespace yb::docdb {
 bool TEST_vector_index_clear_result_entries_once = false;
 bool TEST_vector_index_filter_allowed = true;
 size_t TEST_vector_index_max_checked_entries = std::numeric_limits<size_t>::max();
+uint64_t TEST_vector_index_filter_check_delay_ms = 0;
 
 using dockv::DocKey;
 using dockv::DocPath;
@@ -176,6 +177,11 @@ bool ShouldYsqlPackRow(bool is_colocated) {
 }
 
 namespace {
+
+// Returns the time a read should stop at: ysql_scan_deadline_margin_ms before its deadline.
+CoarseTimePoint StopScanTime(const ReadOperationData& data) {
+  return data.deadline - FLAGS_ysql_scan_deadline_margin_ms * 1ms;
+}
 
 class DocKeyColumnPathBuilder {
  public:
@@ -1110,6 +1116,8 @@ class PgsqlVectorFilter {
              "skip because filter not specified and table does not have deletions";
       return false;
     }
+
+    stop_search_ = StopScanTime(data.read_operation_data);
     reverse_mapping_reader_ = VERIFY_RESULT(
         data.vector_index->context().CreateReverseMappingReader(
             data.read_operation_data.read_time, data.read_operation_data.statistics));
@@ -1141,6 +1149,15 @@ class PgsqlVectorFilter {
       return true;
     }
     if (!status_.ok()) {
+      return false;
+    }
+    if (PREDICT_FALSE(TEST_vector_index_filter_check_delay_ms)) {
+      SleepFor(MonoDelta::FromMilliseconds(TEST_vector_index_filter_check_delay_ms));
+    }
+    if (CoarseMonoClock::now() >= stop_search_) {
+      status_ = STATUS_FORMAT(
+          TimedOut, "Vector index search exceeded deadline after checking $0 vectors",
+          num_checked_entries_);
       return false;
     }
     ++num_checked_entries_;
@@ -1238,6 +1255,8 @@ class PgsqlVectorFilter {
   const std::vector<std::string>& intent_keys_;
   dockv::ReaderProjection projection_;
   docdb::DocVectorIndexReverseMappingReaderPtr reverse_mapping_reader_;
+  // After this time, the filter fails the search with TimedOut.
+  CoarseTimePoint stop_search_ = CoarseTimePoint::max();
   Status status_;
   size_t index_column_index_ = std::numeric_limits<size_t>::max();
   std::optional<dockv::PgTableRow> row_;
@@ -2398,7 +2417,7 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteSample() {
   auto projection = CreateProjection(data_.doc_read_context.schema(), request_);
   table_iter_ = VERIFY_RESULT(CreateIterator(data_, request_, projection, data_.doc_read_context));
   bool scan_time_exceeded = false;
-  auto stop_scan = data_.read_operation_data.deadline - FLAGS_ysql_scan_deadline_margin_ms * 1ms;
+  auto stop_scan = StopScanTime(data_.read_operation_data);
   while (VERIFY_RESULT(table_iter_->FetchNext(nullptr))) {
     samplerows++;
     if (numrows < targrows) {
@@ -2652,8 +2671,7 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::DEPRECATED_ExecuteSampleBlo
   table_iter_ = VERIFY_RESULT(CreateIterator(
       data_, request_, projection, data_.doc_read_context, SkipSeek::kTrue));
 
-  const auto stop_scan_time =
-      data_.read_operation_data.deadline - FLAGS_ysql_scan_deadline_margin_ms * 1ms;
+  const auto stop_scan_time = StopScanTime(data_.read_operation_data);
 
   RETURN_NOT_OK(SampleRowsFromBlocks(
       table_iter_.get(), sample_blocks, data_.doc_read_context.upperbound(), stop_scan_time,
@@ -2737,8 +2755,7 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteSampleBlockBased() {
     table_iter_ = VERIFY_RESULT(CreateIterator(
         data_, request_, projection, data_.doc_read_context, SkipSeek::kTrue));
 
-    const auto stop_scan_time =
-        data_.read_operation_data.deadline - FLAGS_ysql_scan_deadline_margin_ms * 1ms;
+    const auto stop_scan_time = StopScanTime(data_.read_operation_data);
 
     RETURN_NOT_OK(SampleRowsFromBlocks(
         table_iter_.get(), request_.sample_blocks(), data_.doc_read_context.upperbound(),
@@ -2885,7 +2902,7 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteScalar() {
   // The more rows we do per request, the less RPCs will be needed, but if client times out,
   // efforts are wasted.
   bool scan_time_exceeded = false;
-  auto stop_scan = data_.read_operation_data.deadline - FLAGS_ysql_scan_deadline_margin_ms * 1ms;
+  auto stop_scan = StopScanTime(data_.read_operation_data);
   size_t match_count = 0;
   auto fetch_limit = FetchLimit::kNotReached;
   size_t fetched_rows = 0;
