@@ -1552,6 +1552,59 @@ templates:
         {{ $value | printf "%.0f" }} tablet(s) remain under-replicated
         for more than {{ $labels.threshold }} seconds in universe '{{ $labels.source_name }}'
 
+  TSERVER_FOLLOWER_LAG:
+    name: TServer follower lag growing
+    description: Follower lag of TServer tablet(s) grows at close to clock rate, so the
+      followers get no updates from their leaders
+    queryTemplate: max by (universe_uuid) (deriv(follower_lag_ms{export_type="tserver_export",
+      universe_uuid="__universeUuid__"}[5m]) / 10) {{ query_condition }} {{ query_threshold }}
+    createForNewCustomer: true
+    defaultDurationSec: 300
+    defaultThresholdMap:
+      SEVERE:
+        threshold: 90.0
+    targetType: UNIVERSE
+    defaultThresholdCondition: GREATER_THAN
+    defaultThresholdUnit: PERCENT
+    thresholdMaxValue: 100.0
+    thresholdUnitName: '%'
+    labels:
+      affected_node_names: >-
+        {{ range $index, $element := query "max by (universe_uuid, node_name)
+        (deriv(follower_lag_ms{export_type='tserver_export',
+        universe_uuid='{{ $labels.universe_uuid }}'}[5m]) / 10)
+        {{ query_condition }} {{ query_threshold }}" }}{{if $index}},{{end}}{{
+        $element.Labels.node_name }}{{ end }}
+    # The table list is in the summary, not in a label: labels are the alert identity, and a
+    # change in the list would restart the pending duration. Keep customMessage in sync with
+    # the summary; it replaces only the table query with sample tables.
+    testAlertSettings:
+      customMessage: >-
+        Follower lag of TServer tablet(s) in universe '{{ $labels.source_name }}'
+        grows at {{ $value | printf "%.0f" }}% of clock rate, so these followers get
+        no updates from their leaders.
+
+        Affected nodes: {{ $labels.affected_node_names }}
+
+        Top lagging tables: db1.table1,db1.table2
+    annotations:
+      summary: >-
+        Follower lag of TServer tablet(s) in universe '{{ $labels.source_name }}'
+        grows at {{ $value | printf "%.0f" }}% of clock rate, so these followers get
+        no updates from their leaders.
+
+        Affected nodes: {{ $labels.affected_node_names }}
+
+        Top lagging tables: {{ range $index, $element := query "sort_desc(topk(5,
+        max by (universe_uuid, namespace_name, table_name)
+        (follower_lag_ms{export_type='tserver_export',
+        universe_uuid='{{ $labels.universe_uuid }}'})
+        and max by (universe_uuid, namespace_name, table_name)
+        (deriv(follower_lag_ms{export_type='tserver_export',
+        universe_uuid='{{ $labels.universe_uuid }}'}[5m]) / 10)
+        {{ query_condition }} {{ query_threshold }}))" }}{{if $index}},{{end}}{{
+        $element.Labels.namespace_name }}.{{ $element.Labels.table_name }}{{ end }}
+
   UNIVERSE_METRIC_COLLECTION_FAILURE:
     name: Metric Collection Failure
     description: Metric Collection failed for universe
@@ -2557,6 +2610,28 @@ templates:
       summary: >-
         Embedded Performance Advisor collector initialization failed -
         check YBA logs for details or contact YB support team
+
+  AEON_INTEGRATION_ERROR:
+    name: Aeon Integration Error
+    description: >-
+      YugabyteDB Anywhere has not been able to bring a YugabyteDB Aeon integration up to date:
+      mint or revoke its integration keys, give it to a Performance Advisor collector, or finish
+      deleting it
+    queryTemplate: last_over_time(ybp_aeon_integration_status[5m]) {{ query_condition }} 1
+    createForNewCustomer: true
+    defaultDurationSec: 1800
+    defaultThresholdMap:
+      SEVERE:
+        threshold: 1.0
+    targetType: PLATFORM
+    defaultThresholdCondition: LESS_THAN
+    defaultThresholdUnit: STATUS
+    thresholdMaxValue: 1.0
+    thresholdReadOnly: true
+    annotations:
+      summary: >-
+        YugabyteDB Aeon integration '{{ $labels.source_name }}' has failed to sync for the
+        configured time interval - see its last error under Integrations, Perf Advisor, Aeon
 
   YBA_NODE_CPU_USAGE:
     name: YBA node CPU usage

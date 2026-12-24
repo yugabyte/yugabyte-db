@@ -3,6 +3,7 @@
 package com.yugabyte.yw.commissioner.tasks;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -123,6 +124,28 @@ public class ReplaceNodeInUniverseTest extends UniverseModifyBaseTest {
         nodeDetails.placementUuid.toString(),
         taskInfo.getTaskParams().get("placementUuid").asText());
     assertEquals(nodeDetails.azUuid.toString(), taskInfo.getTaskParams().get("azUuid").asText());
+  }
+
+  // Replacing a master node starts a new master, which gets the universe key from YBA.
+  @Test
+  public void testReplaceMasterNodeFailsKmsCheckBeforeChange() throws InterruptedException {
+    setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), false /* kmsWorks */);
+    NodeTaskParams taskParams =
+        UniverseControllerRequestBinder.deepCopy(
+            defaultUniverse.getUniverseDetails(), NodeTaskParams.class);
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    taskParams.expectedUniverseVersion = -1;
+    taskParams.nodeName =
+        defaultUniverse.getNodes().stream().filter(n -> n.isMaster).findFirst().get().getNodeName();
+    taskParams.creatingUser = defaultUser;
+    TaskInfo taskInfo =
+        waitForTask(commissioner.submit(TaskType.ReplaceNodeInUniverse, taskParams));
+    assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
+    assertKmsCheckFailed(taskInfo);
+    assertFalse(
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+            .getUniverseDetails()
+            .updateInProgress);
   }
 
   @Test

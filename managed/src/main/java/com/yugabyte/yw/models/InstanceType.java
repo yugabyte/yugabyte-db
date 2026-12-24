@@ -81,11 +81,12 @@ public class InstanceType extends Model {
           "m5a.", "m6a.", "m6i.", "m7a.", "m7i.", "m8a.", "m8i.", "r6a.", "r6i.", "r7a.", "r7i.",
           "r8a.", "r8i.");
   private static final List<String> GRAVITON_AWS_INSTANCE_PREFIXES_SUPPORTED =
-      ImmutableList.of("c6g.", "c6gd.", "m6g.", "m7g.", "m8g.", "r6g.", "r7g.", "r8g.", "t4g.");
+      ImmutableList.of(
+          "c6g.", "c6gd.", "m6g.", "m7g.", "m8g.", "m9g.", "r6g.", "r7g.", "r8g.", "t4g.");
   private static final List<String> CLOUD_AWS_INSTANCE_PREFIXES_SUPPORTED =
       ImmutableList.of(
           "c3.", "c4.", "c5.", "c5d.", "i3.", "m3.", "m5.", "m6i.", "m7a.", "m7i.", "m8a.", "m8i.",
-          "r7a.", "r7i.", "r8a.", "r8i.", "t2.", "t3.", "t4g.");
+          "m9g.", "r7a.", "r7i.", "r8a.", "r8i.", "t2.", "t3.", "t4g.");
 
   static final String YB_AWS_DEFAULT_VOLUME_COUNT_KEY = "yb.aws.default_volume_count";
   static final String YB_AWS_DEFAULT_VOLUME_SIZE_GB_KEY = "yb.aws.default_volume_size_gb";

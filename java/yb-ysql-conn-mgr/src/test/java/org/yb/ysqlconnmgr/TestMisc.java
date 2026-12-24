@@ -614,6 +614,44 @@ public class TestMisc extends BaseYsqlConnMgr {
     }
   }
 
+  // GH #40057: a pooled control connection whose backend has died must not fail
+  // the next login in auth passthrough mode.
+  @Test
+  public void testLoginAfterControlBackendTerminated() throws Exception {
+    final String controlBackends =
+        "FROM pg_stat_activity WHERE backend_type = 'yb-conn-mgr control connection'";
+
+    // This login leaves a control connection in the pool.
+    try (Connection conn = getConnectionBuilder()
+             .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+             .connect()) {
+    }
+
+    try (Connection pgConn = getConnectionBuilder()
+             .withConnectionEndpoint(ConnectionEndpoint.POSTGRES)
+             .connect();
+         Statement pgStmt = pgConn.createStatement()) {
+      // Wait for each backend to exit and close its socket, as in
+      // testAttachAfterBackendTerminated.
+      try (ResultSet rs = pgStmt.executeQuery(
+               "SELECT count(*), coalesce(bool_and(pg_terminate_backend(pid, 60000)), false) "
+               + controlBackends)) {
+        assertTrue(rs.next());
+        assertTrue("Expected a pooled control connection", rs.getInt(1) > 0);
+        assertTrue("pg_terminate_backend failed for a control backend", rs.getBoolean(2));
+      }
+
+      // Every pooled control connection is dead; connection manager must skip
+      // them instead of failing the login.
+      try (Connection conn = getConnectionBuilder()
+               .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+               .connect();
+           Statement stmt = conn.createStatement()) {
+        stmt.execute("SELECT 1");
+      }
+    }
+  }
+
   @Test
   public void testLargeDbAndUserNames() throws Exception {
     // Test that database and user names longer than 63 characters are truncated

@@ -169,6 +169,13 @@ public class RedactingService {
           .add("$..PASSWORD")
           // Dynatrace API token
           .add("$..apiToken")
+          // Alert channel token auth and Slack/webhook URLs
+          .add("$..tokenValue")
+          .add("$..webhookUrl")
+          // OTLP headers: names are user-chosen, so every value
+          .add("$..config.headers.*")
+          // YugabyteDB Aeon service key of an Aeon integration
+          .add("$..service_key")
           .build();
 
   // List of json paths to any secret fields we want to redact.
@@ -574,7 +581,8 @@ public class RedactingService {
   /**
    * Routes a single field name through all applicable string-scan redaction helpers. ldapbindpasswd
    * is redacted to the end of the line, since its value may be quoted or escaped any number of
-   * ways. All other patterns go through the JSON, assignment, CLI-flag, and Python-dict redactors.
+   * ways. All other patterns go through the JSON, assignment, CLI-flag, Python-dict and
+   * flag-rejection redactors.
    */
   private static String redactPatternOccurrences(String pattern, String output) {
     if ("ldapbindpasswd".equals(pattern)) {
@@ -589,7 +597,26 @@ public class RedactingService {
     output = redactKeyEqualsValue(output, pattern, SECRET_REPLACEMENT);
     output = redactCliFlagValue(output, pattern, SECRET_REPLACEMENT);
     output = redactPythonDictValue(output, pattern, SECRET_REPLACEMENT);
+    output = redactFlagRejectionValue(output, pattern, SECRET_REPLACEMENT);
     return output;
+  }
+
+  /**
+   * Redacts the quoted value in a flag rejection that names field, such as gflags' {@code ERROR:
+   * failed validation of new value '<value>' for flag '<field>'} or {@code illegal value '<value>'
+   * specified for <type> flag '<field>'}. A yb-server binary prints these when it rejects its
+   * command line (yb-server --version in ValidateGFlags), and only the DB's own validator line
+   * masks a sensitive value there. The value may contain quotes, so the redaction runs from the
+   * first "value '" on the line to the last rejection naming field, and can cover text in between.
+   */
+  private static String redactFlagRejectionValue(String input, String field, String replacement) {
+    if (!input.contains("flag '" + field + "'")) {
+      return input;
+    }
+    Pattern rejection =
+        Pattern.compile(
+            "(value ')[^\\n]*(' (?:specified )?for (?:\\S+ )?flag '" + Pattern.quote(field) + "')");
+    return rejection.matcher(input).replaceAll("$1" + Matcher.quoteReplacement(replacement) + "$2");
   }
 
   /** Linear scan for "field": "value" redaction; avoids stack-heavy regex on huge strings. */

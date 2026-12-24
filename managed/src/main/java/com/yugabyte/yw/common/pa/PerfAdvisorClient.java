@@ -673,10 +673,17 @@ public class PerfAdvisorClient {
     if (auth == null || auth.getType() == ExportAuthType.none) {
       return new Credentials().type(Credentials.TypeEnum.NONE);
     }
+    if (auth.getType() == ExportAuthType.token) {
+      return new Credentials().type(Credentials.TypeEnum.TOKEN).token(auth.getPassword());
+    }
     return basic(auth.getUsername(), auth.getPassword());
   }
 
   private static ExportAuth exportAuth(Credentials credentials) {
+    if (credentials != null && credentials.getType() == Credentials.TypeEnum.TOKEN) {
+      // Perf Advisor never returns the token itself.
+      return new ExportAuth().setType(ExportAuthType.token);
+    }
     if (credentials == null || credentials.getType() != Credentials.TypeEnum.BASIC) {
       return new ExportAuth();
     }
@@ -833,7 +840,13 @@ public class PerfAdvisorClient {
 
   public enum ExportAuthType {
     none,
-    basic
+    basic,
+    /**
+     * A bearer token, in the password. Perf Advisor stores it as {@code TOKEN} credentials and
+     * sends it as {@code Authorization: Bearer}, which needs a Perf Advisor that supports bearer
+     * export credentials.
+     */
+    token
   }
 
   @Data

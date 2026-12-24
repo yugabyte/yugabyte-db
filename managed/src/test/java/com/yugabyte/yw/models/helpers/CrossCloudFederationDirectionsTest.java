@@ -15,7 +15,10 @@ public class CrossCloudFederationDirectionsTest {
   @Test
   public void testExactlyTheServedDirectionsAreSupported() {
     Map<CloudType, Set<CloudType>> served =
-        Map.of(CloudType.aws, Set.of(CloudType.gcp), CloudType.gcp, Set.of(CloudType.aws));
+        Map.of(
+            CloudType.aws, Set.of(CloudType.gcp),
+            CloudType.gcp, Set.of(CloudType.aws),
+            CloudType.oci, Set.of(CloudType.gcp));
     for (CloudType source : CloudType.values()) {
       Set<CloudType> targets = served.getOrDefault(source, Set.of());
       assertEquals(source.name(), targets, CrossCloudFederationDirections.supportedTargets(source));
@@ -40,5 +43,30 @@ public class CrossCloudFederationDirectionsTest {
     assertEquals(both, CrossCloudFederationDirections.configurableTargets(CloudType.onprem));
     assertEquals(
         Set.of(CloudType.azu), CrossCloudFederationDirections.configurableTargets(CloudType.azu));
+    assertEquals(
+        Set.of(CloudType.gcp, CloudType.oci),
+        CrossCloudFederationDirections.configurableTargets(CloudType.oci));
+  }
+
+  private static void assertValidOciIdentityDomainUrl(boolean valid, String... urls) {
+    for (String url : urls) {
+      assertEquals(
+          String.valueOf(url), valid, CrossCloudFederationTarget.isValidOciIdentityDomainUrl(url));
+    }
+  }
+
+  @Test
+  public void testOciIdentityDomainUrl() {
+    String host = "idcs-abc123.identity.oraclecloud.com";
+    String url = "https://" + host;
+    // The OCI console shows the domain URL with the port, so users paste it that way.
+    assertValidOciIdentityDomainUrl(true, url, url + ":443", url.replace("cloud", "govcloud"));
+    assertValidOciIdentityDomainUrl(false, null, "", "   ", host, "http://" + host);
+    assertValidOciIdentityDomainUrl(
+        false, url + "/", url + "/oauth2/v1/token", url + ":8443", url + " evil.example");
+    assertValidOciIdentityDomainUrl(
+        false, url + "?x=1", "https://user@" + host, "https://localhost");
+    assertValidOciIdentityDomainUrl(
+        false, "https://-" + host, "https://" + "a".repeat(64) + ".oraclecloud.com");
   }
 }

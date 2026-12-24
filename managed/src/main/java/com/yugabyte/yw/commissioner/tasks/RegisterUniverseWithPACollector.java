@@ -6,6 +6,7 @@ import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.PushPaExportConfig;
+import com.yugabyte.yw.commissioner.tasks.subtasks.RegisterUniverseWithAeon;
 import com.yugabyte.yw.commissioner.tasks.subtasks.RegisterUniverseWithPaCollector;
 import com.yugabyte.yw.common.pa.PaRegistrationMode;
 import com.yugabyte.yw.forms.UniverseTaskParams;
@@ -26,8 +27,10 @@ public class RegisterUniverseWithPACollector extends UniverseTaskBase {
     public UUID paCollectorUuid;
     public PaRegistrationMode mode;
 
-    /** The destination, for ONLINE only. */
+    /** The destination, for ONLINE only: a Perf Advisor Endpoint or an Aeon integration. */
     public UUID paEndpointUuid;
+
+    public UUID aeonIntegrationUuid;
   }
 
   @Override
@@ -41,6 +44,23 @@ public class RegisterUniverseWithPACollector extends UniverseTaskBase {
     try {
       lockAndFreezeUniverseForUpdate(-1, null);
 
+      // YBM hears of the universe before its collector is told to send YBM anything, and what YBM
+      // refuses fails the task here.
+      if (taskParams().mode != null
+          && taskParams().mode.requiresExportConfig()
+          && taskParams().aeonIntegrationUuid != null) {
+        SubTaskGroup aeonGroup =
+            createSubTaskGroup("RegisterUniverseWithAeon", SubTaskGroupType.ConfigureUniverse);
+        RegisterUniverseWithAeon.Params aeonParams = new RegisterUniverseWithAeon.Params();
+        aeonParams.setUniverseUUID(taskParams().getUniverseUUID());
+        aeonParams.aeonIntegrationUuid = taskParams().aeonIntegrationUuid;
+        RegisterUniverseWithAeon aeonTask = createTask(RegisterUniverseWithAeon.class);
+        aeonTask.initialize(aeonParams);
+        aeonTask.setUserTaskUUID(getUserTaskUUID());
+        aeonGroup.addSubTask(aeonTask);
+        getRunnableTask().addSubTaskGroup(aeonGroup);
+      }
+
       // The destination has to exist on the collector before a universe can name it, so this runs
       // as its own group ahead of the registration rather than inside it.
       if (taskParams().mode != null && taskParams().mode.requiresExportConfig()) {
@@ -50,6 +70,7 @@ public class RegisterUniverseWithPACollector extends UniverseTaskBase {
         pushParams.setUniverseUUID(taskParams().getUniverseUUID());
         pushParams.paCollectorUuid = taskParams().paCollectorUuid;
         pushParams.paEndpointUuid = taskParams().paEndpointUuid;
+        pushParams.aeonIntegrationUuid = taskParams().aeonIntegrationUuid;
         PushPaExportConfig pushTask = createTask(PushPaExportConfig.class);
         pushTask.initialize(pushParams);
         pushTask.setUserTaskUUID(getUserTaskUUID());
@@ -65,6 +86,7 @@ public class RegisterUniverseWithPACollector extends UniverseTaskBase {
       subtaskParams.paCollectorUuid = taskParams().paCollectorUuid;
       subtaskParams.mode = taskParams().mode;
       subtaskParams.paEndpointUuid = taskParams().paEndpointUuid;
+      subtaskParams.aeonIntegrationUuid = taskParams().aeonIntegrationUuid;
       RegisterUniverseWithPaCollector task = createTask(RegisterUniverseWithPaCollector.class);
       task.initialize(subtaskParams);
       task.setUserTaskUUID(getUserTaskUUID());

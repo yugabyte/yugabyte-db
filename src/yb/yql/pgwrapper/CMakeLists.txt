@@ -114,7 +114,7 @@ target_link_libraries(pg_locks_test_base geo_transactions_test_base pg_wrapper_t
 
 ADD_YB_TEST_LIBRARY(pg_vector_index_test_base
                     SRCS pg_vector_index_test_base.cc
-                    DEPS pg_wrapper_test_base rocksdb_tools yb_common_test_util)
+                    DEPS pg_wrapper_test_base rocksdb_tools vector_index yb_common_test_util)
 
 set(YSQL_UPGRADE_SRCS
     ysql_upgrade.cc)

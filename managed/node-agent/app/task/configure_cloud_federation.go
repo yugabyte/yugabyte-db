@@ -75,7 +75,8 @@ const (
 
 // ConfigureCloudFederation sets up (or tears down) cross-cloud federated IAM on
 // a DB node. It deploys only static config; short-lived credentials are minted
-// in-process by YBC's client libraries, so there is no refresher daemon.
+// in-process by YBC's client libraries, so there is no refresher daemon, except for an
+// OCI source (configure_cloud_federation_oci.go).
 type ConfigureCloudFederation struct {
 	param    *pb.ConfigureCloudFederationInput
 	username string
@@ -195,7 +196,18 @@ func (h *ConfigureCloudFederation) desiredStateHash(ybHome string) (string, erro
 		if err := validateGcsInputs(cfg); err != nil {
 			return "", err
 		}
-		canonical = fmt.Sprintf("v1|gcs|%s|%s", ybHome, cfg.GetAudience())
+		if h.isOciSource() {
+			oci := h.param.GetOciSource()
+			if err := validateOciSourceInputs(oci); err != nil {
+				return "", err
+			}
+			// The FIPS mode is rendered into the refresher unit, so a change must re-apply it.
+			canonical = fmt.Sprintf("v2|gcs-oci|%s|%s|%s|fips=%t",
+				ybHome, cfg.GetAudience(), oci.GetIdentityDomainUrl(), ociFipsEnabled())
+		} else {
+			// Unchanged from before OCI support, so existing nodes are not re-applied.
+			canonical = fmt.Sprintf("v1|gcs|%s|%s", ybHome, cfg.GetAudience())
+		}
 	case pb.ConfigureCloudFederationInput_AWS:
 		cfg := h.param.GetS3()
 		if err := validateS3Inputs(cfg); err != nil {
@@ -233,6 +245,12 @@ func (h *ConfigureCloudFederation) inSync(ybHome, desiredHash string) bool {
 	}
 	switch h.param.GetTargetCloud() {
 	case pb.ConfigureCloudFederationInput_GCP:
+		if h.isOciSource() {
+			// A token that stopped being refreshed is drift, so re-applying repairs the timer.
+			return federationPathExists(filepath.Join(fedDir, gcpFedCredsFileName)) &&
+				ociTokenFresh(filepath.Join(fedDir, ociTokenFileName)) &&
+				h.ociRefresherComplete()
+		}
 		return federationPathExists(filepath.Join(fedDir, gcpFedCredsFileName))
 	case pb.ConfigureCloudFederationInput_AWS:
 		// The credential_process script and the managed ~/.aws/config block are the artifacts YBC
@@ -254,6 +272,9 @@ func (h *ConfigureCloudFederation) federationArtifactsPresent(ybHome string) boo
 	// The S3-on-GCP managed block lives in ~/.aws/config, outside the federation dir, so a leftover
 	// block still counts as an artifact that needs tearing down.
 	if awsManagedBlockPresent(filepath.Join(ybHome, ".aws", "config")) {
+		return true
+	}
+	if h.ociRefresherPresent() {
 		return true
 	}
 	if dropInDir, _, err := h.dropInDir(); err == nil {
@@ -315,16 +336,24 @@ func (h *ConfigureCloudFederation) setup(ctx context.Context, ybHome string) err
 		if err := validateGcsInputs(cfg); err != nil {
 			return err
 		}
-		credsFile := filepath.Join(fedDir, gcpFedCredsFileName)
-		if _, err := module.CopyFile(
-			ctx,
-			map[string]any{"audience": cfg.GetAudience()},
-			filepath.Join(module.ServerTemplateSubpath, gcpFedCredsTemplate),
-			credsFile,
-			fs.FileMode(0600),
-			h.username,
-		); err != nil {
-			return err
+		var credsFile string
+		if h.isOciSource() {
+			var err error
+			if credsFile, err = h.setupOciSource(ctx, fedDir, cfg.GetAudience()); err != nil {
+				return err
+			}
+		} else {
+			credsFile = filepath.Join(fedDir, gcpFedCredsFileName)
+			if err := module.InstallFile(
+				ctx,
+				map[string]any{"audience": cfg.GetAudience()},
+				filepath.Join(module.ServerTemplateSubpath, gcpFedCredsTemplate),
+				credsFile,
+				fs.FileMode(0600),
+				h.username,
+			); err != nil {
+				return err
+			}
 		}
 		envCtx = map[string]any{"flow": "gcs", "gcp_creds_path": credsFile}
 
@@ -346,7 +375,7 @@ func (h *ConfigureCloudFederation) setup(ctx context.Context, ybHome string) err
 		return fmt.Errorf("unsupported federation target cloud: %s", h.param.GetTargetCloud())
 	}
 
-	if _, err := module.CopyFile(
+	if err := module.InstallFile(
 		ctx,
 		envCtx,
 		filepath.Join(module.ServerTemplateSubpath, federationEnvTemplate),
@@ -364,73 +393,79 @@ func (h *ConfigureCloudFederation) setup(ctx context.Context, ybHome string) err
 // unit. It handles both user-level (~/.config/systemd/user) and system-level
 // (/etc/systemd/system, via sudo) systemd.
 func (h *ConfigureCloudFederation) writeDropIn(ctx context.Context, envFile string) error {
-	dropInCtx := map[string]any{"env_file": envFile}
 	dropInDir, isUser, err := h.dropInDir()
 	if err != nil {
 		return err
 	}
-	dropInDest := filepath.Join(dropInDir, federationDropInFileName)
+	return h.installSystemdFile(
+		ctx,
+		map[string]any{"env_file": envFile},
+		federationDropInTemplate,
+		dropInDir,
+		federationDropInFileName,
+		isUser,
+		"federation-dropin",
+	)
+}
 
+// installSystemdFile installs a server template at dir/name, a systemd unit or drop-in in the
+// active systemd mode. what names the file in the step log.
+func (h *ConfigureCloudFederation) installSystemdFile(
+	ctx context.Context,
+	values map[string]any,
+	template, dir, name string,
+	isUser bool,
+	what string,
+) error {
+	templatePath := filepath.Join(module.ServerTemplateSubpath, template)
 	if isUser {
 		if err := module.RunShellSteps(ctx, h.username, []struct {
 			Desc string
 			Cmd  string
 		}{
-			{"create-federation-dropin-dir", fmt.Sprintf("mkdir -p %s", dropInDir)},
+			{"create-" + what + "-dir", fmt.Sprintf("mkdir -p %s", shellSingleQuote(dir))},
 		}, h.logOut); err != nil {
 			return err
 		}
-		_, err := module.CopyFile(
-			ctx,
-			dropInCtx,
-			filepath.Join(module.ServerTemplateSubpath, federationDropInTemplate),
-			dropInDest,
-			fs.FileMode(0644),
-			h.username,
-		)
+		return module.InstallFile(
+			ctx, values, templatePath, filepath.Join(dir, name), fs.FileMode(0644), h.username)
+	}
+	staged := filepath.Join(federationDir(h.param.GetYbHomeDir()), ".staged-"+name)
+	if err := module.InstallFile(
+		ctx, values, templatePath, staged, fs.FileMode(0644), h.username); err != nil {
 		return err
 	}
+	return module.RunShellSteps(
+		ctx, h.username, systemLevelInstallSteps(staged, dir, name, what), h.logOut)
+}
 
-	// System-level systemd: render to a YBA-provided writable temp dir (some nodes have a
-	// non-writable /tmp), then sudo-install it under /etc/systemd/system where the user cannot write
-	// directly. The temp copy is removed at the end of this step.
-	remoteTmp := h.param.GetRemoteTmp()
-	if remoteTmp == "" {
-		remoteTmp = "/tmp"
-	}
-	tmpDropIn := filepath.Join(remoteTmp, federationDropInFileName)
-	if _, err := module.CopyFile(
-		ctx,
-		dropInCtx,
-		filepath.Join(module.ServerTemplateSubpath, federationDropInTemplate),
-		tmpDropIn,
-		fs.FileMode(0644),
-		h.username,
-	); err != nil {
-		return err
-	}
-	return module.RunShellSteps(ctx, h.username, []struct {
+// systemLevelInstallSteps copies a staged file into a root-owned systemd directory with only sudo
+// mkdir, cp and chmod, the commands earlier releases used, so a node whose sudoers allows just
+// those keeps working.
+func systemLevelInstallSteps(staged, dir, name, what string) []struct {
+	Desc string
+	Cmd  string
+} {
+	dest := shellSingleQuote(filepath.Join(dir, name))
+	return []struct {
 		Desc string
 		Cmd  string
 	}{
-		{"create-federation-dropin-dir", fmt.Sprintf("sudo mkdir -p %s", dropInDir)},
-		{
-			"install-federation-dropin",
-			fmt.Sprintf(
-				"sudo cp %s %s && sudo chmod 0644 %s",
-				tmpDropIn,
-				dropInDest,
-				dropInDest,
-			),
-		},
-		{"cleanup-tmp-federation-dropin", fmt.Sprintf("rm -f %s", tmpDropIn)},
-	}, h.logOut)
+		{"create-" + what + "-dir", fmt.Sprintf("sudo mkdir -p %s", shellSingleQuote(dir))},
+		{"install-" + what, fmt.Sprintf(
+			"sudo cp %s %s && sudo chmod 0644 %s", shellSingleQuote(staged), dest, dest)},
+		{"remove-staged-" + what, fmt.Sprintf("rm -f %s", shellSingleQuote(staged))},
+	}
 }
 
 // teardown removes the federation directory (all artifacts) and the systemd drop-in. The S3-on-GCP
 // managed block lives in ~/.aws/config, outside that directory, so it is stripped separately.
 func (h *ConfigureCloudFederation) teardown(ctx context.Context, ybHome string) error {
 	if err := h.removeDropIn(ctx); err != nil {
+		return err
+	}
+	// Before the federation dir goes: the refresher writes into it.
+	if err := h.removeOciRefresher(ctx); err != nil {
 		return err
 	}
 	// The systemd drop-in must live under yb-controller.service.d and is removed above; every other
@@ -465,9 +500,8 @@ func (h *ConfigureCloudFederation) removeDropIn(ctx context.Context) error {
 	}, h.logOut)
 }
 
-// dropInDir returns the yb-controller.service.d directory for the active systemd
-// mode and whether it is user-level.
-func (h *ConfigureCloudFederation) dropInDir() (string, bool, error) {
+// systemdUnitDir returns the unit directory for YBC's systemd mode and whether it is user-level.
+func (h *ConfigureCloudFederation) systemdUnitDir() (string, bool, error) {
 	isUser, _, err := module.IsUserSystemd(h.username, YbControllerService)
 	if err != nil {
 		return "", false, err
@@ -477,13 +511,19 @@ func (h *ConfigureCloudFederation) dropInDir() (string, bool, error) {
 		if err != nil {
 			return "", false, err
 		}
-		return filepath.Join(
-			info.User.HomeDir,
-			module.UserSystemdUnitPath,
-			ybcServiceDropInDirName,
-		), true, nil
+		return filepath.Join(info.User.HomeDir, module.UserSystemdUnitPath), true, nil
 	}
-	return filepath.Join(systemSystemdUnitDir, ybcServiceDropInDirName), false, nil
+	return systemSystemdUnitDir, false, nil
+}
+
+// dropInDir returns the yb-controller.service.d directory for the active systemd
+// mode and whether it is user-level.
+func (h *ConfigureCloudFederation) dropInDir() (string, bool, error) {
+	unitDir, isUser, err := h.systemdUnitDir()
+	if err != nil {
+		return "", false, err
+	}
+	return filepath.Join(unitDir, ybcServiceDropInDirName), isUser, nil
 }
 
 type federationDirection struct {
@@ -497,6 +537,8 @@ var federationDirections = map[federationDirection]bool{
 	{pb.ConfigureCloudFederationInput_AWS, pb.ConfigureCloudFederationInput_GCP}: true,
 	// S3-on-GCP: the node exchanges its GCE token for AWS credentials.
 	{pb.ConfigureCloudFederationInput_GCP, pb.ConfigureCloudFederationInput_AWS}: true,
+	// GCS-on-OCI: the node exchanges its instance principal for an identity-domain JWT.
+	{pb.ConfigureCloudFederationInput_OCI, pb.ConfigureCloudFederationInput_GCP}: true,
 }
 
 // validateFederationDirection rejects a pair this node-agent has no artifacts for, rather than
@@ -523,7 +565,7 @@ func validateGcsInputs(cfg *pb.GcsConfig) error {
 		return errors.New("gcs config is required when the target cloud is GCP")
 	}
 	if !gcpAudienceRegex.MatchString(cfg.GetAudience()) {
-		return errors.New("invalid or empty audience for GCS-on-AWS federation")
+		return errors.New("invalid or empty audience for GCS federation")
 	}
 	return nil
 }
@@ -592,7 +634,7 @@ func (h *ConfigureCloudFederation) writeS3Artifacts(
 		return err
 	}
 
-	if _, err := module.CopyFile(
+	if err := module.InstallFile(
 		ctx,
 		map[string]any{
 			"audience": cfg.GetAudience(),

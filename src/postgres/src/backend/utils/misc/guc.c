@@ -82,6 +82,7 @@
 #include "yb_tcmalloc_utils.h"
 #include <netdb.h>
 
+
 #define CONFIG_FILENAME "postgresql.conf"
 #define HBA_FILENAME	"pg_hba.conf"
 #define IDENT_FILENAME	"pg_ident.conf"
@@ -118,6 +119,8 @@ extern bool yb_conn_mgr_modifying_defaults;
 char	   *yb_ycm_internal_client_addr;
 int			yb_ycm_internal_client_port;
 char	   *yb_conn_mgr_client_hostname;
+char	   *yb_ycm_internal_server_addr;
+int			yb_ycm_internal_server_port;
 
 static int	GUC_check_errcode_value;
 

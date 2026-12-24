@@ -118,6 +118,24 @@ void PeriodicTimer::SnoozeUnlocked(MonoDelta next_task_delta) {
   next_task_time_ = MonoTime::Now() + next_task_delta;
 }
 
+void PeriodicTimer::Reschedule(MonoDelta next_task_delta) {
+  std::unique_lock<simple_spinlock> l(lock_);
+  if (!started_) {
+    return;
+  }
+  SnoozeUnlocked(next_task_delta);
+  if (next_task_time_ >= expected_callback_time_) {
+    return;
+  }
+  // The pending callback runs too late; let it exit and start a loop that runs in time.
+  auto new_callback_generation = ++current_callback_generation_;
+  expected_callback_time_ = MonoTime::Now();
+
+  // Invoke Callback() with the lock released.
+  l.unlock();
+  Callback(new_callback_generation);
+}
+
 MonoDelta PeriodicTimer::GetMinimumPeriod() {
   // Given jitter percentage J and period P, this returns (1-J)*P, which is
   // the lowest possible jittered value.

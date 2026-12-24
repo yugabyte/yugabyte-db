@@ -47,6 +47,7 @@ SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.b =
 -- merge join is the cheapest plan, and we want to test a partitionwise join)
 BEGIN;
 SET LOCAL enable_mergejoin = false;
+SET LOCAL enable_nestloop = false; -- YB: avoid a non-partitionwise nested loop as well
 EXPLAIN (COSTS OFF)
 SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.a AND t1.a = t2.b ORDER BY t1.a, t2.b;
                     QUERY PLAN                     
@@ -1461,6 +1462,7 @@ where not exists (select 1 from prtx2
  1 | 120 | 120
 (1 row)
 
+set enable_partition_pruning = off; -- YB: avoid a non-partitionwise nested loop; no partition is pruned
 explain (costs off)
 select * from prtx1
 where not exists (select 1 from prtx2
@@ -1491,7 +1493,18 @@ where not exists (select 1 from prtx2
                            Index Cond: (b = (prtx1_2.b + 1))
                      ->  Bitmap Index Scan on prtx2_2_c_idx
                            Index Cond: (c = 99)
-(23 rows)
+   ->  Nested Loop Anti Join
+         ->  Seq Scan on prtx1_3
+               Filter: ((a < 20) AND (c = 91))
+         ->  Bitmap Heap Scan on prtx2_3
+               Recheck Cond: ((b = (prtx1_3.b + 1)) OR (c = 99))
+               Filter: (a = prtx1_3.a)
+               ->  BitmapOr
+                     ->  Bitmap Index Scan on prtx2_3_b_idx
+                           Index Cond: (b = (prtx1_3.b + 1))
+                     ->  Bitmap Index Scan on prtx2_3_c_idx
+                           Index Cond: (c = 99)
+(34 rows)
 
 select * from prtx1
 where not exists (select 1 from prtx2
@@ -1502,6 +1515,7 @@ where not exists (select 1 from prtx2
  2 | 91 | 91
 (1 row)
 
+reset enable_partition_pruning; -- YB
 --
 -- Test advanced partition-matching algorithm for partitioned join
 --

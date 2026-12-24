@@ -578,7 +578,8 @@ class CDCSDKYsqlTest : public CDCSDKTestBase {
       int timeout = kRpcTimeout,
       const std::vector<uint32_t>& publication_oids = {},
       bool pub_all_tables = false,
-      RetryInit retry = RetryInit::kTrue);
+      RetryInit retry = RetryInit::kTrue,
+      uint64_t active_pid = 0);
 
   Status DestroyVirtualWAL(const uint64_t session_id = kVWALSessionId1);
 
@@ -665,6 +666,14 @@ class CDCSDKYsqlTest : public CDCSDKTestBase {
       const std::optional<std::unordered_set<std::string>>& expected_unqualified_table_ids =
           std::nullopt,
       bool include_catalog_tables = false);
+
+  // The time 'table' was last added to 'publication_name', or kInvalid if none is saved.
+  Result<HybridTime> GetTimeTableLastAddedToPublication(
+      const client::YBTableName& table, const std::string& publication_name);
+
+  // The time of the pending cleanup of 'table' in the stream, or kInvalid if it has none.
+  Result<HybridTime> GetPendingCleanupTimeOfPublicationDroppedTable(
+      const xrepl::StreamId& stream_id, const client::YBTableName& table);
 
   void VerifyTablesAndStateInStreamMetadata(
       const xrepl::StreamId& stream_id, const std::unordered_set<std::string>& expected_table_ids,

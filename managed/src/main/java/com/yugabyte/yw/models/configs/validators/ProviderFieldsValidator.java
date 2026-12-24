@@ -121,6 +121,29 @@ public abstract class ProviderFieldsValidator extends BaseBeanValidator {
             null);
       }
     }
+    validateOciIdentityDomainUrl(provider);
+  }
+
+  /** An OCI provider needs a well-formed identity domain URL to federate. */
+  private void validateOciIdentityDomainUrl(Provider provider) {
+    if (provider.getCloudCode() != CloudType.oci) {
+      return;
+    }
+    String url = CloudInfoInterface.getOciIdentityDomainUrl(provider);
+    if (url == null) {
+      throwBeanProviderValidatorError(
+          "OCI_IDENTITY_DOMAIN_URL",
+          "Federated IAM is enabled but no OCI identity domain URL is set. Nodes on OCI exchange"
+              + " their identity at that domain to reach other clouds.",
+          null);
+    }
+    if (!CrossCloudFederationTarget.isValidOciIdentityDomainUrl(url)) {
+      throwBeanProviderValidatorError(
+          "OCI_IDENTITY_DOMAIN_URL",
+          "The OCI identity domain URL must be an https URL with only a host, for example"
+              + " https://idcs-<id>.identity.oraclecloud.com, with no path or trailing slash.",
+          null);
+    }
   }
 
   /**

@@ -38,6 +38,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
+import org.apache.commons.lang3.StringUtils;
 import play.libs.Json;
 
 public interface CloudInfoInterface {
@@ -107,6 +108,16 @@ public interface CloudInfoInterface {
         .filter(t -> targetCloud == t.targetCloud)
         .findFirst()
         .orElse(null);
+  }
+
+  /** An OCI provider's identity domain URL, or null when unset or not an OCI provider. */
+  @Nullable
+  public static String getOciIdentityDomainUrl(Provider provider) {
+    CloudInfoInterface info = get(provider);
+    if (info instanceof OCICloudInfo) {
+      return StringUtils.trimToNull(((OCICloudInfo) info).ociIdentityDomainUrl);
+    }
+    return null;
   }
 
   public static <T extends CloudInfoInterface> T get(Region region) {

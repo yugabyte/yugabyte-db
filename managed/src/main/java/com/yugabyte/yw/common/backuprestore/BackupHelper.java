@@ -11,7 +11,6 @@ import static play.mvc.Http.Status.PRECONDITION_FAILED;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.google.auth.oauth2.GoogleCredentials;
 import com.google.common.collect.Lists;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.inject.Inject;
@@ -145,6 +144,7 @@ public class BackupHelper {
   private NodeUniverseManager nodeUniverseManager;
   private NodeCloudDetector nodeCloudDetector;
   private YbcBackupUtil ybcBackupUtil;
+  private GCPUtil gcpUtil;
   private SoftwareUpgradeHelper softwareUpgradeHelper;
   // The cloud YBA runs on: YBA needs no federation to reach a bucket there.
   private final HostCloudDetector hostCloudDetector;
@@ -163,6 +163,7 @@ public class BackupHelper {
       ValidateReplicationInfo validateReplicationInfo,
       NodeUniverseManager nodeUniverseManager,
       YbcBackupUtil ybcBackupUtil,
+      GCPUtil gcpUtil,
       SoftwareUpgradeHelper softwareUpgradeHelper,
       HostCloudDetector hostCloudDetector,
       NodeCloudDetector nodeCloudDetector,
@@ -177,6 +178,7 @@ public class BackupHelper {
     this.nodeUniverseManager = nodeUniverseManager;
     this.nodeCloudDetector = nodeCloudDetector;
     this.ybcBackupUtil = ybcBackupUtil;
+    this.gcpUtil = gcpUtil;
     this.softwareUpgradeHelper = softwareUpgradeHelper;
     this.commissioner = commissioner;
     this.hostCloudDetector = hostCloudDetector;
@@ -854,7 +856,9 @@ public class BackupHelper {
       return StringUtils.isNotBlank(s3.awsAccessKeyId);
     }
     CustomerConfigStorageGCSData gcs = (CustomerConfigStorageGCSData) configData;
-    return gcs.useGcpIam ? hostHasGcpCredentials() : StringUtils.isNotBlank(gcs.gcsCredentialsJson);
+    return gcs.useGcpIam
+        ? gcpUtil.hostHasGcpCredentials()
+        : StringUtils.isNotBlank(gcs.gcsCredentialsJson);
   }
 
   /**
@@ -879,18 +883,18 @@ public class BackupHelper {
    * there. Without this, its HA standby on AWS, once promoted, calls GCS with no identity
    * ("Anonymous caller"). The backup, restore and deletion paths pass every copy they read the
    * bucket with through here. An edit of the config does not: CustomerConfigStorageGCSValidator
-   * checks the bucket with YBA's own identity, so on such a YBA the edit is refused until Federated
-   * IAM is turned on for the config. The storage checks before a backup, a restore or a deletion
-   * (applyCrossCloudFederationAudience, validateStorageConfigOnBackup, and the restore's success
-   * marker and file checks) leave the audience blank, so GCPUtil makes no call to GCS for them, as
-   * for any unresolved federation config. The YBC success marker then counts as present, so a
-   * restore takes the YBC path. That is the only path such a config has: yb_backup.py reads GCS
-   * only with a service account key (GCS_CREDENTIALS_JSON), which the config does not have, so it
-   * can neither make nor restore a yb_backup.py backup. The deletion itself
-   * (applyCrossCloudFederationFromBackup) and YBA's own backups (applyYbaFederatedIdentity)
-   * federate with an entry. Only YBA reads the flag, never the DB nodes. A config that also has a
-   * service account key is left as it is, as the flag cannot be turned on for it either (see
-   * CustomerConfigStorageGCSValidator).
+   * refuses it, with its credentials check for a new config and its bucket check, made with YBA's
+   * own identity, for a saved one, until Federated IAM is turned on for the config. The storage
+   * checks before a backup, a restore or a deletion (applyCrossCloudFederationAudience,
+   * validateStorageConfigOnBackup, and the restore's success marker and file checks) leave the
+   * audience blank, so GCPUtil makes no call to GCS for them, as for any unresolved federation
+   * config. The YBC success marker then counts as present, so a restore takes the YBC path. That is
+   * the only path such a config has: yb_backup.py reads GCS only with a service account key
+   * (GCS_CREDENTIALS_JSON), which the config does not have, so it can neither make nor restore a
+   * yb_backup.py backup. The deletion itself (applyCrossCloudFederationFromBackup) and YBA's own
+   * backups (applyYbaFederatedIdentity) federate with an entry. Only YBA reads the flag, never the
+   * DB nodes. A config that also has a service account key is left as it is, as the flag cannot be
+   * turned on for it either (see CustomerConfigStorageGCSValidator).
    */
   private void federateGcpIamOnAws(CustomerConfigData configData, ConfigIdentity configIdentity) {
     if (!(configData instanceof CustomerConfigStorageGCSData)) {
@@ -927,22 +931,6 @@ public class BackupHelper {
         .hasCredentialsOffAws(s3, iamCredentialsCheckExecutor);
   }
 
-  /**
-   * Whether Google's application default credentials, which {@link GCPUtil#getStorageService} uses
-   * for a GCP IAM config, resolve on this host; GCP EAR resolves the host's credentials the same
-   * way. Package-private so tests do not depend on the machine they run on.
-   */
-  boolean hostHasGcpCredentials() {
-    try {
-      GoogleCredentials.getApplicationDefault();
-      return true;
-    } catch (Exception e) {
-      log.info(
-          "Google application default credentials do not resolve on this host: {}", e.getMessage());
-      return false;
-    }
-  }
-
   /** Puts a provider's federation entry on the in-memory config; no-op when there is none. */
   private static void stampFederationTarget(
       CustomerConfigData configData, @Nullable CrossCloudFederationTarget target) {
@@ -972,7 +960,7 @@ public class BackupHelper {
     try {
       targets =
           Provider.getAll(customerUUID).stream()
-              .map(p -> CloudInfoInterface.getCrossCloudFederationTarget(p, targetCloud))
+              .map(p -> ybaUsableTarget(p, targetCloud))
               .filter(Objects::nonNull)
               // Compare only what is stamped: a gcp entry's role ARN is unused and may differ.
               .map(
@@ -1190,11 +1178,24 @@ public class BackupHelper {
       // userIntent.provider is the cluster's only provider, not an arbitrary one.
       Provider provider =
           Provider.getOrBadRequest(UUID.fromString(primaryCluster.userIntent.provider));
-      return CloudInfoInterface.getCrossCloudFederationTarget(provider, targetCloud);
+      return ybaUsableTarget(provider, targetCloud);
     } catch (Exception e) {
       log.warn("Could not resolve cross-cloud federation settings: {}", e.getMessage());
       return null;
     }
+  }
+
+  /**
+   * The provider's entry YBA itself can use for {@code targetCloud}, or null. Never an OCI
+   * provider's gcp entry: its OIDC audience does not fit the AWS-based credential YBA builds.
+   */
+  @Nullable
+  private static CrossCloudFederationTarget ybaUsableTarget(
+      Provider provider, CloudType targetCloud) {
+    if (targetCloud == CloudType.gcp && provider.getCloudCode() == CloudType.oci) {
+      return null;
+    }
+    return CloudInfoInterface.getCrossCloudFederationTarget(provider, targetCloud);
   }
 
   public void validateRestoreOverwrites(

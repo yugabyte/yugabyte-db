@@ -358,6 +358,17 @@ public class ProviderConfKeys extends RuntimeConfigKeysModule {
           "Use spot instances instead of On-Demand during universe creation",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Boolean> removeStaleLaunchKeyOnVmImageUpgrade =
+      new ConfKeyInfo<>(
+          "yb.provider.vm_image_upgrade_remove_stale_launch_key",
+          ScopeType.PROVIDER,
+          "Remove stale launch key on VM image upgrade",
+          "After a VM image upgrade on AWS or Azure, remove the node's launch key from"
+              + " authorized_keys when it is no longer the universe's access key. The new root"
+              + " volume otherwise brings it back after an access key rotation.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+
   public static final ConfKeyInfo<String> remoteTmpDirectory =
       new ConfKeyInfo<>(
           "yb.filepaths.remoteTmpDirectory",

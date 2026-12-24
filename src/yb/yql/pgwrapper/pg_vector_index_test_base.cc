@@ -53,6 +53,8 @@
 #include "yb/util/metrics.h"
 #include "yb/util/status_log.h"
 
+#include "yb/vector_index/hnsw_options.h"
+
 #include "yb/yql/pgwrapper/pg_test_utils.h"
 
 METRIC_DECLARE_event_stats(vector_index_partitions_queried);
@@ -355,17 +357,9 @@ FloatVector PgVectorIndexTestBase::RandomVector() {
   return result;
 }
 
-unum::usearch::metric_kind_t PgVectorIndexTestBase::UsearchMetricKind() const {
-  using vector_index::DistanceKind;
-  switch (distance_kind_) {
-    case DistanceKind::kL2Squared:
-      return unum::usearch::metric_kind_t::l2sq_k;
-    case DistanceKind::kInnerProduct:
-      return unum::usearch::metric_kind_t::ip_k;
-    case DistanceKind::kCosine:
-      return unum::usearch::metric_kind_t::cos_k;
-  }
-  FATAL_INVALID_ENUM_VALUE(DistanceKind, distance_kind_);
+unum::usearch::metric_punned_t PgVectorIndexTestBase::CreateMetric() const {
+  return vector_index::HNSWOptions{.dimensions = dimensions_, .distance_kind = distance_kind_}
+      .CreateMetric<FloatVector>();
 }
 
 Status PgVectorIndexTestBase::RunSstDump(
@@ -580,6 +574,17 @@ Result<bool> PgVectorIndexTestBase::HasVectorDeletion() {
       cluster_.get(), "test", ListPeersFilter::kLeaders));
   SCHECK_EQ(peers.size(), 1U, IllegalState, "Expected one tablet");
   return VERIFY_RESULT(peers.front()->shared_tablet())->vector_indexes().has_vector_deletion();
+}
+
+Status PgVectorIndexTestBase::CompactVectorIndexes() {
+  for (const auto& peer : ListTabletPeersWithVectorIndexes(cluster_.get())) {
+    auto tablet = VERIFY_RESULT(peer->shared_tablet());
+    for (const auto& vector_index : *tablet->vector_indexes().List()) {
+      RETURN_NOT_OK(vector_index->Compact());
+      RETURN_NOT_OK(vector_index->WaitForCompaction());
+    }
+  }
+  return Status::OK();
 }
 
 Status PgVectorIndexTestBase::RestartAndWaitTransactionsLoaded() {
