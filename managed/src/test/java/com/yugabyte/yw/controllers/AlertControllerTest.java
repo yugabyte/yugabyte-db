@@ -265,6 +265,12 @@ public class AlertControllerTest extends FakeDBApplication {
                   + "\nAffected nodes: node1 node2 node3"
                   + "\nTop lagging tables: db1.table1,db1.table2")
           .put(
+              NODE_MEMORY_AVAILABLE_LOW,
+              "Available memory on DB node(s) of universe 'Test Universe' is below 7%."
+                  + " Lowest value is 6%."
+                  + "\nAffected nodes: node1 node2 node3"
+                  + "\nMaster leader among affected nodes: node1")
+          .put(
               NODE_METRICS_COLLECTION_FAILURE,
               "Node metrics collection failed for universe 'Test Universe' on 1 node(s). Alerts"
                   + " based on node metrics can't fire for these nodes."
