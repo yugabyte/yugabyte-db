@@ -56,6 +56,8 @@ public class PerfAdvisorService {
   // itself, and YBA's own Prometheus, which advanced observability remote-writes into.
   static final String K8S_PA_COLLECTOR_CONTAINER = "perf-advisor";
   static final String K8S_PROMETHEUS_CONTAINER = "prometheus";
+  // cAdvisor reports an unset limit as 0 (cgroup v2) or close to 2^63 (cgroup v1).
+  private static final long UNLIMITED_CGROUP_MEMORY_BYTES = 1L << 62;
   private static final Pattern YUGAWARE_POD_NAME =
       Pattern.compile("([a-z0-9]([-a-z0-9]*[a-z0-9])?)-yugaware-\\d+");
 
@@ -425,15 +427,13 @@ public class PerfAdvisorService {
       return;
     }
     long availableMb = getK8sContainerAvailableMemoryMb(containerName);
-    if (availableMb < 0 && K8S_PA_COLLECTOR_CONTAINER.equals(containerName)) {
-      // No series when Perf Advisor runs outside this release, or the chart predates scraping it.
-      log.warn("No memory metrics for the {} container, skipping its check", containerName);
-      return;
-    }
     if (availableMb < 0) {
-      throw new PlatformServiceException(
-          INTERNAL_SERVER_ERROR,
-          String.format("Could not determine available memory for container %s", containerName));
+      // No limit or usage series: the container has no memory limit or request, cluster metrics
+      // aren't scraped (scrapeKubernetesNodes off), or Perf Advisor runs outside this release.
+      log.warn(
+          "No memory limit or usage metrics for the {} container, skipping its check",
+          containerName);
+      return;
     }
     if (requiredMb > availableMb) {
       throw new PlatformServiceException(
@@ -529,16 +529,33 @@ public class PerfAdvisorService {
           queryScalarBytes(
               String.format("max(kube_pod_container_resource_limits_memory_bytes{%s})", labels));
       if (capacityBytes <= 0) {
+        // kube-state-metrics is often not deployed; cAdvisor still reports the cgroup limit.
+        long cgroupLimitBytes =
+            queryScalarBytes(String.format("max(container_spec_memory_limit_bytes{%s})", labels));
+        if (cgroupLimitBytes > 0 && cgroupLimitBytes < UNLIMITED_CGROUP_MEMORY_BYTES) {
+          capacityBytes = cgroupLimitBytes;
+        }
+      }
+      if (capacityBytes <= 0) {
         capacityBytes =
             queryScalarBytes(
                 String.format(
                     "max(kube_pod_container_resource_requests_memory_bytes{%s})", labels));
       }
       if (capacityBytes <= 0) {
+        // A request without a limit has no cgroup figure, so only the chart knows it.
+        capacityBytes = chartMemoryRequestBytes(containerName);
+      }
+      boolean prometheus = K8S_PROMETHEUS_CONTAINER.equals(containerName);
+      if (capacityBytes <= 0) {
         return -1;
       }
       long usedBytes =
           queryScalarBytes(String.format("max(container_memory_working_set_bytes{%s})", labels));
+      if (usedBytes < 0 && prometheus) {
+        // No cAdvisor scrape (scrapeKubernetesNodes off): use prometheus' own self-scrape.
+        usedBytes = queryScalarBytes("max(process_resident_memory_bytes{job=\"prometheus\"})");
+      }
       if (usedBytes < 0) {
         return -1;
       }
@@ -546,6 +563,16 @@ public class PerfAdvisorService {
       return availableBytes / (1024 * 1024);
     } catch (Exception e) {
       log.warn("Failed to query container memory for {} from Prometheus", containerName, e);
+    }
+    return -1;
+  }
+
+  private static long chartMemoryRequestBytes(String containerName) {
+    if (K8S_PROMETHEUS_CONTAINER.equals(containerName)) {
+      return KubernetesEnvironmentVariables.getPrometheusMemoryRequestBytes();
+    }
+    if (K8S_PA_COLLECTOR_CONTAINER.equals(containerName)) {
+      return KubernetesEnvironmentVariables.getPaCollectorMemoryRequestBytes();
     }
     return -1;
   }
