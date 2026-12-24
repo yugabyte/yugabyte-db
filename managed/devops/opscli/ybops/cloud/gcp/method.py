@@ -91,7 +91,8 @@ class GcpCreateInstancesMethod(CreateInstancesMethod):
         self.cloud.create_instance(args, server_type, can_ip_forward, machine_image, ssh_keys)
 
     def _prepare_os_login(self, args, public_key):
-        """Makes the node reachable over SSH when the instance template turns on OS Login.
+        """Makes the node reachable over SSH when the instance template or the project turns on
+        OS Login.
 
         OS Login ignores the ssh-keys metadata and only accepts keys on the principal's OS Login
         profile, logged in as that profile's POSIX username. Runs before the VM is created so a
@@ -99,15 +100,23 @@ class GcpCreateInstancesMethod(CreateInstancesMethod):
         """
         admin = self.cloud.get_admin()
         template = get_instance_template_to_read(args)
-        if not admin.is_os_login_enabled_by_template(template):
+        if admin.get_template_os_login_metadata(template) is not None:
+            # create_instance copies the template's value to the instance, where it overrides the
+            # project's, also when it turns OS Login off.
+            if not admin.is_os_login_enabled_by_template(template):
+                return
+            source = "Instance template {}".format(template)
+        elif admin.is_os_login_enabled_by_project():
+            source = "Project {}".format(admin.project)
+        else:
             return
         posix_user = admin.import_os_login_ssh_key(public_key)
         if posix_user and posix_user != self.SSH_USER:
             raise YBOpsRuntimeError(
-                "Instance template {} enables OS Login, which only accepts SSH as the OS Login "
+                "{} enables OS Login, which only accepts SSH as the OS Login "
                 "POSIX user {}, but the SSH user is {}. Set the SSH user of the universe's Linux "
                 "version to {}, or the provider SSH user if the Linux version does not set one."
-                .format(template, posix_user, self.SSH_USER, posix_user))
+                .format(source, posix_user, self.SSH_USER, posix_user))
 
 
 class GcpProvisionInstancesMethod(ProvisionInstancesMethod):
@@ -244,6 +253,15 @@ class GcpQueryCurrentHostMethod(AbstractMethod):
 
     def callback(self, args):
         print(json.dumps(self.cloud.get_current_host_info()))
+
+
+class GcpQueryOsLoginUserMethod(AbstractMethod):
+    def __init__(self, base_command):
+        super(GcpQueryOsLoginUserMethod, self).__init__(base_command, "os-login-user")
+
+    def callback(self, args):
+        print(json.dumps(
+            {"username": self.cloud.get_admin().get_os_login_posix_username()}))
 
 
 class GcpQueryPreemptibleInstanceMethod(AbstractMethod):

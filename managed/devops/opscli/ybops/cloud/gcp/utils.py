@@ -649,6 +649,33 @@ class GoogleCloudAdmin():
         item = self.get_template_os_login_metadata(template_name)
         return item is not None and str(item.get("value", "")).lower() == "true"
 
+    def is_os_login_enabled_by_project(self):
+        """Whether the project's common instance metadata turns on OS Login.
+
+        The project's enable-oslogin applies to every instance that does not set its own. Reading
+        it needs compute.projects.get, which providers are not required to have. If the project
+        cannot be read, OS Login is taken to be off for it, as it was before YBA looked: failing
+        here would break creates in projects that never used OS Login.
+        """
+        try:
+            project = self.compute.projects().get(project=self.project).execute(num_retries=3)
+        except HttpError as e:
+            if e.resp.status == 403:
+                logging.info("[app] Not allowed to read the metadata of project {}; assuming it "
+                             "does not enable OS Login".format(self.project))
+            else:
+                logging.warning("[app] Failed to read the metadata of project {}; assuming it "
+                                "does not enable OS Login: {}".format(self.project, e))
+            return False
+        return self._is_os_login_enabled(project.get("commonInstanceMetadata", {}).get("items", []))
+
+    def _is_os_login_enabled_for_instance(self, items):
+        """Whether OS Login is on for an instance with these metadata items."""
+        if any(i.get("key") == OS_LOGIN_META_KEY for i in items):
+            # The instance's own value overrides the project's, also when it turns OS Login off.
+            return self._is_os_login_enabled(items)
+        return self.is_os_login_enabled_by_project()
+
     def _get_principal_email(self):
         email = getattr(self.credentials, "service_account_email", None)
         if email in (None, "default"):
@@ -678,22 +705,50 @@ class GoogleCloudAdmin():
                             "user of the universe's Linux version (or the provider, if the "
                             "Linux version does not set one) to the OS Login POSIX username.")
             return None
-        if self.oslogin is None:
-            self.oslogin = discovery.build(
-                "oslogin", "v1", credentials=self.credentials, num_retries=3)
         try:
-            response = self.oslogin.users().importSshPublicKey(
+            response = self._get_oslogin().users().importSshPublicKey(
                 parent="users/{}".format(email), projectId=self.project,
                 body={"key": public_key}).execute()
         except HttpError as e:
             raise YBOpsRuntimeError(
                 "Failed to import SSH key into the OS Login profile of {}: {}".format(email, e))
-        accounts = response.get("loginProfile", {}).get("posixAccounts", [])
+        username = self._os_login_posix_username(email, response.get("loginProfile", {}))
+        logging.info("[app] Imported SSH key into the OS Login profile of {} (POSIX user {})"
+                     .format(email, username))
+        return username
+
+    def get_os_login_posix_username(self):
+        """Returns the POSIX username OS Login gives the principal YBA authenticates as.
+
+        This is the only user that principal can SSH in as on an instance with OS Login on.
+        """
+        email = self._get_principal_email()
+        if not email:
+            raise YBOpsRuntimeError("Cannot determine the principal of the GCP credentials, so "
+                                    "its OS Login POSIX username is unknown")
+        try:
+            profile = self._get_oslogin().users().getLoginProfile(
+                name="users/{}".format(email), projectId=self.project).execute()
+        except HttpError as e:
+            raise YBOpsRuntimeError(
+                "Failed to read the OS Login profile of {}: {}".format(email, e))
+        username = self._os_login_posix_username(email, profile)
+        if not username:
+            raise YBOpsRuntimeError("OS Login profile of {} has no POSIX username".format(email))
+        return username
+
+    def _get_oslogin(self):
+        if self.oslogin is None:
+            self.oslogin = discovery.build(
+                "oslogin", "v1", credentials=self.credentials, num_retries=3)
+        return self.oslogin
+
+    @staticmethod
+    def _os_login_posix_username(email, login_profile):
+        accounts = login_profile.get("posixAccounts", [])
         account = next((a for a in accounts if a.get("primary")), accounts[0] if accounts else None)
         if account is None:
             raise YBOpsRuntimeError("OS Login profile of {} has no POSIX account".format(email))
-        logging.info("[app] Imported SSH key into the OS Login profile of {} (POSIX user {})"
-                     .format(email, account.get("username")))
         return account.get("username")
 
     def get_template_disk_kms_keys(self, template_name):
@@ -1403,7 +1458,7 @@ class GoogleCloudAdmin():
         """
         metadata = self._get_instance_metadata(zone, instance_name)
         items = metadata.get("items", [])
-        if self._is_os_login_enabled(items):
+        if self._is_os_login_enabled_for_instance(items):
             # OS Login ignores ssh-keys and only accepts keys on the OS Login profile.
             self.import_os_login_ssh_key(public_key)
             return
@@ -1438,7 +1493,7 @@ class GoogleCloudAdmin():
         """
         metadata = self._get_instance_metadata(zone, instance_name)
         items = metadata.get("items", [])
-        if self._is_os_login_enabled(items):
+        if self._is_os_login_enabled_for_instance(items):
             # The OS Login profile is shared by every instance the principal logs in to, and
             # other universes may still use the old key.
             logging.warning(

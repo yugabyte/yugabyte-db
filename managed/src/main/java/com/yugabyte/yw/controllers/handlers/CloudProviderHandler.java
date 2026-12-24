@@ -120,6 +120,7 @@ public class CloudProviderHandler {
       cloudProviderHelper.maybeUpdateGCPProject(reqProvider);
     }
     cloudProviderHelper.maybeUpdateVPC(reqProvider);
+    cloudProviderHelper.maybeFillAzureCloudInfoFromHost(reqProvider);
     // TODO: Remove this code once the validators are added for all cloud provider.
     CloudAPI cloudAPI = cloudAPIFactory.get(providerCode.toString());
     if (cloudAPI != null && !cloudAPI.isValidCreds(reqProvider)) {
@@ -153,6 +154,8 @@ public class CloudProviderHandler {
       // Perform for all cloud providers as it does validation.
       cloudProviderHelper.maybeUpdateCloudProviderConfig(provider, providerConfig);
     }
+    // After the insert: the provider-scoped runtime config that turns this on needs its UUID.
+    cloudProviderHelper.maybeUseOsLoginSshUser(provider);
     if (!providerCode.isRequiresBootstrap()) {
       provider.setUsabilityState(Provider.UsabilityState.READY);
     }

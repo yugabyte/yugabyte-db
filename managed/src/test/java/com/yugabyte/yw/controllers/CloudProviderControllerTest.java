@@ -64,6 +64,7 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.TaskType;
+import com.yugabyte.yw.models.helpers.provider.AzureCloudInfo;
 import com.yugabyte.yw.models.helpers.provider.KubernetesInfo;
 import io.fabric8.kubernetes.api.model.Node;
 import io.fabric8.kubernetes.api.model.NodeList;
@@ -269,6 +270,32 @@ public class CloudProviderControllerTest extends FakeDBApplication {
     assertValue(json, "name", "Microsoft");
     assertValue(json, "customerUUID", customer.getUuid().toString());
     assertAuditEntry(1, customer.getUuid());
+  }
+
+  @Test
+  public void testCreateAzureProviderFillsBlankFieldsFromHost() {
+    when(mockHostCloudDetector.isHostCloud(Common.CloudType.azu)).thenReturn(true);
+    ObjectNode hostInfo = Json.newObject();
+    hostInfo
+        .putObject("compute")
+        .put("subscriptionId", "host-subscription")
+        .put("resourceGroupName", "host-rg");
+    when(mockCloudQueryHelper.getCurrentHostInfo(Common.CloudType.azu)).thenReturn(hostInfo);
+    when(mockCloudQueryHelper.getAzureHostIdentity())
+        .thenReturn(
+            Json.newObject().put("client_id", "host-client").put("tenant_id", "host-tenant"));
+    ObjectNode bodyJson = Json.newObject();
+    bodyJson.put("code", "azu");
+    bodyJson.put("name", "Microsoft");
+    bodyJson.putObject("config").put("AZURE_SUBSCRIPTION_ID", "req-subscription");
+    Result result = createProvider(bodyJson);
+    assertOk(result);
+    Provider provider = Provider.get(customer.getUuid(), "Microsoft", Common.CloudType.azu);
+    AzureCloudInfo cloudInfo = CloudInfoInterface.get(provider);
+    assertEquals("req-subscription", cloudInfo.getAzuSubscriptionId());
+    assertEquals("host-rg", cloudInfo.getAzuRG());
+    assertEquals("host-client", cloudInfo.getAzuClientId());
+    assertEquals("host-tenant", cloudInfo.getAzuTenantId());
   }
 
   @Test

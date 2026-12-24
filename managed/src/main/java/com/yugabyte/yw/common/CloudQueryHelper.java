@@ -10,6 +10,7 @@
 
 package com.yugabyte.yw.common;
 
+import static play.mvc.Http.Status.BAD_REQUEST;
 import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -17,6 +18,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.yugabyte.yw.commissioner.Common;
+import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
@@ -25,6 +27,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import javax.annotation.Nullable;
@@ -120,6 +123,64 @@ public class CloudQueryHelper extends DevopsBase {
             .command("current-host")
             .commandArgs(commandArgs)
             .build());
+  }
+
+  /**
+   * Returns the client and tenant IDs ({@code client_id}, {@code tenant_id}) of the managed
+   * identity of the Azure VM YBA runs on. On failure, returns what {@link #getCurrentHostInfo}
+   * does.
+   */
+  public JsonNode getAzureHostIdentity() {
+    if (!hostCloudDetector.isHostCloud(Common.CloudType.azu)) {
+      return Json.toJson("Unable to auto-discover AZU provider information");
+    }
+    return execAndParseShellResponse(
+        DevopsCommand.builder()
+            .cloudType(Common.CloudType.azu)
+            .command("host-identity")
+            .commandArgs(new ArrayList<>())
+            .build());
+  }
+
+  /**
+   * The SSH user for a GCP provider, or an image bundle of one, that is created without an SSH
+   * user: the OS Login POSIX username of the YBA host's service account if the provider uses host
+   * credentials and has {@code yb.gcp.use_os_login_ssh_user} on, and empty otherwise.
+   */
+  public Optional<String> getOsLoginSshUser(Provider provider) {
+    if (provider.getCloudCode() != Common.CloudType.gcp) {
+      return Optional.empty();
+    }
+    GCPCloudInfo cloudInfo = CloudInfoInterface.get(provider);
+    if (!Boolean.TRUE.equals(cloudInfo.getUseHostCredentials())
+        || !Boolean.TRUE.equals(
+            confGetter.getConfForScope(provider, ProviderConfKeys.gcpUseOsLoginSshUser))) {
+      return Optional.empty();
+    }
+    return Optional.of(getGcpOsLoginUser(provider));
+  }
+
+  /**
+   * Returns the POSIX username that OS Login gives the service account of a GCP provider, the only
+   * user it can SSH in as on a VM with OS Login on.
+   */
+  private String getGcpOsLoginUser(Provider provider) {
+    JsonNode response =
+        execAndParseShellResponse(
+            DevopsCommand.builder()
+                .cloudType(Common.CloudType.gcp)
+                .command("os-login-user")
+                .envVars(CloudInfoInterface.fetchEnvVars(provider))
+                .commandArgs(new ArrayList<>())
+                .build());
+    String username = response.path("username").asText();
+    if (StringUtils.isBlank(username)) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          "Could not read the OS Login POSIX username of the provider's service account: "
+              + response.path("error").asText(response.toString()));
+    }
+    return username;
   }
 
   public List<String> getDeviceNames(
