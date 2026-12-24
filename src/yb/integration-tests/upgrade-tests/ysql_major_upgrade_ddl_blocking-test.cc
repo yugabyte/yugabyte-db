@@ -38,10 +38,10 @@ class YsqlMajorUpgradeDdlBlockingTest : public YsqlMajorUpgradeTestBase {
 
  protected:
   Status SwitchToMixedMode() {
-    LOG(INFO) << "Restarting yb-tserver " << kMixedModeTserverPg15 << " in current version";
-    auto mixed_mode_pg15_tserver = cluster_->tablet_server(kMixedModeTserverPg15);
+    LOG(INFO) << "Restarting yb-tserver " << kMixedModeTserverNew << " in current version";
+    auto mixed_mode_new_tserver = cluster_->tablet_server(kMixedModeTserverNew);
     return RestartTServerInCurrentVersion(
-        *mixed_mode_pg15_tserver, /*wait_for_cluster_to_stabilize=*/true);
+        *mixed_mode_new_tserver, /*wait_for_cluster_to_stabilize=*/true);
   }
 
   Status RunDdlFunctions(std::optional<size_t> node_index, bool error_expected = false) {
@@ -180,8 +180,8 @@ TEST_P(YsqlMajorUpgradeDdlBlockingTest, TestDdlsDuringUpgrade) {
 
   ASSERT_OK(SwitchToMixedMode());
 
-  ASSERT_OK(RunDdlFunctions(kMixedModeTserverPg15));
-  ASSERT_OK(RunDdlFunctions(kMixedModeTserverPg11));
+  ASSERT_OK(RunDdlFunctions(kMixedModeTserverNew));
+  ASSERT_OK(RunDdlFunctions(kMixedModeTserverOld));
 
   // Finalize upgrade without upgrading all tservers
   ASSERT_OK(FinalizeUpgradeFromMixedMode());
@@ -215,7 +215,7 @@ TEST_P(YsqlMajorUpgradeDdlBlockingTest, TestFailedUpgrade) {
   master_leader->Shutdown();
   ASSERT_OK(WaitForClusterToStabilize());
 
-  ASSERT_OK(RunDdlFunctions(kMixedModeTserverPg11));
+  ASSERT_OK(RunDdlFunctions(kMixedModeTserverOld));
 }
 
 // Make sure we can upgrade even when postgres, and system_platform databases do not exist.

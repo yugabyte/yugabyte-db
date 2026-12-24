@@ -120,7 +120,7 @@ static int yb_server_write_auth_passthrough_request_pkt(od_client_t *client,
 		&instance->logger, CONTEXT_AUTH_PASSTHROUGH, client, server,
 		"starting Auth Passthrough, sent 'Auth Passthrough Request' packet");
 
-	const int max_default_args = 22;
+	const int max_default_args = 26;
 	int num_startup_args = client->yb_startup_settings.size;
 	kiwi_var_t *startup_vars = client->yb_startup_settings.vars;
 
@@ -175,6 +175,18 @@ static int yb_server_write_auth_passthrough_request_pkt(od_client_t *client,
 				   YB_NAME_AND_SIZEOF(YB_YCM_CLIENT_PORT));
 		yb_kiwi_set_fe_arg(&argv[argc++], client->yb_ycm_client_port,
 				   strlen(client->yb_ycm_client_port) + 1);
+	}
+
+	/* send the addr/port the logical client connected to. */
+	if (client->yb_ycm_server_addr[0] != '\0') {
+		yb_kiwi_set_fe_arg(&argv[argc++],
+				   YB_NAME_AND_SIZEOF(YB_YCM_SERVER_ADDR));
+		yb_kiwi_set_fe_arg(&argv[argc++], client->yb_ycm_server_addr,
+				   strlen(client->yb_ycm_server_addr) + 1);
+		yb_kiwi_set_fe_arg(&argv[argc++],
+				   YB_NAME_AND_SIZEOF(YB_YCM_SERVER_PORT));
+		yb_kiwi_set_fe_arg(&argv[argc++], client->yb_ycm_server_port,
+				   strlen(client->yb_ycm_server_port) + 1);
 	}
 
 	if (route->id.physical_rep) {

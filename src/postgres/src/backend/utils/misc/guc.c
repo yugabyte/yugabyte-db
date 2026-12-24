@@ -112,6 +112,14 @@ bool		yb_conn_mgr_sighup_had_backend_guc_change = false;
 extern bool yb_conn_mgr_modifying_defaults;
 static const char *yb_conn_mgr_skip_check_name = NULL;
 
+/*
+ * YB: GUC storage variables for the address and port of the connection manager
+ * that the logical client connected to. Written by Odyssey on every client
+ * attach via the 'G' packet.
+ */
+char	   *yb_ycm_internal_server_addr;
+int			yb_ycm_internal_server_port;
+
 static int	GUC_check_errcode_value;
 
 static List *reserved_class_prefix = NIL;

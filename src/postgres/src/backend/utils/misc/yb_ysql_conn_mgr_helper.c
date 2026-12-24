@@ -103,6 +103,14 @@ YbHasConnMgrLogicalClientAddr(void)
 		yb_ycm_logical_client_info.client_addr[0] != '\0';
 }
 
+/* As above, for the address the logical client connected to. */
+bool
+YbHasConnMgrServerAddr(void)
+{
+	return YbIsClientYsqlConnMgr() && yb_ycm_internal_server_addr &&
+		   yb_ycm_internal_server_addr[0] != '\0';
+}
+
 bool		yb_conn_mgr_is_auth_passthrough_backend = false;
 
 bool
@@ -1437,6 +1445,45 @@ const char *
 show_yb_conn_mgr_client_hostname(void)
 {
 	return yb_ycm_logical_client_info.client_hostname;
+}
+
+/*
+ * Only the connection manager may set the server addr and port. See
+ * check_yb_conn_mgr_client_addr() about parallel workers. Unlike the client
+ * addr, the server addr is not cleaned with pg_clean_ascii(): it is not
+ * published to pg_stat_activity, and its only reader, inet_server_addr(),
+ * parses it with network_in().
+ */
+bool
+check_yb_conn_mgr_server_addr(char **newval, void **extra, GucSource source)
+{
+	if ((*newval)[0] == '\0')
+		return true;
+
+	if (!YbIsClientYsqlConnMgr() && !yb_is_parallel_worker)
+	{
+		GUC_check_errmsg("yb_ycm_internal_server_addr can only be set by "
+						 "YSQL Connection Manager");
+		return false;
+	}
+
+	return true;
+}
+
+bool
+check_yb_conn_mgr_server_port(int *newval, void **extra, GucSource source)
+{
+	if (*newval == -1)
+		return true;
+
+	if (!YbIsClientYsqlConnMgr() && !yb_is_parallel_worker)
+	{
+		GUC_check_errmsg("yb_ycm_internal_server_port can only be set by "
+						 "YSQL Connection Manager");
+		return false;
+	}
+
+	return true;
 }
 
 /*
