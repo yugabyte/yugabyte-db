@@ -127,18 +127,12 @@ extern "C" {
 void YBCAssignTransactionPriorityLowerBound(double newval, void* extra) {
   txn_priority_regular_lower_bound = ConvertRegularPriorityTxnBound(newval);
   txn_priority_highpri_lower_bound = ConvertHighPriorityTxnBound(newval);
-  // YSQL layer checks (guc.c) should ensure this.
-  DCHECK_LE(txn_priority_regular_lower_bound, txn_priority_regular_upper_bound);
-  DCHECK_LE(txn_priority_highpri_lower_bound, txn_priority_highpri_upper_bound);
   DCHECK_LE(txn_priority_regular_lower_bound, txn_priority_highpri_lower_bound);
 }
 
 void YBCAssignTransactionPriorityUpperBound(double newval, void* extra) {
   txn_priority_regular_upper_bound = ConvertRegularPriorityTxnBound(newval);
   txn_priority_highpri_upper_bound = ConvertHighPriorityTxnBound(newval);
-  // YSQL layer checks (guc.c) should ensure this.
-  DCHECK_LE(txn_priority_regular_lower_bound, txn_priority_regular_upper_bound);
-  DCHECK_LE(txn_priority_highpri_lower_bound, txn_priority_highpri_upper_bound);
   DCHECK_LE(txn_priority_regular_upper_bound, txn_priority_highpri_lower_bound);
 }
 
@@ -460,12 +454,13 @@ uint64_t PgTxnManager::NewPriority(YbcTxnPriorityRequirement txn_priority_requir
     return yb::kRegularTxnLowerBound;
   }
 
-  if (txn_priority_requirement == kHigherPriorityRange) {
-    return RandomUniformInt(txn_priority_highpri_lower_bound,
-                            txn_priority_highpri_upper_bound);
-  }
-  return RandomUniformInt(txn_priority_regular_lower_bound,
-                          txn_priority_regular_upper_bound);
+  const auto [lower, upper] = txn_priority_requirement == kHigherPriorityRange
+      ? std::pair{txn_priority_highpri_lower_bound, txn_priority_highpri_upper_bound}
+      : std::pair{txn_priority_regular_lower_bound, txn_priority_regular_upper_bound};
+  // Connection Manager replays the bounds without their check hooks, so the pair can stay
+  // inverted, e.g. when ALTER ROLE lowers the upper bound below a lower bound the client set.
+  DCHECK_LE(lower, upper);
+  return RandomUniformInt(std::min(lower, upper), std::max(lower, upper));
 }
 
 Status PgTxnManager::CalculateIsolation(

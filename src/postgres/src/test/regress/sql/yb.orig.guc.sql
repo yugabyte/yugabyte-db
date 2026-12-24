@@ -24,6 +24,17 @@ set yb_transaction_priority_upper_bound = 0.6;
 set yb_transaction_priority_lower_bound = 0.4;
 set yb_transaction_priority_lower_bound = 0.6;
 
+-- Abort restores the GUCs in the reverse order of their first SET in the
+-- transaction. Setting the upper bound first makes abort restore the lower
+-- bound first, so the pair is briefly inverted.
+begin;
+set yb_transaction_priority_upper_bound = 0.7;
+set yb_transaction_priority_lower_bound = 0.1;
+set yb_transaction_priority_upper_bound = 0.2;
+rollback;
+show yb_transaction_priority_lower_bound;
+show yb_transaction_priority_upper_bound;
+
 -- Test yb_fetch_row_limit
 set yb_fetch_row_limit = 100;
 show yb_fetch_row_limit;
