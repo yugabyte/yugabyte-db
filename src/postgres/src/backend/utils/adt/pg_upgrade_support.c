@@ -263,9 +263,7 @@ binary_upgrade_create_empty_extension(PG_FUNCTION_ARGS)
 	Datum		extCondition;
 	List	   *requiredExtensions;
 
-	bool		yb_use_regular_txn_block = YBIsDdlTransactionBlockEnabled();
-	bool		yb_bump_catalog_version = (IsYugaByteEnabled() &&
-										   !IsBinaryUpgrade);
+	bool		yb_bump_catalog_version = IsYugaByteEnabled() && !IsBinaryUpgrade;
 
 	CHECK_IS_BINARY_UPGRADE;
 
@@ -317,7 +315,7 @@ binary_upgrade_create_empty_extension(PG_FUNCTION_ARGS)
 	 */
 	if (yb_bump_catalog_version)
 	{
-		if (yb_use_regular_txn_block)
+		if (YBIsDdlTransactionBlockEnabled())
 			YBAddDdlTxnState(YB_DDL_MODE_VERSION_INCREMENT);
 		else
 			YBIncrementDdlNestingLevel(YB_DDL_MODE_VERSION_INCREMENT);
@@ -334,7 +332,7 @@ binary_upgrade_create_empty_extension(PG_FUNCTION_ARGS)
 
 	if (yb_bump_catalog_version)
 	{
-		if (yb_use_regular_txn_block)
+		if (YBIsDdlTransactionBlockEnabled())
 			YBMergeDdlTxnState();
 		else
 			YBDecrementDdlNestingLevel();

@@ -1589,6 +1589,13 @@ YBCAbortTransaction()
 
 	if (ddl_transaction_state.use_regular_txn_block)
 		YBResetDdlState();
+	/*
+	 * An error after YBIncrementDdlNestingLevel outside YBTxnDdlProcessUtility
+	 * leaves the state set.  Its mem_context may already be freed, so only
+	 * clear it.
+	 */
+	else if (ddl_transaction_state.nesting_level > 0)
+		ddl_transaction_state = (YbDdlTransactionState) {0};
 
 	/*
 	 * If a DDL operation during a DDL txn fails, the txn will be aborted before
