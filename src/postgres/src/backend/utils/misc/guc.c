@@ -351,6 +351,7 @@ static bool yb_conn_mgr_skip_check_hook(const struct config_generic *gconf);
 static bool yb_conn_mgr_next_guc_entry(const char **ptr, const char *end,
 									   const char **name, const char **value,
 									   bool *skip_check);
+static char *YbShowOptionRaw(struct config_generic *record);
 
 /*
  * This function handles both actual config file (re)loads and execution of
@@ -3067,6 +3068,7 @@ ReportGUCOption(struct config_generic *record)
 		if (YbIsClientYsqlConnMgr())
 		{
 			uint8		flags = 0;
+			char	   *raw_val;
 
 			if ((record->flags & GUC_REPORT) &&
 				yb_conn_mgr_client_guc_report_enabled)
@@ -3125,26 +3127,33 @@ ReportGUCOption(struct config_generic *record)
 					break;
 			}
 
+			/*
+			 * Connection Manager replays the stored value through
+			 * set_config_option, so it gets the raw value: show hook
+			 * output need not be valid input.  The client is still
+			 * reported the show hook output.
+			 */
+			raw_val = YbShowOptionRaw(record);
 			if (!(flags & YB_PARAM_STATUS_REPORT_ENABLED))
-				YbSendConnMgrParamStatus(record->name, val, flags);
+				YbSendConnMgrParamStatus(record->name, raw_val, flags);
 			else
 			{
 				char	   *client_val = pg_server_to_client(val,
 															 strlen(val));
 
-				if (strcmp(client_val, val) == 0)
-					YbSendConnMgrParamStatus(record->name, val, flags);
+				if (strcmp(client_val, raw_val) == 0)
+					YbSendConnMgrParamStatus(record->name, raw_val, flags);
 				else
 				{
 					/*
-					 * YB: Send val for ConnMgr to store and replay, then
+					 * YB: Send raw_val for ConnMgr to store and replay, then
 					 * client_val for it to forward to the client.
 					 */
 					if (flags & (YB_PARAM_STATUS_SOURCE_STARTUP |
 								 YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION |
 								 YB_PARAM_STATUS_SESSION_VAL_RESET |
 								 YB_PARAM_STATUS_DEFAULT_VAL_RESET))
-						YbSendConnMgrParamStatus(record->name, val,
+						YbSendConnMgrParamStatus(record->name, raw_val,
 												 flags & ~YB_PARAM_STATUS_REPORT_ENABLED);
 					YbSendConnMgrParamStatus(record->name, client_val,
 											 YB_PARAM_STATUS_REPORT_ENABLED);
@@ -3153,6 +3162,8 @@ ReportGUCOption(struct config_generic *record)
 				if (client_val != val)
 					pfree(client_val);
 			}
+
+			pfree(raw_val);
 		}
 		else
 		{
@@ -8300,4 +8311,17 @@ YbGetConfigFileIntValue(const char *name)
 	}
 	elog(ERROR, "no saved configuration file value for parameter \"%s\"", name);
 	return 0;					/* keep compiler quiet */
+}
+
+/*
+ * Same as ShowGUCOption(record, false), minus the show hook.
+ */
+static char *
+YbShowOptionRaw(struct config_generic *record)
+{
+	char		buffer[256];
+	const char *val = YbFormatConfigValue(record, NULL /* val */ , buffer,
+										  sizeof(buffer));
+
+	return pstrdup(val ? val : "");
 }

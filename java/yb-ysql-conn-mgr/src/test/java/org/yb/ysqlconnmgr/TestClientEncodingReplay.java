@@ -15,6 +15,7 @@ package org.yb.ysqlconnmgr;
 
 import static org.yb.AssertionWrappers.assertEquals;
 import static org.yb.AssertionWrappers.assertNotEquals;
+import static org.yb.AssertionWrappers.assertNotNull;
 
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
@@ -23,6 +24,7 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.Test;
@@ -46,6 +48,7 @@ public class TestClientEncodingReplay extends BaseYsqlConnMgr {
   protected void customizeMiniClusterBuilder(MiniYBClusterBuilder builder) {
     super.customizeMiniClusterBuilder(builder);
     disableWarmupRandomMode(builder);
+    builder.addCommonTServerFlag("ysql_conn_mgr_log_settings", "log_debug");
   }
 
   private static int backendPid(WireConn conn) throws Exception {
@@ -168,6 +171,45 @@ public class TestClientEncodingReplay extends BaseYsqlConnMgr {
           .query("SET SESSION AUTHORIZATION \"" + role + "\"")
           .run();
       assertEquals(Arrays.asList(role), reportedValues(result, "session_authorization"));
+    }
+  }
+
+  // Sets TimeZone in lowercase. Connection Manager stores the value as set, not the show hook's
+  // canonical name, while the client gets one ParameterStatus with the canonical name. A fresh
+  // backend that replays the setting shows the canonical name.
+  @Test
+  public void testTimeZoneStoredRawReportedCanonical() throws Exception {
+    String db = createDatabase();
+    ConnMgrLogTailer tailer = ConnMgrLogTailer.create(miniCluster, TSERVER_IDX);
+    try (WireConn client = connect(db, null)) {
+      // The default comes from the host. If it were America/New_York, the SET below would not
+      // change the reported value and the client would get no ParameterStatus.
+      client.createPipeline().query("SET TimeZone = 'UTC'").run();
+      tailer.skipToEnd();
+      PipelineResult result = client.createPipeline()
+          .query("SET TimeZone = 'america/new_york'")
+          .run();
+      assertEquals(Arrays.asList("America/New_York"), reportedValues(result, "TimeZone"));
+      assertNotNull("Connection Manager did not store TimeZone as set",
+          tailer.waitForLogRegex("TimeZone = america/new_york, flags", 10, TimeUnit.SECONDS));
+      try (WireConn holder = pinCurrentBackend(db, client)) {
+        client.createPipeline()
+            .query("SHOW TimeZone").row("America/New_York")
+            .run();
+      }
+    }
+  }
+
+  // The show hook of timing_clock_source returns "auto (system)" or "auto (tsc)" for auto, which
+  // SET does not accept. Replay works only if Connection Manager stores the raw value.
+  @Test
+  public void testTimingClockSourceReplayedWithRawValue() throws Exception {
+    String db = createDatabase();
+    try (WireConn client = connect(db, null)) {
+      client.createPipeline().query("SET timing_clock_source = 'auto'").run();
+      try (WireConn holder = pinCurrentBackend(db, client)) {
+        client.createPipeline().query("SELECT 1").row("1").run();
+      }
     }
   }
 
