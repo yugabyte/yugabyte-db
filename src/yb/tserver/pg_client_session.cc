@@ -3543,29 +3543,24 @@ class PgClientSession::Impl {
     if (req.release_all()) {
       // All session object locks as part of a phased DDLs are tagged to the same subtxn id.
       // When releasing all of them, abort the subtxn and bump up the active subtxn id.
-      subtxn_with_session_object_locks_.reset();
-      const bool use_global_release_path = std::exchange(session_has_global_object_locks_, false);
       RETURN_NOT_OK(session_data->transaction->RollbackToSubTransaction(
           subtxn_id, context->GetClientDeadline()));
-      const auto new_subtxn_id = session_data->transaction->IncrementAndGetSubTransactionId();
-      RSTATUS_DCHECK(
-          subtxn_id == new_subtxn_id - 1, IllegalState,
-          "Expected all session object locks to be associated with the same subtxn");
       // Wait for the release. A session lock taken again before the release is applied counts as
       // redundant with the old one, and the release would then drop both (batched COPY takes the
       // same session locks for each batch).
       auto release_res = DoReleaseObjectLocks(
           txn_meta_res->transaction_id, subtxn_id, context->GetClientDeadline(),
-          use_global_release_path, GlobalObjectLocksReleaseMode::kSync);
+          session_has_global_object_locks_, GlobalObjectLocksReleaseMode::kSync);
       if (!release_res.ok()) {
-        // Only a local release fails here, and nothing would retry it. The global path retries in
-        // the background and does not return an error.
-        LOG_WITH_PREFIX(WARNING) << "Failed to release session object locks locally, releasing "
-                                 << "them through the master: " << release_res.status();
-        RETURN_NOT_OK(DoReleaseObjectLocks(
-            txn_meta_res->transaction_id, subtxn_id, context->GetClientDeadline(),
-            /* use_global_release_path= */ true, GlobalObjectLocksReleaseMode::kSync));
+        LOG_AND_RETURN(WARNING, STATUS(InvalidArgument, release_res.status().message()));
       }
+      // Not earlier: after a failure, the backend's abort sends the release again.
+      const auto new_subtxn_id = session_data->transaction->IncrementAndGetSubTransactionId();
+      RSTATUS_DCHECK(
+          subtxn_id == new_subtxn_id - 1, IllegalState,
+          "Expected all session object locks to be associated with the same subtxn");
+      subtxn_with_session_object_locks_.reset();
+      session_has_global_object_locks_ = false;
       TEST_PAUSE_IF_FLAG(TEST_pause_session_lock_after_release);
       return Status::OK();
     }
