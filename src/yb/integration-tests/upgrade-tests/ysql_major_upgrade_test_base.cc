@@ -105,10 +105,10 @@ Status YsqlMajorUpgradeTestBase::UpgradeClusterToMixedMode() {
   RETURN_NOT_OK_PREPEND(
       PerformYsqlMajorCatalogUpgrade(), "Failed to run ysql major catalog upgrade");
 
-  LOG(INFO) << "Restarting yb-tserver " << kMixedModeTserverPg15 << " in current version";
-  auto mixed_mode_pg15_tserver = cluster_->tablet_server(kMixedModeTserverPg15);
+  LOG(INFO) << "Restarting yb-tserver " << kMixedModeTserverNew << " in current version";
+  auto mixed_mode_new_tserver = cluster_->tablet_server(kMixedModeTserverNew);
   RETURN_NOT_OK(RestartTServerInCurrentVersion(
-      *mixed_mode_pg15_tserver, /*wait_for_cluster_to_stabilize=*/true));
+      *mixed_mode_new_tserver, /*wait_for_cluster_to_stabilize=*/true));
 
   return Status::OK();
 }
@@ -116,9 +116,9 @@ Status YsqlMajorUpgradeTestBase::UpgradeClusterToMixedMode() {
 Status YsqlMajorUpgradeTestBase::UpgradeAllTserversFromMixedMode() {
   LOG(INFO) << "Restarting all other yb-tservers in current version";
 
-  auto mixed_mode_pg15_tserver = cluster_->tablet_server(kMixedModeTserverPg15);
+  auto mixed_mode_new_tserver = cluster_->tablet_server(kMixedModeTserverNew);
   for (auto* tserver : cluster_->tserver_daemons()) {
-    if (tserver == mixed_mode_pg15_tserver) {
+    if (tserver == mixed_mode_new_tserver) {
       continue;
     }
     RETURN_NOT_OK(
@@ -143,8 +143,8 @@ Status YsqlMajorUpgradeTestBase::FinalizeUpgradeFromMixedMode() {
 Status YsqlMajorUpgradeTestBase::RollbackUpgradeFromMixedMode() {
   RETURN_NOT_OK_PREPEND(RollbackVolatileAutoFlags(), "Failed to rollback Volatile AutoFlags");
 
-  LOG(INFO) << "Restarting yb-tserver " << kMixedModeTserverPg15 << " in old version";
-  auto first_tserver = cluster_->tablet_server(kMixedModeTserverPg15);
+  LOG(INFO) << "Restarting yb-tserver " << kMixedModeTserverNew << " in old version";
+  auto first_tserver = cluster_->tablet_server(kMixedModeTserverNew);
   RETURN_NOT_OK(RestartTServerInOldVersion(*first_tserver, /*wait_for_cluster_to_stabilize=*/true));
 
   RETURN_NOT_OK_PREPEND(
@@ -278,8 +278,8 @@ Status YsqlMajorUpgradeTestBase::TestUpgradeWithSimpleTable() {
 
   RETURN_NOT_OK(UpgradeClusterToMixedMode());
 
-  RETURN_NOT_OK(InsertRowInSimpleTableAndValidate(kMixedModeTserverPg15));
-  RETURN_NOT_OK(InsertRowInSimpleTableAndValidate(kMixedModeTserverPg11));
+  RETURN_NOT_OK(InsertRowInSimpleTableAndValidate(kMixedModeTserverNew));
+  RETURN_NOT_OK(InsertRowInSimpleTableAndValidate(kMixedModeTserverOld));
 
   RETURN_NOT_OK(FinalizeUpgradeFromMixedMode());
 
@@ -301,8 +301,8 @@ Status YsqlMajorUpgradeTestBase::TestRollbackWithSimpleTable() {
 
   RETURN_NOT_OK(UpgradeClusterToMixedMode());
 
-  RETURN_NOT_OK(InsertRowInSimpleTableAndValidate(kMixedModeTserverPg15));
-  RETURN_NOT_OK(InsertRowInSimpleTableAndValidate(kMixedModeTserverPg11));
+  RETURN_NOT_OK(InsertRowInSimpleTableAndValidate(kMixedModeTserverNew));
+  RETURN_NOT_OK(InsertRowInSimpleTableAndValidate(kMixedModeTserverOld));
 
   RETURN_NOT_OK(RollbackUpgradeFromMixedMode());
 

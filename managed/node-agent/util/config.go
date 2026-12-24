@@ -153,6 +153,21 @@ func (config *Config) CompareAndUpdate(key string, expected, val any) (bool, err
 	return false, err
 }
 
+// Reload re-reads the config file, dropping what this process loaded or set earlier. A fresh viper
+// is needed, as values from Set live in viper's override layer, which shadows the file.
+func (config *Config) Reload() error {
+	config.rwLock.Lock()
+	defer config.rwLock.Unlock()
+	instance := viper.New()
+	instance.SetConfigType("yml")
+	instance.SetConfigFile(config.viperInstance.ConfigFileUsed())
+	if err := instance.ReadInConfig(); err != nil {
+		return fmt.Errorf("Error reading the config file - %s", err.Error())
+	}
+	config.viperInstance = instance
+	return nil
+}
+
 // Removes the given from the config file.
 func (config *Config) Remove(key string) error {
 	config.rwLock.Lock()

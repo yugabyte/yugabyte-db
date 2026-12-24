@@ -779,17 +779,27 @@ void RaftConsensusITest::WriteOpsToLeader(int num_writes, size_t size_bytes, boo
   // generate dummy payload.
   string test_payload(size_bytes, '0');
   for (int i = 0; i < num_writes; i++) {
-    rpc.Reset();
     req.Clear();
     req.set_tablet_id(tablet_id_);
     AddTestRowInsert(key, key, test_payload, &req);
     key++;
 
-    auto s = leader->tserver_proxy->Write(req, &resp, &rpc);
-    if (!accept_failure) {
-      ASSERT_OK(s);
-      ASSERT_FALSE(resp.has_error()) << resp.DebugString();
+    if (accept_failure) {
+      rpc.Reset();
+      WARN_NOT_OK(leader->tserver_proxy->Write(req, &resp, &rpc), "Write failed");
+      continue;
     }
+    // Leader lookup waits only for the old leader lease. A new leader rejects writes until the
+    // old leader's hybrid time lease expires too, which can be slightly later. Retry like
+    // YBClient does.
+    auto wait_status = WaitFor([&]() -> Result<bool> {
+      rpc.Reset();
+      resp.Clear();
+      RETURN_NOT_OK(leader->tserver_proxy->Write(req, &resp, &rpc));
+      return !resp.has_error() || resp.error().status().code() != AppStatusPB::LEADER_HAS_NO_LEASE;
+    }, 10s * kTimeMultiplier, "Write accepted by leader");
+    ASSERT_FALSE(resp.has_error()) << resp.ShortDebugString();
+    ASSERT_OK(wait_status);
   }
 }
 
