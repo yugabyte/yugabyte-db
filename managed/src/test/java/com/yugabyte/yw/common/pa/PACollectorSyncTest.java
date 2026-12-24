@@ -539,8 +539,12 @@ public class PACollectorSyncTest extends FakeDBApplication {
     }
   }
 
+  /**
+   * The flag gates setting up connected mode, not serving what is registered: it cannot be turned
+   * off while an endpoint exists (EnablePaOnlineModeValidator), and the loop does not read it.
+   */
   @Test
-  public void testNothingIsPushedWhileOnlineModeIsOff() throws Exception {
+  public void testTheConnectedModeFlagDoesNotStopPushes() throws Exception {
     app.injector()
         .instanceOf(SettableRuntimeConfigFactory.class)
         .forCustomer(customer)
@@ -549,14 +553,16 @@ public class PACollectorSyncTest extends FakeDBApplication {
     try (MockWebServer server = new MockWebServer()) {
       server.start();
       PACollector collector = registerCollector(server);
-      int baseline = server.getRequestCount();
       PerfAdvisorEndpoint endpoint = createEndpoint("byoc-prod");
       registerUniverse(collector, endpoint);
 
+      server.enqueue(new MockResponse().setBody("{}"));
+      server.enqueue(new MockResponse().setBody(EMPTY_LIST));
       sync.initialize(customer);
 
-      // The loop should not be dialing destinations for a feature that is switched off.
-      assertThat(server.getRequestCount() - baseline, equalTo(0));
+      RecordedRequest push = server.takeRequest();
+      assertThat(push.getMethod(), equalTo("PUT"));
+      assertThat(push.getPath(), containsString("/api/v2/export-configs/" + endpoint.getUuid()));
     }
   }
 

@@ -379,11 +379,11 @@ public class YbaOtelCollectorSyncTest extends FakeDBApplication {
   }
 
   /**
-   * Turning connected mode off stops new registrations, not the ones already there: the DB nodes
-   * keep sending, and so do YBA's series for the same universes.
+   * The flag gates setting up connected mode, not serving what is registered: it cannot be turned
+   * off while an integration exists (EnablePaOnlineModeValidator), and the sync does not read it.
    */
   @Test
-  public void turningConnectedModeOffKeepsWhatIsRegistered() throws Exception {
+  public void theConnectedModeFlagDoesNotStopTheExport() throws Exception {
     vmUniverse(integration);
     runtimeConfigFactory
         .forCustomer(customer)

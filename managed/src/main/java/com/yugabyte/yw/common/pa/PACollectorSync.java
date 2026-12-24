@@ -405,9 +405,8 @@ public class PACollectorSync {
       // anywhere but its leader. The standby gets them through PA's own HA replication instead.
       return;
     }
-    if (!confGetter.getConfForScope(customer, CustomerConfKeys.enablePaOnlineMode)) {
-      return;
-    }
+    // enablePaOnlineMode is not checked: it gates setting up connected mode, and cannot be turned
+    // off while an Aeon integration or Perf Advisor Endpoint exists (EnablePaOnlineModeValidator).
 
     List<PACollector> collectors =
         perfAdvisorService.list(

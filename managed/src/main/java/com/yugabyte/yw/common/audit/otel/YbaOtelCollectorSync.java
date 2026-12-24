@@ -168,8 +168,8 @@ public class YbaOtelCollectorSync {
   @VisibleForTesting
   Map<AeonIntegration, List<Universe>> exports() {
     Map<AeonIntegration, List<Universe>> exports = new LinkedHashMap<>();
-    // Follows the registrations, as the DB nodes' pipeline and the PA collector's export config do.
-    // enablePaOnlineMode only gates setting up connected mode, not what is already registered.
+    // enablePaOnlineMode is not checked: it gates setting up connected mode, and cannot be turned
+    // off while an Aeon integration exists (EnablePaOnlineModeValidator).
     for (Customer customer : Customer.getAll()) {
       for (AeonIntegration integration : AeonIntegration.list(customer.getUuid())) {
         // Without a key, the pipeline could not send anything.
