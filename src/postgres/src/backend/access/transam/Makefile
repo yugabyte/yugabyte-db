@@ -37,7 +37,8 @@ OBJS = \
 	xlogrecovery.o \
 	xlogstats.o \
 	xlogutils.o \
-	xlogwait.o
+	xlogwait.o \
+	yb_xact_state.o
 
 include $(top_srcdir)/src/backend/common.mk
 

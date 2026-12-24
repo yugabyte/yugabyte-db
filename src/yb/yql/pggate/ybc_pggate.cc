@@ -476,19 +476,19 @@ static bool yb_is_binary_upgrade = false;
 
 
 Status YBCInitTransactionImpl(const YbcPgInitTransactionData& data) {
-  RETURN_NOT_OK(pgapi->BeginTransaction(data.xact_start_timestamp, data.origination_time));
-  RETURN_NOT_OK(pgapi->SetTransactionIsolationLevel(data.effective_pggate_isolation_level));
+  if (data.start_transaction) {
+    RETURN_NOT_OK(pgapi->BeginTransaction(data.xact_start_timestamp, data.origination_time));
+  } else {
+    pgapi->ClearForeignKeyReferenceCache();
+  }
   RETURN_NOT_OK(pgapi->UpdateFollowerReadsConfig(
       data.read_from_followers_enabled, data.follower_read_staleness_ms));
-  RETURN_NOT_OK(pgapi->SetTransactionReadOnly(data.xact_read_only));
-  RETURN_NOT_OK(pgapi->SetEnableTracing(data.enable_tracing));
-  return pgapi->SetTransactionDeferrable(data.xact_deferrable);
+  return pgapi->SetEnableTracing(data.enable_tracing);
 }
 
-Status YBCCommitTransactionIntermediateImpl(const YbcPgInitTransactionData& data) {
-  const auto history_cutoff_guard = pgapi->TemporaryDisableReadTimeHistoryCutoff();
-  RETURN_NOT_OK(pgapi->CommitPlainTransaction());
-  return YBCInitTransactionImpl(data);
+std::optional<PgDdlCommitInfo> MakeDdlCommitInfo(const YbcPgDdlCommitInfo* info) {
+  return info
+      ? std::optional(PgDdlCommitInfo{info->db_oid, info->is_silent_altering}) : std::nullopt;
 }
 
 YbcPgTabletsDescriptor MakeYbcPgTabletsDescriptor(const tablet::TabletStatusPB& tablet_status) {
@@ -2063,26 +2063,16 @@ bool YBCPgIsReadRestartRetryInProgress() {
   return pgapi->IsReadRestartRetryInProgress();
 }
 
-YbcStatus YBCPgCommitPlainTransaction() {
-  return ToYBCStatus(pgapi->CommitPlainTransaction());
+YbcStatus YBCPgPrepareToCommitPlainTransaction(const YbcPgDdlCommitInfo *ddl_commit_info) {
+  return ToYBCStatus(pgapi->PrepareToCommitPlainTransaction(MakeDdlCommitInfo(ddl_commit_info)));
 }
 
-YbcStatus YBCPgCommitPlainTransactionContainingDDL(
-    YbcPgOid ddl_db_oid, bool ddl_is_silent_altering) {
-  return ToYBCStatus(
-      pgapi->CommitPlainTransaction(PgDdlCommitInfo{ddl_db_oid, ddl_is_silent_altering}));
+YbcStatus YBCPgCommitPlainTransaction(const YbcPgDdlCommitInfo *ddl_commit_info) {
+  return ToYBCStatus(pgapi->CommitPlainTransaction(MakeDdlCommitInfo(ddl_commit_info)));
 }
 
 YbcStatus YBCPgAbortPlainTransaction() {
   return ToYBCStatus(pgapi->AbortPlainTransaction());
-}
-
-YbcStatus YBCPgSetTransactionIsolationLevel(int isolation) {
-  return ToYBCStatus(pgapi->SetTransactionIsolationLevel(isolation));
-}
-
-YbcStatus YBCPgSetTransactionReadOnly(bool read_only) {
-  return ToYBCStatus(pgapi->SetTransactionReadOnly(read_only));
 }
 
 YbcStatus YBCPgUpdateFollowerReadsConfig(bool enable_follower_reads, int32_t staleness_ms) {
@@ -2091,10 +2081,6 @@ YbcStatus YBCPgUpdateFollowerReadsConfig(bool enable_follower_reads, int32_t sta
 
 YbcStatus YBCPgSetEnableTracing(bool tracing) {
   return ToYBCStatus(pgapi->SetEnableTracing(tracing));
-}
-
-YbcStatus YBCPgSetTransactionDeferrable(bool deferrable) {
-  return ToYBCStatus(pgapi->SetTransactionDeferrable(deferrable));
 }
 
 void YBCPgSetClampUncertaintyWindow(bool clamp) {
@@ -2129,8 +2115,8 @@ YbcStatus YBCPgClearSeparateDdlTxnMode() {
   return ToYBCStatus(pgapi->ClearSeparateDdlTxnMode());
 }
 
-YbcStatus YBCPgSetActiveSubTransaction(uint32_t id) {
-  return ToYBCStatus(pgapi->SetActiveSubTransaction(id));
+YbcStatus YBCPgFlushBeforeSubTransactionChange(uint32_t id) {
+  return ToYBCStatus(pgapi->FlushBeforeSubTransactionChange(id));
 }
 
 YbcStatus YBCPgRollbackToSubTransaction(uint32_t id) {
@@ -3656,8 +3642,8 @@ YbcStatus YBCInitTransaction(const YbcPgInitTransactionData *data) {
   return ToYBCStatus(YBCInitTransactionImpl(*data));
 }
 
-YbcStatus YBCCommitTransactionIntermediate(const YbcPgInitTransactionData *data) {
-  return ToYBCStatus(YBCCommitTransactionIntermediateImpl(*data));
+void YBCPgSetReadTimeHistoryCutoffDisabled(bool disabled) {
+  pgapi->SetReadTimeHistoryCutoffDisabled(disabled);
 }
 
 YbcStatus YBCTriggerRelcacheInitConnection(const char* dbname) {

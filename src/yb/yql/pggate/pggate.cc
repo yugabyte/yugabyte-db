@@ -2260,7 +2260,12 @@ bool PgApiImpl::IsReadRestartRetryInProgress() const {
   return pg_txn_manager_->IsReadRestartRetryInProgress();
 }
 
-Status PgApiImpl::CommitPlainTransaction(const std::optional<PgDdlCommitInfo>& ddl_commit_info) {
+void PgApiImpl::ClearForeignKeyReferenceCache() {
+  fk_reference_cache_.Clear();
+}
+
+Status PgApiImpl::PrepareToCommitPlainTransaction(
+    const std::optional<PgDdlCommitInfo>& ddl_commit_info) {
   RSTATUS_DCHECK(
       !explicit_row_lock_buffer().HasPendingLocks(),
       IllegalState, "Pending locks is not expected");
@@ -2269,24 +2274,18 @@ Status PgApiImpl::CommitPlainTransaction(const std::optional<PgDdlCommitInfo>& d
       IllegalState, "Expected INSERT ... ON CONFLICT buffer to be empty");
   fk_reference_cache_.Clear();
 
-  RETURN_NOT_OK(FlushBufferedOperations(
+  return FlushBufferedOperations(
       PgFlushDebugContext::CommitTxn(
-        ddl_commit_info.transform([](const auto& info){ return info.db_oid; }))));
+        ddl_commit_info.transform([](const auto& info){ return info.db_oid; })));
+}
+
+Status PgApiImpl::CommitPlainTransaction(const std::optional<PgDdlCommitInfo>& ddl_commit_info) {
   return pg_txn_manager_->CommitPlainTransaction(ddl_commit_info);
 }
 
 Status PgApiImpl::AbortPlainTransaction() {
   ClearSessionState();
   return pg_txn_manager_->AbortPlainTransaction();
-}
-
-Status PgApiImpl::SetTransactionIsolationLevel(int isolation) {
-  return pg_txn_manager_->SetPgIsolationLevel(isolation);
-}
-
-Status PgApiImpl::SetTransactionReadOnly(bool read_only) {
-  pg_txn_manager_->SetReadOnly(read_only);
-  return Status::OK();
 }
 
 Status PgApiImpl::SetEnableTracing(bool tracing) {
@@ -2296,10 +2295,6 @@ Status PgApiImpl::SetEnableTracing(bool tracing) {
 Status PgApiImpl::UpdateFollowerReadsConfig(bool enable_follower_reads, int32_t staleness_ms) {
   pg_txn_manager_->UpdateFollowerReadsConfig(enable_follower_reads, staleness_ms);
   return Status::OK();
-}
-
-Status PgApiImpl::SetTransactionDeferrable(bool deferrable) {
-  return pg_txn_manager_->SetDeferrable(deferrable);
 }
 
 void PgApiImpl::SetClampUncertaintyWindow(bool clamp) {
@@ -2346,7 +2341,7 @@ Status PgApiImpl::ClearSeparateDdlTxnMode() {
   return pg_txn_manager_->ExitSeparateDdlTxnModeWithAbort();
 }
 
-Status PgApiImpl::SetActiveSubTransaction(SubTransactionId id) {
+Status PgApiImpl::FlushBeforeSubTransactionChange(SubTransactionId id) {
   VLOG_WITH_FUNC(4) << "id: " << id;
   // It's required that we flush all buffered operations before changing the SubTransactionMetadata
   // used by the underlying batcher and RPC logic, as this will snapshot the current
@@ -2354,9 +2349,7 @@ Status PgApiImpl::SetActiveSubTransaction(SubTransactionId id) {
   // ensuring that previous operations use previous SubTransactionMetadata. If we do not flush here,
   // already queued operations may incorrectly use this newly modified SubTransactionMetadata when
   // they are eventually sent to DocDB.
-  RETURN_NOT_OK(FlushBufferedOperations(PgFlushDebugContext::ActivateSubTxn(id)));
-  pg_txn_manager_->SetActiveSubTransactionId(id);
-  return Status::OK();
+  return FlushBufferedOperations(PgFlushDebugContext::ActivateSubTxn(id));
 }
 
 Status PgApiImpl::RollbackToSubTransaction(SubTransactionId id) {

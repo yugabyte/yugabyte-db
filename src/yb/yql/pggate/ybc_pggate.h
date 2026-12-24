@@ -808,13 +808,10 @@ YbcStatus YBCPgEnsureReadPoint();
 YbcStatus YBCPgRestartReadPoint();
 void YBCPgResetRetryReadLimitCaps();
 bool YBCPgIsReadRestartRetryInProgress();
-YbcStatus YBCPgCommitPlainTransaction();
-YbcStatus YBCPgCommitPlainTransactionContainingDDL(
-    YbcPgOid ddl_db_oid, bool ddl_is_silent_altering);
+// Flushes the buffered operations. ddl_commit_info is NULL when the transaction contains no DDL.
+YbcStatus YBCPgPrepareToCommitPlainTransaction(const YbcPgDdlCommitInfo *ddl_commit_info);
+YbcStatus YBCPgCommitPlainTransaction(const YbcPgDdlCommitInfo *ddl_commit_info);
 YbcStatus YBCPgAbortPlainTransaction();
-YbcStatus YBCPgSetTransactionIsolationLevel(int isolation);
-YbcStatus YBCPgSetTransactionReadOnly(bool read_only);
-YbcStatus YBCPgSetTransactionDeferrable(bool deferrable);
 void YBCPgSetClampUncertaintyWindow(bool clamp);
 YbcStatus YBCPgSetInTxnBlock(bool in_txn_blk);
 YbcStatus YBCPgSetReadOnlyStmt(bool read_only_stmt);
@@ -825,7 +822,7 @@ YbcStatus YBCPgEnterSeparateDdlTxnMode();
 bool YBCPgHasWriteOperationsInDdlTxnMode();
 YbcStatus YBCPgExitSeparateDdlTxnMode(YbcPgOid db_oid, bool is_silent_altering);
 YbcStatus YBCPgClearSeparateDdlTxnMode();
-YbcStatus YBCPgSetActiveSubTransaction(uint32_t id);
+YbcStatus YBCPgFlushBeforeSubTransactionChange(uint32_t id);
 YbcStatus YBCPgRollbackToSubTransaction(uint32_t id);
 double YBCGetTransactionPriority();
 YbcTxnPriorityRequirement YBCGetTransactionPriorityType();
@@ -1200,7 +1197,7 @@ bool YBCIsBinaryUpgrade();
 void YBCSetBinaryUpgrade(bool value);
 
 YbcStatus YBCInitTransaction(const YbcPgInitTransactionData *data);
-YbcStatus YBCCommitTransactionIntermediate(const YbcPgInitTransactionData *data);
+void YBCPgSetReadTimeHistoryCutoffDisabled(bool disabled);
 
 YbcStatus YBCTriggerRelcacheInitConnection(const char* dbname);
 

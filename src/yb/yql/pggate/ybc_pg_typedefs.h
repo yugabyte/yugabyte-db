@@ -395,6 +395,40 @@ typedef struct {
   uint32_t* aux;
 } YbcWaitEventInfoPtr;
 
+// The state of the current transaction as far as pggate needs it. Postgres owns it, see
+// yb_xact_state.c, and pggate only reads it.
+typedef struct {
+  bool in_progress;
+  // XACT_* value, see YBGetEffectivePggateIsolationLevel.
+  int pg_isolation_level;
+  bool read_only;
+  bool deferrable;
+  // IsolationLevel. NON_TRANSACTIONAL until an operation needs a DocDB transaction.
+  int docdb_isolation_level;
+  uint64_t txn_serial_no;
+  uint32_t active_sub_transaction_id;
+  // Has the transaction written to non temporary tables? Together with docdb_isolation_level it
+  // tells whether the writes used the "fast path". It says nothing about read_only: a transaction
+  // can become read only after it has written. Writes made for object locking do not count.
+  bool has_writes;
+  bool has_priority;
+  uint64_t priority;
+  // On a transaction conflict the transaction is recreated with the priority of the last one, or it
+  // could get a higher priority and cancel the other transaction.
+  bool use_saved_priority;
+} YbcPgTxnState;
+
+// What an operation needs of the current transaction beyond its state so far.
+typedef struct {
+  // There is no transaction in progress.
+  bool start_transaction;
+  bool is_write;
+  bool set_docdb_isolation;
+  int docdb_isolation_level;
+  bool set_priority;
+  uint64_t priority;
+} YbcPgTxnOpNeeds;
+
 typedef struct {
   YbcPgMemctx (*GetCurrentYbMemctx)();
   const char* (*GetDebugQueryString)();
@@ -414,6 +448,10 @@ typedef struct {
   /* xact.h */
   bool (*IsInParallelMode)();
   uint32_t (*GetInnermostSavepointSubTransactionId)();
+  /* yb_xact_state.h */
+  const YbcPgTxnState *txn_state;
+  void (*RecordTxnOperation)(const YbcPgTxnOpNeeds *needs);
+  void (*NextTxnSerialNo)();
 } YbcPgCallbacks;
 
 typedef struct {
@@ -1145,11 +1183,15 @@ typedef struct {
 } YbcPgInitPostgresInfo;
 
 typedef struct {
+  YbcPgOid db_oid;
+  bool is_silent_altering;
+} YbcPgDdlCommitInfo;
+
+typedef struct {
+  // False when the transaction is already in progress.
+  bool start_transaction;
   int64_t xact_start_timestamp;
-  bool xact_read_only;
-  bool xact_deferrable;
   bool enable_tracing;
-  int effective_pggate_isolation_level;
   bool read_from_followers_enabled;
   int32_t follower_read_staleness_ms;
   // Unix microseconds; see yb_origination_time in pg_yb_utils.c.

@@ -324,6 +324,7 @@ YbcPgDatumFromData
 YbcPgDatumKind
 YbcPgDatumMessage
 YbcPgDatumToData
+YbcPgDdlCommitInfo
 YbcPgExecEventMetric
 YbcPgExecOutParamValue
 YbcPgExecParameters
@@ -374,7 +375,9 @@ YbcPgTableLocalityInfo
 YbcPgTabletsDescriptor
 YbcPgThreadLocalRegexpCacheCleanup
 YbcPgTransactionSetting
+YbcPgTxnOpNeeds
 YbcPgTxnSnapshot
+YbcPgTxnState
 YbcPgTypeAttrs
 YbcPgTypeEntities
 YbcPgTypeEntity
