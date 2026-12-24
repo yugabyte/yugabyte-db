@@ -182,6 +182,9 @@ public class TestClientEncodingReplay extends BaseYsqlConnMgr {
     String db = createDatabase();
     ConnMgrLogTailer tailer = ConnMgrLogTailer.create(miniCluster, TSERVER_IDX);
     try (WireConn client = connect(db, null)) {
+      // The default comes from the host. If it were America/New_York, the SET below would not
+      // change the reported value and the client would get no ParameterStatus.
+      client.createPipeline().query("SET TimeZone = 'UTC'").run();
       tailer.skipToEnd();
       PipelineResult result = client.createPipeline()
           .query("SET TimeZone = 'america/new_york'")
@@ -193,6 +196,19 @@ public class TestClientEncodingReplay extends BaseYsqlConnMgr {
         client.createPipeline()
             .query("SHOW TimeZone").row("America/New_York")
             .run();
+      }
+    }
+  }
+
+  // The show hook of timing_clock_source returns "auto (system)" or "auto (tsc)" for auto, which
+  // SET does not accept. Replay works only if Connection Manager stores the raw value.
+  @Test
+  public void testTimingClockSourceReplayedWithRawValue() throws Exception {
+    String db = createDatabase();
+    try (WireConn client = connect(db, null)) {
+      client.createPipeline().query("SET timing_clock_source = 'auto'").run();
+      try (WireConn holder = pinCurrentBackend(db, client)) {
+        client.createPipeline().query("SELECT 1").row("1").run();
       }
     }
   }
