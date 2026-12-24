@@ -1920,9 +1920,6 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
       RSTATUS_DCHECK(
           entry.last_pub_refresh_time.has_value(), IllegalState,
           "Slot entry for stream $0 does not have last pub refresh time", entry.key.stream_id);
-      RSTATUS_DCHECK(
-          entry.active_pid.has_value(), IllegalState,
-          "Slot entry for stream $0 does not have active pid", entry.key.stream_id);
 
       auto slot_entry = resp->add_slot_entries();
       slot_entry->set_stream_id(entry.key.stream_id.ToString());
@@ -1931,7 +1928,8 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
       slot_entry->set_xmin(entry.xmin.value());
       slot_entry->set_record_id_commit_time_ht(entry.record_id_commit_time.value());
       slot_entry->set_last_pub_refresh_time(entry.last_pub_refresh_time.value());
-      slot_entry->set_active_pid(entry.active_pid.value());
+      // Unset until the slot is streamed for the first time.
+      slot_entry->set_active_pid(entry.active_pid.value_or(0));
     }
 
     return Status::OK();
