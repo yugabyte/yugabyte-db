@@ -24,12 +24,14 @@ interface PaUniverseInfo {
   mode: PaRegistrationMode;
   paEndpointUuid: string | null;
   paEndpointName: string | null;
+  aeonIntegrationUuid: string | null;
+  aeonIntegrationName: string | null;
 }
 
 const MODE_LABEL: Record<PaRegistrationMode, string> = {
   [PaRegistrationMode.BASIC]: 'Basic',
   [PaRegistrationMode.ADVANCED]: 'Advanced observability',
-  [PaRegistrationMode.ONLINE]: 'Online'
+  [PaRegistrationMode.ONLINE]: 'Connected'
 };
 
 interface PagedResponse {
@@ -96,8 +98,9 @@ export const PerfAdvisorUniverseList = ({
 
   const formatMode = (_cell: any, row: PaUniverseInfo) => {
     const label = MODE_LABEL[row.mode] ?? row.mode;
-    return row.mode === PaRegistrationMode.ONLINE && row.paEndpointName
-      ? `${label} (${row.paEndpointName})`
+    const destination = row.aeonIntegrationName ?? row.paEndpointName;
+    return row.mode === PaRegistrationMode.ONLINE && destination
+      ? `${label} (${destination})`
       : label;
   };
 
@@ -123,8 +126,8 @@ export const PerfAdvisorUniverseList = ({
     if (!row.universeName) {
       return displayName;
     }
-    // Online-mode universes have no local data behind the Perf Advisor views, so they link to the
-    // universe itself.
+    // Connected-mode universes have no local data behind the Perf Advisor views, so they link to
+    // the universe itself.
     const path =
       isEmbeddedPAEnabled && row.mode !== PaRegistrationMode.ONLINE
         ? getMonitoringItemPath(row.universeUuid, getPerfAdvisorDefaultItem(row.mode))

@@ -1,0 +1,5 @@
+description: Aeon integration
+content:
+  application/json:
+    schema:
+      $ref: "../schemas/AeonIntegration.yaml"

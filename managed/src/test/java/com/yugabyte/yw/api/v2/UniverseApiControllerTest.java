@@ -10,6 +10,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.junit.Assert.assertEquals;
@@ -658,6 +659,66 @@ public class UniverseApiControllerTest extends UniverseTestBase {
     assertThat(v1CreateParams.getPrimaryCluster().userIntent.providerSpecifications, hasSize(1));
   }
 
+  private UniverseDefinitionTaskParams createUniverseCapturingParams(UniverseCreateSpec createSpec)
+      throws ApiException, IOException {
+    setNewUIEnabled();
+    AtomicReference<UniverseDefinitionTaskParams> paramsRef = new AtomicReference<>();
+    setupUniverse(createSpec, paramsRef::set);
+    return paramsRef.get();
+  }
+
+  // A provider without zones in the placement needs no node settings yet.
+  @Test
+  public void testCreateUniverseV2WithUnplacedProviderSpec() throws ApiException, IOException {
+    Provider unplaced = createUnplacedProvider();
+    UniverseCreateSpec createSpec = getUniverseCreateSpecV2Multicloud();
+    createSpec
+        .getSpec()
+        .getClusters()
+        .get(0)
+        .addProviderSpecsItem(new ClusterPerProviderSpec().provider(unplaced.getUuid()));
+
+    UserIntent userIntent =
+        createUniverseCapturingParams(createSpec).getPrimaryCluster().userIntent;
+
+    assertNoNodeSettings(userIntent.getProviderSpecification(unplaced.getUuid()));
+  }
+
+  // Node settings become required once the provider's zones are in the placement.
+  @Test
+  public void testCreateUniverseV2PlacedProviderSpecWithoutNodeSettings() throws ApiException {
+    setNewUIEnabled();
+    Provider duplicate = createDuplicateProvider();
+    UniverseCreateSpec createSpec = getUniverseCreateSpecV2Multicloud();
+    ClusterSpec primarySpec = createSpec.getSpec().getClusters().get(0);
+    primarySpec.addProviderSpecsItem(new ClusterPerProviderSpec().provider(duplicate.getUuid()));
+    primarySpec.setPartitionsSpec(geoPartitionsWithDuplicateProvider(duplicate, false));
+
+    ApiException ex = assertThrows(ApiException.class, () -> setupUniverse(createSpec, null));
+    assertEquals(400, ex.getCode());
+    assertThat(ex.getResponseBody(), containsString("nodesSpecs.tserverSpecification must be set"));
+  }
+
+  @Test
+  public void testCreateUniverseV2DedicatedWithUnplacedProviderSpec()
+      throws ApiException, IOException {
+    Provider unplaced = createUnplacedProvider();
+    UniverseCreateSpec createSpec = getUniverseCreateSpecV2Multicloud();
+    ClusterSpec primarySpec = createSpec.getSpec().getClusters().get(0);
+    primarySpec.dedicatedNodes(true);
+    ProviderRootNodesSpec placedNodesSpec = primarySpec.getProviderSpecs().get(0).getNodesSpecs();
+    placedNodesSpec.masterSpecification(
+        new ProviderNodeSpec()
+            .instanceType(ApiUtils.UTIL_INST_TYPE)
+            .storageSpec(placedNodesSpec.getTserverSpecification().getStorageSpec()));
+    primarySpec.addProviderSpecsItem(new ClusterPerProviderSpec().provider(unplaced.getUuid()));
+
+    UserIntent userIntent =
+        createUniverseCapturingParams(createSpec).getPrimaryCluster().userIntent;
+
+    assertNoNodeSettings(userIntent.getProviderSpecification(unplaced.getUuid()));
+  }
+
   @Test
   public void testCreateUniverseWithRRV2() throws ApiException, IOException {
     AtomicReference<UniverseDefinitionTaskParams> paramsRef = new AtomicReference<>();
@@ -888,28 +949,38 @@ public class UniverseApiControllerTest extends UniverseTestBase {
         InstanceType.upsert(
             providerUuid, newInstanceType, 10, 5.5, new InstanceType.InstanceTypeDetails());
     ClusterNodeSpec nodeSpec = universeResp.getSpec().getClusters().get(0).getNodeSpec();
-    nodeSpec.getStorageSpec().volumeSize(500000);
 
     CheckResizeOptionsSpec spec =
         new CheckResizeOptionsSpec().nodeSpec(nodeSpec).clusterUuid(clusterSpec.getUuid());
 
     CheckResizeOptionsResp checkResizeOptionsResp =
         api.checkResizeOptions(customer.getUuid(), uUUID, spec);
+    assertThat(checkResizeOptionsResp.getHasResizeChanges(), is(false));
+    assertThat(checkResizeOptionsResp.getResizeRestrictions(), is(empty()));
+
+    nodeSpec.getStorageSpec().volumeSize(500000);
+    checkResizeOptionsResp = api.checkResizeOptions(customer.getUuid(), uUUID, spec);
     assertThat(
         new HashSet<>(checkResizeOptionsResp.getOptions()),
         is(Set.of(ResizeUpdateOption.SMART_RESIZE_NON_RESTART, ResizeUpdateOption.FULL_MOVE)));
+    assertThat(checkResizeOptionsResp.getHasResizeChanges(), is(true));
+    assertThat(checkResizeOptionsResp.getResizeRestrictions(), is(empty()));
 
     nodeSpec.instanceType(newInstanceType);
     checkResizeOptionsResp = api.checkResizeOptions(customer.getUuid(), uUUID, spec);
     assertThat(
         new HashSet<>(checkResizeOptionsResp.getOptions()),
         is(Set.of(ResizeUpdateOption.FULL_MOVE, ResizeUpdateOption.SMART_RESIZE)));
+    assertThat(checkResizeOptionsResp.getHasResizeChanges(), is(true));
+    assertThat(checkResizeOptionsResp.getResizeRestrictions(), is(empty()));
 
     nodeSpec.getStorageSpec().numVolumes(100);
     checkResizeOptionsResp = api.checkResizeOptions(customer.getUuid(), uUUID, spec);
     assertThat(
         new HashSet<>(checkResizeOptionsResp.getOptions()),
         is(Set.of(ResizeUpdateOption.FULL_MOVE)));
+    assertThat(checkResizeOptionsResp.getHasResizeChanges(), is(true));
+    assertThat(checkResizeOptionsResp.getResizeRestrictions(), is(not(empty())));
   }
 
   @Test
@@ -939,6 +1010,7 @@ public class UniverseApiControllerTest extends UniverseTestBase {
     assertThat(
         new HashSet<>(checkResizeOptionsResp.getOptions()),
         is(Set.of(ResizeUpdateOption.FULL_MOVE)));
+    assertThat(checkResizeOptionsResp.getHasResizeChanges(), is(true));
   }
 
   @Test
@@ -966,12 +1038,14 @@ public class UniverseApiControllerTest extends UniverseTestBase {
     assertThat(
         new HashSet<>(checkResizeOptionsResp.getOptions()),
         is(Set.of(ResizeUpdateOption.SMART_RESIZE_NON_RESTART, ResizeUpdateOption.FULL_MOVE)));
+    assertThat(checkResizeOptionsResp.getHasResizeChanges(), is(true));
 
     providerNodesSpec.getNodesSpec().getTserverSpecification().instanceType(newInstanceType);
     checkResizeOptionsResp = api.checkResizeOptions(customer.getUuid(), uUUID, spec);
     assertThat(
         new HashSet<>(checkResizeOptionsResp.getOptions()),
         is(Set.of(ResizeUpdateOption.FULL_MOVE, ResizeUpdateOption.SMART_RESIZE)));
+    assertThat(checkResizeOptionsResp.getHasResizeChanges(), is(true));
   }
 
   @Test

@@ -330,7 +330,7 @@ libraryDependencies ++= Seq(
   // aarch64 binaries (same PG 14.5) so the embedded server starts natively there.
   "io.zonky.test.postgres" % "embedded-postgres-binaries-darwin-arm64v8" % "14.5.0" % Test,
   "org.springframework" % "spring-test" % "5.3.9" % Test,
-  "com.yugabyte" % "yba-client-v2" % "1.8.24" % Test,
+  "com.yugabyte" % "yba-client-v2" % "1.8.27" % Test,
   // yba-client-v2's ApiClient registers MultiPartFeature. The POM it installs is the shade
   // plugin's dependency-reduced one, which drops all compile deps, so declare this one here.
   "org.glassfish.jersey.media" % "jersey-media-multipart" % "2.41" % Test,
@@ -784,7 +784,7 @@ lazy val javagen = project.in(file("client/java"))
     openApiGenerateApiTests := SettingDisabled,
     openApiValidateSpec := SettingDisabled,
     openApiConfigFile := "client/java/openapi-java-config.json",
-    version := "1.0.8",
+    version := "1.0.9",
     openApiHttpUserAgent := s"yba-java-client/${version.value}",
     target := file("client/java/target/v1"),
   )
@@ -801,7 +801,7 @@ lazy val javaGenV2Client = project.in(file("client/java"))
     openApiConfigFile := "client/java/openapi-java-config-v2.json",
     openApiGlobalProperties += ("skipFormModel" -> "false"),
     openApiTemplateDir := (baseDirectory.value / resDir / "openapi_templates/clients/v2").absolutePath,
-    version := "1.8.24",
+    version := "1.8.27",
     openApiHttpUserAgent := s"yba-java-client/${version.value}",
     target := file("client/java/target/v2"),
   )
@@ -1083,6 +1083,10 @@ Universal / javaOptions += "-Debean.registerShutdownHook=false"
 // Java code, with the same results.
 Universal / javaOptions += "-J-XX:-UseBASE64Intrinsics"
 
+// Keep BouncyCastle off its native random source: its RDSEED reads fail on hosts where RDSEED is
+// exhausted. It then seeds from getInstanceStrong(); EntropySourceConfig picks that source.
+Universal / javaOptions += "-Dorg.bouncycastle.native.cpu_variant=java"
+
 Universal / mappings ++= {
   compileYbaCliBinary.value.flatMap { folderPath =>
     val folder = file(folderPath)
@@ -1128,31 +1132,31 @@ runPlatform := {
 dependencyOverrides += "org.bouncycastle" % "bc-fips" % bouncyCastleFipsVersion
 dependencyOverrides += "org.bouncycastle" % "bcutil-fips" % bouncyCastleUtilFipsVersion
 
-libraryDependencies += "org.yb" % "yb-client" % "0.8.125-SNAPSHOT"
+libraryDependencies += "org.yb" % "yb-client" % "0.8.126-SNAPSHOT"
 libraryDependencies += "org.yb" % "ybc-client" % "2.2.0.4-b16"
 libraryDependencies += "org.yb" % "yb-perf-advisor" % "1.0.0-b35"
 libraryDependencies += "com.yugabyte.troubleshoot" % "perf-advisor-client" % "0.2.0"
 
 libraryDependencies ++= Seq(
   "io.netty" % "netty-tcnative-boringssl-static" % "2.0.86.Final",
-  "io.netty" % "netty-codec-haproxy" % "4.1.139.Final",
+  "io.netty" % "netty-codec-haproxy" % "4.1.142.Final",
   "io.projectreactor.netty" % "reactor-netty-http" % "1.0.39",
   "org.slf4j" % "slf4j-ext" % "1.7.26",
 )
 
 
 dependencyOverrides += "org.reflections" % "reflections" % "0.10.2"
-dependencyOverrides += "io.netty" % "netty-all" % "4.1.139.Final"
-dependencyOverrides += "io.netty" % "netty-codec-http" % "4.1.139.Final"
-dependencyOverrides += "io.netty" % "netty-codec-http2" % "4.1.139.Final"
+dependencyOverrides += "io.netty" % "netty-all" % "4.1.142.Final"
+dependencyOverrides += "io.netty" % "netty-codec-http" % "4.1.142.Final"
+dependencyOverrides += "io.netty" % "netty-codec-http2" % "4.1.142.Final"
 // netty-all does not force these core modules, so they stay at the next-highest
-// requested version (4.1.130) and must be pinned explicitly to reach 4.1.139.
-dependencyOverrides += "io.netty" % "netty-buffer" % "4.1.139.Final"
-dependencyOverrides += "io.netty" % "netty-codec" % "4.1.139.Final"
-dependencyOverrides += "io.netty" % "netty-common" % "4.1.139.Final"
-dependencyOverrides += "io.netty" % "netty-handler" % "4.1.139.Final"
-dependencyOverrides += "io.netty" % "netty-transport" % "4.1.139.Final"
-dependencyOverrides += "io.netty" % "netty-transport-sctp" % "4.1.139.Final"
+// requested version (4.1.130) and must be pinned explicitly to reach 4.1.142.
+dependencyOverrides += "io.netty" % "netty-buffer" % "4.1.142.Final"
+dependencyOverrides += "io.netty" % "netty-codec" % "4.1.142.Final"
+dependencyOverrides += "io.netty" % "netty-common" % "4.1.142.Final"
+dependencyOverrides += "io.netty" % "netty-handler" % "4.1.142.Final"
+dependencyOverrides += "io.netty" % "netty-transport" % "4.1.142.Final"
+dependencyOverrides += "io.netty" % "netty-transport-sctp" % "4.1.142.Final"
 
 // ASM comes in transitively at mixed versions (9.2 and 9.7.1); 9.11 fixes CVE-2026-110257 and
 // the related class-file parsing CVEs.

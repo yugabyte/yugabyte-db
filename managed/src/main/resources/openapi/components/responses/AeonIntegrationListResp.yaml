@@ -1,0 +1,7 @@
+description: List of Aeon integrations
+content:
+  application/json:
+    schema:
+      type: array
+      items:
+        $ref: "../schemas/AeonIntegration.yaml"

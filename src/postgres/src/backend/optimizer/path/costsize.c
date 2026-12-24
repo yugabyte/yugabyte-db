@@ -123,6 +123,7 @@
 #include "optimizer/planner.h"
 #include "optimizer/yb_merge_scan.h"
 #include "optimizer/ybplan.h"
+#include "partitioning/partprune.h"
 #include "pg_yb_utils.h"
 #include "utils/syscache.h"
 
@@ -195,6 +196,7 @@ double		yb_local_roundtrip_cost = YB_DEFAULT_LOCAL_ROUNDTRIP_COST;
 double		yb_local_transfer_cost = YB_DEFAULT_LOCAL_TRANSFER_COST;
 double		yb_merge_scan_row_cost_factor = YB_DEFAULT_MERGE_SCAN_ROW_COST_FACTOR;
 double		yb_merge_scan_stream_cost_factor = YB_DEFAULT_MERGE_SCAN_STREAM_COST_FACTOR;
+double		yb_parallel_setup_cost_per_relation = YB_DEFAULT_PARALLEL_SETUP_COST_PER_RELATION;
 
 
 double		recursive_worktable_factor = DEFAULT_RECURSIVE_WORKTABLE_FACTOR;
@@ -296,6 +298,13 @@ static void yb_get_roundtrip_transfer_costs(Oid tablespace_id,
 											Cost *transfer_cost);
 static Cardinality yb_first_fetch_limit(PlannerInfo *root, Path *path,
 										bool has_local_quals);
+static int	yb_count_scan_relations(Path *path);
+static Cost yb_parallel_catalog_setup_cost(Path *subpath);
+static int	yb_count_bitmap_indexes(Path *bitmapqual);
+static Cardinality yb_plan_limit_bound(PlannerInfo *root, Path *path);
+static double yb_worker_rows_before_leader_reads(PlannerInfo *root,
+												 Path *gather_path,
+												 Path *subpath);
 
 
 /*
@@ -540,7 +549,57 @@ cost_gather(GatherPath *path, PlannerInfo *root,
 
 	/* Parallel setup and communication cost. */
 	startup_cost += parallel_setup_cost;
+
+	/* YB: the workers load catalog data before their first fetch. */
+	startup_cost += yb_parallel_catalog_setup_cost(path->subpath);
+
 	run_cost += parallel_tuple_cost * path->path.rows;
+
+	/*
+	 * YB: as in cost_gather_merge, what a worker does before the leader can
+	 * read any of the worker's rows is charged as startup cost, but only with
+	 * parallel_leader_participation off.  A Gather returns the first row that
+	 * any process has, and a leader that scans has rows of its own after its
+	 * first response, so the Gather's first row then costs what upstream
+	 * charges for it.  Unlike in cost_gather_merge, the rows that the startup
+	 * cost pays for are those of one process, because the Gather does not
+	 * wait for the other processes.
+	 *
+	 * Passing a row to the leader costs the same for every row, so that cost
+	 * is spread over all rows.  What is left of the workers' cost after the
+	 * move is for their later rows.
+	 */
+	if (IsYugaByteEnabled() && yb_enable_base_scans_cost_model)
+	{
+		Path	   *subpath = path->subpath;
+		Cardinality startup_rows = yb_path_startup_rows(subpath);
+		Cost		subpath_even_run_cost = yb_path_even_run_cost(subpath);
+		Cost		tuple_queue_cost = parallel_tuple_cost * path->path.rows;
+
+		if (!parallel_leader_participation)
+		{
+			double		unread_rows;
+			Cost		unread_cost;
+
+			unread_rows = yb_worker_rows_before_leader_reads(root, &path->path,
+															 subpath);
+			unread_cost = yb_run_cost_for_rows(subpath->total_cost -
+											   subpath->startup_cost,
+											   subpath_even_run_cost,
+											   subpath->rows, startup_rows,
+											   unread_rows);
+			startup_cost += unread_cost;
+			run_cost -= unread_cost;
+			path->path.yb_startup_rows = fmax(startup_rows, unread_rows);
+			path->path.yb_even_run_cost = tuple_queue_cost;
+		}
+		else
+		{
+			path->path.yb_startup_rows = startup_rows;
+			path->path.yb_even_run_cost = subpath_even_run_cost +
+				tuple_queue_cost;
+		}
+	}
 
 	path->path.disabled_nodes = path->subpath->disabled_nodes
 		+ ((rel->pgs_mask & PGS_GATHER) != 0 ? 0 : 1);
@@ -607,7 +666,52 @@ cost_gather_merge(GatherMergePath *path, PlannerInfo *root,
 	 * For lack of a better idea, charge an extra 5%.
 	 */
 	startup_cost += parallel_setup_cost;
+
+	/* YB: the workers load catalog data before their first fetch. */
+	startup_cost += yb_parallel_catalog_setup_cost(path->subpath);
+
 	run_cost += parallel_tuple_cost * path->path.rows * 1.05;
+
+	/*
+	 * YB: upstream leaves in run cost everything a worker does after its
+	 * first row, and a Limit above pays a share of the run cost.  But a
+	 * Gather Merge returns its first row only once it has a row from every
+	 * worker, and the leader can read none of a worker's rows until the
+	 * worker has produced yb_worker_rows_before_leader_reads() of them.  A
+	 * worker scanning a YB relation gets its rows one storage request at a
+	 * time, each for a whole parallel range whatever the LIMIT
+	 * (yb_scan_apply_next_parallel_range), so with a selective filter the
+	 * worker makes several requests to produce that many rows.  The Gather
+	 * Merge has no row to return until that work is done, so that work is
+	 * startup cost, which a Limit pays in full.
+	 *
+	 * What upstream has put in run_cost up to here is the leader's work for
+	 * each row, which is spread over all rows.  What is left of the workers'
+	 * cost after the move is for their later rows.
+	 */
+	if (IsYugaByteEnabled() && yb_enable_base_scans_cost_model)
+	{
+		Path	   *subpath = path->subpath;
+		double		unread_rows;
+		Cardinality startup_rows = yb_path_startup_rows(subpath);
+		Cost		subpath_even_run_cost = yb_path_even_run_cost(subpath);
+		Cost		unread_cost;
+
+		unread_rows = yb_worker_rows_before_leader_reads(root, &path->path,
+														 subpath);
+		unread_cost = yb_run_cost_for_rows(input_total_cost -
+										   input_startup_cost,
+										   subpath_even_run_cost,
+										   subpath->rows, startup_rows,
+										   unread_rows);
+		path->path.yb_even_run_cost = run_cost;
+		startup_cost += unread_cost;
+		run_cost -= unread_cost;
+		if (subpath->rows > 0)
+			path->path.yb_startup_rows =
+				fmax(startup_rows, unread_rows) * path->path.rows /
+				subpath->rows;
+	}
 
 	path->path.disabled_nodes = path->subpath->disabled_nodes
 		+ ((rel->pgs_mask & PGS_GATHER_MERGE) != 0 ? 0 : 1);
@@ -8064,6 +8168,37 @@ yb_num_executors(Path *path)
 }
 
 /*
+ * Number of parallel ranges an on-disk volume is split into.  The count is
+ * floored at one, because a volume below yb_parallel_range_size, even an
+ * empty one, is still scanned as one range.
+ */
+static Cardinality
+yb_parallel_ranges(Cardinality range_tuples, int32 row_width)
+{
+	return Max(ceil(range_tuples * row_width / yb_parallel_range_size), 1.0);
+}
+
+/*
+ * Parallel divisor for the work of a partial scan path that reads the given
+ * number of parallel ranges.  An executor reads whole ranges, so with fewer
+ * ranges than executors only some of the workers get a range, one fewer
+ * than the ranges when the leader reads too.  The divisor is the one that
+ * get_parallel_divisor computes for those workers.  The divisor of all the
+ * workers of the path would cost the scan at less than the work of the
+ * executors that read.
+ */
+static double
+yb_get_parallel_divisor(Path *path, Cardinality ranges)
+{
+	Path		ranges_path;	/* dummy for get_parallel_divisor */
+
+	ranges_path.parallel_workers =
+		(int) Min((double) path->parallel_workers,
+				  ranges - (parallel_leader_participation ? 1.0 : 0.0));
+	return get_parallel_divisor(&ranges_path);
+}
+
+/*
  * Per-executor (= per-loop) page count for a parallel-range index walk.  The
  * swept on-disk volume is split into ceil(volume / yb_parallel_range_size)
  * parallel ranges (at least one range exists overall), which the executors
@@ -8083,14 +8218,8 @@ yb_parallel_partition_pages(Cardinality range_tuples, int32 row_width,
 							double num_executors,
 							Cardinality saop_floor)
 {
-	Cardinality	total_pages = ceil(range_tuples * row_width /
-									   yb_parallel_range_size);
-
-	/* At least one parallel range exists overall. */
-	if (total_pages < 1.0)
-		total_pages = 1.0;
-
-	Cardinality	pages = total_pages / num_executors;
+	Cardinality	pages = yb_parallel_ranges(range_tuples, row_width) /
+		num_executors;
 
 	if (saop_floor > pages)
 		pages = saop_floor;
@@ -8161,6 +8290,7 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	uint64		enable_mask = PGS_SEQSCAN;
 	Cost		startup_cost = 0;
 	Cost		run_cost = 0;
+	Cost		even_run_cost = 0;
 	int32		tuple_width = 0;
 	Oid			reloid = planner_rt_fetch(baserel->relid, root)->relid;
 	Cardinality	num_blocks;
@@ -8263,13 +8393,24 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 								(double) yb_parallel_range_size /
 								yb_num_executors(path));
 
+		path->rows = clamp_row_est(path->rows / parallel_divisor);
+
+		/*
+		 * Divide the work of the scan among the executors that get one of
+		 * its parallel ranges, see yb_get_parallel_divisor.  The row
+		 * estimate above keeps the divisor of all the workers, which Gather
+		 * multiplies back.
+		 */
+		parallel_divisor =
+			yb_get_parallel_divisor(path,
+									yb_parallel_ranges(baserel->tuples,
+													   tuple_width));
+
 		remote_filtered_rows = clamp_row_est(remote_filtered_rows /
 											 parallel_divisor);
 
 		adjusted_baserel_tuples = clamp_row_est(baserel->tuples /
 												parallel_divisor);
-
-		path->rows = clamp_row_est(path->rows / parallel_divisor);
 	}
 	else
 	{
@@ -8326,6 +8467,7 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	/* tlist eval costs are paid per output row, not per tuple scanned */
 	startup_cost += path->pathtarget->cost.startup;
 	run_cost += path->pathtarget->cost.per_tuple * path->rows;
+	even_run_cost += path->pathtarget->cost.per_tuple * path->rows;
 
 	path->yb_plan_info.estimated_docdb_result_width = docdb_result_width;
 	path->yb_plan_info.estimated_num_seeks = num_seeks;
@@ -8338,11 +8480,13 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	path->yb_plan_info.estimated_num_bmscan_seeks = 0;
 	path->yb_plan_info.estimated_num_bmscan_result_pages = 0;
 	path->yb_plan_info.first_fetch_limit = first_fetch_limit;
+	path->yb_startup_rows = first_batch_frac * path->rows;
 
 	/* Local filter costs */
 	cost_qual_eval(&qual_cost, local_clauses, root);
 	startup_cost += qual_cost.startup;
 	run_cost += qual_cost.per_tuple * remote_filtered_rows;
+	even_run_cost += qual_cost.per_tuple * remote_filtered_rows;
 
 	path->disabled_nodes =
 		(baserel->pgs_mask & enable_mask) == enable_mask ? 0 : 1;
@@ -8359,6 +8503,7 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 		run_cost = 0.0;
 	}
 
+	path->yb_even_run_cost = fmin(even_run_cost, run_cost);
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + run_cost;
 }
@@ -8973,6 +9118,16 @@ yb_remove_or_quals_implied_by_indexclauses(List *qual_clauses,
 	return qual_clauses;
 }
 
+/*
+ * yb_bitmap_index_selectivity
+ *	  Selectivity of a bitmap index scan of the path.
+ *
+ * It counts the index conditions and the clauses that it expects the scan to
+ * apply as storage filters.  The filters are saved in
+ * path->yb_bitmap_idx_filters.  choose_bitmap_and() uses them to keep two
+ * paths that apply the same clause out of one BitmapAnd.  Such a BitmapAnd
+ * would count the selectivity of the clause twice.
+ */
 static Selectivity
 yb_bitmap_index_selectivity(IndexPath *path,
 							PlannerInfo *root,
@@ -9022,7 +9177,8 @@ yb_bitmap_index_selectivity(IndexPath *path,
 		list_free(index_colrefs);
 	}
 
-	all_index_quals = list_concat(index_remote_quals, index_conds);
+	path->yb_bitmap_idx_filters = index_remote_quals;
+	all_index_quals = list_concat_copy(index_remote_quals, index_conds);
 
 	/*
 	 * As in genericcostestimate(), a partial index's predicate counts when
@@ -10270,6 +10426,7 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	List	   *qpquals;
 	Cost		startup_cost = 0;
 	Cost		run_cost = 0;
+	Cost		even_run_cost = 0;
 	Selectivity index_conditions_selectivity;
 	Selectivity index_selectivity;
 	Selectivity all_conditions_and_remote_filters_selectivity;
@@ -10648,8 +10805,6 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	else
 		num_nexts += num_dir_steps;
 
-	pfree(index_conditions_on_each_column);
-
 	/*
 	 * per_merge_cost is the cost of merging DocDB key-value pairs to form a
 	 * PG tuple.
@@ -10694,34 +10849,6 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	/* Adjust costing for parallelism, if used. */
 	Cardinality	adjusted_index_tuples = index->tuples;
 	double		num_executors = yb_num_executors(&path->path);
-
-	if (path->path.parallel_workers > 0)
-	{
-		parallel_divisor = get_parallel_divisor(&path->path);
-		adjusted_index_tuples = index->tuples / parallel_divisor;
-		num_seeks = ceil(num_seeks / parallel_divisor);
-		num_nexts = ceil(num_nexts / parallel_divisor);
-		num_prevs = ceil(num_prevs / parallel_divisor);
-		path->path.rows = clamp_row_est(path->path.rows / parallel_divisor);
-	}
-
-	/*
-	 * Index tuples that match the index conditions and remote index filters,
-	 * i.e. the rows the index side hands on, and the rows in range the remote
-	 * index filters are evaluated on.  A distinct index scan hands on one row
-	 * per result group, and its filters see the rows the skip loop examines.
-	 */
-	num_index_tuples_matched =
-		clamp_row_est(index_selectivity * adjusted_index_tuples);
-
-	Cardinality	num_index_tuples_examined =
-		clamp_row_est(index_conditions_selectivity * adjusted_index_tuples);
-
-	if (is_distinct_scan)
-	{
-		num_index_tuples_matched = distinct_result_groups;
-		num_index_tuples_examined = distinct_rows_examined;
-	}
 
 	/*
 	 * Index tuples covered by the index conditions alone (the swept
@@ -10783,6 +10910,92 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 
 	/* Finalised below once index_tuple_width is known. */
 	Cardinality	saop_pages_per_worker = 0;
+
+	index_tuple_width = yb_get_index_tuple_width(index, baserel_oid,
+												 is_primary_index);
+
+	ybctid_width = yb_get_ybctid_width(baserel_oid, index, is_primary_index);
+	path->ybctid_width = ybctid_width;
+
+	/*
+	 * Effective per-row width of an on-disk secondary index entry: the
+	 * indexed columns plus the encoded base-table ybctid that DocDB
+	 * stores with each row.  index_tuple_width's HIDDEN_COLUMNS_SIZE
+	 * filler under-approximates the ybctid encoding, so swap it for
+	 * the real encoded width when sizing parallel-range partitions.
+	 *
+	 * For a PK the entry is the whole base row, so the encoded-key
+	 * overhead (which would also be data-type/composite dependent) is a
+	 * small share of the row width; the HIDDEN_COLUMNS_SIZE filler is
+	 * close enough for partition sizing, so leave index_tuple_width as is.
+	 */
+	int32		disk_index_tuple_width =
+		(is_primary_index ?
+		 index_tuple_width :
+		 (index_tuple_width - HIDDEN_COLUMNS_SIZE + ybctid_width));
+
+	if (path->path.parallel_workers > 0)
+	{
+		parallel_divisor = get_parallel_divisor(&path->path);
+		path->path.rows = clamp_row_est(path->path.rows / parallel_divisor);
+
+		/*
+		 * Divide the work of the scan among the executors that get one of
+		 * the parallel ranges it reads, see yb_get_parallel_divisor.  The
+		 * row estimate above keeps the divisor of all the workers, which
+		 * Gather multiplies back.
+		 *
+		 * The scan reads the ranges that hold the tuples its index
+		 * conditions select.  Without a condition on the first index column
+		 * those tuples are spread over every range of the index.  The
+		 * elements of an IN list are spread over the ranges of its bounding
+		 * range, in at most one range for each element unless the selected
+		 * tuples fill more.
+		 */
+		Cardinality	ranges;
+
+		if (index_conditions_on_each_column[0] == NIL)
+			ranges = yb_parallel_ranges(index->tuples, disk_index_tuple_width);
+		else
+		{
+			ranges = yb_parallel_ranges(num_index_tuples_in_range_total,
+										disk_index_tuple_width);
+			if (num_sa_scans > 1.0)
+				ranges =
+					Max(ranges,
+						Min(num_sa_scans,
+							yb_parallel_ranges(saop_bounding_range_selectivity *
+											   index->tuples,
+											   disk_index_tuple_width)));
+		}
+
+		parallel_divisor = yb_get_parallel_divisor(&path->path, ranges);
+
+		adjusted_index_tuples = index->tuples / parallel_divisor;
+		num_seeks = ceil(num_seeks / parallel_divisor);
+		num_nexts = ceil(num_nexts / parallel_divisor);
+		num_prevs = ceil(num_prevs / parallel_divisor);
+	}
+
+	pfree(index_conditions_on_each_column);
+
+	/*
+	 * Index tuples that match the index conditions and remote index filters,
+	 * i.e. the rows the index side hands on, and the rows in range the remote
+	 * index filters are evaluated on.  A distinct index scan hands on one row
+	 * per result group, and its filters see the rows the skip loop examines.
+	 */
+	num_index_tuples_matched =
+		clamp_row_est(index_selectivity * adjusted_index_tuples);
+
+	Cardinality	num_index_tuples_examined =
+		clamp_row_est(index_conditions_selectivity * adjusted_index_tuples);
+
+	if (is_distinct_scan)
+	{
+		num_index_tuples_matched = distinct_result_groups;
+		num_index_tuples_examined = distinct_rows_examined;
+	}
 
 	/*
 	 * Estimate the selectivity of the final result. We already computed
@@ -10854,9 +11067,6 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	first_fetch_limit = yb_first_fetch_limit(root, &path->path,
 											 local_clauses != NIL);
 
-	index_tuple_width = yb_get_index_tuple_width(index, baserel_oid,
-												 is_primary_index);
-
 	/*
 	 * Per-worker SAOP page floor.  A colocated PK SAOP is dispatched by pggate
 	 * as one ybctid batch to the single colocated tablet
@@ -10891,10 +11101,8 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	}
 
 	/*
-	 * Compute ybctid and the final result width.
+	 * Compute the final result width.
 	 */
-	ybctid_width = yb_get_ybctid_width(baserel_oid, index, is_primary_index);
-	path->ybctid_width = ybctid_width;
 
 	docdb_result_width = yb_get_docdb_result_width(&path->path, root,
 												   true,	/* is_index_path */
@@ -10903,23 +11111,6 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 												   index_conditions,
 												   local_clauses,
 												   baserel, baserel_oid);
-
-	/*
-	 * Effective per-row width of an on-disk secondary index entry: the
-	 * indexed columns plus the encoded base-table ybctid that DocDB
-	 * stores with each row.  index_tuple_width's HIDDEN_COLUMNS_SIZE
-	 * filler under-approximates the ybctid encoding, so swap it for
-	 * the real encoded width when sizing parallel-range partitions.
-	 *
-	 * For a PK the entry is the whole base row, so the encoded-key
-	 * overhead (which would also be data-type/composite dependent) is a
-	 * small share of the row width; the HIDDEN_COLUMNS_SIZE filler is
-	 * close enough for partition sizing, so leave index_tuple_width as is.
-	 */
-	int32		disk_index_tuple_width =
-		(is_primary_index ?
-		 index_tuple_width :
-		 (index_tuple_width - HIDDEN_COLUMNS_SIZE + ybctid_width));
 
 	/*
 	 * Compute the cost of transfering ybctids from DocDB.
@@ -11310,15 +11501,18 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	path->yb_plan_info.estimated_num_bmscan_prevs = bmscan_num_prevs;
 	path->yb_plan_info.estimated_num_bmscan_result_pages = ybctid_num_pages;
 	path->yb_plan_info.first_fetch_limit = first_fetch_limit;
+	path->path.yb_startup_rows = table_first_batch_frac * path->path.rows;
 
 	/* Local filter costs */
 	cost_qual_eval(&qual_cost, local_clauses, root);
 	startup_cost += qual_cost.startup;
 	run_cost += qual_cost.per_tuple * num_baserel_result_rows;
+	even_run_cost += qual_cost.per_tuple * num_baserel_result_rows;
 
 	/* tlist eval costs are paid per output row, not per tuple scanned */
 	startup_cost += path->path.pathtarget->cost.startup;
 	run_cost += path->path.pathtarget->cost.per_tuple * path->path.rows;
+	even_run_cost += path->path.pathtarget->cost.per_tuple * path->path.rows;
 
 	if (path->yb_index_path_info.merge_scan_info)
 	{
@@ -11362,6 +11556,8 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		startup_cost = plain_startup_cost * 1.02;
 		run_cost += Max(merge_cost, 0.02 * plain_total_cost) -
 			0.02 * plain_startup_cost;
+		even_run_cost += Max(merge_cost, 0.02 * plain_total_cost) -
+			0.02 * plain_startup_cost;
 	}
 
 	/*
@@ -11376,6 +11572,7 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		run_cost = 0.0;
 	}
 
+	path->path.yb_even_run_cost = fmin(even_run_cost, run_cost);
 	path->path.startup_cost = startup_cost;
 	path->path.total_cost = startup_cost + run_cost;
 }
@@ -11509,6 +11706,7 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	uint64		enable_mask = PGS_BITMAPSCAN;
 	Cost		startup_cost = 0;
 	Cost		run_cost = 0;
+	Cost		even_run_cost = 0;
 	Selectivity indexSelectivity;
 	Cost		indexTotalCost;
 	int32		tuple_width = 0;
@@ -11747,6 +11945,7 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	path->yb_plan_info.estimated_num_bmscan_nexts = 0;
 	path->yb_plan_info.estimated_num_bmscan_prevs = 0;
 	path->yb_plan_info.first_fetch_limit = 0;
+	path->yb_startup_rows = first_batch_frac * path->rows;
 	/*
 	 * Initialize to -1 to indicate the values are not set.
 	 *
@@ -11761,10 +11960,12 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	cost_qual_eval(&qual_cost, local_clauses, root);
 	startup_cost += qual_cost.startup;
 	run_cost += qual_cost.per_tuple * result_tuples;
+	even_run_cost += qual_cost.per_tuple * result_tuples;
 
 	/* tlist eval costs are paid per output row, not per tuple scanned */
 	startup_cost += path->pathtarget->cost.startup;
 	run_cost += path->pathtarget->cost.per_tuple * path->rows;
+	even_run_cost += path->pathtarget->cost.per_tuple * path->rows;
 
 	path->disabled_nodes =
 		(baserel->pgs_mask & enable_mask) == enable_mask ? 0 : 1;
@@ -11781,6 +11982,7 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 		run_cost = 0.0;
 	}
 
+	path->yb_even_run_cost = fmin(even_run_cost, run_cost);
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + run_cost;
 }
@@ -11961,23 +12163,24 @@ yb_init_bnl_workspace(JoinCostWorkspace *workspace, PlannerInfo *root,
  * non-constant LIMIT or OFFSET leaves root->yb_limit_tuples at -1, and no
  * bound is modeled at all.
  *
- * A scan running under a Limit node has its first read request trimmed to
- * LIMIT count + OFFSET (nodeLimit.c stores the sum in
- * yb_exec_params.plan_limit and pg_doc_op.cc SetRequestPrefetchLimit sizes
- * the first request from it; any later page reverts to the default fetch
- * size, see PgsqlReadOp::PrepareNextRequest), unless one of the executor's
- * cancellation rules applies.  Each rule clears plan_limit, and each check
- * below mirrors one:
+ * A scan running under a Limit node has its first fetch trimmed to
+ * LIMIT count + OFFSET, unless one of the executor's cancellation rules
+ * applies.  Each rule clears plan_limit, and each check below mirrors one:
  *
- * - a Limit with a known bound (root->yb_limit_tuples) and no grouping,
- *   aggregation, window function or set-returning function above the scan
- *   (nodeAgg.c clears the bound; the others consume the whole input before
- *   producing).  DISTINCT passes: a Unique over the path's own ordering
- *   keeps the bound, but only the first request is trimmed, so the trim
- *   counts only when the input's duplication (rows per distinct group over
- *   the path's rows; duplicates are adjacent in sorted input) leaves the
- *   bound's rows all distinct.  Otherwise the Unique pulls a default-sized
- *   second page and the untrimmed costing is the closer estimate.
+ * - a Limit with a known bound (root->yb_limit_tuples).
+ * - no grouping, aggregation, window function or set-returning function
+ *   above the scan: nodeAgg.c clears the bound, and the others consume the
+ *   whole input before producing.
+ * - DISTINCT: a Unique over the path's own ordering keeps the bound, but
+ *   only the first fetch is trimmed.  The trim is modeled when that
+ *   fetch is expected to give the Unique all the rows it needs, that
+ *   is, when the rows up to the bound are all distinct at the path's rows
+ *   per group (duplicates are adjacent in sorted input).  Otherwise the
+ *   Unique pulls a default-sized second fetch and the untrimmed costing is
+ *   the closer estimate.  A group estimate within 1% of the path's rows
+ *   is taken as one row per group: for several DISTINCT columns the
+ *   estimate falls a little short of the rows even where every row is
+ *   distinct.
  * - serial only: a parallel range is fetched whole, with the row and size
  *   limits lifted, regardless of any LIMIT
  *   (yb_scan_apply_next_parallel_range).
@@ -11987,30 +12190,45 @@ yb_init_bnl_workspace(JoinCostWorkspace *workspace, PlannerInfo *root,
  *   before pulling its input (nodeSort.c), so the bound reaches the scan
  *   only when this path needs no sort.  An Incremental Sort on a presorted
  *   prefix keeps the bound but must read past it to close its last group,
- *   again pulling a default-sized second page, so it is treated the same
+ *   again pulling a default-sized second fetch, so it is treated the same
  *   way.  A path whose uniqkeys already satisfy the DISTINCT (a distinct
  *   index scan) gets no Sort for the DISTINCT in either scan direction, so
  *   only the ORDER BY's sort_pathkeys have to be satisfied.
  * - not parameterized: the inner side of a (batched) nested loop sizes its
  *   own requests; its LIMIT interaction is the join's to model.
  *
- * The bound only sizes the first response's share of the row-proportional
+ * The bound only sizes the first batch's share of the row-proportional
  * costs (yb_charge_startup_cost_by_first_batch); the scan is still
  * costed as a full pull, matching PostgreSQL's convention that the consumer
  * (cost_limit) prices an early stop.  Pricing the trim into total_cost here
  * too would double-count the savings.  Leaving the later, default-sized
- * pages in run_cost also matches the executor: only the first request
+ * fetches in run_cost also matches the executor: only the first fetch
  * carries the bound.
  */
 static Cardinality
 yb_first_fetch_limit(PlannerInfo *root, Path *path, bool has_local_quals)
 {
-	Query	   *parse = root->parse;
-
-	if (root->yb_limit_tuples <= 0 ||
-		path->parallel_workers > 0 ||
+	if (path->parallel_workers > 0 ||
 		has_local_quals ||
 		path->param_info != NULL)
+		return 0.0;
+
+	return yb_plan_limit_bound(root, path);
+}
+
+/*
+ * yb_plan_limit_bound
+ *	  The row bound the LIMIT clause puts on a path with the given path's
+ *	  ordering (LIMIT count + OFFSET), or 0 when the plan above the path
+ *	  clears the bound.  These are the rules of yb_first_fetch_limit that do
+ *	  not depend on the scan itself.
+ */
+static Cardinality
+yb_plan_limit_bound(PlannerInfo *root, Path *path)
+{
+	Query	   *parse = root->parse;
+
+	if (root->yb_limit_tuples <= 0)
 		return 0.0;
 
 	if (!pathkeys_contained_in(root->query_pathkeys, path->pathkeys) &&
@@ -12036,7 +12254,8 @@ yb_first_fetch_limit(PlannerInfo *root, Path *path, bool has_local_quals)
 		Cardinality	needed_rows = root->yb_limit_tuples * path->rows /
 			fmax(ngroups, 1.0);
 
-		if (clamp_row_est(needed_rows) > root->yb_limit_tuples)
+		if (clamp_row_est(needed_rows) > root->yb_limit_tuples &&
+			ngroups < 0.99 * path->rows)
 			return 0.0;
 	}
 
@@ -12240,4 +12459,442 @@ yb_batched_clauses(PlannerInfo *root, RelOptInfo *rel, List *clauses,
 	pfree(rows_scale);
 
 	return result;
+}
+
+/*
+ * yb_count_scan_relations
+ *	  Count the relations the given path tree scans: each table, and each
+ *	  index that a scan of the table uses.
+ *
+ * A parallel worker starts with empty catalog caches, so each of these costs
+ * it a relcache build against the master before its first fetch.  An index
+ * is a relation of its own: a worker reads about as much of the catalog for
+ * the index as for the table.  Only the partitions left after plan-time pruning
+ * are in the tree; run-time pruning is not modeled.
+ *
+ * A path that has inputs counts what its inputs count.  The switch has the
+ * path types that can be below a Gather and scan a relation or have an input.
+ * Any other type counts nothing.
+ */
+static int
+yb_count_scan_relations(Path *path)
+{
+	int			count = 0;
+	ListCell   *lc;
+
+	if (path == NULL)
+		return 0;
+
+	switch (nodeTag(path))
+	{
+		case T_Path:
+		case T_ForeignPath:
+			if (path->parent->rtekind == RTE_RELATION)
+				count = 1;
+			break;
+		case T_IndexPath:
+			/* the table and the index */
+			count = 2;
+			break;
+		case T_BitmapHeapPath:
+			count = 1 +
+				yb_count_bitmap_indexes(((BitmapHeapPath *) path)->bitmapqual);
+			break;
+		case T_YbBitmapTablePath:
+			count = 1 +
+				yb_count_bitmap_indexes(((YbBitmapTablePath *) path)->bitmapqual);
+			break;
+		case T_TidPath:
+		case T_TidRangePath:
+			count = 1;
+			break;
+		case T_AppendPath:
+			foreach(lc, ((AppendPath *) path)->subpaths)
+				count += yb_count_scan_relations((Path *) lfirst(lc));
+			break;
+		case T_MergeAppendPath:
+			foreach(lc, ((MergeAppendPath *) path)->subpaths)
+				count += yb_count_scan_relations((Path *) lfirst(lc));
+			break;
+		case T_HashPath:
+		case T_MergePath:
+		case T_NestPath:
+			count = yb_count_scan_relations(((JoinPath *) path)->outerjoinpath) +
+				yb_count_scan_relations(((JoinPath *) path)->innerjoinpath);
+			break;
+		case T_AggPath:
+			count = yb_count_scan_relations(((AggPath *) path)->subpath);
+			break;
+		case T_GroupPath:
+			count = yb_count_scan_relations(((GroupPath *) path)->subpath);
+			break;
+		case T_GroupingSetsPath:
+			count = yb_count_scan_relations(((GroupingSetsPath *) path)->subpath);
+			break;
+		case T_IncrementalSortPath:
+			count = yb_count_scan_relations(((IncrementalSortPath *) path)->spath.subpath);
+			break;
+		case T_LimitPath:
+			count = yb_count_scan_relations(((LimitPath *) path)->subpath);
+			break;
+		case T_MaterialPath:
+			count = yb_count_scan_relations(((MaterialPath *) path)->subpath);
+			break;
+		case T_MemoizePath:
+			count = yb_count_scan_relations(((MemoizePath *) path)->subpath);
+			break;
+		case T_MinMaxAggPath:
+			/* one scan for each aggregate, run as an initplan */
+			foreach(lc, ((MinMaxAggPath *) path)->mmaggregates)
+				count += yb_count_scan_relations(lfirst_node(MinMaxAggInfo, lc)->path);
+			break;
+		case T_ProjectSetPath:
+			count = yb_count_scan_relations(((ProjectSetPath *) path)->subpath);
+			break;
+		case T_ProjectionPath:
+			count = yb_count_scan_relations(((ProjectionPath *) path)->subpath);
+			break;
+		case T_SortPath:
+			count = yb_count_scan_relations(((SortPath *) path)->subpath);
+			break;
+		case T_SubqueryScanPath:
+			count = yb_count_scan_relations(((SubqueryScanPath *) path)->subpath);
+			break;
+		case T_UniquePath:
+			count = yb_count_scan_relations(((UniquePath *) path)->subpath);
+			break;
+		default:
+			break;
+	}
+
+	return count;
+}
+
+/*
+ * yb_count_bitmap_indexes
+ *	  Count the index scans under the bitmapqual of a bitmap scan.
+ */
+static int
+yb_count_bitmap_indexes(Path *bitmapqual)
+{
+	int			count = 0;
+	ListCell   *lc;
+
+	if (IsA(bitmapqual, BitmapAndPath))
+	{
+		foreach(lc, ((BitmapAndPath *) bitmapqual)->bitmapquals)
+			count += yb_count_bitmap_indexes((Path *) lfirst(lc));
+	}
+	else if (IsA(bitmapqual, BitmapOrPath))
+	{
+		foreach(lc, ((BitmapOrPath *) bitmapqual)->bitmapquals)
+			count += yb_count_bitmap_indexes((Path *) lfirst(lc));
+	}
+	else
+		count = 1;
+
+	return count;
+}
+
+/*
+ * yb_parallel_catalog_setup_cost
+ *	  Startup cost of the catalog data the workers of a Gather or Gather
+ *	  Merge load before their first fetch.
+ *
+ * A worker is a new backend, so its catalog caches start empty.  Without
+ * catalog preloading, a worker builds a relcache entry for every table and
+ * index its plan opens, each a few round trips to the master, and the charge
+ * is per relation of the plan.
+ *
+ * Where a new backend preloads its caches (YbCatalogPreloadRequired), a
+ * worker repeats the preload this backend did, and its plan's relations are
+ * in the caches by then.  The delay follows what is preloaded: the relations,
+ * attributes and statistics rows of the database, and the function names
+ * when pg_proc is preloaded.  This backend's own preload counted them, and a
+ * count, unlike the time the preload took, depends only on what the catalog
+ * held then.  A cache that was not preloaded counts nothing.  A minimal
+ * preload leaves user relations out, so both charges apply.
+ *
+ * The preload terms are scaled with yb_parallel_setup_cost_per_relation, so
+ * that setting it to 0 removes the whole charge.  The workers load
+ * concurrently, so the delay before the first tuple grows less than in
+ * proportion to the number of workers.  The part of the delay that grows
+ * with the number of workers is not charged.
+ *
+ * Without YB a worker reads the catalog from shared buffers, and there is no
+ * charge.
+ */
+static Cost
+yb_parallel_catalog_setup_cost(Path *subpath)
+{
+	Cost		cost = 0;
+	bool		preload;
+
+	if (!IsYugaByteEnabled())
+		return 0;
+
+	preload = YbCatalogPreloadRequired();
+	if (preload)
+	{
+		double		relations = YbGetCatalogCachePreloadedRows(RELOID);
+		double		attributes = YbGetCatalogCachePreloadedRows(ATTNUM);
+		double		statistics = YbGetCatalogCachePreloadedRows(STATRELATTINH);
+		double		proc_names = YbGetCatalogCachePreloadedLists(PROCOID);
+		Cost		preload_cost;
+
+		preload_cost = YB_PARALLEL_PRELOAD_COST_BASE +
+			YB_PARALLEL_PRELOAD_COST_PER_RELATION * relations +
+			YB_PARALLEL_PRELOAD_COST_PER_ATTRIBUTE * attributes +
+			YB_PARALLEL_PRELOAD_COST_PER_STATISTIC * statistics +
+			YB_PARALLEL_PRELOAD_COST_PER_PROC_NAME_PAIR *
+			proc_names * proc_names / 2;
+
+		cost += preload_cost * yb_parallel_setup_cost_per_relation /
+			YB_DEFAULT_PARALLEL_SETUP_COST_PER_RELATION;
+	}
+
+	if (!preload || YbUseMinimalCatalogCachesPreload())
+		cost += yb_parallel_setup_cost_per_relation *
+			yb_count_scan_relations(subpath);
+
+	return cost;
+}
+
+/*
+ * yb_worker_rows_before_leader_reads
+ *	  The number of rows a worker under the given Gather or Gather Merge
+ *	  produces before the leader can read any of them.
+ *
+ * A worker puts its rows in a tuple queue, and the leader sees the rows in
+ * the queue only once they fill a quarter of it or the worker finishes
+ * (tqueue.c sends without force_flush, see shm_mq_sendv).  A worker therefore
+ * produces enough rows to fill a quarter of the queue, or all of its rows,
+ * before the leader can read the first of them.
+ *
+ * A worker finishes before filling a quarter of the queue, after LIMIT count
+ * + OFFSET rows, only when the executor gives the Gather or Gather Merge the
+ * LIMIT's bound (ExecSetTupleBound).  The bound passes through no node that
+ * can discard or combine rows, and a LIMIT WITH TIES sets none.  The Gather
+ * or Gather Merge must therefore be above the whole scan/join tree, either at
+ * the topmost scan/join rel or at an upper rel, with no DISTINCT above it.
+ * The Gather of a set operation does not count: the node that removes the
+ * duplicates or the Sort of the query's ORDER BY can be above it.  A Sort,
+ * grouping, aggregates, window functions or set-returning functions above the
+ * path stop the bound as well, and yb_plan_limit_bound returns 0 for those.
+ */
+static double
+yb_worker_rows_before_leader_reads(PlannerInfo *root, Path *gather_path,
+								   Path *subpath)
+{
+	/* a quarter of PARALLEL_TUPLE_QUEUE_SIZE (execParallel.c) */
+	const double queue_bytes = 65536 / 4;
+
+	/* a minimal tuple's header and the queue's length word */
+	double		tuple_bytes = subpath->pathtarget->width + 24;
+	double		rows = ceil(queue_bytes / tuple_bytes);
+	RelOptInfo *rel = gather_path->parent;
+
+	if (root->parse->distinctClause == NIL &&
+		root->parse->setOperations == NULL &&
+		root->parse->limitOption != LIMIT_OPTION_WITH_TIES &&
+		(IS_UPPER_REL(rel) || bms_equal(rel->relids, root->all_query_rels)))
+	{
+		Cardinality limit_bound = yb_plan_limit_bound(root, gather_path);
+
+		if (limit_bound > 0 && limit_bound < rows)
+			rows = limit_bound;
+	}
+
+	return fmin(rows, subpath->rows);
+}
+
+/*
+ * yb_path_startup_rows
+ *	  The number of the path's rows that the path's startup_cost pays for
+ *	  (yb_startup_rows), looking through the path types that pass the number
+ *	  of their subpath on without storing it.
+ *
+ * A nested loop returns the join rows of an outer row before it reads the
+ * next outer row, so it passes on the number of its outer side.  A batched
+ * nested loop does not: it reads a batch of outer rows before it returns a
+ * row.
+ */
+Cardinality
+yb_path_startup_rows(Path *path)
+{
+	switch (nodeTag(path))
+	{
+		case T_ProjectionPath:
+			return yb_path_startup_rows(((ProjectionPath *) path)->subpath);
+		case T_NestPath:
+			{
+				/* The join rows of the outer side's rows. */
+				Path	   *outer_path = ((NestPath *) path)->jpath.outerjoinpath;
+
+				if (yb_is_nestloop_batched((NestPath *) path) ||
+					outer_path->rows <= 0)
+					return 0.0;
+				return yb_path_startup_rows(outer_path) *
+					path->rows / outer_path->rows;
+			}
+		case T_UniquePath:
+			{
+				/* The subpath's rows less their share of the duplicates. */
+				Path	   *subpath = ((UniquePath *) path)->subpath;
+
+				if (subpath->rows <= 0)
+					return 0.0;
+				return yb_path_startup_rows(subpath) *
+					path->rows / subpath->rows;
+			}
+		default:
+			return path->yb_startup_rows;
+	}
+}
+
+/*
+ * yb_path_even_run_cost
+ *	  The part of the path's run cost that is spread evenly over all of the
+ *	  path's rows (yb_even_run_cost), looking through the same path types as
+ *	  yb_path_startup_rows.  Those add their own work for each row to the
+ *	  run cost of their subpath.  For a nested loop, that work includes the
+ *	  scans of the inner side, and the subpath is the outer side.
+ */
+Cost
+yb_path_even_run_cost(Path *path)
+{
+	Path	   *subpath;
+
+	switch (nodeTag(path))
+	{
+		case T_ProjectionPath:
+			subpath = ((ProjectionPath *) path)->subpath;
+			break;
+		case T_NestPath:
+			if (yb_is_nestloop_batched((NestPath *) path))
+				return 0.0;
+			subpath = ((NestPath *) path)->jpath.outerjoinpath;
+			break;
+		case T_UniquePath:
+			subpath = ((UniquePath *) path)->subpath;
+			break;
+		default:
+			return path->yb_even_run_cost;
+	}
+
+	return yb_path_even_run_cost(subpath) +
+		(path->total_cost - path->startup_cost) -
+		(subpath->total_cost - subpath->startup_cost);
+}
+
+/*
+ * yb_run_cost_for_rows
+ *	  The part of a path's run cost that producing its first 'rows' rows
+ *	  takes, for a path of path_rows rows whose startup cost pays for
+ *	  startup_rows of them.
+ *
+ * even_run_cost is the part of the run cost that is spread evenly over all
+ * of the path's rows: what PostgreSQL does for each row, such as local
+ * filters and the target list.  The rest of the run cost is the storage work
+ * for the rows after the first startup_rows, so it is spread over those later
+ * rows only.
+ */
+Cost
+yb_run_cost_for_rows(Cost run_cost, Cost even_run_cost, double path_rows,
+					 double startup_rows, double rows)
+{
+	double		later_rows = path_rows - startup_rows;
+	Cost		cost;
+
+	if (path_rows <= 0)
+		return 0.0;
+
+	even_run_cost = fmax(fmin(even_run_cost, run_cost), 0.0);
+	cost = even_run_cost * fmin(rows, path_rows) / path_rows;
+	if (rows > startup_rows && later_rows > 0)
+		cost += (run_cost - even_run_cost) *
+			fmin(rows - startup_rows, later_rows) / later_rows;
+
+	return cost;
+}
+
+/*
+ * yb_cost_append_for_one_partition
+ *	  Redo the costs of cost_append() for an Append whose rescans each run at
+ *	  most one subpath.
+ *
+ * Unlike cost_append(), which sums the subpaths, this charges the Append one
+ * subpath when the executor's partition pruning leaves at most one of them to
+ * each rescan (yb_exec_pruning_leaves_one_subpath).  Pruning does so when the
+ * join clauses of the path's parameterization equate the whole partition key
+ * with values of the outer row, so summing the subpaths charges a nested loop
+ * every partition of its inner table for each outer row.
+ *
+ * Which subpath a rescan runs depends on the values of the parameters, so
+ * the subpaths are averaged, each weighted by the tuples of its partition:
+ * the rescans are assumed to reach the partitions in proportion to their
+ * sizes.  A partition that no rescan reaches is therefore still charged its
+ * share.
+ *
+ * A batched Append is left as cost_append() costs it, because the keys of one
+ * batch can be in several partitions.
+ */
+void
+yb_cost_append_for_one_partition(PlannerInfo *root, AppendPath *apath)
+{
+	RelOptInfo *rel = apath->path.parent;
+	ParamPathInfo *param_info = apath->path.param_info;
+	List	   *prunequal;
+	double		total_tuples = 0;
+	double		rows = 0;
+	Cost		startup_cost = 0;
+	Cost		total_cost = 0;
+	ListCell   *lc;
+
+	if (!enable_partition_pruning ||
+		param_info == NULL || param_info->ppi_clauses == NIL ||
+		YB_PATH_NEEDS_BATCHED_RELS(&apath->path))
+		return;
+
+	/* cost_append() costs an ordered or parallel-aware Append its own way. */
+	if (apath->path.pathkeys != NIL || apath->path.parallel_aware)
+		return;
+
+	foreach(lc, apath->subpaths)
+	{
+		Path	   *subpath = (Path *) lfirst(lc);
+
+		/* The weights need the tuples of one partition for each subpath. */
+		if (subpath->parent->part_scheme != NULL)
+			return;
+
+		total_tuples += subpath->parent->tuples;
+	}
+
+	/* The clauses that create_append_plan() passes for run-time pruning. */
+	prunequal = list_concat(extract_actual_clauses(rel->baserestrictinfo,
+												   false),
+							get_actual_clauses(param_info->ppi_clauses));
+	if (!yb_exec_pruning_leaves_one_subpath(root, rel, apath->subpaths,
+											prunequal))
+		return;
+
+	foreach(lc, apath->subpaths)
+	{
+		Path	   *subpath = (Path *) lfirst(lc);
+		double		weight;
+
+		weight = (total_tuples > 0)
+			? subpath->parent->tuples / total_tuples
+			: 1.0 / list_length(apath->subpaths);
+
+		rows += weight * subpath->rows;
+		startup_cost += weight * subpath->startup_cost;
+		total_cost += weight * subpath->total_cost;
+	}
+
+	apath->path.rows = clamp_row_est(rows);
+	apath->path.startup_cost = startup_cost;
+	apath->path.total_cost = total_cost +
+		cpu_tuple_cost * APPEND_CPU_COST_MULTIPLIER * apath->path.rows;
 }

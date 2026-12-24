@@ -22,6 +22,8 @@ servers:
     host_port:
       default: localhost:9000
 tags:
+- name: Aeon Integration
+  description: Connections to YugabyteDB Anywhere integrations in YugabyteDB Aeon
 - name: Authentication
   description: Authentication operations on YBA
 - name: Backup Schedule
@@ -30,6 +32,8 @@ tags:
   description: Operations related to universe backup and restore
 - name: Certificate
   description: Certificate management
+- name: Cloud Resources
+  description: Read-only lookups of cloud networks with the identity of the YBA host
 - name: Continuous Backup
   description: CRUD operations for Continuous YBA Backups
 - name: Customer
@@ -71,6 +75,318 @@ tags:
 - name: YBA Instance
   description: YBA Instance operations
 paths:
+  /customers/{cUUID}/aeon-integrations:
+    parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    get:
+      operationId: listAeonIntegrations
+      summary: List Aeon integrations
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>List the connections to YugabyteDB
+        Anywhere integrations in YugabyteDB Aeon.'
+      tags:
+      - Aeon Integration
+      responses:
+        '200':
+          $ref: '#/components/responses/AeonIntegrationListResp'
+        '400':
+          description: Invalid input
+        '500':
+          description: Server error
+      security:
+      - apiKeyAuth: []
+      x-yba-api-audit:
+        noAudit: true
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    post:
+      operationId: createAeonIntegration
+      summary: Create an Aeon integration
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Connect to a YugabyteDB Anywhere
+        integration in YugabyteDB Aeon with its service key, and
+
+        mint the first integration key with it. Register a universe in connected mode
+        against the
+
+        integration to send its Perf Advisor data there.
+
+        '
+      tags:
+      - Aeon Integration
+      requestBody:
+        $ref: '#/components/requestBodies/AeonIntegrationReq'
+      responses:
+        '200':
+          $ref: '#/components/responses/AeonIntegrationResp'
+        '400':
+          description: Invalid input, or YugabyteDB Aeon refused the service key
+        '409':
+          description: YugabyteDB Aeon refused another integration key. Also returned
+            while a request with the same Idempotency-Key is still in progress.
+        '500':
+          description: Server error
+        '503':
+          description: YugabyteDB Aeon cannot be reached
+        '422':
+          description: The Idempotency-Key was already used for a different request
+      security:
+      - apiKeyAuth: []
+      x-yba-api-audit:
+        auditTargetType: AeonIntegration
+        auditTargetId: 'null'
+        auditActionType: CreateAeonIntegration
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: create
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+      x-yba-api-idempotent: true
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+      parameters:
+      - &id001
+        $ref: '#/components/parameters/IdempotencyKey'
+  /customers/{cUUID}/aeon-integrations/{aiUUID}:
+    parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: aiUUID
+      in: path
+      description: Aeon integration UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    get:
+      operationId: getAeonIntegration
+      summary: Get an Aeon integration
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Get one connection to a YugabyteDB
+        Anywhere integration in YugabyteDB Aeon.'
+      tags:
+      - Aeon Integration
+      responses:
+        '200':
+          $ref: '#/components/responses/AeonIntegrationResp'
+        '404':
+          description: Not found
+        '500':
+          description: Server error
+      security:
+      - apiKeyAuth: []
+      x-yba-api-audit:
+        noAudit: true
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    put:
+      operationId: editAeonIntegration
+      summary: Edit an Aeon integration
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Edit an Aeon integration. A new
+        service key must belong to the same YugabyteDB Aeon
+
+        integration, and a new URL or service key is checked with YugabyteDB Aeon.
+        The collectors
+
+        using the integration get the change in the background, within a minute; last_error
+        says
+
+        when one could not.
+
+        '
+      tags:
+      - Aeon Integration
+      requestBody:
+        $ref: '#/components/requestBodies/AeonIntegrationReq'
+      responses:
+        '200':
+          $ref: '#/components/responses/AeonIntegrationResp'
+        '400':
+          description: Invalid input, or YugabyteDB Aeon refused the service key
+        '404':
+          description: Not found
+        '409':
+          description: The integration is being deleted
+        '500':
+          description: Server error
+        '503':
+          description: YugabyteDB Aeon cannot be reached
+      security:
+      - apiKeyAuth: []
+      x-yba-api-audit:
+        auditTargetType: AeonIntegration
+        auditTargetId: aiUUID.toString()
+        auditActionType: EditAeonIntegration
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: update
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    delete:
+      operationId: deleteAeonIntegration
+      summary: Delete an Aeon integration
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Disconnect an Aeon integration.
+        Refused with 409 while any universe is registered in connected
+
+        mode against it, and the universes are named in the error. Otherwise its integration
+        keys
+
+        are revoked in YugabyteDB Aeon and it is marked DELETING; YugabyteDB Anywhere
+        removes it from
+
+        the collectors and deletes it in the background. When YugabyteDB Aeon refuses
+        to revoke the
+
+        keys, for instance because the service key was revoked, set force to delete
+        it anyway; the
+
+        keys expire on their own.
+
+        '
+      tags:
+      - Aeon Integration
+      parameters:
+      - name: force
+        in: query
+        description: Delete even if YugabyteDB Aeon refuses to revoke the integration
+          keys.
+        schema:
+          type: boolean
+          default: false
+        required: false
+      responses:
+        '200':
+          description: successful operation
+        '400':
+          description: YugabyteDB Aeon refused to revoke the keys; retry with force
+        '404':
+          description: Not found
+        '409':
+          description: Universes still use the integration
+        '500':
+          description: Server error
+      security:
+      - apiKeyAuth: []
+      x-yba-api-audit:
+        auditTargetType: AeonIntegration
+        auditTargetId: aiUUID.toString()
+        auditActionType: DeleteAeonIntegration
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: delete
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+  /customers/{cUUID}/aeon-integrations/{aiUUID}/rotate-key:
+    parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: aiUUID
+      in: path
+      description: Aeon integration UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    post:
+      operationId: rotateAeonIntegrationKey
+      summary: Replace an Aeon integration's integration key
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Mint a new integration key now.
+        Within a minute YugabyteDB Anywhere gives it to every
+
+        collector using the integration, and revokes the old key once they all have
+        it. It also
+
+        replaces a key by itself once half of its lifetime has passed. While a collector
+        cannot be
+
+        given the new key, the old key is kept and last_error says so.
+
+        '
+      tags:
+      - Aeon Integration
+      responses:
+        '200':
+          $ref: '#/components/responses/AeonIntegrationResp'
+        '400':
+          description: YugabyteDB Aeon refused the service key
+        '404':
+          description: Not found
+        '409':
+          description: The integration is being deleted, or YugabyteDB Aeon refused
+            another key
+        '500':
+          description: Server error
+        '503':
+          description: YugabyteDB Aeon cannot be reached
+      security:
+      - apiKeyAuth: []
+      x-yba-api-audit:
+        auditTargetType: AeonIntegration
+        auditTargetId: aiUUID.toString()
+        auditActionType: RotateAeonIntegrationKey
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: update
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+      x-yba-no-request-body: true
   /customers/{cUUID}/auth/group-mappings:
     parameters:
     - name: cUUID
@@ -422,8 +738,7 @@ paths:
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
       parameters:
-      - &id001
-        $ref: '#/components/parameters/IdempotencyKey'
+      - *id001
   /customers/{cUUID}/backup-schedules/page:
     parameters:
     - name: cUUID
@@ -978,6 +1293,210 @@ paths:
       x-yba-api-visibility: preview
       parameters:
       - *id001
+  /customers/{cUUID}/cloud-resources/{cloud}/networks:
+    parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: cloud
+      in: path
+      description: 'Cloud to query with the identity of the YBA host: aws, gcp or
+        azu'
+      schema:
+        type: string
+        enum:
+        - aws
+        - gcp
+        - azu
+      explode: false
+      style: simple
+      required: true
+    get:
+      operationId: listCloudNetworks
+      summary: List cloud networks
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Lists the AWS VPCs, GCP networks
+        or Azure VNets that the identity of the YBA host (IAM role, service account
+        or managed identity) can read. Read-only. Returns at most 1000 items; truncated
+        is true when there are more.'
+      tags:
+      - Cloud Resources
+      parameters:
+      - name: region
+        in: query
+        description: 'Cloud region. Required for AWS. GCP: only networks with a subnet
+          in the region. Azure: only VNets in the region.'
+        schema:
+          type: string
+        required: false
+      - name: project
+        in: query
+        description: 'GCP only: project to query, for example the host project of
+          a Shared VPC. Defaults to the project of the YBA host.'
+        schema:
+          type: string
+        required: false
+      - name: subscription_id
+        in: query
+        description: 'Azure only: subscription to query. Defaults to the subscription
+          of the YBA host.'
+        schema:
+          type: string
+        required: false
+      - name: resource_group
+        in: query
+        description: 'Azure only: resource group of the VNets. Without it, the whole
+          subscription is searched, up to 5000 VNets.'
+        schema:
+          type: string
+        required: false
+      responses:
+        '200':
+          $ref: '#/components/responses/CloudNetworkListResp'
+        '400':
+          description: 'Invalid request: a required query parameter is missing, a
+            parameter does not apply to the cloud, or the lookup is not supported
+            for the cloud'
+        '401':
+          description: The request has no valid API or session token, cUUID is not
+            the caller's customer, or the caller's role has no create permission on
+            the customer (as for creating a provider)
+        '500':
+          description: Server error
+        '502':
+          description: The cloud API refused or failed the lookup, for example because
+            the YBA host identity has no read permission or no identity is available
+      security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+      x-yba-api-audit:
+        noAudit: true
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: create
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+  /customers/{cUUID}/cloud-resources/{cloud}/networks/{networkId}:
+    parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: cloud
+      in: path
+      description: 'Cloud to query with the identity of the YBA host: aws, gcp or
+        azu'
+      schema:
+        type: string
+        enum:
+        - aws
+        - gcp
+        - azu
+      explode: false
+      style: simple
+      required: true
+    - name: networkId
+      in: path
+      description: AWS VPC ID, GCP network name or Azure VNet name
+      schema:
+        type: string
+      explode: false
+      style: simple
+      required: true
+    get:
+      operationId: getCloudNetworkDetails
+      summary: Get a cloud network with its subnets, security groups and firewall
+        tags
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Reads an AWS VPC, GCP network
+        or Azure VNet with the identity of the YBA host, with its subnets, its security
+        groups (AWS security groups of the VPC, Azure NSGs of the VNet''s resource
+        group in the region of the VNet) and its firewall tags (GCP: the target tags
+        of the network''s firewall rules). The lists are read in parallel. Each list
+        holds at most 1000 items, with truncated set when there are more. When the
+        host identity may not read one list, or the cloud reports it missing, that
+        list is empty with an error, and the other lists are returned. Read-only.'
+      tags:
+      - Cloud Resources
+      parameters:
+      - name: region
+        in: query
+        description: 'Cloud region. Required for AWS. GCP and Azure: only subnets
+          in the region. Azure: the region of the NSGs, by default the region of the
+          VNet.'
+        schema:
+          type: string
+        required: false
+      - name: project
+        in: query
+        description: 'GCP only: project to query, for example the host project of
+          a Shared VPC. Defaults to the project of the YBA host.'
+        schema:
+          type: string
+        required: false
+      - name: subscription_id
+        in: query
+        description: 'Azure only: subscription to query. Defaults to the subscription
+          of the YBA host.'
+        schema:
+          type: string
+        required: false
+      - name: resource_group
+        in: query
+        description: 'Azure only: resource group of the VNet. Without it, the whole
+          subscription is searched for the VNet, up to 5000 VNets. The NSGs are always
+          those of the VNet''s resource group.'
+        schema:
+          type: string
+        required: false
+      responses:
+        '200':
+          $ref: '#/components/responses/CloudNetworkDetailsResp'
+        '400':
+          description: 'Invalid request: a required query parameter is missing or
+            a parameter does not apply to the cloud'
+        '401':
+          description: The request has no valid API or session token, cUUID is not
+            the caller's customer, or the caller's role has no create permission on
+            the customer (as for creating a provider)
+        '404':
+          description: The network does not exist, or the YBA host identity cannot
+            see it
+        '500':
+          description: Server error
+        '502':
+          description: The cloud API refused or failed to read the network, or failed
+            a list for a reason other than permission or not found, for example because
+            no identity is available or a call timed out
+      security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+      x-yba-api-audit:
+        noAudit: true
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: create
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
   /customers/{cUUID}/auto-yba-backups:
     parameters:
     - name: cUUID
@@ -3926,6 +4445,9 @@ paths:
           description: Invalid input
         '403':
           description: Resource is controlled by the Kubernetes operator
+        '404':
+          description: A provider in remove_provider_specs has no provider spec in
+            the cluster
         '409':
           description: Request conflicts with the current state of the universe
         '500':
@@ -5911,6 +6433,213 @@ components:
       in: header
       description: Session token returned by login
   schemas:
+    AeonIntegrationSpec:
+      title: AeonIntegrationSpec
+      description: 'AeonIntegrationSpec
+
+
+        What a user sets on an Aeon integration: a connection to a YugabyteDB Anywhere
+        integration in
+
+        YugabyteDB Aeon. Paste the service key YugabyteDB Aeon showed when the integration
+        or the key was
+
+        created; YugabyteDB Anywhere reads the account, project and integration from
+        it. Part of
+
+        AeonIntegration and AeonIntegrationReq.
+
+        '
+      type: object
+      required:
+      - name
+      - ybm_url
+      properties:
+        name:
+          description: Name of the integration, unique per customer.
+          type: string
+          example: aeon-prod
+          maxLength: 255
+        ybm_url:
+          description: URL of YugabyteDB Aeon.
+          type: string
+          example: https://cloud.yugabyte.com
+        ingest_url:
+          description: 'URL collectors push data to. Defaults to YugabyteDB Aeon''s
+            ingest endpoint, the host of
+
+            ybm_url with "ingest." in front, which is also what it reads back as.
+            Set it to reach
+
+            YugabyteDB Aeon some other way, such as through a private endpoint.
+
+            '
+          type: string
+          example: https://ingest.cloud.yugabyte.com
+        service_key:
+          description: 'The integration''s service key. Required on create. Omit it
+            on an edit to keep the stored key;
+
+            a new key must belong to the same integration. Never returned.
+
+            '
+          type: string
+          format: password
+          writeOnly: true
+    AeonIngestKeyInfo:
+      title: AeonIngestKeyInfo
+      description: 'AeonIngestKeyInfo
+
+
+        An integration key YugabyteDB Anywhere minted with the integration''s service
+        key, which its
+
+        collectors push data to YugabyteDB Aeon with. The key itself is never returned.
+        Part of
+
+        AeonIntegrationInfo.
+
+        '
+      type: object
+      properties:
+        id:
+          description: ID of the key in YugabyteDB Aeon.
+          type: string
+          format: uuid
+          readOnly: true
+        create_time:
+          description: When the key was created.
+          type: string
+          format: date-time
+          readOnly: true
+        expiry_time:
+          description: When YugabyteDB Aeon stops accepting the key.
+          type: string
+          format: date-time
+          readOnly: true
+        current:
+          description: 'Whether collectors are given this key. Any other key is being
+            replaced, and is revoked once
+
+            every collector has the current one.
+
+            '
+          type: boolean
+          readOnly: true
+    AeonIntegrationInfo:
+      title: AeonIntegrationInfo
+      description: 'AeonIntegrationInfo
+
+
+        System generated, read-only properties of an Aeon integration. Part of AeonIntegration.
+
+        '
+      type: object
+      required:
+      - uuid
+      properties:
+        uuid:
+          description: UUID of the integration in YugabyteDB Anywhere.
+          type: string
+          format: uuid
+          readOnly: true
+        customer_uuid:
+          description: UUID of the customer that owns the integration.
+          type: string
+          format: uuid
+          readOnly: true
+        ybm_account_id:
+          description: YugabyteDB Aeon account, read from the service key.
+          type: string
+          format: uuid
+          readOnly: true
+        ybm_project_id:
+          description: YugabyteDB Aeon project, read from the service key.
+          type: string
+          format: uuid
+          readOnly: true
+        ybm_integration_id:
+          description: The YugabyteDB Anywhere integration in YugabyteDB Aeon, read
+            from the service key.
+          type: string
+          format: uuid
+          readOnly: true
+        universe_uuids:
+          description: 'Universes registered in connected mode against this integration,
+            which send their Perf Advisor
+
+            data to YugabyteDB Aeon through it.
+
+            '
+          type: array
+          items:
+            type: string
+            format: uuid
+          readOnly: true
+        ingest_keys:
+          description: The integration keys YugabyteDB Anywhere holds, oldest first.
+          type: array
+          items:
+            $ref: '#/components/schemas/AeonIngestKeyInfo'
+          readOnly: true
+        state:
+          description: 'DELETING once it was deleted: its integration keys are revoked,
+            and YugabyteDB Anywhere
+
+            removes it from the Perf Advisor Collectors in the background, after which
+            it is gone.
+
+            '
+          type: string
+          enum:
+          - ACTIVE
+          - DELETING
+          readOnly: true
+        last_error:
+          description: 'Why the last background attempt to bring the integration up
+            to date failed: giving it to a
+
+            Perf Advisor Collector, revoking a replaced integration key, replacing
+            a key half way to
+
+            expiry, or removing a deleted integration from the collectors. Unset once
+            one succeeds.
+
+            '
+          type: string
+          readOnly: true
+        last_error_time:
+          description: When the failure in last_error first happened.
+          type: string
+          format: date-time
+          readOnly: true
+        create_time:
+          description: Creation time.
+          type: string
+          format: date-time
+          readOnly: true
+        update_time:
+          description: Time of the last change.
+          type: string
+          format: date-time
+          readOnly: true
+    AeonIntegration:
+      title: AeonIntegration
+      description: 'AeonIntegration
+
+
+        A connection to a YugabyteDB Anywhere integration in YugabyteDB Aeon. Part
+        of AeonIntegrationResp
+
+        and AeonIntegrationListResp.
+
+        '
+      type: object
+      properties:
+        spec:
+          $ref: '#/components/schemas/AeonIntegrationSpec'
+        info:
+          $ref: '#/components/schemas/AeonIntegrationInfo'
     ResourceDefinition:
       title: ResourceDefinition
       description: Resource definition containing the resource type and resource set.
@@ -7051,6 +7780,281 @@ components:
           type: string
           format: date-time
           readOnly: true
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    CloudNetwork:
+      title: CloudNetwork
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>CloudNetwork
+
+
+        An AWS VPC, a GCP network or an Azure VNet. Part of CloudNetworkList.
+
+        '
+      type: object
+      properties:
+        id:
+          description: 'The {networkId} of the network details call, and the ID to
+            use in a provider: AWS VPC ID, GCP network name, Azure VNet name'
+          type: string
+          readOnly: true
+        name:
+          description: 'Display name: the Name tag on AWS, the network name on GCP
+            and Azure'
+          type: string
+          readOnly: true
+        cidrs:
+          description: 'IPv4 CIDR blocks: the VPC CIDRs on AWS, the address spaces
+            on Azure. GCP: the IPv4 range of a legacy network; empty for any other
+            GCP network, whose ranges are on its subnets.'
+          type: array
+          items:
+            type: string
+          readOnly: true
+        region:
+          description: Region of the network. Absent for a GCP network, which is global.
+          type: string
+          readOnly: true
+        resource_group:
+          description: Azure only. Resource group of the VNet.
+          type: string
+          readOnly: true
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    CloudNetworkList:
+      title: CloudNetworkList
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>CloudNetworkList
+
+
+        A bounded list of cloud networks. Part of CloudNetworkListResp.
+
+        '
+      type: object
+      properties:
+        items:
+          description: The networks found, sorted by ID; Azure VNets by resource group,
+            then ID
+          type: array
+          items:
+            $ref: '#/components/schemas/CloudNetwork'
+          readOnly: true
+        truncated:
+          description: True when the cloud has more items than the 1000 returned
+          type: boolean
+          readOnly: true
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    CloudSubnet:
+      title: CloudSubnet
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>CloudSubnet
+
+
+        A subnet of a cloud network. Part of CloudSubnetList.
+
+        '
+      type: object
+      properties:
+        id:
+          description: 'The ID to use in a provider: AWS subnet ID, GCP and Azure
+            subnet name'
+          type: string
+          readOnly: true
+        name:
+          description: 'Display name: the Name tag on AWS, the subnet name on GCP
+            and Azure'
+          type: string
+          readOnly: true
+        region:
+          description: Region of the subnet
+          type: string
+          readOnly: true
+        zone:
+          description: AWS only. Availability zone of the subnet.
+          type: string
+          readOnly: true
+        cidr:
+          description: Primary IPv4 CIDR of the subnet
+          type: string
+          readOnly: true
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    CloudLookupErrorCode:
+      title: CloudLookupErrorCode
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Why a list of a cloud network
+        could not be read. Part of CloudLookupError.'
+      type: string
+      enum:
+      - permission_denied
+      - not_found
+      x-enum-varnames:
+      - CloudLookupPermissionDenied
+      - CloudLookupNotFound
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    CloudLookupError:
+      title: CloudLookupError
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>CloudLookupError
+
+
+        Why one list of a cloud network could not be read. Part of CloudSubnetList,
+        CloudSecurityGroupList and CloudFirewallTagList.
+
+        '
+      type: object
+      properties:
+        code:
+          description: 'permission_denied: the YBA host identity may not read this
+            resource type. not_found: the cloud reports the resource type or its scope
+            missing.'
+          $ref: '#/components/schemas/CloudLookupErrorCode'
+          readOnly: true
+        message:
+          description: The error message of the cloud API
+          type: string
+          readOnly: true
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    CloudSubnetList:
+      title: CloudSubnetList
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>CloudSubnetList
+
+
+        A bounded list of cloud subnets. Part of CloudNetworkDetails.
+
+        '
+      type: object
+      properties:
+        items:
+          description: The subnets found, sorted by ID; GCP subnets by region, then
+            ID
+          type: array
+          items:
+            $ref: '#/components/schemas/CloudSubnet'
+          readOnly: true
+        truncated:
+          description: True when the cloud has more items than the 1000 returned
+          type: boolean
+          readOnly: true
+        error:
+          description: 'Set when this list could not be read: the list is then empty.
+            The other lists of the network are still returned.'
+          $ref: '#/components/schemas/CloudLookupError'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    CloudSecurityGroup:
+      title: CloudSecurityGroup
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>CloudSecurityGroup
+
+
+        An AWS security group or an Azure NSG. Part of CloudSecurityGroupList.
+
+        '
+      type: object
+      properties:
+        id:
+          description: 'The ID to use in a provider: AWS security group ID, Azure
+            NSG name (an NSG of the VNet''s resource group)'
+          type: string
+          readOnly: true
+        name:
+          description: Name of the security group or NSG
+          type: string
+          readOnly: true
+        description:
+          description: AWS only. Description of the security group.
+          type: string
+          readOnly: true
+        region:
+          description: Region of the security group or NSG
+          type: string
+          readOnly: true
+        resource_group:
+          description: Azure only. Resource group of the NSG.
+          type: string
+          readOnly: true
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    CloudSecurityGroupList:
+      title: CloudSecurityGroupList
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>CloudSecurityGroupList
+
+
+        A bounded list of the AWS security groups of the VPC or the Azure NSGs in
+        the VNet''s resource group. Empty for GCP. Part of CloudNetworkDetails.
+
+        '
+      type: object
+      properties:
+        items:
+          description: The security groups found, sorted by ID
+          type: array
+          items:
+            $ref: '#/components/schemas/CloudSecurityGroup'
+          readOnly: true
+        truncated:
+          description: True when the cloud has more items than the 1000 returned
+          type: boolean
+          readOnly: true
+        error:
+          description: 'Set when this list could not be read: the list is then empty.
+            The other lists of the network are still returned.'
+          $ref: '#/components/schemas/CloudLookupError'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    CloudFirewallTagList:
+      title: CloudFirewallTagList
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>CloudFirewallTagList
+
+
+        The distinct target tags of the firewall rules of a GCP network. Part of CloudNetworkDetails.
+
+        '
+      type: object
+      properties:
+        items:
+          description: Target tags, sorted. Empty for AWS and Azure.
+          type: array
+          items:
+            type: string
+          readOnly: true
+        truncated:
+          description: True when there are more tags than the 1000 returned
+          type: boolean
+          readOnly: true
+        error:
+          description: 'Set when this list could not be read: the list is then empty.
+            The other lists of the network are still returned.'
+          $ref: '#/components/schemas/CloudLookupError'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    CloudNetworkDetails:
+      title: CloudNetworkDetails
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>CloudNetworkDetails
+
+
+        A cloud network with its subnets, security groups and firewall tags, read
+        with the identity of the YBA host. Part of CloudNetworkDetailsResp.
+
+        '
+      type: object
+      properties:
+        network:
+          $ref: '#/components/schemas/CloudNetwork'
+        subnets:
+          $ref: '#/components/schemas/CloudSubnetList'
+        security_groups:
+          $ref: '#/components/schemas/CloudSecurityGroupList'
+        firewall_tags:
+          $ref: '#/components/schemas/CloudFirewallTagList'
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
     ContinuousBackupInfo:
@@ -8695,7 +9699,7 @@ components:
           format: uuid
           readOnly: true
         universe_uuids:
-          description: Universes currently registered in online mode against this
+          description: Universes currently registered in connected mode against this
             endpoint.
           type: array
           items:
@@ -8789,7 +9793,7 @@ components:
         User specification for a Perf Advisor Endpoint - an external Perf Advisor
         that a universe
 
-        registered in online mode forwards its collected data to. All these properties
+        registered in connected mode forwards its collected data to. All these properties
         can be edited.
 
         '
@@ -8844,7 +9848,7 @@ components:
       description: 'PerfAdvisorEndpoint
 
 
-        An external Perf Advisor that a universe registered in online mode forwards
+        An external Perf Advisor that a universe registered in connected mode forwards
         its collected data to.
 
         '
@@ -11813,7 +12817,8 @@ components:
         log_retention_days:
           description: 'Number of days to keep gzipped YCQL audit log archives on
             the node. 0 or unset disables the dedicated audit-log retention pipeline
-            and keeps the default size-based tserver log purge behavior.
+            and keeps the default size-based tserver log purge behavior. VM universes
+            only: a new or changed value above 0 is rejected on a Kubernetes universe.
 
             '
           type: integer
@@ -11892,7 +12897,8 @@ components:
         log_retention_days:
           description: 'Number of days to keep extracted YSQL audit log archives on
             the node. 0 or unset disables the dedicated audit-log retention pipeline
-            and keeps the default size-based postgres log purge behavior.
+            and keeps the default size-based postgres log purge behavior. VM universes
+            only: a new or changed value above 0 is rejected on a Kubernetes universe.
 
             '
           type: integer
@@ -12123,12 +13129,15 @@ components:
           - 'OFF'
         scrape_config_targets:
           description: "Set of target types to include in scrape configuration. If\
-            \ not specified, all supported target types will be included.\nAllowed\
-            \ values are:\n  - MASTER_EXPORT: Master server metrics\n  - TSERVER_EXPORT:\
-            \ Tserver metrics\n  - YSQL_EXPORT: YSQL server metrics\n  - CQL_EXPORT:\
-            \ YCQL server metrics\n  - NODE_EXPORT: Node exporter metrics\n  - NODE_AGENT_EXPORT:\
-            \ Node agent metrics\n  - OTEL_EXPORT: OpenTelemetry collector internal\
-            \ metrics\n"
+            \ not specified, all supported target types will be included.\nOn Kubernetes\
+            \ universes, NODE_EXPORT scrapes the node_exporter sidecar of the pods\
+            \ that run it, and NODE_AGENT_EXPORT is not supported,\nso list the targets\
+            \ explicitly: leaving this field out includes NODE_AGENT_EXPORT and the\
+            \ request is rejected.\nAllowed values are:\n  - MASTER_EXPORT: Master\
+            \ server metrics\n  - TSERVER_EXPORT: Tserver metrics\n  - YSQL_EXPORT:\
+            \ YSQL server metrics\n  - CQL_EXPORT: YCQL server metrics\n  - NODE_EXPORT:\
+            \ Node exporter metrics\n  - NODE_AGENT_EXPORT: Node agent metrics\n \
+            \ - OTEL_EXPORT: OpenTelemetry collector internal metrics\n"
           type: array
           items:
             $ref: '#/components/schemas/ScrapeConfigTargetType'
@@ -14202,6 +15211,20 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ClusterPerProviderSpec'
+        remove_provider_specs:
+          description: '<b style="color:#FFA500">WARNING: This is a preview API in
+            YBA version 2026.2.0.0 that could change.</b></p>UUIDs of the cloud providers
+            whose provider specs to remove from this multi-provider cluster. The cluster
+            must have no nodes in a removed provider, and the edited placement must
+            not use any of its zones; at least one provider spec must remain. A provider
+            cannot be both removed and listed in provider_specs. A provider the cluster
+            has no spec for is answered with 404.'
+          type: array
+          items:
+            type: string
+            format: uuid
+          x-yba-api-since: 2026.2.0.0
+          x-yba-api-visibility: preview
         instance_tags:
           description: A map of strings representing a set of Tags and Values to apply
             on nodes in the aws/gcp/azu cloud. See https://docs.yugabyte.com/preview/yugabyte-platform/manage-deployments/instance-tags/.
@@ -15429,6 +16452,21 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ResizeUpdateOption'
+        has_resize_changes:
+          description: Whether the requested payload has resize changes. Kubernetes
+            resource spec updates are not counted here.
+          type: boolean
+          default: false
+        resize_restrictions:
+          description: 'Reasons why an in-place resize (SMART_RESIZE or SMART_RESIZE_NON_RESTART)
+            is not available for the proposed node settings.
+
+            Empty if no restriction was found.
+
+            '
+          type: array
+          items:
+            type: string
     VMImageClusterSpec:
       title: VMImageClusterSpec
       description: Information about the VM image for particular provider in particular
@@ -15529,6 +16567,20 @@ components:
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
   responses:
+    AeonIntegrationListResp:
+      description: List of Aeon integrations
+      content:
+        application/json:
+          schema:
+            type: array
+            items:
+              $ref: '#/components/schemas/AeonIntegration'
+    AeonIntegrationResp:
+      description: Aeon integration
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/AeonIntegration'
     AuthGroupToRolesMappingResp:
       description: OK
       content:
@@ -15585,6 +16637,23 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/Certificate'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    CloudNetworkListResp:
+      description: Networks that the YBA host identity can read
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/CloudNetworkList'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    CloudNetworkDetailsResp:
+      description: A cloud network with its subnets, security groups and firewall
+        tags
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/CloudNetworkDetails'
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
     ContinuousBackupResp:
@@ -15833,6 +16902,12 @@ components:
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
   requestBodies:
+    AeonIntegrationReq:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/AeonIntegrationSpec'
     AuthGroupToRolesMappingReq:
       required: true
       content:
