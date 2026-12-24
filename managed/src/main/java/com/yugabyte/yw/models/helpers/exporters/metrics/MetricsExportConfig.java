@@ -52,6 +52,19 @@ public class MetricsExportConfig {
   private Set<ScrapeConfigTargetType> scrapeConfigTargets =
       EnumSet.allOf(ScrapeConfigTargetType.class);
 
+  @ApiModelProperty(
+      value =
+          "Scrape YB master, tserver, YSQL and YCQL metrics with show_help. With true, YB sends"
+              + " metric type information, so the collector exports counters as monotonic sums."
+              + " Set false to keep YB's metric names on OTLP exports to Prometheus, which"
+              + " otherwise add a _total suffix to counters. Applies to every exporter on the"
+              + " universe; false is rejected while a Dynatrace exporter is configured. Null means"
+              + " true.",
+      accessMode = READ_WRITE,
+      required = false,
+      example = "true")
+  private Boolean showHelp = true;
+
   @NotNull
   @ApiModelProperty(
       value =
@@ -59,6 +72,16 @@ public class MetricsExportConfig {
               + " anywhere.",
       accessMode = READ_WRITE)
   private List<UniverseMetricsExporterConfig> universeMetricsExporterConfig;
+
+  // Null means true. Store it as true so that TelemetryConfig.diff doesn't see a change.
+  public void setShowHelp(Boolean showHelp) {
+    this.showHelp = showHelp == null || showHelp;
+  }
+
+  @JsonIgnore
+  public boolean isShowHelpEnabled() {
+    return !Boolean.FALSE.equals(showHelp);
+  }
 
   @JsonIgnore
   public boolean isExportActive() {

@@ -92,6 +92,7 @@ import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.apache.commons.io.FileUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -783,6 +784,27 @@ public class OtelCollectorConfigGeneratorTest extends FakeDBApplication {
     String result = generateConfig(null, null, metricsExportConfig);
 
     assertThat(result, containsString("export_type: master_export"));
+  }
+
+  // PLAT-24303: showHelp=false must reach every yugabyte target.
+  @Test
+  public void generateOtelColConfigMetricsShowHelpFalse() {
+    DataDogConfig config = new DataDogConfig();
+    config.setType(ProviderType.DATA_DOG);
+    config.setSite("ddsite");
+    config.setApiKey("apikey");
+    TelemetryProvider telemetryProvider =
+        createTelemetryProvider(new UUID(0, 0), "DataDog", ImmutableMap.of(), config);
+    MetricsExportConfig metricsExportConfig =
+        createMetricsExportConfig(
+            telemetryProvider.getUuid(), ImmutableMap.of(), 15, 10, MetricCollectionLevel.NORMAL);
+    metricsExportConfig.setShowHelp(false);
+
+    String result = generateConfig(null, null, metricsExportConfig);
+
+    // master, tserver, ysql and cql targets.
+    assertEquals(4, StringUtils.countMatches(result, "__param_show_help: 'false'"));
+    assertThat(result, not(containsString("__param_show_help: 'true'")));
   }
 
   private String generateConfig(
