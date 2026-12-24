@@ -9,7 +9,7 @@ paths:
 You are changing code that may add a GUC, change a GUC's check or assign hook,
 or set a GUC's value.  Hooks run on far more paths than `SET`: config
 reloads, parallel workers and Connection Manager's replay of a client's
-settings on another backend call both hooks, and `RESET`, `RESET ALL`,
+settings on another backend can call both hooks, and `RESET`, `RESET ALL`,
 `DISCARD ALL` and `ROLLBACK` call the assign hook alone, in orders the hooks
 don't control.
 
