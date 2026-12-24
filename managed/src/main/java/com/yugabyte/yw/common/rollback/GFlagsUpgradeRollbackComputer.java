@@ -11,6 +11,7 @@ import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.GFlagsValidation;
+import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.forms.GFlagsUpgradeParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
@@ -115,6 +116,13 @@ public class GFlagsUpgradeRollbackComputer implements TaskRollbackComputer {
     Cluster beforePrimary = before.getPrimaryCluster();
     rollbackParams.masterGFlags = copyOrEmpty(beforePrimary.userIntent.masterGFlags);
     rollbackParams.tserverGFlags = copyOrEmpty(beforePrimary.userIntent.tserverGFlags);
+    // An upgrade to specific gflags that failed after persisting them: the legacy maps are only
+    // read for a universe without any. RollbackGFlagsUpgrade drops these again once persisted.
+    if (beforePrimary.userIntent.specificGFlags == null
+        && universe.getUniverseDetails().getPrimaryCluster().userIntent.specificGFlags != null) {
+      rollbackParams.getPrimaryCluster().userIntent.specificGFlags =
+          SpecificGFlags.construct(rollbackParams.masterGFlags, rollbackParams.tserverGFlags);
+    }
     if (rollbackParams.upgradeOption == UpgradeOption.NON_RESTART_UPGRADE) {
       requireAddedFlagsRemovableInMemory(universe, before, target);
     }

@@ -86,6 +86,7 @@ public class RollbackGFlagsUpgrade extends GFlagsUpgrade {
    * cluster consistency check needs a master leader, which a bad flag may have left the masters
    * without, so it is skipped then; this rollback is what restarts them. That helps a NON_ROLLING
    * rollback only: a rolling one still runs the per-node availability checks, which need a leader.
+   * The disk space check stays: a process may not start again on a full disk.
    */
   @Override
   protected void createPrecheckTasks(Universe universe) {
@@ -103,6 +104,7 @@ public class RollbackGFlagsUpgrade extends GFlagsUpgrade {
     }
     MastersAndTservers nodes = getNodesToBeRestarted();
     if (!nodes.isEmpty()) {
+      createCheckNodeDataDirDiskSpaceTasks(nodes.getAllNodes());
       createCheckNodeCommandExecutionTasks(nodes.getAllNodes());
     }
   }
@@ -193,14 +195,25 @@ public class RollbackGFlagsUpgrade extends GFlagsUpgrade {
 
   /**
    * Persisting the flags syncs intent fields such as enableYSQL from them, but never resets one
-   * whose flag the rollback removes, so restore those fields from {@code before}.
+   * whose flag the rollback removes, so restore those fields from {@code before}. Restore the flags
+   * fields too, for a universe that the failed upgrade moved from the legacy maps to specific
+   * gflags.
    */
   @Override
   protected void createPostPersistTasks(Universe universe) {
     UniverseDefinitionTaskParams before =
         requireRollbackableCheckpoint(universe).getBeforeUniverseDetails();
     createUpdateUniverseFieldsTask(
-            u -> restoreSyncedIntentFields(before, u.getUniverseDetails().clusters))
+            u -> {
+              List<Cluster> clusters = u.getUniverseDetails().clusters;
+              restoreSyncedIntentFields(before, clusters);
+              for (Cluster cluster : clusters) {
+                Cluster beforeCluster = before.getClusterByUuid(cluster.uuid);
+                if (beforeCluster != null) {
+                  copyGFlags(beforeCluster, cluster);
+                }
+              }
+            })
         .setSubTaskGroupType(getTaskSubGroupType());
     // A process the failed run left stopped is restarted, since its in-memory flags can't be read.
     // A node it left mid-update with every process already on "before" only needs its state back.

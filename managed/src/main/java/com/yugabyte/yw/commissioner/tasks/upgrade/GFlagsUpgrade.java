@@ -380,25 +380,26 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
     taskParams().verifyPreviewGFlagsSettings(universe);
 
     if (!isSkipPrechecks()) {
-      doInPrecheckSubTaskGroup(
-          "CheckNodeDataDirDiskSpace",
-          subTaskGroup -> {
-            mastersAndTservers.getAllNodes().stream()
-                .forEach(
-                    node -> {
-                      CheckNodeDataDirDiskSpace.Params params =
-                          new CheckNodeDataDirDiskSpace.Params();
-                      params.setUniverseUUID(taskParams().getUniverseUUID());
-                      params.nodeName = node.nodeName;
-                      CheckNodeDataDirDiskSpace checkNodeDataDirDiskSpace =
-                          createTask(CheckNodeDataDirDiskSpace.class);
-                      checkNodeDataDirDiskSpace.initialize(params);
-                      subTaskGroup.addSubTask(checkNodeDataDirDiskSpace);
-                    });
-          });
+      createCheckNodeDataDirDiskSpaceTasks(mastersAndTservers.getAllNodes());
     }
 
     addBasicPrecheckTasks();
+  }
+
+  protected void createCheckNodeDataDirDiskSpaceTasks(Collection<NodeDetails> nodes) {
+    doInPrecheckSubTaskGroup(
+        "CheckNodeDataDirDiskSpace",
+        subTaskGroup -> {
+          for (NodeDetails node : nodes) {
+            CheckNodeDataDirDiskSpace.Params params = new CheckNodeDataDirDiskSpace.Params();
+            params.setUniverseUUID(taskParams().getUniverseUUID());
+            params.nodeName = node.nodeName;
+            CheckNodeDataDirDiskSpace checkNodeDataDirDiskSpace =
+                createTask(CheckNodeDataDirDiskSpace.class);
+            checkNodeDataDirDiskSpace.initialize(params);
+            subTaskGroup.addSubTask(checkNodeDataDirDiskSpace);
+          }
+        });
   }
 
   @Override

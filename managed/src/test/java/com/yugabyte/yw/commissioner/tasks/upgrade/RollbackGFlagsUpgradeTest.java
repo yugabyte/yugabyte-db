@@ -45,6 +45,7 @@ import com.yugabyte.yw.common.rollback.GFlagsUpgradeRollbackComputer;
 import com.yugabyte.yw.common.rollback.RollbackContext;
 import com.yugabyte.yw.common.rollback.RollbackSubmission;
 import com.yugabyte.yw.forms.GFlagsUpgradeParams;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeOption;
 import com.yugabyte.yw.models.CustomerTask;
@@ -233,6 +234,7 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
 
     TaskInfo rollback = submitRollback(compute(failed));
     assertEquals(Success, rollback.getTaskState());
+    assertTrue(countSubTasks(rollback, TaskType.CheckNodeDataDirDiskSpace) > 0);
     assertEquals(Map.of("master-flag", "m0"), primaryIntent().masterGFlags);
     assertEquals(Map.of("tserver-flag", "t0"), primaryIntent().tserverGFlags);
     assertRolledBack();
@@ -843,6 +845,53 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
   }
 
   @Test
+  public void testRollbackAfterPersistRestoresLegacyGFlagsOfAnUpgradeToSpecificOnes() {
+    UUID readReplica = addReadReplica();
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        u -> {
+          for (Cluster cluster : u.getUniverseDetails().clusters) {
+            cluster.userIntent.specificGFlags = null;
+            cluster.userIntent.masterGFlags = new HashMap<>(Map.of("master-flag", "m0"));
+            cluster.userIntent.tserverGFlags = new HashMap<>(Map.of("tserver-flag", "t0"));
+          }
+        });
+    GFlagsUpgradeParams params = paramsWithPrimaryFlags(TARGET_FLAGS);
+    params.getClusterByUuid(readReplica).userIntent.specificGFlags =
+        SpecificGFlags.constructInherited();
+    TaskInfo failed = failUpgrade(params, 6);
+    // As if it had failed after UpdateAndPersistGFlags.
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        u -> {
+          for (Cluster cluster : u.getUniverseDetails().clusters) {
+            cluster.userIntent.specificGFlags =
+                params.getClusterByUuid(cluster.uuid).userIntent.specificGFlags;
+            cluster.userIntent.masterGFlags = TARGET_FLAGS.getGFlags(null, ServerType.MASTER);
+            cluster.userIntent.tserverGFlags = TARGET_FLAGS.getGFlags(null, ServerType.TSERVER);
+          }
+        });
+
+    TaskInfo rollback = submitRollback(compute(failed));
+    assertEquals(Success, rollback.getTaskState());
+    List<TaskInfo> confs = gflagConfSubtasks(rollback);
+    assertFalse(confs.isEmpty());
+    for (TaskInfo conf : confs) {
+      if (processType(conf) == ServerType.MASTER) {
+        assertEquals("m0", gflags(conf).get("master-flag"));
+      } else {
+        assertEquals("t0", gflags(conf).get("tserver-flag"));
+      }
+    }
+    for (Cluster cluster : universe().getUniverseDetails().clusters) {
+      assertNull(cluster.userIntent.specificGFlags);
+      assertEquals(Map.of("master-flag", "m0"), cluster.userIntent.masterGFlags);
+      assertEquals(Map.of("tserver-flag", "t0"), cluster.userIntent.tserverGFlags);
+    }
+    assertRolledBack();
+  }
+
+  @Test
   public void testRollbackSkipsPrechecksWhenTheFailedUpgradeDid() {
     setPrimaryFlags(BEFORE_FLAGS);
     GFlagsUpgradeParams params = paramsWithPrimaryFlags(TARGET_FLAGS);
@@ -854,6 +903,7 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     TaskInfo rollback = submitRollback(submission);
     assertEquals(Success, rollback.getTaskState());
     assertEquals(0, countSubTasks(rollback, TaskType.CheckForClusterServers));
+    assertEquals(0, countSubTasks(rollback, TaskType.CheckNodeDataDirDiskSpace));
     assertEquals(0, countSubTasks(rollback, TaskType.CheckNodeCommandExecution));
     assertRolledBack();
   }
