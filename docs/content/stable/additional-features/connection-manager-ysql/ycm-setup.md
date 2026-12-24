@@ -293,7 +293,7 @@ pgaudit behaves differently from PostgreSQL in the following ways:
 
     STATEMENT_ID still groups the audit lines of a single statement. A statement always runs on one backend, so STATEMENT_ID together with the backend's `%c` (session ID) escape of `log_line_prefix` identifies the statement, and SUBSTATEMENT_ID numbers its substatements as in PostgreSQL.
 
-    Don't use STATEMENT_ID, `%p` (process ID), or `%c` to group audit lines by client session, because they identify the backend, not the client session. Instead, have each client set a distinct `application_name` and add `%a` to `log_line_prefix`, or combine `%u` (user) and `%d` (database) with the statement text and timestamp. The `%h` and `%r` (client host) escapes show the address of YSQL Connection Manager, not of the client.
+    Don't use STATEMENT_ID, `%p` (process ID), or `%c` to group audit lines by client session, because they identify the backend, not the client session. Instead, have each client set a distinct `application_name` and add `%a` to `log_line_prefix`, or combine `%u` (user) and `%d` (database) with the statement text and timestamp. The `%h` and `%r` (client host) escapes show the address of YSQL Connection Manager, not of the client. {{<issue 38087>}}
 
 ## Limitations
 
