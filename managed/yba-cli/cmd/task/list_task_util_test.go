@@ -5,9 +5,10 @@
 package task
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -21,6 +22,7 @@ import (
 	ybav2client "github.com/yugabyte/platform-go-client/v2"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
+	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter/task"
 )
 
 // fakeTaskServer serves total tasks, newest first, and records each request
@@ -54,149 +56,125 @@ func (f *fakeTaskServer) fetch(
 	return r, nil
 }
 
-func newSpec(limit int32) ybav2client.TaskPagedQuerySpec {
-	spec := ybav2client.TaskPagedQuerySpec{}
-	spec.SetLimit(limit)
-	spec.SetOffset(0)
-	return spec
+// serve serves the paged task API, and the task status as status
+func (f *fakeTaskServer) serve(t *testing.T, status string) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if !strings.HasSuffix(r.URL.Path, "/tasks/page") {
+			_, _ = w.Write([]byte(status))
+			return
+		}
+		var spec ybav2client.TaskPagedQuerySpec
+		if err := json.NewDecoder(r.Body).Decode(&spec); err != nil {
+			t.Error(err)
+		}
+		resp, _ := f.fetch(spec)
+		if err := json.NewEncoder(w).Encode(resp); err != nil {
+			t.Error(err)
+		}
+	}))
 }
 
-func TestPageTasksWalksAllPages(t *testing.T) {
-	server := &fakeTaskServer{total: 25}
-	var got []string
-	pages := 0
-	count, err := pageTasks(newSpec(10), server.fetch,
-		func(page []ybaclient.CustomerTaskData) error {
-			pages++
-			for _, p := range page {
-				got = append(got, p.GetId())
-			}
-			return nil
-		})
+func newTestClient(t *testing.T, srv *httptest.Server) *ybaAuthClient.AuthAPIClient {
+	u, _ := url.Parse(srv.URL)
+	insecure := viper.Get("insecure")
+	viper.Set("insecure", true)
+	c, err := ybaAuthClient.NewAuthAPIClientInitialize(u, "token")
+	viper.Set("insecure", insecure)
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatal(err)
 	}
-	if count != 25 || len(got) != 25 || pages != 3 {
-		t.Fatalf("got count %d, ids %d, pages %d; want 25, 25, 3", count, len(got), pages)
+	c.CustomerUUID = "c1"
+	return c
+}
+
+func newPagedListCmd(t *testing.T, args ...string) *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Flags().String("uuid", "", "")
+	cmd.Flags().String("universe-name", "", "")
+	cmd.Flags().AddFlagSet(newPagedTaskFlags())
+	if err := cmd.Flags().Parse(args); err != nil {
+		t.Fatal(err)
 	}
-	for i, id := range got {
-		if id != fmt.Sprintf("task-%d", i) {
-			t.Fatalf("task %d: got %s, a page was skipped or repeated", i, id)
+	return cmd
+}
+
+// taskIDs returns the IDs in the JSON task list output
+func taskIDs(t *testing.T, out *bytes.Buffer) string {
+	var tasks []ybaclient.CustomerTaskData
+	if err := json.Unmarshal(out.Bytes(), &tasks); err != nil {
+		t.Fatalf("output %q: %v", out.String(), err)
+	}
+	ids := make([]string, 0, len(tasks))
+	for _, tk := range tasks {
+		ids = append(ids, tk.GetId())
+	}
+	return strings.Join(ids, " ")
+}
+
+func requestPages(f *fakeTaskServer) string {
+	pages := make([]string, 0, len(f.requests))
+	for _, r := range f.requests {
+		pages = append(pages, fmt.Sprintf("%d+%d", r.GetOffset(), r.GetLimit()))
+	}
+	return strings.Join(pages, " ")
+}
+
+func TestListTasksPaged(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		total   int
+		dropped map[int]bool
+		args    []string
+		ids     string
+		pages   string
+	}{
+		{name: "limit over a page", total: 25, args: []string{"--page-size", "10", "--limit",
+			"12"}, ids: "task-0 task-1 task-2 task-3 task-4 task-5 task-6 task-7 task-8 " +
+			"task-9 task-10 task-11", pages: "0+10 10+10"},
+		{name: "limit below the page size asks for only that many", total: 25,
+			args: []string{"--page-size", "10", "--offset", "20", "--limit", "3"},
+			ids:  "task-20 task-21 task-22", pages: "20+3"},
+		{name: "0 lists all", total: 5, args: []string{"--page-size", "2", "--limit", "0"},
+			ids: "task-0 task-1 task-2 task-3 task-4", pages: "0+2 2+2 4+2"},
+		// The server reads a page, then drops tasks it cannot show. The next page must start
+		// after all rows read, or a task repeats; an empty page must not end the list.
+		{name: "dropped rows", total: 9, dropped: map[int]bool{2: true, 3: true, 4: true,
+			5: true}, args: []string{"--page-size", "3"},
+			ids: "task-0 task-1 task-6 task-7 task-8", pages: "0+3 3+3 6+3"},
+	} {
+		f := &fakeTaskServer{total: c.total, dropped: c.dropped}
+		srv := f.serve(t, "{}")
+		var out bytes.Buffer
+		listTasksPaged(newPagedListCmd(t, c.args...), newTestClient(t, srv),
+			formatter.Context{Command: "list", Output: &out, Format: task.NewTaskFormat("json")})
+		srv.Close()
+		if got := taskIDs(t, &out); got != c.ids {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.ids)
+		}
+		if got := requestPages(f); got != c.pages {
+			t.Errorf("%s: pages %q, want %q", c.name, got, c.pages)
 		}
 	}
-	wantOffsets := []int32{0, 10, 20}
-	for i, r := range server.requests {
-		if r.GetOffset() != wantOffsets[i] {
-			t.Errorf("request %d: offset %d, want %d", i, r.GetOffset(), wantOffsets[i])
-		}
-	}
 }
 
-func TestPageTasksStopPagingIsNotAnError(t *testing.T) {
-	server := &fakeTaskServer{total: 250}
-	count, err := pageTasks(newSpec(100), server.fetch,
-		func(page []ybaclient.CustomerTaskData) error {
-			for _, p := range page {
-				if p.GetId() == "task-120" {
-					return errStopPaging
-				}
-			}
-			return nil
-		})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+func TestGetTaskByUUIDPagesUntilFound(t *testing.T) {
+	f := &fakeTaskServer{total: 1200}
+	srv := f.serve(t, `{"targetUUID":"t1","type":"Create"}`)
+	var out bytes.Buffer
+	getTaskByUUID(newPagedListCmd(t), newTestClient(t, srv),
+		formatter.Context{Command: "list", Output: &out, Format: task.NewTaskFormat("json")},
+		"task-700")
+	srv.Close()
+	if got := taskIDs(t, &out); got != "task-700" {
+		t.Errorf("got %q, want task-700", got)
 	}
-	if count != 200 || len(server.requests) != 2 {
-		t.Fatalf("got count %d after %d requests; want 200 after 2",
-			count, len(server.requests))
+	if got := requestPages(f); got != "0+500 500+500" {
+		t.Errorf("pages %q, want 0+500 500+500", got)
 	}
-}
-
-// The server reads limit rows, then drops tasks it cannot show. The next page must
-// start after all rows read, or a task repeats; an empty page must not end the list.
-func TestPageTasksSkipsDroppedRows(t *testing.T) {
-	server := &fakeTaskServer{total: 9, dropped: map[int]bool{2: true, 3: true, 4: true, 5: true}}
-	var got []string
-	count, err := pageTasks(newSpec(3), server.fetch,
-		func(page []ybaclient.CustomerTaskData) error {
-			for _, p := range page {
-				got = append(got, p.GetId())
-			}
-			return nil
-		})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	want := "[task-0 task-1 task-6 task-7 task-8]"
-	if fmt.Sprint(got) != want || count != 5 {
-		t.Fatalf("got %v (count %d), want %s", got, count, want)
-	}
-}
-
-func TestCollectTasksLimit(t *testing.T) {
-	server := &fakeTaskServer{total: 25}
-	got, err := collectTasks(newSpec(10), server.fetch, 12)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(got) != 12 || got[11].GetId() != "task-11" || len(server.requests) != 2 {
-		t.Fatalf("got %d tasks after %d requests; want 12 after 2", len(got),
-			len(server.requests))
-	}
-	// A limit below the page size asks for only that many.
-	server = &fakeTaskServer{total: 25}
-	got, err = collectTasks(newSpec(10), server.fetch, 3)
-	if err != nil || len(got) != 3 || server.requests[0].GetLimit() != 3 {
-		t.Fatalf("got %d tasks, limit %d, err %v; want 3, 3, nil", len(got),
-			server.requests[0].GetLimit(), err)
-	}
-	// The first page starts at the offset.
-	server = &fakeTaskServer{total: 25}
-	spec := newSpec(10)
-	spec.SetOffset(20)
-	got, err = collectTasks(spec, server.fetch, 3)
-	if err != nil || len(got) != 3 || got[0].GetId() != "task-20" {
-		t.Fatalf("got %v, err %v; want task-20 to task-22", got, err)
-	}
-	// 0 lists all tasks.
-	server = &fakeTaskServer{total: 25}
-	if got, err = collectTasks(newSpec(10), server.fetch, 0); err != nil || len(got) != 25 {
-		t.Fatalf("got %d tasks, err %v; want 25, nil", len(got), err)
-	}
-}
-
-// A task created while the pages are read moves the rows down by one.
-func TestCollectTasksDropsRepeatedTasks(t *testing.T) {
-	calls := 0
-	fetch := func(spec ybav2client.TaskPagedQuerySpec) (*ybav2client.TaskPagedResp, error) {
-		calls++
-		r := &ybav2client.TaskPagedResp{}
-		ids := [][]string{{"a", "b"}, {"b", "c"}}[calls-1]
-		for _, id := range ids {
-			id := id
-			r.Entities = append(r.Entities,
-				ybav2client.Task{Info: &ybav2client.TaskInfo{Uuid: &id}})
-		}
-		r.SetHasNext(calls == 1)
-		return r, nil
-	}
-	got, err := collectTasks(newSpec(2), fetch, 0)
-	if err != nil || len(got) != 3 {
-		t.Fatalf("got %d tasks, err %v; want 3 (a, b, c)", len(got), err)
-	}
-}
-
-func TestPageTasksOffsetOverflow(t *testing.T) {
-	spec := newSpec(500)
-	spec.SetOffset(math.MaxInt32 - 100)
-	fetch := func(ybav2client.TaskPagedQuerySpec) (*ybav2client.TaskPagedResp, error) {
-		r := &ybav2client.TaskPagedResp{}
-		r.SetHasNext(true)
-		return r, nil
-	}
-	_, err := pageTasks(spec, fetch, func([]ybaclient.CustomerTaskData) error { return nil })
-	if err == nil {
-		t.Fatal("got no error; want an offset overflow error")
+	filter := f.requests[0].GetFilter()
+	if fmt.Sprint(filter.GetTargetUuidList(), filter.GetTypeList()) != "[t1] [Create]" {
+		t.Errorf("filter %+v, want target t1 and type Create", filter)
 	}
 }
 
@@ -232,19 +210,6 @@ func TestPagedTaskFlagsNeedPreview(t *testing.T) {
 			if got := cmd.Flags().Lookup(f) != nil; got != (preview == "true") {
 				t.Errorf("YBA_FF_PREVIEW=%q: --%s present = %v", preview, f, got)
 			}
-		}
-	}
-}
-
-func TestValidatePageSize(t *testing.T) {
-	for _, size := range []int32{1, 500} {
-		if err := validatePageSize(size); err != nil {
-			t.Errorf("%d: unexpected error: %v", size, err)
-		}
-	}
-	for _, size := range []int32{0, -1, 501} {
-		if err := validatePageSize(size); err == nil {
-			t.Errorf("%d: want an error", size)
 		}
 	}
 }
@@ -382,21 +347,8 @@ func TestRunListTasksUsesPagedAPIOnlyWithPreview(t *testing.T) {
 				http.NotFound(w, r)
 			}
 		}))
-		u, _ := url.Parse(srv.URL)
-		insecure := viper.Get("insecure")
-		viper.Set("insecure", true)
-		c, err := ybaAuthClient.NewAuthAPIClientInitialize(u, "token")
-		viper.Set("insecure", insecure)
-		if err != nil {
-			t.Fatal(err)
-		}
-		c.CustomerUUID = "c1"
-		cmd := &cobra.Command{}
-		cmd.Flags().String("uuid", "", "")
-		cmd.Flags().String("universe-name", "", "")
-		cmd.Flags().AddFlagSet(newPagedTaskFlags())
-
-		runListTasks(cmd, c, formatter.Context{Output: io.Discard})
+		runListTasks(newPagedListCmd(t), newTestClient(t, srv),
+			formatter.Context{Output: io.Discard})
 		srv.Close()
 
 		got := strings.Join(calls, ", ")

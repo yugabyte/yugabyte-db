@@ -14,8 +14,10 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.nullable;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -35,6 +37,7 @@ import com.yugabyte.yw.common.PlatformGuiceApplicationBaseTest;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.SoftwareUpgradeHelper;
 import com.yugabyte.yw.common.TestHelper;
+import com.yugabyte.yw.common.XClusterGlobalObjectsPrecheck;
 import com.yugabyte.yw.common.XClusterUniverseService;
 import com.yugabyte.yw.common.XClusterUtil;
 import com.yugabyte.yw.common.audit.AuditService;
@@ -122,6 +125,8 @@ public class DrConfigControllerTest extends PlatformGuiceApplicationBaseTest {
   private final AutoFlagUtil mockAutoFlagUtil = mock(AutoFlagUtil.class);
   private final SoftwareUpgradeHelper mockSoftwareUpgradeHelper = mock(SoftwareUpgradeHelper.class);
   private final XClusterScheduler mockXClusterScheduler = mock(XClusterScheduler.class);
+  private final XClusterGlobalObjectsPrecheck mockXClusterGlobalObjectsPrecheck =
+      mock(XClusterGlobalObjectsPrecheck.class);
   private final YBClientApi mockYBClient = mock(YBClientApi.class);
   private final AuditService auditService = spy(new AuditService());
 
@@ -222,6 +227,8 @@ public class DrConfigControllerTest extends PlatformGuiceApplicationBaseTest {
         .overrides(bind(XClusterUniverseService.class).toInstance(mockXClusterUniverseService))
         .overrides(bind(YBClientService.class).toInstance(mockYBClientService))
         .overrides(bind(XClusterScheduler.class).toInstance(mockXClusterScheduler))
+        .overrides(
+            bind(XClusterGlobalObjectsPrecheck.class).toInstance(mockXClusterGlobalObjectsPrecheck))
         .overrides(bind(AuditService.class).toInstance(auditService))
         .overrides(bind(SoftwareUpgradeHelper.class).toInstance(mockSoftwareUpgradeHelper))
         .build();
@@ -1187,6 +1194,90 @@ public class DrConfigControllerTest extends PlatformGuiceApplicationBaseTest {
     assertEquals(1, drConfig.getXClusterConfigs().size());
   }
 
+  private DrConfig createReplicatingDbScopedDrConfig(boolean automaticDdlMode) {
+    DrConfig drConfig =
+        DrConfig.create(
+            "test",
+            sourceUniverse.getUniverseUUID(),
+            targetUniverse.getUniverseUUID(),
+            new BootstrapBackupParams(),
+            new PitrParams(),
+            Set.of("sourceNamespace"),
+            automaticDdlMode);
+    drConfig.setState(State.Replicating);
+    drConfig.update();
+    return drConfig;
+  }
+
+  private Result replaceReplica(DrConfig drConfig, Universe newReplica) {
+    DrConfigReplaceReplicaForm form = new DrConfigReplaceReplicaForm();
+    form.primaryUniverseUuid = sourceUniverse.getUniverseUUID();
+    form.drReplicaUniverseUuid = newReplica.getUniverseUUID();
+    return doRequestWithAuthTokenAndBody(
+        "POST",
+        String.format(
+            "/api/customers/%s/dr_configs/%s/replace_replica",
+            defaultCustomer.getUuid(), drConfig.getUuid()),
+        authToken,
+        Json.toJson(form));
+  }
+
+  private static Universe universeWithUuid(Universe universe) {
+    return argThat(u -> u != null && universe.getUniverseUUID().equals(u.getUniverseUUID()));
+  }
+
+  @Test
+  // Replacing the replica of an automatic mode config verifies the global objects of the primary
+  // against the new replica, not against the current one.
+  public void testAutomaticModeReplicaReplacementVerifiesGlobalObjects() {
+    Universe newReplica = createUniverse("new replication target");
+    DrConfig drConfig = createReplicatingDbScopedDrConfig(true /* automaticDdlMode */);
+    UUID taskUUID = buildTaskInfo(null, TaskType.EditDrConfig);
+    when(mockCommissioner.submit(any(), any())).thenReturn(taskUUID);
+
+    assertOk(replaceReplica(drConfig, newReplica));
+
+    verify(mockXClusterGlobalObjectsPrecheck)
+        .verifyGlobalObjectsExistOnTarget(
+            universeWithUuid(sourceUniverse), universeWithUuid(newReplica));
+    verify(mockCommissioner).submit(eq(TaskType.EditDrConfig), any());
+  }
+
+  @Test
+  // The task drops the working replication before it sets up the new one, so a new replica that
+  // lacks global objects must be rejected before the task is submitted and before the DR config
+  // is changed.
+  public void testAutomaticModeReplicaReplacementWithMissingGlobalObjects() {
+    Universe newReplica = createUniverse("new replication target");
+    DrConfig drConfig = createReplicatingDbScopedDrConfig(true /* automaticDdlMode */);
+    String error = "roles [app_owner] are missing on the target universe";
+    doThrow(new PlatformServiceException(Http.Status.BAD_REQUEST, error))
+        .when(mockXClusterGlobalObjectsPrecheck)
+        .verifyGlobalObjectsExistOnTarget(any(), any());
+
+    Result result = assertPlatformException(() -> replaceReplica(drConfig, newReplica));
+
+    assertBadRequest(result, error);
+    verify(mockCommissioner, never()).submit(any(), any());
+    drConfig.refresh();
+    assertEquals(1, drConfig.getXClusterConfigs().size());
+    assertEquals(State.Replicating, drConfig.getState());
+  }
+
+  @Test
+  // Semi-automatic mode does not replay DDLs on the replica, so global objects are not verified.
+  public void testSemiAutomaticModeReplicaReplacementSkipsGlobalObjectsCheck() {
+    Universe newReplica = createUniverse("new replication target");
+    DrConfig drConfig = createReplicatingDbScopedDrConfig(false /* automaticDdlMode */);
+    UUID taskUUID = buildTaskInfo(null, TaskType.EditDrConfig);
+    when(mockCommissioner.submit(any(), any())).thenReturn(taskUUID);
+
+    assertOk(replaceReplica(drConfig, newReplica));
+
+    verify(mockXClusterGlobalObjectsPrecheck, never())
+        .verifyGlobalObjectsExistOnTarget(any(), any());
+  }
+
   @Test
   public void testDbScopedReplicaReplacementWhenUpgradeIsInProgress() {
     targetUniverse =
@@ -1410,6 +1501,9 @@ public class DrConfigControllerTest extends PlatformGuiceApplicationBaseTest {
     XClusterConfig xClusterConfig = drConfig.getActiveXClusterConfig();
     assertEquals(ConfigType.Db, xClusterConfig.getType());
     assertTrue(xClusterConfig.isAutomaticDdlMode());
+    verify(mockXClusterGlobalObjectsPrecheck)
+        .verifyGlobalObjectsExistOnTarget(
+            universeWithUuid(sourceUniverse), universeWithUuid(targetUniverse));
     assertTrue(
         XClusterUtil.isMatviewReplicationSupported(
             true /* automaticDdlMode */, sourceUniverse, targetUniverse));
@@ -1493,6 +1587,58 @@ public class DrConfigControllerTest extends PlatformGuiceApplicationBaseTest {
     assertEquals(ConfigType.Db, xClusterConfig.getType());
     assertFalse(xClusterConfig.isAutomaticDdlMode());
     assertFalse(XClusterUtil.isMatviewReplicationSupported(xClusterConfig));
+    // Semi-automatic mode does not replay DDLs on the replica, so global objects are not verified.
+    verify(mockXClusterGlobalObjectsPrecheck, never())
+        .verifyGlobalObjectsExistOnTarget(any(), any());
+  }
+
+  @Test
+  // Automatic mode with global objects missing on the replica: the request is rejected with the
+  // reason, and neither a DR config nor a task is created.
+  public void testCreateAutomaticModeWithMissingGlobalObjects() throws Exception {
+    enableAutomaticDdlMode("2.29.0.0-b399");
+    DrConfigCreateForm data = createDefaultCreateForm("automaticDR", namespaceIds);
+    String error = "roles [app_owner] are missing on the target universe";
+    doThrow(new PlatformServiceException(Http.Status.BAD_REQUEST, error))
+        .when(mockXClusterGlobalObjectsPrecheck)
+        .verifyGlobalObjectsExistOnTarget(any(), any());
+
+    Result result =
+        assertPlatformException(
+            () ->
+                doRequestWithAuthTokenAndBody(
+                    "POST",
+                    "/api/customers/" + defaultCustomer.getUuid() + "/dr_configs",
+                    authToken,
+                    Json.toJson(data)));
+
+    assertBadRequest(result, error);
+    verify(mockCommissioner, never()).submit(any(), any());
+    assertTrue(
+        DrConfig.getBetweenUniverses(
+                sourceUniverse.getUniverseUUID(), targetUniverse.getUniverseUUID())
+            .isEmpty());
+  }
+
+  @Test
+  // A dry run reports the same failure as the real request.
+  public void testCreateAutomaticModeDryRunVerifiesGlobalObjects() throws Exception {
+    enableAutomaticDdlMode("2.29.0.0-b399");
+    DrConfigCreateForm data = createDefaultCreateForm("automaticDR", namespaceIds);
+    data.dryRun = true;
+
+    // The helper is called directly: the endpoint does not write the audit entry that the test
+    // application requires for a dry run.
+    DrConfigHelper.DrConfigTaskResult result =
+        app.injector()
+            .instanceOf(DrConfigHelper.class)
+            .createDrConfigTask(defaultCustomer.getUuid(), data);
+
+    assertNotNull(result.message());
+    verify(mockXClusterGlobalObjectsPrecheck)
+        .verifyGlobalObjectsExistOnTarget(
+            universeWithUuid(sourceUniverse), universeWithUuid(targetUniverse));
+    verify(mockCommissioner, never()).submit(any(), any());
   }
 
   @Test

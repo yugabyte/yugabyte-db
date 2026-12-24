@@ -204,7 +204,7 @@ public class CrossCloudFederationValidatorTest extends FakeDBApplication {
   public void testOciProviderRejectsWhatItsNodesCannotUse() {
     CrossCloudFederationTarget gcs = target(CloudType.gcp, AUDIENCE, null);
     assertOciRejects(
-        "aws on a provider for cloud oci. Supported: [gcp]",
+        "aws on a provider for cloud oci. Supported: [gcp, oci]",
         DOMAIN_URL,
         target(CloudType.aws, AUDIENCE, ROLE_ARN));
     assertOciRejects("no OCI identity domain URL is set", null, gcs);
