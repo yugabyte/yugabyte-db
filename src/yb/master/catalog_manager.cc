@@ -2359,6 +2359,9 @@ Status CatalogManager::InitSysCatalogAsync() {
       // We found a tombstone. Either a previous remote bootstrap failed or this
       // replica's WAL position is no longer available. In either case (re-)try the
       // remote bootstrap.
+      // In shell mode every lookup of the sys catalog tablet returns "not found" before
+      // touching the peer, so the only code that can reach it is remote bootstrap,
+      // which explicitly accepts a never-started peer and replaces it.
       master_->SetShellMode(true);
       tablet_exists_ = true;
       LOG(WARNING) << "Starting master in shell mode on a tombstoned sys catalog.";
