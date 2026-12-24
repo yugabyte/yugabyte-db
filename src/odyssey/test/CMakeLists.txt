@@ -73,11 +73,15 @@ set(od_test_src
         ../sources/hba.c
         ../sources/hba_rule.c
         ../sources/hba_reader.c
+        ../sources/yb_auth_passthrough.c # YB
         odyssey/test_attribute.c
         odyssey/test_tdigest.c
         odyssey/test_util.c
         odyssey/test_locks.c
         odyssey/test_hba_parse.c
+        # YB
+        odyssey/yb_test_auth_passthrough.c
+        odyssey/yb_test_util.c
    )
 
 file(COPY machinarium/ca.crt DESTINATION machinarium)
