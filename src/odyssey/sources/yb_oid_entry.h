@@ -37,6 +37,9 @@ extern int yb_is_route_invalid(void *route);
 extern int yb_handle_oid_pkt_client(od_instance_t *instance,
 				    od_client_t *client, machine_msg_t *msg);
 
+extern int yb_handle_altered_conn_limit_pkt(od_server_t *server, char *data,
+					    uint32_t size);
+
 extern int yb_handle_object_dropped_pkt(od_server_t *server, char *data,
 					uint32_t size);
 

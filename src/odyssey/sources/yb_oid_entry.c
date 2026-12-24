@@ -405,11 +405,11 @@ void yb_conn_limit_entries_stat(od_router_t *router, od_instance_t *instance)
 		rows[n].oid = 0;
 }
 
-int read_oid_pkt(machine_msg_t *msg, od_instance_t *instance, char *oid_type,
-		 uint32_t *oid_val, char **rest, uint32_t *rest_size)
+static int read_oid_pkt(char *data, uint32_t data_size, char *oid_type,
+			uint32_t *oid_val, char **rest, uint32_t *rest_size)
 {
-	char *pos = (char *)machine_msg_data(msg) + 1;
-	uint32_t pos_size = machine_msg_size(msg) - 1;
+	char *pos = data + 1;
+	uint32_t pos_size = data_size - 1;
 
 	/* size */
 	uint32_t size;
@@ -444,8 +444,8 @@ int yb_handle_oid_pkt_server(od_instance_t *instance, od_server_t *server,
 	char *rest;
 	uint32_t rest_size;
 
-	int rc = read_oid_pkt(msg, instance, &oid_type, &oid_val, &rest,
-			      &rest_size);
+	int rc = read_oid_pkt(machine_msg_data(msg), machine_msg_size(msg),
+			      &oid_type, &oid_val, &rest, &rest_size);
 	if (rc == -1)
 		return -1;
 
@@ -497,6 +497,35 @@ int yb_handle_oid_pkt_server(od_instance_t *instance, od_server_t *server,
 	return 0;
 }
 
+/*
+ * Handles a limit that Postgres reports while running a client's statements,
+ * after an ALTER ... CONNECTION LIMIT commits. The role or database is usually
+ * not the client's own, so its entry is searched for.
+ */
+int yb_handle_altered_conn_limit_pkt(od_server_t *server, char *data,
+				     uint32_t size)
+{
+	od_router_t *router = server->global->router;
+	char oid_type;
+	uint32_t oid_val;
+	char *rest;
+	uint32_t rest_size;
+	yb_conn_limit_value_t value;
+
+	if (read_oid_pkt(data, size, &oid_type, &oid_val, &rest, &rest_size) ==
+	    -1)
+		return -1;
+	if (oid_type != YB_OID_PKT_ROLE_CONN_LIMIT &&
+	    oid_type != YB_OID_PKT_DB_CONN_LIMIT)
+		return 0;
+	if (yb_read_conn_limit_pkt(rest, rest_size, oid_val, &value) == -1)
+		return -1;
+
+	yb_update_conn_limit(router, oid_type, NULL, &value);
+	yb_wake_waiting_clients(router);
+	return 0;
+}
+
 int yb_handle_oid_pkt_client(od_instance_t *instance, od_client_t *client,
 			     machine_msg_t *msg)
 {
@@ -505,8 +534,8 @@ int yb_handle_oid_pkt_client(od_instance_t *instance, od_client_t *client,
 	char *rest;
 	uint32_t rest_size;
 
-	if (read_oid_pkt(msg, instance, &oid_type, &oid_val, &rest,
-			 &rest_size) == -1)
+	if (read_oid_pkt(machine_msg_data(msg), machine_msg_size(msg),
+			 &oid_type, &oid_val, &rest, &rest_size) == -1)
 		return -1;
 
 	if (oid_type == YB_OID_PKT_ROLE_CONN_LIMIT ||

@@ -41,6 +41,10 @@ public class TestConnLimitStats extends BaseYsqlConnMgr {
   protected void customizeMiniClusterBuilder(MiniYBClusterBuilder builder) {
     super.customizeMiniClusterBuilder(builder);
     disableWarmupRandomMode(builder);
+    // testConnLimitLearnedAtAlter rolls back ALTERs, which needs DDL to run in the transaction
+    // block. That is off by default in debug builds.
+    toggleDDLMode(builder, /* useLegacy */ false);
+    builder.addCommonFlag("ysql_yb_enable_ddl_savepoint_support", "true");
     builder.addCommonTServerFlag("ysql_conn_mgr_use_auth_backend",
         Boolean.toString(useAuthBackend()));
     builder.addCommonTServerFlag("ysql_conn_mgr_stats_interval", "1");
@@ -177,6 +181,62 @@ public class TestConnLimitStats extends BaseYsqlConnMgr {
         return hasConnLimit("role", "alter_role", 3) && hasConnLimit("database", "alter_db", 4);
       }
     }, STATS_WAIT_MS * 2);
+  }
+
+  private void assertConnLimitStays(String kind, String name, int connLimit) throws Exception {
+    Thread.sleep(3000);
+    JsonObject row = getConnLimitRow(kind, getOid(kind, name));
+    assertTrue("Expected " + kind + " limit " + connLimit + ", got " + row,
+        hasConnLimit(kind, name, connLimit));
+  }
+
+  // An ALTER run through Connection Manager reports the new limit when it commits. The raw login
+  // keeps the route and sends no query, and nobody else logs in, so nothing else can report it.
+  @Test
+  public void testConnLimitLearnedAtAlter() throws Exception {
+    createRoleAndDb("at_alter_role", 7, "at_alter_db", 9);
+
+    try (Connection admin = getConnectionBuilder()
+             .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+             .connect();
+         Statement stmt = admin.createStatement();
+         WireConn conn = loginViaConnMgr("at_alter_db", "at_alter_role")) {
+      waitForConnLimit("role", "at_alter_role", 7, false);
+      waitForConnLimit("database", "at_alter_db", 9, false);
+
+      stmt.execute("ALTER ROLE at_alter_role CONNECTION LIMIT 3");
+      waitForConnLimit("role", "at_alter_role", 3, false);
+      stmt.execute("ALTER DATABASE at_alter_db CONNECTION LIMIT 4");
+      waitForConnLimit("database", "at_alter_db", 4, false);
+      stmt.execute("ALTER ROLE at_alter_role SUPERUSER");
+      waitForConnLimit("role", "at_alter_role", 3, true);
+      stmt.execute("ALTER ROLE at_alter_role NOSUPERUSER");
+      waitForConnLimit("role", "at_alter_role", 3, false);
+
+      // Reported at commit, not before, and not at all after a rollback.
+      admin.setAutoCommit(false);
+      stmt.execute("ALTER ROLE at_alter_role CONNECTION LIMIT 5");
+      stmt.execute("ALTER DATABASE at_alter_db CONNECTION LIMIT 6");
+      assertConnLimitStays("role", "at_alter_role", 3);
+      assertConnLimitStays("database", "at_alter_db", 4);
+      admin.rollback();
+      assertConnLimitStays("role", "at_alter_role", 3);
+      assertConnLimitStays("database", "at_alter_db", 4);
+
+      stmt.execute("ALTER ROLE at_alter_role CONNECTION LIMIT 5");
+      stmt.execute("ALTER DATABASE at_alter_db CONNECTION LIMIT 6");
+      admin.commit();
+      waitForConnLimit("role", "at_alter_role", 5, false);
+      waitForConnLimit("database", "at_alter_db", 6, false);
+
+      // The part rolled back to the savepoint isn't reported.
+      stmt.execute("ALTER ROLE at_alter_role CONNECTION LIMIT 8");
+      stmt.execute("SAVEPOINT s");
+      stmt.execute("ALTER ROLE at_alter_role CONNECTION LIMIT 2");
+      stmt.execute("ROLLBACK TO SAVEPOINT s");
+      admin.commit();
+      waitForConnLimit("role", "at_alter_role", 8, false);
+    }
   }
 
   private void assertRefusedSpawnReportsConnLimit(String db, String role, String alterSql,

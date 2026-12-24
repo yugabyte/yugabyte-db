@@ -163,6 +163,7 @@
 #include "yb_internal_conn.h"
 #include "yb_qpm.h"
 #include "yb_query_diagnostics.h"
+#include "yb_ysql_conn_mgr_helper.h"
 
 static uint64_t yb_catalog_cache_version = YB_CATCACHE_VERSION_UNINITIALIZED;
 static uint64_t yb_last_known_catalog_cache_version = YB_CATCACHE_VERSION_UNINITIALIZED;
@@ -1525,12 +1526,29 @@ typedef struct
 	 */
 	List	   *altered_table_ids;
 
+	/*
+	 * List of YbConnLimit for the roles and databases whose connection limit
+	 * was altered through Connection Manager. Only kind and oid are set until
+	 * commit, when the final limits are read. Allocated like
+	 * altered_table_ids.
+	 */
+	List	   *altered_conn_limits;
+
 	YbCatalogMessageList *committed_pg_txn_messages;
 	bool		force_send_inval_messages;
 	YbUserIdAndSecContext userid_and_sec_context;
 } YbDdlTransactionState;
 
 static YbDdlTransactionState ddl_transaction_state = {0};
+
+/* A role's or database's connection limit, as sent to Connection Manager. */
+typedef struct
+{
+	char		kind;			/* YB_OID_PKT_{ROLE,DB}_CONN_LIMIT */
+	Oid			oid;
+	int			connlimit;
+	bool		is_superuser;
+} YbConnLimit;
 
 static void YBResetEnableSpecialDDLMode();
 static void YBResetDdlState();
@@ -2790,6 +2808,7 @@ YBClearDdlTransactionState()
 		list_free(ddl_transaction_state.altered_table_ids);
 		ddl_transaction_state.altered_table_ids = NIL;
 	}
+	list_free(ddl_transaction_state.altered_conn_limits);
 
 	ddl_transaction_state = (YbDdlTransactionState)
 	{
@@ -2989,6 +3008,76 @@ YbTrackAlteredTableId(Oid relid)
 	ddl_transaction_state.altered_table_ids =
 		lappend(ddl_transaction_state.altered_table_ids, entry);
 	MemoryContextSwitchTo(oldcontext);
+}
+
+void
+YbTrackAlteredConnLimit(char kind, Oid oid)
+{
+	MemoryContext oldcontext;
+	YbConnLimit *limit;
+
+	if (!YbIsClientYsqlConnMgr())
+		return;
+
+	oldcontext = MemoryContextSwitchTo(TopTransactionContext);
+	limit = (YbConnLimit *) palloc0(sizeof(YbConnLimit));
+	limit->kind = kind;
+	limit->oid = oid;
+	ddl_transaction_state.altered_conn_limits =
+		lappend(ddl_transaction_state.altered_conn_limits, limit);
+	MemoryContextSwitchTo(oldcontext);
+}
+
+/*
+ * Reads the limits that the current DDL transaction is about to commit, so
+ * that changes undone by a rollback to a savepoint aren't reported. This scans
+ * the catalogs, since the syscache may not have the transaction's last command
+ * yet. Objects that the transaction dropped are left out.
+ */
+static List *
+YbReadAlteredConnLimits(void)
+{
+	List	   *result = NIL;
+	ListCell   *lc;
+
+	foreach(lc, ddl_transaction_state.altered_conn_limits)
+	{
+		YbConnLimit *limit = (YbConnLimit *) lfirst(lc);
+		const bool	is_role = limit->kind == YB_OID_PKT_ROLE_CONN_LIMIT;
+		Relation	rel;
+		ScanKeyData key;
+		SysScanDesc scan;
+		HeapTuple	tuple;
+
+		rel = table_open(is_role ? AuthIdRelationId : DatabaseRelationId,
+						 AccessShareLock);
+		ScanKeyInit(&key,
+					is_role ? Anum_pg_authid_oid : Anum_pg_database_oid,
+					BTEqualStrategyNumber, F_OIDEQ,
+					ObjectIdGetDatum(limit->oid));
+		scan = systable_beginscan(rel,
+								  is_role ? AuthIdOidIndexId : DatabaseOidIndexId,
+								  true /* indexOK */ , NULL /* snapshot */ ,
+								  1 /* nkeys */ , &key);
+		tuple = systable_getnext(scan);
+		if (HeapTupleIsValid(tuple))
+		{
+			if (is_role)
+			{
+				Form_pg_authid role = (Form_pg_authid) GETSTRUCT(tuple);
+
+				limit->connlimit = role->rolconnlimit;
+				limit->is_superuser = role->rolsuper;
+			}
+			else
+				limit->connlimit =
+					((Form_pg_database) GETSTRUCT(tuple))->datconnlimit;
+			result = lappend(result, limit);
+		}
+		systable_endscan(scan);
+		table_close(rel, AccessShareLock);
+	}
+	return result;
 }
 
 /*
@@ -3856,6 +3945,8 @@ YBCommitTransactionContainingDDL()
 	if (increment_logical_client_version)
 		YbIncrementMasterLogicalClientVersionTableEntry();
 
+	List	   *altered_conn_limits = YbReadAlteredConnLimits();
+
 	ddl_txn_block_commit_in_progress = use_regular_txn_block;
 	YBClearDdlTransactionState();
 
@@ -3990,6 +4081,21 @@ YBCommitTransactionContainingDDL()
 	{
 		elog(LOG, "Logical client version incremented");
 		YbSendMasterLogicalClientVersionToFrontend();
+	}
+
+	/*
+	 * Sent after any wait above for other backends to see the new catalog
+	 * version, so that a login on this node can't replace the limit with an
+	 * older one.
+	 */
+	ListCell   *limit_lc;
+
+	foreach(limit_lc, altered_conn_limits)
+	{
+		YbConnLimit *limit = (YbConnLimit *) lfirst(limit_lc);
+
+		YbSendConnLimitToConnMgr(limit->kind, limit->oid, limit->connlimit,
+								 limit->is_superuser);
 	}
 
 	List	   *handles = YBGetDdlHandles();

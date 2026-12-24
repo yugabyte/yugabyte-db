@@ -1769,6 +1769,14 @@ int od_backend_ready_wait(od_server_t *server, char *context, int count,
 					 machine_msg_size(msg));
 			machine_msg_free(msg);
 			continue;
+		} else if (type == YB_OID_DETAILS) {
+			int rc = yb_handle_altered_conn_limit_pkt(
+				server, machine_msg_data(msg),
+				machine_msg_size(msg));
+			machine_msg_free(msg);
+			if (rc == -1)
+				return -1;
+			continue;
 		} else if (type == YB_KIWI_BE_OBJECT_DROPPED) {
 			int rc = yb_handle_object_dropped_pkt(
 				server, machine_msg_data(msg),

@@ -1190,6 +1190,7 @@ extern void YbIncrementPgTxnsCommitted();
 extern bool YbTrackPgTxnInvalMessagesForAnalyze();
 extern void YbCheckNewLocalCatalogVersionOptimization();
 extern void YbTrackAlteredTableId(Oid relid);
+extern void YbTrackAlteredConnLimit(char kind, Oid oid);
 extern void YbInvalidateTableCacheForAlteredTables();
 
 
