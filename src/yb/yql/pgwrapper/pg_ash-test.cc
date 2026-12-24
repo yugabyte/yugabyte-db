@@ -953,6 +953,10 @@ TEST_F(PgBgWorkersTest, ValidateBgWorkers) {
     ASSERT_OK(conn.Execute("SET parallel_setup_cost = 0"));
     ASSERT_OK(conn.Execute("SET parallel_tuple_cost = 0"));
     ASSERT_OK(conn.Execute("SET yb_parallel_setup_cost_per_relation = 0"));
+    // The test waits for a parallel worker.  The table is one parallel range, and the planner
+    // does not divide the cost of scanning one range among the workers, so the cost settings
+    // above do not get a parallel plan.  Make the planner take the parallel plan.
+    ASSERT_OK(conn.Execute("SET yb_test_force_parallel to prefer"));
 
     while (!stop) {
       ASSERT_OK(conn.FetchFormat("SELECT * FROM $0", kTableName));
