@@ -79,6 +79,7 @@
 #include "yb/yql/pgwrapper/libpq_utils.h"
 
 DECLARE_int32(cdc_parent_tablet_deletion_task_retry_secs);
+DECLARE_bool(TEST_xcluster_skip_ddl_extension_update);
 DECLARE_int32(cdc_read_rpc_timeout_ms);
 DECLARE_int32(cdc_state_checkpoint_update_interval_ms);
 DECLARE_uint32(cdc_wal_retention_time_secs);
@@ -760,8 +761,9 @@ Status CheckExtensionEventTriggersEnabled(pgwrapper::PGConn& conn, const std::st
 // being captured or blocked. This runs the migration's SQL on a regular connection;
 // TestYsqlUpgrade covers running it through upgrade_ysql.
 TEST_F(XClusterDDLReplicationTest, ExtensionUpdateMigration) {
+  // Keep the extension at 1.0 through setup, as for replication set up before the upgrade.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_skip_ddl_extension_update) = true;
   ASSERT_OK(SetUpClusters());
-  // Replication setup runs CREATE EXTENSION IF NOT EXISTS, so it keeps version 1.0.
   ASSERT_OK(RunOnBothClusters([&](Cluster* cluster) -> Status {
     auto conn = VERIFY_RESULT(cluster->ConnectToDB(namespace_name));
     return conn.Execute("CREATE EXTENSION yb_xcluster_ddl_replication VERSION '1.0'");
@@ -805,6 +807,31 @@ TEST_F(XClusterDDLReplicationTest, ExtensionUpdateMigration) {
   ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
   ASSERT_EQ(
       ASSERT_RESULT(consumer_conn_->FetchRowAsString("SELECT count(*) FROM replica_role_tbl")),
+      "0");
+}
+
+// xCluster setup updates an extension that is already installed at 1.0, such as one restored from
+// a backup taken before the upgrade, after the YSQL migrations have run.
+TEST_F(XClusterDDLReplicationTest, SetupUpdatesOlderExtension) {
+  ASSERT_OK(SetUpClusters());
+  ASSERT_OK(RunOnBothClusters([&](Cluster* cluster) -> Status {
+    auto conn = VERIFY_RESULT(cluster->ConnectToDB(namespace_name));
+    return conn.Execute("CREATE EXTENSION yb_xcluster_ddl_replication VERSION '1.0'");
+  }));
+  ASSERT_OK(CheckpointReplicationGroup(kReplicationGroupId, /*require_no_bootstrap_needed=*/false));
+  ASSERT_OK(CreateReplicationFromCheckpoint());
+
+  ASSERT_OK(RunOnBothClusters([&](Cluster* cluster) -> Status {
+    auto conn = VERIFY_RESULT(cluster->ConnectToDB(namespace_name));
+    SCHECK_EQ(
+        VERIFY_RESULT(conn.FetchRow<std::string>(kExtensionVersionQuery)), "1.1", IllegalState,
+        "Unexpected extension version after setup");
+    return CheckExtensionEventTriggersEnabled(conn, "A");
+  }));
+  // The update was not captured.
+  ASSERT_EQ(
+      ASSERT_RESULT(producer_conn_->FetchRowAsString(
+          "SELECT count(*) FROM yb_xcluster_ddl_replication.ddl_queue")),
       "0");
 }
 

@@ -21,6 +21,7 @@
 #include "yb/master/xcluster/xcluster_manager.h"
 
 #include "yb/util/async_util.h"
+#include "yb/util/flags.h"
 
 #include "yb/util/format.h"
 #include "yb/yql/pgwrapper/libpq_utils.h"
@@ -28,6 +29,10 @@
 DECLARE_uint32(xcluster_ysql_statement_timeout_sec);
 DECLARE_bool(enable_xcluster_wal_anchor_stream_infra);
 DECLARE_bool(enable_xcluster_wal_anchor_stream);
+
+DEFINE_test_flag(bool, xcluster_skip_ddl_extension_update, false,
+    "Leave an existing yb_xcluster_ddl_replication extension at its installed version during "
+    "xCluster setup instead of updating it to the default version.");
 
 namespace yb::master {
 
@@ -159,14 +164,21 @@ Status SetupDDLReplicationExtension(
   LOG(INFO) << "Creating if exists " << kXClusterDDLExtensionName << " extension for namespace "
             << namespace_id << " (" << namespace_name << ")";
 
-  auto statement = Format("CREATE EXTENSION IF NOT EXISTS $0", kXClusterDDLExtensionName);
+  std::vector<std::string> statements = {
+      Format("CREATE EXTENSION IF NOT EXISTS $0", kXClusterDDLExtensionName)};
+  // A database restored from a backup keeps the extension version it was dumped with, and the YSQL
+  // migrations that update the extension may already have run. Bring such an install to this
+  // binary's default version. This is a no-op when it is already there.
+  if (!FLAGS_TEST_xcluster_skip_ddl_extension_update) {
+    statements.push_back(Format("ALTER EXTENSION $0 UPDATE", kXClusterDDLExtensionName));
+  }
   // ExecutePgsqlStatements is asynchronous.  Block until it actually completes so that we only
   // change the xCluster role after the extension has been successfully created.  This runs on an
   // async-task-pool thread (never the reactor), so blocking here is safe -- the inbound setup path
   // relies on the same pattern.
   Synchronizer sync;
   RETURN_NOT_OK(ExecutePgsqlStatements(
-      namespace_name, {statement}, catalog_manager,
+      namespace_name, statements, catalog_manager,
       CoarseMonoClock::now() + MonoDelta::FromSeconds(FLAGS_xcluster_ysql_statement_timeout_sec),
       sync.AsStdStatusCallback(), pgwrapper::YbInternalConnKindWireName::kXClusterSetup));
   auto status = sync.Wait();
