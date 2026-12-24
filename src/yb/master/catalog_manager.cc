@@ -6473,6 +6473,10 @@ Result<IsOperationDoneResult> CatalogManager::IsCreateTableDone(const TableInfoP
   {
     TRACE("Locking table");
     auto l = table->LockForRead();
+    // A rolled back table can be hidden instead of deleted.
+    SCHECK_EC_FORMAT(
+        !l->started_hiding(), NotFound, MasterError(MasterErrorPB::OBJECT_NOT_FOUND),
+        "The object '$0.$1' does not exist", l->namespace_id(), l->name());
     RETURN_NOT_OK(CatalogManagerUtil::CheckIfTableDeletedOrNotVisibleToClient(l));
     const auto& pb = l->pb;
 
