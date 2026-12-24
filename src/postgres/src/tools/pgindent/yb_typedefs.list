@@ -416,12 +416,14 @@ YbcWaitEventInfoPtr
 YbcXClusterReplicationRole
 YbcYCQLStatementStats
 YbcYsqlBenchMetricEntry
+YbgCompiledExpr
 YbgError
 YbgErrorData
 YbgExprContext
 YbgMemoryContext
 YbgPreparedExpr
 YbgReservoirState
+YbgRowContext
 YbgStatus
 YbgStatusData
 YbgTypeDesc

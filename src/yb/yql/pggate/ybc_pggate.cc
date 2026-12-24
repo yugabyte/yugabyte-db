@@ -2582,14 +2582,6 @@ void YBCSetupCgroups() {
 // Thread-local variables.
 //------------------------------------------------------------------------------------------------
 
-void* YBCPgGetThreadLocalCurrentMemoryContext() {
-  return PgGetThreadLocalCurrentMemoryContext();
-}
-
-void* YBCPgSetThreadLocalCurrentMemoryContext(void *memctx) {
-  return PgSetThreadLocalCurrentMemoryContext(memctx);
-}
-
 void YBCPgResetCurrentMemCtxThreadLocalVars() {
   PgResetCurrentMemCtxThreadLocalVars();
 }

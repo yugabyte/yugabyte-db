@@ -187,6 +187,61 @@ extern YbgStatus YbgEvalExpr(YbgPreparedExpr expr, YbgExprContext expr_ctx, uint
 extern YbgStatus YbgSplitArrayDatum(uint64_t datum, int type, uint64_t **result_datum_array,
 									int *nelems);
 
+/*
+ * A row context holds one row in a tuple slot, and an expression context to
+ * evaluate against that row. The caller writes each value into the slot
+ * directly, at index attno - 1. Expressions are compiled once with
+ * ExecInitExpr, and the Postgres interpreter runs them.
+ */
+#ifdef __cplusplus
+typedef void *YbgRowContext;
+typedef void *YbgCompiledExpr;
+#else
+typedef struct YbgRowContextData *YbgRowContext;
+typedef struct ExprState *YbgCompiledExpr;
+#endif
+
+/*
+ * typids[i] is the type of attribute i + 1. It is 0 if no expression reads
+ * that attribute. Compiled expressions check column types against it.
+ */
+extern YbgStatus YbgRowContextCreate(int32_t natts, const uint32_t *typids,
+									 YbgRowContext *ctx);
+
+extern uint64_t *YbgRowContextValues(YbgRowContext ctx);
+extern bool *YbgRowContextNulls(YbgRowContext ctx);
+
+/*
+ * While the caller fills a row, it converts values such as text into this
+ * context. A successful call of YbgEvalCompiledQual resets it.
+ */
+extern YbgMemoryContext YbgRowContextMemory(YbgRowContext ctx);
+
+/*
+ * Whether YbgCompileExpr can compile expr. It accepts a subset of the node
+ * types that YbgEvalExpr evaluates, and column references to the scan row
+ * only. It
+ * accepts nothing before YbgInit has run. The caller evaluates other
+ * expressions with YbgEvalExpr.
+ */
+extern YbgStatus YbgExprIsCompilable(YbgPreparedExpr expr, bool *compilable);
+
+extern YbgStatus YbgCompileExpr(YbgPreparedExpr expr, YbgCompiledExpr *compiled);
+
+/*
+ * Evaluates boolean expressions against the row in the context. *result is
+ * true only if every expression returns true.
+ */
+extern YbgStatus YbgEvalCompiledQual(YbgRowContext ctx, YbgCompiledExpr *exprs, int nexprs,
+									 bool *result);
+
+/*
+ * Switches back to the memory context that was current when
+ * YbgEvalCompiledQual was called. Call it when YbgEvalCompiledQual fails. The
+ * error leaves another context current, and that context may be freed later.
+ */
+extern void YbgRowContextRestoreMemory(YbgRowContext ctx);
+
 /*-----------------------------------------------------------------------------
  * Relation sampling
  *-----------------------------------------------------------------------------

@@ -39,7 +39,6 @@ namespace yb::pggate {
  * This code does not need to know anything about the value internals.
  * TODO we could use opaque types instead of void* for additional type safety.
  */
-thread_local void* thread_local_memory_context_ = nullptr;
 thread_local void* pg_strtok_ptr = nullptr;
 thread_local int yb_expression_version = 0;
 thread_local void* jump_buffer = nullptr;
@@ -49,16 +48,6 @@ thread_local std::optional<CachedRegexpHolder> re_cache;
 //-----------------------------------------------------------------------------
 // Memory context.
 //-----------------------------------------------------------------------------
-
-void* PgSetThreadLocalCurrentMemoryContext(void *memctx) {
-  void* old = thread_local_memory_context_;
-  thread_local_memory_context_ = memctx;
-  return old;
-}
-
-void* PgGetThreadLocalCurrentMemoryContext() {
-  return thread_local_memory_context_;
-}
 
 void PgResetCurrentMemCtxThreadLocalVars() {
   pg_strtok_ptr = nullptr;
