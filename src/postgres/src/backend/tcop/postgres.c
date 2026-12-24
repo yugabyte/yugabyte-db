@@ -8274,6 +8274,7 @@ PostgresMain(const char *dbname, const char *username)
 					MyProcPort->yb_has_auth_passthrough_finished = false;
 					MyProcPort->yb_forwarded_cert_parse_failed = false;
 					MyProcPort->yb_logical_conn_server_cert_hash_len = 0;
+					YbResetYcmLogicalClientInfo();
 
 					uint64_t	shared_catalog_version;
 
@@ -8590,6 +8591,17 @@ PostgresMain(const char *dbname, const char *username)
 					int			subtype = pq_getmsgbyte(&input_message);
 					const char *data = input_message.data + input_message.cursor;
 					int			len = input_message.len - input_message.cursor;
+
+					/*
+					 * The logical client info is only copied into memory, so it
+					 * needs no transaction. It gets no ReadyForQuery, and ConnMgr
+					 * does not count one for it.
+					 */
+					if (subtype == 'C')
+					{
+						YbApplyYcmLogicalClientInfo(data, len);
+						break;
+					}
 
 					start_xact_command();
 					if (subtype == 'D')

@@ -3889,16 +3889,20 @@
   assign_hook => 'yb_assign_conn_mgr_advisory_lock_permanent_sticky',
 },
 
-# YB: Internal GUCs written by YSQL Connection Manager on every logical
-# client attach. PGC_BACKEND so that users can't SET them, since
-# pg_stat_activity and inet_client_addr() report them.
+# YB: Internal GUCs that set a logical client's details when YSQL Connection
+# Manager authenticates the client. The assign hooks copy them into
+# yb_ycm_logical_client_info; on attach Connection Manager sends that
+# struct, not these GUCs, so it gets no report for them
+# (GUC_YB_NO_CONN_MGR_REPORT). PGC_BACKEND so that users can't SET them, since
+# pg_stat_activity and inet_client_addr() report these details.
 { name => 'yb_conn_mgr_client_hostname', type => 'string', context => 'PGC_BACKEND', group => 'UNGROUPED',
   short_desc => 'Hostname of the logical client connected through YSQL Connection Manager.',
-  flags => 'GUC_NOT_IN_SAMPLE | GUC_NO_SHOW_ALL',
+  flags => 'GUC_YB_NO_CONN_MGR_REPORT | GUC_NOT_IN_SAMPLE | GUC_NO_SHOW_ALL',
   variable => 'yb_conn_mgr_client_hostname',
   boot_val => '""',
   check_hook => 'check_yb_conn_mgr_client_hostname',
   assign_hook => 'assign_yb_conn_mgr_client_hostname',
+  show_hook => 'show_yb_conn_mgr_client_hostname',
 },
 
 { name => 'yb_conn_mgr_cursor_permanent_sticky', type => 'bool', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
@@ -5826,22 +5830,26 @@
   boot_val => 'true',
 },
 
-# YB: Internal GUCs written by YSQL Connection Manager on every logical
-# client attach. PGC_BACKEND so that users can't SET them, since
-# pg_stat_activity and inet_client_addr() report them.
+# YB: Internal GUCs that set a logical client's details when YSQL Connection
+# Manager authenticates the client. They fill yb_ycm_logical_client_info, the
+# ports directly and the addresses in assign hooks; on attach Connection Manager
+# sends that struct, not these GUCs, so it gets no report for them
+# (GUC_YB_NO_CONN_MGR_REPORT). PGC_BACKEND so that users can't SET them, since
+# pg_stat_activity and inet_client_addr() report these details.
 { name => 'yb_ycm_internal_client_addr', type => 'string', context => 'PGC_BACKEND', group => 'UNGROUPED',
   short_desc => 'IP address of the logical client connected through YSQL Connection Manager.',
-  flags => 'GUC_NOT_IN_SAMPLE | GUC_NO_SHOW_ALL',
+  flags => 'GUC_YB_NO_CONN_MGR_REPORT | GUC_NOT_IN_SAMPLE | GUC_NO_SHOW_ALL',
   variable => 'yb_ycm_internal_client_addr',
   boot_val => '""',
   check_hook => 'check_yb_conn_mgr_client_addr',
   assign_hook => 'assign_yb_conn_mgr_client_addr',
+  show_hook => 'show_yb_conn_mgr_client_addr',
 },
 
 { name => 'yb_ycm_internal_client_port', type => 'int', context => 'PGC_BACKEND', group => 'UNGROUPED',
   short_desc => 'TCP port of the logical client connected through YSQL Connection Manager.',
-  flags => 'GUC_NOT_IN_SAMPLE | GUC_NO_SHOW_ALL',
-  variable => 'yb_ycm_internal_client_port',
+  flags => 'GUC_YB_NO_CONN_MGR_REPORT | GUC_NOT_IN_SAMPLE | GUC_NO_SHOW_ALL',
+  variable => 'yb_ycm_logical_client_info.client_port',
   boot_val => '-1',
   min => '-1',
   max => '65535',
@@ -5857,21 +5865,22 @@
   assign_hook => 'yb_is_client_ysqlconnmgr_assign_hook',
 },
 
-# YB: Written by YSQL Connection Manager like yb_ycm_internal_client_addr and
-# yb_ycm_internal_client_port; inet_server_addr() and inet_server_port()
-# report them.
+# YB: Handled like yb_ycm_internal_client_addr and yb_ycm_internal_client_port;
+# inet_server_addr() and inet_server_port() report them.
 { name => 'yb_ycm_internal_server_addr', type => 'string', context => 'PGC_BACKEND', group => 'UNGROUPED',
   short_desc => 'IP address of YSQL Connection Manager that the logical client connected to.',
-  flags => 'GUC_NOT_IN_SAMPLE | GUC_NO_SHOW_ALL',
+  flags => 'GUC_YB_NO_CONN_MGR_REPORT | GUC_NOT_IN_SAMPLE | GUC_NO_SHOW_ALL',
   variable => 'yb_ycm_internal_server_addr',
   boot_val => '""',
   check_hook => 'check_yb_conn_mgr_server_addr',
+  assign_hook => 'assign_yb_conn_mgr_server_addr',
+  show_hook => 'show_yb_conn_mgr_server_addr',
 },
 
 { name => 'yb_ycm_internal_server_port', type => 'int', context => 'PGC_BACKEND', group => 'UNGROUPED',
   short_desc => 'TCP port of YSQL Connection Manager that the logical client connected to.',
-  flags => 'GUC_NOT_IN_SAMPLE | GUC_NO_SHOW_ALL',
-  variable => 'yb_ycm_internal_server_port',
+  flags => 'GUC_YB_NO_CONN_MGR_REPORT | GUC_NOT_IN_SAMPLE | GUC_NO_SHOW_ALL',
+  variable => 'yb_ycm_logical_client_info.server_port',
   boot_val => '-1',
   min => '-1',
   max => '65535',

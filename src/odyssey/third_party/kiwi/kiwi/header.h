@@ -87,6 +87,8 @@ typedef enum {
 	YB_BE_SYNC_ACK = 'Y',
 	YB_BE_YB_QUERY_ACK = '8',
 	YB_KIWI_BE_OBJECT_DROPPED = '7',
+	/* info of the authenticated logical client, do not forward to client */
+	YB_BE_YCM_LOGICAL_CLIENT_INFO = '9',
 } kiwi_be_type_t;
 
 struct kiwi_header {
@@ -205,6 +207,8 @@ static inline char *kiwi_be_type_to_string(int type)
 		return "OidDetails";
 	case YB_CONN_MGR_PARAMETER_STATUS:
 		return "ConnMgrParameterStatus";
+	case YB_BE_YCM_LOGICAL_CLIENT_INFO:
+		return "YbYcmLogicalClientInfo";
 	case YB_BE_CLOSE_COMPLETE_PREP_STMT_NAME:
 		return "YBCloseCompletePrepStmtName";
 	case YB_BE_YB_PARSE_COMPLETE:

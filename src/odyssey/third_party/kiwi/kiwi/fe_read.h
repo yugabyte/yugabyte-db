@@ -344,6 +344,23 @@ kiwi_fe_read_yb_parse_complete(char *data, uint32_t size, char *yb_parse_type,
 	return 0;
 }
 
+/* YB: Everything after the packet header is the info, as opaque bytes. */
+KIWI_API static inline int
+kiwi_fe_read_yb_ycm_logical_client_info(char *data, uint32_t size, char **info,
+					uint32_t *info_len)
+{
+	kiwi_header_t *header = (kiwi_header_t *)data;
+	uint32_t len;
+	int rc = kiwi_read(&len, &data, &size);
+	if (kiwi_unlikely(rc != 0))
+		return -1;
+	if (kiwi_unlikely(header->type != YB_BE_YCM_LOGICAL_CLIENT_INFO))
+		return -1;
+	*info = kiwi_header_data(header);
+	*info_len = len;
+	return 0;
+}
+
 KIWI_API static inline int kiwi_fe_read_error(char *data, uint32_t size,
 					      kiwi_fe_error_t *error)
 {

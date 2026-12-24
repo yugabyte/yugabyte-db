@@ -114,6 +114,14 @@ struct od_server {
 	od_id_t yb_unnamed_prep_stmt_client_id;
 
 	/*
+	 * YB: The logical client info last sent to this backend, which is the one
+	 * the backend holds. Valid only when yb_has_ycm_logical_client_info is
+	 * set. A client's info is sent on attach only when it differs from this.
+	 */
+	bool yb_has_ycm_logical_client_info;
+	YbYcmLogicalClientInfo yb_ycm_logical_client_info;
+
+	/*
 	 * YB: If this is true, it means that some packets have been sent to the
 	 * server after the last Sync packet. This means that we can't detach from
 	 * the server.
@@ -183,6 +191,7 @@ static inline void od_server_init(od_server_t *server, int reserve_prep_stmts)
 	memset(&server->id, 0, sizeof(server->id));
 	memset(&server->yb_unnamed_prep_stmt_client_id, 0,
 	       sizeof(server->yb_unnamed_prep_stmt_client_id));
+	server->yb_has_ycm_logical_client_info = false;
 
 	od_list_init(&server->yb_prep_stmt_lru);
 	server->yb_prep_stmt_count = 0;

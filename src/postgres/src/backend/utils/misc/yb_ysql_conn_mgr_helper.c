@@ -99,16 +99,16 @@ YbIsClientYsqlConnMgr()
 bool
 YbHasConnMgrLogicalClientAddr(void)
 {
-	return YbIsClientYsqlConnMgr() && yb_ycm_internal_client_addr &&
-		   yb_ycm_internal_client_addr[0] != '\0';
+	return YbIsClientYsqlConnMgr() &&
+		yb_ycm_logical_client_info.client_addr[0] != '\0';
 }
 
 /* As above, for the address the logical client connected to. */
 bool
 YbHasConnMgrServerAddr(void)
 {
-	return YbIsClientYsqlConnMgr() && yb_ycm_internal_server_addr &&
-		   yb_ycm_internal_server_addr[0] != '\0';
+	return YbIsClientYsqlConnMgr() &&
+		yb_ycm_logical_client_info.server_addr[0] != '\0';
 }
 
 bool		yb_conn_mgr_is_auth_passthrough_backend = false;
@@ -1292,6 +1292,13 @@ assign_yb_conn_mgr_client_addr(const char *newval, void *extra)
 	if (!YbIsClientYsqlConnMgr() || yb_is_parallel_worker)
 		return;
 
+	/*
+	 * Readers use the logical client info, not this GUC's storage, so every
+	 * value that arrives through the GUC goes there too.
+	 */
+	strlcpy(yb_ycm_logical_client_info.client_addr, newval,
+			sizeof(yb_ycm_logical_client_info.client_addr));
+
 	if (YbIsAuthBackend() || YbIsAuthPassthroughInProgress(MyProcPort))
 	{
 		/*
@@ -1384,6 +1391,10 @@ assign_yb_conn_mgr_client_hostname(const char *newval, void *extra)
 	if (!YbIsClientYsqlConnMgr() || yb_is_parallel_worker)
 		return;
 
+	/* See assign_yb_conn_mgr_client_addr(). */
+	strlcpy(yb_ycm_logical_client_info.client_hostname, newval,
+			sizeof(yb_ycm_logical_client_info.client_hostname));
+
 	yb_pgstat_set_ycm_client_info(NULL, NULL, newval);
 }
 
@@ -1421,6 +1432,22 @@ assign_yb_conn_mgr_client_port(int newval, void *extra)
 }
 
 /*
+ * SHOW reports the logical client info, which is the live value: on attach
+ * Ysql Connection Manager overwrites it without going through these GUCs.
+ */
+const char *
+show_yb_conn_mgr_client_addr(void)
+{
+	return yb_ycm_logical_client_info.client_addr;
+}
+
+const char *
+show_yb_conn_mgr_client_hostname(void)
+{
+	return yb_ycm_logical_client_info.client_hostname;
+}
+
+/*
  * Only the connection manager may set the server addr and port. See
  * check_yb_conn_mgr_client_addr() about parallel workers. Unlike the client
  * addr, the server addr is not cleaned with pg_clean_ascii(): it is not
@@ -1441,6 +1468,23 @@ check_yb_conn_mgr_server_addr(char **newval, void **extra, GucSource source)
 	}
 
 	return true;
+}
+
+void
+assign_yb_conn_mgr_server_addr(const char *newval, void *extra)
+{
+	if (!YbIsClientYsqlConnMgr() || yb_is_parallel_worker)
+		return;
+
+	/* See assign_yb_conn_mgr_client_addr(). */
+	strlcpy(yb_ycm_logical_client_info.server_addr, newval,
+			sizeof(yb_ycm_logical_client_info.server_addr));
+}
+
+const char *
+show_yb_conn_mgr_server_addr(void)
+{
+	return yb_ycm_logical_client_info.server_addr;
 }
 
 bool
@@ -1498,4 +1542,88 @@ YbIsConnMgrReservedStartupParameter(const char *name)
 	}
 
 	return false;
+}
+
+YbYcmLogicalClientInfo yb_ycm_logical_client_info = {
+	.client_port = -1,
+	.server_port = -1,
+};
+
+/*
+ * Ysql Connection Manager compares whole structs with memcmp, so there must be
+ * no padding. Checking that the size is the sum of the fields' sizes is
+ * sufficient.
+ */
+StaticAssertDecl(sizeof(YbYcmLogicalClientInfo) ==
+				 sizeof(yb_ycm_logical_client_info.client_port) +
+				 sizeof(yb_ycm_logical_client_info.server_port) +
+				 sizeof(yb_ycm_logical_client_info.client_addr) +
+				 sizeof(yb_ycm_logical_client_info.client_hostname) +
+				 sizeof(yb_ycm_logical_client_info.server_addr),
+				 "YbYcmLogicalClientInfo should have no padding");
+
+/*
+ * Apply the logical client info that Ysql Connection Manager sends when it
+ * attaches a logical client to this backend.
+ *
+ * The connection manager sends one only when it differs from the last one it
+ * sent here, so it is copied as it is, with no comparison. Nothing here
+ * touches the catalogs or can fail part-way, so the caller needs no
+ * transaction, and the connection manager expects no reply. Info of the
+ * wrong length means the two sides disagree on the layout, which no retry
+ * fixes, hence FATAL.
+ */
+void
+YbApplyYcmLogicalClientInfo(const char *data, int len)
+{
+	if (!YbIsClientYsqlConnMgr())
+		ereport(FATAL,
+				(errcode(ERRCODE_PROTOCOL_VIOLATION),
+				 errmsg("logical client info can only be set by YSQL Connection Manager")));
+
+	if (len != sizeof(yb_ycm_logical_client_info))
+		ereport(FATAL,
+				(errcode(ERRCODE_PROTOCOL_VIOLATION),
+				 errmsg("invalid ConnMgr logical client info length %d, expected %zu",
+						len, sizeof(yb_ycm_logical_client_info))));
+
+	memcpy(&yb_ycm_logical_client_info, data,
+		   sizeof(yb_ycm_logical_client_info));
+
+	yb_pgstat_set_ycm_client_info(yb_ycm_logical_client_info.client_addr,
+								  &yb_ycm_logical_client_info.client_port,
+								  yb_ycm_logical_client_info.client_hostname);
+}
+
+/*
+ * Put the logical client info back to its initial value. This clears every
+ * byte because Ysql Connection Manager compares whole structs, and the assign
+ * hooks leave the bytes after a string's terminator as they were.
+ */
+void
+YbResetYcmLogicalClientInfo(void)
+{
+	memset(&yb_ycm_logical_client_info, 0,
+		   sizeof(yb_ycm_logical_client_info));
+	yb_ycm_logical_client_info.client_port = -1;
+	yb_ycm_logical_client_info.server_port = -1;
+}
+
+/*
+ * Send the logical client info to Ysql Connection Manager, in a message of its
+ * own type, '9'. The connection manager keeps the bytes for the logical client
+ * and sends them back in the 'C' subtype of the 'G' packet when that client
+ * attaches to a backend.
+ */
+void
+YbSendYcmLogicalClientInfo(void)
+{
+	StringInfoData buf;
+
+	Assert(YbIsClientYsqlConnMgr());
+
+	pq_beginmessage(&buf, '9');
+	pq_sendbytes(&buf, (const char *) &yb_ycm_logical_client_info,
+				 sizeof(yb_ycm_logical_client_info));
+	pq_endmessage(&buf);
 }

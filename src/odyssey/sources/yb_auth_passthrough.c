@@ -729,6 +729,17 @@ int yb_auth_frontend_passthrough(od_client_t *client, od_server_t *server)
 			machine_msg_free(msg);
 			continue;
 
+		case YB_BE_YCM_LOGICAL_CLIENT_INFO:
+			if (yb_handle_ycm_logical_client_info_pkt(client,
+								      msg) == -1) {
+				od_error(&instance->logger,
+					 CONTEXT_AUTH_PASSTHROUGH, client, server,
+					 "malformed logical client info packet");
+				rc_auth = -1;
+			}
+			machine_msg_free(msg);
+			continue;
+
 		case KIWI_BE_PARAMETER_STATUS:
 			od_error(
 				&instance->logger, CONTEXT_AUTH_PASSTHROUGH,

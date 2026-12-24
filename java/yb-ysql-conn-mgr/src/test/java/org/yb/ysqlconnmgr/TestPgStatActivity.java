@@ -24,11 +24,13 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import org.junit.Test;
 import static org.yb.AssertionWrappers.assertEquals;
 import static org.yb.AssertionWrappers.assertFalse;
+import static org.yb.AssertionWrappers.assertNotEquals;
 import static org.yb.AssertionWrappers.assertTrue;
 import static org.yb.AssertionWrappers.assertNotNull;
 import static org.yb.AssertionWrappers.fail;
@@ -250,6 +252,66 @@ public class TestPgStatActivity extends BaseYsqlConnMgr {
                     pgLog.waitFor(LOG_MARKER, 30_000));
                 assertEquals("unexpected postgres log lines",
                     Collections.emptyList(), pgLog.linesWith(SAVED_DEFAULT_WARNING));
+            }
+        }
+    }
+
+    /*
+     * Runs one query on conn and verifies what Ysql Conn Mgr did to attach it to
+     * the backend: no reset, no GUCs sent, and the logical client info sent only
+     * if expectInfoSent. The tag is logged after the attach, so once it is seen
+     * every line about the attach has been seen too.
+     */
+    private void assertAttach(ConnMgrLogTailer tailer, Connection conn, int backendPid,
+            int clientPort, boolean expectInfoSent) throws Exception {
+        String tag = "attach_" + (++attachCount);
+        tailer.skipToEnd();
+        ResultSet rs = conn.createStatement().executeQuery(
+            "SELECT '" + tag + "', pid, inet_client_port(), client_port " +
+            "FROM pg_stat_activity WHERE pid = pg_backend_pid()");
+        assertTrue(rs.next());
+        assertEquals("backend should be shared", backendPid, rs.getInt("pid"));
+        assertEquals("inet_client_port()", clientPort, rs.getInt("inet_client_port"));
+        assertEquals("pg_stat_activity.client_port", clientPort, rs.getInt("client_port"));
+
+        assertNotNull(tag + " not logged", tailer.waitForLogRegex(tag, 30, TimeUnit.SECONDS));
+        tailer.assertNoMatch("deploy: Reset to transaction backend default");
+        tailer.assertNoMatch("deploy: query_count=[1-9]");
+        assertNotNull(tag + ": no deploy logged",
+            tailer.waitForLogRegex("deploy: query_count=0", 0, TimeUnit.SECONDS));
+        assertEquals(tag + ": logical client info sent", expectInfoSent,
+            tailer.waitForLogRegex("sent logical client info packet", 0, TimeUnit.SECONDS)
+                != null);
+    }
+
+    private int attachCount = 0;
+
+    /*
+     * Verifies that two clients that differ only in their port share a backend
+     * without a reset or a GUC deploy, and that the logical client info is sent
+     * when the client changes, and only then.
+     */
+    @Test
+    public void testClientPortDoesNotCauseReset() throws Exception {
+        restartClusterWithAdditionalFlags(Collections.emptyMap(), SINGLE_BACKEND_FLAGS);
+        ConnMgrLogTailer tailer = ConnMgrLogTailer.create(miniCluster, TSERVER_IDX);
+
+        try (Connection conn1 = connectViaConnMgr(TSERVER_IDX);
+             Connection conn2 = connectViaConnMgr(TSERVER_IDX)) {
+            // The first attach of each client deploys its startup GUCs.
+            int pid = queryInt(conn1.createStatement(), "SELECT pg_backend_pid()");
+            int port1 = queryInt(conn1.createStatement(), "SELECT inet_client_port()");
+            int port2 = queryInt(conn2.createStatement(), "SELECT inet_client_port()");
+            assertNotEquals("clients should have different ports", port1, port2);
+            conn2.createStatement().execute("SELECT 'setup_done'");
+            assertNotNull("setup_done not logged",
+                tailer.waitForLogRegex("setup_done", 30, TimeUnit.SECONDS));
+
+            for (int i = 0; i < 3; ++i) {
+                assertAttach(tailer, conn1, pid, port1, true /* expectInfoSent */);
+                assertAttach(tailer, conn1, pid, port1, false /* expectInfoSent */);
+                assertAttach(tailer, conn2, pid, port2, true /* expectInfoSent */);
+                assertAttach(tailer, conn2, pid, port2, false /* expectInfoSent */);
             }
         }
     }

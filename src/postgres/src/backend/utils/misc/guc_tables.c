@@ -793,6 +793,15 @@ static char *yb_origination_time_override_string;
 static char *yb_neg_catcache_ids_string;
 static char *yb_test_catalog_preload_cache_list_string;
 static bool yb_conn_mgr_selective_deallocate;
+
+/*
+ * Dummy variables needed by the GUC machinery. They are not read: the assign
+ * and show hooks use yb_ycm_logical_client_info.
+ */
+static char *yb_ycm_internal_client_addr;
+static char *yb_ycm_internal_server_addr;
+static char *yb_conn_mgr_client_hostname;
+
 static bool yb_disable_ddl_transaction_block_for_read_committed;
 static bool yb_bypass_cond_recheck;
 static bool yb_deprecated_enable_object_locking_infra;

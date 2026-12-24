@@ -1661,7 +1661,8 @@ inet_client_addr(PG_FUNCTION_ARGS)
 	 * address instead.
 	 */
 	if (YbHasConnMgrLogicalClientAddr())
-		PG_RETURN_INET_P(network_in(yb_ycm_internal_client_addr, false, NULL));
+		PG_RETURN_INET_P(network_in(yb_ycm_logical_client_info.client_addr,
+									false, NULL));
 
 	if (port == NULL)
 		PG_RETURN_NULL();
@@ -1703,9 +1704,9 @@ inet_client_port(PG_FUNCTION_ARGS)
 	/* YB: See inet_client_addr(). */
 	if (YbHasConnMgrLogicalClientAddr())
 	{
-		if (yb_ycm_internal_client_port < 0)
+		if (yb_ycm_logical_client_info.client_port < 0)
 			PG_RETURN_NULL();
-		PG_RETURN_INT32(yb_ycm_internal_client_port);
+		PG_RETURN_INT32(yb_ycm_logical_client_info.client_port);
 	}
 
 	if (port == NULL)
@@ -1749,7 +1750,8 @@ inet_server_addr(PG_FUNCTION_ARGS)
 	 * to instead.
 	 */
 	if (YbHasConnMgrServerAddr())
-		PG_RETURN_INET_P(network_in(yb_ycm_internal_server_addr, false, NULL));
+		PG_RETURN_INET_P(network_in(yb_ycm_logical_client_info.server_addr,
+									false, NULL));
 
 	if (port == NULL)
 		PG_RETURN_NULL();
@@ -1791,9 +1793,9 @@ inet_server_port(PG_FUNCTION_ARGS)
 	/* YB: See inet_server_addr(). */
 	if (YbHasConnMgrServerAddr())
 	{
-		if (yb_ycm_internal_server_port < 0)
+		if (yb_ycm_logical_client_info.server_port < 0)
 			PG_RETURN_NULL();
-		PG_RETURN_INT32(yb_ycm_internal_server_port);
+		PG_RETURN_INT32(yb_ycm_logical_client_info.server_port);
 	}
 
 	if (port == NULL)
