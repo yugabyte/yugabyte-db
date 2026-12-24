@@ -577,10 +577,14 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
                                         f"re-mounting original volume {old_disk_url}")
             except Exception as reattach_error:
                 logging.exception(reattach_error)
-                raise YBOpsRuntimeError(
-                    "Swapping the root volume of {} to {} failed ({}), and re-attaching the"
-                    " original root {} also failed ({}). The instance is left stopped."
-                    .format(id, args.replacement_disk, e, old_disk_url, reattach_error)) from e
+                # The root can be back all the same: setting it to be deleted with the instance
+                # comes after the attach.
+                if not (self._wait_while(self._is_disk_mounting, host_info, old_disk_url, args)
+                        and self._check(self._is_disk_mounted, host_info, old_disk_url, args)):
+                    raise YBOpsRuntimeError(
+                        "Swapping the root volume of {} to {} failed ({}), and re-attaching the"
+                        " original root {} also failed ({}). The instance is left stopped."
+                        .format(id, args.replacement_disk, e, old_disk_url, reattach_error)) from e
             has_root = True
             logging.warning("Mounted the original volume {} on {} before failing".format(
                             old_disk_url, id))

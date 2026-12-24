@@ -141,6 +141,58 @@ class TestReplaceRootVolume(TestCase):
         return SimpleNamespace(search_pattern="yb-n1", replacement_disk="vol-new",
                                root_device_name="/dev/sda1", boot_script=None)
 
+    def _swap_with_failed_reattach(self, old_root_states):
+        """Both attaches go through before an error. The old root then shows each of the given
+        states in turn, and the last one from then on. None is a failed read."""
+        state = {"vol-old": "attached", "vol-new": "available"}
+        cloud = self._aws_cloud_with_volume_states(
+            state, lambda host_info, volume: state.update({volume: "available"}))
+        get_disk = cloud.get_disk.side_effect
+        reattached = []
+
+        def get_disk_after_reattach(host_info, volume, args):
+            if volume == "vol-old" and reattached:
+                state[volume] = (old_root_states.pop(0) if len(old_root_states) > 1
+                                 else old_root_states[0])
+                if state[volume] is None:
+                    raise RuntimeError("could not read the volume")
+            return get_disk(host_info, volume, args)
+
+        def mount_disk(host_info, volume, label):
+            state[volume] = "attached"
+            if volume == "vol-old":
+                reattached.append(volume)
+            raise RuntimeError("setting DeleteOnTermination on {} failed".format(volume))
+        cloud.get_disk.side_effect = get_disk_after_reattach
+        cloud.mount_disk.side_effect = mount_disk
+        with patch.object(AwsReplaceRootVolumeMethod, "get_server_ports_to_check",
+                          return_value=[22]), patch("ybops.utils.time.sleep"):
+            with self.assertRaises(Exception) as raised:
+                self._aws_method(cloud)._replace_root_volume(
+                    self._swap_args(), {"id": "i-1"}, "vol-old")
+        return cloud, str(raised.exception)
+
+    def test_aws_failed_reattach_that_attached_the_root_starts_the_instance(self):
+        cloud, error = self._swap_with_failed_reattach(["attached"])
+
+        self.assertEqual(error, "setting DeleteOnTermination on vol-new failed")
+        cloud.start_instance.assert_called_once()
+
+    def test_aws_failed_reattach_still_in_flight_waits_then_starts_the_instance(self):
+        cloud, error = self._swap_with_failed_reattach(["attaching", None, "attaching", "attached"])
+
+        self.assertEqual(error, "setting DeleteOnTermination on vol-new failed")
+        cloud.start_instance.assert_called_once()
+
+    def test_aws_unknown_root_after_a_failed_reattach_leaves_the_instance_stopped(self):
+        for states in (["attaching"], [None]):
+            with self.subTest(states=states):
+                cloud, error = self._swap_with_failed_reattach(states)
+
+                self.assertIn("vol-new failed", error)
+                self.assertIn("vol-old failed", error)
+                cloud.start_instance.assert_not_called()
+
     @patch.object(AwsReplaceRootVolumeMethod, "get_server_ports_to_check", return_value=[22])
     def test_aws_failed_detach_that_detached_the_root_reattaches_it(self, _):
         # The detach went through, then waiting for it failed.
@@ -496,6 +548,14 @@ class TestReplaceRootVolume(TestCase):
         self.assertEqual(gcp.calls, ["detach yb-n1-image-2", "attach new",
                                      "attach yb-n1-image-2", "start yb-n1-image-2"])
 
+    def test_gcp_failed_reattach_that_attached_the_root_starts_the_instance(self):
+        gcp = FakeGcpInstance("yb-n1", attach_error=RuntimeError("attach failed"),
+                              late_reattach_error=RuntimeError("setting auto-delete failed"))
+
+        self.assertEqual("attach failed", str(gcp.swap()))
+        self.assertEqual(gcp.calls, ["detach yb-n1", "attach new", "attach yb-n1",
+                                     "start yb-n1"])
+
     def test_gcp_failed_detach_that_detached_the_root_reattaches_it(self):
         gcp = FakeGcpInstance("yb-n1", late_detach_error=RuntimeError("detach waiter failed"))
 
@@ -669,15 +729,16 @@ GCP_DISK_URL = "https://www.googleapis.com/compute/v1/projects/p/zones/z/disks/{
 
 
 class FakeGcpInstance:
-    """Instance yb-n1 with one boot slot. The given errors are raised by the first detach and by
-    attaching the replacement, disk "new"; the late ones after the change went through. With an
+    """Instance yb-n1 with one boot slot. The given errors are raised by the first detach, by
+    attaching the replacement, disk "new", and by attaching any other disk (reattach); the late
+    ones after the change went through. With an
     operation type in running, that change instead goes through once it was polled that often.
     The first status_read_failures reads of the operations after an error can't be made, and the
     first instance_read_failures reads of the instance."""
 
     def __init__(self, boot_disk, detach_error=None, late_detach_error=None, attach_error=None,
-                 late_attach_error=None, running=None, check_error=None, status_read_failures=0,
-                 instance_read_failures=0):
+                 late_attach_error=None, late_reattach_error=None, running=None, check_error=None,
+                 status_read_failures=0, instance_read_failures=0):
         self.status_read_failures = status_read_failures
         self.instance_read_failures = instance_read_failures
         self.failed = False
@@ -690,6 +751,7 @@ class FakeGcpInstance:
         self.late_detach_error = late_detach_error
         self.attach_error = attach_error
         self.late_attach_error = late_attach_error
+        self.late_reattach_error = late_reattach_error
         self.calls = []
         self.cloud = MagicMock()
         self.cloud.name = "gcp"
@@ -778,3 +840,5 @@ class FakeGcpInstance:
         if name == "new" and self.late_attach_error:
             self.failed = True
             raise self.late_attach_error
+        if name != "new" and self.late_reattach_error:
+            raise self.late_reattach_error
