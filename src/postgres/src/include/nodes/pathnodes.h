@@ -2387,8 +2387,7 @@ typedef struct Path
  *
  * 'yb_bitmap_idx_filters' is the list of RestrictInfos that 'indexselectivity'
  * counts as storage filters of a bitmap index scan.  The plan of the scan can
- * apply more filters than these.  Only yb_cost_index() sets the list.  A flat
- * copy of the path that cost_index() costs again keeps the old list.
+ * apply more filters than these.  Only yb_cost_index() sets the list.
  *----------
  */
 typedef struct IndexPath
