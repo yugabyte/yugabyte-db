@@ -306,7 +306,7 @@ Steps for configuring the JDBC client for server authentication in a Kubernetes 
    yugabytedb.key
    ```
 
-   Helm charts earlier than v2026.2 mount these files in `/root/.yugabytedb/`. If your chart is earlier, use that directory in this step and the next.
+   Helm charts earlier than v2026.1.3 mount these files in `/root/.yugabytedb/`. If your chart is earlier, use that directory in this step and the next.
 
 1. Download these files to your system and proceed to step 2 under [Set up SSL certificates](#set-up-ssl-certificates-for-java-applications).
 
