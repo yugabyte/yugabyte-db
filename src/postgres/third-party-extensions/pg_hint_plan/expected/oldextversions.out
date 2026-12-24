@@ -133,24 +133,6 @@ Objects in extension "pg_hint_plan"
  type hint_plan.hints[]
 (4 rows)
 
-ALTER EXTENSION pg_hint_plan UPDATE TO "1.3.8";
-\dx+ pg_hint_plan
-Objects in extension "pg_hint_plan"
-       Object description        
----------------------------------
- sequence hint_plan.hints_id_seq
- table hint_plan.hints
-(2 rows)
-
-ALTER EXTENSION pg_hint_plan UPDATE TO "1.3.9";
-\dx+ pg_hint_plan
-Objects in extension "pg_hint_plan"
-       Object description        
----------------------------------
- sequence hint_plan.hints_id_seq
- table hint_plan.hints
-(2 rows)
-
 ALTER EXTENSION pg_hint_plan UPDATE TO "1.4";
 \dx+ pg_hint_plan
 Objects in extension "pg_hint_plan"
@@ -216,24 +198,6 @@ Objects in extension "pg_hint_plan"
  type hint_plan.hints
  type hint_plan.hints[]
 (4 rows)
-
-ALTER EXTENSION pg_hint_plan UPDATE TO "1.4.1";
-\dx+ pg_hint_plan
-Objects in extension "pg_hint_plan"
-       Object description        
----------------------------------
- sequence hint_plan.hints_id_seq
- table hint_plan.hints
-(2 rows)
-
-ALTER EXTENSION pg_hint_plan UPDATE TO "1.4.2";
-\dx+ pg_hint_plan
-Objects in extension "pg_hint_plan"
-       Object description        
----------------------------------
- sequence hint_plan.hints_id_seq
- table hint_plan.hints
-(2 rows)
 
 ALTER EXTENSION pg_hint_plan UPDATE TO "1.5";
 \dx+ pg_hint_plan
@@ -354,8 +318,8 @@ Objects in extension "pg_hint_plan"
  application_name | text    |           | not null | 
  hints            | text    |           | not null | 
 Indexes:
-    "hints_pkey" PRIMARY KEY, btree (id)
-    "hints_id_and_app" UNIQUE, btree (query_id, application_name)
+    "hints_pkey" PRIMARY KEY, lsm (id HASH)
+    "hints_id_and_app" UNIQUE, lsm (query_id HASH, application_name ASC)
 
 ALTER EXTENSION pg_hint_plan UPDATE TO "1.7.1";
 \dx+ pg_hint_plan
@@ -412,16 +376,7 @@ Objects in extension "pg_hint_plan"
  type hint_plan.hints[]
 (4 rows)
 
-ALTER EXTENSION pg_hint_plan UPDATE TO "1.5.1";
-\dx+ pg_hint_plan
-Objects in extension "pg_hint_plan"
-       Object description        
----------------------------------
- sequence hint_plan.hints_id_seq
- table hint_plan.hints
-(2 rows)
-
-ALTER EXTENSION pg_hint_plan UPDATE TO "1.5.1-yb-1.0";
+ALTER EXTENSION pg_hint_plan UPDATE TO "1.9.0-yb-1.0";
 \dx+ pg_hint_plan
    Objects in extension "pg_hint_plan"
             Object description            
@@ -429,6 +384,8 @@ ALTER EXTENSION pg_hint_plan UPDATE TO "1.5.1-yb-1.0";
  function hint_plan.yb_cache_invalidate()
  sequence hint_plan.hints_id_seq
  table hint_plan.hints
-(3 rows)
+ type hint_plan.hints
+ type hint_plan.hints[]
+(5 rows)
 
 DROP EXTENSION pg_hint_plan;

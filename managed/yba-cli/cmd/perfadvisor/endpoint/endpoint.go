@@ -18,14 +18,14 @@ import (
 )
 
 // EndpointCmd set of commands manage the external Perf Advisor destinations a
-// universe registered in online mode forwards its collected data to.
+// universe registered in connected mode forwards its collected data to.
 var EndpointCmd = &cobra.Command{
 	Use:     "endpoint",
 	Aliases: []string{"endpoints", "ep"},
 	Short:   "Manage YugabyteDB Anywhere Perf Advisor endpoints",
 	Long: "Manage the external Perf Advisor destinations that universes " +
-		"registered in online mode forward their collected data to. Requires " +
-		"Perf Advisor online mode to be enabled for the customer.",
+		"registered in connected mode forward their collected data to. Requires " +
+		"Perf Advisor connected mode to be enabled for the customer.",
 	Run: func(cmd *cobra.Command, args []string) {
 		cmd.Help()
 	},
