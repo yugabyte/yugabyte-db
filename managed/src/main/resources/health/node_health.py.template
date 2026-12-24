@@ -87,8 +87,6 @@ CQL_AUTH_FAILURE_MESSAGE = \
 K8S_CERTS_PATH = "/opt/certs/yugabyte/"
 K8S_CERT_FILE_PATH = os.path.join(K8S_CERTS_PATH, "ca.crt")
 
-K8S_CLIENT_CERTS_PATH = "/root/.yugabytedb/"
-K8S_CLIENT_CA_CERT_FILE_PATH = os.path.join(K8S_CLIENT_CERTS_PATH, "root.crt")
 
 # Postgres puts its socket directory here when the tserver's --tmp_dir is longer than 60 chars.
 PG_DEFAULT_TMP_DIR = "/tmp"
@@ -990,9 +988,6 @@ class NodeChecker():
             self.yb_home_dir, "yugabyte-client-tls-config/node.{}.crt".format(self.node))
 
     def get_client_ca_certificate_path(self):
-        if self.is_k8s:
-            return K8S_CLIENT_CA_CERT_FILE_PATH
-
         return os.path.join(self.yb_home_dir, ".yugabytedb/root.crt")
 
     def check_node_to_node_ca_certificate_expiration(self):
@@ -3774,7 +3769,9 @@ def main():
         coordinator.add_check(checker, "check_node_to_node_certificate_expiration")
         coordinator.add_check(checker, "check_node_to_node_runtime_certificate_expiration")
     if n.enable_tls_client:
-        coordinator.add_check(checker, "check_client_ca_certificate_expiration")
+        # Kubernetes pods hold no client certs (PLAT-24440).
+        if not n.is_k8s:
+            coordinator.add_check(checker, "check_client_ca_certificate_expiration")
         if not n.root_and_client_root_ca_same:
             coordinator.add_check(checker, "check_client_to_node_ca_certificate_expiration")
             coordinator.add_check(checker, "check_client_to_node_certificate_expiration")
