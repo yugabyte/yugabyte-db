@@ -186,13 +186,7 @@ public class TestClientEncodingReplay extends BaseYsqlConnMgr {
       PipelineResult result = client.createPipeline()
           .query("SET TimeZone = 'america/new_york'")
           .run();
-      List<String> reported = new ArrayList<>();
-      for (Pair<String, String> status : result.parameterStatuses()) {
-        if (status.getFirst().equals("TimeZone")) {
-          reported.add(status.getSecond());
-        }
-      }
-      assertEquals(Arrays.asList("America/New_York"), reported);
+      assertEquals(Arrays.asList("America/New_York"), reportedValues(result, "TimeZone"));
       assertNotNull("Connection Manager did not store TimeZone as set",
           tailer.waitForLogRegex("TimeZone = america/new_york, flags", 10, TimeUnit.SECONDS));
       try (WireConn holder = pinCurrentBackend(db, client)) {
