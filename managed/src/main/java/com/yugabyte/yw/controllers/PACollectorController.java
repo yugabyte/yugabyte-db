@@ -370,7 +370,17 @@ public class PACollectorController extends AuthenticatedController {
       return YBPSuccess.empty();
     }
 
-    perfAdvisorService.getOrBadRequest(customerUUID, paCollectorUuid);
+    PACollector collector = perfAdvisorService.getOrBadRequest(customerUUID, paCollectorUuid);
+    if (isCollectionOff(universe, collector)) {
+      // Nothing to disable, so no task; the request itself is still audited.
+      auditService()
+          .createAuditEntryWithReqBody(
+              request,
+              Audit.TargetType.Universe,
+              universeUUID.toString(),
+              Audit.ActionType.PACollectorUnregister);
+      return YBPSuccess.empty();
+    }
 
     UnregisterUniverseFromPACollector.Params params =
         new UnregisterUniverseFromPACollector.Params();
@@ -442,6 +452,20 @@ public class PACollectorController extends AuthenticatedController {
   }
 
   /**
+   * Whether the universe is registered with collection OFF, which checkRegistered already reports
+   * as not registered: there is nothing to disable. A collector that can't be asked falls through
+   * to the task, which copes with that.
+   */
+  private boolean isCollectionOff(Universe universe, PACollector collector) {
+    try {
+      return currentRegistrationMode(universe, collector) == PaRegistrationMode.OFF;
+    } catch (Exception e) {
+      log.warn("Could not read the PA registration of universe {}", universe.getUniverseUUID(), e);
+      return false;
+    }
+  }
+
+  /**
    * The mode query parameter supersedes {@code advancedObservability}, which predates connected
    * mode and stays accepted so existing callers keep working.
    */
@@ -451,16 +475,22 @@ public class PACollectorController extends AuthenticatedController {
     if (StringUtils.isEmpty(mode)) {
       registrationMode = PaRegistrationMode.of(Boolean.TRUE.equals(advancedObservability));
     } else {
-      try {
-        registrationMode = PaRegistrationMode.valueOf(mode.toUpperCase());
-      } catch (IllegalArgumentException e) {
-        throw new PlatformServiceException(
-            BAD_REQUEST,
-            "Unknown registration mode '"
-                + mode
-                + "'. Expected one of "
-                + Arrays.toString(PaRegistrationMode.values()));
-      }
+      // OFF is YBA's own registration for PA metrics, not a mode a user asks for: a universe
+      // registered OFF looks automatic, and is deleted when PA metrics are turned off.
+      List<PaRegistrationMode> requestable =
+          Arrays.stream(PaRegistrationMode.values()).filter(PaRegistrationMode::collects).toList();
+      registrationMode =
+          requestable.stream()
+              .filter(m -> m.name().equalsIgnoreCase(mode))
+              .findFirst()
+              .orElseThrow(
+                  () ->
+                      new PlatformServiceException(
+                          BAD_REQUEST,
+                          "Unknown registration mode '"
+                              + mode
+                              + "'. Expected one of "
+                              + requestable));
     }
     // PA rejects an ONLINE universe with no destination too, but failing here keeps the user out
     // of a task that can only fail.
