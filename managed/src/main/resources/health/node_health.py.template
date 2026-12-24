@@ -1313,9 +1313,12 @@ class NodeChecker():
             metric = Metric.from_definition(YB_NODE_OOM_KILLS_10MIN).add_value(oom_kills)
             return e.fill_and_return_entry([oom_kills], has_error=False, metrics=[metric])
 
-        # Typically happens when the user is not in the systemd-journal group - which is possible
+        # Happens when the user is not in the systemd-journal group - which is possible. A retry
+        # can't fix that, hence has_error=False. The alert falls back to node_vmstat_oom_kill.
+        no_permission = ("insufficient permissions" in oom_kills
+                         or "not seeing messages from" in oom_kills)
         return e.fill_and_return_entry(['Wrong OOM kills count {}'.format(oom_kills)],
-                                       has_error=True)
+                                       has_error=not no_permission)
 
     def check_postmaster_rss(self):
         logging.info("Checking postmaster RSS on node {}".format(self.node))
