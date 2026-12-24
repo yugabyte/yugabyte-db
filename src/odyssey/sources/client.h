@@ -310,14 +310,12 @@ static inline int64_t yb_parse_ms_guc_us(const char *value)
 
 /*
  * YB: Set the client's idle_session_timeout from the value Postgres reported
- * for it, 0 if there is none (NULL).
+ * for it.
  */
 static inline void yb_client_set_idle_session_timeout(od_client_t *client,
 						      const char *value)
 {
 	client->yb_idle_session_timeout_us = 0;
-	if (value == NULL)
-		return;
 
 	int64_t timeout_us = yb_parse_ms_guc_us(value);
 	if (timeout_us > 0)

@@ -1102,12 +1102,16 @@ static inline int od_backend_startup(od_server_t *server,
 							 ->yb_vars_startup,
 						name, name_len, value,
 						value_len);
-					if (strcmp("idle_session_timeout",
-						   name) == 0)
-						yb_client_set_idle_session_timeout(
-							client->yb_external_client,
-							value);
 				}
+
+				/*
+				 * A startup value, or with no flags a default of the
+				 * role, database or server.
+				 */
+				if (strcmp("idle_session_timeout", name) == 0)
+					yb_client_set_idle_session_timeout(
+						client->yb_external_client,
+						value);
 			} else if ((name_len != sizeof("session_authorization") ||
 				strncmp(name, "session_authorization", name_len))) {
 				// set server parameters, ignore startup session_authorization
@@ -1715,17 +1719,10 @@ int od_backend_update_parameter(od_server_t *server, char *context, char *data,
 		} else if (flags & YB_PARAM_STATUS_SESSION_VAL_RESET) {
 			yb_kiwi_vars_remove_if_exists(&client->yb_vars_session,
 						      name, name_len);
-			/*
-			 * The reported value is the one restored. It is the
-			 * client's only if the startup packet set it, not a
-			 * default of the role or database.
-			 */
+			/* The reported value is the one restored */
 			if (is_idle_session_timeout)
-				yb_client_set_idle_session_timeout(
-					client,
-					(flags & YB_PARAM_STATUS_SOURCE_STARTUP) ?
-						value :
-						NULL);
+				yb_client_set_idle_session_timeout(client,
+								   value);
 		}
 	}
 

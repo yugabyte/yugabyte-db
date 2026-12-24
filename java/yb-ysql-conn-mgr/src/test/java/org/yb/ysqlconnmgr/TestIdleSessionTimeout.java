@@ -41,7 +41,7 @@ public class TestIdleSessionTimeout extends BaseYsqlConnMgr {
 
   private static final String ROLE = "idle_timeout_user";
 
-  // A role with idle_session_timeout set by ALTER ROLE, which Connection Manager does not see.
+  // A role with idle_session_timeout set by ALTER ROLE.
   private static final String ROLE_WITH_DEFAULT = "idle_timeout_default_user";
 
   // Conn mgr checks a client's idle time when its loop wakes, at least once a minute.
@@ -160,11 +160,10 @@ public class TestIdleSessionTimeout extends BaseYsqlConnMgr {
     }
   }
 
-  // After a RESET, the value Postgres restores is the client's only if its startup packet set it.
-  // One restored from the role's default is not enforced on the client, and must not expire the
-  // backend either.
+  // A timeout from the role's default applies from login, and a RESET restores it, as it does a
+  // startup value.
   @Test
-  public void testResetRestoresOnlyStartupValue() throws Exception {
+  public void testRoleDefaultAndResetAreEnforced() throws Exception {
     restartWithSingleBackend();
     try (Connection conn = getConnectionBuilder()
              .withConnectionEndpoint(ConnectionEndpoint.POSTGRES).connect();
@@ -174,20 +173,21 @@ public class TestIdleSessionTimeout extends BaseYsqlConnMgr {
     }
 
     try (Connection startupClient = connectAsRole("-c idle_session_timeout=1s");
-         Connection defaultClient = connectAs(ROLE_WITH_DEFAULT, null)) {
-      int defaultClientPid = backendPid(defaultClient);
-      for (Connection client : new Connection[] {startupClient, defaultClient}) {
+         Connection resetToDefaultClient = connectAs(ROLE_WITH_DEFAULT, null);
+         Connection loginDefaultClient = connectAs(ROLE_WITH_DEFAULT, null)) {
+      for (Connection client : new Connection[] {startupClient, resetToDefaultClient}) {
         try (Statement stmt = client.createStatement()) {
           stmt.execute("SET idle_session_timeout = '30min'");
           stmt.execute("RESET idle_session_timeout");
         }
       }
+      assertEquals(1, selectOne(loginDefaultClient));
 
       waitForIdleSessionCheck();
 
       assertClosedByIdleSessionTimeout(startupClient);
-      assertEquals(1, selectOne(defaultClient));
-      assertEquals("The pooled backend was replaced", defaultClientPid, backendPid(defaultClient));
+      assertClosedByIdleSessionTimeout(resetToDefaultClient);
+      assertClosedByIdleSessionTimeout(loginDefaultClient);
     }
   }
 
