@@ -31,7 +31,7 @@ unversioned: true
 
 <!-- The steps from here to the end of "Connect to the cluster" are duplicated in yugabyte-cloud/cloud-quickstart/_index.md. Keep both in sync. -->
 
-The quickest way to get started with YugabyteDB Aeon is to create a free **Serverless Postgres** cluster (one per organization) with 1 AMP vCPU and 8 GiB of memory. No credit card required.
+The quickest way to get started with YugabyteDB Aeon is to create a free **Serverless Postgres** cluster (one per organization) with 1 vCPU and 8 GiB of memory. No credit card required.
 
 1. [Sign up](https://cloud.yugabyte.com/signup?utm_medium=direct&utm_source=docs&utm_campaign=YBM_signup).
 1. [Log in](https://cloud.yugabyte.com/login).

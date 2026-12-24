@@ -24,7 +24,7 @@ For snapshots and point-in-time recovery, see [Back up and restore](../backups/)
 
 A branch is an isolated, zero-copy clone of a database. The cluster starts with a `main` branch, and you fork other branches from it. The new branch starts with the parent's data, and writes to the branch stay on the branch. Creating a branch does not add storage cost. Additional storage is charged only when branch data changes.
 
-Each branch has its own PostgreSQL extensions and settings. A branch can have one [read-write endpoint](#manage-endpoints), with its own URL, AMP vCPU, memory, and trusted IP addresses. A new branch has no endpoint until you add one. Without an endpoint, a branch keeps its data and runs no compute.
+Each branch has its own PostgreSQL extensions and settings. A branch can have one [read-write endpoint](#manage-endpoints), with its own URL, vCPU, memory, and trusted IP addresses. A new branch has no endpoint until you add one. Without an endpoint, a branch keeps its data and runs no compute.
 
 Fork a branch when you need a separate copy of the data:
 
@@ -112,7 +112,7 @@ An endpoint added to a branch keeps the password from when you [created the clus
 
 ### Edit compute
 
-Edit compute to resize an endpoint (scale vertically). Change the AMP vCPU and memory when the workload on that branch needs more capacity, or when a smaller size is enough.
+Edit compute to resize an endpoint (scale vertically). Change the vCPU and memory when the workload on that branch needs more capacity, or when a smaller size is enough.
 
 To edit the compute of an endpoint, do the following:
 

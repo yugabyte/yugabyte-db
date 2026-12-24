@@ -32,7 +32,7 @@ The **Overview** tab displays a summary of the cluster, along with time series c
 The summary includes the following:
 
 - **Provider** and **Region** where the cluster is deployed.
-- **Total AMP vCPU** and **Total Memory** of all the cluster's endpoints.
+- **Total vCPU** and **Total Memory** of all the cluster's endpoints.
 - **Endpoints**, the number of compute endpoints in the cluster.
 - **Cluster ID**, which you can copy.
 
@@ -42,7 +42,7 @@ The **Key Metrics** section displays the following charts.
 | :--- | :--- | :--- |
 | SQL Operations/Sec | The number of SQL statements run per second. | If the count drops significantly below average, it might indicate an application connection failure. If the count is much higher than average, it could indicate a DDoS, security incident, and so on. Coordinate with your application team because there could be legitimate reasons for dips and spikes. |
 | SQL Average Latency (ms) | The average time (in milliseconds) to run a SQL statement. | When latency is close to or higher than your application SLA, it may be a cause for concern. Spikes can also come from occasional expensive queries, such as `count(*)` on a large table. |
-| CPU Usage (Percent) | The percentage of the endpoint's AMP vCPU in use. | If usage stays high, consider a larger compute size for the endpoint. |
+| CPU Usage (Percent) | The percentage of the endpoint's vCPU in use. | If usage stays high, consider a larger compute size for the endpoint. |
 | Disk Usage (GiB) | The amount of storage used by the cluster's data. | Shows how your data grows over time. |
 
 ## Monitoring
@@ -73,10 +73,10 @@ The **Monitoring** tab groups metrics on the following tabs:
 
 | Graph | Description | Use |
 | :--- | :--- | :--- |
-| CPU Usage (Percent) | The percentage of the endpoint's AMP vCPU in use. | If usage stays high, consider a larger compute size for the endpoint. |
+| CPU Usage (Percent) | The percentage of the endpoint's vCPU in use. | If usage stays high, consider a larger compute size for the endpoint. |
 | Memory Usage (Percent) | The percentage of the endpoint's memory in use. | If usage stays high, consider a larger compute size for the endpoint. |
-| vCPU Usage | The amount of AMP vCPU in use. | Compare with the endpoint's compute size. |
-| CPU Throttling (Percent) | The percentage of CPU scheduling periods in which the endpoint reached its AMP vCPU limit and was held back. | Sustained throttling means the workload needs more AMP vCPU. |
+| vCPU Usage | The amount of vCPU in use. | Compare with the endpoint's compute size. |
+| CPU Throttling (Percent) | The percentage of CPU scheduling periods in which the endpoint reached its vCPU limit and was held back. | Sustained throttling means the workload needs more vCPU. |
 | Memory Breakdown (GiB) | Memory used by the endpoint's processes (RSS) and by its page cache, against its memory limit. | Shows whether memory use is from processes or cache. |
 | Resource Pressure (Percent) | The percentage of time that work on the endpoint was stalled waiting for CPU, memory, or I/O. | Sustained pressure means the endpoint is undersized for the workload. |
 | Network Traffic | The amount of data received and transmitted per second. | Shows the amount of network traffic to and from the endpoint. |

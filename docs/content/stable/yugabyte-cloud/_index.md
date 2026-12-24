@@ -50,10 +50,10 @@ Use [Distributed Postgres](distributed-postgres/) for production applications th
 | | [Serverless Postgres](serverless/) | [Distributed Postgres](distributed-postgres/) |
 | :--- | :--- | :--- |
 | Best for | PostgreSQL applications, and fleets of databases with one per application or tenant | Production applications that need high availability, more nodes, or several regions |
-| Start | One free cluster per organization, with 1 AMP vCPU and 8 GiB RAM | Billed per vCPU. [Free trial](managed-freetrial/) credits are available |
+| Start | One free cluster per organization, with 1 vCPU and 8 GiB RAM | Billed per vCPU. [Free trial](managed-freetrial/) credits are available |
 | Availability | Runs on a shared pool, with resources isolated between tenants | Fault tolerance across nodes, availability zones, or regions |
 | Topology | One database per application or tenant. Fork zero-copy branches for separate copies of the data | Single region, replicate across regions, partition by region, and read replicas |
-| Scale | Resize the AMP vCPU and memory of an endpoint | Add or remove nodes, or change vCPUs and disk size |
+| Scale | Resize the vCPU and memory of an endpoint | Add or remove nodes, or change vCPUs and disk size |
 | Network | Public endpoint with trusted IP addresses | VPC peering or a private link, plus IP allow lists |
 
 ## More resources

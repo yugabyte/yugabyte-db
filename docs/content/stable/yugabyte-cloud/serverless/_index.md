@@ -28,7 +28,7 @@ A Serverless Postgres cluster includes the following features:
 
 Your organization has a single account for serverless clusters, created when you create your first Serverless Postgres cluster.
 
-Serverless Postgres is free to start. The free tier includes one cluster per organization, with 1 AMP vCPU and 8 GiB RAM.
+Serverless Postgres is free to start. The free tier includes one cluster per organization, with 1 vCPU and 8 GiB RAM.
 
 To use larger sizes or more clusters, create a [billing profile](../cloud-admin/cloud-billing-profile/) for the serverless account. Only Admin users can create a billing profile.
 

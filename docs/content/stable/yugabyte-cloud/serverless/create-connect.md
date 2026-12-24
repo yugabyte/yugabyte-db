@@ -46,12 +46,12 @@ The engine seeds the cluster with a set of extensions. **PostgreSQL** is the def
 
 Choose a size:
 
-- **Small**: 1 AMP vCPU and 8 GiB.
-- **Medium**: 2 AMP vCPU and 16 GiB.
-- **Large**: 4 AMP vCPU and 32 GiB.
-- **Custom**: Enter the **AMP vCPU** and **Memory**. Enter AMP vCPU as a number of cores or in millicores (for example, `1500m`), and memory in GiB or MiB. Memory must be at least 8 GiB per AMP vCPU.
+- **Small**: 1 vCPU and 8 GiB.
+- **Medium**: 2 vCPU and 16 GiB.
+- **Large**: 4 vCPU and 32 GiB.
+- **Custom**: Enter the **vCPU** and **Memory**. Enter vCPU as a number of cores or in millicores (for example, `1500m`), and memory in GiB or MiB. Memory must be at least 8 GiB per vCPU.
 
-Your organization gets one free cluster, with 1 AMP vCPU and 8 GiB. If you choose a size larger than the free tier, or create more clusters, and the account has no [billing profile](../../cloud-admin/cloud-billing-profile/), you are prompted to create one before the cluster is created.
+Your organization gets one free cluster, with 1 vCPU and 8 GiB. If you choose a size larger than the free tier, or create more clusters, and the account has no [billing profile](../../cloud-admin/cloud-billing-profile/), you are prompted to create one before the cluster is created.
 
 #### Extensions
 
