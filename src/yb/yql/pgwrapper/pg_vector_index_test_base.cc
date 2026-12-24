@@ -913,10 +913,13 @@ bool TestKVFormatter::Entry::LessByHtAndYbctid(const Entry& a, const Entry& b) {
 
 Result<std::string> PgVectorIndexSingleServerDumpTestBase::DumpSingleTabletReverseMapping(
     const std::string& table_name) {
+  const auto table_id = VERIFY_RESULT(yb::FindTableId(cluster_.get(), table_name));
+  // A cluster restart does not wait for the tablet leaders to be elected.
+  RETURN_NOT_OK(WaitForTableLeaders(
+      cluster_.get(), table_id, 30s * kTimeMultiplier, RequireLeaderIsReady::kTrue));
   RETURN_NOT_OK(WaitNoBackgroundInserts(WaitForIntents::kFalse, 30s * kTimeMultiplier));
   RETURN_NOT_OK(cluster_->FlushTablets());
 
-  const auto table_id = VERIFY_RESULT(yb::FindTableId(cluster_.get(), table_name));
   auto table_peers = ListTableActiveTabletLeadersPeers(cluster_.get(), table_id);
   SCHECK(!table_peers.empty(), IllegalState, "Expected at least one active tablet leader");
 
@@ -935,6 +938,8 @@ Result<std::string> PgVectorIndexSingleServerDumpTestBase::DumpSingleTabletRever
 
 Status PgVectorIndexSingleServerDumpTestBase::CompactTabletForTable(const std::string& table_name) {
   const auto table_id = VERIFY_RESULT(yb::FindTableId(cluster_.get(), table_name));
+  RETURN_NOT_OK(WaitForTableLeaders(
+      cluster_.get(), table_id, 30s * kTimeMultiplier, RequireLeaderIsReady::kTrue));
   auto table_peers = ListTableActiveTabletLeadersPeers(cluster_.get(), table_id);
   SCHECK(!table_peers.empty(), IllegalState, "Expected at least one active tablet leader");
   RETURN_NOT_OK(WaitForAllIntentsApplied(cluster_.get(), 10s * kTimeMultiplier));
