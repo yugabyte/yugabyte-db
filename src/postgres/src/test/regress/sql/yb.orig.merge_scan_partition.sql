@@ -21,7 +21,7 @@
 
 -- DISTINCT on the SAOP column, partitioned table in a join
 -- Planning must not fail.  The planner costs a copy of a partition's merge scan
--- path, which the chosen plan does not use (#41130).
+-- path, which the chosen plan does not use (#40820).
 CREATE TABLE part_tbl (r1 int, r2 int, r3 int, PRIMARY KEY (r1 ASC, r2 ASC, r3 ASC))
 PARTITION BY RANGE (r1);
 CREATE TABLE part_tbl1 PARTITION OF part_tbl FOR VALUES FROM (MINVALUE) TO (2);

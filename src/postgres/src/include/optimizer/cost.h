@@ -370,7 +370,5 @@ extern Cost yb_run_cost_for_rows(Cost run_cost, Cost even_run_cost,
 								 double rows);
 extern void yb_cost_append_for_one_partition(PlannerInfo *root,
 											 AppendPath *apath);
-extern void yb_cost_index_path(IndexPath *path, PlannerInfo *root,
-							   double loop_count, bool partial_path);
 
 #endif							/* COST_H */

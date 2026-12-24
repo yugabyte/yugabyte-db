@@ -2017,7 +2017,7 @@ yb_consider_locking_scan(PlannerInfo *root, RelOptInfo *final_rel)
 			new_path = makeNode(IndexPath);
 			memcpy(new_path, original_index_path, sizeof(IndexPath));
 			new_path->yb_index_path_info.yb_lock_mechanism = YB_LOCK_CLAUSE_ON_PK;
-			yb_cost_index_path(new_path, root, /* loop_count= */ 1.0, false);
+			cost_index(new_path, root, /* loop_count= */ 1.0, false);
 		}
 	}
 
