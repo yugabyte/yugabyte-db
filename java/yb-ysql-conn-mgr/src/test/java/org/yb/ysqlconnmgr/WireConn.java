@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
@@ -45,7 +46,7 @@ public class WireConn implements AutoCloseable {
 
   private static final int DEFAULT_SOCKET_TIMEOUT_MS = 30000;
   private static final String USER = "yugabyte";
-  private static final String DATABASE = "yugabyte";
+  private static final String DEFAULT_DATABASE = "yugabyte";
 
   private final Socket socket;
   private final DataOutputStream out;
@@ -64,13 +65,19 @@ public class WireConn implements AutoCloseable {
   }
 
   public Pipeline createPipeline() {
+    return createPipeline(StandardCharsets.UTF_8);
+  }
+
+  // charset is the client_encoding the session is on: it encodes query() text and decodes the
+  // DataRow and ParameterStatus values the pipeline reads.
+  public Pipeline createPipeline(Charset charset) {
     if (tailUnread) {
       throw new IllegalStateException(
           "The previous pipeline left responses unread (allowUnreadTail() or"
           + " sendWithoutReading()); they are still queued on this connection and would be"
           + " misread as the new pipeline's");
     }
-    return new Pipeline(this);
+    return new Pipeline(this, charset);
   }
 
   public void sendRaw(byte[] bytes) throws IOException {
@@ -117,7 +124,7 @@ public class WireConn implements AutoCloseable {
   }
 
   public void sendStartup() throws IOException {
-    sendRaw(PgWireProtocol.buildStartupMessage(USER, DATABASE, Collections.emptyMap()));
+    sendRaw(PgWireProtocol.buildStartupMessage(USER, DEFAULT_DATABASE, Collections.emptyMap()));
   }
 
   public void sendSslRequest() throws IOException {
@@ -230,6 +237,7 @@ public class WireConn implements AutoCloseable {
     private int protocolVersion = PgWireProtocol.protocolVersion(3, 0);
     private boolean gssEncRequestFirst = false;
     private boolean declinedSslRequestFirst = false;
+    private String database = DEFAULT_DATABASE;
     private boolean ssl;
 
     Builder(MiniYBCluster cluster) {
@@ -258,6 +266,11 @@ public class WireConn implements AutoCloseable {
     // Bypasses the connection manager when set to POSTGRES.
     public Builder endpoint(ConnectionEndpoint endpoint) {
       this.endpoint = endpoint;
+      return this;
+    }
+
+    public Builder database(String database) {
+      this.database = database;
       return this;
     }
 
@@ -351,9 +364,9 @@ public class WireConn implements AutoCloseable {
         if (ssl) {
           conn = conn.startTls();
         }
-        LOG.info("Sending startup as {}/{}", USER, DATABASE);
+        LOG.info("Sending startup as {}/{}", USER, database);
         conn.sendRaw(PgWireProtocol.buildStartupMessage(
-            protocolVersion, USER, DATABASE, startupParams));
+            protocolVersion, USER, database, startupParams));
         return conn;
       } catch (Exception e) {
         conn.closeAbruptly();

@@ -113,6 +113,15 @@ extern bool yb_conn_mgr_modifying_defaults;
 static const char *yb_conn_mgr_skip_check_name = NULL;
 
 /*
+ * YB: Whether GUC_REPORT values are also reported for the client, in its
+ * encoding. Set to false while processing ConnMgr's 'G' and 'g' packets and
+ * back to true once their GUC reports are sent. ConnMgr never forwards those
+ * reports to the client, and the conversion may fail because client_encoding
+ * may have changed since the value was set.
+ */
+static bool yb_conn_mgr_client_guc_report_enabled = true;
+
+/*
  * YB: GUC storage variables for CM logical-client metadata.
  * Written by Odyssey on every client attach via the 'G' packet; read back
  * by pg_stat_activity through the PgBackendStatus shared memory entry.
@@ -2351,6 +2360,8 @@ YbSetYsqlConnMgrGucDefaults(const char *data, int len)
 	const char *value;
 	bool		skip_check;
 
+	yb_conn_mgr_client_guc_report_enabled = false;
+
 	while (yb_conn_mgr_next_guc_entry(&ptr, end, &name, &value, &skip_check))
 	{
 		GucContext	gucctx = superuser() ? PGC_SU_BACKEND : PGC_BACKEND;
@@ -2388,6 +2399,7 @@ YbResetYsqlConnMgrGucDefaults(void)
 	 */
 	PG_TRY();
 	{
+		yb_conn_mgr_client_guc_report_enabled = false;
 		yb_conn_mgr_modifying_defaults = true;
 		ResetAllOptions();
 	}
@@ -2403,6 +2415,8 @@ YbSetYsqlConnMgrSessionState(const char *data, int len)
 {
 	const char *ptr = data;
 	const char *end = data + len;
+
+	yb_conn_mgr_client_guc_report_enabled = false;
 
 	PG_TRY();
 	{
@@ -3019,6 +3033,8 @@ ReportChangedGUCOptions(void)
 		if (YbIsClientYsqlConnMgr())
 			conf->status &= ~(YB_GUC_VALUE_RESET | YB_GUC_DEFAULT_RESET);
 	}
+
+	yb_conn_mgr_client_guc_report_enabled = true;
 }
 
 /*
@@ -3052,7 +3068,8 @@ ReportGUCOption(struct config_generic *record)
 		{
 			uint8		flags = 0;
 
-			if (record->flags & GUC_REPORT)
+			if ((record->flags & GUC_REPORT) &&
+				yb_conn_mgr_client_guc_report_enabled)
 				flags |= YB_PARAM_STATUS_REPORT_ENABLED;
 
 			/*
@@ -3108,11 +3125,34 @@ ReportGUCOption(struct config_generic *record)
 					break;
 			}
 
-			pq_beginmessage(&msgbuf, 'r');
-			pq_sendstring(&msgbuf, record->name);
-			pq_sendstring(&msgbuf, val);
-			pq_sendbyte(&msgbuf, flags);
-			pq_endmessage(&msgbuf);
+			if (!(flags & YB_PARAM_STATUS_REPORT_ENABLED))
+				YbSendConnMgrParamStatus(record->name, val, flags);
+			else
+			{
+				char	   *client_val = pg_server_to_client(val,
+															 strlen(val));
+
+				if (strcmp(client_val, val) == 0)
+					YbSendConnMgrParamStatus(record->name, val, flags);
+				else
+				{
+					/*
+					 * YB: Send val for ConnMgr to store and replay, then
+					 * client_val for it to forward to the client.
+					 */
+					if (flags & (YB_PARAM_STATUS_SOURCE_STARTUP |
+								 YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION |
+								 YB_PARAM_STATUS_SESSION_VAL_RESET |
+								 YB_PARAM_STATUS_DEFAULT_VAL_RESET))
+						YbSendConnMgrParamStatus(record->name, val,
+												 flags & ~YB_PARAM_STATUS_REPORT_ENABLED);
+					YbSendConnMgrParamStatus(record->name, client_val,
+											 YB_PARAM_STATUS_REPORT_ENABLED);
+				}
+
+				if (client_val != val)
+					pfree(client_val);
+			}
 		}
 		else
 		{
