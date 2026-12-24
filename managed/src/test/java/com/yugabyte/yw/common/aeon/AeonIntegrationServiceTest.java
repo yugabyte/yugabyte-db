@@ -765,6 +765,7 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
     assertThat(config.getYbmAccountId(), equalTo(account.toString()));
     assertThat(config.getYbmProjectId(), equalTo(project.toString()));
     assertThat(config.isIncludeGlobalPaMetrics(), equalTo(false));
+    assertThat(config.isVerifyTls(), equalTo(true));
   }
 
   @Test

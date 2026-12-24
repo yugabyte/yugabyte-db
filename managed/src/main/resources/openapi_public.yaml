@@ -9836,6 +9836,21 @@ components:
           example: https://byoc.cloud.yugabyte.com
         collection_auth:
           $ref: '#/components/schemas/PerfAdvisorEndpointAuth'
+        verify_tls:
+          description: 'Whether the collector verifies the TLS certificates of both
+            endpoints: the chain against its
+
+            trust store and the host name. Turn it off for a destination reached by
+            IP address or
+
+            Kubernetes service name, which cannot present a certificate for that address.
+            Defaults to
+
+            true on create; omit it on an edit to keep the stored value.
+
+            '
+          type: boolean
+          example: true
         ybm_account_id:
           description: 'YugabyteDB Managed account ID. Sent as the YBM-Account-ID
             header on both endpoints, which is

@@ -659,6 +659,9 @@ public class AeonIntegrationService {
         .setMetricsEndpoint(ingest + METRICS_PATH)
         .setMetricsType(ExportMetricsType.otlphttp)
         .setMetricsAuth(auth)
+        // YugabyteDB Aeon's ingest endpoint presents a publicly trusted certificate for its name,
+        // so it is always verified.
+        .setVerifyTls(true)
         .setYbmAccountId(integration.getYbmAccountId().toString())
         .setYbmProjectId(integration.getYbmProjectId().toString())
         .setIncludeGlobalPaMetrics(false);
