@@ -55,6 +55,16 @@ func (p portCheck) Execute() Result {
 		ports = append(ports, viper.GetInt("otelCollector.metricsPort"))
 	}
 
+	if usedPorts := busyPorts(ports); len(usedPorts) > 0 {
+		err := fmt.Errorf("could not listen on port(s) %v - check they are free", usedPorts)
+		res.Error = err
+		res.Status = StatusCritical
+	}
+	return res
+}
+
+// busyPorts returns the ports this host cannot listen on.
+func busyPorts(ports []int) []int {
 	usedPorts := make([]int, 0, len(ports))
 	for _, port := range ports {
 		listener, err := net.Listen("tcp", ":"+strconv.Itoa(port))
@@ -67,9 +77,45 @@ func (p portCheck) Execute() Result {
 			listener.Close()
 		}
 	}
-	if len(usedPorts) > 0 {
-		err := fmt.Errorf("could not listen on port(s) %v - check they are free", usedPorts)
-		res.Error = err
+	return usedPorts
+}
+
+// NewServicePorts checks, on upgrade, the ports of the services the upgrade installs for the first
+// time. The ports of services that already run are in use by them, so the install-time check
+// cannot be rerun.
+var NewServicePorts = &newServicePortsCheck{name: "new_service_ports", skipAllowed: true}
+
+// SetNewServicePorts sets the ports NewServicePorts checks.
+func SetNewServicePorts(ports []int) {
+	NewServicePorts.ports = ports
+}
+
+type newServicePortsCheck struct {
+	name        string
+	skipAllowed bool
+	ports       []int
+}
+
+// Name gets the name of the check
+func (p *newServicePortsCheck) Name() string {
+	return p.name
+}
+
+// SkipAllowed gets if the check can be skipped.
+func (p *newServicePortsCheck) SkipAllowed() bool {
+	return p.skipAllowed
+}
+
+// Execute validates that the new services' ports are free.
+func (p *newServicePortsCheck) Execute() Result {
+	res := Result{
+		Check:  p.name,
+		Status: StatusPassed,
+	}
+	if usedPorts := busyPorts(p.ports); len(usedPorts) > 0 {
+		res.Error = fmt.Errorf(
+			"could not listen on port(s) %v, which services this upgrade adds need - free them,"+
+				" or set another port in yba-ctl.yml", usedPorts)
 		res.Status = StatusCritical
 	}
 	return res
