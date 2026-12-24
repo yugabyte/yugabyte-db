@@ -35,7 +35,7 @@ To avoid this:
 - Use `now()`, `CURRENT_DATE`, and similar functions instead of the strings `'now'`, `'today'`, `'tomorrow'`, and `'yesterday'`.
 - Use the same values for these settings on every connection for a given user and database. Set the defaults with `ALTER ROLE ... SET` or `ALTER DATABASE ... SET` rather than setting them on each connection.
 
-## Avoid relying on session-level planner settings for prepared statements
+## Avoid relying on planner settings in prepared statements
 
 Planner settings, such as `enable_seqscan`, are read when a plan is built, not when it is executed. PostgreSQL can cache a generic plan for a prepared statement and reuse it for later executions (see [PREPARE notes](https://www.postgresql.org/docs/current/sql-prepare.html#SQL-PREPARE-NOTES)). Changing a planner setting after that doesn't rebuild the cached plan.
 
