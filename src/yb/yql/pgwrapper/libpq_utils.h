@@ -532,8 +532,8 @@ Result<bool> TryTerminateBackendWithRunningQuery(
 
 // Waits until the master's LISTEN/NOTIFY bootstrap (a PG backend on yb_system running CREATE TABLE
 // pg_yb_notifications, then CREATE PUBLICATION) has finished, so its RPCs, locks, sessions and
-// catalog writes no longer overlap the test. A master that restarts later finds the publication
-// and does not run the bootstrap again.
+// catalog writes no longer overlap the test. A master that restarts or becomes leader later finds
+// the publication and does not run the bootstrap again.
 // LibPqTestBase and PgMiniTestBase wrap this as a no-arg member; other fixtures pass a lambda that
 // connects to yb_system.
 Status WaitForListenNotifyBootstrap(

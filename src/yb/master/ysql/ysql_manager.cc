@@ -646,13 +646,14 @@ Status YsqlManager::CreateListenNotifyObjects() {
     return Status::OK();
   }
 
-  // The publication is the last object created below, so an earlier run that created it is
-  // complete. A restarted master or a new leader then skips the PG round trip.
-  const auto db_oid = VERIFY_RESULT(sys_catalog_.GetYsqlDatabaseOid(kYbSystemDbName));
-  if (db_oid != kPgInvalidOid) {
-    const auto publications = VERIFY_RESULT(sys_catalog_.ReadPgPublicationInfo(db_oid));
-    for (const auto& [pub_oid, pub_info] : publications) {
+  // A restarted master or a new leader skips the PG round trip if the bootstrap is complete.
+  const auto yb_system_db_oid = VERIFY_RESULT(sys_catalog_.GetYsqlDatabaseOid(kYbSystemDbName));
+  if (yb_system_db_oid != kPgInvalidOid) {
+    const auto publications = VERIFY_RESULT(sys_catalog_.ReadPgPublicationInfo(yb_system_db_oid));
+    for (const auto& [_, pub_info] : publications) {
+      // Is this "pg_yb_notifications_publication", the last object the bootstrap creates?
       if (pub_info.pub_name == kPgYbNotificationsPublicationName) {
+        // Yes. Record in memory that the bootstrap is complete.
         created_listen_notify_objects_.store(true, std::memory_order_release);
         return Status::OK();
       }

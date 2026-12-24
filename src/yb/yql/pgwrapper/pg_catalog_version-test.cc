@@ -613,7 +613,7 @@ class PgCatalogVersionTest : public LibPqTestBase {
     ASSERT_OK(PrepareDBCatalogVersion(&conn_yugabyte));
     RestartClusterWithDBCatalogVersionMode();
     conn_yugabyte = ASSERT_RESULT(Connect());
-    // A bootstrap that runs after the restart leaves yb_system's init file; exclude it.
+    // The bootstrap can still run after the restart and leave yb_system's init file; exclude it.
     const auto yb_system_prefix = Format("$0_", ASSERT_RESULT(conn_yugabyte.FetchRow<PGOid>(
         Format("SELECT oid FROM pg_database WHERE datname = '$0'", master::kYbSystemDbName))));
     // Under per-database catalog version mode, there is one shared rel
@@ -3495,7 +3495,7 @@ TEST_P(PgCatalogVersionConnManagerTest,
 TEST_P(PgCatalogVersionConnManagerTest,
        YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(TestConnectionManagerRelCacheInitRpcCount)) {
   const bool enable_ysql_conn_mgr = GetParam();
-  // As in InvalMessageDeltaTableLoad, the bootstrap must be complete before the restart.
+  // As in InvalMessageDeltaTableLoad, wait so the restarted master has no bootstrap left to run.
   ASSERT_OK(WaitForListenNotifyBootstrap());
   RestartClusterWithInvalMessageEnabled({ "--ysql_use_relcache_file=false" });
   // Create the first logical connection to warm up the tserver cache
