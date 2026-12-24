@@ -2,13 +2,13 @@
 
 ## Introduction
 
-PostgreSQL costs a GIN index scan by the pages that the scan reads from the
-GIN index and from the heap. A ybgin index and its table have no such pages:
-both are DocDB tables. YSQL therefore costs a ybgin index scan by the rows
-that the scan reads from DocDB. Each seek, row and request in DocDB is
-charged what an LSM index scan is charged for it, so that the costs of a
-ybgin index scan, an LSM index scan and a sequential scan of one table are on
-one scale.
+PostgreSQL costs a GIN index scan by an estimate of the pages that the scan
+reads from the GIN index and from the heap. A ybgin index and its table have
+no such pages: both are DocDB tables. YSQL therefore costs a ybgin index scan
+by an estimate of the rows that the scan reads from DocDB. Each seek, row and
+request in DocDB is charged what an LSM index scan is charged for it, so that
+the costs of a ybgin index scan, an LSM index scan and a sequential scan of
+one table are on one scale.
 
 The table rows that DocDB reads for a ybgin index scan are not only the rows
 that satisfy the scan's index condition: for some conditions DocDB reads
