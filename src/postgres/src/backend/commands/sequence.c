@@ -837,9 +837,9 @@ yb_sequence_limit_reached(char *relname, bool is_asc, int64 limit)
 }
 
 /*
- * Called once a sequence function has defined currval() or lastval() on this
- * backend. With ysql_conn_mgr_sequence_support_mode=session that state belongs
- * to the client, so the Connection Manager connection becomes sticky.
+ * YB: Called once a sequence function has defined currval() or lastval() on
+ * this backend. With ysql_conn_mgr_sequence_support_mode=session that state
+ * belongs to the client, so the Connection Manager connection becomes sticky.
  */
 static void
 yb_make_conn_sticky_for_sequence(Relation seqrel)
@@ -1412,14 +1412,15 @@ SetSequence(Oid relid, int64 next, bool iscalled)
 	elm->cached = elm->last;
 
 	/*
-	 * Update the sequence in the YugaByte backend. YugaByte doesn't use the WAL, and we
-	 * didn't allocate memory for buffer, so no need to free it.
+	 * YB: Update the sequence in the YugaByte backend. YugaByte doesn't use
+	 * the WAL, and we didn't allocate memory for buffer, so no need to free
+	 * it.
 	 */
 	if (IsYugaByteEnabled())
 	{
 		/*
-		 * The currval() state set above stays even if the update below fails,
-		 * so make the connection sticky first.
+		 * YB: The currval() state set above stays even if the update below
+		 * fails, so make the connection sticky first.
 		 */
 		if (iscalled)
 			yb_make_conn_sticky_for_sequence(seqrel);
