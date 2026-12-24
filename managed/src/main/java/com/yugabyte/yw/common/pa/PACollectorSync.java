@@ -257,7 +257,7 @@ public class PACollectorSync {
     boolean advancedMetrics = confGetter.getGlobalConf(GlobalConfKeys.paAdvancedMetricsEnabled);
     // Cleared up front, so a flag change during this pass isn't lost; set again if a universe was
     // busy.
-    boolean removeAdvancedMetrics =
+    boolean removalDue =
         !advancedMetrics && !isFollower && advancedMetricsRemovalPending.getAndSet(false);
     for (Customer customer : customers) {
       try {
@@ -379,13 +379,13 @@ public class PACollectorSync {
         }
         if (advancedMetrics && !isFollower) {
           registerForAdvancedMetrics(customer);
-        } else if (removeAdvancedMetrics && !removeAdvancedMetrics(customer)) {
+        } else if (removalDue && !removeOffRegistrations(customer)) {
           advancedMetricsRemovalPending.set(true);
         }
         metricService.setOkStatusMetric(
             buildMetricTemplate(PlatformMetrics.PA_EMBEDDED_COLLECTOR_INIT_STATUS, customer));
       } catch (Exception e) {
-        if (removeAdvancedMetrics) {
+        if (removalDue) {
           advancedMetricsRemovalPending.set(true);
         }
         log.error("Failed to sync PA collectors for customer {}", customer.getUuid(), e);
@@ -427,9 +427,7 @@ public class PACollectorSync {
         log.info("Registered universe {} with PA Collector for PA metrics", universeUuid);
       } catch (Exception e) {
         log.warn(
-            "Failed to register universe {} with PA Collector for PA metrics: {}",
-            universeUuid,
-            e.getMessage());
+            "Failed to register universe {} with PA Collector for PA metrics", universeUuid, e);
       } finally {
         Universe.UNIVERSE_KEY_LOCK.releaseLock(universeUuid);
       }
@@ -463,7 +461,7 @@ public class PACollectorSync {
   }
 
   /** Returns false if a universe was busy and has to wait for the next tick. */
-  private boolean removeAdvancedMetrics(Customer customer) {
+  private boolean removeOffRegistrations(Customer customer) {
     PACollector collector = embeddedCollector(customer);
     // Every OFF registration points its universe at the embedded collector.
     if (collector == null
@@ -476,13 +474,13 @@ public class PACollectorSync {
     for (PerfAdvisorClient.UniverseMetadata metadata :
         perfAdvisorService.listRegisteredUniverses(collector)) {
       if (PaRegistrationMode.of(metadata) == PaRegistrationMode.OFF) {
-        done &= removeAdvancedMetrics(collector, metadata.getId());
+        done &= removeOffRegistration(collector, metadata.getId());
       }
     }
     return done;
   }
 
-  private boolean removeAdvancedMetrics(PACollector collector, UUID universeUuid) {
+  private boolean removeOffRegistration(PACollector collector, UUID universeUuid) {
     // Same lock as registration: a user enabling collection meanwhile must not be undone.
     Universe.UNIVERSE_KEY_LOCK.acquireLock(universeUuid);
     try {
@@ -505,7 +503,7 @@ public class PACollectorSync {
       log.info("Removed universe {} from PA Collector: PA metrics are off", universeUuid);
       return true;
     } catch (Exception e) {
-      log.warn("Failed to remove universe {} from PA Collector: {}", universeUuid, e.getMessage());
+      log.warn("Failed to remove universe {} from PA Collector", universeUuid, e);
       return false;
     } finally {
       Universe.UNIVERSE_KEY_LOCK.releaseLock(universeUuid);
