@@ -638,6 +638,37 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     assertRolledBack();
   }
 
+  /** The process is back on its old flags before yb-controller is started again. */
+  @Test
+  public void testRetryStartsControllerThatAFailedRollbackLeftStopped() throws Exception {
+    startFakeServers();
+    GFlagsUpgradeParams params = paramsWithPrimaryFlags(ADDED_TSERVER_FLAG);
+    params.setYbcInstalled(true);
+    TaskInfo failed = failUpgrade(params, 2);
+    String controller =
+        fakeServers.runningWith("added_tserver").iterator().next().split("/")[0] + "/controller";
+    assertTrue(fakeServers.controllers.contains(controller));
+
+    fakeServers.failStartOf = controller;
+    RollbackSubmission submission = compute(failed);
+    TaskInfo rollback = submitRollback(submission);
+    assertEquals(Failure, rollback.getTaskState());
+    fakeServers.failStartOf = null;
+    assertEquals(Collections.emptySet(), fakeServers.runningWith("added_tserver"));
+    assertFalse(fakeServers.controllers.contains(controller));
+    CustomerTask.create(
+        defaultCustomer,
+        defaultUniverse.getUniverseUUID(),
+        rollback.getUuid(),
+        CustomerTask.TargetType.Universe,
+        submission.getCustomerTaskType(),
+        defaultUniverse.getName());
+
+    assertEquals(Success, retry(rollback).getTaskState());
+    assertTrue(fakeServers.controllers.contains(controller));
+    assertRolledBack();
+  }
+
   /** NON_ROLLING rewrites every server.conf before it stops anything. */
   @Test
   public void testRetryOfNonRollingRestartsEveryProcessStillRunningAnAddedFlag() throws Exception {
@@ -1140,6 +1171,7 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     private final Map<String, String> appended = new ConcurrentHashMap<>();
     private final Set<String> masked = ConcurrentHashMap.newKeySet();
     private final Set<String> stopped = ConcurrentHashMap.newKeySet();
+    private final Set<String> controllers = ConcurrentHashMap.newKeySet();
     private volatile String failStartOf;
     private volatile String failSetFlagOn;
 
@@ -1149,7 +1181,15 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
               inv -> {
                 ServerControlInput input = inv.getArgument(1);
                 String server = key(inv.getArgument(0), input.getServerName());
-                if (input.getControlType() == ServerControlType.STOP) {
+                if (server.endsWith("/controller")) {
+                  if (input.getControlType() == ServerControlType.STOP) {
+                    controllers.remove(server);
+                  } else if (server.equals(failStartOf)) {
+                    throw new RuntimeException("Failed to start");
+                  } else {
+                    controllers.add(server);
+                  }
+                } else if (input.getControlType() == ServerControlType.STOP) {
                   stopped.add(server);
                   running.remove(server);
                 } else if (server.equals(failStartOf)) {
@@ -1266,7 +1306,11 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     }
 
     private String key(NodeAgent nodeAgent, String serverName) {
-      return nodeAgent.getIp() + "/" + (serverName.contains("master") ? "master" : "tserver");
+      return nodeAgent.getIp()
+          + "/"
+          + (serverName.contains("master")
+              ? "master"
+              : serverName.contains("controller") ? "controller" : "tserver");
     }
   }
 }

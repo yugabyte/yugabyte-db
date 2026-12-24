@@ -17,6 +17,7 @@ import com.yugabyte.yw.controllers.handlers.GFlagsAuditHandler;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
+import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeOption;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
@@ -216,7 +217,9 @@ public class RollbackGFlagsUpgrade extends GFlagsUpgrade {
             })
         .setSubTaskGroupType(getTaskSubGroupType());
     // A process the failed run left stopped is restarted, since its in-memory flags can't be read.
-    // A node it left mid-update with every process already on "before" only needs its state back.
+    // A node left mid-update with every process already on "before" needs no restart, but an
+    // earlier
+    // attempt of this rollback may have failed before it started yb-controller again.
     Set<String> restarted =
         getNodesToBeRestarted().getAllNodes().stream()
             .map(NodeDetails::getNodeName)
@@ -226,6 +229,12 @@ public class RollbackGFlagsUpgrade extends GFlagsUpgrade {
             .filter(n -> n.state == getNodeState() && !restarted.contains(n.nodeName))
             .collect(Collectors.toList());
     if (!leftMidUpdate.isEmpty()) {
+      if (taskParams().isYbcInstalled()
+          && taskParams().upgradeOption != UpgradeOption.NON_RESTART_UPGRADE) {
+        createServerControlTasks(leftMidUpdate, ServerType.CONTROLLER, "start")
+            .setSubTaskGroupType(getTaskSubGroupType());
+        createWaitForYbcServerTask(leftMidUpdate).setSubTaskGroupType(getTaskSubGroupType());
+      }
       createSetNodeStateTasks(leftMidUpdate, NodeDetails.NodeState.Live)
           .setSubTaskGroupType(getTaskSubGroupType());
     }
