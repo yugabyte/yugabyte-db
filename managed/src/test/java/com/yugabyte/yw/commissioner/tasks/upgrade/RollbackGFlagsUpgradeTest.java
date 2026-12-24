@@ -512,6 +512,24 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
 
   /** The upgrade fails after it persisted its flags, which turned YCQL off in the intent too. */
   @Test
+  public void testRollbackPutsBackAFlagTheUpgradeRemoved() throws Exception {
+    startFakeServers();
+    Map<String, Map<String, String>> confsBefore = new HashMap<>(fakeServers.serverConfs);
+    Set<String> tservers = fakeServers.runningWith("tserver_flag", "t0");
+    assertEquals(3, tservers.size());
+    TaskInfo failed =
+        failUpgrade(
+            paramsWithPrimaryFlags(SpecificGFlags.construct(Map.of("master_flag", "m0"), Map.of())),
+            2);
+    assertEquals(2, fakeServers.runningWith("tserver_flag", "t0").size());
+
+    assertEquals(Success, submitRollback(compute(failed)).getTaskState());
+    assertEquals(confsBefore, fakeServers.serverConfs);
+    assertEquals(tservers, fakeServers.runningWith("tserver_flag", "t0"));
+    assertRolledBack();
+  }
+
+  @Test
   public void testRollbackAfterPersistRestoresServerConfs() throws Exception {
     startFakeServers();
     Map<String, Map<String, String>> confsBefore = new HashMap<>(fakeServers.serverConfs);
