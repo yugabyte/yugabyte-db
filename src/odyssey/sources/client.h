@@ -302,7 +302,7 @@ static inline int64_t yb_parse_ms_guc_us(const char *value)
 	char *end;
 	errno = 0;
 	unsigned long long ms = strtoull(value, &end, 10);
-	if (end == value || *end != '\0' || errno != 0 || *value == '-' ||
+	if (*value == '\0' || *end != '\0' || errno != 0 || *value == '-' ||
 	    ms > INT64_MAX / 1000)
 		return -1;
 	return (int64_t)(ms * 1000);

@@ -21,7 +21,7 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.util.Collections;
+import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
@@ -60,6 +60,21 @@ public class TestIdleSessionTimeout extends BaseYsqlConnMgr {
   protected void customizeMiniClusterBuilder(MiniYBClusterBuilder builder) {
     super.customizeMiniClusterBuilder(builder);
     builder.replicationFactor(1);
+    builder.addCommonTServerFlags(SINGLE_BACKEND_FLAGS);
+  }
+
+  // The tests share the cluster, so an earlier one may have created the roles.
+  @Before
+  public void createRoles() throws Exception {
+    try (Connection conn = getConnectionBuilder()
+             .withConnectionEndpoint(ConnectionEndpoint.POSTGRES).connect();
+         Statement stmt = conn.createStatement()) {
+      for (String role : new String[] {ROLE, ROLE_WITH_DEFAULT}) {
+        stmt.execute("DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '"
+            + role + "') THEN CREATE ROLE " + role + " LOGIN; END IF; END $$");
+      }
+      stmt.execute("ALTER ROLE " + ROLE_WITH_DEFAULT + " SET idle_session_timeout = '1s'");
+    }
   }
 
   private Connection connectAs(String user, String options) throws Exception {
@@ -96,15 +111,6 @@ public class TestIdleSessionTimeout extends BaseYsqlConnMgr {
     }
   }
 
-  private void restartWithSingleBackend() throws Exception {
-    restartClusterWithAdditionalFlags(Collections.emptyMap(), SINGLE_BACKEND_FLAGS);
-    try (Connection conn = getConnectionBuilder()
-             .withConnectionEndpoint(ConnectionEndpoint.POSTGRES).connect();
-         Statement stmt = conn.createStatement()) {
-      stmt.execute("CREATE ROLE " + ROLE + " LOGIN");
-    }
-  }
-
   private static void assertClosedByIdleSessionTimeout(Connection conn) {
     try {
       selectOne(conn);
@@ -117,14 +123,11 @@ public class TestIdleSessionTimeout extends BaseYsqlConnMgr {
     fail("The idle client was not closed after its idle_session_timeout");
   }
 
-  // The pooled backend must not exit because of a client's idle_session_timeout. With a single
-  // backend, a backend that exited is replaced by a new process, which shows as a new PID. The
-  // second client's attach replaces a dead backend, so checking that client's query alone would
-  // not notice the exit.
+  // The pooled backend must not exit because of a client's idle_session_timeout. The test compares
+  // backend PIDs: if the backend had exited, the second client would be given a new one and its
+  // query would still succeed.
   @Test
   public void testBackendDoesNotExitOnClientTimeout() throws Exception {
-    restartWithSingleBackend();
-
     try (Connection timeoutClient = connectAsRole(); Connection otherClient = connectAsRole()) {
       int pid = backendPid(timeoutClient);
       try (Statement stmt = timeoutClient.createStatement()) {
@@ -141,8 +144,6 @@ public class TestIdleSessionTimeout extends BaseYsqlConnMgr {
   // longer than that, while a client without a timeout is not.
   @Test
   public void testIdleClientIsClosed() throws Exception {
-    restartWithSingleBackend();
-
     try (Connection setClient = connectAsRole();
          Connection startupClient = connectAsRole("-c idle_session_timeout=1s");
          Connection plainClient = connectAsRole()) {
@@ -164,14 +165,6 @@ public class TestIdleSessionTimeout extends BaseYsqlConnMgr {
   // startup value.
   @Test
   public void testRoleDefaultAndResetAreEnforced() throws Exception {
-    restartWithSingleBackend();
-    try (Connection conn = getConnectionBuilder()
-             .withConnectionEndpoint(ConnectionEndpoint.POSTGRES).connect();
-         Statement stmt = conn.createStatement()) {
-      stmt.execute("CREATE ROLE " + ROLE_WITH_DEFAULT + " LOGIN");
-      stmt.execute("ALTER ROLE " + ROLE_WITH_DEFAULT + " SET idle_session_timeout = '1s'");
-    }
-
     try (Connection startupClient = connectAsRole("-c idle_session_timeout=1s");
          Connection resetToDefaultClient = connectAs(ROLE_WITH_DEFAULT, null);
          Connection loginDefaultClient = connectAs(ROLE_WITH_DEFAULT, null)) {
@@ -195,8 +188,6 @@ public class TestIdleSessionTimeout extends BaseYsqlConnMgr {
   // default, which is no timeout.
   @Test
   public void testRollbackAndResetWithoutStartupValue() throws Exception {
-    restartWithSingleBackend();
-
     try (Connection rollbackClient = connectAsRole("-c idle_session_timeout=1s");
          Connection resetClient = connectAsRole()) {
       try (Statement stmt = rollbackClient.createStatement()) {
@@ -219,8 +210,6 @@ public class TestIdleSessionTimeout extends BaseYsqlConnMgr {
   // A client with a timeout that is never idle for that long must not be closed.
   @Test
   public void testActiveClientIsNotClosed() throws Exception {
-    restartWithSingleBackend();
-
     try (Connection conn = connectAsRole()) {
       try (Statement stmt = conn.createStatement()) {
         stmt.execute("SET idle_session_timeout = '5s'");

@@ -738,10 +738,56 @@ static inline bool od_eject_conn_with_timeout(od_client_t *client,
 	return false;
 }
 
+/* YB declarations */
+static bool yb_is_relay_paused(od_relay_t *relay);
+
+/*
+ * YB: Like Postgres, idle_session_timeout only applies to a client that is
+ * idle outside a transaction block. Unlike pool_client_idle_timeout, it also
+ * covers clients without a server attached, which is the usual idle state with
+ * transaction pooling.
+ */
+static bool yb_client_idle_session_timed_out(od_client_t *client)
+{
+	/*
+	 * client->server is NULL once the client is detached. A caller's own
+	 * copy of the pointer is only refreshed on the next client event, so
+	 * after a detach it can point at a server the pool has given to another
+	 * client.
+	 */
+	od_server_t *server = client->server;
+
+	if (client->yb_idle_session_timeout_us == 0)
+		return false;
+
+	if (yb_is_relay_paused(&client->relay))
+		return false;
+
+	if (server != NULL &&
+	    (!server->is_allocated || server->is_transaction ||
+	     !od_server_synchronized(server)))
+		return false;
+
+	return client->time_last_active + client->yb_idle_session_timeout_us <
+	       machine_time_us();
+}
+
 static inline bool od_should_drop_connection(od_client_t *client,
 					     od_server_t *server)
 {
 	od_instance_t *instance = client->global->instance;
+
+	/* YB */
+	if (yb_client_idle_session_timed_out(client)) {
+		od_log(&instance->logger, "shutdown", client, client->server,
+		       "drop client connection on idle_session_timeout %" PRIu64
+		       " us",
+		       client->yb_idle_session_timeout_us);
+		od_frontend_fatal_forward(
+			client, KIWI_IDLE_SESSION_TIMEOUT,
+			"terminating connection due to idle-session timeout");
+		return true;
+	}
 
 	switch (client->rule->pool->pool) {
 	case OD_RULE_POOL_SESSION: {
@@ -2546,36 +2592,6 @@ static bool yb_paused_client_disconnected(od_client_t *client,
 	return true;
 }
 
-/*
- * YB: Like Postgres, idle_session_timeout only applies to a client that is
- * idle outside a transaction block. Unlike pool_client_idle_timeout, it also
- * covers clients without a server attached, which is the usual idle state with
- * transaction pooling.
- */
-static bool yb_client_idle_session_timed_out(od_client_t *client)
-{
-	/*
-	 * Not the loop's local server: it is only refreshed after the next client
-	 * event, so after a detach it points at a server the pool may have given
-	 * to another client.
-	 */
-	od_server_t *server = client->server;
-
-	if (client->yb_idle_session_timeout_us == 0)
-		return false;
-
-	if (yb_is_relay_paused(&client->relay))
-		return false;
-
-	if (server != NULL &&
-	    (!server->is_allocated || server->is_transaction ||
-	     !od_server_synchronized(server)))
-		return false;
-
-	return client->time_last_active + client->yb_idle_session_timeout_us <
-	       machine_time_us();
-}
-
 static od_frontend_status_t od_frontend_remote(od_client_t *client)
 {
 	od_route_t *route = client->route;
@@ -2615,20 +2631,6 @@ static od_frontend_status_t od_frontend_remote(od_client_t *client)
 
 	for (;;) {
 		for (;;) {
-			/* YB */
-			if (yb_client_idle_session_timed_out(client)) {
-				od_log(&instance->logger, "shutdown", client,
-				       server,
-				       "drop client connection on idle_session_timeout %" PRIu64
-				       " us",
-				       client->yb_idle_session_timeout_us);
-				od_frontend_fatal_forward(
-					client, KIWI_IDLE_SESSION_TIMEOUT,
-					"terminating connection due to idle-session timeout");
-				status = OD_ECLIENT_READ;
-				break;
-			}
-
 			if (od_should_drop_connection(client, server)) {
 				/* Odyssey is going to shut down or client conn is dropped
 				* due some idle timeout, we drop the connection  */
