@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
@@ -291,11 +292,32 @@ public class WireConn implements AutoCloseable {
     }
 
     public ErrorResponse connectExpectingError() throws Exception {
+      return connectExpectingError(false /* afterAuth */);
+    }
+
+    // For errors raised after authentication: requires an AuthenticationOk before the error.
+    public ErrorResponse connectExpectingErrorAfterAuth() throws Exception {
+      return connectExpectingError(true /* afterAuth */);
+    }
+
+    private ErrorResponse connectExpectingError(boolean afterAuth) throws Exception {
       WireConn conn = openAndSendStartup();
       try {
         PgMessage msg = conn.readMessage();
+        if (afterAuth) {
+          if (msg.type != PgWireProtocol.BE_AUTHENTICATION
+              || ByteBuffer.wrap(msg.body).getInt() != 0) {
+            fail("Expected AuthenticationOk, got " + msg);
+          }
+          msg = conn.readMessage();
+        }
         if (msg.type != PgWireProtocol.BE_ERROR_RESPONSE) {
           fail("Expected startup to be rejected with an ErrorResponse, got " + msg);
+        }
+        // Odyssey returns the control backend to its pool before closing the client, so
+        // waiting for the close keeps the next connection from spawning another backend.
+        if (!conn.awaitClose(socketTimeoutMs)) {
+          fail("Server did not close the connection after rejecting startup");
         }
         return ErrorResponse.parse(msg.body);
       } finally {
