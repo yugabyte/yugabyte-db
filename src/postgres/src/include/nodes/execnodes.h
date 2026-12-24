@@ -2743,10 +2743,15 @@ typedef struct GroupState
  *	create a second ExprContext, tmpcontext, in which to evaluate input
  *	expressions and run the aggregate transition functions.
  *
- *	YB: the yb_grouped_*_slot fields hold grouped pushdown merge state.
- *	rep and cmp hold group keys at grpColIdx in the Agg's input shape, so
- *	eqfunctions and the projection work unchanged. The stash has the wide
- *	scan slot's shape.
+ *	YB: the yb_grp_* fields hold the merge state of grouped pushdown. They
+ *	play the roles that grp_firstTuple, firstSlot and outerslot play in
+ *	agg_retrieve_direct. yb_grp_next_slot holds the first partial of the
+ *	next group, in the shape of the scan slot, which has the aggregate
+ *	values after all the table columns. yb_grp_first_keys_slot holds the
+ *	keys of the current group, and yb_grp_outer_keys_slot holds the keys of
+ *	the partial just read, to compare with them. Both hold the keys at
+ *	grpColIdx, in the shape of the Agg's input, so eqfunctions and the
+ *	projection work unchanged.
  * ---------------------
  */
 /* these structs are private in nodeAgg.c: */
@@ -2834,10 +2839,10 @@ typedef struct AggState
 
 	/* YB specific attributes. */
 	bool		yb_pushdown_supported;	/* YB pushdown supported for agg */
-	TupleTableSlot *yb_grouped_stash_slot;	/* first partial of next group */
-	TupleTableSlot *yb_grouped_rep_slot;	/* group keys of current group */
-	TupleTableSlot *yb_grouped_cmp_slot;	/* next row keys for ExecQual */
-	AttrNumber *yb_grouped_scan_attnos; /* scan-slot attno of each key */
+	TupleTableSlot *yb_grp_next_slot;	/* first partial of next group */
+	TupleTableSlot *yb_grp_first_keys_slot;	/* keys of current group */
+	TupleTableSlot *yb_grp_outer_keys_slot;	/* keys of partial just read */
+	AttrNumber *yb_grp_scan_colidx;	/* scan-slot attno of each group key */
 } AggState;
 
 /* ----------------

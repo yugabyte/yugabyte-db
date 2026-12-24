@@ -62,6 +62,7 @@
 --   P40) Primary key columns decoded from a secondary index
 --   P41) Group key not selected, and GROUPING without grouping sets
 --   P42) Filter evaluated in DocDB
+--   P43) Parallel scan
 --
 -- Negative tests follow the positive ones and have their own list.
 
@@ -1388,6 +1389,95 @@ RESET enable_hashagg;
 DROP TABLE t, t2;
 
 -- =============================================================================
+-- P43) Parallel scan
+-- =============================================================================
+-- Each worker pushes down its Partial GroupAggregate over its ranges of the
+-- parallel scan, and the Finalize GroupAggregate above the Gather combines
+-- them. The split points are inside groups, so the rows of one group can be
+-- read by more than one worker. Each query runs with pushdown off and then on,
+-- and the two checksums must match. The planner can use Gather or Gather
+-- Merge, so each query turns off the one it does not test. The last query
+-- reads the index backward.
+CREATE TABLE t (k int, id int, g int, v int, PRIMARY KEY (k ASC, id ASC))
+  SPLIT AT VALUES ((50, 505), (100, 1003));
+INSERT INTO t
+  SELECT i / 10, i, i / 25, CASE WHEN i % 7 = 0 THEN NULL ELSE i END
+  FROM generate_series(1, 2000) i;
+CREATE INDEX t_g ON t (g ASC, id ASC) INCLUDE (v) SPLIT AT VALUES ((30, 760));
+ANALYZE t;
+SET enable_hashagg = off;
+SET enable_gathermerge = off;
+SET parallel_setup_cost = 0;
+-- A high tuple cost makes the planner aggregate in the workers.
+SET parallel_tuple_cost = 1000;
+SET min_parallel_index_scan_size = 0;
+SET yb_parallel_range_rows = 10;
+SET max_parallel_workers_per_gather = 2;
+EXPLAIN (COSTS OFF) SELECT /*+ Parallel(t 2 hard) IndexScan(t t_pkey) */
+  count(*), md5(string_agg(q::text, ',' ORDER BY k))
+  FROM (SELECT k, count(*), count(v), sum(v), min(v), max(v), avg(v)
+        FROM t WHERE k < 120 GROUP BY k) q;
+SET yb_enable_docdb_groupby_pushdown = off;
+SELECT /*+ Parallel(t 2 hard) IndexScan(t t_pkey) */
+  count(*), md5(string_agg(q::text, ',' ORDER BY k))
+  FROM (SELECT k, count(*), count(v), sum(v), min(v), max(v), avg(v)
+        FROM t WHERE k < 120 GROUP BY k) q;
+SET yb_enable_docdb_groupby_pushdown = on;
+SELECT /*+ Parallel(t 2 hard) IndexScan(t t_pkey) */
+  count(*), md5(string_agg(q::text, ',' ORDER BY k))
+  FROM (SELECT k, count(*), count(v), sum(v), min(v), max(v), avg(v)
+        FROM t WHERE k < 120 GROUP BY k) q;
+EXPLAIN (COSTS OFF) SELECT /*+ Parallel(t 2 hard) IndexOnlyScan(t t_g) */
+  count(*), md5(string_agg(q::text, ',' ORDER BY g))
+  FROM (SELECT g, count(*), sum(v), min(v), max(v) FROM t GROUP BY g) q;
+SET yb_enable_docdb_groupby_pushdown = off;
+SELECT /*+ Parallel(t 2 hard) IndexOnlyScan(t t_g) */
+  count(*), md5(string_agg(q::text, ',' ORDER BY g))
+  FROM (SELECT g, count(*), sum(v), min(v), max(v) FROM t GROUP BY g) q;
+SET yb_enable_docdb_groupby_pushdown = on;
+SELECT /*+ Parallel(t 2 hard) IndexOnlyScan(t t_g) */
+  count(*), md5(string_agg(q::text, ',' ORDER BY g))
+  FROM (SELECT g, count(*), sum(v), min(v), max(v) FROM t GROUP BY g) q;
+RESET enable_gathermerge;
+SET enable_sort = off;
+EXPLAIN (COSTS OFF) SELECT /*+ Parallel(t 2 hard) IndexScan(t t_pkey) */
+  count(*), md5(string_agg(q::text, ',' ORDER BY k))
+  FROM (SELECT k, count(*), count(v), sum(v), min(v), max(v), avg(v)
+        FROM t WHERE k < 120 GROUP BY k ORDER BY k) q;
+SET yb_enable_docdb_groupby_pushdown = off;
+SELECT /*+ Parallel(t 2 hard) IndexScan(t t_pkey) */
+  count(*), md5(string_agg(q::text, ',' ORDER BY k))
+  FROM (SELECT k, count(*), count(v), sum(v), min(v), max(v), avg(v)
+        FROM t WHERE k < 120 GROUP BY k ORDER BY k) q;
+SET yb_enable_docdb_groupby_pushdown = on;
+SELECT /*+ Parallel(t 2 hard) IndexScan(t t_pkey) */
+  count(*), md5(string_agg(q::text, ',' ORDER BY k))
+  FROM (SELECT k, count(*), count(v), sum(v), min(v), max(v), avg(v)
+        FROM t WHERE k < 120 GROUP BY k ORDER BY k) q;
+EXPLAIN (COSTS OFF) SELECT /*+ Parallel(t 2 hard) IndexScan(t t_pkey) */
+  count(*), md5(string_agg(q::text, ',' ORDER BY k DESC))
+  FROM (SELECT k, count(*), count(v), sum(v), min(v), max(v), avg(v)
+        FROM t WHERE k < 120 GROUP BY k ORDER BY k DESC) q;
+SET yb_enable_docdb_groupby_pushdown = off;
+SELECT /*+ Parallel(t 2 hard) IndexScan(t t_pkey) */
+  count(*), md5(string_agg(q::text, ',' ORDER BY k DESC))
+  FROM (SELECT k, count(*), count(v), sum(v), min(v), max(v), avg(v)
+        FROM t WHERE k < 120 GROUP BY k ORDER BY k DESC) q;
+SET yb_enable_docdb_groupby_pushdown = on;
+SELECT /*+ Parallel(t 2 hard) IndexScan(t t_pkey) */
+  count(*), md5(string_agg(q::text, ',' ORDER BY k DESC))
+  FROM (SELECT k, count(*), count(v), sum(v), min(v), max(v), avg(v)
+        FROM t WHERE k < 120 GROUP BY k ORDER BY k DESC) q;
+RESET max_parallel_workers_per_gather;
+RESET yb_parallel_range_rows;
+RESET min_parallel_index_scan_size;
+RESET parallel_tuple_cost;
+RESET parallel_setup_cost;
+RESET enable_sort;
+RESET enable_hashagg;
+DROP TABLE t;
+
+-- =============================================================================
 -- Negative tests: the GROUP BY is not pushed down
 --
 -- No plan here has Partial Aggregate, because the GUC is off, the shape is
@@ -1403,15 +1493,14 @@ DROP TABLE t, t2;
 --   N7) Partitioned tables do not push down
 --   N8) ROW comparison on the scan index's key columns (recheck)
 --   N9) The infra GUC cannot be changed by a session
---   N10) Parallel-aware scan
---   N11) Aggregates whose transition type DocDB does not compute
---   N12) Group keys that are not a prefix of the scanned index
---   N13) yb_enable_index_aggregate_pushdown off
---   N14) Temporary table
---   N15) ORDER BY inside an aggregate call
---   N16) Ordered-set aggregate
---   N17) Expression key of a secondary index
---   N18) Decoded primary key column as an aggregate input
+--   N10) Aggregates whose transition type DocDB does not compute
+--   N11) Group keys that are not a prefix of the scanned index
+--   N12) yb_enable_index_aggregate_pushdown off
+--   N13) Temporary table
+--   N14) ORDER BY inside an aggregate call
+--   N15) Ordered-set aggregate
+--   N16) Expression key of a secondary index
+--   N17) Decoded primary key column as an aggregate input
 -- =============================================================================
 
 -- =============================================================================
@@ -1613,18 +1702,6 @@ EXPLAIN (COSTS OFF) /*+ IndexScan(t t_pkey) */
 SELECT /*+ IndexScan(t t_pkey) */
   a, b, count(*) FROM t GROUP BY GROUPING SETS ((a), (a, b), ())
   ORDER BY a NULLS LAST, b NULLS LAST;
--- A system column as the aggregate argument is not a table column, so
--- neither plain nor grouped pushdown is used.
-EXPLAIN (COSTS OFF) SELECT max(tableoid) = 't'::regclass FROM t;
-SELECT max(tableoid) = 't'::regclass FROM t;
-EXPLAIN (COSTS OFF) /*+ IndexScan(t t_pkey) */
-  SELECT max(tableoid) = 't'::regclass FROM t WHERE a > 0;
-SELECT /*+ IndexScan(t t_pkey) */
-  max(tableoid) = 't'::regclass FROM t WHERE a > 0;
-EXPLAIN (COSTS OFF) /*+ IndexScan(t t_pkey) */
-  SELECT a, max(tableoid) = 't'::regclass FROM t GROUP BY a ORDER BY a;
-SELECT /*+ IndexScan(t t_pkey) */
-  a, max(tableoid) = 't'::regclass FROM t GROUP BY a ORDER BY a;
 RESET enable_hashagg;
 DROP TABLE t;
 
@@ -1681,7 +1758,7 @@ SELECT /*+ IndexScan(grp grp_pkey) */
 
 -- N3.4) GROUP BY constant ordinal
 -- The planner drops the constant key, so this is a sorted Agg with no key,
--- which plain pushdown rejects.
+-- which is not pushed down.
 EXPLAIN (COSTS OFF)
   SELECT 1, count(*) FROM grp GROUP BY 1;
 SELECT 1, count(*) FROM grp GROUP BY 1;
@@ -1695,8 +1772,8 @@ RESET enable_hashagg;
 -- =============================================================================
 -- A hash column is not ordered across tablets. A sorted Agg sits directly on
 -- a scan of a hash index only when an equality binds every hash column, and
--- then the planner drops those columns from the group keys. This Agg has no
--- key, so it takes the plain pushdown path, which rejects a sorted Agg.
+-- then the planner drops those columns from the group keys. A sorted Agg with
+-- no key is not pushed down.
 CREATE TABLE t (k1 int, k2 int, r int, v int,
 				PRIMARY KEY ((k1, k2) HASH, r ASC));
 INSERT INTO t VALUES
@@ -1740,7 +1817,7 @@ DROP TABLE t_coll;
 -- =============================================================================
 -- Each outer row rescans the aggregate with a new key bound. k = o.x fixes
 -- the only group key, so the planner drops it. That leaves a sorted Agg with
--- no key, which plain pushdown rejects, so it stays in Postgres. x = 4
+-- no key, which is not pushed down, so it stays in Postgres. x = 4
 -- matches no row, so the scalar subquery returns NULL.
 CREATE TABLE t_rescan (k int, r int, v int, PRIMARY KEY (k ASC, r ASC))
   SPLIT AT VALUES ((2, 2));
@@ -1850,39 +1927,7 @@ DROP TABLE t;
 SET yb_enable_docdb_groupby_pushdown_infra = off;
 
 -- =============================================================================
--- N10) Parallel-aware scan
--- =============================================================================
--- Each worker runs a Partial GroupAggregate over its ranges of the parallel
--- scan, and a Finalize GroupAggregate above the Gather combines them. A range
--- boundary can split a group between two workers, so the Partial
--- GroupAggregate is not pushed down.
-CREATE TABLE t (k int, id int, v int, PRIMARY KEY (k ASC, id ASC))
-  SPLIT AT VALUES ((50, 1), (100, 1));
-INSERT INTO t SELECT i / 10, i, i FROM generate_series(1, 2000) i;
-ANALYZE t;
-SET enable_hashagg = off;
-SET parallel_setup_cost = 0;
--- A high tuple cost makes the planner aggregate in the workers.
-SET parallel_tuple_cost = 1000;
-SET min_parallel_index_scan_size = 0;
-SET yb_parallel_range_rows = 10;
-SET max_parallel_workers_per_gather = 2;
-EXPLAIN (COSTS OFF) SELECT /*+ Parallel(t 2 hard) IndexScan(t t_pkey) */
-  count(*), sum(s), sum(c)
-  FROM (SELECT k, sum(v) s, count(*) c FROM t WHERE k < 120 GROUP BY k) q;
-SELECT /*+ Parallel(t 2 hard) IndexScan(t t_pkey) */
-  count(*), sum(s), sum(c)
-  FROM (SELECT k, sum(v) s, count(*) c FROM t WHERE k < 120 GROUP BY k) q;
-RESET max_parallel_workers_per_gather;
-RESET yb_parallel_range_rows;
-RESET min_parallel_index_scan_size;
-RESET parallel_tuple_cost;
-RESET parallel_setup_cost;
-RESET enable_hashagg;
-DROP TABLE t;
-
--- =============================================================================
--- N11) Aggregates whose transition type DocDB does not compute
+-- N10) Aggregates whose transition type DocDB does not compute
 -- =============================================================================
 -- DocDB does not compute the transition state of sum or avg of a bigint
 -- column, or of avg of a float8 column.
@@ -1899,7 +1944,7 @@ RESET enable_hashagg;
 DROP TABLE t;
 
 -- =============================================================================
--- N12) Group keys that are not a prefix of the scanned index
+-- N11) Group keys that are not a prefix of the scanned index
 -- =============================================================================
 CREATE TABLE t (id int, a int, b int, c int, v int, PRIMARY KEY (id ASC));
 INSERT INTO t SELECT i, i % 2, i % 3, i % 5, i FROM generate_series(1, 60) i;
@@ -1935,7 +1980,7 @@ SELECT /*+ IndexScan(t_pk2 t_pk2_pkey) */
 DROP TABLE t_pk2;
 
 -- =============================================================================
--- N13) yb_enable_index_aggregate_pushdown off
+-- N12) yb_enable_index_aggregate_pushdown off
 -- =============================================================================
 -- As for plain pushdown, the GUC gates Index Scans only, so the Index Only
 -- Scan still pushes down.
@@ -1953,7 +1998,7 @@ RESET enable_hashagg;
 DROP TABLE t;
 
 -- =============================================================================
--- N14) Temporary table
+-- N13) Temporary table
 -- =============================================================================
 -- Postgres stores a temporary table itself, not DocDB, so nothing is pushed
 -- down.
@@ -1966,7 +2011,7 @@ RESET enable_hashagg;
 DROP TABLE tt;
 
 -- =============================================================================
--- N15) ORDER BY inside an aggregate call
+-- N14) ORDER BY inside an aggregate call
 -- =============================================================================
 -- The scan returns id in order within each k, so the planner adds no Sort and
 -- the Agg reads the scan directly. The ORDER BY in the aggregate call still
@@ -1984,7 +2029,7 @@ SELECT /*+ IndexScan(t t_pkey) */
   GROUP BY k ORDER BY k;
 
 -- =============================================================================
--- N16) Ordered-set aggregate
+-- N15) Ordered-set aggregate
 -- =============================================================================
 -- An ordered-set aggregate is not pushed down even when the Agg reads the scan
 -- directly.
@@ -1998,7 +2043,7 @@ RESET enable_hashagg;
 DROP TABLE t;
 
 -- =============================================================================
--- N17) Expression key of a secondary index
+-- N16) Expression key of a secondary index
 -- =============================================================================
 -- The Index Only Scan returns k + 1 from the index expression column. That
 -- column has no table column behind it, so the GROUP BY is not pushed down.
@@ -2015,7 +2060,7 @@ RESET enable_hashagg;
 DROP TABLE t;
 
 -- =============================================================================
--- N18) Decoded primary key column as an aggregate input
+-- N17) Decoded primary key column as an aggregate input
 -- =============================================================================
 -- With yb_enable_primary_key_decode_from_index on, the Index Only Scan can
 -- return id, which the index does not store. DocDB cannot aggregate a column

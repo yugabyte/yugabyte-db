@@ -48,7 +48,6 @@
 /* YB includes */
 #include "access/sysattr.h"
 #include "access/xact.h"
-#include "access/yb_target.h"
 #include "catalog/pg_opfamily.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
@@ -2307,10 +2306,10 @@ yb_agg_pushdown_init_scan_slot(IndexScanState *node)
 	TupleDesc	tupdesc;
 
 	Assert(node->yb_iss_aggrefs);
-	tupdesc = YbBuildAggScanSlotDesc((Scan *) node->ss.ps.plan,
-									 RelationGetDescr(node->ss.ss_currentRelation),
-									 node->yb_iss_aggrefs,
-									 node->yb_iss_groupby_cols);
+	tupdesc =
+		YbBuildAggScanSlotDesc(RelationGetDescr(node->ss.ss_currentRelation),
+							   node->yb_iss_aggrefs,
+							   node->yb_iss_groupby_cols);
 	ExecInitScanTupleSlot(node->ss.ps.state, &node->ss, tupdesc, &TTSOpsVirtual, 0 /* flags */ );
 }
 
@@ -2319,11 +2318,12 @@ yb_agg_pushdown_init_scan_slot(IndexScanState *node)
  *
  * For plain pushdown, the slot has one attribute per aggregate. For grouped
  * pushdown, it is base_desc followed by one attribute per aggregate, so each
- * column keeps its attno. base_desc must have YbAggScanSlotBase attributes.
+ * column keeps its attno. base_desc is the table's descriptor for an Index
+ * Scan and the indextlist descriptor for an Index Only Scan. The access method
+ * writes the aggregates right after those columns (see YbAggScanSlotBase).
  */
 TupleDesc
-YbBuildAggScanSlotDesc(Scan *plan, TupleDesc base_desc, List *aggrefs,
-					   List *groupby_cols)
+YbBuildAggScanSlotDesc(TupleDesc base_desc, List *aggrefs, List *groupby_cols)
 {
 	int			nkeys = list_length(groupby_cols);
 	int			naggs = list_length(aggrefs);
@@ -2339,15 +2339,6 @@ YbBuildAggScanSlotDesc(Scan *plan, TupleDesc base_desc, List *aggrefs,
 		return CreateTemplateTupleDesc(naggs);
 
 	Assert(base_desc != NULL);
-
-	/*
-	 * The access method writes the aggregates after YbAggScanSlotBase
-	 * attributes. A slot of another width would put them in the wrong place.
-	 * For an Index Only Scan, this also catches a scan slot that was already
-	 * widened.
-	 */
-	if (base_desc->natts != YbAggScanSlotBase(plan, base_desc))
-		elog(ERROR, "grouped pushdown scan slot does not match the scan");
 
 	tupdesc = CreateTemplateTupleDesc(base_desc->natts + naggs);
 	for (attno = 1; attno <= base_desc->natts; attno++)

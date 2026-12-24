@@ -85,17 +85,6 @@ NumericGetDatum(Numeric X)
 #define PG_RETURN_NUMERIC(x)	  return NumericGetDatum(x)
 
 /*
- * YB: numeric.c's Int8TransTypeData, the transition state of avg(int2) and
- * avg(int4), made public so that nodeAgg.c can combine pushed-down partial
- * aggregates.  numeric.c aliases it back to the upstream name.
- */
-typedef struct YbInt8TransTypeData
-{
-	int64		count;
-	int64		sum;
-} YbInt8TransTypeData;
-
-/*
  * Utility functions in numeric.c
  */
 extern bool numeric_is_nan(Numeric num);

@@ -17,6 +17,7 @@ OBJS = \
 	nodeYbBitmapIndexscan.o \
 	nodeYbBitmapTablescan.o \
 	nodeYbSeqscan.o \
+	ybAgg.o \
 	ybExpr.o \
 	ybFunction.o \
 	ybModifyTable.o \

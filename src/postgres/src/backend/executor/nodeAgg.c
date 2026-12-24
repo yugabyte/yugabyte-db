@@ -280,11 +280,9 @@
 
 /* YB includes */
 #include "catalog/yb_type.h"
-#include "nodes/pathnodes.h"
-#include "parser/parsetree.h"
+#include "executor/ybAgg.h"
 #include "pg_yb_utils.h"
 #include "utils/fmgroids.h"
-#include "utils/numeric.h"
 #include "utils/rel.h"
 
 /*
@@ -460,18 +458,6 @@ static void build_pertrans_for_aggref(AggStatePerTrans pertrans,
 
 /* YB declarations */
 static void yb_agg_pushdown_supported(AggState *aggstate);
-static bool yb_agg_plain_pushdown_supported(AggState *aggstate);
-static bool yb_agg_grouped_pushdown_supported(AggState *aggstate,
-											  ScanState *ss);
-static AttrNumber *yb_grouped_get_scan_attnos(AggState *aggstate);
-static bool yb_grouped_tlist_expr_blocks_pushdown(Node *node, void *context);
-static bool yb_grouped_index_scan_supported(ScanState *ss,
-											const AttrNumber *group_key_attnos,
-											int num_group_keys);
-static bool yb_grouped_keys_match_index_prefix(Relation index_rel,
-											   const AttrNumber *group_key_attnos,
-											   int num_group_keys,
-											   bool index_positions);
 static void yb_agg_pushdown(AggState *aggstate);
 static bool yb_agg_is_grouped_pushdown(AggState *aggstate);
 static void yb_agg_combine_partial_row(AggState *aggstate,
@@ -483,7 +469,7 @@ static void yb_grouped_copy_group_keys(AggState *aggstate,
 									   TupleTableSlot *dst,
 									   TupleTableSlot *src,
 									   MemoryContext dst_mcxt);
-static void yb_grouped_init_stash_slot(AggState *aggstate,
+static void yb_grouped_init_first_partial(AggState *aggstate,
 									   TupleTableSlot *src);
 static bool yb_agg_merge_grouped_partials(AggState *aggstate,
 										  AggStatePerGroup pergroup);
@@ -2286,15 +2272,6 @@ lookup_hash_entries(AggState *aggstate)
 /*
  * Evaluates whether plan supports pushdowns of aggregates to DocDB, and sets
  * yb_pushdown_supported accordingly in AggState.
- *
- * This function makes the checks that plain and grouped pushdown share. Then
- * it calls the function for the shape of this Agg. An Agg without grouping
- * columns uses plain pushdown, which yb_agg_plain_pushdown_supported checks.
- * In plain pushdown, DocDB returns one row of aggregates per response. An Agg
- * with grouping columns uses grouped pushdown, which
- * yb_agg_grouped_pushdown_supported checks. In grouped pushdown, DocDB
- * returns one row for each group in each response, with the keys before the
- * aggregates.
  */
 static void
 yb_agg_pushdown_supported(AggState *aggstate)
@@ -2303,29 +2280,33 @@ yb_agg_pushdown_supported(AggState *aggstate)
 	ListCell   *lc_agg;
 	ListCell   *lc_arg;
 	bool		check_outer_plan;
-	bool		grouped_pushdown = ((Agg *) aggstate->ss.ps.plan)->numCols > 0;
+	bool		grouped_pushdown;
 
 	/* Initially set pushdown supported to false. */
 	aggstate->yb_pushdown_supported = false;
 
 	/*
-	 * Grouped pushdown requires both GUCs. They are checked first because
-	 * the session GUC is off by default, so a grouped Agg usually skips the
-	 * other checks. The infra GUC stays off until the AutoFlag behind it is
-	 * promoted, which happens once every tserver supports grouped requests.
-	 * An old tserver treats a grouped request as a plain aggregate and
-	 * returns no error. A session cannot change the infra GUC.
+	 * Plain pushdown always returns one row, so it needs AGG_PLAIN. A sorted
+	 * Agg with no keys comes from a GROUP BY whose keys the planner dropped,
+	 * as in WHERE k = 1 GROUP BY k, and must return no row on empty input.
 	 */
-	if (grouped_pushdown &&
-		(!yb_enable_docdb_groupby_pushdown ||
-		 !yb_enable_docdb_groupby_pushdown_infra))
+	if (aggstate->aggstrategy == AGG_PLAIN)
+		grouped_pushdown = false;
+	else if (aggstate->aggstrategy == AGG_SORTED &&
+			 ((Agg *) aggstate->ss.ps.plan)->numCols > 0)
+		grouped_pushdown = true;
+	else
+		return;
+
+	/* Checked first, since grouped pushdown is off by default. */
+	if (grouped_pushdown && !YbIsGroupbyPushdownEnabled())
 		return;
 
 	/* Phase 0 is a dummy phase, so there should be two phases. */
 	if (aggstate->numphases != 2)
 		return;
 
-	/* Reject grouping sets. GROUPING SETS and ROLLUP have numsets > 0. */
+	/* No grouping sets. */
 	if (aggstate->phase->numsets != 0)
 		return;
 
@@ -2333,26 +2314,18 @@ yb_agg_pushdown_supported(AggState *aggstate)
 	if (aggstate->aggs == NIL)
 		return;
 
-	/* The outer plan must be a scan that accepts pushed-down aggregates. */
+	/* Supported outer plan. */
 	if (!YbPlanStateTryGetAggrefs(outerPlanState(aggstate)))
 		return;
 	ss = (ScanState *) outerPlanState(aggstate);
 
-	/* The scanned relation must be a YB table. */
+	/* Relation we are scanning is a YB table. */
 	if (!IsYBRelation(ss->ss_currentRelation))
 		return;
 
-	/*
-	 * Reject a scan that filters rows in Postgres. ps.qual holds the
-	 * conditions that Postgres evaluates on the rows that the scan returns.
-	 * DocDB would aggregate the rows before this filter runs, so the result
-	 * would be wrong. A WHERE condition that the scan binds as an index
-	 * condition, or that it pushes down to DocDB as a filter, is not in
-	 * ps.qual, so it does not block aggregate pushdown.
-	 */
+	/* No WHERE quals. */
 	if (ss->ps.qual)
 		return;
-
 	/* No indexquals that might be rechecked. */
 	if (IsA(ss, IndexScanState))
 	{
@@ -2401,12 +2374,7 @@ yb_agg_pushdown_supported(AggState *aggstate)
 		HeapTuple	aggtuple;
 		bool		has_combinefn;
 
-		/*
-		 * Plain and grouped pushdown support COUNT, MIN, MAX, SUM and AVG.
-		 * AVG is pushed down only for int2 and int4, whose state is the int8
-		 * array {count, sum}, and the aggtranstype check below enforces it.
-		 * yb_agg_pushdown pushes AVG down as a SUM and a COUNT.
-		 */
+		/* Only support COUNT/MIN/MAX/SUM. */
 		if (strcmp(func_name, "count") != 0 &&
 			strcmp(func_name, "min") != 0 &&
 			strcmp(func_name, "max") != 0 &&
@@ -2430,43 +2398,31 @@ yb_agg_pushdown_supported(AggState *aggstate)
 		if (!has_combinefn)
 			return;
 
-		/*
-		 * Reject an ORDER BY inside the aggregate call, as in
-		 * min(v ORDER BY w). The ORDER BY clause of the query is not part of
-		 * the Aggref and does not block pushdown.
-		 */
+		/* No ORDER BY. */
 		if (list_length(aggref->aggorder) != 0)
 			return;
 
-		/*
-		 * Reject DISTINCT inside the aggregate call, as in count(DISTINCT v).
-		 */
+		/* No DISTINCT. */
 		if (list_length(aggref->aggdistinct) != 0)
 			return;
 
-		/* Reject a FILTER clause, as in count(*) FILTER (WHERE v > 0). */
+		/* No FILTER. */
 		if (aggref->aggfilter)
 			return;
 
-		/* Reject a VARIADIC array argument. */
+		/* No array arguments. */
 		if (aggref->aggvariadic)
 			return;
 
-		/* Reject ordered-set and hypothetical-set aggregates. */
+		/* Normal aggregate kind. */
 		if (aggref->aggkind != AGGKIND_NORMAL)
 			return;
 
-		/*
-		 * Reject an aggregate that belongs to an outer query level. Its
-		 * arguments come from the outer query, not from this scan.
-		 */
+		/* Does not belong to outer plan. */
 		if (aggref->agglevelsup != 0)
 			return;
 
-		/*
-		 * Reject the final step of a parallel aggregate. Its inputs are
-		 * serialized partial states from the workers, not rows of the scan.
-		 */
+		/* Simple split. */
 		if (aggref->aggsplit == AGGSPLIT_FINAL_DESERIAL)
 			return;
 
@@ -2616,377 +2572,35 @@ yb_agg_pushdown_supported(AggState *aggstate)
 
 			if (!IsA(tle->expr, Var))
 				return;
-
-			/*
-			 * An aggregate argument is an OUTER_VAR. Its attno is a position
-			 * in this list, so a system column or a whole-row reference shows
-			 * up only here. Such a Var is not a table column. Target setup
-			 * would read before the start of the tuple descriptor, and DocDB
-			 * would reject the request. For example, max(tableoid) failed with
-			 * "Invalid column number".
-			 */
-			if (castNode(Var, tle->expr)->varattno <= 0)
-				return;
 		}
 	}
 
-	/* The common checks passed. Check the shape of this Agg. */
-	if (grouped_pushdown ? !yb_agg_grouped_pushdown_supported(aggstate, ss) :
-		!yb_agg_plain_pushdown_supported(aggstate))
+	if (grouped_pushdown)
+	{
+		Agg		   *aggnode = (Agg *) aggstate->ss.ps.plan;
+		Bitmapset  *aggregated;
+		Bitmapset  *unaggregated;
+		Bitmapset  *group_cols = NULL;
+
+		/*
+		 * A DocDB partial has the group keys and the aggregates, and no other
+		 * column. So every column that the Agg reads outside an aggregate must
+		 * be a group key. Functional dependency can break this, as in
+		 * SELECT b ... GROUP BY a when a determines b. find_cols is static in
+		 * this file, so this check is not in yb_agg_grouped_pushdown_supported.
+		 */
+		find_cols(aggstate, &aggregated, &unaggregated);
+		for (int i = 0; i < aggnode->numCols; i++)
+			group_cols = bms_add_member(group_cols, aggnode->grpColIdx[i]);
+		if (!bms_is_subset(unaggregated, group_cols))
+			return;
+	}
+
+	if (grouped_pushdown && !yb_agg_grouped_pushdown_supported(aggstate, ss))
 		return;
 
 	/* If this is reached, YB pushdown is supported. */
 	aggstate->yb_pushdown_supported = true;
-}
-
-/*
- * Requirements for plain pushdown on top of those shared with grouped
- * pushdown. The caller has already made the shared checks.
- */
-static bool
-yb_agg_plain_pushdown_supported(AggState *aggstate)
-{
-	/* Plain pushdown requires the AGG_PLAIN strategy. */
-	return aggstate->phase->aggstrategy == AGG_PLAIN;
-}
-
-/*
- * Requirements for grouped pushdown on top of those shared with plain
- * pushdown. The caller has already made the shared checks. It has checked
- * that the Agg has grouping columns and that ss is a YB scan with no
- * executor-side quals or rechecks. On success, this function stores the
- * scan-slot attno of each grouping key in yb_grouped_scan_attnos.
- */
-static bool
-yb_agg_grouped_pushdown_supported(AggState *aggstate, ScanState *ss)
-{
-	Agg		   *aggnode = (Agg *) aggstate->ss.ps.plan;
-	AttrNumber *group_key_attnos;
-	ListCell   *tle_lc;
-
-	/*
-	 * Grouped pushdown supports only AGG_SORTED. Check the strategy of the
-	 * node, not the strategy of the phase. The sorted phase of an AGG_MIXED
-	 * node also reports AGG_SORTED.
-	 */
-	if (aggstate->aggstrategy != AGG_SORTED)
-		return false;
-
-	/*
-	 * Reject a HAVING clause. aggstate->ss.ps.qual is the HAVING clause of
-	 * this Agg, which Postgres evaluates on each finished group. It is not the
-	 * filter of the scan below, which yb_agg_pushdown_supported checks.
-	 *
-	 * TODO(aman.mangal): support the HAVING clause with grouped pushdown.
-	 */
-	if (aggstate->ss.ps.qual)
-		return false;
-
-	/*
-	 * Only an Index Scan and an Index Only Scan have a groupby_cols list.
-	 * Other pushdown scans, such as a YB Seq Scan, do not return rows in
-	 * group-key order. yb_grouped_index_scan_supported makes the checks that
-	 * are specific to each of the two scans.
-	 */
-	if (YbPlanStateTryGetGroupbyCols(&ss->ps) == NULL)
-		return false;
-
-	/*
-	 * Reject a parallel-aware scan as a conservative choice.
-	 * ybParallelNextRange can give the rows of one group to different
-	 * workers. A Finalize Aggregate above the Gather could combine their
-	 * partials, but grouped pushdown has not been tested with partial
-	 * aggregation in parallel workers.
-	 */
-	if (ss->ps.plan->parallel_aware)
-		return false;
-
-	/*
-	 * Reject a partial Agg, such as one that eager aggregation puts below a
-	 * join, as a conservative choice. It would push down and return
-	 * transition states for a Finalize Aggregate above, but grouped pushdown
-	 * has not been tested with it.
-	 */
-	if (DO_AGGSPLIT_SKIPFINAL(aggstate->aggsplit))
-		return false;
-
-	/*
-	 * Partitioned tables are not supported yet. An Agg above an Append is
-	 * already rejected because its outer plan is not a scan, but
-	 * partitionwise aggregation puts an Agg directly on each partition's
-	 * scan. Grouped pushdown has not been tested with partitionwise
-	 * aggregation, so such an Agg is rejected as a conservative choice. The
-	 * same happens without partitionwise aggregation when one partition is
-	 * left and the planner removes the Append. A partition named directly in
-	 * the query is an ordinary table and is allowed.
-	 */
-	if (ss->ss_currentRelation &&
-		ss->ss_currentRelation->rd_rel->relispartition)
-	{
-		Index		scanrelid = ((Scan *) ss->ps.plan)->scanrelid;
-		ListCell   *lc;
-
-		/*
-		 * Parallel workers get no appendRelations (see ExecSerializePlan),
-		 * so they cannot tell how the partition was reached.
-		 */
-		if (IsParallelWorker())
-			return false;
-
-		foreach(lc, aggstate->ss.ps.state->es_plannedstmt->appendRelations)
-		{
-			if (lfirst_node(AppendRelInfo, lc)->child_relid == scanrelid)
-				return false;
-		}
-	}
-
-	/*
-	 * The output row reads keys from the rep slot and aggregate results from
-	 * ecxt_aggvalues, so any mix of keys, aggregates and expressions over them
-	 * can be projected.
-	 *
-	 * A Var in the Agg target must itself be a grouping column. Functional
-	 * dependency can project a non-key column, as in SELECT b ... GROUP BY a
-	 * when a determines b. DocDB partials have no value for it, so the column
-	 * would come back NULL. The same is true of a resjunk ORDER BY column.
-	 * Sort reads it from this Agg, and a missing value sorts as NULL.
-	 * grpColIdx is the outer-plan attnum, which is what setrefs stores in an
-	 * Agg target Var.
-	 */
-	foreach(tle_lc, aggnode->plan.targetlist)
-	{
-		TargetEntry *tle = lfirst_node(TargetEntry, tle_lc);
-
-		if (yb_grouped_tlist_expr_blocks_pushdown((Node *) tle->expr,
-												  aggnode))
-			return false;
-	}
-
-	/*
-	 * The array is in the query context, so the early returns below leave
-	 * it for the end of the query rather than freeing it.
-	 */
-	group_key_attnos = yb_grouped_get_scan_attnos(aggstate);
-	if (group_key_attnos == NULL)
-		return false;
-
-	if (!yb_grouped_index_scan_supported(ss, group_key_attnos,
-										 aggnode->numCols))
-		return false;
-
-	aggstate->yb_grouped_scan_attnos = group_key_attnos;
-	return true;
-}
-
-/*
- * For each grouping key, the scan-slot attno where PgGate writes its value, or
- * NULL if a key is not a plain column of the scan.
- *
- * grpColIdx cannot be used for this. It is a position in the scan's target
- * list, which is the row that the scan returns after projection. With
- * pushdown, the scan does not project. PgGate fills the scan slot directly and
- * writes each column at its own attno - 1. The two differ whenever the target
- * list does not list the columns in slot order. For example, take an
- * IndexScan on t (v, k, PRIMARY KEY (k)) for "GROUP BY k". Its target list
- * may be (k, v), so grpColIdx is 1 while k is written at attno 2.
- *
- * The target entry at grpColIdx gives the slot attno. For an IndexScan it is a
- * table Var, and the scan slot is shaped like the table, so varattno is a
- * table attno. For an IndexOnlyScan it is an INDEX_VAR, and the scan slot is
- * shaped like indextlist, so varattno is the key's position in indextlist, not
- * a table attno. yb_grouped_keys_match_index_prefix then checks the position
- * directly, so the i-th key must be at position i + 1.
- */
-static AttrNumber *
-yb_grouped_get_scan_attnos(AggState *aggstate)
-{
-	Agg		   *aggnode = (Agg *) aggstate->ss.ps.plan;
-	PlanState  *outer_ps = outerPlanState(aggstate);
-	List	   *outer_tlist = outer_ps->plan->targetlist;
-	AttrNumber *attnos;
-
-	Assert(aggnode->numCols >= 1);
-	Assert(IsA(outer_ps, IndexScanState) || IsA(outer_ps, IndexOnlyScanState));
-
-	attnos = palloc(sizeof(AttrNumber) * aggnode->numCols);
-	for (int i = 0; i < aggnode->numCols; ++i)
-	{
-		int			group_col_idx = aggnode->grpColIdx[i];
-		TargetEntry *group_tle;
-		Var		   *group_var;
-
-		/*
-		 * grpColIdx is a resno in the scan's target list. Only a plain column
-		 * maps to a slot attno that DocDB can group by. An expression key,
-		 * such as GROUP BY a + 1, is not pushed down.
-		 */
-		group_tle = get_tle_by_resno(outer_tlist, group_col_idx);
-		if (group_tle == NULL || !IsA(group_tle->expr, Var))
-			return NULL;
-
-		group_var = castNode(Var, group_tle->expr);
-		if (group_var->varattno <= 0)
-			return NULL;
-
-		if (IsA(outer_ps->plan, IndexOnlyScan) &&
-			group_var->varno != INDEX_VAR)
-			return NULL;
-
-		attnos[i] = group_var->varattno;
-	}
-	return attnos;
-}
-
-/*
- * True when an Agg target expression reads an outer Var that is not a grouping
- * column. Aggref nodes are skipped, because their arguments are aggregate
- * inputs, not outputs. Resjunk sort columns are checked too. Sort reads them
- * from the Agg output, and a DocDB partial has no value for them.
- */
-static bool
-yb_grouped_tlist_expr_blocks_pushdown(Node *node, void *context)
-{
-	Agg		   *aggnode = (Agg *) context;
-
-	if (node == NULL)
-		return false;
-
-	if (IsA(node, Aggref))
-		return false;
-
-	if (IsA(node, Var))
-	{
-		Var		   *var = (Var *) node;
-		int			i;
-
-		if (var->varno != OUTER_VAR || var->varlevelsup != 0)
-			return true;
-
-		/*
-		 * Look for this column among the grouping columns. A match means the
-		 * output reads a group key, which DocDB returns, so it does not block
-		 * pushdown.
-		 */
-		for (i = 0; i < aggnode->numCols; i++)
-		{
-			if (var->varattno == aggnode->grpColIdx[i])
-				return false;
-		}
-		return true;
-	}
-
-	return expression_tree_walker(node, yb_grouped_tlist_expr_blocks_pushdown,
-								  context);
-}
-
-/*
- * Checks that are specific to the scan type. ss is an Index Scan or an Index
- * Only Scan. Each scan makes the same three checks, in the same order.
- *
- * First, the scan must not be a merge scan. A merge scan reads one stream per
- * IN value and merges the streams on its sort columns. A grouped request does
- * not return those columns (TODO #38305). The key-prefix check already
- * rejects every merge scan that the planner builds today. This check makes
- * the rejection explicit.
- *
- * Second, the scan must read the right kind of index. An Index Scan
- * aggregates on the table tablets, which are ordered by primary key, so the
- * scanned index must be the primary key. A secondary Index Scan fetches rows
- * by ybctid, so its rows are not in group-key order. An Index Only Scan
- * aggregates on the index tablets, so the scanned index must be a secondary
- * index.
- *
- * Third, the group keys must be an ordered prefix of the scanned index. Then
- * the partials for one group arrive consecutively and GroupAggregate can
- * merge them. A match on another index does not order this scan.
- */
-static bool
-yb_grouped_index_scan_supported(ScanState *ss,
-								const AttrNumber *group_key_attnos,
-								int num_group_keys)
-{
-	Assert(num_group_keys >= 1);
-
-	if (IsA(ss, IndexScanState))
-	{
-		IndexScan  *plan = (IndexScan *) ss->ps.plan;
-		Relation	index = castNode(IndexScanState, ss)->iss_RelationDesc;
-
-		Assert(index != NULL);
-
-		if (plan->yb_merge_scan_info != NULL)
-			return false;
-
-		if (!index->rd_index->indisprimary)
-			return false;
-
-		return yb_grouped_keys_match_index_prefix(index, group_key_attnos,
-												  num_group_keys,
-												  false /* index_positions */ );
-	}
-	else
-	{
-		IndexOnlyScan *plan = (IndexOnlyScan *) ss->ps.plan;
-		Relation	index = castNode(IndexOnlyScanState, ss)->ioss_RelationDesc;
-
-		Assert(index != NULL);
-
-		if (plan->yb_merge_scan_info != NULL)
-			return false;
-
-		/*
-		 * ybcincanreturn is false for a primary key, so the planner builds a
-		 * primary Index Only Scan only when the query reads no columns, as
-		 * for count(*). Grouped pushdown reads its group keys, and the scan
-		 * slot setup assumes a secondary index, so reject a primary index
-		 * rather than read keys at the wrong positions.
-		 */
-		if (index->rd_index->indisprimary)
-			return false;
-
-		return yb_grouped_keys_match_index_prefix(index, group_key_attnos,
-												  num_group_keys,
-												  true /* index_positions */ );
-	}
-}
-
-/*
- * True when the keys are the leading columns of index_rel, in order.
- * group_key_attnos are table attnos. When index_positions is set, as for an
- * IndexOnlyScan, they are index column positions instead.
- */
-static bool
-yb_grouped_keys_match_index_prefix(Relation index_rel,
-								   const AttrNumber *group_key_attnos,
-								   int num_group_keys, bool index_positions)
-{
-	Form_pg_index index_form = index_rel->rd_index;
-
-	if (index_form->indnkeyatts < num_group_keys)
-		return false;
-
-	for (int i = 0; i < num_group_keys; ++i)
-	{
-		AttrNumber	key_attno = group_key_attnos[i];
-
-		/*
-		 * A hash column is not ordered across tablets. This check is
-		 * defensive. The planner puts a sorted Agg directly on a hash scan
-		 * only when an equality binds every hash column, and then it drops
-		 * those columns from the group keys.
-		 */
-		if (index_rel->rd_indoption[i] & INDOPTION_HASH)
-			return false;
-
-		/* An expression key has indkey 0 and never matches. */
-		if (index_form->indkey.values[i] <= 0)
-			return false;
-
-		if (index_positions ? key_attno != i + 1 :
-			index_form->indkey.values[i] != key_attno)
-			return false;
-	}
-	return true;
 }
 
 /*
@@ -2998,7 +2612,7 @@ yb_agg_pushdown(AggState *aggstate)
 	PlanState  *ps = outerPlanState(aggstate);
 	List	  **aggrefs = YbPlanStateTryGetAggrefs(ps);
 
-	/* The scan has an aggrefs list, and this function fills it. */
+	/* List of aggrefs should exist uninitialized. */
 	Assert(aggrefs && *aggrefs == NIL);
 
 	if (yb_agg_is_grouped_pushdown(aggstate))
@@ -3006,15 +2620,10 @@ yb_agg_pushdown(AggState *aggstate)
 		List	  **groupby_cols = YbPlanStateTryGetGroupbyCols(ps);
 		int			num_group_keys = ((Agg *) aggstate->ss.ps.plan)->numCols;
 
-		/*
-		 * Grouped pushdown allows only an Index Scan or an Index Only Scan.
-		 * Both scans have a groupby_cols list, so the pointer is not NULL.
-		 * The list is empty, because this function fills it.
-		 */
 		Assert(groupby_cols != NULL && *groupby_cols == NIL);
 		for (int i = 0; i < num_group_keys; ++i)
 			*groupby_cols = lappend_int(*groupby_cols,
-										aggstate->yb_grouped_scan_attnos[i]);
+										aggstate->yb_grp_scan_colidx[i]);
 	}
 
 	/*
@@ -3074,29 +2683,11 @@ yb_agg_is_grouped_pushdown(AggState *aggstate)
 }
 
 /*
- * Add one DocDB partial row to the transition states of the current group.
- * Plain pushdown calls this for each response and grouped pushdown for each
- * partial of a group.
- *
- * The aggregate values are the last attributes of the slot, in the order of
- * the scan's aggrefs list. yb_agg_pushdown builds that list with one entry
- * for each transition state, so aggregates that share a state share one
- * partial. An AVG has two values, a SUM and then a COUNT, so the list can be
- * longer than numtrans. For plain pushdown the slot has no other attributes,
- * and the values start at zero.
- *
- * ExecInitAgg builds each state with the aggregate's combine function, so a
- * partial is combined the way a Finalize Aggregate combines the state of a
- * parallel worker. COUNT and SUM of int2 or int4 add with int8pl, and MIN
- * and MAX keep the smaller or larger value. Those functions are strict, so a
- * NULL partial leaves the state unchanged. AVG is the exception, because its
- * combine function takes an array and DocDB returns two values.
- *
- * yb_agg_pushdown decides by function name which states are an AVG, as the
- * gate and the scan do for every aggregate. This function follows that
- * decision instead of testing again. The entry pushed for a state is its own
- * Aggref, except for an AVG, where it is the first of the two Aggrefs made
- * for the split.
+ * Combine one DocDB partial row into the transition states of the current
+ * group, with each aggregate's combine function. The partials are the last
+ * attributes of the slot, one for each entry of the scan's aggrefs list. An
+ * AVG has two, a SUM and then a COUNT. Its entry is not its own Aggref but
+ * the first of the two that yb_agg_pushdown made for it.
  */
 static void
 yb_agg_combine_partial_row(AggState *aggstate, TupleTableSlot *slot,
@@ -3112,7 +2703,7 @@ yb_agg_combine_partial_row(AggState *aggstate, TupleTableSlot *slot,
 	num_pushed = list_length(*pushed_aggrefs);
 	pushed_lc = list_head(*pushed_aggrefs);
 
-	/* ybFetchNext fills every attribute, and so does the stash copy. */
+	/* ybFetchNext fills every attribute, and so does yb_grp_next_slot. */
 	Assert(slot->tts_nvalid == slot->tts_tupleDescriptor->natts);
 	valno = slot->tts_tupleDescriptor->natts - num_pushed;
 	Assert(valno >= 0);
@@ -3132,18 +2723,12 @@ yb_agg_combine_partial_row(AggState *aggstate, TupleTableSlot *slot,
 		if (lfirst_node(Aggref, pushed_lc) != pertrans->aggref)
 		{
 			/*
-			 * This is AVG of an int2 or int4 column. Its state is an int8
-			 * array that holds the count and the sum. DocDB returns the SUM
-			 * partial here and the COUNT partial in the next value. Add them
-			 * to the array, as int4_avg_combine does with a second array. A
-			 * NULL SUM means that every input was NULL, so the state does
-			 * not change. The array lives in the aggregate context, so it is
-			 * changed in place.
+			 * This is AVG of an int2 or int4 column. Its state is the int8
+			 * array {count, sum}, so the two partials are put in such an
+			 * array for the combine function.
 			 */
 			Datum		count_value;
 			bool		count_isnull;
-			ArrayType  *transarray;
-			YbInt8TransTypeData *transdata;
 
 			valno++;
 			pushed_lc = lnext(*pushed_aggrefs, pushed_lc);
@@ -3151,26 +2736,26 @@ yb_agg_combine_partial_row(AggState *aggstate, TupleTableSlot *slot,
 			count_value = slot->tts_values[valno];
 			count_isnull = slot->tts_isnull[valno];
 
-			if (!pushed_isnull && !count_isnull)
+			if (pushed_isnull || count_isnull)
+				pushed_isnull = true;
+			else
 			{
-				transarray = (ArrayType *) DatumGetPointer(pergroupstate->transValue);
-				if (ARR_HASNULL(transarray) ||
-					ARR_SIZE(transarray) != ARR_OVERHEAD_NONULLS(1) +
-					sizeof(YbInt8TransTypeData))
-					elog(ERROR, "expected 2-element int8 array");
+				Datum		elems[2] = {count_value, pushed_value};
+				MemoryContext oldcontext;
 
-				transdata = (YbInt8TransTypeData *) ARR_DATA_PTR(transarray);
-				transdata->sum += DatumGetInt64(pushed_value);
-				transdata->count += DatumGetInt64(count_value);
+				/* The merge loops reset this memory after each row. */
+				oldcontext =
+					MemoryContextSwitchTo(aggstate->tmpcontext->ecxt_per_tuple_memory);
+				pushed_value =
+					PointerGetDatum(construct_array_builtin(elems, 2, INT8OID));
+				MemoryContextSwitchTo(oldcontext);
 			}
 		}
-		else
-		{
-			/* pertrans->transfn is the combine function. */
-			fcinfo->args[1].value = pushed_value;
-			fcinfo->args[1].isnull = pushed_isnull;
-			advance_transition_function(aggstate, pertrans, pergroupstate);
-		}
+
+		/* pertrans->transfn is the combine function. */
+		fcinfo->args[1].value = pushed_value;
+		fcinfo->args[1].isnull = pushed_isnull;
+		advance_transition_function(aggstate, pertrans, pergroupstate);
 
 		valno++;
 		pushed_lc = lnext(*pushed_aggrefs, pushed_lc);
@@ -3209,7 +2794,7 @@ yb_agg_merge_plain_partials(AggState *aggstate, AggStatePerGroup pergroup)
  * Copy the grouping keys of src into dst, a slot shaped like the Agg's input,
  * at grpColIdx. The other attributes of dst are NULL.
  *
- * The source position is yb_grouped_scan_attnos, which matches grpColIdx
+ * The source position is yb_grp_scan_colidx, which matches grpColIdx
  * only when the outer target list is in attnum order. By-ref keys are copied
  * into dst_mcxt because the scan reuses its slot memory on the next fetch.
  */
@@ -3225,7 +2810,7 @@ yb_grouped_copy_group_keys(AggState *aggstate,
 
 	Assert(TTS_IS_VIRTUAL(dst));
 	Assert(!TupIsNull(src));
-	/* ybFetchNext fills every attribute, and so does the stash copy. */
+	/* ybFetchNext fills every attribute, and so does yb_grp_next_slot. */
 	Assert(src->tts_nvalid == src->tts_tupleDescriptor->natts);
 
 	ExecStoreAllNullTuple(dst);
@@ -3233,7 +2818,7 @@ yb_grouped_copy_group_keys(AggState *aggstate,
 	oldContext = MemoryContextSwitchTo(dst_mcxt);
 	for (int i = 0; i < aggnode->numCols; ++i)
 	{
-		int			src_att = aggstate->yb_grouped_scan_attnos[i] - 1;
+		int			src_att = aggstate->yb_grp_scan_colidx[i] - 1;
 		int			dst_att = aggnode->grpColIdx[i] - 1;
 		Form_pg_attribute attr;
 
@@ -3255,16 +2840,16 @@ yb_grouped_copy_group_keys(AggState *aggstate,
 }
 
 /*
- * The stash has to hold a whole partial, including aggregate attributes
- * appended to the scan slot. That descriptor is installed when the scan
- * starts, after ExecInitAgg.
+ * yb_grp_next_slot has to hold a whole partial, including aggregate
+ * attributes appended to the scan slot. That descriptor is installed when
+ * the scan starts, after ExecInitAgg.
  */
 static void
-yb_grouped_init_stash_slot(AggState *aggstate, TupleTableSlot *src)
+yb_grouped_init_first_partial(AggState *aggstate, TupleTableSlot *src)
 {
 	MemoryContext oldcontext;
 
-	if (aggstate->yb_grouped_stash_slot != NULL)
+	if (aggstate->yb_grp_next_slot != NULL)
 		return;
 
 	/*
@@ -3275,7 +2860,7 @@ yb_grouped_init_stash_slot(AggState *aggstate, TupleTableSlot *src)
 	 * context already, so the switch only makes the lifetime explicit.
 	 */
 	oldcontext = MemoryContextSwitchTo(aggstate->ss.ps.state->es_query_cxt);
-	aggstate->yb_grouped_stash_slot =
+	aggstate->yb_grp_next_slot =
 		ExecInitExtraTupleSlot(aggstate->ss.ps.state,
 							   CreateTupleDescCopy(src->tts_tupleDescriptor),
 							   &TTSOpsVirtual);
@@ -3296,18 +2881,18 @@ yb_agg_merge_grouped_partials(AggState *aggstate, AggStatePerGroup pergroup)
 	Agg		   *node = aggstate->phase->aggnode;
 	ExprContext *econtext = aggstate->ss.ps.ps_ExprContext;
 	ExprContext *tmpcontext = aggstate->tmpcontext;
-	TupleTableSlot *partialSlot;
+	TupleTableSlot *outerslot;
 
 	/*
 	 * The first partial of the group is the one that the previous call
-	 * stashed, or else the next one from the scan.
+	 * saved in yb_grp_next_slot, or else the next one from the scan.
 	 */
-	if (!TupIsNull(aggstate->yb_grouped_stash_slot))
-		partialSlot = aggstate->yb_grouped_stash_slot;
+	if (!TupIsNull(aggstate->yb_grp_next_slot))
+		outerslot = aggstate->yb_grp_next_slot;
 	else
 	{
-		partialSlot = fetch_input_tuple(aggstate);
-		if (TupIsNull(partialSlot))
+		outerslot = fetch_input_tuple(aggstate);
+		if (TupIsNull(outerslot))
 		{
 			/* The scan is empty, so there is no group to finalize. */
 			aggstate->input_done = true;
@@ -3317,13 +2902,13 @@ yb_agg_merge_grouped_partials(AggState *aggstate, AggStatePerGroup pergroup)
 	}
 
 	/*
-	 * Copy the group keys of the first partial into rep, for the comparisons
-	 * below and for the projection. They must live as long as the group, so
-	 * they go in the current aggcontext.
+	 * Copy the group keys of the first partial into yb_grp_first_keys_slot,
+	 * for the comparisons below and for the projection. They must live as
+	 * long as the group, so they go in the current aggcontext.
 	 */
 	yb_grouped_copy_group_keys(aggstate,
-							   aggstate->yb_grouped_rep_slot,
-							   partialSlot,
+							   aggstate->yb_grp_first_keys_slot,
+							   outerslot,
 							   aggstate->curaggcontext->ecxt_per_tuple_memory);
 
 	/*
@@ -3332,17 +2917,17 @@ yb_agg_merge_grouped_partials(AggState *aggstate, AggStatePerGroup pergroup)
 	 */
 	for (;;)
 	{
-		yb_agg_combine_partial_row(aggstate, partialSlot, pergroup);
+		yb_agg_combine_partial_row(aggstate, outerslot, pergroup);
 
-		/* The stashed partial is used up once it has been combined. */
-		if (partialSlot == aggstate->yb_grouped_stash_slot)
-			ExecClearTuple(aggstate->yb_grouped_stash_slot);
+		/* The saved first partial is used up once it has been combined. */
+		if (outerslot == aggstate->yb_grp_next_slot)
+			ExecClearTuple(aggstate->yb_grp_next_slot);
 
 		/* Reset per-input-tuple context after each tuple */
 		ResetExprContext(tmpcontext);
 
-		partialSlot = fetch_input_tuple(aggstate);
-		if (TupIsNull(partialSlot))
+		outerslot = fetch_input_tuple(aggstate);
+		if (TupIsNull(outerslot))
 		{
 			aggstate->agg_done = true;
 			break;
@@ -3351,7 +2936,7 @@ yb_agg_merge_grouped_partials(AggState *aggstate, AggStatePerGroup pergroup)
 		/*
 		 * eqfunctions read keys at grpColIdx in the Agg's input descriptor.
 		 * The scan slot holds each key at its own attno, so copy the keys
-		 * into cmp_slot first.
+		 * into yb_grp_outer_keys_slot first.
 		 *
 		 * TODO(aman.mangal): avoid this comparison for most partials. A page
 		 * is the response of one tablet to one request. Its partials are
@@ -3361,27 +2946,27 @@ yb_agg_merge_grouped_partials(AggState *aggstate, AggStatePerGroup pergroup)
 		 * page instead of once for each partial.
 		 */
 		yb_grouped_copy_group_keys(aggstate,
-								   aggstate->yb_grouped_cmp_slot,
-								   partialSlot,
+								   aggstate->yb_grp_outer_keys_slot,
+								   outerslot,
 								   tmpcontext->ecxt_per_tuple_memory);
-		tmpcontext->ecxt_outertuple = aggstate->yb_grouped_cmp_slot;
-		tmpcontext->ecxt_innertuple = aggstate->yb_grouped_rep_slot;
+		tmpcontext->ecxt_outertuple = aggstate->yb_grp_outer_keys_slot;
+		tmpcontext->ecxt_innertuple = aggstate->yb_grp_first_keys_slot;
 		if (!ExecQual(aggstate->phase->eqfunctions[node->numCols - 1],
 					  tmpcontext))
 		{
 			/*
 			 * This is the first partial of the next group. ExecCopySlot
-			 * materializes by-ref values in the stash's own memory, so they
+			 * materializes by-ref values in the slot's own memory, so they
 			 * outlive the next fetch.
 			 */
-			yb_grouped_init_stash_slot(aggstate, partialSlot);
-			ExecCopySlot(aggstate->yb_grouped_stash_slot, partialSlot);
+			yb_grouped_init_first_partial(aggstate, outerslot);
+			ExecCopySlot(aggstate->yb_grp_next_slot, outerslot);
 			break;
 		}
 	}
 
-	/* The Agg projection reads the group keys from rep. */
-	econtext->ecxt_outertuple = aggstate->yb_grouped_rep_slot;
+	/* The Agg projection reads the group keys from yb_grp_first_keys_slot. */
+	econtext->ecxt_outertuple = aggstate->yb_grp_first_keys_slot;
 
 	return true;
 }
@@ -5370,16 +4955,15 @@ ExecInitAgg(Agg *node, EState *estate, int eflags)
 			yb_agg_pushdown(aggstate);
 
 		/*
-		 * rep and cmp use the Agg's input descriptor, so eqfunctions and the
-		 * projection find keys at grpColIdx. The stash needs the wide scan
-		 * slot's descriptor, which exists only once the scan starts, so it is
-		 * created at the first group boundary.
+		 * yb_grp_next_slot is made at the first group boundary instead. It
+		 * needs the descriptor of the scan slot, which gets its aggregate
+		 * attributes only when the scan starts.
 		 */
 		if (yb_agg_is_grouped_pushdown(aggstate))
 		{
-			aggstate->yb_grouped_rep_slot =
+			aggstate->yb_grp_first_keys_slot =
 				ExecInitExtraTupleSlot(estate, scanDesc, &TTSOpsVirtual);
-			aggstate->yb_grouped_cmp_slot =
+			aggstate->yb_grp_outer_keys_slot =
 				ExecInitExtraTupleSlot(estate, scanDesc, &TTSOpsVirtual);
 		}
 	}
@@ -5810,13 +5394,13 @@ ExecReScanAgg(AggState *node)
 	}
 	ExecClearTuple(node->ss.ss_ScanTupleSlot);
 
-	/* YB: a stashed partial belongs to the previous scan. */
-	if (node->yb_grouped_stash_slot)
-		ExecClearTuple(node->yb_grouped_stash_slot);
-	if (node->yb_grouped_rep_slot)
-		ExecClearTuple(node->yb_grouped_rep_slot);
-	if (node->yb_grouped_cmp_slot)
-		ExecClearTuple(node->yb_grouped_cmp_slot);
+	/* YB: a saved first partial belongs to the previous scan. */
+	if (node->yb_grp_next_slot)
+		ExecClearTuple(node->yb_grp_next_slot);
+	if (node->yb_grp_first_keys_slot)
+		ExecClearTuple(node->yb_grp_first_keys_slot);
+	if (node->yb_grp_outer_keys_slot)
+		ExecClearTuple(node->yb_grp_outer_keys_slot);
 
 	/* Forget current agg values */
 	MemSet(econtext->ecxt_aggvalues, 0, sizeof(Datum) * node->numaggs);
