@@ -28,15 +28,20 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.net.HostAndPort;
 import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
+import com.yugabyte.yw.commissioner.tasks.XClusterConfigTaskBase;
+import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleConfigureServers;
 import com.yugabyte.yw.common.ApiUtils;
+import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.TestUtils;
+import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.gflags.GFlagDetails;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.GFlagsValidation;
@@ -44,23 +49,28 @@ import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.common.rollback.GFlagsUpgradeRollbackComputer;
 import com.yugabyte.yw.common.rollback.RollbackContext;
 import com.yugabyte.yw.common.rollback.RollbackSubmission;
+import com.yugabyte.yw.forms.BackupRequestParams;
 import com.yugabyte.yw.forms.GFlagsUpgradeParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeOption;
 import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.NodeAgent;
+import com.yugabyte.yw.models.Schedule;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.StateTransitionDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
+import com.yugabyte.yw.models.helpers.exporters.audit.AuditLogConfig;
+import com.yugabyte.yw.models.helpers.exporters.audit.YSQLAuditConfig;
 import com.yugabyte.yw.nodeagent.ServerControlInput;
 import com.yugabyte.yw.nodeagent.ServerControlOutput;
 import com.yugabyte.yw.nodeagent.ServerControlType;
 import com.yugabyte.yw.nodeagent.ServerGFlagsInput;
 import java.net.URI;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -97,6 +107,17 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
   private GFlagsUpgradeRollbackComputer computer;
   private static final HostAndPort MASTER_LEADER =
       HostAndPort.fromString("10.0.0.2").withDefaultPort(11);
+  private static final Map<String, String> FLAGS_YBA_ALSO_SETS =
+      ImmutableMap.<String, String>builder()
+          .put(GFlagsUtil.YSQL_HBA_CONF_CSV, "host all all 0.0.0.0/0 md5")
+          .put(GFlagsUtil.YSQL_PG_CONF_CSV, "log_connections=on")
+          .put(GFlagsUtil.UNDEFOK, "user_flag")
+          .put(GFlagsUtil.ALLOWED_PREVIEW_FLAGS_CSV, "user_preview")
+          .put(GFlagsUtil.TIMESTAMP_HISTORY_RETENTION_INTERVAL_SEC, "900")
+          .put(GFlagsUtil.PSQL_PROXY_BIND_ADDRESS, "0.0.0.0:5433")
+          .put(XClusterConfigTaskBase.XCLUSTER_ROOT_CERTS_DIR_GFLAG, "/user-certs")
+          .build();
+
   private final List<String> autoFlags = new ArrayList<>();
   private final Map<String, String> flagDefaults = new HashMap<>();
   private FakeServers fakeServers;
@@ -281,6 +302,78 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     fakeServers.serverConfs.forEach(
         (server, conf) -> assertFalse(server, conf.containsKey("added_tserver")));
     assertRolledBack();
+  }
+
+  /** Without the user setting them, each of these has the value that a YBA feature gives it. */
+  @Test
+  public void testRollbackOfNonRestartUpgradeThatAddedFlagsYbaAlsoSets() throws Exception {
+    enableFeaturesThatSetGFlags();
+    startFakeServers();
+    Map<String, Map<String, String>> before = fakeServers.runningOrDefault();
+    failNonRestartUpgradeAndRollBack(FLAGS_YBA_ALSO_SETS);
+    assertEquals(before, fakeServers.runningOrDefault());
+  }
+
+  /** The user's values stay the same, but server.conf also has YBA's part of them. */
+  @Test
+  public void testRollbackOfNonRestartUpgradeKeepsYbasPartOfAFlag() throws Exception {
+    enableFeaturesThatSetGFlags();
+    startFakeServers();
+    upgradeFakeServers(
+        SpecificGFlags.construct(
+            Map.of("master_flag", "m0"),
+            ImmutableMap.<String, String>builder()
+                .putAll(FLAGS_YBA_ALSO_SETS)
+                .put("tserver_flag", "t0")
+                .build()));
+    Map<String, Map<String, String>> before = fakeServers.runningOrDefault();
+    failNonRestartUpgradeAndRollBack(FLAGS_YBA_ALSO_SETS);
+    assertEquals(before, fakeServers.runningOrDefault());
+  }
+
+  private void failNonRestartUpgradeAndRollBack(Map<String, String> tserverFlags) {
+    TaskInfo failed =
+        failNonRestartUpgrade(
+            ImmutableMap.<String, String>builder()
+                .putAll(tserverFlags)
+                .put("tserver_flag", "t1")
+                .build());
+    assertEquals(
+        universe().getTServers().size() - 1, fakeServers.runningWith("tserver_flag", "t1").size());
+    assertEquals(Success, submitRollback(compute(failed)).getTaskState());
+    assertEquals(Collections.emptySet(), fakeServers.stopped);
+    assertRolledBack();
+  }
+
+  /** YSQL auth, connection pooling, audit logs, xCluster and point-in-time restore. */
+  private void enableFeaturesThatSetGFlags() {
+    FLAGS_YBA_ALSO_SETS.keySet().forEach(flag -> flagDefaults.put(flag, ""));
+    YSQLAuditConfig ysqlAuditConfig = new YSQLAuditConfig();
+    ysqlAuditConfig.setEnabled(true);
+    AuditLogConfig auditLogConfig = new AuditLogConfig();
+    auditLogConfig.setYsqlAuditConfig(ysqlAuditConfig);
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        u -> {
+          UserIntent userIntent = u.getUniverseDetails().getPrimaryCluster().userIntent;
+          userIntent.enableYSQLAuth = true;
+          userIntent.enableConnectionPooling = true;
+          userIntent.auditLogConfig = auditLogConfig;
+          u.getUniverseDetails().xClusterInfo.sourceRootCertDirPath = "/yugabyte-tls-producer";
+        });
+    BackupRequestParams backupParams = new BackupRequestParams();
+    backupParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    backupParams.storageConfigUUID =
+        ModelFactory.createS3StorageConfig(defaultCustomer, "gflags-rollback").getConfigUUID();
+    backupParams.enablePointInTimeRestore = true;
+    backupParams.schedulingFrequency = Duration.ofDays(1).toMillis();
+    TestUtils.setFakeHttpContext(defaultUser);
+    Schedule.create(
+        defaultCustomer.getUuid(),
+        backupParams,
+        TaskType.CreateBackup,
+        backupParams.schedulingFrequency,
+        null);
   }
 
   @Test
@@ -1177,6 +1270,25 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
 
     private FakeServers() throws Exception {
       mockServerConfWrites();
+      RuntimeConfGetter confGetter = app.injector().instanceOf(RuntimeConfGetter.class);
+      doAnswer(
+              inv -> {
+                Universe universe = inv.getArgument(1);
+                NodeDetails node = inv.getArgument(2);
+                AnsibleConfigureServers.Params params = inv.getArgument(3);
+                Map<String, String> platformGFlags =
+                    GFlagsUtil.getAllDefaultGFlags(
+                        params,
+                        universe,
+                        universe.getCluster(node.placementUuid).userIntent,
+                        inv.getArgument(5),
+                        confGetter);
+                GFlagsUtil.processUserGFlags(
+                    node, inv.getArgument(4), platformGFlags, false, confGetter, params);
+                return null;
+              })
+          .when(mockNodeManager)
+          .processGFlags(any(), any(), any(), any(), any(), anyBoolean());
       doAnswer(
               inv -> {
                 ServerControlInput input = inv.getArgument(1);
@@ -1283,6 +1395,18 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
                   .put("value", masked.contains(name) ? "***" : value)
                   .put("type", value.equals(defaults.get(name)) ? "Default" : "Custom"));
       return varz;
+    }
+
+    /** By server, with the default of every flag that has one in flagDefaults and isn't set. */
+    private Map<String, Map<String, String>> runningOrDefault() {
+      Map<String, Map<String, String>> result = new HashMap<>();
+      running.forEach(
+          (server, flags) -> {
+            Map<String, String> values = new HashMap<>(flagDefaults);
+            values.putAll(flags);
+            result.put(server, values);
+          });
+      return result;
     }
 
     private Set<String> runningWith(String flag) {

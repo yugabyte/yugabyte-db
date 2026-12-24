@@ -149,8 +149,10 @@ public class RollbackGFlagsUpgrade extends GFlagsUpgrade {
   }
 
   /**
-   * A flag can't be unset in memory, so each one that the failed upgrade added goes back to the
-   * value it has without the user setting it: the one YBA generates, if any, or else its default.
+   * Sets each flag to its value in server.conf, where YBA adds its own part to some of the user's
+   * values, such as the history retention that a backup schedule needs. A flag can't be unset in
+   * memory, so each one that the failed upgrade added goes back to the value it has without the
+   * user setting it: the one YBA generates, if any, or else its default.
    */
   @Override
   protected void customizeSetFlagInMemory(
@@ -160,6 +162,10 @@ public class RollbackGFlagsUpgrade extends GFlagsUpgrade {
       Cluster curCluster,
       Collection<Cluster> curClusters,
       SetFlagInMemory.Params params) {
+    Map<String, String> confGFlags =
+        getFinalTargetGFlags(universe, node, userIntent, params.serverType);
+    params.gflags = new HashMap<>(params.gflags);
+    params.gflags.replaceAll(confGFlags::getOrDefault);
     Set<String> added =
         GFlagsUtil.getDroppedGFlags(
             GFlagsUtil.getGFlagsForNode(node, params.serverType, curCluster, curClusters),
@@ -170,14 +176,7 @@ public class RollbackGFlagsUpgrade extends GFlagsUpgrade {
     Map<String, String> toReset =
         GFlagsUtil.getInMemoryDefaults(
             gFlagsValidation, userIntent.ybSoftwareVersion, params.serverType, added);
-    params.gflags = new HashMap<>(params.gflags);
-    // SetFlagInMemory adds YBA's part of this one to the user's.
-    if (toReset.containsKey(GFlagsUtil.YSQL_PG_CONF_CSV)) {
-      params.gflags.put(GFlagsUtil.YSQL_PG_CONF_CSV, toReset.remove(GFlagsUtil.YSQL_PG_CONF_CSV));
-    }
-    Map<String, String> confGFlags =
-        getFinalTargetGFlags(universe, node, userIntent, params.serverType);
-    toReset.replaceAll((flag, value) -> confGFlags.getOrDefault(flag, value));
+    toReset.replaceAll(confGFlags::getOrDefault);
     // The server refuses it while a preview flag that it leaves out is not at its default.
     if (toReset.containsKey(GFlagsUtil.ALLOWED_PREVIEW_FLAGS_CSV)) {
       params.gflags.put(
