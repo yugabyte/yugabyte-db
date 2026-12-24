@@ -141,9 +141,9 @@ struct od_client {
 	int yb_client_cert_der_len;
 
 	/*
-	 * YB: Set once yb_check_startup_packet_size() has sent the client a FATAL
-	 * for a startup packet over Postgres' limit, so that no further error is
-	 * sent for the same login.
+	 * YB: Set once the client was sent the reason its login failed, by
+	 * yb_check_startup_packet_size() or by forwarding the error from Postgres in
+	 * auth backend mode, so that no further error is sent for the same login.
 	 */
 	bool yb_startup_rejected;
 };

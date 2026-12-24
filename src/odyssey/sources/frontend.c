@@ -3833,7 +3833,8 @@ cleanup:
 	if (server->error_connect)
 	{
 		client->server = server;
-		yb_od_frontend_error_fwd(client);
+		if (yb_od_frontend_error_fwd(client) == 0)
+			client->yb_startup_rejected = true;
 		client->server = NULL;
 	}
 
@@ -3847,7 +3848,7 @@ cleanup:
 	od_client_free_extended(control_conn_client);
 
 	if (rc == NOT_OK_RESPONSE) {
-		/* The client already got the reason for the rejected startup. */
+		/* Skip the generic error if the client already got the actual one. */
 		if (!client->yb_startup_rejected)
 			od_frontend_fatal(client, KIWI_CONNECTION_FAILURE,
 					  "failed to connect to remote server");

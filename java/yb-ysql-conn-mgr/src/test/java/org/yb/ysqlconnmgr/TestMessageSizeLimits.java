@@ -172,10 +172,6 @@ public class TestMessageSizeLimits extends BaseYsqlConnMgr {
       LOG.info("Running with ysql_conn_mgr_use_auth_backend={}", useAuthBackend);
       Map<String, String> flags = new HashMap<>();
       flags.put("ysql_conn_mgr_use_auth_backend", Boolean.toString(useAuthBackend));
-      if (!useAuthBackend) {
-        // A single control backend makes the check on it below exact.
-        flags.put("ysql_conn_mgr_control_connection_pool_size", "1");
-      }
       restartClusterWithAdditionalFlags(Collections.emptyMap(), flags);
 
       try (Connection bystander = connectBystander()) {
