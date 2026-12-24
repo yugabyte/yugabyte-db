@@ -1,7 +1,6 @@
 import { useTranslation } from 'react-i18next';
 import { mui, yba, YBSmartStatus, YBTable, YBTooltip } from '@yugabyte-ui-library/core';
 
-import { getSupportBundlePermissions } from '@app/redesign/features/rbac/ApiAndUserPermMapping';
 import { RbacValidator } from '@app/redesign/features/rbac/common/RbacApiPermValidator';
 import { formatBytes } from '@app/utils/Formatters';
 import {
@@ -18,12 +17,19 @@ import {
   getSupportBundleStatusDisplay,
   isSupportBundleRunning
 } from '../model/bundleDisplay';
+import { getSupportBundleAccess } from '../supportBundleAccess';
 
 const { styled, Box, IconButton } = mui;
 const { YBButton } = yba;
 
+/** The library drops the border when disabled, so the minimum width keeps both states equal. */
+const ShareButton = styled(YBButton)({
+  flexShrink: 0,
+  minWidth: 61,
+  padding: '0 11px'
+});
+
 const TRANSLATION_KEY_PREFIX = 'universeActions.supportBundleV2.list';
-const PERMISSIONS = getSupportBundlePermissions(true);
 const EMPTY_VALUE = '--';
 /** The list API orders by creation date only, which is what bundle names encode. */
 const NAME_COLUMN_ID = 'name';
@@ -55,7 +61,8 @@ const TableFrame = styled(Box)({
 
 interface SupportBundlesTableProps {
   bundles: SupportBundle[];
-  universeUuid: string;
+  /** Null for YBA platform log bundles. */
+  universeUuid: string | null;
   now: Date;
   direction: PaginationSpecDirection;
   onDirectionChange: (direction: PaginationSpecDirection) => void;
@@ -76,6 +83,7 @@ export const SupportBundlesTable = ({
   const { t: tStatus } = useTranslation('translation', {
     keyPrefix: 'universeActions.supportBundleV2.status'
   });
+  const access = getSupportBundleAccess(universeUuid);
   const sorting: SortingState = [
     { id: NAME_COLUMN_ID, desc: direction === PaginationSpecDirection.DESC }
   ];
@@ -143,7 +151,7 @@ export const SupportBundlesTable = ({
     },
     {
       id: 'actions',
-      size: 120,
+      size: 140,
       header: '',
       enableSorting: false,
       Cell: ({ row: { original } }: CellProps) => {
@@ -154,10 +162,10 @@ export const SupportBundlesTable = ({
           <Box display="flex" alignItems="center" justifyContent="flex-end" gap={1.5}>
             <RbacValidator
               isControl
-              accessRequiredOn={{ ...PERMISSIONS.download, onResource: { UNIVERSE: universeUuid } }}
+              accessRequiredOn={access.download}
               popOverOverrides={{ zIndex: 100000 }}
             >
-              <YBButton
+              <ShareButton
                 variant="secondary"
                 size="medium"
                 disabled={bundle.info?.status !== SupportBundleStatus.Success}
@@ -165,11 +173,11 @@ export const SupportBundlesTable = ({
                 dataTestId={`SupportBundleRow-Share-${bundleUuid}`}
               >
                 {t('share')}
-              </YBButton>
+              </ShareButton>
             </RbacValidator>
             <RbacValidator
               isControl
-              accessRequiredOn={{ ...PERMISSIONS.delete, onResource: { UNIVERSE: universeUuid } }}
+              accessRequiredOn={access.delete}
               popOverOverrides={{ zIndex: 100000 }}
             >
               <YBTooltip title={isRunning ? t('deleteDisabledRunning') : ''}>

@@ -699,7 +699,6 @@ export const NewReleaseList = () => {
                 </RbacValidator>
               </Box>
             </Box>
-            <h2 className="content-title">{t('releases.headerTitle')}</h2>
           </Box>
         }
         body={

@@ -1,5 +1,48 @@
 {
   "translation": {
+    "globalHeader": {
+      "admin": "Admin",
+      "adminShortcuts": "Admin shortcuts",
+      "viewPlatformLogs": "View platform logs",
+      "releases": "YugabyteDB Releases",
+      "platformLogBundles": "Platform log bundles",
+      "goToAdmin": "Go to Admin",
+      "userMenu": "User menu",
+      "userProfile": "User Profile",
+      "logout": "Logout"
+    },
+    "platformLogs": {
+      "create": {
+        "title": "Create Platform Log Bundle",
+        "submit": "Create Bundle",
+        "timeRange": "Time Range",
+        "estimatedSize": "Estimated size: {{size}}",
+        "sizeUnknown": "-",
+        "includes": "Includes YBA platform application logs.",
+        "forbidden": "You don't have permission to create a platform log bundle.",
+        "failed": "Failed to create the platform log bundle"
+      },
+      "toast": {
+        "dismiss": "Dismiss",
+        "statusUnavailable": "Couldn't check on the platform log bundle you created. See Platform Log Bundles for its status.",
+        "creating": {
+          "title": "Creating platform log bundle…",
+          "body": "You can continue working while the bundle is being created.",
+          "viewBundles": "View Bundles"
+        },
+        "ready": {
+          "title": "Platform log bundle ready",
+          "body_one": "{{size}} · Expires in {{count}} day.\nShare the bundle now or later from Platform Log Bundles.",
+          "body_other": "{{size}} · Expires in {{count}} days.\nShare the bundle now or later from Platform Log Bundles.",
+          "share": "Share Bundle"
+        },
+        "failed": {
+          "title": "Platform log bundle creation failed",
+          "body": "View task details to identify the cause before trying again.",
+          "viewDetails": "View Details"
+        }
+      }
+    },
     "common": {
       "beta": "Beta",
       "apply": "Apply",
@@ -771,6 +814,7 @@
       "supportBundleV2": {
         "list": {
           "title": "Support Bundles",
+          "title_platform": "Platform Log Bundles",
           "bundleCount_one": "{{count}} bundle",
           "bundleCount_other": "{{count}} bundles",
           "createBundle": "Create Bundle",
@@ -789,8 +833,13 @@
           },
           "redactionTooltip": "YugabyteDB Anywhere automatically removes sensitive values, such as passwords and keys, from files that support redaction in support bundles.",
           "loadFailed": "Failed to load support bundles.",
+          "loadFailed_platform": "Failed to load platform log bundles.",
+          "runsInBackground": "You can close this window. Tasks keep running in the background.",
           "emptyTitle": "No support bundles yet",
+          "emptyTitle_platform": "No platform log bundles yet",
           "emptyBody": "A support bundle packages logs, configuration, and diagnostic data from this universe. You can analyze it locally or send it to Yugabyte Support for troubleshooting.",
+          "emptyBody_platform": "A platform log bundle packages YBA platform application logs. You can analyze it locally or send it to Yugabyte Support for troubleshooting.",
+          "emptyCreate_platform": "Create Bundle",
           "emptyCreate": "Create Support Bundle"
         },
         "status": {
@@ -801,9 +850,12 @@
         },
         "deleteModal": {
           "title": "Delete Support Bundle",
+          "title_platform": "Delete Platform Log Bundle",
           "body": "Delete {{bundleName}}? This can't be undone.",
           "submit": "Delete",
           "success": "Support bundle deleted.",
+          "success_platform": "Platform log bundle deleted.",
+          "failed_platform": "Failed to delete the platform log bundle.",
           "failed": "Failed to delete the support bundle."
         },
         "create": {
@@ -3250,7 +3302,6 @@
       }
     },
     "releases": {
-      "headerTitle": "YugabyteDB Releases",
       "tag": "Tag",
       "tags": {
         "LINUX": "VMs",

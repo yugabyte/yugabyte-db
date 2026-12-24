@@ -1,8 +1,9 @@
 import { useLoadHAConfiguration } from '../hooks/useLoadHAConfiguration';
 import { withRouter } from 'react-router';
+import { AdminRoute } from '../../../redesign/features/global-header/adminRoutes';
 import './StandbyInstanceOverlay.scss';
 
-const allowedURLs = ['/admin/ha', '/logs'];
+const allowedURLs = ['/admin/ha', AdminRoute.PLATFORM_LOGS];
 
 export const StandbyInstanceOverlay = withRouter<{}>(({ location }) => {
   const { config, error, isNoHAConfigExists, isLoading } = useLoadHAConfiguration({

@@ -764,6 +764,18 @@ export const ApiPermissionMap = {
         requestType: ApiRequestType.GET,
         endpoint: '/universes/$uniUUID<[^/]+>/support-bundles/$sbUUID<[^/]+>/download'
     },
+    CREATE_YBA_SUPPORT_BUNDLE: {
+        requestType: ApiRequestType.POST,
+        endpoint: '/support-bundles/yba'
+    },
+    DELETE_YBA_SUPPORT_BUNDLE: {
+        requestType: ApiRequestType.DELETE,
+        endpoint: '/support-bundles/yba/$sbUUID<[^/]+>'
+    },
+    DOWNLOAD_YBA_SUPPORT_BUNDLE: {
+        requestType: ApiRequestType.GET,
+        endpoint: '/support-bundles/yba/$sbUUID<[^/]+>/download'
+    },
 
     GET_UNIVERSE_TABLES: {
         requestType: ApiRequestType.GET,
@@ -1252,6 +1264,13 @@ export const ApiPermissionMap = {
         endpoint: '/api/v2/customers/$cUUID<[^/]+>/universes/$uniUUID<[^/]+>/clusters/$clsUUID<[^/]+>'
     }
 } satisfies ApiPermissionMapType;
+
+/** For bundles of the YBA platform itself, which belong to no universe. */
+export const getYbaSupportBundlePermissions = () => ({
+  create: ApiPermissionMap.CREATE_YBA_SUPPORT_BUNDLE,
+  delete: ApiPermissionMap.DELETE_YBA_SUPPORT_BUNDLE,
+  download: ApiPermissionMap.DOWNLOAD_YBA_SUPPORT_BUNDLE
+});
 
 /**
  * Returns the ApiPermissionMap entries for support-bundle operations,

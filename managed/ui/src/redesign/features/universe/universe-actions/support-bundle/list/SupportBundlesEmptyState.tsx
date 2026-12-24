@@ -1,17 +1,17 @@
 import { useTranslation } from 'react-i18next';
 import { mui, yba } from '@yugabyte-ui-library/core';
 
-import { getSupportBundlePermissions } from '@app/redesign/features/rbac/ApiAndUserPermMapping';
 import { RbacValidator } from '@app/redesign/features/rbac/common/RbacApiPermValidator';
 import ReportIcon from '@app/redesign/assets/approved/report.svg';
+
+import { getSupportBundleAccess } from '../supportBundleAccess';
 
 const { Box, Typography } = mui;
 const { YBButton } = yba;
 
-const PERMISSIONS = getSupportBundlePermissions(true);
-
 interface SupportBundlesEmptyStateProps {
-  universeUuid: string;
+  /** Null for YBA platform log bundles. */
+  universeUuid: string | null;
   onCreateBundle?: () => void;
 }
 
@@ -22,6 +22,7 @@ export const SupportBundlesEmptyState = ({
   const { t } = useTranslation('translation', {
     keyPrefix: 'universeActions.supportBundleV2.list'
   });
+  const context = universeUuid ? undefined : 'platform';
   return (
     <Box
       display="flex"
@@ -36,14 +37,14 @@ export const SupportBundlesEmptyState = ({
         <ReportIcon width={48} height={48} />
       </Box>
       <Typography variant="h5" color="text.primary">
-        {t('emptyTitle')}
+        {t('emptyTitle', { context })}
       </Typography>
       <Typography variant="body2" color="grey.700">
-        {t('emptyBody')}
+        {t('emptyBody', { context })}
       </Typography>
       <RbacValidator
         isControl
-        accessRequiredOn={{ ...PERMISSIONS.create, onResource: { UNIVERSE: universeUuid } }}
+        accessRequiredOn={getSupportBundleAccess(universeUuid).create}
         popOverOverrides={{ zIndex: 100000 }}
       >
         <YBButton
@@ -53,7 +54,7 @@ export const SupportBundlesEmptyState = ({
           onClick={onCreateBundle}
           dataTestId="SupportBundlesEmptyState-Create"
         >
-          {t('emptyCreate')}
+          {t('emptyCreate', { context })}
         </YBButton>
       </RbacValidator>
     </Box>
