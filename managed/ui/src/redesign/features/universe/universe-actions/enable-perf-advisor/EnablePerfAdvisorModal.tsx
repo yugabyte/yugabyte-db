@@ -45,7 +45,8 @@ interface EnablePerfAdvisorModalProps {
 
 const TASK_POLL_INTERVAL_MS = 1000;
 const TASK_POLL_LIMIT = 300;
-const TASK_END_STATES = ['Success', 'Failure', 'Failed', 'Aborted'];
+// TaskInfo.State values a task stays in once it has ended.
+const TASK_END_STATES = ['Success', 'Failure', 'Aborted'];
 
 const waitForTaskEnd = async (taskUUID: string) => {
   for (let attempt = 0; attempt < TASK_POLL_LIMIT; attempt++) {
