@@ -169,8 +169,8 @@ static void YbDeferPreDataItem(ArchiveHandle *AH, TocEntry *te,
 							   YbPreDataOrder *order);
 static void YbAddRestoreDependency(ArchiveHandle *AH, TocEntry *te,
 								   DumpId depid);
-static void ybAddSchemaAclDependencies(ArchiveHandle *AH);
 static void ybApplyRestoreOptions(ArchiveHandle *AH);
+static void YbPreserveRestoredReltuples(ArchiveHandle *AH);
 static void YbSetParentTableLockDeps(ArchiveHandle *AH, TocEntry *te);
 
 /* YB variables */
@@ -814,6 +814,7 @@ RestoreArchive(Archive *AHX)
 				case RESTORE_PASS_MAIN:
 					(void) restore_toc_entry(AH, te, false);
 					break;
+				case RESTORE_PASS_YB_SCHEMA_ACL:
 				case RESTORE_PASS_ACL:
 					haveACL = true;
 					break;
@@ -828,7 +829,9 @@ RestoreArchive(Archive *AHX)
 			for (te = AH->toc->next; te != AH->toc; te = te->next)
 			{
 				if ((te->reqs & (REQ_SCHEMA | REQ_DATA | REQ_STATS)) != 0 &&
-					_tocEntryRestorePass(AH, te) == RESTORE_PASS_ACL)
+					(_tocEntryRestorePass(AH, te) == RESTORE_PASS_ACL ||
+					 /* YB: the TOC order already puts schema ACLs first */
+					 _tocEntryRestorePass(AH, te) == RESTORE_PASS_YB_SCHEMA_ACL))
 					(void) restore_toc_entry(AH, te, false);
 			}
 		}
@@ -3320,6 +3323,16 @@ _tocEntryRequired(TocEntry *te, teSection curSection, ArchiveHandle *AH)
 static RestorePass
 _tocEntryRestorePass(ArchiveHandle *AH, TocEntry *te)
 {
+	/*
+	 * YB: a grant made by a non-owner runs as that role (SET SESSION
+	 * AUTHORIZATION), which needs USAGE on every schema that the grant names,
+	 * such as the schemas of a function's argument types.  ACL entries record
+	 * no dependency on schema ACLs, so restore all schema ACLs first.
+	 */
+	if (strcmp(te->desc, "ACL") == 0 &&
+		strncmp(te->tag, "SCHEMA ", 7) == 0)
+		return RESTORE_PASS_YB_SCHEMA_ACL;
+
 	/* "ACL LANGUAGE" was a crock emitted only in PG 7.4 */
 	if (strcmp(te->desc, "ACL") == 0 ||
 		strcmp(te->desc, "ACL LANGUAGE") == 0 ||
@@ -3485,6 +3498,25 @@ _doSetFixedOutputState(ArchiveHandle *AH)
 }
 
 /*
+ * YB: keep the reltuples that a statistics entry restores.  An index build
+ * would otherwise overwrite them with the row count it saw.  This is a session
+ * setting, so every connection that can build an index needs it: the one to
+ * the target database, and each parallel worker.
+ */
+static void
+YbPreserveRestoredReltuples(ArchiveHandle *AH)
+{
+	if (!AH->public.dopt->include_yb_metadata ||
+		!AH->public.ropt->dumpStatistics)
+		return;
+
+	ahprintf(AH,
+			 "\n-- YB: preserve restored reltuples during index creation\n");
+	YbBackwardCompatibleSetGuc(AH,
+		"yb_enable_update_reltuples_after_create_index", "false", false);
+}
+
+/*
  * Issue a SET SESSION AUTHORIZATION command.  Caller is responsible
  * for updating state if appropriate.  If user is NULL or an empty string,
  * the specification DEFAULT will be used.
@@ -3580,19 +3612,7 @@ _reconnectToDB(ArchiveHandle *AH, const char *dbname)
 
 	/* re-establish fixed state */
 	_doSetFixedOutputState(AH);
-
-	/*
-	 * YB: in createDB restore flows, we reconnect to the target database.
-	 * Re-apply this session-scoped setting after reconnect so CREATE INDEX
-	 * does not overwrite restored reltuples when statistics restore is enabled.
-	 */
-	if (AH->public.dopt->include_yb_metadata && AH->public.ropt->dumpStatistics)
-	{
-		ahprintf(AH,
-				 "\n-- YB: preserve restored reltuples during index creation\n");
-		YbBackwardCompatibleSetGuc(AH,
-			"yb_enable_update_reltuples_after_create_index", "false", false);
-	}
+	YbPreserveRestoredReltuples(AH);
 }
 
 /*
@@ -4682,6 +4702,7 @@ restore_toc_entries_postfork(ArchiveHandle *AH, TocEntry *pending_list)
 
 	/* re-establish fixed state */
 	_doSetFixedOutputState(AH);
+	YbPreserveRestoredReltuples(AH);
 
 	/*
 	 * Make sure there is no work left due to, say, circular dependencies, or
@@ -4945,17 +4966,13 @@ pop_next_work_item(ParallelReadyList *ready_list,
 
 	/*
 	 * YB: if no worker runs and no deferred pre-data item could start, the
-	 * remaining ones wait for an item that the boundary holds back, for
-	 * example after a list file reordered the TOC.  Drop the boundary rather
-	 * than stop.
+	 * remaining ones can never start: their dependencies are wrong, or a list
+	 * file reordered the TOC.  Crossing the boundary could restore a different
+	 * database without an error, so stop.
 	 */
 	if (ybPendingPreDataCount > 0 && IsEveryWorkerIdle(pstate))
-	{
-		pg_log_warning("could not finish %d pre-data items before the data section, restoring them with the rest",
-					   ybPendingPreDataCount);
-		ybPendingPreDataCount = 0;
-		return pop_next_work_item(ready_list, pstate);
-	}
+		pg_fatal("could not restore %d pre-data items in parallel because their dependencies cannot be satisfied",
+				 ybPendingPreDataCount);
 
 	pg_log_debug("no item ready");
 	return NULL;
@@ -5059,9 +5076,6 @@ fix_dependencies(ArchiveHandle *AH)
 	 * won't get scheduled until the data has been loaded.
 	 */
 	repoint_table_dependencies(AH);
-
-	/* YB */
-	ybAddSchemaAclDependencies(AH);
 
 	/*
 	 * Pre-8.4 versions of pg_dump neglected to set up a dependency from BLOB
@@ -5379,7 +5393,10 @@ CloneArchive(ArchiveHandle *AH)
 
 	/* re-establish fixed state */
 	if (AH->mode == archModeRead)
+	{
 		_doSetFixedOutputState(clone);
+		YbPreserveRestoredReltuples(clone);
+	}
 	/* in write case, setupDumpWorker will fix up connection state */
 
 	/* Let the format-specific code have a chance too */
@@ -5609,58 +5626,6 @@ YbSetParentTableLockDeps(ArchiveHandle *AH, TocEntry *te)
 	}
 	te->lockDeps = lockids;
 	te->nLockDeps = nlockids;
-}
-
-/*
- * YB: make each ACL entry of an object in schema N wait for the ACL entry of
- * schema N.  A grant made by a non-owner grantor runs as that grantor
- * (SET SESSION AUTHORIZATION) and resolves the object's schema-qualified name,
- * which needs the grantor's USAGE on the schema.  Serial restore gets the
- * schema ACL first from the dump order; parallel restore runs the ACL pass
- * concurrently and follows only the recorded dependencies, which name the
- * object but not the schema's ACL.  Upstream adds the analogous edge from a
- * column ACL to its table ACL.  Must run before depCount/revDeps are built.
- */
-static void
-ybAddSchemaAclDependencies(ArchiveHandle *AH)
-{
-	TocEntry   *te;
-	TocEntry  **schema_acls = NULL;
-	int			nschema_acls = 0;
-
-	for (te = AH->toc->next; te != AH->toc; te = te->next)
-	{
-		if (strcmp(te->desc, "ACL") == 0 && te->namespace == NULL &&
-			strncmp(te->tag, "SCHEMA ", 7) == 0)
-		{
-			schema_acls = pg_realloc(schema_acls,
-									 (nschema_acls + 1) * sizeof(TocEntry *));
-			schema_acls[nschema_acls++] = te;
-		}
-	}
-	if (nschema_acls == 0)
-		return;
-
-	for (te = AH->toc->next; te != AH->toc; te = te->next)
-	{
-		const char *qnsp;
-
-		if (te->namespace == NULL || !_tocEntryIsACL(te))
-			continue;
-		/* The schema ACL tag holds the quoted schema name. */
-		qnsp = fmtId(te->namespace);
-		for (int i = 0; i < nschema_acls; i++)
-		{
-			if (strcmp(schema_acls[i]->tag + 7, qnsp) != 0)
-				continue;
-			te->dependencies = pg_realloc(te->dependencies,
-										  (te->nDeps + 1) * sizeof(DumpId));
-			te->dependencies[te->nDeps++] = schema_acls[i]->dumpId;
-			te->depCount++;
-			break;
-		}
-	}
-	pg_free(schema_acls);
 }
 
 /* YB: decode a hex string written by ysql_dump's ybAppendHex. */

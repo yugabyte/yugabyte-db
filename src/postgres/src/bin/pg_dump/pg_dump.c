@@ -20734,6 +20734,7 @@ ybDumpUpdatePgExtensionCatalog(Archive *fout)
 	PQExpBuffer update_query = createPQExpBuffer();
 	char	  **extconfigarray = NULL;
 	int			nconfigitems;
+	DumpId	   *deps;
 	Oid			tbloid;
 	TableInfo  *tblinfo;
 
@@ -20752,6 +20753,10 @@ ybDumpUpdatePgExtensionCatalog(Archive *fout)
 			pg_fatal("error parsing OIDs of configuration relations "
 					 "of extension with OID %u\n", extinfo->dobj.catId.oid);
 
+		/* The entry needs the extension and all its configuration relations. */
+		deps = pg_malloc_array(DumpId, nconfigitems + 1);
+		deps[0] = extinfo->dobj.dumpId;
+
 		for (int j = 0; j < nconfigitems; ++j)
 		{
 			tbloid = atooid(extconfigarray[j]);
@@ -20763,16 +20768,22 @@ ybDumpUpdatePgExtensionCatalog(Archive *fout)
 				appendPQExpBuffer(update_query, ",");
 			appendStringLiteralAH(update_query, fmtQualifiedDumpable(tblinfo), fout);
 			appendPQExpBuffer(update_query, "::regclass::oid");
+			deps[j + 1] = tblinfo->dobj.dumpId;
 		}
 		appendPQExpBuffer(update_query,
 						  "]::oid[] WHERE extname = ");
 		appendStringLiteralAH(update_query, fmtId(extinfo->dobj.name), fout);
 		appendPQExpBuffer(update_query, ";\n");
 
-		/* Add a TOC entry to UPDATE pg_extension catalog. */
+		/*
+		 * Add a TOC entry to UPDATE pg_extension catalog.  It must not share
+		 * the dump ID of the CREATE EXTENSION entry: pg_restore finds entries
+		 * by dump ID, and would make the extension's dependents wait for this
+		 * one.
+		 */
 		ArchiveEntry(fout,
 					 extinfo->dobj.catId,	/* catalog ID */
-					 extinfo->dobj.dumpId,	/* dump ID */
+					 createDumpId(),	/* dump ID */
 					 ARCHIVE_OPTS(.tag = extinfo->dobj.name,	/* Name */
 								  .namespace = NULL,	/* Namespace */
 								  .tablespace = NULL,	/* Tablespace */
@@ -20782,11 +20793,12 @@ ybDumpUpdatePgExtensionCatalog(Archive *fout)
 								  .createStmt = update_query->data, /* Create */
 								  .dropStmt = "",	/* Del */
 								  .copyStmt = NULL, /* Copy */
-								  .deps = NULL, /* Deps */
-								  .nDeps = 0,	/* # Deps */
+								  .deps = deps, /* Deps */
+								  .nDeps = nconfigitems + 1,	/* # Deps */
 								  .dumpFn = NULL,	/* Dumper */
 								  .dumpArg = NULL));	/* Dumper Arg */
 
+		free(deps);
 		resetPQExpBuffer(update_query);
 		if (extconfigarray)
 			free(extconfigarray);

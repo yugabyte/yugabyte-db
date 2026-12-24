@@ -23,6 +23,7 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -724,6 +725,129 @@ public class TestYsqlDump extends BasePgSQLTest {
                      script.contains("EXISTS (SELECT 1 FROM pg_roles WHERE rolname = " +
                                      "'archive_reader')"));
         }
+      }
+    }
+  }
+
+  /**
+   * pg_restore -j of a YB-metadata archive must give the same database as replaying the plain dump.
+   * Covers objects that a parallel restore can run in the wrong order:
+   * <ul>
+   *   <li>An extension with configuration tables has two archive entries. The tables and
+   *       partitions must not wait for the second one, which is a post-data entry.
+   *   <li>A grant by a non-owner names a type in another schema, and so needs the grantor's USAGE
+   *       on that schema.
+   *   <li>On nested partitioned tables, attaching an index can lock the upper tables, which foreign
+   *       keys and triggers on those tables also lock.
+   *   <li>Index builds in the workers must not overwrite the restored reltuples.
+   * </ul>
+   */
+  @Test
+  public void ysqlDumpYbMetadataParallelRestore() throws Exception {
+    // With auto-analyze on, an index build does not update reltuples.
+    restartClusterWithFlags(Collections.emptyMap(),
+                            Collections.singletonMap("ysql_enable_auto_analyze", "false"));
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("ALTER ROLE " + DEFAULT_PG_USER + " SET yb_enable_cbo = on");
+      stmt.execute("CREATE ROLE par_grantor");
+      stmt.execute("CREATE ROLE par_reader");
+      stmt.execute("CREATE DATABASE par_src");
+    }
+    try (Connection src = getConnectionBuilder().withDatabase("par_src").connect();
+         Statement stmt = src.createStatement()) {
+      stmt.execute("CREATE EXTENSION pg_hint_plan");
+
+      stmt.execute("CREATE SCHEMA s");
+      stmt.execute("GRANT USAGE ON SCHEMA s TO par_grantor");
+      for (int i = 0; i < 6; i++) {
+        String func = String.format("s.f%d(t%d.ty)", i, i);
+        stmt.execute("CREATE SCHEMA t" + i);
+        stmt.execute(String.format("CREATE TYPE t%d.ty AS (a int)", i));
+        stmt.execute("CREATE FUNCTION " + func + " RETURNS int LANGUAGE sql AS 'SELECT 1'");
+        stmt.execute("GRANT USAGE ON SCHEMA t" + i + " TO par_grantor");
+        stmt.execute("GRANT EXECUTE ON FUNCTION " + func + " TO par_grantor WITH GRANT OPTION");
+        stmt.execute("SET ROLE par_grantor");
+        stmt.execute("GRANT EXECUTE ON FUNCTION " + func + " TO par_reader");
+        stmt.execute("RESET ROLE");
+      }
+
+      stmt.execute("CREATE TABLE ref (k int PRIMARY KEY)");
+      stmt.execute("CREATE TABLE top (k int, a int, b int, PRIMARY KEY (k, a)) " +
+                   "PARTITION BY RANGE (a)");
+      stmt.execute("CREATE TABLE mid PARTITION OF top FOR VALUES FROM (0) TO (100) " +
+                   "PARTITION BY RANGE (a)");
+      stmt.execute("CREATE TABLE sub PARTITION OF mid FOR VALUES FROM (0) TO (100) " +
+                   "PARTITION BY RANGE (a)");
+      stmt.execute("CREATE TABLE leaf PARTITION OF sub FOR VALUES FROM (0) TO (100)");
+      stmt.execute("CREATE INDEX ON top (b)");
+      stmt.execute("CREATE INDEX ON top (b, a)");
+      stmt.execute("ALTER TABLE top ADD FOREIGN KEY (b) REFERENCES ref");
+      stmt.execute("CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS " +
+                   "'BEGIN RETURN NEW; END'");
+      for (int i = 0; i < 4; i++) {
+        stmt.execute("CREATE TRIGGER tr" + i + " AFTER INSERT ON top " +
+                     "FOR EACH ROW EXECUTE FUNCTION tf()");
+      }
+
+      for (int i = 0; i < 4; i++) {
+        String table = "stats" + i;
+        stmt.execute("CREATE TABLE " + table + " (k int PRIMARY KEY, a int, b int, c int UNIQUE)");
+        stmt.execute("CREATE INDEX ON " + table + " (a)");
+        stmt.execute("CREATE INDEX ON " + table + " (b)");
+        stmt.execute("INSERT INTO " + table + " SELECT i, i, i, i FROM generate_series(1, 100) i");
+        stmt.execute("ANALYZE " + table);
+      }
+    }
+
+    File pgBin = PgRegressBuilder.getPgBinDir();
+    File script = new File(TestUtils.getBaseTmpDir(), "par_src.sql");
+    File archive = new File(TestUtils.getBaseTmpDir(), "par_src.dir");
+    FileUtils.deleteQuietly(archive);
+    List<String> connArgs = Arrays.asList(
+        "-h", getPgHost(0), "-p", Integer.toString(getPgPort(0)), "-U", DEFAULT_PG_USER);
+    for (String format : Arrays.asList("p", "d")) {
+      List<String> args = new ArrayList<>();
+      args.add(new File(pgBin, "ysql_dump").toString());
+      args.addAll(connArgs);
+      args.addAll(Arrays.asList(
+          "--include-yb-metadata", "--create", "--schema-only", "--with-statistics", "-d",
+          "par_src", "-F", format, "-f", (format.equals("p") ? script : archive).toString(),
+          "--rename-database=" + (format.equals("p") ? "par_serial" : "par_parallel")));
+      runProcessExpectingSuccess(args);
+    }
+
+    List<String> serialArgs = new ArrayList<>();
+    serialArgs.add(new File(pgBin, "ysqlsh").toString());
+    serialArgs.addAll(connArgs);
+    serialArgs.addAll(Arrays.asList(
+        "-X", "-v", "ON_ERROR_STOP=1", "-d", DEFAULT_PG_DATABASE, "-f", script.toString()));
+    runProcessExpectingSuccess(serialArgs);
+
+    List<String> parallelArgs = new ArrayList<>();
+    parallelArgs.add(new File(pgBin, "pg_restore").toString());
+    parallelArgs.addAll(connArgs);
+    parallelArgs.addAll(Arrays.asList(
+        "-j", "8", "--exit-on-error", "--create", "-d", DEFAULT_PG_DATABASE, archive.toString()));
+    runProcessExpectingSuccess(parallelArgs);
+
+    for (String query : Arrays.asList(
+        "SELECT c.oid, c.relname, c.relkind, c.reltuples, c.relacl::text FROM pg_class c " +
+            "WHERE c.oid >= 16384 ORDER BY c.oid",
+        "SELECT indexrelid::regclass::text, indisvalid FROM pg_index WHERE indexrelid >= 16384 " +
+            "ORDER BY 1",
+        "SELECT inhrelid::regclass::text, inhparent::regclass::text FROM pg_inherits ORDER BY 1",
+        "SELECT conrelid::regclass::text, conname, contype FROM pg_constraint ORDER BY 1, 2",
+        "SELECT oid::regprocedure::text, proacl::text FROM pg_proc WHERE oid >= 16384 ORDER BY 1",
+        "SELECT nspname, nspacl::text FROM pg_namespace ORDER BY 1",
+        "SELECT extname, extconfig::regclass[]::text FROM pg_extension ORDER BY 1")) {
+      List<Row> serialRows;
+      try (Connection conn = getConnectionBuilder().withDatabase("par_serial").connect();
+           Statement stmt = conn.createStatement()) {
+        serialRows = getRowList(stmt, query);
+      }
+      try (Connection conn = getConnectionBuilder().withDatabase("par_parallel").connect();
+           Statement stmt = conn.createStatement()) {
+        assertEquals(query, serialRows, getRowList(stmt, query));
       }
     }
   }

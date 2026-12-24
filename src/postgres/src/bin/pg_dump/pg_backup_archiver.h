@@ -227,6 +227,7 @@ typedef enum
 typedef enum
 {
 	RESTORE_PASS_MAIN = 0,		/* Main pass (most TOC item types) */
+	RESTORE_PASS_YB_SCHEMA_ACL, /* YB: schema ACLs, before all other ACLs */
 	RESTORE_PASS_ACL,			/* ACL item types */
 	RESTORE_PASS_POST_ACL		/* Event trigger and matview refresh items */
 
