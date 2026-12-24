@@ -797,10 +797,11 @@ static bool yb_conn_mgr_selective_deallocate;
 /*
  * GUC storage variables for CM logical-client metadata. Nothing reads them:
  * the assign hooks copy each value into yb_ycm_logical_client_info, which
- * Ysql Connection Manager also overwrites directly on attach. The port has no
- * variable here because its GUC uses the field of that struct.
+ * Ysql Connection Manager also overwrites directly on attach. The ports have
+ * no variable here because their GUCs use the fields of that struct.
  */
 static char *yb_ycm_internal_client_addr;
+static char *yb_ycm_internal_server_addr;
 static char *yb_conn_mgr_client_hostname;
 
 static bool yb_disable_ddl_transaction_block_for_read_committed;

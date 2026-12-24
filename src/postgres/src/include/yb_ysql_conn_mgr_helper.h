@@ -149,13 +149,6 @@ extern void YbResetYcmLogicalClientInfo(void);
 extern void YbSendYcmLogicalClientInfo(void);
 
 /*
- * Address and port of Ysql Connection Manager that the logical client
- * currently attached to this backend connected to. "" and -1 when not set.
- */
-extern char *yb_ycm_internal_server_addr;
-extern int	yb_ycm_internal_server_port;
-
-/*
  * Check whether the connection is made from Ysql Connection Manager.
  */
 extern bool YbIsClientYsqlConnMgr();
@@ -168,8 +161,8 @@ extern bool YbHasConnMgrLogicalClientAddr(void);
 
 /*
  * Check whether Ysql Connection Manager has forwarded the address the logical
- * client connected to, i.e. whether yb_ycm_internal_server_addr/port replace
- * MyProcPort.
+ * client connected to, i.e. whether yb_ycm_logical_client_info replaces
+ * MyProcPort for it.
  */
 extern bool YbHasConnMgrServerAddr(void);
 

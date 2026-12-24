@@ -107,8 +107,8 @@ YbHasConnMgrLogicalClientAddr(void)
 bool
 YbHasConnMgrServerAddr(void)
 {
-	return YbIsClientYsqlConnMgr() && yb_ycm_internal_server_addr &&
-		   yb_ycm_internal_server_addr[0] != '\0';
+	return YbIsClientYsqlConnMgr() &&
+		yb_ycm_logical_client_info.server_addr[0] != '\0';
 }
 
 bool		yb_conn_mgr_is_auth_passthrough_backend = false;
@@ -1470,6 +1470,23 @@ check_yb_conn_mgr_server_addr(char **newval, void **extra, GucSource source)
 	return true;
 }
 
+void
+assign_yb_conn_mgr_server_addr(const char *newval, void *extra)
+{
+	if (!YbIsClientYsqlConnMgr() || yb_is_parallel_worker)
+		return;
+
+	/* See assign_yb_conn_mgr_client_addr(). */
+	strlcpy(yb_ycm_logical_client_info.server_addr, newval,
+			sizeof(yb_ycm_logical_client_info.server_addr));
+}
+
+const char *
+show_yb_conn_mgr_server_addr(void)
+{
+	return yb_ycm_logical_client_info.server_addr;
+}
+
 bool
 check_yb_conn_mgr_server_port(int *newval, void **extra, GucSource source)
 {
@@ -1529,7 +1546,21 @@ YbIsConnMgrReservedStartupParameter(const char *name)
 
 YbYcmLogicalClientInfo yb_ycm_logical_client_info = {
 	.client_port = -1,
+	.server_port = -1,
 };
+
+/*
+ * Ysql Connection Manager compares whole structs with memcmp, so there must be
+ * no padding. Checking that the size is the sum of the fields' sizes is
+ * sufficient.
+ */
+StaticAssertDecl(sizeof(YbYcmLogicalClientInfo) ==
+				 sizeof(yb_ycm_logical_client_info.client_port) +
+				 sizeof(yb_ycm_logical_client_info.server_port) +
+				 sizeof(yb_ycm_logical_client_info.client_addr) +
+				 sizeof(yb_ycm_logical_client_info.client_hostname) +
+				 sizeof(yb_ycm_logical_client_info.server_addr),
+				 "YbYcmLogicalClientInfo should have no padding");
 
 /*
  * Apply the logical client info that Ysql Connection Manager sends when it
@@ -1575,6 +1606,7 @@ YbResetYcmLogicalClientInfo(void)
 	memset(&yb_ycm_logical_client_info, 0,
 		   sizeof(yb_ycm_logical_client_info));
 	yb_ycm_logical_client_info.client_port = -1;
+	yb_ycm_logical_client_info.server_port = -1;
 }
 
 /*

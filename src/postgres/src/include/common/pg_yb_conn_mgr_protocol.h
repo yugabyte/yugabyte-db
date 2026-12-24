@@ -43,14 +43,17 @@
  * client's own startup packet. They stay fixed for the client's whole session;
  * attaching another client to this backend overwrites them. Ysql Connection
  * Manager uses only the size of this struct and copies and compares it as
- * opaque bytes, so it must have no padding. Both ship together, so the layout
- * carries no version.
+ * opaque bytes, so it must have no padding: keep the most strictly aligned
+ * fields first. Both ship together, so the layout carries no version.
  */
 typedef struct YbYcmLogicalClientInfo
 {
-	int32_t		client_port;	/* -1 when unknown */
-	char		client_addr[64];	/* "" when unknown */
-	char		client_hostname[NAMEDATALEN];	/* "" when not resolved */
+	/* The ports are -1, and the strings "", when unknown. */
+	int32_t		client_port;
+	int32_t		server_port;	/* port the client connected to */
+	char		client_addr[64];
+	char		client_hostname[NAMEDATALEN];
+	char		server_addr[64];	/* address the client connected to */
 } YbYcmLogicalClientInfo;
 
 /* Values of the type field of the YbParse packet */

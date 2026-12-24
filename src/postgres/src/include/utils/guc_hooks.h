@@ -205,6 +205,8 @@ extern bool check_yb_conn_mgr_client_port(int *newval, void **extra,
 extern void assign_yb_conn_mgr_client_port(int newval, void *extra);
 extern bool check_yb_conn_mgr_server_addr(char **newval, void **extra,
 										  GucSource source);
+extern void assign_yb_conn_mgr_server_addr(const char *newval, void *extra);
+extern const char *show_yb_conn_mgr_server_addr(void);
 extern bool check_yb_conn_mgr_server_port(int *newval, void **extra,
 										  GucSource source);
 
