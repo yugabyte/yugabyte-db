@@ -752,6 +752,33 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     assertRolledBack();
   }
 
+  /** The checkpoint has the rerun's target, so the rollback also undoes what only it changed. */
+  @Test
+  public void testRollbackAfterARerunWithOtherFlagsUndoesBothAttempts() throws Exception {
+    startFakeServers();
+    failUpgrade(paramsWithPrimaryFlags(ADDED_TSERVER_FLAG), 2);
+    assertEquals(1, fakeServers.runningWith("added_tserver").size());
+    SpecificGFlags rerunFlags =
+        SpecificGFlags.construct(
+            Map.of("master_flag", "m1"), Map.of("tserver_flag", "t0", "other_tserver", "y"));
+    TaskInfo rerun = failUpgrade(paramsWithPrimaryFlags(rerunFlags), 2);
+    assertEquals(1, fakeServers.runningWith("master_flag", "m1").size());
+    assertEquals(1, fakeServers.runningWith("added_tserver").size());
+    StateTransitionDetails checkpoint = universe().getStateTransitionDetails();
+    assertEquals(
+        rerunFlags,
+        checkpoint.getTargetUniverseDetails().getPrimaryCluster().userIntent.specificGFlags);
+    assertEquals(
+        FAKE_SERVER_FLAGS,
+        checkpoint.getBeforeUniverseDetails().getPrimaryCluster().userIntent.specificGFlags);
+
+    assertEquals(Success, submitRollback(compute(rerun)).getTaskState());
+    assertEquals(Collections.emptySet(), fakeServers.runningWith("added_tserver"));
+    assertEquals(Collections.emptySet(), fakeServers.runningWith("master_flag", "m1"));
+    assertEquals(FAKE_SERVER_FLAGS, primaryIntent().specificGFlags);
+    assertRolledBack();
+  }
+
   @Test
   public void testRollbackOfEmergencyRepairModeIsNonRolling() {
     setPrimaryFlags(BEFORE_FLAGS);

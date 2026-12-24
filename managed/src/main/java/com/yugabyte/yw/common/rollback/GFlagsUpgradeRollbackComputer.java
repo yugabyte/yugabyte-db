@@ -88,7 +88,7 @@ public class GFlagsUpgradeRollbackComputer implements TaskRollbackComputer {
     GFlagsUpgradeParams failedParams =
         Json.fromJson(context.getOldTaskParams(), GFlagsUpgradeParams.class);
     Universe universe = Universe.getOrBadRequest(failedParams.getUniverseUUID());
-    // As for a new gflags upgrade, which UpgradeUniverseHandler refuses then.
+    // As for a retry of the failed upgrade, which CustomerTaskManager refuses then.
     if (softwareUpgradeHelper.isYsqlMajorUpgradeIncomplete(universe)) {
       throw new PlatformServiceException(
           BAD_REQUEST, "Cannot roll back gflags upgrade as YSQL major upgrade is in progress.");
@@ -206,7 +206,7 @@ public class GFlagsUpgradeRollbackComputer implements TaskRollbackComputer {
   /** The DB reads a dash in a flag name as an underscore; AutoFlag names use underscores. */
   private static Map<String, String> normalizeNames(Map<String, String> flags) {
     Map<String, String> result = new HashMap<>();
-    flags.forEach((name, value) -> result.put(name.replace('-', '_'), value));
+    flags.forEach((name, value) -> result.put(GFlagsUtil.canonicalGFlagName(name), value));
     return result;
   }
 

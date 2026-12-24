@@ -1768,9 +1768,15 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
             if (originalCallback != null) {
               originalCallback.accept(univ);
             }
-            UniverseDefinitionTaskParams target = getTargetUniverseDetails();
             // The freeze has already taken the placement lock if this task modifies placement.
-            if (target != null && !isPlacementLockHeldByOtherTask(univ.getUniverseDetails())) {
+            // This check goes first: a getTargetUniverseDetails that loads the universe resets
+            // univ's details to the stored ones, which still have the lock of the failed task that
+            // this one reruns.
+            if (isPlacementLockHeldByOtherTask(univ.getUniverseDetails())) {
+              return;
+            }
+            UniverseDefinitionTaskParams target = getTargetUniverseDetails();
+            if (target != null) {
               captureStateTransitionDelta(univ, beforeDetails, target);
             }
           };
