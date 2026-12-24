@@ -385,6 +385,7 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
   public void testRollbackOfNonRestartUpgradeRefusedWhenAnAddedFlagCannotBeReset() {
     flagDefaults.put("added_tserver", "0");
     flagDefaults.put("num_concurrent_backfills_allowed", "-1");
+    flagDefaults.put("tablet_overhead_size_percentage", "-1000");
     setPrimaryFlags(BEFORE_FLAGS);
     GFlagsUpgradeParams params =
         paramsWithPrimaryFlags(
@@ -394,7 +395,8 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
                     "tserver-flag", "t0",
                     "added_tserver", "1",
                     "hidden-flag", "1",
-                    "num_concurrent_backfills_allowed", "1")));
+                    "num_concurrent_backfills_allowed", "1",
+                    "tablet_overhead_size_percentage", "12")));
     params.upgradeOption = UpgradeOption.NON_RESTART_UPGRADE;
     TaskInfo failed = failUpgrade(params, 2);
     PlatformServiceException e =
@@ -402,8 +404,8 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     assertThat(
         e.getMessage(),
         containsString(
-            "Cannot remove TSERVER gflags hidden_flag, num_concurrent_backfills_allowed without a"
-                + " restart"));
+            "Cannot remove TSERVER gflags hidden_flag, num_concurrent_backfills_allowed,"
+                + " tablet_overhead_size_percentage without a restart"));
   }
 
   @Test

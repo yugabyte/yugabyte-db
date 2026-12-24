@@ -249,6 +249,7 @@ public class GFlagsUtil {
           "logbuflevel",
           "master_max_concurrent_ysql_catalog_prefetches",
           "num_concurrent_backfills_allowed",
+          "tablet_overhead_size_percentage",
           "transaction_table_num_tablets_per_tserver",
           "ysql_enable_auto_analyze");
 
