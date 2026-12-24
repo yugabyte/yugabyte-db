@@ -52,6 +52,7 @@ METRIC_DECLARE_gauge_uint64(tablet_flush_active);
 DECLARE_bool(allow_encryption_at_rest);
 DECLARE_bool(enable_automatic_tablet_splitting);
 DECLARE_bool(enable_table_owned_vector_reverse_mapping);
+DECLARE_bool(vector_index_check_filter_by_key);
 DECLARE_bool(vector_index_enable_compactions);
 DECLARE_bool(vector_index_dump_stats);
 DECLARE_bool(vector_index_no_deletions_skip_filter_check);
@@ -490,6 +491,8 @@ void PgVectorIndexSingleServerTest::TestSearchWithConcurrentUpdates(
   const auto kRunTime = RegularBuildVsSanitizers<std::chrono::seconds>(15s, 10s);
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = store_payload;
+  // So the filter on the key column below reads rows.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_check_filter_by_key) = false;
   auto conn = ASSERT_RESULT(MakeIndexAndFill(kNumRows));
 
   TestThreadHolder threads;
