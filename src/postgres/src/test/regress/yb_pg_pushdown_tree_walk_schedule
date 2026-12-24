@@ -1,0 +1,7 @@
+# src/test/regress/yb_pg_pushdown_tree_walk_schedule
+#
+####################################################################################################
+# Postgres Testsuites: expression pushdown tests to run with ysql_docdb_pg_compiled_exprs off.
+####################################################################################################
+test: yb.orig.in_clause_pushdown
+test: yb.orig.tree_walk_where

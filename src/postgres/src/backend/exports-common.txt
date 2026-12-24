@@ -38,6 +38,14 @@ YbgExprTypmod
 YbgExprCollation
 YbgEvalExpr
 YbgSplitArrayDatum
+YbgRowContextCreate
+YbgRowContextValues
+YbgRowContextNulls
+YbgRowContextMemory
+YbgExprIsCompilable
+YbgCompileExpr
+YbgEvalCompiledQual
+YbgRowContextRestoreMemory
 
 # Relation sampling
 YbgSamplerCreate

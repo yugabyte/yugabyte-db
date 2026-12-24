@@ -345,25 +345,6 @@ static const MemoryContextMethods mcxt_methods[] = {
 MemoryContext YbCurrentMemoryContext = NULL;
 
 
-MemoryContext
-GetThreadLocalCurrentMemoryContext()
-{
-	return (MemoryContext) YBCPgGetThreadLocalCurrentMemoryContext();
-}
-
-MemoryContext
-SetThreadLocalCurrentMemoryContext(MemoryContext memctx)
-{
-	return (MemoryContext) YBCPgSetThreadLocalCurrentMemoryContext(memctx);
-}
-
-MemoryContext
-CreateThreadLocalCurrentMemoryContext(MemoryContext parent,
-									  const char *name)
-{
-	return AllocSetContextCreateInternal(parent, name, ALLOCSET_START_SMALL_SIZES);
-}
-
 void *
 YbSwitchPgGateMemoryContext(void *context)
 {
@@ -382,23 +363,54 @@ YbDeletePgGateMemoryContext(void *context)
 	MemoryContextDelete((MemoryContext) context);
 }
 
+/*
+ * YB: the current memory context of a thread in multi-threaded mode. In a
+ * backend, YbCurrentMemoryContext plays this role. Only yb-tserver and
+ * yb-master run in multi-threaded mode, where DocDB evaluates expressions
+ * through ybgate. The *ThreadLocal* functions below manage this context, and
+ * ybgate_api.c wraps them for DocDB.
+ */
+static YB_THREAD_LOCAL MemoryContext yb_thread_local_memory_context = NULL;
+
+MemoryContext
+GetThreadLocalCurrentMemoryContext()
+{
+	return yb_thread_local_memory_context;
+}
+
+MemoryContext
+SetThreadLocalCurrentMemoryContext(MemoryContext memctx)
+{
+	MemoryContext old = yb_thread_local_memory_context;
+
+	yb_thread_local_memory_context = memctx;
+	return old;
+}
+
+MemoryContext
+CreateThreadLocalCurrentMemoryContext(MemoryContext parent,
+									  const char *name)
+{
+	return AllocSetContextCreateInternal(parent, name, ALLOCSET_START_SMALL_SIZES);
+}
+
 void
 PrepareThreadLocalCurrentMemoryContext()
 {
-	if (YBCPgGetThreadLocalCurrentMemoryContext() == NULL)
+	if (GetThreadLocalCurrentMemoryContext() == NULL)
 	{
 		MemoryContext memctx = AllocSetContextCreate((MemoryContext) NULL,
 													 "DocDBExprMemoryContext",
 													 ALLOCSET_START_SMALL_SIZES);
 
-		YBCPgSetThreadLocalCurrentMemoryContext(memctx);
+		SetThreadLocalCurrentMemoryContext(memctx);
 	}
 }
 
 void
 ResetThreadLocalCurrentMemoryContext()
 {
-	MemoryContext memctx = (MemoryContext) YBCPgGetThreadLocalCurrentMemoryContext();
+	MemoryContext memctx = GetThreadLocalCurrentMemoryContext();
 
 	YBCPgResetCurrentMemCtxThreadLocalVars();
 	MemoryContextReset(memctx);
@@ -407,7 +419,7 @@ ResetThreadLocalCurrentMemoryContext()
 void
 DeleteThreadLocalCurrentMemoryContext()
 {
-	MemoryContext memctx = (MemoryContext) YBCPgSetThreadLocalCurrentMemoryContext(NULL);
+	MemoryContext memctx = SetThreadLocalCurrentMemoryContext(NULL);
 
 	YBCPgResetCurrentMemCtxThreadLocalVars();
 	MemoryContextDelete(memctx);
