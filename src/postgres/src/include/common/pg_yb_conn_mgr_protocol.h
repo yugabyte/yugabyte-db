@@ -39,12 +39,8 @@
 #define YB_LOGICAL_CLIENT_VERSION_STR "yb_logical_client_version"
 
 /*
- * Details of a logical client that Ysql Connection Manager supplies, never the
- * client's own startup packet. They stay fixed for the client's whole session;
- * attaching another client to this backend overwrites them. Ysql Connection
- * Manager uses only the size of this struct and copies and compares it as
- * opaque bytes, so it must have no padding: keep the most strictly aligned
- * fields first. Both ship together, so the layout carries no version.
+ * Details of a logical client that stay fixed for its whole session. Compared
+ * with memcmp, so it must have no padding.
  */
 typedef struct YbYcmLogicalClientInfo
 {
