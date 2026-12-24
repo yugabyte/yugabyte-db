@@ -37,6 +37,7 @@ import com.yugabyte.yw.models.PerfAdvisorEndpoint;
 import com.yugabyte.yw.models.PlatformInstance;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
 import com.yugabyte.yw.models.helpers.paendpoint.PaEndpointAuth;
 import com.yugabyte.yw.models.helpers.paendpoint.PaEndpointAuthType;
@@ -389,6 +390,45 @@ public class PACollectorSyncTest extends FakeDBApplication {
 
       verify(mockApiHelper).postHttpRequest(contains(oldKey + "/revoke"), any(), anyMap(), any());
       stored = AeonIntegration.get(customer.getUuid(), integration.getUuid()).get();
+      assertThat(stored.getIngestKeys().size(), equalTo(1));
+    }
+  }
+
+  /**
+   * A paused universe's nodes send nothing, and they come back with the key they had, which the
+   * refresher then replaces. So the key it records does not keep a replaced key from being revoked.
+   */
+  @Test
+  public void testAPausedUniverseDoesNotHoldBackTheOldKey() throws Exception {
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      PACollector collector = registerCollector(server);
+      AeonIntegration integration = createIntegration("aeon-prod");
+      UUID oldKey = integration.currentKey().get().getId();
+      // Created 20 days ago with a 30-day lifetime: past half, so the tick replaces it.
+      integration
+          .getIngestKeys()
+          .get(0)
+          .setCreateTime(Date.from(Instant.now().minus(Duration.ofDays(20))))
+          .setExpiryTime(Date.from(Instant.now().plus(Duration.ofDays(10))));
+      integration.update();
+      Universe universe = registerUniverse(collector, integration);
+      Universe.saveDetails(
+          universe.getUniverseUUID(),
+          u -> {
+            u.getUniverseDetails().setAeonIngestKeyId(oldKey);
+            u.getUniverseDetails().universePaused = true;
+            u.getUniverseDetails().nodeDetailsSet.forEach(n -> n.state = NodeState.Stopped);
+          });
+      ybmMints(UUID.randomUUID(), "integration-key-2");
+      ybmRevokes();
+
+      server.enqueue(new MockResponse().setBody("{}"));
+      server.enqueue(new MockResponse().setBody(EMPTY_LIST));
+      sync.initialize(customer);
+
+      verify(mockApiHelper).postHttpRequest(contains(oldKey + "/revoke"), any(), anyMap(), any());
+      AeonIntegration stored = AeonIntegration.get(customer.getUuid(), integration.getUuid()).get();
       assertThat(stored.getIngestKeys().size(), equalTo(1));
     }
   }

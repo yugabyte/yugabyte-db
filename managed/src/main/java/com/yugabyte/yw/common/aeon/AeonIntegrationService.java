@@ -588,21 +588,6 @@ public class AeonIntegrationService {
         .toList();
   }
 
-  /**
-   * The universes using the integration whose DB-node collectors may still send with a key other
-   * than its current one. Their keys stay until the sync loop has written the current one to them.
-   */
-  public List<Universe> universesBehindOnKey(AeonIntegration integration) {
-    UUID current = integration.currentKey().map(AeonIngestKey::getId).orElse(null);
-    return universesUsing(integration).stream()
-        .filter(
-            u -> {
-              UUID onNodes = u.getUniverseDetails().getAeonIngestKeyId();
-              return onNodes != null && !onNodes.equals(current);
-            })
-        .toList();
-  }
-
   /** Pushes the integration, with its current key, to one collector. */
   public void push(PACollector collector, AeonIntegration integration) {
     if (integration.currentKey().isEmpty()) {

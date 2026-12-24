@@ -18,6 +18,7 @@ import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -89,13 +90,30 @@ public class AeonPipelineRefresher {
   }
 
   /**
+   * The universes using the integration whose running collectors hold a key it has since replaced.
+   * Until this refresher has given them the current one, the keys they hold stay valid. A universe
+   * it skips does not count: a paused universe's nodes come back with the key they had, and the
+   * first tick after they resume writes the current one.
+   */
+  public List<Universe> universesBehindOnKey(AeonIntegration integration) {
+    UUID current = integration.currentKey().map(AeonIngestKey::getId).orElse(null);
+    return aeonIntegrationService.universesUsing(integration).stream()
+        .filter(
+            u -> {
+              UUID onNodes = u.getUniverseDetails().getAeonIngestKeyId();
+              return onNodes != null && !onNodes.equals(current) && pipelineRuns(u);
+            })
+        .toList();
+  }
+
+  /**
    * Whether the universe's collectors run the pipeline with a key or interval the integration has
    * since replaced. On K8s only the key counts: it reaches the pods without a restart, while a new
-   * interval waits for their next one. Without live servers there is nothing to write, and a paused
-   * universe's nodes get the current key and interval when they resume.
+   * interval waits for their next one. Without live servers there is nothing to write: a paused
+   * universe's nodes resume with the key and interval they had, and count as behind from then on.
    */
   boolean isBehind(Universe universe, AeonIntegration integration) {
-    if (!aeonMetricsExport.isOn(universe) || !hasLiveServers(universe)) {
+    if (!pipelineRuns(universe)) {
       return false;
     }
     if (Util.isKubernetesBasedUniverse(universe)) {
@@ -117,6 +135,10 @@ public class AeonPipelineRefresher {
     return keyIsBehind(universe, integration)
         ? "Rotate Aeon Ingest Key For"
         : "Update Aeon Metrics Scrape Interval For";
+  }
+
+  private boolean pipelineRuns(Universe universe) {
+    return aeonMetricsExport.isOn(universe) && hasLiveServers(universe);
   }
 
   private static boolean hasLiveServers(Universe universe) {
