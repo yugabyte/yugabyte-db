@@ -82,8 +82,9 @@ func busyPorts(ports []int) []int {
 
 // NewServicePorts checks, on upgrade, the ports of the services the upgrade installs for the first
 // time. The ports of services that already run are in use by them, so the install-time check
-// cannot be rerun.
-var NewServicePorts = &newServicePortsCheck{name: "new_service_ports", skipAllowed: true}
+// cannot be rerun. Like that check it cannot be skipped: the service would fail on the busy port
+// later, once it has something to do, and the fix is a line in yba-ctl.yml.
+var NewServicePorts = &newServicePortsCheck{name: "new_service_ports", skipAllowed: false}
 
 // SetNewServicePorts sets the ports NewServicePorts checks.
 func SetNewServicePorts(ports []int) {
