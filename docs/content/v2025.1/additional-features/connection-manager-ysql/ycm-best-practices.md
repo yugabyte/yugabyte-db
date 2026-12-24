@@ -55,6 +55,7 @@ To avoid this:
 
 - For statements with parameters, set [plan_cache_mode](https://www.postgresql.org/docs/15/runtime-config-query.html#GUC-PLAN-CACHE-MODE) to `force_custom_plan`. Each execution is then planned with the settings of the client running it, at the cost of planning every time. This doesn't help statements without parameters, which always use a generic plan.
 - Use the same planner settings on every connection for a given user and database. Set the defaults with `ALTER ROLE ... SET` or `ALTER DATABASE ... SET` rather than setting them on each connection.
+- Use unnamed prepared statements, which are parsed again for each client instead of being shared. For example, in pgJDBC, set [prepareThreshold](https://jdbc.postgresql.org/documentation/server-prepare/#deactivation) to `0`. Each execution is then parsed and planned with the settings of the client running it, at the cost of doing both every time.
 - To change a setting for one query, put it in the query text with a [hint](../../../launch-and-manage/monitor-and-alert/query-tuning/pg-hint-plan/#configuring-the-planner-method), for example, `/*+ Set(enable_seqscan off) */`. The hint is part of the query text, and statements are shared only when the statement name and query text are the same. The query with the hint therefore gets its own plan, separate from the plan shared by clients that send the query without it.
 
 ## Use sticky connections for long-running workloads
