@@ -212,6 +212,7 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
       timezone={timezone}
       appName={AppName.YBA}
       registrationMode={paRegistrationMode}
+      isAdvancedMetrics={metricsSubTab === MetricsSubTab.ADVANCED}
     />
   );
 

@@ -3,7 +3,6 @@ import { Box, Typography } from '@material-ui/core';
 import { PerfAdvisorOverviewDashboard } from '../AttachUniverseToPerfAdvisor/PerfAdvisorOverviewDashboard';
 import { PaRegistrationMode } from '../../../redesign/features/PerfAdvisor/api';
 import { isPaDrilldownUrl } from '../AttachUniverseToPerfAdvisor/perfAdvisorUrlHelpers';
-import { MetricsSubTab, getMonitoringNav } from '../Monitoring/monitoringUrlHelpers';
 
 interface PerfAdvisorTabsProps {
   universeUuid: string;
@@ -11,6 +10,8 @@ interface PerfAdvisorTabsProps {
   apiUrl: string;
   registrationStatus: boolean;
   registrationMode?: PaRegistrationMode;
+  // Whether the Monitoring tab shows this as its PA metrics view rather than troubleshooting.
+  isAdvancedMetrics?: boolean;
 }
 
 export const PerfAdvisorTabs = ({
@@ -18,15 +19,14 @@ export const PerfAdvisorTabs = ({
   timezone,
   apiUrl,
   registrationStatus,
-  registrationMode
+  registrationMode,
+  isAdvancedMetrics = false
 }: PerfAdvisorTabsProps) => {
   const { t } = useTranslation();
 
   // In connected mode this collector scrapes the universe but keeps nothing - every view below
   // reads local data, so they would all render empty. Say where the data went instead. PA metrics
   // read YBA's Prometheus, so they still render.
-  const isAdvancedMetrics =
-    getMonitoringNav(window.location.pathname).metricsSubTab === MetricsSubTab.ADVANCED;
   if (registrationMode === PaRegistrationMode.ONLINE && !isAdvancedMetrics) {
     return (
       <Box p={4} data-testid="PerfAdvisorTabs-OnlineMode">

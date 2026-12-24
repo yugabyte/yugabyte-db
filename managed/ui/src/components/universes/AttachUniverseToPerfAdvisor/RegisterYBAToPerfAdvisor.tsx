@@ -23,6 +23,7 @@ interface RegisterYBAToPerfAdvisorProps {
   appName: AppName;
   timezone: string;
   registrationMode?: PaRegistrationMode;
+  isAdvancedMetrics?: boolean;
 }
 
 const useStyles = makeStyles((theme) => ({
@@ -50,7 +51,8 @@ export const RegisterYBAToPerfAdvisor = ({
   universeUuid,
   appName,
   timezone,
-  registrationMode
+  registrationMode,
+  isAdvancedMetrics
 }: RegisterYBAToPerfAdvisorProps) => {
   const helperClasses = useStyles();
 
@@ -103,6 +105,7 @@ export const RegisterYBAToPerfAdvisor = ({
       apiUrl={buildProxyApiUrl(customerId, paCollector?.uuid)}
       paUuid={paCollector?.uuid}
       registrationMode={registrationMode}
+      isAdvancedMetrics={isAdvancedMetrics}
     />
   );
 };

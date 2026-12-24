@@ -18,7 +18,9 @@ vi.mock('react-router', async (importOriginal) => ({
   withRouter: (component: unknown) => component
 }));
 vi.mock('../AttachUniverseToPerfAdvisor/RegisterYBAToPerfAdvisor', () => ({
-  RegisterYBAToPerfAdvisor: () => <div data-testid="pa-view" />
+  RegisterYBAToPerfAdvisor: ({ isAdvancedMetrics }: { isAdvancedMetrics?: boolean }) => (
+    <div data-testid="pa-view" data-advanced-metrics={String(!!isAdvancedMetrics)} />
+  )
 }));
 
 const UNIVERSE = '11111111-2222-3333-4444-555555555555';
@@ -30,6 +32,7 @@ const renderTab = (
   pathname: string,
   props: {
     showAdvancedMetrics?: boolean;
+    showClusterLoad?: boolean;
     registrationMode?: PaRegistrationMode;
     isPerfAdvisorPending?: boolean;
   }
@@ -43,7 +46,7 @@ const renderTab = (
         showClassicMetrics
         showQueries
         showAdvancedMetrics={props.showAdvancedMetrics ?? false}
-        showClusterLoad={false}
+        showClusterLoad={props.showClusterLoad ?? false}
         showDatabases={false}
         registrationMode={props.registrationMode}
         isPerfAdvisorPending={props.isPerfAdvisorPending ?? false}
@@ -67,6 +70,23 @@ describe('MonitoringTab metrics', () => {
     expect(screen.getByTestId('pa-view')).toBeInTheDocument();
     expect(screen.queryByTestId('classic-view')).not.toBeInTheDocument();
     expect(screen.queryByText('Advanced Metrics')).not.toBeInTheDocument();
+    expect(router.replace).not.toHaveBeenCalled();
+  });
+
+  it('tells the Perf Advisor view whether it is the metrics view', () => {
+    const metrics = renderTab(metricsPath('metricsNew'), {
+      showAdvancedMetrics: true,
+      registrationMode: PaRegistrationMode.ONLINE
+    });
+    expect(screen.getByTestId('pa-view')).toHaveAttribute('data-advanced-metrics', 'true');
+    metrics.unmount();
+
+    renderTab(`/universes/${UNIVERSE}/monitoring/clusterLoad`, {
+      showAdvancedMetrics: true,
+      showClusterLoad: true,
+      registrationMode: PaRegistrationMode.ONLINE
+    });
+    expect(screen.getByTestId('pa-view')).toHaveAttribute('data-advanced-metrics', 'false');
     expect(router.replace).not.toHaveBeenCalled();
   });
 
