@@ -1157,7 +1157,7 @@ class ApplyIntentsContextTest : public NonTransactionalBatchWriterTest {
   // Runs one batch, without writing it to the regular DB.
   Result<ApplyResult> Apply(
       const ApplyTransactionState* apply_state, const ApplyResumeStates* resume_states,
-      const DocVectorIndexesPtr& vector_indexes = nullptr) {
+      const DocVectorIndexesPtr& vector_indexes) {
     const TabletId tablet_id = kTabletUUID;
     const auto commit_ht = 6000_usec_ht;
     const SubtxnSet aborted;
@@ -1216,11 +1216,13 @@ TEST_F(ApplyIntentsContextTest, StoragesStartAtTheirOwnKeys) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_txn_max_apply_batch_records) = 2;
 
   // Two batches of the regular DB alone, for the keys an apply stops at.
-  const auto first = ASSERT_RESULT(Apply(/* apply_state= */ nullptr, /* resume_states= */ nullptr));
+  const auto first = ASSERT_RESULT(Apply(
+      /* apply_state= */ nullptr, /* resume_states= */ nullptr, /* vector_indexes= */ nullptr));
   ASSERT_EQ(first.rows, (std::vector{0, 1}));
   ASSERT_TRUE(first.state.active());
   ASSERT_TRUE(first.wrote_apply_state);
-  const auto second = ASSERT_RESULT(Apply(&first.state, /* resume_states= */ nullptr));
+  const auto second = ASSERT_RESULT(Apply(
+      &first.state, /* resume_states= */ nullptr, /* vector_indexes= */ nullptr));
   ASSERT_EQ(second.rows, (std::vector{2, 3}));
   ASSERT_TRUE(second.state.active());
 
@@ -1259,25 +1261,27 @@ TEST_F(ApplyIntentsContextTest, StoragesStartAtTheirOwnKeys) {
 TEST_F(ApplyIntentsContextTest, RegularDBStartsInLaterBatch) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_txn_max_apply_batch_records) = 2;
 
-  const auto first = ASSERT_RESULT(Apply(/* apply_state= */ nullptr, /* resume_states= */ nullptr));
-  const auto second = ASSERT_RESULT(Apply(&first.state, /* resume_states= */ nullptr));
+  const auto first = ASSERT_RESULT(Apply(
+      /* apply_state= */ nullptr, /* resume_states= */ nullptr, /* vector_indexes= */ nullptr));
+  const auto second = ASSERT_RESULT(Apply(
+      &first.state, /* resume_states= */ nullptr, /* vector_indexes= */ nullptr));
 
   const ApplyResumeStates resume_states {
     .regular = second.state,
     .vector_indexes = {{"from_beginning", {}}},
   };
   const auto start = resume_states.StartState(txn_id_);
-  // The batch limit is not used with vector indexes, so the index is not passed.
-  auto result = ASSERT_RESULT(Apply(&start, &resume_states));
+  // An apply with vector indexes ignores the batch limit.
+  auto result = ASSERT_RESULT(Apply(&start, &resume_states, /* vector_indexes= */ nullptr));
   EXPECT_EQ(result.state, first.state);
   EXPECT_EQ(result.rows, std::vector<int>());
   EXPECT_FALSE(result.wrote_apply_state);
 
-  result = ASSERT_RESULT(Apply(&first.state, &resume_states));
+  result = ASSERT_RESULT(Apply(&first.state, &resume_states, /* vector_indexes= */ nullptr));
   EXPECT_EQ(result.state, second.state);
   EXPECT_EQ(result.rows, std::vector<int>());
 
-  result = ASSERT_RESULT(Apply(&second.state, &resume_states));
+  result = ASSERT_RESULT(Apply(&second.state, &resume_states, /* vector_indexes= */ nullptr));
   EXPECT_FALSE(result.state.active());
   EXPECT_EQ(result.rows, (std::vector{4}));
   EXPECT_TRUE(result.wrote_apply_state);
@@ -1291,11 +1295,12 @@ TEST_F(ApplyIntentsContextTest, ResumeStatesFromSecondBatch) {
     .regular = ApplyTransactionState(),
     .vector_indexes = {},
   };
-  auto result = ASSERT_RESULT(Apply(/* apply_state= */ nullptr, /* resume_states= */ nullptr));
+  auto result = ASSERT_RESULT(Apply(
+      /* apply_state= */ nullptr, /* resume_states= */ nullptr, /* vector_indexes= */ nullptr));
   auto rows = result.rows;
   while (result.state.active()) {
     const auto state = result.state;
-    result = ASSERT_RESULT(Apply(&state, &resume_states));
+    result = ASSERT_RESULT(Apply(&state, &resume_states, /* vector_indexes= */ nullptr));
     EXPECT_TRUE(result.wrote_apply_state);
     rows.insert(rows.end(), result.rows.begin(), result.rows.end());
   }
