@@ -3264,8 +3264,8 @@ void od_frontend(void *arg)
 	 * the backend that authenticates the client. Client hostname GUC is updated by
 	 * doing DNS lookup on the client ip addr in postgres during authentication.
 	 * No parameter status is returned for these GUC's: postgres returns all three
-	 * in the client context packet, which is cached in client struct and sent to
-	 * the backend on attach to update pg_stat_activity view.
+	 * in the logical client info packet, which is cached in client struct and
+	 * sent to the backend on attach to update pg_stat_activity view.
 	 * They are reserved parameters, so they are written before the
 	 * YB_YCM_INTERNAL_END marker and not mixed with the client's own settings.
 	 */

@@ -26,6 +26,7 @@
 #include <ctype.h>
 #include <float.h>
 
+#include "common/pg_yb_conn_mgr_protocol.h"
 #include "miscadmin.h"
 
 #pragma once
@@ -125,39 +126,27 @@ extern bool yb_conn_mgr_sighup_had_backend_guc_change;
  extern bool yb_conn_mgr_is_auth_passthrough_backend;
 
 /*
- * Details of a logical client that stay fixed for its whole session. Ysql
- * Connection Manager handles a context as opaque bytes, so only Postgres knows
- * the layout. Both ship together, so the layout carries no version.
- */
-typedef struct YbYcmInternalClientContext
-{
-	int32		client_port;	/* -1 when unknown */
-	char		client_addr[64];	/* "" when unknown */
-	char		client_hostname[NAMEDATALEN];	/* "" when not resolved */
-} YbYcmInternalClientContext;
-
-/*
  * Details of the logical client currently attached to this backend. This, and
  * not the storage of the GUCs that carry the same details at authentication,
  * is what readers use: Ysql Connection Manager overwrites it on attach without
  * going through those GUCs.
  */
-extern YbYcmInternalClientContext yb_ycm_internal_client_context;
+extern YbYcmLogicalClientInfo yb_ycm_logical_client_info;
 
 /*
- * Apply a client context received from Ysql Connection Manager. Raises FATAL
- * on a malformed one.
+ * Apply the logical client info received from Ysql Connection Manager. Raises
+ * FATAL if it is malformed.
  */
-extern void YbApplyYcmInternalClientContext(const char *data, int len);
+extern void YbApplyYcmLogicalClientInfo(const char *data, int len);
 
-/* Put the client context back to its initial value. */
-extern void YbResetYcmInternalClientContext(void);
+/* Put the logical client info back to its initial value. */
+extern void YbResetYcmLogicalClientInfo(void);
 
 /*
- * Send the client context of the logical client this backend has just
+ * Send the info of the logical client this backend has just
  * authenticated to Ysql Connection Manager.
  */
-extern void YbSendYcmInternalClientContext(void);
+extern void YbSendYcmLogicalClientInfo(void);
 
 /*
  * Check whether the connection is made from Ysql Connection Manager.
@@ -166,7 +155,7 @@ extern bool YbIsClientYsqlConnMgr();
 
 /*
  * Check whether Ysql Connection Manager has forwarded the logical client's
- * address, i.e. whether yb_ycm_internal_client_context replaces MyProcPort.
+ * address, i.e. whether yb_ycm_logical_client_info replaces MyProcPort.
  */
 extern bool YbHasConnMgrLogicalClientAddr(void);
 

@@ -273,7 +273,7 @@ YbUpdateRelationCacheState
 YbUserIdAndSecContext
 YbValidateOkeysState
 YbVirtualWalRecord
-YbYcmInternalClientContext
+YbYcmLogicalClientInfo
 YbcAdvisoryLockId
 YbcAdvisoryLockMode
 YbcAshAcquireBufferLock

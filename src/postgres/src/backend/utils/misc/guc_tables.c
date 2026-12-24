@@ -796,7 +796,7 @@ static bool yb_conn_mgr_selective_deallocate;
 
 /*
  * GUC storage variables for CM logical-client metadata. Nothing reads them:
- * the assign hooks copy each value into yb_ycm_internal_client_context, which
+ * the assign hooks copy each value into yb_ycm_logical_client_info, which
  * Ysql Connection Manager also overwrites directly on attach.
  */
 static char *yb_ycm_internal_client_addr;

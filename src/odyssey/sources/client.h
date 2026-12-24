@@ -142,13 +142,12 @@ struct od_client {
 	int yb_client_cert_der_len;
 
 	/*
-	 * YB: The client context that Postgres built for this client at
+	 * YB: The logical client info that Postgres built for this client at
 	 * authentication, kept as opaque bytes to replay on a backend at
-	 * attach. The length is 0 until a context is stored.
+	 * attach. Valid only when yb_has_ycm_logical_client_info is set.
 	 */
-	uint16_t yb_ycm_internal_client_context_len;
-	char yb_ycm_internal_client_context
-		[YB_YCM_INTERNAL_CLIENT_CONTEXT_MAX_SIZE];
+	bool yb_has_ycm_logical_client_info;
+	YbYcmLogicalClientInfo yb_ycm_logical_client_info;
 };
 
 static const size_t OD_CLIENT_DEFAULT_HASHMAP_SZ = 420;
@@ -218,7 +217,7 @@ static inline void od_client_init(od_client_t *client)
 	client->yb_client_cert_der_len = 0;
 	client->yb_ycm_client_addr[0] = '\0';
 	client->yb_ycm_client_port[0] = '\0';
-	client->yb_ycm_internal_client_context_len = 0;
+	client->yb_has_ycm_logical_client_info = false;
 }
 
 static inline od_client_t *od_client_allocate(void)

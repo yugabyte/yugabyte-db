@@ -100,7 +100,7 @@ bool
 YbHasConnMgrLogicalClientAddr(void)
 {
 	return YbIsClientYsqlConnMgr() &&
-		yb_ycm_internal_client_context.client_addr[0] != '\0';
+		yb_ycm_logical_client_info.client_addr[0] != '\0';
 }
 
 bool		yb_conn_mgr_is_auth_passthrough_backend = false;
@@ -1280,16 +1280,16 @@ check_yb_conn_mgr_client_addr(char **newval, void **extra, GucSource source)
 void
 assign_yb_conn_mgr_client_addr(const char *newval, void *extra)
 {
-	/*
-	 * Readers use the client context, not this GUC's storage, so every value
-	 * that arrives through the GUC goes there too.
-	 */
-	strlcpy(yb_ycm_internal_client_context.client_addr, newval,
-			sizeof(yb_ycm_internal_client_context.client_addr));
-
 	/* See comment in check_yb_conn_mgr_client_addr() about parallel workers. */
 	if (!YbIsClientYsqlConnMgr() || yb_is_parallel_worker)
 		return;
+
+	/*
+	 * Readers use the logical client info, not this GUC's storage, so every
+	 * value that arrives through the GUC goes there too.
+	 */
+	strlcpy(yb_ycm_logical_client_info.client_addr, newval,
+			sizeof(yb_ycm_logical_client_info.client_addr));
 
 	if (YbIsAuthBackend() || YbIsAuthPassthroughInProgress(MyProcPort))
 	{
@@ -1379,13 +1379,13 @@ check_yb_conn_mgr_client_hostname(char **newval, void **extra, GucSource source)
 void
 assign_yb_conn_mgr_client_hostname(const char *newval, void *extra)
 {
-	/* See assign_yb_conn_mgr_client_addr(). */
-	strlcpy(yb_ycm_internal_client_context.client_hostname, newval,
-			sizeof(yb_ycm_internal_client_context.client_hostname));
-
 	/* See comment in check_yb_conn_mgr_client_hostname() about parallel workers. */
 	if (!YbIsClientYsqlConnMgr() || yb_is_parallel_worker)
 		return;
+
+	/* See assign_yb_conn_mgr_client_addr(). */
+	strlcpy(yb_ycm_logical_client_info.client_hostname, newval,
+			sizeof(yb_ycm_logical_client_info.client_hostname));
 
 	yb_pgstat_set_ycm_client_info(NULL, NULL, newval);
 }
@@ -1416,30 +1416,30 @@ check_yb_conn_mgr_client_port(int *newval, void **extra, GucSource source)
 void
 assign_yb_conn_mgr_client_port(int newval, void *extra)
 {
-	/* See assign_yb_conn_mgr_client_addr(). */
-	yb_ycm_internal_client_context.client_port = newval;
-
 	/* See comment in check_yb_conn_mgr_client_port() about parallel workers. */
 	if (!YbIsClientYsqlConnMgr() || yb_is_parallel_worker)
 		return;
+
+	/* See assign_yb_conn_mgr_client_addr(). */
+	yb_ycm_logical_client_info.client_port = newval;
 
 	yb_pgstat_set_ycm_client_info(NULL, &newval, NULL);
 }
 
 /*
- * SHOW reports the client context, which is the live value: on attach Ysql
- * Connection Manager overwrites it without going through these GUCs.
+ * SHOW reports the logical client info, which is the live value: on attach
+ * Ysql Connection Manager overwrites it without going through these GUCs.
  */
 const char *
 show_yb_conn_mgr_client_addr(void)
 {
-	return yb_ycm_internal_client_context.client_addr;
+	return yb_ycm_logical_client_info.client_addr;
 }
 
 const char *
 show_yb_conn_mgr_client_hostname(void)
 {
-	return yb_ycm_internal_client_context.client_hostname;
+	return yb_ycm_logical_client_info.client_hostname;
 }
 
 const char *
@@ -1448,7 +1448,7 @@ show_yb_conn_mgr_client_port(void)
 	static char buf[12];
 
 	snprintf(buf, sizeof(buf), "%d",
-			 yb_ycm_internal_client_context.client_port);
+			 yb_ycm_logical_client_info.client_port);
 	return buf;
 }
 
@@ -1493,82 +1493,78 @@ YbIsConnMgrReservedStartupParameter(const char *name)
 	return false;
 }
 
-YbYcmInternalClientContext yb_ycm_internal_client_context = {
+YbYcmLogicalClientInfo yb_ycm_logical_client_info = {
 	.client_port = -1,
 };
 
-StaticAssertDecl(sizeof(YbYcmInternalClientContext) <=
-				 YB_YCM_INTERNAL_CLIENT_CONTEXT_MAX_SIZE,
-				 "client context does not fit in the connection manager's buffer");
-
 /*
- * Apply the client context that Ysql Connection Manager sends when it
+ * Apply the logical client info that Ysql Connection Manager sends when it
  * attaches a logical client to this backend.
  *
  * The connection manager sends one only when it differs from the last one it
  * sent here, so it is copied as it is, with no comparison. Nothing here
  * touches the catalogs or can fail part-way, so the caller needs no
- * transaction, and the connection manager expects no reply. A context of the
+ * transaction, and the connection manager expects no reply. Info of the
  * wrong length means the two sides disagree on the layout, which no retry
  * fixes, hence FATAL.
  */
 void
-YbApplyYcmInternalClientContext(const char *data, int len)
+YbApplyYcmLogicalClientInfo(const char *data, int len)
 {
-	YbYcmInternalClientContext ctx;
+	YbYcmLogicalClientInfo info;
 
 	Assert(YbIsClientYsqlConnMgr());
 
-	if (len != sizeof(ctx))
+	if (len != sizeof(info))
 		ereport(FATAL,
 				(errcode(ERRCODE_PROTOCOL_VIOLATION),
-				 errmsg("invalid ConnMgr client context length %d, expected %zu",
-						len, sizeof(ctx))));
+				 errmsg("invalid ConnMgr logical client info length %d, expected %zu",
+						len, sizeof(info))));
 
 	/* The message buffer gives no alignment guarantee. */
-	memcpy(&ctx, data, sizeof(ctx));
+	memcpy(&info, data, sizeof(info));
 
-	if (memchr(ctx.client_addr, '\0', sizeof(ctx.client_addr)) == NULL ||
-		memchr(ctx.client_hostname, '\0', sizeof(ctx.client_hostname)) == NULL)
+	if (memchr(info.client_addr, '\0', sizeof(info.client_addr)) == NULL ||
+		memchr(info.client_hostname, '\0', sizeof(info.client_hostname)) == NULL)
 		ereport(FATAL,
 				(errcode(ERRCODE_PROTOCOL_VIOLATION),
-				 errmsg("unterminated string in ConnMgr client context")));
+				 errmsg("unterminated string in ConnMgr logical client info")));
 
-	yb_ycm_internal_client_context = ctx;
-	yb_pgstat_set_ycm_client_info(ctx.client_addr, &ctx.client_port,
-								  ctx.client_hostname);
+	yb_ycm_logical_client_info = info;
+	yb_pgstat_set_ycm_client_info(info.client_addr, &info.client_port,
+								  info.client_hostname);
 }
 
 /*
- * Put the client context back to its initial value. A control backend calls
- * this before it authenticates each logical client, so that the context it
+ * Put the logical client info back to its initial value. A control backend
+ * calls this before it authenticates each logical client, so that the info it
  * returns holds nothing of the previous client. The assign hooks leave the
  * bytes after a string's terminator as they were, and Ysql Connection Manager
- * compares whole contexts, so leftovers would make equal contexts differ.
+ * compares whole structs, so leftovers would make equal ones differ.
  */
 void
-YbResetYcmInternalClientContext(void)
+YbResetYcmLogicalClientInfo(void)
 {
-	memset(&yb_ycm_internal_client_context, 0,
-		   sizeof(yb_ycm_internal_client_context));
-	yb_ycm_internal_client_context.client_port = -1;
+	memset(&yb_ycm_logical_client_info, 0,
+		   sizeof(yb_ycm_logical_client_info));
+	yb_ycm_logical_client_info.client_port = -1;
 }
 
 /*
- * Send the client context to Ysql Connection Manager, in a message of its own
- * type, '9'. The connection manager keeps the bytes for the logical client and
- * sends them back in the 'C' subtype of the 'G' packet when that client
+ * Send the logical client info to Ysql Connection Manager, in a message of its
+ * own type, '9'. The connection manager keeps the bytes for the logical client
+ * and sends them back in the 'C' subtype of the 'G' packet when that client
  * attaches to a backend.
  */
 void
-YbSendYcmInternalClientContext(void)
+YbSendYcmLogicalClientInfo(void)
 {
 	StringInfoData buf;
 
 	Assert(YbIsClientYsqlConnMgr());
 
 	pq_beginmessage(&buf, '9');
-	pq_sendbytes(&buf, (const char *) &yb_ycm_internal_client_context,
-				 sizeof(yb_ycm_internal_client_context));
+	pq_sendbytes(&buf, (const char *) &yb_ycm_logical_client_info,
+				 sizeof(yb_ycm_logical_client_info));
 	pq_endmessage(&buf);
 }

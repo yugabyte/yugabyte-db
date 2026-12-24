@@ -855,8 +855,8 @@ pgstat_report_appname(const char *appname)
  *
  *	Called from the assign hooks of the three CM client GUCs at
  *	authentication, each passing only the field it owns, and with all three
- *	fields when Connection Manager sends the client context on attach.  Pass
- *	NULL to leave a field unchanged.  Passing addr="" / port pointing to -1 /
+ *	fields when Connection Manager sends the logical client info on attach.
+ *	Pass NULL to leave a field unchanged.  Passing addr="" / port pointing to -1 /
  *	hostname="" explicitly clears the respective field.
  * ----------
  */

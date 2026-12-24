@@ -25,6 +25,8 @@
 #ifndef PG_YB_CONN_MGR_PROTOCOL_H
 #define PG_YB_CONN_MGR_PROTOCOL_H
 
+#include "pg_config_manual.h"	/* for NAMEDATALEN */
+
 #define YB_PARAM_STATUS_REPORT_ENABLED					(1 << 0)
 #define YB_PARAM_STATUS_SOURCE_STARTUP					(1 << 1)
 #define YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION (1 << 2)
@@ -37,11 +39,19 @@
 #define YB_LOGICAL_CLIENT_VERSION_STR "yb_logical_client_version"
 
 /*
- * Upper bound on the size of a client context (YbYcmInternalClientContext).
- * Connection Manager keeps a context as opaque bytes, so it sizes its
- * per-client buffer from this and not from the struct.
+ * Details of a logical client that Ysql Connection Manager supplies, never the
+ * client's own startup packet. They stay fixed for the client's whole session;
+ * attaching another client to this backend overwrites them. Ysql Connection
+ * Manager uses only the size of this struct and copies and compares it as
+ * opaque bytes, so it must have no padding. Both ship together, so the layout
+ * carries no version.
  */
-#define YB_YCM_INTERNAL_CLIENT_CONTEXT_MAX_SIZE 1024
+typedef struct YbYcmLogicalClientInfo
+{
+	int32_t		client_port;	/* -1 when unknown */
+	char		client_addr[64];	/* "" when unknown */
+	char		client_hostname[NAMEDATALEN];	/* "" when not resolved */
+} YbYcmLogicalClientInfo;
 
 /* Values of the type field of the YbParse packet */
 
