@@ -183,7 +183,7 @@ class Waiter():
             raise RuntimeError(result['error'])
         if 'items' not in result or len(result['items']) == 0:
             return None
-        return result['items'][0]['id']
+        return result['items'][0]
 
     def wait(self, operation, region=None, zone=None):
         # This allows easier chaining of waits on functions that are NOOPs if items already exist.
