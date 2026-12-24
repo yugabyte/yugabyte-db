@@ -914,14 +914,13 @@ bool TestKVFormatter::Entry::LessByHtAndYbctid(const Entry& a, const Entry& b) {
 Result<std::string> PgVectorIndexSingleServerDumpTestBase::DumpSingleTabletReverseMapping(
     const std::string& table_name) {
   const auto table_id = VERIFY_RESULT(yb::FindTableId(cluster_.get(), table_name));
-  // A cluster restart does not wait for the tablet leaders to be elected.
-  RETURN_NOT_OK(WaitForTableLeaders(
-      cluster_.get(), table_id, 30s * kTimeMultiplier, RequireLeaderIsReady::kTrue));
+  // Wait before flushing: after a restart, WAL operations not known to be committed are applied
+  // only once there is a leader.
+  auto table_peers = VERIFY_RESULT(ListTableActiveTabletLeadersPeers(
+      cluster_.get(), table_id, 30s * kTimeMultiplier));
+  SCHECK(!table_peers.empty(), IllegalState, "Expected at least one active tablet leader");
   RETURN_NOT_OK(WaitNoBackgroundInserts(WaitForIntents::kFalse, 30s * kTimeMultiplier));
   RETURN_NOT_OK(cluster_->FlushTablets());
-
-  auto table_peers = ListTableActiveTabletLeadersPeers(cluster_.get(), table_id);
-  SCHECK(!table_peers.empty(), IllegalState, "Expected at least one active tablet leader");
 
   TestKVFormatter formatter;
   for (const auto& peer : table_peers) {
@@ -938,9 +937,8 @@ Result<std::string> PgVectorIndexSingleServerDumpTestBase::DumpSingleTabletRever
 
 Status PgVectorIndexSingleServerDumpTestBase::CompactTabletForTable(const std::string& table_name) {
   const auto table_id = VERIFY_RESULT(yb::FindTableId(cluster_.get(), table_name));
-  RETURN_NOT_OK(WaitForTableLeaders(
-      cluster_.get(), table_id, 30s * kTimeMultiplier, RequireLeaderIsReady::kTrue));
-  auto table_peers = ListTableActiveTabletLeadersPeers(cluster_.get(), table_id);
+  auto table_peers = VERIFY_RESULT(ListTableActiveTabletLeadersPeers(
+      cluster_.get(), table_id, 30s * kTimeMultiplier));
   SCHECK(!table_peers.empty(), IllegalState, "Expected at least one active tablet leader");
   RETURN_NOT_OK(WaitForAllIntentsApplied(cluster_.get(), 10s * kTimeMultiplier));
 

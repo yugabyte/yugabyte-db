@@ -451,6 +451,11 @@ std::vector<tablet::TabletPtr> PeersToTablets(const std::vector<tablet::TabletPe
 std::vector<tablet::TabletPeerPtr> ListTableActiveTabletLeadersPeers(
     MiniCluster* cluster, const TableId& table_id);
 
+// Waits up to the timeout for every active tablet of the table to have a ready leader.
+// Zero timeout means no wait.
+Result<std::vector<tablet::TabletPeerPtr>> ListTableActiveTabletLeadersPeers(
+    MiniCluster* cluster, const TableId& table_id, CoarseDuration timeout);
+
 std::vector<tablet::TabletPeerPtr> ListTableActiveTabletPeers(
     MiniCluster* cluster, const TableId& table_id);
 std::vector<tablet::TabletPeerPtr> ListTableInactiveSplitTabletPeers(

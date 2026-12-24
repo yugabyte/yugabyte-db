@@ -1267,6 +1267,25 @@ std::vector<tablet::TabletPeerPtr> ListTableActiveTabletLeadersPeers(
   }, UserTabletsOnly::kFalse);
 }
 
+Result<std::vector<tablet::TabletPeerPtr>> ListTableActiveTabletLeadersPeers(
+    MiniCluster* cluster, const TableId& table_id, CoarseDuration timeout) {
+  if (timeout != CoarseDuration::zero()) {
+    // WaitForTableLeaders does not fit: it also waits for inactive tablets (e.g. split parents),
+    // which may have no leader, and succeeds when no tablets are found.
+    const auto deadline = CoarseMonoClock::Now() + timeout;
+    std::unordered_set<string> tablet_ids;
+    RETURN_NOT_OK(Wait([cluster, &table_id, &tablet_ids] {
+      tablet_ids = ListActiveTabletIdsForTable(cluster, table_id);
+      return !tablet_ids.empty();
+    }, deadline, Format("Waiting for active tablets of table $0", table_id)));
+    for (const auto& tablet_id : tablet_ids) {
+      RETURN_NOT_OK(WaitUntilTabletHasLeader(
+          cluster, tablet_id, deadline, RequireLeaderIsReady::kTrue));
+    }
+  }
+  return ListTableActiveTabletLeadersPeers(cluster, table_id);
+}
+
 std::vector<tablet::TabletPeerPtr> ListTableTabletPeers(
       MiniCluster* cluster, const TableId& table_id, ListPeersFilter filter) {
   return ListTabletPeers(cluster, [&table_id, filter](const tablet::TabletPeerPtr& peer) {
