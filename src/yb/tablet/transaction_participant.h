@@ -78,9 +78,8 @@ struct TransactionApplyData {
   bool sealed = false;
   TabletId status_tablet = {};
 
-  // The storages the first batch of the apply goes to. Positional, see docdb::StorageSet, so it is
-  // valid only for the first batch: an apply in several batches either applies to all storages or
-  // carries resume_states.
+  // Positional, see docdb::StorageSet, so a set other than All() is valid only for the first batch
+  // of the apply. The later ones carry resume_states.
   docdb::StorageSet apply_to_storages = docdb::StorageSet::All();
 
   // When set, the storages the apply goes to and where each of them starts, instead of

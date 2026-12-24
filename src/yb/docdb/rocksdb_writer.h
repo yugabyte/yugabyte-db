@@ -420,11 +420,9 @@ class ApplyIntentsContext : public IntentsWriterContextBase,
   void DoStartStorages(Slice key);
 
   // Sets the storages of an apply resumed after a restart, each from its own state, instead of
-  // apply_to_storages_.
+  // apply_to_storages_. Such an apply has an apply state.
   void InitResumedStorages(
       const ApplyResumeStates& resume_states, const DocVectorIndexes* vector_indexes);
-
-  void SetStorage(size_t idx);
 
   const TabletId& tablet_id_;
   const ApplyTransactionState* apply_state_;
@@ -436,8 +434,7 @@ class ApplyIntentsContext : public IntentsWriterContextBase,
   const KeyBounds* key_bounds_;
   // The storages started so far, see storage_starts_.
   StorageSet apply_to_storages_;
-  // The storages of a resumed apply that start later in this batch, by start key and StorageSet
-  // index: the regular DB, then the vector indexes.
+  // The storages of a resumed apply that start later, by start key and StorageSet bit.
   std::vector<std::pair<std::string, size_t>> storage_starts_;
   std::optional<VectorIndexesUpdater> vector_indexes_updater_;
 

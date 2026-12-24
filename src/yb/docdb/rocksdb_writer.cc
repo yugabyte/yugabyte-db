@@ -848,45 +848,40 @@ ApplyIntentsContext::ApplyIntentsContext(
 
 void ApplyIntentsContext::InitResumedStorages(
     const ApplyResumeStates& resume_states, const DocVectorIndexes* vector_indexes) {
-  // There is no apply state in the first batch of an apply op that bootstrap replays. All its
-  // storages start from the beginning then.
+  DCHECK_ONLY_NOTNULL(apply_state_);
   const auto num_vector_indexes = vector_indexes ? vector_indexes->size() : 0;
   apply_to_storages_ = StorageSet();
   apply_to_storages_.Resize(num_vector_indexes);
-  const Slice batch_start = apply_state_ ? Slice(apply_state_->key) : Slice();
+  const Slice batch_start = apply_state_->key;
   // The first batch starts at ApplyResumeStates::StartState. So when a storage starts before
   // batch_start, the previous batches applied the entries in between to it.
-  auto add = [this, batch_start](const std::string& start, size_t idx) {
+  auto add = [this, batch_start](const std::string& start, size_t storage_bit) {
     if (Slice(start) <= batch_start) {
-      SetStorage(idx);
+      apply_to_storages_.RawSet(storage_bit);
     } else {
-      storage_starts_.emplace_back(start, idx);
+      storage_starts_.emplace_back(start, storage_bit);
     }
   };
   if (resume_states.regular) {
-    add(resume_states.regular->key, 0);
+    add(resume_states.regular->key, StorageSet::kRegularDBBit);
   }
   for (size_t i = 0; i != num_vector_indexes; ++i) {
     auto it = resume_states.vector_indexes.find((*vector_indexes)[i]->table_id());
     if (it != resume_states.vector_indexes.end()) {
-      add(it->second.key, 1 + i);
+      add(it->second.key, StorageSet::VectorIndexBit(i));
     }
   }
   // Latest start first, so DoStartStorages pops them from the back.
   std::sort(storage_starts_.begin(), storage_starts_.end(), std::greater<>());
 }
 
-void ApplyIntentsContext::SetStorage(size_t idx) {
-  if (idx == 0) {
-    apply_to_storages_.SetRegularDB();
-  } else {
-    apply_to_storages_.SetVectorIndex(idx - 1);
-  }
-}
-
 void ApplyIntentsContext::DoStartStorages(Slice key) {
   while (!storage_starts_.empty() && key >= Slice(storage_starts_.back().first)) {
-    SetStorage(storage_starts_.back().second);
+    const auto& [start, storage_bit] = storage_starts_.back();
+    LOG_IF(DFATAL, key != Slice(start))
+        << "Storage " << storage_bit << " starts from wrong key: " << key.ToDebugHexString()
+        << ", expected: " << Slice(start).ToDebugHexString() << ", txn: " << transaction_id();
+    apply_to_storages_.RawSet(storage_bit);
     storage_starts_.pop_back();
   }
 }
@@ -900,10 +895,11 @@ void ApplyIntentsContext::WriteApplied() {
 Result<bool> ApplyIntentsContext::StoreApplyState(
     const Slice& key, rocksdb::DirectWriteHandler& handler) {
   SetApplyState(key, write_id_, aborted_);
-  // A regular DB that has not started yet keeps the state it resumes from.
+  // The RegularDB starts later, or is not applied at all. It keeps its apply state record, if any.
   if (!ApplyToRegularDB()) {
     return true;
   }
+
   ApplyTransactionStatePB pb;
   ApplyStateWithCommitInfo {
     .state = apply_state(),
@@ -1057,6 +1053,9 @@ Result<bool> ApplyIntentsContext::Entry(
 Status ApplyIntentsContext::Complete(
     rocksdb::DirectWriteHandler& handler, bool transaction_finished) {
   if (transaction_finished) {
+    LOG_IF(DFATAL, !storage_starts_.empty())
+        << "Apply finished before storages started: " << AsString(storage_starts_) << ", txn: "
+        << transaction_id();
     if (apply_state_ && ApplyToRegularDB()) {
       char tombstone_value_type = ValueEntryTypeAsChar::kTombstone;
       std::array<Slice, 1> value_parts = {{Slice(&tombstone_value_type, 1)}};
@@ -1077,7 +1076,6 @@ Status ApplyIntentsContext::Complete(
 Status ApplyIntentsContext::DeleteVectorIds(
     Slice key, SubTransactionId subtransaction_id, Slice ids,
     rocksdb::DirectWriteHandler& handler) {
-  StartStorages(key);
   // The rows of a rolled back subtransaction keep their vectors.
   if (aborted_.Test(subtransaction_id)) {
     return Status::OK();

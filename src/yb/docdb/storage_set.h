@@ -13,7 +13,6 @@
 
 #pragma once
 
-#include <limits>
 #include <string>
 
 #include "yb/util/dynamic_bitset.h"
@@ -34,6 +33,13 @@ namespace yb::docdb {
 // vector indexes by table id.
 class StorageSet {
  public:
+  // Bit 0 is the regular DB, bit 1 + i is vector index i.
+  static constexpr size_t kRegularDBBit = 0;
+
+  static constexpr size_t VectorIndexBit(size_t index) {
+    return 1 + index;
+  }
+
   StorageSet() = default;
 
   static StorageSet All() {
@@ -53,10 +59,6 @@ class StorageSet {
     return bits_.any();
   }
 
-  bool IsAll() const {
-    return bits_.size() == std::numeric_limits<size_t>::max() && bits_.any();
-  }
-
   bool TestRegularDB() const {
     return bits_.test(kRegularDBBit);
   }
@@ -73,18 +75,20 @@ class StorageSet {
     bits_.set(VectorIndexBit(index));
   }
 
+  // The raw methods take kRegularDBBit or VectorIndexBit().
+  bool RawTest(size_t bit) const {
+    return bits_.test(bit);
+  }
+
+  void RawSet(size_t bit) {
+    bits_.set(bit);
+  }
+
   std::string ToString() const {
     return bits_.ToString();
   }
 
  private:
-  static constexpr size_t kRegularDBBit = 0;
-
-  static constexpr size_t VectorIndexBit(size_t index) {
-    return 1 + index;
-  }
-
-  // Bit 0 is the regular DB, bit 1 + i is vector index i.
   DynamicBitSet bits_;
 };
 

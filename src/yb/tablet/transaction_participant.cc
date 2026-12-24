@@ -228,7 +228,7 @@ TransactionApplyData PendingApplyData(
     .op_id = apply.apply_op_id,
     .commit_ht = apply.commit_ht,
     .log_ht = apply.log_ht,
-    .resume_states = apply.storages,
+    .resume_states = apply.resume_states,
   };
 }
 
@@ -1013,22 +1013,11 @@ class TransactionParticipant::Impl
     return Status::OK();
   }
 
-  Status ProcessApply(const TransactionApplyData& input_data) {
+  Status ProcessApply(const TransactionApplyData& data) {
     if (PREDICT_FALSE(FLAGS_TEST_skip_process_apply)) {
       return Status::OK();
     }
-    VLOG_WITH_PREFIX(2) << "Apply: " << input_data.ToString();
-
-    // Bootstrap applies some of the storages. A positional set does not survive vector index list
-    // changes, while a large transaction is applied in several batches, see docdb::StorageSet.
-    std::optional<TransactionApplyData> resolved_data;
-    if (!input_data.resume_states && !input_data.apply_to_storages.IsAll() &&
-        input_data.apply_to_storages.Any()) {
-      resolved_data = input_data;
-      resolved_data->resume_states = applier_.ResumeStatesFromStorages(
-          input_data.apply_to_storages, input_data.aborted);
-    }
-    const auto& data = resolved_data ? *resolved_data : input_data;
+    VLOG_WITH_PREFIX(2) << "Apply: " << data.ToString();
 
     RETURN_NOT_OK(loader_.WaitLoaded(data.transaction_id));
 
@@ -1137,6 +1126,8 @@ class TransactionParticipant::Impl
         // and let LoadFinished start it after Start(), together with applies loaded from
         // regular DB.
         lock_and_iterator.transaction().SetApplyData(apply_state);
+        // The vector index list could change before the apply continues, so the positional set of
+        // storages is converted, see docdb::StorageSet.
         loader_.AddPendingApply(data.transaction_id, docdb::PendingApplyState {
           docdb::ApplyStateWithCommitInfo {
             .state = apply_state,
@@ -1144,7 +1135,7 @@ class TransactionParticipant::Impl
             .apply_op_id = data.op_id,
             .log_ht = data.log_ht,
           },
-          data.resume_states,
+          applier_.ResumeStatesFromStorages(data.apply_to_storages, data.aborted),
         });
       }
     } else if (applying_txn) {

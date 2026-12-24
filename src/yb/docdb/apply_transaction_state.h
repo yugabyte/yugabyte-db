@@ -112,7 +112,7 @@ struct ApplyResumeStates {
 // A large transaction apply to resume, e.g. after a restart.
 struct PendingApplyState : ApplyStateWithCommitInfo {
   // Null when every storage resumes from state.
-  ApplyResumeStatesPtr storages = nullptr;
+  ApplyResumeStatesPtr resume_states = nullptr;
 
   std::string ToString() const;
 };

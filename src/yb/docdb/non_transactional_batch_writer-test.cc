@@ -1255,22 +1255,50 @@ TEST_F(ApplyIntentsContextTest, StoragesStartAtTheirOwnKeys) {
   EXPECT_EQ(resumed->inserted_entries(), 2 * (kNumRows - 2));
 }
 
-// Bootstrap replays an apply op with resume states, but its first batch has no apply state.
-TEST_F(ApplyIntentsContextTest, ReplayWithoutApplyState) {
+// The apply can stop at the batch limit before a storage starts.
+TEST_F(ApplyIntentsContextTest, RegularDBStartsInLaterBatch) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_txn_max_apply_batch_records) = 2;
+
+  const auto first = ASSERT_RESULT(Apply(/* apply_state= */ nullptr, /* resume_states= */ nullptr));
+  const auto second = ASSERT_RESULT(Apply(&first.state, /* resume_states= */ nullptr));
+
+  const ApplyResumeStates resume_states {
+    .regular = second.state,
+    .vector_indexes = {{"from_beginning", {}}},
+  };
+  const auto start = resume_states.StartState(txn_id_);
+  // The batch limit is not used with vector indexes, so the index is not passed.
+  auto result = ASSERT_RESULT(Apply(&start, &resume_states));
+  EXPECT_EQ(result.state, first.state);
+  EXPECT_EQ(result.rows, std::vector<int>());
+  EXPECT_FALSE(result.wrote_apply_state);
+
+  result = ASSERT_RESULT(Apply(&first.state, &resume_states));
+  EXPECT_EQ(result.state, second.state);
+  EXPECT_EQ(result.rows, std::vector<int>());
+
+  result = ASSERT_RESULT(Apply(&second.state, &resume_states));
+  EXPECT_FALSE(result.state.active());
+  EXPECT_EQ(result.rows, (std::vector{4}));
+  EXPECT_TRUE(result.wrote_apply_state);
+}
+
+// As an apply op replayed by bootstrap: only the batches after the first one have resume states.
+TEST_F(ApplyIntentsContextTest, ResumeStatesFromSecondBatch) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_txn_max_apply_batch_records) = 2;
 
   const ApplyResumeStates resume_states {
     .regular = ApplyTransactionState(),
     .vector_indexes = {},
   };
-  std::vector<int> rows;
-  ApplyTransactionState state;
-  do {
-    auto result = ASSERT_RESULT(Apply(state.active() ? &state : nullptr, &resume_states));
+  auto result = ASSERT_RESULT(Apply(/* apply_state= */ nullptr, /* resume_states= */ nullptr));
+  auto rows = result.rows;
+  while (result.state.active()) {
+    const auto state = result.state;
+    result = ASSERT_RESULT(Apply(&state, &resume_states));
     EXPECT_TRUE(result.wrote_apply_state);
     rows.insert(rows.end(), result.rows.begin(), result.rows.end());
-    state = std::move(result.state);
-  } while (state.active());
+  }
   EXPECT_EQ(rows, (std::vector{0, 1, 2, 3, 4}));
 }
 

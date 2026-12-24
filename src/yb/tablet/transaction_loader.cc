@@ -234,6 +234,7 @@ class TransactionLoader::Executor {
 
         FillMissingApplyOpId(*txn_id, state.get_ptr());
 
+        // TODO(#40921): Set resume_states from the progress of the vector indexes.
         auto it = loader_.pending_applies_.emplace(
             *txn_id, docdb::PendingApplyState { *state, nullptr }).first;
 

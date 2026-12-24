@@ -62,7 +62,7 @@ std::string ApplyResumeStates::ToString() const {
 }
 
 std::string PendingApplyState::ToString() const {
-  return YB_STRUCT_TO_STRING(state, commit_ht, apply_op_id, log_ht, storages);
+  return YB_STRUCT_TO_STRING(state, commit_ht, apply_op_id, log_ht, resume_states);
 }
 
 std::string TransactionApplyStartKey(const TransactionId& transaction_id) {
