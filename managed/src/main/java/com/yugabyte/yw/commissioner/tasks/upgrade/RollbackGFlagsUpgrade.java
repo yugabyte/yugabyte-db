@@ -8,6 +8,7 @@ import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.CanRollback;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
+import com.yugabyte.yw.commissioner.tasks.subtasks.SetFlagInMemory;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.XClusterUniverseService;
 import com.yugabyte.yw.common.audit.AuditService;
@@ -15,11 +16,13 @@ import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.controllers.handlers.GFlagsAuditHandler;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.StateTransitionDetails;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -140,6 +143,45 @@ public class RollbackGFlagsUpgrade extends GFlagsUpgrade {
   @Override
   protected boolean verifyGFlagsOnNodes() {
     return true;
+  }
+
+  /**
+   * A flag can't be unset in memory, so each one that the failed upgrade added goes back to the
+   * value it has without the user setting it: the one YBA generates, if any, or else its default.
+   */
+  @Override
+  protected void customizeSetFlagInMemory(
+      Universe universe,
+      NodeDetails node,
+      UserIntent userIntent,
+      Cluster curCluster,
+      Collection<Cluster> curClusters,
+      SetFlagInMemory.Params params) {
+    Set<String> added =
+        GFlagsUtil.getDroppedGFlags(
+            GFlagsUtil.getGFlagsForNode(node, params.serverType, curCluster, curClusters),
+            params.gflags);
+    if (added.isEmpty()) {
+      return;
+    }
+    Map<String, String> toReset =
+        GFlagsUtil.getInMemoryDefaults(
+            gFlagsValidation, userIntent.ybSoftwareVersion, params.serverType, added);
+    params.gflags = new HashMap<>(params.gflags);
+    // SetFlagInMemory adds YBA's part of this one to the user's.
+    if (toReset.containsKey(GFlagsUtil.YSQL_PG_CONF_CSV)) {
+      params.gflags.put(GFlagsUtil.YSQL_PG_CONF_CSV, toReset.remove(GFlagsUtil.YSQL_PG_CONF_CSV));
+    }
+    Map<String, String> confGFlags =
+        getFinalTargetGFlags(universe, node, userIntent, params.serverType);
+    toReset.replaceAll((flag, value) -> confGFlags.getOrDefault(flag, value));
+    // The server refuses it while a preview flag that it leaves out is not at its default.
+    if (toReset.containsKey(GFlagsUtil.ALLOWED_PREVIEW_FLAGS_CSV)) {
+      params.gflags.put(
+          GFlagsUtil.ALLOWED_PREVIEW_FLAGS_CSV,
+          toReset.remove(GFlagsUtil.ALLOWED_PREVIEW_FLAGS_CSV));
+    }
+    params.gflagsToReset = toReset;
   }
 
   /** The failed run may have stopped a node it left mid-update. */

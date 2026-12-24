@@ -37,6 +37,8 @@ import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.TestUtils;
+import com.yugabyte.yw.common.gflags.GFlagDetails;
+import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.GFlagsValidation;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.common.rollback.GFlagsUpgradeRollbackComputer;
@@ -95,6 +97,7 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
   private static final HostAndPort MASTER_LEADER =
       HostAndPort.fromString("10.0.0.2").withDefaultPort(11);
   private final List<String> autoFlags = new ArrayList<>();
+  private final Map<String, String> flagDefaults = new HashMap<>();
   private FakeServers fakeServers;
 
   @Override
@@ -143,6 +146,18 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
                 }
                 return perServer;
               });
+      when(mockGFlagsValidation.extractGFlags(anyString(), anyString(), anyBoolean()))
+          .thenAnswer(
+              inv ->
+                  flagDefaults.entrySet().stream()
+                      .map(
+                          e -> {
+                            GFlagDetails flag = new GFlagDetails();
+                            flag.name = e.getKey();
+                            flag.defaultValue = e.getValue();
+                            return flag;
+                          })
+                      .collect(Collectors.toList()));
     } catch (Exception e) {
       throw new RuntimeException(e);
     }
@@ -223,19 +238,72 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     assertRolledBack();
   }
 
+  /** With a flag that YBA generates a value for once the user doesn't set it, and a preview one. */
   @Test
-  public void testRollbackOfNonRestartUpgradeThatAddedAFlagRestarts() {
-    setPrimaryFlags(BEFORE_FLAGS);
-    GFlagsUpgradeParams params = paramsWithPrimaryFlags(TARGET_FLAGS);
-    params.upgradeOption = UpgradeOption.NON_RESTART_UPGRADE;
-    TaskInfo failed = failUpgrade(params, 2);
+  public void testRollbackOfNonRestartUpgradeThatAddedFlagsResetsThemWithoutRestart()
+      throws Exception {
+    flagDefaults.put("added_tserver", "");
+    flagDefaults.put("added_preview", "false");
+    flagDefaults.put(GFlagsUtil.ALLOWED_PREVIEW_FLAGS_CSV, "");
+    flagDefaults.put(GFlagsUtil.METRIC_NODE_NAME, "build-host:9000");
+    startFakeServers();
+    Map<String, String> nodeNames = fakeServers.runningValues(GFlagsUtil.METRIC_NODE_NAME);
+    TaskInfo failed =
+        failNonRestartUpgrade(
+            Map.of(
+                "tserver_flag",
+                "t1",
+                "added_tserver",
+                "x",
+                "added_preview",
+                "true",
+                GFlagsUtil.ALLOWED_PREVIEW_FLAGS_CSV,
+                "added_preview",
+                GFlagsUtil.METRIC_NODE_NAME,
+                "custom"));
+    int tservers = universe().getTServers().size();
+    assertEquals(tservers - 1, fakeServers.runningWith("added_preview", "true").size());
 
     RollbackSubmission submission = compute(failed);
     assertEquals(
-        UpgradeOption.ROLLING_UPGRADE,
+        UpgradeOption.NON_RESTART_UPGRADE,
         ((GFlagsUpgradeParams) submission.getParams()).upgradeOption);
     assertEquals(Success, submitRollback(submission).getTaskState());
+    assertEquals(tservers, fakeServers.runningWith("tserver_flag", "t0").size());
+    assertEquals(tservers, fakeServers.runningWith("added_tserver", "").size());
+    assertEquals(tservers, fakeServers.runningWith("added_preview", "false").size());
+    assertEquals(
+        tservers, fakeServers.runningWith(GFlagsUtil.ALLOWED_PREVIEW_FLAGS_CSV, "").size());
+    assertEquals(nodeNames, fakeServers.runningValues(GFlagsUtil.METRIC_NODE_NAME));
+    assertEquals(Collections.emptySet(), fakeServers.stopped);
+    fakeServers.serverConfs.forEach(
+        (server, conf) -> assertFalse(server, conf.containsKey("added_tserver")));
     assertRolledBack();
+  }
+
+  @Test
+  public void testRollbackOfNonRestartUpgradeRefusedWhenAnAddedFlagCannotBeReset() {
+    flagDefaults.put("added_tserver", "0");
+    flagDefaults.put("num_concurrent_backfills_allowed", "-1");
+    setPrimaryFlags(BEFORE_FLAGS);
+    GFlagsUpgradeParams params =
+        paramsWithPrimaryFlags(
+            SpecificGFlags.construct(
+                Map.of("master-flag", "m0"),
+                Map.of(
+                    "tserver-flag", "t0",
+                    "added_tserver", "1",
+                    "hidden-flag", "1",
+                    "num_concurrent_backfills_allowed", "1")));
+    params.upgradeOption = UpgradeOption.NON_RESTART_UPGRADE;
+    TaskInfo failed = failUpgrade(params, 2);
+    PlatformServiceException e =
+        assertThrows(PlatformServiceException.class, () -> compute(failed));
+    assertThat(
+        e.getMessage(),
+        containsString(
+            "TSERVER gflags hidden_flag, num_concurrent_backfills_allowed can't be removed without"
+                + " a restart"));
   }
 
   @Test
@@ -576,26 +644,21 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
   /** NON_RESTART rewrites server.conf before it sets the flags in memory. */
   @Test
   public void testRetryOfNonRestartResetsEveryValueInMemoryWithoutRestart() throws Exception {
+    flagDefaults.put("added_tserver", "0");
     startFakeServers();
-    GFlagsUpgradeParams params = paramsWithPrimaryFlags(CHANGED_TSERVER_FLAG);
-    params.upgradeOption = UpgradeOption.NON_RESTART_UPGRADE;
-    fakeServers.failSetFlagOn = universe().getTServers().get(0).cloudInfo.private_ip + "/tserver";
-    TaskInfo failed =
-        submitTask(params, TaskType.GFlagsUpgrade, commissioner, universe().getVersion());
-    assertEquals(Failure, failed.getTaskState());
-    fakeServers.failSetFlagOn = null;
+    TaskInfo failed = failNonRestartUpgrade(Map.of("tserver_flag", "t1", "added_tserver", "x"));
     int tservers = universe().getTServers().size();
     assertEquals(tservers - 1, fakeServers.runningWith("tserver_flag", "t1").size());
 
-    RollbackSubmission submission = compute(failed);
-    assertEquals(
-        UpgradeOption.NON_RESTART_UPGRADE,
-        ((GFlagsUpgradeParams) submission.getParams()).upgradeOption);
-    TaskInfo aborted = abortRollbackBeforeFirst(TaskType.SetFlagInMemory, submission);
+    TaskInfo aborted = abortRollbackBeforeFirst(TaskType.SetFlagInMemory, compute(failed));
     assertEquals(tservers - 1, fakeServers.runningWith("tserver_flag", "t1").size());
+    assertEquals(tservers - 1, fakeServers.runningWith("added_tserver", "x").size());
 
     assertEquals(Success, retry(aborted).getTaskState());
     assertEquals(tservers, fakeServers.runningWith("tserver_flag", "t0").size());
+    // The first tserver never got it.
+    assertEquals(tservers - 1, fakeServers.runningWith("added_tserver", "0").size());
+    assertEquals(Collections.emptySet(), fakeServers.runningWith("added_tserver", "x"));
     assertEquals(Collections.emptySet(), fakeServers.stopped);
     assertRolledBack();
   }
@@ -938,6 +1001,19 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     return failed;
   }
 
+  /** Changes the tservers' flags in memory on all but the first one. */
+  private TaskInfo failNonRestartUpgrade(Map<String, String> tserverFlags) {
+    GFlagsUpgradeParams params =
+        paramsWithPrimaryFlags(SpecificGFlags.construct(Map.of("master_flag", "m0"), tserverFlags));
+    params.upgradeOption = UpgradeOption.NON_RESTART_UPGRADE;
+    fakeServers.failSetFlagOn = universe().getTServers().get(0).cloudInfo.private_ip + "/tserver";
+    TaskInfo failed =
+        submitTask(params, TaskType.GFlagsUpgrade, commissioner, universe().getVersion());
+    assertEquals(Failure, failed.getTaskState());
+    fakeServers.failSetFlagOn = null;
+    return failed;
+  }
+
   /** application.test.conf turns it off. */
   private void enableClusterConsistencyCheck() {
     factory.forUniverse(defaultUniverse).setValue("yb.task.verify_cluster_state", "true");
@@ -1088,6 +1164,11 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
       running.computeIfPresent(
           server,
           (k, flags) -> {
+            if (name.equals(GFlagsUtil.ALLOWED_PREVIEW_FLAGS_CSV)
+                && !value.contains("added_preview")
+                && "true".equals(flags.get("added_preview"))) {
+              throw new RuntimeException("added_preview is in preview and not at its default");
+            }
             Map<String, String> updated = new HashMap<>(flags);
             updated.put(name, value);
             return updated;
@@ -1122,6 +1203,11 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
 
     private Set<String> runningWith(String flag, String value) {
       return runningWith(flags -> value.equals(flags.get(flag)));
+    }
+
+    private Map<String, String> runningValues(String flag) {
+      return running.entrySet().stream()
+          .collect(Collectors.toMap(Map.Entry::getKey, e -> e.getValue().get(flag)));
     }
 
     private Set<String> runningWith(Predicate<Map<String, String>> predicate) {

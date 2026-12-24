@@ -14,6 +14,7 @@ import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleConfigureServers;
 import com.yugabyte.yw.commissioner.tasks.subtasks.CheckNodeDataDirDiskSpace;
+import com.yugabyte.yw.commissioner.tasks.subtasks.SetFlagInMemory;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.RedactingService;
 import com.yugabyte.yw.common.RedactingService.RedactionTarget;
@@ -126,6 +127,15 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
 
   /** Runs after the flags are persisted to the universe. */
   protected void createPostPersistTasks(Universe universe) {}
+
+  /** For a NON_RESTART upgrade. A forward one can't remove flags, so it has none to reset. */
+  protected void customizeSetFlagInMemory(
+      Universe universe,
+      NodeDetails node,
+      UniverseDefinitionTaskParams.UserIntent userIntent,
+      UniverseDefinitionTaskParams.Cluster curCluster,
+      Collection<UniverseDefinitionTaskParams.Cluster> curClusters,
+      SetFlagInMemory.Params params) {}
 
   @Override
   protected boolean checkSafeToRunOnRestriction(
@@ -533,6 +543,8 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
                         params.force = true;
                         params.gflags =
                             GFlagsUtil.getGFlagsForNode(node, processType, newCluster, newClusters);
+                        customizeSetFlagInMemory(
+                            universe, node, userIntent, curCluster, curClusters, params);
                       })
                   .setSubTaskGroupType(getTaskSubGroupType());
             },
@@ -573,7 +585,7 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
     }
   }
 
-  private Map<String, String> getFinalTargetGFlags(
+  protected Map<String, String> getFinalTargetGFlags(
       Universe universe,
       NodeDetails node,
       UniverseDefinitionTaskParams.UserIntent userIntent,
@@ -683,9 +695,7 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
 
     // server.conf is rewritten before the process stops, so an attempt aborted in between leaves
     // the process on a flag that the target drops and server.conf no longer has.
-    Set<String> droppedGFlags =
-        curGFlags.keySet().stream().map(GFlagsUtil::canonicalGFlagName).collect(Collectors.toSet());
-    targetGFlags.keySet().forEach(key -> droppedGFlags.remove(GFlagsUtil.canonicalGFlagName(key)));
+    Set<String> droppedGFlags = GFlagsUtil.getDroppedGFlags(curGFlags, targetGFlags);
     if (droppedGFlags.isEmpty()) {
       return false;
     }

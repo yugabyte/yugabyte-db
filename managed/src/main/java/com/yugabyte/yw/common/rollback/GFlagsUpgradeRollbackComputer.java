@@ -22,7 +22,9 @@ import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.StateTransitionDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.util.Arrays;
+import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -115,6 +117,9 @@ public class GFlagsUpgradeRollbackComputer implements TaskRollbackComputer {
     rollbackParams.tserverGFlags = copyOrEmpty(beforePrimary.userIntent.tserverGFlags);
     rollbackParams.upgradeOption =
         rollbackUpgradeOption(failedParams.upgradeOption, universe, before, target);
+    if (rollbackParams.upgradeOption == UpgradeOption.NON_RESTART_UPGRADE) {
+      requireAddedFlagsRemovableInMemory(universe, before, target);
+    }
     // Skip the optimistic version check for this programmatically submitted task.
     rollbackParams.expectedUniverseVersion = -1;
     return new RollbackSubmission(
@@ -125,9 +130,7 @@ public class GFlagsUpgradeRollbackComputer implements TaskRollbackComputer {
   }
 
   /**
-   * As the failed task, except that emergency_repair_mode can only change in a non-rolling upgrade,
-   * and that a non-restart one can't remove a flag: it sets flags in memory, and a flag can't be
-   * unset there.
+   * As the failed task, except that emergency_repair_mode can only change in a non-rolling upgrade.
    */
   private static UpgradeOption rollbackUpgradeOption(
       UpgradeOption failedOption,
@@ -135,7 +138,6 @@ public class GFlagsUpgradeRollbackComputer implements TaskRollbackComputer {
       UniverseDefinitionTaskParams before,
       UniverseDefinitionTaskParams target) {
     boolean[] changesNonRollingOnlyFlag = {false};
-    boolean[] removesFlag = {false};
     forEachNodeFlags(
         universe,
         before,
@@ -146,17 +148,40 @@ public class GFlagsUpgradeRollbackComputer implements TaskRollbackComputer {
               changesNonRollingOnlyFlag[0] = true;
             }
           }
-          if (!beforeFlags.keySet().containsAll(targetFlags.keySet())) {
-            removesFlag[0] = true;
+        });
+    return changesNonRollingOnlyFlag[0] ? UpgradeOption.NON_ROLLING_UPGRADE : failedOption;
+  }
+
+  /**
+   * A non-restart rollback sets the flags that the upgrade added back to their defaults. Refuses
+   * when that can't be done for one of them, rather than restart a universe that the upgrade would
+   * not have.
+   */
+  private void requireAddedFlagsRemovableInMemory(
+      Universe universe, UniverseDefinitionTaskParams before, UniverseDefinitionTaskParams target) {
+    String version = universe.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion;
+    Map<ServerType, Set<String>> added = new EnumMap<>(ServerType.class);
+    forEachNodeFlags(
+        universe,
+        before,
+        target,
+        (serverType, beforeFlags, targetFlags) ->
+            added
+                .computeIfAbsent(serverType, t -> new HashSet<>())
+                .addAll(GFlagsUtil.getDroppedGFlags(targetFlags, beforeFlags)));
+    added.forEach(
+        (serverType, flags) -> {
+          try {
+            GFlagsUtil.getInMemoryDefaults(gFlagsValidation, version, serverType, flags);
+          } catch (PlatformServiceException e) {
+            throw new PlatformServiceException(
+                BAD_REQUEST,
+                "Cannot roll back non-restart gflags upgrade: "
+                    + e.getMessage()
+                    + ". Instead, finish it as a rolling upgrade, then remove them with another"
+                    + " one.");
           }
         });
-    if (changesNonRollingOnlyFlag[0]) {
-      return UpgradeOption.NON_ROLLING_UPGRADE;
-    }
-    if (failedOption == UpgradeOption.NON_RESTART_UPGRADE && removesFlag[0]) {
-      return UpgradeOption.ROLLING_UPGRADE;
-    }
-    return failedOption;
   }
 
   /**
