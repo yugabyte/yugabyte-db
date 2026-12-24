@@ -47,6 +47,11 @@ class SkipIntentsMetricTest : public pgwrapper::LibPqTestBase {
     options->extra_tserver_flags.emplace_back(
         "--ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks=true");
 
+    // Off by default in debug builds. Needed for DDL after a savepoint.
+    for (auto* flags : {&options->extra_master_flags, &options->extra_tserver_flags}) {
+      flags->emplace_back("--ysql_yb_enable_ddl_savepoint_support=true");
+    }
+
     // Set a high max batch size to ensure metric tests stay reliable.
     // If the batch size is too low, inserting rows into a single table might
     // get split across multiple batches. This could cause our ASSERT_GE(..., 2)
@@ -1124,10 +1129,6 @@ class SkipIntentsSafetyTest : public SkipIntentsMetricTest {
     SkipIntentsMetricTest::UpdateMiniClusterOptions(options);
     options->extra_tserver_flags.emplace_back(
         "--ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks=false");
-    // TestTopLevelConditions runs DDL inside a PL/pgSQL EXCEPTION block, which is a
-    // subtransaction, so it needs savepoint support.
-    options->extra_master_flags.emplace_back("--ysql_yb_enable_ddl_savepoint_support=true");
-    options->extra_tserver_flags.emplace_back("--ysql_yb_enable_ddl_savepoint_support=true");
   }
 };
 
