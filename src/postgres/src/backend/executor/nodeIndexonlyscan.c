@@ -1142,13 +1142,14 @@ yb_agg_pushdown_init_scan_slot(IndexOnlyScanState *node)
 
 	/*
 	 * Grouped keys are indextlist positions, so the grouped slot starts from
-	 * the indextlist descriptor that ExecInitIndexOnlyScan gave the scan slot.
-	 * YbBuildAggScanSlotDesc checks that the slot was not already widened.
+	 * the indextlist descriptor, as ExecInitIndexOnlyScan builds it. It is
+	 * built again rather than taken from the scan slot, which this function
+	 * replaces.
 	 */
 	if (node->yb_ioss_groupby_cols != NIL)
-		base_desc = node->ss.ss_ScanTupleSlot->tts_tupleDescriptor;
-	tupdesc = YbBuildAggScanSlotDesc((Scan *) node->ss.ps.plan, base_desc,
-									 node->yb_ioss_aggrefs,
+		base_desc =
+			ExecTypeFromTL(((IndexOnlyScan *) node->ss.ps.plan)->indextlist);
+	tupdesc = YbBuildAggScanSlotDesc(base_desc, node->yb_ioss_aggrefs,
 									 node->yb_ioss_groupby_cols);
 	ExecInitScanTupleSlot(node->ss.ps.state, &node->ss, tupdesc, &TTSOpsVirtual, 0 /* flags */ );
 }

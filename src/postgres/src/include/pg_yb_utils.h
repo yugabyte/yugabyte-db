@@ -605,6 +605,13 @@ extern bool yb_enable_docdb_groupby_pushdown;
  */
 extern bool yb_enable_docdb_groupby_pushdown_infra;
 
+static inline bool
+YbIsGroupbyPushdownEnabled()
+{
+	return yb_enable_docdb_groupby_pushdown &&
+		yb_enable_docdb_groupby_pushdown_infra;
+}
+
 /*
  * If true, secondary indexes are extended with decodable PK columns, enabling
  * Index Only Scans that decode PK values from ybidxbasectid without reading

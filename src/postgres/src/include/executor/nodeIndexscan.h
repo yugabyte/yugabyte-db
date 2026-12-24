@@ -52,7 +52,7 @@ extern bool ExecIndexEvalArrayKeys(ExprContext *econtext,
 extern bool ExecIndexAdvanceArrayKeys(IndexArrayKeyInfo *arrayKeys, int numArrayKeys);
 
 /* YB declarations */
-extern TupleDesc YbBuildAggScanSlotDesc(Scan *plan, TupleDesc base_desc,
-										List *aggrefs, List *groupby_cols);
+extern TupleDesc YbBuildAggScanSlotDesc(TupleDesc base_desc, List *aggrefs,
+										List *groupby_cols);
 
 #endif							/* NODEINDEXSCAN_H */

@@ -3942,7 +3942,7 @@ ybc_getnext_aggslot(IndexScanDesc scan, YbcPgStatement handle,
 	 * counting the internal ybbasectid lookup to the index.
 	 * YbDmlAppendTargetsAggregate only adds that ybbasectid plus operator
 	 * targets. Grouped pushdown also adds the group key columns. These are
-	 * never system columns, because yb_grouped_get_scan_attnos rejects a group
+	 * never system columns, because yb_grouped_get_scan_col_idx rejects a group
 	 * key that is a system column.
 	 */
 	ybFetchNext(handle, scan->yb_agg_slot, InvalidOid /* relid */ );

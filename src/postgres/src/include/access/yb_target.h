@@ -14,10 +14,6 @@
  *	  ybc_get_attcollation() does not build requests at all, and
  *	  #37403 tracks moving it out, which also removes the planner's
  *	  use of this header.
- *	  The Index Scan and Index Only Scan nodes call
- *	  YbAggScanSlotBase() so that their grouped pushdown scan slot
- *	  matches where the access methods ask pggate to write the
- *	  aggregates.
  *
  * Copyright (c) YugabyteDB, Inc.
  *

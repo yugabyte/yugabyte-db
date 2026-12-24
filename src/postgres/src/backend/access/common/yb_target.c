@@ -120,9 +120,9 @@ YbDmlAppendTargetRegular(TupleDesc tupdesc, AttrNumber attnum,
  * so its slot has one column per entry of indextlist, and rel_desc is not
  * used.
  *
- * The scan node builds the slot with this layout, and the access method tells
- * pggate to write the aggregates from this position on. Both call this
- * function so that they agree.
+ * The access method tells pggate to write the aggregates from this position
+ * on. The scan node builds its slot with the same layout in
+ * YbBuildAggScanSlotDesc.
  */
 int
 YbAggScanSlotBase(Scan *plan, TupleDesc rel_desc)
