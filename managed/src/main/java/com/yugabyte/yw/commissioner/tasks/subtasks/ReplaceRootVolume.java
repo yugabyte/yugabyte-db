@@ -33,7 +33,7 @@ public class ReplaceRootVolume extends NodeTaskBase {
     public Map<UUID, String> rootDevicePerZone;
     public String capacityReservation;
     // The recorded root volume, which ybops attaches back if the swap fails on an instance that an
-    // earlier failed swap left with no root volume. Not used on OCI.
+    // earlier swap left with no root volume or with the replacement. Not used on OCI.
     public String originalRootVolume;
     // OCI only: replace even a boot volume already created from the target image.
     public boolean forceReplacement;

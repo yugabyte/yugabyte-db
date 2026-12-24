@@ -41,6 +41,7 @@ REBOOT_ID_WAIT_TIMEOUT_SEC = 300
 REBOOT_SLEEP_TIME_SEC = 10
 SETTLE_POLLS = 60
 SETTLE_POLL_SECONDS = 5
+CHECK_ATTEMPTS = 3
 
 
 class ConsoleLoggingErrorHandler(object):
@@ -412,7 +413,8 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
                                  help="Capacity reservation to use when starting the instance.")
         self.parser.add_argument("--original_root_volume", default=None,
                                  help="The recorded root volume, to attach back after a failed "
-                                      "swap if an earlier one left the instance with none.")
+                                      "swap if an earlier one left the instance with none or with "
+                                      "the replacement.")
 
     # These raise if the disk can't be read. What that means is up to the caller: see _check and
     # _wait_while.
@@ -454,13 +456,16 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
         return False
 
     def _check(self, check, *args):
-        """For the checks that only avoid repeating an operation. One that can't be made must not
-        stop the swap: that would leave the instance with no root over a failed read."""
-        try:
-            return check(*args)
-        except Exception as e:
-            logging.warning("Could not check the root volume: {}".format(e))
-            return False
+        """A check that can't be made is repeated, then counts as False. It must not stop the swap:
+        that would leave the instance with no root over a failed read."""
+        for attempt in range(1, CHECK_ATTEMPTS + 1):
+            try:
+                return check(*args)
+            except Exception as e:
+                logging.warning("Could not check the root volume: {}".format(e))
+                if attempt < CHECK_ATTEMPTS:
+                    time.sleep(SETTLE_POLL_SECONDS)
+        return False
 
     def _is_swap_done(self, args, host_info, current_root_volume):
         """Whether an earlier run already made the replacement the root volume. Azure and OCI
@@ -468,8 +473,12 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
         return False
 
     def _original_root_volume(self, args, current_root_volume):
-        """The volume to attach back as root when the swap fails, or None if unknown."""
-        return current_root_volume or getattr(args, "original_root_volume", None)
+        """The volume to attach back as root when the swap fails, or None if unknown. When a swap is
+        repeated, the current root is the replacement, so the recorded one goes first."""
+        recorded = getattr(args, "original_root_volume", None)
+        if current_root_volume == args.replacement_disk:
+            return recorded or current_root_volume
+        return current_root_volume or recorded
 
     def _detach_failed_replacement(self, args, host_info):
         """Detaches the replacement if a failed attach still left it on the instance."""
@@ -490,11 +499,14 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
     def _root_left_after_failed_detach(self, host_info, volume, args):
         """Whether a root whose detach failed left the instance anyway, or still can. The detach
         request may have gone through before the error, so this waits for one still in flight.
-        A root that can't be told to be attached counts as gone: attaching it back changes nothing
-        if it is attached, but the instance must not be started while its root may be leaving."""
-        root = self._original_root_volume(args, volume)
-        settled = self._wait_while(self._is_disk_unmounting, host_info, root, args)
-        return not settled or not self._check(self._is_disk_mounted, host_info, root, args)
+        A root that can't be told to be attached counts as gone: the instance must not be started
+        while its root may be leaving. Attaching it back is skipped if it then shows as attached,
+        and otherwise fails, which leaves the instance stopped."""
+        settled = self._wait_while(self._is_disk_unmounting, host_info, volume, args)
+        return not settled or not self._check(self._is_root_attached, host_info, volume, args)
+
+    def _is_root_attached(self, host_info, current_root_volume, args):
+        return self._is_disk_mounted(host_info, current_root_volume, args)
 
     def _mount_with_checks(self, host_info, volume, args, operation_name):
         if self.cloud.name == "azu":
@@ -513,7 +525,8 @@ class ReplaceRootVolumeMethod(AbstractInstancesMethod):
     def _replace_root_volume(self, args, host_info, current_root_volume):
         unmounted = False
         # The instance is started on the way out only while it has a root volume. An earlier swap
-        # can have left it with none. Azure and OCI replace the root in one call, so they keep one.
+        # can have left it with none. Azure and OCI replace the root in one call, and the instance
+        # is started whatever comes of it.
         has_root = bool(current_root_volume) or self.cloud.name in ("azu", "oci")
         id = args.search_pattern
         try:
