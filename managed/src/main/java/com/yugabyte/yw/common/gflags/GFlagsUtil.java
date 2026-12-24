@@ -2073,8 +2073,9 @@ public class GFlagsUtil {
       throw new PlatformServiceException(
           BAD_REQUEST,
           String.format(
-              "Cannot remove %s gflags %s without a restart. Instead of rolling back, finish the"
-                  + " upgrade as a rolling one, then remove them with another.",
+              "Cannot remove %s gflags %s without a restart. Instead of rolling back, retry the"
+                  + " upgrade, or run it again as a rolling one if that fails. Then remove them"
+                  + " with a rolling upgrade.",
               serverType, String.join(", ", withoutDefault)));
     }
     return defaults;
