@@ -91,15 +91,14 @@ public class TestReservedStartupParameters extends BaseYsqlConnMgr {
   @Test
   public void testRejectsConnectionManagerStartupParameters() throws Exception {
     for (String[] parameter : RESERVED_PARAMETERS) {
-      try (Connection connection = getConnectionBuilder()
-               .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
-               .withOptions("-c " + parameter[0] + "=" + parameter[1])
-               .connect()) {
-        fail("Connection manager accepted reserved startup parameter " + parameter[0]);
-      } catch (SQLException error) {
-        assertTrue("Unexpected error for startup parameter " + parameter[0] + ": " + error,
-            errorContains(error, "startup parameter \"" + parameter[0] + "\" is reserved"));
-      }
+      // Not JDBC: it does not wait for the server to close a rejected connection, so the next
+      // attempt could spawn a second control backend. TLS: the HBA only lets hostssl clients in.
+      ErrorResponse error = rawConnBuilder()
+          .ssl()
+          .socketTimeoutMs(SOCKET_TIMEOUT_MS)
+          .startupParam("options", "-c " + parameter[0] + "=" + parameter[1])
+          .connectExpectingErrorAfterAuth();
+      assertReservedError(parameter[0], error);
     }
 
     assertControlBackendUp();
@@ -186,6 +185,10 @@ public class TestReservedStartupParameters extends BaseYsqlConnMgr {
         .socketTimeoutMs(SOCKET_TIMEOUT_MS)
         .startupParam(name, value)
         .connectExpectingError();
+    assertReservedError(name, error);
+  }
+
+  private static void assertReservedError(String name, ErrorResponse error) {
     assertTrue("Unexpected error for startup parameter " + name + ": " + error,
         error.toString().contains(
             "startup parameter \"" + name + "\" is reserved"));
