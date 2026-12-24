@@ -372,7 +372,7 @@ Status PgDocOp::FetchMoreResults() {
   // Prefetch next portion of data if needed.
   if (!end_of_data_ && !is_plan_limit_just_completed) {
     AtomicFlagSleepMs(&FLAGS_TEST_doc_op_next_result_prefetching_delay_ms);
-    return SendRequest();
+    return SendRequest(ForceNonBufferable::kFalse, /* prefetch= */ true);
   }
   return Status::OK();
 }
@@ -417,10 +417,10 @@ size_t PgDocOp::MoveInactiveOpsOutside() {
   return std::ranges::partition(pgsql_ops_, &IsActiveOp).begin() - pgsql_ops_.begin();
 }
 
-Status PgDocOp::SendRequest(ForceNonBufferable force_non_bufferable) {
+Status PgDocOp::SendRequest(ForceNonBufferable force_non_bufferable, bool prefetch) {
   DCHECK(exec_status_.ok());
   DCHECK(!response_.Valid());
-  exec_status_ = SendRequestImpl(force_non_bufferable);
+  exec_status_ = SendRequestImpl(force_non_bufferable, prefetch);
   return exec_status_;
 }
 
@@ -432,7 +432,7 @@ bool PgDocOp::HasActiveOps() const {
   return !pgsql_ops_.empty() && IsActiveOp(pgsql_ops_.front());
 }
 
-Status PgDocOp::SendRequestImpl(ForceNonBufferable force_non_bufferable) {
+Status PgDocOp::SendRequestImpl(ForceNonBufferable force_non_bufferable, bool prefetch) {
   // Populate collected information into protobuf requests before sending to DocDB.
   decltype(ActiveOps()) active_ops;
   for (;;) {
@@ -484,7 +484,10 @@ Status PgDocOp::SendRequestImpl(ForceNonBufferable force_non_bufferable) {
   VLOG(1) << "Number of " << table_type << " operations to send: " << send_count;
   response_ = VERIFY_RESULT(sender_(
       pg_session_.get(), {active_ops.begin(), send_count}, *table_,
-      {HybridTime::FromPB(GetInTxnLimitHt()), force_non_bufferable}, is_write));
+      {.in_txn_limit = HybridTime::FromPB(GetInTxnLimitHt()),
+       .force_non_bufferable = force_non_bufferable,
+       .prefetch = prefetch},
+      is_write));
   if (!result_stream_) {
     // Default PgDocOpFetchStream
     result_stream_ = std::make_unique<ParallelPgDocOpFetchStream>(

@@ -47,6 +47,7 @@
 #include "yb/gutil/ref_counted.h"
 
 #include "yb/rpc/inbound_call.h"
+#include "yb/rpc/local_call.h"
 #include "yb/rpc/scheduler.h"
 #include "yb/rpc/service_if.h"
 
@@ -103,6 +104,12 @@ METRIC_DEFINE_counter(server, rpcs_queue_overflow,
                       "Number of RPCs dropped because the service queue "
                       "was full.");
 
+METRIC_DEFINE_counter(server, rpcs_handled_in_place,
+                      "RPCs Handled In Place",
+                      yb::MetricUnit::kRequests,
+                      "Number of local calls handled in the thread that sent them, without going "
+                      "through the service queue.");
+
 namespace yb {
 namespace rpc {
 
@@ -130,6 +137,7 @@ class ServicePoolImpl final : public InboundCallHandler {
         rpcs_timed_out_early_in_queue_(
             METRIC_rpcs_timed_out_early_in_queue.Instantiate(entity)),
         rpcs_queue_overflow_(METRIC_rpcs_queue_overflow.Instantiate(entity)),
+        rpcs_handled_in_place_(METRIC_rpcs_handled_in_place.Instantiate(entity)),
         check_timeout_strand_(scheduler->io_service()),
         log_prefix_(Format("$0: ", service_->service_name())) {
 
@@ -181,7 +189,8 @@ class ServicePoolImpl final : public InboundCallHandler {
     LOG_IF(DFATAL, closing_.load(std::memory_order_relaxed))
         << "Calling Process on closed service pool";
     auto thread_pool = thread_pool_provider_(call->pool_tag());
-    if (!queue && thread_pool->OwnsThisThread()) {
+    if (!queue && (ScopedLocalCallsInPlace::Active() || thread_pool->OwnsThisThread())) {
+      rpcs_handled_in_place_->Increment();
       Handle(std::move(call));
       return;
     }
@@ -419,6 +428,7 @@ class ServicePoolImpl final : public InboundCallHandler {
   scoped_refptr<Counter> rpcs_timed_out_in_queue_;
   scoped_refptr<Counter> rpcs_timed_out_early_in_queue_;
   scoped_refptr<Counter> rpcs_queue_overflow_;
+  scoped_refptr<Counter> rpcs_handled_in_place_;
   scoped_refptr<AtomicGauge<int64_t>> rpcs_in_queue_;
   // Have to use CoarseDuration here, since CoarseTimePoint does not work with clang + libstdc++
   std::atomic<CoarseDuration> last_backpressure_at_{CoarseTimePoint().time_since_epoch()};

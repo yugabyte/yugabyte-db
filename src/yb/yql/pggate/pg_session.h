@@ -61,11 +61,13 @@ struct PgSessionRunOptions {
   HybridTime in_txn_limit{};
   ForceNonBufferable force_non_bufferable{ForceNonBufferable::kFalse};
   std::optional<PgSessionRunOperationMarker> marker{};
+  // The caller goes on without waiting for the response.
+  bool prefetch = false;
 
   friend bool operator==(const PgSessionRunOptions&, const PgSessionRunOptions&) = default;
 
   std::string ToString() const {
-      return YB_STRUCT_TO_STRING(in_txn_limit, force_non_bufferable, marker);
+      return YB_STRUCT_TO_STRING(in_txn_limit, force_non_bufferable, marker, prefetch);
   }
 };
 
@@ -267,6 +269,7 @@ class PgSession final : public std::enable_shared_from_this<PgSession> {
     std::optional<CacheOptions> cache_options = std::nullopt;
     PgConnectionPrefetchOptions connection_prefetch = {};
     HybridTime in_txn_limit = {};
+    bool prefetch = false;
   };
 
   Result<PerformFuture> Perform(BufferableOperations&& ops, PerformOptions&& options);

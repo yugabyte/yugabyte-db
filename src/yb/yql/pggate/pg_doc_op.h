@@ -447,9 +447,10 @@ class PgDocOp {
   std::string out_param_backfill_spec_;
 
  private:
-  Status SendRequest(ForceNonBufferable force_non_bufferable = ForceNonBufferable::kFalse);
+  Status SendRequest(
+      ForceNonBufferable force_non_bufferable = ForceNonBufferable::kFalse, bool prefetch = false);
 
-  Status SendRequestImpl(ForceNonBufferable force_non_bufferable);
+  Status SendRequestImpl(ForceNonBufferable force_non_bufferable, bool prefetch);
 
   void RecordRequestMetrics();
 

@@ -70,6 +70,8 @@
 
 #include "yb/master/sys_catalog_constants.h"
 
+#include "yb/rpc/local_call.h"
+
 #include "yb/tserver/tserver.messages.h"
 
 #include "yb/util/debug-util.h"
@@ -744,7 +746,8 @@ void Batcher::ExecuteOperations(Initial initial) {
   for (const auto& group : ops_info_.groups) {
     // Allow local calls for last group only.
     const auto allow_local_calls =
-        allow_local_calls_in_curr_thread_ && (&group == &ops_info_.groups.back());
+        (allow_local_calls_in_curr_thread_ || rpc::ScopedLocalCallsInPlace::Active()) &&
+        (&group == &ops_info_.groups.back());
     auto rpc_result = CreateRpc(
         self, group.begin->tablet.get(), group, allow_local_calls, need_consistent_read);
     if (!rpc_result.ok()) {

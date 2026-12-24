@@ -5318,6 +5318,13 @@
   max => 'INT_MAX',
 },
 
+{ name => 'yb_run_local_reads_in_place', type => 'bool', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Execute local reads in the tserver thread of the session instead of handing them to other threads.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_run_local_reads_in_place',
+  boot_val => 'false',
+},
+
 { name => 'yb_sampling_algorithm', type => 'enum', context => 'PGC_USERSET', group => 'QUERY_TUNING_OTHER',
   short_desc => 'Which sampling algorithm to use for YSQL. full_table_scan - scan the whole table and pick random rows, block_based_sampling - sample the table for a set of blocks, then scan selected blocks to form a final rows sample.',
   variable => 'yb_sampling_algorithm',

@@ -31,6 +31,24 @@ namespace rpc {
 
 using std::shared_ptr;
 
+namespace {
+
+thread_local bool local_calls_in_place = false;
+
+} // namespace
+
+ScopedLocalCallsInPlace::ScopedLocalCallsInPlace() : prev_active_(local_calls_in_place) {
+  local_calls_in_place = true;
+}
+
+ScopedLocalCallsInPlace::~ScopedLocalCallsInPlace() {
+  local_calls_in_place = prev_active_;
+}
+
+bool ScopedLocalCallsInPlace::Active() {
+  return local_calls_in_place;
+}
+
 LocalOutboundCall::LocalOutboundCall(
     const RemoteMethod& remote_method,
     const shared_ptr<OutboundCallMetrics>& outbound_call_metrics,

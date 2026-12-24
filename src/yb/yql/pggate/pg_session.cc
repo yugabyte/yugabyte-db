@@ -562,7 +562,7 @@ class PgSession::RunHelper {
 
   Result<PerformFuture> Flush(
       std::optional<CacheOptions>&& cache_options,
-      PgConnectionPrefetchOptions connection_prefetch) {
+      PgConnectionPrefetchOptions connection_prefetch, bool prefetch) {
     if (ops_info_.ops.Empty()) {
       // All operations were buffered, no need to flush.
       return PerformFuture();
@@ -578,7 +578,8 @@ class PgSession::RunHelper {
                                    .has_catalog_ops = has_catalog_ops_,
                                    .cache_options = std::move(cache_options),
                                    .connection_prefetch = connection_prefetch,
-                                   .in_txn_limit = in_txn_limit_});
+                                   .in_txn_limit = in_txn_limit_,
+                                   .prefetch = prefetch});
   }
 
  private:
@@ -1064,6 +1065,10 @@ Result<PerformFuture> PgSession::Perform(BufferableOperations&& ops, PerformOpti
     }
   }
   options.set_trace_requested(pg_txn_manager_->ShouldEnableTracing());
+  // The session's thread holds the session lock while it reads, so parallel workers, which share
+  // the session, would wait for the leader's reads.
+  options.set_run_local_reads_in_place(
+      yb_run_local_reads_in_place && !ops_options.prefetch && !pg_callbacks_.IsInParallelMode());
   options.set_part_of_connection_prefetch(
       ops_options.connection_prefetch.part_of_connection_prefetch);
   options.set_completes_connection_prefetch(
@@ -1366,7 +1371,8 @@ Result<PerformFuture> PgSession::DoRunAsync(
         IllegalState, "All operations in a batch must have the same skip_intents state");
     RETURN_NOT_OK(processor(table_op));
   }
-  auto result = runner.Flush(std::move(cache_options), connection_prefetch);
+  auto result = runner.Flush(
+      std::move(cache_options), connection_prefetch, options.prefetch);
   if (read_point_before_catalog_ops) {
     LOG_IF(INFO, VLOG_IS_ON(2) || yb_debug_log_snapshot_mgmt)
         << "Restoring original read time serial no to "

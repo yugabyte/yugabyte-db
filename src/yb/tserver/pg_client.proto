@@ -1042,6 +1042,10 @@ message PgPerformOptionsPB {
   // small prefetches elsewhere -- the pre-auth pair of tables, the few read after a relcache
   // preload -- do not carry it, so no version is recorded from them.
   bool completes_connection_prefetch = 44;
+
+  // Postgres sends nothing else until it gets the response, so the session's thread may execute
+  // the reads itself instead of handing them to other threads.
+  bool run_local_reads_in_place = 45;
 }
 
 message PgRequestSequenceNumPB {

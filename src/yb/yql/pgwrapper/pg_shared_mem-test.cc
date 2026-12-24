@@ -37,6 +37,7 @@
 using namespace std::literals;
 
 METRIC_DECLARE_histogram(handler_latency_yb_tserver_PgClientService_Perform);
+METRIC_DECLARE_counter(rpcs_handled_in_place);
 METRIC_DECLARE_event_stats(pg_client_exchange_response_size);
 
 DECLARE_bool(enable_load_balancing);
@@ -407,6 +408,57 @@ TEST_F_EX(PgSharedMemTest, BackToBackLocalPerforms, PgSharedMemSingleTServerTest
             << ", over shared memory: " << delta.shared_mem;
   ASSERT_GE(delta.shared_mem, kNumRows * kNumStatements);
   ASSERT_EQ(delta.rpc, 0);
+}
+
+// A local read that the backend waits for is executed by the session's own thread, a prefetch is
+// not.
+TEST_F_EX(PgSharedMemTest, LocalReadsInPlace, PgSharedMemSingleTServerTest) {
+  static constexpr int kNumRows = 100;
+  constexpr int kPageSize = 10;
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (key INT, value INT, PRIMARY KEY (key ASC))"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO t SELECT i, i * 2 FROM generate_series(1, $0) i", kNumRows));
+  // Load the catalog cache, so that the counts below include only reads of the table.
+  ASSERT_OK(conn.Fetch("SELECT value FROM t WHERE key = 1"));
+  ASSERT_OK(conn.Fetch("SELECT * FROM t WHERE key = 1 FOR UPDATE"));
+
+  auto counter = cluster_->mini_tablet_server(kPgTsIndex)->server()->metric_entity()
+      ->FindOrCreateMetric<Counter>(&METRIC_rpcs_handled_in_place);
+  auto count_in_place = [&counter](const std::function<void()>& action) {
+    const auto before = counter->value();
+    action();
+    return counter->value() - before;
+  };
+  auto point_reads = [&conn] {
+    for (int i = 1; i <= kNumRows; ++i) {
+      ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>(
+          Format("SELECT value FROM t WHERE key = $0", i))), i * 2);
+    }
+  };
+  auto scan = [&conn] {
+    const auto rows = ASSERT_RESULT(conn.FetchRows<int32_t>("SELECT value FROM t ORDER BY key"));
+    ASSERT_EQ(rows.size(), kNumRows);
+    for (int i = 0; i != kNumRows; ++i) {
+      ASSERT_EQ(rows[i], (i + 1) * 2);
+    }
+  };
+
+  ASSERT_OK(conn.Execute("SET yb_run_local_reads_in_place = off"));
+  ASSERT_EQ(count_in_place(point_reads), 0);
+
+  ASSERT_OK(conn.Execute("SET yb_run_local_reads_in_place = on"));
+  ASSERT_EQ(count_in_place(point_reads), kNumRows);
+  ASSERT_GE(count_in_place([&conn] {
+    ASSERT_OK(conn.Execute("BEGIN"));
+    ASSERT_OK(conn.Fetch("SELECT * FROM t FOR UPDATE SKIP LOCKED"));
+    ASSERT_OK(conn.Execute("COMMIT"));
+  }), kNumRows);
+
+  // Only the first page is read while the backend waits, the rest are prefetched.
+  ASSERT_OK(conn.ExecuteFormat("SET yb_fetch_row_limit = $0", kPageSize));
+  ASSERT_EQ(count_in_place(scan), 1);
 }
 
 class PgSharedMemBigTimeoutTest : public PgSharedMemTest {

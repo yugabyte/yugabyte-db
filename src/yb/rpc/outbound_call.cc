@@ -47,6 +47,7 @@
 
 #include "yb/rpc/connection.h"
 #include "yb/rpc/constants.h"
+#include "yb/rpc/local_call.h"
 #include "yb/rpc/proxy_base.h"
 #include "yb/rpc/rpc_context.h"
 #include "yb/rpc/rpc_controller.h"
@@ -576,7 +577,7 @@ void OutboundCall::InvokeCallback(std::optional<CoarseTimePoint> now_optional) {
   LOG_IF_WITH_PREFIX(DFATAL, !IsFinished())
       << "Invoking callback on an unfinished OutboundCall: " << DebugString();
 
-  if (callback_thread_pool_) {
+  if (callback_thread_pool_ && !(is_local() && ScopedLocalCallsInPlace::Active())) {
     callback_task_.SetOutboundCall(shared_from(this));
     if (callback_thread_pool_->Enqueue(&callback_task_)) {
       TRACE_TO(trace_, "Callback will be called asynchronously.");

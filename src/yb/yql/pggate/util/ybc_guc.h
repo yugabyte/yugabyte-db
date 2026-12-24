@@ -219,6 +219,12 @@ extern bool yb_enable_ddl_savepoint_infra;
 extern bool yb_skip_ensure_read_time_in_parallel_execution;
 
 /*
+ * Let the tserver thread of this session execute local reads itself when the backend waits for
+ * them.
+ */
+extern bool yb_run_local_reads_in_place;
+
+/*
  * xcluster consistency level
  */
 #define XCLUSTER_CONSISTENCY_TABLET 0

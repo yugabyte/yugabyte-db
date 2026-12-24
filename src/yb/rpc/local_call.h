@@ -31,6 +31,25 @@ namespace rpc {
 
 class LocalYBInboundCall;
 
+// While an instance exists, local calls that this thread sends through the batcher are handled in
+// this thread, and so are the callbacks of local calls that complete in it. Without it every such
+// call costs a handoff to a service pool thread and another one for the callback.
+//
+// Only a thread that nothing else waits for may do this, since the handler can block. Calls that
+// complete in another thread are not affected.
+class ScopedLocalCallsInPlace {
+ public:
+  ScopedLocalCallsInPlace();
+  ~ScopedLocalCallsInPlace();
+
+  static bool Active();
+
+ private:
+  const bool prev_active_;
+
+  DISALLOW_COPY_AND_ASSIGN(ScopedLocalCallsInPlace);
+};
+
 // A short-circuited outbound call.
 class LocalOutboundCall : public OutboundCall {
  public:

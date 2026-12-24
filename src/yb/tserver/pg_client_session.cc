@@ -4183,6 +4183,12 @@ class PgClientSession::Impl {
 
     applier_se.Cancel();
     abort_se.Cancel();
+    // Without an RpcContext this is the session's own exchange thread, see above.
+    std::optional<rpc::ScopedLocalCallsInPlace> local_calls_in_place;
+    if (context == nullptr && options.run_local_reads_in_place() && !options.has_caching_info() &&
+        std::ranges::all_of(data->req.ops(), [](const auto& op) { return op.has_read(); })) {
+      local_calls_in_place.emplace();
+    }
     session->FlushAsync([this, data, trace, trace_created_locally,
                          start_time](client::FlushStatus* flush_status) {
       ADOPT_TRACE(trace.get());
