@@ -1892,6 +1892,10 @@ public class TestPgTransparentRestarts extends BasePgSQLTest {
       stmt.execute("SET yb_parallel_range_rows TO 1");
       stmt.execute("SET parallel_setup_cost TO 0");
       stmt.execute("SET parallel_tuple_cost TO 0");
+      // The test needs a parallel plan.  The planner estimates one parallel range for the table
+      // and does not divide the cost of scanning one range among the workers, so the cost
+      // settings above do not get a parallel plan.  Make the planner take the parallel plan.
+      stmt.execute("SET yb_test_force_parallel TO prefer");
     }
 
     public Statement createStatement(Connection conn) throws Exception {

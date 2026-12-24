@@ -2324,6 +2324,7 @@ typedef struct Path
 	bool		ybHasHintedUid; /* force this path using UID? */
 	Cardinality yb_startup_rows;	/* rows that startup_cost pays for */
 	Cost		yb_even_run_cost;	/* run cost spread over all rows */
+	bool		ybHasProhibitedJoin;	/* uses a join the hints prohibit? */
 } Path;
 
 /* Macro for extracting a path's parameterization relids; beware double eval */
@@ -4032,6 +4033,13 @@ typedef struct SemiAntiJoinFactors
  * ojrelids are the outer joins computed at this join (sjinfo's own OJ, if
  *		any, plus any pushed-down OJs completed here); input paths must not
  *		be parameterized by any of these
+ *
+ * YB: yb_disabled_pgs_mask holds PGS_NESTLOOP_MATERIALIZE and
+ * PGS_NESTLOOP_MEMOIZE bits whose nested-loop forms are built even though
+ * pgs_mask clears them.  Their cost still reads pgs_mask, so they count as
+ * disabled.  pg_hint_plan sets it on a join whose nested loop a hint denies,
+ * so that a fallback nested loop can keep its Materialize or Memoize as in
+ * PG15 instead of rescanning the inner side for every outer row.
  */
 typedef struct JoinPathExtraData
 {
@@ -4043,6 +4051,9 @@ typedef struct JoinPathExtraData
 	Relids		param_source_rels;
 	uint64		pgs_mask;
 	Relids		ojrelids;
+
+	/* YB fields */
+	uint64		yb_disabled_pgs_mask;	/* forms to build though disabled */
 } JoinPathExtraData;
 
 /*

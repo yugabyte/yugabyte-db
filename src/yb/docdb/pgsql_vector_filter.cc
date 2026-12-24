@@ -24,6 +24,7 @@
 #include "yb/docdb/pgsql_operation.h"
 
 #include "yb/dockv/doc_vector_id.h"
+#include "yb/dockv/pg_key_decoder.h"
 
 #include "yb/util/enums.h"
 #include "yb/util/flags.h"
@@ -41,8 +42,13 @@ DEFINE_RUNTIME_bool(vector_index_skip_filter_check, false,
 DEFINE_RUNTIME_bool(vector_index_no_deletions_skip_filter_check, true,
     "Whether to skip filter check during vector index search if table does not have "
     "updates/deletions. When false, the search reads the row of every candidate whose ybctid comes "
-    "from its payload, also for an index which decides candidates by its vector deletions. The "
-    "vectors deleted by an in-place truncate of a colocated table are skipped without it.");
+    "from its payload, also for an index which decides candidates by its vector deletions, unless "
+    "vector_index_check_filter_by_key already rejects the candidate. The vectors deleted by an "
+    "in-place truncate of a colocated table are skipped without it.");
+
+DEFINE_RUNTIME_bool(vector_index_check_filter_by_key, true,
+    "Whether a vector index search checks a filter that uses only primary key columns against the "
+    "keys of the candidates, without reading their rows.");
 
 DECLARE_bool(vector_index_dump_stats);
 
@@ -82,6 +88,61 @@ struct PgsqlVectorFilter::ResolvedCandidate {
   explicit ResolvedCandidate(const DocVectorIndexReverseMappingEntry& entry)
       : ybctid(entry.value), write_time(DocHybridTime::kInvalid),
         reverse_mapping_write_time(entry.write_time) {}
+};
+
+// Checks the filter of a request that uses only key columns against the ybctid of a candidate. The
+// key of a row never changes, so a mismatch rejects the candidate whatever its row is.
+class PgsqlVectorFilter::KeyFilter {
+ public:
+  // Returns null when the filter of the request needs the row.
+  static Result<std::unique_ptr<KeyFilter>> Create(const PgsqlReadOperationData& data) {
+    if (!FLAGS_vector_index_check_filter_by_key || !FilteringIterator::NeedFilter(data.request)) {
+      return nullptr;
+    }
+    const auto& schema = data.doc_read_context.schema();
+    std::vector<ColumnId> columns;
+    for (const auto& col_ref : data.request.col_refs()) {
+      // Only the columns of expressions carry a type, see DocPgExprExecutorBuilder.
+      if (!col_ref.has_typid()) {
+        continue;
+      }
+      ColumnId column_id(col_ref.column_id());
+      if (!schema.is_key_column(column_id)) {
+        return nullptr;
+      }
+      columns.push_back(column_id);
+    }
+    if (columns.empty()) {
+      return nullptr;
+    }
+    auto result = std::make_unique<KeyFilter>(data.doc_read_context, columns);
+    result->filter_.emplace(VERIFY_RESULT(FilteringIterator::CreateFilter(
+        data.request, schema, result->projection_)));
+    return result;
+  }
+
+  KeyFilter(const DocReadContext& doc_read_context, const std::vector<ColumnId>& columns)
+      : projection_(doc_read_context.schema(), columns),
+        decoder_(doc_read_context.schema(), projection_),
+        hash_code_size_(
+            doc_read_context.key_prefix_encoded_len() -
+            doc_read_context.table_key_prefix().size()),
+        row_(projection_) {
+  }
+
+  Result<bool> Matches(Slice ybctid) {
+    row_.Reset();
+    RETURN_NOT_OK(decoder_.Decode(ybctid.WithoutPrefix(hash_code_size_), &row_));
+    return filter_->Exec(row_);
+  }
+
+ private:
+  const dockv::ReaderProjection projection_;
+  const dockv::PgKeyDecoder decoder_;
+  // A ybctid has no table key prefix, but has the hash code, which the decoder does not expect.
+  const size_t hash_code_size_;
+  dockv::PgTableRow row_;
+  std::optional<DocPgExprExecutor> filter_;
 };
 
 // Decides which candidates of a vector index search are results: finds the row of a candidate and
@@ -384,7 +445,9 @@ PgsqlVectorFilter::~PgsqlVectorFilter() {
 Result<bool> PgsqlVectorFilter::Init(const PgsqlReadOperationData& data) {
   data_ = &data;
   stop_search_ = StopScanTime(data.read_operation_data);
-  const RequestFilter request_filter(FilteringIterator::NeedFilter(data.request));
+  const auto need_filter = FilteringIterator::NeedFilter(data.request);
+  key_filter_ = VERIFY_RESULT(KeyFilter::Create(data));
+  const RequestFilter request_filter(need_filter && !key_filter_);
   // Read once, so this and the checker agree on it for the whole search.
   const CheckEveryRow check_every_row(!FLAGS_vector_index_no_deletions_skip_filter_check);
   // An in-place truncate of a colocated table deletes the vectors written at or below its table
@@ -397,7 +460,7 @@ Result<bool> PgsqlVectorFilter::Init(const PgsqlReadOperationData& data) {
     return false;
   }
   auto check_rows = request_filter || check_every_row;
-  if (!check_rows && intent_keys_.empty() && !checker_->NeedsCheck()) {
+  if (!need_filter && !check_rows && intent_keys_.empty() && !checker_->NeedsCheck()) {
     LOG_IF(INFO, FLAGS_vector_index_dump_stats)
         << "VI_STATS: PgsqlVectorFilter, "
            "skip because filter not specified and table does not have deletions";
@@ -443,6 +506,17 @@ bool PgsqlVectorFilter::operator()(const vector_index::VectorId& vector_id, Slic
   if (std::ranges::binary_search(intent_keys_, ybctid.AsStringView())) {
     return false;
   }
+  // The filter could fail on a row which is deleted or not visible, e.g. divide by zero. So its
+  // error is reported only if the checker accepts the candidate.
+  Status key_filter_status;
+  if (key_filter_) {
+    auto matches = key_filter_->Matches(ybctid);
+    if (!matches.ok()) {
+      key_filter_status = std::move(matches.status());
+    } else if (!*matches) {
+      return false;
+    }
+  }
   auto decision = checker_->Decide(vector_id, *candidate);
   if (!decision.ok()) {
     status_ = std::move(decision.status());
@@ -450,6 +524,10 @@ bool PgsqlVectorFilter::operator()(const vector_index::VectorId& vector_id, Slic
   }
   switch (*decision) {
     case VectorCandidateDecision::kAccepted:
+      if (!key_filter_status.ok()) {
+        status_ = std::move(key_filter_status);
+        return false;
+      }
       ++num_accepted_entries_;
       return true;
     case VectorCandidateDecision::kRemoved:
@@ -458,6 +536,7 @@ bool PgsqlVectorFilter::operator()(const vector_index::VectorId& vector_id, Slic
     case VectorCandidateDecision::kInvisible:
       return false;
     case VectorCandidateDecision::kReadRow:
+      // Reading the row checks the filter again and reports its error.
       break;
   }
   if (!row_) {

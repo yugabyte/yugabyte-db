@@ -169,10 +169,15 @@ bool FilteringIterator::NeedFilter(const PgsqlReadRequestMsg& request) {
 Status FilteringIterator::InitCommon(
     const PgsqlReadRequestMsg& request, const Schema& schema,
     const dockv::ReaderProjection& projection) {
-  if (!NeedFilter(request)) {
-    return Status::OK();
+  if (NeedFilter(request)) {
+    filter_.emplace(VERIFY_RESULT(CreateFilter(request, schema, projection)));
   }
+  return Status::OK();
+}
 
+Result<DocPgExprExecutor> FilteringIterator::CreateFilter(
+    const PgsqlReadRequestMsg& request, const Schema& schema,
+    const dockv::ReaderProjection& projection) {
   std::optional<int> version = request.has_expression_serialization_version()
     ? std::optional<int>(request.expression_serialization_version())
     : std::nullopt;
@@ -181,8 +186,7 @@ Status FilteringIterator::InitCommon(
   for (const auto& exp : request.where_clauses()) {
     RETURN_NOT_OK(builder.AddWhere(exp, version));
   }
-  filter_.emplace(VERIFY_RESULT(builder.Build(request.col_refs())));
-  return Status::OK();
+  return builder.Build(request.col_refs());
 }
 
 Result<bool> FilteringIterator::MatchFilter(const dockv::PgTableRow& row) {

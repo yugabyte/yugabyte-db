@@ -155,6 +155,15 @@ insert into queries values
 -- error if model and reality both scale linearly with range count.
 set yb_test_force_parallel = force;
 set max_parallel_workers_per_gather = 4;
+-- The queries of every category but the Seq Scans (2x00x) are meant to be
+-- scans by index, and those with an ORDER BY to read the index in that
+-- order.  At the default yb_parallel_range_size the planner estimates one
+-- parallel range for the rows that their index conditions select, and does
+-- not divide the cost of scanning one range among the workers.  Without the
+-- two settings below, the planner takes a Parallel Seq Scan, or a forward
+-- scan and a Sort, for them.
+set enable_seqscan = off;
+set enable_sort = off;
 
 select * from queries order by qid;
 
@@ -291,6 +300,8 @@ where "Total Estimates" <> 'passed' or "Field Layout" <> 'passed'
 order by qid, nid;
 
 reset parallel_leader_participation;
+reset enable_seqscan;
+reset enable_sort;
 reset yb_parallel_fetch_row_limit;
 
 drop table baseline_scan_nodes;
