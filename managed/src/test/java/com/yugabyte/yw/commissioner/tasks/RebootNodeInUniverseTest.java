@@ -236,14 +236,14 @@ public class RebootNodeInUniverseTest extends CommissionerBaseTest {
     lenient()
         .when(
             mockNodeUniverseManager.runCommand(
-                any(), any(), eq(Arrays.asList("echo", "command-execution-test")), any()))
+                any(), eq(Arrays.asList("echo", "command-execution-test"))))
         .thenReturn(ShellResponse.create(0, "Command output:\ncommand-execution-test"));
   }
 
   private void mockCommandExecutionFailure() {
     doReturn(ShellResponse.create(1, "command failed"))
         .when(mockNodeUniverseManager)
-        .runCommand(any(), any(), eq(Arrays.asList("echo", "command-execution-test")), any());
+        .runCommand(any(), eq(Arrays.asList("echo", "command-execution-test")));
   }
 
   private List<TaskType> rebootNodeTaskSequence(boolean isHardReboot) {
@@ -449,6 +449,37 @@ public class RebootNodeInUniverseTest extends CommissionerBaseTest {
     Map<Integer, List<TaskInfo>> subTasksByPosition =
         subTasks.stream().collect(Collectors.groupingBy(TaskInfo::getPosition));
     assertRebootNodeSequence(subTasksByPosition, RebootType.ONLY_TSERVER, isHardReboot);
+  }
+
+  // The master restarts after the reboot, so the KMS check runs before the node stops.
+  @Test
+  public void testRebootMasterNodeFailsKmsCheckBeforeStop() {
+    TaskInfo taskInfo = submitRebootWithKmsDown(4, "host-n1");
+    assertEquals(Failure, taskInfo.getTaskState());
+    assertKmsCheckFailed(taskInfo);
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(
+                t ->
+                    t.getTaskType() == TaskType.AnsibleClusterServerCtl
+                        || t.getTaskType() == TaskType.RebootServer));
+  }
+
+  // A node with no master restarts only a tserver, which needs no KMS.
+  @Test
+  public void testRebootTserverOnlyNodeSkipsKmsCheck() {
+    TaskInfo taskInfo = submitRebootWithKmsDown(6, "host-n4");
+    assertEquals(Success, taskInfo.getTaskState());
+    assertNoKmsCheck(taskInfo);
+  }
+
+  private TaskInfo submitRebootWithKmsDown(int numNodes, String nodeName) {
+    setUp(true, numNodes, 3);
+    setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), false /* kmsWorks */);
+    RebootNodeInUniverse.Params taskParams = new RebootNodeInUniverse.Params();
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    taskParams.expectedUniverseVersion = 2;
+    return submitTask(taskParams, nodeName);
   }
 
   @Test

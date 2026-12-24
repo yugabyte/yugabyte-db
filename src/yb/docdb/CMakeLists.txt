@@ -52,6 +52,7 @@ ADD_YB_LIBRARY(yb_docdb_shared
         DEPS ${DOCDB_SHARED_DEPS})
 
 set(DOCDB_SRCS
+        apply_transaction_state.cc
         bounded_rocksdb_iterator.cc
         compaction_file_filter.cc
         conflict_data.cc
@@ -83,6 +84,7 @@ set(DOCDB_SRCS
         docdb_rocksdb_util.cc
         docdb_statistics.cc
         docdb_util.cc
+        hash_column_list_scan.cc
         hybrid_scan_choices.cc
         intent_aware_iterator.cc
         intent_format.cc
@@ -93,12 +95,16 @@ set(DOCDB_SRCS
         lock_batch.cc
         object_lock_manager.cc
         object_lock_shared_state_manager.cc
+        pgsql_filtering_iterator.cc
         pgsql_operation.cc
         pgsql_read_request_ybctid_provider.cc
+        pgsql_read_result.cc
+        pgsql_vector_filter.cc
         ql_rocksdb_storage.cc
         ql_rowwise_iterator_interface.cc
         redis_operation.cc
         rocksdb_writer.cc
+        sample_block_resolver.cc
         scan_choices.cc
         shared_lock_manager.cc
         transaction_dump.cc
@@ -173,8 +179,11 @@ ADD_YB_TEST(docdb-ttl-test)
 ADD_YB_TEST(docdb-test-wrapper)
 ADD_YB_TEST(docrowwiseiterator-test)
 ADD_YB_TEST(non_transactional_batch_writer-test)
+ADD_YB_TEST(pgsql_operation_grouped_aggregate-test)
 ADD_YB_TEST(pgsql_read_request_ybctid_provider-test)
+ADD_YB_TEST(pgsql_read_result-test)
 ADD_YB_TEST(randomized_docdb-test)
+ADD_YB_TEST(sample_block_resolver-test)
 ADD_YB_TEST(scan_choices-test)
 ADD_YB_TEST(shared_lock_manager-test)
 ADD_YB_TEST(consensus_frontier-test)

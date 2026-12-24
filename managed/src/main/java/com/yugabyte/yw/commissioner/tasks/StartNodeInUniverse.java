@@ -27,9 +27,11 @@ import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.MasterState;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import com.yugabyte.yw.models.helpers.NodeStatus;
+import java.util.Collections;
 import java.util.Set;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 
 /**
@@ -80,7 +82,50 @@ public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
     }
     if (isFirstTry()) {
       verifyClustersConsistency(Set.of(taskParams().nodeName));
+      // instanceExists() is true for a stopped cloud VM, so check the node is reachable before
+      // the universe is frozen.
+      if (confGetter.getConfForScope(universe, UniverseConfKeys.enableComprehensivePrechecks)) {
+        createCheckNodeCommandExecutionTasks(Collections.singletonList(currentNode))
+            .setSubTaskGroupType(SubTaskGroupType.PreflightChecks);
+      }
     }
+    // A started master gets the universe key from YBA.
+    if (startsMaster(universe, currentNode) && checksUniverseKeyOnThisTry(universe)) {
+      createCheckUniverseKeyInKmsTask(universe);
+    }
+  }
+
+  /** Whether starting the node starts a master on it. */
+  private boolean startsMaster(Universe universe, NodeDetails currentNode) {
+    UniverseDefinitionTaskParams.Cluster cluster = universe.getCluster(currentNode.placementUuid);
+    if (cluster.userIntent.dedicatedNodes) {
+      return currentNode.dedicatedTo != ServerType.TSERVER;
+    }
+    // Bring up any masters, as needed:
+    // - Masters should be under replicated;
+    // - currentNode should be in a zone that can host masters: the default partition's zones
+    // for clusters with partitions, otherwise the default region (if defined).
+    UniverseDefinitionTaskParams.Cluster primaryCluster =
+        universe.getUniverseDetails().getPrimaryCluster();
+    boolean canHostMaster;
+    if (!CollectionUtils.isEmpty(primaryCluster.getPartitions())) {
+      canHostMaster =
+          PlacementInfoUtil.getZonesForMasters(primaryCluster).contains(currentNode.azUuid);
+    } else {
+      String defaultRegionCode = PlacementInfoUtil.getDefaultRegionCode(taskParams());
+      canHostMaster =
+          defaultRegionCode == null
+              || StringUtils.equals(defaultRegionCode, currentNode.cloudInfo.region);
+    }
+    boolean startMaster = areMastersUnderReplicated(currentNode, universe) && canHostMaster;
+
+    if (!startMaster
+        && (currentNode.masterState == MasterState.ToStart
+            || currentNode.masterState == MasterState.Configured)) {
+      // Make sure that the non under-replicated case is caused by this master.
+      startMaster = currentNode.isMaster;
+    }
+    return startMaster;
   }
 
   public void run() {
@@ -112,28 +157,9 @@ public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
       createSetNodeStateTask(currentNode, NodeState.Starting)
           .setSubTaskGroupType(SubTaskGroupType.StartingNodeProcesses);
 
-      // Bring up any masters, as needed:
-      // - Masters should be under replicated;
-      // - If GP is on, currentNode should be in default region (when GP and default
-      // region is defined, we can have masters only in the default region).
-      String defaultRegionCode = PlacementInfoUtil.getDefaultRegionCode(taskParams());
-      boolean startMaster =
-          areMastersUnderReplicated(currentNode, universe)
-              && (defaultRegionCode == null
-                  || StringUtils.equals(defaultRegionCode, currentNode.cloudInfo.region));
-
-      if (!startMaster
-          && (currentNode.masterState == MasterState.ToStart
-              || currentNode.masterState == MasterState.Configured)) {
-        // Make sure that the non under-replicated case is caused by this master.
-        startMaster = currentNode.isMaster;
-      }
-
-      boolean startTserver = true;
-      if (cluster.userIntent.dedicatedNodes) {
-        startTserver = currentNode.dedicatedTo == ServerType.TSERVER;
-        startMaster = !startTserver;
-      }
+      boolean startMaster = startsMaster(universe, currentNode);
+      boolean startTserver =
+          !cluster.userIntent.dedicatedNodes || currentNode.dedicatedTo == ServerType.TSERVER;
 
       final Set<NodeDetails> nodeCollection = ImmutableSet.of(currentNode);
 

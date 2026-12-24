@@ -120,7 +120,7 @@ static int yb_server_write_auth_passthrough_request_pkt(od_client_t *client,
 		&instance->logger, CONTEXT_AUTH_PASSTHROUGH, client, server,
 		"starting Auth Passthrough, sent 'Auth Passthrough Request' packet");
 
-	const int max_default_args = 22;
+	const int max_default_args = 26;
 	int num_startup_args = client->yb_startup_settings.size;
 	kiwi_var_t *startup_vars = client->yb_startup_settings.vars;
 
@@ -175,6 +175,18 @@ static int yb_server_write_auth_passthrough_request_pkt(od_client_t *client,
 				   YB_NAME_AND_SIZEOF(YB_YCM_CLIENT_PORT));
 		yb_kiwi_set_fe_arg(&argv[argc++], client->yb_ycm_client_port,
 				   strlen(client->yb_ycm_client_port) + 1);
+	}
+
+	/* send the addr/port the logical client connected to. */
+	if (client->yb_ycm_server_addr[0] != '\0') {
+		yb_kiwi_set_fe_arg(&argv[argc++],
+				   YB_NAME_AND_SIZEOF(YB_YCM_SERVER_ADDR));
+		yb_kiwi_set_fe_arg(&argv[argc++], client->yb_ycm_server_addr,
+				   strlen(client->yb_ycm_server_addr) + 1);
+		yb_kiwi_set_fe_arg(&argv[argc++],
+				   YB_NAME_AND_SIZEOF(YB_YCM_SERVER_PORT));
+		yb_kiwi_set_fe_arg(&argv[argc++], client->yb_ycm_server_port,
+				   strlen(client->yb_ycm_server_port) + 1);
 	}
 
 	if (route->id.physical_rep) {
@@ -312,26 +324,24 @@ static int yb_forward_auth_pkt_client_to_server(od_client_t *client,
 	kiwi_fe_type_t type;
 	int rc = -1;
 
-	const int login_timeout_ms = client->config_listen->client_login_timeout;
-
 	/* Wait for password response packet from the client. */
-	uint64_t start_ts = machine_time_us();
 	while (true) {
-		msg = yb_od_read_auth(&client->io, login_timeout_ms);
+		msg = yb_od_read_auth(&client->io,
+				      yb_od_client_login_time_left_ms(client));
 
 		/*
 		 * YB: Unconditionally exit if the client has not given a relevant
-		 * (KIWI_FE_PASSWORD_MESSAGE) response within the timeout. This avoids a
-		 * malicious client keeping the connection open by sending irrelevant
-		 * packets.
+		 * (KIWI_FE_PASSWORD_MESSAGE) response within the login timeout. This
+		 * avoids a malicious client keeping the connection open by sending
+		 * irrelevant packets.
 		 */
-		uint64_t now_ts = machine_time_us();
-		if (now_ts - start_ts > login_timeout_ms * ((uint64_t)1000)) {
+		if (yb_od_client_login_timed_out(client, msg)) {
 			od_error(
 				&instance->logger, CONTEXT_AUTH_PASSTHROUGH,
 				client, server,
-				"Timeout during auth packet read from client (%"PRIu64" ms). Closing connection",
-				(now_ts - start_ts) / 1000);
+				"Timeout during auth packet read from client (login time %"PRIu64" ms, limit %"PRIu32" ms). Closing connection",
+				yb_od_client_login_elapsed_ms(client),
+				client->config_listen->client_login_timeout);
 			yb_client_exit_mid_passthrough(server, instance);
 			if (msg != NULL)
 				machine_msg_free(msg);
@@ -821,6 +831,9 @@ int yb_auth_frontend_passthrough(od_client_t *client, od_server_t *server)
 						continue;
 					}
 					guc_batch = appended;
+					yb_client_param_status_sent(
+						client, name, name_len, value,
+						value_len);
 				}
 
 				if (flags & YB_PARAM_STATUS_SOURCE_STARTUP) {

@@ -26,9 +26,9 @@ CREATE INDEX idx ON t (a ASC, b ASC);
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (ANALYZE, DIST, COSTS OFF, TIMING OFF, SUMMARY OFF) /*+ IndexScan(t idx) */ SELECT c FROM t WHERE a = 1 AND b % 2 = 0;
-                     QUERY PLAN                      
------------------------------------------------------
- Index Scan using idx on t (actual rows=500 loops=1)
+                       QUERY PLAN                       
+--------------------------------------------------------
+ Index Scan using idx on t (actual rows=500.00 loops=1)
    Index Cond: (a = 1)
    Storage Index Filter: ((b % 2) = 0)
    Storage Table Rows Scanned: 500
@@ -38,9 +38,9 @@ EXPLAIN (ANALYZE, DIST, COSTS OFF, TIMING OFF, SUMMARY OFF) /*+ IndexScan(t idx)
 (7 rows)
 
 EXPLAIN (ANALYZE, DIST, COSTS OFF, TIMING OFF, SUMMARY OFF) /*+ IndexScan(t idx) */ SELECT c FROM t WHERE a = 1;
-                      QUERY PLAN                      
-------------------------------------------------------
- Index Scan using idx on t (actual rows=1000 loops=1)
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Index Scan using idx on t (actual rows=1000.00 loops=1)
    Index Cond: (a = 1)
    Storage Table Rows Scanned: 1000
    Storage Index Read Requests: 1

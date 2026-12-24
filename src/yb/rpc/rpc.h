@@ -161,8 +161,11 @@ class RpcRetrier {
  private:
   Status DoDelayedRetry(RpcCommand* rpc, const Status& why_status);
 
-  // Called when an RPC comes up for retrying. Actually sends the RPC.
+  // Called on a reactor when an RPC comes up for retrying. Hands the rest to FinishRetry.
   void DoRetry(RpcCommand* rpc, const Status& status);
+
+  // Sends the RPC, or finishes it if it was aborted or passed its deadline.
+  void FinishRetry(RpcCommand* rpc, bool run, RpcRetrierState state, const Status& status);
 
   // The next sent rpc will be the nth attempt (indexed from 1).
   int attempt_num_ = 1;

@@ -77,6 +77,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiFunction;
@@ -126,6 +127,13 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
     this.ybcManager = ybcManager;
   }
 
+  // The edit restarts tservers in place (upgradePodsTask) on an instance type change or a full pod
+  // roll, so move their leaders off first, as the K8s upgrade tasks and the VM edit do.
+  @Override
+  protected boolean isBlacklistLeaders() {
+    return getOrCreateExecutionContext().isBlacklistLeaders();
+  }
+
   @Override
   public void validateParams(boolean isFirstTry) {
     super.validateParams(isFirstTry);
@@ -135,7 +143,7 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
       Universe universe = getUniverse();
       for (Cluster cluster : taskParams().clusters) {
         Cluster current = universe.getCluster(cluster.uuid);
-        if (current != null && ManagedLoadBalancerUtil.isTurnedOnOrOff(current, cluster)) {
+        if (current != null && ManagedLoadBalancerUtil.isChanged(current, cluster)) {
           throw new PlatformServiceException(
               BAD_REQUEST, "Managed load balancers are not supported for Kubernetes universes");
         }
@@ -146,6 +154,9 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
   @Override
   protected void createPrecheckTasks(Universe universe) {
     addBasicPrecheckTasks();
+    if (rollsMasterPods(universe) && checksUniverseKeyOnThisTry(universe)) {
+      createCheckUniverseKeyInKmsTask(universe);
+    }
     if (isFirstTry()) {
       createValidateDiskSizeOnEdit(universe);
       validateStorageClassesOnEdit();
@@ -155,6 +166,56 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
       Cluster primaryCluster = taskParams().getPrimaryCluster();
       createTablespaceValidationOnRemoveTask(primaryCluster.uuid);
     }
+  }
+
+  // The operator reruns a failed edit as a new task with skipMatchWithUserIntent. Any run with it
+  // skips the KMS check when the key is cached.
+  @Override
+  protected boolean finishesStartedTask() {
+    return super.finishesStartedTask() || taskParams().skipMatchWithUserIntent;
+  }
+
+  /**
+   * Whether the edit rolls the existing master pods, which pushes the universe key after each one.
+   * See restartAllPods in editCluster.
+   */
+  protected boolean rollsMasterPods(Universe universe) {
+    Cluster newCluster = taskParams().getPrimaryCluster();
+    if (newCluster == null) {
+      return false;
+    }
+    // On these versions a master move rolls every pod. Only the plan after the freeze knows if
+    // masters move, so check every primary cluster edit.
+    if (!KubernetesUtil.isNonRestartGflagsUpgradeSupported(
+        newCluster.userIntent.ybSoftwareVersion)) {
+      return true;
+    }
+    return changesMasterResources(
+        universe.getUniverseDetails().getPrimaryCluster().userIntent,
+        newCluster.userIntent,
+        Util.getSingleProvider(newCluster).getUuid(),
+        confGetter.getGlobalConf(GlobalConfKeys.usek8sCustomResources));
+  }
+
+  /** Whether the intent change gives the masters new resources, which restarts every pod. */
+  static boolean changesMasterResources(
+      UserIntent curIntent, UserIntent newIntent, UUID providerUuid, boolean useCustomResources) {
+    if (!useCustomResources) {
+      // Leaving dev or xsmall changes the master resources too.
+      String curType = curIntent.getBaseInstanceType(providerUuid);
+      return !Objects.equals(curType, newIntent.getBaseInstanceType(providerUuid))
+          && Arrays.asList("dev", "xsmall").contains(curType);
+    }
+    // KubernetesCommandExecutor treats null as new K8SNodeResourceSpec(), so compare effective
+    // values.
+    UserIntent.K8SNodeResourceSpec curSpec =
+        Optional.ofNullable(curIntent.getMasterK8SNodeResourceSpec(providerUuid))
+            .orElse(new UserIntent.K8SNodeResourceSpec());
+    UserIntent.K8SNodeResourceSpec newSpec =
+        Optional.ofNullable(newIntent.getMasterK8SNodeResourceSpec(providerUuid))
+            .orElse(new UserIntent.K8SNodeResourceSpec());
+    return !Objects.equals(curSpec.memoryGib, newSpec.memoryGib)
+        || !Objects.equals(curSpec.cpuCoreCount, newSpec.cpuCoreCount);
   }
 
   /**
@@ -388,6 +449,19 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
       th = t;
       throw t;
     } finally {
+      if (th != null && isLeaderBlacklistQueued()) {
+        // A tserver roll that fails between blacklisting a tserver's leaders and removing it from
+        // the blacklist leaves it there until a retry reaches the roll again. Clear it, as the K8s
+        // upgrade tasks do. A failed clear is attached to the edit's error rather than replacing
+        // it, so the task still reports why the edit failed.
+        try {
+          setTaskQueueAndRun(
+              () -> clearLeaderBlacklistIfAvailable(SubTaskGroupType.ConfigureUniverse));
+        } catch (Exception e) {
+          log.error("Failed to clear the leader blacklist after {} failed", getName(), e);
+          th.addSuppressed(e);
+        }
+      }
       kubernetesStatus.updateYBUniverseStatus(
           getUniverse(),
           taskParams().getKubernetesResourceDetails(),
@@ -504,49 +578,40 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
           fullMoveTserverAZs);
     }
 
-    boolean restartAllPods = false;
+    boolean useCustomResources = confGetter.getGlobalConf(GlobalConfKeys.usek8sCustomResources);
+    boolean restartAllPods =
+        !isReadOnlyCluster
+            && changesMasterResources(curIntent, newIntent, provider.getUuid(), useCustomResources);
     boolean instanceTypeChanged = false;
     // TODO Support overriden instance types
-    if (!confGetter.getGlobalConf(GlobalConfKeys.usek8sCustomResources)) {
+    if (!useCustomResources) {
       if (!Objects.equals(
           curIntent.getBaseInstanceType(provider.getUuid()),
           newIntent.getBaseInstanceType(provider.getUuid()))) {
-        List<String> masterResourceChangeInstances = Arrays.asList("dev", "xsmall");
-        // If the instance type changed from dev/xsmall to anything else,
-        // master resources will also change.
-        if (!isReadOnlyCluster
-            && masterResourceChangeInstances.contains(
-                curIntent.getBaseInstanceType(provider.getUuid()))) {
-          restartAllPods = true;
-        }
         instanceTypeChanged = true;
       }
     } else {
-      boolean tserverCpuChanged =
-          !curIntent.tserverK8SNodeResourceSpec.cpuCoreCount.equals(
-              newIntent.tserverK8SNodeResourceSpec.cpuCoreCount);
-      boolean tserverMemChanged =
-          !curIntent.tserverK8SNodeResourceSpec.memoryGib.equals(
-              newIntent.tserverK8SNodeResourceSpec.memoryGib);
-      boolean masterMemChanged = false;
-      boolean masterCpuChanged = false;
+      UUID providerUUID = Util.getSingleProviderUUID(curIntent);
 
-      // For clusters that have read replicas, this condition is true since we
-      // do not pass in masterK8sNodeResourceSpec.
-      if (curIntent.masterK8SNodeResourceSpec != null
-          && newIntent.masterK8SNodeResourceSpec != null) {
-        masterMemChanged =
-            !curIntent.masterK8SNodeResourceSpec.memoryGib.equals(
-                newIntent.masterK8SNodeResourceSpec.memoryGib);
-        masterCpuChanged =
-            !curIntent.masterK8SNodeResourceSpec.cpuCoreCount.equals(
-                newIntent.masterK8SNodeResourceSpec.cpuCoreCount);
-      }
-      instanceTypeChanged =
-          tserverCpuChanged || masterCpuChanged || tserverMemChanged || masterMemChanged;
-      if (!isReadOnlyCluster && (masterMemChanged || masterCpuChanged)) {
-        restartAllPods = true;
-      }
+      // KubernetesCommandExecutor treats null as new K8SNodeResourceSpec()
+      // so comparing effective values
+      UserIntent.K8SNodeResourceSpec curTserverK8SNodeResourceSpec =
+          Optional.ofNullable(curIntent.getTserverK8SNodeResourceSpec(providerUUID))
+              .orElse(new UserIntent.K8SNodeResourceSpec());
+      UserIntent.K8SNodeResourceSpec newTserverK8SNodeResourceSpec =
+          Optional.ofNullable(newIntent.getTserverK8SNodeResourceSpec(providerUUID))
+              .orElse(new UserIntent.K8SNodeResourceSpec());
+      boolean tserverCpuChanged =
+          !Objects.equals(
+              curTserverK8SNodeResourceSpec.cpuCoreCount,
+              newTserverK8SNodeResourceSpec.cpuCoreCount);
+
+      boolean tserverMemChanged =
+          !Objects.equals(
+              curTserverK8SNodeResourceSpec.memoryGib, newTserverK8SNodeResourceSpec.memoryGib);
+
+      // restartAllPods is the master resource change; a read replica has no masters.
+      instanceTypeChanged = tserverCpuChanged || tserverMemChanged || restartAllPods;
     }
 
     PlacementInfo activeZones = new PlacementInfo();

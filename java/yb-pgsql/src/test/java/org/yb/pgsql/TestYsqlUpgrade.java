@@ -182,11 +182,11 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
     }
 
     // reltuples column is filtered out, so column index is one less than normal.
-    static final int RELHASOIDS_COL_IDX = 32;
+    static final int RELHASOIDS_COL_IDX = 33;
 
     // Used to ignore the collversion for some rows in pg_collation.
     public static final int COLLNAME_COL_IDX = 1;
-    public static final int COLLVERSION_COL_IDX = 10;
+    public static final int COLLVERSION_COL_IDX = 11;
   }
 
   private static final Logger LOG = LoggerFactory.getLogger(TestYsqlUpgrade.class);
@@ -203,7 +203,9 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
   private static final String INVALIDATION_MESSAGES_TABLE  = "pg_yb_invalidation_messages";
 
   /** Guaranteed to be greated than any real OID, needed for sorted entities to appear at the end */
-  private static final long PLACEHOLDER_OID = 1234567890L;
+  private static final long PLACEHOLDER_SYS_OID = 1234567890L;
+  private static final long PLACEHOLDER_NORMAL_OID = PLACEHOLDER_SYS_OID - 1;
+
   /** Static in order to persist between tests. */
   private static int LAST_USED_SYS_OID = 9000;
 
@@ -380,13 +382,15 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
           + ", datlocprovider \"char\"  NOT NULL"
           + ", datistemplate  boolean   NOT NULL"
           + ", datallowconn   boolean   NOT NULL"
+          + ", dathasloginevt boolean   NOT NULL"
           + ", datconnlimit   integer   NOT NULL"
           + ", datfrozenxid   xid       NOT NULL"
           + ", datminmxid     xid       NOT NULL"
           + ", dattablespace  oid       NOT NULL"
           + ", datcollate     text      NOT NULL COLLATE \"C\""
           + ", datctype       text      NOT NULL COLLATE \"C\""
-          + ", daticulocale   text COLLATE \"C\""
+          + ", datlocale      text COLLATE \"C\""
+          + ", daticurules    text COLLATE \"C\""
           + ", datcollversion text COLLATE \"C\""
           + ", datacl         aclitem[]"
           + ", CONSTRAINT " + newTi.indexes.get(1).getLeft() + " PRIMARY KEY (oid ASC)"
@@ -445,6 +449,7 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
           + ", relpages            integer   NOT NULL"
           + ", reltuples           real      NOT NULL"
           + ", relallvisible       integer   NOT NULL"
+          + ", relallfrozen        integer   NOT NULL"
           + ", reltoastrelid       oid       NOT NULL"
           + ", relhasindex         boolean   NOT NULL"
           + ", relisshared         boolean   NOT NULL"
@@ -675,7 +680,9 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
           + " SELECT"
           + "     nspname AS schemaname,"
           + "     relname AS tablename,"
+          + "     attrelid AS tableid,"
           + "     attname AS attname,"
+          + "     attnum,"
           + "     stainherit AS inherited,"
           + "     stanullfrac AS null_frac,"
           + "     stawidth AS avg_width,"
@@ -894,8 +901,11 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
    */
   @Test
   public void sharedRelOidIsFreeInEveryDb() throws Exception {
-    recreateWithYsqlVersion(YsqlSnapshotVersion.PG15_12);
+    recreateWithYsqlVersion(YsqlSnapshotVersion.OLDEST);
     createDbConnections();
+    // The old snapshot has no yb_system, so the bootstrap's CREATE DATABASE runs here. Let it
+    // finish before this test's CREATE DATABASE and the migrations.
+    waitForListenNotifyBootstrap();
     String dbName = SHARED_ENTITY_PREFIX + "ahead_db";
     try (Connection conn = template1Cb.connect(); Statement stmt = conn.createStatement()) {
       stmt.execute("CREATE DATABASE " + dbName);
@@ -941,6 +951,52 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
             + " GROUP BY oid HAVING count(*) > 1 ORDER BY oid");
         assertRows("Duplicate OIDs in " + db, Collections.emptyList(), duplicates);
       }
+    }
+  }
+
+  /**
+   * V116 updates citext from upstream 1.8, which has no lsm operator class, to 1.8-yb-1.0. Without
+   * that class, the type cache resolves citext to lsm text_ops, so sorting and DISTINCT compare
+   * case-sensitively.
+   */
+  @Test
+  public void citextMigrationAddsLsmOpclass() throws Exception {
+    recreateWithYsqlVersion(YsqlSnapshotVersion.OLDEST);
+    createDbConnections();
+    waitForListenNotifyBootstrap();
+    String dbName = SHARED_ENTITY_PREFIX + "citext_db";
+    try (Connection conn = template1Cb.connect(); Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE DATABASE " + dbName);
+    }
+    String distinctSql = "SELECT count(DISTINCT x)::int FROM unnest('{b,A,a,B}'::citext[]) x";
+    String lsmOpclassSql = "SELECT c.opcname FROM pg_opclass c JOIN pg_am a ON a.oid = c.opcmethod"
+        + " WHERE a.amname = 'lsm' AND c.opcintype = 'citext'::regtype AND c.opcdefault";
+
+    // Upstream 1.8 cannot be installed, so turn 1.8-yb-1.0 into it.
+    try (Connection conn = getConnectionBuilder().withDatabase(dbName).connect();
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE EXTENSION citext");
+      stmt.execute("ALTER EXTENSION citext DROP OPERATOR CLASS citext_ops USING lsm");
+      stmt.execute("ALTER EXTENSION citext DROP OPERATOR FAMILY citext_ops USING lsm");
+      stmt.execute("DROP OPERATOR FAMILY citext_ops USING lsm");
+      setSystemRelsModificationGuc(stmt, true);
+      setAllowNonDdlTxnsGuc(stmt, true);
+      stmt.execute("UPDATE pg_extension SET extversion = '1.8' WHERE extname = 'citext'");
+    }
+    try (Connection conn = getConnectionBuilder().withDatabase(dbName).connect();
+         Statement stmt = conn.createStatement()) {
+      assertNoRows(stmt, lsmOpclassSql);
+      assertQuery(stmt, distinctSql, new Row(4));
+    }
+
+    runMigrations(false /* useSingleConnection */);
+
+    try (Connection conn = getConnectionBuilder().withDatabase(dbName).connect();
+         Statement stmt = conn.createStatement()) {
+      assertQuery(stmt, "SELECT extversion FROM pg_extension WHERE extname = 'citext'",
+          new Row("1.8-yb-1.0"));
+      assertQuery(stmt, lsmOpclassSql, new Row("citext_ops"));
+      assertQuery(stmt, distinctSql, new Row(2));
     }
   }
 
@@ -1088,8 +1144,10 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
   @SkipOnTSAN
   @Test
   public void upgradeIsIdempotent() throws Exception {
-    recreateWithYsqlVersion(YsqlSnapshotVersion.PG15_12);
+    recreateWithYsqlVersion(YsqlSnapshotVersion.OLDEST);
     createDbConnections();
+    // yb_system must be in both compared snapshots.
+    waitForListenNotifyBootstrap();
 
     upgradeCheckingIdempotency(false /* useSingleConnection */);
   }
@@ -1109,8 +1167,11 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
     LOG.info("ysql_enable_auto_analyze has value {}", value);
     boolean auto_analyze_enabled = value.equals("true");
 
-    recreateWithYsqlVersion(YsqlSnapshotVersion.PG15_12);
+    recreateWithYsqlVersion(YsqlSnapshotVersion.OLDEST);
     createDbConnections();
+    // yb_system must be in both compared snapshots, and the bootstrap's backend must not be counted
+    // as an upgrade connection.
+    waitForListenNotifyBootstrap();
 
     // Ensures there's never more that one connection opened by an upgrade.
     CatchingThread connCounter = new CatchingThread("Connection counter", () -> {
@@ -1176,8 +1237,11 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
       preSnapshotTemplate1 = takeSysCatalogSnapshot(stmt);
     }
 
-    recreateWithYsqlVersion(YsqlSnapshotVersion.PG15_12);
+    recreateWithYsqlVersion(YsqlSnapshotVersion.OLDEST);
     createDbConnections();
+
+    // yb_system must be in every snapshot compared.
+    waitForListenNotifyBootstrap();
 
     boolean snapshot_has_pg_yb_tablegroup = false;
 
@@ -1549,7 +1613,7 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
           .map(r -> bootstrapRelation ? excluded(r, "relfrozenxid") : r)
           .map(r -> bootstrapRelation ? excluded(r, "relminmxid") : r)
           .map(r -> (replaceSysGeneratedOid && r.getColumnName(0).equals("oid") &&
-              isSysGeneratedOid(r.getLong(0)) ? replaced(r, r.getLong(0), PLACEHOLDER_OID) : r))
+              isSysGeneratedOid(r.getLong(0)) ? replaced(r, r.getLong(0), PLACEHOLDER_SYS_OID) : r))
           .collect(Collectors.toList());
     };
 
@@ -1577,7 +1641,7 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
             return r;
           })
           .map(r -> (replaceSysGeneratedOid && r.getColumnName(0).equals("oid") &
-              isSysGeneratedOid(r.getLong(0)) ? replaced(r, r.getLong(0), PLACEHOLDER_OID) : r))
+              isSysGeneratedOid(r.getLong(0)) ? replaced(r, r.getLong(0), PLACEHOLDER_SYS_OID) : r))
           .collect(Collectors.toList());
     };
 
@@ -2064,6 +2128,8 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
           .collect(Collectors.toMap((r) -> r.getLong(0), (r) -> r.getString(1)));
       Map<Long, String> pgOpfamilyNameByOidMap = snapshot.catalog.get("pg_opfamily").stream()
           .collect(Collectors.toMap((r) -> r.getLong(0), (r) -> r.getString(2)));
+      Map<Long, String> pgAuthidNameByOidMap = snapshot.catalog.get("pg_authid").stream()
+          .collect(Collectors.toMap((r) -> r.getLong(0), (r) -> r.getString(1)));
 
       Map<Long, Map<Long, String>> entityNamesMap = snapshot.catalog.get("pg_class").stream()
           .filter((classRow) -> classRow.getBoolean(SysCatalogSnapshot.RELHASOIDS_COL_IDX))
@@ -2085,6 +2151,10 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
                               return String.format("pg_cast for %s->%s",
                                   pgTypeNameByOidMap.get(r.getLong(1)),
                                   pgTypeNameByOidMap.get(r.getLong(2)));
+                            case "pg_auth_members":
+                              return String.format("%s member of %s",
+                                  pgAuthidNameByOidMap.get(r.getLong(2)),
+                                  pgAuthidNameByOidMap.get(r.getLong(1)));
                             case "pg_opclass":
                             case "pg_opfamily":
                               return r.getString(2);
@@ -2098,13 +2168,22 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
       snapshot.catalog.forEach((tableName, rows) -> {
         simplifiedCatalog.put(tableName, copyWithResolvedOids(tableName, rows, entityNamesMap));
       });
-      // Replace auto-generated OIDs with placeholders.
+      // Replace auto-generated OIDs with placeholders so that comparison is
+      // not sensitive to the exact OID values.
       simplifiedCatalog.forEach((tableName, rows) -> {
         if (pgClassByNameMap.get(tableName).getBoolean(SysCatalogSnapshot.RELHASOIDS_COL_IDX)) {
           LOG.info("Processing table: {}", tableName);
-          rows.stream()
-              .filter((r) -> isSysGeneratedOid(r.getLong(0)))
-              .forEach((r) -> r.elems.set(0, PLACEHOLDER_OID));
+          rows.forEach((r) -> {
+            long oid = r.getLong(0);
+            // yb_system is a system database but gets a normal OID on
+            // upgraded clusters where the bg task creates it at runtime.
+            boolean isSystemOid = isSysGeneratedOid(oid)
+                || (tableName.equals("pg_database") && "yb_system".equals(r.getString(1)));
+            if (isSystemOid)
+              r.elems.set(0, PLACEHOLDER_SYS_OID);
+            else if (oid >= FIRST_NORMAL_OID)
+              r.elems.set(0, PLACEHOLDER_NORMAL_OID);
+          });
           Collections.sort(rows);
         }
       });
@@ -2364,7 +2443,7 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
         break;
       case "pg_constraint":
         replace.accept(2 /* connamespace */, entityNamesMap.get(pgNamespaceOid));
-        replace.accept(8 /* contypid */, entityNamesMap.get(pgTypeOid));
+        replace.accept(9 /* contypid */, entityNamesMap.get(pgTypeOid));
         break;
       case "pg_language":
         replace.accept(5 /* lanplcallfoid */, entityNamesMap.get(pgProcOid));

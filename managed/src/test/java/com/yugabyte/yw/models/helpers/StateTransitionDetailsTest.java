@@ -3,11 +3,15 @@
 package com.yugabyte.yw.models.helpers;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.yugabyte.yw.common.DeltaEvaluator;
 import com.yugabyte.yw.common.DeltaEvaluator.DeltaRetainLatest;
+import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
@@ -22,8 +26,42 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.junit.Test;
+import play.libs.Json;
 
 public class StateTransitionDetailsTest {
+
+  @Test
+  public void toStringLeavesOutTheDelta() {
+    JsonNode delta =
+        DeltaEvaluator.buildDeltaJsonTree(
+            Json.newObject(), Json.newObject().put("ycql_ldap_bind_passwd", "ycql-ldap-secret"));
+    String text = new StateTransitionDetails(true, delta).toString();
+    assertFalse(text, text.contains("ycql-ldap-secret"));
+    assertTrue(text, text.contains("rollbackSafe=true"));
+  }
+
+  @Test
+  public void checkpointFromOlderBuildHasNoRollbackSupportedMarker() {
+    StateTransitionDetails details =
+        Json.fromJson(
+            Json.parse("{\"rollbackSafe\": true, \"delta\": {}}"), StateTransitionDetails.class);
+    assertNull(details.getRollbackSupported());
+    assertThrows(PlatformServiceException.class, details::requireRollbackSupported);
+  }
+
+  @Test
+  public void requireRollbackSupportedAcceptsOnlyAMarkedCheckpoint() {
+    JsonNode delta = Json.newObject();
+    assertThrows(
+        PlatformServiceException.class,
+        new StateTransitionDetails(true, delta, false)::requireRollbackSupported);
+    new StateTransitionDetails(true, delta, true).requireRollbackSupported();
+    StateTransitionDetails roundTrip =
+        Json.fromJson(
+            Json.toJson(new StateTransitionDetails(true, delta, true)),
+            StateTransitionDetails.class);
+    assertEquals(Boolean.TRUE, roundTrip.getRollbackSupported());
+  }
 
   @Test
   public void applyBeforeToPreservesCurrentYbcFields() {

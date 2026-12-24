@@ -748,8 +748,8 @@ templates:
     name: Health check not running
     description: No health check of the universe has completed for several health check intervals,
       so the alerts based on health check results can't fire for it
-    queryTemplate: (time() - ybp_health_check_last_completed_time{universe_uuid="__universeUuid__"})
-      / scalar(clamp_min(max(ybp_health_check_interval), 300))
+    queryTemplate: (time() - ybp_health_check_last_completed_time_sec{universe_uuid="__universeUuid__"})
+      / scalar(clamp_min(max(ybp_health_check_interval_sec), 300))
       {{ query_condition }} {{ query_threshold }}
     createForNewCustomer: true
     defaultThresholdMap:
@@ -769,8 +769,8 @@ templates:
     name: YBA scheduler not running
     description: A YBA scheduler has not completed a run for several of its intervals, so the
       background job it runs is stalled
-    queryTemplate: (time() - ybp_scheduler_last_ok_time)
-      / on (scheduler_name) clamp_min(ybp_scheduler_interval, 300)
+    queryTemplate: (time() - ybp_scheduler_last_ok_time_sec)
+      / on (scheduler_name) clamp_min(ybp_scheduler_interval_sec, 300)
       {{ query_condition }} {{ query_threshold }}
     createForNewCustomer: true
     defaultThresholdMap:
@@ -1551,6 +1551,59 @@ templates:
       summary: >-
         {{ $value | printf "%.0f" }} tablet(s) remain under-replicated
         for more than {{ $labels.threshold }} seconds in universe '{{ $labels.source_name }}'
+
+  TSERVER_FOLLOWER_LAG:
+    name: TServer follower lag growing
+    description: Follower lag of TServer tablet(s) grows at close to clock rate, so the
+      followers get no updates from their leaders
+    queryTemplate: max by (universe_uuid) (deriv(follower_lag_ms{export_type="tserver_export",
+      universe_uuid="__universeUuid__"}[5m]) / 10) {{ query_condition }} {{ query_threshold }}
+    createForNewCustomer: true
+    defaultDurationSec: 300
+    defaultThresholdMap:
+      SEVERE:
+        threshold: 90.0
+    targetType: UNIVERSE
+    defaultThresholdCondition: GREATER_THAN
+    defaultThresholdUnit: PERCENT
+    thresholdMaxValue: 100.0
+    thresholdUnitName: '%'
+    labels:
+      affected_node_names: >-
+        {{ range $index, $element := query "max by (universe_uuid, node_name)
+        (deriv(follower_lag_ms{export_type='tserver_export',
+        universe_uuid='{{ $labels.universe_uuid }}'}[5m]) / 10)
+        {{ query_condition }} {{ query_threshold }}" }}{{if $index}},{{end}}{{
+        $element.Labels.node_name }}{{ end }}
+    # The table list is in the summary, not in a label: labels are the alert identity, and a
+    # change in the list would restart the pending duration. Keep customMessage in sync with
+    # the summary; it replaces only the table query with sample tables.
+    testAlertSettings:
+      customMessage: >-
+        Follower lag of TServer tablet(s) in universe '{{ $labels.source_name }}'
+        grows at {{ $value | printf "%.0f" }}% of clock rate, so these followers get
+        no updates from their leaders.
+
+        Affected nodes: {{ $labels.affected_node_names }}
+
+        Top lagging tables: db1.table1,db1.table2
+    annotations:
+      summary: >-
+        Follower lag of TServer tablet(s) in universe '{{ $labels.source_name }}'
+        grows at {{ $value | printf "%.0f" }}% of clock rate, so these followers get
+        no updates from their leaders.
+
+        Affected nodes: {{ $labels.affected_node_names }}
+
+        Top lagging tables: {{ range $index, $element := query "sort_desc(topk(5,
+        max by (universe_uuid, namespace_name, table_name)
+        (follower_lag_ms{export_type='tserver_export',
+        universe_uuid='{{ $labels.universe_uuid }}'})
+        and max by (universe_uuid, namespace_name, table_name)
+        (deriv(follower_lag_ms{export_type='tserver_export',
+        universe_uuid='{{ $labels.universe_uuid }}'}[5m]) / 10)
+        {{ query_condition }} {{ query_threshold }}))" }}{{if $index}},{{end}}{{
+        $element.Labels.namespace_name }}.{{ $element.Labels.table_name }}{{ end }}
 
   UNIVERSE_METRIC_COLLECTION_FAILURE:
     name: Metric Collection Failure

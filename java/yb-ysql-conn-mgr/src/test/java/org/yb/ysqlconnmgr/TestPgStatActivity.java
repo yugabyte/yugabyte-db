@@ -108,6 +108,57 @@ public class TestPgStatActivity extends BaseYsqlConnMgr {
         return connections;
     }
 
+    /*
+     * Connection manager backends serve client sessions, so like ordinary backends and
+     * walsenders they get per-backend I/O and WAL statistics. Uses the default auth passthrough
+     * mode, which keeps control backends alive.
+     */
+    @Test
+    public void testPerBackendStats() throws Exception {
+        final List<String> connMgrBackendTypes = Arrays.asList(
+            "yb-conn-mgr worker connection", "yb-conn-mgr walsender",
+            "yb-conn-mgr control connection");
+
+        try (Connection client = getConnectionBuilder()
+                 .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+                 .withUser("yugabyte")
+                 .withPassword("yugabyte")
+                 .connect();
+             Connection replication = getConnectionBuilder()
+                 .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+                 .withUser("yugabyte")
+                 .withPassword("yugabyte")
+                 .replicationConnect();
+             Connection direct = getConnectionBuilder()
+                 .withConnectionEndpoint(ConnectionEndpoint.POSTGRES)
+                 .withUser("yugabyte")
+                 .withPassword("yugabyte")
+                 .connect()) {
+            client.createStatement().execute("SELECT 1");
+            replication.createStatement().execute("IDENTIFY_SYSTEM");
+
+            Map<String, Integer> seen = new HashMap<>();
+            ResultSet rs = direct.createStatement().executeQuery(
+                "SELECT a.backend_type, a.pid, " +
+                "(SELECT count(*) FROM pg_stat_get_backend_io(a.pid)) AS io_rows, " +
+                "(SELECT wal_records FROM pg_stat_get_backend_wal(a.pid)) AS wal_records " +
+                "FROM pg_stat_activity a WHERE a.backend_type LIKE 'yb-conn-mgr%'");
+            while (rs.next()) {
+                String backendType = rs.getString("backend_type");
+                String context = backendType + " pid " + rs.getInt("pid");
+                assertTrue(context + " should have per-backend I/O stats",
+                    rs.getLong("io_rows") > 0);
+                assertNotNull(context + " should have per-backend WAL stats",
+                    rs.getObject("wal_records"));
+                seen.merge(backendType, 1, Integer::sum);
+            }
+            LOG.info("Connection manager backends checked: {}", seen);
+            for (String backendType : connMgrBackendTypes) {
+                assertTrue("expected a " + backendType + " backend", seen.containsKey(backendType));
+            }
+        }
+    }
+
     @Test
     public void testPgStatActivityAuthBackend() throws Exception {
         restartClusterWithFlags(Collections.emptyMap(), createTserverFlags(false, true));
@@ -203,6 +254,33 @@ public class TestPgStatActivity extends BaseYsqlConnMgr {
         }
     }
 
+    private void assertInetServerAddrPort(Connection conn, InetSocketAddress expected)
+            throws Exception {
+        ResultSet rs = conn.createStatement().executeQuery(
+            "SELECT host(inet_server_addr()), inet_server_port()");
+        assertTrue(rs.next());
+        String serverAddr = rs.getString(1);
+        assertNotNull("inet_server_addr() should be populated", serverAddr);
+        int serverPort = rs.getInt(2);
+        LOG.info("inet_server_addr()={} inet_server_port()={}", serverAddr, serverPort);
+        assertEquals("inet_server_addr():inet_server_port() should match Ysql Conn Mgr",
+            expected, new InetSocketAddress(serverAddr, serverPort));
+    }
+
+    // Verifies that inet_server_addr() and inet_server_port() return the
+    // Ysql Conn Mgr address the logical client connected to, not the address
+    // of the socket between Ysql Conn Mgr and the backend.
+    @Test
+    public void testInetServerAddrPort() throws Exception {
+        final int tserverIndex = 0;
+        InetSocketAddress ysqlConnMgrAddr =
+            miniCluster.getYsqlConnMgrContactPoints().get(tserverIndex);
+
+        try (Connection conn = connectViaConnMgr(tserverIndex)) {
+            assertInetServerAddrPort(conn, ysqlConnMgrAddr);
+        }
+    }
+
     private static final String SAVED_DEFAULT_WARNING = "ysql_conn_mgr_saved_default already set";
     private static final String LOG_MARKER = "TestPgStatActivity log marker";
 
@@ -278,6 +356,9 @@ public class TestPgStatActivity extends BaseYsqlConnMgr {
                 "SET yb_ycm_internal_client_addr = ''",
                 "SET yb_ycm_internal_client_port = -1",
                 "RESET yb_ycm_internal_client_addr",
+                "SET yb_ycm_internal_server_addr = '192.0.2.1'",
+                "SET yb_ycm_internal_server_port = 4242",
+                "SET yb_ycm_internal_server_addr = ''",
             };
             for (String stmt : statements) {
                 try {
@@ -291,6 +372,7 @@ public class TestPgStatActivity extends BaseYsqlConnMgr {
             // RESET ALL succeeds but must leave them alone.
             conn.createStatement().execute("RESET ALL");
             assertInetClientAddrPort(conn, client);
+            assertInetServerAddrPort(conn, ysqlConnMgrAddr);
         }
     }
 

@@ -13,14 +13,13 @@
 
 #include "yb/client/request_id_allocator.h"
 
-#include <algorithm>
 #include <mutex>
 #include <set>
 #include <vector>
 
 #include "yb/client/atomic_request_id_allocator.h"
 
-#include "yb/util/cgroups.h"
+#include "yb/util/cpu_sharded.h"
 #include "yb/util/flag_validators.h"
 #include "yb/util/flags.h"
 #include "yb/util/locks.h"
@@ -52,10 +51,7 @@ namespace {
 // beyond that, so an eighth of the CPUs leaves margin for the clients whose threads outnumber
 // them. The cap bounds the per client state that the server keeps for the shards.
 size_t NumRequestIdShards() {
-  if (FLAGS_client_request_id_shards) {
-    return FLAGS_client_request_id_shards;
-  }
-  return std::clamp<size_t>(NumEffectiveCPUs() / 8, 1, 64);
+  return NumCpuShards(FLAGS_client_request_id_shards);
 }
 
 // The allocator that the others replace: a set of the running ids under a spinlock.

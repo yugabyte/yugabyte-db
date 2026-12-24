@@ -12,7 +12,7 @@
 \set explain 'EXPLAIN (costs off)'
 -- Always choose index scan.
 SET enable_seqscan = off;
-SET yb_test_ybgin_disable_cost_factor = 0.5;
+SET yb_test_ybgin_unsupported_disabled_nodes = 0;
 -- Set jsonbs to have jsonb_ops index, not jsonb_path_ops index.
 DROP INDEX jsonbs_j_idx;
 CREATE INDEX ON jsonbs USING ybgin (j);
@@ -308,19 +308,18 @@ $$ AS query \gset
 \set _echo_run_query :ECHO
 \set ECHO none
 EXPLAIN (costs off) SELECT * FROM vectors WHERE v @@ 'a' INTERSECT SELECT * FROM vectors WHERE v @@ 'bb';
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
+                           QUERY PLAN                            
+-----------------------------------------------------------------
  SetOp Intersect
    ->  Sort
-         Sort Key: "*SELECT* 1".i, "*SELECT* 1".v
-         ->  Append
-               ->  Subquery Scan on "*SELECT* 1"
-                     ->  Index Scan using vectors_v_idx on vectors
-                           Index Cond: (v @@ '''a'''::tsquery)
-               ->  Subquery Scan on "*SELECT* 2"
-                     ->  Index Scan using vectors_v_idx on vectors vectors_1
-                           Index Cond: (v @@ '''bb'''::tsquery)
-(10 rows)
+         Sort Key: vectors.i, vectors.v
+         ->  Index Scan using vectors_v_idx on vectors
+               Index Cond: (v @@ '''a'''::tsquery)
+   ->  Sort
+         Sort Key: vectors_1.i, vectors_1.v
+         ->  Index Scan using vectors_v_idx on vectors vectors_1
+               Index Cond: (v @@ '''bb'''::tsquery)
+(9 rows)
 
 SELECT * FROM vectors WHERE v @@ 'a' INTERSECT SELECT * FROM vectors WHERE v @@ 'bb';
  i |                  v                   
@@ -360,8 +359,9 @@ EXPLAIN (costs off) SELECT * FROM vectors WHERE v @@ 'a' or v @@ 'c';
                                QUERY PLAN                               
 ------------------------------------------------------------------------
  Seq Scan on vectors
+   Disabled: true
    Storage Filter: ((v @@ '''a'''::tsquery) OR (v @@ '''c'''::tsquery))
-(2 rows)
+(3 rows)
 
 SELECT * FROM vectors WHERE v @@ 'a' or v @@ 'c';
  i |                  v                   
@@ -382,14 +382,17 @@ EXPLAIN (costs off) SELECT * FROM vectors WHERE v @@ 'a' UNION SELECT * FROM vec
                               QUERY PLAN                               
 -----------------------------------------------------------------------
  Unique
-   ->  Sort
+   ->  Merge Append
          Sort Key: vectors.i, vectors.v
-         ->  Append
+         ->  Sort
+               Sort Key: vectors.i, vectors.v
                ->  Index Scan using vectors_v_idx on vectors
                      Index Cond: (v @@ '''a'''::tsquery)
+         ->  Sort
+               Sort Key: vectors_1.i, vectors_1.v
                ->  Index Scan using vectors_v_idx on vectors vectors_1
                      Index Cond: (v @@ '''c'''::tsquery)
-(8 rows)
+(11 rows)
 
 SELECT * FROM vectors WHERE v @@ 'a' UNION SELECT * FROM vectors WHERE v @@ 'c';
  i |                  v                   
@@ -475,18 +478,28 @@ CREATE INDEX NONCONCURRENTLY ON manyarrays USING ybgin (f);
 -- ASC
 CREATE INDEX idx_hash ON jsonbs USING ybgin (j ASC);
 ERROR:  access method "ybgin" does not support ASC/DESC/HASH options
+LINE 1: CREATE INDEX idx_hash ON jsonbs USING ybgin (j ASC);
+                                                     ^
 -- DESC
 CREATE INDEX idx_hash ON jsonbs USING ybgin (j DESC);
 ERROR:  access method "ybgin" does not support ASC/DESC/HASH options
+LINE 1: CREATE INDEX idx_hash ON jsonbs USING ybgin (j DESC);
+                                                     ^
 -- HASH
 CREATE INDEX idx_hash ON jsonbs USING ybgin (j HASH);
 ERROR:  access method "ybgin" does not support ASC/DESC/HASH options
+LINE 1: CREATE INDEX idx_hash ON jsonbs USING ybgin (j HASH);
+                                                     ^
 -- NULLS FIRST
 CREATE INDEX idx_hash ON jsonbs USING ybgin (j NULLS FIRST);
 ERROR:  access method "ybgin" does not support NULLS FIRST/LAST options
+LINE 1: CREATE INDEX idx_hash ON jsonbs USING ybgin (j NULLS FIRST);
+                                                     ^
 -- NULLS LAST
 CREATE INDEX idx_hash ON jsonbs USING ybgin (j NULLS LAST);
 ERROR:  access method "ybgin" does not support NULLS FIRST/LAST options
+LINE 1: CREATE INDEX idx_hash ON jsonbs USING ybgin (j NULLS LAST);
+                                                     ^
 --
 -- Colocation
 --
@@ -551,3 +564,72 @@ SELECT * FROM altercoltab WHERE a && '{1}';
 
 -- Cleanup
 DROP TABLE altercoltab;
+--
+-- Join on a ybgin-indexed column (GH#33922).  A batched nested loop join turns
+-- the join clause into a ScalarArrayOpExpr, which ybgin cannot execute, so the
+-- hinted query must fall back to an unbatched ybgin index scan.  The arrays are
+-- non-empty: that scan still fails on an outer '{}' (GH#12322).
+--
+CREATE TABLE ybgin_selfjoin (k int PRIMARY KEY, v int[]);
+CREATE INDEX NONCONCURRENTLY ON ybgin_selfjoin USING ybgin (v);
+INSERT INTO ybgin_selfjoin VALUES (1, '{1,2}'), (2, '{1,2}'), (3, '{3}'), (4, '{1}');
+SET enable_memoize = off;
+EXPLAIN (COSTS OFF) /*+ Leading((p c)) YbBatchedNL(p c) */ SELECT p.k, c.k FROM ybgin_selfjoin p JOIN ybgin_selfjoin c ON c.v = p.v ORDER BY p.k, c.k;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Sort
+   Sort Key: p.k, c.k
+   ->  Nested Loop
+         Disabled: true
+         ->  Seq Scan on ybgin_selfjoin p
+               Disabled: true
+         ->  Index Scan using ybgin_selfjoin_v_idx on ybgin_selfjoin c
+               Index Cond: (v = p.v)
+(8 rows)
+
+/*+ Leading((p c)) YbBatchedNL(p c) */ SELECT p.k, c.k FROM ybgin_selfjoin p JOIN ybgin_selfjoin c ON c.v = p.v ORDER BY p.k, c.k;
+ k | k 
+---+---
+ 1 | 1
+ 1 | 2
+ 2 | 1
+ 2 | 2
+ 3 | 3
+ 4 | 4
+(6 rows)
+
+RESET enable_memoize;
+DROP TABLE ybgin_selfjoin;
+--
+-- Prefix match on a non-C collation
+--
+-- Setup
+CREATE DATABASE ybgin_en_us_db LOCALE "en_US.UTF-8" TEMPLATE template0;
+\c ybgin_en_us_db
+CREATE TABLE vectors (i serial PRIMARY KEY, v tsvector);
+CREATE INDEX ON vectors USING ybgin (v);
+INSERT INTO vectors (v) VALUES
+    ('c-c'),
+    ('c-d'),
+    ('c-zz');
+-- Test the scan fails because yb_make_greater_string does not give a reliable
+-- upper bound in a non-C collation.  Otherwise, it would miss 'c-zz': en_US
+-- ignores "-" at the first comparison level, so 'c-zz' sorts after the greater
+-- string for 'c-'.
+SELECT $$
+:P /*+IndexScan(vectors)*/ SELECT v FROM vectors WHERE v @@ '''c-'':*' ORDER BY i;
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) /*+IndexScan(vectors)*/ SELECT v FROM vectors WHERE v @@ '''c-'':*' ORDER BY i;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Sort
+   Sort Key: i
+   ->  Index Scan using vectors_v_idx on vectors
+         Index Cond: (v @@ '''c-'':*'::tsquery)
+(4 rows)
+
+/*+IndexScan(vectors)*/ SELECT v FROM vectors WHERE v @@ '''c-'':*' ORDER BY i;
+ERROR:  cannot handle ybgin scans with prefix on non-C collation 100

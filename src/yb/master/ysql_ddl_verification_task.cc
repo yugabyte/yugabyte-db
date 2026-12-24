@@ -33,6 +33,7 @@
 #include "yb/tablet/tablet.h"
 #include "yb/tserver/tserver_service.pb.h"
 
+#include "yb/util/flag_validators.h"
 #include "yb/util/flags.h"
 #include "yb/util/logging.h"
 #include "yb/util/monotime.h"
@@ -56,6 +57,9 @@ DEFINE_test_flag(bool, ysql_ddl_fail_transaction_status_poll, false,
     "If true, fails the transaction status poll with an error instead of polling the transaction "
     "coordinator.");
 
+DEFINE_test_flag(bool, cdcsdk_fail_publication_ddl_catalog_check, false,
+    "If true, the publication DDL poller's catalog check fails without reading the catalog.");
+
 DEFINE_test_flag(bool, yb_test_table_rewrite_keep_old_table, false,
     "Used together with the PG GUC yb_test_table_rewrite_keep_old_table in "
     "some unit tests where we want to test schema version mismatch error on "
@@ -65,6 +69,12 @@ DEFINE_test_flag(bool, yb_test_table_rewrite_keep_old_table, false,
 DEFINE_RUNTIME_int32(ddl_requester_liveness_check_interval_secs, 10,
     "Interval in seconds between liveness checks for a background DDL operation's initiating "
     "transaction. If the transaction is detected as aborted, the background operation is stopped.");
+
+DEFINE_RUNTIME_int32(cdcsdk_publication_ddl_catalog_check_retry_interval_ms, 10000,
+    "Interval in milliseconds between retries of a failed catalog check by the publication DDL "
+    "poller. The poller reads the catalog to find whether a publication DDL committed.");
+DEFINE_validator(cdcsdk_publication_ddl_catalog_check_retry_interval_ms,
+    FLAG_GT_VALUE_VALIDATOR(0));
 
 using std::string;
 using std::vector;
@@ -760,17 +770,14 @@ void NamespaceVerificationTask::CreateAndStartTask(
 }
 
 Status NamespaceVerificationTask::FirstStep() {
-  // Schedule verify transaction with some delay.
-  this->ScheduleNextStepWithDelay([this] {
-    return VerifyTransaction();
-  }, "VerifyTransaction", MonoDelta::FromMilliseconds(FLAGS_ysql_transaction_bg_task_wait_ms));
+  TransactionPending();
   return Status::OK();
 }
 
 void NamespaceVerificationTask::TransactionPending() {
-  this->ScheduleNextStep([this] {
+  this->ScheduleNextStepWithDelay([this] {
     return VerifyTransaction();
-  }, "VerifyTransaction");
+  }, "VerifyTransaction", MonoDelta::FromMilliseconds(FLAGS_ysql_transaction_bg_task_wait_ms));
 }
 
 void NamespaceVerificationTask::FinishPollTransaction(bool /*aborted*/) {
@@ -855,17 +862,14 @@ void TableSchemaVerificationTask::CreateAndStartTask(
 }
 
 Status TableSchemaVerificationTask::FirstStep() {
-  // Schedule verify transaction with some delay.
-  this->ScheduleNextStepWithDelay([this] {
-    return VerifyTransaction();
-  }, "VerifyTransaction", MonoDelta::FromMilliseconds(FLAGS_ysql_transaction_bg_task_wait_ms));
+  TransactionPending();
   return Status::OK();
 }
 
 void TableSchemaVerificationTask::TransactionPending() {
-  this->ScheduleNextStep([this] {
+  this->ScheduleNextStepWithDelay([this] {
     return VerifyTransaction();
-  }, "VerifyTransaction");
+  }, "VerifyTransaction", MonoDelta::FromMilliseconds(FLAGS_ysql_transaction_bg_task_wait_ms));
 }
 
 Status TableSchemaVerificationTask::ValidateRunnable() {
@@ -939,6 +943,158 @@ void TableSchemaVerificationTask::TaskCompleted(const Status& status) {
 
 void TableSchemaVerificationTask::PerformAbort() {
   MultiStepTableTaskBase::PerformAbort();
+  Shutdown();
+}
+
+// --- PublicationVerificationTask ---
+
+PublicationVerificationTask::PublicationVerificationTask(
+    CatalogManager& catalog_manager, std::shared_ptr<CdcsdkPublicationDdlStateInfo> ddl_state,
+    const TransactionMetadata& transaction, std::function<void(Result<bool>)> complete_callback,
+    SysCatalogTable* sys_catalog, std::shared_future<client::YBClient*> client_future,
+    rpc::Messenger& messenger, const LeaderEpoch& epoch)
+    : MultiStepCatalogEntityTask(
+          catalog_manager.GetValidateEpochFunc(), *catalog_manager.AsyncTaskPool(), messenger,
+          *ddl_state, epoch),
+      // The status replies move the clock past the DDL's commit, which the pending cleanups of
+      // the dropped tables rely on.
+      PollTransactionStatusBase(
+          transaction, std::move(client_future), ddl_state->id(), MasterClock(catalog_manager)),
+      catalog_manager_(catalog_manager),
+      ddl_state_(std::move(ddl_state)),
+      sys_catalog_(*sys_catalog) {
+  completion_callback_ = [this,
+                          complete_callback = std::move(complete_callback)](const Status& status) {
+    if (!status.ok()) {
+      complete_callback(status);
+    } else {
+      complete_callback(committed_);
+    }
+  };
+}
+
+void PublicationVerificationTask::CreateAndStartTask(
+    CatalogManager& catalog_manager, std::shared_ptr<CdcsdkPublicationDdlStateInfo> ddl_state,
+    const TransactionMetadata& transaction, std::function<void(Result<bool>)> complete_callback,
+    SysCatalogTable* sys_catalog, std::shared_future<client::YBClient*> client_future,
+    rpc::Messenger& messenger, const LeaderEpoch& epoch) {
+  auto task = std::make_shared<PublicationVerificationTask>(
+      catalog_manager, std::move(ddl_state), transaction, std::move(complete_callback), sys_catalog,
+      std::move(client_future), messenger, epoch);
+  task->Start();
+}
+
+Status PublicationVerificationTask::FirstStep() {
+  TransactionPending();
+  return Status::OK();
+}
+
+void PublicationVerificationTask::TransactionPending() {
+  this->ScheduleNextStepWithDelay(
+      [this] { return VerifyTransaction(); }, "VerifyTransaction",
+      MonoDelta::FromMilliseconds(FLAGS_ysql_transaction_bg_task_wait_ms));
+}
+
+Status PublicationVerificationTask::ValidateRunnable() {
+  RETURN_NOT_OK(MultiStepCatalogEntityTask::ValidateRunnable());
+  // The tserver's commit/abort report may have resolved the record already.
+  const auto state = ddl_state_->LockForRead()->pb.state();
+  SCHECK(
+      !ddl_state_->deleted() && (state == SysCdcsdkPublicationDdlStateEntryPB::IN_PROGRESS ||
+                                 state == SysCdcsdkPublicationDdlStateEntryPB::AWAITING_COMMIT),
+      IllegalState, Format("Publication DDL $0 is already resolved", ddl_state_->id()));
+  return Status::OK();
+}
+
+void PublicationVerificationTask::FinishPollTransaction(bool /*aborted*/) {
+  ScheduleNextStep(
+      std::bind(&PublicationVerificationTask::CheckPublication, this), "CheckPublication");
+}
+
+Status PublicationVerificationTask::CheckPublication() {
+  const auto committed = ReadOutcomeFromCatalog();
+  if (!committed.ok()) {
+    // Ending the task would leave the record unresolved until the next leader change, since
+    // nothing else starts a poller. ValidateRunnable stops the retries once the record is resolved
+    // or the leader changes.
+    YB_LOG_EVERY_N_SECS(WARNING, 10) << "Catalog check of publication DDL " << ddl_state_->id()
+                                     << " failed, retrying: " << committed.status();
+    ScheduleNextStepWithDelay(
+        std::bind(&PublicationVerificationTask::CheckPublication, this), "CheckPublication",
+        MonoDelta::FromMilliseconds(FLAGS_cdcsdk_publication_ddl_catalog_check_retry_interval_ms));
+    return Status::OK();
+  }
+
+  committed_ = *committed;
+  LOG(INFO) << "The transaction of publication DDL " << ddl_state_->id() << " has finished, "
+            << (committed_ ? "committed" : "aborted") << " according to the catalog";
+  Complete();
+  return Status::OK();
+}
+
+Result<bool> PublicationVerificationTask::ReadOutcomeFromCatalog() {
+  SCHECK(
+      !FLAGS_TEST_cdcsdk_fail_publication_ddl_catalog_check, IllegalState,
+      "Injected failure of the publication DDL catalog check");
+  SysCdcsdkPublicationDdlStateEntryPB pb;
+  {
+    auto l = ddl_state_->LockForRead();
+    pb = l->pb;
+  }
+
+  // A finished transaction's status cannot tell an applied commit from an abort, so look for the
+  // DDL's effect in the catalog instead. The DDL is atomic: finding any one of its changes means
+  // all of them committed.
+  const auto database_oid = VERIFY_RESULT(GetPgsqlDatabaseOid(pb.namespace_id()));
+  const auto publications = VERIFY_RESULT(sys_catalog_.ReadPgPublicationInfo(database_oid));
+  const auto publication =
+      std::find_if(publications.begin(), publications.end(), [&pb](const auto& oid_and_info) {
+        return oid_and_info.second.pub_name == pb.publication_name();
+      });
+  if (publication == publications.end()) {
+    return false;
+  }
+  const PgOid publication_oid = publication->first;
+  // The RPC refuses a DDL with no tables to add or drop.
+  DCHECK(!pb.table_id_to_add().empty() || !pb.table_id_to_drop().empty());
+  auto publication_to_tables = VERIFY_RESULT(sys_catalog_.ReadPgPublicationRelInfo(database_oid));
+  std::vector<PgOid> publication_tables;
+  if (auto it = publication_to_tables.find(publication_oid); it != publication_to_tables.end()) {
+    publication_tables = std::move(it->second);
+  }
+  // Whether any of 'table_ids' is in the publication or out of it.
+  // The publication lists its tables by relation oid, which a table rewrite keeps, so compare the
+  // relation oids of the added and dropped tables.
+  const auto any_table = [this, &publication_tables](
+                             const auto& table_ids, bool should_be_member) -> Result<bool> {
+    for (const auto& table_id : table_ids) {
+      const auto table = catalog_manager_.GetTableInfo(table_id);
+      if (!table) {
+        continue;
+      }
+      const auto relation_oid = VERIFY_RESULT(table->GetPgTableOid());
+      const bool is_member =
+          std::ranges::find(publication_tables, relation_oid) != publication_tables.end();
+      if (is_member == should_be_member) {
+        return true;
+      }
+    }
+    return false;
+  };
+  // A committed DDL left its added tables in the publication and its dropped tables out of it.
+  if (VERIFY_RESULT(any_table(pb.table_id_to_add(), /* should_be_member= */ true))) {
+    return true;
+  }
+  return any_table(pb.table_id_to_drop(), /* should_be_member= */ false);
+}
+
+void PublicationVerificationTask::TaskCompleted(const Status& status) {
+  MultiStepCatalogEntityTask::TaskCompleted(status);
+  Shutdown();
+}
+
+void PublicationVerificationTask::PerformAbort() {
+  MultiStepCatalogEntityTask::PerformAbort();
   Shutdown();
 }
 

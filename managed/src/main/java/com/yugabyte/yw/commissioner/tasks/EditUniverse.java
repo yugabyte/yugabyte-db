@@ -40,6 +40,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
@@ -108,6 +109,7 @@ public class EditUniverse extends EditUniverseTaskBase {
     if (isFirstTry()) {
       configureTaskParams(universe, false /* moveMastersFirst */);
     }
+    createCheckUniverseKeyForAddedMasters(universe);
     createComprehensivePrecheckTasks(universe);
     if (universe.getUniverseDetails().getPrimaryCluster().isGeoPartitioned()
         && universe.getUniverseDetails().getPrimaryCluster().userIntent.enableYSQL) {
@@ -179,10 +181,24 @@ public class EditUniverse extends EditUniverseTaskBase {
                   Comparator.<Cluster, Integer>comparing(
                       c -> c.clusterType == ClusterType.PRIMARY ? -1 : c.index))
               .collect(Collectors.toList());
+      // A turn-off leaves the certs alone: extra names harm no client, and the next cert
+      // regeneration drops them.
+      Set<String> lbCertNodes =
+          getLoadBalancerCertNodes(taskParams(), ManagedLoadBalancerUtil::isEnabled);
       // Before VM creation and tserver restarts, so that a cloud permission error fails the edit
       // first. This creates the load balancers of new regions and reconciles the existing ones.
       for (Cluster cluster : clusters) {
         createEnsureManagedLoadBalancerTasks(cluster);
+      }
+      Predicate<String> isLbCertStale = isLoadBalancerCertStale();
+      // After ensure: it saves the addresses the certs carry.
+      if (!lbCertNodes.isEmpty()) {
+        // Rollback would restore the old names but not the certs on the nodes. Not the Once
+        // variant: this one may be skipped, and a later step must still add its own.
+        createMarkRollbackUnsafeTask()
+            .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse)
+            .setShouldRunPredicate(t -> lbCertNodes.stream().anyMatch(isLbCertStale));
+        createLoadBalancerCertCopyTasks(lbCertNodes, isLbCertStale);
       }
       // GCP proxies need 0.0.0.0 once the LB is on. A retry rechecks every node: the last attempt
       // may have saved the state and stopped mid-rebind.
@@ -198,7 +214,9 @@ public class EditUniverse extends EditUniverseTaskBase {
                           || lbState.getLoadBalancers().stream()
                               .noneMatch(lb -> lb.getClusterUuid().equals(c.uuid)))
               .map(c -> c.uuid)
-              .collect(Collectors.toSet()));
+              .collect(Collectors.toSet()),
+          lbCertNodes,
+          isLbCertStale);
       Set<NodeDetails> nodesToProvision =
           PlacementInfoUtil.getNodesToProvision(taskParams().nodeDetailsSet);
       if (!nodesToProvision.isEmpty()) {
@@ -236,6 +254,15 @@ public class EditUniverse extends EditUniverseTaskBase {
               u -> ManagedLoadBalancerUtil.clearTakenOverNames(u.getCluster(cluster.uuid)));
         }
       }
+      // No cluster may have ended the rollback-safe window: none changed nodes, placement,
+      // tablespaces or load balancers. The steps below, such as the orphaned load balancer
+      // deletes, still come after it.
+      createMarkRollbackUnsafeTaskOnce();
+      if (!placementPushQueued) {
+        // Every pushed placement is unchanged, so this only makes sure the masters have it.
+        createPlacementInfoTask(null /* additional blacklist */, taskParams().clusters)
+            .setSubTaskGroupType(SubTaskGroupType.WaitForDataMigration);
+      }
       if (deleteCapacityReservation) {
         createDeleteCapacityReservationTask();
       }
@@ -265,8 +292,13 @@ public class EditUniverse extends EditUniverseTaskBase {
       // mixed state.
       if (isUniverseFederationConfigured()) {
         for (Cluster cluster : taskParams().clusters) {
+          // The nodes this edit removes are gone from the universe by the time this runs.
           createConfigureCloudFederationTasks(
-              cluster.userIntent, taskParams().getNodesInCluster(cluster.uuid), true);
+              cluster.userIntent,
+              taskParams().getNodesInCluster(cluster.uuid).stream()
+                  .filter(n -> n.state != NodeDetails.NodeState.ToBeRemoved)
+                  .collect(Collectors.toList()),
+              true);
         }
       }
 
@@ -343,8 +375,7 @@ public class EditUniverse extends EditUniverseTaskBase {
         .anyMatch(
             c ->
                 prevState.getClusterByUuid(c.uuid) != null
-                    && ManagedLoadBalancerUtil.isTurnedOnOrOff(
-                        prevState.getClusterByUuid(c.uuid), c))) {
+                    && ManagedLoadBalancerUtil.isChanged(prevState.getClusterByUuid(c.uuid), c))) {
       return false;
     }
     try {

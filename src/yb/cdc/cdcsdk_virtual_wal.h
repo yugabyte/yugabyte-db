@@ -73,7 +73,10 @@ class CDCSDKVirtualWAL {
       const std::unordered_map<uint32_t, uint32_t>& new_oid_to_relfilenode, const HostPort hostport,
       const CoarseTimePoint deadline);
 
-  xrepl::StreamId GetStreamId();
+  xrepl::StreamId GetStreamId() const;
+
+  // Identifies this instance among all the VirtualWALs ever created for the stream, on any tserver.
+  const std::string& GetInstanceId() const;
 
   std::vector<TabletId> GetTabletIdsFromVirtualWAL();
 
@@ -274,6 +277,8 @@ class CDCSDKVirtualWAL {
 
   uint64_t vwal_session_id_;
 
+  const std::string instance_id_;
+
   std::string log_prefix_;
 
   std::unordered_set<TableId> publication_table_list_;
@@ -398,6 +403,10 @@ class CDCSDKVirtualWAL {
   // The table ID of pg_attribute catalog table for the database on which virtual WAL is polling.
   // Only populated when ysql_yb_enable_replication_slot_transactional_ddl is enabled.
   TableId pg_attribute_table_id_;
+
+  // The table ID of pg_namespace catalog table for the database on which virtual WAL is polling.
+  // Only populated when ysql_yb_enable_replication_slot_transactional_ddl is enabled.
+  TableId pg_namespace_table_id_;
 
   // The table ID of pg_publication_rel catalog table for the database on which virtual WAL is
   // polling.
