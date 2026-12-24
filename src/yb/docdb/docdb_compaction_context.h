@@ -194,6 +194,11 @@ class DocVectorMetadataIteratorProvider {
   // CreateVectorMetadataIterator(), so the iterator sees the records of the transactions which are
   // not running anymore.
   virtual HybridTime MinRunningHybridTime() const = 0;
+
+  // Whether a compaction must keep the table tombstone of the colocated table with
+  // table_key_prefix, written at hybrid_time, even with no older data left in the regular DB.
+  virtual bool ShouldKeepTableTombstone(
+      Slice table_key_prefix, HybridTime hybrid_time) const = 0;
 };
 
 struct CompactionHybridTimeConstraints {
