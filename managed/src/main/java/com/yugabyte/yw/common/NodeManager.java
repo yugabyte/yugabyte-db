@@ -670,8 +670,8 @@ public class NodeManager extends DevopsBase {
   /**
    * The name that createDnsManipulationTask points at the tservers of a provider with a hosted
    * zone: universeName.customerCode.hostedZoneName. Null for a dedicated master, or when YBA
-   * manages no DNS record for the node's provider. Not isTserver: a node being added back still
-   * has it false when its cert is signed, and the DNS record then takes its IP.
+   * manages no DNS record for the node's provider. Not isTserver: a node being added back still has
+   * it false when its cert is signed, and the DNS record then takes its IP.
    */
   private static String getUniverseDnsName(Universe universe, NodeDetails node, Provider provider) {
     UserIntent primaryIntent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
