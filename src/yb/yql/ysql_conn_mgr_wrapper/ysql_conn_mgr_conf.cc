@@ -260,10 +260,17 @@ Result<std::string> YsqlConnMgrConf::CreateYsqlConnMgrConfigAndGetPath() {
 
   if (!conf_) {
     RETURN_NOT_OK(UpdateConfigFromGFlags());
-    // TODO(#33129): Re-read on a runtime ysql_pg_conf_csv change so conn mgr picks it up.
-    if (FLAGS_ysql_conn_mgr_full_tls_handshake) {
-      DCHECK_EQ(conf_->pg_config_map.size(), 0);
-      RETURN_NOT_OK(UpdateConfigFromYsqlPgConf());
+  }
+  if (FLAGS_ysql_conn_mgr_full_tls_handshake) {
+    const Status status = UpdateConfigFromYsqlPgConf();
+    if (!status.ok()) {
+      if (conf_->pg_config_map.empty()) {
+        return status;
+      }
+      // PG rejects the whole file, e.g. for an unknown parameter, and keeps running on its old
+      // settings. Do the same, and continue with the reload that a conn mgr flag change or a
+      // certificate reload asked for.
+      LOG(WARNING) << "Keeping the previous ssl_* settings: " << status;
     }
   }
 
@@ -456,8 +463,10 @@ static const char* const kPgConfGucs[] = {
  * canonicalized - base units, "on"/"off", canonical enum names - or at PostgreSQL's default
  * where the file does not assign it.
  *
- * A file that does not parse, names an unknown parameter or holds an invalid value fails, as the
- * postmaster refuses to start.
+ * Errors follow a PostgreSQL reload: a file that does not parse or names an unknown parameter
+ * changes nothing, and an invalid value keeps that setting's previous value. Every conn mgr
+ * process start, a restart after a crash included, has no previous value and fails instead, as
+ * the postmaster refuses to start.
  */
 Status YsqlConnMgrConf::UpdateConfigFromYsqlPgConf() {
   std::vector<const char*> names(std::begin(kPgConfGucs), std::end(kPgConfGucs));
@@ -488,7 +497,15 @@ Status YsqlConnMgrConf::UpdateConfigFromYsqlPgConf() {
       const char* canonical = nullptr;
       YbgStatus resolve_status = YbgResolveGucValue(names[i], values[i], &canonical);
       if (YbgStatusIsError(resolve_status)) {
-        if (values[i] != nullptr) {
+        auto previous = conf_->pg_config_map.find(names[i]);
+        if (values[i] != nullptr && previous != conf_->pg_config_map.end()) {
+          // PG applies the other values in the file, so conn mgr must too, or the two endpoints
+          // would use different TLS settings.
+          LOG(WARNING) << "Invalid value '" << values[i] << "' for PostgreSQL setting "
+                       << names[i] << ", keeping '" << previous->second
+                       << "': " << YbgStatusGetMessage(resolve_status);
+          pg_conf[names[i]] = previous->second;
+        } else if (values[i] != nullptr) {
           read_status = STATUS_FORMAT(
               InvalidArgument, "Invalid value '$0' for PostgreSQL setting $1: $2", values[i],
               names[i], YbgStatusGetMessage(resolve_status));

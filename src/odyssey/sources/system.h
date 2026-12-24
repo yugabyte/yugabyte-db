@@ -14,7 +14,11 @@ typedef struct od_system od_system_t;
 
 struct od_system_server {
 	machine_io_t *io;
-	machine_tls_t *tls;
+	/*
+	 * YB: atomic because a config reload publishes a new object while the
+	 * listener hands the current one to new clients.
+	 */
+	_Atomic(machine_tls_t *) tls;
 	od_config_listen_t *config;
 	struct addrinfo *addr;
 	od_global_t *global;

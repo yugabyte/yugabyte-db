@@ -13,6 +13,7 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <optional>
 #include <string>
 #include <variant>
@@ -188,6 +189,16 @@ class PgSupervisor : public ProcessSupervisor {
 
   Status ReloadConfig();
   Status UpdateAndReloadConfig();
+
+  // Sets a callback to run after each flag change or certificate reload has been passed to the
+  // postmaster, even if that failed: with a dead postmaster the config files are written but the
+  // SIGHUP fails. nullptr clears it; a call already in progress may still finish afterwards.
+  //
+  // It is never called with mtx_ held. The connection manager's callback takes its supervisor's
+  // mutex, which that supervisor holds while its start waits for ours to have started PG
+  // (WaitForProcessStartAfterLastRestart), so calling it under mtx_ would deadlock.
+  void SetReloadCallback(std::function<void()> callback) EXCLUDES(mtx_);
+
   std::shared_ptr<ProcessWrapper> CreateProcessWrapper() override;
 
   // Writes all PG config files (GUC, HBA, ident) into tmp_dir using the given CSV overrides
@@ -201,6 +212,9 @@ class PgSupervisor : public ProcessSupervisor {
   key_t GetYsqlConnManagerStatsShmkey();
 
  private:
+  // Runs reload_callback_, if set.
+  void NotifyReloaded() EXCLUDES(mtx_);
+
   Status RegisterPgFlagChangeNotifications() REQUIRES(mtx_);
   Status RegisterReloadConfigCallback(const void* flag_ptr) REQUIRES(mtx_);
   void DeregisterPgFlagChangeNotifications() REQUIRES(mtx_);
@@ -211,6 +225,7 @@ class PgSupervisor : public ProcessSupervisor {
   PgProcessConf conf_;
   PgWrapperContext* server_;
   std::vector<FlagCallbackRegistration> flag_callbacks_ GUARDED_BY(mtx_);
+  std::function<void()> reload_callback_ GUARDED_BY(mtx_);
   key_t ysql_conn_mgr_stats_shmem_key_ = 0;
   const bool starts_paused_;
 

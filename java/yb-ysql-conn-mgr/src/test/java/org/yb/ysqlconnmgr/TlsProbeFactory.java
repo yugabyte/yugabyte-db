@@ -23,6 +23,7 @@ import java.security.cert.X509Certificate;
 
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509KeyManager;
@@ -117,6 +118,11 @@ public class TlsProbeFactory extends WrappedFactory {
 
   static String negotiatedProtocol() {
     return lastSocket.getSession().getProtocol();
+  }
+
+  /** The certificate the server presented on the last connection. */
+  static X509Certificate serverCertificate() throws SSLPeerUnverifiedException {
+    return (X509Certificate) lastSocket.getSession().getPeerCertificates()[0];
   }
 
   static String negotiatedCipherSuite() {

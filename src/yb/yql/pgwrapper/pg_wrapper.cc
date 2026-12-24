@@ -1750,7 +1750,11 @@ PgSupervisor::PgSupervisor(PgProcessConf conf, PgWrapperContext* server)
       server_(server),
       starts_paused_(IsYsqlLeaseEnabled() || (server && IsPersistenceGateEnforced())) {
   if (server_) {
-    server_->RegisterCertificateReloader(std::bind(&PgSupervisor::ReloadConfig, this));
+    server_->RegisterCertificateReloader([this] {
+      const Status status = ReloadConfig();
+      NotifyReloaded();
+      return status;
+    });
     server_->RegisterPgProcessRestarter(std::bind(&PgSupervisor::Restart, this));
     server_->RegisterPgProcessKiller(std::bind(&PgSupervisor::Pause, this));
     server_->RegisterPgConfigGenerator(
@@ -1820,11 +1824,31 @@ Status PgSupervisor::UpdateAndReloadConfig() {
   return Status::OK();
 }
 
+void PgSupervisor::SetReloadCallback(std::function<void()> callback) {
+  std::lock_guard lock(mtx_);
+  reload_callback_ = std::move(callback);
+}
+
+void PgSupervisor::NotifyReloaded() {
+  std::function<void()> callback;
+  {
+    std::lock_guard lock(mtx_);
+    callback = reload_callback_;
+  }
+  if (callback) {
+    callback();
+  }
+}
+
 Status PgSupervisor::RegisterReloadConfigCallback(const void* flag_ptr) {
   // DeRegisterForPgFlagChangeNotifications is called before flag_callbacks_ is destroyed, so its
   // safe to bind to this.
   flag_callbacks_.emplace_back(VERIFY_RESULT(RegisterFlagUpdateCallback(
-      flag_ptr, "ReloadPgConfig", std::bind(&PgSupervisor::UpdateAndReloadConfig, this))));
+      flag_ptr, "ReloadPgConfig", [this] {
+        const Status status = UpdateAndReloadConfig();
+        NotifyReloaded();
+        return status;
+      })));
 
   return Status::OK();
 }
