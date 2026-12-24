@@ -157,8 +157,9 @@ public class RollbackStartNodeInUniverse extends UniverseDefinitionTaskBase {
    * that must succeed there would leave the universe locked.
    *
    * <p>A server that couldn't be stopped comes back with the node. The next start stops such a
-   * master. A tserver, left only by a start without a master, rejoins the cluster: health checks
-   * and the cluster state check of most tasks report it until the node is started again.
+   * master, unless yb.universe.allow_disable_master_on_non_master_node_subtask is off. A tserver,
+   * left only by a start without a master, rejoins the cluster: health checks and the cluster state
+   * check of most tasks report it until the node is started again.
    */
   private void createStopTasks(Set<NodeDetails> nodes, ServerType serverType) {
     createStopServerTasks(

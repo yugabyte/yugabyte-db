@@ -325,6 +325,27 @@ public class RollbackStartNodeInUniverseTest extends UniverseModifyBaseTest {
   }
 
   @Test
+  public void testStartWithoutMasterStopsMasterLeftByRollback() throws Exception {
+    stopNode(true /* masterMissing */);
+    TaskInfo failedStart = abortStartBefore(TaskType.MarkRollbackUnsafe);
+    setServersAlive(false);
+    setNodeCommandsWork(false);
+    assertEquals(Success, rollBack(failedStart).getTaskState());
+
+    // Another node takes over the master, so the next start brings up only the tserver.
+    stopNode(false /* masterMissing */);
+    setServersAlive(true);
+    setNodeCommandsWork(true);
+    UUID startUuid = submitPausedStart();
+    clearAbortOrPausePositions();
+    commissioner.resumeTask(startUuid);
+    TaskInfo start = waitForTask(startUuid);
+    assertEquals(start.getErrorMessage(), Success, start.getTaskState());
+    assertEquals(List.of("stop"), masterCommands(start));
+    assertFalse(reload().getNode(NODE_NAME).isMaster);
+  }
+
+  @Test
   public void testRetryKeepsMasterStartedByFailedStart() throws Exception {
     stopNode(true /* masterMissing */);
     TaskInfo failedStart = abortStartBefore(TaskType.MarkRollbackUnsafe);

@@ -192,6 +192,9 @@ public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
 
       boolean startMaster = startsMaster(universe, currentNode);
       boolean startTserver = startsTserver(universe, currentNode);
+      boolean canHaveMaster =
+          cluster.clusterType == UniverseDefinitionTaskParams.ClusterType.PRIMARY
+              && currentNode.dedicatedTo != ServerType.TSERVER;
 
       final Set<NodeDetails> nodeCollection = ImmutableSet.of(currentNode);
 
@@ -199,18 +202,19 @@ public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
       createWaitForClockSyncTasks(universe, nodeCollection)
           .setSubTaskGroupType(SubTaskGroupType.StartingNodeProcesses);
 
+      if (startMaster && currentNode.masterState == null) {
+        saveNodeStatus(
+            taskParams().nodeName, NodeStatus.builder().masterState(MasterState.ToStart).build());
+      }
+      if (canHaveMaster && (!startMaster || currentNode.masterState != MasterState.Configured)) {
+        // A rollback of an earlier start that couldn't reach the node leaves its master enabled,
+        // and the node agent refuses to reset the state of such a master. That would fail the
+        // master start below or, if another node has taken over the master since, a later one.
+        // Skipped if yb.universe.allow_disable_master_on_non_master_node_subtask is off.
+        createDisableMasterOnNonMasterNodesTasks(
+            List.of(currentNode), SubTaskGroupType.StartingNodeProcesses);
+      }
       if (startMaster) {
-        if (currentNode.masterState == null) {
-          saveNodeStatus(
-              taskParams().nodeName, NodeStatus.builder().masterState(MasterState.ToStart).build());
-        }
-        if (currentNode.masterState != MasterState.Configured) {
-          // A rollback of an earlier start that couldn't reach the node leaves its master enabled,
-          // and the node agent refuses to reset the state of a running or enabled master. Skipped
-          // if yb.universe.allow_disable_master_on_non_master_node_subtask is off.
-          createDisableMasterOnNonMasterNodesTasks(
-              List.of(currentNode), SubTaskGroupType.StartingMasterProcess);
-        }
         createStartMasterOnNodeTasks(
             universe, currentNode, null, false /* stoppable */, false /* ignoreStopError */);
       }
@@ -261,9 +265,7 @@ public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
       createSwamperTargetUpdateTask(false /* removeFile */);
 
       // The node may have lost its master while stopped; a master start rewrites it on its own.
-      if (!startMaster
-          && cluster.clusterType == UniverseDefinitionTaskParams.ClusterType.PRIMARY
-          && currentNode.dedicatedTo != ServerType.TSERVER) {
+      if (!startMaster && canHaveMaster) {
         queueOtelCollectorConfigRewrite(nodeCollection, false /* ignoreErrors */);
       }
 
