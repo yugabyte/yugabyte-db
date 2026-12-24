@@ -1216,6 +1216,7 @@ typedef enum YbDdlMode
 
 void		YBIncrementDdlNestingLevel(YbDdlMode mode);
 void		YBDecrementDdlNestingLevel();
+extern void YbClearDdlStateBeforeRetry();
 
 extern void YBAddDdlTxnState(YbDdlMode mode);
 extern void YBAddDdlTxnStateExtended(YbDdlMode mode, bool block_ddl_concurrency_in_db);
