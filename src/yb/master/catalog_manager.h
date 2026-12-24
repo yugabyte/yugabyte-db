@@ -1717,11 +1717,13 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       rpc::RpcContext* rpc);
 
   // Adds the tables a publication newly covers to the CDCSDK streams bound to that
-  // publication. Issued by a PG backend from ALTER PUBLICATION ... ADD TABLE / SET TABLE while the
-  // DDL is still uncommitted. A non-OK return aborts the DDL.
-  Status AlterPublicationAddTables(
-      const AlterPublicationAddTablesRequestPB* req, AlterPublicationAddTablesResponsePB* resp,
-      rpc::RpcContext* rpc, const LeaderEpoch& epoch);
+  // publication. Issued by a PG backend from ALTER PUBLICATION ... ADD / DROP / SET TABLE while the
+  // DDL is still uncommitted. The dropped tables are ignored for now. A non-OK return aborts the
+  // DDL.
+  Status AlterPublicationModifyTables(
+      const AlterPublicationModifyTablesRequestPB* req,
+      AlterPublicationModifyTablesResponsePB* resp, rpc::RpcContext* rpc,
+      const LeaderEpoch& epoch);
 
   // Query if Bootstrapping is required for a CDC stream (e.g. Are we missing logs).
   Status IsBootstrapRequired(
@@ -3437,14 +3439,14 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   Status MarkPublicationDdlStateAborted(
       const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, const LeaderEpoch& epoch);
 
-  // The AlterPublicationAddTables RPC's last step to change the state from IN_PROGRESS ->
+  // The AlterPublicationModifyTables RPC's last step to change the state from IN_PROGRESS ->
   // AWAITING_COMMIT for the persisted SysCdcsdkPublicationDdlStateEntryPB record. Fails if the
   // transaction was reported aborted in the meantime, which sends the RPC down its failure path
   // instead.
   Status MarkPublicationDdlStateAwaitingCommit(
       const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, const LeaderEpoch& epoch);
 
-  // Checks whether an AlterPublicationAddTables request from the transaction that owns
+  // Checks whether an AlterPublicationModifyTables request from the transaction that owns
   // 'existing_ddl_record' is a resend of a call that already finished its work. Returns OK if so,
   // and an error otherwise.
   static Status CheckIfPublicationDdlRequestIsResendOfCompletedDdl(
@@ -3830,7 +3832,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       ysql_ddl_txn_undergoing_subtransaction_rollback_map_ GUARDED_BY(ddl_txn_verifier_mutex_);
 
   // Publication DDLs whose outcome the master is still acting on. An entry blocks other DDLs on
-  // its publication and the creation of slots bound to it. AlterPublicationAddTables and slot
+  // its publication and the creation of slots bound to it. AlterPublicationModifyTables and slot
   // creation also read mutex_-guarded state with it, so they take ddl_txn_verifier_mutex_ while
   // holding mutex_. Take no other lock while holding ddl_txn_verifier_mutex_ for this map.
   std::unordered_map<CdcsdkPublicationId, std::shared_ptr<CdcsdkPublicationDdlStateInfo>>

@@ -268,7 +268,7 @@ YB_DEFINE_TYPED_ENUM(PggateRPC, uint16_t,
   ((kNoRPC, 0))
   // PgClientService RPCs
   (kAlterDatabase)
-  (kAlterPublicationAddTables)
+  (kAlterPublicationModifyTables)
   (kAlterTable)
   (kBackfillIndex)
   (kStartTableBackfill)
