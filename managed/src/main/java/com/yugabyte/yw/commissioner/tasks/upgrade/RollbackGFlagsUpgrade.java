@@ -99,7 +99,7 @@ public class RollbackGFlagsUpgrade extends GFlagsUpgrade {
       return;
     }
     if (mastersHaveNoLeader(universe)) {
-      log.info("Skipping the cluster consistency check: the masters have no leader");
+      log.info("Skipping the cluster consistency check: found no master leader");
     } else {
       verifyClustersConsistency();
     }
@@ -253,8 +253,8 @@ public class RollbackGFlagsUpgrade extends GFlagsUpgrade {
   }
 
   /**
-   * True only when the lookup finds no leader. A lookup that fails runs the consistency check,
-   * which then reports whatever is wrong.
+   * Also true when no master answers, as the lookup returns null then too. A bad flag may have
+   * taken every master down, and this rollback is what brings them back.
    */
   private boolean mastersHaveNoLeader(Universe universe) {
     try (YBClientApi client = ybService.getUniverseClient(universe)) {

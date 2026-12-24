@@ -17,10 +17,14 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.endsWith;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -133,7 +137,8 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
       when(mockYBClient.getClientWithConfig(any())).thenReturn(mockClient);
       when(mockClient.setFlag(any(), anyString(), anyString(), anyBoolean())).thenReturn(true);
       setCheckNodesAreSafeToTakeDown(mockClient);
-      when(mockGFlagsAuditHandler.constructGFlagAuditPayload(any()))
+      when(mockGFlagsAuditHandler.constructGFlagAuditPayload(
+              any(GFlagsUpgradeParams.class), anyMap()))
           .thenReturn(new ObjectMapper().createObjectNode());
       org.mockito.stubbing.Answer<ShellResponse> runCommandAnswer =
           inv -> {
@@ -729,6 +734,26 @@ public class RollbackGFlagsUpgradeTest extends UpgradeTaskTest {
     assertEquals(Collections.emptySet(), fakeServers.runningWith("added_tserver"));
     assertEquals(onTarget, fakeServers.stopped);
     assertRolledBack();
+  }
+
+  /** The universe's own flags are still "before" when the upgrade failed before persisting. */
+  @Test
+  public void testRollbackIsAuditedAgainstTheFailedUpgradesFlags() {
+    setPrimaryFlags(BEFORE_FLAGS);
+    TaskInfo failed = failUpgrade(paramsWithPrimaryFlags(TARGET_FLAGS), 2);
+    assertEquals(BEFORE_FLAGS, primaryIntent().specificGFlags);
+    clearInvocations(mockGFlagsAuditHandler);
+
+    assertEquals(Success, submitRollback(compute(failed)).getTaskState());
+    UUID primary = universe().getUniverseDetails().getPrimaryCluster().uuid;
+    verify(mockGFlagsAuditHandler)
+        .constructGFlagAuditPayload(
+            argThat(
+                (GFlagsUpgradeParams params) ->
+                    BEFORE_FLAGS.equals(params.getPrimaryCluster().userIntent.specificGFlags)),
+            argThat(
+                (Map<UUID, Cluster> old) ->
+                    TARGET_FLAGS.equals(old.get(primary).userIntent.specificGFlags)));
   }
 
   /** The process is back on its old flags before yb-controller is started again. */

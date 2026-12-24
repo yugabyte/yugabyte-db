@@ -406,10 +406,12 @@ public class GFlagsUpgrade extends UpgradeTaskBase {
   public void run() {
     runUpgrade(
         () -> {
-          JsonNode additionalDetails = gFlagsAuditHandler.constructGFlagAuditPayload(taskParams());
+          Universe universe = getUniverse();
+          JsonNode additionalDetails =
+              gFlagsAuditHandler.constructGFlagAuditPayload(
+                  taskParams(), getGFlagsBaselineClusters(universe));
           auditService.updateAdditionalDetails(getTaskUUID(), additionalDetails);
 
-          Universe universe = getUniverse();
           List<UniverseDefinitionTaskParams.Cluster> curClusters =
               new ArrayList<>(getGFlagsBaselineClusters(universe).values());
           Map<UUID, UniverseDefinitionTaskParams.Cluster> newClusters =
