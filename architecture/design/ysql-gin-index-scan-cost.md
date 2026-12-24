@@ -428,7 +428,10 @@ once with each scan that can serve it, pinned by a hint: ybgin index scans,
 LSM index scans and a sequential scan. It measures a scan's work by the rows
 that the scan reads from DocDB, index rows and table rows together, and,
 between two scans that read the same number of rows, by the requests that the
-scan sends to DocDB. It makes these comparisons, in this order:
+scan sends to DocDB. A timed run of the ranked queries, made by hand,
+supports that measure: in every pair of scans of one query that differ in
+work, the scan with less work was the faster one. The test makes these
+comparisons, in this order:
 
 - **Choice.** For each ranked query it prints the scan that the planner
   chooses without a hint beside the scans that did the least work. The chosen
@@ -441,12 +444,13 @@ scan sends to DocDB. It makes these comparisons, in this order:
   and return the same number, from one row to two thirds of the table. In
   each pair, the cost of the ybgin index scan is within 0.95 to 1.2 times the
   cost of the LSM index scan. The band reaches further up than down because of
-  the two charges of `cost_index()` that only the ybgin index scan gets. The
-  pair of each table that returns two thirds of the table's rows is also
-  compared when planned with a `LIMIT` that needs more rows than the first
-  response of either scan. In one pair of each table, the ybgin index is a
-  partial index, and its scan looks up an element that every row of the table
-  has.
+  the two charges of `cost_index()` that only the ybgin index scan gets: the
+  heap page and `cpu_tuple_cost` ([Limits](#limits)). The pair of each table
+  that returns two thirds of the table's rows is also compared when planned
+  with a `LIMIT` that needs more rows than the first response of either scan.
+  In one pair of each table, the ybgin index is a partial index, and its scan
+  looks up an element that every row of the table has. That pair checks the
+  scaling of the frequency by the selectivity of the index's predicate.
 - **Estimates.** For each ybgin index scan of the two sets,
   `Estimated Table Roundtrips` plus `Estimated Index Roundtrips` equals the
   scan's requests, and `Estimated Nexts` is within a tenth, or within two
@@ -455,15 +459,52 @@ scan sends to DocDB. It makes these comparisons, in this order:
 The test ends with four queries for which the estimate reads no frequency,
 each only planned. Three of them guard against a crash of the backend: a text
 search with no lexeme, an array that is a parameter of a generic plan, and a
-query that qualifies for a partial index by the index's predicate alone. In
-the other one, on a table without statistics, the planner has to choose the
-primary key index scan and not the ybgin index scan.
+query that qualifies for a partial index by the index's predicate alone. The
+other one, on a table without statistics, checks that a scan without a
+frequency still gets the charges for its work in DocDB: the planner chooses
+the primary key index scan, which it does not when the ybgin index scan
+costs almost nothing.
+
+`yb.orig.ybgin_misc`, which `org.yb.pgsql.TestPgRegressGin` runs, has one
+more query for the estimate. It plans a text search prefix in a database
+whose default collation is not C, where a scan raises an error for a prefix.
+Planning has to raise no error: the estimate gets no range from
+`ybginGetEntryRange()` and reads no frequency.
+
+No output of either test depends on the parts of the model in this list, so
+the tests do not show a change that breaks one of them. These are the known
+ones. Where a test of a part needs something that the test's tables do not
+have, the item says what:
+
+- **The non-null fraction.** An entry's frequency is scaled by the indexed
+  column's fraction of non-null rows. The factor is 1 in the test. A test
+  needs an indexed column with NULLs.
+- **The cap for an element that is not listed.** A test of the 0.5% cap needs
+  a column for which `ANALYZE` stores a minimum element frequency above 1%.
+- **A looked-up entry that is null.** The estimate reads no frequency for a
+  searched array whose first element is NULL. A test that fails without that
+  check needs an array whose element type is passed by reference.
+- **Cases that no query of the test has.** A search mode other than the
+  default and a searched constant that is NULL, for which the estimate reads
+  no frequency, and a prefix without a greater string, whose range ends at
+  the end of the index.
+- **The permission checks.** They are made before the estimate runs the
+  operator class's functions on the statistics that it reads. A test needs a
+  second role.
+- **The recheck charge.** It is too small to change a ranking or to move a
+  pair out of the band.
+- **The cap of a prefix's estimate at the table's rows.** A test needs rows
+  with two lexemes in the range of one prefix.
+- **A nested loop.** The test has no ybgin index scan on the inner side of a
+  nested loop join.
 
 Run the test after a change to the entry that a scan looks up, to the
 estimate of the fetched rows, to `yb_cost_index_range_fetch()` or to a charge
-that `yb_cost_index()` makes for a secondary index scan. A pair that leaves
-the band after a change to `yb_cost_index()` means that the change added or
-changed a charge in one of the two functions only. If a ybgin index scan does
+that `yb_cost_index()` makes for a secondary index scan.
+`TestPgRegressPlannerEstimates` runs only on a release build, which compiles
+out the assertion of `ybginSetupBinds()`. A pair that leaves the band after a
+change to `yb_cost_index()` means that the change added or changed a charge
+there and not in `yb_cost_index_range_fetch()`. If a ybgin index scan does
 that work too, `yb_cost_index_range_fetch()` needs the same charge.
 
 [#13554]: https://github.com/yugabyte/yugabyte-db/issues/13554
