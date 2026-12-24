@@ -203,7 +203,6 @@ extern const char *show_yb_conn_mgr_client_hostname(void);
 extern bool check_yb_conn_mgr_client_port(int *newval, void **extra,
 										  GucSource source);
 extern void assign_yb_conn_mgr_client_port(int newval, void *extra);
-extern const char *show_yb_conn_mgr_client_port(void);
 
 extern void assign_yb_enable_pg_stat_statements_rpc_stats(bool newval,
 														  void *extra);

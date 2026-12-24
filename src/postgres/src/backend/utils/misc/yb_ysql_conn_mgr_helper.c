@@ -1420,9 +1420,6 @@ assign_yb_conn_mgr_client_port(int newval, void *extra)
 	if (!YbIsClientYsqlConnMgr() || yb_is_parallel_worker)
 		return;
 
-	/* See assign_yb_conn_mgr_client_addr(). */
-	yb_ycm_logical_client_info.client_port = newval;
-
 	yb_pgstat_set_ycm_client_info(NULL, &newval, NULL);
 }
 
@@ -1440,16 +1437,6 @@ const char *
 show_yb_conn_mgr_client_hostname(void)
 {
 	return yb_ycm_logical_client_info.client_hostname;
-}
-
-const char *
-show_yb_conn_mgr_client_port(void)
-{
-	static char buf[12];
-
-	snprintf(buf, sizeof(buf), "%d",
-			 yb_ycm_logical_client_info.client_port);
-	return buf;
 }
 
 /*
@@ -1511,36 +1498,29 @@ YbYcmLogicalClientInfo yb_ycm_logical_client_info = {
 void
 YbApplyYcmLogicalClientInfo(const char *data, int len)
 {
-	YbYcmLogicalClientInfo info;
+	if (!YbIsClientYsqlConnMgr())
+		ereport(FATAL,
+				(errcode(ERRCODE_PROTOCOL_VIOLATION),
+				 errmsg("logical client info can only be set by YSQL Connection Manager")));
 
-	Assert(YbIsClientYsqlConnMgr());
-
-	if (len != sizeof(info))
+	if (len != sizeof(yb_ycm_logical_client_info))
 		ereport(FATAL,
 				(errcode(ERRCODE_PROTOCOL_VIOLATION),
 				 errmsg("invalid ConnMgr logical client info length %d, expected %zu",
-						len, sizeof(info))));
+						len, sizeof(yb_ycm_logical_client_info))));
 
-	/* The message buffer gives no alignment guarantee. */
-	memcpy(&info, data, sizeof(info));
+	memcpy(&yb_ycm_logical_client_info, data,
+		   sizeof(yb_ycm_logical_client_info));
 
-	if (memchr(info.client_addr, '\0', sizeof(info.client_addr)) == NULL ||
-		memchr(info.client_hostname, '\0', sizeof(info.client_hostname)) == NULL)
-		ereport(FATAL,
-				(errcode(ERRCODE_PROTOCOL_VIOLATION),
-				 errmsg("unterminated string in ConnMgr logical client info")));
-
-	yb_ycm_logical_client_info = info;
-	yb_pgstat_set_ycm_client_info(info.client_addr, &info.client_port,
-								  info.client_hostname);
+	yb_pgstat_set_ycm_client_info(yb_ycm_logical_client_info.client_addr,
+								  &yb_ycm_logical_client_info.client_port,
+								  yb_ycm_logical_client_info.client_hostname);
 }
 
 /*
- * Put the logical client info back to its initial value. A control backend
- * calls this before it authenticates each logical client, so that the info it
- * returns holds nothing of the previous client. The assign hooks leave the
- * bytes after a string's terminator as they were, and Ysql Connection Manager
- * compares whole structs, so leftovers would make equal ones differ.
+ * Put the logical client info back to its initial value. This clears every
+ * byte because Ysql Connection Manager compares whole structs, and the assign
+ * hooks leave the bytes after a string's terminator as they were.
  */
 void
 YbResetYcmLogicalClientInfo(void)
