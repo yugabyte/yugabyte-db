@@ -239,7 +239,10 @@ public class AwsNetworkFactsCollector implements NetworkFactsCollector {
       if (route.state() == RouteState.BLACKHOLE) {
         continue;
       }
-      if (route.destinationPrefixListId() != null) {
+      // A gateway endpoint (S3, DynamoDB) adds a prefix-list route that reaches only its service.
+      if (route.destinationPrefixListId() != null
+          && !toInternet(route)
+          && !StringUtils.startsWith(route.gatewayId(), "vpce-")) {
         prefixList = true;
       }
       Optional<Ipv4Cidr> destination = Ipv4Cidr.parse(route.destinationCidrBlock());

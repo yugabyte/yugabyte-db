@@ -71,6 +71,15 @@ public class AzuNetworkFactsCollectorTest {
   }
 
   @Test
+  public void missingSubnetCidrIsAWarning() {
+    assertEquals(
+        "network.regions[0].zones[1].subnet: could not read the CIDR of subnet /subscriptions/s/x"
+            + " in VNet db: its CIDR and port checks were skipped",
+        AzuNetworkFactsCollector.missingCidrWarning(
+            "network.regions[0].zones[1].subnet", "/subscriptions/s/x", "db"));
+  }
+
+  @Test
   public void subnetsOfTheSameNameInTwoVnetsAreDistinct() {
     NetworkPeering toEast = mock(NetworkPeering.class);
     when(toEast.state()).thenReturn(VirtualNetworkPeeringState.CONNECTED);

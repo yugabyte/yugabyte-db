@@ -164,6 +164,20 @@ public class CloudRuleConversionTest {
     assertEquals(
         Reach.UNKNOWN, AwsNetworkFactsCollector.hostRoute(prefixList, HOST, false).reach());
     assertEquals(Reach.UNKNOWN, AwsNetworkFactsCollector.hostRoute(null, HOST, false).reach());
+
+    // A gateway endpoint (S3, DynamoDB) reaches only its service, never the host.
+    RouteTable endpoint =
+        RouteTable.builder()
+            .routeTableId("rtb-4")
+            .routes(
+                Route.builder()
+                    .destinationPrefixListId("pl-1")
+                    .gatewayId("vpce-1")
+                    .state(RouteState.ACTIVE)
+                    .build())
+            .build();
+    assertEquals(
+        Reach.NOT_ROUTED, AwsNetworkFactsCollector.hostRoute(endpoint, HOST, false).reach());
   }
 
   @Test
@@ -208,6 +222,21 @@ public class CloudRuleConversionTest {
             .setTargetServiceAccounts(List.of("nodes@proj.iam.gserviceaccount.com"))
             .setSourceRanges(List.of("10.0.0.0/8"))
             .setAllowed(List.of(new Firewall.Allowed().setIPProtocol("tcp")));
+    // A rule with destination ranges applies only to the nodes in them: its decision is unknown.
+    Firewall limited =
+        new Firewall()
+            .setName("limited")
+            .setDestinationRanges(List.of("10.1.0.0/24"))
+            .setSourceRanges(List.of("10.0.0.0/8"))
+            .setAllowed(List.of(new Firewall.Allowed().setIPProtocol("tcp")));
+    IngressRule limitedRule = GcpNetworkFactsCollector.toRules(limited, nodeTags).get(0);
+    assertEquals(Set.of(Source.UNRESOLVED), limitedRule.sourceTokens());
+    limited.setDestinationRanges(List.of("0.0.0.0/0"));
+    assertEquals(
+        Set.of(),
+        GcpNetworkFactsCollector.toRules(limited, nodeTags).get(0).sourceTokens().stream()
+            .filter(s -> s == Source.UNRESOLVED)
+            .collect(java.util.stream.Collectors.toSet()));
     IngressRule saRule = GcpNetworkFactsCollector.toRules(serviceAccount, nodeTags).get(0);
     assertEquals(Set.of(Source.UNRESOLVED), saRule.sourceTokens());
     assertTrue(saRule.sources().isEmpty());

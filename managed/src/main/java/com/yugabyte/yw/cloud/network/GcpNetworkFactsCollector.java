@@ -253,7 +253,11 @@ public class GcpNetworkFactsCollector implements NetworkFactsCollector {
     }
     List<Ipv4Cidr> sources = new ArrayList<>();
     Set<Source> tokens = EnumSet.noneOf(Source.class);
-    if (serviceAccountTarget) {
+    // A rule with destination ranges applies only to the nodes in them: YBA doesn't match them.
+    boolean limitedDestination =
+        !isEmpty(firewall.getDestinationRanges())
+            && !firewall.getDestinationRanges().contains(Ipv4Cidr.ANY.toString());
+    if (serviceAccountTarget || limitedDestination) {
       // The rule may or may not apply to the nodes: its decision is unknown.
       tokens.add(Source.UNRESOLVED);
     } else {

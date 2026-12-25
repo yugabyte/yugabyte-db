@@ -89,7 +89,7 @@ public class AzuNetworkFactsCollector implements NetworkFactsCollector {
     for (int i = 0; i < provider.getRegions().size(); i++) {
       Region region = provider.getRegions().get(i);
       try {
-        subnets.addAll(collectRegion(azure, cloudInfo, region, i, hostIp, hostNetworkId));
+        subnets.addAll(collectRegion(azure, cloudInfo, region, i, hostIp, hostNetworkId, warnings));
       } catch (RuntimeException e) {
         log.warn("Failed to read the network of Azure region {}", region.getCode(), e);
         warnings.add(
@@ -106,13 +106,21 @@ public class AzuNetworkFactsCollector implements NetworkFactsCollector {
     return new AZUResourceGroupApiClient(networkInfo).getResourceManager(networkInfo, 3);
   }
 
+  static String missingCidrWarning(String field, String subnet, String network) {
+    return String.format(
+        "%s: could not read the CIDR of subnet %s in VNet %s: its CIDR and port checks were"
+            + " skipped",
+        field, subnet, network);
+  }
+
   private List<SubnetFact> collectRegion(
       AzureResourceManager azure,
       AzureCloudInfo cloudInfo,
       Region region,
       int regionIndex,
       @Nullable Ipv4Cidr hostIp,
-      @Nullable String hostNetworkId) {
+      @Nullable String hostNetworkId,
+      List<String> warnings) {
     AzureRegionCloudInfo regionInfo = region.getDetails().getCloudInfo().getAzu();
     String resourceGroup =
         StringUtils.firstNonEmpty(
@@ -147,6 +155,9 @@ public class AzuNetworkFactsCollector implements NetworkFactsCollector {
       String field = String.format("network.regions[%d].zones[%d].subnet", regionIndex, j);
       Subnet subnet = network.subnets().get(zone.getSubnet());
       Ipv4Cidr cidr = subnet == null ? null : firstCidr(subnet);
+      if (cidr == null) {
+        warnings.add(missingCidrWarning(field, zone.getSubnet(), network.name()));
+      }
       List<RuleSet> ruleSets = new ArrayList<>();
       ruleSets.add(
           new RuleSet(
