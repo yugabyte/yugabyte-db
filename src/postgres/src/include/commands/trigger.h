@@ -308,4 +308,6 @@ extern bool HasNonRITrigger(const TriggerDesc *trigDesc);
 /* YB: Returns MyTriggerDepth */
 extern int YbGetTriggerDepth();
 
+extern bool YbAfterTriggerHasDeferredEvents(void);
+
 #endif							/* TRIGGER_H */
