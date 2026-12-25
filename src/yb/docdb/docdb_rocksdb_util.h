@@ -120,6 +120,13 @@ class BloomFilterOptions {
         BloomFilterMode::kFixed, key.AsSlice(), BloomFilterPolicyGroup::kUpToV3);
   }
 
+  // Switches from variable to fixed mode with the same key. Should only be called if no other bloom
+  // filter key can exclude more SST files, see HybridScanChoices::PrepareIterator().
+  void SwitchToFixed() {
+    DCHECK_EQ(mode_, BloomFilterMode::kVariable);
+    mode_ = BloomFilterMode::kFixed;
+  }
+
   // allow_variable should only be set if the caller calls UpdateFilterKey() before reading rows
   // with another bloom filter key, for example for each row of a batched fetch by ybctid or for
   // scan targets of an IN list.

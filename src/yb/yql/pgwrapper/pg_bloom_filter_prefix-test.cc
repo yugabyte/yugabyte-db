@@ -44,6 +44,8 @@
 #include "yb/tserver/tablet_server.h"
 
 #include "yb/util/flags.h"
+#include "yb/util/logging_test_util.h"
+#include "yb/util/scope_exit.h"
 #include "yb/util/string_util.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/backoff_waiter.h"
@@ -442,6 +444,102 @@ TEST_F(PgBloomFilterPrefixReadTest, MixedFilesScan) {
                   table, {Format("SELECT * FROM $0 WHERE k1 = 0 AND k2 = 1", table)})).first,
               checked) << table;
   }
+}
+
+// An IN list on a column that no SST file's bloom filter can use should not make the scan stop at
+// each value: it should jump over all absent values at once, same as with the flag off.
+TEST_F(PgBloomFilterPrefixReadTest, StopsOnlyForColumnsThatBloomFiltersCover) {
+  constexpr int kValues = 200;
+  ASSERT_OK(conn_->Execute("SET enable_seqscan = off"));
+  std::string list;
+  for (int i = 0; i != kValues; ++i) {
+    list += Format("$0$1", i ? ", " : "", 10 * i);
+  }
+  const auto create_and_load = [this](
+      const std::string& table, bool hash, std::optional<int> value, bool flush = true) -> Status {
+    RETURN_NOT_OK(CreateTable(table, value, hash));
+    for (int file = 0; file != 2; ++file) {
+      RETURN_NOT_OK(conn_->ExecuteFormat(
+          "INSERT INTO $0 SELECT a, b, 400 * c, $1, 0 FROM generate_series(0, 3) a, "
+          "generate_series(0, 3) b, generate_series(0, 4) c", table, file));
+      if (flush) {
+        RETURN_NOT_OK(Flush());
+      }
+    }
+    return Status::OK();
+  };
+  const auto stops_and_rows = [this](const std::string& statement)
+      -> Result<std::pair<int64_t, std::string>> {
+    const auto old_level = google::SetVLOGLevel("hybrid_scan_choices", 4);
+    auto restore_level = ScopeExit([old_level] {
+      google::SetVLOGLevel("hybrid_scan_choices", old_level);
+    });
+    StringWaiterLogSink log_sink("need update: 1");
+    auto rows = VERIFY_RESULT(conn_->FetchAllAsString(statement));
+    return std::make_pair(log_sink.GetEventCount(), rows);
+  };
+  // same_as_off: the table has no DocKeyPrefixFilter.<k>, so the flag should not change the count.
+  const auto check = [&](const std::string& table, const std::string& condition, int64_t expected,
+                         bool same_as_off) {
+    const auto statement = Format(
+        "SELECT * FROM $0 WHERE $1 ORDER BY k1, k2, k3, k4", table, Format(condition, list));
+    SetFlag(false);
+    const auto flag_off = ASSERT_RESULT(stops_and_rows(statement));
+    SetFlag(true);
+    const auto flag_on = ASSERT_RESULT(stops_and_rows(statement));
+    EXPECT_EQ(flag_on.first, expected) << table << ": " << condition;
+    EXPECT_FALSE(flag_on.second.empty()) << table << ": " << condition;
+    EXPECT_EQ(flag_on.second, flag_off.second) << table << ": " << condition;
+    if (same_as_off) {
+      EXPECT_EQ(flag_on.first, flag_off.first) << table << ": " << condition;
+    }
+  };
+
+  ASSERT_OK(create_and_load("s_none", /* hash= */ false, std::nullopt));
+  ASSERT_OK(create_and_load("s2", /* hash= */ false, 2));
+  ASSERT_OK(create_and_load("s3", /* hash= */ false, 3));
+  // The SST files were written while the flag was off, so they have DocKeyV3Filter.
+  SetFlag(false);
+  ASSERT_OK(create_and_load("s3_flag_off", /* hash= */ false, 3));
+  SetFlag(true);
+  struct RangeCase {
+    std::string condition;
+    // With DocKeyV3Filter, DocKeyPrefixFilter.2 and .3.
+    int64_t none, n2, n3;
+  };
+  for (const auto& c : std::vector<RangeCase>{
+           {"k1 IN ($0)", kValues, 0, 0},
+           {"k1 IN (0, 1) AND k2 IN ($0)", 2, 2 * kValues, 0},
+           {"k1 IN (0, 1) AND k2 IN (0, 1) AND k3 IN ($0)", 2, 4, 4 * kValues},
+           {"k1 = 0 AND k2 IN (0, 1) AND k3 IN ($0)", 0, 2, 2 * kValues},
+           {"k1 = 0 AND k2 = 1 AND k3 IN ($0)", 0, 0, kValues},
+           {"k1 = 0 AND k2 IN ($0)", 0, kValues, 0}}) {
+    ASSERT_NO_FATALS(check("s_none", c.condition, c.none, /* same_as_off= */ true));
+    ASSERT_NO_FATALS(check("s3_flag_off", c.condition, c.none, /* same_as_off= */ true));
+    ASSERT_NO_FATALS(check("s2", c.condition, c.n2, /* same_as_off= */ false));
+    ASSERT_NO_FATALS(check("s3", c.condition, c.n3, /* same_as_off= */ false));
+  }
+
+  ASSERT_OK(create_and_load("h_none", /* hash= */ true, std::nullopt));
+  ASSERT_OK(create_and_load("h2", /* hash= */ true, 2));
+  ASSERT_OK(create_and_load("h3", /* hash= */ true, 3));
+  struct HashCase {
+    std::string condition;
+    // With DocKeyV3Filter, DocKeyPrefixFilter.2 and .3.
+    int64_t none, n2, n3;
+  };
+  for (const auto& c : std::vector<HashCase>{
+           {"k1 = 0 AND k2 IN (0, 1) AND k3 IN ($0)", 2, 2, 2 * kValues},
+           {"k1 = 0 AND k2 = 1 AND k3 IN ($0)", 0, 0, kValues}}) {
+    ASSERT_NO_FATALS(check("h_none", c.condition, c.none, /* same_as_off= */ true));
+    ASSERT_NO_FATALS(check("h2", c.condition, c.n2, /* same_as_off= */ false));
+    ASSERT_NO_FATALS(check("h3", c.condition, c.n3, /* same_as_off= */ false));
+  }
+
+  // No SST files.
+  ASSERT_OK(create_and_load("s_memtable", /* hash= */ false, 3, /* flush= */ false));
+  ASSERT_NO_FATALS(check(
+      "s_memtable", "k1 IN (0, 1) AND k2 IN (0, 1) AND k3 IN ($0)", 0, /* same_as_off= */ false));
 }
 
 // The flag should not affect reads of tables without the parameter.

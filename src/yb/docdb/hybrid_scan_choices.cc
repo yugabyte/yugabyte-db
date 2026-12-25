@@ -434,9 +434,11 @@ Status HybridScanChoices::InitBloomFilter(
   if (can_use_variable_mode && shared > 0 && shared >= num_hash_cols_) {
     RETURN_NOT_OK(FixBoundColumns(dockv::KeyColumnsToDocKeyComponents(shared, num_hash_cols_)));
   }
+  num_shared_key_columns_ = shared;
   // With fewer key columns, we couldn't check any bloom filter.
   const auto min_key_columns = MaxKeyColumnsForUpToV3Filters(num_hash_cols_);
   // We use all key columns that we can, because each SST file's bloom filter cuts the key itself.
+  // PrepareIterator() then only keeps those that some SST file's bloom filter covers.
   bloom_filter_key_columns_ = NumKeyColumnsForVariableMode(min_key_columns);
   num_bloom_filter_components_ =
       dockv::KeyColumnsToDocKeyComponents(bloom_filter_key_columns_, num_hash_cols_);
@@ -950,6 +952,21 @@ Result<bool> HybridScanChoices::PrepareIterator(IntentAwareIterator& iter, Slice
   }
   if (bloom_filter_options_.mode() != BloomFilterMode::kVariable) {
     return false;
+  }
+  // In variable mode, we stop at each scan target to update the bloom filter key. That is only
+  // worth it for key columns that some SST file's bloom filter covers. If all rows of the scan
+  // share these columns, SST files were already checked with them when the iterator was created.
+  if (bloom_filter_options_.policy_groups() != BloomFilterPolicyGroup::kUpToV3) {
+    const auto useful_key_columns = MaxKeyColumnsForFilters(
+        iter.filter_group_masks(), bloom_filter_key_columns_,
+        MaxKeyColumnsForUpToV3Filters(num_hash_cols_));
+    if (useful_key_columns <= num_shared_key_columns_) {
+      bloom_filter_options_.SwitchToFixed();
+      return false;
+    }
+    bloom_filter_key_columns_ = useful_key_columns;
+    num_bloom_filter_components_ =
+        dockv::KeyColumnsToDocKeyComponents(bloom_filter_key_columns_, num_hash_cols_);
   }
   // When lower doc key is specified, use it for initial position.
   // Otherwise, use min target provided by options.

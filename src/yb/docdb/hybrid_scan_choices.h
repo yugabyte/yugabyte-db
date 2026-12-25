@@ -257,8 +257,9 @@ class HybridScanChoices : public ScanChoices {
   // - otherwise fixed, if the bounds share enough key columns for a bloom filter key;
   // - otherwise inactive.
   // Backward scans never use variable mode, and forward scans don't if
-  // enable_scan_choices_variable_bloom_filter is off. With only kUpToV3, chooses the mode the same
-  // way as before DocKeyPrefixFilter.<k>.
+  // enable_scan_choices_variable_bloom_filter is off. PrepareIterator() can still switch from
+  // variable to fixed. With only kUpToV3, chooses the mode the same way as before
+  // DocKeyPrefixFilter.<k>.
   Status Init(
       const DocReadContext& doc_read_context, BloomFilterPolicyGroups bloom_filter_policy_groups);
 
@@ -369,6 +370,8 @@ class HybridScanChoices : public ScanChoices {
   // for them.
   size_t bloom_filter_key_columns_ = 0;
   size_t num_bloom_filter_components_ = 0;
+  // The number of leading key columns that both scan bounds share.
+  size_t num_shared_key_columns_ = 0;
 
   // True if CurrentTargetMatchesKey should return true all the time as
   // the filter this ScanChoices iterates over is trivial.
