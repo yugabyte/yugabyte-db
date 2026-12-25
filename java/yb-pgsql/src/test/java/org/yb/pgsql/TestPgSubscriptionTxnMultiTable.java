@@ -47,13 +47,13 @@ public class TestPgSubscriptionTxnMultiTable extends BasePgSubscriptionTxnConsis
 
   private static final Logger LOG = LoggerFactory.getLogger(TestPgSubscriptionTxnMultiTable.class);
 
-  public TestPgSubscriptionTxnMultiTable(String replicaIdentity) {
-    super(replicaIdentity);
+  public TestPgSubscriptionTxnMultiTable(String replicaIdentity, String applyMode) {
+    super(replicaIdentity, applyMode);
   }
 
   protected TestPgSubscriptionTxnMultiTable(
-      boolean pgPublisher, String replicaIdentity) {
-    super(pgPublisher, replicaIdentity);
+      boolean pgPublisher, String replicaIdentity, String applyMode) {
+    super(pgPublisher, replicaIdentity, applyMode);
   }
 
   @Override

@@ -19,13 +19,13 @@ import org.yb.YBParameterizedTestRunner;
 /** The random workload with the apply worker left alone; see the base class. */
 @RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionTxnRandomWorkload extends BasePgSubscriptionRandomWorkloadTest {
-  public TestPgSubscriptionTxnRandomWorkload(String replicaIdentity) {
-    super(replicaIdentity);
+  public TestPgSubscriptionTxnRandomWorkload(String replicaIdentity, String applyMode) {
+    super(replicaIdentity, applyMode);
   }
 
   protected TestPgSubscriptionTxnRandomWorkload(
-      boolean pgPublisher, String replicaIdentity) {
-    super(pgPublisher, replicaIdentity);
+      boolean pgPublisher, String replicaIdentity, String applyMode) {
+    super(pgPublisher, replicaIdentity, applyMode);
   }
 
   @Test

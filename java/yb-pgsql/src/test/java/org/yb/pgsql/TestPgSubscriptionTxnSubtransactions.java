@@ -22,7 +22,8 @@ import org.junit.runner.RunWith;
 import org.yb.YBParameterizedTestRunner;
 
 /**
- * Subtransactions, and very large and very small transactions.
+ * Subtransactions, and transactions far larger than the apply worker's write buffer or small
+ * enough to batch many together.
  *
  * The publisher's reorder buffer limit is at its minimum (64kB), so it has to spill a transaction
  * of any size, or stream it in progress where the subscription asks for streaming.  A PostgreSQL
@@ -31,13 +32,13 @@ import org.yb.YBParameterizedTestRunner;
  */
 @RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionTxnSubtransactions extends BasePgSubscriptionTxnConsistencyTest {
-  public TestPgSubscriptionTxnSubtransactions(String replicaIdentity) {
-    super(replicaIdentity);
+  public TestPgSubscriptionTxnSubtransactions(String replicaIdentity, String applyMode) {
+    super(replicaIdentity, applyMode);
   }
 
   protected TestPgSubscriptionTxnSubtransactions(
-      boolean pgPublisher, String replicaIdentity) {
-    super(pgPublisher, replicaIdentity);
+      boolean pgPublisher, String replicaIdentity, String applyMode) {
+    super(pgPublisher, replicaIdentity, applyMode);
   }
 
   @Override
@@ -160,8 +161,9 @@ public class TestPgSubscriptionTxnSubtransactions extends BasePgSubscriptionTxnC
   }
 
   /**
-   * One large transaction, changing the same rows more than once, then a burst of tiny
-   * transactions.
+   * One transaction many times the worker's write buffer (ysql_session_max_batch_size), changing
+   * the same rows more than once, then a burst of tiny transactions that the worker applies many
+   * to a batch.
    */
   @Test
   public void testLargeAndTinyTransactions() throws Exception {
@@ -176,9 +178,9 @@ public class TestPgSubscriptionTxnSubtransactions extends BasePgSubscriptionTxnC
            "UPDATE lg SET id = id + 100000 WHERE id % 7 = 0",
            "INSERT INTO lg SELECT g, g, 'back' FROM generate_series(1, 20000) g "
            + "WHERE g % 5 = 0 AND g % 7 <> 0");
-    syncAndCheck("one large transaction", "lg");
+    syncAndCheck("one transaction past the write buffer", "lg");
 
-    // A burst from several sessions at once, so that the worker has a backlog.
+    // A burst from several sessions at once, so that the worker has a backlog to batch.
     int sessions = 4;
     int perSession = 300;
     List<Thread> threads = new ArrayList<>();
