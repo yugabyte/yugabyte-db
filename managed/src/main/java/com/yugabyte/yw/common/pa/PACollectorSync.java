@@ -507,7 +507,9 @@ public class PACollectorSync {
         }
       }
 
-      if (reconciledCollectors.contains(collector.getUuid())) {
+      // Only this customer's endpoints and integrations are ever removed, so with none there is
+      // nothing to look for, and a customer that never set up connected mode sends no requests.
+      if (byUuid.isEmpty() || reconciledCollectors.contains(collector.getUuid())) {
         continue;
       }
       try {
