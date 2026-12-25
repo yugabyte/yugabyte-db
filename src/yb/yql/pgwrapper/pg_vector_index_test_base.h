@@ -217,7 +217,7 @@ class PgVectorIndexTestBase : public PgMiniTestBase {
     return expected;
   }
 
-  unum::usearch::metric_kind_t UsearchMetricKind() const;
+  unum::usearch::metric_punned_t CreateMetric() const;
 
   template <class Vector>
   std::string DistanceToQuery(const Vector& vector) const {
@@ -242,6 +242,9 @@ class PgVectorIndexTestBase : public PgMiniTestBase {
   Result<std::string> VectorIndexInconsistencies();
 
   Result<bool> HasVectorDeletion();
+
+  // Compacts every vector index on every tablet server into one chunk, and waits for it.
+  Status CompactVectorIndexes();
 
   // Restarts the cluster and waits until the tablets of test have loaded their transactions from
   // the intents DB.
@@ -328,8 +331,7 @@ Result<size_t> PgVectorIndexTestBase::FetchAndVerifyOrder(
   auto query = "SELECT id FROM test" + IndexQuerySuffix(query_vector, limit);
   auto result = VERIFY_RESULT(conn.FetchRows<int64_t>(query));
 
-  unum::usearch::metric_punned_t metric(
-      dimensions_, UsearchMetricKind(), unum::usearch::scalar_kind_t::f32_k);
+  auto metric = CreateMetric();
 
   std::vector<typename unum::usearch::metric_punned_t::result_t> distances;
   distances.reserve(result.size());

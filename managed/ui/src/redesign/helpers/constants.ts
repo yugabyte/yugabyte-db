@@ -59,6 +59,7 @@ export const RuntimeConfigKey = {
   GEO_PARTITIONING_UI_FEATURE_FLAG: 'yb.universe.geo_partitioning_enabled',
   ENABLE_PA_COLLECTOR: 'yb.ui.feature_flags.enable_pa_collector',
   ENABLE_PA_ONLINE_MODE: 'yb.ui.feature_flags.enable_pa_online_mode',
+  PA_ADVANCED_METRICS: 'yb.pa.advanced_metrics.enabled',
   AWS_COOLDOWN_HOURS: 'yb.aws.disk_resize_cooldown_hours',
   BLOCK_K8_OPERATOR: 'yb.kubernetes.operator.block_api_operator_owned_resources',
   BATCH_ROLLING_UPGRADE_FEATURE_FLAG: 'yb.task.upgrade.batch_roll_enabled',
@@ -105,7 +106,8 @@ export const RuntimeConfigKey = {
   OCI_ALLOW_INPLACE_MARKETPLACE_BASED_IMAGE_UPGRADE:
     'yb.oci.allow_boot_volume_replace_for_marketplace_based_images',
   SKIP_XCLUSTER_SNAPSHOT_SCHEDULES: 'yb.xcluster.db_scoped.skip_snapshot_schedules',
-  ENABLE_PRIMARY_RF_9: 'yb.universe.enable_primary_rf_9'
+  ENABLE_PRIMARY_RF_9: 'yb.universe.enable_primary_rf_9',
+  ALLOW_YNP_MANAGED_PROVIDER_EDIT: 'yb.provider.allow_ynp_managed_provider_edit'
 } as const;
 
 /** Query param to open Edit Config after navigating to /admin/advanced/global-config. */
@@ -270,6 +272,6 @@ export const MONITORING_PATH = 'monitoring';
 
 export const PerfAdvisorModalIntention = {
   ENABLE_OR_DISABLE_PA_COLLECTOR: 'enableOrDisablePACollector',
-  ENABLE_ADVANCED_OBSERVABILITY_ONLY: 'enableAdvancedObservabilityOnly',
-  DISABLE_ADVANCED_OBSERVABILITY_ONLY: 'disableAdvancedObservabilityOnly'
+  // Change the mode, or the destination, of a universe that is already registered.
+  EDIT_PA_COLLECTOR: 'editPACollector'
 };

@@ -333,9 +333,7 @@ DEFINE_RUNTIME_bool(use_cross_split_key_detection_algorithm, true,
     "space (hash-partitioned tables only).");
 TAG_FLAG(use_cross_split_key_detection_algorithm, advanced);
 
-DEFINE_RUNTIME_uint32(cdcsdk_retention_barrier_no_revision_interval_secs, 120,
-    "Duration for which CDCSDK retention barriers cannot be revised from the "
-    "cdcsdk_block_barrier_revision_start_time");
+DECLARE_uint32(cdcsdk_retention_barrier_no_revision_interval_secs);
 
 DEFINE_RUNTIME_bool(ycql_rocksdb_use_delta_encoding, true,
     "Whether to use delta encoding to compress keys inside data blocks for YCQL.");
@@ -2466,8 +2464,9 @@ Status Tablet::ApplyKeyValueRowOperations(
     rocksdb::WriteBatch intents_write_batch;
     docdb::NonTransactionalBatchWriter batcher(
         put_batch, write_hybrid_time, batch_hybrid_time, intents_db_.get(), &intents_write_batch,
-        GetSchemaPackingProvider(), frontiers, vector_indexes_->List().impl(), apply_to_storages,
-        table_type(), &can_advance_intents_flush_op_id_, xcluster_target_applied);
+        key_bounds_, GetSchemaPackingProvider(), frontiers, vector_indexes_->List().impl(),
+        apply_to_storages, table_type(), &can_advance_intents_flush_op_id_,
+        xcluster_target_applied);
 
     rocksdb::WriteBatch regular_write_batch;
     regular_write_batch.SetDirectWriter(&batcher);
@@ -3116,7 +3115,8 @@ docdb::ApplyTransactionState Tablet::ApplyIntents(const TransactionApplyData& da
   docdb::ApplyIntentsContext context(
       tablet_id(), data.transaction_id, data.apply_state, data.aborted, data.commit_ht, data.log_ht,
       min_running_ht, data.op_id, &key_bounds_, *metadata_, frontiers, intents_db_.get(),
-      vector_indexes, data.apply_to_storages, table_type(), std::move(complete_listener));
+      vector_indexes, data.apply_to_storages, data.resume_states.get(), table_type(),
+      std::move(complete_listener));
   docdb::IntentsWriter intents_writer(
       data.apply_state ? data.apply_state->key : Slice(), min_running_ht,
       intents_db_.get(), &context);
@@ -3126,6 +3126,11 @@ docdb::ApplyTransactionState Tablet::ApplyIntents(const TransactionApplyData& da
   // We don't set transaction field of put_batch, otherwise we would write another bunch of intents.
   WriteToRocksDB(frontiers, &regular_write_batch, StorageDbType::kRegular);
   return context.apply_state();
+}
+
+docdb::ApplyResumeStatesPtr Tablet::ResumeStatesFromStorages(
+    const docdb::StorageSet& storages, const SubtxnSet& aborted) {
+  return vector_indexes_->ResumeStatesFromStorages(storages, aborted);
 }
 
 template <class Ids>
@@ -3723,8 +3728,9 @@ Status Tablet::WriteMissingVectorReverseMappings(const TableInfo& table_info, co
 
   docdb::ConsensusFrontiers frontiers;
   vector_index::VectorLSMChunkHolds chunk_holds;
+  const auto apply_to_storages = docdb::StorageSet::All();
   docdb::VectorIndexesUpdater updater(
-      /* indexes= */ nullptr, *metadata_, frontiers, docdb::StorageSet::All(), chunk_holds);
+      /* indexes= */ nullptr, *metadata_, frontiers, apply_to_storages, chunk_holds);
   for (iter->Seek(table_key_prefix);
        iter->Valid() && iter->key().starts_with(table_key_prefix); iter->Next()) {
     if (++num_scanned % kEntriesPerWrite == 0) {

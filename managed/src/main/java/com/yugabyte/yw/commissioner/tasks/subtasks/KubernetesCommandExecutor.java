@@ -31,6 +31,7 @@ import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ProviderInitializer;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.aeon.AeonMetricsExport;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcManager;
@@ -51,6 +52,7 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ExposingServiceState;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UniverseTaskParams;
+import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.CertificateInfo;
 import com.yugabyte.yw.models.InstanceType;
@@ -65,6 +67,7 @@ import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.PlacementInfo.PlacementAZ;
 import com.yugabyte.yw.models.helpers.UpgradeDetails;
 import com.yugabyte.yw.models.helpers.UpgradeDetails.YsqlMajorVersionUpgradeState;
+import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
 import com.yugabyte.yw.models.helpers.provider.region.WellKnownIssuerKind;
 import io.fabric8.kubernetes.api.model.Pod;
 import io.fabric8.kubernetes.api.model.Service;
@@ -84,6 +87,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -198,6 +202,7 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
   private final YbcManager ybcManager;
   private final OtelCollectorConfigGenerator otelCollectorConfigGenerator;
   private final PgDataOwnershipPostRenderer pgDataOwnershipPostRenderer;
+  private final AeonMetricsExport aeonMetricsExport;
 
   @Inject
   protected KubernetesCommandExecutor(
@@ -206,13 +211,15 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
       FileHelperService fileHelperService,
       YbcManager ybcManager,
       OtelCollectorConfigGenerator otelCollectorConfigGenerator,
-      PgDataOwnershipPostRenderer pgDataOwnershipPostRenderer) {
+      PgDataOwnershipPostRenderer pgDataOwnershipPostRenderer,
+      AeonMetricsExport aeonMetricsExport) {
     super(baseTaskDependencies);
     this.kubernetesManagerFactory = kubernetesManagerFactory;
     this.fileHelperService = fileHelperService;
     this.ybcManager = ybcManager;
     this.otelCollectorConfigGenerator = otelCollectorConfigGenerator;
     this.pgDataOwnershipPostRenderer = pgDataOwnershipPostRenderer;
+    this.aeonMetricsExport = aeonMetricsExport;
   }
 
   static final Pattern nodeNamePattern = Pattern.compile(".*-n(\\d+)+");
@@ -467,6 +474,7 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
                 overridesFile,
                 null /* postRendererPath */,
                 taskParams().waitForReady);
+        recordAeonPipeline();
         break;
       case HELM_UPGRADE:
         handleHelmUpgradeAutoRecovery();
@@ -496,6 +504,7 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
             postRenderer.cleanup();
           }
         }
+        recordAeonPipeline();
         break;
       case UPDATE_NUM_NODES:
         int numNodes = this.getNumNodes();
@@ -954,6 +963,38 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
       parent.put(key, value);
     }
     return (Map<String, Object>) value;
+  }
+
+  /**
+   * Records the Aeon ingest key and scrape interval the release now has, once helm has written it.
+   * The key is in the collector's Secret, whose file the pods' collectors reread, so it counts at
+   * once. The interval is in the collector config, which a pod only takes when it is restarted, so
+   * it counts once the release's pods are: on install, or at the last step of a rolling upgrade,
+   * which releases the tserver partition after the masters have rolled. A non-restart upgrade keeps
+   * the tserver partition at the pod count.
+   */
+  private void recordAeonPipeline() {
+    Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
+    Optional<AeonIntegration> integration = aeonMetricsExport.integration(universe);
+    UUID keyId =
+        integration.flatMap(AeonIntegration::currentKey).map(AeonIngestKey::getId).orElse(null);
+    Integer interval = integration.map(AeonIntegration::getMetricsScrapeIntervalSec).orElse(null);
+    boolean podsRestarted =
+        taskParams().commandType == CommandType.HELM_INSTALL || taskParams().tserverPartition == 0;
+    UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+    if (Objects.equals(keyId, details.getAeonIngestKeyId())
+        && (!podsRestarted || Objects.equals(interval, details.getPaMetricsScrapeIntervalSec()))) {
+      return;
+    }
+    Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> {
+          u.getUniverseDetails().setAeonIngestKeyId(keyId);
+          if (podsRestarted) {
+            u.getUniverseDetails().setPaMetricsScrapeIntervalSec(interval);
+          }
+        },
+        false);
   }
 
   private String generateHelmOverride() {
@@ -1575,13 +1616,27 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
           tserverGFlags, TIMESTAMP_HISTORY_RETENTION_GFLAG_MAP);
     }
 
+    // The sidecar the pods run, set in the nodeExporter overrides below. The collector's
+    // node_exporter scrape job is built from the same value.
+    OtelCollectorConfigGenerator.K8sNodeExporterSidecar nodeExporterSidecar =
+        KubernetesUtil.isNodeExporterSidecarEnabled(
+                taskParams().ybSoftwareVersion, universeFromDB, confGetter)
+            ? new OtelCollectorConfigGenerator.K8sNodeExporterSidecar(
+                universeFromDBParams.communicationPorts.nodeExporterPort,
+                KubernetesUtil.isNodeExporterSidecarTlsEnabled(
+                    taskParams().ybSoftwareVersion, universeFromDB, confGetter))
+            : null;
+
     // Add overrides for OpenTelemetry. The telemetry state arrives in the subtask params
     // (KubernetesTaskBase.getDesiredTelemetryConfig): the persisted export_telemetry_config row
     // for regular helm flows, or the full desired state while the export-telemetry configure task
     // runs. Null means no telemetry has been configured for the universe yet.
     TelemetryConfig telemetryConfig =
         taskParams().telemetryConfig != null ? taskParams().telemetryConfig : new TelemetryConfig();
-    if (telemetryConfig.hasAnyConfig()) {
+    // The Aeon pipeline alone needs the collector too. It is only allowed on charts that take the
+    // full collector config.
+    boolean aeonPipeline = aeonMetricsExport.isOn(universeFromDB);
+    if (telemetryConfig.hasAnyConfig() || aeonPipeline) {
       // Only audit/query logging contribute PostgreSQL settings; don't touch the gflag for
       // metrics-only or log-only (master/tserver glog) configs.
       if (telemetryConfig.requiresYsqlPgConfCsv()) {
@@ -1615,7 +1670,8 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
                 telemetryConfig,
                 podPlacement,
                 logLinePrefix,
-                primaryClusterIntent);
+                primaryClusterIntent,
+                nodeExporterSidecar);
         otelOverrides = new HashMap<>();
         otelOverrides.put("enabled", otelConfig.isEnabled());
         otelOverrides.put("config", otelConfig.getConfig());
@@ -1623,8 +1679,10 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         // Metrics are scraped pod-locally and yb-master glog lives in the yb-master pod, so the
         // chart must also inject the collector sidecar into yb-master pods when either metrics
         // export or master log export is active.
+        // The Aeon pipeline scrapes the masters too.
         otelOverrides.put(
-            "runOnMaster", OtelCollectorUtil.isOtelSidecarNeededOnK8sMasterPods(telemetryConfig));
+            "runOnMaster",
+            aeonPipeline || OtelCollectorUtil.isOtelSidecarNeededOnK8sMasterPods(telemetryConfig));
       } else {
         // Older charts assemble the config themselves from structured Helm values.
         otelOverrides =
@@ -1855,15 +1913,10 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     }
     // Done after all overrides, so none can turn the sidecar or its TLS on or off or move its port.
     Map<String, Object> nodeExporter = getOrCreateMap(overrides, "nodeExporter");
-    if (KubernetesUtil.isNodeExporterSidecarEnabled(
-        taskParams().ybSoftwareVersion, universeFromDB, confGetter)) {
+    if (nodeExporterSidecar != null) {
       nodeExporter.put("enabled", true);
-      nodeExporter.put("port", universeFromDBParams.communicationPorts.nodeExporterPort);
-      getOrCreateMap(nodeExporter, "tls")
-          .put(
-              "enabled",
-              KubernetesUtil.isNodeExporterSidecarTlsEnabled(
-                  taskParams().ybSoftwareVersion, universeFromDB, confGetter));
+      nodeExporter.put("port", nodeExporterSidecar.getPort());
+      getOrCreateMap(nodeExporter, "tls").put("enabled", nodeExporterSidecar.isHttps());
     } else {
       nodeExporter.put("enabled", false);
       getOrCreateMap(nodeExporter, "tls").put("enabled", false);

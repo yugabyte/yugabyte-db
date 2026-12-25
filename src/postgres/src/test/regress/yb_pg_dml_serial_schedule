@@ -7,4 +7,5 @@ test: yb.depd.part_test_int4_ops
 
 test: yb.port.insert
 test: yb.port.insert_conflict
+test: delete
 test: yb.port.incremental_sort

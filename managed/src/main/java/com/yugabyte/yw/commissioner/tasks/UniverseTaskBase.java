@@ -39,6 +39,7 @@ import com.yugabyte.yw.commissioner.tasks.UniverseDefinitionTaskBase.PortType;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.commissioner.tasks.params.ServerSubTaskParams;
 import com.yugabyte.yw.commissioner.tasks.subtasks.*;
+import com.yugabyte.yw.commissioner.tasks.subtasks.ManageOtelCollector;
 import com.yugabyte.yw.commissioner.tasks.subtasks.check.CheckCpuCgroup;
 import com.yugabyte.yw.commissioner.tasks.subtasks.check.CheckGlibc;
 import com.yugabyte.yw.commissioner.tasks.subtasks.check.CheckLocale;
@@ -97,12 +98,14 @@ import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
+import com.yugabyte.yw.common.export.TelemetryConfig;
 import com.yugabyte.yw.common.gflags.AutoFlagUtil;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.common.kms.util.EncryptionAtRestUtil;
 import com.yugabyte.yw.common.nodeui.DumpEntitiesResponse;
 import com.yugabyte.yw.common.operator.KubernetesOperatorStatusUpdater;
+import com.yugabyte.yw.common.pa.PaRegistrationMode;
 import com.yugabyte.yw.common.rollback.TaskRollbackModule;
 import com.yugabyte.yw.common.utils.ManagedLoadBalancerUtil;
 import com.yugabyte.yw.forms.BackupRequestParams;
@@ -131,6 +134,7 @@ import com.yugabyte.yw.forms.XClusterConfigTaskParams;
 import com.yugabyte.yw.forms.YbcThrottleParameters;
 import com.yugabyte.yw.forms.backuprestore.BackupScheduleTaskParams;
 import com.yugabyte.yw.metrics.MetricQueryHelper;
+import com.yugabyte.yw.models.AeonIntegration;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Backup;
 import com.yugabyte.yw.models.Backup.BackupCategory;
@@ -139,6 +143,7 @@ import com.yugabyte.yw.models.CertificateInfo;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.DrConfig;
 import com.yugabyte.yw.models.HighAvailabilityConfig;
+import com.yugabyte.yw.models.KmsHistory;
 import com.yugabyte.yw.models.NodeAgent;
 import com.yugabyte.yw.models.PitrConfig;
 import com.yugabyte.yw.models.Provider;
@@ -172,6 +177,7 @@ import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.StateTransitionDetails;
 import com.yugabyte.yw.models.helpers.TableDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
+import com.yugabyte.yw.models.helpers.aeon.AeonIngestKey;
 import io.ebean.Model;
 import java.io.File;
 import java.io.IOException;
@@ -180,6 +186,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
@@ -1389,6 +1396,59 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     return subTaskGroup;
   }
 
+  /**
+   * Adds a precheck that fails the task if YBA cannot get the active universe key from KMS. Use it
+   * in tasks that stop, start or restart masters, so they do not leave masters without the key.
+   */
+  protected void createCheckUniverseKeyInKmsTask(Universe universe) {
+    // Not EncryptionAtRestUtil.getNumUniverseKeys: it turns a DB error into 0, which would skip
+    // the check.
+    if (KmsHistory.countUniverseKeysWithActiveMasterKey(universe.getUniverseUUID()) == 0
+        || !confGetter.getConfForScope(universe, UniverseConfKeys.kmsUniverseKeyPrecheckEnabled)) {
+      return;
+    }
+    doInPrecheckSubTaskGroup(
+        "CheckUniverseKeyInKms",
+        subTaskGroup -> {
+          CheckUniverseKeyInKms.Params params = new CheckUniverseKeyInKms.Params();
+          params.setUniverseUUID(universe.getUniverseUUID());
+          CheckUniverseKeyInKms task = createTask(CheckUniverseKeyInKms.class);
+          task.initialize(params);
+          subTaskGroup.addSubTask(task);
+        });
+  }
+
+  /** Whether the YBA cache holds the active universe key, so a key push needs no KMS call. */
+  private boolean isActiveUniverseKeyCached(Universe universe) {
+    KmsHistory activeKey = EncryptionAtRestUtil.getActiveKey(universe.getUniverseUUID());
+    // SetUniverseKey treats a key with no keyRef as no key.
+    return activeKey != null
+        && StringUtils.isNotEmpty(activeKey.getUuid().keyRef)
+        && EncryptionAtRestUtil.getUniverseKeyCacheEntry(
+                universe.getUniverseUUID(), Base64.getDecoder().decode(activeKey.getUuid().keyRef))
+            != null;
+  }
+
+  /** Whether this run finishes a task that already started changing the universe. */
+  protected boolean finishesStartedTask() {
+    return !isFirstTry();
+  }
+
+  /**
+   * Whether this run does the KMS key check. A run that finishes a started task skips it if the key
+   * push can use the YBA cache, which a YBA restart empties.
+   */
+  protected boolean checksUniverseKeyOnThisTry(Universe universe) {
+    if (finishesStartedTask() && isActiveUniverseKeyCached(universe)) {
+      log.info(
+          "Skipping the KMS key check for universe {}: this run finishes a started task and the"
+              + " key is in the YBA cache",
+          universe.getUniverseUUID());
+      return false;
+    }
+    return true;
+  }
+
   public SubTaskGroup createDestroyEncryptionAtRestTask() {
     SubTaskGroup subTaskGroup = createSubTaskGroup("DestroyEncryptionAtRest");
     DestroyEncryptionAtRest task = createTask(DestroyEncryptionAtRest.class);
@@ -1482,26 +1542,37 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   /**
    * Captures the delta between the clean pre-task universe definition and the intended target
    * definition. Invoked from the freeze callback wrapper in {@link #createFreezeUniverseTask} after
-   * the freeze callback, using the pre-lock snapshot as {@code beforeUDTP}. A rerun of an attempt
-   * that left the rollback-safe window keeps that attempt's pre-edit state as "before" instead, and
-   * stays not rollbackable.
+   * the freeze callback, using the pre-lock snapshot as {@code beforeUDTP}. A rerun keeps the
+   * failed attempt's "before", rollbackSafe and rollbackSupported, and diffs that "before" against
+   * its own target.
    */
   protected void captureStateTransitionDelta(
       Universe universe,
       UniverseDefinitionTaskParams beforeUDTP,
       UniverseDefinitionTaskParams targetUDTP) {
-    // A checkpoint is still here only if an earlier attempt failed and this rerun took over its
-    // placement lock. If that attempt crossed its rollback checkpoint (left the rollback-safe
-    // window), the current universe is no longer the real pre-edit state. Keep the earlier
-    // checkpoint's "before", which still is, and stay non-rollbackable.
+    // A checkpoint is still here only if this task took over the placement lock of a failed task.
+    // A rerun (same task type) keeps it whole: the failed attempt may have changed nodes inside the
+    // rollback-safe window (a VM image upgrade records each finished node's image), so the current
+    // universe is no longer the pre-task state. Another task type taking over the lock, such as
+    // the ReadOnlyClusterDelete that rolls back a failed ReadOnlyClusterCreate, gets its own
+    // checkpoint, unless the failed task already left its safe window: then the current universe
+    // isn't the pre-task state either, so it keeps that "before" and stays not rollbackable.
     StateTransitionDetails existing = universe.getStateTransitionDetails();
-    boolean rollbackSafe = existing == null || existing.isRollbackSafe();
+    boolean rerun =
+        existing != null
+            && isPlacementLockHeldBy(beforeUDTP, getTaskExecutor().getTaskType(getClass()));
+    boolean keepBefore = existing != null && (rerun || !existing.isRollbackSafe());
+    boolean rollbackSafe = !keepBefore || existing.isRollbackSafe();
+    // Boxed: checkpoints from older builds have no marker, and a rerun keeps that.
+    Boolean rollbackSupported =
+        rerun ? existing.getRollbackSupported() : Boolean.valueOf(isRollbackSupported());
     UniverseDefinitionTaskParams before = beforeUDTP;
-    if (!rollbackSafe) {
+    if (keepBefore) {
       log.info(
-          "Universe {} keeps the pre-edit state and rollbackSafe=false of an earlier failed"
-              + " attempt",
-          universe.getUniverseUUID());
+          "Universe {} keeps the pre-task state of the failed task (rerun={}, rollbackSafe={})",
+          universe.getUniverseUUID(),
+          rerun,
+          rollbackSafe);
       before = existing.getBeforeUniverseDetails();
     }
     // state_transition_details is saved without the redaction universe_details_json gets, so
@@ -1512,8 +1583,20 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
             RedactingService.filterSecretFieldsForStorage(Json.toJson(before)),
             RedactingService.filterSecretFieldsForStorage(Json.toJson(targetUDTP)),
             new NodeDetailsArrayComparator());
-    universe.setStateTransitionDetails(new StateTransitionDetails(rollbackSafe, delta));
+    universe.setStateTransitionDetails(
+        new StateTransitionDetails(rollbackSafe, delta, rollbackSupported));
     auditService.updateTaskDiff(getTaskUUID(), DeltaEvaluator.generateOnlyDelta(delta));
+  }
+
+  /**
+   * Whether this build's rollback of this task type restores its checkpoint, recorded in the
+   * checkpoint as {@code rollbackSupported}. Not {@code @CanRollback} or the rollback task map:
+   * those also cover tasks such as SoftwareUpgradeYB and ReadOnlyClusterCreate, whose rollback is a
+   * separate task that ignores the checkpoint, and which never mark it unsafe.
+   */
+  protected boolean isRollbackSupported() {
+    return getCommissioner()
+        .rollbackRequiresStateTransitionDetails(getTaskExecutor().getTaskType(getClass()));
   }
 
   /**
@@ -1546,7 +1629,16 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
 
   /** Whether the universe's placement lock is held by a task of the given type. */
   protected static boolean isPlacementLockHeldBy(Universe universe, TaskType taskType) {
-    UUID taskUuid = universe.getUniverseDetails().placementModificationTaskUuid;
+    return isPlacementLockHeldBy(universe.getUniverseDetails(), taskType);
+  }
+
+  /**
+   * As {@link #isPlacementLockHeldBy(Universe, TaskType)}, for a snapshot of the universe details,
+   * such as the one taken before this task's freeze took the lock.
+   */
+  private static boolean isPlacementLockHeldBy(
+      UniverseDefinitionTaskParams universeDetails, TaskType taskType) {
+    UUID taskUuid = universeDetails.placementModificationTaskUuid;
     return taskUuid != null
         && TaskInfo.maybeGet(taskUuid).map(t -> t.getTaskType() == taskType).orElse(false);
   }
@@ -3744,6 +3836,146 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     }
     getRunnableTask().addSubTaskGroup(subTaskGroup);
     return subTaskGroup;
+  }
+
+  /**
+   * Registers the universe with its Perf Advisor collector, in the mode asked: with YBM first when
+   * it sends to an Aeon integration, then with the destination on the collector, then the universe
+   * itself.
+   */
+  protected void createPaRegistrationTasks(
+      UUID universeUuid,
+      UUID paCollectorUuid,
+      @Nullable PaRegistrationMode mode,
+      @Nullable UUID paEndpointUuid,
+      @Nullable UUID aeonIntegrationUuid) {
+    // YBM hears of the universe before its collector is told to send YBM anything, and what YBM
+    // refuses fails the task here.
+    if (mode != null && mode.requiresExportConfig() && aeonIntegrationUuid != null) {
+      SubTaskGroup aeonGroup =
+          createSubTaskGroup("RegisterUniverseWithAeon", SubTaskGroupType.ConfigureUniverse);
+      RegisterUniverseWithAeon.Params aeonParams = new RegisterUniverseWithAeon.Params();
+      aeonParams.setUniverseUUID(universeUuid);
+      aeonParams.aeonIntegrationUuid = aeonIntegrationUuid;
+      RegisterUniverseWithAeon aeonTask = createTask(RegisterUniverseWithAeon.class);
+      aeonTask.initialize(aeonParams);
+      aeonTask.setUserTaskUUID(getUserTaskUUID());
+      aeonGroup.addSubTask(aeonTask);
+      getRunnableTask().addSubTaskGroup(aeonGroup);
+    }
+
+    // The destination has to exist on the collector before a universe can name it, so this runs
+    // as its own group ahead of the registration rather than inside it.
+    if (mode != null && mode.requiresExportConfig()) {
+      SubTaskGroup pushGroup =
+          createSubTaskGroup("PushPaExportConfig", SubTaskGroupType.ConfigureUniverse);
+      PushPaExportConfig.Params pushParams = new PushPaExportConfig.Params();
+      pushParams.setUniverseUUID(universeUuid);
+      pushParams.paCollectorUuid = paCollectorUuid;
+      pushParams.paEndpointUuid = paEndpointUuid;
+      pushParams.aeonIntegrationUuid = aeonIntegrationUuid;
+      PushPaExportConfig pushTask = createTask(PushPaExportConfig.class);
+      pushTask.initialize(pushParams);
+      pushTask.setUserTaskUUID(getUserTaskUUID());
+      pushGroup.addSubTask(pushTask);
+      getRunnableTask().addSubTaskGroup(pushGroup);
+    }
+
+    SubTaskGroup subTaskGroup =
+        createSubTaskGroup("RegisterUniverseWithPaCollector", SubTaskGroupType.ConfigureUniverse);
+    RegisterUniverseWithPaCollector.Params subtaskParams =
+        new RegisterUniverseWithPaCollector.Params();
+    subtaskParams.setUniverseUUID(universeUuid);
+    subtaskParams.paCollectorUuid = paCollectorUuid;
+    subtaskParams.mode = mode;
+    subtaskParams.paEndpointUuid = paEndpointUuid;
+    subtaskParams.aeonIntegrationUuid = aeonIntegrationUuid;
+    RegisterUniverseWithPaCollector task = createTask(RegisterUniverseWithPaCollector.class);
+    task.initialize(subtaskParams);
+    task.setUserTaskUUID(getUserTaskUUID());
+    subTaskGroup.addSubTask(task);
+    getRunnableTask().addSubTaskGroup(subTaskGroup);
+  }
+
+  /**
+   * Unregisters the universe from its Perf Advisor collector, or with {@code
+   * keepForAdvancedMetrics} switches its collection OFF where PA metrics are on.
+   */
+  protected void createPaUnregistrationTasks(UUID universeUuid, boolean keepForAdvancedMetrics) {
+    SubTaskGroup subTaskGroup =
+        createSubTaskGroup("UnregisterUniverseFromPaCollector", SubTaskGroupType.ConfigureUniverse);
+    UnregisterUniverseFromPaCollector.Params subtaskParams =
+        new UnregisterUniverseFromPaCollector.Params();
+    subtaskParams.setUniverseUUID(universeUuid);
+    subtaskParams.keepForAdvancedMetrics = keepForAdvancedMetrics;
+    UnregisterUniverseFromPaCollector task = createTask(UnregisterUniverseFromPaCollector.class);
+    task.initialize(subtaskParams);
+    task.setUserTaskUUID(getUserTaskUUID());
+    subTaskGroup.addSubTask(task);
+    getRunnableTask().addSubTaskGroup(subTaskGroup);
+  }
+
+  /**
+   * Brings the collectors of the universe's VM nodes in line with the Aeon pipeline the universe
+   * has just gained or lost: rewrites their config, installing the collector where the universe
+   * gains the pipeline and stopping it where nothing else needs it, then records the scrape
+   * interval and ingest key the nodes run with. Runs after the subtask that sets or clears the
+   * universe's Aeon integration, as the config is generated from the universe as it is then.
+   * Kubernetes nodes are not touched: a sidecar's config changes only with its pod.
+   *
+   * <p>What is recorded is the integration as it is now, {@code sendingTo}, or nothing when the
+   * universe stops sending. The nodes get the integration as it is when they are written, which a
+   * rotation or an edit in between makes newer than the record. That only makes the sync loop write
+   * them again; a record never claims a key or interval the nodes may lack.
+   */
+  protected void createAeonPipelineTasks(Universe universe, @Nullable AeonIntegration sendingTo) {
+    boolean sending = sendingTo != null;
+    if (!sending && !universe.getUniverseDetails().otelCollectorEnabled) {
+      return;
+    }
+    List<NodeDetails> nodes =
+        universe.getNodes().stream()
+            .filter(n -> n.state == NodeState.Live && (n.isMaster || n.isTserver))
+            .filter(
+                n ->
+                    universe.getCluster(n.placementUuid).getProviderCloudType(n)
+                        != CloudType.kubernetes)
+            .collect(Collectors.toList());
+    if (nodes.isEmpty()) {
+      return;
+    }
+    if (sending) {
+      createUpdateUniverseFieldsTask(u -> u.getUniverseDetails().otelCollectorEnabled = true);
+    }
+    SubTaskGroup group =
+        createSubTaskGroup("ManageOtelCollector", SubTaskGroupType.ManageOtelCollector);
+    TelemetryConfig telemetryConfig = OtelCollectorUtil.getCurrentTelemetryConfig(universe);
+    List<Cluster> clusters = universe.getUniverseDetails().clusters;
+    for (NodeDetails node : nodes) {
+      Cluster cluster = universe.getCluster(node.placementUuid);
+      ManageOtelCollector.Params params = new ManageOtelCollector.Params();
+      params.nodeName = node.nodeName;
+      params.setUniverseUUID(universe.getUniverseUUID());
+      params.azUuid = node.azUuid;
+      params.installOtelCollector = sending;
+      params.otelCollectorEnabled = true;
+      params.telemetryConfig = telemetryConfig;
+      params.deviceInfo = cluster.userIntent.evaluateDeviceInfoForNode(node);
+      params.gflags = GFlagsUtil.getGFlagsForNode(node, ServerType.TSERVER, cluster, clusters);
+      ManageOtelCollector task = createTask(ManageOtelCollector.class);
+      task.initialize(params);
+      task.setUserTaskUUID(getUserTaskUUID());
+      group.addSubTask(task);
+    }
+    getRunnableTask().addSubTaskGroup(group);
+    Integer interval = sending ? sendingTo.getMetricsScrapeIntervalSec() : null;
+    UUID keyId = sending ? sendingTo.currentKey().map(AeonIngestKey::getId).orElse(null) : null;
+    createUpdateUniverseFieldsTask(
+        u -> {
+          u.getUniverseDetails().setPaMetricsScrapeIntervalSec(interval);
+          u.getUniverseDetails().setAeonIngestKeyId(keyId);
+        });
+    createSwamperTargetUpdateTask(false);
   }
 
   /**

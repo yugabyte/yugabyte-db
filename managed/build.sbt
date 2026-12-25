@@ -330,7 +330,7 @@ libraryDependencies ++= Seq(
   // aarch64 binaries (same PG 14.5) so the embedded server starts natively there.
   "io.zonky.test.postgres" % "embedded-postgres-binaries-darwin-arm64v8" % "14.5.0" % Test,
   "org.springframework" % "spring-test" % "5.3.9" % Test,
-  "com.yugabyte" % "yba-client-v2" % "1.8.27" % Test,
+  "com.yugabyte" % "yba-client-v2" % "1.8.29" % Test,
   // yba-client-v2's ApiClient registers MultiPartFeature. The POM it installs is the shade
   // plugin's dependency-reduced one, which drops all compile deps, so declare this one here.
   "org.glassfish.jersey.media" % "jersey-media-multipart" % "2.41" % Test,
@@ -784,7 +784,7 @@ lazy val javagen = project.in(file("client/java"))
     openApiGenerateApiTests := SettingDisabled,
     openApiValidateSpec := SettingDisabled,
     openApiConfigFile := "client/java/openapi-java-config.json",
-    version := "1.0.9",
+    version := "1.0.11",
     openApiHttpUserAgent := s"yba-java-client/${version.value}",
     target := file("client/java/target/v1"),
   )
@@ -801,7 +801,7 @@ lazy val javaGenV2Client = project.in(file("client/java"))
     openApiConfigFile := "client/java/openapi-java-config-v2.json",
     openApiGlobalProperties += ("skipFormModel" -> "false"),
     openApiTemplateDir := (baseDirectory.value / resDir / "openapi_templates/clients/v2").absolutePath,
-    version := "1.8.27",
+    version := "1.8.29",
     openApiHttpUserAgent := s"yba-java-client/${version.value}",
     target := file("client/java/target/v2"),
   )
@@ -1083,6 +1083,10 @@ Universal / javaOptions += "-Debean.registerShutdownHook=false"
 // Java code, with the same results.
 Universal / javaOptions += "-J-XX:-UseBASE64Intrinsics"
 
+// Keep BouncyCastle off its native random source: its RDSEED reads fail on hosts where RDSEED is
+// exhausted. It then seeds from getInstanceStrong(); EntropySourceConfig picks that source.
+Universal / javaOptions += "-Dorg.bouncycastle.native.cpu_variant=java"
+
 Universal / mappings ++= {
   compileYbaCliBinary.value.flatMap { folderPath =>
     val folder = file(folderPath)
@@ -1128,10 +1132,10 @@ runPlatform := {
 dependencyOverrides += "org.bouncycastle" % "bc-fips" % bouncyCastleFipsVersion
 dependencyOverrides += "org.bouncycastle" % "bcutil-fips" % bouncyCastleUtilFipsVersion
 
-libraryDependencies += "org.yb" % "yb-client" % "0.8.125-SNAPSHOT"
+libraryDependencies += "org.yb" % "yb-client" % "0.8.126-SNAPSHOT"
 libraryDependencies += "org.yb" % "ybc-client" % "2.2.0.4-b16"
 libraryDependencies += "org.yb" % "yb-perf-advisor" % "1.0.0-b35"
-libraryDependencies += "com.yugabyte.troubleshoot" % "perf-advisor-client" % "0.2.0"
+libraryDependencies += "com.yugabyte.troubleshoot" % "perf-advisor-client" % "0.4.0"
 
 libraryDependencies ++= Seq(
   "io.netty" % "netty-tcnative-boringssl-static" % "2.0.86.Final",

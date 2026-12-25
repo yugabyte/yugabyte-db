@@ -13,6 +13,10 @@
 
 #include "yb/docdb/apply_transaction_state.h"
 
+#include "yb/docdb/docdb.h"
+
+#include "yb/dockv/key_bytes.h"
+
 #include "yb/util/format.h"
 #include "yb/util/tostring.h"
 
@@ -25,6 +29,46 @@ std::string ApplyTransactionState::ToString() const {
 
 std::string ApplyStateWithCommitInfo::ToString() const {
   return YB_STRUCT_TO_STRING(state, commit_ht, apply_op_id, log_ht);
+}
+
+ApplyTransactionState ApplyResumeStates::StartState(const TransactionId& transaction_id) const {
+  const ApplyTransactionState* result = nullptr;
+  auto check = [&result](const ApplyTransactionState& state) {
+    if (!result || state.key < result->key) {
+      result = &state;
+    }
+  };
+  if (regular) {
+    check(*regular);
+  }
+  for (const auto& [_, state] : vector_indexes) {
+    check(state);
+  }
+  if (!result) {
+    return {};
+  }
+  if (result->active()) {
+    return *result;
+  }
+  return ApplyTransactionState {
+    .key = TransactionApplyStartKey(transaction_id),
+    .write_id = 0,
+    .aborted = result->aborted,
+  };
+}
+
+std::string ApplyResumeStates::ToString() const {
+  return YB_STRUCT_TO_STRING(regular, vector_indexes);
+}
+
+std::string PendingApplyState::ToString() const {
+  return YB_STRUCT_TO_STRING(state, commit_ht, apply_op_id, log_ht, resume_states);
+}
+
+std::string TransactionApplyStartKey(const TransactionId& transaction_id) {
+  dockv::KeyBytes result;
+  AppendTransactionKeyPrefix(transaction_id, &result);
+  return result.ToStringBuffer();
 }
 
 } // namespace yb::docdb

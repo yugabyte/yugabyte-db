@@ -27,9 +27,11 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
 import java.io.IOException;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import okhttp3.HttpUrl;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
+import okhttp3.mockwebserver.RecordedRequest;
 import org.junit.Before;
 import org.junit.Test;
 import play.libs.Json;
@@ -118,6 +120,53 @@ public class PerfAdvisorEndpointApiControllerImpTest extends FakeDBApplication {
   }
 
   @Test
+  public void testVerifyTlsDefaultsOnAndAnEditThatOmitsItKeepsIt() throws IOException {
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      registerCollector(server);
+      server.enqueue(new MockResponse().setBody(VALID_REPORT));
+      JsonNode created = created(post(spec("byoc-prod")));
+      UUID uuid = UUID.fromString(created.get("info").get("uuid").asText());
+      assertThat(created.get("spec").get("verify_tls").asBoolean(), equalTo(true));
+
+      // Turned off, and the collector is asked to probe the destination without verifying.
+      ObjectNode off = spec("byoc-prod");
+      off.put("verify_tls", false);
+      server.enqueue(new MockResponse().setBody(VALID_REPORT));
+      assertThat(
+          doRequestWithAuthTokenAndBody("PUT", endpointUrl(uuid), authToken, off).status(),
+          equalTo(OK));
+      assertThat(
+          PerfAdvisorEndpoint.createQuery().idEq(uuid).findOne().isVerifyTls(), equalTo(false));
+      RecordedRequest probe = lastRequest(server);
+      assertThat(
+          Json.parse(probe.getBody().readUtf8()).get("spec").get("verify_tls").asBoolean(),
+          equalTo(false));
+
+      // A client that predates the field leaves it as it was.
+      server.enqueue(new MockResponse().setBody(VALID_REPORT));
+      assertThat(
+          doRequestWithAuthTokenAndBody("PUT", endpointUrl(uuid), authToken, spec("byoc-prod"))
+              .status(),
+          equalTo(OK));
+      assertThat(
+          PerfAdvisorEndpoint.createQuery().idEq(uuid).findOne().isVerifyTls(), equalTo(false));
+    }
+  }
+
+  private static RecordedRequest lastRequest(MockWebServer server) {
+    RecordedRequest last = null;
+    try {
+      for (RecordedRequest r; (r = server.takeRequest(0, TimeUnit.SECONDS)) != null; ) {
+        last = r;
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+    return last;
+  }
+
+  @Test
   public void testCreateRejectsADuplicateName() throws IOException {
     try (MockWebServer server = new MockWebServer()) {
       server.start();
@@ -189,7 +238,7 @@ public class PerfAdvisorEndpointApiControllerImpTest extends FakeDBApplication {
                     authToken));
 
     assertThat(list.status(), equalTo(BAD_REQUEST));
-    assertThat(contentAsString(list), containsString("online mode is not enabled"));
+    assertThat(contentAsString(list), containsString("connected mode is not enabled"));
   }
 
   @Test

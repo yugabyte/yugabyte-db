@@ -106,14 +106,8 @@ using std::vector;
 DEFINE_test_flag(int32, delay_init_tablet_peer_ms, 0,
                  "Wait before executing init tablet peer for specified amount of milliseconds.");
 
-DEFINE_UNKNOWN_int32(cdc_min_replicated_index_considered_stale_secs, 1800,
-    "If cdc_min_replicated_index hasn't been replicated in this amount of time, we reset its"
-    "value to max int64 to avoid retaining any logs");
-
-DEFINE_RUNTIME_int32(cdc_min_replicated_index_considered_stale_secs_master, 14400 /* 4 hours */,
-    "Same as cdc_min_replicated_index_considered_stale_secs but applied to the sys catalog tablet "
-    "on master. A higher default (4 hours) prevents premature reset of retention barriers on "
-    "master followers that receive less frequent barrier updates.");
+DECLARE_int32(cdc_min_replicated_index_considered_stale_secs);
+DECLARE_int32(cdc_min_replicated_index_considered_stale_secs_master);
 
 DEFINE_UNKNOWN_bool(propagate_safe_time, true,
     "Propagate safe time to read from leader to followers");

@@ -284,8 +284,13 @@ Status ForEachDeletedVectorId(Slice ids, const F& f) {
 }
 
 Status TombstoneVectorReverseMappingIds(
-    rocksdb::DirectWriteHandler& handler, Slice ids, DocHybridTime write_ht) {
-  if (FLAGS_TEST_vector_index_skip_reverse_mapping_write) {
+    SchemaPackingProvider& schema_packing_provider, rocksdb::DirectWriteHandler& handler, Slice ids,
+    DocHybridTime write_ht) {
+  if (ids.empty() || FLAGS_TEST_vector_index_skip_reverse_mapping_write) {
+    return Status::OK();
+  }
+  // The ids do not say which table they are from, so this is decided for the whole tablet.
+  if (!schema_packing_provider.MayHaveVectorReverseMapping()) {
     return Status::OK();
   }
   DocHybridTimeBuffer ht_buf;
@@ -813,14 +818,11 @@ ApplyIntentsContext::ApplyIntentsContext(
     ConsensusFrontiers& frontiers,
     rocksdb::DB* intents_db,
     DocVectorIndexesPtr vector_indexes,
-    const docdb::StorageSet& apply_to_storages,
+    const StorageSet& apply_to_storages,
+    const ApplyResumeStates* resume_states,
     TableType table_type,
     ApplyIntentsContextCompleteListener complete_listener)
-      // TODO(vector_index): Add support for large transactions. Their later chunks are applied by
-      // ApplyIntentsTask, which carries apply_to_storages across vector index list changes, which
-      // StorageSet does not support yet; see the TODO in docdb::StorageSet. That requires
-      // reworking TransactionApplyData::apply_to_storages. Applies resumed after a restart do not
-      // keep it, they use StorageSet::All().
+      // TODO(vector_index): Apply large transactions in batches also with vector indexes.
     : IntentsWriterContextBase(transaction_id, IgnoreMaxApplyLimit(vector_indexes != nullptr),
           intents_db, key_bounds, file_filter_ht),
       FrontierSchemaVersionUpdater(schema_packing_provider, frontiers),
@@ -839,11 +841,53 @@ ApplyIntentsContext::ApplyIntentsContext(
       apply_to_storages_(apply_to_storages),
       complete_listener_(std::move(complete_listener)),
       intents_db_(intents_db) {
-
+  if (resume_states) {
+    InitResumedStorages(*resume_states, vector_indexes.get());
+  }
   if (ShouldMaintainVectorIndexes(table_type)) {
     vector_indexes_updater_.emplace(
-        std::move(vector_indexes), schema_packing_provider, frontiers_, apply_to_storages,
+        std::move(vector_indexes), schema_packing_provider, frontiers_, apply_to_storages_,
         chunk_holds_);
+  }
+}
+
+void ApplyIntentsContext::InitResumedStorages(
+    const ApplyResumeStates& resume_states, const DocVectorIndexes* vector_indexes) {
+  DCHECK_ONLY_NOTNULL(apply_state_);
+  const auto num_vector_indexes = vector_indexes ? vector_indexes->size() : 0;
+  apply_to_storages_ = StorageSet();
+  apply_to_storages_.Resize(num_vector_indexes);
+  const Slice batch_start = apply_state_->key;
+  // The first batch starts at ApplyResumeStates::StartState. So when a storage starts before
+  // batch_start, the previous batches applied the entries in between to it.
+  auto add = [this, batch_start](const std::string& start, size_t storage_bit) {
+    if (Slice(start) <= batch_start) {
+      apply_to_storages_.RawSet(storage_bit);
+    } else {
+      storage_starts_.emplace_back(start, storage_bit);
+    }
+  };
+  if (resume_states.regular) {
+    add(resume_states.regular->key, StorageSet::kRegularDBBit);
+  }
+  for (size_t i = 0; i != num_vector_indexes; ++i) {
+    auto it = resume_states.vector_indexes.find((*vector_indexes)[i]->table_id());
+    if (it != resume_states.vector_indexes.end()) {
+      add(it->second.key, StorageSet::VectorIndexBit(i));
+    }
+  }
+  // Latest start first, so DoStartStorages pops them from the back.
+  std::sort(storage_starts_.begin(), storage_starts_.end(), std::greater<>());
+}
+
+void ApplyIntentsContext::DoStartStorages(Slice key) {
+  while (!storage_starts_.empty() && key >= Slice(storage_starts_.back().first)) {
+    const auto& [start, storage_bit] = storage_starts_.back();
+    LOG_IF(DFATAL, key != Slice(start))
+        << "Storage " << storage_bit << " starts from wrong key: " << key.ToDebugHexString()
+        << ", expected: " << Slice(start).ToDebugHexString() << ", txn: " << transaction_id();
+    apply_to_storages_.RawSet(storage_bit);
+    storage_starts_.pop_back();
   }
 }
 
@@ -856,14 +900,21 @@ void ApplyIntentsContext::WriteApplied() {
 Result<bool> ApplyIntentsContext::StoreApplyState(
     const Slice& key, rocksdb::DirectWriteHandler& handler) {
   SetApplyState(key, write_id_, aborted_);
+  // The RegularDB starts later, or is not applied at all. It keeps its apply state record, if any.
+  if (!ApplyToRegularDB()) {
+    return true;
+  }
+
   ApplyTransactionStatePB pb;
-  apply_state().ToPB(&pb);
-  pb.set_commit_ht(commit_ht_.ToUint64());
-  if (!FLAGS_TEST_store_apply_state_without_apply_op_id_and_log_ht) {
-    apply_op_id_.ToPB(pb.mutable_apply_op_id());
-    if (log_ht_) {
-      pb.set_log_ht(log_ht_.ToUint64());
-    }
+  ApplyStateWithCommitInfo {
+    .state = apply_state(),
+    .commit_ht = commit_ht_,
+    .apply_op_id = apply_op_id_,
+    .log_ht = log_ht_,
+  }.ToPB(&pb);
+  if (FLAGS_TEST_store_apply_state_without_apply_op_id_and_log_ht) {
+    pb.clear_apply_op_id();
+    pb.clear_log_ht();
   }
   faststring encoded_pb;
   RETURN_NOT_OK(pb_util::SerializeToString(pb, &encoded_pb));
@@ -879,7 +930,8 @@ Result<bool> ApplyIntentsContext::StoreApplyState(
 }
 
 void ApplyIntentsContext::Start(const std::optional<Slice>& first_key) {
-  if (!apply_state_) {
+  // Starting from the beginning of the transaction, there could be no metadata record.
+  if (!apply_state_ || apply_state_->key == TransactionApplyStartKey(transaction_id())) {
     return;
   }
   // This sanity check is invalid for remove case, because .SST file could be deleted.
@@ -892,6 +944,7 @@ void ApplyIntentsContext::Start(const std::optional<Slice>& first_key) {
 
 Result<bool> ApplyIntentsContext::Entry(
     const Slice& key, const Slice& value, bool metadata, rocksdb::DirectWriteHandler& handler) {
+  StartStorages(key);
   // Value of reverse index is a key of original intent record, so seek it and check match.
   if (metadata || !IsWithinBounds(key_bounds_, value)) {
     return false;
@@ -1005,7 +1058,13 @@ Result<bool> ApplyIntentsContext::Entry(
 Status ApplyIntentsContext::Complete(
     rocksdb::DirectWriteHandler& handler, bool transaction_finished) {
   if (transaction_finished) {
-    if (apply_state_) {
+    LOG_IF(DFATAL, !storage_starts_.empty())
+        << "Apply finished before storages started: "
+        << AsString(storage_starts_, [](const auto& start) {
+             return Format("$0: $1", start.second, Slice(start.first).ToDebugHexString());
+           })
+        << ", txn: " << transaction_id();
+    if (apply_state_ && ApplyToRegularDB()) {
       char tombstone_value_type = ValueEntryTypeAsChar::kTombstone;
       std::array<Slice, 1> value_parts = {{Slice(&tombstone_value_type, 1)}};
       PutApplyState(transaction_id().AsSlice(), commit_ht_, write_id_, value_parts, handler);
@@ -1031,7 +1090,7 @@ Status ApplyIntentsContext::DeleteVectorIds(
   }
   if (ApplyToRegularDB()) {
     RETURN_NOT_OK(TombstoneVectorReverseMappingIds(
-        handler, ids, DocHybridTime(commit_ht_, write_id_)));
+        schema_packing_provider(), handler, ids, DocHybridTime(commit_ht_, write_id_)));
   }
   if (vector_indexes_updater_) {
     RETURN_NOT_OK(vector_indexes_updater_->DeleteVectors(ids, commit_ht_, commit_ht_));
@@ -1209,15 +1268,17 @@ struct ExternalTxnApplyStateData {
 NonTransactionalBatchWriter::NonTransactionalBatchWriter(
     std::reference_wrapper<const LWKeyValueWriteBatchPB> put_batch, HybridTime write_hybrid_time,
     HybridTime batch_hybrid_time, rocksdb::DB* intents_db, rocksdb::WriteBatch* intents_write_batch,
-    SchemaPackingProvider& schema_packing_provider, ConsensusFrontiers& frontiers,
-    const DocVectorIndexesPtr& vector_indexes, const StorageSet& apply_to_storages,
-    TableType table_type, std::atomic<bool>* can_advance_intents_flush_op_id,
+    const KeyBounds& key_bounds, SchemaPackingProvider& schema_packing_provider,
+    ConsensusFrontiers& frontiers, const DocVectorIndexesPtr& vector_indexes,
+    const StorageSet& apply_to_storages, TableType table_type,
+    std::atomic<bool>* can_advance_intents_flush_op_id,
     XClusterTargetApplied xcluster_target_applied)
     : FrontierSchemaVersionUpdater(schema_packing_provider, frontiers),
       put_batch_(put_batch),
       write_hybrid_time_(write_hybrid_time),
       batch_hybrid_time_(batch_hybrid_time),
       intents_write_batch_(intents_write_batch),
+      key_bounds_(key_bounds),
       vector_indexes_(vector_indexes),
       apply_to_storages_(apply_to_storages),
       table_type_(table_type),
@@ -1305,11 +1366,14 @@ Result<bool> NonTransactionalBatchWriter::PrepareApplyExternalIntentsBatch(
     auto output_value = input_value.Prefix(value_size);
     input_value.remove_prefix(value_size);
 
+    // A key outside this tablet, e.g. of the other split child, is never applied here.
+    if (!key_bounds_.IsWithinBounds(output_key)) {
+      continue;
+    }
+    // A key of another producer tablet is applied by that tablet's apply, which needs the batch.
     if (!VERIFY_RESULT(apply_data.IsWithinBounds(output_key))) {
       VLOG(1) << "Skipping APPLY of external intent with key: " << output_key.ToDebugHexString()
               << " since it is outside of filter range: " << apply_data.filter_range.ToString();
-      // Skip this entry. Ensure that we don't delete this batch, as another apply will need this
-      // skipped intent.
       can_delete_entire_batch = false;
       continue;
     }
@@ -1363,11 +1427,11 @@ Result<bool> NonTransactionalBatchWriter::PrepareApplyExternalIntentsBatch(
   }
 
   // Remaining bytes after the key-value terminator are delete_vector_ids appended by
-  // xCluster consumer. Tombstone each old vector ID's reverse mapping.
+  // xCluster consumer.
   if (!input_value.empty()) {
     if (apply_to_storages_.TestRegularDB()) {
       RETURN_NOT_OK(TombstoneVectorReverseMappingIds(
-          regular_write_handler, input_value,
+          schema_packing_provider(), regular_write_handler, input_value,
           DocHybridTime(apply_data.commit_ht, apply_data.write_id)));
     }
     if (vector_indexes_updater_) {
@@ -1407,8 +1471,7 @@ Status NonTransactionalBatchWriter::PrepareApplyExternalIntents(
         break;
       }
 
-      // Returns whether or not we filtered out any intents, if we did then do not delete as a later
-      // apply (with a different filter) might still need it.
+      // A batch with intents that a later apply (with a different filter) needs is kept.
       bool can_delete_entire_batch = VERIFY_RESULT(
           PrepareApplyExternalIntentsBatch(intents_db_iter_.value(), apply_data, handler));
 
@@ -1549,7 +1612,7 @@ Status NonTransactionalBatchWriter::Apply(rocksdb::DirectWriteHandler& handler) 
   if (put_batch_.has_delete_vector_ids()) {
     if (apply_to_storages_.TestRegularDB()) {
       RETURN_NOT_OK(TombstoneVectorReverseMappingIds(
-          handler, Slice(put_batch_.delete_vector_ids()),
+          schema_packing_provider(), handler, Slice(put_batch_.delete_vector_ids()),
           DocHybridTime(write_hybrid_time_, write_id)));
     }
     frontiers_.Largest().SetHasVectorDeletion();
@@ -1630,7 +1693,7 @@ Status DumpIntentsContext::Complete(rocksdb::DirectWriteHandler& handler,
 
 VectorIndexesUpdater::VectorIndexesUpdater(
     DocVectorIndexesPtr indexes, SchemaPackingProvider& schema_packing_provider,
-    ConsensusFrontiers& frontiers, const StorageSet& apply_to_storages,
+    ConsensusFrontiers& frontiers, std::reference_wrapper<const StorageSet> apply_to_storages,
     vector_index::VectorLSMChunkHolds& chunk_holds, bool xcluster_target)
     : indexes_(std::move(indexes)), schema_packing_provider_(schema_packing_provider),
       frontiers_(frontiers),

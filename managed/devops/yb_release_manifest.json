@@ -25,6 +25,7 @@
     "bin/support_bundle_utils.sh",
     "bin/support_bundlev2_manifest.yaml",
     "bin/yba_utils.sh",
+    "bin/run_otel_collector.sh",
     "bin/yb-dump-cdc-state-linux-amd64",
     "bin/yb-dump-cdc-state-linux-arm64",
     "bin/yb-log-parse-linux-amd64",

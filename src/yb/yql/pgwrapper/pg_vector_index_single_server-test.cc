@@ -35,6 +35,7 @@
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/countdown_latch.h"
 #include "yb/util/env.h"
+#include "yb/util/logging_test_util.h"
 #include "yb/util/metrics.h"
 #include "yb/util/path_util.h"
 #include "yb/util/power_loss_env.h"
@@ -51,7 +52,9 @@ METRIC_DECLARE_gauge_uint64(tablet_flush_active);
 DECLARE_bool(allow_encryption_at_rest);
 DECLARE_bool(enable_automatic_tablet_splitting);
 DECLARE_bool(enable_table_owned_vector_reverse_mapping);
+DECLARE_bool(vector_index_check_filter_by_key);
 DECLARE_bool(vector_index_enable_compactions);
+DECLARE_bool(vector_index_dump_stats);
 DECLARE_bool(vector_index_no_deletions_skip_filter_check);
 DECLARE_bool(vector_index_store_payload);
 DECLARE_bool(TEST_simulate_abrupt_server_restart);
@@ -69,6 +72,12 @@ DECLARE_bool(vector_index_allow_parallel_compactions);
 DECLARE_int32(vector_index_files_number_compaction_trigger);
 DECLARE_uint32(vector_index_num_compactions_limit);
 DECLARE_uint64(vector_index_initial_chunk_size);
+
+namespace yb::docdb {
+
+extern uint64_t TEST_vector_index_filter_check_delay_ms;
+
+} // namespace yb::docdb
 
 namespace yb::tablet {
 
@@ -299,6 +308,59 @@ TEST_P(PgVectorIndexPowerLossTest, FlushAheadOfUnsyncedWal) {
   ASSERT_NO_FATALS(VerifyRead(conn, kQueryLimit, AddFilter::kFalse));
 }
 
+// As FlushAheadOfUnsyncedWal, for an in-place truncate: the rows it deleted are back when the power
+// loss drops it, so a vector compaction must not have dropped their vectors.
+TEST_P(PgVectorIndexPowerLossTest, CompactAheadOfUnsyncedTruncate) {
+  if (!IsColocated()) {
+    GTEST_SKIP() << "Only a colocated table is truncated in place";
+  }
+  constexpr size_t kNumRows = 5;
+  auto is_wal_segment = [](const std::string& path) {
+    return FsManager::IsWalSegmentFileName(BaseName(path));
+  };
+
+  // Fsync WAL only when forced to: segment allocation, rollover or close.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_interval_durable_wal_write_ms) = 3600 * 1000;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_bytes_durable_wal_write_mb) = 1024;
+
+  auto conn = ASSERT_RESULT(MakeIndex());
+  ASSERT_OK(InsertRows(conn, 1, kNumRows));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_OK(cluster_->FlushTablets(tablet::FlushMode::kSync, tablet::FlushFlags::kAllDbs));
+
+  ASSERT_OK(conn.Execute("SET yb_enable_alter_table_rewrite = false"));
+  ASSERT_OK(conn.Execute("TRUNCATE test"));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  // Otherwise the truncate is already durable and the scenario is not exercised.
+  ASSERT_GT(power_loss_env_.UnsyncedBytes(is_wal_segment), 0U);
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) = 0;
+  ASSERT_OK(CompactVectorIndexes());
+  // Otherwise the compaction did not see the truncate and the scenario is not exercised.
+  for (const auto& vector_index : ListVectorIndexes(cluster_.get())) {
+    ASSERT_EQ(ASSERT_RESULT(vector_index->TotalEntries()), 0);
+  }
+
+  // Crash: neither the shutdown flush nor the WAL close syncs the WAL.
+  DisableFlushOnShutdown(*cluster_, true);
+  auto* ts = cluster_->mini_tablet_server(0);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_simulate_abrupt_server_restart) = true;
+  ts->Shutdown();
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_simulate_abrupt_server_restart) = false;
+  ASSERT_OK(power_loss_env_.DropUnsyncedData(is_wal_segment));
+
+  ASSERT_OK(ts->Start());
+  conn = ASSERT_RESULT(Connect());
+  ANNOTATE_UNPROTECTED_WRITE(tablet::TEST_fail_on_seq_scan_with_vector_indexes) = false;
+  auto rows = ASSERT_RESULT(conn.FetchRows<int64_t>("SELECT id FROM test ORDER BY id"));
+  ANNOTATE_UNPROTECTED_WRITE(tablet::TEST_fail_on_seq_scan_with_vector_indexes) = true;
+  auto found = ASSERT_RESULT(conn.FetchRows<int64_t>(Format(
+      "SELECT id FROM test ORDER BY embedding $0 '[0, 0, 0]' LIMIT $1",
+      DistanceOpName(distance_kind_), kNumRows)));
+  std::ranges::sort(found);
+  ASSERT_EQ(AsString(found), AsString(rows));
+}
+
 // Reproduces a failure seen in pgvector stress tests: an ANN query whose read time precedes
 // a concurrent DELETE fails with "Vector not found". PgsqlVectorFilter checks reverse
 // mappings at the statement read time and accepts the deleted row, while
@@ -322,6 +384,35 @@ TEST_P(PgVectorIndexSingleServerTest, SnapshotReadWithConcurrentDelete) {
   // Row 2 was deleted after the read time, so it should still be visible to the query.
   ASSERT_NO_FATALS(VerifyRows(read_conn, AddFilter::kFalse, ExpectedRows(kQueryLimit)));
   ASSERT_OK(read_conn.CommitTransaction());
+}
+
+// The tablet server should stop a search soon after the statement timeout cancels it.
+TEST_P(PgVectorIndexSingleServerTest, SearchStopsAtDeadline) {
+  constexpr size_t kNumRows = 100;
+
+  auto conn = ASSERT_RESULT(MakeIndexAndFill(kNumRows));
+  // Marks the tablet as having vector deletions, so the search checks every candidate.
+  ASSERT_OK(conn.ExecuteFormat("DELETE FROM test WHERE id = $0", kNumRows));
+
+  // The search checks at least 10 vectors, which takes at least 5s.
+  ANNOTATE_UNPROTECTED_WRITE(docdb::TEST_vector_index_filter_check_delay_ms) = 500;
+  auto reset_delay = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(docdb::TEST_vector_index_filter_check_delay_ms) = 0;
+  });
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_dump_stats) = true;
+  StringWaiterLogSink search_done("VI_STATS: PgsqlVectorFilter");
+  ASSERT_OK(conn.Execute("SET statement_timeout = '1s'"));
+  auto result = conn.Fetch(
+      Format("SELECT * FROM test $0", IndexQuerySuffix("[0.0, 0.0, 0.0]", 10)));
+  ASSERT_NOK(result);
+  ASSERT_STR_CONTAINS(result.status().ToString(), "statement timeout");
+  auto cancel_time = MonoTime::Now();
+  ASSERT_OK(search_done.WaitFor(30s * kTimeMultiplier));
+  auto search_time_after_cancel = MonoTime::Now() - cancel_time;
+  LOG(INFO) << "Search kept running for " << search_time_after_cancel << " after the cancel";
+  // The tablet server stops ysql_scan_deadline_margin_ms (1s) before the RPC deadline, which is
+  // pg_client_extra_timeout_ms (2s) after the statement timeout, plus up to one check delay.
+  ASSERT_LE(search_time_after_cancel, 3s * kTimeMultiplier);
 }
 
 // Reproduces the "Vector not found" flake from PgVectorIndexSnapshotTest.SnapshotSchedule by
@@ -438,9 +529,10 @@ TEST_P(PgVectorIndexSingleServerTest, ConcurrentDeleteApplyDuringSearchStress) {
 // A writer keeps moving the vectors of a few rows between Vector(id) and -Vector(id), while
 // searchers read a row's vector and search near Vector(id) in one statement. Whenever the row is at
 // Vector(id), the search has to return it. The search resolves candidate vectors through the
-// reverse mapping, or fetches their rows when there is a filter or the index stores the ybctid as
-// the payload. Either could see an update in the uncertainty window, i.e. after the read time, and
-// leave out the vector without restarting the read.
+// reverse mapping, or decides them by their write and deletion times when the index stores
+// payloads, and fetches their rows when there is a filter. Each could see an update in the
+// uncertainty window, i.e. after the read time, and leave out the vector without restarting the
+// read.
 //
 // Covers https://github.com/yugabyte/yugabyte-db/issues/36618.
 void PgVectorIndexSingleServerTest::TestSearchWithConcurrentUpdates(
@@ -452,6 +544,8 @@ void PgVectorIndexSingleServerTest::TestSearchWithConcurrentUpdates(
   const auto kRunTime = RegularBuildVsSanitizers<std::chrono::seconds>(15s, 10s);
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = store_payload;
+  // So the filter on the key column below reads rows.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_check_filter_by_key) = false;
   auto conn = ASSERT_RESULT(MakeIndexAndFill(kNumRows));
 
   TestThreadHolder threads;

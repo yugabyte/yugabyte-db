@@ -104,6 +104,11 @@ services:
         devops.home = "{{ installRoot }}/yb-platform/devops"
         swamper.targetPath = "{{ baseInstall }}/data/prometheus/swamper_targets"
         swamper.rulesPath = "{{ baseInstall }}/data/prometheus/swamper_rules"
+        {{ if eq (yamlPath "otelCollector.enabled") "true" }}
+        # Where YBA writes the configuration of the otel-collector service that runs next to it.
+        yba_otel_collector.config_dir = "{{ baseInstall }}/data/otel-collector"
+        yba_otel_collector.metrics_port = {{ yamlPath "otelCollector.metricsPort" }}
+        {{ end }}
         metrics.scrape_interval = "{{ yamlPath "prometheus.scrapeInterval" }}"
         metrics.scrape_interval_standby = "{{ yamlPath "prometheus.scrapeInterval" }}"
         metrics.host = "{{ index (splitInput (yamlPath "host")) 0 }}"
@@ -309,5 +314,8 @@ services:
         -Dconfig.file={{ .ConfFileLocation }} \
         -Dhttp.port=disabled \
         -Dhttps.port={{ yamlPath "platform.port" }} \
+        {{- if eq (yamlPath "fips.enabled") "true" }}
+        -Dorg.bouncycastle.fips.approved_only=true \
+        {{- end }}
         -Dyba_upgrade_precheck=true \
         -Dyba_upgrade_precheck_output_dir={{ .UpgradePrecheckDir }}

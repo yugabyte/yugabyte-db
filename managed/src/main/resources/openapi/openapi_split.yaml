@@ -22,6 +22,8 @@ servers:
       host_port:
         default: 'localhost:9000'
 tags:
+  - name: Aeon Integration
+    description: Connections to YugabyteDB Anywhere integrations in YugabyteDB Aeon
   - name: Authentication
     description: Authentication operations on YBA
   - name: Backup Schedule
