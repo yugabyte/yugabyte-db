@@ -459,6 +459,9 @@ sequenceDiagram
   differs between clusters, which is all the suffix is for.
 - **Origin.** The tablesync origin's advance commits in its own transaction before the copy, so
   a long copy doesn't hold `pg_replication_origin` and block other tables' copies.
+- **Write buffering.** `copy_table()` buffers the COPY's writes, as a client's COPY gets through
+  `ProcessUtility`; unbuffered, each row was a waited RPC. 1M narrow rows copy in about 10 s
+  (about 101k rows/s, against a client COPY's 123k), where they ran at about 1,200 rows/s.
 - **Copy mode.** How the COPY commits decides what a failed copy leaves behind, so it decides
   which targets a sync can accept. Layer 4's copy is transactional, as upstream's: no YB code
   cleans up after a failed copy, and the target table needs no checks. Layer 5b adds the
@@ -1032,7 +1035,7 @@ runs on every layer above it.
 | 1 | Apply worker lifecycle; CREATE SUBSCRIPTION refuses without transactional DDL, cluster-wide object locking and invalidation messages | [Ownership and lifecycle](#ownership-and-lifecycle) | #40415 | In review; review fixes and the cluster-wide object locking check done locally |
 | 2 | Apply path into YB relations; apply tests under DEFAULT, FULL and CHANGE | [Applying a change](#applying-a-change-to-docdb) | #40416, on #40415 | In review; read-first (the local row is always read, as upstream) and review fixes done locally |
 | 3 | `HYBRID_TIME` positions, durable origin progress, `yboutput` slots, drain feedback | [Positions](#positions), [Durable progress](#durable-progress-and-restart), [Feedback](#feedback-and-an-idle-publisher) | #41064, on #40416; carries P1 | In review; `yboutput` slots, drain feedback and P1's safe time done locally |
-| 4 | Tablesync: slot names, a copy in one transaction, origin advance before the copy | [Table synchronization](#table-synchronization) | New PR, for #40893 | Being reworked locally from #41216, without the fast path |
+| 4 | Tablesync: slot names, a buffered copy in one transaction, origin advance before the copy | [Table synchronization](#table-synchronization) | New PR, for #40893 | Being reworked locally from #41216, without the fast path |
 | 5 | TAP suite and JUnit wrappers | [The TAP suite](#the-tap-suite) | #40898, for #40892 | In review |
 | 5b | Tablesync fast path: a batched copy, with a failed copy emptied before its retry; a performance option | [Table synchronization](#table-synchronization) | #41216, to move onto layer 5 | Being split out of layer 4 locally |
 | 6 | Apply batching | [Apply batching](#apply-batching) | #40901, for #40895 | In review |
