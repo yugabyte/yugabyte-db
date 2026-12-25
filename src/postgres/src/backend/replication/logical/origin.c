@@ -211,7 +211,9 @@ static ReplicationState *session_replication_state = NULL;
 static void YbConnMgrLatchIfReplicationOriginExcluded(void);
 static void yb_replorigin_persist(ReplOriginId node, XLogRecPtr remote_commit,
 								  bool go_backward);
-static void yb_replorigin_session_load(void);
+static bool yb_replorigin_session_load(ReplOriginId node,
+									   XLogRecPtr *remote_lsn);
+static void yb_replorigin_session_set(XLogRecPtr remote_lsn);
 static void yb_replorigin_xact_callback(XactEvent event, void *arg);
 
 static void
@@ -1260,6 +1262,9 @@ replorigin_session_setup(ReplOriginId node, int acquired_by)
 	int			i;
 	int			free_slot = -1;
 
+	bool		yb_loaded = false;
+	XLogRecPtr	yb_remote_lsn = InvalidXLogRecPtr;
+
 	if (!registered_cleanup)
 	{
 		on_shmem_exit(ReplicationOriginExitCleanup, 0);
@@ -1272,6 +1277,13 @@ replorigin_session_setup(ReplOriginId node, int acquired_by)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("cannot setup replication origin when one is already setup")));
+
+	/*
+	 * YB: read the persisted progress before the state below is published.
+	 * The read can ERROR, and nothing would then undo the published state.
+	 */
+	if (IsYugaByteEnabled() && acquired_by == 0)
+		yb_loaded = yb_replorigin_session_load(node, &yb_remote_lsn);
 
 	/* Lock exclusively, as we may have to create a new table entry. */
 	LWLockAcquire(ReplicationOriginLock, LW_EXCLUSIVE);
@@ -1391,8 +1403,8 @@ replorigin_session_setup(ReplOriginId node, int acquired_by)
 	/* probably this one is pointless */
 	ConditionVariableBroadcast(&session_replication_state->origin_cv);
 
-	if (IsYugaByteEnabled() && acquired_by == 0)
-		yb_replorigin_session_load();
+	if (yb_loaded)
+		yb_replorigin_session_set(yb_remote_lsn);
 }
 
 /*
@@ -1935,19 +1947,19 @@ yb_replorigin_persist(ReplOriginId node, XLogRecPtr remote_commit,
 }
 
 /*
- * YB: set the session origin's progress from its persisted copy.  PG restores
- * it from the checkpoint and the commit records at startup; on YB this node's
- * memory may instead hold nothing, or the progress of a dropped origin whose ID
- * was reused (a drop clears it only on the node that runs the drop).  With
- * nothing persisted, progress is reset, and a logical replication worker
- * starts from its slot's confirmed position.  A node that does not persist
- * progress keeps what its memory holds, as in PG.
+ * YB: read the persisted progress of the origin a session is setting up, for
+ * yb_replorigin_session_set().  PG restores progress from the checkpoint and
+ * the commit records at startup; on YB this node's memory may instead hold
+ * nothing, or the progress of a dropped origin whose ID was reused (a drop
+ * clears it only on the node that runs the drop).  With nothing persisted,
+ * *remote_lsn is invalid, and a logical replication worker starts from its
+ * slot's confirmed position.  Returns false on a node that does not persist
+ * progress, which keeps what its memory holds, as in PG.
  */
-static void
-yb_replorigin_session_load(void)
+static bool
+yb_replorigin_session_load(ReplOriginId node, XLogRecPtr *remote_lsn)
 {
 	static bool registered_callback = false;
-	XLogRecPtr	remote_lsn;
 
 	Assert(IsTransactionState());
 
@@ -1957,10 +1969,13 @@ yb_replorigin_session_load(void)
 		registered_callback = true;
 	}
 
-	if (!YbReadOriginProgress(session_replication_state->roident,
-							  &remote_lsn))
-		return;
+	return YbReadOriginProgress(node, remote_lsn);
+}
 
+/* YB: set the session origin's progress to what was loaded. */
+static void
+yb_replorigin_session_set(XLogRecPtr remote_lsn)
+{
 	LWLockAcquire(&session_replication_state->lock, LW_EXCLUSIVE);
 	session_replication_state->remote_lsn = remote_lsn;
 	session_replication_state->local_lsn = InvalidXLogRecPtr;
