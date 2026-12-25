@@ -839,7 +839,10 @@ class ControlScript(object):
                                             "{}.pid".format("tserver"))
             tserver_pid_value = self.read_pidfile(tserver_pidfile)
             old_release_tserver_cmdline = self.get_cmdline_from_pid(tserver_pid_value)
-            self.configs.saved_data["old_release_cmd"] = old_release_tserver_cmdline
+            # A node that is already down has no yb-tserver to read the command line from. Keep the
+            # one saved by an earlier stop, the next start needs it.
+            if old_release_tserver_cmdline:
+                self.configs.saved_data["old_release_cmd"] = old_release_tserver_cmdline
             self.configs.save_configs()
             master_addresses = self.configs.saved_data.get("current_masters")
             if master_addresses == '':
@@ -3966,7 +3969,7 @@ class ControlScript(object):
             Output.update_animation("Upgrade status successfully verified")
 
         if upgrade_in_progress == "true" and not catalog_upgrade_completed:
-            yb_tserver_cmd = self.configs.saved_data.get("old_release_cmd")
+            yb_tserver_cmd = self.get_old_release_tserver_cmd()
             yb_tserver_cmd.extend(["--ysql_yb_major_version_upgrade_compatibility=11"])
             Output.log("Catalog upgrade is in progress. " +
                        "Starting the tserver with old release path.")
@@ -4315,7 +4318,7 @@ class ControlScript(object):
             Output.update_animation("Upgrade status successfully verified")
 
         if upgrade_in_progress == "true" and not catalog_upgrade_completed:
-            yb_tserver_cmd = self.configs.saved_data.get("old_release_cmd")
+            yb_tserver_cmd = self.get_old_release_tserver_cmd()
             yb_tserver_cmd.extend(["--ysql_yb_major_version_upgrade_compatibility=11"])
             Output.log("Catalog upgrade is in progress. " +
                        "Starting the tserver with old release path.")
@@ -4536,6 +4539,18 @@ class ControlScript(object):
             "--certs_for_cdc_dir={}/xcluster".format(certs_dir),])
 
         return common_gflags
+
+    # Returns the old release's yb-tserver command line, saved by `yugabyted stop`.
+    def get_old_release_tserver_cmd(self):
+        old_release_cmd = self.configs.saved_data.get("old_release_cmd")
+        if not old_release_cmd:
+            Output.log_error_and_exit(
+                "{}: A YSQL major upgrade is in progress, but the old release's yb-tserver command "
+                "was not saved, because the node was already down when it was stopped. Set "
+                "\"upgrade_in_progress\" to \"false\" in {}, start the node with the old release "
+                "and run `{} stop --upgrade=true` again.".format(
+                    Output.make_red("Error"), self.conf_file, SCRIPT_NAME))
+        return old_release_cmd
 
     # find the cmdline for a given pid
     def get_cmdline_from_pid(self, pid):
