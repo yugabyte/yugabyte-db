@@ -1280,9 +1280,9 @@ Result<BloomFilterOptions> BloomFilterOptions::MakeForSharedColumns(
   DCHECK(policy_groups.Test(BloomFilterPolicyGroup::kPrefixColumns));
   if (num_shared_key_columns >= MaxKeyColumnsForUpToV3Filters(schema.num_hash_key_columns())) {
     const auto shared_key = VERIFY_RESULT(UserKeyForFilter::Prefix(lower, num_shared_key_columns));
-    // Some bloom filters can cover key columns that the rows don't share - in that case we also
-    // check the key of each row.
     if (allow_variable && num_shared_key_columns < schema.num_key_columns()) {
+      // Some bloom filters can cover key columns that the rows don't share, so we also check the
+      // key of each row.
       return BloomFilterOptions::Variable(policy_groups, shared_key);
     }
     return BloomFilterOptions::Fixed(shared_key, policy_groups);
