@@ -4273,7 +4273,6 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 			 * now.
 			 */
 			AcceptInvalidationMessages();
-
 			maybe_reread_subscription();
 
 			/*

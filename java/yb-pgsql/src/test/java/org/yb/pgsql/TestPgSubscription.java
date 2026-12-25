@@ -200,10 +200,10 @@ public class TestPgSubscription extends BasePgSubscriptionApplyTest {
 
   /**
    * Tables without a primary key cannot be addressed by a ybctid derived from
-   * the replicated tuple; the apply worker locates the row with a plan-based
-   * scan and uses the storage ybctid it returns.  Under DEFAULT such a table
-   * has no replica identity, so the publisher refuses UPDATE and DELETE, as on
-   * PG.
+   * the replicated tuple; the apply worker finds the row with a sequential
+   * scan (RelationFindReplTupleSeq) and uses the storage ybctid it returns.
+   * Under DEFAULT such a table has no replica identity, so the publisher
+   * refuses UPDATE and DELETE, as on PG.
    */
   @Test
   public void testTableWithoutPrimaryKey() throws Exception {
