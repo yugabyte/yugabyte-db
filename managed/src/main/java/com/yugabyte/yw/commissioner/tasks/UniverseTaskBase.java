@@ -3092,6 +3092,32 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   }
 
   /**
+   * Creates tasks that send the server settings YBA owns, such as the allowed TLS cipher suites, to
+   * the node agents on the given nodes.
+   */
+  public SubTaskGroup createUpdateNodeAgentServerConfigTasks(Collection<NodeDetails> nodes) {
+    SubTaskGroup subTaskGroup =
+        createSubTaskGroup(
+            UpdateNodeAgentServerConfig.class.getSimpleName(), SubTaskGroupType.InstallingSoftware);
+    for (NodeDetails node : nodes) {
+      if (node.cloudInfo == null) {
+        continue;
+      }
+      NodeTaskParams params = new NodeTaskParams();
+      params.nodeName = node.nodeName;
+      params.azUuid = node.azUuid;
+      params.setUniverseUUID(taskParams().getUniverseUUID());
+      UpdateNodeAgentServerConfig task = createTask(UpdateNodeAgentServerConfig.class);
+      task.initialize(params);
+      subTaskGroup.addSubTask(task);
+    }
+    if (subTaskGroup.getSubTaskCount() > 0) {
+      getRunnableTask().addSubTaskGroup(subTaskGroup);
+    }
+    return subTaskGroup;
+  }
+
+  /**
    * Creates a task to delete unused root volumes matching the tags for both the nodes and the
    * universe. If volumeIds is not set or empty, all the matching volumes are deleted, else only the
    * specified matching volumes are deleted.
