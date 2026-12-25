@@ -321,6 +321,8 @@ SharedInvalBackendInit(bool sendOnly)
 	stateP->signaled = false;
 	stateP->hasMessages = false;
 	stateP->sendOnly = sendOnly;
+
+	/* YB */
 	stateP->yb_logical_worker_dbid =
 		IsLogicalWorker() ? MyLogicalRepWorker->dbid : InvalidOid;
 

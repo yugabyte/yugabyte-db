@@ -532,6 +532,8 @@ retry:
 	worker->reply_lsn = InvalidXLogRecPtr;
 	TIMESTAMP_NOBEGIN(worker->reply_time);
 	worker->last_seqsync_start_time = 0;
+
+	/* YB */
 	worker->yb_owns_subscription = false;
 
 	/* Before releasing lock, remember generation for future identification. */
