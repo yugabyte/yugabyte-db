@@ -7546,42 +7546,31 @@ yb_data_transfer_cost(Cardinality round_trips,
 }
 
 /*
- * yb_get_pagination_metrics
- *		Computes the page count and size based on the `yb_fetch_size_limit` and
- * `yb_fetch_row_limit` GUC parameter values.
- *  The `page_size` can be a NULL pointer.
+ * yb_get_num_result_pages
+ *		Number of responses (pages) in which DocDB returns result_tuples rows
+ *		of result_width bytes under a row limit and a size limit.  A limit of
+ *		0 stands for no limit, and with neither limit the rows come in one
+ *		response.  The limits are arguments because a parallel scan fetches a
+ *		parallel range under yb_parallel_fetch_row_limit and
+ *		yb_parallel_fetch_size_limit, and every other fetch goes by
+ *		yb_fetch_row_limit and yb_fetch_size_limit.
  */
-static void
-yb_get_pagination_metrics(Cardinality result_tuples,
-						  int32 result_width,
-						  Cardinality *num_pages,
-						  Cardinality *page_size)
+static Cardinality
+yb_get_num_result_pages(Cardinality result_tuples, int32 result_width,
+						double row_limit, double size_limit)
 {
-	Cardinality	psize;
-
-	if (yb_fetch_size_limit == 0 &&
-		yb_fetch_row_limit == 0)
+	if (size_limit > 0)
 	{
-		*num_pages = 1;
-		psize = result_tuples * result_width;
-	}
-	else if (yb_fetch_size_limit > 0 &&
-			 (yb_fetch_row_limit == 0 ||
-			  result_width * yb_fetch_row_limit > yb_fetch_size_limit))
-	{
-		int			max_results_per_page = yb_fetch_size_limit / result_width;
+		/* A response holds at least one row, however wide. */
+		double		rows_per_page = fmax(floor(size_limit / result_width),
+										 1.0);
 
-		*num_pages = ceil(result_tuples / max_results_per_page);
-		psize = fmin(result_tuples, max_results_per_page) * result_width;
+		if (row_limit <= 0 || rows_per_page < row_limit)
+			return ceil(result_tuples / rows_per_page);
 	}
-	else
-	{
-		*num_pages = ceil(result_tuples / yb_fetch_row_limit);
-		psize = fmin(result_tuples, yb_fetch_row_limit) * result_width;
-	}
-
-	if (page_size)
-		*page_size = psize;
+	if (row_limit > 0)
+		return ceil(result_tuples / row_limit);
+	return 1.0;
 }
 
 /*
@@ -8199,27 +8188,64 @@ yb_get_parallel_divisor(Path *path, Cardinality ranges)
 }
 
 /*
- * Per-executor (= per-loop) page count for a parallel-range index walk.  The
+ * Number of responses in which a parallel range, or the base table batch of
+ * one index response of a parallel scan, returns result_tuples rows of
+ * result_width bytes.  The scan fetches a parallel range under
+ * yb_parallel_fetch_row_limit and yb_parallel_fetch_size_limit
+ * (yb_scan_apply_next_parallel_range), and DocDB ends a response before the
+ * row that would take it over the RPC response size cap whatever the
+ * limits.  The scan requests the rest of the rows again.  The count is
+ * floored at one, because a range without result rows is still answered.
+ */
+static Cardinality
+yb_parallel_response_pages(Cardinality result_tuples, int32 result_width)
+{
+	double		size_limit = (double) YBCGetMaxRpcResponseSize();
+
+	if (yb_parallel_fetch_size_limit > 0)
+		size_limit = fmin(size_limit, yb_parallel_fetch_size_limit);
+
+	return fmax(yb_get_num_result_pages(result_tuples, result_width,
+										yb_parallel_fetch_row_limit,
+										size_limit),
+				1.0);
+}
+
+/*
+ * Per-executor (= per-loop) page count for a parallel-range scan.  The
  * swept on-disk volume is split into ceil(volume / yb_parallel_range_size)
  * parallel ranges (at least one range exists overall), which the executors
- * pull from a shared queue, so the average work per executor is
- * total_ranges / num_executors.  This mirrors PG's own parallel costing,
- * which divides the work by the parallel divisor rather than charging each
- * worker a whole unit: when there are fewer ranges than executors the share
- * is legitimately fractional (e.g. 1 range across 5 executors -> 0.2), which
- * is exactly what the EXPLAIN metric (total Storage Read Requests / nloops)
- * averages to.  Flooring the per-executor share at 1 would wrongly assert
- * every executor issues an RPC even when most sit idle, so the only floor is
- * on the total range count.  The optional SAOP floor still applies per
- * executor for IN-list probes that re-issue the scan on every executor.
+ * pull from a shared queue, and each range is answered in the responses that
+ * its share of the result_tuples rows takes (yb_parallel_response_pages), so
+ * the average work per executor is total_pages / num_executors.  This
+ * mirrors PG's own parallel costing, which divides the work by the parallel
+ * divisor rather than charging each worker a whole unit: when there are
+ * fewer ranges than executors the share is legitimately fractional (e.g. 1
+ * range across 5 executors -> 0.2), which is exactly what the EXPLAIN metric
+ * (total Storage Read Requests / nloops) averages to.  Flooring the
+ * per-executor share at 1 would wrongly assert every executor issues an RPC
+ * even when most sit idle, so the only floor is on the total range count.
+ * The optional SAOP floor still applies per executor for IN-list probes that
+ * re-issue the scan on every executor.
+ *
+ * The result_tuples rows are taken as spread evenly over result_ranges_frac
+ * of the ranges, at least one range, and each of the other ranges as
+ * answered once, without rows.
  */
 static Cardinality
 yb_parallel_partition_pages(Cardinality range_tuples, int32 row_width,
+							Cardinality result_tuples, int32 result_width,
+							double result_ranges_frac,
 							double num_executors,
 							Cardinality saop_floor)
 {
-	Cardinality	pages = yb_parallel_ranges(range_tuples, row_width) /
-		num_executors;
+	Cardinality	ranges = yb_parallel_ranges(range_tuples, row_width);
+	Cardinality	result_ranges = fmax(ranges * result_ranges_frac, 1.0);
+	Cardinality	pages =
+		(result_ranges *
+		 yb_parallel_response_pages(result_tuples / result_ranges,
+									result_width) +
+		 (ranges - result_ranges)) / num_executors;
 
 	if (saop_floor > pages)
 		pages = saop_floor;
@@ -8269,6 +8295,111 @@ yb_add_remote_filter_cost(PlannerInfo *root,
 	yb_charge_startup_cost_by_first_batch(per_tuple_qual_cost * num_tuples,
 										  first_batch_frac,
 										  startup_cost, run_cost);
+}
+
+/*
+ * yb_seqscan_result_ranges_frac
+ *		Fraction of the parallel ranges of a seq scan that have the rows its
+ *		pushed-down clauses keep.
+ *
+ * The parallel ranges divide the table in scan order.  A clause on a column
+ * whose values follow that order is taken to keep rows that fill whole
+ * ranges and to leave the other ranges without rows, as a comparison of the
+ * column with a constant does, while a clause on a column unrelated to that
+ * order thins every range alike.  Under a fetch limit a range is
+ * answered in the responses that its own rows take, so the two cases take
+ * different numbers of responses for the same number of rows.  The column's
+ * correlation statistic tells the cases apart, and its square interpolates
+ * between them as it does for the I/O cost in cost_index(): the fraction is
+ * the selectivity of the column's clauses when the correlation is 1 or -1,
+ * and 1 when it is 0.  A clause on several columns, or on a column without
+ * the statistic, is taken to thin every range alike.
+ */
+static double
+yb_seqscan_result_ranges_frac(PlannerInfo *root, RelOptInfo *baserel,
+							  Oid reloid, List *pushed_down_clauses)
+{
+	double		frac = 1.0;
+	int			nclauses = list_length(pushed_down_clauses);
+	AttrNumber *clause_attnos;
+	ListCell   *lc;
+	int			i = 0;
+
+	if (nclauses == 0)
+		return frac;
+
+	/* The column of each clause that references a single user column. */
+	clause_attnos = (AttrNumber *) palloc(nclauses * sizeof(AttrNumber));
+	foreach(lc, pushed_down_clauses)
+	{
+		RestrictInfo *ri = lfirst_node(RestrictInfo, lc);
+		Bitmapset  *attrs = NULL;
+
+		pull_varattnos_min_attr((Node *) ri->clause, baserel->relid, &attrs,
+								YBFirstLowInvalidAttributeNumber + 1);
+		clause_attnos[i] = InvalidAttrNumber;
+		if (bms_membership(attrs) == BMS_SINGLETON)
+		{
+			AttrNumber	attno =
+				YBBmsIndexToAttnumWithMinAttr(YBFirstLowInvalidAttributeNumber + 1,
+											  bms_singleton_member(attrs));
+
+			if (attno > 0)
+				clause_attnos[i] = attno;
+		}
+		bms_free(attrs);
+		i++;
+	}
+
+	for (i = 0; i < nclauses; i++)
+	{
+		AttrNumber	attno = clause_attnos[i];
+		List	   *column_clauses = NIL;
+		HeapTuple	stats_tuple;
+		AttStatsSlot sslot;
+
+		if (attno == InvalidAttrNumber)
+			continue;
+
+		/*
+		 * Take all the clauses on this column together, so that the two
+		 * bounds of a range count as one condition.
+		 */
+		for (int j = i; j < nclauses; j++)
+		{
+			if (clause_attnos[j] != attno)
+				continue;
+			column_clauses = lappend(column_clauses,
+									 list_nth(pushed_down_clauses, j));
+			clause_attnos[j] = InvalidAttrNumber;
+		}
+
+		stats_tuple = SearchSysCache3(STATRELATTINH,
+									  ObjectIdGetDatum(reloid),
+									  Int16GetDatum(attno),
+									  BoolGetDatum(false));
+		if (!HeapTupleIsValid(stats_tuple))
+			continue;
+
+		if (get_attstatsslot(&sslot, stats_tuple, STATISTIC_KIND_CORRELATION,
+							 InvalidOid, ATTSTATSSLOT_NUMBERS))
+		{
+			if (sslot.nnumbers > 0)
+			{
+				double		correlation = sslot.numbers[0];
+				Selectivity sel = clauselist_selectivity(root, column_clauses,
+														 baserel->relid,
+														 JOIN_INNER, NULL);
+
+				frac *= 1.0 - correlation * correlation * (1.0 - sel);
+			}
+			free_attstatsslot(&sslot);
+		}
+		ReleaseSysCache(stats_tuple);
+	}
+
+	pfree(clause_attnos);
+	return frac;
 }
 
 /*
@@ -8388,10 +8519,24 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	{
 		double		parallel_divisor = get_parallel_divisor(path);
 
-		/* See yb_num_executors for divisor choice. */
-		num_result_pages = ceil(baserel->tuples * tuple_width /
-								(double) yb_parallel_range_size /
-								yb_num_executors(path));
+		/*
+		 * Round the requests of an executor up to a whole request.  An
+		 * executor that reads a range makes at least one request, so with
+		 * fewer requests than executors the fractional share would cost the
+		 * scan at less than the requests of an executor that reads.  The
+		 * estimate that EXPLAIN shows for a loop is then up to one request
+		 * above the average of the loops.
+		 */
+		num_result_pages =
+			ceil(yb_parallel_partition_pages(baserel->tuples, tuple_width,
+											 remote_filtered_rows,
+											 docdb_result_width,
+											 yb_seqscan_result_ranges_frac(root,
+																		   baserel,
+																		   reloid,
+																		   pushed_down_clauses),
+											 yb_num_executors(path),
+											 0.0 /* saop_floor */ ));
 
 		path->rows = clamp_row_est(path->rows / parallel_divisor);
 
@@ -8416,8 +8561,10 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	{
 		enable_mask |= PGS_CONSIDER_NONPARTIAL;
 
-		yb_get_pagination_metrics(remote_filtered_rows, docdb_result_width,
-								  &num_result_pages, NULL);
+		num_result_pages = yb_get_num_result_pages(remote_filtered_rows,
+												   docdb_result_width,
+												   yb_fetch_row_limit,
+												   yb_fetch_size_limit);
 	}
 
 	num_seeks = num_result_pages;
@@ -8426,10 +8573,11 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	/*
 	 * First response page sizing: a full page, unless the executor will trim
 	 * the request to a pushed-down LIMIT bound (yb_first_fetch_limit).
-	 * A parallel range is fetched whole regardless of any LIMIT, so its
-	 * "page" is the per-executor range and never trims.  The first response's
-	 * share of the rows splits the row-proportional costs below between
-	 * startup_cost and run_cost (yb_charge_startup_cost_by_first_batch).
+	 * A parallel range is fetched regardless of any LIMIT, in responses
+	 * sized by the parallel fetch limits, so its first response is a full
+	 * page of the range and never trims.  The first response's share of the
+	 * rows splits the row-proportional costs below between startup_cost and
+	 * run_cost (yb_charge_startup_cost_by_first_batch).
 	 */
 	first_fetch_limit = yb_first_fetch_limit(root, path,
 												 local_clauses != NIL);
@@ -9200,53 +9348,38 @@ yb_bitmap_index_selectivity(IndexPath *path,
  * yb_base_table_result_pages
  *	  Number of read responses (pages) the base-table fetch of a scan takes.
  *
- * Three sources:
- *   - precomputed_result_pages > 0: caller already sized the page count
- *     (e.g. colocated parallel, where DocDB bundles index+table into a
- *     single RPC per parallel index range).  Used as-is; the floor/cap
- *     blocks below still apply.
- *   - parallel without precomputed: byte-cap by the RPC layer's
- *     max-response size (parallel scans lift yb_fetch_*_limit; see
- *     yb_scan.c).
- *   - serial without precomputed: yb_get_pagination_metrics().
+ * The caller of a parallel scan counts the pages itself and passes them as
+ * precomputed_result_pages: the requests of a parallel scan follow its
+ * parallel ranges and the parallel fetch limits
+ * (yb_parallel_partition_pages).  A serial fetch is paginated by
+ * yb_fetch_row_limit and yb_fetch_size_limit.
  */
 static Cardinality
-yb_base_table_result_pages(Path *path,
-						   Cardinality tuples,
+yb_base_table_result_pages(Cardinality tuples,
 						   Cardinality result_tuples,
 						   int32 docdb_result_width,
 						   Cardinality precomputed_result_pages,
-						   Cardinality max_result_pages,
 						   Cardinality ybctid_batches_floor,
 						   bool fetch_via_ybctid_batches)
 {
 	Cardinality	result_pages;
 
 	if (precomputed_result_pages > 0.0)
-		result_pages = precomputed_result_pages;
-	else if (path->parallel_workers > 0)
-	{
-		Cardinality	page_cap = (Cardinality) YBCGetMaxRpcResponseSize();
+		return precomputed_result_pages;
 
-		result_pages = ceil(result_tuples * docdb_result_width / page_cap);
-		if (result_pages < 1.0)
-			result_pages = 1.0;
-	}
-	else
-	{
-		yb_get_pagination_metrics(result_tuples, docdb_result_width,
-								  &result_pages, NULL);
-	}
+	result_pages = yb_get_num_result_pages(result_tuples, docdb_result_width,
+										   yb_fetch_row_limit,
+										   yb_fetch_size_limit);
 
 	/*
 	 * For ybctid-batched fetches (non-colocated index scan, bitmap heap
 	 * scan), the table-fetch RPC count cannot fall below the number of
 	 * ybctid batches the executor sends.  Two independent lower bounds
 	 * apply: the row-based batch count (yb_fetch_row_limit; 0 means no
-	 * floor) and the per-worker fan-out from the index side
-	 * (ybctid_batches_floor), since byte-size pagination can split one
-	 * row-batch into multiple ybctid pages.  Colocated scans bundle the
-	 * index walk and table fetch into a single RPC and bypass both.
+	 * floor) and the fan-out from the index side (ybctid_batches_floor),
+	 * since byte-size pagination can split one row-batch into multiple
+	 * ybctid pages.  Colocated scans bundle the index walk and table fetch
+	 * into a single RPC and bypass both.
 	 */
 	if (fetch_via_ybctid_batches)
 	{
@@ -9260,9 +9393,6 @@ yb_base_table_result_pages(Path *path,
 		if (result_pages < ybctid_batches_floor)
 			result_pages = ybctid_batches_floor;
 	}
-
-	if (max_result_pages > 0.0 && result_pages > max_result_pages)
-		result_pages = max_result_pages;
 
 	return result_pages;
 }
@@ -10852,12 +10982,14 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 
 	/*
 	 * Index tuples covered by the index conditions alone (the swept
-	 * range, before storage/local filters).  Parallel RPC sites
-	 * partition this total across num_executors, so they use the
-	 * undivided total directly.
+	 * range, before storage/local filters), and the ones the index side
+	 * hands on.  Parallel RPC sites partition these totals across
+	 * num_executors, so they use the undivided totals directly.
 	 */
 	Cardinality	num_index_tuples_in_range_total =
 		clamp_row_est(index_conditions_selectivity * index->tuples);
+	Cardinality	num_index_tuples_matched_total =
+		clamp_row_est(index_selectivity * index->tuples);
 
 	/*
 	 * IN-list / SAOP probe model: each ScalarArrayOpExpr element becomes
@@ -11030,6 +11162,9 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	 * we may not prefer the partial index anymore.
 	 */
 	Cardinality	num_baserel_result_rows;
+	Cardinality	num_baserel_result_rows_total =
+		clamp_row_est(index->tuples *
+					  all_conditions_and_remote_filters_selectivity);
 
 	num_baserel_result_rows =
 		clamp_row_est(adjusted_index_tuples *
@@ -11113,37 +11248,36 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 												   baserel, baserel_oid);
 
 	/*
-	 * Compute the cost of transfering ybctids from DocDB.
+	 * Compute the cost of transfering ybctids from DocDB.  pggate receives
+	 * base-table ybctids, not the wider secondary-index entries, so the
+	 * byte pagination of the index responses goes by the base-table ybctid
+	 * width.
 	 */
 	Cost		ybctid_transfer_cost;
 	Cardinality	ybctid_num_pages;
+	int32		base_table_ybctid_width =
+		yb_get_base_table_ybctid_width(baserel_oid);
 
 	if (path->path.parallel_workers > 0)
 	{
 		/*
-		 * Parallel: per-executor RPC count tracks the swept on-disk index
-		 * volume.  Storage filters can only shrink that stream, so it is
-		 * also a safe upper bound for the post-filter RPC count.
+		 * Parallel: the index requests follow the parallel ranges of the
+		 * swept on-disk index volume, and each range is answered in the
+		 * responses that its share of the matched ybctids takes.
 		 */
 		ybctid_num_pages =
 			yb_parallel_partition_pages(num_index_tuples_in_range_total,
 										disk_index_tuple_width,
+										num_index_tuples_matched_total,
+										base_table_ybctid_width,
+										1.0 /* result_ranges_frac */ ,
 										num_executors, saop_pages_per_worker);
 	}
 	else
-	{
-		/*
-		 * Serial: pggate receives base-table ybctids, not the wider
-		 * secondary-index entries.  Size byte-pagination by the
-		 * base-table ybctid width.
-		 */
-		int32		tmp_ybctid_width =
-			yb_get_base_table_ybctid_width(baserel_oid);
-
-		yb_get_pagination_metrics(num_index_tuples_matched,
-								  tmp_ybctid_width,
-								  &ybctid_num_pages, NULL);
-	}
+		ybctid_num_pages = yb_get_num_result_pages(num_index_tuples_matched,
+												   base_table_ybctid_width,
+												   yb_fetch_row_limit,
+												   yb_fetch_size_limit);
 
 	ybctid_transfer_cost = yb_data_transfer_cost(ybctid_num_pages,
 												 num_index_tuples_matched *
@@ -11165,12 +11299,17 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 			index_result_num_pages =
 				yb_parallel_partition_pages(num_index_tuples_in_range_total,
 											disk_index_tuple_width,
+											num_index_tuples_matched_total,
+											docdb_result_width,
+											1.0 /* result_ranges_frac */ ,
 											num_executors,
 											saop_pages_per_worker);
 		else
-			yb_get_pagination_metrics(num_index_tuples_matched,
-									  docdb_result_width,
-									  &index_result_num_pages, NULL);
+			index_result_num_pages =
+				yb_get_num_result_pages(num_index_tuples_matched,
+										docdb_result_width,
+										yb_fetch_row_limit,
+										yb_fetch_size_limit);
 
 		index_result_transfer_cost =
 			yb_data_transfer_cost(index_result_num_pages,
@@ -11191,36 +11330,45 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	if (!is_primary_index && !index_only)
 	{
 		Cardinality	precomputed_result_pages = 0;
-		Cardinality	max_baserel_result_pages = 0;
 
-		if (path->path.parallel_workers > 0)
+		if (path->path.parallel_workers > 0 && baserel_is_colocated)
 		{
 			/*
-			 * Parallel base-table partition pages.  Used as a precomputed
-			 * page count for colocated (DocDB bundles the index walk and
-			 * base-table fetch into a single RPC per parallel index range),
-			 * and as a per-worker cap for non-colocated (filters can only
-			 * shrink the ybctid stream).
+			 * DocDB bundles the index walk and the base-table fetch into a
+			 * single RPC per parallel index range, which is answered in the
+			 * responses that the range's share of the result rows takes.
 			 */
-			Cardinality	parallel_pages =
+			precomputed_result_pages =
 				yb_parallel_partition_pages(num_index_tuples_in_range_total,
 											disk_index_tuple_width,
+											num_baserel_result_rows_total,
+											docdb_result_width,
+											1.0 /* result_ranges_frac */ ,
 											num_executors,
 											saop_pages_per_worker);
+		}
+		else if (path->path.parallel_workers > 0)
+		{
+			/*
+			 * pggate fetches the table rows for the ybctids of each index
+			 * response as one batch, so the table requests are the
+			 * responses of every batch.  A batch is within the row limit
+			 * already, so only the size limits split it.  ybctid_num_pages
+			 * is per executor, so the rows of a batch come from the totals.
+			 */
+			Cardinality	num_batches_total = ybctid_num_pages * num_executors;
 
-			if (baserel_is_colocated)
-				precomputed_result_pages = parallel_pages;
-			else
-				max_baserel_result_pages = parallel_pages;
+			precomputed_result_pages = ybctid_num_pages *
+				yb_parallel_response_pages(num_baserel_result_rows_total /
+										   num_batches_total,
+										   docdb_result_width);
 		}
 
 		num_baserel_result_pages =
-			yb_base_table_result_pages(&path->path,
-									   num_index_tuples_matched,
+			yb_base_table_result_pages(num_index_tuples_matched,
 									   num_baserel_result_rows,
 									   docdb_result_width,
 									   precomputed_result_pages,
-									   max_baserel_result_pages,
 									   baserel_is_colocated
 									   ? 0 : ybctid_num_pages, /* ybctid_batches_floor */
 									   !baserel_is_colocated); /* fetch_via_ybctid_batches */
@@ -11892,12 +12040,10 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	Cardinality	num_seeks = 0;
 	Cardinality	num_nexts = 0;
 	Cardinality	result_pages =
-		yb_base_table_result_pages(path,
-								   tuples_fetched,
+		yb_base_table_result_pages(tuples_fetched,
 								   result_tuples,
 								   docdb_result_width,
 								   0,	/* precomputed_result_pages */
-								   0,	/* max_result_pages */
 								   0.0,	/* ybctid_batches_floor */
 								   true);	/* fetch_via_ybctid_batches */
 
@@ -12181,9 +12327,8 @@ yb_init_bnl_workspace(JoinCostWorkspace *workspace, PlannerInfo *root,
  *   is taken as one row per group: for several DISTINCT columns the
  *   estimate falls a little short of the rows even where every row is
  *   distinct.
- * - serial only: a parallel range is fetched whole, with the row and size
- *   limits lifted, regardless of any LIMIT
- *   (yb_scan_apply_next_parallel_range).
+ * - serial only: a parallel range is fetched under the parallel fetch
+ *   limits, regardless of any LIMIT (yb_scan_apply_next_parallel_range).
  * - no local quals: execScan.c clears the bound when the scan has a qual to
  *   evaluate locally.
  * - pathkeys satisfy query_pathkeys: a Sort above the scan clears the bound
