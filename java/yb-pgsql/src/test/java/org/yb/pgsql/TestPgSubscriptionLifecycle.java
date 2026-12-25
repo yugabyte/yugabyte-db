@@ -645,6 +645,81 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
   }
 
   /**
+   * The copy buffers its writes, as a client's COPY does.  A tablesync worker
+   * runs CopyFrom() outside ProcessUtility, which is what turns buffering on
+   * for a client, and without it every row is a write RPC of its own.
+   */
+  @Test
+  public void testTableSyncCopyBuffersWrites() throws Exception {
+    final int rows = 20000;
+    final String writeRpcs = "handler_latency_yb_tserver_TabletServerService_Write";
+    createPublishedTable("t", stmt ->
+        stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT)"));
+    try (Statement pub = pubConn.createStatement()) {
+      pub.execute("INSERT INTO t SELECT g, 'v' || g FROM generate_series(1, " + rows
+                  + ") g");
+    }
+    createPublication("t");
+
+    long writesBefore = getTServerMetric(writeRpcs).count;
+    createSubscription(true /* copyData */);
+    waitForWorkerPid(SUB_NAME);
+    waitForTableState(SUB_NAME, "t", 'r');
+    long writes = getTServerMetric(writeRpcs).count - writesBefore;
+
+    try (Statement stmt = subConn.createStatement();
+         ResultSet rs = stmt.executeQuery("SELECT count(*) FROM t")) {
+      assertTrue(rs.next());
+      assertEquals("initial data should be copied", rows, rs.getInt(1));
+    }
+    assertTrue("the copy took " + writes + " write RPCs for " + rows + " rows",
+               writes < rows / 10);
+  }
+
+  /**
+   * A buffered one-transaction copy that fails rolls back everything,
+   * including the rows it has already flushed.  The duplicate is the last of
+   * more rows than ysql_session_max_batch_size, so earlier buffers have been
+   * flushed when the unique index rejects it at a flush.
+   */
+  @Test
+  public void testTableSyncBufferedCopyRollsBack() throws Exception {
+    final int rows = 10000;
+    try (Statement pub = pubConn.createStatement()) {
+      pub.execute("CREATE TABLE t (id INT, val TEXT, PRIMARY KEY (id ASC))");
+      pub.execute("INSERT INTO t SELECT g, 'v' || g FROM generate_series(1, "
+                  + (rows - 1) + ") g");
+      pub.execute("INSERT INTO t VALUES (" + rows + ", 'v1')");
+    }
+    try (Statement sub = subConn.createStatement()) {
+      sub.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
+      sub.execute("CREATE UNIQUE INDEX t_val ON t (val)");
+    }
+    createPublication("t");
+    createSubscription(true /* copyData */);
+
+    waitForWorkerPid(SUB_NAME);
+    TestUtils.waitFor(() -> syncErrorCount(SUB_NAME) >= 2,
+                      LIFECYCLE_TIMEOUT_MS, POLL_INTERVAL_MS);
+    assertEquals("a failed copy must leave no rows", 0, rowCount("t"));
+
+    try (Statement pub = pubConn.createStatement()) {
+      pub.execute("UPDATE t SET val = 'v' || id WHERE id = " + rows);
+    }
+    waitForAllTablesReady(SUB_NAME);
+    try (Statement stmt = subConn.createStatement();
+         ResultSet rs = stmt.executeQuery(
+             "SELECT count(*), count(*) FILTER (WHERE val = 'v' || id) FROM t")) {
+      assertTrue(rs.next());
+      assertEquals("each row must be copied once", rows, rs.getInt(1));
+      assertEquals("every row must have its fixed value", rows, rs.getInt(2));
+    }
+    try (Statement sub = subConn.createStatement()) {
+      sub.execute("SELECT yb_index_check('t_val'::regclass::oid)");
+    }
+  }
+
+  /**
    * A tablesync worker that fails mid-copy must be able to retry.  It commits
    * its replication origin before copying, so the retry must find and reuse
    * that origin, or every attempt fails with "replication origin already
