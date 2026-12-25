@@ -17,6 +17,7 @@ import static org.yb.AssertionWrappers.fail;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Arrays;
+import java.util.List;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -28,6 +29,9 @@ import org.yb.YBParameterizedTestRunner;
  * Transactions that span tables, and transactions that never commit or that interleave with
  * others: the subscriber must apply each committed one whole, in commit order, and nothing of the
  * rest.
+ *
+ * logical_decoding_work_mem is at its minimum (64kB), so the publisher spills a large transaction,
+ * or streams it in progress where the subscription asks for streaming.
  */
 @RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionTxnMultiTable extends BasePgSubscriptionTxnConsistencyTest {
@@ -49,6 +53,11 @@ public class TestPgSubscriptionTxnMultiTable extends BasePgSubscriptionTxnConsis
   protected TestPgSubscriptionTxnMultiTable(
       boolean pgPublisher, String replicaIdentity) {
     super(pgPublisher, replicaIdentity);
+  }
+
+  @Override
+  protected List<String> extraPgConf() {
+    return Arrays.asList("logical_decoding_work_mem=64kB");
   }
 
   /**
@@ -131,7 +140,17 @@ public class TestPgSubscriptionTxnMultiTable extends BasePgSubscriptionTxnConsis
   /** Transactions that do not commit leave nothing on the subscriber, however they end. */
   @Test
   public void testAbortedTransactions() throws Exception {
-    setUpTables(Arrays.asList("ab", "ab2"),
+    runAbortedTransactions("copy_data = false, streaming = off");
+  }
+
+  /** As testAbortedTransactions, with the large one streamed before its abort. */
+  @Test
+  public void testAbortedTransactionsStreaming() throws Exception {
+    runAbortedTransactions("copy_data = false, streaming = on");
+  }
+
+  private void runAbortedTransactions(String withOptions) throws Exception {
+    setUpTables(withOptions, Arrays.asList("ab", "ab2"),
                 "CREATE TABLE ab (id INT PRIMARY KEY, v INT)",
                 "CREATE TABLE ab2 (id INT PRIMARY KEY, v INT)",
                 "CREATE INDEX ab_v ON ab (v ASC)");
@@ -145,7 +164,8 @@ public class TestPgSubscriptionTxnMultiTable extends BasePgSubscriptionTxnConsis
       exec(pubConn, "INSERT INTO ab2 SELECT g, g FROM generate_series(1, 10) g");
       pubConn.rollback();
 
-      // Large enough for the publisher to spill or stream it before the abort.
+      // Past logical_decoding_work_mem, so the publisher spills it, or streams it, before the
+      // abort.
       exec(pubConn, "INSERT INTO ab2 SELECT g, g FROM generate_series(100, 20100) g");
       exec(pubConn, "DELETE FROM ab WHERE id > 10");
       pubConn.rollback();
@@ -167,9 +187,9 @@ public class TestPgSubscriptionTxnMultiTable extends BasePgSubscriptionTxnConsis
   }
 
   /**
-   * Two publisher sessions with transactions open at once, committing in the other order from
-   * the one they started in.  Their changes interleave on the publisher but must be applied one
-   * whole transaction at a time, in commit order.
+   * Three publisher sessions with transactions open at once, committing in a different order each
+   * round, and the third sometimes rolling back.  Their changes interleave on the publisher but
+   * must be applied one whole transaction at a time, in commit order.
    */
   @Test
   public void testInterleavedSessions() throws Exception {
