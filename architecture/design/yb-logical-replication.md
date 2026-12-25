@@ -478,11 +478,24 @@ sequenceDiagram
 
 The fast path was built first, as layer 4 (#41216), and moved to its own layer after the TAP suite so
 that layer 4 changes little upstream code: its cleanup, its refusals and the locks they need come
-to about 380 lines in `tablesync.c` and `subscriptioncmds.c`. Choosing it per subscription, as
-`yb_copy_mode` fixed at CREATE and refused by ALTER SUBSCRIPTION while any of its tables is in
-DATASYNC, is the safe form: a GUC could change between a failed batched attempt and its retry,
-and a transactional retry can't tell that attempt's rows from the user's. The option costs a
-`pg_subscription` column and so a YSQL catalog migration.
+to about 380 lines in `tablesync.c` and `subscriptioncmds.c`.
+
+**Choosing the mode (open).** Layer 5b is switched today by a GUC, `yb_tablesync_fast_path`, which
+is not safe to ship: the mode must not change between a failed copy and its retry, and a GUC can.
+Turned on after a failed transactional attempt, the retry empties the table and deletes the
+user's own rows; turned off after a failed batched attempt, the retry copies on top of the partial
+rows and fails on duplicate keys every time. Two safe switches are kept open:
+
+| | Per-table storage option | Per-subscription option |
+|---|---|---|
+| Form | `ALTER TABLE t SET (yb_tablesync_fast_path = on)` on the target, a reloption like `yb_auto_analyze_enabled` | `CREATE SUBSCRIPTION ... WITH (yb_copy_mode = 'batched')`, shaped like upstream's `streaming` or `two_phase` |
+| Kept fixed during a sync | ALTER TABLE refuses to set or reset it while the table is in INIT or DATASYNC for any subscription | ALTER SUBSCRIPTION refuses to change it while any of the subscription's tables is in INIT or DATASYNC |
+| Granularity | Per table: the fast path's rules (empty target, one subscription, emptied before a retry) apply only to the tables that ask for it; the rest of the subscription copies as upstream | Per subscription: the rules apply to every table it syncs |
+| Cost | About 40 lines: the reloption, the ALTER TABLE refusal, the read in `tablesync.c`. No catalog change; pg_dump and backups carry it | A `pg_subscription` column, so a YSQL catalog migration, a new initial catalog snapshot and upgrade and rollback handling; option parsing in CREATE and ALTER, `GetSubscription`, pg_dump. About 100 lines plus the migration |
+
+Rejected: a GUC set per role or database (still changes between attempts), and recording the mode
+in `pg_subscription_rel` (a YB marker in `srsublsn` or a new sync state, which bends upstream's
+state machine).
 
 ### Apply batching
 
@@ -879,7 +892,8 @@ Subscriber GUCs, all `PGC_SIGHUP` unless noted:
 | `yb_subscription_replicate_ddl` (SUSET) | off | Replay `ddl_queue` inserts as DDL |
 | `yb_test_subscription_skip_feedback` (SUSET, test only) | off | Send no feedback, so a restart is resent everything |
 
-Copy mode (layer 5b): `transactional` (default) or `batched`; see
+Copy mode (layer 5b): `transactional` (default) or `batched`, today by the GUC
+`yb_tablesync_fast_path` (off); the shipped switch is open, see
 [Table synchronization](#table-synchronization).
 
 Publisher settings:
