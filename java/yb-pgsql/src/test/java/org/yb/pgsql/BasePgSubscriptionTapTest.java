@@ -39,7 +39,11 @@ import org.junit.AfterClass;
 import org.junit.Assume;
 import org.junit.Before;
 import org.junit.BeforeClass;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TestRule;
+import org.junit.rules.TestWatcher;
+import org.junit.runner.Description;
 import org.junit.runners.Parameterized;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -83,6 +87,16 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSubscriptionLifecy
   // False from the start of a test until it passes or skips, so cleanUpAfter can tell a failed
   // (or timed out) test and recreate both clusters.
   private static boolean lastTestSucceeded = true;
+
+  // A rule, not an @Before: rules wrap every @Before, superclass ones included, so a setup
+  // failure in any of them also counts as a failed test.
+  @Rule
+  public final TestRule markTestStarted = new TestWatcher() {
+    @Override
+    protected void starting(Description description) {
+      lastTestSucceeded = false;
+    }
+  };
 
   // Files skipped whole, because they fail with a YugabyteDB publisher and subscriber.  Set
   // YB_TAP_RUN_KNOWN_FAILURES=1 to run them.  030 and 100 die before they can report the rest of
@@ -227,9 +241,6 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSubscriptionLifecy
 
   @Before
   public void startPublisherBefore() throws Exception {
-    // A setup failure fails the test too, so cleanUpAfter drops a half-started publisher rather
-    // than hand it to every later test.
-    lastTestSucceeded = false;
     if (publisherCluster != null) {
       return;
     }
@@ -372,8 +383,6 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSubscriptionLifecy
    * skip_all plan) or fail.  Like prove, a failing test marked # TODO counts as passing.
    */
   protected void runTapTest(String name) throws Exception {
-    lastTestSucceeded = false;
-
     if (KNOWN_FAILURES.containsKey(name) &&
         !EnvAndSysPropertyUtil.isEnvVarOrSystemPropertyTrue("YB_TAP_RUN_KNOWN_FAILURES")) {
       lastTestSucceeded = true;
@@ -444,7 +453,11 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSubscriptionLifecy
       // Also reached when JUnit's timeout interrupts the wait.  Kill the psql children first, as
       // they would outlive perl.
       if (!exited) {
-        new ProcessBuilder("pkill", "-KILL", "-P", Integer.toString(pid)).start().waitFor();
+        try {
+          new ProcessBuilder("pkill", "-KILL", "-P", Integer.toString(pid)).start().waitFor();
+        } catch (IOException e) {
+          LOG.warn("Could not run pkill; the psql children of TAP test {} may outlive it", name, e);
+        }
         proc.destroyForcibly().waitFor();
       }
     }
