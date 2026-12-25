@@ -137,6 +137,7 @@ static StringInfo copybuf = NULL;
 pg_noreturn static void YbExitNoApplyWorker(void);
 static const char *yb_universe_uuid_hex(void);
 static void yb_advance_sync_origin(ReplOriginId originid, XLogRecPtr startpos);
+static void yb_copy_from_buffered(CopyFromState cstate);
 
 /*
  * Wait until the relation sync state is set in the catalog to the expected
@@ -1245,20 +1246,10 @@ copy_table(Relation rel)
 	cstate = BeginCopyFrom(pstate, rel, NULL, NULL, false, copy_read_data, attnamelist, options);
 
 	/* Do the copy */
-
-	/*
-	 * YB: buffer the writes, as ProcessUtility does around a client's COPY;
-	 * without it every row is a synchronous write RPC.  A worker exits on an
-	 * error, so the buffering need not be reset then.
-	 */
 	if (IsYugaByteEnabled())
-		YBBeginOperationsBuffering();
-
-	(void) CopyFrom(cstate);
-
-	if (IsYugaByteEnabled())
-		YBEndOperationsBuffering();
-
+		yb_copy_from_buffered(cstate);
+	else
+		(void) CopyFrom(cstate);
 	EndCopyFrom(cstate);
 
 	logicalrep_rel_close(relmapentry, NoLock);
@@ -1897,4 +1888,28 @@ yb_advance_sync_origin(ReplOriginId originid, XLogRecPtr startpos)
 					   true /* go backward */ , true /* WAL log */ );
 	UnlockRelationOid(ReplicationOriginRelationId, RowExclusiveLock);
 	CommitTransactionCommand();
+}
+
+/*
+ * YB: CopyFrom() with its writes buffered, as ProcessUtility does around a
+ * client's COPY; without it every row is a synchronous write RPC.  An error
+ * turns the buffering off before it propagates, since only
+ * yb_exec_query_wrapper resets it otherwise, and with disable_on_error the
+ * worker still writes pg_subscription before it exits.
+ */
+static void
+yb_copy_from_buffered(CopyFromState cstate)
+{
+	YBBeginOperationsBuffering();
+	PG_TRY();
+	{
+		(void) CopyFrom(cstate);
+		YBEndOperationsBuffering();
+	}
+	PG_CATCH();
+	{
+		YBResetOperationsBuffering();
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
 }

@@ -720,6 +720,42 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
   }
 
   /**
+   * A buffered copy that fails under disable_on_error disables the
+   * subscription.  The worker writes pg_subscription after the failed copy,
+   * which must not run under the copy's operations buffering.
+   */
+  @Test
+  public void testTableSyncCopyFailureDisablesSubscription() throws Exception {
+    final int rows = 10000;
+    try (Statement pub = pubConn.createStatement()) {
+      pub.execute("CREATE TABLE t (id INT, val TEXT, PRIMARY KEY (id ASC))");
+      pub.execute("INSERT INTO t SELECT g, 'v' || g FROM generate_series(1, "
+                  + (rows - 1) + ") g");
+      pub.execute("INSERT INTO t VALUES (" + rows + ", 'v1')");
+    }
+    try (Statement sub = subConn.createStatement()) {
+      sub.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
+      sub.execute("CREATE UNIQUE INDEX t_val ON t (val)");
+    }
+    createPublication("t");
+    try (Statement sub = subConn.createStatement()) {
+      sub.execute(createSubscriptionSql(
+          SUB_NAME, PUB_NAME, "copy_data = true, disable_on_error = true"));
+    }
+
+    TestUtils.waitFor(() -> {
+      try (Statement stmt = subConn.createStatement();
+           ResultSet rs = stmt.executeQuery(
+               "SELECT subenabled FROM pg_subscription WHERE subname = '"
+               + SUB_NAME + "'")) {
+        return rs.next() && !rs.getBoolean(1);
+      }
+    }, LIFECYCLE_TIMEOUT_MS, POLL_INTERVAL_MS);
+    assertEquals("a failed copy must leave no rows", 0, rowCount("t"));
+    assertEquals("the table must stay in its sync state", "d", tableState("t"));
+  }
+
+  /**
    * A tablesync worker that fails mid-copy must be able to retry.  It commits
    * its replication origin before copying, so the retry must find and reuse
    * that origin, or every attempt fails with "replication origin already
