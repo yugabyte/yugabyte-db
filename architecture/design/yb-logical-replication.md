@@ -460,8 +460,9 @@ sequenceDiagram
 - **Origin.** The tablesync origin's advance commits in its own transaction before the copy, so
   a long copy doesn't hold `pg_replication_origin` and block other tables' copies.
 - **Write buffering.** `copy_table()` buffers the COPY's writes, as a client's COPY gets through
-  `ProcessUtility`; unbuffered, each row was a waited RPC. 1M narrow rows copy in about 10 s
-  (about 101k rows/s, against a client COPY's 123k), where they ran at about 1,200 rows/s.
+  `ProcessUtility`; unbuffered, each row was a waited RPC. 1M narrow rows copy in 8.2 s with
+  369 write RPCs, against 7.2 s for a client COPY of the same rows; unbuffered, they ran at about
+  1,200 rows/s.
 - **Copy mode.** How the COPY commits decides what a failed copy leaves behind, so it decides
   which targets a sync can accept. Layer 4's copy is transactional, as upstream's: no YB code
   cleans up after a failed copy, and the target table needs no checks. Layer 5b adds the
