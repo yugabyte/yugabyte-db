@@ -62,9 +62,8 @@ static List *YbExecSimpleRelationInsert(ResultRelInfo *resultRelInfo,
 static List *YbExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo,
 										EState *estate,
 										TupleTableSlot *searchslot,
-										TupleTableSlot *slot,
-										bool *row_missing);
-static bool YbExecSimpleRelationDelete(ResultRelInfo *resultRelInfo,
+										TupleTableSlot *slot);
+static void YbExecSimpleRelationDelete(ResultRelInfo *resultRelInfo,
 									   EState *estate,
 									   TupleTableSlot *searchslot);
 
@@ -1062,16 +1061,11 @@ ExecSimpleRelationInsert(ResultRelInfo *resultRelInfo,
  * update the indexes, and execute any constraints and per-row triggers.
  *
  * Caller is responsible for opening the indexes.
- *
- * YB: yb_row_missing, when not NULL, is set if the row turned out not to
- * exist.  The write-only apply path reports the row as found without reading
- * it, so that is only known once the write reports how many rows it affected.
  */
 void
 ExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo,
 						 EState *estate, EPQState *epqstate,
-						 TupleTableSlot *searchslot, TupleTableSlot *slot,
-						 bool *yb_row_missing)
+						 TupleTableSlot *searchslot, TupleTableSlot *slot)
 {
 	bool		skip_tuple = false;
 	Relation	rel = resultRelInfo->ri_RelationDesc;
@@ -1132,8 +1126,7 @@ ExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo,
 
 		if (IsYBRelation(rel))	/* YB: DocDB write, not the heap AM */
 			recheckIndexes = YbExecSimpleRelationUpdate(resultRelInfo, estate,
-														searchslot, slot,
-														yb_row_missing);
+														searchslot, slot);
 		else
 		{
 			simple_table_tuple_update(rel, tid, slot, estate->es_snapshot,
@@ -1183,14 +1176,11 @@ ExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo,
  * and per-row triggers.
  *
  * Caller is responsible for opening the indexes.
- *
- * YB: yb_row_missing is set as for ExecSimpleRelationUpdate.
  */
 void
 ExecSimpleRelationDelete(ResultRelInfo *resultRelInfo,
 						 EState *estate, EPQState *epqstate,
-						 TupleTableSlot *searchslot,
-						 bool *yb_row_missing)
+						 TupleTableSlot *searchslot)
 {
 	bool		skip_tuple = false;
 	Relation	rel = resultRelInfo->ri_RelationDesc;
@@ -1224,13 +1214,7 @@ ExecSimpleRelationDelete(ResultRelInfo *resultRelInfo,
 	if (!skip_tuple)
 	{
 		if (IsYBRelation(rel))	/* YB: DocDB write, not the heap AM */
-		{
-			bool		row_deleted =
-				YbExecSimpleRelationDelete(resultRelInfo, estate, searchslot);
-
-			if (yb_row_missing)
-				*yb_row_missing = !row_deleted;
-		}
+			YbExecSimpleRelationDelete(resultRelInfo, estate, searchslot);
 		else
 		{
 			/* OK, delete the tuple */
@@ -1507,10 +1491,9 @@ YbReplPrimaryKeyChanged(Relation rel,
 
 /*
  * Remove the row's secondary index entries - a DocDB row write does not.
- * oldYbctid must be the storage ybctid: it is a key column of every non-unique
- * index, so a zero would write tombstones keyed on 0 and leave the real entries
- * behind.  The delete leaf gets it as a side effect of YBCExecuteDelete, hence
- * the assert.
+ * oldYbctid must be the storage ybctid of the row read: it is a key column of
+ * every non-unique index, so a zero would write tombstones keyed on 0 and leave
+ * the real entries behind.
  */
 static void
 YbReplDeleteIndexTuples(ResultRelInfo *resultRelInfo, Datum oldYbctid,
@@ -1666,17 +1649,14 @@ YbReplUpdateIndexTuples(ResultRelInfo *resultRelInfo, EState *estate,
  */
 static List *
 YbExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo, EState *estate,
-						   TupleTableSlot *searchslot, TupleTableSlot *slot,
-						   bool *row_missing)
+						   TupleTableSlot *searchslot, TupleTableSlot *slot)
 {
 	Relation	rel = resultRelInfo->ri_RelationDesc;
 	List	   *recheckIndexes = NIL;
 	Bitmapset  *updatedCols;
 	Datum		oldYbctid;
-	bool		target_tuple_fetched;
 	bool		pk_changed;
 	bool		whole_row;
-	bool		row_found = true;
 	MemoryContext oldContext;
 
 	oldContext = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
@@ -1691,28 +1671,21 @@ YbExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo, EState *estate,
 	updatedCols = ExecGetUpdatedCols(resultRelInfo, estate);
 
 	/*
-	 * A zero ybctid encodes "nothing read this row"; derive it from the key
-	 * columns then.  The old index entries are keyed by this ybctid, so capture
-	 * it from searchslot before the write, never from the new tuple.
+	 * The old index entries are keyed by the read row's ybctid, so capture it
+	 * from searchslot before the write, never from the new tuple.
 	 */
-	target_tuple_fetched = (TABLETUPLE_YBCTID(searchslot) != 0);
-	if (!target_tuple_fetched)
-		TABLETUPLE_YBCTID(searchslot) =
-			YBCComputeYBTupleIdFromSlot(rel, searchslot);
 	oldYbctid = TABLETUPLE_YBCTID(searchslot);
+	Assert(oldYbctid != 0);
 
 	/*
 	 * The bitmap was fixed from the message, but a BEFORE ROW UPDATE trigger or
-	 * ExecComputeStoredGenerated can have changed the slot since.  Only a read
-	 * row's slot is written whole: every value in it is the row's true value,
-	 * where an unread row's slot has NULL for every unsent column.  A blind
-	 * write is allowed only when neither of them runs.
+	 * ExecComputeStoredGenerated can have changed the slot since.  The slot was
+	 * filled from the row read, so every value in it is the row's true one.
 	 */
-	whole_row = target_tuple_fetched &&
-		((resultRelInfo->ri_TrigDesc &&
-		  resultRelInfo->ri_TrigDesc->trig_update_before_row) ||
-		 (rel->rd_att->constr &&
-		  rel->rd_att->constr->has_generated_stored));
+	whole_row = ((resultRelInfo->ri_TrigDesc &&
+				  resultRelInfo->ri_TrigDesc->trig_update_before_row) ||
+				 (rel->rd_att->constr &&
+				  rel->rd_att->constr->has_generated_stored));
 	updatedCols = YbReplUpdatedCols(rel, updatedCols, whole_row);
 
 	pk_changed = YbReplPrimaryKeyChanged(rel, searchslot, slot);
@@ -1721,46 +1694,30 @@ YbExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo, EState *estate,
 		/*
 		 * The ybctid is the row's DocDB key, so a key change cannot be applied
 		 * in place - delete plus insert, as ExecUpdateAct routes it.  Neither
-		 * half checks that the row exists, so it must have been read: written
-		 * blind, the insert would re-create a row missing here, where PG skips
-		 * the change.  YbReplUpdateNeedsLocalRow makes every key change read.
+		 * half checks that the row exists; the caller read it, so it does.
 		 */
-		if (!target_tuple_fetched)
-			elog(ERROR, "key-changing UPDATE of an unread row in \"%s\"",
-				 RelationGetRelationName(rel));
 		YBCExecuteUpdateReplace(rel, searchslot, slot, estate);
 	}
 	else
-	{
-		/*
-		 * An unread row may be missing, which only the write's
-		 * rows-affected count reveals; canSetTag requests that count, at the
-		 * cost of a synchronous write instead of a batched one.
-		 */
-		row_found = YBCExecuteUpdate(resultRelInfo,
-									 searchslot,
-									 slot,
-									 NULL,	/* oldtuple */
-									 estate,
-									 unconstify(ModifyTable *, &yb_repl_mt_plan),
-									 target_tuple_fetched,
-									 YB_TRANSACTIONAL,
-									 updatedCols,
-									 !target_tuple_fetched);	/* canSetTag */
-	}
-	if (row_missing)
-		*row_missing = !row_found;
+		YBCExecuteUpdate(resultRelInfo,
+						 searchslot,
+						 slot,
+						 NULL,	/* oldtuple */
+						 estate,
+						 unconstify(ModifyTable *, &yb_repl_mt_plan),
+						 true,	/* target_tuple_fetched */
+						 YB_TRANSACTIONAL,
+						 updatedCols,
+						 false);	/* canSetTag */
 
-	if (row_found && YBCRelInfoHasSecondaryIndices(resultRelInfo))
+	if (YBCRelInfoHasSecondaryIndices(resultRelInfo))
 	{
-		if (target_tuple_fetched && !pk_changed)
+		if (!pk_changed)
 			recheckIndexes = YbReplUpdateIndexTuples(resultRelInfo, estate,
 													 oldYbctid, searchslot,
 													 slot, updatedCols);
 		else
 		{
-			/* Only a key change: a row written unread has no secondary index. */
-			Assert(pk_changed);
 			YbReplDeleteIndexTuples(resultRelInfo, oldYbctid, searchslot,
 									estate);
 			recheckIndexes = ExecInsertIndexTuples(resultRelInfo, estate,
@@ -1777,33 +1734,26 @@ YbExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo, EState *estate,
  * Apply a replicated DELETE to a DocDB-backed relation.  See
  * YbExecSimpleRelationInsert on why this is a separate function.
  */
-static bool
+static void
 YbExecSimpleRelationDelete(ResultRelInfo *resultRelInfo, EState *estate,
 						   TupleTableSlot *searchslot)
 {
 	Relation	rel = resultRelInfo->ri_RelationDesc;
 	MemoryContext oldContext;
-	bool		row_deleted;
 
 	oldContext = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
 	searchslot->tts_tableOid = RelationGetRelid(rel);
 
-	/*
-	 * For an unread row (zero ybctid) YBCExecuteDelete derives the ybctid
-	 * and requests the rows-affected count, which tells a missing row apart.
-	 */
-	row_deleted = YBCExecuteDelete(rel, searchslot, NIL,
-								   TABLETUPLE_YBCTID(searchslot) != 0,	/* target_tuple_fetched */
-								   YB_TRANSACTIONAL,
-								   false,	/* changingPart */
-								   false,	/* persist_missing_row */
-								   estate);
+	YBCExecuteDelete(rel, searchslot, NIL,
+					 true,		/* target_tuple_fetched */
+					 YB_TRANSACTIONAL,
+					 false,		/* changingPart */
+					 false,		/* persist_missing_row */
+					 estate);
 
-	if (row_deleted && YBCRelInfoHasSecondaryIndices(resultRelInfo))
-		/* YBCExecuteDelete stored the row's ybctid on searchslot. */
+	if (YBCRelInfoHasSecondaryIndices(resultRelInfo))
 		YbReplDeleteIndexTuples(resultRelInfo, TABLETUPLE_YBCTID(searchslot),
 								searchslot, estate);
 
 	MemoryContextSwitchTo(oldContext);
-	return row_deleted;
 }

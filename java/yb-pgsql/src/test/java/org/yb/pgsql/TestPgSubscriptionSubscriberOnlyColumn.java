@@ -27,14 +27,10 @@ import org.yb.YBParameterizedTestRunner;
  * The apply worker builds updatedCols from the columns the publisher actually
  * sent, excluding those with no remote counterpart, and YBCExecuteUpdate writes
  * only that set - so DocDB performs a partial update and the subscriber-only
- * column is never touched.  This holds even on the write-only fast path, where
- * the local row is not read and the column therefore arrives as NULL in the
- * slot: the NULL is filtered out of the write.
+ * column is never touched.
  *
- * The second case adds a secondary index, which disables the fast path
- * (YbApplyCanSkipLocalFetch) and makes the worker fetch the row.  Both must
- * agree; a difference between them would mean the fast path is writing columns
- * it was not given values for.
+ * The second table adds a secondary index, which also sends the UPDATE through
+ * the index maintenance that compares the old and new rows.
  */
 @RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionSubscriberOnlyColumn
@@ -46,10 +42,10 @@ public class TestPgSubscriptionSubscriberOnlyColumn
     super(replicaIdentity);
   }
 
-  /** No secondary index, so the apply takes the write-only fast path. */
-  private static final String FAST = "t_fast";
-  /** Secondary index on the subscriber, so the apply fetches the local row. */
-  private static final String SLOW = "t_slow";
+  /** No secondary index. */
+  private static final String PLAIN = "t_plain";
+  /** Secondary index on the subscriber. */
+  private static final String INDEXED = "t_indexed";
 
   private String abc(String table) throws Exception {
     return scalar(subConn, "SELECT a || '/' || coalesce(b::text, 'NULL') "
@@ -59,7 +55,7 @@ public class TestPgSubscriptionSubscriberOnlyColumn
 
   @Test
   public void testUpdatePreservesSubscriberOnlyColumn() throws Exception {
-    for (String table : new String[] {FAST, SLOW}) {
+    for (String table : new String[] {PLAIN, INDEXED}) {
       exec(pubConn, "CREATE TABLE " + table + " (a int PRIMARY KEY, b int)");
       exec(pubConn, "ALTER TABLE " + table + " REPLICA IDENTITY " + replicaIdentity);
       exec(pubConn, "INSERT INTO " + table + " VALUES (1, 1)");
@@ -71,13 +67,11 @@ public class TestPgSubscriptionSubscriberOnlyColumn
                     + " (a int PRIMARY KEY, b int, c int DEFAULT 0)");
       exec(subConn, "INSERT INTO " + table + " VALUES (1, 1, 42)");
     }
-    // Disables the write-only fast path for SLOW only: YbApplyCanSkipLocalFetch
-    // requires the relation to have no secondary indexes.
-    exec(subConn, "CREATE INDEX " + SLOW + "_b_idx ON " + SLOW + " (b)");
+    exec(subConn, "CREATE INDEX " + INDEXED + "_b_idx ON " + INDEXED + " (b)");
 
-    createPubSub(FAST, SLOW);
+    createPubSub(PLAIN, INDEXED);
 
-    for (String table : new String[] {FAST, SLOW}) {
+    for (String table : new String[] {PLAIN, INDEXED}) {
       exec(pubConn, "UPDATE " + table + " SET b = 7 WHERE a = 1");
       waitForSubscriberValue("SELECT b::text FROM " + table + " WHERE a = 1", "7");
       LOG.info("{} after replicated UPDATE (a/b/c): {}", table, abc(table));

@@ -336,8 +336,7 @@ public class TestPgSubscriptionSecondaryIndex extends BasePgSubscriptionApplyTes
 
   /**
    * The counterpart of the cases above: with no secondary index there is no
-   * index maintenance to do, and the whole INSERT/UPDATE/DELETE sequence goes
-   * through the write-only path.
+   * index maintenance to do.
    */
   @Test
   public void testTableWithNoSecondaryIndex() throws Exception {

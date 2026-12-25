@@ -35,10 +35,8 @@ import org.yb.client.TestUtils;
  *
  * An omitted column must keep its stored value.  The apply worker excludes it
  * from updatedCols, so YBCExecuteUpdate should leave it out of the DocDB write.
- * The two tables differ only in a secondary index, which decides whether the
- * worker reads the local row first: without one it takes the write-only fast
- * path, where the omitted column is NULL in the slot and only that exclusion
- * keeps the stored value alive.
+ * The two tables differ only in a secondary index, which also sends the UPDATE
+ * through the index maintenance that compares the old and new rows.
  */
 @RunWith(value = YBTestRunner.class)
 public class TestPgSubscriptionYbOutputChange
@@ -48,10 +46,10 @@ public class TestPgSubscriptionYbOutputChange
 
   private static final String SLOT = "yb_change_slot";
 
-  /** No secondary index, so the apply takes the write-only fast path. */
-  private static final String FAST = "t_fast";
-  /** Secondary index on the subscriber, so the apply fetches the local row. */
-  private static final String SLOW = "t_slow";
+  /** No secondary index. */
+  private static final String PLAIN = "t_plain";
+  /** Secondary index on the subscriber. */
+  private static final String INDEXED = "t_indexed";
 
   private String abc(String table) throws Exception {
     return scalar(subConn, "SELECT a || '/' || coalesce(b::text, 'NULL') "
@@ -60,14 +58,14 @@ public class TestPgSubscriptionYbOutputChange
   }
 
   private void logState(String when) throws Exception {
-    LOG.info("[{}] subenabled={} state={} fast={} slow={}", when,
+    LOG.info("[{}] subenabled={} state={} plain={} indexed={}", when,
              scalar(subConn, "SELECT subenabled::text FROM pg_subscription "
                              + "WHERE subname = '" + SUB_NAME + "'"),
              scalar(subConn, "SELECT string_agg(srsubstate, ',') "
                              + "FROM pg_subscription_rel sr "
                              + "JOIN pg_subscription s ON sr.srsubid = s.oid "
                              + "WHERE s.subname = '" + SUB_NAME + "'"),
-             abc(FAST), abc(SLOW));
+             abc(PLAIN), abc(INDEXED));
     LOG.info("[{}] apply_error_count={} sync_table_error_count={}", when,
              scalar(subConn, "SELECT apply_error_count::text "
                              + "FROM pg_stat_subscription_stats "
@@ -79,7 +77,7 @@ public class TestPgSubscriptionYbOutputChange
 
   @Test
   public void testOmittedColumnKeepsStoredValue() throws Exception {
-    for (String table : new String[] {FAST, SLOW}) {
+    for (String table : new String[] {PLAIN, INDEXED}) {
       exec(pubConn, "CREATE TABLE " + table
                     + " (a int PRIMARY KEY, b int, c int)");
       // CHANGE is the YB default; set it explicitly so the test states what it
@@ -98,12 +96,10 @@ public class TestPgSubscriptionYbOutputChange
       // rather than as an omission.
       exec(subConn, "INSERT INTO " + table + " VALUES (1, 1, 99)");
     }
-    // Disables the write-only fast path for SLOW only: YbApplyCanSkipLocalFetch
-    // requires the relation to have no secondary indexes.
-    exec(subConn, "CREATE INDEX " + SLOW + "_b_idx ON " + SLOW + " (b)");
+    exec(subConn, "CREATE INDEX " + INDEXED + "_b_idx ON " + INDEXED + " (b)");
 
-    exec(pubConn, "CREATE PUBLICATION " + PUB_NAME + " FOR TABLE " + FAST
-                  + ", " + SLOW);
+    exec(pubConn, "CREATE PUBLICATION " + PUB_NAME + " FOR TABLE " + PLAIN
+                  + ", " + INDEXED);
 
     // The subscriber hardcodes "LOGICAL pgoutput" when it creates a slot
     // (libpqwalreceiver.c), and pgoutput refuses to decode CHANGE, so make the
@@ -127,12 +123,12 @@ public class TestPgSubscriptionYbOutputChange
     }
 
     // Touches b only, so c is omitted from the message rather than sent.
-    for (String table : new String[] {FAST, SLOW}) {
+    for (String table : new String[] {PLAIN, INDEXED}) {
       exec(pubConn, "UPDATE " + table + " SET b = 7 WHERE a = 1");
     }
 
     try {
-      for (String table : new String[] {FAST, SLOW}) {
+      for (String table : new String[] {PLAIN, INDEXED}) {
         waitForSubscriberValue("SELECT b::text FROM " + table + " WHERE a = 1", "7");
       }
     } catch (Exception e) {
@@ -141,7 +137,7 @@ public class TestPgSubscriptionYbOutputChange
     }
 
     logState("after UPDATE");
-    for (String table : new String[] {FAST, SLOW}) {
+    for (String table : new String[] {PLAIN, INDEXED}) {
       assertEquals("a column omitted by REPLICA IDENTITY CHANGE must keep its "
                    + "stored value (" + table + ")",
                    "99",
@@ -181,16 +177,16 @@ public class TestPgSubscriptionYbOutputChange
    */
   @Test
   public void testOmittedNotNullColumnKeepsStoredValue() throws Exception {
-    exec(pubConn, "CREATE TABLE " + FAST + " (a int PRIMARY KEY, b int, c int)");
-    exec(pubConn, "INSERT INTO " + FAST + " VALUES (1, 1, 42)");
-    exec(subConn, "CREATE TABLE " + FAST + " (a int PRIMARY KEY, b int, c int NOT NULL)");
-    exec(subConn, "INSERT INTO " + FAST + " VALUES (1, 1, 99)");
-    subscribeUnderChange(FAST, "");
+    exec(pubConn, "CREATE TABLE " + PLAIN + " (a int PRIMARY KEY, b int, c int)");
+    exec(pubConn, "INSERT INTO " + PLAIN + " VALUES (1, 1, 42)");
+    exec(subConn, "CREATE TABLE " + PLAIN + " (a int PRIMARY KEY, b int, c int NOT NULL)");
+    exec(subConn, "INSERT INTO " + PLAIN + " VALUES (1, 1, 99)");
+    subscribeUnderChange(PLAIN, "");
 
-    exec(pubConn, "UPDATE " + FAST + " SET b = 7 WHERE a = 1");
-    assertEquals("the UPDATE must apply", "7", waitForBOrApplyError(FAST, "7"));
+    exec(pubConn, "UPDATE " + PLAIN + " SET b = 7 WHERE a = 1");
+    assertEquals("the UPDATE must apply", "7", waitForBOrApplyError(PLAIN, "7"));
     assertEquals("the omitted NOT NULL column must keep its stored value", "99",
-                 scalar(subConn, "SELECT c::text FROM " + FAST + " WHERE a = 1"));
+                 scalar(subConn, "SELECT c::text FROM " + PLAIN + " WHERE a = 1"));
   }
 
   /**
@@ -200,17 +196,17 @@ public class TestPgSubscriptionYbOutputChange
    */
   @Test
   public void testCheckSeesStoredValueOfOmittedColumn() throws Exception {
-    exec(pubConn, "CREATE TABLE " + FAST + " (a int PRIMARY KEY, b int, c int)");
-    exec(pubConn, "INSERT INTO " + FAST + " VALUES (1, 1, 5)");
-    exec(subConn, "CREATE TABLE " + FAST + " (a int PRIMARY KEY, b int, c int, "
+    exec(pubConn, "CREATE TABLE " + PLAIN + " (a int PRIMARY KEY, b int, c int)");
+    exec(pubConn, "INSERT INTO " + PLAIN + " VALUES (1, 1, 5)");
+    exec(subConn, "CREATE TABLE " + PLAIN + " (a int PRIMARY KEY, b int, c int, "
                   + "CHECK (b < c))");
-    exec(subConn, "INSERT INTO " + FAST + " VALUES (1, 1, 5)");
-    subscribeUnderChange(FAST, ", disable_on_error = true");
+    exec(subConn, "INSERT INTO " + PLAIN + " VALUES (1, 1, 5)");
+    subscribeUnderChange(PLAIN, ", disable_on_error = true");
 
-    exec(pubConn, "UPDATE " + FAST + " SET b = 10 WHERE a = 1");
+    exec(pubConn, "UPDATE " + PLAIN + " SET b = 10 WHERE a = 1");
     String enabled = "SELECT subenabled::text FROM pg_subscription "
                      + "WHERE subname = '" + SUB_NAME + "'";
-    String b = "SELECT b::text FROM " + FAST + " WHERE a = 1";
+    String b = "SELECT b::text FROM " + PLAIN + " WHERE a = 1";
     TestUtils.waitFor(() -> "false".equals(scalar(subConn, enabled))
                             || "10".equals(scalar(subConn, b)),
                       TIMEOUT_MS, POLL_INTERVAL_MS);
