@@ -31,6 +31,21 @@ EXPLAIN (COSTS OFF) SELECT id FROM saop_t WHERE v IN (1, 2, 3, 4, 5, 6, 7, 8, 9)
    Storage Filter: (v = ANY ('{1,2,3,4,5,6,7,8,9}'::integer[]))
 (2 rows)
 
+-- So are filters without column references, which DocDB evaluates without a row context.
+EXPLAIN (COSTS OFF) SELECT id FROM saop_t WHERE random() >= 0;
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Seq Scan on saop_t
+   Storage Filter: (random() >= '0'::double precision)
+(2 rows)
+
+EXPLAIN (COSTS OFF) SELECT id FROM saop_t WHERE (random() * 0)::int IN (0, 1, 2, 3, 4, 5, 6, 7, 8);
+                                                 QUERY PLAN                                                 
+------------------------------------------------------------------------------------------------------------
+ Seq Scan on saop_t
+   Storage Filter: (((random() * '0'::double precision))::integer = ANY ('{0,1,2,3,4,5,6,7,8}'::integer[]))
+(2 rows)
+
 SELECT pred, saop_check(pred) FROM (VALUES
     -- 8 elements: linear search; 9: hashed
     ('v IN (1, 2, 3, 4, 5, 6, 7, 8)'),
@@ -56,10 +71,14 @@ SELECT pred, saop_check(pred) FROM (VALUES
     ('tc NOT IN (''v1'', ''v2'', ''v3'', ''v4'', ''v5'', ''v6'', ''v7'', ''v8'', ''v9'')'),
     -- combined with other conditions
     ('v IN (1, 2, 3, 4, 5, 6, 7, 8, 9) OR t IN (''v11'', ''v12'', ''v13'', ''v14'', ''v15'', ''v16'', ''v17'', ''v18'', ''v19'')'),
-    ('v IN (1, 2, 3, 4, 5, 6, 7, 8, 9) AND id > 4')
+    ('v IN (1, 2, 3, 4, 5, 6, 7, 8, 9) AND id > 4'),
+    -- no column references, without and with a hashed list
+    ('random() >= 0'),
+    ('(random() * 0)::int IN (0, 1, 2, 3, 4, 5, 6, 7, 8)'),
+    ('(random() * 0)::int NOT IN (0, 1, 2, 3, 4, 5, 6, 7, 8)')
 ) AS c(pred);
-                                                   pred                                                   |   saop_check   
-----------------------------------------------------------------------------------------------------------+----------------
+                                                   pred                                                   |   saop_check    
+----------------------------------------------------------------------------------------------------------+-----------------
  v IN (1, 2, 3, 4, 5, 6, 7, 8)                                                                            | 8 rows, same
  v IN (1, 2, 3, 4, 5, 6, 7, 8, 9)                                                                         | 9 rows, same
  v IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 20, 30, 999, 1000, 5000)                                            | 10 rows, same
@@ -78,7 +97,10 @@ SELECT pred, saop_check(pred) FROM (VALUES
  tc NOT IN ('v1', 'v2', 'v3', 'v4', 'v5', 'v6', 'v7', 'v8', 'v9')                                         | 991 rows, same
  v IN (1, 2, 3, 4, 5, 6, 7, 8, 9) OR t IN ('v11', 'v12', 'v13', 'v14', 'v15', 'v16', 'v17', 'v18', 'v19') | 18 rows, same
  v IN (1, 2, 3, 4, 5, 6, 7, 8, 9) AND id > 4                                                              | 5 rows, same
-(18 rows)
+ random() >= 0                                                                                            | 1000 rows, same
+ (random() * 0)::int IN (0, 1, 2, 3, 4, 5, 6, 7, 8)                                                       | 1000 rows, same
+ (random() * 0)::int NOT IN (0, 1, 2, 3, 4, 5, 6, 7, 8)                                                   | 0 rows, same
+(21 rows)
 
 -- = ANY($1) with a generic plan: the array is a Param until execution.
 PREPARE any_param(int[]) AS SELECT array_agg(id ORDER BY id) FROM saop_t WHERE v = ANY($1);

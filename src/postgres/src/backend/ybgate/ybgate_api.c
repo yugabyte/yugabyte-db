@@ -724,6 +724,12 @@ YbgStatus
 YbgEvalExpr(YbgPreparedExpr expr, YbgExprContext expr_ctx, uint64_t *datum, bool *is_null)
 {
 	PG_SETUP_ERROR_REPORTING();
+
+	/* DocDB passes no context for an expression without column references */
+	struct YbgExprContextData no_columns = {0};
+
+	if (expr_ctx == NULL)
+		expr_ctx = &no_columns;
 	expr_ctx->prepared = expr;
 	*datum = (uint64_t) evalExpr(expr_ctx, expr->expr, is_null);
 	expr_ctx->prepared = NULL;

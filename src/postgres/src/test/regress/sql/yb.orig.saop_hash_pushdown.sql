@@ -27,6 +27,9 @@ END $$;
 
 -- The IN list is a Storage Filter, so DocDB evaluates it.
 EXPLAIN (COSTS OFF) SELECT id FROM saop_t WHERE v IN (1, 2, 3, 4, 5, 6, 7, 8, 9);
+-- So are filters without column references, which DocDB evaluates without a row context.
+EXPLAIN (COSTS OFF) SELECT id FROM saop_t WHERE random() >= 0;
+EXPLAIN (COSTS OFF) SELECT id FROM saop_t WHERE (random() * 0)::int IN (0, 1, 2, 3, 4, 5, 6, 7, 8);
 
 SELECT pred, saop_check(pred) FROM (VALUES
     -- 8 elements: linear search; 9: hashed
@@ -53,7 +56,11 @@ SELECT pred, saop_check(pred) FROM (VALUES
     ('tc NOT IN (''v1'', ''v2'', ''v3'', ''v4'', ''v5'', ''v6'', ''v7'', ''v8'', ''v9'')'),
     -- combined with other conditions
     ('v IN (1, 2, 3, 4, 5, 6, 7, 8, 9) OR t IN (''v11'', ''v12'', ''v13'', ''v14'', ''v15'', ''v16'', ''v17'', ''v18'', ''v19'')'),
-    ('v IN (1, 2, 3, 4, 5, 6, 7, 8, 9) AND id > 4')
+    ('v IN (1, 2, 3, 4, 5, 6, 7, 8, 9) AND id > 4'),
+    -- no column references, without and with a hashed list
+    ('random() >= 0'),
+    ('(random() * 0)::int IN (0, 1, 2, 3, 4, 5, 6, 7, 8)'),
+    ('(random() * 0)::int NOT IN (0, 1, 2, 3, 4, 5, 6, 7, 8)')
 ) AS c(pred);
 
 -- = ANY($1) with a generic plan: the array is a Param until execution.
