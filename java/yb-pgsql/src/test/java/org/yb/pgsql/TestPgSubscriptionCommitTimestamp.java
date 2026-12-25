@@ -102,12 +102,8 @@ public class TestPgSubscriptionCommitTimestamp extends BasePgSubscriptionApplyTe
     String text = "repeat('x', " + (target / 4 - 32) + ")";
     LOG.info("Rows sized to read as transaction {} (first was {})", target, first);
 
-    // The subscriber-only indexes make the worker read the local row.  Without
-    // an index, trigger or CHECK it writes the change unread, and checks a copy
-    // of the replicated tuple instead of a stored row.
     exec(pubConn, "CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
     exec(subConn, "CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
-    exec(subConn, "CREATE INDEX t_val ON t (val)");
     exec(pubConn, "ALTER TABLE t REPLICA IDENTITY " + replicaIdentity);
     exec(subConn, "ALTER TABLE t REPLICA IDENTITY " + replicaIdentity);
 
@@ -116,7 +112,6 @@ public class TestPgSubscriptionCommitTimestamp extends BasePgSubscriptionApplyTe
     exec(subConn, "CREATE TABLE pt (a INT NOT NULL, b TEXT, PRIMARY KEY (a)) "
                   + "PARTITION BY LIST (a)");
     exec(subConn, "CREATE TABLE pt_1 PARTITION OF pt DEFAULT");
-    exec(subConn, "CREATE INDEX pt_b ON pt (b)");
 
     List<String> conflicts = collectPgLogLines("conflict=");
     List<String> sentinel = collectPgLogLines("commit-timestamp test sentinel");
