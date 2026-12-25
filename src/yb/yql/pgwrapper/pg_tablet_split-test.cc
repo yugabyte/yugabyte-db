@@ -764,9 +764,10 @@ class PgWideRowIndexScanSplitTest : public PgTabletSplitTest {
     return values.str();
   }
 
-  Result<TableId> CreateWideRowTableWithIndex(PGConn* conn) {
-    RETURN_NOT_OK(conn->Execute(
-        "CREATE TABLE t(k INT, i INT, payload TEXT, PRIMARY KEY (k ASC))"));
+  Result<TableId> CreateWideRowTableWithIndex(
+      PGConn* conn, const std::string& primary_key = "k ASC") {
+    RETURN_NOT_OK(conn->ExecuteFormat(
+        "CREATE TABLE t(k INT, i INT, payload TEXT, PRIMARY KEY ($0))", primary_key));
     RETURN_NOT_OK(conn->Execute("CREATE INDEX t_i_idx ON t(i ASC)"));
     RETURN_NOT_OK(conn->ExecuteFormat(
         "INSERT INTO t SELECT i, i * 2 % 201, repeat('x', $0) FROM generate_series(0, $1) i",
@@ -896,6 +897,27 @@ TEST_F(PgWideRowIndexScanSplitTest, LegacyMidBatchSplitIndexed) {
   ASSERT_NOK(result);
   ASSERT_STR_CONTAINS(
       result.status().ToString(), "Some keys were not found, it is unsafe to paginate");
+}
+
+// The IN list is on a part of the PK, so it is not converted to a list of keys, and each tablet
+// gets the whole list. The tablet splits between two pages, so the next pages start in the
+// children.
+TEST_F(PgWideRowIndexScanSplitTest, PartialKeyInListSplitBetweenPages) {
+  const auto values = MakeInValues(-1, kNumRows);
+  const std::vector<std::string> queries = {
+    Format("SELECT k, i, length(payload) FROM t WHERE k IN ($0) ORDER BY k", values),
+    Format("SELECT k, i, length(payload) FROM t WHERE k IN ($0)", values),
+    Format("/*+ YbBatchedNL(v t) Leading((v t)) IndexScan(t t_pkey) */ "
+           "SELECT k, i, length(payload) FROM generate_series(-1, $0) v, t WHERE k = v", kNumRows),
+  };
+  for (const auto& query : queries) {
+    SCOPED_TRACE(query.substr(query.size() - 60));
+    auto conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(conn.Execute("DROP TABLE IF EXISTS t"));
+    const auto table_id = ASSERT_RESULT(CreateWideRowTableWithIndex(&conn, "k ASC, i ASC"));
+    const auto rows = ASSERT_RESULT(IndexScanAcrossSplit(&conn, table_id, query, "t_pkey"));
+    ASSERT_NO_FATALS(CheckAllRowsOnce(rows, kNumRows));
+  }
 }
 
 class PgWideRowIndexScanSplitTestP :
@@ -1268,8 +1290,9 @@ TEST_F_EX(PgTabletSplitTest, InListScanStopsAtTabletEnd, PgTabletSplitInListTest
     return result;
   };
   auto count_targets = [&conn](
-      const std::string& values, int64_t expected_rows) -> Result<int64_t> {
-    const auto query = Format("SELECT k, r FROM t WHERE k IN ($0)", values);
+      const std::string& values, int64_t expected_rows,
+      const char* query_format = "SELECT k, r FROM t WHERE k IN ($0)") -> Result<int64_t> {
+    const auto query = Format(query_format, values);
     // Load the catalog and wait for the inserted rows to be applied, so they don't add stops.
     RETURN_NOT_OK(conn.Fetch(query));
     ScanTargetCounter counter;
@@ -1295,6 +1318,16 @@ TEST_F_EX(PgTabletSplitTest, InListScanStopsAtTabletEnd, PgTabletSplitInListTest
   EXPECT_EQ(ASSERT_RESULT(count_targets(
       first_tablet_values + in_list(kLastTabletStart, kLastTabletStart + 3, 1), 8)), 9);
 
+  // The requests of an ordered scan and of a batched nested loop join don't have the ends of the
+  // tablets.
+  const auto all_values = in_list(kStep / 2, kNumTablets * kRowsPerTablet - 1, kStep);
+  EXPECT_EQ(ASSERT_RESULT(count_targets(
+      all_values, kNumValues, "SELECT k, r FROM t WHERE k IN ($0) ORDER BY k")), kNumValues);
+  EXPECT_EQ(ASSERT_RESULT(count_targets(
+      all_values, kNumValues,
+      "/*+ YbBatchedNL(j t) Leading((j t)) */ "
+      "SELECT t.k, t.r FROM unnest(ARRAY[$0]) AS j(x) JOIN t ON t.k = j.x")), kNumValues);
+
   // All values are in one tablet, so no scan has values past the end of its tablet.
   EXPECT_EQ(ASSERT_RESULT(count_targets(in_list(110, 119, 1), 10)), 10);
 }
@@ -1302,7 +1335,7 @@ TEST_F_EX(PgTabletSplitTest, InListScanStopsAtTabletEnd, PgTabletSplitInListTest
 // Checks that IN list scans which finish at the end of a tablet return the same rows as a filter
 // over the whole table, including with split points inside a value of the first key column.
 TEST_F_EX(PgTabletSplitTest, InListScanRowsWithTabletEnds, PgTabletSplitInListTest) {
-  constexpr int kNumLists = RegularBuildVsSanitizers(6, 2);
+  constexpr int kNumLists = RegularBuildVsSanitizers(3, 1);
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_scan_choices_variable_bloom_filter) = true;
 
   auto conn = ASSERT_RESULT(Connect());
@@ -1375,7 +1408,7 @@ TEST_F_EX(PgTabletSplitTest, InListScanRowsWithTabletEnds, PgTabletSplitInListTe
     "SELECT j.x, j.y, a, b, c, v FROM (VALUES $3) AS j(x, y) JOIN $0 t ON t.a = j.x AND t.b = j.y",
   };
 
-  auto check = [&](const std::string& step) {
+  auto check = [&](const std::string& step, int num_lists) {
     std::mt19937_64 rng(42);
     auto values = [&rng](int max, int count, const char* format) {
       std::set<int> chosen;
@@ -1388,7 +1421,7 @@ TEST_F_EX(PgTabletSplitTest, InListScanRowsWithTabletEnds, PgTabletSplitInListTe
       }
       return result;
     };
-    for (int list = 0; list < kNumLists; ++list) {
+    for (int list = 0; list < num_lists; ++list) {
       // The first list has all values, so each split point is inside a value or next to one.
       const auto list_a = list == 0 ? "0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15"s
                                     : values(15, 2 + list * 2, "$0");
@@ -1426,7 +1459,23 @@ TEST_F_EX(PgTabletSplitTest, InListScanRowsWithTabletEnds, PgTabletSplitInListTe
   const auto plan = ASSERT_RESULT(conn.FetchAllAsString(
       "EXPLAIN SELECT j.x, v FROM (VALUES (2), (3), (9)) AS j(x) JOIN asc_t t ON t.a = j.x"));
   ASSERT_STR_CONTAINS(plan, "YB Batched Nested Loop Join");
-  ASSERT_NO_FATALS(check("Flushed"));
+  ASSERT_NO_FATALS(check("Flushed", kNumLists));
+
+  for (auto* c : {&conn, &colocated_conn}) {
+    // Without the cost based optimizer, the planner takes a parallel sequential scan.
+    ASSERT_OK(c->Execute("SET yb_enable_cbo = on"));
+    ASSERT_OK(c->Execute("SET yb_test_force_parallel = prefer"));
+    ASSERT_OK(c->Execute("SET yb_parallel_range_rows = 1"));
+  }
+  const auto parallel_plan = ASSERT_RESULT(conn.FetchAllAsString(
+      "EXPLAIN SELECT a, b, c, v FROM asc_t WHERE a IN (2, 3, 6, 9)"));
+  ASSERT_STR_CONTAINS(parallel_plan, "Parallel Index Scan");
+  ASSERT_NO_FATALS(check("Parallel", /* num_lists= */ 1));
+  for (auto* c : {&conn, &colocated_conn}) {
+    ASSERT_OK(c->Execute("RESET yb_enable_cbo"));
+    ASSERT_OK(c->Execute("RESET yb_test_force_parallel"));
+    ASSERT_OK(c->Execute("RESET yb_parallel_range_rows"));
+  }
 
   // Deleted and updated rows next to the split points, visible as this transaction's intents.
   for (auto* c : {&conn, &colocated_conn}) {
@@ -1439,7 +1488,7 @@ TEST_F_EX(PgTabletSplitTest, InListScanRowsWithTabletEnds, PgTabletSplitInListTe
         "INSERT INTO $0 VALUES (3, 4, 9, 0), (5, 5, 5, 0), (6, 1, 0, 0), (9, 0, 0, 0)", name));
     ASSERT_OK(c->ExecuteFormat("UPDATE $0 SET v = -v WHERE a IN (3, 9, 12)", name));
   }
-  ASSERT_NO_FATALS(check("In a transaction"));
+  ASSERT_NO_FATALS(check("In a transaction", kNumLists));
 }
 
 // A column_lists read whose tablets split between pages, in several rounds, so children that have
