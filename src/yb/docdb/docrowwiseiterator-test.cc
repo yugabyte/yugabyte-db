@@ -3106,6 +3106,46 @@ TEST_F(DocRowwiseIteratorTest, ExhaustiveHtRollbackTest) {
   TestHtRollbackRecursive(ops);
 }
 
+// A row that doesn't match must not affect max_seen_ht when the scan finishes at this row.
+TEST_F(DocRowwiseIteratorTest, NoHtSeenOnSkippedRowAtScanEnd) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_scan_choices_variable_bloom_filter) = true;
+  ASSERT_OK(SetPrimitive(
+      DocPath(dockv::MakeDocKey("a1", int64_t{5}).Encode(), KeyEntryValue::MakeColumnId(30_ColId)),
+      QLValue::Primitive("v"), 1000_usec_ht));
+  ASSERT_OK(SetPrimitive(
+      DocPath(dockv::MakeDocKey("a2", int64_t{7}).Encode(), KeyEntryValue::MakeColumnId(30_ColId)),
+      QLValue::Primitive("v"), 2500_usec_ht));
+
+  // WHERE a IN ("a1", "a2", "a5") AND b = 5, in a tablet that ends at "a3".
+  PgsqlConditionPB cond;
+  cond.set_op(QL_OP_AND);
+  auto* in = cond.add_operands()->mutable_condition();
+  in->set_op(QL_OP_IN);
+  in->add_operands()->set_column_id(10_ColId);
+  auto* options = in->add_operands()->mutable_value()->mutable_list_value();
+  for (const auto* value : {"a1", "a2", "a5"}) {
+    options->add_elems()->set_string_value(value);
+  }
+  auto* equal = cond.add_operands()->mutable_condition();
+  equal->set_op(QL_OP_EQUAL);
+  equal->add_operands()->set_column_id(20_ColId);
+  equal->add_operands()->mutable_value()->set_int64_value(5);
+
+  const KeyEntryValues empty_key_components;
+  const DocPgsqlScanSpec spec(
+      doc_read_context().schema(), rocksdb::kDefaultQueryId, /* arena= */ nullptr, {},
+      empty_key_components, PgsqlConditionPBPtr(&cond), /* hash_code= */ std::nullopt,
+      /* max_hash_code= */ std::nullopt, /* start_doc_key= */ DocKey(),
+      /* is_forward_scan= */ true, /* lower_doc_key= */ DocKey(),
+      /* upper_doc_key= */ dockv::MakeDocKey("a3"));
+
+  Schema projection;
+  ASSERT_OK(doc_read_context().schema().TEST_CreateProjectionByNames({"a", "b", "c"}, &projection));
+  CreateIteratorAndValidate(
+      doc_read_context().schema(), ReadHybridTime::FromMicros(3000), spec,
+      "{string:\"a1\",int64:5,string:\"v\",missing,missing}\n", 1000_usec_ht, &projection);
+}
+
 TEST_F(DocRowwiseIteratorTest, HtRollbackUpdatedRow) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_scan_choices_variable_bloom_filter) = false;
 

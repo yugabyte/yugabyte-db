@@ -93,13 +93,10 @@ Status NarrowBoundsToTablet(
     DocKey* lower, DocKey* upper) {
   const auto tablet_start = tablet_bounds.start_key.AsSlice();
   const auto tablet_end = tablet_bounds.end_key.AsSlice();
-  if (!page_start.empty()) {
-    // Not expected, as pages are routed by their start key, but DocPgsqlScanSpec would fail on it.
-    const auto encoded = page_start.Encode();
-    if (encoded.AsSlice().compare(tablet_start) < 0 ||
-        (!tablet_end.empty() && encoded.AsSlice().compare(tablet_end) >= 0)) {
-      return Status::OK();
-    }
+  // Not expected, as pages are routed by their start key, but DocPgsqlScanSpec would fail on it.
+  if (!page_start.empty() &&
+      !KeyBounds(tablet_start, tablet_end).IsWithinBounds(page_start.Encode().AsSlice())) {
+    return Status::OK();
   }
   if (!tablet_start.empty() &&
       (lower->empty() || lower->Encode().AsSlice().compare(tablet_start) < 0)) {
@@ -285,9 +282,7 @@ Status QLRocksDBStorage::GetIterator(
   if (request.has_lower_bound() &&
       (schema.num_hash_key_columns() == 0 ||
        !dockv::PartitionSchema::IsValidHashPartitionKeyBound(request.lower_bound().key()))) {
-      Slice lower_key_slice = request.lower_bound().key();
-      RETURN_NOT_OK(lower_doc_key.DecodeFrom(
-          &lower_key_slice, dockv::DocKeyPart::kWholeDocKey, dockv::AllowSpecial::kTrue));
+      lower_doc_key = VERIFY_RESULT(DecodeBound(schema, request.lower_bound().key()));
       if (request.lower_bound().has_is_inclusive()
           && !request.lower_bound().is_inclusive()) {
           lower_doc_key.AddRangeComponent(dockv::KeyEntryValue(dockv::KeyEntryType::kHighest));
@@ -298,9 +293,7 @@ Status QLRocksDBStorage::GetIterator(
   if (request.has_upper_bound() &&
       (schema.num_hash_key_columns() == 0 ||
        !dockv::PartitionSchema::IsValidHashPartitionKeyBound(request.upper_bound().key()))) {
-      Slice upper_key_slice = request.upper_bound().key();
-      RETURN_NOT_OK(upper_doc_key.DecodeFrom(
-          &upper_key_slice, dockv::DocKeyPart::kWholeDocKey, dockv::AllowSpecial::kTrue));
+      upper_doc_key = VERIFY_RESULT(DecodeBound(schema, request.upper_bound().key()));
       if (request.upper_bound().has_is_inclusive()
           && request.upper_bound().is_inclusive()) {
           upper_doc_key.AddRangeComponent(dockv::KeyEntryValue(dockv::KeyEntryType::kHighest));

@@ -1274,6 +1274,7 @@ TEST_F_EX(PgTabletSplitTest, InListScanStopsAtTabletEnd, PgTabletSplitInListTest
       split_points));
   ASSERT_OK(conn.ExecuteFormat(
       "INSERT INTO t SELECT i, i FROM generate_series(0, $0) i", kNumTablets * kRowsPerTablet - 1));
+  ASSERT_OK(WaitForIntentsAppliedAndFlush());
 
   auto in_list = [](int first, int last, int step) {
     std::string result;
@@ -1286,8 +1287,6 @@ TEST_F_EX(PgTabletSplitTest, InListScanStopsAtTabletEnd, PgTabletSplitInListTest
       const std::string& values, int64_t expected_rows,
       const char* query_format = "SELECT k, r FROM t WHERE k IN ($0)") -> Result<int64_t> {
     const auto query = Format(query_format, values);
-    // Load the catalog and wait for the inserted rows to be applied, so they don't add stops.
-    RETURN_NOT_OK(conn.Fetch(query));
     ScanTargetCounter counter;
     const auto rows = VERIFY_RESULT((conn.FetchRows<int32_t, int32_t>(query)));
     SCHECK_EQ(rows.size(), expected_rows, IllegalState, "Wrong number of rows");
@@ -1333,7 +1332,7 @@ TEST_F_EX(PgTabletSplitTest, InListScanRowsWithTabletEnds, PgTabletSplitInListTe
 
   constexpr auto kColumns = "a INT, b INT, c INT, v INT";
   const std::vector<std::pair<PGConn*, std::string>> tables = {
-    // The split points are inside values 3 and 6 of a, and between values 8 and 9.
+    // Some split points are inside a value of a, and some are between values.
     {&conn, Format("asc_t ($0, PRIMARY KEY (a ASC, b ASC, c ASC)) SPLIT AT VALUES "
                    "((3, 4), (3, 7, 2), (6, 1), (9), (12, 9, 3))", kColumns)},
     {&conn, Format("desc_t ($0, PRIMARY KEY (a DESC, b DESC, c ASC)) SPLIT AT VALUES "
@@ -1342,10 +1341,13 @@ TEST_F_EX(PgTabletSplitTest, InListScanRowsWithTabletEnds, PgTabletSplitInListTe
                    "((3, 7), (3, 4, 2), (6, 8), (9), (12, 3, 1))", kColumns)},
     {&conn, Format("hash_t ($0, PRIMARY KEY ((a) HASH, b ASC, c ASC)) SPLIT INTO 5 TABLETS",
                    kColumns)},
-    // Other tables of the same tablet have rows before and after the rows of colo_t.
-    {&colocated_conn, Format("colo_before ($0, PRIMARY KEY (a ASC, b ASC, c ASC))", kColumns)},
-    {&colocated_conn, Format("colo_t ($0, PRIMARY KEY (a ASC, b ASC, c ASC))", kColumns)},
-    {&colocated_conn, Format("colo_after ($0, PRIMARY KEY (a ASC, b ASC, c ASC))", kColumns)},
+    // Colocation ids define the order of the tables in the tablet, and are random by default.
+    {&colocated_conn, Format("colo_before ($0, PRIMARY KEY (a ASC, b ASC, c ASC)) "
+                             "WITH (colocation_id = 20001)", kColumns)},
+    {&colocated_conn, Format("colo_t ($0, PRIMARY KEY (a ASC, b ASC, c ASC)) "
+                             "WITH (colocation_id = 20002)", kColumns)},
+    {&colocated_conn, Format("colo_after ($0, PRIMARY KEY (a ASC, b ASC, c ASC)) "
+                             "WITH (colocation_id = 20003)", kColumns)},
   };
 
   auto fetch = [](PGConn& c, const std::string& query) -> Result<std::vector<std::string>> {

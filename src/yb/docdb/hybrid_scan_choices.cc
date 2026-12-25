@@ -939,17 +939,14 @@ Result<bool> HybridScanChoices::InterestedInRow(
     return false;
   }
 
-  if (finished_) {
-    return false;
-  }
-
   // We updated scan target above, if it goes past the row_key_ we will seek again, and
   // process the found key in the next loop.
-  if (CurrentTargetMatchesKey(row)) {
+  if (!finished_ && CurrentTargetMatchesKey(row)) {
     return true;
   }
 
-  // Not interested in the row => Rollback to last seen ht checkpoint.
+  // Not interested in the row => Rollback to last seen ht checkpoint, also when it ends the scan.
+  // Otherwise, this row could cause a read restart.
   iter.RollbackMaxSeenHt(max_seen_ht_checkpoint);
 
   SeekToCurrentTarget(iter);
