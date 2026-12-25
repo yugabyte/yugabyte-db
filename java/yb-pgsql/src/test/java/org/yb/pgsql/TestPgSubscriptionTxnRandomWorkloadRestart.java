@@ -102,6 +102,11 @@ public class TestPgSubscriptionTxnRandomWorkloadRestart
         throw new RuntimeException(e);
       }
       LOG.info("killed the apply worker {} times this round", kills);
+      // The loop kills once it sees a worker, even after the round ends, so none means the
+      // worker never ran during the round.
+      if (kills == 0) {
+        throw new IllegalStateException("the apply worker was not killed this round");
+      }
     });
   }
 }
