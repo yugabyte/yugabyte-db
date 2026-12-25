@@ -1079,6 +1079,12 @@ extern bool yb_always_increment_catalog_version_on_ddl;
  */
 extern bool yb_enable_negative_catcache_entries;
 
+/*
+ * Fetch limits for parallel scans.
+ */
+extern int yb_parallel_fetch_row_limit;
+extern int yb_parallel_fetch_size_limit;
+
 typedef struct YBUpdateOptimizationOptions
 {
 	bool		has_infra;

@@ -95,6 +95,11 @@ class QLRocksDBStorage : public YQLStorageIf {
       DocDbBlocksSamplingMethod blocks_sampling_method,
       size_t num_blocks_for_sample, BlocksSamplingState* state) const override;
 
+  Result<DocHybridTime> GetTableTombstoneTime(
+      std::reference_wrapper<const DocReadContext> doc_read_context,
+      const TransactionOperationContext& txn_op_context,
+      const ReadOperationData& read_operation_data) const override;
+
   std::string ToString() const override;
 
  private:

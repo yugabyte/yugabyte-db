@@ -104,6 +104,18 @@ class VectorLSMMergeFilter {
 
   // payload is attached to the vector, empty when the vector has no payload.
   virtual storage::FilterDecision Filter(VectorId vector_id, Slice payload) = 0;
+
+  // A lower bound of the write times of the vectors kept so far, kMin when unknown. Could be above
+  // the write time of a kept vector which is dead already.
+  virtual HybridTime MinKeptVectorHybridTime() const {
+    return HybridTime::kMin;
+  }
+
+  // Reads below it could miss the vectors the filter drops, kMin when there are no such reads.
+  // Recorded in the output chunks, see VectorLSMOptions::compaction_frontier.
+  virtual HybridTime HistoryCutoff() const {
+    return HybridTime::kMin;
+  }
 };
 using VectorLSMMergeFilterPtr = std::unique_ptr<VectorLSMMergeFilter>;
 
@@ -238,6 +250,11 @@ class VectorLSM {
 
   // Returns a lookup of the deletions of all chunks, for one search.
   VectorLSMDeletionsLookup DeletionsLookup() const EXCLUDES(mutex_);
+
+  // Returns a lower bound of the write times of the vectors in all chunks, kMin when unknown,
+  // invalid without vectors. Could be above the write time of a dead vector, see
+  // VectorLSMMergeFilter::MinKeptVectorHybridTime.
+  HybridTime MinVectorHybridTime() const EXCLUDES(mutex_);
 
   Result<size_t> TotalEntries() const;
 

@@ -410,6 +410,24 @@ public class UniverseTestBase extends UniverseControllerTestBase {
     return duplicate;
   }
 
+  // A GCP provider with a default image bundle, not used by the universe.
+  protected Provider createUnplacedProvider() {
+    Provider provider = newProvider(customer, CloudType.gcp, "gcp-2");
+    Region region = Region.create(provider, "us-central1", "us-central1", "yb-image");
+    AvailabilityZone.createOrThrow(region, "gcp-az-1", "GCP AZ 1", "subnet-1");
+    ImageBundleDetails imageDetails = new ImageBundleDetails();
+    imageDetails.setArch(Architecture.aarch64);
+    imageDetails.setGlobalYbImage("yb-image-global");
+    ImageBundle.create(provider, "centos-image", imageDetails, true);
+    return provider;
+  }
+
+  // A spec added without node settings keeps them unset, with the root the intent's getters need.
+  protected static void assertNoNodeSettings(ProviderSpecification spec) {
+    assertThat(spec.getNodesSpecs(), notNullValue());
+    assertThat(spec.getNodesSpecs().getTserverSpecification(), nullValue());
+  }
+
   protected ClusterPerProviderSpec perProviderSpecFor(
       ClusterPerProviderSpec template, Provider provider) {
     return new ClusterPerProviderSpec()

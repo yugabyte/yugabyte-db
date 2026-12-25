@@ -68,7 +68,7 @@ func (h *SetupCgroupHandler) Handle(ctx context.Context) (*pb.DescribeTaskRespon
 	}
 	ybUserHome := userInfo.User.HomeDir
 
-	// Setup cGroups for rhel:9 deployments
+	// Setup cGroups for RHEL family (RHEL, AlmaLinux, Rocky, Oracle Linux) 9 deployments
 	if helpers.IsRhel9(osInfo) {
 		h.logOut.WriteLine("Determining cgroup version")
 		cmdInfo := &module.CommandInfo{
@@ -133,6 +133,10 @@ func (h *SetupCgroupHandler) Handle(ctx context.Context) (*pb.DescribeTaskRespon
 				Errorf(ctx, "Server control failed for %s - %s", YsqlCgroupService, err.Error())
 			return nil, err
 		}
+	} else {
+		h.logOut.WriteLine(
+			"Skipping cgroup setup on unsupported OS: id=%s, family=%s, version=%s",
+			osInfo.ID, osInfo.Family, osInfo.Version)
 	}
 
 	return nil, nil
