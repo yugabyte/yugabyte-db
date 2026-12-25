@@ -1245,7 +1245,20 @@ copy_table(Relation rel)
 	cstate = BeginCopyFrom(pstate, rel, NULL, NULL, false, copy_read_data, attnamelist, options);
 
 	/* Do the copy */
+
+	/*
+	 * YB: buffer the writes, as ProcessUtility does around a client's COPY;
+	 * without it every row is a synchronous write RPC.  A worker exits on an
+	 * error, so the buffering need not be reset then.
+	 */
+	if (IsYugaByteEnabled())
+		YBBeginOperationsBuffering();
+
 	(void) CopyFrom(cstate);
+
+	if (IsYugaByteEnabled())
+		YBEndOperationsBuffering();
+
 	EndCopyFrom(cstate);
 
 	logicalrep_rel_close(relmapentry, NoLock);
