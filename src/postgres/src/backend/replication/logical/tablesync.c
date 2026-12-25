@@ -1470,11 +1470,12 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 
 	/*
 	 * YB: The fast path commits the copy in batches, and a retry removes
-	 * whatever a failed copy left (YbRemovePartialCopy).  That is only safe if
-	 * DATASYNC means the table held nothing of the user's when it started.  The
-	 * ShareLock waits for open writers and keeps new ones out until DATASYNC
-	 * commits.  It is taken on every partition too, as a writer into a
-	 * partition locks only that partition.
+	 * every row of the table (YbRemovePartialCopy), so DATASYNC must start
+	 * from a table that holds nothing of the user's.  The ShareLock waits for
+	 * open writers and keeps new ones out until DATASYNC commits.  It is taken
+	 * on every partition too, as a writer into a partition locks only that
+	 * partition.  The copy itself does not keep writers out: a retry removes
+	 * whatever they wrote into the table while it ran.
 	 */
 	if (IsYugaByteEnabled() && yb_tablesync_fast_path &&
 		relstate == SUBREL_STATE_INIT)
