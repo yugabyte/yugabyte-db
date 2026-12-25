@@ -1289,6 +1289,9 @@ struct StatementCase {
   std::string pg_error = "";
   // Run after the statement whatever it gave, for a statement that may create something.
   std::string cleanup = "";
+  // Whether a rejected statement can leave a higher DocDB schema version. The check on ADD COLUMN
+  // runs after earlier commands of the statement, and the rollback of these gives a new version.
+  bool version_can_change = false;
 };
 
 std::string OutcomeName(Outcome outcome) {
@@ -1353,7 +1356,8 @@ Status CheckOutcome(const Status& s, Outcome expected, const std::string& pg_err
 class PgBloomFilterPrefixStatementTest : public PgBloomFilterPrefixCreateTableTest {
  protected:
   // We use this to check that a rejected statement doesn't change anything.
-  Result<std::string> State(PGConn* conn = nullptr, const std::string& db = "yugabyte") {
+  Result<std::string> State(PGConn* conn = nullptr, const std::string& db = "yugabyte",
+                            bool with_versions = true) {
     conn = conn ? conn : conn_.get();
     auto pg = VERIFY_RESULT(conn->FetchRow<std::string>(
         "SELECT COALESCE(string_agg(c.relname || ' ' || c.relkind::text || ' ' || "
@@ -1374,8 +1378,13 @@ class PgBloomFilterPrefixStatementTest : public PgBloomFilterPrefixCreateTableTe
       }
       auto info = VERIFY_RESULT(client_->GetYBTableInfoById(table.id(), false));
       const auto& value = info.schema.table_properties().bloom_filter_prefix_columns();
-      docdb.push_back(Format("$0 v$1 $2", table.name(), info.schema.version(),
-                             value ? std::to_string(*value) : "-"));
+      std::vector<std::string> columns;
+      for (const auto& column : info.schema.columns()) {
+        columns.push_back(column.name());
+      }
+      docdb.push_back(Format("$0 v$1 $2 $3", table.name(),
+                             with_versions ? std::to_string(info.schema.version()) : "",
+                             value ? std::to_string(*value) : "-", JoinStrings(columns, ",")));
     }
     std::sort(docdb.begin(), docdb.end());
     return Format("$0\ninvalid indexes: $1\ntablegroups: $2\n$3", pg, invalid, tablegroups,
@@ -1391,7 +1400,7 @@ class PgBloomFilterPrefixStatementTest : public PgBloomFilterPrefixCreateTableTe
       for (const auto& c : cases) {
         auto expected = on ? c.on : c.off;
         auto what = Format("$0, setting $1", c.statement, on ? "on" : "off");
-        auto before = ASSERT_RESULT(State(conn, db));
+        auto before = ASSERT_RESULT(State(conn, db, !c.version_can_change));
         // A statement that returns rows (EXPLAIN, SELECT) needs Fetch.
         auto s = c.statement.starts_with("EXPLAIN") || c.statement.starts_with("SELECT")
             ? ResultToStatus(conn->Fetch(c.statement)) : conn->Execute(c.statement);
@@ -1400,7 +1409,14 @@ class PgBloomFilterPrefixStatementTest : public PgBloomFilterPrefixCreateTableTe
           mismatches.push_back(check.ToString());
         }
         if (!s.ok() && (expected == Outcome::kFr13 || expected == Outcome::kS9)) {
-          auto after = ASSERT_RESULT(State(conn, db));
+          auto after = ASSERT_RESULT(State(conn, db, !c.version_can_change));
+          if (c.version_can_change) {
+            // DocDB can roll the DDL back after the statement has failed.
+            WARN_NOT_OK(WaitFor([&]() -> Result<bool> {
+              after = VERIFY_RESULT(State(conn, db, false));
+              return after == before;
+            }, 30s * kTimeMultiplier, "DDL rolled back"), what);
+          }
           if (after != before) {
             mismatches.push_back(Format("$0: state changed from\n$1\nto\n$2", what, before,
                                         after));
@@ -1481,7 +1497,7 @@ TEST_F(PgBloomFilterPrefixStatementTest, StatementCheck) {
        O::kS9, "", "DROP MATERIALIZED VIEW IF EXISTS c6"},
       // The ALTER TABLE forms that add a key, not supported yet.
       {Format("ALTER TABLE tnk ADD COLUMN c INT PRIMARY KEY WITH ($0 = 1)", P), O::kFr13, O::kS9,
-       "", "ALTER TABLE tnk DROP COLUMN IF EXISTS c"},
+       "", "ALTER TABLE tnk DROP COLUMN IF EXISTS c", /* version_can_change= */ true},
       {Format("ALTER TABLE tnk ADD CONSTRAINT tnk_pk PRIMARY KEY (a) WITH ($0 = 1)", P), O::kFr13,
        O::kS9, "", "ALTER TABLE tnk DROP CONSTRAINT IF EXISTS tnk_pk"},
       // PostgreSQL rejects any primary key on a foreign table.
@@ -1571,6 +1587,151 @@ TEST_F(PgBloomFilterPrefixStatementTest, StatementCheck) {
       {"SELECT sql_own()", O::kFr13, O::kS9, "", "DROP TABLE IF EXISTS fn_o"},
       {"SELECT sql_key()", O::kFr13, O::kOk, "", "DROP TABLE IF EXISTS fn_k"},
   };
+  ASSERT_NO_FATALS(RunCases(cases));
+}
+
+// A statement that does nothing because of its IF EXISTS or IF NOT EXISTS should still do nothing.
+TEST_F(PgBloomFilterPrefixStatementTest, StatementsThatDoNothing) {
+  ASSERT_OK(CreateObjects());
+  const std::string P = kParam;
+  std::vector<std::string> statements;
+  for (const auto& kind : {"TABLE", "INDEX", "MATERIALIZED VIEW"}) {
+    for (const auto& action : {Format("SET ($0 = 1)", P), Format("SET ($0 = 'abc')", P),
+                               Format("RESET ($0)", P)}) {
+      statements.push_back(Format("ALTER $0 IF EXISTS nx $1", kind, action));
+    }
+  }
+  for (const auto& value : {"1", "'abc'"}) {
+    for (const auto& statement : {
+             "ALTER TABLE IF EXISTS nx ADD PRIMARY KEY (k) WITH ($0 = $1)",
+             "ALTER TABLE IF EXISTS nx ADD UNIQUE (k) WITH ($0 = $1)",
+             "ALTER TABLE IF EXISTS nx ADD COLUMN c INT UNIQUE WITH ($0 = $1)",
+             "CREATE TABLE IF NOT EXISTS tn (k INT, PRIMARY KEY (k ASC) WITH ($0 = $1))",
+             "CREATE TABLE IF NOT EXISTS tn (k INT PRIMARY KEY WITH ($0 = $1))",
+             "CREATE TABLE IF NOT EXISTS tn (k INT PRIMARY KEY) WITH ($0 = $1)",
+             "CREATE TABLE IF NOT EXISTS tn WITH ($0 = $1) AS SELECT 1 AS k",
+             "EXPLAIN CREATE TABLE IF NOT EXISTS tn WITH ($0 = $1) AS SELECT 1 AS k",
+             "EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS tn WITH ($0 = $1) AS SELECT 1 AS k",
+             "CREATE MATERIALIZED VIEW IF NOT EXISTS mv WITH ($0 = $1) AS SELECT 1 AS k",
+             "ALTER TABLE tn ADD COLUMN IF NOT EXISTS v INT UNIQUE WITH ($0 = $1)",
+             "ALTER TABLE IF EXISTS tn ADD COLUMN IF NOT EXISTS v INT UNIQUE WITH ($0 = $1)"}) {
+      statements.push_back(Format(statement, P, value));
+    }
+  }
+  ASSERT_OK(conn_->Execute("CREATE DATABASE cdb WITH colocation = true"));
+  auto colo = ASSERT_RESULT(ConnectToDB("cdb"));
+  ASSERT_OK(colo.Execute("CREATE TABLE ct (k INT, v INT, PRIMARY KEY (k ASC))"));
+
+  std::vector<std::string> mismatches;
+  auto run = [&](PGConn* conn, const std::string& db, const std::string& statement) {
+    std::vector<std::string> notices;
+    conn->SetNoticeProcessor(
+        [](void* arg, const char* message) {
+          static_cast<std::vector<std::string>*>(arg)->push_back(message);
+        },
+        &notices);
+    const auto before = ASSERT_RESULT(State(conn, db));
+    const auto s = statement.starts_with("EXPLAIN")
+        ? ResultToStatus(conn->Fetch(statement)) : conn->Execute(statement);
+    const bool skipped = std::any_of(notices.begin(), notices.end(), [](const auto& notice) {
+      return notice.starts_with("NOTICE") && notice.find("skipping") != std::string::npos;
+    });
+    if (!s.ok() || !skipped) {
+      mismatches.push_back(Format("$0: $1, notices: $2", statement, s, notices));
+    }
+    const auto after = ASSERT_RESULT(State(conn, db));
+    if (after != before) {
+      mismatches.push_back(Format("$0: state changed from\n$1\nto\n$2", statement, before, after));
+    }
+    conn->SetNoticeProcessor([](void*, const char*) {}, nullptr);
+  };
+  for (bool on : {false, true}) {
+    ASSERT_OK(SetSetting(on));
+    ASSERT_OK(SetSetting(on, &colo));
+    for (const auto& statement : statements) {
+      ASSERT_NO_FATALS(run(conn_.get(), "yugabyte", statement));
+    }
+    ASSERT_NO_FATALS(run(&colo, "cdb", Format(
+        "ALTER TABLE ct ADD COLUMN IF NOT EXISTS v INT UNIQUE WITH ($0 = 1)", P)));
+  }
+  ASSERT_TRUE(mismatches.empty()) << JoinStrings(mismatches, "\n");
+}
+
+// If such a statement does something, the outcome is the same as without its IF.
+TEST_F(PgBloomFilterPrefixStatementTest, StatementsWithIfThatDoSomething) {
+  ASSERT_OK(CreateObjects());
+  const std::string P = kParam;
+  using O = Outcome;
+  std::vector<StatementCase> cases = {
+      {Format("CREATE TABLE IF NOT EXISTS c1 (k INT, PRIMARY KEY (k ASC) WITH ($0 = 1))", P),
+       O::kFr13, O::kOk, "", "DROP TABLE IF EXISTS c1"},
+      {Format("CREATE TABLE IF NOT EXISTS c1 (k INT PRIMARY KEY WITH ($0 = 1))", P),
+       O::kFr13, O::kOk, "", "DROP TABLE IF EXISTS c1"},
+      {Format("CREATE TABLE IF NOT EXISTS c1 (k INT, PRIMARY KEY (k ASC) WITH ($0 = 'abc'))", P),
+       O::kFr13, O::kPg, "The only valid value is 1", "DROP TABLE IF EXISTS c1"},
+      {Format("CREATE TABLE IF NOT EXISTS c1 (k INT UNIQUE WITH ($0 = 1))", P), O::kFr13, O::kS9,
+       "", "DROP TABLE IF EXISTS c1"},
+      {Format("CREATE TABLE IF NOT EXISTS c2 (k INT, PRIMARY KEY (k ASC) WITH ($0 = 1)) "
+              "PARTITION BY RANGE (k)", P), O::kFr13, O::kS9, "", "DROP TABLE IF EXISTS c2"},
+      {Format("CREATE TABLE IF NOT EXISTS c5 WITH ($0 = 1) AS SELECT * FROM tn", P), O::kFr13,
+       O::kS9, "", "DROP TABLE IF EXISTS c5"},
+      {Format("CREATE MATERIALIZED VIEW IF NOT EXISTS c6 WITH ($0 = 1) AS SELECT * FROM tn", P),
+       O::kFr13, O::kS9, "", "DROP MATERIALIZED VIEW IF EXISTS c6"},
+      {Format("EXPLAIN CREATE TABLE IF NOT EXISTS c5 WITH ($0 = 1) AS SELECT * FROM tn", P),
+       O::kFr13, O::kS9},
+      {Format("EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS c5 WITH ($0 = 1) AS SELECT * FROM tn", P),
+       O::kFr13, O::kS9, "", "DROP TABLE IF EXISTS c5"},
+      {Format("EXPLAIN CREATE MATERIALIZED VIEW IF NOT EXISTS c6 WITH ($0 = 1) AS "
+              "SELECT * FROM tn", P), O::kFr13, O::kS9},
+      {Format("ALTER TABLE IF EXISTS tn SET ($0 = 1)", P), O::kFr13, O::kS9},
+      {Format("ALTER TABLE IF EXISTS tn RESET ($0)", P), O::kFr13, O::kS9},
+      {Format("ALTER INDEX IF EXISTS tn_v SET ($0 = 1)", P), O::kFr13, O::kS9},
+      {Format("ALTER MATERIALIZED VIEW IF EXISTS mv SET ($0 = 1)", P), O::kFr13, O::kS9},
+      {Format("ALTER TABLE IF EXISTS tnk ADD PRIMARY KEY (a) WITH ($0 = 1)", P), O::kFr13, O::kS9,
+       "", "ALTER TABLE tnk DROP CONSTRAINT IF EXISTS tnk_pkey"},
+      {Format("ALTER TABLE IF EXISTS tnk ADD CONSTRAINT tnk_u UNIQUE (a) WITH ($0 = 1)", P),
+       O::kFr13, O::kS9, "", "ALTER TABLE tnk DROP CONSTRAINT IF EXISTS tnk_u"},
+      {Format("ALTER TABLE tn ADD COLUMN IF NOT EXISTS c INT UNIQUE WITH ($0 = 1)", P), O::kFr13,
+       O::kS9, "", "ALTER TABLE tn DROP COLUMN IF EXISTS c", /* version_can_change= */ true},
+      {Format("ALTER TABLE IF EXISTS tn ADD COLUMN c INT UNIQUE WITH ($0 = 1)", P), O::kFr13,
+       O::kS9, "", "ALTER TABLE tn DROP COLUMN IF EXISTS c", /* version_can_change= */ true},
+      // PostgreSQL checks the storage parameters of an index before it looks for the index.
+      {Format("CREATE INDEX IF NOT EXISTS tn_v ON tn (v) WITH ($0 = 1)", P), O::kFr13, O::kS9},
+  };
+  ASSERT_NO_FATALS(RunCases(cases));
+  // The accepted form stores the value.
+  ASSERT_OK(conn_->ExecuteFormat(
+      "CREATE TABLE IF NOT EXISTS c1 (k INT, PRIMARY KEY (k ASC) WITH ($0 = 1))", P));
+  ASSERT_OK(CheckValue("c1", 1));
+}
+
+// PostgreSQL rejects these statements whatever the storage parameter is.
+TEST_F(PgBloomFilterPrefixStatementTest, PostgresErrorsComeFirst) {
+  ASSERT_OK(CreateObjects());
+  ASSERT_OK(conn_->Execute("CREATE TABLE typed OF ct"));
+  ASSERT_OK(conn_->Execute("CREATE TABLE ptn1 PARTITION OF ptn FOR VALUES FROM (0) TO (10)"));
+  const std::string P = kParam;
+  using O = Outcome;
+  std::vector<StatementCase> cases = {
+      {Format("CREATE FOREIGN TABLE IF NOT EXISTS c8 (a INT PRIMARY KEY WITH ($0 = 1)) SERVER srv",
+              P), O::kPg, O::kPg, "not supported on foreign tables"},
+      {Format("ALTER TABLE ft ADD COLUMN c INT UNIQUE WITH ($0 = 1)", P), O::kPg, O::kPg,
+       "not supported on foreign tables"},
+      {Format("ALTER TABLE typed ADD COLUMN c INT UNIQUE WITH ($0 = 1)", P), O::kPg, O::kPg,
+       "cannot add column to typed table"},
+      {Format("ALTER TABLE ptn1 ADD COLUMN c INT UNIQUE WITH ($0 = 1)", P), O::kPg, O::kPg,
+       "cannot add column to a partition"},
+      {Format("ALTER TABLE tn ADD COLUMN v INT UNIQUE WITH ($0 = 1)", P), O::kPg, O::kPg,
+       "already exists"},
+  };
+  for (const auto& [table, error] : {std::pair{"ft", "not supported on foreign tables"},
+                                     {"vw", "cannot be performed on relation"},
+                                     {"nx", "does not exist"}}) {
+    for (const auto& constraint : {"PRIMARY KEY", "UNIQUE"}) {
+      cases.push_back({Format("ALTER TABLE $0 ADD $1 (a) WITH ($2 = 1)", table, constraint, P),
+                       O::kPg, O::kPg, error});
+    }
+  }
   ASSERT_NO_FATALS(RunCases(cases));
 }
 

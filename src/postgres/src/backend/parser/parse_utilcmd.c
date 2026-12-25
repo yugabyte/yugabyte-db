@@ -240,6 +240,10 @@ transformCreateStmt(CreateStmt *stmt, const char *queryString)
 		return NIL;
 	}
 
+	/* YB: IF NOT EXISTS doesn't skip the statement. */
+	if (IsYugaByteEnabled())
+		YbCheckBloomFilterPrefixColumnsAfterLookup((Node *) stmt);
+
 	/*
 	 * If the target relation name isn't schema-qualified, make it so.  This
 	 * prevents some corner cases in which added-on rewritten commands might

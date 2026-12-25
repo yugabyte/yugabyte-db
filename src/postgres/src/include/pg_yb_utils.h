@@ -2011,7 +2011,8 @@ extern bool YbIsBloomFilterPrefixColumnsOption(DefElem *def);
 extern DefElem *YbFindBloomFilterPrefixColumns(List *options);
 extern void YbCheckBloomFilterPrefixColumnsInStmt(Node *parsetree,
 												  ProcessUtilityContext context);
-extern void YbCheckBloomFilterPrefixColumnsInRelOptions(Relation rel,
+extern void YbCheckBloomFilterPrefixColumnsAfterLookup(Node *stmt);
+extern void YbCheckBloomFilterPrefixColumnsInAlterTable(Relation rel,
 														AlterTableCmd *cmd);
 
 #endif							/* PG_YB_UTILS_H */

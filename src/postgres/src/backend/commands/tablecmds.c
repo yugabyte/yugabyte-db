@@ -5694,6 +5694,9 @@ ATPrepCmd(List **wqueue, Relation rel, AlterTableCmd *cmd,
 		case AT_AddConstraint:	/* ADD CONSTRAINT */
 			ATSimplePermissions(cmd->subtype, rel,
 								ATT_TABLE | ATT_PARTITIONED_TABLE | ATT_FOREIGN_TABLE);
+			/* YB: a new key can't have yb_bloom_filter_prefix_columns yet. */
+			if (IsYugaByteEnabled())
+				YbCheckBloomFilterPrefixColumnsInAlterTable(rel, cmd);
 			if (recurse)
 			{
 				/* recurses at exec time; lock descendants and set flag */
@@ -5793,7 +5796,7 @@ ATPrepCmd(List **wqueue, Relation rel, AlterTableCmd *cmd,
 								ATT_MATVIEW | ATT_INDEX);
 			/* YB: yb_bloom_filter_prefix_columns can't be set or reset. */
 			if (IsYugaByteEnabled())
-				YbCheckBloomFilterPrefixColumnsInRelOptions(rel, cmd);
+				YbCheckBloomFilterPrefixColumnsInAlterTable(rel, cmd);
 			/* This command never recurses */
 			/* No command-specific prep needed */
 			pass = AT_PASS_MISC;
@@ -8798,6 +8801,13 @@ ATExecAddColumn(List **wqueue, AlteredTableInfo *tab, Relation rel,
 		table_close(attrdesc, RowExclusiveLock);
 		return InvalidObjectAddress;
 	}
+
+	/*
+	 * YB: the column is new, so a constraint of it would be too.  Constraints
+	 * are gone from the command after ATParseTransformCmd().
+	 */
+	if (IsYugaByteEnabled() && !recursing)
+		YbCheckBloomFilterPrefixColumnsInAlterTable(rel, *cmd);
 
 	/*
 	 * Okay, we need to add the column, so go ahead and do parse
