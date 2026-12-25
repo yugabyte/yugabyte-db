@@ -26,6 +26,7 @@ import com.yugabyte.troubleshoot.pa.client.v2.model.SupportBundleSizeEstimate;
 import com.yugabyte.troubleshoot.pa.client.v2.model.SupportBundleSpec;
 import com.yugabyte.troubleshoot.pa.client.v2.model.TimeWindow;
 import com.yugabyte.troubleshoot.pa.client.v2.model.Universe;
+import com.yugabyte.troubleshoot.pa.client.v2.model.UniverseFilter;
 import com.yugabyte.troubleshoot.pa.client.v2.model.UniverseMetricsExportSpec;
 import com.yugabyte.troubleshoot.pa.client.v2.model.UniversePagedResp;
 import com.yugabyte.troubleshoot.pa.client.v2.model.UniverseSpec;
@@ -189,8 +190,7 @@ public class PerfAdvisorClient {
               () ->
                   api.listUniverses(
                       new PageRequest().offset(offset).limit(PAGE_SIZE),
-                      collector.getCustomerUUID(),
-                      null,
+                      new UniverseFilter().customerUuid(collector.getCustomerUUID()),
                       null));
       page.getEntities().forEach(universe -> result.add(toUniverseMetadata(universe)));
     } while (Boolean.TRUE.equals(page.getHasNext()) && !page.getEntities().isEmpty());
@@ -581,7 +581,8 @@ public class PerfAdvisorClient {
             .collection(
                 new Endpoint()
                     .url(config.getCollectionEndpoint())
-                    .credentials(credentials(config.getCollectionAuth())));
+                    .credentials(credentials(config.getCollectionAuth())))
+            .verifyTls(config.isVerifyTls());
     if (config.getYbmAccountId() != null || config.getYbmProjectId() != null) {
       spec.ybm(
           new YbmProject()
@@ -602,6 +603,9 @@ public class PerfAdvisorClient {
       return result;
     }
     result.setName(spec.getName());
+    // A collector older than verify_tls returns none; it trusts any certificate, so read that as
+    // false rather than claim a check it does not make.
+    result.setVerifyTls(Boolean.TRUE.equals(spec.getVerifyTls()));
     if (spec.getMetrics() != null) {
       result
           .setMetricsEndpoint(spec.getMetrics().getUrl())
@@ -776,6 +780,12 @@ public class PerfAdvisorClient {
     private ExportAuth metricsAuth;
     private String collectionEndpoint;
     private ExportAuth collectionAuth;
+
+    /**
+     * Whether the collector verifies both endpoints' TLS certificates, chain and host name. Perf
+     * Advisor's own default is true, which this matches.
+     */
+    private boolean verifyTls = true;
 
     /**
      * Whether the destination also receives Perf Advisor's own metrics, the ones carrying no

@@ -107,6 +107,7 @@ func initServices() {
 	serviceManager.RegisterService(NewPlatform(ybactl.Version))
 	serviceManager.RegisterService(NewPerfAdvisor(PerfAdvisorVersion))
 	serviceManager.RegisterService(NewNodeExporter(NodeExporterVersion))
+	serviceManager.RegisterService(NewOtelCollector(ybactl.Version))
 	serviceManager.RegisterService(NewByocApiProxy())
 	serviceManager.RegisterService(NewLogRotate())
 	var services []components.Service

@@ -554,7 +554,7 @@ public class NodeAgentRpcPayload {
       // package, without changing the collector; the retry upgrades it first.
       disableCollector =
           !refreshScriptOnly
-              && !OtelCollectorUtil.isAnyExportEnabledInUniverse(telemetryConfig)
+              && !otelCollectorConfigGenerator.needsCollector(universe, telemetryConfig)
               && confGetter.getConfForScope(universe, UniverseConfKeys.otelCollectorFastDisable);
     } else if (taskParams instanceof AnsibleConfigureServers.Params) {
       AnsibleConfigureServers.Params params = (AnsibleConfigureServers.Params) taskParams;
@@ -571,13 +571,15 @@ public class NodeAgentRpcPayload {
     }
 
     boolean installsConfig =
-        !refreshScriptOnly && OtelCollectorUtil.isAnyExportEnabledInUniverse(telemetryConfig);
+        !refreshScriptOnly
+            && otelCollectorConfigGenerator.needsCollector(universe, telemetryConfig);
     List<TelemetryProvider> exporters =
         installsConfig ? getVmExporters(telemetryConfig) : List.of();
     if (installsConfig) {
       // Checked before any upload, so a failure leaves nothing on the node.
       Map<String, String> secretEnv = new HashMap<>();
       exporters.forEach(e -> secretEnv.putAll(OtelCollectorConfigGenerator.getCredentialEnv(e)));
+      secretEnv.putAll(otelCollectorConfigGenerator.aeonSecretEnv(universe));
       checkNodeAgentReadsSecretEnv(nodeAgent, secretEnv);
       installOtelCollectorInputBuilder.putAllOtelColSecretEnv(secretEnv);
     }
@@ -662,7 +664,8 @@ public class NodeAgentRpcPayload {
                   GFlagsUtil.getLogLinePrefix(
                       queryLogConfig, gflags.get(GFlagsUtil.YSQL_PG_CONF_CSV)),
                   NodeManager.getOtelColMetricsPort(taskParams),
-                  nodeAgent)
+                  nodeAgent,
+                  true /* withAeonPipeline */)
               .toAbsolutePath()
               .toString();
       nodeAgentClient.uploadFile(

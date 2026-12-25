@@ -278,6 +278,17 @@ nodeExporter:
    authUsername: ""       # basic auth username
    authPassword: ""       # basic auth password
 
+# Config parameters for the OpenTelemetry Collector
+# Runs next to YBA as the service user. YBA writes all of its configuration.
+# ================================
+
+otelCollector:
+   enabled: true
+   # Port the collector serves its own metrics on, over plain HTTP on 127.0.0.1 only. YBA's
+   # Prometheus scrapes it to alert when the collector should run but doesn't. Not reachable from
+   # other hosts, so it needs no TLS or auth.
+   metricsPort: 8890
+
 perfAdvisor:
    enabled: true
    port: 8443
