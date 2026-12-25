@@ -92,10 +92,10 @@ struct ApplyStateWithCommitInfo {
   std::string ToString() const;
 };
 
-// Where each storage resumes applying a large transaction, e.g. after a restart. The storages keep
-// their progress independently: the regular DB in its apply state record, a vector index in its
-// frontier, see LargeApplyProgressMap. An inactive state means from the beginning of the
+// Where each storage resumes applying a large transaction, e.g. after a restart. The regular DB
+// keeps its progress in its apply state record. An inactive state means from the beginning of the
 // transaction.
+// TODO(#40921): Keep the progress of a vector index in its frontier, see LargeApplyProgressMap.
 struct ApplyResumeStates {
   // Not set when the regular DB is not applied.
   std::optional<ApplyTransactionState> regular;
