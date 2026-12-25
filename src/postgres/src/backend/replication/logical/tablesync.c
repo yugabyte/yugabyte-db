@@ -125,7 +125,15 @@
 #include "utils/wait_event.h"
 
 /* YB includes */
+#include "access/genam.h"
+#include "access/tableam.h"
+#include "catalog/index.h"
+#include "catalog/partition.h"
+#include "catalog/pg_inherits.h"
+#include "commands/yb_cmds.h"
 #include "pg_yb_utils.h"
+#include "utils/fmgroids.h"
+#include "utils/relcache.h"
 #include "utils/uuid.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 
@@ -136,6 +144,9 @@ static StringInfo copybuf = NULL;
 /* YB declarations */
 pg_noreturn static void YbExitNoApplyWorker(void);
 static const char *yb_universe_uuid_hex(void);
+static void YbRemovePartialCopy(void);
+static Oid	yb_logicalrep_other_subscription(Oid relid, Oid subid,
+											 bool copying_only);
 static void yb_advance_sync_origin(ReplOriginId originid, XLogRecPtr startpos);
 static void yb_copy_from_buffered(CopyFromState cstate);
 
@@ -1237,9 +1248,11 @@ copy_table(Relation rel)
 	 * YB: copy in one transaction, as upstream does, so that a failed copy
 	 * leaves nothing for its retry to copy on top of.  An explicit 0 turns off
 	 * both the batch commits and the non-transactional writes into a
-	 * colocated table that YB's COPY otherwise uses.
+	 * colocated table that YB's COPY otherwise uses.  With
+	 * yb_tablesync_fast_path the copy keeps both, and a retry empties the
+	 * table first (YbRemovePartialCopy).
 	 */
-	if (IsYugaByteEnabled())
+	if (IsYugaByteEnabled() && !yb_tablesync_fast_path)
 		options = lappend(options,
 						  makeDefElem("rows_per_transaction",
 									  (Node *) makeInteger(0), -1));
@@ -1415,6 +1428,10 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 		 * seems like a better bet.
 		 */
 		ReplicationSlotDropAtPubNode(LogRepWorkerWalRcvConn, slotname, true);
+
+		/* YB: a failed fast-path copy may have left rows behind. */
+		if (IsYugaByteEnabled() && yb_tablesync_fast_path)
+			YbRemovePartialCopy();
 	}
 	else if (MyLogicalRepWorker->relstate == SUBREL_STATE_FINISHEDCOPY)
 	{
@@ -1448,6 +1465,22 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 	 * to others.
 	 */
 	StartTransactionCommand();
+
+	/*
+	 * YB: The fast path commits the copy in batches, and a retry removes
+	 * whatever a failed copy left (YbRemovePartialCopy).  That is only safe if
+	 * DATASYNC means the table held nothing of the user's when it started.  The
+	 * ShareLock waits for open writers and keeps new ones out until DATASYNC
+	 * commits.
+	 */
+	if (IsYugaByteEnabled() && yb_tablesync_fast_path &&
+		relstate == SUBREL_STATE_INIT)
+	{
+		LockRelationOid(MyLogicalRepWorker->relid, ShareLock);
+		yb_logicalrep_check_copy_target(MyLogicalRepWorker->relid,
+										MyLogicalRepWorker->subid, true);
+	}
+
 	UpdateSubscriptionRelState(MyLogicalRepWorker->subid,
 							   MyLogicalRepWorker->relid,
 							   MyLogicalRepWorker->relstate,
@@ -1523,10 +1556,12 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 		/*
 		 * With object locking, the tserver keeps a lock until commit even
 		 * after it is released, so advancing here would hold
-		 * pg_replication_origin for the whole copy, and no other table's sync
-		 * and no CREATE SUBSCRIPTION anywhere could create an origin until it
-		 * ended.  Commit the advance first.  A copy that then fails leaves the
-		 * table in DATASYNC, and its retry advances from its own new slot.
+		 * pg_replication_origin for the whole copy (until its first batch
+		 * commit with yb_tablesync_fast_path), and until then no other
+		 * table's sync and no CREATE SUBSCRIPTION anywhere could create an
+		 * origin.  Commit the advance first.  A copy that then fails leaves
+		 * the table in DATASYNC, and its retry advances from its own new
+		 * slot.
 		 */
 		table_close(rel, NoLock);
 		CommitTransactionCommand();
@@ -1877,6 +1912,246 @@ yb_universe_uuid_hex(void)
 		strlcpy(hex, buf, sizeof(hex));
 	}
 	return hex;
+}
+
+/*
+ * YB: Whether the table, or any partition of it, holds a row.
+ */
+bool
+yb_logicalrep_table_has_rows(Oid relid)
+{
+	List	   *relids;
+	ListCell   *lc;
+	bool		found = false;
+
+	if (get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE)
+		relids = find_all_inheritors(relid, AccessShareLock, NULL);
+	else
+		relids = list_make1_oid(relid);
+
+	PushActiveSnapshot(GetTransactionSnapshot());
+	foreach(lc, relids)
+	{
+		Relation	rel = table_open(lfirst_oid(lc), AccessShareLock);
+
+		if (RELKIND_HAS_STORAGE(rel->rd_rel->relkind))
+		{
+			TupleTableSlot *slot = table_slot_create(rel, NULL);
+			TableScanDesc scan = table_beginscan(rel, GetActiveSnapshot(),
+												 0, NULL, SO_NONE);
+
+			found = table_scan_getnextslot(scan, ForwardScanDirection, slot);
+			table_endscan(scan);
+			ExecDropSingleTupleTableSlot(slot);
+		}
+		table_close(rel, NoLock);
+
+		if (found)
+			break;
+	}
+	PopActiveSnapshot();
+
+	return found;
+}
+
+/*
+ * YB: Whether a table may become a sync target of subscription subid, with
+ * yb_tablesync_fast_path.
+ *
+ * With copy_data, the table must hold no rows and no other subscription may
+ * replicate into it: a retry of a failed copy empties the table
+ * (YbRemovePartialCopy), so it must hold only what this copy wrote.  Without
+ * copy_data, no other subscription may still be copying it, as that copy's
+ * retry would remove this subscription's rows.  Raising the error here, in
+ * CREATE SUBSCRIPTION or REFRESH PUBLICATION, beats a worker that keeps
+ * failing.
+ */
+void
+yb_logicalrep_check_copy_target(Oid relid, Oid subid, bool copy_data)
+{
+	Oid			other = yb_logicalrep_other_subscription(relid, subid,
+														 !copy_data);
+
+	if (OidIsValid(other) && copy_data)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot copy initial data into table \"%s.%s\" because subscription \"%s\" also replicates into it",
+						get_namespace_name(get_rel_namespace(relid)),
+						get_rel_name(relid),
+						get_subscription_name(other, false)),
+				 errhint("Use copy_data = false, or replicate the table through one subscription.")));
+	if (OidIsValid(other))
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("cannot replicate into table \"%s.%s\" while subscription \"%s\" is copying its initial data",
+						get_namespace_name(get_rel_namespace(relid)),
+						get_rel_name(relid),
+						get_subscription_name(other, false)),
+				 errhint("Retry once the table is ready in subscription \"%s\".",
+						 get_subscription_name(other, false))));
+
+	if (copy_data && yb_logicalrep_table_has_rows(relid))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot copy initial data into table \"%s.%s\" because it is not empty",
+						get_namespace_name(get_rel_namespace(relid)),
+						get_rel_name(relid)),
+				 errhint("Truncate the table, or use copy_data = false.")));
+}
+
+/*
+ * YB: Empty the table a failed copy left partly filled.  It was empty when it
+ * entered DATASYNC, so every row in it came from that copy, or from a user
+ * who wrote into the table while it was being copied: those rows cannot be
+ * told apart and go too.
+ *
+ * This is TRUNCATE without the parts that do not fit a replica-role load.
+ * ExecuteTruncateGuts() rejects a table that a foreign key references, but
+ * the referencing rows came from their own table's sync and must stay.  No
+ * triggers fire and no sequence restarts.  The tablet splits are kept, so the
+ * next attempt does not start from the default tablet count.
+ */
+static void
+YbRemovePartialCopy(void)
+{
+	Oid			relid = MyLogicalRepWorker->relid;
+	Oid			other;
+	char		relname[NAMEDATALEN];
+	List	   *relids;
+	ListCell   *lc;
+
+	StartTransactionCommand();
+
+	/* Most retries wrote nothing; spare them the DDL. */
+	if (!yb_logicalrep_table_has_rows(relid))
+	{
+		CommitTransactionCommand();
+		return;
+	}
+
+	/*
+	 * Another subscription's rows are in the table too, and nothing tells
+	 * them apart from this copy's.  Normally refused before the copy starts
+	 * (yb_logicalrep_check_copy_target), this is reached when two
+	 * subscriptions were created at once.
+	 */
+	other = yb_logicalrep_other_subscription(relid, MySubscription->oid,
+											 false);
+	if (OidIsValid(other))
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("cannot remove the unfinished initial copy of table \"%s.%s\" because subscription \"%s\" also replicates into it",
+						get_namespace_name(get_rel_namespace(relid)),
+						get_rel_name(relid),
+						get_subscription_name(other, false)),
+				 errhint("Remove the table from one of the subscriptions.")));
+
+	strlcpy(relname, get_rel_name(relid), sizeof(relname));
+
+	if (get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE)
+		relids = find_all_inheritors(relid, AccessExclusiveLock, NULL);
+	else
+		relids = list_make1_oid(relid);
+
+	/* Creating the new DocDB tables runs SQL, which wants a snapshot. */
+	PushActiveSnapshot(GetTransactionSnapshot());
+
+	YBAddDdlTxnState(YB_DDL_MODE_VERSION_INCREMENT);
+
+	foreach(lc, relids)
+	{
+		Relation	rel = table_open(lfirst_oid(lc), AccessExclusiveLock);
+
+		if (!RELKIND_HAS_STORAGE(rel->rd_rel->relkind))
+		{
+			table_close(rel, NoLock);
+			continue;
+		}
+
+		if (YbUseUnsafeTruncate(rel) != YB_SAFE_TRUNCATE)
+			YbUnsafeTruncate(rel);
+		else
+		{
+			ReindexParams reindex_params = {0};
+
+			RelationSetNewRelfilenumber(rel, rel->rd_rel->relpersistence,
+										true /* yb_copy_split_options */ ,
+										NULL /* preserved_index_split_options */ );
+			reindex_relation(NULL, RelationGetRelid(rel),
+							 REINDEX_REL_PROCESS_TOAST,
+							 &reindex_params,
+							 true /* is_yb_table_rewrite */ ,
+							 true /* yb_copy_split_options */ ,
+							 NIL /* changedIndexNames */ ,
+							 NIL /* changedIndexSplitOpts */ );
+		}
+		pgstat_count_truncate(rel);
+		table_close(rel, NoLock);
+	}
+
+	YBMergeDdlTxnState();
+
+	PopActiveSnapshot();
+	CommitTransactionCommand();
+
+	ereport(LOG,
+			(errmsg("logical replication table synchronization worker for subscription \"%s\" removed the rows of an unfinished initial copy from table \"%s\"",
+					MySubscription->name, relname)));
+}
+
+/*
+ * YB: A subscription other than subid that replicates into relid, into a
+ * partition of it, or into a table it is a partition of, or InvalidOid.  With
+ * copying_only, only one that is still copying the table (INIT or DATASYNC)
+ * counts.
+ */
+static Oid
+yb_logicalrep_other_subscription(Oid relid, Oid subid, bool copying_only)
+{
+	List	   *relids;
+	Relation	subrel;
+	Oid			other = InvalidOid;
+
+	if (get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE)
+		relids = find_all_inheritors(relid, AccessShareLock, NULL);
+	else
+		relids = list_make1_oid(relid);
+	if (get_rel_relispartition(relid))
+		relids = list_concat(relids, get_partition_ancestors(relid));
+
+	subrel = table_open(SubscriptionRelRelationId, AccessShareLock);
+	foreach_oid(target, relids)
+	{
+		ScanKeyData skey;
+		SysScanDesc scan;
+		HeapTuple	tup;
+
+		ScanKeyInit(&skey, Anum_pg_subscription_rel_srrelid,
+					BTEqualStrategyNumber, F_OIDEQ,
+					ObjectIdGetDatum(target));
+		scan = systable_beginscan(subrel, SubscriptionRelSrrelidSrsubidIndexId,
+								  true, NULL, 1, &skey);
+		while (HeapTupleIsValid(tup = systable_getnext(scan)))
+		{
+			Form_pg_subscription_rel form =
+				(Form_pg_subscription_rel) GETSTRUCT(tup);
+
+			if (form->srsubid == subid)
+				continue;
+			if (copying_only &&
+				form->srsubstate != SUBREL_STATE_INIT &&
+				form->srsubstate != SUBREL_STATE_DATASYNC)
+				continue;
+			other = form->srsubid;
+			break;
+		}
+		systable_endscan(scan);
+		if (OidIsValid(other))
+			break;
+	}
+	table_close(subrel, AccessShareLock);
+
+	return other;
 }
 
 /*

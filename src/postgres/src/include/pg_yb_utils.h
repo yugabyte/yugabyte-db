@@ -738,6 +738,19 @@ extern int	yb_insert_on_conflict_read_batch_size;
 extern int	yb_subscription_takeover_probe_interval_ms;
 
 /*
+ * The tablesync fast path: copy a table's initial data in batches of
+ * yb_default_copy_from_rows_per_transaction rows, rather than in one
+ * transaction.  A failed copy then leaves its committed batches, and its retry
+ * empties the table first, so copy_data requires an empty table that nothing
+ * else replicates into.  The worker reads it when it starts a copy, so a sync
+ * that started in one mode and is retried in the other is unsafe: a fast-path
+ * retry empties a table the first attempt did not check was empty, and a
+ * one-transaction retry copies on top of committed batches.  Change it only
+ * while no table is syncing.
+ */
+extern bool yb_tablesync_fast_path;
+
+/*
  * Enable preloading of foreign key information into the relation cache.
  */
 extern bool yb_enable_fkey_catcache;
