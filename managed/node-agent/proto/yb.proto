@@ -206,6 +206,9 @@ message InstallOtelCollectorInput {
     // When true, node agent stops and disables a root-level otel-collector unit that runs the
     // YBA collector. YBA sets it from a runtime flag, so false is the kill switch for that stop.
     bool stopRootCollector = 17;
+    // Stop, disable and remove the config of a collector that fails to start, so it does not
+    // crash-loop. YBA sets it only when no export config is saved.
+    bool undoOnStartFailure = 18;
 }
 
 message InstallOtelCollectorOutput {

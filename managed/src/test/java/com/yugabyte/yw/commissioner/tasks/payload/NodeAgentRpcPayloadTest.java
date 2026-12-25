@@ -153,6 +153,17 @@ public class NodeAgentRpcPayloadTest extends FakeDBApplication {
     return params;
   }
 
+  // AnsibleConfigureServers params for a node of a universe with the collector on.
+  private AnsibleConfigureServers.Params ansibleParams() {
+    AnsibleConfigureServers.Params params = new AnsibleConfigureServers.Params();
+    params.nodeName = node.nodeName;
+    params.setUniverseUUID(universe.getUniverseUUID());
+    params.azUuid = node.azUuid;
+    params.deviceInfo = userIntent.deviceInfo;
+    params.otelCollectorEnabled = true;
+    return params;
+  }
+
   private TelemetryConfig metricsExportTelemetryConfig() {
     UUID exporterUuid = UUID.randomUUID();
     DataDogConfig ddConfig = new DataDogConfig();
@@ -219,12 +230,7 @@ public class NodeAgentRpcPayloadTest extends FakeDBApplication {
   public void testStopRootUnitOffSkipsRootStopForEveryCaller() {
     RuntimeConfigEntry.upsert(
         universe, UniverseConfKeys.otelCollectorStopRootUnit.getKey(), "false");
-    AnsibleConfigureServers.Params ansibleParams = new AnsibleConfigureServers.Params();
-    ansibleParams.nodeName = node.nodeName;
-    ansibleParams.setUniverseUUID(universe.getUniverseUUID());
-    ansibleParams.azUuid = node.azUuid;
-    ansibleParams.deviceInfo = userIntent.deviceInfo;
-    ansibleParams.otelCollectorEnabled = true;
+    AnsibleConfigureServers.Params ansibleParams = ansibleParams();
     // Disable, full install with an export, and the full install of add node or a gflags change.
     for (NodeTaskParams taskParams :
         List.of(
@@ -235,6 +241,50 @@ public class NodeAgentRpcPayloadTest extends FakeDBApplication {
           payload.setupInstallOtelCollectorBits(universe, node, taskParams, nodeAgent);
       assertFalse(input.getStopRootCollector());
     }
+  }
+
+  // Only the export task asks for the undo; other callers and add node keep the default.
+  @Test
+  public void testUndoOnStartFailureOnlyWhenAsked() {
+    ManageOtelCollector.Params firstEnable = params(true, metricsExportTelemetryConfig());
+    firstEnable.undoOnStartFailure = true;
+    assertTrue(
+        payload
+            .setupInstallOtelCollectorBits(universe, node, firstEnable, nodeAgent)
+            .getUndoOnStartFailure());
+
+    AnsibleConfigureServers.Params ansibleParams = ansibleParams();
+    for (NodeTaskParams taskParams :
+        List.of(params(true, metricsExportTelemetryConfig()), ansibleParams)) {
+      assertFalse(
+          payload
+              .setupInstallOtelCollectorBits(universe, node, taskParams, nodeAgent)
+              .getUndoOnStartFailure());
+    }
+  }
+
+  @Test
+  public void testUndoOnStartFailureIgnoresFastDisable() {
+    RuntimeConfigEntry.upsert(
+        universe, UniverseConfKeys.otelCollectorFastDisable.getKey(), "false");
+    ManageOtelCollector.Params firstEnable = params(true, metricsExportTelemetryConfig());
+    firstEnable.undoOnStartFailure = true;
+    assertTrue(
+        payload
+            .setupInstallOtelCollectorBits(universe, node, firstEnable, nodeAgent)
+            .getUndoOnStartFailure());
+  }
+
+  @Test
+  public void testUndoOnStartFailureOffWithUndoKeyOff() {
+    RuntimeConfigEntry.upsert(
+        universe, UniverseConfKeys.otelCollectorUndoFailedInstall.getKey(), "false");
+    ManageOtelCollector.Params firstEnable = params(true, metricsExportTelemetryConfig());
+    firstEnable.undoOnStartFailure = true;
+    assertFalse(
+        payload
+            .setupInstallOtelCollectorBits(universe, node, firstEnable, nodeAgent)
+            .getUndoOnStartFailure());
   }
 
   @Test

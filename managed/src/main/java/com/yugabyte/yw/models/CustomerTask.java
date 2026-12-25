@@ -1097,14 +1097,20 @@ public class CustomerTask extends Model {
 
   public static Optional<CustomerTask> maybeGetLastTaskByTargetUuidTaskType(
       UUID targetUUID, TaskType taskType) {
+    return findCompletedByTargetUuidTaskType(targetUUID, taskType, 1).stream().findFirst();
+  }
+
+  /** The newest completed tasks of this type on the target, newest first. */
+  public static List<CustomerTask> findCompletedByTargetUuidTaskType(
+      UUID targetUUID, TaskType taskType, int maxRows) {
     return find.query()
         .where()
         .eq("target_uuid", targetUUID)
         .eq("type", taskType)
         .isNotNull("completion_time")
         .orderBy("completion_time desc")
-        .setMaxRows(1)
-        .findOneOrEmpty();
+        .setMaxRows(maxRows)
+        .findList();
   }
 
   @JsonIgnore

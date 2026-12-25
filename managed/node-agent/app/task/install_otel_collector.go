@@ -49,10 +49,13 @@ type InstallOtelCollector struct {
 	// Where a root-level unit lives, on nodes provisioned with root systemd.
 	rootUnitPath string
 	// These are tryStopRootOtelCollector, refreshLogPurgeScript, the user unit disable,
-	// rootOtelCollectorActiveOrEnabled and rootOtelCollectorState; tests replace them.
+	// placeOtelCollectorUnit, startOtelCollectorUnit, rootOtelCollectorActiveOrEnabled and
+	// rootOtelCollectorState; tests replace them.
 	stopRootUnit        func(context.Context) rootOtelCollectorStop
 	refreshPurge        func(context.Context, string) error
 	disableUserUnit     func(context.Context) error
+	placeUnit           func(context.Context, map[string]any) error
+	startUnit           func(context.Context) error
 	rootActiveOrEnabled func(context.Context) (bool, error)
 	rootUnitState       func(context.Context, string) (string, error)
 }
@@ -71,6 +74,8 @@ func NewInstallOtelCollectorHandler(
 	h.refreshPurge = h.refreshLogPurgeScript
 	h.rootActiveOrEnabled = h.rootOtelCollectorActiveOrEnabled
 	h.rootUnitState = h.rootOtelCollectorState
+	h.placeUnit = h.placeOtelCollectorUnit
+	h.startUnit = h.startOtelCollectorUnit
 	h.disableUserUnit = func(ctx context.Context) error {
 		// Keep the unit file so that a later enable can start the service again.
 		return module.DisableSystemdService(ctx, h.username, OtelCollectorService, "", h.logOut)
@@ -130,18 +135,13 @@ func (h *InstallOtelCollector) Handle(ctx context.Context) (*pb.DescribeTaskResp
 		return nil, nil
 	}
 
-	userInfo, err := util.UserInfo(h.username)
-	if err != nil {
-		return nil, err
-	}
-	ybUserHome := userInfo.User.HomeDir
 	// Checked first, so a bad credential leaves the running collector untouched.
-	if err = h.checkCredentials(); err != nil {
+	if err := h.checkCredentials(); err != nil {
 		util.FileLogger().Error(ctx, err.Error())
 		return nil, err
 	}
 	// 2) Put & setup the otel collector.
-	err = h.execOtelCollectorSetupSteps(ctx, h.param.GetYbHomeDir())
+	err := h.execOtelCollectorSetupSteps(ctx, h.param.GetYbHomeDir())
 	if err != nil {
 		util.FileLogger().Error(ctx, err.Error())
 		return nil, err
@@ -172,17 +172,7 @@ func (h *InstallOtelCollector) Handle(ctx context.Context) (*pb.DescribeTaskResp
 		"otel_col_secret_env_present": len(h.param.GetOtelColSecretEnv()) > 0,
 	}
 
-	// Copy otel-collector.service
-	_, err = module.CopyFile(
-		ctx,
-		otelCollectorServiceContext,
-		filepath.Join(module.ServerTemplateSubpath, OtelCollectorService),
-		filepath.Join(ybUserHome, module.UserSystemdUnitPath, OtelCollectorService),
-		fs.FileMode(0755),
-		h.username,
-	)
-
-	if err != nil {
+	if err = h.placeUnit(ctx, otelCollectorServiceContext); err != nil {
 		return nil, err
 	}
 
@@ -191,7 +181,7 @@ func (h *InstallOtelCollector) Handle(ctx context.Context) (*pb.DescribeTaskResp
 		return nil, err
 	}
 	// 5) Configure the otel-collector service.
-	if err = h.configureOtelCollector(ctx, h.param.GetYbHomeDir()); err != nil {
+	if err = h.configureOtelCollector(ctx, h.param.GetYbHomeDir(), true); err != nil {
 		util.FileLogger().Error(ctx, err.Error())
 		return nil, err
 	}
@@ -209,20 +199,60 @@ func (h *InstallOtelCollector) Handle(ctx context.Context) (*pb.DescribeTaskResp
 
 	// 6) Start and enable the service only if config file exists
 	if h.param.GetOtelColConfigFile() != "" {
-		if err = module.StartSystemdService(ctx, h.username, OtelCollectorService, h.logOut); err != nil {
-			return nil, err
-		}
-		if err = module.EnableSystemdService(ctx, h.username, OtelCollectorService, h.logOut); err != nil {
-			return nil, err
-		}
-		// start/enable both return 0 over a collector that died parsing its config.
-		if err = module.VerifySystemdServiceStarted(
-			ctx, h.username, OtelCollectorService, h.logOut,
-		); err != nil {
+		if err = h.startOtelCollector(ctx); err != nil {
 			return nil, err
 		}
 	}
 	return nil, nil
+}
+
+// placeOtelCollectorUnit writes the user unit file.
+func (h *InstallOtelCollector) placeOtelCollectorUnit(
+	ctx context.Context,
+	values map[string]any,
+) error {
+	userInfo, err := util.UserInfo(h.username)
+	if err != nil {
+		return err
+	}
+	_, err = module.CopyFile(
+		ctx,
+		values,
+		filepath.Join(module.ServerTemplateSubpath, OtelCollectorService),
+		filepath.Join(userInfo.User.HomeDir, module.UserSystemdUnitPath, OtelCollectorService),
+		fs.FileMode(0755),
+		h.username,
+	)
+	return err
+}
+
+// startOtelCollector disables a collector that fails to start when YBA asks, so it does not
+// crash-loop. No undo after a cancel: a resubmitted enable may own the collector.
+func (h *InstallOtelCollector) startOtelCollector(ctx context.Context) error {
+	err := h.startUnit(ctx)
+	if err == nil || !h.param.GetUndoOnStartFailure() || ctx.Err() != nil {
+		return err
+	}
+	util.FileLogger().Errorf(ctx, "otel-collector failed to start - %s", err)
+	h.logOut.WriteLine("Start failed with no export config saved: disabling otel-collector")
+	if undoErr := h.disableOtelCollector(ctx, h.param.GetYbHomeDir()); undoErr != nil {
+		return fmt.Errorf("%w; disabling the collector after the failure also failed: %v",
+			err, undoErr)
+	}
+	return err
+}
+
+func (h *InstallOtelCollector) startOtelCollectorUnit(ctx context.Context) error {
+	err := module.StartSystemdService(ctx, h.username, OtelCollectorService, h.logOut)
+	if err != nil {
+		return err
+	}
+	err = module.EnableSystemdService(ctx, h.username, OtelCollectorService, h.logOut)
+	if err != nil {
+		return err
+	}
+	// start/enable both return 0 over a collector that died parsing its config.
+	return module.VerifySystemdServiceStarted(ctx, h.username, OtelCollectorService, h.logOut)
 }
 
 // Covers config unmarshalling and Validate() only - components are not constructed until the
@@ -336,7 +366,13 @@ func (h *InstallOtelCollector) execOtelCollectorSetupSteps(
 	return nil
 }
 
-func (h *InstallOtelCollector) configureOtelCollector(ctx context.Context, ybHome string) error {
+// configureOtelCollector removes the collector config and credentials, writes log_cleanup_env,
+// and with placeNew puts the new config and credentials from the input in place.
+func (h *InstallOtelCollector) configureOtelCollector(
+	ctx context.Context,
+	ybHome string,
+	placeNew bool,
+) error {
 	otelCollectorConfigFile := filepath.Join(ybHome, "otel-collector", "config.yml")
 	otelColLogCleanupEnv := filepath.Join(ybHome, "otel-collector", "log_cleanup_env")
 	awsCredsFile := filepath.Join(ybHome, ".aws", "credentials")
@@ -377,7 +413,7 @@ func (h *InstallOtelCollector) configureOtelCollector(ctx context.Context, ybHom
 		h.param.GetYcqlAuditLogRetentionDays(),
 		h.param.GetYsqlAuditLineStartRegex())...)
 
-	if h.param.GetOtelColConfigFile() != "" {
+	if placeNew && h.param.GetOtelColConfigFile() != "" {
 		steps = append(steps, struct {
 			Desc string
 			Cmd  string
@@ -391,7 +427,7 @@ func (h *InstallOtelCollector) configureOtelCollector(ctx context.Context, ybHom
 		})
 	}
 
-	if h.param.GetOtelColGcpCredsFile() != "" {
+	if placeNew && h.param.GetOtelColGcpCredsFile() != "" {
 		steps = append(steps, struct {
 			Desc string
 			Cmd  string
@@ -407,6 +443,9 @@ func (h *InstallOtelCollector) configureOtelCollector(ctx context.Context, ybHom
 
 	if err := module.RunShellSteps(ctx, h.username, steps, h.logOut); err != nil {
 		return err
+	}
+	if !placeNew {
+		return nil
 	}
 	if h.param.GetOtelColAwsAccessKey() != "" && h.param.GetOtelColAwsSecretKey() != "" {
 		if err := h.appendAwsCredsBlock(ctx, awsCredsFile); err != nil {
@@ -849,8 +888,8 @@ func (h *InstallOtelCollector) disableOtelCollector(ctx context.Context, ybHome 
 	if err := module.RunShellSteps(ctx, h.username, steps, h.logOut); err != nil {
 		return err
 	}
-	// No config file is sent in this mode, so this removes config.yml and the credentials.
-	return h.configureOtelCollector(ctx, ybHome)
+	// Also runs for the undo of a failed start, whose input carries the config and credentials.
+	return h.configureOtelCollector(ctx, ybHome, false)
 }
 
 func (h *InstallOtelCollector) sortedSecretEnvKeys() []string {

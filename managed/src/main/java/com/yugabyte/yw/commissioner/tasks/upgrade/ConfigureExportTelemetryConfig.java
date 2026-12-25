@@ -9,6 +9,7 @@ import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleConfigureServers;
 import com.yugabyte.yw.commissioner.tasks.subtasks.SetFlagInMemory;
+import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.forms.ExportTelemetryConfigParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
@@ -29,6 +30,9 @@ import lombok.extern.slf4j.Slf4j;
 @EqualsAndHashCode(callSuper = false)
 @ITask.Retryable
 public class ConfigureExportTelemetryConfig extends UpgradeTaskBase {
+
+  // Set once per run from isFirstEnable, before the node subtasks are built.
+  private boolean undoOnStartFailure;
 
   @Inject
   protected ConfigureExportTelemetryConfig(BaseTaskDependencies baseTaskDependencies) {
@@ -66,6 +70,7 @@ public class ConfigureExportTelemetryConfig extends UpgradeTaskBase {
           List<UniverseDefinitionTaskParams.Cluster> curClusters =
               universe.getUniverseDetails().clusters;
           MastersAndTservers mastersAndTservers = getNodesToBeRestarted();
+          undoOnStartFailure = isFirstEnable(universe);
 
           // Run OTEL on all nodes (masters and tservers) per cluster.
           for (UniverseDefinitionTaskParams.Cluster curCluster : curClusters) {
@@ -176,7 +181,17 @@ public class ConfigureExportTelemetryConfig extends UpgradeTaskBase {
                 nodeDetails,
                 ServerType.TSERVER,
                 universe.getCluster(nodeDetails.placementUuid),
-                universe.getUniverseDetails().clusters));
+                universe.getUniverseDetails().clusters),
+        false /* ignoreErrors */,
+        undoOnStartFailure);
+  }
+
+  // No export config is saved, so a collector that fails to start can be torn down. That also
+  // covers collectors an earlier failed attempt started: the config is saved only on success.
+  private boolean isFirstEnable(Universe universe) {
+    return OtelCollectorUtil.isAnyExportEnabledInUniverse(taskParams().getTelemetryConfig())
+        && !OtelCollectorUtil.isAnyExportEnabledInUniverse(
+            OtelCollectorUtil.getCurrentTelemetryConfig(universe));
   }
 
   protected void createUpdateConfigurationFileTask(
