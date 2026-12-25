@@ -462,24 +462,25 @@ sequenceDiagram
 - **Origin.** The tablesync origin's advance commits in its own transaction before the copy, so
   a long copy doesn't hold `pg_replication_origin` and block other tables' copies.
 - **Copy mode.** How the COPY commits decides what a failed copy leaves behind, so it decides
-  which targets a sync can accept. The copy is transactional, as upstream's: no YB code cleans up
-  after a failed copy, and the target table needs no checks. A batched mode is design only.
+  which targets a sync can accept. Layer 4's copy is transactional, as upstream's: no YB code
+  cleans up after a failed copy, and the target table needs no checks. Layer 5b adds a batched
+  mode as a performance option, off by default.
 
-| | `transactional` (layer 4, the only mode) | `batched` (design only) |
+| | `transactional` (layer 4; the default) | `batched` (layer 5b) |
 |---|---|---|
 | Commits | Once, with FINISHEDCOPY, as upstream: `copy_table()` passes `ROWS_PER_TRANSACTION 0`, which also keeps the COPY off the colocated non-transactional path, whose writes a rollback wouldn't undo | Every `yb_default_copy_from_rows_per_transaction` rows (20,000) |
-| A failed copy | Rolls back; the retry starts from what the table held before | Leaves rows; a worker that starts in DATASYNC must empty the table, e.g. by a TRUNCATE rewrite, before copying again |
+| A failed copy | Rolls back; the retry starts from what the table held before | Leaves rows; a worker that starts in DATASYNC empties the table by a TRUNCATE rewrite (`YbRemovePartialCopy`) before copying again |
 | Target table | As upstream: may hold rows, may be shared with another subscription | Must be empty, and replicated into by no other subscription, when the sync enters DATASYNC; CREATE SUBSCRIPTION and REFRESH PUBLICATION refuse otherwise |
 | Rows visible during the copy | No | Yes |
 | Limits | One distributed transaction holds the whole table and must commit within the publisher's retention (`cdc_intent_retention_ms`, 8 h); the target's lock lasts the copy, as upstream. The size it handles is not measured | The whole copy must still finish within the retention ([limitation 1](#limitations-and-future-work)) |
 | For | Upstream's behavior; typical tables | YB-to-YB copies of tables of hundreds of GB, and the base for [fast-tablesync-copy](yb-logical-replication-fast-tablesync-copy.md)'s parallel copy, whose streams commit separately |
 
-The batched mode was built first and then held back to keep layer 4's change to upstream code
-small: its cleanup, its refusals and the locks they need came to about 380 lines in
-`tablesync.c` and `subscriptioncmds.c`. If it returns, it is a subscription option,
-`yb_copy_mode`, fixed per subscription and refused by ALTER SUBSCRIPTION while any of its tables is
-in DATASYNC. A GUC could change between a failed batched attempt and its retry, and a
-transactional retry can't tell that attempt's rows from the user's. The option costs a
+The batched mode was built first, as layer 4, and moved to its own layer after the TAP suite so
+that layer 4 changes little upstream code: its cleanup, its refusals and the locks they need come
+to about 380 lines in `tablesync.c` and `subscriptioncmds.c`. Choosing it per subscription, as
+`yb_copy_mode` fixed at CREATE and refused by ALTER SUBSCRIPTION while any of its tables is in
+DATASYNC, is the safe form: a GUC could change between a failed batched attempt and its retry,
+and a transactional retry can't tell that attempt's rows from the user's. The option costs a
 `pg_subscription` column and so a YSQL catalog migration.
 
 ### Apply batching
@@ -869,8 +870,8 @@ Subscriber GUCs, all `PGC_SIGHUP` unless noted:
 | `yb_subscription_replicate_ddl` (SUSET) | off | Replay `ddl_queue` inserts as DDL |
 | `yb_test_subscription_skip_feedback` (SUSET, test only) | off | Send no feedback, so a restart is resent everything |
 
-Subscription option (design only, with the batched copy mode): `yb_copy_mode`, `transactional`
-(default) or `batched`; see [Table synchronization](#table-synchronization).
+Copy mode (layer 5b): `transactional` (default) or `batched`; see
+[Table synchronization](#table-synchronization).
 
 Publisher settings:
 
@@ -915,7 +916,7 @@ Known failing tests:
    drop it once.
 2. **A COPY restarts from scratch** whenever its apply worker exits. A parallel copy by key range
    ([fast-tablesync-copy](yb-logical-replication-fast-tablesync-copy.md) phase 1b) is design only,
-   and needs the batched copy mode.
+   and builds on the batched copy mode (layer 5b).
 3. **A REFRESH that removes a syncing table** fails on every node while no apply worker runs.
 4. **Origin progress assumes one publisher.** It survives `ALTER SUBSCRIPTION ... CONNECTION` to
    another cluster, whose positions it is then compared with, as on PG **[inferred]**.
@@ -942,9 +943,9 @@ Known failing tests:
     class whose publisher is a `PostgreSQL::Test::Cluster` that the test starts with
     `install_path` set to a community PostgreSQL install. The CI image needs that install,
     preferably PG19, because 036–038 use PG19 publisher features.
-13. **Every copy is one transaction.** A large table's copy is one large distributed transaction,
-    which must commit within the publisher's retention; the size this handles is not measured. The
-    batched copy mode, which lifts that, is design only.
+13. **By default a copy is one transaction.** A large table's copy is one large distributed
+    transaction, which must commit within the publisher's retention; the size this handles is not
+    measured. The batched copy mode (layer 5b) lifts that, for an empty target only.
 14. **A worker killed during an unbuffered COMMIT counts as an apply error.** The commit can raise
     `ERROR: Shutdown connection` instead of the FATAL that a SIGTERM usually raises, and
     `start_apply`'s handler treats any ERROR outside the buffered path as an apply failure: it
@@ -1022,16 +1023,15 @@ flowchart LR
   L1[1 lifecycle] --> L2[2 apply path]
   L2 --> L3[3 HYBRID_TIME positions,<br/>exactly-once]
   P1[P1 publisher:<br/>safe time in keepalives] --> L3
-  L3 --> L4[4 tablesync] --> L5[5 TAP suite] --> L6[6 batching]
+  L3 --> L4[4 tablesync] --> L5[5 TAP suite] --> L5b[5b batched copy] --> L6[6 batching]
   L5 -.-> B[drain benchmark]
   L6 --> L7[7 DDL replication]
   L6 --> L8[8 pull mode]
-  L6 --> L9[9 batched copy]
   P2[P2 publisher:<br/>skip rewrite rows] -.-> L7
   P4[P4 publisher:<br/>complete peek] --> L8
 ```
 
-Each layer is stacked on the one before it (7, 8 and 9 each on 6) and brings its own Java tests; layer 5's TAP suite also
+Each layer is stacked on the one before it (7 and 8 each on 6) and brings its own Java tests; layer 5's TAP suite also
 runs on every layer above it.
 
 | # | Change | Design sections | PR | Status |
@@ -1041,13 +1041,13 @@ runs on every layer above it.
 | 3 | `HYBRID_TIME` positions, durable origin progress, `yboutput` slots, drain feedback | [Positions](#positions), [Durable progress](#durable-progress-and-restart), [Feedback](#feedback-and-an-idle-publisher) | #41064, on #40416; carries P1 | In review; `yboutput` slots, drain feedback and P1's safe time done locally |
 | 4 | Tablesync: slot names, a copy in one transaction, origin advance before the copy | [Table synchronization](#table-synchronization) | #41216, for #40893 and #40894 | In review; being reworked locally to drop the failed-copy cleanup and copy in one transaction |
 | 5 | TAP suite and JUnit wrappers | [The TAP suite](#the-tap-suite) | #40898, for #40892 | In review |
+| 5b | Batched tablesync copy, with a failed copy emptied before its retry: a performance option | [Table synchronization](#table-synchronization) | — | Code from #41216's first version, being split out locally |
 | 6 | Apply batching | [Apply batching](#apply-batching) | #40901, for #40895 | In review |
 | 7 | DDL replication | [DDL replication](#ddl-replication) | Draft #40903 | To rebase onto layer 6: no missing publisher dependency, about a dozen small fixes; DDL inside a batch to settle first |
 | 8 | Pull mode | [Pull mode](#pull-mode) | Draft #40902 | Blocked on P4; resent-transaction filter and H keepalive to rework onto `HYBRID_TIME` positions |
-| 9 | Batched copy mode, with a failed copy emptied before its retry | [Table synchronization](#table-synchronization) | — | Design; built once, as #41216's first version |
 | — | Drain benchmark | — | — | After layer 5 |
 | — | Lock a missed key at commit, so a late local row fails the transaction instead of being skipped | limitation 15 | — | Separate PR, on layer 6; code on local branch `09b-missed-row-lock` |
-| — | Fast tablesync copy (design only) | [fast-tablesync-copy](yb-logical-replication-fast-tablesync-copy.md) | Draft #40900, to be replaced by local branch `claude/fast-tablesync-copy-phase1b` | Design; needs layer 9 |
+| — | Fast tablesync copy (design only) | [fast-tablesync-copy](yb-logical-replication-fast-tablesync-copy.md) | Draft #40900, to be replaced by local branch `claude/fast-tablesync-copy-phase1b` | Design; builds on layer 5b |
 | P1 | VWAL safe time as the keepalive position | [Feedback](#feedback-and-an-idle-publisher) | #41020 against master, draft | Also the first commit of #41064; revised from the restart time to the safe time |
 | P2 | Skip the rows a table rewrite copies (#31636) | limitation 5 | — | Publisher, later |
 | P3 | Filter by origin | limitation 6 | — | Publisher, TODO |
