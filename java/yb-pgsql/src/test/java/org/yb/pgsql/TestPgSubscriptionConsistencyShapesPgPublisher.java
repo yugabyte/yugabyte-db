@@ -22,11 +22,11 @@ import org.yb.YBParameterizedTestRunner;
 public class TestPgSubscriptionConsistencyShapesPgPublisher
     extends TestPgSubscriptionConsistencyShapes {
 
-  public TestPgSubscriptionConsistencyShapesPgPublisher(String replicaIdentity) {
-    super(true, replicaIdentity);
+  public TestPgSubscriptionConsistencyShapesPgPublisher(String replicaIdentity, String applyMode) {
+    super(true, replicaIdentity, applyMode);
   }
 
-  @Parameterized.Parameters(name = "{0}")
+  @Parameterized.Parameters(name = "{0}_{1}")
   public static List<Object[]> consistencyParameters() {
     return pgPublisherParameters();
   }
