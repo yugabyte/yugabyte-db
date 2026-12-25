@@ -213,33 +213,42 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
    * null if it succeeded.
    */
   private String dropWhileAlterCommits(String action) throws Exception {
+    return runWhileAlterCommits(action, "DROP SUBSCRIPTION " + SUB_NAME);
+  }
+
+  /**
+   * Same, for any statement sql that waits for the subscription's lock.  sql
+   * must not contain quotes.
+   */
+  private String runWhileAlterCommits(String action, String sql)
+      throws Exception {
     ExecutorService exec = Executors.newSingleThreadExecutor();
     try (Connection holder =
              getConnectionBuilder().withDatabase(SUB_DB).connect();
-         Connection dropper =
+         Connection waiter =
              getConnectionBuilder().withDatabase(SUB_DB).connect();
          Statement h = holder.createStatement();
-         Statement d = dropper.createStatement()) {
+         Statement w = waiter.createStatement()) {
       holder.setAutoCommit(false);
       h.execute("ALTER SUBSCRIPTION " + SUB_NAME + " " + action);
-      Future<?> drop = exec.submit(() -> {
-        d.execute("DROP SUBSCRIPTION " + SUB_NAME);
+      Future<?> waiting = exec.submit(() -> {
+        w.execute(sql);
         return null;
       });
       TestUtils.waitFor(() -> {
         try (Statement s = subConn.createStatement();
              ResultSet rs = s.executeQuery(
                  "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' "
-                 + "AND query LIKE 'DROP SUBSCRIPTION%'")) {
+                 + "AND query = '" + sql + "'")) {
           return rs.next() && rs.getInt(1) == 1;
         }
       }, LIFECYCLE_TIMEOUT_MS, POLL_INTERVAL_MS);
       // Still running well after it started: it is waiting for the lock.
       Thread.sleep(2000);
-      assertTrue("DROP should wait for the ALTER's lock", !drop.isDone());
+      assertTrue(sql + " should wait for the ALTER's lock", !waiting.isDone());
       holder.commit();
       try {
-        drop.get(LIFECYCLE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        waiting.get(LIFECYCLE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
         return null;
       } catch (ExecutionException e) {
         return e.getCause().getMessage();
@@ -480,6 +489,34 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
                + err, err == null);
     waitForNoWorker(SUB_NAME);
     assertEquals("DROP should remove the slot", 0, getReplicationSlotCount());
+  }
+
+  /**
+   * ALTER SUBSCRIPTION updates the row committed when it gets the
+   * subscription's lock, not the row it read before waiting: it must not write
+   * back the columns another ALTER changed meanwhile.  Workers' own writes to
+   * the row (DisableSubscription and the like) rely on the same re-read.
+   */
+  @Test
+  public void testAlterKeepsAlterCommittedWhileWaiting() throws Exception {
+    createPublishedTable("t", stmt ->
+        stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT)"));
+    createPublication("t");
+    createSubscription(false);
+    waitForWorkerPid(SUB_NAME);
+
+    String err = runWhileAlterCommits("SET (binary = true)",
+        "ALTER SUBSCRIPTION " + SUB_NAME + " SET (disable_on_error = true)");
+    assertTrue("the waiting ALTER should succeed, got: " + err, err == null);
+    try (Statement stmt = subConn.createStatement();
+         ResultSet rs = stmt.executeQuery(
+             "SELECT subbinary, subdisableonerr FROM pg_subscription "
+             + "WHERE subname = '" + SUB_NAME + "'")) {
+      assertTrue(rs.next());
+      assertTrue("the first ALTER's binary = true was written back",
+                 rs.getBoolean(1));
+      assertTrue(rs.getBoolean(2));
+    }
   }
 
   /**

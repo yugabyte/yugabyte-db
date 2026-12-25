@@ -11726,7 +11726,8 @@ YbResetCatalogReadState(void)
  * concurrent ALTER SUBSCRIPTION.  A row read before the lock would undo an
  * ALTER that commits while this waits.  Acquiring the lock also applies that
  * ALTER's invalidations (LockSharedObject calls AcceptInvalidationMessages),
- * so the read sees it.
+ * so the read sees it.  ALTER SUBSCRIPTION and OWNER TO likewise re-read
+ * their row under the lock, so neither side writes back the other's old row.
  */
 void
 YbLockSubscriptionForUpdate(Oid subid)

@@ -1655,6 +1655,32 @@ AlterSubscription(ParseState *pstate, AlterSubscriptionStmt *stmt,
 		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_SUBSCRIPTION,
 					   stmt->subname);
 
+	/*
+	 * YB: take the lock taken below now, and re-read the row under it.  A
+	 * write that committed while this waited, by a worker
+	 * (YbLockSubscriptionForUpdate) or another ALTER, is missing from the row
+	 * read before the lock, and under object locking the update below gets no
+	 * write-write conflict check to catch that: it would write the stale
+	 * columns back.  See also DropSubscription.
+	 */
+	if (IsYugaByteEnabled())
+	{
+		LockSharedObject(SubscriptionRelationId, subid, 0, AccessExclusiveLock);
+
+		heap_freetuple(tup);
+		tup = SearchSysCacheCopy1(SUBSCRIPTIONOID, ObjectIdGetDatum(subid));
+		if (!HeapTupleIsValid(tup))
+			ereport(ERROR,
+					(errcode(ERRCODE_UNDEFINED_OBJECT),
+					 errmsg("subscription \"%s\" does not exist",
+							stmt->subname)));
+		form = (Form_pg_subscription) GETSTRUCT(tup);
+
+		if (!object_ownercheck(SubscriptionRelationId, subid, GetUserId()))
+			aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_SUBSCRIPTION,
+						   stmt->subname);
+	}
+
 	/* parse and check options */
 	switch (stmt->kind)
 	{
@@ -2922,6 +2948,24 @@ AlterSubscriptionOwner_internal(Relation rel, HeapTuple tup, Oid newOwnerId)
 {
 	Form_pg_subscription form;
 	AclResult	aclresult;
+
+	/*
+	 * YB: re-read the row under the subscription lock, as AlterSubscription
+	 * does.  The caller frees its own copy.
+	 */
+	if (IsYugaByteEnabled())
+	{
+		Oid			yb_subid = ((Form_pg_subscription) GETSTRUCT(tup))->oid;
+
+		LockSharedObject(SubscriptionRelationId, yb_subid, 0,
+						 AccessExclusiveLock);
+		tup = SearchSysCacheCopy1(SUBSCRIPTIONOID, ObjectIdGetDatum(yb_subid));
+		if (!HeapTupleIsValid(tup))
+			ereport(ERROR,
+					(errcode(ERRCODE_UNDEFINED_OBJECT),
+					 errmsg("subscription with OID %u does not exist",
+							yb_subid)));
+	}
 
 	form = (Form_pg_subscription) GETSTRUCT(tup);
 
