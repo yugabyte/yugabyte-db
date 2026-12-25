@@ -1,8 +1,7 @@
 # Batching in the logical replication apply worker
 
-Status: phases 1 and 2 implemented; phase 3 planned. The [Results](#results) were measured
-on earlier builds of this stack; the targets in [Measurement](#measurement) stay
-provisional.
+Status: implemented (phases 1 to 3). The [Results](#results) were measured on earlier
+builds of this stack; the targets in [Measurement](#measurement) stay provisional.
 
 ## Goal
 
@@ -234,6 +233,96 @@ A failure that only occurs in batch mode repeats every batch; replication still 
 batches per restart, and `yb_subscription_apply_batch_max_txns = 1` stops it. The log line is
 the signal.
 
+### Phase 3: batched lookups in windows
+
+**Why.** After phase 2 the indexed workload is bound by reads: each UPDATE or DELETE reads its
+local row first, one waited read, and pggate flushes the write buffer before it. On the bench
+that was 2.0 reads and 6.0 tablet writes per transaction, 258 transactions/s. A small
+transaction has one or two such changes, so the reads have to be batched across transactions.
+
+**Lookahead.** A YB wrapper around the apply loop's two `walrcv_receive` calls keeps a queue of
+messages that have already arrived (`yb_apply_prefetch.c`): it hands queued messages out first,
+and on request reads more without waiting. Messages are processed in the same order as without
+the queue, so keepalives, feedback and batch closing see the same stream. The queue holds at
+most `YB_PREFETCH_BYTE_CAP` (16MB) read ahead.
+
+**Windows.** At each message boundary in a buffered local transaction, if no window is open,
+the worker opens one (`yb_form_window`): the message about to be applied and those queued after
+it, decoded once with upstream's decoders, without applying anything. It collects the
+primary-key `ybctid` of every UPDATE and DELETE (`YBCComputeYBTupleIdFromSlot` on the replicated
+key columns; the old key for a key-changing UPDATE), up to about one pggate buffer of writes
+(`ysql_session_max_batch_size` operations). The window ends, exclusive, at:
+
+- a change to a key already in it, INSERT and the new key of an UPDATE included, since the row
+  is written in between;
+- a change to a table this local transaction has not yet applied a change to, or that has a
+  trigger firing in apply (`ENABLE REPLICA` or `ALWAYS`), since a trigger can write any row.
+  Each table's first change in a batch reads alone; after that the transaction holds the
+  table's lock, and the window reads its attribute map through `yb_logicalrep_rel_peek`, which
+  raises nothing and returns nothing for an invalidated entry;
+- any message but BEGIN, COMMIT, INSERT, UPDATE and DELETE, or a keepalive that asks for a
+  reply; other keepalives pass;
+- a BEGIN that would not join the open batch: the checks phase 2 makes at BEGIN, and at COMMIT
+  those the messages show (the transaction count, a table not READY, a tablesync worker).
+
+Phase 2 decides once: a BEGIN inside a window is not checked again when it is applied. Close
+points the messages do not show (deferred trigger events, the batch's age) commit the batch at
+a COMMIT, and the window closes with the local transaction. Changes to tables a window cannot
+read by key (`yb_prefetch_table_eligible`: partitioned tables and partitions, tables without a
+primary key or with another replica identity) pass through it uncached and look their rows up
+one at a time. A change routed to a partition with a trigger firing in apply closes the window,
+since the partitioned table's triggers do not show the partition's and the trigger can write any
+row the window read.
+
+**The read.** At the window's first lookup, one scan per table with the window's `ybctid`s
+bound to it (the path a TID scan uses, `yb_scan_desc_bind_ybctids`). Every scan is executed
+before any is fetched: pggate sends a select's request at exec and waits only at fetch, so
+their round trips overlap. Until a transaction's read time is picked, the tserver rejects a
+second request in flight (`Expecting a used read time from the previous RPC`), so a window of
+several tables first calls `YBCPgEnsureReadPoint`, as parallel query does before its workers
+read, and the local tserver picks the read time for the first request. The read must see the
+batch's own writes. pggate sends buffered writes with the first read after them only, and the
+scans go out without waiting, so a window of several tables flushes the buffer first, one waited
+round trip; a single table's scan carries the writes itself. A key the scan does not return is
+cached as absent. The scans fetch without a row limit, as a parallel scan does for
+its bounded range: the keys bound the rows, and a paged read would cost a round trip per page.
+
+**The byte cap.** A narrow UPDATE of a wide row costs a few bytes in the stream and the whole
+row when read, so message bytes do not bound a read. The scans page at 16MB, and the cache
+holds at most that many bytes of rows; rows past it are not cached, and their changes read them
+as without the window. The next window collects only as many keys as 16MB holds of the last
+window's rows.
+
+**Use.** `FindReplTupleInLocalRel` takes the row, or its absence, from the window before the
+upstream lookups. The cache lives exactly one window: it is dropped at the first message past
+the window and when the local transaction ends. Only buffered transactions take this path, and
+only messages from the stream, not a spooled streamed transaction. The per-change lookup takes
+no row lock on YB (`RelationFindReplTupleByIndex` skips `table_tuple_lock` for YB relations),
+so a cached row is what the lookup would have returned, since nothing in the window writes it
+in between.
+
+**Local writers.** A row the lookup found needs no lock step: under REPEATABLE READ a local
+write to it after the batch's read point fails the batch's write, and the batch is retried. A
+row the lookup did not find is never written, so a local insert committed after the read point
+goes unnoticed and the change is skipped as missing. Upstream at READ COMMITTED has the same
+race, for a local insert committed just after its lookup; phases 1 and 2 widen it to the
+transaction's and the batch's age, and the window does not widen it further. See the
+[semantics write-up](yb-logical-replication-apply-batching-semantics.md#missed-rows-after-the-read-point).
+
+**Effect.** Measured on an earlier design that read the same rows in runs started at a cache
+miss: reads fell from one per change to one per table per run. On the RF3 bench the indexed
+workload from a PostgreSQL publisher went from 300 to 1,994 transactions/s, 2.0 reads and 6.0
+tablet writes per transaction becoming 0.033 and 0.115; from a YugabyteDB publisher it ran at
+1,328/s. The window design reads the same keys at window granularity and has not been measured.
+
+**Rejected.** Using the old tuple instead of reading: the publisher sends one only for a key
+change or REPLICA IDENTITY FULL. Reading on demand with the rest of the current remote
+transaction's keys: one or two per transaction. Starting a read at a cache miss and caching each
+row for the messages its read decoded: needs per-entry expiry, a prediction of phase 2's close
+decision, and a GUC for the read size, which the window replaces. Locking tables ahead of their
+first change so that a window can include them: rechecks of each map entry after the lock, for
+one read saved per table per batch.
+
 ### Interactions
 
 - **Large transactions.** Buffering bounds memory: sends every `ysql_session_max_batch_size`
@@ -261,6 +350,8 @@ the signal.
 | `yb_subscription_apply_batch_max_txns` | 100 | Remote transactions per batch; 1 turns batching off. |
 | `yb_subscription_apply_batch_max_delay_ms` | 100 | Maximum age of a batch at a remote commit. |
 | `yb_subscription_apply_batch_max_commit_spread_ms` | 2 min | Maximum spread of remote commit times in a batch, and so how much later than its own a row's source time can be. At most 2 min. |
+
+Phase 3 has no GUC: the window's size comes from `ysql_session_max_batch_size` and the byte cap.
 
 ## Measurement
 
@@ -309,6 +400,9 @@ TAP suite:
 Every run's end-of-run check matched, including the hot-set and mixed-size runs that lost rows
 when the flush was sent without waiting. Those builds closed batches only at a breaking catalog
 change; this one closes them at any.
+
+Phase 3, on the run design described under Effect: indexed, PG publisher, 0.13 `Perform`, 0.12
+tablet writes, 0.03 reads and 0.02 commits per transaction, 1,994 txns/s.
 
 ## Rejected alternatives
 
@@ -369,6 +463,10 @@ Java, under `java/yb-pgsql/src/test/java/org/yb/pgsql`:
     hot keys across batches on three nodes, with write pipelining on and off.
   - `TestPgSubscriptionFailoverExactlyOnceBatched`: the node running the worker is killed with
     batches kept open longer; each row is applied once.
+  - `TestPgSubscriptionApplyBatchLookups`: windows over two secondary indexes, repeated and
+    changed keys, a unique value freed and taken again, rows the subscriber lacks; a 3000-row
+    UPDATE of 8KB rows past the byte cap; a trigger on a partition that writes a row a window
+    read.
 
 TAP, under `src/postgres/src/test/subscription/t`, run by `TestPgSubscriptionTapBatchChange`,
 `...BatchDefault` and `...BatchFull` (the `yb.orig` files with "apply" in their names):
@@ -385,3 +483,8 @@ TAP, under `src/postgres/src/test/subscription/t`, run by `TestPgSubscriptionTap
   backlog, live, and with the worker killed while it drains.
 - `yb.orig.236_apply_batch_bounds.pl`: each batch close point and limit.
 - `yb.orig.239_apply_batch_growth.pl`: after a restart, batches double from one transaction.
+- `yb.orig.233_apply_prefetch.pl`: windows read far fewer times than there are changes, also
+  under REPLICA IDENTITY FULL; repeated, absent, inserted and moved rows; a window over two
+  tables.
+- `yb.orig.240_apply_batch_indexes.pl`: every kind of indexed UPDATE keeps its indexes in step;
+  a window reads more than 1024 rows.
