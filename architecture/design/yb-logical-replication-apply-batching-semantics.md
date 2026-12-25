@@ -8,6 +8,7 @@ dirty-snapshot index scan followed by a lock taken with the latest snapshot
 (`RelationFindReplTupleByIndex`). Phase 1 runs each remote transaction's local transaction at
 REPEATABLE READ with buffered writes.
 Phase 2 applies several remote transactions in one such local transaction.
+Phase 3 reads the rows of a window of changes at once.
 
 ## Reproductions and results
 
@@ -51,6 +52,7 @@ one change's lookup and its write. Buffering widens it to the age of the remote 
 read point.
 Grouping widens it to the batch's age, up to `yb_subscription_apply_batch_max_delay_ms` plus one
 remote transaction.
+Phase 3 reads a window's rows at the same read point, so it does not widen it further.
 
 It is outside the design center (local sessions do not write the rows apply writes) and is
 documented rather than fixed. A fix would lock each key a lookup missed before the local
@@ -161,6 +163,29 @@ AFTER row triggers fire per change in upstream's order. A trigger's statements n
 apply's buffering (`YBBeginOperationsBuffering` counts) and do not end it. An `EXCEPTION` block
 opens a subtransaction, which flushes and waits first: slower, and an error from an earlier
 buffered write surfaces there, outside the block, so the block cannot swallow it.
+
+### Correct: phase 3's window rules are sufficient for trigger writes
+
+A cached row is stale only if something writes it between the window's read and its use:
+
+- A change the window decoded: the window ends at any change to a key already in it, an INSERT
+  and an UPDATE's new key included.
+- A trigger: a row trigger fires only for a change to its own table; a table with an `ALWAYS` or
+  `REPLICA` trigger never enters `yb_prefetch_safe_rels` (`yb_prefetch_note_rel`), and a window
+  ends at any table not in it. Deferred triggers fire at commit, after the cache is dropped;
+  TRUNCATE ends a window. So a trigger on A that writes cached rows of B cannot run inside a
+  window, whatever B is.
+- RI cascades: triggers, covered above when enabled `ALWAYS`, inert otherwise.
+- Rules: apply does not run the rewriter.
+- Tuple routing: partitioned tables and partitions are not read through windows
+  (`yb_prefetch_table_eligible`), and a change routed to a partition with an `ALWAYS` or
+  `REPLICA` trigger closes the window (`yb_prefetch_note_partition`): the partitioned table's
+  triggers, which a window checks, do not show the partition's.
+- Local sessions: the window reads at the read point the per-change lookup would use, so phase 3
+  is equivalent to phase 2 here, missed rows included.
+
+The rule assumes only `ALWAYS` and `REPLICA` triggers fire in apply; `SET LOCAL
+session_replication_role` in a trigger is the one way to break that.
 
 ### Correct: TRUNCATE, sequences, generated columns, defaults, unchanged columns
 

@@ -1,8 +1,8 @@
 # Copyright (c) YugabyteDB, Inc.
 
 # A randomized workload over tables of every kind apply batching treats
-# differently, applied with batching on: from a backlog, live, and with the
-# apply worker killed while it drains.  Every table must end
+# differently, applied with batching and batched lookups on: from a backlog,
+# live, and with the apply worker killed while it drains.  Every table must end
 # as the publisher has it, each secondary index must agree with its table, and
 # the rows must have been applied in batches.
 #

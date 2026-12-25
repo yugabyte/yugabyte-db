@@ -184,6 +184,11 @@ YbPgssFillInConstantLengths
 YbPgssQueryNeedingNormalization
 YbPlanInfo
 YbPlanStatePtr
+YbPrefetchEntry
+YbPrefetchKey
+YbPrefetchRelInfo
+YbPrefetchResult
+YbPrefetchTable
 YbPrefetcherStarterFunctor
 YbPrefetcherStarterNoCache
 YbPrefetcherStarterWithCache
@@ -208,6 +213,7 @@ YbQueryDiagnosticsParams
 YbQueryDiagnosticsPgss
 YbQueryDiagnosticsStatusType
 YbQueryState
+YbQueuedMessage
 YbRange
 YbRegisterOuterMatchFn_t
 YbRelationAttrsProcessingState
@@ -273,6 +279,8 @@ YbUpdateRelationCacheState
 YbUserIdAndSecContext
 YbValidateOkeysState
 YbVirtualWalRecord
+YbWindowScan
+YbWindowTable
 YbcAdvisoryLockId
 YbcAdvisoryLockMode
 YbcAshAcquireBufferLock
