@@ -10,6 +10,7 @@
 // or implied.  See the License for the specific language governing permissions and limitations
 // under the License.
 
+#include <algorithm>
 #include <string>
 
 #include "yb/client/client.h"
@@ -134,6 +135,26 @@ TEST_F(PgIndexTest, NullKey) {
       "SELECT * FROM usc_asc ORDER BY v DESC NULLS LAST")));
   ASSERT_EQ(rows,
             (decltype(rows){{33, 30}, {22, 20}, {11, 10}, {44, std::nullopt}, {44, std::nullopt}}));
+}
+
+// Same as NullKey, but read after a restart, which rebuilds the index tablet's metadata from disk.
+TEST_F(PgIndexTest, NullKeyAfterRestart) {
+  ASSERT_OK(conn_->Execute("CREATE TABLE usc_asc(k int, v int)"));
+  ASSERT_OK(conn_->Execute("CREATE UNIQUE INDEX ON usc_asc(v ASC NULLS FIRST)"));
+  ASSERT_OK(conn_->Execute(
+      "INSERT INTO usc_asc VALUES (44, NULL),(22, 20),(33, 30),(11, 10),(55, NULL)"));
+  ASSERT_OK(RestartCluster());
+  conn_ = std::make_unique<PGConn>(ASSERT_RESULT(ConnectToDB(kDatabaseName)));
+  ASSERT_OK(conn_->Execute("SET enable_seqscan = off"));
+  const auto query = "SELECT * FROM usc_asc ORDER BY v DESC NULLS LAST";
+  ASSERT_TRUE(ASSERT_RESULT(conn_->HasIndexScan(query)));
+  auto rows = ASSERT_RESULT((conn_->FetchRows<int32_t, std::optional<int32_t>>(query)));
+  // The two NULL rows come back in ybctid order.
+  if (rows.size() > 3) {
+    std::sort(rows.begin() + 3, rows.end());
+  }
+  ASSERT_EQ(rows,
+            (decltype(rows){{33, 30}, {22, 20}, {11, 10}, {44, std::nullopt}, {55, std::nullopt}}));
 }
 
 // yb_hash_code-prefixed row comparisons should be planned as index conditions.

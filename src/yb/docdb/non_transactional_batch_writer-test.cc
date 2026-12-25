@@ -91,6 +91,9 @@ class CountingVectorIndex : public DocVectorIndex {
   std::optional<vector_index::VectorLSMDeletionsLookup> DeletionsLookup() const override {
     LOG(FATAL) << "Unexpected call";
   }
+  HybridTime MinVectorHybridTime() const override {
+    LOG(FATAL) << "Unexpected call";
+  }
   Result<DocVectorIndexViewPtr> CreateImmutableView() override {
     LOG(FATAL) << "Unexpected call";
   }

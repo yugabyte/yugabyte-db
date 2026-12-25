@@ -410,37 +410,133 @@ public class PerfAdvisorServiceTest extends FakeDBApplication {
                         && q.contains("namespace=\"yb-platform\"")));
   }
 
+  /** Answers each Prometheus query with the value keyed by its metric and container name. */
+  private void mockSeries(Map<String, Long> valueByMetricAndContainer) {
+    doAnswer(
+            invocation -> {
+              String query = invocation.getArgument(0);
+              for (Map.Entry<String, Long> e : valueByMetricAndContainer.entrySet()) {
+                String[] metricAndContainer = e.getKey().split("/", -1);
+                if (query.contains(metricAndContainer[0] + "{")
+                    && (metricAndContainer[1].isEmpty()
+                        || query.contains("container_name=\"" + metricAndContainer[1] + "\""))) {
+                  MetricQueryResponse.Entry entry = new MetricQueryResponse.Entry();
+                  entry.values =
+                      new ArrayList<>(List.of(ImmutablePair.of(0.0, (double) e.getValue())));
+                  return new ArrayList<>(List.of(entry));
+                }
+              }
+              return new ArrayList<>();
+            })
+        .when(mockMetricQueryHelper)
+        .queryDirect(anyString());
+  }
+
+  private void validateAdvanced(Universe universe) {
+    perfAdvisorService.validatePerfAdvisorMemory(
+        universe,
+        PerfAdvisorService.PaMemoryMode.NONE,
+        PerfAdvisorService.PaMemoryMode.ADVANCED,
+        "Cannot register");
+  }
+
+  // Without kube-state-metrics, the limit comes from cAdvisor.
   @Test
-  public void testK8sCollectorCheckSkippedWithoutMetrics() {
+  public void testK8sLimitFromCadvisorWithoutKubeStateMetrics() {
     Universe universe = universeWithTservers(3);
-    mockContainerMemory(Map.of());
+    long mb = 1024 * 1024;
+    mockSeries(
+        Map.of(
+            "container_spec_memory_limit_bytes/prometheus", 1024 * mb,
+            "container_memory_working_set_bytes/prometheus", 900 * mb,
+            "container_spec_memory_limit_bytes/perf-advisor", 4096 * mb,
+            "container_memory_working_set_bytes/perf-advisor", 100 * mb));
     try (MockedStatic<KubernetesEnvironmentVariables> env = mockYugawarePod()) {
-      perfAdvisorService.validatePerfAdvisorMemory(
-          universe,
-          PerfAdvisorService.PaMemoryMode.NONE,
-          PerfAdvisorService.PaMemoryMode.COLLECTOR_ONLY,
-          "Cannot register");
+      PlatformServiceException e =
+          assertThrows(PlatformServiceException.class, () -> validateAdvanced(universe));
+      assertThat(e.getMessage(), containsString("in container prometheus"));
     }
   }
 
+  // The chart's default: prometheus has a request but no limit, and kube-state-metrics isn't
+  // deployed, so the request comes from the Downward API variable.
   @Test
-  public void testK8sPrometheusBudgetStillRequiresMetrics() {
+  public void testK8sPrometheusRequestFromEnvWithoutKubeStateMetrics() {
     Universe universe = universeWithTservers(3);
     long mb = 1024 * 1024;
-    mockContainerMemory(Map.of("perf-advisor", new long[] {4096 * mb, 100 * mb}));
+    mockSeries(
+        Map.of(
+            "container_spec_memory_limit_bytes/prometheus",
+            0L,
+            "container_memory_working_set_bytes/prometheus",
+            900 * mb));
     try (MockedStatic<KubernetesEnvironmentVariables> env = mockYugawarePod()) {
+      env.when(KubernetesEnvironmentVariables::getPrometheusMemoryRequestBytes)
+          .thenReturn(1024 * mb);
       PlatformServiceException e =
-          assertThrows(
-              PlatformServiceException.class,
-              () ->
-                  perfAdvisorService.validatePerfAdvisorMemory(
-                      universe,
-                      PerfAdvisorService.PaMemoryMode.NONE,
-                      PerfAdvisorService.PaMemoryMode.ADVANCED,
-                      "Cannot register"));
-      assertThat(
-          e.getMessage(), containsString("Could not determine available memory for container"));
-      assertThat(e.getMessage(), containsString("prometheus"));
+          assertThrows(PlatformServiceException.class, () -> validateAdvanced(universe));
+      assertThat(e.getMessage(), containsString("in container prometheus"));
+    }
+  }
+
+  // The collector has a request but no limit, and kube-state-metrics isn't deployed, so the request
+  // comes from the chart's values.
+  @Test
+  public void testK8sCollectorRequestFromEnvWithoutKubeStateMetrics() {
+    Universe universe = universeWithTservers(3);
+    long mb = 1024 * 1024;
+    mockSeries(
+        Map.of(
+            "container_spec_memory_limit_bytes/perf-advisor",
+            0L,
+            "container_memory_working_set_bytes/perf-advisor",
+            300 * mb));
+    try (MockedStatic<KubernetesEnvironmentVariables> env = mockYugawarePod()) {
+      env.when(KubernetesEnvironmentVariables::getPaCollectorMemoryRequestBytes)
+          .thenReturn(512 * mb);
+      PlatformServiceException e =
+          assertThrows(PlatformServiceException.class, () -> validateAdvanced(universe));
+      assertThat(e.getMessage(), containsString("in container perf-advisor"));
+    }
+  }
+
+  // Without cAdvisor either (scrapeKubernetesNodes off), prometheus' own RSS stands in for usage.
+  @Test
+  public void testK8sPrometheusUsageFromSelfScrapeWithoutClusterMetrics() {
+    Universe universe = universeWithTservers(3);
+    long mb = 1024 * 1024;
+    mockSeries(Map.of("process_resident_memory_bytes/", 900 * mb));
+    try (MockedStatic<KubernetesEnvironmentVariables> env = mockYugawarePod()) {
+      env.when(KubernetesEnvironmentVariables::getPrometheusMemoryRequestBytes)
+          .thenReturn(1024 * mb);
+      PlatformServiceException e =
+          assertThrows(PlatformServiceException.class, () -> validateAdvanced(universe));
+      assertThat(e.getMessage(), containsString("in container prometheus"));
+    }
+  }
+
+  // cgroup v1 reports an unset limit as close to 2^63; with no request either there's no budget.
+  @Test
+  public void testK8sUnlimitedCadvisorLimitSkipsCheck() {
+    Universe universe = universeWithTservers(3);
+    mockSeries(
+        Map.of(
+            "container_spec_memory_limit_bytes/prometheus",
+            9223372036854771712L,
+            "container_memory_working_set_bytes/prometheus",
+            900L * 1024 * 1024));
+    try (MockedStatic<KubernetesEnvironmentVariables> env = mockYugawarePod()) {
+      validateAdvanced(universe);
+    }
+  }
+
+  // No limit, request or usage for either container: both checks are skipped.
+  @Test
+  public void testK8sChecksSkippedWithoutMetrics() {
+    Universe universe = universeWithTservers(3);
+    mockSeries(Map.of());
+    try (MockedStatic<KubernetesEnvironmentVariables> env = mockYugawarePod()) {
+      validateAdvanced(universe);
     }
   }
 }
