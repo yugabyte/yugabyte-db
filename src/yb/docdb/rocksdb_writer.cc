@@ -1054,8 +1054,11 @@ Status ApplyIntentsContext::Complete(
     rocksdb::DirectWriteHandler& handler, bool transaction_finished) {
   if (transaction_finished) {
     LOG_IF(DFATAL, !storage_starts_.empty())
-        << "Apply finished before storages started: " << AsString(storage_starts_) << ", txn: "
-        << transaction_id();
+        << "Apply finished before storages started: "
+        << AsString(storage_starts_, [](const auto& start) {
+             return Format("$0: $1", start.second, Slice(start.first).ToDebugHexString());
+           })
+        << ", txn: " << transaction_id();
     if (apply_state_ && ApplyToRegularDB()) {
       char tombstone_value_type = ValueEntryTypeAsChar::kTombstone;
       std::array<Slice, 1> value_parts = {{Slice(&tombstone_value_type, 1)}};
