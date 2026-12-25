@@ -104,13 +104,14 @@ public class AzureProviderValidator extends ProviderFieldsValidator {
     } catch (Exception e) {
       String error = e.getMessage().toLowerCase();
       log.error("Exception validating Azure provider", e);
-      String clientJsonPath = cloudInfoJson.get("azuClientId").get("jsonPath").asText();
-      // secret can be null in case of managed identity so create path from client jsonPath
-      String secretJsonPath = clientJsonPath.replace("azuClientId", "azuClientSecret");
+      // The client, secret and tenant can be null (managed identity), then their keys are not in
+      // cloudInfoJson: use constant paths.
+      String clientJsonPath = "$.details.cloudInfo.azu.azuClientId";
+      String secretJsonPath = "$.details.cloudInfo.azu.azuClientSecret";
       String subIdJsonPath = cloudInfoJson.get("azuSubscriptionId").get("jsonPath").asText();
 
       if (error.contains("tenant id")) {
-        String tenantJsonPath = cloudInfoJson.get("azuTenantId").get("jsonPath").asText();
+        String tenantJsonPath = "$.details.cloudInfo.azu.azuTenantId";
         validationErrorsMap.put(
             tenantJsonPath,
             TENANT_ERROR

@@ -14,7 +14,6 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.apache.commons.lang3.StringUtils;
@@ -53,9 +52,6 @@ public final class ProviderValidationErrors {
           .put("azuNetworkSubscriptionId", "network.network_subscription_id")
           .put("azuNetworkRG", "network.network_resource_group")
           .build();
-
-  // v1 provider fields that the spec doesn't have: their errors are for the whole provider.
-  private static final Set<String> V1_ONLY_PROVIDER_FIELDS = Set.of("azuClientSecret");
 
   private static final Map<String, String> AWS_REGION_FIELDS =
       ImmutableMap.of(
@@ -134,10 +130,8 @@ public final class ProviderValidationErrors {
     }
     m = PROVIDER_CLOUD_INFO.matcher(key);
     if (m.matches()) {
-      if (V1_ONLY_PROVIDER_FIELDS.contains(m.group(1))) {
-        return null;
-      }
-      return PROVIDER_FIELDS.getOrDefault(m.group(1), "network");
+      // A v1 field the spec doesn't have is an error of the whole provider.
+      return PROVIDER_FIELDS.get(m.group(1));
     }
     if ("$.details.sshPort".equals(key) || "SSH_PORT".equals(key)) {
       return "ports.ssh";

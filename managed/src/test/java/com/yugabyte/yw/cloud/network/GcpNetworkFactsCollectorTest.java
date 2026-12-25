@@ -15,6 +15,7 @@ import api.v2.mappers.ProviderValidationMapper;
 import api.v2.models.GcpProviderNetworkRegion;
 import api.v2.models.GcpProviderNetworkSpec;
 import api.v2.models.ProviderNetworkCloud;
+import com.google.api.services.compute.model.Firewall;
 import com.google.api.services.compute.model.Network;
 import com.google.api.services.compute.model.NetworkPeering;
 import com.google.api.services.compute.model.Route;
@@ -29,6 +30,7 @@ import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.CloudQueryHelper;
 import com.yugabyte.yw.models.Provider;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import org.junit.Before;
 import org.junit.Test;
@@ -132,12 +134,62 @@ public class GcpNetworkFactsCollectorTest {
     when(client.getRoutes(anyString(), anyString()))
         .thenReturn(
             List.of(
-                new Route().setName("default-internet").setDestRange("0.0.0.0/0"),
+                new Route()
+                    .setName("default-internet")
+                    .setDestRange("0.0.0.0/0")
+                    .setNextHopGateway("default-internet-gateway"),
                 new Route()
                     .setName("to-yba")
                     .setDestRange("10.9.0.0/16")
                     .setNextHopVpnTunnel("tunnel-1")));
     assertEquals(Reach.ROUTED, reach("proj", "db"));
+  }
+
+  @Test
+  public void defaultRouteToAVpnTunnelIsARouteToTheHost() throws Exception {
+    hostIn("yba-proj", "yba-net");
+    when(client.getRoutes(anyString(), anyString()))
+        .thenReturn(
+            List.of(
+                new Route()
+                    .setName("all-to-onprem")
+                    .setDestRange("0.0.0.0/0")
+                    .setNextHopVpnTunnel("tunnel-1")));
+    assertEquals(Reach.ROUTED, reach("proj", "db"));
+  }
+
+  @Test
+  public void defaultRouteToTheInternetGatewayIsNotARouteToTheHost() throws Exception {
+    hostIn("yba-proj", "yba-net");
+    when(client.getRoutes(anyString(), anyString()))
+        .thenReturn(
+            List.of(
+                new Route()
+                    .setName("default-internet")
+                    .setDestRange("0.0.0.0/0")
+                    .setNextHopGateway("default-internet-gateway")));
+    assertEquals(Reach.NOT_ROUTED, reach("proj", "db"));
+  }
+
+  @Test
+  public void defaultNodeTagOnlyWithoutCustomTags() {
+    assertEquals(Set.of("cluster-server"), GcpNetworkFactsCollector.nodeTags(null));
+    assertEquals(Set.of("cluster-server"), GcpNetworkFactsCollector.nodeTags(" , "));
+    assertEquals(Set.of("yb", "db"), GcpNetworkFactsCollector.nodeTags("yb, db"));
+    // A rule for cluster-server only doesn't apply to nodes that have custom tags.
+    Firewall defaultOnly =
+        new Firewall()
+            .setName("allow-default")
+            .setTargetTags(List.of("cluster-server"))
+            .setSourceRanges(List.of("10.9.0.0/16"))
+            .setAllowed(List.of(new Firewall.Allowed().setIPProtocol("all")));
+    assertTrue(
+        GcpNetworkFactsCollector.toRules(defaultOnly, GcpNetworkFactsCollector.nodeTags("yb"))
+            .isEmpty());
+    assertEquals(
+        1,
+        GcpNetworkFactsCollector.toRules(defaultOnly, GcpNetworkFactsCollector.nodeTags(null))
+            .size());
   }
 
   @Test

@@ -71,12 +71,7 @@ public class GcpNetworkFactsCollector implements NetworkFactsCollector {
     GCPProjectApiClient client = clientFactory.getClient(provider);
     List<String> warnings = new ArrayList<>();
 
-    Set<String> nodeTags = new HashSet<>(GCPUtil.YB_DEFAULT_INSTANCE_TAGS);
-    if (StringUtils.isNotEmpty(cloudInfo.getYbFirewallTags())) {
-      Arrays.stream(cloudInfo.getYbFirewallTags().split("\\s*,\\s*"))
-          .filter(StringUtils::isNotBlank)
-          .forEach(nodeTags::add);
-    }
+    Set<String> nodeTags = nodeTags(cloudInfo.getYbFirewallTags());
     List<IngressRule> rules = new ArrayList<>();
     boolean firewallIncomplete = false;
     try {
@@ -180,17 +175,14 @@ public class GcpNetworkFactsCollector implements NetworkFactsCollector {
       String filter =
           String.format("network eq %s", String.format(GCPUtil.NETWORK_SELFLINK, project, network));
       for (Route route : client.getRoutes(filter, project)) {
-        // A subnet route of this network (next hop: the network) or the default route to the
-        // internet gateway doesn't leave the network: its range can contain the host's address
-        // only because another network uses the same range.
+        // A subnet route of this network (next hop: the network) or the route to the internet
+        // gateway doesn't leave the network: its range can contain the host's address only
+        // because another network uses the same range.
         if (route.getNextHopNetwork() != null || route.getNextHopGateway() != null) {
           continue;
         }
         Optional<Ipv4Cidr> destination = Ipv4Cidr.parse(route.getDestRange());
-        // The default route to the internet gateway doesn't reach a private address.
-        if (destination.isPresent()
-            && !destination.get().equals(Ipv4Cidr.ANY)
-            && destination.get().contains(hostIp)) {
+        if (destination.isPresent() && destination.get().contains(hostIp)) {
           return new HostRoute(Reach.ROUTED, false, "route " + route.getName());
         }
       }
@@ -231,6 +223,20 @@ public class GcpNetworkFactsCollector implements NetworkFactsCollector {
       // A host network of the same name may be the provider's network.
       return new HostRoute(Reach.UNKNOWN, false, e.getMessage(), network.equals(hostNetwork));
     }
+  }
+
+  /** The network tags of the nodes: like ybops, the default tag only when no tags are given. */
+  static Set<String> nodeTags(@Nullable String ybFirewallTags) {
+    Set<String> tags = new HashSet<>();
+    if (StringUtils.isNotEmpty(ybFirewallTags)) {
+      Arrays.stream(ybFirewallTags.split("\\s*,\\s*"))
+          .filter(StringUtils::isNotBlank)
+          .forEach(tags::add);
+    }
+    if (tags.isEmpty()) {
+      tags.addAll(GCPUtil.YB_DEFAULT_INSTANCE_TAGS);
+    }
+    return tags;
   }
 
   static List<IngressRule> toRules(Firewall firewall, Set<String> nodeTags) {

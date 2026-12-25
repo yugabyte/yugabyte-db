@@ -115,6 +115,20 @@ public class ProviderValidationErrorsTest {
   }
 
   @Test
+  public void fieldOfAV1OnlyGcpFieldIsForTheWholeProvider() {
+    String key = "$.details.cloudInfo.gcp.useHostCredentials";
+    assertNull(ProviderValidationErrors.toV2Field(key, GCP));
+    PlatformServiceException e =
+        new PlatformServiceException(
+            400, Json.toJson(ImmutableMap.of(key, List.of("Host credentials are not available"))));
+    assertEquals(
+        List.of(
+            new ProviderNetworkFinding(
+                "", Check.PROVIDER, key + ": Host credentials are not available")),
+        ProviderValidationErrors.fromV1(e, GCP));
+  }
+
+  @Test
   public void plainMessage() {
     PlatformServiceException e =
         new PlatformServiceException(400, "Invalid GCP-SA Credentials [check logs for more info]");
