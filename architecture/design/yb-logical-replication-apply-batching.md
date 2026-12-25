@@ -189,9 +189,13 @@ the failure down in steps, with no stored state:
 - **The first remote transaction after a worker starts is unbuffered**, at the session's
   default isolation. A real conflict there fails with the upstream message, relation included.
 - **Then batches that start at one remote transaction and double** after each local commit, up
-  to `yb_subscription_apply_batch_max_txns`. A failed batch fails again in one at most half its
-  size, so the failing transaction ends up applied alone within about log2 of the batch size
-  restarts, buffered or as the first after a restart, and its error is reported as in phase 1.
+  to `yb_subscription_apply_batch_max_txns`. The successor's batches cover positions 2, 3-4,
+  5-8, ... from where it started, so the batch that holds the failing transaction is smaller than
+  its position, and the batches before it commit: each restart at least halves the failing
+  transaction's position. It ends up applied alone within about log2 of its position restarts,
+  buffered or as the first after a restart, and its error is reported as in phase 1. The batch
+  that fails need not shrink by half: one of 100 that fails at its last transaction fails again
+  in one of 64.
   A clean restart is back to full batches within a few hundred milliseconds.
 - **An ERROR in a batch** rolls the local transaction back, logs what will be retried (with the
   original message), and exits for a restart. It does not disable the subscription and is not
