@@ -279,7 +279,7 @@ flowchart TD
   to report a missing row, and changed `ExecSimpleRelationUpdate`/`Delete` signatures: about 370
   lines of YB code. Unbatched, the read costs about 40% of UPDATE and DELETE throughput (about
   1,050 and 1,130 rows/s against 1,750 and 2,025 on one devserver); apply batching's lookups
-  win it back.
+  should win it back (measured on an earlier lookup design; lookup windows are not yet measured).
 - **Lookup.** No dirty-snapshot wait and no tuple lock; the primary key is the only index-based
   replica identity.
 - **UPDATE** writes only the columns the publisher sent, so subscriber-only columns keep their
@@ -489,35 +489,48 @@ and a transactional retry can't tell that attempt's rows from the user's. The op
 Without batching, apply makes one waited RPC per row write, index entry, lookup and origin progress write,
 and commits once per remote transaction. With it, a transaction's writes are buffered in pggate;
 consecutive received transactions are grouped into one local REPEATABLE READ transaction, whose
-commit writes the origin's progress once, at the batch's last `end_lsn`; and the rows that queued UPDATEs and DELETEs
-need are read in one round trip per run, bounded in rows and bytes. A row a lookup missed is
-reported as missing and the change skipped, as without batching, and the miss ends the batch;
-a DELETE writes without reading the row, so it still deletes one committed after the lookup.
-Because a batch reads at its start, that transaction can also miss a row a local session committed
-after that but before the lookup (limitation 15).
+commit writes the origin's progress once, at the batch's last `end_lsn`; and the rows that queued
+UPDATEs and DELETEs need are read per lookup window. A window is the messages already received, up
+to about one pggate buffer of writes (`ysql_session_max_batch_size` keys); it reads one
+`ybctid`-bound scan per table, all sent before any is waited for, with rows capped at 16MB. It
+covers only tables the local transaction has already written and that have no apply trigger;
+partitioned tables, partitions, and tables without a primary key or with another replica identity
+are read one row at a time. A row a lookup doesn't find is reported as missing and the change
+skipped, as without batching; the absence is cached for the window, and the batch continues.
+
+The batch has one REPEATABLE READ read point, taken when its local transaction starts. An UPDATE
+or DELETE misses a row a local session committed after that point, but only if the batch had
+already read that tablet; otherwise the read raises "Restart read required", and the batch is
+retried and applies the change. Windows read at the same read point, so they don't widen the race
+(limitation 15).
 
 A buffered failure is logged and the worker exits. Every worker applies its first transaction
 unbuffered, so a real conflict reports from its change, and its batches then grow 1, 2, 4, … up to
 the limit; a failing transaction is reached unbuffered after about log2(position) + 2 restarts.
-Nothing is buffered while a table of the subscription isn't READY, because a worker exit stops the
-tablesync workers and restarts their copies, nor while a skip LSN is set.
+While a table of the subscription isn't READY, transactions are still buffered but no batch forms:
+the batch closes at each COMMIT, and a single buffered transaction's error doesn't make the worker
+exit, so it can't restart a copy. The transaction `subskiplsn` names is skipped on its own: the
+batch closes at its BEGIN. A tablesync worker buffers its catch-up but never groups it.
 Detail: [apply-batching](yb-logical-replication-apply-batching.md); what grouping changes versus
 upstream: [apply-batching-semantics](yb-logical-replication-apply-batching-semantics.md).
 
 ```mermaid
 flowchart TD
-  B[BEGIN received] --> J{"can join the open batch?<br/>buffered, no breaking catalog change"}
+  B[BEGIN received] --> J{"can join the open batch?<br/>buffered, shared catalog version unchanged,<br/>within the commit spread, not the skip transaction"}
   J -- no --> C1[close the batch: commit rows + progress] --> O[open a new batch]
   J -- yes --> A[apply into the batch]
   O --> A
   A --> E[COMMIT received]
-  E --> L{"limit reached: txns, bytes,<br/>delay, commit spread?<br/>or nothing more available"}
+  E --> L{"txns or delay limit, deferred trigger events,<br/>a table not READY, a TRUNCATE ran,<br/>or tablesync worker? or nothing more queued"}
   L -- yes --> C2[close the batch] --> F[feedback: flush = batch's last end_lsn]
   L -- no --> B
 ```
 
-A keepalive position is taken only when no batch is open; the transport reports "nothing
-available" first, which closes the batch.
+Any shared catalog version change closes the batch, so every ANALYZE does too. Only a keepalive
+that asks for a reply closes the batch, and only outside a remote transaction; other keepalives
+pass, through a window too. A keepalive may advance `last_received` while a batch is open, but
+feedback skips the `recvpos` echo while the batch holds transactions, so it reports the last batch
+commit, and `ProcessSyncingRelations(last_received)` runs only after the batch closes.
 
 ### Pull mode
 
@@ -576,8 +589,10 @@ safety net.
 
 Inside a batch, a replayed DDL is handled as a TRUNCATE (proposed; the old layer ran it in the
 middle of a batch). Before running it the worker sends what is buffered, the rest of its transaction is applied unbuffered, and the batch closes at
-its commit. A `ddl_queue` INSERT also ends a batched-lookup run, so rows read before the DDL
-never serve a change after it, which a rewrite, TRUNCATE or dropped column would make stale.
+its commit. A `ddl_queue` INSERT should also end a lookup window (proposed: layer 7 adds it; layer
+6 ends a window at it only when it is the table's first change in the local transaction), so rows
+read before the DDL never serve a change after it, which a rewrite, TRUNCATE or dropped column
+would make stale.
 
 ## Correctness
 
@@ -634,7 +649,7 @@ at upstream's level and count them.
 Apply also keeps upstream's race, batched or not. A local session can commit a row after the
 apply transaction's lookup missed it, and nothing rechecks the miss at commit: REPEATABLE READ
 doesn't read-lock an absent key. So the change is reported as missing and skipped, as on PG. A
-batch widens the window, since its lookups read at the batch's start. Locking each missed key at
+batch widens the window, since its lookups read at the batch's read point. Locking each missed key at
 commit would close it, but it turns a skipped change into a failed transaction, so it is left to
 a layer of its own rather than batching (limitation 15).
 
@@ -735,7 +750,8 @@ subscription, the table and the universe.
 origin advance, so 3.1 and 3.2 hold per batch and G3's argument is unchanged. While a batch is open
 its transactions are pending, so `flush` stays at the last closed batch, and a keepalive is taken
 only between batches. Grouping does change some apply semantics; the most serious is that an
-UPDATE can miss a row that a local session committed after the batch's read point, which is then
+UPDATE or DELETE can miss a row that a local session committed after the batch's read point, if the
+batch had already read that tablet, which is then
 reported as missing and skipped, as an unbatched miss is. The full list is in
 [apply-batching-semantics](yb-logical-replication-apply-batching-semantics.md).
 
@@ -853,13 +869,10 @@ Subscriber GUCs, all `PGC_SIGHUP` unless noted:
 |---|---|---|
 | `yb_enable_pg_subscription` (gflag `ysql_yb_enable_pg_subscription`) | off | Enables the subscriber; the gflag also makes the master create the origin progress table |
 | `yb_subscription_takeover_probe_interval_ms` | 60000 | How often a launcher re-probes a subscription another node owns |
-| `yb_subscription_apply_buffer_writes` | on | Buffer a transaction's writes |
+| `yb_subscription_apply_buffer_writes` | on | Buffer a transaction's writes; off also turns batches and lookup windows off |
 | `yb_subscription_apply_batch_max_txns` | 100 | Batch limit; 1 = commit per remote transaction |
-| `yb_subscription_apply_batch_max_bytes` | 4MB | Batch limit |
-| `yb_subscription_apply_batch_max_delay_ms` | 100 | Batch limit |
-| `yb_subscription_apply_batch_max_commit_spread_ms` | 120000 | Bounds how far a row's commit time may skew from its own transaction's |
-| `yb_subscription_apply_batch_defer_checks` | off | On: deferred trigger checks run once, at the batch's commit. Off: a transaction that leaves deferred checks ends its batch |
-| `yb_subscription_apply_prefetch_max_rows` | 8192 (also the maximum) | Batched lookups; 0 turns them off |
+| `yb_subscription_apply_batch_max_delay_ms` | 100 | Batch age, checked at each remote COMMIT |
+| `yb_subscription_apply_batch_max_commit_spread_ms` | 120000 (also the maximum) | Bounds how far a row's commit time may skew from its own transaction's; checked at BEGIN |
 | `yb_subscription_pull_mode` | off | Read at worker start |
 | `yb_subscription_pull_interval_ms` | 1000 | Idle poll interval |
 | `yb_subscription_pull_max_changes` | 10000 | Changes per poll; 0 = no limit |
@@ -894,7 +907,7 @@ asynchronous apply.
 | G3 exactly-once, feedback | `TestPgSubscriptionApplyProgress` (resent transactions applied once, repeated restarts, DROP removes the origin's row), `…HybridTime` (slots are `HYBRID_TIME`, restart resumes from the origin's progress, feedback never passes a transaction being received or the local commit), `…FailoverExactlyOnce` (about 15,000 rows across a node kill, with and without feedback), `…DrainFeedback` (a drain longer than `wal_sender_timeout` keeps its walsender and logs no error) | Two owners at once (3.6); a `SEQUENCE` slot attached by hand (unsupported) |
 | P1 keepalive contract | `TestPgReplicationSlot.testHybridTimeKeepaliveCarriesSafeTime` (positions pass an idle publisher's hybrid time within seconds, with nothing acknowledged and no restart-time override, and never go back); C++ `cdcsdk_consumption_consistent_changes-test` (`TestGetConsistentChangesIncludesSafeTime`: the safe time moves while idle; `TestSafeTimeNotAheadOfUnsentRows`: a response's safe time isn't reported before its rows are read) | — |
 | G4 table sync | `TestPgSubscriptionLifecycle.testTableSyncWithCopyData`, `testTableSyncRetriesAfterCopyFailure` (a failed copy rolls back, and the retry syncs exactly the publisher's rows), `testCopyDoesNotHoldOriginCatalog` (another table reaches READY, and a CREATE SUBSCRIPTION returns, during a copy), `…HybridTime` (READY on an idle publisher; a sync that fails after its copy resumes from S + 1 and applies every row once), `…LifecycleMultiNode.testCrossNodeDropDropsTablesyncSlot`, `…NoUniverseUuid` | A restart in SYNCWAIT or CATCHUP; a commit at exactly S, which a test can't arrange (argued in 4.1) |
-| G5 batching, pull mode, DDL | `TestPgSubscriptionApplyBatching`, `…ApplyBatchLookups`, `…ApplyBatchDeferChecks`, `…ApplyBatchTablesync`, `…ApplyBatchStress`, `…ApplyBatchStressNoPipelining`, `…FailoverExactlyOnceBatched` | Pull mode and DDL replication need Java tests |
+| G5 batching, pull mode, DDL | `TestPgSubscriptionApplyBuffered`, `…ApplyBatching` (deferred trigger events close the batch), `…ApplyBatchLookups`, `…ApplyBatchTablesync`, `…TapBatch{Change,Default,Full}` (TAP 231–236, 239, 240), `…ApplyBatchStress`, `…ApplyBatchStressNoPipelining`, `…FailoverExactlyOnceBatched` | Pull mode and DDL replication need Java tests |
 
 The drain benchmark behind the batching numbers goes up as its own change after layer 5.
 
@@ -951,9 +964,13 @@ Known failing tests:
     pending, have the handler exit as for a FATAL instead.
 15. **Apply skips a row committed after its lookup missed it**, reporting `update_missing` or
     `delete_missing` as upstream does ([Invariant 2.2](#g2-a-change-is-applied-as-upstream-would-apply-it)).
-    In a batch the lookup reads at the batch's start, so a row committed after that is also
-    missed by an UPDATE (a batched DELETE still deletes it). Locking missed keys at commit (`yb_lock_missed_row`) is kept for a separate PR, local
-    branch `09b-missed-row-lock`.
+    A buffered transaction, and so a batch, has one read point, so the window grows from one
+    change's lookup to the transaction's age, and with batching to the batch's: up to
+    `max_delay_ms` plus one remote transaction. This happens only when the batch had already read
+    that tablet; otherwise YB's read restart retries the batch. Lookup windows read at the same
+    read point and don't widen it. Locking missed keys at commit (`yb_lock_missed_row`) is kept for
+    a separate PR: branch `feature-stack/yb-logical-replication/09b-missed-row-lock` on the
+    devserver, written on the old layer 6's lookup runs, to be redone on lookup windows.
 
 ## Miscellaneous
 
@@ -1038,11 +1055,11 @@ runs on every layer above it.
 | 4 | Tablesync: slot names, a buffered copy in one transaction, origin advance before the copy | [Table synchronization](#table-synchronization) | New PR, for #40893 | Being reworked locally from #41216, without the fast path |
 | 5 | TAP suite and JUnit wrappers | [The TAP suite](#the-tap-suite) | #40898, for #40892 | In review |
 | 5b | Tablesync fast path: a batched copy, with a failed copy emptied before its retry; a performance option | [Table synchronization](#table-synchronization) | #41216, to move onto layer 5 | Being split out of layer 4 locally |
-| 6 | Apply batching | [Apply batching](#apply-batching) | #40901, for #40895 | In review |
+| 6 | Apply batching: buffered writes, batches, lookup windows | [Apply batching](#apply-batching) | #40901, for #40895 | In review; contents to be replaced by a three-commit rewrite, built locally |
 | 7 | DDL replication | [DDL replication](#ddl-replication) | Draft #40903 | To rebase onto layer 6: no missing publisher dependency, about a dozen small fixes; DDL inside a batch to settle first |
 | 8 | Pull mode | [Pull mode](#pull-mode) | Draft #40902 | Blocked on P4; resent-transaction filter and H keepalive to rework onto `HYBRID_TIME` positions |
 | — | Drain benchmark | — | — | After layer 5 |
-| — | Lock a missed key at commit, so a late local row fails the transaction instead of being skipped | limitation 15 | — | Separate PR, on layer 6; code on local branch `09b-missed-row-lock` |
+| — | Lock a missed key at commit, so a late local row fails the transaction instead of being skipped | limitation 15 | — | Separate PR, on layer 6; devserver branch `feature-stack/yb-logical-replication/09b-missed-row-lock`, to be redone on lookup windows |
 | — | Fast tablesync copy (design only) | [fast-tablesync-copy](yb-logical-replication-fast-tablesync-copy.md) | Draft #40900, to be replaced by local branch `claude/fast-tablesync-copy-phase1b` | Design; builds on layer 5b |
 | P1 | VWAL safe time as the keepalive position | [Feedback](#feedback-and-an-idle-publisher) | #41020 against master, draft | Also the first commit of #41064; revised from the restart time to the safe time |
 | P2 | Skip the rows a table rewrite copies (#31636) | limitation 5 | — | Publisher, later |
