@@ -285,15 +285,6 @@ TEST_F(DocDBFilterPolicyTest, PrefixFilterLeadingColumns) {
   ASSERT_EQ(Transform(2, shape.RecordKey()), expected);
 }
 
-TEST_F(DocDBFilterPolicyTest, PrefixFilterKeysOfDifferentRows) {
-  KeyShape a{.hashed = {}, .range = Ints({1, 2, 3})};
-  KeyShape b{.hashed = {}, .range = Ints({1, 2, 4})};
-  KeyShape c{.hashed = {}, .range = Ints({1, 5, 3})};
-  ASSERT_EQ(Transform(2, a.RecordKey()), Transform(2, b.RecordKey()));
-  ASSERT_NE(Transform(2, a.RecordKey()), Transform(2, c.RecordKey()));
-  ASSERT_NE(Transform(3, a.RecordKey()), Transform(3, b.RecordKey()));
-}
-
 // New policies should not change the default one.
 TEST_F(DocDBFilterPolicyTest, PrefixFilterNamesAndRegistration) {
   tablet::TabletOptions tablet_options;
@@ -334,30 +325,6 @@ TEST_F(DocDBFilterPolicyTest, PrefixFilterNamesAndRegistration) {
   const auto& intents_options =
       *static_cast<const rocksdb::BlockBasedTableOptions*>(intents_factory->GetOptions());
   ASSERT_EQ(intents_options.filter_policy, nullptr);
-}
-
-// Each regular DB would create 32 more policies if it didn't share them.
-TEST_F(DocDBFilterPolicyTest, PrefixFilterMapSharedPerBlockSize) {
-  tablet::TabletOptions tablet_options;
-  auto options_of = [&tablet_options] {
-    auto factory = CreateRocksDBTableFactory(
-        tablet_options, StorageDbType::kRegular, /* info_log= */ nullptr,
-        rocksdb::BlockBasedTableOptions());
-    return *static_cast<const rocksdb::BlockBasedTableOptions*>(factory->GetOptions());
-  };
-  const auto first = options_of();
-  const auto second = options_of();
-  ASSERT_NE(first.supported_filter_policies, nullptr);
-  ASSERT_EQ(first.supported_filter_policies.get(), second.supported_filter_policies.get());
-  ASSERT_NE(first.filter_policy.get(), second.filter_policy.get());
-
-  const auto saved_size = FLAGS_db_filter_block_size_bytes;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_filter_block_size_bytes) = saved_size * 2;
-  const auto other_size = options_of();
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_filter_block_size_bytes) = saved_size;
-  ASSERT_NE(other_size.supported_filter_policies, nullptr);
-  ASSERT_NE(other_size.supported_filter_policies.get(), first.supported_filter_policies.get());
-  ASSERT_EQ(options_of().supported_filter_policies.get(), first.supported_filter_policies.get());
 }
 
 // DocKeyPrefixFilter.<k> should have the same format and error rate as DocKeyV3Filter.

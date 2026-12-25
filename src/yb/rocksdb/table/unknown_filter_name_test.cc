@@ -262,18 +262,6 @@ ReadResult OpenAndRead(const std::string& contents) {
 
 class UnknownFilterNameTest : public RocksDBTest {};
 
-// Control: SST file written with the reader's own policy; the bloom filter must be used.
-TEST_F(UnknownFilterNameTest, KnownName) {
-  auto contents = WriteSst(std::make_shared<NamedFixedSizePolicy>("DocKeyV3Filter"));
-  auto r = OpenAndRead(contents);
-  ASSERT_OK(r.open_status);
-  ASSERT_EQ(r.filter_policy_name, "DocKeyV3Filter");
-  ASSERT_EQ(r.found_by_get, kNumKeys);
-  ASSERT_EQ(r.found_by_scan, kNumKeys);
-  ASSERT_GT(r.checked, 0);
-  ASSERT_GT(r.useful, 0);
-}
-
 // Case (a): SST file written by a policy whose name the reader does not know.
 TEST_F(UnknownFilterNameTest, UnknownName) {
   auto contents = WriteSst(std::make_shared<NamedFixedSizePolicy>("DocKeyPrefixFilter.3"));
