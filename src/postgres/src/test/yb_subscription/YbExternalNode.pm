@@ -39,8 +39,12 @@ YbExternalNode - connection handle for an existing database node
 Implements the subset of PostgreSQL::Test::Cluster interface needed for
 a logical replication subscriber when the subscriber is an existing
 database (e.g. YugabyteDB) rather than a cluster started by the test.
-Callers can use init(), start(), append_conf() as no-ops so the same
-test code works with either Cluster or YbExternalNode.
+Callers can use init() and start() as no-ops so the same test code works
+with either Cluster or YbExternalNode.  append_conf() is not one: it
+appends the line to yb_tap_overrides.conf beside the server's config
+file, includes that file from the config, and reloads the server.  The
+setting holds on the shared cluster until reset_conf(), which the next
+test runs when it loads.  With no writable config file it only warns.
 
 =cut
 
@@ -704,9 +708,13 @@ sub _yb_find_downstream
 # only once every commit at or before T has been sent and acknowledged, and the
 # subscriber acknowledges a commit only once it has applied it.  So a restart
 # time at or past a target read now proves every earlier commit was applied,
-# checked on the publisher as upstream's wait is.  $mode has no analogue: there
-# is one notion of apply progress.  The restart time moves every
-# cdcsdk_update_restart_time_interval_secs, which the clusters set to 1.
+# checked on the publisher as upstream's wait is.  This assumes a publisher with
+# one tserver: the target is the connected tserver's wall clock, not its hybrid
+# clock, so with several a commit can carry a hybrid time up to the clock skew
+# past the target, and the wait can return before that commit is applied.
+# $mode has no analogue: there is one notion of apply progress.  The restart
+# time moves every cdcsdk_update_restart_time_interval_secs, which the clusters
+# set to 1.
 sub _yb_wait_for_catchup
 {
 	my ($self, $appname) = @_;
