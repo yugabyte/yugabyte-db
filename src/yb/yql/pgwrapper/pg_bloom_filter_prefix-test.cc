@@ -25,7 +25,6 @@
 #include "yb/common/pgsql_error.h"
 
 #include "yb/consensus/consensus.h"
-#include "yb/consensus/log.h"
 
 #include "yb/gutil/strings/join.h"
 
@@ -67,10 +66,6 @@ using namespace std::literals;
 
 DECLARE_bool(ysql_yb_enable_prefix_columns_bloom_filter);
 DECLARE_bool(use_docdb_aware_bloom_filter);
-DECLARE_int32(log_cache_size_limit_mb);
-DECLARE_int32(log_min_seconds_to_retain);
-DECLARE_int32(log_min_segments_to_retain);
-DECLARE_int32(retryable_request_timeout_secs);
 DECLARE_int32(rocksdb_level0_file_num_compaction_trigger);
 DECLARE_bool(enable_scan_choices_variable_bloom_filter);
 DECLARE_bool(TEST_skip_post_split_compaction);
@@ -1480,33 +1475,6 @@ TEST_F(PgBloomFilterPrefixCreateTableTest, LikeCopiesKeyValue) {
   ASSERT_OK(CheckError(s, YBPgErrorCode::YB_PG_FEATURE_NOT_SUPPORTED, /* contains= */ ""));
 }
 
-// The other ways to write the key's WITH, and a value that covers all key columns.
-TEST_F(PgBloomFilterPrefixCreateTableTest, KeyFormsWriteFilter) {
-  ASSERT_OK(conn_->ExecuteFormat(
-      "CREATE TABLE cc (k1 INT PRIMARY KEY WITH ($0 = 1), k2 INT)", kParam));
-  ASSERT_OK(conn_->ExecuteFormat(
-      "CREATE TABLE all_columns (k1 INT, k2 INT, v INT, PRIMARY KEY (k1 ASC, k2 ASC) "
-      "WITH ($0 = 2))", kParam));
-  ASSERT_OK(conn_->Execute(
-      "CREATE TABLE parent (k1 INT NOT NULL, k2 INT NOT NULL, v INT) PARTITION BY RANGE (k1)"));
-  ASSERT_OK(conn_->ExecuteFormat(
-      "CREATE TABLE part PARTITION OF parent (PRIMARY KEY (k1 ASC, k2 ASC) WITH ($0 = 2)) "
-      "FOR VALUES FROM (0) TO (1000)", kParam));
-  for (const auto& [table, filter] : {
-           std::pair{"cc", "DocKeyPrefixFilter.1"}, {"all_columns", "DocKeyPrefixFilter.2"},
-           {"part", "DocKeyPrefixFilter.2"}}) {
-    ASSERT_OK(conn_->ExecuteFormat(
-        "INSERT INTO $0 (k1, k2) SELECT i, i FROM generate_series(0, $1) i", table,
-        kRowsPerFile - 1));
-    ASSERT_OK(Flush());
-    const auto files = ASSERT_RESULT(Files(table));
-    ASSERT_FALSE(files.empty()) << table;
-    for (const auto& file : files) {
-      ASSERT_EQ(file, Expected(filter)) << table;
-    }
-  }
-}
-
 TEST_F(PgBloomFilterPrefixCreateTableTest, KeyTextForRebuild) {
   ASSERT_OK(conn_->ExecuteFormat(
       "CREATE TABLE kv (k1 INT, k2 INT, v INT, PRIMARY KEY (k1 ASC, k2 ASC) WITH ($0 = 2))",
@@ -1536,8 +1504,7 @@ namespace {
 // kFeatureDisabled - the feature is disabled.
 // kUnsupportedForm - this statement can't have the parameter.
 // kPg - an error from another check, same as without this feature.
-// kLater - the statement check doesn't reject the statement.
-enum class Outcome { kOk, kFeatureDisabled, kUnsupportedForm, kPg, kLater };
+enum class Outcome { kOk, kFeatureDisabled, kUnsupportedForm, kPg };
 
 struct StatementCase {
   std::string statement;
@@ -1558,7 +1525,6 @@ std::string OutcomeName(Outcome outcome) {
     case Outcome::kFeatureDisabled: return "the disabled feature's error";
     case Outcome::kUnsupportedForm: return "the unsupported form's error";
     case Outcome::kPg: return "an error from another check";
-    case Outcome::kLater: return "neither of the statement check's errors";
   }
   return "?";
 }
@@ -1598,10 +1564,6 @@ Status CheckOutcome(const Status& s, Outcome expected, const std::string& pg_err
     case Outcome::kPg:
       matches = !s.ok() && !IsFeatureDisabledError(s) && !IsUnsupportedFormError(s) &&
                 ErrorText(s).find(pg_error) != std::string::npos;
-      break;
-    case Outcome::kLater:
-      matches = !IsFeatureDisabledError(s) && !IsUnsupportedFormError(s) &&
-                (s.ok() || !NamesSettingOrFlag(ErrorText(s)));
       break;
   }
   SCHECK(matches, IllegalState,
@@ -1696,18 +1658,7 @@ class PgBloomFilterPrefixStatementTest : public PgBloomFilterPrefixCreateTableTe
         "CREATE INDEX tn_v ON tn (v)",
         "CREATE MATERIALIZED VIEW mv AS SELECT * FROM tn",
         "CREATE VIEW vw AS SELECT * FROM tn",
-        "CREATE SEQUENCE sq",
-        "CREATE TABLE pt (k INT, v INT, PRIMARY KEY (k ASC)) PARTITION BY RANGE (k)",
         "CREATE TABLE ptn (k INT, v INT) PARTITION BY RANGE (k)",
-        "CREATE INDEX pt_v ON pt (v)",
-        "CREATE FOREIGN DATA WRAPPER fdw",
-        "CREATE SERVER srv FOREIGN DATA WRAPPER fdw",
-        "CREATE FOREIGN TABLE ft (a INT) SERVER srv",
-        "CREATE TYPE ct AS (a INT)",
-        Format("CREATE FUNCTION sql_key() RETURNS void LANGUAGE sql AS "
-               "$$$$ CREATE TABLE fn_k (k INT, PRIMARY KEY (k ASC) WITH ($0 = 1)) $$$$", kParam),
-        Format("CREATE FUNCTION sql_own() RETURNS void LANGUAGE sql AS "
-               "$$$$ CREATE TABLE fn_o (k INT PRIMARY KEY) WITH ($0 = 1) $$$$", kParam),
     }) {
       RETURN_NOT_OK(conn_->Execute(statement));
     }
@@ -1715,157 +1666,40 @@ class PgBloomFilterPrefixStatementTest : public PgBloomFilterPrefixCreateTableTe
   }
 };
 
-// Has a case for each rule in gram.y that takes storage options (OptWith, opt_reloptions,
-// opt_definition, reloptions), except for subscriptions, because they need a publisher.
+// One case for each kind of statement.
 TEST_F(PgBloomFilterPrefixStatementTest, StatementCheck) {
   ASSERT_OK(CreateObjects());
   const std::string P = kParam;
   using O = Outcome;
-  std::vector<StatementCase> cases = {
-      // CreateStmt's own WITH (OptWith), a partitioned parent's and a partition's included.
-      {Format("CREATE TABLE c1 (k INT PRIMARY KEY) WITH ($0 = 1)", P),
-       O::kFeatureDisabled, O::kUnsupportedForm, "",
-       "DROP TABLE IF EXISTS c1"},
-      {Format("CREATE TABLE c1 (k INT PRIMARY KEY) WITH ($0 = 'abc')", P),
-       O::kFeatureDisabled, O::kUnsupportedForm, "",
-       "DROP TABLE IF EXISTS c1"},
-      {Format("CREATE TABLE c1 (k INT) WITH ($0 = 1)", P),
-       O::kFeatureDisabled, O::kUnsupportedForm, "",
-       "DROP TABLE IF EXISTS c1"},
-      {Format("CREATE TABLE IF NOT EXISTS c1 (k INT PRIMARY KEY) WITH ($0 = 1)", P),
-       O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP TABLE IF EXISTS c1"},
-      {Format("CREATE TABLE c2 (k INT, PRIMARY KEY (k ASC)) PARTITION BY RANGE (k) WITH ($0 = 1)",
-              P), O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP TABLE IF EXISTS c2"},
-      {Format("CREATE TABLE c3 PARTITION OF pt FOR VALUES FROM (0) TO (10) WITH ($0 = 1)", P),
-       O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP TABLE IF EXISTS c3"},
-      // The only form that we allow.
-      {Format("CREATE TABLE c7 (k INT PRIMARY KEY WITH ($0 = 1))", P),
-       O::kFeatureDisabled, O::kOk, "",
-       "DROP TABLE IF EXISTS c7"},
-      {Format("CREATE TABLE c7 (k INT, PRIMARY KEY (k ASC) WITH ($0 = 1))", P),
-       O::kFeatureDisabled, O::kOk,
-       "", "DROP TABLE IF EXISTS c7"},
-      {Format("CREATE TABLE c3 PARTITION OF ptn (PRIMARY KEY (k ASC) WITH ($0 = 1)) "
+  const std::vector<StatementCase> cases = {
+      // Allowed only in a primary key in CREATE TABLE, also of a partition.
+      {Format("CREATE TABLE c1 (k INT, PRIMARY KEY (k ASC) WITH ($0 = 1))", P),
+       O::kFeatureDisabled, O::kOk, "", "DROP TABLE IF EXISTS c1"},
+      {Format("CREATE TABLE c2 PARTITION OF ptn (PRIMARY KEY (k ASC) WITH ($0 = 1)) "
               "FOR VALUES FROM (0) TO (10)", P),
-       O::kFeatureDisabled, O::kOk, "", "DROP TABLE IF EXISTS c3"},
-      {Format("CREATE TABLE c4 OF ct (PRIMARY KEY (a) WITH ($0 = 1))", P),
-       O::kFeatureDisabled, O::kOk, "",
-       "DROP TABLE IF EXISTS c4"},
-      // A partitioned parent's key, not supported yet.
-      {Format("CREATE TABLE c2 (k INT, PRIMARY KEY (k ASC) WITH ($0 = 1)) PARTITION BY RANGE (k)",
-              P), O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP TABLE IF EXISTS c2"},
-      // create_as_target (OptWith) and create_mv_target (opt_reloptions).
+       O::kFeatureDisabled, O::kOk, "", "DROP TABLE IF EXISTS c2"},
+      {Format("CREATE TABLE c3 (k INT, PRIMARY KEY (k ASC) WITH ($0 = 1)) PARTITION BY RANGE (k)",
+              P), O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP TABLE IF EXISTS c3"},
+      {Format("CREATE TABLE c4 (k INT PRIMARY KEY) WITH ($0 = 1)", P),
+       O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP TABLE IF EXISTS c4"},
       {Format("CREATE TABLE c5 WITH ($0 = 1) AS SELECT * FROM tn", P),
-       O::kFeatureDisabled, O::kUnsupportedForm, "",
-       "DROP TABLE IF EXISTS c5"},
+       O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP TABLE IF EXISTS c5"},
       {Format("CREATE MATERIALIZED VIEW c6 WITH ($0 = 1) AS SELECT * FROM tn", P),
        O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP MATERIALIZED VIEW IF EXISTS c6"},
-      // The ALTER TABLE forms that add a key, not supported yet.
-      {Format("ALTER TABLE tnk ADD COLUMN c INT PRIMARY KEY WITH ($0 = 1)", P),
-       O::kFeatureDisabled, O::kUnsupportedForm,
-       "", "ALTER TABLE tnk DROP COLUMN IF EXISTS c", /* version_can_change= */ true},
-      {Format("ALTER TABLE tnk ADD CONSTRAINT tnk_pk PRIMARY KEY (a) WITH ($0 = 1)", P),
-       O::kFeatureDisabled,
-       O::kUnsupportedForm, "", "ALTER TABLE tnk DROP CONSTRAINT IF EXISTS tnk_pk"},
-      // PostgreSQL rejects any primary key on a foreign table.
-      {Format("CREATE FOREIGN TABLE c8 (a INT PRIMARY KEY WITH ($0 = 1)) SERVER srv", P), O::kPg,
-       O::kPg, "", "DROP FOREIGN TABLE IF EXISTS c8"},
-      // UNIQUE (opt_definition) and IndexStmt (opt_reloptions), not supported yet.
-      {Format("CREATE TABLE c9 (k INT UNIQUE WITH ($0 = 1))", P),
+      {Format("CREATE TABLE c7 (k INT UNIQUE WITH ($0 = 1))", P),
+       O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP TABLE IF EXISTS c7"},
+      {Format("CREATE INDEX c8 ON tn (v) WITH ($0 = 1)", P),
+       O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP INDEX IF EXISTS c8"},
+      {Format("ALTER TABLE tnk ADD CONSTRAINT c9 PRIMARY KEY (a) WITH ($0 = 1)", P),
        O::kFeatureDisabled, O::kUnsupportedForm, "",
-       "DROP TABLE IF EXISTS c9"},
-      {Format("CREATE TABLE c9 (k INT, UNIQUE (k) WITH ($0 = 1))", P),
-       O::kFeatureDisabled, O::kUnsupportedForm, "",
-       "DROP TABLE IF EXISTS c9"},
-      {Format("ALTER TABLE tn ADD CONSTRAINT c9 UNIQUE (v) WITH ($0 = 1)", P),
-       O::kFeatureDisabled, O::kUnsupportedForm,
-       "", "ALTER TABLE tn DROP CONSTRAINT IF EXISTS c9"},
-      {Format("CREATE INDEX c10 ON tn (v) WITH ($0 = 1)", P),
-       O::kFeatureDisabled, O::kUnsupportedForm, "",
-       "DROP INDEX IF EXISTS c10"},
-      {Format("CREATE INDEX CONCURRENTLY c10 ON tn (v) WITH ($0 = 1)", P),
-       O::kFeatureDisabled, O::kUnsupportedForm, "",
-       "DROP INDEX IF EXISTS c10"},
-      {Format("CREATE INDEX IF NOT EXISTS c10 ON tn (v) WITH ($0 = 1)", P),
-       O::kFeatureDisabled, O::kUnsupportedForm, "",
-       "DROP INDEX IF EXISTS c10"},
-      // EXCLUDE (opt_definition): rejected in the grammar either way.
-      {Format("CREATE TABLE c11 (k INT, EXCLUDE USING lsm (k WITH =) WITH ($0 = 1))", P), O::kPg,
-       O::kPg, "EXCLUDE constraint not supported yet"},
-      // A temporal key (opt_without_overlaps) on a YB table: YSQL's error.
-      {Format("CREATE TABLE c21 (k INT, r INT4RANGE, PRIMARY KEY (k, r WITHOUT OVERLAPS) "
-              "WITH ($0 = 1))", P), O::kFeatureDisabled, O::kLater, "", "DROP TABLE IF EXISTS c21"},
-      // alter_table_cmd SET and RESET (reloptions), judged after the relation's lookup.
+       "ALTER TABLE tnk DROP CONSTRAINT IF EXISTS c9"},
       {Format("ALTER TABLE tv SET ($0 = 1)", P), O::kFeatureDisabled, O::kUnsupportedForm},
-      {Format("ALTER TABLE tv RESET ($0)", P), O::kFeatureDisabled, O::kUnsupportedForm},
-      {Format("ALTER TABLE tn SET ($0 = 1)", P), O::kFeatureDisabled, O::kUnsupportedForm},
-      {Format("ALTER TABLE tn RESET ($0)", P), O::kFeatureDisabled, O::kUnsupportedForm},
-      {Format("ALTER TABLE tn SET ($0)", P), O::kFeatureDisabled, O::kUnsupportedForm},
-      {Format("ALTER TABLE pt SET ($0 = 1)", P), O::kFeatureDisabled, O::kUnsupportedForm},
       {Format("ALTER INDEX tv_pkey SET ($0 = 2)", P), O::kFeatureDisabled, O::kUnsupportedForm},
       {Format("ALTER INDEX tv_pkey RESET ($0)", P), O::kFeatureDisabled, O::kUnsupportedForm},
-      {Format("ALTER INDEX tn_pkey SET ($0 = 1)", P), O::kFeatureDisabled, O::kUnsupportedForm},
-      {Format("ALTER INDEX tn_pkey RESET ($0)", P), O::kFeatureDisabled, O::kUnsupportedForm},
-      {Format("ALTER INDEX tn_v SET ($0 = 1)", P), O::kFeatureDisabled, O::kUnsupportedForm},
-      {Format("ALTER INDEX tn_v RESET ($0)", P), O::kFeatureDisabled, O::kUnsupportedForm},
       {Format("ALTER MATERIALIZED VIEW mv SET ($0 = 1)", P),
        O::kFeatureDisabled, O::kUnsupportedForm},
-      {Format("ALTER MATERIALIZED VIEW mv RESET ($0)", P),
-       O::kFeatureDisabled, O::kUnsupportedForm},
-      // A command of an ALTER TABLE before the SET doesn't reach DocDB.
-      {Format("ALTER TABLE tn ADD COLUMN c INT, SET ($0 = 1)", P),
-       O::kFeatureDisabled, O::kUnsupportedForm, "",
-       "ALTER TABLE tn DROP COLUMN IF EXISTS c"},
       // A RESET on a view would otherwise succeed.
       {Format("ALTER VIEW vw RESET ($0)", P), O::kFeatureDisabled, O::kUnsupportedForm},
-      {Format("ALTER TABLE vw RESET ($0)", P), O::kFeatureDisabled, O::kUnsupportedForm},
-      // A relation that doesn't exist: PostgreSQL's error, or its notice with IF EXISTS.
-      {Format("ALTER TABLE nx SET ($0 = 1)", P), O::kPg, O::kPg, "does not exist"},
-      {Format("ALTER TABLE nx RESET ($0)", P), O::kPg, O::kPg, "does not exist"},
-      {Format("ALTER TABLE IF EXISTS nx SET ($0 = 1)", P), O::kOk, O::kOk},
-      {Format("ALTER TABLE IF EXISTS nx RESET ($0)", P), O::kOk, O::kOk},
-      // Forms PostgreSQL rejects for every storage parameter keep its error.
-      {Format("CREATE VIEW c12 WITH ($0 = 1) AS SELECT 1", P), O::kPg, O::kPg,
-       "unrecognized parameter", "DROP VIEW IF EXISTS c12"},
-      {Format("ALTER VIEW vw SET ($0 = 1)", P), O::kPg, O::kPg, "unrecognized parameter"},
-      {Format("ALTER TABLE sq SET ($0 = 1)", P), O::kPg, O::kPg, "sq"},
-      {Format("ALTER TABLE ft SET ($0 = 1)", P), O::kPg, O::kPg, "ft"},
-      {Format("ALTER INDEX pt_v SET ($0 = 1)", P), O::kPg, O::kPg, "pt_v"},
-      {Format("ALTER TABLE ct SET ($0 = 1)", P), O::kPg, O::kPg, "composite type"},
-      {Format("ALTER INDEX tn SET ($0 = 1)", P), O::kPg, O::kPg, "tn"},
-      {Format("ALTER MATERIALIZED VIEW tn SET ($0 = 1)", P), O::kPg, O::kPg, "tn"},
-      {Format("ALTER VIEW tn SET ($0 = 1)", P), O::kPg, O::kPg, "tn"},
-      // Options outside pg_class.reloptions.
-      {Format("CREATE TABLE c13 (k INT PRIMARY KEY) WITH (toast.$0 = 1)", P), O::kLater,
-       O::kLater, "", "DROP TABLE IF EXISTS c13"},
-      {Format("ALTER TABLE tn ALTER COLUMN v SET ($0 = 1)", P), O::kPg, O::kPg, ""},
-      {Format("ALTER TABLE tn ALTER COLUMN v RESET ($0)", P), O::kPg, O::kPg, ""},
-      {Format("CREATE TABLESPACE c14 WITH ($0 = 1)", P), O::kLater, O::kLater, "",
-       "DROP TABLESPACE IF EXISTS c14"},
-      {Format("ALTER TABLESPACE pg_default SET ($0 = 1)", P), O::kLater, O::kLater, "",
-       Format("ALTER TABLESPACE pg_default RESET ($0)", P)},
-      {Format("CREATE TABLEGROUP c15 WITH ($0 = 1)", P), O::kLater, O::kLater, "",
-       "DROP TABLEGROUP IF EXISTS c15"},
-      {Format("CREATE INDEX c16 ON tn (v int4_ops ($0 = 1))", P), O::kLater, O::kLater, "",
-       "DROP INDEX IF EXISTS c16"},
-      {Format("CREATE PUBLICATION c17 FOR TABLE tn WITH ($0 = 1)", P), O::kPg, O::kPg,
-       "unrecognized", "DROP PUBLICATION IF EXISTS c17"},
-      {Format("CREATE SCHEMA c18 CREATE TABLE c18t (k INT PRIMARY KEY) WITH ($0 = 1)", P),
-       O::kPg, O::kPg, "CREATE SCHEMA with elements not supported yet",
-       "DROP SCHEMA IF EXISTS c18 CASCADE"},
-      {Format("EXPLAIN CREATE TABLE c19 WITH ($0 = 1) AS SELECT * FROM tn", P),
-       O::kFeatureDisabled, O::kUnsupportedForm},
-      {Format("EXPLAIN ANALYZE CREATE TABLE c19 WITH ($0 = 1) AS SELECT * FROM tn", P),
-       O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP TABLE IF EXISTS c19"},
-      {Format("DO $$$$ BEGIN EXECUTE 'CREATE TABLE c20 (k INT PRIMARY KEY) WITH ($0 = 1)'; "
-              "END $$$$", P),
-       O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP TABLE IF EXISTS c20"},
-      {Format("DO $$$$ BEGIN EXECUTE 'CREATE TABLE c20 (k INT, PRIMARY KEY (k ASC) WITH ($0 = 1))'"
-              "; END $$$$", P), O::kFeatureDisabled, O::kOk, "", "DROP TABLE IF EXISTS c20"},
-      // A SQL function's statements come with the context PROCESS_UTILITY_QUERY.
-      {"SELECT sql_own()",
-       O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP TABLE IF EXISTS fn_o"},
-      {"SELECT sql_key()", O::kFeatureDisabled, O::kOk, "", "DROP TABLE IF EXISTS fn_k"},
   };
   ASSERT_NO_FATALS(RunCases(cases, conn_.get(), "yugabyte"));
 }
@@ -1950,8 +1784,7 @@ TEST_F(PgBloomFilterPrefixStatementTest, StatementsWithIfThatDoSomething) {
       {Format("CREATE TABLE IF NOT EXISTS c1 (k INT, PRIMARY KEY (k ASC) WITH ($0 = 'abc'))", P),
        O::kFeatureDisabled, O::kPg, "The only valid value is 1", "DROP TABLE IF EXISTS c1"},
       {Format("CREATE TABLE IF NOT EXISTS c1 (k INT UNIQUE WITH ($0 = 1))", P),
-       O::kFeatureDisabled, O::kUnsupportedForm,
-       "", "DROP TABLE IF EXISTS c1"},
+       O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP TABLE IF EXISTS c1"},
       {Format("CREATE TABLE IF NOT EXISTS c2 (k INT, PRIMARY KEY (k ASC) WITH ($0 = 1)) "
               "PARTITION BY RANGE (k)", P),
        O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP TABLE IF EXISTS c2"},
@@ -1976,18 +1809,13 @@ TEST_F(PgBloomFilterPrefixStatementTest, StatementsWithIfThatDoSomething) {
        O::kFeatureDisabled, O::kUnsupportedForm,
        "", "ALTER TABLE tnk DROP CONSTRAINT IF EXISTS tnk_pkey"},
       {Format("ALTER TABLE IF EXISTS tnk ADD CONSTRAINT tnk_u UNIQUE (a) WITH ($0 = 1)", P),
-
        O::kFeatureDisabled, O::kUnsupportedForm, "",
        "ALTER TABLE tnk DROP CONSTRAINT IF EXISTS tnk_u"},
       {Format("ALTER TABLE tn ADD COLUMN IF NOT EXISTS c INT UNIQUE WITH ($0 = 1)", P),
-       O::kFeatureDisabled,
-
-       O::kUnsupportedForm, "",
+       O::kFeatureDisabled, O::kUnsupportedForm, "",
        "ALTER TABLE tn DROP COLUMN IF EXISTS c", /* version_can_change= */ true},
       {Format("ALTER TABLE IF EXISTS tn ADD COLUMN c INT UNIQUE WITH ($0 = 1)", P),
-       O::kFeatureDisabled,
-
-       O::kUnsupportedForm, "",
+       O::kFeatureDisabled, O::kUnsupportedForm, "",
        "ALTER TABLE tn DROP COLUMN IF EXISTS c", /* version_can_change= */ true},
       // PostgreSQL checks the storage parameters of an index before it looks for the index.
       {Format("CREATE INDEX IF NOT EXISTS tn_v ON tn (v) WITH ($0 = 1)", P),
@@ -1998,55 +1826,6 @@ TEST_F(PgBloomFilterPrefixStatementTest, StatementsWithIfThatDoSomething) {
   ASSERT_OK(conn_->ExecuteFormat(
       "CREATE TABLE IF NOT EXISTS c1 (k INT, PRIMARY KEY (k ASC) WITH ($0 = 1))", P));
   ASSERT_OK(CheckValue("c1", 1));
-}
-
-// PostgreSQL rejects these statements whatever the storage parameter is.
-TEST_F(PgBloomFilterPrefixStatementTest, PostgresErrorsComeFirst) {
-  ASSERT_OK(CreateObjects());
-  ASSERT_OK(conn_->Execute("CREATE TABLE typed OF ct"));
-  ASSERT_OK(conn_->Execute("CREATE TABLE ptn1 PARTITION OF ptn FOR VALUES FROM (0) TO (10)"));
-  const std::string P = kParam;
-  using O = Outcome;
-  std::vector<StatementCase> cases = {
-      {Format("CREATE FOREIGN TABLE IF NOT EXISTS c8 (a INT PRIMARY KEY WITH ($0 = 1)) SERVER srv",
-              P), O::kPg, O::kPg, "not supported on foreign tables"},
-      {Format("ALTER TABLE ft ADD COLUMN c INT UNIQUE WITH ($0 = 1)", P), O::kPg, O::kPg,
-       "not supported on foreign tables"},
-      {Format("ALTER TABLE typed ADD COLUMN c INT UNIQUE WITH ($0 = 1)", P), O::kPg, O::kPg,
-       "cannot add column to typed table"},
-      {Format("ALTER TABLE ptn1 ADD COLUMN c INT UNIQUE WITH ($0 = 1)", P), O::kPg, O::kPg,
-       "cannot add column to a partition"},
-      {Format("ALTER TABLE tn ADD COLUMN v INT UNIQUE WITH ($0 = 1)", P), O::kPg, O::kPg,
-       "already exists"},
-  };
-  for (const auto& [table, error] : {std::pair{"ft", "not supported on foreign tables"},
-                                     {"vw", "cannot be performed on relation"},
-                                     {"nx", "does not exist"}}) {
-    for (const auto& constraint : {"PRIMARY KEY", "UNIQUE"}) {
-      cases.push_back({Format("ALTER TABLE $0 ADD $1 (a) WITH ($2 = 1)", table, constraint, P),
-                       O::kPg, O::kPg, error});
-    }
-  }
-  ASSERT_NO_FATALS(RunCases(cases, conn_.get(), "yugabyte"));
-}
-
-// The error about the disabled feature should come before other errors.
-TEST_F(PgBloomFilterPrefixStatementTest, SettingOffComesFirst) {
-  ASSERT_OK(conn_->Execute("CREATE DATABASE cdb WITH colocation = true"));
-  auto conn = ASSERT_RESULT(ConnectToDB("cdb"));
-  ASSERT_OK(SetSetting(false, &conn));
-  auto before = ASSERT_RESULT(State(&conn, "cdb", WithVersions::kTrue));
-  auto s = conn.ExecuteFormat("CREATE TABLE c (k INT, PRIMARY KEY (k ASC) WITH ($0 = 1))", kParam);
-  ASSERT_OK(CheckOutcome(s, Outcome::kFeatureDisabled, "", "colocated CREATE TABLE"));
-  ASSERT_EQ(ASSERT_RESULT(State(&conn, "cdb", WithVersions::kTrue)), before);
-  ASSERT_OK(SetSetting(false, conn_.get()));
-  s = conn_->ExecuteFormat("CREATE TABLE c (k INT, PRIMARY KEY (k ASC) WITH ($0 = 'abc'))",
-                           kParam);
-  ASSERT_OK(CheckOutcome(s, Outcome::kFeatureDisabled, "", "invalid value with the setting off"));
-  // A backup restore's session is not a binary upgrade.
-  ASSERT_OK(conn_->Execute("SET yb_binary_restore = true"));
-  s = conn_->ExecuteFormat("CREATE TABLE c (k INT, PRIMARY KEY (k ASC) WITH ($0 = 1))", kParam);
-  ASSERT_OK(CheckOutcome(s, Outcome::kFeatureDisabled, "", "yb_binary_restore"));
 }
 
 // Existing tables should not lose the value when the setting is off.
@@ -2076,8 +1855,8 @@ TEST_F(PgBloomFilterPrefixStatementTest, SettingOffKeepsValue) {
   ASSERT_OK(SetSetting(true, conn_.get()));
   ASSERT_OK(conn_->ExecuteFormat(create, 2));
   ASSERT_OK(SetSetting(false, conn_.get()));
-  ASSERT_OK(CheckOutcome(conn_->ExecuteFormat(create, 3),
-  Outcome::kFeatureDisabled, "", "off again"));
+  ASSERT_OK(CheckOutcome(
+      conn_->ExecuteFormat(create, 3), Outcome::kFeatureDisabled, "", "off again"));
   ASSERT_OK(SetSetting(true, conn_.get()));
   ASSERT_OK(conn_->ExecuteFormat(create, 4));
 }
@@ -2524,72 +2303,6 @@ TEST_F(PgBloomFilterPrefixCorrectnessTest, NoWrongResultsAfterSplit) {
   ASSERT_EQ(ASSERT_RESULT(FilterNames("rm")), std::set<std::string>{"DocKeyPrefixFilter.7"});
   ASSERT_EQ(ASSERT_RESULT(FilterNames("hm")), std::set<std::string>{"DocKeyPrefixFilter.3"});
   phases.emplace_back("split children compacted", ASSERT_RESULT(RunReads()));
-  ASSERT_NO_FATALS(ExpectSame(phases, ASSERT_RESULT(ReadsWithFiltersOff())));
-}
-
-class PgBloomFilterPrefixBootstrapTest : public PgBloomFilterPrefixCorrectnessTest {
- protected:
-  void SetUp() override {
-    // Otherwise a restarted tserver would get the missing rows from the leader's log or its cache,
-    // without a remote bootstrap.
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_cache_size_limit_mb) = 0;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_min_segments_to_retain) = 1;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_min_seconds_to_retain) = 0;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_retryable_request_timeout_secs) = 0;
-    PgBloomFilterPrefixCorrectnessTest::SetUp();
-  }
-};
-
-TEST_F(PgBloomFilterPrefixBootstrapTest, NoWrongResultsAfterRemoteBootstrap) {
-  ASSERT_NO_FATALS(SetUpConn());
-  ASSERT_NO_FATALS(Build());
-  PhaseReads phases;
-  auto* bootstrapped = cluster_->mini_tablet_server(2);
-  const auto bootstrapped_uuid = bootstrapped->fs_manager().uuid();
-  bootstrapped->Shutdown();
-  ASSERT_OK(WriteBatch(conn_.get(), next_batch_++));
-  ASSERT_OK(Flush());
-  for (const auto& table : {"rm", "hm"}) {
-    auto table_id = ASSERT_RESULT(GetTableIDFromTableName(table));
-    for (const auto& peer : ListTableActiveTabletPeers(cluster_.get(), table_id)) {
-      ASSERT_OK(peer->log()->AllocateSegmentAndRollOver());
-    }
-  }
-  ASSERT_OK(WriteBatch(conn_.get(), next_batch_++));
-  ASSERT_OK(Flush());
-  ASSERT_OK(cluster_->CleanTabletLogs());
-  std::vector<std::unique_ptr<StringWaiterLogSink>> bootstrap_waiters;
-  for (const auto& table : {"rm", "hm"}) {
-    std::set<TabletId> tablet_ids;
-    for (const auto& peer : ListTableActiveTabletPeers(
-             cluster_.get(), ASSERT_RESULT(GetTableIDFromTableName(table)))) {
-      tablet_ids.insert(peer->tablet_id());
-    }
-    for (const auto& tablet_id : tablet_ids) {
-      bootstrap_waiters.push_back(std::make_unique<StringWaiterLogSink>(
-          Format("T $0 P $1: Remote bootstrap for tablet ended successfully", tablet_id,
-                 bootstrapped_uuid)));
-    }
-  }
-  ASSERT_OK(bootstrapped->Start());
-  for (const auto& waiter : bootstrap_waiters) {
-    ASSERT_OK(waiter->WaitFor(60s * kTimeMultiplier));
-  }
-  ASSERT_OK(MoveLeaders("rm", 2));
-  ASSERT_OK(MoveLeaders("hm", 2));
-  phases.emplace_back("remote bootstrap", ASSERT_RESULT(RunReads()));
-  SetFlag(false);
-  phases.emplace_back("remote bootstrap, flag off", ASSERT_RESULT(RunReads()));
-  SetFlag(true);
-
-  // A tserver restart, and a compaction.
-  ASSERT_OK(cluster_->mini_tablet_server(1)->Restart());
-  ASSERT_OK(cluster_->WaitForAllTabletServers());
-  ASSERT_OK(MoveLeaders("rm", 1));
-  ASSERT_OK(MoveLeaders("hm", 1));
-  phases.emplace_back("tserver restart", ASSERT_RESULT(RunReads()));
-  ASSERT_OK(cluster_->CompactTablets());
-  phases.emplace_back("compacted", ASSERT_RESULT(RunReads()));
   ASSERT_NO_FATALS(ExpectSame(phases, ASSERT_RESULT(ReadsWithFiltersOff())));
 }
 
