@@ -3897,13 +3897,17 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     getRunnableTask().addSubTaskGroup(subTaskGroup);
   }
 
-  /** Unregisters the universe from its Perf Advisor collector. */
-  protected void createPaUnregistrationTasks(UUID universeUuid) {
+  /**
+   * Unregisters the universe from its Perf Advisor collector, or with {@code
+   * keepForAdvancedMetrics} switches its collection OFF where PA metrics are on.
+   */
+  protected void createPaUnregistrationTasks(UUID universeUuid, boolean keepForAdvancedMetrics) {
     SubTaskGroup subTaskGroup =
         createSubTaskGroup("UnregisterUniverseFromPaCollector", SubTaskGroupType.ConfigureUniverse);
     UnregisterUniverseFromPaCollector.Params subtaskParams =
         new UnregisterUniverseFromPaCollector.Params();
     subtaskParams.setUniverseUUID(universeUuid);
+    subtaskParams.keepForAdvancedMetrics = keepForAdvancedMetrics;
     UnregisterUniverseFromPaCollector task = createTask(UnregisterUniverseFromPaCollector.class);
     task.initialize(subtaskParams);
     task.setUserTaskUUID(getUserTaskUUID());

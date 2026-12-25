@@ -3,13 +3,13 @@ import { RelocationRow } from '@app/redesign/features-v2/onboarding/universe-rev
 import { WhereThingsMovedTip } from '@app/redesign/features-v2/onboarding/universe-revamp/tips/WhereThingsMovedTip';
 
 const METRICS_AND_QUERIES_ROWS: RelocationRow[] = [
-  { thenKey: 'metrics', nowPathKey: 'nowClassicMetrics' },
+  { thenKey: 'metrics', nowPathKey: 'nowMetrics' },
   { thenKey: 'queries', nowPathKey: 'nowQueries' }
 ];
 
 const CLUSTER_LOAD_ROWS: RelocationRow[] = [
   { thenKey: 'performanceClusterLoad', nowPathKey: 'nowClusterLoad' },
-  { thenKey: 'performanceMetrics', nowPathKey: 'nowAdvancedMetrics' }
+  { thenKey: 'performanceMetrics', nowPathKey: 'nowMetrics' }
 ];
 
 const DATABASES_ROW: RelocationRow = {

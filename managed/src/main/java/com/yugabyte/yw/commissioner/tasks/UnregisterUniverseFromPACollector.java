@@ -39,7 +39,7 @@ public class UnregisterUniverseFromPACollector extends UniverseTaskBase {
     try {
       lockAndFreezeUniverseForUpdate(-1, null);
 
-      createPaUnregistrationTasks(taskParams().getUniverseUUID());
+      createPaUnregistrationTasks(taskParams().getUniverseUUID(), true);
 
       // Rendered after the registration is gone, so the nodes' collectors drop the Aeon pipeline. A
       // K8s universe's pods drop it in KubernetesUnregisterUniverseFromPACollector instead.

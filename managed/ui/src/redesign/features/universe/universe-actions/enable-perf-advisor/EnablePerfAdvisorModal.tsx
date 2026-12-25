@@ -17,6 +17,7 @@ import { Universe } from '../../universe-form/utils/dto';
 import { PerfAdvisorModalIntention } from '../../../../../redesign/helpers/constants';
 import { fetchUniverseInfo, fetchUniverseInfoResponse } from '../../../../../actions/universe';
 import { showTaskInDrawer } from '../../../../../actions/tasks';
+import { fetchTaskProgress } from '../../../../../actions/xClusterReplication';
 import { createErrorMessage, transitToUniverse } from '../../universe-form/utils/helpers';
 import { useIsTaskNewUIEnabled } from '../../../tasks/TaskUtils';
 
@@ -41,6 +42,25 @@ interface EnablePerfAdvisorModalProps {
   isEmbeddedPAEnabled: boolean;
   isPaOnlineModeEnabled?: boolean;
 }
+
+const TASK_POLL_INTERVAL_MS = 1000;
+const TASK_POLL_LIMIT = 300;
+// TaskInfo.State values a task stays in once it has ended.
+const TASK_END_STATES = ['Success', 'Failure', 'Aborted'];
+
+const waitForTaskEnd = async (taskUUID: string) => {
+  for (let attempt = 0; attempt < TASK_POLL_LIMIT; attempt++) {
+    try {
+      const { status } = (await fetchTaskProgress(taskUUID)).data;
+      if (TASK_END_STATES.includes(status)) {
+        return;
+      }
+    } catch {
+      // Polled again below.
+    }
+    await new Promise((resolve) => setTimeout(resolve, TASK_POLL_INTERVAL_MS));
+  }
+};
 
 export const EnablePerfAdvisorModal = ({
   universeData,
@@ -116,19 +136,25 @@ export const EnablePerfAdvisorModal = ({
     (isPaOnlineModeEnabled && destinations.length > 0) ||
     (isEdit && currentMode === PaRegistrationMode.ONLINE);
 
-  const handleTaskSuccess = (resp: any) => {
-    setTimeout(() => {
-      dispatch(fetchUniverseInfo(universeData.universeUUID) as any).then((response: any) => {
-        dispatch(fetchUniverseInfoResponse(response.payload));
-      });
-    }, 2000);
+  const refreshUniverse = () => {
+    dispatch(fetchUniverseInfo(universeData.universeUUID) as any).then((response: any) => {
+      dispatch(fetchUniverseInfoResponse(response.payload));
+    });
     queryClient.invalidateQueries(QUERY_KEY.fetchUniverseRegistrationDetails);
-    if (resp?.taskUUID) {
-      if (isNewTaskUIEnabled) {
-        dispatch(showTaskInDrawer(resp.taskUUID));
-      } else {
-        transitToUniverse(universeData.universeUUID);
-      }
+  };
+
+  const handleTaskSuccess = (resp: any) => {
+    // Re-read the universe once the task ends: read while it runs, the actions menu keeps the old
+    // registration, greyed out, until a reload.
+    if (!resp?.taskUUID) {
+      refreshUniverse();
+      return;
+    }
+    void waitForTaskEnd(resp.taskUUID).then(refreshUniverse);
+    if (isNewTaskUIEnabled) {
+      dispatch(showTaskInDrawer(resp.taskUUID));
+    } else {
+      transitToUniverse(universeData.universeUUID);
     }
   };
 

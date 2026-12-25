@@ -2552,6 +2552,17 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           "Skip memory availability validation when enabling Performance Advisor Collection",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> paAdvancedMetricsEnabled =
+      new ConfKeyInfo<>(
+          "yb.pa.advanced_metrics.enabled",
+          ScopeType.GLOBAL,
+          "Perf Advisor metrics for every universe",
+          "When enabled, the universe Monitoring tab shows Perf Advisor's metrics view instead of"
+              + " YBA's wherever the embedded PA Collector is enabled. Every non-paused universe"
+              + " not registered with Perf Advisor is registered with collection off, so no"
+              + " troubleshooting data is collected for it.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Boolean> paEmbeddedUiReverseProxyEnabled =
       new ConfKeyInfo<>(
           "yb.pa.embedded_ui.reverse_proxy.enabled",

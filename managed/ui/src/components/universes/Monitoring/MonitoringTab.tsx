@@ -63,6 +63,8 @@ interface MonitoringTabProps {
   timezone: string;
   showClassicMetrics: boolean;
   showQueries: boolean;
+  // Perf Advisor's metrics view replaces Classic; the two are never shown together.
+  showAdvancedMetrics: boolean;
   showClusterLoad: boolean;
   showDatabases: boolean;
   registrationMode?: PaRegistrationMode;
@@ -76,6 +78,7 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
   timezone,
   showClassicMetrics,
   showQueries,
+  showAdvancedMetrics,
   showClusterLoad,
   showDatabases,
   registrationMode,
@@ -116,28 +119,42 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
 
   const settledPerfAdvisor = useRef<{
     universeUuid: string;
+    showAdvancedMetrics: boolean;
     showClusterLoad: boolean;
     showDatabases: boolean;
     registrationMode?: PaRegistrationMode;
   } | null>(null);
   if (!isPerfAdvisorPending) {
-    settledPerfAdvisor.current = { universeUuid, showClusterLoad, showDatabases, registrationMode };
+    settledPerfAdvisor.current = {
+      universeUuid,
+      showAdvancedMetrics,
+      showClusterLoad,
+      showDatabases,
+      registrationMode
+    };
   }
   const settled =
     settledPerfAdvisor.current?.universeUuid === universeUuid ? settledPerfAdvisor.current : null;
   const isPaPending = isPerfAdvisorPending && !settled;
   const useSettled = isPerfAdvisorPending && !!settled;
+  const showPaAdvancedMetrics = useSettled ? settled.showAdvancedMetrics : showAdvancedMetrics;
   const showPaClusterLoad = useSettled ? settled.showClusterLoad : showClusterLoad;
   const showPaDatabases =
     (useSettled ? settled.showDatabases : showDatabases) && !!showDatabasesView;
   const paRegistrationMode = useSettled ? settled.registrationMode : registrationMode;
 
-  const metricsSubTabs: MetricsSubTab[] = [
-    ...(showClassicMetrics ? [MetricsSubTab.CLASSIC] : []),
-    ...(showPaClusterLoad ? [MetricsSubTab.ADVANCED] : [])
-  ];
+  // Empty while Perf Advisor's state loads, since either view may be the one shown.
+  const metricsSubTabs: MetricsSubTab[] = isPaPending
+    ? []
+    : showPaAdvancedMetrics
+      ? [MetricsSubTab.ADVANCED]
+      : showClassicMetrics
+        ? [MetricsSubTab.CLASSIC]
+        : [];
   const items: MonitoringItem[] = [
-    ...(metricsSubTabs.length ? [MonitoringItem.METRICS] : []),
+    ...(metricsSubTabs.length || (showClassicMetrics && isPaPending)
+      ? [MonitoringItem.METRICS]
+      : []),
     ...(showQueries ? [MonitoringItem.QUERIES] : []),
     ...(showPaClusterLoad ? [MonitoringItem.CLUSTER_LOAD] : []),
     ...(showPaDatabases ? [MonitoringItem.DATABASES] : [])
@@ -183,10 +200,6 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
     }
   };
 
-  const handleMetricsSubTabChange = (_event: unknown, target: MetricsSubTab) => {
-    router.push(getMonitoringItemPath(universeUuid, MonitoringItem.METRICS, target));
-  };
-
   const newTag = (
     <YBTag variant="light" size="small" color="gradient" customSx={{ marginLeft: '8px' }}>
       {t('new')}
@@ -199,6 +212,7 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
       timezone={timezone}
       appName={AppName.YBA}
       registrationMode={paRegistrationMode}
+      isAdvancedMetrics={metricsSubTab === MetricsSubTab.ADVANCED}
     />
   );
 
@@ -207,13 +221,14 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
       return <YBLoading />;
     }
     if (item === MonitoringItem.METRICS) {
-      return metricsSubTab === MetricsSubTab.CLASSIC ? (
-        <MetricsContainerWidthContext.Provider value={metricsContainerWidth}>
-          {classicMetrics}
-        </MetricsContainerWidthContext.Provider>
-      ) : (
-        perfAdvisorView
-      );
+      if (metricsSubTab === MetricsSubTab.CLASSIC) {
+        return (
+          <MetricsContainerWidthContext.Provider value={metricsContainerWidth}>
+            {classicMetrics}
+          </MetricsContainerWidthContext.Provider>
+        );
+      }
+      return perfAdvisorView;
     }
     if (item === MonitoringItem.QUERIES) {
       return queries;
@@ -256,7 +271,7 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
               endIcon={
                 !isNavCollapsed &&
                 (PERF_ADVISOR_ITEMS.includes(target) ||
-                  (target === MonitoringItem.METRICS && showPaClusterLoad))
+                  (target === MonitoringItem.METRICS && showPaAdvancedMetrics))
                   ? newTag
                   : undefined
               }
@@ -268,24 +283,6 @@ const MonitoringTabComponent: FC<MonitoringTabProps & WithRouterProps> = ({
       </Box>
 
       <Box ref={contentRef} sx={{ flex: 1, minWidth: 0, ml: 2, pt: 2 }}>
-        {isShown && item === MonitoringItem.METRICS && metricsSubTabs.length > 1 && (
-          <Box mb={2}>
-            <YBTabs value={metricsSubTab} onChange={handleMetricsSubTabChange} sx={{ pl: 0 }}>
-              <YBTab
-                value={MetricsSubTab.CLASSIC}
-                label={t('classicMetrics')}
-                data-testid="MonitoringTab-metrics-classic"
-              />
-              <YBTab
-                value={MetricsSubTab.ADVANCED}
-                label={t('advancedMetrics')}
-                endIcon={newTag}
-                data-testid="MonitoringTab-metrics-advanced"
-              />
-            </YBTabs>
-          </Box>
-        )}
-
         <Box
           key={`${item}/${metricsSubTab}/${remountKey}`}
           sx={item === MonitoringItem.DATABASES ? { pt: 1.5 } : undefined}

@@ -12,9 +12,11 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static play.inject.Bindings.bind;
@@ -200,6 +202,30 @@ public class KubernetesAeonPipelineTest extends KubernetesUpgradeTaskTest {
     Universe universe = universe();
     assertNull(universe.getUniverseDetails().getAeonIngestKeyId());
     assertNull(universe.getUniverseDetails().getPaMetricsScrapeIntervalSec());
+  }
+
+  @Test
+  public void disablingWithPaMetricsOnSwitchesCollectionOffAndDropsTheAeonPipeline()
+      throws Exception {
+    collector.setEmbedded(true);
+    registered(currentKey);
+    KubernetesUnregisterUniverseFromPACollector.Params params =
+        new KubernetesUnregisterUniverseFromPACollector.Params();
+    params.customerUuid = defaultCustomer.getUuid();
+    params.paCollectorUuid = collector.getUuid();
+
+    TaskInfo taskInfo =
+        submitTask(params, TaskType.KubernetesUnregisterUniverseFromPACollector, commissioner);
+
+    assertEquals(failure(taskInfo), Success, taskInfo.getTaskState());
+    verify(perfAdvisorService)
+        .putUniverse(eq(collector), any(), eq(PaRegistrationMode.OFF), isNull());
+    verify(perfAdvisorService, never()).deleteUniverse(any(), any(Universe.class));
+    assertThat(lastHelmOverrides(), not(containsString("aeon")));
+    Universe universe = universe();
+    assertEquals(collector.getUuid(), universe.getUniverseDetails().getPaCollectorUuid());
+    assertNull(universe.getUniverseDetails().getAeonIntegrationUuid());
+    assertNull(universe.getUniverseDetails().getAeonIngestKeyId());
   }
 
   // The key reaches the pods through the Secret's file; a new interval waits for their restart.
