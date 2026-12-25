@@ -122,9 +122,13 @@ class DocDbAwarePrefixFilterPolicy : public DocDbAwareFilterPolicyBase {
 
   const KeyTransformer* GetKeyTransformer() const override;
 
+  // Also has a bit for the number of key columns, see MaxKeyColumnsForFilters().
   uint64_t GroupMask() const override {
-    return BloomFilterPolicyGroups(BloomFilterPolicyGroup::kPrefixColumns).ToUIntPtr();
+    return BloomFilterPolicyGroups(BloomFilterPolicyGroup::kPrefixColumns).ToUIntPtr() |
+           (1ULL << (kKeyColumnsShift + num_key_columns_));
   }
+
+  static constexpr size_t kKeyColumnsShift = 8;
 
   size_t num_key_columns() const { return num_key_columns_; }
 
@@ -132,6 +136,12 @@ class DocDbAwarePrefixFilterPolicy : public DocDbAwareFilterPolicyBase {
   const size_t num_key_columns_;
   const std::string name_;
 };
+
+// filter_group_masks - GroupMask() of the bloom filters of some SST files.
+// Returns the largest number of leading key columns, up to max_key_columns, that one of these bloom
+// filters covers. Returns 0 if each of them covers more, or there is none.
+size_t MaxKeyColumnsForFilters(
+    uint64_t filter_group_masks, size_t max_key_columns, size_t up_to_v3_key_columns);
 
 // Returns the number of leading key columns in the bloom filter of new SST files. Returns nullopt
 // if the table should use the default bloom filter, also when its value is out of range.

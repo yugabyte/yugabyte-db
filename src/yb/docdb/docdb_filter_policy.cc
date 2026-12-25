@@ -175,6 +175,21 @@ DocDbAwarePrefixFilterPolicy::GetKeyTransformer() const {
   return &DocKeyPrefixExtractor::GetInstance(num_key_columns_);
 }
 
+size_t MaxKeyColumnsForFilters(
+    uint64_t filter_group_masks, size_t max_key_columns, size_t up_to_v3_key_columns) {
+  size_t result = 0;
+  if ((filter_group_masks & BloomFilterPolicyGroups(BloomFilterPolicyGroup::kUpToV3).ToUIntPtr()) &&
+      up_to_v3_key_columns <= max_key_columns) {
+    result = up_to_v3_key_columns;
+  }
+  for (size_t k = std::min(max_key_columns, kMaxDocKeyPrefixFilterColumns); k > result; --k) {
+    if (filter_group_masks & (1ULL << (DocDbAwarePrefixFilterPolicy::kKeyColumnsShift + k))) {
+      return k;
+    }
+  }
+  return result;
+}
+
 std::optional<size_t> PrefixFilterColumns(
     TableType table_type, Colocated colocated, const Schema& schema) {
   if (table_type != TableType::PGSQL_TABLE_TYPE || colocated || schema.has_cotable_id()) {
