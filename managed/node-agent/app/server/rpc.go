@@ -450,6 +450,17 @@ func (server *RPCServer) SubmitTask(
 		res.TaskId = taskID
 		return res, nil
 	}
+	refreshLogPurgeInput := req.GetRefreshLogPurgeInput()
+	if refreshLogPurgeInput != nil {
+		refreshLogPurgeHandler := task.NewRefreshLogPurgeHandler(refreshLogPurgeInput, username)
+		err := task.GetTaskManager().Submit(ctx, taskID, refreshLogPurgeHandler)
+		if err != nil {
+			util.FileLogger().Errorf(ctx, "Error in running refresh log purge - %s", err.Error())
+			return res, toGrpcErrorIfNeeded(codes.Internal, err)
+		}
+		res.TaskId = taskID
+		return res, nil
+	}
 	configureNodeExporterInput := req.GetConfigureNodeExporterInput()
 	if configureNodeExporterInput != nil {
 		configureNodeExporterHandler := task.NewConfigureNodeExporterHandler(

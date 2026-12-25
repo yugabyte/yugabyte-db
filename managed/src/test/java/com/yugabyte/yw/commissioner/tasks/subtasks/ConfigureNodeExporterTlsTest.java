@@ -28,6 +28,7 @@ import com.yugabyte.yw.models.NodeAgent.OSType;
 import com.yugabyte.yw.models.NodeAgent.State;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.exporters.metrics.MetricsExportConfig;
 import com.yugabyte.yw.nodeagent.ConfigureNodeExporterInput;
 import com.yugabyte.yw.nodeagent.ConfigureNodeExporterOutput;
 import java.util.Optional;
@@ -101,6 +102,23 @@ public class ConfigureNodeExporterTlsTest extends CommissionerBaseTest {
     assertTrue(lastInput().getTlsEnabled());
     assertTrue(lastInput().getCertFile().endsWith(".crt"));
     verify(mockSwamperHelper, atLeastOnce()).writeUniverseTargetJson(any(Universe.class));
+  }
+
+  // The collector follows the scheme flip; the purge refresh goes with every collector call.
+  @Test
+  public void update_withCollector_refreshesPurgeScriptWithCollector() {
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u -> {
+              u.getUniverseDetails().otelCollectorEnabled = true;
+              u.getUniverseDetails().getPrimaryCluster().userIntent.metricsExportConfig =
+                  new MetricsExportConfig();
+            });
+    updateScheme();
+    int nodes = universe.getNodes().size();
+    verify(mockNodeAgentClient, times(nodes)).runRefreshLogPurge(any(), any(), eq("yugabyte"));
+    verify(mockNodeAgentClient, times(nodes)).runInstallOtelCollector(any(), any(), any());
   }
 
   @Test

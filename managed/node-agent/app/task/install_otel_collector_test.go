@@ -27,7 +27,6 @@ func newDisableCollectorHandler(t *testing.T, ybHome string) *InstallOtelCollect
 	handler := NewInstallOtelCollectorHandler(
 		&pb.InstallOtelCollectorInput{
 			YbHomeDir:         ybHome,
-			YcqlAuditLogLevel: "NONE",
 			DisableCollector:  true,
 			StopRootCollector: true,
 		},
@@ -81,9 +80,6 @@ func TestDisableOtelCollectorWithoutUnitOrDir(t *testing.T) {
 		}
 
 		otelDir := filepath.Join(ybHome, "otel-collector")
-		if _, err := os.Stat(filepath.Join(otelDir, "log_cleanup_env")); err != nil {
-			t.Fatalf("%q: log_cleanup_env was not written: %v", name, err)
-		}
 		if _, err := os.Stat(filepath.Join(otelDir, "config.yml")); !os.IsNotExist(err) {
 			t.Fatalf("%q: config.yml should not exist, got err=%v", name, err)
 		}
@@ -96,9 +92,80 @@ func TestDisableOtelCollectorWithoutUnitOrDir(t *testing.T) {
 	}
 }
 
+// RefreshLogPurge owns log_cleanup_env. YBA runs it after this task, and it can fail, so the
+// disable must keep the file that the purge script reads.
+func TestDisableOtelCollectorKeepsLogCleanupEnv(t *testing.T) {
+	ybHome := t.TempDir()
+	handler := newDisableCollectorHandler(t, ybHome)
+	handler.stopRootUnit = func(context.Context) rootOtelCollectorStop {
+		return rootOtelCollectorNotRunning
+	}
+	skipIfUserOtelCollectorUnit(t, handler)
+	env := filepath.Join(ybHome, "otel-collector", "log_cleanup_env")
+	if err := os.MkdirAll(filepath.Dir(env), 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	content := "ysql_audit_log_retention_days=7\n"
+	if err := os.WriteFile(env, []byte(content), 0644); err != nil {
+		t.Fatalf("write log_cleanup_env: %v", err)
+	}
+
+	if err := handler.disableOtelCollector(context.Background(), ybHome); err != nil {
+		t.Fatalf("disableOtelCollector: %v", err)
+	}
+	if got, err := os.ReadFile(env); err != nil || string(got) != content {
+		t.Fatalf("want log_cleanup_env kept as %q, got %q, err=%v", content, got, err)
+	}
+}
+
+// A YBA that predates RefreshLogPurgeInput sets the purge fields on the install and disable, and
+// expects them to refresh the purge script; a current YBA leaves them unset.
+func TestHandleRefreshesPurgeForOlderYba(t *testing.T) {
+	useTestLogPurgeScriptTemplate(t)
+	for _, mode := range []string{"disable", "refresh only"} {
+		ybHome := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ybHome, "bin"), 0755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		handler := newDisableCollectorHandler(t, ybHome)
+		handler.stopRootUnit = func(context.Context) rootOtelCollectorStop {
+			return rootOtelCollectorNotRunning
+		}
+		handler.param.YcqlAuditLogLevel = "NONE"
+		handler.param.YsqlAuditLogRetentionDays = 5
+		if mode == "refresh only" {
+			handler.param.DisableCollector = false
+			handler.param.RefreshScriptOnly = true
+		}
+		skipIfUserOtelCollectorUnit(t, handler)
+
+		if _, err := handler.Handle(context.Background()); err != nil {
+			t.Fatalf("%s: Handle: %v", mode, err)
+		}
+		env, err := os.ReadFile(filepath.Join(ybHome, "otel-collector", "log_cleanup_env"))
+		if err != nil || !strings.Contains(string(env), "ysql_audit_log_retention_days=5") {
+			t.Fatalf("%s: log_cleanup_env = %q, err=%v", mode, env, err)
+		}
+		if _, err := os.Stat(filepath.Join(ybHome, "bin", "zip_purge_yb_logs.sh")); err != nil {
+			t.Fatalf("%s: zip_purge_yb_logs.sh was not written: %v", mode, err)
+		}
+	}
+}
+
+// The install and disable refresh only for an input with the purge fields; an older YBA sets
+// ycqlAuditLogLevel at least to NONE, and a current YBA leaves it unset.
+func TestHasLogPurgeFields(t *testing.T) {
+	if (&InstallOtelCollector{param: &pb.InstallOtelCollectorInput{}}).hasLogPurgeFields() {
+		t.Fatalf("want no purge fields on an empty input")
+	}
+	old := &InstallOtelCollector{param: &pb.InstallOtelCollectorInput{YcqlAuditLogLevel: "NONE"}}
+	if !old.hasLogPurgeFields() {
+		t.Fatalf("want purge fields when ycqlAuditLogLevel is NONE")
+	}
+}
+
 // A root stop failure never fails the disable, as gflags upgrades and node operations run it
-// too. The disable still removes the config and refreshes the purge script, and a root
-// collector that may still run gets one warning in the task output.
+// too. The disable still removes the config and warns once that a root collector may still run.
 func TestHandleDisableWithRootStopFailure(t *testing.T) {
 	for _, rootStop := range []rootOtelCollectorStop{
 		rootOtelCollectorStopFailed,
@@ -107,11 +174,6 @@ func TestHandleDisableWithRootStopFailure(t *testing.T) {
 		ybHome := t.TempDir()
 		handler := newDisableCollectorHandler(t, ybHome)
 		handler.stopRootUnit = func(context.Context) rootOtelCollectorStop { return rootStop }
-		refreshed := false
-		handler.refreshPurge = func(context.Context, string) error {
-			refreshed = true
-			return nil
-		}
 		skipIfUserOtelCollectorUnit(t, handler)
 		config := filepath.Join(ybHome, "otel-collector", "config.yml")
 		if err := os.MkdirAll(filepath.Dir(config), 0755); err != nil {
@@ -123,9 +185,6 @@ func TestHandleDisableWithRootStopFailure(t *testing.T) {
 
 		if _, err := handler.Handle(context.Background()); err != nil {
 			t.Fatalf("rootStop=%v: want a warning only, got %v", rootStop, err)
-		}
-		if !refreshed {
-			t.Fatalf("rootStop=%v: the purge script refresh did not run", rootStop)
 		}
 		if _, err := os.Stat(config); !os.IsNotExist(err) {
 			t.Fatalf("rootStop=%v: config.yml should be removed, got err=%v", rootStop, err)
@@ -151,7 +210,6 @@ func TestHandleDisableWithRootStopTurnedOff(t *testing.T) {
 		t.Fatalf("the root stop ran with stopRootCollector false")
 		return rootOtelCollectorStopFailed
 	}
-	handler.refreshPurge = func(context.Context, string) error { return nil }
 	skipIfUserOtelCollectorUnit(t, handler)
 
 	if _, err := handler.Handle(context.Background()); err != nil {
