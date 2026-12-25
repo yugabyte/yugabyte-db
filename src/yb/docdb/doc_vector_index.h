@@ -246,6 +246,8 @@ struct InsertOptions {
   // The write times of the entries are hybrid times of an xCluster source, while the deletions are
   // at local ones, so they give no VectorLSMInsertContext::min_vector_hybrid_time.
   bool source_write_times = false;
+  // See vector_index::VectorLSMInsertContext::wait_for_free_tasks.
+  vector_index::WaitForFreeTasks wait_for_free_tasks = vector_index::WaitForFreeTasks::kFalse;
 };
 
 // Vectors collected for one DocVectorIndex::Insert, created by DocVectorIndex::CreateInsertBatch.
@@ -270,6 +272,7 @@ class DocVectorIndex {
   virtual ~DocVectorIndex() = default;
 
   virtual const TableId& table_id() const = 0;
+  virtual const TableId& indexed_table_id() const = 0;
   virtual Slice indexed_table_key_prefix() const = 0;
   virtual ColumnId column_id() const = 0;
   virtual const PgVectorIdxOptionsPB& options() const = 0;
@@ -387,6 +390,12 @@ class DocVectorIndex {
   virtual void StartShutdown() = 0;
   virtual void CompleteShutdown() = 0;
 
+  // See VectorLSM::InsertTasksSoftLimitReached.
+  virtual bool InsertTasksSoftLimitReached() const = 0;
+
+  // See VectorLSM::SetInsertsWaitForFreeTasks.
+  virtual void SetInsertsWaitForFreeTasks(vector_index::WaitForFreeTasks value) = 0;
+
   virtual bool TEST_HasBackgroundInserts() const = 0;
   virtual size_t TEST_NextManifestFileNo() const = 0;
 
@@ -464,6 +473,7 @@ Result<DocVectorIndexPtr> CreateDocVectorIndex(
     DocVectorIndexContextPtr vector_index_context,
     const hnsw::BlockCachePtr& block_cache,
     const MemTrackerPtr& mem_tracker,
-    const MetricEntityPtr& metric_entity);
+    const MetricEntityPtr& metric_entity,
+    const MemTrackerPtr& insert_queue_mem_tracker);
 
 }  // namespace yb::docdb

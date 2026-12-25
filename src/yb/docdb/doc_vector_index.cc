@@ -519,12 +519,14 @@ template<vector_index::IndexableVectorType Vector,
 class DocVectorIndexImpl : public DocVectorIndex {
  public:
   DocVectorIndexImpl(
-      const TableId& table_id, const PgVectorIdxOptionsPB& options, HybridTime hybrid_time,
+      const TableId& table_id, const TableId& indexed_table_id,
+      const PgVectorIdxOptionsPB& options, HybridTime hybrid_time,
       Slice indexed_table_key_prefix, TableWritesReverseMapping table_writes_reverse_mapping,
       DocVectorIndexContextPtr vector_index_context,
       const hnsw::BlockCachePtr& block_cache, const MemTrackerPtr& mem_tracker,
-      const MetricEntityPtr& metric_entity)
+      const MetricEntityPtr& metric_entity, const MemTrackerPtr& insert_queue_mem_tracker)
       : table_id_(table_id),
+        indexed_table_id_(indexed_table_id),
         indexed_table_key_prefix_(indexed_table_key_prefix),
         options_(options),
         stores_payload_(options.store_payload() || !table_writes_reverse_mapping),
@@ -533,6 +535,7 @@ class DocVectorIndexImpl : public DocVectorIndex {
         context_(std::move(vector_index_context)),
         block_cache_(block_cache),
         mem_tracker_(mem_tracker),
+        insert_queue_mem_tracker_(insert_queue_mem_tracker),
         metric_entity_(metric_entity),
         metrics_(metric_entity) {
     DCHECK_ONLY_NOTNULL(context_.get());
@@ -540,6 +543,10 @@ class DocVectorIndexImpl : public DocVectorIndex {
 
   const TableId& table_id() const override {
     return table_id_;
+  }
+
+  const TableId& indexed_table_id() const override {
+    return indexed_table_id_;
   }
 
   bool StoresPayload() const override {
@@ -656,6 +663,7 @@ class DocVectorIndexImpl : public DocVectorIndex {
       .file_extension = GetVectorIndexChunkFileExtension(options_),
       .metric_entity = metric_entity_,
       .block_cache_capacity = block_cache_ ? block_cache_->capacity() : 0,
+      .insert_queue_mem_tracker = insert_queue_mem_tracker_,
       // Fixed by master at index creation: the chunk payload mode and the reverse mapping
       // writes must stay consistent for the whole lifetime of the index.
       .store_vector_payload = vector_index::StoreVectorPayload(StoresPayload()),
@@ -695,6 +703,7 @@ class DocVectorIndexImpl : public DocVectorIndex {
       .deletions = insert_options.deletions,
       .min_vector_hybrid_time = insert_options.source_write_times
           ? HybridTime::kInvalid : batch_impl.min_write_time(),
+      .wait_for_free_tasks = insert_options.wait_for_free_tasks,
     };
     auto num_inserted = entries.size();
     if (FLAGS_TEST_vector_index_duplicate_inserted_vectors && !entries.empty()) {
@@ -924,6 +933,14 @@ class DocVectorIndexImpl : public DocVectorIndex {
     lsm_.CompleteShutdown();
   }
 
+  bool InsertTasksSoftLimitReached() const override {
+    return lsm_.InsertTasksSoftLimitReached();
+  }
+
+  void SetInsertsWaitForFreeTasks(vector_index::WaitForFreeTasks value) override {
+    lsm_.SetInsertsWaitForFreeTasks(value);
+  }
+
   bool TEST_HasBackgroundInserts() const override {
     return lsm_.TEST_HasBackgroundInserts();
   }
@@ -1117,6 +1134,7 @@ class DocVectorIndexImpl : public DocVectorIndex {
   }
 
   const TableId table_id_;
+  const TableId indexed_table_id_;
   const KeyBuffer indexed_table_key_prefix_;
   const PgVectorIdxOptionsPB options_;
   const bool stores_payload_;
@@ -1125,6 +1143,7 @@ class DocVectorIndexImpl : public DocVectorIndex {
   const DocVectorIndexContextPtr context_;
   const hnsw::BlockCachePtr block_cache_;
   const MemTrackerPtr mem_tracker_;
+  const MemTrackerPtr insert_queue_mem_tracker_;
   const MetricEntityPtr metric_entity_;
   const DocVectorIndexMetrics metrics_;
 
@@ -1252,11 +1271,13 @@ Result<DocVectorIndexPtr> CreateDocVectorIndex(
     DocVectorIndexContextPtr vector_index_context,
     const hnsw::BlockCachePtr& block_cache,
     const MemTrackerPtr& mem_tracker,
-    const MetricEntityPtr& metric_entity) {
+    const MetricEntityPtr& metric_entity,
+    const MemTrackerPtr& insert_queue_mem_tracker) {
   auto result = std::make_shared<DocVectorIndexImpl<std::vector<float>, float>>(
-      index_info.table_id(), index_info.vector_idx_options(), hybrid_time, indexed_table_key_prefix,
+      index_info.table_id(), index_info.indexed_table_id(), index_info.vector_idx_options(),
+      hybrid_time, indexed_table_key_prefix,
       table_writes_reverse_mapping, std::move(vector_index_context), block_cache, mem_tracker,
-      metric_entity);
+      metric_entity, insert_queue_mem_tracker);
   RETURN_NOT_OK(result->Open(log_prefix, storage_dir, split_generation, thread_pool_provider));
   return result;
 }
