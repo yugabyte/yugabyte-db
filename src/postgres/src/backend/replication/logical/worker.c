@@ -532,9 +532,11 @@ static bool yb_apply_buffering_on = false;
  * successor applies the same transactions again.  That needs no stored state:
  * every worker applies its first transaction unbuffered, where a real
  * conflict fails with upstream's context, and its batches start at one remote
- * transaction and double up to the limit (yb_batch_cap), so a failed batch
- * fails again in one at most half its size, until the failing transaction is
- * applied alone.
+ * transaction and double up to the limit (yb_batch_cap).  The successor's
+ * batch that holds the failing transaction is smaller than that transaction's
+ * position from where the successor started, and the batches before it
+ * commit, so each failed batch at least halves that position, until the
+ * failing transaction is applied alone.
  */
 static int	yb_batch_cap = 1;
 static bool yb_apply_first_xact_done = false;
