@@ -303,7 +303,10 @@
 #include "utils/wait_event.h"
 
 /* YB includes */
+#include "access/transam.h"
+#include "catalog/pg_type.h"
 #include "executor/ybModifyTable.h"
+#include "nodes/miscnodes.h"
 #include "pg_yb_utils.h"
 #include "replication/yb_apply_prefetch.h"
 #include "utils/builtins.h"
@@ -7292,10 +7295,39 @@ yb_prefetch_safe_rel(LogicalRepRelId remoteid)
 }
 
 /*
+ * YB: whether every key column of a table has a built-in type that is not a
+ * domain.  A window decodes the keys of changes ahead of the one being applied
+ * (yb_prefetch_key), before a handler has switched to the table owner, so a
+ * user-defined input function or domain CHECK would run as the subscription
+ * owner.  Built-in input functions run no user code, and report a bad value as
+ * a soft error.
+ */
+static bool
+yb_prefetch_key_types_safe(Relation localrel)
+{
+	Bitmapset  *pkey = YBGetTableFullPrimaryKeyBms(localrel);
+	AttrNumber	minattr = YBSystemFirstLowInvalidAttributeNumber + 1;
+	int			col = -1;
+
+	while ((col = bms_next_member(pkey, col)) >= 0)
+	{
+		AttrNumber	attnum = col + minattr;
+		Oid			typid;
+
+		if (attnum <= 0)
+			continue;
+		typid = TupleDescAttr(RelationGetDescr(localrel), attnum - 1)->atttypid;
+		if (typid >= FirstNormalObjectId || get_typtype(typid) == TYPTYPE_DOMAIN)
+			return false;
+	}
+	return true;
+}
+
+/*
  * YB: whether this table's lookups can go through the batched read: a plain
  * table looked up by a primary key that ybctids are derived from, not a
  * partition, whose lookup goes through tuple routing with a different map
- * entry.
+ * entry, and whose key a window can decode ahead (yb_prefetch_key_types_safe).
  */
 static bool
 yb_prefetch_table_eligible(Relation localrel)
@@ -7305,7 +7337,8 @@ yb_prefetch_table_eligible(Relation localrel)
 		!localrel->rd_rel->relispartition &&
 		!bms_is_empty(YBGetTablePrimaryKeyBms(localrel)) &&
 		GetRelationIdentityOrPK(localrel) ==
-		RelationGetPrimaryKeyIndex(localrel, false);
+		RelationGetPrimaryKeyIndex(localrel, false) &&
+		yb_prefetch_key_types_safe(localrel);
 }
 
 /*
@@ -7349,26 +7382,77 @@ yb_prefetch_note_partition(Relation partrel)
 }
 
 /*
- * YB: the ybctid of a replicated tuple of a table, or 0 if its key columns are
- * not all there.  slot has the local relation's descriptor.
+ * YB: the ybctid of a replicated tuple of a table, or 0 if a key column is
+ * missing, NULL or does not decode, which ends the window.  slot has the local
+ * relation's descriptor; only its key columns are filled in.
+ *
+ * The change may belong to a later remote transaction than the one being
+ * applied, whose error context is still set, so a bad value must not raise
+ * here: ALTER SUBSCRIPTION ... SKIP would then skip the wrong transaction.
+ * Text values go through soft-error input; a binary one is decoded only if
+ * the publisher sent it as the local column's type.  The value raises its
+ * error when its own change is applied.
  */
 static Datum
 yb_prefetch_key(LogicalRepRelMapEntry *entry, Relation localrel,
 				TupleTableSlot *slot, LogicalRepTupleData *tupdata)
 {
+	TupleDesc	desc = slot->tts_tupleDescriptor;
 	Bitmapset  *pkey = YBGetTableFullPrimaryKeyBms(localrel);
 	AttrNumber	minattr = YBSystemFirstLowInvalidAttributeNumber + 1;
 	int			col = -1;
 
 	ExecClearTuple(slot);
-	slot_store_data(slot, entry, tupdata);
+	memset(slot->tts_isnull, true, desc->natts * sizeof(bool));
 	while ((col = bms_next_member(pkey, col)) >= 0)
 	{
 		AttrNumber	attnum = col + minattr;
+		Form_pg_attribute att;
+		int			remoteattnum;
+		StringInfo	colvalue;
+		Datum	   *value;
 
-		if (attnum > 0 && slot_attisnull(slot, attnum))
+		if (attnum <= 0)
+			continue;
+		att = TupleDescAttr(desc, attnum - 1);
+		remoteattnum = entry->attrmap->attnums[attnum - 1];
+		if (remoteattnum < 0 || remoteattnum >= tupdata->ncols)
 			return (Datum) 0;
+		colvalue = &tupdata->colvalues[remoteattnum];
+		value = &slot->tts_values[attnum - 1];
+
+		if (tupdata->colstatus[remoteattnum] == LOGICALREP_COLUMN_TEXT)
+		{
+			ErrorSaveContext escontext = {T_ErrorSaveContext};
+			FmgrInfo	flinfo;
+			Oid			typinput;
+			Oid			typioparam;
+
+			getTypeInputInfo(att->atttypid, &typinput, &typioparam);
+			fmgr_info(typinput, &flinfo);
+			if (!InputFunctionCallSafe(&flinfo, colvalue->data, typioparam,
+									   att->atttypmod, (Node *) &escontext,
+									   value))
+				return (Datum) 0;
+		}
+		else if (tupdata->colstatus[remoteattnum] == LOGICALREP_COLUMN_BINARY &&
+				 entry->remoterel.atttyps[remoteattnum] == att->atttypid)
+		{
+			Oid			typreceive;
+			Oid			typioparam;
+
+			colvalue->cursor = 0;
+			getTypeBinaryInputInfo(att->atttypid, &typreceive, &typioparam);
+			*value = OidReceiveFunctionCall(typreceive, colvalue, typioparam,
+											att->atttypmod);
+			if (colvalue->cursor != colvalue->len)
+				return (Datum) 0;
+		}
+		else
+			return (Datum) 0;
+		slot->tts_isnull[attnum - 1] = false;
 	}
+	ExecStoreVirtualTuple(slot);
 	return YBCComputeYBTupleIdFromSlot(localrel, slot);
 }
 
@@ -7571,7 +7655,8 @@ yb_window_scan_change(YbWindowScan *scan, LogicalRepMsgType action,
  * buffer of writes (yb_window_max_ops) and as many keys as the byte cap holds
  * (yb_window_max_keys).  It ends before:
  *
- * - a change to a key already in it;
+ * - a change to a key already in it, or whose key does not decode
+ *   (yb_prefetch_key);
  * - a change to a table this local transaction has not applied a change to,
  *   or with an apply trigger;
  * - any message but BEGIN, COMMIT, INSERT, UPDATE, DELETE and a keepalive
