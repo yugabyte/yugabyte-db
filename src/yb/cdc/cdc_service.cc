@@ -5554,6 +5554,35 @@ void CDCServiceImpl::CheckReplicationDrain(
     return true;
   };
 
+  // Waits end halfway to the client deadline, which leaves time to report the drained tablets. Each
+  // wait takes at most half of what remains, so a tablet that is not ready leaves time for others.
+  auto halfway_to = [](CoarseTimePoint time) { return time - (time - CoarseMonoClock::now()) / 2; };
+  const auto waits_end = halfway_to(context.GetClientDeadline());
+
+  // Returns the last WAL index committed at the first check of ht. It covers all writes and
+  // transactions committed at or before ht and, when ht is in the past, those made since then too.
+  // It is remembered, so new writes do not move it while the caller retries. It is forgotten, and
+  // determined again at the next check, once another drain uses an ht more than 1h later.
+  // Returns the max value, which no checkpoint reaches, while ht is ahead of the safe time.
+  auto get_index = [&](auto& stream_id, auto& peer, HybridTime ht) -> Result<int64_t> {
+    auto meta = VERIFY_RESULT(GetStream(stream_id))->GetTabletMetadata(peer.tablet_id());
+    if (std::lock_guard l(meta->drain_mutex_); auto* index = FindOrNull(meta->drain_indexes_, ht)) {
+      return *index;
+    }
+    auto tablet = VERIFY_RESULT(peer.shared_tablet());
+    // No index covers ht yet. Do not wait: ht can be far in the future, and the caller retries.
+    if (VERIFY_RESULT(tablet->SafeTime()) < ht) return std::numeric_limits<int64_t>::max();
+    // Commits are acknowledged before their APPLY records are written to the WAL of this tablet.
+    // A transaction is resolved once its APPLY is committed in Raft, applying it is not awaited.
+    if (auto* txns = tablet->transaction_participant()) {
+      RETURN_NOT_OK(txns->ResolveIntents(ht, halfway_to(waits_end), tablet::WaitForApply::kFalse));
+    }
+    auto index = VERIFY_RESULT(peer.GetConsensus())->GetLastCommittedOpId().index;
+    std::lock_guard l(meta->drain_mutex_);
+    std::erase_if(meta->drain_indexes_, [ht](auto& e) { return e.first.AddDelta(1h) < ht; });
+    return meta->drain_indexes_.emplace(ht, index).first->second;
+  };
+
   do {
     // (stream ID, tablet ID) pairs to keep checking in the next iteration.
     std::vector<std::pair<xrepl::StreamId, TabletId>> unfinished_stream_tablet;
@@ -5581,8 +5610,14 @@ void CDCServiceImpl::CheckReplicationDrain(
       }
 
       // Check if the consumer is caught-up to the user-specified timestamp.
-      auto last_caughtup_time = tablet_metric->last_caughtup_physicaltime->value();
-      if (req->target_time() <= last_caughtup_time) {
+      auto index = get_index(stream_id, *tablet_peer, HybridTime::FromMicros(req->target_time()));
+      // Log a failure once per request, not on every retry.
+      if (num_retry == 0) WARN_NOT_OK(index, "Cannot check replication drain of " + tablet_id);
+      // Op 1 is the NO_OP of the first leader. A stream that starts from 0 never reads it, so its
+      // checkpoint stays 0 until there is another op. In a trimmed WAL the first op can be a write,
+      // which must not count as replicated.
+      auto checkpoint = std::max<int64_t>(tablet_metric->last_checkpoint_opid_index->value(), 1);
+      if (index.ok() && checkpoint >= *index) {
         auto drained_stream_info = resp->add_drained_stream_info();
         drained_stream_info->set_stream_id(stream_id.ToString());
         drained_stream_info->set_tablet_id(tablet_id);

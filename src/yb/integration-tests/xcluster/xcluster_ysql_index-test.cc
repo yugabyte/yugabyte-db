@@ -733,8 +733,13 @@ class XClusterBiDirectionalIndexTest : public XClusterYsqlNonTransactionalTest,
         RETURN_NOT_OK(consumer_conn_->ExecuteFormat(kInsertStmtFormat, row_count_));
       }
     }
+    // The reverse table and index (one tablet each, shared when colocated) must not be drained yet.
+    // The timeout is not scaled: undrained tablets are reported 4s before it, however long it is.
+    RETURN_NOT_OK(WaitForReplicationDrain(IsColocated() ? 1 : 2, /*timeout_secs=*/5, std::nullopt,
+        VERIFY_RESULT(GetRevReplicationTableIds()), consumer_client()));
+    // Unblock APPLY only after the forward drain below has found a tablet that is not ready.
     test_thread_holder_.AddThread([] {
-      SleepFor(3s * kTimeMultiplier);
+      EXPECT_OK(StringWaiterLogSink("Cannot check replication drain").WaitFor(kRpcTimeout * 1s));
       ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_block_apply_intent) = false;
     });
 
