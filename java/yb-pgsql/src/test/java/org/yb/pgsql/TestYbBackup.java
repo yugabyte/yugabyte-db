@@ -2528,9 +2528,14 @@ public class TestYbBackup extends BasePgSQLTest {
       rs = stmt.getResultSet();
       rs.next();
       String port = rs.getString(1);
+      // With Connection Manager, the pooled servers that ran the foreign table queries outlive
+      // this connection. Don't let them cache their loopback connections to yb2, which would
+      // make the DROP DATABASE below fail.
+      String keepConnections =
+          isTestRunningWithConnectionManager() ? ", keep_connections 'off'" : "";
       stmt.execute(String.format("CREATE SERVER test_server FOREIGN DATA WRAPPER" +
-                                 " postgres_fdw OPTIONS (host '%s', port '%s', dbname 'yb2')",
-                                 host, port));
+                                 " postgres_fdw OPTIONS (host '%s', port '%s', dbname 'yb2'%s)",
+                                 host, port, keepConnections));
       stmt.execute("CREATE USER MAPPING FOR CURRENT_USER SERVER test_server" +
                    " OPTIONS (user 'yugabyte')");
       stmt.execute("CREATE FOREIGN TABLE foreign_tbl (k INT, v INT) SERVER test_server" +
