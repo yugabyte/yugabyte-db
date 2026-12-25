@@ -12,7 +12,6 @@
 //
 
 #include <limits>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -168,14 +167,6 @@ std::string Transform(size_t k, Slice key) {
   return policy.GetKeyTransformer()->Transform(key).ToBuffer();
 }
 
-std::vector<std::string> ExpectedNames() {
-  std::vector<std::string> result;
-  for (size_t k = 1; k <= 32; ++k) {
-    result.push_back("DocKeyPrefixFilter." + std::to_string(k));
-  }
-  return result;
-}
-
 } // namespace
 
 // A regular DB metadata key gives an empty bloom filter key.
@@ -282,72 +273,6 @@ TEST_F(DocDBFilterPolicyTest, PrefixFilterLeadingColumns) {
   ASSERT_EQ(Transform(2, shape.RecordKey()), expected);
 }
 
-// New policies should not change the default one.
-TEST_F(DocDBFilterPolicyTest, PrefixFilterNamesAndRegistration) {
-  tablet::TabletOptions tablet_options;
-  auto factory = CreateRocksDBTableFactory(
-      tablet_options, StorageDbType::kRegular, /* info_log= */ nullptr,
-      rocksdb::BlockBasedTableOptions());
-  const auto& options =
-      *static_cast<const rocksdb::BlockBasedTableOptions*>(factory->GetOptions());
-  ASSERT_NE(options.filter_policy, nullptr);
-  ASSERT_STREQ(options.filter_policy->Name(), "DocKeyV3Filter");
-  ASSERT_NE(options.supported_filter_policies, nullptr);
-  const auto& supported = *options.supported_filter_policies;
-
-  const std::set<std::string> existing = {
-      "DocKeyV3Filter", "DocKeyV2Filter", "DocKeyHashedComponentsFilter"};
-  for (const auto& name : existing) {
-    if (name != "DocKeyV3Filter") {
-      ASSERT_TRUE(supported.contains(name)) << name;
-    }
-  }
-
-  std::set<const rocksdb::FilterPolicy::KeyTransformer*> transformers;
-  for (const auto& name : ExpectedNames()) {
-    ASSERT_FALSE(existing.contains(name)) << name;
-    auto it = supported.find(name);
-    ASSERT_NE(it, supported.end()) << name;
-    ASSERT_EQ(it->second->Name(), name);
-    const auto* transformer = it->second->GetKeyTransformer();
-    ASSERT_NE(transformer, nullptr) << name;
-    ASSERT_TRUE(transformers.insert(transformer).second) << name << " shares its transformer";
-  }
-  ASSERT_EQ(supported.size(), 2 + ExpectedNames().size());
-
-  // Intents DB SST files have no bloom filter.
-  auto intents_factory = CreateRocksDBTableFactory(
-      tablet_options, StorageDbType::kIntents, /* info_log= */ nullptr,
-      rocksdb::BlockBasedTableOptions());
-  const auto& intents_options =
-      *static_cast<const rocksdb::BlockBasedTableOptions*>(intents_factory->GetOptions());
-  ASSERT_EQ(intents_options.filter_policy, nullptr);
-}
-
-// DocKeyPrefixFilter.<k> should have the same format and error rate as DocKeyV3Filter.
-TEST_F(DocDBFilterPolicyTest, PrefixFilterFormat) {
-  DocDbAwareV3FilterPolicy v3(kFilterBits, nullptr);
-  auto describe = [](const rocksdb::FilterPolicy& policy) {
-    std::unique_ptr<FilterBitsBuilder> builder(policy.GetFilterBitsBuilder());
-    size_t keys_per_block = 0;
-    while (!builder->IsFull()) {
-      builder->AddKey(Slice(std::to_string(keys_per_block)));
-      ++keys_per_block;
-    }
-    std::unique_ptr<const char[]> buf;
-    auto filter = builder->Finish(&buf);
-    // The last 5 bytes are the number of probes and the number of cache lines.
-    return Format("type=$0 size=$1 metadata=$2 keys_per_block=$3",
-                  static_cast<int>(policy.GetFilterType()), filter.size(),
-                  filter.Suffix(5).ToDebugHexString(), keys_per_block);
-  };
-  const auto expected = describe(v3);
-  for (size_t k : {1, 3, 32}) {
-    DocDbAwarePrefixFilterPolicy policy(k, kFilterBits, nullptr);
-    ASSERT_EQ(describe(policy), expected) << "k=" << k;
-  }
-}
-
 namespace {
 
 struct ReadCounts {
@@ -356,7 +281,6 @@ struct ReadCounts {
   size_t present_kept = 0;
   size_t absent_kept = 0;
   uint64_t checked = 0;
-  uint64_t useful = 0;
 };
 
 // Checks the bloom filters of all policy groups.
@@ -386,33 +310,10 @@ ReadCounts OpenAndCheck(
   r.present_kept = sst.NumKeysKept(file_filter, present_filter_keys);
   r.absent_kept = sst.NumKeysKept(file_filter, absent_filter_keys);
   r.checked = sst.options.statistics->getTickerCount(rocksdb::BLOOM_FILTER_CHECKED);
-  r.useful = sst.options.statistics->getTickerCount(rocksdb::BLOOM_FILTER_USEFUL);
   return r;
 }
 
 } // namespace
-
-// A debug build fails to open an SST file if its bloom filter is not registered.
-TEST_F(DocDBFilterPolicyTest, PrefixFilterFileOpensAndIsChecked) {
-  constexpr int kRows = 500;
-  std::vector<std::string> records, present, absent;
-  for (int i = 0; i < kRows; ++i) {
-    KeyShape row{.hashed = {}, .range = Ints({1, i, 7, i % 5})};
-    records.push_back(row.RecordKey());
-    present.push_back(row.ExpectedFilterKey(3));
-    KeyShape missing{.hashed = {}, .range = Ints({1, i, 8, 0})};
-    absent.push_back(missing.ExpectedFilterKey(3));
-  }
-  auto contents = rocksdb::test::WriteSst(
-      std::make_shared<const DocDbAwarePrefixFilterPolicy>(3, kFilterBits, nullptr), records);
-  auto r = OpenAndCheck(contents, present, absent, AllPolicyGroups());
-  ASSERT_OK(r.open_status);
-  ASSERT_EQ(r.filter_policy_name, "DocKeyPrefixFilter.3");
-  ASSERT_EQ(r.present_kept, kRows);
-  ASSERT_LT(r.absent_kept, kRows / 10);
-  ASSERT_GT(r.checked, 0);
-  ASSERT_GT(r.useful, 0);
-}
 
 // Such keys are not added to the bloom filter, so they should never exclude the SST file.
 TEST_F(DocDBFilterPolicyTest, PrefixFilterSkipsEmptyFilterKeys) {

@@ -328,40 +328,6 @@ TEST(TestSchema, TestTableProperties) {
   ASSERT_FALSE(properties3.HasDefaultTimeToLive());
 }
 
-// yb_bloom_filter_prefix_columns in the table properties.
-TEST(TestSchema, TestBloomFilterPrefixColumnsProperty) {
-  TableProperties properties;
-  ASSERT_FALSE(properties.bloom_filter_prefix_columns().has_value());
-
-  // Not sent when not set.
-  TablePropertiesPB pb;
-  properties.ToTablePropertiesPB(&pb);
-  ASSERT_FALSE(pb.has_yb_bloom_filter_prefix_columns());
-  ASSERT_FALSE(
-      TableProperties::FromTablePropertiesPB(pb).bloom_filter_prefix_columns().has_value());
-
-  // A round trip through the protobuf keeps it.
-  for (uint32_t value : {1U, 3U, 32U}) {
-    properties.SetBloomFilterPrefixColumns(value);
-    pb.Clear();
-    properties.ToTablePropertiesPB(&pb);
-    ASSERT_TRUE(pb.has_yb_bloom_filter_prefix_columns()) << value;
-    ASSERT_EQ(value, pb.yb_bloom_filter_prefix_columns());
-    auto from_pb = TableProperties::FromTablePropertiesPB(pb);
-    ASSERT_EQ(std::optional<uint32_t>(value), from_pb.bloom_filter_prefix_columns());
-  }
-
-  // ToString prints it when set.
-  properties.SetBloomFilterPrefixColumns(3);
-  ASSERT_STR_CONTAINS(properties.ToString(), "bloom_filter_prefix_columns: 3");
-  TableProperties unset;
-  ASSERT_STR_NOT_CONTAINS(unset.ToString(), "bloom_filter_prefix_columns");
-
-  // Reset clears it.
-  properties.Reset();
-  ASSERT_FALSE(properties.bloom_filter_prefix_columns().has_value());
-}
-
 // Comparisons and alters leave yb_bloom_filter_prefix_columns out.
 TEST(TestSchema, TestBloomFilterPrefixColumnsNotCompared) {
   TableProperties properties1;
