@@ -527,6 +527,10 @@ struct PersistentTableInfo : public Persistent<SysTablesEntryPB> {
     return HybridTime::FromPB(pb.hide_hybrid_time());
   }
 
+  // The time this table was last added to the publication while a replication slot was bound to
+  // it, or kInvalid if none is saved.
+  HybridTime last_added_to_publication_hybrid_time(const std::string& publication_name) const;
+
   // Return the table's namespace id.
   const NamespaceId& namespace_id() const { return pb.namespace_id(); }
   // Return the table's namespace name.
@@ -1235,6 +1239,11 @@ class CdcsdkPublicationDdlStateInfo
 
   const TransactionId& transaction_id() const { return transaction_id_; }
 
+  // Checks if this is an in-memory record that the cleanup of tables dropped from the publication
+  // adds while it changes the publication's slots (see
+  // CatalogManager::CleanUpPublicationDroppedTables).
+  bool is_publication_table_cleanup_record() const { return transaction_id_.IsNil(); }
+
   // Set when PG aborts the DDL while its AlterPublicationModifyTables RPC is still running, e.g.
   // after PG timed out waiting for the RPC. Before writing AWAITING_COMMIT, the RPC checks this
   // flag and fails if it is set.
@@ -1253,6 +1262,13 @@ class CdcsdkPublicationDdlStateInfo
   void SetDeleted() { deleted_ = true; }
   bool deleted() const { return deleted_; }
 
+  // Both the commit/abort report and the verification task can apply the DDL's outcome. The one
+  // that sets resolving_txn_outcome_ first applies it, and the other does nothing.
+  // resolving_txn_outcome_ is cleared only if applying the outcome fails. Once it is cleared, the
+  // verification task sets it again on its next try and applies the outcome.
+  bool TryStartResolvingTxnOutcome() { return !resolving_txn_outcome_.exchange(true); }
+  void StopResolvingTxnOutcome() { resolving_txn_outcome_ = false; }
+
  private:
   // namespace_id + publication name, built by MakeId.
   const CdcsdkPublicationId publication_id_;
@@ -1260,6 +1276,7 @@ class CdcsdkPublicationDdlStateInfo
   std::atomic<bool> txn_aborted_while_in_progress_{false};
   std::atomic<bool> rpc_lost_{false};
   std::atomic<bool> deleted_{false};
+  std::atomic<bool> resolving_txn_outcome_{false};
 
   DISALLOW_COPY_AND_ASSIGN(CdcsdkPublicationDdlStateInfo);
 };
