@@ -54,10 +54,19 @@ sub tablet_writes
 	return $n;
 }
 
-# Settle the worker on the publication before a case.
+# One remote transaction per local one, so that this test is about buffering
+# alone; yb.orig.232_apply_batch.pl covers groups.
+$node_subscriber->append_conf('postgresql.conf',
+	'yb_subscription_apply_batch_max_txns = 1');
+my $serial_xacts = $node_subscriber->safe_psql('postgres',
+	'SHOW yb_subscription_apply_batch_max_txns');
+
+# A worker applies its first transaction unbuffered, and does not group the
+# next ones; get them out of the way.
 sub warm_up
 {
-	$node_publisher->safe_psql('postgres', 'INSERT INTO tab_warm DEFAULT VALUES');
+	$node_publisher->safe_psql('postgres',
+		"INSERT INTO tab_warm DEFAULT VALUES;\n" x $serial_xacts);
 	$node_publisher->wait_for_catchup($sub);
 }
 
