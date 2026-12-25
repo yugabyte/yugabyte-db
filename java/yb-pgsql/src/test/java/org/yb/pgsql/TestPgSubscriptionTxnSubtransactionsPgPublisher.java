@@ -22,11 +22,11 @@ import org.yb.YBParameterizedTestRunner;
 @RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionTxnSubtransactionsPgPublisher
     extends TestPgSubscriptionTxnSubtransactions {
-  public TestPgSubscriptionTxnSubtransactionsPgPublisher(String replicaIdentity, String applyMode) {
-    super(true, replicaIdentity, applyMode);
+  public TestPgSubscriptionTxnSubtransactionsPgPublisher(String replicaIdentity) {
+    super(true, replicaIdentity);
   }
 
-  @Parameterized.Parameters(name = "{0}_{1}")
+  @Parameterized.Parameters(name = "{0}")
   public static List<Object[]> consistencyParameters() {
     return pgPublisherParameters();
   }
