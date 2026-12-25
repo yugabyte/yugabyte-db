@@ -406,5 +406,8 @@ get_logical_worker_type(void)
 /* YB declarations */
 extern bool yb_logicalrep_owns_subscription(Oid subid);
 extern void yb_logicalrep_stop_sync_workers(Oid subid);
+extern bool yb_logicalrep_table_has_rows(Oid relid);
+extern void yb_logicalrep_check_copy_target(Oid relid, Oid subid,
+											bool copy_data);
 
 #endif							/* WORKER_INTERNAL_H */
