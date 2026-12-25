@@ -76,7 +76,6 @@ public class AzureProviderValidatorTest extends FakeDBApplication {
   @Test
   public void tenantErrorWithoutTenantIdIsAFieldError() {
     PlatformServiceException e = failWith("Invalid tenant id");
-    assertNotNull(
-        e.getContentJson().get("error").get("$.details.cloudInfo.azu.azuTenantId"));
+    assertNotNull(e.getContentJson().get("error").get("$.details.cloudInfo.azu.azuTenantId"));
   }
 }
