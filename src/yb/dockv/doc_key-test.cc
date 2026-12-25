@@ -1066,6 +1066,34 @@ TEST_F(DocKeyTest, NumSharedLeadingKeyColumns) {
   ASSERT_EQ(shared(hashed(7, {i32(1), i32(2)}, {i32(3)}),
                    hashed(8, {i32(1), i32(2)}, {i32(3)})), 0);
 
+  ASSERT_EQ(shared(hashed(7, {i32(1)}, {i32(3), lowest}), hashed(7, {i32(1)}, {i32(3), highest})),
+            2);
+  ASSERT_EQ(shared(hashed(7, {i32(1)}, {lowest}), hashed(7, {i32(1)}, {highest})), 1);
+  ASSERT_EQ(shared(hashed(7, {i32(1), i32(2), i32(3)}, {i32(4), lowest}),
+                   hashed(7, {i32(1), i32(2), i32(3)}, {i32(4), highest})), 4);
+  ASSERT_EQ(shared(hashed(7, {i32(1), i32(2), i32(3)}, {lowest}),
+                   hashed(7, {i32(1), i32(2), i32(3)}, {highest})), 3);
+
+  // A colocation or cotable id in front of the key is not a key column.
+  for (const bool cotable : {false, true}) {
+    auto with_id = [cotable, &i32](const KeyEntryValue& last) {
+      DocKey key(KeyEntryValues({i32(1), i32(2), last}));
+      if (cotable) {
+        key.set_cotable_id(CHECK_RESULT(Uuid::FromHexString("0123456789abcdef0123456789abcdef")));
+      } else {
+        key.set_colocation_id(12345);
+      }
+      return key.Encode();
+    };
+    ASSERT_EQ(shared(with_id(i32(3)), with_id(i32(3))), 3) << "cotable: " << cotable;
+    ASSERT_EQ(shared(with_id(lowest), with_id(highest)), 2) << "cotable: " << cotable;
+  }
+
+  // The same hash code, but only the first hash column is the same. That is fewer columns than
+  // DocKeyV3Filter covers.
+  ASSERT_EQ(shared(hashed(7, {i32(1), i32(2)}, {i32(3)}),
+                   hashed(7, {i32(1), i32(5)}, {i32(3)})), 1);
+
   // A scan without a bound shares nothing.
   const auto range_key = DocKey(MakeKeyEntryValues("r1", "r2")).Encode();
   const auto hash_key =

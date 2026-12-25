@@ -27,6 +27,7 @@
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_peer.h"
 
+#include "yb/util/logging_test_util.h"
 #include "yb/util/result.h"
 
 namespace yb::pgwrapper {
@@ -56,5 +57,28 @@ inline Result<std::vector<rocksdb::test::SstFilterInfo>> RegularDBFileFilters(
   }
   return result;
 }
+
+// Counts the bloom filter modes and the directions of scans, from their logs. Scans without options
+// for key columns are not logged, but they are never in variable mode. The mini cluster runs in the
+// test's process.
+class ScanModeCounter {
+ public:
+  ScanModeCounter() : old_level_(google::SetVLOGLevel("hybrid_scan_choices", 3)) {}
+
+  ~ScanModeCounter() {
+    google::SetVLOGLevel("hybrid_scan_choices", old_level_);
+  }
+
+  int64_t variable() { return variable_.GetEventCount(); }
+  int64_t forward() { return forward_.GetEventCount(); }
+  int64_t backward() { return backward_.GetEventCount(); }
+
+ private:
+  // HybridScanChoices::PrepareIterator() logs one line for each scan.
+  StringWaiterLogSink variable_{"Bloom filter: kVariable, is_forward_scan"};
+  StringWaiterLogSink forward_{"is_forward_scan: 1"};
+  StringWaiterLogSink backward_{"is_forward_scan: 0"};
+  const int old_level_;
+};
 
 } // namespace yb::pgwrapper

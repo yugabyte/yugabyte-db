@@ -18,10 +18,13 @@
 #include <string>
 #include <vector>
 
+#include <boost/algorithm/string/replace.hpp>
+
 #include "yb/client/table_info.h"
 
 #include "yb/common/pgsql_error.h"
 
+#include "yb/consensus/consensus.h"
 #include "yb/consensus/log.h"
 
 #include "yb/gutil/strings/join.h"
@@ -48,6 +51,7 @@
 #include "yb/util/scope_exit.h"
 #include "yb/util/string_util.h"
 #include "yb/util/test_macros.h"
+#include "yb/util/tsan_util.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/yb_pg_errcodes.h"
 
@@ -62,6 +66,10 @@ using namespace std::literals;
 
 DECLARE_bool(ysql_yb_enable_prefix_columns_bloom_filter);
 DECLARE_bool(use_docdb_aware_bloom_filter);
+DECLARE_int32(log_cache_size_limit_mb);
+DECLARE_int32(log_min_seconds_to_retain);
+DECLARE_int32(log_min_segments_to_retain);
+DECLARE_int32(retryable_request_timeout_secs);
 DECLARE_int32(rocksdb_level0_file_num_compaction_trigger);
 DECLARE_bool(enable_scan_choices_variable_bloom_filter);
 DECLARE_bool(TEST_skip_post_split_compaction);
@@ -238,12 +246,14 @@ TEST_F(PgBloomFilterPrefixTest, AfterRestartAndVectorIndex) {
                   "SELECT COUNT(*) FROM t WHERE k1 = 0 AND k2 = $0 AND k3 = $1 AND k4 = 1",
                   i % 2, 150 + i))), 0);
   }
+  const auto after_lookups = ASSERT_RESULT(CheckedAndUseful("t"));
+  ASSERT_GT(after_lookups.second, before.second);
   ASSERT_EQ(ASSERT_RESULT(conn_->FetchRow<PGUint64>(
                 "SELECT COUNT(*) FROM t WHERE k1 = 0 AND k2 = 1 AND k3 = 2")), 1);
   ASSERT_EQ(ASSERT_RESULT(conn_->FetchRow<PGUint64>("SELECT COUNT(*) FROM t")),
             3 * kRowsPerFile);
-  const auto after = ASSERT_RESULT(CheckedAndUseful("t"));
-  ASSERT_GT(after.second, before.second);
+  // The scan with 3 fixed columns, because a full scan checks no bloom filter.
+  ASSERT_GT(ASSERT_RESULT(CheckedAndUseful("t")).first, after_lookups.first);
 }
 
 // The flag should apply to new SST files without a restart.
@@ -400,6 +410,10 @@ TEST_F(PgBloomFilterPrefixReadTest, FlagOff) {
                            "n3"));
   ASSERT_EQ(ASSERT_RESULT(conn_->FetchRow<PGUint64>(
                 "SELECT COUNT(*) FROM n3 WHERE k1 = 0 AND k2 IN (1, 2) AND k3 = 5")), 2);
+
+  // Turned on again at run time, without a restart.
+  SetFlag(true);
+  ASSERT_GT(ASSERT_RESULT(Counters("n3", AbsentPointLookups("n3"))).second, 0);
 }
 
 // If rows share fewer than N columns, we should check the key of each row.
@@ -643,8 +657,12 @@ class PgBloomFilterPrefixEqualityInListTest : public PgBloomFilterPrefixReadTest
  protected:
   Status Reconnect() {
     conn_ = std::make_unique<PGConn>(VERIFY_RESULT(Connect()));
-    RETURN_NOT_OK(conn_->Execute("SET enable_bitmapscan = off"));
-    return conn_->Execute("SET enable_seqscan = off");
+    // Batched nested loop joins send DocDB options for groups of columns, but the planner prefers
+    // other joins to them. Row comparisons with constants become filters and not options.
+    for (const auto& method : {"bitmapscan", "seqscan", "hashjoin", "mergejoin", "nestloop"}) {
+      RETURN_NOT_OK(conn_->ExecuteFormat("SET enable_$0 = off", method));
+    }
+    return Status::OK();
   }
 
   // A table with key columns k1..k4 in the key order given, with the key's value or none.
@@ -733,6 +751,67 @@ TEST_F(PgBloomFilterPrefixEqualityInListTest, HashColumnsThenEqualityThenInList)
   }
 }
 
+// The lower bound of a row comparison can end before a column that has an IN list.
+TEST_F(PgBloomFilterPrefixEqualityInListTest, RowComparisonBeforeInList) {
+  ASSERT_OK(Reconnect());
+  for (const auto& [table, with] : {
+           std::pair{"rc2", "WITH (yb_bloom_filter_prefix_columns = 2)"},
+           {"rc5", "WITH (yb_bloom_filter_prefix_columns = 5)"}, {"rcn", ""}}) {
+    ASSERT_OK(conn_->ExecuteFormat(
+        "CREATE TABLE $0 (a INT, b INT, c INT, d INT, e INT, "
+        "PRIMARY KEY (a ASC, b ASC, c ASC, d ASC, e ASC) $1)", table, with));
+    for (int file = 0; file != 2; ++file) {
+      ASSERT_OK(conn_->ExecuteFormat(
+          "INSERT INTO $0 SELECT a, b, c, d, e FROM generate_series(0, 2) a, "
+          "generate_series(10, 20, 5) b, generate_series(0, 2) c, generate_series(0, 1) d, "
+          "generate_series(4, 7) e WHERE (c + d + e) % 2 = $1", table, file));
+      ASSERT_OK(Flush());
+    }
+  }
+  const std::vector<std::string> kComparisons = {
+      "(a, b) > (1, 10)", "(a, b) >= (1, 10)", "(a, b) > (1, 15)", "(a, b) > (1, 20)",
+      "(a, b, c) > (1, 10, 1)", "(a, b, c) >= (1, 20, 2)", "(a, b) < (1, 20)",
+      "(a, b) > (1, 10) AND (a, b, c) < (1, 20, 1)"};
+  int64_t variable_scans = 0;
+  for (const bool flag : {true, false}) {
+    SetFlag(flag);
+    for (const auto& table : {"rc2", "rc5", "rcn"}) {
+      for (const auto& first : {"= 1", "IN (1, 2)"}) {
+        for (const auto& comparison : kComparisons) {
+          for (const auto& last : {"e IN (5, 6)", "e = 5", "d IN (0, 1) AND e IN (5, 6)"}) {
+            for (const auto& order : {"a, b, c, d, e",
+                                      "a DESC, b DESC, c DESC, d DESC, e DESC"}) {
+              const auto statement = Format(
+                  "SELECT * FROM $0 WHERE a $1 AND b IN (10, 20) AND $2 AND $3 ORDER BY $4", table,
+                  first, last, comparison, order);
+              // DocDB gets the comparison as a bound only if it is an index condition.
+              const auto plan = ASSERT_RESULT(conn_->FetchAllAsString("EXPLAIN " + statement));
+              const auto index_cond = plan.find("Index Cond:");
+              ASSERT_NE(index_cond, std::string::npos) << plan;
+              ASSERT_LT(plan.find("ROW(", index_cond), plan.find('\n', index_cond)) << plan;
+              // DocDB gets no bounds and no options from the materialized rows.
+              const auto expected = Format(
+                  "WITH t AS MATERIALIZED (SELECT * FROM $0) SELECT * FROM t WHERE a $1 AND "
+                  "b IN (10, 20) AND $2 AND $3 ORDER BY $4", table, first, last, comparison, order);
+              ScanModeCounter modes;
+              const auto rows = conn_->FetchAllAsString(statement);
+              if (flag && table != std::string("rcn") && order[1] == ',') {
+                variable_scans += modes.variable();
+              }
+              ASSERT_TRUE(rows.ok())
+                  << "flag " << flag << ": " << statement << ": " << rows.status();
+              ASSERT_EQ(*rows, ASSERT_RESULT(conn_->FetchAllAsString(expected)))
+                  << "flag " << flag << ": " << statement;
+            }
+          }
+        }
+      }
+    }
+  }
+  // Only in variable mode does the scan decode the bound.
+  ASSERT_GT(variable_scans, 0);
+}
+
 // Results should be the same as without bloom filters. Small pages stop the scan inside and between
 // combinations.
 TEST_F(PgBloomFilterPrefixEqualityInListTest, RowsSameAsWithFiltersOff) {
@@ -804,6 +883,14 @@ TEST_F(PgBloomFilterPrefixEqualityInListTest, RowsSameAsWithFiltersOff) {
         setting, "SELECT DISTINCT k2, k3 FROM h3 WHERE k1 = 2 AND k2 = 3 AND k3 IN (2, 3, 4)");
   }
 
+  for (const auto& [setting, statement] : statements) {
+    if (statement.find("YbBatchedNL") != std::string::npos) {
+      const auto plan = ASSERT_RESULT(conn_->FetchAllAsString("EXPLAIN " + statement));
+      ASSERT_STR_CONTAINS(plan, "YB Batched Nested Loop Join");
+      ASSERT_STR_CONTAINS(plan, "= ANY (ARRAY[ROW(");
+    }
+  }
+
   // Pages end inside a combination (1, 5) or between two (12, because each combination has 12
   // rows).
   auto run_all = [&]() -> Result<std::vector<std::string>> {
@@ -815,9 +902,9 @@ TEST_F(PgBloomFilterPrefixEqualityInListTest, RowsSameAsWithFiltersOff) {
         if (!setting.empty()) {
           RETURN_NOT_OK(conn_->Execute(setting));
         }
-        auto rows = conn_->FetchAllAsString(statement);
-        result.push_back(Format("limit $0, $1, $2 -> $3", limit, setting, statement,
-                                rows.ok() ? *rows : "ERROR " + rows.status().ToString()));
+        // An error would be the same without bloom filters, so don't compare it.
+        const auto rows = VERIFY_RESULT_PREPEND(conn_->FetchAllAsString(statement), statement);
+        result.push_back(Format("limit $0, $1, $2 -> $3", limit, setting, statement, rows));
       }
     }
     return result;
@@ -880,6 +967,7 @@ TEST_F(PgBloomFilterPrefixConflictTest, WholeKeyIntentFindsConflictInEachFileKin
       "INSERT INTO t SELECT i / 100, i / 10 % 10, i % 10, i FROM generate_series(0, 999) i"));
   ASSERT_OK(Flush());
   int row = 100;
+  auto expected_files = ASSERT_RESULT(Files("t"));
   for (bool flag : {false, true}) {
     row += 111;
     const auto key = Format("a = $0 AND b = $1 AND c = $2", row / 100, row / 10 % 10, row % 10);
@@ -891,10 +979,12 @@ TEST_F(PgBloomFilterPrefixConflictTest, WholeKeyIntentFindsConflictInEachFileKin
     ASSERT_EQ(ASSERT_RESULT(LockAfterConcurrentUpdate(
                   "t", update, "SELECT v FROM t WHERE a = 9 AND b = 8 AND c = 7 FOR UPDATE", flag)),
               "987") << flag;
+    // Each of the two updates wrote one SST file.
+    expected_files.insert(
+        expected_files.end(), 2, Expected(flag ? "DocKeyPrefixFilter.2" : "DocKeyV3Filter"));
+    std::sort(expected_files.begin(), expected_files.end());
+    ASSERT_EQ(ASSERT_RESULT(Files("t")), expected_files) << flag;
   }
-  const auto files = ASSERT_RESULT(Files("t"));
-  ASSERT_EQ(std::set<std::string>(files.begin(), files.end()),
-            (std::set<std::string>{Expected("DocKeyPrefixFilter.2"), Expected("DocKeyV3Filter")}));
 }
 
 // The vector index doesn't have a value, so we should use the value of the primary table.
@@ -1308,12 +1398,28 @@ TEST_F(PgBloomFilterPrefixCreateTableTest, LikeCopiesKeyValue) {
       }
       ASSERT_EQ(count, 1) << AsString(notices_);
     }
-    // Results should be the same as for a key without a value.
+    // Results should be the same as for a key without a value, errors included.
+    const auto check_same = [](const Status& with_value, const std::string& name,
+                               const Status& without, const std::string& name_without) {
+      ASSERT_EQ(with_value.ok(), without.ok()) << with_value << " vs " << without;
+      if (with_value.ok()) {
+        return;
+      }
+      const auto error = [](const Status& status, const std::string& table) {
+        auto text = status.ToString();
+        text.erase(0, text.find("ERROR:"));
+        boost::replace_all(text, table, "<table>");
+        return text;
+      };
+      ASSERT_STR_CONTAINS(with_value.ToString(), "ERROR:");
+      ASSERT_EQ(error(with_value, name), error(without, name_without));
+    };
     auto with_value = conn_->ExecuteFormat(
         "CREATE TABLE lgh_$0 (LIKE hsrc INCLUDING INDEXES) TABLEGROUP tg_$0", suffix);
     auto without = conn_->ExecuteFormat(
         "CREATE TABLE lgh0_$0 (LIKE hsrc0 INCLUDING INDEXES) TABLEGROUP tg_$0", suffix);
-    ASSERT_EQ(with_value.ok(), without.ok()) << with_value << " vs " << without;
+    ASSERT_NO_FATALS(check_same(
+        with_value, Format("lgh_$0", suffix), without, Format("lgh0_$0", suffix)));
     with_value = conn_->ExecuteFormat("CREATE TEMP TABLE ltt_$0 (LIKE src INCLUDING ALL)", suffix);
     ASSERT_OK(conn_->Execute(
         "CREATE TABLE src0_" + std::string(suffix) +
@@ -1322,7 +1428,8 @@ TEST_F(PgBloomFilterPrefixCreateTableTest, LikeCopiesKeyValue) {
         "CREATE TEMP TABLE ltt0_$0 (LIKE src0_$0 INCLUDING ALL)", suffix);
     LOG(INFO) << "Copy into a temporary table, flag " << suffix << ": " << with_value
               << " vs without a value: " << without;
-    ASSERT_EQ(with_value.ok(), without.ok()) << with_value << " vs " << without;
+    ASSERT_NO_FATALS(check_same(
+        with_value, Format("ltt_$0", suffix), without, Format("ltt0_$0", suffix)));
   }
   SetFlag(true);
 
@@ -1337,14 +1444,49 @@ TEST_F(PgBloomFilterPrefixCreateTableTest, LikeCopiesKeyValue) {
         static_cast<std::vector<std::string>*>(arg)->push_back(message);
       },
       &colo_notices);
-  ASSERT_OK(colo.Execute("CREATE TABLE lc (LIKE src INCLUDING ALL)"));
-  ASSERT_EQ(ASSERT_RESULT(KeyReloptions(&colo, "lc")), "none");
-  ASSERT_EQ(colo_notices.size(), 1) << AsString(colo_notices);
-  ASSERT_STR_CONTAINS(colo_notices.front(), kParam);
-  ASSERT_STR_CONTAINS(colo_notices.front(), "lc");
+  for (bool flag : {true, false}) {
+    ASSERT_OK(SetSetting(flag, &colo));
+    for (const auto& clause : {"INDEXES", "ALL"}) {
+      const auto table = Format("lc_$0_$1", flag ? "on" : "off", clause[0] == 'I' ? "i" : "a");
+      colo_notices.clear();
+      ASSERT_OK(colo.ExecuteFormat("CREATE TABLE $0 (LIKE src INCLUDING $1)", table, clause));
+      ASSERT_EQ(ASSERT_RESULT(KeyReloptions(&colo, table)), "none");
+      ASSERT_EQ(colo_notices.size(), 1) << AsString(colo_notices);
+      ASSERT_STR_CONTAINS(colo_notices.front(), kParam);
+      ASSERT_STR_CONTAINS(colo_notices.front(), table);
+    }
+  }
+  ASSERT_OK(SetSetting(true));
 
   auto s = conn_->Execute("CREATE TABLE lp (LIKE src INCLUDING INDEXES) PARTITION BY RANGE (k1)");
   ASSERT_OK(CheckError(s, YBPgErrorCode::YB_PG_FEATURE_NOT_SUPPORTED));
+}
+
+// The other ways to write the key's WITH, and a value that covers all key columns.
+TEST_F(PgBloomFilterPrefixCreateTableTest, KeyFormsWriteFilter) {
+  ASSERT_OK(conn_->ExecuteFormat(
+      "CREATE TABLE cc (k1 INT PRIMARY KEY WITH ($0 = 1), k2 INT)", kParam));
+  ASSERT_OK(conn_->ExecuteFormat(
+      "CREATE TABLE all_columns (k1 INT, k2 INT, v INT, PRIMARY KEY (k1 ASC, k2 ASC) "
+      "WITH ($0 = 2))", kParam));
+  ASSERT_OK(conn_->Execute(
+      "CREATE TABLE parent (k1 INT NOT NULL, k2 INT NOT NULL, v INT) PARTITION BY RANGE (k1)"));
+  ASSERT_OK(conn_->ExecuteFormat(
+      "CREATE TABLE part PARTITION OF parent (PRIMARY KEY (k1 ASC, k2 ASC) WITH ($0 = 2)) "
+      "FOR VALUES FROM (0) TO (1000)", kParam));
+  for (const auto& [table, filter] : {
+           std::pair{"cc", "DocKeyPrefixFilter.1"}, {"all_columns", "DocKeyPrefixFilter.2"},
+           {"part", "DocKeyPrefixFilter.2"}}) {
+    ASSERT_OK(conn_->ExecuteFormat(
+        "INSERT INTO $0 (k1, k2) SELECT i, i FROM generate_series(0, $1) i", table,
+        kRowsPerFile - 1));
+    ASSERT_OK(Flush());
+    const auto files = ASSERT_RESULT(Files(table));
+    ASSERT_FALSE(files.empty()) << table;
+    for (const auto& file : files) {
+      ASSERT_EQ(file, Expected(filter)) << table;
+    }
+  }
 }
 
 TEST_F(PgBloomFilterPrefixCreateTableTest, KeyTextForRebuild) {
@@ -1630,6 +1772,7 @@ TEST_F(PgBloomFilterPrefixStatementTest, StatementCheck) {
       {Format("ALTER INDEX tv_pkey SET ($0 = 2)", P), O::kFr13, O::kS9},
       {Format("ALTER INDEX tv_pkey RESET ($0)", P), O::kFr13, O::kS9},
       {Format("ALTER INDEX tn_pkey SET ($0 = 1)", P), O::kFr13, O::kS9},
+      {Format("ALTER INDEX tn_pkey RESET ($0)", P), O::kFr13, O::kS9},
       {Format("ALTER INDEX tn_v SET ($0 = 1)", P), O::kFr13, O::kS9},
       {Format("ALTER INDEX tn_v RESET ($0)", P), O::kFr13, O::kS9},
       {Format("ALTER MATERIALIZED VIEW mv SET ($0 = 1)", P), O::kFr13, O::kS9},
@@ -2129,6 +2272,9 @@ class PgBloomFilterPrefixCorrectnessTest : public PgTabletSplitTestBase {
     }
     // The same reads in pages, ending inside an IN-list combination and between two.
     for (int limit : {1, 7}) {
+      if (limit == 1 && IsTsan()) {
+        continue;  // Too many requests for the test time limit.
+      }
       RETURN_NOT_OK(conn.ExecuteFormat("SET yb_fetch_row_limit = $0", limit));
       for (const auto& statement : statements) {
         if (statement.find(" IN (") != std::string::npos) {
@@ -2151,7 +2297,8 @@ class PgBloomFilterPrefixCorrectnessTest : public PgTabletSplitTestBase {
     result.push_back(fetch + " -> " + VERIFY_RESULT(conn.FetchAllAsString(fetch)));
     // An insert that hits an existing row.
     auto insert = conn.ExecuteFormat("INSERT INTO rm VALUES $0", RangeRow(kRowsPerBatch + 1));
-    result.push_back(Format("insert existing row -> $0", insert.ok() ? "OK" : "error"));
+    SCHECK(!insert.ok(), IllegalState, "Inserted an existing row");
+    SCHECK_STR_CONTAINS(insert.ToString(), "duplicate key value violates unique constraint");
     // The transaction is rolled back, so the data doesn't change.
     for (int deleted : {0, 1}) {
       RETURN_NOT_OK(conn.Execute("BEGIN"));
@@ -2165,8 +2312,10 @@ class PgBloomFilterPrefixCorrectnessTest : public PgTabletSplitTestBase {
         rows.push_back(Format("(9999, $0, $1, $2, $3, $4)", i % 6, i % 7, i % 10, i, i % 5));
       }
       auto s = conn.ExecuteFormat("INSERT INTO fk VALUES $0", JoinStrings(rows, ", "));
-      result.push_back(Format("foreign key check, deleted $0 -> $1", deleted,
-                              s.ok() ? "OK" : "error"));
+      SCHECK_EQ(s.ok(), !deleted, IllegalState, Format("Foreign key check: $0", s));
+      if (deleted) {
+        SCHECK_STR_CONTAINS(s.ToString(), "violates foreign key constraint");
+      }
       RETURN_NOT_OK(conn.Execute("ROLLBACK"));
     }
     // A vector search, which fetches the rows it finds by key.
@@ -2180,8 +2329,10 @@ class PgBloomFilterPrefixCorrectnessTest : public PgTabletSplitTestBase {
               RangeKeyEqualities(kRowsPerBatch + 6, 9)},
              {"hm", HashKeyEqualities(kRowsPerBatch + 5),
               HashKeyEqualities(kRowsPerBatch + 6)}}) {
-      result.push_back(Format("conflict check on $0 -> $1", table,
-                              VERIFY_RESULT(ConflictOutcome(table, conflict, other))));
+      const auto outcome = VERIFY_RESULT(ConflictOutcome(table, conflict, other));
+      SCHECK(outcome.ends_with("; conflict; ") && !outcome.starts_with("conflict"), IllegalState,
+             Format("Conflict check on $0: $1", table, outcome));
+      result.push_back(Format("conflict check on $0 -> $1", table, outcome));
     }
     return result;
   }
@@ -2198,6 +2349,14 @@ class PgBloomFilterPrefixCorrectnessTest : public PgTabletSplitTestBase {
       RETURN_NOT_OK(conn1.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
       RETURN_NOT_OK(conn1.FetchRow<PGUint64>(Format("SELECT COUNT(*) FROM $0", table)));
       RETURN_NOT_OK(conn2.ExecuteFormat("UPDATE $0 SET v = v WHERE $1", table, update));
+      // Only SST files have bloom filters. Intents of transactions rolled back earlier can stay on
+      // a follower for long, but only leaders check conflicts.
+      RETURN_NOT_OK(WaitFor([this] {
+        return CountIntents(cluster_.get(), [](const auto& peer) {
+          return peer->LeaderStatus() != consensus::LeaderStatus::NOT_LEADER;
+        }) == 0;
+      }, 30s * kTimeMultiplier, "Intents of leaders applied"));
+      RETURN_NOT_OK(cluster_->FlushTablets());
       auto rows = conn1.FetchAllAsString(
           Format("SELECT * FROM $0 WHERE $1 FOR UPDATE", table, lock_on));
       RETURN_NOT_OK(conn1.RollbackTransaction());
@@ -2213,16 +2372,12 @@ class PgBloomFilterPrefixCorrectnessTest : public PgTabletSplitTestBase {
   }
 
   // The result only depends on the data, so we can reuse it until the data changes.
-  Result<std::vector<std::string>> ReadsWithFiltersOff(bool restart_back) {
+  Result<std::vector<std::string>> ReadsWithFiltersOff() {
     RETURN_NOT_OK(Flush());
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_use_docdb_aware_bloom_filter) = false;
     RETURN_NOT_OK(RestartCluster());
     auto result = VERIFY_RESULT(RunReads());
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_use_docdb_aware_bloom_filter) = true;
-    if (restart_back) {
-      RETURN_NOT_OK(RestartCluster());
-      conn_ = std::make_unique<PGConn>(VERIFY_RESULT(Connect()));
-    }
     return result;
   }
 
@@ -2244,8 +2399,14 @@ class PgBloomFilterPrefixCorrectnessTest : public PgTabletSplitTestBase {
     auto table_id = VERIFY_RESULT(GetTableIDFromTableName(table));
     const auto uuid = cluster_->mini_tablet_server(tserver)->fs_manager().uuid();
     return WaitFor([this, &table_id, &uuid]() -> Result<bool> {
-      bool done = true;
-      for (const auto& peer : ListTableActiveTabletLeadersPeers(cluster_.get(), table_id)) {
+      // A tablet has no leader for a while after its leader steps down.
+      std::set<TabletId> tablets;
+      for (const auto& peer : ListTableActiveTabletPeers(cluster_.get(), table_id)) {
+        tablets.insert(peer->tablet_id());
+      }
+      const auto leaders = ListTableActiveTabletLeadersPeers(cluster_.get(), table_id);
+      bool done = leaders.size() == tablets.size();
+      for (const auto& peer : leaders) {
         if (peer->permanent_uuid() != uuid) {
           done = false;
           WARN_NOT_OK(StepDown(peer, uuid, ForceStepDown::kTrue), "StepDown failed");
@@ -2274,7 +2435,13 @@ TEST_F(PgBloomFilterPrefixCorrectnessTest, NoWrongResults) {
   SetFlag(false);
   phases.emplace_back("flag off at run time", ASSERT_RESULT(RunReads()));
   SetFlag(true);
+  ASSERT_NO_FATALS(ExpectSame(phases, ASSERT_RESULT(ReadsWithFiltersOff())));
+}
 
+TEST_F(PgBloomFilterPrefixCorrectnessTest, NoWrongResultsOnEachTserver) {
+  ASSERT_NO_FATALS(SetUpConn());
+  ASSERT_NO_FATALS(Build());
+  PhaseReads phases;
   // Leaders on each tserver, whose replicas hold different SST files.
   for (size_t tserver = 0; tserver != NumTabletServers(); ++tserver) {
     ASSERT_OK(MoveLeaders("rm", tserver));
@@ -2282,22 +2449,49 @@ TEST_F(PgBloomFilterPrefixCorrectnessTest, NoWrongResults) {
     phases.emplace_back(Format("leaders on tserver $0", tserver), ASSERT_RESULT(RunReads()));
   }
 
-  // A split: the children keep the parent's SST files until they compact.
+  ASSERT_NO_FATALS(ExpectSame(phases, ASSERT_RESULT(ReadsWithFiltersOff())));
+}
+
+// The children keep the parent's SST files until they compact.
+TEST_F(PgBloomFilterPrefixCorrectnessTest, NoWrongResultsAfterSplit) {
+  ASSERT_NO_FATALS(SetUpConn());
+  ASSERT_NO_FATALS(Build());
+  PhaseReads phases;
   for (const auto& table : {"rm", "hm"}) {
     ASSERT_OK(SplitSingleTabletAndWaitForActiveChildTablets(
         ASSERT_RESULT(GetTableIDFromTableName(table))));
   }
   ASSERT_EQ(ASSERT_RESULT(FilterNames("rm")).size(), 2);
   phases.emplace_back("split", ASSERT_RESULT(RunReads()));
+  SetFlag(false);
+  phases.emplace_back("split, flag off", ASSERT_RESULT(RunReads()));
+  SetFlag(true);
   ASSERT_OK(cluster_->CompactTablets());
   ASSERT_EQ(ASSERT_RESULT(FilterNames("rm")), std::set<std::string>{"DocKeyPrefixFilter.7"});
   ASSERT_EQ(ASSERT_RESULT(FilterNames("hm")), std::set<std::string>{"DocKeyPrefixFilter.3"});
   phases.emplace_back("split children compacted", ASSERT_RESULT(RunReads()));
-  ASSERT_NO_FATALS(ExpectSame(phases, ASSERT_RESULT(ReadsWithFiltersOff(true))));
-  phases.clear();
+  ASSERT_NO_FATALS(ExpectSame(phases, ASSERT_RESULT(ReadsWithFiltersOff())));
+}
 
-  // This changes the data, so later phases need a new result without bloom filters.
+class PgBloomFilterPrefixBootstrapTest : public PgBloomFilterPrefixCorrectnessTest {
+ protected:
+  void SetUp() override {
+    // Otherwise a restarted tserver would get the missing rows from the leader's log or its cache,
+    // without a remote bootstrap.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_cache_size_limit_mb) = 0;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_min_segments_to_retain) = 1;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_min_seconds_to_retain) = 0;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_retryable_request_timeout_secs) = 0;
+    PgBloomFilterPrefixCorrectnessTest::SetUp();
+  }
+};
+
+TEST_F(PgBloomFilterPrefixBootstrapTest, NoWrongResultsAfterRemoteBootstrap) {
+  ASSERT_NO_FATALS(SetUpConn());
+  ASSERT_NO_FATALS(Build());
+  PhaseReads phases;
   auto* bootstrapped = cluster_->mini_tablet_server(2);
+  const auto bootstrapped_uuid = bootstrapped->fs_manager().uuid();
   bootstrapped->Shutdown();
   ASSERT_OK(WriteBatch(conn_.get(), next_batch_++));
   ASSERT_OK(Flush());
@@ -2310,18 +2504,39 @@ TEST_F(PgBloomFilterPrefixCorrectnessTest, NoWrongResults) {
   ASSERT_OK(WriteBatch(conn_.get(), next_batch_++));
   ASSERT_OK(Flush());
   ASSERT_OK(cluster_->CleanTabletLogs());
+  std::vector<std::unique_ptr<StringWaiterLogSink>> bootstrap_waiters;
+  for (const auto& table : {"rm", "hm"}) {
+    std::set<TabletId> tablet_ids;
+    for (const auto& peer : ListTableActiveTabletPeers(
+             cluster_.get(), ASSERT_RESULT(GetTableIDFromTableName(table)))) {
+      tablet_ids.insert(peer->tablet_id());
+    }
+    for (const auto& tablet_id : tablet_ids) {
+      bootstrap_waiters.push_back(std::make_unique<StringWaiterLogSink>(
+          Format("T $0 P $1: Remote bootstrap for tablet ended successfully", tablet_id,
+                 bootstrapped_uuid)));
+    }
+  }
   ASSERT_OK(bootstrapped->Start());
+  for (const auto& waiter : bootstrap_waiters) {
+    ASSERT_OK(waiter->WaitFor(60s * kTimeMultiplier));
+  }
   ASSERT_OK(MoveLeaders("rm", 2));
   ASSERT_OK(MoveLeaders("hm", 2));
   phases.emplace_back("remote bootstrap", ASSERT_RESULT(RunReads()));
+  SetFlag(false);
+  phases.emplace_back("remote bootstrap, flag off", ASSERT_RESULT(RunReads()));
+  SetFlag(true);
 
   // A tserver restart, and a compaction.
   ASSERT_OK(cluster_->mini_tablet_server(1)->Restart());
   ASSERT_OK(cluster_->WaitForAllTabletServers());
+  ASSERT_OK(MoveLeaders("rm", 1));
+  ASSERT_OK(MoveLeaders("hm", 1));
   phases.emplace_back("tserver restart", ASSERT_RESULT(RunReads()));
   ASSERT_OK(cluster_->CompactTablets());
   phases.emplace_back("compacted", ASSERT_RESULT(RunReads()));
-  ASSERT_NO_FATALS(ExpectSame(phases, ASSERT_RESULT(ReadsWithFiltersOff(false))));
+  ASSERT_NO_FATALS(ExpectSame(phases, ASSERT_RESULT(ReadsWithFiltersOff())));
 }
 
 TEST_F(PgBloomFilterPrefixCorrectnessTest, NoWrongResultsWithoutVariableMode) {
@@ -2330,7 +2545,7 @@ TEST_F(PgBloomFilterPrefixCorrectnessTest, NoWrongResultsWithoutVariableMode) {
   ASSERT_NO_FATALS(Build());
   PhaseReads phases;
   phases.emplace_back("built, variable mode off", ASSERT_RESULT(RunReads()));
-  ASSERT_NO_FATALS(ExpectSame(phases, ASSERT_RESULT(ReadsWithFiltersOff(false))));
+  ASSERT_NO_FATALS(ExpectSame(phases, ASSERT_RESULT(ReadsWithFiltersOff())));
 }
 
 } // namespace yb::pgwrapper
