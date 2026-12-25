@@ -83,6 +83,7 @@ class MiniTabletServer;
 }
 
 YB_DEFINE_ENUM(ListPeersFilter, (kAll)(kLeaders)(kNonLeaders));
+YB_STRONGLY_TYPED_BOOL(ActiveTabletsOnly);
 YB_STRONGLY_TYPED_BOOL(ForceStepDown);
 YB_STRONGLY_TYPED_BOOL(RequireLeaderIsReady)
 YB_STRONGLY_TYPED_BOOL(WaitForApplied);
@@ -485,10 +486,13 @@ Status WaitForLeaderOfSingleTablet(
     MiniCluster* cluster, const TabletId& leader, MonoDelta duration,
     const std::string& description);
 
+// ActiveTabletsOnly::kTrue skips inactive tablets (e.g. split parents), which may have no leader,
+// and waits for the table to have at least one active tablet.
 Status WaitForTableLeaders(
     MiniCluster* cluster, const TableId& table_id, CoarseTimePoint deadline,
-    RequireLeaderIsReady require_leader_is_ready = RequireLeaderIsReady::kFalse);
+    RequireLeaderIsReady require_leader_is_ready, ActiveTabletsOnly active_tablets_only);
 
+// Also waits for leaders of inactive tablets.
 Status WaitForTableLeaders(
     MiniCluster* cluster, const TableId& table_id, CoarseDuration timeout,
     RequireLeaderIsReady require_leader_is_ready = RequireLeaderIsReady::kFalse);

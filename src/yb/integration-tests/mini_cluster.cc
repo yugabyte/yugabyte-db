@@ -1270,18 +1270,9 @@ std::vector<tablet::TabletPeerPtr> ListTableActiveTabletLeadersPeers(
 Result<std::vector<tablet::TabletPeerPtr>> ListTableActiveTabletLeadersPeers(
     MiniCluster* cluster, const TableId& table_id, CoarseDuration timeout) {
   if (timeout != CoarseDuration::zero()) {
-    // WaitForTableLeaders does not fit: it also waits for inactive tablets (e.g. split parents),
-    // which may have no leader, and succeeds when no tablets are found.
-    const auto deadline = CoarseMonoClock::Now() + timeout;
-    std::unordered_set<string> tablet_ids;
-    RETURN_NOT_OK(Wait([cluster, &table_id, &tablet_ids] {
-      tablet_ids = ListActiveTabletIdsForTable(cluster, table_id);
-      return !tablet_ids.empty();
-    }, deadline, Format("Waiting for active tablets of table $0", table_id)));
-    for (const auto& tablet_id : tablet_ids) {
-      RETURN_NOT_OK(WaitUntilTabletHasLeader(
-          cluster, tablet_id, deadline, RequireLeaderIsReady::kTrue));
-    }
+    RETURN_NOT_OK(WaitForTableLeaders(
+        cluster, table_id, CoarseMonoClock::Now() + timeout, RequireLeaderIsReady::kTrue,
+        ActiveTabletsOnly::kTrue));
   }
   return ListTableActiveTabletLeadersPeers(cluster, table_id);
 }
@@ -1443,8 +1434,17 @@ Status WaitUntilTabletHasLeader(
 
 Status WaitForTableLeaders(
     MiniCluster* cluster, const TableId& table_id, CoarseTimePoint deadline,
-    RequireLeaderIsReady require_leader_is_ready) {
-  for (const auto& tablet_id : ListTabletIdsForTable(cluster, table_id)) {
+    RequireLeaderIsReady require_leader_is_ready, ActiveTabletsOnly active_tablets_only) {
+  std::unordered_set<string> tablet_ids;
+  if (active_tablets_only) {
+    RETURN_NOT_OK(Wait([cluster, &table_id, &tablet_ids] {
+      tablet_ids = ListActiveTabletIdsForTable(cluster, table_id);
+      return !tablet_ids.empty();
+    }, deadline, Format("Waiting for active tablets of table $0", table_id)));
+  } else {
+    tablet_ids = ListTabletIdsForTable(cluster, table_id);
+  }
+  for (const auto& tablet_id : tablet_ids) {
     RETURN_NOT_OK(WaitUntilTabletHasLeader(cluster, tablet_id, deadline, require_leader_is_ready));
   }
   return Status::OK();
@@ -1454,7 +1454,8 @@ Status WaitForTableLeaders(
     MiniCluster* cluster, const TableId& table_id, CoarseDuration timeout,
     RequireLeaderIsReady require_leader_is_ready) {
   return WaitForTableLeaders(
-      cluster, table_id, CoarseMonoClock::Now() + timeout, require_leader_is_ready);
+      cluster, table_id, CoarseMonoClock::Now() + timeout, require_leader_is_ready,
+      ActiveTabletsOnly::kFalse);
 }
 
 Status WaitUntilMasterHasLeader(MiniCluster* cluster, MonoDelta timeout) {
