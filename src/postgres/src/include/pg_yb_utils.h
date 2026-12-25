@@ -2013,6 +2013,9 @@ extern YbcAdvisoryLockId GetYBAdvisoryLockId(LOCKTAG tag);
 extern YbcAdvisoryLockId YbSubscriptionAdvisoryLockId(Oid subid);
 extern void YbResetCatalogReadState(void);
 extern void YbLockSubscriptionForUpdate(Oid subid);
+extern bool YbSubscriptionsSupported(void);
+extern int	YbSubscriptionsUnsupportedDetail(void);
+extern void YbRequireSubscriptionDdlTxnBlock(void);
 extern bool HandleStatusIgnoreSkipLocking(YbcStatus status);
 
 /*
@@ -2038,8 +2041,8 @@ extern void YbAssertSubscriptionInvalsOnly(void);
 /*
  * Run a catalog write made outside a DDL statement, such as by a logical
  * replication worker, as DDL of the given mode.  It joins the enclosing
- * transaction, so transactional DDL is required (YBAddDdlTxnState asserts
- * it).
+ * transaction, so it requires transactional DDL and fails without it
+ * (YbRequireSubscriptionDdlTxnBlock).
  *
  * YB_DDL_MODE_VERSION_INCREMENT: other nodes must refresh their cached rows.
  * For the pg_subscription writes DisableSubscription, UpdateTwoPhaseState and
@@ -2059,7 +2062,10 @@ extern void YbAssertSubscriptionInvalsOnly(void);
 #define YB_BEGIN_SYS_TABLE_WRITE(mode) \
 	do { \
 		if (IsYugaByteEnabled()) \
+		{ \
+			YbRequireSubscriptionDdlTxnBlock(); \
 			YBAddDdlTxnState(mode); \
+		} \
 	} while (0)
 
 #define YB_END_SYS_TABLE_WRITE() \

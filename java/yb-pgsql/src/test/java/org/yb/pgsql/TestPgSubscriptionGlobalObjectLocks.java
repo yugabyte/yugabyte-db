@@ -37,6 +37,8 @@ import org.yb.minicluster.MiniYBDaemon;
 @RunWith(value = YBTestRunner.class)
 public class TestPgSubscriptionGlobalObjectLocks extends BasePgSubscriptionLifecycleTest {
   private static final String DETAIL = "disable_global_object_locks is set";
+  private static final String TXN_DDL_ERROR =
+      "logical replication subscriptions require transactional DDL";
 
   @Override
   protected int getInitialNumTServers() {
@@ -50,12 +52,21 @@ public class TestPgSubscriptionGlobalObjectLocks extends BasePgSubscriptionLifec
 
   /**
    * A subscription created with global object locks on gets no apply worker once the cluster
-   * restarts with disable_global_object_locks, and CREATE SUBSCRIPTION is refused.
+   * restarts with disable_global_object_locks, which also turns transactional DDL off.  CREATE
+   * SUBSCRIPTION is refused then, and so is DDL that changes an existing subscription's table
+   * states.  Once the cluster restarts without the flag, that DDL succeeds.
    */
   @Test
   public void testNoSubscriptionWithoutGlobalObjectLocks() throws Exception {
     try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE DATABASE " + PUB_DB);
       stmt.execute("CREATE DATABASE " + SUB_DB);
+    }
+    try (Connection conn = getConnectionBuilder().withDatabase(PUB_DB).connect();
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE TABLE t1 (id INT PRIMARY KEY)");
+      stmt.execute("CREATE TABLE t2 (id INT PRIMARY KEY)");
+      stmt.execute("CREATE PUBLICATION " + PUB_NAME + " FOR TABLE t1, t2");
     }
     try (Connection conn = getConnectionBuilder().withDatabase(SUB_DB).connect();
          Statement stmt = conn.createStatement()) {
@@ -63,23 +74,17 @@ public class TestPgSubscriptionGlobalObjectLocks extends BasePgSubscriptionLifec
       // connects.
       stmt.execute(createSubscriptionSql(SUB_NAME, PUB_NAME,
           "connect = false, enabled = false, slot_name = 'unused_slot'"));
+      // Connects only to read the publication's tables, giving it a pg_subscription_rel row each.
+      stmt.execute("CREATE TABLE t1 (id INT PRIMARY KEY)");
+      stmt.execute("CREATE TABLE t2 (id INT PRIMARY KEY)");
+      stmt.execute(createSubscriptionSql("rel_sub", PUB_NAME,
+          "enabled = false, create_slot = false, slot_name = NONE, copy_data = false"));
+      assertEquals(2, relStateCount(stmt));
     }
 
-    // disable_global_object_locks is NON_RUNTIME.  restart() reuses each daemon's command line,
-    // which reads this flagfile; the cluster is recreated for the next class.
+    // disable_global_object_locks is NON_RUNTIME; the cluster is recreated for the next class.
     markClusterNeedsRecreation();
-    Path flagsFile = Paths.get(TestUtils.getFlagsPath());
-    byte[] flags = Files.readAllBytes(flagsFile);
-    Files.write(flagsFile, (new String(flags, StandardCharsets.UTF_8)
-        + "--disable_global_object_locks=true\n").getBytes(StandardCharsets.UTF_8));
-    try {
-      connection.close();
-      miniCluster.restart();
-      assertTrue(miniCluster.waitForTabletServers(1));
-    } finally {
-      Files.write(flagsFile, flags);
-    }
-    connection = getConnectionBuilder().connect();
+    restartWithExtraFlags("--disable_global_object_locks=true\n");
 
     AtomicBoolean warned = new AtomicBoolean();
     for (MiniYBDaemon tserver : miniCluster.getTabletServers().values()) {
@@ -112,6 +117,43 @@ public class TestPgSubscriptionGlobalObjectLocks extends BasePgSubscriptionLifec
       int pid = applyWorkerPid(conn, SUB_NAME);
       assertTrue("no apply worker may keep running; pid " + pid, pid == -1 || pid != first);
       assertEquals(0, tablesyncWorkerCount(conn, SUB_NAME));
+
+      // Each would remove one of rel_sub's pg_subscription_rel rows.
+      runInvalidQuery(stmt, "DROP TABLE t1", TXN_DDL_ERROR);
+      runInvalidQuery(stmt, "DROP SUBSCRIPTION rel_sub", TXN_DDL_ERROR);
+      assertEquals(2, relStateCount(stmt));
+      stmt.execute("ALTER SUBSCRIPTION " + SUB_NAME + " DISABLE");
     }
+
+    restartWithExtraFlags("");
+    try (Connection conn = getConnectionBuilder().withDatabase(SUB_DB).connect();
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("DROP TABLE t1");
+      stmt.execute("DROP SUBSCRIPTION rel_sub");
+      assertEquals(0, relStateCount(stmt));
+    }
+  }
+
+  /**
+   * Restarts the cluster with extraFlags appended to the flagfile.  restart() reuses each
+   * daemon's command line, which reads that file; it is restored afterwards.
+   */
+  private void restartWithExtraFlags(String extraFlags) throws Exception {
+    Path flagsFile = Paths.get(TestUtils.getFlagsPath());
+    byte[] flags = Files.readAllBytes(flagsFile);
+    Files.write(flagsFile, (new String(flags, StandardCharsets.UTF_8) + extraFlags)
+        .getBytes(StandardCharsets.UTF_8));
+    try {
+      connection.close();
+      miniCluster.restart();
+      assertTrue(miniCluster.waitForTabletServers(1));
+    } finally {
+      Files.write(flagsFile, flags);
+    }
+    connection = getConnectionBuilder().connect();
+  }
+
+  private static int relStateCount(Statement stmt) throws Exception {
+    return getSingleRow(stmt, "SELECT count(*) FROM pg_subscription_rel").getLong(0).intValue();
   }
 }

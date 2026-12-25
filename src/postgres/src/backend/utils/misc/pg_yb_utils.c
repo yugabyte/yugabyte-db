@@ -11734,3 +11734,41 @@ YbLockSubscriptionForUpdate(Oid subid)
 {
 	LockSharedObject(SubscriptionRelationId, subid, 0, AccessShareLock);
 }
+
+/*
+ * Whether this node has what logical replication subscriptions need:
+ * transactional DDL, which their catalog writes join (YB_BEGIN_SYS_TABLE_WRITE),
+ * and cluster-wide object locking and invalidation messages, which carry
+ * subscription DDL run on another node to this node's workers.  Call it in a
+ * transaction: whether that takes global object locks is latched per
+ * transaction.
+ */
+bool
+YbSubscriptionsSupported(void)
+{
+	return YBIsDdlTransactionBlockEnabled() &&
+		YBCUsingObjectLocksGloballyForCurrentTxn() &&
+		YbIsInvalidationMessageEnabled();
+}
+
+/* errdetail for !YbSubscriptionsSupported() */
+int
+YbSubscriptionsUnsupportedDetail(void)
+{
+	return errdetail("Subscriptions require transactional DDL (ysql_yb_ddl_transaction_block_enabled), cluster-wide object locking and invalidation messages (ysql_yb_enable_invalidation_messages, in per-database catalog version mode). Cluster-wide object locking, and with it transactional DDL, is off while disable_global_object_locks is set, and until the upgrade that turns it on is finalized.");
+}
+
+/*
+ * See YB_BEGIN_SYS_TABLE_WRITE.  Without transactional DDL, DDL that writes a
+ * subscription's catalog rows fails here, such as DROP SUBSCRIPTION or a DROP
+ * TABLE of a subscribed table; the workers do not start then.
+ */
+void
+YbRequireSubscriptionDdlTxnBlock(void)
+{
+	if (!YBIsDdlTransactionBlockEnabled())
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("logical replication subscriptions require transactional DDL"),
+				 errhint("Set ysql_yb_ddl_transaction_block_enabled. Transactional DDL is also off without cluster-wide object locking, such as while disable_global_object_locks is set.")));
+}
