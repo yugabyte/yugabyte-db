@@ -548,6 +548,14 @@ ProcessConfigFileInternal(const char *yb_config_file, GucContext context,
 		if (gconf->reset_source != PGC_S_FILE ||
 			(gconf->status & GUC_IS_IN_FILE))
 			continue;
+
+		/*
+		 * YB: Validation checks the file as a restart would apply it, and a
+		 * restart can remove any setting.
+		 */
+		if (yb_validating)
+			continue;
+
 		if (gconf->context < PGC_SIGHUP)
 		{
 			/* The removal can't be effective without a restart */
@@ -565,8 +573,6 @@ ProcessConfigFileInternal(const char *yb_config_file, GucContext context,
 		}
 
 		/* No more to do if we're just doing show_all_file_settings() */
-
-		/* YB: This also keeps us safe when using this code for validation. */
 		if (!applySettings)
 			continue;
 
