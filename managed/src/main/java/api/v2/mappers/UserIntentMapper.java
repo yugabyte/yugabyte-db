@@ -333,8 +333,7 @@ public interface UserIntentMapper {
             clusterPerProviderSpecToProviderSpecification(providerSpec);
         Provider provider = Provider.getOrBadRequest(providerSpec.getProvider());
         providerSpecification.setProviderType(provider.getCloudCode());
-        fillProviderSpecificationFromSpecs(
-            providerSpec.getNodesSpecs(), providerSpec.getNetworkingSpec(), providerSpecification);
+        fillProviderSpecificationFromSpecs(providerSpec.getNodesSpecs(), providerSpecification);
         userIntent.providerSpecifications.add(providerSpecification);
       }
     }
@@ -377,10 +376,7 @@ public interface UserIntentMapper {
           providerSpecification = clusterPerProviderSpecToProviderSpecification(providerSpec);
           Provider provider = Provider.getOrBadRequest(providerSpec.getProvider());
           providerSpecification.setProviderType(provider.getCloudCode());
-          fillProviderSpecificationFromSpecs(
-              providerSpec.getNodesSpecs(),
-              providerSpec.getNetworkingSpec(),
-              providerSpecification);
+          fillProviderSpecificationFromSpecs(providerSpec.getNodesSpecs(), providerSpecification);
           userIntent.providerSpecifications.add(providerSpecification);
         } else {
           applyClusterPerProviderSpecToProviderSpecification(providerSpec, providerSpecification);
@@ -1169,20 +1165,17 @@ public interface UserIntentMapper {
   @Mapping(target = "imageBundleUUID", source = "imageBundleUuid")
   @Mapping(target = "nodesSpecs", ignore = true)
   @Mapping(target = "providerType", ignore = true)
-  @Mapping(target = "enableLoadBalancer", ignore = true)
-  @Mapping(target = "exposingServiceState", ignore = true)
   UniverseDefinitionTaskParams.ProviderSpecification clusterPerProviderSpecToProviderSpecification(
       ClusterPerProviderSpec clusterPerProviderSpec);
 
   @InheritInverseConfiguration(name = "clusterPerProviderSpecToProviderSpecification")
   @Mapping(target = "nodesSpecs", source = "nodesSpecs")
-  @Mapping(target = "networkingSpec", source = ".")
+  @Mapping(target = "networkingSpec", ignore = true)
   ClusterPerProviderSpec providerSpecificationToClusterPerProviderSpec(
       UniverseDefinitionTaskParams.ProviderSpecification providerSpec);
 
   default void fillProviderSpecificationFromSpecs(
       ProviderRootNodesSpec nodesSpecs,
-      ClusterNetworkingSpec clusterNetworkingSpec,
       UniverseDefinitionTaskParams.ProviderSpecification providerSpecification) {
     if (nodesSpecs != null) {
       providerSpecification.setNodesSpecs(providerRootNodesSpecToRootNodesSpec(nodesSpecs));
@@ -1191,16 +1184,6 @@ public interface UserIntentMapper {
       // zones are in the placement (see Cluster.validate), but the intent's getters expect the
       // root to exist.
       providerSpecification.setNodesSpecs(new HierarchicalNodesSpec.RootNodesSpec());
-    }
-    if (clusterNetworkingSpec != null) {
-      if (clusterNetworkingSpec.getEnableLb() != null) {
-        providerSpecification.setEnableLoadBalancer(clusterNetworkingSpec.getEnableLb());
-      }
-      if (clusterNetworkingSpec.getEnableExposingService() != null) {
-        providerSpecification.setExposingServiceState(
-            UniverseDefinitionTaskParams.ExposingServiceState.valueOf(
-                clusterNetworkingSpec.getEnableExposingService().name()));
-      }
     }
   }
 
@@ -1224,8 +1207,6 @@ public interface UserIntentMapper {
     }
     applyProviderRootNodesSpecToProviderSpecification(
         providerSpec.getNodesSpecs(), providerSpecification);
-    fillProviderSpecificationFromSpecs(
-        null, providerSpec.getNetworkingSpec(), providerSpecification);
   }
 
   default void applyProviderRootNodesSpecToProviderSpecification(
@@ -1367,11 +1348,6 @@ public interface UserIntentMapper {
         .map(this::providerSpecificationToClusterPerProviderSpec)
         .collect(Collectors.toList());
   }
-
-  @Mapping(target = "enableLb", source = "enableLoadBalancer")
-  @Mapping(target = "enableExposingService", source = "exposingServiceState")
-  ClusterNetworkingSpec providerSpecificationToClusterNetworkingSpec(
-      UniverseDefinitionTaskParams.ProviderSpecification providerSpec);
 
   default void applyResizeProviderRootNodesSpecToProviderSpecification(
       ResizeProviderRootNodesSpec nodesSpec,
