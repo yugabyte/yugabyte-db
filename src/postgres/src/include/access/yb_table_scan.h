@@ -19,7 +19,12 @@
  *	  #32268 tracks that replacement for the accessors already here.
  *	  Besides yb_table_scan.c, only the executor nodes it covers
  *	  (nodeYbSeqscan.c, nodeTidscan.c, and nodeYbBitmapTablescan.c)
- *	  include this header.  Add an accessor here only when going
+ *	  and the logical replication apply worker's batched lookups
+ *	  (yb_apply_prefetch.c) include this header.  The lookups read
+ *	  rows at a list of ybctids, as nodeTidscan.c does, which no
+ *	  tableam call binds, and send several tables' scans before
+ *	  waiting on any, which table_scan_getnextslot cannot do: it
+ *	  waits on its first fetch.  Add an accessor here only when going
  *	  through tableam is blocked on #32268 itself, and list it
  *	  there.  yb_table_scan.c defines only the accessors declared
  *	  here.
