@@ -18,11 +18,11 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 
 #include "yb/rocksdb/db/dbformat.h"
-#include "yb/rocksdb/db/table_properties_collector.h"
 #include "yb/rocksdb/filter_policy.h"
 #include "yb/rocksdb/options.h"
 #include "yb/rocksdb/statistics.h"
@@ -36,7 +36,6 @@
 #include "yb/rocksdb/table/get_context.h"
 #include "yb/rocksdb/table/internal_iterator.h"
 #include "yb/rocksdb/table/meta_blocks.h"
-#include "yb/rocksdb/table/table_builder.h"
 #include "yb/rocksdb/util/coding.h"
 #include "yb/rocksdb/util/crc32c.h"
 #include "yb/rocksdb/util/file_reader_writer.h"
@@ -84,10 +83,12 @@ class NamedFixedSizePolicy : public FilterPolicy {
   std::unique_ptr<const FilterPolicy> builtin_;
 };
 
-std::string UserKey(int i) { return yb::Format("present-$0", 10000 + i); }
-std::string AbsentUserKey(int i) { return yb::Format("absent-$0", 10000 + i); }
-std::string IKey(const std::string& user_key) {
-  return InternalKey(user_key, 1, kTypeValue).Encode().ToString();
+std::vector<std::string> UserKeys(bool present) {
+  std::vector<std::string> result;
+  for (int i = 0; i < kNumKeys; ++i) {
+    result.push_back(yb::Format("$0-$1", present ? "present" : "absent", 10000 + i));
+  }
+  return result;
 }
 
 // Same policies as in DocDB versions that don't have DocKeyPrefixFilter.<k>. Don't add it here,
@@ -105,42 +106,14 @@ BlockBasedTableOptions ReaderTableOptions() {
   return opts;
 }
 
-// Writes an SST (single base file) with the given writer filter policy (nullptr = no bloom filter).
+// Writes an SST file with the given bloom filter policy (nullptr = no bloom filter).
 std::string WriteSst(std::shared_ptr<const FilterPolicy> writer_policy) {
-  BlockBasedTableOptions table_options;
-  table_options.block_cache = NewLRUCache(8 * 1024 * 1024);
-  table_options.filter_policy = std::move(writer_policy);
-  Options options;
-  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
-  options.compression = kNoCompression;
-  ImmutableCFOptions ioptions(options);
-  auto ikc = std::make_shared<InternalKeyComparator>(BytewiseComparator());
-  std::unique_ptr<WritableFileWriter> file_writer(
-      test::GetWritableFileWriter(new test::StringSink()));
-  IntTblPropCollectorFactories collectors;
-  auto builder = ioptions.table_factory->NewTableBuilder(
-      TableBuilderOptions(ioptions, ikc, collectors, kNoCompression, CompressionOptions(),
-                          /* skip_filters = */ false),
-      TablePropertiesCollectorFactory::Context::kUnknownColumnFamily, file_writer.get());
-  for (int i = 0; i < kNumKeys; ++i) {
-    builder->Add(IKey(UserKey(i)), "value");
-  }
-  CHECK_OK(builder->Finish());
-  CHECK_OK(file_writer->Flush());
-  return static_cast<test::StringSink*>(file_writer->writable_file())->contents();
-}
-
-std::unique_ptr<RandomAccessFileReader> NewReader(const std::string& contents) {
-  // test::GetRandomAccessFileReader() leaves env null, and StopWatch crashes because of this if a
-  // read has statistics.
-  return std::make_unique<RandomAccessFileReader>(
-      std::unique_ptr<RandomAccessFile>(new test::StringSource(contents, 1, false)),
-      Env::Default());
+  return test::WriteSst(std::move(writer_policy), UserKeys(/* present= */ true));
 }
 
 // Simulates an SST file with a second bloom filter from a later release.
 std::string AddMetaIndexEntry(const std::string& contents, const std::string& extra_key) {
-  auto file = NewReader(contents);
+  auto file = test::NewStringFileReader(contents);
   Footer footer;
   CHECK_OK(ReadFooterFromFile(file.get(), contents.size(), &footer, kBlockBasedTableMagicNumber));
   BlockContents metaindex_contents;
@@ -194,61 +167,49 @@ struct ReadResult {
   int found_by_get = 0;
   int absent_found_by_get = 0;
   int found_by_scan = 0;
-  int file_filter_true_present = 0;
-  int file_filter_true_absent = 0;
+  size_t file_filter_true_present = 0;
+  size_t file_filter_true_absent = 0;
   uint64_t checked = 0;
   uint64_t useful = 0;
 };
 
 ReadResult OpenAndRead(const std::string& contents) {
   ReadResult r;
-  auto table_options = ReaderTableOptions();
-  Options options;
-  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
-  options.statistics = CreateDBStatisticsForTests();
-  options.compression = kNoCompression;
-  ImmutableCFOptions ioptions(options);
-  EnvOptions soptions;
-  auto ikc = std::make_shared<InternalKeyComparator>(BytewiseComparator());
-  auto file_reader = NewReader(contents);
-  std::unique_ptr<TableReader> reader;
-  r.open_status = ioptions.table_factory->NewTableReader(
-      TableReaderOptions(ioptions, soptions, ikc), std::move(file_reader), contents.size(),
-      &reader);
+  test::OpenedSst sst(
+      std::shared_ptr<TableFactory>(NewBlockBasedTableFactory(ReaderTableOptions())), contents);
+  r.open_status = sst.open_status;
   LOG(INFO) << "Open status: " << r.open_status;
   if (!r.open_status.ok()) {
     return r;
   }
-  r.filter_policy_name = reader->GetTableProperties()->filter_policy_name;
+  r.filter_policy_name = sst.reader->GetTableProperties()->filter_policy_name;
 
-  for (int i = 0; i < kNumKeys; ++i) {
-    for (bool present : {true, false}) {
-      const auto user_key = present ? UserKey(i) : AbsentUserKey(i);
+  for (bool present : {true, false}) {
+    const auto user_keys = UserKeys(present);
+    for (const auto& user_key : user_keys) {
       std::string value;
       GetContext get_context(BytewiseComparator(), nullptr, nullptr, nullptr,
                              GetContext::kNotFound, user_key, &value, nullptr, nullptr, nullptr);
-      CHECK_OK(reader->Get(ReadOptions(), IKey(user_key), &get_context));
+      CHECK_OK(sst.reader->Get(
+          ReadOptions(), InternalKey(user_key, 1, kTypeValue).Encode(), &get_context));
       if (get_context.State() == GetContext::kFound) {
         ++(present ? r.found_by_get : r.absent_found_by_get);
       }
-      // DocDB iterator path.
-      BloomFilterAwareFileFilter file_filter(
-          /* policy_groups= */ std::numeric_limits<uint64_t>::max());
-      FilterKeyCache filter_key_cache(user_key);
-      if (file_filter.Filter(QueryOptions{}, user_key, &filter_key_cache, nullptr, reader.get())) {
-        ++(present ? r.file_filter_true_present : r.file_filter_true_absent);
-      }
     }
+    // DocDB iterator path.
+    (present ? r.file_filter_true_present : r.file_filter_true_absent) = sst.NumKeysKept(
+        BloomFilterAwareFileFilter(/* policy_groups= */ std::numeric_limits<uint64_t>::max()),
+        user_keys);
   }
 
-  std::unique_ptr<InternalIterator> iter(reader->NewIterator(ReadOptions()));
+  std::unique_ptr<InternalIterator> iter(sst.reader->NewIterator(ReadOptions()));
   for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
     ++r.found_by_scan;
   }
   CHECK_OK(iter->status());
 
-  r.checked = options.statistics->getTickerCount(BLOOM_FILTER_CHECKED);
-  r.useful = options.statistics->getTickerCount(BLOOM_FILTER_USEFUL);
+  r.checked = sst.options.statistics->getTickerCount(BLOOM_FILTER_CHECKED);
+  r.useful = sst.options.statistics->getTickerCount(BLOOM_FILTER_USEFUL);
   LOG(INFO) << yb::Format(
       "File filter_policy_name='$0' found_by_get=$1/$2 absent_found_by_get=$3 "
       "found_by_scan=$4 file_filter_true_present=$5 file_filter_true_absent=$6 "

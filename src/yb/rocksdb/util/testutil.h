@@ -55,7 +55,10 @@ DECLARE_bool(never_fsync);
 DECLARE_bool(TEST_enable_sync_points);
 
 namespace rocksdb {
+class BloomFilterAwareFileFilter;
 class SequentialFileReader;
+class TableReader;
+struct ImmutableCFOptions;
 
 class RocksDBTest : public ::testing::Test {
  public:
@@ -815,6 +818,29 @@ struct SstFilterInfo {
 
 // Reads SstFilterInfo from the base file (the one holding the metadata) of an SST file.
 yb::Result<SstFilterInfo> ReadSstFilterInfo(Env* env, const std::string& base_file_path);
+
+// Returns the contents of an SST file with a record for each user key and with a bloom filter of
+// filter_policy, or without a bloom filter if it is nullptr.
+std::string WriteSst(
+    std::shared_ptr<const FilterPolicy> filter_policy, std::vector<std::string> user_keys);
+
+std::unique_ptr<RandomAccessFileReader> NewStringFileReader(const std::string& contents);
+
+// An SST file opened from its contents. The reader keeps references to the options.
+struct OpenedSst {
+  OpenedSst(std::shared_ptr<TableFactory> table_factory, const std::string& contents);
+  ~OpenedSst();
+
+  // Returns for how many of the user keys file_filter doesn't exclude the SST file.
+  size_t NumKeysKept(
+      const BloomFilterAwareFileFilter& file_filter, const std::vector<std::string>& user_keys);
+
+  Options options;
+  std::unique_ptr<const ImmutableCFOptions> ioptions;
+  EnvOptions env_options;
+  Status open_status;
+  std::unique_ptr<TableReader> reader;
+};
 
 }  // namespace test
 }  // namespace rocksdb

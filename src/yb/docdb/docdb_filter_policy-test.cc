@@ -24,16 +24,12 @@
 #include "yb/docdb/docdb_filter_policy.h"
 #include "yb/docdb/docdb_rocksdb_util.h"
 
-#include "yb/rocksdb/db/dbformat.h"
-#include "yb/rocksdb/db/table_properties_collector.h"
 #include "yb/rocksdb/cache.h"
 #include "yb/rocksdb/options.h"
 #include "yb/rocksdb/statistics.h"
 #include "yb/rocksdb/table.h"
 #include "yb/rocksdb/table/block_based_table_factory.h"
 #include "yb/rocksdb/table/block_based_table_reader.h"
-#include "yb/rocksdb/table/table_builder.h"
-#include "yb/rocksdb/util/file_reader_writer.h"
 #include "yb/rocksdb/util/testutil.h"
 
 #include "yb/tablet/tablet_options.h"
@@ -362,42 +358,6 @@ struct ReadCounts {
   uint64_t useful = 0;
 };
 
-// Writes an SST file of the given record keys with table_options.
-std::string WriteSst(
-    const rocksdb::BlockBasedTableOptions& table_options,
-    const std::vector<std::string>& record_keys) {
-  rocksdb::Options options;
-  options.table_factory.reset(rocksdb::NewBlockBasedTableFactory(table_options));
-  options.compression = rocksdb::kNoCompression;
-  rocksdb::ImmutableCFOptions ioptions(options);
-  auto ikc = std::make_shared<rocksdb::InternalKeyComparator>(rocksdb::BytewiseComparator());
-  std::unique_ptr<rocksdb::WritableFileWriter> file_writer(
-      rocksdb::test::GetWritableFileWriter(new rocksdb::test::StringSink()));
-  rocksdb::IntTblPropCollectorFactories collectors;
-  auto builder = ioptions.table_factory->NewTableBuilder(
-      rocksdb::TableBuilderOptions(
-          ioptions, ikc, collectors, rocksdb::kNoCompression, rocksdb::CompressionOptions(),
-          /* skip_filters = */ false),
-      rocksdb::TablePropertiesCollectorFactory::Context::kUnknownColumnFamily, file_writer.get());
-  auto sorted = record_keys;
-  std::sort(sorted.begin(), sorted.end());
-  for (const auto& key : sorted) {
-    builder->Add(rocksdb::InternalKey(key, 1, rocksdb::kTypeValue).Encode(), "value");
-  }
-  CHECK_OK(builder->Finish());
-  CHECK_OK(file_writer->Flush());
-  return static_cast<rocksdb::test::StringSink*>(file_writer->writable_file())->contents();
-}
-
-// Writes an SST file of the given record keys with writer_policy.
-std::string WriteSst(
-    std::shared_ptr<const rocksdb::FilterPolicy> writer_policy,
-    const std::vector<std::string>& record_keys) {
-  rocksdb::BlockBasedTableOptions table_options;
-  table_options.filter_policy = std::move(writer_policy);
-  return WriteSst(table_options, record_keys);
-}
-
 ReadCounts OpenAndCheck(
     const std::string& contents, const std::vector<std::string>& present_filter_keys,
     const std::vector<std::string>& absent_filter_keys,
@@ -408,38 +368,20 @@ ReadCounts OpenAndCheck(
   tablet::TabletOptions tablet_options;
   // A tablet always has a block cache; without one the reader loads no fixed-size bloom filter.
   tablet_options.block_cache = rocksdb::NewLRUCache(8_MB);
-  rocksdb::Options options;
-  options.table_factory = CreateRocksDBTableFactory(
-      tablet_options, StorageDbType::kRegular, /* info_log= */ nullptr,
-      rocksdb::BlockBasedTableOptions());
-  options.statistics = rocksdb::CreateDBStatisticsForTests();
-  options.compression = rocksdb::kNoCompression;
-  rocksdb::ImmutableCFOptions ioptions(options);
-  rocksdb::EnvOptions soptions;
-  auto ikc = std::make_shared<rocksdb::InternalKeyComparator>(rocksdb::BytewiseComparator());
-  auto file_reader = std::make_unique<rocksdb::RandomAccessFileReader>(
-      std::unique_ptr<rocksdb::RandomAccessFile>(
-          new rocksdb::test::StringSource(contents, 1, false)),
-      rocksdb::Env::Default());
-  std::unique_ptr<rocksdb::TableReader> reader;
-  r.open_status = ioptions.table_factory->NewTableReader(
-      rocksdb::TableReaderOptions(ioptions, soptions, ikc), std::move(file_reader),
-      contents.size(), &reader);
+  rocksdb::test::OpenedSst sst(
+      CreateRocksDBTableFactory(
+          tablet_options, StorageDbType::kRegular, /* info_log= */ nullptr,
+          rocksdb::BlockBasedTableOptions()),
+      contents);
+  r.open_status = sst.open_status;
   if (!r.open_status.ok()) {
     return r;
   }
-  r.filter_policy_name = reader->GetTableProperties()->filter_policy_name;
-  for (bool present : {true, false}) {
-    for (const auto& key : present ? present_filter_keys : absent_filter_keys) {
-      rocksdb::FilterKeyCache filter_key_cache(key);
-      if (file_filter.Filter(
-              rocksdb::QueryOptions{}, key, &filter_key_cache, nullptr, reader.get())) {
-        ++(present ? r.present_kept : r.absent_kept);
-      }
-    }
-  }
-  r.checked = options.statistics->getTickerCount(rocksdb::BLOOM_FILTER_CHECKED);
-  r.useful = options.statistics->getTickerCount(rocksdb::BLOOM_FILTER_USEFUL);
+  r.filter_policy_name = sst.reader->GetTableProperties()->filter_policy_name;
+  r.present_kept = sst.NumKeysKept(file_filter, present_filter_keys);
+  r.absent_kept = sst.NumKeysKept(file_filter, absent_filter_keys);
+  r.checked = sst.options.statistics->getTickerCount(rocksdb::BLOOM_FILTER_CHECKED);
+  r.useful = sst.options.statistics->getTickerCount(rocksdb::BLOOM_FILTER_USEFUL);
   return r;
 }
 
@@ -456,7 +398,7 @@ TEST_F(DocDBFilterPolicyTest, PrefixFilterFileOpensAndIsChecked) {
     KeyShape missing{.hashed = {}, .range = Ints({1, i, 8, 0})};
     absent.push_back(missing.ExpectedFilterKey(3));
   }
-  auto contents = WriteSst(
+  auto contents = rocksdb::test::WriteSst(
       std::make_shared<const DocDbAwarePrefixFilterPolicy>(3, kFilterBits, nullptr), records);
   auto r = OpenAndCheck(contents, present, absent);
   ASSERT_OK(r.open_status);
@@ -477,7 +419,7 @@ TEST_F(DocDBFilterPolicyTest, PrefixFilterSkipsEmptyFilterKeys) {
   const std::vector<std::string> records = {
       row.RecordKey(), short_row.RecordKey(), metadata_key};
 
-  const auto contents = WriteSst(
+  const auto contents = rocksdb::test::WriteSst(
       std::make_shared<const DocDbAwarePrefixFilterPolicy>(3, kFilterBits, nullptr), records);
   auto r = OpenAndCheck(contents, records, {under_short_row.RecordKey()});
   ASSERT_OK(r.open_status);
@@ -575,7 +517,7 @@ TEST_F(DocDBFilterPolicyTest, UpToV3KeepsPrefixFilterFiles) {
   }
   const rocksdb::BloomFilterAwareFileFilter up_to_v3_only(
       BloomFilterPolicyGroups(BloomFilterPolicyGroup::kUpToV3).ToUIntPtr());
-  auto prefix_file = WriteSst(
+  auto prefix_file = rocksdb::test::WriteSst(
       std::make_shared<const DocDbAwarePrefixFilterPolicy>(3, kFilterBits, nullptr), records);
   auto r = OpenAndCheck(prefix_file, present, absent, up_to_v3_only);
   ASSERT_OK(r.open_status);
@@ -583,7 +525,7 @@ TEST_F(DocDBFilterPolicyTest, UpToV3KeepsPrefixFilterFiles) {
   ASSERT_EQ(r.absent_kept, kRows);
   ASSERT_EQ(r.checked, 0);
 
-  auto v3_file = WriteSst(
+  auto v3_file = rocksdb::test::WriteSst(
       std::make_shared<const DocDbAwareV3FilterPolicy>(kFilterBits, nullptr), records);
   r = OpenAndCheck(v3_file, present_v3, absent_v3, up_to_v3_only);
   ASSERT_OK(r.open_status);
