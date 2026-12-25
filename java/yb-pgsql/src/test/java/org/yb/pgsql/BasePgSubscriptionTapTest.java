@@ -92,7 +92,6 @@ public abstract class BasePgSubscriptionTapTest extends BasePgSubscriptionLifecy
   static {
     KNOWN_FAILURES.put("003_constraints", "a column trigger on the subscriber");
     KNOWN_FAILURES.put("013_partition", "a replica trigger records INSERT for an UPDATE");
-    KNOWN_FAILURES.put("027_nosuperuser", "hash partitioning");
     KNOWN_FAILURES.put("030_origin",
         "a YugabyteDB publisher ignores origin = none (yb_decode.c never calls FilterByOrigin), "
         + "so A <-> B sends each row back to where it came from");
