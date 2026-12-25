@@ -1308,6 +1308,21 @@ public class TestPgSubscriptionLifecycleMultiNode
    */
   @Test
   public void testCrossNodeDropDropsTablesyncSlot() throws Exception {
+    crossNodeDropDropsTablesyncSlot(false /* hideLocalUuid */);
+  }
+
+  /**
+   * The same, from a node whose tserver has no universe UUID yet, as each
+   * does until a heartbeat delivers the one the master assigned.  Naming the
+   * slot after the local UUID, that node's DROP missed the slot.
+   */
+  @Test
+  public void testCrossNodeDropWithoutLocalUniverseUuid() throws Exception {
+    crossNodeDropDropsTablesyncSlot(true /* hideLocalUuid */);
+  }
+
+  private void crossNodeDropDropsTablesyncSlot(boolean hideLocalUuid)
+      throws Exception {
     // About a minute of copy: the DISABLE must reach the owner well before the
     // copy could finish.
     final int numRows = 6000;
@@ -1353,9 +1368,22 @@ public class TestPgSubscriptionLifecycleMultiNode
     assertTrue("the interrupted sync must leave its slot",
                publisherHasSlot(expectedSlot));
 
+    HostAndPort otherTserver = tserverHostPortForNode(other);
+    if (hideLocalUuid) {
+      setServerFlag(otherTserver, "TEST_ysql_hide_universe_uuid", "true");
+    }
     try (Connection conn = nodeConn(other, SUB_DB);
          Statement stmt = conn.createStatement()) {
+      if (hideLocalUuid) {
+        assertEquals("node " + other + " must report no universe UUID", "0",
+                     scalar(stmt, "SELECT count(*) FROM yb_servers() "
+                            + "WHERE universe_uuid <> ''"));
+      }
       stmt.execute("DROP SUBSCRIPTION " + SUB_NAME);
+    } finally {
+      if (hideLocalUuid) {
+        setServerFlag(otherTserver, "TEST_ysql_hide_universe_uuid", "false");
+      }
     }
     assertEquals("DROP on node " + other + " must drop the tablesync slot "
                  + "created on node " + owner,

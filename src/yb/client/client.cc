@@ -2365,6 +2365,13 @@ Result<std::vector<YBTabletServer>> YBClient::ListTabletServers() {
   return result;
 }
 
+Result<std::string> YBClient::GetUniverseUuid() {
+  GetMasterClusterConfigRequestPB req;
+  GetMasterClusterConfigResponsePB resp;
+  CALL_SYNC_LEADER_MASTER_RPC_EX(Cluster, req, resp, GetMasterClusterConfig);
+  return resp.cluster_config().universe_uuid();
+}
+
 Result<TabletServersInfo> YBClient::ListLiveTabletServers(bool primary_only) {
   ListLiveTabletServersRequestPB req;
   if (primary_only) {

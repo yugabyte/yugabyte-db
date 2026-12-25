@@ -1281,13 +1281,10 @@ ReplicationSlotNameForTablesync(Oid suboid, Oid relid,
 						 errhint("The universe UUID is assigned once the AutoFlag master_enable_universe_uuid_heartbeat_check is promoted.")));
 
 			/*
-			 * No tablesync worker could have created a slot, so a name that
-			 * no worker uses makes the caller's drop (missing_ok) a no-op.
+			 * The master assigns the UUID once and never clears it, so no
+			 * worker can have named a slot after it yet, and the caller's
+			 * drop (missing_ok) of a name no worker uses is a no-op.
 			 */
-			ereport(WARNING,
-					(errmsg("could not determine the name of the tablesync slot of table %u",
-							relid),
-					 errdetail("A slot left on the publisher must be dropped there.")));
 			uuid = "";
 		}
 		snprintf(syncslotname, szslot, "pg_%u_sync_%u_%s", suboid, relid,
@@ -1826,9 +1823,12 @@ YbExitNoApplyWorker(void)
 
 /*
  * YB: The universe UUID without its dashes, so that it can be part of a
- * replication slot name, or NULL if the cluster has none yet: the master
+ * replication slot name, or NULL if the universe has none yet: the master
  * assigns it once the AutoFlag master_enable_universe_uuid_heartbeat_check is
- * promoted.  It never changes once set, so it is fetched once per process.
+ * promoted.  It comes from the master rather than this node's tserver, which
+ * stores it only once a heartbeat delivers it, so that all nodes agree on
+ * whether there is one.  It never changes once set, so it is fetched once per
+ * process.
  */
 static const char *
 yb_universe_uuid_hex(void)
@@ -1837,14 +1837,13 @@ yb_universe_uuid_hex(void)
 
 	if (hex[0] == '\0')
 	{
-		YbcServerDescriptor *servers = NULL;
-		size_t		nservers = 0;
+		const char *uuid = NULL;
 		char		buf[sizeof(hex)];
 		size_t		len = 0;
 		const char *c;
 
-		HandleYBStatus(YBCGetTabletServerHosts(&servers, &nservers));
-		for (c = nservers > 0 ? servers[0].universe_uuid : ""; *c; c++)
+		HandleYBStatus(YBCGetUniverseUuid(&uuid));
+		for (c = uuid; *c; c++)
 		{
 			if (*c == '-')
 				continue;

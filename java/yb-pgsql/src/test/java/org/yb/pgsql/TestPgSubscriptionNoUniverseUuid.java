@@ -17,7 +17,6 @@ import static org.yb.AssertionWrappers.assertTrue;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
-import java.sql.SQLWarning;
 import java.sql.Statement;
 import java.util.Map;
 
@@ -95,13 +94,6 @@ public class TestPgSubscriptionNoUniverseUuid extends BasePgSubscriptionLifecycl
 
       sub.execute("ALTER SUBSCRIPTION " + SUB_NAME + " DISABLE");
       sub.execute("DROP SUBSCRIPTION " + SUB_NAME);
-      StringBuilder warnings = new StringBuilder();
-      for (SQLWarning w = sub.getWarnings(); w != null; w = w.getNextWarning()) {
-        warnings.append(w.getMessage()).append('\n');
-      }
-      assertTrue("DROP must warn that it skipped the tablesync slot: " + warnings,
-                 warnings.toString().contains(
-                     "could not determine the name of the tablesync slot"));
     }
   }
 }
