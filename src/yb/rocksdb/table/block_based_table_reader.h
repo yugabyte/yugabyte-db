@@ -148,6 +148,8 @@ class BlockBasedTable : public TableReader {
 
   bool IsSplitSst() const override { return true; }
 
+  uint64_t FilterGroupMask() const override;
+
   void SetDataFileReader(std::unique_ptr<RandomAccessFileReader>&& data_file) override;
 
   bool PrefixMayMatch(const ReadOptions& read_options, const Slice& internal_key);

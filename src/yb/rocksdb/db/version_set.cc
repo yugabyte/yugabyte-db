@@ -876,6 +876,9 @@ void Version::AddLevel0Iterators(
             read_options.iterator_filter->Filter(
                 filter_options, read_options.user_key_for_filter, &filter_key_cache,
                 /* filter_cache = */ nullptr, trwh.table_reader)) {
+          if (read_options.filter_group_masks) {
+            *read_options.filter_group_masks |= trwh.table_reader->FilterGroupMask();
+          }
           file_iter = create_iterator_func(&trwh, i);
         } else {
           file_iter = nullptr;

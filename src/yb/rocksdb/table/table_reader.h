@@ -52,6 +52,9 @@ class TableReader {
   // Returns whether SST is split into data and metadata files.
   virtual bool IsSplitSst() const = 0;
 
+  // FilterPolicy::GroupMask() of the file's bloom filter, 0 if it has none that reads can check.
+  virtual uint64_t FilterGroupMask() const { return 0; }
+
   // Set data file reader for SST split into data and metadata files.
   virtual void SetDataFileReader(std::unique_ptr<RandomAccessFileReader>&& data_file) = 0;
 

@@ -574,6 +574,10 @@ BlockBasedTable::FileReaderWithCachePrefix* BlockBasedTable::GetBlockReader(
   FATAL_INVALID_ENUM_VALUE(BlockType, block_type);
 }
 
+uint64_t BlockBasedTable::FilterGroupMask() const {
+  return rep_->filter_type == FilterType::kFixedSizeFilter ? rep_->filter_policy_group : 0;
+}
+
 bool BloomFilterAwareFileFilter::Filter(
     const QueryOptions& options, Slice user_key, FilterKeyCache* filter_key_cache,
     FilterBlockCache* filter_cache, TableReader* reader) const {

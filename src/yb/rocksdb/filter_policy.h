@@ -177,9 +177,10 @@ class FilterPolicy {
   // block filter containing required key prefix is retrieved from data index based on user key.
   virtual const KeyTransformer* GetKeyTransformer() const { return nullptr; }
 
-  // Returns the group of this policy as a mask with one bit set. A read chooses which groups to
-  // check, see BloomFilterAwareFileFilter. Should always return the same value, because we store it
-  // when an SST file is opened.
+  // Returns a mask with the bit of this policy's group. A read chooses which groups to check, see
+  // BloomFilterAwareFileFilter. Can have more bits that are not groups, for the user of
+  // ReadOptions::filter_group_masks. Should always return the same value, because we store it when
+  // an SST file is opened.
   virtual uint64_t GroupMask() const = 0;
 
   // For policies without a group of their own. Only reads that check all groups check them. Uses

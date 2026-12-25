@@ -1594,6 +1594,10 @@ struct ReadOptions {
   // If user_key_for_filter is not empty, we also check SST files when the iterator is created.
   bool defer_iterator_filter = false;
 
+  // If set, NewIterator() adds FilterPolicy::GroupMask() of each SST file that the iterator uses.
+  // Only used during that call, so it doesn't have to stay valid after it.
+  uint64_t* filter_group_masks = nullptr;
+
   std::shared_ptr<ReadFileFilter> file_filter;
 
   // Statistics object to use instead of the DB statistics object (default).
