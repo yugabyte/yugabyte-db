@@ -57,8 +57,9 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
-if [ -z ${YB_HOME_DIR+x} ]; then
-  YB_HOME_DIR="/home/yugabyte"
+if [ -z "${YB_HOME_DIR:-}" ]; then
+  # The script is installed in $YB_HOME_DIR/bin, which can differ from /home/yugabyte.
+  YB_HOME_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 fi
 
 systemctl --user status earlyoom && systemctl --user disable earlyoom --now
