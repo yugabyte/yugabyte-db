@@ -36,23 +36,23 @@ public class TestPgSubscriptionTxnRandomWorkloadRestart
       LoggerFactory.getLogger(TestPgSubscriptionTxnRandomWorkloadRestart.class);
 
   /**
-   * A known subscriber bug, TODO to fix: a worker killed during an unbuffered COMMIT fails it
-   * with this ERROR rather than exiting with FATAL, so the kill counts as an apply error (and
-   * would disable the subscription under disable_on_error).  A buffered transaction exits without
-   * counting it.  Tracked as limitation 14 in the subscriber design doc; no issue yet.
+   * A known subscriber bug, TODO to fix: a worker killed during COMMIT fails it with this ERROR
+   * rather than exiting with FATAL, so the kill counts as an apply error (and would disable the
+   * subscription under disable_on_error).  Tracked as limitation 14 in the subscriber design doc;
+   * no issue yet.
    */
   private static final String KILLED_IN_COMMIT = "ERROR:  Shutdown connection";
 
   /** The worker's KILLED_IN_COMMIT lines from the tserver log. */
   private List<String> killedInCommit = Collections.emptyList();
 
-  public TestPgSubscriptionTxnRandomWorkloadRestart(String replicaIdentity, String applyMode) {
-    super(replicaIdentity, applyMode);
+  public TestPgSubscriptionTxnRandomWorkloadRestart(String replicaIdentity) {
+    super(replicaIdentity);
   }
 
   protected TestPgSubscriptionTxnRandomWorkloadRestart(
-      boolean pgPublisher, String replicaIdentity, String applyMode) {
-    super(pgPublisher, replicaIdentity, applyMode);
+      boolean pgPublisher, String replicaIdentity) {
+    super(pgPublisher, replicaIdentity);
   }
 
   @Override
@@ -66,14 +66,13 @@ public class TestPgSubscriptionTxnRandomWorkloadRestart
 
   @Override
   protected long toleratedApplyErrors() {
-    return isBuffered() ? 0 : killedInCommit.size();
+    return killedInCommit.size();
   }
 
   @Override
   protected String toleratedApplyErrorReason() {
-    return isBuffered() ? null
-        : "a worker killed during an unbuffered COMMIT counts as an apply error "
-          + "(subscriber design doc, limitation 14)";
+    return "a worker killed during a COMMIT counts as an apply error "
+        + "(subscriber design doc, limitation 14)";
   }
 
   @Test

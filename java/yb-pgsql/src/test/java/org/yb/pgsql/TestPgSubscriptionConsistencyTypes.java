@@ -27,13 +27,12 @@ import org.yb.YBParameterizedTestRunner;
 public class TestPgSubscriptionConsistencyTypes
     extends BasePgSubscriptionSchemaConsistencyTest {
 
-  public TestPgSubscriptionConsistencyTypes(String replicaIdentity, String applyMode) {
-    super(replicaIdentity, applyMode);
+  public TestPgSubscriptionConsistencyTypes(String replicaIdentity) {
+    super(replicaIdentity);
   }
 
-  protected TestPgSubscriptionConsistencyTypes(boolean pgPublisher, String replicaIdentity,
-                                               String applyMode) {
-    super(pgPublisher, replicaIdentity, applyMode);
+  protected TestPgSubscriptionConsistencyTypes(boolean pgPublisher, String replicaIdentity) {
+    super(pgPublisher, replicaIdentity);
   }
 
   @Test
@@ -184,7 +183,7 @@ public class TestPgSubscriptionConsistencyTypes
         .stream("INSERT INTO nscale VALUES (5, '7.70', '3.3')",
                 "UPDATE nscale SET n = n * 1.0 WHERE k = 2",
                 "DELETE FROM nscale WHERE k = 3")
-        .knownFailure((identity, buffer, postgres) -> postgres
+        .knownFailure((identity, postgres) -> postgres
             ? "YugabyteDB drops a numeric's trailing zeros on storage, so the publisher's 2.000 "
               + "reads back as 2 on the subscriber; not the subscriber's code"
             : null);

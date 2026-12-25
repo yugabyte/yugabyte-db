@@ -25,12 +25,11 @@ import org.yb.YBParameterizedTestRunner;
 public class TestPgSubscriptionConsistencyColocatedPgPublisher
     extends TestPgSubscriptionConsistencyColocated {
 
-  public TestPgSubscriptionConsistencyColocatedPgPublisher(String replicaIdentity,
-                                                          String applyMode) {
-    super(true, replicaIdentity, applyMode);
+  public TestPgSubscriptionConsistencyColocatedPgPublisher(String replicaIdentity) {
+    super(true, replicaIdentity);
   }
 
-  @Parameterized.Parameters(name = "{0}_{1}")
+  @Parameterized.Parameters(name = "{0}")
   public static List<Object[]> consistencyParameters() {
     return pgPublisherParameters();
   }

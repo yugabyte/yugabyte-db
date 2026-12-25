@@ -22,21 +22,20 @@ import org.yb.YBParameterizedTestRunner;
 
 /**
  * Several changes to the same row, or to rows that share a unique value, inside one transaction.
- * The apply worker replays them one change at a time, in the publisher's order, and with write
- * buffering it holds them in one batch: a later change must see the earlier ones, whatever the
- * replica identity leaves out of the old tuple.
+ * The apply worker replays them one change at a time, in the publisher's order: a later change
+ * must see the earlier ones, whatever the replica identity leaves out of the old tuple.
  */
 @RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionTxnSameRow extends BasePgSubscriptionTxnConsistencyTest {
   private static final Logger LOG = LoggerFactory.getLogger(TestPgSubscriptionTxnSameRow.class);
 
-  public TestPgSubscriptionTxnSameRow(String replicaIdentity, String applyMode) {
-    super(replicaIdentity, applyMode);
+  public TestPgSubscriptionTxnSameRow(String replicaIdentity) {
+    super(replicaIdentity);
   }
 
   protected TestPgSubscriptionTxnSameRow(
-      boolean pgPublisher, String replicaIdentity, String applyMode) {
-    super(pgPublisher, replicaIdentity, applyMode);
+      boolean pgPublisher, String replicaIdentity) {
+    super(pgPublisher, replicaIdentity);
   }
 
   /** Inserts, updates and deletes of one row, in every order one transaction can hold them. */
@@ -84,7 +83,7 @@ public class TestPgSubscriptionTxnSameRow extends BasePgSubscriptionTxnConsisten
            "UPDATE s SET t = t || '!' WHERE id BETWEEN 100 AND 199 AND id % 5 = 0");
     syncAndCheck("multi-row updates of the same rows", "s");
 
-    // The same row in many transactions in a row, which a batch applies together.
+    // The same row in many transactions in a row.
     for (int i = 0; i < 50; i++) {
       execOnPublisher("UPDATE s SET v = " + i + ", t = 'loop" + i + "' WHERE id = 10");
     }

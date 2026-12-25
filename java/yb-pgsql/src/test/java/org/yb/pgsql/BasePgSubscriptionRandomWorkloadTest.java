@@ -61,13 +61,12 @@ public abstract class BasePgSubscriptionRandomWorkloadTest
 
   private static final long ROUND_TIMEOUT_MS = BuildTypeUtil.adjustTimeout(600000);
 
-  protected BasePgSubscriptionRandomWorkloadTest(String replicaIdentity, String applyMode) {
-    super(replicaIdentity, applyMode);
+  protected BasePgSubscriptionRandomWorkloadTest(String replicaIdentity) {
+    super(replicaIdentity);
   }
 
-  protected BasePgSubscriptionRandomWorkloadTest(boolean pgPublisher, String replicaIdentity,
-                                                 String applyMode) {
-    super(pgPublisher, replicaIdentity, applyMode);
+  protected BasePgSubscriptionRandomWorkloadTest(boolean pgPublisher, String replicaIdentity) {
+    super(pgPublisher, replicaIdentity);
   }
 
   @Override

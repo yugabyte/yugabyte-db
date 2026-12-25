@@ -37,9 +37,9 @@ import org.slf4j.LoggerFactory;
  * subscriber must end up holding exactly the publisher's rows, with sound indexes.  The publisher
  * is the oracle, so a test states only the workload, never the expected rows.
  *
- * Every test runs under each publisher replica identity, with the apply worker's write buffering
- * (yb_subscription_apply_buffer_writes) on and off.  The GUC is a tserver flag, so it relies on
- * the cluster being recreated for every test method.
+ * Every test runs under each publisher replica identity.  applyPgConf() holds the apply worker's
+ * settings for a test; they are tserver flags, so they rely on the cluster being recreated for
+ * every test method.
  *
  * The publisher is the cluster's own pub_db, or, in the *PgPublisher subclasses, a stock
  * PostgreSQL server (PgSubscriptionPostgresPublisher) started once per class.  Those run DEFAULT
@@ -55,15 +55,8 @@ public abstract class BasePgSubscriptionConsistencyTest extends BasePgSubscripti
   private static final Logger LOG =
       LoggerFactory.getLogger(BasePgSubscriptionConsistencyTest.class);
 
-  /** yb_subscription_apply_buffer_writes on. */
-  protected static final String BUFFERED = "buffered";
-  /** yb_subscription_apply_buffer_writes off. */
-  protected static final String UNBUFFERED = "unbuffered";
-
   private static final int MAX_DIFF_ROWS = 10;
   private static final int MAX_DIFF_ROW_CHARS = 300;
-
-  protected final String applyMode;
 
   /** Publish from a stock PostgreSQL server rather than from the cluster. */
   protected final boolean pgPublisher;
@@ -79,24 +72,20 @@ public abstract class BasePgSubscriptionConsistencyTest extends BasePgSubscripti
 
   private static final long TOLERATED_LOG_WAIT_MS = 10000;
 
-  protected BasePgSubscriptionConsistencyTest(String replicaIdentity, String applyMode) {
-    this(false, replicaIdentity, applyMode);
+  protected BasePgSubscriptionConsistencyTest(String replicaIdentity) {
+    this(false, replicaIdentity);
   }
 
-  protected BasePgSubscriptionConsistencyTest(boolean pgPublisher, String replicaIdentity,
-                                              String applyMode) {
+  protected BasePgSubscriptionConsistencyTest(boolean pgPublisher, String replicaIdentity) {
     super(replicaIdentity);
     this.pgPublisher = pgPublisher;
-    this.applyMode = applyMode;
   }
 
-  @Parameterized.Parameters(name = "{0}_{1}")
+  @Parameterized.Parameters(name = "{0}")
   public static List<Object[]> consistencyParameters() {
     List<Object[]> params = new ArrayList<>();
     for (String ri : Arrays.asList("CHANGE", "DEFAULT", "FULL")) {
-      for (String mode : Arrays.asList(BUFFERED, UNBUFFERED)) {
-        params.add(new Object[] {ri, mode});
-      }
+      params.add(new Object[] {ri});
     }
     return params;
   }
@@ -108,26 +97,29 @@ public abstract class BasePgSubscriptionConsistencyTest extends BasePgSubscripti
   public static List<Object[]> pgPublisherParameters() {
     List<Object[]> params = new ArrayList<>();
     for (String ri : Arrays.asList("DEFAULT", "FULL")) {
-      for (String mode : Arrays.asList(BUFFERED, UNBUFFERED)) {
-        params.add(new Object[] {ri, mode});
-      }
+      params.add(new Object[] {ri});
     }
     return params;
-  }
-
-  protected boolean isBuffered() {
-    return BUFFERED.equals(applyMode);
   }
 
   @Override
   protected Map<String, String> getTServerFlags() {
     Map<String, String> flagMap = super.getTServerFlags();
-    appendToYsqlPgConf(flagMap,
-                       "yb_subscription_apply_buffer_writes=" + (isBuffered() ? "on" : "off"));
+    for (String conf : applyPgConf()) {
+      appendToYsqlPgConf(flagMap, conf);
+    }
     for (String conf : extraPgConf()) {
       appendToYsqlPgConf(flagMap, conf);
     }
     return flagMap;
+  }
+
+  /**
+   * The apply worker's ysql_pg_conf_csv entries for a test; a PostgreSQL publisher never gets
+   * them.  None: every test runs the worker with its defaults.
+   */
+  protected List<String> applyPgConf() {
+    return Collections.emptyList();
   }
 
   /**
