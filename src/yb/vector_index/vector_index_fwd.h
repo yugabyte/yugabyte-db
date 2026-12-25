@@ -32,6 +32,8 @@ class VectorPayloadMap;
 using VectorLSMChunkHold = CancelableScopeExit<std::function<void()>>;
 using VectorLSMChunkHolds = std::vector<VectorLSMChunkHold>;
 
+// See VectorLSM::StartFlushDrain.
+YB_STRONGLY_TYPED_BOOL(FlushMutableChunk);
 // See VectorLSMInsertContext::wait_for_free_tasks.
 YB_STRONGLY_TYPED_BOOL(WaitForFreeTasks);
 

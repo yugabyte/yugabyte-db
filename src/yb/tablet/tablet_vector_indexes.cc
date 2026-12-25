@@ -1452,6 +1452,21 @@ void TabletVectorIndexes::FinishBootstrap() {
   }
 }
 
+bool TabletVectorIndexes::FlushDrained(
+    vector_index::FlushMutableChunk flush, bool* drain_started) {
+  auto list = List();
+  if (!list) {
+    return true;
+  }
+  if (!*drain_started) {
+    for (const auto& index : *list) {
+      index->StartFlushDrain(flush);
+    }
+    *drain_started = true;
+  }
+  return std::ranges::all_of(*list, [](const auto& index) { return index->FlushDrained(); });
+}
+
 bool TabletVectorIndexes::HasActiveBackfill() const {
   auto list = List();
   if (!list) {
