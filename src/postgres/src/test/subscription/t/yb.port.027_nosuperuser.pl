@@ -307,16 +307,11 @@ expect_replication("alice.unpartitioned", 3, 17, 21,
 
 # The apply worker should get restarted after the superuser privileges are
 # revoked for subscription owner alice.
-#
-# YB: the tables already hold admin_sub's rows, and a YugabyteDB subscriber
-# refuses to copy into a table that is not empty.  This part only checks the
-# restart, so the second subscription copies nothing.
 grant_superuser("regress_alice");
 $node_subscriber->safe_psql(
 	'postgres', qq(
 SET SESSION AUTHORIZATION regress_alice;
--- YB: copy_data = false, see above.
-CREATE SUBSCRIPTION regression_sub CONNECTION '$publisher_connstr' PUBLICATION alice WITH (copy_data = false);
+CREATE SUBSCRIPTION regression_sub CONNECTION '$publisher_connstr' PUBLICATION alice;
 ));
 
 # Wait for initial sync to finish
