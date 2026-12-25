@@ -265,23 +265,21 @@ YB implementation for YB relations. The upstream apply code around them is uncha
 
 ```mermaid
 flowchart TD
-  C[change from the publisher] --> K{"relation has a PK, and no<br/>secondary index, old-row trigger,<br/>CHECK or stored generated column?"}
-  K -- yes --> U{"UPDATE that changes the key,<br/>leaves a NOT NULL column unsent,<br/>or leaves any column unsent<br/>on a partitioned table?"}
-  U -- no --> B["blind write: ybctid from the sent key columns;<br/>DocDB reports rows affected"]
-  U -- yes --> R
-  K -- no --> R["read the row: PK index, or upstream's rules<br/>(usable index under REPLICA IDENTITY FULL, else seq scan)"]
-  R --> KC{key changed?}
+  C[UPDATE or DELETE from the publisher] --> R["read the row: PK index, or upstream's rules<br/>(usable index under REPLICA IDENTITY FULL, else seq scan)"]
+  R --> M{found?}
+  M -- no --> LOG["upstream's LOG report and<br/>update_missing / delete_missing counter"]
+  M -- yes --> KC{key changed?}
   KC -- yes --> DI["delete + insert (YBCExecuteUpdateReplace)"]
   KC -- no --> W["write the sent columns;<br/>update only the indexes whose columns changed"]
-  B --> M{row missing?}
-  W --> M
-  M -- yes --> LOG["upstream's LOG report and<br/>update_missing / delete_missing counter"]
 ```
 
-- **Write without a read when possible.** If nothing needs the stored row, the `ybctid` is
-  derived from the key columns the publisher sent and the row is written blind
-  (`YbApplyCanSkipLocalFetch`, `YbReplUpdateNeedsLocalRow`). A blind write asks DocDB how many
-  rows it touched, which costs a synchronous write but no read.
+- **Read first, as upstream.** Every UPDATE and DELETE reads the local row before writing it, and
+  a row the read doesn't find takes upstream's not-found branch. Writing blind when nothing needs
+  the stored row would save that read, but needs its own eligibility rules, a rows-affected count
+  to report a missing row, and changed `ExecSimpleRelationUpdate`/`Delete` signatures: about 370
+  lines of YB code. Unbatched, the read costs about 40% of UPDATE and DELETE throughput (about
+  1,050 and 1,130 rows/s against 1,750 and 2,025 on one devserver); apply batching's lookups
+  win it back.
 - **Lookup.** No dirty-snapshot wait and no tuple lock; the primary key is the only index-based
   replica identity.
 - **UPDATE** writes only the columns the publisher sent, so subscriber-only columns keep their
@@ -619,21 +617,16 @@ another node's ALTER.
 ### G2. A change is applied as upstream would apply it
 
 **Invariant 2.1: applying a change leaves the row and its indexes as upstream would.**
-- A blind write is taken only when no part of the write depends on the stored row: no secondary
-  index to maintain, no trigger or constraint that reads the old row, no stored generated column,
-  and, for UPDATE, every NOT NULL column supplied (every column, for a partitioned table) and the
-  key unchanged. Writing the sent columns
-  at the `ybctid` derived from the key then produces the same row as upstream's
-  read-modify-write.
-- With a read, the apply path deletes the old index entries and inserts the new ones for the
-  indexes whose columns changed, which is what heap index maintenance does upstream. A column
-  counts as changed unless its stored bytes are identical, so an index is never left stale.
+- The apply path reads the row first, as upstream does, then deletes the old index entries and
+  inserts the new ones for the indexes whose columns changed, which is what heap index
+  maintenance does upstream. A column counts as changed unless its stored bytes are identical, so
+  an index is never left stale.
 - A key change as delete plus insert in one transaction is equivalent to upstream's UPDATE that
   moves the tuple.
 
-**Invariant 2.2: a missing row is reported as upstream reports it.** Both paths learn whether a
-row was found (rows affected), so `CT_UPDATE_MISSING` and `CT_DELETE_MISSING` are reported at
-upstream's level and counted.
+**Invariant 2.2: a missing row is reported as upstream reports it.** The read finds whether the
+row exists, and upstream's not-found branches report `CT_UPDATE_MISSING` and `CT_DELETE_MISSING`
+at upstream's level and count them.
 
 Apply also keeps upstream's race, batched or not. A local session can commit a row after the
 apply transaction's lookup missed it, and nothing rechecks the miss at commit: REPEATABLE READ
@@ -1037,7 +1030,7 @@ runs on every layer above it.
 | # | Change | Design sections | PR | Status |
 |---|---|---|---|---|
 | 1 | Apply worker lifecycle; CREATE SUBSCRIPTION refuses without transactional DDL, cluster-wide object locking and invalidation messages | [Ownership and lifecycle](#ownership-and-lifecycle) | #40415 | In review; review fixes and the cluster-wide object locking check done locally |
-| 2 | Apply path into YB relations; apply tests under DEFAULT, FULL and CHANGE | [Applying a change](#applying-a-change-to-docdb) | #40416, on #40415 | In review; review fixes done locally |
+| 2 | Apply path into YB relations; apply tests under DEFAULT, FULL and CHANGE | [Applying a change](#applying-a-change-to-docdb) | #40416, on #40415 | In review; read-first (the local row is always read, as upstream) and review fixes done locally |
 | 3 | `HYBRID_TIME` positions, durable origin progress, `yboutput` slots, drain feedback | [Positions](#positions), [Durable progress](#durable-progress-and-restart), [Feedback](#feedback-and-an-idle-publisher) | #41064, on #40416; carries P1 | In review; `yboutput` slots, drain feedback and P1's safe time done locally |
 | 4 | Tablesync: slot names, a copy in one transaction, origin advance before the copy | [Table synchronization](#table-synchronization) | New PR, for #40893 | Being reworked locally from #41216, without the fast path |
 | 5 | TAP suite and JUnit wrappers | [The TAP suite](#the-tap-suite) | #40898, for #40892 | In review |
