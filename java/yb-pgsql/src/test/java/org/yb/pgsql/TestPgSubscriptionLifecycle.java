@@ -1153,6 +1153,64 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
   }
 
   /**
+   * Two publisher tables can map to a partitioned table and one of its
+   * partitions on the subscriber.  The parent's copy then writes into the
+   * partition, and a retry of it would remove the partition's own rows, so
+   * one subscription is held to the same rule as two: with copy_data, neither
+   * may join while the other is in the subscription.
+   */
+  @Test
+  public void testTableSyncRefusesPartitionOfSyncedTable() throws Exception {
+    enableTablesyncFastPath(subConn, SUB_DB);
+    try (Statement pub = pubConn.createStatement();
+         Statement sub = subConn.createStatement()) {
+      for (String t : new String[] {"tp", "tp1"}) {
+        pub.execute("CREATE TABLE " + t + " (id INT PRIMARY KEY, val TEXT)");
+      }
+      pub.execute("INSERT INTO tp1 SELECT g, 'v' || g "
+                  + "FROM generate_series(1, 50) g");
+      pub.execute("INSERT INTO tp SELECT g, 'v' || g "
+                  + "FROM generate_series(51, 100) g");
+      sub.execute("CREATE TABLE tp (id INT PRIMARY KEY, val TEXT) "
+                  + "PARTITION BY RANGE (id)");
+      sub.execute("CREATE TABLE tp1 PARTITION OF tp FOR VALUES FROM (1) TO (51)");
+      sub.execute("CREATE TABLE tp2 PARTITION OF tp "
+                  + "FOR VALUES FROM (51) TO (101)");
+    }
+    final String sharesRows = "because subscription \"" + SUB_NAME
+                              + "\" also replicates into it";
+
+    // Both in one CREATE SUBSCRIPTION.
+    createPublication("tp", "tp1");
+    try (Statement sub = subConn.createStatement()) {
+      runInvalidQuery(sub, createSubscriptionSql(SUB_NAME, PUB_NAME, true),
+                      sharesRows);
+    }
+
+    // The parent added once the partition is ready.
+    try (Statement pub = pubConn.createStatement()) {
+      pub.execute("ALTER PUBLICATION " + PUB_NAME + " DROP TABLE tp");
+    }
+    createSubscription(true /* copyData */);
+    waitForTableState(SUB_NAME, "tp1", 'r');
+    try (Statement pub = pubConn.createStatement();
+         Statement sub = subConn.createStatement()) {
+      pub.execute("ALTER PUBLICATION " + PUB_NAME + " ADD TABLE tp");
+      runInvalidQuery(sub, "ALTER SUBSCRIPTION " + SUB_NAME
+                      + " REFRESH PUBLICATION WITH (copy_data = true)",
+                      "cannot copy initial data into table \"public.tp\" "
+                      + sharesRows);
+      assertEquals("the failed REFRESH must not add tp", 1,
+                   getSubscriptionRelCount(SUB_NAME));
+      sub.execute("ALTER SUBSCRIPTION " + SUB_NAME
+                  + " REFRESH PUBLICATION WITH (copy_data = false)");
+    }
+    waitForTableState(SUB_NAME, "tp", 'r');
+    assertEquals("the partition's rows must stay", 50, rowCount("tp1"));
+    assertEquals("tp's rows were not copied", 0, rowCount("tp2"));
+  }
+
+  /**
    * Verifies that a subscription can be dropped and recreated successfully,
    * with a new apply worker and slot.  With copy_data=false no tablesync
    * worker runs.
