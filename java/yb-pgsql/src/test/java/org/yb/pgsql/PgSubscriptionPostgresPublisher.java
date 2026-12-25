@@ -61,7 +61,7 @@ public class PgSubscriptionPostgresPublisher {
     String env = System.getenv("YB_SUBSCRIPTION_PG_BINDIR");
     if (env != null && !env.isEmpty()) {
       File dir = new File(env);
-      return new File(dir, "pg_ctl").canExecute() ? dir : null;
+      return hasServerBinaries(dir) ? dir : null;
     }
     String path = System.getenv("PATH");
     if (path == null) {
@@ -69,12 +69,16 @@ public class PgSubscriptionPostgresPublisher {
     }
     for (String entry : path.split(File.pathSeparator)) {
       File dir = new File(entry);
-      if (new File(dir, "pg_ctl").canExecute() && new File(dir, "initdb").canExecute()
-          && !isYugabyte(dir)) {
+      if (hasServerBinaries(dir) && !isYugabyte(dir)) {
         return dir;
       }
     }
     return null;
+  }
+
+  /** Whether dir has the two binaries start() runs. */
+  private static boolean hasServerBinaries(File dir) {
+    return new File(dir, "pg_ctl").canExecute() && new File(dir, "initdb").canExecute();
   }
 
   /** YugabyteDB's own postgres cannot run as a stand-alone server. */
