@@ -89,7 +89,8 @@ class DocVectorIndexTest : public YBTest {
         TableWritesReverseMapping::kFalse,
         HybridTime::kMin,
         /* split_generation= */ 0, qlexpr::IndexInfo(index_info_pb, HybridTime::kInvalid),
-        std::make_unique<StubVectorIndexContext>(), /* block_cache= */ nullptr,
+        /* covered_columns= */ nullptr, std::make_unique<StubVectorIndexContext>(),
+        /* block_cache= */ nullptr,
         /* mem_tracker= */ nullptr,
         METRIC_ENTITY_table.Instantiate(&metric_registry_, "test"));
   }

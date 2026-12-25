@@ -262,7 +262,10 @@ class DocVectorIndexInsertBatch {
   // orders the writes of a batch at it. Goes into the payload with the ybctid, so a search can tell
   // whether the vector is visible at its read time.
   // Ineligible vectors are skipped, see DocVectorIndex::IsEligibleVector.
-  virtual Status Add(Slice value, Slice ybctid, DocHybridTime write_time) = 0;
+  // covered holds the covered column values, see DocVectorIndexCoveredColumns. Empty when the index
+  // has no covered columns.
+  // TODO(#37878): Only backfill provides them, other writes pass empty.
+  virtual Status Add(Slice value, Slice ybctid, DocHybridTime write_time, Slice covered) = 0;
 };
 
 class DocVectorIndex {
@@ -284,6 +287,9 @@ class DocVectorIndex {
   // see PgVectorIdxOptionsPB::store_payload, and always true when the indexed table writes no
   // reverse mapping, which leaves the payload as the only way to resolve a row.
   virtual bool StoresPayload() const = 0;
+
+  // nullptr when the index has no covered columns.
+  virtual const DocVectorIndexCoveredColumns* covered_columns() const = 0;
 
   // Whether the indexed table writes the reverse mapping, see TableWritesReverseMapping.
   virtual bool HasReverseMapping() const = 0;
@@ -416,6 +422,7 @@ class DocVectorIndex {
   // Whether the row with the specified key belongs to the indexed table.
   bool IsIndexedTableKey(Slice key) const;
 
+
   // Writes reverse mapping for vector_id, see dockv::EncodedDocVectorValue::id.
   // kInvalidColumnId means legacy raw-ybctid format; otherwise V1 value format.
   static void ApplyReverseEntry(
@@ -461,6 +468,7 @@ Result<DocVectorIndexPtr> CreateDocVectorIndex(
     HybridTime hybrid_time,
     uint64_t split_generation,
     const qlexpr::IndexInfo& index_info,
+    DocVectorIndexCoveredColumnsPtr covered_columns,
     DocVectorIndexContextPtr vector_index_context,
     const hnsw::BlockCachePtr& block_cache,
     const MemTrackerPtr& mem_tracker,

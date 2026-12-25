@@ -20,9 +20,12 @@
 
 #include "yb/docdb/consensus_frontier.h"
 #include "yb/docdb/doc_vector_index.h"
+#include "yb/docdb/doc_vector_index_covered_columns.h"
 
 #include "yb/dockv/doc_key.h"
 #include "yb/dockv/doc_vector_id.h"
+#include "yb/dockv/pg_row.h"
+#include "yb/dockv/reader_projection.h"
 
 #include "yb/gutil/strings/util.h"
 
@@ -70,6 +73,7 @@ DECLARE_bool(enable_table_owned_vector_reverse_mapping);
 DECLARE_bool(enable_tablet_split_of_tables_with_vector_index);
 DECLARE_bool(vector_index_check_filter_by_key);
 DECLARE_bool(vector_index_enable_compactions);
+DECLARE_bool(vector_index_enable_covered_columns);
 DECLARE_bool(vector_index_include_into_post_split_compaction);
 DECLARE_bool(vector_index_no_deletions_skip_filter_check);
 DECLARE_bool(vector_index_normalize_cosine_vectors);
@@ -91,6 +95,7 @@ DECLARE_int32(rocksdb_level0_file_num_compaction_trigger);
 DECLARE_int32(timestamp_history_retention_interval_sec);
 DECLARE_uint32(ddl_verification_timeout_multiplier);
 DECLARE_uint64(transaction_resend_applying_interval_usec);
+DECLARE_uint64(vector_index_backfill_max_batch_payload_bytes);
 DECLARE_uint64(vector_index_backfill_single_chunk_size_bytes);
 DECLARE_int64(db_block_size_bytes);
 DECLARE_uint64(post_split_compaction_input_size_threshold_bytes);
@@ -1764,6 +1769,187 @@ TEST_F(PgVectorIndexUtilTest, KeyColumnsFilterColocated) {
 
 TEST_F(PgVectorIndexUtilTest, KeyColumnsFilterColocatedStorePayload) {
   TestKeyColumnsFilter(StorePayload::kTrue, Colocated::kTrue);
+}
+
+TEST_F(PgVectorIndexUtilTest, CoveredColumnsIndexCreation) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE EXTENSION vector"));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE mapped (id int PRIMARY KEY, category int, embedding vector(3))"));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE test (id int PRIMARY KEY, category int, embedding vector(3))"));
+
+  auto create_index = [&conn](const std::string& table, const std::string& include) {
+    return conn.ExecuteFormat(
+        "CREATE INDEX ON $0 USING ybhnsw (embedding vector_l2_ops) INCLUDE ($1)", table, include);
+  };
+  auto check_error = [](const Status& status, const std::string& message) {
+    ASSERT_NOK(status);
+    ASSERT_STR_CONTAINS(status.ToString(), message);
+  };
+
+  for (const auto* include : {"category", "id"}) {
+    ASSERT_NO_FATALS(check_error(
+        create_index("test", include), "INCLUDE columns are not supported for vector indexes"));
+  }
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_covered_columns) = true;
+  for (const auto* include : {"category", "id"}) {
+    ASSERT_NO_FATALS(check_error(
+        create_index("mapped", include), "writes the vector reverse mapping"));
+  }
+  ASSERT_NO_FATALS(check_error(create_index("test", "embedding"), "cannot be covered"));
+  ASSERT_NO_FATALS(check_error(
+      create_index("test", "category, category"), "Duplicate covered columns"));
+
+  // The ybctid in the payload has the key columns, so they are not stored again.
+  ASSERT_OK(create_index("test", "id"));
+  auto vector_indexes = ListVectorIndexes(cluster_.get());
+  ASSERT_EQ(vector_indexes.size(), 1);
+  ASSERT_EQ(vector_indexes.front()->covered_columns(), nullptr);
+}
+
+// Backfill stores the covered column values in the payload of every vector.
+TEST_F(PgVectorIndexUtilTest, CoveredColumnsBackfill) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_covered_columns) = true;
+
+  constexpr int kNumRows = 20;
+  // A note larger than a block of the vector index file.
+  constexpr int kLargeNoteId = 7;
+  constexpr int kLargeNoteSize = 100000;
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE EXTENSION vector"));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE test (id int PRIMARY KEY, category int, note text, score float8, flag bool, "
+      "extra int, embedding vector(3)) SPLIT INTO 1 TABLETS"));
+  // Every third row has NULLs.
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO test SELECT i, CASE WHEN i % 3 = 0 THEN NULL ELSE i % 4 END, "
+      "CASE WHEN i = $0 THEN repeat('x', $1) WHEN i % 3 = 0 THEN NULL ELSE 'note ' || i END, "
+      "i + 0.5, CASE WHEN i % 3 = 0 THEN NULL ELSE i % 2 = 0 END, i, "
+      "('[' || i || ', 0, 0]')::vector FROM generate_series(1, $2) AS i",
+      kLargeNoteId, kLargeNoteSize, kNumRows));
+  // The large note fills a batch by itself. The batch after it fills the rest of the chunk.
+  constexpr size_t kChunkCapacity = 10;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_backfill_max_batch_payload_bytes) = kLargeNoteSize;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_initial_chunk_size) = kChunkCapacity;
+  std::mutex mutex;
+  // Every peer backfills its own index in one thread.
+  std::unordered_map<std::thread::id, std::vector<size_t>> batch_sizes;
+  auto* sync_point = SyncPoint::GetInstance();
+  sync_point->SetCallBack(
+      "VectorIndexBackfillHelper::Flush:NumEntries", [&mutex, &batch_sizes](void* arg) {
+        std::lock_guard lock(mutex);
+        batch_sizes[std::this_thread::get_id()].push_back(*static_cast<size_t*>(arg));
+      });
+  sync_point->EnableProcessing();
+  auto se = ScopeExit([sync_point] {
+    sync_point->DisableProcessing();
+    sync_point->ClearAllCallBacks();
+  });
+  ASSERT_OK(conn.Execute(
+      "CREATE INDEX test_vi ON test USING ybhnsw (embedding vector_l2_ops) "
+      "INCLUDE (flag, id, note, category, score)"));
+  ASSERT_OK(WaitForVectorIndexBackfills(1, "covered index backfill"));
+  {
+    std::lock_guard lock(mutex);
+    ASSERT_FALSE(batch_sizes.empty());
+    for (const auto& [_, sizes] : batch_sizes) {
+      // The large note splits the rows into more batches than the chunks.
+      ASSERT_GT(sizes.size(), kNumRows / kChunkCapacity) << AsString(sizes);
+      size_t total = 0;
+      for (auto size : sizes) {
+        ASSERT_LE(total % kChunkCapacity + size, kChunkCapacity) << AsString(sizes);
+        total += size;
+      }
+      ASSERT_EQ(total, kNumRows) << AsString(sizes);
+    }
+  }
+  // Inserted after the index, so without covered columns until writes store them.
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO test VALUES ($0, 1, 'late', 0.5, true, 0, '[$0, 0, 0]')", kNumRows + 1));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_OK(cluster_->FlushTablets());
+
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT COUNT(*) FROM (SELECT id FROM test ORDER BY embedding <-> '[0, 0, 0]' LIMIT 100) t")),
+      kNumRows + 1);
+
+  auto peers = ASSERT_RESULT(
+      ListTabletPeersForTableName(cluster_.get(), "test", ListPeersFilter::kLeaders));
+  ASSERT_EQ(peers.size(), 1);
+  auto tablet = ASSERT_RESULT(peers.front()->shared_tablet());
+  auto indexes = tablet->vector_indexes().List();
+  ASSERT_TRUE(indexes);
+  ASSERT_EQ(indexes->size(), 1);
+  const auto& index = indexes->front();
+  const auto* covered_columns = index->covered_columns();
+  ASSERT_NE(covered_columns, nullptr);
+
+  const auto& schema = *tablet->schema();
+  std::vector<ColumnId> column_ids;
+  for (const auto* name : {"category", "note", "score", "flag"}) {
+    column_ids.push_back(ASSERT_RESULT(schema.ColumnIdByName(name)));
+  }
+  // In schema order, whatever the INCLUDE order.
+  ASSERT_EQ(covered_columns->column_ids(), column_ids);
+  dockv::ReaderProjection projection(schema, column_ids);
+
+  std::vector<std::string> payloads;
+  vector_index::SearchOptions options = {
+    .max_num_results = kNumRows * 2,
+    .ef = kNumRows * 2,
+    .filter = [&payloads](const vector_index::VectorId&, Slice payload) {
+      payloads.push_back(payload.ToBuffer());
+      return true;
+    },
+  };
+  // [0, 0, 0] in the pgvector binary format: dimensions, an unused int16, coordinates.
+  std::string query_vector("\x03\x00\x00\x00", 4);
+  query_vector.append(3 * sizeof(float), '\0');
+  auto result = ASSERT_RESULT(index->Search(
+      query_vector, options, /* could_have_missing_entries= */ true,
+      /* reverse_mapping_reader= */ nullptr));
+  ASSERT_EQ(result.entries.size(), kNumRows + 1);
+  ASSERT_EQ(payloads.size(), kNumRows + 1);
+
+  std::set<int> found;
+  for (const auto& payload : payloads) {
+    auto content = ASSERT_RESULT(dockv::DecodeDocVectorIndexPayload(payload));
+    dockv::DocKey doc_key;
+    ASSERT_OK(doc_key.FullyDecodeFrom(content.ybctid));
+    auto id = doc_key.hashed_group()[0].GetInt32();
+    SCOPED_TRACE(Format("id: $0", id));
+    ASSERT_TRUE(found.insert(id).second);
+    if (id > kNumRows) {
+      ASSERT_TRUE(content.covered.empty());
+      continue;
+    }
+    dockv::PgTableRow row(projection);
+    ASSERT_OK(covered_columns->Decode(content.covered, row));
+    auto category = row.GetValueByIndex(0);
+    auto note = row.GetValueByIndex(1);
+    auto score = row.GetValueByIndex(2);
+    auto flag = row.GetValueByIndex(3);
+    ASSERT_TRUE(score);
+    ASSERT_EQ(score->double_value(), id + 0.5);
+    if (id % 3 == 0) {
+      ASSERT_FALSE(category);
+      ASSERT_FALSE(note);
+      ASSERT_FALSE(flag);
+      continue;
+    }
+    ASSERT_TRUE(category);
+    ASSERT_EQ(category->int32_value(), id % 4);
+    ASSERT_TRUE(note);
+    ASSERT_EQ(
+        note->string_value().ToBuffer(),
+        id == kLargeNoteId ? std::string(kLargeNoteSize, 'x') : Format("note $0", id));
+    ASSERT_TRUE(flag);
+    ASSERT_EQ(flag->bool_value(), id % 2 == 0);
+  }
+  ASSERT_EQ(found.size(), kNumRows + 1);
 }
 
 // A row read restarts for a transaction which wrote its intents at or below the local limit of the

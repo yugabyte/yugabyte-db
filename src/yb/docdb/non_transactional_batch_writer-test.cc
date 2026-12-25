@@ -43,7 +43,7 @@ static const char* kTxnId = "0000000000000001";
 class CountingVectorIndex : public DocVectorIndex {
  public:
   struct CountingBatch : public DocVectorIndexInsertBatch {
-    Status Add(Slice value, Slice ybctid, DocHybridTime write_time) override {
+    Status Add(Slice value, Slice ybctid, DocHybridTime write_time, Slice) override {
       ++num_entries;
       return Status::OK();
     }
@@ -80,6 +80,8 @@ class CountingVectorIndex : public DocVectorIndex {
   // Unused on the external-apply vector-feed path, which decides the reverse mapping writes by
   // the table.
   bool StoresPayload() const override { return false; }
+
+  const DocVectorIndexCoveredColumns* covered_columns() const override { return nullptr; }
 
   // Unused on the external-apply vector-feed path.
   const TableId& table_id() const override { LOG(FATAL) << "Unexpected call"; }

@@ -268,6 +268,11 @@ Status PgCreateTableBase::SetVectorOptions(YbcPgVectorIdxOptions* options) {
 
   PgTable table(VERIFY_RESULT(pg_session_->LoadTable(PgObjectId::FromPB(req_.base_table_id()))));
   options_pb->set_column_id(VERIFY_RESULT_REF(table.ColumnForAttr(options->attnum)).id());
+  for (uint32_t i = 0; i != options->num_covered_attnums; ++i) {
+    // Master leaves out the key columns.
+    options_pb->add_covered_column_ids(
+        VERIFY_RESULT_REF(table.ColumnForAttr(options->covered_attnums[i])).id());
+  }
 
   req_.set_is_unique_index(false);
 

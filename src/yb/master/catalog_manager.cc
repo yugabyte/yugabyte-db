@@ -106,6 +106,8 @@
 #include "yb/consensus/quorum_util.h"
 #include "yb/consensus/raft_consensus.h"
 
+#include "yb/docdb/doc_vector_index_covered_columns.h"
+
 #include "yb/dockv/doc_key.h"
 #include "yb/dockv/partition.h"
 
@@ -678,6 +680,16 @@ DEFINE_RUNTIME_bool(vector_index_store_payload, false,
     "reverse mapping without owning it, see enable_table_owned_vector_reverse_mapping. "
     "Experimental and disabled by default: deleted vectors have known gaps, e.g. with xCluster, "
     "and an older release fails to open the vector indexes of such a table.");
+
+// TODO(#37878): Replace with a kExternal AutoFlag before enabling by default. Besides the payload
+// format, it guarantees that ysql_skip_row_lock_for_update is promoted: an UPDATE of a covered
+// column rewrites the vector without naming it, so it relies on the row lock.
+DEFINE_RUNTIME_bool(vector_index_enable_covered_columns, false,
+    "Whether vector indexes can have INCLUDE columns, whose values are stored in the payload "
+    "attached to every vector. Experimental: an older release cannot read the payloads of such "
+    "indexes, so drop them before a rollback. A restore of such an index, and a TRUNCATE, REINDEX "
+    "or table rewrite of its table, needs this flag and vector_index_store_payload on.");
+TAG_FLAG(vector_index_enable_covered_columns, experimental);
 
 DEFINE_RUNTIME_uint32(vector_index_tenant_hash_group_and_range_components, 0,
     "Temporary, until the tenant of a vector index can be specified when the index is created, "
@@ -4945,6 +4957,45 @@ Status CatalogManager::PersistNewTable(
   return Status::OK();
 }
 
+namespace {
+
+// See PgVectorIdxOptionsPB::covered_column_ids. Takes every INCLUDE column, and leaves the ones
+// that are not key columns.
+Status SetVectorIndexCoveredColumns(
+    const SchemaPB& indexed_schema, const std::string& indexed_table,
+    PgVectorIdxOptionsPB& options) {
+  if (options.covered_column_ids().empty()) {
+    return Status::OK();
+  }
+  SCHECK(
+      FLAGS_vector_index_enable_covered_columns, NotSupported,
+      "INCLUDE columns are not supported for vector indexes");
+  // Only the indexes of such tables keep the deletions that decide accepted candidates without
+  // reading their rows.
+  SCHECK(
+      indexed_schema.table_properties().skip_vector_reverse_mapping(), NotSupported,
+      Format(
+          "INCLUDE columns are not supported for vector indexes of $0, which writes the vector "
+          "reverse mapping. Recreate the table with vector_index_store_payload on", indexed_table));
+  Schema schema;
+  RETURN_NOT_OK(SchemaFromPB(indexed_schema, &schema));
+  // The ybctid in the payload has the key columns.
+  std::vector<uint32_t> covered_column_ids;
+  for (auto id : options.covered_column_ids()) {
+    if (!schema.is_key_column(ColumnId(id))) {
+      covered_column_ids.push_back(id);
+    }
+  }
+  options.mutable_covered_column_ids()->Assign(
+      covered_column_ids.begin(), covered_column_ids.end());
+  RETURN_NOT_OK_PREPEND(
+      docdb::DocVectorIndexCoveredColumns::Make(schema, options),
+      Format("Vector index on $0", indexed_table));
+  return Status::OK();
+}
+
+} // namespace
+
 // Create a new table.
 // See README file in this directory for a description of the design.
 Status CatalogManager::CreateTable(const CreateTableRequestPB* orig_req,
@@ -5181,9 +5232,11 @@ Status CatalogManager::CreateTable(const CreateTableRequestPB* orig_req,
       auto& vector_index_options = *index_info.mutable_vector_idx_options();
       vector_index_options.set_id(AsString(VERIFY_RESULT(GetPgsqlTableOid(req.table_id()))));
       auto indexed_table_lock = indexed_table->LockForRead();
+      const auto& indexed_schema = indexed_table_lock->schema();
+      RETURN_NOT_OK(SetVectorIndexCoveredColumns(
+          indexed_schema, indexed_table->ToString(), vector_index_options));
       vector_index_options.set_store_payload(VERIFY_RESULT(VectorIndexStoresPayload(
-          indexed_table_lock->schema().table_properties(), req.name(),
-          indexed_table_lock->name())));
+          indexed_schema.table_properties(), req.name(), indexed_table_lock->name())));
       vector_index_options.mutable_hnsw()->set_backend(
           FLAGS_vector_index_backend == kYbHnswUsearch
               ? HnswBackend::YB_HNSW_USEARCH : HnswBackend::YB_HNSW_HNSWLIB);

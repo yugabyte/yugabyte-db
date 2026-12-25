@@ -1757,7 +1757,10 @@ Status VectorIndexesUpdater::Feed(
             auto ybctid = key.Prefix(sizes.doc_key_size).WithoutPrefix(
                 vector_index.indexed_table_key_prefix().size());
             if (ApplyToVectorIndex(i)) {
-              RETURN_NOT_OK(Batch(i).Add(value.WithoutPrefix(1), ybctid, write_time_));
+              // TODO(#37878): Covered column values of the row, and a new vector id when only a
+              // covered column is updated.
+              RETURN_NOT_OK(Batch(i).Add(
+                  value.WithoutPrefix(1), ybctid, write_time_, /* covered= */ Slice()));
             }
             if (need_reverse_entry &&
                 VERIFY_RESULT(TableWritesVectorReverseMapping(key.Prefix(sizes.prefix_size)))) {
@@ -1878,7 +1881,8 @@ Status VectorIndexesUpdater::FeedPackedRowTableOwnedReverseMapping(
         auto& batch = Batch(index_idx);
         if (!is_null) {
           RETURN_NOT_OK(batch.Add(
-              column_value->WithoutPrefix(kValuePrefixToStrip), ybctid, write_time_));
+              column_value->WithoutPrefix(kValuePrefixToStrip), ybctid, write_time_,
+              /* covered= */ Slice()));
         }
       }
     }
@@ -1918,7 +1922,8 @@ Status VectorIndexesUpdater::FeedPackedRowLegacyVectorIndexes(
 
     if (batch) {
       RETURN_NOT_OK(batch->Add(
-          column_value->WithoutPrefix(kValuePrefixToStrip), ybctid, write_time_));
+          column_value->WithoutPrefix(kValuePrefixToStrip), ybctid, write_time_,
+          /* covered= */ Slice()));
     }
 
     if (apply_to_storages_.TestRegularDB() &&

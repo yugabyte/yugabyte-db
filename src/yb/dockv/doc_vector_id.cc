@@ -53,11 +53,12 @@ constexpr const char kDocVectorMetaValueFormatVersion = 0x01;
 constexpr uint8_t kDocVectorIndexPayloadYbctid = 0x01;
 constexpr uint8_t kDocVectorIndexPayloadTenantPrefix = 0x02;
 constexpr uint8_t kDocVectorIndexPayloadWriteTime = 0x04;
+constexpr uint8_t kDocVectorIndexPayloadCovered = 0x08;
 // The hybrid time and the write id of the write time, see DocVectorIndexPayload.
 constexpr size_t kEncodedWriteTimeSize = sizeof(uint64_t) + sizeof(IntraTxnWriteId);
 constexpr uint8_t kDocVectorIndexPayloadKnownFlags =
     kDocVectorIndexPayloadYbctid | kDocVectorIndexPayloadTenantPrefix |
-    kDocVectorIndexPayloadWriteTime;
+    kDocVectorIndexPayloadWriteTime | kDocVectorIndexPayloadCovered;
 
 // kVectorIndexMetadata (1 byte) + format version (1 byte).
 constexpr const size_t kEncodedDocVectorMetaValueHeaderSize =
@@ -409,12 +410,13 @@ KeyBytes DocVectorMetaValue(Slice table_key_prefix, Slice ybctid, ColumnId colum
 }
 
 ValueBuffer DocVectorIndexPayload(
-    Slice ybctid, size_t tenant_prefix_size, DocHybridTime write_time) {
+    Slice ybctid, size_t tenant_prefix_size, DocHybridTime write_time, Slice covered) {
   DCHECK(!ybctid.empty());
   DCHECK_LE(tenant_prefix_size, ybctid.size());
   char header[1 + kMaxVarIntBufferSize];
   header[0] = kDocVectorIndexPayloadYbctid |
               (tenant_prefix_size ? kDocVectorIndexPayloadTenantPrefix : 0) |
+              (covered.empty() ? 0 : kDocVectorIndexPayloadCovered) |
               (write_time.is_valid() ? kDocVectorIndexPayloadWriteTime : 0);
   auto header_size = 1 + FastEncodeUnsignedVarInt(ybctid.size(), header + 1);
   ValueBuffer result;
@@ -428,6 +430,10 @@ ValueBuffer DocVectorIndexPayload(
     BigEndian::Store32(encoded_write_time + sizeof(uint64_t), write_time.write_id());
     result.Append(Slice(encoded_write_time, sizeof(encoded_write_time)));
   }
+  if (!covered.empty()) {
+    FastAppendUnsignedVarInt(covered.size(), &result);
+    result.Append(covered);
+  }
   return result;
 }
 
@@ -438,6 +444,7 @@ Result<DocVectorIndexPayloadContent> DecodeDocVectorIndexPayload(Slice payload) 
     .ybctid = VERIFY_RESULT(ConsumeDocVectorIndexPayloadYbctid(&payload, &flags)),
     .tenant = Slice(),
     .write_time = DocHybridTime::kInvalid,
+    .covered = Slice(),
   };
   SCHECK_EQ(
       flags & ~kDocVectorIndexPayloadKnownFlags, 0, Corruption,
@@ -457,6 +464,14 @@ Result<DocVectorIndexPayloadContent> DecodeDocVectorIndexPayload(Slice payload) 
         HybridTime(BigEndian::Load64(payload.data())),
         BigEndian::Load32(payload.data() + sizeof(uint64_t)));
     payload.remove_prefix(kEncodedWriteTimeSize);
+  }
+  if (flags & kDocVectorIndexPayloadCovered) {
+    auto covered_size = VERIFY_RESULT(FastDecodeUnsignedVarInt(&payload));
+    SCHECK_LE(
+        covered_size, payload.size(), Corruption,
+        Format("Broken vector payload covered columns: $0", original_payload.ToDebugHexString()));
+    result.covered = payload.Prefix(covered_size);
+    payload.RemovePrefix(covered_size);
   }
   SCHECK(
       payload.empty(), Corruption,
