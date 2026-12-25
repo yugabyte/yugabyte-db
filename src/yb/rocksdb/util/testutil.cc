@@ -520,8 +520,7 @@ std::string WriteSst(
 }
 
 std::unique_ptr<RandomAccessFileReader> NewStringFileReader(const std::string& contents) {
-  // GetRandomAccessFileReader() leaves env null, and StopWatch crashes because of this if a read
-  // has statistics.
+  // GetRandomAccessFileReader() leaves env null, so StopWatch crashes if a read has statistics.
   return std::make_unique<RandomAccessFileReader>(
       std::unique_ptr<RandomAccessFile>(new StringSource(contents, 1, false)), Env::Default());
 }

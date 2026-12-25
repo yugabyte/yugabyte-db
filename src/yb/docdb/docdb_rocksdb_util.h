@@ -45,7 +45,7 @@ YB_DEFINE_ENUM(BloomFilterMode, (kInactive)(kFixed)(kVariable));
 
 // Returns the groups whose bloom filters are enabled for a new iterator over the table:
 // - only kUpToV3 if the table doesn't use DocKeyPrefixFilter.<k> (see PrefixFilterColumns()), or
-//   if use_docdb_aware_bloom_filter or ysql_yb_enable_prefix_columns_bloom_filter is off;
+//   if use_docdb_aware_bloom_filter or ysql_yb_enable_prefix_columns_bloom_filter is off.
 // - both groups otherwise.
 // The preview flag can change at runtime, so call it once per iterator and use the same result for
 // the iterator's user keys for bloom filter.
@@ -166,9 +166,8 @@ class BloomFilterOptions {
   BloomFilterPolicyGroups policy_groups_;
 };
 
-// If bloom_filter is not inactive, the iterator ignores an SST file completely if its bloom filter
-// excludes the user key for bloom filter. See ReadOptions::user_key_for_filter for which keys are
-// allowed, and UserKeyForFilter for how to get a key that is safe for all bloom filters.
+// The iterator completely ignores SST files that bloom_filter excludes, see UserKeyForFilter for
+// which keys are safe.
 // Note: bloom_filter should be specified explicitly to avoid using it incorrectly by default.
 // Set `cache_restart_block_keys` to kTrue to allow underlying block iterator to cache block
 // entries per restart block. This could be useful for a backward scan, but should not be used for
@@ -253,8 +252,7 @@ std::shared_ptr<rocksdb::TableFactory> CreateRocksDBTableFactory(
 // Called for each new SST file, so schema changes apply without reopening the DB.
 using PrefixFilterColumnsProvider = std::function<std::optional<size_t>()>;
 
-// Unlike CreateRocksDBTableFactory(), chooses the bloom filter of each new SST file based on the
-// table's value and the preview flag.
+// Unlike CreateRocksDBTableFactory(), chooses the bloom filter for each new SST file.
 std::shared_ptr<rocksdb::TableFactory> CreateTabletRegularDBTableFactory(
     const tablet::TabletOptions& tablet_options, rocksdb::Logger* info_log,
     rocksdb::BlockBasedTableOptions table_options,

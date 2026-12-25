@@ -11,8 +11,7 @@
 // under the License.
 //
 
-// Tests of reads and of the bloom filters that the yb_bloom_filter_prefix_columns storage parameter
-// asks for. See pg_bloom_filter_prefix_ddl-test.cc for the statements that set it.
+// Reads and SST files with yb_bloom_filter_prefix_columns. For statements, see the ddl test.
 
 #include <optional>
 #include <set>
@@ -84,13 +83,9 @@ TEST_F(PgBloomFilterPrefixTest, AfterRestartAndVectorIndex) {
                 "SELECT COUNT(*) FROM t WHERE k1 = 0 AND k2 = 1 AND k3 = 2")), 1);
   ASSERT_EQ(ASSERT_RESULT(conn_->FetchRow<PGUint64>("SELECT COUNT(*) FROM t")),
             3 * kRowsPerFile);
-  // The scan with 3 fixed columns, because a full scan checks no bloom filter.
+  // The scan with 3 fixed columns, because full scans don't check bloom filters.
   ASSERT_GT(ASSERT_RESULT(CheckedAndUseful("t")).first, after_lookups.first);
 }
-
-// ------------------------------------------------------------------------------------------------
-// The bloom filter key and mode a read uses, on a mini cluster.
-// ------------------------------------------------------------------------------------------------
 
 YB_STRONGLY_TYPED_BOOL(FlushFiles);
 YB_STRONGLY_TYPED_BOOL(SameAsFlagOff);
@@ -105,8 +100,7 @@ class PgBloomFilterPrefixReadTest : public PgBloomFilterPrefixTest {
     return Status::OK();
   }
 
-  // An odd k3 is absent, but it is within key ranges of all SST files, so only bloom filters can
-  // exclude them.
+  // All SST files have an odd k3 in their key range, but not as a row.
   Status WriteOverlappingFile(const std::string& table, int file) {
     RETURN_NOT_OK(conn_->ExecuteFormat(
         "INSERT INTO $0 SELECT 0, 1, 2 * i, $1 * 1000 + i, i FROM generate_series(0, 99) i",
@@ -125,8 +119,7 @@ class PgBloomFilterPrefixReadTest : public PgBloomFilterPrefixTest {
     return std::make_pair(after.first - before.first, after.second - before.second);
   }
 
-  // Point lookups of rows absent from every SST file whose first 2 key columns are in every SST
-  // file.
+  // All SST files have the first 2 key columns of these rows.
   std::vector<std::string> AbsentPointLookups(const std::string& table) {
     std::vector<std::string> result;
     for (int i = 0; i != 20; ++i) {
@@ -152,8 +145,7 @@ TEST_F(PgBloomFilterPrefixReadTest, FlagOff) {
   ASSERT_GT(ASSERT_RESULT(Counters("n3", AbsentPointLookups("n3"))).second, 0);
 }
 
-// The scan only fixes 2 columns, so it can check DocKeyPrefixFilter.2, but not
-// DocKeyPrefixFilter.3.
+// The scan only fixes 2 columns, so it can't check DocKeyPrefixFilter.3.
 TEST_F(PgBloomFilterPrefixReadTest, MixedFilesScan) {
   ASSERT_OK(CreateTable("n2", kRangeKey, 2));
   ASSERT_OK(CreateTable("n3", kRangeKey, 3));
@@ -178,8 +170,7 @@ TEST_F(PgBloomFilterPrefixReadTest, MixedFilesScan) {
   }
 }
 
-// An IN list on a column that no SST file's bloom filter can use should not make the scan stop at
-// each value: it should jump over all absent values at once, same as with the flag off.
+// If bloom filters don't cover a column, the scan should jump over all its absent values at once.
 TEST_F(PgBloomFilterPrefixReadTest, StopsOnlyForColumnsThatBloomFiltersCover) {
   constexpr int kValues = 200;
   ASSERT_OK(conn_->Execute("SET enable_seqscan = off"));
@@ -315,13 +306,9 @@ TEST_F(PgBloomFilterPrefixReadTest, CountersUnchangedWithoutParameter) {
   ASSERT_GT(total_checked, 0);
 }
 
-// ------------------------------------------------------------------------------------------------
-// An equality before the IN lists.
-// ------------------------------------------------------------------------------------------------
-
 namespace {
 
-// Range-sharded tables: key (k1, k2, k3, k4); with a value, N = 3.
+// Range-sharded tables: key (k1, k2, k3, k4), and N = 3 if there is a value.
 const std::vector<std::string> kInListRangeConditions = {
   "k1 = 2 AND k2 IN (1, 3, 4) AND k3 IN (2, 3, 6)",
   "k1 = 2 AND k2 IN (1, 3) AND k3 IN (1, 3, 5)",
@@ -386,16 +373,14 @@ class PgBloomFilterPrefixEqualityInListTest : public PgBloomFilterPrefixReadTest
  protected:
   Status Reconnect() {
     conn_ = std::make_unique<PGConn>(VERIFY_RESULT(Connect()));
-    // Batched nested loop joins send DocDB options for groups of columns, but the planner prefers
-    // other joins to them. Row comparisons with constants become filters and not options.
+    // Batched joins send options for groups of columns, but the planner prefers other joins.
     for (const auto& method : {"bitmapscan", "seqscan", "hashjoin", "mergejoin", "nestloop"}) {
       RETURN_NOT_OK(conn_->ExecuteFormat("SET enable_$0 = off", method));
     }
     return Status::OK();
   }
 
-  // An odd k3 is absent, but it is within key ranges of all SST files, so only bloom filters can
-  // exclude them.
+  // All SST files have an odd k3 in their key range, but not as a row.
   Status LoadEvery(const std::vector<std::string>& tables) {
     for (int f = 0; f != kInListFiles; ++f) {
       for (const auto& table : tables) {
@@ -425,8 +410,7 @@ class PgBloomFilterPrefixEqualityInListTest : public PgBloomFilterPrefixReadTest
     return Status::OK();
   }
 
-  // The read should check each SST file at most once for each key, and exclude almost all of them.
-  // Without keys, it should not check any.
+  // With 0 keys, the read should not check any bloom filter.
   Status CheckUseful(const std::string& table, const std::string& condition, int keys) {
     const auto statement = Format("SELECT * FROM $0 WHERE $1", table, condition);
     const auto [checked, useful] = VERIFY_RESULT(Counters(table, {statement}));
@@ -478,8 +462,7 @@ TEST_F(PgBloomFilterPrefixEqualityInListTest, ReadsSkipFiles) {
       "SELECT * FROM s_none WHERE k1 = 2 AND k2 IN (1, 3) AND k3 IN (1, 3, 5)"})).second, 0);
 }
 
-// If the rows of a batched fetch share fewer columns than the bloom filter covers, we should check
-// the key of each row.
+// The rows share fewer columns than the bloom filter covers, so we check the key of each row.
 TEST_F(PgBloomFilterPrefixEqualityInListTest, BatchedFetchByKey) {
   ASSERT_OK(Reconnect());
   ASSERT_OK(CreateTable("n3", kRangeKey, 3));
@@ -530,7 +513,7 @@ TEST_F(PgBloomFilterPrefixEqualityInListTest, RowComparisonBeforeInList) {
               const auto index_cond = plan.find("Index Cond:");
               ASSERT_NE(index_cond, std::string::npos) << plan;
               ASSERT_LT(plan.find("ROW(", index_cond), plan.find('\n', index_cond)) << plan;
-              // DocDB gets no bounds and no options from the materialized rows.
+              // DocDB doesn't get bounds or options for the materialized rows.
               const auto expected = Format(
                   "WITH t AS MATERIALIZED (SELECT * FROM $0) SELECT * FROM t WHERE a $1 AND "
                   "b IN (10, 20) AND $2 AND $3 ORDER BY $4", table, first, last, comparison, order);
@@ -553,8 +536,7 @@ TEST_F(PgBloomFilterPrefixEqualityInListTest, RowComparisonBeforeInList) {
   ASSERT_GT(variable_scans, 0);
 }
 
-// Results should be the same as without bloom filters. Small pages stop the scan inside and between
-// combinations.
+// Results should be the same as without bloom filters.
 TEST_F(PgBloomFilterPrefixEqualityInListTest, RowsSameAsWithFiltersOff) {
   ASSERT_OK(Reconnect());
   ASSERT_OK(CreateTable("r3", kRangeKey, 3));
@@ -632,8 +614,7 @@ TEST_F(PgBloomFilterPrefixEqualityInListTest, RowsSameAsWithFiltersOff) {
     }
   }
 
-  // Pages end inside a combination (1, 5) or between two (12, because each combination has 12
-  // rows).
+  // Each combination has 12 rows, so pages end inside one (1, 5) or between two (12).
   auto run_all = [&]() -> Result<std::vector<std::string>> {
     RETURN_NOT_OK(Reconnect());
     std::vector<std::string> result;
@@ -667,18 +648,12 @@ TEST_F(PgBloomFilterPrefixEqualityInListTest, RowsSameAsWithFiltersOff) {
   ASSERT_EQ(differ, 0);
 }
 
-// ------------------------------------------------------------------------------------------------
-// Conflict checks against the regular DB.
-// ------------------------------------------------------------------------------------------------
-
 YB_STRONGLY_TYPED_BOOL(FlagForUpdate);
 
 class PgBloomFilterPrefixConflictTest : public PgBloomFilterPrefixTest {
  protected:
-  // The update is flushed with the given flag value, into an SST file that is newer than the read
-  // time of the transaction with the locking read. Otherwise the conflict check would skip this SST
-  // file before checking its bloom filter.
-  // Returns "conflict" for a serialization error, otherwise the value from the locking read.
+  // Flushes the update after the read time, otherwise the conflict check would skip the SST file
+  // before checking its bloom filter.
   Result<std::string> LockAfterConcurrentUpdate(
       const std::string& table, const std::string& update, const std::string& lock,
       FlagForUpdate flag_for_update) {
@@ -761,10 +736,6 @@ TEST_F(PgBloomFilterPrefixConflictTest, ConflictCheckPolicyGroupsFromPrimaryTabl
   ASSERT_OK(check("c", kUpToV3));
 }
 
-// ------------------------------------------------------------------------------------------------
-// No wrong results, end to end, on a three-tserver mini cluster.
-// ------------------------------------------------------------------------------------------------
-
 namespace {
 
 // A 9-column key: the first column has 6 values, and the last two are DESC.
@@ -788,7 +759,7 @@ std::string RangeKeyEqualities(int i, int num_columns, std::optional<int> k7) {
   return JoinStrings(equalities, " AND ");
 }
 
-// The equalities that fix every key column of the hash-sharded table's row i.
+// The equalities on all key columns of row i in the hash-sharded table.
 std::string HashKeyEqualities(int i) {
   return Format("k1 = $0 AND k2 = $1 AND k3 = $2 AND k4 = $3 AND k5 = $4",
                 i % 6, i % 7, i % 10, i, i % 5);
@@ -828,8 +799,7 @@ class PgBloomFilterPrefixCorrectnessTest : public PgTabletSplitTestBase {
     return cluster_->FlushTablets();
   }
 
-  // Flushes each tserver with its own flag value, so replicas of a tablet have different bloom
-  // filters.
+  // Gives replicas of a tablet different bloom filters.
   Status FlushWithFlags(const std::vector<bool>& flag_by_tserver) {
     RETURN_NOT_OK(WaitForAllIntentsApplied(cluster_.get(), 30s * kTimeMultiplier));
     const bool flag = FLAGS_ysql_yb_enable_prefix_columns_bloom_filter;
@@ -906,7 +876,7 @@ class PgBloomFilterPrefixCorrectnessTest : public PgTabletSplitTestBase {
         "CREATE TABLE vm (k1 INT, k2 INT, k3 INT, emb vector(3), "
         "PRIMARY KEY (k1 ASC, k2 ASC, k3 ASC) WITH (yb_bloom_filter_prefix_columns = 3))"));
     ASSERT_OK(conn_->Execute("CREATE INDEX vm_emb ON vm USING ybhnsw (emb vector_l2_ops)"));
-    // A table whose foreign key's check fetches hm's rows by key.
+    // A foreign key check fetches rows of hm by key.
     ASSERT_OK(conn_->Execute(
         "CREATE TABLE fk (id INT PRIMARY KEY, a INT, b INT, c INT, d INT, e INT, "
         "FOREIGN KEY (a, b, c, d, e) REFERENCES hm (k1, k2, k3, k4, k5))"));
@@ -1070,8 +1040,7 @@ class PgBloomFilterPrefixCorrectnessTest : public PgTabletSplitTestBase {
     return result;
   }
 
-  // The concurrent update keeps the same values, so it doesn't affect other reads. Returns
-  // "conflict" for a serialization error.
+  // The concurrent update keeps the same values, so it doesn't affect other reads.
   Result<std::string> ConflictOutcome(
       const std::string& table, const std::string& conflict, const std::string& other) {
     auto conn1 = VERIFY_RESULT(Connect());
@@ -1082,8 +1051,7 @@ class PgBloomFilterPrefixCorrectnessTest : public PgTabletSplitTestBase {
       RETURN_NOT_OK(conn1.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
       RETURN_NOT_OK(conn1.FetchRow<PGUint64>(Format("SELECT COUNT(*) FROM $0", table)));
       RETURN_NOT_OK(conn2.ExecuteFormat("UPDATE $0 SET v = v WHERE $1", table, update));
-      // Only SST files have bloom filters. Intents of transactions rolled back earlier can stay on
-      // a follower for long, but only leaders check conflicts.
+      // Followers can keep intents of rolled back transactions, but they don't check conflicts.
       RETURN_NOT_OK(WaitFor([this] {
         return CountIntents(cluster_.get(), [](const auto& peer) {
           return peer->LeaderStatus() != consensus::LeaderStatus::NOT_LEADER;
@@ -1114,8 +1082,7 @@ class PgBloomFilterPrefixCorrectnessTest : public PgTabletSplitTestBase {
     return result;
   }
 
-  // Each phase's reads, with bloom filters on, against the reads with bloom filters off on the same
-  // data.
+  // Reads with bloom filters on, by phase.
   using PhaseReads = std::vector<std::pair<std::string, std::vector<std::string>>>;
 
   static void ExpectSame(const PhaseReads& phases, const std::vector<std::string>& filters_off) {

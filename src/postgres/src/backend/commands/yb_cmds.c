@@ -569,10 +569,7 @@ CreateTableHandleSplitOptions(YbcPgStatement handle, TupleDesc desc,
 	}
 }
 
-/*
- * Only accepts positive numbers in plain decimal digits, returns 0 for any
- * other text.
- */
+/* Returns 0 unless the text is a positive number in plain decimal digits. */
 static int
 YbParseBloomFilterPrefixColumns(DefElem *def)
 {
@@ -595,10 +592,7 @@ YbParseBloomFilterPrefixColumns(DefElem *def)
 	return value > PG_INT32_MAX ? 0 : (int) value;
 }
 
-/*
- * Returns the value to send to DocDB.  A bloom filter can't cover only a part
- * of the hash columns, so the value is at least their number.
- */
+/* A bloom filter can't cover only a part of the hash columns. */
 static int
 YbCheckBloomFilterPrefixColumns(DefElem *def, Constraint *primary_key)
 {
@@ -675,11 +669,7 @@ YBCCreateTable(CreateStmt *stmt, char *tableName, char relkind, TupleDesc desc,
 		return;
 	}
 
-	/*
-	 * Check before the early return for temporary tables, so a rejected
-	 * statement leaves nothing.  Rewrites, TRUNCATE and clones also get here,
-	 * so a wrong value fails loudly.
-	 */
+	/* Before the early return for temporary tables, which would ignore it. */
 	if (!IsBinaryUpgrade)
 	{
 		foreach(listptr, stmt->constraints)
@@ -870,16 +860,13 @@ YBCCreateTable(CreateStmt *stmt, char *tableName, char relkind, TupleDesc desc,
 				(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
 				 errmsg("cannot set colocation_id for non-colocated table")));
 
-	/*
-	 * Check before the implicit tablegroup is created, so a rejected statement
-	 * leaves none.
-	 */
+	/* Before the implicit tablegroup is created, so an error leaves none. */
 	DefElem    *prefix_columns_def =
 		primary_key ? YbFindBloomFilterPrefixColumns(primary_key->options) : NULL;
 
 	if (prefix_columns_def && IsBinaryUpgrade)
 	{
-		/* Kept unchecked; text that isn't a positive number sends none. */
+		/* Not checked, but only positive numbers are sent to DocDB. */
 		prefix_columns = YbParseBloomFilterPrefixColumns(prefix_columns_def);
 		if (prefix_columns == 0)
 			ereport(WARNING,
@@ -1056,10 +1043,7 @@ YBCCreateTable(CreateStmt *stmt, char *tableName, char relkind, TupleDesc desc,
 	CreateTableAddColumns(handle, desc, primary_key, is_colocated_via_database,
 						  is_tablegroup);
 
-	/*
-	 * The value was checked above, except in a binary upgrade, which keeps any
-	 * positive number.
-	 */
+	/* Checked above, except in a binary upgrade. */
 	if (prefix_columns > 0)
 		HandleYBStatus(YBCPgCreateTableSetBloomFilterPrefixColumns(handle,
 																   prefix_columns));

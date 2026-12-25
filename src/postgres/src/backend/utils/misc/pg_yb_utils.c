@@ -11670,10 +11670,7 @@ YbGetFederatedForeignTableBackingRelid(Oid ft_relid)
 	return get_relname_relid(table_name, namespace_oid);
 }
 
-/*
- * An option with a namespace, such as toast.yb_bloom_filter_prefix_columns, is
- * another option.
- */
+/* toast.yb_bloom_filter_prefix_columns is another option. */
 static bool
 YbIsBloomFilterPrefixColumnsOption(DefElem *def)
 {
@@ -11697,21 +11694,13 @@ YbFindBloomFilterPrefixColumns(List *options)
 }
 
 /*
- * A statement that does nothing because of its IF EXISTS or IF NOT EXISTS
- * must still do nothing if it has the parameter.  Only PostgreSQL's own lookup
- * can tell that, so ALTER TABLE and the statements with IF NOT EXISTS are
- * checked right after it, and all others before they run.  CREATE INDEX IF NOT
- * EXISTS is an exception, because PostgreSQL checks an index's storage
- * parameters before its lookup.
+ * IF EXISTS and IF NOT EXISTS can skip a statement, and then it must not fail.
+ * Only PostgreSQL's lookup can tell that, so we check ALTER TABLE statements
+ * and the ones with IF NOT EXISTS after it.  CREATE INDEX is an exception,
+ * because PostgreSQL also checks its storage parameters before the lookup.
  *
- * Statements that YSQL builds itself (rewrites, TRUNCATE, clones) are not
- * checked, so they keep the value even if
- * yb_enable_prefix_columns_bloom_filter is off.  A binary upgrade also accepts
- * the parameter if the setting is off, but ysql_dump doesn't print it for
- * primary keys yet.
- *
- * If the setting is on, only the primary key of CREATE TABLE can have the
- * parameter, and YBCCreateTable() checks its value.
+ * We don't check statements that YSQL builds itself, so rewrites keep the value
+ * even if the feature is disabled.
  *
  * *reject is the reason why the parameter is not allowed, if any.
  */
@@ -11746,10 +11735,7 @@ YbFindBloomFilterPrefixColumnsInColumn(Node *node, bool key_allowed,
 												   found, reject);
 }
 
-/*
- * after_lookup is whether PostgreSQL has already found that the relation of a
- * statement with IF NOT EXISTS doesn't exist.
- */
+/* after_lookup: the relation of an IF NOT EXISTS statement doesn't exist. */
 static void
 YbFindBloomFilterPrefixColumnsInNode(Node *node, bool after_lookup, bool *found,
 									 const char **reject)
@@ -11827,11 +11813,7 @@ YbFindBloomFilterPrefixColumnsInNode(Node *node, bool after_lookup, bool *found,
 												 after_lookup, found, reject);
 			break;
 		default:
-			/*
-			 * PostgreSQL rejects all storage parameters for a foreign table's
-			 * primary key, so keep its error.  Options of a view are not
-			 * storage parameters.
-			 */
+			/* PostgreSQL itself rejects it for foreign tables and views. */
 			break;
 	}
 }
@@ -11847,10 +11829,7 @@ YbReportBloomFilterPrefixColumns(const char *reject)
 				 errdetail("Set the tserver flag "
 						   "ysql_yb_enable_prefix_columns_bloom_filter to true "
 						   "to enable it.")));
-	/*
-	 * Don't mention the flag in errors below, because turning it on doesn't
-	 * help.
-	 */
+	/* Don't mention the flag, because turning it on doesn't help. */
 	if (reject)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -11858,7 +11837,7 @@ YbReportBloomFilterPrefixColumns(const char *reject)
 						"not supported %s", reject)));
 }
 
-/* Does nothing for subcommands, because YSQL builds them itself. */
+/* Does nothing for PROCESS_UTILITY_SUBCOMMAND, YSQL builds these itself. */
 void
 YbCheckBloomFilterPrefixColumnsInStmt(Node *parsetree,
 									  ProcessUtilityContext context)
@@ -11875,10 +11854,8 @@ YbCheckBloomFilterPrefixColumnsInStmt(Node *parsetree,
 }
 
 /*
- * For a CreateStmt or CreateTableAsStmt with IF NOT EXISTS, once PostgreSQL has
- * found that the relation doesn't exist.  Does nothing for statements without
- * IF NOT EXISTS, which YbCheckBloomFilterPrefixColumnsInStmt() has checked.
- * Statements that YSQL builds never have IF NOT EXISTS.
+ * For statements with IF NOT EXISTS, after the lookup.  YSQL itself never
+ * builds such statements.
  */
 void
 YbCheckBloomFilterPrefixColumnsAfterLookup(Node *stmt)
@@ -11892,20 +11869,14 @@ YbCheckBloomFilterPrefixColumnsAfterLookup(Node *stmt)
 		YbReportBloomFilterPrefixColumns(reject);
 }
 
-/*
- * Should be called after PostgreSQL has checked that the relation allows the
- * command, and for ADD COLUMN also that the column doesn't exist.
- */
+/* Call it after PostgreSQL's checks of the relation and of IF NOT EXISTS. */
 void
 YbCheckBloomFilterPrefixColumnsInAlterTable(Relation rel, AlterTableCmd *cmd)
 {
 	bool		found = false;
 	const char *reject = NULL;
 
-	/*
-	 * PostgreSQL rejects primary keys and UNIQUE constraints on foreign tables
-	 * itself, but later.
-	 */
+	/* PostgreSQL rejects these constraints itself, but later. */
 	if (rel->rd_rel->relkind == RELKIND_FOREIGN_TABLE)
 		return;
 

@@ -363,8 +363,7 @@ TEST_F(DocDBRocksDBUtilTest, BloomFilterPolicyGroups) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_prefix_columns_bloom_filter) = false;
 }
 
-// Code can't pass a key that is only safe for some bloom filters, or a raw slice, as
-// UserKeyForFilter.
+// Passing a key that is not safe for all bloom filters should not compile.
 static_assert(!std::is_constructible_v<UserKeyForFilter, UserKeyForUpToV3Filter>);
 static_assert(!std::is_constructible_v<UserKeyForFilter, Slice>);
 
@@ -411,8 +410,7 @@ TEST_F(DocDBRocksDBUtilTest, BloomFilterOptionsWithoutScanChoices) {
         context, lower.AsSlice(), upper.AsSlice(), batched,
         context.GetEnabledBloomFilterPolicyGroups())));
   };
-  // The rows can differ in key columns that bloom filters cover, so we should check the key of each
-  // row.
+  // Bloom filters can cover columns that the rows don't share, so we check the key of each row.
   ASSERT_EQ(make(with_value, RangeKey({1, 2, 3, 4}), UpperBound({2, 5, 3, 4}),
                  AllowVariableBloomFilter::kTrue),
             Expect(BloomFilterMode::kVariable, kAll, /* key= */ Slice()));

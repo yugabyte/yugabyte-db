@@ -832,7 +832,7 @@ std::shared_ptr<rocksdb::TableFactory> CreateTabletRegularDBTableFactory(
   const auto filter_block_size_bits = table_options.filter_block_size * 8;
   auto default_policy = std::make_shared<const DocDbAwareV3FilterPolicy>(
       filter_block_size_bits, info_log);
-  // The prefix policies a tablet writes with are the process-wide ones reads look up.
+  // A tablet writes with the same shared policies that reads use.
   const auto shared_policies = SharedSupportedFilterPolicies(filter_block_size_bits);
   std::vector<rocksdb::BlockBasedTableOptions::FilterPolicyPtr> prefix_policies;
   for (size_t k = 1; k <= kMaxDocKeyPrefixFilterColumns; ++k) {
@@ -1238,7 +1238,7 @@ UserKeyForFilter UserKeyForFilter::WholeKey(Slice user_key) {
 
 Result<UserKeyForFilter> UserKeyForFilter::Prefix(Slice user_key, size_t num_key_columns) {
   // With a cotable or colocation id, DocKeyV3Filter would use only the id as the bloom filter key,
-  // which no row has.
+  // which rows never have.
   SCHECK_GT(num_key_columns, 0U, InvalidArgument, "A user key for filter should have key columns");
   const auto size = dockv::DocKey::TryGetEncodedPrefixSize(user_key, num_key_columns);
   SCHECK(
@@ -1256,8 +1256,7 @@ Result<BloomFilterOptions> BloomFilterOptions::Make(
     const DocReadContext& doc_read_context, Slice lower, Slice upper,
     AllowVariableBloomFilter allow_variable, BloomFilterPolicyGroups policy_groups) {
   if (policy_groups == BloomFilterPolicyGroup::kUpToV3) {
-    // Same code as before DocKeyPrefixFilter.<k>, so turning the flag off restores the old
-    // behavior.
+    // Same as before DocKeyPrefixFilter.<k>, so turning the flag off restores the old behavior.
     // Fixed bloom filter mode requires that all keys the scan can return have the bloom filter key.
     const auto user_key_for_fixed_filter =
         VERIFY_RESULT(doc_read_context.UserKeyForFixedBloomFilter(lower, upper));
@@ -1281,8 +1280,8 @@ Result<BloomFilterOptions> BloomFilterOptions::MakeForSharedColumns(
   DCHECK(policy_groups.Test(BloomFilterPolicyGroup::kPrefixColumns));
   if (num_shared_key_columns >= MaxKeyColumnsForUpToV3Filters(schema.num_hash_key_columns())) {
     const auto shared_key = VERIFY_RESULT(UserKeyForFilter::Prefix(lower, num_shared_key_columns));
-    // Rows can differ in key columns that some bloom filters cover, so we also check the key of
-    // each row.
+    // Some bloom filters can cover key columns that the rows don't share - in that case we also
+    // check the key of each row.
     if (allow_variable && num_shared_key_columns < schema.num_key_columns()) {
       return BloomFilterOptions::Variable(policy_groups, shared_key);
     }

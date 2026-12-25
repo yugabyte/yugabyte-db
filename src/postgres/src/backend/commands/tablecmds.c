@@ -8802,10 +8802,7 @@ ATExecAddColumn(List **wqueue, AlteredTableInfo *tab, Relation rel,
 		return InvalidObjectAddress;
 	}
 
-	/*
-	 * YB: the column is new, so a constraint of it would be too.  Constraints
-	 * are gone from the command after ATParseTransformCmd().
-	 */
+	/* YB: ATParseTransformCmd() removes the constraints from the command. */
 	if (IsYugaByteEnabled() && !recursing)
 		YbCheckBloomFilterPrefixColumnsInAlterTable(rel, *cmd);
 

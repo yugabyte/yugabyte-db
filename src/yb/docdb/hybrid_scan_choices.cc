@@ -407,8 +407,7 @@ HybridScanChoices::HybridScanChoices(
 Status HybridScanChoices::Init(
     const DocReadContext& doc_read_context, BloomFilterPolicyGroups bloom_filter_policy_groups) {
   if (bloom_filter_policy_groups == BloomFilterPolicyGroup::kUpToV3) {
-    // Same code as before DocKeyPrefixFilter.<k>, so turning the flag off restores the old
-    // behavior.
+    // Same as before DocKeyPrefixFilter.<k>, so turning the flag off restores the old behavior.
     num_bloom_filter_components_ = doc_read_context.NumColumnsUsedByBloomFilterKey();
     bloom_filter_options_ = VERIFY_RESULT(BloomFilterOptions::Make(
         doc_read_context, lower_doc_key_, upper_doc_key_,
@@ -449,8 +448,7 @@ Status HybridScanChoices::InitBloomFilter(
   bloom_filter_key_columns_ = NumKeyColumnsForVariableMode(min_key_columns);
   num_bloom_filter_components_ =
       dockv::KeyColumnsToDocKeyComponents(bloom_filter_key_columns_, num_hash_cols_);
-  // In variable mode, SST files excluded by the columns that the bounds share are skipped, so we
-  // don't check them for each combination.
+  // Shared columns exclude SST files up front, so we don't check these for each combination.
   bloom_filter_options_ = VERIFY_RESULT(BloomFilterOptions::MakeForSharedColumns(
       schema, lower_doc_key_.AsSlice(), shared,
       AllowVariableBloomFilter(can_use_variable_mode && bloom_filter_key_columns_ > shared),
@@ -961,9 +959,8 @@ Result<bool> HybridScanChoices::PrepareIterator(IntentAwareIterator& iter, Slice
   if (bloom_filter_options_.mode() != BloomFilterMode::kVariable) {
     return false;
   }
-  // In variable mode, we stop at each scan target to update the bloom filter key. That is only
-  // worth it for key columns that some SST file's bloom filter covers. If all rows of the scan
-  // share these columns, SST files were already checked with them when the iterator was created.
+  // Stopping at each scan target only pays off for columns that some bloom filter covers. For
+  // columns that all rows share, SST files were already checked.
   if (bloom_filter_options_.policy_groups() != BloomFilterPolicyGroup::kUpToV3) {
     const auto useful_key_columns = MaxKeyColumnsForFilters(
         iter.filter_group_masks(), bloom_filter_key_columns_,
@@ -1108,7 +1105,7 @@ void HybridScanChoices::FixComponents(const ComponentValues& values) {
     if (HasOnlyFixedOptions(scan_options_[i])) {
       continue;
     }
-    // A one-point option equal to what both bounds hold excludes no row the bounds allow.
+    // Both bounds have this value, so a one-point option doesn't exclude rows that they allow.
     scan_options_[i].clear();
     scan_options_[i].emplace_back(values[i], 0, 1);
     current_scan_target_ranges_[i] = scan_options_[i].begin();

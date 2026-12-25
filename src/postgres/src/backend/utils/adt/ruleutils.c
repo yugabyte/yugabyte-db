@@ -2684,11 +2684,8 @@ pg_get_constraintdef_worker(Oid constraintId, bool fullCommand,
 						YbAppendIndexReloptions(&buf, indexId, YbGetTableProperties(indexrel));
 
 					/*
-					 * YB: keep yb_bloom_filter_prefix_columns when ALTER TABLE
-					 * rebuilds a primary key.  A partition still loses it if
-					 * its key is rebuilt from the parent's key, which can't
-					 * have it.  Don't keep colocation_id, because the rebuilt
-					 * key needs a new one.
+					 * YB: ALTER TABLE rebuilds the key from this text.  Don't
+					 * keep colocation_id, because the new key needs its own.
 					 */
 					if (is_yb_alter_table && IsYBRelation(indexrel) &&
 						conForm->contype == CONSTRAINT_PRIMARY)

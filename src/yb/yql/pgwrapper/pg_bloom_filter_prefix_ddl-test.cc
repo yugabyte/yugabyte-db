@@ -11,9 +11,8 @@
 // under the License.
 //
 
-// Tests of the statements that can and can't have the yb_bloom_filter_prefix_columns storage
-// parameter, and of the value that they store. See pg_bloom_filter_prefix-test.cc for reads and
-// bloom filters.
+// Which statements can have yb_bloom_filter_prefix_columns, and what they store. For reads, see
+// pg_bloom_filter_prefix-test.cc.
 
 #include <optional>
 #include <set>
@@ -93,9 +92,7 @@ std::string ErrorText(const Status& s) {
   return result;
 }
 
-// kSkipped - the statement does nothing, because of its IF EXISTS or IF NOT EXISTS.
-// kFeatureDisabled - an error, because the feature is disabled.
-// kUnsupportedForm - an error, because this statement can't have the parameter.
+// kSkipped - does nothing because of IF EXISTS or IF NOT EXISTS.
 enum class Outcome { kOk, kSkipped, kFeatureDisabled, kUnsupportedForm };
 
 Status CheckOutcome(const Status& s, Outcome expected) {
@@ -103,8 +100,7 @@ Status CheckOutcome(const Status& s, Outcome expected) {
     return s;
   }
   const auto text = ErrorText(s);
-  // Only the error about the disabled feature should name the flag, so users know how to enable the
-  // feature. For other errors the flag doesn't help.
+  // Other errors should not name the flag, because turning it on doesn't help.
   const bool names_flag = Contains(text, kFlag) || Contains(text, kSetting);
   SCHECK(!s.ok() && PgsqlError(s) == YBPgErrorCode::YB_PG_FEATURE_NOT_SUPPORTED &&
              Contains(text, kParam) &&
@@ -178,8 +174,7 @@ class PgBloomFilterPrefixDdlTest : public PgBloomFilterPrefixTest {
     return Status::OK();
   }
 
-  // Runs a statement that should fail with this SQLSTATE and an error that has the parameter's name
-  // and the text.
+  // The error should have the parameter's name and the text.
   Status CheckError(PGConn* conn, const std::string& statement, YBPgErrorCode code,
                     const std::string& text) {
     const auto s = conn->Execute(statement);
@@ -190,7 +185,7 @@ class PgBloomFilterPrefixDdlTest : public PgBloomFilterPrefixTest {
     return Status::OK();
   }
 
-  // A rejected CREATE TABLE leaves no catalog row and no DocDB table.
+  // A rejected CREATE TABLE should not leave a catalog row or a DocDB table.
   Status CheckNothingLeft(const std::string& table) {
     SCHECK_EQ(VERIFY_RESULT(conn_->FetchRow<PGUint64>(Format(
                   "SELECT COUNT(*) FROM pg_class WHERE relname = '$0'", table))), 0,
@@ -241,8 +236,7 @@ class PgBloomFilterPrefixDdlTest : public PgBloomFilterPrefixTest {
                   JoinStrings(docdb, "\n"));
   }
 
-  // Runs each statement with the setting off and on. "$0" stands for the parameter. Each statement
-  // with kOk creates table c with the value 1.
+  // "$0" is the parameter. Statements with kOk create table c with the value 1.
   void CheckStatements(Outcome with_setting_on, const std::vector<std::string>& statements) {
     for (bool on : {false, true}) {
       ASSERT_OK(SetSetting(on, conn_.get()));
@@ -251,8 +245,7 @@ class PgBloomFilterPrefixDdlTest : public PgBloomFilterPrefixTest {
       for (const auto& format : statements) {
         const auto statement = Format(format, kParam);
         SCOPED_TRACE(Format("setting $0: $1", on ? "on" : "off", statement));
-        // The check on ADD COLUMN runs after earlier commands of the statement, and the rollback of
-        // these gives a new DocDB schema version.
+        // A failed ADD COLUMN can be rolled back in DocDB, which gives a new schema version.
         const WithVersions with_versions(
             expected == Outcome::kSkipped || !Contains(statement, "ADD COLUMN"));
         const auto before = ASSERT_RESULT(State(with_versions));
@@ -365,8 +358,7 @@ TEST_F(PgBloomFilterPrefixDdlTest, RoutesCarryKeyValue) {
   ASSERT_OK(CheckValue("q1", std::nullopt));
 }
 
-// A type change of a key column rebuilds the key from its text. This text should not change for a
-// table without the parameter.
+// ALTER TABLE rebuilds the key from this text.
 TEST_F(PgBloomFilterPrefixDdlTest, KeyTextForRebuild) {
   ASSERT_OK(CreateTable("t", "k1 ASC, k2 ASC", std::nullopt));
   const auto text = "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 't_pkey'";
@@ -448,8 +440,7 @@ TEST_F(PgBloomFilterPrefixDdlTest, ColocatedRejected) {
   ASSERT_EQ(ASSERT_RESULT(KeyReloptions(&colo, "c")), Format("{$0=1}", kParam));
 }
 
-// If the new table is colocated, LIKE drops the value with a NOTICE. If it is partitioned, the
-// statement fails.
+// A colocated copy drops the value with a NOTICE, and a partitioned one fails.
 TEST_F(PgBloomFilterPrefixDdlTest, LikeCopiesKeyValue) {
   ASSERT_OK(CreateTable("src", "k1 ASC, k2 ASC", 2));
   for (const auto& [clause, value] : std::vector<std::pair<std::string, std::optional<int>>>{

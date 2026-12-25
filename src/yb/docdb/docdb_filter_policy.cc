@@ -75,8 +75,7 @@ class HashedDocKeyUpToHashComponentsExtractor : public rocksdb::FilterPolicy::Ke
   HashedDocKeyUpToHashComponentsExtractor() = default;
 };
 
-// There should be one instance per num_key_columns, because FilterKeyCache compares key
-// transformers by pointer.
+// One instance per num_key_columns, because FilterKeyCache compares key transformers by pointer.
 class DocKeyPrefixExtractor : public rocksdb::FilterPolicy::KeyTransformer {
  public:
   // Not explicit, so the instances array below can be initialized from the numbers.

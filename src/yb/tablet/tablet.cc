@@ -1348,9 +1348,7 @@ std::string Tablet::LogPrefix(docdb::StorageDbType db_type) const {
 
 docdb::BloomFilterPolicyGroups Tablet::GetConflictCheckBloomFilterPolicyGroups(
     const TableInfo& primary_table_info) const {
-  // The schema of the colocation parent doesn't have a colocation id, so DocReadContext can't
-  // detect a colocated tablet. The sys catalog tablet, which has cotables, isn't colocated, but its
-  // primary table isn't a YSQL table, so DocReadContext returns only kUpToV3 for it.
+  // DocReadContext can't detect this, because a colocation parent doesn't have a colocation id.
   if (colocated_) {
     return docdb::BloomFilterPolicyGroup::kUpToV3;
   }
@@ -1469,8 +1467,8 @@ Status Tablet::OpenRegularDB(const rocksdb::Options& common_options) {
           VERIFY_RESULT(GetConfiguredKeyValueEncodingFormat(table_type_));
     }
     table_options.use_delta_encoding = UseDeltaEncoding(table_type_);
-    // The bloom filter is chosen for each new SST file, so the next flush or compaction follows
-    // schema and flag changes. The metadata outlives the regular DB.
+    // Runs for each new SST file, so it follows schema and flag changes. The metadata outlives the
+    // regular DB.
     regular_rocksdb_options.table_factory = docdb::CreateTabletRegularDBTableFactory(
         tablet_options_, regular_rocksdb_options.info_log.get(), std::move(table_options),
         [metadata = metadata_.get(), table_type = table_type_] {

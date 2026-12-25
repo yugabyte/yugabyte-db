@@ -103,8 +103,7 @@ class PgBloomFilterPrefixTest : public PgMiniTestBase {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_prefix_columns_bloom_filter) = value;
   }
 
-  // A table with columns k1 to k4 and v. The value is the primary key's
-  // yb_bloom_filter_prefix_columns.
+  // value - yb_bloom_filter_prefix_columns of the primary key.
   Status CreateSplitTable(const std::string& name, const std::string& key,
                           std::optional<int> value, const std::string& split) {
     return conn_->ExecuteFormat(
@@ -170,9 +169,8 @@ class PgBloomFilterPrefixTest : public PgMiniTestBase {
   std::unique_ptr<PGConn> conn_;
 };
 
-// Counts the bloom filter modes and the directions of scans, from their logs. Reads without options
-// for key columns are not logged, so they are not counted, for example fetches by ybctid, which can
-// be in variable mode. The mini cluster runs in the test's process.
+// Counts scans in the logs of this process. Reads without options for key columns, for example
+// fetches by ybctid, are not logged.
 class ScanModeCounter {
  public:
   ScanModeCounter() : old_level_(google::SetVLOGLevel("hybrid_scan_choices", 3)) {}

@@ -261,8 +261,7 @@ message TablePropertiesPB {
   // with PgVectorIdxOptionsPB::store_payload set.
   optional bool skip_vector_reverse_mapping = 14;
 
-  // Number of leading key columns in the regular DB bloom filter. Not set if the user didn't
-  // specify it.
+  // Number of leading key columns in the regular DB bloom filter, if the user has set it.
   optional uint32 yb_bloom_filter_prefix_columns = 15;
 }
 

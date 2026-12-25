@@ -1497,10 +1497,7 @@ DefineIndex(ParseState *pstate,
 		YbSyncSplitOptionsAndPresplit(&yb_stmt->split_options, &yb_stmt->options);
 	}
 
-	/*
-	 * YB: YBCCreateTable() has already dropped the option from the key with a
-	 * NOTICE, so drop it here before it is validated or stored.
-	 */
+	/* YB: YBCCreateTable() has already dropped it, with a NOTICE. */
 	if (IsYugaByteEnabled() && stmt->primary && stmt->yb_cloned &&
 		(is_colocated || rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP))
 	{

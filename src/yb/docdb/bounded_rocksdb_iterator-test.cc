@@ -174,7 +174,7 @@ class BoundedRocksDbIteratorFilterKeyTest : public YBTest {
   void SetUp() override {
     YBTest::SetUp();
     tablet::TabletOptions tablet_options;
-    // A tablet always has a block cache; without one the reader loads no fixed-size bloom filter.
+    // Without a block cache the reader doesn't load fixed-size bloom filters.
     tablet_options.block_cache = rocksdb::NewLRUCache(8_MB);
     rocksdb::Options options;
     options.create_if_missing = true;
@@ -210,7 +210,7 @@ class BoundedRocksDbIteratorFilterKeyTest : public YBTest {
 
   uint64_t Checked() const { return statistics_->getTickerCount(rocksdb::BLOOM_FILTER_CHECKED); }
 
-  // Seeks once with key as the variable-mode user key for bloom filter; returns the bloom filter
+  // Seeks once with key as the variable-mode user key for bloom filter. Returns the bloom filter
   // checks it made.
   template <class Key>
   uint64_t SeekVariable(BloomFilterPolicyGroups policy_groups, const Key& key) {

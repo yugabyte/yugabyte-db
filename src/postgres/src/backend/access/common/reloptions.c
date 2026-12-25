@@ -781,9 +781,7 @@ static relopt_string stringRelOpts[] =
 		0,						/* default_len */
 		true,					/* default_isnull */
 
-		/*
-		 * The limits depend on the key, so YBCCreateTable() checks the value.
-		 */
+		/* YBCCreateTable() checks it, because the limits depend on the key. */
 		NULL,					/* validate_cb */
 		NULL,					/* fill_cb */
 		NULL					/* default_val */

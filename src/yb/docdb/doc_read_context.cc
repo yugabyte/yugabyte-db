@@ -294,9 +294,8 @@ dockv::VectorValueFormat DocReadContext::vector_value_format() const {
 }
 
 BloomFilterPolicyGroups DocReadContext::GetEnabledBloomFilterPolicyGroups() const {
-  // This matches the tablet-level value for every table a read can target: a colocated table has a
-  // colocation id, and a colocation parent never has the value. Not cached, because the schema can
-  // change.
+  // Not cached, because the schema can change. A colocation parent doesn't have a colocation id,
+  // but it doesn't have the value either.
   return docdb::GetEnabledBloomFilterPolicyGroups(
       schema_packing_storage.table_type(), Colocated(schema_.has_colocation_id()), schema_);
 }

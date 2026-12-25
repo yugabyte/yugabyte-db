@@ -1089,12 +1089,11 @@ TEST_F(DocKeyTest, NumSharedLeadingKeyColumns) {
     ASSERT_EQ(shared(with_id(lowest), with_id(highest)), 2) << "cotable: " << cotable;
   }
 
-  // The same hash code, but only the first hash column is the same. That is fewer columns than
-  // DocKeyV3Filter covers.
+  // This is fewer columns than DocKeyV3Filter covers.
   ASSERT_EQ(shared(hashed(7, {i32(1), i32(2)}, {i32(3)}),
                    hashed(7, {i32(1), i32(5)}, {i32(3)})), 1);
 
-  // A scan without a bound shares nothing.
+  // Without a bound the scan doesn't have shared columns.
   const auto range_key = DocKey(MakeKeyEntryValues("r1", "r2")).Encode();
   const auto hash_key =
       DocKey(0x1234, MakeKeyEntryValues("h1"), MakeKeyEntryValues("r1")).Encode();

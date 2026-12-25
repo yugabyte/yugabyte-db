@@ -251,15 +251,9 @@ class HybridScanChoices : public ScanChoices {
       const dockv::KeyBytes& upper_doc_key,
       Slice table_key_prefix);
 
-  // Chooses the bloom filter mode, unless bloom_filter_policy_groups is only kUpToV3:
-  // - variable, if options give single values for more leading key columns than both scan bounds
-  //   share, so the bloom filter key of each scan target can exclude more SST files;
-  // - otherwise fixed, if the bounds share enough key columns for a bloom filter key;
-  // - otherwise inactive.
-  // Backward scans never use variable mode, and forward scans don't if
-  // enable_scan_choices_variable_bloom_filter is off. PrepareIterator() can still switch from
-  // variable to fixed. With only kUpToV3, chooses the mode the same way as before
-  // DocKeyPrefixFilter.<k>.
+  // Chooses the bloom filter mode: variable if options fix more leading key columns than both
+  // bounds share, otherwise fixed if the bounds share enough of them. PrepareIterator() can still
+  // switch from variable to fixed.
   Status Init(
       const DocReadContext& doc_read_context, BloomFilterPolicyGroups bloom_filter_policy_groups);
 
@@ -293,8 +287,7 @@ class HybridScanChoices : public ScanChoices {
   // The part of Init() for when bloom_filter_policy_groups is not only kUpToV3.
   Status InitBloomFilter(const Schema& schema, BloomFilterPolicyGroups bloom_filter_policy_groups);
 
-  // Returns the number of leading key columns that only have single-value options, or 0 if there
-  // are fewer than min_key_columns.
+  // Returns 0 if fewer than min_key_columns leading key columns have only single-value options.
   size_t NumKeyColumnsForVariableMode(size_t min_key_columns) const;
 
   // If this allows longer bloom filter keys, replaces options of the first shared_components DocKey

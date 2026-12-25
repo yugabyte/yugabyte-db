@@ -93,10 +93,6 @@ TEST_F(DocDBFilterPolicyTest, TestKeyMatching) {
   ASSERT_FALSE(may_match(EncodeSimpleSubDocKey(absent_key))) << "Key: " << absent_key;
 }
 
-// ------------------------------------------------------------------------------------------------
-// DocKeyPrefixFilter.<k>
-// ------------------------------------------------------------------------------------------------
-
 namespace {
 
 constexpr auto kFilterBits = rocksdb::FilterPolicy::kDefaultFixedSizeFilterBits;
@@ -295,7 +291,7 @@ ReadCounts OpenAndCheck(
     const rocksdb::BloomFilterAwareFileFilter& file_filter) {
   ReadCounts r;
   tablet::TabletOptions tablet_options;
-  // A tablet always has a block cache; without one the reader loads no fixed-size bloom filter.
+  // Without a block cache the reader doesn't load fixed-size bloom filters.
   tablet_options.block_cache = rocksdb::NewLRUCache(8_MB);
   rocksdb::test::OpenedSst sst(
       CreateRocksDBTableFactory(

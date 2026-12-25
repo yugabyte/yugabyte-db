@@ -97,7 +97,7 @@ class YsqlMajorUpgradeBloomFilterPrefixTest : public YsqlMajorUpgradeTestBase {
             continue;
           }
           for (const auto& tablet_dir : VERIFY_RESULT(env->GetChildren(table_path))) {
-            // The regular DB's directory; its intents DB is in tablet-<id>.intents.
+            // The intents DB is in tablet-<id>.intents.
             if (!tablet_dir.starts_with("tablet-") || tablet_dir.ends_with(".intents") ||
                 tablet_dir.find(".snapshots") != std::string::npos) {
               continue;
@@ -180,8 +180,7 @@ class YsqlMajorUpgradeBloomFilterPrefixTest : public YsqlMajorUpgradeTestBase {
         LOG(WARNING) << "Last read rows:\n" << read << "\nExpected rows:\n" << expected_rows;
         return wait_status;
       }
-      // Point lookups of rows of every WriteRows() call, and of an absent row. Full scans don't
-      // check bloom filters.
+      // Point lookups, because full scans don't check bloom filters.
       auto keys = lookup_keys_[table];
       keys.push_back(999999);
       const auto follower_reads = VERIFY_RESULT(FollowerReads(ts_id, table));
@@ -250,8 +249,7 @@ INSTANTIATE_TEST_SUITE_P(
     UpgradeFrom_2026_1_4_0, YsqlMajorUpgradeBloomFilterPrefixTest,
     ::testing::Values(kBuild_2026_1_4_0));
 
-// SST files written before finalize should not have DocKeyPrefixFilter.<k>, because the old version
-// doesn't know this bloom filter.
+// The old version doesn't know DocKeyPrefixFilter.<k>, so SST files only get it after finalize.
 TEST_P(YsqlMajorUpgradeBloomFilterPrefixTest, UpgradeAndRollbackKeepFiles) {
   for (const auto& statement : {
       "CREATE TABLE r (k1 INT, k2 INT, k3 INT, v INT, PRIMARY KEY (k1 ASC, k2 ASC, k3 ASC))",

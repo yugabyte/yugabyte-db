@@ -2527,10 +2527,7 @@ generateClonedIndexStmt(RangeVar *heapRel, Relation source_idx,
 	ReleaseSysCache(ht_idxrel);
 	ReleaseSysCache(ht_am);
 
-	/*
-	 * YB: lets us drop yb_bloom_filter_prefix_columns instead of failing when
-	 * the target is colocated or temporary.
-	 */
+	/* YB: a colocated or temporary copy drops the bloom filter option. */
 	index->yb_cloned = true;
 
 	return index;

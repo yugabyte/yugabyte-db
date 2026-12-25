@@ -104,8 +104,7 @@ class DocDbAwareV3FilterPolicy : public DocDbAwareFilterPolicyBase {
   }
 };
 
-// Same as PostgreSQL's INDEX_MAX_KEYS, which limits the number of columns in a primary key or an
-// index.
+// Same as PostgreSQL's INDEX_MAX_KEYS.
 inline constexpr size_t kMaxDocKeyPrefixFilterColumns = 32;
 
 // The name of DocDbAwarePrefixFilterPolicy, stored in each SST file that uses it.
@@ -137,9 +136,7 @@ class DocDbAwarePrefixFilterPolicy : public DocDbAwareFilterPolicyBase {
   const std::string name_;
 };
 
-// filter_group_masks - GroupMask() of the bloom filters of some SST files.
-// Returns the largest number of leading key columns, up to max_key_columns, that one of these bloom
-// filters covers. Returns 0 if each of them covers more, or there is none.
+// Returns the most key columns, up to max_key_columns, that one of the bloom filters covers, or 0.
 size_t MaxKeyColumnsForFilters(
     uint64_t filter_group_masks, size_t max_key_columns, size_t up_to_v3_key_columns);
 
