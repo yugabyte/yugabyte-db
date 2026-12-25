@@ -3605,9 +3605,7 @@ TEST_F(DocRowwiseIteratorTest, InListScanOfSplitChildWithParentFiles) {
   }
 }
 
-// A request for a range-sharded table can have bounds wider than the tablet. Its IN list scan must
-// only read the range of the tablet, whose files can have more rows after a split. A page that
-// starts out of the tablet is not expected, but it must not fail or read rows before its start.
+// After a split the files still have rows of the other child, so the scan must keep to its tablet.
 TEST_F(DocRowwiseIteratorTest, InListScanBoundsOfTablet) {
   for (const auto* a : {"a", "b", "c", "d", "e", "f", "g"}) {
     ASSERT_OK(SetPrimitive(

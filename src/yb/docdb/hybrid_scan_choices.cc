@@ -994,9 +994,7 @@ Status HybridScanChoices::SyncIteratorToScanTarget(IntentAwareIterator* iter) {
 
   DCHECK_EQ(bloom_filter_options_.mode(), BloomFilterMode::kVariable);
 
-  // The scan can only find rows at or after its target, and it ignores rows at or after the upper
-  // bound, which includes the end of the tablet when the request has it. So once the target reaches
-  // the bound, the remaining options can't match any row.
+  // DocRowwiseIterator ignores rows at or after upper_doc_key_, so further options can't match.
   if (!upper_doc_key_.empty() && scan_target_.AsSlice().compare(upper_doc_key_) >= 0) {
     finished_ = true;
     return Status::OK();

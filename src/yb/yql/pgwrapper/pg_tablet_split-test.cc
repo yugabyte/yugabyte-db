@@ -899,9 +899,7 @@ TEST_F(PgWideRowIndexScanSplitTest, LegacyMidBatchSplitIndexed) {
       result.status().ToString(), "Some keys were not found, it is unsafe to paginate");
 }
 
-// The IN list is on a part of the PK, so it is not converted to a list of keys, and each tablet
-// gets the whole list. The tablet splits between two pages, so the next pages start in the
-// children.
+// An IN list on the whole PK would be sent as ybctids, which don't use scan choices.
 TEST_F(PgWideRowIndexScanSplitTest, PartialKeyInListSplitBetweenPages) {
   const auto values = MakeInValues(-1, kNumRows);
   const std::vector<std::string> queries = {
@@ -1239,9 +1237,7 @@ TEST_F_EX(PgTabletSplitTest, InListReadOfRangeSplitChildBeforePostSplitCompactio
       /* range_partitioned= */ true));
 }
 
-// Counts the targets that variable bloom filter scans of user tables stop at. For each of them the
-// scan updates the filter key and the upper bound, and seeks. Seek metrics don't show stops that
-// bloom filters or key bounds make cheap.
+// Counts scan targets by log, as seek metrics don't show the ones that bloom filters make cheap.
 class ScanTargetCounter {
  public:
   // Keys of catalog tables start with a cotable id, so the pattern doesn't match them.
@@ -1260,8 +1256,6 @@ class ScanTargetCounter {
   RegexWaiterLogSink sink_;
 };
 
-// Checks that a scan with an IN list on the first key column of a range-sharded table doesn't try
-// the values past the end of each tablet.
 TEST_F_EX(PgTabletSplitTest, InListScanStopsAtTabletEnd, PgTabletSplitInListTest) {
   constexpr int kNumTablets = 8;
   constexpr int kRowsPerTablet = 100;
@@ -1274,8 +1268,7 @@ TEST_F_EX(PgTabletSplitTest, InListScanStopsAtTabletEnd, PgTabletSplitInListTest
     split_points += Format("$0($1)", i == 1 ? "" : ", ", i * kRowsPerTablet);
   }
   auto conn = ASSERT_RESULT(Connect());
-  // An IN list that binds the whole key is sent as ybctids and doesn't use scan choices, so the key
-  // has a second column.
+  // An IN list on the whole PK would be sent as ybctids, which don't use scan choices.
   ASSERT_OK(conn.ExecuteFormat(
       "CREATE TABLE t (k INT, r INT, PRIMARY KEY (k ASC, r ASC)) SPLIT AT VALUES ($0)",
       split_points));
@@ -1306,20 +1299,17 @@ TEST_F_EX(PgTabletSplitTest, InListScanStopsAtTabletEnd, PgTabletSplitInListTest
   EXPECT_EQ(ASSERT_RESULT(count_targets(
       in_list(kStep / 2, kNumTablets * kRowsPerTablet - 1, kStep), kNumValues)), kNumValues);
 
-  // The first and the last tablet have values, and the tablets between them have none. Their scans
-  // are past the end of the tablet from the start.
+  // The tablets in the middle have no values, so their scans start past the end of the tablet.
   constexpr int kLastTabletStart = (kNumTablets - 1) * kRowsPerTablet;
   const auto first_tablet_values = in_list(1, 4, 1) + ", ";
   EXPECT_EQ(ASSERT_RESULT(count_targets(
       first_tablet_values + in_list(kLastTabletStart + 1, kLastTabletStart + 4, 1), 8)), 8);
 
-  // The first value of the last tablet is its split point. A split point can be inside a value, so
-  // the scan of the previous tablet stops at this value too, but not at the values after it.
+  // A split point can be inside a value, so the previous tablet has to try a value equal to it.
   EXPECT_EQ(ASSERT_RESULT(count_targets(
       first_tablet_values + in_list(kLastTabletStart, kLastTabletStart + 3, 1), 8)), 9);
 
-  // The requests of an ordered scan and of a batched nested loop join don't have the ends of the
-  // tablets.
+  // These requests don't have the ends of the tablets.
   const auto all_values = in_list(kStep / 2, kNumTablets * kRowsPerTablet - 1, kStep);
   EXPECT_EQ(ASSERT_RESULT(count_targets(
       all_values, kNumValues, "SELECT k, r FROM t WHERE k IN ($0) ORDER BY k")), kNumValues);
@@ -1332,8 +1322,7 @@ TEST_F_EX(PgTabletSplitTest, InListScanStopsAtTabletEnd, PgTabletSplitInListTest
   EXPECT_EQ(ASSERT_RESULT(count_targets(in_list(110, 119, 1), 10)), 10);
 }
 
-// Checks that IN list scans which finish at the end of a tablet return the same rows as a filter
-// over the whole table, including with split points inside a value of the first key column.
+// The reference query reads a materialized CTE, so its IN list is not pushed down to DocDB.
 TEST_F_EX(PgTabletSplitTest, InListScanRowsWithTabletEnds, PgTabletSplitInListTest) {
   constexpr int kNumLists = RegularBuildVsSanitizers(3, 1);
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_scan_choices_variable_bloom_filter) = true;
@@ -1386,7 +1375,7 @@ TEST_F_EX(PgTabletSplitTest, InListScanRowsWithTabletEnds, PgTabletSplitInListTe
   }
   ASSERT_OK(WaitForIntentsAppliedAndFlush());
 
-  // $0 is the table, $1 and $2 are lists of values, $3 is a list of pairs.
+  // $0 is the table, $1 and $2 are lists of values, $3 is a list of pairs, $4 is a list of rows.
   const std::vector<std::string> queries = {
     "SELECT a, b, c, v FROM $0 WHERE a IN ($1)",
     "SELECT a, b, c, v FROM $0 WHERE a IN ($1) AND b IN ($2)",

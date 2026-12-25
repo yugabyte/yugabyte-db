@@ -87,16 +87,14 @@ Result<DocKey> DecodeBound(const Schema& schema, Slice encoded) {
   return result;
 }
 
-// Narrows the bounds of a scan of a range-sharded table to the range of the tablet. An empty bound
-// means that the scan is not limited on that side.
+// An empty bound means that the scan is not limited on that side.
 Status NarrowBoundsToTablet(
     const Schema& schema, const EncodedPartitionBounds& tablet_bounds, const DocKey& page_start,
     DocKey* lower, DocKey* upper) {
   const auto tablet_start = tablet_bounds.start_key.AsSlice();
   const auto tablet_end = tablet_bounds.end_key.AsSlice();
   if (!page_start.empty()) {
-    // DocPgsqlScanSpec requires that a page starts within the bounds. The client sends a page to
-    // the tablet that has its start key, so this is not expected, but don't make such a page fail.
+    // Not expected, as pages are routed by their start key, but DocPgsqlScanSpec would fail on it.
     const auto encoded = page_start.Encode();
     if (encoded.AsSlice().compare(tablet_start) < 0 ||
         (!tablet_end.empty() && encoded.AsSlice().compare(tablet_end) >= 0)) {
@@ -309,9 +307,8 @@ Status QLRocksDBStorage::GetIterator(
       }
   }
 
-  // Only an unordered scan has the range of the tablet in its bounds. An ordered one sends the same
-  // bounds to all tablets, and would try the options that belong to the other tablets.
-  // Backward scans don't use scan options in the mode that has this problem.
+  // pggate adds the tablet range only to unordered scans, an ordered one is a single request that
+  // goes over all tablets. Backward scans skip options by found rows, so they don't need the range.
   if (request.is_forward_scan() && request.has_condition_expr() &&
       schema.num_hash_key_columns() == 0 && !schema.is_colocated()) {
     RETURN_NOT_OK(NarrowBoundsToTablet(
