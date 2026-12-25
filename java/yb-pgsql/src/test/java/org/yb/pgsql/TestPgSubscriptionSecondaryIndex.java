@@ -192,9 +192,11 @@ public class TestPgSubscriptionSecondaryIndex extends BasePgSubscriptionApplyTes
   /**
    * A publisher-side UPDATE that changes the primary key must converge on the
    * subscriber: the old key gone, the new key present, secondary indexes
-   * consistent.  (A YB publisher streams this as DELETE+INSERT; the in-place
-   * replace path in YbExecSimpleRelationUpdate is exercised by PostgreSQL
-   * publishers, which send a single UPDATE message.)
+   * consistent.  (A YB publisher streams this as DELETE+INSERT.  The apply
+   * path's own key-change branch, a delete plus an insert through
+   * YBCExecuteUpdateReplace, is reached by a single key-changing UPDATE from
+   * a PostgreSQL publisher, or by a subscriber trigger that changes the key:
+   * see testTriggerKeyChangeMovesRow.)
    */
   @Test
   public void testPrimaryKeyUpdateReplication() throws Exception {
