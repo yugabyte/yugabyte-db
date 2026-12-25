@@ -369,10 +369,14 @@ CREATE DOMAIN dom_dom_i2 AS dom_i2;
 CREATE TABLE t_row_i4(a int4, b int4, k int4, PRIMARY KEY(a ASC, b ASC, k ASC));
 -- cardinal_number is a domain over int4 that initdb creates
 CREATE TABLE t_row_i4_dom(a dom_i4, b dom_i4, k information_schema.cardinal_number, PRIMARY KEY(a ASC, b ASC, k ASC));
+CREATE TABLE t_row_i4_hash(a int4, b int4, k int4, PRIMARY KEY((a, b) HASH, k ASC));
+CREATE TABLE t_row_i4_hash_dom(a dom_i4, b dom_i4, k int4, PRIMARY KEY((a, b) HASH, k ASC));
 CREATE TABLE t_row_i2(a int2, b int2, PRIMARY KEY(a ASC, b ASC));
 CREATE TABLE t_row_i2_dom(a dom_i2, b dom_dom_i2, PRIMARY KEY(a ASC, b ASC));
 INSERT INTO t_row_i4 SELECT i % 5, i % 3, i FROM generate_series(1, 60) i;
 INSERT INTO t_row_i4_dom SELECT * FROM t_row_i4;
+INSERT INTO t_row_i4_hash SELECT * FROM t_row_i4;
+INSERT INTO t_row_i4_hash_dom SELECT * FROM t_row_i4;
 INSERT INTO t_row_i2 SELECT i, i FROM generate_series(1, 10) i;
 INSERT INTO t_row_i2_dom SELECT * FROM t_row_i2;
 
@@ -398,7 +402,11 @@ SET yb_prefer_bnl = off;
 :explain_analyze /*+ Leading((o i)) YbBatchedNL(o i) */ SELECT i.* FROM t_outer_i4 o JOIN t_row_i2 i ON i.a = o.a AND i.b = o.b;
 :explain_analyze /*+ Leading((o i)) YbBatchedNL(o i) */ SELECT i.* FROM t_outer_i4 o JOIN t_row_i2_dom i ON i.a = o.a AND i.b = o.b;
 /*+ Leading((o i)) YbBatchedNL(o i) */ SELECT i.* FROM t_outer_i4 o JOIN t_row_i2_dom i ON i.a = o.a AND i.b = o.b ORDER BY i.a, i.b;
+-- hash key columns
+:explain_analyze /*+ Leading((o i)) YbBatchedNL(o i) */ SELECT i.* FROM t_outer_two o JOIN t_row_i4_hash i ON i.a = o.a AND i.b = o.b;
+:explain_analyze /*+ Leading((o i)) YbBatchedNL(o i) */ SELECT i.* FROM t_outer_two o JOIN t_row_i4_hash_dom i ON i.a = o.a AND i.b = o.b;
+/*+ Leading((o i)) YbBatchedNL(o i) */ SELECT i.* FROM t_outer_two o JOIN t_row_i4_hash_dom i ON i.a = o.a AND i.b = o.b ORDER BY i.a, i.b, i.k;
 RESET yb_prefer_bnl;
 
-DROP TABLE t_row_i4, t_row_i4_dom, t_row_i2, t_row_i2_dom, t_outer_two, t_outer_three, t_outer_i4;
+DROP TABLE t_row_i4, t_row_i4_dom, t_row_i4_hash, t_row_i4_hash_dom, t_row_i2, t_row_i2_dom, t_outer_two, t_outer_three, t_outer_i4;
 DROP DOMAIN dom_dom_i2, dom_i2, dom_i4;

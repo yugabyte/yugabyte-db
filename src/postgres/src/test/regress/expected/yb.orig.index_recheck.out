@@ -1452,10 +1452,14 @@ CREATE DOMAIN dom_dom_i2 AS dom_i2;
 CREATE TABLE t_row_i4(a int4, b int4, k int4, PRIMARY KEY(a ASC, b ASC, k ASC));
 -- cardinal_number is a domain over int4 that initdb creates
 CREATE TABLE t_row_i4_dom(a dom_i4, b dom_i4, k information_schema.cardinal_number, PRIMARY KEY(a ASC, b ASC, k ASC));
+CREATE TABLE t_row_i4_hash(a int4, b int4, k int4, PRIMARY KEY((a, b) HASH, k ASC));
+CREATE TABLE t_row_i4_hash_dom(a dom_i4, b dom_i4, k int4, PRIMARY KEY((a, b) HASH, k ASC));
 CREATE TABLE t_row_i2(a int2, b int2, PRIMARY KEY(a ASC, b ASC));
 CREATE TABLE t_row_i2_dom(a dom_i2, b dom_dom_i2, PRIMARY KEY(a ASC, b ASC));
 INSERT INTO t_row_i4 SELECT i % 5, i % 3, i FROM generate_series(1, 60) i;
 INSERT INTO t_row_i4_dom SELECT * FROM t_row_i4;
+INSERT INTO t_row_i4_hash SELECT * FROM t_row_i4;
+INSERT INTO t_row_i4_hash_dom SELECT * FROM t_row_i4;
 INSERT INTO t_row_i2 SELECT i, i FROM generate_series(1, 10) i;
 INSERT INTO t_row_i2_dom SELECT * FROM t_row_i2;
 CREATE TABLE t_outer_two(a int8, b int8);
@@ -1603,6 +1607,58 @@ SET yb_prefer_bnl = off;
  3 | 3
 (2 rows)
 
+-- hash key columns
+:explain_analyze /*+ Leading((o i)) YbBatchedNL(o i) */ SELECT i.* FROM t_outer_two o JOIN t_row_i4_hash i ON i.a = o.a AND i.b = o.b;
+                                                      QUERY PLAN                                                      
+----------------------------------------------------------------------------------------------------------------------
+ YB Batched Nested Loop Join (actual rows=12.00 loops=1)
+   Join Filter: ((o.a = i.a) AND (o.b = i.b))
+   ->  Seq Scan on t_outer_two o (actual rows=6.00 loops=1)
+         Disabled: true
+         Storage Table Read Requests: 1
+         Storage Table Read Ops: 3
+         Storage Table Rows Scanned: 6
+   ->  Index Scan using t_row_i4_hash_pkey on t_row_i4_hash i (actual rows=12.00 loops=1)
+         Index Cond: (ROW(a, b) = ANY (ARRAY[ROW(o.a, o.b), ROW($1, $1025), ROW($2, $1026), ..., ROW($1023, $2047)]))
+         Storage Table Read Requests: 1
+         Storage Table Read Ops: 2
+         Storage Table Rows Scanned: 12
+(12 rows)
+
+:explain_analyze /*+ Leading((o i)) YbBatchedNL(o i) */ SELECT i.* FROM t_outer_two o JOIN t_row_i4_hash_dom i ON i.a = o.a AND i.b = o.b;
+                                                                 QUERY PLAN                                                                 
+--------------------------------------------------------------------------------------------------------------------------------------------
+ YB Batched Nested Loop Join (actual rows=12.00 loops=1)
+   Join Filter: ((o.a = (i.a)::integer) AND (o.b = (i.b)::integer))
+   ->  Seq Scan on t_outer_two o (actual rows=6.00 loops=1)
+         Disabled: true
+         Storage Table Read Requests: 1
+         Storage Table Read Ops: 3
+         Storage Table Rows Scanned: 6
+   ->  Index Scan using t_row_i4_hash_dom_pkey on t_row_i4_hash_dom i (actual rows=12.00 loops=1)
+         Index Cond: (ROW((a)::integer, (b)::integer) = ANY (ARRAY[ROW(o.a, o.b), ROW($1, $1025), ROW($2, $1026), ..., ROW($1023, $2047)]))
+         Storage Table Read Requests: 1
+         Storage Table Read Ops: 2
+         Storage Table Rows Scanned: 12
+(12 rows)
+
+/*+ Leading((o i)) YbBatchedNL(o i) */ SELECT i.* FROM t_outer_two o JOIN t_row_i4_hash_dom i ON i.a = o.a AND i.b = o.b ORDER BY i.a, i.b, i.k;
+ a | b | k  
+---+---+----
+ 1 | 1 |  1
+ 1 | 1 | 16
+ 1 | 1 | 31
+ 1 | 1 | 46
+ 2 | 1 |  7
+ 2 | 1 | 22
+ 2 | 1 | 37
+ 2 | 1 | 52
+ 3 | 2 |  8
+ 3 | 2 | 23
+ 3 | 2 | 38
+ 3 | 2 | 53
+(12 rows)
+
 RESET yb_prefer_bnl;
-DROP TABLE t_row_i4, t_row_i4_dom, t_row_i2, t_row_i2_dom, t_outer_two, t_outer_three, t_outer_i4;
+DROP TABLE t_row_i4, t_row_i4_dom, t_row_i4_hash, t_row_i4_hash_dom, t_row_i2, t_row_i2_dom, t_outer_two, t_outer_three, t_outer_i4;
 DROP DOMAIN dom_dom_i2, dom_i2, dom_i4;
