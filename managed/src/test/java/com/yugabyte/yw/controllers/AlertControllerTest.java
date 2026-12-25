@@ -153,6 +153,18 @@ public class AlertControllerTest extends FakeDBApplication {
                   + " is above 80% on 1 node(s)."
                   + "\nAffected volumes:\nnode1:/\nnode2:/\n")
           .put(
+              NODE_DISK_THROUGHPUT_BASELINE,
+              "Disk throughput on 1 node(s) of universe 'Test Universe' is above 90% of the"
+                  + " instance type's baseline disk throughput."
+                  + "\nAffected nodes: node1 (c5.xlarge, baseline 143.8MB/s),"
+                  + " node2 (c5.xlarge, baseline 143.8MB/s)")
+          .put(
+              NODE_DISK_IOPS_BASELINE,
+              "Disk IOPS on 1 node(s) of universe 'Test Universe' is above 90% of the"
+                  + " instance type's baseline disk IOPS."
+                  + "\nAffected nodes: node1 (c5.xlarge, baseline 6k IOPS),"
+                  + " node2 (c5.xlarge, baseline 6k IOPS)")
+          .put(
               NODE_FILE_DESCRIPTORS_USAGE,
               "Node file descriptors usage for universe"
                   + " 'Test Universe' is above 70% on 1 node(s)."
