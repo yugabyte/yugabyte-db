@@ -84,7 +84,8 @@ sub wait_for_worker
 }
 
 # Queue $sql's transactions behind a $secs sleep on the subscriber, and return
-# the pid of the worker that will apply them.
+# the pid of the worker that will apply them.  $gate_prefix and $gate_suffix
+# go into the gate's transaction, before and after the sleep.
 #
 # The backlog is built with the subscription disabled.  A live PostgreSQL
 # walsender sends a keepalive each time it catches up with the publisher's WAL
@@ -96,16 +97,18 @@ sub wait_for_worker
 my $gate = 0;
 sub publish_backlog
 {
-	my ($sql, $secs, $gate_prefix) = @_;
+	my ($sql, $secs, $gate_prefix, $gate_suffix) = @_;
 	$secs //= 3;
 	$gate_prefix //= '';
+	$gate_suffix //= '';
 	$gate++;
 	sub_query("ALTER SUBSCRIPTION $sub DISABLE");
 	wait_until(sub { worker_pid() eq '' }, 60)
 	  or die 'the apply worker did not stop';
 	$node_publisher->safe_psql('postgres',
 		"INSERT INTO tab_warm DEFAULT VALUES;\n" x ($max_txns + 1)
-		  . "BEGIN;\n$gate_prefix\nINSERT INTO tab_gate VALUES ($gate, $secs);\nCOMMIT;\n"
+		  . "BEGIN;\n$gate_prefix\nINSERT INTO tab_gate VALUES ($gate, $secs);\n"
+		  . "$gate_suffix\nCOMMIT;\n"
 		  . $sql);
 	sub_query("ALTER SUBSCRIPTION $sub ENABLE");
 	return wait_for_worker();
@@ -374,6 +377,48 @@ for my $case ([ 'v', 1 ], [ 'note', 2 ])
 	diag("batch fallback logged: "
 		  . ($log =~ /(will apply the transactions after \S+ again, in batches from one transaction.*\n.*DETAIL:.*)/ ? $1 : 'no'));
 }
+
+# --- The same local write, to a row that a buffered transaction committed on
+# its own writes after the gate (yb_subscription_apply_batch_max_txns = 1).  It
+# runs at REPEATABLE READ too, so it fails, where upstream's write lands after
+# the local one.  It is retried as a batch is, not counted, so
+# disable_on_error does not act on it.
+$node_subscriber->append_conf('postgresql.conf',
+	'yb_subscription_apply_batch_max_txns = 1');
+sleep(1);
+SKIP:
+{
+	skip 'cannot change the subscriber configuration', 4
+	  if sub_query('SHOW yb_subscription_apply_batch_max_txns') ne '1';
+	sub_query("ALTER SUBSCRIPTION $sub SET (disable_on_error = true)");
+	my $errors = sub_query("SELECT apply_error_count FROM pg_stat_subscription_stats "
+		  . "WHERE subname = '$sub'");
+	$offset = -s $node_subscriber->logfile;
+	publish_backlog('', 4, '', 'UPDATE tab_lw SET v = 60 WHERE id = 1;');
+	wait_in_gate();
+	sub_query('UPDATE tab_lw SET v = 8 WHERE id = 1');
+	my $enabled = "SELECT subenabled FROM pg_subscription WHERE subname = '$sub'";
+	wait_until(
+		sub {
+			sub_query('SELECT v FROM tab_lw WHERE id = 1') eq '60'
+			  || sub_query($enabled) eq 'f';
+		},
+		120);
+	is(sub_query($enabled), 't',
+		'a local write to a row of a lone buffered transaction does not disable the subscription');
+	is(sub_query('SELECT v FROM tab_lw WHERE id = 1'),
+		'60', 'the replicated write lands after the local one');
+	like($node_subscriber->log_content($offset),
+		qr/again, in batches from one transaction/, 'the transaction is retried');
+	is(sub_query("SELECT apply_error_count FROM pg_stat_subscription_stats "
+			  . "WHERE subname = '$sub'"),
+		$errors, 'the serialization failure is not counted as an apply error');
+	sub_query("ALTER SUBSCRIPTION $sub SET (disable_on_error = false)");
+	sub_query("ALTER SUBSCRIPTION $sub ENABLE") if sub_query($enabled) eq 'f';
+}
+$node_subscriber->append_conf('postgresql.conf',
+	"yb_subscription_apply_batch_max_txns = $max_txns");
+sleep(1);
 
 # --- A local session inserts the rows a batch then updates and deletes, after
 # the batch's read point.  Upstream's lookup sees the latest committed row and

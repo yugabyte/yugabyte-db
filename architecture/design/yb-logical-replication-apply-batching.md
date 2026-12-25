@@ -54,7 +54,9 @@ the worker already gets on any cluster without `yb_enable_read_committed_isolati
 that a local commit to a row the transaction later writes is a serialization failure instead of
 a silent overwrite, and that a lookup misses a row a local session committed after the
 transaction's read point; see the
-[semantics write-up](yb-logical-replication-apply-batching-semantics.md).
+[semantics write-up](yb-logical-replication-apply-batching-semantics.md). The worker retries a
+serialization failure as it does a failed batch ([Failure and restart](#failure-and-restart)),
+so it is not counted and `disable_on_error` does not act on it, as upstream raises none.
 
 The isolation is set through `transaction_isolation` (as `SET TRANSACTION ISOLATION LEVEL`
 would) right after the local transaction starts, before `maybe_reread_subscription()` reads the
@@ -208,9 +210,9 @@ and START_REPLICATION begins past it.
 **No batch while a table syncs.** An apply worker that exits also stops its tablesync workers
 (`yb_apply_worker_onexit`), and a copy that was interrupted starts again from the beginning: it
 rolls back, or with the tablesync fast path its rows are emptied first. So no
-batch forms while `table_states_not_ready` is not empty: the worker exits for a retry only
-from a batch, and so then only for a real error, as without batching. Buffering stays on, since
-a single buffered transaction's error does not exit. The apply worker refreshes that list before
+batch forms while `table_states_not_ready` is not empty. Buffering stays on: a single buffered
+transaction exits for a retry only on a serialization failure, which would otherwise have ended
+the worker as an error. The apply worker refreshes that list before
 it starts a tablesync worker and only between batches, so it is never empty while one can run.
 The cost is no batching for the whole subscription while any table syncs, a REFRESH that adds
 one table included. Restarting the stream in-process after a failed batch (end streaming,
@@ -223,7 +225,8 @@ What users see:
   restarts, `wal_retrieve_retry_interval` apart. With `max_txns` = 10000 that is about 15
   restarts.
 - A failed batch's error is logged at LOG ("will apply ... again") and not counted in
-  `apply_error_count`, whatever its cause, a lost publisher connection included.
+  `apply_error_count`, whatever its cause, a lost publisher connection included; so is a
+  buffered transaction's serialization failure.
 - A conflict that `ReportApplyConflict` logs and counts inside a batch that later rolls back is
   logged and counted again on the retry.
 - `maybe_reread_subscription()` runs when a local transaction starts, so SKIP, DISABLE and
