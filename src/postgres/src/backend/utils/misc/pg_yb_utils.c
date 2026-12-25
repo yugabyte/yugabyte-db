@@ -11681,17 +11681,19 @@ YbIsBloomFilterPrefixColumnsOption(DefElem *def)
 		strcmp(def->defname, "yb_bloom_filter_prefix_columns") == 0;
 }
 
-static bool
-YbOptionsHaveBloomFilterPrefixColumns(List *options)
+DefElem *
+YbFindBloomFilterPrefixColumns(List *options)
 {
-	ListCell   *lc;
+	ListCell   *cell;
 
-	foreach(lc, options)
+	foreach(cell, options)
 	{
-		if (YbIsBloomFilterPrefixColumnsOption(lfirst_node(DefElem, lc)))
-			return true;
+		DefElem    *def = lfirst_node(DefElem, cell);
+
+		if (YbIsBloomFilterPrefixColumnsOption(def))
+			return def;
 	}
-	return false;
+	return NULL;
 }
 
 /*
@@ -11715,7 +11717,7 @@ YbFindBloomFilterPrefixColumnsInConstraint(Node *node, bool key_allowed,
 	if (node == NULL || !IsA(node, Constraint))
 		return;
 	constraint = (Constraint *) node;
-	if (!YbOptionsHaveBloomFilterPrefixColumns(constraint->options))
+	if (YbFindBloomFilterPrefixColumns(constraint->options) == NULL)
 		return;
 	*found = true;
 	if (constraint->contype != CONSTR_PRIMARY)
@@ -11755,7 +11757,7 @@ YbFindBloomFilterPrefixColumnsInNode(Node *node, bool *found,
 				/* A partitioned parent's key can't have it yet. */
 				bool		key_allowed = stmt->partspec == NULL;
 
-				if (YbOptionsHaveBloomFilterPrefixColumns(stmt->options))
+				if (YbFindBloomFilterPrefixColumns(stmt->options) != NULL)
 				{
 					*found = true;
 					*reject = "in a table's own options; set it in the primary "
@@ -11776,7 +11778,7 @@ YbFindBloomFilterPrefixColumnsInNode(Node *node, bool *found,
 				break;
 			}
 		case T_IndexStmt:
-			if (YbOptionsHaveBloomFilterPrefixColumns(((IndexStmt *) node)->options))
+			if (YbFindBloomFilterPrefixColumns(((IndexStmt *) node)->options) != NULL)
 			{
 				*found = true;
 				*reject = "on an index";
@@ -11787,7 +11789,7 @@ YbFindBloomFilterPrefixColumnsInNode(Node *node, bool *found,
 				CreateTableAsStmt *stmt = (CreateTableAsStmt *) node;
 
 				if (stmt->into &&
-					YbOptionsHaveBloomFilterPrefixColumns(stmt->into->options))
+					YbFindBloomFilterPrefixColumns(stmt->into->options) != NULL)
 				{
 					*found = true;
 					*reject = stmt->objtype == OBJECT_MATVIEW ?
@@ -11884,7 +11886,7 @@ YbCheckBloomFilterPrefixColumnsInRelOptions(Relation rel, AlterTableCmd *cmd)
 	if (rel->rd_rel->relkind == RELKIND_VIEW &&
 		cmd->subtype == AT_SetRelOptions)
 		return;
-	if (!YbOptionsHaveBloomFilterPrefixColumns((List *) cmd->def))
+	if (YbFindBloomFilterPrefixColumns((List *) cmd->def) == NULL)
 		return;
 	YbReportBloomFilterPrefixColumns("after the relation is created");
 }

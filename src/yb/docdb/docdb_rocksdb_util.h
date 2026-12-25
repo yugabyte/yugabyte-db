@@ -44,11 +44,11 @@ dockv::KeyBytes AppendDocHt(Slice key, const DocHybridTime& doc_ht);
 YB_DEFINE_ENUM(BloomFilterMode, (kInactive)(kFixed)(kVariable));
 
 // Returns the groups whose bloom filters are enabled for a new iterator over the table:
-// - only kUpToV3 if the table doesn't use DocKeyPrefixFilter.<k> (see PrefixFilterColumns()) or
-//   ysql_yb_enable_prefix_columns_bloom_filter is off;
+// - only kUpToV3 if the table doesn't use DocKeyPrefixFilter.<k> (see PrefixFilterColumns()), or
+//   if use_docdb_aware_bloom_filter or ysql_yb_enable_prefix_columns_bloom_filter is off;
 // - both groups otherwise.
-// The flag can change at runtime, so call it once per iterator and use the same result for the
-// iterator's user keys for bloom filter.
+// The preview flag can change at runtime, so call it once per iterator and use the same result for
+// the iterator's user keys for bloom filter.
 BloomFilterPolicyGroups GetEnabledBloomFilterPolicyGroups(
     TableType table_type, Colocated colocated, const Schema& schema);
 
@@ -103,10 +103,9 @@ class BloomFilterOptions {
   }
 
   // up_front_key should be the same for all rows the read can return, because SST files it excludes
-  // are never read.
+  // are never read. An empty key doesn't exclude any SST files.
   static BloomFilterOptions Variable(
-      BloomFilterPolicyGroups policy_groups,
-      const UserKeyForFilter& up_front_key = UserKeyForFilter()) {
+      BloomFilterPolicyGroups policy_groups, const UserKeyForFilter& up_front_key) {
     return BloomFilterOptions(BloomFilterMode::kVariable, up_front_key.AsSlice(), policy_groups);
   }
 

@@ -1450,7 +1450,8 @@ TEST_F(PgBloomFilterPrefixCreateTableTest, ColocatedRejected) {
   ASSERT_OK(CheckNothingLeft("g1"));
 }
 
-// If the new table can't have the value, LIKE drops it with a NOTICE.
+// If the new table is colocated or temporary, LIKE drops the value with a NOTICE. If it is
+// partitioned, the statement fails.
 TEST_F(PgBloomFilterPrefixCreateTableTest, LikeCopiesKeyValue) {
   ASSERT_OK(conn_->ExecuteFormat(
       "CREATE TABLE src (k1 INT, k2 INT, v INT, PRIMARY KEY (k1 ASC, k2 ASC) WITH ($0 = 2))",

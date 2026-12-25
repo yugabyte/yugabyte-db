@@ -11,6 +11,7 @@
 // under the License.
 //
 
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -434,7 +435,8 @@ ReadCounts OpenAndCheck(
     const std::string& contents, const std::vector<std::string>& present_filter_keys,
     const std::vector<std::string>& absent_filter_keys,
     const rocksdb::BloomFilterAwareFileFilter& file_filter =
-        rocksdb::BloomFilterAwareFileFilter()) {
+        rocksdb::BloomFilterAwareFileFilter(
+            /* policy_groups= */ std::numeric_limits<uint64_t>::max())) {
   ReadCounts r;
   tablet::TabletOptions tablet_options;
   // A tablet always has a block cache; without one the reader loads no fixed-size bloom filter.

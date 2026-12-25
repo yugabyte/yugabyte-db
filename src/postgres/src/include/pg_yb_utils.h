@@ -2008,6 +2008,7 @@ extern bool HandleStatusIgnoreSkipLocking(YbcStatus status);
 #define YB_XCLUSTER_REPLICATED_DDLS_TABLE_NAME	"replicated_ddls"
 
 extern bool YbIsBloomFilterPrefixColumnsOption(DefElem *def);
+extern DefElem *YbFindBloomFilterPrefixColumns(List *options);
 extern void YbCheckBloomFilterPrefixColumnsInStmt(Node *parsetree,
 												  ProcessUtilityContext context);
 extern void YbCheckBloomFilterPrefixColumnsInRelOptions(Relation rel,

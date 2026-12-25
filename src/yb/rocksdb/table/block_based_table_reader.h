@@ -25,7 +25,6 @@
 
 #include <stdint.h>
 
-#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -92,9 +91,7 @@ class BloomFilterAwareFileFilter : public IteratorFilter {
  public:
   // policy_groups - which groups of filter policies to check, see FilterPolicy::GroupMask(). For
   // not checked groups, we always look into SST files with their bloom filters for correctness.
-  explicit BloomFilterAwareFileFilter(
-      uint64_t policy_groups = std::numeric_limits<uint64_t>::max())
-      : policy_groups_(policy_groups) {}
+  explicit BloomFilterAwareFileFilter(uint64_t policy_groups) : policy_groups_(policy_groups) {}
 
   bool Filter(
       const QueryOptions& options, Slice user_key, FilterKeyCache* filter_key_cache,

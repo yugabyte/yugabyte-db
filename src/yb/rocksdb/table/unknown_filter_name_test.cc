@@ -14,6 +14,7 @@
 // The reader should only use the bloom filter from filter_policy_name, so later releases can add
 // other bloom filters to SST files.
 
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -231,7 +232,8 @@ ReadResult OpenAndRead(const std::string& contents) {
         ++(present ? r.found_by_get : r.absent_found_by_get);
       }
       // DocDB iterator path.
-      BloomFilterAwareFileFilter file_filter;
+      BloomFilterAwareFileFilter file_filter(
+          /* policy_groups= */ std::numeric_limits<uint64_t>::max());
       FilterKeyCache filter_key_cache(user_key);
       if (file_filter.Filter(QueryOptions{}, user_key, &filter_key_cache, nullptr, reader.get())) {
         ++(present ? r.file_filter_true_present : r.file_filter_true_absent);

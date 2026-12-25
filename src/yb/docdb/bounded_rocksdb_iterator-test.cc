@@ -215,7 +215,8 @@ class BoundedRocksDbIteratorFilterKeyTest : public YBTest {
   template <class Key>
   uint64_t SeekVariable(BloomFilterPolicyGroups policy_groups, const Key& key) {
     const auto checked = Checked();
-    auto iter = Iterator(BloomFilterOptions::Variable(policy_groups));
+    auto iter = Iterator(BloomFilterOptions::Variable(
+        policy_groups, /* up_front_key= */ UserKeyForFilter()));
     iter.UpdateFilterKey(key, Slice());
     iter.Seek(key.AsSlice());
     return Checked() - checked;

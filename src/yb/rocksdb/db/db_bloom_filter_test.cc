@@ -11,6 +11,8 @@
 // under the License.
 //
 
+#include <limits>
+
 #include "yb/rocksdb/db/db_test_util.h"
 #include "yb/rocksdb/perf_context.h"
 #include "yb/rocksdb/port/stack_trace.h"
@@ -1396,7 +1398,8 @@ TEST_F(DBBloomFilterTest, FilterBlockCacheConsistency) {
   // Runs the probe sequence through a variable-filter iterator and records, per probe, whether
   // the seek landed and on which key/value.
   auto collect_results = [&]() {
-    static const BloomFilterAwareFileFilter bloom_filter_aware_file_filter;
+    static const BloomFilterAwareFileFilter bloom_filter_aware_file_filter(
+        /* policy_groups= */ std::numeric_limits<uint64_t>::max());
     ReadOptions read_opts;
     read_opts.iterator_filter = &bloom_filter_aware_file_filter;
     read_opts.defer_iterator_filter = true;

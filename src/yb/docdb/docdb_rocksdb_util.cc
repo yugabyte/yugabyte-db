@@ -832,7 +832,7 @@ std::shared_ptr<rocksdb::TableFactory> CreateTabletRegularDBTableFactory(
   const auto filter_block_size_bits = table_options.filter_block_size * 8;
   auto default_policy = std::make_shared<const DocDbAwareV3FilterPolicy>(
       filter_block_size_bits, info_log);
-  // The policies a tablet writes with are the process-wide ones reads look up.
+  // The prefix policies a tablet writes with are the process-wide ones reads look up.
   const auto shared_policies = SharedSupportedFilterPolicies(filter_block_size_bits);
   std::vector<rocksdb::BlockBasedTableOptions::FilterPolicyPtr> prefix_policies;
   for (size_t k = 1; k <= kMaxDocKeyPrefixFilterColumns; ++k) {
@@ -1265,7 +1265,7 @@ Result<BloomFilterOptions> BloomFilterOptions::Make(
       return BloomFilterOptions::Fixed(UserKeyForUpToV3Filter(*user_key_for_fixed_filter));
     }
     if (allow_variable) {
-      return BloomFilterOptions::Variable(policy_groups);
+      return BloomFilterOptions::Variable(policy_groups, /* up_front_key= */ UserKeyForFilter());
     }
     return BloomFilterOptions::Inactive(policy_groups);
   }
@@ -1289,7 +1289,7 @@ Result<BloomFilterOptions> BloomFilterOptions::MakeForSharedColumns(
     return BloomFilterOptions::Fixed(shared_key, policy_groups);
   }
   if (allow_variable) {
-    return BloomFilterOptions::Variable(policy_groups);
+    return BloomFilterOptions::Variable(policy_groups, /* up_front_key= */ UserKeyForFilter());
   }
   return BloomFilterOptions::Inactive(policy_groups);
 }

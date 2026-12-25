@@ -569,21 +569,6 @@ CreateTableHandleSplitOptions(YbcPgStatement handle, TupleDesc desc,
 	}
 }
 
-static DefElem *
-YbFindBloomFilterPrefixColumns(List *options)
-{
-	ListCell   *cell;
-
-	foreach(cell, options)
-	{
-		DefElem    *def = lfirst_node(DefElem, cell);
-
-		if (YbIsBloomFilterPrefixColumnsOption(def))
-			return def;
-	}
-	return NULL;
-}
-
 /*
  * Only accepts positive numbers in plain decimal digits, returns 0 for any
  * other text.

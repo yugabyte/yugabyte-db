@@ -967,12 +967,17 @@ class StrongConflictChecker {
       value_iter_ = OptimizedRocksDbIterator<BoundedRocksDbIterator>(CreateRocksDBIterator(
           resolver_.doc_db().regular,
           resolver_.doc_db().key_bounds,
-          BloomFilterOptions::Variable(bloom_filter_policy_groups_),
+          BloomFilterOptions::Variable(
+              bloom_filter_policy_groups_, /* up_front_key= */ UserKeyForFilter()),
           rocksdb::kDefaultQueryId,
           hybrid_time_file_filter,
           /* iterate_upper_bound = */ nullptr,
           rocksdb::CacheRestartBlockKeys::kFalse));
     }
+    // TODO(bloom_filter): intent_key can be the root key of the table. Then rows with any DocKey
+    // can conflict and the key is not safe for DocKeyV3Filter: we can skip an SST file that has a
+    // conflicting row. This was only seen with yb_lock_pk_single_rpc on, which is off by default.
+    // DocKeyPrefixFilter.<k> never excludes an SST file for such a key.
     value_iter_->UpdateFilterKey(UserKeyForFilter::WholeKey(intent_key), Slice());
     const auto* entry = &value_iter_->Seek(intent_key);
 

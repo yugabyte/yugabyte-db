@@ -156,7 +156,7 @@ class YsqlMajorUpgradeBloomFilterPrefixTest : public YsqlMajorUpgradeTestBase {
         return read == expected_rows;
       }, 30s * kTimeMultiplier, Format("$0: table $1 through tserver $2", when, table, ts_id));
       if (!wait_status.ok()) {
-        LOG(ERROR) << "Last read rows:\n" << read << "\nExpected rows:\n" << expected_rows;
+        LOG(WARNING) << "Last read rows:\n" << read << "\nExpected rows:\n" << expected_rows;
         return wait_status;
       }
       // A point lookup of each of a few rows, and of an absent row.

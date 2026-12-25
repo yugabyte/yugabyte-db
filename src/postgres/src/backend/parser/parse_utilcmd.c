@@ -2525,7 +2525,7 @@ generateClonedIndexStmt(RangeVar *heapRel, Relation source_idx,
 
 	/*
 	 * YB: lets us drop yb_bloom_filter_prefix_columns instead of failing when
-	 * the target can't have it.
+	 * the target is colocated or temporary.
 	 */
 	index->yb_cloned = true;
 
