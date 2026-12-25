@@ -21,6 +21,7 @@
 #include <optional>
 #include <ranges>
 #include <semaphore>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -84,6 +85,7 @@
 #include "yb/util/size_literals.h"
 #include "yb/util/status_log.h"
 #include "yb/util/string_case.h"
+#include "yb/util/string_util.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/test_macros.h"
@@ -1213,6 +1215,231 @@ TEST_F_EX(PgTabletSplitTest, InListReadOfRangeSplitChildBeforePostSplitCompactio
           PgTabletSplitInListTest) {
   ASSERT_NO_FATALS(TestInListReadOfSplitChildBeforePostSplitCompaction(
       /* range_partitioned= */ true));
+}
+
+// Counts the targets that variable bloom filter scans of user tables stop at. For each of them the
+// scan updates the filter key and the upper bound, and seeks. Seek metrics don't show stops that
+// bloom filters or key bounds make cheap.
+class ScanTargetCounter {
+ public:
+  // Keys of catalog tables start with a cotable id, so the pattern doesn't match them.
+  ScanTargetCounter()
+      : sink_(".*current_scan_target: DocKey\\(\\[\\], \\[.*, need update: 1.*") {
+    google::SetVLOGLevel("hybrid_scan_choices", 4);
+  }
+
+  ~ScanTargetCounter() {
+    google::SetVLOGLevel("hybrid_scan_choices", 0);
+  }
+
+  int64_t Get() { return sink_.GetEventCount(); }
+
+ private:
+  RegexWaiterLogSink sink_;
+};
+
+// Checks that a scan with an IN list on the first key column of a range-sharded table doesn't try
+// the values past the end of each tablet.
+TEST_F_EX(PgTabletSplitTest, InListScanStopsAtTabletEnd, PgTabletSplitInListTest) {
+  constexpr int kNumTablets = 8;
+  constexpr int kRowsPerTablet = 100;
+  constexpr int kValuesPerTablet = 4;
+  constexpr int kNumValues = kNumTablets * kValuesPerTablet;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_scan_choices_variable_bloom_filter) = true;
+
+  std::string split_points;
+  for (int i = 1; i < kNumTablets; ++i) {
+    split_points += Format("$0($1)", i == 1 ? "" : ", ", i * kRowsPerTablet);
+  }
+  auto conn = ASSERT_RESULT(Connect());
+  // An IN list that binds the whole key is sent as ybctids and doesn't use scan choices, so the key
+  // has a second column.
+  ASSERT_OK(conn.ExecuteFormat(
+      "CREATE TABLE t (k INT, r INT, PRIMARY KEY (k ASC, r ASC)) SPLIT AT VALUES ($0)",
+      split_points));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO t SELECT i, i FROM generate_series(0, $0) i", kNumTablets * kRowsPerTablet - 1));
+
+  auto in_list = [](int first, int last, int step) {
+    std::string result;
+    for (int value = first; value <= last; value += step) {
+      result += Format("$0$1", result.empty() ? "" : ", ", value);
+    }
+    return result;
+  };
+  auto count_targets = [&conn](
+      const std::string& values, int64_t expected_rows) -> Result<int64_t> {
+    const auto query = Format("SELECT k, r FROM t WHERE k IN ($0)", values);
+    // Load the catalog and wait for the inserted rows to be applied, so they don't add stops.
+    RETURN_NOT_OK(conn.Fetch(query));
+    ScanTargetCounter counter;
+    const auto rows = VERIFY_RESULT((conn.FetchRows<int32_t, int32_t>(query)));
+    SCHECK_EQ(rows.size(), expected_rows, IllegalState, "Wrong number of rows");
+    return counter.Get();
+  };
+
+  // Each tablet has the same number of values. The scan of a tablet stops at its own values only.
+  constexpr int kStep = kRowsPerTablet / kValuesPerTablet;
+  EXPECT_EQ(ASSERT_RESULT(count_targets(
+      in_list(kStep / 2, kNumTablets * kRowsPerTablet - 1, kStep), kNumValues)), kNumValues);
+
+  // The first and the last tablet have values, and the tablets between them have none. Their scans
+  // are past the end of the tablet from the start.
+  constexpr int kLastTabletStart = (kNumTablets - 1) * kRowsPerTablet;
+  const auto first_tablet_values = in_list(1, 4, 1) + ", ";
+  EXPECT_EQ(ASSERT_RESULT(count_targets(
+      first_tablet_values + in_list(kLastTabletStart + 1, kLastTabletStart + 4, 1), 8)), 8);
+
+  // The first value of the last tablet is its split point. A split point can be inside a value, so
+  // the scan of the previous tablet stops at this value too, but not at the values after it.
+  EXPECT_EQ(ASSERT_RESULT(count_targets(
+      first_tablet_values + in_list(kLastTabletStart, kLastTabletStart + 3, 1), 8)), 9);
+
+  // All values are in one tablet, so no scan has values past the end of its tablet.
+  EXPECT_EQ(ASSERT_RESULT(count_targets(in_list(110, 119, 1), 10)), 10);
+}
+
+// Checks that IN list scans which finish at the end of a tablet return the same rows as a filter
+// over the whole table, including with split points inside a value of the first key column.
+TEST_F_EX(PgTabletSplitTest, InListScanRowsWithTabletEnds, PgTabletSplitInListTest) {
+  constexpr int kNumLists = RegularBuildVsSanitizers(6, 2);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_scan_choices_variable_bloom_filter) = true;
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE DATABASE colocated_db WITH COLOCATION = true"));
+  auto colocated_conn = ASSERT_RESULT(ConnectToDB("colocated_db"));
+
+  constexpr auto kColumns = "a INT, b INT, c INT, v INT";
+  const std::vector<std::pair<PGConn*, std::string>> tables = {
+    // The split points are inside values 3 and 6 of a, and between values 8 and 9.
+    {&conn, Format("asc_t ($0, PRIMARY KEY (a ASC, b ASC, c ASC)) SPLIT AT VALUES "
+                   "((3, 4), (3, 7, 2), (6, 1), (9), (12, 9, 3))", kColumns)},
+    {&conn, Format("desc_t ($0, PRIMARY KEY (a DESC, b DESC, c ASC)) SPLIT AT VALUES "
+                   "((12, 5), (9), (6, 7, 2), (6, 2), (3, 4, 1))", kColumns)},
+    {&conn, Format("mixed_t ($0, PRIMARY KEY (a ASC, b DESC, c ASC)) SPLIT AT VALUES "
+                   "((3, 7), (3, 4, 2), (6, 8), (9), (12, 3, 1))", kColumns)},
+    {&conn, Format("hash_t ($0, PRIMARY KEY ((a) HASH, b ASC, c ASC)) SPLIT INTO 5 TABLETS",
+                   kColumns)},
+    // Other tables of the same tablet have rows before and after the rows of colo_t.
+    {&colocated_conn, Format("colo_before ($0, PRIMARY KEY (a ASC, b ASC, c ASC))", kColumns)},
+    {&colocated_conn, Format("colo_t ($0, PRIMARY KEY (a ASC, b ASC, c ASC))", kColumns)},
+    {&colocated_conn, Format("colo_after ($0, PRIMARY KEY (a ASC, b ASC, c ASC))", kColumns)},
+  };
+
+  auto fetch = [](PGConn& c, const std::string& query) -> Result<std::vector<std::string>> {
+    auto rows = StringSplit(VERIFY_RESULT(c.FetchAllAsString(query, ",", "\n")), '\n');
+    return rows;
+  };
+  auto sorted = [](std::vector<std::string> rows) {
+    std::sort(rows.begin(), rows.end());
+    return rows;
+  };
+
+  for (auto* c : {&conn, &colocated_conn}) {
+    ASSERT_OK(c->Execute("SET enable_seqscan = off"));
+    ASSERT_OK(c->Execute("SET enable_hashjoin = off"));
+    ASSERT_OK(c->Execute("SET enable_mergejoin = off"));
+    ASSERT_OK(c->Execute("SET enable_material = off"));
+    ASSERT_OK(c->Execute("SET yb_bnl_batch_size = 1024"));
+  }
+  for (const auto& [c, definition] : tables) {
+    const auto name = definition.substr(0, definition.find(' '));
+    ASSERT_OK(c->ExecuteFormat("CREATE TABLE $0", definition));
+    // Leave gaps, so that some IN values have no rows.
+    ASSERT_OK(c->ExecuteFormat(
+        "INSERT INTO $0 SELECT a, b, c, a * 100 + b * 10 + c "
+        "FROM generate_series(1, 14) a, generate_series(1, 9) b, generate_series(1, 3) c "
+        "WHERE a <> 5 AND (a + b + c) % 4 <> 0", name));
+  }
+  ASSERT_OK(WaitForIntentsAppliedAndFlush());
+
+  // $0 is the table, $1 and $2 are lists of values, $3 is a list of pairs.
+  const std::vector<std::string> queries = {
+    "SELECT a, b, c, v FROM $0 WHERE a IN ($1)",
+    "SELECT a, b, c, v FROM $0 WHERE a IN ($1) AND b IN ($2)",
+    "SELECT a, b, c, v FROM $0 WHERE a IN ($1) AND b IN ($2) AND c IN (1, 3)",
+    "SELECT a, b, c, v FROM $0 WHERE a IN ($1) AND c IN (2, 3)",
+    "SELECT a, b, c, v FROM $0 WHERE a IN ($1) AND b >= 3 AND b < 8",
+    "SELECT a, b, c, v FROM $0 WHERE a IN ($1) AND b > 3 AND b <= 8 AND c IN (1, 2)",
+    "SELECT a, b, c, v FROM $0 WHERE a IN ($1) AND a > 3 AND a <= 12",
+    "SELECT a, b, c, v FROM $0 WHERE a = 3 AND b IN ($2)",
+    "SELECT a, b, c, v FROM $0 WHERE (a, b) IN ($3)",
+    "SELECT a, b, c, v FROM $0 WHERE (a, b) IN ($3) AND c IN (1, 3)",
+    "SELECT a, b, c, v FROM $0 WHERE (a, c) IN ($3)",
+    "SELECT DISTINCT a FROM $0 WHERE a IN ($1)",
+    "SELECT DISTINCT a, b FROM $0 WHERE a IN ($1) AND b IN ($2)",
+    "SELECT a, b, c, v FROM $0 WHERE a IN ($1) ORDER BY a, b, c",
+    "SELECT a, b, c, v FROM $0 WHERE a IN ($1) ORDER BY a DESC, b DESC, c DESC",
+    "SELECT count(*), sum(v) FROM $0 WHERE a IN ($1)",
+    "SELECT j.x, a, b, c, v FROM (VALUES $4) AS j(x) JOIN $0 t ON t.a = j.x",
+    "SELECT j.x, j.y, a, b, c, v FROM (VALUES $3) AS j(x, y) JOIN $0 t ON t.a = j.x AND t.b = j.y",
+  };
+
+  auto check = [&](const std::string& step) {
+    std::mt19937_64 rng(42);
+    auto values = [&rng](int max, int count, const char* format) {
+      std::set<int> chosen;
+      for (int i = 0; i < count; ++i) {
+        chosen.insert(RandomUniformInt(0, max, &rng));
+      }
+      std::string result;
+      for (auto value : chosen) {
+        result += (result.empty() ? "" : ", ") + Format(format, value);
+      }
+      return result;
+    };
+    for (int list = 0; list < kNumLists; ++list) {
+      // The first list has all values, so each split point is inside a value or next to one.
+      const auto list_a = list == 0 ? "0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15"s
+                                    : values(15, 2 + list * 2, "$0");
+      const auto list_a_rows = list == 0 ? "(2), (3), (5), (6), (9), (12), (15)"s
+                                         : values(15, 2 + list * 2, "($0)");
+      const auto list_b = values(10, 5, "$0");
+      std::string pairs = "(3, 4), (6, 1), (9, 1), (12, 9)";
+      for (int i = 0; i < 4 * list; ++i) {
+        pairs += Format(", ($0, $1)", RandomUniformInt(0, 15, &rng), RandomUniformInt(1, 9, &rng));
+      }
+      for (const auto& [c, definition] : tables) {
+        const auto name = definition.substr(0, definition.find(' '));
+        if (name == "colo_before" || name == "colo_after") {
+          continue;
+        }
+        for (const auto& query : queries) {
+          const auto pushed = Format(query, name, list_a, list_b, pairs, list_a_rows);
+          const auto reference = Format(
+              "WITH s AS MATERIALIZED (SELECT * FROM $0) $1", name,
+              Format(query, "s", list_a, list_b, pairs, list_a_rows));
+          ASSERT_OK(c->Execute("RESET yb_fetch_row_limit"));
+          const auto expected = ASSERT_RESULT(fetch(*c, reference));
+          const auto ordered = query.find("ORDER BY") != std::string::npos;
+          for (int limit : {1, 2, 3, 7, 1024}) {
+            ASSERT_OK(c->ExecuteFormat("SET yb_fetch_row_limit = $0", limit));
+            const auto rows = ASSERT_RESULT(fetch(*c, pushed));
+            ASSERT_EQ(ordered ? rows : sorted(rows), ordered ? expected : sorted(expected))
+                << step << ", fetch row limit: " << limit << ", query: " << pushed;
+          }
+        }
+      }
+    }
+  };
+
+  const auto plan = ASSERT_RESULT(conn.FetchAllAsString(
+      "EXPLAIN SELECT j.x, v FROM (VALUES (2), (3), (9)) AS j(x) JOIN asc_t t ON t.a = j.x"));
+  ASSERT_STR_CONTAINS(plan, "YB Batched Nested Loop Join");
+  ASSERT_NO_FATALS(check("Flushed"));
+
+  // Deleted and updated rows next to the split points, visible as this transaction's intents.
+  for (auto* c : {&conn, &colocated_conn}) {
+    ASSERT_OK(c->StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  }
+  for (const auto& [c, definition] : tables) {
+    const auto name = definition.substr(0, definition.find(' '));
+    ASSERT_OK(c->ExecuteFormat("DELETE FROM $0 WHERE (a, b) IN ((3, 4), (6, 1), (8, 9))", name));
+    ASSERT_OK(c->ExecuteFormat(
+        "INSERT INTO $0 VALUES (3, 4, 9, 0), (5, 5, 5, 0), (6, 1, 0, 0), (9, 0, 0, 0)", name));
+    ASSERT_OK(c->ExecuteFormat("UPDATE $0 SET v = -v WHERE a IN (3, 9, 12)", name));
+  }
+  ASSERT_NO_FATALS(check("In a transaction"));
 }
 
 // A column_lists read whose tablets split between pages, in several rounds, so children that have
