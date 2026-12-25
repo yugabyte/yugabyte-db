@@ -36,10 +36,12 @@ public class TestPgSubscriptionTxnRandomWorkloadRestart
       LoggerFactory.getLogger(TestPgSubscriptionTxnRandomWorkloadRestart.class);
 
   /**
-   * A known subscriber bug, TODO to fix: a worker killed during an unbuffered COMMIT fails it
-   * with this ERROR rather than exiting with FATAL, so the kill counts as an apply error (and
-   * would disable the subscription under disable_on_error).  A buffered transaction exits without
-   * counting it.  Tracked as limitation 14 in the subscriber design doc; no issue yet.
+   * A known subscriber bug, TODO to fix: a worker killed during a COMMIT fails it with this
+   * ERROR rather than exiting with FATAL, so the kill counts as an apply error (and would disable
+   * the subscription under disable_on_error).  Only the commit of a batch of two or more remote
+   * transactions exits without counting it.  With buffering on, each new worker's first
+   * transaction is unbuffered, and a buffered transaction committed on its own takes the same
+   * path.  Tracked as limitation 14 in the subscriber design doc; no issue yet.
    */
   private static final String KILLED_IN_COMMIT = "ERROR:  Shutdown connection";
 
@@ -66,14 +68,13 @@ public class TestPgSubscriptionTxnRandomWorkloadRestart
 
   @Override
   protected long toleratedApplyErrors() {
-    return isBuffered() ? 0 : killedInCommit.size();
+    return killedInCommit.size();
   }
 
   @Override
   protected String toleratedApplyErrorReason() {
-    return isBuffered() ? null
-        : "a worker killed during an unbuffered COMMIT counts as an apply error "
-          + "(subscriber design doc, limitation 14)";
+    return "a worker killed during a COMMIT outside a batch counts as an apply error "
+           + "(subscriber design doc, limitation 14)";
   }
 
   @Test
