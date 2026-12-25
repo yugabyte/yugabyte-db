@@ -27,8 +27,7 @@ import org.yb.client.TestUtils;
 /**
  * Apply-path cases that turn on the shape of the target relation rather than on
  * the DML itself: that a conflicting INSERT is reported, the privilege needed
- * to look the row up at all, the missing-row report the rows-affected count
- * serves, and which relations an UPDATE or DELETE must read the row of.
+ * to look the row up at all, and the missing-row reports.
  *
  * Separate from TestPgSubscription because that class already runs close to the
  * per-class fork timeout.
@@ -97,10 +96,9 @@ public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
   }
 
   /**
-   * Locating the local row is a read, so it needs SELECT on the target - and
-   * the check has to happen whether or not the row is addressed by a
-   * key-derived ybctid.  UPDATE is granted and SELECT is not, so a permission
-   * failure here can only come from the read.
+   * Locating the local row is a read, so it needs SELECT on the target.  UPDATE
+   * is granted and SELECT is not, so a permission failure here can only come
+   * from the read.
    */
   @Test
   public void testApplyRequiresSelectPrivilegeOnTarget() throws Exception {
@@ -141,47 +139,9 @@ public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
   }
 
   /**
-   * The missing-row report has to survive the write-only fast path.  Nothing
-   * about this table needs the local row - no index, no trigger, no
-   * constraint - so the UPDATE is written without a read, and only the write's
-   * rows-affected count shows the row was absent.  Upstream reports that at LOG
-   * and counts it at any log level, so this runs at the default level.
-   */
-  @Test
-  public void testUpdateOfMissingRowIsReported() throws Exception {
-    createReplicatedTable("t", stmt -> {
-      stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
-    });
-
-    List<String> reports =
-        collectPgLogLines("conflict=update_missing");
-
-    execOnPublisher("INSERT INTO t VALUES (1, 'seed'), (2, 'gone')");
-    waitForRowCount("t", 2);
-
-    // Diverge: the row the publisher is about to update is not here.
-    try (Statement stmt = subConn.createStatement()) {
-      stmt.execute("DELETE FROM t WHERE id = 2");
-    }
-
-    execOnPublisher("UPDATE t SET val = 'updated' WHERE id = 2");
-    waitForLogLine(reports, "the missing-row report for UPDATE");
-    waitForSubscriberValue("SELECT confl_update_missing FROM pg_stat_subscription_stats "
-                           + "WHERE subname = '" + SUB_NAME + "'", "1");
-
-    // The update of the absent row is a no-op, and the stream keeps flowing.
-    execOnPublisher("INSERT INTO t VALUES (3, 'sentinel')");
-    waitForRows("SELECT id, val FROM t ORDER BY id",
-                Arrays.asList(row("1", "seed"), row("3", "sentinel")));
-  }
-
-  /**
-   * A relation whose only trigger fires on INSERT needs nothing from the old
-   * row when an UPDATE or a DELETE is applied, so both still take the
-   * write-only path.  The predicate is asked per operation rather than "does
-   * this relation have any trigger at all", and this is the case that
-   * distinguishes the two: the rows alone can't, so the primary key's scans
-   * must stay flat.
+   * A trigger that fires only on INSERT fires for replicated inserts, and not
+   * for the UPDATE or DELETE applied to the same rows, which still read the row
+   * as every replicated UPDATE and DELETE does.
    */
   @Test
   public void testApplyOnTableWithInsertOnlyTrigger() throws Exception {
@@ -214,91 +174,15 @@ public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
     syncOnReadControl("after");
     waitForRows("SELECT id, val FROM t ORDER BY id", Arrays.asList(row("1", "a2")));
 
-    assertEquals("an UPDATE and a DELETE on a table with only an INSERT trigger "
-                 + "must not read the row", scans, pkeyScans("t"));
+    long reads = pkeyScans("t") - scans;
+    assertTrue("the UPDATE and the DELETE must each read the row; the primary key "
+               + "was scanned " + reads + " times", reads >= 2);
     // The INSERT trigger fired for the two inserts, and for nothing else.
     assertEquals(Arrays.asList(row("1", "a"), row("2", "b")),
                  fetchRows(subConn, "SELECT id, val FROM t_audit ORDER BY id"));
   }
 
   /**
-   * An apply worker runs as session_replication_role = replica, where only
-   * ENABLE REPLICA and ENABLE ALWAYS triggers fire.  A foreign key's triggers
-   * and a default-enabled trigger never fire there, so they need no old row:
-   * an UPDATE or a DELETE on either side of a foreign key, or on a table with
-   * an ordinary trigger, still writes without reading.
-   */
-  @Test
-  public void testNonFiringTriggersKeepWriteOnlyPath() throws Exception {
-    for (Connection conn : new Connection[] {pubConn, subConn}) {
-      exec(conn, "CREATE TABLE p (id INT PRIMARY KEY)");
-      exec(conn, "CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p (id), "
-                 + "val TEXT)");
-      exec(conn, "CREATE TABLE g (id INT PRIMARY KEY, val TEXT)");
-      exec(conn, "CREATE FUNCTION g_noop() RETURNS TRIGGER AS $$ "
-                 + "BEGIN RETURN NULL; END; $$ LANGUAGE plpgsql");
-      exec(conn, "CREATE TRIGGER g_upd AFTER UPDATE OR DELETE ON g "
-                 + "FOR EACH ROW EXECUTE FUNCTION g_noop()");
-      for (String t : new String[] {"p", "c", "g"}) {
-        exec(conn, "ALTER TABLE " + t + " REPLICA IDENTITY DEFAULT");
-      }
-      createReadControl(conn);
-    }
-    createPubSub("p", "c", "g", READ_CONTROL);
-    keepSessionOffIndexes();
-
-    execOnPublisher("INSERT INTO p VALUES (1), (2)");
-    execOnPublisher("INSERT INTO c VALUES (1, 1, 'a')");
-    execOnPublisher("INSERT INTO g VALUES (1, 'a'), (2, 'b')");
-    syncOnReadControl("before");
-    waitForRowCount("g", 2);
-    long[] scans = {pkeyScans("p"), pkeyScans("c"), pkeyScans("g")};
-
-    execOnPublisher("UPDATE c SET val = 'b' WHERE id = 1");
-    execOnPublisher("UPDATE g SET val = 'c' WHERE id = 1");
-    execOnPublisher("DELETE FROM g WHERE id = 2");
-    execOnPublisher("DELETE FROM c WHERE id = 1");
-    execOnPublisher("DELETE FROM p WHERE id = 2");
-    syncOnReadControl("after");
-    waitForRows("SELECT id, val FROM g", Arrays.asList(row("1", "c")));
-    waitForRowCount("c", 0);
-    waitForRowCount("p", 1);
-
-    String[] tables = {"p", "c", "g"};
-    for (int i = 0; i < tables.length; i++) {
-      assertEquals("an UPDATE or DELETE on " + tables[i] + ", whose triggers do not "
-                   + "fire in an apply worker, must not read the row",
-                   scans[i], pkeyScans(tables[i]));
-    }
-  }
-
-  /**
-   * A DELETE evaluates neither CHECK constraints nor stored generated columns,
-   * so a CHECK constraint must not make it read the row.
-   */
-  @Test
-  public void testDeleteOnCheckedTableDoesNotRead() throws Exception {
-    for (Connection conn : new Connection[] {pubConn, subConn}) {
-      exec(conn, "CREATE TABLE k (id INT PRIMARY KEY, val INT CHECK (val > 0))");
-      exec(conn, "ALTER TABLE k REPLICA IDENTITY DEFAULT");
-      createReadControl(conn);
-    }
-    createPubSub("k", READ_CONTROL);
-    keepSessionOffIndexes();
-
-    execOnPublisher("INSERT INTO k VALUES (1, 1), (2, 2)");
-    syncOnReadControl("before");
-    waitForRowCount("k", 2);
-    long scans = pkeyScans("k");
-
-    execOnPublisher("DELETE FROM k WHERE id = 1");
-    syncOnReadControl("after");
-    waitForRows("SELECT id, val FROM k", Arrays.asList(row("2", "2")));
-
-    assertEquals("a DELETE on a table with a CHECK constraint must not read the row",
-                 scans, pkeyScans("k"));
-  }
-
   /**
    * Row triggers on DELETE and AFTER UPDATE get the stored row as OLD, not the
    * publisher's.  The subscriber's val differs from the publisher's on purpose,
@@ -333,32 +217,41 @@ public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
   }
 
   /**
-   * As testUpdateOfMissingRowIsReported, for DELETE: the write-only delete
-   * learns that the row was absent from its rows-affected count.
+   * An UPDATE and a DELETE of a row missing here are found missing by the read
+   * that locates the local row, and reported as upstream reports them: at LOG,
+   * and counted at any log level, so this runs at the default level.  The table
+   * has only a primary key, the shape where a write could address the row
+   * without reading it, but the apply reads first for every table.
    */
   @Test
-  public void testDeleteOfMissingRowIsReported() throws Exception {
+  public void testUpdateAndDeleteOfMissingRowAreReported() throws Exception {
     createReplicatedTable("t", stmt -> {
       stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
     });
 
-    List<String> reports =
-        collectPgLogLines("conflict=delete_missing");
+    List<String> updateReports = collectPgLogLines("conflict=update_missing");
+    List<String> deleteReports = collectPgLogLines("conflict=delete_missing");
 
-    execOnPublisher("INSERT INTO t VALUES (1, 'keep'), (2, 'remove')");
-    waitForRowCount("t", 2);
+    execOnPublisher("INSERT INTO t VALUES (1, 'keep'), (2, 'gone'), (3, 'gone')");
+    waitForRowCount("t", 3);
 
+    // Diverge: the rows the publisher is about to change are not here.
     try (Statement stmt = subConn.createStatement()) {
-      stmt.execute("DELETE FROM t WHERE id = 2");
+      stmt.execute("DELETE FROM t WHERE id IN (2, 3)");
     }
-    execOnPublisher("DELETE FROM t WHERE id = 2");
-    waitForLogLine(reports, "the missing-row report for DELETE");
-    waitForSubscriberValue("SELECT confl_delete_missing FROM pg_stat_subscription_stats "
-                           + "WHERE subname = '" + SUB_NAME + "'", "1");
 
-    execOnPublisher("INSERT INTO t VALUES (3, 'sentinel')");
+    execOnPublisher("UPDATE t SET val = 'updated' WHERE id = 2");
+    execOnPublisher("DELETE FROM t WHERE id = 3");
+    waitForLogLine(updateReports, "the missing-row report for UPDATE");
+    waitForLogLine(deleteReports, "the missing-row report for DELETE");
+    String stats = "SELECT confl_update_missing, confl_delete_missing "
+        + "FROM pg_stat_subscription_stats WHERE subname = '" + SUB_NAME + "'";
+    waitForRows(stats, Arrays.asList(row("1", "1")));
+
+    // Neither change wrote a row, and the stream keeps flowing.
+    execOnPublisher("INSERT INTO t VALUES (4, 'sentinel')");
     waitForRows("SELECT id, val FROM t ORDER BY id",
-                Arrays.asList(row("1", "keep"), row("3", "sentinel")));
+                Arrays.asList(row("1", "keep"), row("4", "sentinel")));
   }
 
   /**
@@ -382,20 +275,15 @@ public class TestPgSubscriptionApplyChecks extends BasePgSubscriptionApplyTest {
   }
 
   /**
-   * A table whose replicated UPDATE always reads its row: its ENABLE ALWAYS
-   * AFTER UPDATE trigger needs the old row.  The tables these tests count reads
-   * on use REPLICA IDENTITY DEFAULT, so a read is a lookup through the primary
-   * key, which idx_scan of the key counts.
+   * A table the tests update on the publisher to flush the worker's stats (see
+   * syncOnReadControl).  The tables these tests count reads on use REPLICA
+   * IDENTITY DEFAULT, so a read is a lookup through the primary key, which
+   * idx_scan of the key counts.
    */
   private static final String READ_CONTROL = "read_ctl";
 
   private static void createReadControl(Connection conn) throws Exception {
     exec(conn, "CREATE TABLE " + READ_CONTROL + " (id INT PRIMARY KEY, val TEXT)");
-    exec(conn, "CREATE FUNCTION read_ctl_noop() RETURNS TRIGGER AS $$ "
-               + "BEGIN RETURN NULL; END; $$ LANGUAGE plpgsql");
-    exec(conn, "CREATE TRIGGER read_ctl_upd AFTER UPDATE ON " + READ_CONTROL
-               + " FOR EACH ROW EXECUTE FUNCTION read_ctl_noop()");
-    exec(conn, "ALTER TABLE " + READ_CONTROL + " ENABLE ALWAYS TRIGGER read_ctl_upd");
     exec(conn, "ALTER TABLE " + READ_CONTROL + " REPLICA IDENTITY DEFAULT");
   }
 
