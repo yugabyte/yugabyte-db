@@ -1594,7 +1594,8 @@ struct ReadOptions {
   // If user_key_for_filter is not empty, we also check SST files when the iterator is created.
   bool defer_iterator_filter = false;
 
-  // If set, NewIterator() adds FilterPolicy::GroupMask() of each SST file that the iterator uses.
+  // If set, NewIterator() adds FilterPolicy::GroupMask() of each level 0 SST file that the iterator
+  // uses. SST files of other levels are not covered, but DocDB only has level 0.
   // Only used during that call, so it doesn't have to stay valid after it.
   uint64_t* filter_group_masks = nullptr;
 

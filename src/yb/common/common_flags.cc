@@ -463,7 +463,8 @@ DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_enable_listen_notify, kLocalPersisted, fals
 DEFINE_RUNTIME_PG_PREVIEW_FLAG(bool, yb_enable_prefix_columns_bloom_filter, false,
     "Lets YSQL accept the yb_bloom_filter_prefix_columns storage parameter, and lets tservers "
     "write and check the bloom filters it asks for: a filter over that many leading key columns. "
-    "While off, tables keep the default bloom filter.");
+    "While off, new SST files get the default bloom filter, and existing SST files with the new "
+    "bloom filter are read without it.");
 DEFINE_RUNTIME_PG_FLAG(int32, yb_test_notify_queue_max_pages, 0,
     "When positive, artificially limits the NOTIFY queue to this many pages for testing.");
 DEFINE_RUNTIME_AUTO_bool(ysql_enable_auto_analyze_infra, kLocalPersisted, false, true,

@@ -50,6 +50,7 @@
 #include "yb/util/logging_test_util.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/string_util.h"
+#include "yb/util/strongly_typed_bool.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/tsan_util.h"
 #include "yb/util/backoff_waiter.h"
@@ -146,6 +147,8 @@ std::string Expected(const std::string& filter) {
 
 } // namespace
 
+YB_STRONGLY_TYPED_BOOL(HashSharded);
+
 class PgBloomFilterPrefixTest : public PgMiniTestBase {
  protected:
   void SetUp() override {
@@ -165,7 +168,8 @@ class PgBloomFilterPrefixTest : public PgMiniTestBase {
 
   // The table has 4 key columns, 2 of them are hash columns if hash is set.
   Status CreateTable(
-      const std::string& name, std::optional<int> value = std::nullopt, bool hash = false) {
+      const std::string& name, std::optional<int> value = std::nullopt,
+      HashSharded hash = HashSharded::kFalse) {
     return conn_->ExecuteFormat(
         "CREATE TABLE $0 (k1 INT, k2 INT, k3 INT, k4 INT, v INT, PRIMARY KEY ($1) $2) $3", name,
         hash ? "(k1, k2) HASH, k3 ASC, k4 ASC" : "k1 ASC, k2 ASC, k3 ASC, k4 ASC",
@@ -383,8 +387,8 @@ TEST_F(PgBloomFilterPrefixReadTest, PointLookups) {
 
 // If N = 3, the bloom filter needs one more column than the scan fixes, so we can't check it.
 TEST_F(PgBloomFilterPrefixReadTest, HashColumnsAndPrefix) {
-  ASSERT_OK(CreateTable("h3", 3, /* hash= */ true));
-  ASSERT_OK(CreateTable("h2", 2, /* hash= */ true));
+  ASSERT_OK(CreateTable("h3", 3, HashSharded::kTrue));
+  ASSERT_OK(CreateTable("h2", 2, HashSharded::kTrue));
   ASSERT_OK(WriteFiles("h3", 4));
   ASSERT_OK(WriteFiles("h2", 4));
   auto h3 = ASSERT_RESULT(Counters("h3", {
@@ -470,7 +474,8 @@ TEST_F(PgBloomFilterPrefixReadTest, StopsOnlyForColumnsThatBloomFiltersCover) {
     list += Format("$0$1", i ? ", " : "", 10 * i);
   }
   const auto create_and_load = [this](
-      const std::string& table, bool hash, std::optional<int> value, bool flush = true) -> Status {
+      const std::string& table, HashSharded hash, std::optional<int> value,
+      bool flush = true) -> Status {
     RETURN_NOT_OK(CreateTable(table, value, hash));
     for (int file = 0; file != 2; ++file) {
       RETURN_NOT_OK(conn_->ExecuteFormat(
@@ -509,34 +514,44 @@ TEST_F(PgBloomFilterPrefixReadTest, StopsOnlyForColumnsThatBloomFiltersCover) {
     }
   };
 
-  ASSERT_OK(create_and_load("s_none", /* hash= */ false, std::nullopt));
-  ASSERT_OK(create_and_load("s2", /* hash= */ false, 2));
-  ASSERT_OK(create_and_load("s3", /* hash= */ false, 3));
+  ASSERT_OK(create_and_load("s_none", HashSharded::kFalse, std::nullopt));
+  ASSERT_OK(create_and_load("s2", HashSharded::kFalse, 2));
+  ASSERT_OK(create_and_load("s3", HashSharded::kFalse, 3));
   // The SST files were written while the flag was off, so they have DocKeyV3Filter.
   SetFlag(false);
-  ASSERT_OK(create_and_load("s3_flag_off", /* hash= */ false, 3));
+  ASSERT_OK(create_and_load("s3_flag_off", HashSharded::kFalse, 3));
   SetFlag(true);
   struct RangeCase {
     std::string condition;
     // With DocKeyV3Filter, DocKeyPrefixFilter.2 and .3.
     int64_t none, n2, n3;
   };
-  for (const auto& c : std::vector<RangeCase>{
-           {"k1 IN ($0)", kValues, 0, 0},
-           {"k1 IN (0, 1) AND k2 IN ($0)", 2, 2 * kValues, 0},
-           {"k1 IN (0, 1) AND k2 IN (0, 1) AND k3 IN ($0)", 2, 4, 4 * kValues},
-           {"k1 = 0 AND k2 IN (0, 1) AND k3 IN ($0)", 0, 2, 2 * kValues},
-           {"k1 = 0 AND k2 = 1 AND k3 IN ($0)", 0, 0, kValues},
-           {"k1 = 0 AND k2 IN ($0)", 0, kValues, 0}}) {
-    ASSERT_NO_FATALS(check("s_none", c.condition, c.none, /* same_as_off= */ true));
-    ASSERT_NO_FATALS(check("s3_flag_off", c.condition, c.none, /* same_as_off= */ true));
-    ASSERT_NO_FATALS(check("s2", c.condition, c.n2, /* same_as_off= */ false));
-    ASSERT_NO_FATALS(check("s3", c.condition, c.n3, /* same_as_off= */ false));
+  const std::vector<RangeCase> range_cases = {
+    {"k1 IN ($0)", kValues, 0, 0},
+    {"k1 IN (0, 1) AND k2 IN ($0)", 2, 2 * kValues, 0},
+    {"k1 IN (0, 1) AND k2 IN (0, 1) AND k3 IN ($0)", 2, 4, 4 * kValues},
+    {"k1 = 0 AND k2 IN (0, 1) AND k3 IN ($0)", 0, 2, 2 * kValues},
+    {"k1 = 0 AND k2 = 1 AND k3 IN ($0)", 0, 0, kValues},
+    {"k1 = 0 AND k2 IN ($0)", 0, kValues, 0},
+  };
+  for (const bool compacted : {false, true}) {
+    if (compacted) {
+      ASSERT_OK(Compact());
+    }
+    for (const auto& c : range_cases) {
+      SCOPED_TRACE(Format("compacted: $0", compacted));
+      ASSERT_NO_FATALS(check("s_none", c.condition, c.none, /* same_as_off= */ true));
+      if (!compacted) {  // Compaction writes DocKeyPrefixFilter.3.
+        ASSERT_NO_FATALS(check("s3_flag_off", c.condition, c.none, /* same_as_off= */ true));
+      }
+      ASSERT_NO_FATALS(check("s2", c.condition, c.n2, /* same_as_off= */ false));
+      ASSERT_NO_FATALS(check("s3", c.condition, c.n3, /* same_as_off= */ false));
+    }
   }
 
-  ASSERT_OK(create_and_load("h_none", /* hash= */ true, std::nullopt));
-  ASSERT_OK(create_and_load("h2", /* hash= */ true, 2));
-  ASSERT_OK(create_and_load("h3", /* hash= */ true, 3));
+  ASSERT_OK(create_and_load("h_none", HashSharded::kTrue, std::nullopt));
+  ASSERT_OK(create_and_load("h2", HashSharded::kTrue, 2));
+  ASSERT_OK(create_and_load("h3", HashSharded::kTrue, 3));
   struct HashCase {
     std::string condition;
     // With DocKeyV3Filter, DocKeyPrefixFilter.2 and .3.
@@ -551,7 +566,7 @@ TEST_F(PgBloomFilterPrefixReadTest, StopsOnlyForColumnsThatBloomFiltersCover) {
   }
 
   // No SST files.
-  ASSERT_OK(create_and_load("s_memtable", /* hash= */ false, 3, /* flush= */ false));
+  ASSERT_OK(create_and_load("s_memtable", HashSharded::kFalse, 3, /* flush= */ false));
   ASSERT_NO_FATALS(check(
       "s_memtable", "k1 IN (0, 1) AND k2 IN (0, 1) AND k3 IN ($0)", 0, /* same_as_off= */ false));
 }
@@ -559,7 +574,7 @@ TEST_F(PgBloomFilterPrefixReadTest, StopsOnlyForColumnsThatBloomFiltersCover) {
 // The flag should not affect reads of tables without the parameter.
 TEST_F(PgBloomFilterPrefixReadTest, CountersUnchangedWithoutParameter) {
   ASSERT_OK(CreateTable("t"));
-  ASSERT_OK(CreateTable("h", std::nullopt, /* hash= */ true));
+  ASSERT_OK(CreateTable("h", std::nullopt, HashSharded::kTrue));
   ASSERT_OK(conn_->Execute("CREATE INDEX t_v ON t (v)"));
   ASSERT_OK(WriteFiles("t", 3));
   ASSERT_OK(WriteFiles("h", 3));
@@ -1515,11 +1530,11 @@ TEST_F(PgBloomFilterPrefixCreateTableTest, KeyTextForRebuild) {
 
 namespace {
 
-// kFr13 - the feature is disabled.
-// kS9 - this statement can't have the parameter.
+// kFeatureDisabled - the feature is disabled.
+// kUnsupportedForm - this statement can't have the parameter.
 // kPg - an error from another check, same as without this feature.
 // kLater - the statement check doesn't reject the statement.
-enum class Outcome { kOk, kFr13, kS9, kPg, kLater };
+enum class Outcome { kOk, kFeatureDisabled, kUnsupportedForm, kPg, kLater };
 
 struct StatementCase {
   std::string statement;
@@ -1537,8 +1552,8 @@ struct StatementCase {
 std::string OutcomeName(Outcome outcome) {
   switch (outcome) {
     case Outcome::kOk: return "success";
-    case Outcome::kFr13: return "the disabled feature's error";
-    case Outcome::kS9: return "the unsupported form's error";
+    case Outcome::kFeatureDisabled: return "the disabled feature's error";
+    case Outcome::kUnsupportedForm: return "the unsupported form's error";
     case Outcome::kPg: return "an error from another check";
     case Outcome::kLater: return "neither of the statement check's errors";
   }
@@ -1550,7 +1565,7 @@ bool NamesSettingOrFlag(const std::string& text) {
 }
 
 // The error should have the flag name, so users know how to enable the feature.
-bool IsFr13Error(const Status& s) {
+bool IsFeatureDisabledError(const Status& s) {
   return !s.ok() && PgsqlError(s) == YBPgErrorCode::YB_PG_FEATURE_NOT_SUPPORTED &&
          ErrorText(s).find(kParam) != std::string::npos &&
          ErrorText(s).find("disabled") != std::string::npos &&
@@ -1558,7 +1573,7 @@ bool IsFr13Error(const Status& s) {
 }
 
 // The error should not mention the flag, because turning it on doesn't help.
-bool IsS9Error(const Status& s) {
+bool IsUnsupportedFormError(const Status& s) {
   return !s.ok() && PgsqlError(s) == YBPgErrorCode::YB_PG_FEATURE_NOT_SUPPORTED &&
          ErrorText(s).find(kParam) != std::string::npos &&
          ErrorText(s).find("disabled") == std::string::npos && !NamesSettingOrFlag(ErrorText(s));
@@ -1571,18 +1586,19 @@ Status CheckOutcome(const Status& s, Outcome expected, const std::string& pg_err
     case Outcome::kOk:
       matches = s.ok();
       break;
-    case Outcome::kFr13:
-      matches = IsFr13Error(s);
+    case Outcome::kFeatureDisabled:
+      matches = IsFeatureDisabledError(s);
       break;
-    case Outcome::kS9:
-      matches = IsS9Error(s);
+    case Outcome::kUnsupportedForm:
+      matches = IsUnsupportedFormError(s);
       break;
     case Outcome::kPg:
-      matches = !s.ok() && !IsFr13Error(s) && !IsS9Error(s) &&
+      matches = !s.ok() && !IsFeatureDisabledError(s) && !IsUnsupportedFormError(s) &&
                 ErrorText(s).find(pg_error) != std::string::npos;
       break;
     case Outcome::kLater:
-      matches = !IsFr13Error(s) && !IsS9Error(s) && (s.ok() || !NamesSettingOrFlag(ErrorText(s)));
+      matches = !IsFeatureDisabledError(s) && !IsUnsupportedFormError(s) &&
+                (s.ok() || !NamesSettingOrFlag(ErrorText(s)));
       break;
   }
   SCHECK(matches, IllegalState,
@@ -1648,7 +1664,8 @@ class PgBloomFilterPrefixStatementTest : public PgBloomFilterPrefixCreateTableTe
         if (!check.ok()) {
           mismatches.push_back(check.ToString());
         }
-        if (!s.ok() && (expected == Outcome::kFr13 || expected == Outcome::kS9)) {
+        if (!s.ok() &&
+            (expected == Outcome::kFeatureDisabled || expected == Outcome::kUnsupportedForm)) {
           auto after = ASSERT_RESULT(State(conn, db, !c.version_can_change));
           if (c.version_can_change) {
             // DocDB can roll the DDL back after the statement has failed.
@@ -1706,83 +1723,102 @@ TEST_F(PgBloomFilterPrefixStatementTest, StatementCheck) {
   using O = Outcome;
   std::vector<StatementCase> cases = {
       // CreateStmt's own WITH (OptWith), a partitioned parent's and a partition's included.
-      {Format("CREATE TABLE c1 (k INT PRIMARY KEY) WITH ($0 = 1)", P), O::kFr13, O::kS9, "",
+      {Format("CREATE TABLE c1 (k INT PRIMARY KEY) WITH ($0 = 1)", P),
+       O::kFeatureDisabled, O::kUnsupportedForm, "",
        "DROP TABLE IF EXISTS c1"},
-      {Format("CREATE TABLE c1 (k INT PRIMARY KEY) WITH ($0 = 'abc')", P), O::kFr13, O::kS9, "",
+      {Format("CREATE TABLE c1 (k INT PRIMARY KEY) WITH ($0 = 'abc')", P),
+       O::kFeatureDisabled, O::kUnsupportedForm, "",
        "DROP TABLE IF EXISTS c1"},
-      {Format("CREATE TABLE c1 (k INT) WITH ($0 = 1)", P), O::kFr13, O::kS9, "",
+      {Format("CREATE TABLE c1 (k INT) WITH ($0 = 1)", P),
+       O::kFeatureDisabled, O::kUnsupportedForm, "",
        "DROP TABLE IF EXISTS c1"},
-      {Format("CREATE TABLE IF NOT EXISTS c1 (k INT PRIMARY KEY) WITH ($0 = 1)", P), O::kFr13,
-       O::kS9, "", "DROP TABLE IF EXISTS c1"},
+      {Format("CREATE TABLE IF NOT EXISTS c1 (k INT PRIMARY KEY) WITH ($0 = 1)", P),
+       O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP TABLE IF EXISTS c1"},
       {Format("CREATE TABLE c2 (k INT, PRIMARY KEY (k ASC)) PARTITION BY RANGE (k) WITH ($0 = 1)",
-              P), O::kFr13, O::kS9, "", "DROP TABLE IF EXISTS c2"},
+              P), O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP TABLE IF EXISTS c2"},
       {Format("CREATE TABLE c3 PARTITION OF pt FOR VALUES FROM (0) TO (10) WITH ($0 = 1)", P),
-       O::kFr13, O::kS9, "", "DROP TABLE IF EXISTS c3"},
+       O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP TABLE IF EXISTS c3"},
       // The only form that we allow.
-      {Format("CREATE TABLE c7 (k INT PRIMARY KEY WITH ($0 = 1))", P), O::kFr13, O::kOk, "",
+      {Format("CREATE TABLE c7 (k INT PRIMARY KEY WITH ($0 = 1))", P),
+       O::kFeatureDisabled, O::kOk, "",
        "DROP TABLE IF EXISTS c7"},
-      {Format("CREATE TABLE c7 (k INT, PRIMARY KEY (k ASC) WITH ($0 = 1))", P), O::kFr13, O::kOk,
+      {Format("CREATE TABLE c7 (k INT, PRIMARY KEY (k ASC) WITH ($0 = 1))", P),
+       O::kFeatureDisabled, O::kOk,
        "", "DROP TABLE IF EXISTS c7"},
       {Format("CREATE TABLE c3 PARTITION OF ptn (PRIMARY KEY (k ASC) WITH ($0 = 1)) "
-              "FOR VALUES FROM (0) TO (10)", P), O::kFr13, O::kOk, "", "DROP TABLE IF EXISTS c3"},
-      {Format("CREATE TABLE c4 OF ct (PRIMARY KEY (a) WITH ($0 = 1))", P), O::kFr13, O::kOk, "",
+              "FOR VALUES FROM (0) TO (10)", P),
+       O::kFeatureDisabled, O::kOk, "", "DROP TABLE IF EXISTS c3"},
+      {Format("CREATE TABLE c4 OF ct (PRIMARY KEY (a) WITH ($0 = 1))", P),
+       O::kFeatureDisabled, O::kOk, "",
        "DROP TABLE IF EXISTS c4"},
       // A partitioned parent's key, not supported yet.
       {Format("CREATE TABLE c2 (k INT, PRIMARY KEY (k ASC) WITH ($0 = 1)) PARTITION BY RANGE (k)",
-              P), O::kFr13, O::kS9, "", "DROP TABLE IF EXISTS c2"},
+              P), O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP TABLE IF EXISTS c2"},
       // create_as_target (OptWith) and create_mv_target (opt_reloptions).
-      {Format("CREATE TABLE c5 WITH ($0 = 1) AS SELECT * FROM tn", P), O::kFr13, O::kS9, "",
+      {Format("CREATE TABLE c5 WITH ($0 = 1) AS SELECT * FROM tn", P),
+       O::kFeatureDisabled, O::kUnsupportedForm, "",
        "DROP TABLE IF EXISTS c5"},
-      {Format("CREATE MATERIALIZED VIEW c6 WITH ($0 = 1) AS SELECT * FROM tn", P), O::kFr13,
-       O::kS9, "", "DROP MATERIALIZED VIEW IF EXISTS c6"},
+      {Format("CREATE MATERIALIZED VIEW c6 WITH ($0 = 1) AS SELECT * FROM tn", P),
+       O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP MATERIALIZED VIEW IF EXISTS c6"},
       // The ALTER TABLE forms that add a key, not supported yet.
-      {Format("ALTER TABLE tnk ADD COLUMN c INT PRIMARY KEY WITH ($0 = 1)", P), O::kFr13, O::kS9,
+      {Format("ALTER TABLE tnk ADD COLUMN c INT PRIMARY KEY WITH ($0 = 1)", P),
+       O::kFeatureDisabled, O::kUnsupportedForm,
        "", "ALTER TABLE tnk DROP COLUMN IF EXISTS c", /* version_can_change= */ true},
-      {Format("ALTER TABLE tnk ADD CONSTRAINT tnk_pk PRIMARY KEY (a) WITH ($0 = 1)", P), O::kFr13,
-       O::kS9, "", "ALTER TABLE tnk DROP CONSTRAINT IF EXISTS tnk_pk"},
+      {Format("ALTER TABLE tnk ADD CONSTRAINT tnk_pk PRIMARY KEY (a) WITH ($0 = 1)", P),
+       O::kFeatureDisabled,
+       O::kUnsupportedForm, "", "ALTER TABLE tnk DROP CONSTRAINT IF EXISTS tnk_pk"},
       // PostgreSQL rejects any primary key on a foreign table.
       {Format("CREATE FOREIGN TABLE c8 (a INT PRIMARY KEY WITH ($0 = 1)) SERVER srv", P), O::kPg,
        O::kPg, "", "DROP FOREIGN TABLE IF EXISTS c8"},
       // UNIQUE (opt_definition) and IndexStmt (opt_reloptions), not supported yet.
-      {Format("CREATE TABLE c9 (k INT UNIQUE WITH ($0 = 1))", P), O::kFr13, O::kS9, "",
+      {Format("CREATE TABLE c9 (k INT UNIQUE WITH ($0 = 1))", P),
+       O::kFeatureDisabled, O::kUnsupportedForm, "",
        "DROP TABLE IF EXISTS c9"},
-      {Format("CREATE TABLE c9 (k INT, UNIQUE (k) WITH ($0 = 1))", P), O::kFr13, O::kS9, "",
+      {Format("CREATE TABLE c9 (k INT, UNIQUE (k) WITH ($0 = 1))", P),
+       O::kFeatureDisabled, O::kUnsupportedForm, "",
        "DROP TABLE IF EXISTS c9"},
-      {Format("ALTER TABLE tn ADD CONSTRAINT c9 UNIQUE (v) WITH ($0 = 1)", P), O::kFr13, O::kS9,
+      {Format("ALTER TABLE tn ADD CONSTRAINT c9 UNIQUE (v) WITH ($0 = 1)", P),
+       O::kFeatureDisabled, O::kUnsupportedForm,
        "", "ALTER TABLE tn DROP CONSTRAINT IF EXISTS c9"},
-      {Format("CREATE INDEX c10 ON tn (v) WITH ($0 = 1)", P), O::kFr13, O::kS9, "",
+      {Format("CREATE INDEX c10 ON tn (v) WITH ($0 = 1)", P),
+       O::kFeatureDisabled, O::kUnsupportedForm, "",
        "DROP INDEX IF EXISTS c10"},
-      {Format("CREATE INDEX CONCURRENTLY c10 ON tn (v) WITH ($0 = 1)", P), O::kFr13, O::kS9, "",
+      {Format("CREATE INDEX CONCURRENTLY c10 ON tn (v) WITH ($0 = 1)", P),
+       O::kFeatureDisabled, O::kUnsupportedForm, "",
        "DROP INDEX IF EXISTS c10"},
-      {Format("CREATE INDEX IF NOT EXISTS c10 ON tn (v) WITH ($0 = 1)", P), O::kFr13, O::kS9, "",
+      {Format("CREATE INDEX IF NOT EXISTS c10 ON tn (v) WITH ($0 = 1)", P),
+       O::kFeatureDisabled, O::kUnsupportedForm, "",
        "DROP INDEX IF EXISTS c10"},
       // EXCLUDE (opt_definition): rejected in the grammar either way.
       {Format("CREATE TABLE c11 (k INT, EXCLUDE USING lsm (k WITH =) WITH ($0 = 1))", P), O::kPg,
        O::kPg, "EXCLUDE constraint not supported yet"},
       // A temporal key (opt_without_overlaps) on a YB table: YSQL's error.
       {Format("CREATE TABLE c21 (k INT, r INT4RANGE, PRIMARY KEY (k, r WITHOUT OVERLAPS) "
-              "WITH ($0 = 1))", P), O::kFr13, O::kLater, "", "DROP TABLE IF EXISTS c21"},
+              "WITH ($0 = 1))", P), O::kFeatureDisabled, O::kLater, "", "DROP TABLE IF EXISTS c21"},
       // alter_table_cmd SET and RESET (reloptions), judged after the relation's lookup.
-      {Format("ALTER TABLE tv SET ($0 = 1)", P), O::kFr13, O::kS9},
-      {Format("ALTER TABLE tv RESET ($0)", P), O::kFr13, O::kS9},
-      {Format("ALTER TABLE tn SET ($0 = 1)", P), O::kFr13, O::kS9},
-      {Format("ALTER TABLE tn RESET ($0)", P), O::kFr13, O::kS9},
-      {Format("ALTER TABLE tn SET ($0)", P), O::kFr13, O::kS9},
-      {Format("ALTER TABLE pt SET ($0 = 1)", P), O::kFr13, O::kS9},
-      {Format("ALTER INDEX tv_pkey SET ($0 = 2)", P), O::kFr13, O::kS9},
-      {Format("ALTER INDEX tv_pkey RESET ($0)", P), O::kFr13, O::kS9},
-      {Format("ALTER INDEX tn_pkey SET ($0 = 1)", P), O::kFr13, O::kS9},
-      {Format("ALTER INDEX tn_pkey RESET ($0)", P), O::kFr13, O::kS9},
-      {Format("ALTER INDEX tn_v SET ($0 = 1)", P), O::kFr13, O::kS9},
-      {Format("ALTER INDEX tn_v RESET ($0)", P), O::kFr13, O::kS9},
-      {Format("ALTER MATERIALIZED VIEW mv SET ($0 = 1)", P), O::kFr13, O::kS9},
-      {Format("ALTER MATERIALIZED VIEW mv RESET ($0)", P), O::kFr13, O::kS9},
+      {Format("ALTER TABLE tv SET ($0 = 1)", P), O::kFeatureDisabled, O::kUnsupportedForm},
+      {Format("ALTER TABLE tv RESET ($0)", P), O::kFeatureDisabled, O::kUnsupportedForm},
+      {Format("ALTER TABLE tn SET ($0 = 1)", P), O::kFeatureDisabled, O::kUnsupportedForm},
+      {Format("ALTER TABLE tn RESET ($0)", P), O::kFeatureDisabled, O::kUnsupportedForm},
+      {Format("ALTER TABLE tn SET ($0)", P), O::kFeatureDisabled, O::kUnsupportedForm},
+      {Format("ALTER TABLE pt SET ($0 = 1)", P), O::kFeatureDisabled, O::kUnsupportedForm},
+      {Format("ALTER INDEX tv_pkey SET ($0 = 2)", P), O::kFeatureDisabled, O::kUnsupportedForm},
+      {Format("ALTER INDEX tv_pkey RESET ($0)", P), O::kFeatureDisabled, O::kUnsupportedForm},
+      {Format("ALTER INDEX tn_pkey SET ($0 = 1)", P), O::kFeatureDisabled, O::kUnsupportedForm},
+      {Format("ALTER INDEX tn_pkey RESET ($0)", P), O::kFeatureDisabled, O::kUnsupportedForm},
+      {Format("ALTER INDEX tn_v SET ($0 = 1)", P), O::kFeatureDisabled, O::kUnsupportedForm},
+      {Format("ALTER INDEX tn_v RESET ($0)", P), O::kFeatureDisabled, O::kUnsupportedForm},
+      {Format("ALTER MATERIALIZED VIEW mv SET ($0 = 1)", P),
+       O::kFeatureDisabled, O::kUnsupportedForm},
+      {Format("ALTER MATERIALIZED VIEW mv RESET ($0)", P),
+       O::kFeatureDisabled, O::kUnsupportedForm},
       // A command of an ALTER TABLE before the SET doesn't reach DocDB.
-      {Format("ALTER TABLE tn ADD COLUMN c INT, SET ($0 = 1)", P), O::kFr13, O::kS9, "",
+      {Format("ALTER TABLE tn ADD COLUMN c INT, SET ($0 = 1)", P),
+       O::kFeatureDisabled, O::kUnsupportedForm, "",
        "ALTER TABLE tn DROP COLUMN IF EXISTS c"},
       // A RESET on a view would otherwise succeed.
-      {Format("ALTER VIEW vw RESET ($0)", P), O::kFr13, O::kS9},
-      {Format("ALTER TABLE vw RESET ($0)", P), O::kFr13, O::kS9},
+      {Format("ALTER VIEW vw RESET ($0)", P), O::kFeatureDisabled, O::kUnsupportedForm},
+      {Format("ALTER TABLE vw RESET ($0)", P), O::kFeatureDisabled, O::kUnsupportedForm},
       // A relation that doesn't exist: PostgreSQL's error, or its notice with IF EXISTS.
       {Format("ALTER TABLE nx SET ($0 = 1)", P), O::kPg, O::kPg, "does not exist"},
       {Format("ALTER TABLE nx RESET ($0)", P), O::kPg, O::kPg, "does not exist"},
@@ -1817,16 +1853,19 @@ TEST_F(PgBloomFilterPrefixStatementTest, StatementCheck) {
       {Format("CREATE SCHEMA c18 CREATE TABLE c18t (k INT PRIMARY KEY) WITH ($0 = 1)", P),
        O::kPg, O::kPg, "CREATE SCHEMA with elements not supported yet",
        "DROP SCHEMA IF EXISTS c18 CASCADE"},
-      {Format("EXPLAIN CREATE TABLE c19 WITH ($0 = 1) AS SELECT * FROM tn", P), O::kFr13, O::kS9},
-      {Format("EXPLAIN ANALYZE CREATE TABLE c19 WITH ($0 = 1) AS SELECT * FROM tn", P), O::kFr13,
-       O::kS9, "", "DROP TABLE IF EXISTS c19"},
+      {Format("EXPLAIN CREATE TABLE c19 WITH ($0 = 1) AS SELECT * FROM tn", P),
+       O::kFeatureDisabled, O::kUnsupportedForm},
+      {Format("EXPLAIN ANALYZE CREATE TABLE c19 WITH ($0 = 1) AS SELECT * FROM tn", P),
+       O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP TABLE IF EXISTS c19"},
       {Format("DO $$$$ BEGIN EXECUTE 'CREATE TABLE c20 (k INT PRIMARY KEY) WITH ($0 = 1)'; "
-              "END $$$$", P), O::kFr13, O::kS9, "", "DROP TABLE IF EXISTS c20"},
+              "END $$$$", P),
+       O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP TABLE IF EXISTS c20"},
       {Format("DO $$$$ BEGIN EXECUTE 'CREATE TABLE c20 (k INT, PRIMARY KEY (k ASC) WITH ($0 = 1))'"
-              "; END $$$$", P), O::kFr13, O::kOk, "", "DROP TABLE IF EXISTS c20"},
+              "; END $$$$", P), O::kFeatureDisabled, O::kOk, "", "DROP TABLE IF EXISTS c20"},
       // A SQL function's statements come with the context PROCESS_UTILITY_QUERY.
-      {"SELECT sql_own()", O::kFr13, O::kS9, "", "DROP TABLE IF EXISTS fn_o"},
-      {"SELECT sql_key()", O::kFr13, O::kOk, "", "DROP TABLE IF EXISTS fn_k"},
+      {"SELECT sql_own()",
+       O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP TABLE IF EXISTS fn_o"},
+      {"SELECT sql_key()", O::kFeatureDisabled, O::kOk, "", "DROP TABLE IF EXISTS fn_k"},
   };
   ASSERT_NO_FATALS(RunCases(cases));
 }
@@ -1905,39 +1944,54 @@ TEST_F(PgBloomFilterPrefixStatementTest, StatementsWithIfThatDoSomething) {
   using O = Outcome;
   std::vector<StatementCase> cases = {
       {Format("CREATE TABLE IF NOT EXISTS c1 (k INT, PRIMARY KEY (k ASC) WITH ($0 = 1))", P),
-       O::kFr13, O::kOk, "", "DROP TABLE IF EXISTS c1"},
+       O::kFeatureDisabled, O::kOk, "", "DROP TABLE IF EXISTS c1"},
       {Format("CREATE TABLE IF NOT EXISTS c1 (k INT PRIMARY KEY WITH ($0 = 1))", P),
-       O::kFr13, O::kOk, "", "DROP TABLE IF EXISTS c1"},
+       O::kFeatureDisabled, O::kOk, "", "DROP TABLE IF EXISTS c1"},
       {Format("CREATE TABLE IF NOT EXISTS c1 (k INT, PRIMARY KEY (k ASC) WITH ($0 = 'abc'))", P),
-       O::kFr13, O::kPg, "The only valid value is 1", "DROP TABLE IF EXISTS c1"},
-      {Format("CREATE TABLE IF NOT EXISTS c1 (k INT UNIQUE WITH ($0 = 1))", P), O::kFr13, O::kS9,
+       O::kFeatureDisabled, O::kPg, "The only valid value is 1", "DROP TABLE IF EXISTS c1"},
+      {Format("CREATE TABLE IF NOT EXISTS c1 (k INT UNIQUE WITH ($0 = 1))", P),
+       O::kFeatureDisabled, O::kUnsupportedForm,
        "", "DROP TABLE IF EXISTS c1"},
       {Format("CREATE TABLE IF NOT EXISTS c2 (k INT, PRIMARY KEY (k ASC) WITH ($0 = 1)) "
-              "PARTITION BY RANGE (k)", P), O::kFr13, O::kS9, "", "DROP TABLE IF EXISTS c2"},
-      {Format("CREATE TABLE IF NOT EXISTS c5 WITH ($0 = 1) AS SELECT * FROM tn", P), O::kFr13,
-       O::kS9, "", "DROP TABLE IF EXISTS c5"},
+              "PARTITION BY RANGE (k)", P),
+       O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP TABLE IF EXISTS c2"},
+      {Format("CREATE TABLE IF NOT EXISTS c5 WITH ($0 = 1) AS SELECT * FROM tn", P),
+       O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP TABLE IF EXISTS c5"},
       {Format("CREATE MATERIALIZED VIEW IF NOT EXISTS c6 WITH ($0 = 1) AS SELECT * FROM tn", P),
-       O::kFr13, O::kS9, "", "DROP MATERIALIZED VIEW IF EXISTS c6"},
+       O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP MATERIALIZED VIEW IF EXISTS c6"},
       {Format("EXPLAIN CREATE TABLE IF NOT EXISTS c5 WITH ($0 = 1) AS SELECT * FROM tn", P),
-       O::kFr13, O::kS9},
+       O::kFeatureDisabled, O::kUnsupportedForm},
       {Format("EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS c5 WITH ($0 = 1) AS SELECT * FROM tn", P),
-       O::kFr13, O::kS9, "", "DROP TABLE IF EXISTS c5"},
+       O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP TABLE IF EXISTS c5"},
       {Format("EXPLAIN CREATE MATERIALIZED VIEW IF NOT EXISTS c6 WITH ($0 = 1) AS "
-              "SELECT * FROM tn", P), O::kFr13, O::kS9},
-      {Format("ALTER TABLE IF EXISTS tn SET ($0 = 1)", P), O::kFr13, O::kS9},
-      {Format("ALTER TABLE IF EXISTS tn RESET ($0)", P), O::kFr13, O::kS9},
-      {Format("ALTER INDEX IF EXISTS tn_v SET ($0 = 1)", P), O::kFr13, O::kS9},
-      {Format("ALTER MATERIALIZED VIEW IF EXISTS mv SET ($0 = 1)", P), O::kFr13, O::kS9},
-      {Format("ALTER TABLE IF EXISTS tnk ADD PRIMARY KEY (a) WITH ($0 = 1)", P), O::kFr13, O::kS9,
+              "SELECT * FROM tn", P), O::kFeatureDisabled, O::kUnsupportedForm},
+      {Format("ALTER TABLE IF EXISTS tn SET ($0 = 1)", P),
+       O::kFeatureDisabled, O::kUnsupportedForm},
+      {Format("ALTER TABLE IF EXISTS tn RESET ($0)", P), O::kFeatureDisabled, O::kUnsupportedForm},
+      {Format("ALTER INDEX IF EXISTS tn_v SET ($0 = 1)", P),
+       O::kFeatureDisabled, O::kUnsupportedForm},
+      {Format("ALTER MATERIALIZED VIEW IF EXISTS mv SET ($0 = 1)", P),
+       O::kFeatureDisabled, O::kUnsupportedForm},
+      {Format("ALTER TABLE IF EXISTS tnk ADD PRIMARY KEY (a) WITH ($0 = 1)", P),
+       O::kFeatureDisabled, O::kUnsupportedForm,
        "", "ALTER TABLE tnk DROP CONSTRAINT IF EXISTS tnk_pkey"},
       {Format("ALTER TABLE IF EXISTS tnk ADD CONSTRAINT tnk_u UNIQUE (a) WITH ($0 = 1)", P),
-       O::kFr13, O::kS9, "", "ALTER TABLE tnk DROP CONSTRAINT IF EXISTS tnk_u"},
-      {Format("ALTER TABLE tn ADD COLUMN IF NOT EXISTS c INT UNIQUE WITH ($0 = 1)", P), O::kFr13,
-       O::kS9, "", "ALTER TABLE tn DROP COLUMN IF EXISTS c", /* version_can_change= */ true},
-      {Format("ALTER TABLE IF EXISTS tn ADD COLUMN c INT UNIQUE WITH ($0 = 1)", P), O::kFr13,
-       O::kS9, "", "ALTER TABLE tn DROP COLUMN IF EXISTS c", /* version_can_change= */ true},
+
+       O::kFeatureDisabled, O::kUnsupportedForm, "",
+       "ALTER TABLE tnk DROP CONSTRAINT IF EXISTS tnk_u"},
+      {Format("ALTER TABLE tn ADD COLUMN IF NOT EXISTS c INT UNIQUE WITH ($0 = 1)", P),
+       O::kFeatureDisabled,
+
+       O::kUnsupportedForm, "",
+       "ALTER TABLE tn DROP COLUMN IF EXISTS c", /* version_can_change= */ true},
+      {Format("ALTER TABLE IF EXISTS tn ADD COLUMN c INT UNIQUE WITH ($0 = 1)", P),
+       O::kFeatureDisabled,
+
+       O::kUnsupportedForm, "",
+       "ALTER TABLE tn DROP COLUMN IF EXISTS c", /* version_can_change= */ true},
       // PostgreSQL checks the storage parameters of an index before it looks for the index.
-      {Format("CREATE INDEX IF NOT EXISTS tn_v ON tn (v) WITH ($0 = 1)", P), O::kFr13, O::kS9},
+      {Format("CREATE INDEX IF NOT EXISTS tn_v ON tn (v) WITH ($0 = 1)", P),
+       O::kFeatureDisabled, O::kUnsupportedForm},
   };
   ASSERT_NO_FATALS(RunCases(cases));
   // The accepted form stores the value.
@@ -1983,16 +2037,16 @@ TEST_F(PgBloomFilterPrefixStatementTest, SettingOffComesFirst) {
   ASSERT_OK(SetSetting(false, &conn));
   auto before = ASSERT_RESULT(State(&conn, "cdb"));
   auto s = conn.ExecuteFormat("CREATE TABLE c (k INT, PRIMARY KEY (k ASC) WITH ($0 = 1))", kParam);
-  ASSERT_OK(CheckOutcome(s, Outcome::kFr13, "", "colocated CREATE TABLE"));
+  ASSERT_OK(CheckOutcome(s, Outcome::kFeatureDisabled, "", "colocated CREATE TABLE"));
   ASSERT_EQ(ASSERT_RESULT(State(&conn, "cdb")), before);
   ASSERT_OK(SetSetting(false));
   s = conn_->ExecuteFormat("CREATE TABLE c (k INT, PRIMARY KEY (k ASC) WITH ($0 = 'abc'))",
                            kParam);
-  ASSERT_OK(CheckOutcome(s, Outcome::kFr13, "", "invalid value with the setting off"));
+  ASSERT_OK(CheckOutcome(s, Outcome::kFeatureDisabled, "", "invalid value with the setting off"));
   // A backup restore's session is not a binary upgrade.
   ASSERT_OK(conn_->Execute("SET yb_binary_restore = true"));
   s = conn_->ExecuteFormat("CREATE TABLE c (k INT, PRIMARY KEY (k ASC) WITH ($0 = 1))", kParam);
-  ASSERT_OK(CheckOutcome(s, Outcome::kFr13, "", "yb_binary_restore"));
+  ASSERT_OK(CheckOutcome(s, Outcome::kFeatureDisabled, "", "yb_binary_restore"));
 }
 
 // Existing tables should not lose the value when the setting is off.
@@ -2018,11 +2072,12 @@ TEST_F(PgBloomFilterPrefixStatementTest, SettingOffKeepsValue) {
 
   const auto create =
       Format("CREATE TABLE r$0 (k INT, PRIMARY KEY (k ASC) WITH ($1 = 1))", "$0", kParam);
-  ASSERT_OK(CheckOutcome(conn_->ExecuteFormat(create, 1), Outcome::kFr13, "", "off"));
+  ASSERT_OK(CheckOutcome(conn_->ExecuteFormat(create, 1), Outcome::kFeatureDisabled, "", "off"));
   ASSERT_OK(SetSetting(true));
   ASSERT_OK(conn_->ExecuteFormat(create, 2));
   ASSERT_OK(SetSetting(false));
-  ASSERT_OK(CheckOutcome(conn_->ExecuteFormat(create, 3), Outcome::kFr13, "", "off again"));
+  ASSERT_OK(CheckOutcome(conn_->ExecuteFormat(create, 3),
+  Outcome::kFeatureDisabled, "", "off again"));
   ASSERT_OK(SetSetting(true));
   ASSERT_OK(conn_->ExecuteFormat(create, 4));
 }
@@ -2108,13 +2163,8 @@ class PgBloomFilterPrefixCorrectnessTest : public PgTabletSplitTestBase {
   Result<std::set<std::string>> FilterNames(const std::string& table) {
     std::set<std::string> result;
     auto table_id = VERIFY_RESULT(GetTableIDFromTableName(table));
-    for (const auto& peer : ListTableActiveTabletPeers(cluster_.get(), table_id)) {
-      auto tablet = VERIFY_RESULT(peer->shared_tablet());
-      for (const auto& file : tablet->regular_db()->GetLiveFilesMetaData()) {
-        auto info = VERIFY_RESULT(
-            rocksdb::test::ReadSstFilterInfo(rocksdb::Env::Default(), file.BaseFilePath()));
-        result.insert(info.filter_policy_name.empty() ? "none" : info.filter_policy_name);
-      }
+    for (const auto& info : VERIFY_RESULT(RegularDBFileFilters(cluster_.get(), table_id))) {
+      result.insert(info.filter_policy_name.empty() ? "none" : info.filter_policy_name);
     }
     return result;
   }
