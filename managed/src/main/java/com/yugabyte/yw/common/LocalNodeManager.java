@@ -51,6 +51,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
+import java.io.UncheckedIOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.nio.charset.Charset;
@@ -75,8 +76,11 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 import javax.inject.Singleton;
 import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
@@ -97,6 +101,9 @@ public class LocalNodeManager {
   private static final String MAX_MEM_RATIO_MASTER = "0.05";
 
   private static final int ERROR_LINES_TO_DUMP = 200;
+
+  private static final Pattern SHARED_MEMORY_IN_USE =
+      Pattern.compile("pre-existing shared memory block \\(key (\\d+),");
 
   private static final String LOOPBACK_PREFIX = "127.0.";
   public static final String COMMAND_OUTPUT_PREFIX = "Command output:";
@@ -898,6 +905,38 @@ public class LocalNodeManager {
     log.warn("Postgres processes of {} are still running", nodeDataDir);
   }
 
+  // Logs the processes still attached to the shared memory segment that postgres refused to reuse,
+  // to tell where a leftover that killLeftoverPostgresProcesses missed comes from.
+  private static void logSharedMemoryUsers(long key) {
+    if (!Files.isDirectory(Paths.get("/proc"))) {
+      return;
+    }
+    // Linux maps a System V segment as /SYSV<key in hex>.
+    String segment = String.format("/SYSV%08x", key);
+    ProcessHandle.allProcesses()
+        .forEach(
+            process -> {
+              Path procDir = Paths.get("/proc", String.valueOf(process.pid()));
+              try (Stream<String> maps = Files.lines(procDir.resolve("maps"))) {
+                if (maps.noneMatch(mapping -> mapping.contains(segment))) {
+                  return;
+                }
+                ProcessHandle.Info info = process.info();
+                log.warn(
+                    "Process {} (parent {}, started {}, cwd {}) is attached to shared memory key"
+                        + " {}: {}",
+                    process.pid(),
+                    process.parent().map(ProcessHandle::pid).orElse(null),
+                    info.startInstant().orElse(null),
+                    Files.readSymbolicLink(procDir.resolve("cwd")),
+                    key,
+                    info.commandLine().orElse("?"));
+              } catch (IOException | UncheckedIOException | SecurityException e) {
+                // The process is gone or belongs to another user.
+              }
+            });
+  }
+
   // Whether the working directory of the process is a postgres data directory (pg_data*) of the
   // node, or below one.
   private static boolean isRunningInPgDataDir(ProcessHandle process, Path nodeDataDir) {
@@ -987,6 +1026,10 @@ public class LocalNodeManager {
               try (BufferedReader in = new BufferedReader(new InputStreamReader(inputStream))) {
                 while (process.isAlive()) {
                   while ((line = in.readLine()) != null) {
+                    Matcher sharedMemoryInUse = SHARED_MEMORY_IN_USE.matcher(line);
+                    if (sharedMemoryInUse.find()) {
+                      logSharedMemoryUsers(Long.parseLong(sharedMemoryInUse.group(1)));
+                    }
                     if (error) {
                       log.error("{}_{}: {}", nodeInfo.name, serverType, line);
                     } else {
