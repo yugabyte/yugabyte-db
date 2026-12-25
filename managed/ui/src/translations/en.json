@@ -2425,6 +2425,8 @@
         "password": "Password",
         "ybmAccountId": "YugabyteDB Managed account ID",
         "ybmProjectId": "YugabyteDB Managed project ID",
+        "verifyTls": "Verify TLS certificates",
+        "verifyTlsHelper": "Check that both endpoints present a trusted certificate for their host name. Turn off only for a destination reached by IP address or Kubernetes service name, or one with a self-signed certificate.",
         "universesUsing": "Universes",
         "actions": "Actions",
         "fieldRequired": "This field is required",

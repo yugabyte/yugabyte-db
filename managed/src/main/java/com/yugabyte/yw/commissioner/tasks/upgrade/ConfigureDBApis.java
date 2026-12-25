@@ -11,6 +11,7 @@ import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleConfigureServers;
 import com.yugabyte.yw.commissioner.tasks.subtasks.ManageLoadBalancerGroup;
+import com.yugabyte.yw.common.aeon.AeonMetricsExport;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.export.TelemetryConfig;
@@ -40,12 +41,16 @@ import lombok.extern.slf4j.Slf4j;
 public class ConfigureDBApis extends UpgradeTaskBase {
 
   private final CloudAPI.Factory cloudAPIFactory;
+  private final AeonMetricsExport aeonMetricsExport;
 
   @Inject
   protected ConfigureDBApis(
-      BaseTaskDependencies baseTaskDependencies, CloudAPI.Factory cloudAPIFactory) {
+      BaseTaskDependencies baseTaskDependencies,
+      CloudAPI.Factory cloudAPIFactory,
+      AeonMetricsExport aeonMetricsExport) {
     super(baseTaskDependencies);
     this.cloudAPIFactory = cloudAPIFactory;
+    this.aeonMetricsExport = aeonMetricsExport;
   }
 
   @Override
@@ -334,8 +339,9 @@ public class ConfigureDBApis extends UpgradeTaskBase {
               TelemetryConfig telemetryConfig =
                   OtelCollectorUtil.getCurrentTelemetryConfig(universe);
               if (universe.getUniverseDetails().otelCollectorEnabled
-                  && OtelCollectorUtil.isMetricsExportEnabledInUniverse(
-                      telemetryConfig.getMetricsExportConfig())) {
+                  && (OtelCollectorUtil.isMetricsExportEnabledInUniverse(
+                          telemetryConfig.getMetricsExportConfig())
+                      || aeonMetricsExport.isOn(universe))) {
                 createManageOtelCollectorTasks(
                     userIntent,
                     nodes,

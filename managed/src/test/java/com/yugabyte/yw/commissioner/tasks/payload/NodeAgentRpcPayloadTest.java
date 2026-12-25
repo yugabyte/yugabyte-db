@@ -7,6 +7,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -32,6 +33,7 @@ import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ReleaseManager;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
+import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.export.TelemetryConfig;
@@ -113,8 +115,14 @@ public class NodeAgentRpcPayloadTest extends FakeDBApplication {
     mockConfigGenerator = mock(OtelCollectorConfigGenerator.class);
     mockTelemetryProviderService = mock(TelemetryProviderService.class);
     when(mockConfigGenerator.generateAuditLineStartEre(any())).thenReturn("");
-    when(mockConfigGenerator.generateConfigFile(any(), any(), any(), any(), any(), anyInt(), any()))
+    when(mockConfigGenerator.generateConfigFile(
+            any(), any(), any(), any(), any(), anyInt(), any(), anyBoolean()))
         .thenReturn(Paths.get("/tmp/otel-collector-config.yml"));
+    // No Aeon pipeline here: the collector is needed exactly when an export is active.
+    when(mockConfigGenerator.needsCollector(any(), any()))
+        .thenAnswer(
+            invocation ->
+                OtelCollectorUtil.isAnyExportEnabledInUniverse(invocation.getArgument(1)));
     payload =
         new NodeAgentRpcPayload(
             mock(ReleaseManager.class),
@@ -235,6 +243,22 @@ public class NodeAgentRpcPayloadTest extends FakeDBApplication {
           payload.setupInstallOtelCollectorBits(universe, node, taskParams, nodeAgent);
       assertFalse(input.getStopRootCollector());
     }
+  }
+
+  // The Aeon pipeline alone keeps the collector running: it gets its config, and is not stopped.
+  @Test
+  public void testAeonPipelineAloneInstallsPackageAndConfig() {
+    when(mockConfigGenerator.needsCollector(any(), any())).thenReturn(true);
+    InstallOtelCollectorInput input =
+        payload.setupInstallOtelCollectorBits(
+            universe, node, params(true, new TelemetryConfig()), nodeAgent);
+
+    assertFalse(input.getDisableCollector());
+    assertFalse(input.getRefreshScriptOnly());
+    assertFalse(input.getOtelColPackagePath().isEmpty());
+    assertTrue(input.getOtelColConfigFile().endsWith("otel-collector-config.yml"));
+    verify(mockConfigGenerator)
+        .generateConfigFile(any(), any(), any(), any(), any(), anyInt(), any(), eq(true));
   }
 
   @Test

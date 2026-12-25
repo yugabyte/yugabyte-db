@@ -1631,11 +1631,16 @@ TEST_P(PgVectorIndexColocationOnlyTest, ReAddIndexWaitsForPendingDestroy) {
   tablet::TableInfoPB index_table_pb;
   index_table->ToPB(&index_table_pb);
 
+  CountDownLatch destroy_pending{1};
   CountDownLatch destroys_held{1};
   std::atomic<bool> re_add_waiting{false};
   auto* sync_point = SyncPoint::GetInstance();
   sync_point->SetCallBack(
-      "VectorLSM::CompleteShutdown:RegistriesStopped", [&destroys_held](void*) {
+      "VectorLSM::CompleteShutdown:RegistriesStopped",
+      [&storage_dir, &destroy_pending, &destroys_held](void* arg) {
+    if (*static_cast<const std::string*>(arg) == storage_dir) {
+      destroy_pending.CountDown();
+    }
     destroys_held.Wait();
   });
   sync_point->SetCallBack(
@@ -1650,9 +1655,10 @@ TEST_P(PgVectorIndexColocationOnlyTest, ReAddIndexWaitsForPendingDestroy) {
   });
 
   ASSERT_OK(conn.Execute("DROP INDEX " + kVectorIndexName));
-  ASSERT_OK(WaitFor([&tablet, &index_table_id] {
-    return !tablet->metadata()->GetTableInfo(index_table_id).ok();
-  }, 30s * kTimeMultiplier, "Index removed from the tablet"));
+  // Not just for the metadata to stop listing the index: the removal schedules the destroy after
+  // that, and Raft applies a re-add only after the whole removal.
+  ASSERT_TRUE(destroy_pending.WaitFor(30s * kTimeMultiplier)) << "Destroy did not start";
+  ASSERT_FALSE(tablet->metadata()->HasTable(index_table_id));
 
   std::atomic<bool> created{false};
   TestThreadHolder threads;

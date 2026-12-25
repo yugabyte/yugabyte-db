@@ -2,6 +2,7 @@
 
 package com.yugabyte.yw.common.aeon;
 
+import static com.yugabyte.yw.common.AssertHelper.assertPlatformException;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -55,6 +56,7 @@ import java.util.List;
 import java.util.UUID;
 import org.junit.Before;
 import org.junit.Test;
+import play.mvc.Result;
 
 public class AeonIntegrationServiceTest extends FakeDBApplication {
 
@@ -137,7 +139,8 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
         name,
         "https://cloud.example.com/",
         null,
-        AeonTestTokens.serviceKey(account, project, ybmIntegration));
+        AeonTestTokens.serviceKey(account, project, ybmIntegration),
+        null);
   }
 
   /** A new integration whose first key YBM mints as {@code first}. */
@@ -205,7 +208,8 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
                 "aeon-byoc",
                 "https://cloud.example.com",
                 "https://ingest.byoc.example.com/",
-                AeonTestTokens.serviceKey(account, project, ybmIntegration)));
+                AeonTestTokens.serviceKey(account, project, ybmIntegration),
+                null));
 
     assertThat(reload(integration).getIngestUrl(), equalTo("https://ingest.byoc.example.com"));
   }
@@ -417,7 +421,7 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
         customer.getUuid(),
         integration.getUuid(),
         new AeonIntegrationService.Spec(
-            "aeon-prod", "https://cloud.example.com", null, newServiceKey));
+            "aeon-prod", "https://cloud.example.com", null, newServiceKey, null));
 
     service.revokeRetiredKeys(stale);
 
@@ -507,7 +511,8 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
             "aeon-prod",
             "https://cloud.example.com",
             null,
-            AeonTestTokens.serviceKey(account, project, UUID.randomUUID()));
+            AeonTestTokens.serviceKey(account, project, UUID.randomUUID()),
+            null);
 
     PlatformServiceException e =
         assertThrows(
@@ -523,7 +528,8 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
     AeonIntegration integration = create(key("key-1"));
     when(ybm.list(any(), any(), any())).thenThrow(new YbmException(404, "not found"));
     AeonIntegrationService.Spec moved =
-        new AeonIntegrationService.Spec("aeon-prod", "https://cloud.other.example.com", null, null);
+        new AeonIntegrationService.Spec(
+            "aeon-prod", "https://cloud.other.example.com", null, null, null);
 
     assertThat(
         assertThrows(
@@ -535,6 +541,50 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
     assertThat(reload(integration).getYbmUrl(), equalTo("https://cloud.example.com"));
   }
 
+  @Test
+  public void testTheScrapeIntervalDefaultsTo30Seconds() {
+    AeonIntegration integration = create(key("key-1"));
+
+    assertThat(reload(integration).getMetricsScrapeIntervalSec(), equalTo(30));
+  }
+
+  /** An edit that leaves the interval out keeps it; one that sets it stores it. */
+  @Test
+  public void testAnEditSetsTheScrapeIntervalOnlyWhenGiven() {
+    AeonIntegration integration = create(key("key-1"));
+    AeonIntegrationService.Spec faster =
+        new AeonIntegrationService.Spec("aeon-prod", "https://cloud.example.com", null, null, 15);
+    service.update(customer.getUuid(), integration.getUuid(), faster);
+    assertThat(reload(integration).getMetricsScrapeIntervalSec(), equalTo(15));
+
+    AeonIntegrationService.Spec renamed =
+        new AeonIntegrationService.Spec("aeon-main", "https://cloud.example.com", null, null, null);
+    service.update(customer.getUuid(), integration.getUuid(), renamed);
+
+    AeonIntegration stored = reload(integration);
+    assertThat(stored.getName(), equalTo("aeon-main"));
+    assertThat(stored.getMetricsScrapeIntervalSec(), equalTo(15));
+  }
+
+  @Test
+  public void testAScrapeIntervalOutOfRangeIsRefused() {
+    AeonIntegration integration = create(key("key-1"));
+    for (int interval : new int[] {9, 301}) {
+      AeonIntegrationService.Spec spec =
+          new AeonIntegrationService.Spec(
+              "aeon-prod", "https://cloud.example.com", null, null, interval);
+
+      Result result =
+          assertPlatformException(
+              () -> service.update(customer.getUuid(), integration.getUuid(), spec));
+
+      assertThat(result.status(), equalTo(BAD_REQUEST));
+      assertThat(
+          play.test.Helpers.contentAsString(result), containsString("metricsScrapeIntervalSec"));
+    }
+    assertThat(reload(integration).getMetricsScrapeIntervalSec(), equalTo(30));
+  }
+
   /** An edit is stored with a new update time, which is what makes the sync loop push it. */
   @Test
   public void testAnEditIsStoredForTheSyncLoopToPush() {
@@ -542,7 +592,11 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
     clock.advance(Duration.ofMinutes(5));
     AeonIntegrationService.Spec moved =
         new AeonIntegrationService.Spec(
-            "aeon-prod", "https://cloud.example.com", "https://ingest.private.example.com", null);
+            "aeon-prod",
+            "https://cloud.example.com",
+            "https://ingest.private.example.com",
+            null,
+            null);
 
     service.update(customer.getUuid(), integration.getUuid(), moved);
 
@@ -711,6 +765,7 @@ public class AeonIntegrationServiceTest extends FakeDBApplication {
     assertThat(config.getYbmAccountId(), equalTo(account.toString()));
     assertThat(config.getYbmProjectId(), equalTo(project.toString()));
     assertThat(config.isIncludeGlobalPaMetrics(), equalTo(false));
+    assertThat(config.isVerifyTls(), equalTo(true));
   }
 
   @Test

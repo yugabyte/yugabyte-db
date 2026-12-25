@@ -405,6 +405,33 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
   @DeltaRetainLatest
   private UUID aeonIntegrationUuid = null;
 
+  /**
+   * How often the universe's nodes are scraped for its Aeon integration, as last written to their
+   * collectors; null while no Aeon pipeline is on them. The integration's interval is what the
+   * nodes should get. This is what they have, so it is what Perf Advisor's rate windows must use.
+   */
+  @Getter
+  @Setter
+  @ApiModelProperty(
+      value = "YbaApi Internal. Perf Advisor metrics scrape interval, in seconds",
+      required = false)
+  @YbaApi(visibility = YbaApiVisibility.INTERNAL, sinceYBAVersion = "2.33.0.0")
+  @DeltaRetainLatest
+  private Integer paMetricsScrapeIntervalSec = null;
+
+  /**
+   * The id of the Aeon integration's ingest key last written to the universe's collectors, or null
+   * while no Aeon pipeline is on them. The key itself is only on the integration. After a rotation,
+   * a universe whose id differs from the integration's current key has its collectors rewritten,
+   * and the old key is revoked only once no universe has it.
+   */
+  @Getter
+  @Setter
+  @ApiModelProperty(value = "YbaApi Internal. Aeon ingest key on the nodes", required = false)
+  @YbaApi(visibility = YbaApiVisibility.INTERNAL, sinceYBAVersion = "2.33.0.0")
+  @DeltaRetainLatest
+  private UUID aeonIngestKeyId = null;
+
   @Data
   public static class UniverseSettings {
     @ApiModelProperty public boolean expertMode = false;
@@ -1263,12 +1290,8 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
   }
 
   @Data
+  @JsonIgnoreProperties({"enableLoadBalancer", "exposingServiceState"})
   public static class K8sProviderSpecification {
-    @ApiModelProperty protected boolean enableLoadBalancer;
-
-    @ApiModelProperty
-    protected ExposingServiceState exposingServiceState = ExposingServiceState.UNEXPOSED;
-
     @ApiModelProperty protected String helmOverrides;
     @ApiModelProperty protected Map<String, String> azHelmOverrides;
   }

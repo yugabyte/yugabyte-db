@@ -90,6 +90,11 @@ public class PerfAdvisorEndpoint extends Model {
   @ApiModelProperty(value = "Collection endpoint credentials", accessMode = READ_WRITE)
   private PaEndpointAuth collectionAuth;
 
+  @ApiModelProperty(
+      value = "Whether the collector verifies the endpoints' TLS certificates",
+      accessMode = READ_WRITE)
+  private boolean verifyTls = true;
+
   @ApiModelProperty(value = "YugabyteDB Managed account ID, for a BYOC gateway destination")
   private String ybmAccountId;
 

@@ -25,9 +25,12 @@ import static play.test.Helpers.contentAsString;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.collect.ImmutableList;
+import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.tasks.RegisterUniverseWithPACollector;
 import com.yugabyte.yw.commissioner.tasks.UnregisterUniverseFromPACollector;
+import com.yugabyte.yw.commissioner.tasks.upgrade.KubernetesRegisterUniverseWithPACollector;
 import com.yugabyte.yw.common.FakeDBApplication;
+import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
@@ -290,6 +293,94 @@ public class PACollectorControllerTest extends FakeDBApplication {
       verify(mockCommissioner)
           .submit(eq(TaskType.UnregisterUniverseFromPACollector), unregisterParams.capture());
       assertThat(unregisterParams.getValue().paCollectorUuid, equalTo(collector.getUuid()));
+    }
+  }
+
+  /**
+   * A K8s universe's pods roll only when the registration adds, removes or moves the Aeon pipeline:
+   * that takes the K8s task. Any other registration takes the same task as a VM.
+   */
+  @Test
+  public void testKubernetesUniverseTakesTheKubernetesTaskWhenThePipelineChanges()
+      throws IOException {
+    SettableRuntimeConfigFactory configFactory =
+        app.injector().instanceOf(SettableRuntimeConfigFactory.class);
+    configFactory
+        .forCustomer(customer)
+        .setValue(CustomerConfKeys.enablePaOnlineMode.getKey(), "true");
+    // The memory precheck reads the host's free memory, which a test cannot rely on.
+    configFactory
+        .globalRuntimeConf()
+        .setValue(GlobalConfKeys.skipPaMemoryValidation.getKey(), "true");
+    try (MockWebServer server = new MockWebServer()) {
+      server.start();
+      PACollector collector = registerCollector(server);
+      AeonIntegration integration = createIntegration();
+      Universe universe =
+          ModelFactory.createUniverse(
+              "k8s-universe", customer.getId(), Common.CloudType.kubernetes);
+      universe =
+          Universe.saveDetails(
+              universe.getUniverseUUID(),
+              u ->
+                  u.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion =
+                      KubernetesUtil.MIN_VERSION_OTEL_SECRET_FILES_PREVIEW);
+      when(mockCommissioner.submit(eq(TaskType.RegisterUniverseWithPACollector), any()))
+          .thenReturn(buildTaskInfo(null, TaskType.RegisterUniverseWithPACollector));
+      when(mockCommissioner.submit(eq(TaskType.KubernetesRegisterUniverseWithPACollector), any()))
+          .thenReturn(buildTaskInfo(null, TaskType.KubernetesRegisterUniverseWithPACollector));
+      when(mockCommissioner.submit(eq(TaskType.KubernetesUnregisterUniverseFromPACollector), any()))
+          .thenReturn(buildTaskInfo(null, TaskType.KubernetesUnregisterUniverseFromPACollector));
+
+      // BASIC sends nothing to Aeon, so the pods keep their collector config.
+      Result basic =
+          doRequestWithAuthToken(
+              "PUT", registerUrl(universe, collector) + "?mode=BASIC", authToken);
+      assertThat(basic.status(), equalTo(OK));
+      verify(mockCommissioner).submit(eq(TaskType.RegisterUniverseWithPACollector), any());
+      verify(mockCommissioner, never())
+          .submit(eq(TaskType.KubernetesRegisterUniverseWithPACollector), any());
+
+      // Connected mode through an integration adds the pipeline.
+      Result online =
+          doRequestWithAuthToken(
+              "PUT",
+              registerUrl(universe, collector)
+                  + "?mode=ONLINE&aeonIntegrationUUID="
+                  + integration.getUuid(),
+              authToken);
+      assertThat(online.status(), equalTo(OK));
+      ArgumentCaptor<KubernetesRegisterUniverseWithPACollector.Params> params =
+          ArgumentCaptor.forClass(KubernetesRegisterUniverseWithPACollector.Params.class);
+      verify(mockCommissioner)
+          .submit(eq(TaskType.KubernetesRegisterUniverseWithPACollector), params.capture());
+      assertThat(params.getValue().mode, equalTo(PaRegistrationMode.ONLINE));
+      assertThat(params.getValue().aeonIntegrationUuid, equalTo(integration.getUuid()));
+      assertThat(params.getValue().paCollectorUuid, equalTo(collector.getUuid()));
+      assertThat(params.getValue().expectedUniverseVersion, equalTo(universe.getVersion()));
+
+      // What the register task leaves behind: unregistering removes the pipeline again.
+      Universe.saveDetails(
+          universe.getUniverseUUID(),
+          u -> {
+            u.getUniverseDetails().setPaCollectorUuid(collector.getUuid());
+            u.getUniverseDetails().setAeonIntegrationUuid(integration.getUuid());
+          });
+      server.enqueue(universeMetadata(universe, "ONLINE"));
+      Result unregistered =
+          doRequestWithAuthToken(
+              "DELETE",
+              "/api/customers/"
+                  + customer.getUuid()
+                  + "/universes/"
+                  + universe.getUniverseUUID()
+                  + "/pa_collector",
+              authToken);
+      assertThat(unregistered.status(), equalTo(OK));
+      verify(mockCommissioner)
+          .submit(eq(TaskType.KubernetesUnregisterUniverseFromPACollector), any());
+      verify(mockCommissioner, never())
+          .submit(eq(TaskType.UnregisterUniverseFromPACollector), any());
     }
   }
 

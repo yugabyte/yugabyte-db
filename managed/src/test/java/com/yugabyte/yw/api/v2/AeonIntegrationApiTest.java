@@ -116,6 +116,7 @@ public class AeonIntegrationApiTest extends FakeDBApplication {
     assertThat(created.getInfo().getYbmIntegrationId(), equalTo(ybmIntegration));
     // Left out of the request, so YBM's own ingest endpoint, which is also what reads back.
     assertThat(created.getSpec().getIngestUrl(), equalTo("https://ingest.cloud.example.com"));
+    assertThat(created.getSpec().getMetricsScrapeIntervalSec(), equalTo(30));
     assertThat(created.getInfo().getUniverseUuids(), hasSize(0));
     assertThat(created.getInfo().getIngestKeys(), hasSize(1));
     assertThat(created.getInfo().getIngestKeys().get(0).getId(), equalTo(keyId));

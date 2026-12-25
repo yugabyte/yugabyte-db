@@ -593,7 +593,8 @@ public class PerfAdvisorClient {
             .collection(
                 new Endpoint()
                     .url(config.getCollectionEndpoint())
-                    .credentials(credentials(config.getCollectionAuth())));
+                    .credentials(credentials(config.getCollectionAuth())))
+            .verifyTls(config.isVerifyTls());
     if (config.getYbmAccountId() != null || config.getYbmProjectId() != null) {
       spec.ybm(
           new YbmProject()
@@ -614,6 +615,9 @@ public class PerfAdvisorClient {
       return result;
     }
     result.setName(spec.getName());
+    // A collector older than verify_tls returns none; it trusts any certificate, so read that as
+    // false rather than claim a check it does not make.
+    result.setVerifyTls(Boolean.TRUE.equals(spec.getVerifyTls()));
     if (spec.getMetrics() != null) {
       result
           .setMetricsEndpoint(spec.getMetrics().getUrl())
@@ -789,6 +793,12 @@ public class PerfAdvisorClient {
     private ExportAuth metricsAuth;
     private String collectionEndpoint;
     private ExportAuth collectionAuth;
+
+    /**
+     * Whether the collector verifies both endpoints' TLS certificates, chain and host name. Perf
+     * Advisor's own default is true, which this matches.
+     */
+    private boolean verifyTls = true;
 
     /**
      * Whether the destination also receives Perf Advisor's own metrics, the ones carrying no

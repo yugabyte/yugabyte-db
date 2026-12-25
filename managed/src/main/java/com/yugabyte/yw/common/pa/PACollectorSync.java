@@ -7,7 +7,9 @@ import com.yugabyte.yw.common.PlatformScheduler;
 import com.yugabyte.yw.common.SwamperHelper;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.aeon.AeonIntegrationService;
+import com.yugabyte.yw.common.aeon.AeonPipelineRefresher;
 import com.yugabyte.yw.common.aeon.AeonUniverseRegistrar;
+import com.yugabyte.yw.common.audit.otel.YbaOtelCollectorSync;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
@@ -60,7 +62,9 @@ public class PACollectorSync {
   private final PerfAdvisorEndpointService endpointService;
   private final AeonIntegrationService aeonIntegrationService;
   private final AeonUniverseRegistrar aeonUniverseRegistrar;
+  private final AeonPipelineRefresher aeonPipelineRefresher;
   private final RuntimeConfGetter confGetter;
+  private final YbaOtelCollectorSync ybaOtelCollectorSync;
 
   /**
    * What was last pushed to which collector, as the destination's {@code updateTime}. The collector
@@ -132,7 +136,9 @@ public class PACollectorSync {
       PerfAdvisorEndpointService endpointService,
       AeonIntegrationService aeonIntegrationService,
       AeonUniverseRegistrar aeonUniverseRegistrar,
-      RuntimeConfGetter confGetter) {
+      AeonPipelineRefresher aeonPipelineRefresher,
+      RuntimeConfGetter confGetter,
+      YbaOtelCollectorSync ybaOtelCollectorSync) {
     this.configFactory = configFactory;
     this.perfAdvisorService = perfAdvisorService;
     this.perfAdvisorClient = perfAdvisorClient;
@@ -143,7 +149,9 @@ public class PACollectorSync {
     this.endpointService = endpointService;
     this.aeonIntegrationService = aeonIntegrationService;
     this.aeonUniverseRegistrar = aeonUniverseRegistrar;
+    this.aeonPipelineRefresher = aeonPipelineRefresher;
     this.confGetter = confGetter;
+    this.ybaOtelCollectorSync = ybaOtelCollectorSync;
   }
 
   public void start() {
@@ -393,6 +401,14 @@ public class PACollectorSync {
             buildMetricTemplate(PlatformMetrics.PA_EMBEDDED_COLLECTOR_INIT_STATUS, customer));
       }
     }
+    // After the customers' integrations are up to date, so a key minted this tick reaches the
+    // collector next to YBA in the same tick. Where an old key is revoked in this tick too, the
+    // exporter's retries cover the seconds until the new one is written.
+    try {
+      ybaOtelCollectorSync.sync(isFollower);
+    } catch (Exception e) {
+      log.error("Failed to update the collector that exports YBA's own series", e);
+    }
   }
 
   /**
@@ -525,9 +541,8 @@ public class PACollectorSync {
       // anywhere but its leader. The standby gets them through PA's own HA replication instead.
       return;
     }
-    if (!confGetter.getConfForScope(customer, CustomerConfKeys.enablePaOnlineMode)) {
-      return;
-    }
+    // enablePaOnlineMode is not checked: it gates setting up connected mode, and cannot be turned
+    // off while an Aeon integration or Perf Advisor Endpoint exists (EnablePaOnlineModeValidator).
 
     List<PACollector> collectors =
         perfAdvisorService.list(
@@ -628,7 +643,9 @@ public class PACollectorSync {
         }
       }
 
-      if (reconciledCollectors.contains(collector.getUuid())) {
+      // Only this customer's endpoints and integrations are ever removed, so with none there is
+      // nothing to look for, and a customer that never set up connected mode sends no requests.
+      if (byUuid.isEmpty() || reconciledCollectors.contains(collector.getUuid())) {
         continue;
       }
       try {
@@ -662,9 +679,13 @@ public class PACollectorSync {
           lastSynced.keySet().removeIf(key -> key.destinationUuid().equals(uuid));
           continue;
         }
+        // The universes' own collectors get the current key and interval through a task, which
+        // later ticks see finished.
+        aeonPipelineRefresher.refresh(integration);
         // No failed push this tick means every collector using the integration has its current
-        // key, so the older ones can go.
-        if (!destinationErrors.containsKey(uuid)) {
+        // key. Once the universes' own collectors have it too, the older ones can go.
+        if (!destinationErrors.containsKey(uuid)
+            && aeonPipelineRefresher.universesBehindOnKey(integration).isEmpty()) {
           aeonIntegrationService.revokeRetiredKeys(integration);
         }
       } catch (Exception e) {

@@ -6,9 +6,12 @@ import com.google.inject.Inject;
 import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.commissioner.tasks.RegisterUniverseWithPACollector;
 import com.yugabyte.yw.commissioner.tasks.UnregisterUniverseFromPACollector;
+import com.yugabyte.yw.commissioner.tasks.upgrade.KubernetesRegisterUniverseWithPACollector;
+import com.yugabyte.yw.commissioner.tasks.upgrade.KubernetesUnregisterUniverseFromPACollector;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.aeon.AeonIntegrationService;
+import com.yugabyte.yw.common.aeon.AeonMetricsExport;
 import com.yugabyte.yw.common.pa.PaRegistrationMode;
 import com.yugabyte.yw.common.pa.PerfAdvisorEndpointService;
 import com.yugabyte.yw.common.pa.PerfAdvisorService;
@@ -59,6 +62,7 @@ public class PACollectorController extends AuthenticatedController {
   @Inject private PerfAdvisorService perfAdvisorService;
   @Inject private PerfAdvisorEndpointService perfAdvisorEndpointService;
   @Inject private AeonIntegrationService aeonIntegrationService;
+  @Inject private AeonMetricsExport aeonMetricsExport;
   @Inject private Commissioner commissioner;
 
   @ApiOperation(
@@ -324,15 +328,32 @@ public class PACollectorController extends AuthenticatedController {
         targetMode,
         "Cannot register universe with Performance Advisor Collector");
 
-    RegisterUniverseWithPACollector.Params params = new RegisterUniverseWithPACollector.Params();
-    params.setUniverseUUID(universeUUID);
-    params.customerUuid = customerUUID;
-    params.paCollectorUuid = collectorUUID;
-    params.mode = targetRegistrationMode;
-    params.paEndpointUuid = paEndpointUUID;
-    params.aeonIntegrationUuid = aeonIntegrationUUID;
-
-    UUID taskUUID = commissioner.submit(TaskType.RegisterUniverseWithPACollector, params);
+    UUID taskUUID;
+    // A K8s pod's collector config changes only with the pod, so a registration that changes the
+    // Aeon pipeline rolls the pods.
+    if (Util.isKubernetesBasedUniverse(universe)
+        && aeonMetricsExport.registrationChangesPipeline(
+            universe, targetRegistrationMode, aeonIntegrationUUID)) {
+      KubernetesRegisterUniverseWithPACollector.Params params =
+          new KubernetesRegisterUniverseWithPACollector.Params();
+      params.setUniverseUUID(universeUUID);
+      params.expectedUniverseVersion = universe.getVersion();
+      params.customerUuid = customerUUID;
+      params.paCollectorUuid = collectorUUID;
+      params.mode = targetRegistrationMode;
+      params.paEndpointUuid = paEndpointUUID;
+      params.aeonIntegrationUuid = aeonIntegrationUUID;
+      taskUUID = commissioner.submit(TaskType.KubernetesRegisterUniverseWithPACollector, params);
+    } else {
+      RegisterUniverseWithPACollector.Params params = new RegisterUniverseWithPACollector.Params();
+      params.setUniverseUUID(universeUUID);
+      params.customerUuid = customerUUID;
+      params.paCollectorUuid = collectorUUID;
+      params.mode = targetRegistrationMode;
+      params.paEndpointUuid = paEndpointUUID;
+      params.aeonIntegrationUuid = aeonIntegrationUUID;
+      taskUUID = commissioner.submit(TaskType.RegisterUniverseWithPACollector, params);
+    }
     CustomerTask.create(
         customer,
         universeUUID,
@@ -382,13 +403,23 @@ public class PACollectorController extends AuthenticatedController {
       return YBPSuccess.empty();
     }
 
-    UnregisterUniverseFromPACollector.Params params =
-        new UnregisterUniverseFromPACollector.Params();
-    params.setUniverseUUID(universeUUID);
-    params.customerUuid = customerUUID;
-    params.paCollectorUuid = paCollectorUuid;
-
-    UUID taskUUID = commissioner.submit(TaskType.UnregisterUniverseFromPACollector, params);
+    UUID taskUUID;
+    if (Util.isKubernetesBasedUniverse(universe) && aeonMetricsExport.isOn(universe)) {
+      KubernetesUnregisterUniverseFromPACollector.Params params =
+          new KubernetesUnregisterUniverseFromPACollector.Params();
+      params.setUniverseUUID(universeUUID);
+      params.expectedUniverseVersion = universe.getVersion();
+      params.customerUuid = customerUUID;
+      params.paCollectorUuid = paCollectorUuid;
+      taskUUID = commissioner.submit(TaskType.KubernetesUnregisterUniverseFromPACollector, params);
+    } else {
+      UnregisterUniverseFromPACollector.Params params =
+          new UnregisterUniverseFromPACollector.Params();
+      params.setUniverseUUID(universeUUID);
+      params.customerUuid = customerUUID;
+      params.paCollectorUuid = paCollectorUuid;
+      taskUUID = commissioner.submit(TaskType.UnregisterUniverseFromPACollector, params);
+    }
     CustomerTask.create(
         customer,
         universeUUID,

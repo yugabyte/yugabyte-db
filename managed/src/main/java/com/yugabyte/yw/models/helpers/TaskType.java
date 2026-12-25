@@ -793,6 +793,21 @@ public enum TaskType {
       CustomerTask.TaskType.UnregisterFromPACollector,
       CustomerTask.TargetType.Universe),
 
+  KubernetesRegisterUniverseWithPACollector(
+      com.yugabyte.yw.commissioner.tasks.upgrade.KubernetesRegisterUniverseWithPACollector.class,
+      CustomerTask.TaskType.RegisterWithPACollector,
+      CustomerTask.TargetType.Universe),
+
+  KubernetesUnregisterUniverseFromPACollector(
+      com.yugabyte.yw.commissioner.tasks.upgrade.KubernetesUnregisterUniverseFromPACollector.class,
+      CustomerTask.TaskType.UnregisterFromPACollector,
+      CustomerTask.TargetType.Universe),
+
+  KubernetesUpdateAeonIngestKey(
+      com.yugabyte.yw.commissioner.tasks.upgrade.KubernetesUpdateAeonIngestKey.class,
+      CustomerTask.TaskType.RegisterWithPACollector,
+      CustomerTask.TargetType.Universe),
+
   UpgradeNodeAgent(
       com.yugabyte.yw.commissioner.tasks.UpgradeNodeAgent.class,
       CustomerTask.TaskType.Update,

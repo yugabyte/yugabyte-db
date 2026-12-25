@@ -24,7 +24,7 @@ var reconfigureCmd = &cobra.Command{
 	Args: cobra.MatchAll(cobra.MaximumNArgs(1), cobra.OnlyValidArgs),
 	// postgres is excluded: yb-platform and yb-perf-advisor depend on it.
 	ValidArgs: []string{YbPlatformServiceName, PrometheusServiceName, PerfAdvisorServiceName,
-		ByocApiProxyServiceName},
+		ByocApiProxyServiceName, OtelCollectorServiceName},
 	Long: `
     The reconfigure command applies changes made to yba-ctl.yml to the running YugabyteDB
     Anywhere services. Without arguments it restarts every service. With a service name it

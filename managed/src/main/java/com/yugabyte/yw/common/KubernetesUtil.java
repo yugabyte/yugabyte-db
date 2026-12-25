@@ -96,6 +96,10 @@ public class KubernetesUtil {
   public static String MIN_VERSION_NON_ROOT_DB_STABLE = "2026.1.2.0-b0";
   public static String MIN_VERSION_NODE_EXPORTER_SIDECAR_PREVIEW = "2.33.0.0-b58";
   public static String MIN_VERSION_NODE_EXPORTER_SIDECAR_STABLE = "2026.2.0.0-b15";
+  // The first charts to mount the collector's Secret as files, which the Aeon pipeline reads its
+  // ingest key from.
+  public static String MIN_VERSION_OTEL_SECRET_FILES_PREVIEW = "2.33.0.0-b9999";
+  public static String MIN_VERSION_OTEL_SECRET_FILES_STABLE = "2026.2.1.0-b9999";
 
   public static boolean isNonRestartGflagsUpgradeSupported(String universeSoftwareVersion) {
     return Util.compareYBVersions(
@@ -124,6 +128,17 @@ public class KubernetesUtil {
                 universeSoftwareVersion,
                 MIN_VERSION_NODE_EXPORTER_SIDECAR_STABLE,
                 MIN_VERSION_NODE_EXPORTER_SIDECAR_PREVIEW,
+                true)
+            >= 0;
+  }
+
+  /** Whether the chart for this DB version mounts the collector's Secret as files. */
+  public static boolean isOtelSecretFilesSupported(@Nullable String universeSoftwareVersion) {
+    return universeSoftwareVersion != null
+        && Util.compareYBVersions(
+                universeSoftwareVersion,
+                MIN_VERSION_OTEL_SECRET_FILES_STABLE,
+                MIN_VERSION_OTEL_SECRET_FILES_PREVIEW,
                 true)
             >= 0;
   }
@@ -1812,6 +1827,51 @@ public class KubernetesUtil {
           userIntent,
           e);
       return UserIntentcpuCoreCount;
+    }
+  }
+
+  /**
+   * The memory, in bytes, the server's container requests or is limited to: the AZ's {@code
+   * resource.<server>.requests.memory} or {@code limits.memory} override if there is one, otherwise
+   * the pod spec's {@code memoryGib}, which YBA sets as both the request and the limit.
+   */
+  public static double getMemoryBytesForUniverseForServer(
+      UserIntent userIntent,
+      Map<UUID, Map<String, Object>> finalUniverseOverridesAZMap,
+      NodeDetails nodeDetails,
+      boolean limit) {
+    String serverType = nodeDetails.isTserver ? "tserver" : "master";
+    UserIntent.K8SNodeResourceSpec resourceSpec =
+        nodeDetails.isTserver
+            ? userIntent.tserverK8SNodeResourceSpec
+            : userIntent.masterK8SNodeResourceSpec;
+    // Using the default spec when there is none, since that is what the pods are deployed with.
+    double specBytes =
+        (resourceSpec == null ? new UserIntent.K8SNodeResourceSpec() : resourceSpec).memoryGib
+            * 1024
+            * 1024
+            * 1024;
+    try {
+      Object azOverrides = finalUniverseOverridesAZMap.get(nodeDetails.azUuid);
+      for (String key :
+          new String[] {"resource", serverType, limit ? "limits" : "requests", "memory"}) {
+        if (!(azOverrides instanceof Map)) {
+          return specBytes;
+        }
+        azOverrides = ((Map<String, Object>) azOverrides).get(key);
+      }
+      return (azOverrides == null || azOverrides.toString().isEmpty())
+          ? specBytes
+          : Quantity.getAmountInBytes(new Quantity(azOverrides.toString())).doubleValue();
+    } catch (Exception e) {
+      // The overrides can hold secrets, so they are not logged.
+      log.warn(
+          "Failed to get memory {} for node {} with user intent {}",
+          limit ? "limit" : "request",
+          nodeDetails.nodeName,
+          userIntent,
+          e);
+      return specBytes;
     }
   }
 
