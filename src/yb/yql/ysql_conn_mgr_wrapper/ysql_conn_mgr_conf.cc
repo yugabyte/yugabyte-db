@@ -88,7 +88,7 @@ std::string BoolToString(bool value) {
   return value == true ? "yes" : "no";
 }
 
-std::string PutConfigValue(
+Result<std::string> PutConfigValue(
     const std::string& line, const std::map<std::string, std::string>& config) {
   std::regex placeholder_regex(R"(\{%(\w+)%\})");
   std::string modified_line = line;
@@ -100,10 +100,10 @@ std::string PutConfigValue(
     const std::string placeholder = (*placeholder_it)[0].str();
     const auto it = config.find(placeholder);
 
-    if (it != config.end()) {
-      const std::string& value = it->second;
-      modified_line.replace(placeholder_it->position(), placeholder_it->length(), value);
-    }
+    SCHECK_FORMAT(
+        it != config.end(), NotFound,
+        "Unknown placeholder $0 in the YSQL Connection Manager config template", placeholder);
+    modified_line.replace(placeholder_it->position(), placeholder_it->length(), it->second);
     placeholder_it = std::sregex_iterator(modified_line.begin(),
                                           modified_line.end(),
                                           placeholder_regex);
@@ -112,7 +112,8 @@ std::string PutConfigValue(
   return modified_line;
 }
 
-void WriteConfig(const std::string& output_path, const std::map<std::string, std::string>& config) {
+Status WriteConfig(
+    const std::string& output_path, const std::map<std::string, std::string>& config) {
   // Define the template file path and the output file path.
   std::string template_path =
       JoinPathSegments(yb::env_util::GetRootDir("share"), "share", "ysql_conn_mgr.template.conf");
@@ -134,7 +135,8 @@ void WriteConfig(const std::string& output_path, const std::map<std::string, std
   std::string line;
   while (std::getline(template_file, line)) {
     // Read the template file line by line and replace placeholders with their values.
-    output_file << PutConfigValue(line, config) << std::endl;
+    output_file << VERIFY_RESULT_PREPEND(
+        PutConfigValue(line, config), Format("Unable to process $0", template_path)) << std::endl;
   }
 
   // Close the input and output files.
@@ -142,6 +144,7 @@ void WriteConfig(const std::string& output_path, const std::map<std::string, std
   output_file.close();
   LOG(INFO) << "Successfully created the configuration file for Ysql Connection Manager: "
             << output_path;
+  return Status::OK();
 }
 
 std::string get_num_workers(uint32_t value) {
@@ -213,7 +216,7 @@ Status YsqlConnMgrConf::AddSslConfig(std::map<std::string, std::string>& ysql_co
 
   // The remaining values only reach OpenSSL through yb_mm_tls_bind_pg_ssl_globals(), which
   // runs solely on the be_tls_init() path, so they are inert here. They still need entries:
-  // PutConfigValue() loops forever on a placeholder with no map entry, and
+  // PutConfigValue() returns an error for a placeholder with no map entry, and
   // yb_tls_prefer_server_ciphers is unquoted in the template and read by
   // od_config_reader_yes_no(), which rejects anything other than "yes"/"no".
   ysql_conn_mgr_configs["{%yb_tls_prefer_server_ciphers%}"] = "yes";
@@ -337,7 +340,7 @@ Result<std::string> YsqlConnMgrConf::CreateYsqlConnMgrConfigAndGetPath() {
   // path and then rename it.
   const auto tmp_conf_file_path = JoinPathSegments(data_dir_, conf_file_name_ + ".tmp");
   const auto conf_file_path = JoinPathSegments(data_dir_, conf_file_name_);
-  WriteConfig(tmp_conf_file_path, ysql_conn_mgr_configs);
+  RETURN_NOT_OK(WriteConfig(tmp_conf_file_path, ysql_conn_mgr_configs));
   auto status = Env::Default()->RenameFile(tmp_conf_file_path, conf_file_path);
   if (!status.ok()) {
     LOG(ERROR) << "Failed to rename config file: " << status;
