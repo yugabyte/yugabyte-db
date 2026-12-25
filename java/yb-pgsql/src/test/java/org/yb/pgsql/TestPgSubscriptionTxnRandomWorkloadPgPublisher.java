@@ -22,11 +22,11 @@ import org.yb.YBParameterizedTestRunner;
 @RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionTxnRandomWorkloadPgPublisher
     extends TestPgSubscriptionTxnRandomWorkload {
-  public TestPgSubscriptionTxnRandomWorkloadPgPublisher(String replicaIdentity) {
-    super(true, replicaIdentity);
+  public TestPgSubscriptionTxnRandomWorkloadPgPublisher(String replicaIdentity, String applyMode) {
+    super(true, replicaIdentity, applyMode);
   }
 
-  @Parameterized.Parameters(name = "{0}")
+  @Parameterized.Parameters(name = "{0}_{1}")
   public static List<Object[]> consistencyParameters() {
     return pgPublisherParameters();
   }

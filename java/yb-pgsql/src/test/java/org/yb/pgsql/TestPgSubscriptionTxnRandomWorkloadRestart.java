@@ -34,13 +34,13 @@ public class TestPgSubscriptionTxnRandomWorkloadRestart
   private static final Logger LOG =
       LoggerFactory.getLogger(TestPgSubscriptionTxnRandomWorkloadRestart.class);
 
-  public TestPgSubscriptionTxnRandomWorkloadRestart(String replicaIdentity) {
-    super(replicaIdentity);
+  public TestPgSubscriptionTxnRandomWorkloadRestart(String replicaIdentity, String applyMode) {
+    super(replicaIdentity, applyMode);
   }
 
   protected TestPgSubscriptionTxnRandomWorkloadRestart(
-      boolean pgPublisher, String replicaIdentity) {
-    super(pgPublisher, replicaIdentity);
+      boolean pgPublisher, String replicaIdentity, String applyMode) {
+    super(pgPublisher, replicaIdentity, applyMode);
   }
 
   @Override

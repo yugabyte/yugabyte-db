@@ -21,11 +21,11 @@ import org.yb.YBParameterizedTestRunner;
 /** TestPgSubscriptionTxnMultiTable with a stock PostgreSQL publisher. */
 @RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionTxnMultiTablePgPublisher extends TestPgSubscriptionTxnMultiTable {
-  public TestPgSubscriptionTxnMultiTablePgPublisher(String replicaIdentity) {
-    super(true, replicaIdentity);
+  public TestPgSubscriptionTxnMultiTablePgPublisher(String replicaIdentity, String applyMode) {
+    super(true, replicaIdentity, applyMode);
   }
 
-  @Parameterized.Parameters(name = "{0}")
+  @Parameterized.Parameters(name = "{0}_{1}")
   public static List<Object[]> consistencyParameters() {
     return pgPublisherParameters();
   }

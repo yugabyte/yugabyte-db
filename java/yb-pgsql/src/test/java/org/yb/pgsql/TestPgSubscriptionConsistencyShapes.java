@@ -29,12 +29,13 @@ import org.yb.YBParameterizedTestRunner;
 public class TestPgSubscriptionConsistencyShapes
     extends BasePgSubscriptionSchemaConsistencyTest {
 
-  public TestPgSubscriptionConsistencyShapes(String replicaIdentity) {
-    super(replicaIdentity);
+  public TestPgSubscriptionConsistencyShapes(String replicaIdentity, String applyMode) {
+    super(replicaIdentity, applyMode);
   }
 
-  protected TestPgSubscriptionConsistencyShapes(boolean pgPublisher, String replicaIdentity) {
-    super(pgPublisher, replicaIdentity);
+  protected TestPgSubscriptionConsistencyShapes(boolean pgPublisher, String replicaIdentity,
+                                                String applyMode) {
+    super(pgPublisher, replicaIdentity, applyMode);
   }
 
   @Test

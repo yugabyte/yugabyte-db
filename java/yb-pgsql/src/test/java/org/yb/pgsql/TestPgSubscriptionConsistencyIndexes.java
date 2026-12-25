@@ -28,12 +28,13 @@ import org.yb.YBParameterizedTestRunner;
 public class TestPgSubscriptionConsistencyIndexes
     extends BasePgSubscriptionSchemaConsistencyTest {
 
-  public TestPgSubscriptionConsistencyIndexes(String replicaIdentity) {
-    super(replicaIdentity);
+  public TestPgSubscriptionConsistencyIndexes(String replicaIdentity, String applyMode) {
+    super(replicaIdentity, applyMode);
   }
 
-  protected TestPgSubscriptionConsistencyIndexes(boolean pgPublisher, String replicaIdentity) {
-    super(pgPublisher, replicaIdentity);
+  protected TestPgSubscriptionConsistencyIndexes(boolean pgPublisher, String replicaIdentity,
+                                                 String applyMode) {
+    super(pgPublisher, replicaIdentity, applyMode);
   }
 
   @Test
