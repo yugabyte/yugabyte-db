@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -104,7 +105,8 @@ public abstract class BasePgSubscriptionRandomWorkloadTest
   /**
    * Runs rounds of the workload, each sessions x txnsPerSession transactions, and checks the
    * subscriber after each.  duringRound, if not null, runs alongside every round until its
-   * sessions finish (the restart test uses it to kill the apply worker).
+   * sessions finish (the restart test uses it to kill the apply worker); an exception it throws
+   * fails the round.
    */
   protected void runWorkload(long seed, int sessions, int rounds, int txnsPerSession,
                              RoundSideTask duringRound) throws Exception {
@@ -128,20 +130,35 @@ public abstract class BasePgSubscriptionRandomWorkloadTest
         t.start();
       }
       Thread side = null;
+      AtomicReference<Throwable> sideFailure = new AtomicReference<>();
       if (duringRound != null) {
-        side = new Thread(() -> duringRound.run(roundDone), "round-side-task");
+        side = new Thread(() -> {
+          try {
+            duringRound.run(roundDone);
+          } catch (Throwable t) {
+            sideFailure.set(t);
+          }
+        }, "round-side-task");
         side.start();
       }
-      long deadline = System.currentTimeMillis() + ROUND_TIMEOUT_MS;
-      for (Thread t : threads) {
-        t.join(Math.max(1, deadline - System.currentTimeMillis()));
-        if (t.isAlive()) {
-          fail("round " + round + ": session thread " + t.getName() + " did not finish");
+      try {
+        long deadline = System.currentTimeMillis() + ROUND_TIMEOUT_MS;
+        for (Thread t : threads) {
+          t.join(Math.max(1, deadline - System.currentTimeMillis()));
+          if (t.isAlive()) {
+            fail("round " + round + ": session thread " + t.getName() + " did not finish");
+          }
         }
+      } finally {
+        // Also on a timeout, so the side task does not run on into teardown.
+        roundDone.set(true);
       }
-      roundDone.set(true);
       if (side != null) {
         side.join();
+        if (sideFailure.get() != null) {
+          throw new RuntimeException("round " + round + ": the side task failed",
+                                     sideFailure.get());
+        }
       }
       for (Session session : all) {
         if (session.failure != null) {
