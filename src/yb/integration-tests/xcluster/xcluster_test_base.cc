@@ -529,13 +529,14 @@ Result<IsOperationDoneResult> XClusterTestBase::WaitForSetupUniverseReplication(
 }
 
 Status XClusterTestBase::GetCDCStreamForTable(
-    const TableId& table_id, master::ListCDCStreamsResponsePB* resp) {
-  return LoggedWaitFor([this, table_id, resp]() -> Result<bool> {
+    const TableId& table_id, master::ListCDCStreamsResponsePB* resp, MiniCluster* source_cluster) {
+  return LoggedWaitFor([this, table_id, resp, source_cluster]() -> Result<bool> {
     master::ListCDCStreamsRequestPB req;
     req.set_table_id(table_id);
     resp->Clear();
 
-    auto leader_mini_master = producer_cluster()->GetLeaderMiniMaster();
+    auto* cluster = source_cluster ? source_cluster : producer_cluster();
+    auto leader_mini_master = cluster->GetLeaderMiniMaster();
     if (!leader_mini_master.ok()) {
       return false;
     }
@@ -823,9 +824,10 @@ Status XClusterTestBase::WaitForReplicationDrain(
     }
   }
 
+  auto* cluster = source_client == consumer_client() ? consumer_cluster() : producer_cluster();
   auto master_proxy = std::make_shared<master::MasterReplicationProxy>(
       &source_client->proxy_cache(),
-      VERIFY_RESULT(producer_cluster()->GetLeaderMiniMaster())->bound_rpc_addr());
+      VERIFY_RESULT(cluster->GetLeaderMiniMaster())->bound_rpc_addr());
 
   master::WaitForReplicationDrainRequestPB req;
   master::WaitForReplicationDrainResponsePB resp;
@@ -834,7 +836,7 @@ Status XClusterTestBase::WaitForReplicationDrain(
 
   for (const auto& table_id : producer_table_ids) {
     master::ListCDCStreamsResponsePB list_resp;
-    RETURN_NOT_OK(GetCDCStreamForTable(table_id, &list_resp));
+    RETURN_NOT_OK(GetCDCStreamForTable(table_id, &list_resp, cluster));
     SCHECK_EQ(
         list_resp.streams_size(), 1, IllegalState,
         Format(
