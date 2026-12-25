@@ -160,4 +160,43 @@ public class TestPgSubscriptionApplyBatchLookups extends BasePgSubscriptionApply
                  scalar(subConn, "SELECT v FROM t WHERE id = 2"));
     assertEquals("apply errors", 0L, applyErrorCount());
   }
+
+  /**
+   * A domain whose CHECK fails unless it runs as the tables' owner.  With run_as_owner = false
+   * apply decodes a change as the table owner, but a window decodes the changes after the one
+   * being applied before any handler has switched user.  So a window decodes no column of dv's
+   * domain, which is not part of its key, and does not read dk, whose key is of the domain.
+   */
+  @Test
+  public void testWindowDecodesNoDomainAsTheSubscriptionOwner() throws Exception {
+    exec(pubConn, "CREATE TABLE dv (id INT PRIMARY KEY, v INT)");
+    exec(pubConn, "CREATE TABLE dk (id INT PRIMARY KEY, v INT)");
+    exec(subConn, "CREATE ROLE regress_dom_owner");
+    exec(subConn, "CREATE FUNCTION owner_check(INT) RETURNS BOOLEAN LANGUAGE plpgsql AS $$ "
+                  + "BEGIN IF current_user <> 'regress_dom_owner' THEN "
+                  + "RAISE EXCEPTION 'owner_check ran as %', current_user; END IF; "
+                  + "RETURN true; END $$");
+    exec(subConn, "CREATE DOMAIN owned_int AS INT CHECK (public.owner_check(VALUE))");
+    exec(subConn, "CREATE TABLE dv (id INT PRIMARY KEY, v owned_int)");
+    exec(subConn, "CREATE TABLE dk (id owned_int PRIMARY KEY, v INT)");
+    for (Connection conn : new Connection[] {pubConn, subConn}) {
+      exec(conn, "ALTER TABLE dv REPLICA IDENTITY DEFAULT");
+      exec(conn, "ALTER TABLE dk REPLICA IDENTITY DEFAULT");
+    }
+    exec(subConn, "ALTER TABLE dv OWNER TO regress_dom_owner");
+    exec(subConn, "ALTER TABLE dk OWNER TO regress_dom_owner");
+    createGate();
+    createPubSub("dv", "dk", "gate");
+    // So that the transaction below is buffered, which windows need.
+    warmUp(2);
+
+    // A window opens at each change after a table's first in the transaction.
+    execOnPublisher("BEGIN; INSERT INTO dv VALUES (1, 1), (2, 2); "
+                    + "INSERT INTO dk VALUES (1, 1), (2, 2); "
+                    + "UPDATE dv SET v = 3 WHERE id = 1; UPDATE dk SET v = 3 WHERE id = 1; "
+                    + "DELETE FROM dv WHERE id = 2; DELETE FROM dk WHERE id = 2; COMMIT");
+    waitForSubscriberValue("SELECT (SELECT string_agg(id || ':' || v, ',') FROM dv) || '/' "
+                           + "|| (SELECT string_agg(id || ':' || v, ',') FROM dk)", "1:3/1:3");
+    assertEquals("apply errors", 0L, applyErrorCount());
+  }
 }
