@@ -51,7 +51,8 @@ sub create_sub_pub_w_errors
 		qq[
 	BEGIN;
 	CREATE TABLE $table_name(a int primary key);
-	-- YB: the row goes in after CREATE SUBSCRIPTION, and no sequence.
+	INSERT INTO $table_name VALUES (1);
+	-- YB: no sequence; see the top.
 	COMMIT;
 	]);
 
@@ -73,15 +74,9 @@ sub create_sub_pub_w_errors
 	# subscriber.
 	my $sub_name = $table_name . '_sub';
 	$node_subscriber->safe_psql($db,
-		# YB: CREATE SUBSCRIPTION refuses a table that holds rows, so the row
-		# is inserted after it and before the workers start.  The tablesync
-		# worker then fails on the same rule instead of on the unique
-		# constraint.
-		qq(CREATE SUBSCRIPTION $sub_name CONNECTION '$publisher_connstr' PUBLICATION $pub_name WITH (enabled = false))
+		# YB: no sequence publication.
+		qq(CREATE SUBSCRIPTION $sub_name CONNECTION '$publisher_connstr' PUBLICATION $pub_name)
 	);
-	# YB: the row that makes the copy fail; see above.
-	$node_subscriber->safe_psql($db, qq(INSERT INTO $table_name VALUES (1)));
-	$node_subscriber->safe_psql($db, qq(ALTER SUBSCRIPTION $sub_name ENABLE));
 
 	$node_publisher->wait_for_catchup($sub_name);
 
