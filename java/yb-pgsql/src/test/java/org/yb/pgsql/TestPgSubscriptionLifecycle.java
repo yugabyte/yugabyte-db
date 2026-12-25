@@ -20,6 +20,9 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -42,7 +45,9 @@ import org.yb.util.BuildTypeUtil;
  * Validates:
  *  - Launcher detects new/dropped subscriptions
  *  - Tablesync with copy_data up to SYNCDONE, and its retry after a failed
- *    initial copy (reusing the origin the failed attempt committed)
+ *    initial copy, which rolled back (reusing the origin the failed attempt
+ *    committed)
+ *  - Tablesync slots named after the universe
  *  - Tables added with copy_data = false start READY
  *
  * These tests observe worker PIDs, table sync states, and replication slot
@@ -380,6 +385,61 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
     }
   }
 
+  // ---------------------------------------------------------------------------
+  //  Helpers: a copy that fails on its last row
+  // ---------------------------------------------------------------------------
+
+  private static final int COPY_ROWS = 100;
+  private static final int COPY_BATCH_ROWS = 10;
+
+  /**
+   * Creates each table on the publisher with COPY_ROWS rows, the last with val
+   * 'bad', and sets yb_default_copy_from_rows_per_transaction in subDb to
+   * COPY_BATCH_ROWS, which a COPY there would commit in batches.  A subscriber
+   * table that rejects 'bad' then fails its copy on the last row.
+   * Range-sharded, so the copy reads the rows in id order.
+   */
+  private void createFailingCopySource(String subDb, String... tables)
+      throws Exception {
+    try (Statement pub = pubConn.createStatement();
+         Statement sub = subConn.createStatement()) {
+      sub.execute("ALTER DATABASE " + subDb
+                  + " SET yb_default_copy_from_rows_per_transaction = "
+                  + COPY_BATCH_ROWS);
+      for (String t : tables) {
+        pub.execute("CREATE TABLE " + t
+                    + " (id INT, val TEXT, PRIMARY KEY (id ASC))");
+        pub.execute("ALTER TABLE " + t + " REPLICA IDENTITY FULL");
+        pub.execute("INSERT INTO " + t + " SELECT g, 'v' || g "
+                    + "FROM generate_series(1, " + (COPY_ROWS - 1) + ") g");
+        pub.execute("INSERT INTO " + t + " VALUES (" + COPY_ROWS + ", 'bad')");
+      }
+    }
+  }
+
+  private void fixBadRows(String... tables) throws Exception {
+    try (Statement pub = pubConn.createStatement()) {
+      for (String t : tables) {
+        pub.execute("UPDATE " + t + " SET val = 'v' || id WHERE val = 'bad'");
+      }
+    }
+  }
+
+  private void assertCopiedOnce(String table) throws Exception {
+    try (Statement stmt = subConn.createStatement();
+         ResultSet rs = stmt.executeQuery(
+             "SELECT count(*), count(DISTINCT id), "
+             + "count(*) FILTER (WHERE val = 'v' || id) FROM " + table)) {
+      assertTrue(rs.next());
+      assertEquals(table + ": each row must be copied once", COPY_ROWS,
+                   rs.getInt(1));
+      assertEquals(table + ": every row must be copied", COPY_ROWS,
+                   rs.getInt(2));
+      assertEquals(table + ": every row must have its fixed value", COPY_ROWS,
+                   rs.getInt(3));
+    }
+  }
+
   // ===================================================================
   //  Tests
   // ===================================================================
@@ -589,45 +649,61 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
    * its replication origin before copying, so the retry must find and reuse
    * that origin, or every attempt fails with "replication origin already
    * exists" and the table never syncs.
+   *
+   * The copy runs in one transaction, whatever
+   * yb_default_copy_from_rows_per_transaction says, so a failed attempt
+   * leaves no rows behind.  The retry then copies into an empty table: each
+   * row lands once, with or without a primary key, and the indexes match.
+   *
+   * While the sync retries, its slot is on the publisher, named after the
+   * universe rather than the node.
    */
   @Test
   public void testTableSyncRetriesAfterCopyFailure() throws Exception {
-    createPublishedTable("t", stmt ->
-        stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT)"));
-    try (Statement pub = pubConn.createStatement()) {
-      pub.execute("INSERT INTO t VALUES (1, 'x'), (2, 'y')");
-    }
-    // Make the initial COPY hit a duplicate key, so the tablesync worker errors
-    // out after having created its origin.
+    createFailingCopySource(SUB_DB, "t", "t_nopk");
     try (Statement sub = subConn.createStatement()) {
-      sub.execute("INSERT INTO t VALUES (1, 'conflict')");
+      sub.execute("CREATE TABLE t (id INT PRIMARY KEY, "
+                  + "val TEXT CHECK (val <> 'bad'))");
+      sub.execute("CREATE TABLE t_nopk (id INT, val TEXT CHECK (val <> 'bad'))");
+      sub.execute("CREATE UNIQUE INDEX t_val ON t (val)");
+      sub.execute("CREATE INDEX t_nopk_val ON t_nopk (val)");
     }
-    createPublication("t");
+    createPublication("t", "t_nopk");
     createSubscription(true /* copyData */);
 
     waitForWorkerPid(SUB_NAME);
-
-    // The copy fails and rolls back, so only the pre-existing row is present.
-    TestUtils.waitFor(() -> syncErrorCount(SUB_NAME) >= 1,
+    // At least one table has failed twice, the second time after the first
+    // attempt rolled back.
+    TestUtils.waitFor(() -> syncErrorCount(SUB_NAME) >= 3,
                       LIFECYCLE_TIMEOUT_MS, POLL_INTERVAL_MS);
-    try (Statement stmt = subConn.createStatement();
-         ResultSet rs = stmt.executeQuery("SELECT count(*) FROM t")) {
-      assertTrue(rs.next());
-      assertEquals("copy must not have succeeded while the conflict exists",
-                   1, rs.getInt(1));
-    }
+    assertEquals("a failed copy of t must leave no rows", 0, rowCount("t"));
+    assertEquals("a failed copy of t_nopk must leave no rows", 0,
+                 rowCount("t_nopk"));
 
-    // Remove the conflict; a retry must now get all the way through.
+    String expectedSlot = expectedTablesyncSlotName(subConn, SUB_NAME, "t_nopk");
+    String prefix = tablesyncSlotPrefix(subConn, SUB_NAME, "t_nopk");
+    // Each attempt drops the slot of the one before and creates its own.
+    final List<List<String>> slots = new ArrayList<>();
+    TestUtils.waitFor(() -> {
+      slots.clear();
+      slots.add(slotsWithPrefix(pubConn, prefix));
+      return !slots.get(0).isEmpty();
+    }, LIFECYCLE_TIMEOUT_MS, POLL_INTERVAL_MS);
+    assertEquals("the tablesync slot must be named after the universe",
+                 Collections.singletonList(expectedSlot), slots.get(0));
+
+    // Fix the row at the source; a retry must now get all the way through.
+    fixBadRows("t", "t_nopk");
+
+    waitForAllTablesReady(SUB_NAME);
+    assertCopiedOnce("t");
+    assertCopiedOnce("t_nopk");
     try (Statement sub = subConn.createStatement()) {
-      sub.execute("DELETE FROM t WHERE id = 1");
+      sub.execute("SELECT yb_index_check('t_val'::regclass::oid)");
+      sub.execute("SELECT yb_index_check('t_nopk_val'::regclass::oid)");
     }
-
-    waitForTableState(SUB_NAME, "t", 's');
-    try (Statement stmt = subConn.createStatement();
-         ResultSet rs = stmt.executeQuery("SELECT count(*) FROM t")) {
-      assertTrue(rs.next());
-      assertEquals("initial copy should complete on retry", 2, rs.getInt(1));
-    }
+    assertEquals("the tablesync slots must be dropped", 0,
+                 slotsWithPrefix(pubConn, prefix).size());
   }
 
   /**
