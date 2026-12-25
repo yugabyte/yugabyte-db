@@ -30,6 +30,7 @@ extern uint64 YbHashJumbleState(YbJumbleState *jstate);
 /* Plan jumbling routines */
 extern void YbJumbleRangeTableList(YbJumbleState *jstate, List *rtable);
 extern void YbJumbleList(YbJumbleState *jstate, List *list, bool symmetric);
+extern char *YbCopyNameForNode(void *node, const char *name);
 
 
 #endif							/* YB_JUMBLEFUNCS_H */

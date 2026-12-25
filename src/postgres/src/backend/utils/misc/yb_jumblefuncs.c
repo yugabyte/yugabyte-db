@@ -31,6 +31,7 @@
 #include "parser/parsetree.h"
 #include "parser/scansup.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 #include "utils/syscache.h"
 #include "utils/yb_jumblefuncs.h"
 
@@ -4500,7 +4501,7 @@ _jumbleHash(YbJumbleState *jstate, Node *node)
 
 		if (skewTableName == NULL)
 		{
-			skewTableName = get_rel_name(expr->skewTable);
+			skewTableName = YbCopyNameForNode(expr, get_rel_name(expr->skewTable));
 			expr->ybSkewTableName = skewTableName;
 		}
 
@@ -5949,6 +5950,19 @@ _jumbleRangeTblEntry_eref(YbJumbleState *jstate,
 }
 
 /*
+ * Copy a name to be cached on a node into the node's own memory context.  The
+ * node can belong to a cached plan, which outlives CurrentMemoryContext.
+ */
+char *
+YbCopyNameForNode(void *node, const char *name)
+{
+	if (name == NULL)
+		return NULL;
+
+	return MemoryContextStrdup(GetMemoryChunkContext(node), name);
+}
+
+/*
  * Jumble the entries in the range table to map RT indexes to relations
  *
  * This ensures jumbled RT indexes (e.g. in a Scan or Modify node), are
@@ -5981,7 +5995,7 @@ YbJumbleRangeTableList(YbJumbleState *jstate, List *rtable)
 
 						if (relName == NULL)
 						{
-							relName = get_rel_name(rte->relid);
+							relName = YbCopyNameForNode(rte, get_rel_name(rte->relid));
 							rte->ybScannedObjectName = relName;
 						}
 
@@ -5996,7 +6010,7 @@ YbJumbleRangeTableList(YbJumbleState *jstate, List *rtable)
 						{
 							Oid			schemaOid = get_rel_namespace(rte->relid);
 
-							schemaName = get_namespace_name(schemaOid);
+							schemaName = YbCopyNameForNode(rte, get_namespace_name(schemaOid));
 							rte->ybSchemaName = schemaName;
 						}
 
@@ -6020,7 +6034,7 @@ YbJumbleRangeTableList(YbJumbleState *jstate, List *rtable)
 
 						if (relName == NULL && OidIsValid(rte->relid))
 						{
-							relName = get_rel_name(rte->relid);
+							relName = YbCopyNameForNode(rte, get_rel_name(rte->relid));
 							rte->ybScannedObjectName = relName;
 						}
 
