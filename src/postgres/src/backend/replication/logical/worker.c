@@ -5981,8 +5981,15 @@ start_apply(XLogRecPtr origin_startpos)
 			YBResetOperationsBuffering();
 		}
 
-		/* YB: does not return. */
-		if (yb_batch_xacts > 0)
+		/*
+		 * YB: does not return.  A buffered transaction applied alone runs at
+		 * REPEATABLE READ as a batch does, so a local write to a row it writes
+		 * fails it where upstream's READ COMMITTED apply would not; it is
+		 * retried as a batch is, unbuffered first.
+		 */
+		if (yb_batch_xacts > 0 ||
+			(yb_apply_buffered &&
+			 geterrcode() == ERRCODE_T_R_SERIALIZATION_FAILURE))
 			yb_exit_for_unbuffered_retry();
 
 		if (MySubscription->disableonerr)
@@ -7064,8 +7071,10 @@ yb_stop_apply_buffering(void)
 }
 
 /*
- * YB: an ERROR in a batch, caught by start_apply.  Neither the error context
- * nor disable_on_error can go by it, so drop it and exit; see yb_batch_cap.
+ * YB: an ERROR caught by start_apply in a batch, which neither the error
+ * context nor disable_on_error can go by, or a buffered transaction's
+ * serialization failure, which upstream would not raise.  Drop it and exit;
+ * see yb_batch_cap.
  */
 static void
 yb_exit_for_unbuffered_retry(void)
@@ -7083,7 +7092,7 @@ yb_exit_for_unbuffered_retry(void)
 			(errmsg("logical replication worker for subscription \"%s\" will apply the transactions after %X/%08X again, in batches from one transaction",
 					MySubscription->name,
 					LSN_FORMAT_ARGS(replorigin_session_get_progress(false))),
-			 errdetail("The batched attempt failed: %s", edata->message)));
+			 errdetail("The buffered attempt failed: %s", edata->message)));
 
 	proc_exit(1);
 }

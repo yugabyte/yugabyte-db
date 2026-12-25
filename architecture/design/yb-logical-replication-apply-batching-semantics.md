@@ -113,8 +113,10 @@ depends on where its transaction falls after a restart.
 A local commit to a row after the read point fails the apply transaction's write to it ("could
 not serialize access due to concurrent update"), where upstream's write lands after the local
 one. That includes a local write to a subscriber-only column the publisher never sends, so the
-conflict is per row, not per column. The worker restarts and applies the transaction again at a
-new read point.
+conflict is per row, not per column. The worker restarts and applies the transaction again,
+unbuffered, at a new read point. The failure is not counted in `apply_error_count` and
+`disable_on_error` does not act on it, also for a transaction committed on its own (234,
+`max_txns = 1`), since upstream would have raised no error.
 In a batch the whole batch rolls back and is retried in growing batches from one transaction;
 in 234 (`max_txns = 20`, 5 s `wal_retrieve_retry_interval`) each such conflict delayed apply by
 about 10 s. While a batch is open its provisional writes hold its rows: a local writer to one
