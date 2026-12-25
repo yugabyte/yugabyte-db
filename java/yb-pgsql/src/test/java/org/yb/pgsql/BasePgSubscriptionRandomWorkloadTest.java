@@ -39,9 +39,10 @@ import org.yb.util.BuildTypeUtil;
  * a transaction applied twice leaves a duplicate there rather than failing on a key.
  *
  * Reproducing a run: the seed is logged as "random workload seed"; set YB_SUB_TXN_SEED to it.
- * Each session draws from its own generator (seed + session), so its statements repeat exactly;
- * with more than one session their interleaving, and so which transactions conflict and roll
- * back, does not.  YB_SUB_TXN_SESSIONS=1 makes a run fully repeatable.
+ * Each session draws from its own generator (seed + session), and draws each transaction whole
+ * before running it, so a session draws the same transactions whatever conflicts cut short.
+ * With more than one session their interleaving, and so which transactions conflict and roll
+ * back, does not repeat.  YB_SUB_TXN_SESSIONS=1 makes a run fully repeatable.
  */
 public abstract class BasePgSubscriptionRandomWorkloadTest
     extends BasePgSubscriptionTxnConsistencyTest {
@@ -208,20 +209,30 @@ public abstract class BasePgSubscriptionRandomWorkloadTest
     }
 
     private void runOneTransaction(Connection conn) throws Exception {
+      // Drawn whole before any of it runs, so a conflict that cuts the transaction short leaves
+      // the generator where a full run would.
       int size = rnd.nextInt(20) == 0 ? 100 + rnd.nextInt(200) : 1 + rnd.nextInt(12);
       boolean abort = rnd.nextInt(10) == 0;
+      List<Step> steps = new ArrayList<>();
+      int savepoints = 0;
+      for (int op = 0; op < size; op++) {
+        int r = rnd.nextInt(100);
+        if (r < 6) {
+          steps.add(plain("SAVEPOINT sp" + (++savepoints)));
+        } else if (r < 9 && savepoints > 0) {
+          // Rolling back to sp<k> destroys every later savepoint.
+          savepoints = 1 + rnd.nextInt(savepoints);
+          steps.add(plain("ROLLBACK TO SAVEPOINT sp" + savepoints));
+        } else {
+          steps.add(nextStatement());
+        }
+      }
       try (Statement stmt = conn.createStatement()) {
-        int savepoints = 0;
-        for (int op = 0; op < size; op++) {
-          int r = rnd.nextInt(100);
-          if (r < 6) {
-            stmt.execute("SAVEPOINT sp" + (++savepoints));
-          } else if (r < 9 && savepoints > 0) {
-            // Rolling back to sp<k> destroys every later savepoint.
-            savepoints = 1 + rnd.nextInt(savepoints);
-            stmt.execute("ROLLBACK TO SAVEPOINT sp" + savepoints);
+        for (Step step : steps) {
+          if (step.guarded) {
+            runGuarded(stmt, step.sql);
           } else {
-            runOneStatement(stmt);
+            stmt.execute(step.sql);
           }
         }
         if (abort) {
@@ -235,9 +246,8 @@ public abstract class BasePgSubscriptionRandomWorkloadTest
         committed.incrementAndGet();
       } catch (SQLException e) {
         // Another session got there first: a write conflict, a deadlock, or a unique or foreign
-        // key the other session's commit made us violate.  The transaction is lost; the
-        // generator moves on, so the statement stream stays the same.  Anything else is a bug in
-        // the workload or the server, and fails the test.
+        // key the other session's commit made us violate.  The transaction is lost.  Anything
+        // else is a bug in the workload or the server, and fails the test.
         conn.rollback();
         if (!CONFLICT_STATES.contains(e.getSQLState())) {
           throw e;
@@ -248,10 +258,10 @@ public abstract class BasePgSubscriptionRandomWorkloadTest
 
     /**
      * One random statement.  Statements that may hit a key another statement of this
-     * transaction already took run inside their own savepoint, so that the transaction survives
-     * them, as an application's would.
+     * transaction already took are guarded: they run inside their own savepoint, so that the
+     * transaction survives them, as an application's would.
      */
-    private void runOneStatement(Statement stmt) throws SQLException {
+    private Step nextStatement() {
       int id = 1 + rnd.nextInt(RA_KEYS);
       int k1 = 1 + rnd.nextInt(RB_KEYS);
       String k2 = RB_K2[rnd.nextInt(RB_K2.length)];
@@ -259,80 +269,60 @@ public abstract class BasePgSubscriptionRandomWorkloadTest
       int x = rnd.nextInt(1000) - 100;
       switch (rnd.nextInt(22)) {
         case 0:
-          guarded(stmt, "INSERT INTO ra VALUES (" + id + ", " + x + ", 'b" + (x % 11) + "', "
-                        + nullOr(id + 1000) + ", 0)");
-          break;
+          return guarded("INSERT INTO ra VALUES (" + id + ", " + x + ", 'b" + (x % 11) + "', "
+                         + nullOr(id + 1000) + ", 0)");
         case 1:
-          stmt.execute("INSERT INTO ra VALUES (" + id + ", " + x + ", 'u', NULL, 0) "
+          return plain("INSERT INTO ra VALUES (" + id + ", " + x + ", 'u', NULL, 0) "
                        + "ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a, n = ra.n + 1");
-          break;
         case 2:
         case 3:
-          stmt.execute("UPDATE ra SET a = " + x + ", n = n + 1 WHERE id = " + id);
-          break;
+          return plain("UPDATE ra SET a = " + x + ", n = n + 1 WHERE id = " + id);
         case 4:
-          stmt.execute("UPDATE ra SET b = " + (rnd.nextBoolean() ? "NULL" : "'b" + x + "'")
+          return plain("UPDATE ra SET b = " + (rnd.nextBoolean() ? "NULL" : "'b" + x + "'")
                        + " WHERE id = " + id);
-          break;
         case 5:
-          guarded(stmt, "UPDATE ra SET u = " + nullOr(rnd.nextInt(RA_KEYS * 2)) + " WHERE id = "
-                        + id);
-          break;
+          return guarded("UPDATE ra SET u = " + nullOr(rnd.nextInt(RA_KEYS * 2)) + " WHERE id = "
+                         + id);
         case 6:
-          guarded(stmt, "UPDATE ra SET id = " + (1 + rnd.nextInt(RA_KEYS)) + " WHERE id = " + id);
-          break;
+          return guarded("UPDATE ra SET id = " + (1 + rnd.nextInt(RA_KEYS)) + " WHERE id = " + id);
         case 7:
-          stmt.execute("DELETE FROM ra WHERE id = " + id);
-          break;
+          return plain("DELETE FROM ra WHERE id = " + id);
         case 8:
-          stmt.execute("UPDATE ra SET n = n + 1, a = a + 1 WHERE id BETWEEN " + id + " AND "
+          return plain("UPDATE ra SET n = n + 1, a = a + 1 WHERE id BETWEEN " + id + " AND "
                        + (id + rnd.nextInt(20)));
-          break;
         case 9:
-          guarded(stmt, "INSERT INTO rb VALUES (" + k1 + ", '" + k2 + "', " + x + ", "
-                        + nullOr("'w" + rnd.nextInt(400) + "'") + ")");
-          break;
+          return guarded("INSERT INTO rb VALUES (" + k1 + ", '" + k2 + "', " + x + ", "
+                         + nullOr("'w" + rnd.nextInt(400) + "'") + ")");
         case 10:
-          stmt.execute("INSERT INTO rb VALUES (" + k1 + ", '" + k2 + "', " + x + ", NULL) "
+          return plain("INSERT INTO rb VALUES (" + k1 + ", '" + k2 + "', " + x + ", NULL) "
                        + "ON CONFLICT (k1, k2) DO UPDATE SET v = rb.v + EXCLUDED.v");
-          break;
         case 11:
         case 12:
-          stmt.execute("UPDATE rb SET v = " + x + " WHERE k1 = " + k1 + " AND k2 = '" + k2 + "'");
-          break;
+          return plain("UPDATE rb SET v = " + x + " WHERE k1 = " + k1 + " AND k2 = '" + k2 + "'");
         case 13:
-          guarded(stmt, "UPDATE rb SET w = " + nullOr("'w" + rnd.nextInt(400) + "'")
-                        + " WHERE k1 = " + k1);
-          break;
+          return guarded("UPDATE rb SET w = " + nullOr("'w" + rnd.nextInt(400) + "'")
+                         + " WHERE k1 = " + k1);
         case 14:
-          guarded(stmt, "UPDATE rb SET k2 = '" + RB_K2[rnd.nextInt(RB_K2.length)] + "' WHERE k1 = "
-                        + k1 + " AND k2 = '" + k2 + "'");
-          break;
+          return guarded("UPDATE rb SET k2 = '" + RB_K2[rnd.nextInt(RB_K2.length)] + "' WHERE k1 = "
+                         + k1 + " AND k2 = '" + k2 + "'");
         case 15:
-          stmt.execute("DELETE FROM rb WHERE k1 = " + k1 + (rnd.nextBoolean() ? "" : " AND k2 = '"
+          return plain("DELETE FROM rb WHERE k1 = " + k1 + (rnd.nextBoolean() ? "" : " AND k2 = '"
                        + k2 + "'"));
-          break;
         case 16:
-          guarded(stmt, "INSERT INTO rc VALUES (" + cid + ", " + id + ", 'p" + x + "')");
-          break;
+          return guarded("INSERT INTO rc VALUES (" + cid + ", " + id + ", 'p" + x + "')");
         case 17:
-          stmt.execute("UPDATE rc SET payload = payload || '.' WHERE id = " + cid);
-          break;
+          return plain("UPDATE rc SET payload = payload || '.' WHERE id = " + cid);
         case 18:
-          guarded(stmt, "UPDATE rc SET ra_id = " + id + " WHERE id = " + cid);
-          break;
+          return guarded("UPDATE rc SET ra_id = " + id + " WHERE id = " + cid);
         case 19:
-          stmt.execute("DELETE FROM rc WHERE id BETWEEN " + cid + " AND " + (cid + 3));
-          break;
+          return plain("DELETE FROM rc WHERE id BETWEEN " + cid + " AND " + (cid + 3));
         case 20:
           // Delete and re-insert the same key in one go.
-          guarded(stmt, "WITH d AS (DELETE FROM ra WHERE id = " + id + " RETURNING id) "
-                        + "INSERT INTO ra SELECT " + id + ", " + x + ", 'again', NULL, 0 "
-                        + "WHERE EXISTS (SELECT 1 FROM d)");
-          break;
+          return guarded("WITH d AS (DELETE FROM ra WHERE id = " + id + " RETURNING id) "
+                         + "INSERT INTO ra SELECT " + id + ", " + x + ", 'again', NULL, 0 "
+                         + "WHERE EXISTS (SELECT 1 FROM d)");
         default:
-          stmt.execute("UPDATE ra SET a = -a WHERE a BETWEEN " + x + " AND " + (x + 5));
-          break;
+          return plain("UPDATE ra SET a = -a WHERE a BETWEEN " + x + " AND " + (x + 5));
       }
     }
 
@@ -341,7 +331,7 @@ public abstract class BasePgSubscriptionRandomWorkloadTest
     }
 
     /** Runs sql in a savepoint; a unique or foreign key violation rolls back only that. */
-    private void guarded(Statement stmt, String sql) throws SQLException {
+    private void runGuarded(Statement stmt, String sql) throws SQLException {
       stmt.execute("SAVEPOINT g");
       try {
         stmt.execute(sql);
@@ -354,5 +344,24 @@ public abstract class BasePgSubscriptionRandomWorkloadTest
         stmt.execute("ROLLBACK TO SAVEPOINT g");
       }
     }
+  }
+
+  /** A statement of a transaction drawn ahead; guarded ones run in their own savepoint. */
+  private static class Step {
+    final String sql;
+    final boolean guarded;
+
+    Step(String sql, boolean guarded) {
+      this.sql = sql;
+      this.guarded = guarded;
+    }
+  }
+
+  private static Step plain(String sql) {
+    return new Step(sql, false);
+  }
+
+  private static Step guarded(String sql) {
+    return new Step(sql, true);
   }
 }
