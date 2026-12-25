@@ -415,7 +415,7 @@ TEST_F(DocDBRocksDBUtilTest, BloomFilterOptionsWithoutScanChoices) {
   ASSERT_EQ(make(with_value, RangeKey({1, 2}), RangeKey({1, 2}, true), false),
             Expect(BloomFilterMode::kFixed, kAll, Cut({1, 2})));
   ASSERT_EQ(make(with_value, RangeKey({1}), RangeKey({2}, true), false),
-            Expect(BloomFilterMode::kInactive, kAll));
+            Expect(BloomFilterMode::kInactive, BloomFilterPolicyGroup::kUpToV3));
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_prefix_columns_bloom_filter) = false;
 }
 

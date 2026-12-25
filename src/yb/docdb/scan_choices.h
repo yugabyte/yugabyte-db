@@ -21,7 +21,6 @@
 #include "yb/docdb/doc_ql_scanspec.h"
 #include "yb/dockv/value.h"
 #include "yb/docdb/docdb_fwd.h"
-#include "yb/docdb/docdb_rocksdb_util.h"
 #include "yb/dockv/value_type.h"
 
 #include "yb/dockv/dockv_fwd.h"

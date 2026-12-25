@@ -207,9 +207,9 @@ class IntentAwareIterator final {
   Result<DocHybridTime> FindOldestRecord(Slice key_without_ht, HybridTime min_hybrid_time);
 
   // See rocksdb::Iterator::UpdateFilterKey().
-  void UpdateFilterKey(const UserKeyForFilter& key_for_filter, Slice seek_key = Slice());
+  void UpdateFilterKey(const UserKeyForFilter& key_for_filter, Slice seek_key);
   // See BoundedRocksDbIterator::UpdateFilterKey().
-  void UpdateFilterKey(const UserKeyForUpToV3Filter& key_for_filter, Slice seek_key = Slice());
+  void UpdateFilterKey(const UserKeyForUpToV3Filter& key_for_filter, Slice seek_key);
 
   void DebugDump();
 

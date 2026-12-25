@@ -97,9 +97,10 @@ bool ChecksAllFilters(const rocksdb::ReadOptions& read_options);
 
 class BloomFilterOptions {
  public:
-  static BloomFilterOptions Inactive(
-      BloomFilterPolicyGroups policy_groups = BloomFilterPolicyGroup::kUpToV3) {
-    return BloomFilterOptions(BloomFilterMode::kInactive, Slice(), policy_groups);
+  // The iterator doesn't check any bloom filters, so policy_groups() is not used.
+  static BloomFilterOptions Inactive() {
+    return BloomFilterOptions(
+        BloomFilterMode::kInactive, Slice(), BloomFilterPolicyGroup::kUpToV3);
   }
 
   // up_front_key should be the same for all rows the read can return, because SST files it excludes
@@ -157,9 +158,9 @@ class BloomFilterOptions {
   BloomFilterPolicyGroups policy_groups_;
 };
 
-// It is only allowed to use bloom filters on scans within the same hashed components of the key,
-// because BloomFilterAwareIterator relies on it and ignores SST file completely if there are no
-// keys with the same hashed components as key specified for seek operation.
+// If bloom_filter is not inactive, the iterator ignores an SST file completely if its bloom filter
+// excludes the user key for bloom filter. See ReadOptions::user_key_for_filter for which keys are
+// allowed, and UserKeyForFilter for how to get a key that is safe for all bloom filters.
 // Note: bloom_filter should be specified explicitly to avoid using it incorrectly by default.
 // Set `cache_restart_block_keys` to kTrue to allow underlying block iterator to cache block
 // entries per restart block. This could be useful for a backward scan, but should not be used for

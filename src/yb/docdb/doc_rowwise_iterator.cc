@@ -602,7 +602,7 @@ void DocRowwiseIterator::Refresh(SeekFilter seek_filter) {
 void DocRowwiseIterator::UpdateFilterKey(const UserKeyForFilter& key_for_filter) {
   DCHECK(!scan_choices_ || scan_choices_->BloomFilterOptions().mode() != BloomFilterMode::kInactive)
       << "Mode: " << scan_choices_->BloomFilterOptions().mode();
-  db_iter_->UpdateFilterKey(key_for_filter);
+  db_iter_->UpdateFilterKey(key_for_filter, /* seek_key= */ Slice());
 }
 
 void DocRowwiseIterator::Seek(Slice key) {

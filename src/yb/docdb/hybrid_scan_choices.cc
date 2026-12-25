@@ -409,9 +409,17 @@ Status HybridScanChoices::Init(
             FLAGS_enable_scan_choices_variable_bloom_filter && is_forward_scan_ &&
             BloomFilterAllowed(num_bloom_filter_components_, scan_options_)),
         bloom_filter_policy_groups));
-    return Status::OK();
+  } else {
+    RETURN_NOT_OK(InitBloomFilter(doc_read_context.schema(), bloom_filter_policy_groups));
   }
-  return InitBloomFilter(doc_read_context.schema(), bloom_filter_policy_groups);
+  VLOG_WITH_FUNC(3)
+      << "lower: " << DocKey::DebugSliceToString(lower_doc_key_)
+      << ", upper: " << DocKey::DebugSliceToString(upper_doc_key_)
+      << ", scan options: " << AsString(scan_options_)
+      << ", bloom filter: " << bloom_filter_options_.mode()
+      << ", schema_num_keys: " << schema_num_keys_ << ", scan_options: " << scan_options_.size()
+      << ", prefix_length: " << prefix_length_;
+  return Status::OK();
 }
 
 Status HybridScanChoices::InitBloomFilter(
@@ -438,13 +446,6 @@ Status HybridScanChoices::InitBloomFilter(
       schema, lower_doc_key_.AsSlice(), shared,
       AllowVariableBloomFilter(can_use_variable_mode && bloom_filter_key_columns_ > shared),
       bloom_filter_policy_groups));
-  VLOG_WITH_FUNC(3)
-      << "lower: " << DocKey::DebugSliceToString(lower_doc_key_)
-      << ", upper: " << DocKey::DebugSliceToString(upper_doc_key_)
-      << ", scan options: " << AsString(scan_options_)
-      << ", bloom filter: " << bloom_filter_options_.mode()
-      << ", schema_num_keys: " << schema_num_keys_ << ", scan_options: " << scan_options_.size()
-      << ", prefix_length: " << prefix_length_;
   return Status::OK();
 }
 

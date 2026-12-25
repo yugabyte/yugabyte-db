@@ -1267,7 +1267,7 @@ Result<BloomFilterOptions> BloomFilterOptions::Make(
     if (allow_variable) {
       return BloomFilterOptions::Variable(policy_groups, /* up_front_key= */ UserKeyForFilter());
     }
-    return BloomFilterOptions::Inactive(policy_groups);
+    return BloomFilterOptions::Inactive();
   }
   return MakeForSharedColumns(
       doc_read_context.schema(), lower,
@@ -1291,7 +1291,7 @@ Result<BloomFilterOptions> BloomFilterOptions::MakeForSharedColumns(
   if (allow_variable) {
     return BloomFilterOptions::Variable(policy_groups, /* up_front_key= */ UserKeyForFilter());
   }
-  return BloomFilterOptions::Inactive(policy_groups);
+  return BloomFilterOptions::Inactive();
 }
 
 } // namespace docdb

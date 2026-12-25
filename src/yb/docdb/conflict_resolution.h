@@ -19,7 +19,6 @@
 #include "yb/common/entity_ids_types.h"
 
 #include "yb/docdb/docdb_fwd.h"
-#include "yb/docdb/docdb_rocksdb_util.h"
 #include "yb/docdb/doc_operation.h"
 #include "yb/dockv/intent.h"
 #include "yb/docdb/wait_queue.h"
