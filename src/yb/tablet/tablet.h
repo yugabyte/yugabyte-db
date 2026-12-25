@@ -502,6 +502,9 @@ class Tablet : public AbstractTablet,
 
   docdb::ApplyTransactionState ApplyIntents(const TransactionApplyData& data) override;
 
+  docdb::ApplyResumeStatesPtr ResumeStatesFromStorages(
+      const docdb::StorageSet& storages, const SubtxnSet& aborted) override;
+
   Status RemoveIntents(
       const RemoveIntentsData& data, RemoveReason reason, const TransactionId& id) override;
 

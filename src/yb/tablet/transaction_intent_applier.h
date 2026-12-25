@@ -40,6 +40,12 @@ class TransactionIntentApplier {
       const LWTransactionMetadataPB& metadata_update) = 0;
 
   virtual docdb::ApplyTransactionState ApplyIntents(const TransactionApplyData& data) = 0;
+
+  // Converts a set of storages, positional in the current vector index list, to resume states that
+  // apply each of them from the beginning of the transaction.
+  virtual docdb::ApplyResumeStatesPtr ResumeStatesFromStorages(
+      const docdb::StorageSet& storages, const SubtxnSet& aborted) = 0;
+
   virtual Status RemoveIntents(
       const RemoveIntentsData& data, RemoveReason reason,
       const TransactionId& transaction_id) = 0;

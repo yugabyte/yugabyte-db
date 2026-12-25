@@ -818,14 +818,11 @@ ApplyIntentsContext::ApplyIntentsContext(
     ConsensusFrontiers& frontiers,
     rocksdb::DB* intents_db,
     DocVectorIndexesPtr vector_indexes,
-    const docdb::StorageSet& apply_to_storages,
+    const StorageSet& apply_to_storages,
+    const ApplyResumeStates* resume_states,
     TableType table_type,
     ApplyIntentsContextCompleteListener complete_listener)
-      // TODO(vector_index): Add support for large transactions. Their later chunks are applied by
-      // ApplyIntentsTask, which carries apply_to_storages across vector index list changes, which
-      // StorageSet does not support yet; see the TODO in docdb::StorageSet. That requires
-      // reworking TransactionApplyData::apply_to_storages. Applies resumed after a restart do not
-      // keep it, they use StorageSet::All().
+      // TODO(vector_index): Apply large transactions in batches also with vector indexes.
     : IntentsWriterContextBase(transaction_id, IgnoreMaxApplyLimit(vector_indexes != nullptr),
           intents_db, key_bounds, file_filter_ht),
       FrontierSchemaVersionUpdater(schema_packing_provider, frontiers),
@@ -844,11 +841,53 @@ ApplyIntentsContext::ApplyIntentsContext(
       apply_to_storages_(apply_to_storages),
       complete_listener_(std::move(complete_listener)),
       intents_db_(intents_db) {
-
+  if (resume_states) {
+    InitResumedStorages(*resume_states, vector_indexes.get());
+  }
   if (ShouldMaintainVectorIndexes(table_type)) {
     vector_indexes_updater_.emplace(
-        std::move(vector_indexes), schema_packing_provider, frontiers_, apply_to_storages,
+        std::move(vector_indexes), schema_packing_provider, frontiers_, apply_to_storages_,
         chunk_holds_);
+  }
+}
+
+void ApplyIntentsContext::InitResumedStorages(
+    const ApplyResumeStates& resume_states, const DocVectorIndexes* vector_indexes) {
+  DCHECK_ONLY_NOTNULL(apply_state_);
+  const auto num_vector_indexes = vector_indexes ? vector_indexes->size() : 0;
+  apply_to_storages_ = StorageSet();
+  apply_to_storages_.Resize(num_vector_indexes);
+  const Slice batch_start = apply_state_->key;
+  // The first batch starts at ApplyResumeStates::StartState. So when a storage starts before
+  // batch_start, the previous batches applied the entries in between to it.
+  auto add = [this, batch_start](const std::string& start, size_t storage_bit) {
+    if (Slice(start) <= batch_start) {
+      apply_to_storages_.RawSet(storage_bit);
+    } else {
+      storage_starts_.emplace_back(start, storage_bit);
+    }
+  };
+  if (resume_states.regular) {
+    add(resume_states.regular->key, StorageSet::kRegularDBBit);
+  }
+  for (size_t i = 0; i != num_vector_indexes; ++i) {
+    auto it = resume_states.vector_indexes.find((*vector_indexes)[i]->table_id());
+    if (it != resume_states.vector_indexes.end()) {
+      add(it->second.key, StorageSet::VectorIndexBit(i));
+    }
+  }
+  // Latest start first, so DoStartStorages pops them from the back.
+  std::sort(storage_starts_.begin(), storage_starts_.end(), std::greater<>());
+}
+
+void ApplyIntentsContext::DoStartStorages(Slice key) {
+  while (!storage_starts_.empty() && key >= Slice(storage_starts_.back().first)) {
+    const auto& [start, storage_bit] = storage_starts_.back();
+    LOG_IF(DFATAL, key != Slice(start))
+        << "Storage " << storage_bit << " starts from wrong key: " << key.ToDebugHexString()
+        << ", expected: " << Slice(start).ToDebugHexString() << ", txn: " << transaction_id();
+    apply_to_storages_.RawSet(storage_bit);
+    storage_starts_.pop_back();
   }
 }
 
@@ -861,6 +900,11 @@ void ApplyIntentsContext::WriteApplied() {
 Result<bool> ApplyIntentsContext::StoreApplyState(
     const Slice& key, rocksdb::DirectWriteHandler& handler) {
   SetApplyState(key, write_id_, aborted_);
+  // The RegularDB starts later, or is not applied at all. It keeps its apply state record, if any.
+  if (!ApplyToRegularDB()) {
+    return true;
+  }
+
   ApplyTransactionStatePB pb;
   ApplyStateWithCommitInfo {
     .state = apply_state(),
@@ -886,7 +930,8 @@ Result<bool> ApplyIntentsContext::StoreApplyState(
 }
 
 void ApplyIntentsContext::Start(const std::optional<Slice>& first_key) {
-  if (!apply_state_) {
+  // Starting from the beginning of the transaction, there could be no metadata record.
+  if (!apply_state_ || apply_state_->key == TransactionApplyStartKey(transaction_id())) {
     return;
   }
   // This sanity check is invalid for remove case, because .SST file could be deleted.
@@ -899,6 +944,7 @@ void ApplyIntentsContext::Start(const std::optional<Slice>& first_key) {
 
 Result<bool> ApplyIntentsContext::Entry(
     const Slice& key, const Slice& value, bool metadata, rocksdb::DirectWriteHandler& handler) {
+  StartStorages(key);
   // Value of reverse index is a key of original intent record, so seek it and check match.
   if (metadata || !IsWithinBounds(key_bounds_, value)) {
     return false;
@@ -1012,7 +1058,13 @@ Result<bool> ApplyIntentsContext::Entry(
 Status ApplyIntentsContext::Complete(
     rocksdb::DirectWriteHandler& handler, bool transaction_finished) {
   if (transaction_finished) {
-    if (apply_state_) {
+    LOG_IF(DFATAL, !storage_starts_.empty())
+        << "Apply finished before storages started: "
+        << AsString(storage_starts_, [](const auto& start) {
+             return Format("$0: $1", start.second, Slice(start.first).ToDebugHexString());
+           })
+        << ", txn: " << transaction_id();
+    if (apply_state_ && ApplyToRegularDB()) {
       char tombstone_value_type = ValueEntryTypeAsChar::kTombstone;
       std::array<Slice, 1> value_parts = {{Slice(&tombstone_value_type, 1)}};
       PutApplyState(transaction_id().AsSlice(), commit_ht_, write_id_, value_parts, handler);
@@ -1641,7 +1693,7 @@ Status DumpIntentsContext::Complete(rocksdb::DirectWriteHandler& handler,
 
 VectorIndexesUpdater::VectorIndexesUpdater(
     DocVectorIndexesPtr indexes, SchemaPackingProvider& schema_packing_provider,
-    ConsensusFrontiers& frontiers, const StorageSet& apply_to_storages,
+    ConsensusFrontiers& frontiers, std::reference_wrapper<const StorageSet> apply_to_storages,
     vector_index::VectorLSMChunkHolds& chunk_holds, bool xcluster_target)
     : indexes_(std::move(indexes)), schema_packing_provider_(schema_packing_provider),
       frontiers_(frontiers),

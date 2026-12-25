@@ -1161,8 +1161,8 @@ class TabletBootstrap {
   // hybrid time is compared, not the write one: on an xCluster target the latter is the source's,
   // and a write applied after the index was added can be below the index hybrid time (GH#34697).
   //
-  // TODO(vector_index): The vector index bits are positions in the current vector index list,
-  // so the result must be consumed before the list changes. See the TODO in docdb::StorageSet.
+  // The vector index bits are positions in the current vector index list, so the result must be
+  // consumed before the list changes, see docdb::StorageSet.
   static docdb::StorageSet ComputeApplyToStorages(
       int64_t index, HybridTime hybrid_time, const DocDbPersistentState& persistent_state) {
     docdb::StorageSet apply_to_storages;
