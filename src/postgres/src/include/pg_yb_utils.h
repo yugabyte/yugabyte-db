@@ -742,11 +742,12 @@ extern int	yb_subscription_takeover_probe_interval_ms;
  * yb_default_copy_from_rows_per_transaction rows, rather than in one
  * transaction.  A failed copy then leaves its committed batches, and its retry
  * empties the table first, so copy_data requires an empty table that nothing
- * else replicates into.  The worker reads it when it starts a copy, so a sync
- * that started in one mode and is retried in the other is unsafe: a fast-path
- * retry empties a table the first attempt did not check was empty, and a
- * one-transaction retry copies on top of committed batches.  Change it only
- * while no table is syncing.
+ * else replicates into.  The retry also removes rows that anyone else wrote
+ * into the table while the copy ran.  The worker reads it when it starts a
+ * copy, so a sync that started in one mode and is retried in the other is
+ * unsafe: a fast-path retry empties a table the first attempt did not check
+ * was empty, and a one-transaction retry copies on top of committed batches.
+ * Change it only while no table is syncing.
  */
 extern bool yb_tablesync_fast_path;
 

@@ -5330,7 +5330,7 @@
 
 { name => 'yb_tablesync_fast_path', type => 'bool', context => 'PGC_SUSET', group => 'REPLICATION_SUBSCRIBERS',
   short_desc => 'Enables the tablesync fast path, which copies the initial data of a subscribed table in batches of yb_default_copy_from_rows_per_transaction rows, rather than in one transaction.',
-  long_desc => 'A retry of a failed copy then empties the table first, so copying data requires an empty table that no other subscription replicates into. Change it only while no table is syncing.',
+  long_desc => 'A retry of a failed copy then empties the table first, so copying data requires an empty table that nothing else replicates into. Rows that anyone else writes into the table while its copy runs are removed too if the copy is retried. Change it only while no table is syncing.',
   flags => 'GUC_NOT_IN_SAMPLE',
   variable => 'yb_tablesync_fast_path',
   boot_val => 'false',
