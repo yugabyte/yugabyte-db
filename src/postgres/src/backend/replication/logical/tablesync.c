@@ -1843,7 +1843,8 @@ YbExitNoApplyWorker(void)
  * promoted.  It comes from the master rather than this node's tserver, which
  * stores it only once a heartbeat delivers it, so that all nodes agree on
  * whether there is one.  It never changes once set, so it is fetched once per
- * process.
+ * process.  A malformed UUID is an error rather than NULL, which would make a
+ * DDL backend use an empty suffix and miss the slot a worker created.
  */
 static const char *
 yb_universe_uuid_hex(void)
@@ -1858,17 +1859,19 @@ yb_universe_uuid_hex(void)
 		const char *c;
 
 		HandleYBStatus(YBCGetUniverseUuid(&uuid));
+		if (uuid[0] == '\0')
+			return NULL;
 		for (c = uuid; *c; c++)
 		{
 			if (*c == '-')
 				continue;
-			if (len == sizeof(buf) - 1 ||
+			if (len == 2 * UUID_LEN ||
 				!((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'f')))
-				return NULL;
+				break;
 			buf[len++] = *c;
 		}
-		if (len != 2 * UUID_LEN)
-			return NULL;
+		if (*c != '\0' || len != 2 * UUID_LEN)
+			elog(ERROR, "malformed universe UUID \"%s\"", uuid);
 		buf[len] = '\0';
 		strlcpy(hex, buf, sizeof(hex));
 	}
