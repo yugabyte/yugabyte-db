@@ -509,6 +509,36 @@ static XLogRecPtr remote_final_lsn = InvalidXLogRecPtr;
 static bool yb_apply_buffered = false;
 static bool yb_apply_buffering_on = false;
 
+/*
+ * YB: batches.  A batch is a run of buffered remote transactions applied in
+ * one local transaction and committed once, with the last one's position.  It
+ * only holds what had already been received: it is closed when nothing more is
+ * queued, and at the other close points in yb_batch_takes_xact,
+ * yb_batch_add_xact and yb_batch_before_message.  yb_batch_xacts counts the
+ * remote transactions that have ended in the open local transaction; while it
+ * is not zero a transaction is open although in_remote_transaction is false,
+ * and none of those remote transactions may be confirmed to the publisher.
+ *
+ * An error in a batch cannot be reported against the remote transaction that
+ * caused it, so the worker exits (yb_exit_for_unbuffered_retry) and its
+ * successor applies the same transactions again.  That needs no stored state:
+ * every worker applies its first transaction unbuffered, where a real
+ * conflict fails with upstream's context, and its batches start at one remote
+ * transaction and double up to the limit (yb_batch_cap), so a failed batch
+ * fails again in one at most half its size, until the failing transaction is
+ * applied alone.
+ */
+static int	yb_batch_cap = 1;
+static bool yb_apply_first_xact_done = false;
+static int	yb_batch_xacts = 0;
+static TimestampTz yb_batch_start = 0;
+static TimestampTz yb_batch_first_commit = 0;
+static uint64_t yb_batch_catalog_version = 0;
+static LogicalRepCommitData yb_batch_last_commit;
+
+/* YB: whether the open remote transaction has run a replication step. */
+static bool yb_remote_xact_stepped = false;
+
 /* fields valid only when processing streamed transaction */
 static bool in_streamed_transaction = false;
 
@@ -663,8 +693,15 @@ static void on_exit_clear_xact_state(int code, Datum arg);
  */
 #define YB_SUBSCRIPTION_LOCK_ATTEMPTS 3
 
+static bool yb_can_buffer_xact(void);
 static void yb_start_buffered_xact(void);
 static void yb_stop_apply_buffering(void);
+static void yb_exit_for_unbuffered_retry(void);
+static void yb_after_local_commit(bool skipped);
+static bool yb_batch_takes_xact(LogicalRepBeginData *begin_data);
+static bool yb_batch_add_xact(LogicalRepCommitData *commit_data);
+static void yb_close_batch(void);
+static void yb_batch_before_message(LogicalRepMsgType action);
 static void yb_apply_worker_onexit(int code, Datum arg);
 static void yb_acquire_subscription_lock(void);
 static void yb_check_slot_lsn_type(const char *slotname);
@@ -776,6 +813,7 @@ begin_replication_step(void)
 			yb_start_buffered_xact();
 		maybe_reread_subscription();
 	}
+	yb_remote_xact_stepped = true;	/* YB */
 
 	PushActiveSnapshot(GetTransactionSnapshot());
 
@@ -1290,6 +1328,11 @@ apply_handle_begin(StringInfo s)
 	Assert(!TransactionIdIsValid(stream_xid));
 
 	logicalrep_read_begin(s, &begin_data);
+
+	/* YB: before anything below is set for the new transaction. */
+	if (yb_batch_xacts > 0 && !yb_batch_takes_xact(&begin_data))
+		yb_close_batch();
+
 	set_apply_error_context_xact(begin_data.xid, begin_data.final_lsn);
 
 	remote_final_lsn = begin_data.final_lsn;
@@ -1299,9 +1342,8 @@ apply_handle_begin(StringInfo s)
 
 	maybe_start_skipping_changes(begin_data.final_lsn);
 
-	/* YB */
-	yb_apply_buffered = IsYugaByteEnabled() &&
-		yb_subscription_apply_buffer_writes;
+	yb_apply_buffered = yb_can_buffer_xact();	/* YB */
+	yb_remote_xact_stepped = false; /* YB */
 
 	in_remote_transaction = true;
 
@@ -1333,7 +1375,8 @@ apply_handle_commit(StringInfo s)
 	 * Process any tables that are being synchronized in parallel, as well as
 	 * any newly added tables or sequences.
 	 */
-	ProcessSyncingRelations(commit_data.end_lsn);
+	if (yb_batch_xacts == 0)	/* YB: yb_close_batch does it for a batch */
+		ProcessSyncingRelations(commit_data.end_lsn);
 
 	pgstat_report_activity(STATE_IDLE, NULL);
 	reset_apply_error_context_info();
@@ -2599,6 +2642,8 @@ apply_handle_stream_commit(StringInfo s)
 static void
 apply_handle_commit_internal(LogicalRepCommitData *commit_data)
 {
+	bool		yb_skipped = is_skipping_changes();
+
 	if (is_skipping_changes())
 	{
 		stop_skipping_changes();
@@ -2609,6 +2654,15 @@ apply_handle_commit_internal(LogicalRepCommitData *commit_data)
 		 */
 		if (!IsTransactionState())
 			StartTransactionCommand();
+	}
+
+	/* YB: leave the local transaction open for the next remote one. */
+	if (IsTransactionState() && yb_apply_buffered &&
+		yb_batch_add_xact(commit_data))
+	{
+		yb_apply_buffered = false;
+		in_remote_transaction = false;
+		return;
 	}
 
 	if (IsTransactionState())
@@ -2636,6 +2690,9 @@ apply_handle_commit_internal(LogicalRepCommitData *commit_data)
 			EndTransactionBlock(false);
 			CommitTransactionCommand();
 		}
+
+		if (IsYugaByteEnabled())
+			yb_after_local_commit(yb_skipped);
 
 		pgstat_report_stat(false);
 
@@ -3944,6 +4001,9 @@ apply_dispatch(StringInfo s)
 	saved_command = apply_error_callback_arg.command;
 	apply_error_callback_arg.command = action;
 
+	if (IsYugaByteEnabled())
+		yb_batch_before_message(action);
+
 	switch (action)
 	{
 		case LOGICAL_REP_MSG_BEGIN:
@@ -4270,6 +4330,11 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 						if (last_received < end_lsn)
 							last_received = end_lsn;
 
+						/* YB: a reply confirms only what is committed. */
+						if (reply_requested && yb_batch_xacts > 0 &&
+							!in_remote_transaction)
+							yb_close_batch();
+
 						send_feedback(last_received, reply_requested, false);
 
 						maybe_advance_nonremovable_xid(&rdt_data, false);
@@ -4304,6 +4369,10 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 				len = walrcv_receive(LogRepWorkerWalRcvConn, &buf, &fd);
 			}
 		}
+
+		/* YB: nothing more is queued, so nothing more can join the batch. */
+		if (yb_batch_xacts > 0 && !in_remote_transaction)
+			yb_close_batch();
 
 		/* confirm all writes so far */
 		send_feedback(last_received, false, false);
@@ -4493,7 +4562,8 @@ send_feedback(XLogRecPtr recvpos, bool force, bool requestReply)
 	 * received position already names a commit not yet applied, and the
 	 * virtual WAL takes a confirmed flush of C as acknowledging every
 	 * transaction that commits at or before C.  Report only what committed
-	 * here.
+	 * here.  Nor while a batch is open: the remote transactions that ended in
+	 * it are not committed here either.
 	 *
 	 * TODO: PG acknowledges only commits below the confirmed flush.  Once the
 	 * virtual WAL client does the same on HYBRID_TIME slots
@@ -4505,8 +4575,11 @@ send_feedback(XLogRecPtr recvpos, bool force, bool requestReply)
 		/*
 		 * No outstanding transactions to flush, we can report the latest received
 		 * position. This is important for synchronous replication.
+		 *
+		 * YB: nor while a batch is open: the remote transactions that ended
+		 * in it are not committed here.
 		 */
-		if (!have_pending_txes)
+		if (!have_pending_txes && yb_batch_xacts == 0)
 			flushpos = writepos = recvpos;
 	}							/* YB */
 
@@ -5837,6 +5910,10 @@ start_apply(XLogRecPtr origin_startpos)
 			YBResetOperationsBuffering();
 		}
 
+		/* YB: does not return. */
+		if (yb_batch_xacts > 0)
+			yb_exit_for_unbuffered_retry();
+
 		if (MySubscription->disableonerr)
 			DisableSubscriptionAndExit();
 		else
@@ -6870,6 +6947,17 @@ yb_send_drain_feedback(XLogRecPtr last_received,
 }
 
 /*
+ * YB: whether the remote transaction now beginning is applied with buffered
+ * writes: not the worker's first; see yb_batch_cap.
+ */
+static bool
+yb_can_buffer_xact(void)
+{
+	return IsYugaByteEnabled() && yb_subscription_apply_buffer_writes &&
+		yb_apply_first_xact_done;
+}
+
+/*
  * YB: turn buffering on in the local transaction just started, before it reads
  * anything.  Taking a new read point flushes the buffer and waits, and READ
  * COMMITTED takes one per change, so a buffered transaction runs at REPEATABLE
@@ -6884,6 +6972,11 @@ yb_start_buffered_xact(void)
 							 true, ERROR, false);
 	YBBeginOperationsBuffering();
 	yb_apply_buffering_on = true;
+
+	yb_batch_start = GetCurrentTimestamp();
+	/* Set from the remote BEGIN on YB. */
+	yb_batch_first_commit = replorigin_xact_state.origin_timestamp;
+	yb_batch_catalog_version = YbGetSharedCatalogVersion();
 }
 
 /* YB: send what is buffered and apply the rest of the transaction unbuffered. */
@@ -6894,5 +6987,190 @@ yb_stop_apply_buffering(void)
 	{
 		yb_apply_buffering_on = false;
 		YBEndOperationsBuffering();
+	}
+}
+
+/*
+ * YB: an ERROR in a batch, caught by start_apply.  Neither the error context
+ * nor disable_on_error can go by it, so drop it and exit; see yb_batch_cap.
+ */
+static void
+yb_exit_for_unbuffered_retry(void)
+{
+	ErrorData  *edata;
+
+	HOLD_INTERRUPTS();
+	MemoryContextSwitchTo(ApplyContext);
+	edata = CopyErrorData();
+	FlushErrorState();
+	AbortOutOfAnyTransaction();
+	RESUME_INTERRUPTS();
+
+	ereport(LOG,
+			(errmsg("logical replication worker for subscription \"%s\" will apply the transactions after %X/%08X again, in batches from one transaction",
+					MySubscription->name,
+					LSN_FORMAT_ARGS(replorigin_session_get_progress(false))),
+			 errdetail("The batched attempt failed: %s", edata->message)));
+
+	proc_exit(1);
+}
+
+/*
+ * YB: whether a remote transaction is within the batch's commit spread.  Each
+ * Perform is stamped with the commit time current when it is sent, and writes
+ * are not flushed at remote commits, so a write of one remote transaction can
+ * leave stamped with a later one's; the spread bounds by how much.
+ * yb_subscription_apply_batch_max_delay_ms does not: it is the batch's age on
+ * the subscriber, and in a backlog that can cover hours of source time.
+ */
+static bool
+yb_batch_commit_fits(LogicalRepBeginData *begin_data)
+{
+	return !TimestampDifferenceExceeds(yb_batch_first_commit,
+									   begin_data->committime,
+									   yb_subscription_apply_batch_max_commit_spread_ms);
+}
+
+/*
+ * YB: whether the remote transaction now beginning can join the open batch.
+ * Not one subskiplsn names, which is to be skipped on its own, and not after
+ * any catalog change: the batch's catalog caches are refreshed only when a
+ * local transaction starts.
+ */
+static bool
+yb_batch_takes_xact(LogicalRepBeginData *begin_data)
+{
+	return yb_subscription_apply_buffer_writes && MySubscriptionValid &&
+		begin_data->final_lsn != MySubscription->skiplsn &&
+		YbGetSharedCatalogVersion() == yb_batch_catalog_version &&
+		yb_batch_commit_fits(begin_data);
+}
+
+/* YB: the most remote transactions the open batch may hold. */
+static int
+yb_batch_max_txns(void)
+{
+	return Min(yb_batch_cap, yb_subscription_apply_batch_max_txns);
+}
+
+/*
+ * YB: a buffered remote transaction has ended with the local transaction still
+ * open.  Returns true if that transaction stays open for the next remote one,
+ * false if it is to be committed now, with this commit's position.
+ *
+ * A batch ends here at pending deferred trigger events, so they run at the
+ * commit of the remote transaction that queued them, as without batching.
+ * Nor is any batch formed while a table is being synchronized: a failed
+ * batch exits the worker (yb_exit_for_unbuffered_retry), and on exit the apply
+ * worker stops its tablesync workers (yb_apply_worker_onexit), which would
+ * empty and redo their copies.  The apply worker refreshes
+ * table_states_not_ready before it starts a tablesync worker, and none starts
+ * while a batch is open.
+ *
+ * Nothing is flushed here: the writes leave when pggate's buffer fills, at a
+ * second write to a buffered row (a waited flush, which keeps the order) or
+ * at the batch's commit.  A flush per remote transaction would stamp exact
+ * source times, but waited it costs a round trip per transaction, and an
+ * unwaited one overlapping the next transaction lost updates on a three-node
+ * subscriber, for a reason not yet found; do not add one without finding it.
+ */
+static bool
+yb_batch_add_xact(LogicalRepCommitData *commit_data)
+{
+	/*
+	 * Counted only once kept open, so that a failed commit of this one alone
+	 * is reported as an unbatched transaction.
+	 */
+	if (!yb_apply_buffering_on || am_tablesync_worker() ||
+		table_states_not_ready != NIL ||
+		YbAfterTriggerHasDeferredEvents() ||
+		yb_batch_xacts + 1 >= yb_batch_max_txns() ||
+		TimestampDifferenceExceeds(yb_batch_start, GetCurrentTimestamp(),
+								   yb_subscription_apply_batch_max_delay_ms))
+		return false;
+
+	yb_batch_last_commit = *commit_data;
+	yb_batch_xacts++;
+	return true;
+}
+
+/*
+ * YB: after a local commit of applied changes.  A skipped transaction proves
+ * nothing about conflicts, so it neither grows the batch limit nor counts as
+ * the worker's first, unbuffered, transaction.
+ */
+static void
+yb_after_local_commit(bool skipped)
+{
+	if (!skipped && yb_apply_first_xact_done)
+		yb_batch_cap = Min(Max(yb_batch_cap, 1) * 2,
+						   yb_subscription_apply_batch_max_txns);
+	if (!skipped)
+		yb_apply_first_xact_done = true;
+	yb_batch_xacts = 0;
+}
+
+/*
+ * YB: commit the open batch, as apply_handle_commit would have committed its
+ * last remote transaction.  Called between remote transactions, or in one that
+ * has not run a step yet, whose commit time is then put back.  The origin
+ * advances once, in this local commit (layer 3's pre-commit callback), so a
+ * crash leaves either the whole batch with its position or none of it.
+ */
+static void
+yb_close_batch(void)
+{
+	LogicalRepCommitData *commit_data = &yb_batch_last_commit;
+	TimestampTz saved_origin_timestamp = replorigin_xact_state.origin_timestamp;
+
+	Assert(IsTransactionState());
+
+	clear_subscription_skip_lsn(commit_data->commit_lsn);
+	replorigin_xact_state.origin_lsn = commit_data->end_lsn;
+	replorigin_xact_state.origin_timestamp = commit_data->committime;
+	yb_stop_apply_buffering();
+
+	CommitTransactionCommand();
+	yb_after_local_commit(false);
+	pgstat_report_stat(false);
+	store_flush_position(commit_data->end_lsn, XactLastCommitEnd);
+
+	/* The open remote transaction's own commit does the rest. */
+	if (in_remote_transaction)
+		replorigin_xact_state.origin_timestamp = saved_origin_timestamp;
+	else
+		ProcessSyncingRelations(commit_data->end_lsn);
+
+	/* The caller goes on handling a message. */
+	MemoryContextSwitchTo(ApplyMessageContext);
+}
+
+/*
+ * YB: before apply_dispatch handles a message.  Only plain transactions are
+ * grouped.  Any other message, ORIGIN included, runs after the batch has
+ * committed, unless the open remote transaction already has changes in it;
+ * then that transaction's commit closes the batch, since the message ends its
+ * buffering (TRUNCATE) or is not batched.
+ */
+static void
+yb_batch_before_message(LogicalRepMsgType action)
+{
+	if (yb_batch_xacts == 0 || (in_remote_transaction && yb_remote_xact_stepped))
+		return;
+
+	switch (action)
+	{
+		case LOGICAL_REP_MSG_BEGIN:
+		case LOGICAL_REP_MSG_COMMIT:
+		case LOGICAL_REP_MSG_INSERT:
+		case LOGICAL_REP_MSG_UPDATE:
+		case LOGICAL_REP_MSG_DELETE:
+		case LOGICAL_REP_MSG_RELATION:
+		case LOGICAL_REP_MSG_TYPE:
+		case LOGICAL_REP_MSG_MESSAGE:
+			break;
+		default:
+			yb_close_batch();
+			break;
 	}
 }
