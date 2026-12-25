@@ -8,6 +8,8 @@ Flag new code that departs from the C++ rules in the [coding style guide](../../
 
 `CHECK` or `assert` on a fallible path is a crash: use `RETURN_NOT_OK`, `VERIFY_RESULT`, `RSTATUS_DCHECK`, or `SCHECK` (coding style: "Error checking macros"). An impossible state that is not worth crashing release builds for is `LOG(DFATAL)`. A `Status` that is computed and dropped, or an error path that logs and continues where it should return, is a finding.
 
+An encoded key or value, or any other binary data in a `std::string`, is printed with `AsDebugHexString`, `Slice::ToDebugHexString` or `Slice::ToDebugString` in log messages, `Status` messages and `ToString`. `AsString`, `Format` and `<<` print a `std::string` as raw bytes, also when it is nested in a pair, a collection or a struct printed with `YB_STRUCT_TO_STRING`. For a collection, pass `AsString` a transform that formats each element.
+
 ## Tests
 
 - No fixed sleeps as synchronization: `WaitFor` on the condition, or a sync point.
