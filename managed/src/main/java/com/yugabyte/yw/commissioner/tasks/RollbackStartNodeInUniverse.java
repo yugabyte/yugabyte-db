@@ -112,7 +112,9 @@ public class RollbackStartNodeInUniverse extends UniverseDefinitionTaskBase {
       createSetNodeStateTask(currentNode, NodeState.Stopping)
           .setSubTaskGroupType(SubTaskGroupType.StoppingNodeProcesses);
 
-      if (currentNode.dedicatedTo != ServerType.MASTER) {
+      // An imported universe can have master-only nodes without dedicatedNodes. The start brings up
+      // a tserver on those too.
+      if (!cluster.userIntent.dedicatedNodes || currentNode.dedicatedTo != ServerType.MASTER) {
         createDnsManipulationTask(
                 DnsManager.DnsCommandType.Edit,
                 false /* isForceDelete */,

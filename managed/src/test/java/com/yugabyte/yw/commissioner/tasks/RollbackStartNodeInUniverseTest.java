@@ -438,6 +438,20 @@ public class RollbackStartNodeInUniverseTest extends UniverseModifyBaseTest {
   }
 
   @Test
+  public void testRollbackStopsTserverOfImportedMasterOnlyNode() throws Exception {
+    stopNode(false /* masterMissing */);
+    // An import records what each node runs in dedicatedTo, also without dedicatedNodes.
+    JsonNode nodesBefore =
+        nodesByName(
+            Universe.saveDetails(
+                defaultUniverse.getUniverseUUID(),
+                u -> u.getNode(NODE_NAME).dedicatedTo = ServerType.MASTER));
+    TaskInfo rollback = rollBack(abortStartBefore(TaskType.UniverseUpdateSucceeded));
+    assertRolledBack(rollback, nodesBefore);
+    assertEquals(List.of("tserver"), stoppedProcesses(rollback));
+  }
+
+  @Test
   public void testDedicatedTserverRollbackLeavesMasterAlone() throws Exception {
     stopNode(true /* masterMissing */);
     JsonNode nodesBefore = nodesByName(dedicateNodes(ServerType.TSERVER));
