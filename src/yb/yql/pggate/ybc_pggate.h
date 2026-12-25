@@ -1006,6 +1006,9 @@ YbcStatus YBCNewGetLockStatusDataSRF(YbcPgFunction *handle);
 
 YbcStatus YBCGetTabletServerHosts(YbcServerDescriptor **tablet_servers, size_t* numservers);
 
+// The universe UUID as the master has it, or "" if it has none yet.
+YbcStatus YBCGetUniverseUuid(const char **universe_uuid);
+
 YbcStatus YBCGetIndexBackfillProgress(YbcPgOid* index_oids, YbcPgOid* database_oids,
                                       uint64_t* num_rows_read_from_table,
                                       double* num_rows_backfilled, int num_indexes);

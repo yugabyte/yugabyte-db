@@ -845,6 +845,9 @@ class YBClient {
 
   Result<TabletServersInfo> ListLiveTabletServers(bool primary_only = false);
 
+  // The universe UUID in the master's cluster config, or empty if it has none yet.
+  Result<std::string> GetUniverseUuid();
+
   // Sets local tserver and its proxy.
   void SetLocalTabletServer(
       const TabletServerId& ts_uuid,
