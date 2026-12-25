@@ -38,6 +38,7 @@ class DB;
 class DirectWriteHandler;
 class Env;
 class MemTable;
+class MemTableRepFactory;
 class InternalIterator;
 class InternalKeyComparator;
 class Iterator;
@@ -72,6 +73,7 @@ class MergeIteratorBuilderBase;
 using MergeIteratorBuilder = MergeIteratorBuilderBase<IteratorWrapper>;
 
 using CompactionContextPtr = std::unique_ptr<CompactionContext>;
+using MemTableRepFactoryPtr = std::shared_ptr<MemTableRepFactory>;
 
 class DirectWriteHandler;
 
