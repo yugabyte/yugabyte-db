@@ -1106,6 +1106,63 @@ templates:
 
         Affected nodes: {{ $labels.affected_node_names }}
 
+  NODE_MEMORY_AVAILABLE_LOW:
+    name: DB node available memory low
+    universeType: VM
+    description: Available memory on a DB node stays below threshold, so the kernel OOM killer
+      or earlyoom may soon kill DB processes
+    queryTemplate: min by (universe_uuid) (max by (universe_uuid, node_name)
+      (node_memory_MemAvailable_bytes{universe_uuid="__universeUuid__"})
+      / max by (universe_uuid, node_name)
+      (node_memory_MemTotal_bytes{universe_uuid="__universeUuid__"}) * 100) {{ query_condition }} {{ query_threshold }}
+    createForNewCustomer: true
+    defaultDurationSec: 120
+    # SEVERE stays above earlyoom's default kill threshold of 5% available memory.
+    defaultThresholdMap:
+      WARNING:
+        threshold: 15.0
+      SEVERE:
+        threshold: 7.0
+    targetType: UNIVERSE
+    defaultThresholdCondition: LESS_THAN
+    defaultThresholdUnit: PERCENT
+    thresholdMaxValue: 100.0
+    thresholdUnitName: '%'
+    labels:
+      affected_node_names: >-
+        {{ range $index, $element := query "(max by (universe_uuid, node_name)
+        (node_memory_MemAvailable_bytes{universe_uuid='{{ $labels.universe_uuid }}'})
+        / max by (universe_uuid, node_name)
+        (node_memory_MemTotal_bytes{universe_uuid='{{ $labels.universe_uuid }}'}) * 100)
+        {{ query_condition }} {{ query_threshold }}" }}{{if $index}},{{end}}{{
+        $element.Labels.node_name }}{{ end }}
+    # The master leader line is in the summary, not in a label: labels are the alert identity,
+    # and a leader change would restart the pending duration. Keep customMessage in sync with
+    # the summary; it replaces only the master leader query with a sample node.
+    testAlertSettings:
+      customMessage: >-
+        Available memory on DB node(s) of universe '{{ $labels.source_name }}' is below
+        {{ $labels.threshold }}%. Lowest value is {{ $value | printf "%.1f" }}%.
+
+        Affected nodes: {{ $labels.affected_node_names }}
+
+        Master leader among affected nodes: node1
+    annotations:
+      summary: >-
+        Available memory on DB node(s) of universe '{{ $labels.source_name }}' is below
+        {{ $labels.threshold }}%. Lowest value is {{ $value | printf "%.1f" }}%.
+
+        Affected nodes: {{ $labels.affected_node_names }}
+
+        Master leader among affected nodes: {{ range $index, $element := query "(max by (universe_uuid, node_name)
+        (node_memory_MemAvailable_bytes{universe_uuid='{{ $labels.universe_uuid }}'})
+        / max by (universe_uuid, node_name)
+        (node_memory_MemTotal_bytes{universe_uuid='{{ $labels.universe_uuid }}'}) * 100)
+        {{ query_condition }} {{ query_threshold }}
+        and on (universe_uuid, node_name) max by (universe_uuid, node_name)
+        (yb_node_is_master_leader{universe_uuid='{{ $labels.universe_uuid }}'}) == 1" }}{{
+        $element.Labels.node_name }}{{ else }}none{{ end }}
+
   NODE_CPU_USAGE:
     name: DB node CPU usage
     universeType: VM
