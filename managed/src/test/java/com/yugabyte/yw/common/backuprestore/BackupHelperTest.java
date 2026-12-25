@@ -1391,6 +1391,37 @@ public class BackupHelperTest extends FakeDBApplication {
     }
   }
 
+  @Test
+  public void testCreateRestoreTaskLeavesTheStorageCheckToTheTaskForV2() {
+    RestoreBackupParams params = new RestoreBackupParams();
+    params.backupStorageInfoList = new ArrayList<>();
+    params.setUniverseUUID(testUniverse.getUniverseUUID());
+    CustomerConfig testStorageConfig =
+        ModelFactory.createS3StorageConfig(testCustomer, "restore_storage_check");
+    params.storageConfigUUID = testStorageConfig.getConfigUUID();
+    when(mockConfigService.getOrBadRequest(
+            testCustomer.getUuid(), testStorageConfig.getConfigUUID()))
+        .thenReturn(testStorageConfig);
+    RestoreBackupParams.BackupStorageInfo storageInfo = new RestoreBackupParams.BackupStorageInfo();
+    storageInfo.keyspace = "foo";
+    storageInfo.storageLocation = "s3://bucket/foo";
+    params.backupStorageInfoList.add(storageInfo);
+    when(mockRuntimeConfGetter.getConfForScope(
+            eq(testUniverse), eq(UniverseConfKeys.ignoreRestoreErrors)))
+        .thenReturn(false);
+
+    // A v2 restore: its preflight subtask reads the storage, not the request.
+    params.validateStorageConfigInTask = true;
+    runCreateRestoreTaskSuccessTest(params);
+    verify(mockAWSUtil, never())
+        .validateStorageConfigOnDefaultLocationsList(any(), any(), anyBoolean());
+
+    // v1 still reads it in the request.
+    params.validateStorageConfigInTask = false;
+    runCreateRestoreTaskSuccessTest(params);
+    verify(mockAWSUtil).validateStorageConfigOnDefaultLocationsList(any(), any(), anyBoolean());
+  }
+
   private RestoreBackupParams runCreateRestoreTaskSuccessTest(RestoreBackupParams params) {
     when(mockRuntimeConfGetter.getConfForScope(
             eq(testUniverse), eq(UniverseConfKeys.skipConfigBasedPreflightValidation)))

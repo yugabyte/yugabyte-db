@@ -25,6 +25,7 @@ import io.ebean.annotation.EnumValue;
 import io.ebean.annotation.WhenCreated;
 import io.ebean.annotation.WhenModified;
 import io.swagger.annotations.ApiModel;
+import io.swagger.annotations.ApiModelProperty;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
@@ -130,6 +131,12 @@ public class Restore extends Model {
   @Column(unique = true)
   private UUID taskUUID;
 
+  // The backup restored, for a restore created through the v2 API; null for one created with the
+  // storage locations of a backup, as v1 restore is. Shown in v2 only.
+  @ApiModelProperty(hidden = true)
+  @Column
+  private UUID backupUUID;
+
   @Column(nullable = false)
   private boolean hidden = false;
 
@@ -173,6 +180,7 @@ public class Restore extends Model {
     restore.setUniverseUUID(taskDetails.getUniverseUUID());
     restore.setCustomerUUID(taskDetails.customerUUID);
     restore.setTaskUUID(taskUUID);
+    restore.setBackupUUID(taskDetails.sourceBackupUUID);
     String storageLocation = "";
     if (!CollectionUtils.isEmpty(taskDetails.backupStorageInfoList)) {
       storageLocation = taskDetails.backupStorageInfoList.get(0).storageLocation;
@@ -321,6 +329,12 @@ public class Restore extends Model {
     }
     if (!CollectionUtils.isEmpty(filter.getStorageConfigUUIDList())) {
       appendInClause(query, "storage_config_uuid", filter.getStorageConfigUUIDList());
+    }
+    if (!CollectionUtils.isEmpty(filter.getTaskUUIDList())) {
+      appendInClause(query, "task_uuid", filter.getTaskUUIDList());
+    }
+    if (!CollectionUtils.isEmpty(filter.getBackupUUIDList())) {
+      appendInClause(query, "backup_uuid", filter.getBackupUUIDList());
     }
     if (!CollectionUtils.isEmpty(filter.getRestoreUUIDList())) {
       appendInClause(query, "restore_uuid", filter.getRestoreUUIDList());

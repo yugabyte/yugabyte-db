@@ -2659,6 +2659,131 @@
         checkOnlyPermission: true
     x-yba-api-since: 2026.2.0.0
     x-yba-api-visibility: preview
+'/customers/{cUUID}/restores':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: createRestore
+    summary: Restore a backup
+    description: |
+      Restores a backup into a universe and returns the task that does it (resource_uuid is the
+      new restore's UUID). The restore takes the backup's storage locations, storage configuration
+      and backup type from the backup, which v1 restore takes from the request. The request checks
+      the spec, that the backup, the universe and the storage configuration exist, that the
+      configuration is ACTIVE and that the universe can take the restore; it doesn't read the
+      storage. The task locks the universe, checks that the restore wouldn't overwrite what the
+      universe has (as v1 restore; restore a keyspace under another name with target_keyspace)
+      and finds the backup's files, then creates the restore; until then getRestore answers 404
+      for resource_uuid. It then checks that YBA and the universe can read the files, and
+      restores. If the task fails before it creates the restore, none is left and the task's
+      state is the outcome; if it fails later, the restore is left Failed. Retry with the same
+      Idempotency-Key to get the task of a request whose response was lost.
+    tags:
+      - Backup and Restore
+    requestBody:
+      $ref: "../components/requestBodies/RestoreCreateReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: 'Invalid input, such as an items entry without its source_keyspace, a keyspace restored twice, or a new_owner or old_owner that isn''t a valid role name'
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no backup permission on the universe or no read permission on the customer'
+      '404':
+        description: 'error.code is BACKUP_NOT_FOUND when the customer has no backup with backup_uuid (as for getBackup), UNIVERSE_NOT_FOUND with no universe with universe_uuid, STORAGE_CONFIG_NOT_FOUND with no storage configuration with storage_config_uuid, and KMS_CONFIG_NOT_FOUND with no KMS configuration with kms_config_uuid; error.backup_uuid, error.universe_uuid, error.storage_config_uuid or error.kms_config_uuid names it'
+      '409':
+        description: 'error.code is UNIVERSE_LOCKED while a task holds the universe, and UPGRADE_IN_PROGRESS while its software upgrade isn''t finished (error.universe_uuid); STORAGE_CONFIG_NOT_ACTIVE when the storage configuration is being validated or deleted (error.storage_config_uuid)'
+      '422':
+        description: error.code is BACKUP_NOT_COMPLETED for a backup that isn't Completed (error.backup_state); BACKUP_TYPE_DISABLED when the universe has the YSQL or YCQL API of the backup off (error.universe_uuid); YBC_REQUIRED for a YB-Controller backup and a universe without it (error.universe_uuid); KEYSPACE_NOT_IN_BACKUP for an items entry the backup doesn't have (error.keyspace); SELECTIVE_RESTORE_UNSUPPORTED for tables of a backup that isn't a YCQL backup taken with YB-Controller (error.keyspace); POINT_IN_TIME_NOT_ENABLED for restore_to_point_in_time_millis and a backup taken without point_in_time_restore (error.backup_uuid); STORAGE_CONFIG_NOT_FOUND when the backup's storage configuration no longer exists and storage_config_uuid isn't given (error.storage_config_uuid); and STORAGE_CONFIG_TYPE_MISMATCH when storage_config_uuid is of another storage type than the backup's (error.storage_config_uuid)
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-accepted: true
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: restoreCreateSpec.getUniverseUuid().toString()
+      auditActionType: RestoreBackup
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: backup_restore
+        resourceLocation:
+          path: v2_universe_uuid
+          sourceType: request_body
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-idempotent: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/restores/{rUUID}':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: rUUID
+      in: path
+      description: Restore UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  get:
+    operationId: getRestore
+    summary: Get a restore
+    description: |
+      Returns a restore: the universe it restores into, the backup, and its state. A hidden restore
+      (an xCluster bootstrap restore) isn't returned, even though pageListRestores returns it with
+      show_hidden.
+    tags:
+      - Backup and Restore
+    responses:
+      '200':
+        $ref: "../components/responses/RestoreResp.yaml"
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no read permission on the customer'
+      '404':
+        description: 'The customer has no restore with this UUID, or the restore is hidden'
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
 '/customers/{cUUID}/restores/{rUUID}/keyspaces/page':
   parameters:
     - name: cUUID

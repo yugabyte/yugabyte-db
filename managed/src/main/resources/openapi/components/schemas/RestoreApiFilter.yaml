@@ -43,6 +43,20 @@ properties:
     items:
       type: string
       format: uuid
+  task_uuid_list:
+    description: Include the restores whose latest task is one of these. The resource_uuid createRestore returns finds a restore whatever task ran it.
+    type: array
+    items:
+      type: string
+      format: uuid
+    x-yba-api-since: 2026.2.0.0
+  backup_uuid_list:
+    description: 'Include the restores of these backups, created through this API.'
+    type: array
+    items:
+      type: string
+      format: uuid
+    x-yba-api-since: 2026.2.0.0
   only_show_deleted_source_universes:
     description: 'When true, include restores whose source universe has been deleted.'
     type: boolean

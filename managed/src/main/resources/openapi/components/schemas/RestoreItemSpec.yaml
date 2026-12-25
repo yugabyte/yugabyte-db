@@ -1,0 +1,35 @@
+title: RestoreItemSpec
+description: |
+  RestoreItemSpec
+
+  A keyspace (YCQL) or database (YSQL) of the backup to restore, optionally under another name, for
+  some of its tables (YCQL backups taken with YB-Controller), or with another owner. Part of
+  RestoreCreateSpec.
+type: object
+required:
+  - source_keyspace
+properties:
+  source_keyspace:
+    description: Name of the keyspace or database in the backup
+    type: string
+    minLength: 1
+  target_keyspace:
+    description: 'Name to restore it under. Omitted: source_keyspace.'
+    type: string
+    minLength: 1
+  tables:
+    description: 'Names of the tables to restore (YCQL). Empty or omitted: every table of the keyspace.'
+    type: array
+    items:
+      type: string
+      minLength: 1
+  new_owner:
+    description: 'Role to own the restored objects of old_owner instead (YSQL), as v1 restore''s newOwner: the restore rewrites the dump''s OWNER TO old_owner as OWNER TO new_owner.'
+    type: string
+    minLength: 1
+  old_owner:
+    description: 'Role whose objects new_owner takes over, as v1 restore''s oldOwner. Omitted: postgres, as in v1.'
+    type: string
+    minLength: 1
+x-yba-api-since: 2026.2.0.0
+x-yba-api-visibility: preview

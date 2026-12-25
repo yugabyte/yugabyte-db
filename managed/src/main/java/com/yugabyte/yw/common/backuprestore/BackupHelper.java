@@ -126,7 +126,7 @@ import play.libs.Json;
 @Slf4j
 @Singleton
 public class BackupHelper {
-  private static final String VALID_OWNER_REGEX = "^[\\pL_][\\pL\\pM_0-9]*$";
+  public static final String VALID_OWNER_REGEX = "^[\\pL_][\\pL\\pM_0-9]*$";
   private static final int maxRetryCount = 5;
   // Checks of the host's AWS credentials (yb.iam_credentials_check): one submitted while every
   // thread is busy is rejected right away, not run, and the config's own chain is kept.
@@ -417,7 +417,9 @@ public class BackupHelper {
         (CustomerConfigStorageData) customerConfig.getDataObject();
     applyCrossCloudFederationAudience(configData, universe);
 
-    if (!isSkipConfigBasedPreflightValidation(universe)) {
+    // A v2 restore leaves this outside call to its preflight subtask.
+    if (!taskParams.validateStorageConfigInTask
+        && !isSkipConfigBasedPreflightValidation(universe)) {
       storageUtilFactory
           .getStorageUtil(customerConfig.getName())
           .validateStorageConfigOnDefaultLocationsList(

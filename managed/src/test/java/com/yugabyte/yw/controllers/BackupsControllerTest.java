@@ -344,6 +344,24 @@ public class BackupsControllerTest extends FakeDBApplication {
   }
 
   @Test
+  public void testRestoreBackupYbIgnoresV2CreateParams() {
+    when(mockBackupHelper.createRestoreTask(any(), any())).thenReturn(fakeTaskUUID);
+    ObjectNode bodyJson = Json.newObject();
+    bodyJson.put("customerUUID", defaultCustomer.getUuid().toString());
+    bodyJson.put("universeUUID", defaultUniverse.getUniverseUUID().toString());
+    bodyJson.put("storageConfigUUID", customerConfig.getConfigUUID().toString());
+    // Only the v2 create may set these.
+    bodyJson.put("sourceBackupUUID", defaultBackup.getBackupUUID().toString());
+    bodyJson.put("validateStorageConfigInTask", true);
+    Result r = restoreBackupYb(bodyJson, null);
+    assertEquals(OK, r.status());
+    ArgumentCaptor<RestoreBackupParams> params = ArgumentCaptor.forClass(RestoreBackupParams.class);
+    verify(mockBackupHelper).createRestoreTask(any(), params.capture());
+    assertNull(params.getValue().sourceBackupUUID);
+    assertFalse(params.getValue().validateStorageConfigInTask);
+  }
+
+  @Test
   public void testCreateBackupYbIgnoresV2CreateParams() {
     when(mockBackupHelper.createBackupTask(any(), any())).thenReturn(fakeTaskUUID);
     ObjectNode bodyJson = Json.newObject();

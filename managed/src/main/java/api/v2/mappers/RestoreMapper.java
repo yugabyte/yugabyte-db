@@ -28,6 +28,8 @@ public interface RestoreMapper {
   @Mapping(target = "customerUuid", source = "customerUUID")
   @Mapping(target = "universeUuid", source = "universeUUID")
   @Mapping(target = "sourceUniverseUuid", source = "sourceUniverseUUID")
+  @Mapping(target = "taskUuid", source = "taskUUID")
+  @Mapping(target = "backupUuid", source = "backupUUID")
   @Mapping(target = "universeName", ignore = true)
   @Mapping(target = "isSourceUniversePresent", ignore = true)
   RestoreInfo toRestoreInfo(com.yugabyte.yw.models.Restore source);
