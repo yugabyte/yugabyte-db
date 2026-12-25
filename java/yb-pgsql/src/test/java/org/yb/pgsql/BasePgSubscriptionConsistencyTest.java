@@ -21,10 +21,12 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Assume;
 import org.junit.Before;
@@ -170,6 +172,19 @@ public abstract class BasePgSubscriptionConsistencyTest extends BasePgSubscripti
       pubConn = getConnectionBuilder().withDatabase(PUB_DB).connect();
     }
     subConn = getConnectionBuilder().withDatabase(SUB_DB).connect();
+  }
+
+  /** Each expected failure the test hit, with how often, so a log reader need not search. */
+  @After
+  public void reportExpectedFailures() {
+    if (expectedFailuresHit.isEmpty()) {
+      return;
+    }
+    Map<String, Integer> counts = new LinkedHashMap<>();
+    for (String reason : expectedFailuresHit) {
+      counts.merge(reason, 1, Integer::sum);
+    }
+    LOG.info("Expected failures hit by this test (reason=times): {}", counts);
   }
 
   @AfterClass
@@ -418,11 +433,6 @@ public abstract class BasePgSubscriptionConsistencyTest extends BasePgSubscripti
       return;
     }
     fail("Passes but is marked as an expected failure, so remove the mark: " + reason);
-  }
-
-  /** The expected failures this test hit so far. */
-  protected List<String> expectedFailuresHit() {
-    return expectedFailuresHit;
   }
 
   @FunctionalInterface
