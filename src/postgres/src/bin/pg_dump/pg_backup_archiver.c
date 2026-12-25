@@ -171,7 +171,7 @@ static void YbAddRestoreDependency(ArchiveHandle *AH, TocEntry *te,
 								   DumpId depid);
 static void ybApplyRestoreOptions(ArchiveHandle *AH);
 static void YbPreserveRestoredReltuples(ArchiveHandle *AH);
-static void YbSetParentTableLockDeps(ArchiveHandle *AH, TocEntry *te);
+static void YbSetTableLockDeps(ArchiveHandle *AH, TocEntry *te);
 
 /* YB variables */
 static bool IsYugabyteEnabled = true;
@@ -5516,13 +5516,15 @@ YbIsRelationPreDataItem(TocEntry *te)
 
 /*
  * Pre-data items that may run concurrently with each other in a parallel
- * restore: relations, and comments and security labels, which record their
- * object as a dependency.  Every other pre-data item runs alone.
+ * restore: relations, column defaults, comments and security labels.  Defaults
+ * record their table and the sequences they use as dependencies, and comments
+ * and labels record their object.  Every other pre-data item runs alone.
  */
 static bool
 YbIsParallelPreDataItem(TocEntry *te)
 {
 	return YbIsRelationPreDataItem(te) ||
+		strcmp(te->desc, "DEFAULT") == 0 ||
 		strcmp(te->desc, "COMMENT") == 0 ||
 		strcmp(te->desc, "SECURITY LABEL") == 0;
 }
@@ -5550,8 +5552,9 @@ YbDeferPreDataItem(ArchiveHandle *AH, TocEntry *te, YbPreDataOrder *order)
 
 	if (YbIsParallelPreDataItem(te))
 	{
-		if (strcmp(te->desc, "TABLE") == 0)
-			YbSetParentTableLockDeps(AH, te);
+		if (strcmp(te->desc, "TABLE") == 0 ||
+			strcmp(te->desc, "DEFAULT") == 0)
+			YbSetTableLockDeps(AH, te);
 
 		if (order->n_since_barrier >= order->alloc_since_barrier)
 		{
@@ -5592,16 +5595,20 @@ YbAddRestoreDependency(ArchiveHandle *AH, TocEntry *te, DumpId depid)
 }
 
 /*
- * CREATE TABLE ... INHERITS takes a self-conflicting ShareUpdateExclusiveLock
- * on each parent, and CREATE TABLE ... PARTITION OF takes AccessExclusiveLock
- * on the parent, in the order the statement lists them.  Record the tables
- * that te depends on as lock dependencies, so that has_lock_conflicts() keeps
- * two children of one parent from running at the same time: they would wait
- * for each other, and could deadlock if they list the parents in different
- * orders.
+ * Record the tables that te depends on as lock dependencies, so that
+ * has_lock_conflicts() does not run te together with another item that needs
+ * one of them.
+ *
+ * - TABLE: CREATE TABLE ... INHERITS takes a self-conflicting
+ *   ShareUpdateExclusiveLock on each parent, and CREATE TABLE ... PARTITION OF
+ *   takes AccessExclusiveLock on the parent, in the order the statement lists
+ *   them.  Two children of one parent would wait for each other, and could
+ *   deadlock if they list the parents in different orders.
+ * - DEFAULT: ALTER TABLE ... SET DEFAULT takes AccessExclusiveLock on its
+ *   table, view or foreign table.
  */
 static void
-YbSetParentTableLockDeps(ArchiveHandle *AH, TocEntry *te)
+YbSetTableLockDeps(ArchiveHandle *AH, TocEntry *te)
 {
 	DumpId	   *lockids;
 	int			nlockids = 0;
@@ -5614,8 +5621,14 @@ YbSetParentTableLockDeps(ArchiveHandle *AH, TocEntry *te)
 	{
 		DumpId		depid = te->dependencies[i];
 
-		if (depid <= AH->maxDumpId && AH->tocsByDumpId[depid] != NULL &&
-			strcmp(AH->tocsByDumpId[depid]->desc, "TABLE") == 0)
+		const char *desc;
+
+		if (depid > AH->maxDumpId || AH->tocsByDumpId[depid] == NULL)
+			continue;
+		desc = AH->tocsByDumpId[depid]->desc;
+		if (strcmp(desc, "TABLE") == 0 ||
+			(strcmp(te->desc, "DEFAULT") == 0 &&
+			 (strcmp(desc, "VIEW") == 0 || strcmp(desc, "FOREIGN TABLE") == 0)))
 			lockids[nlockids++] = depid;
 	}
 

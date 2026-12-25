@@ -17813,6 +17813,22 @@ dumpAttrDef(Archive *fout, const AttrDefInfo *adinfo)
 
 	tag = psprintf("%s %s", tbinfo->dobj.name, tbinfo->attnames[adnum - 1]);
 
+	/*
+	 * YB: make the default depend on the SEQUENCE OWNED BY entry of each owned
+	 * sequence it uses.  Both statements lock the table, so a parallel restore
+	 * would only make one worker wait for the other.  An owned sequence is
+	 * always dumped before the defaults that use it.
+	 */
+	for (int i = 0, n = adinfo->dobj.nDeps; i < n; i++)
+	{
+		DumpableObject *dep = findObjectByDumpId(adinfo->dobj.dependencies[i]);
+
+		if (dep && dep->objType == DO_TABLE &&
+			((TableInfo *) dep)->yb_owned_by_dump_id != 0)
+			addObjectDependency((DumpableObject *) &adinfo->dobj,
+								((TableInfo *) dep)->yb_owned_by_dump_id);
+	}
+
 	if (adinfo->dobj.dump & DUMP_COMPONENT_DEFINITION)
 		ArchiveEntry(fout, adinfo->dobj.catId, adinfo->dobj.dumpId,
 					 ARCHIVE_OPTS(.tag = tag,
@@ -18838,7 +18854,12 @@ dumpSequence(Archive *fout, const TableInfo *tbinfo)
 							  fmtId(owning_tab->attnames[tbinfo->owning_col - 1]));
 
 			if (tbinfo->dobj.dump & DUMP_COMPONENT_DEFINITION)
-				ArchiveEntry(fout, nilCatalogId, createDumpId(),
+			{
+				/* YB: keep the ID for dumpAttrDef() */
+				DumpId		owned_by_dump_id = createDumpId();
+
+				((TableInfo *) tbinfo)->yb_owned_by_dump_id = owned_by_dump_id;
+				ArchiveEntry(fout, nilCatalogId, owned_by_dump_id,
 							 ARCHIVE_OPTS(.tag = tbinfo->dobj.name,
 										  .namespace = tbinfo->dobj.namespace->dobj.name,
 										  .owner = tbinfo->rolname,
@@ -18847,6 +18868,7 @@ dumpSequence(Archive *fout, const TableInfo *tbinfo)
 										  .createStmt = query->data,
 										  .deps = &(tbinfo->dobj.dumpId),
 										  .nDeps = 1));
+			}
 		}
 	}
 
