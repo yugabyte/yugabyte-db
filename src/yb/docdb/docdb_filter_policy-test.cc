@@ -36,6 +36,7 @@
 
 #include "yb/util/env.h"
 #include "yb/util/size_literals.h"
+#include "yb/util/stol_utils.h"
 #include "yb/util/test_util.h"
 
 using rocksdb::FilterBitsBuilder;
@@ -500,7 +501,7 @@ TEST_F(DocDBFilterPolicyTest, PrefixFilterPolicyRecognized) {
               is_prefix ? prefix_columns : up_to_v3) << name;
     // The number of key columns can be told from the mask.
     if (is_prefix) {
-      const auto num_columns = std::stoul(name.substr(name.find('.') + 1));
+      const auto num_columns = ASSERT_RESULT(CheckedStoull(name.substr(name.find('.') + 1)));
       ASSERT_EQ(MaxKeyColumnsForFilters(policy->GroupMask(), 100, 1), num_columns) << name;
       ASSERT_EQ(MaxKeyColumnsForFilters(policy->GroupMask(), num_columns - 1, 1), 0) << name;
     }

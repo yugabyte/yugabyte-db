@@ -1056,7 +1056,10 @@ YBCCreateTable(CreateStmt *stmt, char *tableName, char relkind, TupleDesc desc,
 	CreateTableAddColumns(handle, desc, primary_key, is_colocated_via_database,
 						  is_tablegroup);
 
-	/* The number checked above is the one DocDB gets. */
+	/*
+	 * The value was checked above, except in a binary upgrade, which keeps any
+	 * positive number.
+	 */
 	if (prefix_columns > 0)
 		HandleYBStatus(YBCPgCreateTableSetBloomFilterPrefixColumns(handle,
 																   prefix_columns));

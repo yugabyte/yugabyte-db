@@ -54,6 +54,13 @@ void AppendTarget(KeyBytes& value, Slice target) {
   value.AppendRawBytes(target);
 }
 
+// Whether the options of a DocKey component are only single values.
+bool HasOnlyFixedOptions(const std::vector<OptionRange>& options) {
+  // TODO(scan_choices): Options of a component are either all single values or one range. Make a
+  // class for them that can only hold one of these, then we don't have to look at all options here.
+  return std::ranges::all_of(options, &OptionRange::Fixed);
+}
+
 // `options` has an entry for each DocKey component, with the values and ranges of this component
 // that the query's conditions allow. Components after the last one with a condition can be
 // missing.
@@ -68,7 +75,7 @@ bool BloomFilterAllowed(size_t num_dockey_components, const ScanOptions& options
     return false;
   }
   for (size_t i = 0; i != num_dockey_components; ++i) {
-    if (std::ranges::any_of(options[i], [](const auto& option) { return !option.Fixed(); })) {
+    if (!HasOnlyFixedOptions(options[i])) {
       return false;
     }
   }
@@ -453,7 +460,8 @@ Status HybridScanChoices::InitBloomFilter(
 
 size_t HybridScanChoices::NumKeyColumnsForVariableMode(size_t min_key_columns) const {
   size_t num_components = 0;
-  while (num_components < scan_options_.size() && HasOnlyFixedOptions(num_components)) {
+  while (num_components < scan_options_.size() &&
+         HasOnlyFixedOptions(scan_options_[num_components])) {
     ++num_components;
   }
   // The hash code is a DocKey component, but not a key column.
@@ -1055,7 +1063,8 @@ Result<bool> HybridScanChoices::AdvanceToNextRow(
 
 Status HybridScanChoices::FixBoundColumns(size_t shared_components) {
   // Replacing options only helps if the bloom filter key can continue after the shared columns.
-  if (shared_components >= scan_options_.size() || !HasOnlyFixedOptions(shared_components)) {
+  if (shared_components >= scan_options_.size() ||
+      !HasOnlyFixedOptions(scan_options_[shared_components])) {
     return Status::OK();
   }
   const auto values = VERIFY_RESULT(DecodeLowerBoundValues(shared_components));
@@ -1063,12 +1072,6 @@ Status HybridScanChoices::FixBoundColumns(size_t shared_components) {
     FixComponents(values);
   }
   return Status::OK();
-}
-
-bool HybridScanChoices::HasOnlyFixedOptions(size_t component_idx) const {
-  // TODO(scan_choices): Options of a component are either all single values or one range. Make a
-  // class for them that can only hold one of these, then we don't have to look at all options here.
-  return std::ranges::all_of(scan_options_[component_idx], &OptionRange::Fixed);
 }
 
 Result<HybridScanChoices::ComponentValues> HybridScanChoices::DecodeLowerBoundValues(
@@ -1088,7 +1091,7 @@ Result<HybridScanChoices::ComponentValues> HybridScanChoices::DecodeLowerBoundVa
 
 bool HybridScanChoices::CanFixComponents(const ComponentValues& values) const {
   for (size_t i = 0; i != values.size(); ++i) {
-    if (HasOnlyFixedOptions(i)) {
+    if (HasOnlyFixedOptions(scan_options_[i])) {
       continue;
     }
     // A row comparison has options for a group of columns, so we can't replace only one of them.
@@ -1102,7 +1105,7 @@ bool HybridScanChoices::CanFixComponents(const ComponentValues& values) const {
 
 void HybridScanChoices::FixComponents(const ComponentValues& values) {
   for (size_t i = 0; i != values.size(); ++i) {
-    if (HasOnlyFixedOptions(i)) {
+    if (HasOnlyFixedOptions(scan_options_[i])) {
       continue;
     }
     // A one-point option equal to what both bounds hold excludes no row the bounds allow.

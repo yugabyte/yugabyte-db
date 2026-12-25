@@ -2921,7 +2921,7 @@ typedef struct Constraint
 	 * full definition of the key attributes.
 	 */
 	List	   *yb_index_params pg_node_attr(query_jumble_ignore);	/* IndexElem nodes of UNIQUE or PRIMARY KEY constraint */
-	bool		yb_cloned;		/* built from a cloned IndexStmt */
+	bool		yb_cloned;		/* key copied by the LIKE clause */
 } Constraint;
 
 /* ----------

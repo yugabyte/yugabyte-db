@@ -45,6 +45,7 @@
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
 #include "yb/util/status_log.h"
+#include "yb/util/strongly_typed_bool.h"
 #include "yb/util/test_macros.h"
 
 namespace rocksdb {
@@ -83,7 +84,9 @@ class NamedFixedSizePolicy : public FilterPolicy {
   std::unique_ptr<const FilterPolicy> builtin_;
 };
 
-std::vector<std::string> UserKeys(bool present) {
+YB_STRONGLY_TYPED_BOOL(Present);
+
+std::vector<std::string> UserKeys(Present present) {
   std::vector<std::string> result;
   for (int i = 0; i < kNumKeys; ++i) {
     result.push_back(yb::Format("$0-$1", present ? "present" : "absent", 10000 + i));
@@ -108,7 +111,7 @@ BlockBasedTableOptions ReaderTableOptions() {
 
 // Writes an SST file with the given bloom filter policy (nullptr = no bloom filter).
 std::string WriteSst(std::shared_ptr<const FilterPolicy> writer_policy) {
-  return test::WriteSst(std::move(writer_policy), UserKeys(/* present= */ true));
+  return test::WriteSst(std::move(writer_policy), UserKeys(Present::kTrue));
 }
 
 // Simulates an SST file with a second bloom filter from a later release.
@@ -185,7 +188,7 @@ ReadResult OpenAndRead(const std::string& contents) {
   r.filter_policy_name = sst.reader->GetTableProperties()->filter_policy_name;
 
   for (bool present : {true, false}) {
-    const auto user_keys = UserKeys(present);
+    const auto user_keys = UserKeys(Present(present));
     for (const auto& user_key : user_keys) {
       std::string value;
       GetContext get_context(BytewiseComparator(), nullptr, nullptr, nullptr,

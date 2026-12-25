@@ -267,14 +267,22 @@ TEST_F(DocDBRocksDBUtilTest, RocksDBRateLimiter) {
 
 namespace {
 
-dockv::KeyBytes RangeKey(std::initializer_list<int32_t> values, bool highest = false) {
-  dockv::KeyEntryValues components;
+dockv::KeyEntryValues Int32Values(std::initializer_list<int32_t> values) {
+  dockv::KeyEntryValues result;
   for (auto v : values) {
-    components.push_back(dockv::KeyEntryValue::Int32(v));
+    result.push_back(dockv::KeyEntryValue::Int32(v));
   }
-  if (highest) {
-    components.push_back(dockv::KeyEntryValue(dockv::KeyEntryType::kHighest));
-  }
+  return result;
+}
+
+dockv::KeyBytes RangeKey(std::initializer_list<int32_t> values) {
+  return dockv::DocKey(Int32Values(values)).Encode();
+}
+
+// The upper bound of a scan of all keys that start with these values.
+dockv::KeyBytes UpperBound(std::initializer_list<int32_t> values) {
+  auto components = Int32Values(values);
+  components.push_back(dockv::KeyEntryValue(dockv::KeyEntryType::kHighest));
   return dockv::DocKey(std::move(components)).Encode();
 }
 
@@ -308,7 +316,7 @@ std::string Describe(const BloomFilterOptions& options) {
 }
 
 std::string Expect(
-    BloomFilterMode mode, BloomFilterPolicyGroups policy_groups, Slice key = Slice()) {
+    BloomFilterMode mode, BloomFilterPolicyGroups policy_groups, Slice key) {
   return Format("$0 $1 $2", mode, policy_groups, key.ToDebugHexString());
 }
 
@@ -318,19 +326,21 @@ TEST_F(DocDBRocksDBUtilTest, BloomFilterPolicyGroups) {
   const BloomFilterPolicyGroups kUpToV3 = BloomFilterPolicyGroup::kUpToV3;
   const auto kAll = BloomFilterPolicyGroup::kUpToV3 | BloomFilterPolicyGroup::kPrefixColumns;
   auto policy_groups = [](
-      const Schema& schema, TableType table_type = TableType::PGSQL_TABLE_TYPE) {
+      const Schema& schema, TableType table_type) {
     return DocReadContext::TEST_Create(schema, table_type).GetEnabledBloomFilterPolicyGroups();
   };
   const std::vector<std::optional<uint32_t>> values = {std::nullopt, 0, 3, 5};
   // The flag off.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_prefix_columns_bloom_filter) = false;
   for (const auto& value : values) {
-    ASSERT_EQ(policy_groups(RangeSchema(value)), kUpToV3) << AsString(value);
+    ASSERT_EQ(policy_groups(RangeSchema(value), TableType::PGSQL_TABLE_TYPE), kUpToV3)
+        << AsString(value);
   }
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_prefix_columns_bloom_filter) = true;
   // Tables without a value, or with a value out of range, stay on the old code.
   for (const auto& value : values) {
-    ASSERT_EQ(policy_groups(RangeSchema(value)), value == 3 ? kAll : kUpToV3) << AsString(value);
+    ASSERT_EQ(policy_groups(RangeSchema(value), TableType::PGSQL_TABLE_TYPE),
+              value == 3 ? kAll : kUpToV3) << AsString(value);
   }
   for (const auto& value : values) {
     // Not a YSQL table, a colocation id, a cotable id.
@@ -338,15 +348,16 @@ TEST_F(DocDBRocksDBUtilTest, BloomFilterPolicyGroups) {
         << AsString(value);
     auto colocated = RangeSchema(value);
     colocated.set_colocation_id(16385);
-    ASSERT_EQ(policy_groups(colocated), kUpToV3) << AsString(value);
+    ASSERT_EQ(policy_groups(colocated, TableType::PGSQL_TABLE_TYPE), kUpToV3) << AsString(value);
     auto cotable = RangeSchema(value);
     cotable.set_cotable_id(Uuid::Generate());
-    ASSERT_EQ(policy_groups(cotable), kUpToV3) << AsString(value);
+    ASSERT_EQ(policy_groups(cotable, TableType::PGSQL_TABLE_TYPE), kUpToV3) << AsString(value);
   }
   // With bloom filters off for every table.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_use_docdb_aware_bloom_filter) = false;
   for (const auto& value : values) {
-    ASSERT_EQ(policy_groups(RangeSchema(value)), kUpToV3) << AsString(value);
+    ASSERT_EQ(policy_groups(RangeSchema(value), TableType::PGSQL_TABLE_TYPE), kUpToV3)
+        << AsString(value);
   }
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_use_docdb_aware_bloom_filter) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_prefix_columns_bloom_filter) = false;
@@ -395,27 +406,34 @@ TEST_F(DocDBRocksDBUtilTest, BloomFilterOptionsWithoutScanChoices) {
   const auto with_value = DocReadContext::TEST_Create(RangeSchema(3), TableType::PGSQL_TABLE_TYPE);
   const auto kAll = BloomFilterPolicyGroup::kUpToV3 | BloomFilterPolicyGroup::kPrefixColumns;
   auto make = [](const DocReadContext& context, const dockv::KeyBytes& lower,
-                 const dockv::KeyBytes& upper, bool batched) {
+                 const dockv::KeyBytes& upper, AllowVariableBloomFilter batched) {
     return Describe(CHECK_RESULT(BloomFilterOptions::Make(
-        context, lower.AsSlice(), upper.AsSlice(), AllowVariableBloomFilter(batched),
+        context, lower.AsSlice(), upper.AsSlice(), batched,
         context.GetEnabledBloomFilterPolicyGroups())));
   };
   // The rows can differ in key columns that bloom filters cover, so we should check the key of each
   // row.
-  ASSERT_EQ(make(with_value, RangeKey({1, 2, 3, 4}), RangeKey({2, 5, 3, 4}, true), true),
-            Expect(BloomFilterMode::kVariable, kAll));
-  ASSERT_EQ(make(with_value, RangeKey({1, 2, 3, 4}), RangeKey({1, 5, 3, 4}, true), true),
+  ASSERT_EQ(make(with_value, RangeKey({1, 2, 3, 4}), UpperBound({2, 5, 3, 4}),
+                 AllowVariableBloomFilter::kTrue),
+            Expect(BloomFilterMode::kVariable, kAll, /* key= */ Slice()));
+  ASSERT_EQ(make(with_value, RangeKey({1, 2, 3, 4}), UpperBound({1, 5, 3, 4}),
+                 AllowVariableBloomFilter::kTrue),
             Expect(BloomFilterMode::kVariable, kAll, Cut({1})));
-  ASSERT_EQ(make(with_value, RangeKey({1, 2, 3, 4}), RangeKey({1, 2, 3, 9}, true), true),
+  ASSERT_EQ(make(with_value, RangeKey({1, 2, 3, 4}), UpperBound({1, 2, 3, 9}),
+                 AllowVariableBloomFilter::kTrue),
             Expect(BloomFilterMode::kVariable, kAll, Cut({1, 2, 3})));
   // One row: fixed.
-  ASSERT_EQ(make(with_value, RangeKey({1, 2, 3, 4}), RangeKey({1, 2, 3, 4}, true), true),
+  ASSERT_EQ(make(with_value, RangeKey({1, 2, 3, 4}), UpperBound({1, 2, 3, 4}),
+                 AllowVariableBloomFilter::kTrue),
             Expect(BloomFilterMode::kFixed, kAll, Cut({1, 2, 3, 4})));
   // Not a batched fetch.
-  ASSERT_EQ(make(with_value, RangeKey({1, 2}), RangeKey({1, 2}, true), false),
+  ASSERT_EQ(make(with_value, RangeKey({1, 2}), UpperBound({1, 2}),
+                 AllowVariableBloomFilter::kFalse),
             Expect(BloomFilterMode::kFixed, kAll, Cut({1, 2})));
-  ASSERT_EQ(make(with_value, RangeKey({1}), RangeKey({2}, true), false),
-            Expect(BloomFilterMode::kInactive, BloomFilterPolicyGroup::kUpToV3));
+  ASSERT_EQ(make(with_value, RangeKey({1}), UpperBound({2}),
+                 AllowVariableBloomFilter::kFalse),
+            Expect(BloomFilterMode::kInactive, BloomFilterPolicyGroup::kUpToV3,
+                   /* key= */ Slice()));
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_prefix_columns_bloom_filter) = false;
 }
 

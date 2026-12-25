@@ -11858,7 +11858,7 @@ YbReportBloomFilterPrefixColumns(const char *reject)
 						"not supported %s", reject)));
 }
 
-/* Not called for subcommands, because YSQL builds them itself. */
+/* Does nothing for subcommands, because YSQL builds them itself. */
 void
 YbCheckBloomFilterPrefixColumnsInStmt(Node *parsetree,
 									  ProcessUtilityContext context)

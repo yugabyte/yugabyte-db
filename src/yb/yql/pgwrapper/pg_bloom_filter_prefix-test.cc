@@ -147,7 +147,10 @@ std::string Expected(const std::string& filter) {
 
 } // namespace
 
+YB_STRONGLY_TYPED_BOOL(FlushFiles);
 YB_STRONGLY_TYPED_BOOL(HashSharded);
+YB_STRONGLY_TYPED_BOOL(SameAsFlagOff);
+YB_STRONGLY_TYPED_BOOL(WithVersions);
 
 class PgBloomFilterPrefixTest : public PgMiniTestBase {
  protected:
@@ -168,8 +171,7 @@ class PgBloomFilterPrefixTest : public PgMiniTestBase {
 
   // The table has 4 key columns, 2 of them are hash columns if hash is set.
   Status CreateTable(
-      const std::string& name, std::optional<int> value = std::nullopt,
-      HashSharded hash = HashSharded::kFalse) {
+      const std::string& name, std::optional<int> value, HashSharded hash) {
     return conn_->ExecuteFormat(
         "CREATE TABLE $0 (k1 INT, k2 INT, k3 INT, k4 INT, v INT, PRIMARY KEY ($1) $2) $3", name,
         hash ? "(k1, k2) HASH, k3 ASC, k4 ASC" : "k1 ASC, k2 ASC, k3 ASC, k4 ASC",
@@ -262,8 +264,8 @@ TEST_F(PgBloomFilterPrefixTest, AfterRestartAndVectorIndex) {
 
 // The flag should apply to new SST files without a restart.
 TEST_F(PgBloomFilterPrefixTest, FlagChangedAtRunTime) {
-  ASSERT_OK(CreateTable("n3", 3));
-  ASSERT_OK(CreateTable("none"));
+  ASSERT_OK(CreateTable("n3", 3, HashSharded::kFalse));
+  ASSERT_OK(CreateTable("none", std::nullopt, HashSharded::kFalse));
 
   SetFlag(false);
   for (const auto& table : {"n3", "none"}) {
@@ -318,8 +320,8 @@ TEST_F(PgBloomFilterPrefixTest, FlagChangedAtRunTime) {
 class PgBloomFilterPrefixReadTest : public PgBloomFilterPrefixTest {
  protected:
   // Each SST file has one (k1, k2) prefix.
-  Status WriteFiles(const std::string& table, int num_files, int first_batch = 0) {
-    for (int b = first_batch; b != first_batch + num_files; ++b) {
+  Status WriteFiles(const std::string& table, int num_files) {
+    for (int b = 0; b != num_files; ++b) {
       RETURN_NOT_OK(WriteFile(table, b));
     }
     return Status::OK();
@@ -347,12 +349,11 @@ class PgBloomFilterPrefixReadTest : public PgBloomFilterPrefixTest {
 
   // Point lookups of rows absent from every SST file whose first 2 key columns are in every SST
   // file.
-  std::vector<std::string> AbsentPointLookups(const std::string& table, int batch = 1) {
+  std::vector<std::string> AbsentPointLookups(const std::string& table) {
     std::vector<std::string> result;
     for (int i = 0; i != 20; ++i) {
       result.push_back(Format(
-          "SELECT * FROM $0 WHERE k1 = 0 AND k2 = $1 AND k3 = $2 AND k4 = 0", table, batch,
-          200 + i));
+          "SELECT * FROM $0 WHERE k1 = 0 AND k2 = 1 AND k3 = $1 AND k4 = 0", table, 200 + i));
     }
     return result;
   }
@@ -370,8 +371,8 @@ class PgBloomFilterPrefixReadTest : public PgBloomFilterPrefixTest {
 };
 
 TEST_F(PgBloomFilterPrefixReadTest, PointLookups) {
-  ASSERT_OK(CreateTable("n3", 3));
-  ASSERT_OK(CreateTable("none"));
+  ASSERT_OK(CreateTable("n3", 3, HashSharded::kFalse));
+  ASSERT_OK(CreateTable("none", std::nullopt, HashSharded::kFalse));
   ASSERT_OK(WriteFiles("n3", 4));
   ASSERT_OK(WriteFiles("none", 4));
   auto n3 = ASSERT_RESULT(Counters("n3", AbsentPointLookups("n3")));
@@ -405,7 +406,7 @@ TEST_F(PgBloomFilterPrefixReadTest, HashColumnsAndPrefix) {
 
 // With the flag off, reads don't check bloom filters of DocKeyPrefixFilter.<k> SST files.
 TEST_F(PgBloomFilterPrefixReadTest, FlagOff) {
-  ASSERT_OK(CreateTable("n3", 3));
+  ASSERT_OK(CreateTable("n3", 3, HashSharded::kFalse));
   ASSERT_OK(WriteFiles("n3", 4));
   SetFlag(false);
   auto n3 = ASSERT_RESULT(Counters("n3", AbsentPointLookups("n3")));
@@ -422,8 +423,8 @@ TEST_F(PgBloomFilterPrefixReadTest, FlagOff) {
 
 // If rows share fewer than N columns, we should check the key of each row.
 TEST_F(PgBloomFilterPrefixReadTest, BatchedFetchByKey) {
-  ASSERT_OK(CreateTable("n3", 3));
-  ASSERT_OK(CreateTable("none"));
+  ASSERT_OK(CreateTable("n3", 3, HashSharded::kFalse));
+  ASSERT_OK(CreateTable("none", std::nullopt, HashSharded::kFalse));
   ASSERT_OK(conn_->Execute("CREATE INDEX n3_v ON n3 (v)"));
   ASSERT_OK(conn_->Execute("CREATE INDEX none_v ON none (v)"));
   ASSERT_OK(WriteFiles("n3", 4));
@@ -442,9 +443,9 @@ TEST_F(PgBloomFilterPrefixReadTest, BatchedFetchByKey) {
 // The scan only fixes 2 columns, so it can check DocKeyPrefixFilter.2, but not
 // DocKeyPrefixFilter.3.
 TEST_F(PgBloomFilterPrefixReadTest, MixedFilesScan) {
-  ASSERT_OK(CreateTable("n2", 2));
-  ASSERT_OK(CreateTable("n3", 3));
-  ASSERT_OK(CreateTable("ref"));
+  ASSERT_OK(CreateTable("n2", 2, HashSharded::kFalse));
+  ASSERT_OK(CreateTable("n3", 3, HashSharded::kFalse));
+  ASSERT_OK(CreateTable("ref", std::nullopt, HashSharded::kFalse));
   // SST files over the same key range, so the scan below reaches each of them.
   for (const auto& table : {"n2", "n3", "ref"}) {
     SetFlag(false);
@@ -475,7 +476,7 @@ TEST_F(PgBloomFilterPrefixReadTest, StopsOnlyForColumnsThatBloomFiltersCover) {
   }
   const auto create_and_load = [this](
       const std::string& table, HashSharded hash, std::optional<int> value,
-      bool flush = true) -> Status {
+      FlushFiles flush) -> Status {
     RETURN_NOT_OK(CreateTable(table, value, hash));
     for (int file = 0; file != 2; ++file) {
       RETURN_NOT_OK(conn_->ExecuteFormat(
@@ -499,7 +500,7 @@ TEST_F(PgBloomFilterPrefixReadTest, StopsOnlyForColumnsThatBloomFiltersCover) {
   };
   // same_as_off: the table has no DocKeyPrefixFilter.<k>, so the flag should not change the count.
   const auto check = [&](const std::string& table, const std::string& condition, int64_t expected,
-                         bool same_as_off) {
+                         SameAsFlagOff same_as_off) {
     const auto statement = Format(
         "SELECT * FROM $0 WHERE $1 ORDER BY k1, k2, k3, k4", table, Format(condition, list));
     SetFlag(false);
@@ -514,12 +515,12 @@ TEST_F(PgBloomFilterPrefixReadTest, StopsOnlyForColumnsThatBloomFiltersCover) {
     }
   };
 
-  ASSERT_OK(create_and_load("s_none", HashSharded::kFalse, std::nullopt));
-  ASSERT_OK(create_and_load("s2", HashSharded::kFalse, 2));
-  ASSERT_OK(create_and_load("s3", HashSharded::kFalse, 3));
+  ASSERT_OK(create_and_load("s_none", HashSharded::kFalse, std::nullopt, FlushFiles::kTrue));
+  ASSERT_OK(create_and_load("s2", HashSharded::kFalse, 2, FlushFiles::kTrue));
+  ASSERT_OK(create_and_load("s3", HashSharded::kFalse, 3, FlushFiles::kTrue));
   // The SST files were written while the flag was off, so they have DocKeyV3Filter.
   SetFlag(false);
-  ASSERT_OK(create_and_load("s3_flag_off", HashSharded::kFalse, 3));
+  ASSERT_OK(create_and_load("s3_flag_off", HashSharded::kFalse, 3, FlushFiles::kTrue));
   SetFlag(true);
   struct RangeCase {
     std::string condition;
@@ -540,18 +541,18 @@ TEST_F(PgBloomFilterPrefixReadTest, StopsOnlyForColumnsThatBloomFiltersCover) {
     }
     for (const auto& c : range_cases) {
       SCOPED_TRACE(Format("compacted: $0", compacted));
-      ASSERT_NO_FATALS(check("s_none", c.condition, c.none, /* same_as_off= */ true));
+      ASSERT_NO_FATALS(check("s_none", c.condition, c.none, SameAsFlagOff::kTrue));
       if (!compacted) {  // Compaction writes DocKeyPrefixFilter.3.
-        ASSERT_NO_FATALS(check("s3_flag_off", c.condition, c.none, /* same_as_off= */ true));
+        ASSERT_NO_FATALS(check("s3_flag_off", c.condition, c.none, SameAsFlagOff::kTrue));
       }
-      ASSERT_NO_FATALS(check("s2", c.condition, c.n2, /* same_as_off= */ false));
-      ASSERT_NO_FATALS(check("s3", c.condition, c.n3, /* same_as_off= */ false));
+      ASSERT_NO_FATALS(check("s2", c.condition, c.n2, SameAsFlagOff::kFalse));
+      ASSERT_NO_FATALS(check("s3", c.condition, c.n3, SameAsFlagOff::kFalse));
     }
   }
 
-  ASSERT_OK(create_and_load("h_none", HashSharded::kTrue, std::nullopt));
-  ASSERT_OK(create_and_load("h2", HashSharded::kTrue, 2));
-  ASSERT_OK(create_and_load("h3", HashSharded::kTrue, 3));
+  ASSERT_OK(create_and_load("h_none", HashSharded::kTrue, std::nullopt, FlushFiles::kTrue));
+  ASSERT_OK(create_and_load("h2", HashSharded::kTrue, 2, FlushFiles::kTrue));
+  ASSERT_OK(create_and_load("h3", HashSharded::kTrue, 3, FlushFiles::kTrue));
   struct HashCase {
     std::string condition;
     // With DocKeyV3Filter, DocKeyPrefixFilter.2 and .3.
@@ -560,20 +561,20 @@ TEST_F(PgBloomFilterPrefixReadTest, StopsOnlyForColumnsThatBloomFiltersCover) {
   for (const auto& c : std::vector<HashCase>{
            {"k1 = 0 AND k2 IN (0, 1) AND k3 IN ($0)", 2, 2, 2 * kValues},
            {"k1 = 0 AND k2 = 1 AND k3 IN ($0)", 0, 0, kValues}}) {
-    ASSERT_NO_FATALS(check("h_none", c.condition, c.none, /* same_as_off= */ true));
-    ASSERT_NO_FATALS(check("h2", c.condition, c.n2, /* same_as_off= */ false));
-    ASSERT_NO_FATALS(check("h3", c.condition, c.n3, /* same_as_off= */ false));
+    ASSERT_NO_FATALS(check("h_none", c.condition, c.none, SameAsFlagOff::kTrue));
+    ASSERT_NO_FATALS(check("h2", c.condition, c.n2, SameAsFlagOff::kFalse));
+    ASSERT_NO_FATALS(check("h3", c.condition, c.n3, SameAsFlagOff::kFalse));
   }
 
   // No SST files.
-  ASSERT_OK(create_and_load("s_memtable", HashSharded::kFalse, 3, /* flush= */ false));
+  ASSERT_OK(create_and_load("s_memtable", HashSharded::kFalse, 3, FlushFiles::kFalse));
   ASSERT_NO_FATALS(check(
-      "s_memtable", "k1 IN (0, 1) AND k2 IN (0, 1) AND k3 IN ($0)", 0, /* same_as_off= */ false));
+      "s_memtable", "k1 IN (0, 1) AND k2 IN (0, 1) AND k3 IN ($0)", 0, SameAsFlagOff::kFalse));
 }
 
 // The flag should not affect reads of tables without the parameter.
 TEST_F(PgBloomFilterPrefixReadTest, CountersUnchangedWithoutParameter) {
-  ASSERT_OK(CreateTable("t"));
+  ASSERT_OK(CreateTable("t", std::nullopt, HashSharded::kFalse));
   ASSERT_OK(CreateTable("h", std::nullopt, HashSharded::kTrue));
   ASSERT_OK(conn_->Execute("CREATE INDEX t_v ON t (v)"));
   ASSERT_OK(WriteFiles("t", 3));
@@ -682,7 +683,7 @@ class PgBloomFilterPrefixEqualityInListTest : public PgBloomFilterPrefixReadTest
 
   // A table with key columns k1..k4 in the key order given, with the key's value or none.
   Status CreateKeyed(const std::string& name, const std::string& key, std::optional<int> value,
-                     const std::string& split = "") {
+                     const std::string& split) {
     return conn_->ExecuteFormat(
         "CREATE TABLE $0 (k1 INT, k2 INT, k3 INT, k4 INT, v INT, PRIMARY KEY ($1) $2) $3",
         name, key, value ? Format("WITH (yb_bloom_filter_prefix_columns = $0)", *value) : "",
@@ -736,10 +737,10 @@ class PgBloomFilterPrefixEqualityInListTest : public PgBloomFilterPrefixReadTest
 TEST_F(PgBloomFilterPrefixEqualityInListTest, EqualityBeforeInListsChecksLongerFilter) {
   ASSERT_OK(Reconnect());
   const std::string key = "k1 ASC, k2 ASC, k3 ASC, k4 ASC";
-  ASSERT_OK(CreateKeyed("e3", key, 3));
-  ASSERT_OK(CreateKeyed("e_none", key, std::nullopt));
-  ASSERT_OK(CreateKeyed("s3", key, 3));
-  ASSERT_OK(CreateKeyed("s_none", key, std::nullopt));
+  ASSERT_OK(CreateKeyed("e3", key, 3, /* split= */ ""));
+  ASSERT_OK(CreateKeyed("e_none", key, std::nullopt, /* split= */ ""));
+  ASSERT_OK(CreateKeyed("s3", key, 3, /* split= */ ""));
+  ASSERT_OK(CreateKeyed("s_none", key, std::nullopt, /* split= */ ""));
   ASSERT_OK(LoadEvery({"e3", "e_none"}));
   ASSERT_OK(LoadSplit({"s3", "s_none"}));
   ASSERT_EQ(ASSERT_RESULT(Files("e3")),
@@ -831,12 +832,12 @@ TEST_F(PgBloomFilterPrefixEqualityInListTest, RowComparisonBeforeInList) {
 // combinations.
 TEST_F(PgBloomFilterPrefixEqualityInListTest, RowsSameAsWithFiltersOff) {
   ASSERT_OK(Reconnect());
-  ASSERT_OK(CreateKeyed("r3", "k1 ASC, k2 ASC, k3 ASC, k4 ASC", 3));
+  ASSERT_OK(CreateKeyed("r3", "k1 ASC, k2 ASC, k3 ASC, k4 ASC", 3, /* split= */ ""));
   ASSERT_OK(CreateKeyed(
       "r3s", "k1 ASC, k2 ASC, k3 ASC, k4 ASC", 3,
       "SPLIT AT VALUES ((1), (2, 1, 2, 5), (2, 2, 4), (2, 3, 2, 15), (2, 3, 5), (3, 1))"));
-  ASSERT_OK(CreateKeyed("dk2", "k1 ASC, k2 DESC, k3 ASC, k4 ASC", 3));
-  ASSERT_OK(CreateKeyed("dk13", "k1 DESC, k2 ASC, k3 DESC, k4 DESC", 3));
+  ASSERT_OK(CreateKeyed("dk2", "k1 ASC, k2 DESC, k3 ASC, k4 ASC", 3, /* split= */ ""));
+  ASSERT_OK(CreateKeyed("dk13", "k1 DESC, k2 ASC, k3 DESC, k4 DESC", 3, /* split= */ ""));
   ASSERT_OK(CreateKeyed("h3", "(k1) HASH, k2 ASC, k3 ASC, k4 ASC", 3, "SPLIT INTO 3 TABLETS"));
   ASSERT_OK(CreateKeyed("h4", "(k1, k2) HASH, k3 ASC, k4 ASC", 4, "SPLIT INTO 2 TABLETS"));
   ASSERT_OK(LoadEvery({"r3", "r3s", "dk2", "dk13", "h3", "h4"}));
@@ -1020,7 +1021,7 @@ TEST_F(PgBloomFilterPrefixConflictTest, ConflictCheckPolicyGroupsFromPrimaryTabl
       "CREATE TABLE t (k1 INT, k2 INT, emb vector(3), "
       "PRIMARY KEY (k1 ASC, k2 ASC) WITH (yb_bloom_filter_prefix_columns = 2))"));
   ASSERT_OK(conn_->Execute("CREATE INDEX ON t USING ybhnsw (emb vector_l2_ops)"));
-  ASSERT_OK(CreateTable("none"));
+  ASSERT_OK(CreateTable("none", std::nullopt, HashSharded::kFalse));
   ASSERT_OK(check("t", kAll));
   ASSERT_OK(check("none", kUpToV3));
   SetFlag(false);
@@ -1126,7 +1127,7 @@ class PgBloomFilterPrefixCreateTableTest : public PgBloomFilterPrefixTest {
   }
 
   // Whether a notice names the parameter, and the table when given.
-  bool Noticed(const std::string& table = "") const {
+  bool Noticed(const std::string& table) const {
     for (const auto& notice : notices_) {
       if (notice.find(kParam) != std::string::npos &&
           (table.empty() || notice.find(table) != std::string::npos)) {
@@ -1138,7 +1139,7 @@ class PgBloomFilterPrefixCreateTableTest : public PgBloomFilterPrefixTest {
 
   // An error with the SQLSTATE given, naming the parameter, and holding contains.
   static Status CheckError(
-      const Status& s, YBPgErrorCode code, const std::string& contains = "") {
+      const Status& s, YBPgErrorCode code, const std::string& contains) {
     SCHECK(!s.ok(), IllegalState, "Expected an error");
     SCHECK(PgsqlError(s) == code, IllegalState, ErrorText(s));
     SCHECK(ErrorText(s).find(kParam) != std::string::npos, IllegalState, ErrorText(s));
@@ -1171,9 +1172,8 @@ class PgBloomFilterPrefixCreateTableTest : public PgBloomFilterPrefixTest {
   }
 
   // Also waits until conn sees the new value.
-  Status SetSetting(bool on, PGConn* conn = nullptr) {
+  Status SetSetting(bool on, PGConn* conn) {
     RETURN_NOT_OK(SET_FLAG(ysql_yb_enable_prefix_columns_bloom_filter, on));
-    conn = conn ? conn : conn_.get();
     const std::string expected = on ? "on" : "off";
     return WaitFor(
         [conn, &expected]() -> Result<bool> {
@@ -1241,7 +1241,7 @@ TEST_F(PgBloomFilterPrefixCreateTableTest, RoutesCarryKeyValue) {
   ASSERT_OK(conn_->Execute("CREATE TABLE ak (k1 INT NOT NULL, v INT)"));
   ASSERT_OK(conn_->Execute("ALTER TABLE ak ADD PRIMARY KEY (k1 ASC)"));
   ASSERT_OK(CheckValue("ak", std::nullopt));
-  ASSERT_FALSE(Noticed()) << AsString(notices_);
+  ASSERT_FALSE(Noticed(/* table= */ "")) << AsString(notices_);
 
   // Partitions should keep their own values when the parent gets a primary key.
   ASSERT_OK(conn_->Execute("CREATE TABLE p (k1 INT NOT NULL, k2 INT NOT NULL, v INT) "
@@ -1296,7 +1296,7 @@ TEST_F(PgBloomFilterPrefixCreateTableTest, KeyValueChecked) {
   }
   auto s = conn_->ExecuteFormat(
       "CREATE TABLE rn (k INT, PRIMARY KEY (k ASC) WITH ($0))", kParam);
-  ASSERT_OK(CheckError(s, YBPgErrorCode::YB_PG_INVALID_PARAMETER_VALUE));
+  ASSERT_OK(CheckError(s, YBPgErrorCode::YB_PG_INVALID_PARAMETER_VALUE, /* contains= */ ""));
 
   // A hash-sharded key: from the hash columns to the key columns.
   auto hash_create = [this, &n](const std::string& value) {
@@ -1328,7 +1328,7 @@ TEST_F(PgBloomFilterPrefixCreateTableTest, KeyValueChecked) {
   // A temporary table: rejected, 0A000, without saying colocated relations.
   s = conn_->ExecuteFormat(
       "CREATE TEMP TABLE tt (k INT, PRIMARY KEY (k ASC) WITH ($0 = 1))", kParam);
-  ASSERT_OK(CheckError(s, YBPgErrorCode::YB_PG_FEATURE_NOT_SUPPORTED));
+  ASSERT_OK(CheckError(s, YBPgErrorCode::YB_PG_FEATURE_NOT_SUPPORTED, /* contains= */ ""));
   ASSERT_STR_NOT_CONTAINS(ErrorText(s), "colocated");
   ASSERT_FALSE(ASSERT_RESULT(TableExists("tt")));
 
@@ -1392,7 +1392,7 @@ TEST_F(PgBloomFilterPrefixCreateTableTest, LikeCopiesKeyValue) {
   ASSERT_OK(CheckValue("l1", 2));
   ASSERT_OK(conn_->Execute("CREATE TABLE l2 (LIKE src INCLUDING INDEXES)"));
   ASSERT_OK(CheckValue("l2", 2));
-  ASSERT_FALSE(Noticed()) << AsString(notices_);
+  ASSERT_FALSE(Noticed(/* table= */ "")) << AsString(notices_);
   ASSERT_OK(conn_->Execute("CREATE TABLE l3 (LIKE src)"));
   ASSERT_OK(CheckValue("l3", std::nullopt));
 
@@ -1471,10 +1471,10 @@ TEST_F(PgBloomFilterPrefixCreateTableTest, LikeCopiesKeyValue) {
       ASSERT_STR_CONTAINS(colo_notices.front(), table);
     }
   }
-  ASSERT_OK(SetSetting(true));
+  ASSERT_OK(SetSetting(true, conn_.get()));
 
   auto s = conn_->Execute("CREATE TABLE lp (LIKE src INCLUDING INDEXES) PARTITION BY RANGE (k1)");
-  ASSERT_OK(CheckError(s, YBPgErrorCode::YB_PG_FEATURE_NOT_SUPPORTED));
+  ASSERT_OK(CheckError(s, YBPgErrorCode::YB_PG_FEATURE_NOT_SUPPORTED, /* contains= */ ""));
 }
 
 // The other ways to write the key's WITH, and a value that covers all key columns.
@@ -1612,9 +1612,7 @@ Status CheckOutcome(const Status& s, Outcome expected, const std::string& pg_err
 class PgBloomFilterPrefixStatementTest : public PgBloomFilterPrefixCreateTableTest {
  protected:
   // We use this to check that a rejected statement doesn't change anything.
-  Result<std::string> State(PGConn* conn = nullptr, const std::string& db = "yugabyte",
-                            bool with_versions = true) {
-    conn = conn ? conn : conn_.get();
+  Result<std::string> State(PGConn* conn, const std::string& db, WithVersions with_versions) {
     auto pg = VERIFY_RESULT(conn->FetchRow<std::string>(
         "SELECT COALESCE(string_agg(c.relname || ' ' || c.relkind::text || ' ' || "
         "COALESCE(c.reloptions::text, '-') || ' ' || COALESCE((SELECT string_agg(attname, ',' "
@@ -1647,16 +1645,15 @@ class PgBloomFilterPrefixStatementTest : public PgBloomFilterPrefixCreateTableTe
                   JoinStrings(docdb, "\n"));
   }
 
-  void RunCases(const std::vector<StatementCase>& cases, PGConn* conn = nullptr,
-                const std::string& db = "yugabyte") {
-    conn = conn ? conn : conn_.get();
+  void RunCases(const std::vector<StatementCase>& cases, PGConn* conn,
+                const std::string& db) {
     std::vector<std::string> mismatches;
     for (bool on : {false, true}) {
       ASSERT_OK(SetSetting(on, conn));
       for (const auto& c : cases) {
         auto expected = on ? c.on : c.off;
         auto what = Format("$0, setting $1", c.statement, on ? "on" : "off");
-        auto before = ASSERT_RESULT(State(conn, db, !c.version_can_change));
+        auto before = ASSERT_RESULT(State(conn, db, WithVersions(!c.version_can_change)));
         // A statement that returns rows (EXPLAIN, SELECT) needs Fetch.
         auto s = c.statement.starts_with("EXPLAIN") || c.statement.starts_with("SELECT")
             ? ResultToStatus(conn->Fetch(c.statement)) : conn->Execute(c.statement);
@@ -1666,11 +1663,11 @@ class PgBloomFilterPrefixStatementTest : public PgBloomFilterPrefixCreateTableTe
         }
         if (!s.ok() &&
             (expected == Outcome::kFeatureDisabled || expected == Outcome::kUnsupportedForm)) {
-          auto after = ASSERT_RESULT(State(conn, db, !c.version_can_change));
+          auto after = ASSERT_RESULT(State(conn, db, WithVersions(!c.version_can_change)));
           if (c.version_can_change) {
             // DocDB can roll the DDL back after the statement has failed.
             WARN_NOT_OK(WaitFor([&]() -> Result<bool> {
-              after = VERIFY_RESULT(State(conn, db, false));
+              after = VERIFY_RESULT(State(conn, db, WithVersions::kFalse));
               return after == before;
             }, 30s * kTimeMultiplier, "DDL rolled back"), what);
           }
@@ -1867,7 +1864,7 @@ TEST_F(PgBloomFilterPrefixStatementTest, StatementCheck) {
        O::kFeatureDisabled, O::kUnsupportedForm, "", "DROP TABLE IF EXISTS fn_o"},
       {"SELECT sql_key()", O::kFeatureDisabled, O::kOk, "", "DROP TABLE IF EXISTS fn_k"},
   };
-  ASSERT_NO_FATALS(RunCases(cases));
+  ASSERT_NO_FATALS(RunCases(cases, conn_.get(), "yugabyte"));
 }
 
 // A statement that does nothing because of its IF EXISTS or IF NOT EXISTS should still do nothing.
@@ -1910,7 +1907,7 @@ TEST_F(PgBloomFilterPrefixStatementTest, StatementsThatDoNothing) {
           static_cast<std::vector<std::string>*>(arg)->push_back(message);
         },
         &notices);
-    const auto before = ASSERT_RESULT(State(conn, db));
+    const auto before = ASSERT_RESULT(State(conn, db, WithVersions::kTrue));
     const auto s = statement.starts_with("EXPLAIN")
         ? ResultToStatus(conn->Fetch(statement)) : conn->Execute(statement);
     const bool skipped = std::any_of(notices.begin(), notices.end(), [](const auto& notice) {
@@ -1919,14 +1916,14 @@ TEST_F(PgBloomFilterPrefixStatementTest, StatementsThatDoNothing) {
     if (!s.ok() || !skipped) {
       mismatches.push_back(Format("$0: $1, notices: $2", statement, s, notices));
     }
-    const auto after = ASSERT_RESULT(State(conn, db));
+    const auto after = ASSERT_RESULT(State(conn, db, WithVersions::kTrue));
     if (after != before) {
       mismatches.push_back(Format("$0: state changed from\n$1\nto\n$2", statement, before, after));
     }
     conn->SetNoticeProcessor([](void*, const char*) {}, nullptr);
   };
   for (bool on : {false, true}) {
-    ASSERT_OK(SetSetting(on));
+    ASSERT_OK(SetSetting(on, conn_.get()));
     ASSERT_OK(SetSetting(on, &colo));
     for (const auto& statement : statements) {
       ASSERT_NO_FATALS(run(conn_.get(), "yugabyte", statement));
@@ -1993,7 +1990,7 @@ TEST_F(PgBloomFilterPrefixStatementTest, StatementsWithIfThatDoSomething) {
       {Format("CREATE INDEX IF NOT EXISTS tn_v ON tn (v) WITH ($0 = 1)", P),
        O::kFeatureDisabled, O::kUnsupportedForm},
   };
-  ASSERT_NO_FATALS(RunCases(cases));
+  ASSERT_NO_FATALS(RunCases(cases, conn_.get(), "yugabyte"));
   // The accepted form stores the value.
   ASSERT_OK(conn_->ExecuteFormat(
       "CREATE TABLE IF NOT EXISTS c1 (k INT, PRIMARY KEY (k ASC) WITH ($0 = 1))", P));
@@ -2027,7 +2024,7 @@ TEST_F(PgBloomFilterPrefixStatementTest, PostgresErrorsComeFirst) {
                        O::kPg, O::kPg, error});
     }
   }
-  ASSERT_NO_FATALS(RunCases(cases));
+  ASSERT_NO_FATALS(RunCases(cases, conn_.get(), "yugabyte"));
 }
 
 // The error about the disabled feature should come before other errors.
@@ -2035,11 +2032,11 @@ TEST_F(PgBloomFilterPrefixStatementTest, SettingOffComesFirst) {
   ASSERT_OK(conn_->Execute("CREATE DATABASE cdb WITH colocation = true"));
   auto conn = ASSERT_RESULT(ConnectToDB("cdb"));
   ASSERT_OK(SetSetting(false, &conn));
-  auto before = ASSERT_RESULT(State(&conn, "cdb"));
+  auto before = ASSERT_RESULT(State(&conn, "cdb", WithVersions::kTrue));
   auto s = conn.ExecuteFormat("CREATE TABLE c (k INT, PRIMARY KEY (k ASC) WITH ($0 = 1))", kParam);
   ASSERT_OK(CheckOutcome(s, Outcome::kFeatureDisabled, "", "colocated CREATE TABLE"));
-  ASSERT_EQ(ASSERT_RESULT(State(&conn, "cdb")), before);
-  ASSERT_OK(SetSetting(false));
+  ASSERT_EQ(ASSERT_RESULT(State(&conn, "cdb", WithVersions::kTrue)), before);
+  ASSERT_OK(SetSetting(false, conn_.get()));
   s = conn_->ExecuteFormat("CREATE TABLE c (k INT, PRIMARY KEY (k ASC) WITH ($0 = 'abc'))",
                            kParam);
   ASSERT_OK(CheckOutcome(s, Outcome::kFeatureDisabled, "", "invalid value with the setting off"));
@@ -2055,7 +2052,7 @@ TEST_F(PgBloomFilterPrefixStatementTest, SettingOffKeepsValue) {
       "CREATE TABLE tv (k1 INT, k2 INT, v INT, PRIMARY KEY (k1 ASC, k2 ASC) WITH ($0 = 1))",
       kParam));
   ASSERT_OK(conn_->Execute("INSERT INTO tv VALUES (1, 1, 1)"));
-  ASSERT_OK(SetSetting(false));
+  ASSERT_OK(SetSetting(false, conn_.get()));
   for (const auto* statement : {
       "ALTER TABLE tv ADD COLUMN w FLOAT DEFAULT random()",
       "TRUNCATE tv",
@@ -2073,12 +2070,12 @@ TEST_F(PgBloomFilterPrefixStatementTest, SettingOffKeepsValue) {
   const auto create =
       Format("CREATE TABLE r$0 (k INT, PRIMARY KEY (k ASC) WITH ($1 = 1))", "$0", kParam);
   ASSERT_OK(CheckOutcome(conn_->ExecuteFormat(create, 1), Outcome::kFeatureDisabled, "", "off"));
-  ASSERT_OK(SetSetting(true));
+  ASSERT_OK(SetSetting(true, conn_.get()));
   ASSERT_OK(conn_->ExecuteFormat(create, 2));
-  ASSERT_OK(SetSetting(false));
+  ASSERT_OK(SetSetting(false, conn_.get()));
   ASSERT_OK(CheckOutcome(conn_->ExecuteFormat(create, 3),
   Outcome::kFeatureDisabled, "", "off again"));
-  ASSERT_OK(SetSetting(true));
+  ASSERT_OK(SetSetting(true, conn_.get()));
   ASSERT_OK(conn_->ExecuteFormat(create, 4));
 }
 
@@ -2099,7 +2096,7 @@ std::string HashRow(int i) {
   return Format("($0, $1, $2, $3, $4, $3)", i % 6, i % 7, i % 10, i, i % 5);
 }
 
-std::string RangeKeyEqualities(int i, int num_columns, std::optional<int> k7 = std::nullopt) {
+std::string RangeKeyEqualities(int i, int num_columns, std::optional<int> k7) {
   const int values[] = {i % 6, i / 6 % 7, i / 42 % 5, i % 11, i % 13, i % 3, k7.value_or(i),
                         i % 17, i % 19};
   std::vector<std::string> equalities;
@@ -2144,12 +2141,15 @@ class PgBloomFilterPrefixCorrectnessTest : public PgTabletSplitTestBase {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_prefix_columns_bloom_filter) = value;
   }
 
-  // With flag_by_tserver, replicas of a tablet have different bloom filters.
-  Status Flush(const std::vector<bool>& flag_by_tserver = {}) {
+  Status Flush() {
     RETURN_NOT_OK(WaitForAllIntentsApplied(cluster_.get(), 30s * kTimeMultiplier));
-    if (flag_by_tserver.empty()) {
-      return cluster_->FlushTablets();
-    }
+    return cluster_->FlushTablets();
+  }
+
+  // Flushes each tserver with its own flag value, so replicas of a tablet have different bloom
+  // filters.
+  Status FlushWithFlags(const std::vector<bool>& flag_by_tserver) {
+    RETURN_NOT_OK(WaitForAllIntentsApplied(cluster_.get(), 30s * kTimeMultiplier));
     const bool flag = FLAGS_ysql_yb_enable_prefix_columns_bloom_filter;
     for (size_t i = 0; i != cluster_->num_tablet_servers(); ++i) {
       SetFlag(flag_by_tserver[i]);
@@ -2243,7 +2243,7 @@ class PgBloomFilterPrefixCorrectnessTest : public PgTabletSplitTestBase {
     SetFlag(true);
     // DocKeyPrefixFilter.<k>, with one tserver's replicas flushed with the flag off.
     ASSERT_OK(write());
-    ASSERT_OK(Flush({false, true, true}));
+    ASSERT_OK(FlushWithFlags({false, true, true}));
     ASSERT_OK(write());
     ASSERT_OK(Flush());
     next_batch_ = batch;
@@ -2261,7 +2261,8 @@ class PgBloomFilterPrefixCorrectnessTest : public PgTabletSplitTestBase {
     for (int batch = 0; batch != next_batch_; ++batch) {
       for (int j : {1, 7, 31, 100, 599}) {
         const int i = batch * kRowsPerBatch + j;
-        statements.push_back(Format("SELECT * FROM rm WHERE $0", RangeKeyEqualities(i, 9)));
+        statements.push_back(Format(
+            "SELECT * FROM rm WHERE $0", RangeKeyEqualities(i, 9, /* k7= */ std::nullopt)));
         statements.push_back(Format(
             "SELECT * FROM rm WHERE $0", RangeKeyEqualities(i, 7, i + 1000000)));
         statements.push_back(Format(
@@ -2373,10 +2374,10 @@ class PgBloomFilterPrefixCorrectnessTest : public PgTabletSplitTestBase {
     result.push_back(Format("$0 -> $1", search, VERIFY_RESULT(conn.FetchAllAsString(search))));
     for (const auto& [table, conflict, other] : std::vector<
              std::tuple<std::string, std::string, std::string>>{
-             {"rm", RangeKeyEqualities(kRowsPerBatch + 5, 9),
-              RangeKeyEqualities(kRowsPerBatch + 6, 9)},
-             {"rn", RangeKeyEqualities(kRowsPerBatch + 5, 9),
-              RangeKeyEqualities(kRowsPerBatch + 6, 9)},
+             {"rm", RangeKeyEqualities(kRowsPerBatch + 5, 9, /* k7= */ std::nullopt),
+              RangeKeyEqualities(kRowsPerBatch + 6, 9, /* k7= */ std::nullopt)},
+             {"rn", RangeKeyEqualities(kRowsPerBatch + 5, 9, /* k7= */ std::nullopt),
+              RangeKeyEqualities(kRowsPerBatch + 6, 9, /* k7= */ std::nullopt)},
              {"hm", HashKeyEqualities(kRowsPerBatch + 5),
               HashKeyEqualities(kRowsPerBatch + 6)}}) {
       const auto outcome = VERIFY_RESULT(ConflictOutcome(table, conflict, other));

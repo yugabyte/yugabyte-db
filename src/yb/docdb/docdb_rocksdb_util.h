@@ -62,6 +62,7 @@ class UserKeyForFilter {
   // For reading a single DocKey: user_key is its full encoding, without the hybrid time, and can
   // have subkeys after it. If all records the iterator needs have this DocKey, the key is safe for
   // all bloom filters, because they also have the same bloom filter key as user_key.
+  // Conflict checks also use it for the root key of a table, see TODO in conflict_resolution.cc.
   static UserKeyForFilter WholeKey(Slice user_key);
 
   // For a scan: the prefix of user_key with its first num_key_columns key columns. If all records
