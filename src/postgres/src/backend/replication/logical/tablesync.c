@@ -1231,6 +1231,17 @@ copy_table(Relation rel)
 										 NULL, false, false);
 
 	attnamelist = make_copy_attnamelist(relmapentry);
+
+	/*
+	 * YB: copy in one transaction, as upstream does, so that a failed copy
+	 * leaves nothing for its retry to copy on top of.  An explicit 0 turns off
+	 * both the batch commits and the non-transactional writes into a
+	 * colocated table that YB's COPY otherwise uses.
+	 */
+	if (IsYugaByteEnabled())
+		options = lappend(options,
+						  makeDefElem("rows_per_transaction",
+									  (Node *) makeInteger(0), -1));
 	cstate = BeginCopyFrom(pstate, rel, NULL, NULL, false, copy_read_data, attnamelist, options);
 
 	/* Do the copy */
