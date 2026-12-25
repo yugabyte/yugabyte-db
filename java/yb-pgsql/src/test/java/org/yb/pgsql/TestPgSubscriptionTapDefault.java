@@ -16,8 +16,9 @@ import org.junit.runner.RunWith;
 import org.yb.YBParameterizedTestRunner;
 
 /**
- * Every subscriber TAP test (see BasePgSubscriptionTapTest), with the publisher's tables under
- * REPLICA IDENTITY DEFAULT.  The replica identity upstream's tests are written for.
+ * Every subscriber TAP test but the apply batching ones (see BasePgSubscriptionTapTest), with the
+ * publisher's tables under REPLICA IDENTITY DEFAULT.  The replica identity upstream's tests are
+ * written for.
  */
 @RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionTapDefault extends BasePgSubscriptionTapTest {

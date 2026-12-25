@@ -496,6 +496,19 @@ static List *on_commit_wakeup_workers_subids = NIL;
 bool		in_remote_transaction = false;
 static XLogRecPtr remote_final_lsn = InvalidXLogRecPtr;
 
+/*
+ * YB: buffered apply (yb_subscription_apply_buffer_writes).  The writes of a
+ * remote transaction are buffered in pggate and sent together at its commit,
+ * instead of one waited RPC each.  An error in them is raised by that flush,
+ * at COMMIT, so it carries the transaction's error context; only the change
+ * that caused it is not named.
+ *
+ * yb_apply_buffered is set for the whole remote transaction;
+ * yb_apply_buffering_on while pggate buffering is on in its local transaction.
+ */
+static bool yb_apply_buffered = false;
+static bool yb_apply_buffering_on = false;
+
 /* fields valid only when processing streamed transaction */
 static bool in_streamed_transaction = false;
 
@@ -650,6 +663,8 @@ static void on_exit_clear_xact_state(int code, Datum arg);
  */
 #define YB_SUBSCRIPTION_LOCK_ATTEMPTS 3
 
+static void yb_start_buffered_xact(void);
+static void yb_stop_apply_buffering(void);
 static void yb_apply_worker_onexit(int code, Datum arg);
 static void yb_acquire_subscription_lock(void);
 static void yb_check_slot_lsn_type(const char *slotname);
@@ -757,6 +772,8 @@ begin_replication_step(void)
 	if (!IsTransactionState())
 	{
 		StartTransactionCommand();
+		if (yb_apply_buffered)	/* YB: before anything reads */
+			yb_start_buffered_xact();
 		maybe_reread_subscription();
 	}
 
@@ -1281,6 +1298,10 @@ apply_handle_begin(StringInfo s)
 		replorigin_xact_state.origin_timestamp = begin_data.committime;
 
 	maybe_start_skipping_changes(begin_data.final_lsn);
+
+	/* YB */
+	yb_apply_buffered = IsYugaByteEnabled() &&
+		yb_subscription_apply_buffer_writes;
 
 	in_remote_transaction = true;
 
@@ -2605,6 +2626,9 @@ apply_handle_commit_internal(LogicalRepCommitData *commit_data)
 		replorigin_xact_state.origin_lsn = commit_data->end_lsn;
 		replorigin_xact_state.origin_timestamp = commit_data->committime;
 
+		/* YB: send the buffered writes; an error in them is raised here. */
+		yb_stop_apply_buffering();
+
 		CommitTransactionCommand();
 
 		if (IsTransactionBlock())
@@ -2624,6 +2648,7 @@ apply_handle_commit_internal(LogicalRepCommitData *commit_data)
 		maybe_reread_subscription();
 	}
 
+	yb_apply_buffered = false;	/* YB */
 	in_remote_transaction = false;
 }
 
@@ -3783,6 +3808,9 @@ apply_handle_truncate(StringInfo s)
 		return;
 
 	begin_replication_step();
+
+	/* YB: the truncate is DDL; send the writes buffered before it first. */
+	yb_stop_apply_buffering();
 
 	remote_relids = logicalrep_read_truncate(s, &cascade, &restart_seqs);
 
@@ -5802,6 +5830,13 @@ start_apply(XLogRecPtr origin_startpos)
 		 */
 		replorigin_xact_clear(true);
 
+		/* YB: drop the buffered writes before anything else writes. */
+		if (yb_apply_buffering_on)
+		{
+			yb_apply_buffering_on = false;
+			YBResetOperationsBuffering();
+		}
+
 		if (MySubscription->disableonerr)
 			DisableSubscriptionAndExit();
 		else
@@ -6832,4 +6867,32 @@ yb_send_drain_feedback(XLogRecPtr last_received,
 
 	send_feedback(last_received, false, false);
 	last_feedback = last_recv_timestamp;
+}
+
+/*
+ * YB: turn buffering on in the local transaction just started, before it reads
+ * anything.  Taking a new read point flushes the buffer and waits, and READ
+ * COMMITTED takes one per change, so a buffered transaction runs at REPEATABLE
+ * READ, set as SET TRANSACTION ISOLATION LEVEL would.  That has to happen
+ * before the transaction's first snapshot, so before maybe_reread_subscription.
+ */
+static void
+yb_start_buffered_xact(void)
+{
+	(void) set_config_option("transaction_isolation", "repeatable read",
+							 PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL,
+							 true, ERROR, false);
+	YBBeginOperationsBuffering();
+	yb_apply_buffering_on = true;
+}
+
+/* YB: send what is buffered and apply the rest of the transaction unbuffered. */
+static void
+yb_stop_apply_buffering(void)
+{
+	if (yb_apply_buffering_on)
+	{
+		yb_apply_buffering_on = false;
+		YBEndOperationsBuffering();
+	}
 }
