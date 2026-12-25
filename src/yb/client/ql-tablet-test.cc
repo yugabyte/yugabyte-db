@@ -1044,11 +1044,7 @@ TEST_F(QLTabletTest, LeaderChange) {
     for (const auto& peer : peers) {
       if (peer->LeaderStatus() != consensus::LeaderStatus::NOT_LEADER) {
         LOG(INFO) << "Request step down: " << server->permanent_uuid() << " => " << leader_id;
-        consensus::LeaderStepDownRequestPB stepdown_request;
-        stepdown_request.set_tablet_id(peer->tablet_id());
-        stepdown_request.set_new_leader_uuid(leader_id);
-        consensus::LeaderStepDownResponsePB resp;
-        ASSERT_OK(ASSERT_RESULT(peer->GetConsensus())->StepDown(&stepdown_request, &resp));
+        ASSERT_OK(StepDown(peer, leader_id, ForceStepDown::kFalse, 10s * kTimeMultiplier));
         found = true;
         break;
       }
@@ -2051,11 +2047,10 @@ void QLTabletTest::TestLeaderLeaseRevocation(bool ht_lease) {
       return intermediate_leader_consensus->GetLeaderLeaseStatusIfLeader(nullptr) !=
                  consensus::LeaderLeaseStatus::NO_MAJORITY_REPLICATED_LEASE;
     }, 10s, "Intermediate leader replicated lease"));
-    consensus::LeaderStepDownRequestPB req;
-    consensus::LeaderStepDownResponsePB resp;
-    req.set_tablet_id(intermediate_leader_consensus->tablet_id());
-    req.set_new_leader_uuid(final_leader_ts->server()->permanent_uuid());
-    ASSERT_OK(intermediate_leader_consensus->StepDown(&req, &resp));
+    // Step down is rejected until the intermediate leader hears from the final one, so retry.
+    ASSERT_OK(StepDown(
+        peers[1], final_leader_ts->server()->permanent_uuid(), ForceStepDown::kFalse,
+        10s * kTimeMultiplier));
   }
   peers = ListTabletPeers(cluster_.get(), ListPeersFilter::kAll);
   ASSERT_EQ(peers.size(), 3);
