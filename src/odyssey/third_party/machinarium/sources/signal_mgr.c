@@ -81,11 +81,13 @@ int mm_signalmgr_set(mm_signalmgr_t *mgr, sigset_t *set, sigset_t *ignore)
 	if (rc == -1)
 		return -1;
 	assert(rc == mgr->fd.fd);
+	/*
+	 * YB: Set the mask in one step. Unblocking all signals first would deliver
+	 * a pending one with its default action, e.g. a SIGHUP sent during startup.
+	 */
 	sigset_t mask;
-	sigfillset(&mask);
-	pthread_sigmask(SIG_UNBLOCK, &mask, NULL);
-	pthread_sigmask(SIG_BLOCK, set, NULL);
-	pthread_sigmask(SIG_BLOCK, ignore, NULL);
+	sigorset(&mask, set, ignore);
+	pthread_sigmask(SIG_SETMASK, &mask, NULL);
 	return 0;
 }
 
