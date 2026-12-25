@@ -142,6 +142,10 @@ class ScanChoicesTest : public YBTest {
  protected:
   void SetupCondition(PgsqlConditionPB *cond_ptr, const std::vector<TestCondition> &conds);
   void InitializeScanChoicesInstance(const Schema& schema, const PgsqlConditionPB& cond);
+  void InitializeScanChoicesInstance(const Schema& schema, const DocPgsqlScanSpec& spec);
+
+  // What PrepareIterator does with the scan's lower bound.
+  Result<bool> SkipTargetsUpToLowerBound();
 
   bool IsScanChoicesFinished();
   void AdjustForRangeConstraints();
@@ -225,16 +229,25 @@ void ScanChoicesTest::SetupCondition(
 // Initializes an instance of ScanChoices in choices_
 void ScanChoicesTest::InitializeScanChoicesInstance(
     const Schema& schema, const PgsqlConditionPB& cond) {
-  auto doc_read_context = DocReadContext::TEST_Create(schema);
-  current_schema_ = &schema;
   dockv::KeyEntryValues empty_components;
   DocPgsqlScanSpec spec(
       schema, rocksdb::kDefaultQueryId, nullptr, {}, empty_components,
       PgsqlConditionPBPtr(&cond), std::nullopt /* hash_code */, std::nullopt /* max_hash_code */,
       DocKey(), true);
+  InitializeScanChoicesInstance(schema, spec);
+}
+
+void ScanChoicesTest::InitializeScanChoicesInstance(
+    const Schema& schema, const DocPgsqlScanSpec& spec) {
+  auto doc_read_context = DocReadContext::TEST_Create(schema);
+  current_schema_ = &schema;
   const auto& bounds = spec.bounds();
   choices_ = down_pointer_cast<HybridScanChoices>(CHECK_RESULT(ScanChoices::Create(
       doc_read_context, spec, bounds, {}, AllowVariableBloomFilter::kFalse)));
+}
+
+Result<bool> ScanChoicesTest::SkipTargetsUpToLowerBound() {
+  return choices_->SkipTargetsUpTo(choices_->lower_doc_key_);
 }
 
 bool ScanChoicesTest::IsScanChoicesFinished() {
@@ -543,6 +556,43 @@ TEST_F(ScanChoicesTest, HashColumnListsNoPermutationInTablet) {
   ASSERT_NE(from_base.request, nullptr);
   ASSERT_EQ(from_base.request->encoded_hash_keys().ShortDebugString(),
             in_range.request->encoded_hash_keys().ShortDebugString());
+}
+
+// prefix_length (DISTINCT) makes scan choices cover range columns that encoded_hash_keys does not
+// constrain. The scan starts at its lower bound, so the bound needs a component for each of them.
+TEST_F(ScanChoicesTest, HashColumnListsDistinctPrefix) {
+  const Schema schema(
+      {ColumnSchema("h", DataType::INT32, ColumnKind::HASH),
+       ColumnSchema("r1", DataType::INT32, ColumnKind::RANGE_ASC_NULL_FIRST),
+       ColumnSchema("r2", DataType::INT32, ColumnKind::RANGE_DESC_NULL_FIRST),
+       ColumnSchema("r3", DataType::INT32, ColumnKind::RANGE_ASC_NULL_FIRST)},
+      {10_ColId, 11_ColId, 12_ColId, 13_ColId});
+
+  ThreadSafeArena arena;
+  LWPgsqlReadRequestPB request(&arena);
+  auto* list = request.mutable_column_lists()->add_column_list()->mutable_list_value();
+  for (int32_t value : {1, 2}) {
+    list->add_elems()->set_int32_value(value);
+  }
+  const auto expanded = ASSERT_RESULT(ExpandHashColumnListChunk(
+      schema, request, HashColumnListChunk(), arena));
+  ASSERT_NE(expanded.request, nullptr);
+  ASSERT_EQ(HashColumnListChunkKeyCount(*expanded.request), 2U);
+  const auto hash_key_options = ASSERT_RESULT(HashKeyOptions::Decode(
+      expanded.request->encoded_hash_keys(), schema, /* is_forward_scan= */ true));
+
+  dockv::KeyEntryValues empty_components;
+  const DocKey empty_key;
+  for (size_t prefix_length = 0; prefix_length <= schema.num_key_columns(); ++prefix_length) {
+    SCOPED_TRACE(Format("prefix_length: $0", prefix_length));
+    DocPgsqlScanSpec spec(
+        schema, rocksdb::kDefaultQueryId, SharedSmallArena(), {}, empty_components,
+        nullptr /* condition */, std::nullopt /* hash_code */, std::nullopt /* max_hash_code */,
+        empty_key, /* is_forward_scan= */ true, empty_key, empty_key, prefix_length,
+        &hash_key_options);
+    InitializeScanChoicesInstance(schema, spec);
+    ASSERT_TRUE(ASSERT_RESULT(SkipTargetsUpToLowerBound()));
+  }
 }
 
 // A growing chunk stops after kHashColumnListVisitCap permutations even when few of them hash into
