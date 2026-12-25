@@ -120,9 +120,8 @@ public class TestPgSubscriptionPartitionUpdate
   }
 
   /**
-   * A routed UPDATE of a row missing from the partition: the write-only path
-   * learns of it from the rows-affected count, and has to report it as the
-   * not-found branch does, at the default log level.
+   * A routed UPDATE of a row missing from the partition is reported by the
+   * not-found branch, at the default log level, and inserts nothing.
    */
   @Test
   public void testUpdateOfMissingRowInPartitionIsReported() throws Exception {
@@ -152,10 +151,9 @@ public class TestPgSubscriptionPartitionUpdate
 
   /**
    * A partitioned root without a primary key whose partitions have their own:
-   * the root's key can't see a change of the partition's key, so an UPDATE
-   * that changes it, or that moves the row to another partition, must read the
-   * row.  Written blind, a row missing here would be re-created by the insert
-   * half of the change, where PG skips it and reports update_missing.
+   * an UPDATE of a row missing here that changes the partition's key, or moves
+   * the row to another partition, is skipped and reported as update_missing,
+   * as on PG.  The insert half of the key change must not re-create the row.
    */
   @Test
   public void testKeyChangeOfMissingRowUnderPkLessRoot() throws Exception {
