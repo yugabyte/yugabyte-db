@@ -3,7 +3,7 @@ description: |
   BackupScheduleDuration
 
   A length of time, as an amount of a time unit. A month is 30 days and a year 365 days. Part of
-  BackupScheduleSpec and BackupScheduleIntervalFrequency.
+  BackupScheduleSpec, BackupScheduleIntervalFrequency and BackupCreateSpec.
 type: object
 required:
   - amount

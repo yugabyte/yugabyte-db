@@ -8,7 +8,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
-import com.yugabyte.yw.commissioner.tasks.subtasks.DeleteBackupYb;
 import com.yugabyte.yw.common.CloudUtil;
 import com.yugabyte.yw.common.PlatformExecutorFactory;
 import com.yugabyte.yw.common.PlatformScheduler;
@@ -31,12 +30,10 @@ import com.yugabyte.yw.models.Backup;
 import com.yugabyte.yw.models.Backup.BackupCategory;
 import com.yugabyte.yw.models.Backup.BackupState;
 import com.yugabyte.yw.models.Customer;
-import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.Schedule;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageData;
-import com.yugabyte.yw.models.helpers.TaskType;
 import io.prometheus.metrics.core.metrics.Gauge;
 import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import java.time.Duration;
@@ -55,7 +52,6 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
-import org.apache.commons.lang3.StringUtils;
 import play.libs.Json;
 
 @Singleton
@@ -350,27 +346,18 @@ public class BackupGarbageCollector {
           backup.getBackupUUID());
       return;
     }
-    DeleteBackupYb.Params taskParams = new DeleteBackupYb.Params();
-    taskParams.customerUUID = customerUUID;
-    taskParams.backupUUID = backup.getBackupUUID();
-    UUID taskUUID = commissioner.submit(TaskType.DeleteBackupYb, taskParams);
-    String target =
-        !StringUtils.isEmpty(backup.getUniverseName())
-            ? backup.getUniverseName()
-            : String.format("univ-%s", backup.getUniverseUUID().toString());
+    UUID taskUUID =
+        backupHelper.submitDeleteBackupTask(
+            Customer.get(customerUUID),
+            backup,
+            false /* deleteForcefully */,
+            null /* storageConfigUUID */,
+            backup.getBackupUUID(),
+            "Expired Backup Deletion");
     log.info(
         "Submitted task to delete expired backup {}, task uuid = {}.",
         backup.getBackupUUID(),
         taskUUID);
-    CustomerTask.create(
-        Customer.get(customerUUID),
-        backup.getBackupUUID(),
-        taskUUID,
-        CustomerTask.TargetType.Backup,
-        CustomerTask.TaskType.Delete,
-        target,
-        null,
-        "Expired Backup Deletion");
   }
 
   /**

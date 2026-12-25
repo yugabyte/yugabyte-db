@@ -388,8 +388,18 @@ public class Backup extends Model {
 
   public static Backup create(
       UUID customerUUID, BackupTableParams params, BackupCategory category, BackupVersion version) {
+    return create(customerUUID, params, category, version, null /* backupUUID */);
+  }
+
+  /** As {@link #create(UUID, BackupTableParams, BackupCategory, BackupVersion)}; null: random. */
+  public static Backup create(
+      UUID customerUUID,
+      BackupTableParams params,
+      BackupCategory category,
+      BackupVersion version,
+      @Nullable UUID backupUUID) {
     Backup backup = new Backup();
-    backup.setBackupUUID(UUID.randomUUID());
+    backup.setBackupUUID(backupUUID != null ? backupUUID : UUID.randomUUID());
     Backup previousBackup = null;
     if (params.baseBackupUUID != null) {
       backup.setBaseBackupUUID(params.baseBackupUUID);
@@ -833,6 +843,14 @@ public class Backup extends Model {
       }
     }
     return expiredBackupsByCustomerUUID;
+  }
+
+  /**
+   * Whether transitionState allows moving the backup from the state this object last loaded to
+   * newState; transitionState itself reloads the state first.
+   */
+  public boolean canTransitionTo(BackupState newState) {
+    return ALLOWED_TRANSITIONS.containsEntry(getState(), newState);
   }
 
   public synchronized void transitionState(BackupState newState) {

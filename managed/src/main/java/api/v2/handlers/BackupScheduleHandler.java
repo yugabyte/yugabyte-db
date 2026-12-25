@@ -7,7 +7,6 @@ import static play.mvc.Http.Status.CONFLICT;
 import static play.mvc.Http.Status.NOT_FOUND;
 
 import api.v2.mappers.BackupScheduleMapper;
-import api.v2.mappers.StorageConfigMapper;
 import api.v2.models.BackupSchedule;
 import api.v2.models.BackupScheduleApiFilter;
 import api.v2.models.BackupScheduleCronFrequency;
@@ -40,8 +39,6 @@ import com.yugabyte.yw.models.Schedule;
 import com.yugabyte.yw.models.ScheduleTask;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
-import com.yugabyte.yw.models.configs.CustomerConfig;
-import com.yugabyte.yw.models.configs.CustomerConfig.ConfigType;
 import com.yugabyte.yw.models.helpers.CommonUtils;
 import com.yugabyte.yw.models.helpers.TaskType;
 import io.ebean.DB;
@@ -131,23 +128,7 @@ public class BackupScheduleHandler {
     Customer customer = Customer.getOrNotFound(cUUID);
     checkSpec(spec, false);
     Universe universe = Universe.getOrNotFound(spec.getUniverseUuid(), cUUID);
-    CustomerConfig storageConfig = CustomerConfig.get(cUUID, spec.getStorageConfigUuid());
-    if (storageConfig == null || storageConfig.getType() != ConfigType.STORAGE) {
-      throw new PlatformServiceException(
-          NOT_FOUND, "No storage configuration with UUID " + spec.getStorageConfigUuid());
-    }
-    if (!storageConfig.isActive()) {
-      ObjectNode error = Json.newObject();
-      error.put("code", STORAGE_CONFIG_NOT_ACTIVE);
-      error.put(
-          "message",
-          String.format(
-              "Storage configuration %s is %s, not ACTIVE",
-              storageConfig.getConfigUUID(),
-              StorageConfigMapper.INSTANCE.toStorageConfigInfo(storageConfig).getState()));
-      error.put("storage_config_uuid", storageConfig.getConfigUUID().toString());
-      throw new PlatformServiceException(CONFLICT, error);
-    }
+    StorageConfigHandler.getActiveOrThrow(cUUID, spec.getStorageConfigUuid());
     BackupRequestParams params = BackupScheduleMapper.toBackupRequestParams(cUUID, spec);
     // Frequencies, cron, incremental and point-in-time rules; no I/O.
     params.validateScheduleParams(backupHelper, universe);
@@ -505,16 +486,10 @@ public class BackupScheduleHandler {
       throw badRequest(
           "name, universe_uuid, storage_config_uuid, backup_type and frequency are required");
     }
-    if (!edit && spec.getBackupType() == BackupScheduleTableType.BackupScheduleTableTypeREDIS) {
-      throw badRequest("backup_type must be YSQL or YCQL");
+    if (!edit) {
+      checkNewBackupType(spec.getBackupType());
     }
-    if (spec.getKeyspaces() != null) {
-      for (BackupScheduleKeyspace keyspace : spec.getKeyspaces()) {
-        if (StringUtils.isBlank(keyspace.getKeyspace())) {
-          throw badRequest("Each keyspaces entry needs its keyspace");
-        }
-      }
-    }
+    checkKeyspaces(spec.getKeyspaces());
     if (spec.getFrequency() instanceof BackupScheduleIntervalFrequency interval) {
       checkDuration("frequency.interval", interval.getInterval());
     } else if (spec.getFrequency() instanceof BackupScheduleCronFrequency cron) {
@@ -530,7 +505,25 @@ public class BackupScheduleHandler {
     }
   }
 
-  private static void checkDuration(String field, BackupScheduleDuration duration) {
+  /** A backup type a new backup or schedule can have: YSQL or YCQL, not REDIS. */
+  static void checkNewBackupType(BackupScheduleTableType type) {
+    if (type == BackupScheduleTableType.BackupScheduleTableTypeREDIS) {
+      throw badRequest("backup_type must be YSQL or YCQL");
+    }
+  }
+
+  /** The keyspaces of a backup or schedule spec: each names its keyspace. */
+  static void checkKeyspaces(@Nullable List<BackupScheduleKeyspace> keyspaces) {
+    if (keyspaces != null) {
+      for (BackupScheduleKeyspace keyspace : keyspaces) {
+        if (StringUtils.isBlank(keyspace.getKeyspace())) {
+          throw badRequest("Each keyspaces entry needs its keyspace");
+        }
+      }
+    }
+  }
+
+  static void checkDuration(String field, BackupScheduleDuration duration) {
     if (duration == null || duration.getAmount() == null || duration.getUnit() == null) {
       throw badRequest(field + " needs an amount and a unit");
     }

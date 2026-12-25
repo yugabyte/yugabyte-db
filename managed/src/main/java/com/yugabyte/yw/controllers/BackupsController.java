@@ -297,6 +297,7 @@ public class BackupsController extends AuthenticatedController {
   })
   public Result createBackupYb(UUID customerUUID, Http.Request request) {
     BackupRequestParams taskParams = parseJsonAndValidate(request, BackupRequestParams.class);
+    taskParams.clearV2CreateParams();
     UUID taskUuid = backupHelper.createBackupTask(customerUUID, taskParams);
     auditService().createAuditEntry(request, Json.toJson(taskParams), taskUuid);
     return new YBPTask(taskUuid).asResult();
@@ -357,6 +358,7 @@ public class BackupsController extends AuthenticatedController {
   public Result createBackupScheduleAsync(UUID customerUUID, Http.Request request) {
     Customer customer = Customer.getOrBadRequest(customerUUID);
     BackupRequestParams requestParams = parseJsonAndValidate(request, BackupRequestParams.class);
+    requestParams.clearV2CreateParams();
     Universe universe = Universe.getOrBadRequest(requestParams.getUniverseUUID());
     BackupScheduleTaskParams taskParams =
         UniverseControllerRequestBinder.bindFormDataToUpgradeTaskParams(
@@ -402,6 +404,7 @@ public class BackupsController extends AuthenticatedController {
     Customer.getOrBadRequest(customerUUID);
 
     BackupRequestParams taskParams = parseJsonAndValidate(request, BackupRequestParams.class);
+    taskParams.clearV2CreateParams();
     validateScheduleTaskParams(taskParams, customerUUID);
 
     Schedule schedule =

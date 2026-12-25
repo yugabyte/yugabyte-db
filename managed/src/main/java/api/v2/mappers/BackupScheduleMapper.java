@@ -273,17 +273,7 @@ public interface BackupScheduleMapper {
     params.setUniverseUUID(spec.getUniverseUuid());
     params.storageConfigUUID = spec.getStorageConfigUuid();
     params.backupType = toV1TableType(spec.getBackupType());
-    params.keyspaceTableList = new ArrayList<>();
-    if (spec.getKeyspaces() != null) {
-      for (BackupScheduleKeyspace keyspace : spec.getKeyspaces()) {
-        KeyspaceTable keyspaceTable = new KeyspaceTable();
-        keyspaceTable.keyspace = keyspace.getKeyspace();
-        if (keyspace.getTableUuids() != null) {
-          keyspaceTable.tableUUIDList = new ArrayList<>(keyspace.getTableUuids());
-        }
-        params.keyspaceTableList.add(keyspaceTable);
-      }
-    }
+    params.keyspaceTableList = toKeyspaceTableList(spec.getKeyspaces());
     if (spec.getFrequency() instanceof BackupScheduleCronFrequency cron) {
       params.cronExpression = cron.getCronExpression();
       params.useLocalTimezone = !Boolean.FALSE.equals(cron.getUseLocalTimezone());
@@ -309,6 +299,22 @@ public interface BackupScheduleMapper {
     params.useTablespaces = Boolean.TRUE.equals(spec.getUseTablespaces());
     params.setUseRoles(Boolean.TRUE.equals(spec.getUseRoles()));
     return params;
+  }
+
+  /** The v1 keyspace list of the keyspaces of a backup or schedule spec; empty for none. */
+  static List<KeyspaceTable> toKeyspaceTableList(@Nullable List<BackupScheduleKeyspace> keyspaces) {
+    List<KeyspaceTable> keyspaceTables = new ArrayList<>();
+    if (keyspaces != null) {
+      for (BackupScheduleKeyspace keyspace : keyspaces) {
+        KeyspaceTable keyspaceTable = new KeyspaceTable();
+        keyspaceTable.keyspace = keyspace.getKeyspace();
+        if (keyspace.getTableUuids() != null) {
+          keyspaceTable.tableUUIDList = new ArrayList<>(keyspace.getTableUuids());
+        }
+        keyspaceTables.add(keyspaceTable);
+      }
+    }
+    return keyspaceTables;
   }
 
   /** The v1 table type of a backup type; null for none. */

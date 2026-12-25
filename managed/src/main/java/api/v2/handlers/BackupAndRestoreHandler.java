@@ -3,16 +3,21 @@
 package api.v2.handlers;
 
 import static com.yugabyte.yw.models.helpers.CommonUtils.performPagedQuery;
+import static play.mvc.Http.Status.BAD_REQUEST;
+import static play.mvc.Http.Status.CONFLICT;
 import static play.mvc.Http.Status.NOT_FOUND;
+import static play.mvc.Http.Status.UNPROCESSABLE_ENTITY;
 
 import api.v2.mappers.BackupMapper;
 import api.v2.mappers.GflagsMetadataMapper;
 import api.v2.mappers.RestoreMapper;
 import api.v2.models.BackupApiFilter;
+import api.v2.models.BackupCreateSpec;
 import api.v2.models.BackupKeyspaceTables;
 import api.v2.models.BackupPagedQuerySpec;
 import api.v2.models.BackupPagedResp;
 import api.v2.models.BackupRegionLocation;
+import api.v2.models.BackupScheduleTableType;
 import api.v2.models.GflagMetadata;
 import api.v2.models.IncrementalBackupPagedQuerySpec;
 import api.v2.models.IncrementalBackupPagedResp;
@@ -22,20 +27,32 @@ import api.v2.models.RestoreKeyspacePagedQuerySpec;
 import api.v2.models.RestoreKeyspacePagedResp;
 import api.v2.models.RestorePagedQuerySpec;
 import api.v2.models.RestorePagedResp;
+import api.v2.models.YBATask;
 import api.v2.utils.NormalizedPaginationSpec;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.backuprestore.BackupHelper;
 import com.yugabyte.yw.common.backuprestore.BackupUtil;
+import com.yugabyte.yw.forms.BackupRequestParams;
 import com.yugabyte.yw.forms.BackupTableParams.ActionType;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.ybc.YbcGflags;
 import com.yugabyte.yw.models.Backup;
 import com.yugabyte.yw.models.Backup.BackupState;
+import com.yugabyte.yw.models.Backup.StorageConfigType;
 import com.yugabyte.yw.models.BackupResp;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Restore;
 import com.yugabyte.yw.models.RestoreKeyspace;
+import com.yugabyte.yw.models.TaskInfo;
+import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.filters.BackupFilter;
 import com.yugabyte.yw.models.filters.RestoreFilter;
+import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.paging.BackupPagedApiResponse;
 import com.yugabyte.yw.models.paging.BackupPagedQuery;
 import com.yugabyte.yw.models.paging.PagedQuery.SortDirection;
@@ -49,14 +66,39 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
+import javax.annotation.Nullable;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
+import play.libs.Json;
 
 @Singleton
 public class BackupAndRestoreHandler {
+
+  public static final String UNIVERSE_LOCKED = BackupScheduleHandler.UNIVERSE_LOCKED;
+  public static final String STORAGE_CONFIG_NOT_ACTIVE = StorageConfigHandler.NOT_ACTIVE;
+  public static final String BACKUPS_DISABLED = "BACKUPS_DISABLED";
+  public static final String BACKUP_TYPE_DISABLED = "BACKUP_TYPE_DISABLED";
+  public static final String YBC_REQUIRED = "YBC_REQUIRED";
+  public static final String BASE_BACKUP_MISMATCH = "BASE_BACKUP_MISMATCH";
+  public static final String NO_COMPLETED_BACKUP_IN_CHAIN = "NO_COMPLETED_BACKUP_IN_CHAIN";
+  public static final String BACKUP_IN_PROGRESS = "BACKUP_IN_PROGRESS";
+  public static final String BACKUP_DELETING = "BACKUP_DELETING";
+  public static final String INCREMENTAL_BACKUP_NOT_DELETABLE = "INCREMENTAL_BACKUP_NOT_DELETABLE";
+  public static final String STORAGE_CONFIG_NOT_FOUND = "STORAGE_CONFIG_NOT_FOUND";
+  public static final String STORAGE_CONFIG_TYPE_MISMATCH = "STORAGE_CONFIG_TYPE_MISMATCH";
+
+  private final BackupHelper backupHelper;
+
+  @Inject
+  public BackupAndRestoreHandler(BackupHelper backupHelper) {
+    this.backupHelper = backupHelper;
+  }
 
   public List<GflagMetadata> listYbcGflagsMetadata() {
     return GflagsMetadataMapper.INSTANCE.toGflagMetadataList(YbcGflags.ybcGflagsMetadata.values());
@@ -72,21 +114,282 @@ public class BackupAndRestoreHandler {
 
   public api.v2.models.Backup getBackup(UUID cUUID, UUID bUUID) {
     Customer.getOrNotFound(cUUID);
-    Backup backup =
-        Backup.maybeGet(cUUID, bUUID)
-            // Not the rows older restore tasks left in the backup table, which pageListBackups
-            // never returns, nor hidden xCluster bootstrap backups, which it returns only with
-            // show_hidden; the operation's description says so.
-            .filter(
-                b ->
-                    !b.isHidden()
-                        && (b.getBackupInfo().actionType == null
-                            || b.getBackupInfo().actionType == ActionType.CREATE))
-            .orElseThrow(
-                () ->
-                    new PlatformServiceException(
-                        NOT_FOUND, "Cannot find backup " + bUUID + " for customer " + cUUID));
+    Backup backup = getListedOrNotFound(cUUID, bUUID);
     return toV2Backup(BackupUtil.toBackupResp(backup), BackupUtil.isStorageLocationMasked(cUUID));
+  }
+
+  /**
+   * A backup that get, create and delete can name. Not the rows older restore tasks left in the
+   * backup table, which pageListBackups never returns, nor hidden xCluster bootstrap backups, which
+   * it returns only with show_hidden; the operations' descriptions say so.
+   */
+  private static Backup getListedOrNotFound(UUID cUUID, UUID bUUID) {
+    return Backup.maybeGet(cUUID, bUUID)
+        .filter(
+            b ->
+                !b.isHidden()
+                    && (b.getBackupInfo().actionType == null
+                        || b.getBackupInfo().actionType == ActionType.CREATE))
+        .orElseThrow(
+            () ->
+                new PlatformServiceException(
+                    NOT_FOUND, "Cannot find backup " + bUUID + " for customer " + cUUID));
+  }
+
+  public YBATask createBackup(UUID cUUID, BackupCreateSpec spec) {
+    Customer.getOrNotFound(cUUID);
+    if (spec.getUniverseUuid() == null
+        || spec.getStorageConfigUuid() == null
+        || spec.getBackupType() == null) {
+      throw new PlatformServiceException(
+          BAD_REQUEST, "universe_uuid, storage_config_uuid and backup_type are required");
+    }
+    BackupScheduleHandler.checkNewBackupType(spec.getBackupType());
+    BackupScheduleHandler.checkKeyspaces(spec.getKeyspaces());
+    Universe universe = Universe.getOrNotFound(spec.getUniverseUuid(), cUUID);
+    StorageConfigHandler.getActiveOrThrow(cUUID, spec.getStorageConfigUuid());
+    if ("false".equalsIgnoreCase(universe.getConfig().get(Universe.TAKE_BACKUPS))) {
+      throw error(
+          UNPROCESSABLE_ENTITY,
+          BACKUPS_DISABLED,
+          "Universe " + universe.getUniverseUUID() + " is set to take no backups",
+          "universe_uuid",
+          universe.getUniverseUUID());
+    }
+    if (universe.getUniverseDetails().updateInProgress) {
+      throw error(
+          CONFLICT,
+          UNIVERSE_LOCKED,
+          "A task holds universe " + universe.getUniverseUUID(),
+          "universe_uuid",
+          universe.getUniverseUUID());
+    }
+    UserIntent intent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
+    if ((spec.getBackupType() == BackupScheduleTableType.BackupScheduleTableTypeYSQL
+            && !intent.enableYSQL)
+        || (spec.getBackupType() == BackupScheduleTableType.BackupScheduleTableTypeYCQL
+            && !intent.enableYCQL)) {
+      throw error(
+          UNPROCESSABLE_ENTITY,
+          BACKUP_TYPE_DISABLED,
+          "Universe "
+              + universe.getUniverseUUID()
+              + " has its "
+              + spec.getBackupType()
+              + " API off",
+          "universe_uuid",
+          universe.getUniverseUUID());
+    }
+    if ((spec.getBaseBackupUuid() != null || Boolean.TRUE.equals(spec.getPointInTimeRestore()))
+        && !universe.isYbcEnabled()) {
+      throw error(
+          UNPROCESSABLE_ENTITY,
+          YBC_REQUIRED,
+          "Incremental and point-in-time-restore backups need YB-Controller, which universe "
+              + universe.getUniverseUUID()
+              + " doesn't have",
+          "universe_uuid",
+          universe.getUniverseUUID());
+    }
+    if (spec.getBaseBackupUuid() != null) {
+      checkBaseBackup(cUUID, spec);
+    }
+    if (spec.getRetention() != null) {
+      BackupScheduleHandler.checkDuration("retention", spec.getRetention());
+    }
+    BackupRequestParams params = BackupMapper.toBackupRequestParams(cUUID, spec);
+    // The task creates the backup with this UUID, so that the response can name it.
+    params.newBackupUUID = UUID.randomUUID();
+    UUID taskUUID = backupHelper.createBackupTask(cUUID, params);
+    return new YBATask().taskUuid(taskUUID).resourceUuid(params.newBackupUUID);
+  }
+
+  private static void checkBaseBackup(UUID cUUID, BackupCreateSpec spec) {
+    Backup base = getListedOrNotFound(cUUID, spec.getBaseBackupUuid());
+    if (base.isIncrementalBackup()
+        || !base.getUniverseUUID().equals(spec.getUniverseUuid())
+        || !base.getStorageConfigUUID().equals(spec.getStorageConfigUuid())) {
+      throw error(
+          UNPROCESSABLE_ENTITY,
+          BASE_BACKUP_MISMATCH,
+          "Backup "
+              + base.getBackupUUID()
+              + " isn't a full backup of universe "
+              + spec.getUniverseUuid()
+              + " with storage configuration "
+              + spec.getStorageConfigUuid(),
+          "base_backup_uuid",
+          base.getBackupUUID());
+    }
+    if (Backup.getLastSuccessfulBackupInChain(cUUID, base.getBackupUUID()) == null) {
+      throw error(
+          UNPROCESSABLE_ENTITY,
+          NO_COMPLETED_BACKUP_IN_CHAIN,
+          "The chain of backup " + base.getBackupUUID() + " has no completed backup",
+          "base_backup_uuid",
+          base.getBackupUUID());
+    }
+  }
+
+  public YBATask deleteBackup(UUID cUUID, UUID bUUID, @Nullable UUID storageConfigUUID) {
+    Customer customer = Customer.getOrNotFound(cUUID);
+    Backup backup = getListedOrNotFound(cUUID, bUUID);
+    if (backup.getState() == BackupState.Deleted) {
+      throw new PlatformServiceException(NOT_FOUND, "Backup " + bUUID + " is deleted");
+    }
+    if (storageConfigUUID != null) {
+      checkStorageConfigOverride(cUUID, backup, storageConfigUUID);
+    }
+    // A repeated delete gets the task still queueing the backup for deletion, unless it asks for
+    // another storage config than that task deletes the files with: the task's override, or else
+    // the backup's own, which holds the override of a v1 deleteYb task that carries none (one
+    // submitted before v1 passed its override to the task).
+    List<TaskInfo> deleting = incompleteDeleteTasks(backup);
+    Optional<TaskInfo> queueing =
+        deleting.stream().filter(task -> task.getTaskType() == TaskType.DeleteBackupYb).findFirst();
+    if (queueing.isPresent()) {
+      JsonNode queueingConfig = queueing.get().getTaskParams().get("storageConfigUUID");
+      UUID deletingWith =
+          queueingConfig == null || queueingConfig.isNull()
+              ? backup.getStorageConfigUUID()
+              : UUID.fromString(queueingConfig.asText());
+      UUID requested =
+          storageConfigUUID != null ? storageConfigUUID : backup.getStorageConfigUUID();
+      if (!Objects.equals(deletingWith, requested)) {
+        throw error(
+            CONFLICT,
+            BACKUP_DELETING,
+            "Task "
+                + queueing.get().getUuid()
+                + " is deleting backup "
+                + bUUID
+                + " with another storage configuration",
+            "task_uuid",
+            queueing.get().getUuid());
+      }
+      return new YBATask().taskUuid(queueing.get().getUuid()).resourceUuid(bUUID);
+    }
+    // v1's older delete deletes the one backup itself, without queuing it or its chain, so it
+    // isn't a task this request can return.
+    Optional<TaskInfo> legacy =
+        deleting.stream()
+            .filter(
+                task ->
+                    task.getTaskType() == TaskType.DeleteBackup
+                        && bUUID
+                            .toString()
+                            .equals(task.getTaskParams().path("backupUUID").asText()))
+            .findFirst();
+    if (legacy.isPresent()) {
+      throw error(
+          CONFLICT,
+          BACKUP_DELETING,
+          "Task " + legacy.get().getUuid() + " is deleting backup " + bUUID,
+          "task_uuid",
+          legacy.get().getUuid());
+    }
+    if (Backup.DELETION_STATES.contains(backup.getState())) {
+      throw error(
+          CONFLICT,
+          BACKUP_DELETING,
+          "Backup " + bUUID + " is already " + backup.getState(),
+          "backup_state",
+          backup.getState());
+    }
+    if (backup.getState() == BackupState.InProgress) {
+      throw error(
+          CONFLICT,
+          BACKUP_IN_PROGRESS,
+          "Backup " + bUUID + " is being taken",
+          "backup_uuid",
+          bUUID);
+    }
+    if (backup.isParentBackup()) {
+      List<Backup> running =
+          Backup.fetchAllBackupsByBaseBackupUUID(cUUID, bUUID, BackupState.InProgress);
+      if (!running.isEmpty()) {
+        UUID runningUUID = running.get(0).getBackupUUID();
+        throw error(
+            CONFLICT,
+            BACKUP_IN_PROGRESS,
+            "Backup " + runningUUID + " of the chain of " + bUUID + " is being taken",
+            "backup_uuid",
+            runningUUID);
+      }
+    } else if (backup.getState() == BackupState.Completed) {
+      throw error(
+          UNPROCESSABLE_ENTITY,
+          INCREMENTAL_BACKUP_NOT_DELETABLE,
+          "A completed incremental backup is deleted only with its full backup "
+              + backup.getBaseBackupUUID(),
+          "base_backup_uuid",
+          backup.getBaseBackupUUID());
+    }
+    if (storageConfigUUID == null
+        && CustomerConfig.get(cUUID, backup.getStorageConfigUUID()) == null) {
+      throw error(
+          UNPROCESSABLE_ENTITY,
+          STORAGE_CONFIG_NOT_FOUND,
+          "The storage configuration of backup "
+              + bUUID
+              + " no longer exists; pass storage_config_uuid",
+          "storage_config_uuid",
+          backup.getStorageConfigUUID());
+    }
+    UUID taskUUID =
+        backupHelper.submitDeleteBackupTask(
+            customer,
+            backup,
+            false /* deleteForcefully */,
+            storageConfigUUID,
+            backup.getUniverseUUID(),
+            null /* taskUserEmail */);
+    return new YBATask().taskUuid(taskUUID).resourceUuid(bUUID);
+  }
+
+  /** As v1 edit backup checks the storage config it assigns: existing, ACTIVE, of its type. */
+  private static void checkStorageConfigOverride(
+      UUID cUUID, Backup backup, UUID storageConfigUUID) {
+    CustomerConfig override = StorageConfigHandler.getActiveOrThrow(cUUID, storageConfigUUID);
+    StorageConfigType backupType = backup.getBackupInfo().storageConfigType;
+    if (backupType != null && !backupType.name().equals(override.getName())) {
+      throw error(
+          UNPROCESSABLE_ENTITY,
+          STORAGE_CONFIG_TYPE_MISMATCH,
+          "Backup "
+              + backup.getBackupUUID()
+              + " is stored in "
+              + backupType
+              + ", not "
+              + override.getName(),
+          "storage_config_uuid",
+          storageConfigUUID);
+    }
+  }
+
+  /**
+   * The incomplete top-level delete tasks of this backup and of the full backup of its chain, from
+   * v1, v2 or the backup garbage collector. A DeleteBackupYb task of the full backup queues its
+   * chain too; v1's older DeleteBackup deletes only its own backup.
+   */
+  private static List<TaskInfo> incompleteDeleteTasks(Backup backup) {
+    return Stream.of(backup.getBackupUUID(), backup.getBaseBackupUUID())
+        .distinct()
+        .flatMap(
+            uuid ->
+                TaskInfo.findIncompleteDeleteBackupTasks(backup.getCustomerUUID(), uuid).stream())
+        // A subtask, such as a universe destroy's, has no CustomerTask that the task API knows.
+        .filter(task -> task.getParentUuid() == null)
+        .collect(Collectors.toList());
+  }
+
+  private static PlatformServiceException error(
+      int status, String code, String message, String field, Object value) {
+    ObjectNode error = Json.newObject();
+    error.put("code", code);
+    error.put("message", message);
+    error.put(field, String.valueOf(value));
+    return new PlatformServiceException(status, error);
   }
 
   public IncrementalBackupPagedResp pageListIncrementalBackups(

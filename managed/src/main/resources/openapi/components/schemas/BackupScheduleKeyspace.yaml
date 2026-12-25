@@ -2,7 +2,8 @@ title: BackupScheduleKeyspace
 description: |
   BackupScheduleKeyspace
 
-  A keyspace (YCQL) or database (YSQL) a backup schedule backs up. Part of BackupScheduleSpec.
+  A keyspace (YCQL) or database (YSQL) a backup or backup schedule backs up. Part of
+  BackupScheduleSpec and BackupCreateSpec.
 type: object
 properties:
   keyspace:

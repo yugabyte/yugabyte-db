@@ -28,9 +28,12 @@ For operations marked with "x-yba-api-stream-response: true" this script ensures
 a binary success response, since the extension makes the generated client hand back the raw HTTP
 response instead of a decoded model.
 
+For operations marked with "x-yba-api-accepted: true" this script ensures the operation's success
+response is a 202 and not a 200, since the extension makes the generated controller answer 202.
+
 For operations marked with "x-yba-api-idempotent: true" this script adds the Idempotency-Key
-header parameter (components/parameters/IdempotencyKey.yaml, the source of truth for it), the 409
-it can cause and a 422 response, and writes the result back to openapi.yaml, which the server and
+header parameter (components/parameters/IdempotencyKey.yaml, the source of truth for it), and the
+409 and 422 it can cause, to the operation's own descriptions of those codes if it has them, and writes the result back to openapi.yaml, which the server and
 client generators read. The parameter carries "x-yba-api-idempotency-key: true", which keeps it out
 of the generated server signatures. The operation must be a mutating, authenticated one, and no
 operation may declare the parameter itself.
@@ -54,6 +57,7 @@ X_YBA_API_STREAM_RESPONSE = "x-yba-api-stream-response"
 X_YBA_API_CONDITIONAL_GET = "x-yba-api-conditional-get"
 X_YBA_API_IDEMPOTENT = "x-yba-api-idempotent"
 X_YBA_API_IDEMPOTENCY_KEY = "x-yba-api-idempotency-key"
+X_YBA_API_ACCEPTED = "x-yba-api-accepted"
 # The header parameter x-yba-api-idempotent expands to, and what it adds to the responses.
 IDEMPOTENCY_KEY_PARAM_PATH = ("../src/main/resources/openapi/components/parameters/"
                               "IdempotencyKey.yaml")
@@ -75,6 +79,7 @@ X_YBA_API_EXTENSIONS = frozenset([
     X_YBA_API_CONDITIONAL_GET,
     X_YBA_API_IDEMPOTENT,
     X_YBA_API_IDEMPOTENCY_KEY,
+    X_YBA_API_ACCEPTED,
 ])
 DEPRECATED_MSG_FMT = "<b style=\"color:#ff0000\">Deprecated since YBA version {}.</b></p>"
 PREVIEW_MSG_FMT = ("<b style=\"color:#FFA500\">WARNING: This is a preview API in YBA version {}"
@@ -359,6 +364,30 @@ def process_stream_response_in_paths():
         raise Exception(", ".join(errMsgs))
 
 
+# Validates x-yba-api-accepted, which makes the generated controller answer 202 instead of 200.
+def process_accepted_in_paths():
+    errMsgs = []
+    for path, path_details in global_path_list.items():
+        for method, method_details in path_details.items():
+            if method not in http_methods or X_YBA_API_ACCEPTED not in method_details:
+                continue
+            accepted = method_details[X_YBA_API_ACCEPTED]
+            location = method + " method of path " + path
+            responses = method_details.get("responses", {})
+            if not isinstance(accepted, bool):
+                errMsgs.append(X_YBA_API_ACCEPTED + " must be a boolean in " + location)
+            elif accepted and ("202" not in responses or "200" in responses):
+                errMsgs.append(X_YBA_API_ACCEPTED + " is set in " + location +
+                               ", which must have a 202 response and no 200")
+            elif accepted and not has_json_body(responses["202"]):
+                # The template answers 202 only for a JSON body: with none, or a file, it
+                # answers 200 whatever the spec says.
+                errMsgs.append(X_YBA_API_ACCEPTED + " is set in " + location +
+                               ", whose 202 response must have a JSON body")
+    if errMsgs:
+        raise Exception(", ".join(errMsgs))
+
+
 # Expands x-yba-api-idempotent, see the module docstring. Works on global_openapi_dict, which it
 # then writes back to openapi.yaml for the server and client generators, and refreshes the copies
 # the later steps work on.
@@ -404,7 +433,10 @@ def expand_idempotent_operations():
             if IDEMPOTENCY_CONFLICT_DESC not in conflict.get("description", ""):
                 conflict["description"] = (conflict.get("description", "").rstrip(". ") +
                                            ". " + IDEMPOTENCY_CONFLICT_DESC)
-            responses.setdefault("422", {"description": IDEMPOTENCY_MISMATCH_DESC})
+            mismatch = responses.setdefault("422", {"description": IDEMPOTENCY_MISMATCH_DESC})
+            if IDEMPOTENCY_MISMATCH_DESC not in mismatch.get("description", ""):
+                mismatch["description"] = (mismatch.get("description", "").rstrip(". ") +
+                                           ". " + IDEMPOTENCY_MISMATCH_DESC)
             expanded = True
     if errMsgs:
         raise Exception(", ".join(errMsgs))
@@ -428,6 +460,13 @@ def resolve_ref(obj):
     for part in ref.lstrip("#/").split("/"):
         node = node[part]
     return resolve_ref(node)
+
+
+# checks that a response has a JSON body that isn't a binary payload
+def has_json_body(response):
+    json_content = resolve_ref(response).get("content", {}).get("application/json")
+    return (isinstance(json_content, dict) and
+            resolve_ref(json_content.get("schema", {})).get("format") != "binary")
 
 
 # checks if any success response of this operation returns a binary payload
@@ -495,6 +534,8 @@ logger.info("Validating " + X_YBA_API_PREFIX + "* vendor extension names")
 validate_vendor_ext_names()
 logger.info("Validating " + X_YBA_API_STREAM_RESPONSE + " in paths")
 process_stream_response_in_paths()
+logger.info("Validating " + X_YBA_API_ACCEPTED + " in paths")
+process_accepted_in_paths()
 logger.info("Expanding " + X_YBA_API_IDEMPOTENT + " in paths")
 expand_idempotent_operations()
 remove_internal_components()

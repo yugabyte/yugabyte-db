@@ -4691,6 +4691,22 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     }
   }
 
+  /**
+   * The UUID the v2 create gave the backup this task creates, so that it can return it before the
+   * task runs. Null when the params have none, or when a backup already has it, which only an
+   * earlier attempt of this task can have created if it then failed to record the backup's UUID in
+   * the task's params (the TaskInfo update in createAllBackupSubtasks).
+   */
+  @Nullable
+  static UUID unusedNewBackupUUID(BackupRequestParams params) {
+    UUID uuid = params.newBackupUUID;
+    if (uuid == null || Backup.maybeGet(uuid).isEmpty()) {
+      return uuid;
+    }
+    log.warn("Backup {} already exists; the new backup gets another UUID", uuid);
+    return null;
+  }
+
   protected Backup createAllBackupSubtasks(
       BackupRequestParams backupRequestParams,
       SubTaskGroupType subTaskGroupType,
@@ -4758,7 +4774,8 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
               ybcBackup
                   ? Backup.BackupCategory.YB_CONTROLLER
                   : Backup.BackupCategory.YB_BACKUP_SCRIPT,
-              Backup.BackupVersion.V2);
+              Backup.BackupVersion.V2,
+              unusedNewBackupUUID(backupRequestParams));
       backupRequestParams.backupUUID = backup.getBackupUUID();
       if (ybcBackup) {
         backup.getBackupInfo().initializeBackupDBStates();

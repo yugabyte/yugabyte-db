@@ -280,6 +280,30 @@ public class StorageConfigHandler {
         .anyMatch(task -> task.getType() == CustomerTask.TaskType.Delete);
   }
 
+  /**
+   * The customer's storage config that a backup or a schedule is about to use: 404 when there is
+   * none, 409 NOT_ACTIVE while it is validated or deleted.
+   */
+  public static CustomerConfig getActiveOrThrow(UUID cUUID, UUID configUUID) {
+    CustomerConfig config = CustomerConfig.get(cUUID, configUUID);
+    if (config == null || config.getType() != ConfigType.STORAGE) {
+      throw new PlatformServiceException(
+          NOT_FOUND, "No storage configuration with UUID " + configUUID);
+    }
+    if (!config.isActive()) {
+      ObjectNode error = Json.newObject();
+      error.put("code", NOT_ACTIVE);
+      error.put(
+          "message",
+          String.format(
+              "Storage configuration %s is %s, not ACTIVE",
+              configUUID, StorageConfigMapper.INSTANCE.toStorageConfigInfo(config).getState()));
+      error.put("storage_config_uuid", configUUID.toString());
+      throw new PlatformServiceException(CONFLICT, error);
+    }
+    return config;
+  }
+
   private static PlatformServiceException notActive(CustomerConfig stored, String verb) {
     ObjectNode error = Json.newObject();
     error.put("code", NOT_ACTIVE);

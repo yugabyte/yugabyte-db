@@ -17,7 +17,9 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -37,6 +39,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableList;
 import com.yugabyte.yw.commissioner.Common.CloudType;
+import com.yugabyte.yw.commissioner.tasks.subtasks.DeleteBackupYb;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.PlatformServiceException;
@@ -49,6 +52,7 @@ import com.yugabyte.yw.common.rbac.PermissionInfo.Action;
 import com.yugabyte.yw.common.rbac.PermissionInfo.ResourceType;
 import com.yugabyte.yw.forms.BackupRequestParams;
 import com.yugabyte.yw.forms.BackupTableParams;
+import com.yugabyte.yw.forms.ITaskParams;
 import com.yugabyte.yw.forms.RestoreBackupParams;
 import com.yugabyte.yw.forms.RestoreBackupParams.BackupStorageInfo;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
@@ -328,6 +332,7 @@ public class BackupsControllerTest extends FakeDBApplication {
     // Only the v2 create may set these.
     bodyJson.put("newScheduleUUID", UUID.randomUUID().toString());
     bodyJson.put("validateStorageConfigInTask", true);
+    bodyJson.put("newBackupUUID", UUID.randomUUID().toString());
     ArgumentCaptor<BackupScheduleTaskParams> taskParams =
         ArgumentCaptor.forClass(BackupScheduleTaskParams.class);
     Result r = createBackupScheduleAsync(bodyJson, null);
@@ -335,6 +340,40 @@ public class BackupsControllerTest extends FakeDBApplication {
     verify(mockCommissioner).submit(any(), taskParams.capture());
     assertNull(taskParams.getValue().newScheduleUUID);
     assertFalse(taskParams.getValue().validateStorageConfigInTask);
+    assertNull(taskParams.getValue().getScheduleParams().newBackupUUID);
+  }
+
+  @Test
+  public void testCreateBackupYbIgnoresV2CreateParams() {
+    when(mockBackupHelper.createBackupTask(any(), any())).thenReturn(fakeTaskUUID);
+    ObjectNode bodyJson = Json.newObject();
+    bodyJson.put("universeUUID", defaultUniverse.getUniverseUUID().toString());
+    bodyJson.put("backupType", "PGSQL_TABLE_TYPE");
+    bodyJson.put("storageConfigUUID", customerConfig.getConfigUUID().toString());
+    // Only the v2 create may name the backup.
+    bodyJson.put("newBackupUUID", UUID.randomUUID().toString());
+    Result r = createBackupYb(bodyJson, null);
+    assertEquals(OK, r.status());
+    ArgumentCaptor<BackupRequestParams> params = ArgumentCaptor.forClass(BackupRequestParams.class);
+    verify(mockBackupHelper).createBackupTask(any(), params.capture());
+    assertNull(params.getValue().newBackupUUID);
+  }
+
+  @Test
+  public void testCreateScheduledBackupIgnoresV2CreateParams() {
+    ObjectNode bodyJson = Json.newObject();
+    bodyJson.put("universeUUID", defaultUniverse.getUniverseUUID().toString());
+    bodyJson.put("storageConfigUUID", customerConfig.getConfigUUID().toString());
+    bodyJson.put("cronExpression", "0 */2 * * *");
+    bodyJson.put("scheduleName", "schedule-v1-sync");
+    bodyJson.put("backupType", "PGSQL_TABLE_TYPE");
+    bodyJson.put("newBackupUUID", UUID.randomUUID().toString());
+    Result r = createBackupSchedule(bodyJson, null);
+    assertEquals(OK, r.status());
+    Schedule schedule =
+        Schedule.getScheduleByUniverseWithName(
+            "schedule-v1-sync", defaultUniverse.getUniverseUUID(), defaultCustomer.getUuid());
+    assertNull(Json.fromJson(schedule.getTaskParams(), BackupRequestParams.class).newBackupUUID);
   }
 
   @Test
@@ -1231,6 +1270,8 @@ public class BackupsControllerTest extends FakeDBApplication {
     BackupTableParams bp = new BackupTableParams();
     ReflectionTestUtils.setField(mockBackupHelper, "commissioner", mockCommissioner);
     when(mockBackupHelper.createDeleteBackupTasks(any(), any())).thenCallRealMethod();
+    when(mockBackupHelper.submitDeleteBackupTask(any(), any(), anyBoolean(), any(), any(), any()))
+        .thenCallRealMethod();
     bp.storageConfigUUID = customerConfig.getConfigUUID();
     bp.setUniverseUUID(UUID.randomUUID());
     Backup backup = Backup.create(defaultCustomer.getUuid(), bp);
@@ -1260,6 +1301,8 @@ public class BackupsControllerTest extends FakeDBApplication {
     CustomerConfig customerConfig = ModelFactory.createS3StorageConfig(defaultCustomer, "TEST6");
     BackupTableParams bp = new BackupTableParams();
     when(mockBackupHelper.createDeleteBackupTasks(any(), any())).thenCallRealMethod();
+    when(mockBackupHelper.submitDeleteBackupTask(any(), any(), anyBoolean(), any(), any(), any()))
+        .thenCallRealMethod();
     bp.storageConfigUUID = customerConfig.getConfigUUID();
     bp.setUniverseUUID(UUID.randomUUID());
     Backup backup = Backup.create(defaultCustomer.getUuid(), bp);
@@ -1286,6 +1329,8 @@ public class BackupsControllerTest extends FakeDBApplication {
     bp.storageConfigUUID = invalidStorageConfigUUID;
     ReflectionTestUtils.setField(mockBackupHelper, "commissioner", mockCommissioner);
     when(mockBackupHelper.createDeleteBackupTasks(any(), any())).thenCallRealMethod();
+    when(mockBackupHelper.submitDeleteBackupTask(any(), any(), anyBoolean(), any(), any(), any()))
+        .thenCallRealMethod();
     bp.setUniverseUUID(UUID.randomUUID());
     Backup backup = Backup.create(defaultCustomer.getUuid(), bp);
     backup.transitionState(BackupState.Completed);
@@ -1309,6 +1354,12 @@ public class BackupsControllerTest extends FakeDBApplication {
     assertAuditEntry(1, defaultCustomer.getUuid());
     backup = Backup.getOrBadRequest(defaultCustomer.getUuid(), backup.getBackupUUID());
     assertEquals(customerConfig.getConfigUUID(), backup.getBackupInfo().storageConfigUUID);
+    // The task gets the override too, for the chain and the keyspaces' entries it queues.
+    ArgumentCaptor<ITaskParams> taskParams = ArgumentCaptor.forClass(ITaskParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.DeleteBackupYb), taskParams.capture());
+    assertEquals(
+        customerConfig.getConfigUUID(),
+        ((DeleteBackupYb.Params) taskParams.getValue()).storageConfigUUID);
   }
 
   @Test
@@ -1320,6 +1371,8 @@ public class BackupsControllerTest extends FakeDBApplication {
     Backup backup = Backup.create(defaultCustomer.getUuid(), bp);
     backup.transitionState(BackupState.Completed);
     when(mockBackupHelper.createDeleteBackupTasks(any(), any())).thenCallRealMethod();
+    when(mockBackupHelper.submitDeleteBackupTask(any(), any(), anyBoolean(), any(), any(), any()))
+        .thenCallRealMethod();
 
     List<String> backupUUIDList = new ArrayList<>();
     backupUUIDList.add(backup.getBackupUUID().toString());
@@ -1874,6 +1927,8 @@ public class BackupsControllerTest extends FakeDBApplication {
     backupUUIDList.add(backup.getBackupUUID().toString());
     ReflectionTestUtils.setField(mockBackupHelper, "commissioner", mockCommissioner);
     when(mockBackupHelper.createDeleteBackupTasks(any(), any())).thenCallRealMethod();
+    when(mockBackupHelper.submitDeleteBackupTask(any(), any(), anyBoolean(), any(), any(), any()))
+        .thenCallRealMethod();
     ObjectNode resultNode = Json.newObject();
     ArrayNode arrayNode = resultNode.putArray("backups");
     for (String item : backupUUIDList) {

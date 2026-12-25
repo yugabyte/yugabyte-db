@@ -3,16 +3,19 @@
 package api.v2.mappers;
 
 import api.v2.models.Backup;
+import api.v2.models.BackupCreateSpec;
 import api.v2.models.BackupInfo;
 import api.v2.models.BackupKeyspaceTables;
 import api.v2.models.BackupPointInTimeRestoreWindow;
 import api.v2.models.BackupRegionLocation;
 import api.v2.models.BackupSpec;
 import com.yugabyte.yw.common.backuprestore.BackupUtil;
+import com.yugabyte.yw.forms.BackupRequestParams;
 import com.yugabyte.yw.models.BackupResp;
 import com.yugabyte.yw.models.CommonBackupInfo;
 import com.yugabyte.yw.models.helpers.KeyspaceTablesList;
 import java.util.ArrayList;
+import java.util.UUID;
 import java.util.stream.Collectors;
 import org.apache.commons.collections4.CollectionUtils;
 import org.mapstruct.AfterMapping;
@@ -64,6 +67,30 @@ public interface BackupMapper {
     } else {
       target.setKeyspaceTables(new ArrayList<>());
     }
+  }
+
+  /**
+   * The v1 params of a backup to take from {@code spec}, which the caller has checked. Options the
+   * spec doesn't have keep v1's defaults.
+   */
+  static BackupRequestParams toBackupRequestParams(UUID customerUUID, BackupCreateSpec spec) {
+    BackupRequestParams params = new BackupRequestParams();
+    params.customerUUID = customerUUID;
+    params.setUniverseUUID(spec.getUniverseUuid());
+    params.storageConfigUUID = spec.getStorageConfigUuid();
+    params.backupType = BackupScheduleMapper.toV1TableType(spec.getBackupType());
+    params.keyspaceTableList = BackupScheduleMapper.toKeyspaceTableList(spec.getKeyspaces());
+    params.baseBackupUUID = spec.getBaseBackupUuid();
+    if (spec.getRetention() != null) {
+      params.timeBeforeDelete = BackupScheduleMapper.toMillis(spec.getRetention());
+      params.expiryTimeUnit = BackupScheduleMapper.toV1TimeUnit(spec.getRetention());
+    }
+    params.sse = Boolean.TRUE.equals(spec.getSse());
+    params.tableByTableBackup = Boolean.TRUE.equals(spec.getTableByTableBackup());
+    params.enablePointInTimeRestore = Boolean.TRUE.equals(spec.getPointInTimeRestore());
+    params.useTablespaces = Boolean.TRUE.equals(spec.getUseTablespaces());
+    params.setUseRoles(Boolean.TRUE.equals(spec.getUseRoles()));
+    return params;
   }
 
   default BackupKeyspaceTables toKeyspaceTables(KeyspaceTablesList source) {
