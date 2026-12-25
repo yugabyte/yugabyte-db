@@ -29,6 +29,9 @@ import api.v2.models.RestoreState;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.TestUtils;
+import com.yugabyte.yw.controllers.RequestContext;
+import com.yugabyte.yw.controllers.TokenAuthenticator;
 import com.yugabyte.yw.forms.BackupTableParams;
 import com.yugabyte.yw.forms.RestoreBackupParams;
 import com.yugabyte.yw.forms.RestoreBackupParams.BackupStorageInfo;
@@ -43,8 +46,10 @@ import com.yugabyte.yw.models.paging.RestorePagedResponse;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
+import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
@@ -59,6 +64,13 @@ public class BackupAndRestoreHandlerTest extends FakeDBApplication {
     customer = ModelFactory.testCustomer();
     universe = ModelFactory.createUniverse(customer.getId());
     handler = app.injector().instanceOf(BackupAndRestoreHandler.class);
+    // The backup lists read the request's user to decide whether to mask storage locations.
+    TestUtils.setFakeHttpContext(ModelFactory.testUser(customer));
+  }
+
+  @After
+  public void tearDown() {
+    RequestContext.clean(Set.of(TokenAuthenticator.USER));
   }
 
   @Test

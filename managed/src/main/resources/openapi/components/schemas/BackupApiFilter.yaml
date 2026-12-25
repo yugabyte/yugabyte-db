@@ -49,6 +49,13 @@ properties:
     items:
       type: string
       format: uuid
+  task_uuid_list:
+    description: 'Include the backups these tasks took. Unlike the other filters, it also returns incremental backups, since a task that takes an incremental backup takes no full one.'
+    type: array
+    items:
+      type: string
+      format: uuid
+    x-yba-api-since: 2026.2.0.0
   only_show_deleted_universes:
     description: 'When true, include backups whose universe has been deleted.'
     type: boolean

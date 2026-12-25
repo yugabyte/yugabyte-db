@@ -29,6 +29,7 @@ public class BackupFilter {
   Set<UUID> scheduleUUIDList;
   Set<UUID> universeUUIDList;
   Set<UUID> backupUUIDList;
+  Set<UUID> taskUUIDList;
   UUID customerUUID;
   boolean onlyShowDeletedUniverses;
   boolean onlyShowDeletedConfigs;

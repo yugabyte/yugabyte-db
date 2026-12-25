@@ -9,8 +9,10 @@ import api.v2.mappers.BackupMapper;
 import api.v2.mappers.GflagsMetadataMapper;
 import api.v2.mappers.RestoreMapper;
 import api.v2.models.BackupApiFilter;
+import api.v2.models.BackupKeyspaceTables;
 import api.v2.models.BackupPagedQuerySpec;
 import api.v2.models.BackupPagedResp;
+import api.v2.models.BackupRegionLocation;
 import api.v2.models.GflagMetadata;
 import api.v2.models.IncrementalBackupPagedQuerySpec;
 import api.v2.models.IncrementalBackupPagedResp;
@@ -24,9 +26,11 @@ import api.v2.utils.NormalizedPaginationSpec;
 import com.google.inject.Singleton;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.backuprestore.BackupUtil;
+import com.yugabyte.yw.forms.BackupTableParams.ActionType;
 import com.yugabyte.yw.forms.ybc.YbcGflags;
 import com.yugabyte.yw.models.Backup;
 import com.yugabyte.yw.models.Backup.BackupState;
+import com.yugabyte.yw.models.BackupResp;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Restore;
 import com.yugabyte.yw.models.RestoreKeyspace;
@@ -42,11 +46,14 @@ import io.ebean.PagedList;
 import io.ebean.Query;
 import java.time.OffsetDateTime;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import org.apache.commons.collections4.CollectionUtils;
+import org.apache.commons.lang3.StringUtils;
 
 @Singleton
 public class BackupAndRestoreHandler {
@@ -58,8 +65,28 @@ public class BackupAndRestoreHandler {
   public BackupPagedResp pageListBackups(UUID cUUID, BackupPagedQuerySpec spec) {
     Customer.getOrNotFound(cUUID);
     BackupPagedApiResponse response = Backup.pagedList(toPagedQuery(cUUID, spec));
+    boolean maskLocations = BackupUtil.isStorageLocationMasked(cUUID);
     return HandlerPagingSupport.pagedResponse(
-        new BackupPagedResp(), response, BackupMapper.INSTANCE::toBackup);
+        new BackupPagedResp(), response, r -> toV2Backup(r, maskLocations));
+  }
+
+  public api.v2.models.Backup getBackup(UUID cUUID, UUID bUUID) {
+    Customer.getOrNotFound(cUUID);
+    Backup backup =
+        Backup.maybeGet(cUUID, bUUID)
+            // Not the rows older restore tasks left in the backup table, which pageListBackups
+            // never returns, nor hidden xCluster bootstrap backups, which it returns only with
+            // show_hidden; the operation's description says so.
+            .filter(
+                b ->
+                    !b.isHidden()
+                        && (b.getBackupInfo().actionType == null
+                            || b.getBackupInfo().actionType == ActionType.CREATE))
+            .orElseThrow(
+                () ->
+                    new PlatformServiceException(
+                        NOT_FOUND, "Cannot find backup " + bUUID + " for customer " + cUUID));
+    return toV2Backup(BackupUtil.toBackupResp(backup), BackupUtil.isStorageLocationMasked(cUUID));
   }
 
   public IncrementalBackupPagedResp pageListIncrementalBackups(
@@ -81,10 +108,40 @@ public class BackupAndRestoreHandler {
             .eq("customer_uuid", cUUID)
             .eq("base_backup_uuid", backup.getBaseBackupUUID());
     PagedList<Backup> pagedList = HandlerPagingSupport.getPagedList(expr, normalized, orderBy);
+    List<Backup> page = pagedList.getList();
+    List<BackupResp> resps = BackupUtil.toBackupResps(page);
+    Map<UUID, BackupResp> respsByUUID = new HashMap<>();
+    for (int i = 0; i < page.size(); i++) {
+      respsByUUID.put(page.get(i).getBackupUUID(), resps.get(i));
+    }
+    boolean maskLocations = BackupUtil.isStorageLocationMasked(cUUID);
     return HandlerPagingSupport.pagedResponse(
         new IncrementalBackupPagedResp(),
         pagedList,
-        b -> BackupMapper.INSTANCE.toBackup(BackupUtil.toBackupResp(b)));
+        b -> toV2Backup(respsByUUID.get(b.getBackupUUID()), maskLocations));
+  }
+
+  /**
+   * Masks the storage locations when the customer's or the user's features hide them, as v1 get
+   * masks backupInfo.storageLocation.
+   */
+  private static api.v2.models.Backup toV2Backup(BackupResp resp, boolean maskLocations) {
+    api.v2.models.Backup backup = BackupMapper.INSTANCE.toBackup(resp);
+    if (maskLocations) {
+      for (BackupKeyspaceTables tables : backup.getSpec().getKeyspaceTables()) {
+        if (StringUtils.isNotEmpty(tables.getDefaultLocation())) {
+          tables.setDefaultLocation(BackupUtil.MASKED_STORAGE_LOCATION);
+        }
+        if (tables.getPerRegionLocations() != null) {
+          for (BackupRegionLocation region : tables.getPerRegionLocations()) {
+            if (StringUtils.isNotEmpty(region.getLocation())) {
+              region.setLocation(BackupUtil.MASKED_STORAGE_LOCATION);
+            }
+          }
+        }
+      }
+    }
+    return backup;
   }
 
   public RestorePagedResp pageListRestores(UUID cUUID, RestorePagedQuerySpec spec) {
@@ -190,9 +247,14 @@ public class BackupAndRestoreHandler {
 
   private static BackupPagedQuery toPagedQuery(UUID cUUID, BackupPagedQuerySpec spec) {
     com.yugabyte.yw.forms.filters.BackupApiFilter apiFilter = toFormsFilter(spec.getFilter());
-    BackupFilter filter = apiFilter.toFilter().toBuilder().customerUUID(cUUID).build();
+    BackupFilter.BackupFilterBuilder filter = apiFilter.toFilter().toBuilder().customerUUID(cUUID);
+    // Not in the forms filter, which is also v1's request body.
+    if (spec.getFilter() != null
+        && CollectionUtils.isNotEmpty(spec.getFilter().getTaskUuidList())) {
+      filter.taskUUIDList(Set.copyOf(spec.getFilter().getTaskUuidList()));
+    }
     return HandlerPagingSupport.toPagedQuery(
-        spec, new BackupPagedQuery(), Backup.SortBy.createTime, filter);
+        spec, new BackupPagedQuery(), Backup.SortBy.createTime, filter.build());
   }
 
   private static com.yugabyte.yw.forms.filters.BackupApiFilter toFormsFilter(

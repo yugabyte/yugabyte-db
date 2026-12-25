@@ -1176,8 +1176,14 @@ public class Backup extends Model {
         find.query().setPersistenceContextScope(PersistenceContextScope.QUERY).where();
 
     query.eq("customer_uuid", filter.getCustomerUUID());
-    // Only non-incremental backups.
-    query.raw("backup_uuid = base_backup_uuid");
+    if (!CollectionUtils.isEmpty(filter.getTaskUUIDList())) {
+      // A task that takes an incremental backup takes no full one, so a task filter returns
+      // incremental backups too.
+      appendInClause(query, "task_uuid", filter.getTaskUUIDList());
+    } else {
+      // Only non-incremental backups.
+      query.raw("backup_uuid = base_backup_uuid");
+    }
     appendActionTypeClause(query);
     if (!CollectionUtils.isEmpty(filter.getScheduleUUIDList())) {
       appendInClause(query, "schedule_uuid", filter.getScheduleUUIDList());
@@ -1243,8 +1249,7 @@ public class Backup extends Model {
 
   public static BackupPagedApiResponse createResponse(BackupPagedResponse response) {
     List<Backup> backups = response.getEntities();
-    List<BackupResp> backupList =
-        backups.stream().map(BackupUtil::toBackupResp).collect(Collectors.toList());
+    List<BackupResp> backupList = BackupUtil.toBackupResps(backups);
     return response.setData(backupList, new BackupPagedApiResponse());
   }
 

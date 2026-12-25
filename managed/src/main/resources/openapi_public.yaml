@@ -527,10 +527,10 @@ paths:
         version 2026.2.0.0 that could change.</b></p>Returns universe backups for
         the specified customer with pagination and optional filters.
 
-        Only full (base) backups are returned. Use `pageListIncrementalBackups` to
-        list incrementals
+        Only full (base) backups are returned, unless the filter has task_uuid_list.
+        Use
 
-        in a backup chain.
+        `pageListIncrementalBackups` to list incrementals in a backup chain.
 
         WARNING: This is a preview API that could change.
 
@@ -548,6 +548,77 @@ paths:
           description: Server error
       security:
       - apiKeyAuth: []
+      x-yba-api-audit:
+        noAudit: true
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+  /customers/{cUUID}/backups/{bUUID}:
+    parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: bUUID
+      in: path
+      description: Backup UUID, of a full or an incremental backup
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    get:
+      operationId: getBackup
+      summary: Get a backup
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Returns a full or incremental
+        backup: what it backs up, where, and its state. A backup that
+
+        is still running is returned too; its state shows when it finishes. info.task_uuid
+        is the
+
+        task that took the backup. A hidden backup (an xCluster bootstrap backup its
+        task hasn''t
+
+        unhidden) isn''t returned, even though pageListBackups returns it with show_hidden.
+        Nor is a
+
+        row an older restore task left in the backup table, which isn''t a backup
+        and pageListBackups
+
+        never returns.
+
+        '
+      tags:
+      - Backup and Restore
+      responses:
+        '200':
+          $ref: '#/components/responses/BackupResp'
+        '401':
+          description: The request has no valid API or session token, cUUID is not
+            the caller's customer, or the caller's role has no read permission on
+            the customer
+        '404':
+          description: The customer has no backup with this UUID, the backup is hidden,
+            or the UUID is of a row an older restore task left in the backup table
+        '500':
+          description: Server error
+      security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
       x-yba-api-audit:
         noAudit: true
       x-yba-api-authz:
@@ -590,7 +661,10 @@ paths:
         (base) backup. Pass either the full backup UUID or any incremental backup
         UUID in the chain.
 
-        `pageListBackups` returns only full backups; use this API to retrieve incrementals.
+        `pageListBackups` returns only full backups, unless its filter has task_uuid_list;
+        use this
+
+        API to retrieve incrementals.
 
         Rows are ordered by create time. The order is descending by default.
 
@@ -6834,6 +6908,15 @@ components:
           items:
             type: string
             format: uuid
+        task_uuid_list:
+          description: Include the backups these tasks took. Unlike the other filters,
+            it also returns incremental backups, since a task that takes an incremental
+            backup takes no full one.
+          type: array
+          items:
+            type: string
+            format: uuid
+          x-yba-api-since: 2026.2.0.0
         only_show_deleted_universes:
           description: When true, include backups whose universe has been deleted.
           type: boolean
@@ -6891,7 +6974,9 @@ components:
           type: string
           readOnly: true
         location:
-          description: Backup storage location path or URI.
+          description: Backup storage location path or URI. ********** when the customer's
+            or the user's features hide backup storage locations (universes.details.backups.storageLocation
+            is hidden).
           type: string
           readOnly: true
         host_base:
@@ -6945,7 +7030,9 @@ components:
           format: int64
           readOnly: true
         default_location:
-          description: Default storage location for this keyspace backup.
+          description: Default storage location for this keyspace backup. **********
+            when the customer's or the user's features hide backup storage locations
+            (universes.details.backups.storageLocation is hidden).
           type: string
           readOnly: true
         per_region_locations:
@@ -16595,6 +16682,14 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/BackupPagedResp'
+    BackupResp:
+      description: The backup
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Backup'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
     IncrementalBackupPagedResp:
       description: successful operation
       content:
