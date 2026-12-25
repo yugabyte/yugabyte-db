@@ -16,8 +16,9 @@ import org.junit.runner.RunWith;
 import org.yb.YBParameterizedTestRunner;
 
 /**
- * Every subscriber TAP test (see BasePgSubscriptionTapTest), with the publisher's tables under
- * REPLICA IDENTITY CHANGE.  YugabyteDB's default: the subscriber streams it through yboutput slots.
+ * Every subscriber TAP test but the apply batching ones (see BasePgSubscriptionTapTest), with the
+ * publisher's tables under REPLICA IDENTITY CHANGE.  YugabyteDB's default: the subscriber streams
+ * it through yboutput slots.
  */
 @RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionTapChange extends BasePgSubscriptionTapTest {

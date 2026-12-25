@@ -39,7 +39,9 @@ Running under JUnit
 TestPgSubscriptionTapChange, TestPgSubscriptionTapDefault and
 TestPgSubscriptionTapFull each run every file, one JUnit test per file, between
 two MiniClusters, with the publisher's tables defaulting to that replica
-identity:
+identity.  The apply batching files, the yb.orig files with "apply" in their
+names, run instead in TestPgSubscriptionTapBatchChange, ...BatchDefault and
+...BatchFull, which keeps each class within surefire's fork timeout:
 
     ./yb_build.sh release --java-test \
       'org.yb.pgsql.TestPgSubscriptionTapDefault#testTap[001_rep_changes]'

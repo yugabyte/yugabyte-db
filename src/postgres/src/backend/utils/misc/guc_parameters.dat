@@ -5318,6 +5318,14 @@
   max => 'INT_MAX',
 },
 
+{ name => 'yb_subscription_apply_buffer_writes', type => 'bool', context => 'PGC_SIGHUP', group => 'REPLICATION_SUBSCRIBERS',
+  short_desc => 'Logical replication workers buffer the writes of a remote transaction and send them together.',
+  long_desc => 'A buffered transaction runs at REPEATABLE READ. An error in its writes is reported at its COMMIT, without naming the change that caused it.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_subscription_apply_buffer_writes',
+  boot_val => 'true',
+},
+
 { name => 'yb_subscription_takeover_probe_interval_ms', type => 'int', context => 'PGC_SIGHUP', group => 'REPLICATION_SUBSCRIBERS',
   short_desc => 'Sets how often the logical replication launcher re-probes the advisory lock of a subscription run by another node.',
   long_desc => 'Bounds how quickly a node takes over a subscription after the owning node dies. Every non-owning node probes every such subscription at most this often, and each probe is a no-wait lock acquire against the advisory lock table.',
