@@ -438,6 +438,7 @@ void
 YBRestoreOutputBufferPosition(void)
 {
 	PqSendPointer = PqSendYbSavedBufPos;
+	YbResetConnMgrObjectDropped();
 }
 
 

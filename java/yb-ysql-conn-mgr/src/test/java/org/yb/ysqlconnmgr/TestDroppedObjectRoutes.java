@@ -20,9 +20,14 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
+import org.yb.client.TestUtils;
 import org.yb.minicluster.MiniYBCluster;
 import org.yb.pgsql.ConnectionEndpoint;
 import org.yb.util.RequiresLinux;
@@ -177,6 +182,77 @@ public class TestDroppedObjectRoutes extends BaseYsqlConnMgr {
       }
       assertConnectionLost(conn1);
       assertConnectionLost(conn2);
+    }
+  }
+
+  private static boolean queryBoolean(Statement stmt, String query) throws SQLException {
+    try (ResultSet rs = stmt.executeQuery(query)) {
+      assertTrue(rs.next());
+      return rs.getBoolean(1);
+    }
+  }
+
+  // Same as above, but the first attempt of the statement with the failing current_user hits a
+  // conflict, and the backend discards that attempt's output before retrying it.
+  // Both sessions still get disconnected.
+  @Test
+  public void testDroppedRoleClosesItsSessionsAfterStatementRetry() throws Exception {
+    // ycm_lookup_and_update() stores the number of the attempt it runs in; the sequence isn't
+    // rolled back. FOR UPDATE makes the conflict fail during execution: if it came from the flush
+    // after execution, builds with assertions would crash (#10744).
+    runDirect(
+        "CREATE TABLE ycm_hot (k int PRIMARY KEY, v bigint)",
+        "INSERT INTO ycm_hot VALUES (1, 0)",
+        "CREATE SEQUENCE ycm_attempts",
+        "GRANT ALL ON ycm_hot, ycm_attempts TO PUBLIC",
+        "CREATE FUNCTION ycm_lookup_and_update() RETURNS void LANGUAGE plpgsql AS $$ "
+            + "DECLARE attempt bigint := nextval('ycm_attempts'); BEGIN "
+            + "BEGIN PERFORM current_user; EXCEPTION WHEN undefined_object THEN NULL; END; "
+            + "PERFORM v FROM ycm_hot WHERE k = 1 FOR UPDATE; "
+            + "UPDATE ycm_hot SET v = attempt WHERE k = 1; END $$",
+        "CREATE ROLE ycm_dropped_role_retry LOGIN",
+        "ALTER ROLE ycm_dropped_role_retry "
+            + "SET default_transaction_isolation = 'repeatable read'");
+    waitForCatalogChange();
+
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try (Connection conn1 = connMgrConn("yugabyte", "ycm_dropped_role_retry");
+         Connection conn2 = connMgrConn("yugabyte", "ycm_dropped_role_retry");
+         Connection blocker = directConn();
+         Connection monitor = directConn();
+         Statement monitorStmt = monitor.createStatement()) {
+      execute(conn1, "SELECT 1");
+      execute(conn2, "SELECT 1");
+
+      runDirect("DROP ROLE ycm_dropped_role_retry");
+      waitForCatalogChange();
+
+      blocker.setAutoCommit(false);
+      execute(blocker, "UPDATE ycm_hot SET v = -1 WHERE k = 1");
+      Future<SQLException> statement = executor.submit(() -> {
+        try {
+          execute(conn1, "SELECT ycm_lookup_and_update()");
+          return null;
+        } catch (SQLException e) {
+          LOG.info("Got error", e);
+          return e;
+        }
+      });
+      TestUtils.waitFor(() -> queryBoolean(monitorStmt,
+          "SELECT EXISTS (SELECT 1 FROM pg_locks "
+              + "WHERE NOT granted AND relation = 'ycm_hot'::regclass)"), 30000);
+      blocker.commit();
+      SQLException error = statement.get(60, TimeUnit.SECONDS);
+
+      try (ResultSet rs = monitorStmt.executeQuery("SELECT v FROM ycm_hot")) {
+        assertTrue(rs.next());
+        assertTrue("Expected the statement to be retried, but v = " + rs.getLong(1)
+            + ", error: " + error, rs.getLong(1) > 1);
+      }
+      assertConnectionLost(conn1);
+      assertConnectionLost(conn2);
+    } finally {
+      executor.shutdownNow();
     }
   }
 }
