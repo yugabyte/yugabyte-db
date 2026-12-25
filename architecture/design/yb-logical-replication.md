@@ -1050,7 +1050,7 @@ flowchart LR
   L1[1 lifecycle] --> L2[2 apply path]
   L2 --> L3[3 HYBRID_TIME positions,<br/>exactly-once]
   P1[P1 publisher:<br/>safe time in keepalives] --> L3
-  L3 --> L4[4 tablesync] --> L5[5 TAP suite] --> L5b[5b tablesync fast path] --> L6[6 batching]
+  L3 --> L4[4 tablesync] --> L5[5 TAP suite] --> L5b[5b tablesync fast path] --> L5c[5c consistency tests] --> L6[6 batching]
   L5 -.-> B[drain benchmark]
   L6 --> L7[7 DDL replication]
   L6 --> L8[8 pull mode]
@@ -1059,7 +1059,8 @@ flowchart LR
 ```
 
 Each layer is stacked on the one before it (7 and 8 each on 6) and brings its own Java tests; layer 5's TAP suite also
-runs on every layer above it.
+runs on every layer above it. Layers 1 to 5c are a complete subscriber with its tests, without
+batching; layer 6 and above are performance and features.
 
 | # | Change | Design sections | PR | Status |
 |---|---|---|---|---|
@@ -1069,6 +1070,7 @@ runs on every layer above it.
 | 4 | Tablesync: slot names, a buffered copy in one transaction, origin advance before the copy | [Table synchronization](#table-synchronization) | New PR, for #40893 | Being reworked locally from #41216, without the fast path |
 | 5 | TAP suite and JUnit wrappers | [The TAP suite](#the-tap-suite) | #40898, for #40892 | In review |
 | 5b | Tablesync fast path: a batched copy, with a failed copy emptied before its retry; a performance option | [Table synchronization](#table-synchronization) | #41216, to move onto layer 5 | Being split out of layer 4 locally |
+| 5c | Consistency tests: transactional consistency of the applied data under concurrent and random workloads, with YB and PostgreSQL publishers | — | #41284 | Being moved below batching locally; tests that need batching move to layer 6 |
 | 6 | Apply batching: buffered writes, batches, lookup windows | [Apply batching](#apply-batching) | #40901, for #40895 | In review; contents to be replaced by a three-commit rewrite, built locally |
 | 7 | DDL replication | [DDL replication](#ddl-replication) | Draft #40903 | To rebase onto layer 6: no missing publisher dependency, about a dozen small fixes; DDL inside a batch to settle first |
 | 8 | Pull mode | [Pull mode](#pull-mode) | Draft #40902 | Blocked on P4; resent-transaction filter and H keepalive to rework onto `HYBRID_TIME` positions |
