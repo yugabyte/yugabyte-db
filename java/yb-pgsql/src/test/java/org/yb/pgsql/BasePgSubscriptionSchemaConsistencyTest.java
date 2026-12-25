@@ -67,13 +67,12 @@ public abstract class BasePgSubscriptionSchemaConsistencyTest
   /** ERROR lines from the tserver log, for the failure message of a table that never matches. */
   private final List<String> errorLines = Collections.synchronizedList(new ArrayList<>());
 
-  protected BasePgSubscriptionSchemaConsistencyTest(String replicaIdentity, String applyMode) {
-    super(replicaIdentity, applyMode);
+  protected BasePgSubscriptionSchemaConsistencyTest(String replicaIdentity) {
+    super(replicaIdentity);
   }
 
-  protected BasePgSubscriptionSchemaConsistencyTest(boolean pgPublisher, String replicaIdentity,
-                                                    String applyMode) {
-    super(pgPublisher, replicaIdentity, applyMode);
+  protected BasePgSubscriptionSchemaConsistencyTest(boolean pgPublisher, String replicaIdentity) {
+    super(pgPublisher, replicaIdentity);
   }
 
   /** Extensions created in both databases before any table. */
@@ -126,7 +125,7 @@ public abstract class BasePgSubscriptionSchemaConsistencyTest
   /** Why a table fails in a mode, or null where it is expected to pass. */
   @FunctionalInterface
   protected interface KnownFailure {
-    String reason(String identity, boolean buffered, boolean pgPublisher);
+    String reason(String identity, boolean pgPublisher);
   }
 
   /** A query that has to read the same through an index as through a sequential scan. */
@@ -162,7 +161,7 @@ public abstract class BasePgSubscriptionSchemaConsistencyTest
     final List<Probe> probes = new ArrayList<>();
     final List<String> needs = new ArrayList<>();
     String pinnedIdentity;
-    KnownFailure knownFailure = (identity, buffered, pgPublisher) -> null;
+    KnownFailure knownFailure = (identity, pgPublisher) -> null;
 
     protected Table(String name) {
       this.name = name;
@@ -311,9 +310,8 @@ public abstract class BasePgSubscriptionSchemaConsistencyTest
     LOG.info("Streamed the DML in {} ms", System.currentTimeMillis() - streamStart);
     checkAll(tables, "stream", failures);
 
-    LOG.info("Matrix {} publisher {} {} took {} ms", replicaIdentity,
-             isPgPublisher() ? "PostgreSQL" : "YugabyteDB", applyMode,
-             System.currentTimeMillis() - start);
+    LOG.info("Matrix {} publisher {} took {} ms", replicaIdentity,
+             isPgPublisher() ? "PostgreSQL" : "YugabyteDB", System.currentTimeMillis() - start);
     if (!failures.isEmpty()) {
       fail(String.join("\n", failures));
     }
@@ -349,7 +347,7 @@ public abstract class BasePgSubscriptionSchemaConsistencyTest
   }
 
   private String knownFailure(Table t) {
-    return t.knownFailure.reason(replicaIdentity, isBuffered(), isPgPublisher());
+    return t.knownFailure.reason(replicaIdentity, isPgPublisher());
   }
 
   /** Returns what is wrong with the table, or null. */
