@@ -301,8 +301,6 @@ class HybridScanChoices : public ScanChoices {
   // components, which have the same values in both scan bounds, with these values.
   Status FixBoundColumns(size_t shared_components);
 
-  // Whether every option of the DocKey component is a single value.
-
   Result<ComponentValues> DecodeLowerBoundValues(size_t num_components) const;
 
   // Whether each of the first values.size() DocKey components has only single-value options, or one

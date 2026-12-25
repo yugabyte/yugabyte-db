@@ -11674,7 +11674,7 @@ YbGetFederatedForeignTableBackingRelid(Oid ft_relid)
  * An option with a namespace, such as toast.yb_bloom_filter_prefix_columns, is
  * another option.
  */
-bool
+static bool
 YbIsBloomFilterPrefixColumnsOption(DefElem *def)
 {
 	return def->defnamespace == NULL &&

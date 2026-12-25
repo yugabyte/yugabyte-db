@@ -58,9 +58,9 @@ inline Result<std::vector<rocksdb::test::SstFilterInfo>> RegularDBFileFilters(
   return result;
 }
 
-// Counts the bloom filter modes and the directions of scans, from their logs. Scans without options
-// for key columns are not logged, but they are never in variable mode. The mini cluster runs in the
-// test's process.
+// Counts the bloom filter modes and the directions of scans, from their logs. Reads without options
+// for key columns are not logged, so they are not counted, for example fetches by ybctid, which can
+// be in variable mode. The mini cluster runs in the test's process.
 class ScanModeCounter {
  public:
   ScanModeCounter() : old_level_(google::SetVLOGLevel("hybrid_scan_choices", 3)) {}
