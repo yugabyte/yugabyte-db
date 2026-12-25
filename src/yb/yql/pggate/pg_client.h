@@ -273,6 +273,8 @@ class PgClient {
 
   Result<client::TabletServersInfo> ListLiveTabletServers(bool primary_only);
 
+  Result<std::string> GetUniverseUuid();
+
   Status RollbackToSubTransaction(SubTransactionId id, tserver::PgPerformOptionsPB* options);
 
   Result<tserver::PgRestartTransactionForRetryResponsePB> RestartTransactionForRetry(
