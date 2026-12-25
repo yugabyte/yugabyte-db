@@ -691,13 +691,17 @@ CheckPointReplicationOrigin(void)
 		return;
 
 	/*
-	 * YB: don't save the progress to disk.  Each node has its own progress,
-	 * and dropping an origin clears it only on the node that runs the drop.
-	 * Origin IDs are reused, so another node could load the progress of a
-	 * dropped origin for a new one.
+	 * YB: don't save the progress to disk.  Its durable copy is the origin's
+	 * yb_system row (see yb_origin_progress.c), which
+	 * replorigin_session_setup() reads on any node.  Dropping an origin clears
+	 * the memory only on the node that runs the drop.  Origin IDs are reused,
+	 * so from a file another node could load the progress of a dropped origin
+	 * for a new one.
 	 *
-	 * This includes progress set with pg_replication_origin_advance().  A
-	 * restart loses that too, unless WAL replay after a crash restores it.
+	 * The row is written only with yb_enable_pg_subscription on.  Without it, a
+	 * restart loses the progress, including what
+	 * pg_replication_origin_advance() sets, unless WAL replay after a crash
+	 * restores it.
 	 */
 	if (YBIsEnabledInPostgresEnvVar())
 		return;
