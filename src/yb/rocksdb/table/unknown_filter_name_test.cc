@@ -89,7 +89,8 @@ std::string IKey(const std::string& user_key) {
   return InternalKey(user_key, 1, kTypeValue).Encode().ToString();
 }
 
-// Same policies as DocDB has.
+// Same policies as in DocDB versions that don't have DocKeyPrefixFilter.<k>. Don't add it here,
+// because the tests need a name that the reader doesn't know.
 BlockBasedTableOptions ReaderTableOptions() {
   BlockBasedTableOptions opts;
   opts.block_cache = NewLRUCache(8 * 1024 * 1024);

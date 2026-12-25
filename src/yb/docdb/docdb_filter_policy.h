@@ -17,15 +17,12 @@
 #include <optional>
 #include <string>
 
+#include "yb/common/common_fwd.h"
 #include "yb/common/common_types.pb.h"
 
 #include "yb/docdb/docdb_fwd.h"
 
 #include "yb/rocksdb/filter_policy.h"
-
-namespace yb {
-class Schema;
-}
 
 namespace yb::docdb {
 
@@ -111,6 +108,9 @@ class DocDbAwareV3FilterPolicy : public DocDbAwareFilterPolicyBase {
 // index.
 inline constexpr size_t kMaxDocKeyPrefixFilterColumns = 32;
 
+// The name of DocDbAwarePrefixFilterPolicy, stored in each SST file that uses it.
+std::string DocKeyPrefixFilterName(size_t num_key_columns);
+
 // Covers the first num_key_columns key columns. If a key doesn't have all of them, its bloom filter
 // key is empty, so it is not added to the bloom filter and never excludes an SST file.
 class DocDbAwarePrefixFilterPolicy : public DocDbAwareFilterPolicyBase {
@@ -137,6 +137,6 @@ class DocDbAwarePrefixFilterPolicy : public DocDbAwareFilterPolicyBase {
 // if the table should use the default bloom filter, also when its value is out of range.
 // colocated - the tablet's colocated flag, or whether the schema has a colocation id for a read.
 std::optional<size_t> PrefixFilterColumns(
-    TableType table_type, bool colocated, const Schema& schema);
+    TableType table_type, Colocated colocated, const Schema& schema);
 
 }  // namespace yb::docdb

@@ -157,11 +157,15 @@ DocDbAwareV3FilterPolicy::GetKeyTransformer() const {
   return &DocKeyComponentsExtractor<dockv::DocKeyPart::kUpToHashOrFirstRange>::GetInstance();
 }
 
+std::string DocKeyPrefixFilterName(size_t num_key_columns) {
+  return Format("DocKeyPrefixFilter.$0", num_key_columns);
+}
+
 DocDbAwarePrefixFilterPolicy::DocDbAwarePrefixFilterPolicy(
     size_t num_key_columns, size_t filter_block_size_bits, rocksdb::Logger* logger)
     : DocDbAwareFilterPolicyBase(filter_block_size_bits, logger),
       num_key_columns_(num_key_columns),
-      name_(Format("DocKeyPrefixFilter.$0", num_key_columns)) {
+      name_(DocKeyPrefixFilterName(num_key_columns)) {
   CHECK_GE(num_key_columns, 1);
   CHECK_LE(num_key_columns, kMaxDocKeyPrefixFilterColumns);
 }
@@ -172,7 +176,7 @@ DocDbAwarePrefixFilterPolicy::GetKeyTransformer() const {
 }
 
 std::optional<size_t> PrefixFilterColumns(
-    TableType table_type, bool colocated, const Schema& schema) {
+    TableType table_type, Colocated colocated, const Schema& schema) {
   if (table_type != TableType::PGSQL_TABLE_TYPE || colocated || schema.has_cotable_id()) {
     return std::nullopt;
   }

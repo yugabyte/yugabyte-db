@@ -397,7 +397,7 @@ TEST_F(DocDBRocksDBUtilTest, BloomFilterOptionsWithoutScanChoices) {
   auto make = [](const DocReadContext& context, const dockv::KeyBytes& lower,
                  const dockv::KeyBytes& upper, bool batched) {
     return Describe(CHECK_RESULT(BloomFilterOptions::Make(
-        context, lower.AsSlice(), upper.AsSlice(), batched,
+        context, lower.AsSlice(), upper.AsSlice(), AllowVariableBloomFilter(batched),
         context.GetEnabledBloomFilterPolicyGroups())));
   };
   // The rows can differ in key columns that bloom filters cover, so we should check the key of each
@@ -481,7 +481,8 @@ TEST_F(DocDBRocksDBUtilTest, BloomFilterOptionsForUpToV3SameAsBefore) {
               allow_variable ? BloomFilterMode::kVariable : BloomFilterMode::kInactive, kUpToV3);
         }
         auto options = BloomFilterOptions::Make(
-            context, lower.AsSlice(), upper.AsSlice(), allow_variable, kUpToV3);
+            context, lower.AsSlice(), upper.AsSlice(), AllowVariableBloomFilter(allow_variable),
+            kUpToV3);
         ASSERT_EQ(options.ok() ? Describe(*options) : "error", expected)
             << "lower: " << lower.AsSlice().ToDebugHexString()
             << ", upper: " << upper.AsSlice().ToDebugHexString()

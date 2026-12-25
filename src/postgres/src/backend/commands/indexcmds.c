@@ -6405,12 +6405,7 @@ YbDropClonedBloomFilterPrefixColumns(IndexStmt *stmt)
 
 	foreach(cell, stmt->options)
 	{
-		DefElem    *def = lfirst_node(DefElem, cell);
-
-		if (def->defnamespace == NULL &&
-			strcmp(def->defname, "yb_bloom_filter_prefix_columns") == 0)
-		{
+		if (YbIsBloomFilterPrefixColumnsOption(lfirst_node(DefElem, cell)))
 			stmt->options = foreach_delete_current(stmt->options, cell);
-		}
 	}
 }

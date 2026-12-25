@@ -28,7 +28,6 @@
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/env.h"
 #include "yb/util/path_util.h"
-#include "yb/util/string_util.h"
 
 #include "yb/yql/pgwrapper/libpq_utils.h"
 
@@ -63,7 +62,7 @@ class YsqlMajorUpgradeBloomFilterPrefixTest : public YsqlMajorUpgradeTestBase {
           "INSERT INTO $0 SELECT i % 7, i % 11, i, i * 10 FROM generate_series($1, $2) i",
           table, first, first + count - 1));
       for (int i = first; i != first + count; ++i) {
-        model_[table].insert(Format("$0, $1, $2, $3", i % 7, i % 11, i, i * 10));
+        model_[table][i] = Format("$0, $1, $2, $3", i % 7, i % 11, i, i * 10);
       }
     }
     return Status::OK();
@@ -142,26 +141,31 @@ class YsqlMajorUpgradeBloomFilterPrefixTest : public YsqlMajorUpgradeTestBase {
     auto conn = VERIFY_RESULT(CreateConnToTs(ts_id));
     RETURN_NOT_OK(conn.Execute("SET yb_read_from_followers = true"));
     RETURN_NOT_OK(conn.Execute("SET yb_follower_read_staleness_ms = 2000"));
-    // Past the staleness, so the follower reads see every write.
-    SleepFor(3s);
     for (const auto& [table, rows] : model_) {
-      RETURN_NOT_OK(conn.Execute("START TRANSACTION READ ONLY"));
-      auto read = VERIFY_RESULT(conn.FetchAllAsString(
-          Format("SELECT k1, k2, k3, v FROM $0 ORDER BY k3", table), ", ", "\n"));
-      RETURN_NOT_OK(conn.Execute("COMMIT"));
-      std::vector<std::string> expected_rows(rows.begin(), rows.end());
-      std::sort(expected_rows.begin(), expected_rows.end(), [](const auto& a, const auto& b) {
-        return std::stoi(StringSplit(a, ',')[2]) < std::stoi(StringSplit(b, ',')[2]);
-      });
-      SCHECK_EQ(read, JoinStrings(expected_rows, "\n"), IllegalState,
-                Format("$0: table $1 through tserver $2", when, table, ts_id));
+      std::string expected_rows;
+      for (const auto& [_, row] : rows) {
+        expected_rows += (expected_rows.empty() ? "" : "\n") + row;
+      }
+      // Follower reads are stale, so they can miss the last writes at first.
+      std::string read;
+      const auto wait_status = WaitFor([&conn, &table, &read, &expected_rows]() -> Result<bool> {
+        RETURN_NOT_OK(conn.Execute("START TRANSACTION READ ONLY"));
+        read = VERIFY_RESULT(conn.FetchAllAsString(
+            Format("SELECT k1, k2, k3, v FROM $0 ORDER BY k3", table), ", ", "\n"));
+        RETURN_NOT_OK(conn.Execute("COMMIT"));
+        return read == expected_rows;
+      }, 30s * kTimeMultiplier, Format("$0: table $1 through tserver $2", when, table, ts_id));
+      if (!wait_status.ok()) {
+        LOG(ERROR) << "Last read rows:\n" << read << "\nExpected rows:\n" << expected_rows;
+        return wait_status;
+      }
       // A point lookup of each of a few rows, and of an absent row.
       for (int i : {0, 17, 999999}) {
         auto row = VERIFY_RESULT(conn.FetchAllAsString(Format(
             "SELECT k1, k2, k3, v FROM $0 WHERE k1 = $1 AND k2 = $2 AND k3 = $3", table, i % 7,
             i % 11, i)));
         const auto expected = Format("$0, $1, $2, $3", i % 7, i % 11, i, i * 10);
-        SCHECK_EQ(row, rows.contains(expected) ? expected : "", IllegalState,
+        SCHECK_EQ(row, rows.contains(i) ? expected : "", IllegalState,
                   Format("$0: lookup of $1 in $2 through tserver $3", when, i, table, ts_id));
       }
     }
@@ -205,7 +209,8 @@ class YsqlMajorUpgradeBloomFilterPrefixTest : public YsqlMajorUpgradeTestBase {
     }, 30s * kTimeMultiplier, Format("$0 = $1 on tserver $2", kSetting, expected, i));
   }
 
-  std::map<std::string, std::set<std::string>> model_;
+  // For each table, its rows by k3.
+  std::map<std::string, std::map<int, std::string>> model_;
 };
 
 INSTANTIATE_TEST_SUITE_P(

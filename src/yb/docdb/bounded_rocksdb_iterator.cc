@@ -118,7 +118,7 @@ void BoundedRocksDbIterator::UpdateFilterKey(
 void BoundedRocksDbIterator::UpdateFilterKey(
     const UserKeyForUpToV3Filter& key_for_filter, Slice seek_key) {
   auto user_key = key_for_filter.AsSlice();
-  if (PREDICT_FALSE(checks_all_filters_)) {
+  if (checks_all_filters_) {
     YB_LOG_EVERY_N_SECS(DFATAL, 60)
         << "A user key only for bloom filters up to DocKeyV3Filter reached an iterator that checks "
         << "all bloom filters: " << user_key.ToDebugHexString();

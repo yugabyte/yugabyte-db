@@ -405,8 +405,9 @@ Status HybridScanChoices::Init(
     num_bloom_filter_components_ = doc_read_context.NumColumnsUsedByBloomFilterKey();
     bloom_filter_options_ = VERIFY_RESULT(BloomFilterOptions::Make(
         doc_read_context, lower_doc_key_, upper_doc_key_,
-        FLAGS_enable_scan_choices_variable_bloom_filter && is_forward_scan_ &&
-            BloomFilterAllowed(num_bloom_filter_components_, scan_options_),
+        AllowVariableBloomFilter(
+            FLAGS_enable_scan_choices_variable_bloom_filter && is_forward_scan_ &&
+            BloomFilterAllowed(num_bloom_filter_components_, scan_options_)),
         bloom_filter_policy_groups));
     return Status::OK();
   }
@@ -435,7 +436,8 @@ Status HybridScanChoices::InitBloomFilter(
   // don't check them for each combination.
   bloom_filter_options_ = VERIFY_RESULT(BloomFilterOptions::MakeForSharedColumns(
       schema, lower_doc_key_.AsSlice(), shared,
-      can_use_variable_mode && bloom_filter_key_columns_ > shared, bloom_filter_policy_groups));
+      AllowVariableBloomFilter(can_use_variable_mode && bloom_filter_key_columns_ > shared),
+      bloom_filter_policy_groups));
   VLOG_WITH_FUNC(3)
       << "lower: " << DocKey::DebugSliceToString(lower_doc_key_)
       << ", upper: " << DocKey::DebugSliceToString(upper_doc_key_)

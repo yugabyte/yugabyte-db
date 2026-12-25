@@ -11671,18 +11671,12 @@ YbGetFederatedForeignTableBackingRelid(Oid ft_relid)
 }
 
 /*
- * Statements that YSQL builds itself (rewrites, TRUNCATE, clones) are not
- * checked, so they keep the value even if
- * yb_enable_prefix_columns_bloom_filter is off.  A binary upgrade also keeps
- * it, because it replays the old catalog.
- *
- * If the setting is on, only the primary key of CREATE TABLE can have the
- * parameter, and YBCCreateTable() checks its value.
+ * An option with a namespace, such as toast.yb_bloom_filter_prefix_columns, is
+ * another option.
  */
-static bool
+bool
 YbIsBloomFilterPrefixColumnsOption(DefElem *def)
 {
-	/* An option with a namespace, such as toast., is another option. */
 	return def->defnamespace == NULL &&
 		strcmp(def->defname, "yb_bloom_filter_prefix_columns") == 0;
 }
@@ -11700,7 +11694,18 @@ YbOptionsHaveBloomFilterPrefixColumns(List *options)
 	return false;
 }
 
-/* *reject is the reason why the parameter is not allowed, if any. */
+/*
+ * Statements that YSQL builds itself (rewrites, TRUNCATE, clones) are not
+ * checked, so they keep the value even if
+ * yb_enable_prefix_columns_bloom_filter is off.  A binary upgrade also accepts
+ * the parameter if the setting is off, but ysql_dump doesn't print it for
+ * primary keys yet.
+ *
+ * If the setting is on, only the primary key of CREATE TABLE can have the
+ * parameter, and YBCCreateTable() checks its value.
+ *
+ * *reject is the reason why the parameter is not allowed, if any.
+ */
 static void
 YbFindBloomFilterPrefixColumnsInConstraint(Node *node, bool key_allowed,
 										   bool *found, const char **reject)
@@ -11733,7 +11738,8 @@ YbFindBloomFilterPrefixColumnsInColumn(Node *node, bool key_allowed,
 }
 
 static void
-YbFindBloomFilterPrefixColumns(Node *node, bool *found, const char **reject)
+YbFindBloomFilterPrefixColumnsInNode(Node *node, bool *found,
+									 const char **reject)
 {
 	ListCell   *lc;
 
@@ -11807,15 +11813,15 @@ YbFindBloomFilterPrefixColumns(Node *node, bool *found, const char **reject)
 			break;
 		case T_CreateSchemaStmt:
 			foreach(lc, ((CreateSchemaStmt *) node)->schemaElts)
-				YbFindBloomFilterPrefixColumns(lfirst(lc), found, reject);
+				YbFindBloomFilterPrefixColumnsInNode(lfirst(lc), found, reject);
 			break;
 		case T_ExplainStmt:
-			YbFindBloomFilterPrefixColumns(((ExplainStmt *) node)->query, found,
-										   reject);
+			YbFindBloomFilterPrefixColumnsInNode(((ExplainStmt *) node)->query,
+												 found, reject);
 			break;
 		case T_Query:
-			YbFindBloomFilterPrefixColumns(((Query *) node)->utilityStmt, found,
-										   reject);
+			YbFindBloomFilterPrefixColumnsInNode(((Query *) node)->utilityStmt,
+												 found, reject);
 			break;
 		default:
 			/*
@@ -11859,7 +11865,7 @@ YbCheckBloomFilterPrefixColumnsInStmt(Node *parsetree,
 
 	if (context == PROCESS_UTILITY_SUBCOMMAND)
 		return;
-	YbFindBloomFilterPrefixColumns(parsetree, &found, &reject);
+	YbFindBloomFilterPrefixColumnsInNode(parsetree, &found, &reject);
 	if (found)
 		YbReportBloomFilterPrefixColumns(reject);
 }

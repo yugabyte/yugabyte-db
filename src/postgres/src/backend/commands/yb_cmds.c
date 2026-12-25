@@ -569,10 +569,6 @@ CreateTableHandleSplitOptions(YbcPgStatement handle, TupleDesc desc,
 	}
 }
 
-/*
- * An option with a namespace, such as toast.yb_bloom_filter_prefix_columns, is
- * another option.
- */
 static DefElem *
 YbFindBloomFilterPrefixColumns(List *options)
 {
@@ -582,8 +578,7 @@ YbFindBloomFilterPrefixColumns(List *options)
 	{
 		DefElem    *def = lfirst_node(DefElem, cell);
 
-		if (def->defnamespace == NULL &&
-			strcmp(def->defname, "yb_bloom_filter_prefix_columns") == 0)
+		if (YbIsBloomFilterPrefixColumnsOption(def))
 			return def;
 	}
 	return NULL;

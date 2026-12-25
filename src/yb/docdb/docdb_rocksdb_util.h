@@ -50,7 +50,7 @@ YB_DEFINE_ENUM(BloomFilterMode, (kInactive)(kFixed)(kVariable));
 // The flag can change at runtime, so call it once per iterator and use the same result for the
 // iterator's user keys for bloom filter.
 BloomFilterPolicyGroups GetEnabledBloomFilterPolicyGroups(
-    TableType table_type, bool colocated, const Schema& schema);
+    TableType table_type, Colocated colocated, const Schema& schema);
 
 // User key for checking bloom filters, safe for all of them. See ReadOptions::user_key_for_filter
 // for which keys a read can use.
@@ -102,10 +102,10 @@ class BloomFilterOptions {
     return BloomFilterOptions(BloomFilterMode::kInactive, Slice(), policy_groups);
   }
 
-  // The default policy_groups is safe for code that doesn't pass it. up_front_key should be the
-  // same for all rows the read can return, because SST files it excludes are never read.
+  // up_front_key should be the same for all rows the read can return, because SST files it excludes
+  // are never read.
   static BloomFilterOptions Variable(
-      BloomFilterPolicyGroups policy_groups = BloomFilterPolicyGroup::kUpToV3,
+      BloomFilterPolicyGroups policy_groups,
       const UserKeyForFilter& up_front_key = UserKeyForFilter()) {
     return BloomFilterOptions(BloomFilterMode::kVariable, up_front_key.AsSlice(), policy_groups);
   }
@@ -120,16 +120,18 @@ class BloomFilterOptions {
         BloomFilterMode::kFixed, key.AsSlice(), BloomFilterPolicyGroup::kUpToV3);
   }
 
-  // allow_variable is only set for a batched fetch by ybctid, so that we check the key of each row.
+  // allow_variable should only be set if the caller calls UpdateFilterKey() before reading rows
+  // with another bloom filter key, for example for each row of a batched fetch by ybctid or for
+  // scan targets of an IN list.
   static Result<BloomFilterOptions> Make(
-      const DocReadContext& doc_read_context, Slice lower, Slice upper, bool allow_variable,
-      BloomFilterPolicyGroups policy_groups);
+      const DocReadContext& doc_read_context, Slice lower, Slice upper,
+      AllowVariableBloomFilter allow_variable, BloomFilterPolicyGroups policy_groups);
 
   // Same as Make(), but the caller has already counted the leading key columns that both bounds
   // share (see DocKey::NumSharedLeadingKeyColumns()). policy_groups should have kPrefixColumns.
   static Result<BloomFilterOptions> MakeForSharedColumns(
-      const Schema& schema, Slice lower, size_t num_shared_key_columns, bool allow_variable,
-      BloomFilterPolicyGroups policy_groups);
+      const Schema& schema, Slice lower, size_t num_shared_key_columns,
+      AllowVariableBloomFilter allow_variable, BloomFilterPolicyGroups policy_groups);
 
   BloomFilterPolicyGroups policy_groups() const {
     return policy_groups_;

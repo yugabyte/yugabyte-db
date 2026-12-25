@@ -542,7 +542,7 @@ TEST_F(DocDBFilterPolicyTest, PrefixFilterColumns) {
   constexpr auto kYsql = TableType::PGSQL_TABLE_TYPE;
   auto columns = [](size_t num_hash, size_t num_range, std::optional<uint32_t> value) {
     return PrefixFilterColumns(
-        kYsql, /* colocated= */ false, MakeSchema(num_hash, num_range, value));
+        kYsql, Colocated::kFalse, MakeSchema(num_hash, num_range, value));
   };
   // A range-sharded table with 4 key columns.
   ASSERT_EQ(columns(0, 4, 3), 3);
@@ -563,10 +563,11 @@ TEST_F(DocDBFilterPolicyTest, PrefixFilterColumns) {
   const auto schema = MakeSchema(0, 4, 3);
   auto with_cotable_id = schema;
   with_cotable_id.set_cotable_id(Uuid::Generate());
-  ASSERT_EQ(PrefixFilterColumns(kYsql, false, schema), 3);
-  ASSERT_EQ(PrefixFilterColumns(TableType::YQL_TABLE_TYPE, false, schema), std::nullopt);
-  ASSERT_EQ(PrefixFilterColumns(kYsql, true, schema), std::nullopt);
-  ASSERT_EQ(PrefixFilterColumns(kYsql, false, with_cotable_id), std::nullopt);
+  ASSERT_EQ(PrefixFilterColumns(kYsql, Colocated::kFalse, schema), 3);
+  ASSERT_EQ(PrefixFilterColumns(TableType::YQL_TABLE_TYPE, Colocated::kFalse, schema),
+            std::nullopt);
+  ASSERT_EQ(PrefixFilterColumns(kYsql, Colocated::kTrue, schema), std::nullopt);
+  ASSERT_EQ(PrefixFilterColumns(kYsql, Colocated::kFalse, with_cotable_id), std::nullopt);
 }
 
 // Only DocKeyPrefixFilter.<k> policies should be in the kPrefixColumns group.

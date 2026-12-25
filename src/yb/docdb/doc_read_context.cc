@@ -298,7 +298,7 @@ BloomFilterPolicyGroups DocReadContext::GetEnabledBloomFilterPolicyGroups() cons
   // colocation id, and a colocation parent never has the value. Not cached, because the schema can
   // change.
   return docdb::GetEnabledBloomFilterPolicyGroups(
-      schema_packing_storage.table_type(), schema_.has_colocation_id(), schema_);
+      schema_packing_storage.table_type(), Colocated(schema_.has_colocation_id()), schema_);
 }
 
 DocReadContext DocReadContext::TEST_Create(const Schema& schema, TableType table_type) {

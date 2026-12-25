@@ -836,7 +836,7 @@ std::shared_ptr<rocksdb::TableFactory> CreateTabletRegularDBTableFactory(
   const auto shared_policies = SharedSupportedFilterPolicies(filter_block_size_bits);
   std::vector<rocksdb::BlockBasedTableOptions::FilterPolicyPtr> prefix_policies;
   for (size_t k = 1; k <= kMaxDocKeyPrefixFilterColumns; ++k) {
-    auto it = shared_policies->find(Format("DocKeyPrefixFilter.$0", k));
+    auto it = shared_policies->find(DocKeyPrefixFilterName(k));
     CHECK(it != shared_policies->end()) << k;
     prefix_policies.push_back(it->second);
   }
@@ -1223,7 +1223,7 @@ std::shared_ptr<rocksdb::RateLimiter> CreateRocksDBRateLimiter() {
 }
 
 BloomFilterPolicyGroups GetEnabledBloomFilterPolicyGroups(
-    TableType table_type, bool colocated, const Schema& schema) {
+    TableType table_type, Colocated colocated, const Schema& schema) {
   if (!FLAGS_use_docdb_aware_bloom_filter ||
       !PrefixFilterColumns(table_type, colocated, schema) ||
       !FLAGS_ysql_yb_enable_prefix_columns_bloom_filter) {
@@ -1253,8 +1253,8 @@ bool ChecksAllFilters(const rocksdb::ReadOptions& read_options) {
 }
 
 Result<BloomFilterOptions> BloomFilterOptions::Make(
-    const DocReadContext& doc_read_context, Slice lower, Slice upper, bool allow_variable,
-    BloomFilterPolicyGroups policy_groups) {
+    const DocReadContext& doc_read_context, Slice lower, Slice upper,
+    AllowVariableBloomFilter allow_variable, BloomFilterPolicyGroups policy_groups) {
   if (policy_groups == BloomFilterPolicyGroup::kUpToV3) {
     // Same code as before DocKeyPrefixFilter.<k>, so turning the flag off restores the old
     // behavior.
@@ -1276,8 +1276,8 @@ Result<BloomFilterOptions> BloomFilterOptions::Make(
 }
 
 Result<BloomFilterOptions> BloomFilterOptions::MakeForSharedColumns(
-    const Schema& schema, Slice lower, size_t num_shared_key_columns, bool allow_variable,
-    BloomFilterPolicyGroups policy_groups) {
+    const Schema& schema, Slice lower, size_t num_shared_key_columns,
+    AllowVariableBloomFilter allow_variable, BloomFilterPolicyGroups policy_groups) {
   DCHECK(policy_groups.Test(BloomFilterPolicyGroup::kPrefixColumns));
   if (num_shared_key_columns >= MaxKeyColumnsForUpToV3Filters(schema.num_hash_key_columns())) {
     const auto shared_key = VERIFY_RESULT(UserKeyForFilter::Prefix(lower, num_shared_key_columns));

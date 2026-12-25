@@ -118,7 +118,7 @@ Result<ScanChoicesPtr> ScanChoices::Create(
   }
 
   return std::make_unique<EmptyScanChoices>(VERIFY_RESULT(BloomFilterOptions::Make(
-      doc_read_context, bounds.lower, bounds.upper, allow_variable_bloom_filter.get(),
+      doc_read_context, bounds.lower, bounds.upper, allow_variable_bloom_filter,
       bloom_filter_policy_groups)));
 }
 

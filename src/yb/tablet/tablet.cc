@@ -1475,7 +1475,8 @@ Status Tablet::OpenRegularDB(const rocksdb::Options& common_options) {
         tablet_options_, regular_rocksdb_options.info_log.get(), std::move(table_options),
         [metadata = metadata_.get(), table_type = table_type_] {
           return docdb::PrefixFilterColumns(
-              table_type, metadata->colocated(), metadata->primary_table_info()->schema());
+              table_type, docdb::Colocated(metadata->colocated()),
+              metadata->primary_table_info()->schema());
         });
   }
 

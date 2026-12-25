@@ -128,6 +128,7 @@ using DocVectorIndexInsertBatchPtr = std::unique_ptr<DocVectorIndexInsertBatch>;
 
 YB_STRONGLY_TYPED_BOOL(AvoidUselessNextInsteadOfSeek);
 YB_STRONGLY_TYPED_BOOL(AllowVariableBloomFilter);
+YB_STRONGLY_TYPED_BOOL(Colocated);
 YB_STRONGLY_TYPED_BOOL(FastBackwardScan);
 YB_STRONGLY_TYPED_BOOL(IncludeIntents);
 YB_STRONGLY_TYPED_BOOL(Index);
