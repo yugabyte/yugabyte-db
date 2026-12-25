@@ -269,10 +269,19 @@ Phase 2 decides once: a BEGIN inside a window is not checked again when it is ap
 points the messages do not show (deferred trigger events, the batch's age) commit the batch at
 a COMMIT, and the window closes with the local transaction. Changes to tables a window cannot
 read by key (`yb_prefetch_table_eligible`: partitioned tables and partitions, tables without a
-primary key or with another replica identity) pass through it uncached and look their rows up
-one at a time. A change routed to a partition with a trigger firing in apply closes the window,
-since the partitioned table's triggers do not show the partition's and the trigger can write any
-row the window read.
+primary key or with another replica identity, or with a key column of a user-defined or domain
+type) pass through it uncached and look their rows up one at a time. A change routed to a
+partition with a trigger firing in apply closes the window, since the partitioned table's
+triggers do not show the partition's and the trigger can write any row the window read.
+
+**Decoding ahead.** A window converts only key columns (`yb_prefetch_key`), and runs before any
+handler, so before the switch to the table owner, while the error context still names the
+transaction being applied. A user-defined input function or domain CHECK would run there as the
+subscription owner, defeating `run_as_owner = false`, so key columns must be of built-in,
+non-domain types. A value that fails to convert would be reported with the wrong finish LSN, and
+SKIP would skip the wrong transaction, so text values go through soft-error input and a binary
+value is converted only if the publisher sent it as the local column's type. A key that does
+not convert ends the window, and its change raises the error when it is applied.
 
 **The read.** At the window's first lookup, one scan per table with the window's `ybctid`s
 bound to it (the path a TID scan uses, `yb_scan_desc_bind_ybctids`). Every scan is executed
@@ -466,7 +475,7 @@ Java, under `java/yb-pgsql/src/test/java/org/yb/pgsql`:
   - `TestPgSubscriptionApplyBatchLookups`: windows over two secondary indexes, repeated and
     changed keys, a unique value freed and taken again, rows the subscriber lacks; a 3000-row
     UPDATE of 8KB rows past the byte cap; a trigger on a partition that writes a row a window
-    read.
+    read; a domain CHECK that must run as the table owner, on a key and on a non-key column.
 
 TAP, under `src/postgres/src/test/subscription/t`, run by `TestPgSubscriptionTapBatchChange`,
 `...BatchDefault` and `...BatchFull` (the `yb.orig` files with "apply" in their names):
