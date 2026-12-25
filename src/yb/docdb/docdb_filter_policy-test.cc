@@ -359,12 +359,16 @@ struct ReadCounts {
   uint64_t useful = 0;
 };
 
+// Checks the bloom filters of all policy groups.
+rocksdb::BloomFilterAwareFileFilter AllPolicyGroups() {
+  return rocksdb::BloomFilterAwareFileFilter(
+      /* policy_groups= */ std::numeric_limits<uint64_t>::max());
+}
+
 ReadCounts OpenAndCheck(
     const std::string& contents, const std::vector<std::string>& present_filter_keys,
     const std::vector<std::string>& absent_filter_keys,
-    const rocksdb::BloomFilterAwareFileFilter& file_filter =
-        rocksdb::BloomFilterAwareFileFilter(
-            /* policy_groups= */ std::numeric_limits<uint64_t>::max())) {
+    const rocksdb::BloomFilterAwareFileFilter& file_filter) {
   ReadCounts r;
   tablet::TabletOptions tablet_options;
   // A tablet always has a block cache; without one the reader loads no fixed-size bloom filter.
@@ -401,7 +405,7 @@ TEST_F(DocDBFilterPolicyTest, PrefixFilterFileOpensAndIsChecked) {
   }
   auto contents = rocksdb::test::WriteSst(
       std::make_shared<const DocDbAwarePrefixFilterPolicy>(3, kFilterBits, nullptr), records);
-  auto r = OpenAndCheck(contents, present, absent);
+  auto r = OpenAndCheck(contents, present, absent, AllPolicyGroups());
   ASSERT_OK(r.open_status);
   ASSERT_EQ(r.filter_policy_name, "DocKeyPrefixFilter.3");
   ASSERT_EQ(r.present_kept, kRows);
@@ -422,7 +426,8 @@ TEST_F(DocDBFilterPolicyTest, PrefixFilterSkipsEmptyFilterKeys) {
 
   const auto contents = rocksdb::test::WriteSst(
       std::make_shared<const DocDbAwarePrefixFilterPolicy>(3, kFilterBits, nullptr), records);
-  auto r = OpenAndCheck(contents, records, {under_short_row.RecordKey()});
+  auto r = OpenAndCheck(
+      contents, records, {under_short_row.RecordKey()}, AllPolicyGroups());
   ASSERT_OK(r.open_status);
   ASSERT_EQ(r.filter_policy_name, "DocKeyPrefixFilter.3");
   ASSERT_EQ(r.present_kept, records.size());

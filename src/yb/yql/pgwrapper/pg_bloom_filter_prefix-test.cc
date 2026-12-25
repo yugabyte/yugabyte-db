@@ -147,6 +147,7 @@ std::string Expected(const std::string& filter) {
 
 } // namespace
 
+YB_STRONGLY_TYPED_BOOL(FlagForUpdate);
 YB_STRONGLY_TYPED_BOOL(FlushFiles);
 YB_STRONGLY_TYPED_BOOL(HashSharded);
 YB_STRONGLY_TYPED_BOOL(SameAsFlagOff);
@@ -954,13 +955,13 @@ class PgBloomFilterPrefixConflictTest : public PgBloomFilterPrefixTest {
   // Returns "conflict" for a serialization error, otherwise the value from the locking read.
   Result<std::string> LockAfterConcurrentUpdate(
       const std::string& table, const std::string& update, const std::string& lock,
-      bool flag_for_update) {
+      FlagForUpdate flag_for_update) {
     auto conn1 = VERIFY_RESULT(Connect());
     auto conn2 = VERIFY_RESULT(Connect());
     RETURN_NOT_OK(conn1.Execute("SET yb_lock_pk_single_rpc = on"));
     RETURN_NOT_OK(conn1.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
     RETURN_NOT_OK(conn1.FetchRow<PGUint64>(Format("SELECT COUNT(*) FROM $0", table)));
-    SetFlag(flag_for_update);
+    SetFlag(flag_for_update.get());
     RETURN_NOT_OK(conn2.Execute(update));
     RETURN_NOT_OK(Flush());
     SetFlag(true);
@@ -989,11 +990,13 @@ TEST_F(PgBloomFilterPrefixConflictTest, WholeKeyIntentFindsConflictInEachFileKin
     const auto key = Format("a = $0 AND b = $1 AND c = $2", row / 100, row / 10 % 10, row % 10);
     const auto update = Format("UPDATE t SET v = v + 1000 WHERE $0", key);
     ASSERT_EQ(ASSERT_RESULT(LockAfterConcurrentUpdate(
-                  "t", update, Format("SELECT v FROM t WHERE $0 FOR UPDATE", key), flag)),
+                  "t", update, Format("SELECT v FROM t WHERE $0 FOR UPDATE", key),
+                  FlagForUpdate(flag))),
               "conflict") << flag;
     // Another row doesn't have a conflict.
     ASSERT_EQ(ASSERT_RESULT(LockAfterConcurrentUpdate(
-                  "t", update, "SELECT v FROM t WHERE a = 9 AND b = 8 AND c = 7 FOR UPDATE", flag)),
+                  "t", update, "SELECT v FROM t WHERE a = 9 AND b = 8 AND c = 7 FOR UPDATE",
+                  FlagForUpdate(flag))),
               "987") << flag;
     // Each of the two updates wrote one SST file.
     expected_files.insert(
