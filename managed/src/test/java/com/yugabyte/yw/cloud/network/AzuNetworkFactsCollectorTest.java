@@ -71,15 +71,6 @@ public class AzuNetworkFactsCollectorTest {
   }
 
   @Test
-  public void missingSubnetCidrIsAWarning() {
-    assertEquals(
-        "network.regions[0].zones[1].subnet: could not read the CIDR of subnet /subscriptions/s/x"
-            + " in VNet db: its CIDR and port checks were skipped",
-        AzuNetworkFactsCollector.missingCidrWarning(
-            "network.regions[0].zones[1].subnet", "/subscriptions/s/x", "db"));
-  }
-
-  @Test
   public void subnetsOfTheSameNameInTwoVnetsAreDistinct() {
     NetworkPeering toEast = mock(NetworkPeering.class);
     when(toEast.state()).thenReturn(VirtualNetworkPeeringState.CONNECTED);
@@ -208,5 +199,55 @@ public class AzuNetworkFactsCollectorTest {
         List.of("rg1/yb-vnet/default", "rg2/yb-vnet/default"),
         facts.subnets().stream().map(SubnetFact::id).toList());
     assertEquals(1, ProviderNetworkChecker.checkOverlaps(facts.subnets()).size());
+  }
+
+  @Test
+  public void subnetGivenAsResourceIdIsAWarning() {
+    Network vnet = network("rg", "yb-vnet", "10.0.0.0/24");
+    when(vnet.name()).thenReturn("yb-vnet");
+    NetworkSecurityGroup nsg = mock(NetworkSecurityGroup.class);
+    when(nsg.name()).thenReturn("nsg");
+    when(nsg.id()).thenReturn("nsg-id");
+    when(nsg.securityRules()).thenReturn(Map.of());
+    when(nsg.defaultSecurityRules()).thenReturn(Map.of());
+    AzureResourceManager azure = mock(AzureResourceManager.class, RETURNS_DEEP_STUBS);
+    when(azure.networks().getByResourceGroup("rg", "yb-vnet")).thenReturn(vnet);
+    when(azure.networkSecurityGroups().getByResourceGroup(any(), any())).thenReturn(nsg);
+    AzuNetworkFactsCollector collector =
+        new AzuNetworkFactsCollector(mock(CloudQueryHelper.class)) {
+          @Override
+          AzureResourceManager resourceManager(AzureCloudInfo networkInfo) {
+            return azure;
+          }
+        };
+    Provider provider =
+        ProviderValidationMapper.toV1Provider(
+            UUID.randomUUID(),
+            new AzuProviderNetworkSpec()
+                .cloud(ProviderNetworkCloud.ProviderNetworkCloudAzu)
+                .subscriptionId("s")
+                .resourceGroup("rg")
+                .regions(
+                    List.of(
+                        new AzuProviderNetworkRegion()
+                            .code("eastus")
+                            .networkResourceGroup("rg")
+                            .vnet("yb-vnet")
+                            .securityGroup("nsg")
+                            .zones(
+                                List.of(
+                                    new AzuProviderNetworkZone()
+                                        .code("eastus-1")
+                                        .subnet("/subscriptions/s/subnets/default"))))));
+
+    NetworkFacts facts = collector.collect(provider, null);
+    assertEquals(1, facts.warnings().size());
+    assertTrue(
+        facts
+            .warnings()
+            .get(0)
+            .startsWith(
+                "network.regions[0].zones[0].subnet: could not read the CIDR of subnet"
+                    + " /subscriptions/s/subnets/default in VNet yb-vnet"));
   }
 }

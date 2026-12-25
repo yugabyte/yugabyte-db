@@ -359,6 +359,23 @@ public class CloudRuleConversionTest {
   }
 
   @Test
+  public void azureRuleLimitedToAnotherSubnetIsUndecidedWithoutACidr() {
+    NetworkSecurityRule other =
+        azureRule(
+            100,
+            SecurityRuleAccess.DENY,
+            SecurityRuleProtocol.TCP,
+            "VirtualNetwork",
+            "10.2.0.0/24",
+            "5433");
+    IngressRule unknownCidr = AzuNetworkFactsCollector.toRule(other, null).get();
+    assertEquals(Set.of(Source.UNRESOLVED), unknownCidr.sourceTokens());
+    // With the CIDR known, a rule for another subnet doesn't apply.
+    assertTrue(
+        AzuNetworkFactsCollector.toRule(other, Ipv4Cidr.parse("10.1.1.0/24").get()).isEmpty());
+  }
+
+  @Test
   public void azureSecurityRules() {
     Ipv4Cidr subnet = Ipv4Cidr.parse("10.1.1.0/24").get();
     IngressRule vnet =

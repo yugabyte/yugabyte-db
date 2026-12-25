@@ -106,13 +106,6 @@ public class AzuNetworkFactsCollector implements NetworkFactsCollector {
     return new AZUResourceGroupApiClient(networkInfo).getResourceManager(networkInfo, 3);
   }
 
-  static String missingCidrWarning(String field, String subnet, String network) {
-    return String.format(
-        "%s: could not read the CIDR of subnet %s in VNet %s: its CIDR and port checks were"
-            + " skipped",
-        field, subnet, network);
-  }
-
   private List<SubnetFact> collectRegion(
       AzureResourceManager azure,
       AzureCloudInfo cloudInfo,
@@ -156,7 +149,13 @@ public class AzuNetworkFactsCollector implements NetworkFactsCollector {
       Subnet subnet = network.subnets().get(zone.getSubnet());
       Ipv4Cidr cidr = subnet == null ? null : firstCidr(subnet);
       if (cidr == null) {
-        warnings.add(missingCidrWarning(field, zone.getSubnet(), network.name()));
+        warnings.add(
+            String.format(
+                "%s: could not read the CIDR of subnet %s in VNet %s: the CIDR overlap check and"
+                    + " the port checks from this subnet were skipped, and rules for a limited"
+                    + " destination are undecided; its own network security group is not read if"
+                    + " the subnet was not found",
+                field, zone.getSubnet(), network.name()));
       }
       List<RuleSet> ruleSets = new ArrayList<>();
       ruleSets.add(
@@ -331,9 +330,14 @@ public class AzuNetworkFactsCollector implements NetworkFactsCollector {
     List<String> destinations =
         prefixes(rule.destinationAddressPrefix(), rule.destinationAddressPrefixes());
     // An empty destination is an application security group, which YBA can't tell the nodes are
-    // in: the rule may or may not apply to them, whatever its sources.
-    boolean asgDestination = destinations.isEmpty();
-    if (!asgDestination
+    // in: the rule may or may not apply to them, whatever its sources. So is a destination limited
+    // to prefixes when the subnet's CIDR is unknown.
+    boolean unresolvedDestination =
+        destinations.isEmpty()
+            || (target == null
+                && destinations.stream()
+                    .noneMatch(d -> Set.of("*", "Any", "VirtualNetwork").contains(d)));
+    if (!unresolvedDestination
         && target != null
         && destinations.stream().noneMatch(d -> destinationMatches(d, target))) {
       return Optional.empty();
@@ -346,7 +350,7 @@ public class AzuNetworkFactsCollector implements NetworkFactsCollector {
       }
       GcpNetworkFactsCollector.parsePortRange(range).ifPresent(ports::add);
     }
-    if (asgDestination) {
+    if (unresolvedDestination) {
       return Optional.of(
           new IngressRule(
               rule.priority(),
