@@ -27,13 +27,12 @@ import org.yb.YBParameterizedTestRunner;
 public class TestPgSubscriptionConsistencyColocated
     extends BasePgSubscriptionSchemaConsistencyTest {
 
-  public TestPgSubscriptionConsistencyColocated(String replicaIdentity, String applyMode) {
-    super(replicaIdentity, applyMode);
+  public TestPgSubscriptionConsistencyColocated(String replicaIdentity) {
+    super(replicaIdentity);
   }
 
-  protected TestPgSubscriptionConsistencyColocated(boolean pgPublisher, String replicaIdentity,
-                                                   String applyMode) {
-    super(pgPublisher, replicaIdentity, applyMode);
+  protected TestPgSubscriptionConsistencyColocated(boolean pgPublisher, String replicaIdentity) {
+    super(pgPublisher, replicaIdentity);
   }
 
   @Override
