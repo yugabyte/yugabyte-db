@@ -2085,6 +2085,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
       azsOverrides = new HashMap<>();
     }
 
+    List<Map<String, String>> removedConfigs = new ArrayList<>();
     for (Entry<UUID, Map<String, String>> entry : currPlacement.configs.entrySet()) {
       UUID azUUID = entry.getKey();
       String azCode = isMultiAz ? AvailabilityZone.get(azUUID).getCode() : null;
@@ -2217,9 +2218,11 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
 
         // If the namespace is configured at the AZ, we don't delete
         // it, as it is not created by us.
-        // In case of new naming style other AZs also run in the same namespace so skip deleting
-        // namespace.
-        if (config.get("KUBENAMESPACE") == null && !newNamingStyle) {
+        // In case of new naming style other AZs can also run in the same namespace, so it is
+        // handled after this loop.
+        if (newNamingStyle) {
+          removedConfigs.add(config);
+        } else if (config.get("KUBENAMESPACE") == null) {
           // Delete the namespaces of the deployments.
           namespaceDeletes.addSubTask(
               createKubernetesExecutorTask(
@@ -2231,6 +2234,11 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
         }
       }
     }
+    addUnusedNamespaceDeletes(
+        namespaceDeletes,
+        universe,
+        removedConfigs,
+        edit ? newPlacement.configs.values() : List.of());
     getRunnableTask().addSubTaskGroup(helmDeletes);
     getRunnableTask().addSubTaskGroup(volumeDeletes);
     getRunnableTask().addSubTaskGroup(namespaceDeletes);

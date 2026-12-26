@@ -462,6 +462,33 @@ public class ShellKubernetesManager extends KubernetesManager {
   }
 
   @Override
+  public void deleteNamespaceIfUnused(
+      UUID universeUUID, Map<String, String> config, String namespace) {
+    // Helm stores each release as a secret from the start of its install, before any StatefulSet.
+    List<String> inUseBy =
+        getK8sResource(config, "statefulsets,pvc,secrets", namespace, "name")
+            .lines()
+            .filter(StringUtils::isNotBlank)
+            .filter(
+                name -> !name.startsWith("secret/") || name.startsWith("secret/sh.helm.release."))
+            .collect(Collectors.toList());
+    if (!inUseBy.isEmpty()) {
+      log.info("Keeping namespace {}, it is still used by: {}", namespace, inUseBy);
+      return;
+    }
+    List<String> commandList =
+        ImmutableList.of(
+            "kubectl",
+            "delete",
+            "namespace",
+            namespace,
+            "--ignore-not-found",
+            "--timeout",
+            getTimeout(universeUUID));
+    execCommand(config, commandList).processErrors("Unable to delete namespace");
+  }
+
+  @Override
   public void deletePod(Map<String, String> config, String namespace, String podName) {
     List<String> masterCommandList =
         ImmutableList.of("kubectl", "--namespace", namespace, "delete", "pod", podName);

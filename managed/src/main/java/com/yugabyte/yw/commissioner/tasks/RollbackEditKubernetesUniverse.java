@@ -31,8 +31,9 @@ import org.apache.commons.collections4.CollectionUtils;
  * Rolls back a failed {@link EditKubernetesUniverse} within the safe window (before the {@code
  * MarkRollbackUnsafe} checkpoint, i.e. before any existing pod was mutated). The failed edit only
  * scaled new pods up via helm; rollback scales the StatefulSets back down to the pre-edit placement
- * - removing exactly the pods the edit added (plus PVC/namespace cleanup for any net-new AZ) - and
- * restores {@code universe_details_json} from {@code state_transition_details}.
+ * - removing exactly the pods the edit added (plus, for any net-new AZ, its PVCs, and its namespace
+ * if nothing else is left in it) - and restores {@code universe_details_json} from {@code
+ * state_transition_details}.
  *
  * <p>K8s counterpart of {@link RollbackEditUniverse}. The K8s path is simpler than the VM one:
  * there are no cloud instance tags, capacity reservations, or shell-configured masters to reconcile
@@ -214,7 +215,8 @@ public class RollbackEditKubernetesUniverse extends KubernetesTaskBase {
    * pre-edit placement. {@code currPlacement} is the current (failed target) deployment; {@code
    * newPlacement} is the pre-edit target. {@link #deletePodsTask} reduces in-AZ replica counts
    * (partition-protected, so surviving pods are not rolled) and fully removes any net-new AZ
-   * ({@code HELM_DELETE}/{@code VOLUME_DELETE}/{@code NAMESPACE_DELETE}).
+   * ({@code HELM_DELETE}/{@code VOLUME_DELETE}, and {@code NAMESPACE_DELETE} if no other AZ uses
+   * the namespace).
    */
   private void rollbackClusterPods(
       Universe universe,

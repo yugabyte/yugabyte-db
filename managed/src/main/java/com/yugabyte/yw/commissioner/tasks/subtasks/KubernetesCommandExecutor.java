@@ -242,6 +242,9 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     public Set<String> helmReleaseNames;
     // VOLUME_DELETE only: a failed delete is logged and skipped.
     public boolean isForceDelete;
+    // NAMESPACE_DELETE only: keep a namespace that still has a StatefulSet, PVC or helm release.
+    // If it can't be checked or deleted, the error is logged and skipped.
+    public boolean onlyIfNamespaceUnused;
     public String namespace;
     public boolean isReadOnlyCluster;
     public String ybSoftwareVersion = null;
@@ -568,7 +571,20 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         }
         break;
       case NAMESPACE_DELETE:
-        kubernetesManagerFactory.getManager().deleteNamespace(config, taskParams().namespace);
+        if (!taskParams().onlyIfNamespaceUnused) {
+          kubernetesManagerFactory.getManager().deleteNamespace(config, taskParams().namespace);
+          break;
+        }
+        try {
+          kubernetesManagerFactory
+              .getManager()
+              .deleteNamespaceIfUnused(
+                  taskParams().getUniverseUUID(), config, taskParams().namespace);
+        } catch (CancellationException e) {
+          throw e;
+        } catch (RuntimeException e) {
+          log.warn("Ignoring error deleting unused namespace {}.", taskParams().namespace, e);
+        }
         break;
       case POD_DELETE:
         kubernetesManagerFactory
