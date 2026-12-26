@@ -1168,6 +1168,10 @@ dependencyOverrides ++= Seq("asm", "asm-analysis", "asm-commons", "asm-tree", "a
 // CVE-2026-106451 and GHSA-48mj-8f7c-7qfm.
 dependencyOverrides += "at.yawk.lz4" % "lz4-java" % "1.12.1"
 
+// google-api-services-* pull google-api-client transitively; pinned for GHSA-m4gc-hcgx-wmc7
+// (bundled trust store before 2.9.2).
+dependencyOverrides += "com.google.api-client" % "google-api-client" % "2.9.4"
+
 // Google Cloud libraries pull Guava and the OpenTelemetry API/SDK transitively. The OpenTelemetry
 // core modules are released in lockstep and must stay on one version.
 dependencyOverrides += "com.google.guava" % "guava" % "33.7.2-jre"
