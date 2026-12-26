@@ -3088,6 +3088,34 @@ ybBindSearchHashCodeScanKeys(YbOpaque ybScan, bool is_for_precheck)
 }
 
 /*
+ * Raise an error if a scan key is an array condition that
+ * YbCanBindSearchArray() refuses.  The planner must keep such a condition out
+ * of the index conditions.  The scan raises an error rather than leaving the
+ * condition to the recheck: the recheck would return the right rows from a
+ * slower plan, so planner code that lets such a condition through would go
+ * unreported.
+ */
+static void
+ybRejectUnexpectedSearchArrayKeys(YbOpaque ybScan)
+{
+	for (int i = 0; i < ybScan->nkeys; i++)
+	{
+		ScanKey		key = ybScan->keys[i];
+
+		if (YbIsSearchArray(key) && !YbCanBindSearchArray(key->sk_strategy))
+			ereport(ERROR,
+					(errcode(ERRCODE_INTERNAL_ERROR),
+					 errmsg_internal("unexpected non-equality array condition in scan of index \"%s\" (key column %d, strategy number %d)",
+									 RelationGetRelationName(ybScan->index ?
+															 ybScan->index :
+															 ybScan->table),
+									 key->sk_attno, key->sk_strategy),
+					 errdetail_internal("The planner chose an index condition that the index scan cannot execute."),
+					 errhint_internal("As a workaround, disable index scans and bitmap scans with \"SET enable_indexscan = off\" and \"SET enable_bitmapscan = off\".")));
+	}
+}
+
+/*
  * Two modes:
  * - is_for_precheck=true: return whether unsatisfiable conditions were found
  *   and set field needs_recheck in the given ybScan.  Both results are not
@@ -3133,6 +3161,14 @@ ybBindScanKeys(YbOpaque ybScan, YbScanPlan scan_plan, Scan *scan,
 		ybScan->needs_recheck = true;
 		return true;
 	}
+
+	/*
+	 * A precheck can run for a plan that is only explained, and EXPLAIN has
+	 * to be able to show the plan, so raise the error only in the bind for
+	 * execution.
+	 */
+	if (!is_for_precheck)
+		ybRejectUnexpectedSearchArrayKeys(ybScan);
 
 	if (!ybBindOrdinaryScanKeys(ybScan, scan_plan, scan, is_for_precheck))
 	{

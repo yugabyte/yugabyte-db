@@ -4410,6 +4410,17 @@ match_orclause_to_indexcol(PlannerInfo *root,
 			if (consttype == RECORDOID || exprType(indexExpr) == RECORDOID)
 				break;
 
+			/*
+			 * YB: an LSM index scan binds an array condition only for some
+			 * strategies.  match_saopclause_to_indexcol() refuses the others,
+			 * but the array condition built below is never passed to that
+			 * function, so make the same check here.
+			 */
+			if (index->relam == LSM_AM_OID &&
+				!YbCanBindSearchArray(get_op_opfamily_strategy(matchOpno,
+															   index->opfamily[indexcol])))
+				break;
+
 			firstTime = false;
 		}
 		else

@@ -10,6 +10,8 @@
 --- 4. Unsupported RowComparisonExpressions
 --- 5. Non-equality SAOP conditions, which are filters rather than index
 ---    conditions.
+--- 6. ORs of inequalities on one column, which are filters rather than index
+---    conditions.
 
 \set explain_analyze 'EXPLAIN (ANALYZE, DIST, SUMMARY OFF, TIMING OFF, COSTS OFF)'
 SET enable_seqscan = off;
@@ -352,3 +354,48 @@ SET yb_enable_advanced_index_cond_fold = off;
 RESET yb_enable_advanced_index_cond_fold;
 
 DROP TABLE t_nonequality_saop, t_nonequality_saop_hash, t_nonequality_saop_hash_f4;
+
+--- - ---
+--- 6 --- OR of inequalities on one column (#40725)
+--- - ---
+
+CREATE TABLE t_nonequality_or(g int, k int, PRIMARY KEY(g ASC, k ASC));
+INSERT INTO t_nonequality_or SELECT g, k FROM generate_series(0, 1) g, generate_series(0, 9) k;
+
+-- Test OR of inequalities with no other condition on its column
+:explain_analyze SELECT * FROM t_nonequality_or WHERE g = 0 AND (k > 2 OR k > 5);
+
+-- Test Inequality + OR of inequalities
+:explain_analyze SELECT * FROM t_nonequality_or WHERE g = 0 AND k >= 0 AND (k > 2 OR k > 5);
+:explain_analyze SELECT * FROM t_nonequality_or WHERE g = 0 AND k <= 9 AND (k < 2 OR k < 5);
+SET yb_enable_bitmapscan = true;
+:explain_analyze /*+ BitmapScan(t_nonequality_or) */ SELECT * FROM t_nonequality_or WHERE g = 0 AND k >= 0 AND (k > 2 OR k > 5);
+RESET yb_enable_bitmapscan;
+
+-- Test Equality + OR of inequalities
+:explain_analyze SELECT * FROM t_nonequality_or WHERE g = 0 AND k = 5 AND (k > 2 OR k > 7);
+
+-- Test SAOP + OR of inequalities
+:explain_analyze SELECT * FROM t_nonequality_or WHERE g = 0 AND k IN (1, 4, 8) AND (k > 2 OR k > 5);
+
+SET yb_enable_advanced_index_cond_fold = off;
+:explain_analyze SELECT * FROM t_nonequality_or WHERE g = 0 AND k >= 0 AND (k > 2 OR k > 5);
+:explain_analyze SELECT * FROM t_nonequality_or WHERE g = 0 AND k <= 9 AND (k < 2 OR k < 5);
+RESET yb_enable_advanced_index_cond_fold;
+
+CREATE TABLE t_nonequality_or_hash(h int, r int, PRIMARY KEY(h HASH, r ASC));
+INSERT INTO t_nonequality_or_hash SELECT i % 10, i FROM generate_series(1, 100) i;
+CREATE TABLE t_nonequality_or_hash_f4(h real, r int, PRIMARY KEY(h HASH, r ASC));
+INSERT INTO t_nonequality_or_hash_f4 VALUES (0.5, 1), (1.5, 2), (2.5, 3);
+
+-- Test OR of inequalities on a hash column
+:explain_analyze SELECT count(*) FROM t_nonequality_or_hash WHERE h > 8 OR h > 9;
+
+-- Test Equality + OR of inequalities on a hash column
+:explain_analyze SELECT * FROM t_nonequality_or_hash WHERE h = 6 AND (h > 5 OR h > 2);
+:explain_analyze SELECT * FROM t_nonequality_or_hash WHERE h = 6 AND (h < 7 OR h < 9);
+
+-- Test Equality + OR of inequalities different types on a hash column
+:explain_analyze SELECT * FROM t_nonequality_or_hash_f4 WHERE h = 1.5::float8 AND (h > 1.0::real OR h > 0.5::real);
+
+DROP TABLE t_nonequality_or, t_nonequality_or_hash, t_nonequality_or_hash_f4;
