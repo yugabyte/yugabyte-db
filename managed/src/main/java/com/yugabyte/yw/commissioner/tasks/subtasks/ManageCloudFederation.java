@@ -12,16 +12,21 @@ import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.models.NodeAgent;
+import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.CrossCloudFederationDirections;
 import com.yugabyte.yw.models.helpers.CrossCloudFederationTarget;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 
 /**
  * Configures (or tears down) cross-cloud federated IAM on a DB node via node-agent. Mirrors {@link
@@ -97,6 +102,7 @@ public class ManageCloudFederation extends NodeTaskBase {
         providerCloud == CloudType.onprem
             ? detectAndPersistPhysicalCloud(universe, node)
             : providerCloud;
+    Provider provider = Util.getProviderForNode(node, cluster);
     CrossCloudFederationTarget target =
         selectTarget(
             taskParams().nodeName,
@@ -115,6 +121,17 @@ public class ManageCloudFederation extends NodeTaskBase {
           configuredTargetClouds(taskParams().targets));
       return;
     }
+    failIfOciNodeHasNoIdentityDomain(
+        taskParams().nodeName,
+        provider.getName(),
+        sourceCloud,
+        target,
+        CloudInfoInterface.getOciIdentityDomainUrl(provider));
+    failIfAwsNodeHasGcpTargetForOciNodes(
+        taskParams().nodeName,
+        sourceCloud,
+        target,
+        CloudInfoInterface.isGcpTargetForOciNodes(provider));
     if (sourceCloud == CloudType.oci && !nodeAgent.isOnYbaVersion()) {
       // An older node-agent ignores the OCI source and reports success on credentials that fail.
       throw new IllegalStateException(
@@ -128,11 +145,68 @@ public class ManageCloudFederation extends NodeTaskBase {
         taskParams().nodeName,
         sourceCloud,
         target.targetCloud);
-    nodeAgentClient.runConfigureCloudFederation(
-        nodeAgent,
-        nodeAgentRpcPayload.setupConfigureCloudFederationBits(
-            universe, node, taskParams(), sourceCloud, target, nodeAgent),
-        NodeAgentRpcPayload.DEFAULT_CONFIGURE_USER);
+    try {
+      nodeAgentClient.runConfigureCloudFederation(
+          nodeAgent,
+          nodeAgentRpcPayload.setupConfigureCloudFederationBits(
+              universe, node, taskParams(), sourceCloud, target, nodeAgent),
+          NodeAgentRpcPayload.DEFAULT_CONFIGURE_USER);
+    } catch (RuntimeException e) {
+      // Never swallow an abort, even a wrapped one.
+      if (ExceptionUtils.indexOfType(e, CancellationException.class) >= 0
+          || ExceptionUtils.indexOfType(e, InterruptedException.class) >= 0) {
+        throw e;
+      }
+      throw new RuntimeException(
+          String.format(
+              "Cloud federation failed on node %s (a %s node reaching %s): %s",
+              taskParams().nodeName, sourceCloud, target.targetCloud, e.getMessage()),
+          e);
+    }
+  }
+
+  /**
+   * An OCI node gets its credentials, for any target cloud, from a token its identity domain
+   * issues, so it cannot be set up without that domain's URL. Failing here, not skipping, tells the
+   * user at setup instead of at the first backup.
+   */
+  static void failIfOciNodeHasNoIdentityDomain(
+      String nodeName,
+      String providerName,
+      @Nullable CloudType sourceCloud,
+      CrossCloudFederationTarget target,
+      @Nullable String identityDomainUrl) {
+    if (sourceCloud == CloudType.oci && StringUtils.isBlank(identityDomainUrl)) {
+      throw new IllegalStateException(
+          String.format(
+              "Cloud federation failed on node %s: it runs on OCI and provider %s has no OCI"
+                  + " identity domain URL, which an OCI node needs to get the credentials for its"
+                  + " %s target. Set the identity domain URL on the provider (if a universe using"
+                  + " the provider is already federated, disable federated IAM on it first and"
+                  + " enable it again afterwards), or put the OCI nodes under a provider of their"
+                  + " own, then retry.",
+              nodeName, providerName, target.targetCloud));
+    }
+  }
+
+  /**
+   * A gcp target for OCI nodes carries an OCI OIDC audience, which an AWS node cannot use; failing
+   * beats writing credentials that cannot work.
+   */
+  static void failIfAwsNodeHasGcpTargetForOciNodes(
+      String nodeName,
+      CloudType sourceCloud,
+      CrossCloudFederationTarget target,
+      boolean gcpTargetIsForOciNodes) {
+    if (sourceCloud == CloudType.aws
+        && target.targetCloud == CloudType.gcp
+        && gcpTargetIsForOciNodes) {
+      throw new IllegalStateException(
+          String.format(
+              "Node %s runs on AWS, but its provider's gcp target is for OCI nodes (the provider"
+                  + " has an OCI identity domain URL). Put AWS nodes under a separate provider.",
+              nodeName));
+    }
   }
 
   /**
@@ -202,7 +276,9 @@ public class ManageCloudFederation extends NodeTaskBase {
       return null;
     }
     if (reachable.size() > 1) {
-      // The node holds one set of federation artifacts; fail rather than silently pick one.
+      // The node-agent configures one target per node, so a node that can reach several cannot be
+      // set up for all of them; fail rather than silently pick one. No source cloud reaches more
+      // than one target yet.
       throw new IllegalStateException(
           String.format(
               "Node %s runs on %s and its provider has more than one federated target it can use"
@@ -224,7 +300,7 @@ public class ManageCloudFederation extends NodeTaskBase {
   /**
    * Records which cloud this on-prem node physically runs on, and returns it. An on-prem provider
    * reports every node as "onprem", so the node's own metadata service is the only thing that says
-   * whether it is an AWS or a GCP VM - which is what a mixed on-prem universe needs to pick each
+   * whether it is an AWS, GCP or OCI VM - which is what a mixed on-prem universe needs to pick each
    * node's federation target.
    *
    * <p>The value is always written, so a node whose underlying machine was replaced cannot keep a

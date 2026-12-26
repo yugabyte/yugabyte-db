@@ -15199,6 +15199,10 @@
           "description" : "WARNING: This is a preview API that could change. Deprecated: use crossCloudFederationTargets. GCP Workload Identity Federation audience used when federated IAM is enabled.",
           "type" : "string"
         },
+        "ociIdentityDomainUrl" : {
+          "description" : "WARNING: This is a preview API that could change. Base URL of the OCI identity domain for nodes running on OCI. Setting it declares that the audience of this provider's gcp target is for those nodes, not for nodes on AWS.",
+          "type" : "string"
+        },
         "useClockbound" : {
           "description" : "WARNING: This is a preview API that could change.",
           "type" : "boolean"
