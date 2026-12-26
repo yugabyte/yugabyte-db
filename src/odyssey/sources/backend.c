@@ -568,9 +568,9 @@ char *yb_encode_server_cert_hash(od_client_t *client, int *encoded_cert_len)
 		return NULL;
 	}
 	if (rc == 1)
-		od_error(&instance->logger, "server cert hash", client, NULL,
-		         "WARNING: server certificate hash not cached for this TLS "
-		         "context, computed from the session certificate");
+		od_debug(&instance->logger, "server cert hash", client, NULL,
+			 "tls context was purged by a reload, computed the hash from "
+			 "the session certificate");
 
 	int dst_len = pg_b64_enc_len(hash_len) + 1;
 	char *encoded = malloc(dst_len);

@@ -26,6 +26,8 @@ struct mm_machine {
 	mm_list_t link;
 	struct mm_tls_ctx *server_tls_ctx;
 	struct mm_tls_ctx *client_tls_ctx;
+	/* YB: the mm_tls_cache_epoch that server_tls_ctx was last purged for. */
+	uint64_t yb_tls_cache_epoch;
 };
 
 extern __thread mm_machine_t *mm_self;

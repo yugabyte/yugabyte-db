@@ -28,6 +28,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -37,6 +38,7 @@ import java.util.concurrent.Callable;
 import javax.net.ssl.SSLContext;
 
 import org.hamcrest.CoreMatchers;
+import org.junit.Assume;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
@@ -44,6 +46,7 @@ import org.yb.YBParameterizedTestRunner;
 import org.yb.client.TestUtils;
 import org.yb.minicluster.MiniYBClusterBuilder;
 import org.yb.pgsql.ConnectionEndpoint;
+import org.yb.util.ProcessUtil;
 import org.yb.util.RequiresLinux;
 import org.yb.ysqlconnmgr.TlsProbeFactory.RecordingKeyManager;
 
@@ -519,5 +522,36 @@ public class TestConnMgrSslSettings extends BaseYsqlConnMgr {
 
     assertClientCertRejected(REVOKED_CLIENT_CERT);
     assertClientCertAccepted(VALID_CLIENT_CERT);
+  }
+
+  /*
+   * After a reload each conn mgr worker frees its cached TLS contexts on its next TLS handshake.
+   * A session set up with one of them must keep working, and new sessions must get a new one.
+   */
+  @Test
+  public void testSessionsSurviveTlsReloads() throws Exception {
+    Assume.assumeTrue(connectionEndpoint == ConnectionEndpoint.YSQL_CONN_MGR);
+    // Clients go to workers in turn, so the connections below reach both.
+    restartClusterWithAdditionalFlags(new HashMap<>(),
+        Collections.singletonMap("ysql_conn_mgr_num_workers", "2"));
+    int odysseyPid = getOdysseyPid();
+    try (Connection existing = connectOffering(probeProtocols());
+         Statement existingStmt = existing.createStatement()) {
+      for (int reload = 0; reload < 5; ++reload) {
+        ProcessUtil.runProcess(
+            Arrays.asList("kill", "-HUP", String.valueOf(odysseyPid)), 10 /* timeoutSeconds */);
+        // The reload is asynchronous. If it takes longer, the next iteration covers it.
+        Thread.sleep(500);
+
+        for (int i = 0; i < 4; ++i) {
+          try (Connection conn = connectOffering(probeProtocols());
+               Statement stmt = conn.createStatement()) {
+            assertTrue(stmt.executeQuery("SELECT 1").next());
+          }
+        }
+        assertTrue(existingStmt.executeQuery("SELECT 1").next());
+      }
+    }
+    assertEquals("Odyssey must not have restarted", odysseyPid, getOdysseyPid());
   }
 }

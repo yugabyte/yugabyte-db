@@ -787,6 +787,7 @@ void od_system_config_reload(od_system_t *system)
 			/* TODO: suppport changing cert files */
 			if (tls != NULL) {
 				server->tls = tls;
+				machine_tls_cache_invalidate();
 			}
 		}
 	}
