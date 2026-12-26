@@ -620,6 +620,24 @@ if ("${YB_BUILD_TYPE}" STREQUAL "prof_gen")
   endif()
 endif()
 
+if ("${YB_BUILD_TYPE}" STREQUAL "cov")
+  if (NOT YB_COVERAGE_PROFILE_LIST)
+    set(YB_COVERAGE_PROFILE_LIST "${CMAKE_SOURCE_DIR}/build-support/coverage/cov.profile-list")
+  endif()
+  if (NOT EXISTS "${YB_COVERAGE_PROFILE_LIST}")
+    message(FATAL_ERROR "Coverage profile list not found: ${YB_COVERAGE_PROFILE_LIST}")
+  endif()
+  message("Coverage instrumentation limited by ${YB_COVERAGE_PROFILE_LIST}")
+  ADD_CXX_FLAGS("-DYB_COVERAGE")
+  ADD_CXX_FLAGS("-fprofile-instr-generate -fcoverage-mapping")
+  ADD_CXX_FLAGS("-fprofile-list=${YB_COVERAGE_PROFILE_LIST}")
+  ADD_LINKER_FLAGS("-fprofile-instr-generate")
+  if(NOT APPLE)
+    # Raw profiles record the build ID of their object; merge_coverage.sh merges per object by it.
+    ADD_LINKER_FLAGS("-Wl,--build-id")
+  endif()
+endif()
+
 # Position independent code is only necessary when producing shared objects.
 ADD_CXX_FLAGS(-fPIC)
 

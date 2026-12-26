@@ -318,6 +318,12 @@ Debug options:
 Build types:
   ${VALID_BUILD_TYPES[*]}
   (default: debug)
+  cov: a release build with Clang source-based coverage for all C and C++ code that
+    build-support/coverage/cov.profile-list does not skip; pass --cmake-args
+    -DYB_COVERAGE_PROFILE_LIST=<file> to use another list. yb-master, yb-tserver and odyssey dump
+    and reset their counters periodically, so LLVM_PROFILE_FILE must contain %m or %<N>m
+    (e.g. <dir>/%h-%4m.profraw); set it for the whole cluster so postgres writes there too.
+    build-support/coverage/merge_coverage.sh merges the raw profiles and writes the reports.
 
 Supported target keywords:
   ...-test           - build and run a C++ test

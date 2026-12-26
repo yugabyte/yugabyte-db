@@ -171,4 +171,8 @@ bool yb_tcmalloc_gc_if_needed(void);
 
 #endif /* YB_GOOGLE_TCMALLOC */
 
+#ifdef YB_COVERAGE
+void yb_coverage_write_and_reset(void);
+#endif
+
 #endif /* ODYSSEY_H */
