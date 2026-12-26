@@ -51,6 +51,19 @@ class LoadBalancerMockedTest : public LoadBalancerMockedBase {
     path_metrics->set_total_space(total_space);
     ts_desc->UpdateMetrics(metrics);
   }
+
+  std::set<TabletServerId> TServersInSortedLoad() {
+    const auto& sorted_load = cb_.GetTableState(kTableId)->sorted_load_;
+    return {sorted_load.begin(), sorted_load.end()};
+  }
+
+  std::set<TabletServerId> TServersInSortedLeaderLoad() {
+    std::set<TabletServerId> result;
+    for (const auto& leader_set : cb_.GetTableState(kTableId)->sorted_leader_load_) {
+      result.insert(leader_set.begin(), leader_set.end());
+    }
+    return result;
+  }
 };
 
 TEST_F(LoadBalancerMockedTest, TestStartingTablet) {
@@ -999,6 +1012,123 @@ TEST_F(LoadBalancerMockedTest, TestLeaderBlacklist) {
     }
   }
   LOG(INFO) << "Leader distribution: 2 1 1 -OR- 1 2 1";
+}
+
+// A leader on a leader blacklisted tserver that the placement of the table does not allow must
+// still move. No tserver is in zone d, so the replica cannot leave ts0.
+TEST_F(LoadBalancerMockedTest, TestLeaderBlacklistOnTServerOutsidePlacement) {
+  // ts0, ts1, ts2 are in zones a, b, c. Leaders of the 4 tablets are on ts0, ts1, ts2, ts0.
+  PrepareTestStateMultiAz();
+  SetupClusterConfig({"b", "c", "d"}, &replication_info_);
+  AddLeaderBlacklist(ts_descs_[0]->permanent_uuid());
+
+  // Both leaders leave ts0.
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+    std::string tablet_id, from_ts, to_ts;
+    ASSERT_TRUE(ASSERT_RESULT(HandleLeaderMoves(&tablet_id, &from_ts, &to_ts)));
+    ASSERT_EQ(from_ts, ts_descs_[0]->permanent_uuid());
+    MoveTabletLeader(
+        tablet_map_[tablet_id].get(),
+        to_ts == ts_descs_[1]->permanent_uuid() ? ts_descs_[1] : ts_descs_[2]);
+  }
+
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  std::string placeholder;
+  ASSERT_FALSE(ASSERT_RESULT(HandleLeaderMoves(&placeholder, &placeholder, &placeholder)));
+}
+
+// A tserver that the placement of the table does not allow is in the sorted lists only when it
+// has a replica of the table.
+TEST_F(LoadBalancerMockedTest, SortedListsLeaveOutTServerOutsidePlacement) {
+  // ts0, ts1, ts2 are in zones a, b, c and have a replica of each tablet. ts3 has no replica.
+  PrepareTestStateMultiAz();
+  ts_descs_.push_back(SetupTS("3333", "e"));
+  SetupClusterConfig({"b", "c", "d"}, &replication_info_);
+
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+
+  const std::set<TabletServerId> expected = {
+      ts_descs_[0]->permanent_uuid(), ts_descs_[1]->permanent_uuid(),
+      ts_descs_[2]->permanent_uuid()};
+  ASSERT_EQ(TServersInSortedLoad(), expected);
+  ASSERT_EQ(TServersInSortedLeaderLoad(), expected);
+}
+
+// A leader on a tserver that the placement of the table does not allow moves to a preferred zone.
+TEST_F(LoadBalancerMockedTest, LeaderOnTServerOutsidePlacementMovesToPreferredZone) {
+  // ts0, ts1, ts2 are in zones a, b, c. Zone b is the preferred zone.
+  PrepareTestStateMultiAz();
+  SetupClusterConfig({"b", "c", "d"}, &replication_info_);
+  CloudInfoPB preferred_zone;
+  preferred_zone.set_placement_cloud(default_cloud);
+  preferred_zone.set_placement_region(default_region);
+  preferred_zone.set_placement_zone("b");
+  affinitized_zones_.push_back({preferred_zone});
+  for (const auto& tablet : tablets_) {
+    MoveTabletLeader(tablet.get(), ts_descs_[0]);
+  }
+
+  for (int i = 0; i < NumTablets(); ++i) {
+    ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+    std::string tablet_id;
+    TestMoveLeader(&tablet_id, ts_descs_[0]->permanent_uuid(), ts_descs_[1]->permanent_uuid());
+    MoveTabletLeader(tablet_map_[tablet_id].get(), ts_descs_[1]);
+  }
+
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  std::string placeholder;
+  ASSERT_FALSE(ASSERT_RESULT(HandleLeaderMoves(&placeholder, &placeholder, &placeholder)));
+}
+
+// In a read replica run, a tserver that the read replica placement does not allow is in
+// sorted_load_ only when it has a replica of the table.
+TEST_F(LoadBalancerMockedTest, ReadReplicaRunSortedLoadLeavesOutTServerOutsidePlacement) {
+  // The read replica placement allows zone a only.
+  PrepareTestStateMultiAz();
+  SetupClusterConfig(
+      {"a", "b", "c"} /* az list */, {"a"} /* read only */, {} /* affinitized leaders */,
+      &replication_info_);
+  // ts3 is in zone a. ts4 and ts5 are in zone b; only ts5 has a replica.
+  ts_descs_.push_back(SetupTS("3333", "a", read_only_placement_uuid));
+  ts_descs_.push_back(SetupTS("4444", "b", read_only_placement_uuid));
+  ts_descs_.push_back(SetupTS("5555", "b", read_only_placement_uuid));
+  for (const auto& tablet : tablets_) {
+    AddRunningReplica(tablet.get(), ts_descs_[3]);
+  }
+  AddRunningReplica(tablets_[0].get(), ts_descs_[5]);
+
+  cb_.SetOptions(ReplicaType::kReadOnly, read_only_placement_uuid);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+
+  const std::set<TabletServerId> expected = {
+      ts_descs_[3]->permanent_uuid(), ts_descs_[5]->permanent_uuid()};
+  ASSERT_EQ(TServersInSortedLoad(), expected);
+  ASSERT_TRUE(TServersInSortedLeaderLoad().empty());
+  cb_.ResetOptions();
+}
+
+// The minimum for leader_balance_threshold is computed from the tservers that the placement of
+// the table allows: 4 tablets on 3 tservers give 2, where all 6 tservers would give 1.
+TEST_F(LoadBalancerMockedTest, LeaderBalanceThresholdCountsOnlyTServersInPlacement) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_leader_balance_threshold) = 1;
+  // ts0, ts1, ts2 are in zones a, b, c. ts3, ts4, ts5 are outside the placement.
+  PrepareTestStateMultiAz();
+  ts_descs_.push_back(SetupTS("3333", "d"));
+  ts_descs_.push_back(SetupTS("4444", "e"));
+  ts_descs_.push_back(SetupTS("5555", "f"));
+  SetupClusterConfig({"a", "b", "c"}, &replication_info_);
+  MoveTabletLeader(tablets_[0].get(), ts_descs_[0]);
+  MoveTabletLeader(tablets_[1].get(), ts_descs_[0]);
+  MoveTabletLeader(tablets_[2].get(), ts_descs_[1]);
+  MoveTabletLeader(tablets_[3].get(), ts_descs_[1]);
+  LOG(INFO) << "Leader distribution: 2 2 0";
+
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+
+  // No tserver has more leaders than the adjusted threshold of 2.
+  std::string placeholder;
+  ASSERT_FALSE(ASSERT_RESULT(HandleLeaderMoves(&placeholder, &placeholder, &placeholder)));
 }
 
 // Global leader balancing moves a leader when the per-table leader variance is below the minimum

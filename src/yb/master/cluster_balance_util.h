@@ -536,7 +536,8 @@ class PerTableLoadState {
   // that satisfies the criteria then it returns the cloud info of that block.
   // If there wasn't any placement information passed in placement_info then
   // it returns the cloud info of the TS itself.
-  std::optional<CloudInfoPB> GetValidPlacement(const TabletServerId& ts_uuid);
+  // The answer is looked up once for each tablet server and kept in ts_valid_placement_.
+  const std::optional<CloudInfoPB>& GetValidPlacement(const TabletServerId& ts_uuid);
 
   Result<bool> CanSelectWrongPlacementReplicaToMove(
     const TabletId& tablet_id, TabletServerId* out_from_ts, TabletServerId* out_to_ts);
@@ -652,7 +653,10 @@ class PerTableLoadState {
   // Total number of tablet replicas being started across the cluster.
   int total_starting_ = 0;
 
-  // Set of ts_uuid sorted ascending by load. This is the actual raw data of TS load.
+  // The tablet servers that the placement of the table allows, and those outside it that have a
+  // replica of a running tablet of the table, sorted ascending by load. Not all live tablet
+  // servers: one outside the placement that has only a pending add, or only replicas of tablets
+  // that are not running, is not here.
   std::vector<TabletServerId> sorted_load_;
 
   // Set of tablet ids that have been determined to have missing replicas. This can mean they are
@@ -686,6 +690,7 @@ class PerTableLoadState {
   const int leader_balance_threshold_ = 0;
 
   // Table server ids that are eligible for leader placement.
+  // Holds only tablet servers that are in sorted_load_.
   // The outer list is sorted by descending priority (value 1 is highest priority).
   // The inner list servers are sorted by ascending leader load.
   // Blacklisted servers are considered to have least priority and maximum load.
@@ -752,6 +757,12 @@ class PerTableLoadState {
   bool initialized_ = false;
 
   size_t GetReplicaCount(std::shared_ptr<const TabletReplicaMap> replica_map);
+  std::unordered_map<TabletServerId, std::optional<CloudInfoPB>> ts_valid_placement_;
+
+  // Adds the tablet server to sorted_load_ and, when it can take leaders, to sorted_leader_load_.
+  void AddToSortedLists(const TabletServerId& ts_uuid);
+  // Tablet servers that no placement block of the table matches and that are not in the lists.
+  std::unordered_set<TabletServerId> ts_outside_placement_;
   const std::string uninitialized_ts_meta_format_msg_ =
       "Found uninitialized ts_meta: ts_uuid: $0, table_uuid: $1";
 
