@@ -152,9 +152,6 @@ public class DestroyUniverse extends UniverseDefinitionTaskBase {
       createDestroyEncryptionAtRestTask()
           .setSubTaskGroupType(SubTaskGroupType.RemovingUnusedServers);
 
-      // Release capacity reservations while VMs still hold them. For GCP, deletion only proceeds
-      // when the reservation is fully utilized (inUseCount == count); destroying nodes first would
-      // drop utilization and skip cleanup of shared reservations that are safe to release.
       if (universe.getUniverseDetails().getCapacityReservationState() != null
           && !universe.getUniverseDetails().getCapacityReservationState().isEmpty()) {
         createDeleteCapacityReservationTask();

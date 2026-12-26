@@ -471,7 +471,7 @@ public class DoCapacityReservation extends ServerSubTaskBase {
                                         Map.of(
                                             "universe-name",
                                             universe.getName(),
-                                            "universe-uuid",
+                                            GCPProjectApiClient.RESERVATION_UNIVERSE_UUID_TAG,
                                             universe.getUniverseUUID().toString(),
                                             "instance-type",
                                             instanceType,
@@ -545,6 +545,6 @@ public class DoCapacityReservation extends ServerSubTaskBase {
   }
 
   public static String getGcpZoneInstanceCapacityReservationName() {
-    return "r-" + UUID.randomUUID().toString();
+    return GCPProjectApiClient.RESERVATION_NAME_PREFIX + UUID.randomUUID().toString();
   }
 }

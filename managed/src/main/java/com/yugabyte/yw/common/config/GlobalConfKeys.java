@@ -2495,8 +2495,19 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           ScopeType.GLOBAL,
           "Age after which empty GCP capacity reservations are garbage collected",
           "Minimum age of an unused (empty) GCP capacity reservation before the background"
-              + " garbage collector may delete it. Fully utilized reservations are deleted"
-              + " immediately regardless of age.",
+              + " garbage collector may delete it.",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Duration> gcpCapacityReservationGcFullAge =
+      new ConfKeyInfo<>(
+          "yb.task.capacity_reservation.gcp_gc_full_reservation_age",
+          ScopeType.GLOBAL,
+          "Time after which fully utilized GCP capacity reservations are garbage collected",
+          "How long a GCP capacity reservation must stay fully utilized, counted from when the"
+              + " background garbage collector first sees it so, before the collector may delete"
+              + " it. A YBA restart starts the count again. GCP counts an instance as using"
+              + " the reservation while it is still launching, and deleting the reservation then"
+              + " can fail the launch.",
           ConfDataType.DurationType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Duration> gcpCapacityReservationTtl =
