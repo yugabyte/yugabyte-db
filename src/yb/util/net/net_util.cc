@@ -667,13 +667,13 @@ Result<IpAddress> HostToAddress(const std::string& host) {
 
 bool IsWildcardAddress(const std::string& host_str) {
   boost::system::error_code ec;
-  auto addr = IpAddress::from_string(host_str, ec);
+  auto addr = boost::asio::ip::make_address(host_str, ec);
   return !ec && addr.is_unspecified();
 }
 
 Result<IpAddress> ParseIpAddress(const std::string& host) {
   boost::system::error_code ec;
-  auto addr = IpAddress::from_string(host, ec);
+  auto addr = boost::asio::ip::make_address(host, ec);
   if (ec) {
     return STATUS_FORMAT(InvalidArgument, "Failed to parse $0: $1", host, ec.message());
   }
@@ -709,7 +709,8 @@ std::optional<IpAddress> TryFastResolve(const std::string& host) {
       }
     }
     boost::system::error_code ec;
-    auto address = IpAddress::from_string(host.substr(0, host.length() - kYbIpSuffix.length()), ec);
+    auto address = boost::asio::ip::make_address(
+        host.substr(0, host.length() - kYbIpSuffix.length()), ec);
     if (!ec) {
       return address;
     }

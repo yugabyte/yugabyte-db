@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <iterator>
 
+#include <boost/date_time/posix_time/posix_time_duration.hpp>
+
 #include <google/protobuf/repeated_field.h>
 
 #include "yb/common/common_flags.h"

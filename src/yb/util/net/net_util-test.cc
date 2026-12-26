@@ -82,7 +82,7 @@ class NetUtilTest : public YBTest {
 TEST(SockaddrTest, Test) {
   boost::system::error_code ec;
   const auto& kRegularAddr = "1.1.1.1";
-  auto address = IpAddress::from_string(kRegularAddr, ec);
+  auto address = boost::asio::ip::make_address(kRegularAddr, ec);
   ASSERT_FALSE(ec);
   Endpoint endpoint(address, 12345);
   ASSERT_EQ("1.1.1.1:12345", ToString(endpoint));

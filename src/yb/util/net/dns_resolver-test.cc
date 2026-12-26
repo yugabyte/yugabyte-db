@@ -34,6 +34,8 @@
 
 #include <vector>
 
+#include <boost/asio/executor_work_guard.hpp>
+
 #include <gtest/gtest.h>
 
 #include "yb/gutil/strings/util.h"
@@ -55,7 +57,11 @@ class DnsResolverTest : public YBTest {
   void SetUp() override {
     io_thread_ = CHECK_RESULT(Thread::Make("io_thread", "io_thread", [this] {
       boost::system::error_code ec;
-      io_service_.run(ec);
+      try {
+        io_service_.run();
+      } catch (const boost::system::system_error& e) {
+        ec = e.code();
+      }
       LOG_IF(DFATAL, ec) << "Failed to run io service: " << ec;
     }));
   }
@@ -81,7 +87,8 @@ class DnsResolverTest : public YBTest {
 
   ThreadPtr io_thread_;
   IoService io_service_;
-  std::optional<IoService::work> work_{io_service_};
+  std::optional<boost::asio::executor_work_guard<IoService::executor_type>> work_{
+      io_service_.get_executor()};
 
   DnsResolver resolver_{&io_service_, nullptr};
 };
