@@ -128,8 +128,8 @@ sub _existing_test_dbs
 
 # Subscriptions must go before anything else.  A YugabyteDB DROP DATABASE skips
 # upstream's check for subscriptions, so one left in a dropped database stays in
-# the shared catalog, where no DROP SUBSCRIPTION can reach it, and its owner
-# can never be dropped.  The publisher's slot has to be released
+# the shared catalog, where no DROP SUBSCRIPTION can reach it
+# (_delete_orphaned_subscriptions).  The publisher's slot has to be released
 # (slot_name = NONE) because the subscription cannot drop a slot it can no
 # longer reach.
 #
@@ -160,6 +160,36 @@ sub _drop_subscriptions
 	_bail_out("subscriptions still on $role/$db after reset: "
 		  . join('; ', map { "$_: " . ($errs{$_} // '') =~ s/\s+$//r } @left))
 	  if @left;
+	return;
+}
+
+# A YugabyteDB subscription whose database is gone can no longer be dropped, and
+# it keeps its owner from being dropped, so every later run would stop in
+# _drop_test_roles.  Delete its rows from the shared catalogs instead, as DROP
+# SUBSCRIPTION would: pg_subscription, and its owner in pg_shdepend.  Its
+# origins go in _drop_orphaned_origins.  PostgreSQL refuses to drop a database
+# that has subscriptions, so there is nothing to do there.
+sub _delete_orphaned_subscriptions
+{
+	my ($role) = @_;
+	my $db = _admin_db($role);
+	my $orphaned = 'subdbid NOT IN (SELECT oid FROM pg_database)';
+	my $list_sql = "SELECT subname FROM pg_subscription WHERE $orphaned";
+	return if _run_sql($role, $db, $list_sql) !~ /\S/;
+
+	my (undef, $err) = _run_sql($role, $db, <<"SQL");
+SET yb_non_ddl_txn_for_sys_tables_allowed = on;
+BEGIN;
+DELETE FROM pg_shdepend WHERE classid = 'pg_subscription'::regclass
+	AND objid IN (SELECT oid FROM pg_subscription WHERE $orphaned);
+DELETE FROM pg_subscription WHERE $orphaned;
+COMMIT;
+SQL
+
+	my $left = _run_sql($role, $db, $list_sql);
+	_bail_out("subscriptions of dropped databases still on $role after reset,"
+		  . " recreate the cluster: $left: $err")
+	  if $left =~ /\S/;
 	return;
 }
 
@@ -412,6 +442,7 @@ for my $role ('pub', 'sub')
 	next unless _base_connstr($role);
 	_drop_subscriptions($role, $_)
 	  for _existing_test_dbs($role), @{ $own_dbs{$role} // [] };
+	_delete_orphaned_subscriptions($role);
 }
 # Otherwise a suffixed database's slots wait for a test that asks for its node
 # (030, 100), and hold back the publisher's retention until then.  $TEST_DB's go
