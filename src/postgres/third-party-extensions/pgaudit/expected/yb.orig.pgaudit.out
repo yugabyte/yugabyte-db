@@ -95,3 +95,94 @@ DROP TABLE ri_tmp_fk;
 NOTICE:  AUDIT: SESSION,32,1,DDL,DROP TABLE,,,DROP TABLE ri_tmp_fk,<none>
 DROP TABLE ri_tmp_pk;
 NOTICE:  AUDIT: SESSION,33,1,DDL,DROP TABLE,,,DROP TABLE ri_tmp_pk,<none>
+-- A role password sent in a multi-statement query must be redacted in the
+-- records of every statement of that query, not only the role statement's.
+CREATE ROLE regress_yb_pw_role LOGIN;
+NOTICE:  AUDIT: SESSION,34,1,ROLE,CREATE ROLE,,,CREATE ROLE regress_yb_pw_role LOGIN,<none>
+SELECT 1 \; ALTER ROLE regress_yb_pw_role PASSWORD 'pw_middle' \; SELECT 2;
+NOTICE:  AUDIT: SESSION,35,1,READ,SELECT,,,SELECT 1,<none>
+NOTICE:  AUDIT: SESSION,36,1,ROLE,ALTER ROLE,,,ALTER ROLE regress_yb_pw_role PASSWORD <REDACTED>,<none>
+NOTICE:  AUDIT: SESSION,37,1,READ,SELECT,,,SELECT 2,<none>
+ ?column? 
+----------
+        1
+(1 row)
+
+ ?column? 
+----------
+        2
+(1 row)
+
+ALTER ROLE regress_yb_pw_role PASSWORD 'pw_first' \; SELECT 3;
+NOTICE:  AUDIT: SESSION,38,1,ROLE,ALTER ROLE,,,ALTER ROLE regress_yb_pw_role PASSWORD <REDACTED>,<none>
+NOTICE:  AUDIT: SESSION,39,1,READ,SELECT,,,SELECT 3,<none>
+ ?column? 
+----------
+        3
+(1 row)
+
+BEGIN \; ALTER ROLE regress_yb_pw_role PASSWORD 'pw_txn' \; COMMIT;
+NOTICE:  AUDIT: SESSION,40,1,MISC,BEGIN,,,BEGIN,<none>
+NOTICE:  AUDIT: SESSION,41,1,ROLE,ALTER ROLE,,,ALTER ROLE regress_yb_pw_role PASSWORD <REDACTED>,<none>
+NOTICE:  AUDIT: SESSION,42,1,MISC,COMMIT,,,COMMIT,<none>
+CREATE ROLE regress_yb_pw_role2 PASSWORD 'pw_create' \; GRANT regress_yb_pw_role2 TO regress_yb_pw_role;
+NOTICE:  AUDIT: SESSION,43,1,ROLE,CREATE ROLE,,,CREATE ROLE regress_yb_pw_role2 PASSWORD <REDACTED>,<none>
+NOTICE:  AUDIT: SESSION,44,1,ROLE,GRANT ROLE,,,GRANT regress_yb_pw_role2 TO regress_yb_pw_role,<none>
+SELECT query FROM pg_stat_activity WHERE pid = pg_backend_pid() \; ALTER ROLE regress_yb_pw_role PASSWORD 'pw_activity';
+NOTICE:  AUDIT: SESSION,45,1,READ,SELECT,,,SELECT query FROM pg_stat_activity WHERE pid = pg_backend_pid(),<none>
+NOTICE:  AUDIT: SESSION,46,1,ROLE,ALTER ROLE,,,ALTER ROLE regress_yb_pw_role PASSWORD <REDACTED>,<none>
+                                                        query                                                        
+---------------------------------------------------------------------------------------------------------------------
+ SELECT query FROM pg_stat_activity WHERE pid = pg_backend_pid() ; ALTER ROLE regress_yb_pw_role PASSWORD <REDACTED>
+(1 row)
+
+-- Without a role statement, text containing the password token is kept.
+SELECT 'password' AS col \; SELECT 4;
+NOTICE:  AUDIT: SESSION,47,1,READ,SELECT,,,SELECT 'password' AS col,<none>
+NOTICE:  AUDIT: SESSION,48,1,READ,SELECT,,,SELECT 4,<none>
+   col    
+----------
+ password
+(1 row)
+
+ ?column? 
+----------
+        4
+(1 row)
+
+DO $$ BEGIN EXECUTE 'ALTER ROLE regress_yb_pw_role PASSWORD ''pw_do'''; END $$;
+NOTICE:  AUDIT: SESSION,49,1,FUNCTION,DO,,,DO $$ BEGIN EXECUTE 'ALTER ROLE regress_yb_pw_role PASSWORD <REDACTED>,<none>
+NOTICE:  AUDIT: SESSION,49,2,ROLE,ALTER ROLE,,,ALTER ROLE regress_yb_pw_role PASSWORD <REDACTED>,<none>
+CREATE FOREIGN DATA WRAPPER regress_yb_pw_fdw;
+NOTICE:  AUDIT: SESSION,50,1,DDL,CREATE FOREIGN DATA WRAPPER,,,CREATE FOREIGN DATA WRAPPER regress_yb_pw_fdw,<none>
+CREATE SERVER regress_yb_pw_srv FOREIGN DATA WRAPPER regress_yb_pw_fdw;
+NOTICE:  AUDIT: SESSION,51,1,DDL,CREATE SERVER,,,CREATE SERVER regress_yb_pw_srv FOREIGN DATA WRAPPER regress_yb_pw_fdw,<none>
+CREATE USER MAPPING FOR regress_yb_pw_role SERVER regress_yb_pw_srv OPTIONS (user 'u', password 'pw_um');
+NOTICE:  AUDIT: SESSION,52,1,ROLE,CREATE USER MAPPING,,,"CREATE USER MAPPING FOR regress_yb_pw_role SERVER regress_yb_pw_srv OPTIONS (user 'u', password <REDACTED>",<none>
+ALTER USER MAPPING FOR regress_yb_pw_role SERVER regress_yb_pw_srv OPTIONS (SET password 'pw_um_alter');
+NOTICE:  AUDIT: SESSION,53,1,ROLE,ALTER USER MAPPING,,,ALTER USER MAPPING FOR regress_yb_pw_role SERVER regress_yb_pw_srv OPTIONS (SET password <REDACTED>,<none>
+-- A password that passwordcheck rejects must not be logged either. The role
+-- statement fails, so pgaudit writes no record for it, only for the SELECT.
+LOAD 'passwordcheck';
+NOTICE:  AUDIT: SESSION,54,1,MISC,LOAD,,,LOAD 'passwordcheck',<none>
+ALTER ROLE regress_yb_pw_role PASSWORD 'pw_bad';
+ERROR:  password is too short
+DETAIL:  Password must be at least "passwordcheck.minimum_length" (8) bytes long.
+SELECT 5 \; ALTER ROLE regress_yb_pw_role PASSWORD 'pw_weak';
+NOTICE:  AUDIT: SESSION,55,1,READ,SELECT,,,SELECT 5,<none>
+ ?column? 
+----------
+        5
+(1 row)
+
+ERROR:  password is too short
+DETAIL:  Password must be at least "passwordcheck.minimum_length" (8) bytes long.
+DROP SERVER regress_yb_pw_srv CASCADE;
+NOTICE:  drop cascades to user mapping for regress_yb_pw_role on server regress_yb_pw_srv
+NOTICE:  AUDIT: SESSION,56,1,DDL,DROP SERVER,,,DROP SERVER regress_yb_pw_srv CASCADE,<none>
+DROP FOREIGN DATA WRAPPER regress_yb_pw_fdw;
+NOTICE:  AUDIT: SESSION,57,1,DDL,DROP FOREIGN DATA WRAPPER,,,DROP FOREIGN DATA WRAPPER regress_yb_pw_fdw,<none>
+DROP ROLE regress_yb_pw_role2;
+NOTICE:  AUDIT: SESSION,58,1,ROLE,DROP ROLE,,,DROP ROLE regress_yb_pw_role2,<none>
+DROP ROLE regress_yb_pw_role;
+NOTICE:  AUDIT: SESSION,59,1,ROLE,DROP ROLE,,,DROP ROLE regress_yb_pw_role,<none>
