@@ -15,6 +15,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static play.inject.Bindings.bind;
@@ -36,6 +37,7 @@ import com.yugabyte.yba.v2.client.models.ResizeProviderRootNodesSpec;
 import com.yugabyte.yba.v2.client.models.UniverseCertRotateSpec;
 import com.yugabyte.yba.v2.client.models.UniverseEditEncryptionInTransit;
 import com.yugabyte.yba.v2.client.models.UniverseEditKubernetesOverrides;
+import com.yugabyte.yba.v2.client.models.UniverseKubernetesNamingStyleMigrationSpec;
 import com.yugabyte.yba.v2.client.models.UniverseResizeNodes;
 import com.yugabyte.yba.v2.client.models.UniverseResizeNodesCluster;
 import com.yugabyte.yba.v2.client.models.UniverseRollbackUpgradeReq;
@@ -60,6 +62,7 @@ import com.yugabyte.yw.forms.CertsRotateParams;
 import com.yugabyte.yw.forms.FinalizeUpgradeParams;
 import com.yugabyte.yw.forms.HierarchicalNodesSpec;
 import com.yugabyte.yw.forms.KubernetesOverridesUpgradeParams;
+import com.yugabyte.yw.forms.MigrateKubernetesNamingStyleParams;
 import com.yugabyte.yw.forms.ProxyConfigUpdateParams;
 import com.yugabyte.yw.forms.ResizeNodeParams;
 import com.yugabyte.yw.forms.RollbackUpgradeParams;
@@ -536,6 +539,42 @@ public class UniverseApiControllerUpgradeTest extends UniverseTestBase {
     assertEquals("my_overrides", params.universeOverrides);
     assertTrue(params.azOverrides.containsKey("az1"));
     assertEquals("az1_overrides", params.azOverrides.get("az1"));
+  }
+
+  @Test
+  public void testV2MigrateKubernetesNamingStyle() throws ApiException {
+    UUID taskUUID = UUID.randomUUID();
+    when(mockUpgradeUniverseHandler.migrateKubernetesNamingStyle(any(), eq(customer), eq(universe)))
+        .thenReturn(taskUUID);
+    YBATask resp =
+        apiClient.migrateKubernetesNamingStyle(
+            customer.getUuid(),
+            universe.getUniverseUUID(),
+            null /* idempotencyKey */,
+            new UniverseKubernetesNamingStyleMigrationSpec().batchSize(2));
+    assertEquals(taskUUID, resp.getTaskUuid());
+    assertEquals(universe.getUniverseUUID(), resp.getResourceUuid());
+    // Without a body, the task falls back to the runtime config's batch size.
+    apiClient.migrateKubernetesNamingStyle(
+        customer.getUuid(), universe.getUniverseUUID(), null /* idempotencyKey */, null);
+    ArgumentCaptor<MigrateKubernetesNamingStyleParams> captor =
+        ArgumentCaptor.forClass(MigrateKubernetesNamingStyleParams.class);
+    verify(mockUpgradeUniverseHandler, times(2))
+        .migrateKubernetesNamingStyle(captor.capture(), eq(customer), eq(universe));
+    assertEquals(Integer.valueOf(2), captor.getAllValues().get(0).batchSize);
+    assertEquals(universe.getUniverseUUID(), captor.getAllValues().get(0).getUniverseUUID());
+    assertThat(captor.getAllValues().get(1).batchSize, nullValue());
+  }
+
+  @Test
+  public void testV2MigrateKubernetesNamingStyleUnknownUniverse() {
+    ApiException e =
+        assertThrows(
+            ApiException.class,
+            () ->
+                apiClient.migrateKubernetesNamingStyle(
+                    customer.getUuid(), UUID.randomUUID(), null /* idempotencyKey */, null));
+    assertEquals(404, e.getCode());
   }
 
   @Test

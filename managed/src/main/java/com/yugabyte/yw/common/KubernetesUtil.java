@@ -92,6 +92,11 @@ public class KubernetesUtil {
   public static String MIN_VERSION_CERT_MANAGER_CERT_ROTATE_STABLE = "2026.1.0.0-b1";
   public static String MIN_VERSION_FULL_MOVE_SUPPORT_PREVIEW = "2.29.0.0-b603";
   public static String MIN_VERSION_FULL_MOVE_SUPPORT_STABLE = "2026.1.0.0-b0";
+
+  // The first charts whose old-style Services select on the app label alone (PLAT-22174), which
+  // the naming-style migration relies on while both releases share a namespace.
+  public static String MIN_VERSION_NAMING_STYLE_MIGRATION_PREVIEW = "2.31.0.0-b387";
+  public static String MIN_VERSION_NAMING_STYLE_MIGRATION_STABLE = "2026.2.2.0-b0";
   public static String MIN_VERSION_NON_ROOT_DB_PREVIEW = "2.31.0.0-b0";
   public static String MIN_VERSION_NON_ROOT_DB_STABLE = "2026.1.2.0-b0";
   public static String MIN_VERSION_NODE_EXPORTER_SIDECAR_PREVIEW = "2.33.0.0-b58";
@@ -202,6 +207,15 @@ public class KubernetesUtil {
             universeSoftwareVersion,
             MIN_VERSION_FULL_MOVE_SUPPORT_STABLE,
             MIN_VERSION_FULL_MOVE_SUPPORT_PREVIEW,
+            true)
+        >= 0;
+  }
+
+  public static boolean isNamingStyleMigrationSupported(String universeSoftwareVersion) {
+    return Util.compareYBVersions(
+            universeSoftwareVersion,
+            MIN_VERSION_NAMING_STYLE_MIGRATION_STABLE,
+            MIN_VERSION_NAMING_STYLE_MIGRATION_PREVIEW,
             true)
         >= 0;
   }
@@ -552,6 +566,17 @@ public class KubernetesUtil {
         newNamingStyle,
         isReadOnlyCluster,
         false /* addKubeClusterPrefix */);
+  }
+
+  /**
+   * Whether the old-style and the new-style release of an AZ go into the same namespace: with
+   * KUBENAMESPACE, or for the primary cluster on a single-AZ provider (azName null), where the old
+   * style's namespace has no suffix either.
+   */
+  public static boolean namingStylesShareNamespace(
+      String nodePrefix, String azName, Map<String, String> azConfig, boolean isReadOnlyCluster) {
+    return getKubernetesNamespace(nodePrefix, azName, azConfig, false, isReadOnlyCluster)
+        .equals(getKubernetesNamespace(nodePrefix, azName, azConfig, true, isReadOnlyCluster));
   }
 
   /**
@@ -1086,7 +1111,19 @@ public class KubernetesUtil {
 
   public static boolean shouldConfigureNamespacedService(
       UniverseDefinitionTaskParams universeDetails, Map<String, String> universeConfig) {
-    if (!universeDetails.useNewHelmNamingStyle
+    return shouldConfigureNamespacedService(
+        universeDetails.useNewHelmNamingStyle, universeDetails, universeConfig);
+  }
+
+  /**
+   * @param newNamingStyle the naming style of the release, which differs from the universe's for
+   *     the new releases of a naming-style migration
+   */
+  public static boolean shouldConfigureNamespacedService(
+      boolean newNamingStyle,
+      UniverseDefinitionTaskParams universeDetails,
+      Map<String, String> universeConfig) {
+    if (!newNamingStyle
         || universeConfig.getOrDefault(Universe.LABEL_K8S_RESOURCES, "false").equals("false")
         || !isNamespacedServiceSupported(
             universeDetails.getPrimaryCluster().userIntent.ybSoftwareVersion)) {

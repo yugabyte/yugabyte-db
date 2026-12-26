@@ -666,6 +666,9 @@ public class Audit extends Model {
     @EnumValue("Set Immutable Ybc on Kubernetes Universe")
     KubernetesToggleImmutableYbc,
 
+    @EnumValue("Migrate Kubernetes Universe Helm Naming Style")
+    MigrateKubernetesNamingStyle,
+
     @EnumValue("Import Universe to the Kubernetes Operator")
     OperatorImportUniverse,
 

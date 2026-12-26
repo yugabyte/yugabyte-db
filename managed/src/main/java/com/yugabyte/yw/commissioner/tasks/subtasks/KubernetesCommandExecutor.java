@@ -243,6 +243,11 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     // VOLUME_DELETE only: a failed delete is logged and skipped.
     public boolean isForceDelete;
     public String namespace;
+    // Helm naming style of the release this command acts on, for a task that changes an old-style
+    // and a new-style release of the same universe. Null: the universe's naming style.
+    public Boolean newNamingStyle = null;
+    // POD_INFO only: list the pods of both the old-style and the new-style release of each AZ.
+    public boolean podInfoBothNamingStyles = false;
     public boolean isReadOnlyCluster;
     public String ybSoftwareVersion = null;
     public UUID rootCA = null;
@@ -510,9 +515,10 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         int numNodes = this.getNumNodes();
         if (numNodes > 0) {
           newNamingStyle =
-              Universe.getOrBadRequest(taskParams().getUniverseUUID())
-                  .getUniverseDetails()
-                  .useNewHelmNamingStyle;
+              newNamingStyle(
+                  Universe.getOrBadRequest(taskParams().getUniverseUUID())
+                      .getUniverseDetails()
+                      .useNewHelmNamingStyle);
           kubernetesManagerFactory
               .getManager()
               .updateNumNodes(
@@ -540,7 +546,7 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
                 taskParams().namespace,
                 taskParams().helmReleaseName,
                 appLabelValue,
-                universe.getUniverseDetails().useNewHelmNamingStyle,
+                newNamingStyle(universe.getUniverseDetails().useNewHelmNamingStyle),
                 taskParams().newPlacementAzMasterCount, // ReplicaCount to Assert.
                 confGetter.getConfForScope(universe, UniverseConfKeys.k8sMasterPvcGcReadyTimeout));
         break;
@@ -593,14 +599,14 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
                 taskParams().namespace,
                 taskParams().serverType,
                 taskParams().helmReleaseName,
-                u.getUniverseDetails().useNewHelmNamingStyle);
+                newNamingStyle(u.getUniverseDetails().useNewHelmNamingStyle));
         break;
       case POD_INFO:
         processNodeInfo();
         break;
       case STS_DELETE:
         u = Universe.getOrBadRequest(taskParams().getUniverseUUID());
-        newNamingStyle = u.getUniverseDetails().useNewHelmNamingStyle;
+        newNamingStyle = newNamingStyle(u.getUniverseDetails().useNewHelmNamingStyle);
         String appType = taskParams().serverType == ServerType.TSERVER ? "yb-tserver" : "yb-master";
         // Resolve the actual StatefulSet via release name + app type and delete it. The name can
         // carry a non-zero STS index suffix (e.g. after a full move), so the manager fetches the
@@ -628,7 +634,7 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
                       ? "yb-tserver"
                       : "yb-master" /* appName */,
                   taskParams().newDiskSize,
-                  u.getUniverseDetails().useNewHelmNamingStyle);
+                  newNamingStyle(u.getUniverseDetails().useNewHelmNamingStyle));
         } catch (Throwable e) {
           // Ignore exception from the actual expand task and handle it later in
           // KubernetesPostExpansionCheckVolume since we want to run the subsequent task
@@ -654,9 +660,10 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         break;
       case PAUSE_AZ:
         newNamingStyle =
-            Universe.getOrBadRequest(taskParams().getUniverseUUID())
-                .getUniverseDetails()
-                .useNewHelmNamingStyle;
+            newNamingStyle(
+                Universe.getOrBadRequest(taskParams().getUniverseUUID())
+                    .getUniverseDetails()
+                    .useNewHelmNamingStyle);
         kubernetesManagerFactory
             .getManager()
             .PauseAllPodsInRelease(
@@ -705,6 +712,30 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     return serviceToIP;
   }
 
+  private boolean newNamingStyle(boolean universeNamingStyle) {
+    return taskParams().newNamingStyle != null ? taskParams().newNamingStyle : universeNamingStyle;
+  }
+
+  /**
+   * Whether this is a new-style release of a universe that a naming-style migration hasn't switched
+   * yet, in the namespace of the old-style release (see KubernetesUtil.namingStylesShareNamespace).
+   * Its pods then also get the old style's app label, which the old release's Services select on,
+   * so the Services that clients use serve from them too until the old release is deleted.
+   */
+  private boolean isNewReleaseInOldNamespace() {
+    if (!Boolean.TRUE.equals(taskParams().newNamingStyle)) {
+      return false;
+    }
+    UniverseDefinitionTaskParams details =
+        Universe.getOrBadRequest(taskParams().getUniverseUUID()).getUniverseDetails();
+    return !details.useNewHelmNamingStyle
+        && KubernetesUtil.namingStylesShareNamespace(
+            details.nodePrefix,
+            taskParams().azCode,
+            taskParams().config,
+            taskParams().isReadOnlyCluster);
+  }
+
   private void processNodeInfo() {
     ObjectNode pods = Json.newObject();
     Universe u = Universe.getOrBadRequest(taskParams().getUniverseUUID());
@@ -725,27 +756,35 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
       String regionName = AvailabilityZone.get(azUUID).getRegion().getCode();
       Map<String, String> config = entry.getValue();
 
-      String helmReleaseName =
-          KubernetesUtil.getHelmReleaseName(
-              isMultiAz,
-              nodePrefix,
-              universename,
-              azName,
-              taskParams().isReadOnlyCluster,
-              u.getUniverseDetails().useNewHelmNamingStyle);
-      String namespace =
-          KubernetesUtil.getKubernetesNamespace(
-              isMultiAz,
-              nodePrefix,
-              azName,
-              // TODO(bhavin192): it is not guaranteed that the config
-              // we get here is an azConfig.
-              config,
-              u.getUniverseDetails().useNewHelmNamingStyle,
-              taskParams().isReadOnlyCluster);
-
-      List<Pod> podInfos =
-          kubernetesManagerFactory.getManager().getPodInfos(config, helmReleaseName, namespace);
+      // Pods of the two releases don't collide on nodeName: a naming-style migration puts the new
+      // release at another StatefulSet index.
+      List<Boolean> namingStyles =
+          taskParams().podInfoBothNamingStyles
+              ? List.of(false, true)
+              : List.of(newNamingStyle(u.getUniverseDetails().useNewHelmNamingStyle));
+      List<Pod> podInfos = new ArrayList<>();
+      for (boolean newNamingStyle : namingStyles) {
+        String helmReleaseName =
+            KubernetesUtil.getHelmReleaseName(
+                isMultiAz,
+                nodePrefix,
+                universename,
+                azName,
+                taskParams().isReadOnlyCluster,
+                newNamingStyle);
+        String namespace =
+            KubernetesUtil.getKubernetesNamespace(
+                isMultiAz,
+                nodePrefix,
+                azName,
+                // TODO(bhavin192): it is not guaranteed that the config
+                // we get here is an azConfig.
+                config,
+                newNamingStyle,
+                taskParams().isReadOnlyCluster);
+        podInfos.addAll(
+            kubernetesManagerFactory.getManager().getPodInfos(config, helmReleaseName, namespace));
+      }
 
       for (Pod podInfo : podInfos) {
         ObjectNode pod = Json.newObject();
@@ -1164,11 +1203,13 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         masterReplicas = 0;
         overrides.put("replicas", ImmutableMap.of("tserver", numNodes, "master", 0));
       } else {
-        // When full move is progress, the userIntent.replicationFactor will not reflect the
-        // correct replication factor for master, so we need to use replicationFactorZone for
-        // master replicas in that case.
+        // During a full move or a naming style migration (newNamingStyle set), the placement has
+        // this release's masters, which can differ from the replication factor: an old release
+        // scaled down has none.
         masterReplicas =
-            taskParams().fullMoveParams != null ? replicationFactorZone : replicationFactor;
+            taskParams().fullMoveParams != null || taskParams().newNamingStyle != null
+                ? replicationFactorZone
+                : replicationFactor;
         overrides.put("replicas", ImmutableMap.of("tserver", numNodes, "master", masterReplicas));
       }
     }
@@ -1376,7 +1417,7 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
                   certInfo, runtimeConfigFactory.staticApplicationConf());
           // Generate node cert from cert provider and set nodeCert param
           // As we are using same node cert for all nodes, set wildcard commonName
-          boolean newNamingStyle = taskUniverseDetails.useNewHelmNamingStyle;
+          boolean newNamingStyle = newNamingStyle(taskUniverseDetails.useNewHelmNamingStyle);
           String kubeDomain =
               KubernetesUtil.getK8sPropertyFromConfigOrDefault(
                   null, regionConfig, azConfig, "KUBE_DOMAIN", "cluster.local");
@@ -1726,7 +1767,7 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     // Gflags checksum override
     if (taskParams().usePreviousGflagsChecksum) {
       if (MapUtils.isEmpty(taskParams().previousGflagsChecksumMap)) {
-        populatePreviousGflagsChecksum(taskUniverseDetails.useNewHelmNamingStyle);
+        populatePreviousGflagsChecksum(newNamingStyle(taskUniverseDetails.useNewHelmNamingStyle));
       }
       String masterGflagsChecksum =
           taskParams().previousGflagsChecksumMap.getOrDefault(ServerType.MASTER, "");
@@ -1781,6 +1822,12 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     List<Object> masterExtraEnvForMetricSuffix =
         (List<Object>) masterOverrides.computeIfAbsent("extraEnv", k -> new ArrayList<>());
     masterExtraEnvForMetricSuffix.add(metricSuffixEnv);
+
+    if (isNewReleaseInOldNamespace()) {
+      // Mutable: the overrides merged in below can add podLabels of their own.
+      masterOverrides.put("podLabels", new HashMap<>(Map.of("app", "yb-master")));
+      tserverOverrides.put("podLabels", new HashMap<>(Map.of("app", "yb-tserver")));
+    }
 
     if (!masterOverrides.isEmpty()) {
       overrides.put("master", masterOverrides);
@@ -1960,7 +2007,7 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
 
     // TODO(bhavin192): we can save universeDetails at the top, we use
     // this call a couple of times throughout this method.
-    if (taskUniverseDetails.useNewHelmNamingStyle) {
+    if (newNamingStyle(taskUniverseDetails.useNewHelmNamingStyle)) {
       overrides.put("oldNamingStyle", false);
       overrides.put("fullnameOverride", taskParams().helmReleaseName);
       overrides.put("useOldPodDisruptionBudget", false);
@@ -1975,7 +2022,9 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     // If Helm_Install and current release is not the owner,
     // remove the Namespaced service endpoint entries from the list.
     if (KubernetesUtil.shouldConfigureNamespacedService(
-            taskUniverseDetails, universeFromDB.getConfig())
+            newNamingStyle(taskUniverseDetails.useNewHelmNamingStyle),
+            taskUniverseDetails,
+            universeFromDB.getConfig())
         && taskParams().commandType == CommandType.HELM_INSTALL
         && !taskParams().createNamespacedService) {
       removeNamespacedServiceOverrides(overrides, defaultScope);
@@ -2345,12 +2394,12 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     log.info(
         "Injecting the pg_data root ownership reconcile into the yb-tserver pods of release {}",
         taskParams().helmReleaseName);
+    boolean newNamingStyle = newNamingStyle(taskParams().universeDetails.useNewHelmNamingStyle);
     return pgDataOwnershipPostRenderer.create(
-        taskParams().universeDetails.useNewHelmNamingStyle,
+        newNamingStyle,
         getDbImage(mergedValues),
         getImagePullPolicy(mergedValues),
-        KubernetesUtil.getDataVolumeName(
-            taskParams().helmReleaseName, taskParams().universeDetails.useNewHelmNamingStyle));
+        KubernetesUtil.getDataVolumeName(taskParams().helmReleaseName, newNamingStyle));
   }
 
   @SuppressWarnings("unchecked")

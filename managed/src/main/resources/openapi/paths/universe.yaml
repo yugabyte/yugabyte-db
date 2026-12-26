@@ -1171,6 +1171,73 @@
     x-yba-api-block-operator-resource: universe
     x-yba-api-since: 2024.2.0.0
     x-yba-api-visibility: preview
+'/customers/{cUUID}/universes/{uniUUID}/migrate-kubernetes-naming-style':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: uniUUID
+      in: path
+      description: Universe UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: migrateKubernetesNamingStyle
+    summary: Migrate a Kubernetes universe to the new Helm naming style
+    description: |
+      Queues a task that moves a Kubernetes universe from the old Helm naming style to the new one,
+      without downtime. It installs a new-style Helm release next to each old-style one, moves the
+      masters and then the tservers into them, and deletes the old releases. Pods move to the new
+      style's names and Services, and to a new namespace unless the AZ sets KUBENAMESPACE or the
+      provider has a single AZ. Every cluster must run YugabyteDB 2026.2.2.0 or later, or
+      2.31.0.0-b387 or later on preview builds. The migration can't be rolled back: a failed task
+      is retried to finish it.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseKubernetesNamingStyleMigrationReq.yaml"
+    responses:
+      '202':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: 'Invalid input, or the universe is not a Kubernetes universe'
+      '403':
+        description: Resource is controlled by the Kubernetes operator
+      '404':
+        description: Customer or Universe not found
+      '409':
+        description: 'The universe already uses the new Helm naming style, is paused, or runs a YugabyteDB version that can''t be migrated'
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      auditTargetType: Universe
+      auditTargetId: uniUUID.toString()
+      auditActionType: MigrateKubernetesNamingStyle
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: UPDATE
+        resourceLocation:
+          path: universes
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-block-operator-resource: universe
+    x-yba-api-idempotent: true
+    x-yba-api-since: 2026.2.2.0
+    x-yba-api-visibility: preview
 '/customers/{cUUID}/universes/{uniUUID}/detach':
   parameters:
     - name: cUUID

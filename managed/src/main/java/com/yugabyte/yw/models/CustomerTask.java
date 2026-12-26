@@ -462,6 +462,9 @@ public class CustomerTask extends Model {
     @EnumValue("KubernetesToggleImmutableYbc")
     KubernetesToggleImmutableYbc,
 
+    @EnumValue("MigrateKubernetesNamingStyle")
+    MigrateKubernetesNamingStyle,
+
     @EnumValue("OperatorImport")
     OperatorImport,
 
@@ -706,6 +709,10 @@ public class CustomerTask extends Model {
           return completed ? "Migrated universe" : "Migrating universe";
         case KubernetesToggleImmutableYbc:
           return completed ? "Set Immutable Ybc on K8s" : "Setting Immutable Ybc on K8s";
+        case MigrateKubernetesNamingStyle:
+          return completed
+              ? "Migrated K8s universe to new Helm naming"
+              : "Migrating K8s universe to new Helm naming";
         case OperatorImport:
           return completed ? "Imported universe to Operator" : "Importing universe to Operator";
         case RegisterWithPACollector:
