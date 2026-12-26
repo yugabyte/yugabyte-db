@@ -124,6 +124,10 @@ void SetTxnInProgress(bool in_progress) {
   NextTxnSerialNo();
 }
 
+YbcReadTimeSource GetReadTimeSource(bool is_catalog_snapshot, bool needed_before_response) {
+  return needed_before_response ? YB_READ_TIME_PICKED_NOW : YB_READ_TIME_PICKED_BY_TABLET;
+}
+
 void RecordTxnOperation(const YbcPgTxnOpNeeds* needs) {
   if (needs->start_transaction) {
     SetTxnInProgress(true);
@@ -241,6 +245,7 @@ Status PggateTest::Init(
   callbacks.txn_state = &txn_state;
   callbacks.RecordTxnOperation = &RecordTxnOperation;
   callbacks.NextTxnSerialNo = &NextTxnSerialNo;
+  callbacks.GetReadTimeSource = &GetReadTimeSource;
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_pggate_tserver_shared_memory_uuid) =
       cluster_->tablet_server(0)->instance_id().permanent_uuid();

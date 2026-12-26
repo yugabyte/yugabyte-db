@@ -641,7 +641,7 @@ LaunchParallelWorkers(ParallelContext *pcxt)
 		if (YBCPgIsReadRestartRetryInProgress())
 			return;
 		YBFlushBufferedOperations(YBCMakeFlushDebugContextParallelWorkers());
-		HandleYBStatus(YBCPgEnsureReadPoint());
+		YbXactStateEnsureReadPoint();
 	}
 
 	/* We need to be a lock group leader. */
@@ -1613,7 +1613,7 @@ ParallelWorkerMain(Datum main_arg)
 	RestoreTransactionSnapshot(tsnapshot,
 							   fps->parallel_leader_pgproc);
 	if (IsYugaByteEnabled())
-		YBCPgEnsureReadPoint();
+		YbXactStateEnsureReadPoint();
 	PushActiveSnapshot(asnapshot);
 
 	/*

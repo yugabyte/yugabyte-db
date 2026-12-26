@@ -2303,14 +2303,14 @@ YbBeginPlainTransaction(void)
 		.start_transaction = start_transaction,
 		.xact_start_timestamp = ToUnixEpochUs(xactStartTimestamp),
 		.enable_tracing = YBEnableTracing(),
-		.read_from_followers_enabled = YBReadFromFollowersEnabled(),
-		.follower_read_staleness_ms = YBFollowerReadStalenessMs(),
 		.origination_time = yb_origination_time
 	};
 
 	YbXactStateSetIsolationLevel(YBGetEffectivePggateIsolationLevel());
 	YbXactStateSetReadOnly(XactReadOnly);
 	YbXactStateSetDeferrable(XactDeferrable);
+	YbXactStateSetFollowerReads(YBReadFromFollowersEnabled(),
+								YBFollowerReadStalenessMs());
 	return YBCInitTransaction(&data);
 }
 

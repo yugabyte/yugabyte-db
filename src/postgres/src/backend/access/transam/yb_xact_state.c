@@ -9,6 +9,9 @@
  * transaction, such as a DocDB transaction for its first write, pggate says
  * so with YbXactStateRecordOperation.
  *
+ * YbXactStateGetReadTimeSource decides how the read point in use gets its read
+ * time.
+ *
  * Copyright (c) YugabyteDB, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you may not
@@ -32,13 +35,18 @@
 
 #include "access/xact.h"
 #include "access/yb_xact_state.h"
+#include "pg_yb_utils.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
+#include "yb/yql/pggate/ybc_gflags.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 
 static YbcPgTxnState xact_state = {
 	.pg_isolation_level = XACT_REPEATABLE_READ,
 	.active_sub_transaction_id = TopSubTransactionId,
 };
+
+/* The last read point that YbXactStateEnsureReadPoint was called for. */
+static YbcReadPointHandle ensured_read_point = YbcInvalidReadPointHandle;
 
 const YbcPgTxnState *
 YbGetXactState(void)
@@ -69,6 +77,8 @@ reset_xact_state(void)
 	xact_state.has_priority = false;
 	xact_state.read_only = false;
 	xact_state.has_writes = false;
+	xact_state.follower_reads = false;
+	xact_state.clamp_uncertainty_window = false;
 	YbXactStateNextSerialNo();
 }
 
@@ -171,6 +181,86 @@ void
 YbXactStateSetDeferrable(bool deferrable)
 {
 	xact_state.deferrable = deferrable;
+}
+
+void
+YbXactStateSetFollowerReads(bool enabled, int32_t staleness_ms)
+{
+	xact_state.follower_reads = enabled;
+	xact_state.follower_read_staleness_ms = staleness_ms;
+}
+
+void
+YbXactStateSetClampUncertaintyWindow(bool clamp)
+{
+	xact_state.clamp_uncertainty_window = clamp;
+}
+
+/*
+ * Requests that use the read point in use now are about to be sent without
+ * waiting for each other, so it cannot get its read time from the response to
+ * the first one.
+ */
+void
+YbXactStateEnsureReadPoint(void)
+{
+	ensured_read_point = YBCPgGetCurrentReadPoint();
+	HandleYBStatus(YBCPgEnsureReadPoint());
+}
+
+/* Continue with a new read point, for a new snapshot. */
+void
+YbXactStateResetReadPoint(bool is_catalog_snapshot)
+{
+	HandleYBStatus(YBCPgResetTransactionReadPoint(is_catalog_snapshot));
+	if (!is_catalog_snapshot &&
+		xact_state.pg_isolation_level == XACT_READ_COMMITTED &&
+		*YBCGetGFlags()->ysql_rc_force_pick_read_time_on_pg_client)
+		ensured_read_point = YBCPgGetCurrentReadPoint();
+}
+
+/*
+ * How the read point in use gets its read time, if it has none yet.
+ *
+ * This is decided when a request needs it and not when the snapshot is taken.
+ * A strong object lock changes the answer after that, but only until the end of
+ * the query: a later query of the transaction must see what was committed on
+ * other nodes before it.  Also, some read points have no snapshot (see
+ * YbSkipPgSnapshotManagement).
+ *
+ * needed_before_response is set for buffered operations, because pggate goes on
+ * without waiting for the response to them.
+ */
+YbcReadTimeSource
+YbXactStateGetReadTimeSource(bool is_catalog_snapshot,
+							 bool needed_before_response)
+{
+	/* See ClampCatalogReadTime in pggate for why it needs no uncertainty window */
+	if (is_catalog_snapshot)
+		return YB_READ_TIME_PICKED_NOW_EXACT;
+
+	/* Reads the latest data, under locks */
+	if (xact_state.pg_isolation_level == XACT_SERIALIZABLE &&
+		!xact_state.read_only)
+		return YB_READ_TIME_PICKED_BY_TABLET;
+
+	if (xact_state.follower_reads && xact_state.read_only)
+		return YB_READ_TIME_PICKED_FOR_FOLLOWERS;
+
+	if (yb_read_after_commit_visibility == YB_RELAXED_READ_AFTER_COMMIT_VISIBILITY ||
+		xact_state.clamp_uncertainty_window)
+		return YB_READ_TIME_PICKED_NOW_EXACT;
+
+	if (yb_read_after_commit_visibility == YB_DEFERRED_READ_AFTER_COMMIT_VISIBILITY ||
+		(xact_state.deferrable && xact_state.read_only))
+		return YB_READ_TIME_PICKED_NOW_DEFERRED;
+
+	if (needed_before_response ||
+		ensured_read_point == YBCPgGetCurrentReadPoint() ||
+		(IsInParallelMode() && !yb_skip_ensure_read_time_in_parallel_execution))
+		return YB_READ_TIME_PICKED_NOW;
+
+	return YB_READ_TIME_PICKED_BY_TABLET;
 }
 
 void

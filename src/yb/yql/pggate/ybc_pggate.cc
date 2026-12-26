@@ -481,8 +481,6 @@ Status YBCInitTransactionImpl(const YbcPgInitTransactionData& data) {
   } else {
     pgapi->ClearForeignKeyReferenceCache();
   }
-  RETURN_NOT_OK(pgapi->UpdateFollowerReadsConfig(
-      data.read_from_followers_enabled, data.follower_read_staleness_ms));
   return pgapi->SetEnableTracing(data.enable_tracing);
 }
 
@@ -2075,16 +2073,8 @@ YbcStatus YBCPgAbortPlainTransaction() {
   return ToYBCStatus(pgapi->AbortPlainTransaction());
 }
 
-YbcStatus YBCPgUpdateFollowerReadsConfig(bool enable_follower_reads, int32_t staleness_ms) {
-  return ToYBCStatus(pgapi->UpdateFollowerReadsConfig(enable_follower_reads, staleness_ms));
-}
-
 YbcStatus YBCPgSetEnableTracing(bool tracing) {
   return ToYBCStatus(pgapi->SetEnableTracing(tracing));
-}
-
-void YBCPgSetClampUncertaintyWindow(bool clamp) {
-  return pgapi->SetClampUncertaintyWindow(clamp);
 }
 
 YbcStatus YBCPgSetInTxnBlock(bool in_txn_blk) {

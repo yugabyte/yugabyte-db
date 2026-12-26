@@ -713,11 +713,9 @@ class PgApiImpl {
   Status PrepareToCommitPlainTransaction(const std::optional<PgDdlCommitInfo>& ddl_commit_info);
   Status CommitPlainTransaction(const std::optional<PgDdlCommitInfo>& ddl_commit_info);
   Status AbortPlainTransaction();
-  void SetClampUncertaintyWindow(bool clamp);
   Status SetInTxnBlock(bool in_txn_blk);
   Status SetReadOnlyStmt(bool read_only_stmt);
   Status SetEnableTracing(bool tracing);
-  Status UpdateFollowerReadsConfig(bool enable_follower_reads, int32_t staleness_ms);
   Status SetDdlStateInPlainTransaction();
   Status EnterSeparateDdlTxnMode();
   bool HasWriteOperationsInDdlTxnMode() const;

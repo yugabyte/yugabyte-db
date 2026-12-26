@@ -147,6 +147,17 @@ void YBCAssignTransactionPriorityUpperBound(double newval, void* extra) {
 namespace yb::pggate {
 namespace {
 
+tserver::ReadTimeSource ToReadTimeSource(YbcReadTimeSource source) {
+  switch (source) {
+    case YB_READ_TIME_PICKED_BY_TABLET: return tserver::PICKED_BY_TABLET;
+    case YB_READ_TIME_PICKED_NOW: return tserver::PICKED_NOW;
+    case YB_READ_TIME_PICKED_NOW_EXACT: return tserver::PICKED_NOW_EXACT;
+    case YB_READ_TIME_PICKED_NOW_DEFERRED: return tserver::PICKED_NOW_DEFERRED;
+    case YB_READ_TIME_PICKED_FOR_FOLLOWERS: return tserver::PICKED_FOR_FOLLOWERS;
+  }
+  FATAL_INVALID_ENUM_VALUE(YbcReadTimeSource, source);
+}
+
 tserver::ReadTimeManipulation GetActualReadTimeManipulator(
     IsolationLevel isolation_level, tserver::ReadTimeManipulation manipulator,
     std::optional<ReadTimeAction> read_time_action) {
@@ -382,17 +393,8 @@ Status PgTxnManager::SetEnableTracing(bool tracing) {
   return Status::OK();
 }
 
-void PgTxnManager::UpdateFollowerReadsConfig(
-    bool enable_follower_reads, int32_t session_staleness) {
-  VLOG_TXN_STATE(2) << (enable_follower_reads ? "Enabling follower reads "
-                                              : "Disabling follower reads ")
-                    << " with staleness " << session_staleness << " ms";
-  follower_read_staleness_ms_ =
-      enable_follower_reads ? std::optional<uint64_t>(session_staleness) : std::nullopt;
-}
-
 bool PgTxnManager::UsesFollowerReads() const {
-  return follower_read_staleness_ms_ && txn_state().read_only;
+  return txn_state().follower_reads && txn_state().read_only;
 }
 
 Status PgTxnManager::SetInTxnBlock(bool in_txn_blk) {
@@ -600,9 +602,6 @@ Status PgTxnManager::ResetTransactionReadPoint(bool is_catalog_snapshot) {
   if (GetPgIsolationLevel() != PgIsolationLevel::READ_COMMITTED) {
     return Status::OK();
   }
-  if (PREDICT_FALSE(FLAGS_ysql_rc_force_pick_read_time_on_pg_client) && !is_catalog_snapshot) {
-    read_point_picked_now_ = serial_no_.read_time();
-  }
   read_time_manipulation_ = PREDICT_FALSE(FLAGS_ysql_rc_force_pick_read_time_on_pg_client)
       ? tserver::ReadTimeManipulation::ENSURE_READ_TIME_IS_SET
       : tserver::ReadTimeManipulation::NONE;
@@ -610,7 +609,6 @@ Status PgTxnManager::ResetTransactionReadPoint(bool is_catalog_snapshot) {
 }
 
 Status PgTxnManager::EnsureReadPoint() {
-  read_point_picked_now_ = serial_no_.read_time();
   read_time_manipulation_ = tserver::ReadTimeManipulation::ENSURE_READ_TIME_IS_SET;
   return Status::OK();
 }
@@ -700,12 +698,10 @@ void PgTxnManager::ResetSession() {
   ClearHeldObjectLocks();
   StartReadTimeHistory();
 
-  follower_read_staleness_ms_.reset();
   enable_tracing_ = false;
   crosstxn_snapshot_read_time_is_used_ = false;
   read_time_manipulation_ = tserver::ReadTimeManipulation::NONE;
   read_only_stmt_ = false;
-  clamp_uncertainty_window_ = false;
 
   // GH #22353 - Ideally the reset of the ddl_state_ should happen without the if condition, but
   // due to the linked bug GH #22353, we are resetting the DDL state only if DDL, DML transaction
@@ -816,7 +812,7 @@ bool PgTxnManager::ShouldResetReadTime(std::optional<ReadTimeAction> read_time_a
 
 bool PgTxnManager::ShouldClamp() const {
   return yb_read_after_commit_visibility == YB_RELAXED_READ_AFTER_COMMIT_VISIBILITY ||
-         clamp_uncertainty_window_;
+         txn_state().clamp_uncertainty_window;
 }
 
 Status PgTxnManager::CheckConflictsAcrossReadTimeOptions(
@@ -971,7 +967,7 @@ Status PgTxnManager::SetupReadTimeOptions(
 
   if (UsesFollowerReads()) {
     read_time_options.mutable_follower_read_staleness_ms()->set_value(
-        static_cast<uint32_t>(*follower_read_staleness_ms_));
+        static_cast<uint32_t>(txn_state().follower_read_staleness_ms));
     return Status::OK();
   }
 
@@ -1006,50 +1002,6 @@ Status PgTxnManager::SetupReadTimeOptions(
   return Status::OK();
 }
 
-// How the current read point gets its read time. The session ignores the answer once the read point
-// has one, except for the two sources that apply to each request.
-Result<tserver::ReadTimeSource> PgTxnManager::GetReadTimeSource(
-    std::optional<ReadTimeAction> read_time_action,
-    NonTransactionalWrites ops_has_non_transactional_writes, bool has_fixed_read_time,
-    IsCatalogSnapshot is_catalog_snapshot) const {
-  if (crosstxn_snapshot_read_time_is_used_ && !is_catalog_snapshot) {
-    RETURN_NOT_OK(CheckConflictWithCrossTxnSnapshotTime(
-        read_time_action, ops_has_non_transactional_writes, has_fixed_read_time));
-  }
-  if (ShouldResetReadTime(read_time_action)) {
-    return tserver::PICKED_AGAIN_BY_TABLET;
-  }
-  if (has_fixed_read_time) {
-    return tserver::FIXED_BY_POSTGRES;
-  }
-  if (ops_has_non_transactional_writes) {
-    return tserver::PICKED_BY_TABLET;
-  }
-  if (is_catalog_snapshot) {
-    // See ClampCatalogReadTime.
-    return tserver::PICKED_NOW_EXACT;
-  }
-  if (IsSerializableIsolation()) {
-    return tserver::PICKED_BY_TABLET;
-  }
-  if (UsesFollowerReads()) {
-    return tserver::PICKED_FOR_FOLLOWERS;
-  }
-  if (ShouldClamp()) {
-    return tserver::PICKED_NOW_EXACT;
-  }
-  if (ShouldDeferReadPoint()) {
-    return tserver::PICKED_NOW_DEFERRED;
-  }
-  // Requests that are sent without waiting for each other must not depend on a read time that
-  // comes back with a response.
-  const auto sent_concurrently =
-      (read_time_action && *read_time_action == ReadTimeAction::ENSURE_IS_SET) ||
-      read_point_picked_now_ == serial_no_.read_time() ||
-      (pg_callbacks_.IsInParallelMode() && !yb_skip_ensure_read_time_in_parallel_execution);
-  return sent_concurrently ? tserver::PICKED_NOW : tserver::PICKED_BY_TABLET;
-}
-
 Status PgTxnManager::AddSessionCommands(
     tserver::PgPerformOptionsPB& options, NonTransactionalWrites ops_has_non_transactional_writes,
     std::optional<ReadTimeAction> read_time_action, SkipReadTimeOptions skip_read_time_options,
@@ -1069,7 +1021,9 @@ Status PgTxnManager::AddSessionCommands(
     if (options.read_time_options().has_read_time()) {
       fixed_read_time = ReadHybridTime::FromPB(options.read_time_options().read_time());
     }
-    if (crosstxn_snapshot_read_time_is_used_ && !is_catalog_snapshot && !fixed_read_time) {
+    if (crosstxn_snapshot_read_time_is_used_ && !is_catalog_snapshot) {
+      RETURN_NOT_OK(CheckConflictWithCrossTxnSnapshotTime(
+          read_time_action, ops_has_non_transactional_writes, static_cast<bool>(fixed_read_time)));
       // The "USE SNAPSHOT" option of the CREATE REPLICATION SLOT command.
       if (const auto it = crosstxn_explicit_snapshot_read_time_.find(serial_no_.read_time());
           it != crosstxn_explicit_snapshot_read_time_.end()) {
@@ -1078,13 +1032,19 @@ Status PgTxnManager::AddSessionCommands(
     }
     auto& use = *options.add_commands()->mutable_use_read_point();
     use.set_number(serial_no_.read_time());
-    use.set_read_time_source(VERIFY_RESULT(GetReadTimeSource(
-        read_time_action, ops_has_non_transactional_writes, static_cast<bool>(fixed_read_time),
-        is_catalog_snapshot)));
-    if (use.read_time_source() == tserver::FIXED_BY_POSTGRES) {
+    if (ShouldResetReadTime(read_time_action)) {
+      use.set_read_time_source(tserver::PICKED_AGAIN_BY_TABLET);
+    } else if (fixed_read_time) {
+      use.set_read_time_source(tserver::FIXED_BY_POSTGRES);
       fixed_read_time.ToPB(use.mutable_fixed_read_time());
-    } else if (use.read_time_source() == tserver::PICKED_FOR_FOLLOWERS) {
-      use.set_follower_staleness_ms(static_cast<uint32_t>(*follower_read_staleness_ms_));
+    } else if (ops_has_non_transactional_writes) {
+      use.set_read_time_source(tserver::PICKED_BY_TABLET);
+    } else {
+      use.set_read_time_source(ToReadTimeSource(pg_callbacks_.GetReadTimeSource(
+          is_catalog_snapshot, /* needed_before_response= */ read_time_action.has_value())));
+    }
+    if (use.read_time_source() == tserver::PICKED_FOR_FOLLOWERS) {
+      use.set_follower_staleness_ms(static_cast<uint32_t>(txn_state().follower_read_staleness_ms));
     }
     if (retry_global_limit_cap_ && !IsSerializableIsolation() &&
         use.read_time_source() != tserver::PICKED_AGAIN_BY_TABLET) {

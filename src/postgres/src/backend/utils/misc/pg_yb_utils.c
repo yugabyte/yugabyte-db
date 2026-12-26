@@ -1242,6 +1242,7 @@ YBInitPostgresBackend(const char *program_name, const YbcPgInitPostgresInfo *ini
 			.txn_state = YbGetXactState(),
 			.RecordTxnOperation = &YbXactStateRecordOperation,
 			.NextTxnSerialNo = &YbXactStateNextSerialNo,
+			.GetReadTimeSource = &YbXactStateGetReadTimeSource,
 		};
 
 		ash_config.metadata = &MyProc->yb_ash_metadata;
@@ -9875,7 +9876,7 @@ YbResetTransactionReadPoint(bool is_catalog_snapshot)
 	 * Flush all earlier operations so that they complete on the previous snapshot.
 	 */
 	YBFlushBufferedOperations(YBCMakeFlushDebugContextGetTxnSnapshot());
-	HandleYBStatus(YBCPgResetTransactionReadPoint(is_catalog_snapshot));
+	YbXactStateResetReadPoint(is_catalog_snapshot);
 
 	if (!YBCIsLegacyModeForCatalogOps() && is_catalog_snapshot)
 		return YbMakeReadPointHandle(YBCPgGetMaxReadPoint());
