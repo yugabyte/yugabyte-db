@@ -137,15 +137,17 @@ $$;
 -- last executor finishes.  The input thus counts as one executor's share,
 -- which was measured at 1.4 times an equal share.  The share is not taken
 -- from the rows of each worker, which change from run to run, so the work is
--- too low for an input that fewer executors than the Gather has do most of.
+-- too low when fewer executors than the Gather has do most of the input's
+-- work.
 -- Launching the workers adds 14 for the Gather and 1.5 for each worker
 -- launched.
 --
 -- The weights are a least-squares fit to the times of 41 pairs of plans on
 -- t1m, on a single-node cluster.  In later runs of the plans of this test,
--- the work of a plan was within a factor of 2 of its time for all but the
--- plans of a few milliseconds, and no pair was ranked by work against its
--- times.  The weights hold for the fetch limits that this database sets.
+-- no query had one plan as the faster one by work and the other plan as the
+-- faster one by time; architecture/design/ysql-parallel-plan-choice-test.md
+-- has the comparison.  The weights hold for the fetch limits that this
+-- database sets.
 create function plan_work(node jsonb, executors int default 1) returns float8
 language plpgsql immutable as
 $$
@@ -456,8 +458,8 @@ order by qid;
 -- spreads the rows of the scan over every range of the index.
 --
 -- shared_by is the number of executors that the planner divides the work
--- among.  It is read from the cost of the serial Index Scan over the cost
--- of the Parallel Index Scan, which is the parallel divisor: 1.0 for one
+-- among.  It is read from the cost of the serial Index Scan divided by the
+-- cost of the Parallel Index Scan, which is the parallel divisor: 1.0 for one
 -- executor, 1.7 for two and 2.4 for three.  A ratio that is none of the three
 -- is printed as it is.
 create function index_scan_cost(hint text, query_sql text,

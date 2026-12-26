@@ -266,13 +266,13 @@ insert into explain_query_options values (false);
 -- branch collapses to the strict serial check.  This lets the serial and
 -- forced-parallel suites share one view definition.
 --
--- A scan that has an enclosing Gather and is not parallel aware (the inner
--- side of a join, a child of a Parallel Append that is not partial) is not
--- divided among the executors: each of its loops is a whole scan, and its
--- estimate is for one loop.  The view compares that estimate with the average
--- of the loops that the scan ran.  The number of loops is not checked here;
--- check_gather_bnl_estimates in yb.orig.roundtrip_estimate_parallel checks it
--- for the inner side of a batched nested loop.
+-- A scan that has an enclosing Gather and is not parallel aware (such as the
+-- inner side of a join, or a child of a Parallel Append that is not partial)
+-- is not divided among the executors: each of its loops is a whole scan, and
+-- its estimate is for one loop.  The view compares that estimate with the
+-- average of the loops that the scan ran.  The number of loops is not checked
+-- here; check_gather_bnl_estimates in yb.orig.roundtrip_estimate_parallel
+-- checks it for the inner side of a batched nested loop.
 --
 -- A partial child of a Parallel Append is run by the executors that reach it,
 -- which can be fewer than the Gather's.  Its planned loops are still the

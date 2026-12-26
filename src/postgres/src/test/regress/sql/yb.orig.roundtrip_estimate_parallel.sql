@@ -650,11 +650,11 @@ order by qid, nid;
 --     and the average of the loops as whole numbers, so the comparison allows
 --     one request.
 --   "Batches": the batches of all the executors together.  The plan has the
---     outer scan's rows for one worker, and the Gather's rows over the join's
---     rows is the factor between the rows of one worker and the rows of all
---     the executors.  The estimate is the outer scan's rows times that
---     factor, over yb_bnl_batch_size.  The last batch of an executor is not
---     full, so the comparison allows one batch for each executor.
+--     outer scan's rows for one worker, and the Gather's rows divided by the
+--     join's rows is the factor between the rows of one worker and the rows
+--     of all the executors.  The estimate is the outer scan's rows times that
+--     factor, divided by yb_bnl_batch_size.  The last batch of an executor is
+--     not full, so the comparison allows one batch for each executor.
 -- The batches are not compared for each executor: the leader and the workers
 -- do not take equal shares of the outer rows, and their shares differ from
 -- run to run.

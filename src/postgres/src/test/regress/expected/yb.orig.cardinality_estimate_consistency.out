@@ -321,13 +321,13 @@ create table queries (qid serial, query text, primary key (qid ASC));
 insert into queries values
     -- Sort whose input is the scan
     (DEFAULT, $$select pk, d from r where b <= 5000 order by d$$),
-    -- Aggregate over a Sort, one group for each row
+    -- Aggregate with a Sort as its input, one group for each row
     (DEFAULT, $$select d, count(*) from r where pk <= 5000 group by d order by d$$),
-    -- Sort over a hashed Aggregate, two groups
+    -- Sort with a hashed Aggregate as its input, two groups
     (DEFAULT, $$select bl, count(*), max(c) from r where pk <= 5000 group by bl order by bl$$),
-    -- Aggregate over a Sort, with a filter on the scan
+    -- Aggregate with a Sort as its input, and a filter on the scan
     (DEFAULT, $$select c, count(*) from r where b <= 5000 and b % 100 <= 33 group by c order by c$$),
-    -- Aggregate over a Sort, several rows for each group
+    -- Aggregate with a Sort as its input, several rows for each group
     (DEFAULT, $$/*+ Set(enable_hashagg off) */ select a, count(*) from r where b <= 5000 group by a order by a$$);
 select * from queries order by qid;
  qid |                                             query                                              
@@ -401,7 +401,7 @@ order by qid;
 -- serial scan's rows by:
 --   1. A Sort has the rows of its input.
 --   2. A Gather Merge has the rows of its input times the serial scan's rows
---      over the parallel scan's rows.
+--      divided by the parallel scan's rows.
 --   3. The first node of the parallel plan has the rows of the first node of
 --      the serial plan.
 --   4. An Aggregate has no more rows than its input.

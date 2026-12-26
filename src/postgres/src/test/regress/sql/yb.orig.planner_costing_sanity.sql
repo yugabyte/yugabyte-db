@@ -29,10 +29,10 @@ ANALYZE t_35015;
 DROP TABLE t_35015;
 
 --------------------------------------------------------------------------------
--- #25185 : the cost of a parallel plan is a number with a very small
--- yb_parallel_range_size, which gives the scan a very large number of
--- parallel ranges.  explain_filter_to_json prints every number as 0 and
--- fails on a cost that is not a number.
+-- #25185 : at a very small yb_parallel_range_size, which gives a scan a very
+-- large number of parallel ranges, the cost of a parallel plan must be a
+-- number.  explain_filter_to_json prints every number as 0 and fails on a
+-- cost that is not a number.
 --------------------------------------------------------------------------------
 \set filename :abs_srcdir '/yb_commands/explain_filters.sql'
 \set ECHO none
