@@ -29,6 +29,7 @@
 #include "yb/util/test_thread_holder.h"
 
 DECLARE_string(vmodule);
+DECLARE_bool(TEST_block_apply_intent);
 DECLARE_bool(TEST_disable_apply_committed_transactions);
 DECLARE_bool(TEST_xcluster_fail_table_create_during_bootstrap);
 DECLARE_int32(TEST_user_ddl_operation_timeout_sec);
@@ -711,16 +712,36 @@ class XClusterBiDirectionalIndexTest : public XClusterYsqlNonTransactionalTest,
   }
 
   Status InsertRowsAndValidate() {
+    if (!IsColocated()) {
+      // The index has its own stream, which has to drain too.
+      RETURN_NOT_OK(RunOnBothClusters([this](Cluster* cluster) -> Status {
+        auto name = VERIFY_RESULT(GetYsqlTable(cluster, namespace_name, "", kIndexName));
+        cluster->tables_.push_back(VERIFY_RESULT(cluster->client_->OpenTable(name)));
+        return Status::OK();
+      }));
+    }
     RETURN_NOT_OK(WaitForReplicationsToCatchup());
     RETURN_NOT_OK_PREPEND(ValidateRows(), "Row count do not match before insert");
 
+    auto se = ScopeExit([] { ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_block_apply_intent) = false; });
     for (int i = 0; i < 20; i++, row_count_++) {
+      // Delay the APPLY of the last row on each side: the drain must wait for committed rows.
+      ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_block_apply_intent) = i >= 18;
       if (row_count_ % 2) {
         RETURN_NOT_OK(producer_conn_->ExecuteFormat(kInsertStmtFormat, row_count_));
       } else {
         RETURN_NOT_OK(consumer_conn_->ExecuteFormat(kInsertStmtFormat, row_count_));
       }
     }
+    // The reverse table and index (one tablet each, shared when colocated) must not be drained yet.
+    // The timeout is not scaled: undrained tablets are reported 4s before it, however long it is.
+    RETURN_NOT_OK(WaitForReplicationDrain(IsColocated() ? 1 : 2, /*timeout_secs=*/5, std::nullopt,
+        VERIFY_RESULT(GetRevReplicationTableIds()), consumer_client()));
+    // Unblock APPLY only after the forward drain below has found a tablet that is not ready.
+    test_thread_holder_.AddThread([] {
+      EXPECT_OK(StringWaiterLogSink("Cannot check replication drain").WaitFor(kRpcTimeout * 1s));
+      ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_block_apply_intent) = false;
+    });
 
     RETURN_NOT_OK(WaitForReplicationsToCatchup());
     RETURN_NOT_OK(ValidateRows());

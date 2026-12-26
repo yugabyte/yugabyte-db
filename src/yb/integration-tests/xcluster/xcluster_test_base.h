@@ -244,7 +244,10 @@ class XClusterTestBase : public YBTest {
       const xcluster::ReplicationGroupId& replication_group_id = kReplicationGroupId,
       MiniCluster* consumer_cluster = nullptr, YBClient* consumer_client = nullptr);
 
-  Status GetCDCStreamForTable(const TableId& table_id, master::ListCDCStreamsResponsePB* resp);
+  // source_cluster defaults to the producer cluster.
+  Status GetCDCStreamForTable(
+      const TableId& table_id, master::ListCDCStreamsResponsePB* resp,
+      MiniCluster* source_cluster = nullptr);
 
   uint32_t GetSuccessfulWriteOps(MiniCluster* cluster);
 
