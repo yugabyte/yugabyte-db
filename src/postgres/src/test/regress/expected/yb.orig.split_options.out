@@ -865,3 +865,151 @@ SELECT num_tablets FROM yb_table_properties('test_multi_leaf'::regclass);
 (1 row)
 
 DROP TABLE test_multi_parent;
+-- =============================================================================
+-- CREATE INDEX takes the clauses after the column list in any order
+-- =============================================================================
+CREATE TABLE test_clause_order (k int PRIMARY KEY, a int, b int, v text);
+-- All clauses, in the reverse of the order pg_get_indexdef prints them
+CREATE UNIQUE INDEX test_clause_order_rev ON test_clause_order (a ASC, b ASC)
+    WHERE a > 0
+    SPLIT AT VALUES ((10, 1), (20, 2))
+    TABLESPACE pg_default
+    NULLS NOT DISTINCT
+    INCLUDE (v);
+SELECT pg_get_indexdef('test_clause_order_rev'::regclass);
+                                                               pg_get_indexdef                                                               
+---------------------------------------------------------------------------------------------------------------------------------------------
+ CREATE UNIQUE INDEX test_clause_order_rev ON public.test_clause_order USING lsm (a ASC, b ASC) INCLUDE (v) NULLS NOT DISTINCT WHERE (a > 0)
+(1 row)
+
+SELECT num_tablets FROM yb_table_properties('test_clause_order_rev'::regclass);
+ num_tablets 
+-------------
+           3
+(1 row)
+
+-- WITH after WHERE, INCLUDE last
+CREATE INDEX test_clause_order_with ON test_clause_order (b ASC)
+    WHERE b IS NOT NULL
+    WITH (yb_presplit = '((100), (200))')
+    INCLUDE (v);
+SELECT pg_get_indexdef('test_clause_order_with'::regclass);
+                                                   pg_get_indexdef                                                   
+---------------------------------------------------------------------------------------------------------------------
+ CREATE INDEX test_clause_order_with ON public.test_clause_order USING lsm (b ASC) INCLUDE (v) WHERE (b IS NOT NULL)
+(1 row)
+
+SELECT num_tablets FROM yb_table_properties('test_clause_order_with'::regclass);
+ num_tablets 
+-------------
+           3
+(1 row)
+
+-- SPLIT INTO before INCLUDE, with IF NOT EXISTS
+CREATE INDEX IF NOT EXISTS test_clause_order_hash ON test_clause_order (a HASH)
+    SPLIT INTO 3 TABLETS
+    INCLUDE (v)
+    WHERE b > 0;
+SELECT pg_get_indexdef('test_clause_order_hash'::regclass);
+                                               pg_get_indexdef                                                
+--------------------------------------------------------------------------------------------------------------
+ CREATE INDEX test_clause_order_hash ON public.test_clause_order USING lsm (a HASH) INCLUDE (v) WHERE (b > 0)
+(1 row)
+
+SELECT num_tablets FROM yb_table_properties('test_clause_order_hash'::regclass);
+ num_tablets 
+-------------
+           3
+(1 row)
+
+-- Each clause may appear only once
+CREATE INDEX ON test_clause_order (a) WHERE a > 0 WHERE b > 0;
+ERROR:  multiple WHERE clauses not allowed
+LINE 1: CREATE INDEX ON test_clause_order (a) WHERE a > 0 WHERE b > ...
+                                                          ^
+CREATE INDEX ON test_clause_order (a) INCLUDE (v) INCLUDE (b);
+ERROR:  multiple INCLUDE clauses not allowed
+LINE 1: CREATE INDEX ON test_clause_order (a) INCLUDE (v) INCLUDE (b...
+                                                          ^
+CREATE INDEX ON test_clause_order (a) NULLS DISTINCT NULLS NOT DISTINCT;
+ERROR:  multiple NULLS [NOT] DISTINCT clauses not allowed
+LINE 1: ...ATE INDEX ON test_clause_order (a) NULLS DISTINCT NULLS NOT ...
+                                                             ^
+CREATE INDEX ON test_clause_order (a) WITH (yb_presplit = '2') WITH (yb_presplit = '3');
+ERROR:  multiple WITH clauses not allowed
+LINE 1: ...ON test_clause_order (a) WITH (yb_presplit = '2') WITH (yb_p...
+                                                             ^
+CREATE INDEX ON test_clause_order (a) TABLESPACE pg_default TABLESPACE pg_default;
+ERROR:  multiple TABLESPACE clauses not allowed
+LINE 1: ...EX ON test_clause_order (a) TABLESPACE pg_default TABLESPACE...
+                                                             ^
+CREATE INDEX ON test_clause_order (a) SPLIT INTO 2 TABLETS SPLIT INTO 3 TABLETS;
+ERROR:  multiple SPLIT clauses not allowed
+LINE 1: ...DEX ON test_clause_order (a) SPLIT INTO 2 TABLETS SPLIT INTO...
+                                                             ^
+DROP TABLE test_clause_order;
+-- =============================================================================
+-- SPLIT AT VALUES takes single-column split points without inner parentheses
+-- =============================================================================
+CREATE TABLE test_flat_points (k int, PRIMARY KEY (k ASC))
+    SPLIT AT VALUES (100, 200, 300);
+SELECT reloptions FROM pg_class WHERE relname = 'test_flat_points';
+              reloptions               
+---------------------------------------
+ {"yb_presplit=((100), (200), (300))"}
+(1 row)
+
+SELECT num_tablets FROM yb_table_properties('test_flat_points'::regclass);
+ num_tablets 
+-------------
+           4
+(1 row)
+
+DROP TABLE test_flat_points;
+CREATE TABLE test_flat_points_idx (k int PRIMARY KEY, a int, b text);
+CREATE INDEX test_flat_points_idx_a ON test_flat_points_idx (a ASC)
+    SPLIT AT VALUES (-10, 0, 10);
+SELECT reloptions FROM pg_class WHERE relname = 'test_flat_points_idx_a';
+             reloptions             
+------------------------------------
+ {"yb_presplit=((-10), (0), (10))"}
+(1 row)
+
+SELECT num_tablets FROM yb_table_properties('test_flat_points_idx_a'::regclass);
+ num_tablets 
+-------------
+           4
+(1 row)
+
+-- A parenthesized row is still a multi-column split point, and a bare value
+-- is a split point on the first column only
+CREATE INDEX test_flat_points_idx_ab ON test_flat_points_idx (a ASC, b ASC)
+    SPLIT AT VALUES (5, (10, 'x'));
+SELECT reloptions FROM pg_class WHERE relname = 'test_flat_points_idx_ab';
+            reloptions            
+----------------------------------
+ {"yb_presplit=((5), (10, 'x'))"}
+(1 row)
+
+SELECT num_tablets FROM yb_table_properties('test_flat_points_idx_ab'::regclass);
+ num_tablets 
+-------------
+           3
+(1 row)
+
+-- The yb_presplit reloption takes the same spelling
+CREATE INDEX test_flat_points_idx_with ON test_flat_points_idx (a ASC)
+    WITH (yb_presplit = '(1, 2)');
+SELECT reloptions FROM pg_class WHERE relname = 'test_flat_points_idx_with';
+       reloptions       
+------------------------
+ {"yb_presplit=(1, 2)"}
+(1 row)
+
+SELECT num_tablets FROM yb_table_properties('test_flat_points_idx_with'::regclass);
+ num_tablets 
+-------------
+           3
+(1 row)
+
+DROP TABLE test_flat_points_idx;
