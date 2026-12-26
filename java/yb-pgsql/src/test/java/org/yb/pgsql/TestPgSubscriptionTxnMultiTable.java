@@ -30,8 +30,9 @@ import org.yb.YBParameterizedTestRunner;
  * others: the subscriber must apply each committed one whole, in commit order, and nothing of the
  * rest.
  *
- * logical_decoding_work_mem is at its minimum (64kB), so the publisher spills a large transaction,
- * or streams it in progress where the subscription asks for streaming.
+ * logical_decoding_work_mem is at its minimum (64kB), so a PostgreSQL publisher spills a large
+ * transaction, or streams it in progress where the subscription asks for streaming, before it
+ * knows whether it commits.  A YugabyteDB publisher decodes only committed transactions.
  */
 @RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgSubscriptionTxnMultiTable extends BasePgSubscriptionTxnConsistencyTest {
@@ -143,7 +144,7 @@ public class TestPgSubscriptionTxnMultiTable extends BasePgSubscriptionTxnConsis
     runAbortedTransactions("copy_data = false, streaming = off");
   }
 
-  /** As testAbortedTransactions, with the large one streamed before its abort. */
+  /** As testAbortedTransactions; a PostgreSQL publisher streams the large one before its abort. */
   @Test
   public void testAbortedTransactionsStreaming() throws Exception {
     runAbortedTransactions("copy_data = false, streaming = on");
@@ -164,8 +165,8 @@ public class TestPgSubscriptionTxnMultiTable extends BasePgSubscriptionTxnConsis
       exec(pubConn, "INSERT INTO ab2 SELECT g, g FROM generate_series(1, 10) g");
       pubConn.rollback();
 
-      // Past logical_decoding_work_mem, so the publisher spills it, or streams it, before the
-      // abort.
+      // Past logical_decoding_work_mem, so a PostgreSQL publisher spills it, or streams it, before
+      // the abort.
       exec(pubConn, "INSERT INTO ab2 SELECT g, g FROM generate_series(100, 20100) g");
       exec(pubConn, "DELETE FROM ab WHERE id > 10");
       pubConn.rollback();
@@ -177,8 +178,9 @@ public class TestPgSubscriptionTxnMultiTable extends BasePgSubscriptionTxnConsis
       } catch (Exception e) {
         LOG.info("The duplicate failed as intended: {}", e.getMessage());
       }
-      pubConn.rollback();
     } finally {
+      // Turning autocommit on would commit what a failed statement left open.
+      pubConn.rollback();
       pubConn.setAutoCommit(true);
     }
     // A committed transaction between aborted ones.
@@ -214,7 +216,9 @@ public class TestPgSubscriptionTxnMultiTable extends BasePgSubscriptionTxnConsis
         exec(c, "INSERT INTO il2 VALUES (" + base + ", " + round + ")");
         exec(b, "UPDATE il SET v = v + 10, who = 'b' WHERE id = " + (round + 50));
         exec(b, "INSERT INTO il2 VALUES (" + (base + 1) + ", " + round + ")");
-        exec(a, "DELETE FROM il WHERE id = " + (base + 1 - 100 * (round > 0 ? 1 : 0)));
+        if (round > 0) {
+          exec(a, "DELETE FROM il WHERE id = " + (base + 1 - 100));
+        }
         // Commit in a different order each round.
         Connection[] order = round % 3 == 0 ? new Connection[] {b, c, a}
                              : round % 3 == 1 ? new Connection[] {c, a, b}
@@ -250,8 +254,8 @@ public class TestPgSubscriptionTxnMultiTable extends BasePgSubscriptionTxnConsis
     try {
       exec(pubConn, "INSERT INTO sq (v) SELECT g FROM generate_series(1, 50) g");
       exec(pubConn, "INSERT INTO idn (v) VALUES (-1)");
-      pubConn.rollback();
     } finally {
+      pubConn.rollback();
       pubConn.setAutoCommit(true);
     }
     pubTxn("SELECT setval('sq_id_seq', 100000)",
