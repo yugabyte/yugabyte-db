@@ -50,7 +50,7 @@ interface PlacementActionsMenuProps {
   triggerLabelKey?: string;
   /** When true, the "Add Read Replica" item is not shown. */
   readReplicaAlreadyPresent?: boolean;
-  /** When set, shows the "Add Infrastructure Provider" item (ENABLE_ADD_PROVIDER_EDIT). */
+  /** When set, shows the "Add Infrastructure Provider" item (multi-provider runtime config). */
   onAddInfrastructureProviderClick?: () => void;
 }
 
@@ -125,7 +125,13 @@ export const PlacementActionsMenu: FC<PlacementActionsMenuProps> = ({
         >
           {onEditMasterAllocationClick ? (
             <>
-              <RbacValidator accessRequiredOn={withUniverseResource(ApiPermissionMap.EDIT_V2_UNIVERSE_CLUSTER, universeUuid)} isControl>
+              <RbacValidator
+                accessRequiredOn={withUniverseResource(
+                  ApiPermissionMap.EDIT_V2_UNIVERSE_CLUSTER,
+                  universeUuid
+                )}
+                isControl
+              >
                 {useDedicatedNodes ? (
                   <K8OperatorEditBlockedTooltip>
                     <MenuItem
@@ -199,7 +205,13 @@ export const PlacementActionsMenu: FC<PlacementActionsMenuProps> = ({
           {showAddReadReplica ? (
             <>
               {onEditMasterAllocationClick ? <Divider /> : null}
-              <RbacValidator accessRequiredOn={withUniverseResource(ApiPermissionMap.ADD_V2_READ_REPLICA, universeUuid)} isControl>
+              <RbacValidator
+                accessRequiredOn={withUniverseResource(
+                  ApiPermissionMap.ADD_V2_READ_REPLICA,
+                  universeUuid
+                )}
+                isControl
+              >
                 <K8OperatorEditBlockedTooltip>
                   <MenuItem
                     data-test-id="add-read-replica"
@@ -253,7 +265,13 @@ export const PlacementActionsMenu: FC<PlacementActionsMenuProps> = ({
           {showAddGeoPartition && (
             <>
               {(onEditMasterAllocationClick !== undefined || showAddReadReplica) && <Divider />}
-              <RbacValidator accessRequiredOn={withUniverseResource(ApiPermissionMap.EDIT_V2_UNIVERSE_CLUSTER, universeUuid)} isControl>
+              <RbacValidator
+                accessRequiredOn={withUniverseResource(
+                  ApiPermissionMap.EDIT_V2_UNIVERSE_CLUSTER,
+                  universeUuid
+                )}
+                isControl
+              >
                 <K8OperatorEditBlockedTooltip>
                   <MenuItem
                     data-test-id="add-geo-partition"
@@ -300,7 +318,13 @@ export const PlacementActionsMenu: FC<PlacementActionsMenuProps> = ({
               {(!!onEditMasterAllocationClick || showAddReadReplica || showAddGeoPartition) && (
                 <Divider />
               )}
-              <RbacValidator accessRequiredOn={withUniverseResource(ApiPermissionMap.EDIT_V2_UNIVERSE_CLUSTER, universeUuid)} isControl>
+              <RbacValidator
+                accessRequiredOn={withUniverseResource(
+                  ApiPermissionMap.EDIT_V2_UNIVERSE_CLUSTER,
+                  universeUuid
+                )}
+                isControl
+              >
                 <K8OperatorEditBlockedTooltip>
                   <MenuItem
                     data-test-id="add-infrastructure-provider"

@@ -35,7 +35,7 @@ import { PlacementActionsMenu } from '../edit-placement/PlacementActionsMenu';
 import { YBLoadingCircleIcon } from '@app/components/common/indicators';
 import { ClusterPlacementSpec } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import { ResilienceFormMode } from '../../create-universe/steps/resilence-regions/dtos';
-import { ENABLE_ADD_PROVIDER_EDIT } from '../../create-universe/helpers/providerConfigurations';
+import { useRuntimeConfigValues } from '../../create-universe/helpers/utils';
 import { InfrastructureProvidersSection } from '../edit-provider/InfrastructureProvidersSection';
 import { canAddProviderTo, isAddProviderSupported } from '../edit-provider/providerEditUtils';
 import { useUniverseProviders } from '../edit-provider/useUniverseProviders';
@@ -67,7 +67,8 @@ export const PlacementTab = () => {
   const [showDeleteReadReplicaModal, setShowDeleteReadReplicaModal] = useState(false);
 
   const isK8s = isKubernetesCluster(primaryCluster);
-  const showInfraProviders = ENABLE_ADD_PROVIDER_EDIT && isAddProviderSupported(primaryCluster);
+  const { enableMultiProviderUi } = useRuntimeConfigValues();
+  const showInfraProviders = enableMultiProviderUi && isAddProviderSupported(primaryCluster);
   const universeProviders = useUniverseProviders(primaryCluster, showInfraProviders);
   // Same rule as the card's Add New Provider button.
   const canAddInfraProvider = showInfraProviders && canAddProviderTo(universeProviders);
@@ -243,7 +244,11 @@ export const PlacementTab = () => {
         cluster={primaryCluster!}
         title={
           <Typography sx={{ fontWeight: 600 }} variant="h5">
-            {t('primaryCluster')}
+            {t(
+              showInfraProviders && !readReplicaPlacementEntries.length
+                ? 'clusterPlacement'
+                : 'primaryCluster'
+            )}
           </Typography>
         }
         parition={singlePrimaryGeoPartition}

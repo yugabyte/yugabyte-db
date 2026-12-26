@@ -5013,7 +5013,13 @@
         "readReplica": "Read Replica",
         "preferredRank1": "Preferred Rank 1",
         "allLocation": "All Locations",
-        "geoPartition": "Geo Partition"
+        "geoPartition": "Geo Partition",
+        "universeName": "Universe Name",
+        "universeId": "Universe ID",
+        "infrastructureProviders": "Infrastructure Providers",
+        "resilience": "Resilience",
+        "regions": "Regions",
+        "providerInstance": "{{provider}} Instance"
       },
       "placement": {
         "actions": "Actions",
@@ -5047,6 +5053,14 @@
         "notPreferred": "Not Preferred",
         "noOfNodes": "No. of Nodes",
         "noOfPods": "No. of Pods",
+        "nodes": "Nodes",
+        "copiesOfData": "Copies of Data",
+        "totalTServerNodes": "Total TServer Nodes",
+        "totalMasterServerNodes": "Total Master Server Nodes",
+        "tServerCount_one": "{{count}} T-server",
+        "tServerCount_other": "{{count}} T-servers",
+        "masterCount_one": "{{count}} Master",
+        "masterCount_other": "{{count}} Masters",
         "reviewChanges": "Review Changes",
         "noPlacementChanges": "Nothing to update - no placement fields changed.",
         "editPlacementConfirmModal": {
@@ -5082,6 +5096,8 @@
         "advanced": "Advanced",
         "infraProvider": {
           "title": "Infrastructure Providers",
+          "title_one": "Infrastructure Provider",
+          "title_other": "Infrastructure Providers",
           "addNewProvider": "Add New Provider",
           "maxReached": "You've reached the maximum of {{max}} providers.",
           "inUse": "In use",
@@ -5140,6 +5156,12 @@
         "throughtputValue": "{{throughput}} MB/s",
         "tServerInstance": "TServer Instance",
         "masterServerInstance": "Master Server Instance",
+        "primaryClusterInstance": "Primary Cluster Instance",
+        "totalPrimaryClusterNodes": "Total Primary Cluster Nodes",
+        "totalReadReplicaNodes": "Total Read Replica Nodes",
+        "totalTServerNodes": "Total TServer Nodes",
+        "totalMasterServerNodes": "Total Master Server Nodes",
+        "storage": "Storage",
         "editHardwareModal": {
           "title": "Cluster Instance",
           "submitLabel": "Review Changes",

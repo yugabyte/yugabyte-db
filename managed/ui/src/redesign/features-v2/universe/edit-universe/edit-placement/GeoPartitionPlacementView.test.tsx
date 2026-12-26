@@ -62,6 +62,10 @@ vi.mock('./EditPlacement', () => ({
   EditPlacement: () => <div data-testid="edit-placement-stub" />
 }));
 
+vi.mock('../../create-universe/helpers/utils', () => ({
+  useRuntimeConfigValues: () => ({ enableMultiProviderUi: false })
+}));
+
 vi.mock('../../create-universe/helpers/RegionToFlagUtils', () => ({
   getFlagFromRegion: () => <span data-testid="flag-stub" />
 }));

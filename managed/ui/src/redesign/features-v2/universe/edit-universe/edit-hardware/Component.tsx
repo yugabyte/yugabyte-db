@@ -1,4 +1,6 @@
+import { FC } from 'react';
 import { mui } from '@yugabyte-ui-library/core';
+import ClusterIcon from '@app/redesign/assets/clusters.svg';
 
 const { Box, styled } = mui;
 
@@ -33,3 +35,14 @@ export const StyledHeader = styled(Box)(({ theme }) => ({
     color: theme.palette.grey[900]
   }
 }));
+
+/** Instance card title; the multi-provider design puts the cluster icon before it. */
+export const InstanceCardTitle: FC<{ title: string; showIcon?: boolean }> = ({
+  title,
+  showIcon = false
+}) => (
+  <Box className="header-title" sx={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+    {showIcon && <ClusterIcon width={20} height={20} data-testid="instance-card-icon" />}
+    {title}
+  </Box>
+);
