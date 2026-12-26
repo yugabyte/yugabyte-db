@@ -50,6 +50,7 @@ DECLARE_bool(yb_hnsw_separate_coordinates);
 DECLARE_bool(yb_hnsw_keep_new_blocks_in_cache);
 DECLARE_bool(yb_hnsw_rabitq);
 DECLARE_bool(yb_hnsw_write_block_checksums);
+DECLARE_double(TEST_yb_hnsw_rabitq_ef_multiplier);
 DECLARE_uint64(yb_hnsw_max_block_size);
 
 METRIC_DEFINE_entity(table);
@@ -613,6 +614,8 @@ void YbHnswTest::TestRaBitQ(vector_index::DistanceKind kind, bool load) {
   constexpr double kMinRecall = 0.85;
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_hnsw_rabitq) = true;
+  // 1-bit codes separate uniform random vectors poorly, so the estimates need a larger ef.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_yb_hnsw_rabitq_ef_multiplier) = 8;
   dimensions_ = 128;
   distance_kind_ = kind;
   InsertRandomVectors(kNumVectors);
@@ -639,8 +642,6 @@ void YbHnswTest::TestRaBitQ(vector_index::DistanceKind kind, bool load) {
     HnswlibFilter hnswlib_filter(options.filter);
     auto hnswlib_results = index_->searchKnnCloserFirst(
         query_vector.data(), kMaxResults, &hnswlib_filter, options.ef);
-    // 1-bit codes separate uniform random vectors poorly, so the estimates need a larger ef.
-    options.ef *= 8;
     auto results = ASSERT_RESULT(yb_hnsw_->Search(query_vector.data(), options, context_));
     ASSERT_EQ(results.size(), hnswlib_results.size());
     for (size_t j = 0; j != results.size(); ++j) {
