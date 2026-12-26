@@ -73,7 +73,7 @@ function getStepsMappings(
   return mappings;
 }
 
-const SwitchCreateUniverseSteps = forwardRef((_props, forwardRef) => {
+const SwitchCreateUniverseSteps = forwardRef<StepsRef>((_props, forwardRef) => {
   const [{ activeStep, resilienceType, generalSettings }] = (useContext(
     CreateUniverseContext
   ) as unknown) as CreateUniverseContextMethods;
@@ -85,10 +85,13 @@ const SwitchCreateUniverseSteps = forwardRef((_props, forwardRef) => {
   const [, { get, setAll }] = useMap<Record<number, JSX.Element>>(
     getStepsMappings(resilienceType!, isK8s, currentComponentRef)
   );
-  useImperativeHandle(forwardRef, () => currentComponentRef.current, [
-    currentComponentRef.current,
-    activeStep
-  ]);
+  // Delegate to the live ref: a step re-creates its handle when its state changes, and a copy taken
+  // at render time would still point at the previous one (first Next click used stale state).
+  useImperativeHandle(forwardRef, () => ({
+    onNext: () => currentComponentRef.current?.onNext(),
+    onPrev: () => currentComponentRef.current?.onPrev(),
+    setValue: (name, value) => currentComponentRef.current?.setValue?.(name, value)
+  }), []);
 
   // Check for create universe permission and redirect to home if not available
   useEffect(() => {

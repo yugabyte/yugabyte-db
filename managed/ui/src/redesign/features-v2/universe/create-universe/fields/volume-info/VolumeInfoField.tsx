@@ -34,6 +34,7 @@ import {
 import { isStorageTypeSelectableCloudType } from '@app/components/configRedesign/providerRedesign/utils';
 import { Region } from '@app/redesign/features/universe/universe-form/utils/dto';
 import { InstanceSettingProps } from '@app/redesign/features-v2/universe/create-universe/steps/hardware-settings/dtos';
+import { InlineCapacityMessage } from '@app/redesign/features-v2/universe/create-universe/helpers/CrossProviderCapacity';
 import { ProviderType } from '@app/redesign/features-v2/universe/create-universe/steps/general-settings/dtos';
 import {
   CPU_ARCHITECTURE_FIELD,
@@ -298,6 +299,7 @@ export const VolumeInfoField: FC<VolumeInfoFieldProps> = ({
               : t('createUniverseV2.instanceSettings.volumeSizeUnit')}
           </Box>
         </Box>
+        <InlineCapacityMessage groups={['volume']} isMaster={isMaster} />
       </Box>
     );
   };
@@ -533,6 +535,7 @@ export const VolumeInfoField: FC<VolumeInfoFieldProps> = ({
                 <Box display="flex" width="100%" flexDirection="column">
                   {renderDiskIops()}
                   {renderThroughput()}
+                  <InlineCapacityMessage groups={['iops', 'throughput']} isMaster={isMaster} />
                 </Box>
               )}
             </Box>
