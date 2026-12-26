@@ -63,6 +63,10 @@ public class SetFlagInMemory extends ServerSubTaskBase {
     // The set of flags that need to be updated.
     public Map<String, String> gflags;
 
+    // Flags that the user no longer sets, with the values they have then. They go first: the server
+    // refuses an allowed_preview_flags_csv that leaves out a preview flag not at its default.
+    @Nullable public Map<String, String> gflagsToReset;
+
     // If ONLY the masters need to be updated.
     public boolean updateMasterAddrs = false;
 
@@ -158,6 +162,11 @@ public class SetFlagInMemory extends ServerSubTaskBase {
         gflags.put(
             GFlagsUtil.PSQL_PROXY_BIND_ADDRESS,
             psqlProxyBindAddressWithoutPort + ":" + ysqlConnMgrPort);
+      }
+      if (taskParams().gflagsToReset != null) {
+        for (Entry<String, String> gflag : taskParams().gflagsToReset.entrySet()) {
+          setFlag(client, gflag.getKey(), gflag.getValue(), hp);
+        }
       }
       // allowed_preview_flags_csv should be set first in order to set the preview flags.
       if (gflags.containsKey(GFlagsUtil.ALLOWED_PREVIEW_FLAGS_CSV)) {
