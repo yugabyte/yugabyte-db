@@ -1930,6 +1930,7 @@ typedef struct IndexScanState
 	bool		yb_iss_might_recheck;
 	List	   *yb_iss_aggrefs;
 	MemoryContext yb_iss_pushdown_cxt;	/* see YbInstantiateScanPushdownExprs */
+	List	   *yb_iss_groupby_cols;	/* grouped pushdown key table attnos */
 } IndexScanState;
 
 /* ----------------
@@ -1985,6 +1986,7 @@ typedef struct IndexOnlyScanState
 	/* YB specific attributes. */
 	bool		yb_ioss_might_recheck;
 	List	   *yb_ioss_aggrefs;
+	List	   *yb_ioss_groupby_cols;	/* grouped pushdown key index attnos */
 	int			yb_ioss_num_decoded_pk_cols;		/* number of decoded PK columns */
 	AttrNumber *yb_ioss_decoded_pk_base_attnums;	/* base table attnums */
 	Oid		   *yb_ioss_decoded_pk_typids;			/* column type OIDs */
@@ -2740,6 +2742,16 @@ typedef struct GroupState
  *	input group during evaluation of an Agg node's output tuple(s).  We
  *	create a second ExprContext, tmpcontext, in which to evaluate input
  *	expressions and run the aggregate transition functions.
+ *
+ *	YB: the yb_grp_* fields hold the merge state of grouped pushdown. They
+ *	play the roles that grp_firstTuple, firstSlot and outerslot play in
+ *	agg_retrieve_direct. yb_grp_next_slot holds the first partial of the
+ *	next group, in the shape of the scan slot, which has the aggregate
+ *	values after all the table columns. yb_grp_first_keys_slot holds the
+ *	keys of the current group, and yb_grp_outer_keys_slot holds the keys of
+ *	the partial just read, to compare with them. Both hold the keys at
+ *	grpColIdx, in the shape of the Agg's input, so eqfunctions and the
+ *	projection work unchanged.
  * ---------------------
  */
 /* these structs are private in nodeAgg.c: */
@@ -2827,6 +2839,10 @@ typedef struct AggState
 
 	/* YB specific attributes. */
 	bool		yb_pushdown_supported;	/* YB pushdown supported for agg */
+	TupleTableSlot *yb_grp_next_slot;	/* first partial of next group */
+	TupleTableSlot *yb_grp_first_keys_slot;	/* keys of current group */
+	TupleTableSlot *yb_grp_outer_keys_slot;	/* keys of partial just read */
+	AttrNumber *yb_grp_scan_colidx;	/* scan-slot attno of each group key */
 } AggState;
 
 /* ----------------

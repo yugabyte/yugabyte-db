@@ -59,9 +59,12 @@ extern void YbDmlAppendTargetRegular(TupleDesc tupdesc, AttrNumber attnum,
 extern void YbDmlAppendTargetRegularAttr(const FormData_pg_attribute *attr,
 										 YbcPgStatement handle);
 
+/* Where the aggregates start in a grouped pushdown scan slot. */
+extern int	YbAggScanSlotBase(Scan *plan, TupleDesc rel_desc);
 extern void YbDmlAppendTargetsAggregate(List *aggrefs, Scan *outer_plan,
 										TupleDesc tupdesc, Relation index,
-										bool xs_want_itup, YbcPgStatement handle);
+										bool xs_want_itup, YbcPgStatement handle,
+										int agg_slot_base);
 extern void YbDmlAppendTargets(List *colrefs, YbcPgStatement handle);
 
 /* Column refs: tell DocDB which columns are needed for pushdowns. */

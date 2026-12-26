@@ -112,13 +112,43 @@ YbDmlAppendTargetRegular(TupleDesc tupdesc, AttrNumber attnum,
 }
 
 /*
- * Set aggregate targets into handle.  If index is not null, convert column
- * attribute numbers from table-based numbers to index-based ones.
+ * Returns the number of attributes before the aggregates in a grouped
+ * pushdown scan slot. The slot has every column the scan reads, so that each
+ * group key stays at its own attno, and the aggregates follow. An Index Scan
+ * reads table rows, so its slot has every column of rel_desc, the table's
+ * descriptor, dropped columns included. An Index Only Scan reads the index,
+ * so its slot has one column per entry of indextlist, and rel_desc is not
+ * used.
+ *
+ * The access method tells pggate to write the aggregates from this position
+ * on. The scan node builds its slot with the same layout in
+ * YbBuildAggScanSlotDesc.
+ */
+int
+YbAggScanSlotBase(Scan *plan, TupleDesc rel_desc)
+{
+	if (plan && IsA(plan, IndexOnlyScan))
+		return list_length(((IndexOnlyScan *) plan)->indextlist);
+	return rel_desc->natts;
+}
+
+/*
+ * Set aggregate targets into handle. An aggregate argument is a constant or
+ * a column of the scan. For a column, this function reads its type and
+ * collation from tupdesc, at position attno - 1. For an Index Scan, tupdesc
+ * describes the table, and attno is the column number in the table. For an
+ * Index Only Scan, tupdesc describes the index, and attno is the column
+ * number in the index.
+ *
+ * With plain pushdown, a secondary Index Scan also uses table column numbers,
+ * because its aggregates run on the table rows. Grouped pushdown supports
+ * only a primary index scan and an Index Only Scan on a secondary index.
  */
 void
 YbDmlAppendTargetsAggregate(List *aggrefs, Scan *outer_plan,
 							TupleDesc tupdesc, Relation index,
-							bool xs_want_itup, YbcPgStatement handle)
+							bool xs_want_itup, YbcPgStatement handle,
+							int agg_slot_base)
 {
 	ListCell   *lc;
 	int			aggno = 0;
@@ -232,8 +262,14 @@ YbDmlAppendTargetsAggregate(List *aggrefs, Scan *outer_plan,
 			}
 		}
 
-		/* Aggregate results are read at slots 0..n-1. */
-		HandleYBStatus(YBCPgDmlAppendAggregateTarget(handle, op_handle, aggno));
+		/*
+		 * The last argument is the position of the aggregate in the scan slot.
+		 * Plain pushdown passes an agg_slot_base of 0. Grouped pushdown passes
+		 * the number of columns in the scan slot, so the aggregates come after
+		 * the columns.
+		 */
+		HandleYBStatus(YBCPgDmlAppendAggregateTarget(handle, op_handle,
+													 agg_slot_base + aggno));
 		++aggno;
 	}
 }

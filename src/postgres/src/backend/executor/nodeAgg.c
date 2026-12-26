@@ -280,9 +280,9 @@
 
 /* YB includes */
 #include "catalog/yb_type.h"
+#include "executor/ybAgg.h"
 #include "pg_yb_utils.h"
 #include "utils/fmgroids.h"
-#include "utils/numeric.h"
 #include "utils/rel.h"
 
 /*
@@ -459,7 +459,22 @@ static void build_pertrans_for_aggref(AggStatePerTrans pertrans,
 /* YB declarations */
 static void yb_agg_pushdown_supported(AggState *aggstate);
 static void yb_agg_pushdown(AggState *aggstate);
-
+static bool yb_agg_is_grouped_pushdown(AggState *aggstate);
+static void yb_agg_combine_partial_row(AggState *aggstate,
+									   TupleTableSlot *slot,
+									   AggStatePerGroup pergroup);
+static void yb_agg_merge_plain_partials(AggState *aggstate,
+										AggStatePerGroup pergroup);
+static void yb_grouped_copy_group_keys(AggState *aggstate,
+									   TupleTableSlot *dst,
+									   TupleTableSlot *src,
+									   MemoryContext dst_mcxt);
+static void yb_grouped_init_first_partial(AggState *aggstate,
+									   TupleTableSlot *src);
+static bool yb_agg_merge_grouped_partials(AggState *aggstate,
+										  AggStatePerGroup pergroup);
+static bool yb_agg_merge_partials(AggState *aggstate,
+								  AggStatePerGroup pergroup);
 
 /*
  * Select the current grouping set; affects current_set and
@@ -2265,20 +2280,38 @@ yb_agg_pushdown_supported(AggState *aggstate)
 	ListCell   *lc_agg;
 	ListCell   *lc_arg;
 	bool		check_outer_plan;
+	bool		grouped_pushdown;
 
 	/* Initially set pushdown supported to false. */
 	aggstate->yb_pushdown_supported = false;
+
+	/*
+	 * Plain pushdown always returns one row, so it needs AGG_PLAIN. A sorted
+	 * Agg with no keys comes from a GROUP BY whose keys the planner dropped,
+	 * as in WHERE k = 1 GROUP BY k, and must return no row on empty input.
+	 */
+	if (aggstate->aggstrategy == AGG_PLAIN)
+		grouped_pushdown = false;
+	else if (aggstate->aggstrategy == AGG_SORTED &&
+			 ((Agg *) aggstate->ss.ps.plan)->numCols > 0)
+		grouped_pushdown = true;
+	else
+		return;
+
+	/* Checked first, since grouped pushdown is off by default. */
+	if (grouped_pushdown && !YbIsGroupbyPushdownEnabled())
+		return;
 
 	/* Phase 0 is a dummy phase, so there should be two phases. */
 	if (aggstate->numphases != 2)
 		return;
 
-	/* Plain agg strategy. */
-	if (aggstate->phase->aggstrategy != AGG_PLAIN)
+	/* No grouping sets. */
+	if (aggstate->phase->numsets != 0)
 		return;
 
-	/* No GROUP BY. */
-	if (aggstate->phase->numsets != 0)
+	/* Scan setup needs at least one aggregate to push down. */
+	if (aggstate->aggs == NIL)
 		return;
 
 	/* Supported outer plan. */
@@ -2338,6 +2371,8 @@ yb_agg_pushdown_supported(AggState *aggstate)
 	{
 		Aggref	   *aggref = (Aggref *) lfirst(lc_agg);
 		char	   *func_name = get_func_name(aggref->aggfnoid);
+		HeapTuple	aggtuple;
+		bool		has_combinefn;
 
 		/* Only support COUNT/MIN/MAX/SUM. */
 		if (strcmp(func_name, "count") != 0 &&
@@ -2345,6 +2380,22 @@ yb_agg_pushdown_supported(AggState *aggstate)
 			strcmp(func_name, "max") != 0 &&
 			strcmp(func_name, "sum") != 0 &&
 			strcmp(func_name, "avg") != 0)
+			return;
+
+		/*
+		 * ExecInitAgg merges the DocDB partials with the aggregate's combine
+		 * function, as a Finalize Aggregate does. Reject an aggregate that
+		 * has none.
+		 */
+		aggtuple = SearchSysCache1(AGGFNOID,
+								   ObjectIdGetDatum(aggref->aggfnoid));
+		if (!HeapTupleIsValid(aggtuple))
+			elog(ERROR, "cache lookup failed for aggregate %u",
+				 aggref->aggfnoid);
+		has_combinefn =
+			OidIsValid(((Form_pg_aggregate) GETSTRUCT(aggtuple))->aggcombinefn);
+		ReleaseSysCache(aggtuple);
+		if (!has_combinefn)
 			return;
 
 		/* No ORDER BY. */
@@ -2524,6 +2575,30 @@ yb_agg_pushdown_supported(AggState *aggstate)
 		}
 	}
 
+	if (grouped_pushdown)
+	{
+		Agg		   *aggnode = (Agg *) aggstate->ss.ps.plan;
+		Bitmapset  *aggregated;
+		Bitmapset  *unaggregated;
+		Bitmapset  *group_cols = NULL;
+
+		/*
+		 * A DocDB partial has the group keys and the aggregates, and no other
+		 * column. So every column that the Agg reads outside an aggregate must
+		 * be a group key. Functional dependency can break this, as in
+		 * SELECT b ... GROUP BY a when a determines b. find_cols is static in
+		 * this file, so this check is not in yb_agg_grouped_pushdown_supported.
+		 */
+		find_cols(aggstate, &aggregated, &unaggregated);
+		for (int i = 0; i < aggnode->numCols; i++)
+			group_cols = bms_add_member(group_cols, aggnode->grpColIdx[i]);
+		if (!bms_is_subset(unaggregated, group_cols))
+			return;
+	}
+
+	if (grouped_pushdown && !yb_agg_grouped_pushdown_supported(aggstate, ss))
+		return;
+
 	/* If this is reached, YB pushdown is supported. */
 	aggstate->yb_pushdown_supported = true;
 }
@@ -2540,9 +2615,26 @@ yb_agg_pushdown(AggState *aggstate)
 	/* List of aggrefs should exist uninitialized. */
 	Assert(aggrefs && *aggrefs == NIL);
 
-	for (int aggno = 0; aggno < aggstate->numaggs; ++aggno)
+	if (yb_agg_is_grouped_pushdown(aggstate))
 	{
-		Aggref	   *aggref = aggstate->peragg[aggno].aggref;
+		List	  **groupby_cols = YbPlanStateTryGetGroupbyCols(ps);
+		int			num_group_keys = ((Agg *) aggstate->ss.ps.plan)->numCols;
+
+		Assert(groupby_cols != NULL && *groupby_cols == NIL);
+		for (int i = 0; i < num_group_keys; ++i)
+			*groupby_cols = lappend_int(*groupby_cols,
+										aggstate->yb_grp_scan_colidx[i]);
+	}
+
+	/*
+	 * Push one aggregate for each transition state, not for each Aggref.
+	 * Aggregates that share a state get one partial, which is added to the
+	 * state once. Postgres advances a shared state in the same way, once for
+	 * each input row and from the arguments of pertrans->aggref.
+	 */
+	for (int transno = 0; transno < aggstate->numtrans; ++transno)
+	{
+		Aggref	   *aggref = aggstate->pertrans[transno].aggref;
 		const char *func_name = get_func_name(aggref->aggfnoid);
 
 		if (strcmp(func_name, "avg") == 0)
@@ -2550,13 +2642,13 @@ yb_agg_pushdown(AggState *aggstate)
 			Aggref	   *count_aggref = makeNode(Aggref);
 			Aggref	   *sum_aggref = makeNode(Aggref);
 
-			count_aggref->aggfnoid = 2147;
+			count_aggref->aggfnoid = F_COUNT_ANY;
 			count_aggref->aggtranstype = INT8OID;
 			count_aggref->aggcollid = aggref->aggcollid;
 			count_aggref->aggstar = aggref->aggstar;
 			count_aggref->args = aggref->args;
 
-			sum_aggref->aggfnoid = 2108;
+			sum_aggref->aggfnoid = F_SUM_INT4;
 			sum_aggref->aggtranstype = INT8OID;
 			sum_aggref->aggcollid = aggref->aggcollid;
 			sum_aggref->aggstar = aggref->aggstar;
@@ -2576,6 +2668,322 @@ yb_agg_pushdown(AggState *aggstate)
 	 * operators.
 	 */
 	ps->ps_ProjInfo = NULL;
+}
+
+/*
+ * True when this Agg runs grouped pushdown rather than plain pushdown. The
+ * gate accepts a plain Agg only with no group keys and a grouped one only
+ * with at least one, so the plan's key count tells the two apart.
+ */
+static bool
+yb_agg_is_grouped_pushdown(AggState *aggstate)
+{
+	return aggstate->yb_pushdown_supported &&
+		((Agg *) aggstate->ss.ps.plan)->numCols > 0;
+}
+
+/*
+ * Combine one DocDB partial row into the transition states of the current
+ * group, with each aggregate's combine function. The partials are the last
+ * attributes of the slot, one for each entry of the scan's aggrefs list. An
+ * AVG has two, a SUM and then a COUNT. Its entry is not its own Aggref but
+ * the first of the two that yb_agg_pushdown made for it.
+ */
+static void
+yb_agg_combine_partial_row(AggState *aggstate, TupleTableSlot *slot,
+						   AggStatePerGroup pergroup)
+{
+	List	  **pushed_aggrefs = YbPlanStateTryGetAggrefs(outerPlanState(aggstate));
+	ListCell   *pushed_lc;
+	int			num_pushed;
+	int			valno;
+	int			transno;
+
+	Assert(pushed_aggrefs != NULL);
+	num_pushed = list_length(*pushed_aggrefs);
+	pushed_lc = list_head(*pushed_aggrefs);
+
+	/* ybFetchNext fills every attribute, and so does yb_grp_next_slot. */
+	Assert(slot->tts_nvalid == slot->tts_tupleDescriptor->natts);
+	valno = slot->tts_tupleDescriptor->natts - num_pushed;
+	Assert(valno >= 0);
+
+	for (transno = 0; transno < aggstate->numtrans; ++transno)
+	{
+		AggStatePerGroup pergroupstate = &pergroup[transno];
+		AggStatePerTrans pertrans = &aggstate->pertrans[transno];
+		FunctionCallInfo fcinfo = pertrans->transfn_fcinfo;
+		Datum		pushed_value;
+		bool		pushed_isnull;
+
+		Assert(pushed_lc != NULL && valno < slot->tts_nvalid);
+		pushed_value = slot->tts_values[valno];
+		pushed_isnull = slot->tts_isnull[valno];
+
+		if (lfirst_node(Aggref, pushed_lc) != pertrans->aggref)
+		{
+			/*
+			 * This is AVG of an int2 or int4 column. Its state is the int8
+			 * array {count, sum}, so the two partials are put in such an
+			 * array for the combine function.
+			 */
+			Datum		count_value;
+			bool		count_isnull;
+
+			valno++;
+			pushed_lc = lnext(*pushed_aggrefs, pushed_lc);
+			Assert(pushed_lc != NULL && valno < slot->tts_nvalid);
+			count_value = slot->tts_values[valno];
+			count_isnull = slot->tts_isnull[valno];
+
+			if (pushed_isnull || count_isnull)
+				pushed_isnull = true;
+			else
+			{
+				Datum		elems[2] = {count_value, pushed_value};
+				MemoryContext oldcontext;
+
+				/* The merge loops reset this memory after each row. */
+				oldcontext =
+					MemoryContextSwitchTo(aggstate->tmpcontext->ecxt_per_tuple_memory);
+				pushed_value =
+					PointerGetDatum(construct_array_builtin(elems, 2, INT8OID));
+				MemoryContextSwitchTo(oldcontext);
+			}
+		}
+
+		/* pertrans->transfn is the combine function. */
+		fcinfo->args[1].value = pushed_value;
+		fcinfo->args[1].isnull = pushed_isnull;
+		advance_transition_function(aggstate, pertrans, pergroupstate);
+
+		valno++;
+		pushed_lc = lnext(*pushed_aggrefs, pushed_lc);
+	}
+	Assert(pushed_lc == NULL);
+}
+
+/*
+ * Combine every partial of a plain pushdown into the one group. The scan
+ * returns one row of partial results for each response, so this reads the
+ * scan to its end.
+ */
+static void
+yb_agg_merge_plain_partials(AggState *aggstate, AggStatePerGroup pergroup)
+{
+	ExprContext *tmpcontext = aggstate->tmpcontext;
+	TupleTableSlot *outerslot;
+
+	for (;;)
+	{
+		outerslot = fetch_input_tuple(aggstate);
+		if (TupIsNull(outerslot))
+		{
+			aggstate->agg_done = true;
+			break;
+		}
+
+		yb_agg_combine_partial_row(aggstate, outerslot, pergroup);
+
+		/* Reset per-input-tuple context after each tuple */
+		ResetExprContext(tmpcontext);
+	}
+}
+
+/*
+ * Copy the grouping keys of src into dst, a slot shaped like the Agg's input,
+ * at grpColIdx. The other attributes of dst are NULL.
+ *
+ * The source position is yb_grp_scan_colidx, which matches grpColIdx
+ * only when the outer target list is in attnum order. By-ref keys are copied
+ * into dst_mcxt because the scan reuses its slot memory on the next fetch.
+ */
+static void
+yb_grouped_copy_group_keys(AggState *aggstate,
+						   TupleTableSlot *dst,
+						   TupleTableSlot *src,
+						   MemoryContext dst_mcxt)
+{
+	Agg		   *aggnode = (Agg *) aggstate->ss.ps.plan;
+	TupleDesc	desc = dst->tts_tupleDescriptor;
+	MemoryContext oldContext;
+
+	Assert(TTS_IS_VIRTUAL(dst));
+	Assert(!TupIsNull(src));
+	/* ybFetchNext fills every attribute, and so does yb_grp_next_slot. */
+	Assert(src->tts_nvalid == src->tts_tupleDescriptor->natts);
+
+	ExecStoreAllNullTuple(dst);
+
+	oldContext = MemoryContextSwitchTo(dst_mcxt);
+	for (int i = 0; i < aggnode->numCols; ++i)
+	{
+		int			src_att = aggstate->yb_grp_scan_colidx[i] - 1;
+		int			dst_att = aggnode->grpColIdx[i] - 1;
+		Form_pg_attribute attr;
+
+		/*
+		 * A wrong attno here would leave the key NULL, and NULL keys compare
+		 * equal, merging every group. Assert is gone in a release build, so
+		 * fail the query instead.
+		 */
+		if (src_att < 0 || src_att >= src->tts_nvalid ||
+			dst_att < 0 || dst_att >= desc->natts)
+			elog(ERROR, "grouped pushdown key is outside the scan slot");
+
+		attr = TupleDescAttr(desc, dst_att);
+		dst->tts_isnull[dst_att] = src->tts_isnull[src_att];
+		dst->tts_values[dst_att] = src->tts_isnull[src_att] ? (Datum) 0 :
+			datumCopy(src->tts_values[src_att], attr->attbyval, attr->attlen);
+	}
+	MemoryContextSwitchTo(oldContext);
+}
+
+/*
+ * yb_grp_next_slot has to hold a whole partial, including aggregate
+ * attributes appended to the scan slot. That descriptor is installed when
+ * the scan starts, after ExecInitAgg.
+ */
+static void
+yb_grouped_init_first_partial(AggState *aggstate, TupleTableSlot *src)
+{
+	MemoryContext oldcontext;
+
+	if (aggstate->yb_grp_next_slot != NULL)
+		return;
+
+	/*
+	 * ExecInitExtraTupleSlot registers the slot on the estate. The slot also
+	 * materializes copied values in the memory context it is created in. The
+	 * slot, its descriptor and those values must live until the end of the
+	 * query, so create them in es_query_cxt. The caller usually runs in that
+	 * context already, so the switch only makes the lifetime explicit.
+	 */
+	oldcontext = MemoryContextSwitchTo(aggstate->ss.ps.state->es_query_cxt);
+	aggstate->yb_grp_next_slot =
+		ExecInitExtraTupleSlot(aggstate->ss.ps.state,
+							   CreateTupleDescCopy(src->tts_tupleDescriptor),
+							   &TTSOpsVirtual);
+	MemoryContextSwitchTo(oldcontext);
+}
+
+/*
+ * Merge consecutive DocDB partials that share a group key. Returns false
+ * when the scan produced no row, so the caller skips projection.
+ *
+ * PgGate writes each key at its scan-slot attno and the aggregates after all
+ * the columns of the scan (see YbAggScanSlotBase). Same-key partials arrive
+ * consecutively.
+ */
+static bool
+yb_agg_merge_grouped_partials(AggState *aggstate, AggStatePerGroup pergroup)
+{
+	Agg		   *node = aggstate->phase->aggnode;
+	ExprContext *econtext = aggstate->ss.ps.ps_ExprContext;
+	ExprContext *tmpcontext = aggstate->tmpcontext;
+	TupleTableSlot *outerslot;
+
+	/*
+	 * The first partial of the group is the one that the previous call
+	 * saved in yb_grp_next_slot, or else the next one from the scan.
+	 */
+	if (!TupIsNull(aggstate->yb_grp_next_slot))
+		outerslot = aggstate->yb_grp_next_slot;
+	else
+	{
+		outerslot = fetch_input_tuple(aggstate);
+		if (TupIsNull(outerslot))
+		{
+			/* The scan is empty, so there is no group to finalize. */
+			aggstate->input_done = true;
+			aggstate->agg_done = true;
+			return false;
+		}
+	}
+
+	/*
+	 * Copy the group keys of the first partial into yb_grp_first_keys_slot,
+	 * for the comparisons below and for the projection. They must live as
+	 * long as the group, so they go in the current aggcontext.
+	 */
+	yb_grouped_copy_group_keys(aggstate,
+							   aggstate->yb_grp_first_keys_slot,
+							   outerslot,
+							   aggstate->curaggcontext->ecxt_per_tuple_memory);
+
+	/*
+	 * Combine the partial in hand and then fetch the next one, as the loop
+	 * for ordinary rows in agg_retrieve_direct does.
+	 */
+	for (;;)
+	{
+		yb_agg_combine_partial_row(aggstate, outerslot, pergroup);
+
+		/* The saved first partial is used up once it has been combined. */
+		if (outerslot == aggstate->yb_grp_next_slot)
+			ExecClearTuple(aggstate->yb_grp_next_slot);
+
+		/* Reset per-input-tuple context after each tuple */
+		ResetExprContext(tmpcontext);
+
+		outerslot = fetch_input_tuple(aggstate);
+		if (TupIsNull(outerslot))
+		{
+			aggstate->agg_done = true;
+			break;
+		}
+
+		/*
+		 * eqfunctions read keys at grpColIdx in the Agg's input descriptor.
+		 * The scan slot holds each key at its own attno, so copy the keys
+		 * into yb_grp_outer_keys_slot first.
+		 *
+		 * TODO(aman.mangal): avoid this comparison for most partials. A page
+		 * is the response of one tablet to one request. Its partials are
+		 * already sorted, and each group is in it once. So only the first
+		 * partial of a page can belong to the current group. pggate could
+		 * mark that partial, and the comparison would then run once for each
+		 * page instead of once for each partial.
+		 */
+		yb_grouped_copy_group_keys(aggstate,
+								   aggstate->yb_grp_outer_keys_slot,
+								   outerslot,
+								   tmpcontext->ecxt_per_tuple_memory);
+		tmpcontext->ecxt_outertuple = aggstate->yb_grp_outer_keys_slot;
+		tmpcontext->ecxt_innertuple = aggstate->yb_grp_first_keys_slot;
+		if (!ExecQual(aggstate->phase->eqfunctions[node->numCols - 1],
+					  tmpcontext))
+		{
+			/*
+			 * This is the first partial of the next group. ExecCopySlot
+			 * materializes by-ref values in the slot's own memory, so they
+			 * outlive the next fetch.
+			 */
+			yb_grouped_init_first_partial(aggstate, outerslot);
+			ExecCopySlot(aggstate->yb_grp_next_slot, outerslot);
+			break;
+		}
+	}
+
+	/* The Agg projection reads the group keys from yb_grp_first_keys_slot. */
+	econtext->ecxt_outertuple = aggstate->yb_grp_first_keys_slot;
+
+	return true;
+}
+
+/*
+ * Combine the DocDB partials of the next group into pergroup. Returns false
+ * when there is no group to project, which happens only when a grouped scan
+ * is empty. A plain aggregate has a result row even then.
+ */
+static bool
+yb_agg_merge_partials(AggState *aggstate, AggStatePerGroup pergroup)
+{
+	if (yb_agg_is_grouped_pushdown(aggstate))
+		return yb_agg_merge_grouped_partials(aggstate, pergroup);
+
+	yb_agg_merge_plain_partials(aggstate, pergroup);
+	return true;
 }
 
 /*
@@ -2656,7 +3064,6 @@ agg_retrieve_direct(AggState *aggstate)
 	int			nextSetSize;
 	int			numReset;
 	int			i;
-	int			aggno;
 
 	/*
 	 * get state info from node
@@ -2806,108 +3213,12 @@ agg_retrieve_direct(AggState *aggstate)
 			initialize_aggregates(aggstate, pergroups, numReset);
 
 			/*
-			 * Aggs were pushed down to YB, so handle returned aggregate results. The slot
-			 * contains one value for each aggno, and there is one result per RPC response.
-			 * We need to aggregate the results from all responses.
-			 *
-			 * We special case for COUNT and sum values so it returns the proper count
-			 * aggregated across all responses.
-			 *
-			 * We also special case AVG, which is pushed down as two values:
-			 * a count and a sum.
+			 * Aggs were pushed down to YB, so the scan returns partial
+			 * results instead of rows. Combine the partials of one group. An
+			 * empty grouped scan has no group to project.
 			 */
-			for (;;)
-			{
-				outerslot = fetch_input_tuple(aggstate);
-				if (TupIsNull(outerslot))
-				{
-					aggstate->agg_done = true;
-					break;
-				}
-
-				/*
-				 * Each AVG is responsible for two values, so the
-				 * index into the input values is no longer aligned
-				 * with aggno. So, we keep track of it separately
-				 */
-				int			valno = 0;
-
-				for (aggno = 0; aggno < aggstate->numaggs; aggno++)
-				{
-					MemoryContext oldContext;
-					int			transno = peragg[aggno].transno;
-					Aggref	   *aggref = aggstate->peragg[aggno].aggref;
-					char	   *func_name = get_func_name(aggref->aggfnoid);
-					AggStatePerGroup pergroup = pergroups[currentSet];
-					AggStatePerGroup pergroupstate = &pergroup[transno];
-					AggStatePerTrans pertrans = &aggstate->pertrans[transno];
-					FunctionCallInfo fcinfo = pertrans->transfn_fcinfo;
-
-					Assert(valno < outerslot->tts_nvalid);
-					Datum		value = outerslot->tts_values[valno];
-					bool		isnull = outerslot->tts_isnull[valno];
-
-					if (strcmp(func_name, "count") == 0)
-					{
-						/*
-						 * Sum results from each response for COUNT. It is safe to do this
-						 * directly on the datum as it is guaranteed to be an int64.
-						 */
-						oldContext = MemoryContextSwitchTo(aggstate->curaggcontext->ecxt_per_tuple_memory);
-						pergroupstate->transValue += value;
-						MemoryContextSwitchTo(oldContext);
-					}
-					else if (strcmp(func_name, "avg") == 0)
-					{
-						++valno;
-						Assert(valno < outerslot->tts_nvalid);
-						Datum		count_value = outerslot->tts_values[valno];
-						bool		count_isnull = outerslot->tts_isnull[valno];
-
-						if (!isnull && !count_isnull)
-						{
-							/*
-							 * Like COUNT, add the sum and count values
-							 * directly. The datum is guaranteed to be a
-							 * YbInt8TransTypeData.
-							 * The checking code is taken from int8_avg()
-							 * in numeric.c.
-							 */
-							YbInt8TransTypeData *transdata;
-							ArrayType  *transarray = (ArrayType *) (pergroupstate->transValue);
-							oldContext = MemoryContextSwitchTo(aggstate->curaggcontext->ecxt_per_tuple_memory);
-
-							if (ARR_HASNULL(transarray) ||
-								ARR_SIZE(transarray) != ARR_OVERHEAD_NONULLS(1) +
-								sizeof(YbInt8TransTypeData))
-							{
-								elog(ERROR, "expected 2-element int8 array");
-							}
-
-							transdata = (YbInt8TransTypeData *) ARR_DATA_PTR(transarray);
-
-							transdata->sum += value;
-							transdata->count += count_value;
-
-							MemoryContextSwitchTo(oldContext);
-						}
-					}
-					else
-					{
-						/*
-						 * Set slot result as argument, then advance the
-						 * transition function.
-						 */
-						fcinfo->args[1].value = value;
-						fcinfo->args[1].isnull = isnull;
-						advance_transition_function(aggstate, pertrans, pergroupstate);
-					}
-					++valno;
-				}
-
-				/* Reset per-input-tuple context after each tuple */
-				ResetExprContext(tmpcontext);
-			}
+			if (!yb_agg_merge_partials(aggstate, pergroups[currentSet]))
+				continue;
 		}
 		else
 		{
@@ -4397,23 +4708,6 @@ ExecInitAgg(Agg *node, EState *estate, int eflags)
 		numAggTransFnArgs = get_aggregate_argtypes(aggref,
 												   aggTransFnInputTypes);
 
-		/*
-		 * If we support YB agg pushdown we set transition function input types
-		 * to be the same as the transition value that will be the type returned by
-		 * the DocDB aggregate result which we combine using the appropriate transition
-		 * function. Aggstar (e.g. COUNT(*)) do not have arguments so we skip them.
-		 */
-		if (aggstate->yb_pushdown_supported && !aggref->aggstar)
-		{
-			/*
-			 * We currently only support single argument aggregates for YB
-			 * pushdown.
-			 */
-			numAggTransFnArgs = 1;
-			Assert(list_length(aggref->aggargtypes) == numAggTransFnArgs);
-			aggTransFnInputTypes[0] = aggref->aggtranstype;
-		}
-
 		/* Count the "direct" arguments, if any */
 		numDirectArgs = list_length(aggref->aggdirectargs);
 
@@ -4465,8 +4759,13 @@ ExecInitAgg(Agg *node, EState *estate, int eflags)
 			 * If this aggregation is performing state combines, then instead
 			 * of using the transition function, we'll use the combine
 			 * function.
+			 *
+			 * YB: An Agg with pushdown gets partial results from DocDB, not
+			 * rows, so it also combines. yb_agg_pushdown_supported has
+			 * checked that the combine function exists.
 			 */
-			if (DO_AGGSPLIT_COMBINE(aggstate->aggsplit))
+			if (DO_AGGSPLIT_COMBINE(aggstate->aggsplit) ||
+				aggstate->yb_pushdown_supported)
 			{
 				transfn_oid = aggform->aggcombinefn;
 
@@ -4476,29 +4775,6 @@ ExecInitAgg(Agg *node, EState *estate, int eflags)
 			}
 			else
 				transfn_oid = aggform->aggtransfn;
-
-			if (aggstate->yb_pushdown_supported && !aggref->aggstar)
-			{
-				/*
-				 * Convert SUM function to 8-byte SUM for appropriate types to match values
-				 * returned from DocDB aggregates.
-				 *
-				 * Note that we don't need to perform this for floats as they use accumulators
-				 * of the same precision as the input. Also, we don't support pushdown of 8-byte
-				 * integer SUM as PG uses a numeric type to avoid overflow which we don't yet fully
-				 * support in DocDB, so we don't need to handle that here either.
-				 */
-				if (strcmp(get_func_name(aggref->aggfnoid), "sum") == 0)
-				{
-					switch (linitial_oid(aggref->aggargtypes))
-					{
-						case INT2OID:
-						case INT4OID:
-							transfn_oid = F_INT8PL;
-							break;
-					}
-				}
-			}
 
 			aclresult = object_aclcheck(ProcedureRelationId, transfn_oid, aggOwner, ACL_EXECUTE);
 			if (aclresult != ACLCHECK_OK)
@@ -4518,7 +4794,9 @@ ExecInitAgg(Agg *node, EState *estate, int eflags)
 			else
 				initValue = GetAggInitVal(textInitVal, aggtranstype);
 
-			if (DO_AGGSPLIT_COMBINE(aggstate->aggsplit))
+			/* YB: an Agg with pushdown combines, as explained above. */
+			if (DO_AGGSPLIT_COMBINE(aggstate->aggsplit) ||
+				aggstate->yb_pushdown_supported)
 			{
 				Oid			combineFnInputTypes[] = {aggtranstype,
 				aggtranstype};
@@ -4622,6 +4900,16 @@ ExecInitAgg(Agg *node, EState *estate, int eflags)
 		if (!phase->aggnode)
 			continue;
 
+		/*
+		 * YB: evaltrans advances the states from the rows of the outer plan.
+		 * An Agg with pushdown never gets rows. It gets partials, which
+		 * yb_agg_combine_partial_row combines, so there is nothing to
+		 * compile. The states are also built with one input each, which the
+		 * expression for COUNT(*) does not expect.
+		 */
+		if (aggstate->yb_pushdown_supported)
+			continue;
+
 		if (aggstate->aggstrategy == AGG_MIXED && phaseidx == 1)
 		{
 			/*
@@ -4665,6 +4953,19 @@ ExecInitAgg(Agg *node, EState *estate, int eflags)
 	{
 		if (aggstate->yb_pushdown_supported)
 			yb_agg_pushdown(aggstate);
+
+		/*
+		 * yb_grp_next_slot is made at the first group boundary instead. It
+		 * needs the descriptor of the scan slot, which gets its aggregate
+		 * attributes only when the scan starts.
+		 */
+		if (yb_agg_is_grouped_pushdown(aggstate))
+		{
+			aggstate->yb_grp_first_keys_slot =
+				ExecInitExtraTupleSlot(estate, scanDesc, &TTSOpsVirtual);
+			aggstate->yb_grp_outer_keys_slot =
+				ExecInitExtraTupleSlot(estate, scanDesc, &TTSOpsVirtual);
+		}
 	}
 
 	return aggstate;
@@ -5092,6 +5393,14 @@ ExecReScanAgg(AggState *node)
 		node->grp_firstTuple = NULL;
 	}
 	ExecClearTuple(node->ss.ss_ScanTupleSlot);
+
+	/* YB: a saved first partial belongs to the previous scan. */
+	if (node->yb_grp_next_slot)
+		ExecClearTuple(node->yb_grp_next_slot);
+	if (node->yb_grp_first_keys_slot)
+		ExecClearTuple(node->yb_grp_first_keys_slot);
+	if (node->yb_grp_outer_keys_slot)
+		ExecClearTuple(node->yb_grp_outer_keys_slot);
 
 	/* Forget current agg values */
 	MemSet(econtext->ecxt_aggvalues, 0, sizeof(Datum) * node->numaggs);
