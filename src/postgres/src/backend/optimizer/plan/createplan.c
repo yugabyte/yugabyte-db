@@ -1129,6 +1129,93 @@ yb_get_actual_batched_clauses(PlannerInfo *root,
 }
 
 /*
+ * yb_get_append_prmquals
+ *	  The clauses of the parameterization of 'path', an Append, as
+ *	  create_append_plan() takes them for run-time pruning, before
+ *	  replace_nestloop_params().
+ *
+ * 'batchedrelids' are the outer rels whose values a batched nested loop
+ * supplies in batches.  A clause on them is returned in its batched form, as
+ * yb_get_actual_batched_clauses() makes it.
+ *
+ * The planner asks this while it costs the path too.  No batched nested loop
+ * is being planned then, so the planner state that describes one is set here
+ * for the call, to the one join that will supply 'batchedrelids'.
+ */
+List *
+yb_get_append_prmquals(PlannerInfo *root, Path *path, Relids batchedrelids)
+{
+	List	   *prmquals = path->param_info->ppi_clauses;
+	Relids		cur_batched_relids = root->yb_cur_batched_relids;
+	List	   *avail_batched_relids = root->yb_availBatchedRelids;
+
+	if (!IsYugaByteEnabled() || bms_is_empty(batchedrelids))
+		return get_actual_clauses(prmquals);
+
+	root->yb_cur_batched_relids = batchedrelids;
+	if (avail_batched_relids == NIL)
+		root->yb_availBatchedRelids = list_make1(batchedrelids);
+
+	prmquals = yb_get_actual_batched_clauses(root, prmquals, path);
+
+	root->yb_cur_batched_relids = cur_batched_relids;
+	root->yb_availBatchedRelids = avail_batched_relids;
+
+	return prmquals;
+}
+
+/*
+ * yb_make_batched_saop
+ *	  col = YbBatchedExpr(outer_val) as col = ANY(ARRAY['elems']), the form
+ *	  in which the executor gets a batched clause.  'elems' are the
+ *	  expressions for the values of the batch.
+ */
+ScalarArrayOpExpr *
+yb_make_batched_saop(OpExpr *opexpr, List *elems)
+{
+	ScalarArrayOpExpr *saop = makeNode(ScalarArrayOpExpr);
+
+	saop->opno = opexpr->opno;
+	saop->opfuncid = opexpr->opfuncid;
+	saop->useOr = true;
+	saop->inputcollid = opexpr->inputcollid;
+
+	saop->args = NIL;
+
+	Oid			scalar_type = InvalidOid;
+	Oid			collid = InvalidOid;
+
+	Expr	   *inner_expr = (Expr *) linitial(opexpr->args);
+
+	saop->args = lappend(saop->args, inner_expr);
+
+	Expr	   *outer_expr = (Expr *) lsecond(opexpr->args);
+
+	outer_expr = ((YbBatchedExpr *) outer_expr)->orig_expr;
+
+	scalar_type = exprType((Node *) outer_expr);
+	collid = exprCollation((Node *) outer_expr);
+
+	ArrayExpr  *arrexpr = makeNode(ArrayExpr);
+	Oid			array_type;
+
+	if (OidIsValid(scalar_type) && scalar_type != RECORDOID)
+		array_type = get_array_type(scalar_type);
+	else
+		array_type = InvalidOid;
+
+	arrexpr->array_typeid = array_type;
+	arrexpr->element_typeid = scalar_type;
+	arrexpr->multidims = false;
+	arrexpr->array_collid = collid;
+	arrexpr->location = -1;
+	arrexpr->elements = elems;
+	saop->args = lappend(saop->args, arrexpr);
+
+	return saop;
+}
+
+/*
  * Check whether a clause is already represented in a qual list.  BNL planning
  * may see the original scalar clause with operands switched relative to the
  * join qual, while the executor will treat either orientation as the same
@@ -1871,12 +1958,8 @@ create_append_plan(PlannerInfo *root, AppendPath *best_path, int flags)
 		{
 			List	   *prmquals = best_path->path.param_info->ppi_clauses;
 
-			prmquals = ((!bms_is_empty(root->yb_cur_batched_relids) &&
-						 IsYugaByteEnabled()) ?
-						yb_get_actual_batched_clauses(root, prmquals,
-													  (Path *) best_path) :
-						get_actual_clauses(prmquals));
-
+			prmquals = yb_get_append_prmquals(root, (Path *) best_path,
+											  root->yb_cur_batched_relids);
 			prmquals = (List *) replace_nestloop_params(root,
 														(Node *) prmquals);
 
@@ -7574,48 +7657,10 @@ replace_nestloop_params_mutator(Node *node, PlannerInfo *root)
 
 		if (list_length(opexpr->args) >= 2 &&
 			IsA(lsecond(opexpr->args), YbBatchedExpr))
-		{
-			ScalarArrayOpExpr *saop = makeNode(ScalarArrayOpExpr);
-
-			saop->opno = opexpr->opno;
-			saop->opfuncid = opexpr->opfuncid;
-			saop->useOr = true;
-			saop->inputcollid = opexpr->inputcollid;
-
-			saop->args = NIL;
-
-			Oid			scalar_type = InvalidOid;
-			Oid			collid = InvalidOid;
-
-			Expr	   *inner_expr = (Expr *) linitial(opexpr->args);
-
-			saop->args = lappend(saop->args, inner_expr);
-
-			Expr	   *outer_expr = (Expr *) lsecond(opexpr->args);
-
-			outer_expr = ((YbBatchedExpr *) outer_expr)->orig_expr;
-
-			scalar_type = exprType((Node *) outer_expr);
-			collid = exprCollation((Node *) outer_expr);
-
-			ArrayExpr  *arrexpr = makeNode(ArrayExpr);
-			Oid			array_type;
-
-			if (OidIsValid(scalar_type) && scalar_type != RECORDOID)
-				array_type = get_array_type(scalar_type);
-			else
-				array_type = InvalidOid;
-
-			arrexpr->array_typeid = array_type;
-			arrexpr->element_typeid = scalar_type;
-			arrexpr->multidims = false;
-			arrexpr->array_collid = collid;
-			arrexpr->location = -1;
-			arrexpr->elements =
-				(List *) replace_nestloop_params(root, lsecond(opexpr->args));
-			saop->args = lappend(saop->args, arrexpr);
-			return (Node *) saop;
-		}
+			return (Node *)
+				yb_make_batched_saop(opexpr,
+									 (List *) replace_nestloop_params(root,
+																	  lsecond(opexpr->args)));
 	}
 	return expression_tree_mutator(node, replace_nestloop_params_mutator, root);
 }

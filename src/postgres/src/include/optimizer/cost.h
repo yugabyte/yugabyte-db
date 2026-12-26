@@ -368,7 +368,7 @@ extern Cost yb_path_even_run_cost(Path *path);
 extern Cost yb_run_cost_for_rows(Cost run_cost, Cost even_run_cost,
 								 double path_rows, double startup_rows,
 								 double rows);
-extern void yb_cost_append_for_one_partition(PlannerInfo *root,
-											 AppendPath *apath);
+extern void yb_cost_append_for_exec_pruning(PlannerInfo *root,
+											AppendPath *apath);
 
 #endif							/* COST_H */
